@@ -344,6 +344,15 @@ static int blkpart_write(void *ctx, UINT64 sector, UINTN count,
   return blkdev_write(part->parent, part->first_sector + sector, count, buf);
 }
 
+/* Flush the backing device, not just the partition view. */
+static int blkpart_flush(void *ctx) {
+  blkpart_ctx_t *part = (blkpart_ctx_t *)ctx;
+  if (part == NULL) {
+    return -1;
+  }
+  return blkdev_flush(part->parent);
+}
+
 blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
                                 UINT64 first_sector, UINT64 sector_count) {
   UINTN name_len = 0;
@@ -390,6 +399,7 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
   dev->ctx = ctx;
   dev->read = blkpart_read;
   dev->write = blkpart_write;
+  dev->flush = blkpart_flush;
   if (blkdev_register(dev) < 0) {
     memset(ctx, 0, sizeof(*ctx));
     memset(dev, 0, sizeof(*dev));
