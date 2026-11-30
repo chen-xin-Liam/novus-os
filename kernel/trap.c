@@ -47,6 +47,7 @@
 #include "net_http.h"
 #include "panic.h"
 #include "klog.h"
+#include "nksym.h"
 
 /* Syscall numbers (README part 8: one table, one ABI). */
 #define SYS_YIELD       1u
@@ -1293,7 +1294,7 @@ static void syscall_dispatch(trap_frame_t *f) {
  * screen gets a stop code and the three registers that identify the fault. */
 static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
                               UINT64 cr2, int have_cr2) {
-  char   buf[120];
+  char   buf[192];
   UINT32 n = 0u;
   UINT64 vals[3];
   static const char *keys[3] = {"err=", "rip=", "cr2="};
@@ -1302,10 +1303,32 @@ static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
 
   /* First line names the fault; the screen already knows the machine
    * stopped, what it needs is which exception it was. */
-  for (i = 0u; name != 0 && name[i] != '\0' && n + 3u < sizeof(buf); i++) {
+  for (i = 0u; name != 0 && name[i] != '\0' && i < 64u; i++) {
     buf[n++] = name[i];
   }
   if (n + 2u < sizeof(buf)) {
+    buf[n++] = '\n';
+  }
+
+  {
+    UINT64 offset;
+    const char *sym = nksym_nearest(rip, &offset);
+    const char *prefix = "at ";
+    for (i = 0u; prefix[i] != '\0'; i++) buf[n++] = prefix[i];
+    if (sym == NULL) {
+      buf[n++] = '?';
+    } else {
+      UINT32 digits = 1u;
+      for (i = 0u; sym[i] != '\0' && i < 40u; i++) buf[n++] = sym[i];
+      buf[n++] = '+';
+      buf[n++] = '0';
+      buf[n++] = 'x';
+      while ((offset >> (digits * 4u)) != 0u && digits < 15u) digits++;
+      while (digits > 0u) {
+        UINT32 digit = (UINT32)((offset >> (--digits * 4u)) & 0xFu);
+        buf[n++] = "0123456789abcdef"[digit];
+      }
+    }
     buf[n++] = '\n';
   }
 

@@ -32,6 +32,9 @@ VOID       *nksym_addr(UINTN i);
 /* Address of `name`, or NULL when the kernel does not export it. */
 VOID *nksym_lookup(const char *name);
 
+/* Nearest known code symbol at or below address within one page. */
+const char *nksym_nearest(UINT64 address, UINT64 *offset);
+
 /* Self test: every entry is named, non-NULL, unique, and findable. */
 void nksym_selftest(void);
 

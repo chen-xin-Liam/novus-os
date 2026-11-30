@@ -1818,3 +1818,16 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 exit=0，三个产物刷新。C 与 Rust 均编译期校验 ABI 大小。
 
 **未做·未验证** QEMU 桌面打开 nsh 后执行 ps，核对 idle、dwm、session、nsh 和 PID、PPID、STATE、NAME 四列。保留创建时的 PPID，孤儿重挂留待后续。
+
+
+## B-73 — 在内核故障报告中显示符号位置
+
+**为什么** 单独的 RIP 数字需要额外的构建符号才能解释。
+
+**做法** 线性查找已知符号及其偏移，诊断表额外收录 kpanic 和 mm_selftest。只接受同一地址下方 4 KiB 以内的候选，缺失时显示 at ?。在异常名与寄存器行之间插入 at 行，蓝屏沿用原绘制和尺寸。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。1024×768 下三行 detail 均在原裁剪区域内。
+
+**未做·未验证** QEMU 可用 CONFIG_NOVUS_TRAP_PF_SELFTEST=y 的测试构建，核对串口 [PANIC] KERNEL_FAULT 和 at mm_selftest+0x…，并检查同样的蓝屏位置。全量符号表及多帧展开留待后续。
+
+**B-73 验收补充** 当前故障注入指令位于 mm_init，因此诊断表也收录 mm_init。运行该自检时预期 at mm_init+0x…。重新构建通过。
