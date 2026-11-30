@@ -47,8 +47,10 @@
 #define MM_PTE_PRESENT     0x0000000000000001ULL
 #define MM_PTE_WRITE       0x0000000000000002ULL
 #define MM_PTE_HUGE        0x0000000000000080ULL /* PS: leaf at PDE level */
+#define MM_PTE_PWT         0x0000000000000008ULL /* write through */
 #define MM_PTE_PCD         0x0000000000000010ULL /* cache disable (device) */
 #define MM_PTE_PAT         0x0000000000001000ULL /* selects IA32_PAT entry 4 */
+#define MM_PTE_PAT_4K      0x0000000000000080ULL /* PAT bit in a 4 KiB leaf */
 
 /* Address fields. Table pointers carry bits [51:12], 2 MiB leaf entries
  * carry bits [51:21] (bits 20:12 must be zero there or #PF fires). */
@@ -112,6 +114,7 @@ typedef struct {
 /* The identity map's PDPT, kept so the late PAT pass (B-12) can repaint the
  * scanout leaves after CR3 has been switched to our own tables. */
 static mm_table_t *g_id_pdpt;
+static mm_table_t g_low_pt __attribute__((aligned(4096)));
 
 /* Install the entire hierarchy before vm_space_create() clones the PML4.
  * Static tables avoid allocating page-table pages in a low-memory rollback. */
@@ -744,6 +747,25 @@ void mm_init(UINT64 ram_top_bytes, UINT64 mmap_addr, UINT64 map_size,
   mm_enable_pat_late(fb_phys, fb_size);
 #endif
 
+  /* Split the first identity leaf after the last scanout cache override.
+   * Keep the low-memory handoff, VGA and trampoline addresses mapped with
+   * the existing cache type. Leave only linear page zero absent. */
+  {
+    mm_table_t *pd = (mm_table_t *)(UINTN)
+        (g_id_pdpt->e[0] & MM_PTE_ADDR4K_MASK);
+    UINT64 low = pd->e[0];
+    UINT64 flags = low & (MM_PTE_PRESENT | MM_PTE_WRITE | MM_PTE_PCD | MM_PTE_PWT);
+
+    if ((low & MM_PTE_PAT) != 0u) {
+      flags |= MM_PTE_PAT_4K;
+    }
+    for (i = 1u; i < 512u; i++) {
+      g_low_pt.e[i] = (i * MM_PAGE_SIZE) | flags;
+    }
+    pd->e[0] = (UINT64)(UINTN)&g_low_pt | MM_PTE_PRESENT | MM_PTE_WRITE;
+    MM_INVALIDATE(0);
+  }
+
   kputs("[MM] paging enabled, CR3=");
   kputs_hex(mm_get_cr3());
   kputs("\n");
@@ -758,6 +780,16 @@ void mm_init(UINT64 ram_top_bytes, UINT64 mmap_addr, UINT64 map_size,
   mm_log_stage("total", t_pat + t_ident + t_fb + t_phys + t_heap + t_cr3 + t_flush);
 
   mm_selftest();
+#if CONFIG_NOVUS_TRAP_PF_SELFTEST
+  /* Reach this only after the new CR3 and the null guard are installed. */
+  {
+    UINT64 addr = 0x10u;
+
+    kputs("[TRAP] selftest: ring 0 write to 0x10\n");
+    __asm__ volatile("movb $1, (%0)" : : "r"(addr) : "memory");
+    kputs("[TRAP] selftest FAILED: write returned\n");
+  }
+#endif
 }
 
 static int mm_heap_range(UINT64 offset, UINT32 pages) {
@@ -1170,7 +1202,7 @@ static UINT32 mm_mtrr_type_at(UINT64 phys) {
   return (UINT32)(msr_read(MM_MSR_MTRR_DEF_TYPE) & 0xFFu);
 }
 
-/* The page attribute of the 2 MiB leaf that describes `phys`, read back out of
+/* The page attribute of the leaf that describes `phys`, read back out of
  * the live identity map rather than remembered: the point is to see what the
  * CPU sees. */
 static UINT64 mm_leaf_for(UINT64 phys) {
@@ -1186,6 +1218,9 @@ static UINT64 mm_leaf_for(UINT64 phys) {
   {
     mm_table_t *pd = (mm_table_t *)(UINTN)(pde_phys & MM_PTE_ADDR4K_MASK);
 
+    if (phys < 0x200000u) {
+      return g_low_pt.e[phys >> 12];
+    }
     return pd->e[(phys >> 21) & 0x1FFu];
   }
 }
@@ -1206,11 +1241,12 @@ void mm_report_scanout(UINT64 phys, UINT64 size) {
   leaf = mm_leaf_for(phys);
   if ((leaf & MM_PTE_PRESENT) == 0u) {
     page = 0u;
-  } else if ((leaf & MM_PTE_PAT) != 0u && (leaf & MM_PTE_PCD) == 0u) {
+  } else if ((leaf & (phys < 0x200000u ? MM_PTE_PAT_4K : MM_PTE_PAT)) != 0u &&
+             (leaf & MM_PTE_PCD) == 0u) {
     page = 1u; /* PAT entry 4 = write-combining */
   } else if ((leaf & MM_PTE_PCD) != 0u) {
     page = 0u; /* uncached */
-  } else if ((leaf & 0x8u) != 0u) {
+  } else if ((leaf & MM_PTE_PWT) != 0u) {
     page = 4u; /* PWT: write-through */
   } else {
     page = 6u; /* write-back */

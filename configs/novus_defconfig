@@ -62,6 +62,8 @@ CONFIG_USER_CPPCC_MULTITARGET=y
 # M4: scheduler, ring 3, syscalls and the NUC loader.
 CONFIG_NOVUS_SCHED=y
 CONFIG_NOVUS_IRQ=y
+# Intentional ring-0 page fault after switching to the kernel page tables.
+CONFIG_NOVUS_TRAP_PF_SELFTEST=n
 
 # M9: Win32 compatibility prototype (PE32+ loader, SYS_WIN32, simulated
 # registry). Requires CONFIG_NOVUS_SCHED.

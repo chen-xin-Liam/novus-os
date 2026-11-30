@@ -14,6 +14,7 @@
 
 #include "kernel.h"
 #include "idt.h"
+#include <stddef.h>
 #include "sched.h"
 #include "lapic.h"
 #include "vm.h"
@@ -1268,8 +1269,24 @@ static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
   kpanic("KERNEL_FAULT", buf);
 }
 
+_Static_assert(offsetof(trap_frame_t, r15) == 0 &&
+               offsetof(trap_frame_t, rax) == 112 &&
+               offsetof(trap_frame_t, vector) == 120 &&
+               offsetof(trap_frame_t, errcode) == 128 &&
+               offsetof(trap_frame_t, rip) == 136 &&
+               offsetof(trap_frame_t, cs) == 144 &&
+               offsetof(trap_frame_t, rflags) == 152 &&
+               offsetof(trap_frame_t, rsp) == 160 &&
+               offsetof(trap_frame_t, ss) == 168 &&
+               sizeof(trap_frame_t) == 176, "trap.S frame layout");
+
 static void trap_exception(trap_frame_t *f) {
   const char *nm = trap_name(f->vector);
+  UINT64 cr2 = 0;
+
+  if (f->vector == 14u) {
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+  }
 
   kputs("[TRAP] ");
   kputs(nm);
@@ -1285,9 +1302,6 @@ static void trap_exception(trap_frame_t *f) {
     /* Which address faulted, not only where the instruction was: the error
      * code says read or write, CR2 says what was touched. A fault inside a
      * pixel copy is meaningless without it. */
-    UINT64 cr2;
-
-    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     kputs(" cr2=");
     kputs_hex(cr2);
     kputs("\n");

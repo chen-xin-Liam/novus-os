@@ -155,6 +155,10 @@ config NOVUS_SCHED
 	  the NUC loader. The scheduler comes up on the B core; the A core
 	  stays parked (README 2.2 step 6).
 
+config NOVUS_TRAP_PF_SELFTEST
+	bool "Stop boot with an intentional ring-0 page fault"
+	default n
+
 config NOVUS_IRQ
 	bool
 	default y

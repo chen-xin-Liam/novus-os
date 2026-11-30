@@ -205,10 +205,11 @@ isr_common:
     pushq   %r14
     pushq   %r15
 
+    cld                        /* C ABI requires DF clear; iretq restores it */
     movq    %rsp, %rcx          /* frame * (MS x64 ABI: first arg in RCX) */
+    andq    $-16, %rsp
     subq    $32, %rsp           /* shadow space */
     call    trap_dispatch
-    addq    $32, %rsp
     movq    %rax, %rsp          /* the frame to resume, possibly another task */
 
     popq    %r15
