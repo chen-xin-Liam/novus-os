@@ -36,6 +36,7 @@
 /* Written by trap.S: the stack the syscall gate switches to, and the
  * gate itself. */
 extern UINT64 sys_kernel_rsp;
+UINT8 *sched_user_fx; /* FXSAVE area for the ring-3 frame in trap.S */
 extern void syscall_entry(void);
 
 /* Enter a frame and iretq into it (trap.S). Never returns to the caller. */
@@ -179,24 +180,27 @@ static void task_reap(task_t *t) {
   /* vm_space_free() clears the space, so remember what it was for the log
    * - it is the one number that says "this task's tables are gone". */
   pml4 = t->space.pml4_phys;
-  freed = vm_space_free(&t->space);
-  /* The kernel stack belongs to the static pool, not to the PMM: nothing
-   * to release, and the next task in this slot reuses it. */
-  kputs("[REAP] ");
-  kputs(t->name);
-  kputs(": ");
-  kputs_hex((UINT64)freed);
-  kputs(" pages back, pml4=");
-  kputs_hex(pml4);
-  kputs(", free=");
-  kputs_hex(pmm_free_count());
-  kputs("\n");
+  if (pml4 != 0u) {
+    freed = vm_space_free(&t->space);
+    /* The kernel stack belongs to the static pool, not to the PMM: nothing
+     * to release, and the next task in this slot reuses it. */
+    kputs("[REAP] ");
+    kputs(t->name);
+    kputs(": ");
+    kputs_hex((UINT64)freed);
+    kputs(" pages back, pml4=");
+    kputs_hex(pml4);
+    kputs(", free=");
+    kputs_hex(pmm_free_count());
+    kputs("\n");
 
-  task_unlink(t);
-  t->cr3 = 0;
-  t->kstack_top = 0;
-  t->kstack_phys = 0;
-  t->rsp = 0;
+    task_unlink(t);
+    t->cr3 = 0;
+    t->kstack_top = 0;
+    t->kstack_phys = 0;
+    t->rsp = 0;
+  }
+  if (t->waitable) return;
   t->exit_code = 0;
   /* Last: the slot is only reusable once nothing above can still need it. */
   t->state = TASK_FREE;
@@ -319,6 +323,7 @@ static UINT64 sched_enter_kidle(void) {
     g_reap = g_current;
   }
   g_current = NULL;
+  sched_user_fx = NULL;
   vm_switch_cr3(mm_kernel_cr3());
   /* The kernel idle context is ring 0 and has no TEB; leaving a user's
    * %fs base installed here would let kernel code dereference a pointer
@@ -335,6 +340,7 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
 
   memset(g_tasks, 0, sizeof(g_tasks));
   g_current = NULL;
+  sched_user_fx = NULL;
   g_first = NULL;
   g_need_resched = 0;
   g_next_id = 0;
@@ -430,6 +436,10 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->slice = task_slice(t);
   t->started = (UINT32)g_ticks;
   t->exit_code = -1;
+  /* Power-on x87 control word and MXCSR. The other fields were zeroed. */
+  t->fx_state[0] = 0x7fu;
+  t->fx_state[1] = 0x03u;
+  t->fx_state[25] = 0x1fu;
   for (i = 0; i < sizeof(t->name) - 1u && name[i] != '\0'; i++) {
     t->name[i] = name[i];
   }
@@ -452,6 +462,52 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
 task_t *sched_create_user(const char *name, const vm_space_t *space,
                           UINT64 entry, UINT64 user_rsp) {
   return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC);
+}
+
+INT64 sched_fork(const trap_frame_t *frame) {
+  task_t *parent = g_current;
+  task_t *child;
+  vm_space_t copy;
+
+  if (parent == NULL || parent->abi != TASK_ABI_NUC ||
+      task_find_free() == NULL || vm_space_clone(&copy, &parent->space) != 0)
+    return -1;
+  child = sched_create_user(parent->name, &copy, frame->rip, frame->rsp);
+  if (child == NULL) {
+    vm_space_free(&copy);
+    return -1;
+  }
+  child->waitable = 1;
+  memcpy(child->fd, parent->fd, sizeof(child->fd));
+  memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
+  trap_frame_t *saved = (trap_frame_t *)(UINTN)child->rsp;
+  *saved = *frame;
+  saved->rax = 0;
+  return (INT64)child->pid;
+}
+
+INT64 sched_wait(UINT64 pid) {
+  if (g_current == NULL || pid == 0u || pid == g_current->pid) return -1;
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *child = &g_tasks[i];
+
+    if (child->state == TASK_FREE || child->pid != pid ||
+        child->ppid != g_current->pid || !child->waitable) continue;
+    if (child->state == TASK_EXITED) {
+      UINT32 code = (UINT32)child->exit_code;
+
+      child->waitable = 0;
+      /* g_reap may still point here on the first trap after child exit. */
+      if (g_reap == child) g_reap = NULL;
+      task_reap(child);
+      return code;
+    }
+    g_current->wait_child = pid;
+    g_current->state = TASK_BLOCKED;
+    g_need_resched = 1;
+    return 0; /* Child exit writes the real result into the saved frame. */
+  }
+  return -1;
 }
 
 UINT64 sched_switch_frame(UINT64 current_frame) {
@@ -497,7 +553,8 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
 
   next = task_pick_next();
   if (next == NULL) {
-    if (g_current != NULL && g_current->state == TASK_EXITED) {
+    if (g_current != NULL && (g_current->state == TASK_EXITED ||
+                              g_current->state == TASK_BLOCKED)) {
       /* The last runnable task just exited. Halting here would stop the
        * timer and with it the desktop; park in the kernel idle context
        * instead, where the tick keeps compositing and can start a new
@@ -514,6 +571,7 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   }
 
   g_current = next;
+  sched_user_fx = next->fx_state;
   next->state = TASK_RUNNING;
   next->slice = task_slice(next);
   g_kidle_reported = 0; /* the next idle entry is a new event */
@@ -684,6 +742,40 @@ void sched_tick(void) {
   }
 }
 
+static void report_exit(task_t *t) {
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *other = &g_tasks[i];
+
+    if (other->state == TASK_FREE) continue;
+    if (t->waitable && other->pid == t->ppid &&
+        other->state == TASK_BLOCKED && other->wait_child == t->pid) {
+      trap_frame_t *saved = (trap_frame_t *)(UINTN)other->rsp;
+
+      saved->rax = (UINT32)t->exit_code;
+      other->wait_child = 0;
+      other->state = TASK_READY;
+      t->waitable = 0;
+    }
+    if (other->waitable && other->ppid == t->pid) {
+      /* No parent remains to collect this status. */
+      other->waitable = 0;
+      if (other->state == TASK_EXITED && other != g_reap) task_reap(other);
+    }
+  }
+}
+
+static void exit_resources(task_t *t) {
+  ipc_owner_exit(t->pid);
+#if CONFIG_NOVUS_DWM
+  vidmem_owner_exit(t->pid);
+  crtc_owner_exit(t->pid);
+#endif
+#if CONFIG_NOVUS_WIN32
+  if (t->abi == TASK_ABI_WIN32) win32_owner_exit(t->pid);
+#endif
+  report_exit(t);
+}
+
 void sched_exit_current(int code) {
   if (g_current == NULL) {
     return;
@@ -693,23 +785,7 @@ void sched_exit_current(int code) {
   g_current->exit_code = code;
   g_exit_count++;
   g_need_resched = 1;
-  /* Its inbox and any named port it owned go with it; a window whose
-   * owner is gone is closed by the WM on the next tick. */
-  ipc_owner_exit(g_current->pid);
-#if CONFIG_NOVUS_DWM
-  /* Release the task's vidmem references and any exclusive CRTC lease before
-   * its address space is torn down; shared frames other tasks still map stay
-   * alive because those references belong to them. */
-  vidmem_owner_exit(g_current->pid);
-  crtc_owner_exit(g_current->pid);
-#endif
-#if CONFIG_NOVUS_WIN32
-  /* Registry handles are not task-owned memory: release the slots the
-   * process left open so a relaunch does not exhaust the table. */
-  if (g_current->abi == TASK_ABI_WIN32) {
-    win32_owner_exit(g_current->pid);
-  }
-#endif
+  exit_resources(g_current);
 
   kputs("[SCHED] task ");
   kputs(g_current->name);
@@ -777,7 +853,8 @@ void sched_wake_port(UINT64 port) {
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     task_t *t = &g_tasks[i];
 
-    if (t->state == TASK_BLOCKED && t->wait_port == port) {
+    if (t->state == TASK_BLOCKED && t->wait_child == 0u &&
+        t->wait_port == port) {
       t->wait_port = 0;
       t->wait_deadline = 0;
       t->state = TASK_READY;
@@ -856,7 +933,7 @@ int sched_kill(UINT64 pid) {
   /* Same cleanup as a self-exit: its inbox and named ports go, its
    * waiters are woken so they fail fast instead of timing out, and the
    * WM closes its windows on the next tick (owner gone). */
-  ipc_owner_exit(pid);
+  exit_resources(t);
   sched_wake_port(pid);
   /* Reap now when it is not the running task: this runs in the timer tick
    * with the current task's CR3, which is exactly what task_reap() needs.
@@ -1000,6 +1077,7 @@ void sched_start(void) {
     }
   }
   g_current = first;
+  sched_user_fx = first->fx_state;
   g_sched_started = 1; /* per-tick subsystem hooks are now safe to run */
   first->state = TASK_RUNNING;
   first->slice = task_slice(first);

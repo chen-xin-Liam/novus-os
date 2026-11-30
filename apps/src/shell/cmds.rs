@@ -901,6 +901,33 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     0
 }
 
+fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let child = crate::sys::fork();
+    if child == 0 {
+        crate::sys::write(b"forktest: child exiting with 7\n");
+        crate::sys::exit(7);
+    }
+    if child < 0 {
+        puts(out, "forktest: fork failed\n");
+        return 1;
+    }
+    match crate::sys::wait(child as u64) {
+        Ok(code) => {
+            puts(out, "forktest: wait returned ");
+            if code < 0 {
+                putc(out, b'-');
+            }
+            put_dec(out, code.unsigned_abs() as u64);
+            putc(out, b'\n');
+            if code == 7 { 0 } else { 1 }
+        }
+        Err(_) => {
+            puts(out, "forktest: wait failed\n");
+            1
+        }
+    }
+}
+
 fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     const LEN: usize = 1024 * 1024;
     let addr = crate::sys::mmap(LEN, crate::sys::PROT_READ | crate::sys::PROT_WRITE);
@@ -1699,6 +1726,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
     ("memtest", cmd_memtest),
+    ("forktest", cmd_forktest),
     ("ps", cmd_ps),
     ("grep", cmd_grep),
     ("find", cmd_find),

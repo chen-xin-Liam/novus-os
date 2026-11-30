@@ -82,6 +82,8 @@
 #define SYS_PS          63u
 #define SYS_MMAP        64u
 #define SYS_MUNMAP      65u
+#define SYS_FORK        66u
+#define SYS_WAIT        67u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -1227,6 +1229,14 @@ static void sys_munmap(trap_frame_t *f) {
                      : (UINT64)-1;
 }
 
+static void sys_fork(trap_frame_t *f) {
+  f->rax = (UINT64)sched_fork(f);
+}
+
+static void sys_wait(trap_frame_t *f) {
+  f->rax = (UINT64)sched_wait(f->rdi);
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1278,6 +1288,8 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_PS, "ps", sys_ps},
     {SYS_MMAP, "mmap", sys_mmap},
     {SYS_MUNMAP, "munmap", sys_munmap},
+    {SYS_FORK, "fork", sys_fork},
+    {SYS_WAIT, "wait", sys_wait},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

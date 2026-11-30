@@ -60,6 +60,7 @@ typedef struct {
 /* Create an address space: kernel mappings inherited, low-half tables
  * private. Returns 0 on success. */
 int vm_space_create(vm_space_t *out);
+int vm_space_clone(vm_space_t *out, vm_space_t *source);
 
 /* Map one 4 KiB page at `va` in `sp`. Splits a 2 MiB entry if one is in
  * the way. Returns 0 on success. */

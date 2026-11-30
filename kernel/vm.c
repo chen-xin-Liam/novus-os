@@ -434,7 +434,7 @@ void vm_switch_cr3(UINT64 cr3) {
  * either the kernel's own map or another process's table, and a leaf with
  * US=1 found there is not ours to free - that shortcut is exactly what
  * used to release an unrelated process's code page and zero its PTE. */
-static UINT32 free_user_leafs(vm_space_t *sp) {
+static INT32 walk_user_leafs(vm_space_t *sp, vm_space_t *copy) {
   UINT64 *pml4;
   UINT32  i4, i3, i2, i1, n = 0;
 
@@ -474,6 +474,24 @@ static UINT32 free_user_leafs(vm_space_t *sp) {
         pt = table(pd[i2] & PTE_ADDR4K);
         for (i1 = 0; i1 < 512u; i1++) {
           if ((pt[i1] & PTE_P) != 0 && (pt[i1] & PTE_U) != 0) {
+            if (copy != NULL) {
+              UINT64 va = ((UINT64)i4 << 39) | ((UINT64)i3 << 30) |
+                          ((UINT64)i2 << 21) | ((UINT64)i1 << 12);
+              UINT64 entry = pt[i1];
+              void *page = pmm_alloc_page();
+              UINT32 prot = VM_PROT_USER | (UINT32)(entry & PTE_W);
+
+              if (page == NULL) return -1;
+              if (!(entry & PTE_NX)) prot |= VM_PROT_EXEC;
+              if (entry & PTE_ANON) prot |= VM_PROT_ANON;
+              memcpy(phys_to_virt((UINT64)(UINTN)page),
+                     phys_to_virt(entry & PTE_ADDR4K), 4096);
+              if (vm_user_map(copy, va, (UINT64)(UINTN)page, prot) != 0) {
+                pmm_free_page(page);
+                return -1;
+              }
+              continue;
+            }
             /* Shared vidmem pages are owned by a vidmem object, which frees
              * them once the last handle reference is gone. Clearing the PTE
              * here is enough: a dying process drops its view, not the frame. */
@@ -488,6 +506,15 @@ static UINT32 free_user_leafs(vm_space_t *sp) {
     }
   }
   return n;
+}
+
+int vm_space_clone(vm_space_t *out, vm_space_t *source) {
+  if (vm_space_create(out) != 0) return -1;
+  if (walk_user_leafs(source, out) < 0) {
+    vm_space_free(out);
+    return -1;
+  }
+  return 0;
 }
 
 UINT32 vm_space_pages(vm_space_t *sp) {
@@ -538,7 +565,7 @@ UINT32 vm_space_free(vm_space_t *sp) {
   UINT32 freed;
 
   /* Data first: the walk needs the tables that the loop below releases. */
-  freed = free_user_leafs(sp);
+  freed = (UINT32)walk_user_leafs(sp, NULL);
   for (i = 0; i < sp->npages; i++) {
     pmm_free_page((void *)(UINTN)sp->pages[i]);
     freed++;

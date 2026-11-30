@@ -53,6 +53,15 @@ pub fn munmap(addr: u64, len: usize) -> i64 {
     call(65, addr, len as u64, 0, 0)
 }
 
+pub fn fork() -> i64 {
+    call(66, 0, 0, 0, 0)
+}
+
+pub fn wait(pid: u64) -> Result<i32, i64> {
+    let status = call(67, pid, 0, 0, 0);
+    if status < 0 { Err(status) } else { Ok(status as i32) }
+}
+
 pub fn getpid() -> u64 {
     call(3, 0, 0, 0, 0) as u64
 }
