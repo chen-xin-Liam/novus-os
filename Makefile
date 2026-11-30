@@ -190,6 +190,7 @@ kernel/sysapps.c \
        fs/novusfs/rootfs.c \
        fs/vfs.c \
        fs/vfs_mount.c \
+       fs/exfat/exfat.c \
        fs/fat/fat.c \
        fs/fat/vfs_fat.c \
        fs/iso9660/iso9660.c \

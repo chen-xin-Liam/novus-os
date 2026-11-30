@@ -32,7 +32,8 @@ typedef enum {
   VFS_KIND_EXT4 = 1,
   VFS_KIND_NTFS = 2,   /* reserved: name only, no back end */
   VFS_KIND_FAT = 3,
-  VFS_KIND_ISO9660 = 4
+  VFS_KIND_ISO9660 = 4,
+  VFS_KIND_EXFAT = 5
 } vfs_kind_t;
 
 /* File type bits. These are the values the syscall ABI hands to user
