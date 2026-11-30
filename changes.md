@@ -1796,3 +1796,14 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 exit=0，三个产物刷新。
 
 **未做·未验证** 在 QEMU 的 nsh 中执行 help、dmesg 和 dmesg 3，并在出现 [LOG] no writable medium 时重复查询。
+
+
+## B-71 — 为 VFS 文件描述符提供 lseek
+
+**为什么** 用户程序需要从同一个描述符直接读取指定位置。
+
+**做法** 新 syscall 62 用 VFS 的 stat 获取文件大小，支持 SET、CUR、END，允许 0 到 EOF 的闭区间。复用 open 初始化、read/write 消费并推进的逐描述符偏移。失败保留原偏移。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。新增按需运行的只读 seektest。
+
+**未做·未验证** QEMU 中分别对 NovusFS 和 FAT 上各一个非空文件运行 seektest <路径>，应输出 seektest: PASS。覆盖首字节重读、EOF、两端越界和失败后偏移保留。

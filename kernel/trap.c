@@ -74,6 +74,7 @@
 #define SYS_SESSION     18u
 #define SYS_SETUP       19u
 #define SYS_DMESG       61u
+#define SYS_LSEEK       62u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -390,6 +391,37 @@ static void sys_fs_write(trap_frame_t *f) {
   if (n < 0) { f->rax = (UINT64)-1; return; }
   t->fd[index].offset += (UINT64)n;
   f->rax = (UINT64)n;
+}
+
+static void sys_fs_lseek(trap_frame_t *f) {
+  task_t *t = sched_current();
+  vfs_fs_t *fs;
+  UINT64 base, size, pos, delta = f->rsi;
+  UINT16 mode;
+  int index;
+
+  f->rax = (UINT64)-1;
+  if (t == NULL || !session_logged_in() || f->rdx > 2u ||
+      (index = fs_fd_index(t, f->rdi)) < 0 || t->fd[index].is_dir) {
+    return;
+  }
+  fs = fd_fs(t, index);
+  if (fs == NULL || fs->stat(fs, t->fd[index].ino, &size, &mode) != 0 ||
+      mode != VFS_MODE_FILE) {
+    return;
+  }
+  base = f->rdx == 0u ? 0u : (f->rdx == 1u ? t->fd[index].offset : size);
+  if ((delta >> 63) != 0u) {
+    UINT64 magnitude = 0u - delta;
+    if (magnitude > base) return;
+    pos = base - magnitude;
+  } else {
+    if (delta > (UINT64)-1 - base) return;
+    pos = base + delta;
+  }
+  if (pos > size || (pos >> 63) != 0u) return;
+  t->fd[index].offset = pos;
+  f->rax = pos;
 }
 
 static void sys_fs_close(trap_frame_t *f) {
@@ -1198,6 +1230,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
     {SYS_DMESG, "dmesg", sys_dmesg},
+    {SYS_LSEEK, "lseek", sys_fs_lseek},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

@@ -865,6 +865,39 @@ fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) 
     0
 }
 
+fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 2 {
+        puts(out, "usage: seektest <nonempty file>\n");
+        return 2;
+    }
+    let mut path = [0u8; PATH_MAX];
+    let n = shell.abs_path(cmd.argv[1], &mut path);
+    let path = to_str(&path[..n]);
+    let Some(stat) = fs::stat(path).filter(|s| s.mode == fs::MODE_FILE && s.size > 0) else {
+        puts(out, "seektest: expected a nonempty file\n");
+        return 1;
+    };
+    let Some(fd) = fs::open(path, false) else {
+        puts(out, "seektest: cannot open file\n");
+        return 1;
+    };
+    let mut first = [0u8; 1];
+    let mut again = [0u8; 1];
+    let ok = fs::read(fd, &mut first) == 1
+        && fs::lseek(fd, -1, fs::SEEK_CUR) == 0
+        && fs::read(fd, &mut again) == 1
+        && first == again
+        && fs::lseek(fd, 0, fs::SEEK_END) == stat.size as i64
+        && fs::read(fd, &mut again) == 0
+        && fs::lseek(fd, 1, fs::SEEK_END) < 0
+        && fs::lseek(fd, -1, fs::SEEK_SET) < 0
+        && fs::lseek(fd, 0, fs::SEEK_CUR) == stat.size as i64
+        && fs::lseek(fd, 0, fs::SEEK_SET) == 0;
+    fs::close(fd);
+    puts(out, if ok { "seektest: PASS\n" } else { "seektest: FAIL\n" });
+    if ok { 0 } else { 1 }
+}
+
 fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     let lines = match cmd.argc {
         1 => Some(20),
@@ -1606,6 +1639,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("clear", cmd_clear),
     ("help", cmd_help),
     ("dmesg", cmd_dmesg),
+    ("seektest", cmd_seektest),
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),

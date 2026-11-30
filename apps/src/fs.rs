@@ -70,6 +70,14 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     sys::call(10, fd, buf.as_ptr() as u64, buf.len() as u64, 0)
 }
 
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    sys::call(62, fd, offset as u64, whence, 0)
+}
+
 pub fn close(fd: u64) -> bool {
     sys::call(11, fd, 0, 0, 0) == 0
 }
