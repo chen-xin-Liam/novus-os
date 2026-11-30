@@ -865,6 +865,43 @@ fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) 
     0
 }
 
+fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let lines = match cmd.argc {
+        1 => Some(20),
+        2 => to_str(cmd.argv[1]).parse::<usize>().ok().filter(|&n| n > 0),
+        _ => None,
+    };
+    let Some(mut lines) = lines else {
+        puts(out, "usage: dmesg [positive line count]\n");
+        return 2;
+    };
+    let mut buf = [0u8; 32769];
+    let n = sys::dmesg(&mut buf);
+    if n < 0 {
+        puts(out, "dmesg: cannot read kernel log\n");
+        return 1;
+    }
+
+    let log = &buf[..n as usize];
+    let mut start = 0;
+    for (i, &byte) in log.iter().enumerate().rev().skip(1) {
+        if byte == b'\n' {
+            lines -= 1;
+            if lines == 0 {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    for line in log[start..].split_inclusive(|&byte| byte == b'\n') {
+        out.write(line);
+    }
+    if !log.is_empty() && !log.ends_with(b"\n") {
+        putc(out, b'\n');
+    }
+    0
+}
+
 fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     puts(out, "nsh built-ins:\n");
     for (n, _) in BUILTINS.iter() {
@@ -1568,6 +1605,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("unset", cmd_unset),
     ("clear", cmd_clear),
     ("help", cmd_help),
+    ("dmesg", cmd_dmesg),
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),

@@ -46,6 +46,7 @@
 #include "net.h"
 #include "net_http.h"
 #include "panic.h"
+#include "klog.h"
 
 /* Syscall numbers (README part 8: one table, one ABI). */
 #define SYS_YIELD       1u
@@ -72,6 +73,7 @@
 #define SYS_REBOOT      17u
 #define SYS_SESSION     18u
 #define SYS_SETUP       19u
+#define SYS_DMESG       61u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -1135,6 +1137,20 @@ static void sys_console(trap_frame_t *f) {
 
 /* README part 8: one numbered table, one ABI. A new call is a new row;
  * nothing else in the kernel needs to know its number. */
+static void sys_dmesg(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char buf[KLOG_CAP + 1u];
+  UINT32 n;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > sizeof(buf)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  n = klog_snapshot(buf, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, buf, n + 1u, 1) == 0
+               ? n : (UINT64)-1;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1181,6 +1197,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_DRAW, "gfx3d_draw", gfx3d_sys_draw},
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
+    {SYS_DMESG, "dmesg", sys_dmesg},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

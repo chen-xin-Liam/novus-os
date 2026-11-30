@@ -1785,3 +1785,14 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。宿主桩测试覆盖带 stride 的软件拷贝、硬件分支返回、失败回落及关闭后继续软件。仓库的 `display-selftest.sh` 在既有的 memory-selftest 链接步骤缺少 `acpi_pm_timer_port`，`check-rootfs` 的既有目录数断言期望 77、实际 78。
 
 **未做·未验证** 真机在 Broadwell 通过 B-58 到 B-60 后触发一笔同格式且至多 64×64 的桌面矩形拷贝，应见 `[GPU2D] backend=intel-bcs (first blit complete)`。故障测试构建可把运行期 `intel_gpu_try_blit()` 的完成结果强制视为失败，检查禁用行只出现一次且后续绘制持续工作。当前硬件路径经过暂存缓冲，速度未在真机测量。
+
+
+## B-70 — 通过 dmesg 读取内核日志
+
+**为什么** 串口或日志介质不可用时，nsh 仍需能读取内存日志。
+
+**做法** 新 syscall 61 使用现有的 klog_snapshot，校验指针及 32 KiB 加终止符的容量上限，经用户页复制。dmesg 默认显示最近 20 行，可指定正整数行数，逐行输出。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** 在 QEMU 的 nsh 中执行 help、dmesg 和 dmesg 3，并在出现 [LOG] no writable medium 时重复查询。
