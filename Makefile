@@ -266,6 +266,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_WM=$(if $(filter y,$(CONFIG_NOVUS_WM)),1,0) \
           -DCONFIG_NOVUS_DWM=$(if $(filter y,$(CONFIG_NOVUS_DWM)),1,0) \
           -DCONFIG_NOVUS_DWM_HW=$(if $(filter y,$(CONFIG_NOVUS_DWM_HW)),1,0) \
+          -DCONFIG_NOVUS_GPU_RING_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_GPU_RING_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_IPC=$(if $(filter y,$(CONFIG_NOVUS_IPC)),1,0) \
           -DCONFIG_NOVUS_PCI=$(if $(filter y,$(CONFIG_NOVUS_PCI)),1,0) \
           -DCONFIG_NOVUS_NET=$(if $(filter y,$(CONFIG_NOVUS_NET)),1,0) \

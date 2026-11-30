@@ -94,3 +94,5 @@ CONFIG_NOVUS_WM=y
 CONFIG_NOVUS_DWM=y
 # No vendor GPU backend exists yet; the software compositor is the default.
 CONFIG_NOVUS_DWM_HW=n
+# Exercise the supported Intel BCS ring with a private scratch write at boot.
+CONFIG_NOVUS_GPU_RING_SELFTEST=y

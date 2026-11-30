@@ -1383,6 +1383,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_DWM
       vidmem_init();
       (void)gpu_ggtt_init();
+      (void)gpu_ring_init();
       crtc_init();
       /* vidmem_selftest() and crtc_selftest() moved to boot_deferred(). */
       kputs("[BOOT] vidmem and crtc ready\n");

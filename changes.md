@@ -1755,3 +1755,13 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。编译及静态核对通过。
 
 **未做·未验证** 真机看 `[GPU] GGTT selftest ok base=…`，或收集 `GGTT skipped:` / `GGTT selftest failed:` 的原因。在无 Intel GPU 的 QEMU 上应继续正常进桌面，且无 GGTT 自检输出。
+
+## B-59 — 让 Broadwell BCS ring 写回私有 scratch
+
+**为什么** GGTT 读回只能证明地址翻译表已写入。需要通过 BCS 消费命令并写内存，才能确认命令提交闭环。
+
+**做法** 首版限定到 Broadwell Gen8 的 legacy BCS。只有固件留下空闲、未启用且在 GGTT legacy 模式的 BCS 才接管。用 vidmem 分配两个 4 KiB 对齐页，分别放 ring 和带软件 scratch 的状态页。按 Broadwell `RING_HWS_PGA`、`RING_START`、`RING_HEAD`、`RING_TAIL` 和 `RING_CTL` 初始化，4 KiB 的 RB_SIZE 字段编码为 0。提交时写 ring、填补 qword 对齐、更新 TAIL，并在 10 ms 或轮询次数上限内等 HEAD。超时后停止新提交并保留 DMA 缓冲。首包依次含 `MI_NOOP` 和 `MI_STORE_DWORD_IMM`，通过 aperture 读回 `0x4E4F5655`。`CONFIG_NOVUS_GPU_RING_SELFTEST=n` 可单独关闭 scratch 自检。参考 [i915 legacy BCS 初始化](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/intel_ringbuffer.c) 和 [Intel Broadwell PRM Vol. 2a/2c](https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/broadwell.html)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态核对了命令长度、qword 对齐、环回和等待上限。
+
+**未做·未验证** Broadwell 真机看 `[GPU] ring selftest ok magic=0x000000004E4F5655`。若出现 `[GPU] ring skipped:` 或 `[GPU] ring timeout …`，保存原因及后续桌面启动日志。Gen9 及之后的提交模式未接入。

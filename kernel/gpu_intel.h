@@ -49,4 +49,8 @@ int gpu_ggtt_init(void);
 int gpu_ggtt_map(UINT64 vaddr, UINT64 phys, UINT64 len);
 int gpu_ggtt_unmap(UINT64 vaddr, UINT64 len);
 
+/* Broadwell BCS legacy ring. Submit trusted kernel command packets only. */
+int gpu_ring_init(void);
+int gpu_ring_submit(UINT32 *cmds, UINT32 n_dwords);
+
 #endif /* NOVUS_GPU_INTEL_H */

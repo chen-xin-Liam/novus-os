@@ -230,6 +230,11 @@ config NOVUS_DWM
 	  as the fallback desktop, so a compositor that fails to start cannot
 	  blank the screen. Requires NOVUS_WM and NOVUS_DISPLAY.
 
+config NOVUS_GPU_RING_SELFTEST
+	bool "Intel legacy BCS scratch-write selftest"
+	default y
+	depends on NOVUS_DWM
+
 config NOVUS_DWM_HW
 	bool "Mini-DWM hardware compositing backend"
 	default n

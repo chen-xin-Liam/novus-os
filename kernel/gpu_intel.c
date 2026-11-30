@@ -16,6 +16,7 @@
 #include "pci.h"
 #include "mm.h"
 #include "vidmem.h"
+#include "cpu.h"
 
 /* BDW PRM Vol. 5 and i915 gen8 GGTT / GFX_FLSH_CNTL_GEN6. */
 #define INTEL_GGC                  0x50u     /* PCI GGC / SNB_GMCH_CTRL */
@@ -29,6 +30,36 @@
 #define INTEL_GGTT_ADDR            0x0000007FFFFFF000ULL /* low 39-bit DMA */
 #define INTEL_GGTT_WINDOW          ((MM_PAGE_SIZE / sizeof(UINT64)) * MM_PAGE_SIZE)
 #define INTEL_VIDMEM_OWNER         0u        /* kernel-owned surfaces */
+
+/* Broadwell legacy BCS ring, i915_reg.h and Intel PRM Vol. 2c. */
+#define INTEL_BLT_RING_BASE        0x22000u
+#define INTEL_BCS_TAIL             (INTEL_BLT_RING_BASE + 0x30u) /* RING_TAIL */
+#define INTEL_BCS_HEAD             (INTEL_BLT_RING_BASE + 0x34u) /* RING_HEAD */
+#define INTEL_BCS_START            (INTEL_BLT_RING_BASE + 0x38u) /* RING_START */
+#define INTEL_BCS_CTL              (INTEL_BLT_RING_BASE + 0x3cu) /* RING_CTL */
+#define INTEL_BCS_HWS_PGA          (INTEL_BLT_RING_BASE + 0x80u) /* RING_HWS_PGA */
+#define INTEL_BCS_MI_MODE          (INTEL_BLT_RING_BASE + 0x9cu) /* RING_MI_MODE */
+#define INTEL_BCS_MODE             (INTEL_BLT_RING_BASE + 0x29cu) /* RING_MODE_GEN7 */
+#define INTEL_GFX_RUN_LIST_ENABLE  (1u << 15)
+#define INTEL_GFX_PPGTT_ENABLE     (1u << 9)
+#define INTEL_BCS_IDLE             (1u << 9) /* MODE_IDLE in RING_MI_MODE */
+#define INTEL_BCS_STOP             (1u << 8) /* STOP_RING in RING_MI_MODE */
+#define INTEL_RING_RB_SIZE         0x001ff000u /* RING_NR_PAGES */
+#define INTEL_RING_VALID           1u
+#define INTEL_RING_HEAD_ADDR       0x001ffffcu
+#define INTEL_RING_BYTES           4096u
+#define INTEL_RING_SCRATCH         0x800u /* software area of private HWS page */
+#define INTEL_RING_TIMEOUT_US      10000u
+#define INTEL_RING_POLL_LIMIT      100000u
+#define INTEL_FORCEWAKE_MT         0xa188u
+#define INTEL_FORCEWAKE_ACK_HSW    0x130044u
+#define INTEL_GEN6_GT_THREAD_STATUS_REG 0x13805cu /* WaRsForcewakeWaitTC0 */
+#define INTEL_GT_THREAD_CORE_MASK  7u
+#define INTEL_FORCEWAKE_KERNEL     1u
+
+/* Broadwell PRM MI_STORE_DATA_IMM, called MI_STORE_DWORD_IMM_GEN4 by i915. */
+#define INTEL_MI_NOOP              0u
+#define INTEL_MI_STORE_DWORD_IMM   ((0x20u << 23) | (1u << 22) | 2u)
 
 typedef struct {
   UINT16    id;
@@ -82,6 +113,11 @@ static volatile UINT64 *g_ggtt_page;
 static UINT64     g_ggtt_base;
 static int        g_ggtt_result = -1;
 static int        g_ggtt_attempted;
+static volatile UINT32 *g_ring;
+static UINT32     g_ring_tail;
+static int        g_ring_ready;
+static int        g_ring_attempted;
+static int        g_ring_busy;
 
 static const intel_id_t *lookup(UINT16 id) {
   UINT32 i;
@@ -361,5 +397,207 @@ int gpu_ggtt_init(void) {
   kputs("[GPU] GGTT selftest ok base=");
   kputs_hex(g_ggtt_base);
   kputs("\n");
+  return 0;
+}
+
+static int gpu_wait32(volatile UINT32 *reg, UINT32 mask, UINT32 value,
+                      UINT32 timeout_us) {
+  UINT64 start = cpu_uptime_us();
+  UINT32 polls;
+
+  for (polls = 0; polls < INTEL_RING_POLL_LIMIT; polls++) {
+    if ((*reg & mask) == value) {
+      return 0;
+    }
+    if (cpu_uptime_us() - start >= timeout_us) {
+      break;
+    }
+    __asm__ volatile("pause");
+  }
+  return -1;
+}
+
+static void bcs_release_wake(void) {
+  *intel_reg(INTEL_FORCEWAKE_MT) = INTEL_FORCEWAKE_KERNEL << 16;
+  (void)*intel_reg(INTEL_FORCEWAKE_ACK_HSW);
+}
+
+static int bcs_acquire_wake(void) {
+  volatile UINT32 *ack = intel_reg(INTEL_FORCEWAKE_ACK_HSW);
+
+  if (gpu_wait32(ack, INTEL_FORCEWAKE_KERNEL, 0, 1000u) != 0) {
+    return -1;
+  }
+  *intel_reg(INTEL_FORCEWAKE_MT) =
+      (INTEL_FORCEWAKE_KERNEL << 16) | INTEL_FORCEWAKE_KERNEL;
+  if (gpu_wait32(ack, INTEL_FORCEWAKE_KERNEL, INTEL_FORCEWAKE_KERNEL, 1000u) != 0 ||
+      gpu_wait32(intel_reg(INTEL_GEN6_GT_THREAD_STATUS_REG),
+                 INTEL_GT_THREAD_CORE_MASK, 0, 500u) != 0) {
+    bcs_release_wake();
+    return -1;
+  }
+  return 0;
+}
+
+/* vidmem_alloc zeros through its WB alias. Evict those cache lines before
+ * switching CPU access to the WC aperture for the lifetime of the mapping. */
+static int gpu_bind_buffer(UINT64 va, UINT32 bytes) {
+  UINT32 ebx, edx, line, offset;
+  vidmem_handle_t handle;
+  const vidmem_obj_t *obj;
+  const UINT8 *wb;
+
+  cpuid(1, 0, 0, &ebx, 0, &edx);
+  line = ((ebx >> 8) & 0xffu) * 8u;
+  if ((edx & (1u << 19)) == 0u || line == 0u) {
+    return -1;
+  }
+  handle = vidmem_alloc(INTEL_VIDMEM_OWNER, bytes, VIDMEM_FLAG_WC);
+  obj = vidmem_get(handle);
+  if (obj == 0) {
+    return -1;
+  }
+  wb = phys_to_virt(obj->phys);
+  for (offset = 0; offset < bytes; offset += line) {
+    __asm__ volatile("clflush (%0)" : : "r"(wb + offset) : "memory");
+  }
+  __asm__ volatile("mfence" ::: "memory");
+  if (gpu_ggtt_map(va, obj->phys, bytes) != 0) {
+    if (gpu_ggtt_unmap(va, bytes) == 0) {
+      (void)vidmem_release(handle, INTEL_VIDMEM_OWNER);
+    }
+    return -1;
+  }
+  /* Pin for the boot lifetime, including after a GPU timeout. */
+  return 0;
+}
+
+int gpu_ring_submit(UINT32 *cmds, UINT32 n_dwords) {
+  UINT32 tail, bytes, i;
+  int rc = -1;
+
+  if (cmds == 0 || n_dwords == 0u ||
+      n_dwords > INTEL_RING_BYTES / (2u * sizeof(UINT32)) ||
+      __atomic_exchange_n(&g_ring_busy, 1, __ATOMIC_ACQUIRE) != 0) {
+    return -1;
+  }
+  if (!g_ring_ready) {
+    goto out;
+  }
+  if (bcs_acquire_wake() != 0) {
+    g_ring_ready = 0;
+    kputs("[GPU] ring timeout waiting for forcewake\n");
+    goto out;
+  }
+  tail = g_ring_tail;
+  bytes = ((n_dwords + 1u) & ~1u) * sizeof(UINT32);
+  if (bytes > INTEL_RING_BYTES - tail) {
+    /* Keep a command packet intact across wrap. The previous synchronous
+     * submit consumed everything, and padding plus the new packet fit. */
+    for (; tail < INTEL_RING_BYTES; tail += sizeof(UINT32)) {
+      g_ring[tail / sizeof(UINT32)] = INTEL_MI_NOOP;
+    }
+    tail = 0u;
+  }
+  for (i = 0; i < n_dwords; i++) {
+    g_ring[tail / sizeof(UINT32) + i] = cmds[i];
+  }
+  if ((n_dwords & 1u) != 0u) {
+    g_ring[tail / sizeof(UINT32) + n_dwords] = INTEL_MI_NOOP;
+  }
+  g_ring_tail = (tail + bytes) & (INTEL_RING_BYTES - 1u);
+  __asm__ volatile("sfence" ::: "memory");
+  *intel_reg(INTEL_BCS_TAIL) = g_ring_tail;
+  rc = gpu_wait32(intel_reg(INTEL_BCS_HEAD), INTEL_RING_HEAD_ADDR,
+                  g_ring_tail, INTEL_RING_TIMEOUT_US);
+  if (rc != 0) {
+    UINT32 head = *intel_reg(INTEL_BCS_HEAD);
+
+    /* Stop submitting and leave mapped buffers pinned in case BCS still
+     * owns them. Resetting a firmware-owned GT would affect scanout. */
+    g_ring_ready = 0;
+    bcs_release_wake();
+    kputs("[GPU] ring timeout head=");
+    kputs_hex(head);
+    kputs(" tail=");
+    kputs_hex(g_ring_tail);
+    kputs("\n");
+    goto out;
+  }
+  bcs_release_wake();
+out:
+  __atomic_store_n(&g_ring_busy, 0, __ATOMIC_RELEASE);
+  return rc;
+}
+
+int gpu_ring_init(void) {
+  UINT32 base, ctl, mode;
+
+  if (gpu_vendor() != GPU_VENDOR_INTEL || g_ring_attempted) {
+    return g_ring_ready ? 0 : -1;
+  }
+  g_ring_attempted = 1;
+  if (g_gen != INTEL_GEN8 || g_ggtt_result != 0) {
+    kputs("[GPU] ring skipped: Broadwell legacy GGTT required\n");
+    return -1;
+  }
+  if (bcs_acquire_wake() != 0) {
+    kputs("[GPU] ring timeout waiting for initial forcewake\n");
+    return -1;
+  }
+  mode = *intel_reg(INTEL_BCS_MI_MODE);
+  if ((mode & (INTEL_BCS_IDLE | INTEL_BCS_STOP)) != INTEL_BCS_IDLE ||
+      (*intel_reg(INTEL_BCS_MODE) & (INTEL_GFX_RUN_LIST_ENABLE |
+                                    INTEL_GFX_PPGTT_ENABLE)) != 0u ||
+      (*intel_reg(INTEL_BCS_CTL) & INTEL_RING_VALID) != 0u) {
+    bcs_release_wake();
+    kputs("[GPU] ring skipped: firmware BCS is active or not in legacy mode\n");
+    return -1;
+  }
+  base = (UINT32)g_ggtt_base;
+  if (gpu_bind_buffer(base, INTEL_RING_BYTES + MM_PAGE_SIZE) != 0) {
+    bcs_release_wake();
+    kputs("[GPU] ring skipped: ring/status allocation\n");
+    return -1;
+  }
+  g_ring = (volatile UINT32 *)(UINTN)(g_aperture_va + base);
+  *intel_reg(INTEL_BCS_HWS_PGA) = base + INTEL_RING_BYTES;
+  (void)*intel_reg(INTEL_BCS_HWS_PGA);
+  *intel_reg(INTEL_BCS_TAIL) = 0;
+  *intel_reg(INTEL_BCS_START) = base;
+  *intel_reg(INTEL_BCS_HEAD) = 0;
+  (void)*intel_reg(INTEL_BCS_HEAD);
+  ctl = ((INTEL_RING_BYTES - MM_PAGE_SIZE) & INTEL_RING_RB_SIZE) |
+        INTEL_RING_VALID;
+  *intel_reg(INTEL_BCS_CTL) = ctl;
+  g_ring_ready = (*intel_reg(INTEL_BCS_CTL) &
+                 (INTEL_RING_RB_SIZE | INTEL_RING_VALID)) == ctl &&
+                 *intel_reg(INTEL_BCS_START) == base &&
+                 (*intel_reg(INTEL_BCS_HEAD) & INTEL_RING_HEAD_ADDR) == 0u;
+  bcs_release_wake();
+  if (!g_ring_ready) {
+    kputs("[GPU] ring skipped: register readback\n");
+    return -1;
+  }
+#if CONFIG_NOVUS_GPU_RING_SELFTEST
+  {
+    const UINT32 magic = 0x4e4f5655u;
+    UINT32 scratch = base + INTEL_RING_BYTES + INTEL_RING_SCRATCH;
+    UINT32 cmds[] = {INTEL_MI_NOOP, INTEL_MI_STORE_DWORD_IMM, scratch, 0u, magic};
+    volatile UINT32 *cpu_scratch = (volatile UINT32 *)(UINTN)(g_aperture_va + scratch);
+
+    if (gpu_ring_submit(cmds, sizeof(cmds) / sizeof(cmds[0])) != 0) {
+      return -1;
+    }
+    if (gpu_wait32(cpu_scratch, ~0u, magic, INTEL_RING_TIMEOUT_US) != 0) {
+      g_ring_ready = 0;
+      kputs("[GPU] ring timeout waiting for scratch magic\n");
+      return -1;
+    }
+    kputs("[GPU] ring selftest ok magic=");
+    kputs_hex(magic);
+    kputs("\n");
+  }
+#endif
   return 0;
 }
