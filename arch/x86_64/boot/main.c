@@ -1186,7 +1186,11 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   if (g_boot_ui_visible) {
     stage3_menu();
   } else if (shared_mem_get() != 0) {
-    shared_mem_get()->boot_mode = SHM_BOOT_MODE_QUIET;
+    /* The medium's marker files are a boot request, not a menu feature:
+     * INSTALL.YES must reach the installer with no Shift held. */
+    if (!stage3_apply_boot_markers()) {
+      shared_mem_get()->boot_mode = SHM_BOOT_MODE_QUIET;
+    }
   }
   boot_timeline("stage3 menu done");
 
