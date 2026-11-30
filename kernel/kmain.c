@@ -303,6 +303,28 @@ static volatile UINT8 *g_hpet;
 static UINT64 g_hpet_period;
 static UINT64 g_hpet_mask;
 
+#if CONFIG_NOVUS_SMEP_SMAP
+static void cpu_enable_smep_smap(void) {
+  UINT32 max_leaf, features;
+  const UINT32 mask = (1u << 7) | (1u << 20);
+  UINT64 cr4;
+
+  cpuid(0, 0, &max_leaf, 0, 0, 0);
+  if (max_leaf < 7u) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
+    return;
+  }
+  cpuid(7, 0, 0, &features, 0, 0);
+  if ((features & mask) != mask) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
+    return;
+  }
+  cr4 = cpu_read_cr4() | CPU_CR4_SMEP | CPU_CR4_SMAP;
+  __asm__ volatile("clac; mov %0, %%cr4" : : "r"(cr4) : "memory");
+  kputs("[CPU] SMEP/SMAP enabled\n");
+}
+#endif
+
 static UINT64 hpet_ticks(void) {
   if (g_hpet_mask == 0xffffffffu) {
     return *(volatile UINT32 *)(g_hpet + HPET_COUNTER_OFFSET);
@@ -926,6 +948,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   mm_selftest();
   kbm(4u, 0x00u, 0xFFu, 0xFFu); /* cyan: kernel CR3 installed */
   novus_timeline("mm init");
+#if CONFIG_NOVUS_SMEP_SMAP
+  cpu_enable_smep_smap();
+#endif
   hpet_init(mmap_addr, map_size, desc_size);
 
   heap_init();

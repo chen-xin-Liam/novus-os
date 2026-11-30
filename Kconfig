@@ -25,6 +25,13 @@ config NOVUS_BOOT_VGA
 	help
 	  Enable VGA text-mode output during early boot.
 
+config NOVUS_SMEP_SMAP
+	bool "Enable experimental SMEP and SMAP"
+	default n
+	help
+	  Enable both supervisor protections on a CPU that supports them.
+	  The active user address space is accessed through bounded SMAP windows.
+
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y

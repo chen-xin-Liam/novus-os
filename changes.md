@@ -1875,3 +1875,14 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 exit=0，三个产物刷新。通过现有 objcopy 和 xxd 路径链接 k_app_imgview。Rust 栈仅保留路径与元数据，解码使用 2 MiB 固定工作区、512 KiB 输入与 640 KiB 像素映射。
 
 **未做·未验证** QEMU 在 nsh 执行 imgview，在窗口输入 JPEG 路径并回车，查看 [APP] imgview: JPEG decoded。缩放窗口检查居中，输入损坏 JPEG 检查错误行。输入超过 512 KiB、维度超过 4096 或超出工作区预算时拒绝解码。
+
+
+## B-78 — 增加默认关闭的 SMEP/SMAP 开关
+
+**为什么** 内核需要可选的用户页取指与数据访问隔离，便于逐步验收。
+
+**做法** 默认 n。打开后在 kmain 新页表安装后检查 CPUID，支持两项时先 CLAC，再置 CR4.SMEP 和 CR4.SMAP。vm.c 的 vm_smap_copy_active 在中断屏蔽的单页复制中配对 STAC/CLAC，trap.c 的 user_copy 和 user_read_byte 在按任务页表校验后复用该入口。外部地址空间和加载器继续访问 supervisor physmap。SYSCALL 的 FMASK 加 AC，trap_dispatch 开始时清 AC。
+
+**验证** 分别构建 y 和默认 n，固定构建脚本均返回 exit=0，最终三个产物刷新为默认配置。检查开启对象中的 STAC/CLAC 和编译标志。
+
+**未做·未验证** 未开启验证，请人类在 QEMU 里开开关跑一次。使用支持两项特性的 CPU 模型，核对 [CPU] SMEP/SMAP enabled、桌面和 nsh 文件及 IPC 操作。当前以运行调度器的核心为范围，未来 AP 承载用户任务时须在各核启用。

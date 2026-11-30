@@ -12,6 +12,10 @@
 #include "vm.h"
 #include "mm.h"
 #include "pmm.h"
+#if CONFIG_NOVUS_SMEP_SMAP
+#include "cpu.h"
+#include "irq.h"
+#endif
 
 #define PTE_P 0x0000000000000001ULL
 #define PTE_W 0x0000000000000002ULL
@@ -309,6 +313,26 @@ int vm_user_access(vm_space_t *sp, UINT64 va, int write) {
   if ((e & (PTE_P | PTE_U)) != (PTE_P | PTE_U) || (write && !(e & PTE_W))) return 0;
   return 1;
 }
+
+#if CONFIG_NOVUS_SMEP_SMAP
+int vm_smap_copy_active(UINT64 cr3, UINT64 va, void *buf, UINT64 len,
+                        int to_user) {
+  void *user = (void *)(UINTN)va;
+  void *dst = to_user ? user : buf;
+  const void *src = to_user ? buf : user;
+  UINT64 flags;
+
+  if ((cpu_read_cr4() & CPU_CR4_SMAP) == 0u ||
+      ((mm_get_cr3() ^ cr3) & ~0xfffULL) != 0u) return 0;
+  /* Keep interrupts disabled for the exact user-memory access. No C
+   * function, validation, logging or scheduler code runs with AC set. */
+  flags = irq_save();
+  __asm__ volatile("stac; rep movsb; clac"
+                   : "+D"(dst), "+S"(src), "+c"(len) : : "memory", "cc");
+  irq_restore(flags);
+  return 1;
+}
+#endif
 
 void vm_switch_cr3(UINT64 cr3) {
   if ((mm_get_cr3() & ~0xFFFULL) == (cr3 & ~0xFFFULL)) {

@@ -47,6 +47,9 @@
 #include "net_http.h"
 #include "panic.h"
 #include "klog.h"
+#if CONFIG_NOVUS_SMEP_SMAP
+#include "cpu.h"
+#endif
 #include "nksym.h"
 
 /* Syscall numbers (README part 8: one table, one ABI). */
@@ -153,6 +156,9 @@ static int user_read_byte(UINT64 cr3, UINT64 va, UINT8 *out) {
   if (phys == 0) {
     return -1;
   }
+#if CONFIG_NOVUS_SMEP_SMAP
+  if (vm_smap_copy_active(cr3, va, out, 1u, 0)) return 0;
+#endif
   *out = *(const UINT8 *)phys_to_virt(phys);
   return 0;
 }
@@ -223,6 +229,12 @@ int user_copy(UINT64 cr3, UINT64 va, void *buf, UINT64 len, int to_user) {
     if (phys == 0) {
       return -1;
     }
+#if CONFIG_NOVUS_SMEP_SMAP
+    if (vm_smap_copy_active(cr3, va + done, p + done, chunk, to_user)) {
+      done += chunk;
+      continue;
+    }
+#endif
     k = (UINT8 *)phys_to_virt(phys + off);
     if (to_user) {
       memcpy(k, p + done, chunk);
@@ -1416,6 +1428,11 @@ static void trap_exception(trap_frame_t *f) {
 }
 
 UINT64 trap_dispatch(trap_frame_t *f) {
+#if CONFIG_NOVUS_SMEP_SMAP
+  /* IDT entry preserves AC in the live flags. The saved user flags stay
+   * intact for iret, but kernel dispatch always starts with AC clear. */
+  cpu_clear_ac();
+#endif
   if (f->vector == IDT_SYSCALL_MARK) {
     syscall_dispatch(f);
   } else if (f->vector == IDT_WOW32_MARK) {

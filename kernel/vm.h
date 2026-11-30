@@ -63,6 +63,13 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot);
 
 /* Physical page backing `va`, or 0 when unmapped. */
 UINT64 vm_translate(vm_space_t *sp, UINT64 va);
+
+#if CONFIG_NOVUS_SMEP_SMAP
+/* Copy an already validated page span. Returns 1 if the caller's active
+ * SMAP mapping was used, 0 if it must use the supervisor physmap alias. */
+int vm_smap_copy_active(UINT64 cr3, UINT64 va, void *buf, UINT64 len,
+                        int to_user);
+#endif
 int vm_user_access(vm_space_t *sp, UINT64 va, int write);
 
 /* Pages this space owns: its private tables plus the user leaves in them.

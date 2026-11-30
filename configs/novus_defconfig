@@ -64,6 +64,7 @@ CONFIG_NOVUS_SCHED=y
 CONFIG_NOVUS_IRQ=y
 # Intentional ring-0 page fault after switching to the kernel page tables.
 CONFIG_NOVUS_TRAP_PF_SELFTEST=n
+CONFIG_NOVUS_SMEP_SMAP=n
 
 # M9: Win32 compatibility prototype (PE32+ loader, SYS_WIN32, simulated
 # registry). Requires CONFIG_NOVUS_SCHED.

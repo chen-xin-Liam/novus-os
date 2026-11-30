@@ -368,7 +368,11 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   msr_write(MSR_STAR,
             ((UINT64)GDT_SEL_KCODE << 32) | ((UINT64)GDT_SEL_UCODE << 48));
   msr_write(MSR_LSTAR, (UINT64)(UINTN)syscall_entry);
+#if CONFIG_NOVUS_SMEP_SMAP
+  msr_write(MSR_FMASK, 0x200u | 0x400u | (1u << 18)); /* IF, DF and AC */
+#else
   msr_write(MSR_FMASK, 0x200u | 0x400u); /* IF and DF */
+#endif
   kputs("[SCHED] syscall gate at ");
   kputs_hex((UINT64)(UINTN)syscall_entry);
   kputs("\n");
