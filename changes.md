@@ -1765,3 +1765,13 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态核对了命令长度、qword 对齐、环回和等待上限。
 
 **未做·未验证** Broadwell 真机看 `[GPU] ring selftest ok magic=0x000000004E4F5655`。若出现 `[GPU] ring skipped:` 或 `[GPU] ring timeout …`，保存原因及后续桌面启动日志。Gen9 及之后的提交模式未接入。
+
+## B-60 — 用 Intel BCS 搬一张 64×64 棋盘
+
+**为什么** scratch 写入证明命令流在运行。2D 路径还需要验证 surface 寻址、像素格式和拷贝完成顺序。
+
+**做法** 在私有 GGTT 窗口里映射两张 32 位、256 字节 pitch 的 64×64 vidmem，通过 CPU aperture 写入两色棋盘并清空目标。提交 Gen8 十 dword `XY_SRC_COPY_BLT`，加 `MI_FLUSH_DW` 的 GGTT 完成标记。HEAD 和完成标记都到位以后，从目标 aperture 读回跨行的四个像素。失败时输出一行 `[GPU] 2d blit skipped: …`，软件绘制继续。参考 [Intel Broadwell Blitter PRM](https://cdrdv2-public.intel.com/690807/intel-gfx-prm-osrc-bdw-vol-10-blitter.pdf) 和 [i915 Gen8 中的 MI_FLUSH_DW](https://github.com/torvalds/linux/blob/v4.14/drivers/gpu/drm/i915/intel_lrc.c)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。只验证了编译与代码自洽。
+
+**未做·未验证** 未在真机验证。Broadwell 串口应见 `[GPU] 2d blit selftest ok 64x64`。若出现 `2d blit skipped:`，保留原因并确认软件绘制继续。无 Intel GPU 的 QEMU 跳过 BCS 自检。

@@ -61,6 +61,18 @@
 #define INTEL_MI_NOOP              0u
 #define INTEL_MI_STORE_DWORD_IMM   ((0x20u << 23) | (1u << 22) | 2u)
 
+/* Broadwell PRM XY_SRC_COPY_BLT / MI_FLUSH_DW; 64-bit operand addresses. */
+#define INTEL_XY_SRC_COPY_BLT      ((2u << 29) | (0x53u << 22) | 8u)
+#define INTEL_BLT_WRITE_RGBA       (3u << 20)
+#define INTEL_BLT_DEPTH_32         (3u << 24)
+#define INTEL_BLT_ROP_SRC_COPY     (0xccu << 16)
+#define INTEL_MI_FLUSH_DW          ((0x26u << 23) | 2u)
+#define INTEL_MI_FLUSH_DW_STOREDW  (1u << 14)
+#define INTEL_MI_FLUSH_DW_USE_GTT  (1u << 2)
+#define INTEL_BLT_SIDE             64u
+#define INTEL_BLT_PITCH            (INTEL_BLT_SIDE * sizeof(UINT32))
+#define INTEL_BLT_BYTES            (INTEL_BLT_SIDE * INTEL_BLT_PITCH)
+
 typedef struct {
   UINT16    id;
   UINT32    gen;
@@ -118,6 +130,8 @@ static UINT32     g_ring_tail;
 static int        g_ring_ready;
 static int        g_ring_attempted;
 static int        g_ring_busy;
+static int        g_blit_attempted;
+static int        g_blit_ready;
 
 static const intel_id_t *lookup(UINT16 id) {
   UINT32 i;
@@ -600,4 +614,79 @@ int gpu_ring_init(void) {
   }
 #endif
   return 0;
+}
+
+static UINT32 blit_src_va(void) {
+  return (UINT32)(g_ggtt_base + INTEL_RING_BYTES + MM_PAGE_SIZE);
+}
+
+static volatile UINT32 *gpu_aperture_ptr(UINT32 va) {
+  return (volatile UINT32 *)(UINTN)(g_aperture_va + va);
+}
+
+static int blit_submit(UINT32 w, UINT32 h) {
+  const UINT32 magic = 0x424c4954u;
+  UINT32 scratch = (UINT32)(g_ggtt_base + INTEL_RING_BYTES + INTEL_RING_SCRATCH);
+  volatile UINT32 *done = gpu_aperture_ptr(scratch);
+  UINT32 src = blit_src_va();
+  UINT32 cmds[] = {
+    INTEL_XY_SRC_COPY_BLT | INTEL_BLT_WRITE_RGBA,
+    INTEL_BLT_DEPTH_32 | INTEL_BLT_ROP_SRC_COPY | INTEL_BLT_PITCH,
+    0u, (h << 16) | w,                    /* destination bounds */
+    src + INTEL_BLT_BYTES, 0u,             /* destination GGTT address */
+    0u, INTEL_BLT_PITCH,                   /* source origin and pitch */
+    src, 0u,                              /* source GGTT address */
+    INTEL_MI_FLUSH_DW | INTEL_MI_FLUSH_DW_STOREDW,
+    scratch | INTEL_MI_FLUSH_DW_USE_GTT, 0u, magic
+  };
+
+  *done = 0;
+  /* HEAD can reach TAIL before the writes are visible to the CPU. Wait
+   * separately for the flush's post-sync write before reading the surface. */
+  if (gpu_ring_submit(cmds, sizeof(cmds) / sizeof(cmds[0])) != 0) {
+    return -1;
+  }
+  return gpu_wait32(done, ~0u, magic, INTEL_RING_TIMEOUT_US);
+}
+
+static UINT32 blit_test_pixel(UINT32 i) {
+  return (((i % INTEL_BLT_SIDE) / 8u) ^ ((i / INTEL_BLT_SIDE) / 8u)) & 1u
+      ? 0xff2475b5u : 0xffe9923cu;
+}
+
+void intel_gpu_blit_init(void) {
+  static const UINT32 samples[] = {0u, 9u, 32u * 64u + 33u, 4095u};
+  volatile UINT32 *src, *dst;
+  UINT32 i;
+
+  if (gpu_vendor() != GPU_VENDOR_INTEL || g_blit_attempted) {
+    return;
+  }
+  g_blit_attempted = 1;
+  if (!g_ring_ready) {
+    kputs("[GPU] 2d blit skipped: BCS ring unavailable\n");
+    return;
+  }
+  if (gpu_bind_buffer(blit_src_va(), 2u * INTEL_BLT_BYTES) != 0) {
+    kputs("[GPU] 2d blit skipped: surface allocation\n");
+    return;
+  }
+  src = gpu_aperture_ptr(blit_src_va());
+  dst = gpu_aperture_ptr(blit_src_va() + INTEL_BLT_BYTES);
+  for (i = 0; i < INTEL_BLT_SIDE * INTEL_BLT_SIDE; i++) {
+    src[i] = blit_test_pixel(i);
+    dst[i] = 0;
+  }
+  if (blit_submit(INTEL_BLT_SIDE, INTEL_BLT_SIDE) != 0) {
+    kputs("[GPU] 2d blit skipped: submission or completion failed\n");
+    return;
+  }
+  for (i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+    if (dst[samples[i]] != blit_test_pixel(samples[i])) {
+      kputs("[GPU] 2d blit skipped: pixel readback mismatch\n");
+      return;
+    }
+  }
+  g_blit_ready = 1;
+  kputs("[GPU] 2d blit selftest ok 64x64\n");
 }
