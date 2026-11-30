@@ -27,6 +27,8 @@ pub const REQ_SPAWN_NAME: u16 = 0x030E;
 pub const REQ_LANG: u16 = 0x030F;
 pub const REQ_DISPLAY: u16 = 0x0318;
 pub const REQ_NCSI: u16 = 0x031A;
+pub const REQ_INSTALL: u16 = 0x031F;
+pub const RSP_INSTALL: u16 = 0x0320;
 
 /// One graphics output, as the firmware described it.
 #[repr(C)]
@@ -619,4 +621,14 @@ pub fn spawn_name(port: u64, name: &str) -> Option<i32> {
     }
     p[..n].copy_from_slice(&bytes[..n]);
     query(port, REQ_SPAWN_NAME, &p, RSP_OK)?.read::<i32>()
+}
+
+/// Whether the boot stage staged SYSTEM.IMG and ESP.IMG. Callers use this
+/// before offering the installer, so an installed disk never shows an entry
+/// that can only fail.
+pub fn install_available(port: u64) -> bool {
+    match query(port, REQ_INSTALL, &[], RSP_INSTALL) {
+        Some(m) => m.read::<u32>().unwrap_or(0) != 0,
+        None => false,
+    }
 }

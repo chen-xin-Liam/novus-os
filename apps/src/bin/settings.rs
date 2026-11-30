@@ -101,6 +101,7 @@ struct State {
     confirm_pid: u64,
     confirm_left: u32,
     note: &'static str,
+    install_ok: bool,
     svc: i64,
     updates: [sys::UpdateInfo; MAX_ROWS],
     n_updates: usize,
@@ -209,11 +210,14 @@ fn page_system(w: &mut wm::Win, s: &State) {
     kv(w, CONTENT_X + 14, 168, "显示", show.str());
     kv(w, CONTENT_X + 14, 194, "输入", "PS/2 键盘与鼠标");
 
-    /* Install entry: only meaningful on a live medium, where the boot
-     * stage staged the payloads. The app itself refuses with a note when
-     * that is not the case, so the button can stay. */
-    button(w, CONTENT_X + CONTENT_W - 148, 196, 132, 26, "打开安装程序",
-           s.accent, false, false);
+    /* Install entry: only on a live medium, where the boot stage staged
+     * SYSTEM.IMG and ESP.IMG. On an installed disk there is nothing to copy,
+     * so the entry is hidden instead of offering a button that can only
+     * fail. */
+    if s.install_ok {
+        button(w, CONTENT_X + CONTENT_W - 148, 196, 132, 26, "打开安装程序",
+               s.accent, false, false);
+    }
 
     /* Display outputs: one row per monitor the firmware offered. The
      * preferred timing comes from the display's EDID; the link type says
@@ -575,7 +579,7 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
             ui::MenuItem::new(ui::l("关于", "About"), 15, 0),
         ]);
-    } else {
+    } else if s.install_ok {
         menu.set(&[
             ui::MenuItem::new(ui::l("刷新状态", "Refresh status"), 1, 0),
             ui::MenuItem::new(ui::l("打开安装程序", "Open installer"), 2, 0),
@@ -585,8 +589,16 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("应用", "Apps"), 13, 0),
             ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
         ]);
+    } else {
+        menu.set(&[
+            ui::MenuItem::new(ui::l("刷新状态", "Refresh status"), 1, 0),
+            ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
+            ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
+            ui::MenuItem::new(ui::l("个性化", "Personalization"), 12, 0),
+            ui::MenuItem::new(ui::l("应用", "Apps"), 13, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
+        ]);
     }
-    let _ = s;
     menu.open(x, y, CW, CH);
 }
 
@@ -664,6 +676,7 @@ pub extern "C" fn _start() -> ! {
         confirm_pid: 0,
         confirm_left: 0,
         note: "",
+        install_ok: false,
         svc: 0,
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
         n_updates: 0,
@@ -676,6 +689,7 @@ pub extern "C" fn _start() -> ! {
         s.mode = t.mode;
     }
     s.displays = sinfo::display(sys_port).unwrap_or(s.displays);
+    s.install_ok = sinfo::install_available(sys_port);
     load_stats(sys_port, &mut s.st);
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
     draw(&mut win, &s, &menu);
@@ -773,6 +787,9 @@ pub extern "C" fn _start() -> ! {
             if s.page == Page::System || s.page == Page::Apps {
                 load_stats(sys_port, &mut s.st);
                 s.n_tasks = load_tasks(sys_port, &mut s.tasks);
+                if s.page == Page::System {
+                    s.install_ok = sinfo::install_available(sys_port);
+                }
                 draw(&mut win, &s, &menu);
             } else if s.page == Page::Update {
                 s.svc = sys::update_status();
@@ -799,6 +816,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             if y >= top as i32 && y < (top + 40) as i32 {
                 s.page = *p;
                 s.note = "";
+                if *p == Page::System {
+                    s.install_ok = sinfo::install_available(sys_port);
+                }
                 if *p == Page::Update {
                     s.svc = sys::update_status();
                     let n = sys::update_list(&mut s.updates);
@@ -818,9 +838,11 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             if x >= bx as i32 && x < (bx + 132) as i32
                 && y >= by as i32 && y < (by + 26) as i32
             {
-                match sinfo::spawn_name(sys_port, "setup") {
-                    Some(0) | Some(-100) => s.note = "安装程序已启动",
-                    _ => s.note = "安装载荷未就绪：需要从安装介质启动",
+                if s.install_ok {
+                    match sinfo::spawn_name(sys_port, "setup") {
+                        Some(0) | Some(-100) => s.note = "安装程序已启动",
+                        _ => {}
+                    }
                 }
             } else if x >= (CONTENT_X + 300) as i32 && y >= 300 && y < 320 {
                 s.note = "内存数据来自内核分页器";

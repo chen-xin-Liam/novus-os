@@ -23,6 +23,7 @@
 #include "nd_lang.h"
 #include "lang.h"
 #include "mountcfg.h"
+#include "install.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -591,6 +592,14 @@ static void req_spawn_name(const ipc_msg_t *m) {
   }
 }
 
+/* The settings app asks before it draws the installer entry, so a machine
+ * booted from an installed disk never offers a button that can only fail. */
+static void req_install(const ipc_msg_t *m) {
+  UINT32 available = install_available() ? 1u : 0u;
+
+  answer(m, SYSINFO_RSP_INSTALL, &available, sizeof(available));
+}
+
 /* ---- device manager --------------------------------------------------- */
 
 /* The whole tree, three nodes per reply. Paging starts at index 0, which is
@@ -714,6 +723,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_SPAWN_NAME:
     req_spawn_name(m);
+    break;
+  case SYSINFO_REQ_INSTALL:
+    req_install(m);
     break;
   case SYSINFO_REQ_LANG:
     req_lang(m);

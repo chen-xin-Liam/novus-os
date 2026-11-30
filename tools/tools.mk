@@ -98,6 +98,10 @@ ESP_TPL   := out/esp-tpl.img
 ESP_IMG   := out/esp.img
 NOVUS_IMG := out/novus.img
 ISO_IMG   := out/novus-live.iso
+INSTALL_ESP_IMG  := out/esp-install.img
+INSTALL_ISO_IMG  := out/novus-install.iso
+INSTALL_MARKER   := out/INSTALL.YES
+INSTALL_TARGET   := out/install-target.img
 NKM_TEST_H := security/nkm/nkm_test_module.h
 DISK_IMG  := out/novus-disk.img
 
@@ -548,6 +552,41 @@ check-rootfs: $(NOVUS_IMG) $(ESP_TPL) $(ESP_IMG) $(ISO_IMG)
 
 run-iso: iso
 	scripts/run-iso.sh "$(MEM)"
+
+# Installer test harness: a live ISO that carries the unattended INSTALL.YES
+# marker, plus a blank 5 GiB disk the wizard may overwrite. The marker and
+# target are kept out of the normal ISO so `make run-iso` still boots a live
+# desktop. Both files are sparse/empty until the installer writes them.
+$(INSTALL_MARKER): | out
+	: > $@
+
+$(INSTALL_ESP_IMG): $(MKFAT) $(INSTALL_MARKER) out/NOVUS.EFI $(NOVUS_IMG) \
+			$(ESP_TPL) $(NKM_MOD) $(WPKG_IMG) \
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
+	$(MKFAT) $@ $(ESP_SIZE_MB) \
+	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	    $(NOVUS_IMG):SYSTEM.IMG \
+	    $(ESP_TPL):ESP.IMG \
+	    $(NKM_MOD):TEST.NKM \
+	    $(WPKG_IMG):WPAPERS.PKG \
+	    $(INSTALL_MARKER):INSTALL.YES \
+	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+
+$(INSTALL_ISO_IMG): $(MKISO) $(INSTALL_ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) \
+			$(ESP_TPL) | out
+	$(MKISO) $@ $(INSTALL_ESP_IMG) NOVUS_LIVE \
+	    --file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	    --file SYSTEM.IMG $(NOVUS_IMG) \
+	    --file ESP.IMG $(ESP_TPL)
+
+$(INSTALL_TARGET): | out
+	truncate -s 5G $@
+
+iso-install: $(INSTALL_ISO_IMG)
+	@echo "iso-install: $(INSTALL_ISO_IMG) ($(shell wc -c < $(INSTALL_ISO_IMG) 2>/dev/null || echo 0) bytes)"
+
+run-install: iso-install $(INSTALL_TARGET)
+	scripts/run-iso.sh "$(MEM)" "$(INSTALL_TARGET)" "$(INSTALL_ISO_IMG)"
 
 # A complete bootable disk: GPT, ESP and the NovusFS system partition,
 # the same layout the live installer writes. Built here so a device or an
