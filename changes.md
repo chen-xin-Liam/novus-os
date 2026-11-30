@@ -1745,3 +1745,13 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态沿启动和桌面 tick 核对了同一个枚举游标。
 
 **未做·未验证** QEMU 用一台 `qemu-xhci` 接 `usb-kbd` 和 `usb-tablet`，预期两个不同端口各有一行 `[USB] probe port … controller=… ok`，随后恰一行 `[USB] hub scan done: ccs=0x0000000000000002 cn=0x0000000000000002 …`。若需刻意覆盖续跑，可在测试构建里缩短 `usb_hub_probe_all()` 的 700 ms 切片，看到 `[USB] port pass continues in the input tick` 后仍应出现最终汇总。既有的静默控制器和设备容量上限仍可提前结束扫描，出现失败行时要按端口排查。
+
+## B-58 — 在 Intel GGTT 保留一页 PTE 并验证 vidmem 映射
+
+**为什么** P1 已能映射 PCI 窗口，GPU 仍需要 GGTT 才能访问驱动分配的 vidmem。Gen8/9 的全局表由固件在 GSM 中预留。硬件通过 BAR0 的 GTTADR 别名接受 PTE 写入。
+
+**做法** 沿用 P1 顺序。按 PCI GGC/GGMS 核对表大小，在首 64 MiB CPU aperture 内从高地址保留一页全零的 64 位 PTE（覆盖 2 MiB GPU VA）。填入 Present、RW 和物理地址，读回并通过 `GFX_FLSH_CNTL_GEN6` 使 GGTT TLB 失效。自检映射一页 vidmem，核对 Present 和地址，解除后确认 Present 为 0。清除无法确认时保留底层页。非 Intel 静默跳过，其他 Intel 代际或找不到空窗口时保留软件路径。参考 [Broadwell PRM Vol. 5](https://www.x.org/docs/intel/BDW/intel-gfx-prm-osrc-bdw-vol05-memory_views_0.pdf)、[i915 GGTT](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/i915_gem_gtt.c) 与 [i915 寄存器](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/i915_reg.h)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。编译及静态核对通过。
+
+**未做·未验证** 真机看 `[GPU] GGTT selftest ok base=…`，或收集 `GGTT skipped:` / `GGTT selftest failed:` 的原因。在无 Intel GPU 的 QEMU 上应继续正常进桌面，且无 GGTT 自检输出。

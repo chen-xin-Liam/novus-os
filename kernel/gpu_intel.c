@@ -15,6 +15,20 @@
 #include "gpu_intel.h"
 #include "pci.h"
 #include "mm.h"
+#include "vidmem.h"
+
+/* BDW PRM Vol. 5 and i915 gen8 GGTT / GFX_FLSH_CNTL_GEN6. */
+#define INTEL_GGC                  0x50u     /* PCI GGC / SNB_GMCH_CTRL */
+#define INTEL_GGC_GGMS_SHIFT       6u
+#define INTEL_GGC_GGMS_MASK        3u
+#define INTEL_GFX_FLSH_CNTL_GEN6   0x101008u /* GGTT TLB invalidate */
+#define INTEL_GFX_FLSH_CNTL_EN     1u
+#define INTEL_APERTURE_MAP_BYTES   (64u * 1024u * 1024u)
+#define INTEL_GGTT_PRESENT         (1ULL << 0)
+#define INTEL_GGTT_RW              (1ULL << 1)
+#define INTEL_GGTT_ADDR            0x0000007FFFFFF000ULL /* low 39-bit DMA */
+#define INTEL_GGTT_WINDOW          ((MM_PAGE_SIZE / sizeof(UINT64)) * MM_PAGE_SIZE)
+#define INTEL_VIDMEM_OWNER         0u        /* kernel-owned surfaces */
 
 typedef struct {
   UINT16    id;
@@ -64,6 +78,10 @@ static UINT64     g_mmio_va;
 static UINT64     g_aperture_va;
 static UINT64     g_stolen_phys;
 static UINT64     g_stolen_bytes;
+static volatile UINT64 *g_ggtt_page;
+static UINT64     g_ggtt_base;
+static int        g_ggtt_result = -1;
+static int        g_ggtt_attempted;
 
 static const intel_id_t *lookup(UINT16 id) {
   UINT32 i;
@@ -153,8 +171,8 @@ void intel_gpu_init(void) {
   if (g_ready && aper_phys != 0u && aper_bytes >= 4096u) {
     /* Only the first 64 MiB is mapped: that is more than enough for a GTT
      * plus a few frame buffers, and keeps the devmap window bounded. */
-    if (aper_bytes > 64u * 1024u * 1024u) {
-      aper_bytes = 64u * 1024u * 1024u;
+    if (aper_bytes > INTEL_APERTURE_MAP_BYTES) {
+      aper_bytes = INTEL_APERTURE_MAP_BYTES;
     }
     g_aperture_va = (UINT64)(UINTN)mm_map_phys(aper_phys, aper_bytes,
                                                MM_MAP_WC);
@@ -193,3 +211,155 @@ UINT64 intel_gpu_mmio(void) { return g_mmio_va; }
 UINT64 intel_gpu_aperture(void) { return g_aperture_va; }
 UINT64 intel_gpu_stolen_phys(void) { return g_stolen_phys; }
 UINT64 intel_gpu_stolen_bytes(void) { return g_stolen_bytes; }
+
+static volatile UINT32 *intel_reg(UINT32 offset) {
+  return (volatile UINT32 *)(UINTN)(g_mmio_va + offset);
+}
+
+static int ggtt_range(UINT64 vaddr, UINT64 len) {
+  return g_ggtt_page != 0 && vaddr >= g_ggtt_base && len != 0u &&
+         ((vaddr | len) & (MM_PAGE_SIZE - 1u)) == 0u &&
+         len <= INTEL_GGTT_WINDOW &&
+         vaddr - g_ggtt_base <= INTEL_GGTT_WINDOW - len;
+}
+
+static void ggtt_invalidate(volatile UINT64 *last) {
+  volatile UINT32 *flush = intel_reg(INTEL_GFX_FLSH_CNTL_GEN6);
+
+  (void)*last;                 /* post the PTE writes before invalidation */
+  *flush = INTEL_GFX_FLSH_CNTL_EN;
+  (void)*flush;
+}
+
+int gpu_ggtt_map(UINT64 vaddr, UINT64 phys, UINT64 len) {
+  volatile UINT64 *ptes;
+  UINT64 i, count;
+
+  if (!ggtt_range(vaddr, len) || phys == 0u || (phys & ~INTEL_GGTT_ADDR) != 0u ||
+      len - MM_PAGE_SIZE > INTEL_GGTT_ADDR - phys) {
+    return -1;
+  }
+  ptes = g_ggtt_page + (vaddr - g_ggtt_base) / MM_PAGE_SIZE;
+  count = len / MM_PAGE_SIZE;
+  for (i = 0; i < count; i++) {
+    if (ptes[i] != 0u) {
+      return -1;
+    }
+  }
+  for (i = 0; i < count; i++) {
+    ptes[i] = (phys + i * MM_PAGE_SIZE) | INTEL_GGTT_PRESENT | INTEL_GGTT_RW;
+  }
+  ggtt_invalidate(&ptes[count - 1u]);
+  for (i = 0; i < count; i++) {
+    if ((ptes[i] & (INTEL_GGTT_ADDR | INTEL_GGTT_PRESENT)) !=
+        ((phys + i * MM_PAGE_SIZE) | INTEL_GGTT_PRESENT)) {
+      (void)gpu_ggtt_unmap(vaddr, len);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int gpu_ggtt_unmap(UINT64 vaddr, UINT64 len) {
+  volatile UINT64 *ptes;
+  UINT64 i, count;
+
+  if (!ggtt_range(vaddr, len)) {
+    return -1;
+  }
+  ptes = g_ggtt_page + (vaddr - g_ggtt_base) / MM_PAGE_SIZE;
+  count = len / MM_PAGE_SIZE;
+  for (i = 0; i < count; i++) {
+    ptes[i] = 0u;
+  }
+  ggtt_invalidate(&ptes[count - 1u]);
+  for (i = 0; i < count; i++) {
+    if ((ptes[i] & INTEL_GGTT_PRESENT) != 0u) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int ggtt_reserve(void) {
+  pci_dev_t dev;
+  UINT16 ggc;
+  UINT32 ggms;
+  UINT64 bar_bytes = gpu_mmio_bytes();
+  UINT64 gtt_offset = bar_bytes / 2u; /* GTTADR in upper half of GTTMMADR */
+  UINT64 limit = gpu_aperture_bytes();
+  volatile UINT64 *table;
+
+  if (!g_ready || (g_gen != INTEL_GEN8 && g_gen != INTEL_GEN9) ||
+      g_aperture_va == 0u || gtt_offset < INTEL_GFX_FLSH_CNTL_GEN6 + 4u ||
+      pci_find(GPU_VENDOR_INTEL, g_device, &dev) != 0 ||
+      dev.bar64[0] != gpu_mmio_phys()) {
+    return -1;
+  }
+  ggc = pci_read16(dev.bus, dev.dev, dev.func, INTEL_GGC);
+  ggms = (ggc >> INTEL_GGC_GGMS_SHIFT) & INTEL_GGC_GGMS_MASK;
+  if (ggc == 0xFFFFu || ggms == 0u || (1ULL << (20u + ggms)) > gtt_offset) {
+    return -1;
+  }
+  if (limit > INTEL_APERTURE_MAP_BYTES) {
+    limit = INTEL_APERTURE_MAP_BYTES;
+  }
+  /* Nonzero GGMS supplies at least 1 GiB of GPU VA, so the CPU aperture
+   * cap above also bounds our search inside the actual GGTT. */
+  table = (volatile UINT64 *)(UINTN)(g_mmio_va + gtt_offset);
+  limit &= ~(INTEL_GGTT_WINDOW - 1u);
+  while (limit > INTEL_GGTT_WINDOW) {
+    UINT64 i;
+    volatile UINT64 *page;
+
+    limit -= INTEL_GGTT_WINDOW;
+    page = table + limit / MM_PAGE_SIZE;
+    for (i = 0; i < MM_PAGE_SIZE / sizeof(UINT64) && page[i] == 0u; i++) {
+    }
+    if (i == MM_PAGE_SIZE / sizeof(UINT64)) {
+      g_ggtt_page = page;
+      g_ggtt_base = limit;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+int gpu_ggtt_init(void) {
+  vidmem_handle_t scratch;
+  const vidmem_obj_t *obj;
+  int mapped, cleared;
+
+  if (gpu_vendor() != GPU_VENDOR_INTEL || g_ggtt_attempted) {
+    return g_ggtt_result;
+  }
+  g_ggtt_attempted = 1;
+  if (ggtt_reserve() != 0) {
+    kputs("[GPU] GGTT skipped: no supported empty window\n");
+    return -1;
+  }
+  scratch = vidmem_alloc(INTEL_VIDMEM_OWNER, MM_PAGE_SIZE, 0);
+  obj = vidmem_get(scratch);
+  if (obj == 0) {
+    g_ggtt_page = 0;
+    kputs("[GPU] GGTT selftest failed: scratch allocation\n");
+    return -1;
+  }
+  /* Map checks the read-back address and Present, unmap checks Present=0. */
+  mapped = gpu_ggtt_map(g_ggtt_base, obj->phys, MM_PAGE_SIZE);
+  cleared = gpu_ggtt_unmap(g_ggtt_base, MM_PAGE_SIZE);
+  if (cleared == 0) {
+    (void)vidmem_release(scratch, INTEL_VIDMEM_OWNER);
+  }
+  if (mapped != 0 || cleared != 0) {
+    /* If the PTE could not be cleared, keep its backing pinned. */
+    g_ggtt_page = 0;
+    kputs("[GPU] GGTT selftest failed: PTE readback\n");
+    return -1;
+  }
+  g_ggtt_result = 0;
+  kputs("[GPU] GGTT selftest ok base=");
+  kputs_hex(g_ggtt_base);
+  kputs("\n");
+  return 0;
+}

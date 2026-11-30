@@ -42,4 +42,11 @@ UINT64 intel_gpu_aperture(void);
 UINT64 intel_gpu_stolen_phys(void);
 UINT64 intel_gpu_stolen_bytes(void);
 
+/* Boot-time, serialized ownership of a page of GGTT entries in BAR0.
+ * Addresses and lengths are 4 KiB aligned. The caller pins the DMA backing
+ * until successful unmap and must stop GPU use of the range before unmap. */
+int gpu_ggtt_init(void);
+int gpu_ggtt_map(UINT64 vaddr, UINT64 phys, UINT64 len);
+int gpu_ggtt_unmap(UINT64 vaddr, UINT64 len);
+
 #endif /* NOVUS_GPU_INTEL_H */
