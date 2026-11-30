@@ -1842,3 +1842,14 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 exit=0，三个产物刷新。
 
 **未做·未验证** QEMU q35 对比 HPET 开关两种启动，检查 [HPET] base=… period=… 或 [HPET] not present 与后续阶段。32 位 hpet_us 随硬件计数器回绕，延时采用掩码差值。未接入 HPET 比较器中断。
+
+
+## B-75 — 只读解析 PCI MSI 与 MSI-X 能力
+
+**为什么** 枚举日志缺少设备的消息中断能力。
+
+**做法** 检查 Status.Capabilities List，沿对应 Header Type 的标准链读取，用位图阻断环。每台命中设备一行，MSI 输出 MMC 换算的向量数及 64bit 位，MSI-X 输出表与 PBA 偏移和 BIR。读取 PCI 配置空间，保留现有中断设置。[PCI 寄存器字段定义](https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h)
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** QEMU 或真机串口检查 [PCI] bb:dd.f msi vectors=… 64bit=… 和 msix table=… table_bir=… pba=… pba_bir=…，同一设备的两种能力合并一行。

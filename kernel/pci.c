@@ -521,6 +521,65 @@ static void pc_hex2(char *dst, UINT32 cap, UINT32 *n, UINT64 v) {
   pc_append(dst, cap, n, b);
 }
 
+static void pci_log_message_caps(const pci_dev_t *d) {
+  UINT8 bus = d->bus, dev = d->dev, fn = d->func;
+  UINT8 type, cap;
+  UINT64 seen = 0u;
+  UINT16 msi = 0u;
+  UINT32 table = 0u, pba = 0u;
+  int have_msi = 0, have_msix = 0;
+  char line[160];
+  UINT32 n = 0u;
+
+  if ((pci_read16(bus, dev, fn, 0x06u) & 0x10u) == 0u) return;
+  type = pci_read8(bus, dev, fn, 0x0eu) & 0x7fu;
+  if (type > 2u) return;
+  cap = pci_read8(bus, dev, fn, type == 2u ? 0x14u : 0x34u) & 0xfcu;
+  while (cap >= 0x40u) {
+    UINT64 bit = 1ULL << (cap >> 2);
+    UINT32 header;
+    if ((seen & bit) != 0u) break;
+    seen |= bit;
+    header = pci_read32(bus, dev, fn, cap);
+    if (header == 0xffffffffu) break;
+    if ((header & 0xffu) == 0x05u && !have_msi) {
+      msi = (UINT16)(header >> 16);
+      have_msi = 1;
+    } else if ((header & 0xffu) == 0x11u && cap <= 0xf4u && !have_msix) {
+      table = pci_read32(bus, dev, fn, (UINT8)(cap + 4u));
+      pba = pci_read32(bus, dev, fn, (UINT8)(cap + 8u));
+      have_msix = 1;
+    }
+    cap = (UINT8)((header >> 8) & 0xfcu);
+  }
+  if (!have_msi && !have_msix) return;
+
+  pc_append(line, sizeof(line), &n, "[PCI] ");
+  pc_hex2(line, sizeof(line), &n, bus);
+  pc_append(line, sizeof(line), &n, ":");
+  pc_hex2(line, sizeof(line), &n, dev);
+  pc_append(line, sizeof(line), &n, ".");
+  pc_hex(line, sizeof(line), &n, fn);
+  if (have_msi) {
+    pc_append(line, sizeof(line), &n, " msi vectors=0x");
+    pc_hex(line, sizeof(line), &n, 1u << ((msi >> 1) & 7u));
+    pc_append(line, sizeof(line), &n, " 64bit=");
+    pc_hex(line, sizeof(line), &n, (msi >> 7) & 1u);
+  }
+  if (have_msix) {
+    pc_append(line, sizeof(line), &n, " msix table=0x");
+    pc_hex(line, sizeof(line), &n, table & ~7u);
+    pc_append(line, sizeof(line), &n, " table_bir=");
+    pc_hex(line, sizeof(line), &n, table & 7u);
+    pc_append(line, sizeof(line), &n, " pba=0x");
+    pc_hex(line, sizeof(line), &n, pba & ~7u);
+    pc_append(line, sizeof(line), &n, " pba_bir=");
+    pc_hex(line, sizeof(line), &n, pba & 7u);
+  }
+  pc_append(line, sizeof(line), &n, "\n");
+  kputs(line);
+}
+
 void pci_log(void) {
   static char      line[896];
   const pci_dev_t *list;
@@ -565,6 +624,7 @@ void pci_log(void) {
   }
   pc_append(line, sizeof(line), &n, "\n");
   kputs(line);
+  for (i = 0; i < count; i++) pci_log_message_caps(&list[i]);
 }
 
 #else /* !CONFIG_NOVUS_PCI */
