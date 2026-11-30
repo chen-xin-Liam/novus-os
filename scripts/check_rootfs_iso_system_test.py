@@ -49,18 +49,19 @@ class IsoFS:
     def lookup(self, path, tree):
         if tree == 'primary' and path == 'SYSTEM.IMG' and not self.has_system:
             return None
-        return object()
+        return (1, 10, False)
     def read_file(self, path, tree):
         return b'fstype=novusfs'
 ''', encoding='utf-8')
         layout = root / 'fs' / 'novusfs'
         layout.mkdir(parents=True)
         (layout / 'rootfs_layout.h').write_text(
-            '#define NOVUS_LAYOUT_DIRS(X)\\\n' +
-            ''.join('X("Dir%02d", "D%02d", 0)\\\n' % (n, n) for n in range(77)) +
-            '/* Number of directory entries */\n' +
-            '#define NOVUS_LAYOUT_META(X)\n' +
-            '#define NOVUS_LAYOUT_MOUNTS(X)\n' +
+            '#define NOVUS_LAYOUT_DIRS(X)\\\n'
+            'X("Fixture", "FIXTURE", 0)\n'
+            '/* Number of directory entries */\n'
+            '#define NOVUS_LAYOUT_DIR_COUNT 1u\n'
+            '#define NOVUS_LAYOUT_META(X)\n'
+            '#define NOVUS_LAYOUT_MOUNTS(X)\n'
             '#endif\n', encoding='utf-8')
         graphics = root / 'graphics'
         graphics.mkdir()

@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
-flags=(-Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm
+flags=(-Iarch/x86_64/include -Ikernel -Isecurity/novu -Igraphics -Iwm/novus-wm
        -O2 -ffreestanding -fno-builtin -fwhole-program -fno-pie
        -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
 link=(-Wl,--gc-sections -no-pie)

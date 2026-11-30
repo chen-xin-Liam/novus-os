@@ -116,7 +116,7 @@
   "block=4096\n"                                                              \
   "layout=1\n"                                                                \
   "top_dirs=10\n"                                                             \
-  "dirs=77\n"
+  "dirs=78\n"
 
 /* Flat, fixed-key JSON objects, one per line: no nesting, no escapes, no
  * trailing commas. The kernel's bounded scanner (kernel/mountcfg.c) reads

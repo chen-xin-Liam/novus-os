@@ -22,6 +22,11 @@ static shared_mem_t handoff_destination;
   if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } \
 } while (0)
 
+UINT16 acpi_pm_timer_port(UINT64 mmap, UINT64 size, UINT64 stride) {
+  (void)mmap; (void)size; (void)stride;
+  return 0;
+}
+
 void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("0x%llx", value); }
 
