@@ -12,6 +12,17 @@
 
 #include "uefi.h"
 
+typedef struct {
+  UINT16 year;
+  UINT8 month, day, hour, minute, second, weekday;
+} rtc_calendar_t;
+_Static_assert(sizeof(rtc_calendar_t) == 8u, "calendar ABI");
+
+/* UTC when local == 0, system timezone otherwise. */
+int rtc_calendar_read(int local, rtc_calendar_t *out);
+int rtc_tz_hours(void);
+int rtc_tz_set(UINT64 hours);
+
 /* Current local time. Returns 1 on success, 0 when the chip did not
  * settle (or the machine has no RTC), in which case nothing is written. */
 int rtc_now(UINT8 *hour, UINT8 *minute);

@@ -62,6 +62,34 @@ pub fn wait(pid: u64) -> Result<i32, i64> {
     if status < 0 { Err(status) } else { Ok(status as i32) }
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub weekday: u8,
+}
+
+const _: [(); 8] = [(); core::mem::size_of::<LocalTime>()];
+
+pub fn localtime() -> Option<LocalTime> {
+    let mut now = LocalTime::default();
+    let result = call(69, &mut now as *mut LocalTime as u64, 8, 0, 0);
+    if result == 0 { Some(now) } else { None }
+}
+
+pub fn tz_hours() -> i64 {
+    call(68, 0, 0, 0, 0)
+}
+
+pub fn tz_set(hours: u64) -> bool {
+    call(68, 1, hours, 0, 0) == 0
+}
+
 pub fn getpid() -> u64 {
     call(3, 0, 0, 0, 0) as u64
 }

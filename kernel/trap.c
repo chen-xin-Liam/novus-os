@@ -16,6 +16,7 @@
 #include "idt.h"
 #include <stddef.h>
 #include "sched.h"
+#include "rtc.h"
 #include "lapic.h"
 #include "vm.h"
 #include "mm.h"
@@ -84,6 +85,8 @@
 #define SYS_MUNMAP      65u
 #define SYS_FORK        66u
 #define SYS_WAIT        67u
+#define SYS_TZ          68u
+#define SYS_LOCALTIME   69u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -1237,6 +1240,22 @@ static void sys_wait(trap_frame_t *f) {
   f->rax = (UINT64)sched_wait(f->rdi);
 }
 
+static void sys_tz(trap_frame_t *f) {
+  f->rax = (UINT64)-1;
+  if (f->rdi == 0u && f->rsi == 0u) f->rax = (UINT64)rtc_tz_hours();
+  if (f->rdi == 1u) f->rax = (UINT64)rtc_tz_set(f->rsi);
+}
+
+static void sys_localtime(trap_frame_t *f) {
+  rtc_calendar_t now;
+  task_t *t = sched_current();
+
+  f->rax = (UINT64)-1;
+  if (t != NULL && f->rdi != 0u && f->rsi == sizeof(now) &&
+      rtc_calendar_read(1, &now) &&
+      user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1290,6 +1309,8 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_MUNMAP, "munmap", sys_munmap},
     {SYS_FORK, "fork", sys_fork},
     {SYS_WAIT, "wait", sys_wait},
+    {SYS_TZ, "tz", sys_tz},
+    {SYS_LOCALTIME, "localtime", sys_localtime},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

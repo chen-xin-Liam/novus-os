@@ -901,6 +901,52 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     0
 }
 
+fn tz_name() -> &'static str {
+    if crate::sys::tz_hours() == 8 { "UTC+8" } else { "UTC" }
+}
+
+fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 3 && cmd.argv[1] == b"set" {
+        let hours = match cmd.argv[2] {
+            b"0" | b"+0" | b"UTC" => Some(0),
+            b"8" | b"+8" | b"UTC+8" => Some(8),
+            _ => None,
+        };
+        if !hours.is_some_and(crate::sys::tz_set) {
+            puts(out, "tz: expected UTC or UTC+8\n");
+            return 1;
+        }
+    } else if cmd.argc != 1 && !(cmd.argc == 2 && cmd.argv[1] == b"show") {
+        puts(out, "usage: tz [show|set UTC|set UTC+8]\n");
+        return 1;
+    }
+    puts(out, tz_name());
+    putc(out, b'\n');
+    0
+}
+
+fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let Some(now) = crate::sys::localtime() else {
+        puts(out, "date: RTC unavailable\n");
+        return 1;
+    };
+    put_dec(out, now.year as u64);
+    for (separator, value) in [
+        (b'-', now.month), (b'-', now.day), (b' ', now.hour),
+        (b':', now.minute), (b':', now.second),
+    ] {
+        putc(out, separator);
+        if value < 10 {
+            putc(out, b'0');
+        }
+        put_dec(out, value as u64);
+    }
+    putc(out, b' ');
+    puts(out, tz_name());
+    putc(out, b'\n');
+    0
+}
+
 fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     let child = crate::sys::fork();
     if child == 0 {
@@ -1727,6 +1773,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("seektest", cmd_seektest),
     ("memtest", cmd_memtest),
     ("forktest", cmd_forktest),
+    ("tz", cmd_tz),
+    ("date", cmd_date),
     ("ps", cmd_ps),
     ("grep", cmd_grep),
     ("find", cmd_find),
