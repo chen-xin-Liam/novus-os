@@ -2522,7 +2522,8 @@ static void load_live_report(int ok) {
     boot_put_hex(g_live_base);
     say_line(L"");
   } else {
-    say_line(L"[BOOT] WARN live root not loaded");
+    say_line(L"[BOOT] WARN SYSTEM.IMG unavailable on the boot ESP: "
+             L"live root not loaded");
   }
   say_ms("live root done");
   g_load_phase = (UINT32)LOAD_PHASE_TPL_OPEN;
@@ -2534,7 +2535,8 @@ static void load_tpl_report(int ok) {
     boot_put_dec(g_esp_tpl_size / 1024u);
     say_line(L" KiB staged");
   } else {
-    say_line(L"[BOOT] WARN install ESP template not staged");
+    say_line(L"[BOOT] WARN ESP.IMG unavailable on the boot ESP: "
+             L"install ESP template not staged");
   }
   say_ms("install template done");
   g_load_phase = (UINT32)LOAD_PHASE_DONE;
@@ -2637,7 +2639,18 @@ int stage3_load_pump(UINT32 budget_ms) {
         g_live_base = 0;
         g_live_size = 0;
         if (slice_open(L"SYSTEM.IMG") != 0) {
-          load_live_report(0);
+          /* The built-in FAT reader resolves files on the volume it located
+           * from Block I/O. On GPT/USB media the firmware can still expose
+           * the boot ESP as a file system when that scan misses it, so try
+           * the file protocol before giving up the whole live root. */
+          if (esp_read_reserved(L"SYSTEM.IMG", &g_live_base, &g_live_size) ==
+              0) {
+            say_line(L"[BOOT] live root recovered via firmware file protocol");
+          } else {
+            g_live_base = 0;
+            g_live_size = 0;
+          }
+          load_live_report(g_live_size != 0u ? 1 : 0);
         } else {
           g_load_phase = (UINT32)LOAD_PHASE_LIVE_SLICES;
         }
@@ -2668,7 +2681,17 @@ int stage3_load_pump(UINT32 budget_ms) {
         g_esp_tpl_base = 0;
         g_esp_tpl_size = 0;
         if (slice_open(L"ESP.IMG") != 0) {
-          load_tpl_report(0);
+          /* Same fallback as SYSTEM.IMG: the installer template is optional
+           * for a live desktop but required for the wizard to write a whole
+           * system, so a block-scan miss must not silently drop it. */
+          if (esp_read_reserved(L"ESP.IMG", &g_esp_tpl_base, &g_esp_tpl_size) ==
+              0) {
+            say_line(L"[BOOT] install template recovered via firmware file protocol");
+          } else {
+            g_esp_tpl_base = 0;
+            g_esp_tpl_size = 0;
+          }
+          load_tpl_report(g_esp_tpl_size != 0u ? 1 : 0);
         } else {
           g_load_phase = (UINT32)LOAD_PHASE_TPL_SLICES;
         }

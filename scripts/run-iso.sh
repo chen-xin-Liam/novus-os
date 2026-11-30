@@ -29,11 +29,13 @@ if [ ! -f "$ISO" ]; then
     exit 1
 fi
 
-# Pristine non-volatile variables on first use, so firmware state (boot
-# order, the installed-system boot entry) survives across runs.
-if [ ! -f out/OVMF_VARS.fd ]; then
-    cp /usr/share/OVMF/OVMF_VARS_4M.fd out/OVMF_VARS.fd
-fi
+# The ISO must win the boot order every time. A variables file reused from
+# `make run` remembers its hard-disk boot entry, and OVMF then happily starts
+# Boot0001 "UEFI QEMU HARDDISK" instead of the El Torito image - the guest
+# boots an old disk with no SYSTEM.IMG/ESP.IMG and the installer says the
+# payloads are missing. Use a dedicated file and start pristine on each run.
+VARS=out/OVMF_VARS_ISO.fd
+cp /usr/share/OVMF/OVMF_VARS_4M.fd "$VARS"
 
 if [ -n "${DISPLAY:-}" ]; then
     DISPLAY_ARGS="-display gtk"
@@ -54,7 +56,8 @@ fi
 # serial port on stdio is where the live menu and the Merkle report go.
 exec qemu-system-x86_64 -machine q35 -smp 2 -m "$MEM" \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=out/OVMF_VARS.fd \
-    -cdrom "$ISO" \
+    -drive if=pflash,format=raw,file="$VARS" \
+    -drive "file=$ISO,media=cdrom,if=ide" \
+    -boot order=d \
     "${DISK_ARGS[@]}" \
     -serial stdio -no-reboot $DISPLAY_ARGS -net none
