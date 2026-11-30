@@ -25,6 +25,23 @@ pub fn dmesg(buf: &mut [u8]) -> i64 {
     call(61, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
 }
 
+pub const PROCESS_MAX: usize = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub state: u64,
+    pub name: [u8; 16],
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<ProcessInfo>()];
+
+pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
+    call(63, records.as_mut_ptr() as u64, records.len() as u64, 0, 0)
+}
+
 pub fn getpid() -> u64 {
     call(3, 0, 0, 0, 0) as u64
 }

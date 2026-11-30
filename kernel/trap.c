@@ -75,6 +75,7 @@
 #define SYS_SETUP       19u
 #define SYS_DMESG       61u
 #define SYS_LSEEK       62u
+#define SYS_PS          63u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -1183,6 +1184,20 @@ static void sys_dmesg(trap_frame_t *f) {
                ? n : (UINT64)-1;
 }
 
+static void sys_ps(trap_frame_t *f) {
+  task_t *t = sched_current();
+  sched_process_info_t records[SCHED_MAX_TASKS];
+  UINT32 count;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > SCHED_MAX_TASKS) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  count = sched_process_list(records, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, records, count * sizeof(records[0]), 1) == 0
+               ? count : (UINT64)-1;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1231,6 +1246,7 @@ static const sys_ent_t g_syscalls[] = {
 #endif
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
+    {SYS_PS, "ps", sys_ps},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

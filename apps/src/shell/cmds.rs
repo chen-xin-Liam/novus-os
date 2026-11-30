@@ -865,6 +865,41 @@ fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) 
     0
 }
 
+fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    use core::fmt::{self, Write};
+
+    struct Output<'a>(&'a mut dyn Sink);
+    impl Write for Output<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut records = [sys::ProcessInfo::default(); sys::PROCESS_MAX];
+    let count = sys::process_list(&mut records);
+    if count < 0 {
+        puts(out, "ps: cannot query tasks\n");
+        return 1;
+    }
+    let mut out = Output(out);
+    let _ = writeln!(out, "{:>20} {:>20} {:<9} NAME", "PID", "PPID", "STATE");
+    for record in &records[..count as usize] {
+        let name_len = record.name.iter().position(|&b| b == 0).unwrap_or(record.name.len());
+        let state = match record.state {
+            1 => "READY",
+            2 => "RUNNING",
+            3 => "EXITED",
+            4 => "BLOCKED",
+            5 => "SUSPENDED",
+            _ => "?",
+        };
+        let _ = writeln!(out, "{:>20} {:>20} {:<9} {}", record.pid, record.ppid,
+                         state, to_str(&record.name[..name_len]));
+    }
+    0
+}
+
 fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     if cmd.argc != 2 {
         puts(out, "usage: seektest <nonempty file>\n");
@@ -1640,6 +1675,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("help", cmd_help),
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
+    ("ps", cmd_ps),
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),

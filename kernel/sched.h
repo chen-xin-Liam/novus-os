@@ -56,6 +56,7 @@ struct vfs_fs;
 typedef struct task {
   int      id;
   UINT64   pid;   /* equals id, but 64-bit like ipc_hdr_t::sender */
+  UINT64   ppid;  /* creator PID, or zero for boot tasks */
   int      state;
   char     name[16];
   UINT64   kstack_top; /* top of the ring-0 stack: TSS.RSP0 and the
@@ -183,6 +184,14 @@ typedef struct {
   UINT8  pad[2];
 } sched_info_t;
 
+typedef struct {
+  UINT64 pid;
+  UINT64 ppid;
+  UINT64 state;
+  char name[16];
+} sched_process_info_t;
+
+UINT32 sched_process_list(sched_process_info_t *out, UINT32 cap);
 UINT32 sched_task_count(void);
 int    sched_task_info(UINT32 idx, sched_info_t *out);
 int    sched_task_info2(UINT32 idx, sched_info2_t *out);

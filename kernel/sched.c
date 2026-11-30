@@ -11,6 +11,7 @@
 #include "blkdev.h"
 #include "gdt.h"
 #include "idt.h"
+#include "irq.h"
 #include "lapic.h"
 #include "msr.h"
 #include "mm.h"
@@ -415,6 +416,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   memset(t, 0, sizeof(*t));
   t->id = (int)g_next_id++;
   t->pid = (UINT64)t->id;
+  t->ppid = g_current != NULL ? g_current->pid : 0u;
   t->state = TASK_READY;
   t->abi = abi;
   t->cr3 = space->pml4_phys;
@@ -1009,6 +1011,28 @@ void sched_start(void) {
 }
 
 /* ---- introspection (M8 task manager) ---------------------------------- */
+
+_Static_assert(sizeof(sched_process_info_t) == 40u, "process list ABI");
+
+UINT32 sched_process_list(sched_process_info_t *out, UINT32 cap) {
+  UINT32 i;
+  UINT32 count = 0;
+  UINT64 flags;
+
+  if (out == NULL || cap == 0u) return 0u;
+  flags = irq_save();
+  for (i = 0; i < SCHED_MAX_TASKS && count < cap; i++) {
+    const task_t *t = &g_tasks[i];
+    if (t->state == TASK_FREE) continue;
+    out[count].pid = t->pid;
+    out[count].ppid = t->ppid;
+    out[count].state = (UINT64)t->state;
+    memcpy(out[count].name, t->name, sizeof(out[count].name));
+    count++;
+  }
+  irq_restore(flags);
+  return count;
+}
 
 UINT32 sched_task_count(void) { return SCHED_MAX_TASKS; }
 
