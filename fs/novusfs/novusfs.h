@@ -502,6 +502,12 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
 INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                     const void *data, UINT64 len);
 
+/* Write the last chunk and set the exact end of file in the same WAL
+ * transaction. Earlier chunks, if any, must already have been written.
+ * Existing allocated blocks remain attached for reuse. */
+INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
+                           const void *data, UINT32 len);
+
 /* Host-side bulk write used by the image builder (mkfsnovus). Bypasses the
  * WAL entirely (txid == 0, straight-through), so it can move multi-megabyte
  * assets into a freshly formatted image without the 256 KiB WAL ring

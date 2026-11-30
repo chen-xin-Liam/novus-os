@@ -357,8 +357,8 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
 /* Data IO                                                             */
 /* ------------------------------------------------------------------ */
 
-INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
-                    const void *data, UINT64 len) {
+static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
+                        const void *data, UINT64 len, int replace_tail) {
   novusfs_inode_t in;
   const UINT8 *src = (const UINT8 *)data;
   UINT64 old_size;
@@ -370,7 +370,7 @@ INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
-  if (len == 0) {
+  if (len == 0 && !replace_tail) {
     return 0;
   }
   if (novusfs_inode_read(fs, ino, &in) != 0) {
@@ -437,7 +437,7 @@ INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     done += chunk;
   }
 
-  if (pos > in.size) {
+  if (replace_tail || pos > in.size) {
     in.size = (UINT32)pos;
   }
   in.mtime = ++fs->mtime_counter;
@@ -451,6 +451,17 @@ INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     return -1;
   }
   return (INT64)done;
+}
+
+INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
+                    const void *data, UINT64 len) {
+  return write_data(fs, ino, off, data, len, 0);
+}
+
+INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
+                           const void *data, UINT32 len) {
+  if (len > 0xffffffffu - off) return -1;
+  return write_data(fs, ino, off, data, len, 1);
 }
 
 int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,

@@ -48,7 +48,9 @@ INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey,
 
     sig_off = h.sig_offset;
     sig_len = h.sig_len;
-    if (sig_off + sig_len > len || sig_off < sizeof(h)) {
+    if (sig_len != 64u || sig_off + sig_len != len || sig_off < sizeof(h) ||
+        h.meta_offset < sizeof(h) || (UINT64)h.meta_offset + h.meta_len > sig_off ||
+        h.data_offset < sizeof(h) || (UINT64)h.data_offset + h.data_len > sig_off) {
         return NOVU_VR_TRUNC;
     }
 

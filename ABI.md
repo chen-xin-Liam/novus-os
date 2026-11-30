@@ -54,7 +54,7 @@
 | 22 | `mount` | 挂载 |
 | 23 | `umount` | 卸载 |
 | 24 | `mounts` | 查询挂载表 |
-| 25 | `update` | 更新服务控制 |
+| 25 | `update` | 更新服务控制。操作 9 用 path 安装已签名本地包；操作 6 回滚，零 UUID 表示最近一次 |
 | 26 | `https` | HTTPS 客户端控制 |
 | 27 | `console` | 串口控制台读/写 |
 | 28–37 | DWM | `vmem_alloc/free/map/grant`、`surface_present`、`wait_vsync`、`set_exclusive`、`set_cursor`、`dwm_query`、`set_mode`（受 `CONFIG_NOVUS_DWM` 门控） |

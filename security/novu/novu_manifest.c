@@ -33,44 +33,37 @@ INT32 novu_manifest_parse(const char *text, UINT32 len,
     const char *end = text + len;
     UINT32 n = 0;
 
-    while (p < end && n < cap) {
+    while (p < end) {
         const char *line = p;
         const char *le;
-        novus_manifest_entry_t e;
-        __builtin_memset(&e, 0, sizeof(e));
+        const char *q;
+        novus_manifest_entry_t e = {0};
 
         while (p < end && *p != '\n') p++;
         le = p;
-        if (p < end) p++; /* skip newline */
-
+        if (p < end) p++;
+        if (le > line && le[-1] == '\r') le--;
         if (le == line) continue;
+        if (n == cap) return -1;
 
         if (starts(line, le, "PUT ")) {
-            const char *q = line + 4;
-            UINT32 off = 0, len = 0;
-            if (!parse_u32(&q, le, &off)) continue;
-            if (q < le && *q == ' ') q++; else continue;
-            if (!parse_u32(&q, le, &len)) continue;
-            if (q < le && *q == ' ') q++; else continue;
+            UINT32 off, len;
+            q = line + 4;
+            if (!parse_u32(&q, le, &off) || q == le || *q++ != ' ' ||
+                !parse_u32(&q, le, &len) || q == le || *q++ != ' ') return -1;
             e.off = off;
             e.len = len;
             e.op = NOVU_MANIFEST_PUT;
-            {
-                UINT32 dl = (UINT32)(le - q);
-                if (dl > 120) dl = 120;
-                __builtin_memcpy(e.dst, q, dl);
-                e.dst_len = (UINT8)dl;
-            }
-            out[n++] = e;
         } else if (starts(line, le, "DEL ")) {
-            const char *q = line + 4;
-            UINT32 dl = (UINT32)(le - q);
-            if (dl > 120) dl = 120;
+            q = line + 4;
             e.op = NOVU_MANIFEST_DEL;
-            __builtin_memcpy(e.dst, q, dl);
-            e.dst_len = (UINT8)dl;
-            out[n++] = e;
+        } else {
+            return -1;
         }
+        if (q == le || (UINT64)(le - q) > sizeof(e.dst)) return -1;
+        e.dst_len = (UINT8)(le - q);
+        __builtin_memcpy(e.dst, q, e.dst_len);
+        out[n++] = e;
     }
     return (INT32)n;
 }

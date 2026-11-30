@@ -1032,7 +1032,16 @@ static void sys_update_call(trap_frame_t *f) {
       f->rax = 0;
       break;
     case NOVU_OP_ROLLBACK:
-      f->rax = (UINT64)(INT64)novu_apply_undo_last();
+      f->rax = session_logged_in() ? (UINT64)(INT64)novu_apply_undo_last(req.uuid)
+                                   : (UINT64)-1;
+      break;
+    case NOVU_OP_APPLY_LOCAL:
+      if (!session_logged_in() || req.path[0] != '/' ||
+          bounded_strlen(req.path, sizeof(req.path)) == sizeof(req.path)) {
+        f->rax = (UINT64)-1;
+      } else {
+        f->rax = (UINT64)(INT64)novu_apply_path(req.path);
+      }
       break;
     case NOVU_OP_DEFER:
       novu_queue_defer(req.uuid);
