@@ -901,6 +901,28 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     0
 }
 
+fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    const LEN: usize = 1024 * 1024;
+    let addr = crate::sys::mmap(LEN, crate::sys::PROT_READ | crate::sys::PROT_WRITE);
+    let ok = if addr > 0 {
+        let ptr = addr as *mut u8;
+        let mut valid = true;
+        for i in 0..LEN {
+            unsafe { ptr.add(i).write_volatile((i ^ (i >> 12)) as u8) };
+        }
+        for i in 0..LEN {
+            valid &= unsafe { ptr.add(i).read_volatile() } == (i ^ (i >> 12)) as u8;
+        }
+        crate::sys::munmap(addr as u64, LEN) == 0 && valid
+    } else {
+        false
+    };
+    puts(out, if ok { "memtest: PASS
+" } else { "memtest: FAIL
+" });
+    if ok { 0 } else { 1 }
+}
+
 fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     if cmd.argc != 2 {
         puts(out, "usage: seektest <nonempty file>\n");
@@ -1676,6 +1698,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("help", cmd_help),
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
+    ("memtest", cmd_memtest),
     ("ps", cmd_ps),
     ("grep", cmd_grep),
     ("find", cmd_find),

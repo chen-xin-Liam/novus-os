@@ -42,6 +42,17 @@ pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
     call(63, records.as_mut_ptr() as u64, records.len() as u64, 0, 0)
 }
 
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+
+pub fn mmap(len: usize, prot: u64) -> i64 {
+    call(64, len as u64, prot, 0, 0)
+}
+
+pub fn munmap(addr: u64, len: usize) -> i64 {
+    call(65, addr, len as u64, 0, 0)
+}
+
 pub fn getpid() -> u64 {
     call(3, 0, 0, 0, 0) as u64
 }

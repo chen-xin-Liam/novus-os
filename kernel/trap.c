@@ -80,6 +80,8 @@
 #define SYS_DMESG       61u
 #define SYS_LSEEK       62u
 #define SYS_PS          63u
+#define SYS_MMAP        64u
+#define SYS_MUNMAP      65u
 #define SYS_EXIT        60u
 #define SYS_UPDATE      25u   /* update service control ABI */
 #define SYS_HTTPS       26u   /* https client control ABI  */
@@ -1211,6 +1213,20 @@ static void sys_ps(trap_frame_t *f) {
                ? count : (UINT64)-1;
 }
 
+static void sys_mmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_map(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
+static void sys_munmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_unmap(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1260,6 +1276,8 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
+    {SYS_MMAP, "mmap", sys_mmap},
+    {SYS_MUNMAP, "munmap", sys_munmap},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

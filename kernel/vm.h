@@ -40,6 +40,10 @@
  * the object owner, so an app exit cannot pull the buffer out from under the
  * compositor that maps the same handle. */
 #define VM_PROT_SHARED 0x10u
+#define VM_PROT_ANON   0x20u /* owned by the anonymous arena */
+#define VM_ANON_MAX_LEN (16u * 1024u * 1024u)
+#define VM_ANON_BASE 0x0000200000000000ULL
+#define VM_ANON_WINDOW (2u * VM_ANON_MAX_LEN)
 
 /* 6 for the space itself (PML4, PDPT, four PDs) plus one PT per 2 MiB
  * region the loader touches. A NUC image has at most 16 segments, and the
@@ -60,6 +64,11 @@ int vm_space_create(vm_space_t *out);
 /* Map one 4 KiB page at `va` in `sp`. Splits a 2 MiB entry if one is in
  * the way. Returns 0 on success. */
 int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot);
+
+/* READ=1 and READ|WRITE=3; lengths round up to pages.
+ * The anonymous arena can hold up to VM_ANON_MAX_LEN bytes. */
+INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot);
+int vm_anon_unmap(vm_space_t *sp, UINT64 addr, UINT64 len);
 
 /* Physical page backing `va`, or 0 when unmapped. */
 UINT64 vm_translate(vm_space_t *sp, UINT64 va);

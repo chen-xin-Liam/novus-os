@@ -25,6 +25,7 @@
  * vidmem object. free_user_leafs() must clear the PTE but must not hand the
  * frame back to the PMM, or a process exit would invalidate a buffer the
  * compositor still maps. */
+#define PTE_ANON 0x0000000000000400ULL
 #define PTE_SHARED 0x0000000000000800ULL
 #define PTE_ADDR4K 0x000FFFFFFFFFF000ULL
 #define PTE_ADDR2M 0x000FFFFFFFE00000ULL
@@ -161,6 +162,10 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   if ((va & 0xFFFULL) != 0 || (phys & 0xFFFULL) != 0) {
     return -1;
   }
+  if ((va >= VM_ANON_BASE && va < VM_ANON_BASE + VM_ANON_WINDOW) !=
+      ((prot & VM_PROT_ANON) != 0u)) {
+    return -1;
+  }
   /* A process lives in the lower half. Refusing the rest keeps the kernel
    * half - in particular the physmap at PML4[256] - out of reach of a
    * caller that passes the wrong address. */
@@ -257,11 +262,88 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   if ((prot & VM_PROT_SHARED) != 0u) {
     pt[i1] |= PTE_SHARED;
   }
+  if ((prot & VM_PROT_ANON) != 0u) {
+    pt[i1] |= PTE_ANON;
+  }
   if ((prot & VM_PROT_EXEC) == 0u) {
     pt[i1] |= PTE_NX;
   }
 
   __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+  return 0;
+}
+
+/* Only anonymous mappings may occupy this reserved window. */
+static UINT64 *anon_leaf(vm_space_t *sp, UINT64 va) {
+  UINT64 e = table(sp->pml4_phys)[(va >> 39) & 511u];
+
+  if (!(e & PTE_P)) return NULL;
+  e = table(e & PTE_ADDR4K)[(va >> 30) & 511u];
+  if (!(e & PTE_P) || (e & PTE_PS)) return NULL;
+  e = table(e & PTE_ADDR4K)[(va >> 21) & 511u];
+  if (!(e & PTE_P) || (e & PTE_PS)) return NULL;
+  return &table(e & PTE_ADDR4K)[(va >> 12) & 511u];
+}
+
+static void anon_release(vm_space_t *sp, UINT64 begin, UINT64 end) {
+  for (UINT64 va = begin; va < end; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+    UINT64 phys = *leaf & PTE_ADDR4K;
+
+    *leaf = 0;
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+    pmm_free_page((void *)(UINTN)phys);
+  }
+}
+
+INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
+  UINT64 begin = VM_ANON_BASE;
+  UINT64 va;
+  UINT64 run = 0;
+
+  if (len == 0u || len > VM_ANON_MAX_LEN || (prot != 1u && prot != 3u)) {
+    return -1;
+  }
+  len = (len + 4095u) & ~4095ULL;
+  for (va = begin; va < begin + VM_ANON_MAX_LEN; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+
+    run = (leaf != NULL && (*leaf & PTE_P)) ? 0u : run + 4096u;
+    if (run == len) break;
+  }
+  if (run != len) return -1;
+  begin = va + 4096u - len;
+  for (va = begin; va < begin + len; va += 4096u) {
+    void *page = pmm_alloc_page();
+    UINT64 phys = (UINT64)(UINTN)page;
+
+    if (page != NULL) {
+      memset(phys_to_virt(phys), 0, 4096);
+      if (vm_user_map(sp, va, phys,
+                      VM_PROT_USER | VM_PROT_ANON | (UINT32)(prot & 2u)) == 0)
+        continue;
+      pmm_free_page(page);
+    }
+    anon_release(sp, begin, va);
+    return -1;
+  }
+  return (INT64)begin;
+}
+
+int vm_anon_unmap(vm_space_t *sp, UINT64 addr, UINT64 len) {
+  if (len == 0u || len > VM_ANON_MAX_LEN || (addr & 4095u) != 0u ||
+      addr < VM_ANON_BASE || addr >= VM_ANON_BASE + VM_ANON_WINDOW) {
+    return -1;
+  }
+  len = (len + 4095u) & ~4095ULL;
+  if (len > VM_ANON_BASE + VM_ANON_WINDOW - addr) return -1;
+  for (UINT64 va = addr; va < addr + len; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+
+    if (leaf == NULL || (*leaf & (PTE_P | PTE_ANON)) != (PTE_P | PTE_ANON))
+      return -1;
+  }
+  anon_release(sp, addr, addr + len);
   return 0;
 }
 
