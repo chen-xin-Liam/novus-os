@@ -169,6 +169,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
   UINT64 seg_tbl = NUC_HDR_SIZE;
   UINT64 sym_tbl, rel_tbl;
   UINT64 entry;
+  UINT64 top = NUC_STACK_TOP;
 
   if (hdr->seg_count == 0u || hdr->seg_count > NUC_MAX_SEGS) {
     return NUC_EINVAL;
@@ -277,7 +278,6 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     UINT64 want = hdr->stack_size;
     UINT64 pages;
     UINT64 phys;
-    UINT64 top = NUC_STACK_TOP;
     UINT64 *slot;
 
     if (want < NUC_STACK_MIN) {
@@ -287,6 +287,12 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
       want = NUC_STACK_MAX;
     }
     pages = want / 4096u;
+#if CONFIG_NOVUS_ASLR
+    top -= vm_aslr_offset();
+    for (UINT64 addr = top - pages * 4096u; addr < top; addr += 4096u) {
+      if (vm_user_access(sp, addr, 0)) return NUC_EINVAL;
+    }
+#endif
     phys = map_pages(sp, top - pages * 4096u, pages, NULL, 0,
                      VM_PROT_WRITE | VM_PROT_USER);
     if (phys == 0) {
@@ -329,7 +335,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     return NUC_EINVAL;
   }
 
-  if (sched_create_user(name, sp, entry, NUC_STACK_TOP - 8u) == NULL) {
+  if (sched_create_user(name, sp, entry, top - 8u) == NULL) {
     return NUC_ENOMEM;
   }
 

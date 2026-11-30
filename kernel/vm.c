@@ -84,6 +84,22 @@ static UINT64 clone_table(vm_space_t *sp, UINT64 old_phys) {
   return new_phys;
 }
 
+#if CONFIG_NOVUS_ASLR
+/* One page-aligned offset in a 16 MiB window. TSC is available on x86-64.
+ * The sequence also varies offsets for spaces created in rapid succession. */
+UINT32 vm_aslr_offset(void) {
+  static UINT64 sequence;
+  UINT32 lo, hi;
+  UINT64 x;
+
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  x = (((UINT64)hi << 32) | lo) + (++sequence * 0x9e3779b97f4a7c15ULL);
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return (UINT32)((x ^ (x >> 31)) & 4095u) * 4096u;
+}
+#endif
+
 int vm_space_create(vm_space_t *out) {
   /* The template is the kernel's own PML4, never "the CR3 that happens to
    * be loaded": a space created from a syscall or the timer tick runs on
@@ -141,6 +157,9 @@ int vm_space_create(vm_space_t *out) {
   }
 
   out->pml4_phys = pml4_phys;
+#if CONFIG_NOVUS_ASLR
+  out->anon_offset = vm_aslr_offset();
+#endif
   return 0;
 }
 
@@ -304,6 +323,9 @@ INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
   if (len == 0u || len > VM_ANON_MAX_LEN || (prot != 1u && prot != 3u)) {
     return -1;
   }
+#if CONFIG_NOVUS_ASLR
+  begin += sp->anon_offset;
+#endif
   len = (len + 4095u) & ~4095ULL;
   for (va = begin; va < begin + VM_ANON_MAX_LEN; va += 4096u) {
     UINT64 *leaf = anon_leaf(sp, va);
@@ -510,6 +532,9 @@ static INT32 walk_user_leafs(vm_space_t *sp, vm_space_t *copy) {
 
 int vm_space_clone(vm_space_t *out, vm_space_t *source) {
   if (vm_space_create(out) != 0) return -1;
+#if CONFIG_NOVUS_ASLR
+  out->anon_offset = source->anon_offset;
+#endif
   if (walk_user_leafs(source, out) < 0) {
     vm_space_free(out);
     return -1;

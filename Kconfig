@@ -32,6 +32,16 @@ config NOVUS_SMEP_SMAP
 	  Enable both supervisor protections on a CPU that supports them.
 	  The active user address space is accessed through bounded SMAP windows.
 
+config NOVUS_ASLR
+	bool "Randomize NUC user stack and anonymous mappings"
+	default n
+
+config NOVUS_STACK_CANARY
+	bool "Request stack canaries (reserved until runtime support exists)"
+	default y
+	help
+	  Exposes the build option without enabling compiler instrumentation.
+
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y

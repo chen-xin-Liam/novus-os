@@ -262,6 +262,8 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_SCHED=$(if $(filter y,$(CONFIG_NOVUS_SCHED)),1,0) \
           -DCONFIG_NOVUS_IRQ=$(if $(filter y,$(CONFIG_NOVUS_IRQ)),1,0) \
           -DCONFIG_NOVUS_SMEP_SMAP=$(if $(filter y,$(CONFIG_NOVUS_SMEP_SMAP)),1,0) \
+          -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
+          -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
           -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(CONFIG_NOVUS_DISPLAY)),1,0) \
           -DCONFIG_NOVUS_GUI=$(if $(filter y,$(CONFIG_NOVUS_GUI)),1,0) \

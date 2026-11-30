@@ -55,11 +55,17 @@ typedef struct {
   UINT64 pml4_phys;
   UINT64 pages[VM_MAX_TABLE_PAGES]; /* table pages to free with the space */
   UINT32 npages;
+#if CONFIG_NOVUS_ASLR
+  UINT32 anon_offset;
+#endif
 } vm_space_t;
 
 /* Create an address space: kernel mappings inherited, low-half tables
  * private. Returns 0 on success. */
 int vm_space_create(vm_space_t *out);
+#if CONFIG_NOVUS_ASLR
+UINT32 vm_aslr_offset(void);
+#endif
 int vm_space_clone(vm_space_t *out, vm_space_t *source);
 
 /* Map one 4 KiB page at `va` in `sp`. Splits a 2 MiB entry if one is in
