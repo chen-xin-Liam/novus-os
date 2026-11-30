@@ -9,6 +9,7 @@
 
 use super::{to_str, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink};
 use super::update::cmd_update;
+use super::search::{cmd_find, cmd_grep};
 use crate::fs;
 use crate::sinfo;
 use crate::sys;
@@ -1676,6 +1677,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
     ("ps", cmd_ps),
+    ("grep", cmd_grep),
+    ("find", cmd_find),
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),
