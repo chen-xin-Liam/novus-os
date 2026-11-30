@@ -3188,11 +3188,9 @@ void usb_hid_poll(void) {
       }
     }
   }
-  /* Finish the boot port pass here if boot_deferred() ran out of its share:
-   * one port per tick, 40 ms of bounded requests at most, so a port that
-   * never answers costs a few frames, not the boot. A request that needs
-   * longer than the boot path allows gets the interaction-sized budget here,
-   * still far below anything the user would notice per tick. */
+  /* The desktop input tick resumes the same cursor after boot_deferred().
+   * The 40 ms budget is checked between ports. An in-flight port keeps its
+   * separate per-request timeout. */
   if (g_hub_done == 0u) {
     g_port_xfer_ms = 250u;
     (void)usb_hub_step(40u);
@@ -5053,6 +5051,13 @@ static void hub_port_probe(xhci_t *hc, UINT32 port, UINT32 rep) {
    * here as well would only multiply the worst-case time on a dead port. */
   rst = port_reset(hc, port, &speed);
   if (rst != 0) {
+    if ((sc & 1u) != 0u) {
+      kputs("[USB] probe port ");
+      kputs_hex(port);
+      kputs(" controller=");
+      kputs_hex(rep);
+      kputs(" reset failed\n");
+    }
     if (rep < USB_MAX_CONTROLLERS && port <= 16u) {
       /* Keep "nothing plugged in" (3) distinct from "the reset was refused"
        * (1) and "reset done but the link is not U0" (2): the first is normal
@@ -5090,6 +5095,8 @@ static void hub_port_probe(xhci_t *hc, UINT32 port, UINT32 rep) {
   kputs_hex(speed);
   kputs(" step=");
   kputs_hex(g_att_step);
+  kputs(" controller=");
+  kputs_hex(rep);
   kputs((ar == 0) ? " ok\n" : " failed\n");
 }
 

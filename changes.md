@@ -1735,3 +1735,13 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，EFI、桌面镜像和 ISO 时间戳均刷新，编译期布局检查通过，开启自检的 `mm.c` 通过 GCC 语法检查。仓库附带的 `irq-selftest.sh` 在未改动的测试代码中遇到 `acpi_header_t`、`cpuid` 等声明错误。
 
 **未做·未验证** QEMU 用新构建的镜像先复验默认启动到桌面。再用 `make CONFIG_NOVUS_TRAP_PF_SELFTEST=y` 重新编译 `kernel/mm.c` 并重建启动镜像（切换配置后须让该对象重新编译）。串口预期出现 `[TRAP] selftest: ring 0 write to 0x10`，接着 `[TRAP] #PF page fault err=0x0000000000000002 … cr2=0x0000000000000010` 和 `[PANIC] KERNEL_FAULT`。自检默认关闭。
+
+## B-57 — 确认桌面 input tick 续跑 USB 端口枚举
+
+**为什么** B-55 移除了启动报告的轮询。正常桌面由 `sched_tick()` 调用 `nwm_tick()`（或 M5 的 `nd_demo_tick()`），再经 `nd_input_poll()` 进入 `usb_hid_poll()`。它在 `g_hub_done == 0` 时继续给 `usb_hub_step(40)` 切片，所以启动期留存的控制器和端口游标仍会走完。
+
+**做法** 沿用已有 tick。探测结果加控制器编号，并为读到 CCS=1 后复位失败的端口补一行 `[USB] probe port … controller=… reset failed`。40 ms 是端口之间检查的切片预算，请求仍有原来的独立超时。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态沿启动和桌面 tick 核对了同一个枚举游标。
+
+**未做·未验证** QEMU 用一台 `qemu-xhci` 接 `usb-kbd` 和 `usb-tablet`，预期两个不同端口各有一行 `[USB] probe port … controller=… ok`，随后恰一行 `[USB] hub scan done: ccs=0x0000000000000002 cn=0x0000000000000002 …`。若需刻意覆盖续跑，可在测试构建里缩短 `usb_hub_probe_all()` 的 700 ms 切片，看到 `[USB] port pass continues in the input tick` 后仍应出现最终汇总。既有的静默控制器和设备容量上限仍可提前结束扫描，出现失败行时要按端口排查。
