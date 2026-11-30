@@ -53,5 +53,9 @@ int gpu_ggtt_unmap(UINT64 vaddr, UINT64 len);
 int gpu_ring_init(void);
 int gpu_ring_submit(UINT32 *cmds, UINT32 n_dwords);
 void intel_gpu_blit_init(void);
+int intel_gpu_blit_ready(void);
+/* Returns 1 only if the whole rectangle was copied. A 0 leaves dst alone. */
+int intel_gpu_try_blit(UINT32 *dst, UINT32 dstride, const UINT32 *src,
+                       UINT32 sstride, UINT32 w, UINT32 h);
 
 #endif /* NOVUS_GPU_INTEL_H */

@@ -132,6 +132,7 @@ static int        g_ring_attempted;
 static int        g_ring_busy;
 static int        g_blit_attempted;
 static int        g_blit_ready;
+static int        g_blit_busy;
 
 static const intel_id_t *lookup(UINT16 id) {
   UINT32 i;
@@ -687,6 +688,73 @@ void intel_gpu_blit_init(void) {
       return;
     }
   }
-  g_blit_ready = 1;
+  __atomic_store_n(&g_blit_ready, 1, __ATOMIC_RELEASE);
   kputs("[GPU] 2d blit selftest ok 64x64\n");
+}
+
+int intel_gpu_blit_ready(void) {
+  return __atomic_load_n(&g_blit_ready, __ATOMIC_ACQUIRE);
+}
+
+int intel_gpu_try_blit(UINT32 *dst, UINT32 dstride, const UINT32 *src,
+                       UINT32 sstride, UINT32 w, UINT32 h) {
+  UINTN src_addr = (UINTN)src;
+  UINTN dst_addr = (UINTN)dst;
+  volatile UINT32 *gpu_src, *gpu_dst;
+  UINT32 x, y, last;
+  UINT32 first_pixel, last_pixel;
+  const char *failure = 0;
+  int copied = 0;
+
+  if (!intel_gpu_blit_ready() || w == 0u || h == 0u ||
+      w > INTEL_BLT_SIDE || h > INTEL_BLT_SIDE || w > sstride || w > dstride) {
+    return 0;
+  }
+  /* The original row-at-a-time copy defines the behavior for rectangles
+   * whose aggregate address ranges overlap. Staging would change it. */
+  if (dst_addr >= src_addr ?
+      dst_addr - src_addr < ((UINT64)(h - 1u) * sstride + w) * sizeof(UINT32) :
+      src_addr - dst_addr < ((UINT64)(h - 1u) * dstride + w) * sizeof(UINT32)) {
+    return 0;
+  }
+  if (__atomic_exchange_n(&g_blit_busy, 1, __ATOMIC_ACQUIRE) != 0) {
+    return 0;
+  }
+  if (!intel_gpu_blit_ready()) {
+    goto out;
+  }
+  gpu_src = gpu_aperture_ptr(blit_src_va());
+  gpu_dst = gpu_aperture_ptr(blit_src_va() + INTEL_BLT_BYTES);
+  last = (h - 1u) * INTEL_BLT_SIDE + w - 1u;
+  first_pixel = src[0];
+  last_pixel = src[(UINTN)(h - 1u) * sstride + w - 1u];
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      gpu_src[y * INTEL_BLT_SIDE + x] = src[(UINTN)y * sstride + x];
+    }
+  }
+  /* Poison the sampled destinations so stale pixels cannot pass readback. */
+  gpu_dst[0] = ~first_pixel;
+  gpu_dst[last] = ~last_pixel;
+  if (blit_submit(w, h) != 0) {
+    failure = "submission or completion failed";
+  } else if (gpu_dst[0] != first_pixel || gpu_dst[last] != last_pixel) {
+    failure = "pixel readback mismatch";
+  } else {
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        dst[(UINTN)y * dstride + x] = gpu_dst[y * INTEL_BLT_SIDE + x];
+      }
+    }
+    copied = 1;
+  }
+  if (failure != 0) {
+    __atomic_store_n(&g_blit_ready, 0, __ATOMIC_RELEASE);
+    kputs("[GPU] 2d blit disabled: ");
+    kputs(failure);
+    kputs("; using software\n");
+  }
+out:
+  __atomic_store_n(&g_blit_busy, 0, __ATOMIC_RELEASE);
+  return copied;
 }

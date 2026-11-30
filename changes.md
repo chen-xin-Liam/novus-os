@@ -1775,3 +1775,13 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。只验证了编译与代码自洽。
 
 **未做·未验证** 未在真机验证。Broadwell 串口应见 `[GPU] 2d blit selftest ok 64x64`。若出现 `2d blit skipped:`，保留原因并确认软件绘制继续。无 Intel GPU 的 QEMU 跳过 BCS 自检。
+
+## B-61 — 把 Intel BCS 接进 gpu2d 矩形拷贝
+
+**为什么** B-60 的自检使用私有 surface。桌面同像素格式的矩形需要通过同一个 gpu2d 接缝选择后端。
+
+**做法** `nd_blit()` 将同像素格式的矩形交给 `gpu2d_blit()`。硬件可用且矩形在 64×64 私有缓冲范围内时，按调用方的 stride 装入源，等待 BCS 完成并采样读回，再写回目标。大矩形、可能重叠、异常 stride、颜色转换及未通过自检的机器使用原软件路径。首次提交、完成或读回失败时，在写回调用方目标前永久关闭硬件 blit，打一行 `[GPU] 2d blit disabled: …; using software`，本笔也走软件。公开函数签名保持原样。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。宿主桩测试覆盖带 stride 的软件拷贝、硬件分支返回、失败回落及关闭后继续软件。仓库的 `display-selftest.sh` 在既有的 memory-selftest 链接步骤缺少 `acpi_pm_timer_port`，`check-rootfs` 的既有目录数断言期望 77、实际 78。
+
+**未做·未验证** 真机在 Broadwell 通过 B-58 到 B-60 后触发一笔同格式且至多 64×64 的桌面矩形拷贝，应见 `[GPU2D] backend=intel-bcs (first blit complete)`。故障测试构建可把运行期 `intel_gpu_try_blit()` 的完成结果强制视为失败，检查禁用行只出现一次且后续绘制持续工作。当前硬件路径经过暂存缓冲，速度未在真机测量。

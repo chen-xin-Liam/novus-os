@@ -644,20 +644,25 @@ void nd_blit(nd_surface_t *dst, INT32 x, INT32 y, const nd_surface_t *src,
    * window buffer onto the frame) hold the same word order, so a row is a
    * memcpy. This is the hot path of every repaint. */
   swap = (surface_swapped(dst) != surface_swapped(src));
+  if (!swap) {
+    const UINT32 *start = src->px + (UINT32)(area.y + (clip.y - y)) * src->stride +
+                          (UINT32)(area.x + (clip.x - x));
+    UINT32 *target = dst->px + (UINT32)clip.y * dst->stride + (UINT32)clip.x;
+
+    gpu2d_blit(target, dst->stride, start, src->stride,
+               (UINT32)clip.w, (UINT32)clip.h);
+    return;
+  }
   for (row = 0; row < clip.h; row++) {
     INT32     sy = area.y + (clip.y - y) + row;
     const UINT32 *srow = src->px + (UINT32)sy * src->stride +
                          (UINT32)(area.x + (clip.x - x));
     UINT32   *drow = dst->px + (UINT32)(clip.y + row) * dst->stride +
                      (UINT32)clip.x;
+    INT32 i;
 
-    if (!swap) {
-      gpu2d_copy_row(drow, srow, (UINT32)clip.w);
-    } else {
-      INT32 i;
-      for (i = 0; i < clip.w; i++) {
-        drow[i] = nd_hw_pixel(dst, srow[i]);
-      }
+    for (i = 0; i < clip.w; i++) {
+      drow[i] = nd_hw_pixel(dst, srow[i]);
     }
   }
 }

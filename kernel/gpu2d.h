@@ -7,12 +7,8 @@
  * saves. This module owns them so that a hardware 2D engine can be plugged in
  * later without touching a single drawing routine.
  *
- * Today there is exactly one working backend: the CPU, writing 64-bit pairs
- * when the destination allows it. The Intel, AMD and NVIDIA entries exist so
- * that the day a driver lands it registers here and the compositor starts
- * using it - they deliberately report "no device" until then, because a
- * backend that pretends to work on unknown hardware corrupts the screen
- * silently.
+ * Spans and single-row copies use the CPU. Rectangular copies can use the
+ * Intel BCS after the driver passes its boot-time selftest.
  */
 
 #ifndef NOVUS_GPU2D_H
@@ -24,7 +20,7 @@
  * log. Safe to call twice. */
 void gpu2d_init(void);
 
-/* "software" until a hardware path is wired up. Never NULL. */
+/* Name of the backend available for rectangle copies. Never NULL. */
 const char *gpu2d_backend(void);
 
 /* Non-zero when the selected backend is a hardware engine. */
