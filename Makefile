@@ -494,12 +494,14 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview
 APPS_BINS   := $(addprefix out/apps/,$(addsuffix .bin,$(APPS_NAMES)))
 APPS_BLOB_H := build/apps_blobs.h
 APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null) \
                $(APPS_DIR)/Cargo.toml $(APPS_DIR)/link.ld \
-               $(APPS_DIR)/.cargo/config.toml
+               $(APPS_DIR)/.cargo/config.toml $(APPS_DIR)/build.rs \
+               $(APPS_DIR)/imgview_jpeg.c graphics/nd_jpeg.c graphics/nd_jpeg.h \
+               graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 
 # NovusDefender is a separate no_std workspace so its host tests and C core
 # stay isolated from the shell crate; only the final flat binary is embedded.

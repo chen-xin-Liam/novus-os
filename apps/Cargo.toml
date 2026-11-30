@@ -41,6 +41,10 @@ path = "src/bin/dwm.rs"
 [[bin]]
 name = "hello"
 path = "src/bin/hello.rs"
+[[bin]]
+name = "imgview"
+path = "src/bin/imgview.rs"
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

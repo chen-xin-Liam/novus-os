@@ -32,7 +32,9 @@
 #include "nwm_proto.h"
 #include "power.h"
 #if CONFIG_NOVUS_DWM
+#include <stddef.h>
 #include "vidmem.h"
+#include "mm.h"
 #include "crtc.h"
 #endif
 
@@ -106,6 +108,7 @@ typedef struct {
   UINT32      surface_w, surface_h;
   INT32       surface_x, surface_y;
   UINT8       surface_valid;
+  UINT8       surface_fit;
   UINT8       v2_pad[3];
 #endif
 } nwm_window_t;
@@ -622,6 +625,42 @@ static void publish_totals(void) {
    * them only hides the boot diagnostic the log could not deliver. */
 }
 
+#if CONFIG_NOVUS_DWM
+static void paint_fit_surface(nd_surface_t *dst, const nwm_window_t *w,
+                              nd_rect_t client) {
+  const vidmem_obj_t *obj;
+  const UINT32 *src;
+  nd_rect_t r, visible;
+  UINT32 sw = w->surface_w, sh = w->surface_h;
+  INT32 x, y, width = client.w, height = client.h - w->surface_y;
+  if (!w->surface_fit || !w->surface_valid || width <= 0 || height <= 0 ||
+      sw == 0u || sh == 0u) return;
+  obj = vidmem_get(w->surface_handle);
+  if (obj == NULL || obj->owner != w->owner || !obj->owner_active ||
+      (UINT64)sw * sh > obj->size / sizeof(UINT32)) return;
+  src = phys_to_virt(obj->phys);
+
+  if ((UINT64)width * sh > (UINT64)height * sw) {
+    width = (INT32)((UINT64)height * sw / sh);
+    if (width == 0) width = 1;
+  } else {
+    height = (INT32)((UINT64)width * sh / sw);
+    if (height == 0) height = 1;
+  }
+  r = nd_rect(client.x + (client.w - width) / 2,
+              client.y + w->surface_y + (client.h - w->surface_y - height) / 2,
+              width, height);
+  visible = nd_rect_intersect(r, dst->clip);
+  for (y = visible.y; y < visible.y + visible.h; y++) {
+    UINT64 row = ((UINT64)(y - r.y) * sh / (UINT32)height) * sw;
+    for (x = visible.x; x < visible.x + visible.w; x++) {
+      UINT64 col = (UINT64)(x - r.x) * sw / (UINT32)width;
+      nd_pixel(dst, x, y, src[row + col]);
+    }
+  }
+}
+#endif
+
 static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_t     *s = target();
   const ng_theme_t *t;
@@ -705,6 +744,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   client = client_rect(w);
   nd_surface_set_clip(s, nd_rect_intersect(clip, client));
   nd_fill_rect(s, client, t->win_bg);
+#if CONFIG_NOVUS_DWM
+  paint_fit_surface(s, w, client);
+#endif
   paint_commands(w, client);
   {
     UINT32 si = 0;
@@ -1336,6 +1378,16 @@ static void req_surface_create(const ipc_msg_t *m) {
     ack(m, s.win, NWM_EDENIED);
     return;
   }
+  if ((s.flags & NWM_SURFACE_FIT) != 0u) {
+    const vidmem_obj_t *obj = vidmem_get(s.handle);
+    if (obj->owner != m->hdr.sender || !obj->owner_active ||
+        s.x != 0 || s.y < 0 || s.y > 4096 || s.w == 0u || s.h == 0u ||
+        (UINT64)s.w * s.h > obj->size / sizeof(UINT32)) {
+      ack(m, s.win, NWM_EBADPAY);
+      return;
+    }
+  }
+  w->surface_fit = (s.flags & NWM_SURFACE_FIT) != 0u;
   w->surface_handle = s.handle;
   w->surface_x = s.x;
   w->surface_y = s.y;
