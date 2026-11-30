@@ -1831,3 +1831,14 @@ switch 内原分支保留作兜底。
 **未做·未验证** QEMU 可用 CONFIG_NOVUS_TRAP_PF_SELFTEST=y 的测试构建，核对串口 [PANIC] KERNEL_FAULT 和 at mm_selftest+0x…，并检查同样的蓝屏位置。全量符号表及多帧展开留待后续。
 
 **B-73 验收补充** 当前故障注入指令位于 mm_init，因此诊断表也收录 mm_init。运行该自检时预期 at mm_init+0x…。重新构建通过。
+
+
+## B-74 — 从 ACPI 初始化 HPET 作为延时后备
+
+**为什么** 缺少可用 PM timer 时仍需要有刻度的微秒延时。
+
+**做法** 校验 ACPI HPET 表的 GAS，建立 UC MMIO 映射，从 GCAP 得到位宽及周期，计算频率并提供 hpet_us。每段延时先试 PM timer，再试 HPET，最后用 PIT 通道 2。轮询有上限并保留启动画面 tick。[Intel HPET 规范](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf)
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** QEMU q35 对比 HPET 开关两种启动，检查 [HPET] base=… period=… 或 [HPET] not present 与后续阶段。32 位 hpet_us 随硬件计数器回绕，延时采用掩码差值。未接入 HPET 比较器中断。
