@@ -138,6 +138,17 @@ static const gpu2d_ops_t g_backend_soft = {
  * framebuffer.
  */
 
+/* Intel Gen9..Xe: needs the graphics ring, the GTT and the display engine
+ * programmed by us rather than by the firmware. Not started. */
+static int intel_init(void) {
+  if (gpu_vendor() != GPU_VENDOR_INTEL || gpu_mmio_phys() == 0u) {
+    return GPU2D_ENODEV;
+  }
+  kputs("[GPU2D] Intel 2D engine: registers reachable, command stream not "
+        "written yet (needs ring + GTT)\n");
+  return GPU2D_ENODEV;
+}
+
 /* AMD GCN..RDNA: needs the ring, the IH and, on APUs, the DCN block. */
 static int amd_init(void) {
   if (gpu_vendor() != GPU_VENDOR_AMD || gpu_mmio_phys() == 0u) {
