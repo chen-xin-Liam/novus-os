@@ -1963,3 +1963,27 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本 exit=0，三个产物刷新，镜像 441 项通过。novupkg selftest 与更新服务宿主测试通过。以 novupkg 签名包和 NovusFS 镜像副本，验证损坏签名、文件缩短、创建与删除、重挂载恢复、pending 优先、保留上一次备份、再次应用与回滚、无备份分支和 Merkle 校验。
 
 **未做·未验证** 请在已安装的测试盘上验证 nsh 应用、重启后回滚和中断恢复。回滚覆盖文件字节和存在性，不撤销新建的父目录。没有自动开机回滚、整包单事务或内核镜像切换。A/B 需要更改分区布局、安装器和引导选择，留到单独设计并做物理掉电验收。
+
+
+## B-86 — 修 U 盘启动两处 #PF（BDA EBDA 读、NKM 测试模块 ABI）
+
+**为什么** 新版镜像从 U 盘启动直接蓝屏。B-56 把线性 0 页改成 absent 后，`kernel/acpi.c` 仍直接解引用 BDA 的 EBDA 指针（`cr2=0x40E`）；修掉后又崩在 `cr2=0x40`，现场是 `kputs(0x40)`：NKM 自测模块 `demo_drv` 的桩代码按 SysV ABI 把字符串放在 rdi，内核是 Windows x64 ABI、只认 rcx，调用时 rcx 还是上一个调用留下的 0x40。
+
+**做法** `kernel/acpi.c` 新增 `bda_ebda_segment()`，改经 `phys_to_virt(0x40E)` 从 physmap 读 EBDA 段地址，`acpi_find_table`/`acpi_scan_all` 两处调用替换，保留零页守卫。`tools/nkmgen` 的 `build_text()` 两个桩改为 Microsoft x64 ABI：`sub rsp,0x20` 影子空间、kputs 字符串走 rcx、magic 指针走 rdx，重定位 imm64 偏移随之改为 14/24/34 与 78/88/98；`security/nkm/nkm_test_module.h` 与 `out/test.nkm` 重新签出。`kernel/kmain.c` 增加 `[BOOT] kernel base` 打印（kputs_hex 自带 `0x`，前缀不重复），`Makefile` 的 LDFLAGS 增加 `-Wl,-Map=build/novus.map`，便于把崩溃 rip 反解到符号。
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 `out/novus-desktop.img` MD5 `D094B01E5443E8CDC4DCC8CBCCF052D1`。云主机 QEMU 以 `usb-storage` 引导该镜像：`[NKM] === selftest PASSED ===`，`nkm: demo_drv init/exit` 正常输出，重定位解出 kputs、按名找到模块、卸载释放槽位全部 PASS，随后进桌面（dwm/fileman/taskman/settings 四个任务在跑，截图 1024x768 正常）。U 盘（disk 4 SanDisk）已刷入该镜像并做 GPT 重定位，写后全量回读 `verified: 67108864 bytes identical`，GPT 主备一致、payload 1..25 MiB diff=0。新模块的签名与摘要已用独立脚本复核：旧镜像的签名能通过同一套实现验证，新镜像哈希与 Ed25519 均可自校验。
+
+**未做·未验证** 真机 U 盘启动未复验（只做了 QEMU）。本机 cargo/rustc 缺失（rustup 无已安装 toolchain），`tools/nkmgen` 的改动没有用 cargo 重新跑过，`nkm_test_module.h`/`out/test.nkm` 是用等价的 Python 脚本 `out/nkm_patch.py` 按同一字节布局重签的；装回工具链后跑 `make nkm-test-module` 应产出同样的字节。未提交、未推送。`kernel/net_http.h:4:33` 的 `'/*' within comment` 告警是既有的，未处理。
+
+
+## B-87 — 同步上游 chen-xin-Liam/novus-os 的 main（fb50eca）
+
+**为什么** 本地分支落后真正的上游：origin（zcy20130330）在 2026-11-22 被 force-update 到 `b2dbf21`，而 chen-xin-Liam 的 main 已到 `fb50eca`（2026-12-01），中间多了 25 个提交：NUC loader 段表边界校验、NovusFS superblock/WAL 恢复、NTFS 安装支持、UHCI、PM_TMR 改从 FADT 读、TSC 校准回退、整套蓝屏（`kernel/bsod.c`/`bsod.h`）、安装向导与磁盘分区 UI、host-only CI 回归门。
+
+**做法** `git remote add upstream git@140.82.112.4:chen-xin-Liam/novus-os.git`（本机 hosts 把 github.com 指到 127.0.0.1，必须走 IP + `id_ed25519_zcy`），fetch 得 `upstream/main=fb50eca`，合并基 `91b19a8`，双方各 25 个提交。B-86 改动先 stash，`git merge --no-commit --no-ff`，10 文件 14 处冲突逐块决议：本地独有的 `hello`/`imgview`（Makefile、apps/Cargo.toml、kernel/apps.c）、B-55 的 `nd_bsod`（graphics/nd.h、nd_demo.c）保留；`kernel/gpu2d.c` 取上游三成员 `gpu2d_vendor_t`（多 `ops`）并**补回被冲突解法丢掉的 `intel_init()`**，否则表项引用未声明符号；`kernel/kmain.c` 取上游，本地 diag 条依赖的 `nd_input_banner`/`usblog_gap_reason`/`gpu_probe_line` 已被上游删除，跟着改为 `usblog_retry/usblog_flush/nwm_repaint_all`；`kernel/mountcfg.c` 的 `exfat` 与 `ntfs` 都留；`kernel/nuc.c` 取上游“先算栈范围再查段重叠”，补回 B-83 的 `stack_base -= vm_aslr_offset()`，并把上游删掉的 `top` 换成 `stack_top = stack_base + stack_pages*4096`（入口 rsp、返回槽、trampoline 全走它）；`kernel/trap.c` include 双留，页错误内核路径仍用本地 `kernel_fault_stop`，其余故障走上游 `bsod_fault`。
+
+**构建环境** 本机 Rust 工具链此前被认为缺失：实际 `.rustup/toolchains/stable-x86_64-pc-windows-gnu` 在，但 `bin/cargo.exe` 被删了。用 `rustup component remove/add cargo` 重新取回 1.100.0，`rustup target add x86_64-unknown-none` 供 apps 用。`build_sync.cmd` 三处修：CARGO_HOME/RUSTUP_HOME 指回真实目录（原来指向不存在的 `C:\Rust\cargo`）；工具链 bin 里带 `libwinpthread-1.dll`/`libgcc_s_seh-1.dll`，放在 PATH 最前会让 mingw 的 `cc1.exe`/`as.exe` 加载错版本 DLL 直接 `0xC0000139` 静默退出，改成放在 mingw 之后；仓库路径含中文会让 msys 的 objcopy 打不开路径，改从 junction `C:\novus` 构建（`C:\Rust\tc`、`C:\Rust\cargo` 也是 junction，给 ASCII 别名）。
+
+**验证** 固定构建脚本 `exit=0`，`out/novus-desktop.img` MD5 `DBCAC301DBFF4157196CE77C08A6A8C9`（67,108,864 B）、`out/novus-live.iso` 63,541,248 B。云主机 QEMU 用 `usb-storage` 引导合并后的镜像：`[BOOT] kernel base 0x7D526610`，`[NKM] === selftest PASSED ===`（含 `loaded: demo_drv digest=7a4ab1da786bf2eb`，即 B-86 重签的模块）、`[NTFS] selftest: PASS`、NovusFS+WAL+Merkle PASS、调度/NWM/GFX3D 自检全 PASS，没有意外 `#PF`，随后进桌面，设置与文件管理器两窗、5 个任务 3 个窗口、运行 1 分 15 秒，截图 1024x768 正常（文件管理器里能看到上游新加的 `setup` 程序）。
+
+**未做·未验证** 合并与 B-86 都只到本地提交，**未推送** origin/upstream。真机 U 盘未重刷、未复验（U 盘里还是 B-86 那份 `D094B01E…`）。`user/novusd/tests/data/eicar.txt` 在合并中被标成删除（上游侧删除，用于 AV 测试样本），未单独核对。`kernel/net_http.h:4:33`、`kernel/net_tcp.c:324`（`g_se_ooo` 未使用）、`fs/ntfs/ntfs_selftest.c:33`（`back` 未使用）是既有告警，未处理。`apps/src/bin/hello.rs` 仍未纳入版本管理但已进构建表项。

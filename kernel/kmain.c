@@ -880,6 +880,13 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * started by guessing from a photo whether the running image was the one
    * just built; a timestamp ends that. */
   kputs("[BOOT] kernel built " __DATE__ " " __TIME__ " rev 42\n");
+  /* Runtime load address of this image. Firmware relocates the EFI
+   * application, so a RIP from a panic or a serial log is not an offset into
+   * the file on disk: without this line every crash address has to be
+   * reverse matched against the disassembly by hand. */
+  kputs("[BOOT] kernel base ");
+  kputs_hex((UINT64)(UINTN)&kmain);
+  kputs("\n");
 
   /* From here until sched_init() installed one, a fault was a triple fault:
    * no IDT meant the CPU reset, and a machine that reboots mid-boot looks

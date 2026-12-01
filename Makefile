@@ -296,7 +296,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
 LDFLAGS := -shared -nostdlib -Wl,-dll -Wl,--subsystem,10 -Wl,-e,efi_main \
-           -Wl,--strip-debug
+           -Wl,--strip-debug -Wl,-Map=build/novus.map
 
 # Flat object naming: path separators become underscores, e.g.
 #   arch/x86_64/boot/main.c -> build/arch_x86_64_boot_main.o
