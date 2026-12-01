@@ -52,6 +52,12 @@
   { 0x46, 0x53, 0x56, 0x4E, 0x53, 0x46, 0x4F, 0x4E,                    \
     0x56, 0x55, 0x53, 0x46, 0x53, 0x00, 0x00, 0x01 }
 
+/* Microsoft basic data partition (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7),
+ * what Windows calls an NTFS volume. */
+#define GPT_TYPE_NTFS_BYTES                                             \
+  { 0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,                    \
+    0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 }
+
 /* A partition as the table on disk describes it. `*_lba` are the values
  * straight out of the entry - counted in the disk's own blocks, which on
  * a 4Kn disk are 4096 bytes - and `first_sector` / `sector_count` are the

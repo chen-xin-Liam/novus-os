@@ -1,0 +1,738 @@
+/**
+ * Novus OS - NTFS core: boot sector, MFT records, attributes and runs.
+ */
+
+#include "kernel.h"
+#include "heap.h"
+#include "blkdev.h"
+#include "ntfs.h"
+#include "ntfs_int.h"
+
+#define NTFS_READ_MAX_CLUSTERS 128u
+
+int ntf_read_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count, void *buf) {
+  UINT64 sectors;
+  UINT64 sector;
+
+  if (fs == NULL || fs->dev == NULL || count == 0u) {
+    return -1;
+  }
+  sectors = count * fs->sectors_per_cluster;
+  sector = lcn * fs->sectors_per_cluster;
+  return blkdev_read(fs->dev, sector, (UINTN)sectors, buf);
+}
+
+int ntf_write_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count,
+                       const void *buf) {
+  UINT64 sectors;
+  UINT64 sector;
+
+  if (fs == NULL || fs->dev == NULL || count == 0u) {
+    return -1;
+  }
+  sectors = count * fs->sectors_per_cluster;
+  sector = lcn * fs->sectors_per_cluster;
+  return blkdev_write(fs->dev, sector, (UINTN)sectors, buf);
+}
+
+static void ntf_fixup_read(UINT8 *rec, UINT32 size) {
+  UINT16 usa_off = ntf_le16(rec + 4);
+  UINT16 usa_cnt = ntf_le16(rec + 6);
+  UINT16 usn;
+  UINT32 i;
+
+  if (usa_off == 0u || usa_cnt < 2u || (UINT32)usa_off + 2u * usa_cnt > size) {
+    return;
+  }
+  usn = ntf_le16(rec + usa_off);
+  for (i = 1u; i < usa_cnt; i++) {
+    UINT32 at = i * NTFS_SECTOR_SIZE;
+    if (at > size) {
+      break;
+    }
+    if (ntf_le16(rec + usa_off + 2u * i) != usn) {
+      return;
+    }
+    ntf_st16(rec + at - 2u, usn);
+  }
+}
+
+void ntf_fixup_encode(UINT8 *rec, UINT32 size) {
+  UINT16 usa_off = ntf_le16(rec + 4);
+  UINT16 usa_cnt = ntf_le16(rec + 6);
+  UINT16 usn;
+  UINT32 i;
+
+  if (usa_off == 0u || usa_cnt < 2u || (UINT32)usa_off + 2u * usa_cnt > size) {
+    return;
+  }
+  usn = (UINT16)(ntf_le16(rec + 0x10) + 1u);
+  ntf_st16(rec + usa_off, usn);
+  for (i = 1u; i < usa_cnt; i++) {
+    UINT32 at = i * NTFS_SECTOR_SIZE;
+    if (at > size) {
+      break;
+    }
+    ntf_st16(rec + usa_off + 2u * i, ntf_le16(rec + at - 2u));
+    ntf_st16(rec + at - 2u, usn);
+  }
+}
+
+UINT32 ntf_record_from_ref(UINT64 ref) { return (UINT32)(ref & 0xFFFFFFFFFFFFull); }
+
+UINT64 ntf_ref_make(UINT32 rec, UINT16 seq) {
+  return (UINT64)rec | ((UINT64)seq << 48);
+}
+
+/* Resolve an MFT record number to its byte offset through the $MFT runs. */
+static int ntf_mft_off(ntfs_fs_t *fs, UINT32 rec, UINT64 *byte_off,
+                       UINT64 *lcn, UINT64 *cluster_off) {
+  UINT64 off = (UINT64)rec * fs->mft_record_size;
+  UINT32 i;
+
+  for (i = 0u; i < fs->mft_n_runs; i++) {
+    UINT64 start = fs->mft_runs[i].vcn * fs->cluster_size;
+    UINT64 span = fs->mft_runs[i].count * fs->cluster_size;
+    if (off >= start && off < start + span) {
+      *byte_off = off;
+      if (fs->mft_runs[i].sparse) {
+        return -1;
+      }
+      *lcn = fs->mft_runs[i].lcn + (off - start) / fs->cluster_size;
+      *cluster_off = (off - start) % fs->cluster_size;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+int ntfs_record_read(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
+  UINT64 off, lcn, coff;
+  UINT64 sector;
+
+  if (fs == NULL || buf == NULL || fs->mounted == 0u) {
+    return -1;
+  }
+  if (ntf_mft_off(fs, rec, &off, &lcn, &coff) != 0) {
+    return -1;
+  }
+  sector = lcn * fs->sectors_per_cluster + coff / NTFS_SECTOR_SIZE;
+  if (blkdev_read(fs->dev, sector, fs->mft_record_size / NTFS_SECTOR_SIZE,
+                  buf) != 0) {
+    return -1;
+  }
+  if (memcmp(buf, "FILE", 4) != 0) {
+    return -1;
+  }
+  ntf_fixup_read(buf, fs->mft_record_size);
+  return 0;
+}
+
+int ntfs_record_write(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
+  UINT64 off, lcn, coff;
+  UINT64 sector;
+  UINT8  tmp[NTFS_RECORD_SIZE];
+
+  if (fs == NULL || buf == NULL || fs->mounted == 0u) {
+    return -1;
+  }
+  if (ntf_mft_off(fs, rec, &off, &lcn, &coff) != 0) {
+    return -1;
+  }
+  (void)off;
+  memcpy(tmp, buf, fs->mft_record_size);
+  ntf_fixup_encode(tmp, fs->mft_record_size);
+  sector = lcn * fs->sectors_per_cluster + coff / NTFS_SECTOR_SIZE;
+  if (blkdev_write(fs->dev, sector, fs->mft_record_size / NTFS_SECTOR_SIZE,
+                   tmp) != 0) {
+    return -1;
+  }
+  fs->dirty = 1u;
+  return 0;
+}
+
+UINT32 ntf_rec_attr_off(const UINT8 *rec) { return ntf_le16(rec + 0x14); }
+
+UINT32 ntf_attr_size(const UINT8 *a) { return ntf_le32(a + 4); }
+
+static const UINT8 *ntf_attr_find_raw(const UINT8 *rec, UINT32 type,
+                                      UINT32 prev) {
+  UINT32 off = ntf_rec_attr_off(rec);
+  UINT32 used = ntf_le32(rec + 0x18);
+  UINT32 seen = 0u;
+
+  while (off + NTFS_ATTR_HDR <= used) {
+    const UINT8 *a = rec + off;
+    UINT32 t = ntf_le32(a);
+    UINT32 len = ntf_le32(a + 4);
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == type) {
+      if (seen == prev) {
+        return a;
+      }
+      seen++;
+    }
+    off += len;
+  }
+  return NULL;
+}
+
+/* Decode a runlist into runs[] (relative VCN starts at zero). */
+int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
+                  UINT32 max, UINT32 *n_out, UINT64 *data_size,
+                  UINT64 *alloc_size) {
+  UINT32 run_off;
+  UINT32 at;
+  UINT64 vcn = 0u;
+  UINT64 lcn = 0u;
+  UINT32 n = 0u;
+
+  (void)fs;
+  if (a[8] == 0u) {
+    return -1;
+  }
+  run_off = ntf_le16(a + 0x20);
+  *data_size = ntf_le64(a + 0x30);
+  *alloc_size = ntf_le64(a + 0x28);
+  at = run_off;
+  while (at < run_off + 0x100u && at < ntf_le32(a + 4)) {
+    UINT8 hdr = a[at++];
+    UINT32 len_bytes = hdr & 0x0Fu;
+    UINT32 off_bytes = (hdr >> 4) & 0x0Fu;
+    UINT64 count = 0u;
+    INT64  delta = 0;
+    UINT32 i;
+
+    if (hdr == 0u || len_bytes == 0u || len_bytes > 8u || off_bytes > 8u) {
+      break;
+    }
+    for (i = 0u; i < len_bytes; i++) {
+      count |= (UINT64)a[at++] << (8u * i);
+    }
+    for (i = 0u; i < off_bytes; i++) {
+      delta |= (INT64)(UINT64)a[at++] << (8u * i);
+    }
+    if (off_bytes != 0u && (delta & ((INT64)1 << (off_bytes * 8u - 1u)))) {
+      delta |= -(INT64)((UINT64)1 << (off_bytes * 8u));
+    }
+    if (off_bytes == 0u) {
+      if (n < max) {
+        runs[n].lcn = 0u;
+        runs[n].vcn = vcn;
+        runs[n].count = count;
+        runs[n].sparse = 1u;
+        n++;
+      }
+    } else {
+      lcn = (UINT64)((INT64)lcn + delta);
+      if (n < max) {
+        runs[n].lcn = lcn;
+        runs[n].vcn = vcn;
+        runs[n].count = count;
+        runs[n].sparse = 0u;
+        n++;
+      }
+    }
+    vcn += count;
+  }
+  *n_out = n;
+  return n != 0u ? 0 : -1;
+}
+
+int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  const UINT8 *a;
+
+  if (out == NULL) {
+    return -1;
+  }
+  memset(out, 0, sizeof(*out));
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  a = ntf_attr_find_raw(buf, type, 0u);
+  if (a == NULL) {
+    return -1;
+  }
+  out->type = type;
+  out->non_resident = a[8];
+  if (a[8] == 0u) {
+    out->value_len = ntf_le32(a + 0x10);
+    out->value = (UINT8 *)kmalloc(out->value_len == 0u ? 1u : out->value_len);
+    if (out->value == NULL) {
+      return -1;
+    }
+    memcpy(out->value, a + ntf_le16(a + 0x14), out->value_len);
+  } else {
+    if (ntf_attr_runs(fs, a, out->runs, NTFS_MAX_RUNS, &out->n_runs,
+                      &out->data_size, &out->alloc_size) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int ntf_run_read(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
+                 UINT64 off, void *buf, UINT32 len) {
+  UINT8 *dst = (UINT8 *)buf;
+  UINT32 i;
+  UINT32 done = 0u;
+
+  while (done < len) {
+    UINT64 want = off + done;
+    int    found = 0;
+
+    for (i = 0u; i < n_runs; i++) {
+      UINT64 start = runs[i].vcn * fs->cluster_size;
+      UINT64 span = runs[i].count * fs->cluster_size;
+      if (want >= start && want < start + span) {
+        UINT64 in_run = want - start;
+        UINT64 lcn = runs[i].lcn + in_run / fs->cluster_size;
+        UINT64 coff = in_run % fs->cluster_size;
+        UINT32 chunk = (UINT32)(span - in_run);
+        if (chunk > len - done) {
+          chunk = len - done;
+        }
+        if (runs[i].sparse) {
+          memset(dst + done, 0, chunk);
+        } else {
+          UINT64 sector = lcn * fs->sectors_per_cluster +
+                          coff / NTFS_SECTOR_SIZE;
+          UINT32 bytes = chunk;
+          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
+              (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8 tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
+            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
+              return -1;
+            }
+            if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
+              return -1;
+            }
+            memcpy(dst + done, tmp + (coff % NTFS_SECTOR_SIZE), bytes);
+          } else if (blkdev_read(fs->dev, sector,
+                                 bytes / NTFS_SECTOR_SIZE, dst + done) != 0) {
+            return -1;
+          }
+        }
+        done += chunk;
+        found = 1;
+        break;
+      }
+    }
+    if (found == 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int ntf_run_write(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
+                  UINT64 off, const void *buf, UINT32 len) {
+  const UINT8 *src = (const UINT8 *)buf;
+  UINT32 i;
+  UINT32 done = 0u;
+
+  while (done < len) {
+    UINT64 want = off + done;
+    int    found = 0;
+
+    for (i = 0u; i < n_runs; i++) {
+      UINT64 start = runs[i].vcn * fs->cluster_size;
+      UINT64 span = runs[i].count * fs->cluster_size;
+      if (want >= start && want < start + span) {
+        UINT64 in_run = want - start;
+        UINT64 lcn = runs[i].lcn + in_run / fs->cluster_size;
+        UINT64 coff = in_run % fs->cluster_size;
+        UINT32 chunk = (UINT32)(span - in_run);
+        if (chunk > len - done) {
+          chunk = len - done;
+        }
+        if (runs[i].sparse) {
+          return -1;
+        }
+        {
+          UINT64 sector = lcn * fs->sectors_per_cluster +
+                          coff / NTFS_SECTOR_SIZE;
+          UINT32 bytes = chunk;
+          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
+              (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8 tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
+            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
+              return -1;
+            }
+            if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
+              return -1;
+            }
+            memcpy(tmp + (coff % NTFS_SECTOR_SIZE), src + done, bytes);
+            if (blkdev_write(fs->dev, sector, n, tmp) != 0) {
+              return -1;
+            }
+          } else if (blkdev_write(fs->dev, sector,
+                                  bytes / NTFS_SECTOR_SIZE, src + done) != 0) {
+            return -1;
+          }
+        }
+        done += chunk;
+        found = 1;
+        break;
+      }
+    }
+    if (found == 0) {
+      return -1;
+    }
+  }
+  fs->dirty = 1u;
+  return 0;
+}
+
+int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  const UINT8 *a;
+
+  if (size == NULL || ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  a = ntf_attr_find_raw(buf, NTFS_AT_DATA, 0u);
+  if (a == NULL) {
+    *size = 0u;
+    return 0;
+  }
+  *size = (a[8] != 0u) ? ntf_le64(a + 0x30) : ntf_le32(a + 0x10);
+  return 0;
+}
+
+int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
+                   UINT32 len) {
+  UINT8  rbuf[NTFS_RECORD_SIZE];
+  const UINT8 *a;
+  UINT64 size;
+
+  if (buf == NULL || len == 0u || ntfs_record_read(fs, rec, rbuf) != 0) {
+    return -1;
+  }
+  a = ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
+  if (a == NULL) {
+    return -1;
+  }
+  if (a[8] == 0u) {
+    UINT32 vlen = ntf_le32(a + 0x10);
+    UINT32 voff = ntf_le16(a + 0x14);
+    if (off >= vlen) {
+      return 0;
+    }
+    if (off + len > vlen) {
+      len = (UINT32)(vlen - off);
+    }
+    memcpy(buf, a + voff + off, len);
+    return (int)len;
+  }
+  size = ntf_le64(a + 0x30);
+  if (off >= size) {
+    return 0;
+  }
+  if (off + len > size) {
+    len = (UINT32)(size - off);
+  }
+  {
+    ntfs_attr_t at;
+    if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+      return -1;
+    }
+    if (!at.non_resident || ntf_run_read(fs, at.runs, at.n_runs, off, buf,
+                                        len) != 0) {
+      kfree(at.value);
+      return -1;
+    }
+    kfree(at.value);
+  }
+  return (int)len;
+}
+
+int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
+                    UINT32 len) {
+  ntfs_attr_t at;
+
+  if (buf == NULL || len == 0u) {
+    return -1;
+  }
+  if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+    return -1;
+  }
+  if (!at.non_resident) {
+    UINT8  rbuf[NTFS_RECORD_SIZE];
+    UINT8 *a;
+    UINT32 vlen, voff, alen;
+
+    if (ntfs_record_read(fs, rec, rbuf) != 0) {
+      kfree(at.value);
+      return -1;
+    }
+    a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
+    if (a == NULL) {
+      kfree(at.value);
+      return -1;
+    }
+    vlen = ntf_le32(a + 0x10);
+    voff = ntf_le16(a + 0x14);
+    alen = ntf_le32(a + 4);
+    if (alen < NTFS_ATTR_HDR || off + len > alen - NTFS_ATTR_HDR) {
+      kfree(at.value);
+      return -1;
+    }
+    memcpy(a + voff + off, buf, len);
+    if (off + len > vlen) {
+      ntf_st32(a + 0x10, (UINT32)(off + len));
+    }
+    kfree(at.value);
+    return ntfs_record_write(fs, rec, rbuf) == 0 ? (int)len : -1;
+  }
+  if (off + len > at.alloc_size) {
+    kfree(at.value);
+    return -1;
+  }
+  if (ntf_run_write(fs, at.runs, at.n_runs, off, buf, len) != 0) {
+    kfree(at.value);
+    return -1;
+  }
+  kfree(at.value);
+  return (int)len;
+}
+
+/* ---- bitmap ---------------------------------------------------------- */
+
+static int ntf_bmp_get(ntfs_fs_t *fs, UINT64 bit) {
+  UINT8 b;
+
+  if (bit >= fs->cluster_count) {
+    return 1;
+  }
+  if (ntf_run_read(fs, fs->bmp_runs, fs->bmp_n_runs, bit / 8u, &b, 1u) != 0) {
+    return 1;
+  }
+  return (b >> (bit % 8u)) & 1;
+}
+
+static int ntf_bmp_set(ntfs_fs_t *fs, UINT64 bit, int used) {
+  UINT8 b;
+
+  if (bit >= fs->cluster_count) {
+    return -1;
+  }
+  if (ntf_run_read(fs, fs->bmp_runs, fs->bmp_n_runs, bit / 8u, &b, 1u) != 0) {
+    return -1;
+  }
+  if (used) {
+    b = (UINT8)(b | (1u << (bit % 8u)));
+  } else {
+    b = (UINT8)(b & ~(1u << (bit % 8u)));
+  }
+  return ntf_run_write(fs, fs->bmp_runs, fs->bmp_n_runs, bit / 8u, &b, 1u);
+}
+
+int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out) {
+  UINT64 start = 0u;
+  UINT64 run = 0u;
+  UINT64 i;
+
+  if (count == 0u || lcn_out == NULL) {
+    return -1;
+  }
+  for (i = 0u; i < fs->cluster_count; i++) {
+    if (ntf_bmp_get(fs, i) == 0) {
+      if (run == 0u) {
+        start = i;
+      }
+      run++;
+      if (run == count) {
+        UINT64 k;
+        for (k = 0u; k < count; k++) {
+          if (ntf_bmp_set(fs, start + k, 1) != 0) {
+            return -1;
+          }
+        }
+        *lcn_out = start;
+        return 0;
+      }
+    } else {
+      run = 0u;
+    }
+  }
+  return -1;
+}
+
+int ntf_cluster_free(ntfs_fs_t *fs, UINT64 lcn, UINT64 count) {
+  UINT64 i;
+
+  for (i = 0u; i < count; i++) {
+    if (ntf_bmp_set(fs, lcn + i, 0) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Read one MFT record using only the boot sector's MFT LCN. This is the
+ * bootstrap step: record 0 describes where the rest of the MFT lives. */
+static int ntf_boot_record(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
+  UINT64 sector = fs->mft_lcn * fs->sectors_per_cluster +
+                  (UINT64)rec * (fs->mft_record_size / NTFS_SECTOR_SIZE);
+
+  if (blkdev_read(fs->dev, sector, fs->mft_record_size / NTFS_SECTOR_SIZE,
+                  buf) != 0 || memcmp(buf, "FILE", 4) != 0) {
+    return -1;
+  }
+  ntf_fixup_read(buf, fs->mft_record_size);
+  return 0;
+}
+
+static int ntf_runs_from_record(ntfs_fs_t *fs, const UINT8 *buf, UINT32 type,
+                                ntfs_run_t *runs, UINT32 *n_out,
+                                UINT64 *data_size) {
+  UINT32 off = ntf_rec_attr_off(buf);
+  UINT32 used = ntf_le32(buf + 0x18);
+  UINT64 alloc_size;
+
+  while (off + NTFS_ATTR_HDR <= used) {
+    const UINT8 *a = buf + off;
+    UINT32 t = ntf_le32(a);
+    UINT32 len = ntf_le32(a + 4);
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == type && a[8] != 0u && a[9] == 0u) {
+      return ntf_attr_runs(fs, a, runs, NTFS_MAX_RUNS, n_out, data_size,
+                           &alloc_size);
+    }
+    off += len;
+  }
+  return -1;
+}
+
+/* Read $MFT/$Bitmap runs after the boot sector gave their LCNs. */
+static int ntf_load_system_runs(ntfs_fs_t *fs) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT64 alloc_size;
+
+  if (ntf_boot_record(fs, 0u, buf) != 0) {
+    return -1;
+  }
+  if (ntf_runs_from_record(fs, buf, NTFS_AT_DATA, fs->mft_runs,
+                           &fs->mft_n_runs, &fs->mft_bytes) != 0) {
+    return -1;
+  }
+  (void)alloc_size;
+
+  if (ntfs_record_read(fs, 6u, buf) != 0) {
+    return -1;
+  }
+  if (ntf_runs_from_record(fs, buf, NTFS_AT_DATA, fs->bmp_runs,
+                           &fs->bmp_n_runs, &fs->bmp_bytes) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+int ntfs_probe(blkdev_t *dev) {
+  UINT8 sb[512];
+  UINT16 bps;
+  UINT8  spc;
+
+  if (dev == NULL || blkdev_read(dev, 0u, 1u, sb) != 0) {
+    return 0;
+  }
+  if (memcmp(sb + 3, "NTFS    ", 8) != 0 || sb[510] != 0x55u ||
+      sb[511] != 0xAAu) {
+    return 0;
+  }
+  bps = ntf_le16(sb + 0x0B);
+  spc = sb[0x0D];
+  return (bps == 512u || bps == 1024u || bps == 2048u || bps == 4096u) &&
+                 spc != 0u
+             ? 1
+             : 0;
+}
+
+int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
+  UINT8  sb[512];
+  INT8   rec_clusters;
+  INT8   idx_clusters;
+
+  if (fs == NULL || dev == NULL || blkdev_read(dev, 0u, 1u, sb) != 0) {
+    return -1;
+  }
+  if (memcmp(sb + 3, "NTFS    ", 8) != 0) {
+    return -1;
+  }
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->bytes_per_sector = ntf_le16(sb + 0x0B);
+  fs->sectors_per_cluster = sb[0x0D];
+  if (fs->bytes_per_sector != NTFS_SECTOR_SIZE ||
+      fs->sectors_per_cluster == 0u) {
+    kputs("[NTFS] unsupported sector/cluster geometry\n");
+    return -1;
+  }
+  fs->cluster_size = fs->bytes_per_sector * fs->sectors_per_cluster;
+  rec_clusters = (INT8)sb[0x40];
+  idx_clusters = (INT8)sb[0x44];
+  fs->mft_record_size = (rec_clusters < 0)
+                            ? (1u << (UINT32)(-rec_clusters))
+                            : (UINT32)rec_clusters * fs->cluster_size;
+  fs->index_record_size = (idx_clusters < 0)
+                              ? (1u << (UINT32)(-idx_clusters))
+                              : (UINT32)idx_clusters * fs->cluster_size;
+  if (fs->mft_record_size != NTFS_RECORD_SIZE ||
+      fs->index_record_size < NTFS_RECORD_SIZE) {
+    kputs("[NTFS] unsupported record size\n");
+    return -1;
+  }
+  fs->total_sectors = ntf_le64(sb + 0x28);
+  fs->mft_lcn = ntf_le64(sb + 0x30);
+  fs->mftmirr_lcn = ntf_le64(sb + 0x38);
+  if (fs->total_sectors == 0u || fs->mft_lcn == 0u) {
+    return -1;
+  }
+  fs->cluster_count = fs->total_sectors / fs->sectors_per_cluster;
+  fs->root_record = NTFS_ROOT_RECORD;
+  fs->mounted = 1u;
+  if (ntf_load_system_runs(fs) != 0) {
+    kputs("[NTFS] $MFT/$Bitmap runs unreadable\n");
+    fs->mounted = 0u;
+    return -1;
+  }
+  kputs("[NTFS] mounted: ");
+  kputs_hex(fs->cluster_count);
+  kputs(" clusters of ");
+  kputs_hex(fs->cluster_size);
+  kputs(" bytes\n");
+  return 0;
+}
+
+void ntfs_unmount(ntfs_fs_t *fs) {
+  if (fs != NULL) {
+    fs->mounted = 0u;
+  }
+}
+
+int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode) {
+  UINT8 buf[NTFS_RECORD_SIZE];
+
+  if (mode == NULL || ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  *mode = (ntf_le16(buf + 0x16) & NTFS_REC_DIR) ? 2u : 1u;
+  return 0;
+}
+
+int ntfs_sync(ntfs_fs_t *fs) {
+  if (fs == NULL || fs->mounted == 0u) {
+    return -1;
+  }
+  fs->dirty = 0u;
+  return 0;
+}

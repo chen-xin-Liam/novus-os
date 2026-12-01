@@ -1,0 +1,130 @@
+/**
+ * Novus OS - NTFS driver (M13).
+ *
+ * The installer can create an NTFS system partition and the kernel can use
+ * it as the root. Scope is deliberately the subset the OS itself writes:
+ * uncompressed, unencrypted, 512-byte sectors, 4 KiB clusters, 1 KiB MFT
+ * records, resident and non-resident unnamed data, and directory indexes.
+ *
+ * The on-disk structures are read byte by byte; packed C structs are used
+ * only for the fixed boot sector, where the layout is part of the format.
+ */
+
+#ifndef NOVUS_NTFS_H
+#define NOVUS_NTFS_H
+
+#include "kernel.h"
+#include "blkdev.h"
+
+#define NTFS_SECTOR_SIZE   512u
+#define NTFS_CLUSTER_SIZE  4096u
+#define NTFS_RECORD_SIZE   1024u
+#define NTFS_NAME_MAX      255u
+#define NTFS_MAX_RUNS      64u
+#define NTFS_ROOT_RECORD   5u
+#define NTFS_FIRST_USER_RECORD 24u
+
+/* Attribute types. */
+#define NTFS_AT_STANDARD_INFO 0x10u
+#define NTFS_AT_ATTRIBUTE_LIST 0x20u
+#define NTFS_AT_FILE_NAME     0x30u
+#define NTFS_AT_DATA          0x80u
+#define NTFS_AT_INDEX_ROOT    0x90u
+#define NTFS_AT_INDEX_ALLOC   0xA0u
+#define NTFS_AT_BITMAP        0xB0u
+#define NTFS_AT_END           0xFFFFFFFFu
+
+/* MFT record flags. */
+#define NTFS_REC_IN_USE 0x0001u
+#define NTFS_REC_DIR    0x0002u
+
+/* Index entry flags. */
+#define NTFS_IDX_HAS_CHILD 0x0001u
+#define NTFS_IDX_LAST      0x0002u
+
+typedef struct {
+  UINT64 lcn;   /* first cluster, 0 when sparse */
+  UINT64 vcn;   /* first virtual cluster */
+  UINT64 count; /* clusters */
+  UINT8  sparse;
+} ntfs_run_t;
+
+typedef struct {
+  UINT32 type;
+  UINT8  non_resident;
+  UINT8 *value;      /* resident value, or a runlist-decoded buffer */
+  UINT32 value_len;
+  UINT64 data_size;  /* non-resident */
+  UINT64 alloc_size; /* non-resident */
+  ntfs_run_t runs[NTFS_MAX_RUNS];
+  UINT32 n_runs;
+} ntfs_attr_t;
+
+typedef struct {
+  blkdev_t *dev;
+  UINT32    bytes_per_sector;
+  UINT32    sectors_per_cluster;
+  UINT32    cluster_size;
+  UINT32    mft_record_size;
+  UINT32    index_record_size;
+  UINT64    total_sectors;
+  UINT64    mft_lcn;
+  UINT64    mftmirr_lcn;
+  UINT64    cluster_count;
+  UINT32    root_record;
+  UINT8     mounted;
+  UINT8     dirty;
+
+  /* $MFT data runs, cached at mount. */
+  ntfs_run_t mft_runs[NTFS_MAX_RUNS];
+  UINT32     mft_n_runs;
+  UINT64     mft_bytes;
+
+  /* $Bitmap data runs, cached at mount. */
+  ntfs_run_t bmp_runs[NTFS_MAX_RUNS];
+  UINT32     bmp_n_runs;
+  UINT64     bmp_bytes;
+} ntfs_fs_t;
+
+/* API --------------------------------------------------------------- */
+
+int  ntfs_probe(blkdev_t *dev);
+int  ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev);
+void ntfs_unmount(ntfs_fs_t *fs);
+int  ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes);
+int  ntfs_sync(ntfs_fs_t *fs);
+
+/* Record-level helpers, used by the directory and data paths. */
+int ntfs_record_read(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf);
+int ntfs_record_write(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf);
+int ntfs_record_alloc(ntfs_fs_t *fs, UINT32 *rec_out);
+int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec);
+int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out);
+int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf, UINT32 len);
+int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
+                    UINT32 len);
+int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size);
+int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode);
+
+/* Directory operations. */
+UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name);
+int    ntfs_readdir(ntfs_fs_t *fs, UINT32 dir,
+                    void (*cb)(void *arg, UINT32 ino, const char *name),
+                    void *arg);
+UINT32 ntfs_creat(ntfs_fs_t *fs, UINT32 dir, const char *name);
+UINT32 ntfs_mkdir(ntfs_fs_t *fs, UINT32 dir, const char *name);
+UINT32 ntfs_create_with_data(ntfs_fs_t *fs, UINT32 dir, const char *name,
+                             const UINT8 *data, UINT32 len);
+int    ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name);
+int    ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
+                   UINT32 newdir, const char *newname);
+
+/* The VFS adapter; declared as struct vfs_fs to avoid an include cycle. */
+struct vfs_fs;
+struct vfs_fs *ntfs_vfs(ntfs_fs_t *fs);
+void ntfs_vfs_init(struct vfs_fs *view, ntfs_fs_t *fs);
+
+/* Format a ramdisk, mount it and exercise the read/write paths. */
+int ntfs_selftest(void);
+
+#endif /* NOVUS_NTFS_H */

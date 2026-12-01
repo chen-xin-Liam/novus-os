@@ -207,6 +207,11 @@ kernel/sysapps.c \
        fs/ext4/inode.c \
        fs/ext4/dir.c \
        fs/ext4/vfs_ext4.c \
+       fs/ntfs/ntfs_core.c \
+       fs/ntfs/ntfs_dir.c \
+       fs/ntfs/ntfs_format.c \
+       fs/ntfs/ntfs_selftest.c \
+       fs/ntfs/vfs_ntfs.c \
        security/nkm/nkm.c \
        security/novu/novu_verify.c \
        security/novu/novu_queue.c \

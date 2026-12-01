@@ -17,6 +17,7 @@
 #include "fat.h"
 #include "iso9660.h"
 #include "../fs/ext4/ext4.h"
+#include "../fs/ntfs/ntfs.h"
 
 #define NOVUS_LAYOUT_WANT_MOUNTS
 #include "rootfs_layout.h"
@@ -47,10 +48,12 @@ static fat_fs_t     g_fat[MOUNTCFG_PER_KIND];
 static iso9660_fs_t g_iso[MOUNTCFG_PER_KIND];
 static novusfs_fs_t g_novus[MOUNTCFG_PER_KIND];
 static ext4_fs_t    g_ext4[MOUNTCFG_PER_KIND];
+static ntfs_fs_t    g_ntfs[MOUNTCFG_PER_KIND];
 static UINT32       g_used_fat;
 static UINT32       g_used_iso;
 static UINT32       g_used_novus;
 static UINT32       g_used_ext4;
+static UINT32       g_used_ntfs;
 
 /* ------------------------------------------------------------------ */
 /* Small bounded string helpers (freestanding: no libc)                 */
@@ -293,6 +296,7 @@ typedef enum {
   FS_AUTO = 0,
   FS_NOVUSFS,
   FS_EXT4,
+  FS_NTFS,
   FS_FAT,
   FS_ISO9660
 } cfg_fs_kind_t;
@@ -300,6 +304,7 @@ typedef enum {
 static cfg_fs_kind_t kind_from_name(const char *name) {
   if (c_eq(name, "novusfs")) return FS_NOVUSFS;
   if (c_eq(name, "ext4")) return FS_EXT4;
+  if (c_eq(name, "ntfs")) return FS_NTFS;
   if (c_eq(name, "fat")) return FS_FAT;
   if (c_eq(name, "iso9660")) return FS_ISO9660;
   return FS_AUTO;
@@ -309,6 +314,7 @@ static const char *kind_name(cfg_fs_kind_t kind) {
   switch (kind) {
   case FS_NOVUSFS: return "novusfs";
   case FS_EXT4: return "ext4";
+  case FS_NTFS: return "ntfs";
   case FS_FAT: return "fat";
   case FS_ISO9660: return "iso9660";
   default: return "auto";
@@ -349,6 +355,9 @@ static cfg_fs_kind_t detect_kind(blkdev_t *dev) {
   }
   if (ext4_probe(dev) != 0) {
     return FS_EXT4;
+  }
+  if (ntfs_probe(dev) != 0) {
+    return FS_NTFS;
   }
   return FS_AUTO;
 }
@@ -393,6 +402,11 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
     if (g_used_ext4 >= MOUNTCFG_PER_KIND) return -1;
     if (ext4_mount(&g_ext4[g_used_ext4], dev) != 0) return -1;
     ext4_vfs_init(view, &g_ext4[g_used_ext4++]);
+    break;
+  case FS_NTFS:
+    if (g_used_ntfs >= MOUNTCFG_PER_KIND) return -1;
+    if (ntfs_mount(&g_ntfs[g_used_ntfs], dev) != 0) return -1;
+    ntfs_vfs_init(view, &g_ntfs[g_used_ntfs++]);
     break;
   default:
     return -1;

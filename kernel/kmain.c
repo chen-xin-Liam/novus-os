@@ -38,6 +38,8 @@
 #include "../fs/novusfs/novusfs.h"
 /* M12: the ext4 driver, built from fs/ext4. */
 #include "../fs/ext4/ext4.h"
+/* M13: the NTFS driver. */
+#include "../fs/ntfs/ntfs.h"
 /* M3: block device table (to adopt the live root) and the signed module
  * loader, both new this milestone. */
 #include "blkdev.h"
@@ -653,6 +655,10 @@ static void boot_deferred(void) {
     kputs("[WARN] ext4 selftest failed (deferred)\n");
   }
   novus_timeline("deferred ext4");
+  if (ntfs_selftest() != 0) {
+    kputs("[WARN] NTFS selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred ntfs");
   nksym_selftest();
   if (nkm_selftest() != 0) {
     kputs("[WARN] NKM selftest failed (deferred)\n");

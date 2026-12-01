@@ -365,7 +365,7 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
     while i < 3 {
         let x = CONTENT_X + 20 + i as i16 * 190;
         let y = 144;
-        let enabled = i == 0;
+        let enabled = i == 0 || i == 1;
         let selected = fs as usize == i;
 
         if selected && enabled {
@@ -383,8 +383,8 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
     }
 
     w.text(CONTENT_X + 20, 202, ui::dim(),
-           ui::l("NTFS/ext4 需要后续驱动里程碑；本次安装使用 NovusFS。",
-                 "NTFS/ext4 need a later driver milestone; this install uses NovusFS."));
+           ui::l("NTFS 可写并可从其启动；ext4 待后续驱动里程碑。",
+                 "NTFS is writable and bootable; ext4 waits for a later milestone."));
 
     ui::card(w, CONTENT_X, 262, CONTENT_W, 150);
     w.text(CONTENT_X + 20, 282, ui::text(), ui::l("分区布局", "Partition layout"));
@@ -857,10 +857,10 @@ pub extern "C" fn _start() -> ! {
                             while i < 3 {
                                 let bx = CONTENT_X + 20 + i as i16 * 190;
                                 if x >= bx && x < bx + 178 && y >= 144 && y < 186 {
-                                    if i == 0 {
-                                        app.fs = 0;
+                                    if i <= 1 {
+                                        app.fs = i as u8;
                                     }
-                                    /* NTFS/ext4 are planned, not selectable. */
+                                    /* ext4 remains a later milestone. */
                                 }
                                 i += 1;
                             }
