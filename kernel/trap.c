@@ -656,6 +656,21 @@ static void sys_setup(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)install_reset();
     return;
 
+  case INSTALL_OP_SET_PLAN: {
+    install_part_t parts[INSTALL_MAX_PARTS];
+    UINT64         n = arg;
+
+    if (n > INSTALL_MAX_PARTS || (n != 0u && ptr == 0u) ||
+        (n != 0u && user_copy(t->cr3, ptr, parts,
+                              (UINT32)(n * sizeof(install_part_t)), 0) != 0)) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = (UINT64)(INT64)install_set_plan(n != 0u ? parts : NULL,
+                                             (UINT32)n);
+    return;
+  }
+
   default:
     f->rax = (UINT64)-1;
     return;
