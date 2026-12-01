@@ -23,13 +23,17 @@ from pathlib import Path
 from ci_common import ROOT, dump_json, ensure_out
 
 MAX_TIMEOUT = 300
+SERIAL_CHUNK_SIZE = 64 * 1024
+SERIAL_OVERLAP = 8192
 REQUIRED = (
     "[BOOT] UEFI boot started",
     "[BOOT] mounts applied",
     "[ND] demo desktop painted",
+    "[HALT] entering the scheduler",
 )
 FATAL = re.compile(
     r"\[FATAL\]|\[TRAP\] kernel fault|\[ND\] FAIL:|\[HALT\] panic|"
+    r"\[BSOD\] \*\*\* STOP:|\[HALT\] System halted\.|"
     r"selftest(?:\s*:\s*|\s+)FAIL\b|app launch failed"
 )
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -55,6 +59,20 @@ def clean(chunk: str) -> str:
         elif char != "\r":
             out.append(char)
     return "".join(out)
+
+
+def read_serial(stream, offset: int, tail: bytes) -> tuple[int, bytes, str, bool]:
+    """Scan a bounded chunk plus raw overlap; retain overlap after scanning.
+
+    Raw bytes preserve split escape sequences and markers across reads.
+    A full read may mean more unread data; do not pass or sleep yet.
+    """
+    stream.seek(offset)
+    chunk = stream.read(SERIAL_CHUNK_SIZE)
+    raw = tail + chunk
+    return (stream.tell(), raw[-SERIAL_OVERLAP:],
+            clean(raw.decode("utf-8", errors="replace")),
+            len(chunk) < SERIAL_CHUNK_SIZE)
 
 
 def pick_firmware(explicit: str | None, choices, label: str, flag: str, env: str) -> Path:
@@ -163,15 +181,12 @@ def main() -> int:
                 )
             deadline = started + args.timeout
             offset = 0
-            window = ""
+            tail = b""
             ready_since: float | None = None
 
             while time.monotonic() < deadline:
                 with serial.open("rb") as stream:
-                    stream.seek(offset)
-                    chunk = clean(stream.read().decode("utf-8", errors="replace"))
-                    offset = stream.tell()
-                window = (window + chunk)[-8192:]
+                    offset, tail, window, drained = read_serial(stream, offset, tail)
 
                 for marker in REQUIRED:
                     if marker not in marker_times and marker in window:
@@ -185,6 +200,8 @@ def main() -> int:
                 if process.poll() is not None:
                     reason = f"QEMU exited early with code {process.returncode}"
                     break
+                if not drained:
+                    continue  # Inspect pending serial data before the settle check.
                 if len(marker_times) == len(REQUIRED):
                     if ready_since is None:
                         ready_since = time.monotonic()
@@ -218,14 +235,14 @@ def main() -> int:
     }
     dump_json(result_path, result)
     (output / "summary.txt").write_text(
-        f"{status}: {reason or 'all boot markers seen; guest alive; no fatal markers'}\n"
+        f"{status}: {reason or 'all boot markers seen; QEMU alive; no fatal markers'}\n"
         f"duration {duration}s / limit {args.timeout}s\n",
         encoding="utf-8",
     )
 
     if status == "PASS":
-        print(f"smoke PASS: desktop painted in {marker_times[REQUIRED[-1]]}s; "
-              f"no fatal markers; guest alive")
+        print(f"smoke PASS: desktop painted in {marker_times[REQUIRED[2]]}s; "
+              f"scheduler entry marker seen; no fatal markers; QEMU alive")
         return 0
     print(f"smoke FAIL: {reason}")
     for line in tail_lines(serial):
