@@ -344,6 +344,15 @@ static int blkpart_write(void *ctx, UINT64 sector, UINTN count,
   return blkdev_write(part->parent, part->first_sector + sector, count, buf);
 }
 
+/* Flush the backing device, not just the partition view. */
+static int blkpart_flush(void *ctx) {
+  blkpart_ctx_t *part = (blkpart_ctx_t *)ctx;
+  if (part == NULL) {
+    return -1;
+  }
+  return blkdev_flush(part->parent);
+}
+
 blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
                                 UINT64 first_sector, UINT64 sector_count) {
   UINTN name_len = 0;
@@ -390,6 +399,7 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
   dev->ctx = ctx;
   dev->read = blkpart_read;
   dev->write = blkpart_write;
+  dev->flush = blkpart_flush;
   if (blkdev_register(dev) < 0) {
     memset(ctx, 0, sizeof(*ctx));
     memset(dev, 0, sizeof(*dev));
@@ -594,25 +604,30 @@ static int memimg_write(void *ctx, UINT64 sector, UINTN count,
   return memimg_xfer((memimg_ctx_t *)ctx, sector, count, (void *)buf, 1);
 }
 
-blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
-                             UINT64 bytes) {
+blkdev_t *blkdev_memimg_init_va(const char *name, void *base, UINT64 bytes) {
   memimg_ctx_t *m;
   blkdev_t     *d;
+  UINT64        rounded;
 
-  if (name == NULL || bytes == 0 ||
-      (bytes % (UINT64)BLKDEV_SECTOR_SIZE) != 0 ||
+  if (name == NULL || base == NULL || bytes == 0 ||
       memimg_used >= MEMIMG_MAX_DEVICES) {
     return NULL;
   }
+  /* The published length is the file's byte count, not a sector multiple
+   * (SYSTEM.IMG is 8 MiB today, but a future image may not be). The boot
+   * stage allocated whole 4 KiB reserved pages, so rounding the window up
+   * to the next sector only exposes padding inside memory it already owns. */
+  rounded = (bytes + (UINT64)BLKDEV_SECTOR_SIZE - 1u) &
+            ~((UINT64)BLKDEV_SECTOR_SIZE - 1u);
 
   m = &memimg_ctxs[memimg_used];
   d = &memimg_devs[memimg_used];
 
-  m->base = (UINT8 *)phys_to_virt(phys_base);
-  m->bytes = bytes;
+  m->base = (UINT8 *)base;
+  m->bytes = rounded;
 
   d->name = name;
-  d->sector_count = bytes / (UINT64)BLKDEV_SECTOR_SIZE;
+  d->sector_count = rounded / (UINT64)BLKDEV_SECTOR_SIZE;
   d->block_size = BLKDEV_SECTOR_SIZE; /* memory: any granularity */
   d->flags = 0;
   d->ctx = m;
@@ -624,6 +639,14 @@ blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
   }
   memimg_used++;
   return d;
+}
+
+blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
+                             UINT64 bytes) {
+  if (bytes == 0) {
+    return NULL;
+  }
+  return blkdev_memimg_init_va(name, phys_to_virt(phys_base), bytes);
 }
 
 /* ------------------------------------------------------------------ */

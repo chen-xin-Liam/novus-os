@@ -141,7 +141,6 @@ static const nd_lang_pair_t g_pairs[] = {
   {"安装程序已启动", "Installer started"},
   {"安装系统", "Install system"},
   {"安装语言", "Installer language"},
-  {"安装载荷未就绪：需要从安装介质启动", "Install payload unavailable: boot from the installation medium"},
   {"安装需要一块未分区的本机磁盘。", "Installation needs an unpartitioned local disk."},
   {"完成", "Finish"},
   {"完成前请确认", "Before you finish"},

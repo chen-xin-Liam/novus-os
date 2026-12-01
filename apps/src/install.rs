@@ -14,6 +14,63 @@ pub const OP_ABORT: u64 = 4;
 pub const OP_STAT: u64 = 5;
 pub const OP_RESET: u64 = 6;
 pub const OP_LANG: u64 = 7;
+pub const OP_SET_PLAN: u64 = 8;
+
+pub const PART_ESP: u8 = 0;
+pub const PART_SYSTEM: u8 = 1;
+pub const PART_DATA: u8 = 2;
+pub const MAX_PARTS: usize = 8;
+
+/// One partition in the layout the wizard sends to the kernel. Sectors are
+/// 512-byte units, the same units `Disk::sectors` uses.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub first_sector: u64,
+    pub sectors: u64,
+    pub role: u8,
+    pub fs: u8,
+    pub flags: u16,
+    pub pad: u32,
+    pub name: [u8; 16],
+}
+
+impl Part {
+    pub fn new(first_sector: u64, sectors: u64, role: u8, fs: u8, label: &str) -> Part {
+        let mut name = [0u8; 16];
+        let mut i = 0;
+        let bytes = label.as_bytes();
+        while i < bytes.len() && i < name.len() - 1 {
+            name[i] = bytes[i];
+            i += 1;
+        }
+        Part {
+            first_sector,
+            sectors,
+            role,
+            fs,
+            flags: 0,
+            pad: 0,
+            name,
+        }
+    }
+
+    pub fn mib(&self) -> u32 {
+        (self.sectors / 2048) as u32
+    }
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<Part>()];
+
+pub fn set_plan(parts: &[Part]) -> bool {
+    sys::call(
+        19,
+        OP_SET_PLAN,
+        parts.len() as u64,
+        parts.as_ptr() as u64,
+        0,
+    ) == 0
+}
 
 pub const PHASE_IDLE: u8 = 0;
 pub const PHASE_TABLE: u8 = 1;

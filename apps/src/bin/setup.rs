@@ -64,6 +64,9 @@ struct App {
     confirmed: bool,
     accepted: bool,
     fs: u8,
+    plan: [install::Part; 4],
+    n_plan: usize,
+    plan_sel: usize,
     started: bool,
     prog: install::Progress,
     sys_port: u64,
@@ -133,6 +136,131 @@ fn scan(app: &mut App) {
         }
         i += 1;
     }
+}
+
+const PLAN_MAX: usize = 4;
+const MIB_SECTORS: u64 = 2048; /* 1 MiB in 512-byte sectors */
+
+fn plan_default(sectors: u64) -> ([install::Part; 4], usize) {
+    let esp = if sectors < 96 * MIB_SECTORS {
+        8 * MIB_SECTORS
+    } else if sectors < 320 * MIB_SECTORS {
+        32 * MIB_SECTORS
+    } else {
+        64 * MIB_SECTORS
+    };
+    let avail = sectors.saturating_sub(2048 + esp + 34);
+    let mut sys = core::cmp::min(512 * MIB_SECTORS, avail);
+    if sys < 64 * MIB_SECTORS {
+        sys = avail;
+    }
+    let mut p = [install::Part::new(0, 0, 0, 0, ""); PLAN_MAX];
+    p[0] = install::Part::new(2048, esp, install::PART_ESP, 0, "EFI");
+    p[1] = install::Part::new(2048 + esp, sys, install::PART_SYSTEM, 0, "NOVUS");
+    let mut n = 2;
+    let data = sectors.saturating_sub(2048 + esp + sys + 34);
+    if data >= 64 * MIB_SECTORS && n < PLAN_MAX {
+        p[n] = install::Part::new(2048 + esp + sys, data, install::PART_DATA, 1, "DATA");
+        n += 1;
+    }
+    (p, n)
+}
+
+fn plan_normalize(app: &mut App) {
+    let mut next = 2048u64;
+    let mut i = 0;
+    while i < app.n_plan {
+        app.plan[i].first_sector = next;
+        next += app.plan[i].sectors;
+        i += 1;
+    }
+    /* The trailing data partition owns everything up to the backup GPT, so
+     * shrinking the system partition does not leave an unusable hole. */
+    if app.n_plan >= 3 && app.plan[app.n_plan - 1].role == install::PART_DATA {
+        if let Some(d) = app.disks.get(app.sel) {
+            let first = app.plan[app.n_plan - 1].first_sector;
+            let rest = d.sectors.saturating_sub(first + 34);
+            if rest >= 64 * MIB_SECTORS {
+                app.plan[app.n_plan - 1].sectors = rest;
+            }
+        }
+    }
+}
+
+fn plan_resize(app: &mut App, delta_mib: i32) {
+    if app.n_plan == 0 || app.plan_sel >= app.n_plan {
+        return;
+    }
+    let role = app.plan[app.plan_sel].role;
+    if role == install::PART_ESP {
+        return;
+    }
+    let cur = app.plan[app.plan_sel].sectors;
+    let delta = (delta_mib.unsigned_abs() as u64) * MIB_SECTORS;
+    let min = if role == install::PART_SYSTEM {
+        128 * MIB_SECTORS
+    } else {
+        64 * MIB_SECTORS
+    };
+    let want = if delta_mib > 0 {
+        cur.saturating_add(delta)
+    } else {
+        cur.saturating_sub(delta)
+    };
+    if want >= min {
+        app.plan[app.plan_sel].sectors = want;
+    }
+    plan_normalize(app);
+}
+
+fn plan_toggle_fs(app: &mut App) {
+    if app.plan_sel >= app.n_plan {
+        return;
+    }
+    let role = app.plan[app.plan_sel].role;
+    if role == install::PART_ESP {
+        return;
+    }
+    app.plan[app.plan_sel].fs = if app.plan[app.plan_sel].fs == 0 { 1 } else { 0 };
+    if role == install::PART_SYSTEM {
+        app.fs = app.plan[app.plan_sel].fs;
+    }
+}
+
+fn plan_add_data(app: &mut App) {
+    if app.n_plan >= PLAN_MAX {
+        return;
+    }
+    let mut data_first = 2048u64;
+    let mut i = 0;
+    while i < app.n_plan {
+        data_first = app.plan[i].first_sector + app.plan[i].sectors;
+        i += 1;
+    }
+    if let Some(d) = app.disks.get(app.sel) {
+        let rest = d.sectors.saturating_sub(data_first + 34);
+        if rest >= 64 * MIB_SECTORS {
+            app.plan[app.n_plan] =
+                install::Part::new(data_first, rest, install::PART_DATA, 1, "DATA");
+            app.n_plan += 1;
+            app.plan_sel = app.n_plan - 1;
+        }
+    }
+}
+
+fn plan_remove_data(app: &mut App) {
+    if app.n_plan <= 2 {
+        return;
+    }
+    let last = app.n_plan - 1;
+    if app.plan[last].role != install::PART_DATA {
+        return;
+    }
+    app.n_plan = last;
+    if app.plan_sel >= app.n_plan {
+        app.plan_sel = app.n_plan - 1;
+    }
+    plan_normalize(app);
 }
 
 fn sidebar(w: &mut wm::Win, page: Page) {
@@ -348,7 +476,8 @@ fn draw_disks(w: &mut wm::Win, disks: &[install::Disk; MAX_DISKS], n_disks: usiz
     footer_hint(w, ui::l("选择一块标记为“可用”的磁盘", "Choose a disk marked Available"));
 }
 
-fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
+fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
+             plan: &[install::Part], n: usize, sel: usize) {
     header(w, ui::l("安装方案", "Installation plan"),
            ui::l("Novus 使用 GPT：一个 EFI 系统分区和一个系统分区。",
                  "Novus uses GPT: one EFI system partition and one system partition."));
@@ -365,7 +494,7 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
     while i < 3 {
         let x = CONTENT_X + 20 + i as i16 * 190;
         let y = 144;
-        let enabled = i == 0;
+        let enabled = i == 0 || i == 1;
         let selected = fs as usize == i;
 
         if selected && enabled {
@@ -383,22 +512,40 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8) {
     }
 
     w.text(CONTENT_X + 20, 202, ui::dim(),
-           ui::l("NTFS/ext4 需要后续驱动里程碑；本次安装使用 NovusFS。",
-                 "NTFS/ext4 need a later driver milestone; this install uses NovusFS."));
+           ui::l("NTFS 可写并可从其启动；ext4 待后续驱动里程碑。",
+                 "NTFS is writable and bootable; ext4 waits for a later milestone."));
 
-    ui::card(w, CONTENT_X, 262, CONTENT_W, 150);
+    ui::card(w, CONTENT_X, 262, CONTENT_W, 156);
     w.text(CONTENT_X + 20, 282, ui::text(), ui::l("分区布局", "Partition layout"));
     ui::divider(w, CONTENT_X + 20, 308, CONTENT_W - 40);
-    w.round_fill(CONTENT_X + 20, 324, 10, 10, 3, ui::accent());
-    w.text(CONTENT_X + 40, 320, ui::text(), ui::l("EFI 系统分区", "EFI system partition"));
-    w.text(CONTENT_X + 40, 340, ui::dim(),
-           ui::l("引导加载器与系统映像模板（FAT）",
-                 "Boot loader and system image template (FAT)"));
-    w.round_fill(CONTENT_X + 20, 372, 10, 10, 3, ui::good());
-    w.text(CONTENT_X + 40, 368, ui::text(), ui::l("NovusFS 系统分区", "NovusFS system partition"));
-    w.text(CONTENT_X + 40, 388, ui::dim(),
-           ui::l("带 WAL 与 Merkle 完整性树的系统镜像",
-                 "System image with WAL and a Merkle integrity tree"));
+    let mut i = 0usize;
+    while i < n {
+        let y = 316 + i as i16 * 24;
+        let role = match plan[i].role {
+            install::PART_ESP => ui::l("EFI 系统分区", "EFI system partition"),
+            install::PART_SYSTEM => ui::l("系统分区", "System partition"),
+            _ => ui::l("数据分区", "Data partition"),
+        };
+        let fsn = if plan[i].role == install::PART_ESP {
+            "FAT"
+        } else if plan[i].fs == 1 {
+            "NTFS"
+        } else {
+            "NovusFS"
+        };
+        if i == sel {
+            w.round_frame(CONTENT_X + 16, y - 4, CONTENT_W - 32, 22, 6, ui::accent());
+        }
+        w.text(CONTENT_X + 24, y, ui::text(), role);
+        w.text(CONTENT_X + 240, y, ui::dim(), fsn);
+        let mut sz = [0u8; 24];
+        w.text(CONTENT_X + CONTENT_W - 110, y, ui::dim(),
+               fmt_mib(plan[i].sectors, &mut sz));
+        i += 1;
+    }
+    w.text(CONTENT_X + 20, 396, ui::dim(),
+           ui::l("↑↓ 选择  ←→ 调整  N 文件系统  A 添加数据区  X 删除",
+                 "Up/Down select  Left/Right resize  N file system  A add  X remove"));
 
     if let Some(d) = disk {
         let mut sz = [0u8; 24];
@@ -600,7 +747,8 @@ fn draw(app: &mut App) {
         Page::Language => draw_language(&mut app.win),
         Page::License => draw_license(&mut app.win, app.accepted),
         Page::Disk => draw_disks(&mut app.win, &app.disks, app.n_disks, sel),
-        Page::Plan => draw_plan(&mut app.win, disk, app.fs),
+        Page::Plan => draw_plan(&mut app.win, disk, app.fs, &app.plan,
+                                app.n_plan, app.plan_sel),
         Page::Confirm => draw_confirm(&mut app.win, disk, app.confirmed),
         Page::Progress => draw_progress(&mut app.win, &app.prog),
         Page::Done => draw_done(&mut app.win),
@@ -618,6 +766,11 @@ fn begin_install(app: &mut App) {
         return;
     }
     install::set_language(lang::get());
+    if !install::set_plan(&app.plan[..app.n_plan]) {
+        app.page = Page::Fail;
+        app.prog.err = install::E_ARG;
+        return;
+    }
     if install::begin(app.slot[app.sel], app.fs) {
         app.started = true;
         app.page = Page::Progress;
@@ -641,10 +794,19 @@ fn advance(app: &mut App) {
         }
         Page::Disk => {
             if app.n_disks > app.sel && app.disks[app.sel].eligible != 0 {
+                let (mut plan, n) = plan_default(app.disks[app.sel].sectors);
+                plan[1].fs = app.fs;
+                app.plan = plan;
+                app.n_plan = n;
+                app.plan_sel = 0;
                 app.page = Page::Plan;
             }
         }
         Page::Plan => {
+            plan_normalize(app);
+            if app.n_plan > 1 {
+                app.fs = app.plan[1].fs;
+            }
             app.page = Page::Confirm;
             app.confirmed = false;
         }
@@ -738,6 +900,9 @@ pub extern "C" fn _start() -> ! {
         confirmed: false,
         accepted: false,
         fs: 0,
+        plan: [install::Part::new(0, 0, 0, 0, ""); 4],
+        n_plan: 0,
+        plan_sel: 0,
         started: false,
         prog: install::Progress::new(),
         sys_port,
@@ -853,14 +1018,29 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Plan => {
+                            let mut r = 0usize;
+                            while r < app.n_plan {
+                                let ry = 316 + r as i16 * 24;
+                                if x >= CONTENT_X
+                                    && x < CONTENT_X + CONTENT_W
+                                    && y >= ry - 4
+                                    && y < ry + 18
+                                {
+                                    app.plan_sel = r;
+                                }
+                                r += 1;
+                            }
                             let mut i = 0usize;
                             while i < 3 {
                                 let bx = CONTENT_X + 20 + i as i16 * 190;
                                 if x >= bx && x < bx + 178 && y >= 144 && y < 186 {
-                                    if i == 0 {
-                                        app.fs = 0;
+                                    if i <= 1 {
+                                        app.fs = i as u8;
+                                        if app.n_plan > 1 {
+                                            app.plan[1].fs = i as u8;
+                                        }
                                     }
-                                    /* NTFS/ext4 are planned, not selectable. */
+                                    /* ext4 remains a later milestone. */
                                 }
                                 i += 1;
                             }
@@ -914,6 +1094,28 @@ pub extern "C" fn _start() -> ! {
                     draw(&mut app);
                 }
                 wm::Ev::Key(key, _mods) => {
+                    if app.page == Page::Plan {
+                        match key {
+                            wm::KEY_UP => {
+                                if app.plan_sel > 0 {
+                                    app.plan_sel -= 1;
+                                }
+                            }
+                            wm::KEY_DOWN => {
+                                if app.plan_sel + 1 < app.n_plan {
+                                    app.plan_sel += 1;
+                                }
+                            }
+                            wm::KEY_LEFT => plan_resize(&mut app, -128),
+                            wm::KEY_RIGHT => plan_resize(&mut app, 128),
+                            0x6E | 0x4E => plan_toggle_fs(&mut app),
+                            0x61 | 0x41 => plan_add_data(&mut app),
+                            0x78 | 0x58 => plan_remove_data(&mut app),
+                            _ => {}
+                        }
+                        draw(&mut app);
+                        continue;
+                    }
                     match key {
                         wm::KEY_ESC => go_back(&mut app),
                         wm::KEY_ENTER => advance(&mut app),

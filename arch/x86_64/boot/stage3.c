@@ -532,6 +532,11 @@ typedef struct {
   UINT32    fat_sectors;
 } fat32_ctx_t;
 
+/* Marker helpers live above the menu, while the FAT reader lives here. */
+static int esp_volume(fat32_ctx_t *out);
+static int fat32_find_root(fat32_ctx_t *ctx, const CHAR16 *path,
+                           UINT32 *cluster_out, UINT64 *size_out);
+
 /* `lba` and `count` are in the volume's own sectors, which is what every
  * BPB field is counted in; the block layer counts 512-byte sectors. They
  * are the same number except on a 4Kn volume, where they differ by eight
@@ -2131,19 +2136,66 @@ static void menu_show(void) {
 #define MENU_MARKER_DESKTOP L"DESKTOP.YES"
 #define MENU_MARKER_SHELL   L"SHELL.YES"
 
-static int menu_marker_named(const CHAR16 *name) {
-  UINT8 *buf = NULL;
-  UINT64 len = 0;
+/* A marker's presence is the whole message; its content is never read. The
+ * file may legitimately be zero bytes (a `touch INSTALL.YES` on a live stick),
+ * which esp_read() rejects as an invalid payload. Look the name up in the
+ * built-in FAT root first, then ask the firmware file protocol - both accept
+ * an empty file. */
+static int esp_marker_named(const CHAR16 *name) {
+  fat32_ctx_t ctx;
+  UINT32      cluster;
+  UINT64      size;
 
-  if (esp_read(name, &buf, &len) != 0) {
+  if (esp_volume(&ctx) == 0 &&
+      fat32_find_root(&ctx, name, &cluster, &size) == 0) {
+    return 1;
+  }
+  if (g_esp_root == NULL) {
     return 0;
   }
-  efi_free(buf);
-  return 1;
+  {
+    EFI_FILE_PROTOCOL *f = NULL;
+
+    if (g_esp_root->Open(g_esp_root, &f, (CHAR16 *)name, EFI_FILE_MODE_READ,
+                         0) != EFI_SUCCESS ||
+        f == NULL) {
+      return 0;
+    }
+    f->Close(f);
+    return 1;
+  }
+}
+
+static int menu_marker_named(const CHAR16 *name) {
+  return esp_marker_named(name);
 }
 
 static int menu_marker_present(void) {
   return menu_marker_named(MENU_MARKER_INSTALL);
+}
+
+/* The ESP marker files are the unattended boot contract: they have to be
+ * honoured with or without Shift. The visible menu used to be the only
+ * reader, so a medium carrying INSTALL.YES still booted straight to the
+ * desktop when nobody held Shift - the quiet path overwrote boot_mode with
+ * QUIET after stage3_prepare() had already opened the ESP. Returns 1 when a
+ * marker decided the mode. */
+int stage3_apply_boot_markers(void) {
+#if CONFIG_NOVUS_INSTALLER
+  if (menu_marker_present()) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_INSTALL;
+    return 1;
+  }
+#endif
+  if (menu_marker_named(MENU_MARKER_DESKTOP)) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_DESKTOP;
+    return 1;
+  }
+  if (menu_marker_named(MENU_MARKER_SHELL)) {
+    shared_mem_get()->boot_mode = SHM_BOOT_MODE_NO_DESKTOP;
+    return 1;
+  }
+  return 0;
 }
 
 /* Stage the live-boot payloads inside the countdown. Returns 1 when the
@@ -2470,7 +2522,8 @@ static void load_live_report(int ok) {
     boot_put_hex(g_live_base);
     say_line(L"");
   } else {
-    say_line(L"[BOOT] WARN live root not loaded");
+    say_line(L"[BOOT] WARN SYSTEM.IMG unavailable on the boot ESP: "
+             L"live root not loaded");
   }
   say_ms("live root done");
   g_load_phase = (UINT32)LOAD_PHASE_TPL_OPEN;
@@ -2482,7 +2535,8 @@ static void load_tpl_report(int ok) {
     boot_put_dec(g_esp_tpl_size / 1024u);
     say_line(L" KiB staged");
   } else {
-    say_line(L"[BOOT] WARN install ESP template not staged");
+    say_line(L"[BOOT] WARN ESP.IMG unavailable on the boot ESP: "
+             L"install ESP template not staged");
   }
   say_ms("install template done");
   g_load_phase = (UINT32)LOAD_PHASE_DONE;
@@ -2585,7 +2639,18 @@ int stage3_load_pump(UINT32 budget_ms) {
         g_live_base = 0;
         g_live_size = 0;
         if (slice_open(L"SYSTEM.IMG") != 0) {
-          load_live_report(0);
+          /* The built-in FAT reader resolves files on the volume it located
+           * from Block I/O. On GPT/USB media the firmware can still expose
+           * the boot ESP as a file system when that scan misses it, so try
+           * the file protocol before giving up the whole live root. */
+          if (esp_read_reserved(L"SYSTEM.IMG", &g_live_base, &g_live_size) ==
+              0) {
+            say_line(L"[BOOT] live root recovered via firmware file protocol");
+          } else {
+            g_live_base = 0;
+            g_live_size = 0;
+          }
+          load_live_report(g_live_size != 0u ? 1 : 0);
         } else {
           g_load_phase = (UINT32)LOAD_PHASE_LIVE_SLICES;
         }
@@ -2616,7 +2681,17 @@ int stage3_load_pump(UINT32 budget_ms) {
         g_esp_tpl_base = 0;
         g_esp_tpl_size = 0;
         if (slice_open(L"ESP.IMG") != 0) {
-          load_tpl_report(0);
+          /* Same fallback as SYSTEM.IMG: the installer template is optional
+           * for a live desktop but required for the wizard to write a whole
+           * system, so a block-scan miss must not silently drop it. */
+          if (esp_read_reserved(L"ESP.IMG", &g_esp_tpl_base, &g_esp_tpl_size) ==
+              0) {
+            say_line(L"[BOOT] install template recovered via firmware file protocol");
+          } else {
+            g_esp_tpl_base = 0;
+            g_esp_tpl_size = 0;
+          }
+          load_tpl_report(g_esp_tpl_size != 0u ? 1 : 0);
         } else {
           g_load_phase = (UINT32)LOAD_PHASE_TPL_SLICES;
         }

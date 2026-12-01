@@ -15,6 +15,7 @@
 #include "kernel.h"
 #include "idt.h"
 #include <stddef.h>
+#include "bsod.h"
 #include "sched.h"
 #include "rtc.h"
 #include "lapic.h"
@@ -711,6 +712,21 @@ static void sys_setup(trap_frame_t *f) {
   case INSTALL_OP_RESET:
     f->rax = (UINT64)(INT64)install_reset();
     return;
+
+  case INSTALL_OP_SET_PLAN: {
+    install_part_t parts[INSTALL_MAX_PARTS];
+    UINT64         n = arg;
+
+    if (n > INSTALL_MAX_PARTS || (n != 0u && ptr == 0u) ||
+        (n != 0u && user_copy(t->cr3, ptr, parts,
+                              (UINT32)(n * sizeof(install_part_t)), 0) != 0)) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = (UINT64)(INT64)install_set_plan(n != 0u ? parts : NULL,
+                                             (UINT32)n);
+    return;
+  }
 
   default:
     f->rax = (UINT64)-1;
@@ -1483,8 +1499,9 @@ static void trap_exception(trap_frame_t *f) {
     sched_exit_current(-1);
     return;
   }
-  kputs("[TRAP] kernel fault: stopping on the blue screen\n");
-  kernel_fault_stop(nm, f->errcode, f->rip, 0u, 0);
+  kputs("[TRAP] kernel fault: stopping the machine\n");
+  /* The A-core stop path owns the glass directly; it never returns. */
+  bsod_fault(f);
 }
 
 UINT64 trap_dispatch(trap_frame_t *f) {

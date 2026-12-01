@@ -14,6 +14,7 @@
 
 #include "kernel.h"
 #include "cpu.h"
+#include "bsod.h"
 #include "nd.h"
 #include "nd_input.h"
 #include "irq.h"
@@ -907,9 +908,15 @@ static void kbd_byte(UINT8 b) {
   if (b == 0xE1) {
     return; /* pause key: its multi-byte sequence is ignored */
   }
+  /* Global stop-screen hotkeys see raw scancodes: Shift/Alt/Ctrl never
+   * become key events in key_down(), so they must be observed here. */
   if ((b & 0x80u) != 0u) {
-    key_up((UINT8)(b & 0x7Fu));
+    UINT8 sc = (UINT8)(b & 0x7Fu);
+
+    bsod_key_hook(sc, 0);
+    key_up(sc);
   } else {
+    bsod_key_hook(b, 1);
     key_down(b);
     g_extended = 0;
   }
@@ -1288,75 +1295,6 @@ int nd_input_pointer_missing(void) {
 
   usb_hid_stats(&mice, 0);
   return (g_ps2_reset != 1u && mice == 0u) ? 1 : 0;
-}
-
-static char *ban_lit(char *p, const char *s) {
-  while (*s != '\0') {
-    *p++ = *s++;
-  }
-  return p;
-}
-
-static char *ban_num(char *p, UINT32 v) {
-  char   tmp[10];
-  UINT32 n = 0u;
-
-  if (v == 0u) {
-    *p++ = '0';
-    return p;
-  }
-  while (v != 0u && n < 9u) {
-    tmp[n++] = (char)('0' + (v % 10u));
-    v /= 10u;
-  }
-  while (n != 0u) {
-    *p++ = tmp[--n];
-  }
-  return p;
-}
-
-/* One compact line for the desktop's status label, so the pointer verdict
- * stays readable after the splash is gone. */
-void nd_input_banner(char *out, UINT32 cap) {
-  char   buf[128];
-  char  *p = buf;
-  UINT32 mice = 0u;
-  UINT32 reports = 0u;
-  UINT32 i;
-
-  usb_hid_stats(&mice, &reports);
-  p = ban_lit(p, "in ps2 aux=");
-  p = ban_num(p, g_ps2_aux);
-  p = ban_lit(p, " rst=");
-  p = ban_num(p, g_ps2_reset);
-  p = ban_lit(p, " dev=");
-  p = ban_num(p, g_ps2_devid);
-  p = ban_lit(p, " byt=");
-  p = ban_num(p, g_stat_aux);
-  p = ban_lit(p, " en=");
-  p = ban_num(p, (UINT32)g_ps2_enable);
-  p = ban_lit(p, " ke=");
-  p = ban_num(p, (UINT32)g_ps2_kbd_enable);
-  p = ban_lit(p, " kb=");
-  p = ban_num(p, g_stat_kbd);
-  p = ban_lit(p, " irq=");
-  p = ban_num(p, (UINT32)g_ps2_irq);
-  p = ban_lit(p, " usb=");
-  p = ban_num(p, mice);
-  p = ban_lit(p, " rep=");
-  p = ban_num(p, reports);
-  p = ban_lit(p, " i2c=");
-  p = ban_num(p, (UINT32)(i2c_hid_state() < 0 ? 3u : (UINT32)i2c_hid_state()));
-  p = ban_lit(p, " bus=");
-  p = ban_num(p, (UINT32)i2c_hid_buses());
-  *p = '\0';
-  if (out == 0 || cap == 0u) {
-    return;
-  }
-  for (i = 0u; buf[i] != '\0' && i + 1u < cap; i++) {
-    out[i] = buf[i];
-  }
-  out[i] = '\0';
 }
 
 /* Copy and release each raw slot with interrupts briefly masked, then

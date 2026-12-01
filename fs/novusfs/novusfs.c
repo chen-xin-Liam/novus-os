@@ -161,6 +161,11 @@ int novusfs_mount(novusfs_fs_t *fs, blkdev_t *dev) {
    * superblock; Merkle verification is a separate API, not done here.
    * This keeps log recovery independent of the caller's integrity policy. */
   replayed = wal_recover(fs);
+  if (fs->wal_corrupt) {
+    kputs("[NOVS] ERROR WAL recovery failed, mount refused\n");
+    novusfs_unmount(fs);
+    return -1;
+  }
   if (replayed != 0) {
     kputs("[NOVS] wal: replayed ");
     nvfs_put_dec(replayed);

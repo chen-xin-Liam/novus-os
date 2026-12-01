@@ -1,0 +1,375 @@
+/**
+ * Novus OS - NTFS formatter.
+ *
+ * Creates the smallest volume the driver (and ntfsls/Windows) can mount:
+ * 4 KiB clusters, 1 KiB MFT records, the mandatory system records, a
+ * resident root index and a $Bitmap. No compression, quotas or reparse
+ * points are produced.
+ */
+
+#include "kernel.h"
+#include "heap.h"
+#include "blkdev.h"
+#include "ntfs.h"
+#include "ntfs_int.h"
+
+#define FMT_MFT_LCN      1u
+#define FMT_MFT_RECORDS  1024u
+#define FMT_MFT_CLUSTERS 256u
+#define FMT_MIRROR_LCN   257u
+#define FMT_MIRROR_CLUSTERS 4u
+#define FMT_BITMAP_LCN   261u
+
+static void fmt_rec_init(UINT8 *rec, UINT32 recno, UINT16 flags) {
+  memset(rec, 0, NTFS_RECORD_SIZE);
+  memcpy(rec, "FILE", 4);
+  ntf_st16(rec + 4, NTFS_USA_OFF);
+  ntf_st16(rec + 6, 3u);
+  ntf_st16(rec + 0x10, 1u);
+  ntf_st16(rec + 0x12, 1u);
+  ntf_st16(rec + 0x14, 0x38u);
+  ntf_st16(rec + 0x16, flags);
+  ntf_st32(rec + 0x1C, NTFS_RECORD_SIZE);
+  ntf_st16(rec + 0x28, 8u);
+  ntf_st32(rec + 0x2C, recno);
+}
+
+static UINT32 fmt_put_res(UINT8 *rec, UINT32 off, UINT32 type, UINT16 id,
+                          const UINT8 *v, UINT32 vlen) {
+  UINT8 *a = rec + off;
+  UINT32 total = (NTFS_ATTR_HDR + vlen + 7u) & ~7u;
+
+  memset(a, 0, total);
+  ntf_st32(a, type);
+  ntf_st32(a + 4, total);
+  ntf_st16(a + 0x0E, id);
+  ntf_st32(a + 0x10, vlen);
+  ntf_st16(a + 0x14, NTFS_ATTR_HDR);
+  if (vlen != 0u && v != NULL) {
+    memcpy(a + NTFS_ATTR_HDR, v, vlen);
+  }
+  return total;
+}
+
+static UINT32 fmt_put_nonres(UINT8 *rec, UINT32 off, UINT32 type, UINT16 id,
+                             UINT64 lcn, UINT64 clusters, UINT64 data_size,
+                             UINT64 alloc_size) {
+  UINT8 *a = rec + off;
+  UINT32 lb = 1u;
+  UINT32 ob = 1u;
+  UINT32 at;
+  UINT32 total;
+
+  while (lb < 8u && (clusters >> (8u * lb)) != 0u) {
+    lb++;
+  }
+  while (ob < 8u && (lcn >> (8u * ob)) != 0u) {
+    ob++;
+  }
+  total = (0x40u + 1u + lb + ob + 1u + 7u) & ~7u;
+  memset(a, 0, total);
+  ntf_st32(a, type);
+  ntf_st32(a + 4, total);
+  a[8] = 1u;
+  ntf_st16(a + 0x0E, id);
+  ntf_st64(a + 0x10, 0u);
+  ntf_st64(a + 0x18, clusters - 1u);
+  ntf_st16(a + 0x20, 0x40u);
+  ntf_st64(a + 0x28, alloc_size);
+  ntf_st64(a + 0x30, data_size);
+  ntf_st64(a + 0x38, data_size);
+  a[0x40] = (UINT8)((lb & 0x0Fu) | ((ob & 0x0Fu) << 4));
+  at = 0x41u;
+  {
+    UINT32 i;
+    for (i = 0u; i < lb; i++) {
+      a[at++] = (UINT8)((clusters >> (8u * i)) & 0xFFu);
+    }
+    for (i = 0u; i < ob; i++) {
+      a[at++] = (UINT8)((lcn >> (8u * i)) & 0xFFu);
+    }
+  }
+  a[at] = 0u;
+  return total;
+}
+
+static UINT32 fmt_filename(UINT8 *v, UINT32 parent, const char *name,
+                           UINT8 is_dir, UINT64 size) {
+  UINT32 i = 0u;
+
+  memset(v, 0, 0x42u + NTFS_NAME_MAX * 2u);
+  ntf_st64(v, (UINT64)parent);
+  ntf_st64(v + 0x28, size);
+  ntf_st64(v + 0x30, size);
+  ntf_st32(v + 0x38, is_dir ? 0x10u : 0x20u);
+  while (name[i] != '\0' && i < NTFS_NAME_MAX) {
+    v[0x42u + i * 2u] = (UINT8)name[i];
+    i++;
+  }
+  v[0x40] = (UINT8)i;
+  v[0x41] = 1u;
+  return 0x42u + i * 2u;
+}
+
+static UINT32 fmt_empty_index(UINT8 *v, UINT32 index_size) {
+  memset(v, 0, 0x30u);
+  ntf_st32(v, NTFS_AT_FILE_NAME);
+  ntf_st32(v + 4, 1u);
+  ntf_st32(v + 8, index_size);
+  v[0x0C] = 1u;
+  ntf_st32(v + 0x10, 0x10u);
+  ntf_st32(v + 0x14, 0x20u);
+  ntf_st32(v + 0x18, index_size - 0x18u);
+  ntf_st16(v + 0x20 + 8u, 0x10u);
+  ntf_st16(v + 0x20 + 12u, NTFS_IDX_LAST);
+  return 0x30u;
+}
+
+static UINT32 fmt_finish(UINT8 *rec, UINT32 off) {
+  ntf_st32(rec + off, NTFS_AT_END);
+  ntf_st32(rec + off + 4, 0u);
+  off += 8u;
+  ntf_st32(rec + 0x18, off);
+  return off;
+}
+
+int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
+  UINT64 cluster_count;
+  UINT64 bitmap_bytes;
+  UINT64 bitmap_clusters;
+  UINT64 data_lcn;
+  UINT8 *mft;
+  UINT8 *zero;
+  UINT8 *bmp;
+  UINT8 *rec;
+  UINT8  val[8192];
+  UINT32 off;
+  UINT32 id;
+  UINT32 i;
+  UINT64 lcn;
+
+  if (fs == NULL || dev == NULL || bytes < 8u * NTFS_CLUSTER_SIZE) {
+    return -1;
+  }
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->bytes_per_sector = NTFS_SECTOR_SIZE;
+  fs->sectors_per_cluster = NTFS_CLUSTER_SIZE / NTFS_SECTOR_SIZE;
+  fs->cluster_size = NTFS_CLUSTER_SIZE;
+  fs->mft_record_size = NTFS_RECORD_SIZE;
+  fs->index_record_size = NTFS_CLUSTER_SIZE;
+  cluster_count = bytes / NTFS_CLUSTER_SIZE;
+  bitmap_bytes = (cluster_count + 7u) / 8u;
+  bitmap_clusters = (bitmap_bytes + NTFS_CLUSTER_SIZE - 1u) / NTFS_CLUSTER_SIZE;
+  data_lcn = FMT_BITMAP_LCN + bitmap_clusters;
+  if (cluster_count < data_lcn + 8u) {
+    return -1;
+  }
+
+  mft = (UINT8 *)kmalloc(FMT_MFT_RECORDS * NTFS_RECORD_SIZE);
+  zero = (UINT8 *)kmalloc(NTFS_CLUSTER_SIZE);
+  bmp = (UINT8 *)kmalloc(bitmap_clusters * NTFS_CLUSTER_SIZE);
+  if (mft == NULL || zero == NULL || bmp == NULL) {
+    kfree(mft);
+    kfree(zero);
+    kfree(bmp);
+    return -1;
+  }
+  memset(mft, 0, FMT_MFT_RECORDS * NTFS_RECORD_SIZE);
+  memset(zero, 0, NTFS_CLUSTER_SIZE);
+
+  /* Boot sector. */
+  memset(zero, 0, NTFS_CLUSTER_SIZE);
+  memcpy(zero + 3, "NTFS    ", 8);
+  ntf_st16(zero + 0x0B, NTFS_SECTOR_SIZE);
+  zero[0x0D] = NTFS_CLUSTER_SIZE / NTFS_SECTOR_SIZE;
+  ntf_st64(zero + 0x28, cluster_count * (NTFS_CLUSTER_SIZE / NTFS_SECTOR_SIZE));
+  ntf_st64(zero + 0x30, FMT_MFT_LCN);
+  ntf_st64(zero + 0x38, FMT_MIRROR_LCN);
+  zero[0x40] = 0xF6u; /* 1024-byte records: 2^-10 clusters */
+  zero[0x44] = 0x01u; /* one 4 KiB cluster per index record */
+  ntf_st64(zero + 0x48, 0x4E4F5655534F5321ull);
+  zero[0x1FE] = 0x55u;
+  zero[0x1FF] = 0xAAu;
+  if (ntf_write_clusters(fs, 0u, 1u, zero) != 0) {
+    kfree(mft);
+    kfree(zero);
+    return -1;
+  }
+
+  /* Record 0: $MFT. */
+  rec = mft + 0u;
+  fmt_rec_init(rec, 0u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  ntf_st32(val, 0x20u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  {
+    UINT32 vl = fmt_filename(val, 5u, "$MFT", 0u,
+                             FMT_MFT_RECORDS * NTFS_RECORD_SIZE);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl);
+  }
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, FMT_MFT_LCN,
+                        FMT_MFT_CLUSTERS,
+                        FMT_MFT_RECORDS * NTFS_RECORD_SIZE,
+                        FMT_MFT_CLUSTERS * NTFS_CLUSTER_SIZE);
+  fmt_finish(rec, off);
+
+  /* Record 1: $MFTMirr. */
+  rec = mft + NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 1u, NTFS_REC_IN_USE);
+  off = 0x38u;
+  id = 1u;
+  memset(val, 0, 48u);
+  ntf_st32(val, 0x20u);
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  {
+    UINT32 vl = fmt_filename(val, 5u, "$MFTMirr", 0u, 4096u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl);
+  }
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, FMT_MIRROR_LCN,
+                        FMT_MIRROR_CLUSTERS, 4096u,
+                        FMT_MIRROR_CLUSTERS * NTFS_CLUSTER_SIZE);
+  fmt_finish(rec, off);
+
+  /* Record 2: $LogFile (empty). */
+  rec = mft + 2u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 2u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$LogFile", 0u, 0u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  off += fmt_put_res(rec, off, NTFS_AT_DATA, id++, NULL, 0u);
+  fmt_finish(rec, off);
+
+  /* Record 3: $Volume. */
+  rec = mft + 3u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 3u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$Volume", 0u, 0u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  memset(val, 0, 14u);
+  val[0] = 'N'; val[1] = 0; val[2] = 'o'; val[3] = 0;
+  val[4] = 'v'; val[5] = 0; val[6] = 'u'; val[7] = 0;
+  val[8] = 's'; val[9] = 0;
+  off += fmt_put_res(rec, off, 0x60u, id++, val, 10u);
+  memset(val, 0, 12u);
+  val[8] = 3u;
+  val[9] = 1u;
+  off += fmt_put_res(rec, off, 0x70u, id++, val, 12u);
+  fmt_finish(rec, off);
+
+  /* Record 4: $AttrDef (empty placeholder). */
+  rec = mft + 4u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 4u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$AttrDef", 0u, 0u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  off += fmt_put_res(rec, off, NTFS_AT_DATA, id++, NULL, 0u);
+  fmt_finish(rec, off);
+
+  /* Record 5: root directory. */
+  rec = mft + 5u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 5u, NTFS_REC_IN_USE | NTFS_REC_DIR);
+  memset(val, 0, 48u);
+  ntf_st32(val, 0x10u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, ".", 1u, 0u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  { UINT32 vl = fmt_empty_index(val, NTFS_CLUSTER_SIZE);
+    off += fmt_put_res(rec, off, NTFS_AT_INDEX_ROOT, id++, val, vl); }
+  fmt_finish(rec, off);
+
+  /* Record 6: $Bitmap. */
+  rec = mft + 6u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 6u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$Bitmap", 0u, bitmap_bytes);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, FMT_BITMAP_LCN,
+                        bitmap_clusters, bitmap_bytes,
+                        bitmap_clusters * NTFS_CLUSTER_SIZE);
+  fmt_finish(rec, off);
+
+  /* Record 7: $Boot. */
+  rec = mft + 7u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 7u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$Boot", 0u, 512u);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, 0u, 1u, 512u,
+                        NTFS_CLUSTER_SIZE);
+  fmt_finish(rec, off);
+
+  /* Records 8..11: placeholders so the MFT looks conventional. */
+  for (i = 8u; i <= 11u; i++) {
+    rec = mft + i * NTFS_RECORD_SIZE;
+    fmt_rec_init(rec, i, NTFS_REC_IN_USE);
+    memset(val, 0, 48u);
+    off = 0x38u;
+    id = 1u;
+    off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+    fmt_finish(rec, off);
+  }
+  /* Free records still need a valid FILE header so allocation can find
+   * them; a zeroed slot would look like a corrupt MFT. */
+  for (i = 12u; i < FMT_MFT_RECORDS; i++) {
+    rec = mft + i * NTFS_RECORD_SIZE;
+    fmt_rec_init(rec, i, 0u);
+    fmt_finish(rec, 0x38u);
+  }
+
+  for (i = 0u; i < FMT_MFT_RECORDS; i++) {
+    ntf_fixup_encode(mft + i * NTFS_RECORD_SIZE, NTFS_RECORD_SIZE);
+  }
+
+  /* Write the MFT and its four-record mirror. */
+  if (ntf_write_clusters(fs, FMT_MFT_LCN, FMT_MFT_CLUSTERS, mft) != 0) {
+    kfree(mft);
+    kfree(zero);
+    kfree(bmp);
+    return -1;
+  }
+  if (ntf_write_clusters(fs, FMT_MIRROR_LCN, FMT_MIRROR_CLUSTERS, mft) != 0) {
+    kfree(mft);
+    kfree(zero);
+    kfree(bmp);
+    return -1;
+  }
+
+  /* Bitmap: cluster 0 through the end of the metadata is in use. */
+  memset(bmp, 0, bitmap_clusters * NTFS_CLUSTER_SIZE);
+  for (lcn = 0u; lcn < data_lcn; lcn++) {
+    if (lcn < cluster_count) {
+      bmp[lcn / 8u] = (UINT8)(bmp[lcn / 8u] | (1u << (lcn % 8u)));
+    }
+  }
+  if (ntf_write_clusters(fs, FMT_BITMAP_LCN, bitmap_clusters, bmp) != 0) {
+    kfree(mft);
+    kfree(zero);
+    kfree(bmp);
+    return -1;
+  }
+
+  kfree(mft);
+  kfree(zero);
+  kfree(bmp);
+  return 0;
+}

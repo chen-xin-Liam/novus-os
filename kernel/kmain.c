@@ -38,6 +38,8 @@
 #include "../fs/novusfs/novusfs.h"
 /* M12: the ext4 driver, built from fs/ext4. */
 #include "../fs/ext4/ext4.h"
+/* M13: the NTFS driver. */
+#include "../fs/ntfs/ntfs.h"
 /* M3: block device table (to adopt the live root) and the signed module
  * loader, both new this milestone. */
 #include "blkdev.h"
@@ -595,6 +597,64 @@ static void storage_mount_ahci_novusfs(void) {
   }
 }
 
+/* Adopt the boot stage's live root as a memory-backed block device. This is
+ * the whole live-root principle: the image is already in RAM, so mounting it
+ * must never wait for a disk. It has to run before any real-disk probe, and
+ * it has to survive firmware placing the reserved pages above the direct-map
+ * window (mm_map_phys maps them on demand). */
+static int adopt_live_root(void) {
+  shared_mem_t *shm = shared_mem_get();
+  UINT64        base;
+  UINT64        bytes;
+  UINT64        ram_top;
+  void         *va;
+  blkdev_t     *dev;
+  UINT8         root[NOVUSFS_MERKLE_ROOT_LEN];
+  UINT32        status;
+
+  if (shm == NULL || shm->live_root_base == 0u || shm->live_root_size == 0u) {
+    return 0;
+  }
+  base = shm->live_root_base;
+  bytes = shm->live_root_size;
+  ram_top = mm_ram_top();
+  if (base <= ram_top && bytes <= ram_top - base) {
+    va = phys_to_virt(base);
+  } else {
+    va = mm_map_phys(base, bytes, 0);
+  }
+  if (va == NULL) {
+    kputs("[WARN] live root lies outside the reachable window\n");
+    return 0;
+  }
+  dev = blkdev_memimg_init_va("liveimg", va, bytes);
+  if (dev == NULL) {
+    kputs("[WARN] live root could not be adopted\n");
+    return 0;
+  }
+  if (novusfs_mount(&g_livefs, dev) != 0) {
+    kputs("[WARN] live root mount failed\n");
+    return 0;
+  }
+  novus_timeline("live root mounted");
+  /* The verdict is taken before sysapps_seed()/mountcfg_apply() write: a
+   * mutation invalidates sb.merkle_valid and the check would answer NOT
+   * BUILT afterwards. */
+  status = novusfs_merkle_verify(&g_livefs, root);
+  novus_timeline("live root verified");
+  kputs("[M3] live root integrity ");
+  kputs(status == NOVUSFS_MERKLE_OK ? "PASS\n"
+        : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
+        : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
+                                             : "UNREADABLE\n");
+  nd_font_load_from(&g_livefs);
+  (void)nd_font_load_ttf(&g_livefs);
+  nd_icon_init(&g_livefs);
+  novusfs_set_root(&g_livefs);
+  novus_timeline("live root");
+  return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Local framebuffer beacon - diagnosis only, not part of the shipped  */
 /* system. The boot stage leaves its splash on the glass; if the kernel */
@@ -641,80 +701,6 @@ static void kbm(UINT32 slot, UINT8 r, UINT8 g, UINT8 b) {
 #endif
 }
 
-/* Build the two-line status strip for the boot log line: logo tag, log state,
- * logo-reason, GPU probe, gap reason, then the pointer verdicts (PS/2 + USB
- * banner). The strip never reaches the glass any more - it is one log line. */
-static void diag_strip(char *ib, UINT32 ib_cap, char *rest, UINT32 rest_cap) {
-  UINT32 n = 0u;
-  const char *tag = nd_boot_logo_tag();
-
-  ib[n++] = 'l'; ib[n++] = 'o'; ib[n++] = 'g'; ib[n++] = 'o'; ib[n++] = '=';
-  while (*tag != '\0' && n + 8u < ib_cap) {
-    ib[n++] = *tag++;
-  }
-  ib[n++] = ' ';
-  ib[n++] = 'l'; ib[n++] = 'o'; ib[n++] = 'g'; ib[n++] = '=';
-  ib[n++] = (char)('0' + (char)usblog_state());
-  ib[n++] = ' ';
-  {
-    const char *why = nd_oem_logo_reason();
-    UINT32      w = 0u;
-
-    ib[n++] = 'w'; ib[n++] = 'h'; ib[n++] = 'y'; ib[n++] = '=';
-    while (why != NULL && why[w] != '\0' && w < 28u && n + 2u < ib_cap) {
-      ib[n++] = (why[w] == ' ') ? '_' : why[w];
-      w++;
-    }
-  }
-  ib[n++] = ' ';
-  {
-    const char *g = gpu_probe_line();
-    UINT32      i = 0u;
-
-    while (g[i] != '\0' && n + 2u < ib_cap) {
-      ib[n++] = g[i++];
-    }
-    if (i != 0u) {
-      ib[n++] = ' ';
-    }
-  }
-  {
-    const char *r = usblog_gap_reason();
-    UINT32      i = 0u;
-
-    ib[n++] = ' ';
-    while (r[i] != '\0' && n + 2u < ib_cap) {
-      ib[n++] = r[i++];
-    }
-  }
-  ib[n++] = '\n';
-  nd_input_banner(rest, rest_cap);
-  {
-    char   ub[48];
-    UINT32 i = 0u;
-
-    usb_banner(ub, (UINT32)sizeof(ub));
-    ib[n++] = ' ';
-    while (ub[i] != '\0' && n + 2u < ib_cap) {
-      ib[n++] = ub[i++];
-    }
-  }
-  {
-    UINT32 i = 0u;
-
-    while (rest[i] != '\0' && n + 2u < ib_cap) {
-      ib[n++] = rest[i++];
-    }
-  }
-  ib[n] = '\0';
-}
-
-/* The full-screen boot report used to live here. It is gone: a photograph of
- * a page is not evidence the machine can be tested with, and on a stick boot
- * the page appeared on every start only because the boot medium is read-only.
- * What remains is the one-line verdict in the boot log, which is where every
- * later diagnosis reads it from anyway. */
-
 /* ------------------------------------------------------------------ */
 /* Deferred boot phase                                                 */
 /* ------------------------------------------------------------------ */
@@ -759,6 +745,12 @@ static void boot_deferred(void) {
       kputs("[WARN] NovusFS selftest failed (deferred)\n");
     }
     novus_timeline("deferred novusfs");
+    /* Real disks are for extra volumes, never for the root, and their
+     * AHCI/NVMe/IDE polling has no place in the boot critical path: a
+     * spun-down or unresponsive drive there used to look like a hang at
+     * "挂载文件系统". The desktop is already up when this runs. */
+    storage_mount_ahci_novusfs();
+    novus_timeline("deferred storage");
   }
   if (vfs_selftest() != 0) {
     kputs("[WARN] VFS selftest failed (deferred)\n");
@@ -769,6 +761,10 @@ static void boot_deferred(void) {
     kputs("[WARN] ext4 selftest failed (deferred)\n");
   }
   novus_timeline("deferred ext4");
+  if (ntfs_selftest() != 0) {
+    kputs("[WARN] NTFS selftest failed (deferred)\n");
+  }
+  novus_timeline("deferred ntfs");
   nksym_selftest();
   if (nkm_selftest() != 0) {
     kputs("[WARN] NKM selftest failed (deferred)\n");
@@ -867,8 +863,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * here, before the first line is printed, so the whole kernel stage is
    * readable on screen. The desktop repaints over it at the end. */
 #if CONFIG_NOVUS_DISPLAY
-  if (nd_boot_splash() == 0) {
-    (void)fbcon_begin();
+  /* The boot stage set QUIET when Shift was not held. In that case leave
+   * the firmware logo on the glass: no splash, no framebuffer text console;
+   * the desktop paints over it at the end of startup. */
+  if (shared_mem_get() == 0 ||
+      shared_mem_get()->boot_mode != SHM_BOOT_MODE_QUIET) {
+    if (nd_boot_splash() == 0) {
+      (void)fbcon_begin();
+    }
   }
 #endif
 
@@ -1152,15 +1154,29 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     g_boot_have_live_root = (shm_fs != NULL && shm_fs->live_root_base != 0u &&
                              shm_fs->live_root_size != 0u) ? 1u : 0u;
   }
-  if (g_boot_have_live_root == 0u) {
+  if (g_boot_have_live_root != 0u) {
+    /* Memory-disk first: the image is already in RAM, so mounting it must
+     * not wait for any AHCI/NVMe/IDE/USB command. This also settles the root
+     * before storage_mount_ahci_novusfs(), which otherwise mounts a real
+     * NovusFS partition and steals novusfs_set_root() from the live root. */
+    kputs("[BOOT] live root from RAM, disk probe off the critical path\n");
+    if (adopt_live_root() == 0) {
+      kputs("[WARN] live root adoption failed, using ramdisk fallback root\n");
+      if (novusfs_selftest() != 0) {
+        kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+      }
+      novus_timeline("novusfs fallback root");
+      g_boot_have_live_root = 0u;
+      storage_mount_ahci_novusfs();
+    }
+  } else {
+    kputs("[BOOT] no live root, probing storage for a system partition\n");
     if (novusfs_selftest() != 0) {
       kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
     }
     novus_timeline("novusfs fallback root");
-  } else {
-    kputs("[BOOT] novusfs selftest deferred: live root published\n");
+    storage_mount_ahci_novusfs();
   }
-  storage_mount_ahci_novusfs();
   /* M5: pull the Unicode font out of the mounted system partition (an
    * installed GPT partition, if present) so the desktop has CJK glyphs.
    * Then look for an outline face in /Novus/font: when one is present it
@@ -1200,62 +1216,6 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     default:
       kputs("UNKNOWN - no system partition was checked\n");
       break;
-    }
-  }
-
-  /* M3: adopt the live root. The boot stage read the NovusFS image off
-   * the ESP into reserved pages; the memimg backend turns those pages
-   * back into a block device, so the kernel has a root filesystem
-   * without a disk driver of its own. Failure degrades: the selftest
-   * above already exercised the filesystem on the ramdisk. */
-  {
-    shared_mem_t *shm = shared_mem_get();
-
-    if (shm->live_root_base != 0 && shm->live_root_size != 0) {
-      blkdev_t *dev = blkdev_memimg_init("liveimg", shm->live_root_base,
-                                        shm->live_root_size);
-
-      if (dev == NULL) {
-        kputs("[WARN] live root could not be adopted\n");
-      } else {
-        if (novusfs_mount(&g_livefs, dev) != 0) {
-          kputs("[WARN] live root mount failed\n");
-        } else {
-          UINT8  root[NOVUSFS_MERKLE_ROOT_LEN];
-          UINT32 status;
-
-          novus_timeline("live root mounted");
-          /* The verdict has to be taken here, not in the deferred phase.
-           * It was tried the other way round first: the Merkle rebuild costs
-           * 270 ms (2048 blocks read and hashed) and the verdict is advisory
-           * (MISMATCH prints and the mount is kept), so it looked like the
-           * same kind of work as the selftests. It is not. The root stops
-           * being verifiable the moment something writes to it: any mutation
-           * runs novusfs_merkle_invalidate(), which clears sb.merkle_valid,
-           * and a verify after that answers NOT BUILT - measured, not
-           * guessed. sysapps_seed()/mountcfg_apply() below are exactly that
-           * write. So this one check stays on the critical path, and the only
-           * thing the phase gained is knowing how much of it it costs. */
-          status = novusfs_merkle_verify(&g_livefs, root);
-          novus_timeline("live root verified");
-          kputs("[M3] live root integrity ");
-          kputs(status == NOVUSFS_MERKLE_OK ? "PASS\n"
-                : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
-                : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
-                                                     : "UNREADABLE\n");
-          /* M5: cache the font from the live root, then keep it mounted:
-           * it is the VFS root for the whole live session, so nsh and the
-           * file manager can browse the standard tree. Persistence stays
-           * off, so session_init() still starts a login-free live desktop. */
-          nd_font_load_from(&g_livefs);
-          (void)nd_font_load_ttf(&g_livefs);
-          nd_icon_init(&g_livefs);
-          novusfs_set_root(&g_livefs);
-          novus_timeline("live root");
-        }
-      }
-    } else {
-      kputs("[M3] no live root published by the boot stage\n");
     }
   }
 
@@ -1559,11 +1519,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
                                                    : SHM_BOOT_MODE_LIVE;
           int no_desktop = (mode == SHM_BOOT_MODE_NO_DESKTOP);
           int image_chose = (mode == SHM_BOOT_MODE_DESKTOP ||
-                             mode == SHM_BOOT_MODE_NO_DESKTOP);
+                             mode == SHM_BOOT_MODE_NO_DESKTOP ||
+                             mode == SHM_BOOT_MODE_QUIET);
           if (image_chose) {
-            kputs(no_desktop
-                  ? "[BOOT] this image is the shell build: no menu\n"
-                  : "[BOOT] this image is the desktop build: no menu\n");
+            kputs(mode == SHM_BOOT_MODE_QUIET
+                  ? "[BOOT] silent boot: no menu (hold Shift to show it)\n"
+                  : (no_desktop
+                     ? "[BOOT] this image is the shell build: no menu\n"
+                     : "[BOOT] this image is the desktop build: no menu\n"));
           } else {
             /* Boot menu: choose the desktop (default) or a bare shell. It draws on
              * the framebuffer, reads the USB keyboard and counts down two seconds
@@ -1583,8 +1546,6 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
               (void)apps_launch_name("nsh");
             }
           } else {
-            char ib[256];
-
             nd_boot_stage(99, "绘制桌面");
             nd_demo_init();
             /* First frame is on the glass: the whole deferred phase (checks
@@ -1627,20 +1588,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
              * delivered a byte (byt), or a USB mouse that was never
              * enumerated (usb). */
             nd_input_report();
-            /* One line in the log, no page on the glass: the log is the
-             * evidence channel, and the screen belongs to the desktop. */
-            {
-              char rest[168];
-
-              diag_strip(ib, (UINT32)sizeof(ib), rest, (UINT32)sizeof(rest));
-              kputs("[BOOT] diag: ");
-              kputs(ib);
-              kputs("\n");
-              /* Last chance to attach a medium before the desktop starts. */
-              usblog_retry();
-              usblog_flush(1);
-              kputs("[BOOT] report skipped: the page is gone\n");
-            }
+            /* Last chance to attach a log medium and flush before the desktop
+             * starts. USB HID enumeration continues on the input tick once the
+             * scheduler is up, so no boot-time hold is needed for it. */
+            usblog_retry();
+            usblog_flush(1);
+            nwm_repaint_all();
             if (session_live()) {
               session_start_desktop();
             } else {

@@ -166,11 +166,13 @@ static int nvidia_init(void) {
 typedef struct {
   const char *name;
   int (*init)(void);
+  const gpu2d_ops_t *ops;   /* non-NULL only for a working hardware backend */
 } gpu2d_vendor_t;
 
 static const gpu2d_vendor_t g_vendors[] = {
-  {"amd", amd_init},
-  {"nvidia", nvidia_init},
+  {"intel", intel_init, 0},
+  {"amd", amd_init, 0},
+  {"nvidia", nvidia_init, 0},
 };
 
 void gpu2d_init(void) {
@@ -180,20 +182,23 @@ void gpu2d_init(void) {
     return;
   }
   /* Install the CPU backend before probing anything. Vendor bring-up prints,
-   * and a print can reach the framebuffer, which calls back into a span -
-   * with g_ops still null that recursion re-enters gpu2d_lazy forever. The
-   * soft backend is also the answer whenever no vendor probe succeeds, so
-   * there is nothing to undo afterwards. */
+   * and kputs() reaches fbcon_puts(), which draws glyphs through
+   * gpu2d_fill_span(); with g_ops still NULL that call re-enters gpu2d_lazy()
+   * forever and the machine hangs while reporting "registers reachable".
+   * The soft backend is also the answer when no vendor probe succeeds. */
   g_ops = &g_backend_soft;
   /* Intel becomes available after its boot-time blit selftest passes. */
   for (i = 0; i < sizeof(g_vendors) / sizeof(g_vendors[0]); i++) {
     int rc = g_vendors[i].init();
 
-    (void)rc;
+    if (rc == 0 && g_vendors[i].ops != 0) {
+      g_ops = g_vendors[i].ops;
+      break;
+    }
   }
   kputs("[GPU2D] backend=");
   kputs(g_ops->name);
-  kputs(" (64-bit span stores)\n");
+  kputs("\n");
 }
 
 const char *gpu2d_backend(void) {

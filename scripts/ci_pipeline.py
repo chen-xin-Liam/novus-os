@@ -17,6 +17,7 @@ from pathlib import Path
 from ci_common import ROOT, dump_json, ensure_out
 
 STAGES = (
+    ("check-host", ("check-host",)),
     ("check", ("check",)),
     ("check-lint", ("check-lint",)),
     ("build", ("out/novus-live.iso",)),

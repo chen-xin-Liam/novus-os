@@ -56,11 +56,27 @@
 #define INSTALL_ERR_ARG        6u
 #define INSTALL_ERR_FS         7u /* file system requested is not implemented */
 
-/* Target file system. Only NovusFS is writable by the kernel today; the
- * other values reserve the ABI for the driver milestones. */
+/* Target file system. NovusFS and NTFS are writable; ext4 remains reserved. */
 #define INSTALL_FS_NOVUS 0u
 #define INSTALL_FS_NTFS  1u
 #define INSTALL_FS_EXT4  2u
+
+/* Partitions in a user-supplied layout. The wizard sends sectors, not MiB,
+ * so the kernel writes exactly the geometry the confirmation page showed. */
+#define INSTALL_PART_ESP    0u
+#define INSTALL_PART_SYSTEM 1u
+#define INSTALL_PART_DATA   2u
+#define INSTALL_MAX_PARTS   8u
+
+typedef struct {
+  UINT64 first_sector;
+  UINT64 sectors;
+  UINT8  role;
+  UINT8  fs;
+  UINT16 flags;
+  UINT32 pad;
+  char   name[16];
+} install_part_t;
 
 /* One candidate, as the wizard sees it. `flags` mirrors BLKDEV_FLAG_*. */
 typedef struct {
@@ -87,6 +103,7 @@ typedef struct {
 #define INSTALL_OP_BEGIN 2u  /* a = index                                */
 #define INSTALL_OP_STEP  3u  /* b = user install_progress_t*             */
 #define INSTALL_OP_ABORT 4u
+#define INSTALL_OP_SET_PLAN 8u /* a = count, b = user install_part_t*     */
 #define INSTALL_OP_STAT  5u  /* b = user install_progress_t*             */
 #define INSTALL_OP_RESET 6u
 #define INSTALL_OP_LANG  7u  /* a = ND_LANG_*, written to the new system  */
@@ -102,6 +119,11 @@ int install_available(void);
  * can explain why a disk is greyed out. */
 int install_count(void);
 int install_disk(UINT8 index, install_disk_t *out);
+
+/* Install a caller-supplied partition layout. An empty plan restores the
+ * default ESP + system layout. Returns 0 when the plan is structurally
+ * valid; capacity is validated by install_begin() against the disk. */
+int install_set_plan(const install_part_t *parts, UINT32 count);
 
 /* Start: validates everything (payloads, target, capacity, file system)
  * before the first destructive write. Returns 0 or a negative error. */

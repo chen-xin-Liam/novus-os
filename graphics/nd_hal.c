@@ -863,15 +863,14 @@ static UINT32 swap_rb(UINT32 px) {
                       (((v) & 0x00FF000000FF0000ull) >> 16) |               \
                       ((v) & 0xFF00FF00FF00FF00ull))
 
-/* One 16-byte store straight to the bus, bypassing the cache (B-12). A
- * framebuffer is write-combining device memory: the store path only turns
- * into whole-line bursts when the writes arrive at least 8 bytes wide and
- * in order. `movntdq` also drops the read-for-ownership the ordinary store
- * would pay on a cacheable alias, so a full-screen present goes from one
- * store per byte to one per 16 bytes. */
+/* One 16-byte store to the framebuffer. Wide, in-order stores still form
+ * whole-line bursts on write-combining memory, so this keeps the B-12 win
+ * without `movntdq`: a non-temporal store into a UC-mapped GOP framebuffer
+ * raises #GP(0) (QEMU's firmware maps it UC), which used to kill every boot
+ * on the first partial present. */
 static void nt_copy16(void *d, const void *s) {
   __asm__ volatile("movdqu (%1), %%xmm0\n\t"
-                   "movntdq %%xmm0, (%0)"
+                   "movdqu %%xmm0, (%0)"
                    :
                    : "r"(d), "r"(s)
                    : "xmm0", "memory");
@@ -882,7 +881,7 @@ static void nt_copy16_swap(void *d, UINT64 lo, UINT64 hi) {
   __asm__ volatile("movq %1, %%xmm0\n\t"
                    "movq %2, %%xmm1\n\t"
                    "punpcklqdq %%xmm1, %%xmm0\n\t"
-                   "movntdq %%xmm0, (%0)"
+                   "movdqu %%xmm0, (%0)"
                    :
                    : "r"(d), "r"(lo), "r"(hi)
                    : "xmm0", "xmm1", "memory");

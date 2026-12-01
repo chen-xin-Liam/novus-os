@@ -23,6 +23,7 @@
 #define NUC_SYM_SIZE   24u
 #define NUC_REL_SIZE   16u
 #define NUC_MAX_SEGS   16u
+#define NUC_USER_LIMIT 0x0000800000000000ULL
 
 #define NUC_SEG_TEXT   0u
 #define NUC_SEG_BSS    2u
@@ -84,22 +85,41 @@ typedef struct {
 /* One loaded segment, kept for relocation. */
 typedef struct {
   UINT64 vaddr;
-  UINT64 phys; /* physical base of the first page */
   UINT64 size;
 } loaded_seg_t;
 
 #define NUC_R_ABS32 1u
 #define NUC_R_PC32  2u
 
-static UINT64 seg_phys_of(const loaded_seg_t *segs, UINT32 nsegs, UINT64 va,
-                          UINT64 *limit) {
+/* Segment ranges are validated before any page is mapped. */
+static int ranges_overlap(UINT64 a, UINT64 a_end, UINT64 b, UINT64 b_end) {
+  return a < b_end && b < a_end;
+}
+
+static int seg_contains(const loaded_seg_t *segs, UINT32 nsegs, UINT64 va,
+                        UINT64 len) {
   UINT32 i;
 
   for (i = 0; i < nsegs; i++) {
-    if (va >= segs[i].vaddr && va < segs[i].vaddr + segs[i].size) {
-      *limit = segs[i].vaddr + segs[i].size;
-      return segs[i].phys + (va - segs[i].vaddr);
+    if (va >= segs[i].vaddr && len <= segs[i].size &&
+        va - segs[i].vaddr <= segs[i].size - len) {
+      return 1;
     }
+  }
+  return 0;
+}
+
+/* Physical pages may be scattered. Translate each byte so even a 32-bit
+ * relocation crossing a page boundary never writes an adjacent frame. */
+static int relocate32(vm_space_t *sp, UINT64 va, UINT32 value) {
+  UINT32 i;
+
+  for (i = 0; i < 4u; i++) {
+    UINT64 phys = vm_translate(sp, va + i);
+    if (phys == 0) {
+      return NUC_EINVAL;
+    }
+    *(UINT8 *)phys_to_virt(phys) = (UINT8)(value >> (8u * i));
   }
   return 0;
 }
@@ -169,7 +189,8 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
   UINT64 seg_tbl = NUC_HDR_SIZE;
   UINT64 sym_tbl, rel_tbl;
   UINT64 entry;
-  UINT64 top = NUC_STACK_TOP;
+  UINT64 want = hdr->stack_size;
+  UINT64 stack_pages, stack_base, stack_top;
 
   if (hdr->seg_count == 0u || hdr->seg_count > NUC_MAX_SEGS) {
     return NUC_EINVAL;
@@ -191,6 +212,23 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     return NUC_EINVAL;
   }
 
+  if (want < NUC_STACK_MIN) {
+    want = NUC_STACK_MIN;
+  }
+  if (want > NUC_STACK_MAX) {
+    want = NUC_STACK_MAX;
+  }
+  stack_pages = (want + 4095u) / 4096u;
+  stack_base = NUC_STACK_TOP - stack_pages * 4096u;
+
+#if CONFIG_NOVUS_ASLR
+  /* B-83: optional stack ASLR. Both the overlap check above and the mapping
+   * below read the shifted base, so a randomized stack can never land on a
+   * segment or on the trampoline page. */
+  stack_base -= vm_aslr_offset();
+#endif
+  stack_top = stack_base + stack_pages * 4096u;
+
   memset(segs, 0, sizeof(loaded_seg_t) * NUC_MAX_SEGS);
 
   for (i = 0; i < hdr->seg_count; i++) {
@@ -201,11 +239,26 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     UINT64        ssize = rd64(e + 16);
     UINT64        pages;
     UINT64        phys;
+    UINT64        end;
+    UINT32        j;
 
-    if (ssize == 0u || (vaddr & 0xFFFULL) != 0) {
+    if (ssize == 0u || (vaddr & 0xFFFULL) != 0 || type > 3u ||
+        vaddr >= NUC_USER_LIMIT || ssize > NUC_USER_LIMIT - vaddr) {
       return NUC_EINVAL;
     }
     pages = (ssize + 4095u) / 4096u;
+    end = vaddr + pages * 4096u;
+    if (ranges_overlap(vaddr, end, stack_base, NUC_STACK_TOP) ||
+        ranges_overlap(vaddr, end, NUC_TRAMPOLINE, NUC_TRAMPOLINE + 4096u)) {
+      return NUC_EINVAL;
+    }
+    for (j = 0; j < i; j++) {
+      UINT64 prev_end = segs[j].vaddr +
+                       ((segs[j].size + 4095u) / 4096u) * 4096u;
+      if (ranges_overlap(vaddr, end, segs[j].vaddr, prev_end)) {
+        return NUC_EINVAL;
+      }
+    }
 
     if (type == NUC_SEG_BSS) {
       phys = map_pages(sp, vaddr, pages, NULL, 0,
@@ -216,7 +269,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
       if (type == NUC_SEG_TEXT) {
         prot |= VM_PROT_EXEC;
       }
-      if (foff > size || (UINT64)foff + ssize > size) {
+      if (foff > size || ssize > size - foff) {
         return NUC_EOVERFLOW;
       }
       phys = map_pages(sp, vaddr, pages, img + foff, ssize, prot);
@@ -225,7 +278,6 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
       return NUC_ENOMEM;
     }
     segs[i].vaddr = vaddr;
-    segs[i].phys = phys;
     segs[i].size = ssize;
   }
 
@@ -237,8 +289,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     UINT32        type = rd32(e + 8);
     UINT32        sym_idx = rd32(e + 12);
     UINT64        value = 0;
-    UINT64        limit = 0;
-    UINT64        tphys;
+    UINT32        patched;
 
     if (sym_idx >= hdr->sym_count) {
       return NUC_EINVAL;
@@ -248,52 +299,40 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
       UINT16       shndx = rd16(s + 6);
       UINT64       sv = rd64(s + 8);
 
-      if (shndx >= hdr->seg_count) {
+      if (shndx >= hdr->seg_count || sv > segs[shndx].size || s[5] == 2u) {
         return NUC_EINVAL;
       }
       value = segs[shndx].vaddr + sv;
     }
-    tphys = seg_phys_of(segs, hdr->seg_count, off, &limit);
-    if (tphys == 0) {
-      return NUC_EINVAL;
+    if (!seg_contains(segs, hdr->seg_count, off, 4u)) {
+      return NUC_EOVERFLOW;
     }
     if (type == NUC_R_ABS32) {
-      if (off + 4u > limit) {
+      if (value > 0xFFFFFFFFULL) {
         return NUC_EOVERFLOW;
       }
-      *(UINT32 *)phys_to_virt(tphys) = (UINT32)value;
+      patched = (UINT32)value;
     } else if (type == NUC_R_PC32) {
-      if (off + 4u > limit) {
+      INT64 disp = (INT64)value - (INT64)off - 4;
+      if (disp < -2147483648LL || disp > 2147483647LL) {
         return NUC_EOVERFLOW;
       }
-      *(UINT32 *)phys_to_virt(tphys) = (UINT32)(value - off - 4u);
+      patched = (UINT32)disp;
     } else {
       return NUC_EINVAL; /* type 3 is reserved, not implemented in V1.0 */
+    }
+    if (relocate32(sp, off, patched) != 0) {
+      return NUC_EINVAL;
     }
   }
 
   /* User stack: the spec's stack_size, clamped - a .nuc that asks for
    * 8 MiB does not get 2048 pages of a 4 GiB machine. */
   {
-    UINT64 want = hdr->stack_size;
-    UINT64 pages;
     UINT64 phys;
     UINT64 *slot;
 
-    if (want < NUC_STACK_MIN) {
-      want = NUC_STACK_MIN;
-    }
-    if (want > NUC_STACK_MAX) {
-      want = NUC_STACK_MAX;
-    }
-    pages = want / 4096u;
-#if CONFIG_NOVUS_ASLR
-    top -= vm_aslr_offset();
-    for (UINT64 addr = top - pages * 4096u; addr < top; addr += 4096u) {
-      if (vm_user_access(sp, addr, 0)) return NUC_EINVAL;
-    }
-#endif
-    phys = map_pages(sp, top - pages * 4096u, pages, NULL, 0,
+    phys = map_pages(sp, stack_base, stack_pages, NULL, 0,
                      VM_PROT_WRITE | VM_PROT_USER);
     if (phys == 0) {
       return NUC_ENOMEM;
@@ -313,7 +352,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
      * the first page of the run and the PMM is not obliged to hand out
      * physically contiguous pages. */
     {
-      UINT64 top_phys = vm_translate(sp, top - 8u);
+      UINT64 top_phys = vm_translate(sp, stack_top - 8u);
       if (top_phys == 0) {
         return NUC_ENOMEM;
       }
@@ -327,7 +366,10 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     const UINT8 *e = img + seg_tbl + (UINT64)i * NUC_SEG_SIZE;
 
     if (rd32(e + 0) == NUC_SEG_TEXT) {
-      entry = rd64(e + 8) + hdr->entry_point;
+      if (hdr->entry_point >= segs[i].size) {
+        return NUC_EINVAL;
+      }
+      entry = segs[i].vaddr + hdr->entry_point;
       break;
     }
   }
@@ -335,7 +377,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     return NUC_EINVAL;
   }
 
-  if (sched_create_user(name, sp, entry, top - 8u) == NULL) {
+  if (sched_create_user(name, sp, entry, stack_top - 8u) == NULL) {
     return NUC_ENOMEM;
   }
 

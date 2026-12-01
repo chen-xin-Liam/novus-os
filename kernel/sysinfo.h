@@ -40,6 +40,7 @@
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
+#define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -64,6 +65,7 @@ typedef struct {
 #define SYSINFO_RSP_DISPLAY 0x0319u
 #define SYSINFO_RSP_DEVLIST  0x031Cu
 #define SYSINFO_RSP_DEVFIELD 0x031Eu
+#define SYSINFO_RSP_INSTALL  0x0320u
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */

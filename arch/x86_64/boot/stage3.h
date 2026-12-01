@@ -23,6 +23,11 @@ void stage3_prepare(void);
 /* Show the live menu on the firmware console. */
 void stage3_menu(void);
 
+/* Apply INSTALL.YES / DESKTOP.YES / SHELL.YES from the ESP without showing
+ * the menu. Returns 1 when a marker chose the boot mode. Must be called
+ * after stage3_prepare() and also on the quiet (no-Shift) path. */
+int stage3_apply_boot_markers(void);
+
 /* Read the medium: verify a Novus system partition when one is present,
  * load the signed modules, the application, the wallpaper package, adopt
  * the live root and stage the install ESP template. This is the slow half

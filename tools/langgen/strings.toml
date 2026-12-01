@@ -564,10 +564,6 @@ zh = "安装程序已启动"
 en = "Installer started"
 
 [[string]]
-zh = "安装载荷未就绪：需要从安装介质启动"
-en = "Install payload unavailable: boot from the installation medium"
-
-[[string]]
 zh = "内存数据来自内核分页器"
 en = "Memory data comes from the kernel pager"
 
