@@ -332,10 +332,17 @@ blkdev_t *ramdisk_init(UINT64 bytes);
  * this backend is kernel-stage only: the boot stage still runs on the
  * firmware's identity mapping, where that address is unmapped.
  *
- * `bytes` must be non-zero and 512-aligned. Returns NULL on bad
- * arguments or when no slot is free. */
+ * `bytes` is rounded up to the next 512-byte sector because the published
+ * length is a file length, not a sector count; the boot stage's reserved
+ * pages always contain the padding. Returns NULL on bad arguments or when
+ * no slot is free. */
 blkdev_t *blkdev_memimg_init(const char *name, UINT64 phys_base,
                              UINT64 bytes);
+
+/* The same backend over an already-mapped linear address. Used when the
+ * reserved range sits above the direct-map window and has to be reached
+ * through mm_map_phys() first. */
+blkdev_t *blkdev_memimg_init_va(const char *name, void *base, UINT64 bytes);
 
 /* Firmware block-device backend (M3, boot stage only).
  *
