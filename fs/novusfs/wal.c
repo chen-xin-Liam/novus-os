@@ -26,12 +26,6 @@
 
 #include "novusfs.h"
 
-/* Cap on committed TXIDs collected during recovery. Exceeding it falls
- * back to redoing every DATA record, which is safe because redo is
- * idempotent (the log can only hold 256 KiB, so this is unreachable in
- * practice and exists purely as a bounded-memory guard). */
-#define WAL_MAX_TXIDS 64u
-
 /* Hard bound on the tail-advance loop: one iteration per 8-byte grain. */
 #define WAL_MAX_ITERS (NOVUSFS_WAL_BLOCKS * NOVUSFS_BLOCK_SIZE / 8u)
 
@@ -260,6 +254,12 @@ static int wal_append_entry(novusfs_fs_t *fs, UINT64 txid, UINT32 type,
 /* Entry scanning                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Redo may touch only the protected home region, never the superblock,
+ * WAL itself or the Merkle nodes. */
+static int wal_home_block(novusfs_fs_t *fs, UINT64 blk) {
+  return blk >= fs->sb.free_bmap_start && blk < fs->sb.total_blocks;
+}
+
 /* Read and validate the header of the entry starting at ring offset
  * `off`. Returns the entry size in bytes, or 0 when the header is
  * invalid (stored magic/CRC mismatch). */
@@ -274,7 +274,15 @@ static UINT64 wal_entry_at(novusfs_fs_t *fs, UINT64 off, wal_entry_t *out,
     return 0;
   }
   memcpy(&e, hdr, WAL_HDR_SIZE);
-  if (e.magic != WAL_ENTRY_MAGIC || e.data_len > WAL_MAX_PAYLOAD) {
+  if (e.magic != WAL_ENTRY_MAGIC || e.txid == 0 ||
+      e.data_len > WAL_MAX_PAYLOAD) {
+    return 0;
+  }
+  if (e.type == NOVUSFS_TX_DATA) {
+    if (!wal_home_block(fs, e.block_no)) {
+      return 0;
+    }
+  } else if (e.type != NOVUSFS_TX_COMMIT || e.data_len != 0 || e.block_no != 0) {
     return 0;
   }
   if (verify_crc) {
@@ -328,7 +336,8 @@ static int wal_apply_record(novusfs_fs_t *fs, const wal_entry_t *e,
 UINT64 wal_begin(novusfs_fs_t *fs) {
   UINT64 txid;
 
-  if (fs == NULL || !fs->mounted) {
+  if (fs == NULL || !fs->mounted || fs->wal_corrupt || fs->wal_bytes == 0 ||
+      fs->wal_active_txid != 0 || fs->next_txid == ~0ull) {
     return 0;
   }
   if (fs->next_txid == 0) {
@@ -341,6 +350,11 @@ UINT64 wal_begin(novusfs_fs_t *fs) {
 
 int wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                   const void *data, UINT32 len) {
+  if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
+      fs->wal_active_txid != txid || !wal_home_block(fs, blk) ||
+      (len != 0 && data == NULL)) {
+    return -1;
+  }
   return wal_append_entry(fs, txid, NOVUSFS_TX_DATA, blk, data, len);
 }
 
@@ -373,7 +387,8 @@ static UINT64 wal_redo_txid(novusfs_fs_t *fs, UINT64 txid) {
 }
 
 int wal_commit(novusfs_fs_t *fs, UINT64 txid) {
-  if (fs == NULL || !fs->mounted || txid == 0) {
+  if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
+      fs->wal_active_txid != txid) {
     return -1;
   }
   /* Commit marker: payload-less record carrying the transaction id. */
@@ -452,25 +467,44 @@ void wal_discard(novusfs_fs_t *fs) {
 /* Recovery and verification                                           */
 /* ------------------------------------------------------------------ */
 
+/* Replay a contiguous DATA group only after its matching commit marker
+ * has been validated. Each DATA record is visited a bounded number of
+ * times; no TXID array or overflow fallback is required. */
+static int wal_replay_group(novusfs_fs_t *fs, UINT64 off, UINT64 remaining,
+                            UINT64 txid, UINT64 *applied) {
+  while (remaining > 0) {
+    wal_entry_t e;
+    UINT64 esz = wal_entry_at(fs, off, &e, 1);
+    UINT64 pay_off = (off + WAL_HDR_SIZE) % fs->wal_bytes;
+
+    if (esz == 0 || esz > remaining || e.type != NOVUSFS_TX_DATA ||
+        e.txid != txid || wal_apply_record(fs, &e, pay_off) != 0) {
+      return -1;
+    }
+    (*applied)++;
+    off = (off + esz) % fs->wal_bytes;
+    remaining -= esz;
+  }
+  return 0;
+}
+
 UINT64 wal_recover(novusfs_fs_t *fs) {
-  UINT64 committed[WAL_MAX_TXIDS];
-  UINT64 ncommitted = 0;
-  UINT64 overflow = 0;
-  UINT64 off;
-  UINT64 remaining;
+  UINT64 off, remaining, max_txid = 0;
+  UINT64 group_off = 0, group_bytes = 0, group_txid = 0;
   UINT64 applied = 0;
 
-  if (fs == NULL || !fs->mounted) {
+  if (fs == NULL || !fs->mounted || fs->wal_corrupt) {
     return 0;
   }
+  if (fs->wal_bytes == 0) {
+    goto corrupt;
+  }
   if (wal_used_bytes(fs) == 0) {
-    return 0; /* clean shutdown: nothing to replay */
+    return 0;
   }
 
-  /* Pass 1: collect the TXIDs that reached a commit marker. */
-  /* The separate scan means DATA entries are not replayed merely because
-   * they precede a marker; pass 2 filters them by the collected TXID set.
-   * Only transactions with a recorded marker are eligible for redo. */
+  /* Validate the whole live ring before modifying any home block. Also
+   * recover the largest observed ID, including aborted transactions. */
   off = fs->sb.wal_tail_ptr % fs->wal_bytes;
   remaining = wal_used_bytes(fs);
   while (remaining > 0) {
@@ -478,53 +512,57 @@ UINT64 wal_recover(novusfs_fs_t *fs) {
     UINT64 esz = wal_entry_at(fs, off, &e, 1);
 
     if (esz == 0 || esz > remaining) {
-      fs->wal_corrupt = 1;
-      kputs("[WAL ] WARN recover pass1 stopped on bad entry\n");
-      break;
+      goto corrupt;
     }
-    if (e.type == NOVUSFS_TX_COMMIT) {
-      if (ncommitted < WAL_MAX_TXIDS) {
-        committed[ncommitted++] = e.txid;
-      } else {
-        overflow = 1;
-      }
+    if (e.txid > max_txid) {
+      max_txid = e.txid;
     }
     off = (off + esz) % fs->wal_bytes;
     remaining -= esz;
   }
-  if (ncommitted == 0) {
-    return 0; /* nothing was committed; uncommitted records are dropped */
+  if (max_txid == ~0ull) {
+    goto corrupt;
+  }
+  if (fs->next_txid <= max_txid) {
+    fs->next_txid = max_txid + 1u;
   }
 
-  /* Pass 2: redo the DATA records of those transactions. */
+  /* The writer has one active transaction. An ID change without a commit
+   * abandons the previous DATA group; a commit closes only the current
+   * group, not every record in the ring with the same numeric ID. A
+   * commit without DATA is legal (e.g. the old tail cut off its DATA). */
   off = fs->sb.wal_tail_ptr % fs->wal_bytes;
   remaining = wal_used_bytes(fs);
   while (remaining > 0) {
     wal_entry_t e;
     UINT64 esz = wal_entry_at(fs, off, &e, 1);
-    UINT64 pay_off;
-    UINTN i;
-    int hit;
 
     if (esz == 0 || esz > remaining) {
-      break;
+      goto corrupt;
     }
-    pay_off = (off + WAL_HDR_SIZE) % fs->wal_bytes;
     if (e.type == NOVUSFS_TX_DATA) {
-      hit = overflow ? 1 : 0;
-      for (i = 0; i < (UINTN)ncommitted; i++) {
-        if (committed[i] == e.txid) {
-          hit = 1;
-          break;
-        }
+      if (group_txid != e.txid) {
+        group_txid = e.txid;
+        group_off = off;
+        group_bytes = 0;
       }
-      if (hit && wal_apply_record(fs, &e, pay_off) == 0) {
-        applied++;
+      group_bytes += esz;
+    } else {
+      if (group_txid == e.txid && group_bytes != 0 &&
+          wal_replay_group(fs, group_off, group_bytes, group_txid, &applied) != 0) {
+        goto corrupt;
       }
+      group_txid = 0;
+      group_bytes = 0;
     }
     off = (off + esz) % fs->wal_bytes;
     remaining -= esz;
   }
+  return applied;
+
+corrupt:
+  fs->wal_corrupt = 1;
+  kputs("[WAL ] WARN recovery failed: bad entry or redo I/O error\n");
   return applied;
 }
 
