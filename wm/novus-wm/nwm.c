@@ -659,7 +659,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   }
 
   save_corners(s, w->rect);
-  nd_round_rect(s, w->rect, 10, t->win_bg);
+  /* Acrylic frame: the wallpaper shows through the title band, while the
+   * client fill below stays opaque for readability. */
+  nd_glass_rect(s, w->rect, 10, t->win_bg, 214u, 6u);
 
   /* Title band: the window's own rounded body, clipped to the title rows.
    * The arc stays antialiased at every radius; the old inset table stepped
@@ -685,7 +687,8 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, nd_rect_intersect(
                             vis, nd_rect(w->rect.x, w->rect.y, w->rect.w,
                                          NWM_TITLE_H)));
-  nd_round_rect(s, w->rect, 10, title_bg);
+  nd_glass_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                10, title_bg, 118u, 6u);
   nd_hline(s, w->rect.x + 1, w->rect.x + w->rect.w - 2,
            w->rect.y + NWM_TITLE_H - 1, t->win_border);
   nd_text(s, w->rect.x + 12,

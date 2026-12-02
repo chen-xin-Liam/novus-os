@@ -1486,7 +1486,7 @@ static void draw_menu(ng_widget_t *w) {
   INT32 yy = w->abs.y + 4;
   UINT32 i;
 
-  nd_round_rect(s, w->abs, 8, t->ctrl_bg);
+  nd_glass_rect(s, w->abs, 8, t->ctrl_bg, 196u, 4u);
   nd_round_frame(s, w->abs, 8, 1, t->win_border);
   if (w->abs.h > 10) {
     nd_fill_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 4, 2,
@@ -1531,8 +1531,16 @@ static void draw_self(ng_widget_t *w) {
     break;
   case NG_PANEL:
     if (w->u.panel.radius != 0u) {
-      nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
-                    w->u.panel.color);
+      if (w->u.panel.frame != 0u) {
+        /* Floating shell surfaces (dock, start, quick settings) are glass:
+         * the wallpaper behind them is sampled and tinted by the panel
+         * colour, so the panel reads as acrylic instead of a flat card. */
+        nd_glass_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
+                      w->u.panel.color, 188u, 4u);
+      } else {
+        nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
+                      w->u.panel.color);
+      }
       if (w->u.panel.frame != 0u) {
         nd_round_frame(g_ctx.surf, w->abs, (INT32)w->u.panel.radius, 1,
                        g_ctx.theme.win_border);

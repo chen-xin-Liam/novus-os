@@ -401,6 +401,10 @@ void nd_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c);
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c);
+/* Frosted acrylic: samples the already-composed background, tints it and
+ * writes an opaque mosaic back. `blur` is the block size (2..8). */
+void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
+                   UINT8 alpha, UINT8 blur);
 void nd_gradient_v(nd_surface_t *s, nd_rect_t r, nd_color_t top,
                    nd_color_t bottom);
 void nd_shadow(nd_surface_t *s, nd_rect_t r, INT32 spread, UINT8 alpha);
