@@ -131,7 +131,7 @@ static UINT8     g_swallow_up;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
-static nd_rect_t g_damage;
+static nd_damage_t g_damage;
 /* Set by nwm_repaint_all(): the next tick composes the whole screen instead of
  * the damage rectangles, because something other than the WM last touched the
  * glass (the boot report page, a text console). Damage tracking is otherwise
@@ -167,7 +167,10 @@ static nd_surface_t *screen(void) { return nd_screen(); }
  * the visible screen only ever holds finished frames. */
 static nd_surface_t *target(void) { return nd_canvas(); }
 
-static void damage(nd_rect_t r) { g_damage = nd_rect_union(g_damage, r); }
+/* Damage is a list, not one rectangle. A click on a dock icon and the
+ * title band of a window are far apart; their bounding box is most of the
+ * screen, and repainting that is what made the desktop feel slow. */
+static void damage(nd_rect_t r) { nd_damage_add(&g_damage, r); }
 
 /* A window's shadow reaches NWM_SHADOW pixels past the frame, so the
  * pixels it owns are not the pixels it repaints (same rule as nvgui). */
@@ -340,7 +343,11 @@ static void focus_set(int idx) {
     ev.win = g_wins[old].id;
     ev.focused = 0;
     deliver(g_wins[old].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[old].rect);
+    /* Only the title band changes colour on focus. Damaging the whole
+     * window forced the client to re-send a full display list and turned a
+     * click on one window into a full-screen composite. */
+    damage(nd_rect(g_wins[old].rect.x, g_wins[old].rect.y,
+                   g_wins[old].rect.w, NWM_TITLE_H));
   }
   g_focus = idx;
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
@@ -350,7 +357,8 @@ static void focus_set(int idx) {
     ev.win = g_wins[idx].id;
     ev.focused = 1;
     deliver(g_wins[idx].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[idx].rect);
+    damage(nd_rect(g_wins[idx].rect.x, g_wins[idx].rect.y,
+                   g_wins[idx].rect.w, NWM_TITLE_H));
   }
 }
 
@@ -1778,7 +1786,11 @@ static void route(const nd_event_t *ev) {
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
       if (modal < 0) {
-        focus_set(-1);
+        /* The shell owns this click (dock/start/quick/desktop). Do not drop
+         * the focused window first: doing so sent FOCUS 0 then FOCUS 1 to
+         * the same client and damaged the whole window twice, turning every
+         * dock click into a full-screen repaint. Focus stays where it is
+         * until a window is actually selected. */
         nd_demo_dispatch(ev);
       }
       break;
@@ -1935,11 +1947,13 @@ static void pump(void) {
   UINT32    n = 0;
 
   /* Bounded work per tick: a client cannot make the scheduler spend the
-   * whole slice inside the WM. 32, not 8 (B-35): at 8 the drain rate (8 per
-   * 10 ms tick) was below what a single window repaint sends, so clients
-   * spent their slices retrying IPC_EBUSY instead of drawing. 32 keeps the
-   * bound while letting one repaint finish inside a couple of ticks. */
-  while (n < 32u && ipc_try_recv(g_port, &msg) >= 0) {
+   * whole slice inside the WM. The bound was 8 (B-35) because at 8 the drain
+   * rate was below what one window repaint sends; it is 32 because a full
+   * client frame is up to 280 messages (120 shapes + 160 texts), so even 32
+   * per tick needed nine ticks - about 90 ms - before a switched-to window
+   * showed its new content. 96 per tick finishes the same frame in three
+   * ticks while staying far below the tick budget. */
+  while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
     handle_request(&msg);
     n++;
   }
@@ -2082,9 +2096,10 @@ void nwm_repaint_all(void) {
 }
 
 void nwm_tick(void) {
-  nd_event_t ev;
-  nd_rect_t  d;
-  nd_rect_t  cd;
+  nd_event_t   ev;
+  nd_rect_t    cd;
+  nd_damage_t  shell_d;
+  int          i;
 
   if (!g_ready) {
     return;
@@ -2167,8 +2182,10 @@ void nwm_tick(void) {
   /* The shell owns the taskbar clock; the WM owns the tick. */
   nd_demo_idle();
 
-  if (nd_demo_take_damage(&d)) {
-    damage(d);
+  if (nd_demo_take_damage_list(&shell_d)) {
+    for (i = 0; i < shell_d.n; i++) {
+      damage(shell_d.r[i]);
+    }
   }
   /* Where the pointer was and where it went: composing those rectangles
    * repaints the scene under the old arrow, and nd_present() draws the new
@@ -2176,17 +2193,21 @@ void nwm_tick(void) {
   if (nd_cursor_take_damage(&cd)) {
     damage(cd);
   }
-  if (!nd_rect_empty(g_damage)) {
+  if (g_damage.n > 0) {
     nd_surface_t *s = screen();
-    nd_rect_t     clip = g_damage;
+    int           i;
 
-    g_damage = nd_rect(0, 0, 0, 0);
-    if (s != 0) {
-      clip = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+    for (i = 0; i < g_damage.n; i++) {
+      nd_rect_t clip = g_damage.r[i];
+
+      if (s != 0) {
+        clip = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+      }
+      if (!nd_rect_empty(clip)) {
+        paint(clip);
+      }
     }
-    if (!nd_rect_empty(clip)) {
-      paint(clip);
-    }
+    nd_damage_reset(&g_damage);
   }
 }
 
@@ -2379,7 +2400,7 @@ void nwm_init(void) {
   g_focus = -1;
   g_drag = -1;
   g_capture = -1;
-  g_damage = nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_damage);
   g_requests = 0;
   g_events = 0;
   g_dropped = 0;
@@ -2406,7 +2427,7 @@ void nwm_init(void) {
       if (ctx != 0) {
         ctx->surf = scr;
       }
-      g_damage = nd_rect(0, 0, scr->w, scr->h);
+      nd_damage_add(&g_damage, nd_rect(0, 0, scr->w, scr->h));
     }
     kputs(nd_canvas_buffered() ? "[NWM] compositor: double buffered\n"
                               : "[NWM] compositor: direct to framebuffer\n");

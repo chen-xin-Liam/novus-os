@@ -451,6 +451,41 @@ static void round_blend_px(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c,
   nd_blend_rect(s, nd_rect(x, y, 1, 1), c, (UINT8)((cov * 255u) / 64u));
 }
 
+void nd_damage_reset(nd_damage_t *d) {
+  if (d != 0) {
+    d->n = 0;
+  }
+}
+
+void nd_damage_add(nd_damage_t *d, nd_rect_t r) {
+  INT32 i;
+
+  if (d == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  for (i = 0; i < d->n; i++) {
+    nd_rect_t u = nd_rect_union(d->r[i], r);
+    INT64     a_old = (INT64)d->r[i].w * (INT64)d->r[i].h;
+    INT64     a_new = (INT64)u.w * (INT64)u.h;
+    INT64     a_add = (INT64)r.w * (INT64)r.h;
+
+    /* Merge only when the bounding box costs little more than the two
+     * parts together. Otherwise the gap between them would be repainted
+     * for nothing, which is exactly the "one click repaints the screen"
+     * behaviour this list replaces. */
+    if (a_new <= a_old + a_add + (a_old >> 2)) {
+      d->r[i] = u;
+      return;
+    }
+  }
+  if (d->n < ND_DAMAGE_MAX) {
+    d->r[d->n++] = r;
+    return;
+  }
+  /* Out of slots: fall back to one rectangle. */
+  d->r[0] = nd_rect_union(d->r[0], r);
+}
+
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c) {
   INT32 y;
   INT32 max_r;
@@ -521,13 +556,29 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
     INT32 p0;
     INT32 p1;
     INT32 x;
+    INT32 xlo;
+    INT32 xhi;
 
+    if (r.y + y < s->clip.y || r.y + y >= s->clip.y + s->clip.h) {
+      continue; /* the damage clip makes most rows irrelevant */
+    }
     round_row_insets(y, r.h, radius, ins, &p0, &p1);
     (void)ins;
     if (p1 * 2 >= r.w) {
       continue;
     }
-    for (x = p1; x < r.w - p1; x += bs) {
+    xlo = p1;
+    xhi = r.w - p1;
+    if (s->clip.x > r.x + xlo) {
+      xlo = s->clip.x - r.x;
+    }
+    if (s->clip.x + s->clip.w < r.x + xhi) {
+      xhi = s->clip.x + s->clip.w - r.x;
+    }
+    if (xlo >= xhi) {
+      continue;
+    }
+    for (x = xlo; x < xhi; x += bs) {
       INT32 bw = (x + bs <= r.w - p1) ? bs : (r.w - p1 - x);
       UINT32 ar = 0u;
       UINT32 ag = 0u;

@@ -201,6 +201,10 @@ void nd_fb_bench(void);
  * tear line a long blit leaves), and the pointer being an overlay rather
  * than save-under means it never blinks out between two draws. */
 void nd_present(nd_rect_t r);
+/* Force the next present to copy the whole canvas. Called after anything
+ * that wrote the scanout behind the compositor's back (boot splash, fbcon,
+ * mode change), so a damage-only copy cannot leave stale bands. */
+void nd_present_invalidate(void);
 
 /* 1 when presents are synchronised to the display's vertical blank. */
 int nd_present_vsync(void);
@@ -398,6 +402,19 @@ void nd_fill_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
                      nd_color_t c);
 void nd_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
                 nd_color_t c);
+/* A small list of damage rectangles instead of one bounding box. Two
+ * changes far apart on the screen (a dock icon and a window title) used to
+ * union into the whole area between them, which turned a click into a
+ * full-screen repaint. */
+#define ND_DAMAGE_MAX 8
+typedef struct {
+  nd_rect_t r[ND_DAMAGE_MAX];
+  int       n;
+} nd_damage_t;
+
+void nd_damage_add(nd_damage_t *d, nd_rect_t r);
+void nd_damage_reset(nd_damage_t *d);
+
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c);
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c);
@@ -494,6 +511,9 @@ void nd_demo_dispatch(const nd_event_t *ev);
 
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
+/* The shell's damage as a list, so the compositor can repaint the parts
+ * separately instead of the bounding box around them. */
+int nd_demo_take_damage_list(nd_damage_t *out);
 
 /* Repaint the shell scene clipped to `clip` (the WM composites windows
  * on top of this). */

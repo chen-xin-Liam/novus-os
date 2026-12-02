@@ -59,7 +59,11 @@
  * common large present (a dragged window, a theme switch) lands inside
  * the blank whenever its phase allows, and the row-wise blit that
  * follows is short enough to stay there. */
-#define ND_BLANK_SPINS   800u
+#define ND_BLANK_SPINS   64u
+/* Hard time bound for the blank wait. The status port can be trapped by the
+ * firmware, which turns one read into ~1 ms; a spin count alone therefore
+ * cannot bound the wait. 250k cycles is about 100 us on a 2.5 GHz core. */
+#define ND_BLANK_CYCLES 250000u
 /* B-31: how long the one-shot retrace probe may take, in TSC cycles. The probe
  * has to see the bit both set and clear, which on a real CRTC means watching
  * for more than one frame - a fifth of a second of reads is not unreasonable
@@ -309,7 +313,10 @@ int nd_framebuffer_is_wc(void) { return g_fb_wc; }
 static INT32     g_cx;
 static INT32     g_cy;
 static int       g_cursor_visible;
-static nd_rect_t g_cursor_damage;
+static nd_color_t g_cursor_under[ND_CURSOR_W * ND_CURSOR_H];
+static INT32      g_cursor_under_x;
+static INT32      g_cursor_under_y;
+static int        g_cursor_under_valid;
 
 static void present_probe(void);
 
@@ -616,7 +623,7 @@ int nd_init(void) {
   memset(g_mirror, 0, sizeof(g_mirror));
   g_mirror_count = 0;
   g_cursor_visible = 0;
-  g_cursor_damage = nd_rect(0, 0, 0, 0);
+  g_cursor_under_valid = 0;
 
   if (!g_disp.available) {
     kputs("[ND] no linear framebuffer captured, VGA text stays active\n");
@@ -1073,18 +1080,26 @@ static void present_probe(void) {
  * that runs off the same timer for up to 16 ms. */
 static void present_wait_blank(nd_rect_t r) {
   UINT32 spins;
+  UINT64 t0;
 
   if (g_retrace != 1u) {
     return;
   }
-  if ((INT64)r.w * (INT64)r.h < ND_BLANK_MIN_AREA) {
+  /* A present this large cannot finish inside the blank interval, so
+   * waiting for it only adds latency: the copy would start visible anyway.
+   * Wait for small updates, where the copy really can hide in the blank. */
+  if ((INT64)r.w * (INT64)r.h >= ND_BLANK_MIN_AREA) {
     return;
   }
   if ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) != 0u) {
     return;
   }
+  t0 = nd_tsc();
   for (spins = 0; spins < ND_BLANK_SPINS; spins++) {
     if ((io_in8(ND_VGA_STATUS) & ND_VGA_VRETRACE) != 0u) {
+      return;
+    }
+    if ((spins & 7u) == 7u && (nd_tsc() - t0) > ND_BLANK_CYCLES) {
       return;
     }
     __asm__ volatile("pause");
@@ -1099,6 +1114,43 @@ static void fb_pixel(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c) {
     return;
   }
   s->px[(UINT32)y * s->stride + (UINT32)x] = nd_hw_pixel(s, c);
+}
+
+/* Save-under for the software pointer. The old design composited the arrow
+ * on the glass and asked the compositor to repaint its rectangle on every
+ * move; that made a 12x20 pointer expand the WM damage union, sometimes to
+ * the whole screen, and any present path that did not consume the damage
+ * left a ghost. Keeping the pixels under the arrow makes pointer movement
+ * independent of scene damage and keeps present rectangles small. */
+static void cursor_restore(void) {
+  INT32 row;
+  INT32 col;
+
+  if (!g_cursor_under_valid) {
+    return;
+  }
+  for (row = 0; row < ND_CURSOR_H; row++) {
+    for (col = 0; col < ND_CURSOR_W; col++) {
+      fb_pixel(&g_screen, g_cursor_under_x + col, g_cursor_under_y + row,
+               g_cursor_under[row * ND_CURSOR_W + col]);
+    }
+  }
+  g_cursor_under_valid = 0;
+}
+
+static void cursor_save_under(void) {
+  INT32 row;
+  INT32 col;
+
+  for (row = 0; row < ND_CURSOR_H; row++) {
+    for (col = 0; col < ND_CURSOR_W; col++) {
+      g_cursor_under[row * ND_CURSOR_W + col] =
+          nd_get_pixel(&g_screen, g_cx + col, g_cy + row);
+    }
+  }
+  g_cursor_under_x = g_cx;
+  g_cursor_under_y = g_cy;
+  g_cursor_under_valid = 1;
 }
 
 /* Where a rectangle of `src` lands on `dst`: 1:1 with no offset when the
@@ -1156,6 +1208,13 @@ static void cursor_overlay(void) {
   if (!g_cursor_visible) {
     return;
   }
+  if (g_cursor_under_valid &&
+      (g_cursor_under_x != g_cx || g_cursor_under_y != g_cy)) {
+    cursor_restore();
+  }
+  if (!g_cursor_under_valid) {
+    cursor_save_under();
+  }
   cursor_paint(&g_screen, g_cx, g_cy);
   for (i = 0; i < g_mirror_count; i++) {
     nd_surface_t *dst = &g_mirror[i];
@@ -1169,10 +1228,20 @@ static void cursor_overlay(void) {
 
 /* Forward declarations for the pointer diagnostics, which nd_present()
  * reports but whose state lives with the cursor code below. */
-static nd_rect_t cursor_rect(void);
 static int        nd_diag_rate(UINT32 n, UINT32 period);
 static void       hal_dec(UINT32 v);
 static UINT32     g_diag_present_diag;
+
+/* The first present and the first one after an external writer must cover
+ * the whole glass. A damage-only copy leaves every pixel outside its
+ * rectangle at whatever the previous owner put there - black after the
+ * framebuffer was cleared, or a stale boot/splash band. */
+static int g_present_full = 1;
+static int g_presented_once;
+
+void nd_present_invalidate(void) {
+  g_present_full = 1;
+}
 
 void nd_present(nd_rect_t r) {
   nd_rect_t area;
@@ -1186,7 +1255,13 @@ void nd_present(nd_rect_t r) {
   if (!g_screen_ready || g_screen.px == 0) {
     return;
   }
-  area = nd_rect_intersect(r, nd_rect(0, 0, g_screen.w, g_screen.h));
+  if (g_frame_ok && (g_present_full || !g_presented_once)) {
+    /* The canvas is authoritative and this is the first (or first after a
+     * mode change) commit: do not trust any caller-supplied rectangle. */
+    area = nd_rect(0, 0, g_screen.w, g_screen.h);
+  } else {
+    area = nd_rect_intersect(r, nd_rect(0, 0, g_screen.w, g_screen.h));
+  }
   if (nd_rect_empty(area)) {
     return;
   }
@@ -1195,10 +1270,18 @@ void nd_present(nd_rect_t r) {
    * caller experiences as a frame. The serial line is written after the
    * final TSC read, so logging is never inside the measured interval. */
   t0 = nd_tsc();
+  /* Take the pointer out of the glass before the copy, otherwise the old
+   * arrow is either baked into the new frame or left behind when the
+   * rectangle does not cover it. */
+  if (g_cursor_visible) {
+    cursor_restore();
+  }
   present_wait_blank(area);
   t1 = nd_tsc();
   if (g_frame_ok) {
     surface_copy(&g_screen, &g_frame, area);
+    g_present_full = 0;
+    g_presented_once = 1;
   }
   t2 = nd_tsc();
   /* The mirrors are refreshed from the composed buffer, not from the
@@ -1252,7 +1335,7 @@ void nd_present(nd_rect_t r) {
    * composited". Full-screen presents and the first few partials are logged
    * one by one; steady state every 60th. */
   {
-    nd_rect_t cur = cursor_rect();
+    nd_rect_t cur = nd_rect(g_cx, g_cy, ND_CURSOR_W, ND_CURSOR_H);
     int in = !nd_rect_empty(nd_rect_intersect(area, cur));
 
     g_diag_present_diag++;
@@ -1433,16 +1516,6 @@ void nd_mirror_rect(nd_rect_t r) {
 
 /* ---- software pointer ------------------------------------------------- */
 
-/* The arrow's rectangle at its current position; the whole of it has to
- * stay inside the framebuffer, which nd_cursor_set() guarantees. */
-static nd_rect_t cursor_rect(void) {
-  return nd_rect(g_cx, g_cy, ND_CURSOR_W, ND_CURSOR_H);
-}
-
-static void cursor_touch(nd_rect_t r) {
-  g_cursor_damage = nd_rect_union(g_cursor_damage, r);
-}
-
 /* ---- permanent pointer diagnostics -------------------------------------
  * "The cursor does not move" has three distinct causes that look identical
  * on the glass: nobody calls nd_cursor_set, the damage is consumed but the
@@ -1452,8 +1525,6 @@ static void cursor_touch(nd_rect_t r) {
  * rebuild. Quiet by construction: nothing is printed while the mouse is
  * idle. */
 static UINT32 g_diag_cur_set;
-static UINT32 g_diag_cur_take;
-static UINT32 g_diag_cur_take_hit;
 
 static int nd_diag_rate(UINT32 n, UINT32 period) {
   return n <= 4u || (n % period) == 0u;
@@ -1479,11 +1550,8 @@ void nd_cursor_hide(void) {
   if (!g_screen_ready || !g_cursor_visible) {
     return;
   }
-  /* Hiding is a composite request, not a pixel operation: the area under
-   * the arrow has to be repainted from the real scene, which only the
-   * compositor can do. */
+  cursor_restore();
   g_cursor_visible = 0;
-  cursor_touch(cursor_rect());
 }
 
 void nd_cursor_set(INT32 x, INT32 y) {
@@ -1506,10 +1574,14 @@ void nd_cursor_set(INT32 x, INT32 y) {
     return;
   }
   g_diag_cur_set++;
-  cursor_touch(cursor_rect()); /* where it was: needs the scene back */
+  if (g_cursor_visible) {
+    cursor_restore();
+  }
   g_cx = x;
   g_cy = y;
-  cursor_touch(cursor_rect()); /* where it is now */
+  if (g_cursor_visible) {
+    cursor_overlay();
+  }
   if (nd_diag_rate(g_diag_cur_set, 200u)) {
     kputs("[NDC] cursor set#");
     hal_dec(g_diag_cur_set);
@@ -1536,44 +1608,14 @@ void nd_cursor_draw(void) {
   if (!g_screen_ready || g_cursor_visible) {
     return;
   }
-  /* No damage and no pixels: the arrow is composited on top of the next
-   * present, so an appearing pointer costs nothing extra. */
   g_cursor_visible = 1;
+  cursor_overlay();
 }
 
 int nd_cursor_take_damage(nd_rect_t *out) {
-  nd_rect_t d = g_cursor_damage;
-
-  g_diag_cur_take++;
-  if (nd_rect_empty(d)) {
-    if (nd_diag_rate(g_diag_cur_take, 600u)) {
-      kputs("[NDC] take#");
-      hal_dec(g_diag_cur_take);
-      kputs(" empty (hits=");
-      hal_dec(g_diag_cur_take_hit);
-      kputs(")\n");
-    }
-    return 0;
-  }
-  g_diag_cur_take_hit++;
-  g_cursor_damage = nd_rect(0, 0, 0, 0);
-  if (out != 0) {
-    *out = d;
-  }
-  if (nd_diag_rate(g_diag_cur_take_hit, 200u)) {
-    kputs("[NDC] take#");
-    hal_dec(g_diag_cur_take);
-    kputs(" damage ");
-    hal_dec((UINT32)d.x);
-    kputs(",");
-    hal_dec((UINT32)d.y);
-    kputs(" ");
-    hal_dec((UINT32)d.w);
-    kputs("x");
-    hal_dec((UINT32)d.h);
-    kputs(" visible=");
-    hal_dec((UINT32)g_cursor_visible);
-    kputs("\n");
-  }
-  return 1;
+  /* Save-under means the pointer no longer asks the compositor to repaint
+   * its rectangle, so there is nothing to consume here. The function stays
+   * for ABI compatibility with the WM and the display-only shell. */
+  (void)out;
+  return 0;
 }

@@ -259,7 +259,7 @@ struct ng_ctx {
   UINT8         buttons;
   ng_widget_t  *menu;      /* the single shared context menu, if any */
   UINT32        frame;
-  nd_rect_t     damage;
+  nd_damage_t   damage;
   ng_theme_t    theme;
 };
 
@@ -357,6 +357,9 @@ void ng_dispatch(const nd_event_t *ev);
 void ng_damage(nd_rect_t r);
 void ng_damage_widget(ng_widget_t *w);
 int  ng_take_damage(nd_rect_t *out);
+/* Hand the whole damage list over: two shell changes far apart on the
+ * screen must not be merged into the area between them. */
+int  ng_take_damage_list(nd_damage_t *out);
 
 void ng_focus_set(ng_widget_t *w);
 ng_widget_t *ng_focus_get(void);

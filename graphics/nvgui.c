@@ -109,7 +109,7 @@ void ng_damage(nd_rect_t r) {
   if (!g_ready || nd_rect_empty(r)) {
     return;
   }
-  g_ctx.damage = nd_rect_union(g_ctx.damage, r);
+  nd_damage_add(&g_ctx.damage, r);
 }
 
 /* A window's drop shadow is painted *outside* its rectangle (nd_shadow
@@ -134,8 +134,8 @@ int ng_take_damage(nd_rect_t *out) {
   if (!g_ready) {
     return 0;
   }
-  d = g_ctx.damage;
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
+  d = g_ctx.damage.n > 0 ? g_ctx.damage.r[0] : nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_ctx.damage);
   if (nd_rect_empty(d)) {
     return 0;
   }
@@ -143,6 +143,15 @@ int ng_take_damage(nd_rect_t *out) {
     *out = d;
   }
   return 1;
+}
+
+int ng_take_damage_list(nd_damage_t *out) {
+  if (!g_ready || out == 0) {
+    return 0;
+  }
+  *out = g_ctx.damage;
+  nd_damage_reset(&g_ctx.damage);
+  return out->n;
 }
 
 void ng_theme_apply(void) {
@@ -234,7 +243,7 @@ ng_ctx_t *ng_init(nd_surface_t *surf) {
   }
   g_ctx.surf = surf;
   ng_ui_scale_from_screen(surf->w, surf->h);
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_ctx.damage);
   theme_init(&g_ctx.theme);
   g_ready = 1;
 
@@ -2198,6 +2207,18 @@ void ng_dispatch(const nd_event_t *ev) {
       return;
     }
     w = hit_test(ev->x, ev->y);
+    /* A press that follows a lost release must not be judged against the
+     * previous widget. The old capture was cleared on the release, so a
+     * dropped release left the next click looking at a widget that was
+     * never pressed - the "first click does nothing" symptom. */
+    if (g_ctx.capture != 0) {
+      ng_widget_t *stale = g_ctx.capture;
+
+      stale->state &= ~NG_ST_PRESSED;
+      g_ctx.capture = 0;
+      ng_damage_widget(stale);
+    }
+    set_hover(w);
 
     g_ctx.buttons |= ev->button;
     if (w == 0) {

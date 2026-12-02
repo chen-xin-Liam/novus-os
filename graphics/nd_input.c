@@ -278,11 +278,39 @@ static UINT8  g_uni_digits;
 
 /* ---- queue ------------------------------------------------------------ */
 
+/* Remove the oldest queued mouse move, if there is one. A move is the only
+ * event the system can afford to lose: a dropped button edge leaves a
+ * capture behind and swallows the next click. */
+static int nd_queue_drop_move(void) {
+  UINT32 i = g_tail;
+  UINT32 j;
+
+  while (i != g_head) {
+    if (g_queue[i].type == ND_EV_MOUSE_MOVE) {
+      for (j = i; j + 1u != g_head; j++) {
+        g_queue[j] = g_queue[j + 1u];
+      }
+      g_head = (g_head + ND_EVENT_QUEUE - 1u) % ND_EVENT_QUEUE;
+      return 1;
+    }
+    i = (i + 1u) % ND_EVENT_QUEUE;
+  }
+  return 0;
+}
+
 void nd_input_push(const nd_event_t *ev) {
   UINT32 next = (g_head + 1u) % ND_EVENT_QUEUE;
 
   if (next == g_tail) {
-    return; /* full: drop the newest, never block the tick handler */
+    if (ev->type == ND_EV_MOUSE_MOVE) {
+      return; /* full: a stale position is the cheapest thing to lose */
+    }
+    if (!nd_queue_drop_move()) {
+      /* Nothing movable in the queue: drop the oldest event rather than
+       * the button edge that is arriving now. */
+      g_tail = (g_tail + 1u) % ND_EVENT_QUEUE;
+    }
+    next = (g_head + 1u) % ND_EVENT_QUEUE;
   }
   g_queue[g_head] = *ev;
   g_head = next;

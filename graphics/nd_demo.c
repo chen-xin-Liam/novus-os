@@ -923,14 +923,21 @@ static void on_open_widgets(ng_ctx_t *ctx, ng_widget_t *w) {
 }
 
 static void launch(const char *name) {
-  int rc;
+  task_t *task;
+
   overlays_close();
-  rc = apps_launch_name(name);
-  if (rc == APPS_ERUNNING) {
-    task_t *task = sched_find_name(name);
-    if (task != 0) (void)nwm_activate_owner(task->pid);
-  } else if (rc != 0) {
-    kputs("[ND] app launch failed: ");
+  /* Switching to an app that is already running is the common case and must
+   * be instant: it only restores, raises and focuses the window. Nothing
+   * here may load an image. */
+  task = sched_find_name(name);
+  if (task != 0) {
+    (void)nwm_activate_owner(task->pid);
+    return;
+  }
+  /* First start: loading the image reads the file system, which must not
+   * happen inside the timer tick that carried this click. */
+  if (apps_defer_launch(name) != 0) {
+    kputs("[ND] launch already pending: ");
     kputs(name);
     kputs("\n");
   }
@@ -2044,6 +2051,13 @@ int nd_demo_take_damage(nd_rect_t *out) {
   return ng_take_damage(out);
 }
 
+int nd_demo_take_damage_list(nd_damage_t *out) {
+  if (!g_demo_ready) {
+    return 0;
+  }
+  return ng_take_damage_list(out);
+}
+
 void nd_demo_paint(nd_rect_t clip) {
   if (g_demo_ready) {
     static UINT32 paint_seq;
@@ -2141,6 +2155,11 @@ int nd_demo_ready(void) { return 0; }
 void nd_demo_dispatch(const nd_event_t *ev) { (void)ev; }
 
 int nd_demo_take_damage(nd_rect_t *out) {
+  (void)out;
+  return 0;
+}
+
+int nd_demo_take_damage_list(nd_damage_t *out) {
   (void)out;
   return 0;
 }
