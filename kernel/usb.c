@@ -3095,40 +3095,14 @@ void usb_hid_poll(void) {
       hid_intr_submit(u); /* initial arm / recovery */
     }
   }
-  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
-    g_hotplug_ticks = 0u;
-    xhci_hotplug_scan();
-  }
-  /* Hub downstream ports have no connect-change bit on the controller side:
-   * poll them, one port per call, once the boot pass is done. */
-  if (g_hub_done != 0u && ++g_child_ticks >= USB_CHILD_EVERY) {
-    g_child_ticks = 0u;
-    hub_child_step();
-  }
-  /* A stick that appears while the desktop runs is taken by the scan above,
-   * but one that was already in the socket can still lose the race: the
-   * boot pass looks for a medium before the deferred pass has finished
-   * enumerating the very device it would write to, and then nothing ever
-   * looks again. Retry on a slow cadence for the first minute, then stop
-   * paying for it. */
-  if (usblog_state() != 1 && g_log_retries < 16u) {
-    if (++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
-      g_log_retry_ticks = 0u;
-      g_log_retries++;
-      usblog_retry();
-      if (usblog_state() == 1) {
-        usblog_flush(1);
-      }
-    }
-  }
-  /* Finish the boot port pass here if boot_deferred() ran out of its share:
-   * one port per tick, 40 ms of bounded requests at most, so a port that
-   * never answers costs a few frames, not the boot. A request that needs
-   * longer than the boot path allows gets the interaction-sized budget here,
-   * still far below anything the user would notice per tick. */
+  /* This function runs inside the input tick. Nothing below may enumerate a
+   * port for hundreds of milliseconds, scan for hot-plug devices, or write
+   * the USB log: the relative-movement commit happens after usb_hid_poll()
+   * returns, so a blocking request here freezes the PS/2 pointer as well.
+   * Hot-plug and storage retries belong in deferred work, not in input. */
   if (g_hub_done == 0u) {
-    g_port_xfer_ms = 250u;
-    (void)usb_hub_step(40u);
+    g_port_xfer_ms = 4u;      /* one dead port costs ~4 ms, not 250 ms */
+    (void)usb_hub_step(1u);   /* one bounded step per input tick */
     g_port_xfer_ms = USB_WAIT_MS;
   }
   uhci_hid_poll();

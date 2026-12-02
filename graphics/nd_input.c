@@ -155,6 +155,7 @@ typedef struct {
 static nd_src_moves_t g_src_moves[ND_INPUT_SRC_COUNT];
 static UINT32 g_arb_stamp;
 static int g_absolute_frame;
+static UINT32 g_absolute_src = 0xFFFFFFFFu;
 static struct {
   UINT32 key;
   UINT8  src;
@@ -520,6 +521,7 @@ void nd_input_init(void) {
   }
   g_arb_stamp = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
   g_frame_key_count = 0u;
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
@@ -1107,6 +1109,7 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
      * in this same frame read the real cursor coordinates. */
     s->count = 0u;
     g_absolute_frame = 1;
+    g_absolute_src = src;
     nd_commit_move(dx, dy);
     return;
   }
@@ -1168,6 +1171,7 @@ static void nd_arb_frame_begin(void) {
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
 }
 
 static void nd_arb_frame_end(void) {
@@ -1178,28 +1182,25 @@ static void nd_arb_frame_end(void) {
   UINT32 dropped = 0u;
   nd_src_moves_t *s;
 
-  if (g_absolute_frame != 0) {
-    /* The absolute device already placed the cursor. Relative deltas from
-     * this frame would push it a second time. */
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      g_frame_dropped_moves += g_src_moves[i].count;
+  for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
+    s = &g_src_moves[i];
+    if (s->count == 0u) {
+      continue;
     }
-  } else {
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      s = &g_src_moves[i];
-      if (s->count == 0u) {
-        continue;
-      }
-      if (winner == ND_INPUT_SRC_COUNT) {
-        winner = i;
-        best = s->stamp;
-      } else if (s->stamp > best) {
-        g_frame_dropped_moves += g_src_moves[winner].count;
-        winner = i;
-        best = s->stamp;
-      } else {
-        g_frame_dropped_moves += s->count;
-      }
+    /* The absolute device already placed the cursor. Skip only that source:
+     * a touchpad report must not silence the USB mouse for the whole frame. */
+    if (g_absolute_frame != 0 && i == g_absolute_src) {
+      continue;
+    }
+    if (winner == ND_INPUT_SRC_COUNT) {
+      winner = i;
+      best = s->stamp;
+    } else if (s->stamp > best) {
+      g_frame_dropped_moves += g_src_moves[winner].count;
+      winner = i;
+      best = s->stamp;
+    } else {
+      g_frame_dropped_moves += s->count;
     }
   }
 
@@ -1397,6 +1398,11 @@ void nd_input_poll(void) {
     }
   }
   vm_mouse_poll();
+  /* Commit PS/2 first. USB enumeration or an I2C-HID transfer can take far
+   * longer than one tick on real hardware; if that happens the PS/2 pointer
+   * must already have moved instead of waiting behind it. */
+  nd_arb_frame_end();
+  nd_arb_frame_begin();
   usb_hid_poll();    /* collect USB keyboard/mouse reports, if any */
   i2c_hid_poll();    /* the laptop touchpad behind the PCH's I2C block */
   nd_arb_frame_end(); /* one cursor move per source: arbitrate the frame */

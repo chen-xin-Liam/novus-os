@@ -223,10 +223,19 @@ static void scan_table(const acpi_table_t *t, const char *name) {
 }
 
 static void probe_pci(void) {
-  pci_dev_t list[PCI_MAX_DEVICES];
-  int n = pci_scan(list, PCI_MAX_DEVICES);
+  pci_dev_t *list;
+  int n;
   int count = 0;
   int i;
+
+  /* A small stack table stops at the first few functions; the shared table
+   * is the same one i2c_hid_init() walks, so the count here matches the
+   * driver instead of reporting "0 controllers" on a laptop whose I2C
+   * functions sit past the truncation point. */
+  list = pci_scan_shared(&n);
+  if (list == NULL) {
+    n = 0;
+  }
 
   for (i = 0; i < n; i++) {
     if (list[i].class_code != 0x0Cu || list[i].subclass != 0x80u) {

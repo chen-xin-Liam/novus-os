@@ -2099,34 +2099,39 @@ void nwm_tick(void) {
       kputs("[NWM] full repaint requested by an outside writer\n");
     }
   }
-  if (g_sh_req) {
-    g_sh_req = 0;
-    shutdown_begin();
-    return;
-  }
-  if (g_sh_phase == NWM_SH_PHASE_POWER) {
-    /* Nothing may repaint over the last veil frame. Give it a full display
-     * interval before S5 instead of killing the panel mid-scanout. */
-    if (g_sh_power_hold != 0u) {
-      g_sh_power_hold--;
+  /* Service input before any shutdown branch: the tick is the only place
+   * that drains the PS/2 controller and polls USB/I2C. Returning early here
+   * used to leave both pointers frozen while the veil kept animating. */
+  nd_input_poll();
+  if (g_sh_req || g_sh_phase != 0u) {
+    nd_event_t drop;
+
+    while (nd_input_pop(&drop) != 0) {
+      /* The shutdown veil owns the screen; discard rather than let the
+       * queue fill while the user waits for power-off. */
+    }
+    if (g_sh_req) {
+      g_sh_req = 0;
+      shutdown_begin();
       return;
     }
-    g_sh_phase = 0;
-    /* Write S5 now, from the tick. The deferred form (flush, park, then S5
-     * from task context) lives on the branch that owns kernel/power.c; until
-     * it is committed here, the compositor must not call a function this
-     * tree does not have. */
-    power_off_now();
-    return;
-  }
-  if (g_sh_phase != 0u) {
+    if (g_sh_phase == NWM_SH_PHASE_POWER) {
+      /* Nothing may repaint over the last veil frame. Give it a full display
+       * interval before S5 instead of killing the panel mid-scanout. */
+      if (g_sh_power_hold != 0u) {
+        g_sh_power_hold--;
+        return;
+      }
+      g_sh_phase = 0;
+      power_off_now();
+      return;
+    }
     shutdown_advance();
     if (g_sh_phase == NWM_SH_PHASE_POWER) {
       g_sh_power_hold = NWM_SH_POWER_HOLD_TICKS - 1u;
     }
     return;
   }
-  nd_input_poll();
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
