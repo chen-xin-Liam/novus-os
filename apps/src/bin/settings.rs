@@ -15,8 +15,6 @@
 
 use novus_apps::{ipc, lang, sinfo, sys, ui, wm};
 
-const CW: i16 = 720;
-const CH: i16 = 584;
 const LANGUAGE_Y: i16 = 108;
 const THEME_Y: i16 = 182;
 const ACCENT_Y: i16 = 264;
@@ -24,9 +22,6 @@ const WALLPAPER_Y: i16 = 396;
 /* Twelve previews, four per row: three rows at 52 px pitch fit the card. */
 const WALLPAPER_ROW: i16 = 52;
 
-const NAV_W: i16 = 168;
-const CONTENT_X: i16 = 188;
-const CONTENT_W: i16 = 512;
 
 const DANGER: u32 = 0x00C42B1C;
 
@@ -149,20 +144,20 @@ fn button(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str, accent
 }
 
 fn nav(w: &mut wm::Win, s: &State) {
-    w.fill(0, 0, NAV_W, CH, ui::card_bg());
-    w.shape(wm::OP_VLINE, NAV_W, 0, CH, 1, ui::line());
-    w.text_big(20, 18, ui::text(), "设置");
+    w.fill(0, 0, ui::nav_w(), ui::ch(), ui::card_bg());
+    w.shape(wm::OP_VLINE, ui::nav_w(), 0, ui::ch(), 1, ui::line());
+    w.text_big(20, ui::px(18), ui::text(), "设置");
 
     for (i, p) in PAGES.iter().enumerate() {
-        let y = 62 + i as i16 * 42;
+        let y = ui::px(62) + i as i16 * ui::px(42);
         let sel = *p == s.page;
-        let hot = s.hover.0 < NAV_W && s.hover.1 >= y && s.hover.1 < y + 40;
+        let hot = s.hover.0 < ui::nav_w() && s.hover.1 >= y && s.hover.1 < y + ui::px(40);
 
         if sel {
-            w.fill(8, y, NAV_W - 16, 40, ui::row_sel());
-            w.fill(8, y + 9, 3, 22, s.accent);
+            w.fill(8, y, ui::nav_w() - 16, ui::px(40), ui::row_sel());
+            w.fill(8, y + ui::px(9), 3, ui::px(22), s.accent);
         } else if hot {
-            w.fill(8, y, NAV_W - 16, 40, ui::row_bg());
+            w.fill(8, y, ui::nav_w() - 16, ui::px(40), ui::row_bg());
         }
         w.fill(28, y + 16, 8, 8, if sel { s.accent } else { ui::dim() });
         w.text(46, y + 12, if sel { ui::text() } else { ui::dim() }, PAGE_NAMES[i]);
@@ -191,9 +186,9 @@ fn primary_output(s: &State) -> Option<sinfo::DisplayOut> {
 }
 
 fn page_system(w: &mut wm::Win, s: &State) {
-    card(w, CONTENT_X, 80, CONTENT_W, 150, "设备");
-    kv(w, CONTENT_X + 14, 116, "名称", "Novus 虚拟机");
-    kv(w, CONTENT_X + 14, 142, "架构", "x86_64 · 64 位");
+    card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(150), "设备");
+    kv(w, ui::content_x() + 14, ui::px(116), "名称", "Novus 虚拟机");
+    kv(w, ui::content_x() + 14, ui::px(142), "架构", "x86_64 · 64 位");
     /* B-50: the current mode, not a fixed string - the kernel's display
      * reply already carries it, and a hard-coded panel size contradicts
      * the "outputs" card on the same page. */
@@ -207,36 +202,36 @@ fn page_system(w: &mut wm::Win, s: &State) {
             show.num(o.width).s(" × ").num(o.height).s(" · 32 位色");
         }
     }
-    kv(w, CONTENT_X + 14, 168, "显示", show.str());
-    kv(w, CONTENT_X + 14, 194, "输入", "PS/2 键盘与鼠标");
+    kv(w, ui::content_x() + 14, ui::px(168), "显示", show.str());
+    kv(w, ui::content_x() + 14, ui::px(194), "输入", "PS/2 键盘与鼠标");
 
     /* Install entry: only on a live medium, where the boot stage staged
      * SYSTEM.IMG and ESP.IMG. On an installed disk there is nothing to copy,
      * so the entry is hidden instead of offering a button that can only
      * fail. */
     if s.install_ok {
-        button(w, CONTENT_X + CONTENT_W - 148, 196, 132, 26, "打开安装程序",
+        button(w, ui::content_x() + ui::content_w() - 148, ui::px(196), 132, 26, "打开安装程序",
                s.accent, false, false);
     }
 
     /* Display outputs: one row per monitor the firmware offered. The
      * preferred timing comes from the display's EDID; the link type says
      * whether it hangs off DP/eDP/HDMI or VGA. */
-    card(w, CONTENT_X, 242, CONTENT_W, 136, "显示输出");
+    card(w, ui::content_x(), ui::px(242), ui::content_w(), ui::px(136), "显示输出");
     /* The controller behind the outputs, on the title line: kernel/gpu.c
      * put its name in the display reply. */
     let gpu = s.displays.gpu_name();
     if !gpu.is_empty() {
-        w.text(CONTENT_X + 84, 254, ui::dim(), gpu);
+        w.text(ui::content_x() + 84, ui::px(254), ui::dim(), gpu);
     }
     if s.displays.count == 0 {
-        w.text(CONTENT_X + 14, 286, ui::dim(), "没有可用的图形输出");
+        w.text(ui::content_x() + 14, ui::px(286), ui::dim(), "没有可用的图形输出");
     } else {
         let mut i = 0u32;
 
         while i < s.displays.count && i < 4 {
             let o = s.displays.out[i as usize];
-            let y = 286 + i as i16 * 24;
+            let y = 286 + i as i16 * ui::px(24);
             let mut b = ui::Buf::new();
 
             b.num(i + 1).s(" · ").num(o.width).s(" × ").num(o.height);
@@ -247,40 +242,40 @@ fn page_system(w: &mut wm::Win, s: &State) {
                 b.s("（首选 ").num(o.pref_width).s(" × ")
                  .num(o.pref_height).s("）");
             }
-            w.text(CONTENT_X + 14, y, ui::dim(), b.str());
+            w.text(ui::content_x() + 14, y, ui::dim(), b.str());
             i += 1;
         }
     }
 
-    card(w, CONTENT_X, 390, CONTENT_W, 152, "资源");
+    card(w, ui::content_x(), ui::px(390), ui::content_w(), ui::px(152), "资源");
 
     let secs = (s.st.uptime / 100) as u32;
     let mut line = ui::Buf::new();
 
     line.num(secs / 60).s(" 分 ").num(secs % 60).s(" 秒");
-    kv(w, CONTENT_X + 14, 424, "运行时间", line.str());
+    kv(w, ui::content_x() + 14, ui::px(424), "运行时间", line.str());
 
     /* Memory: used = total - free, as a bar plus exact numbers. */
     let total_mb = (s.st.total_kb / 1024) as u32;
     let free_mb = (s.st.free_kb / 1024) as u32;
     let used_mb = total_mb.saturating_sub(free_mb);
     let pct = if total_mb == 0 { 0 } else { (used_mb * 100 / total_mb) as i16 };
-    w.text(CONTENT_X + 14, 450, ui::dim(), "内存");
-    meter(w, CONTENT_X + 110, 450, 240, pct, s.accent);
+    w.text(ui::content_x() + 14, ui::px(450), ui::dim(), "内存");
+    meter(w, ui::content_x() + 110, ui::px(450), 240, pct, s.accent);
     let mut mem = ui::Buf::new();
 
     mem.num(used_mb).s(" / ").num(total_mb).s(" MB");
-    w.text(CONTENT_X + 360, 450, ui::text(), mem.str());
+    w.text(ui::content_x() + 360, ui::px(450), ui::text(), mem.str());
 
     let mut counts = ui::Buf::new();
     counts.num(s.st.tasks).s(" 个任务 · ").num(s.st.windows).s(" 个窗口");
-    kv(w, CONTENT_X + 14, 474, "当前", counts.str());
+    kv(w, ui::content_x() + 14, ui::px(474), "当前", counts.str());
 
     let mut ipc_line = ui::Buf::new();
     ipc_line.num(s.st.ipc_sent).s(" 发出 / ").num(s.st.ipc_drop).s(" 丢弃");
-    kv(w, CONTENT_X + 14, 498, "IPC", ipc_line.str());
+    kv(w, ui::content_x() + 14, ui::px(498), "IPC", ipc_line.str());
 
-    kv(w, CONTENT_X + 14, 522, "强调色", PRESET_NAMES[preset_index(s.accent)]);
+    kv(w, ui::content_x() + 14, ui::px(522), "强调色", PRESET_NAMES[preset_index(s.accent)]);
 }
 
 fn preset_index(accent: u32) -> usize {
@@ -297,11 +292,11 @@ fn preset_index(accent: u32) -> usize {
 
 fn page_look(w: &mut wm::Win, s: &State) {
     /* Language first: it changes every label on this page too. */
-    card(w, CONTENT_X, 76, CONTENT_W, 64, "语言");
+    card(w, ui::content_x(), ui::px(76), ui::content_w(), ui::px(64), "语言");
     let langs = ["中文", "English"];
     for i in 0..2usize {
-        let x = CONTENT_X + 14 + i as i16 * 150;
-        let y = LANGUAGE_Y;
+        let x = ui::content_x() + 14 + i as i16 * ui::px(150);
+        let y = ui::px(LANGUAGE_Y);
         let sel = (crate::lang::get() == 1) == (i == 1);
         let label = langs[i];
         let tw = ui::width(label);
@@ -318,12 +313,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
 
     /* Theme mode: the state comes from the kernel token layer, so this
      * row and the shell's quick settings always agree. */
-    card(w, CONTENT_X, 150, CONTENT_W, 70, "主题");
+    card(w, ui::content_x(), ui::px(150), ui::content_w(), ui::px(70), "主题");
 
     let modes = ["浅色", "深色", "跟随时间"];
     for i in 0..3usize {
-        let x = CONTENT_X + 14 + i as i16 * 154;
-        let y = THEME_Y;
+        let x = ui::content_x() + 14 + i as i16 * ui::px(154);
+        let y = ui::px(THEME_Y);
         let sel = s.mode == i as u32;
         let label = modes[i];
         let tw = ui::width(label);
@@ -338,10 +333,10 @@ fn page_look(w: &mut wm::Win, s: &State) {
         }
     }
 
-    card(w, CONTENT_X, 230, CONTENT_W, 126, "颜色");
+    card(w, ui::content_x(), ui::px(230), ui::content_w(), ui::px(126), "颜色");
     for (i, c) in PRESETS.iter().enumerate() {
-        let x = CONTENT_X + 14 + (i % 4) as i16 * 62;
-        let y = ACCENT_Y + (i / 4) as i16 * 38;
+        let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
+        let y = ACCENT_Y + (i / 4) as i16 * ui::px(38);
 
         w.round_fill(x, y, 44, 26, 5, *c);
         if *c == s.accent {
@@ -349,13 +344,13 @@ fn page_look(w: &mut wm::Win, s: &State) {
         }
     }
     let idx = preset_index(s.accent);
-    w.text(CONTENT_X + 14 + 4 * 62 + 6, 264, ui::text(), PRESET_NAMES[idx]);
-    w.text(CONTENT_X + 14, 338, ui::dim(), "强调色用于按钮、选中条与焦点环");
+    w.text(ui::content_x() + 14 + 4 * ui::px(62) + 6, ui::px(264), ui::text(), PRESET_NAMES[idx]);
+    w.text(ui::content_x() + 14, ui::px(338), ui::dim(), "强调色用于按钮、选中条与焦点环");
 
-    card(w, CONTENT_X, 368, CONTENT_W, 198, "桌面背景");
+    card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(198), "桌面背景");
     for (i, p) in PAPERS.iter().enumerate() {
-        let x = CONTENT_X + 14 + (i % 4) as i16 * 124;
-        let y = WALLPAPER_Y + (i / 4) as i16 * WALLPAPER_ROW;
+        let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
+        let y = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
         w.fill(x, y, 112, 34, p.0);
         w.fill(x, y + 17, 112, 17, p.1);
@@ -376,22 +371,22 @@ fn running_for<'a>(s: &'a State, i: usize) -> Option<&'a sinfo::TaskRec> {
 }
 
 fn page_apps(w: &mut wm::Win, s: &State) {
-    card(w, CONTENT_X, 80, CONTENT_W, 190, "正在运行");
+    card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(190), "正在运行");
 
     let mut shown = 0usize;
     for i in 0..APPS.len() {
         let Some(t) = running_for(s, i) else {
             continue;
         };
-        let y = 112 + shown as i16 * 36;
+        let y = 112 + shown as i16 * ui::px(36);
         let confirming = s.confirm_pid != 0 && s.confirm_pid == t.pid;
         let mut b = [0u8; 12];
         let pid = ui::fmt_u32(t.pid as u32, &mut b);
 
-        w.text(CONTENT_X + 14, y + 6, ui::text(), APP_NAMES[i]);
-        w.text(CONTENT_X + 140, y + 6, ui::dim(), pid);
-        w.text(CONTENT_X + 220, y + 6, ui::dim(), state_name(t.state));
-        button(w, CONTENT_X + CONTENT_W - 84, y, 70, 24,
+        w.text(ui::content_x() + 14, y + 6, ui::text(), APP_NAMES[i]);
+        w.text(ui::content_x() + 140, y + 6, ui::dim(), pid);
+        w.text(ui::content_x() + 220, y + 6, ui::dim(), state_name(t.state));
+        button(w, ui::content_x() + ui::content_w() - 84, y, 70, 24,
                if confirming { "确认结束" } else { "结束" }, s.accent, false,
                confirming);
         shown += 1;
@@ -400,10 +395,10 @@ fn page_apps(w: &mut wm::Win, s: &State) {
         }
     }
     if shown == 0 {
-        w.text(CONTENT_X + 14, 116, ui::dim(), "没有正在运行的内置应用");
+        w.text(ui::content_x() + 14, ui::px(116), ui::dim(), "没有正在运行的内置应用");
     }
 
-    card(w, CONTENT_X, 286, CONTENT_W, 96, "可启动");
+    card(w, ui::content_x(), ui::px(286), ui::content_w(), ui::px(96), "可启动");
     /* Four launch buttons share the 512 px card: 118 px wide, 8 px gap. */
     for i in 0..APPS.len() {
         let running = s
@@ -411,7 +406,7 @@ fn page_apps(w: &mut wm::Win, s: &State) {
             .iter()
             .take(s.n_tasks)
             .any(|t| t.name() == APPS[i] && t.state != 3);
-        let x = CONTENT_X + 14 + i as i16 * 126;
+        let x = ui::content_x() + 14 + i as i16 * ui::px(126);
 
         button(w, x, 318, 118, 28, APP_NAMES[i], s.accent, running, false);
     }
@@ -431,81 +426,81 @@ fn svc_name(st: i64) -> &'static str {
 }
 
 fn page_update(w: &mut wm::Win, s: &State) {
-    card(w, CONTENT_X, 80, CONTENT_W, 150, "更新服务");
-    kv(w, CONTENT_X + 14, 116, "状态", svc_name(s.svc));
+    card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(150), "更新服务");
+    kv(w, ui::content_x() + 14, ui::px(116), "状态", svc_name(s.svc));
     let mut q = ui::Buf::new();
     q.num(s.n_updates as u32).s(" 个可用更新");
-    kv(w, CONTENT_X + 14, 142, "队列", q.str());
-    kv(w, CONTENT_X + 14, 168, "校验", "SHA-256 + Ed25519");
-    button(w, CONTENT_X + CONTENT_W - 132, 196, 116, 26, "检查更新",
+    kv(w, ui::content_x() + 14, ui::px(142), "队列", q.str());
+    kv(w, ui::content_x() + 14, ui::px(168), "校验", "SHA-256 + Ed25519");
+    button(w, ui::content_x() + ui::content_w() - 132, ui::px(196), 116, 26, "检查更新",
            s.accent, false, false);
 
-    card(w, CONTENT_X, 242, CONTENT_W, 300, "可用更新");
+    card(w, ui::content_x(), ui::px(242), ui::content_w(), ui::px(300), "可用更新");
     if s.n_updates == 0 {
-        w.text(CONTENT_X + 14, 286, ui::dim(), "暂无更新，点击“检查更新”");
+        w.text(ui::content_x() + 14, ui::px(286), ui::dim(), "暂无更新，点击“检查更新”");
     } else {
         let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
         let mut i = 0;
         while i < shown {
             let u = &s.updates[i];
-            let y = 286 + i as i16 * 40;
+            let y = 286 + i as i16 * ui::px(40);
             let name = u.name;
             let mut nl = 0usize;
             while nl < 48 && name[nl] != 0 {
                 nl += 1;
             }
             let nm = core::str::from_utf8(&name[..nl]).unwrap_or("更新包");
-            w.text(CONTENT_X + 14, y, ui::text(), nm);
+            w.text(ui::content_x() + 14, y, ui::text(), nm);
             let mut b = ui::Buf::new();
             b.s("类型 ").num(u.ty as u32).s(" · 级别 ").num(u.level as u32)
              .s(" · 状态 ").num(u.state as u32);
-            w.text(CONTENT_X + 14, y + 18, ui::dim(), b.str());
+            w.text(ui::content_x() + 14, y + 18, ui::dim(), b.str());
             i += 1;
         }
-        button(w, CONTENT_X + CONTENT_W - 132, 286 + shown as i16 * 40 + 8,
+        button(w, ui::content_x() + ui::content_w() - 132, 286 + shown as i16 * ui::px(40) + 8,
                116, 26, "回滚最近", s.accent, false, true);
     }
 }
 
 fn page_about(w: &mut wm::Win, s: &State) {
-    card(w, CONTENT_X, 80, CONTENT_W, 170, "版本");
-    kv(w, CONTENT_X + 14, 116, "版本", "Novus OS 0.9（M9）");
-    kv(w, CONTENT_X + 14, 142, "内核", "C · UEFI · x86_64");
-    kv(w, CONTENT_X + 14, 168, "用户态", "Rust（no_std，扁平镜像）");
-    kv(w, CONTENT_X + 14, 194, "桌面", "Novus-WM · 双缓冲合成");
-    kv(w, CONTENT_X + 14, 220, "持久化", "不落盘，重启恢复默认");
+    card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(170), "版本");
+    kv(w, ui::content_x() + 14, ui::px(116), "版本", "Novus OS 0.9（M9）");
+    kv(w, ui::content_x() + 14, ui::px(142), "内核", "C · UEFI · x86_64");
+    kv(w, ui::content_x() + 14, ui::px(168), "用户态", "Rust（no_std，扁平镜像）");
+    kv(w, ui::content_x() + 14, ui::px(194), "桌面", "Novus-WM · 双缓冲合成");
+    kv(w, ui::content_x() + 14, ui::px(220), "持久化", "不落盘，重启恢复默认");
 
-    card(w, CONTENT_X, 266, CONTENT_W, 150, "里程碑");
-    w.text(CONTENT_X + 14, 302, ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
-    w.text(CONTENT_X + 14, 326, ui::text(), "M4–M5  进程与地址空间 / 2D 渲染与控件");
-    w.text(CONTENT_X + 14, 350, ui::text(), "M6      IPC 与窗口管理器");
-    w.text(CONTENT_X + 14, 374, ui::text(), "M8–M9   Rust 应用 / 中文与 Win11 桌面");
+    card(w, ui::content_x(), ui::px(266), ui::content_w(), ui::px(150), "里程碑");
+    w.text(ui::content_x() + 14, ui::px(302), ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
+    w.text(ui::content_x() + 14, ui::px(326), ui::text(), "M4–M5  进程与地址空间 / 2D 渲染与控件");
+    w.text(ui::content_x() + 14, ui::px(350), ui::text(), "M6      IPC 与窗口管理器");
+    w.text(ui::content_x() + 14, ui::px(374), ui::text(), "M8–M9   Rust 应用 / 中文与 Win11 桌面");
 
     let mut b = [0u8; 12];
     let t = ui::fmt_u32(s.st.tasks, &mut b);
     let mut line = ui::Buf::new();
 
     line.s("当前 ").s(t).s(" 个任务 · 强调色 ").s(PRESET_NAMES[preset_index(s.accent)]);
-    w.text(CONTENT_X + 14, 400, ui::dim(), line.str());
+    w.text(ui::content_x() + 14, ui::px(400), ui::dim(), line.str());
 }
 
 fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
     w.clear();
-    w.fill(0, 0, CW, CH, ui::bg());
+    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
     nav(w, s);
 
     /* The page title now sits on the same line as the nav heading and the
      * subtitle gets 10 px of air above the first card: at 24/60 the 32 px
      * title and the 16 px subtitle left only 4 px before the card edge,
      * which read as the text touching the card. */
-    w.text_big(CONTENT_X, 18, ui::text(), PAGE_NAMES[match s.page {
+    ui::head(w, ui::content_x(), ui::title_y(), PAGE_NAMES[match s.page {
         Page::System => 0,
         Page::Look => 1,
         Page::Apps => 2,
         Page::Update => 3,
         Page::About => 4,
     }]);
-    w.text(CONTENT_X, 54, ui::dim(), PAGE_SUB[match s.page {
+    w.text(ui::content_x(), ui::px(54), ui::dim(), PAGE_SUB[match s.page {
         Page::System => 0,
         Page::Look => 1,
         Page::Apps => 2,
@@ -522,14 +517,14 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
     }
 
     /* Footer: what just happened, plus the version. */
-    w.shape(wm::OP_HLINE, 0, CH - 34, CW, 1, ui::line());
+    w.shape(wm::OP_HLINE, 0, ui::ch() - 34, ui::cw(), 1, ui::line());
     if s.note.is_empty() {
-        w.text(12, CH - 24, ui::dim(), "Novus OS 设置");
+        w.text(12, ui::ch() - 24, ui::dim(), "Novus OS 设置");
     } else {
-        w.text(12, CH - 24, ui::text(), s.note);
+        w.text(12, ui::ch() - 24, ui::text(), s.note);
     }
     let v = "0.9";
-    w.text(CW - 14 - ui::width(v), CH - 24, ui::dim(), v);
+    w.text(ui::cw() - 14 - ui::width(v), ui::ch() - 24, ui::dim(), v);
     menu.draw(w);
     /* One paint for the whole frame: every item is on the list by now. */
     w.invalidate();
@@ -571,7 +566,7 @@ fn load_tasks(port: u64, out: &mut [sinfo::TaskRec; MAX_ROWS]) -> usize {
 /* ---- entry ------------------------------------------------------------ */
 
 fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
-    if x < NAV_W as i32 {
+    if x < ui::nav_w() as i32 {
         menu.set(&[
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 12, 0),
@@ -599,7 +594,7 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
         ]);
     }
-    menu.open(x, y, CW, CH);
+    menu.open(x, y, ui::cw(), ui::ch());
 }
 
 fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
@@ -609,7 +604,7 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
             s.n_tasks = load_tasks(sys_port, &mut s.tasks);
             s.note = "状态已刷新";
         }
-        2 => handle_click(w, s, (CONTENT_X + CONTENT_W - 138) as i32, 206, sys_port),
+        2 => handle_click(w, s, (ui::content_x() + ui::content_w() - 138) as i32, 206, sys_port),
         11 => handle_click(w, s, 12, 72, sys_port),
         12 => handle_click(w, s, 12, 114, sys_port),
         13 => handle_click(w, s, 12, 156, sys_port),
@@ -628,13 +623,18 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 300, 190, CW as i32 + 2,
-                                    CH as i32 + wm::FRAME_H, "设置")
+    ui::init(sys_port);
+
+    /* The window follows the screen: it takes a share of the display and
+     * the layout is computed from the client area it ends up with, so the
+     * same code reads well on a 1024x768 panel and on a 4K one. */
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 720, 584);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "设置")
     else {
         sys::exit(3);
     };
-
-    ui::init(sys_port);
 
     let mut s = State {
         page: Page::System,
@@ -681,6 +681,8 @@ pub extern "C" fn _start() -> ! {
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
         n_updates: 0,
     };
+
+    ui::set_layout(cw, ch, 720, 584);
 
     let mut menu = ui::Menu::new();
     if let Some(t) = sinfo::theme(sys_port) {
@@ -751,7 +753,7 @@ pub extern "C" fn _start() -> ! {
                      * highlight; everything else is static between clicks. */
                     let old = s.hover;
                     s.hover = (m.x as i16, m.y as i16);
-                    let nav_area = |p: (i16, i16)| p.0 < NAV_W && p.1 >= 62 && p.1 < 62 + 42 * PAGES.len() as i16;
+                    let nav_area = |p: (i16, i16)| p.0 < ui::nav_w() && p.1 >= 62 && p.1 < 62 + 42 * PAGES.len() as i16;
                     if nav_area(old) || nav_area(s.hover) {
                         draw(&mut win, &s, &menu);
                     }
@@ -809,9 +811,9 @@ pub extern "C" fn _start() -> ! {
 
 fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
     /* Navigation rail. */
-    if x < NAV_W as i32 {
+    if x < ui::nav_w() as i32 {
         for (i, p) in PAGES.iter().enumerate() {
-            let top = 62 + i as i16 * 42;
+            let top = 62 + i as i16 * ui::px(42);
 
             if y >= top as i32 && y < (top + 40) as i32 {
                 s.page = *p;
@@ -832,7 +834,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
 
     match s.page {
         Page::System => {
-            let bx = CONTENT_X + CONTENT_W - 148;
+            let bx = ui::content_x() + ui::content_w() - 148;
             let by = 196;
 
             if x >= bx as i32 && x < (bx + 132) as i32
@@ -844,15 +846,15 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         _ => {}
                     }
                 }
-            } else if x >= (CONTENT_X + 300) as i32 && y >= 300 && y < 320 {
+            } else if x >= (ui::content_x() + 300) as i32 && y >= 300 && y < 320 {
                 s.note = "内存数据来自内核分页器";
             }
         }
         Page::Look => {
             /* Language buttons. */
             for i in 0..2usize {
-                let px = CONTENT_X + 14 + i as i16 * 150;
-                let py = LANGUAGE_Y;
+                let px = ui::content_x() + 14 + i as i16 * ui::px(150);
+                let py = ui::px(LANGUAGE_Y);
 
                 if x >= px as i32 && x < (px + 136) as i32
                     && y >= py as i32 && y < (py + 28) as i32
@@ -866,8 +868,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             /* Theme mode buttons. */
             for i in 0..3usize {
-                let px = CONTENT_X + 14 + i as i16 * 154;
-                let py = THEME_Y;
+                let px = ui::content_x() + 14 + i as i16 * ui::px(154);
+                let py = ui::px(THEME_Y);
 
                 if x >= px as i32 && x < (px + 140) as i32
                     && y >= py as i32 && y < (py + 30) as i32
@@ -888,8 +890,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             /* Accent swatches. */
             for (i, c) in PRESETS.iter().enumerate() {
-                let px = CONTENT_X + 14 + (i % 4) as i16 * 62;
-                let py = ACCENT_Y + (i / 4) as i16 * 38;
+                let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
+                let py = ACCENT_Y + (i / 4) as i16 * ui::px(38);
 
                 if x >= (px - 2) as i32 && x < (px + 46) as i32
                     && y >= (py - 2) as i32 && y < (py + 28) as i32
@@ -904,8 +906,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             /* Wallpaper previews. */
             for i in 0..PAPERS.len() {
-                let px = CONTENT_X + 14 + (i % 4) as i16 * 124;
-                let py = WALLPAPER_Y + (i / 4) as i16 * WALLPAPER_ROW;
+                let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
+                let py = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
                 if x >= px as i32 && x < (px + 112) as i32
                     && y >= py as i32 && y < (py + 34) as i32
@@ -925,8 +927,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let Some(t) = running_for(s, i) else {
                     continue;
                 };
-                let by = 112 + shown as i16 * 36;
-                let bx = CONTENT_X + CONTENT_W - 84;
+                let by = 112 + shown as i16 * ui::px(36);
+                let bx = ui::content_x() + ui::content_w() - 84;
 
                 shown += 1;
                 if x >= bx as i32 && x < (bx + 70) as i32
@@ -968,7 +970,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             /* "启动" buttons (layout must match page_apps: 118 px wide, 8 px gap). */
             for i in 0..APPS.len() {
-                let bx = CONTENT_X + 14 + i as i16 * 126;
+                let bx = ui::content_x() + 14 + i as i16 * ui::px(126);
                 let running = running_for(s, i).is_some();
 
                 if x >= bx as i32 && x < (bx + 118) as i32
@@ -984,7 +986,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
         }
         Page::Update => {
-            let bx = CONTENT_X + CONTENT_W - 132;
+            let bx = ui::content_x() + ui::content_w() - 132;
 
             if x >= bx as i32 && x < (bx + 116) as i32
                 && y >= 196 && y < 222
@@ -996,7 +998,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             if s.n_updates > 0 {
                 let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
-                let by = 286 + shown as i16 * 40 + 8;
+                let by = 286 + shown as i16 * ui::px(40) + 8;
 
                 if x >= bx as i32 && x < (bx + 116) as i32
                     && y >= by as i32 && y < (by + 26) as i32

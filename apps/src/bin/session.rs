@@ -5,8 +5,6 @@
 
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
-const CW: i16 = 420;
-const CH: i16 = 252;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
 
@@ -18,27 +16,27 @@ fn draw(w: &mut wm::Win, username: &[u8; 32], user_len: usize,
         password_len: usize, focus: u8, setup: bool, logged: bool, note: &str,
         menu: &ui::Menu) {
     w.clear();
-    ui::shell(w, CW, CH, "本地账户", ui::accent());
-    w.text(18, 38, ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
-    w.text(22, 72, ui::text(), "用户名");
-    w.fill(112, 64, 278, 28, ui::bg());
+    ui::shell(w, ui::cw(), ui::ch(), "本地账户", ui::accent());
+    w.text(18, ui::px(38), ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
+    w.text(22, ui::px(72), ui::text(), "用户名");
+    w.fill(112, ui::px(64), 278, 28, ui::bg());
     w.frame(112, 64, 278, 28, if focus == 0 { ui::accent() } else { ui::line() });
-    w.text(120, 72, ui::text(), as_str(username, user_len));
-    w.text(22, 112, ui::text(), "密码");
-    w.fill(112, 104, 278, 28, ui::bg());
+    w.text(120, ui::px(72), ui::text(), as_str(username, user_len));
+    w.text(22, ui::px(112), ui::text(), "密码");
+    w.fill(112, ui::px(104), 278, 28, ui::bg());
     w.frame(112, 104, 278, 28, if focus == 1 { ui::accent() } else { ui::line() });
     let mut masked = [b' '; 64];
     for ch in masked.iter_mut().take(password_len) { *ch = b'*'; }
-    w.text(120, 112, ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
+    w.text(120, ui::px(112), ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
     if !logged {
         ui::button(w, 112, 150, 112, 28, if setup { "创建账户" } else { "登录" }, ui::accent());
     } else {
-        w.text(114, 158, ui::good(), "会话已登录");
+        w.text(114, ui::px(158), ui::good(), "会话已登录");
         ui::button(w, 240, 150, 76, 28, "注销", ui::accent());
     }
     ui::button(w, 112, 192, 96, 26, "关机", ui::warn());
     ui::button(w, 218, 192, 96, 26, "重启", ui::accent());
-    w.text(18, 232, ui::dim(), note);
+    w.text(18, ui::px(232), ui::dim(), note);
     menu.draw(w);
     w.invalidate();
 }
@@ -110,15 +108,19 @@ fn session_menu(menu: &mut ui::Menu, x: i32, y: i32, logged: bool) {
             ui::MenuItem::new("重启", 5, 0),
         ]);
     }
-    menu.open(x, y, CW, CH);
+    menu.open(x, y, ui::cw(), ui::ch());
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] session manager up\n");
     let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
-    let Some(mut win) = wm::Win::create(wm_port, 302, 210, CW as i32 + 2,
-                                    CH as i32 + wm::FRAME_H, "用户会话") else { sys::exit(2) };
+    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 420, 252);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "用户会话") else { sys::exit(2) };
+    ui::set_layout(cw, ch, 420, 252);
     let mut username = [0u8; 32];
     let mut password = [0u8; 64];
     let mut user_len = 0usize;
@@ -126,7 +128,6 @@ pub extern "C" fn _start() -> ! {
     let mut focus = 0u8;
     let mut setup = sys::session(0, &username, 0, &password, 0) == 0;
     let mut logged = false;
-    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
     if sys_port != 0 {
         ui::init(sys_port);
     }

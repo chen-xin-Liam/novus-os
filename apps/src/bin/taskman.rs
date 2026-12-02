@@ -5,8 +5,6 @@
 
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
-const CW: i16 = 640;
-const CH: i16 = 430;
 const MAX_ROWS: usize = 64;
 const VISIBLE_ROWS: usize = 11;
 const GRAPH_SAMPLES: usize = 60;
@@ -102,39 +100,39 @@ fn draw_processes(
     accent: u32,
     message: &str,
 ) {
-    w.text(12, 89, ui::dim(), "名称");
-    w.text(216, 89, ui::dim(), "状态      PID       CPU ticks    时间片");
+    w.text(12, ui::px(89), ui::dim(), "名称");
+    w.text(216, ui::px(89), ui::dim(), "状态      PID       CPU ticks    时间片");
     let start = page * VISIBLE_ROWS;
     let end = (start + VISIBLE_ROWS).min(n);
     for i in start..end {
         let r = &rows[i];
-        let y = 108 + (i - start) as i16 * ui::ROW_H;
+        let y = 108 + (i - start) as i16 * ui::px(ui::ROW_H);
         let mut b = [0u8; 12];
         let mut details = ui::Buf::new();
-        w.fill(6, y, CW - 12, ui::ROW_H - 1, if i == selected { ui::row_sel() } else { ui::row_bg() });
+        w.fill(6, y, ui::cw() - 12, ui::px(ui::ROW_H) - 1, if i == selected { ui::row_sel() } else { ui::row_bg() });
         w.text(14, y + 5, state_color(r.state), r.name());
         details.s(state_name(r.state)).s("  #").s(ui::fmt_u32(r.pid as u32, &mut b))
             .s("  ").s(ui::fmt_u32(r.ticks, &mut b)).s(" ticks  ").s(ui::fmt_u32(r.slice as u32, &mut b));
         w.text(216, y + 5, state_color(r.state), details.str());
     }
     if n == 0 {
-        w.text(14, 116, ui::dim(), "当前没有可显示的任务");
+        w.text(14, ui::px(116), ui::dim(), "当前没有可显示的任务");
     }
     ui::button(w, 10, 370, 92, 26, "结束任务", accent);
     ui::button(w, 110, 370, 74, 26, "刷新", accent);
-    ui::button(w, CW - 166, 370, 66, 26, "上页", accent);
-    ui::button(w, CW - 92, 370, 66, 26, "下页", accent);
-    w.text(10, 405, ui::dim(), message);
+    ui::button(w, ui::cw() - 166, 370, 66, 26, "上页", accent);
+    ui::button(w, ui::cw() - 92, 370, 66, 26, "下页", accent);
+    w.text(10, ui::px(405), ui::dim(), message);
     let mut status = ui::Buf::new();
     status.s("进程: ").num(n as u32).s(" / ").num(total as u32).s("    CPU: ").num(cpu).s("%");
-    w.text(390, 405, ui::dim(), status.str());
+    w.text(390, ui::px(405), ui::dim(), status.str());
 }
 
 fn draw_performance(w: &mut wm::Win, history: &[u8; GRAPH_SAMPLES], count: usize, head: usize, cpu: u32, tasks: usize, total: u16, accent: u32) {
-    w.text(18, 92, ui::text(), "CPU 使用率");
+    w.text(18, ui::px(92), ui::text(), "CPU 使用率");
     let x = 130i16;
     let y = 112i16;
-    let width = CW - 154;
+    let width = ui::cw() - 154;
     let height = 230i16;
     w.fill(x, y, width, height, ui::row_bg());
     for i in 0..=4 {
@@ -154,11 +152,11 @@ fn draw_performance(w: &mut wm::Win, history: &[u8; GRAPH_SAMPLES], count: usize
     }
     let mut line = ui::Buf::new();
     line.s("当前 ").num(cpu).s("%     历史采样");
-    w.text(18, 365, ui::text(), line.str());
-    w.text(18, 396, ui::dim(), "CPU 占用按采样周期内非 idle 任务 tick 计算");
+    w.text(18, ui::px(365), ui::text(), line.str());
+    w.text(18, ui::px(396), ui::dim(), "CPU 占用按采样周期内非 idle 任务 tick 计算");
     let mut status = ui::Buf::new();
     status.s("进程: ").num(tasks as u32).s(" / ").num(total as u32).s("    CPU: ").num(cpu).s("%");
-    w.text(390, 405, ui::dim(), status.str());
+    w.text(390, ui::px(405), ui::dim(), status.str());
 }
 
 fn draw(
@@ -178,12 +176,12 @@ fn draw(
     menu: &ui::Menu,
 ) {
     w.clear();
-    ui::shell(w, CW, CH, "任务管理器", accent);
-    w.text(10, 38, ui::dim(), "文件    选项    查看");
-    w.fill(0, 60, CW, 26, ui::card_bg());
-    w.fill(if tab == 0 { 10 } else { 104 }, 84, 82, 2, accent);
-    w.text(18, 69, if tab == 0 { ui::text() } else { ui::dim() }, "进程");
-    w.text(112, 69, if tab == 1 { ui::text() } else { ui::dim() }, "性能");
+    ui::shell(w, ui::cw(), ui::ch(), "任务管理器", accent);
+    w.text(10, ui::px(38), ui::dim(), "文件    选项    查看");
+    w.fill(0, ui::px(60), ui::cw(), 26, ui::card_bg());
+    w.fill(if tab == 0 { 10 } else { 104 }, ui::px(84), 82, 2, accent);
+    w.text(18, ui::px(69), if tab == 0 { ui::text() } else { ui::dim() }, "进程");
+    w.text(112, ui::px(69), if tab == 1 { ui::text() } else { ui::dim() }, "性能");
     if tab == 0 {
         draw_processes(w, rows, n, page, selected, cpu, total, accent, message);
     } else {
@@ -267,9 +265,9 @@ fn taskman_menu(
     page: usize,
 ) -> usize {
     let self_pid = sys::getpid();
-    let on_row = y >= 108 && y < 108 + VISIBLE_ROWS as i32 * ui::ROW_H as i32;
+    let on_row = y >= 108 && y < 108 + VISIBLE_ROWS as i32 * ui::px(ui::ROW_H) as i32;
     let row_index = if on_row {
-        page * VISIBLE_ROWS + (y as usize - 108) / ui::ROW_H as usize
+        page * VISIBLE_ROWS + (y as usize - 108) / ui::px(ui::ROW_H) as usize
     } else {
         usize::MAX
     };
@@ -299,7 +297,7 @@ fn taskman_menu(
         ]);
     }
     let _ = selected;
-    menu.open(x, y, CW, CH);
+    menu.open(x, y, ui::cw(), ui::ch());
     if row_index < n { row_index } else { usize::MAX }
 }
 
@@ -312,10 +310,14 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 320, 190, CW as i32 + 2, CH as i32 + wm::FRAME_H, "任务管理器")
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 640, 430);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "任务管理器")
     else {
         sys::exit(3);
     };
+    ui::set_layout(cw, ch, 640, 430);
     ui::init(sys_port);
     let mut accent = ui::accent();
     let mut rows = [Row {
@@ -414,8 +416,8 @@ pub extern "C" fn _start() -> ! {
                     redraw = true;
                     if m.y >= 60 && m.y < 86 {
                         tab = if m.x < 100 { 0 } else { 1 };
-                    } else if tab == 0 && m.y >= 108 && m.y < 108 + VISIBLE_ROWS as i32 * ui::ROW_H as i32 {
-                        let row = page * VISIBLE_ROWS + (m.y as usize - 108) / ui::ROW_H as usize;
+                    } else if tab == 0 && m.y >= 108 && m.y < 108 + VISIBLE_ROWS as i32 * ui::px(ui::ROW_H) as i32 {
+                        let row = page * VISIBLE_ROWS + (m.y as usize - 108) / ui::px(ui::ROW_H) as usize;
                         if row < n {
                             selected = row;
                         }
@@ -429,10 +431,10 @@ pub extern "C" fn _start() -> ! {
                     } else if tab == 0 && m.y >= 88 && m.y < 108 {
                         let mode = if m.x < 210 { 0 } else if m.x < 350 { 1 } else { 2 };
                         sort_rows(&mut rows, n, mode);
-                    } else if tab == 0 && m.y >= 370 && m.y < 400 && m.x >= CW as i32 - 166 && m.x < CW as i32 - 100 {
+                    } else if tab == 0 && m.y >= 370 && m.y < 400 && m.x >= ui::cw() as i32 - 166 && m.x < ui::cw() as i32 - 100 {
                         page = page.saturating_sub(1);
                         selected = page * VISIBLE_ROWS;
-                    } else if tab == 0 && m.y >= 370 && m.y < 400 && m.x >= CW as i32 - 100 {
+                    } else if tab == 0 && m.y >= 370 && m.y < 400 && m.x >= ui::cw() as i32 - 100 {
                         if (page + 1) * VISIBLE_ROWS < n {
                             page += 1;
                             selected = page * VISIBLE_ROWS;
