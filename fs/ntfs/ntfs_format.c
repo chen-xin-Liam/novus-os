@@ -18,7 +18,9 @@
 #define FMT_MFT_CLUSTERS 256u
 #define FMT_MIRROR_LCN   257u
 #define FMT_MIRROR_CLUSTERS 4u
-#define FMT_BITMAP_LCN   261u
+#define FMT_MFT_BITMAP_LCN 261u
+#define FMT_BITMAP_LCN   262u
+#define FMT_UPCASE_CLUSTERS 32u
 
 static void fmt_rec_init(UINT8 *rec, UINT32 recno, UINT16 flags) {
   memset(rec, 0, NTFS_RECORD_SIZE);
@@ -133,14 +135,44 @@ static UINT32 fmt_finish(UINT8 *rec, UINT32 off) {
   return off;
 }
 
+/* Enough of the Unicode uppercase table for the names Novus writes. ntfs-3g
+ * validates the $UpCase file, so a pure identity table is rejected even
+ * though it is monotonic. */
+static UINT16 fmt_upcase(UINT16 c) {
+  if (c >= 'a' && c <= 'z') {
+    return (UINT16)(c - 0x20u);
+  }
+  if (c >= 0xE0u && c <= 0xFEu && c != 0xF7u) {
+    return (UINT16)(c - 0x20u);
+  }
+  if (c == 0xFFu) {
+    return 0x178u;
+  }
+  if (c >= 0x3B1u && c <= 0x3C9u) {
+    return c == 0x3C2u ? 0x3A3u : (UINT16)(c - 0x20u);
+  }
+  if (c >= 0x430u && c <= 0x44Fu) {
+    return (UINT16)(c - 0x20u);
+  }
+  if (c >= 0x450u && c <= 0x45Fu) {
+    return (UINT16)(c - 0x50u);
+  }
+  return c;
+}
+
 int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   UINT64 cluster_count;
   UINT64 bitmap_bytes;
   UINT64 bitmap_clusters;
+  UINT64 upcase_lcn;
+  UINT64 attrdef_lcn;
   UINT64 data_lcn;
   UINT8 *mft;
   UINT8 *zero;
   UINT8 *bmp;
+  UINT8 *mftbmp;
+  UINT8 *upcase;
+  UINT8 *attrdef;
   UINT8 *rec;
   UINT8  val[8192];
   UINT32 off;
@@ -161,7 +193,9 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   cluster_count = bytes / NTFS_CLUSTER_SIZE;
   bitmap_bytes = (cluster_count + 7u) / 8u;
   bitmap_clusters = (bitmap_bytes + NTFS_CLUSTER_SIZE - 1u) / NTFS_CLUSTER_SIZE;
-  data_lcn = FMT_BITMAP_LCN + bitmap_clusters;
+  upcase_lcn = FMT_BITMAP_LCN + bitmap_clusters;
+  attrdef_lcn = upcase_lcn + FMT_UPCASE_CLUSTERS;
+  data_lcn = attrdef_lcn + 1u;
   if (cluster_count < data_lcn + 8u) {
     return -1;
   }
@@ -169,14 +203,61 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   mft = (UINT8 *)kmalloc(FMT_MFT_RECORDS * NTFS_RECORD_SIZE);
   zero = (UINT8 *)kmalloc(NTFS_CLUSTER_SIZE);
   bmp = (UINT8 *)kmalloc(bitmap_clusters * NTFS_CLUSTER_SIZE);
-  if (mft == NULL || zero == NULL || bmp == NULL) {
+  mftbmp = (UINT8 *)kmalloc(NTFS_CLUSTER_SIZE);
+  upcase = (UINT8 *)kmalloc(FMT_UPCASE_CLUSTERS * NTFS_CLUSTER_SIZE);
+  attrdef = (UINT8 *)kmalloc(NTFS_CLUSTER_SIZE);
+  if (mft == NULL || zero == NULL || bmp == NULL || mftbmp == NULL ||
+      upcase == NULL || attrdef == NULL) {
     kfree(mft);
     kfree(zero);
     kfree(bmp);
+    kfree(mftbmp);
+    kfree(upcase);
+    kfree(attrdef);
     return -1;
   }
   memset(mft, 0, FMT_MFT_RECORDS * NTFS_RECORD_SIZE);
   memset(zero, 0, NTFS_CLUSTER_SIZE);
+
+  /* MFT allocation bitmap: records 0..11 are the system files. */
+  memset(mftbmp, 0, NTFS_CLUSTER_SIZE);
+  for (i = 0u; i < 12u; i++) {
+    mftbmp[i / 8u] = (UINT8)(mftbmp[i / 8u] | (1u << (i % 8u)));
+  }
+  /* $UpCase: codepoint -> uppercase mapping. */
+  for (i = 0u; i < 65536u; i++) {
+    ntf_st16(upcase + i * 2u, fmt_upcase((UINT16)i));
+  }
+  /* $AttrDef: the definitions of the attributes this volume actually uses. */
+  memset(attrdef, 0, NTFS_CLUSTER_SIZE);
+  {
+    static const struct {
+      const char *name;
+      UINT32 type;
+      UINT32 collation;
+    } defs[] = {
+        { "$STANDARD_INFORMATION", NTFS_AT_STANDARD_INFO, 0u },
+        { "$FILE_NAME", NTFS_AT_FILE_NAME, 1u },
+        { "$DATA", NTFS_AT_DATA, 0u },
+        { "$INDEX_ROOT", NTFS_AT_INDEX_ROOT, 1u },
+        { "$INDEX_ALLOCATION", NTFS_AT_INDEX_ALLOC, 1u },
+        { "$BITMAP", NTFS_AT_BITMAP, 0u },
+    };
+    UINT32 d;
+    for (d = 0u; d < 6u; d++) {
+      UINT8 *e = attrdef + d * 0xA0u;
+      UINT32 k;
+      for (k = 0u; defs[d].name[k] != '\0' && k < 63u; k++) {
+        e[k * 2u] = (UINT8)defs[d].name[k];
+      }
+      ntf_st32(e + 0x80, defs[d].type);
+      ntf_st32(e + 0x84, 0u);
+      ntf_st32(e + 0x88, defs[d].collation);
+      ntf_st32(e + 0x8C, 0u);
+      ntf_st64(e + 0x90, 0u);
+      ntf_st64(e + 0x98, 0xFFFFFFFFFFFFFFFFull);
+    }
+  }
 
   /* Boot sector. */
   memset(zero, 0, NTFS_CLUSTER_SIZE);
@@ -194,6 +275,10 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   if (ntf_write_clusters(fs, 0u, 1u, zero) != 0) {
     kfree(mft);
     kfree(zero);
+    kfree(bmp);
+    kfree(mftbmp);
+    kfree(upcase);
+    kfree(attrdef);
     return -1;
   }
 
@@ -214,6 +299,10 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
                         FMT_MFT_CLUSTERS,
                         FMT_MFT_RECORDS * NTFS_RECORD_SIZE,
                         FMT_MFT_CLUSTERS * NTFS_CLUSTER_SIZE);
+  /* $MFT's own allocation bitmap is attribute 0xB0, not a named DATA
+   * stream; ntfs-3g opens it as $MFT/$BITMAP. */
+  off += fmt_put_nonres(rec, off, NTFS_AT_BITMAP, id++, FMT_MFT_BITMAP_LCN,
+                        1u, 128u, NTFS_CLUSTER_SIZE);
   fmt_finish(rec, off);
 
   /* Record 1: $MFTMirr. */
@@ -272,9 +361,10 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   off = 0x38u;
   id = 1u;
   off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
-  { UINT32 vl = fmt_filename(val, 5u, "$AttrDef", 0u, 0u);
+  { UINT32 vl = fmt_filename(val, 5u, "$AttrDef", 0u, NTFS_CLUSTER_SIZE);
     off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
-  off += fmt_put_res(rec, off, NTFS_AT_DATA, id++, NULL, 0u);
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, attrdef_lcn, 1u,
+                        NTFS_CLUSTER_SIZE, NTFS_CLUSTER_SIZE);
   fmt_finish(rec, off);
 
   /* Record 5: root directory. */
@@ -318,8 +408,27 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
                         NTFS_CLUSTER_SIZE);
   fmt_finish(rec, off);
 
-  /* Records 8..11: placeholders so the MFT looks conventional. */
+  /* Record 10: $UpCase. */
+  rec = mft + 10u * NTFS_RECORD_SIZE;
+  fmt_rec_init(rec, 10u, NTFS_REC_IN_USE);
+  memset(val, 0, 48u);
+  off = 0x38u;
+  id = 1u;
+  off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
+  { UINT32 vl = fmt_filename(val, 5u, "$UpCase", 0u,
+                             FMT_UPCASE_CLUSTERS * NTFS_CLUSTER_SIZE);
+    off += fmt_put_res(rec, off, NTFS_AT_FILE_NAME, id++, val, vl); }
+  off += fmt_put_nonres(rec, off, NTFS_AT_DATA, id++, upcase_lcn,
+                        FMT_UPCASE_CLUSTERS,
+                        FMT_UPCASE_CLUSTERS * NTFS_CLUSTER_SIZE,
+                        FMT_UPCASE_CLUSTERS * NTFS_CLUSTER_SIZE);
+  fmt_finish(rec, off);
+
+  /* Records 8, 9, 11: placeholders so the MFT looks conventional. */
   for (i = 8u; i <= 11u; i++) {
+    if (i == 10u) {
+      continue;
+    }
     rec = mft + i * NTFS_RECORD_SIZE;
     fmt_rec_init(rec, i, NTFS_REC_IN_USE);
     memset(val, 0, 48u);
@@ -345,12 +454,21 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
     kfree(mft);
     kfree(zero);
     kfree(bmp);
+    kfree(mftbmp);
+    kfree(upcase);
+    kfree(attrdef);
     return -1;
   }
-  if (ntf_write_clusters(fs, FMT_MIRROR_LCN, FMT_MIRROR_CLUSTERS, mft) != 0) {
+  if (ntf_write_clusters(fs, FMT_MIRROR_LCN, FMT_MIRROR_CLUSTERS, mft) != 0 ||
+      ntf_write_clusters(fs, FMT_MFT_BITMAP_LCN, 1u, mftbmp) != 0 ||
+      ntf_write_clusters(fs, attrdef_lcn, 1u, attrdef) != 0 ||
+      ntf_write_clusters(fs, upcase_lcn, FMT_UPCASE_CLUSTERS, upcase) != 0) {
     kfree(mft);
     kfree(zero);
     kfree(bmp);
+    kfree(mftbmp);
+    kfree(upcase);
+    kfree(attrdef);
     return -1;
   }
 
@@ -365,11 +483,17 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
     kfree(mft);
     kfree(zero);
     kfree(bmp);
+    kfree(mftbmp);
+    kfree(upcase);
+    kfree(attrdef);
     return -1;
   }
 
   kfree(mft);
   kfree(zero);
   kfree(bmp);
+  kfree(mftbmp);
+  kfree(upcase);
+  kfree(attrdef);
   return 0;
 }

@@ -1095,26 +1095,45 @@ pub extern "C" fn _start() -> ! {
                 }
                 wm::Ev::Key(key, _mods) => {
                     if app.page == Page::Plan {
-                        match key {
+                        let handled = match key {
                             wm::KEY_UP => {
                                 if app.plan_sel > 0 {
                                     app.plan_sel -= 1;
                                 }
+                                true
                             }
                             wm::KEY_DOWN => {
                                 if app.plan_sel + 1 < app.n_plan {
                                     app.plan_sel += 1;
                                 }
+                                true
                             }
-                            wm::KEY_LEFT => plan_resize(&mut app, -128),
-                            wm::KEY_RIGHT => plan_resize(&mut app, 128),
-                            0x6E | 0x4E => plan_toggle_fs(&mut app),
-                            0x61 | 0x41 => plan_add_data(&mut app),
-                            0x78 | 0x58 => plan_remove_data(&mut app),
-                            _ => {}
+                            wm::KEY_LEFT => {
+                                plan_resize(&mut app, -128);
+                                true
+                            }
+                            wm::KEY_RIGHT => {
+                                plan_resize(&mut app, 128);
+                                true
+                            }
+                            0x6E | 0x4E => {
+                                plan_toggle_fs(&mut app);
+                                true
+                            }
+                            0x61 | 0x41 => {
+                                plan_add_data(&mut app);
+                                true
+                            }
+                            0x78 | 0x58 => {
+                                plan_remove_data(&mut app);
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            draw(&mut app);
+                            continue;
                         }
-                        draw(&mut app);
-                        continue;
                     }
                     match key {
                         wm::KEY_ESC => go_back(&mut app),
