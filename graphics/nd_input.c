@@ -234,10 +234,20 @@ static vm_mouse_regs_t vm_mouse_call(UINT32 command, UINT32 value) {
   return r;
 }
 
-static void vm_mouse_init(void) {
+static void vm_mouse_init(int ps2_present) {
   UINT32 c;
   vm_mouse_regs_t r;
   g_absolute_mouse = 0;
+  /* Two pointer sources fight each other: the backdoor pointer reports an
+   * absolute position while the PS/2 mouse reports a relative one, and the
+   * cursor ends up wherever the older report put it - in a virtual machine
+   * that is the top-left corner, and the click lands nowhere. The PS/2
+   * mouse is the primary device; the backdoor pointer is the fallback for
+   * a guest that has none. */
+  if (ps2_present) {
+    kputs("[ND] PS/2 mouse present: backdoor pointer left off\n");
+    return;
+  }
   cpuid(1, 0, 0, 0, &c, 0);
   if ((c & (1u << 31)) == 0) return;
   r = vm_mouse_call(10, ~0x564D5868u);
@@ -258,6 +268,9 @@ static void vm_mouse_init(void) {
 
 static UINT8 g_mouse_packet[3];
 static UINT8 g_mouse_bytes;
+/* Set once the relative mouse has delivered a packet: from then on it owns
+ * the pointer and the backdoor device is only a fallback. */
+static int g_ps2_mouse_alive;
 /* Poll passes during which the open packet made no progress; a packet that
  * survives PS2_PKT_STALLS + 1 passes lost bytes. */
 static UINT8 g_mouse_stall;
@@ -753,7 +766,7 @@ void nd_input_init(void) {
     }
     irq_restore(ps2_flags);
   }
-  vm_mouse_init();
+  vm_mouse_init(mouse_ok == 0);
 }
 
 /* ---- scancode set 1 --------------------------------------------------- */
@@ -990,6 +1003,7 @@ static void mouse_byte(UINT8 b) {
   }
   g_mouse_bytes = 0;
   g_diag_pkt_ok++;
+  g_ps2_mouse_alive = 1;
   {
     UINT8  flags = g_mouse_packet[0];
     UINT8  buttons = (UINT8)(flags & 0x07u);
@@ -1019,6 +1033,15 @@ static void vm_mouse_poll(void) {
   const nd_display_t *d = nd_display();
   INT32 w = d && d->available ? (INT32)d->width : 1024;
   INT32 h = d && d->available ? (INT32)d->height : 768;
+  /* The relative mouse has the pointer as soon as it delivers a packet. The
+   * backdoor pointer keeps reporting its own idea of where the pointer is -
+   * in a virtual machine that is the top-left corner, because the host has
+   * no window to point at - and every one of those reports drags the cursor
+   * away from where the user just moved it. So the absolute device is only
+   * read while the relative one is silent. */
+  if (g_ps2_mouse_alive) {
+    return;
+  }
   while (g_absolute_mouse && guard-- != 0) {
     vm_mouse_regs_t r = vm_mouse_call(40, 0);
     UINT8 buttons;

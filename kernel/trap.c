@@ -322,6 +322,16 @@ static vfs_fs_t *fd_fs(task_t *t, int index) {
   return (t->fd[index].fs != NULL) ? t->fd[index].fs : vfs_root();
 }
 
+/* A filesystem call from a task that has no session is refused with
+ * FS_EDENIED instead of -1: -1 means "no such file", and a shell that
+ * cannot tell the two apart tells the user the disk is empty when it is
+ * only locked. */
+#define FS_EDENIED (-2)
+
+static UINT64 fs_fail(task_t *t) {
+  return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
+}
+
 static void sys_fs_open(trap_frame_t *f) {
   task_t *t = sched_current();
   vfs_fs_t *fs = NULL;
@@ -331,15 +341,15 @@ static void sys_fs_open(trap_frame_t *f) {
   UINT32 parent;
   char *leaf;
   UINT32 i;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = (UINT64)-1; return; }
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = fs_fail(t); return; }
   ino = vfs_resolve_path(path, &fs);
   if (ino == 0 && (f->rsi & 1u) != 0u) {
     path_copy(copy, path, sizeof(copy));
     if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
-        fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+        fs->readonly != 0u) { f->rax = fs_fail(t); return; }
     ino = fs->creat(fs, parent, leaf);
   }
-  if (ino == 0 || fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (ino == 0 || fs == NULL) { f->rax = fs_fail(t); return; }
   for (i = 0; i < TASK_FD_MAX; i++) {
     if (!t->fd[i].used) {
       t->fd[i].ino = ino;
@@ -352,7 +362,7 @@ static void sys_fs_open(trap_frame_t *f) {
       return;
     }
   }
-  f->rax = (UINT64)-1;
+  f->rax = fs_fail(t);
 }
 
 static void sys_fs_read(trap_frame_t *f) {
@@ -363,11 +373,11 @@ static void sys_fs_read(trap_frame_t *f) {
   int index;
   UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
   if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir) { f->rax = (UINT64)-1; return; }
+      t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL) { f->rax = fs_fail(t); return; }
   n = fs->read(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = (UINT64)-1; return; }
+  if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
   f->rax = (UINT64)n;
 }
@@ -380,11 +390,11 @@ static void sys_fs_write(trap_frame_t *f) {
   UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
   INT64 n;
   if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = (UINT64)-1; return; }
+      t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL || fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL || fs->readonly != 0u) { f->rax = fs_fail(t); return; }
   n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0) { f->rax = (UINT64)-1; return; }
+  if (n < 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
   f->rax = (UINT64)n;
 }
@@ -392,7 +402,7 @@ static void sys_fs_write(trap_frame_t *f) {
 static void sys_fs_close(trap_frame_t *f) {
   task_t *t = sched_current();
   int index = (t == NULL || !session_logged_in()) ? -1 : fs_fd_index(t, f->rdi);
-  if (index < 0) { f->rax = (UINT64)-1; return; }
+  if (index < 0) { f->rax = fs_fail(t); return; }
   memset(&t->fd[index], 0, sizeof(t->fd[index]));
   f->rax = 0;
 }
@@ -407,7 +417,7 @@ static void sys_fs_stat(trap_frame_t *f) {
   UINT16 mode;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
-      fs->stat(fs, ino, &size, &mode) != 0) { f->rax = (UINT64)-1; return; }
+      fs->stat(fs, ino, &size, &mode) != 0) { f->rax = fs_fail(t); return; }
   memset(&out, 0, sizeof(out));
   out.size = size;
   out.mode = mode;
@@ -424,7 +434,7 @@ static void sys_fs_opendir(trap_frame_t *f) {
   UINT32 i;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
-      fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_DIR) { f->rax = (UINT64)-1; return; }
+      fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_DIR) { f->rax = fs_fail(t); return; }
   for (i = 0; i < TASK_FD_MAX; i++) {
     if (!t->fd[i].used) {
       t->fd[i].ino = ino;
@@ -437,7 +447,7 @@ static void sys_fs_opendir(trap_frame_t *f) {
       return;
     }
   }
-  f->rax = (UINT64)-1;
+  f->rax = fs_fail(t);
 }
 
 typedef struct { UINT32 skip; UINT32 seen; user_dirent_t *entry; vfs_fs_t *fs; } readdir_ctx_t;
@@ -456,17 +466,17 @@ static void sys_fs_readdir(trap_frame_t *f) {
   user_dirent_t out;
   readdir_ctx_t ctx;
   int index;
-  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 || !t->fd[index].is_dir) { f->rax = (UINT64)-1; return; }
+  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 || !t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = (UINT64)-1; return; }
+  if (fs == NULL) { f->rax = fs_fail(t); return; }
   memset(&out, 0, sizeof(out));
   ctx.skip = t->fd[index].dir_index;
   ctx.seen = 0;
   ctx.entry = &out;
   ctx.fs = fs;
-  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = (UINT64)-1; return; }
+  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = fs_fail(t); return; }
   if (ctx.seen <= ctx.skip) { f->rax = 0; return; }
-  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = (UINT64)-1; return; }
+  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = fs_fail(t); return; }
   t->fd[index].dir_index++;
   f->rax = 1;
 }
@@ -480,9 +490,9 @@ static void sys_fs_mkdir(trap_frame_t *f) {
   char *leaf;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
       vfs_resolve_parent(path, &fs, &parent, &leaf) != 0 ||
-      fs->readonly != 0u) { f->rax = (UINT64)-1; return; }
+      fs->readonly != 0u) { f->rax = fs_fail(t); return; }
   existing = fs->lookup(fs, parent, leaf);
-  if (existing != 0) { f->rax = (UINT64)-1; return; }
+  if (existing != 0) { f->rax = fs_fail(t); return; }
   f->rax = fs->mkdir(fs, parent, leaf) == 0 ? (UINT64)-1 : 0;
 }
 
@@ -493,7 +503,7 @@ static void sys_fs_unlink(trap_frame_t *f) {
   char path[FS_PATH_MAX];
   if (t == NULL || !session_logged_in() ||
       user_path(t, f->rdi, path) != 0 || vfs_mount_unlink_path(path) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = 0;
@@ -508,7 +518,7 @@ static void sys_fs_rename(trap_frame_t *f) {
   if (t == NULL || !session_logged_in() ||
       user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0 ||
       vfs_mount_rename_path(from, to) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = 0;
@@ -545,7 +555,7 @@ static void sys_fs_mount(trap_frame_t *f) {
       user_path(t, f->rdi, path) != 0 ||
       user_str(t, f->rsi, dev, sizeof(dev)) != 0 ||
       user_str(t, f->rdx, fstype, sizeof(fstype)) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = (mountcfg_mount(path, dev, fstype) == 0) ? 0 : (UINT64)-1;
@@ -557,7 +567,7 @@ static void sys_fs_umount(trap_frame_t *f) {
 
   if (t == NULL || !session_logged_in() ||
       user_path(t, f->rdi, path) != 0) {
-    f->rax = (UINT64)-1;
+    f->rax = fs_fail(t);
     return;
   }
   f->rax = (mountcfg_umount(path) == 0) ? 0 : (UINT64)-1;
