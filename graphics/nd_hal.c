@@ -1129,10 +1129,36 @@ static void cursor_restore(void) {
   if (!g_cursor_under_valid) {
     return;
   }
-  for (row = 0; row < ND_CURSOR_H; row++) {
-    for (col = 0; col < ND_CURSOR_W; col++) {
-      fb_pixel(&g_screen, g_cursor_under_x + col, g_cursor_under_y + row,
-               g_cursor_under[row * ND_CURSOR_W + col]);
+  /* Fill the hole from the compositor's buffer, not from the snapshot taken
+   * when the arrow was drawn. The scene under the pointer changes - a
+   * window moves, the clock ticks, the wallpaper is repainted - and
+   * replaying a stale snapshot paints a 12x20 ghost of the old scene onto
+   * the glass that nothing ever repaints. The canvas is the authority for
+   * what the screen shows, so the hole is filled from it. */
+  if (g_frame_ok) {
+    for (row = 0; row < ND_CURSOR_H; row++) {
+      for (col = 0; col < ND_CURSOR_W; col++) {
+        INT32 x = g_cursor_under_x + col;
+        INT32 y = g_cursor_under_y + row;
+
+        if (x < 0 || y < 0 || x >= g_frame.w || y >= g_frame.h) {
+          continue;
+        }
+        fb_pixel(&g_screen, x, y, nd_get_pixel(&g_frame, x, y));
+      }
+    }
+    /* The mirrors carry their own copy of the arrow; refill their hole from
+     * the canvas the same way the primary does. */
+    nd_mirror_rect(nd_rect(g_cursor_under_x, g_cursor_under_y, ND_CURSOR_W,
+                           ND_CURSOR_H));
+  } else {
+    /* No canvas: the scanout is the scene, and the snapshot is the only
+     * copy of it that exists. */
+    for (row = 0; row < ND_CURSOR_H; row++) {
+      for (col = 0; col < ND_CURSOR_W; col++) {
+        fb_pixel(&g_screen, g_cursor_under_x + col, g_cursor_under_y + row,
+                 g_cursor_under[row * ND_CURSOR_W + col]);
+      }
     }
   }
   g_cursor_under_valid = 0;
@@ -1145,7 +1171,8 @@ static void cursor_save_under(void) {
   for (row = 0; row < ND_CURSOR_H; row++) {
     for (col = 0; col < ND_CURSOR_W; col++) {
       g_cursor_under[row * ND_CURSOR_W + col] =
-          nd_get_pixel(&g_screen, g_cx + col, g_cy + row);
+          g_frame_ok ? nd_get_pixel(&g_frame, g_cx + col, g_cy + row)
+                     : nd_get_pixel(&g_screen, g_cx + col, g_cy + row);
     }
   }
   g_cursor_under_x = g_cx;
