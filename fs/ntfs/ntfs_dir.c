@@ -65,6 +65,103 @@ static void ntf_name_from_u16(const UINT8 *src, UINT32 len, char *out,
 
 static UINT32 ntf_align8(UINT32 v) { return (v + 7u) & ~7u; }
 
+/* INDX records carry the same update-sequence fixup as MFT records, but at
+ * offset 0x28 and with an index header at 0x18. */
+static void ntf_indx_fixup(UINT8 *b, UINT32 size, int encode) {
+  UINT16 uo = ntf_le16(b + 4);
+  UINT16 uc = ntf_le16(b + 6);
+  UINT16 usn;
+  UINT32 i;
+
+  if (uo == 0u || uc < 2u || (UINT32)uo + 2u * uc > size) {
+    return;
+  }
+  usn = encode ? (UINT16)(ntf_le16(b + uo) + 1u) : ntf_le16(b + uo);
+  if (encode) {
+    ntf_st16(b + uo, usn);
+  }
+  for (i = 1u; i < uc; i++) {
+    UINT32 at = i * NTFS_SECTOR_SIZE;
+    if (at > size) {
+      break;
+    }
+    if (encode) {
+      ntf_st16(b + uo + 2u * i, ntf_le16(b + at - 2u));
+      ntf_st16(b + at - 2u, usn);
+    } else {
+      if (ntf_le16(b + uo + 2u * i) != usn) {
+        return;
+      }
+      ntf_st16(b + at - 2u, usn);
+    }
+  }
+}
+
+/* Read the directory's first INDX block. Returns a kmalloc'd 4 KiB buffer
+ * or NULL when the directory still uses a resident root only. */
+static UINT8 *ntf_indx_read(ntfs_fs_t *fs, UINT32 dir) {
+  ntfs_attr_t at;
+  UINT8      *buf;
+
+  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
+      !at.non_resident || at.n_runs == 0u) {
+    kfree(at.value);
+    return NULL;
+  }
+  if (at.runs[0].sparse || at.runs[0].count == 0u) {
+    kfree(at.value);
+    return NULL;
+  }
+  buf = (UINT8 *)kmalloc(fs->cluster_size);
+  if (buf == NULL) {
+    kfree(at.value);
+    return NULL;
+  }
+  if (ntf_read_clusters(fs, at.runs[0].lcn, 1u, buf) != 0) {
+    kfree(buf);
+    kfree(at.value);
+    return NULL;
+  }
+  kfree(at.value);
+  if (memcmp(buf, "INDX", 4) != 0) {
+    kfree(buf);
+    return NULL;
+  }
+  ntf_indx_fixup(buf, fs->cluster_size, 0);
+  return buf;
+}
+
+static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf) {
+  ntfs_attr_t at;
+  int         rc;
+
+  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
+      !at.non_resident || at.n_runs == 0u || at.runs[0].sparse) {
+    kfree(at.value);
+    return -1;
+  }
+  ntf_indx_fixup(buf, fs->cluster_size, 1);
+  rc = ntf_write_clusters(fs, at.runs[0].lcn, 1u, buf);
+  kfree(at.value);
+  return rc;
+}
+
+/* Build an empty 4 KiB INDX block in `buf`. */
+static void ntf_indx_init(UINT8 *buf, UINT32 vcn) {
+  memset(buf, 0, NTFS_CLUSTER_SIZE);
+  memcpy(buf, "INDX", 4);
+  ntf_st16(buf + 4, 0x28u);
+  ntf_st16(buf + 6, (UINT16)(NTFS_CLUSTER_SIZE / NTFS_SECTOR_SIZE + 1u));
+  ntf_st64(buf + 0x10, vcn);
+  /* Entries start after the update-sequence array: 0x18 + 0x28 = 0x40. */
+  ntf_st32(buf + 0x18, 0x28u);
+  ntf_st32(buf + 0x1C, 0x38u);
+  ntf_st32(buf + 0x20, NTFS_CLUSTER_SIZE - 0x18u);
+  buf[0x24] = 0u;
+  ntf_st16(buf + 0x40 + 8u, 0x10u);
+  ntf_st16(buf + 0x40 + 12u, NTFS_IDX_LAST);
+}
+
 static void ntf_memmove(void *dst, const void *src, UINT32 n) {
   UINT8       *d = (UINT8 *)dst;
   const UINT8 *s = (const UINT8 *)src;
@@ -110,28 +207,14 @@ static const UINT8 *ntf_index_root_value(const UINT8 *rec, UINT32 *vlen) {
   return a + ntf_le16(a + 0x14);
 }
 
-int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
-  UINT8        rec[NTFS_RECORD_SIZE];
-  UINT32       vlen = 0u;
-  const UINT8 *v;
-  UINT32       entries_off;
-  UINT32       total;
-  UINT32       at;
+static int ntf_index_scan(const UINT8 *v, UINT32 base, UINT32 total,
+                          UINT32 limit, ntf_index_cb_t cb, void *arg) {
+  UINT32 at = base;
 
-  if (cb == NULL || ntfs_record_read(fs, dir, rec) != 0) {
-    return -1;
+  if (total == 0u || base >= limit) {
+    return 0;
   }
-  v = ntf_index_root_value(rec, &vlen);
-  if (v == NULL || vlen < 0x30u) {
-    return -1;
-  }
-  if ((v[0x10 + 0x0Cu] & 1u) != 0u) {
-    kputs("[NTFS] index allocation present, unsupported\n");
-  }
-  entries_off = ntf_le32(v + 0x10);
-  total = ntf_le32(v + 0x14);
-  at = 0x10u + entries_off;
-  while (at + 0x10u <= vlen && at + 0x10u <= 0x10u + total) {
+  while (at + 0x10u <= limit && at + 0x10u <= base + total) {
     const UINT8 *e = v + at;
     UINT32 elen = ntf_le16(e + 8);
     UINT16 flags = ntf_le16(e + 12);
@@ -156,11 +239,41 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
       is_dir = ((ntf_le32(key + 0x38) & 0x10u) != 0u) ? 1u : 0u;
       size = ntf_le64(key + 0x30);
       if (cb(arg, recno, name, is_dir, size) != 0) {
-        return 0;
+        return 1;
       }
     }
     at += elen;
   }
+  return 0;
+}
+
+int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
+  UINT8        rec[NTFS_RECORD_SIZE];
+  UINT32       vlen = 0u;
+  const UINT8 *v;
+  UINT8       *blk;
+  UINT32       entries_off;
+  UINT32       total;
+
+  if (cb == NULL || ntfs_record_read(fs, dir, rec) != 0) {
+    return -1;
+  }
+  v = ntf_index_root_value(rec, &vlen);
+  if (v == NULL || vlen < 0x30u) {
+    return -1;
+  }
+  blk = ntf_indx_read(fs, dir);
+  if (blk != NULL) {
+    const UINT8 *h = blk + 0x18;
+    entries_off = ntf_le32(h);
+    total = ntf_le32(h + 4);
+    (void)ntf_index_scan(h, entries_off, total, fs->cluster_size, cb, arg);
+    kfree(blk);
+    return 0;
+  }
+  entries_off = ntf_le32(v + 0x10);
+  total = ntf_le32(v + 0x14);
+  (void)ntf_index_scan(v, 0x10u + entries_off, total, vlen, cb, arg);
   return 0;
 }
 
@@ -390,21 +503,47 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
                                  data_len, clusters * fs->cluster_size);
     }
   } else {
-    /* Empty INDEX_ROOT: header plus one last entry. */
-    memset(v, 0, sizeof(v));
+    UINT64 idx_lcn = 0u;
+    UINT8 *block = NULL;
+
+    if (ntf_cluster_alloc(fs, 1u, &idx_lcn) != 0) {
+      return -1;
+    }
+    block = (UINT8 *)kmalloc(fs->cluster_size);
+    if (block == NULL) {
+      (void)ntf_cluster_free(fs, idx_lcn, 1u);
+      return -1;
+    }
+    ntf_indx_init(block, 0u);
+    ntf_indx_fixup(block, fs->cluster_size, 1);
+    if (ntf_write_clusters(fs, idx_lcn, 1u, block) != 0) {
+      kfree(block);
+      (void)ntf_cluster_free(fs, idx_lcn, 1u);
+      return -1;
+    }
+    kfree(block);
+
+    /* INDEX_ROOT points at block 0; the entries live in INDEX_ALLOCATION. */
+    memset(v, 0, 0x38u);
     ntf_st32(v, NTFS_AT_FILE_NAME);
     ntf_st32(v + 4, 1u);
-    ntf_st32(v + 8, fs->index_record_size);
+    ntf_st32(v + 8, fs->cluster_size);
     v[0x0C] = 1u;
-    ntf_st32(v + 0x10, 0x10u); /* entries offset */
-    ntf_st32(v + 0x14, 0x20u); /* total entries size */
-    ntf_st32(v + 0x18, fs->index_record_size - 0x18u);
-    v[0x1C] = 0u;
-    /* last entry at v+0x20 */
-    ntf_st16(v + 0x20 + 8u, 0x10u);
-    ntf_st16(v + 0x20 + 12u, NTFS_IDX_LAST);
+    ntf_st32(v + 0x10, 0x10u);
+    ntf_st32(v + 0x14, 0x28u);
+    ntf_st32(v + 0x18, 0x28u);
+    v[0x1C] = 1u; /* has index allocation */
+    ntf_st16(v + 0x20 + 8u, 0x18u);
+    ntf_st16(v + 0x20 + 10u, 0u);
+    ntf_st16(v + 0x20 + 12u, NTFS_IDX_HAS_CHILD | NTFS_IDX_LAST);
+    ntf_st64(v + 0x30, 0u); /* child VCN 0 */
     off += ntf_put_attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v,
-                                 0x30u);
+                                 0x38u);
+    off += ntf_put_attr_nonres(rec, off, NTFS_AT_INDEX_ALLOC, id++, idx_lcn,
+                               1u, fs->cluster_size, fs->cluster_size);
+    memset(v, 0, 8u);
+    v[0] = 1u; /* block 0 in use */
+    off += ntf_put_attr_resident(rec, off, NTFS_AT_BITMAP, id++, v, 8u);
   }
 
   /* End marker. */
@@ -413,6 +552,83 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   off += 8u;
   ntf_st32(rec + 0x18, off);
   return ntfs_record_write(fs, recno, rec);
+}
+
+/* Rebuild one INDX block with an entry inserted or removed. */
+static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
+                                  const char *add_name, UINT32 add_rec,
+                                  UINT8 add_dir, UINT64 add_size,
+                                  const char *remove_name) {
+  UINT8 *h = blk + 0x18;
+  UINT32 base = ntf_le32(h);
+  UINT32 total = ntf_le32(h + 4);
+  UINT8  nv[NTFS_CLUSTER_SIZE];
+  UINT32 nvlen = base;
+  UINT32 at = base;
+
+  memset(nv, 0, sizeof(nv));
+  /* Preserve the block header, then rebuild the entry list. */
+  memcpy(nv, h, base);
+  while (at + 0x10u <= base + total && at + 0x10u <= fs->cluster_size) {
+    const UINT8 *e = h + at;
+    UINT32 elen = ntf_le16(e + 8);
+    UINT16 flags = ntf_le16(e + 12);
+    const UINT8 *key = e + 0x10;
+    UINT32 keylen = ntf_le16(e + 10);
+    char    name[NTFS_NAME_MAX + 1];
+    int     drop = 0;
+
+    if (elen < 0x10u || (flags & NTFS_IDX_LAST) != 0u) {
+      break;
+    }
+    if (remove_name != NULL && keylen >= 0x42u) {
+      ntf_name_from_u16(key + 0x42, key[0x40], name, sizeof(name));
+      if (ntf_strcmp(name, remove_name) == 0) {
+        drop = 1;
+      }
+    }
+    if (!drop) {
+      if (nvlen + elen + 0x10u > sizeof(nv)) {
+        return -1;
+      }
+      memcpy(nv + nvlen, e, elen);
+      nvlen += elen;
+    }
+    at += elen;
+  }
+  if (add_name != NULL) {
+    UINT32 nlen = (UINT32)ntf_strlen(add_name);
+    UINT32 keylen = 0x42u + nlen * 2u;
+    UINT32 elen = ntf_align8(0x10u + keylen);
+    UINT8 *e;
+    UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
+
+    if (nvlen + elen + 0x10u > sizeof(nv)) {
+      return -1;
+    }
+    e = nv + nvlen;
+    memset(e, 0, elen);
+    ntf_st64(e, ntf_ref_make(add_rec, 1u));
+    ntf_st16(e + 8, (UINT16)elen);
+    ntf_st16(e + 10, (UINT16)keylen);
+    memset(key, 0, sizeof(key));
+    (void)ntf_filename_value(key, dir, add_name, add_dir, add_size, 1u);
+    memcpy(e + 0x10, key, keylen);
+    nvlen += elen;
+  }
+  {
+    UINT8 *e = nv + nvlen;
+    memset(e, 0, 0x10u);
+    ntf_st16(e + 8, 0x10u);
+    ntf_st16(e + 12, NTFS_IDX_LAST);
+    nvlen += 0x10u;
+  }
+  if (nvlen > fs->cluster_size) {
+    return -1;
+  }
+  memcpy(h, nv, nvlen);
+  ntf_st32(h + 4, nvlen - base);
+  return ntf_indx_write(fs, dir, blk);
 }
 
 /* Rebuild the root index with `add` inserted (or `remove_name` removed). */
@@ -430,7 +646,15 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   UINT32       attr_off = 0u;
   UINT32       attr_len = 0u;
   UINT32       used;
+  UINT8       *blk;
 
+  blk = ntf_indx_read(fs, dir);
+  if (blk != NULL) {
+    int rc = ntf_index_block_update(fs, dir, blk, add_name, add_rec,
+                                    add_dir, add_size, remove_name);
+    kfree(blk);
+    return rc;
+  }
   if (ntfs_record_read(fs, dir, rec) != 0) {
     return -1;
   }
@@ -507,7 +731,7 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     nvlen += 0x10u;
   }
   ntf_st32(nv + 0x14, nvlen - 0x10u);
-  ntf_st32(nv + 0x18, fs->index_record_size - 0x18u);
+  ntf_st32(nv + 0x18, nvlen - 0x10u);
 
   /* Replace the INDEX_ROOT attribute value in the record. */
   {

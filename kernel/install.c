@@ -478,82 +478,112 @@ static int verify_system(void) {
 
 /* ---- NTFS target ---------------------------------------------------- */
 
+/* NovusFS readdir borrows fs->blkbuf. Recursing into a child from inside
+ * that callback would overwrite the parent's directory block and make the
+ * outer loop read the child's entries (the install used to copy only the
+ * first directory for exactly this reason). Collect the whole directory
+ * first, then recurse after readdir has returned. */
+#define NTF_COPY_MAX 96
+
 typedef struct {
-  vfs_fs_t  *src;
-  ntfs_fs_t *dst;
-  UINT32     ddir;
-  UINT32     depth;
-  int        ok;
-} ntf_copy_ctx_t;
+  UINT32 ino;
+  char   name[VFS_NAME_MAX + 1u];
+} ntf_copy_item_t;
 
-static int ntf_copy_dir(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir,
-                        UINT32 ddir, UINT32 depth);
+typedef struct {
+  ntf_copy_item_t items[NTF_COPY_MAX];
+  UINT32          n;
+  int             overflow;
+} ntf_collect_t;
 
-static void ntf_copy_entry(void *arg, UINT32 ino, const char *name) {
-  ntf_copy_ctx_t *c = (ntf_copy_ctx_t *)arg;
-  UINT64 size = 0u;
-  UINT16 mode = 0u;
+static void ntf_collect_entry(void *arg, UINT32 ino, const char *name) {
+  ntf_collect_t *c = (ntf_collect_t *)arg;
+  UINTN i = 0u;
 
-  if (!c->ok || name == NULL || name[0] == '\0' ||
+  if (name == NULL || name[0] == '\0' ||
       (name[0] == '.' && name[1] == '\0') ||
       (name[0] == '.' && name[1] == '.' && name[2] == '\0')) {
     return;
   }
-  if (c->src->stat(c->src, ino, &size, &mode) != 0) {
-    c->ok = 0;
+  if (c->n >= NTF_COPY_MAX) {
+    c->overflow = 1;
     return;
   }
+  while (name[i] != '\0' && i < VFS_NAME_MAX) {
+    c->items[c->n].name[i] = name[i];
+    i++;
+  }
+  c->items[c->n].name[i] = '\0';
+  c->items[c->n].ino = ino;
+  c->n++;
+}
+
+static int ntf_copy_one(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir,
+                        UINT32 ddir, const ntf_copy_item_t *item, UINT32 depth);
+
+static int ntf_copy_dir(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir, UINT32 ddir,
+                        UINT32 depth) {
+  ntf_collect_t c;
+  UINT32        i;
+
+  if (depth > 16u) {
+    return -1;
+  }
+  memset(&c, 0, sizeof(c));
+  if (src->readdir(src, sdir, ntf_collect_entry, &c) != 0 ||
+      c.overflow != 0) {
+    return -1;
+  }
+  for (i = 0u; i < c.n; i++) {
+    if (ntf_copy_one(src, dst, sdir, ddir, &c.items[i], depth) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int ntf_copy_one(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir,
+                        UINT32 ddir, const ntf_copy_item_t *item, UINT32 depth) {
+  UINT64 size = 0u;
+  UINT16 mode = 0u;
+
+  (void)sdir;
+  if (src->stat(src, item->ino, &size, &mode) != 0) {
+    return -1;
+  }
   if (mode == VFS_MODE_DIR) {
-    UINT32 nd = ntfs_lookup(c->dst, c->ddir, name);
+    UINT32 nd = ntfs_lookup(dst, ddir, item->name);
     if (nd == 0u) {
-      nd = ntfs_mkdir(c->dst, c->ddir, name);
+      nd = ntfs_mkdir(dst, ddir, item->name);
     }
-    if (nd == 0u || ntf_copy_dir(c->src, c->dst, ino, nd, c->depth + 1u) != 0) {
-      c->ok = 0;
+    if (nd == 0u) {
+      return -1;
     }
-    return;
+    return ntf_copy_dir(src, dst, item->ino, nd, depth + 1u);
   }
   {
     UINT8 *buf = (UINT8 *)kmalloc(size == 0u ? 1u : size);
     UINT32 got = 0u;
 
     if (buf == NULL) {
-      c->ok = 0;
-      return;
+      return -1;
     }
     while (got < (UINT32)size) {
-      INT64 n = c->src->read(c->src, ino, got, buf + got,
-                             (UINT32)(size - got));
+      INT64 n = src->read(src, item->ino, got, buf + got,
+                          (UINT32)(size - got));
       if (n <= 0) {
-        c->ok = 0;
-        break;
+        kfree(buf);
+        return -1;
       }
       got += (UINT32)n;
     }
-    if (c->ok &&
-        ntfs_create_with_data(c->dst, c->ddir, name, buf, got) == 0u) {
-      c->ok = 0;
+    if (ntfs_create_with_data(dst, ddir, item->name, buf, got) == 0u) {
+      kfree(buf);
+      return -1;
     }
     kfree(buf);
   }
-}
-
-static int ntf_copy_dir(vfs_fs_t *src, ntfs_fs_t *dst, UINT32 sdir, UINT32 ddir,
-                        UINT32 depth) {
-  ntf_copy_ctx_t c;
-
-  if (depth > 16u) {
-    return -1;
-  }
-  c.src = src;
-  c.dst = dst;
-  c.ddir = ddir;
-  c.depth = depth;
-  c.ok = 1;
-  if (src->readdir(src, sdir, ntf_copy_entry, &c) != 0) {
-    return -1;
-  }
-  return c.ok ? 0 : -1;
+  return 0;
 }
 
 static int ntfs_install_system(void) {
