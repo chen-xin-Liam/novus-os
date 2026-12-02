@@ -1,6 +1,7 @@
 # ---------------------------------------------------------------------------
 # Automated test pipeline (included from the top-level Makefile)
 # ---------------------------------------------------------------------------
+#   make check-host       host C and Python regressions; no QEMU
 #   make check            fast hard gate: syntax, generated drift, hygiene,
 #                         cargo check for both freestanding Rust crates
 #   make check-lint       clippy/rustfmt baseline gate (fails on new issues)
@@ -18,10 +19,13 @@ SMOKE_TIMEOUT ?= 300
 SMOKE_SETTLE ?= 15
 SMOKE_IMAGE ?= out/novus-live.iso
 
-.PHONY: check check-lint check-lint-update smoke pipeline ci
+.PHONY: check-host check check-lint check-lint-update smoke pipeline ci
 
 $(CI_DIR):
 	mkdir -p $@
+
+check-host: | $(CI_DIR)
+	HOSTCC="$(HOSTCC)" $(PYTHON) scripts/ci_host.py
 
 check: | $(CI_DIR)
 	$(PYTHON) scripts/ci_check.py
