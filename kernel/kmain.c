@@ -1347,6 +1347,11 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();
+  /* B-89: the xHCI controllers were programmed with INTE clear because there
+   * was no IDT yet. Now that there is one, hand them their line and switch the
+   * event ring to interrupt-driven delivery; controllers that cannot register
+   * keep polling. */
+  usb_irq_start();
 #endif
 
   if (nuc_create_idle() != 0) {

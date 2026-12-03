@@ -26,6 +26,7 @@
 #include "nd.h"
 #include "hid.h"
 #include "cpu.h"
+#include "irq.h"
 #include <stddef.h>
 
 /* Root ports scanned per controller. This was 8, and every controller QEMU
@@ -129,6 +130,15 @@ typedef struct {
   UINT64  aux_phys;
   UINT8  *data;
   UINT64  data_phys;
+
+  /* B-89: the PCI interrupt line this controller answers on (config space
+   * 0x3C, the same value e1000 hands to irq_register) and whether the handler
+   * was installed. 0 in irq_ok means the driver stayed on the polling path,
+   * which is the pre-B-89 behaviour and still works; the event ring is simply
+   * read by whichever transfer is waiting. */
+  UINT32  irq;
+  UINT8   irq_ok;
+  UINT32  irq_count;
 } xhci_t;
 
 /* One attached USB device: a disk, a keyboard, or a mouse. Each device owns
@@ -221,6 +231,16 @@ typedef struct usb_dev {
    * device stalls it (that stall used to abort the whole enumeration). */
   UINT8   cfg[256];
   UINT16  cfg_len;
+
+  /* Mass-storage interface number and transport health (B-89). The interface
+   * number is what Bulk-Only Mass Storage Reset names in wIndex; without it
+   * the reset cannot be issued at all. msc_fails counts consecutive commands
+   * whose retry ladder failed, and msc_dead takes the disk out of service
+   * instead of letting every later read pay three timeouts for a device that
+   * has stopped answering. */
+  UINT8   msc_iface;
+  UINT8   msc_fails;
+  UINT8   msc_dead;
 } usb_t;
 
 /* One registered USB disk may be a LUN on a multi-LUN device, or a device on a
@@ -634,45 +654,256 @@ static void xhci_dump_trb(const char *tag, const trb_t *t) {
   kputs("\n");
 }
 
-static int event_pop(usb_t *u, trb_t *out) {
-  trb_t *t = &u->hc->ev[u->hc->ev_idx];
+/* ---- event delivery ------------------------------------------------- */
+/* The controller posts completions into the event ring in RAM; something has
+ * to move them into software. Until B-89 that something was whichever
+ * transfer happened to be waiting: every wait loop re-read the ring on every
+ * iteration (an uncached MMIO-adjacent read per poll), and a completion that
+ * arrived while nobody was looking for it could only be recovered through the
+ * 32-entry defer table.
+ *
+ * B-89 moved the ring into a soft queue behind an interrupt handler, and that
+ * turned out to be the wrong shape for this kernel: the port probes run in the
+ * input tick, inside regions where interrupts are not taken, so a queue fed
+ * only by the handler stays empty while completions pile up in the ring (port
+ * 6's three Enable Slot completions surfaced only during port 7's probe, each
+ * probe having already timed out). The ring therefore keeps exactly one reader
+ * - the wait loops, with interrupts off - and the handler only clears EINT.
+ * The queue survives as the overflow buffer for the case where a fill left
+ * more events in the ring than one wait needed to see. */
+#define USB_EVQ_MAX 32u
 
-  if ((t->p[3] & 1u) != (UINT32)u->hc->ev_cycle) {
+typedef struct {
+  trb_t  ev[USB_EVQ_MAX];
+  volatile UINT32 head;   /* written by the reader only */
+  volatile UINT32 tail;   /* written by the reader only */
+} usb_evq_t;
+
+static usb_evq_t g_evq[USB_MAX_CONTROLLERS];
+
+static UINT32 evq_ci(const xhci_t *hc) {
+  return (UINT32)(hc - &g_hc[0]);
+}
+
+/* Push one completion. Both ends of the queue are driven by the same reader
+ * under interrupts off, so head - tail cannot change underneath the store. */
+static void evq_push(UINT32 ci, const trb_t *ev) {
+  usb_evq_t *q = &g_evq[ci];
+  UINT32 h = q->head;
+
+  q->ev[h % USB_EVQ_MAX] = *ev;
+  mfence();
+  q->head = h + 1u;
+}
+
+static int evq_pop(UINT32 ci, trb_t *out) {
+  usb_evq_t *q = &g_evq[ci];
+  UINT32 t = q->tail;
+
+  if (t == q->head) {
+    return 0;
+  }
+  *out = q->ev[t % USB_EVQ_MAX];
+  mfence();
+  q->tail = t + 1u;
+  return 1;
+}
+
+/* The hardware ring itself. Only the ISR calls this when interrupts are
+ * installed; the polling fallback calls it from the wait loops. */
+static int event_ring_pop(xhci_t *hc, trb_t *out) {
+  trb_t *t = &hc->ev[hc->ev_idx];
+
+  if ((t->p[3] & 1u) != (UINT32)hc->ev_cycle) {
     return 0;
   }
   *out = *t;
-  /* U-58: the first few events of a boot are the only direct statement the
-   * laptop ever makes about what it did: every event goes into the on-disk
-   * log with its type, slot, endpoint and completion code, so a single boot
-   * answers "did it post a transaction error / ring underrun / nothing" in
-   * words instead of a photograph. */
-  if (g_ev_log < 48u) {
-    g_ev_log++;
-    kputs("[USB] ev#");
-    kputs_hex((UINT64)g_ev_log);
-    kputs(" type=");
-    kputs_hex((UINT64)((t->p[3] >> 10) & 0x3Fu));
-    kputs(" slot=");
-    kputs_hex((UINT64)((t->p[3] >> 24) & 0xFFu));
-    kputs(" ep=");
-    kputs_hex((UINT64)((t->p[3] >> 16) & 0x1Fu));
-    kputs(" code=");
-    kputs_hex((UINT64)((t->p[2] >> 24) & 0xFFu));
-    kputs(" p2=");
-    kputs_hex((UINT64)(t->p[2] & 0xFFFFFFu));
-    kputs("\n");
+  hc->ev_idx++;
+  if (hc->ev_idx >= USB_RING_TRBS) {
+    hc->ev_idx = 0;
+    hc->ev_cycle ^= 1u;
   }
-  u->hc->ev_idx++;
-  if (u->hc->ev_idx >= USB_RING_TRBS) {
-    u->hc->ev_idx = 0;
-    u->hc->ev_cycle ^= 1u;
-  }
-  uwr(u->hc->rt, 0x20 + 0x18,
-      (UINT32)(u->hc->ev_phys + (UINT64)u->hc->ev_idx * 16u) | (1u << 3));
-  uwr(u->hc->rt, 0x20 + 0x1C,
-      (UINT32)((u->hc->ev_phys + (UINT64)u->hc->ev_idx * 16u) >> 32));
+  /* ERDP with EHB (bit 3): acknowledge everything consumed so far. */
+  uwr(hc->rt, 0x20 + 0x18,
+      (UINT32)(hc->ev_phys + (UINT64)hc->ev_idx * 16u) | (1u << 3));
+  uwr(hc->rt, 0x20 + 0x1C,
+      (UINT32)((hc->ev_phys + (UINT64)hc->ev_idx * 16u) >> 32));
   return 1;
 }
+
+/* Move as much of the ring into the queue as fits. Returns 1 when events are
+ * left behind because the queue is full. */
+static int evq_fill(xhci_t *hc) {
+  UINT32 ci = evq_ci(hc);
+  usb_evq_t *q = &g_evq[ci];
+
+  for (;;) {
+    trb_t ev;
+
+    if (q->head - q->tail >= USB_EVQ_MAX) {
+      return 1;
+    }
+    if (!event_ring_pop(hc, &ev)) {
+      return 0;
+    }
+    evq_push(ci, &ev);
+  }
+}
+
+/* U-58: the first few events of a boot are the only direct statement the
+ * laptop ever makes about what it did: every event goes into the on-disk log
+ * with its type, slot, endpoint and completion code, so a single boot answers
+ * "did it post a transaction error / ring underrun / nothing" in words instead
+ * of a photograph. Written by the consumer, never by the handler: serial I/O
+ * inside an interrupt would keep the line disabled for the length of a polled
+ * UART write. */
+static void ev_log_diag(const trb_t *t) {
+  if (g_ev_log >= 48u) {
+    return;
+  }
+  g_ev_log++;
+  kputs("[USB] ev#");
+  kputs_hex((UINT64)g_ev_log);
+  kputs(" type=");
+  kputs_hex((UINT64)((t->p[3] >> 10) & 0x3Fu));
+  kputs(" slot=");
+  kputs_hex((UINT64)((t->p[3] >> 24) & 0xFFu));
+  kputs(" ep=");
+  kputs_hex((UINT64)((t->p[3] >> 16) & 0x1Fu));
+  kputs(" code=");
+  kputs_hex((UINT64)((t->p[2] >> 24) & 0xFFu));
+  kputs(" p2=");
+  kputs_hex((UINT64)(t->p[2] & 0xFFFFFFu));
+  kputs("\n");
+}
+
+/* Interrupt ownership. Armed is not the same as delivering: the boot runs with
+ * IF clear, and the port probes run inside the input tick, so for long stretches
+ * EINT asserts and no vector is taken. irq_count only decides whether to trust
+ * the handler's wake-up, never whether a completion can be seen. */
+static int ev_irq_live(const xhci_t *hc) {
+  return (hc->irq_ok != 0u && hc->irq_count != 0u) ? 1 : 0;
+}
+
+/* True when this CPU has interrupts enabled right now. */
+static int irq_locally_on(void) {
+  UINT64 flags;
+
+  __asm__ volatile("pushfq; popq %0" : "=r"(flags) : : "memory");
+  return (int)((flags & 0x200u) != 0u);
+}
+
+/* Set once a controller whose INTE is on has been seen with interrupts enabled
+ * and still no interrupt ever came: the line is not wired to it, so it goes
+ * back to polling for good instead of pretending. */
+static UINT8 g_irq_dead[USB_MAX_CONTROLLERS];
+
+/* One completion for this controller. The ring is read here and only here,
+ * with interrupts off, so the handler cannot interleave and no event can be
+ * skipped or taken twice; the queue only carries what did not fit. */
+static int ev_next(usb_t *u, trb_t *out) {
+  xhci_t *hc = u->hc;
+  UINT32 ci;
+  int got;
+
+  if (hc->irq_ok == 0u) {
+    got = event_ring_pop(hc, out);   /* the pre-B-89 path */
+    if (got) {
+      ev_log_diag(out);
+    }
+    return got;
+  }
+  ci = evq_ci(hc);
+  {
+    UINT64 fl = irq_save();
+
+    if (g_irq_dead[ci] == 0u && ev_irq_live(hc) == 0 && irq_locally_on() != 0) {
+      /* IF is on and no interrupt has ever arrived: the LAPIC/IOAPIC route is
+       * not delivering this line. Stop asking for them. */
+      g_irq_dead[ci] = 1u;
+      hc->irq_ok = 0u;
+      uwr(hc->op, 0x00, (urd(hc->op, 0x00) & ~(1u << 2)) | 1u);
+      kputs("[USB] irq: line ");
+      kputs_hex(hc->irq);
+      kputs(" never fired, staying polled\n");
+    }
+    got = evq_pop(ci, out);
+    if (!got) {
+      (void)evq_fill(hc);
+      got = evq_pop(ci, out);
+    }
+    irq_restore(fl);
+  }
+  if (got) {
+    ev_log_diag(out);
+  }
+  return got;
+}
+
+/* The interrupt handler. The event ring has exactly one reader - the wait
+ * loops in ev_next, with interrupts off - so the handler does not copy events
+ * out of it. The port probes run in the input tick, where the whole tick may
+ * well be inside an interrupt-disabled region, and a queue fed only by the
+ * handler then sits empty while completions pile up in the ring: port 6's
+ * three Enable Slot completions were only seen while port 7 was being probed.
+ * Clearing EINT alone costs nothing, and a reader that never sleeps loses no
+ * work by doing the copy itself.
+ * USBSTS.EINT is the only bit acted on: writing 1 back clears it (RW1C), and
+ * writing 0 to the other RW1C bits leaves them alone. */
+static void xhci_irq(void *ctx) {
+  xhci_t *hc = (xhci_t *)ctx;
+  UINT32 sts = urd(hc->op, 0x04);
+
+  if ((sts & (1u << 3)) == 0u) {
+    return;
+  }
+  hc->irq_count++;
+  uwr(hc->op, 0x04, (1u << 3));
+}
+
+/* INTE is deliberately not set when the controller is programmed: with no
+ * handler installed the line would assert into whatever vector the IDT holds
+ * at that point of the boot. It is turned on here, once, after the handler is
+ * registered - and turned back on after every controller reset. */
+static void xhci_irq_arm(xhci_t *hc) {
+  UINT32 cmd = urd(hc->op, 0x00);
+
+  uwr(hc->op, 0x00, (cmd & ~2u) | (1u << 2) | 1u);
+}
+
+/* Called once the IRQ subsystem is up. Controllers whose line cannot be
+ * registered keep the polling path; nothing else changes for them. */
+void usb_irq_start(void) {
+#if CONFIG_NOVUS_IRQ
+  UINT32 c;
+
+  for (c = 0; c < USB_MAX_CONTROLLERS; c++) {
+    xhci_t *hc = &g_hc[c];
+
+    if (hc->op == NULL || hc->irq_ok != 0u) {
+      continue;
+    }
+    if (hc->irq == 0u || hc->irq >= 0xFFu) {
+      kputs("[USB] irq: no usable line on controller ");
+      kputs_hex(c);
+      kputs(", staying polled\n");
+      continue;
+    }
+    if (irq_register(hc->irq, IRQ_LOW | IRQ_LEVEL, xhci_irq, hc, "xhci") < 0) {
+      kputs("[USB] irq: line ");
+      kputs_hex(hc->irq);
+      kputs(" not registered, staying polled\n");
+      continue;
+    }
+    hc->irq_ok = 1u;
+    xhci_irq_arm(hc);
+    kputs("[USB] irq: line ");
+    kputs_hex(hc->irq);
+    kputs(" -> interrupt driven\n");
+  }
+#endif
+}
+
 
 /* USBSTS bit 0 is HCH: the controller stopped on its own. Recovery is a full
  * stop / HCRST / reprogram, not just a cleared bit, because the command ring
@@ -890,7 +1121,7 @@ static int wait_cmd(usb_t *u, UINT32 *slot_out, const trb_t *cmd,
       g_wait_ms = USB_WAIT_NO_CLOCK;
       break;
     }
-    if (!event_pop(u, &ev)) {
+    if (!ev_next(u, &ev)) {
       continue;
     }
     if (((ev.p[3] >> 10) & 0x3Fu) == TRB_PORT_STATUS) {
@@ -1041,7 +1272,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
       g_wait_ms = USB_WAIT_NO_CLOCK;
       break;
     }
-    if (!event_pop(u, &ev)) {
+    if (!ev_next(u, &ev)) {
       continue;
     }
     {
@@ -1198,7 +1429,7 @@ static int ep0_wait_stopped(usb_t *u, UINT32 budget_ms) {
     if ((i & 15u) == 0u && usb_wait_over(t0, budget_ms, &el) != 0) {
       return 0;
     }
-    if (!event_pop(u, &ev)) {
+    if (!ev_next(u, &ev)) {
       continue;
     }
     {
@@ -1700,6 +1931,9 @@ static int parse_config(usb_t *u, const UINT8 *cfg, UINT32 len) {
 
       if (cls == 0x08u) {
         ms_if = 1;
+        /* B-89: wIndex of Bulk-Only Mass Storage Reset is this interface
+         * number, so it has to survive enumeration. */
+        u->msc_iface = cfg[i + 2u];
       } else if (cls == 0x09u) {
         /* Hub: recorded so the attach path can say so instead of treating
          * it as a disk whose LUN inquiry fails. */
@@ -2024,12 +2258,21 @@ static int configure_endpoints(usb_t *u) {
 /* Bulk-only transport                                                 */
 /* ------------------------------------------------------------------ */
 
-static int bot_command(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
-                       UINT32 data_len, UINT8 *buf) {
+/* Which phase of CBW -> Data -> CSW failed (B-89). Without it a failed command
+ * says only "-1", and the three failures want different recovery: a wrapper
+ * that never left is a broken pipe, a data phase that stalled is a device-side
+ * halt, and a CSW with status 1 is the target refusing the command. */
+typedef enum { BOT_ST_CBW = 0, BOT_ST_DATA = 1, BOT_ST_CSW = 2 } bot_stage_t;
+
+static int bot_command_ex(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
+                          UINT32 data_len, UINT8 *buf, bot_stage_t *stage) {
   UINT8 *cbw = u->hc->aux;
   UINT8 *csw = u->hc->aux + 64;
   UINT32 i;
 
+  if (stage != NULL) {
+    *stage = BOT_ST_CBW;
+  }
   memset(cbw, 0, 32);
   cbw[0] = 'U'; cbw[1] = 'S'; cbw[2] = 'B'; cbw[3] = 'C';
   u->tag++;
@@ -2050,6 +2293,9 @@ static int bot_command(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
     return -1;
   }
   if (data_len != 0u) {
+    if (stage != NULL) {
+      *stage = BOT_ST_DATA;
+    }
     if (data_in) {
       if (bulk_send(u, 1, u->hc->data_phys, data_len) != 0) {
         return -1;
@@ -2066,6 +2312,9 @@ static int bot_command(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
       }
     }
   }
+  if (stage != NULL) {
+    *stage = BOT_ST_CSW;
+  }
   if (bulk_send(u, 1, u->hc->aux_phys + 64u, 13) != 0) {
     return -1;
   }
@@ -2076,12 +2325,154 @@ static int bot_command(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
   return 0;
 }
 
+static int bot_command(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
+                       UINT32 data_len, UINT8 *buf) {
+  return bot_command_ex(u, cb, cb_len, data_in, data_len, buf, NULL);
+}
+
+/* CLEAR_FEATURE(ENDPOINT_HALT): bmRequestType 0x02 (standard, endpoint), the
+ * one request that un-halts a bulk endpoint. Returns 0 for any completion -
+ * a device that answers STALL to this has nothing left to recover anyway. */
+static void bot_clear_halt(usb_t *u, UINT8 ep_addr) {
+  UINT8 setup[8];
+
+  memset(setup, 0, sizeof(setup));
+  setup[0] = 0x02;
+  setup[1] = 0x01;        /* CLEAR_FEATURE */
+  setup[2] = 0x00;        /* ENDPOINT_HALT */
+  setup[3] = 0x00;
+  setup[4] = ep_addr;
+  (void)control_xfer(u, setup, NULL, 0, 0);
+}
+
+/* The controller's own view of one endpoint, read from the output device
+ * context: state in DW0 bits 2:0, dequeue low in DW2. Same layout
+ * ep0_out_snap() reads for DCI 1, generalised by DCI. */
+static UINT8 ep_state_of(usb_t *u, UINT32 dci) {
+  UINT64 dctx;
+  UINT32 *p;
+  UINT32 base;
+
+  if (u->hc == NULL || u->slot == 0u || u->slot > u->hc->max_slots ||
+      u->hc->dcbaa == NULL || dci == 0u || dci > 31u) {
+    return 0xFFu;
+  }
+  dctx = u->hc->dcbaa[u->slot];
+  if (dctx == 0u || dctx >= 0x100000000ULL || dctx + 4096u > mm_ram_top()) {
+    return 0xFFu;
+  }
+  p = (UINT32 *)phys_to_virt(dctx);
+  base = (u->hc->ctx_size / 4u) * dci;
+  return (UINT8)(p[base] & 0x7u);
+}
+
+/* One endpoint's worth of xHCI 4.8.3/4.8.4 recovery, in the same order
+ * ep0_recover() uses and for the same reason: the ring bookkeeping is reset
+ * first, then the command the endpoint's *state* allows (a Running endpoint
+ * must be stopped, only a Halted one takes Reset Endpoint, Disabled takes
+ * neither), then the dequeue is pointed at the fresh ring head with DCS=1. */
+static void bulk_ep_recover(usb_t *u, UINT32 dci, trb_t *ring, UINT64 phys,
+                            UINT32 *idx, UINT8 *cycle) {
+  UINT8 st;
+
+  if (u->slot == 0u || dci == 0u) {
+    return;
+  }
+  st = ep_state_of(u, dci);
+  ep_ring_reset(ring, phys, idx, cycle);
+  if (st == 0u) {
+    return; /* Disabled: only a fresh Address Device revives it. */
+  }
+  if (st == 4u) {
+    (void)cmd_submit_ep(u, TRB_RESET_EP, 0u, 0u, 0u, u->slot, dci, 0u, NULL);
+  } else if (st != 3u) {
+    (void)cmd_submit_ep(u, TRB_STOP_EP, 0u, 0u, 0u, u->slot, dci, 0u, NULL);
+  }
+  (void)cmd_submit_ep(u, TRB_SET_DEQ, (UINT32)(phys | 1u),
+                      (UINT32)(phys >> 32), 0u, u->slot, dci, 0u, NULL);
+}
+
+/* USB MSC BOT 1.0 5.3.4, Reset Recovery. The order matters: the class reset
+ * clears the device's error state and is what a device that answered a CSW
+ * with status 1 needs, and the two Clear Halt requests then un-halt the pipes
+ * it left behind. Without this a single stalled transfer ended every later
+ * read on that disk until it was physically replugged. */
+static void bot_reset_recovery(usb_t *u) {
+  UINT8 setup[8];
+
+  bulk_ep_recover(u, u->ep_in_dci, u->ep_in, u->ep_in_phys,
+                  &u->ep_in_idx, &u->ep_in_cycle);
+  bulk_ep_recover(u, u->ep_out_dci, u->ep_out, u->ep_out_phys,
+                  &u->ep_out_idx, &u->ep_out_cycle);
+
+  /* Bulk-Only Mass Storage Reset: class request to the interface. */
+  memset(setup, 0, sizeof(setup));
+  setup[0] = 0x21;                    /* host-to-device, class, interface */
+  setup[1] = 0xFF;                    /* Bulk-Only Mass Storage Reset */
+  setup[4] = u->msc_iface;
+  (void)control_xfer(u, setup, NULL, 0, 0);
+
+  bot_clear_halt(u, (UINT8)(u->ep_in_num | 0x80u));
+  bot_clear_halt(u, u->ep_out_num);
+}
+
+/* How many times one command is retried before the disk is declared dead. Two
+ * retries cover the shapes actually seen on cheap sticks (a stall on the first
+ * command after a long idle, and a CSW status 1 after a media error); more
+ * than that just spends the caller's time on a device that is not coming
+ * back. */
+#define BOT_ATTEMPTS   3u
+#define BOT_FATAL_FAILS 6u
+
+static int bot_retry(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
+                     UINT32 data_len, UINT8 *buf) {
+  UINT32 attempt;
+
+  for (attempt = 0; attempt < BOT_ATTEMPTS; attempt++) {
+    bot_stage_t st = BOT_ST_CBW;
+    int rc;
+
+    if (u->msc_dead != 0u) {
+      return -1;
+    }
+    rc = bot_command_ex(u, cb, cb_len, data_in, data_len, buf, &st);
+    if (rc == 0) {
+      u->msc_fails = 0u;
+      return 0;
+    }
+    if (u->msc_fails < 0xFFu) {
+      u->msc_fails++;
+    }
+    kputs("[USB] msc fail op=");
+    kputs_hex((UINT64)cb[0]);
+    kputs(" stage=");
+    kputs_hex((UINT64)st);
+    kputs(" attempt=");
+    kputs_hex((UINT64)attempt);
+    kputs("\n");
+    if (attempt + 1u >= BOT_ATTEMPTS) {
+      break;
+    }
+    bot_reset_recovery(u);
+  }
+  if (u->msc_fails >= BOT_FATAL_FAILS) {
+    u->msc_dead = 1u;
+    kputs("[USB] disk slot ");
+    kputs_hex((UINT64)u->slot);
+    kputs(" disabled after ");
+    kputs_hex((UINT64)u->msc_fails);
+    kputs(" failed commands\n");
+  }
+  return -1;
+}
+
 static int usb_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   usb_disk_t *d = (usb_disk_t *)ctx;
   usb_t *u = d->u;
   UINT8 *out = (UINT8 *)buf;
 
-  if (u == NULL || u->slot == 0u || sector + count > u->sectors) {
+  if (u == NULL || u->slot == 0u || u->msc_dead != 0u ||
+      sector + count > u->sectors) {
     return -1;
   }
   while (count != 0u) {
@@ -2098,8 +2489,24 @@ static int usb_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
     cb[10] = (UINT8)(n >> 24); cb[11] = (UINT8)(n >> 16);
     cb[12] = (UINT8)(n >> 8);  cb[13] = (UINT8)n;
     u->lun = d->lun;
-    if (bot_command(u, cb, 16, 1, (UINT32)n * 512u, u->hc->data) != 0) {
-      return -1;
+    if (bot_retry(u, cb, 16, 1, (UINT32)n * 512u, u->hc->data) != 0) {
+      /* Mirror of the write path: some bridge chips answer READ(16) with
+       * ILLEGAL REQUEST and only speak the 10-byte form. Any LBA inside 2 TiB
+       * can be asked that way, and every LBA this kernel boots from is. */
+      if (lba < 0x100000000ull && n <= 0xFFFFu) {
+        u->msc_fails = 0u; /* the retry ladder already ran; this is a form
+                            * switch, not a second failure of the same one */
+        memset(cb, 0, sizeof(cb));
+        cb[0] = 0x28; /* READ(10) */
+        cb[2] = (UINT8)(lba >> 24); cb[3] = (UINT8)(lba >> 16);
+        cb[4] = (UINT8)(lba >> 8);  cb[5] = (UINT8)lba;
+        cb[7] = (UINT8)(n >> 8);    cb[8] = (UINT8)n;
+        if (bot_retry(u, cb, 10, 1, (UINT32)n * 512u, u->hc->data) != 0) {
+          return -1;
+        }
+      } else {
+        return -1;
+      }
     }
     memcpy(out, u->hc->data, (UINTN)n * 512u);
     out += (UINTN)n * 512u;
@@ -2114,7 +2521,8 @@ static int usb_write(void *ctx, UINT64 sector, UINTN count, const void *buf) {
   usb_t *u = d->u;
   const UINT8 *in = (const UINT8 *)buf;
 
-  if (u == NULL || u->slot == 0u || sector + count > u->sectors) {
+  if (u == NULL || u->slot == 0u || u->msc_dead != 0u ||
+      sector + count > u->sectors) {
     return -1;
   }
   while (count != 0u) {
@@ -2134,7 +2542,7 @@ static int usb_write(void *ctx, UINT64 sector, UINTN count, const void *buf) {
       cb[4] = (UINT8)(lba >> 8);  cb[5] = (UINT8)lba;
       cb[7] = (UINT8)(n >> 8);    cb[8] = (UINT8)n;
       u->lun = d->lun;
-      if (bot_command(u, cb, 10, 0, (UINT32)n * 512u, u->hc->data) == 0) {
+      if (bot_retry(u, cb, 10, 0, (UINT32)n * 512u, u->hc->data) == 0) {
         in += (UINTN)n * 512u;
         sector += n;
         count -= n;
@@ -2151,7 +2559,7 @@ static int usb_write(void *ctx, UINT64 sector, UINTN count, const void *buf) {
     cb[10] = (UINT8)(n >> 24); cb[11] = (UINT8)(n >> 16);
     cb[12] = (UINT8)(n >> 8);  cb[13] = (UINT8)n;
     u->lun = d->lun;
-    if (bot_command(u, cb, 16, 0, (UINT32)n * 512u, u->hc->data) != 0) {
+    if (bot_retry(u, cb, 16, 0, (UINT32)n * 512u, u->hc->data) != 0) {
       return -1;
     }
     in += (UINTN)n * 512u;
@@ -2176,7 +2584,7 @@ static int usb_flush(void *ctx) {
   memset(cb, 0, sizeof(cb));
   cb[0] = 0x35; /* SYNCHRONIZE CACHE(10); zero LBA range = whole medium */
   u->lun = d->lun;
-  return bot_command(u, cb, 10, 0, 0, NULL);
+  return bot_retry(u, cb, 10, 0, 0, NULL);
 }
 
 static int usb_powerdown(void *ctx) {
@@ -2194,7 +2602,7 @@ static int usb_powerdown(void *ctx) {
   memset(cb, 0, sizeof(cb));
   cb[0] = 0x1b;
   u->lun = d->lun;
-  return bot_command(u, cb, 10, 0, 0, NULL);
+  return bot_retry(u, cb, 10, 0, 0, NULL);
 }
 
 static int read_capacity(usb_t *u) {
@@ -2388,13 +2796,19 @@ static void controller_program(xhci_t *hc) {
   uwr(hc->rt, 0x20 + 0x04, 0u);           /* IMOD */
 
   uwr(hc->op, 0x04, (1u << 3));            /* clear EINT */
-  uwr(hc->op, 0x00, (1u << 2) | 1u);       /* INTE + RS */
+  /* RS only. INTE (bit 2) is set by xhci_irq_arm() once a handler exists:
+   * asserting the line into an IDT that has no entry for it is a fault path
+   * nobody can debug from a photograph. Polling works with INTE clear. */
+  uwr(hc->op, 0x00, 1u);                   /* RS */
 
   for (i = 0; i < USB_TIMEOUT; i++) {
     usb_pace(i);
     if ((urd(hc->op, 0x04) & 1u) == 0u) {
       break; /* HCH clear: running */
     }
+  }
+  if (hc->irq_ok != 0u) {
+    xhci_irq_arm(hc); /* a reset dropped INTE with the rest of USBCMD */
   }
 }
 
@@ -2435,6 +2849,13 @@ static UINT32 xhci_hc_reset(xhci_t *hc) {
     }
   }
   controller_program(hc);
+  /* The rings were rebuilt from scratch, so anything the software queue still
+   * holds belongs to the old ring and its slot may not exist any more. The
+   * reader is not inside a fill here: interrupts are off for the duration of
+   * the reset and this runs before the rings go back into service. */
+  if (evq_ci(hc) < USB_MAX_CONTROLLERS) {
+    g_evq[evq_ci(hc)].tail = g_evq[evq_ci(hc)].head;
+  }
   for (d = 0; d < g_ndev; d++) {
     if (g_dev[d].hc == hc && g_dev[d].gone == 0u) {
       xhci_dev_release(&g_dev[d]);
@@ -3088,7 +3509,7 @@ void usb_hid_poll(void) {
     } else {
       trb_t ev;
 
-      if (event_pop(u, &ev)) {
+      if (ev_next(u, &ev)) {
         if (((ev.p[3] >> 10) & 0x3Fu) == TRB_TRANSFER) {
           UINT32 epid = (ev.p[3] >> 16) & 0x1Fu;
           UINT32 slot = (ev.p[3] >> 24) & 0xFFu;
@@ -4682,6 +5103,10 @@ int usb_init(void) {
     ci++;
     g_bn_xhci++;
     memset(hc, 0, sizeof(*hc));
+    /* B-89: keep the line for usb_irq_start(), which runs after irq_init().
+     * 0 and 0xFF both mean "firmware assigned no line" and leave the driver
+     * polling. */
+    hc->irq = devices[i].irq;
     bar = devices[i].bar[0];
 
     /* A 64-bit BAR above 4 GiB is out of the kernel's direct map, but not out
