@@ -109,7 +109,7 @@ void ng_damage(nd_rect_t r) {
   if (!g_ready || nd_rect_empty(r)) {
     return;
   }
-  g_ctx.damage = nd_rect_union(g_ctx.damage, r);
+  nd_damage_add(&g_ctx.damage, r);
 }
 
 /* A window's drop shadow is painted *outside* its rectangle (nd_shadow
@@ -128,19 +128,30 @@ void ng_damage_widget(ng_widget_t *w) {
   }
 }
 
-int ng_take_damage(nd_rect_t *out) {
-  nd_rect_t d;
-
-  if (!g_ready) {
-    return 0;
-  }
-  d = g_ctx.damage;
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
-  if (nd_rect_empty(d)) {
+int ng_take_damage_region(nd_damage_t *out) {
+  if (!g_ready || g_ctx.damage.n == 0u) {
     return 0;
   }
   if (out != 0) {
-    *out = d;
+    UINT32 i;
+
+    for (i = 0u; i < g_ctx.damage.n; i++) {
+      nd_damage_add(out, g_ctx.damage.r[i]);
+    }
+  }
+  nd_damage_reset(&g_ctx.damage);
+  return 1;
+}
+
+int ng_take_damage(nd_rect_t *out) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  if (!ng_take_damage_region(&d)) {
+    return 0;
+  }
+  if (out != 0) {
+    *out = nd_damage_bounds(&d);
   }
   return 1;
 }
@@ -234,7 +245,7 @@ ng_ctx_t *ng_init(nd_surface_t *surf) {
   }
   g_ctx.surf = surf;
   ng_ui_scale_from_screen(surf->w, surf->h);
-  g_ctx.damage = nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_ctx.damage);
   theme_init(&g_ctx.theme);
   g_ready = 1;
 

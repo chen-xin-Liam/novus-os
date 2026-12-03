@@ -259,7 +259,7 @@ struct ng_ctx {
   UINT8         buttons;
   ng_widget_t  *menu;      /* the single shared context menu, if any */
   UINT32        frame;
-  nd_rect_t     damage;
+  nd_damage_t   damage;
   ng_theme_t    theme;
 };
 
@@ -356,6 +356,10 @@ void ng_dispatch(const nd_event_t *ev);
 
 void ng_damage(nd_rect_t r);
 void ng_damage_widget(ng_widget_t *w);
+/* Take the damage as rectangles: two widgets that changed at opposite
+ * corners stay two rectangles, so the compositor presents two patches
+ * instead of one screen-wide box. Returns 1 when anything was pending. */
+int  ng_take_damage_region(nd_damage_t *out);
 int  ng_take_damage(nd_rect_t *out);
 
 void ng_focus_set(ng_widget_t *w);

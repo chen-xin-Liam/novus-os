@@ -103,6 +103,118 @@ int nd_visible(const nd_surface_t *s, INT32 x, INT32 y) {
          x < s->clip.x + s->clip.w && y < s->clip.y + s->clip.h;
 }
 
+/* ---- damage ----------------------------------------------------------- */
+
+void nd_damage_reset(nd_damage_t *d) {
+  if (d != 0) {
+    d->n = 0u;
+  }
+}
+
+static INT64 rect_area(nd_rect_t r) {
+  return (INT64)r.w * (INT64)r.h;
+}
+
+/* a contains b */
+static int rect_holds(nd_rect_t a, nd_rect_t b) {
+  return b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w &&
+         b.y + b.h <= a.y + a.h;
+}
+
+/* Drop any rectangle the one at `keep` has swallowed. Merging two rectangles
+ * can leave the union covering a third that was added before them; that
+ * third would otherwise be presented twice. */
+static void damage_fold(nd_damage_t *d, UINT32 keep) {
+  UINT32 i = 0u;
+
+  while (i < d->n) {
+    if (i != keep && rect_holds(d->r[keep], d->r[i])) {
+      d->r[i] = d->r[d->n - 1u];
+      d->n--;
+      if (i < keep) {
+        keep--;
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
+void nd_damage_add(nd_damage_t *d, nd_rect_t r) {
+  UINT32 i;
+  UINT32 best = 0u;
+  INT64  best_waste = 0;
+
+  if (d == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  if (d->n == 0u) {
+    d->r[0] = r;
+    d->n = 1u;
+    return;
+  }
+  /* Already covered, or covering someone: the list stays as small as the
+   * frame allows. */
+  for (i = 0u; i < d->n; i++) {
+    if (rect_holds(d->r[i], r)) {
+      return;
+    }
+  }
+  for (i = 0u; i < d->n; i++) {
+    if (rect_holds(r, d->r[i])) {
+      d->r[i] = r;
+      damage_fold(d, i);
+      return;
+    }
+  }
+  /* Merging costs exactly the pixels the union adds - they are copied once
+   * either way - so a union that adds only a narrow bridge is cheaper as one
+   * rectangle than as two. 2 048 pixels is roughly a 32x64 patch, well under
+   * a tenth of a millisecond of scanout. */
+  for (i = 0u; i < d->n; i++) {
+    INT64 waste = rect_area(nd_rect_union(d->r[i], r)) - rect_area(d->r[i]) -
+                  rect_area(r);
+
+    if (i == 0u || waste < best_waste) {
+      best_waste = waste;
+      best = i;
+    }
+  }
+  if (best_waste <= 2048 || d->n >= ND_DAMAGE_MAX) {
+    d->r[best] = nd_rect_union(d->r[best], r);
+    damage_fold(d, best);
+    return;
+  }
+  d->r[d->n] = r;
+  d->n++;
+}
+
+nd_rect_t nd_damage_bounds(const nd_damage_t *d) {
+  nd_rect_t out = nd_rect(0, 0, 0, 0);
+  UINT32    i;
+
+  if (d == 0) {
+    return out;
+  }
+  for (i = 0u; i < d->n; i++) {
+    out = nd_rect_union(out, d->r[i]);
+  }
+  return out;
+}
+
+UINT64 nd_damage_area(const nd_damage_t *d) {
+  UINT64 sum = 0u;
+  UINT32 i;
+
+  if (d == 0) {
+    return 0u;
+  }
+  for (i = 0u; i < d->n; i++) {
+    sum += (UINT64)d->r[i].w * (UINT64)d->r[i].h;
+  }
+  return sum;
+}
+
 /* ---- surfaces --------------------------------------------------------- */
 
 /* Off-screen pixels are tightly packed as 32-bit words: stride is measured

@@ -85,6 +85,41 @@ static inline nd_rect_t nd_rect_union(nd_rect_t a, nd_rect_t b) {
   return nd_rect(x0, y0, x1 - x0, y1 - y0);
 }
 
+/* ---- damage ----------------------------------------------------------- */
+
+/* One frame's worth of dirty rectangles.
+ *
+ * The compositor used to keep a single bounding box, so two small changes at
+ * opposite corners (a clock tick and the pointer, a widget pulse and a
+ * cursor move) collapsed into one present the size of the screen. On a
+ * machine with no usable 2D engine - every NVIDIA today, and any card whose
+ * driver has not been written - that present is memory the CPU has to push
+ * into an uncached scanout, and it is the whole frame budget. A short list
+ * keeps the rectangles apart and nd_present_region() copies exactly them.
+ *
+ * The list is fixed size on purpose: a timer-interrupt compositor may not
+ * allocate, and past a handful of rectangles the merge cost stops paying
+ * for itself. When the list is full the two rectangles whose union wastes
+ * the fewest pixels are merged. */
+#define ND_DAMAGE_MAX 8
+
+typedef struct {
+  nd_rect_t r[ND_DAMAGE_MAX];
+  UINT32    n;
+} nd_damage_t;
+
+void      nd_damage_reset(nd_damage_t *d);
+/* Add a rectangle, merging it into the closest existing one when the union
+ * adds only a few pixels. Overlaps and containment are folded here. */
+void      nd_damage_add(nd_damage_t *d, nd_rect_t r);
+/* Union of every rectangle in the list (empty when the list is). */
+nd_rect_t nd_damage_bounds(const nd_damage_t *d);
+/* Sum of the rectangles' areas, i.e. the pixels a present will copy. */
+UINT64    nd_damage_area(const nd_damage_t *d);
+static inline int nd_damage_empty(const nd_damage_t *d) {
+  return d == 0 || d->n == 0u;
+}
+
 /* ---- surfaces --------------------------------------------------------- */
 
 typedef struct {
@@ -202,6 +237,13 @@ void nd_fb_bench(void);
  * than save-under means it never blinks out between two draws. */
 void nd_present(nd_rect_t r);
 
+/* Present every rectangle in `d` in one scanout pass: one vertical-blank
+ * wait over their bounding box, one copy per rectangle, one mirror refresh,
+ * one pointer overlay, one fence. This is the form the compositor uses; it
+ * is what keeps a cursor move from dragging a screen-sized copy along with
+ * it. */
+void nd_present_region(const nd_damage_t *d);
+
 /* 1 when presents are synchronised to the display's vertical blank. */
 int nd_present_vsync(void);
 
@@ -260,6 +302,9 @@ void nd_cursor_get(INT32 *x, INT32 *y);
 
 /* Pending pointer damage (old and new position), 1 when there is some. */
 int nd_cursor_take_damage(nd_rect_t *out);
+/* Same, as rectangles: the arrow's old and new positions stay two
+ * rectangles instead of one box spanning the whole path it travelled. */
+int nd_cursor_take_damage_region(nd_damage_t *out);
 
 /* ---- boot splash ------------------------------------------------------ */
 
@@ -490,6 +535,9 @@ void nd_demo_dispatch(const nd_event_t *ev);
 
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
+/* Append the shell's damage to `out` instead of collapsing it into one box.
+ * Returns 1 when anything was added. */
+int nd_demo_take_damage_region(nd_damage_t *out);
 
 /* Repaint the shell scene clipped to `clip` (the WM composites windows
  * on top of this). */

@@ -1987,3 +1987,17 @@ switch 内原分支保留作兜底。
 **验证** 固定构建脚本 `exit=0`，`out/novus-desktop.img` MD5 `DBCAC301DBFF4157196CE77C08A6A8C9`（67,108,864 B）、`out/novus-live.iso` 63,541,248 B。云主机 QEMU 用 `usb-storage` 引导合并后的镜像：`[BOOT] kernel base 0x7D526610`，`[NKM] === selftest PASSED ===`（含 `loaded: demo_drv digest=7a4ab1da786bf2eb`，即 B-86 重签的模块）、`[NTFS] selftest: PASS`、NovusFS+WAL+Merkle PASS、调度/NWM/GFX3D 自检全 PASS，没有意外 `#PF`，随后进桌面，设置与文件管理器两窗、5 个任务 3 个窗口、运行 1 分 15 秒，截图 1024x768 正常（文件管理器里能看到上游新加的 `setup` 程序）。
 
 **未做·未验证** 合并与 B-86 都只到本地提交，**未推送** origin/upstream。真机 U 盘未重刷、未复验（U 盘里还是 B-86 那份 `D094B01E…`）。`user/novusd/tests/data/eicar.txt` 在合并中被标成删除（上游侧删除，用于 AV 测试样本），未单独核对。`kernel/net_http.h:4:33`、`kernel/net_tcp.c:324`（`g_se_ooo` 未使用）、`fs/ntfs/ntfs_selftest.c:33`（`back` 未使用）是既有告警，未处理。`apps/src/bin/hello.rs` 仍未纳入版本管理但已进构建表项。
+
+## B-88 — 无 2D 引擎时按脏矩形刷新（单包围盒 → 多矩形区域）
+
+**为什么** 系统里没有任何可用的 2D 引擎：`kernel/gpu2d.c` 的 Intel/AMD/NVIDIA 三个后端都返回 ENODEV（NVIDIA 要 GSP 固件，Intel 要自己写 ring+GTT），所以"CPU 绘图"不是回退路径，而是唯一路径。这时每帧的开销几乎全部是 `nd_present()` 往 UC 扫描缓冲里写的字节数。而脏区一直是一个**单一包围盒**：`wm.c` 的 `g_damage`、nvgui 的 `g_ctx.damage`、光标的 `g_cursor_damage` 三处都用 `nd_rect_union` 合成，于是指针从屏幕中部跳到左上角、或者指针移动的同时时钟/进度条/窗口动画各自脏一小块，都会合成一个接近全屏的矩形——合成和呈现都按这个盒子来。1024x768 全屏一份拷贝在 QEMU 里实测 786,432 px 花 16.5–20.1M 周期（wc=0），即 21–26 周期/像素；真机 UC 帧缓冲上还要更差。
+
+**做法** `graphics/nd.h`/`nd_core.c` 新增 `nd_damage_t`：固定 8 个矩形的脏区表，不做任何分配（合成器跑在定时器中断里）。`nd_damage_add()` 的合并准则是"并集多出来的像素数"（多出来的像素本来也要拷一次，所以这是精确成本）：包含关系直接折叠，重叠或被包含的直接吞掉，浪费 ≤2048 像素就近合并，表满时并入浪费最少的那格；`damage_fold()` 在合并后把被新矩形吞掉的旧项删掉，避免同一块区域被拷两次。`nd_present_region()` 一次等垂直消隐（按包围盒判定），逐个矩形 `surface_copy`，逐矩形刷镜像输出，最后统一画光标、统一 `sfence`；`nd_present(r)` 变成单矩形包装，外部调用点不用改。
+
+接入三处：`wm.c` 的 `g_damage` 换成区域，`paint()` 拆成 `compose()`（只画进离屏缓冲）+ `paint()`（compose 后 present），新增 `paint_region()` 先逐矩形合成再一次性 `nd_present_region()`——多次 present 会各自等一次消隐，所以必须一起走；`nvgui.c` 的 `ng_damage()` 改为入表，新增 `ng_take_damage_region()`（旧的 `ng_take_damage()` 保留，返回包围盒）；光标脏区改为区域，`nd_cursor_set()` 的"旧位置 + 新位置"就是两个矩形，不再合成一条从旧点到新点的带子。
+
+**验证** 构建 `exit=0`，`out/novus-desktop.img` MD5 `3E1CB9BA057D31974EA93EAF694FCE3D`（67,108,864 B）、`out/novus-live.iso` 63,541,248 B。`nd_selftest` 新增 8 项脏区检查（远距离两块保持分离、包含折叠、邻近合并后的面积、16 块不断入表仍不越界、reset），共 `0x36` 项全过、0 失败。云主机 QEMU（usb-storage 引导该镜像，VNC 下用 QMP `input-send-event` 注入绝对坐标）跑桌面：光标从 (512,256) 跳到 (295,113) 那一帧日志为 `[NDC] take damage 295,113 229x163 rects=2`——两个 12x20 的矩形共 480 px，旧策略是 229x163=37,327 px，同一帧少拷 78 倍；随后的连续小幅移动仍是 `rects=1`（52x38，与旧策略等价，没有退化）。全屏首帧仍是 `rects=1 px=786432`，桌面、窗口文字、圆角、光标（含下标尾部）截图逐像素检查无残留、无拖影，`[NKM]/[NOVS]/[NTFS]/[PE]/[SCHED]/[NWM]` 自检全 PASS，无意外 `#PF`。
+
+**刷盘** U 盘 disk 4（SanDisk，30081024 扇区）已刷入该镜像：LBA 2 起 67,107,840 字节逐字节一致（payload MD5 `5B046F68379B7A9157F1F639A6184035`），分区表 CRC 未变（`DA0BD660`），分区 1 `System` 16 MiB @1 MiB、分区 2 8 MiB @17,825,792。`out/flash-usb.ps1` 的回读改成"跳过 LBA 0/1 + 校验分区表 CRC"，因为 Windows 会把外来 GPT 的 backup LBA 改指到盘尾（30081023）并重算头 CRC——正好是 LBA 1 里的 8 个字节，主 GPT 自洽，UEFI 只读主表。
+
+**未做·未验证** 只在 QEMU（TCG，wc=0）量过，真机 UC 帧缓冲上的实际帧率没有测；`gpu2d` 硬件后端仍全部 ENODEV，这次优化的是软件路径本身。窗口拖动这种"整块都在动"的帧包围盒本来就大，区域表帮不上多少。已本地提交 `65d0f1b`，未推送。

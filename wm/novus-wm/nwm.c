@@ -134,7 +134,7 @@ static UINT8     g_swallow_up;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
-static nd_rect_t g_damage;
+static nd_damage_t g_damage;
 /* Set by nwm_repaint_all(): the next tick composes the whole screen instead of
  * the damage rectangles, because something other than the WM last touched the
  * glass (the boot report page, a text console). Damage tracking is otherwise
@@ -170,7 +170,10 @@ static nd_surface_t *screen(void) { return nd_screen(); }
  * the visible screen only ever holds finished frames. */
 static nd_surface_t *target(void) { return nd_canvas(); }
 
-static void damage(nd_rect_t r) { g_damage = nd_rect_union(g_damage, r); }
+/* Add to the frame's damage. The list, not a single bounding box: a clock
+ * tick and a pointer move are two small patches, and on a machine with no
+ * 2D engine the box between them would be the whole frame budget. */
+static void damage(nd_rect_t r) { nd_damage_add(&g_damage, r); }
 
 /* A window's shadow reaches NWM_SHADOW pixels past the frame, so the
  * pixels it owns are not the pixels it repaints (same rule as nvgui). */
@@ -784,7 +787,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, vis);
 }
 
-static void paint(nd_rect_t clip) {
+/* Compose the scene for one clip rectangle into the off-screen buffer.
+ * Nothing reaches the glass here; present()/paint_region() own that. */
+static void compose(nd_rect_t clip) {
   nd_surface_t *dst = target();
   UINT32        i;
 
@@ -826,7 +831,24 @@ static void paint(nd_rect_t clip) {
    * rectangle to the glass (phased to the vertical blank when the hardware
    * exposes one), refreshes the mirror outputs from the same buffer, and
    * repaints the software pointer on top. */
+}
+
+static void paint(nd_rect_t clip) {
+  compose(clip);
   nd_present(clip);
+}
+
+/* One frame from several dirty rectangles: compose each patch off-screen,
+ * then hand the whole list to one present. Several presents would each wait
+ * for their own blank, so the patches have to travel together - that is the
+ * point of nd_present_region(). */
+static void paint_region(const nd_damage_t *d) {
+  UINT32 i;
+
+  for (i = 0u; i < d->n; i++) {
+    compose(d->r[i]);
+  }
+  nd_present_region(d);
 }
 
 /* ---- protocol --------------------------------------------------------- */
@@ -2132,8 +2154,6 @@ void nwm_repaint_all(void) {
 
 void nwm_tick(void) {
   nd_event_t ev;
-  nd_rect_t  d;
-  nd_rect_t  cd;
 
   if (!g_ready) {
     return;
@@ -2211,26 +2231,36 @@ void nwm_tick(void) {
   /* The shell owns the taskbar clock; the WM owns the tick. */
   nd_demo_idle();
 
-  if (nd_demo_take_damage(&d)) {
-    damage(d);
+  if (nd_demo_take_damage_region(&g_damage)) {
+    /* the shell appended its own rectangles to the frame's list */
   }
   /* Where the pointer was and where it went: composing those rectangles
    * repaints the scene under the old arrow, and nd_present() draws the new
-   * one on top of the finished frame. */
-  if (nd_cursor_take_damage(&cd)) {
-    damage(cd);
-  }
-  if (!nd_rect_empty(g_damage)) {
+   * one on top of the finished frame. Two rectangles, not the box between
+   * them, so a fast diagonal move does not present its whole path. */
+  nd_cursor_take_damage_region(&g_damage);
+  if (!nd_damage_empty(&g_damage)) {
     nd_surface_t *s = screen();
-    nd_rect_t     clip = g_damage;
 
-    g_damage = nd_rect(0, 0, 0, 0);
     if (s != 0) {
-      clip = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+      nd_rect_t scr = nd_rect(0, 0, s->w, s->h);
+      UINT32    i;
+      UINT32    k = 0u;
+
+      for (i = 0u; i < g_damage.n; i++) {
+        nd_rect_t r = nd_rect_intersect(g_damage.r[i], scr);
+
+        if (!nd_rect_empty(r)) {
+          g_damage.r[k] = r;
+          k++;
+        }
+      }
+      g_damage.n = k;
     }
-    if (!nd_rect_empty(clip)) {
-      paint(clip);
+    if (!nd_damage_empty(&g_damage)) {
+      paint_region(&g_damage);
     }
+    nd_damage_reset(&g_damage);
   }
 }
 
@@ -2423,7 +2453,7 @@ void nwm_init(void) {
   g_focus = -1;
   g_drag = -1;
   g_capture = -1;
-  g_damage = nd_rect(0, 0, 0, 0);
+  nd_damage_reset(&g_damage);
   g_requests = 0;
   g_events = 0;
   g_dropped = 0;
@@ -2450,7 +2480,8 @@ void nwm_init(void) {
       if (ctx != 0) {
         ctx->surf = scr;
       }
-      g_damage = nd_rect(0, 0, scr->w, scr->h);
+      nd_damage_reset(&g_damage);
+      damage(nd_rect(0, 0, scr->w, scr->h));
     }
     kputs(nd_canvas_buffered() ? "[NWM] compositor: double buffered\n"
                               : "[NWM] compositor: direct to framebuffer\n");
