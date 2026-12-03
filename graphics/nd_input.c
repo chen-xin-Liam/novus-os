@@ -48,9 +48,20 @@
 /* Device (aux port) commands. */
 #define PS2_DEV_RESET     0xFF
 #define PS2_DEV_SET_RATE  0xF3
+#define PS2_DEV_GET_ID    0xF2
 #define PS2_DEV_SET_RES   0xE8
 #define PS2_DEV_SCALE_1_1 0xE7
 #define PS2_DEV_ENABLE    0xF4
+
+/* What the AUX port turned out to be. The packet width is the part that
+ * matters downstream: an IntelliMouse-class device sends a fourth byte with
+ * the wheel in its low nibble, everything else sends three. */
+#define PS2_PAD_UNKNOWN   0u
+#define PS2_PAD_PLAIN     1u
+#define PS2_PAD_IMPS      2u   /* IntelliMouse: 4 bytes, wheel */
+#define PS2_PAD_SYNAPTICS 3u
+#define PS2_PAD_ELANTECH  4u
+#define PS2_PAD_ALPS      5u
 
 #define PS2_ACK    0xFA
 #define PS2_RESEND 0xFE
@@ -189,6 +200,11 @@ static UINT8  g_ps2_devid;    /* device id read after the reset, 0xFF unknown */
 static UINT8  g_ps2_cfg;      /* controller config byte actually written */
 static UINT8  g_ps2_irq;      /* IRQ1/IRQ12 handlers registered */
 static UINT8  g_ps2_enable;   /* 0xF4 enable-reporting was acknowledged */
+/* What the AUX port turned out to be (PS2_PAD_*) and how long its packets
+ * are. The width changes the decode: an IntelliMouse-class device always
+ * sends four bytes, the fourth carrying the wheel. */
+static UINT8  g_ps2_pad;
+static UINT8  g_mouse_pkt_len;
 /* B-45: 0 = the keyboard never answered its own 0xF4, 1 = it did, 2 = it
  * answered with something other than 0xFA. Distinct from `g_ps2_irq` and from
  * `g_stat_kbd`: "the interface is enabled and no byte ever arrived" is the
@@ -255,7 +271,7 @@ static void vm_mouse_init(void) {
   kputs("[ND] absolute pointer ready (VMware mouse protocol)\n");
 }
 
-static UINT8 g_mouse_packet[3];
+static UINT8 g_mouse_packet[4];
 static UINT8 g_mouse_bytes;
 /* Poll passes during which the open packet made no progress; a packet that
  * survives PS2_PKT_STALLS + 1 passes lost bytes. */
@@ -488,6 +504,149 @@ static UINT8 ps2_mouse_byte(const char *what, UINT8 value, UINT32 spins) {
   return reply;
 }
 
+/* ---- pointer identification ---------------------------------------------
+ *
+ * A laptop's built-in pad answers to the plain mouse reset exactly like a
+ * 3-byte mouse, so on a machine with no external mouse the cursor moves but
+ * the wheel byte and every multi-finger gesture are missing. The three
+ * identification sequences below are the classic ones: they cost a handful
+ * of ACKs at boot and leave the device in its plain reporting mode unless the
+ * sequence is followed through, except for IntelliMouse, where the 4-byte
+ * format is the point. */
+
+/* One command byte with no logging: these sequences send dozens of bytes
+ * whose individual ACKs are noise. */
+static UINT8 ps2_mouse_quiet(UINT8 value) {
+  UINT32 attempt;
+  UINT8  reply = 0;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    ps2_cmd(PS2_CMD_NEXT_MOUSE);
+    ps2_write(value);
+    if (ps2_read_byte(&reply, 1u, PS2_TMO_CMD) == 0) {
+      return 0u;
+    }
+    if (reply == PS2_ACK) {
+      return reply;
+    }
+    if (reply != PS2_RESEND) {
+      return reply;
+    }
+  }
+  return reply;
+}
+
+/* 0xF2 followed by the id byte. 0xFF on silence. */
+static UINT8 ps2_mouse_id_read(void) {
+  UINT8 id = 0xFFu;
+
+  if (ps2_mouse_quiet(PS2_DEV_GET_ID) != PS2_ACK) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&id, 1u, PS2_TMO_CMD) == 0) {
+    return 0xFFu;
+  }
+  return id;
+}
+
+/* Reset, consume BAT (0xAA) and the id that follows it. Returns 0xFF when
+ * the device does not complete the sequence, which is also the answer for a
+ * port with no device behind it. */
+static UINT8 ps2_mouse_reset_id(void) {
+  UINT8 b = 0u;
+
+  if (ps2_mouse_quiet(PS2_DEV_RESET) != PS2_ACK) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&b, 1u, PS2_TMO_BAT) == 0 || b != 0xAAu) {
+    return 0xFFu;
+  }
+  if (ps2_read_byte(&b, 1u, PS2_TMO_CMD) == 0) {
+    return 0xFFu;
+  }
+  return b;
+}
+
+/* Send SET_RATE for each rate in turn, then ask for the id. */
+static UINT8 ps2_mouse_id_after(const UINT8 *rates, UINT32 n) {
+  UINT32 i;
+
+  for (i = 0; i < n; i++) {
+    if (ps2_mouse_quiet(PS2_DEV_SET_RATE) != PS2_ACK) {
+      return 0xFFu;
+    }
+    if (ps2_mouse_quiet(rates[i]) != PS2_ACK) {
+      return 0xFFu;
+    }
+  }
+  return ps2_mouse_id_read();
+}
+
+static void ps2_log_pointer(UINT8 kind, UINT8 id) {
+  const char *name = "plain mouse";
+
+  if (kind == PS2_PAD_SYNAPTICS) {
+    name = "Synaptics touchpad";
+  } else if (kind == PS2_PAD_ELANTECH) {
+    name = "Elantech touchpad";
+  } else if (kind == PS2_PAD_ALPS) {
+    name = "ALPS touchpad";
+  } else if (kind == PS2_PAD_IMPS) {
+    name = "IntelliMouse (wheel)";
+  }
+  kputs("[PS2] pointer: ");
+  kputs(name);
+  kputs(" id=");
+  kputs_hex(id);
+  kputs(", packets=");
+  ps2_dec((UINT32)((kind == PS2_PAD_IMPS) ? 4u : 3u));
+  kputs(" bytes\n");
+}
+
+static UINT8 ps2_mouse_identify(void) {
+  static const UINT8 synaptics_rates[4] = { 0xC8u, 0xC8u, 0xC8u, 0xC8u };
+  static const UINT8 elantech_rates[3] = { 0x0Au, 0x0Au, 0x0Au };
+  static const UINT8 imps_rates[3] = { 200u, 100u, 80u };
+  UINT8 id;
+
+  /* Synaptics and ALPS both answer this one: four 200 Hz writes, then the id
+   * reads 0x47 for Synaptics and 0x73 for ALPS. */
+  id = ps2_mouse_id_after(synaptics_rates, 4u);
+  if (id == 0x47u) {
+    ps2_log_pointer(PS2_PAD_SYNAPTICS, id);
+    return PS2_PAD_SYNAPTICS;
+  }
+  if (id == 0x73u) {
+    ps2_log_pointer(PS2_PAD_ALPS, id);
+    return PS2_PAD_ALPS;
+  }
+
+  /* Elantech answers three 10 Hz writes with an id of 0x03 or 0x04. It keeps
+   * reporting 3-byte packets, so only the log line changes. */
+  if (ps2_mouse_reset_id() != 0xFFu) {
+    id = ps2_mouse_id_after(elantech_rates, 3u);
+    if (id == 0x03u || id == 0x04u) {
+      ps2_log_pointer(PS2_PAD_ELANTECH, id);
+      return PS2_PAD_ELANTECH;
+    }
+  }
+
+  /* IntelliMouse: 200, 100, 80 Hz, then 0x03 (wheel) or 0x04 (wheel and two
+   * extra buttons). From here on the device sends a fourth byte, which the
+   * decoder below reads as the wheel. */
+  if (ps2_mouse_reset_id() != 0xFFu) {
+    id = ps2_mouse_id_after(imps_rates, 3u);
+    if (id == 0x03u || id == 0x04u) {
+      ps2_log_pointer(PS2_PAD_IMPS, id);
+      return PS2_PAD_IMPS;
+    }
+  }
+
+  id = ps2_mouse_reset_id();
+  ps2_log_pointer(PS2_PAD_PLAIN, id);
+  return PS2_PAD_PLAIN;
+}
+
 void nd_input_init(void) {
   UINT8 cfg = 0;
   int cfg_valid = 0;
@@ -533,6 +692,8 @@ void nd_input_init(void) {
   g_ps2_aux = 0u;
   g_ps2_reset = 0u;
   g_ps2_devid = 0xFFu;
+  g_ps2_pad = PS2_PAD_UNKNOWN;
+  g_mouse_pkt_len = 3u;
   g_ps2_cfg = 0xFFu;
   g_ps2_irq = 0u;
   g_ps2_enable = 0u;
@@ -659,6 +820,12 @@ void nd_input_init(void) {
     }
 
     if (mouse_ok != 0) {
+      /* What is actually on the AUX port decides the packet width. This runs
+       * before the sample-rate block so a device that was left in a vendor
+       * mode by the identification sequence gets its reporting rate set
+       * again afterwards. */
+      g_ps2_pad = ps2_mouse_identify();
+      g_mouse_pkt_len = (UINT8)((g_ps2_pad == PS2_PAD_IMPS) ? 4u : 3u);
       /* 100 reports/s. That is the streaming default, but firmware on old
        * boards leaves the device at 40 Hz, which reads as a sluggish pointer. */
       if (ps2_mouse_byte("set sample rate (0xF3)", PS2_DEV_SET_RATE,
@@ -723,6 +890,7 @@ void nd_input_init(void) {
     }
     irq_restore(ps2_flags);
   }
+  nd_input_selftest_ps2();
   vm_mouse_init();
 }
 
@@ -955,7 +1123,7 @@ static void mouse_byte(UINT8 b) {
   }
   g_mouse_stall = 0u; /* progress: this packet is not stalled */
   g_mouse_packet[g_mouse_bytes++] = b;
-  if (g_mouse_bytes < 3u) {
+  if (g_mouse_bytes < g_mouse_pkt_len) {
     return;
   }
   g_mouse_bytes = 0;
@@ -981,6 +1149,23 @@ static void mouse_byte(UINT8 b) {
     }
     /* PS/2 counts Y upward; the shared feed counts it downward. */
     nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, dx, -dy, buttons, 0);
+    if (g_mouse_pkt_len == 4u) {
+      /* The wheel lives in the low nibble of the fourth byte, in two's
+       * complement: 0x01 is one notch away from the user. */
+      INT32 z = (INT32)(g_mouse_packet[3] & 0x0Fu);
+
+      if ((z & 0x08) != 0) {
+        z -= 16;
+      }
+      if (z != 0) {
+        nd_event_t ev;
+
+        memset(&ev, 0, sizeof(ev));
+        ev.type = ND_EV_WHEEL;
+        ev.dy = (INT16)z;
+        nd_input_push(&ev);
+      }
+    }
   }
 }
 
@@ -1400,4 +1585,41 @@ void nd_input_poll(void) {
   usb_hid_poll();    /* collect USB keyboard/mouse reports, if any */
   i2c_hid_poll();    /* the laptop touchpad behind the PCH's I2C block */
   nd_arb_frame_end(); /* one cursor move per source: arbitrate the frame */
+}
+/* Self test for the one thing a mouse-only host cannot prove from outside:
+ * an IntelliMouse packet carries wheel notches in the low nibble of its
+ * fourth byte. Feeds two synthetic packets straight into the decoder so the
+ * handshake has a checked counterpart - QEMU's emulated mouse answers the
+ * magic but its monitor cannot inject a wheel notch. */
+void nd_input_selftest_ps2(void) {
+  nd_event_t ev;
+  UINT8  saved_len = g_mouse_pkt_len;
+  UINT8  saved_bytes = g_mouse_bytes;
+  UINT8  saved_buttons = g_buttons;
+  INT32  notches[4];
+  UINT32 wheels = 0;
+  UINT32 guard = 12u;
+
+  g_mouse_pkt_len = 4u;
+  g_mouse_bytes = 0u;
+  /* +1 notch, then -1 notch (0x0F is minus one in the 4-bit field). */
+  mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x01u);
+  mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x0Fu);
+  while (guard-- != 0u && nd_input_pop(&ev) != 0) {
+    if (ev.type == ND_EV_WHEEL && wheels < 4u) {
+      notches[wheels++] = (INT32)ev.dy;
+    }
+  }
+  g_mouse_pkt_len = saved_len;
+  g_mouse_bytes = saved_bytes;
+  g_buttons = saved_buttons;
+  while (nd_input_pop(&ev) != 0) { /* drop the synthetic clicks */ }
+  kputs("[PS2] wheel selftest: ");
+  if (wheels == 2u && notches[0] == 1 && notches[1] == -1) {
+    kputs("2 notches decoded (+1,-1)\n");
+  } else {
+    kputs("FAIL, decoded ");
+    ps2_dec(wheels);
+    kputs(" notches\n");
+  }
 }

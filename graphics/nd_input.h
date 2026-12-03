@@ -71,6 +71,10 @@ typedef struct {
 
 void nd_input_init(void);
 
+/* Decode two synthetic IntelliMouse packets (wheel +1 and -1) so the 4-byte
+ * packet path is checked even on a host that cannot inject a wheel notch. */
+void nd_input_selftest_ps2(void);
+
 /* Decode the ISR byte queue, without reading hardware. Bounded per call. */
 void nd_input_poll(void);
 

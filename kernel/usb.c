@@ -221,8 +221,13 @@ typedef struct usb_dev {
   UINT16  hid_in_mps;
   UINT8  *hid_buf;     /* dedicated DMA staging buffer (not hc->data) */
   UINT64  hid_buf_phys;
-  UINT8   hid_report[16];
+  UINT8   hid_report[64]; /* a five-contact Precision Touchpad report is ~46 */
   UINT8   hid_pending; /* 1 while an interrupt transfer is outstanding */
+  /* Last position a touch pad put the cursor at, and whether it has one yet:
+   * the pad reports absolute positions, the input layer takes deltas. */
+  INT32   hid_touch_x;
+  INT32   hid_touch_y;
+  UINT8   hid_touch_valid;
   hid_boot_kbd_t hid_boot_kbd; /* shared boot-protocol decode + LED state */
 
   /* Raw configuration descriptor kept from enumeration. Interface headers
@@ -3287,6 +3292,21 @@ static int hid_read_descriptor(usb_t *u) {
     return -1;
   }
   parsed = hid_parse_report(u->hc->data, 255, &u->hid_layout);
+  if (parsed == 1 && u->hid_layout.touch != 0u) {
+    /* A Digitizer: touch pad or touch screen. It shares the interrupt-IN
+     * plumbing with a mouse but decodes into contacts instead of deltas. */
+    u->hid_kind = USB_HID_MOUSE;
+    u->hid_generic = 1;
+    u->hid_touch_valid = 0u;
+    kputs("[USB] HID touch pad: contacts=");
+    kputs_hex(u->hid_layout.touch_count);
+    kputs(" report=");
+    kputs_hex(hid_report_bytes(&u->hid_layout));
+    kputs(" bytes, id=");
+    kputs_hex(u->hid_layout.report_id);
+    kputs("\n");
+    return 0;
+  }
   if (parsed == 1) {
     u->hid_kind = USB_HID_MOUSE;
     u->hid_generic = 1;
@@ -3427,6 +3447,79 @@ static void hid_decode_keyboard(usb_t *u, UINT8 src) {
   hid_boot_kbd_decode(&u->hid_boot_kbd, u->hid_report, src);
 }
 
+/* Move the cursor from a touch pad report: the lowest-numbered contact that
+ * is down carries the pointer, the rest only count towards the log line. A
+ * report with no finger down releases the left button where the pointer last
+ * was. Touch pads have no relative mode, so every position goes through the
+ * absolute feed and is applied the moment it arrives. */
+static void hid_decode_touch_pad(usb_t *u, UINT8 src) {
+  hid_contact_t c[HID_MAX_CONTACTS];
+  UINT8  buttons = 0;
+  UINT8  mask = 0;
+  int    n;
+  const nd_display_t *d;
+  INT32  w = 1024;
+  INT32  h = 768;
+  const hid_contact_map_t *cm;
+  INT32  range_x;
+  INT32  range_y;
+  INT32  tx;
+  INT32  ty;
+
+  n = hid_decode_touch(&u->hid_layout, u->hid_report, u->hid_last_len, c,
+                       HID_MAX_CONTACTS, &buttons);
+  mask = (UINT8)(buttons & (ND_BUTTON_RIGHT | ND_BUTTON_MIDDLE));
+  if (n > 0) {
+    mask |= ND_BUTTON_LEFT;
+  }
+  if (n <= 0) {
+    /* Finger lifted: keep the position, drop the left button. */
+    if (u->hid_touch_valid != 0u) {
+      nd_input_feed_mouse_src(src, 0, 0, mask, 1);
+    }
+    return;
+  }
+  d = nd_display();
+  if (d != NULL && d->available != 0u) {
+    w = (INT32)d->width;
+    h = (INT32)d->height;
+  }
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  cm = &u->hid_layout.contact[c[0].slot];
+  range_x = cm->x_max - cm->x_min;
+  range_y = cm->y_max - cm->y_min;
+  if (range_x <= 0 || range_y <= 0) {
+    return;
+  }
+  tx = (INT32)(((UINT64)(UINT32)(c[0].x - cm->x_min) * (UINT64)(w - 1)) /
+               (UINT64)range_x);
+  ty = (INT32)(((UINT64)(UINT32)(c[0].y - cm->y_min) * (UINT64)(h - 1)) /
+               (UINT64)range_y);
+  if (tx < 0) {
+    tx = 0;
+  }
+  if (ty < 0) {
+    ty = 0;
+  }
+  if (tx > w - 1) {
+    tx = w - 1;
+  }
+  if (ty > h - 1) {
+    ty = h - 1;
+  }
+  if (u->hid_touch_valid == 0u) {
+    u->hid_touch_x = tx;
+    u->hid_touch_y = ty;
+    u->hid_touch_valid = 1u;
+  }
+  nd_input_feed_mouse_src(src, tx - u->hid_touch_x, ty - u->hid_touch_y, mask,
+                          1);
+  u->hid_touch_x = tx;
+  u->hid_touch_y = ty;
+}
+
 static void hid_decode_mouse(usb_t *u, UINT8 src) {
   const UINT8 *rep = u->hid_report;
   UINT8 buttons = 0;
@@ -3434,6 +3527,10 @@ static void hid_decode_mouse(usb_t *u, UINT8 src) {
   INT32 dy = 0;
   INT32 wheel = 0;
 
+  if (u->hid_generic != 0u && u->hid_layout.touch != 0u) {
+    hid_decode_touch_pad(u, src);
+    return;
+  }
   if (u->hid_generic != 0u) {
     /* Descriptor-driven: the field positions, widths and the relative /
      * absolute question all came from the device. */

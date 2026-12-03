@@ -46,6 +46,7 @@
 #include "ahci.h"
 #include "nvme.h"
 #include "usb.h"
+#include "hid.h"
 /* M12: the device table the device manager reads. */
 #include "devtab.h"
 #include "touchpad.h"
@@ -1124,6 +1125,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_DISPLAY
   /* Both need the heap; neither needs the scheduler. */
   nd_boot_stage(95, "初始化显示");
+  /* Descriptor parsing and multi-contact decoding, against canned
+   * descriptors: no device is touched, this only proves the parser. */
+  hid_selftest();
   nd_selftest();
   novus_timeline("display selftest done");
   kputs("[BOOT] display selftest done\n");
