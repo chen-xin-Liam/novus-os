@@ -82,6 +82,24 @@ pub fn close(fd: u64) -> bool {
     sys::call(11, fd, 0, 0, 0) == 0
 }
 
+/// The kernel refuses a file call with -2 when the desktop has no session
+/// (see the session gate in kernel/trap.c). -1 keeps its old meaning: the
+/// path is not there. The shell needs the difference: a locked file system
+/// is not an empty disk.
+pub const ERR_DENIED: i64 = -2;
+
+/// The raw result of a stat: 0 on success, ERR_DENIED when the session gate
+/// refused the call, -1 when the path does not exist.
+pub fn stat_code(path: &str) -> i64 {
+    let Some(bytes) = path_arg(path) else {
+        return -1;
+    };
+    let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };
+    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, 0, 0);
+    let _keep_alive = bytes;
+    if rc == 0 { 0 } else { rc }
+}
+
 pub fn stat(path: &str) -> Option<Stat> {
     let bytes = path_arg(path)?;
     let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };

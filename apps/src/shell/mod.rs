@@ -150,9 +150,24 @@ impl Shell {
             sdepth: 0,
         };
         s.cwd[0] = b'/';
-        /* The standard root tree gives every user a real home; path.rs uses
-         * the same constant when expanding `~` outside a Shell instance. */
-        s.set_var(b"HOME", path::DEFAULT_HOME);
+        /* A home directory that exists. The standard tree gives every user
+         * /Users/alice, but a volume seeded without a user tree (a live
+         * medium, an image copied without it) has no such directory, and
+         * then `cd` and `~` fail with "no such file or directory". Create
+         * it when the volume accepts writes, and fall back to the root when
+         * it does not - a shell without a home is still a usable shell. */
+        {
+            let home = core::str::from_utf8(path::DEFAULT_HOME).unwrap_or("/");
+            if fs::stat(home).is_none() {
+                let _ = fs::mkdir("/Users");
+                let _ = fs::mkdir(home);
+            }
+            if fs::stat(home).is_some() {
+                s.set_var(b"HOME", path::DEFAULT_HOME);
+            } else {
+                s.set_var(b"HOME", b"/");
+            }
+        }
         s.set_var(b"PWD", b"/");
         s.set_var(b"USER", b"user");
         s.set_var(b"SHELL", b"nsh");
@@ -161,6 +176,25 @@ impl Shell {
 
     /// Resolve `input` to an absolute path using the cwd, writing into `out`.
     pub fn abs_path(&self, input: &[u8], out: &mut [u8]) -> usize {
+        /* `~` is this shell's home, not a fixed path: the volume may not
+         * carry a user tree, and the home falls back to the root then. */
+        if input.first() == Some(&b'~') {
+            let home = self.get_var(b"HOME").unwrap_or(b"/");
+            let mut tmp = [0u8; PATH_MAX];
+            let mut n = 0usize;
+
+            while n < home.len() && n + 1 < tmp.len() {
+                tmp[n] = home[n];
+                n += 1;
+            }
+            let mut i = 1usize;
+            while i < input.len() && n + 1 < tmp.len() {
+                tmp[n] = input[i];
+                n += 1;
+                i += 1;
+            }
+            return path::normalize(&self.cwd[..self.cwd_len], &tmp[..n], out);
+        }
         path::normalize(&self.cwd[..self.cwd_len], input, out)
     }
 

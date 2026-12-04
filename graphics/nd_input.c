@@ -166,6 +166,7 @@ typedef struct {
 static nd_src_moves_t g_src_moves[ND_INPUT_SRC_COUNT];
 static UINT32 g_arb_stamp;
 static int g_absolute_frame;
+static UINT32 g_absolute_src = 0xFFFFFFFFu;
 static struct {
   UINT32 key;
   UINT8  src;
@@ -249,10 +250,20 @@ static vm_mouse_regs_t vm_mouse_call(UINT32 command, UINT32 value) {
   return r;
 }
 
-static void vm_mouse_init(void) {
+static void vm_mouse_init(int ps2_present) {
   UINT32 c;
   vm_mouse_regs_t r;
   g_absolute_mouse = 0;
+  /* Two pointer sources fight each other: the backdoor pointer reports an
+   * absolute position while the PS/2 mouse reports a relative one, and the
+   * cursor ends up wherever the older report put it - in a virtual machine
+   * that is the top-left corner, and the click lands nowhere. The PS/2
+   * mouse is the primary device; the backdoor pointer is the fallback for
+   * a guest that has none. */
+  if (ps2_present) {
+    kputs("[ND] PS/2 mouse present: backdoor pointer left off\n");
+    return;
+  }
   cpuid(1, 0, 0, 0, &c, 0);
   if ((c & (1u << 31)) == 0) return;
   r = vm_mouse_call(10, ~0x564D5868u);
@@ -273,6 +284,9 @@ static void vm_mouse_init(void) {
 
 static UINT8 g_mouse_packet[4];
 static UINT8 g_mouse_bytes;
+/* Set once the relative mouse has delivered a packet: from then on it owns
+ * the pointer and the backdoor device is only a fallback. */
+static int g_ps2_mouse_alive;
 /* Poll passes during which the open packet made no progress; a packet that
  * survives PS2_PKT_STALLS + 1 passes lost bytes. */
 static UINT8 g_mouse_stall;
@@ -293,11 +307,39 @@ static UINT8  g_uni_digits;
 
 /* ---- queue ------------------------------------------------------------ */
 
+/* Remove the oldest queued mouse move, if there is one. A move is the only
+ * event the system can afford to lose: a dropped button edge leaves a
+ * capture behind and swallows the next click. */
+static int nd_queue_drop_move(void) {
+  UINT32 i = g_tail;
+  UINT32 j;
+
+  while (i != g_head) {
+    if (g_queue[i].type == ND_EV_MOUSE_MOVE) {
+      for (j = i; j + 1u != g_head; j++) {
+        g_queue[j] = g_queue[j + 1u];
+      }
+      g_head = (g_head + ND_EVENT_QUEUE - 1u) % ND_EVENT_QUEUE;
+      return 1;
+    }
+    i = (i + 1u) % ND_EVENT_QUEUE;
+  }
+  return 0;
+}
+
 void nd_input_push(const nd_event_t *ev) {
   UINT32 next = (g_head + 1u) % ND_EVENT_QUEUE;
 
   if (next == g_tail) {
-    return; /* full: drop the newest, never block the tick handler */
+    if (ev->type == ND_EV_MOUSE_MOVE) {
+      return; /* full: a stale position is the cheapest thing to lose */
+    }
+    if (!nd_queue_drop_move()) {
+      /* Nothing movable in the queue: drop the oldest event rather than
+       * the button edge that is arriving now. */
+      g_tail = (g_tail + 1u) % ND_EVENT_QUEUE;
+    }
+    next = (g_head + 1u) % ND_EVENT_QUEUE;
   }
   g_queue[g_head] = *ev;
   g_head = next;
@@ -679,6 +721,7 @@ void nd_input_init(void) {
   }
   g_arb_stamp = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
   g_frame_key_count = 0u;
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
@@ -891,7 +934,7 @@ void nd_input_init(void) {
     irq_restore(ps2_flags);
   }
   nd_input_selftest_ps2();
-  vm_mouse_init();
+  vm_mouse_init(mouse_ok == 0);
 }
 
 /* ---- scancode set 1 --------------------------------------------------- */
@@ -1128,6 +1171,7 @@ static void mouse_byte(UINT8 b) {
   }
   g_mouse_bytes = 0;
   g_diag_pkt_ok++;
+  g_ps2_mouse_alive = 1;
   {
     UINT8  flags = g_mouse_packet[0];
     UINT8  buttons = (UINT8)(flags & 0x07u);
@@ -1174,6 +1218,15 @@ static void vm_mouse_poll(void) {
   const nd_display_t *d = nd_display();
   INT32 w = d && d->available ? (INT32)d->width : 1024;
   INT32 h = d && d->available ? (INT32)d->height : 768;
+  /* The relative mouse has the pointer as soon as it delivers a packet. The
+   * backdoor pointer keeps reporting its own idea of where the pointer is -
+   * in a virtual machine that is the top-left corner, because the host has
+   * no window to point at - and every one of those reports drags the cursor
+   * away from where the user just moved it. So the absolute device is only
+   * read while the relative one is silent. */
+  if (g_ps2_mouse_alive) {
+    return;
+  }
   while (g_absolute_mouse && guard-- != 0) {
     vm_mouse_regs_t r = vm_mouse_call(40, 0);
     UINT8 buttons;
@@ -1292,6 +1345,7 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
      * in this same frame read the real cursor coordinates. */
     s->count = 0u;
     g_absolute_frame = 1;
+    g_absolute_src = src;
     nd_commit_move(dx, dy);
     return;
   }
@@ -1353,6 +1407,7 @@ static void nd_arb_frame_begin(void) {
   g_frame_dropped_moves = 0u;
   g_frame_dropped_keys = 0u;
   g_absolute_frame = 0;
+  g_absolute_src = 0xFFFFFFFFu;
 }
 
 static void nd_arb_frame_end(void) {
@@ -1363,28 +1418,25 @@ static void nd_arb_frame_end(void) {
   UINT32 dropped = 0u;
   nd_src_moves_t *s;
 
-  if (g_absolute_frame != 0) {
-    /* The absolute device already placed the cursor. Relative deltas from
-     * this frame would push it a second time. */
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      g_frame_dropped_moves += g_src_moves[i].count;
+  for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
+    s = &g_src_moves[i];
+    if (s->count == 0u) {
+      continue;
     }
-  } else {
-    for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
-      s = &g_src_moves[i];
-      if (s->count == 0u) {
-        continue;
-      }
-      if (winner == ND_INPUT_SRC_COUNT) {
-        winner = i;
-        best = s->stamp;
-      } else if (s->stamp > best) {
-        g_frame_dropped_moves += g_src_moves[winner].count;
-        winner = i;
-        best = s->stamp;
-      } else {
-        g_frame_dropped_moves += s->count;
-      }
+    /* The absolute device already placed the cursor. Skip only that source:
+     * a touchpad report must not silence the USB mouse for the whole frame. */
+    if (g_absolute_frame != 0 && i == g_absolute_src) {
+      continue;
+    }
+    if (winner == ND_INPUT_SRC_COUNT) {
+      winner = i;
+      best = s->stamp;
+    } else if (s->stamp > best) {
+      g_frame_dropped_moves += g_src_moves[winner].count;
+      winner = i;
+      best = s->stamp;
+    } else {
+      g_frame_dropped_moves += s->count;
     }
   }
 
@@ -1582,6 +1634,11 @@ void nd_input_poll(void) {
     }
   }
   vm_mouse_poll();
+  /* Commit PS/2 first. USB enumeration or an I2C-HID transfer can take far
+   * longer than one tick on real hardware; if that happens the PS/2 pointer
+   * must already have moved instead of waiting behind it. */
+  nd_arb_frame_end();
+  nd_arb_frame_begin();
   usb_hid_poll();    /* collect USB keyboard/mouse reports, if any */
   i2c_hid_poll();    /* the laptop touchpad behind the PCH's I2C block */
   nd_arb_frame_end(); /* one cursor move per source: arbitrate the frame */

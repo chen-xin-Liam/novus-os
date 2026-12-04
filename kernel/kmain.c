@@ -1496,10 +1496,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         int install_mode = (shared_mem_get() != NULL &&
                             shared_mem_get()->boot_mode == SHM_BOOT_MODE_INSTALL);
 
-        /* The installer is the only session in install mode; on a live medium
-         * session_init() marks the session live and logged in (no login window);
-         * an installed system still asks for an account. */
-        if (!install_mode && !g_console_session) {
+        /* The session decides whether the file system may be used at all.
+         * It has to exist in install mode as well: the install medium is a
+         * live medium (its root is an image in memory), so session_init()
+         * marks it live and logged in, and the installer - and any shell
+         * opened next to it - can read the volumes. Skipping it there
+         * locked the file system and the terminal reported every path as
+         * missing. */
+        if (!g_console_session) {
           session_init();
         }
         novus_timeline("session init");

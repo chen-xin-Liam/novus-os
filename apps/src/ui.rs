@@ -10,7 +10,7 @@
 //! enforces; the client side counts and warns instead of silently losing
 //! the tail of a frame.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 
 use crate::lang;
 use crate::sinfo;
@@ -116,6 +116,218 @@ pub fn set_accent_rgb(rgb: u32) {
 pub fn set_palette(dark: bool) {
     DARK.store(dark, Ordering::Relaxed);
 }
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// The size every application was authored against. Layout values are
+/// expressed in this space and scaled to the client area the window
+/// actually got, so nothing depends on an absolute pixel constant.
+pub const DESIGN_W: i16 = 720;
+pub const DESIGN_H: i16 = 584;
+
+/// Everything an application needs to place itself, derived from the size it
+/// was given. No absolute coordinates: the navigation rail is a fraction of
+/// the width, the content column is what is left, and every gap is a
+/// multiple of the base spacing.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub w: i16,
+    pub h: i16,
+    /// Per-mille factor between the design space and this client area.
+    pub scale: i16,
+    pub pad: i16,
+    pub gap: i16,
+    pub row_h: i16,
+    pub nav_w: i16,
+    pub content_x: i16,
+    pub content_w: i16,
+    pub title_y: i16,
+    pub subtitle_y: i16,
+    pub footer_h: i16,
+    /// True when the client is big enough for the double-height face.
+    pub big_type: bool,
+}
+
+impl Layout {
+    /// A design-space length converted into this client area.
+    pub fn px(&self, v: i16) -> i16 {
+        ((v as i32 * self.scale as i32 + 500) / 1000) as i16
+    }
+}
+
+/// Build the layout for a client area. The scale follows the smaller of the
+/// two axes so a wide-but-short window does not stretch the rows, and it is
+/// clamped so the interface never becomes a postage stamp or a poster.
+/// `design_w`/`design_h` are the size this application was authored
+/// against; every other application has its own.
+pub fn layout_for(w: i16, h: i16, design_w: i16, design_h: i16) -> Layout {
+    let mut scale = ((w as i32) * 1000 / design_w as i32)
+        .min((h as i32) * 1000 / design_h as i32);
+    if scale < 700 {
+        scale = 700;
+    }
+    if scale > 1500 {
+        scale = 1500;
+    }
+    let s = scale as i16;
+    let px = |v: i16| -> i16 { ((v as i32 * scale + 500) / 1000) as i16 };
+    let nav_w = {
+        let n = w / 5;
+        if n < 140 {
+            140
+        } else if n > 230 {
+            230
+        } else {
+            n
+        }
+    };
+    let gap = px(12);
+    let content_x = nav_w + gap;
+    let mut content_w = w - content_x - px(16);
+    if content_w < 240 {
+        content_w = 240;
+    }
+
+    Layout {
+        w,
+        h,
+        scale: s,
+        pad: px(16),
+        gap,
+        row_h: px(28),
+        nav_w,
+        content_x,
+        content_w,
+        title_y: px(18),
+        subtitle_y: px(54),
+        footer_h: px(34),
+        big_type: scale >= 1150,
+    }
+}
+
+/// Draw a heading: the double-height face on a roomy client, the normal one
+/// on a small one. The caller never has to know which.
+pub fn head(w: &mut wm::Win, x: i16, y: i16, caption: &str) {
+    if big_type() {
+        w.text_big(x, y, text(), caption);
+    } else {
+        w.text(x, y, text(), caption);
+    }
+}
+
+/// The size of the primary output, or 1024x768 when the kernel reports
+/// nothing. Applications use it to choose a window that fits the screen.
+pub fn display_size(sys_port: u64) -> (i16, i16) {
+    if let Some(d) = sinfo::display(sys_port) {
+        if d.count > 0 {
+            let mut i = 0u32;
+            while i < d.count && i < 4 {
+                let o = d.out[i as usize];
+                if o.width != 0 && o.height != 0 {
+                    return (o.width as i16, o.height as i16);
+                }
+                i += 1;
+            }
+        }
+    }
+    (1024, 768)
+}
+
+/// A window that fits the screen: the authored size grown with the display
+/// and never larger than the display itself. The bottom of the screen
+/// belongs to the shell's taskbar, so the window is kept inside the work
+/// area with a margin - the WM clamps a window that reaches into it, and a
+/// clamped window is taller than the client area the application laid out
+/// for.
+pub fn window_size(sys_port: u64, design_w: i16, design_h: i16) -> (i16, i16, i16, i16) {
+    let (dw, dh) = display_size(sys_port);
+    let mut k = ((dw as i32) * 1000 / design_w as i32)
+        .min((dh as i32) * 1000 / design_h as i32);
+    if k < 1000 {
+        k = 1000; /* never smaller than the authored size */
+    }
+    if k > 1600 {
+        k = 1600;
+    }
+    let work_h = (dh as i32) - (dh as i32) / 8;
+    let mut cw = ((design_w as i32) * k / 1000) as i16;
+    let mut ch = ((design_h as i32) * k / 1000) as i16;
+    if cw > dw {
+        cw = dw;
+    }
+    if ch as i32 > work_h {
+        ch = work_h as i16;
+    }
+    let x = (dw - cw) / 2;
+    let y = (work_h as i16 - ch) / 2;
+    (x, y, cw, ch)
+}
+
+// ---------------------------------------------------------------------------
+// The live layout
+// ---------------------------------------------------------------------------
+//
+// An application has exactly one window, so the layout of that window is a
+// property of the process. Publishing it once keeps the drawing code free
+// of absolute coordinates: it asks for `ui::content_x()` and gets the place
+// that actually belongs to the size it was given.
+
+static L_W: AtomicI16 = AtomicI16::new(DESIGN_W);
+static L_H: AtomicI16 = AtomicI16::new(DESIGN_H);
+static L_SCALE: AtomicI16 = AtomicI16::new(1000);
+static L_NAV: AtomicI16 = AtomicI16::new(168);
+static L_CX: AtomicI16 = AtomicI16::new(188);
+static L_CW: AtomicI16 = AtomicI16::new(512);
+static L_PAD: AtomicI16 = AtomicI16::new(16);
+static L_GAP: AtomicI16 = AtomicI16::new(12);
+static L_ROW: AtomicI16 = AtomicI16::new(28);
+static L_TITLE: AtomicI16 = AtomicI16::new(18);
+static L_SUB: AtomicI16 = AtomicI16::new(54);
+static L_FOOT: AtomicI16 = AtomicI16::new(34);
+static L_BIG: AtomicBool = AtomicBool::new(false);
+
+/// Publish the layout of the client area this application received.
+/// `design_w`/`design_h` are the size this application was authored
+/// against, so the scale is relative to its own design and not to the
+/// settings window.
+pub fn set_layout(w: i16, h: i16, design_w: i16, design_h: i16) {
+    let l = layout_for(w, h, design_w, design_h);
+
+    L_W.store(l.w, Ordering::Relaxed);
+    L_H.store(l.h, Ordering::Relaxed);
+    L_SCALE.store(l.scale, Ordering::Relaxed);
+    L_NAV.store(l.nav_w, Ordering::Relaxed);
+    L_CX.store(l.content_x, Ordering::Relaxed);
+    L_CW.store(l.content_w, Ordering::Relaxed);
+    L_PAD.store(l.pad, Ordering::Relaxed);
+    L_GAP.store(l.gap, Ordering::Relaxed);
+    L_ROW.store(l.row_h, Ordering::Relaxed);
+    L_TITLE.store(l.title_y, Ordering::Relaxed);
+    L_SUB.store(l.subtitle_y, Ordering::Relaxed);
+    L_FOOT.store(l.footer_h, Ordering::Relaxed);
+    L_BIG.store(l.big_type, Ordering::Relaxed);
+}
+
+/// The client width the window was given.
+pub fn cw() -> i16 { L_W.load(Ordering::Relaxed) }
+/// The client height the window was given.
+pub fn ch() -> i16 { L_H.load(Ordering::Relaxed) }
+/// A design-space length converted into the current client area.
+pub fn px(v: i16) -> i16 {
+    ((v as i32 * L_SCALE.load(Ordering::Relaxed) as i32 + 500) / 1000) as i16
+}
+pub fn nav_w() -> i16 { L_NAV.load(Ordering::Relaxed) }
+pub fn content_x() -> i16 { L_CX.load(Ordering::Relaxed) }
+pub fn content_w() -> i16 { L_CW.load(Ordering::Relaxed) }
+pub fn pad() -> i16 { L_PAD.load(Ordering::Relaxed) }
+pub fn gap() -> i16 { L_GAP.load(Ordering::Relaxed) }
+pub fn row_h() -> i16 { L_ROW.load(Ordering::Relaxed) }
+pub fn title_y() -> i16 { L_TITLE.load(Ordering::Relaxed) }
+pub fn subtitle_y() -> i16 { L_SUB.load(Ordering::Relaxed) }
+pub fn footer_h() -> i16 { L_FOOT.load(Ordering::Relaxed) }
+pub fn big_type() -> bool { L_BIG.load(Ordering::Relaxed) }
 
 // ---------------------------------------------------------------------------
 // Text helpers

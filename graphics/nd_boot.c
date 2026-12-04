@@ -109,7 +109,10 @@ static void splash_status(nd_surface_t *s);
  * otherwise a temporary view of the captured framebuffer. Exported so the
  * boot menu can draw on the same surface the splash uses. */
 nd_surface_t *splash_surface(void) {
-  nd_surface_t       *s = nd_screen();
+  /* Draw into the compositor's canvas whenever one exists. Writing the
+   * scanout directly makes the next nd_present() copy the stale canvas back
+   * over the splash (and leaves black bands outside the copied rectangle). */
+  nd_surface_t       *s = nd_canvas_buffered() ? nd_canvas() : nd_screen();
   const nd_display_t *d;
 
   if (s != 0) {

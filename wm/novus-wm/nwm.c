@@ -29,6 +29,7 @@
 #include "nvgui.h"
 #include "nwm.h"
 #include "usblog.h"
+#include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
 #if CONFIG_NOVUS_DWM
@@ -346,7 +347,11 @@ static void focus_set(int idx) {
     ev.win = g_wins[old].id;
     ev.focused = 0;
     deliver(g_wins[old].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[old].rect);
+    /* Only the title band changes colour on focus. Damaging the whole
+     * window forced the client to re-send a full display list and turned a
+     * click on one window into a full-screen composite. */
+    damage(nd_rect(g_wins[old].rect.x, g_wins[old].rect.y,
+                   g_wins[old].rect.w, NWM_TITLE_H));
   }
   g_focus = idx;
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
@@ -356,7 +361,8 @@ static void focus_set(int idx) {
     ev.win = g_wins[idx].id;
     ev.focused = 1;
     deliver(g_wins[idx].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
-    damage(g_wins[idx].rect);
+    damage(nd_rect(g_wins[idx].rect.x, g_wins[idx].rect.y,
+                   g_wins[idx].rect.w, NWM_TITLE_H));
   }
 }
 
@@ -701,7 +707,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   }
 
   save_corners(s, w->rect);
-  nd_round_rect(s, w->rect, 10, t->win_bg);
+  /* Acrylic frame: the wallpaper shows through the title band, while the
+   * client fill below stays opaque for readability. */
+  nd_glass_rect(s, w->rect, 10, t->win_bg, 214u, 6u);
 
   /* Title band: the window's own rounded body, clipped to the title rows.
    * The arc stays antialiased at every radius; the old inset table stepped
@@ -727,7 +735,8 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, nd_rect_intersect(
                             vis, nd_rect(w->rect.x, w->rect.y, w->rect.w,
                                          NWM_TITLE_H)));
-  nd_round_rect(s, w->rect, 10, title_bg);
+  nd_glass_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                10, title_bg, 118u, 6u);
   nd_hline(s, w->rect.x + 1, w->rect.x + w->rect.w - 2,
            w->rect.y + NWM_TITLE_H - 1, t->win_border);
   nd_text(s, w->rect.x + 12,
@@ -1849,7 +1858,11 @@ static void route(const nd_event_t *ev) {
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
       if (modal < 0) {
-        focus_set(-1);
+        /* The shell owns this click (dock/start/quick/desktop). Do not drop
+         * the focused window first: doing so sent FOCUS 0 then FOCUS 1 to
+         * the same client and damaged the whole window twice, turning every
+         * dock click into a full-screen repaint. Focus stays where it is
+         * until a window is actually selected. */
         nd_demo_dispatch(ev);
       }
       break;
@@ -2006,11 +2019,13 @@ static void pump(void) {
   UINT32    n = 0;
 
   /* Bounded work per tick: a client cannot make the scheduler spend the
-   * whole slice inside the WM. 32, not 8 (B-35): at 8 the drain rate (8 per
-   * 10 ms tick) was below what a single window repaint sends, so clients
-   * spent their slices retrying IPC_EBUSY instead of drawing. 32 keeps the
-   * bound while letting one repaint finish inside a couple of ticks. */
-  while (n < 32u && ipc_try_recv(g_port, &msg) >= 0) {
+   * whole slice inside the WM. The bound was 8 (B-35) because at 8 the drain
+   * rate was below what one window repaint sends; it is 32 because a full
+   * client frame is up to 280 messages (120 shapes + 160 texts), so even 32
+   * per tick needed nine ticks - about 90 ms - before a switched-to window
+   * showed its new content. 96 per tick finishes the same frame in three
+   * ticks while staying far below the tick budget. */
+  while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
     handle_request(&msg);
     n++;
   }
@@ -2152,6 +2167,11 @@ void nwm_repaint_all(void) {
   g_repaint_all = 1u;
 }
 
+/* The desktop loop runs at the frame rate; USB housekeeping (hot-plug scan,
+ * hub children, boot log retry) runs once a second instead. */
+#define NWM_HOUSEKEEPING_EVERY 60u
+static UINT32 g_housekeeping_ticks;
+
 void nwm_tick(void) {
   nd_event_t ev;
 
@@ -2171,34 +2191,48 @@ void nwm_tick(void) {
       kputs("[NWM] full repaint requested by an outside writer\n");
     }
   }
-  if (g_sh_req) {
-    g_sh_req = 0;
-    shutdown_begin();
-    return;
+  /* Service input before any shutdown branch: the tick is the only place
+   * that drains the PS/2 controller and polls USB/I2C. Returning early here
+   * used to leave both pointers frozen while the veil kept animating. */
+  nd_input_poll();
+  /* Slow USB work - hot-plug, hub children, the boot log retry - belongs to
+   * the desktop loop, not the input tick: a port that has just appeared can
+   * cost tens of milliseconds to enumerate, and the pointer's movement is
+   * committed after usb_hid_poll() returns. Once a second is enough for a
+   * device the user has just plugged in. */
+  if (++g_housekeeping_ticks >= NWM_HOUSEKEEPING_EVERY) {
+    g_housekeeping_ticks = 0u;
+    usb_housekeeping();
   }
-  if (g_sh_phase == NWM_SH_PHASE_POWER) {
-    /* Nothing may repaint over the last veil frame. Give it a full display
-     * interval before S5 instead of killing the panel mid-scanout. */
-    if (g_sh_power_hold != 0u) {
-      g_sh_power_hold--;
+  if (g_sh_req || g_sh_phase != 0u) {
+    nd_event_t drop;
+
+    while (nd_input_pop(&drop) != 0) {
+      /* The shutdown veil owns the screen; discard rather than let the
+       * queue fill while the user waits for power-off. */
+    }
+    if (g_sh_req) {
+      g_sh_req = 0;
+      shutdown_begin();
       return;
     }
-    g_sh_phase = 0;
-    /* Write S5 now, from the tick. The deferred form (flush, park, then S5
-     * from task context) lives on the branch that owns kernel/power.c; until
-     * it is committed here, the compositor must not call a function this
-     * tree does not have. */
-    power_off_now();
-    return;
-  }
-  if (g_sh_phase != 0u) {
+    if (g_sh_phase == NWM_SH_PHASE_POWER) {
+      /* Nothing may repaint over the last veil frame. Give it a full display
+       * interval before S5 instead of killing the panel mid-scanout. */
+      if (g_sh_power_hold != 0u) {
+        g_sh_power_hold--;
+        return;
+      }
+      g_sh_phase = 0;
+      power_off_now();
+      return;
+    }
     shutdown_advance();
     if (g_sh_phase == NWM_SH_PHASE_POWER) {
       g_sh_power_hold = NWM_SH_POWER_HOLD_TICKS - 1u;
     }
     return;
   }
-  nd_input_poll();
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
@@ -2234,11 +2268,9 @@ void nwm_tick(void) {
   if (nd_demo_take_damage_region(&g_damage)) {
     /* the shell appended its own rectangles to the frame's list */
   }
-  /* Where the pointer was and where it went: composing those rectangles
-   * repaints the scene under the old arrow, and nd_present() draws the new
-   * one on top of the finished frame. Two rectangles, not the box between
-   * them, so a fast diagonal move does not present its whole path. */
-  nd_cursor_take_damage_region(&g_damage);
+  /* The pointer is save-under in the HAL: a move puts back the pixels it
+   * covered and paints the arrow itself, so it adds no scene damage and a
+   * fast diagonal move cannot drag its whole path into the frame. */
   if (!nd_damage_empty(&g_damage)) {
     nd_surface_t *s = screen();
 

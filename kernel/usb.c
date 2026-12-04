@@ -3680,12 +3680,34 @@ void usb_hid_poll(void) {
       hid_intr_submit(u); /* initial arm / recovery */
     }
   }
+  /* This function runs inside the input tick. Nothing below may enumerate a
+   * port for hundreds of milliseconds, scan for hot-plug devices, or write
+   * the USB log: the relative-movement commit happens after usb_hid_poll()
+   * returns, so a blocking request here freezes the PS/2 pointer as well.
+   * Hot-plug and storage retries belong in deferred work, not in input;
+   * they run from usb_housekeeping(), which the desktop loop calls on a
+   * slow cadence. */
+  if (g_hub_done == 0u) {
+    g_port_xfer_ms = 4u;      /* one dead port costs ~4 ms, not 250 ms */
+    (void)usb_hub_step(1u);   /* one bounded step per input tick */
+    g_port_xfer_ms = USB_WAIT_MS;
+  }
+  uhci_hid_poll();
+}
+
+/* Slow work that must not run in the input tick: hot-plug detection (a port
+ * that just appeared has to be reset and enumerated, which costs tens of
+ * milliseconds), hub downstream ports (polled, one per call) and the boot
+ * log's retry against a stick that arrived after the boot pass. The desktop
+ * loop calls this once a second; each branch keeps its own cadence so the
+ * enumeration does not happen on every call. */
+void usb_housekeeping(void) {
   if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
     g_hotplug_ticks = 0u;
-    xhci_hotplug_scan();
+    if (g_hub_done != 0u) {
+      xhci_hotplug_scan();
+    }
   }
-  /* Hub downstream ports have no connect-change bit on the controller side:
-   * poll them, one port per call, once the boot pass is done. */
   if (g_hub_done != 0u && ++g_child_ticks >= USB_CHILD_EVERY) {
     g_child_ticks = 0u;
     hub_child_step();
@@ -3706,15 +3728,6 @@ void usb_hid_poll(void) {
       }
     }
   }
-  /* The desktop input tick resumes the same cursor after boot_deferred().
-   * The 40 ms budget is checked between ports. An in-flight port keeps its
-   * separate per-request timeout. */
-  if (g_hub_done == 0u) {
-    g_port_xfer_ms = 250u;
-    (void)usb_hub_step(40u);
-    g_port_xfer_ms = USB_WAIT_MS;
-  }
-  uhci_hid_poll();
 }
 
 /* Hand a slot back to the controller and return its DMA buffers. The usb_t

@@ -10,8 +10,6 @@
 
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
-const CW: i16 = 520;
-const CH: i16 = 524;
 const TEST_BUTTON_Y: i16 = 470;
 const CARD: u32 = 0x00FAFAFC;
 
@@ -83,8 +81,8 @@ fn ncsi_name(state: u8) -> &'static str {
 }
 
 fn card(w: &mut wm::Win, y: i16, h: i16, title: &str) {
-    w.fill(10, y, CW - 20, h, CARD);
-    w.frame(10, y, CW - 20, h, ui::line());
+    w.fill(10, y, ui::cw() - 20, h, CARD);
+    w.frame(10, y, ui::cw() - 20, h, ui::line());
     w.text(24, y + 10, ui::text(), title);
 }
 
@@ -99,10 +97,10 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
     let mut g = [0u8; 16];
 
     w.clear();
-    w.fill(0, 0, CW, CH, ui::bg());
-    w.fill(0, 0, CW, 28, ui::card_bg());
-    w.shape(wm::OP_HLINE, 0, 28, CW, 1, ui::line());
-    w.text(12, 9, ui::text(), "网络");
+    w.fill(0, ui::px(0), ui::cw(), ui::ch(), ui::bg());
+    w.fill(0, ui::px(0), ui::cw(), 28, ui::card_bg());
+    w.shape(wm::OP_HLINE, 0, 28, ui::cw(), 1, ui::line());
+    w.text(12, ui::px(9), ui::text(), "网络");
 
     card(w, 40, 140, "链路");
     kv(w, 70, "类型", link_name(n.link));
@@ -133,7 +131,7 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
 
         line.s("收 ").num(n.rx_pkts as u32).s("  发 ").num(n.tx_pkts as u32)
             .s("  错 ").num((n.rx_err + n.tx_err) as u32);
-        w.text(24, 336, ui::dim(), line.str());
+        w.text(24, ui::px(336), ui::dim(), line.str());
     }
     {
         let mut line = ui::Buf::new();
@@ -153,7 +151,7 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
                 line.s("未测试");
             }
         }
-        w.text(24, 356, ui::dim(), line.str());
+        w.text(24, ui::px(356), ui::dim(), line.str());
     }
 
     card(w, 394, 68, "联网检测");
@@ -175,7 +173,7 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
                 line.s("ncsi.novus-os.ryzn.pro/connecttest.txt");
             }
         }
-        w.text(24, 444, ui::dim(), line.str());
+        w.text(24, ui::px(444), ui::dim(), line.str());
     }
 
     /* Buttons. */
@@ -219,13 +217,16 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 380, 160, CW as i32 + 2,
-                                    CH as i32 + wm::FRAME_H, "网络")
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 520, 524);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "网络")
     else {
         sys::exit(3);
     };
 
     ui::init(sys_port);
+    ui::set_layout(cw, ch, 520, 524);
     let mut note: &str = "";
     let mut n = sinfo::net(sys_port).unwrap_or(sinfo::Net {
         ndev: 0, dhcp: 0, ping_state: 0, tcp_state: 0,
@@ -261,7 +262,7 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_RIGHT =>
                 {
-                    netman_menu(&mut menu, m.x, m.y, CW, CH);
+                    netman_menu(&mut menu, m.x, m.y, ui::cw(), ui::ch());
                     draw(&mut win, &n, note, &menu);
                 }
                 wm::Ev::Mouse(m)
@@ -286,7 +287,7 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
                 {
-                    netman_menu(&mut menu, m.x, m.y, CW, CH);
+                    netman_menu(&mut menu, m.x, m.y, ui::cw(), ui::ch());
                     draw(&mut win, &n, note, &menu);
                 }
                 wm::Ev::Key(k, _) if k == wm::KEY_ESC && menu.is_open() => {

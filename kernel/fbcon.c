@@ -354,4 +354,8 @@ void fbcon_end(void) {
   fbcon_present();
   g_fb.state = 0u;
   g_fb.wanted = 0u;
+  /* The console wrote the scanout directly (and its box is narrower than
+   * the screen). Make the next compositor commit cover the whole glass so
+   * the right-hand margin cannot survive as a black vertical band. */
+  nd_present_invalidate();
 }

@@ -236,6 +236,10 @@ void nd_fb_bench(void);
  * tear line a long blit leaves), and the pointer being an overlay rather
  * than save-under means it never blinks out between two draws. */
 void nd_present(nd_rect_t r);
+/* Force the next present to copy the whole canvas. Called after anything
+ * that wrote the scanout behind the compositor's back (boot splash, fbcon,
+ * mode change), so a damage-only copy cannot leave stale bands. */
+void nd_present_invalidate(void);
 
 /* Present every rectangle in `d` in one scanout pass: one vertical-blank
  * wait over their bounding box, one copy per rectangle, one mirror refresh,
@@ -290,21 +294,19 @@ void nd_frame_stats(nd_frame_stats_t *out);
 
 /* Software mouse pointer, composited on top of a present.
  *
- * `nd_cursor_set` only moves it and records the damage the move exposes;
- * the arrow itself is painted onto the framebuffer at the end of every
- * present, so no caller has to hide it before drawing and restore it
- * afterwards. A compositor merges nd_cursor_take_damage() into its own
- * damage rectangle, which is what erases the old arrow. */
+ * `nd_cursor_set` keeps the pixels under the arrow and puts them back when
+ * it moves, so the pointer is independent of the compositor's damage: the
+ * arrow itself is composited at the end of every present and a move costs
+ * one restore plus one arrow. No caller has to hide it before drawing or
+ * restore it afterwards. */
 void nd_cursor_hide(void);
 void nd_cursor_set(INT32 x, INT32 y);
 void nd_cursor_draw(void);
 void nd_cursor_get(INT32 *x, INT32 *y);
 
-/* Pending pointer damage (old and new position), 1 when there is some. */
+/* Always 0 now that the pointer is save-under: nothing has to be repainted
+ * under it. Kept for the WM and the display-only shell, which still ask. */
 int nd_cursor_take_damage(nd_rect_t *out);
-/* Same, as rectangles: the arrow's old and new positions stay two
- * rectangles instead of one box spanning the whole path it travelled. */
-int nd_cursor_take_damage_region(nd_damage_t *out);
 
 /* ---- boot splash ------------------------------------------------------ */
 
@@ -446,6 +448,10 @@ void nd_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c);
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c);
+/* Frosted acrylic: samples the already-composed background, tints it and
+ * writes an opaque mosaic back. `blur` is the block size (2..8). */
+void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
+                   UINT8 alpha, UINT8 blur);
 void nd_gradient_v(nd_surface_t *s, nd_rect_t r, nd_color_t top,
                    nd_color_t bottom);
 void nd_shadow(nd_surface_t *s, nd_rect_t r, INT32 spread, UINT8 alpha);

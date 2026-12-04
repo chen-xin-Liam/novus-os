@@ -1014,14 +1014,21 @@ static void on_open_widgets(ng_ctx_t *ctx, ng_widget_t *w) {
 }
 
 static void launch(const char *name) {
-  int rc;
+  task_t *task;
+
   overlays_close();
-  rc = apps_launch_name(name);
-  if (rc == APPS_ERUNNING) {
-    task_t *task = sched_find_name(name);
-    if (task != 0) (void)nwm_activate_owner(task->pid);
-  } else if (rc != 0) {
-    kputs("[ND] app launch failed: ");
+  /* Switching to an app that is already running is the common case and must
+   * be instant: it only restores, raises and focuses the window. Nothing
+   * here may load an image. */
+  task = sched_find_name(name);
+  if (task != 0) {
+    (void)nwm_activate_owner(task->pid);
+    return;
+  }
+  /* First start: loading the image reads the file system, which must not
+   * happen inside the timer tick that carried this click. */
+  if (apps_defer_launch(name) != 0) {
+    kputs("[ND] launch already pending: ");
     kputs(name);
     kputs("\n");
   }

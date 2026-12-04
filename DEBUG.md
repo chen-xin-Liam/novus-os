@@ -3,6 +3,7 @@
 > 适用版本：当前工作树（`kernel/bsod.c` / `kernel/bsod.h`）
 > 停止界面：`kernel/bsod.c`。异常入口：`kernel/trap.c: trap_exception()`。
 > 本文与源码中的 `BSOD_BC_*` 常量一一对应；新增停止码时必须同步修改两处。
+> 内存子系统（PMM / 堆 / 用户地址空间）与指针规则见 `MEMORY.md`；本文的 `0x00000050` 一节与它互为对照。
 
 ---
 

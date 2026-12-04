@@ -7,6 +7,7 @@
  */
 
 #include "kernel.h"
+#include "apps.h"
 #include "sched.h"
 #include "bsod.h"
 #include "blkdev.h"
@@ -284,6 +285,7 @@ static void sched_kernel_idle(void) {
 
   for (;;) {
     __asm__ volatile("sti; hlt");
+    apps_service_deferred();
     if (sched_ticks() - last_sweep >= 100u) {
       last_sweep = sched_ticks();
       blkdev_idle_sweep(0);
@@ -718,6 +720,10 @@ void sched_tick(void) {
      * the IPC server queue and the compositor. M5's nd_demo_tick() is what
      * runs instead when the window manager is configured out. */
     nwm_tick();
+    /* A parked app launch is serviced after the frame: loading an image
+     * can block on a disk, and doing it after the compose keeps the
+     * click's feedback visible instead of freezing the picture. */
+    apps_service_deferred();
     /* M8: the sysinfo service shares the tick with the WM. */
     sysinfo_tick();
     /* M10: drain network receive queues and run DHCP/ICMP/TCP timers. Bounded work

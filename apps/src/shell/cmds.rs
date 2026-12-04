@@ -149,6 +149,13 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
             continue;
         }
         let ap = to_str(&abs[..n]);
+        if fs::stat_code(ap) == fs::ERR_DENIED {
+            puts(out, "ls: ");
+            putb(out, paths[pi]);
+            puts(out, ": permission denied (no session)\n");
+            status = 1;
+            continue;
+        }
         match fs::stat(ap) {
             None => {
                 puts(out, "ls: ");
@@ -233,6 +240,12 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
         return 1;
     }
     let ap = to_str(&abs[..n]);
+    if fs::stat_code(ap) == fs::ERR_DENIED {
+        puts(out, "cd: permission denied: ");
+        putb(out, target);
+        puts(out, " (no session)\n");
+        return 1;
+    }
     match fs::stat(ap) {
         Some(st) if st.mode == fs::MODE_DIR => {
             shell.cwd[..n].copy_from_slice(&abs[..n]);

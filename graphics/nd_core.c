@@ -598,6 +598,112 @@ void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c) {
   }
 }
 
+/* Frosted-glass fill. The background is sampled in small blocks, averaged,
+ * tinted and written back as an opaque mosaic. That is deliberately cheaper
+ * than a full-resolution separable blur: the shell repaints many panels per
+ * frame on a software rasteriser, and a 4 px frost reads as acrylic at
+ * normal viewing distance. The corners reuse the same analytic row insets
+ * as nd_round_rect, so the panel keeps its anti-aliased silhouette. */
+void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
+                   UINT8 alpha, UINT8 blur) {
+  INT32 max_r;
+  INT32 bs;
+  INT32 y;
+
+  if (s == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  /* Reading back a write-combined framebuffer one pixel at a time is far
+   * more expensive than the glass is worth. On the no-heap fallback path
+   * paint a normal translucent-looking card instead. */
+  if (s == nd_canvas() && !nd_canvas_buffered()) {
+    nd_round_rect(s, r, radius, tint);
+    return;
+  }
+  max_r = (r.w < r.h) ? r.w : r.h;
+  if (radius > max_r / 2) {
+    radius = max_r / 2;
+  }
+  bs = (blur < 2u) ? 2 : (INT32)blur;
+  if (bs > 8) {
+    bs = 8;
+  }
+  for (y = 0; y < r.h; y++) {
+    INT32 ins[ROUND_AA_SUB];
+    INT32 p0;
+    INT32 p1;
+    INT32 x;
+    INT32 xlo;
+    INT32 xhi;
+
+    if (r.y + y < s->clip.y || r.y + y >= s->clip.y + s->clip.h) {
+      continue; /* the damage clip makes most rows irrelevant */
+    }
+    round_row_insets(y, r.h, radius, ins, &p0, &p1);
+    (void)ins;
+    if (p1 * 2 >= r.w) {
+      continue;
+    }
+    xlo = p1;
+    xhi = r.w - p1;
+    if (s->clip.x > r.x + xlo) {
+      xlo = s->clip.x - r.x;
+    }
+    if (s->clip.x + s->clip.w < r.x + xhi) {
+      xhi = s->clip.x + s->clip.w - r.x;
+    }
+    if (xlo >= xhi) {
+      continue;
+    }
+    for (x = xlo; x < xhi; x += bs) {
+      INT32 bw = (x + bs <= r.w - p1) ? bs : (r.w - p1 - x);
+      UINT32 ar = 0u;
+      UINT32 ag = 0u;
+      UINT32 ab = 0u;
+      UINT32 n = 0u;
+      INT32  sx;
+      INT32  sy;
+      UINT32 rr;
+      UINT32 gg;
+      UINT32 bb;
+      UINT32 noise;
+      nd_color_t out;
+
+      for (sy = 0; sy < bs; sy += 2) {
+        for (sx = 0; sx < bw; sx += 2) {
+          nd_color_t p = nd_get_pixel(s, r.x + x + sx, r.y + y + sy);
+
+          ar += ND_RED(p);
+          ag += ND_GREEN(p);
+          ab += ND_BLUE(p);
+          n++;
+        }
+      }
+      if (n == 0u) {
+        continue;
+      }
+      rr = ar / n;
+      gg = ag / n;
+      bb = ab / n;
+      rr = (rr * (255u - alpha) + ND_RED(tint) * alpha) / 255u;
+      gg = (gg * (255u - alpha) + ND_GREEN(tint) * alpha) / 255u;
+      bb = (bb * (255u - alpha) + ND_BLUE(tint) * alpha) / 255u;
+      noise = ((UINT32)(x * 13 + y * 7) & 7u);
+      {
+        INT32 nr = (INT32)rr + (INT32)noise - 3;
+        INT32 ng = (INT32)gg + (INT32)noise - 3;
+        INT32 nb = (INT32)bb + (INT32)noise - 3;
+
+        rr = (UINT32)((nr < 0) ? 0 : (nr > 255 ? 255 : nr));
+        gg = (UINT32)((ng < 0) ? 0 : (ng > 255 ? 255 : ng));
+        bb = (UINT32)((nb < 0) ? 0 : (nb > 255 ? 255 : nb));
+      }
+      out = ND_RGB(rr, gg, bb);
+      nd_fill_rect(s, nd_rect(r.x + x, r.y + y, bw, 1), out);
+    }
+  }
+}
+
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c) {
   INT32 y;

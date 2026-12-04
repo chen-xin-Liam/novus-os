@@ -9,6 +9,7 @@
 #include "apps.h"
 #include "apps_blobs.h"
 #include "nuc.h"
+#include "nwm.h"
 #include "sched.h"
 #include "kernel.h"
 #include "session.h"
@@ -189,6 +190,56 @@ int apps_launch_service(const char *name) {
   kputs(name);
   kputs("\n");
   return nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+}
+
+/* ---- deferred launch ---------------------------------------------------
+ *
+ * The shell used to call apps_launch_name() straight from the timer tick
+ * that carried the click. That path reads the image out of the file system
+ * and builds a page table, both with interrupts off, so one click on a dock
+ * icon froze the machine for the length of the read. The request is parked
+ * here instead and serviced from a context where blocking work is legal.
+ */
+static char g_defer_name[32];
+static int  g_defer_pending;
+
+int apps_defer_launch(const char *name) {
+  UINTN i = 0u;
+
+  if (name == 0 || g_defer_pending) {
+    return -1;
+  }
+  while (name[i] != '\0' && i + 1u < sizeof(g_defer_name)) {
+    g_defer_name[i] = name[i];
+    i++;
+  }
+  g_defer_name[i] = '\0';
+  g_defer_pending = 1;
+  return 0;
+}
+
+int apps_service_deferred(void) {
+  char name[sizeof(g_defer_name)];
+  int  rc;
+
+  if (!g_defer_pending) {
+    return 0;
+  }
+  memcpy(name, g_defer_name, sizeof(name));
+  g_defer_pending = 0;
+  rc = apps_launch_name(name);
+  if (rc == APPS_ERUNNING) {
+    task_t *t = sched_find_name(name);
+
+    if (t != 0) {
+      (void)nwm_activate_owner(t->pid);
+    }
+  } else if (rc != 0) {
+    kputs("[APPS] deferred launch failed: ");
+    kputs(name);
+    kputs("\n");
+  }
+  return rc;
 }
 
 #if CONFIG_NOVUS_WIN32

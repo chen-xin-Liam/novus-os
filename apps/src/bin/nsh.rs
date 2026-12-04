@@ -14,14 +14,42 @@ use novus_apps::{ipc, shell, sinfo, sys, ui, wm};
 // A row is 864 px wide (144 ASCII cells) and 16 px tall, which is exactly
 // the Unicode cell height: ASCII keeps its 6x9 face, Chinese and other
 // 8/16 px glyphs fit without overlap. Wrapping and the caret use painted
-// width, not byte or character counts.
-const COLS: usize = 144;
-const TEXT_PX: i16 = (COLS as i16) * 6;
-const ROWS: usize = 26;
+// width, not byte or character counts. The grid itself follows the window:
+// the terminal takes a share of the screen and fits as many cells as that
+// allows, up to the authored maximum.
+const COLS_MAX: usize = 144;
+const ROWS_MAX: usize = 26;
 const LEFT: i16 = 6;
 const TOP: i16 = 6;
-const CW: i16 = LEFT + TEXT_PX + LEFT;
-const CH: i16 = (ROWS as i16) * 16 + TOP * 2;
+
+/// Columns that fit the current window width.
+fn cols() -> i16 {
+    let room = (ui::cw() - LEFT * 2) / 6;
+    if room < 20 {
+        20
+    } else if room > COLS_MAX as i16 {
+        COLS_MAX as i16
+    } else {
+        room
+    }
+}
+
+/// The text area width in pixels.
+fn text_px() -> i16 {
+    cols() * 6
+}
+
+/// Rows that fit the current window height.
+fn rows() -> i16 {
+    let room = (ui::ch() - TOP * 2) / 16;
+    if room < 6 {
+        6
+    } else if room > ROWS_MAX as i16 {
+        ROWS_MAX as i16
+    } else {
+        room
+    }
+}
 
 const BG: u32 = 0x0E1117;
 const FG: u32 = 0xD4D4D4;
@@ -96,13 +124,13 @@ fn char_of(text: &[u8], i: usize) -> char {
 }
 
 /// End of the row that starts at `start`: the last codepoint boundary whose
-/// painted width still fits in TEXT_PX.
+/// painted width still fits in text_px().
 fn row_end(text: &[u8], start: usize) -> usize {
     let mut i = start;
     let mut w = 0i16;
     while i < text.len() {
         let a = ui::char_adv(char_of(text, i));
-        if w + a > TEXT_PX && w > 0 {
+        if w + a > text_px() && w > 0 {
             break;
         }
         w += a;
@@ -246,7 +274,7 @@ impl<'a> Drawer<'a> {
             let end = next_char(text, i);
             let a = ui::char_adv(char_of(text, i));
 
-            if self.x + a > LEFT + TEXT_PX {
+            if self.x + a > LEFT + text_px() {
                 self.newline();
             }
             if self.run_len > 0 && color != self.run_color {
@@ -318,7 +346,7 @@ fn build_prompt(shell: &shell::Shell, buf: &mut [u8]) -> usize {
 
 fn render(win: &mut wm::Win, shell: &shell::Shell, scroll: &Scroll, input: &[u8], ilen: usize, cursor: usize) {
     win.clear();
-    win.fill(0, 0, CW, CH, BG);
+    win.fill(0, 0, ui::cw(), ui::ch(), BG);
 
     let mut y = TOP;
     // The prompt and the edit buffer wrap together, measured in pixels.
@@ -336,7 +364,11 @@ fn render(win: &mut wm::Win, shell: &shell::Shell, scroll: &Scroll, input: &[u8]
     if input_rows == 0 {
         input_rows = 1;
     }
-    let avail = if ROWS > input_rows { ROWS - input_rows } else { 0 };
+    let avail = if rows() > input_rows as i16 {
+        (rows() - input_rows as i16) as usize
+    } else {
+        0
+    };
 
     let mut t = 0usize;
     for i in 0..scroll.count {
@@ -601,10 +633,12 @@ fn window_mode() -> ! {
     };
     ui::init(sys_port);
 
-    let mut win = match wm::Win::create(wm_port, 200, 160, CW as i32 + 2, CH as i32 + wm::FRAME_H, "终端") {
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 876, 428);
+    let mut win = match wm::Win::create(wm_port, wx as i32, wy as i32, cw as i32 + 2, ch as i32 + wm::FRAME_H, "终端") {
         Some(w) => w,
         None => sys::exit(1),
     };
+    ui::set_layout(cw, ch, 876, 428);
 
     let mut shell = shell::Shell::new(sys_port);
     let mut scroll = Scroll::new();
@@ -777,7 +811,7 @@ fn window_mode() -> ! {
                             ui::MenuItem::new("当前用户", 4, 0),
                             ui::MenuItem::new("磁盘列表", 5, 0),
                         ]);
-                        menu.open(m.x, m.y, CW, CH);
+                        menu.open(m.x, m.y, ui::cw(), ui::ch());
                     } else if let Some(action) = menu.click(m.x, m.y) {
                         match action {
                             1 => scroll.clear(),

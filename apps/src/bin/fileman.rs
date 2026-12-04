@@ -12,6 +12,21 @@
 use novus_apps::{fs, ipc, sinfo, sys, ui, wm};
 
 /// Longest prefix that fits without splitting a codepoint.
+
+/* ---- geometry over the live layout --------------------------------------
+ * The rail is a fraction of the window, the list column is what is left,
+ * and the columns inside it are placed from that. Nothing here is a fixed
+ * pixel: the same code lays the file manager out on a 1024x768 panel and on
+ * a 4K one.
+ */
+fn nav_w() -> i16 { ui::nav_w() }
+fn list_x() -> i16 { nav_w() + 8 }
+fn list_y() -> i16 { ui::px(TOOL_H) + ui::px(COL_H) }
+fn list_w() -> i16 { ui::cw() - list_x() - 8 }
+fn name_x() -> i16 { list_x() + 30 }
+fn type_x() -> i16 { list_x() + ui::px(244) }
+fn size_r() -> i16 { ui::cw() - 14 }
+
 fn fit_utf8(b: &[u8], max: usize) -> usize {
     let mut n = b.len().min(max);
     while n > 0 && n < b.len() && (b[n] & 0xC0) == 0x80 {
@@ -20,27 +35,18 @@ fn fit_utf8(b: &[u8], max: usize) -> usize {
     n
 }
 
-const CW: i16 = 560;
-const CH: i16 = 322;
 const ROW_CAP: usize = 24; /* entries kept per view */
 const MAX_ROWS: usize = 9; /* rows that fit on screen */
 const ROW_H: i16 = 26;
 const ROW_BODY: i16 = 24;
 const TOOL_H: i16 = 40;
 const COL_H: i16 = 22;
-const NAV_W: i16 = 132;
 const STATUS_H: i16 = 26;
 const PATH_CAP: usize = 128;
-const LIST_X: i16 = NAV_W + 8;
-const LIST_Y: i16 = TOOL_H + COL_H;
-const LIST_W: i16 = CW - LIST_X - 8;
 const NAV_Y: i16 = 74;
 const NAV_ITEM_H: i16 = 24;
 const NAV_ITEM_PITCH: i16 = 27;
 const NAV_COUNT: usize = 8; /* 5 built-in views + 3 quick paths */
-const NAME_X: i16 = LIST_X + 30;
-const TYPE_X: i16 = LIST_X + 244;
-const SIZE_R: i16 = CW - 14;
 const BTN_W: i16 = 44;
 const BTN_H: i16 = 24;
 const ADDR_X: i16 = 204;
@@ -534,11 +540,11 @@ impl State {
 /* ---- geometry --------------------------------------------------------- */
 
 fn btn_rect(i: u8) -> (i16, i16, i16, i16) {
-    (8 + i as i16 * (BTN_W + 4), 8, BTN_W, BTN_H)
+    (8 + i as i16 * (ui::px(BTN_W) + 4), 8, ui::px(BTN_W), ui::px(BTN_H))
 }
 
 fn nav_rect(i: usize) -> (i16, i16, i16, i16) {
-    (8, NAV_Y + i as i16 * NAV_ITEM_PITCH, NAV_W - 16, NAV_ITEM_H)
+    (8, ui::px(NAV_Y) + i as i16 * ui::px(NAV_ITEM_PITCH), nav_w() - 16, ui::px(NAV_ITEM_H))
 }
 
 fn inside(r: (i16, i16, i16, i16), x: i32, y: i32) -> bool {
@@ -642,7 +648,7 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
             return Hit::Btn(i);
         }
     }
-    if inside((OPEN_X, 8, OPEN_W, BTN_H), x, y) {
+    if inside((OPEN_X, 8, OPEN_W, ui::px(BTN_H)), x, y) {
         return Hit::Open;
     }
     for i in 0..NAV_COUNT {
@@ -651,12 +657,12 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
         }
     }
     for i in 0..visible_rows(st) {
-        let y0 = LIST_Y + i as i16 * ROW_H;
+        let y0 = list_y() + i as i16 * ui::px(ROW_H);
 
-        if x >= LIST_X as i32
-            && x < (LIST_X + LIST_W) as i32
+        if x >= list_x() as i32
+            && x < (list_x() + list_w()) as i32
             && y >= y0 as i32
-            && y < (y0 + ROW_BODY) as i32
+            && y < (y0 + ui::px(ROW_BODY)) as i32
         {
             return Hit::Row(st.offset + i);
         }
@@ -668,11 +674,11 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
 
 fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     w.clear();
-    w.fill(0, 0, CW, CH, ui::bg());
+    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
 
     /* Toolbar. */
-    w.fill(0, 0, CW, TOOL_H, ui::card_bg());
-    w.fill(0, TOOL_H - 1, CW, 1, ui::line());
+    w.fill(0, 0, ui::cw(), ui::px(TOOL_H), ui::card_bg());
+    w.fill(0, ui::px(TOOL_H) - 1, ui::cw(), 1, ui::line());
 
     let labels = [
         ui::l("返回", "Back"),
@@ -697,8 +703,8 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     }
 
     /* Address bar: a breadcrumb for the built-in tree, the path on disk. */
-    w.round_fill(ADDR_X, 8, ADDR_W, BTN_H, 6, ui::bg());
-    w.round_frame(ADDR_X, 8, ADDR_W, BTN_H, 6, ui::line());
+    w.round_fill(ADDR_X, 8, ADDR_W, ui::px(BTN_H), 6, ui::bg());
+    w.round_frame(ADDR_X, 8, ADDR_W, ui::px(BTN_H), 6, ui::line());
     {
         let mut ab = ui::Buf::new();
 
@@ -718,7 +724,7 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     let verb = if can_run { ui::l("运行", "Run") } else { ui::l("打开", "Open") };
     let fill = if st.n > 0 { accent } else { ui::line() };
 
-    w.round_fill(OPEN_X, 8, OPEN_W, BTN_H, 6, fill);
+    w.round_fill(OPEN_X, 8, OPEN_W, ui::px(BTN_H), 6, fill);
     {
         let tw = ui::width(verb);
 
@@ -726,7 +732,7 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     }
 
     /* Navigation pane. */
-    w.fill(NAV_W, TOOL_H, 1, CH - TOOL_H - STATUS_H, ui::line());
+    w.fill(nav_w(), ui::px(TOOL_H), 1, ui::ch() - ui::px(TOOL_H) - ui::px(STATUS_H), ui::line());
     w.text(12, 52, ui::dim(), ui::l("此电脑", "This PC"));
     let cur = st.nav();
 
@@ -747,14 +753,14 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     }
 
     /* Column header. */
-    w.text(NAME_X, 44, ui::dim(), ui::l("名称", "Name"));
-    w.text(TYPE_X, 44, ui::dim(), ui::l("类型", "Type"));
+    w.text(name_x(), 44, ui::dim(), ui::l("名称", "Name"));
+    w.text(type_x(), 44, ui::dim(), ui::l("类型", "Type"));
     {
         let sl = ui::l("大小", "Size");
 
-        w.text(SIZE_R - ui::width(sl), 44, ui::dim(), sl);
+        w.text(size_r() - ui::width(sl), 44, ui::dim(), sl);
     }
-    w.fill(LIST_X, LIST_Y - 1, LIST_W, 1, ui::line());
+    w.fill(list_x(), list_y() - 1, list_w(), 1, ui::line());
 
     /* Rows. Keep the selection on screen before painting, so the hit test
      * and the picture agree on which entries are visible. */
@@ -778,40 +784,40 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
             ui::l("（空）", "(empty)")
         };
 
-        w.text(LIST_X + 8, LIST_Y + 10, ui::dim(), hint);
+        w.text(list_x() + 8, list_y() + 10, ui::dim(), hint);
     }
     for i in 0..shown {
         let idx = st.offset + i;
         let r = st.rows[idx];
-        let y = LIST_Y + i as i16 * ROW_H;
+        let y = list_y() + i as i16 * ui::px(ROW_H);
         let sel = idx == st.sel;
 
         if sel {
-            w.round_fill(LIST_X, y, LIST_W, ROW_BODY, 5, ui::row_sel());
-            w.round_fill(LIST_X, y + 4, 3, ROW_BODY - 8, 1, accent);
+            w.round_fill(list_x(), y, list_w(), ui::px(ROW_BODY), 5, ui::row_sel());
+            w.round_fill(list_x(), y + 4, 3, ui::px(ROW_BODY) - 8, 1, accent);
         } else if st.hover_row == idx as i8 {
-            w.round_fill(LIST_X, y, LIST_W, ROW_BODY, 5, ui::subtle());
+            w.round_fill(list_x(), y, list_w(), ui::px(ROW_BODY), 5, ui::subtle());
         }
-        w.round_fill(LIST_X + 6, y + 5, 14, 14, 3, icon_color(st, &r));
-        w.text(NAME_X, y + 5, ui::text(),
-               ui::fit(r.name(), TYPE_X - NAME_X - 10));
-        w.text(TYPE_X, y + 5, ui::dim(), kind_label(st, &r));
+        w.round_fill(list_x() + 6, y + 5, 14, 14, 3, icon_color(st, &r));
+        w.text(name_x(), y + 5, ui::text(),
+               ui::fit(r.name(), type_x() - name_x() - 10));
+        w.text(type_x(), y + 5, ui::dim(), kind_label(st, &r));
         {
             let mut sb = [0u8; 16];
             let sz = size_label(st, &r, &mut sb);
 
-            w.text(SIZE_R - ui::width(sz), y + 5, ui::dim(), sz);
+            w.text(size_r() - ui::width(sz), y + 5, ui::dim(), sz);
         }
     }
 
     /* Status bar. */
-    w.fill(0, CH - STATUS_H, CW, 1, ui::line());
-    w.text(12, CH - STATUS_H + 6, ui::dim(), st.status);
+    w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
+    w.text(12, ui::ch() - ui::px(STATUS_H) + 6, ui::dim(), st.status);
     {
         let mut cb = ui::Buf::new();
 
         cb.num(st.total as u32).s(" ").s(ui::l("项", "items"));
-        w.text(CW - 12 - ui::width(cb.str()), CH - STATUS_H + 6, ui::dim(),
+        w.text(ui::cw() - 12 - ui::width(cb.str()), ui::ch() - ui::px(STATUS_H) + 6, ui::dim(),
                cb.str());
     }
 
@@ -864,7 +870,7 @@ fn fileman_menu(st: &mut State, x: i32, y: i32) {
             st.menu.set(&items);
         }
     }
-    st.menu.open(x, y, CW, CH);
+    st.menu.open(x, y, ui::cw(), ui::ch());
 }
 
 #[no_mangle]
@@ -876,11 +882,14 @@ pub extern "C" fn _start() -> ! {
     let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
         sys::exit(2);
     };
-    let Some(mut win) = wm::Win::create(wm_port, 40, 396, CW as i32 + 2,
-                                        CH as i32 + wm::FRAME_H, "文件管理器")
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, 560, 322);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H, "文件管理器")
     else {
         sys::exit(3);
     };
+    ui::set_layout(cw, ch, 560, 322);
     ui::init(sys_port);
     let mut accent = ui::accent();
 
