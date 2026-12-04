@@ -21,6 +21,9 @@ use novus_apps::{install, ipc, lang, sinfo, sys, ui, wm};
 
 const FOOT_Y: i16 = 548;
 
+/// The footer is already authored in design space: scale it once.
+fn foot_y() -> i16 { ui::px(FOOT_Y) }
+
 const MAX_DISKS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,7 +89,7 @@ fn fmt_mib(v: u64, buf: &mut [u8]) -> &str {
         buf[s.len() + 2] = b' ';
         buf[s.len() + 3] = b'G';
         buf[s.len() + 4] = b'B';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 5]) };
+        return core::str::from_utf8(&buf[..s.len() + 5]).unwrap_or("");
     }
     let s = ui::fmt_u32(mib, &mut tmp);
 
@@ -96,7 +99,7 @@ fn fmt_mib(v: u64, buf: &mut [u8]) -> &str {
     buf[s.len()] = b' ';
     buf[s.len() + 1] = b'M';
     buf[s.len() + 2] = b'B';
-    unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 3]) }
+    core::str::from_utf8(&buf[..s.len() + 3]).unwrap_or("")
 }
 
 fn fmt_mb(kb: u32, buf: &mut [u8]) -> &str {
@@ -109,7 +112,7 @@ fn fmt_mb(kb: u32, buf: &mut [u8]) -> &str {
     buf[s.len()] = b' ';
     buf[s.len() + 1] = b'M';
     buf[s.len() + 2] = b'B';
-    unsafe { core::str::from_utf8_unchecked(&buf[..s.len() + 3]) }
+    core::str::from_utf8(&buf[..s.len() + 3]).unwrap_or("")
 }
 
 fn scan(app: &mut App) {
@@ -280,13 +283,13 @@ fn sidebar(w: &mut wm::Win, page: Page) {
             let mut d = [0u8; 2];
             d[0] = b'1' + i as u8;
             w.text(34, y + 3, ui::on_accent(),
-                   unsafe { core::str::from_utf8_unchecked(&d[..1]) });
+                   core::str::from_utf8(&d[..1]).unwrap_or(""));
         } else {
             w.round_frame(28, y, 20, 20, 10, ui::line());
             let mut d = [0u8; 2];
             d[0] = b'1' + i as u8;
             w.text(34, y + 3, ui::dim(),
-                   unsafe { core::str::from_utf8_unchecked(&d[..1]) });
+                   core::str::from_utf8(&d[..1]).unwrap_or(""));
         }
         w.text(58, y + 3, if active { ui::text() } else { ui::dim() }, STEPS[i]);
         i += 1;
@@ -304,17 +307,17 @@ fn header(w: &mut wm::Win, title: &str, subtitle: &str) {
 }
 
 fn footer_hint(w: &mut wm::Win, hint: &str) {
-    w.text(ui::content_x(), ui::px(ui::px(FOOT_Y)) - 22, ui::dim(), hint);
+    w.text(ui::content_x(), foot_y() - 22, ui::dim(), hint);
 }
 
 fn primary(w: &mut wm::Win, x: i16, label: &str, enabled: bool) -> (i16, i16, i16, i16) {
     let color = if enabled { ui::accent() } else { ui::line() };
 
-    ui::button(w, x, ui::px(ui::px(FOOT_Y)), 176, 36, label, color)
+    ui::button(w, x, foot_y(), 176, 36, label, color)
 }
 
 fn primary_hit(x: i16, y: i16) -> bool {
-    x >= ui::content_x() + ui::content_w() - 176 && y >= ui::px(ui::px(FOOT_Y))
+    x >= ui::content_x() + ui::content_w() - 176 && y >= foot_y()
 }
 
 fn step_mark(w: &mut wm::Win, x: i16, y: i16, done: bool, active: bool) {
@@ -398,7 +401,7 @@ fn draw_license(w: &mut wm::Win, accepted: bool) {
     }
     w.text(box_x + 34, box_y + 4, ui::text(), "我已阅读并同意");
 
-    ui::ghost(w, ui::content_x(), ui::px(ui::px(FOOT_Y)), 140, 36, ui::l("返回", "Back"));
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("返回", "Back"));
     primary(w, ui::content_x() + ui::content_w() - 176,
             ui::l("同意并继续", "Accept and continue"), accepted);
     footer_hint(w, ui::l("勾选后才能继续", "Tick the box to continue"));
@@ -594,7 +597,7 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     }
     w.text(box_x + 34, box_y + 4, ui::text(), "我已知晓：目标磁盘上的全部数据会被清除");
 
-    ui::ghost(w, ui::content_x(), ui::px(ui::px(FOOT_Y)), 140, 36, ui::l("上一步", "Back"));
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("上一步", "Back"));
     primary(w, ui::content_x() + ui::content_w() - 176, ui::l("开始安装", "Start installation"), confirmed);
     footer_hint(w, ui::l("勾选确认后才能开始", "Tick the box before starting"));
 }
@@ -661,7 +664,7 @@ fn draw_progress(w: &mut wm::Win, prog: &install::Progress) {
            });
 
     if cur <= install::PHASE_TABLE {
-        ui::ghost(w, ui::content_x(), ui::px(ui::px(FOOT_Y)), 140, 36, ui::l("取消", "Cancel"));
+        ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("取消", "Cancel"));
     }
 }
 
@@ -693,9 +696,9 @@ fn draw_done(w: &mut wm::Win) {
     w.text(ui::content_x() + 20, ui::px(348), ui::good(),
            ui::l("完整性树校验通过", "Integrity tree verified"));
 
-    ui::button(w, ui::content_x() + ui::content_w() - 176, ui::px(ui::px(FOOT_Y)), 176, 36,
+    ui::button(w, ui::content_x() + ui::content_w() - 176, foot_y(), 176, 36,
                ui::l("立即重启", "Restart now"), ui::accent());
-    ui::ghost(w, ui::content_x(), ui::px(ui::px(FOOT_Y)), 140, 36, ui::l("关机", "Shut down"));
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("关机", "Shut down"));
 }
 
 fn draw_fail(w: &mut wm::Win, err: u8) {
@@ -719,8 +722,8 @@ fn draw_fail(w: &mut wm::Win, err: u8) {
            ui::l("安装失败不会影响正在运行的实时系统",
                  "A failed install does not affect the running live system"));
 
-    ui::ghost(w, ui::content_x(), ui::px(ui::px(FOOT_Y)), 140, 36, ui::l("返回", "Back"));
-    ui::button(w, ui::content_x() + ui::content_w() - 176, ui::px(ui::px(FOOT_Y)), 176, 36,
+    ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("返回", "Back"));
+    ui::button(w, ui::content_x() + ui::content_w() - 176, foot_y(), 176, 36,
                ui::l("重试", "Retry"), ui::accent());
 }
 
@@ -981,7 +984,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::License => {
-                            if y >= ui::px(ui::px(FOOT_Y)) {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
                                 } else if x < ui::content_x() + 160 {
@@ -993,7 +996,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Disk => {
-                            if y >= ui::px(ui::px(FOOT_Y)) {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     if app.n_disks > 0 {
                                         advance(&mut app);
@@ -1046,7 +1049,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Confirm => {
-                            if y >= ui::px(ui::px(FOOT_Y)) {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
                                 } else if x < ui::content_x() + 160 {
@@ -1059,7 +1062,7 @@ pub extern "C" fn _start() -> ! {
                         }
                         Page::Progress => {
                             if app.prog.phase <= install::PHASE_TABLE &&
-                               y >= ui::px(ui::px(FOOT_Y)) && x < ui::content_x() + 160 {
+                               y >= foot_y() && x < ui::content_x() + 160 {
                                 if install::abort() {
                                     app.started = false;
                                     install::reset();
@@ -1069,7 +1072,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Done => {
-                            if y >= ui::px(ui::px(FOOT_Y)) {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     let _ = sys::reboot();
                                 } else if x < ui::content_x() + 160 {
@@ -1078,7 +1081,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         Page::Fail => {
-                            if y >= ui::px(ui::px(FOOT_Y)) {
+                            if y >= foot_y() {
                                 if primary_hit(x, y) {
                                     advance(&mut app);
                                 } else if x < ui::content_x() + 160 {

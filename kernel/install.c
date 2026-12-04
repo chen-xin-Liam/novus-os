@@ -331,6 +331,12 @@ int install_begin(UINT8 index, UINT8 fs) {
         g_esp_lba = g_plan[i].first_sector;
         g_esp_sectors = g_plan[i].sectors;
       } else if (g_plan[i].role == INSTALL_PART_SYSTEM) {
+        /* The custom table must have room for the payload; otherwise the
+         * write runs into the next partition or the backup GPT. */
+        if (g_plan[i].sectors <
+            (g_sys_bytes + BLKDEV_SECTOR_SIZE - 1u) / BLKDEV_SECTOR_SIZE) {
+          return -1;
+        }
         g_sys_lba = g_plan[i].first_sector;
         g_sys_sectors = g_plan[i].sectors;
         g_fs_kind = g_plan[i].fs;

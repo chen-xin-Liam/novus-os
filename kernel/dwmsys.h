@@ -38,16 +38,8 @@ void dwm_sys_set_cursor(trap_frame_t *f);
 void dwm_sys_set_mode(trap_frame_t *f);
 void dwm_sys_query(trap_frame_t *f);
 
-#define SYS_VMEM_ALLOC       28u
-#define SYS_VMEM_FREE        29u
-#define SYS_VMEM_MAP         30u
-#define SYS_VMEM_GRANT       31u
-#define SYS_SURFACE_PRESENT  32u
-#define SYS_WAIT_VSYNC       33u
-#define SYS_SET_EXCLUSIVE    34u
-#define SYS_SET_CURSOR       35u
-#define SYS_DWM_QUERY        36u
-#define SYS_SET_MODE         37u
+/* The operation numbers live in svc.h: one table, one ABI. */
+#include "svc.h"
 
 #define DWM_LAYER_FLIP       0u  /* layer pixels come from a shared object */
 #define DWM_LAYER_BLT        1u  /* layer was copied into the object by flt */

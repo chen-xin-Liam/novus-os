@@ -18,6 +18,7 @@
 #![no_std]
 
 pub mod ipc;
+pub mod svc;
 pub mod fs;
 pub mod sinfo;
 pub mod sys;

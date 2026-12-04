@@ -47,6 +47,12 @@
 #include "novu_apply.h"
 #include "net.h"
 #include "net_http.h"
+#include "svc.h"
+#include "uid.h"
+
+/* The service operation numbers live in svc.h: the numbers did not change,
+ * only the way an application reaches them. The ones below are this
+ * branch's additions and are not part of the svc.h table yet. */
 #include "panic.h"
 #include "klog.h"
 #if CONFIG_NOVUS_SMEP_SMAP
@@ -54,31 +60,6 @@
 #endif
 #include "nksym.h"
 
-/* Syscall numbers (README part 8: one table, one ABI). */
-#define SYS_YIELD       1u
-#define SYS_WRITE       2u
-#define SYS_GETPID      3u
-#define SYS_IPC_SEND    4u
-#define SYS_IPC_RECV    5u
-#define SYS_IPC_LOOKUP  6u
-#define SYS_IPC_STATS   7u
-#define SYS_OPEN        8u
-#define SYS_READ        9u
-#define SYS_FWRITE      10u
-#define SYS_CLOSE       11u
-#define SYS_STAT        12u
-#define SYS_OPENDIR     13u
-#define SYS_READDIR     14u
-#define SYS_MKDIR       15u
-#define SYS_UNLINK      20u
-#define SYS_RENAME      21u
-#define SYS_MOUNT       22u
-#define SYS_UMOUNT      23u
-#define SYS_MOUNTS      24u
-#define SYS_POWEROFF    16u
-#define SYS_REBOOT      17u
-#define SYS_SESSION     18u
-#define SYS_SETUP       19u
 #define SYS_DMESG       61u
 #define SYS_LSEEK       62u
 #define SYS_PS          63u
@@ -88,12 +69,6 @@
 #define SYS_WAIT        67u
 #define SYS_TZ          68u
 #define SYS_LOCALTIME   69u
-#define SYS_EXIT        60u
-#define SYS_UPDATE      25u   /* update service control ABI */
-#define SYS_HTTPS       26u   /* https client control ABI  */
-#define SYS_CONSOLE     27u   /* serial console read/write  */
-#define SYS_SLEEP       38u   /* park the caller for N timer ticks (B-36) */
-#define SYS_PE32_EXEC   41u   /* run a PE32 image from the VFS (WOW32) */
 
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX 4096u
@@ -1353,6 +1328,31 @@ static const sys_ent_t g_syscalls[] = {
 static UINT32 g_unknown_calls;
 static UINT32 g_abi_denials;
 
+/* Run one service operation on behalf of a caller.
+ *
+ * The operations read their arguments from the trap frame, so the frame is
+ * built here: the service path and the trap path share one implementation
+ * and one table, and there is no second copy of the argument convention to
+ * drift. The result is what the operation left in the frame. */
+INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d) {
+  trap_frame_t f;
+  UINT32       i;
+
+  memset(&f, 0, sizeof(f));
+  f.rax = (UINT64)op;
+  f.rdi = a;
+  f.rsi = b;
+  f.rdx = c;
+  f.r10 = d;
+  for (i = 0; i < sizeof(g_syscalls) / sizeof(g_syscalls[0]); i++) {
+    if (g_syscalls[i].num == op) {
+      g_syscalls[i].fn(&f);
+      return (INT64)f.rax;
+    }
+  }
+  return -1;
+}
+
 static void syscall_dispatch(trap_frame_t *f) {
   UINT32 i;
   task_t *t = sched_current();
@@ -1365,6 +1365,21 @@ static void syscall_dispatch(trap_frame_t *f) {
     if (g_abi_denials < 8u) {
       g_abi_denials++;
       kputs("[TRAP] win32 ABI denied syscall ");
+      kputs_hex(f->rax);
+      kputs("\n");
+    }
+    f->rax = (UINT64)-1;
+    return;
+  }
+
+  /* The trap is the transport now. A service operation belongs to the
+   * service port, where the caller's identity is known and its capability
+   * can be checked; letting it through here would be an operation without
+   * an owner. */
+  if (svc_is_transport((UINT32)f->rax) == 0) {
+    if (g_unknown_calls < 8u) {
+      g_unknown_calls++;
+      kputs("[TRAP] service operation on the trap path, refused: ");
       kputs_hex(f->rax);
       kputs("\n");
     }

@@ -21,6 +21,7 @@
  */
 
 #include "novusfs.h"
+#include "heap.h"
 
 /* Ramdisk the selftest formats: 4 MiB, comfortably above the metadata
  * floor and cheap to allocate from the PMM. */
@@ -208,17 +209,78 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   return ino;
 }
 
+/* Return an inode's data blocks to the free bitmap. The bitmap block used
+ * by balloc_free is private to the allocator, so indirect lists are copied
+ * into a temporary buffer instead of sharing fs->scratch. */
+static void novusfs_free_inode_blocks(novusfs_fs_t *fs,
+                                      const novusfs_inode_t *in) {
+  UINT64 *l1;
+  UINT32  i;
+  UINT32  j;
+
+  if (in == NULL) {
+    return;
+  }
+  for (i = 0u; i < NOVUSFS_NDIR; i++) {
+    if (in->dblock[i] != 0u) {
+      novusfs_balloc_free(fs, in->dblock[i]);
+    }
+  }
+  l1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+  if (l1 == NULL) {
+    return; /* leak blocks rather than free the wrong ones */
+  }
+  if (in->iblk != 0u &&
+      novusfs_read_block(fs, in->iblk, l1) == 0) {
+    for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
+      if (l1[i] != 0u) {
+        novusfs_balloc_free(fs, l1[i]);
+      }
+    }
+    novusfs_balloc_free(fs, in->iblk);
+  }
+  if (in->diblk != 0u &&
+      novusfs_read_block(fs, in->diblk, l1) == 0) {
+    UINT64 *list = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+
+    if (list != NULL) {
+      memcpy(list, l1, NOVUSFS_BLOCK_SIZE);
+      for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
+        if (list[i] == 0u ||
+            novusfs_read_block(fs, list[i], l1) != 0) {
+          continue;
+        }
+        for (j = 0u; j < NOVUSFS_INDIRECT_CNT; j++) {
+          if (l1[j] != 0u) {
+            novusfs_balloc_free(fs, l1[j]);
+          }
+        }
+        novusfs_balloc_free(fs, list[i]);
+      }
+      kfree(list);
+    }
+    novusfs_balloc_free(fs, in->diblk);
+  }
+  kfree(l1);
+}
+
 /* Remove one name from a directory. The change goes through the write
  * ahead log like every other metadata change, so a power cut leaves the
  * directory as it was. */
 int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   novusfs_inode_t din;
-  UINT64           txid;
+  novusfs_inode_t target;
+  UINT32          ino;
+  UINT64          txid;
 
   if (fs == NULL || !fs->mounted || name == NULL) {
     return -1;
   }
   if (novusfs_inode_read(fs, dir_ino, &din) != 0) {
+    return -1;
+  }
+  ino = novusfs_dir_lookup(fs, dir_ino, name);
+  if (ino == 0u || novusfs_inode_read(fs, ino, &target) != 0) {
     return -1;
   }
   txid = wal_begin(fs);
@@ -236,6 +298,11 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (wal_commit(fs, txid) != 0) {
     return -1;
   }
+  /* The name is gone from the journaled directory now. Reclaim the inode
+   * and its blocks; leaving them allocated made long-running updates run
+   * out of data blocks even though the files were no longer reachable. */
+  novusfs_free_inode_blocks(fs, &target);
+  novusfs_inode_free(fs, ino);
   return 0;
 }
 

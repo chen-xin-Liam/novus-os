@@ -36,6 +36,7 @@ typedef struct {
 
 static heap_rec_t g_heap_recs[HEAP_MAX_ALLOCS];
 static void       *g_heap_tomb[HEAP_TOMB_MAX];
+static UINT64      g_heap_tomb_pages[HEAP_TOMB_MAX];
 static UINT32      g_heap_tomb_n;
 static UINT32      g_heap_double_free;
 static UINT32      g_heap_foreign_free;
@@ -64,9 +65,31 @@ static void heap_unlock(UINT64 flags) {
   irq_restore(flags);
 }
 
+/* Recently freed virtual ranges are quarantined: reusing one immediately
+ * would make a stale pointer from the old owner indistinguishable from a
+ * valid pointer to the new block, and the stale free would release pages
+ * that are still in use. The quarantine is short (16 blocks) but long
+ * enough to catch the usual double free. */
+static int heap_tomb_collides(UINT64 off, UINT64 pages) {
+  UINT64 lo = MM_HEAP_BASE + off;
+  UINT64 hi = lo + pages * MM_PAGE_SIZE;
+  UINT32 i;
+
+  for (i = 0u; i < g_heap_tomb_n; i++) {
+    UINT64 t = (UINT64)(UINTN)g_heap_tomb[i];
+    UINT64 tend = t + g_heap_tomb_pages[i] * MM_PAGE_SIZE;
+
+    if (t < hi && lo < tend) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void heap_init(void) {
   memset(g_heap_recs, 0, sizeof(g_heap_recs));
   memset(g_heap_tomb, 0, sizeof(g_heap_tomb));
+  memset(g_heap_tomb_pages, 0, sizeof(g_heap_tomb_pages));
   g_heap_tomb_n = 0u;
   g_heap_double_free = 0u;
   g_heap_foreign_free = 0u;
@@ -105,11 +128,29 @@ void *kmalloc(UINT64 size) {
   for (i = 0; i < HEAP_MAX_ALLOCS; i++) {
     heap_rec_t *other = &g_heap_recs[i];
     UINT64 start;
-    if (other->magic != HEAP_MAGIC) continue;
-    start = (UINT64)(UINTN)other->ptr - MM_HEAP_BASE;
-    if (offset < start + other->pages * MM_PAGE_SIZE &&
-        start < offset + pages * MM_PAGE_SIZE) {
-      offset = start + other->pages * MM_PAGE_SIZE;
+
+    if (other->magic == HEAP_MAGIC) {
+      start = (UINT64)(UINTN)other->ptr - MM_HEAP_BASE;
+      if (offset < start + other->pages * MM_PAGE_SIZE &&
+          start < offset + pages * MM_PAGE_SIZE) {
+        offset = start + other->pages * MM_PAGE_SIZE;
+        i = (UINT64)-1;
+        continue;
+      }
+    }
+    if (heap_tomb_collides(offset, pages)) {
+      /* Find the end of the quarantined range and resume after it. */
+      UINT32 t;
+
+      for (t = 0u; t < g_heap_tomb_n; t++) {
+        UINT64 ts = (UINT64)(UINTN)g_heap_tomb[t] - MM_HEAP_BASE;
+        UINT64 te = ts + g_heap_tomb_pages[t] * MM_PAGE_SIZE;
+
+        if (ts < offset + pages * MM_PAGE_SIZE && offset < te) {
+          offset = te;
+          break;
+        }
+      }
       i = (UINT64)-1;
     }
   }
@@ -138,20 +179,24 @@ void kfree(void *ptr) {
     return;
   }
   heap_lock(&flags);
-  for (i = 0; i < HEAP_MAX_ALLOCS; i++) {
-    if (g_heap_recs[i].magic == HEAP_MAGIC && g_heap_recs[i].ptr == ptr) {
-      rec = &g_heap_recs[i];
+  /* Check the quarantine first: a recently released address must never be
+   * accepted as a live block, even if another allocation happens to reuse
+   * it after the quarantine has aged out. */
+  for (i = 0; i < g_heap_tomb_n; i++) {
+    if (g_heap_tomb[i] == ptr) {
+      tomb = 1;
       break;
     }
   }
-  if (rec == 0) {
-    /* Is this a block that was already released? */
-    for (i = 0; i < g_heap_tomb_n; i++) {
-      if (g_heap_tomb[i] == ptr) {
-        tomb = 1;
+  if (tomb == 0) {
+    for (i = 0; i < HEAP_MAX_ALLOCS; i++) {
+      if (g_heap_recs[i].magic == HEAP_MAGIC && g_heap_recs[i].ptr == ptr) {
+        rec = &g_heap_recs[i];
         break;
       }
     }
+  }
+  if (rec == 0) {
     heap_unlock(flags);
     if (tomb) {
       /* A double free is a pointer bug in the caller: the block is gone
@@ -172,21 +217,26 @@ void kfree(void *ptr) {
     }
     return;
   }
-  mm_heap_unmap((UINT64)(UINTN)rec->ptr - MM_HEAP_BASE, (UINT32)rec->pages);
+  {
+    UINT64 pages = rec->pages;
+
+    mm_heap_unmap((UINT64)(UINTN)rec->ptr - MM_HEAP_BASE, (UINT32)pages);
+    if (g_heap_tomb_n < HEAP_TOMB_MAX) {
+      g_heap_tomb[g_heap_tomb_n] = ptr;
+      g_heap_tomb_pages[g_heap_tomb_n] = pages;
+      g_heap_tomb_n++;
+    } else {
+      for (i = 1; i < HEAP_TOMB_MAX; i++) {
+        g_heap_tomb[i - 1u] = g_heap_tomb[i];
+        g_heap_tomb_pages[i - 1u] = g_heap_tomb_pages[i];
+      }
+      g_heap_tomb[HEAP_TOMB_MAX - 1u] = ptr;
+      g_heap_tomb_pages[HEAP_TOMB_MAX - 1u] = pages;
+    }
+  }
   rec->magic = 0u;
   rec->ptr = 0;
   rec->pages = 0;
-
-  /* Remember the release so a second free of the same pointer is reported
-   * as the double free it is. */
-  if (g_heap_tomb_n < HEAP_TOMB_MAX) {
-    g_heap_tomb[g_heap_tomb_n++] = ptr;
-  } else {
-    for (i = 1; i < HEAP_TOMB_MAX; i++) {
-      g_heap_tomb[i - 1u] = g_heap_tomb[i];
-    }
-    g_heap_tomb[HEAP_TOMB_MAX - 1u] = ptr;
-  }
   heap_unlock(flags);
 }
 

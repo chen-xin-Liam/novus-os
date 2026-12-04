@@ -268,6 +268,59 @@ fn copy_title(title: &str) -> [u8; TITLE_MAX] {
     out
 }
 
+fn decode_any(m: ipc::Msg) -> Option<(u32, Ev)> {
+    match m.ty {
+        EV_MOUSE => {
+            if let Some(e) = m.read::<MouseEvent>() {
+                return Some((e.win, Ev::Mouse(e)));
+            }
+        }
+        EV_CLOSE => {
+            if let Some(w) = ipc::read::<u32>(m.payload()) {
+                return Some((w, Ev::Close));
+            }
+        }
+        EV_KEY => {
+            if let Some(e) = m.read::<KeyEvent>() {
+                return Some((e.win, Ev::Key(e.key, e.mods)));
+            }
+        }
+        EV_FOCUS => {
+            let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
+            return Some((w, Ev::Focus(w)));
+        }
+        other => return Some((0, Ev::Other(other))),
+    }
+    None
+}
+
+fn decode_for(m: ipc::Msg, id: u32) -> Option<Ev> {
+    match m.ty {
+        EV_MOUSE => {
+            if let Some(e) = m.read::<MouseEvent>() {
+                if e.win == id {
+                    return Some(Ev::Mouse(e));
+                }
+            }
+        }
+        EV_CLOSE => {
+            if ipc::read::<u32>(m.payload()) == Some(id) {
+                return Some(Ev::Close);
+            }
+        }
+        EV_KEY => {
+            if let Some(e) = m.read::<KeyEvent>() {
+                if e.win == id {
+                    return Some(Ev::Key(e.key, e.mods));
+                }
+            }
+        }
+        EV_FOCUS => return Some(Ev::Focus(id)),
+        other => return Some(Ev::Other(other)),
+    }
+    None
+}
+
 impl Win {
     /// Create a window and wait for the id. CREATE always gets a reply
     /// (the id is the result), so a blocking receive is correct here.
@@ -315,6 +368,9 @@ impl Win {
             if m.ty == RSP_ERR {
                 return None;
             }
+            /* Keep unrelated messages (WM events, another query's reply)
+             * for the event loop instead of dropping them. */
+            let _ = ipc::stash_push(m);
         }
     }
 
@@ -505,29 +561,16 @@ impl Win {
     /// window's events because it only looks at its own.
     pub fn next_event_any(&self) -> Option<(u32, Ev)> {
         loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_any(m) {
+                    return Some(ev);
+                }
+                continue;
+            }
             let m = ipc::recv(0, false)?;
 
-            match m.ty {
-                EV_MOUSE => {
-                    if let Some(e) = m.read::<MouseEvent>() {
-                        return Some((e.win, Ev::Mouse(e)));
-                    }
-                }
-                EV_CLOSE => {
-                    if let Some(w) = ipc::read::<u32>(m.payload()) {
-                        return Some((w, Ev::Close));
-                    }
-                }
-                EV_KEY => {
-                    if let Some(e) = m.read::<KeyEvent>() {
-                        return Some((e.win, Ev::Key(e.key, e.mods)));
-                    }
-                }
-                EV_FOCUS => {
-                    let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
-                    return Some((w, Ev::Focus(w)));
-                }
-                other => return Some((0, Ev::Other(other))),
+            if let Some(ev) = decode_any(m) {
+                return Some(ev);
             }
         }
     }
@@ -535,31 +578,16 @@ impl Win {
     /// Next event for this window, or None when the queue is empty.
     pub fn next_event(&self) -> Option<Ev> {
         loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_for(m, self.id) {
+                    return Some(ev);
+                }
+                continue;
+            }
             let m = ipc::recv(0, false)?;
 
-            match m.ty {
-                EV_MOUSE => {
-                    if let Some(e) = m.read::<MouseEvent>() {
-                        if e.win == self.id {
-                            return Some(Ev::Mouse(e));
-                        }
-                    }
-                }
-                EV_CLOSE => {
-                    let w = ipc::read::<u32>(m.payload());
-                    if w == Some(self.id) {
-                        return Some(Ev::Close);
-                    }
-                }
-                EV_KEY => {
-                    if let Some(e) = m.read::<KeyEvent>() {
-                        if e.win == self.id {
-                            return Some(Ev::Key(e.key, e.mods));
-                        }
-                    }
-                }
-                EV_FOCUS => return Some(Ev::Focus(self.id)),
-                other => return Some(Ev::Other(other)),
+            if let Some(ev) = decode_for(m, self.id) {
+                return Some(ev);
             }
         }
     }

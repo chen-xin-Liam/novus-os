@@ -113,7 +113,7 @@ impl Disk {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 
     /// Capacity in MiB, rounded to the nearest MiB.

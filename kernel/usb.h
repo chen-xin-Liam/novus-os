@@ -25,6 +25,11 @@ int usb_init(void);
  * immediately. */
 void usb_hub_probe_all(void);
 
+/* Deferred work: hot-plug scans, hub child ports and log-medium retries.
+ * These can wait for a device for hundreds of milliseconds, so they run
+ * from the idle loop, never from the input tick. */
+void usb_service_deferred(void);
+
 /* Advance the port pass for at most budget_ms (0 = unbounded) and return 1
  * while ports remain, 0 when the pass is finished. The input tick feeds it
  * with a small budget, which is the single-threaded stand-in for the

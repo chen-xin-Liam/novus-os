@@ -619,12 +619,17 @@ void i2c_hid_poll(void) {
     want = sizeof(g_ih.buf);
   }
   if (ih_read_reg(g_ih.input_reg, g_ih.buf, want) != 0) {
+    /* A transient controller stall used to flip `state` to 0 for good, so
+     * one bad period killed the touchpad for the whole session. Keep the
+     * device registered and let a later poll recover it. */
     g_ih.fails++;
-    if (g_ih.fails >= 20u) {
-      kputs("[I2C] device stopped answering; polling disabled\n");
-      g_ih.state = 0;
+    if (g_ih.fails == 20u) {
+      kputs("[I2C] device stopped answering; retrying\n");
     }
     return;
+  }
+  if (g_ih.fails >= 20u) {
+    kputs("[I2C] device recovered\n");
   }
   g_ih.fails = 0u;
   len = ih_u16(g_ih.buf);

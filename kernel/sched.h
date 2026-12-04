@@ -79,6 +79,7 @@ typedef struct task {
   UINT64   wait_deadline; /* tick at which the park expires, 0 = forever */
   int      wait_err;      /* error to hand back when the task resumes */
   UINT8    abi;           /* TASK_ABI_*: what the task is allowed to call */
+  UINT32   uid;           /* identity from the UID table; 0 = the kernel */
   UINT32   win32_last_error; /* Win32 GetLastError state */
   UINT32   wow_tls[64];      /* WOW32 TlsAlloc slots (index 0 = allocated) */
   UINT64   win32_image_base; /* PE image base, for GetModuleHandleA */
@@ -111,7 +112,8 @@ task_t *sched_create_user(const char *name, const vm_space_t *space,
  * Win32 loader uses this so the syscall dispatcher can hold the process to
  * its own call set; sched_create_user() is the NUC wrapper. */
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
-                             UINT64 entry, UINT64 user_rsp, UINT8 abi);
+                             UINT64 entry, UINT64 user_rsp, UINT8 abi,
+                             UINT32 uid);
 
 /* Load the first task and drop into ring 3. Never returns. */
 void sched_start(void) __attribute__((noreturn));

@@ -8,6 +8,7 @@
 
 #include "kernel.h"
 #include "apps.h"
+#include "uid.h"
 #include "sched.h"
 #include "bsod.h"
 #include "blkdev.h"
@@ -30,6 +31,7 @@
 #include "win32.h"
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
+#include "usb.h"
 #if CONFIG_NOVUS_DWM
 #include "vidmem.h"
 #include "crtc.h"
@@ -195,14 +197,24 @@ static void task_reap(task_t *t) {
     kputs(", free=");
     kputs_hex(pmm_free_count());
     kputs("\n");
-
-    task_unlink(t);
-    t->cr3 = 0;
-    t->kstack_top = 0;
-    t->kstack_phys = 0;
-    t->rsp = 0;
   }
-  if (t->waitable) return;
+  /* The identity and its budgets belong to the program, not to the slot:
+   * give them back before another program can reuse this task entry. */
+  if (t->uid != 0u) {
+    uid_release((uid_t)t->uid);
+    t->uid = 0u;
+  }
+  task_unlink(t);
+  t->cr3 = 0;
+  t->kstack_top = 0;
+  t->kstack_phys = 0;
+  t->rsp = 0;
+  /* A forked child's slot is kept until its parent collects the status;
+   * freeing it here would make wait() answer for a task that no longer
+   * exists. */
+  if (t->waitable) {
+    return;
+  }
   t->exit_code = 0;
   /* Last: the slot is only reusable once nothing above can still need it. */
   t->state = TASK_FREE;
@@ -286,6 +298,9 @@ static void sched_kernel_idle(void) {
   for (;;) {
     __asm__ volatile("sti; hlt");
     apps_service_deferred();
+    /* Hot-plug and log-medium retries can block on a device: this is the
+     * only context where that time is not taken from the input tick. */
+    usb_service_deferred();
     if (sched_ticks() - last_sweep >= 100u) {
       last_sweep = sched_ticks();
       blkdev_idle_sweep(0);
@@ -408,7 +423,8 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
 }
 
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
-                             UINT64 entry, UINT64 user_rsp, UINT8 abi) {
+                             UINT64 entry, UINT64 user_rsp, UINT8 abi,
+                             UINT32 uid) {
   task_t *t = task_find_free();
   UINT8  *kstack;
   UINT32  i;
@@ -432,6 +448,13 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->ppid = g_current != NULL ? g_current->pid : 0u;
   t->state = TASK_READY;
   t->abi = abi;
+  /* The identity must be in place before the task is visible to the
+   * scheduler: a tick between "READY" and "uid bound" would run an
+   * application with the kernel's capabilities. */
+  t->uid = uid;
+  if (uid != 0u) {
+    uid_bind_pid((uid_t)uid, t->pid);
+  }
   t->cr3 = space->pml4_phys;
   t->space = *space;
   t->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
@@ -464,7 +487,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
 
 task_t *sched_create_user(const char *name, const vm_space_t *space,
                           UINT64 entry, UINT64 user_rsp) {
-  return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC);
+  return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC, 0u);
 }
 
 INT64 sched_fork(const trap_frame_t *frame) {
@@ -795,6 +818,9 @@ void sched_exit_current(int code) {
   g_exit_count++;
   g_need_resched = 1;
   exit_resources(g_current);
+  /* A task parked on this task's inbox must fail fast instead of waiting
+   * for the full receive timeout; sched_kill() does the same. */
+  sched_wake_port(g_current->pid);
 
   kputs("[SCHED] task ");
   kputs(g_current->name);

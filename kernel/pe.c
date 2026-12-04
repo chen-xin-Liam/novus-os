@@ -17,6 +17,7 @@
 #include "pe.h"
 #include "win32.h"
 #include "sched.h"
+#include "prog.h"
 #include "pmm.h"
 #include "mm.h"
 #include "vm.h"
@@ -944,8 +945,8 @@ int pe_load(const char *name, const UINT8 *img, UINT32 size) {
   }
 
   entry = base + info.entry_rva;
-  t = sched_create_user_ex(name, &sp, entry, WIN32_STACK_TOP - 8u,
-                           TASK_ABI_WIN32);
+  t = prog_spawn_user(name, &sp, entry, WIN32_STACK_TOP - 8u,
+                      TASK_ABI_WIN32, 0u, 0u);
   if (t == NULL) {
     vm_space_free(&sp);
     return PE_ENOMEM;

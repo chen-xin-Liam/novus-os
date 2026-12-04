@@ -154,13 +154,15 @@ fn nav(w: &mut wm::Win, s: &State) {
         let hot = s.hover.0 < ui::nav_w() && s.hover.1 >= y && s.hover.1 < y + ui::px(40);
 
         if sel {
-            w.fill(8, y, ui::nav_w() - 16, ui::px(40), ui::row_sel());
-            w.fill(8, y + ui::px(9), 3, ui::px(22), s.accent);
+            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_sel());
+            w.fill(ui::px(8), y + ui::px(9), ui::px(3), ui::px(22), s.accent);
         } else if hot {
-            w.fill(8, y, ui::nav_w() - 16, ui::px(40), ui::row_bg());
+            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_bg());
         }
-        w.fill(28, y + 16, 8, 8, if sel { s.accent } else { ui::dim() });
-        w.text(46, y + 12, if sel { ui::text() } else { ui::dim() }, PAGE_NAMES[i]);
+        w.fill(ui::px(28), y + ui::px(16), ui::px(8), ui::px(8),
+               if sel { s.accent } else { ui::dim() });
+        w.text(ui::px(46), y + ui::px(12),
+               if sel { ui::text() } else { ui::dim() }, PAGE_NAMES[i]);
     }
 }
 
@@ -210,7 +212,8 @@ fn page_system(w: &mut wm::Win, s: &State) {
      * so the entry is hidden instead of offering a button that can only
      * fail. */
     if s.install_ok {
-        button(w, ui::content_x() + ui::content_w() - 148, ui::px(196), 132, 26, "打开安装程序",
+        button(w, ui::content_x() + ui::content_w() - ui::px(148), ui::px(196),
+               ui::px(132), ui::px(26), "打开安装程序",
                s.accent, false, false);
     }
 
@@ -338,9 +341,10 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
         let y = ACCENT_Y + (i / 4) as i16 * ui::px(38);
 
-        w.round_fill(x, y, 44, 26, 5, *c);
+        w.round_fill(x, y, ui::px(44), ui::px(26), ui::px(5) as u8, *c);
         if *c == s.accent {
-            w.round_frame(x - 2, y - 2, 48, 30, 6, ui::text());
+            w.round_frame(x - ui::px(2), y - ui::px(2), ui::px(48), ui::px(30),
+                          ui::px(6) as u8, ui::text());
         }
     }
     let idx = preset_index(s.accent);
@@ -352,11 +356,11 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
         let y = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
-        w.fill(x, y, 112, 34, p.0);
-        w.fill(x, y + 17, 112, 17, p.1);
-        w.round_frame(x, y, 112, 34, 6,
+        w.fill(x, y, ui::px(112), ui::px(34), p.0);
+        w.fill(x, y + ui::px(17), ui::px(112), ui::px(17), p.1);
+        w.round_frame(x, y, ui::px(112), ui::px(34), ui::px(6) as u8,
                       if i as u32 == s.wallpaper { s.accent } else { ui::line() });
-        w.text(x + 6, y + 38, ui::dim(), PAPER_NAMES[i]);
+        w.text(x + ui::px(6), y + ui::px(38), ui::dim(), PAPER_NAMES[i]);
     }
 }
 
@@ -378,15 +382,15 @@ fn page_apps(w: &mut wm::Win, s: &State) {
         let Some(t) = running_for(s, i) else {
             continue;
         };
-        let y = 112 + shown as i16 * ui::px(36);
+        let y = ui::px(112) + shown as i16 * ui::px(36);
         let confirming = s.confirm_pid != 0 && s.confirm_pid == t.pid;
         let mut b = [0u8; 12];
         let pid = ui::fmt_u32(t.pid as u32, &mut b);
 
-        w.text(ui::content_x() + 14, y + 6, ui::text(), APP_NAMES[i]);
-        w.text(ui::content_x() + 140, y + 6, ui::dim(), pid);
-        w.text(ui::content_x() + 220, y + 6, ui::dim(), state_name(t.state));
-        button(w, ui::content_x() + ui::content_w() - 84, y, 70, 24,
+        w.text(ui::content_x() + ui::px(14), y + ui::px(6), ui::text(), APP_NAMES[i]);
+        w.text(ui::content_x() + ui::px(140), y + ui::px(6), ui::dim(), pid);
+        w.text(ui::content_x() + ui::px(220), y + ui::px(6), ui::dim(), state_name(t.state));
+        button(w, ui::content_x() + ui::content_w() - ui::px(84), y, ui::px(70), ui::px(24),
                if confirming { "确认结束" } else { "结束" }, s.accent, false,
                confirming);
         shown += 1;
@@ -432,7 +436,8 @@ fn page_update(w: &mut wm::Win, s: &State) {
     q.num(s.n_updates as u32).s(" 个可用更新");
     kv(w, ui::content_x() + 14, ui::px(142), "队列", q.str());
     kv(w, ui::content_x() + 14, ui::px(168), "校验", "SHA-256 + Ed25519");
-    button(w, ui::content_x() + ui::content_w() - 132, ui::px(196), 116, 26, "检查更新",
+    button(w, ui::content_x() + ui::content_w() - ui::px(132), ui::px(196),
+           ui::px(116), ui::px(26), "检查更新",
            s.accent, false, false);
 
     card(w, ui::content_x(), ui::px(242), ui::content_w(), ui::px(300), "可用更新");
@@ -457,8 +462,9 @@ fn page_update(w: &mut wm::Win, s: &State) {
             w.text(ui::content_x() + 14, y + 18, ui::dim(), b.str());
             i += 1;
         }
-        button(w, ui::content_x() + ui::content_w() - 132, 286 + shown as i16 * ui::px(40) + 8,
-               116, 26, "回滚最近", s.accent, false, true);
+        button(w, ui::content_x() + ui::content_w() - ui::px(132),
+               ui::px(286) + shown as i16 * ui::px(40) + ui::px(8),
+               ui::px(116), ui::px(26), "回滚最近", s.accent, false, true);
     }
 }
 
@@ -813,9 +819,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
     /* Navigation rail. */
     if x < ui::nav_w() as i32 {
         for (i, p) in PAGES.iter().enumerate() {
-            let top = 62 + i as i16 * ui::px(42);
+            let top = ui::px(62) + i as i16 * ui::px(42);
 
-            if y >= top as i32 && y < (top + 40) as i32 {
+            if y >= top as i32 && y < (top + ui::px(40)) as i32 {
                 s.page = *p;
                 s.note = "";
                 if *p == Page::System {
@@ -834,11 +840,11 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
 
     match s.page {
         Page::System => {
-            let bx = ui::content_x() + ui::content_w() - 148;
-            let by = 196;
+            let bx = ui::content_x() + ui::content_w() - ui::px(148);
+            let by = ui::px(196);
 
-            if x >= bx as i32 && x < (bx + 132) as i32
-                && y >= by as i32 && y < (by + 26) as i32
+            if x >= bx as i32 && x < (bx + ui::px(132)) as i32
+                && y >= by as i32 && y < (by + ui::px(26)) as i32
             {
                 if s.install_ok {
                     match sinfo::spawn_name(sys_port, "setup") {
@@ -893,8 +899,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
                 let py = ACCENT_Y + (i / 4) as i16 * ui::px(38);
 
-                if x >= (px - 2) as i32 && x < (px + 46) as i32
-                    && y >= (py - 2) as i32 && y < (py + 28) as i32
+                if x >= (px - ui::px(2)) as i32 && x < (px + ui::px(46)) as i32
+                    && y >= (py - ui::px(2)) as i32 && y < (py + ui::px(28)) as i32
                 {
                     if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_ACCENT, *c) {
                         s.accent = t.accent;
@@ -909,8 +915,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
                 let py = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
-                if x >= px as i32 && x < (px + 112) as i32
-                    && y >= py as i32 && y < (py + 34) as i32
+                if x >= px as i32 && x < (px + ui::px(112)) as i32
+                    && y >= py as i32 && y < (py + ui::px(34)) as i32
                 {
                     if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_WALLPAPER, i as u32) {
                         s.wallpaper = t.wallpaper;
@@ -927,12 +933,12 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let Some(t) = running_for(s, i) else {
                     continue;
                 };
-                let by = 112 + shown as i16 * ui::px(36);
-                let bx = ui::content_x() + ui::content_w() - 84;
+                let by = ui::px(112) + shown as i16 * ui::px(36);
+                let bx = ui::content_x() + ui::content_w() - ui::px(84);
 
                 shown += 1;
-                if x >= bx as i32 && x < (bx + 70) as i32
-                    && y >= by as i32 && y < (by + 24) as i32
+                if x >= bx as i32 && x < (bx + ui::px(70)) as i32
+                    && y >= by as i32 && y < (by + ui::px(24)) as i32
                 {
                     if s.confirm_pid == t.pid {
                         /* Second click inside the window: really end it. */
@@ -986,10 +992,10 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
         }
         Page::Update => {
-            let bx = ui::content_x() + ui::content_w() - 132;
+            let bx = ui::content_x() + ui::content_w() - ui::px(132);
 
-            if x >= bx as i32 && x < (bx + 116) as i32
-                && y >= 196 && y < 222
+            if x >= bx as i32 && x < (bx + ui::px(116)) as i32
+                && y >= ui::px(196) as i32 && y < ui::px(222) as i32
             {
                 sys::update_check();
                 s.svc = sys::update_status();
@@ -998,10 +1004,10 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             if s.n_updates > 0 {
                 let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
-                let by = 286 + shown as i16 * ui::px(40) + 8;
+                let by = ui::px(286) + shown as i16 * ui::px(40) + ui::px(8);
 
-                if x >= bx as i32 && x < (bx + 116) as i32
-                    && y >= by as i32 && y < (by + 26) as i32
+                if x >= bx as i32 && x < (bx + ui::px(116)) as i32
+                    && y >= by as i32 && y < (by + ui::px(26)) as i32
                 {
                     let u = s.updates[0].uuid;
                     let rc = sys::update_rollback(u);

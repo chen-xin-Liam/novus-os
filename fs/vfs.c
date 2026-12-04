@@ -289,15 +289,22 @@ int vfs_parent_path(vfs_fs_t *fs, char *path, UINT32 *parent, char **leaf) {
 /* Path-level remove / rename                                          */
 /* ------------------------------------------------------------------ */
 
-/* Count the entries of a directory; NovusFS has no "." / ".." entries, so
- * any entry at all means the directory is non-empty. */
+/* Count the entries of a directory. NTFS directories carry "." and "..",
+ * NovusFS does not; either way they are not user files and must not make
+ * an empty directory undeletable. */
 typedef struct {
   UINT32 count;
 } vfs_emp_ctx_t;
 
 static void vfs_emp_count(void *arg, UINT32 ino, const char *name) {
   (void)ino;
-  (void)name;
+  if (name == NULL || name[0] == '\0') {
+    return;
+  }
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return;
+  }
   ((vfs_emp_ctx_t *)arg)->count++;
 }
 

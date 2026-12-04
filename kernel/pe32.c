@@ -9,6 +9,7 @@
 
 #include "kernel.h"
 #include "sched.h"
+#include "prog.h"
 #include "pmm.h"
 #include "mm.h"
 #include "vm.h"
@@ -453,7 +454,7 @@ int pe32_load_src(const char *name, pe32_src_t *src, UINT32 size) {
   }
   user_rsp = (UINT32)(WOW32_STACK_TOP - 16u);
 
-  t = sched_create_user_ex(name, &sp, entry, user_rsp, TASK_ABI_WOW32);
+  t = prog_spawn_user(name, &sp, entry, user_rsp, TASK_ABI_WOW32, 0u, 0u);
   if (t == NULL) {
     vm_space_free(&sp);
     return PE32_ENOMEM;

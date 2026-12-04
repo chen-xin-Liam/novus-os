@@ -43,7 +43,7 @@ fn ip_str(ip: u32, buf: &mut [u8; 16]) -> &str {
         }
         part += 1;
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 fn link_name(link: u8) -> &'static str {

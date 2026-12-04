@@ -943,6 +943,9 @@ static void surface_copy(nd_surface_t *dst, const nd_surface_t *src,
         nt_copy16((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i);
       }
       if (i < bytes) {
+        /* Same ordering requirement as the swap path: cached byte stores
+         * must not retire before the non-temporal lines ahead of them. */
+        nt_fence();
         memcpy((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i,
                bytes - i);
       }

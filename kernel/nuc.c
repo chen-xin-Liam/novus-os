@@ -15,6 +15,7 @@
 #include "nuc.h"
 #include "vm.h"
 #include "sched.h"
+#include "prog.h"
 #include "pmm.h"
 #include "mm.h"
 
@@ -377,7 +378,8 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     return NUC_EINVAL;
   }
 
-  if (sched_create_user(name, sp, entry, stack_top - 8u) == NULL) {
+  if (prog_spawn_user(name, sp, entry, NUC_STACK_TOP - 8u, TASK_ABI_NUC,
+                      0u, 0u) == NULL) {
     return NUC_ENOMEM;
   }
 
@@ -463,7 +465,7 @@ int nuc_create_idle(void) {
   }
 
   /* The task owns the space from here on. */
-  if (sched_create_user("idle", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
+  if (prog_create_kernel("idle", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
       NULL) {
     goto fail;
   }
@@ -634,7 +636,7 @@ int nuc_create_spin(void) {
   slot = (UINT64 *)phys_to_virt(top_phys);
   *slot = NUC_TRAMPOLINE;
 
-  if (sched_create_user("spin", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
+  if (prog_create_kernel("spin", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
       NULL) {
     goto fail;
   }
@@ -673,7 +675,7 @@ int nuc_nx_probe(void) {
   slot = (UINT64 *)phys_to_virt(top_phys);
   *slot = NUC_TRAMPOLINE;
 
-  if (sched_create_user("nxprobe", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
+  if (prog_create_kernel("nxprobe", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
       NULL) {
     goto fail;
   }

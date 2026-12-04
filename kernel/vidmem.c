@@ -126,7 +126,7 @@ int vidmem_grant(vidmem_handle_t h, UINT64 pid, UINT64 owner) {
     return -1;
   }
   s = &g_slots[h - 1u];
-  if (!s->obj.used || s->obj.owner != owner) {
+  if (!s->obj.used || s->obj.owner != owner || !s->obj.owner_active) {
     return -1;
   }
   if (pid == owner) {
@@ -157,7 +157,7 @@ int vidmem_can_access(vidmem_handle_t h, UINT64 pid) {
   if (!s->obj.used) {
     return 0;
   }
-  if (s->obj.owner == pid) {
+  if (s->obj.owner == pid && s->obj.owner_active) {
     return 1;
   }
   for (i = 0; i < VIDMEM_MAX_MAPPERS; i++) {

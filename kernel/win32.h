@@ -23,7 +23,9 @@
 
 /* README part 8: the numbered syscall table. 40 is the compatibility gate;
  * no other call is reachable from a TASK_ABI_WIN32 process. */
-#define SYS_WIN32 40u
+/* The compatibility gate; its number is 40, shared with the rest of the
+ * operation table in svc.h. */
+#include "svc.h"
 
 /* Fixed addresses inside the compatibility process. They are clear of the
  * NUC image area (0x400000) and of each other:
