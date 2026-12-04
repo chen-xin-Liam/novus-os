@@ -66,6 +66,9 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   if (ino == 0u || blk == 0u) {
     return -1;
   }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
+  }
   if (ext4_blk_read(fs, blk, g_blk) != 0) {
     return -1;
   }
@@ -398,6 +401,9 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
 
   if (fs == NULL || buf == NULL) {
     return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
   }
   if (ext4_inode_read(fs, ino, &in) != 0) {
     return -1;

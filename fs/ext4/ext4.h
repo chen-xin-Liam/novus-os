@@ -134,6 +134,11 @@ typedef struct {
   UINT32      free_inodes;
   ext4_group_t groups[EXT4_MAX_GROUPS];
   UINT8       mounted;
+  /* Set when the volume was left with a journal that still needs replaying.
+   * This driver has no replayer, and writing underneath an unreplayed journal
+   * is how a mount corrupts a clean-looking file system, so such a volume is
+   * mounted read-only and every mutating call refuses. */
+  UINT8       read_only;
 } ext4_fs_t;
 
 /* ---- API --------------------------------------------------------------- */
