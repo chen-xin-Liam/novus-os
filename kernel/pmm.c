@@ -22,6 +22,7 @@
 #include "pmm.h"
 #include "kernel.h"
 #include "bsod.h"
+#include "irq.h"
 
 #define PMM_PAGE_SIZE    4096ULL
 #define PMM_BITMAP_BYTES 2097152ULL                  /* 2 MiB in .bss        */
@@ -195,20 +196,30 @@ void pmm_init(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 /* ------------------------------------------------------------------ */
 
 void *pmm_alloc_contig(UINT32 count) {
-  INT64 first;
-  UINT32 i;
+  INT64   first;
+  UINT32  i;
+  UINT64  flags;
 
   if (!pmm_ready || count == 0u || count > pmm_free) {
     return NULL;
   }
+  /* The bitmap search and the bit set have to be one indivisible step: a
+   * timer interrupt between them would let a second allocation - the shell
+   * loading an icon while a task allocates a buffer - find the same first
+   * clear page and hand the same physical page to two owners. Two writers
+   * to one page is the classic "my pointer points at someone else's data"
+   * bug, and it cannot be reproduced reliably enough to be found later. */
+  flags = irq_save();
   first = novus_rs_bitmap_find_first_clear_run(pmm_bitmap, pmm_bits, count);
   if (first < 0) {
+    irq_restore(flags);
     return NULL;
   }
   for (i = 0; i < count; i++) {
     novus_rs_bitmap_set(pmm_bitmap, (UINT64)first + i);
   }
   pmm_free -= count;
+  irq_restore(flags);
   return (void *)(UINTN)((UINT64)first * PMM_PAGE_SIZE);
 }
 
@@ -222,18 +233,24 @@ void pmm_free_contig(void *firstv, UINT32 count) {
 }
 
 void *pmm_alloc_page(void) {
-  INT64  idx;
-  UINT64 addr;
+  INT64   idx;
+  UINT64  addr;
+  UINT64  flags;
 
   if (!pmm_ready) {
     return NULL;
   }
+  /* One indivisible step: search and set. See pmm_alloc_contig() for why a
+   * timer interrupt in the middle would hand the same page to two owners. */
+  flags = irq_save();
   idx = novus_rs_bitmap_find_first_clear_run(pmm_bitmap, pmm_bits, 1);
   if (idx < 0) {
+    irq_restore(flags);
     return NULL;
   }
   novus_rs_bitmap_set(pmm_bitmap, (UINT64)idx);
   pmm_free--;
+  irq_restore(flags);
   addr = (UINT64)idx * PMM_PAGE_SIZE;
   return (void *)addr;
 }
@@ -243,6 +260,7 @@ UINT32 pmm_double_free_count(void) { return pmm_double_free; }
 
 void pmm_free_page(void *phys) {
   UINT64 idx;
+  UINT64 flags;
 
   if (!pmm_ready || phys == NULL) {
     return;
@@ -254,7 +272,12 @@ void pmm_free_page(void *phys) {
   if (idx >= pmm_bits) {
     return; /* outside bitmap-managed range */
   }
+  /* Test and clear in one step: a free that interleaves with an
+   * allocation would let the page be handed out again while it is still
+   * being given away. */
+  flags = irq_save();
   if (novus_rs_bitmap_test(pmm_bitmap, idx) == 0) {
+    irq_restore(flags);
     /* Freeing a page twice is harmless to the bitmap but always a bug in
      * the caller - usually a page table or code page released by the
      * wrong address space. Say so instead of swallowing it. */
@@ -270,6 +293,7 @@ void pmm_free_page(void *phys) {
   }
   novus_rs_bitmap_clear(pmm_bitmap, idx);
   pmm_free++;
+  irq_restore(flags);
 }
 
 /* ------------------------------------------------------------------ */
