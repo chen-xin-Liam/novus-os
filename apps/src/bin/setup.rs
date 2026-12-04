@@ -663,19 +663,27 @@ fn draw_progress(w: &mut wm::Win, prog: &install::Progress) {
         i += 1;
     }
 
-    ui::card(w, ui::content_x(), 286, ui::content_w(), 130);
-    w.text(ui::content_x() + 20, ui::px(306), ui::dim(), ui::l("总进度", "Overall progress"));
-    let pw = ui::content_w() - 120;
-    ui::progress(w, ui::content_x() + 20, 336, pw, prog.permille);
+    /* The panel and the bar inside it are design lengths like everything
+     * else on this page. The caption was already scaled while the panel and
+     * the bar were not: at 1.12x the caption landed on the bar and the
+     * "written" row fell past the panel's bottom edge. */
+    let panel_x = ui::content_x();
+    let panel_y = ui::px(286);
+    let panel_h = ui::px(130);
+
+    ui::card(w, panel_x, panel_y, ui::content_w(), panel_h);
+    w.text(panel_x + ui::px(20), ui::px(306), ui::dim(), ui::l("总进度", "Overall progress"));
+    let pw = ui::content_w() - ui::px(120);
+    ui::progress(w, panel_x + ui::px(20), ui::px(336), pw, prog.permille);
 
     let mut done = [0u8; 24];
     let mut total = [0u8; 24];
     let d = fmt_mb(prog.done_kb, &mut done);
     let t = fmt_mb(prog.total_kb, &mut total);
-    w.text(ui::content_x() + 20, ui::px(366), ui::dim(), ui::l("已写入", "Written"));
-    w.text(ui::content_x() + 80, ui::px(366), ui::text(), d);
-    w.text(ui::content_x() + 190, ui::px(366), ui::dim(), ui::l("共", "of"));
-    w.text(ui::content_x() + 220, ui::px(366), ui::text(), t);
+    w.text(panel_x + ui::px(20), ui::px(366), ui::dim(), ui::l("已写入", "Written"));
+    w.text(panel_x + ui::px(80), ui::px(366), ui::text(), d);
+    w.text(panel_x + ui::px(190), ui::px(366), ui::dim(), ui::l("共", "of"));
+    w.text(panel_x + ui::px(220), ui::px(366), ui::text(), t);
 
     w.text(ui::content_x(), ui::px(448), ui::dim(),
            if cur <= install::PHASE_TABLE {
@@ -694,28 +702,48 @@ fn draw_done(w: &mut wm::Win) {
     header(w, ui::l("安装完成", "Installation complete"),
            ui::l("系统已写入目标磁盘。", "The system is on the target disk."));
 
-    w.round_fill(ui::content_x(), ui::px(108), 64, 64, 32, ui::accent());
-    w.shape(wm::OP_HLINE, ui::content_x() + 16, 132, 8, 3, ui::on_accent());
-    w.shape(wm::OP_HLINE, ui::content_x() + 22, 140, 8, 3, ui::on_accent());
-    w.shape(wm::OP_HLINE, ui::content_x() + 30, 128, 18, 3, ui::on_accent());
-    w.text_big(ui::content_x() + 88, 106, ui::text(), ui::l("系统已就绪", "System ready"));
-    w.text(ui::content_x() + 88, ui::px(146), ui::dim(),
+    /* The disc already moved with the layout; the tick inside it and the
+     * panel below were still drawn at design coordinates, so the tick sat in
+     * the top third of the disc and the panel's last line hung off its
+     * border. */
+    let mark_y = ui::px(108);
+    let mark_x = ui::content_x();
+
+    w.round_fill(mark_x, mark_y, ui::px(64), ui::px(64), ui::px(32) as u8, ui::accent());
+    /* A tick built as two staircases that overlap: the shape vocabulary has
+     * no diagonal, and bars that step further than they are wide come out as
+     * a row of dots - reading as a "V", never as a check. */
+    let mut k = 0i16;
+    while k < 6 {
+        w.shape(wm::OP_HLINE, mark_x + ui::px(16 + 2 * k), mark_y + ui::px(26 + 2 * k),
+                ui::px(5), ui::px(4), ui::on_accent());
+        k += 1;
+    }
+    while k < 17 {
+        w.shape(wm::OP_HLINE, mark_x + ui::px(16 + 2 * k), mark_y + ui::px(50 - 2 * k),
+                ui::px(5), ui::px(4), ui::on_accent());
+        k += 1;
+    }
+    w.text_big(mark_x + ui::px(88), ui::px(106), ui::text(), ui::l("系统已就绪", "System ready"));
+    w.text(mark_x + ui::px(88), ui::px(146), ui::dim(),
            ui::l("重启后从新磁盘启动，进入首次设置。",
                  "Reboot from the new disk to finish first-time setup."));
 
-    ui::card(w, ui::content_x(), 206, ui::content_w(), 168);
-    w.text(ui::content_x() + 20, ui::px(226), ui::text(), ui::l("完成前请确认", "Before you finish"));
-    w.text(ui::content_x() + 20, ui::px(256), ui::dim(),
+    let panel_y = ui::px(206);
+
+    ui::card(w, ui::content_x(), panel_y, ui::content_w(), ui::px(168));
+    w.text(ui::content_x() + ui::px(20), ui::px(226), ui::text(), ui::l("完成前请确认", "Before you finish"));
+    w.text(ui::content_x() + ui::px(20), ui::px(256), ui::dim(),
            ui::l("UEFI 启动顺序中包含新磁盘的 EFI 分区",
                  "The UEFI boot order includes the new disk's EFI partition"));
-    w.text(ui::content_x() + 20, ui::px(282), ui::dim(),
+    w.text(ui::content_x() + ui::px(20), ui::px(282), ui::dim(),
            ui::l("安装介质可以拔出，系统不再依赖它",
                  "You can remove the installation medium; the system no longer needs it"));
-    w.text(ui::content_x() + 20, ui::px(308), ui::dim(),
+    w.text(ui::content_x() + ui::px(20), ui::px(308), ui::dim(),
            ui::l("首次启动会要求创建本地账户",
                  "The first boot asks you to create a local account"));
-    ui::divider(w, ui::content_x() + 20, 336, ui::content_w() - 40);
-    w.text(ui::content_x() + 20, ui::px(348), ui::good(),
+    ui::divider(w, ui::content_x() + ui::px(20), ui::px(336), ui::content_w() - ui::px(40));
+    w.text(ui::content_x() + ui::px(20), ui::px(348), ui::good(),
            ui::l("完整性树校验通过", "Integrity tree verified"));
 
     ui::button(w, ui::content_x() + ui::content_w() - 176, foot_y(), 176, 36,
