@@ -1,0 +1,45 @@
+name: Build Novus OS ISO
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MAKEFLAGS: "-j2"
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system deps
+        run: |
+          sudo apt update
+          sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64 xorriso mtools grub-pc-bin qemu-system-x86 ovmf bison flex libelf-dev
+
+      - name: Setup Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          rustup target add x86_64-pc-windows-msvc
+          rustup target add x86_64-unknown-none
+
+      - name: Build ISO
+        run: |
+          make iso
+          SHORT_SHA=${GITHUB_SHA:0:7}
+          mv out/novus-live.iso out/novus-live_${SHORT_SHA}.iso
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novus-live_${{ github.sha }}
+          path: out/novus-live_*.iso
+          retention-days: 90
