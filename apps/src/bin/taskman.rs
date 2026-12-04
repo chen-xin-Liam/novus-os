@@ -271,9 +271,10 @@ fn taskman_menu(
     page: usize,
 ) -> usize {
     let self_pid = sys::getpid();
-    let on_row = y >= 108 && y < 108 + VISIBLE_ROWS as i32 * ui::px(ui::ROW_H) as i32;
+    let top = row_y(0) as i32;
+    let on_row = y >= top && y < top + VISIBLE_ROWS as i32 * ui::px(ui::ROW_H) as i32;
     let row_index = if on_row {
-        page * VISIBLE_ROWS + (y as usize - 108) / ui::px(ui::ROW_H) as usize
+        page * VISIBLE_ROWS + (y - top) as usize / ui::px(ui::ROW_H) as usize
     } else {
         usize::MAX
     };
@@ -287,7 +288,7 @@ fn taskman_menu(
             ui::MenuItem::new(ui::l("刷新", "Refresh"), 2, 0),
             ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 3, 0),
         ]);
-    } else if y >= 88 && y < 108 {
+    } else if y >= ui::px(88) as i32 && y < ui::px(108) as i32 {
         menu.set(&[
             ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 3, 0),
             ui::MenuItem::new(ui::l("按 PID 排序", "Sort by PID"), 4, 0),
@@ -420,7 +421,11 @@ pub extern "C" fn _start() -> ! {
                         && m.button == wm::BUTTON_LEFT =>
                 {
                     redraw = true;
-                    if m.y >= 60 && m.y < 86 {
+                    if m.y >= ui::px(60) as i32 && m.y < ui::px(86) as i32 {
+                        /* The labels sit at their design x (18 / 112) and only
+                         * their baseline is scaled, so the split is the design
+                         * midpoint too - scaling x here would push the right
+                         * half of the "性能" label back onto "进程". */
                         tab = if m.x < 100 { 0 } else { 1 };
                     } else if tab == 0 && m.y >= row_y(0) as i32
                         && m.y < row_y(VISIBLE_ROWS as i16) as i32 {
@@ -439,8 +444,8 @@ pub extern "C" fn _start() -> ! {
                         let (a, b) = load(sys_port, &mut rows);
                         n = a;
                         total = b;
-                    } else if tab == 0 && m.y >= 88 && m.y < 108 {
-                        let mode = if m.x < 210 { 0 } else if m.x < 350 { 1 } else { 2 };
+                    } else if tab == 0 && m.y >= ui::px(88) as i32 && m.y < ui::px(108) as i32 {
+                        let mode = if m.x < ui::px(210) as i32 { 0 } else if m.x < ui::px(350) as i32 { 1 } else { 2 };
                         sort_rows(&mut rows, n, mode);
                     } else if tab == 0 && m.y >= toolbar_y() as i32
                         && m.y < (toolbar_y() + ui::px(30)) as i32
