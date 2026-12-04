@@ -10,6 +10,15 @@ void power_off(void);
  * caller cannot sleep (the shell asks for the shutdown from the timer
  * interrupt, once its last frame has been presented). */
 void power_off_now(void);
+
+/* Deferred S5: the timer context only arms the request, the first syscall
+ * entry from a task flushes and parks the block devices before S5, and the
+ * timer falls back to power_off_now() if no task shows up in time. */
+void power_off_deferred(void);
+int  power_shutdown_pending(void);
+void power_shutdown_service(void);
+void power_shutdown_tick(void);
+
 void power_reboot(void);
 
 #endif

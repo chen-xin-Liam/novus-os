@@ -317,6 +317,14 @@ static nd_color_t g_cursor_under[ND_CURSOR_W * ND_CURSOR_H];
 static INT32      g_cursor_under_x;
 static INT32      g_cursor_under_y;
 static int        g_cursor_under_valid;
+/* Pointer damage accumulated since the last present. A mouse that samples at
+ * 1 kHz sends many positions per frame; each one used to save the pixels
+ * under the old arrow and repaint the new one straight into the scan buffer,
+ * so N events cost 2N save/restore passes for one visible frame. Positions
+ * are now collected here and one present does a single restore/overlay at
+ * the final position. */
+static int        g_cursor_damage_valid;
+static nd_rect_t  g_cursor_damage_rect;
 
 static void present_probe(void);
 
@@ -1125,6 +1133,15 @@ static void fb_pixel(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c) {
  * the whole screen, and any present path that did not consume the damage
  * left a ghost. Keeping the pixels under the arrow makes pointer movement
  * independent of scene damage and keeps present rectangles small. */
+static void cursor_mark_damage(INT32 x, INT32 y) {
+  nd_rect_t r = nd_rect(x, y, ND_CURSOR_W, ND_CURSOR_H);
+
+  g_cursor_damage_rect = g_cursor_damage_valid
+                             ? nd_rect_union(g_cursor_damage_rect, r)
+                             : r;
+  g_cursor_damage_valid = 1;
+}
+
 static void cursor_restore(void) {
   INT32 row;
   INT32 col;
@@ -1297,6 +1314,23 @@ void nd_present_region(const nd_damage_t *d) {
     if (!nd_rect_empty(r)) {
       vis.r[vis.n] = r;
       vis.n++;
+    }
+  }
+  /* The pointer's own damage belongs to this frame too. Without it, a move
+   * over an otherwise idle desktop would wait for scene damage that never
+   * comes - with it, the arrow still advances once per frame. */
+  if (g_cursor_damage_valid) {
+    nd_rect_t r = nd_rect_intersect(g_cursor_damage_rect,
+                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+
+    g_cursor_damage_valid = 0;
+    if (!nd_rect_empty(r)) {
+      if (vis.n < ND_DAMAGE_MAX) {
+        vis.r[vis.n] = r;
+        vis.n++;
+      } else {
+        vis.r[0] = nd_rect_union(vis.r[0], r);
+      }
     }
   }
   if (vis.n == 0u) {
@@ -1613,6 +1647,9 @@ void nd_cursor_hide(void) {
   }
   cursor_restore();
   g_cursor_visible = 0;
+  /* The arrow is gone from the glass right now; a pending move must not
+   * bring it back on the next present. */
+  g_cursor_damage_valid = 0;
 }
 
 void nd_cursor_set(INT32 x, INT32 y) {
@@ -1635,14 +1672,17 @@ void nd_cursor_set(INT32 x, INT32 y) {
     return;
   }
   g_diag_cur_set++;
+  /* Collect, do not paint. Every point the pointer passed through in this
+   * frame belongs to the same visible movement, and the present at the end of
+   * the frame restores once from the old spot and overlays once at the final
+   * one. Painting here would do that pair per sample, and with a 1 kHz tablet
+   * that is dozens of full save/restore passes for one frame on the glass. */
   if (g_cursor_visible) {
-    cursor_restore();
+    cursor_mark_damage(g_cx, g_cy);
+    cursor_mark_damage(x, y);
   }
   g_cx = x;
   g_cy = y;
-  if (g_cursor_visible) {
-    cursor_overlay();
-  }
   if (nd_diag_rate(g_diag_cur_set, 200u)) {
     kputs("[NDC] cursor set#");
     hal_dec(g_diag_cur_set);
@@ -1671,12 +1711,20 @@ void nd_cursor_draw(void) {
   }
   g_cursor_visible = 1;
   cursor_overlay();
+  g_cursor_damage_valid = 0;
 }
 
 int nd_cursor_take_damage(nd_rect_t *out) {
-  /* Save-under means the pointer no longer asks the compositor to repaint
-   * its rectangle, so there is nothing to consume here. The function stays
-   * for ABI compatibility with the WM and the display-only shell. */
-  (void)out;
-  return 0;
+  /* The union of every position the pointer occupied since the last call:
+   * the caller adds it to its own damage list so one present covers the
+   * movement. The compositor also drains it inside nd_present_region(), so a
+   * desktop that never asks still shows the pointer. */
+  if (!g_cursor_damage_valid) {
+    return 0;
+  }
+  if (out != 0) {
+    *out = g_cursor_damage_rect;
+  }
+  g_cursor_damage_valid = 0;
+  return 1;
 }
