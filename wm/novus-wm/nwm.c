@@ -1073,10 +1073,21 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
       w->state = 0;
     } else {
       nd_surface_t *s = screen();
+      INT32         h = (s != 0) ? s->h : 768;
+      INT32         dock = nd_dock_span();
 
+      /* The dock is painted by the shell under the windows, so a window that
+       * takes the whole screen buries the only way back to every other one:
+       * maximize any app and the taskbar, its run dots and the clock are
+       * gone until that window is restored. Keep the dock band out of the
+       * maximized rectangle, the way a desktop never lets a window cover its
+       * taskbar. */
+      if (dock > 0 && dock + 64 < h) {
+        h -= dock;
+      }
       w->restore = w->rect;
       w->state = 2;
-      w->rect = nd_rect(0, 0, (s != 0) ? s->w : 1024, (s != 0) ? s->h : 768);
+      w->rect = nd_rect(0, 0, (s != 0) ? s->w : 1024, h);
     }
   } else {
     w->state = 0;
