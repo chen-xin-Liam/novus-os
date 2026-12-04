@@ -136,10 +136,14 @@ fn draw_processes(
 
 fn draw_performance(w: &mut wm::Win, history: &[u8; GRAPH_SAMPLES], count: usize, head: usize, cpu: u32, tasks: usize, total: u16, accent: u32) {
     w.text(18, ui::px(92), ui::text(), "CPU 使用率");
-    let x = 130i16;
-    let y = 112i16;
-    let width = ui::cw() - 154;
-    let height = 230i16;
+    /* The graph sits between the caption above it and the readout below,
+     * so its box has to be scaled like both of them: at 1.56x the bare
+     * y=112 put the top of the panel above the caption at px(92)=144 and
+     * the fixed 230 height left the bottom two thirds of the page empty. */
+    let x = ui::px(130);
+    let y = ui::px(112);
+    let width = ui::cw() - ui::px(154);
+    let height = ui::px(230);
     w.fill(x, y, width, height, ui::row_bg());
     for i in 0..=4 {
         let gy = y + (height - 1) * i / 4;
@@ -152,9 +156,9 @@ fn draw_performance(w: &mut wm::Win, history: &[u8; GRAPH_SAMPLES], count: usize
         };
         let index = (head + GRAPH_SAMPLES - count.min(GRAPH_SAMPLES) + sample_offset) % GRAPH_SAMPLES;
         let value = history[index] as i16;
-        let bar_h = (height - 10) * value / 100;
-        let bx = x + 4 + i as i16 * (width - 8) / visible.max(1) as i16;
-        w.fill(bx, y + height - 5 - bar_h, 4, bar_h.max(1), accent);
+        let bar_h = (height - ui::px(10)) * value / 100;
+        let bx = x + ui::px(4) + i as i16 * (width - ui::px(8)) / visible.max(1) as i16;
+        w.fill(bx, y + height - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
     }
     let mut line = ui::Buf::new();
     line.s("当前 ").num(cpu).s("%     历史采样");
@@ -184,7 +188,7 @@ fn draw(
     w.clear();
     ui::shell(w, ui::cw(), ui::ch(), "任务管理器", accent);
     w.text(10, ui::px(38), ui::dim(), "文件    选项    查看");
-    w.fill(0, ui::px(60), ui::cw(), 26, ui::card_bg());
+    w.fill(0, ui::px(60), ui::cw(), ui::px(26), ui::card_bg());
     w.fill(if tab == 0 { 10 } else { 104 }, ui::px(84), 82, 2, accent);
     w.text(18, ui::px(69), if tab == 0 { ui::text() } else { ui::dim() }, "进程");
     w.text(112, ui::px(69), if tab == 1 { ui::text() } else { ui::dim() }, "性能");
