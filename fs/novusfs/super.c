@@ -173,6 +173,13 @@ static int super_valid(const novusfs_super_t *sb, UINT64 capacity) {
       sb->total_blocks - end < 16u) {
     return 0;
   }
+  /* The free bitmap covers exactly free_bmap_blocks * 4096 * 8 data
+   * blocks. A larger volume would accept writes and then silently report
+   * ENOSPC once the bitmap ran out. */
+  if ((sb->total_blocks - end) >
+      sb->free_bmap_blocks * (UINT64)NOVUSFS_BLOCK_SIZE * 8u) {
+    return 0;
+  }
   wal_bytes = sb->wal_blocks * (UINT64)NOVUSFS_BLOCK_SIZE;
   if (sb->wal_write_ptr >= wal_bytes || sb->wal_tail_ptr >= wal_bytes ||
       ((sb->wal_write_ptr | sb->wal_tail_ptr) & 7u) != 0) {
@@ -310,6 +317,16 @@ int novusfs_format_layout(novusfs_fs_t *fs, blkdev_t *dev) {
   merkle = novusfs_merkle_reserve(total_blocks);
   if (meta_fixed + merkle >= total_blocks) {
     merkle = 0; /* no room to reserve anything: M3 will notice */
+  }
+  /* Refuse a volume whose data suffix cannot be covered by the single
+   * free-bitmap block; otherwise every write past that point fails with
+   * ENOSPC even though the disk is mostly empty. */
+  if ((total_blocks - meta_fixed - merkle) >
+      (UINT64)NOVUSFS_BMAP_BLOCKS * (UINT64)NOVUSFS_BLOCK_SIZE * 8u) {
+    kputs("[NOVS] WARN image too large for the free bitmap\n");
+    free_buffers(fs);
+    memset(fs, 0, sizeof(*fs));
+    return -1;
   }
 
   /* Regions are contiguous and each start is the prior region's end:

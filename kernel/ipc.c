@@ -187,6 +187,12 @@ int ipc_task_attach(UINT64 pid) {
 void ipc_owner_exit(UINT64 pid) {
   UINT32 i;
 
+  /* Owner 0 means a kernel service (svc, sysinfo, nwm, dwm), not the idle
+   * task's inbox - the idle task uses its pid as an owner. A task exiting
+   * must never destroy those ports; they live until shutdown. */
+  if (pid == 0u) {
+    return;
+  }
   for (i = 0; i < IPC_MAX_PORTS; i++) {
     if (g_ports[i].used && g_ports[i].owner == pid) {
       memset(&g_ports[i], 0, sizeof(g_ports[i]));

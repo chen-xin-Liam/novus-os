@@ -49,7 +49,10 @@
 #define PS2_DEV_RESET     0xFF
 #define PS2_DEV_SET_RATE  0xF3
 #define PS2_DEV_SET_RES   0xE8
-#define PS2_DEV_SCALE_1_1 0xE7
+/* PS/2 Set Scaling: 0xE6 = 1:1, 0xE7 = 2:1. Sending 0xE7 here doubled
+ * every delta on devices that obey the command, which is the jump this
+ * comment was trying to prevent. */
+#define PS2_DEV_SCALE_1_1 0xE6
 #define PS2_DEV_ENABLE    0xF4
 
 #define PS2_ACK    0xFA
@@ -268,9 +271,6 @@ static void vm_mouse_init(int ps2_present) {
 
 static UINT8 g_mouse_packet[3];
 static UINT8 g_mouse_bytes;
-/* Set once the relative mouse has delivered a packet: from then on it owns
- * the pointer and the backdoor device is only a fallback. */
-static int g_ps2_mouse_alive;
 /* Poll passes during which the open packet made no progress; a packet that
  * survives PS2_PKT_STALLS + 1 passes lost bytes. */
 static UINT8 g_mouse_stall;
@@ -1003,7 +1003,6 @@ static void mouse_byte(UINT8 b) {
   }
   g_mouse_bytes = 0;
   g_diag_pkt_ok++;
-  g_ps2_mouse_alive = 1;
   {
     UINT8  flags = g_mouse_packet[0];
     UINT8  buttons = (UINT8)(flags & 0x07u);
@@ -1033,13 +1032,12 @@ static void vm_mouse_poll(void) {
   const nd_display_t *d = nd_display();
   INT32 w = d && d->available ? (INT32)d->width : 1024;
   INT32 h = d && d->available ? (INT32)d->height : 768;
-  /* The relative mouse has the pointer as soon as it delivers a packet. The
-   * backdoor pointer keeps reporting its own idea of where the pointer is -
-   * in a virtual machine that is the top-left corner, because the host has
-   * no window to point at - and every one of those reports drags the cursor
-   * away from where the user just moved it. So the absolute device is only
-   * read while the relative one is silent. */
-  if (g_ps2_mouse_alive) {
+  /* Do not fight the relative device in the same frame. A stale absolute
+   * report (in a VM that is often the top-left corner) would otherwise
+   * cancel the PS/2 movement just collected. The gate is per frame, not
+   * sticky: when the PS/2 mouse goes quiet the absolute pointer works
+   * again, and the arbiter still de-duplicates the two sources. */
+  if (g_src_moves[ND_INPUT_SRC_PS2_MOUSE].count != 0u) {
     return;
   }
   while (g_absolute_mouse && guard-- != 0) {
@@ -1066,6 +1064,13 @@ static void vm_mouse_poll(void) {
     }
     x = (INT32)(((UINT64)(r.b & 0xFFFFu) * (w - 1) + 32767) / 65535);
     y = (INT32)(((UINT64)(r.c & 0xFFFFu) * (h - 1) + 32767) / 65535);
+    /* A virtual machine with no focused window keeps answering (0,0).
+     * Accepting that as a real position teleports the pointer to the
+     * corner the moment the relative mouse goes quiet. Once the pointer
+     * is already near the corner, (0,0) is a legitimate position again. */
+    if (x == 0 && y == 0 && buttons == 0u && (g_mx > 8 || g_my > 8)) {
+      continue;
+    }
     nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, x - g_mx, y - g_my, buttons,
                             1);
   }

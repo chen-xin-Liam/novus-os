@@ -482,8 +482,27 @@ void nd_damage_add(nd_damage_t *d, nd_rect_t r) {
     d->r[d->n++] = r;
     return;
   }
-  /* Out of slots: fall back to one rectangle. */
-  d->r[0] = nd_rect_union(d->r[0], r);
+  /* Out of slots: merge into the slot that grows least. Unioning blindly
+   * with slot 0 made a dock icon and a far-away title bar grow into a
+   * nearly full-screen rectangle, which is the stall this list was meant
+   * to remove. */
+  {
+    INT32  best = 0;
+    INT64  best_growth = -1;
+
+    for (i = 0; i < d->n; i++) {
+      nd_rect_t u = nd_rect_union(d->r[i], r);
+      UINT64    old = (UINT64)d->r[i].w * (UINT64)d->r[i].h;
+      UINT64    now = (UINT64)u.w * (UINT64)u.h;
+      INT64     growth = (INT64)(now - old);
+
+      if (best_growth < 0 || growth < best_growth) {
+        best_growth = growth;
+        best = i;
+      }
+    }
+    d->r[best] = nd_rect_union(d->r[best], r);
+  }
 }
 
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c) {
@@ -521,6 +540,22 @@ void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c) {
   }
 }
 
+static nd_color_t glass_tint_pixel(nd_color_t p, nd_color_t tint, UINT8 alpha,
+                                   INT32 x, INT32 y) {
+  UINT32 rr = (ND_RED(p) * (255u - alpha) + ND_RED(tint) * alpha) / 255u;
+  UINT32 gg = (ND_GREEN(p) * (255u - alpha) + ND_GREEN(tint) * alpha) / 255u;
+  UINT32 bb = (ND_BLUE(p) * (255u - alpha) + ND_BLUE(tint) * alpha) / 255u;
+  UINT32 noise = ((UINT32)(x * 13 + y * 7) & 7u);
+  INT32  nr = (INT32)rr + (INT32)noise - 3;
+  INT32  ng = (INT32)gg + (INT32)noise - 3;
+  INT32  nb = (INT32)bb + (INT32)noise - 3;
+
+  rr = (UINT32)((nr < 0) ? 0 : (nr > 255 ? 255 : nr));
+  gg = (UINT32)((ng < 0) ? 0 : (ng > 255 ? 255 : ng));
+  bb = (UINT32)((nb < 0) ? 0 : (nb > 255 ? 255 : nb));
+  return ND_RGB(rr, gg, bb);
+}
+
 /* Frosted-glass fill. The background is sampled in small blocks, averaged,
  * tinted and written back as an opaque mosaic. That is deliberately cheaper
  * than a full-resolution separable blur: the shell repaints many panels per
@@ -555,6 +590,7 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
     INT32 ins[ROUND_AA_SUB];
     INT32 p0;
     INT32 p1;
+    INT32 p;
     INT32 x;
     INT32 xlo;
     INT32 xhi;
@@ -563,9 +599,23 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
       continue; /* the damage clip makes most rows irrelevant */
     }
     round_row_insets(y, r.h, radius, ins, &p0, &p1);
-    (void)ins;
     if (p1 * 2 >= r.w) {
       continue;
+    }
+    /* The rounded edge has to use the same anti-aliased silhouette as
+     * nd_round_rect; otherwise glass panels get a hard corner notch. */
+    for (p = p0; p < p1; p++) {
+      UINT32 cov = round_cov(ins, p, 0);
+      INT32  rx = r.w - 1 - p;
+
+      round_blend_px(s, r.x + p, r.y + y,
+                     glass_tint_pixel(nd_get_pixel(s, r.x + p, r.y + y),
+                                      tint, alpha, p, y),
+                     cov);
+      round_blend_px(s, r.x + rx, r.y + y,
+                     glass_tint_pixel(nd_get_pixel(s, r.x + rx, r.y + y),
+                                      tint, alpha, rx, y),
+                     cov);
     }
     xlo = p1;
     xhi = r.w - p1;
@@ -579,49 +629,39 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
       continue;
     }
     for (x = xlo; x < xhi; x += bs) {
-      INT32 bw = (x + bs <= r.w - p1) ? bs : (r.w - p1 - x);
-      UINT32 ar = 0u;
-      UINT32 ag = 0u;
-      UINT32 ab = 0u;
-      UINT32 n = 0u;
-      INT32  sx;
-      INT32  sy;
-      UINT32 rr;
-      UINT32 gg;
-      UINT32 bb;
-      UINT32 noise;
+      INT32      bw = (x + bs <= xhi) ? bs : (xhi - x);
+      INT32      sy_lim = bs;
+      UINT32     ar = 0u;
+      UINT32     ag = 0u;
+      UINT32     ab = 0u;
+      UINT32     n = 0u;
+      INT32      sx;
+      INT32      sy;
       nd_color_t out;
 
-      for (sy = 0; sy < bs; sy += 2) {
+      /* Sample only inside this rectangle and the damage clip. Reading a
+       * block that spills below r used to tint neighbouring controls and
+       * made the glass depend on paint order. */
+      if (y + sy_lim > r.h) {
+        sy_lim = r.h - y;
+      }
+      if (r.y + y + sy_lim > s->clip.y + s->clip.h) {
+        sy_lim = s->clip.y + s->clip.h - (r.y + y);
+      }
+      for (sy = 0; sy < sy_lim; sy += 2) {
         for (sx = 0; sx < bw; sx += 2) {
-          nd_color_t p = nd_get_pixel(s, r.x + x + sx, r.y + y + sy);
+          nd_color_t sp = nd_get_pixel(s, r.x + x + sx, r.y + y + sy);
 
-          ar += ND_RED(p);
-          ag += ND_GREEN(p);
-          ab += ND_BLUE(p);
+          ar += ND_RED(sp);
+          ag += ND_GREEN(sp);
+          ab += ND_BLUE(sp);
           n++;
         }
       }
       if (n == 0u) {
         continue;
       }
-      rr = ar / n;
-      gg = ag / n;
-      bb = ab / n;
-      rr = (rr * (255u - alpha) + ND_RED(tint) * alpha) / 255u;
-      gg = (gg * (255u - alpha) + ND_GREEN(tint) * alpha) / 255u;
-      bb = (bb * (255u - alpha) + ND_BLUE(tint) * alpha) / 255u;
-      noise = ((UINT32)(x * 13 + y * 7) & 7u);
-      {
-        INT32 nr = (INT32)rr + (INT32)noise - 3;
-        INT32 ng = (INT32)gg + (INT32)noise - 3;
-        INT32 nb = (INT32)bb + (INT32)noise - 3;
-
-        rr = (UINT32)((nr < 0) ? 0 : (nr > 255 ? 255 : nr));
-        gg = (UINT32)((ng < 0) ? 0 : (ng > 255 ? 255 : ng));
-        bb = (UINT32)((nb < 0) ? 0 : (nb > 255 ? 255 : nb));
-      }
-      out = ND_RGB(rr, gg, bb);
+      out = glass_tint_pixel(ND_RGB(ar / n, ag / n, ab / n), tint, alpha, x, y);
       nd_fill_rect(s, nd_rect(r.x + x, r.y + y, bw, 1), out);
     }
   }

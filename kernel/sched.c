@@ -29,6 +29,7 @@
 #include "win32.h"
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
+#include "usb.h"
 #if CONFIG_NOVUS_DWM
 #include "vidmem.h"
 #include "crtc.h"
@@ -287,6 +288,9 @@ static void sched_kernel_idle(void) {
   for (;;) {
     __asm__ volatile("sti; hlt");
     apps_service_deferred();
+    /* Hot-plug and log-medium retries can block on a device: this is the
+     * only context where that time is not taken from the input tick. */
+    usb_service_deferred();
     if (sched_ticks() - last_sweep >= 100u) {
       last_sweep = sched_ticks();
       blkdev_idle_sweep(0);
@@ -403,7 +407,8 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
 }
 
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
-                             UINT64 entry, UINT64 user_rsp, UINT8 abi) {
+                             UINT64 entry, UINT64 user_rsp, UINT8 abi,
+                             UINT32 uid) {
   task_t *t = task_find_free();
   UINT8  *kstack;
   UINT32  i;
@@ -426,6 +431,13 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->pid = (UINT64)t->id;
   t->state = TASK_READY;
   t->abi = abi;
+  /* The identity must be in place before the task is visible to the
+   * scheduler: a tick between "READY" and "uid bound" would run an
+   * application with the kernel's capabilities. */
+  t->uid = uid;
+  if (uid != 0u) {
+    uid_bind_pid((uid_t)uid, t->pid);
+  }
   t->cr3 = space->pml4_phys;
   t->space = *space;
   t->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
@@ -454,7 +466,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
 
 task_t *sched_create_user(const char *name, const vm_space_t *space,
                           UINT64 entry, UINT64 user_rsp) {
-  return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC);
+  return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC, 0u);
 }
 
 UINT64 sched_switch_frame(UINT64 current_frame) {
@@ -697,6 +709,10 @@ void sched_exit_current(int code) {
   /* Its inbox and any named port it owned go with it; a window whose
    * owner is gone is closed by the WM on the next tick. */
   ipc_owner_exit(g_current->pid);
+  /* A task parked on this task's inbox must fail fast instead of waiting
+   * for the full receive timeout. sched_kill() already does this; a
+   * voluntary exit must behave the same way. */
+  sched_wake_port(g_current->pid);
 #if CONFIG_NOVUS_DWM
   /* Release the task's vidmem references and any exclusive CRTC lease before
    * its address space is torn down; shared frames other tasks still map stay

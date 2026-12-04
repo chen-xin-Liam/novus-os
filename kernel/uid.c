@@ -52,7 +52,19 @@ UINT32 uid_caps_for(const char *name) {
   /* The session manager owns the login. */
   if (name[0] == 's' && name[1] == 'e' && name[2] == 's' && name[3] == 's' &&
       name[4] == 'i' && name[5] == 'o' && name[6] == 'n' && name[7] == '\0') {
-    return caps | UID_CAP_SESSION;
+    /* The login window offers shutdown and reboot. */
+    return caps | UID_CAP_SESSION | UID_CAP_POWER;
+  }
+  /* Settings owns the update page; without UPDATE every button there is
+   * refused after the service migration. */
+  if (name[0] == 's' && name[1] == 'e' && name[2] == 't' && name[3] == 't' &&
+      name[4] == 'i' && name[5] == 'n' && name[6] == 'g' && name[7] == 's' &&
+      name[8] == '\0') {
+    return caps | UID_CAP_UPDATE;
+  }
+  /* The shell's gfx3d/vmem demonstration needs the GPU service. */
+  if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
+    return caps | UID_CAP_GPU;
   }
   /* The update daemon talks to the network. */
   if (name[0] == 'n' && name[1] == 'o' && name[2] == 'v' && name[3] == 'u' &&

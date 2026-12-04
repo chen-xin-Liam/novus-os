@@ -402,11 +402,16 @@ impl Buf {
     fn push_str(&mut self, s: &str) {
         for c in s.chars() {
             let mut enc = [0u8; 4];
-            for &byte in c.encode_utf8(&mut enc).as_bytes() {
-                if self.n < 95 {
-                    self.b[self.n] = byte;
-                    self.n += 1;
-                }
+            let bytes = c.encode_utf8(&mut enc).as_bytes();
+
+            /* Never split a codepoint: a partial UTF-8 sequence makes
+             * str() return an empty string and the whole line disappears. */
+            if self.n + bytes.len() > 95 {
+                break;
+            }
+            for &byte in bytes {
+                self.b[self.n] = byte;
+                self.n += 1;
             }
             self.w += char_adv(c);
         }
@@ -448,7 +453,7 @@ pub fn fmt_u32(v: u32, buf: &mut [u8]) -> &str {
 
     if v == 0 {
         buf[0] = b'0';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+        return core::str::from_utf8(&buf[..1]).unwrap_or("");
     }
     while v > 0 && n < digits.len() {
         digits[n] = b'0' + (v % 10) as u8;
@@ -458,7 +463,7 @@ pub fn fmt_u32(v: u32, buf: &mut [u8]) -> &str {
     for i in 0..n {
         buf[i] = digits[n - 1 - i];
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 /// Same, with a ` KB`/` MB` suffix chosen from the magnitude.
@@ -488,7 +493,7 @@ pub fn fmt_size(bytes: u32, buf: &mut [u8]) -> &str {
     for (i, b) in unit.iter().enumerate() {
         buf[n + i] = *b;
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[..n + unit.len()]) }
+    core::str::from_utf8(&buf[..n + unit.len()]).unwrap_or("")
 }
 
 // ---------------------------------------------------------------------------

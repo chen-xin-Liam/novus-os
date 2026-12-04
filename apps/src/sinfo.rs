@@ -333,7 +333,7 @@ fn named(bytes: &[u8]) -> &str {
     while n < bytes.len() && bytes[n] != 0 {
         n += 1;
     }
-    unsafe { core::str::from_utf8_unchecked(&bytes[..n]) }
+    core::str::from_utf8(&bytes[..n]).unwrap_or("")
 }
 
 impl TaskRec {
@@ -366,6 +366,10 @@ fn query(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
         if m.ty == RSP_ERR {
             return None;
         }
+        /* The WM sends its events to this same inbox. Keep them for the
+         * window loop instead of eating a close or focus change while a
+         * query is in flight. */
+        let _ = ipc::stash_push(m);
     }
 }
 
@@ -505,7 +509,7 @@ impl NetDev {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 
@@ -568,7 +572,7 @@ impl Task2 {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 

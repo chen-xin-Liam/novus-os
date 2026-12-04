@@ -2963,10 +2963,27 @@ static void hid_decode_mouse(usb_t *u, UINT8 src) {
       const nd_display_t *d = nd_display();
       INT32 w = (d != NULL && d->available) ? (INT32)d->width : 1024;
       INT32 h = (d != NULL && d->available) ? (INT32)d->height : 768;
-      INT32 tx = (INT32)(((UINT64)(UINT32)(dx - u->hid_layout.x_min) *
-                          (UINT64)(w - 1)) / u->hid_layout.x_range);
-      INT32 ty = (INT32)(((UINT64)(UINT32)(dy - u->hid_layout.y_min) *
-                          (UINT64)(h - 1)) / u->hid_layout.y_range);
+      INT32 ax = dx - u->hid_layout.x_min;
+      INT32 ay = dy - u->hid_layout.y_min;
+      INT32 tx;
+      INT32 ty;
+
+      /* Clamp in signed space first. Casting a negative delta to UINT32
+       * turned an out-of-range report into a giant coordinate. */
+      if (ax < 0) ax = 0;
+      if (ay < 0) ay = 0;
+      if (u->hid_layout.x_range > 0 && ax > u->hid_layout.x_range) {
+        ax = u->hid_layout.x_range;
+      }
+      if (u->hid_layout.y_range > 0 && ay > u->hid_layout.y_range) {
+        ay = u->hid_layout.y_range;
+      }
+      tx = (u->hid_layout.x_range > 0)
+               ? (INT32)(((UINT64)ax * (UINT64)(w - 1)) /
+                         (UINT64)u->hid_layout.x_range) : 0;
+      ty = (u->hid_layout.y_range > 0)
+               ? (INT32)(((UINT64)ay * (UINT64)(h - 1)) /
+                         (UINT64)u->hid_layout.y_range) : 0;
 
       nd_input_mouse(&mx, &my, NULL);
       nd_input_feed_mouse_src(src, tx - mx, ty - my, buttons, 1);
@@ -3071,17 +3088,12 @@ void usb_hid_poll(void) {
         if (u->hid_kind == USB_HID_MOUSE) {
           g_hid_reports++;
         }
-        /* Boot-protocol keyboards: byte 0 is the LED indicator status.
-         * 0x00 = reserved / no information; 0x01 = SET_REPORT rolled back,
-         * meaning our software copy may be stale — read back the real state
-         * before decoding so the next poll starts from the true baseline. */
-        if (u->hid_kind == USB_HID_KEYBOARD && u->hid_report[0] == 0x01u) {
-          UINT8 rep = 0;
-          (void)hid_get_led_report(u, &rep);
-          u->hid_boot_kbd.led.num_lock    = (UINT8)((rep >> 0) & 1u);
-          u->hid_boot_kbd.led.cap_lock    = (UINT8)((rep >> 1) & 1u);
-          u->hid_boot_kbd.led.scroll_lock = (UINT8)((rep >> 2) & 1u);
-        }
+        /* Boot-protocol keyboards report LED rollback as 0x01. Reading the
+         * real state needs a control transfer that can wait for a NAKing
+         * device; doing that here would freeze the pointer for up to a
+         * second. Keep the last known LED state and let deferred work
+         * refresh it when the machine is idle. */
+        (void)u;
         /* Device index keeps two physical HID mice as two sources. */
         if (u->hid_kind == USB_HID_KEYBOARD) {
           hid_decode_keyboard(u, (UINT8)(ND_INPUT_SRC_USB + d));
@@ -5109,6 +5121,31 @@ void usb_hub_probe_all(void) {
 
   if (r != 0) {
     kputs("[USB] port pass continues in the input tick\n");
+  }
+}
+
+void usb_service_deferred(void) {
+  if (g_hub_done == 0u) {
+    return; /* the boot pass is still claiming the ports */
+  }
+  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
+    g_hotplug_ticks = 0u;
+    xhci_hotplug_scan();
+  }
+  if (++g_child_ticks >= USB_CHILD_EVERY) {
+    g_child_ticks = 0u;
+    hub_child_step();
+  }
+  /* A stick that appears after the boot pass is picked up by the scan
+   * above; retry the log medium here, where a flush may block. */
+  if (usblog_state() != 1 && g_log_retries < 16u &&
+      ++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
+    g_log_retry_ticks = 0u;
+    g_log_retries++;
+    usblog_retry();
+    if (usblog_state() == 1) {
+      usblog_flush(1);
+    }
   }
 }
 

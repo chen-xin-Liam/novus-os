@@ -44,6 +44,8 @@
 #define AHCI_CMD_IDENTIFY 0xECu
 #define AHCI_CMD_READ_DMA_EXT 0x25u
 #define AHCI_CMD_WRITE_DMA_EXT 0x35u
+#define AHCI_CMD_READ_DMA     0x28u
+#define AHCI_CMD_WRITE_DMA    0x2Au
 #define AHCI_CMD_FLUSH_EXT 0xEAu
 #define AHCI_CMD_FLUSH 0xE7u
 #define AHCI_CMD_STANDBY_IMM 0xE0u
@@ -283,11 +285,27 @@ static int ahci_identify(ahci_port_t *p) {
 
 static int ahci_read_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
   UINT32 bytes = (UINT32)count * p->block_size;
+
+  /* A 28-bit drive rejects the EXT command even though IDENTIFY succeeded.
+   * Keep the LBA in range so the upper register bytes stay zero. */
+  if (p->lba48 == 0u) {
+    if (lba > 0x0FFFFFFFu || count > 0x100u) {
+      return -1;
+    }
+    return ahci_issue(p, AHCI_CMD_READ_DMA, lba, count, bytes, 0);
+  }
   return ahci_issue(p, AHCI_CMD_READ_DMA_EXT, lba, count, bytes, 0);
 }
 
 static int ahci_write_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
   UINT32 bytes = (UINT32)count * p->block_size;
+
+  if (p->lba48 == 0u) {
+    if (lba > 0x0FFFFFFFu || count > 0x100u) {
+      return -1;
+    }
+    return ahci_issue(p, AHCI_CMD_WRITE_DMA, lba, count, bytes, 1);
+  }
   return ahci_issue(p, AHCI_CMD_WRITE_DMA_EXT, lba, count, bytes, 1);
 }
 

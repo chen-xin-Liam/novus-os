@@ -108,7 +108,8 @@ task_t *sched_create_user(const char *name, const vm_space_t *space,
  * Win32 loader uses this so the syscall dispatcher can hold the process to
  * its own call set; sched_create_user() is the NUC wrapper. */
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
-                             UINT64 entry, UINT64 user_rsp, UINT8 abi);
+                             UINT64 entry, UINT64 user_rsp, UINT8 abi,
+                             UINT32 uid);
 
 /* Load the first task and drop into ring 3. Never returns. */
 void sched_start(void) __attribute__((noreturn));

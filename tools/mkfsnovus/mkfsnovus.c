@@ -383,6 +383,8 @@ int main(int argc, char **argv) {
     if (st != NOVUSFS_MERKLE_OK) {
       print_root(again);
       printf(" <- recomputed\n");
+      fclose(out);
+      return 1;
     }
   }
 

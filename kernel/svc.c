@@ -78,6 +78,7 @@ UINT32 svc_cap_for_op(UINT32 op) {
   case SYS_SESSION:
     return UID_CAP_SESSION;
   case SYS_SETUP:
+  case SYS_PE32_EXEC:
     return UID_CAP_INSTALL;
   case SYS_UPDATE:
     return UID_CAP_UPDATE;
@@ -132,6 +133,16 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
     return;
   }
   uid = (uid_t)t->uid;
+
+  /* Transport operations have their own ABI on the trap path. Allowing
+   * them here would let a hand-built request park the caller, rewind a
+   * synthetic frame or exit through a path that has no caller context. */
+  if (svc_is_transport(req.op) != 0) {
+    svc_report_refusal(sender, req.op, 0u);
+    status = -1;
+    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+    return;
+  }
 
   /* A compatibility process is held to its own gate: it may reach the
    * Win32 call and nothing else, even when it learns the native numbers. */

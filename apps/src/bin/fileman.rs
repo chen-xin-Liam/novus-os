@@ -75,7 +75,7 @@ impl Row {
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
-        unsafe { core::str::from_utf8_unchecked(&self.name[..n]) }
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 }
 
@@ -119,7 +119,7 @@ struct State {
 
 impl State {
     fn path(&self) -> &str {
-        unsafe { core::str::from_utf8_unchecked(&self.path[..self.path_len]) }
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
     }
 
     /// Navigation-pane index for the current place (4 = 磁盘).
@@ -648,7 +648,8 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
             return Hit::Btn(i);
         }
     }
-    if inside((OPEN_X, 8, OPEN_W, ui::px(BTN_H)), x, y) {
+    if inside((ui::px(OPEN_X), ui::px(8), ui::px(OPEN_W),
+               ui::px(BTN_H)), x, y) {
         return Hit::Open;
     }
     for i in 0..NAV_COUNT {
@@ -703,8 +704,10 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     }
 
     /* Address bar: a breadcrumb for the built-in tree, the path on disk. */
-    w.round_fill(ADDR_X, 8, ADDR_W, ui::px(BTN_H), 6, ui::bg());
-    w.round_frame(ADDR_X, 8, ADDR_W, ui::px(BTN_H), 6, ui::line());
+    w.round_fill(ui::px(ADDR_X), ui::px(8), ui::px(ADDR_W), ui::px(BTN_H),
+                 ui::px(6) as u8, ui::bg());
+    w.round_frame(ui::px(ADDR_X), ui::px(8), ui::px(ADDR_W), ui::px(BTN_H),
+                  ui::px(6) as u8, ui::line());
     {
         let mut ab = ui::Buf::new();
 
@@ -713,7 +716,8 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
         } else {
             ab.s(ui::l("此电脑", "This PC")).s("  >  ").s(nav_label(st.dir as usize));
         }
-        w.text(ADDR_X + 8, 13, ui::text(), ui::fit(ab.str(), ADDR_W - 16));
+        w.text(ui::px(ADDR_X) + ui::px(8), ui::px(13), ui::text(),
+               ui::fit(ab.str(), ui::px(ADDR_W) - ui::px(16)));
     }
 
     /* Open / run. */
@@ -724,11 +728,13 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
     let verb = if can_run { ui::l("运行", "Run") } else { ui::l("打开", "Open") };
     let fill = if st.n > 0 { accent } else { ui::line() };
 
-    w.round_fill(OPEN_X, 8, OPEN_W, ui::px(BTN_H), 6, fill);
+    w.round_fill(ui::px(OPEN_X), ui::px(8), ui::px(OPEN_W), ui::px(BTN_H),
+                 ui::px(6) as u8, fill);
     {
         let tw = ui::width(verb);
 
-        w.text(OPEN_X + (OPEN_W - tw) / 2, 13, ui::on_color(fill), verb);
+        w.text(ui::px(OPEN_X) + (ui::px(OPEN_W) - tw) / 2, ui::px(13),
+               ui::on_color(fill), verb);
     }
 
     /* Navigation pane. */

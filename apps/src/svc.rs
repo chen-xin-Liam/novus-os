@@ -65,5 +65,7 @@ pub fn call(op: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     if ipc::send(p, REQ, ipc::F_SYNC, ipc::bytes_of(&req)) != 0 {
         return -1;
     }
-    result
+    /* The kernel wrote this through a user pointer during the send. Read it
+     * as volatile so the compiler cannot cache the pre-call value. */
+    unsafe { core::ptr::read_volatile(&result as *const i64) }
 }

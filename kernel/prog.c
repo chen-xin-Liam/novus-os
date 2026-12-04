@@ -25,13 +25,11 @@ task_t *prog_spawn_user(const char *name, const vm_space_t *space,
   if (uid == UID_KERNEL) {
     return 0;
   }
-  t = sched_create_user_ex(name, space, entry, user_rsp, abi);
+  t = sched_create_user_ex(name, space, entry, user_rsp, abi, (UINT32)uid);
   if (t == 0) {
     uid_release(uid);
     return 0;
   }
-  t->uid = (UINT32)uid;
-  uid_bind_pid(uid, t->pid);
   kputs("[PROG] started ");
   kputs(name);
   kputs(" uid=");
@@ -44,12 +42,8 @@ task_t *prog_spawn_user(const char *name, const vm_space_t *space,
 
 task_t *prog_create_kernel(const char *name, const vm_space_t *space,
                            UINT64 entry, UINT64 user_rsp) {
-  task_t *t = sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC);
-
-  if (t != 0) {
-    t->uid = UID_KERNEL;
-  }
-  return t;
+  return sched_create_user_ex(name, space, entry, user_rsp, TASK_ABI_NUC,
+                              UID_KERNEL);
 }
 
 UINT32 prog_uid_of(const task_t *t) {

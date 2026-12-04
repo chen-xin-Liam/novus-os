@@ -17,6 +17,7 @@ pub const F_BLOCK: u64 = 0x0004;
 pub const EBUSY: i64 = -4;
 pub const ETIMEDOUT: i64 = -8;
 
+#[derive(Clone, Copy)]
 pub struct Msg {
     pub ty: u16,
     pub flags: u16,
@@ -69,6 +70,34 @@ pub fn recv(port: u64, block: bool) -> Option<Msg> {
 
 pub fn send(port: u64, ty: u16, flags: u16, payload: &[u8]) -> i64 {
     sys::ipc_send(port, ty, flags, payload)
+}
+
+/// A message that arrived while a synchronous query was waiting must not be
+/// dropped: the WM and the kernel services share one inbox. Park it here
+/// and let the window event loop drain it later.
+const STASH_MAX: usize = 16;
+static mut STASH: [Option<Msg>; STASH_MAX] = [None; STASH_MAX];
+static mut STASH_N: usize = 0;
+
+pub fn stash_push(m: Msg) -> bool {
+    unsafe {
+        if STASH_N >= STASH_MAX {
+            return false;
+        }
+        STASH[STASH_N] = Some(m);
+        STASH_N += 1;
+        true
+    }
+}
+
+pub fn stash_pop() -> Option<Msg> {
+    unsafe {
+        if STASH_N == 0 {
+            return None;
+        }
+        STASH_N -= 1;
+        STASH[STASH_N].take()
+    }
 }
 
 /// Look a well-known port up by name. `name` must be NUL terminated and

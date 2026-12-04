@@ -939,7 +939,12 @@ int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
           clusters |= (UINT64)rl[1 + i] << (8u * i);
         }
         if ((rl[0] >> 4) != 0u) {
-          lcn = rl[1 + lb];
+          /* The LCN is `lb` bytes wide, just like the run length. Reading
+           * one byte freed the wrong cluster on volumes where the run
+           * offset needs more than 8 bits, corrupting unrelated files. */
+          for (i = 0u; i < lb; i++) {
+            lcn |= (UINT64)rl[1 + lb + i] << (8u * i);
+          }
         }
       }
       if (clusters != 0u) {
