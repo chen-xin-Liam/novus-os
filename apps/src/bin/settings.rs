@@ -863,7 +863,15 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         _ => {}
                     }
                 }
-            } else if x >= (ui::content_x() + 300) as i32 && y >= 300 && y < 320 {
+            /* The memory row is drawn at px(450) inside the "resources" card;
+             * a bare 300..320 sat in empty space above that card, so the hint
+             * fired when the outputs card was clicked and never on the row it
+             * describes. */
+            } else if x >= (ui::content_x() + ui::px(14)) as i32
+                && x < (ui::content_x() + ui::content_w() - ui::px(14)) as i32
+                && y >= ui::px(450) as i32
+                && y < (ui::px(450) + ui::px(16)) as i32
+            {
                 s.note = "内存数据来自内核分页器";
             }
         }
