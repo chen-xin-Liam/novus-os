@@ -23,7 +23,7 @@ fn nav_w() -> i16 { ui::nav_w() }
 fn list_x() -> i16 { nav_w() + 8 }
 fn list_y() -> i16 { ui::px(TOOL_H) + ui::px(COL_H) }
 fn list_w() -> i16 { ui::cw() - list_x() - 8 }
-fn name_x() -> i16 { list_x() + 30 }
+fn name_x() -> i16 { list_x() + ui::px(30) }
 fn type_x() -> i16 { list_x() + ui::px(244) }
 fn size_r() -> i16 { ui::cw() - 14 }
 
@@ -739,7 +739,7 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
 
     /* Navigation pane. */
     w.fill(nav_w(), ui::px(TOOL_H), 1, ui::ch() - ui::px(TOOL_H) - ui::px(STATUS_H), ui::line());
-    w.text(12, 52, ui::dim(), ui::l("此电脑", "This PC"));
+    w.text(12, ui::px(52), ui::dim(), ui::l("此电脑", "This PC"));
     let cur = st.nav();
 
     for i in 0..NAV_COUNT {
@@ -752,19 +752,24 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
         } else if st.hover_nav == i as i8 {
             w.round_fill(nx, ny, nw, nh, 5, ui::subtle());
         }
-        w.round_fill(nx + 14, ny + 9, 8, 8, 2, nav_color(i));
-        w.text(nx + 28, ny + 6,
+        w.round_fill(nx + ui::px(14), ny + ui::px(9), ui::px(8), ui::px(8),
+                     ui::px(2) as u8, nav_color(i));
+        w.text(nx + ui::px(28), ny + ui::px(6),
                if sel { ui::text() } else { ui::dim() },
                nav_label(i));
     }
 
-    /* Column header. */
-    w.text(name_x(), 44, ui::dim(), ui::l("名称", "Name"));
-    w.text(type_x(), 44, ui::dim(), ui::l("类型", "Type"));
+    /* Column header. Sits in the band between the toolbar and the first
+     * row, so it has to follow both of them rather than keep the design
+     * y: at 1.6x the bare 44 fell inside the address bar. */
+    let col_y = ui::px(TOOL_H) + ui::px(4);
+
+    w.text(name_x(), col_y, ui::dim(), ui::l("名称", "Name"));
+    w.text(type_x(), col_y, ui::dim(), ui::l("类型", "Type"));
     {
         let sl = ui::l("大小", "Size");
 
-        w.text(size_r() - ui::width(sl), 44, ui::dim(), sl);
+        w.text(size_r() - ui::width(sl), col_y, ui::dim(), sl);
     }
     w.fill(list_x(), list_y() - 1, list_w(), 1, ui::line());
 
@@ -804,15 +809,16 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
         } else if st.hover_row == idx as i8 {
             w.round_fill(list_x(), y, list_w(), ui::px(ROW_BODY), 5, ui::subtle());
         }
-        w.round_fill(list_x() + 6, y + 5, 14, 14, 3, icon_color(st, &r));
-        w.text(name_x(), y + 5, ui::text(),
+        w.round_fill(list_x() + ui::px(6), y + ui::px(5), ui::px(14), ui::px(14),
+                     ui::px(3) as u8, icon_color(st, &r));
+        w.text(name_x(), y + ui::px(5), ui::text(),
                ui::fit(r.name(), type_x() - name_x() - 10));
-        w.text(type_x(), y + 5, ui::dim(), kind_label(st, &r));
+        w.text(type_x(), y + ui::px(5), ui::dim(), kind_label(st, &r));
         {
             let mut sb = [0u8; 16];
             let sz = size_label(st, &r, &mut sb);
 
-            w.text(size_r() - ui::width(sz), y + 5, ui::dim(), sz);
+            w.text(size_r() - ui::width(sz), y + ui::px(5), ui::dim(), sz);
         }
     }
 
