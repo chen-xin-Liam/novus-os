@@ -104,6 +104,9 @@ SRC := arch/x86_64/boot/main.c \
        kernel/mm.c \
        kernel/vmm.c \
        kernel/heap.c \
+       kernel/uid.c \
+       kernel/prog.c \
+       kernel/svc.c \
        kernel/lapic.c \
        kernel/smp.c \
        kernel/gdt.c \

@@ -75,6 +75,8 @@
 #include "nd_oemlogo.h"
 /* M6: kernel-assisted IPC and the Novus-WM window manager. */
 #include "ipc.h"
+#include "svc.h"
+#include "uid.h"
 #include "nwm.h"
 #include "apps.h"
 #include "sysapps.h"
@@ -1021,6 +1023,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * messages nothing else reads, so it does not have to hold the desktop. */
   novus_timeline("ipc ready");
   kputs("[BOOT] ipc ready\n");
+  /* The identity table and the single service entry. Both have to be up
+   * before the first program starts: the service port answers the requests
+   * of the applications, and every program gets its identity and its
+   * resource budget when it is started. */
+  uid_init();
+  svc_init();
+  novus_timeline("service entry ready");
+  kputs("[BOOT] service entry ready\n");
 #endif
 
   /* M2: NovusFS on the ramdisk. It runs here because the filesystem

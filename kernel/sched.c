@@ -8,6 +8,7 @@
 
 #include "kernel.h"
 #include "apps.h"
+#include "uid.h"
 #include "sched.h"
 #include "bsod.h"
 #include "blkdev.h"
@@ -192,6 +193,12 @@ static void task_reap(task_t *t) {
   kputs_hex(pmm_free_count());
   kputs("\n");
 
+  /* The identity and its budgets belong to the program, not to the slot:
+   * give them back before another program can reuse this task entry. */
+  if (t->uid != 0u) {
+    uid_release((uid_t)t->uid);
+    t->uid = 0u;
+  }
   task_unlink(t);
   t->cr3 = 0;
   t->kstack_top = 0;

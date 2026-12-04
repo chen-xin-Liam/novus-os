@@ -119,6 +119,15 @@ int ipc_recv(UINT64 port, ipc_msg_t *out, int block);
 
 /* Non-blocking convenience used by kernel servers: 0 when a message was
  * taken, IPC_EAGAIN when the queue is empty. */
+typedef void (*ipc_handler_fn)(UINT64 dst_port, UINT64 sender, UINT16 type,
+                               UINT16 flags, const void *payload, UINT32 len,
+                               void *ctx);
+
+/* Make a port a service port: its messages are handled in the sender's
+ * context instead of being queued. The handler writes the result into the
+ * caller's own memory, so nothing lands in the caller's inbox. */
+int ipc_port_set_handler(UINT64 port, ipc_handler_fn fn, void *ctx);
+
 int ipc_try_recv(UINT64 port, ipc_msg_t *out);
 
 const ipc_stats_t *ipc_stats(void);

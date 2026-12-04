@@ -16,8 +16,7 @@
 #include "uefi.h"
 #include "idt.h"
 
-#define SYS_GFX3D_DRAW   38u
-#define SYS_GFX3D_QUERY  39u
+#include "svc.h"
 
 #define GFX3D_MAX_VERTICES 4096u
 #define GFX3D_MAX_PIXELS   (1280u * 800u)

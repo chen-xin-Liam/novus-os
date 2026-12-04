@@ -1,0 +1,118 @@
+/**
+ * Novus OS - the single service entry.
+ *
+ * Applications used to reach the kernel through a numbered syscall table:
+ * forty-odd numbers, each with its own trap frame, each with its own
+ * argument convention. The table is now the service operation table, and
+ * the trap is only the transport underneath it: an application sends a
+ * request to the "svc" port and the kernel answers in the caller's own
+ * memory.
+ *
+ * What that buys:
+ *
+ * - One entry instead of forty. A new operation is one row in one table.
+ * - Every request carries an identity. The service layer looks up the
+ *   caller's UID and checks the capability the operation belongs to before
+ *   it runs, so "only the installer may write disks" is enforced by the
+ *   kernel instead of being a number the installer happens to know.
+ * - The result travels in the caller's memory, exactly like a syscall
+ *   wrote it into the caller's buffers. Nothing lands in the caller's
+ *   inbox, so the window events queued there are never in the way.
+ *
+ * The transport itself (yield, sleep, exit and the IPC send/receive that
+ * carries the request) still uses the trap; that is the one instruction
+ * an application cannot do without.
+ */
+
+#ifndef NOVUS_SVC_H
+#define NOVUS_SVC_H
+
+#include "uefi.h"
+
+/* Service operation numbers. These are the numbers the applications used
+ * as syscall numbers; the transport they travel on changed, the numbers
+ * did not. */
+#define SYS_YIELD       1u
+#define SYS_WRITE       2u
+#define SYS_GETPID      3u
+#define SYS_IPC_SEND    4u
+#define SYS_IPC_RECV    5u
+#define SYS_IPC_LOOKUP  6u
+#define SYS_IPC_STATS   7u
+#define SYS_OPEN        8u
+#define SYS_READ        9u
+#define SYS_FWRITE      10u
+#define SYS_CLOSE       11u
+#define SYS_STAT        12u
+#define SYS_OPENDIR     13u
+#define SYS_READDIR     14u
+#define SYS_MKDIR       15u
+#define SYS_POWEROFF    16u
+#define SYS_REBOOT      17u
+#define SYS_SESSION     18u
+#define SYS_SETUP       19u
+#define SYS_UNLINK      20u
+#define SYS_RENAME      21u
+#define SYS_MOUNT       22u
+#define SYS_UMOUNT      23u
+#define SYS_MOUNTS      24u
+#define SYS_UPDATE      25u /* update service control ABI */
+#define SYS_HTTPS       26u /* https client control ABI  */
+#define SYS_CONSOLE     27u /* serial console read/write  */
+#define SYS_VMEM_ALLOC       28u
+#define SYS_VMEM_FREE        29u
+#define SYS_VMEM_MAP         30u
+#define SYS_VMEM_GRANT       31u
+#define SYS_SURFACE_PRESENT  32u
+#define SYS_WAIT_VSYNC       33u
+#define SYS_SET_EXCLUSIVE    34u
+#define SYS_SET_CURSOR       35u
+#define SYS_DWM_QUERY        36u
+#define SYS_SET_MODE         37u
+#define SYS_SLEEP            38u /* park the caller for N timer ticks */
+#define SYS_WIN32            40u /* the compatibility gate */
+#define SYS_PE32_EXEC        41u /* run a PE32 image from the VFS */
+/* 38 was also the 3D draw call, which made the draw unreachable: the
+ * dispatcher found the sleep first. The 3D calls moved to 42 and 43. */
+#define SYS_GFX3D_DRAW       42u
+#define SYS_GFX3D_QUERY      43u
+#define SYS_EXIT             60u
+
+/* The port an application sends its service requests to. */
+#define SVC_PORT_NAME "svc"
+
+/* Request message type and the reply type the kernel uses for the status
+ * word it writes into the caller's memory. */
+#define SVC_REQ 0x0601u
+
+/* The request an application sends. `out` points at an i64 in the
+ * caller's memory; the kernel writes the operation's result there. */
+typedef struct {
+  UINT32 op;
+  UINT32 flags;
+  UINT64 a;
+  UINT64 b;
+  UINT64 c;
+  UINT64 d;
+  UINT64 out;
+} svc_req_t;
+
+/* Register the service port. Called once, before any program starts. */
+void svc_init(void);
+
+/* Run one service operation on behalf of the caller. `a`..`d` are the
+ * operation's arguments and the return value is what the operation
+ * produced. Implemented next to the operation table it dispatches into. */
+INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d);
+
+/* The capability an operation needs, or 0 when every program may run it. */
+UINT32 svc_cap_for_op(UINT32 op);
+
+/* Operations that travel over the trap instead of the service port. */
+int svc_is_transport(UINT32 op);
+
+/* How many requests the service port served, and how many it refused. */
+UINT32 svc_call_count(void);
+UINT32 svc_refused_count(void);
+
+#endif /* NOVUS_SVC_H */

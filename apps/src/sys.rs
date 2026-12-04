@@ -1,11 +1,22 @@
-//! Syscall wrappers (README 10.1, kernel/trap.c's `g_syscalls[]`).
+//! Kernel service calls (kernel/svc.h).
+//!
+//! Two kinds of operation reach the kernel:
+//!
+//! * The transport: hand over the CPU, sleep, leave, and the IPC calls
+//!   that carry everything else. These use the trap directly.
+//! * The services: files, memory, mounts, the session, the installer, the
+//!   graphics objects. These travel to the "svc" port, where the kernel
+//!   knows who is asking and checks what that program may do.
+//!
+//! `call()` picks the right one, so the code above this line does not care
+//! which kind of operation it is making.
 
 use core::arch::asm;
 
-/// Issue one syscall. Argument order matches the kernel's trap frame:
+/// Issue one operation. Argument order matches the kernel's convention:
 /// rax = number, rdi/rsi/rdx/r10 = arguments, rax = result.
 #[inline]
-pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: i64;
 
     unsafe {
@@ -15,6 +26,23 @@ pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
              out("rcx") _, out("r11") _);
     }
     ret
+}
+
+/// The operations that travel over the trap. The list mirrors the kernel's
+/// svc_is_transport(); a number that is not here is a service.
+#[inline]
+pub fn is_transport(nr: u64) -> bool {
+    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60)
+}
+
+/// One operation, by whichever path it travels on.
+#[inline]
+pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    if is_transport(nr) {
+        transport_call(nr, a, b, c, d)
+    } else {
+        crate::svc::call(nr, a, b, c, d)
+    }
 }
 
 pub fn write(bytes: &[u8]) -> i64 {
@@ -297,10 +325,10 @@ pub fn set_mode(mode: u32) -> i64 {
     call(SYS_SET_MODE, mode as u64, 0, 0, 0)
 }
 
-/* ---- Simple 3D engine (kernel/gfx3d.h, syscalls 38-39) ---------------- */
+/* ---- Simple 3D engine (kernel/gfx3d.h, service operations 42-43) ------- */
 
-pub const SYS_GFX3D_DRAW: u64 = 38;
-pub const SYS_GFX3D_QUERY: u64 = 39;
+pub const SYS_GFX3D_DRAW: u64 = 42;
+pub const SYS_GFX3D_QUERY: u64 = 43;
 
 pub const GFX3D_F_CLEAR: u32 = 0x01;
 pub const GFX3D_F_DEPTH: u32 = 0x02;

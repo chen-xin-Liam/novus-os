@@ -19,6 +19,12 @@ typedef struct {
   UINT32    tail;
   UINT32    count;
   UINT32    dropped; /* refusals this port has handed back, cumulated */
+  /* A service port: the message is handed to the handler in the sender's
+   * context instead of being queued. The handler runs with the caller's
+   * address space, so it can write straight into the caller's buffers -
+   * what a syscall did, without a syscall. */
+  ipc_handler_fn handler;
+  void         *handler_ctx;
   ipc_msg_t q[IPC_QUEUE_LEN];
 } ipc_port_t;
 
@@ -188,6 +194,17 @@ void ipc_owner_exit(UINT64 pid) {
   }
 }
 
+int ipc_port_set_handler(UINT64 port, ipc_handler_fn fn, void *ctx) {
+  ipc_port_t *p = port_by_id(port);
+
+  if (p == 0) {
+    return IPC_ENOENT;
+  }
+  p->handler = fn;
+  p->handler_ctx = ctx;
+  return IPC_OK;
+}
+
 int ipc_send(UINT64 dst_port, UINT64 sender, UINT16 type, UINT16 flags,
              const void *payload, UINT32 len) {
   ipc_port_t *p = port_by_id(dst_port);
@@ -200,6 +217,16 @@ int ipc_send(UINT64 dst_port, UINT64 sender, UINT16 type, UINT16 flags,
   if (len > IPC_PAYLOAD_MAX) {
     g_stats.bad++;
     return IPC_EMSGSIZE;
+  }
+  /* A service port answers in the caller's context: the request is handed
+   * to the handler, which writes the result straight into the caller's
+   * memory. Nothing is queued, so the caller's inbox keeps only the
+   * messages meant for it (window events), and the caller does not wait
+   * for a scheduler tick to have the answer. */
+  if (p->handler != 0) {
+    g_stats.sent++;
+    p->handler(dst_port, sender, type, flags, payload, len, p->handler_ctx);
+    return IPC_OK;
   }
   /* One slot is always kept free so head == tail can never mean both
    * "empty" and "full". */
