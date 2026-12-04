@@ -17,26 +17,33 @@ fn draw(w: &mut wm::Win, username: &[u8; 32], user_len: usize,
         menu: &ui::Menu) {
     w.clear();
     ui::shell(w, ui::cw(), ui::ch(), "本地账户", ui::accent());
-    w.text(18, ui::px(38), ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
-    w.text(22, ui::px(72), ui::text(), "用户名");
-    w.fill(112, ui::px(64), 278, 28, ui::bg());
-    w.frame(112, 64, 278, 28, if focus == 0 { ui::accent() } else { ui::line() });
-    w.text(120, ui::px(72), ui::text(), as_str(username, user_len));
-    w.text(22, ui::px(112), ui::text(), "密码");
-    w.fill(112, ui::px(104), 278, 28, ui::bg());
-    w.frame(112, 104, 278, 28, if focus == 1 { ui::accent() } else { ui::line() });
+    w.text(ui::px(18), ui::px(38), ui::dim(), if setup { "首次启动：创建本地账户" } else { "Novus OS 登录" });
+    w.text(ui::px(22), ui::px(72), ui::text(), "用户名");
+    /* Field box and its frame were on different axes: the fill used px(64)
+     * while the border used a bare 64, so at 1.5x the border sat 32 px above
+     * the field it outlines - and the click test matched the border, not the
+     * box the user can see. */
+    w.fill(ui::px(112), ui::px(64), ui::px(278), ui::px(28), ui::bg());
+    w.frame(ui::px(112), ui::px(64), ui::px(278), ui::px(28),
+            if focus == 0 { ui::accent() } else { ui::line() });
+    w.text(ui::px(120), ui::px(72), ui::text(), as_str(username, user_len));
+    w.text(ui::px(22), ui::px(112), ui::text(), "密码");
+    w.fill(ui::px(112), ui::px(104), ui::px(278), ui::px(28), ui::bg());
+    w.frame(ui::px(112), ui::px(104), ui::px(278), ui::px(28),
+            if focus == 1 { ui::accent() } else { ui::line() });
     let mut masked = [b' '; 64];
     for ch in masked.iter_mut().take(password_len) { *ch = b'*'; }
-    w.text(120, ui::px(112), ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
+    w.text(ui::px(120), ui::px(112), ui::text(), core::str::from_utf8(&masked[..password_len]).unwrap_or(""));
     if !logged {
-        ui::button(w, 112, 150, 112, 28, if setup { "创建账户" } else { "登录" }, ui::accent());
+        ui::button(w, ui::px(112), ui::px(150), ui::px(112), ui::px(28),
+                   if setup { "创建账户" } else { "登录" }, ui::accent());
     } else {
-        w.text(114, ui::px(158), ui::good(), "会话已登录");
-        ui::button(w, 240, 150, 76, 28, "注销", ui::accent());
+        w.text(ui::px(114), ui::px(158), ui::good(), "会话已登录");
+        ui::button(w, ui::px(240), ui::px(150), ui::px(76), ui::px(28), "注销", ui::accent());
     }
-    ui::button(w, 112, 192, 96, 26, "关机", ui::warn());
-    ui::button(w, 218, 192, 96, 26, "重启", ui::accent());
-    w.text(18, ui::px(232), ui::dim(), note);
+    ui::button(w, ui::px(112), ui::px(192), ui::px(96), ui::px(26), "关机", ui::warn());
+    ui::button(w, ui::px(218), ui::px(192), ui::px(96), ui::px(26), "重启", ui::accent());
+    w.text(ui::px(18), ui::px(232), ui::dim(), note);
     menu.draw(w);
     w.invalidate();
 }
@@ -210,16 +217,29 @@ pub extern "C" fn _start() -> ! {
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    if m.y >= 64 && m.y < 94 { focus = 0; }
-                    else if m.y >= 104 && m.y < 134 { focus = 1; }
-                    else if m.y >= 150 && m.y < 180 {
-                        if logged && m.x >= 240 && m.x < 316 {
+                    /* Same scaled boxes the painter uses: a bare 64..94 used
+                     * to accept the click 32 px above the visible field. */
+                    let uy0 = ui::px(64) as i32;
+                    let uy1 = uy0 + ui::px(28) as i32;
+                    let py0 = ui::px(104) as i32;
+                    let py1 = py0 + ui::px(28) as i32;
+                    let by0 = ui::px(150) as i32;
+                    let by1 = by0 + ui::px(28) as i32;
+                    let sy0 = ui::px(192) as i32;
+                    let sy1 = sy0 + ui::px(26) as i32;
+
+                    if m.y >= uy0 && m.y < uy1 { focus = 0; }
+                    else if m.y >= py0 && m.y < py1 { focus = 1; }
+                    else if m.y >= by0 && m.y < by1 {
+                        if logged && m.x >= ui::px(240) as i32
+                            && m.x < (ui::px(240) + ui::px(76)) as i32 {
                             let _ = sys::session(3, &username, user_len, &password, pass_len);
                             logged = false;
                             pass_len = 0;
                             password = [0; 64];
                             note = "已注销";
-                        } else if !logged && m.x >= 112 && m.x < 224 {
+                        } else if !logged && m.x >= ui::px(112) as i32
+                            && m.x < (ui::px(112) + ui::px(112)) as i32 {
                             let op = if setup { 1 } else { 2 };
                             let (rc, msg) = attempt(op, &username, user_len, &password, pass_len);
                             if rc == 0 {
@@ -230,9 +250,14 @@ pub extern "C" fn _start() -> ! {
                             pass_len = 0;
                             password = [0; 64];
                         }
-                    } else if m.y >= 192 && m.y < 222 {
-                        if m.x >= 112 && m.x < 208 { let _ = sys::power_off(); }
-                        else if m.x >= 218 && m.x < 314 { let _ = sys::reboot(); }
+                    } else if m.y >= sy0 && m.y < sy1 {
+                        if m.x >= ui::px(112) as i32
+                            && m.x < (ui::px(112) + ui::px(96)) as i32 {
+                            let _ = sys::power_off();
+                        } else if m.x >= ui::px(218) as i32
+                            && m.x < (ui::px(218) + ui::px(96)) as i32 {
+                            let _ = sys::reboot();
+                        }
                     }
                     draw(&mut win, &username, user_len, pass_len, focus, setup, logged, note, &menu);
                 }
