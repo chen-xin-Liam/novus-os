@@ -22,7 +22,8 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt update
-          sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64 xorriso mtools grub-pc-bin qemu-system-x86 ovmf bison flex libelf-dev
+          sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64 xorriso mtools grub-pc-bin qemu-system-x86 ovmf bison flex libelf-dev python3 python3-pip
+          pip3 install Pillow
 
       - name: Setup Rust
         run: |
