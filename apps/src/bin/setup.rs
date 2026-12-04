@@ -480,8 +480,14 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
            ui::l("Novus 使用 GPT：一个 EFI 系统分区和一个系统分区。",
                  "Novus uses GPT: one EFI system partition and one system partition."));
 
-    ui::card(w, ui::content_x(), 96, ui::content_w(), 150);
-    w.text(ui::content_x() + 20, ui::px(116), ui::text(), ui::l("文件系统", "File system"));
+    /* Every measurement on this page is scaled together with the text it has
+     * to line up with. The two cards used to keep their authored heights
+     * while the captions and rows went through px(): at this client's scale
+     * (1120) "分区布局" landed exactly on the first partition row, so both
+     * strings printed on top of each other, and "文件系统" was clipped by the
+     * file-system buttons sitting 14 px under it. */
+    ui::card(w, ui::content_x(), ui::px(96), ui::content_w(), ui::px(150));
+    w.text(ui::content_x() + ui::px(20), ui::px(116), ui::text(), ui::l("文件系统", "File system"));
 
     let options = [
         ("NovusFS", "NovusFS"),
@@ -490,35 +496,37 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
     ];
     let mut i = 0usize;
     while i < 3 {
-        let x = ui::content_x() + 20 + i as i16 * 190;
-        let y = 144;
+        let x = ui::content_x() + ui::px(20) + i as i16 * ui::px(190);
+        let y = ui::px(144);
+        let bw = ui::px(178);
+        let bh = ui::px(42);
         let enabled = i == 0 || i == 1;
         let selected = fs as usize == i;
 
         if selected && enabled {
-            w.round_fill(x, y, 178, 42, 8, ui::accent());
-            w.text(x + 14, y + 14, ui::on_accent(), options[i].0);
+            w.round_fill(x, y, bw, bh, 8, ui::accent());
+            w.text(x + ui::px(14), y + ui::px(14), ui::on_accent(), options[i].0);
         } else {
-            w.round_fill(x, y, 178, 42, 8, ui::card_bg());
-            w.round_frame(x, y, 178, 42, 8, ui::line());
-            w.text(x + 14, y + 14, if enabled { ui::text() } else { ui::dim() }, options[i].0);
+            w.round_fill(x, y, bw, bh, 8, ui::card_bg());
+            w.round_frame(x, y, bw, bh, 8, ui::line());
+            w.text(x + ui::px(14), y + ui::px(14), if enabled { ui::text() } else { ui::dim() }, options[i].0);
         }
         if !enabled {
-            w.text(x + 14, y + 28, ui::dim(), ui::l("规划中", "Planned"));
+            w.text(x + ui::px(14), y + ui::px(28), ui::dim(), ui::l("规划中", "Planned"));
         }
         i += 1;
     }
 
-    w.text(ui::content_x() + 20, ui::px(202), ui::dim(),
+    w.text(ui::content_x() + ui::px(20), ui::px(202), ui::dim(),
            ui::l("NTFS 可写并可从其启动；ext4 待后续驱动里程碑。",
                  "NTFS is writable and bootable; ext4 waits for a later milestone."));
 
-    ui::card(w, ui::content_x(), 262, ui::content_w(), 156);
-    w.text(ui::content_x() + 20, ui::px(282), ui::text(), ui::l("分区布局", "Partition layout"));
-    ui::divider(w, ui::content_x() + 20, 308, ui::content_w() - 40);
+    ui::card(w, ui::content_x(), ui::px(262), ui::content_w(), ui::px(156));
+    w.text(ui::content_x() + ui::px(20), ui::px(282), ui::text(), ui::l("分区布局", "Partition layout"));
+    ui::divider(w, ui::content_x() + ui::px(20), ui::px(308), ui::content_w() - ui::px(40));
     let mut i = 0usize;
     while i < n {
-        let y = 316 + i as i16 * ui::px(24);
+        let y = ui::px(316) + i as i16 * ui::px(24);
         let role = match plan[i].role {
             install::PART_ESP => ui::l("EFI 系统分区", "EFI system partition"),
             install::PART_SYSTEM => ui::l("系统分区", "System partition"),
@@ -532,27 +540,30 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
             "NovusFS"
         };
         if i == sel {
-            w.round_frame(ui::content_x() + 16, y - 4, ui::content_w() - 32, 22, 6, ui::accent());
+            w.round_frame(ui::content_x() + ui::px(16), y - ui::px(4),
+                          ui::content_w() - ui::px(32), ui::px(22), 6, ui::accent());
         }
-        w.text(ui::content_x() + 24, y, ui::text(), role);
-        w.text(ui::content_x() + 240, y, ui::dim(), fsn);
+        w.text(ui::content_x() + ui::px(24), y, ui::text(), role);
+        w.text(ui::content_x() + ui::px(240), y, ui::dim(), fsn);
         let mut sz = [0u8; 24];
-        w.text(ui::content_x() + ui::content_w() - 110, y, ui::dim(),
+        w.text(ui::content_x() + ui::content_w() - ui::px(110), y, ui::dim(),
                fmt_mib(plan[i].sectors, &mut sz));
         i += 1;
     }
-    w.text(ui::content_x() + 20, ui::px(396), ui::dim(),
+    /* The key legend follows the card instead of sitting at design y=396,
+     * which is inside the scaled card and landed on a fourth partition row. */
+    w.text(ui::content_x() + ui::px(20), ui::px(430), ui::dim(),
            ui::l("↑↓ 选择  ←→ 调整  N 文件系统  A 添加数据区  X 删除",
                  "Up/Down select  Left/Right resize  N file system  A add  X remove"));
 
     if let Some(d) = disk {
         let mut sz = [0u8; 24];
 
-        w.text(ui::content_x(), ui::px(436), ui::dim(), ui::l("目标磁盘", "Target disk"));
-        w.text(ui::content_x() + 100, ui::px(436), ui::text(), d.label());
+        w.text(ui::content_x(), ui::px(460), ui::dim(), ui::l("目标磁盘", "Target disk"));
+        w.text(ui::content_x() + ui::px(100), ui::px(460), ui::text(), d.label());
         let s = fmt_mib(d.sectors, &mut sz);
         let sw = ui::width(s);
-        w.text(ui::content_x() + ui::content_w() - sw, ui::px(436), ui::dim(), s);
+        w.text(ui::content_x() + ui::content_w() - sw, ui::px(460), ui::dim(), s);
     }
 
     primary(w, ui::content_x() + ui::content_w() - 176, ui::l("继续", "Continue"), true);
@@ -567,9 +578,12 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     if let Some(d) = disk {
         let mut sz = [0u8; 24];
 
-        ui::card(w, ui::content_x(), 96, ui::content_w(), 150);
+        /* Same rule as the plan page: the card has to grow with the lines it
+         * contains, otherwise the last line ("分区表、引导分区与系统分区都将
+         * 被重建") is cut by the card's own bottom border. */
+        ui::card(w, ui::content_x(), ui::px(96), ui::content_w(), ui::px(150));
         w.text(ui::content_x() + 20, ui::px(116), ui::text(), ui::l("即将安装到", "Installing to"));
-        w.text_big(ui::content_x() + 20, 144, ui::text(), d.label());
+        w.text_big(ui::content_x() + 20, ui::px(144), ui::text(), d.label());
         let s = fmt_mib(d.sectors, &mut sz);
         w.text(ui::content_x() + 20, ui::px(184), ui::dim(), s);
         w.text(ui::content_x() + 20, ui::px(206), ui::dim(),
@@ -577,9 +591,14 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
                      "The partition table, boot partition and system partition will be rebuilt"));
     }
 
-    w.round_fill(ui::content_x(), ui::px(266), ui::content_w(), 96, 10,
+    /* One rect, two passes: the fill and the danger frame must stay on the
+     * same row. The frame used to sit at the raw design y while the fill was
+     * scaled, so on any client whose scale is not 1000 the red border floated
+     * a few dozen pixels above its own panel and cut through the lines. */
+    let warn_y = ui::px(266);
+    w.round_fill(ui::content_x(), warn_y, ui::content_w(), 96, 10,
                  if ui::is_dark() { 0x003A1E1E } else { 0x00FDF0EF });
-    w.round_frame(ui::content_x(), 266, ui::content_w(), 96, 10, ui::danger());
+    w.round_frame(ui::content_x(), warn_y, ui::content_w(), 96, 10, ui::danger());
     w.text(ui::content_x() + 20, ui::px(286), ui::danger(),
            ui::l("整盘数据将被永久清除", "All data on the disk will be erased permanently"));
     w.text(ui::content_x() + 20, ui::px(312), ui::dim(),
@@ -588,8 +607,11 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     w.text(ui::content_x() + 20, ui::px(334), ui::dim(),
            ui::l("请确保已备份需要的文件。", "Make sure you have backed up anything you need."));
 
+    /* The tick box has to move with the panel above it: at 388 design it sat
+     * clear of the panel, but the panel is scaled, so the raw row put the box
+     * on top of the panel's bottom border and the border ran through it. */
     let box_x = ui::content_x() + 20;
-    let box_y = 388;
+    let box_y = ui::px(388);
     w.round_fill(box_x, box_y, 22, 22, 5, if confirmed { ui::accent() } else { ui::card_bg() });
     w.round_frame(box_x, box_y, 22, 22, 5, if confirmed { ui::accent() } else { ui::line() });
     if confirmed {
@@ -1020,11 +1042,11 @@ pub extern "C" fn _start() -> ! {
                         Page::Plan => {
                             let mut r = 0usize;
                             while r < app.n_plan {
-                                let ry = 316 + r as i16 * ui::px(24);
+                                let ry = ui::px(316) + r as i16 * ui::px(24);
                                 if x >= ui::content_x()
                                     && x < ui::content_x() + ui::content_w()
-                                    && y >= ry - 4
-                                    && y < ry + 18
+                                    && y >= ry - ui::px(4)
+                                    && y < ry + ui::px(18)
                                 {
                                     app.plan_sel = r;
                                 }
@@ -1032,8 +1054,9 @@ pub extern "C" fn _start() -> ! {
                             }
                             let mut i = 0usize;
                             while i < 3 {
-                                let bx = ui::content_x() + 20 + i as i16 * 190;
-                                if x >= bx && x < bx + 178 && y >= 144 && y < 186 {
+                                let bx = ui::content_x() + ui::px(20) + i as i16 * ui::px(190);
+                                if x >= bx && x < bx + ui::px(178) &&
+                                   y >= ui::px(144) && y < ui::px(186) {
                                     if i <= 1 {
                                         app.fs = i as u8;
                                         if app.n_plan > 1 {
@@ -1056,7 +1079,7 @@ pub extern "C" fn _start() -> ! {
                                     go_back(&mut app);
                                 }
                             } else if x >= ui::content_x() + 20 && x < ui::content_x() + 42 &&
-                                      y >= 388 && y < 414 {
+                                      y >= ui::px(388) && y < ui::px(388) + 26 {
                                 app.confirmed = !app.confirmed;
                             }
                         }
