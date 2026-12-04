@@ -97,20 +97,21 @@ static UINT32 fmt_put_nonres(UINT8 *rec, UINT32 off, UINT32 type, UINT16 id,
 
 static UINT32 fmt_filename(UINT8 *v, UINT32 parent, const char *name,
                            UINT8 is_dir, UINT64 size) {
-  UINT32 i = 0u;
+  UINT32 n = 0u;
 
   memset(v, 0, 0x42u + NTFS_NAME_MAX * 2u);
   ntf_st64(v, (UINT64)parent);
   ntf_st64(v + 0x28, size);
   ntf_st64(v + 0x30, size);
   ntf_st32(v + 0x38, is_dir ? 0x10u : 0x20u);
-  while (name[i] != '\0' && i < NTFS_NAME_MAX) {
-    v[0x42u + i * 2u] = (UINT8)name[i];
-    i++;
+  /* UTF-16LE, so a CJK name survives the round trip through the reader. */
+  ntf_name_to_u16(name, v + 0x42u, &n, NTFS_NAME_MAX * 2u);
+  if (n > NTFS_NAME_MAX) {
+    n = NTFS_NAME_MAX;
   }
-  v[0x40] = (UINT8)i;
+  v[0x40] = (UINT8)n;
   v[0x41] = 1u;
-  return 0x42u + i * 2u;
+  return 0x42u + n * 2u;
 }
 
 /* Root INDEX_ROOT for a directory whose entries live in INDX block 0. */

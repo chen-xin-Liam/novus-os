@@ -500,6 +500,34 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     return -1;
   }
   kfree(at.value);
+  /* The bytes are on disk; the sizes in the attribute header are not. A
+   * reader (this driver, or Windows after a dual-boot) trusts $DATA's
+   * data_size, so without this a non-resident write is invisible past the
+   * old length and the file appears truncated. Grow data_size and the
+   * initialised size together - nothing here writes sparse tails. */
+  if (off + len > 0u) {
+    UINT8  rbuf[NTFS_RECORD_SIZE];
+    UINT8 *a;
+
+    if (ntfs_record_read(fs, rec, rbuf) == 0) {
+      a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
+      if (a != NULL && a[0x08] != 0u) {
+        UINT64 end = off + len;
+        UINT64 cur = ntf_le64(a + 0x30);
+        UINT64 ini = ntf_le64(a + 0x38);
+
+        if (end > cur) {
+          ntf_st64(a + 0x30, end);
+        }
+        if (end > ini) {
+          ntf_st64(a + 0x38, end);
+        }
+        if (ntfs_record_write(fs, rec, rbuf) != 0) {
+          return -1;
+        }
+      }
+    }
+  }
   return (int)len;
 }
 
