@@ -419,10 +419,12 @@ fn page_apps(w: &mut wm::Win, s: &State) {
         button(w, ui::content_x() + ui::content_w() - ui::px(84), y, ui::px(70), ui::px(24),
                if confirming { "确认结束" } else { "结束" }, s.accent, false,
                confirming);
+        /* No row cap: the card is 190 tall and rows start at 112 on a 36
+         * pitch, so the fourth row ends at 244 - inside the card. The old
+         * "three rows" cap predates that height and silently hid the
+         * fourth built-in app (devmgmt) once it was running, which also
+         * left it with no "结束" button anywhere. */
         shown += 1;
-        if shown == 3 {
-            break;
-        }
     }
     if shown == 0 {
         w.text(ui::content_x() + 14, ui::px(116), ui::dim(), "没有正在运行的内置应用");
@@ -1018,11 +1020,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                     }
                     return;
                 }
-                if shown == 3 {
-                    break;
-                }
             }
-            /* "启动" buttons (layout must match page_apps: 118 px wide, 8 px gap). */
+            /* Launch buttons (layout must match page_apps: 118 px wide, 8 px gap). */
             for i in 0..APPS.len() {
                 let bx = ui::content_x() + 14 + i as i16 * ui::px(126);
                 let running = running_for(s, i).is_some();
