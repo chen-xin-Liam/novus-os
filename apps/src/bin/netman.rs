@@ -11,7 +11,6 @@
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const TEST_BUTTON_Y: i16 = 470;
-const CARD: u32 = 0x00FAFAFC;
 
 /// The test row is drawn and clicked in the same space; keep the two in step.
 fn btn_y() -> i16 { ui::px(TEST_BUTTON_Y) }
@@ -87,7 +86,11 @@ fn ncsi_name(state: u8) -> &'static str {
 /// inside it have to travel through the same scale, or the rows drift out of
 /// the cards and the last card loses its content.
 fn card(w: &mut wm::Win, y: i16, h: i16, title: &str) {
-    w.fill(ui::px(10), ui::px(y), ui::cw() - ui::px(20), ui::px(h), CARD);
+    /* The fill is the theme card, not a frozen near-white. Against the dark
+     * palette every label on this card is drawn in ui::text(), so a hard
+     * coded 0xFAFAFC put white text on a white card and the whole panel
+     * went blank whenever the user picked the dark theme. */
+    w.fill(ui::px(10), ui::px(y), ui::cw() - ui::px(20), ui::px(h), ui::card_bg());
     w.frame(ui::px(10), ui::px(y), ui::cw() - ui::px(20), ui::px(h), ui::line());
     w.text(ui::px(24), ui::px(y) + ui::px(10), ui::text(), title);
 }
