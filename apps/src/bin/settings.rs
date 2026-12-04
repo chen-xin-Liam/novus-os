@@ -643,12 +643,28 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
             s.n_tasks = load_tasks(sys_port, &mut s.tasks);
             s.note = "状态已刷新";
         }
-        2 => handle_click(w, s, (ui::content_x() + ui::content_w() - 138) as i32, 206, sys_port),
-        11 => handle_click(w, s, 12, 72, sys_port),
-        12 => handle_click(w, s, 12, 114, sys_port),
-        13 => handle_click(w, s, 12, 156, sys_port),
-        14 => handle_click(w, s, 12, 198, sys_port),
-        15 => handle_click(w, s, 12, 240, sys_port),
+        /* Menu items have no geometry of their own - they replay a click at
+         * the point the target is drawn, and handle_click then compares that
+         * point with the scaled rectangle. The points below used to be the
+         * design-space centres (196+13 for the button, 62+i*42+20 for the
+         * rail), which only fall inside the target while the UI scale is 1.
+         * At 1.12 the installer item asked for y=206 over a button drawn at
+         * 219..248, and every rail row but the first missed its band by up
+         * to 17 px, so the context menu did nothing except "system".
+         * Derive each point from the same px() expression the hit test and
+         * the painter use. */
+        2 => {
+            let x = ui::content_x() + ui::content_w() - ui::px(148) + ui::px(66);
+            let y = ui::px(196) + ui::px(13);
+
+            handle_click(w, s, x as i32, y as i32, sys_port)
+        }
+        11..=15 => {
+            let i = (action - 11) as i16;
+            let y = ui::px(62) + i * ui::px(42) + ui::px(20);
+
+            handle_click(w, s, 12, y as i32, sys_port)
+        }
         _ => {}
     }
 }
