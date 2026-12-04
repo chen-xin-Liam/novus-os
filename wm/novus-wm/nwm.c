@@ -1855,6 +1855,30 @@ static void route(const nd_event_t *ev) {
       if (w->rect.y < 0) {
         w->rect.y = 0;
       }
+      /* Keep a strip of the caption reachable. Only the top edge used to be
+       * clamped, so a window dragged past the other three kept going until
+       * its whole rectangle was off the screen, and once it was there was
+       * nothing left to grab: no caption, no dock entry that restores it,
+       * no way back at all. */
+      {
+        nd_surface_t *s = screen();
+        INT32         sw = (s != 0) ? s->w : 1024;
+        INT32         sh = (s != 0) ? s->h : 768;
+        INT32         keep = NWM_TITLE_H * 3;
+
+        if (keep > w->rect.w / 2) {
+          keep = w->rect.w / 2;
+        }
+        if (w->rect.x + w->rect.w < keep) {
+          w->rect.x = keep - w->rect.w;
+        }
+        if (w->rect.x > sw - keep) {
+          w->rect.x = sw - keep;
+        }
+        if (w->rect.y > sh - NWM_TITLE_H) {
+          w->rect.y = sh - NWM_TITLE_H;
+        }
+      }
       damage_frame(w->rect);
       break;
     }
