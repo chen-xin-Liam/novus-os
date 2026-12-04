@@ -225,7 +225,10 @@ fn page_system(w: &mut wm::Win, s: &State) {
      * put its name in the display reply. */
     let gpu = s.displays.gpu_name();
     if !gpu.is_empty() {
-        w.text(ui::content_x() + 84, ui::px(254), ui::dim(), gpu);
+        /* Same baseline as the card title: card() draws it at y + 12 in
+         * unscaled units, so a scaled y here lands a couple of pixels high
+         * and the two strings overlap wherever the UI scale is not 1. */
+        w.text(ui::content_x() + ui::px(84), ui::px(242) + 12, ui::dim(), gpu);
     }
     if s.displays.count == 0 {
         w.text(ui::content_x() + 14, ui::px(286), ui::dim(), "没有可用的图形输出");
@@ -234,7 +237,10 @@ fn page_system(w: &mut wm::Win, s: &State) {
 
         while i < s.displays.count && i < 4 {
             let o = s.displays.out[i as usize];
-            let y = 286 + i as i16 * ui::px(24);
+            /* Scaled like the card itself: a bare 286 here is a design-space
+             * constant, so at any UI scale above 1 it lands on the title line
+             * and the row overwrites the heading. */
+            let y = ui::px(286) + i as i16 * ui::px(24);
             let mut b = ui::Buf::new();
 
             b.num(i + 1).s(" · ").num(o.width).s(" × ").num(o.height);
