@@ -19,8 +19,16 @@ const LANGUAGE_Y: i16 = 108;
 const THEME_Y: i16 = 182;
 const ACCENT_Y: i16 = 264;
 const WALLPAPER_Y: i16 = 396;
-/* Twelve previews, four per row: three rows at 52 px pitch fit the card. */
-const WALLPAPER_ROW: i16 = 62;
+/* Twelve previews, four per row. The pitch has to stay at 52: a row is a
+ * 34 px preview plus its 4 px gap plus the 12 px caption, so 62 pushed the
+ * third caption to y=570 - four px past the card's bottom edge and sixteen
+ * past the footer rule, which the card is already sitting on. */
+const WALLPAPER_ROW: i16 = 52;
+/* The wallpaper card ends at 562 once the third row fits; the footer rule
+ * sits at design height - 34, so the canvas has to be 604 instead of 584
+ * for the card to clear it. */
+const DESIGN_W: i16 = 720;
+const DESIGN_H: i16 = 604;
 
 
 const DANGER: u32 = 0x00C42B1C;
@@ -369,7 +377,7 @@ fn page_look(w: &mut wm::Win, s: &State) {
     w.text(ui::content_x() + 14 + 4 * ui::px(62) + 6, ui::px(264), ui::text(), PRESET_NAMES[idx]);
     w.text(ui::content_x() + 14, ui::px(338), ui::dim(), "强调色用于按钮、选中条与焦点环");
 
-    card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(198), "桌面背景");
+    card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(194), "桌面背景");
     for (i, p) in PAPERS.iter().enumerate() {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
         let y = ui::px(WALLPAPER_Y) + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
@@ -657,7 +665,7 @@ pub extern "C" fn _start() -> ! {
     /* The window follows the screen: it takes a share of the display and
      * the layout is computed from the client area it ends up with, so the
      * same code reads well on a 1024x768 panel and on a 4K one. */
-    let (wx, wy, cw, ch) = ui::window_size(sys_port, 720, 584);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, DESIGN_W, DESIGN_H);
     let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
                                         cw as i32 + 2,
                                         ch as i32 + wm::FRAME_H, "设置")
@@ -711,7 +719,7 @@ pub extern "C" fn _start() -> ! {
         n_updates: 0,
     };
 
-    ui::set_layout(cw, ch, 720, 584);
+    ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
 
     let mut menu = ui::Menu::new();
     if let Some(t) = sinfo::theme(sys_port) {
