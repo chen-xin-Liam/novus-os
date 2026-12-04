@@ -40,6 +40,15 @@ void novu_service_advance(UINT32 progress);
 void novu_service_fail(void);
 const novu_service_t *novu_service_get(void);
 
+/* The CHECK scan reads package files and drives TCP, so it cannot run in the
+ * tick that raises it. These two run from a syscall entry, i.e. from a task
+ * with interrupts on: `work` performs a pending check, `persist` flushes the
+ * journal once a state change has been made. */
+void novu_service_work(void);
+void novu_service_persist(void);
+/* Read the journal back after mount (needs the root file system mounted). */
+void novu_service_restore(void);
+
 /* Journal codec (wire format: "<state> <retry> <uuidhex> <level> <step>
  * <progress> <last_tick>\n"). */
 INT32 novu_service_journal_serialize(char *buf, UINT32 cap);

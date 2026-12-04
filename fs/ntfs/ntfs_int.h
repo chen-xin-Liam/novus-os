@@ -68,6 +68,12 @@ typedef int (*ntf_index_cb_t)(void *arg, UINT32 rec, const char *name,
                              UINT8 is_dir, UINT64 size);
 int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg);
 
+/* UTF-8 name -> NTFS UTF-16LE. Truncates on a character boundary; `cap` is
+ * the byte capacity of `out`. Shared with the formatter so a name that was
+ * written through one path reads back through the other. */
+void ntf_name_to_u16(const char *name, UINT8 *out, UINT32 *len_out,
+                     UINT32 cap);
+
 /* Build one MFT record from scratch. */
 int ntf_record_build(ntfs_fs_t *fs, UINT32 rec, UINT16 flags,
                      const char *name, UINT32 parent, UINT8 is_dir,

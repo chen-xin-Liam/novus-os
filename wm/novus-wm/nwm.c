@@ -2224,7 +2224,10 @@ void nwm_tick(void) {
         return;
       }
       g_sh_phase = 0;
-      power_off_now();
+      /* The veil is on the glass, but a write cache still has to be flushed
+       * and that needs a task context. Arm the deferred path; S5 follows from
+       * the next syscall (or the tick's watchdog if no task shows up). */
+      power_off_deferred();
       return;
     }
     shutdown_advance();
@@ -2290,7 +2293,23 @@ void nwm_tick(void) {
       g_damage.n = k;
     }
     if (!nd_damage_empty(&g_damage)) {
+      /* The pointer sampled positions this frame that no window damage
+       * covers; fold them into the same present instead of letting the
+       * compositor open a second one. */
+      nd_rect_t cur;
+      if (nd_cursor_take_damage(&cur) && g_damage.n < ND_DAMAGE_MAX) {
+        g_damage.r[g_damage.n] = cur;
+        g_damage.n++;
+      }
       paint_region(&g_damage);
+    } else {
+      nd_rect_t cur;
+      if (nd_cursor_take_damage(&cur)) {
+        nd_damage_t only;
+        only.n = 1u;
+        only.r[0] = cur;
+        paint_region(&only);
+      }
     }
     nd_damage_reset(&g_damage);
   }

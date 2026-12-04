@@ -361,6 +361,9 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (fs == NULL || name == NULL) {
     return 0;
   }
+  if (fs->read_only != 0u) {
+    return 0; /* journal needs replay: see ext4_mount() */
+  }
   if (ext4_alloc_inode(fs, &ino) != 0) {
     return 0;
   }
@@ -395,6 +398,9 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
 
   if (fs == NULL || name == NULL) {
     return 0;
+  }
+  if (fs->read_only != 0u) {
+    return 0; /* journal needs replay: see ext4_mount() */
   }
   if (ext4_alloc_inode(fs, &ino) != 0) {
     return 0;
@@ -457,6 +463,9 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
 
   if (fs == NULL || name == NULL) {
     return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
   }
   if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
     return -1;

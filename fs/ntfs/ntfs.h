@@ -20,6 +20,9 @@
 #define NTFS_CLUSTER_SIZE  4096u
 #define NTFS_RECORD_SIZE   1024u
 #define NTFS_NAME_MAX      255u
+/* A name of NTFS_NAME_MAX UTF-16 units is at most this many UTF-8 bytes:
+ * one unit is 3 bytes, and a surrogate pair (2 units) encodes to 4. */
+#define NTFS_NAME_UTF8_MAX (NTFS_NAME_MAX * 3u + 1u)
 #define NTFS_MAX_RUNS      64u
 #define NTFS_ROOT_RECORD   5u
 #define NTFS_FIRST_USER_RECORD 24u

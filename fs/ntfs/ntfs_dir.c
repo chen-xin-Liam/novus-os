@@ -37,30 +37,161 @@ static int ntf_strcmp(const char *a, const char *b) {
   return (int)(UINT8)a[i] - (int)(UINT8)b[i];
 }
 
-static void ntf_name_to_u16(const char *name, UINT8 *out, UINT32 *len_out,
-                            UINT32 cap) {
-  UINT32 i = 0u;
+/* Decode one UTF-8 sequence. Returns the number of bytes consumed (0 on a
+ * malformed sequence, in which case one byte is skipped by the caller). */
+static UINT32 ntf_utf8_next(const char *s, UINT32 *cp) {
+  const UINT8 *p = (const UINT8 *)s;
+  UINT32 need;
+  UINT32 c;
+  UINT32 i;
 
-  while (name[i] != '\0' && i + 1u < cap / 2u) {
-    out[i * 2u] = (UINT8)name[i];
-    out[i * 2u + 1u] = 0u;
-    i++;
+  if (p[0] < 0x80u) {
+    *cp = p[0];
+    return 1u;
   }
-  *len_out = i;
+  if ((p[0] & 0xE0u) == 0xC0u) {
+    c = p[0] & 0x1Fu;
+    need = 1u;
+  } else if ((p[0] & 0xF0u) == 0xE0u) {
+    c = p[0] & 0x0Fu;
+    need = 2u;
+  } else if ((p[0] & 0xF8u) == 0xF0u) {
+    c = p[0] & 0x07u;
+    need = 3u;
+  } else {
+    return 0u;
+  }
+  for (i = 1u; i <= need; i++) {
+    if ((p[i] & 0xC0u) != 0x80u) {
+      return 0u;
+    }
+    c = (c << 6) | (p[i] & 0x3Fu);
+  }
+  *cp = c;
+  return need + 1u;
+}
+
+/* NTFS stores names as UTF-16LE. Names that do not fit Latin-1 used to be
+ * flattened to '?' here, which made every CJK name on a foreign volume
+ * unopenable: the lookup then compared against "???" and never matched.
+ * Encode to UTF-8 instead, truncating on a character boundary. */
+static UINT32 ntf_u16_to_utf8(UINT16 c, char *out) {
+  if (c < 0x80u) {
+    out[0] = (char)c;
+    return 1u;
+  }
+  if (c < 0x800u) {
+    out[0] = (char)(0xC0u | (c >> 6));
+    out[1] = (char)(0x80u | (c & 0x3Fu));
+    return 2u;
+  }
+  out[0] = (char)(0xE0u | (c >> 12));
+  out[1] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+  out[2] = (char)(0x80u | (c & 0x3Fu));
+  return 3u;
+}
+
+static UINT32 ntf_cp_to_utf8(UINT32 c, char *out) {
+  if (c < 0x80u) {
+    out[0] = (char)c;
+    return 1u;
+  }
+  if (c < 0x800u) {
+    out[0] = (char)(0xC0u | (c >> 6));
+    out[1] = (char)(0x80u | (c & 0x3Fu));
+    return 2u;
+  }
+  if (c < 0x10000u) {
+    return ntf_u16_to_utf8((UINT16)c, out);
+  }
+  if (c > 0x10FFFFu) {
+    c = 0xFFFDu;
+  }
+  out[0] = (char)(0xF0u | (c >> 18));
+  out[1] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+  out[2] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+  out[3] = (char)(0x80u | (c & 0x3Fu));
+  return 4u;
+}
+
+void ntf_name_to_u16(const char *name, UINT8 *out, UINT32 *len_out,
+                     UINT32 cap) {
+  UINT32 at = 0u;
+  UINT32 n = 0u;
+
+  while (name[at] != '\0') {
+    UINT32 cp = 0u;
+    UINT32 used = ntf_utf8_next(name + at, &cp);
+    UINT32 units;
+    UINT16 u[2];
+
+    if (used == 0u) {
+      at++;
+      continue;
+    }
+    if (cp > 0x10FFFFu) {
+      cp = 0xFFFDu;
+    }
+    if (cp >= 0x10000u) {
+      UINT32 v = cp - 0x10000u;
+
+      u[0] = (UINT16)(0xD800u | (v >> 10));
+      u[1] = (UINT16)(0xDC00u | (v & 0x3FFu));
+      units = 2u;
+    } else {
+      u[0] = (UINT16)cp;
+      units = 1u;
+    }
+    if ((n + units) * 2u > cap) {
+      break;
+    }
+    out[n * 2u] = (UINT8)(u[0] & 0xFFu);
+    out[n * 2u + 1u] = (UINT8)(u[0] >> 8);
+    if (units == 2u) {
+      out[(n + 1u) * 2u] = (UINT8)(u[1] & 0xFFu);
+      out[(n + 1u) * 2u + 1u] = (UINT8)(u[1] >> 8);
+    }
+    n += units;
+    at += used;
+  }
+  *len_out = n;
 }
 
 static void ntf_name_from_u16(const UINT8 *src, UINT32 len, char *out,
                               UINT32 cap) {
   UINT32 i;
+  UINT32 pos = 0u;
 
   if (cap == 0u) {
     return;
   }
-  for (i = 0u; i < len && i + 1u < cap; i++) {
+  out[0] = '\0';
+  for (i = 0u; i < len; i++) {
     UINT16 c = ntf_le16(src + i * 2u);
-    out[i] = (c < 0x80u) ? (char)c : '?';
+    UINT32 cp = c;
+    char   tmp[4];
+    UINT32 n;
+
+    if (c >= 0xD800u && c <= 0xDBFFu && i + 1u < len) {
+      UINT16 lo = ntf_le16(src + (i + 1u) * 2u);
+
+      if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+        cp = 0x10000u + (((UINT32)(c - 0xD800u)) << 10) +
+             (UINT32)(lo - 0xDC00u);
+        i++;
+      }
+    }
+    if (cp >= 0xD800u && cp <= 0xDFFFu) {
+      cp = 0xFFFDu; /* lone surrogate: not representable */
+    }
+    n = ntf_cp_to_utf8(cp, tmp);
+    if (pos + n + 1u > cap) {
+      break; /* keep the name valid UTF-8 rather than split a character */
+    }
+    memcpy(out + pos, tmp, n);
+    pos += n;
   }
-  out[i] = '\0';
+  out[pos] = '\0';
 }
 
 static UINT32 ntf_align8(UINT32 v) { return (v + 7u) & ~7u; }
@@ -129,6 +260,29 @@ static UINT8 *ntf_indx_read(ntfs_fs_t *fs, UINT32 dir) {
   }
   ntf_indx_fixup(buf, fs->cluster_size, 0);
   return buf;
+}
+
+/* Number of INDX blocks in $INDEX_ALLOCATION. The write path only knows how
+ * to rebuild the first block, so it must refuse a multi-block directory
+ * rather than re-sort one block of a tree whose other blocks still hold the
+ * entries that block's separators point at. */
+static UINT32 ntf_indx_blocks(ntfs_fs_t *fs, UINT32 dir) {
+  ntfs_attr_t at;
+  UINT32      n = 0u;
+  UINT32      r;
+
+  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
+      !at.non_resident) {
+    kfree(at.value);
+    return 0u;
+  }
+  for (r = 0u; r < at.n_runs; r++) {
+    if (!at.runs[r].sparse) {
+      n += at.runs[r].count;
+    }
+  }
+  kfree(at.value);
+  return n;
 }
 
 static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf) {
@@ -222,7 +376,7 @@ static int ntf_index_scan(const UINT8 *v, UINT32 base, UINT32 total,
     UINT32 recno = ntf_record_from_ref(ref);
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
-    char    name[NTFS_NAME_MAX + 1];
+    char    name[NTFS_NAME_UTF8_MAX];
     UINT32  nl;
     UINT8   is_dir;
     UINT64  size;
@@ -251,9 +405,13 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
   UINT8        rec[NTFS_RECORD_SIZE];
   UINT32       vlen = 0u;
   const UINT8 *v;
+  ntfs_attr_t  at;
   UINT8       *blk;
   UINT32       entries_off;
   UINT32       total;
+  UINT32       r;
+  UINT32       k;
+  int          alloc = 0;
 
   if (cb == NULL || ntfs_record_read(fs, dir, rec) != 0) {
     return -1;
@@ -262,14 +420,47 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
   if (v == NULL || vlen < 0x30u) {
     return -1;
   }
-  blk = ntf_indx_read(fs, dir);
-  if (blk != NULL) {
-    const UINT8 *h = blk + 0x18;
-    entries_off = ntf_le32(h);
-    total = ntf_le32(h + 4);
-    (void)ntf_index_scan(h, entries_off, total, fs->cluster_size, cb, arg);
-    kfree(blk);
-    return 0;
+  /* A directory larger than INDEX_ROOT can hold is an index *tree*: the
+   * entries live in one or more INDX blocks reached through
+   * $INDEX_ALLOCATION, and the root only keeps the separators. Reading just
+   * the first block - which is all this used to do - silently hid every
+   * name that sorted after the first 4 KiB of the directory. */
+  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) == 0 &&
+      at.non_resident && at.n_runs != 0u) {
+    blk = (UINT8 *)kmalloc(fs->cluster_size);
+    if (blk != NULL) {
+      for (r = 0u; r < at.n_runs; r++) {
+        if (at.runs[r].sparse || at.runs[r].count == 0u) {
+          continue;
+        }
+        for (k = 0u; k < at.runs[r].count; k++) {
+          const UINT8 *h;
+
+          if (ntf_read_clusters(fs, at.runs[r].lcn + k, 1u, blk) != 0) {
+            break;
+          }
+          if (memcmp(blk, "INDX", 4) != 0) {
+            continue;
+          }
+          ntf_indx_fixup(blk, fs->cluster_size, 0);
+          h = blk + 0x18;
+          entries_off = ntf_le32(h);
+          total = ntf_le32(h + 4);
+          alloc = 1;
+          if (ntf_index_scan(h, entries_off, total, fs->cluster_size, cb,
+                             arg) != 0) {
+            k = at.runs[r].count; /* the callback asked to stop */
+            r = at.n_runs;
+            break;
+          }
+        }
+      }
+      kfree(blk);
+    }
+    kfree(at.value);
+    if (alloc) {
+      return 0;
+    }
   }
   entries_off = ntf_le32(v + 0x10);
   total = ntf_le32(v + 0x14);
@@ -575,7 +766,7 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
     UINT16 flags = ntf_le16(e + 12);
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
-    char    name[NTFS_NAME_MAX + 1];
+    char    name[NTFS_NAME_UTF8_MAX];
     int     drop = 0;
 
     if (elen < 0x10u || (flags & NTFS_IDX_LAST) != 0u) {
@@ -650,8 +841,16 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
 
   blk = ntf_indx_read(fs, dir);
   if (blk != NULL) {
-    int rc = ntf_index_block_update(fs, dir, blk, add_name, add_rec,
-                                    add_dir, add_size, remove_name);
+    int rc;
+
+    if (ntf_indx_blocks(fs, dir) > 1u) {
+      kfree(blk);
+      kputs("[NTFS] directory index spans several INDX blocks; "
+            "write refused\n");
+      return -1; /* the tree editor is not implemented */
+    }
+    rc = ntf_index_block_update(fs, dir, blk, add_name, add_rec,
+                                add_dir, add_size, remove_name);
     kfree(blk);
     return rc;
   }
@@ -674,7 +873,7 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     UINT16 flags = ntf_le16(e + 12);
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
-    char    name[NTFS_NAME_MAX + 1];
+    char    name[NTFS_NAME_UTF8_MAX];
     int     drop = 0;
 
     if (elen < 0x10u) {

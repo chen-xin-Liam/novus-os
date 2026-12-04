@@ -1003,6 +1003,10 @@ static void sys_update_call(trap_frame_t *f) {
     f->rax = (UINT64)-1;
     return;
   }
+  /* A CHECK only arms the state machine (the tick cannot read files or drive
+   * TCP); the scan runs here, on the first update syscall after the press,
+   * and any pending journal write goes out with it. */
+  novu_service_work();
   switch (req.op) {
     case NOVU_OP_STATUS: {
       const novu_service_t *s = novu_service_get();
@@ -1067,11 +1071,35 @@ static void sys_https_call(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
   UINT32 ip = 0, part = 0, dots = 0, i;
+  UINT32 cap;
   int ok = 1, rc;
 
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
     f->rax = (UINT64)-1;
     return;
+  }
+  /* Both strings are fixed-size fields, and the parser below walks `host`
+   * until it meets a NUL. A copy that used up the whole field has no
+   * terminator inside it, so accepting it means reading past the struct -
+   * and `https_get` would then send those bytes as the SNI name. */
+  if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
+      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  /* rdx is the caller's buffer size; the struct carries its own cap and the
+   * smaller of the two wins. A zero cap has nowhere to put a body, which is
+   * a caller bug, not "use the kernel's buffer instead". */
+  cap = (UINT32)f->rdx;
+  if (req.response_cap != 0u && req.response_cap < cap) {
+    cap = req.response_cap;
+  }
+  if (cap == 0u) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if (cap > (UINT32)sizeof(g_https_buf)) {
+    cap = (UINT32)sizeof(g_https_buf);
   }
   for (i = 0; req.host[i] != 0 && i < 16u; i++) {
     char c = req.host[i];
@@ -1116,7 +1144,7 @@ static void sys_https_call(trap_frame_t *f) {
     return;
   }
   rc = https_get(ip, (UINT16)(req.port != 0u ? req.port : 443u), req.host,
-                 req.path, 0u, g_https_buf, sizeof(g_https_buf));
+                 req.path, 0u, g_https_buf, cap);
   if (rc <= 0) {
     f->rax = (UINT64)-1;
     return;
@@ -1384,6 +1412,14 @@ static void syscall_dispatch(trap_frame_t *f) {
       kputs("\n");
     }
     f->rax = (UINT64)-1;
+    return;
+  }
+
+  /* This is the only place in the kernel that runs with a task's stack and
+   * interrupts enabled, which is what a deferred S5 needs to flush a write
+   * cache. It never returns once it starts servicing. */
+  if (power_shutdown_pending()) {
+    power_shutdown_service();
     return;
   }
 

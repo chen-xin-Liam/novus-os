@@ -53,6 +53,13 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
     }
   }
   fs->mounted = 1;
+  /* s_state's "needs recovery" is a hint; INCOMPAT_RECOVER is the contract.
+   * Either one means the journal holds transactions this driver never
+   * replayed, and a write would land on top of state the next replay expects
+   * to find. Mount read-only instead of pretending the volume is clean. */
+  if ((fs->feature_incompat & EXT4_INCOMPAT_RECOVER) != 0u) {
+    fs->read_only = 1u;
+  }
   kputs("[EXT4] mounted: ");
   kputs_hex(fs->blocks_count);
   kputs(" blocks, ");
@@ -68,6 +75,9 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   if ((fs->feature_compat & EXT4_COMPAT_HAS_JOURNAL) != 0u) {
     kputs("[EXT4] volume has a journal, not replayed yet\n");
   }
+  if (fs->read_only != 0u) {
+    kputs("[EXT4] journal needs replay: mounted read-only, writes refused\n");
+  }
   return 0;
 }
 
@@ -82,6 +92,12 @@ int ext4_sync(ext4_fs_t *fs) {
 
   if (fs == NULL || !fs->mounted) {
     return -1;
+  }
+  if (fs->read_only != 0u) {
+    /* Nothing was allowed to change, so there is nothing to store. Writing
+     * the cached group descriptors back would be a write to a volume whose
+     * journal still owns the metadata. */
+    return 0;
   }
   for (i = 0; i < fs->group_count; i++) {
     if (ext4_group_update(fs, i) != 0) {

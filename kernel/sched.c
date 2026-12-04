@@ -8,6 +8,7 @@
 
 #include "kernel.h"
 #include "apps.h"
+#include "power.h"
 #include "uid.h"
 #include "sched.h"
 #include "bsod.h"
@@ -743,10 +744,6 @@ void sched_tick(void) {
      * the IPC server queue and the compositor. M5's nd_demo_tick() is what
      * runs instead when the window manager is configured out. */
     nwm_tick();
-    /* A parked app launch is serviced after the frame: loading an image
-     * can block on a disk, and doing it after the compose keeps the
-     * click's feedback visible instead of freezing the picture. */
-    apps_service_deferred();
     /* M8: the sysinfo service shares the tick with the WM. */
     sysinfo_tick();
     /* M10: drain network receive queues and run DHCP/ICMP/TCP timers. Bounded work
@@ -761,6 +758,17 @@ void sched_tick(void) {
      * stays bounded and the scheduler's own work is unaffected. */
     nd_demo_tick();
 #endif
+    /* A parked app launch is serviced after the frame: loading an image can
+     * block on a disk, and doing it after the compose keeps the click's
+     * feedback visible instead of freezing the picture. This belongs to the
+     * tick, not to one desktop - nd_demo queues launches through the same
+     * apps_defer_launch(), and with the WM configured out nothing else would
+     * ever consume them. */
+    apps_service_deferred();
+    /* Deferred S5 watchdog. The compositor arms the shutdown from the timer
+     * interrupt; if no task makes a syscall within a second this finishes S5
+     * without the disk park rather than leaving a black screen forever. */
+    power_shutdown_tick();
   }
 
   /* Storage idle sweep, once a second, outside the per-subsystem hooks: a
