@@ -1301,6 +1301,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   novu_queue_init();
   novu_index_init();
   novu_service_init(0);
+  /* Pick the journal back up now that the root is mounted: a job that was
+   * mid-flight when the machine died must come back as an error, not as
+   * "checking" forever. */
+  novu_service_restore();
   if (novus_cabundle_count > 0u &&
       novus_cabundle_count <= NOVUS_CABUNDLE_MAX) {
     if (net_http_set_ca_set(novus_cabundle_der, novus_cabundle_off,
