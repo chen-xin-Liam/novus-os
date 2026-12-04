@@ -157,7 +157,11 @@ fn nav(w: &mut wm::Win, s: &State) {
             w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_sel());
             w.fill(ui::px(8), y + ui::px(9), ui::px(3), ui::px(22), s.accent);
         } else if hot {
-            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_bg());
+            /* row_bg() is the card token, which is also what this rail is
+             * painted with, so the hover block was drawn in its own
+             * background colour and no row ever showed a hover state.
+             * fileman's rail highlights with subtle(); use the same. */
+            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::subtle());
         }
         w.fill(ui::px(28), y + ui::px(16), ui::px(8), ui::px(8),
                if sel { s.accent } else { ui::dim() });
@@ -770,7 +774,16 @@ pub extern "C" fn _start() -> ! {
                      * highlight; everything else is static between clicks. */
                     let old = s.hover;
                     s.hover = (m.x as i16, m.y as i16);
-                    let nav_area = |p: (i16, i16)| p.0 < ui::nav_w() && p.1 >= 62 && p.1 < 62 + 42 * PAGES.len() as i16;
+                    /* Same axis as nav(): the items start at px(62) and pitch
+                     * px(42). The bare 62/42 band stopped at row 3 on a
+                     * 1.5x window, so moving the pointer over "更新" and
+                     * "关于" never repainted the rail and those two rows had
+                     * no hover highlight at all. */
+                    let nav_area = |p: (i16, i16)| {
+                        p.0 < ui::nav_w()
+                            && p.1 >= ui::px(62)
+                            && p.1 < ui::px(62) + PAGES.len() as i16 * ui::px(42)
+                    };
                     if nav_area(old) || nav_area(s.hover) {
                         draw(&mut win, &s, &menu);
                     }
