@@ -20,7 +20,7 @@ const THEME_Y: i16 = 182;
 const ACCENT_Y: i16 = 264;
 const WALLPAPER_Y: i16 = 396;
 /* Twelve previews, four per row: three rows at 52 px pitch fit the card. */
-const WALLPAPER_ROW: i16 = 52;
+const WALLPAPER_ROW: i16 = 62;
 
 
 const DANGER: u32 = 0x00C42B1C;
@@ -225,7 +225,10 @@ fn page_system(w: &mut wm::Win, s: &State) {
      * put its name in the display reply. */
     let gpu = s.displays.gpu_name();
     if !gpu.is_empty() {
-        w.text(ui::content_x() + 84, ui::px(254), ui::dim(), gpu);
+        /* Same baseline as the card title: card() draws it at y + 12 in
+         * unscaled units, so a scaled y here lands a couple of pixels high
+         * and the two strings overlap wherever the UI scale is not 1. */
+        w.text(ui::content_x() + ui::px(84), ui::px(242) + 12, ui::dim(), gpu);
     }
     if s.displays.count == 0 {
         w.text(ui::content_x() + 14, ui::px(286), ui::dim(), "没有可用的图形输出");
@@ -234,7 +237,10 @@ fn page_system(w: &mut wm::Win, s: &State) {
 
         while i < s.displays.count && i < 4 {
             let o = s.displays.out[i as usize];
-            let y = 286 + i as i16 * ui::px(24);
+            /* Scaled like the card itself: a bare 286 here is a design-space
+             * constant, so at any UI scale above 1 it lands on the title line
+             * and the row overwrites the heading. */
+            let y = ui::px(286) + i as i16 * ui::px(24);
             let mut b = ui::Buf::new();
 
             b.num(i + 1).s(" · ").num(o.width).s(" × ").num(o.height);
@@ -339,7 +345,7 @@ fn page_look(w: &mut wm::Win, s: &State) {
     card(w, ui::content_x(), ui::px(230), ui::content_w(), ui::px(126), "颜色");
     for (i, c) in PRESETS.iter().enumerate() {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
-        let y = ACCENT_Y + (i / 4) as i16 * ui::px(38);
+        let y = ui::px(ACCENT_Y) + (i / 4) as i16 * ui::px(38);
 
         w.round_fill(x, y, ui::px(44), ui::px(26), ui::px(5) as u8, *c);
         if *c == s.accent {
@@ -354,7 +360,7 @@ fn page_look(w: &mut wm::Win, s: &State) {
     card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(198), "桌面背景");
     for (i, p) in PAPERS.iter().enumerate() {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
-        let y = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
+        let y = ui::px(WALLPAPER_Y) + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
         w.fill(x, y, ui::px(112), ui::px(34), p.0);
         w.fill(x, y + ui::px(17), ui::px(112), ui::px(17), p.1);
@@ -412,7 +418,10 @@ fn page_apps(w: &mut wm::Win, s: &State) {
             .any(|t| t.name() == APPS[i] && t.state != 3);
         let x = ui::content_x() + 14 + i as i16 * ui::px(126);
 
-        button(w, x, 318, 118, 28, APP_NAMES[i], s.accent, running, false);
+        /* Scaled like the card the row sits in: a bare 318/118/28 put the
+         * buttons above the heading wherever the UI scale is above 1. */
+        button(w, x, ui::px(318), ui::px(118), ui::px(28), APP_NAMES[i], s.accent,
+               running, false);
     }
 }
 
@@ -448,7 +457,7 @@ fn page_update(w: &mut wm::Win, s: &State) {
         let mut i = 0;
         while i < shown {
             let u = &s.updates[i];
-            let y = 286 + i as i16 * ui::px(40);
+            let y = ui::px(286) + i as i16 * ui::px(40);
             let name = u.name;
             let mut nl = 0usize;
             while nl < 48 && name[nl] != 0 {
@@ -476,7 +485,9 @@ fn page_about(w: &mut wm::Win, s: &State) {
     kv(w, ui::content_x() + 14, ui::px(194), "桌面", "Novus-WM · 双缓冲合成");
     kv(w, ui::content_x() + 14, ui::px(220), "持久化", "不落盘，重启恢复默认");
 
-    card(w, ui::content_x(), ui::px(266), ui::content_w(), ui::px(150), "里程碑");
+    /* Tall enough for the four milestone lines plus the running-task line:
+     * at 150 the last line sat on the card's bottom edge and got clipped. */
+    card(w, ui::content_x(), ui::px(266), ui::content_w(), ui::px(172), "里程碑");
     w.text(ui::content_x() + 14, ui::px(302), ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
     w.text(ui::content_x() + 14, ui::px(326), ui::text(), "M4–M5  进程与地址空间 / 2D 渲染与控件");
     w.text(ui::content_x() + 14, ui::px(350), ui::text(), "M6      IPC 与窗口管理器");
@@ -897,7 +908,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             /* Accent swatches. */
             for (i, c) in PRESETS.iter().enumerate() {
                 let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(62);
-                let py = ACCENT_Y + (i / 4) as i16 * ui::px(38);
+                let py = ui::px(ACCENT_Y) + (i / 4) as i16 * ui::px(38);
 
                 if x >= (px - ui::px(2)) as i32 && x < (px + ui::px(46)) as i32
                     && y >= (py - ui::px(2)) as i32 && y < (py + ui::px(28)) as i32
@@ -913,7 +924,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             /* Wallpaper previews. */
             for i in 0..PAPERS.len() {
                 let px = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
-                let py = WALLPAPER_Y + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
+                let py = ui::px(WALLPAPER_Y) + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
 
                 if x >= px as i32 && x < (px + ui::px(112)) as i32
                     && y >= py as i32 && y < (py + ui::px(34)) as i32
@@ -979,8 +990,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let bx = ui::content_x() + 14 + i as i16 * ui::px(126);
                 let running = running_for(s, i).is_some();
 
-                if x >= bx as i32 && x < (bx + 118) as i32
-                    && y >= 318 && y < 346 && !running
+                if x >= bx as i32 && x < (bx + ui::px(118)) as i32
+                    && y >= ui::px(318) as i32 && y < (ui::px(318) + ui::px(28)) as i32
+                    && !running
                 {
                     s.note = match sinfo::spawn_name(sys_port, APPS[i]) {
                         Some(0) => "已启动应用",
