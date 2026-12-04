@@ -307,6 +307,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
     /* Language first: it changes every label on this page too. */
     card(w, ui::content_x(), ui::px(76), ui::content_w(), ui::px(64), "语言");
     let langs = ["中文", "English"];
+    /* The pitch follows the scale but the box used to keep the design size,
+     * so at 1.16x the pair shrank by a sixth and the gap between them grew
+     * from 14 to 38 px. Colour swatches and wallpaper previews on this same
+     * page are already px-ised; these two rows were the last bare ones. */
+    let lw = ui::px(136);
+    let lh = ui::px(28);
     for i in 0..2usize {
         let x = ui::content_x() + 14 + i as i16 * ui::px(150);
         let y = ui::px(LANGUAGE_Y);
@@ -315,12 +321,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let tw = ui::width(label);
 
         if sel {
-            w.round_fill(x, y, 136, 28, 6, s.accent);
-            w.text(x + (136 - tw) / 2, y + 7, ui::on_accent(), label);
+            w.round_fill(x, y, lw, lh, ui::px(6) as u8, s.accent);
+            w.text(x + (lw - tw) / 2, y + ui::px(7), ui::on_accent(), label);
         } else {
-            w.round_fill(x, y, 136, 28, 6, ui::card_bg());
-            w.round_frame(x, y, 136, 28, 6, ui::line());
-            w.text(x + (136 - tw) / 2, y + 7, ui::text(), label);
+            w.round_fill(x, y, lw, lh, ui::px(6) as u8, ui::card_bg());
+            w.round_frame(x, y, lw, lh, ui::px(6) as u8, ui::line());
+            w.text(x + (lw - tw) / 2, y + ui::px(7), ui::text(), label);
         }
     }
 
@@ -329,6 +335,8 @@ fn page_look(w: &mut wm::Win, s: &State) {
     card(w, ui::content_x(), ui::px(150), ui::content_w(), ui::px(70), "主题");
 
     let modes = ["浅色", "深色", "跟随时间"];
+    let mw = ui::px(140);
+    let mh = ui::px(30);
     for i in 0..3usize {
         let x = ui::content_x() + 14 + i as i16 * ui::px(154);
         let y = ui::px(THEME_Y);
@@ -337,12 +345,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let tw = ui::width(label);
 
         if sel {
-            w.round_fill(x, y, 140, 30, 6, s.accent);
-            w.text(x + (140 - tw) / 2, y + 8, ui::on_accent(), label);
+            w.round_fill(x, y, mw, mh, ui::px(6) as u8, s.accent);
+            w.text(x + (mw - tw) / 2, y + ui::px(8), ui::on_accent(), label);
         } else {
-            w.round_fill(x, y, 140, 30, 6, ui::card_bg());
-            w.round_frame(x, y, 140, 30, 6, ui::line());
-            w.text(x + (140 - tw) / 2, y + 8, ui::text(), label);
+            w.round_fill(x, y, mw, mh, ui::px(6) as u8, ui::card_bg());
+            w.round_frame(x, y, mw, mh, ui::px(6) as u8, ui::line());
+            w.text(x + (mw - tw) / 2, y + ui::px(8), ui::text(), label);
         }
     }
 
@@ -894,8 +902,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + i as i16 * ui::px(150);
                 let py = ui::px(LANGUAGE_Y);
 
-                if x >= px as i32 && x < (px + 136) as i32
-                    && y >= py as i32 && y < (py + 28) as i32
+                if x >= px as i32 && x < (px + ui::px(136)) as i32
+                    && y >= py as i32 && y < (py + ui::px(28)) as i32
                 {
                     if let Some(t) = sinfo::set_lang(sys_port, i as u32) {
                         lang::set(t.lang);
@@ -909,8 +917,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + i as i16 * ui::px(154);
                 let py = ui::px(THEME_Y);
 
-                if x >= px as i32 && x < (px + 140) as i32
-                    && y >= py as i32 && y < (py + 30) as i32
+                if x >= px as i32 && x < (px + ui::px(140)) as i32
+                    && y >= py as i32 && y < (py + ui::px(30)) as i32
                 {
                     if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_MODE, i as u32) {
                         s.mode = t.mode;
