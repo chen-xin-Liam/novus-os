@@ -60,6 +60,23 @@ static inline UINT32 io_in32(UINT16 port) {
   return v;
 }
 
+#if CONFIG_NOVUS_SMEP_SMAP
+#define CPU_CR4_SMEP (1ULL << 20)
+#define CPU_CR4_SMAP (1ULL << 21)
+
+static inline UINT64 cpu_read_cr4(void) {
+  UINT64 value;
+  __asm__ volatile("mov %%cr4, %0" : "=r"(value));
+  return value;
+}
+
+static inline void cpu_clear_ac(void) {
+  if ((cpu_read_cr4() & CPU_CR4_SMAP) != 0u) {
+    __asm__ volatile("clac" : : : "memory");
+  }
+}
+#endif
+
 /* Small settling delay for legacy port writes (PCI config, PIC, ...). */
 static inline void io_wait(void) { io_out8(0x80u, 0u); }
 

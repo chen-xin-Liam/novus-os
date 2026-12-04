@@ -45,6 +45,9 @@ void cpu_delay_us(UINT32 us);
  * assume, even though the FADT names a working port. Returns 0 when the boot
  * could not calibrate the rate. */
 UINT64 cpu_uptime_us(void);
+/* HPET counter in microseconds, or zero when unavailable. Wraps with the
+ * hardware counter on 32-bit implementations. */
+UINT64 hpet_us(void);
 
 /* Kernel version, as NKM module headers state it (spec 3.2: a module is
  * refused when its min_kernel_ver is higher than this). Major in the

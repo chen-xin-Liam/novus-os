@@ -38,6 +38,10 @@ static const app_t g_apps[] = {
     {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len},
     {"novusd", k_app_novusd, &k_app_novusd_len},
     {"dwm", k_app_dwm, &k_app_dwm_len},
+    /* 图形应用最小示例：docs/应用图形化开发指南.md 的配套程序。
+     * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
+    {"hello", k_app_hello, &k_app_hello_len},
+    {"imgview", k_app_imgview, &k_app_imgview_len},
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

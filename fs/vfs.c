@@ -134,6 +134,7 @@ const char *vfs_kind_name(vfs_kind_t kind) {
   case VFS_KIND_EXT4: return "ext4";
   case VFS_KIND_NTFS: return "NTFS";
   case VFS_KIND_FAT: return "FAT";
+  case VFS_KIND_EXFAT: return "exFAT";
   case VFS_KIND_ISO9660: return "ISO9660";
   default: return "unknown";
   }

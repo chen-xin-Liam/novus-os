@@ -56,6 +56,7 @@ struct vfs_fs;
 typedef struct task {
   int      id;
   UINT64   pid;   /* equals id, but 64-bit like ipc_hdr_t::sender */
+  UINT64   ppid;  /* creator PID, or zero for boot tasks */
   int      state;
   char     name[16];
   UINT64   kstack_top; /* top of the ring-0 stack: TSS.RSP0 and the
@@ -71,6 +72,9 @@ typedef struct task {
   UINT8    foreground;
   UINT32   started; /* tick when the task was created */
   int      exit_code;
+  UINT64   wait_child;    /* child PID for a blocked wait, zero otherwise */
+  UINT8    waitable;      /* forked child whose parent owns its exit status */
+  UINT8    fx_state[512] __attribute__((aligned(16)));
   UINT64   wait_port;     /* IPC port a blocked task is parked on */
   UINT64   wait_deadline; /* tick at which the park expires, 0 = forever */
   int      wait_err;      /* error to hand back when the task resumes */
@@ -128,6 +132,8 @@ int sched_selftest(void);
 /* Mark the running task as finished. The switch happens on the way out of
  * the trap. */
 void sched_exit_current(int code);
+INT64 sched_fork(const trap_frame_t *frame);
+INT64 sched_wait(UINT64 pid);
 
 /* End a task by pid, from outside (the settings panel's "end task").
  * 0 = terminated, -1 = no such task, -2 = refused (idle/spin),
@@ -185,6 +191,14 @@ typedef struct {
   UINT8  pad[2];
 } sched_info_t;
 
+typedef struct {
+  UINT64 pid;
+  UINT64 ppid;
+  UINT64 state;
+  char name[16];
+} sched_process_info_t;
+
+UINT32 sched_process_list(sched_process_info_t *out, UINT32 cap);
 UINT32 sched_task_count(void);
 int    sched_task_info(UINT32 idx, sched_info_t *out);
 int    sched_task_info2(UINT32 idx, sched_info2_t *out);

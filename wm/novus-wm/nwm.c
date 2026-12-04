@@ -29,10 +29,13 @@
 #include "nvgui.h"
 #include "nwm.h"
 #include "usblog.h"
+#include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
 #if CONFIG_NOVUS_DWM
+#include <stddef.h>
 #include "vidmem.h"
+#include "mm.h"
 #include "crtc.h"
 #endif
 
@@ -106,6 +109,7 @@ typedef struct {
   UINT32      surface_w, surface_h;
   INT32       surface_x, surface_y;
   UINT8       surface_valid;
+  UINT8       surface_fit;
   UINT8       v2_pad[3];
 #endif
 } nwm_window_t;
@@ -167,9 +171,9 @@ static nd_surface_t *screen(void) { return nd_screen(); }
  * the visible screen only ever holds finished frames. */
 static nd_surface_t *target(void) { return nd_canvas(); }
 
-/* Damage is a list, not one rectangle. A click on a dock icon and the
- * title band of a window are far apart; their bounding box is most of the
- * screen, and repainting that is what made the desktop feel slow. */
+/* Add to the frame's damage. The list, not a single bounding box: a clock
+ * tick and a pointer move are two small patches, and on a machine with no
+ * 2D engine the box between them would be the whole frame budget. */
 static void damage(nd_rect_t r) { nd_damage_add(&g_damage, r); }
 
 /* A window's shadow reaches NWM_SHADOW pixels past the frame, so the
@@ -630,6 +634,42 @@ static void publish_totals(void) {
    * them only hides the boot diagnostic the log could not deliver. */
 }
 
+#if CONFIG_NOVUS_DWM
+static void paint_fit_surface(nd_surface_t *dst, const nwm_window_t *w,
+                              nd_rect_t client) {
+  const vidmem_obj_t *obj;
+  const UINT32 *src;
+  nd_rect_t r, visible;
+  UINT32 sw = w->surface_w, sh = w->surface_h;
+  INT32 x, y, width = client.w, height = client.h - w->surface_y;
+  if (!w->surface_fit || !w->surface_valid || width <= 0 || height <= 0 ||
+      sw == 0u || sh == 0u) return;
+  obj = vidmem_get(w->surface_handle);
+  if (obj == NULL || obj->owner != w->owner || !obj->owner_active ||
+      (UINT64)sw * sh > obj->size / sizeof(UINT32)) return;
+  src = phys_to_virt(obj->phys);
+
+  if ((UINT64)width * sh > (UINT64)height * sw) {
+    width = (INT32)((UINT64)height * sw / sh);
+    if (width == 0) width = 1;
+  } else {
+    height = (INT32)((UINT64)width * sh / sw);
+    if (height == 0) height = 1;
+  }
+  r = nd_rect(client.x + (client.w - width) / 2,
+              client.y + w->surface_y + (client.h - w->surface_y - height) / 2,
+              width, height);
+  visible = nd_rect_intersect(r, dst->clip);
+  for (y = visible.y; y < visible.y + visible.h; y++) {
+    UINT64 row = ((UINT64)(y - r.y) * sh / (UINT32)height) * sw;
+    for (x = visible.x; x < visible.x + visible.w; x++) {
+      UINT64 col = (UINT64)(x - r.x) * sw / (UINT32)width;
+      nd_pixel(dst, x, y, src[row + col]);
+    }
+  }
+}
+#endif
+
 static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_t     *s = target();
   const ng_theme_t *t;
@@ -716,6 +756,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   client = client_rect(w);
   nd_surface_set_clip(s, nd_rect_intersect(clip, client));
   nd_fill_rect(s, client, t->win_bg);
+#if CONFIG_NOVUS_DWM
+  paint_fit_surface(s, w, client);
+#endif
   paint_commands(w, client);
   {
     UINT32 si = 0;
@@ -753,7 +796,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, vis);
 }
 
-static void paint(nd_rect_t clip) {
+/* Compose the scene for one clip rectangle into the off-screen buffer.
+ * Nothing reaches the glass here; present()/paint_region() own that. */
+static void compose(nd_rect_t clip) {
   nd_surface_t *dst = target();
   UINT32        i;
 
@@ -795,7 +840,24 @@ static void paint(nd_rect_t clip) {
    * rectangle to the glass (phased to the vertical blank when the hardware
    * exposes one), refreshes the mirror outputs from the same buffer, and
    * repaints the software pointer on top. */
+}
+
+static void paint(nd_rect_t clip) {
+  compose(clip);
   nd_present(clip);
+}
+
+/* One frame from several dirty rectangles: compose each patch off-screen,
+ * then hand the whole list to one present. Several presents would each wait
+ * for their own blank, so the patches have to travel together - that is the
+ * point of nd_present_region(). */
+static void paint_region(const nd_damage_t *d) {
+  UINT32 i;
+
+  for (i = 0u; i < d->n; i++) {
+    compose(d->r[i]);
+  }
+  nd_present_region(d);
 }
 
 /* ---- protocol --------------------------------------------------------- */
@@ -1347,6 +1409,16 @@ static void req_surface_create(const ipc_msg_t *m) {
     ack(m, s.win, NWM_EDENIED);
     return;
   }
+  if ((s.flags & NWM_SURFACE_FIT) != 0u) {
+    const vidmem_obj_t *obj = vidmem_get(s.handle);
+    if (obj->owner != m->hdr.sender || !obj->owner_active ||
+        s.x != 0 || s.y < 0 || s.y > 4096 || s.w == 0u || s.h == 0u ||
+        (UINT64)s.w * s.h > obj->size / sizeof(UINT32)) {
+      ack(m, s.win, NWM_EBADPAY);
+      return;
+    }
+  }
+  w->surface_fit = (s.flags & NWM_SURFACE_FIT) != 0u;
   w->surface_handle = s.handle;
   w->surface_x = s.x;
   w->surface_y = s.y;
@@ -2095,11 +2167,13 @@ void nwm_repaint_all(void) {
   g_repaint_all = 1u;
 }
 
+/* The desktop loop runs at the frame rate; USB housekeeping (hot-plug scan,
+ * hub children, boot log retry) runs once a second instead. */
+#define NWM_HOUSEKEEPING_EVERY 60u
+static UINT32 g_housekeeping_ticks;
+
 void nwm_tick(void) {
-  nd_event_t   ev;
-  nd_rect_t    cd;
-  nd_damage_t  shell_d;
-  int          i;
+  nd_event_t ev;
 
   if (!g_ready) {
     return;
@@ -2121,6 +2195,15 @@ void nwm_tick(void) {
    * that drains the PS/2 controller and polls USB/I2C. Returning early here
    * used to leave both pointers frozen while the veil kept animating. */
   nd_input_poll();
+  /* Slow USB work - hot-plug, hub children, the boot log retry - belongs to
+   * the desktop loop, not the input tick: a port that has just appeared can
+   * cost tens of milliseconds to enumerate, and the pointer's movement is
+   * committed after usb_hid_poll() returns. Once a second is enough for a
+   * device the user has just plugged in. */
+  if (++g_housekeeping_ticks >= NWM_HOUSEKEEPING_EVERY) {
+    g_housekeeping_ticks = 0u;
+    usb_housekeeping();
+  }
   if (g_sh_req || g_sh_phase != 0u) {
     nd_event_t drop;
 
@@ -2182,30 +2265,32 @@ void nwm_tick(void) {
   /* The shell owns the taskbar clock; the WM owns the tick. */
   nd_demo_idle();
 
-  if (nd_demo_take_damage_list(&shell_d)) {
-    for (i = 0; i < shell_d.n; i++) {
-      damage(shell_d.r[i]);
-    }
+  if (nd_demo_take_damage_region(&g_damage)) {
+    /* the shell appended its own rectangles to the frame's list */
   }
-  /* Where the pointer was and where it went: composing those rectangles
-   * repaints the scene under the old arrow, and nd_present() draws the new
-   * one on top of the finished frame. */
-  if (nd_cursor_take_damage(&cd)) {
-    damage(cd);
-  }
-  if (g_damage.n > 0) {
+  /* The pointer is save-under in the HAL: a move puts back the pixels it
+   * covered and paints the arrow itself, so it adds no scene damage and a
+   * fast diagonal move cannot drag its whole path into the frame. */
+  if (!nd_damage_empty(&g_damage)) {
     nd_surface_t *s = screen();
-    int           i;
 
-    for (i = 0; i < g_damage.n; i++) {
-      nd_rect_t clip = g_damage.r[i];
+    if (s != 0) {
+      nd_rect_t scr = nd_rect(0, 0, s->w, s->h);
+      UINT32    i;
+      UINT32    k = 0u;
 
-      if (s != 0) {
-        clip = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+      for (i = 0u; i < g_damage.n; i++) {
+        nd_rect_t r = nd_rect_intersect(g_damage.r[i], scr);
+
+        if (!nd_rect_empty(r)) {
+          g_damage.r[k] = r;
+          k++;
+        }
       }
-      if (!nd_rect_empty(clip)) {
-        paint(clip);
-      }
+      g_damage.n = k;
+    }
+    if (!nd_damage_empty(&g_damage)) {
+      paint_region(&g_damage);
     }
     nd_damage_reset(&g_damage);
   }
@@ -2427,7 +2512,8 @@ void nwm_init(void) {
       if (ctx != 0) {
         ctx->surf = scr;
       }
-      nd_damage_add(&g_damage, nd_rect(0, 0, scr->w, scr->h));
+      nd_damage_reset(&g_damage);
+      damage(nd_rect(0, 0, scr->w, scr->h));
     }
     kputs(nd_canvas_buffered() ? "[NWM] compositor: double buffered\n"
                               : "[NWM] compositor: direct to framebuffer\n");

@@ -37,8 +37,14 @@ path = "src/bin/devmgmt.rs"
 name = "dwm"
 path = "src/bin/dwm.rs"
 
-# The "hello" demo referenced by docs/应用图形化开发指南.md has no source
-# file in this tree; keep Cargo's target list buildable until it is added.
+# Demo: the smallest GUI app, documented in docs/应用图形化开发指南.md.
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+[[bin]]
+name = "imgview"
+path = "src/bin/imgview.rs"
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

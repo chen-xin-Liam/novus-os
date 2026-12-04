@@ -5,6 +5,7 @@
 #include "kernel.h"
 #include "gpu2d.h"
 #include "gpu.h"
+#include "gpu_intel.h"
 
 #define GPU2D_ENODEV (-19)
 
@@ -22,6 +23,7 @@ typedef struct {
 static const gpu2d_ops_t *g_ops;
 static UINT64             g_spans;
 static UINT64             g_blits;
+static int                g_intel_blit_logged;
 
 /* ------------------------------------------------------------------ CPU ---
  *
@@ -127,10 +129,10 @@ static const gpu2d_ops_t g_backend_soft = {
 
 /* -------------------------------------------------------------- vendors ---
  *
- * One entry per family. Each is the place a real driver will land, and each
+ * Each entry below is a place a real driver will land, and each
  * returns ENODEV today: the controller's registers may be reachable, but a
- * 2D engine is driven through a command stream (Intel: ring + XY_SRC_COPY /
- * XY_COLOR_BLT, AMD: ring + DCN, NVIDIA: pushbuffer + a GSP-negotiated
+ * 2D engine is driven through a command stream (AMD: ring + DCN,
+ * NVIDIA: pushbuffer + a GSP-negotiated
  * channel), and none of those exist yet. Reporting "no device" keeps the
  * compositor on the software path instead of writing garbage into the
  * framebuffer.
@@ -196,8 +198,7 @@ void gpu2d_init(void) {
    * forever and the machine hangs while reporting "registers reachable".
    * The soft backend is also the answer when no vendor probe succeeds. */
   g_ops = &g_backend_soft;
-  /* Order matters: a real engine always wins over the CPU when it says it
-   * can drive the hardware. */
+  /* Intel becomes available after its boot-time blit selftest passes. */
   for (i = 0; i < sizeof(g_vendors) / sizeof(g_vendors[0]); i++) {
     int rc = g_vendors[i].init();
 
@@ -212,11 +213,14 @@ void gpu2d_init(void) {
 }
 
 const char *gpu2d_backend(void) {
+  if (gpu2d_hardware()) {
+    return "intel-bcs";
+  }
   return (g_ops != 0) ? g_ops->name : "none";
 }
 
 int gpu2d_hardware(void) {
-  return (g_ops != 0 && g_ops != &g_backend_soft) ? 1 : 0;
+  return intel_gpu_blit_ready();
 }
 
 /* Lazy bring-up: the first span, row or blit of a boot builds the backend.
@@ -251,6 +255,12 @@ void gpu2d_blit(UINT32 *dst, UINT32 dstride, const UINT32 *src, UINT32 sstride,
     gpu2d_lazy("blit");
   }
   g_blits++;
+  if (gpu2d_hardware() && intel_gpu_try_blit(dst, dstride, src, sstride, w, h)) {
+    if (!__atomic_exchange_n(&g_intel_blit_logged, 1, __ATOMIC_RELAXED)) {
+      kputs("[GPU2D] backend=intel-bcs (first blit complete)\n");
+    }
+    return;
+  }
   g_ops->blit(dst, dstride, src, sstride, w, h);
 }
 

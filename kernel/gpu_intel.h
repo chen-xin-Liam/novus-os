@@ -42,4 +42,20 @@ UINT64 intel_gpu_aperture(void);
 UINT64 intel_gpu_stolen_phys(void);
 UINT64 intel_gpu_stolen_bytes(void);
 
+/* Boot-time, serialized ownership of a page of GGTT entries in BAR0.
+ * Addresses and lengths are 4 KiB aligned. The caller pins the DMA backing
+ * until successful unmap and must stop GPU use of the range before unmap. */
+int gpu_ggtt_init(void);
+int gpu_ggtt_map(UINT64 vaddr, UINT64 phys, UINT64 len);
+int gpu_ggtt_unmap(UINT64 vaddr, UINT64 len);
+
+/* Broadwell BCS legacy ring. Submit trusted kernel command packets only. */
+int gpu_ring_init(void);
+int gpu_ring_submit(UINT32 *cmds, UINT32 n_dwords);
+void intel_gpu_blit_init(void);
+int intel_gpu_blit_ready(void);
+/* Returns 1 only if the whole rectangle was copied. A 0 leaves dst alone. */
+int intel_gpu_try_blit(UINT32 *dst, UINT32 dstride, const UINT32 *src,
+                       UINT32 sstride, UINT32 w, UINT32 h);
+
 #endif /* NOVUS_GPU_INTEL_H */

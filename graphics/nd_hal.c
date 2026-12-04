@@ -1273,28 +1273,44 @@ void nd_present_invalidate(void) {
   g_present_full = 1;
 }
 
-void nd_present(nd_rect_t r) {
-  nd_rect_t area;
-  UINT64    t0;
-  UINT64    t1;
-  UINT64    t2;
-  UINT64    cycles;
-  int       full;
-  int       first_full = 0;
+void nd_present_region(const nd_damage_t *d) {
+  nd_damage_t vis;
+  nd_rect_t   area;
+  UINT64      t0;
+  UINT64      t1;
+  UINT64      t2;
+  UINT64      cycles;
+  UINT32      i;
+  int         full;
+  int         first_full = 0;
 
-  if (!g_screen_ready || g_screen.px == 0) {
+  if (!g_screen_ready || g_screen.px == 0 || d == 0 || d->n == 0u) {
+    return;
+  }
+  /* Clip once, up front: the copy loop is the hot path of the whole system
+   * and must not repeat work the caller already did. */
+  vis.n = 0u;
+  for (i = 0u; i < d->n && i < ND_DAMAGE_MAX; i++) {
+    nd_rect_t r = nd_rect_intersect(d->r[i],
+                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+
+    if (!nd_rect_empty(r)) {
+      vis.r[vis.n] = r;
+      vis.n++;
+    }
+  }
+  if (vis.n == 0u) {
     return;
   }
   if (g_frame_ok && (g_present_full || !g_presented_once)) {
     /* The canvas is authoritative and this is the first (or first after a
      * mode change) commit: do not trust any caller-supplied rectangle. */
-    area = nd_rect(0, 0, g_screen.w, g_screen.h);
-  } else {
-    area = nd_rect_intersect(r, nd_rect(0, 0, g_screen.w, g_screen.h));
+    vis.n = 1u;
+    vis.r[0] = nd_rect(0, 0, g_screen.w, g_screen.h);
+    g_present_full = 0;
+    g_presented_once = 1;
   }
-  if (nd_rect_empty(area)) {
-    return;
-  }
+  area = nd_damage_bounds(&vis);
   /* Start before the blank wait: on a machine whose CRTC has no usable
    * retrace bit that wait is a bounded spin, and it is part of what the
    * caller experiences as a frame. The serial line is written after the
@@ -1309,16 +1325,18 @@ void nd_present(nd_rect_t r) {
   present_wait_blank(area);
   t1 = nd_tsc();
   if (g_frame_ok) {
-    surface_copy(&g_screen, &g_frame, area);
-    g_present_full = 0;
-    g_presented_once = 1;
+    for (i = 0u; i < vis.n; i++) {
+      surface_copy(&g_screen, &g_frame, vis.r[i]);
+    }
   }
   t2 = nd_tsc();
   /* The mirrors are refreshed from the composed buffer, not from the
    * primary: reading the primary back would mean reading uncached MMIO a
    * pixel at a time, and it would copy whatever the scanout happens to
    * hold halfway through the blit above. */
-  nd_mirror_rect(area);
+  for (i = 0u; i < vis.n; i++) {
+    nd_mirror_rect(vis.r[i]);
+  }
   cursor_overlay();
   /* A write-combining framebuffer keeps stores in a buffer until a fence
    * or another serialising event. Without this the scanout can read old
@@ -1327,11 +1345,10 @@ void nd_present(nd_rect_t r) {
   __asm__ volatile("sfence" : : : "memory");
   cycles = nd_tsc() - t0;
 
-
-  full = (area.w == g_screen.w && area.h == g_screen.h);
+  full = (vis.n == 1u && area.w == g_screen.w && area.h == g_screen.h);
   g_present_stats.frames++;
   g_present_stats.cycles += cycles;
-  g_present_stats.pixels += (UINT64)area.w * (UINT64)area.h;
+  g_present_stats.pixels += nd_damage_area(&vis);
   if (cycles > g_present_stats.max_cycles) {
     g_present_stats.max_cycles = cycles;
   }
@@ -1363,7 +1380,9 @@ void nd_present(nd_rect_t r) {
    * present covers it, so `cur_in=0` on a pointer move is the difference
    * between "damage was eaten by the clip" and "the pointer was never
    * composited". Full-screen presents and the first few partials are logged
-   * one by one; steady state every 60th. */
+   * one by one; steady state every 60th. The rectangle count is part of the
+   * line because that is what a region present is for: one 32x32 rect and
+   * the pointer's two are cheap, eight means the frame really moved. */
   {
     nd_rect_t cur = nd_rect(g_cx, g_cy, ND_CURSOR_W, ND_CURSOR_H);
     int in = !nd_rect_empty(nd_rect_intersect(area, cur));
@@ -1376,6 +1395,10 @@ void nd_present(nd_rect_t r) {
       hal_dec((UINT32)area.w);
       kputs("x");
       hal_dec((UINT32)area.h);
+      kputs(" rects=");
+      hal_dec(vis.n);
+      kputs(" px=");
+      hal_dec((UINT32)nd_damage_area(&vis));
       kputs(" cur=");
       hal_dec((UINT32)g_cx);
       kputs(",");
@@ -1394,6 +1417,14 @@ void nd_present(nd_rect_t r) {
     nd_frame_timing("present", t0, t0 + cycles,
                     (UINT32)area.w, (UINT32)area.h);
   }
+}
+
+void nd_present(nd_rect_t r) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  nd_damage_add(&d, r);
+  nd_present_region(&d);
 }
 
 const nd_output_t *nd_outputs(UINT32 *count) {

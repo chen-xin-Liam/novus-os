@@ -49,6 +49,75 @@ pub fn write(bytes: &[u8]) -> i64 {
     call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
 }
 
+pub fn dmesg(buf: &mut [u8]) -> i64 {
+    call(61, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
+}
+
+pub const PROCESS_MAX: usize = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessInfo {
+    pub pid: u64,
+    pub ppid: u64,
+    pub state: u64,
+    pub name: [u8; 16],
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<ProcessInfo>()];
+
+pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
+    call(63, records.as_mut_ptr() as u64, records.len() as u64, 0, 0)
+}
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+
+pub fn mmap(len: usize, prot: u64) -> i64 {
+    call(64, len as u64, prot, 0, 0)
+}
+
+pub fn munmap(addr: u64, len: usize) -> i64 {
+    call(65, addr, len as u64, 0, 0)
+}
+
+pub fn fork() -> i64 {
+    call(66, 0, 0, 0, 0)
+}
+
+pub fn wait(pid: u64) -> Result<i32, i64> {
+    let status = call(67, pid, 0, 0, 0);
+    if status < 0 { Err(status) } else { Ok(status as i32) }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub weekday: u8,
+}
+
+const _: [(); 8] = [(); core::mem::size_of::<LocalTime>()];
+
+pub fn localtime() -> Option<LocalTime> {
+    let mut now = LocalTime::default();
+    let result = call(69, &mut now as *mut LocalTime as u64, 8, 0, 0);
+    if result == 0 { Some(now) } else { None }
+}
+
+pub fn tz_hours() -> i64 {
+    call(68, 0, 0, 0, 0)
+}
+
+pub fn tz_set(hours: u64) -> bool {
+    call(68, 1, hours, 0, 0) == 0
+}
+
 pub fn getpid() -> u64 {
     call(3, 0, 0, 0, 0) as u64
 }
@@ -128,6 +197,7 @@ pub const UPDATE_OP_INSTALL: u32 = 3;
 pub const UPDATE_OP_DEFER: u32 = 4;
 pub const UPDATE_OP_IGNORE: u32 = 5;
 pub const UPDATE_OP_ROLLBACK: u32 = 6;
+pub const UPDATE_OP_APPLY_LOCAL: u32 = 9;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -190,6 +260,15 @@ pub fn update_list(info: &mut [UpdateInfo]) -> i64 {
     let req = update_req(UPDATE_OP_LIST, [0; 8]);
     call(25, &req as *const UpdateReq as u64, info.as_mut_ptr() as u64,
          info.len() as u64, 0)
+}
+
+pub fn update_apply_local(path: &[u8]) -> i64 {
+    let mut req = update_req(UPDATE_OP_APPLY_LOCAL, [0; 8]);
+    if path.is_empty() || path.len() >= req.path.len() || path.contains(&0) {
+        return -1;
+    }
+    req.path[..path.len()].copy_from_slice(path);
+    call(25, &req as *const UpdateReq as u64, 0, 0, 0)
 }
 
 pub fn update_rollback(uuid: [u8; 8]) -> i64 {

@@ -15,6 +15,7 @@
 #include "blkdev.h"
 #include "novusfs.h"
 #include "fat.h"
+#include "../fs/exfat/exfat.h"
 #include "iso9660.h"
 #include "../fs/ext4/ext4.h"
 #include "../fs/ntfs/ntfs.h"
@@ -44,6 +45,8 @@ static cfg_entry_t g_entries[MOUNTCFG_MAX_ENTRIES];
 static UINT32      g_entry_count;
 
 static vfs_fs_t     g_views[MOUNTCFG_SLOTS];
+static exfat_fs_t   g_exfat[MOUNTCFG_PER_KIND];
+static UINT32       g_used_exfat;
 static fat_fs_t     g_fat[MOUNTCFG_PER_KIND];
 static iso9660_fs_t g_iso[MOUNTCFG_PER_KIND];
 static novusfs_fs_t g_novus[MOUNTCFG_PER_KIND];
@@ -298,12 +301,14 @@ typedef enum {
   FS_EXT4,
   FS_NTFS,
   FS_FAT,
-  FS_ISO9660
+  FS_ISO9660,
+  FS_EXFAT
 } cfg_fs_kind_t;
 
 static cfg_fs_kind_t kind_from_name(const char *name) {
   if (c_eq(name, "novusfs")) return FS_NOVUSFS;
   if (c_eq(name, "ext4")) return FS_EXT4;
+  if (c_eq(name, "exfat")) return FS_EXFAT;
   if (c_eq(name, "ntfs")) return FS_NTFS;
   if (c_eq(name, "fat")) return FS_FAT;
   if (c_eq(name, "iso9660")) return FS_ISO9660;
@@ -316,6 +321,7 @@ static const char *kind_name(cfg_fs_kind_t kind) {
   case FS_EXT4: return "ext4";
   case FS_NTFS: return "ntfs";
   case FS_FAT: return "fat";
+  case FS_EXFAT: return "exfat";
   case FS_ISO9660: return "iso9660";
   default: return "auto";
   }
@@ -349,6 +355,7 @@ static cfg_fs_kind_t detect_kind(blkdev_t *dev) {
         probe[16] <= 2u))) {
     return FS_FAT;
   }
+  if (exfat_probe(dev)) return FS_EXFAT;
   if (probe[0] == 0x53u && probe[1] == 0x56u && probe[2] == 0x4Fu &&
       probe[3] == 0x4Eu) {
     return FS_NOVUSFS; /* "NOVS" little-endian */
@@ -381,6 +388,11 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
     return -1;
   }
   switch (kind) {
+  case FS_EXFAT:
+    if (g_used_exfat >= MOUNTCFG_PER_KIND ||
+        exfat_mount(view, &g_exfat[g_used_exfat], dev) != 0) return -1;
+    readonly = 1;
+    break;
   case FS_FAT:
     if (g_used_fat >= MOUNTCFG_PER_KIND) return -1;
     if (fat_mount(&g_fat[g_used_fat], dev) != 0) return -1;
@@ -415,6 +427,7 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
     memset(view, 0, sizeof(*view));
     return -1;
   }
+  if (kind == FS_EXFAT) g_used_exfat++;
   kputs("[MOUNT] ");
   kputs(path);
   kputs(" -> ");

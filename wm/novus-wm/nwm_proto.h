@@ -204,6 +204,8 @@ typedef struct {
 
 /* ---- v2 surface-redirection payloads (Mini-DWM) ----------------------- */
 
+#define NWM_SURFACE_FIT 1u /* fit packed ARGB below client-local y */
+
 /* Attach a vidmem object as a window's redirected surface. v2 windows draw
  * into the object directly; the WM only stores the handle and geometry. */
 typedef struct {

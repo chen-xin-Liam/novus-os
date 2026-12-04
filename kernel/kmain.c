@@ -46,6 +46,7 @@
 #include "ahci.h"
 #include "nvme.h"
 #include "usb.h"
+#include "hid.h"
 /* M12: the device table the device manager reads. */
 #include "devtab.h"
 #include "touchpad.h"
@@ -298,41 +299,147 @@ UINT64 cpu_uptime_us(void) {
          ((elapsed % g_timeline_hz) * 1000000u) / g_timeline_hz;
 }
 
-void cpu_delay_us(UINT32 us) {
-  UINT32 ticks;
-  UINT32 start;
+#define HPET_CONFIG_OFFSET 0x10u
+#define HPET_COUNTER_OFFSET 0xf0u
+#define HPET_FS_PER_US 1000000000ULL
+#define PIT_HZ 1193182ULL
 
-  if (us == 0u) {
+static volatile UINT8 *g_hpet;
+static UINT64 g_hpet_period;
+static UINT64 g_hpet_mask;
+
+#if CONFIG_NOVUS_SMEP_SMAP
+static void cpu_enable_smep_smap(void) {
+  UINT32 max_leaf, features;
+  const UINT32 mask = (1u << 7) | (1u << 20);
+  UINT64 cr4;
+
+  cpuid(0, 0, &max_leaf, 0, 0, 0);
+  if (max_leaf < 7u) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
     return;
   }
-  if (g_pm_timer_port == 0u) {
-    /* No readable oscillator: fall back to the old assumption that one ISA
-     * read is roughly a microsecond. */
-    while (us-- != 0u) {
-      (void)io_in8(0x80u);
-    }
+  cpuid(7, 0, 0, &features, 0, 0);
+  if ((features & mask) != mask) {
+    kputs("[CPU] SMEP/SMAP unavailable\n");
     return;
   }
-  ticks = (UINT32)(((UINT64)us * PM_TIMER_HZ) / 1000000ULL);
-  if (ticks == 0u) {
-    ticks = 1u;
+  cr4 = cpu_read_cr4() | CPU_CR4_SMEP | CPU_CR4_SMAP;
+  __asm__ volatile("clac; mov %0, %%cr4" : : "r"(cr4) : "memory");
+  kputs("[CPU] SMEP/SMAP enabled\n");
+}
+#endif
+
+static UINT64 hpet_ticks(void) {
+  if (g_hpet_mask == 0xffffffffu) {
+    return *(volatile UINT32 *)(g_hpet + HPET_COUNTER_OFFSET);
   }
+  return *(volatile UINT64 *)(g_hpet + HPET_COUNTER_OFFSET);
+}
+
+UINT64 hpet_us(void) {
+  UINT64 ticks;
+  if (g_hpet == NULL) return 0u;
+  ticks = hpet_ticks();
+  return (ticks / HPET_FS_PER_US) * g_hpet_period +
+         ((ticks % HPET_FS_PER_US) * g_hpet_period) / HPET_FS_PER_US;
+}
+
+static void hpet_init(UINT64 mmap, UINT64 size, UINT64 stride) {
+  const acpi_table_t *table = acpi_find_table(mmap, size, stride, "HPET");
+  UINT64 base, caps, period;
+  volatile UINT8 *regs;
+  volatile UINT64 *config;
+  const UINT8 *gas;
+
+  if (table == NULL || table->length < 56u) goto absent;
+  gas = (const UINT8 *)table + 40u;
+  if (gas[0] != 0u || gas[2] != 0u) goto absent; /* system memory, bit offset 0 */
+  memcpy(&base, gas + 4u, sizeof(base));
+  if (base == 0u || (base & 7u) != 0u || base > (UINT64)-1 - 1024u) goto absent;
+  regs = mm_map_phys(base, 1024u, MM_MAP_UC);
+  if (regs == NULL) goto absent;
+  caps = *(volatile UINT64 *)regs;
+  period = caps >> 32;
+  if (period == 0u || period > 100000000u) goto absent;
+
+  config = (volatile UINT64 *)(regs + HPET_CONFIG_OFFSET);
+  /* Enable only the main counter. Leave legacy replacement disabled when
+   * taking ownership of a disabled timer. An already-running firmware
+   * counter retains its settings and current count. */
+  if ((*config & 1u) == 0u) *config = 1u;
+  g_hpet_period = period;
+  g_hpet_mask = (caps & (1u << 13)) != 0u ? (UINT64)-1 : 0xffffffffu;
+  g_hpet = regs;
+  kputs("[HPET] base=");
+  kputs_hex(base);
+  kputs(" period=");
+  kputs_hex(period);
+  kputs(" fs frequency=");
+  kputs_hex(1000000000000000ULL / period);
+  kputs(" Hz\n");
+  return;
+
+absent:
+  kputs("[HPET] not present\n");
+}
+
+static int delay_pm(UINT32 us) {
+  UINT32 ticks, start, spins;
+  if (g_pm_timer_port == 0u) return 0;
+  ticks = (UINT32)(((UINT64)us * PM_TIMER_HZ + 999999u) / 1000000u);
   start = io_in32(g_pm_timer_port) & PM_TIMER_MASK;
-  {
-    UINT32 spins;
+  for (spins = 0u; spins < PM_TIMER_SPINS; spins++) {
+    UINT32 now = io_in32(g_pm_timer_port) & PM_TIMER_MASK;
+    if (((now - start) & PM_TIMER_MASK) >= ticks) return 1;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  return 0;
+}
 
-    for (spins = 0; spins < PM_TIMER_SPINS; spins++) {
-      UINT32 now = io_in32(g_pm_timer_port) & PM_TIMER_MASK;
+static int delay_hpet(UINT32 us) {
+  UINT64 ticks, start;
+  UINT32 spins;
+  if (g_hpet == NULL) return 0;
+  ticks = ((UINT64)us * HPET_FS_PER_US + g_hpet_period - 1u) / g_hpet_period;
+  if (ticks >= g_hpet_mask) return 0;
+  start = hpet_ticks();
+  for (spins = 0u; spins < 1000000u; spins++) {
+    if (((hpet_ticks() - start) & g_hpet_mask) >= ticks) return 1;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  return 0;
+}
 
-      if (((now - start) & PM_TIMER_MASK) >= ticks) {
-        return;
-      }
-      /* B-53: drivers use this for every settle (AHCI/NVMe/IDE reset, touchpad
-       * probe); ticking the splash here means the boot's long stages animate
-       * without a timer existing yet. */
-      nd_boot_spin_tick();
-      __asm__ volatile("pause");
-    }
+static void delay_pit(UINT32 us) {
+  UINT32 ticks = (UINT32)(((UINT64)us * PIT_HZ + 999999u) / 1000000u);
+  UINT64 flags = irq_save();
+  UINT8 gate = io_in8(0x61u);
+  UINT32 spins;
+
+  /* PIT channel 2, mode 0 and speaker disconnected. Channel 0 is untouched. */
+  io_out8(0x61u, (UINT8)(gate & ~3u));
+  io_out8(0x43u, 0xb0u);
+  io_out8(0x42u, (UINT8)ticks);
+  io_out8(0x42u, (UINT8)(ticks >> 8));
+  io_out8(0x61u, (UINT8)((gate & ~2u) | 1u));
+  for (spins = 0u; spins < 100000u; spins++) {
+    if ((io_in8(0x61u) & 0x20u) != 0u) break;
+    nd_boot_spin_tick();
+    __asm__ volatile("pause");
+  }
+  io_out8(0x61u, gate);
+  irq_restore(flags);
+}
+
+void cpu_delay_us(UINT32 us) {
+  while (us != 0u) {
+    /* Fit the PIT divisor and keep PM counter wrap unambiguous. */
+    UINT32 chunk = us > 10000u ? 10000u : us;
+    if (!delay_pm(chunk) && !delay_hpet(chunk)) delay_pit(chunk);
+    us -= chunk;
   }
 }
 
@@ -776,6 +883,13 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * started by guessing from a photo whether the running image was the one
    * just built; a timestamp ends that. */
   kputs("[BOOT] kernel built " __DATE__ " " __TIME__ " rev 42\n");
+  /* Runtime load address of this image. Firmware relocates the EFI
+   * application, so a RIP from a panic or a serial log is not an offset into
+   * the file on disk: without this line every crash address has to be
+   * reverse matched against the disassembly by hand. */
+  kputs("[BOOT] kernel base ");
+  kputs_hex((UINT64)(UINTN)&kmain);
+  kputs("\n");
 
   /* From here until sched_init() installed one, a fault was a triple fault:
    * no IDT meant the CPU reset, and a machine that reboots mid-boot looks
@@ -846,6 +960,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   mm_selftest();
   kbm(4u, 0x00u, 0xFFu, 0xFFu); /* cyan: kernel CR3 installed */
   novus_timeline("mm init");
+#if CONFIG_NOVUS_SMEP_SMAP
+  cpu_enable_smep_smap();
+#endif
+  hpet_init(mmap_addr, map_size, desc_size);
 
   heap_init();
   heap_selftest();
@@ -1009,6 +1127,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_DISPLAY
   /* Both need the heap; neither needs the scheduler. */
   nd_boot_stage(95, "初始化显示");
+  /* Descriptor parsing and multi-contact decoding, against canned
+   * descriptors: no device is touched, this only proves the parser. */
+  hid_selftest();
   nd_selftest();
   novus_timeline("display selftest done");
   kputs("[BOOT] display selftest done\n");
@@ -1240,6 +1361,11 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();
+  /* B-89: the xHCI controllers were programmed with INTE clear because there
+   * was no IDT yet. Now that there is one, hand them their line and switch the
+   * event ring to interrupt-driven delivery; controllers that cannot register
+   * keep polling. */
+  usb_irq_start();
 #endif
 
   if (nuc_create_idle() != 0) {
@@ -1352,6 +1478,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
        * the desktop, so this is additive and cannot blank the screen. */
 #if CONFIG_NOVUS_DWM
       vidmem_init();
+      (void)gpu_ggtt_init();
+      (void)gpu_ring_init();
+      intel_gpu_blit_init();
       crtc_init();
       /* vidmem_selftest() and crtc_selftest() moved to boot_deferred(). */
       kputs("[BOOT] vidmem and crtc ready\n");

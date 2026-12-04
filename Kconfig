@@ -25,6 +25,23 @@ config NOVUS_BOOT_VGA
 	help
 	  Enable VGA text-mode output during early boot.
 
+config NOVUS_SMEP_SMAP
+	bool "Enable experimental SMEP and SMAP"
+	default n
+	help
+	  Enable both supervisor protections on a CPU that supports them.
+	  The active user address space is accessed through bounded SMAP windows.
+
+config NOVUS_ASLR
+	bool "Randomize NUC user stack and anonymous mappings"
+	default n
+
+config NOVUS_STACK_CANARY
+	bool "Request stack canaries (reserved until runtime support exists)"
+	default y
+	help
+	  Exposes the build option without enabling compiler instrumentation.
+
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y
@@ -155,6 +172,10 @@ config NOVUS_SCHED
 	  the NUC loader. The scheduler comes up on the B core; the A core
 	  stays parked (README 2.2 step 6).
 
+config NOVUS_TRAP_PF_SELFTEST
+	bool "Stop boot with an intentional ring-0 page fault"
+	default n
+
 config NOVUS_IRQ
 	bool
 	default y
@@ -225,6 +246,11 @@ config NOVUS_DWM
 	  user-space compositor process. The existing in-kernel Novus-WM stays
 	  as the fallback desktop, so a compositor that fails to start cannot
 	  blank the screen. Requires NOVUS_WM and NOVUS_DISPLAY.
+
+config NOVUS_GPU_RING_SELFTEST
+	bool "Intel legacy BCS scratch-write selftest"
+	default y
+	depends on NOVUS_DWM
 
 config NOVUS_DWM_HW
 	bool "Mini-DWM hardware compositing backend"

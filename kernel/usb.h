@@ -40,6 +40,17 @@ int usb_hub_step(UINT32 budget_ms);
  * call it from the input tick. A no-op build provides an empty stub. */
 void usb_hid_poll(void);
 
+/* Slow USB work that must stay out of the input tick: hot-plug scan, hub
+ * downstream ports and the boot log's retry. Call once per second from the
+ * desktop loop; every branch keeps its own internal cadence. */
+void usb_housekeeping(void);
+
+/* B-89: install the xHCI interrupt handlers and turn INTE on. Must be called
+ * after irq_init(): before that there is no vector for the line to land in,
+ * so the controllers are programmed with interrupts off. A controller whose
+ * line cannot be registered keeps the polling path. Idempotent. */
+void usb_irq_start(void);
+
 /* Pointer diagnosis: how many HID mice are enumerated right now and how many
  * mouse reports the interrupt-IN polling has delivered so far. */
 void usb_hid_stats(UINT32 *mice, UINT32 *reports);

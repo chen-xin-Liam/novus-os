@@ -253,7 +253,13 @@ fn push_str(tab: &mut Vec<u8>, s: &[u8]) -> u32 {
     off
 }
 
-/// The module's code. Two position-independent stubs, both SysV ABI:
+/// The module's code. Two position-independent stubs, both Microsoft x64
+/// ABI - the ABI the kernel itself is compiled for, so the integer
+/// arguments go in rcx/rdx and the caller reserves the 32-byte shadow
+/// space. SysV argument registers (rdi/rsi) would leave rcx holding
+/// whatever the previous call left there, and `kputs` would dereference
+/// it: that is exactly how a stub that looks correct on paper faults on
+/// the first instruction of its first callee.
 ///
 ///   nkm_init: kputs("nkm: demo_drv init\n"); magic = 1; return 0;
 ///   nkm_exit: kputs("nkm: demo_drv exit\n"); magic = 2; return 0;
@@ -269,7 +275,9 @@ fn push_str(tab: &mut Vec<u8>, s: &[u8]) -> u32 {
 /// rsp 16-byte aligned whatever state it arrived in, and rbp carries the
 /// original back out. Guessing (`sub rsp, 0x28`) is wrong the moment the
 /// caller's alignment is not what the guess expects, and a kernel
-/// function that moves 16-byte SSE data faults on it.
+/// function that moves 16-byte SSE data faults on it. The extra 0x20
+/// under that is the Microsoft x64 shadow space every caller owes its
+/// callee, even one that never looks at it.
 fn build_text() -> [u8; 128] {
     let mut t = [0u8; 128];
 
@@ -279,38 +287,40 @@ fn build_text() -> [u8; 128] {
     // the kernel checks: it can only be right if the loader resolved
     // "kputs" against its export table, and it can only be stored if
     // this code really ran at the address the relocation produced.
-    let init: [u8; 50] = [
+    let init: [u8; 54] = [
         0x55, //                   push rbp
         0x48, 0x89, 0xE5, //       mov rbp, rsp
         0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20 (shadow space)
         0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rax, imm64 (kputs)
-        0x48, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rdi, imm64 (str)
-        0x48, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rsi, imm64 (magic)
-        0x48, 0x89, 0x06, //       mov [rsi], rax
+        0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rcx, imm64 (str)
+        0x48, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rdx, imm64 (magic)
+        0x48, 0x89, 0x02, //       mov [rdx], rax
         0xFF, 0xD0, //             call rax
         0x48, 0x89, 0xEC, //       mov rsp, rbp
         0x5D, //                   pop rbp
         0x31, 0xC0, //             xor eax, eax
         0xC3, //                   ret
     ];
-    t[0..50].copy_from_slice(&init);
+    t[0..54].copy_from_slice(&init);
 
     // nkm_exit: magic = 0; kputs(str_exit); return 0;
-    let exit: [u8; 54] = [
+    let exit: [u8; 58] = [
         0x55, //                   push rbp
         0x48, 0x89, 0xE5, //       mov rbp, rsp
         0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20 (shadow space)
         0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rax, imm64 (kputs)
-        0x48, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rdi, imm64 (str)
-        0x48, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rsi, imm64 (magic)
-        0x48, 0xC7, 0x06, 0x00, 0x00, 0x00, 0x00, // mov qword [rsi], 0
+        0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rcx, imm64 (str)
+        0x48, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, // movabs rdx, imm64 (magic)
+        0x48, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00, // mov qword [rdx], 0
         0xFF, 0xD0, //             call rax
         0x48, 0x89, 0xEC, //       mov rsp, rbp
         0x5D, //                   pop rbp
         0x31, 0xC0, //             xor eax, eax
         0xC3, //                   ret
     ];
-    t[64..118].copy_from_slice(&exit);
+    t[64..122].copy_from_slice(&exit);
     t
 }
 
@@ -421,13 +431,15 @@ fn build_module(seedb: &[u8; 32], name: &str, deps: &[&str]) -> (Vec<u8>, [u8; 3
     // Relocations: the three addresses init needs, then exit's three.
     // `where` is an offset from the region base, and the text segment is
     // the first thing in the region, so the text offsets hold as-is.
+    // Every imm64 sits 4 bytes lower in the stub than it used to since
+    // the shadow-space sub was added ahead of them.
     let rels = [
-        (10u64, 0u32), // init: kputs    (movabs rax @8,  imm @10)
-        (20u64, 2u32), // init: str_init (movabs rdi @18, imm @20)
-        (30u64, 1u32), // init: magic    (movabs rsi @28, imm @30)
-        (74u64, 0u32), // exit: kputs
-        (84u64, 3u32), // exit: str_exit
-        (94u64, 1u32), // exit: magic
+        (14u64, 0u32), // init: kputs    (movabs rax @12, imm @14)
+        (24u64, 2u32), // init: str_init (movabs rcx @22, imm @24)
+        (34u64, 1u32), // init: magic    (movabs rdx @32, imm @34)
+        (78u64, 0u32), // exit: kputs
+        (88u64, 3u32), // exit: str_exit
+        (98u64, 1u32), // exit: magic
     ];
     for (i, r) in rels.iter().enumerate() {
         let o = rel_off + i * NKM_REL_SIZE;

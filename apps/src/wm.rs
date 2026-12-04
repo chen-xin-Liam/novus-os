@@ -506,6 +506,26 @@ impl Win {
         send(self.port, REQ_SURFACE_CREATE, 0, ipc::bytes_of(&s));
     }
 
+    /// Fit a packed ARGB surface below a client-area toolbar.
+    pub fn surface_fit(&self, handle: u32, top: i32, w: u32, h: u32) -> bool {
+        let s = SurfaceCreate { win: self.id, handle, x: 0, y: top, w, h, flags: 1, pad: 0 };
+        if send(self.port, REQ_SURFACE_CREATE, ipc::F_SYNC, ipc::bytes_of(&s)) != 0 {
+            return false;
+        }
+        // This request is issued from the key handler. Ignore asynchronous
+        // events here except close, which must terminate the blocked client.
+        while let Some(msg) = ipc::recv(0, true) {
+            if msg.ty == RSP_OK || msg.ty == RSP_ERR {
+                return msg.ty == RSP_OK;
+            }
+            if msg.ty == EV_CLOSE && ipc::read::<u32>(msg.payload()) == Some(self.id) {
+                self.destroy();
+                crate::sys::exit(0);
+            }
+        }
+        false
+    }
+
     pub fn surface_destroy(&self) {
         let w = self.id.to_le_bytes();
         send(self.port, REQ_SURFACE_DESTROY, 0, &w);

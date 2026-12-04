@@ -144,9 +144,10 @@ typedef struct __attribute__((packed)) {
 #define NOVU_OP_INSTALL  3u   /* install by uuid               */
 #define NOVU_OP_DEFER    4u   /* defer an optional/recommend   */
 #define NOVU_OP_IGNORE   5u   /* ignore an update              */
-#define NOVU_OP_ROLLBACK 6u   /* withdraw/rollback by uuid     */
+#define NOVU_OP_ROLLBACK 6u   /* rollback latest (optional UUID) */
 #define NOVU_OP_RETRY    7u   /* retry a failed update         */
 #define NOVU_OP_CONFIG   8u   /* read/write policy             */
+#define NOVU_OP_APPLY_LOCAL 9u /* verify/apply package at path   */
 
 typedef struct __attribute__((packed)) {
     UINT32 op;

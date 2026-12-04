@@ -2,10 +2,8 @@
 //!
 //! Reads the frozen 144-byte header (kernel/update.h), runs the 8-step
 //! verification pipeline (magic -> version -> uuid -> version range ->
-//! SHA-256 -> Ed25519 -> queue), and (on a writable volume) applies the
-//! manifest. The verification public key is the Ed25519 root key shared
-//! with tools/novupkg; in production this is loaded from
-//! /ProgramData/Security/certificates/update_root.pub.
+//! SHA-256 -> Ed25519 -> queue). The kernel independently verifies packages
+//! before applying them and stores rollback files on the installed root.
 
 use super::{to_str, Cmd, Shell, Sink};
 use super::crypto;
@@ -100,13 +98,6 @@ pub fn parse_header(b: &[u8]) -> Option<Header> {
     })
 }
 
-/* Whole-file SHA-256 with the self-referential fields excluded. */
-fn file_sha256(buf: &mut [u8]) -> [u8; 32] {
-    buf[0x48..0x68].fill(0); // file_sha256
-    buf[0x70..0x78].fill(0); // patch_uuid
-    crypto::sha256::sha256(buf)
-}
-
 /* 8-step verification. Returns the header on success. */
 pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
     let h = parse_header(buf).ok_or("truncated header")?;
@@ -117,29 +108,30 @@ pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
     if rd_u16(buf, 0x04) != 1 || rd_u16(buf, 0x06) != 0 {
         return Err("unsupported header version");
     }
-    let digest = file_sha256(buf);
-    if buf[0x70..0x78] != digest[0..8] {
+    let sig_off = h.sig_offset as usize;
+    if sig_off < HDR || h.sig_len != 64 || sig_off.checked_add(64) != Some(buf.len()) {
+        return Err("bad signature range");
+    }
+    let mut stored = [0u8; 32];
+    stored.copy_from_slice(&buf[0x48..0x68]);
+    buf[0x48..0x68].fill(0);
+    buf[0x70..0x78].fill(0);
+    let digest = crypto::sha256::sha256(&buf[..sig_off]);
+    buf[0x48..0x68].copy_from_slice(&stored);
+    buf[0x70..0x78].copy_from_slice(&h.uuid);
+    if h.uuid != digest[0..8] {
         return Err("uuid mismatch");
     }
     if h.target_os_ver != 0 && h.target_os_ver < CURRENT_OS_VER {
-        return Err("target OS version too new");
+        return Err("target OS version too old");
     }
     if h.min_compat_ver != 0 && h.min_compat_ver > CURRENT_OS_VER {
         return Err("min compatible version too new");
     }
-    let stored: [u8; 32] = {
-        let mut s = [0u8; 32];
-        s.copy_from_slice(&buf[0x48..0x68]);
-        s
-    };
     if stored != digest {
         return Err("SHA-256 mismatch");
     }
-    let sig = &buf[h.sig_offset as usize..(h.sig_offset + h.sig_len) as usize];
-    let sig: &[u8; 64] = match sig.try_into() {
-        Ok(s) => s,
-        Err(_) => return Err("bad signature length"),
-    };
+    let sig: &[u8; 64] = buf[sig_off..].try_into().map_err(|_| "bad signature range")?;
     if !crypto::ed25519::ed25519_verify(sig, &digest, &UPDATE_PUBKEY) {
         return Err("Ed25519 signature rejected");
     }
@@ -149,7 +141,7 @@ pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
 /* Scan a directory for update carriers and verify each. */
 fn scan_dir(_shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
     let path = to_str(dir);
-    let fd = match fs::open(path, false) {
+    let fd = match fs::opendir(path) {
         Some(f) => f,
         None => {
             out.write(b"update: cannot open ");
@@ -171,6 +163,10 @@ fn scan_dir(_shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
                 let mut full = [0u8; 255];
                 let base = if dir == b"/" { &b"/"[..] } else { dir };
                 let mut n = base.len();
+                if n + name.len() + 1 > full.len() {
+                    status = 1;
+                    continue;
+                }
                 full[..n].copy_from_slice(base);
                 if n > 0 && full[n - 1] != b'/' {
                     full[n] = b'/';
@@ -207,182 +203,72 @@ fn scan_dir(_shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
             None => break,
         }
     }
+    fs::close(fd);
     status
 }
 
 pub fn read_whole(path: &str, buf: &mut [u8]) -> usize {
-    let fd = match fs::open(path, false) {
-        Some(f) => f,
-        None => return 0,
-    };
+    let Some(stat) = fs::stat(path) else { return 0 };
+    if stat.size > buf.len() as u64 {
+        return 0;
+    }
+    let Some(fd) = fs::open(path, false) else { return 0 };
+    let len = stat.size as usize;
     let mut off = 0;
-    loop {
-        if off >= buf.len() {
-            break;
-        }
-        let n = fs::read(fd, &mut buf[off..]);
+    while off < len {
+        let end = (off + 4096).min(len);
+        let n = fs::read(fd, &mut buf[off..end]);
         if n <= 0 {
             break;
         }
         off += n as usize;
     }
-    off
+    fs::close(fd);
+    if off == len { len } else { 0 }
 }
 
-/* Apply a verified package: create parent directories, write/replace files. */
-fn apply(shell: &mut Shell, path: &[u8], out: &mut dyn Sink) -> i32 {
-    let mut buf = [0u8; 1 << 20];
-    let got = read_whole(to_str(path), &mut buf);
-    if got == 0 {
-        out.write(b"update: cannot read package\n");
+fn apply(shell: &Shell, path: &[u8], out: &mut dyn Sink) -> i32 {
+    let mut absolute = [0u8; 128];
+    let len = shell.abs_path(path, &mut absolute);
+    if len == 0 || len >= absolute.len() {
+        out.write(b"update: package path too long or invalid\n");
         return 1;
     }
-    let h = match verify(&mut buf[..got]) {
-        Ok(h) => h,
-        Err(e) => {
-            out.write(b"update: verify failed: ");
-            out.write(e.as_bytes());
-            out.write(b"\n");
-            return 1;
-        }
+    let rc = sys::update_apply_local(&absolute[..len]);
+    let message: &[u8] = match rc {
+        0 => b"update: applied; previous version saved\n",
+        -1 => b"update: requires a signed-in session and a writable installed NovusFS root\n",
+        -2 => b"update: invalid manifest\n",
+        -3 => b"update: package size or payload range invalid\n",
+        -5 => b"update: backup exceeds limits or memory is unavailable\n",
+        -7 => b"update: pending update; run update rollback\n",
+        -8 => b"update: signature or package verification failed\n",
+        _ => b"update: package read, storage or integrity check failed\n",
     };
-    let meta = &buf[h.meta_offset as usize..(h.meta_offset + h.meta_len) as usize];
-    let data_base = h.data_offset as usize;
-    let mut status = 0;
-    for line in meta.split(|&c| c == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(b"PUT ") {
-            // PUT <off> <len> <dst>
-            let parts: [&[u8]; 3] = match split_n(line, b' ', 3) {
-                Some(p) => p,
-                None => continue,
-            };
-            let off: usize = match parse_u32(parts[0]) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            let len: usize = match parse_u32(parts[1]) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            let dst = parts[2];
-            let start = data_base + off;
-            if start + len > got {
-                out.write(b"update: manifest offset out of range\n");
-                status = 1;
-                continue;
-            }
-            let parent = parent_of(dst);
-            if !mkdir_p(parent) {
-                out.write(b"update: cannot mkdir ");
-                out.write(parent);
-                out.write(b"\n");
-                status = 1;
-                continue;
-            }
-            if !shell.write_file(dst, &buf[start..start + len], false) {
-                out.write(b"update: write failed ");
-                out.write(dst);
-                out.write(b"\n");
-                status = 1;
-                continue;
-            }
-            out.write(b"  put ");
-            out.write(dst);
-            out.write(b"\n");
-        } else if line.starts_with(b"DEL ") {
-            out.write(b"  del ");
-            out.write(&line[4..]);
-            out.write(b" (unlink not yet wired)\n");
-        }
-    }
-    if status == 0 {
-        out.write(b"update: applied ");
-        out.write(h.name().as_bytes());
-        out.write(b"\n");
-    }
-    status
+    out.write(message);
+    if rc == 0 { 0 } else { 1 }
 }
 
-fn split_n(line: &[u8], sep: u8, n: usize) -> Option<[&[u8]; 3]> {
-    let mut parts = [&[][..]; 3];
-    let mut count = 0;
-    let mut start = 0;
-    let mut i = 0;
-    while i <= line.len() {
-        if i == line.len() || line[i] == sep {
-            if count == n {
-                return None;
-            }
-            parts[count] = &line[start..i];
-            count += 1;
-            start = i + 1;
-            if count == n {
-                // the rest of the line is the final field
-                if i < line.len() {
-                    parts[count - 1] = &line[start..line.len()];
-                }
-                return Some(parts);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_u32(b: &[u8]) -> Option<u32> {
-    let mut v: u32 = 0;
-    for &c in b {
-        if c < b'0' || c > b'9' {
-            return None;
-        }
-        v = v * 10 + (c - b'0') as u32;
-    }
-    Some(v)
-}
-
-fn parent_of(path: &[u8]) -> &[u8] {
-    let mut end = path.len();
-    while end > 0 && path[end - 1] != b'/' {
-        end -= 1;
-    }
-    if end == 0 {
-        return b"/";
-    }
-    &path[..end]
-}
-
-fn mkdir_p(path: &[u8]) -> bool {
-    if path == b"/" || path.is_empty() {
-        return true;
-    }
-    let mut i = 0;
-    while i < path.len() {
-        if path[i] == b'/' && i > 0 {
-            let comp = &path[..i];
-            let s = match core::str::from_utf8(comp) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            if !fs::mkdir(s) {
-                // may already exist
-            }
-        }
-        i += 1;
-    }
-    let s = match core::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return false,
+fn rollback(out: &mut dyn Sink, uuid: [u8; 8]) -> i32 {
+    let rc = sys::update_rollback(uuid);
+    let message: &[u8] = match rc {
+        0 => b"update: rolled back\n",
+        -1 => b"update: rollback requires a signed-in session and a writable installed NovusFS root\n",
+        -6 => b"update: no rollback backup\n",
+        -9 => b"update: backup belongs to a different update\n",
+        _ => b"update: could not restore backup or refresh integrity\n",
     };
-    fs::mkdir(s)
+    out.write(message);
+    if rc == 0 { 0 } else { 1 }
 }
 
 pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     if cmd.argc <= 1 {
         puts_help(out);
         return 0;
+    }
+    if cmd.argc == 2 && cmd.argv[1] == b"rollback" {
+        return rollback(out, [0; 8]);
     }
     let mut status = 0;
     let mut i = 1;
@@ -485,11 +371,7 @@ pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sin
         } else if a == b"--rollback" && i + 1 < cmd.argc {
             i += 1;
             if let Some(u) = parse_uuid(cmd.argv[i]) {
-                let rc = sys::update_rollback(u);
-                out.write(if rc == 0 { &b"rolled back\n"[..] } else { &b"rollback failed\n"[..] });
-                if rc != 0 {
-                    status = 1;
-                }
+                status |= rollback(out, u);
             } else {
                 out.write(b"update: bad uuid\n");
                 status = 1;
@@ -571,4 +453,5 @@ fn puts_help(out: &mut dyn Sink) {
     out.write(b"usage: update [--check [dir]] [--verify <file>] [--apply <file>]\n");
     out.write(b"              [--status] [--svc-check] [--list] [--defer <uuid>]\n");
     out.write(b"              [--rollback <uuid>] [--pubkey]\n");
+    out.write(b"       update rollback\n");
 }

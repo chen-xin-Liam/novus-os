@@ -132,6 +132,41 @@ void nd_selftest(void) {
   CHECK(pixel(&s, 60, 10) == ND_RGB(0, 0, 0), "clip outside");
   nd_surface_reset_clip(&s);
 
+  /* Damage region. The compositor presents these rectangles one by one, so
+   * the list must keep far-apart patches apart, fold overlaps, and never grow
+   * past its fixed size - a timer-interrupt compositor cannot allocate. */
+  {
+    nd_damage_t d;
+    nd_rect_t  b;
+    UINT32     i;
+
+    nd_damage_reset(&d);
+    nd_damage_add(&d, nd_rect(0, 0, 32, 32));
+    nd_damage_add(&d, nd_rect(900, 700, 32, 32));
+    CHECK(d.n == 2u, "damage keeps far rects apart");
+    CHECK(nd_damage_area(&d) == 2048u, "damage area is the sum");
+    b = nd_damage_bounds(&d);
+    CHECK(b.x == 0 && b.y == 0 && b.w == 932 && b.h == 732,
+          "damage bounds");
+
+    nd_damage_add(&d, nd_rect(4, 4, 8, 8)); /* inside the first */
+    CHECK(d.n == 2u, "damage drops a contained rect");
+
+    nd_damage_add(&d, nd_rect(28, 28, 12, 12)); /* touches it by 4 px */
+    CHECK(d.n == 2u, "damage merges a near neighbour");
+    CHECK(nd_damage_area(&d) == (UINT64)(40 * 40) + 1024u,
+          "damage merged area");
+
+    nd_damage_reset(&d);
+    for (i = 0u; i < 16u; i++) { /* more patches than the list holds */
+      nd_damage_add(&d, nd_rect((INT32)i * 60, (INT32)i * 40, 16, 16));
+    }
+    CHECK(d.n <= ND_DAMAGE_MAX, "damage list stays bounded");
+    CHECK(!nd_damage_empty(&d), "damage never empties itself");
+    nd_damage_reset(&d);
+    CHECK(nd_damage_empty(&d), "damage resets");
+  }
+
   /* line, circle, rounded rect */
   nd_clear(&s, ND_RGB(0, 0, 0));
   nd_line(&s, 10, 100, 50, 100, ND_RGB(0, 0, 255));
@@ -439,6 +474,62 @@ void nd_demo_banner(const char *text, UINT32 hold_ms) {
     nd_wait_ms(hold_ms);
   }
   nd_demo_paint(r);
+  nd_present(r);
+}
+
+/* B-55: the blue screen. Windows-shaped on purpose - deep blue, big ":(", one
+ * line that says what happened, the stop code, and the collecting-progress
+ * line - because a fatal stop is read by a human at arm's length, and the
+ * layout everybody already knows needs no explanation. Drawn with the same
+ * primitive calls the boot pages use, so it works with no window manager, no
+ * allocation, no font loading: a panic can happen anywhere, including inside
+ * the scheduler. */
+void nd_bsod(const char *code, const char *detail) {
+  nd_surface_t *c = nd_canvas();
+  nd_rect_t     r;
+  INT32         y;
+  UINT32        at = 0u;
+
+  if (c == 0) {
+    return; /* no framebuffer yet: the serial log is all there can be */
+  }
+  r = nd_rect(0, 0, c->w, c->h);
+  nd_fill_rect(c, r, ND_RGB(0x00, 0x5A, 0xB4));
+  nd_fill_rect(c, nd_rect(0, 0, c->w, 8u), ND_RGB(0x00, 0x3D, 0x7C));
+
+  nd_text(c, 32, 40, ":(", ND_RGB(0xFF, 0xFF, 0xFF), 6u);
+  nd_text_limit(c, 32, 150, "你的设备遇到问题，需要重新启动。系统已停止。",
+                (UINT32)(c->w - 64), ND_RGB(0xFF, 0xFF, 0xFF), 2u);
+  nd_text_limit(c, 32, 200,
+                "如果这是第一次看到这个画面，请重启；重复出现说明硬件或内核有问题。",
+                (UINT32)(c->w - 64), ND_RGB(0xDD, 0xEB, 0xFF), 1u);
+  nd_text_limit(c, 32, 240, "我们只收集某些错误信息，然后为你重新启动。",
+                (UINT32)(c->w - 64), ND_RGB(0xDD, 0xEB, 0xFF), 1u);
+
+  nd_text(c, 32, 300, "停止代码：", ND_RGB(0xFF, 0xFF, 0xFF), 2u);
+  nd_text_limit(c, 200, 302, (code != 0) ? code : "UNKNOWN",
+                (UINT32)(c->w - 232), ND_RGB(0xFF, 0xFF, 0xFF), 2u);
+
+  y = 356;
+  while (detail != 0 && detail[at] != '\0' &&
+         y + (INT32)(ND_CJK_H) < (INT32)c->h - 60) {
+    char   line[128];
+    UINT32 n = 0u;
+    UINT32 max_px = (UINT32)(c->w - 64);
+
+    while (detail[at] != '\0' && detail[at] != '\n' && n + 1u < sizeof(line)) {
+      line[n++] = detail[at++];
+    }
+    line[n] = '\0';
+    if (detail[at] == '\n') {
+      at++;
+    }
+    nd_text_limit(c, 32, y, line, max_px, ND_RGB(0xDD, 0xEB, 0xFF), 1u);
+    y += (INT32)ND_CJK_H + 4;
+  }
+
+  nd_text_limit(c, 32, (INT32)c->h - 44, "完成 0%　·　这一屏不会自行消失",
+                (UINT32)(c->w - 64), ND_RGB(0xCE, 0xE1, 0xFA), 1u);
   nd_present(r);
 }
 
@@ -2044,18 +2135,24 @@ void nd_demo_dispatch(const nd_event_t *ev) {
   }
 }
 
-int nd_demo_take_damage(nd_rect_t *out) {
+int nd_demo_take_damage_region(nd_damage_t *out) {
   if (!g_demo_ready) {
     return 0;
   }
-  return ng_take_damage(out);
+  return ng_take_damage_region(out);
 }
 
-int nd_demo_take_damage_list(nd_damage_t *out) {
-  if (!g_demo_ready) {
+int nd_demo_take_damage(nd_rect_t *out) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  if (!nd_demo_take_damage_region(&d)) {
     return 0;
   }
-  return ng_take_damage_list(out);
+  if (out != 0) {
+    *out = nd_damage_bounds(&d);
+  }
+  return 1;
 }
 
 void nd_demo_paint(nd_rect_t clip) {
@@ -2090,10 +2187,11 @@ void nd_demo_paint(nd_rect_t clip) {
  * one it moved into). Merging that into the widget damage is what erases
  * the old arrow: it is repainted from the scene, not patched over. */
 void nd_demo_tick(void) {
-  nd_rect_t  d;
-  nd_rect_t  cd;
-  int        have = 0;
-  nd_event_t ev;
+  nd_damage_t dmg;
+  nd_rect_t   cd;
+  nd_event_t  ev;
+  nd_rect_t   bounds;
+  UINT32      i;
   static int timeline_logged;
   static UINT32 frame_seq;
   UINT64 t0;
@@ -2113,27 +2211,41 @@ void nd_demo_tick(void) {
     }
     nd_demo_dispatch(&ev);
   }
-  if (nd_demo_take_damage(&d)) {
-    have = 1;
-  }
+  nd_damage_reset(&dmg);
+  nd_demo_take_damage_region(&dmg);
   if (nd_cursor_take_damage(&cd)) {
-    d = have ? nd_rect_union(d, cd) : cd;
-    have = 1;
+    nd_damage_add(&dmg, cd);
   }
-  if (have) {
-    d = nd_rect_intersect(d, nd_rect(0, 0, nd_canvas()->w, nd_canvas()->h));
-    if (!nd_rect_empty(d)) {
-      t0 = nd_tsc();
-      nd_demo_paint(d);
-      nd_present(d);
-      frame_seq++;
-      /* One line per steady-state frame is too much serial traffic; the
-       * running counters in nd_present() cover the rest. Large repaints and
-       * every 60th frame are enough to see a regression. */
-      if (d.w * d.h >= 0x100000 || (frame_seq % 60u) == 0u) {
-        nd_frame_timing("tick", t0, nd_tsc(),
-                        (UINT32)d.w, (UINT32)d.h);
+  if (!nd_damage_empty(&dmg)) {
+    UINT32 i;
+    UINT32 k = 0u;
+
+    for (i = 0u; i < dmg.n; i++) {
+      nd_rect_t r = nd_rect_intersect(dmg.r[i],
+                                      nd_rect(0, 0, nd_canvas()->w,
+                                              nd_canvas()->h));
+
+      if (!nd_rect_empty(r)) {
+        dmg.r[k] = r;
+        k++;
       }
+    }
+    dmg.n = k;
+  }
+  if (!nd_damage_empty(&dmg)) {
+    bounds = nd_damage_bounds(&dmg);
+    t0 = nd_tsc();
+    for (i = 0u; i < dmg.n; i++) {
+      nd_demo_paint(dmg.r[i]);
+    }
+    nd_present_region(&dmg);
+    frame_seq++;
+    /* One line per steady-state frame is too much serial traffic; the
+     * running counters in nd_present() cover the rest. Large repaints and
+     * every 60th frame are enough to see a regression. */
+    if (bounds.w * bounds.h >= 0x100000 || (frame_seq % 60u) == 0u) {
+      nd_frame_timing("tick", t0, nd_tsc(),
+                      (UINT32)bounds.w, (UINT32)bounds.h);
     }
   }
 }
@@ -2154,12 +2266,12 @@ int nd_demo_ready(void) { return 0; }
 
 void nd_demo_dispatch(const nd_event_t *ev) { (void)ev; }
 
-int nd_demo_take_damage(nd_rect_t *out) {
+int nd_demo_take_damage_region(nd_damage_t *out) {
   (void)out;
   return 0;
 }
 
-int nd_demo_take_damage_list(nd_damage_t *out) {
+int nd_demo_take_damage(nd_rect_t *out) {
   (void)out;
   return 0;
 }

@@ -31,6 +31,7 @@
 #include "i2c_hid.h"
 #include "nd.h"
 #include "nd_input.h"
+#include "hid.h"
 
 /* ---- DesignWare I2C master registers (offsets from BAR0) -------------- */
 #define DW_IC_CON            0x00u
@@ -85,20 +86,7 @@
 #define HID_DATA_REG         0x0006u
 #define HID_REPORT_DESC_REG  0x0020u
 
-#define IHID_MAX_FIELDS      12u
 #define IHID_MAX_REPORT      16u
-
-typedef struct {
-  UINT8  id;          /* report id this field lives in, 0 for the plain one */
-  UINT8  kind;        /* 1 = X, 2 = Y, 3 = tip switch, 4 = button 1..3 */
-  UINT8  page;        /* usage page of the element */
-  UINT16 usage;       /* usage of the element */
-  UINT32 bit_off;     /* bit offset inside the report payload */
-  UINT32 size;        /* bits per element (8, 16, ...) */
-  UINT32 count;       /* elements in this field */
-  INT32  lmin;
-  INT32  lmax;
-} ihid_field_t;
 
 static struct {
   int      state;          /* -1 unprobed, 0 failed, 1 polling */
@@ -113,17 +101,17 @@ static struct {
   UINT16   data_reg;
   UINT32   vendor;
   UINT32   product;
-  ihid_field_t f[IHID_MAX_FIELDS];
-  UINT32   nf;
-  int      have_x;
-  int      have_y;
-  int      have_tip;
-  UINT8    report_size;    /* bytes the largest report of interest occupies */
+  /* The report descriptor is parsed by the shared HID parser, the same one
+   * the USB side uses, so a Precision Touchpad here and a USB touch pad
+   * decode through one implementation. */
+  hid_layout_t layout;
+  hid_contact_t contact[HID_MAX_CONTACTS];
   UINT32   fails;
   UINT32   buses;          /* serial-bus controllers the PCI scan found */
   INT32    last_x;         /* last absolute position reported, screen space */
   INT32    last_y;
   UINT8    last_buttons;
+  UINT32   reports;        /* reports carrying a contact, for the log */
   UINT8    buf[64];
   UINT8    rd[256];
 } g_ih;
@@ -302,182 +290,7 @@ static int ih_read_reg(UINT16 reg, UINT8 *out, UINT32 len) {
   return dw_xfer(g_ih.base, g_ih.addr, cmd, 2u, out, len);
 }
 
-/* Pull one element out of a report. HID packs fields little-endian from the
- * start of the report payload (after the report id byte). */
-static UINT32 ih_value(const UINT8 *rep, UINT32 len, const ihid_field_t *f,
-                       UINT32 elem) {
-  UINT32 bit = f->bit_off + elem * f->size;
-  UINT32 v = 0u;
-  UINT32 i;
-
-  for (i = 0u; i < f->size; i++) {
-    UINT32 b = bit + i;
-    UINT32 byte = b >> 3;
-    UINT32 bit_in_byte = b & 7u;
-
-    if (byte >= len) {
-      return v;
-    }
-    if (((rep[byte] >> bit_in_byte) & 1u) != 0u) {
-      v |= (1u << i);
-    }
-  }
-  /* Sign-extend when the logical range starts below zero. */
-  if (f->lmin < 0 && f->size < 32u && f->size > 0u) {
-    UINT32 sign = 1u << (f->size - 1u);
-
-    if ((v & sign) != 0u) {
-      v |= ~((sign << 1) - 1u);
-    }
-  }
-  return v;
-}
-
 /* ---- report descriptor ------------------------------------------------- */
-
-typedef struct {
-  UINT32 usage_page;
-  UINT32 lmin;
-  UINT32 lmax;
-  INT32  slmin;
-  INT32  slmax;
-  UINT32 size;
-  UINT32 count;
-  UINT32 id;
-  UINT32 usages[4];
-  UINT32 nusages;
-  UINT32 bit[8];      /* running bit offset per report id */
-} ih_desc_t;
-
-static void ih_add_field(ih_desc_t *d, UINT32 bit_off) {
-  UINT32 i;
-
-  if (g_ih.nf >= IHID_MAX_FIELDS) {
-    return;
-  }
-  for (i = 0u; i < d->nusages && i < 4u; i++) {
-    UINT32 page = d->usages[i] >> 16;
-    UINT32 usage = d->usages[i] & 0xFFFFu;
-    ihid_field_t *f = &g_ih.f[g_ih.nf];
-    UINT8 kind = 0u;
-
-    if (page == 0x01u && usage == 0x30u) {
-      kind = 1u; /* Generic Desktop X */
-    } else if (page == 0x01u && usage == 0x31u) {
-      kind = 2u; /* Generic Desktop Y */
-    } else if (page == 0x0Du && usage == 0x42u) {
-      kind = 3u; /* Digitizer tip switch */
-    } else if (page == 0x09u && usage >= 0x01u && usage <= 0x03u) {
-      kind = (UINT8)(3u + usage); /* button 1..3 -> kinds 4..6 */
-    }
-    if (kind == 0u) {
-      continue;
-    }
-    f->id = (UINT8)d->id;
-    f->kind = kind;
-    f->page = (UINT8)page;
-    f->usage = (UINT16)usage;
-    f->bit_off = bit_off + i * d->size;
-    f->size = d->size;
-    f->count = 1u;
-    f->lmin = d->slmin;
-    f->lmax = d->slmax;
-    g_ih.nf++;
-    if (kind == 1u) {
-      g_ih.have_x = 1;
-    } else if (kind == 2u) {
-      g_ih.have_y = 1;
-    } else if (kind == 3u) {
-      g_ih.have_tip = 1;
-    }
-  }
-}
-
-/* Scan a HID report descriptor just far enough to place X, Y, the tip switch
- * and the three buttons in the report payload. Anything it does not know is
- * skipped by its declared size, which is what makes a full descriptor
- * survivable. */
-static void ih_parse_desc(const UINT8 *p, UINT32 len) {
-  ih_desc_t d;
-  UINT32 i = 0u;
-
-  memset(&d, 0, sizeof(d));
-  g_ih.nf = 0u;
-  g_ih.have_x = 0;
-  g_ih.have_y = 0;
-  g_ih.have_tip = 0;
-
-  while (i < len) {
-    UINT8  prefix = p[i];
-    UINT32 size = (UINT32)(prefix & 0x03u);
-    UINT32 type = (UINT32)((prefix >> 2) & 0x03u);
-    UINT32 tag = (UINT32)(prefix >> 4);
-    UINT32 data = 0u;
-    UINT32 width = (size == 3u) ? 4u : size;
-    UINT32 k;
-
-    i++;
-    if (i + width > len) {
-      break;
-    }
-    for (k = 0u; k < width; k++) {
-      data |= (UINT32)p[i + k] << (8u * k);
-    }
-    i += width;
-
-    if (type == 1u) { /* global */
-      switch (tag) {
-        case 0x0u: d.usage_page = data; break;
-        case 0x1u: d.slmin = (INT32)data; if (size == 1u && (data & 0x80u)) { d.slmin = (INT32)(data | 0xFFFFFF00u); } d.lmin = (UINT32)d.slmin; break;
-        case 0x2u: d.slmax = (INT32)data; if (size == 1u && (data & 0x80u)) { d.slmax = (INT32)(data | 0xFFFFFF00u); } d.lmax = (UINT32)d.slmax; break;
-        case 0x7u: d.size = data; break;
-        case 0x8u: d.id = data; break;
-        case 0x9u: d.count = data; break;
-        default: break;
-      }
-    } else if (type == 2u) { /* local */
-      if (tag == 0x0u) { /* usage */
-        if (d.nusages < 4u) {
-          /* A 4-byte usage carries the page in its high half; a short one
-           * inherits the current usage page. */
-          if (size == 2u) {
-            d.usages[d.nusages++] = (d.usage_page << 16) | (data & 0xFFFFu);
-          } else {
-            d.usages[d.nusages++] = data;
-          }
-        }
-      }
-    } else if (type == 0u) { /* main */
-      if (tag == 0x8u) { /* input */
-        UINT32 bits = d.size * d.count;
-        UINT32 base = d.bit[d.id & 7u];
-
-        ih_add_field(&d, base);
-        d.bit[d.id & 7u] = base + bits;
-        d.nusages = 0u;
-        if ((UINT32)((base + bits + 7u) / 8u) > (UINT32)g_ih.report_size) {
-          g_ih.report_size = (UINT8)((base + bits + 7u) / 8u);
-        }
-      } else if (tag == 0x9u || tag == 0xBu) { /* output / feature */
-        d.bit[d.id & 7u] += d.size * d.count;
-        d.nusages = 0u;
-      } else if (tag == 0xAu) { /* collection */
-        d.nusages = 0u;
-      } else if (tag == 0xCu) { /* end collection */
-        d.nusages = 0u;
-      }
-    }
-  }
-  /* The report id byte itself is not part of the payload. */
-  if (g_ih.report_size < 2u) {
-    g_ih.report_size = 4u;
-  }
-  if (g_ih.report_size + 1u > g_ih.max_input) {
-    g_ih.report_size = (UINT8)(g_ih.max_input > 1u ? g_ih.max_input - 1u : 4u);
-  }
-}
-
-/* ---- device bring-up --------------------------------------------------- */
 
 /* Read the 30-byte HID descriptor and keep the registers it names. */
 static int ih_read_descriptor(void) {
@@ -518,11 +331,23 @@ static int ih_read_descriptor(void) {
 }
 
 static int ih_read_report_desc(void) {
+  int parsed;
+
   if (ih_read_reg(g_ih.rep_desc_reg, g_ih.rd,
                   (UINT32)g_ih.rep_desc_len) != 0) {
     return -1;
   }
-  ih_parse_desc(g_ih.rd, (UINT32)g_ih.rep_desc_len);
+  parsed = hid_parse_report(g_ih.rd, (UINT32)g_ih.rep_desc_len, &g_ih.layout);
+  if (parsed != 1) {
+    kputs("[I2C] report descriptor is not a pointer (");
+    ih_dec((UINT32)parsed);
+    kputs("), usage page ");
+    kputs_hex(g_ih.layout.app_page);
+    kputs(" usage ");
+    kputs_hex(g_ih.layout.app_usage);
+    kputs("\n");
+    return -1;
+  }
   return 0;
 }
 
@@ -546,12 +371,8 @@ static void ih_power_on(void) {
 static int ih_probe_one(UINT64 base, UINT8 addr) {
   g_ih.base = base;
   g_ih.addr = addr;
-  memset(&g_ih.f, 0, sizeof(g_ih.f));
-  g_ih.nf = 0u;
-  g_ih.report_size = 0u;
-  g_ih.have_x = 0;
-  g_ih.have_y = 0;
-  g_ih.have_tip = 0;
+  memset(&g_ih.layout, 0, sizeof(g_ih.layout));
+  g_ih.reports = 0u;
 
   if (ih_read_descriptor() != 0) {
     return -1;
@@ -559,8 +380,9 @@ static int ih_probe_one(UINT64 base, UINT8 addr) {
   if (ih_read_report_desc() != 0) {
     return -1;
   }
-  /* A device with no X/Y field in its report descriptor is not a pointer. */
-  if (g_ih.have_x == 0 && g_ih.have_y == 0) {
+  /* A descriptor with neither a pointer nor a touch collection is not
+   * something the cursor can use. */
+  if (g_ih.layout.mouse == 0u && g_ih.layout.touch == 0u) {
     return -1;
   }
   ih_power_on();
@@ -671,12 +493,14 @@ int i2c_hid_init(void) {
       ih_dec(g_ih.rep_desc_len);
       kputs(" bytes, input reg=");
       ih_dec(g_ih.input_reg);
-      kputs(", X=");
-      ih_dec((UINT32)g_ih.have_x);
-      kputs(" Y=");
-      ih_dec((UINT32)g_ih.have_y);
-      kputs(" tip=");
-      ih_dec((UINT32)g_ih.have_tip);
+      kputs(", touch=");
+      ih_dec((UINT32)g_ih.layout.touch);
+      kputs(" contacts=");
+      ih_dec((UINT32)g_ih.layout.touch_count);
+      kputs(" report id=");
+      ih_dec((UINT32)g_ih.layout.report_id);
+      kputs(" bytes=");
+      ih_dec(hid_report_bytes(&g_ih.layout));
       kputs("\n");
       return 1;
     }
@@ -707,41 +531,21 @@ int i2c_hid_init(void) {
 }
 
 /* ---- polling ----------------------------------------------------------- */
-
-static UINT8 ih_buttons(const UINT8 *rep, UINT32 len) {
-  UINT8 buttons = 0u;
-  UINT32 i;
-
-  for (i = 0u; i < g_ih.nf; i++) {
-    const ihid_field_t *f = &g_ih.f[i];
-
-    if (f->kind == 3u) { /* tip switch: contact down -> left button */
-      if (ih_value(rep, len, f, 0u) != 0u) {
-        buttons |= ND_BUTTON_LEFT;
-      }
-    } else if (f->kind >= 4u && f->kind <= 6u) {
-      if (ih_value(rep, len, f, 0u) != 0u) {
-        if (f->kind == 4u) {
-          buttons |= ND_BUTTON_LEFT;
-        } else if (f->kind == 5u) {
-          buttons |= ND_BUTTON_RIGHT;
-        } else {
-          buttons |= ND_BUTTON_MIDDLE;
-        }
-      }
-    }
-  }
-  return buttons;
-}
-
+/* The pad reports absolute positions; the input layer takes deltas. The
+ * lowest-numbered contact that is down carries the pointer, a lifted finger
+ * releases the left button in place, and the physical buttons that share the
+ * report pass through untouched. */
 static void ih_feed_report(const UINT8 *rep, UINT32 len) {
   const nd_display_t *d = nd_display();
   UINT32 w = 1024u;
   UINT32 h = 768u;
+  const hid_contact_map_t *cm;
+  INT32  range_x;
+  INT32  range_y;
   INT32  sx;
   INT32  sy;
-  UINT8  buttons;
-  UINT32 i;
+  UINT8  buttons = 0u;
+  int    n;
 
   if (d != 0 && d->available != 0u) {
     w = d->width;
@@ -750,30 +554,31 @@ static void ih_feed_report(const UINT8 *rep, UINT32 len) {
   if (w == 0u || h == 0u) {
     return;
   }
-  if (g_ih.have_x == 0 || g_ih.have_y == 0) {
+  n = hid_decode_touch(&g_ih.layout, rep, len, g_ih.contact,
+                       HID_MAX_CONTACTS, &buttons);
+  buttons = (UINT8)(buttons & (ND_BUTTON_RIGHT | ND_BUTTON_MIDDLE));
+  if (n > 0) {
+    buttons |= ND_BUTTON_LEFT;
+    g_ih.reports++;
+  }
+  if (n <= 0) {
+    if (g_ih.last_x >= 0 && g_ih.last_y >= 0 &&
+        buttons != g_ih.last_buttons) {
+      nd_input_feed_mouse_src(ND_INPUT_SRC_TOUCHPAD, 0, 0, buttons, 1);
+      g_ih.last_buttons = buttons;
+    }
     return;
   }
-  sx = 0;
-  sy = 0;
-  for (i = 0u; i < g_ih.nf; i++) {
-    const ihid_field_t *f = &g_ih.f[i];
-    UINT32 v;
-    INT32  range;
-
-    if (f->kind != 1u && f->kind != 2u) {
-      continue;
-    }
-    v = ih_value(rep, len, f, 0u);
-    range = f->lmax - f->lmin;
-    if (range == 0) {
-      continue;
-    }
-    if (f->kind == 1u) {
-      sx = (INT32)(((INT32)v - f->lmin) * (INT32)(w - 1u) / range);
-    } else {
-      sy = (INT32)(((INT32)v - f->lmin) * (INT32)(h - 1u) / range);
-    }
+  cm = &g_ih.layout.contact[g_ih.contact[0].slot];
+  range_x = cm->x_max - cm->x_min;
+  range_y = cm->y_max - cm->y_min;
+  if (range_x <= 0 || range_y <= 0) {
+    return;
   }
+  sx = (INT32)(((UINT64)(UINT32)(g_ih.contact[0].x - cm->x_min) *
+                (UINT64)(w - 1u)) / (UINT64)range_x);
+  sy = (INT32)(((UINT64)(UINT32)(g_ih.contact[0].y - cm->y_min) *
+                (UINT64)(h - 1u)) / (UINT64)range_y);
   if (sx < 0) {
     sx = 0;
   }
@@ -787,7 +592,6 @@ static void ih_feed_report(const UINT8 *rep, UINT32 len) {
     sy = (INT32)(h - 1u);
   }
 
-  buttons = ih_buttons(rep, len);
   if (g_ih.last_x < 0 || g_ih.last_y < 0) {
     g_ih.last_x = sx;
     g_ih.last_y = sy;

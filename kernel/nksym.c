@@ -19,6 +19,8 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "blkdev.h"
+#include "mm.h"
+#include "panic.h"
 #include "../../lib/novuslib_rs.h"
 
 /* Sorted by name so the log reads in order; lookup is a linear scan,
@@ -87,6 +89,30 @@ VOID *nksym_lookup(const char *name) {
     }
   }
   return NULL;
+}
+
+const char *nksym_nearest(UINT64 address, UINT64 *offset) {
+  /* Diagnostic entries do not become NKM exports. */
+  static const nksym_t diagnostic[] = {
+      {"kpanic", (VOID *)kpanic},
+      {"mm_init", (VOID *)mm_init},
+      {"mm_selftest", (VOID *)mm_selftest},
+  };
+  const char *name = NULL;
+  UINT64 distance = 4096u;
+  UINTN i;
+
+  for (i = 0; i < NKSYM_COUNT + sizeof(diagnostic) / sizeof(diagnostic[0]); i++) {
+    const nksym_t *symbol = i < NKSYM_COUNT ? &nksym_table[i]
+                                           : &diagnostic[i - NKSYM_COUNT];
+    UINT64 start = (UINT64)(UINTN)symbol->addr;
+    if (address >= start && address - start < distance) {
+      distance = address - start;
+      name = symbol->name;
+    }
+  }
+  if (offset != NULL) *offset = name != NULL ? distance : 0u;
+  return name;
 }
 
 void nksym_selftest(void) {

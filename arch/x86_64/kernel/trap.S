@@ -205,11 +205,23 @@ isr_common:
     pushq   %r14
     pushq   %r15
 
+    /* Preserve FP/SIMD across a scheduling trap from ring 3. */
+    testb   $3, 144(%rsp)       /* trap_frame_t.cs */
+    jz      1f
+    movq    sched_user_fx(%rip), %rdx
+    fxsave64 (%rdx)
+1:
+    cld                        /* C ABI requires DF clear; iretq restores it */
     movq    %rsp, %rcx          /* frame * (MS x64 ABI: first arg in RCX) */
+    andq    $-16, %rsp
     subq    $32, %rsp           /* shadow space */
     call    trap_dispatch
-    addq    $32, %rsp
     movq    %rax, %rsp          /* the frame to resume, possibly another task */
+    testb   $3, 144(%rsp)
+    jz      1f
+    movq    sched_user_fx(%rip), %rdx
+    fxrstor64 (%rdx)
+1:
 
     popq    %r15
     popq    %r14
@@ -236,6 +248,8 @@ isr_common:
  * that does not exist. */
     .globl  sched_enter
 sched_enter:
+    movq    sched_user_fx(%rip), %rdx
+    fxrstor64 (%rdx)
     movq    %rcx, %rsp
     popq    %r15
     popq    %r14

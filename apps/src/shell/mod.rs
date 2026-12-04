@@ -17,6 +17,7 @@
 #![allow(dead_code)]
 
 pub mod cmds;
+mod search;
 pub mod parse;
 pub mod path;
 pub mod update;

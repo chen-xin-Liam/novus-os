@@ -128,31 +128,35 @@ void ng_damage_widget(ng_widget_t *w) {
   }
 }
 
-int ng_take_damage(nd_rect_t *out) {
-  nd_rect_t d;
-
-  if (!g_ready) {
-    return 0;
-  }
-  d = g_ctx.damage.n > 0 ? g_ctx.damage.r[0] : nd_rect(0, 0, 0, 0);
-  nd_damage_reset(&g_ctx.damage);
-  if (nd_rect_empty(d)) {
+int ng_take_damage_region(nd_damage_t *out) {
+  if (!g_ready || g_ctx.damage.n == 0u) {
     return 0;
   }
   if (out != 0) {
-    *out = d;
+    UINT32 i;
+
+    for (i = 0u; i < g_ctx.damage.n; i++) {
+      nd_damage_add(out, g_ctx.damage.r[i]);
+    }
+  }
+  nd_damage_reset(&g_ctx.damage);
+  return 1;
+}
+
+int ng_take_damage(nd_rect_t *out) {
+  nd_damage_t d;
+
+  nd_damage_reset(&d);
+  if (!ng_take_damage_region(&d)) {
+    return 0;
+  }
+  if (out != 0) {
+    *out = nd_damage_bounds(&d);
   }
   return 1;
 }
 
-int ng_take_damage_list(nd_damage_t *out) {
-  if (!g_ready || out == 0) {
-    return 0;
-  }
-  *out = g_ctx.damage;
-  nd_damage_reset(&g_ctx.damage);
-  return out->n;
-}
+
 
 void ng_theme_apply(void) {
   if (!g_ready) {

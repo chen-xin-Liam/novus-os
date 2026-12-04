@@ -12,6 +12,10 @@
 #include "vm.h"
 #include "mm.h"
 #include "pmm.h"
+#if CONFIG_NOVUS_SMEP_SMAP
+#include "cpu.h"
+#include "irq.h"
+#endif
 
 #define PTE_P 0x0000000000000001ULL
 #define PTE_W 0x0000000000000002ULL
@@ -21,6 +25,7 @@
  * vidmem object. free_user_leafs() must clear the PTE but must not hand the
  * frame back to the PMM, or a process exit would invalidate a buffer the
  * compositor still maps. */
+#define PTE_ANON 0x0000000000000400ULL
 #define PTE_SHARED 0x0000000000000800ULL
 #define PTE_ADDR4K 0x000FFFFFFFFFF000ULL
 #define PTE_ADDR2M 0x000FFFFFFFE00000ULL
@@ -79,6 +84,22 @@ static UINT64 clone_table(vm_space_t *sp, UINT64 old_phys) {
   return new_phys;
 }
 
+#if CONFIG_NOVUS_ASLR
+/* One page-aligned offset in a 16 MiB window. TSC is available on x86-64.
+ * The sequence also varies offsets for spaces created in rapid succession. */
+UINT32 vm_aslr_offset(void) {
+  static UINT64 sequence;
+  UINT32 lo, hi;
+  UINT64 x;
+
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  x = (((UINT64)hi << 32) | lo) + (++sequence * 0x9e3779b97f4a7c15ULL);
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return (UINT32)((x ^ (x >> 31)) & 4095u) * 4096u;
+}
+#endif
+
 int vm_space_create(vm_space_t *out) {
   /* The template is the kernel's own PML4, never "the CR3 that happens to
    * be loaded": a space created from a syscall or the timer tick runs on
@@ -136,6 +157,9 @@ int vm_space_create(vm_space_t *out) {
   }
 
   out->pml4_phys = pml4_phys;
+#if CONFIG_NOVUS_ASLR
+  out->anon_offset = vm_aslr_offset();
+#endif
   return 0;
 }
 
@@ -155,6 +179,10 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   UINT64 *pdpt, *pd, *pt;
 
   if ((va & 0xFFFULL) != 0 || (phys & 0xFFFULL) != 0) {
+    return -1;
+  }
+  if ((va >= VM_ANON_BASE && va < VM_ANON_BASE + VM_ANON_WINDOW) !=
+      ((prot & VM_PROT_ANON) != 0u)) {
     return -1;
   }
   /* A process lives in the lower half. Refusing the rest keeps the kernel
@@ -253,11 +281,91 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   if ((prot & VM_PROT_SHARED) != 0u) {
     pt[i1] |= PTE_SHARED;
   }
+  if ((prot & VM_PROT_ANON) != 0u) {
+    pt[i1] |= PTE_ANON;
+  }
   if ((prot & VM_PROT_EXEC) == 0u) {
     pt[i1] |= PTE_NX;
   }
 
   __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+  return 0;
+}
+
+/* Only anonymous mappings may occupy this reserved window. */
+static UINT64 *anon_leaf(vm_space_t *sp, UINT64 va) {
+  UINT64 e = table(sp->pml4_phys)[(va >> 39) & 511u];
+
+  if (!(e & PTE_P)) return NULL;
+  e = table(e & PTE_ADDR4K)[(va >> 30) & 511u];
+  if (!(e & PTE_P) || (e & PTE_PS)) return NULL;
+  e = table(e & PTE_ADDR4K)[(va >> 21) & 511u];
+  if (!(e & PTE_P) || (e & PTE_PS)) return NULL;
+  return &table(e & PTE_ADDR4K)[(va >> 12) & 511u];
+}
+
+static void anon_release(vm_space_t *sp, UINT64 begin, UINT64 end) {
+  for (UINT64 va = begin; va < end; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+    UINT64 phys = *leaf & PTE_ADDR4K;
+
+    *leaf = 0;
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+    pmm_free_page((void *)(UINTN)phys);
+  }
+}
+
+INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
+  UINT64 begin = VM_ANON_BASE;
+  UINT64 va;
+  UINT64 run = 0;
+
+  if (len == 0u || len > VM_ANON_MAX_LEN || (prot != 1u && prot != 3u)) {
+    return -1;
+  }
+#if CONFIG_NOVUS_ASLR
+  begin += sp->anon_offset;
+#endif
+  len = (len + 4095u) & ~4095ULL;
+  for (va = begin; va < begin + VM_ANON_MAX_LEN; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+
+    run = (leaf != NULL && (*leaf & PTE_P)) ? 0u : run + 4096u;
+    if (run == len) break;
+  }
+  if (run != len) return -1;
+  begin = va + 4096u - len;
+  for (va = begin; va < begin + len; va += 4096u) {
+    void *page = pmm_alloc_page();
+    UINT64 phys = (UINT64)(UINTN)page;
+
+    if (page != NULL) {
+      memset(phys_to_virt(phys), 0, 4096);
+      if (vm_user_map(sp, va, phys,
+                      VM_PROT_USER | VM_PROT_ANON | (UINT32)(prot & 2u)) == 0)
+        continue;
+      pmm_free_page(page);
+    }
+    anon_release(sp, begin, va);
+    return -1;
+  }
+  return (INT64)begin;
+}
+
+int vm_anon_unmap(vm_space_t *sp, UINT64 addr, UINT64 len) {
+  if (len == 0u || len > VM_ANON_MAX_LEN || (addr & 4095u) != 0u ||
+      addr < VM_ANON_BASE || addr >= VM_ANON_BASE + VM_ANON_WINDOW) {
+    return -1;
+  }
+  len = (len + 4095u) & ~4095ULL;
+  if (len > VM_ANON_BASE + VM_ANON_WINDOW - addr) return -1;
+  for (UINT64 va = addr; va < addr + len; va += 4096u) {
+    UINT64 *leaf = anon_leaf(sp, va);
+
+    if (leaf == NULL || (*leaf & (PTE_P | PTE_ANON)) != (PTE_P | PTE_ANON))
+      return -1;
+  }
+  anon_release(sp, addr, addr + len);
   return 0;
 }
 
@@ -310,6 +418,26 @@ int vm_user_access(vm_space_t *sp, UINT64 va, int write) {
   return 1;
 }
 
+#if CONFIG_NOVUS_SMEP_SMAP
+int vm_smap_copy_active(UINT64 cr3, UINT64 va, void *buf, UINT64 len,
+                        int to_user) {
+  void *user = (void *)(UINTN)va;
+  void *dst = to_user ? user : buf;
+  const void *src = to_user ? buf : user;
+  UINT64 flags;
+
+  if ((cpu_read_cr4() & CPU_CR4_SMAP) == 0u ||
+      ((mm_get_cr3() ^ cr3) & ~0xfffULL) != 0u) return 0;
+  /* Keep interrupts disabled for the exact user-memory access. No C
+   * function, validation, logging or scheduler code runs with AC set. */
+  flags = irq_save();
+  __asm__ volatile("stac; rep movsb; clac"
+                   : "+D"(dst), "+S"(src), "+c"(len) : : "memory", "cc");
+  irq_restore(flags);
+  return 1;
+}
+#endif
+
 void vm_switch_cr3(UINT64 cr3) {
   if ((mm_get_cr3() & ~0xFFFULL) == (cr3 & ~0xFFFULL)) {
     return;
@@ -328,7 +456,7 @@ void vm_switch_cr3(UINT64 cr3) {
  * either the kernel's own map or another process's table, and a leaf with
  * US=1 found there is not ours to free - that shortcut is exactly what
  * used to release an unrelated process's code page and zero its PTE. */
-static UINT32 free_user_leafs(vm_space_t *sp) {
+static INT32 walk_user_leafs(vm_space_t *sp, vm_space_t *copy) {
   UINT64 *pml4;
   UINT32  i4, i3, i2, i1, n = 0;
 
@@ -368,6 +496,24 @@ static UINT32 free_user_leafs(vm_space_t *sp) {
         pt = table(pd[i2] & PTE_ADDR4K);
         for (i1 = 0; i1 < 512u; i1++) {
           if ((pt[i1] & PTE_P) != 0 && (pt[i1] & PTE_U) != 0) {
+            if (copy != NULL) {
+              UINT64 va = ((UINT64)i4 << 39) | ((UINT64)i3 << 30) |
+                          ((UINT64)i2 << 21) | ((UINT64)i1 << 12);
+              UINT64 entry = pt[i1];
+              void *page = pmm_alloc_page();
+              UINT32 prot = VM_PROT_USER | (UINT32)(entry & PTE_W);
+
+              if (page == NULL) return -1;
+              if (!(entry & PTE_NX)) prot |= VM_PROT_EXEC;
+              if (entry & PTE_ANON) prot |= VM_PROT_ANON;
+              memcpy(phys_to_virt((UINT64)(UINTN)page),
+                     phys_to_virt(entry & PTE_ADDR4K), 4096);
+              if (vm_user_map(copy, va, (UINT64)(UINTN)page, prot) != 0) {
+                pmm_free_page(page);
+                return -1;
+              }
+              continue;
+            }
             /* Shared vidmem pages are owned by a vidmem object, which frees
              * them once the last handle reference is gone. Clearing the PTE
              * here is enough: a dying process drops its view, not the frame. */
@@ -382,6 +528,18 @@ static UINT32 free_user_leafs(vm_space_t *sp) {
     }
   }
   return n;
+}
+
+int vm_space_clone(vm_space_t *out, vm_space_t *source) {
+  if (vm_space_create(out) != 0) return -1;
+#if CONFIG_NOVUS_ASLR
+  out->anon_offset = source->anon_offset;
+#endif
+  if (walk_user_leafs(source, out) < 0) {
+    vm_space_free(out);
+    return -1;
+  }
+  return 0;
 }
 
 UINT32 vm_space_pages(vm_space_t *sp) {
@@ -432,7 +590,7 @@ UINT32 vm_space_free(vm_space_t *sp) {
   UINT32 freed;
 
   /* Data first: the walk needs the tables that the loop below releases. */
-  freed = free_user_leafs(sp);
+  freed = (UINT32)walk_user_leafs(sp, NULL);
   for (i = 0; i < sp->npages; i++) {
     pmm_free_page((void *)(UINTN)sp->pages[i]);
     freed++;

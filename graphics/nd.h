@@ -85,6 +85,41 @@ static inline nd_rect_t nd_rect_union(nd_rect_t a, nd_rect_t b) {
   return nd_rect(x0, y0, x1 - x0, y1 - y0);
 }
 
+/* ---- damage ----------------------------------------------------------- */
+
+/* One frame's worth of dirty rectangles.
+ *
+ * The compositor used to keep a single bounding box, so two small changes at
+ * opposite corners (a clock tick and the pointer, a widget pulse and a
+ * cursor move) collapsed into one present the size of the screen. On a
+ * machine with no usable 2D engine - every NVIDIA today, and any card whose
+ * driver has not been written - that present is memory the CPU has to push
+ * into an uncached scanout, and it is the whole frame budget. A short list
+ * keeps the rectangles apart and nd_present_region() copies exactly them.
+ *
+ * The list is fixed size on purpose: a timer-interrupt compositor may not
+ * allocate, and past a handful of rectangles the merge cost stops paying
+ * for itself. When the list is full the two rectangles whose union wastes
+ * the fewest pixels are merged. */
+#define ND_DAMAGE_MAX 8
+
+typedef struct {
+  nd_rect_t r[ND_DAMAGE_MAX];
+  UINT32    n;
+} nd_damage_t;
+
+void      nd_damage_reset(nd_damage_t *d);
+/* Add a rectangle, merging it into the closest existing one when the union
+ * adds only a few pixels. Overlaps and containment are folded here. */
+void      nd_damage_add(nd_damage_t *d, nd_rect_t r);
+/* Union of every rectangle in the list (empty when the list is). */
+nd_rect_t nd_damage_bounds(const nd_damage_t *d);
+/* Sum of the rectangles' areas, i.e. the pixels a present will copy. */
+UINT64    nd_damage_area(const nd_damage_t *d);
+static inline int nd_damage_empty(const nd_damage_t *d) {
+  return d == 0 || d->n == 0u;
+}
+
 /* ---- surfaces --------------------------------------------------------- */
 
 typedef struct {
@@ -206,6 +241,13 @@ void nd_present(nd_rect_t r);
  * mode change), so a damage-only copy cannot leave stale bands. */
 void nd_present_invalidate(void);
 
+/* Present every rectangle in `d` in one scanout pass: one vertical-blank
+ * wait over their bounding box, one copy per rectangle, one mirror refresh,
+ * one pointer overlay, one fence. This is the form the compositor uses; it
+ * is what keeps a cursor move from dragging a screen-sized copy along with
+ * it. */
+void nd_present_region(const nd_damage_t *d);
+
 /* 1 when presents are synchronised to the display's vertical blank. */
 int nd_present_vsync(void);
 
@@ -252,17 +294,18 @@ void nd_frame_stats(nd_frame_stats_t *out);
 
 /* Software mouse pointer, composited on top of a present.
  *
- * `nd_cursor_set` only moves it and records the damage the move exposes;
- * the arrow itself is painted onto the framebuffer at the end of every
- * present, so no caller has to hide it before drawing and restore it
- * afterwards. A compositor merges nd_cursor_take_damage() into its own
- * damage rectangle, which is what erases the old arrow. */
+ * `nd_cursor_set` keeps the pixels under the arrow and puts them back when
+ * it moves, so the pointer is independent of the compositor's damage: the
+ * arrow itself is composited at the end of every present and a move costs
+ * one restore plus one arrow. No caller has to hide it before drawing or
+ * restore it afterwards. */
 void nd_cursor_hide(void);
 void nd_cursor_set(INT32 x, INT32 y);
 void nd_cursor_draw(void);
 void nd_cursor_get(INT32 *x, INT32 *y);
 
-/* Pending pointer damage (old and new position), 1 when there is some. */
+/* Always 0 now that the pointer is save-under: nothing has to be repainted
+ * under it. Kept for the WM and the display-only shell, which still ask. */
 int nd_cursor_take_damage(nd_rect_t *out);
 
 /* ---- boot splash ------------------------------------------------------ */
@@ -402,19 +445,6 @@ void nd_fill_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
                      nd_color_t c);
 void nd_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
                 nd_color_t c);
-/* A small list of damage rectangles instead of one bounding box. Two
- * changes far apart on the screen (a dock icon and a window title) used to
- * union into the whole area between them, which turned a click into a
- * full-screen repaint. */
-#define ND_DAMAGE_MAX 8
-typedef struct {
-  nd_rect_t r[ND_DAMAGE_MAX];
-  int       n;
-} nd_damage_t;
-
-void nd_damage_add(nd_damage_t *d, nd_rect_t r);
-void nd_damage_reset(nd_damage_t *d);
-
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c);
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c);
@@ -511,9 +541,9 @@ void nd_demo_dispatch(const nd_event_t *ev);
 
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
-/* The shell's damage as a list, so the compositor can repaint the parts
- * separately instead of the bounding box around them. */
-int nd_demo_take_damage_list(nd_damage_t *out);
+/* Append the shell's damage to `out` instead of collapsing it into one box.
+ * Returns 1 when anything was added. */
+int nd_demo_take_damage_region(nd_damage_t *out);
 
 /* Repaint the shell scene clipped to `clip` (the WM composites windows
  * on top of this). */
@@ -526,6 +556,14 @@ void nd_demo_status(const char *s);
 /* A one-off strip across the top of the desktop, held for `hold_ms` and then
  * repainted away. Nothing a client window can cover. */
 void nd_demo_banner(const char *text, UINT32 hold_ms);
+
+/* B-55: the blue screen of a fatal stop. Windows-shaped - deep blue, big ":(",
+ * the stop code, the collecting line - and drawn with nothing but the boot
+ * primitives, so it works without a window manager, allocation or a font
+ * load. `code` is the stop code the log also carries
+ * (e.g. KERNEL_FAULT), `detail` may contain newlines. Returns without drawing
+ * when no framebuffer exists yet. */
+void nd_bsod(const char *code, const char *detail);
 
 /* Rebuild the shell widget tree after a theme change. Client windows are
  * owned by the WM and survive; the shell's own demo windows are recreated

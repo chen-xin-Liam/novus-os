@@ -14,8 +14,10 @@
 
 #include "kernel.h"
 #include "idt.h"
+#include <stddef.h>
 #include "bsod.h"
 #include "sched.h"
+#include "rtc.h"
 #include "lapic.h"
 #include "vm.h"
 #include "mm.h"
@@ -49,7 +51,24 @@
 #include "uid.h"
 
 /* The service operation numbers live in svc.h: the numbers did not change,
- * only the way an application reaches them. */
+ * only the way an application reaches them. The ones below are this
+ * branch's additions and are not part of the svc.h table yet. */
+#include "panic.h"
+#include "klog.h"
+#if CONFIG_NOVUS_SMEP_SMAP
+#include "cpu.h"
+#endif
+#include "nksym.h"
+
+#define SYS_DMESG       61u
+#define SYS_LSEEK       62u
+#define SYS_PS          63u
+#define SYS_MMAP        64u
+#define SYS_MUNMAP      65u
+#define SYS_FORK        66u
+#define SYS_WAIT        67u
+#define SYS_TZ          68u
+#define SYS_LOCALTIME   69u
 
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX 4096u
@@ -120,6 +139,9 @@ static int user_read_byte(UINT64 cr3, UINT64 va, UINT8 *out) {
   if (phys == 0) {
     return -1;
   }
+#if CONFIG_NOVUS_SMEP_SMAP
+  if (vm_smap_copy_active(cr3, va, out, 1u, 0)) return 0;
+#endif
   *out = *(const UINT8 *)phys_to_virt(phys);
   return 0;
 }
@@ -190,6 +212,12 @@ int user_copy(UINT64 cr3, UINT64 va, void *buf, UINT64 len, int to_user) {
     if (phys == 0) {
       return -1;
     }
+#if CONFIG_NOVUS_SMEP_SMAP
+    if (vm_smap_copy_active(cr3, va + done, p + done, chunk, to_user)) {
+      done += chunk;
+      continue;
+    }
+#endif
     k = (UINT8 *)phys_to_virt(phys + off);
     if (to_user) {
       memcpy(k, p + done, chunk);
@@ -370,6 +398,37 @@ static void sys_fs_write(trap_frame_t *f) {
   if (n < 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
   f->rax = (UINT64)n;
+}
+
+static void sys_fs_lseek(trap_frame_t *f) {
+  task_t *t = sched_current();
+  vfs_fs_t *fs;
+  UINT64 base, size, pos, delta = f->rsi;
+  UINT16 mode;
+  int index;
+
+  f->rax = (UINT64)-1;
+  if (t == NULL || !session_logged_in() || f->rdx > 2u ||
+      (index = fs_fd_index(t, f->rdi)) < 0 || t->fd[index].is_dir) {
+    return;
+  }
+  fs = fd_fs(t, index);
+  if (fs == NULL || fs->stat(fs, t->fd[index].ino, &size, &mode) != 0 ||
+      mode != VFS_MODE_FILE) {
+    return;
+  }
+  base = f->rdx == 0u ? 0u : (f->rdx == 1u ? t->fd[index].offset : size);
+  if ((delta >> 63) != 0u) {
+    UINT64 magnitude = 0u - delta;
+    if (magnitude > base) return;
+    pos = base - magnitude;
+  } else {
+    if (delta > (UINT64)-1 - base) return;
+    pos = base + delta;
+  }
+  if (pos > size || (pos >> 63) != 0u) return;
+  t->fd[index].offset = pos;
+  f->rax = pos;
 }
 
 static void sys_fs_close(trap_frame_t *f) {
@@ -974,7 +1033,16 @@ static void sys_update_call(trap_frame_t *f) {
       f->rax = 0;
       break;
     case NOVU_OP_ROLLBACK:
-      f->rax = (UINT64)(INT64)novu_apply_undo_last();
+      f->rax = session_logged_in() ? (UINT64)(INT64)novu_apply_undo_last(req.uuid)
+                                   : (UINT64)-1;
+      break;
+    case NOVU_OP_APPLY_LOCAL:
+      if (!session_logged_in() || req.path[0] != '/' ||
+          bounded_strlen(req.path, sizeof(req.path)) == sizeof(req.path)) {
+        f->rax = (UINT64)-1;
+      } else {
+        f->rax = (UINT64)(INT64)novu_apply_path(req.path);
+      }
       break;
     case NOVU_OP_DEFER:
       novu_queue_defer(req.uuid);
@@ -1132,6 +1200,72 @@ static void sys_console(trap_frame_t *f) {
 
 /* README part 8: one numbered table, one ABI. A new call is a new row;
  * nothing else in the kernel needs to know its number. */
+static void sys_dmesg(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char buf[KLOG_CAP + 1u];
+  UINT32 n;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > sizeof(buf)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  n = klog_snapshot(buf, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, buf, n + 1u, 1) == 0
+               ? n : (UINT64)-1;
+}
+
+static void sys_ps(trap_frame_t *f) {
+  task_t *t = sched_current();
+  sched_process_info_t records[SCHED_MAX_TASKS];
+  UINT32 count;
+
+  if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > SCHED_MAX_TASKS) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  count = sched_process_list(records, (UINT32)f->rsi);
+  f->rax = user_copy(t->cr3, f->rdi, records, count * sizeof(records[0]), 1) == 0
+               ? count : (UINT64)-1;
+}
+
+static void sys_mmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_map(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
+static void sys_munmap(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = t != NULL ? (UINT64)vm_anon_unmap(&t->space, f->rdi, f->rsi)
+                     : (UINT64)-1;
+}
+
+static void sys_fork(trap_frame_t *f) {
+  f->rax = (UINT64)sched_fork(f);
+}
+
+static void sys_wait(trap_frame_t *f) {
+  f->rax = (UINT64)sched_wait(f->rdi);
+}
+
+static void sys_tz(trap_frame_t *f) {
+  f->rax = (UINT64)-1;
+  if (f->rdi == 0u && f->rsi == 0u) f->rax = (UINT64)rtc_tz_hours();
+  if (f->rdi == 1u) f->rax = (UINT64)rtc_tz_set(f->rsi);
+}
+
+static void sys_localtime(trap_frame_t *f) {
+  rtc_calendar_t now;
+  task_t *t = sched_current();
+
+  f->rax = (UINT64)-1;
+  if (t != NULL && f->rdi != 0u && f->rsi == sizeof(now) &&
+      rtc_calendar_read(1, &now) &&
+      user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1178,6 +1312,15 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_DRAW, "gfx3d_draw", gfx3d_sys_draw},
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
+    {SYS_DMESG, "dmesg", sys_dmesg},
+    {SYS_LSEEK, "lseek", sys_fs_lseek},
+    {SYS_PS, "ps", sys_ps},
+    {SYS_MMAP, "mmap", sys_mmap},
+    {SYS_MUNMAP, "munmap", sys_munmap},
+    {SYS_FORK, "fork", sys_fork},
+    {SYS_WAIT, "wait", sys_wait},
+    {SYS_TZ, "tz", sys_tz},
+    {SYS_LOCALTIME, "localtime", sys_localtime},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be
@@ -1259,9 +1402,96 @@ static void syscall_dispatch(trap_frame_t *f) {
   f->rax = (UINT64)-1;
 }
 
+/* B-55: a ring-0 fault ends in the blue screen, with the numbers a reader
+ * needs to say which fault it was. The log gets the same line as before; the
+ * screen gets a stop code and the three registers that identify the fault. */
+static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
+                              UINT64 cr2, int have_cr2) {
+  char   buf[192];
+  UINT32 n = 0u;
+  UINT64 vals[3];
+  static const char *keys[3] = {"err=", "rip=", "cr2="};
+  UINT32 k;
+  UINT32 i;
+
+  /* First line names the fault; the screen already knows the machine
+   * stopped, what it needs is which exception it was. */
+  for (i = 0u; name != 0 && name[i] != '\0' && i < 64u; i++) {
+    buf[n++] = name[i];
+  }
+  if (n + 2u < sizeof(buf)) {
+    buf[n++] = '\n';
+  }
+
+  {
+    UINT64 offset;
+    const char *sym = nksym_nearest(rip, &offset);
+    const char *prefix = "at ";
+    for (i = 0u; prefix[i] != '\0'; i++) buf[n++] = prefix[i];
+    if (sym == NULL) {
+      buf[n++] = '?';
+    } else {
+      UINT32 digits = 1u;
+      for (i = 0u; sym[i] != '\0' && i < 40u; i++) buf[n++] = sym[i];
+      buf[n++] = '+';
+      buf[n++] = '0';
+      buf[n++] = 'x';
+      while ((offset >> (digits * 4u)) != 0u && digits < 15u) digits++;
+      while (digits > 0u) {
+        UINT32 digit = (UINT32)((offset >> (--digits * 4u)) & 0xFu);
+        buf[n++] = "0123456789abcdef"[digit];
+      }
+    }
+    buf[n++] = '\n';
+  }
+
+  vals[0] = err;
+  vals[1] = rip;
+  vals[2] = cr2;
+  for (k = 0u; k < ((have_cr2 != 0) ? 3u : 2u); k++) {
+    UINT64 v = vals[k];
+
+    for (i = 0u; keys[k][i] != '\0' && n + 2u < sizeof(buf); i++) {
+      buf[n++] = keys[k][i];
+    }
+    if (n + 3u < sizeof(buf)) {
+      buf[n++] = '0';
+      buf[n++] = 'x';
+    }
+    for (i = 16u; i > 0u && n + 2u < sizeof(buf); i--) {
+      UINT32 d = (UINT32)((v >> ((i - 1u) * 4u)) & 0xFu);
+
+      buf[n++] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+    }
+    if (k + 1u < ((have_cr2 != 0) ? 3u : 2u) && n + 2u < sizeof(buf)) {
+      buf[n++] = ' ';
+    }
+  }
+  buf[n] = '\0';
+  kpanic("KERNEL_FAULT", buf);
+}
+
+_Static_assert(offsetof(trap_frame_t, r15) == 0 &&
+               offsetof(trap_frame_t, rax) == 112 &&
+               offsetof(trap_frame_t, vector) == 120 &&
+               offsetof(trap_frame_t, errcode) == 128 &&
+               offsetof(trap_frame_t, rip) == 136 &&
+               offsetof(trap_frame_t, cs) == 144 &&
+               offsetof(trap_frame_t, rflags) == 152 &&
+               offsetof(trap_frame_t, rsp) == 160 &&
+               offsetof(trap_frame_t, ss) == 168 &&
+               sizeof(trap_frame_t) == 176, "trap.S frame layout");
+
 static void trap_exception(trap_frame_t *f) {
+  const char *nm = trap_name(f->vector);
+  UINT64 cr2 = 0;
+
+  if (f->vector == 14u) {
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+  }
+
   kputs("[TRAP] ");
-  kputs(trap_name(f->vector));
+  kputs(nm);
   kputs(" err=");
   kputs_hex(f->errcode);
   kputs(" rip=");
@@ -1274,11 +1504,18 @@ static void trap_exception(trap_frame_t *f) {
     /* Which address faulted, not only where the instruction was: the error
      * code says read or write, CR2 says what was touched. A fault inside a
      * pixel copy is meaningless without it. */
-    UINT64 cr2;
-
-    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     kputs(" cr2=");
     kputs_hex(cr2);
+    kputs("\n");
+
+    if ((f->cs & 3u) == 3u) {
+      kputs("[TRAP] fault in user code: task terminated, kernel continues\n");
+      sched_exit_current(-1);
+      return;
+    }
+    kputs("[TRAP] kernel fault: stopping on the blue screen\n");
+    kernel_fault_stop(nm, f->errcode, f->rip, cr2, 1);
+    return;
   }
   kputs("\n");
 
@@ -1293,6 +1530,11 @@ static void trap_exception(trap_frame_t *f) {
 }
 
 UINT64 trap_dispatch(trap_frame_t *f) {
+#if CONFIG_NOVUS_SMEP_SMAP
+  /* IDT entry preserves AC in the live flags. The saved user flags stay
+   * intact for iret, but kernel dispatch always starts with AC clear. */
+  cpu_clear_ac();
+#endif
   if (f->vector == IDT_SYSCALL_MARK) {
     syscall_dispatch(f);
   } else if (f->vector == IDT_WOW32_MARK) {

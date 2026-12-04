@@ -98,6 +98,7 @@ SRC := arch/x86_64/boot/main.c \
        kernel/klog.c \
        kernel/vga.c \
        kernel/serial.c \
+       kernel/panic.c \
        kernel/novuslib.c \
        kernel/shared_mem.c \
        kernel/pmm.c \
@@ -199,6 +200,7 @@ kernel/sysapps.c \
        fs/novusfs/rootfs.c \
        fs/vfs.c \
        fs/vfs_mount.c \
+       fs/exfat/exfat.c \
        fs/fat/fat.c \
        fs/fat/vfs_fat.c \
        fs/iso9660/iso9660.c \
@@ -274,11 +276,16 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_INSTALLER=$(if $(filter y,$(CONFIG_NOVUS_INSTALLER)),1,0) \
           -DCONFIG_NOVUS_SCHED=$(if $(filter y,$(CONFIG_NOVUS_SCHED)),1,0) \
           -DCONFIG_NOVUS_IRQ=$(if $(filter y,$(CONFIG_NOVUS_IRQ)),1,0) \
+          -DCONFIG_NOVUS_SMEP_SMAP=$(if $(filter y,$(CONFIG_NOVUS_SMEP_SMAP)),1,0) \
+          -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
+          -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
+          -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(CONFIG_NOVUS_DISPLAY)),1,0) \
           -DCONFIG_NOVUS_GUI=$(if $(filter y,$(CONFIG_NOVUS_GUI)),1,0) \
           -DCONFIG_NOVUS_WM=$(if $(filter y,$(CONFIG_NOVUS_WM)),1,0) \
           -DCONFIG_NOVUS_DWM=$(if $(filter y,$(CONFIG_NOVUS_DWM)),1,0) \
           -DCONFIG_NOVUS_DWM_HW=$(if $(filter y,$(CONFIG_NOVUS_DWM_HW)),1,0) \
+          -DCONFIG_NOVUS_GPU_RING_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_GPU_RING_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_IPC=$(if $(filter y,$(CONFIG_NOVUS_IPC)),1,0) \
           -DCONFIG_NOVUS_PCI=$(if $(filter y,$(CONFIG_NOVUS_PCI)),1,0) \
           -DCONFIG_NOVUS_NET=$(if $(filter y,$(CONFIG_NOVUS_NET)),1,0) \
@@ -292,7 +299,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
 LDFLAGS := -shared -nostdlib -Wl,-dll -Wl,--subsystem,10 -Wl,-e,efi_main \
-           -Wl,--strip-debug
+           -Wl,--strip-debug -Wl,-Map=build/novus.map
 
 # Flat object naming: path separators become underscores, e.g.
 #   arch/x86_64/boot/main.c -> build/arch_x86_64_boot_main.o
@@ -511,12 +518,14 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview
 APPS_BINS   := $(addprefix out/apps/,$(addsuffix .bin,$(APPS_NAMES)))
 APPS_BLOB_H := build/apps_blobs.h
 APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null) \
                $(APPS_DIR)/Cargo.toml $(APPS_DIR)/link.ld \
-               $(APPS_DIR)/.cargo/config.toml
+               $(APPS_DIR)/.cargo/config.toml $(APPS_DIR)/build.rs \
+               $(APPS_DIR)/imgview_jpeg.c graphics/nd_jpeg.c graphics/nd_jpeg.h \
+               graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 
 # NovusDefender is a separate no_std workspace so its host tests and C core
 # stay isolated from the shell crate; only the final flat binary is embedded.

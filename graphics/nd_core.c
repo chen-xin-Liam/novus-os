@@ -103,6 +103,118 @@ int nd_visible(const nd_surface_t *s, INT32 x, INT32 y) {
          x < s->clip.x + s->clip.w && y < s->clip.y + s->clip.h;
 }
 
+/* ---- damage ----------------------------------------------------------- */
+
+void nd_damage_reset(nd_damage_t *d) {
+  if (d != 0) {
+    d->n = 0u;
+  }
+}
+
+static INT64 rect_area(nd_rect_t r) {
+  return (INT64)r.w * (INT64)r.h;
+}
+
+/* a contains b */
+static int rect_holds(nd_rect_t a, nd_rect_t b) {
+  return b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w &&
+         b.y + b.h <= a.y + a.h;
+}
+
+/* Drop any rectangle the one at `keep` has swallowed. Merging two rectangles
+ * can leave the union covering a third that was added before them; that
+ * third would otherwise be presented twice. */
+static void damage_fold(nd_damage_t *d, UINT32 keep) {
+  UINT32 i = 0u;
+
+  while (i < d->n) {
+    if (i != keep && rect_holds(d->r[keep], d->r[i])) {
+      d->r[i] = d->r[d->n - 1u];
+      d->n--;
+      if (i < keep) {
+        keep--;
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
+void nd_damage_add(nd_damage_t *d, nd_rect_t r) {
+  UINT32 i;
+  UINT32 best = 0u;
+  INT64  best_waste = 0;
+
+  if (d == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  if (d->n == 0u) {
+    d->r[0] = r;
+    d->n = 1u;
+    return;
+  }
+  /* Already covered, or covering someone: the list stays as small as the
+   * frame allows. */
+  for (i = 0u; i < d->n; i++) {
+    if (rect_holds(d->r[i], r)) {
+      return;
+    }
+  }
+  for (i = 0u; i < d->n; i++) {
+    if (rect_holds(r, d->r[i])) {
+      d->r[i] = r;
+      damage_fold(d, i);
+      return;
+    }
+  }
+  /* Merging costs exactly the pixels the union adds - they are copied once
+   * either way - so a union that adds only a narrow bridge is cheaper as one
+   * rectangle than as two. 2 048 pixels is roughly a 32x64 patch, well under
+   * a tenth of a millisecond of scanout. */
+  for (i = 0u; i < d->n; i++) {
+    INT64 waste = rect_area(nd_rect_union(d->r[i], r)) - rect_area(d->r[i]) -
+                  rect_area(r);
+
+    if (i == 0u || waste < best_waste) {
+      best_waste = waste;
+      best = i;
+    }
+  }
+  if (best_waste <= 2048 || d->n >= ND_DAMAGE_MAX) {
+    d->r[best] = nd_rect_union(d->r[best], r);
+    damage_fold(d, best);
+    return;
+  }
+  d->r[d->n] = r;
+  d->n++;
+}
+
+nd_rect_t nd_damage_bounds(const nd_damage_t *d) {
+  nd_rect_t out = nd_rect(0, 0, 0, 0);
+  UINT32    i;
+
+  if (d == 0) {
+    return out;
+  }
+  for (i = 0u; i < d->n; i++) {
+    out = nd_rect_union(out, d->r[i]);
+  }
+  return out;
+}
+
+UINT64 nd_damage_area(const nd_damage_t *d) {
+  UINT64 sum = 0u;
+  UINT32 i;
+
+  if (d == 0) {
+    return 0u;
+  }
+  for (i = 0u; i < d->n; i++) {
+    sum += (UINT64)d->r[i].w * (UINT64)d->r[i].h;
+  }
+  return sum;
+}
+
 /* ---- surfaces --------------------------------------------------------- */
 
 /* Off-screen pixels are tightly packed as 32-bit words: stride is measured
@@ -451,60 +563,6 @@ static void round_blend_px(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c,
   nd_blend_rect(s, nd_rect(x, y, 1, 1), c, (UINT8)((cov * 255u) / 64u));
 }
 
-void nd_damage_reset(nd_damage_t *d) {
-  if (d != 0) {
-    d->n = 0;
-  }
-}
-
-void nd_damage_add(nd_damage_t *d, nd_rect_t r) {
-  INT32 i;
-
-  if (d == 0 || nd_rect_empty(r)) {
-    return;
-  }
-  for (i = 0; i < d->n; i++) {
-    nd_rect_t u = nd_rect_union(d->r[i], r);
-    INT64     a_old = (INT64)d->r[i].w * (INT64)d->r[i].h;
-    INT64     a_new = (INT64)u.w * (INT64)u.h;
-    INT64     a_add = (INT64)r.w * (INT64)r.h;
-
-    /* Merge only when the bounding box costs little more than the two
-     * parts together. Otherwise the gap between them would be repainted
-     * for nothing, which is exactly the "one click repaints the screen"
-     * behaviour this list replaces. */
-    if (a_new <= a_old + a_add + (a_old >> 2)) {
-      d->r[i] = u;
-      return;
-    }
-  }
-  if (d->n < ND_DAMAGE_MAX) {
-    d->r[d->n++] = r;
-    return;
-  }
-  /* Out of slots: merge into the slot that grows least. Unioning blindly
-   * with slot 0 made a dock icon and a far-away title bar grow into a
-   * nearly full-screen rectangle, which is the stall this list was meant
-   * to remove. */
-  {
-    INT32  best = 0;
-    INT64  best_growth = -1;
-
-    for (i = 0; i < d->n; i++) {
-      nd_rect_t u = nd_rect_union(d->r[i], r);
-      UINT64    old = (UINT64)d->r[i].w * (UINT64)d->r[i].h;
-      UINT64    now = (UINT64)u.w * (UINT64)u.h;
-      INT64     growth = (INT64)(now - old);
-
-      if (best_growth < 0 || growth < best_growth) {
-        best_growth = growth;
-        best = i;
-      }
-    }
-    d->r[best] = nd_rect_union(d->r[best], r);
-  }
-}
-
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c) {
   INT32 y;
   INT32 max_r;
@@ -825,20 +883,25 @@ void nd_blit(nd_surface_t *dst, INT32 x, INT32 y, const nd_surface_t *src,
    * window buffer onto the frame) hold the same word order, so a row is a
    * memcpy. This is the hot path of every repaint. */
   swap = (surface_swapped(dst) != surface_swapped(src));
+  if (!swap) {
+    const UINT32 *start = src->px + (UINT32)(area.y + (clip.y - y)) * src->stride +
+                          (UINT32)(area.x + (clip.x - x));
+    UINT32 *target = dst->px + (UINT32)clip.y * dst->stride + (UINT32)clip.x;
+
+    gpu2d_blit(target, dst->stride, start, src->stride,
+               (UINT32)clip.w, (UINT32)clip.h);
+    return;
+  }
   for (row = 0; row < clip.h; row++) {
     INT32     sy = area.y + (clip.y - y) + row;
     const UINT32 *srow = src->px + (UINT32)sy * src->stride +
                          (UINT32)(area.x + (clip.x - x));
     UINT32   *drow = dst->px + (UINT32)(clip.y + row) * dst->stride +
                      (UINT32)clip.x;
+    INT32 i;
 
-    if (!swap) {
-      gpu2d_copy_row(drow, srow, (UINT32)clip.w);
-    } else {
-      INT32 i;
-      for (i = 0; i < clip.w; i++) {
-        drow[i] = nd_hw_pixel(dst, srow[i]);
-      }
+    for (i = 0; i < clip.w; i++) {
+      drow[i] = nd_hw_pixel(dst, srow[i]);
     }
   }
 }

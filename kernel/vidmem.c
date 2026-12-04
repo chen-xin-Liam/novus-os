@@ -182,6 +182,11 @@ int vidmem_map_user(vidmem_handle_t h, void *space, UINT64 va, UINT32 prot,
   if (!s->obj.used || !vidmem_can_access(h, pid)) {
     return -1;
   }
+  UINT64 len = (UINT64)s->obj.pages * 4096u;
+  if (va >= 0x0000800000000000ULL || len > 0x0000800000000000ULL - va ||
+      (va < VM_ANON_BASE + VM_ANON_WINDOW && va + len > VM_ANON_BASE)) {
+    return -1;
+  }
   m = mapper_for(s, pid);
   if (m == NULL) {
     return -1;

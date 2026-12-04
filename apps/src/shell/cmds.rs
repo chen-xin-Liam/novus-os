@@ -9,6 +9,7 @@
 
 use super::{to_str, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink};
 use super::update::cmd_update;
+use super::search::{cmd_find, cmd_grep};
 use crate::fs;
 use crate::sinfo;
 use crate::sys;
@@ -878,6 +879,206 @@ fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) 
     0
 }
 
+fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    use core::fmt::{self, Write};
+
+    struct Output<'a>(&'a mut dyn Sink);
+    impl Write for Output<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut records = [sys::ProcessInfo::default(); sys::PROCESS_MAX];
+    let count = sys::process_list(&mut records);
+    if count < 0 {
+        puts(out, "ps: cannot query tasks\n");
+        return 1;
+    }
+    let mut out = Output(out);
+    let _ = writeln!(out, "{:>20} {:>20} {:<9} NAME", "PID", "PPID", "STATE");
+    for record in &records[..count as usize] {
+        let name_len = record.name.iter().position(|&b| b == 0).unwrap_or(record.name.len());
+        let state = match record.state {
+            1 => "READY",
+            2 => "RUNNING",
+            3 => "EXITED",
+            4 => "BLOCKED",
+            5 => "SUSPENDED",
+            _ => "?",
+        };
+        let _ = writeln!(out, "{:>20} {:>20} {:<9} {}", record.pid, record.ppid,
+                         state, to_str(&record.name[..name_len]));
+    }
+    0
+}
+
+fn tz_name() -> &'static str {
+    if crate::sys::tz_hours() == 8 { "UTC+8" } else { "UTC" }
+}
+
+fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 3 && cmd.argv[1] == b"set" {
+        let hours = match cmd.argv[2] {
+            b"0" | b"+0" | b"UTC" => Some(0),
+            b"8" | b"+8" | b"UTC+8" => Some(8),
+            _ => None,
+        };
+        if !hours.is_some_and(crate::sys::tz_set) {
+            puts(out, "tz: expected UTC or UTC+8\n");
+            return 1;
+        }
+    } else if cmd.argc != 1 && !(cmd.argc == 2 && cmd.argv[1] == b"show") {
+        puts(out, "usage: tz [show|set UTC|set UTC+8]\n");
+        return 1;
+    }
+    puts(out, tz_name());
+    putc(out, b'\n');
+    0
+}
+
+fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let Some(now) = crate::sys::localtime() else {
+        puts(out, "date: RTC unavailable\n");
+        return 1;
+    };
+    put_dec(out, now.year as u64);
+    for (separator, value) in [
+        (b'-', now.month), (b'-', now.day), (b' ', now.hour),
+        (b':', now.minute), (b':', now.second),
+    ] {
+        putc(out, separator);
+        if value < 10 {
+            putc(out, b'0');
+        }
+        put_dec(out, value as u64);
+    }
+    putc(out, b' ');
+    puts(out, tz_name());
+    putc(out, b'\n');
+    0
+}
+
+fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let child = crate::sys::fork();
+    if child == 0 {
+        crate::sys::write(b"forktest: child exiting with 7\n");
+        crate::sys::exit(7);
+    }
+    if child < 0 {
+        puts(out, "forktest: fork failed\n");
+        return 1;
+    }
+    match crate::sys::wait(child as u64) {
+        Ok(code) => {
+            puts(out, "forktest: wait returned ");
+            if code < 0 {
+                putc(out, b'-');
+            }
+            put_dec(out, code.unsigned_abs() as u64);
+            putc(out, b'\n');
+            if code == 7 { 0 } else { 1 }
+        }
+        Err(_) => {
+            puts(out, "forktest: wait failed\n");
+            1
+        }
+    }
+}
+
+fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    const LEN: usize = 1024 * 1024;
+    let addr = crate::sys::mmap(LEN, crate::sys::PROT_READ | crate::sys::PROT_WRITE);
+    let ok = if addr > 0 {
+        let ptr = addr as *mut u8;
+        let mut valid = true;
+        for i in 0..LEN {
+            unsafe { ptr.add(i).write_volatile((i ^ (i >> 12)) as u8) };
+        }
+        for i in 0..LEN {
+            valid &= unsafe { ptr.add(i).read_volatile() } == (i ^ (i >> 12)) as u8;
+        }
+        crate::sys::munmap(addr as u64, LEN) == 0 && valid
+    } else {
+        false
+    };
+    puts(out, if ok { "memtest: PASS
+" } else { "memtest: FAIL
+" });
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 2 {
+        puts(out, "usage: seektest <nonempty file>\n");
+        return 2;
+    }
+    let mut path = [0u8; PATH_MAX];
+    let n = shell.abs_path(cmd.argv[1], &mut path);
+    let path = to_str(&path[..n]);
+    let Some(stat) = fs::stat(path).filter(|s| s.mode == fs::MODE_FILE && s.size > 0) else {
+        puts(out, "seektest: expected a nonempty file\n");
+        return 1;
+    };
+    let Some(fd) = fs::open(path, false) else {
+        puts(out, "seektest: cannot open file\n");
+        return 1;
+    };
+    let mut first = [0u8; 1];
+    let mut again = [0u8; 1];
+    let ok = fs::read(fd, &mut first) == 1
+        && fs::lseek(fd, -1, fs::SEEK_CUR) == 0
+        && fs::read(fd, &mut again) == 1
+        && first == again
+        && fs::lseek(fd, 0, fs::SEEK_END) == stat.size as i64
+        && fs::read(fd, &mut again) == 0
+        && fs::lseek(fd, 1, fs::SEEK_END) < 0
+        && fs::lseek(fd, -1, fs::SEEK_SET) < 0
+        && fs::lseek(fd, 0, fs::SEEK_CUR) == stat.size as i64
+        && fs::lseek(fd, 0, fs::SEEK_SET) == 0;
+    fs::close(fd);
+    puts(out, if ok { "seektest: PASS\n" } else { "seektest: FAIL\n" });
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+    let lines = match cmd.argc {
+        1 => Some(20),
+        2 => to_str(cmd.argv[1]).parse::<usize>().ok().filter(|&n| n > 0),
+        _ => None,
+    };
+    let Some(mut lines) = lines else {
+        puts(out, "usage: dmesg [positive line count]\n");
+        return 2;
+    };
+    let mut buf = [0u8; 32769];
+    let n = sys::dmesg(&mut buf);
+    if n < 0 {
+        puts(out, "dmesg: cannot read kernel log\n");
+        return 1;
+    }
+
+    let log = &buf[..n as usize];
+    let mut start = 0;
+    for (i, &byte) in log.iter().enumerate().rev().skip(1) {
+        if byte == b'\n' {
+            lines -= 1;
+            if lines == 0 {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    for line in log[start..].split_inclusive(|&byte| byte == b'\n') {
+        out.write(line);
+    }
+    if !log.is_empty() && !log.ends_with(b"\n") {
+        putc(out, b'\n');
+    }
+    0
+}
+
 fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
     puts(out, "nsh built-ins:\n");
     for (n, _) in BUILTINS.iter() {
@@ -1581,6 +1782,15 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("unset", cmd_unset),
     ("clear", cmd_clear),
     ("help", cmd_help),
+    ("dmesg", cmd_dmesg),
+    ("seektest", cmd_seektest),
+    ("memtest", cmd_memtest),
+    ("forktest", cmd_forktest),
+    ("tz", cmd_tz),
+    ("date", cmd_date),
+    ("ps", cmd_ps),
+    ("grep", cmd_grep),
+    ("find", cmd_find),
     ("history", cmd_history),
     ("true", cmd_true),
     ("false", cmd_false),

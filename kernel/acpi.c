@@ -1,5 +1,6 @@
 #include "acpi.h"
 #include "kernel.h"
+#include "mm.h"
 #include <stddef.h>
 
 typedef struct {
@@ -16,6 +17,17 @@ typedef struct {
 static int phys_range(UINT64 address, UINT64 bytes) {
   return address >= 0x400u && address < 0x100000000ULL &&
          bytes <= 0x100000000ULL - address;
+}
+
+/* The BIOS data area puts the EBDA segment at linear 0x40E. The kernel leaves
+ * linear page zero absent on purpose (see the null guard in kernel/mm.c), so
+ * the window has to be read through the physmap rather than by dereferencing
+ * the low identity address: that dereference is a #PF, not a read. */
+static UINT16 bda_ebda_segment(void) {
+  UINT16 ebda = 0;
+
+  memcpy(&ebda, phys_to_virt(0x40Eu), sizeof(ebda));
+  return ebda;
 }
 
 static int checksum_ok(const void *ptr, UINT32 bytes) {
@@ -146,7 +158,7 @@ const acpi_table_t *acpi_find_table(UINT64 mmap, UINT64 size, UINT64 stride,
       }
     }
   }
-  memcpy(&ebda, (const void *)(UINTN)0x40Eu, sizeof(ebda));
+  ebda = bda_ebda_segment();
   if (ebda >= 0x8000u && ebda < 0xA000u) {
     table = scan_rsdp((UINT64)ebda << 4, 1024u, signature);
     if (table != NULL) {
@@ -223,7 +235,7 @@ UINTN acpi_scan_all(UINT64 mmap, UINT64 size, UINT64 stride,
   /* The descriptor ranges are only a hint. Firmware that keeps the RSDP in
    * the EBDA or in the conventional high-memory window still has to be
    * found, so both legacy windows are always probed as well. */
-  memcpy(&ebda, (const void *)(UINTN)0x40Eu, sizeof(ebda));
+  ebda = bda_ebda_segment();
   if (ebda >= 0x8000u && ebda < 0xA000u && probes < 34u) {
     starts[probes] = (UINT64)ebda << 4;
     bytes[probes] = 1024u;

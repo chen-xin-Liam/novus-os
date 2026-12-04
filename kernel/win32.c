@@ -1218,29 +1218,22 @@ static void api_heap_free(trap_frame_t *f) {
 static void api_system_time(trap_frame_t *f) {
   task_t *t = sched_current();
   UINT16 st[8];
-  UINT16 year = 1970u;
-  UINT8  month = 1u;
-  UINT8  day = 1u;
-  UINT8  hour = 0u;
-  UINT8  minute = 0u;
-  UINT64 secs;
+  rtc_calendar_t now = {.year = 1970u, .month = 1u, .day = 1u, .weekday = 4u};
   UINT64 ms;
 
   if (t == NULL || f->rdi == 0u) {
     f->rax = 0u;
     return;
   }
-  secs = rtc_unix();
-  (void)rtc_now_date(&year, &month, &day);
-  (void)rtc_now(&hour, &minute);
+  (void)rtc_calendar_read(0, &now);
   ms = (UINT64)sched_ticks() * 10u;
-  st[0] = year;
-  st[1] = month;
-  st[2] = (UINT16)((secs / 86400u + 4u) % 7u); /* 1970-01-01 was a Thursday */
-  st[3] = day;
-  st[4] = hour;
-  st[5] = minute;
-  st[6] = (UINT16)(secs % 60u);
+  st[0] = now.year;
+  st[1] = now.month;
+  st[2] = now.weekday;
+  st[3] = now.day;
+  st[4] = now.hour;
+  st[5] = now.minute;
+  st[6] = now.second;
   st[7] = (UINT16)(ms % 1000u);
   if (user_copy(t->cr3, f->rdi, st, (UINT32)sizeof(st), 1) != 0) {
     f->rax = 0u;

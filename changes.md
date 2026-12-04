@@ -1629,3 +1629,411 @@ switch 内原分支保留作兜底。
 - 只有 QEMU 读数：QEMU 的 USB 探测几乎不花时间，所以 `stage spin ticks=1` 只是“证明通路打通了”，真机那 30 s 会长出几百帧；观感与帧数要等明天真机。
 - 覆盖有边界：不经过 `cpu_delay_us()` / `usb_delay_ms()` / `ep0_wait_stopped()` 的纯寄存器轮询（例如个别 AHCI 忙等）仍然不会 tick。
 - 没有动 PIT/LAPIC 定时器与 IDT：加一个启动期定时源能覆盖全部阶段，但那是动中断基础设施，风险明显高于收益，本轮只做了“借等待循环”。
+
+## B-54 USB 侧探针：控制器自述、端口协议范围、EP0 等待耗时
+
+**为什么** 真机上“鼠标不亮、`usb mice=0`”一直被归因成“南桥没初始化”。这个归因本身站不住（PCH 若真没起来，AHCI/NVMe 一起挂，根本到不了桌面），但顺着它去看会发现真正缺的证据是三样：控制器自己声称有多少口、哪些口属于 USB2 哪些属于 USB3、以及 EP0 到底是“没答”还是“答晚了”。这三样以前只能靠报告页上的端口数组反推。
+
+**做法**（全部只读，不改任何初始化顺序）
+1. `xhci_caps_report()`：一行 `[USB] caps hcs1=… hcc1=… hcc2=… dboff=… rtsoff=…`。`hcc1` 的 bit 3 是 PPC（有无真正的端口电源开关），MaxPorts 在 `hcs1` 的 24:31。
+2. 同一个能力链里逐条打印 Supported Protocol（id=2）：`[USB] proto rev=<raw> ports=<起始>+<数量> speeds=<PSIC>`。起始+数量决定“鼠标所在的口是不是 USB2 范围”，这是 QEMU 与真机差别最大的地方（QEMU 只有一条扁平范围）。
+3. 控制传输成功与失败两侧都加上 `ms=`：`[USB] xfer done … ms=0x…`、`[USB] ep0 rc … ms=0x…`。`ms` 取自 `usb_ms_now()`，从本次 pass 开头起算；没有校正时钟时退化成 `g_pace_us` 的累计值，读数仍是真实的等待时间。
+
+**验证** 构建 `exit=0`。QEMU（nvme 引导镜像 + `qemu-xhci` + usb-kbd/usb-tablet），日志出现：
+- `[USB] caps hcs1=0x08001040 hcc1=0x0087001 hcc2=0 dboff=0x2000 rtsoff=0x1000`
+- `[USB] proto rev=0x20425355 ports=5+4 speeds=0`（QEMU 的 rev 字段是 ASCII "USB "，不是 major/minor；所以按原始 word 打印，不做解释）
+- `[USB] xfer done port=5 step=3 … ms=0x7`，随后各请求 3–7 ms
+- 桌面照常进（`[BA] handoff spin ticks=4`、`[BA] stage spin ticks=1`）
+
+**未做/未验证**
+- `speeds`(PSIC) 非 0 时，PSI 表本身没有打印（只打了计数）；真机若要精确到“PSIV=4 才是 SuperSpeed”，需要再加一行读 0x0C+4*i。
+- `rev` 字段的 major/minor 拆分在规范版本间挪过位置，因此只打 raw word；真机上看到两条 proto 时，按“起始=1 的那条是 USB2”判断，不由该字段判断。
+- 镜像换了：`E78889921EEE675BD89EAAB8E0DF2652`（`novus-desktop.img`，64 MiB）。B-53 那版 `0E933CD15879F39B` 作废，U 盘要按新哈希重刷。
+
+## B-55 删掉启动诊断整屏页，改成 Windows 式蓝屏（只给真崩溃）
+
+**为什么** chen 截了一张“Novus OS · 启动诊断”的整屏页，说“什么鬼玩意 给我删了”。这一页出现的原因不是故障，而是**日志介质不可写**（U 盘启动时启动介质只读，`usblog_state()!=1` 是必然）：于是每次从 U 盘开机都会铺满一屏十六进制读数并 hold 45 s，把“正常启动”画成了“出事了”。它也顶着一张证据页的名头，实际上没人会拿它去测试。反过来，真正该铺满屏幕的场合——内核炸了、B 核起不来——以前只打一行日志然后死循环，屏幕黑着，什么也读不到。chen 同意要的是后者：“系统完全爆炸才蓝屏”。
+
+**做法**
+1. **删页面**：`kernel/kmain.c` 删 `diag_report()`、`rep_line()`、整屏绘制与 45 s hold 循环（每 250 ms 重绘 + `usb_hid_poll` + `usblog_retry` 全部去掉），该处只留 `diag_strip()` 组出的那一行 + `[BOOT] diag: …` + `usblog_retry()/usblog_flush(1)` + `[BOOT] report skipped: the page is gone`。`graphics/nd_demo.c` 的 `nd_demo_report_draw()` / `nd_demo_report()` 与 `graphics/nd.h` 的声明一并删除，不再留半条功能。
+2. **新增蓝屏** `graphics/nd_demo.c: nd_bsod(code, detail)`：深蓝底（`#005AB4`）+ 顶部深蓝条，大号 `:(`，两行中文说明，`停止代码：` + 代码，`detail` 按 `\n` 逐行（自动截断），底部 `完成 0%　·　这一屏不会自行消失`，末尾 `nd_present()` 整屏。只用启动期那套图元（无 WM、无分配、无字体加载），因为在 panic 里不能假设任何东西还在。`nd_canvas()==0` 时直接返回（还没初始化帧缓冲就只能靠串口）。
+3. **新增 `kernel/panic.c` / `panic.h`**：`kpanic(code, detail)` = cli → 置 `g_kernel_dead` → 打 `[PANIC] code: detail` → `usblog_flush(1)`（先把日志落到介质）→ `nd_bsod()` → 本核 `cpu_halt` 死等。`kpanic_raised()` 给其他核看。
+4. **接线**
+   - `kernel/trap.c`：ring0 故障不再死循环，改 `kernel_fault_stop()` → 组 `"#GP general protection\nerr=0x… rip=0x…"`（页故障再加 `cr2=0x…`）→ `kpanic("KERNEL_FAULT", …)`；ring3 故障仍然只杀任务（用户态错误不该蓝屏）。
+   - `kernel/smp.c`：`AP wake timeout` 由 `break`（静默降级成单核）改成 `kpanic("AP_WAKE_TIMEOUT", "B 核未在 SIPI 预算内上线；单核降级不被接受")`，AP ID 留在上一行日志里。
+   - `kernel/sched.c`：`sched_tick()` 开头若 `kpanic_raised()` 就本核 `cpu_halt` 死等，避免别核在已经停住的机器上继续碰设备。
+   - `Makefile`：`kernel/panic.c` 进 `SRC`。
+
+**验证** 构建 `exit=0`（仅剩既有的 `net_http.h` 注释告警）。QEMU（`-smp 2`，nvme 引导）两轮：
+- 自检轮（临时在 `sched_tick` 里 2 s 后写 0 页，取证后已删）：`[TRAP] #GP … rip=0x7d5d879f` → `[TRAP] kernel fault: stopping on the blue screen` → `[PANIC] KERNEL_FAULT: #GP general protection` → 截图即蓝屏页（深蓝、`:(`、`停止代码：KERNEL_FAULT`、`#GP general protection` + `err=/rip=`、`完成 0%`）。走的是真实 trap→panic 路径，不是直接调绘制。
+- 正式轮：`[BOOT] diag: logo=mk log=1 why=ACPI_BGRT ok` + `[BOOT] report skipped: the page is gone`，无整屏页、无 hold，桌面（用户会话创建窗 + 任务栏 + 桌面图标）正常出现。
+镜像 `90EF9F5D599B48C5C0C3DCA1476EAD3A`（`novus-desktop.img`，67,108,864 B）、iso `F2C5DC132EE0166D951BDDA8D5894D63`（63,442,944 B）。
+
+**未做/未验证**
+- 真机没验：蓝屏是 QEMU 里人为制造的 ring0 故障；真机上 AP 超时、真故障页面的分辨率适配（1024×768 之外的排版只按 `c->w/c->h` 粗略排，未逐分辨率调）都要等明天。
+- `[BOOT] diag:` 那行日志保留了（chen 只说删页面）；如果这行也不要，说一声就删。
+- 蓝屏不接管键盘：`cli` 之后不响应任何输入，也没有“重启”按钮，只能断电/复位——与 Windows 不一样，是有意的（panic 里不接受任何设备交互）。
+- 诊断页的另一个用途（“指针仍无效时拍照取证”）随之消失：现在取证靠 `out/` 里从 U 盘读回的日志；U 盘写不进去时机器就只剩串口，这是删页面的代价。
+- B-54 那版镜像 `E78889921EEE675BD89EAAB8E0DF2652` 作废，U 盘要按 `90EF9F5D599B48C5C0C3DCA1476EAD3A` 重刷。
+
+**待定（与仓库既有规则的冲突，等 chen 定）** B-55 的 “B 核起不来就蓝屏” 与仓库里多处成文规则相反，这些文档本轮一条未改：
+- `ARCHITECTURE.md:37/107`、`docs/en/ARCHITECTURE.md:35/77`：SIPI 失败降级单核、不 panic；
+- `CONTRIBUTING.md:384`：SIPI 失败应降级单核，不得 panic 或死锁；`:707`：轻微错误不 panic 的 PR 原则；
+- `COMPATIBILITY.md:113`、`GLOSSARY.md:77-78`、`ROADMAP.md:49/255`（及 `docs/en/` 对应页）同口径；
+- `docs/Novus OS Debug 级接口手册 V1.0.md:787`：把 `[SMP] WARN AP wake timeout` 记为普通告警，现在这行之后会进蓝屏。
+
+两种收法：(a) 保留蓝屏，把上述文档统一改成“无法继续运行 = 蓝屏、自检类失败仍降级”；(b) 只有 ring0 异常蓝屏，`smp.c` 恢复 `break` 降级单核。代码目前按 (a) 落地，chen 定了再动文档或回滚 `smp.c`。
+
+## B-56 — 核对异常帧，为线性零页加保护
+
+**为什么** 原内核把线性地址 `0x10` 放在第一张可写、存在的 2 MiB 恒等映射中，普通写入可以穿过分页检查。逐项核对发现 IDT 和存根的错误码约定一致。旧报告中的 `0xAD40` 可以解码为选择子索引 `0x15A8`，EXT/IDT/TI 均为 0。仅凭这一行无法定位旧 #GP 的触发指令。
+
+**做法** 把恒等映射的首个 2 MiB 拆成 4 KiB 页，仅留第 0 页缺失，保持其余低地址的权限、缓存类型和高半区物理直映。trap 入口清 DF、对齐 C 调用栈，进入 #PF 后先取 CR2。新增编译期帧偏移断言。DPL 0 的错误码向量供 CPU 异常使用，回归自检用实际写指令触发。
+
+| 向量 | CPU 压错误码 | 存根补 0 | vector / errcode / RIP 字节偏移 |
+| --- | --- | --- | --- |
+| 0 #DE | 否 | 是 | 120 / 128 / 136 |
+| 1 #DB | 否 | 是 | 120 / 128 / 136 |
+| 2 NMI | 否 | 是 | 120 / 128 / 136 |
+| 3 #BP | 否 | 是 | 120 / 128 / 136 |
+| 4 #OF | 否 | 是 | 120 / 128 / 136 |
+| 5 #BR | 否 | 是 | 120 / 128 / 136 |
+| 6 #UD | 否 | 是 | 120 / 128 / 136 |
+| 7 #NM | 否 | 是 | 120 / 128 / 136 |
+| 8 #DF | 是 | 否 | 120 / 128 / 136 |
+| 9 保留（旧 #CSO） | 否 | 是 | 120 / 128 / 136 |
+| 10 #TS | 是 | 否 | 120 / 128 / 136 |
+| 11 #NP | 是 | 否 | 120 / 128 / 136 |
+| 12 #SS | 是 | 否 | 120 / 128 / 136 |
+| 13 #GP | 是 | 否 | 120 / 128 / 136 |
+| 14 #PF | 是 | 否 | 120 / 128 / 136 |
+| 15 保留 | 否 | 是 | 120 / 128 / 136 |
+| 16 #MF | 否 | 是 | 120 / 128 / 136 |
+| 17 #AC | 是 | 否 | 120 / 128 / 136 |
+| 18 #MC | 否 | 是 | 120 / 128 / 136 |
+| 19 #XM | 否 | 是 | 120 / 128 / 136 |
+| 20 #VE | 否 | 是 | 120 / 128 / 136 |
+| 21 #CP | 是 | 否 | 120 / 128 / 136 |
+| 22 保留 | 否 | 是 | 120 / 128 / 136 |
+| 23 保留 | 否 | 是 | 120 / 128 / 136 |
+| 24 保留 | 否 | 是 | 120 / 128 / 136 |
+| 25 保留 | 否 | 是 | 120 / 128 / 136 |
+| 26 保留 | 否 | 是 | 120 / 128 / 136 |
+| 27 保留 | 否 | 是 | 120 / 128 / 136 |
+| 28 #HV | 否 | 是 | 120 / 128 / 136 |
+| 29 #VC | 是 | 否 | 120 / 128 / 136 |
+| 30 #SX | 是 | 否 | 120 / 128 / 136 |
+| 31 保留 | 否 | 是 | 120 / 128 / 136 |
+| 32 LAPIC | 否 | 是 | 120 / 128 / 136 |
+| 33–127、129–254 设备 IRQ | 否 | 是 | 120 / 128 / 136 |
+| 128 WOW32（帧标记 0x101） | 否 | 是 | 120 / 128 / 136 |
+| 255 伪中断 | 否 | 是 | 120 / 128 / 136 |
+| SYSCALL（非 IDT，帧标记 0x100） | 否 | 是 | 120 / 128 / 136 |
+
+通用寄存器从 `r15=0` 到 `rax=112`，每项 8 字节。尾部 `CS=144`、`RFLAGS=152`、`RSP=160`、`SS=168`，帧总长 176 字节。
+
+**验证** 固定构建脚本返回 `exit=0`，EFI、桌面镜像和 ISO 时间戳均刷新，编译期布局检查通过，开启自检的 `mm.c` 通过 GCC 语法检查。仓库附带的 `irq-selftest.sh` 在未改动的测试代码中遇到 `acpi_header_t`、`cpuid` 等声明错误。
+
+**未做·未验证** QEMU 用新构建的镜像先复验默认启动到桌面。再用 `make CONFIG_NOVUS_TRAP_PF_SELFTEST=y` 重新编译 `kernel/mm.c` 并重建启动镜像（切换配置后须让该对象重新编译）。串口预期出现 `[TRAP] selftest: ring 0 write to 0x10`，接着 `[TRAP] #PF page fault err=0x0000000000000002 … cr2=0x0000000000000010` 和 `[PANIC] KERNEL_FAULT`。自检默认关闭。
+
+## B-57 — 确认桌面 input tick 续跑 USB 端口枚举
+
+**为什么** B-55 移除了启动报告的轮询。正常桌面由 `sched_tick()` 调用 `nwm_tick()`（或 M5 的 `nd_demo_tick()`），再经 `nd_input_poll()` 进入 `usb_hid_poll()`。它在 `g_hub_done == 0` 时继续给 `usb_hub_step(40)` 切片，所以启动期留存的控制器和端口游标仍会走完。
+
+**做法** 沿用已有 tick。探测结果加控制器编号，并为读到 CCS=1 后复位失败的端口补一行 `[USB] probe port … controller=… reset failed`。40 ms 是端口之间检查的切片预算，请求仍有原来的独立超时。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态沿启动和桌面 tick 核对了同一个枚举游标。
+
+**未做·未验证** QEMU 用一台 `qemu-xhci` 接 `usb-kbd` 和 `usb-tablet`，预期两个不同端口各有一行 `[USB] probe port … controller=… ok`，随后恰一行 `[USB] hub scan done: ccs=0x0000000000000002 cn=0x0000000000000002 …`。若需刻意覆盖续跑，可在测试构建里缩短 `usb_hub_probe_all()` 的 700 ms 切片，看到 `[USB] port pass continues in the input tick` 后仍应出现最终汇总。既有的静默控制器和设备容量上限仍可提前结束扫描，出现失败行时要按端口排查。
+
+## B-58 — 在 Intel GGTT 保留一页 PTE 并验证 vidmem 映射
+
+**为什么** P1 已能映射 PCI 窗口，GPU 仍需要 GGTT 才能访问驱动分配的 vidmem。Gen8/9 的全局表由固件在 GSM 中预留。硬件通过 BAR0 的 GTTADR 别名接受 PTE 写入。
+
+**做法** 沿用 P1 顺序。按 PCI GGC/GGMS 核对表大小，在首 64 MiB CPU aperture 内从高地址保留一页全零的 64 位 PTE（覆盖 2 MiB GPU VA）。填入 Present、RW 和物理地址，读回并通过 `GFX_FLSH_CNTL_GEN6` 使 GGTT TLB 失效。自检映射一页 vidmem，核对 Present 和地址，解除后确认 Present 为 0。清除无法确认时保留底层页。非 Intel 静默跳过，其他 Intel 代际或找不到空窗口时保留软件路径。参考 [Broadwell PRM Vol. 5](https://www.x.org/docs/intel/BDW/intel-gfx-prm-osrc-bdw-vol05-memory_views_0.pdf)、[i915 GGTT](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/i915_gem_gtt.c) 与 [i915 寄存器](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/i915_reg.h)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。编译及静态核对通过。
+
+**未做·未验证** 真机看 `[GPU] GGTT selftest ok base=…`，或收集 `GGTT skipped:` / `GGTT selftest failed:` 的原因。在无 Intel GPU 的 QEMU 上应继续正常进桌面，且无 GGTT 自检输出。
+
+## B-59 — 让 Broadwell BCS ring 写回私有 scratch
+
+**为什么** GGTT 读回只能证明地址翻译表已写入。需要通过 BCS 消费命令并写内存，才能确认命令提交闭环。
+
+**做法** 首版限定到 Broadwell Gen8 的 legacy BCS。只有固件留下空闲、未启用且在 GGTT legacy 模式的 BCS 才接管。用 vidmem 分配两个 4 KiB 对齐页，分别放 ring 和带软件 scratch 的状态页。按 Broadwell `RING_HWS_PGA`、`RING_START`、`RING_HEAD`、`RING_TAIL` 和 `RING_CTL` 初始化，4 KiB 的 RB_SIZE 字段编码为 0。提交时写 ring、填补 qword 对齐、更新 TAIL，并在 10 ms 或轮询次数上限内等 HEAD。超时后停止新提交并保留 DMA 缓冲。首包依次含 `MI_NOOP` 和 `MI_STORE_DWORD_IMM`，通过 aperture 读回 `0x4E4F5655`。`CONFIG_NOVUS_GPU_RING_SELFTEST=n` 可单独关闭 scratch 自检。参考 [i915 legacy BCS 初始化](https://github.com/torvalds/linux/blob/v4.4/drivers/gpu/drm/i915/intel_ringbuffer.c) 和 [Intel Broadwell PRM Vol. 2a/2c](https://www.intel.com/content/www/us/en/docs/graphics-for-linux/developer-reference/1-0/broadwell.html)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。静态核对了命令长度、qword 对齐、环回和等待上限。
+
+**未做·未验证** Broadwell 真机看 `[GPU] ring selftest ok magic=0x000000004E4F5655`。若出现 `[GPU] ring skipped:` 或 `[GPU] ring timeout …`，保存原因及后续桌面启动日志。Gen9 及之后的提交模式未接入。
+
+## B-60 — 用 Intel BCS 搬一张 64×64 棋盘
+
+**为什么** scratch 写入证明命令流在运行。2D 路径还需要验证 surface 寻址、像素格式和拷贝完成顺序。
+
+**做法** 在私有 GGTT 窗口里映射两张 32 位、256 字节 pitch 的 64×64 vidmem，通过 CPU aperture 写入两色棋盘并清空目标。提交 Gen8 十 dword `XY_SRC_COPY_BLT`，加 `MI_FLUSH_DW` 的 GGTT 完成标记。HEAD 和完成标记都到位以后，从目标 aperture 读回跨行的四个像素。失败时输出一行 `[GPU] 2d blit skipped: …`，软件绘制继续。参考 [Intel Broadwell Blitter PRM](https://cdrdv2-public.intel.com/690807/intel-gfx-prm-osrc-bdw-vol-10-blitter.pdf) 和 [i915 Gen8 中的 MI_FLUSH_DW](https://github.com/torvalds/linux/blob/v4.14/drivers/gpu/drm/i915/intel_lrc.c)。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。只验证了编译与代码自洽。
+
+**未做·未验证** 未在真机验证。Broadwell 串口应见 `[GPU] 2d blit selftest ok 64x64`。若出现 `2d blit skipped:`，保留原因并确认软件绘制继续。无 Intel GPU 的 QEMU 跳过 BCS 自检。
+
+## B-61 — 把 Intel BCS 接进 gpu2d 矩形拷贝
+
+**为什么** B-60 的自检使用私有 surface。桌面同像素格式的矩形需要通过同一个 gpu2d 接缝选择后端。
+
+**做法** `nd_blit()` 将同像素格式的矩形交给 `gpu2d_blit()`。硬件可用且矩形在 64×64 私有缓冲范围内时，按调用方的 stride 装入源，等待 BCS 完成并采样读回，再写回目标。大矩形、可能重叠、异常 stride、颜色转换及未通过自检的机器使用原软件路径。首次提交、完成或读回失败时，在写回调用方目标前永久关闭硬件 blit，打一行 `[GPU] 2d blit disabled: …; using software`，本笔也走软件。公开函数签名保持原样。
+
+**验证** 固定构建脚本返回 `exit=0`，三个产物时间戳刷新。宿主桩测试覆盖带 stride 的软件拷贝、硬件分支返回、失败回落及关闭后继续软件。仓库的 `display-selftest.sh` 在既有的 memory-selftest 链接步骤缺少 `acpi_pm_timer_port`，`check-rootfs` 的既有目录数断言期望 77、实际 78。
+
+**未做·未验证** 真机在 Broadwell 通过 B-58 到 B-60 后触发一笔同格式且至多 64×64 的桌面矩形拷贝，应见 `[GPU2D] backend=intel-bcs (first blit complete)`。故障测试构建可把运行期 `intel_gpu_try_blit()` 的完成结果强制视为失败，检查禁用行只出现一次且后续绘制持续工作。当前硬件路径经过暂存缓冲，速度未在真机测量。
+
+
+## B-70 — 通过 dmesg 读取内核日志
+
+**为什么** 串口或日志介质不可用时，nsh 仍需能读取内存日志。
+
+**做法** 新 syscall 61 使用现有的 klog_snapshot，校验指针及 32 KiB 加终止符的容量上限，经用户页复制。dmesg 默认显示最近 20 行，可指定正整数行数，逐行输出。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** 在 QEMU 的 nsh 中执行 help、dmesg 和 dmesg 3，并在出现 [LOG] no writable medium 时重复查询。
+
+
+## B-71 — 为 VFS 文件描述符提供 lseek
+
+**为什么** 用户程序需要从同一个描述符直接读取指定位置。
+
+**做法** 新 syscall 62 用 VFS 的 stat 获取文件大小，支持 SET、CUR、END，允许 0 到 EOF 的闭区间。复用 open 初始化、read/write 消费并推进的逐描述符偏移。失败保留原偏移。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。新增按需运行的只读 seektest。
+
+**未做·未验证** QEMU 中分别对 NovusFS 和 FAT 上各一个非空文件运行 seektest <路径>，应输出 seektest: PASS。覆盖首字节重读、EOF、两端越界和失败后偏移保留。
+
+
+## B-72 — 记录父 PID 并通过 ps 枚举任务
+
+**为什么** nsh 原先无法观察进程及其创建者。
+
+**做法** 创建任务时保存当前 PID，启动期无当前任务时用 0。新 syscall 63 通过定长结构和容量上限导出非空槽。ps 使用固定列宽并按字段边界读取任务名。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。C 与 Rust 均编译期校验 ABI 大小。
+
+**未做·未验证** QEMU 桌面打开 nsh 后执行 ps，核对 idle、dwm、session、nsh 和 PID、PPID、STATE、NAME 四列。保留创建时的 PPID，孤儿重挂留待后续。
+
+
+## B-73 — 在内核故障报告中显示符号位置
+
+**为什么** 单独的 RIP 数字需要额外的构建符号才能解释。
+
+**做法** 线性查找已知符号及其偏移，诊断表额外收录 kpanic 和 mm_selftest。只接受同一地址下方 4 KiB 以内的候选，缺失时显示 at ?。在异常名与寄存器行之间插入 at 行，蓝屏沿用原绘制和尺寸。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。1024×768 下三行 detail 均在原裁剪区域内。
+
+**未做·未验证** QEMU 可用 CONFIG_NOVUS_TRAP_PF_SELFTEST=y 的测试构建，核对串口 [PANIC] KERNEL_FAULT 和 at mm_selftest+0x…，并检查同样的蓝屏位置。全量符号表及多帧展开留待后续。
+
+**B-73 验收补充** 当前故障注入指令位于 mm_init，因此诊断表也收录 mm_init。运行该自检时预期 at mm_init+0x…。重新构建通过。
+
+
+## B-74 — 从 ACPI 初始化 HPET 作为延时后备
+
+**为什么** 缺少可用 PM timer 时仍需要有刻度的微秒延时。
+
+**做法** 校验 ACPI HPET 表的 GAS，建立 UC MMIO 映射，从 GCAP 得到位宽及周期，计算频率并提供 hpet_us。每段延时先试 PM timer，再试 HPET，最后用 PIT 通道 2。轮询有上限并保留启动画面 tick。[Intel HPET 规范](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf)
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** QEMU q35 对比 HPET 开关两种启动，检查 [HPET] base=… period=… 或 [HPET] not present 与后续阶段。32 位 hpet_us 随硬件计数器回绕，延时采用掩码差值。未接入 HPET 比较器中断。
+
+
+## B-75 — 只读解析 PCI MSI 与 MSI-X 能力
+
+**为什么** 枚举日志缺少设备的消息中断能力。
+
+**做法** 检查 Status.Capabilities List，沿对应 Header Type 的标准链读取，用位图阻断环。每台命中设备一行，MSI 输出 MMC 换算的向量数及 64bit 位，MSI-X 输出表与 PBA 偏移和 BIR。读取 PCI 配置空间，保留现有中断设置。[PCI 寄存器字段定义](https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h)
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** QEMU 或真机串口检查 [PCI] bb:dd.f msi vectors=… 64bit=… 和 msix table=… table_bir=… pba=… pba_bir=…，同一设备的两种能力合并一行。
+
+
+## B-76 — 新增 grep 和 find
+
+**为什么** nsh 缺少内容与文件名查询。
+
+**做法** grep 逐块匹配，命中行从原文件分块输出，可跨块和超长行，-i 折叠 ASCII 大小写。find 逐项递归至第 8 层，名字模式支持 * 和 ?，逐行输出绝对路径。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。
+
+**未做·未验证** QEMU 在 nsh 执行 help、grep -i <串> <文件>、find <目录> '*.jpg' 和不存在的路径。核对匹配结果、缺失路径错误、无尾部换行及跨 4 KiB 的匹配。Unicode 大小写折叠和完整 glob 语法留待后续。
+
+
+## B-77 — 添加 NUC JPEG 查看器
+
+**为什么** 图形桌面缺少打开 JPEG 的应用。
+
+**做法** 新入口 imgview，窗口标题 JPEG Viewer，初始 512×381，沿用 WM 的 120×48 窗口下限。在窗口键入绝对路径并回车。Rust 逐块读文件，复用 C JPEG 解码器在 ring 3 解码，WM 校验自有 vidmem 对象并按窗口可用区域等比居中。解码、读取或映射错误显示一行文字。
+
+**验证** 固定构建脚本返回 exit=0，三个产物刷新。通过现有 objcopy 和 xxd 路径链接 k_app_imgview。Rust 栈仅保留路径与元数据，解码使用 2 MiB 固定工作区、512 KiB 输入与 640 KiB 像素映射。
+
+**未做·未验证** QEMU 在 nsh 执行 imgview，在窗口输入 JPEG 路径并回车，查看 [APP] imgview: JPEG decoded。缩放窗口检查居中，输入损坏 JPEG 检查错误行。输入超过 512 KiB、维度超过 4096 或超出工作区预算时拒绝解码。
+
+
+## B-78 — 增加默认关闭的 SMEP/SMAP 开关
+
+**为什么** 内核需要可选的用户页取指与数据访问隔离，便于逐步验收。
+
+**做法** 默认 n。打开后在 kmain 新页表安装后检查 CPUID，支持两项时先 CLAC，再置 CR4.SMEP 和 CR4.SMAP。vm.c 的 vm_smap_copy_active 在中断屏蔽的单页复制中配对 STAC/CLAC，trap.c 的 user_copy 和 user_read_byte 在按任务页表校验后复用该入口。外部地址空间和加载器继续访问 supervisor physmap。SYSCALL 的 FMASK 加 AC，trap_dispatch 开始时清 AC。
+
+**验证** 分别构建 y 和默认 n，固定构建脚本均返回 exit=0，最终三个产物刷新为默认配置。检查开启对象中的 STAC/CLAC 和编译标志。
+
+**未做·未验证** 未开启验证，请人类在 QEMU 里开开关跑一次。使用支持两项特性的 CPU 模型，核对 [CPU] SMEP/SMAP enabled、桌面和 nsh 文件及 IPC 操作。当前以运行调度器的核心为范围，未来 AP 承载用户任务时须在各核启用。
+
+
+## B-79 — 修复根目录与 IRQ 宿主检查
+
+**为什么** 布局表已增加 /Novus/font，镜像检查及 fsinfo 仍使用旧计数。IRQ 桩依赖旧 ACPI、PS/2、网卡接口，内存桩缺少 PM timer 接口。
+
+**做法** 检查器读取布局声明，ISO 测试使用独立最小布局和正确的文件记录。同步 fsinfo 和目录规范。IRQ 桩使用现行接口并覆盖 IRQ 与轮询两条路径，内存桩模拟无 PM timer。
+
+**验证** 五条 ISO 回归通过，实际镜像 441 项通过，IRQ 61 项及调度自检通过。固定构建脚本 exit=0，三个产物均刷新。内存自检通过。
+
+**未做·未验证** 本机无 QEMU，未运行 irq-qemu-test.ps1 的客体检查。display-selftest.sh 的后续图形链接仍缺 TTF、图标等符号，独立于本次已通过的内存桩。
+
+
+## B-80 — 增加匿名 mmap 与 munmap
+
+**为什么** NUC 应用需要可回收的大块用户内存。
+
+**做法** 追加 syscall 64、65，匿名地址由内核选取。长度向上取整，单次上限 16 MiB，支持 READ 和 READ|WRITE。映射立即分配清零页，失败释放本次数据页。解除前校验整个区间归匿名映射所有。页表留待复用和进程退出回收。nsh 的 memtest 写满 1 MiB 并逐字节读回。显式 vidmem 映射避开匿名区。
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 441 项通过。
+
+**未做·未验证** 未接文件映射、COW 或缺页延迟分配。需在客体运行 memtest，复验 PASS、重复映射及无效参数。
+
+
+## B-81 — 识别并只读挂载 exFAT
+
+**为什么** exFAT U 盘和 Basic Data 分区此前无法经 VFS 读取。
+
+**做法** 自动识别裸卷、MBR 0x07 和 GPT Basic Data 的 exFAT 签名。校验主引导区与校验和，按 FAT 或连续簇读取，解码跨簇 UTF-16 文件名和有效数据尾部。VFS 强制只读。识别或挂载失败保留空挂载点，启动继续。[exFAT 格式规范](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification)
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 441 项通过。仓库镜像工具无 exFAT 格式化器，用临时宿主样本和现有 GPT 写入器验证裸卷、MBR、GPT、损坏校验和、跨簇长名、碎片文件、连续子目录和补零。
+
+**未做·未验证** 请用真实 exFAT U 盘验证自动挂载、ls、cat 和拒绝写入。现版仅主引导区，未读取 Up-case 表，ASCII 折叠大小写，其余字符精确匹配。继承 VFS 的 56 字节文件名上限，每卷最多缓存 255 项，每个目录扫描最多 4 MiB。未实现写入和格式化。
+
+
+## B-82 — 增加 fork 与阻塞 wait
+
+**为什么** NUC 任务需要复制当前进程并取回子进程退出码。
+
+**做法** 追加 syscall 66、67。新任务使用独立 CR3，逐页复制用户内容和权限，复制描述符记录并建立独立 IPC 收件箱。调度入口保存每个任务的 x87/SSE 状态。子进程返回 0，父进程收到 PID。退出释放地址空间，保留可等待状态，直到父进程取走或退出。nsh 的 forktest 子进程向串口打印并 exit(7)，父进程在终端输出结果。
+
+**验证** 固定构建脚本 exit=0，镜像 441 项通过，IRQ 和调度宿主自检通过。
+
+**未做·未验证** 需在客体验证 forktest、重复等待、先退出后等待、父进程提前退出与地址空间隔离。共享显存页按内容私有复制，句柄和窗口归属不继承。exec 需实现当前任务映像替换、参数装载和失败回滚，留到独立任务。
+
+
+## B-83 — 构建门控 NUC 地址随机化与金丝雀选项
+
+**为什么** NUC 用户栈和匿名堆地址原先固定，金丝雀缺少统一构建开关。
+
+**做法** CONFIG_NOVUS_ASLR 默认 n。开启时用 TSC 和递增计数混合生成页偏移，分别调整栈顶和匿名堆起点，fork 保留父地址布局。装载前检查随机栈与映像页重叠。CONFIG_NOVUS_STACK_CANARY 默认 y，当前仅导出构建宏，继续使用 -fno-stack-protector。
+
+**验证** ASLR=y 和默认 n 两次构建均 exit=0，核对编译标志。最终三个产物已刷新为默认配置，镜像 441 项通过。
+
+**未做·未验证** 客体需比较多次独立启动 NUC 的栈、mmap 地址及默认模式。固定链接映像、PE 栈和金丝雀检测未改。金丝雀运行时需先实现并验证 per-CPU GS、入口切换与失败处理。
+
+
+## B-84 — 增加 UTC 与 UTC+8 本地时间
+
+**为什么** 桌面和 nsh 需要按固定偏移显示当地日期和时钟。
+
+**做法** RTC 将校准后的 UTC 时间转换为本地日历，默认 UTC。追加 syscall 68、69，nsh 提供 tz 与 date，桌面时钟沿用 rtc_now/rtc_now_date。修正 12 小时 BCD 的 PM 位处理。Win32 现有 GetSystemTime/GetLocalTime 共用 UTC 路径，NTP/TLS 保持 UTC。
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 441 项通过。宿主 RTC 桩覆盖 BCD PM、UTC+8 跨年、无效偏移以及设置时区后 UTC 时间戳保持不变。
+
+**未做·未验证** 需在桌面和 nsh 核对 tz set UTC+8 后 date 与时钟的小时、日期，再切回 UTC。设置重启恢复默认，无 DST、持久化和 Win32 本地时间独立入口。
+
+
+## B-85 — 为本地更新保留并恢复上一次文件版本
+
+**为什么** nsh 的 --apply 原先在用户态直接写文件，内核回滚列表也只在 RAM 中。重启后无法恢复。
+
+**做法** 更新 ABI 保留原编号，追加操作 9。nsh 把本地路径交给内核验证签名和范围，再按 PUT/DEL 应用。先在 /.novusfs 的备用槽写完旧数据和校验记录，WAL 持久化 pending 状态后才改目标。成功应用替换上一次备份。update rollback 优先恢复未完成的应用，否则恢复上一次已完成更新，删掉该次新增文件，并精确恢复旧文件长度。没有备份、UUID 不匹配或 I/O 失败分别报错。沿用 --rollback <uuid>。应用和备份各限 1 MiB，清单最多 64 项。
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 441 项通过。novupkg selftest 与更新服务宿主测试通过。以 novupkg 签名包和 NovusFS 镜像副本，验证损坏签名、文件缩短、创建与删除、重挂载恢复、pending 优先、保留上一次备份、再次应用与回滚、无备份分支和 Merkle 校验。
+
+**未做·未验证** 请在已安装的测试盘上验证 nsh 应用、重启后回滚和中断恢复。回滚覆盖文件字节和存在性，不撤销新建的父目录。没有自动开机回滚、整包单事务或内核镜像切换。A/B 需要更改分区布局、安装器和引导选择，留到单独设计并做物理掉电验收。
+
+
+## B-86 — 修 U 盘启动两处 #PF（BDA EBDA 读、NKM 测试模块 ABI）
+
+**为什么** 新版镜像从 U 盘启动直接蓝屏。B-56 把线性 0 页改成 absent 后，`kernel/acpi.c` 仍直接解引用 BDA 的 EBDA 指针（`cr2=0x40E`）；修掉后又崩在 `cr2=0x40`，现场是 `kputs(0x40)`：NKM 自测模块 `demo_drv` 的桩代码按 SysV ABI 把字符串放在 rdi，内核是 Windows x64 ABI、只认 rcx，调用时 rcx 还是上一个调用留下的 0x40。
+
+**做法** `kernel/acpi.c` 新增 `bda_ebda_segment()`，改经 `phys_to_virt(0x40E)` 从 physmap 读 EBDA 段地址，`acpi_find_table`/`acpi_scan_all` 两处调用替换，保留零页守卫。`tools/nkmgen` 的 `build_text()` 两个桩改为 Microsoft x64 ABI：`sub rsp,0x20` 影子空间、kputs 字符串走 rcx、magic 指针走 rdx，重定位 imm64 偏移随之改为 14/24/34 与 78/88/98；`security/nkm/nkm_test_module.h` 与 `out/test.nkm` 重新签出。`kernel/kmain.c` 增加 `[BOOT] kernel base` 打印（kputs_hex 自带 `0x`，前缀不重复），`Makefile` 的 LDFLAGS 增加 `-Wl,-Map=build/novus.map`，便于把崩溃 rip 反解到符号。
+
+**验证** 固定构建脚本 exit=0，三个产物刷新，镜像 `out/novus-desktop.img` MD5 `D094B01E5443E8CDC4DCC8CBCCF052D1`。云主机 QEMU 以 `usb-storage` 引导该镜像：`[NKM] === selftest PASSED ===`，`nkm: demo_drv init/exit` 正常输出，重定位解出 kputs、按名找到模块、卸载释放槽位全部 PASS，随后进桌面（dwm/fileman/taskman/settings 四个任务在跑，截图 1024x768 正常）。U 盘（disk 4 SanDisk）已刷入该镜像并做 GPT 重定位，写后全量回读 `verified: 67108864 bytes identical`，GPT 主备一致、payload 1..25 MiB diff=0。新模块的签名与摘要已用独立脚本复核：旧镜像的签名能通过同一套实现验证，新镜像哈希与 Ed25519 均可自校验。
+
+**未做·未验证** 真机 U 盘启动未复验（只做了 QEMU）。本机 cargo/rustc 缺失（rustup 无已安装 toolchain），`tools/nkmgen` 的改动没有用 cargo 重新跑过，`nkm_test_module.h`/`out/test.nkm` 是用等价的 Python 脚本 `out/nkm_patch.py` 按同一字节布局重签的；装回工具链后跑 `make nkm-test-module` 应产出同样的字节。未提交、未推送。`kernel/net_http.h:4:33` 的 `'/*' within comment` 告警是既有的，未处理。
+
+
+## B-87 — 同步上游 chen-xin-Liam/novus-os 的 main（fb50eca）
+
+**为什么** 本地分支落后真正的上游：origin（zcy20130330）在 2026-11-22 被 force-update 到 `b2dbf21`，而 chen-xin-Liam 的 main 已到 `fb50eca`（2026-12-01），中间多了 25 个提交：NUC loader 段表边界校验、NovusFS superblock/WAL 恢复、NTFS 安装支持、UHCI、PM_TMR 改从 FADT 读、TSC 校准回退、整套蓝屏（`kernel/bsod.c`/`bsod.h`）、安装向导与磁盘分区 UI、host-only CI 回归门。
+
+**做法** `git remote add upstream git@140.82.112.4:chen-xin-Liam/novus-os.git`（本机 hosts 把 github.com 指到 127.0.0.1，必须走 IP + `id_ed25519_zcy`），fetch 得 `upstream/main=fb50eca`，合并基 `91b19a8`，双方各 25 个提交。B-86 改动先 stash，`git merge --no-commit --no-ff`，10 文件 14 处冲突逐块决议：本地独有的 `hello`/`imgview`（Makefile、apps/Cargo.toml、kernel/apps.c）、B-55 的 `nd_bsod`（graphics/nd.h、nd_demo.c）保留；`kernel/gpu2d.c` 取上游三成员 `gpu2d_vendor_t`（多 `ops`）并**补回被冲突解法丢掉的 `intel_init()`**，否则表项引用未声明符号；`kernel/kmain.c` 取上游，本地 diag 条依赖的 `nd_input_banner`/`usblog_gap_reason`/`gpu_probe_line` 已被上游删除，跟着改为 `usblog_retry/usblog_flush/nwm_repaint_all`；`kernel/mountcfg.c` 的 `exfat` 与 `ntfs` 都留；`kernel/nuc.c` 取上游“先算栈范围再查段重叠”，补回 B-83 的 `stack_base -= vm_aslr_offset()`，并把上游删掉的 `top` 换成 `stack_top = stack_base + stack_pages*4096`（入口 rsp、返回槽、trampoline 全走它）；`kernel/trap.c` include 双留，页错误内核路径仍用本地 `kernel_fault_stop`，其余故障走上游 `bsod_fault`。
+
+**构建环境** 本机 Rust 工具链此前被认为缺失：实际 `.rustup/toolchains/stable-x86_64-pc-windows-gnu` 在，但 `bin/cargo.exe` 被删了。用 `rustup component remove/add cargo` 重新取回 1.100.0，`rustup target add x86_64-unknown-none` 供 apps 用。`build_sync.cmd` 三处修：CARGO_HOME/RUSTUP_HOME 指回真实目录（原来指向不存在的 `C:\Rust\cargo`）；工具链 bin 里带 `libwinpthread-1.dll`/`libgcc_s_seh-1.dll`，放在 PATH 最前会让 mingw 的 `cc1.exe`/`as.exe` 加载错版本 DLL 直接 `0xC0000139` 静默退出，改成放在 mingw 之后；仓库路径含中文会让 msys 的 objcopy 打不开路径，改从 junction `C:\novus` 构建（`C:\Rust\tc`、`C:\Rust\cargo` 也是 junction，给 ASCII 别名）。
+
+**验证** 固定构建脚本 `exit=0`，`out/novus-desktop.img` MD5 `DBCAC301DBFF4157196CE77C08A6A8C9`（67,108,864 B）、`out/novus-live.iso` 63,541,248 B。云主机 QEMU 用 `usb-storage` 引导合并后的镜像：`[BOOT] kernel base 0x7D526610`，`[NKM] === selftest PASSED ===`（含 `loaded: demo_drv digest=7a4ab1da786bf2eb`，即 B-86 重签的模块）、`[NTFS] selftest: PASS`、NovusFS+WAL+Merkle PASS、调度/NWM/GFX3D 自检全 PASS，没有意外 `#PF`，随后进桌面，设置与文件管理器两窗、5 个任务 3 个窗口、运行 1 分 15 秒，截图 1024x768 正常（文件管理器里能看到上游新加的 `setup` 程序）。
+
+**未做·未验证** 合并与 B-86 都只到本地提交，**未推送** origin/upstream。真机 U 盘未重刷、未复验（U 盘里还是 B-86 那份 `D094B01E…`）。`user/novusd/tests/data/eicar.txt` 在合并中被标成删除（上游侧删除，用于 AV 测试样本），未单独核对。`kernel/net_http.h:4:33`、`kernel/net_tcp.c:324`（`g_se_ooo` 未使用）、`fs/ntfs/ntfs_selftest.c:33`（`back` 未使用）是既有告警，未处理。`apps/src/bin/hello.rs` 仍未纳入版本管理但已进构建表项。
+
+## B-88 — 无 2D 引擎时按脏矩形刷新（单包围盒 → 多矩形区域）
+
+**为什么** 系统里没有任何可用的 2D 引擎：`kernel/gpu2d.c` 的 Intel/AMD/NVIDIA 三个后端都返回 ENODEV（NVIDIA 要 GSP 固件，Intel 要自己写 ring+GTT），所以"CPU 绘图"不是回退路径，而是唯一路径。这时每帧的开销几乎全部是 `nd_present()` 往 UC 扫描缓冲里写的字节数。而脏区一直是一个**单一包围盒**：`wm.c` 的 `g_damage`、nvgui 的 `g_ctx.damage`、光标的 `g_cursor_damage` 三处都用 `nd_rect_union` 合成，于是指针从屏幕中部跳到左上角、或者指针移动的同时时钟/进度条/窗口动画各自脏一小块，都会合成一个接近全屏的矩形——合成和呈现都按这个盒子来。1024x768 全屏一份拷贝在 QEMU 里实测 786,432 px 花 16.5–20.1M 周期（wc=0），即 21–26 周期/像素；真机 UC 帧缓冲上还要更差。
+
+**做法** `graphics/nd.h`/`nd_core.c` 新增 `nd_damage_t`：固定 8 个矩形的脏区表，不做任何分配（合成器跑在定时器中断里）。`nd_damage_add()` 的合并准则是"并集多出来的像素数"（多出来的像素本来也要拷一次，所以这是精确成本）：包含关系直接折叠，重叠或被包含的直接吞掉，浪费 ≤2048 像素就近合并，表满时并入浪费最少的那格；`damage_fold()` 在合并后把被新矩形吞掉的旧项删掉，避免同一块区域被拷两次。`nd_present_region()` 一次等垂直消隐（按包围盒判定），逐个矩形 `surface_copy`，逐矩形刷镜像输出，最后统一画光标、统一 `sfence`；`nd_present(r)` 变成单矩形包装，外部调用点不用改。
+
+接入三处：`wm.c` 的 `g_damage` 换成区域，`paint()` 拆成 `compose()`（只画进离屏缓冲）+ `paint()`（compose 后 present），新增 `paint_region()` 先逐矩形合成再一次性 `nd_present_region()`——多次 present 会各自等一次消隐，所以必须一起走；`nvgui.c` 的 `ng_damage()` 改为入表，新增 `ng_take_damage_region()`（旧的 `ng_take_damage()` 保留，返回包围盒）；光标脏区改为区域，`nd_cursor_set()` 的"旧位置 + 新位置"就是两个矩形，不再合成一条从旧点到新点的带子。
+
+**验证** 构建 `exit=0`，`out/novus-desktop.img` MD5 `3E1CB9BA057D31974EA93EAF694FCE3D`（67,108,864 B）、`out/novus-live.iso` 63,541,248 B。`nd_selftest` 新增 8 项脏区检查（远距离两块保持分离、包含折叠、邻近合并后的面积、16 块不断入表仍不越界、reset），共 `0x36` 项全过、0 失败。云主机 QEMU（usb-storage 引导该镜像，VNC 下用 QMP `input-send-event` 注入绝对坐标）跑桌面：光标从 (512,256) 跳到 (295,113) 那一帧日志为 `[NDC] take damage 295,113 229x163 rects=2`——两个 12x20 的矩形共 480 px，旧策略是 229x163=37,327 px，同一帧少拷 78 倍；随后的连续小幅移动仍是 `rects=1`（52x38，与旧策略等价，没有退化）。全屏首帧仍是 `rects=1 px=786432`，桌面、窗口文字、圆角、光标（含下标尾部）截图逐像素检查无残留、无拖影，`[NKM]/[NOVS]/[NTFS]/[PE]/[SCHED]/[NWM]` 自检全 PASS，无意外 `#PF`。
+
+**刷盘** U 盘 disk 4（SanDisk，30081024 扇区）已刷入该镜像：LBA 2 起 67,107,840 字节逐字节一致（payload MD5 `5B046F68379B7A9157F1F639A6184035`），分区表 CRC 未变（`DA0BD660`），分区 1 `System` 16 MiB @1 MiB、分区 2 8 MiB @17,825,792。`out/flash-usb.ps1` 的回读改成"跳过 LBA 0/1 + 校验分区表 CRC"，因为 Windows 会把外来 GPT 的 backup LBA 改指到盘尾（30081023）并重算头 CRC——正好是 LBA 1 里的 8 个字节，主 GPT 自洽，UEFI 只读主表。
+
+**未做·未验证** 只在 QEMU（TCG，wc=0）量过，真机 UC 帧缓冲上的实际帧率没有测；`gpu2d` 硬件后端仍全部 ENODEV，这次优化的是软件路径本身。窗口拖动这种"整块都在动"的帧包围盒本来就大，区域表帮不上多少。已本地提交 `65d0f1b`，未推送。
+
+## B-89 — USB 栈三项补强：BOT 阶段记账与复位恢复、事件环中断驱动、SCSI 命令面
+
+**为什么** 对着 `dgos`/`mind_os`/`edos` 三个真的把 xHCI 做到能用的实现读了一遍，我们的差距集中在三处：① `bot_command()` 一次 Bulk-Only 失败就直接把错误抛给上层，握着阶段（CBW/DATA/CSW）却不做任何复位——`mind_os` 的 `settle()` 是 abort pipe → Bulk-Only Reset → ClearFeature(HALT) 两端点 → reset toggle → 重发 CBW 五步，我们一步都没有；② 事件环全靠轮询，控制器每次完成都要等下一轮 `ev_next`，INTE 一直没开；③ SCSI 命令面只有一半（这一条读代码后发现大部分已有，见下）。
+
+**做法（A：BOT 阶段记账 + 复位恢复 + 禁盘）** `kernel/usb.c` 新增 `bot_stage_t`（`BOT_ST_CBW/DATA/CSW`），把 `bot_command()` 主体拆成 `bot_command_ex(..., bot_stage_t *stage)`、每个阶段动手前写 `*stage`，原来的 6 参 `bot_command()` 保留为包装。新增 `bot_clear_halt()`（`0x02/0x01`、`wValue=0`）、`ep_state_of()`（读 output device context DW0 bits2:0 拿端点状态）、`bulk_ep_recover()`（先重置 ring，Disabled 只重挂 DEQ、Halted 发 `TRB_RESET_EP`、其余发 `TRB_STOP_EP`，最后 `TRB_SET_DEQ` 且 DCS=1）、`bot_reset_recovery()`（两个 bulk 端点 recover → 类请求 `0x21/0xFF` Bulk-Only Reset、`wIndex=msc_iface` → ClearFeature HALT 两端点）。`bot_retry()` 包住所有 MSC 操作：每次失败打 `[USB] msc fail op=… stage=… attempt=…` 并做一轮恢复，`BOT_ATTEMPTS 3` 次仍失败累计计数，连续 `BOT_FATAL_FAILS 6` 次就把 `msc_dead` 置位并打 `[USB] disk slot … disabled after … failed commands`，此后 `usb_read/usb_write` 开头直接返回 -1，不再拿坏盘拖住启动。`usb_t` 补 `msc_iface`（`parse_config()` 在 `cls==0x08` 时记接口号）、`msc_fails`、`msc_dead`，四个入口（read/write/flush/powerdown）全部改走 `bot_retry`。
+
+**做法（C：SCSI 命令面）** 读代码发现先前的判断是错的：`usb_read` 早就是 READ(16)、`read_capacity` 早就是 CAPACITY(16) 带 CAPACITY(10) 回退、`usb_write` 是 WRITE(10) 优先 + WRITE(16) 回退、`usb_max_lun()`（`0xA1/0xFE`）也在。真正缺的是对称的那一半：`usb_read` 现在主用 READ(16)，失败且 `lba < 2^32 && n <= 0xFFFF` 时清零计数改发 READ(10) 再 `bot_retry` 一次，和 write 的“10 字节优先”对齐；其余（CAPACITY16/10、Get Max LUN、多 LUN 循环注册）本来就是全的，未动。
+
+**做法（B：事件环中断驱动，两轮返工）** 首版按“ISR 独占读环、消费者只读软队列”设计：`xhci_t` 加 `irq/irq_ok/irq_count`，探测时记 `devices[i].irq`，`evq_push` 只给 ISR、`evq_pop` 只给消费者，`xhci_irq` 认 `USBSTS` bit3、把环里的事件搬进软队列后写 1 清 EINT，`usb_irq_start()` 在 `irq_init()/serial_irq_init()` 之后注册并写 INTE+RS。结果（`386116445A…`）三个端口全 `cmd timeout`、无一枚举成功——端口探测跑在输入 tick 的中断关闭区里，队列永远是空的，完成事件全滞在环里。第一次修（`C10D654D…`）加了 `ev_irq_live()`/`irq_locally_on()` 让队列空时回落读环，port 1 过了，但 port 6 的三条 Enable Slot 完成直到 port 7 开始探测才被看见——坐实“ISR 独占环”在中断不被投递的时段必然饿死。
+
+定稿改成**事件环单一读者**：`xhci_irq` 只做 `irq_count++` 与清 EINT，不再搬事件；`ev_next()` 在 `irq_save()` 内先 `evq_pop`，空则 `evq_fill` 再 `evq_pop`——软队列降级成纯溢出缓冲，环永远只有这一个读点。删掉 `g_evq_pend[]` 与 `xhci_hc_reset()` 里的 pend 清零，`evq_push/evq_pop` 的注释改成“同一读者”。`controller_program()` 只写 RS（此时 handler 还没装），末尾 `if (irq_ok) xhci_irq_arm()`。INTE 仍然真开、ISR 仍然有计数与 EINT 记账，但正确性不依赖中断是否被投递。
+
+**验证** 构建 `exit=0`（唯一告警是既有的 `kernel/net_http.h:4`），`out/novus-desktop.img` MD5 `9D79485AEC539E5BD76801234DB7C5DB`（67,108,864 B）、`out/novus-live.iso` `B4E1B68A7FE6B2259ECA6A8746F4694C`。云主机 QEMU 用 `qemu-xhci` + `usb-storage` + `usb-kbd` + `usb-tablet` 引导：`[USB] irq: line 0xB -> interrupt driven` 之后 port 1（存储）、port 6（`kind=keyboard`）、port 7（`kind=mouse`）三个 `probe port … ok`，`hub scan done: ccs=3 cn=3`，`[USB] disk usb00 is the boot medium`、`[STORAGE] NovusFS mounted: usb00fs`、`[LOG] boot log -> usb00 at raw LBA 0xC801`（走本驱动的真实写入）、`[ND] selftest 0x36 checks passed 0 failed`，`[NOVS]/[VFS]/[EXT4]/[NTFS]/[NKM]/[IPC]/[PE]/[VIDMEM]/[CRTC]` 全 PASS；全程只有 1 条 `transfer timeout`，是启动早期那个显式 No Op 探测（日志自己写明“ring not read, or No Op not implemented”，QEMU 的 xHCI 不实现 No Op），没有任何 `cmd timeout`、没有 `msc fail`。VNC 下用 QMP 注入绝对坐标，指针跟到约 (694,262)，截图 1024x768：桌面、设置（设备信息/实时资源面板在刷新）、文件管理器（12 个应用）正常，5 个任务 3 个窗口。
+
+**未做·未验证** HID 收不到报告这件事**与本轮改动无关**：加临时探针实测两个 HID 都进了 `usb_hid_poll`（`pending=1 dci=3`）但环里停在 `evtrb=0x1048001`、`idx=0x39`、`cy=0`，`sts=0x0`、`cmd=0x5` 说明控制器在跑且环没满；把 `usb_irq_start()` 临时注释走纯轮询老路径（`cmd=0x1`、`sts=0x8`），idx/cycle 与 HID 表现完全一致，故属该 QEMU 设备组合下的既有行为，根因未查。只做了 QEMU，未上真机；U 盘未重刷、未推送。临时探针（`g_hid_dbg`/`g_hid_probe`）已在提交前清除。
+## B-90 — 触控板三条总线补齐：I2C‑HID 多指、USB HID Digitizer 页、PS/2 厂商识别与滚轮
+
+**为什么** 三条总线各自缺了"同一层意思"：`kernel/i2c_hid.c` 有真驱动（LPSS 唤醒、UC 映射、HID 描述符、INPUT 请求轮询、tip→左键）但只取第一个字节对——单指、无 Contact ID/Count、无压力/掌压，多指手势一律看不见；`kernel/hid.c` 只认 Generic Desktop 页的 X/Y/wheel/buttons，碰到 Digitizer 页（0x0D）直接 `HID layout not understood` 丢弃，USB 触控板等于一只三点鼠标；`graphics/nd_input.c` 只做 3 字节相对鼠标，序列停在 `0xFF→0xF3 100→0xE8 3→0xE7→0xF4`，没有厂商 magic、没有滚轮握手、没有绝对模式，Synaptics/Elantech/ALPS 面板全部退化成"能动的相对鼠标，没滚轮"。
+
+**做法（A/B 共用一套解析器）** `kernel/hid.h` 重写：`HID_MAX_FIELDS` 16→48、新增 `HID_MAX_CONTACTS 10`、`hid_contact_map_t`（每槽 x/y/tip/id/width 的位偏移、位宽、逻辑范围、`valid`）、`hid_contact_t`（x,y,id,slot,width），`hid_layout_t` 增加 `touch/touch_count/contact[10]/has_touch_count/touch_count_bit/size`，新接口 `hid_decode_touch()`、`hid_palm_rejects()`、`hid_selftest()`。`kernel/hid.c` 的解析循环维护 Finger 集合栈（`slot`/`slot_stack[8]`/`depth`/`finger_next`），把"每个 Finger 一个逻辑集合"和"单集合 Report Count=N"两种描述形态归一成槽表（元素 j → 槽 slot+j），解码只查表；`contact_field()` 按 usage 填槽，并用最大槽位反推 `touch_count`（counted 形态没有 Contact Count 字段）。解码按 Contact Count 截断、丢 `tip=0`、掌压规则 `w_max>=32 && width*4 >= w_max*3` 丢弃并计数。
+
+**两处真 bug（写自测才暴露）** ① `report_id` 取的是应用集合打开时的 id，而 Precision Touchpad 把 `REPORT_ID` 写在集合头**之后**，于是恒为 0；改为"X 首次出现处的 `g.report_id`"（`ptr_rid`）。② PTP 的 X/Y 属于 Generic Desktop 页、只是落在 Finger 集合里，旧逻辑只在 Digitizer 页分支写槽表，`contact[]` 的 X/Y 永远是 0——现在 Generic 分支在 `slot != 0xFF` 时也调 `contact_field()`。③ 自测自身还有一个错：报告带 id 时载荷要跳 1 字节，`put_bits()` 没跳，写进去的位全错位（这也是首轮 23 项里 13 项 FAIL 的直接原因）。
+
+**接入** `kernel/usb.c`：`hid_report[16]`→`[64]`（5 指 PTP 报告约 46 字节）、`usb_t` 加 `hid_touch_x/y/valid`、`hid_read_descriptor()` 认 `layout.touch` 并打 `[USB] HID touch pad: contacts= report= bytes, id=`、新增 `hid_decode_touch_pad()`（最低在位槽驱动指针、tip→左键、抬指原地释放、按该槽逻辑范围映射），`hid_decode_mouse()` 首位分流。`kernel/i2c_hid.c` 删掉自带的 ~200 行小扫描器（`ihid_field_t`/`ih_value`/`ih_add_field`/`ih_parse_desc`/`ih_buttons`），改用 `hid_parse_report()` + `hid_decode_touch()`，`ih_feed_report()` 改成多指语义（860→664 行）。`kernel/kmain.c` 在 `nd_selftest()` 前调 `hid_selftest()`。
+
+**做法（C：PS/2）** `graphics/nd_input.c` 新增 `ps2_mouse_quiet()`/`ps2_mouse_id_read()`（0xF2）/`ps2_mouse_reset_id()`（0xFF→0xAA→id）/`ps2_mouse_id_after(rates,n)`，`ps2_mouse_identify()` 按 Linux psmouse 的 magic 顺序试：Synaptics/ALPS 四次 `0xF3 0xC8` → id `0x47`/`0x73`；Elantech 复位后三次 `0xF3 0x0A` → `0x03`/`0x04`；IntelliMouse `200,100,80 Hz` → `0x03`/`0x04`（保持 4 字节模式）；都不中复位记 plain。`g_mouse_packet[3]`→`[4]`，`mouse_byte()` 按 `g_mouse_pkt_len` 收包，4 字节时取 `packet[3] & 0x0F` 符号扩展成滚轮并推 `ND_EV_WHEEL`（与 USB 同号：正=向上）。另加 `nd_input_selftest_ps2()`：把两帧合成包直接喂给 `mouse_byte()`，断言解出 `+1` 与 `-1` 两个档位（QEMU 的模拟鼠标应了 magic，但它的 monitor 注不进滚轮档位，只能这样证），测完恢复 `g_buttons` 并清空队列。
+
+**验证** 构建 `exit=0`（告警仍只有既有的 `kernel/net_http.h:4`、`wm/novus-wm/nwm.c:836` 未用函数），`out/novus-desktop.img` MD5 `0B47C493D925F7CACF1EFF71BCCE52B6`（67,108,864 B）。云主机 QEMU（`qemu-xhci` + `usb-storage` + `usb-kbd` + `usb-tablet`，VNC + QMP）引导：
+- `[HID] selftest: 0x17 checks passed, 0x0 failed` —— 23 项覆盖 PTP 双 Finger 集合解析（2 槽、report id 1、15 字节）、单手坐标/ID、双手第二指、Contact Count 截断、抬指丢弃、掌压丢弃、单集合 `Report Count=2` 形态、3 字节鼠标回归。
+- `[PS2] pointer: IntelliMouse (wheel) id=0x0000000000000003, packets=4 bytes` + `[PS2] wheel selftest: 2 notches decoded (+1,-1)` —— 握手与 4 字节解码都通了。
+- `[STORAGE] NovusFS mounted: usb00fs`，`[ND]/[NOVS]/[NKM]/[NTFS]/[SCHED]/[NWM]` 无 FAIL、无 panic；截图 1024x768 桌面/面板/光标正常，1470 色。
+
+过程证据：首版 `7E9F0CD8…` 8 过 15 败、`27AC735B…` 10 过 13 败、`459026AB…` 12 过 11 败，一路定位到上面两处解析 bug 与自测的 id 偏移错，最终 `0B47C493…` 全过。
+
+**未做·未验证** 只有 QEMU：`usb-tablet` 不是 Digitizer 设备、QEMU 也没有 I2C‑HID 控制器，所以 USB/I2C 的多指路径只由 `hid_selftest()` 的合成描述符证明，没有真实设备端到端；PS/2 只有握手 + 解码自测，滚轮事件没有真正从 IRQ 走到 `nd_input`（QEMU 的 monitor 与 QMP 都不接受 wheel 轴，VNC 的 4/5 号键在该机上也送不进去）。真机上（HP EliteBook，历史读数 `i2c=0 bus=3`）能不能被这次改动救活，需要实机日志。已本地提交，未推送、未刷 U 盘。

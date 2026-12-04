@@ -54,13 +54,22 @@
 | 22 | `mount` | 挂载 |
 | 23 | `umount` | 卸载 |
 | 24 | `mounts` | 查询挂载表 |
-| 25 | `update` | 更新服务控制 |
+| 25 | `update` | 更新服务控制。操作 9 用 path 安装已签名本地包；操作 6 回滚，零 UUID 表示最近一次 |
 | 26 | `https` | HTTPS 客户端控制 |
 | 27 | `console` | 串口控制台读/写 |
 | 28–37 | DWM | `vmem_alloc/free/map/grant`、`surface_present`、`wait_vsync`、`set_exclusive`、`set_cursor`、`dwm_query`、`set_mode`（受 `CONFIG_NOVUS_DWM` 门控） |
 | 40 | `win32` | Win32 API 门（仅 `TASK_ABI_WIN32` 任务可调用） |
 | 41 | `pe32_exec` | 从 VFS 执行 PE32 镜像 |
 | 60 | `exit` | 退出进程 |
+| 61 | `dmesg` | 读内核日志 |
+| 62 | `lseek` | 设置文件读写位置 |
+| 63 | `ps` | 枚举进程 |
+| 64 | `mmap(len, prot)` | 匿名零页映射。READ=1，READ\|WRITE=3，最大 16 MiB |
+| 65 | `munmap(addr, len)` | 释放匿名映射的页。地址需页对齐，长度向上取整 |
+| 66 | `fork()` | 复制 NUC 任务。父进程收到子 PID，子进程收到 0 |
+| 67 | `wait(pid)` | 等待指定 fork 子进程并消费其状态，返回零扩展的 32 位退出码；负值表示错误 |
+| 68 | `tz(op, hours)` | 0 查询（hours=0），1 设置（hours=0 或 8） |
+| 69 | `localtime(out, len)` | 8 字节本地日历，依次为 u16 年、u8 月日时分秒及星期（周日为 0） |
 
 Win32-ABI 任务只放行 **40** 与 **60**，其余调用由分发器拒绝。
 

@@ -11,8 +11,7 @@
 
 #include "novu_format.h"
 
-/* Parse up to `cap` entries. Returns the entry count, or -1 on malformed
- * input (a bad line is skipped, but an out-of-range numeric is rejected). */
+/* Return the entry count, or -1 for bad input or too many entries. */
 INT32 novu_manifest_parse(const char *text, UINT32 len,
                           novus_manifest_entry_t *out, UINT32 cap);
 

@@ -191,7 +191,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
   UINT64 sym_tbl, rel_tbl;
   UINT64 entry;
   UINT64 want = hdr->stack_size;
-  UINT64 stack_pages, stack_base;
+  UINT64 stack_pages, stack_base, stack_top;
 
   if (hdr->seg_count == 0u || hdr->seg_count > NUC_MAX_SEGS) {
     return NUC_EINVAL;
@@ -221,6 +221,14 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
   }
   stack_pages = (want + 4095u) / 4096u;
   stack_base = NUC_STACK_TOP - stack_pages * 4096u;
+
+#if CONFIG_NOVUS_ASLR
+  /* B-83: optional stack ASLR. Both the overlap check above and the mapping
+   * below read the shifted base, so a randomized stack can never land on a
+   * segment or on the trampoline page. */
+  stack_base -= vm_aslr_offset();
+#endif
+  stack_top = stack_base + stack_pages * 4096u;
 
   memset(segs, 0, sizeof(loaded_seg_t) * NUC_MAX_SEGS);
 
@@ -323,7 +331,6 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
    * 8 MiB does not get 2048 pages of a 4 GiB machine. */
   {
     UINT64 phys;
-    UINT64 top = NUC_STACK_TOP;
     UINT64 *slot;
 
     phys = map_pages(sp, stack_base, stack_pages, NULL, 0,
@@ -346,7 +353,7 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
      * the first page of the run and the PMM is not obliged to hand out
      * physically contiguous pages. */
     {
-      UINT64 top_phys = vm_translate(sp, top - 8u);
+      UINT64 top_phys = vm_translate(sp, stack_top - 8u);
       if (top_phys == 0) {
         return NUC_ENOMEM;
       }

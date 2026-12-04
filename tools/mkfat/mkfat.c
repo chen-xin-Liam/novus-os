@@ -43,7 +43,14 @@
 #define SECTORS_PER_CLUS 1u
 #define CLUSTER_SIZE     (SECTOR_SIZE * SECTORS_PER_CLUS)
 #define RESERVED_SECTORS 32u
-#define NUM_FATS         2u
+/* One FAT, not two. The live ESP has run out of room inside the El Torito
+ * 16-bit sector count: NOVUS.EFI (4.2), SYSTEM.IMG (8), ESP.IMG (16) and
+ * WPAPERS.PKG (3.7) leave about 30 KB for the FAT itself, and a second copy
+ * costs 255 sectors (130 KB) that the volume does not have. BPB.NumFats is
+ * 1 here, which is what EDK2's FatPkg, Linux, mtools and this kernel's own
+ * FAT reader all accept. These images are build artefacts regenerated from
+ * source, so there is nothing a mirrored FAT would protect. */
+#define NUM_FATS         1u
 #define DIRENT_SIZE      32u
 #define DIRENTS_PER_CLUS (CLUSTER_SIZE / DIRENT_SIZE)
 #define ROOT_DIRENTS     512u        /* FAT16 fixed root directory */
