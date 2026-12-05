@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 254 247" preserveAspectRatio="xMidYMid meet"><rect x="-100" y="-100" width="600" height="600" fill="#ffffff"/><g transform="">
+<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 254 247" preserveAspectRatio="xMidYMid meet"><g transform="">
 <defs>
   <linearGradient id="back" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#00548e"/><stop offset="1" stop-color="#012f5c"/></linearGradient>
   <linearGradient id="front" x1=".1" y1="0" x2=".9" y2="1"><stop offset="0" stop-color="#08bdf5"/><stop offset=".48" stop-color="#0ba9ef"/><stop offset="1" stop-color="#008cdb"/></linearGradient>

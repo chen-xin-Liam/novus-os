@@ -126,6 +126,7 @@ typedef enum {
   NG_ICON_WIFI
 } ng_icon_kind_t;
 
+struct nd_icon_s;
 typedef struct ng_widget ng_widget_t;
 typedef struct ng_ctx ng_ctx_t;
 
@@ -171,6 +172,8 @@ struct ng_widget {
     struct {
       const char *text;
       UINT8       icon; /* ng_icon_kind_t, 0 = a plain text button */
+      /* A colour image replaces the monochrome vector glyph when set. */
+      const struct nd_icon_s *img;
     } button;
     struct {
       const char *text;
@@ -314,6 +317,11 @@ void ng_menu_close(ng_widget_t *w);
  * Used by the desktop grid, the taskbar and the start menu's pinned grid. */
 ng_widget_t *ng_button_icon(ng_widget_t *w, const char *text,
                             ng_icon_kind_t kind, ng_action_fn fn);
+
+/* Give a button a real colour icon. The vector kind stays as the fallback
+ * when no image is available. */
+ng_widget_t *ng_button_icon_image(ng_widget_t *w,
+                                  const struct nd_icon_s *img);
 
 /* A colour swatch (accent / wallpaper pickers). */
 ng_widget_t *ng_swatch(ng_widget_t *w, nd_color_t color, int selected,

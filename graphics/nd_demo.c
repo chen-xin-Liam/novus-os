@@ -1507,6 +1507,8 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     static const ng_icon_kind_t kinds[7] = {
         NG_ICON_FILES, NG_ICON_TASKS, NG_ICON_SETTINGS, NG_ICON_NET,
         NG_ICON_TERM, NG_ICON_DEVICES, NG_ICON_INSTALL};
+    static const char *const icons[7] = {
+        "files", "tasks", "settings", "net", "term", "devices", "setup"};
     static ng_action_fn acts[7] = {on_launch_files, on_launch_tasks,
                                    on_launch_settings, on_launch_net,
                                    on_launch_terminal, on_launch_devmgmt,
@@ -1542,6 +1544,10 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                                     iy + i * pitch, iw, ih);
 
       ng_button_icon(tile, names[i], kinds[i], acts[i]);
+      /* The desktop tiles are the first thing you see: use the real
+       * multi-colour artwork, with the vector glyph as the fallback. */
+      ng_button_icon_image(tile,
+                           nd_icon_get(icons[i], (UINT32)ng_ui_px(24)));
       /* These tiles stand on the photo, not on a panel: with the light
        * theme on, theme.text turns the captions dark and the column
        * disappears into a dark wallpaper. Let each tile read the pixels
@@ -1559,19 +1565,30 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
              sizeof(g_search), "搜索应用、设置与文件");
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 64, 200, 20), "已固定",
            ctx->theme.text, 1);
-  ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
-                 "文件管理器", NG_ICON_FILES, on_launch_files);
-  ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
-                 "任务管理器", NG_ICON_TASKS, on_launch_tasks);
-  ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
-                 "设置", NG_ICON_SETTINGS, on_launch_settings);
-  ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
-                 "网络", NG_ICON_NET, on_launch_net);
-  ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
-                 "控件演示", NG_ICON_AUTO, on_open_demo);
+  ng_button_icon_image(
+      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
+                     "文件管理器", NG_ICON_FILES, on_launch_files),
+      nd_icon_get("files", 28));
+  ng_button_icon_image(
+      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
+                     "任务管理器", NG_ICON_TASKS, on_launch_tasks),
+      nd_icon_get("tasks", 28));
+  ng_button_icon_image(
+      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
+                     "设置", NG_ICON_SETTINGS, on_launch_settings),
+      nd_icon_get("settings", 28));
+  ng_button_icon_image(
+      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
+                     "网络", NG_ICON_NET, on_launch_net),
+      nd_icon_get("net", 28));
+  ng_button_icon(
+      ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
+      "控件演示", NG_ICON_AUTO, on_open_demo);
   if (install_available()) {
-    ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
-                   "安装系统", NG_ICON_INSTALL, on_launch_install);
+    ng_button_icon_image(
+        ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
+                       "安装系统", NG_ICON_INSTALL, on_launch_install),
+        nd_icon_get("setup", 28));
   }
 
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 316, 200, 20), "推荐",

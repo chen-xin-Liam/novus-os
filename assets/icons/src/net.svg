@@ -1,1 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#FFFFFF" stroke-width="2.9"><circle cx="16" cy="16" r="11"/><ellipse cx="16" cy="16" rx="4.5" ry="11"/><path d="M5.5 11h21"/><path d="M5.5 21h21"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <circle cx="16" cy="16" r="12.5" fill="url(#sea)"/>
+  <path d="M8 9c2 1.5 3.5 1 5 2.5S16 14 18 13s3.5-2.5 6-2c1.5.3 2 1 2.5 1.5-2 1-3 2-4.5 2.5S18 17 16 17.5 12 19 9.5 18.5 6.5 16.5 5 15.5c.8-2.5 1.7-4.8 3-6.5z" fill="#34D399" opacity="0.95"/>
+  <path d="M10 22c2-1 3.5-.5 5 .5s4 2 6.5 1 4-2 5-3.5c-1.5 4-5 7-9.5 7.5-3 .3-5.5-1-7-5.5z" fill="#22C55E" opacity="0.9"/>
+  <ellipse cx="16" cy="16" rx="5.2" ry="12.5" fill="none" stroke="#E0F2FE" stroke-width="1.3" opacity="0.9"/>
+  <path d="M3.8 16h24.4M6 10.5h20M6 21.5h20" stroke="#E0F2FE" stroke-width="1.2" opacity="0.85"/>
+  <circle cx="16" cy="16" r="12" fill="none" stroke="#BFDBFE" stroke-width="1.3"/>
+</svg>

@@ -11,8 +11,10 @@
  * A DIB payload stores its height doubled (the XOR image plus the 1bpp
  * AND mask that follows it). This decoder takes 32bpp and 24bpp DIB
  * entries, reads the mask when the alpha channel is empty, and bilinear
- * scales the result to the size the shell asked for. PNG entries and SVG
- * are refused with a log line - see nd_icon.h for why.
+ * scales the result to the size the shell asked for. The 32-bit colours
+ * survive decoding: the built-in set is multi-colour artwork, and a
+ * white-on-transparent icon is only tinted by the blit. PNG entries and
+ * SVG are refused with a log line - see nd_icon.h for why.
  */
 
 #include "nd_internal.h"
@@ -449,34 +451,48 @@ const nd_icon_t *nd_icon_get(const char *name, UINT32 px) {
 
 /* ---- drawing --------------------------------------------------------- */
 
-void nd_icon_blit(nd_surface_t *s, const nd_icon_t *ic, INT32 x, INT32 y,
-                  nd_color_t tint, UINT8 alpha) {
-  UINT32 hw, tr, tg, tb;
+void nd_icon_blit_gradient(nd_surface_t *s, const nd_icon_t *ic, INT32 x,
+                           INT32 y, nd_color_t top, nd_color_t bottom,
+                           UINT8 alpha) {
+  UINT32 hw_top, hw_bottom;
+  UINT32 r0, g0, b0, r1, g1, b1;
   UINT32 row;
   nd_rect_t clip;
 
   if (s == NULL || s->px == NULL || ic == NULL || ic->px == NULL || alpha == 0u) {
     return;
   }
-  /* The tint arrives in canonical order; the surface may be byte-swapped,
-   * and blending is per channel, so convert the tint once and blend in the
-   * surface's own byte order. */
-  hw = nd_hw_pixel(s, tint);
-  tr = (hw >> 16) & 0xFFu;
-  tg = (hw >> 8) & 0xFFu;
-  tb = hw & 0xFFu;
+  /* The colours arrive in canonical order; the surface may be
+   * byte-swapped. Convert once and blend in the surface's own byte order. */
+  hw_top = nd_hw_pixel(s, top);
+  hw_bottom = nd_hw_pixel(s, bottom);
+  r0 = (hw_top >> 16) & 0xFFu;
+  g0 = (hw_top >> 8) & 0xFFu;
+  b0 = hw_top & 0xFFu;
+  r1 = (hw_bottom >> 16) & 0xFFu;
+  g1 = (hw_bottom >> 8) & 0xFFu;
+  b1 = hw_bottom & 0xFFu;
 
   clip = s->clip;
   for (row = 0; row < ic->h; row++) {
     INT32 sy = y + (INT32)row;
+    UINT32 t, tr, tg, tb;
     UINT32 col;
 
     if (sy < clip.y || sy >= clip.y + clip.h) {
       continue;
     }
+    /* Vertical gradient across the icon: row 0 is `top`, the last row is
+     * `bottom`. A single-row icon takes the top colour. */
+    t = (ic->h > 1u) ? (row * 255u) / (ic->h - 1u) : 0u;
+    tr = (r0 * (255u - t) + r1 * t + 127u) / 255u;
+    tg = (g0 * (255u - t) + g1 * t + 127u) / 255u;
+    tb = (b0 * (255u - t) + b1 * t + 127u) / 255u;
+
     for (col = 0; col < ic->w; col++) {
       INT32  sx = x + (INT32)col;
-      UINT32 src, a;
+      UINT32 src, a, sr, sg, sb;
+      UINT32 cr, cg, cb;
       UINT32 *dst;
 
       if (sx < clip.x || sx >= clip.x + clip.w) {
@@ -487,6 +503,21 @@ void nd_icon_blit(nd_surface_t *s, const nd_icon_t *ic, INT32 x, INT32 y,
       if (a == 0u) {
         continue;
       }
+      /* A user-supplied ICO may already be coloured. Keep those pixels:
+       * tinting would throw away exactly the artwork the user added. */
+      sr = (src >> 16) & 0xFFu;
+      sg = (src >> 8) & 0xFFu;
+      sb = src & 0xFFu;
+      cr = tr;
+      cg = tg;
+      cb = tb;
+      if (sr != sg || sg != sb) {
+        UINT32 hw = nd_hw_pixel(s, ND_RGB(sr, sg, sb));
+
+        cr = (hw >> 16) & 0xFFu;
+        cg = (hw >> 8) & 0xFFu;
+        cb = hw & 0xFFu;
+      }
       dst = &s->px[(UINT64)sy * s->stride + (UINT32)sx];
       {
         /* Per-byte interpolation keeps this correct for either byte
@@ -495,9 +526,9 @@ void nd_icon_blit(nd_surface_t *s, const nd_icon_t *ic, INT32 x, INT32 y,
         UINT32 tbytes[4];
         UINT8 *d8 = (UINT8 *)dst;
         int    k;
-        tbytes[0] = tb;
-        tbytes[1] = tg;
-        tbytes[2] = tr;
+        tbytes[0] = cb;
+        tbytes[1] = cg;
+        tbytes[2] = cr;
         tbytes[3] = 0u;
         for (k = 0; k < 3; k++) {
           d8[k] = (UINT8)((d8[k] * (255u - a) + tbytes[k] * a + 127u) / 255u);
@@ -505,6 +536,11 @@ void nd_icon_blit(nd_surface_t *s, const nd_icon_t *ic, INT32 x, INT32 y,
       }
     }
   }
+}
+
+void nd_icon_blit(nd_surface_t *s, const nd_icon_t *ic, INT32 x, INT32 y,
+                  nd_color_t tint, UINT8 alpha) {
+  nd_icon_blit_gradient(s, ic, x, y, tint, tint, alpha);
 }
 
 void nd_icon_init(struct novusfs_fs *fs) {

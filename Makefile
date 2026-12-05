@@ -427,7 +427,9 @@ build/graphics_nd_font.o: build/nd_font_fallback.h
 # committed; the Makefile only needs to turn those ICO files into C blobs so
 # the decoder in graphics/nd_icon.c has a built-in set on a medium with no
 # system partition. A matching file in /Novus/icons/<name>.ico still wins at
-# runtime - see graphics/nd_icon.h.
+# runtime - see graphics/nd_icon.h. On hosts without librsvg (e.g. WSL),
+# python3 tools/icons/draw_color_icons.py regenerates the same multi-colour
+# set directly with PIL.
 ICON_DIR  := assets/icons
 ICON_IMGS := $(wildcard $(ICON_DIR)/*.ico)
 ICON_BLOB_H := build/icons_blobs.h

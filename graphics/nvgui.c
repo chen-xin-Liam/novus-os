@@ -324,6 +324,7 @@ ng_widget_t *ng_label(ng_widget_t *w, const char *text, nd_color_t color,
 ng_widget_t *ng_button(ng_widget_t *w, const char *text, ng_action_fn fn) {
   w->u.button.text = text;
   w->u.button.icon = 0;
+  w->u.button.img = 0;
   w->on_action = fn;
   return w;
 }
@@ -332,7 +333,17 @@ ng_widget_t *ng_button_icon(ng_widget_t *w, const char *text,
                             ng_icon_kind_t kind, ng_action_fn fn) {
   w->u.button.text = text;
   w->u.button.icon = (UINT8)kind;
+  w->u.button.img = 0;
   w->on_action = fn;
+  return w;
+}
+
+ng_widget_t *ng_button_icon_image(ng_widget_t *w,
+                                  const struct nd_icon_s *img) {
+  if (w != 0) {
+    w->u.button.img = img;
+    ng_damage_widget(w);
+  }
   return w;
 }
 
@@ -813,8 +824,15 @@ static void draw_button(ng_widget_t *w) {
       nd_round_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
                                w->abs.h - 4), 8, plate);
     }
-    icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, glyph, w->u.button.icon,
-               hot ? t->accent : ink);
+    if (w->u.button.img != 0) {
+      const nd_icon_t *ic = w->u.button.img;
+
+      nd_icon_blit(s, ic, w->abs.x + w->abs.w / 2 - (INT32)(ic->w / 2u),
+                   icon_y + (glyph - (INT32)ic->h) / 2, ink, 255);
+    } else {
+      icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, glyph, w->u.button.icon,
+                 hot ? t->accent : ink);
+    }
     if (w->u.button.text != 0 && w->u.button.text[0] != '\0') {
       tw = nd_text_width(w->u.button.text, scale);
       ty = (w->abs.h >= ng_ui_px(64)) ? w->abs.y + w->abs.h - ng_ui_px(24)
