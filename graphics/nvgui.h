@@ -39,6 +39,11 @@ struct nd_icon_s;
 /* Drawn by ng_render_overlay(), i.e. above client windows: the start menu
  * and anything else that has to float over the desktop. */
 #define NG_WF_OVERLAY  0x0008u
+/* Icon tiles that sit straight on the wallpaper re-derive their ink and
+ * their hover plate from the pixels underneath: with the light theme on, a
+ * tile caption that follows theme.text turns dark and disappears into a
+ * dark photo. */
+#define NG_WF_INK_PAPER 0x0010u
 
 /* Runtime state bits. */
 #define NG_ST_HOVER   0x0001u
@@ -338,6 +343,12 @@ void ng_draw_caption(nd_surface_t *s, nd_rect_t frame, const ng_theme_t *t,
 
 /* Mark a widget (and its children) as overlay content. */
 void ng_set_overlay(ng_widget_t *w, int on);
+
+/* Make an icon tile sample the wallpaper under itself for its caption and
+ * glyph colour (and for the wash behind the pointer) instead of taking
+ * theme.text. Used by the desktop icon column, which is drawn on the photo
+ * rather than on a themed panel. */
+void ng_set_paper_ink(ng_widget_t *w, int on);
 
 /* True when (x,y) is over a visible overlay card (an open start menu). */
 int ng_overlay_hit(INT32 x, INT32 y);

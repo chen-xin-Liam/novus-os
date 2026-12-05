@@ -1538,9 +1538,15 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     ix = W - iw - margin;
 
     for (i = 0; i < (INT32)n; i++) {
-      ng_button_icon(ng_create(ctx->root, NG_BUTTON, ix,
-                               iy + i * pitch, iw, ih),
-                     names[i], kinds[i], acts[i]);
+      ng_widget_t *tile = ng_create(ctx->root, NG_BUTTON, ix,
+                                    iy + i * pitch, iw, ih);
+
+      ng_button_icon(tile, names[i], kinds[i], acts[i]);
+      /* These tiles stand on the photo, not on a panel: with the light
+       * theme on, theme.text turns the captions dark and the column
+       * disappears into a dark wallpaper. Let each tile read the pixels
+       * under itself instead (same rule the brand card already uses). */
+      ng_set_paper_ink(tile, 1);
     }
   }
 
