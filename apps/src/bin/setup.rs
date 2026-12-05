@@ -317,7 +317,14 @@ fn primary(w: &mut wm::Win, x: i16, label: &str, enabled: bool) -> (i16, i16, i1
 }
 
 fn primary_hit(x: i16, y: i16) -> bool {
-    x >= ui::content_x() + ui::content_w() - 176 && y >= foot_y()
+    /* The button primary() draws is 176x36 at foot_y(): the hit rect has to
+     * be that rect and nothing more. It used to be open on the right and the
+     * bottom, so the blank strip under the footer - and, on the pages that
+     * test it without a y guard first, any click on the right edge of the
+     * page - counted as "next". */
+    let bx = ui::content_x() + ui::content_w() - 176;
+
+    x >= bx && x < bx + 176 && y >= foot_y() && y < foot_y() + 36
 }
 
 fn step_mark(w: &mut wm::Win, x: i16, y: i16, done: bool, active: bool) {
