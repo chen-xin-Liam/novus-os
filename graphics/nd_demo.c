@@ -1510,11 +1510,30 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                                    on_launch_terminal, on_launch_devmgmt,
                                    on_launch_install};
     UINT32 n = install_available() ? 7u : 6u;
-    INT32  ix = W - ng_ui_px(112);
+    INT32  ix;
     INT32  iy = ng_ui_px(24);
     INT32  iw = ng_ui_px(96);
     INT32  ih = ng_ui_px(88);
     INT32  pitch = ng_ui_px(96);
+    INT32  margin = ng_ui_px(16);
+
+    /* Tile captions are painted at a fixed 1x (see draw_button: the icon
+     * tiles cap their caption small so a column of them stays uniform), so
+     * they do not shrink together with the tile. On a 1024x768 panel
+     * ng_ui_scale() sits on its 0.700 floor: the tile is 67 px while
+     * "文件管理器" is 80 px at 1x, so every caption hung outside its own
+     * hover box and the seven-character column ran past the right edge of
+     * the screen - the last glyph of each name was clipped away. Size the
+     * column from the widest caption it has to hold and keep the design's
+     * 16 px margin instead of its fixed 96 px width. */
+    for (i = 0; i < (INT32)n; i++) {
+      INT32 need = (INT32)nd_text_width(names[i], 1u) + ng_ui_px(16);
+
+      if (need > iw) {
+        iw = need;
+      }
+    }
+    ix = W - iw - margin;
 
     for (i = 0; i < (INT32)n; i++) {
       ng_button_icon(ng_create(ctx->root, NG_BUTTON, ix,
