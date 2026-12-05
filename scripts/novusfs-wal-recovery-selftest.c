@@ -202,6 +202,48 @@ int main(void) {
   wal_abort(&fs, 10u);
   CHECK(wal_begin(&fs) == 11u);
 
+  /* A straight-through write lands on a home block that a committed
+   * transaction had already redone. The ring still carries that record, so
+   * unless the writer retires it first, the next mount replays it and
+   * silently puts the older bytes back - the data written below would be
+   * gone with no error anywhere. */
+  fixture(0u);
+  {
+    UINT64 tx = wal_begin(&fs);
+    UINT32 before;
+
+    CHECK(tx == 1u);
+    memset(payload, 0xA5, sizeof(payload));
+    CHECK(wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
+    CHECK(wal_commit(&fs, tx) == 0);
+    CHECK(medium[HOME][0] == 0xA5 && wal_used_bytes(&fs) != 0u);
+
+    /* What novusfs_write_direct() does before its first block write. */
+    CHECK(wal_retire(&fs) == 0);
+    CHECK(wal_used_bytes(&fs) == 0u);
+    CHECK(wal_retire(&fs) == 0); /* already empty: harmless */
+
+    memset(medium[HOME], 0x5A, NOVUSFS_BLOCK_SIZE); /* the direct write */
+    before = home_writes;
+    fs.wal_corrupt = 0;
+    CHECK(wal_recover(&fs) == 0u && home_writes == before);
+    CHECK(medium[HOME][0] == 0x5A);
+    CHECK(wal_begin(&fs) == 2u);
+  }
+
+  /* Retiring under an open transaction would drop its redo; the writer has
+   * to fail instead of retiring. */
+  fixture(0u);
+  {
+    UINT64 tx = wal_begin(&fs);
+
+    CHECK(tx == 1u);
+    CHECK(wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
+    CHECK(wal_retire(&fs) != 0);
+    CHECK(wal_commit(&fs, tx) == 0);
+    CHECK(medium[HOME][0] == 0xA5);
+  }
+
   printf("[WAL-RECOVERY-TEST] %u cases, %u checks, %u failures\n",
          cases, checks, failures);
   return failures != 0;

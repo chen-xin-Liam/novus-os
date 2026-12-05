@@ -463,6 +463,27 @@ void wal_discard(novusfs_fs_t *fs) {
   fs->sb.wal_tail_ptr = 0;
 }
 
+/* Retire the live ring without replaying it (see novusfs.h). Used by the
+ * straight-through writer, whose blocks bypass the log entirely. */
+int wal_retire(novusfs_fs_t *fs) {
+  if (fs == NULL || !fs->mounted || fs->dev == NULL || fs->wal_bytes == 0) {
+    return -1;
+  }
+  if (fs->wal_active_txid != 0) {
+    /* Retiring would drop redo records of a transaction that has not been
+     * applied yet. */
+    return -1;
+  }
+  if (wal_used_bytes(fs) == 0) {
+    return 0;
+  }
+  fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr % fs->wal_bytes;
+  if (novusfs_super_flush(fs) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Recovery and verification                                           */
 /* ------------------------------------------------------------------ */

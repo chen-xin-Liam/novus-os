@@ -564,7 +564,16 @@ int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   }
   /* Straight-through (txid == 0): no WAL, so the 256 KiB ring cannot thrash
    * a multi-megabyte asset. Each block is written directly; the bitmap and
-   * inode are written through too, and the caller rebuilds the Merkle tree. */
+   * inode are written through too, and the caller rebuilds the Merkle tree.
+   *
+   * Those blocks are about to change without a record of their own, so the
+   * ring has to stop protecting them first: commit already redid every
+   * record it holds, but the bytes stay live until the next checkpoint, and
+   * a power loss in between would let the next mount replay them over the
+   * data written below. Retire (and flush) before the first block moves. */
+  if (wal_retire(fs) != 0) {
+    return -1;
+  }
   while (done < len) {
     UINT64 lblk = pos / NOVUSFS_BLOCK_SIZE;
     UINT64 boff = pos % NOVUSFS_BLOCK_SIZE;
