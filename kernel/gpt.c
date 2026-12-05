@@ -105,6 +105,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   UINTN   index = 0;        /* position in the entry array */
   UINTN   stored_count = 0; /* partitions kept in out->part[] */
   UINTN   per_block;
+  int     damaged = 0;      /* a block of the array could not be read */
 
   if (dev == NULL || out == NULL) {
     return -1;
@@ -132,17 +133,17 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   if (blkdev_read(dev, blkdev_lba_to_sector(dev, GPT_HEADER_LBA),
                   (UINTN)spb, hdr) != 0) {
     GPT_SAY("cannot read the header block");
-    return -1;
+    return GPT_E_DAMAGED;
   }
   if (memcmp(hdr, GPT_SIGNATURE, GPT_SIGNATURE_LEN) != 0) {
     GPT_SAY("no GPT signature (blank or not partitioned)");
-    return -1;
+    return GPT_E_NO_TABLE;
   }
   header_size = le32(hdr + 12);
   if (header_size < GPT_HEADER_MIN_SIZE ||
       header_size > (UINT32)BLKDEV_BLOCK_MAX) {
     GPT_SAY("header size out of range");
-    return -1;
+    return GPT_E_DAMAGED;
   }
 
   /* Header CRC-32 covers HeaderSize bytes with the CRC field zeroed. */
@@ -151,7 +152,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   crc = novus_rs_crc32(0, hdr, header_size);
   if (crc != stored_crc) {
     GPT_SAY("header CRC mismatch");
-    return -1;
+    return GPT_E_DAMAGED;
   }
 
   /* Only after the header checksum succeeds are its array location and
@@ -164,7 +165,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   if (entry_size != GPT_ENTRY_SIZE || entry_count == 0 ||
       entry_lba == 0 || entry_lba >= blocks) {
     GPT_SAY("entry array does not fit the device");
-    return -1;
+    return GPT_E_DAMAGED;
   }
 
   out->first_usable_lba = le64(hdr + 40);
@@ -174,7 +175,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
    * four on a 512-byte disk, thirty-two on a 4Kn one. */
   per_block = (UINTN)(blkdev_block_size(dev) / GPT_ENTRY_SIZE);
   if (per_block == 0) {
-    return -1;
+    return GPT_E_DAMAGED;
   }
   blocks = ((UINT64)entry_count + (UINT64)per_block - 1u) /
            (UINT64)per_block;
@@ -191,6 +192,9 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
     }
     if (blkdev_read(dev, blkdev_lba_to_sector(dev, entry_lba + i),
                     (UINTN)spb, buf) != 0) {
+      /* A partially read array is a damaged table, not a small one: the
+       * caller must not treat the missing entries as unused slots. */
+      damaged = 1;
       break;
     }
     /* `index` advances for every on-disk slot, including unused entries;
@@ -203,7 +207,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   }
 
   out->count = stored_count;
-  return 0;
+  return damaged ? GPT_E_DAMAGED : 0;
 }
 
 /* ------------------------------------------------------------------ */

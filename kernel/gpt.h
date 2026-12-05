@@ -87,8 +87,17 @@ typedef struct {
  * Checks the header signature, revision, header size and header CRC-32
  * (computed with the CRC field zeroed, per the UEFI specification), then
  * walks the entry array and keeps every used entry up to
- * GPT_MAX_PARTITIONS. Returns 0 on success, -1 when the device is
- * unreadable or carries no valid GPT. */
+ * GPT_MAX_PARTITIONS. Returns 0 on success, GPT_E_NO_TABLE when the device
+ * carries no GPT at all, and GPT_E_DAMAGED when it does carry one but the
+ * table cannot be trusted.
+ *
+ * The caller that only asks "is there a usable table" can test != 0. The
+ * caller that decides whether a disk may be wiped must not conflate the
+ * two: a blank disk is a legitimate install target, a disk whose header
+ * CRC does not match is somebody's partition table with a damaged sector,
+ * and overwriting it destroys their data. */
+#define GPT_E_NO_TABLE (-1)
+#define GPT_E_DAMAGED  (-2)
 int gpt_read(blkdev_t *dev, gpt_table_t *out);
 
 /* Copy the first partition of type `type_guid` into `out`.
