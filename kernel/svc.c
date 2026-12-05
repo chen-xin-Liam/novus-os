@@ -40,7 +40,11 @@ int svc_is_transport(UINT32 op) {
   return op == SYS_YIELD || op == SYS_SLEEP || op == SYS_EXIT ||
          op == SYS_IPC_SEND || op == SYS_IPC_RECV || op == SYS_IPC_LOOKUP ||
          op == SYS_IPC_STATS || op == SYS_WRITE || op == SYS_CONSOLE ||
-         op == SYS_WIN32;
+         op == SYS_WIN32 ||
+         /* fork must see the caller's real trap frame, not the synthetic
+          * one the service layer builds; wait shares its exit-status
+          * rewrite. Both are process primitives, not services. */
+         op == SYS_FORK || op == SYS_WAIT;
 }
 
 UINT32 svc_cap_for_op(UINT32 op) {
@@ -59,6 +63,9 @@ UINT32 svc_cap_for_op(UINT32 op) {
   case SYS_UMOUNT:
   case SYS_MOUNTS:
     return UID_CAP_FS;
+  case SYS_MMAP:
+  case SYS_MUNMAP:
+    return UID_CAP_MEM;
   case SYS_VMEM_ALLOC:
   case SYS_VMEM_FREE:
   case SYS_VMEM_MAP:
@@ -171,7 +178,31 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
     (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
     return;
   }
+  /* Anonymous mappings count against the UID's page budget. Without this
+   * any application could map the whole of physical memory in a loop. */
+  if (req.op == SYS_MMAP) {
+    UINT32 pages = (UINT32)((req.a + 4095u) / 4096u);
+
+    if (req.a == 0u || pages == 0u || uid_charge_mem(uid, pages) == 0) {
+      svc_report_refusal(sender, req.op, UID_CAP_MEM);
+      status = -1;
+      (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+      return;
+    }
+  }
   result = svc_invoke(req.op, req.a, req.b, req.c, req.d);
+  if (req.op == SYS_MMAP) {
+    UINT32 pages = (UINT32)((req.a + 4095u) / 4096u);
+
+    if (result <= 0) {
+      uid_release_mem(uid, pages);
+    }
+  }
+  if (req.op == SYS_MUNMAP && result == 0) {
+    UINT32 pages = (UINT32)((req.b + 4095u) / 4096u);
+
+    uid_release_mem(uid, pages);
+  }
   if (req.op == SYS_VMEM_ALLOC && result == 0) {
     uid_release_vmem(uid);
   }

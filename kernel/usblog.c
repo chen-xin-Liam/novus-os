@@ -432,6 +432,19 @@ void usblog_flush(int force) {
   if (g_dev == NULL || g_full != 0 || g_failed != 0) {
     return;
   }
+  /* A flush is a blocking device command, and the USB backend needs its
+   * completion interrupts to finish one. kpanic() calls this after cli,
+   * so a flush there would spin until the timeout and the blue screen
+   * would never appear. Leave the bytes in RAM; a later task-context
+   * flush writes them. */
+  {
+    UINT64 rflags;
+
+    __asm__ volatile("pushfq; popq %0" : "=r"(rflags) : : "memory");
+    if ((rflags & 0x200u) == 0u) {
+      return;
+    }
+  }
 
   flags = irq_save();
   if (g_busy != 0 || g_len == 0u) {

@@ -567,6 +567,26 @@ void ng_panel_frame(ng_widget_t *w, int on) {
 
 /* ---- visibility, focus, z-order --------------------------------------- */
 
+/* 1 when `target` is `w` or one of its descendants. Hiding a container has
+ * to release focus/hover/capture that live in its subtree, or keys keep
+ * going to a textbox the user can no longer see. */
+static int widget_contains(const ng_widget_t *w, const ng_widget_t *target) {
+  const ng_widget_t *c;
+
+  if (w == 0 || target == 0) {
+    return 0;
+  }
+  if (w == target) {
+    return 1;
+  }
+  for (c = w->first; c != 0; c = c->next) {
+    if (widget_contains(c, target)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void ng_show(ng_widget_t *w, int visible) {
   int was_visible;
 
@@ -578,11 +598,14 @@ void ng_show(ng_widget_t *w, int visible) {
     w->flags |= NG_WF_VISIBLE;
   } else {
     w->flags &= ~NG_WF_VISIBLE;
-    if (g_ctx.focus == w) {
+    if (widget_contains(w, g_ctx.focus)) {
       g_ctx.focus = 0;
     }
-    if (g_ctx.hover == w) {
+    if (widget_contains(w, g_ctx.hover)) {
       g_ctx.hover = 0;
+    }
+    if (widget_contains(w, g_ctx.capture)) {
+      g_ctx.capture = 0;
     }
   }
   /* Damage the widget only when its visibility actually changed. The shell
@@ -2106,6 +2129,10 @@ static void menu_fire(ng_widget_t *m, INT32 idx) {
   }
 }
 
+/* Set while a left press started inside the open menu; a release only
+ * selects an item when the matching press was there. */
+static int g_menu_down;
+
 /* Right-click routing for the shared menu. Returns 1 when the event was
  * consumed, so ordinary widgets never see a right press as a left one. */
 static int menu_dispatch(const nd_event_t *ev) {
@@ -2124,6 +2151,11 @@ static int menu_dispatch(const nd_event_t *ev) {
     }
     return 0;
   }
+  if (ev->type == ND_EV_KEY) {
+    /* Keys belong to the focused control, not to the menu. Swallowing them
+     * made the whole shell untypable whenever a context menu was open. */
+    return 0;
+  }
   if (ev->type == ND_EV_MOUSE_MOVE) {
     INT32 idx = menu_index_at(m, ev->x, ev->y);
 
@@ -2132,9 +2164,13 @@ static int menu_dispatch(const nd_event_t *ev) {
       m->u.menu.hover = idx;
       ng_damage_widget(m);
     }
+    if (idx < 0) {
+      set_hover(0);
+    }
     return 1;
   }
   if (ev->type == ND_EV_MOUSE_DOWN) {
+    g_menu_down = 0;
     if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
       INT32 idx = menu_index_at(m, ev->x, ev->y);
 
@@ -2150,6 +2186,7 @@ static int menu_dispatch(const nd_event_t *ev) {
       if (nd_rect_contains(m->abs, ev->x, ev->y)) {
         INT32 idx = menu_index_at(m, ev->x, ev->y);
 
+        g_menu_down = 1;
         if (idx != m->u.menu.hover) {
           ng_damage_widget(m);
           m->u.menu.hover = idx;
@@ -2167,11 +2204,17 @@ static int menu_dispatch(const nd_event_t *ev) {
         nd_rect_contains(m->abs, ev->x, ev->y)) {
       INT32 idx = menu_index_at(m, ev->x, ev->y);
 
-      ng_menu_close(m);
-      if (idx >= 0) {
-        menu_fire(m, idx);
+      /* A release only selects an item when the matching press started
+       * inside the menu. Otherwise a press that closed one menu could
+       * fire an item in the menu that reopened under the pointer. */
+      if (g_menu_down != 0) {
+        ng_menu_close(m);
+        if (idx >= 0) {
+          menu_fire(m, idx);
+        }
       }
     }
+    g_menu_down = 0;
     return 1;
   }
   return 1;
@@ -2230,8 +2273,10 @@ void ng_dispatch(const nd_event_t *ev) {
       break;
     }
     if (w->type == NG_WINDOW) {
+      /* Same 46x32 cell ng_draw_caption paints: a 16x14 box inside it
+       * made most of the close button start a drag instead. */
       nd_rect_t close_box =
-          nd_rect(w->abs.x + w->abs.w - 24, w->abs.y + 8, 16, 14);
+          nd_rect(w->abs.x + w->abs.w - 46, w->abs.y, 46, 32);
       ng_raise(w);
       if (ev->y < w->abs.y + NG_TITLE_H) {
         if (w->u.window.closable != 0u &&

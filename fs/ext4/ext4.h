@@ -67,6 +67,23 @@
 #define EXT4_RO_COMPAT_HUGE_FILE        0x00000008u
 #define EXT4_RO_COMPAT_DIR_NLINK        0x00000020u
 #define EXT4_RO_COMPAT_EXTRA_ISIZE      0x00000040u
+#define EXT4_RO_COMPAT_GDT_CSUM         0x00000010u
+#define EXT4_RO_COMPAT_METADATA_CSUM    0x00000400u
+
+/* Features this driver can read and write without changing on-disk layout.
+ * Anything outside these masks makes the volume read-only (ro_compat) or
+ * is refused outright (incompat). */
+#define EXT4_INCOMPAT_KNOWN (EXT4_INCOMPAT_FILETYPE | EXT4_INCOMPAT_RECOVER | \
+                             EXT4_INCOMPAT_EXTENTS | EXT4_INCOMPAT_64BIT |  \
+                             EXT4_INCOMPAT_FLEX_BG)
+#define EXT4_RO_COMPAT_KNOWN (EXT4_RO_COMPAT_SPARSE_SUPER |                  \
+                              EXT4_RO_COMPAT_LARGE_FILE |                    \
+                              EXT4_RO_COMPAT_BTREE_DIR |                     \
+                              EXT4_RO_COMPAT_HUGE_FILE |                     \
+                              EXT4_RO_COMPAT_DIR_NLINK |                     \
+                              EXT4_RO_COMPAT_EXTRA_ISIZE |                   \
+                              EXT4_RO_COMPAT_GDT_CSUM |                      \
+                              EXT4_RO_COMPAT_METADATA_CSUM)
 #define EXT4_RO_COMPAT_METADATA_CSUM    0x00000400u
 
 /* File types in a directory entry. */

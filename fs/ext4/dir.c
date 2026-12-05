@@ -515,6 +515,29 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (found_ino == 0u) {
     return -1;
   }
+  {
+    ext4_inode_t target;
+
+    if (ext4_inode_read(fs, found_ino, &target) != 0) {
+      return -1;
+    }
+    /* Another name still points at this inode: drop one link and keep the
+     * data. Truncating here made every other hard link a dangling name. */
+    if (target.links > 1u) {
+      target.links--;
+      return ext4_inode_write(fs, found_ino, &target);
+    }
+    /* A directory takes one link away from its parent (the ".." entry). */
+    if ((target.mode & 0xF000u) == 0x4000u) {
+      ext4_inode_t parent;
+
+      if (ext4_inode_read(fs, dir_ino, &parent) == 0 &&
+          parent.links > 0u) {
+        parent.links--;
+        (void)ext4_inode_write(fs, dir_ino, &parent);
+      }
+    }
+  }
   (void)ext4_inode_truncate(fs, found_ino);
   (void)ext4_free_inode(fs, found_ino);
   return 0;

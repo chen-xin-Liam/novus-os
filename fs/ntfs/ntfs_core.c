@@ -189,9 +189,9 @@ int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
   UINT64 vcn = 0u;
   UINT64 lcn = 0u;
   UINT32 n = 0u;
+  int    bad = 0;
 
-  (void)fs;
-  if (a[8] == 0u) {
+  if (fs == NULL || a[8] == 0u) {
     return -1;
   }
   run_off = ntf_le16(a + 0x20);
@@ -209,6 +209,11 @@ int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
     if (hdr == 0u || len_bytes == 0u || len_bytes > 8u || off_bytes > 8u) {
       break;
     }
+    if (at + len_bytes + off_bytes > ntf_le32(a + 4) ||
+        at + len_bytes + off_bytes > NTFS_RECORD_SIZE) {
+      bad = 1;
+      break;
+    }
     for (i = 0u; i < len_bytes; i++) {
       count |= (UINT64)a[at++] << (8u * i);
     }
@@ -218,28 +223,44 @@ int ntf_attr_runs(ntfs_fs_t *fs, const UINT8 *a, ntfs_run_t *runs,
     if (off_bytes != 0u && (delta & ((INT64)1 << (off_bytes * 8u - 1u)))) {
       delta |= -(INT64)((UINT64)1 << (off_bytes * 8u));
     }
+    if (count == 0u || count > fs->cluster_count) {
+      bad = 1;
+      break;
+    }
+    if (n >= max) {
+      bad = 1; /* truncating an attribute would silently lose blocks */
+      break;
+    }
     if (off_bytes == 0u) {
-      if (n < max) {
-        runs[n].lcn = 0u;
-        runs[n].vcn = vcn;
-        runs[n].count = count;
-        runs[n].sparse = 1u;
-        n++;
-      }
+      runs[n].lcn = 0u;
+      runs[n].vcn = vcn;
+      runs[n].count = count;
+      runs[n].sparse = 1u;
+      n++;
     } else {
-      lcn = (UINT64)((INT64)lcn + delta);
-      if (n < max) {
-        runs[n].lcn = lcn;
-        runs[n].vcn = vcn;
-        runs[n].count = count;
-        runs[n].sparse = 0u;
-        n++;
+      /* A negative delta must not wrap lcn below zero, and the run must
+       * stay inside the volume. Without this a crafted runlist makes a
+       * write land in the GPT or in the neighbouring partition. */
+      if (delta < 0 && (UINT64)(-delta) > lcn) {
+        bad = 1;
+        break;
       }
+      lcn = (UINT64)((INT64)lcn + delta);
+      if (lcn > fs->cluster_count ||
+          count > fs->cluster_count - lcn) {
+        bad = 1;
+        break;
+      }
+      runs[n].lcn = lcn;
+      runs[n].vcn = vcn;
+      runs[n].count = count;
+      runs[n].sparse = 0u;
+      n++;
     }
     vcn += count;
   }
   *n_out = n;
-  return n != 0u ? 0 : -1;
+  return (bad == 0 && n != 0u) ? 0 : -1;
 }
 
 int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
@@ -260,12 +281,20 @@ int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
   out->type = type;
   out->non_resident = a[8];
   if (a[8] == 0u) {
+    UINT32 voff = ntf_le16(a + 0x14);
+
     out->value_len = ntf_le32(a + 0x10);
+    /* The value offset is on-disk data: a corrupt record must not make the
+     * copy read past the 1 KiB record buffer. */
+    if (voff < NTFS_ATTR_HDR || voff > NTFS_RECORD_SIZE ||
+        out->value_len > NTFS_RECORD_SIZE - voff) {
+      return -1;
+    }
     out->value = (UINT8 *)kmalloc(out->value_len == 0u ? 1u : out->value_len);
     if (out->value == NULL) {
       return -1;
     }
-    memcpy(out->value, a + ntf_le16(a + 0x14), out->value_len);
+    memcpy(out->value, a + voff, out->value_len);
   } else {
     if (ntf_attr_runs(fs, a, out->runs, NTFS_MAX_RUNS, &out->n_runs,
                       &out->data_size, &out->alloc_size) != 0) {
@@ -422,6 +451,10 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   if (a[8] == 0u) {
     UINT32 vlen = ntf_le32(a + 0x10);
     UINT32 voff = ntf_le16(a + 0x14);
+    if (voff < NTFS_ATTR_HDR || voff > NTFS_RECORD_SIZE ||
+        vlen > NTFS_RECORD_SIZE - voff) {
+      return -1;
+    }
     if (off >= vlen) {
       return 0;
     }
@@ -480,7 +513,9 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     vlen = ntf_le32(a + 0x10);
     voff = ntf_le16(a + 0x14);
     alen = ntf_le32(a + 4);
-    if (alen < NTFS_ATTR_HDR || off + len > alen - NTFS_ATTR_HDR) {
+    if (voff < NTFS_ATTR_HDR || voff > NTFS_RECORD_SIZE ||
+        (UINT64)off + len > (UINT64)NTFS_RECORD_SIZE - voff ||
+        alen < NTFS_ATTR_HDR || off + len > alen - NTFS_ATTR_HDR) {
       kfree(at.value);
       return -1;
     }

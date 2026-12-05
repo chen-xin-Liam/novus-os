@@ -170,15 +170,16 @@ void *kmalloc(UINT64 size) {
   return first;
 }
 
-void kfree(void *ptr) {
-  UINT64 i, flags;
+/* The body runs with the heap lock already held; kfree() and kfree_ptr()
+ * both enter it that way, so read-free-clear is one atomic step. */
+static void heap_free_locked(void *ptr) {
+  UINT64 i;
   heap_rec_t *rec = 0;
   int tomb = 0;
 
   if (ptr == 0) {
     return;
   }
-  heap_lock(&flags);
   /* Check the quarantine first: a recently released address must never be
    * accepted as a live block, even if another allocation happens to reuse
    * it after the quarantine has aged out. */
@@ -197,7 +198,6 @@ void kfree(void *ptr) {
     }
   }
   if (rec == 0) {
-    heap_unlock(flags);
     if (tomb) {
       /* A double free is a pointer bug in the caller: the block is gone
        * and its pages may already belong to somebody else. */
@@ -237,31 +237,49 @@ void kfree(void *ptr) {
   rec->magic = 0u;
   rec->ptr = 0;
   rec->pages = 0;
+}
+
+void kfree(void *ptr) {
+  UINT64 flags;
+
+  if (ptr == 0) {
+    return;
+  }
+  heap_lock(&flags);
+  heap_free_locked(ptr);
   heap_unlock(flags);
 }
 
 void kfree_ptr(void **pp) {
+  UINT64 flags;
+
   if (pp == 0) {
     return;
   }
+  heap_lock(&flags);
   if (*pp != 0) {
-    kfree(*pp);
+    heap_free_locked(*pp);
     *pp = 0; /* the caller's pointer must not keep pointing at freed pages */
   }
+  heap_unlock(flags);
 }
 
 UINT32 kalloc_pages(const void *ptr) {
-  UINT64 i;
+  UINT64 i, flags;
+  UINT32 pages = 0u;
 
   if (ptr == 0) {
     return 0u;
   }
+  heap_lock(&flags);
   for (i = 0; i < HEAP_MAX_ALLOCS; i++) {
     if (g_heap_recs[i].magic == HEAP_MAGIC && g_heap_recs[i].ptr == (void *)ptr) {
-      return (UINT32)g_heap_recs[i].pages;
+      pages = (UINT32)g_heap_recs[i].pages;
+      break;
     }
   }
-  return 0u;
+  heap_unlock(flags);
+  return pages;
 }
 
 UINT32 heap_double_free_count(void) { return g_heap_double_free; }

@@ -32,7 +32,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 /// svc_is_transport(); a number that is not here is a service.
 #[inline]
 pub fn is_transport(nr: u64) -> bool {
-    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60)
+    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60 | 66 | 67)
 }
 
 /// One operation, by whichever path it travels on.

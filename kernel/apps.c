@@ -189,7 +189,18 @@ int apps_launch_service(const char *name) {
   kputs("[APPS] launching service ");
   kputs(name);
   kputs("\n");
-  return nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+  /* Same rule as a normal launch: the file in /Novus/bin is the one
+   * definition of the program, the embedded blob is the fallback. Running
+   * the embedded copy for services meant the same name could execute
+   * different bytes depending on who started it. */
+  {
+    int rc = sysapps_spawn(g_apps[i].name);
+
+    if (rc != 0) {
+      rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+    }
+    return rc;
+  }
 }
 
 /* ---- deferred launch ---------------------------------------------------

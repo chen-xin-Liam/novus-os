@@ -237,37 +237,14 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }
-    /* The inode's own node is full: move what is there into a leaf and
-     * turn the inode into an index. */
+    /* The inode's own node is full. Moving the old entries into a leaf and
+     * turning the inode into an index is implemented, but the new extent
+     * has nowhere to go yet: returning success here used to drop it while
+     * the caller still wrote the data and grew i_size, leaving a hole and
+     * a leaked block. Fail the write instead of corrupting the file. */
     {
-      UINT64 leaf_block = 0;
-      UINT32 i;
-
-      if (ext4_alloc_block(fs, &leaf_block) != 0) {
-        return -1;
-      }
-      memset(g_blk, 0, fs->block_size);
-      ext4_wr16(g_blk + 0, EXT4_EXTENT_MAGIC);
-      ext4_wr16(g_blk + 2, entries);
-      ext4_wr16(g_blk + 4, (UINT16)((fs->block_size - 12u) / 12u));
-      ext4_wr16(g_blk + 6, 0);
-      for (i = 0; i < entries; i++) {
-        memcpy(g_blk + 12u + i * 12u, root + 12u + i * 12u, 12u);
-      }
-      if (ext4_blk_write(fs, leaf_block, g_blk) != 0) {
-        (void)ext4_free_block(fs, leaf_block);
-        return -1;
-      }
-      memset(root, 0, sizeof(root));
-      ext4_wr16(root + 0, EXT4_EXTENT_MAGIC);
-      ext4_wr16(root + 2, 1);
-      ext4_wr16(root + 4, EXT4_EXTENTS_PER_LEAF);
-      ext4_wr16(root + 6, 1);
-      ext4_wr32(root + 12, 0); /* the first logical block of the child */
-      ext4_wr32(root + 16, (UINT32)(leaf_block & 0xFFFFFFFFu));
-      ext4_wr16(root + 20, (UINT16)(leaf_block >> 32));
-      memcpy(in->i_block, root, sizeof(root));
-      return 0;
+      kputs("[EXT4] inode extent node full (depth-1 growth not implemented)\n");
+      return -1;
     }
   }
 

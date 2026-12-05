@@ -316,8 +316,11 @@ static int nd_queue_drop_move(void) {
 
   while (i != g_head) {
     if (g_queue[i].type == ND_EV_MOUSE_MOVE) {
-      for (j = i; j + 1u != g_head; j++) {
-        g_queue[j] = g_queue[j + 1u];
+      /* Walk the ring modulo its size. The old `j + 1 != g_head` form ran
+       * past the array whenever the head had wrapped to 0. */
+      for (j = i; (j + 1u) % ND_EVENT_QUEUE != g_head;
+           j = (j + 1u) % ND_EVENT_QUEUE) {
+        g_queue[j] = g_queue[(j + 1u) % ND_EVENT_QUEUE];
       }
       g_head = (g_head + ND_EVENT_QUEUE - 1u) % ND_EVENT_QUEUE;
       return 1;

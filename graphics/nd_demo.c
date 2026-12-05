@@ -804,6 +804,7 @@ static void running_refresh(void) {
  * number of arcs the icon draws. Clicking the taskbar icon steps it, which
  * keeps the picture honest about what the setting actually is. */
 static UINT32       g_volume = 2u;
+static ng_widget_t *g_start_btn;
 static ng_widget_t *g_net_icon_w;
 static ng_widget_t *g_vol_icon_w;
 static char         g_net_icon_name[16] = "";
@@ -1686,6 +1687,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
       ic = ng_icon(ng_create(ctx->root, NG_ICON, tx + dg.start_x, icon_y,
                              dg.icon, dg.icon),
                    NG_ICON_START, glyph, on_start);
+      g_start_btn = ic;
       ng_icon_image(ic, nd_icon_get("start", glyph));
       dock_add(ic);
       ic = ng_icon(ng_create(ctx->root, NG_ICON, tx + dg.search_x, icon_y,
@@ -2106,6 +2108,7 @@ void nd_demo_theme_sync(void) {
   g_date_label = 0;
   g_status_label = 0;
   g_net_icon_w = 0;
+  g_start_btn = 0;
   g_vol_icon_w = 0;
   g_net_icon_name[0] = '\0';
   g_vol_icon_name[0] = '\0';
@@ -2135,10 +2138,29 @@ void nd_demo_theme_sync(void) {
 
 int nd_demo_ready(void) { return g_demo_ready; }
 
+/* A press on one of the buttons that opens a card must not also be treated
+ * as "outside": the button fires on release and would see the card already
+ * closed, then reopen it - the menu flashed and stayed open forever. */
+static int shell_toggle_press(const nd_event_t *ev) {
+  if (ev->type != ND_EV_MOUSE_DOWN) {
+    return 0;
+  }
+  if (g_start_btn != 0 && nd_rect_contains(g_start_btn->abs, ev->x, ev->y)) {
+    return 1;
+  }
+  if (g_net_icon_w != 0 && nd_rect_contains(g_net_icon_w->abs, ev->x, ev->y)) {
+    return 1;
+  }
+  if (g_vol_icon_w != 0 && nd_rect_contains(g_vol_icon_w->abs, ev->x, ev->y)) {
+    return 1;
+  }
+  return 0;
+}
+
 void nd_demo_dispatch(const nd_event_t *ev) {
   /* A press anywhere outside an open card closes it, the way it does on
    * Windows - including a press on a window the card was covering. */
-  if (ev->type == ND_EV_MOUSE_DOWN) {
+  if (ev->type == ND_EV_MOUSE_DOWN && !shell_toggle_press(ev)) {
     if (g_start_menu != 0 &&
         (g_start_menu->flags & NG_WF_VISIBLE) != 0u &&
         !nd_rect_contains(g_start_menu->abs, ev->x, ev->y)) {

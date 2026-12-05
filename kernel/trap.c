@@ -63,12 +63,6 @@
 #define SYS_DMESG       61u
 #define SYS_LSEEK       62u
 #define SYS_PS          63u
-#define SYS_MMAP        64u
-#define SYS_MUNMAP      65u
-#define SYS_FORK        66u
-#define SYS_WAIT        67u
-#define SYS_TZ          68u
-#define SYS_LOCALTIME   69u
 
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX 4096u

@@ -362,7 +362,10 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   sched_user_fx = NULL;
   g_first = NULL;
   g_need_resched = 0;
-  g_next_id = 0;
+  /* pid 0 is the kernel's own identity and the "no port" sentinel. The
+   * first ring-3 task (idle) must not take it: a task with pid 0 made
+   * sched_wake_port(0) wake every sleeper and made its inbox unreachable. */
+  g_next_id = 1;
   g_exit_count = 0;
   g_ticks = 0;
   g_reap = NULL;
@@ -447,7 +450,10 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->id = (int)g_next_id++;
   t->pid = (UINT64)t->id;
   t->ppid = g_current != NULL ? g_current->pid : 0u;
-  t->state = TASK_READY;
+  /* READY only once cr3, rsp and the frame are valid: a timer between this
+   * point and task_build_frame() would otherwise switch to a task with
+   * cr3 == 0 and rsp == 0. */
+  t->state = TASK_FREE;
   t->abi = abi;
   /* The identity must be in place before the task is visible to the
    * scheduler: a tick between "READY" and "uid bound" would run an
@@ -474,6 +480,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
    * address a server replies to, and the reason hdr.sender is enough. */
   (void)ipc_task_attach(t->pid);
   task_build_frame(t, entry, user_rsp);
+  t->state = TASK_READY;
 
   /* Ring the task into the round-robin list behind the current head. */
   if (g_first == NULL) {
@@ -495,13 +502,34 @@ INT64 sched_fork(const trap_frame_t *frame) {
   task_t *parent = g_current;
   task_t *child;
   vm_space_t copy;
+  uid_t cuid = UID_KERNEL;
 
   if (parent == NULL || parent->abi != TASK_ABI_NUC ||
       task_find_free() == NULL || vm_space_clone(&copy, &parent->space) != 0)
     return -1;
-  child = sched_create_user(parent->name, &copy, frame->rip, frame->rsp);
+  /* The child is the same program: give it its own identity with the
+   * parent's capabilities and budget. Inheriting uid 0 would have made
+   * every forked process the kernel. */
+  if (parent->uid != 0u) {
+    const uid_res_t *pr = uid_get((uid_t)parent->uid);
+
+    if (pr == 0) {
+      vm_space_free(&copy);
+      return -1;
+    }
+    cuid = uid_alloc(parent->name, pr->caps, pr->mem_pages_max);
+    if (cuid == UID_KERNEL) {
+      vm_space_free(&copy);
+      return -1;
+    }
+  }
+  child = sched_create_user_ex(parent->name, &copy, frame->rip, frame->rsp,
+                               TASK_ABI_NUC, (UINT32)cuid);
   if (child == NULL) {
     vm_space_free(&copy);
+    if (cuid != UID_KERNEL) {
+      uid_release(cuid);
+    }
     return -1;
   }
   child->waitable = 1;

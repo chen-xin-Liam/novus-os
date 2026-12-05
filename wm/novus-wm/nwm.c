@@ -70,6 +70,7 @@ typedef struct {
   char      title[NWM_TITLE_MAX];
   nd_rect_t rect;  /* frame rect, title bar included */
   UINT8     state; /* 0 normal, 1 minimized, 2 maximized */
+  UINT8     was_max; /* minimized while maximized: restore to maximized */
   UINT8     alpha; /* content effect: 255 opaque .. 0 invisible */
   /* Open animation: frames still to play. The shell fades a new window in
    * along an ease-out curve instead of having it appear at full strength. */
@@ -406,13 +407,17 @@ static void clamp_rect(nd_rect_t *r) {
   }
 }
 
+static void win_unminimize(nwm_window_t *w);
+
 int nwm_activate_owner(UINT64 owner) {
   INT32 z;
   for (z = (INT32)g_zcount - 1; z >= 0; z--) {
     UINT32 i = g_z[z];
     nwm_window_t *w = &g_wins[i];
     if (w->used && w->owner == owner) {
-      w->state = 0;
+      /* A minimized window keeps its pre-minimize geometry: do not stamp
+       * state 0 over a maximized one, and do not lose the restore rect. */
+      win_unminimize(w);
       z_raise((int)i);
       focus_set((int)i);
       damage_frame(w->rect);
@@ -911,10 +916,15 @@ static void req_create(const ipc_msg_t *m) {
   }
   i = utf8_prefix_len(c.title, i);
   w->title[i] = '\0';
-  z_raise((int)(w - g_wins));
-  /* A new window takes focus: the client asked to be seen, and the shell
-   * keeping the keyboard would make the first keystroke disappear. */
-  focus_set((int)(w - g_wins));
+  /* Do not lift a new window above an open modal sheet. The sheet keeps
+   * hit testing and the keyboard, so a window painted over it would be
+   * visible but unreachable. */
+  if (w->modal != 0u || modal_index() < 0) {
+    z_raise((int)(w - g_wins));
+    /* A new window takes focus: the client asked to be seen, and the shell
+     * keeping the keyboard would make the first keystroke disappear. */
+    focus_set((int)(w - g_wins));
+  }
   damage_frame(w->rect);
   log_request("create", w->id, m->hdr.sender);
   ack(m, w->id, NWM_OK);
@@ -1045,6 +1055,62 @@ static void req_raise(const ipc_msg_t *m) {
   ack(m, id, NWM_OK);
 }
 
+/* The geometry a maximized window takes: the screen without the dock band.
+ * Both the title-bar path and the context menu use it. */
+static nd_rect_t win_max_rect(void) {
+  nd_surface_t *s = screen();
+  INT32         w = (s != 0) ? s->w : 1024;
+  INT32         h = (s != 0) ? s->h : 768;
+  INT32         dock = nd_dock_span();
+
+  if (dock > 0 && dock + 64 < h) {
+    h -= dock;
+  }
+  return nd_rect(0, 0, w, h);
+}
+
+static void win_maximize(nwm_window_t *w) {
+  if (w->state == 2u) {
+    return;
+  }
+  w->restore = w->rect;
+  w->state = 2u;
+  w->was_max = 0u;
+  w->rect = win_max_rect();
+}
+
+static void win_unmaximize(nwm_window_t *w) {
+  if (w->state == 2u) {
+    w->rect = w->restore;
+    w->state = 0u;
+  }
+  w->was_max = 0u;
+}
+
+static void win_minimize(nwm_window_t *w) {
+  if (w->state == 1u) {
+    return;
+  }
+  /* Remember that it was maximized: minimizing used to overwrite the
+   * restore rectangle with the maximized one, so restoring afterwards
+   * could never come back to the original size. */
+  w->was_max = (w->state == 2u) ? 1u : 0u;
+  w->state = 1u;
+}
+
+static void win_unminimize(nwm_window_t *w) {
+  if (w->state != 1u) {
+    return;
+  }
+  if (w->was_max != 0u) {
+    w->rect = win_max_rect();
+    w->state = 2u;
+  } else {
+    w->state = 0u;
+  }
+  w->was_max = 0u;
+}
+
 /* Minimize / maximize / restore share their body; `mode` picks one. */
 static void req_state(const ipc_msg_t *m, UINT8 mode) {
   UINT32     id = 0;
@@ -1063,34 +1129,29 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
   }
   damage_frame(w->rect);
   if (mode == 1u) {
-    w->state = (w->state == 1u) ? 0u : 1u;
-    if (g_focus == (int)(w - g_wins)) {
+    if (w->state == 1u) {
+      win_unminimize(w);
+    } else {
+      win_minimize(w);
+    }
+    if (g_focus == (int)(w - g_wins) && w->state == 1u) {
       focus_set(-1);
     }
   } else if (mode == 2u) {
     if (w->state == 2u) {
-      w->rect = w->restore;
-      w->state = 0;
+      win_unmaximize(w);
     } else {
-      nd_surface_t *s = screen();
-      INT32         h = (s != 0) ? s->h : 768;
-      INT32         dock = nd_dock_span();
-
-      /* The dock is painted by the shell under the windows, so a window that
-       * takes the whole screen buries the only way back to every other one:
-       * maximize any app and the taskbar, its run dots and the clock are
-       * gone until that window is restored. Keep the dock band out of the
-       * maximized rectangle, the way a desktop never lets a window cover its
-       * taskbar. */
-      if (dock > 0 && dock + 64 < h) {
-        h -= dock;
-      }
-      w->restore = w->rect;
-      w->state = 2;
-      w->rect = nd_rect(0, 0, (s != 0) ? s->w : 1024, h);
+      win_maximize(w);
     }
   } else {
-    w->state = 0;
+    /* Restore to normal: leave the minimized state first, then drop the
+     * maximized geometry if that is what it was. */
+    win_unminimize(w);
+    if (w->state == 2u) {
+      win_unmaximize(w);
+    } else {
+      w->state = 0u;
+    }
   }
   damage_frame(w->rect);
   ack(m, id, NWM_OK);
@@ -1111,9 +1172,16 @@ static void req_focus(const ipc_msg_t *m) {
     ack(m, id, st);
     return;
   }
+  /* A modal sheet owns the pointer and the keyboard; letting another
+   * client raise itself here would paint it above the sheet while hit
+   * testing still belongs to the sheet. */
+  if (w->modal == 0u && modal_index() >= 0) {
+    ack(m, id, NWM_OK);
+    return;
+  }
   z_raise((int)(w - g_wins));
   if (w->state == 1u) {
-    w->state = 0;
+    win_unminimize(w);
     damage_frame(w->rect);
   }
   focus_set((int)(w - g_wins));
@@ -1680,28 +1748,25 @@ void nwm_window_command(UINT32 id, UINT32 op) {
   damage_frame(w->rect);
   switch (op) {
   case 0u: /* restore */
+    win_unminimize(w);
     if (w->state == 2u) {
-      w->rect = w->restore;
+      win_unmaximize(w);
+    } else {
+      w->state = 0;
     }
-    w->state = 0;
     focus_set((int)(w - g_wins));
     break;
   case 1u: /* minimize */
-    w->state = 1;
+    win_minimize(w);
     if (g_focus == (int)(w - g_wins)) {
       focus_set(-1);
     }
     break;
   case 2u: /* maximize / restore toggle */
     if (w->state == 2u) {
-      w->rect = w->restore;
-      w->state = 0;
+      win_unmaximize(w);
     } else {
-      nd_surface_t *s = screen();
-
-      w->restore = w->rect;
-      w->state = 2;
-      w->rect = nd_rect(0, 0, s != 0 ? s->w : 1024, s != 0 ? s->h : 768);
+      win_maximize(w);
     }
     break;
   case 3u: { /* close, the same pair the title-bar button sends */

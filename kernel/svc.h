@@ -76,6 +76,12 @@
  * dispatcher found the sleep first. The 3D calls moved to 42 and 43. */
 #define SYS_GFX3D_DRAW       42u
 #define SYS_GFX3D_QUERY      43u
+#define SYS_MMAP             64u
+#define SYS_MUNMAP           65u
+#define SYS_FORK             66u
+#define SYS_WAIT             67u
+#define SYS_TZ               68u
+#define SYS_LOCALTIME        69u
 #define SYS_EXIT             60u
 
 /* The port an application sends its service requests to. */

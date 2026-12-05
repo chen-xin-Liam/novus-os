@@ -39,9 +39,22 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   if (fs->blocks_count <= (UINT64)fs->first_data_block) {
     return -1;
   }
+  /* An unknown incompat feature means the on-disk layout is not the one
+   * this driver knows; reading it at all is a guess. An unknown ro_compat
+   * feature is safe to read but not to write. Checksummed metadata is
+   * readable but every write would leave a stale checksum. */
+  if ((fs->feature_incompat & ~EXT4_INCOMPAT_KNOWN) != 0u) {
+    kputs("[EXT4] unknown incompat feature; refusing to mount\n");
+    return -1;
+  }
+  if ((fs->feature_ro_compat & ~EXT4_RO_COMPAT_KNOWN) != 0u ||
+      (fs->feature_ro_compat & (EXT4_RO_COMPAT_METADATA_CSUM |
+                                EXT4_RO_COMPAT_GDT_CSUM)) != 0u) {
+    fs->read_only = 1u;
+  }
   fs->group_count = (UINT32)((fs->blocks_count - fs->first_data_block +
-                               fs->blocks_per_group - 1u) /
-                              fs->blocks_per_group);
+                              fs->blocks_per_group - 1u) /
+                             fs->blocks_per_group);
   if (fs->group_count == 0u || fs->group_count > EXT4_MAX_GROUPS) {
     kputs("[EXT4] too many block groups\n");
     return -1;

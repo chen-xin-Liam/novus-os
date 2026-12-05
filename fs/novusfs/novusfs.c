@@ -298,9 +298,13 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (wal_commit(fs, txid) != 0) {
     return -1;
   }
-  /* The name is gone from the journaled directory now. Reclaim the inode
-   * and its blocks; leaving them allocated made long-running updates run
-   * out of data blocks even though the files were no longer reachable. */
+  /* The name is gone from the journaled directory now. A file with more
+   * than one name still owns its blocks: drop one link and keep the inode.
+   * Only the last link (and an empty directory) releases them. */
+  if (target.nlinks > 1u && target.mode != NOVUSFS_IDIR) {
+    target.nlinks--;
+    return novusfs_inode_write(fs, &target);
+  }
   novusfs_free_inode_blocks(fs, &target);
   novusfs_inode_free(fs, ino);
   return 0;
