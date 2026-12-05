@@ -61,6 +61,29 @@ static UINT64 ser_rdtsc(void) {
   return ((UINT64)hi << 32) | (UINT64)lo;
 }
 
+/* Wait for the transmitter to report itself empty, but never without a way
+ * out. A laptop has no 0x3F8 behind it in the first place: the port either
+ * answers 0xFF (THRE set, harmless) or answers 0x00, and a UART that is
+ * present but held in reset behaves the same way. Waiting on that condition
+ * forever used to stop the kernel inside serial_init(), before the
+ * framebuffer console exists, so such a machine showed a black screen and
+ * nothing else. Thirty million cycles is ~12 ms at 2.5 GHz, about a hundred
+ * and forty character times on a 115200 line and fifteen times the 0.76 ms a
+ * firmware-trapped access costs on the EliteBook - long enough for any real
+ * port to drain, short enough that one wait is all a dead port is paid. */
+#define SERIAL_THRE_WAIT 30000000ULL
+
+static int serial_wait_thre(void) {
+  UINT64 t0 = ser_rdtsc();
+
+  while (!(io_in8(COM1 + REG_LINE_STATUS) & LSR_THRE)) {
+    if (ser_rdtsc() - t0 > SERIAL_THRE_WAIT) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 int serial_is_quiet(void) { return g_serial_quiet; }
 
 UINT64 serial_io_cost(void) { return g_io_cost; }
@@ -190,7 +213,11 @@ void serial_init(void) {
 
     t2 = ser_rdtsc();
     for (k = 0u; k < 8u; k++) {
-      while (!(io_in8(COM1 + REG_LINE_STATUS) & LSR_THRE)) {
+      if (!serial_wait_thre()) {
+        /* Nothing behind the port is draining it: the console is absent, so
+         * stop paying for it instead of spinning through the rest of boot. */
+        g_serial_quiet = 1;
+        break;
       }
       io_out8(COM1 + REG_DATA, 0x00);
     }
@@ -227,8 +254,12 @@ static void serial_putc_sync(UINT8 data) {
   UINT64 t1;
 
   t0 = ser_rdtsc();
-  while (!(io_in8(COM1 + REG_LINE_STATUS) & LSR_THRE)) {
-    /* wait until the transmitter is ready */
+  if (!serial_wait_thre()) {
+    /* A port that never reports THRE used to hold the kernel here, one
+     * character at a time, while the screen was still blank. Drop the
+     * character and the sink with it. */
+    g_serial_quiet = 1;
+    return;
   }
   io_out8(COM1 + REG_DATA, data);
   t1 = ser_rdtsc();
