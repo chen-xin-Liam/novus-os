@@ -90,6 +90,13 @@ pub fn wait(pid: u64) -> Result<i32, i64> {
     if status < 0 { Err(status) } else { Ok(status as i32) }
 }
 
+/// Read the advances of codepoints 0..255 from the renderer's active face.
+/// Returns 0 on success; a kernel without this operation leaves the table
+/// untouched and the caller keeps its built-in metrics.
+pub fn font_table(out: &mut [u16; 256]) -> i64 {
+    call(70, out.as_ptr() as u64, 0, 0, 0)
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct LocalTime {

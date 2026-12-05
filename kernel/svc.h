@@ -82,6 +82,8 @@
 #define SYS_WAIT             67u
 #define SYS_TZ               68u
 #define SYS_LOCALTIME        69u
+/* Fill 256 u16 glyph advances (codepoints 0..255) from the active face. */
+#define SYS_FONT_TABLE       70u
 #define SYS_EXIT             60u
 
 /* The port an application sends its service requests to. */

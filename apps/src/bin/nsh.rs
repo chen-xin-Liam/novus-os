@@ -403,7 +403,11 @@ fn render(win: &mut wm::Win, shell: &shell::Shell, scroll: &Scroll, input: &[u8]
     let caret_y = drawer.y;
     drawer.push(after, FG);
     drawer.flush();
-    drawer.win.fill(caret_x, caret_y, 7, 13, accent);
+    /* One cell wide in the active face, not a fixed 7 px from the bitmap
+     * font: the caret has to sit on the same grid as the characters. */
+    let cell = ui::char_adv('M');
+
+    drawer.win.fill(caret_x, caret_y, cell, 13, accent);
 }
 
 /// The terminal's [`shell::Sink`] for the text console: bytes go straight to

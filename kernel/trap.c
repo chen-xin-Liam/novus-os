@@ -1288,6 +1288,36 @@ static void sys_localtime(trap_frame_t *f) {
       user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
 }
 
+/* The renderer may be using a TrueType face whose ASCII advance is not the
+ * bitmap font's 6 px (Noto Sans SC gives 8 px for 'A'). Applications that
+ * place a caret or wrap a line need the same advance the renderer uses, so
+ * publish the first 256 codepoints once instead of guessing. */
+static void sys_font_table(trap_frame_t *f) {
+  static int  logged;
+  UINT16      table[256];
+  UINT32      cp;
+  task_t     *t = sched_current();
+
+  f->rax = (UINT64)-1;
+  if (t == NULL || f->rdi == 0u) {
+    return;
+  }
+  for (cp = 0u; cp < 256u; cp++) {
+    table[cp] = (UINT16)nd_char_adv(cp, 1u);
+  }
+  if (user_copy(t->cr3, f->rdi, table, sizeof(table), 1) == 0) {
+    if (logged == 0) {
+      logged = 1;
+      kputs("[SVC] font table: A=");
+      kputs_hex(table['A']);
+      kputs("px, space=");
+      kputs_hex(table[' ']);
+      kputs("px\n");
+    }
+    f->rax = 0;
+  }
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -1343,6 +1373,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_WAIT, "wait", sys_wait},
     {SYS_TZ, "tz", sys_tz},
     {SYS_LOCALTIME, "localtime", sys_localtime},
+    {SYS_FONT_TABLE, "font_table", sys_font_table},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

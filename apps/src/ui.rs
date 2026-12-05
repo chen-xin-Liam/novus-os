@@ -10,10 +10,12 @@
 //! enforces; the client side counts and warns instead of silently losing
 //! the tail of a frame.
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 
 use crate::lang;
 use crate::sinfo;
+use crate::sys;
 use crate::theme::{self, Palette};
 use crate::wm;
 
@@ -21,6 +23,13 @@ static DARK: AtomicBool = AtomicBool::new(false);
 static ACCENT: AtomicU32 = AtomicU32::new(0); /* 0 = palette accent */
 static VERSION: AtomicU32 = AtomicU32::new(0);
 static POLL: AtomicU32 = AtomicU32::new(0);
+
+static FONT_READY: AtomicBool = AtomicBool::new(false);
+
+/* One thread per process, and the table is written once before rendering. */
+struct FontAdv(UnsafeCell<[i16; 256]>);
+unsafe impl Sync for FontAdv {}
+static FONT_ADV: FontAdv = FontAdv(UnsafeCell::new([6; 256]));
 
 pub fn pal() -> &'static Palette {
     if DARK.load(Ordering::Relaxed) {
@@ -85,6 +94,24 @@ pub fn init(sys_port: u64) {
         apply(&t);
     }
     lang::init(sys_port);
+    load_font_table();
+}
+
+/// Ask the renderer for the advances of codepoints 0..255. This has to
+/// happen before anything calls `char_adv`: the TrueType face and the
+/// built-in bitmap face do not agree on the ASCII cell width.
+fn load_font_table() {
+    let mut raw = [0u16; 256];
+    if sys::font_table(&mut raw) != 0 {
+        return;
+    }
+    unsafe {
+        let table = &mut *FONT_ADV.0.get();
+        for (dst, src) in table.iter_mut().zip(raw.iter()) {
+            *dst = *src as i16;
+        }
+    }
+    FONT_READY.store(true, Ordering::Relaxed);
 }
 
 /// Cheap poll (about once a second at 60 yields): true when either the
@@ -337,6 +364,11 @@ pub fn big_type() -> bool { L_BIG.load(Ordering::Relaxed) }
 /// 5x7 face at 6 px, everything else comes from the generated full-Unicode
 /// table (0 for combining marks, 8 half width, 16 full width).
 pub fn char_adv(c: char) -> i16 {
+    let cp = c as u32;
+
+    if cp < 256 && FONT_READY.load(Ordering::Relaxed) {
+        return unsafe { (*FONT_ADV.0.get())[cp as usize] };
+    }
     crate::unicode_data::adv(c)
 }
 
