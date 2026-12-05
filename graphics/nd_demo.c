@@ -1026,9 +1026,10 @@ static void launch(const char *name) {
     return;
   }
   /* First start: loading the image reads the file system, which must not
-   * happen inside the timer tick that carried this click. */
+   * happen inside the timer tick that carried this click. The queue holds a
+   * few requests, so a second icon clicked in the same tick still starts. */
   if (apps_defer_launch(name) != 0) {
-    kputs("[ND] launch already pending: ");
+    kputs("[ND] launch queue full, dropped: ");
     kputs(name);
     kputs("\n");
   }
