@@ -141,17 +141,27 @@ static UINT8 disk_reason(blkdev_t *dev) {
   /* A raw disk is a target. A table with any other layout belongs to
    * someone else and is refused. The one exception is our own layout -
    * exactly an ESP plus a NovusFS partition - so that a failed or
-   * aborted install can be retried without a host-side wipe. */
-  if (gpt_read(dev, &table) == 0) {
-    gpt_part_t esp;
-    gpt_part_t novus;
+   * aborted install can be retried without a host-side wipe.
+   *
+   * A table that is present but damaged is refused for the same reason as
+   * a foreign one: the CRC failing means a sector went bad, not that the
+   * disk is blank, and wiping it would destroy whatever is on it. */
+  {
+    int gr = gpt_read(dev, &table);
 
-    if (table.count == 2u &&
-        gpt_find_esp(&table, &esp) == 0 &&
-        gpt_find_novusfs(&table, &novus) == 0) {
-      return INSTALL_OK;
-    }
-    if (table.count > 0u) {
+    if (gr == 0) {
+      gpt_part_t esp;
+      gpt_part_t novus;
+
+      if (table.count == 2u &&
+          gpt_find_esp(&table, &esp) == 0 &&
+          gpt_find_novusfs(&table, &novus) == 0) {
+        return INSTALL_OK;
+      }
+      if (table.count > 0u) {
+        return INSTALL_E_FOREIGN;
+      }
+    } else if (gr == GPT_E_DAMAGED) {
       return INSTALL_E_FOREIGN;
     }
   }

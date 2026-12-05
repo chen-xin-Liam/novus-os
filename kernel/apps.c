@@ -211,44 +211,58 @@ int apps_launch_service(const char *name) {
  * icon froze the machine for the length of the read. The request is parked
  * here instead and serviced from a context where blocking work is legal.
  */
-static char g_defer_name[32];
-static int  g_defer_pending;
+/* One slot per tick was not enough: the shell calls apps_defer_launch() from
+ * the widget handlers, and two handlers can run inside the same tick (a fast
+ * second click after the first one, or a double click that lands on two
+ * different dock icons). The second request used to be rejected and the icon
+ * simply did nothing. A small ring keeps every request of a tick and still
+ * bounds the state to a fixed size. */
+#define APPS_DEFER_SLOTS 4
+#define APPS_DEFER_NAME  32
+
+static char   g_defer_name[APPS_DEFER_SLOTS][APPS_DEFER_NAME];
+static UINT32 g_defer_head;   /* next entry to service */
+static UINT32 g_defer_tail;   /* next free entry */
+static UINT32 g_defer_count;
 
 int apps_defer_launch(const char *name) {
   UINTN i = 0u;
+  char *dst;
 
-  if (name == 0 || g_defer_pending) {
+  if (name == 0 || g_defer_count >= APPS_DEFER_SLOTS) {
     return -1;
   }
-  while (name[i] != '\0' && i + 1u < sizeof(g_defer_name)) {
-    g_defer_name[i] = name[i];
+  dst = g_defer_name[g_defer_tail];
+  while (name[i] != '\0' && i + 1u < APPS_DEFER_NAME) {
+    dst[i] = name[i];
     i++;
   }
-  g_defer_name[i] = '\0';
-  g_defer_pending = 1;
+  dst[i] = '\0';
+  g_defer_tail = (g_defer_tail + 1u) % APPS_DEFER_SLOTS;
+  g_defer_count++;
   return 0;
 }
 
 int apps_service_deferred(void) {
-  char name[sizeof(g_defer_name)];
-  int  rc;
+  char name[APPS_DEFER_NAME];
+  int  rc = 0;
 
-  if (!g_defer_pending) {
-    return 0;
-  }
-  memcpy(name, g_defer_name, sizeof(name));
-  g_defer_pending = 0;
-  rc = apps_launch_name(name);
-  if (rc == APPS_ERUNNING) {
-    task_t *t = sched_find_name(name);
+  while (g_defer_count != 0u) {
+    memcpy(name, g_defer_name[g_defer_head], sizeof(name));
+    g_defer_head = (g_defer_head + 1u) % APPS_DEFER_SLOTS;
+    g_defer_count--;
+    rc = apps_launch_name(name);
+    if (rc == APPS_ERUNNING) {
+      task_t *t = sched_find_name(name);
 
-    if (t != 0) {
-      (void)nwm_activate_owner(t->pid);
+      if (t != 0) {
+        (void)nwm_activate_owner(t->pid);
+      }
+    } else if (rc != 0) {
+      kputs("[APPS] deferred launch failed: ");
+      kputs(name);
+      kputs("\n");
     }
-  } else if (rc != 0) {
-    kputs("[APPS] deferred launch failed: ");
-    kputs(name);
-    kputs("\n");
   }
   return rc;
 }

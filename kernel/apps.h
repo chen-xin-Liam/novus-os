@@ -52,11 +52,12 @@ int apps_launch_service(const char *name);
 /* Deferred launch. Loading an image reads the file system and builds page
  * tables, which must never happen inside the timer tick that carries the
  * click. The request is parked here and serviced from a context where
- * blocking work is legal. */
+ * blocking work is legal. Requests queue up to APPS_DEFER_SLOTS deep, so two
+ * clicks that land in the same tick both start. */
 int apps_defer_launch(const char *name);
 
-/* Perform a parked launch, if there is one. Returns 0 when nothing was
- * pending, otherwise the same codes as apps_launch_name(). */
+/* Perform every parked launch, in request order. Returns 0 when nothing was
+ * pending, otherwise the code from the last apps_launch_name(). */
 int apps_service_deferred(void);
 
 /* ---- Win32 compatibility images (M9) ---------------------------------- */
