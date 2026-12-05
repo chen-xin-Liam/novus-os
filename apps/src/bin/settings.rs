@@ -19,8 +19,16 @@ const LANGUAGE_Y: i16 = 108;
 const THEME_Y: i16 = 182;
 const ACCENT_Y: i16 = 264;
 const WALLPAPER_Y: i16 = 396;
-/* Twelve previews, four per row: three rows at 52 px pitch fit the card. */
-const WALLPAPER_ROW: i16 = 62;
+/* Twelve previews, four per row. The pitch has to stay at 52: a row is a
+ * 34 px preview plus its 4 px gap plus the 12 px caption, so 62 pushed the
+ * third caption to y=570 - four px past the card's bottom edge and sixteen
+ * past the footer rule, which the card is already sitting on. */
+const WALLPAPER_ROW: i16 = 52;
+/* The wallpaper card ends at 562 once the third row fits; the footer rule
+ * sits at design height - 34, so the canvas has to be 604 instead of 584
+ * for the card to clear it. */
+const DESIGN_W: i16 = 720;
+const DESIGN_H: i16 = 604;
 
 
 const DANGER: u32 = 0x00C42B1C;
@@ -157,7 +165,11 @@ fn nav(w: &mut wm::Win, s: &State) {
             w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_sel());
             w.fill(ui::px(8), y + ui::px(9), ui::px(3), ui::px(22), s.accent);
         } else if hot {
-            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::row_bg());
+            /* row_bg() is the card token, which is also what this rail is
+             * painted with, so the hover block was drawn in its own
+             * background colour and no row ever showed a hover state.
+             * fileman's rail highlights with subtle(); use the same. */
+            w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::subtle());
         }
         w.fill(ui::px(28), y + ui::px(16), ui::px(8), ui::px(8),
                if sel { s.accent } else { ui::dim() });
@@ -303,6 +315,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
     /* Language first: it changes every label on this page too. */
     card(w, ui::content_x(), ui::px(76), ui::content_w(), ui::px(64), "语言");
     let langs = ["中文", "English"];
+    /* The pitch follows the scale but the box used to keep the design size,
+     * so at 1.16x the pair shrank by a sixth and the gap between them grew
+     * from 14 to 38 px. Colour swatches and wallpaper previews on this same
+     * page are already px-ised; these two rows were the last bare ones. */
+    let lw = ui::px(136);
+    let lh = ui::px(28);
     for i in 0..2usize {
         let x = ui::content_x() + 14 + i as i16 * ui::px(150);
         let y = ui::px(LANGUAGE_Y);
@@ -311,12 +329,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let tw = ui::width(label);
 
         if sel {
-            w.round_fill(x, y, 136, 28, 6, s.accent);
-            w.text(x + (136 - tw) / 2, y + 7, ui::on_accent(), label);
+            w.round_fill(x, y, lw, lh, ui::px(6) as u8, s.accent);
+            w.text(x + (lw - tw) / 2, y + ui::px(7), ui::on_accent(), label);
         } else {
-            w.round_fill(x, y, 136, 28, 6, ui::card_bg());
-            w.round_frame(x, y, 136, 28, 6, ui::line());
-            w.text(x + (136 - tw) / 2, y + 7, ui::text(), label);
+            w.round_fill(x, y, lw, lh, ui::px(6) as u8, ui::card_bg());
+            w.round_frame(x, y, lw, lh, ui::px(6) as u8, ui::line());
+            w.text(x + (lw - tw) / 2, y + ui::px(7), ui::text(), label);
         }
     }
 
@@ -325,6 +343,8 @@ fn page_look(w: &mut wm::Win, s: &State) {
     card(w, ui::content_x(), ui::px(150), ui::content_w(), ui::px(70), "主题");
 
     let modes = ["浅色", "深色", "跟随时间"];
+    let mw = ui::px(140);
+    let mh = ui::px(30);
     for i in 0..3usize {
         let x = ui::content_x() + 14 + i as i16 * ui::px(154);
         let y = ui::px(THEME_Y);
@@ -333,12 +353,12 @@ fn page_look(w: &mut wm::Win, s: &State) {
         let tw = ui::width(label);
 
         if sel {
-            w.round_fill(x, y, 140, 30, 6, s.accent);
-            w.text(x + (140 - tw) / 2, y + 8, ui::on_accent(), label);
+            w.round_fill(x, y, mw, mh, ui::px(6) as u8, s.accent);
+            w.text(x + (mw - tw) / 2, y + ui::px(8), ui::on_accent(), label);
         } else {
-            w.round_fill(x, y, 140, 30, 6, ui::card_bg());
-            w.round_frame(x, y, 140, 30, 6, ui::line());
-            w.text(x + (140 - tw) / 2, y + 8, ui::text(), label);
+            w.round_fill(x, y, mw, mh, ui::px(6) as u8, ui::card_bg());
+            w.round_frame(x, y, mw, mh, ui::px(6) as u8, ui::line());
+            w.text(x + (mw - tw) / 2, y + ui::px(8), ui::text(), label);
         }
     }
 
@@ -357,7 +377,7 @@ fn page_look(w: &mut wm::Win, s: &State) {
     w.text(ui::content_x() + 14 + 4 * ui::px(62) + 6, ui::px(264), ui::text(), PRESET_NAMES[idx]);
     w.text(ui::content_x() + 14, ui::px(338), ui::dim(), "强调色用于按钮、选中条与焦点环");
 
-    card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(198), "桌面背景");
+    card(w, ui::content_x(), ui::px(368), ui::content_w(), ui::px(194), "桌面背景");
     for (i, p) in PAPERS.iter().enumerate() {
         let x = ui::content_x() + 14 + (i % 4) as i16 * ui::px(124);
         let y = ui::px(WALLPAPER_Y) + (i / 4) as i16 * ui::px(WALLPAPER_ROW);
@@ -399,10 +419,12 @@ fn page_apps(w: &mut wm::Win, s: &State) {
         button(w, ui::content_x() + ui::content_w() - ui::px(84), y, ui::px(70), ui::px(24),
                if confirming { "确认结束" } else { "结束" }, s.accent, false,
                confirming);
+        /* No row cap: the card is 190 tall and rows start at 112 on a 36
+         * pitch, so the fourth row ends at 244 - inside the card. The old
+         * "three rows" cap predates that height and silently hid the
+         * fourth built-in app (devmgmt) once it was running, which also
+         * left it with no "结束" button anywhere. */
         shown += 1;
-        if shown == 3 {
-            break;
-        }
     }
     if shown == 0 {
         w.text(ui::content_x() + 14, ui::px(116), ui::dim(), "没有正在运行的内置应用");
@@ -621,12 +643,28 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
             s.n_tasks = load_tasks(sys_port, &mut s.tasks);
             s.note = "状态已刷新";
         }
-        2 => handle_click(w, s, (ui::content_x() + ui::content_w() - 138) as i32, 206, sys_port),
-        11 => handle_click(w, s, 12, 72, sys_port),
-        12 => handle_click(w, s, 12, 114, sys_port),
-        13 => handle_click(w, s, 12, 156, sys_port),
-        14 => handle_click(w, s, 12, 198, sys_port),
-        15 => handle_click(w, s, 12, 240, sys_port),
+        /* Menu items have no geometry of their own - they replay a click at
+         * the point the target is drawn, and handle_click then compares that
+         * point with the scaled rectangle. The points below used to be the
+         * design-space centres (196+13 for the button, 62+i*42+20 for the
+         * rail), which only fall inside the target while the UI scale is 1.
+         * At 1.12 the installer item asked for y=206 over a button drawn at
+         * 219..248, and every rail row but the first missed its band by up
+         * to 17 px, so the context menu did nothing except "system".
+         * Derive each point from the same px() expression the hit test and
+         * the painter use. */
+        2 => {
+            let x = ui::content_x() + ui::content_w() - ui::px(148) + ui::px(66);
+            let y = ui::px(196) + ui::px(13);
+
+            handle_click(w, s, x as i32, y as i32, sys_port)
+        }
+        11..=15 => {
+            let i = (action - 11) as i16;
+            let y = ui::px(62) + i * ui::px(42) + ui::px(20);
+
+            handle_click(w, s, 12, y as i32, sys_port)
+        }
         _ => {}
     }
 }
@@ -645,7 +683,7 @@ pub extern "C" fn _start() -> ! {
     /* The window follows the screen: it takes a share of the display and
      * the layout is computed from the client area it ends up with, so the
      * same code reads well on a 1024x768 panel and on a 4K one. */
-    let (wx, wy, cw, ch) = ui::window_size(sys_port, 720, 584);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, DESIGN_W, DESIGN_H);
     let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
                                         cw as i32 + 2,
                                         ch as i32 + wm::FRAME_H, "设置")
@@ -699,7 +737,7 @@ pub extern "C" fn _start() -> ! {
         n_updates: 0,
     };
 
-    ui::set_layout(cw, ch, 720, 584);
+    ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
 
     let mut menu = ui::Menu::new();
     if let Some(t) = sinfo::theme(sys_port) {
@@ -770,7 +808,16 @@ pub extern "C" fn _start() -> ! {
                      * highlight; everything else is static between clicks. */
                     let old = s.hover;
                     s.hover = (m.x as i16, m.y as i16);
-                    let nav_area = |p: (i16, i16)| p.0 < ui::nav_w() && p.1 >= 62 && p.1 < 62 + 42 * PAGES.len() as i16;
+                    /* Same axis as nav(): the items start at px(62) and pitch
+                     * px(42). The bare 62/42 band stopped at row 3 on a
+                     * 1.5x window, so moving the pointer over "更新" and
+                     * "关于" never repainted the rail and those two rows had
+                     * no hover highlight at all. */
+                    let nav_area = |p: (i16, i16)| {
+                        p.0 < ui::nav_w()
+                            && p.1 >= ui::px(62)
+                            && p.1 < ui::px(62) + PAGES.len() as i16 * ui::px(42)
+                    };
                     if nav_area(old) || nav_area(s.hover) {
                         draw(&mut win, &s, &menu);
                     }
@@ -863,7 +910,15 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         _ => {}
                     }
                 }
-            } else if x >= (ui::content_x() + 300) as i32 && y >= 300 && y < 320 {
+            /* The memory row is drawn at px(450) inside the "resources" card;
+             * a bare 300..320 sat in empty space above that card, so the hint
+             * fired when the outputs card was clicked and never on the row it
+             * describes. */
+            } else if x >= (ui::content_x() + ui::px(14)) as i32
+                && x < (ui::content_x() + ui::content_w() - ui::px(14)) as i32
+                && y >= ui::px(450) as i32
+                && y < (ui::px(450) + ui::px(16)) as i32
+            {
                 s.note = "内存数据来自内核分页器";
             }
         }
@@ -873,8 +928,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + i as i16 * ui::px(150);
                 let py = ui::px(LANGUAGE_Y);
 
-                if x >= px as i32 && x < (px + 136) as i32
-                    && y >= py as i32 && y < (py + 28) as i32
+                if x >= px as i32 && x < (px + ui::px(136)) as i32
+                    && y >= py as i32 && y < (py + ui::px(28)) as i32
                 {
                     if let Some(t) = sinfo::set_lang(sys_port, i as u32) {
                         lang::set(t.lang);
@@ -888,8 +943,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 let px = ui::content_x() + 14 + i as i16 * ui::px(154);
                 let py = ui::px(THEME_Y);
 
-                if x >= px as i32 && x < (px + 140) as i32
-                    && y >= py as i32 && y < (py + 30) as i32
+                if x >= px as i32 && x < (px + ui::px(140)) as i32
+                    && y >= py as i32 && y < (py + ui::px(30)) as i32
                 {
                     if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_MODE, i as u32) {
                         s.mode = t.mode;
@@ -981,11 +1036,8 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                     }
                     return;
                 }
-                if shown == 3 {
-                    break;
-                }
             }
-            /* "启动" buttons (layout must match page_apps: 118 px wide, 8 px gap). */
+            /* Launch buttons (layout must match page_apps: 118 px wide, 8 px gap). */
             for i in 0..APPS.len() {
                 let bx = ui::content_x() + 14 + i as i16 * ui::px(126);
                 let running = running_for(s, i).is_some();

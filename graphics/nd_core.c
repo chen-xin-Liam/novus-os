@@ -783,11 +783,20 @@ void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
       if (in_start < start) {
         in_start = start;
       }
-      if (in_start - start > 0) {
-        nd_fill_rect(s, nd_rect(r.x + start, r.y + y, in_start - start, 1), c);
-        nd_fill_rect(s, nd_rect(r.x + r.w - in_start, r.y + y,
-                                in_start - start, 1),
-                     c);
+      if (mid != 0) {
+        if (in_start - start > 0) {
+          nd_fill_rect(s, nd_rect(r.x + start, r.y + y, in_start - start, 1), c);
+          nd_fill_rect(s, nd_rect(r.x + r.w - in_start, r.y + y,
+                                  in_start - start, 1),
+                       c);
+        }
+      } else if (r.w - start > start) {
+        /* A top or bottom band is one straight run across the whole row.
+         * Painting it as two halves split at r.w / 2 and resuming the
+         * right half at r.w - r.w / 2 leaves the centre pixel - two on an
+         * odd width - unpainted, which reads as a notch in the middle of
+         * every card's border. */
+        nd_fill_rect(s, nd_rect(r.x + start, r.y + y, r.w - start * 2, 1), c);
       }
     }
     for (p = p0; p < start && p * 2 < r.w; p++) {
