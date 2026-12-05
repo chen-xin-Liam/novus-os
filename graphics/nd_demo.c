@@ -1607,12 +1607,25 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
            ctx->theme.text, NG_TEXT_SCALE);
   ng_label(ng_create(g_quick, NG_LABEL, 20, 54, 120, 16), "主题",
            ctx->theme.text_dim, 1);
-  ng_button(ng_create(g_quick, NG_BUTTON, 20, 74, 92, 32), "浅色",
-            on_mode_light);
-  ng_button(ng_create(g_quick, NG_BUTTON, 120, 74, 92, 32), "深色",
-            on_mode_dark);
-  ng_button(ng_create(g_quick, NG_BUTTON, 220, 74, 100, 32), "跟随时间",
-            on_mode_auto);
+  {
+    /* ng_button draws its caption at NG_TEXT_SCALE, and a CJK glyph is
+     * 32 px there: "跟随时间" is 128 px wide, so the old 100 px button let
+     * the text run 14 px past each edge and paint over the neighbouring
+     * button's border. Size every button from its own caption instead; the
+     * row still starts at the card's 20 px margin and ends before it. */
+    const char   *mode_text[3] = {ND_L("浅色", "Light"), ND_L("深色", "Dark"),
+                                  ND_L("跟随时间", "Auto")};
+    ng_action_fn  mode_acts[3] = {on_mode_light, on_mode_dark, on_mode_auto};
+    INT32         bx = 20;
+
+    for (i = 0; i < 3; i++) {
+      INT32 bw = (INT32)nd_text_width(mode_text[i], NG_TEXT_SCALE) + 8;
+
+      ng_button(ng_create(g_quick, NG_BUTTON, bx, 74, bw, 32), mode_text[i],
+                mode_acts[i]);
+      bx += bw + 8;
+    }
+  }
   ng_label(ng_create(g_quick, NG_LABEL, 20, 118, 120, 16), "强调色",
            ctx->theme.text_dim, 1);
   {
