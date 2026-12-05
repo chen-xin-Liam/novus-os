@@ -413,6 +413,23 @@ UINT64 wal_recover(novusfs_fs_t *fs);
  * would revert later direct writes. */
 void wal_discard(novusfs_fs_t *fs);
 
+/* Retire the live ring without replaying it and without zeroing it: every
+ * committed transaction was redone at commit time (wal_commit() calls
+ * wal_redo_txid() before it returns), so whatever is still sitting in the
+ * ring is history. novusfs_write_direct() must call this before its first
+ * home-block write: those bytes carry no log record of their own, so a stale
+ * redo left live by a power loss would be replayed over them on the next
+ * mount and silently revert the write.
+ *
+ * The pointer move is flushed before the caller touches any home block: a
+ * crash before the flush keeps the old ring and the untouched home blocks, a
+ * crash after it finds nothing to replay. Unlike wal_discard() the entry
+ * bytes stay where they are - wal_used_bytes() reports zero once tail equals
+ * write, and the next append overwrites them. Returns 0 when the ring is
+ * retired or already empty, -1 when it could not be (open transaction, no
+ * ring, flush failure). */
+int wal_retire(novusfs_fs_t *fs);
+
 /* Walk the ring and verify every entry's magic + CRC-32. Returns the
  * number of valid entries; sets fs->wal_corrupt on the first failure. */
 UINT64 wal_verify(novusfs_fs_t *fs);
