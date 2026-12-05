@@ -785,6 +785,7 @@ static void draw_button(ng_widget_t *w) {
   /* Tile style: icon above a caption, chrome only under the pointer. */
   if (w->u.button.icon != 0u) {
     UINT8 hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
+    UINT8 pressed = (UINT8)((w->state & NG_ST_PRESSED) != 0u);
     /* One caption size for every tile: a CJK glyph is 32 px at 2x, so a
      * five-character name would need 160 px and still be clipped at 1280.
      * Small captions under a 24 px icon also keep the column uniform. */
@@ -793,21 +794,33 @@ static void draw_button(ng_widget_t *w) {
     INT32  icon_y = (w->abs.h >= ng_ui_px(64))
                         ? w->abs.y + ng_ui_px(22)
                         : w->abs.y + (w->abs.h - glyph) / 2;
+    /* theme.text is right for a tile on a panel, and wrong for one drawn on
+     * the photo: under the light theme it is a dark ink that sinks into a
+     * dark wallpaper. Those tiles sample what is actually behind them and
+     * take both the ink and the pointer wash from that sample. */
+    nd_color_t ink = t->text;
+    nd_color_t plate = pressed ? t->ctrl_border : t->ctrl_hover;
+
+    if ((w->flags & NG_WF_INK_PAPER) != 0u) {
+      int light = nd_wallpaper_luma(w->abs, t->desktop_bottom) >= 150u;
+
+      ink = light ? ND_RGB(24, 32, 44) : ND_RGB(255, 255, 255);
+      plate = light ? ND_ARGB(pressed ? 235u : 200u, 255, 255, 255)
+                    : ND_ARGB(pressed ? 185u : 150u, 12, 20, 32);
+    }
 
     if (hot) {
       nd_round_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                               w->abs.h - 4), 8,
-                    (w->state & NG_ST_PRESSED) != 0u ? t->ctrl_border
-                                                     : t->ctrl_hover);
+                               w->abs.h - 4), 8, plate);
     }
     icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, glyph, w->u.button.icon,
-               hot ? t->accent : t->text);
+               hot ? t->accent : ink);
     if (w->u.button.text != 0 && w->u.button.text[0] != '\0') {
       tw = nd_text_width(w->u.button.text, scale);
       ty = (w->abs.h >= ng_ui_px(64)) ? w->abs.y + w->abs.h - ng_ui_px(24)
                                       : w->abs.y + w->abs.h - ng_ui_px(16);
       nd_text(s, w->abs.x + (w->abs.w - (INT32)tw) / 2, ty,
-              w->u.button.text, t->text, scale);
+              w->u.button.text, ink, scale);
     }
     return;
   }
@@ -1631,6 +1644,18 @@ void ng_set_overlay(ng_widget_t *w, int on) {
     w->flags |= NG_WF_OVERLAY;
   } else {
     w->flags &= ~NG_WF_OVERLAY;
+  }
+  ng_damage_widget(w);
+}
+
+void ng_set_paper_ink(ng_widget_t *w, int on) {
+  if (w == 0) {
+    return;
+  }
+  if (on != 0) {
+    w->flags |= NG_WF_INK_PAPER;
+  } else {
+    w->flags &= ~NG_WF_INK_PAPER;
   }
   ng_damage_widget(w);
 }
