@@ -1,0 +1,1052 @@
+/**
+ * nus-python - Complete object model implementation.
+ *
+ * Provides constructors, identity, reference counting, string hashing,
+ * list/dict/set ops, attribute/subscript access, number ops and iteration
+ * helpers. All allocation goes through py_arena_alloc() with GC triggers.
+ *
+ * Compiles with -ffreestanding -fno-builtin -nostdlib.
+ */
+
+#include "py.h"
+
+/* Explicit declarations for weak memcpy/memset/memcmp provided by arena.c */
+extern void *memcpy(void *dst, const void *src, uint64_t n);
+extern void *memset(void *dst, int c, uint64_t n);
+extern int   memcmp(const void *a, const void *b, uint64_t n);
+
+/* Forward declarations for arena helpers */
+extern uint8_t *py_arena_base(void);
+extern int      py_arena_contains(const void *ptr);
+
+/* -------------------------------------------------------------------------
+ * Utility: check GC before allocating
+ * ------------------------------------------------------------------------- */
+
+static inline void maybe_collect(void) {
+    if (py_gc_should_collect()) py_gc_collect();
+}
+
+/* -------------------------------------------------------------------------
+ * Simple double helpers (no libm in freestanding mode)
+ * ------------------------------------------------------------------------- */
+
+static double py_floor(double x) {
+    int64_t i = (int64_t)x;
+    double d = (double)i;
+    if (x < 0.0 && d != x) d -= 1.0;
+    return d;
+}
+
+static double py_fmod(double x, double y) {
+    /* x - floor(x/y) * y */
+    double q = x / y;
+    double fx = py_floor(q);
+    return x - fx * y;
+}
+
+static inline double ipow_impl(double base, int64_t exp) {
+    if (exp == 0) return 1.0;
+    if (exp < 0) return 1.0 / ipow_impl(base, -exp);
+    double r = 1.0;
+    while (exp > 0) {
+        if (exp & 1) r *= base;
+        base *= base;
+        exp >>= 1;
+    }
+    return r;
+}
+
+/* -------------------------------------------------------------------------
+ * Singletons
+ * ------------------------------------------------------------------------- */
+
+PyObject *PY_NONE_OBJ  = 0;
+PyObject *PY_TRUE_OBJ  = 0;
+PyObject *PY_FALSE_OBJ = 0;
+
+PyObject *py_none(void) {
+    if (!PY_NONE_OBJ) {
+        maybe_collect();
+        PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        p->kind   = PY_NONE;
+        p->mark   = 0;
+        p->refcnt = 1;
+        PY_NONE_OBJ = p;
+    }
+    return PY_NONE_OBJ;
+}
+
+PyObject *py_true(void) {
+    if (!PY_TRUE_OBJ) {
+        maybe_collect();
+        PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        p->kind   = PY_BOOL;
+        p->mark   = 0;
+        p->refcnt = 1;
+        PY_TRUE_OBJ = p;
+    }
+    return PY_TRUE_OBJ;
+}
+
+PyObject *py_false(void) {
+    if (!PY_FALSE_OBJ) {
+        maybe_collect();
+        PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        p->kind   = PY_BOOL;
+        p->mark   = 0;
+        p->refcnt = 1;
+        PY_FALSE_OBJ = p;
+    }
+    return PY_FALSE_OBJ;
+}
+
+/* -------------------------------------------------------------------------
+ * Constructors
+ * ------------------------------------------------------------------------- */
+
+PyObject *py_bool_new(int b) {
+    if (b) return py_true();
+    return py_false();
+}
+
+PyObject *py_int_new(int64_t n) {
+    maybe_collect();
+    PyInt *o = (PyInt *)py_arena_alloc(sizeof(PyInt), 8);
+    o->ob.kind   = PY_INT;
+    o->ob.refcnt = 1;
+    o->value     = n;
+    return (PyObject *)o;
+}
+
+PyObject *py_float_new(double d) {
+    maybe_collect();
+    PyFloat *o = (PyFloat *)py_arena_alloc(sizeof(PyFloat), 8);
+    o->ob.kind   = PY_FLOAT;
+    o->ob.refcnt = 1;
+    o->value     = d;
+    return (PyObject *)o;
+}
+
+PyObject *py_str_new(const uint8_t *buf, uint16_t len) {
+    maybe_collect();
+    uint32_t size = (uint32_t)sizeof(PyStr) + (uint32_t)len + 1;
+    PyStr *o = (PyStr *)py_arena_alloc(size, 8);
+    o->ob.kind   = PY_STR;
+    o->ob.refcnt = 1;
+    o->len       = len;
+    o->hash      = py_str_hash(buf, len);
+    if (len && buf) {
+        memcpy(o->data, buf, len);
+    }
+    o->data[len] = 0; /* NUL terminator */
+    return (PyObject *)o;
+}
+
+PyObject *py_list_new(void) {
+    maybe_collect();
+    PyList *o = (PyList *)py_arena_alloc(sizeof(PyList), 8);
+    o->ob.kind   = PY_LIST;
+    o->ob.refcnt = 1;
+    o->len       = 0;
+    o->cap       = PY_DICT_INIT_CAP;
+    o->items     = (PyObject **)py_arena_alloc(
+                       (uint32_t)PY_DICT_INIT_CAP * 8, 8);
+    return (PyObject *)o;
+}
+
+PyObject *py_dict_new(void) {
+    maybe_collect();
+    uint32_t size = (uint32_t)sizeof(PyDict) +
+                    (uint32_t)PY_DICT_INIT_CAP * 2 * 8;
+    PyDict *o = (PyDict *)py_arena_alloc(size, 8);
+    o->ob.kind   = PY_DICT;
+    o->ob.refcnt = 1;
+    o->len       = 0;
+    o->cap       = PY_DICT_INIT_CAP;
+    return (PyObject *)o;
+}
+
+PyObject *py_tuple_new(PyObject **items, uint16_t len) {
+    maybe_collect();
+    PyTuple *o = (PyTuple *)py_arena_alloc(sizeof(PyTuple), 8);
+    o->ob.kind   = PY_TUPLE;
+    o->ob.refcnt = 1;
+    o->len       = len;
+    if (len && items) {
+        o->items = (PyObject **)py_arena_alloc((uint32_t)len * 8, 8);
+        memcpy(o->items, items, (uint64_t)len * 8);
+    } else {
+        o->items = 0;
+    }
+    return (PyObject *)o;
+}
+
+PyObject *py_set_new(void) {
+    maybe_collect();
+    uint32_t size = (uint32_t)sizeof(PyDict) +
+                    (uint32_t)PY_DICT_INIT_CAP * 2 * 8;
+    PyDict *o = (PyDict *)py_arena_alloc(size, 8);
+    o->ob.kind   = PY_SET;
+    o->ob.refcnt = 1;
+    o->len       = 0;
+    o->cap       = PY_DICT_INIT_CAP;
+    return (PyObject *)o;
+}
+
+PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
+                      PyObject **consts, uint16_t nconsts,
+                      PyObject **names, uint16_t nnames,
+                      PyObject **varnames, uint16_t nvarnames) {
+    maybe_collect();
+    uint32_t ptr_arrays_size = ((uint32_t)nconsts +
+                                (uint32_t)nnames +
+                                (uint32_t)nvarnames) * 8;
+    uint32_t size = (uint32_t)sizeof(PyCode) + bc_len + ptr_arrays_size;
+    PyCode *o = (PyCode *)py_arena_alloc(size, 8);
+    o->ob.kind     = PY_CODE;
+    o->ob.refcnt   = 1;
+    o->bc_len      = bc_len;
+    o->nconsts     = nconsts;
+    o->nnames      = nnames;
+    o->nvarnames   = nvarnames;
+    o->ncellvars   = 0;
+
+    uint8_t *p = (uint8_t *)(o + 1);
+    if (bc_len && bc) {
+        memcpy(p, bc, bc_len);
+    }
+    p += bc_len;
+    if (nconsts && consts) memcpy(p, consts, (uint64_t)nconsts * 8);
+    p += (uint32_t)nconsts * 8;
+    if (nnames && names) memcpy(p, names, (uint64_t)nnames * 8);
+    p += (uint32_t)nnames * 8;
+    if (nvarnames && varnames) memcpy(p, varnames, (uint64_t)nvarnames * 8);
+
+    return (PyObject *)o;
+}
+
+PyObject *py_function_new(PyCode *code, PyObject *globals) {
+    maybe_collect();
+    PyFunction *o = (PyFunction *)py_arena_alloc(sizeof(PyFunction), 8);
+    o->ob.kind   = PY_FUNCTION;
+    o->ob.refcnt = 1;
+    o->code      = (PyObject *)code;
+    o->globals   = globals;
+    o->closure   = 0;
+    o->module    = 0;
+    o->flags     = 0;
+    return (PyObject *)o;
+}
+
+PyObject *py_class_new(PyStr *name, PyObject *base) {
+    maybe_collect();
+    PyClass *o = (PyClass *)py_arena_alloc(sizeof(PyClass), 8);
+    o->ob.kind   = PY_CLASS;
+    o->ob.refcnt = 1;
+    o->name      = name;
+    o->attrs     = (PyDict *)py_dict_new();
+    o->base      = base;
+    return (PyObject *)o;
+}
+
+PyObject *py_instance_new(PyClass *cls) {
+    maybe_collect();
+    PyInstance *o = (PyInstance *)py_arena_alloc(sizeof(PyInstance), 8);
+    o->ob.kind   = PY_INSTANCE;
+    o->ob.refcnt = 1;
+    o->cls       = cls;
+    o->attrs     = (PyDict *)py_dict_new();
+    return (PyObject *)o;
+}
+
+PyObject *py_module_new(PyStr *name) {
+    maybe_collect();
+    PyModule *o = (PyModule *)py_arena_alloc(sizeof(PyModule), 8);
+    o->ob.kind   = PY_MODULE;
+    o->ob.refcnt = 1;
+    o->name      = name;
+    o->globals   = (PyDict *)py_dict_new();
+    return (PyObject *)o;
+}
+
+PyObject *py_exception_new(PyClass *cls, PyObject *args) {
+    maybe_collect();
+    PyException *o = (PyException *)py_arena_alloc(sizeof(PyException), 8);
+    o->ob.kind   = PY_EXCEPTION;
+    o->ob.refcnt = 1;
+    o->cls       = cls;
+    o->args      = args;
+    return (PyObject *)o;
+}
+
+PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
+    maybe_collect();
+    PyBuiltin *o = (PyBuiltin *)py_arena_alloc(sizeof(PyBuiltin), 8);
+    o->ob.kind   = PY_BUILTIN_FN;
+    o->ob.refcnt = 1;
+    o->name      = name;
+    o->fn        = fn;
+    o->flags     = 0;
+    return (PyObject *)o;
+}
+
+/* -------------------------------------------------------------------------
+ * Identity & truthiness
+ * ------------------------------------------------------------------------- */
+
+uint8_t py_kind(PyObject *o) {
+    return o ? o->kind : PY_NONE;
+}
+
+int py_is_truthy(PyObject *o) {
+    if (!o) return 0;
+    switch (o->kind) {
+    case PY_NONE:       return 0;
+    case PY_BOOL:       return o == PY_TRUE_OBJ;
+    case PY_INT:        return ((PyInt *)o)->value != 0;
+    case PY_FLOAT:      return ((PyFloat *)o)->value != 0.0;
+    case PY_STR:        return ((PyStr *)o)->len > 0;
+    case PY_LIST:       return ((PyList *)o)->len > 0;
+    case PY_TUPLE:      return ((PyTuple *)o)->len > 0;
+    case PY_DICT:
+    case PY_SET:        return ((PyDict *)o)->len > 0;
+    default:            return 1;
+    }
+}
+
+static int str_eq(PyStr *a, PyStr *b) {
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    return memcmp(a->data, b->data, a->len) == 0;
+}
+
+int py_eq(PyObject *a, PyObject *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+
+    uint8_t ka = a->kind;
+    uint8_t kb = b->kind;
+
+    /* Numeric cross-compat: int can compare with float */
+    if (ka == PY_INT && kb == PY_INT) {
+        return ((PyInt *)a)->value == ((PyInt *)b)->value;
+    }
+    if ((ka == PY_INT && kb == PY_FLOAT) || (ka == PY_FLOAT && kb == PY_INT)) {
+        double da = (ka == PY_INT) ? (double)((PyInt *)a)->value
+                                   : ((PyFloat *)a)->value;
+        double db = (kb == PY_INT) ? (double)((PyInt *)b)->value
+                                   : ((PyFloat *)b)->value;
+        return da == db;
+    }
+    if (ka == PY_FLOAT && kb == PY_FLOAT) {
+        return ((PyFloat *)a)->value == ((PyFloat *)b)->value;
+    }
+
+    if (ka == PY_STR && kb == PY_STR) {
+        return str_eq((PyStr *)a, (PyStr *)b);
+    }
+
+    if (ka == PY_LIST && kb == PY_LIST) {
+        PyList *la = (PyList *)a, *lb = (PyList *)b;
+        if (la->len != lb->len) return 0;
+        for (uint16_t i = 0; i < la->len; i++) {
+            if (!py_eq(la->items[i], lb->items[i])) return 0;
+        }
+        return 1;
+    }
+
+    if (ka == PY_TUPLE && kb == PY_TUPLE) {
+        PyTuple *ta = (PyTuple *)a, *tb = (PyTuple *)b;
+        if (ta->len != tb->len) return 0;
+        for (uint16_t i = 0; i < ta->len; i++) {
+            if (!py_eq(ta->items[i], tb->items[i])) return 0;
+        }
+        return 1;
+    }
+
+    if ((ka == PY_DICT || ka == PY_SET) && (kb == PY_DICT || kb == PY_SET)) {
+        if (ka != kb) return 0; /* set != dict always */
+        PyDict *da = (PyDict *)a, *db = (PyDict *)b;
+        if (da->len != db->len) return 0;
+        if (ka == PY_SET) {
+            PyObject **slots = PY_DICT_SLOTS(da);
+            for (uint32_t i = 0; i < (uint32_t)da->cap * 2; i += 2) {
+                if (slots[i] && !py_dict_has(db, slots[i])) return 0;
+            }
+        } else {
+            PyObject **slots = PY_DICT_SLOTS(da);
+            for (uint32_t i = 0; i < (uint32_t)da->cap * 2; i += 2) {
+                PyObject *k = slots[i], *v = slots[i + 1];
+                if (k == 0) continue;
+                if (!py_eq(v, py_dict_get(db, k))) return 0;
+            }
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
+int py_ne(PyObject *a, PyObject *b) { return !py_eq(a, b); }
+
+int py_cmp(PyObject *a, PyObject *b) {
+    if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
+    if (a == b) return 0;
+
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        int64_t va = ((PyInt *)a)->value;
+        int64_t vb = ((PyInt *)b)->value;
+        return (va < vb) ? -1 : (va > vb ? 1 : 0);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        return (da < db) ? -1 : (da > db ? 1 : 0);
+    }
+    if (a->kind == PY_STR && b->kind == PY_STR) {
+        PyStr *sa = (PyStr *)a, *sb = (PyStr *)b;
+        uint16_t m = sa->len < sb->len ? sa->len : sb->len;
+        int r = memcmp(sa->data, sb->data, m);
+        if (r) return (r < 0) ? -1 : 1;
+        return (sa->len < sb->len) ? -1 : (sa->len > sb->len ? 1 : 0);
+    }
+    if (a->kind == PY_LIST && b->kind == PY_LIST) {
+        PyList *la = (PyList *)a, *lb = (PyList *)b;
+        uint16_t m = la->len < lb->len ? la->len : lb->len;
+        for (uint16_t i = 0; i < m; i++) {
+            int r = py_cmp(la->items[i], lb->items[i]);
+            if (r) return r;
+        }
+        return (la->len < lb->len) ? -1 : (la->len > lb->len ? 1 : 0);
+    }
+    return -1;
+}
+
+int py_is_instance(PyObject *obj, PyObject *cls) {
+    if (!obj || !cls) return 0;
+    if (cls->kind == PY_CLASS && obj->kind == PY_INSTANCE) {
+        PyInstance *inst = (PyInstance *)obj;
+        PyClass *cur = inst->cls;
+        PyClass *c = (PyClass *)cls;
+        while (cur) {
+            if (cur == c) return 1;
+            if (cur->base && cur->base->kind == PY_CLASS) {
+                cur = (PyClass *)cur->base;
+            } else break;
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Reference counting
+ * ------------------------------------------------------------------------- */
+
+void py_inc_ref(PyObject *o) {
+    if (o && o->refcnt < 0xFFFF) o->refcnt++;
+}
+
+void py_dec_ref(PyObject *o) {
+    if (o && o->refcnt > 0) o->refcnt--;
+}
+
+/* -------------------------------------------------------------------------
+ * String hashing — FNV-1a
+ * ------------------------------------------------------------------------- */
+
+uint16_t py_str_hash(const uint8_t *buf, uint16_t len) {
+    uint32_t h = 2166136261u;
+    const uint8_t *p = buf;
+    for (uint16_t i = 0; i < len; i++) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    return (uint16_t)((h & 0xFFFF) ^ (h >> 16));
+}
+
+/* -------------------------------------------------------------------------
+ * List ops
+ * ------------------------------------------------------------------------- */
+
+int py_list_append(PyList *list, PyObject *item) {
+    if (!list) return -1;
+    if (list->len < list->cap) {
+        list->items[list->len++] = item;
+        return 0;
+    }
+    /* Grow */
+    maybe_collect();
+    uint16_t new_cap = list->cap * 2;
+    PyObject **new_items = (PyObject **)py_arena_alloc(
+                               (uint32_t)new_cap * 8, 8);
+    if (!new_items) return -1;
+    memcpy(new_items, list->items, (uint64_t)list->len * 8);
+    list->items = new_items;
+    list->cap   = new_cap;
+    list->items[list->len++] = item;
+    return 0;
+}
+
+PyObject *py_list_get(PyList *list, int64_t idx) {
+    if (!list) return 0;
+    int64_t n = (int64_t)list->len;
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) return 0;
+    return list->items[idx];
+}
+
+int py_list_set(PyList *list, int64_t idx, PyObject *item) {
+    if (!list) return -1;
+    int64_t n = (int64_t)list->len;
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) return -1;
+    list->items[idx] = item;
+    return 0;
+}
+
+PyObject *py_list_pop(PyList *list) {
+    if (!list || list->len == 0) return 0;
+    return list->items[--list->len];
+}
+
+PyObject *py_list_len(PyList *list) {
+    if (!list) return py_int_new(0);
+    return py_int_new((int64_t)list->len);
+}
+
+/* -------------------------------------------------------------------------
+ * Dict ops (open-addressing, linear probing)
+ * ------------------------------------------------------------------------- */
+
+static int32_t dict_find(PyDict *d, PyObject *key) {
+    PyObject **slots = PY_DICT_SLOTS(d);
+    uint32_t cap = d->cap;
+    uint32_t i;
+
+    if (key && key->kind == PY_STR) {
+        i = ((PyStr *)key)->hash % cap;
+    } else {
+        uintptr_t h = (uintptr_t)key;
+        i = (uint32_t)(h & (cap - 1));
+    }
+
+    for (uint32_t probe = 0; probe < cap; probe++) {
+        uint32_t idx = (i + probe) % cap;
+        PyObject *k = slots[idx * 2];
+        if (!k) return -1;
+        if (py_eq(k, key)) return (int32_t)idx;
+    }
+    return -1;
+}
+
+static void dict_rehash(PyDict *d) {
+    uint16_t old_cap = d->cap;
+    PyObject **old_slots = PY_DICT_SLOTS(d);
+    uint16_t old_kind = d->ob.kind;
+
+    maybe_collect();
+    uint16_t new_cap = old_cap * 2;
+    uint32_t new_size = (uint32_t)sizeof(PyDict) +
+                        (uint32_t)new_cap * 2 * 8;
+    PyDict *new_d = (PyDict *)py_arena_alloc(new_size, 8);
+    new_d->ob.kind = old_kind;
+    new_d->ob.refcnt = 1;
+    new_d->len = 0;
+    new_d->cap = new_cap;
+
+    for (uint32_t i = 0; i < (uint32_t)old_cap; i++) {
+        PyObject *k = old_slots[i * 2];
+        PyObject *v = old_slots[i * 2 + 1];
+        if (k) py_dict_set(new_d, k, v);
+    }
+
+    memcpy(d, new_d, (uint64_t)sizeof(PyDict));
+    PyObject **src_slots = PY_DICT_SLOTS(new_d);
+    PyObject **dst_slots = PY_DICT_SLOTS(d);
+    memcpy(dst_slots, src_slots, (uint64_t)new_cap * 2 * 8);
+}
+
+PyObject *py_dict_get(PyDict *dict, PyObject *key) {
+    if (!dict) return 0;
+    int32_t idx = dict_find(dict, key);
+    if (idx < 0) return 0;
+    return PY_DICT_SLOTS(dict)[idx * 2 + 1];
+}
+
+int py_dict_set(PyDict *dict, PyObject *key, PyObject *val) {
+    if (!dict) return -1;
+
+    if ((uint32_t)dict->len * 4 > (uint32_t)dict->cap * 3) {
+        dict_rehash(dict);
+    }
+
+    PyObject **slots = PY_DICT_SLOTS(dict);
+    uint32_t cap = dict->cap;
+    uint32_t i;
+
+    if (key && key->kind == PY_STR) {
+        i = ((PyStr *)key)->hash % cap;
+    } else {
+        uintptr_t h = (uintptr_t)key;
+        i = (uint32_t)(h & (cap - 1));
+    }
+
+    for (uint32_t probe = 0; probe < cap; probe++) {
+        uint32_t idx = (i + probe) % cap;
+        if (slots[idx * 2] == 0) {
+            slots[idx * 2]     = key;
+            slots[idx * 2 + 1] = val;
+            dict->len++;
+            return 0;
+        }
+        if (py_eq(slots[idx * 2], key)) {
+            slots[idx * 2 + 1] = val;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int py_dict_has(PyDict *dict, PyObject *key) {
+    if (!dict) return 0;
+    return dict_find(dict, key) >= 0;
+}
+
+int py_dict_del(PyDict *dict, PyObject *key) {
+    if (!dict) return -1;
+    int32_t idx = dict_find(dict, key);
+    if (idx < 0) return -1;
+    PyObject **slots = PY_DICT_SLOTS(dict);
+    slots[idx * 2]     = 0;
+    slots[idx * 2 + 1] = 0;
+    dict->len--;
+    return 0;
+}
+
+uint16_t py_dict_len(PyDict *dict) {
+    return dict ? dict->len : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Attribute access
+ * ------------------------------------------------------------------------- */
+
+PyObject *py_get_attr(PyObject *obj, PyStr *name) {
+    if (!obj || !name) return 0;
+
+    if (obj->kind == PY_INSTANCE) {
+        PyInstance *inst = (PyInstance *)obj;
+        PyObject *v = py_dict_get(inst->attrs, (PyObject *)name);
+        if (v) return v;
+        if (inst->cls) {
+            v = py_dict_get(inst->cls->attrs, (PyObject *)name);
+            if (v) return v;
+            PyObject *base = inst->cls->base;
+            while (base && base->kind == PY_CLASS) {
+                PyClass *bc = (PyClass *)base;
+                v = py_dict_get(bc->attrs, (PyObject *)name);
+                if (v) return v;
+                base = bc->base;
+            }
+        }
+        return 0;
+    }
+
+    if (obj->kind == PY_CLASS) {
+        PyClass *c = (PyClass *)obj;
+        PyObject *v = py_dict_get(c->attrs, (PyObject *)name);
+        if (v) return v;
+        PyObject *base = c->base;
+        while (base && base->kind == PY_CLASS) {
+            PyClass *bc = (PyClass *)base;
+            v = py_dict_get(bc->attrs, (PyObject *)name);
+            if (v) return v;
+            base = bc->base;
+        }
+        return 0;
+    }
+
+    if (obj->kind == PY_MODULE) {
+        return py_dict_get(((PyModule *)obj)->globals, (PyObject *)name);
+    }
+
+    if (obj->kind == PY_FUNCTION) {
+        PyFunction *f = (PyFunction *)obj;
+        if (name->len == 6 && memcmp(name->data, "__code", 6) == 0) {
+            return f->code;
+        }
+        if (name->len == 9 && memcmp(name->data, "__globals", 9) == 0) {
+            return f->globals;
+        }
+        if (name->len == 9 && memcmp(name->data, "__closure", 9) == 0) {
+            return f->closure;
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+int py_set_attr(PyObject *obj, PyStr *name, PyObject *val) {
+    if (!obj || !name) return -1;
+    if (obj->kind == PY_INSTANCE) {
+        return py_dict_set(((PyInstance *)obj)->attrs, (PyObject *)name, val);
+    }
+    if (obj->kind == PY_CLASS) {
+        return py_dict_set(((PyClass *)obj)->attrs, (PyObject *)name, val);
+    }
+    if (obj->kind == PY_MODULE) {
+        return py_dict_set(((PyModule *)obj)->globals, (PyObject *)name, val);
+    }
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Subscript
+ * ------------------------------------------------------------------------- */
+
+PyObject *py_get_subscr(PyObject *obj, PyObject *key) {
+    if (!obj || !key) return 0;
+
+    if (obj->kind == PY_LIST || obj->kind == PY_TUPLE) {
+        if (key->kind != PY_INT) return 0;
+        int64_t idx = ((PyInt *)key)->value;
+        if (obj->kind == PY_LIST) {
+            return py_list_get((PyList *)obj, idx);
+        }
+        PyTuple *t = (PyTuple *)obj;
+        int64_t n = (int64_t)t->len;
+        if (idx < 0) idx += n;
+        if (idx < 0 || idx >= n) return 0;
+        return t->items[idx];
+    }
+
+    if (obj->kind == PY_DICT) {
+        return py_dict_get((PyDict *)obj, key);
+    }
+
+    if (obj->kind == PY_STR) {
+        if (key->kind != PY_INT) return 0;
+        int64_t idx = ((PyInt *)key)->value;
+        PyStr *s = (PyStr *)obj;
+        int64_t n = s->len;
+        if (idx < 0) idx += n;
+        if (idx < 0 || idx >= n) return 0;
+        return py_str_new(&s->data[idx], 1);
+    }
+
+    return 0;
+}
+
+int py_set_subscr(PyObject *obj, PyObject *key, PyObject *val) {
+    if (!obj || !key) return -1;
+    if (obj->kind == PY_LIST) {
+        if (key->kind != PY_INT) return -1;
+        return py_list_set((PyList *)obj, ((PyInt *)key)->value, val);
+    }
+    if (obj->kind == PY_DICT) {
+        return py_dict_set((PyDict *)obj, key, val);
+    }
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Number ops
+ * ------------------------------------------------------------------------- */
+
+static inline PyObject *num_add(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        return py_int_new(((PyInt *)a)->value + ((PyInt *)b)->value);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        return py_float_new(da + db);
+    }
+    return 0;
+}
+
+static inline PyObject *num_sub(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        return py_int_new(((PyInt *)a)->value - ((PyInt *)b)->value);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        return py_float_new(da - db);
+    }
+    return 0;
+}
+
+static inline PyObject *num_mul(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        return py_int_new(((PyInt *)a)->value * ((PyInt *)b)->value);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        return py_float_new(da * db);
+    }
+    return 0;
+}
+
+static inline PyObject *num_div(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        if (((PyInt *)b)->value == 0) return 0;
+        return py_float_new((double)((PyInt *)a)->value /
+                            (double)((PyInt *)b)->value);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        if (db == 0.0) return 0;
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        return py_float_new(da / db);
+    }
+    return 0;
+}
+
+static inline PyObject *num_mod(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        int64_t vb = ((PyInt *)b)->value;
+        if (vb == 0) return 0;
+        int64_t r = ((PyInt *)a)->value % vb;
+        if (r && ((r < 0) != (vb < 0))) r += vb;
+        return py_int_new(r);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        if (db == 0.0) return 0;
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        return py_float_new(py_fmod(da, db));
+    }
+    return 0;
+}
+
+static inline PyObject *num_floordiv(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        int64_t vb = ((PyInt *)b)->value;
+        if (vb == 0) return 0;
+        int64_t r = ((PyInt *)a)->value / vb;
+        if ((((PyInt *)a)->value % vb) &&
+            ((((PyInt *)a)->value < 0) != (vb < 0))) {
+            r--;
+        }
+        return py_int_new(r);
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        if (db == 0.0) return 0;
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        return py_float_new(py_floor(da / db));
+    }
+    return 0;
+}
+
+static inline PyObject *num_pow(PyObject *a, PyObject *b) {
+    if (a->kind == PY_INT && b->kind == PY_INT) {
+        return py_int_new((int64_t)ipow_impl((double)((PyInt *)a)->value,
+                                              ((PyInt *)b)->value));
+    }
+    if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
+        (b->kind == PY_INT || b->kind == PY_FLOAT)) {
+        double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
+                                        : ((PyFloat *)a)->value;
+        double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
+                                        : ((PyFloat *)b)->value;
+        return py_float_new(ipow_impl(da, (int64_t)db));
+    }
+    return 0;
+}
+
+PyObject *py_add(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+
+    if (a->kind == PY_LIST && b->kind == PY_LIST) {
+        PyList *la = (PyList *)a, *lb = (PyList *)b;
+        PyObject *result = py_list_new();
+        PyList *out = (PyList *)result;
+        uint16_t total = la->len + lb->len;
+        if (total > out->cap) {
+            out->cap = total;
+            out->items = (PyObject **)py_arena_alloc(
+                (uint32_t)total * 8, 8);
+        }
+        for (uint16_t i = 0; i < la->len; i++)
+            out->items[out->len++] = la->items[i];
+        for (uint16_t i = 0; i < lb->len; i++)
+            out->items[out->len++] = lb->items[i];
+        return result;
+    }
+
+    if (a->kind == PY_STR && b->kind == PY_STR) {
+        PyStr *sa = (PyStr *)a, *sb = (PyStr *)b;
+        uint16_t total = sa->len + sb->len;
+        uint8_t *buf = (uint8_t *)py_arena_alloc(total, 1);
+        memcpy(buf, sa->data, sa->len);
+        memcpy(buf + sa->len, sb->data, sb->len);
+        return py_str_new(buf, total);
+    }
+
+    return num_add(a, b);
+}
+
+PyObject *py_sub(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+    return num_sub(a, b);
+}
+
+PyObject *py_mul(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+
+    /* List * int or int * list */
+    if ((a->kind == PY_LIST && b->kind == PY_INT) ||
+        (a->kind == PY_INT && b->kind == PY_LIST)) {
+        PyList *src = (a->kind == PY_LIST) ? (PyList *)a : (PyList *)b;
+        int64_t n = (a->kind == PY_LIST) ? ((PyInt *)b)->value
+                                        : ((PyInt *)a)->value;
+        PyObject *result = py_list_new();
+        PyList *out = (PyList *)result;
+        int64_t total_len = (int64_t)src->len * n;
+        if (total_len < 0) total_len = 0;
+        if ((uint32_t)total_len > out->cap) {
+            out->cap = (uint16_t)total_len;
+            out->items = (PyObject **)py_arena_alloc(
+                (uint32_t)out->cap * 8, 8);
+        }
+        for (int64_t i = 0; i < n; i++)
+            for (uint16_t j = 0; j < src->len; j++)
+                out->items[out->len++] = src->items[j];
+        return result;
+    }
+
+    /* Str * int */
+    if ((a->kind == PY_STR && b->kind == PY_INT) ||
+        (a->kind == PY_INT && b->kind == PY_STR)) {
+        PyStr *src = (a->kind == PY_STR) ? (PyStr *)a : (PyStr *)b;
+        int64_t n = (a->kind == PY_STR) ? ((PyInt *)b)->value
+                                        : ((PyInt *)a)->value;
+        if (n <= 0) return py_str_new(0, 0);
+        uint32_t total = (uint32_t)src->len * (uint32_t)n;
+        uint8_t *buf = (uint8_t *)py_arena_alloc(total, 1);
+        for (int64_t i = 0; i < n; i++) {
+            memcpy(buf + (uint32_t)i * src->len, src->data, src->len);
+        }
+        return py_str_new(buf, (uint16_t)total);
+    }
+
+    return num_mul(a, b);
+}
+
+PyObject *py_div(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+    return num_div(a, b);
+}
+
+PyObject *py_mod(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+    return num_mod(a, b);
+}
+
+PyObject *py_floordiv(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+    return num_floordiv(a, b);
+}
+
+PyObject *py_pow(PyObject *a, PyObject *b) {
+    if (!a || !b) return 0;
+    return num_pow(a, b);
+}
+
+PyObject *py_neg(PyObject *a) {
+    if (!a) return 0;
+    if (a->kind == PY_INT)  return py_int_new(-((PyInt *)a)->value);
+    if (a->kind == PY_FLOAT) return py_float_new(-((PyFloat *)a)->value);
+    return 0;
+}
+
+PyObject *py_pos(PyObject *a) {
+    if (!a) return 0;
+    if (a->kind == PY_INT)  return py_int_new(((PyInt *)a)->value);
+    if (a->kind == PY_FLOAT) return py_float_new(((PyFloat *)a)->value);
+    return 0;
+}
+
+PyObject *py_invert(PyObject *a) {
+    if (!a) return 0;
+    if (a->kind == PY_INT)  return py_int_new(~((PyInt *)a)->value);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Iteration helpers
+ * ------------------------------------------------------------------------- */
+
+int py_len(PyObject *o, int64_t *out) {
+    if (!o || !out) return -1;
+    switch (o->kind) {
+    case PY_STR:    *out = ((PyStr *)o)->len;         return 0;
+    case PY_LIST:   *out = ((PyList *)o)->len;        return 0;
+    case PY_TUPLE:  *out = ((PyTuple *)o)->len;       return 0;
+    case PY_DICT:
+    case PY_SET:    *out = ((PyDict *)o)->len;        return 0;
+    default:        return -1;
+    }
+}
+
+int py_contains(PyObject *container, PyObject *item) {
+    if (!container) return 0;
+
+    if (container->kind == PY_LIST) {
+        PyList *l = (PyList *)container;
+        for (uint16_t i = 0; i < l->len; i++)
+            if (py_eq(l->items[i], item)) return 1;
+        return 0;
+    }
+
+    if (container->kind == PY_TUPLE) {
+        PyTuple *t = (PyTuple *)container;
+        for (uint16_t i = 0; i < t->len; i++)
+            if (py_eq(t->items[i], item)) return 1;
+        return 0;
+    }
+
+    if (container->kind == PY_DICT || container->kind == PY_SET) {
+        return py_dict_has((PyDict *)container, item);
+    }
+
+    if (container->kind == PY_STR && item->kind == PY_STR) {
+        PyStr *hay = (PyStr *)container;
+        PyStr *needle = (PyStr *)item;
+        if (needle->len == 0) return 1;
+        if (needle->len > hay->len) return 0;
+        for (uint16_t i = 0; i + needle->len <= hay->len; i++) {
+            if (memcmp(hay->data + i, needle->data, needle->len) == 0)
+                return 1;
+        }
+        return 0;
+    }
+
+    return 0;
+}

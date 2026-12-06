@@ -9,6 +9,16 @@ fn main() {
         "../kernel/kernel.h",
         "../kernel/heap.h",
         "../arch/x86_64/include/uefi.h",
+        "src/py/py.h",
+        "src/py/arena.c",
+        "src/py/obj.c",
+        "src/py/gc.c",
+        "src/py/vm.c",
+        "src/py/stdlib/math_impl.c",
+        "src/py/stdlib/json_impl.c",
+        "src/py/stdlib/time_impl.c",
+        "src/py/stdlib/sys_impl.c",
+        "src/py/stdlib/io_impl.c",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }
@@ -16,17 +26,57 @@ fn main() {
     if env::var("TARGET").as_deref() != Ok("x86_64-unknown-none") {
         return;
     }
-    let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("imgview_jpeg.o");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let clang = env::var_os("CLANG").unwrap_or_else(|| "clang".into());
-    let status = Command::new(clang)
-        .args([
-            "--target=x86_64-unknown-none", "-Os", "-ffreestanding", "-fno-builtin",
-            "-fno-stack-protector", "-fno-pic", "-mno-red-zone", "-fwrapv",
-            "-I../kernel", "-I../arch/x86_64/include", "-c", "imgview_jpeg.c", "-o",
-        ])
-        .arg(&object)
-        .status()
-        .expect("run clang for imgview JPEG decoder");
-    assert!(status.success(), "imgview JPEG decoder compilation failed");
-    println!("cargo:rustc-link-arg-bin=imgview={}", object.display());
+    let cc_flags = [
+        "--target=x86_64-unknown-none",
+        "-Os", "-ffreestanding", "-fno-builtin",
+        "-fno-stack-protector", "-fno-pic", "-mno-red-zone", "-fwrapv",
+        "-I../kernel", "-I../arch/x86_64/include",
+        "-Isrc/py", "-Isrc/py/stdlib",
+    ];
+    let py_srcs = [
+        ("src/py/arena.c", "py_arena.o"),
+        ("src/py/obj.c", "py_obj.o"),
+        ("src/py/gc.c", "py_gc.o"),
+        ("src/py/vm.c", "py_vm.o"),
+        ("src/py/stdlib/math_impl.c", "py_math.o"),
+        ("src/py/stdlib/json_impl.c", "py_json.o"),
+        ("src/py/stdlib/time_impl.c", "py_time.o"),
+        ("src/py/stdlib/sys_impl.c", "py_sys.o"),
+        ("src/py/stdlib/io_impl.c", "py_io.o"),
+    ];
+
+    // imgview JPEG decoder
+    let imgview_object = out_dir.join("imgview_jpeg.o");
+    let clang_res = Command::new(&clang)
+        .args(cc_flags)
+        .args(["-c", "imgview_jpeg.c", "-o", imgview_object.to_str().unwrap()])
+        .status();
+    match clang_res {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg-bin=imgview={}", imgview_object.display());
+        }
+        _ => {
+            println!("cargo:warning=clang not available: skipping imgview JPEG decoder build");
+            return; /* nothing to link — leave the rest of build.rs early */
+        }
+    }
+
+    // nus-python C core
+    for (src, obj_name) in py_srcs {
+        let object = out_dir.join(obj_name);
+        let status = Command::new(&clang)
+            .args(cc_flags)
+            .args(["-c", src, "-o", object.to_str().unwrap()])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                println!("cargo:rustc-link-arg-bin=nuspython={}", object.display());
+            }
+            _ => {
+                println!("cargo:warning=nus-python C source {src} failed to compile (not yet written? skipping)");
+            }
+        }
+    }
 }

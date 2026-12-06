@@ -1,0 +1,560 @@
+//! nus-python - AST node definitions.
+//!
+//! All nodes live in the bump arena (`arena.rs`) so we store raw pointers
+//! instead of `Box`. A node is identified by its `kind` byte at offset 0;
+//! compiler/parser convert the common `*mut Node` to a typed pointer via
+//! `node::<T>(p)` based on `kind`.
+
+#![allow(dead_code)]
+
+use crate::py::arena::Arena;
+
+/// Maximum nested depth the compiler walks before giving up. Matches the C VM
+/// frame depth so a deep function definition can't blow the call stack.
+pub const MAX_DEPTH: u16 = 32;
+
+/// Union of AST node kinds. Order is insignificant — compiler only cares
+/// about the discriminant.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AstKind {
+    /* Literals */
+    Int = 0,
+    Float,
+    Str,
+    Bool,
+    NoneVal,
+
+    /* Names */
+    Identifier,
+
+    /* Expressions */
+    BinOp,
+    UnaryOp,
+    Compare,
+    BoolOp,
+    Call,
+    Attribute,
+    Subscript,
+
+    /* Collections */
+    TupleNode,
+    ListNode,
+    DictNode,
+    SetNode,
+
+    /* Simple statements */
+    Assign,
+    AugAssign,
+    Return,
+    Yield,
+    Raise,
+    ExprStmt,  /* bare expression as a statement */
+    Delete,
+    Pass,
+    Break,
+    Continue,
+    Global,
+    Nonlocal,
+
+    /* Compound statements */
+    FunctionDef,
+    ClassDef,
+    Import,
+    ImportFrom,
+    For,
+    While,
+    If,
+    Try,
+    With,
+}
+
+/* -------------------------------------------------------------------------
+ * Common head — every node begins with this so we can peek `kind` from a
+ * raw `*mut u8` before knowing the struct layout.
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct NodeHead {
+    pub kind: AstKind,
+    pub lineno: u16,
+    pub _pad: u16,
+}
+
+#[inline]
+pub unsafe fn kind_of(p: *const u8) -> AstKind {
+    (*(p as *const NodeHead)).kind
+}
+
+/// Cast a generic `*mut u8` (arena ptr) to a typed node pointer.
+/// Caller must guarantee `kind_of(p) == <T as Node>::KIND`.
+#[inline]
+pub unsafe fn node<T: Node>(p: *mut u8) -> *mut T {
+    p as *mut T
+}
+
+pub trait Node {
+    const KIND: AstKind;
+}
+
+/* -------------------------------------------------------------------------
+ * Literals
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct IntNode {
+    pub head: NodeHead,
+    pub value: i64,
+}
+
+#[repr(C)]
+pub struct FloatNode {
+    pub head: NodeHead,
+    pub value: f64,
+}
+
+#[repr(C)]
+pub struct StrNode {
+    pub head: NodeHead,
+    pub data: *const u8,  /* arena-allocated UTF-8 bytes */
+    pub len: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct BoolNode {
+    pub head: NodeHead,
+    pub value: u8,
+    pub _pad: [u8; 7],
+}
+
+/* -------------------------------------------------------------------------
+ * Names
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct IdentifierNode {
+    pub head: NodeHead,
+    pub name: *const u8,  /* arena bytes */
+    pub len: u16,
+    pub _pad: u16,
+}
+
+/* -------------------------------------------------------------------------
+ * Binary/unary/boolean/compare ops
+ * ------------------------------------------------------------------------- */
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum BinOpKind {
+    Add, Sub, Mul, Div, Mod, FloorDiv, Pow,
+    And, Or, Xor, LShift, RShift,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum UnaryOpKind {
+    Neg, Pos, Invert, Not,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum CmpOpKind {
+    Eq, Ne, Lt, Le, Gt, Ge, Is, IsNot, In, NotIn,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BoolOpKind {
+    And, Or,
+}
+
+#[repr(C)]
+pub struct BinOpNode {
+    pub head: NodeHead,
+    pub op: BinOpKind,
+    pub _pad: u16,
+    pub left: *mut u8,
+    pub right: *mut u8,
+}
+
+#[repr(C)]
+pub struct UnaryOpNode {
+    pub head: NodeHead,
+    pub op: UnaryOpKind,
+    pub _pad: u16,
+    pub operand: *mut u8,
+}
+
+#[repr(C)]
+pub struct CompareNode {
+    pub head: NodeHead,
+    pub op: CmpOpKind,
+    pub _pad: u16,
+    pub left: *mut u8,
+    pub right: *mut u8,
+}
+
+#[repr(C)]
+pub struct BoolOpNode {
+    pub head: NodeHead,
+    pub op: BoolOpKind,
+    pub _pad: u16,
+    pub values: *mut *mut u8,  /* arena ptr array (left-assoc chain) */
+    pub n: u16,
+    pub _pad2: u16,
+}
+
+/* -------------------------------------------------------------------------
+ * Call / Attribute / Subscript
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct CallNode {
+    pub head: NodeHead,
+    pub func: *mut u8,
+    pub args: *mut *mut u8,
+    pub nargs: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct AttributeNode {
+    pub head: NodeHead,
+    pub value: *mut u8,
+    pub attr: *const u8,
+    pub attr_len: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct SubscriptNode {
+    pub head: NodeHead,
+    pub value: *mut u8,
+    pub slice: *mut u8,
+}
+
+/* -------------------------------------------------------------------------
+ * Collections — all children stored in an arena-owned pointer array
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct TupleNode {
+    pub head: NodeHead,
+    pub elts: *mut *mut u8,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct ListNode {
+    pub head: NodeHead,
+    pub elts: *mut *mut u8,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct DictNode {
+    pub head: NodeHead,
+    pub keys: *mut *mut u8,
+    pub values: *mut *mut u8,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct SetNode {
+    pub head: NodeHead,
+    pub elts: *mut *mut u8,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+/* -------------------------------------------------------------------------
+ * Statements
+ * ------------------------------------------------------------------------- */
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum AugOpKind {
+    Add, Sub, Mul, Div, Mod, FloorDiv, Pow,
+    And, Or, Xor, LShift, RShift,
+}
+
+#[repr(C)]
+pub struct AssignNode {
+    pub head: NodeHead,
+    pub targets: *mut *mut u8,  /* multiple targets for a, b = ... */
+    pub ntargets: u16,
+    pub _pad: u16,
+    pub value: *mut u8,
+}
+
+#[repr(C)]
+pub struct AugAssignNode {
+    pub head: NodeHead,
+    pub op: AugOpKind,
+    pub _pad: u16,
+    pub target: *mut u8,
+    pub value: *mut u8,
+}
+
+#[repr(C)]
+pub struct ReturnNode {
+    pub head: NodeHead,
+    pub value: *mut u8,  /* null = bare return */
+}
+
+#[repr(C)]
+pub struct RaiseNode {
+    pub head: NodeHead,
+    pub exc: *mut u8,  /* null = bare raise */
+    pub cause: *mut u8, /* null when not "from E" */
+}
+
+#[repr(C)]
+pub struct ExprStmtNode {
+    pub head: NodeHead,
+    pub expr: *mut u8,
+}
+
+#[repr(C)]
+pub struct DeleteNode {
+    pub head: NodeHead,
+    pub targets: *mut *mut u8,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct GlobalNode {
+    pub head: NodeHead,
+    pub names: *const *const u8,  /* arena ptrs to IdentifierNode.name */
+    pub lens: *const u16,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct NonlocalNode {
+    pub head: NodeHead,
+    pub names: *const *const u8,
+    pub lens: *const u16,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+/* -------------------------------------------------------------------------
+ * Compound statements
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct FunctionDefNode {
+    pub head: NodeHead,
+    pub name: *const u8,
+    pub name_len: u16,
+    pub _pad: u16,
+    pub args_names: *const *const u8,  /* arena: each entry is a name ptr */
+    pub args_lens: *const u16,
+    pub nargs: u16,
+    pub _pad2: u16,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub is_async: u8,
+    pub _pad3: u8,
+}
+
+#[repr(C)]
+pub struct ClassDefNode {
+    pub head: NodeHead,
+    pub name: *const u8,
+    pub name_len: u16,
+    pub _pad: u16,
+    pub bases: *mut *mut u8,
+    pub nbases: u16,
+    pub _pad2: u16,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+}
+
+#[repr(C)]
+pub struct ImportNode {
+    pub head: NodeHead,
+    pub names: *const *const u8,    /* module name ptrs */
+    pub name_lens: *const u16,
+    pub as_names: *const *const u8, /* or null if no as */
+    pub as_lens: *const u16,
+    pub n: u16,
+    pub _pad: u16,
+}
+
+#[repr(C)]
+pub struct ImportFromNode {
+    pub head: NodeHead,
+    pub module: *const u8,
+    pub module_len: u16,
+    pub level: u8,       /* leading dots (relative import) */
+    pub _pad1: u8,
+    pub names: *const *const u8,
+    pub name_lens: *const u16,
+    pub n: u16,
+    pub _pad2: u16,
+}
+
+#[repr(C)]
+pub struct ForNode {
+    pub head: NodeHead,
+    pub target: *mut u8,
+    pub iter: *mut u8,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad: u16,
+    pub orelse: *mut *mut u8,
+    pub nor: u16,
+    pub _pad2: u16,
+}
+
+#[repr(C)]
+pub struct WhileNode {
+    pub head: NodeHead,
+    pub cond: *mut u8,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad: u16,
+    pub orelse: *mut *mut u8,
+    pub nor: u16,
+    pub _pad2: u16,
+}
+
+#[repr(C)]
+pub struct IfNode {
+    pub head: NodeHead,
+    pub cond: *mut u8,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad: u16,
+    pub orelse: *mut *mut u8,
+    pub nor: u16,
+    pub _pad2: u16,
+}
+
+/* one except clause */
+#[repr(C)]
+pub struct ExceptClause {
+    pub exc_type: *mut u8,
+    pub as_name: *const u8,  /* null if no "as" */
+    pub as_len: u16,
+    pub _pad: u16,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad2: u16,
+}
+
+#[repr(C)]
+pub struct TryNode {
+    pub head: NodeHead,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad: u16,
+    pub excepts: *mut ExceptClause,  /* arena array */
+    pub nexcepts: u16,
+    pub _pad2: u16,
+    pub orelse: *mut *mut u8,
+    pub nor: u16,
+    pub _pad3: u16,
+    pub finally: *mut *mut u8,
+    pub nfin: u16,
+    pub _pad4: u16,
+}
+
+#[repr(C)]
+pub struct WithItem {
+    pub expr: *mut u8,
+    pub var: *mut u8,  /* null if no "as" */
+}
+
+#[repr(C)]
+pub struct WithNode {
+    pub head: NodeHead,
+    pub items: *mut WithItem,
+    pub nitems: u16,
+    pub _pad: u16,
+    pub body: *mut *mut u8,
+    pub nbody: u16,
+    pub _pad2: u16,
+}
+
+/* -------------------------------------------------------------------------
+ * Yield / Pass / Break / Continue are leaf nodes with just a head.
+ * ------------------------------------------------------------------------- */
+
+#[repr(C)]
+pub struct YieldNode {
+    pub head: NodeHead,
+    pub value: *mut u8,  /* null = bare yield */
+}
+
+/* -------------------------------------------------------------------------
+ * Allocator helpers — call `arena.alloc_t::<T>()` to create a node with
+ * its `kind` byte already set from the const generic below.
+ * ------------------------------------------------------------------------- */
+
+macro_rules! impl_node_kind {
+    ($t:ty, $k:expr) => {
+        impl Node for $t {
+            const KIND: AstKind = $k;
+        }
+    };
+}
+
+impl_node_kind!(IntNode, AstKind::Int);
+impl_node_kind!(FloatNode, AstKind::Float);
+impl_node_kind!(StrNode, AstKind::Str);
+impl_node_kind!(BoolNode, AstKind::Bool);
+impl_node_kind!(IdentifierNode, AstKind::Identifier);
+impl_node_kind!(BinOpNode, AstKind::BinOp);
+impl_node_kind!(UnaryOpNode, AstKind::UnaryOp);
+impl_node_kind!(CompareNode, AstKind::Compare);
+impl_node_kind!(BoolOpNode, AstKind::BoolOp);
+impl_node_kind!(CallNode, AstKind::Call);
+impl_node_kind!(AttributeNode, AstKind::Attribute);
+impl_node_kind!(SubscriptNode, AstKind::Subscript);
+impl_node_kind!(TupleNode, AstKind::TupleNode);
+impl_node_kind!(ListNode, AstKind::ListNode);
+impl_node_kind!(DictNode, AstKind::DictNode);
+impl_node_kind!(SetNode, AstKind::SetNode);
+impl_node_kind!(AssignNode, AstKind::Assign);
+impl_node_kind!(AugAssignNode, AstKind::AugAssign);
+impl_node_kind!(ReturnNode, AstKind::Return);
+impl_node_kind!(RaiseNode, AstKind::Raise);
+impl_node_kind!(ExprStmtNode, AstKind::ExprStmt);
+impl_node_kind!(DeleteNode, AstKind::Delete);
+impl_node_kind!(FunctionDefNode, AstKind::FunctionDef);
+impl_node_kind!(ClassDefNode, AstKind::ClassDef);
+impl_node_kind!(ImportNode, AstKind::Import);
+impl_node_kind!(ImportFromNode, AstKind::ImportFrom);
+impl_node_kind!(ForNode, AstKind::For);
+impl_node_kind!(WhileNode, AstKind::While);
+impl_node_kind!(IfNode, AstKind::If);
+impl_node_kind!(TryNode, AstKind::Try);
+impl_node_kind!(WithNode, AstKind::With);
+impl_node_kind!(YieldNode, AstKind::Yield);
+impl_node_kind!(GlobalNode, AstKind::Global);
+impl_node_kind!(NonlocalNode, AstKind::Nonlocal);
+
+/// Allocate a fresh node of type T from the arena with kind + lineno set.
+/// Returns null on OOM.
+pub fn make<T: Node>(arena: &mut Arena, lineno: u16) -> *mut T {
+    let p = arena.alloc_t::<T>();
+    if p.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let head = p as *mut NodeHead;
+        (*head).kind = T::KIND;
+        (*head).lineno = lineno;
+        (*head)._pad = 0;
+    }
+    p
+}

@@ -45,6 +45,11 @@ path = "src/bin/hello.rs"
 name = "imgview"
 path = "src/bin/imgview.rs"
 
+# nus-python: MicroPython-level Python 3.x interpreter built into Novus OS.
+[[bin]]
+name = "nuspython"
+path = "src/bin/nuspython.rs"
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

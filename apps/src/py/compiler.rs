@@ -1,0 +1,794 @@
+//! nus-python - AST → bytecode compiler.
+//!
+//! Lowers the typed AST produced by [`parser`] to flat bytecode consumed
+//! by the C-side VM. Output format (matches py.h):
+//!
+//! ```text
+//!     [opcode: u8][arg: u16 little-endian]...
+//! ```
+//!
+//! Each "code object" (module, function body) is also flattened: a header
+//! followed by bytecode bytes and then three tables — consts, names,
+//! varnames — all owned by the caller's arena. The compiler owns no heap
+//! state beyond the arena it is given.
+
+#![allow(dead_code)]
+
+use crate::py::arena::Arena;
+use crate::py::ast::*;
+use crate::py::bc::*;
+
+/* -------------------------------------------------------------------------
+ * Fixed-capacity compiler state — no Vec, no HashMap
+ * ------------------------------------------------------------------------- */
+
+const MAX_CODE_BYTES: usize = 32_768;
+const MAX_NAMES: usize = 256;
+const MAX_VARNAMES: usize = 256;
+const MAX_JUMPS: usize = 128;
+
+/// A jump placeholder: we record (bytecode-offset-of-arg, target-offset).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Jump {
+    bc_off: u16,      /* bytecode offset of the arg (u16 LE) */
+    target: u16,      /* absolute bytecode offset to jump to */
+}
+
+pub struct Compiler<'a> {
+    arena: &'a mut Arena,
+    bc: [u8; MAX_CODE_BYTES],
+    bc_len: usize,
+
+    /* scope — collected from `global x` / `nonlocal x` / function def args */
+    global_names: [*const u8; MAX_VARNAMES],
+    global_lens: [u16; MAX_VARNAMES],
+    n_globals: usize,
+
+    nonlocal_names: [*const u8; MAX_VARNAMES],
+    nonlocal_lens: [u16; MAX_VARNAMES],
+    n_nonlocals: usize,
+
+    varnames: [*const u8; MAX_VARNAMES],
+    varname_lens: [u16; MAX_VARNAMES],
+    n_varnames: usize,
+
+    /* names table */
+    names: [*const u8; MAX_NAMES],
+    name_lens: [u16; MAX_NAMES],
+    n_names: usize,
+
+    /* jump backpatch sites */
+    jumps: [Jump; MAX_JUMPS],
+    n_jumps: usize,
+
+    pub had_error: bool,
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(arena: &'a mut Arena) -> Compiler<'a> {
+        Compiler {
+            arena,
+            bc: [0u8; MAX_CODE_BYTES],
+            bc_len: 0,
+            global_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            global_lens: [0u16; MAX_VARNAMES],
+            n_globals: 0,
+            nonlocal_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            nonlocal_lens: [0u16; MAX_VARNAMES],
+            n_nonlocals: 0,
+            varnames: [core::ptr::null_mut(); MAX_VARNAMES],
+            varname_lens: [0u16; MAX_VARNAMES],
+            n_varnames: 0,
+            names: [core::ptr::null_mut(); MAX_NAMES],
+            name_lens: [0u16; MAX_NAMES],
+            n_names: 0,
+            jumps: [Jump { bc_off: 0, target: 0 }; MAX_JUMPS],
+            n_jumps: 0,
+            had_error: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.bc_len = 0;
+        self.n_globals = 0;
+        self.n_nonlocals = 0;
+        self.n_varnames = 0;
+        self.n_names = 0;
+        self.n_jumps = 0;
+    }
+
+    /// Compile a module-level node (a `TupleNode` of statements).
+    pub unsafe fn compile_module(&mut self, node: *mut u8) -> *mut u8 {
+        self.collect_scopes(node);
+        self.compile_stmts(node);
+        self.emit(OP_RETURN_VALUE, 0);
+        self.fixup_jumps();
+        self.build_code_obj()
+    }
+
+    /* ================================================================
+     * Scope collection (first pass — walks AST to collect names/varnames)
+     * ================================================================ */
+
+    unsafe fn collect_scopes(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::TupleNode => {
+                let t = unsafe { node as *const TupleNode };
+                for i in 0..unsafe { (*t).n } as usize {
+                    self.collect_scopes(unsafe { *(*t).elts.add(i) });
+                }
+            }
+            AstKind::Identifier => {
+                let id = unsafe { node as *const IdentifierNode };
+                self.add_name((*id).name, (*id).len);
+            }
+            AstKind::FunctionDef => {
+                let fd = unsafe { node as *const FunctionDefNode };
+                self.add_name((*fd).name, (*fd).name_len);
+                for i in 0..(*fd).nargs as usize {
+                    let name = unsafe { *(*fd).args_names.add(i) };
+                    let len = unsafe { *(*fd).args_lens.add(i) };
+                    self.add_varname(name, len);
+                }
+                for i in 0..(*fd).nbody as usize {
+                    self.collect_scopes(unsafe { *(*fd).body.add(i) });
+                }
+            }
+            AstKind::ClassDef => {
+                let cd = unsafe { node as *const ClassDefNode };
+                self.add_name((*cd).name, (*cd).name_len);
+                for i in 0..(*cd).nbases as usize {
+                    self.collect_scopes(unsafe { *(*cd).bases.add(i) });
+                }
+                for i in 0..(*cd).nbody as usize {
+                    self.collect_scopes(unsafe { *(*cd).body.add(i) });
+                }
+            }
+            AstKind::Global => {
+                let gn = unsafe { node as *const GlobalNode };
+                for i in 0..(*gn).n as usize {
+                    let name = unsafe { *(*gn).names.add(i) };
+                    let len = unsafe { *(*gn).lens.add(i) };
+                    self.add_global(name, len);
+                    self.add_name(name, len);
+                }
+            }
+            AstKind::Nonlocal => {
+                let nn = unsafe { node as *const NonlocalNode };
+                for i in 0..(*nn).n as usize {
+                    let name = unsafe { *(*nn).names.add(i) };
+                    let len = unsafe { *(*nn).lens.add(i) };
+                    self.add_nonlocal(name, len);
+                }
+            }
+            /* recurse into compound statements and expressions */
+            AstKind::If => {
+                let i = unsafe { node as *const IfNode };
+                self.collect_scopes((*i).cond);
+                for j in 0..(*i).nbody as usize { self.collect_scopes(unsafe { *(*i).body.add(j) }); }
+                for j in 0..(*i).nor as usize { self.collect_scopes(unsafe { *(*i).orelse.add(j) }); }
+            }
+            AstKind::While => {
+                let w = unsafe { node as *const WhileNode };
+                self.collect_scopes((*w).cond);
+                for j in 0..(*w).nbody as usize { self.collect_scopes(unsafe { *(*w).body.add(j) }); }
+                for j in 0..(*w).nor as usize { self.collect_scopes(unsafe { *(*w).orelse.add(j) }); }
+            }
+            AstKind::For => {
+                let f = unsafe { node as *const ForNode };
+                self.collect_scopes((*f).target);
+                self.collect_scopes((*f).iter);
+                for j in 0..(*f).nbody as usize { self.collect_scopes(unsafe { *(*f).body.add(j) }); }
+                for j in 0..(*f).nor as usize { self.collect_scopes(unsafe { *(*f).orelse.add(j) }); }
+            }
+            AstKind::Try => {
+                let t = unsafe { node as *const TryNode };
+                for j in 0..(*t).nbody as usize { self.collect_scopes(unsafe { *(*t).body.add(j) }); }
+                for j in 0..(*t).nexcepts as usize {
+                    let c_ptr: *const ExceptClause = unsafe { (*t).excepts.add(j) };
+                    let c = unsafe { &*c_ptr };
+                    if !c.exc_type.is_null() { self.collect_scopes(c.exc_type); }
+                    for k in 0..c.nbody as usize { self.collect_scopes(unsafe { *c.body.add(k) }); }
+                }
+                for j in 0..(*t).nor as usize { self.collect_scopes(unsafe { *(*t).orelse.add(j) }); }
+                for j in 0..(*t).nfin as usize { self.collect_scopes(unsafe { *(*t).finally.add(j) }); }
+            }
+            AstKind::With => {
+                let w = unsafe { node as *const WithNode };
+                for i in 0..(*w).nitems as usize {
+                    let it_ptr: *const WithItem = unsafe { (*w).items.add(i) };
+                    let it = unsafe { &*it_ptr };
+                    self.collect_scopes(it.expr);
+                    if !it.var.is_null() { self.collect_scopes(it.var); }
+                }
+                for j in 0..(*w).nbody as usize { self.collect_scopes(unsafe { *(*w).body.add(j) }); }
+            }
+            AstKind::Return => { let r = unsafe { node as *const ReturnNode }; if !(*r).value.is_null() { self.collect_scopes((*r).value); } }
+            AstKind::Yield => { let y = unsafe { node as *const YieldNode }; if !(*y).value.is_null() { self.collect_scopes((*y).value); } }
+            AstKind::Raise => { let r = unsafe { node as *const RaiseNode }; if !(*r).exc.is_null() { self.collect_scopes((*r).exc); } if !(*r).cause.is_null() { self.collect_scopes((*r).cause); } }
+            AstKind::Import | AstKind::ImportFrom => {}
+            AstKind::Assign => {
+                let a = unsafe { node as *const AssignNode };
+                for i in 0..(*a).ntargets as usize { self.collect_scopes(unsafe { *(*a).targets.add(i) }); }
+                self.collect_scopes((*a).value);
+            }
+            AstKind::AugAssign => { let a = unsafe { node as *const AugAssignNode }; self.collect_scopes((*a).target); self.collect_scopes((*a).value); }
+            AstKind::Delete => { let d = unsafe { node as *const DeleteNode }; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).targets.add(i) }); } }
+            AstKind::ExprStmt => { let e = unsafe { node as *const ExprStmtNode }; self.collect_scopes((*e).expr); }
+            AstKind::Attribute => { let a = unsafe { node as *const AttributeNode }; self.collect_scopes((*a).value); self.add_name((*a).attr, (*a).attr_len); }
+            AstKind::BinOp => { let b = unsafe { node as *const BinOpNode }; self.collect_scopes((*b).left); self.collect_scopes((*b).right); }
+            AstKind::UnaryOp => { let u = unsafe { node as *const UnaryOpNode }; self.collect_scopes((*u).operand); }
+            AstKind::Compare => { let c = unsafe { node as *const CompareNode }; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
+            AstKind::BoolOp => { let b = unsafe { node as *const BoolOpNode }; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
+            AstKind::Call => { let c = unsafe { node as *const CallNode }; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
+            AstKind::Subscript => { let s = unsafe { node as *const SubscriptNode }; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
+            AstKind::ListNode | AstKind::TupleNode | AstKind::SetNode => { let t = unsafe { node as *const TupleNode }; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
+            AstKind::DictNode => { let d = unsafe { node as *const DictNode }; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
+            _ => {}
+        }
+    }
+
+    fn add_name(&mut self, p: *const u8, len: u16) {
+        if p.is_null() { return; }
+        for i in 0..self.n_names {
+            if self.names[i] == p && self.name_lens[i] == len { return; }
+        }
+        if self.n_names < MAX_NAMES {
+            self.names[self.n_names] = p;
+            self.name_lens[self.n_names] = len;
+            self.n_names += 1;
+        }
+    }
+    fn add_global(&mut self, p: *const u8, len: u16) {
+        if p.is_null() { return; }
+        for i in 0..self.n_globals { if self.global_names[i] == p { return; } }
+        if self.n_globals < MAX_VARNAMES {
+            self.global_names[self.n_globals] = p;
+            self.global_lens[self.n_globals] = len;
+            self.n_globals += 1;
+        }
+    }
+    fn add_nonlocal(&mut self, p: *const u8, len: u16) {
+        if p.is_null() { return; }
+        for i in 0..self.n_nonlocals { if self.nonlocal_names[i] == p { return; } }
+        if self.n_nonlocals < MAX_VARNAMES {
+            self.nonlocal_names[self.n_nonlocals] = p;
+            self.nonlocal_lens[self.n_nonlocals] = len;
+            self.n_nonlocals += 1;
+        }
+    }
+    fn add_varname(&mut self, p: *const u8, len: u16) {
+        if p.is_null() { return; }
+        for i in 0..self.n_varnames { if self.varnames[i] == p { return; } }
+        if self.n_varnames < MAX_VARNAMES {
+            self.varnames[self.n_varnames] = p;
+            self.varname_lens[self.n_varnames] = len;
+            self.n_varnames += 1;
+        }
+    }
+    fn name_index(&self, p: *const u8) -> u16 {
+        for i in 0..self.n_names { if self.names[i] == p { return i as u16; } }
+        0
+    }
+    fn varname_index(&self, p: *const u8) -> u16 {
+        for i in 0..self.n_varnames { if self.varnames[i] == p { return i as u16; } }
+        0
+    }
+    fn is_global(&self, p: *const u8) -> bool {
+        for i in 0..self.n_globals { if self.global_names[i] == p { return true; } }
+        false
+    }
+    fn is_nonlocal(&self, p: *const u8) -> bool {
+        for i in 0..self.n_nonlocals { if self.nonlocal_names[i] == p { return true; } }
+        false
+    }
+
+    /* ================================================================
+     * Code emission
+     * ================================================================ */
+
+    fn emit(&mut self, op: u8, arg: u16) {
+        if self.bc_len + 3 > MAX_CODE_BYTES { self.had_error = true; return; }
+        self.bc[self.bc_len] = op;
+        self.bc[self.bc_len + 1] = (arg & 0xFF) as u8;
+        self.bc[self.bc_len + 2] = ((arg >> 8) & 0xFF) as u8;
+        self.bc_len += 3;
+    }
+
+    fn emit_placeholder_jump(&mut self, op: u8) -> u16 {
+        let arg_off = self.bc_len as u16 + 1;
+        self.emit(op, 0xFFFF);
+        arg_off
+    }
+
+    fn backpatch(&mut self, arg_off: u16, target: u16) {
+        if self.n_jumps < MAX_JUMPS {
+            self.jumps[self.n_jumps] = Jump { bc_off: arg_off, target };
+            self.n_jumps += 1;
+        } else {
+            let off = arg_off as usize;
+            if off + 2 < MAX_CODE_BYTES {
+                self.bc[off] = (target & 0xFF) as u8;
+                self.bc[off + 1] = ((target >> 8) & 0xFF) as u8;
+            }
+        }
+    }
+
+    fn pc(&self) -> u16 { self.bc_len as u16 }
+
+    fn fixup_jumps(&mut self) {
+        for j in 0..self.n_jumps {
+            let off = self.jumps[j].bc_off as usize;
+            let tgt = self.jumps[j].target;
+            if off + 2 < MAX_CODE_BYTES {
+                self.bc[off] = (tgt & 0xFF) as u8;
+                self.bc[off + 1] = ((tgt >> 8) & 0xFF) as u8;
+            }
+        }
+        self.n_jumps = 0;
+    }
+
+    /* ================================================================
+     * Statement / expression compilation
+     * ================================================================ */
+
+    unsafe fn compile_stmts(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        if kind == AstKind::TupleNode {
+            let t = unsafe { node as *const TupleNode };
+            for i in 0..unsafe { (*t).n } as usize {
+                self.compile_stmt(unsafe { *(*t).elts.add(i) });
+            }
+        } else {
+            self.compile_stmt(node);
+        }
+    }
+
+    unsafe fn compile_stmt(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::ExprStmt => {
+                let e = unsafe { node as *const ExprStmtNode };
+                self.compile_expr((*e).expr);
+                self.emit(OP_POP_TOP, 0);
+            }
+            AstKind::Assign => {
+                let a = unsafe { node as *const AssignNode };
+                self.compile_expr((*a).value);
+                for i in (0..(*a).ntargets as usize).rev() {
+                    self.compile_store(unsafe { *(*a).targets.add(i) });
+                }
+            }
+            AstKind::AugAssign => {
+                let a = unsafe { node as *const AugAssignNode };
+                self.compile_expr((*a).target);
+                self.compile_expr((*a).value);
+                let op = aug_bc_op((*a).op);
+                self.emit(op, 0);
+                self.compile_store((*a).target);
+            }
+            AstKind::Return => {
+                let r = unsafe { node as *const ReturnNode };
+                if (*r).value.is_null() { self.emit(OP_LOAD_CONST, 0); } else { self.compile_expr((*r).value); }
+                self.emit(OP_RETURN_VALUE, 0);
+            }
+            AstKind::Raise => {
+                let r = unsafe { node as *const RaiseNode };
+                if (*r).exc.is_null() { self.emit(OP_RAISE_VARARGS, 0); }
+                else { self.compile_expr((*r).exc); self.emit(OP_RAISE_VARARGS, 1); }
+            }
+            AstKind::Pass => {}
+            AstKind::Break => { self.emit(OP_JUMP_ABSOLUTE, 0); }
+            AstKind::Continue => { self.emit(OP_JUMP_ABSOLUTE, 0); }
+            AstKind::Global | AstKind::Nonlocal => {}
+            AstKind::Delete => {
+                let d = unsafe { node as *const DeleteNode };
+                for i in 0..(*d).n as usize { self.compile_delete(unsafe { *(*d).targets.add(i) }); }
+            }
+            AstKind::FunctionDef => {
+                let fd = unsafe { node as *const FunctionDefNode };
+                self.emit(OP_LOAD_CONST, 0);  /* placeholder */
+                self.emit(OP_MAKE_FUNCTION, 0);
+                let target = self.mk_id_ptr((*fd).name, (*fd).name_len);
+                self.compile_store(target);
+            }
+            AstKind::ClassDef => {
+                let cd = unsafe { node as *const ClassDefNode };
+                self.emit(OP_LOAD_BUILD_CLASS, 0);
+                self.emit(OP_LOAD_CONST, 0);  /* name placeholder */
+                for i in 0..(*cd).nbases as usize { self.compile_expr(unsafe { *(*cd).bases.add(i) }); }
+                self.emit(OP_BUILD_CLASS, (*cd).nbases as u16);
+                let target = self.mk_id_ptr((*cd).name, (*cd).name_len);
+                self.compile_store(target);
+            }
+            AstKind::Import => {
+                let im = unsafe { node as *const ImportNode };
+                for i in 0..(*im).n as usize {
+                    let module = unsafe { *(*im).names.add(i) };
+                    let mod_len = unsafe { *(*im).name_lens.add(i) };
+                    self.add_name(module, mod_len);
+                    let idx = self.name_index(module);
+                    self.emit(OP_IMPORT_NAME, idx);
+                    let as_name = unsafe { *(*im).as_names.add(i) };
+                    let as_len = unsafe { *(*im).as_lens.add(i) };
+                    let store_name = if !as_name.is_null() { as_name } else { module };
+                    let store_len = if !as_name.is_null() { as_len } else { mod_len };
+                    let t = self.mk_id_ptr(store_name, store_len);
+                    self.compile_store(t);
+                }
+            }
+            AstKind::ImportFrom => {
+                let im = unsafe { node as *const ImportFromNode };
+                self.emit(OP_LOAD_CONST, 0);
+                for i in 0..(*im).n as usize {
+                    let n = unsafe { *(*im).names.add(i) };
+                    let nl = unsafe { *(*im).name_lens.add(i) };
+                    self.add_name(n, nl);
+                }
+                self.emit(OP_IMPORT_NAME, 0);
+                for i in 0..(*im).n as usize {
+                    let n = unsafe { *(*im).names.add(i) };
+                    let idx = self.name_index(n);
+                    self.emit(OP_LOAD_ATTR, idx);
+                    let t = self.mk_id_ptr(n, unsafe { *(*im).name_lens.add(i) });
+                    self.compile_store(t);
+                }
+            }
+            AstKind::If => {
+                let i = unsafe { node as *const IfNode };
+                self.compile_expr((*i).cond);
+                let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
+                for j in 0..(*i).nbody as usize { self.compile_stmt(unsafe { *(*i).body.add(j) }); }
+                let jump_end = if (*i).nor > 0 { self.emit_placeholder_jump(OP_JUMP_ABSOLUTE) } else { 0xFFFF };
+                let false_target = self.pc();
+                self.backpatch(jump_false, false_target);
+                for j in 0..(*i).nor as usize { self.compile_stmt(unsafe { *(*i).orelse.add(j) }); }
+                let end = self.pc();
+                if jump_end != 0xFFFF { self.backpatch(jump_end, end); }
+            }
+            AstKind::While => {
+                let w = unsafe { node as *const WhileNode };
+                let loop_start = self.pc();
+                self.compile_expr((*w).cond);
+                let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
+                for j in 0..(*w).nbody as usize { self.compile_stmt(unsafe { *(*w).body.add(j) }); }
+                self.emit(OP_JUMP_ABSOLUTE, loop_start);
+                let end = self.pc();
+                self.backpatch(jump_false, end);
+                for j in 0..(*w).nor as usize { self.compile_stmt(unsafe { *(*w).orelse.add(j) }); }
+            }
+            AstKind::For => {
+                let f = unsafe { node as *const ForNode };
+                self.compile_expr((*f).iter);
+                let loop_start = self.pc();
+                self.emit(OP_LOAD_NEXT, 0);
+                let jump_no_next = self.emit_placeholder_jump(OP_POP_JUMP_IF_NONE);
+                self.compile_store((*f).target);
+                for j in 0..(*f).nbody as usize { self.compile_stmt(unsafe { *(*f).body.add(j) }); }
+                self.emit(OP_JUMP_ABSOLUTE, loop_start);
+                let end = self.pc();
+                self.backpatch(jump_no_next, end);
+                self.emit(OP_POP_TOP, 0);
+            }
+            AstKind::Try => {
+                let t = unsafe { node as *const TryNode };
+                let setup_off = self.emit_placeholder_jump(OP_SETUP_FINALLY);
+                let _body_start = self.pc();
+                for j in 0..(*t).nbody as usize { self.compile_stmt(unsafe { *(*t).body.add(j) }); }
+                let body_end = self.pc();
+                self.emit(OP_POP_FINALLY, 0);
+                self.backpatch(setup_off, body_end);
+                for j in 0..(*t).nexcepts as usize {
+                    let c_ptr = unsafe { (*t).excepts.add(j) };
+                    for k in 0..unsafe { (*c_ptr).nbody } as usize {
+                        self.compile_stmt(unsafe { *(*c_ptr).body.add(k) });
+                    }
+                }
+                for j in 0..(*t).nor as usize { self.compile_stmt(unsafe { *(*t).orelse.add(j) }); }
+                for j in 0..(*t).nfin as usize { self.compile_stmt(unsafe { *(*t).finally.add(j) }); }
+            }
+            AstKind::With => {
+                let w = unsafe { node as *const WithNode };
+                for i in 0..(*w).nitems as usize {
+                    let it_ptr = unsafe { (*w).items.add(i) };
+                    self.compile_expr(unsafe { (*it_ptr).expr });
+                    self.emit(OP_CALL_FUNCTION, 0);
+                    let var_ptr = unsafe { (*it_ptr).var };
+                    if !var_ptr.is_null() { self.compile_store(var_ptr); }
+                    else { self.emit(OP_POP_TOP, 0); }
+                }
+                for j in 0..(*w).nbody as usize { self.compile_stmt(unsafe { *(*w).body.add(j) }); }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn compile_expr(&mut self, node: *mut u8) {
+        if node.is_null() { self.emit(OP_LOAD_CONST, 0); return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::Int => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::Float => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::Str => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::Bool => {
+                let b = unsafe { node as *const BoolNode };
+                self.emit(OP_LOAD_CONST, if (*b).value != 0 { 1 } else { 0 });
+            }
+            AstKind::NoneVal => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::Identifier => {
+                let id = unsafe { node as *const IdentifierNode };
+                let name = (*id).name;
+                self.add_name(name, (*id).len);
+                if self.is_global(name) { self.emit(OP_LOAD_GLOBAL, self.name_index(name)); }
+                else if self.is_nonlocal(name) { self.emit(OP_LOAD_DEREF, 0); }
+                else {
+                    let idx = self.varname_index(name);
+                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
+                        self.emit(OP_LOAD_FAST, idx);
+                    } else {
+                        self.emit(OP_LOAD_NAME, self.name_index(name));
+                    }
+                }
+            }
+            AstKind::BinOp => {
+                let b = unsafe { node as *const BinOpNode };
+                self.compile_expr((*b).left);
+                self.compile_expr((*b).right);
+                self.emit(bin_bc_op((*b).op), 0);
+            }
+            AstKind::UnaryOp => {
+                let u = unsafe { node as *const UnaryOpNode };
+                self.compile_expr((*u).operand);
+                self.emit(unary_bc_op((*u).op), 0);
+            }
+            AstKind::Compare => {
+                let c = unsafe { node as *const CompareNode };
+                self.compile_expr((*c).left);
+                self.compile_expr((*c).right);
+                self.emit(cmp_bc_op((*c).op), 0);
+            }
+            AstKind::BoolOp => {
+                let b = unsafe { node as *const BoolOpNode };
+                let op = (*b).op;
+                for i in 0..(*b).n as usize {
+                    self.compile_expr(unsafe { *(*b).values.add(i) });
+                    if i + 1 < (*b).n as usize {
+                        self.emit(OP_DUP_TOP, 0);
+                        let jump = self.emit_placeholder_jump(if op == BoolOpKind::Or { OP_POP_JUMP_IF_TRUE } else { OP_POP_JUMP_IF_FALSE });
+                        self.emit(OP_POP_TOP, 0);
+                        self.backpatch(jump, self.pc());
+                    }
+                }
+            }
+            AstKind::Call => {
+                let c = unsafe { node as *const CallNode };
+                self.compile_expr((*c).func);
+                for i in 0..(*c).nargs as usize { self.compile_expr(unsafe { *(*c).args.add(i) }); }
+                self.emit(OP_CALL_FUNCTION, (*c).nargs);
+            }
+            AstKind::Attribute => {
+                let a = unsafe { node as *const AttributeNode };
+                self.compile_expr((*a).value);
+                self.emit(OP_LOAD_ATTR, self.name_index((*a).attr));
+            }
+            AstKind::Subscript => {
+                let s = unsafe { node as *const SubscriptNode };
+                self.compile_expr((*s).value);
+                self.compile_expr((*s).slice);
+                self.emit(OP_LOAD_SUBSCR, 0);
+            }
+            AstKind::ListNode | AstKind::TupleNode => {
+                let t = unsafe { node as *const TupleNode };
+                for i in 0..(*t).n as usize { self.compile_expr(unsafe { *(*t).elts.add(i) }); }
+                let build = if kind == AstKind::ListNode { OP_BUILD_LIST } else { OP_BUILD_TUPLE };
+                self.emit(build, (*t).n);
+            }
+            AstKind::DictNode => {
+                let d = unsafe { node as *const DictNode };
+                for i in 0..(*d).n as usize {
+                    self.compile_expr(unsafe { *(*d).keys.add(i) });
+                    self.compile_expr(unsafe { *(*d).values.add(i) });
+                }
+                self.emit(OP_BUILD_DICT, (*d).n);
+            }
+            AstKind::SetNode => {
+                let s = unsafe { node as *const SetNode };
+                for i in 0..(*s).n as usize { self.compile_expr(unsafe { *(*s).elts.add(i) }); }
+                self.emit(OP_BUILD_SET, (*s).n);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn compile_store(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::Identifier => {
+                let id = unsafe { node as *const IdentifierNode };
+                let name = (*id).name;
+                self.add_name(name, (*id).len);
+                if self.is_global(name) { self.emit(OP_STORE_GLOBAL, self.name_index(name)); }
+                else if self.is_nonlocal(name) { self.emit(OP_STORE_DEREF, 0); }
+                else {
+                    let idx = self.varname_index(name);
+                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
+                        self.emit(OP_STORE_FAST, idx);
+                    } else {
+                        self.emit(OP_STORE_NAME, self.name_index(name));
+                    }
+                }
+            }
+            AstKind::Attribute => {
+                let a = unsafe { node as *const AttributeNode };
+                self.compile_expr((*a).value);
+                self.emit(OP_ROT_THREE, 0);
+                self.emit(OP_STORE_ATTR, self.name_index((*a).attr));
+            }
+            AstKind::Subscript => {
+                let s = unsafe { node as *const SubscriptNode };
+                self.compile_expr((*s).value);
+                self.compile_expr((*s).slice);
+                self.emit(OP_ROT_THREE, 0);
+                self.emit(OP_STORE_SUBSCR, 0);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn compile_delete(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::Identifier => {
+                let id = unsafe { node as *const IdentifierNode };
+                let name = (*id).name;
+                self.add_name(name, (*id).len);
+                if self.is_global(name) { self.emit(OP_DELETE_GLOBAL, self.name_index(name)); }
+                else {
+                    let idx = self.varname_index(name);
+                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
+                        self.emit(OP_DELETE_FAST, idx);
+                    } else {
+                        self.emit(OP_DELETE_NAME, self.name_index(name));
+                    }
+                }
+            }
+            AstKind::Attribute => {
+                let a = unsafe { node as *const AttributeNode };
+                self.compile_expr((*a).value);
+                self.emit(OP_DELETE_ATTR, self.name_index((*a).attr));
+            }
+            AstKind::Subscript => {
+                let s = unsafe { node as *const SubscriptNode };
+                self.compile_expr((*s).value);
+                self.compile_expr((*s).slice);
+                self.emit(OP_DELETE_SUBSCR, 0);
+            }
+            _ => {}
+        }
+    }
+
+    /* ---- synthetic AST construction helpers (used during compile) ---- */
+
+    unsafe fn mk_id_ptr(&mut self, name: *const u8, len: u16) -> *mut u8 {
+        let p = self.arena.alloc_t::<IdentifierNode>();
+        if p.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*p).head.kind = AstKind::Identifier;
+            (*p).name = name;
+            (*p).len = len;
+        }
+        p as *mut u8
+    }
+
+    /* ---- flat code-object builder ---- */
+
+    unsafe fn build_code_obj(&mut self) -> *mut u8 {
+        let header_size = 10usize;  /* bc_len u32 + nnames u16 + nvarnames u16 + pad u16 */
+        let names_size = self.n_names * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
+        let varnames_size = self.n_varnames * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
+        let total = header_size + self.bc_len + names_size + varnames_size;
+        let p = self.arena.alloc(total, 4);
+        if p.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            let mut cur = p as *mut u8;
+            let bc_len = self.bc_len as u32;
+            core::ptr::copy_nonoverlapping(&bc_len as *const u32 as *const u8, cur, 4);
+            cur = cur.add(4);
+            let nnames = self.n_names as u16;
+            core::ptr::copy_nonoverlapping(&nnames as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            let nv = self.n_varnames as u16;
+            core::ptr::copy_nonoverlapping(&nv as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            let zero: u16 = 0;
+            core::ptr::copy_nonoverlapping(&zero as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            core::ptr::copy_nonoverlapping(self.bc.as_ptr(), cur, self.bc_len);
+            cur = cur.add(self.bc_len);
+            for i in 0..self.n_names {
+                let ptr = self.names[i] as *const u8;
+                core::ptr::copy_nonoverlapping(&ptr as *const *const u8 as *const u8, cur, core::mem::size_of::<*const u8>());
+                cur = cur.add(core::mem::size_of::<*const u8>());
+                let len = self.name_lens[i];
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, core::mem::size_of::<u16>());
+                cur = cur.add(core::mem::size_of::<u16>());
+            }
+            for i in 0..self.n_varnames {
+                let ptr = self.varnames[i] as *const u8;
+                core::ptr::copy_nonoverlapping(&ptr as *const *const u8 as *const u8, cur, core::mem::size_of::<*const u8>());
+                cur = cur.add(core::mem::size_of::<*const u8>());
+                let len = self.varname_lens[i];
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, core::mem::size_of::<u16>());
+                cur = cur.add(core::mem::size_of::<u16>());
+            }
+        }
+        p
+    }
+
+    pub fn bytecode(&self) -> &[u8] { &self.bc[..self.bc_len] }
+    pub fn bytecode_len(&self) -> usize { self.bc_len }
+    pub fn names(&self) -> usize { self.n_names }
+    pub fn varnames(&self) -> usize { self.n_varnames }
+}
+
+/* ---- operator mappings ---- */
+
+fn bin_bc_op(op: BinOpKind) -> u8 {
+    match op {
+        BinOpKind::Add => OP_BINARY_ADD,
+        BinOpKind::Sub => OP_BINARY_SUB,
+        BinOpKind::Mul => OP_BINARY_MUL,
+        BinOpKind::Div => OP_BINARY_DIV,
+        BinOpKind::Mod => OP_BINARY_MOD,
+        BinOpKind::FloorDiv => OP_BINARY_FLOORDIV,
+        BinOpKind::Pow => OP_BINARY_POWER,
+        BinOpKind::And => OP_BINARY_AND,
+        BinOpKind::Or => OP_BINARY_OR,
+        BinOpKind::Xor => OP_BINARY_XOR,
+        BinOpKind::LShift => OP_BINARY_LSHIFT,
+        BinOpKind::RShift => OP_BINARY_RSHIFT,
+    }
+}
+fn aug_bc_op(op: AugOpKind) -> u8 { bin_bc_op(match op {
+    AugOpKind::Add => BinOpKind::Add,
+    AugOpKind::Sub => BinOpKind::Sub,
+    AugOpKind::Mul => BinOpKind::Mul,
+    AugOpKind::Div => BinOpKind::Div,
+    AugOpKind::Mod => BinOpKind::Mod,
+    AugOpKind::FloorDiv => BinOpKind::FloorDiv,
+    AugOpKind::Pow => BinOpKind::Pow,
+    AugOpKind::And => BinOpKind::And,
+    AugOpKind::Or => BinOpKind::Or,
+    AugOpKind::Xor => BinOpKind::Xor,
+    AugOpKind::LShift => BinOpKind::LShift,
+    AugOpKind::RShift => BinOpKind::RShift,
+}) }
+fn unary_bc_op(op: UnaryOpKind) -> u8 {
+    match op {
+        UnaryOpKind::Neg => OP_UNARY_NEG,
+        UnaryOpKind::Pos => OP_UNARY_POS,
+        UnaryOpKind::Invert => OP_UNARY_INVERT,
+        UnaryOpKind::Not => OP_UNARY_NOT,
+    }
+}
+fn cmp_bc_op(op: CmpOpKind) -> u8 {
+    match op {
+        CmpOpKind::Eq => OP_COMPARE_EQ,
+        CmpOpKind::Ne => OP_COMPARE_NE,
+        CmpOpKind::Lt => OP_COMPARE_LT,
+        CmpOpKind::Le => OP_COMPARE_LE,
+        CmpOpKind::Gt => OP_COMPARE_GT,
+        CmpOpKind::Ge => OP_COMPARE_GE,
+        CmpOpKind::Is => OP_COMPARE_IS,
+        CmpOpKind::IsNot => OP_COMPARE_ISNOT,
+        CmpOpKind::In => OP_COMPARE_IN,
+        CmpOpKind::NotIn => OP_COMPARE_NOTIN,
+    }
+}

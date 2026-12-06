@@ -34,6 +34,7 @@ pub mod nuomi;
 pub mod devmgr;
 pub mod novusd_proto;
 pub mod dwm;
+pub mod py;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;

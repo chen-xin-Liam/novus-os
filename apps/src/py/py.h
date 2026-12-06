@@ -1,0 +1,405 @@
+/**
+ * nus-python - C-side core for Novus OS apps crate.
+ *
+ * A MicroPython-level bytecode VM with object model, GC and arena allocator.
+ * Compiles with -ffreestanding -fno-builtin -nostdlib (no standard C lib).
+ * Links into novuslib_rs.lib alongside Rust objects.
+ */
+
+#ifndef PY_NUS_H
+#define PY_NUS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* -------------------------------------------------------------------------
+ * Compile-time configuration
+ * ------------------------------------------------------------------------- */
+
+#define PY_ARENA_BYTES   (256 * 1024)  /* 256 KiB object arena */
+#define PY_STACK_SIZE    64            /* per-frame operand stack */
+#define PY_LOCAL_SIZE    32            /* per-frame local variables */
+#define PY_FRAME_DEPTH   32            /* max nested function calls */
+#define PY_DICT_INIT_CAP 16            /* dict initial bucket count */
+#define PY_MAX_CONSTS    256           /* constants per code object */
+#define PY_MAX_NAMES     256           /* names per code object */
+#define PY_MAX_VARNAMES  256           /* varnames per code object */
+
+/* -------------------------------------------------------------------------
+ * Object kinds
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+    PY_NONE       = 0,
+    PY_BOOL       = 1,
+    PY_INT        = 2,
+    PY_FLOAT      = 3,
+    PY_STR        = 4,
+    PY_LIST       = 5,
+    PY_TUPLE      = 6,
+    PY_DICT       = 7,
+    PY_SET        = 8,
+    PY_FUNCTION   = 9,
+    PY_CLASS      = 10,
+    PY_INSTANCE   = 11,
+    PY_MODULE     = 12,
+    PY_EXCEPTION  = 13,
+    PY_CODE       = 14,
+    PY_BUILTIN_FN = 15,
+} PyKind;
+
+/* -------------------------------------------------------------------------
+ * Packed structures to avoid Rust/C alignment drift
+ * ------------------------------------------------------------------------- */
+
+#pragma pack(push, 1)
+
+/* All PyObject heads begin with this */
+typedef struct _py_obj {
+    uint8_t  kind;     /* PyKind enum value */
+    uint8_t  mark;     /* GC mark bit */
+    uint16_t refcnt;   /* simple refcount */
+} PyObject;
+
+/* Singleton marker for None / True / False */
+extern PyObject *PY_NONE_OBJ;
+extern PyObject *PY_TRUE_OBJ;
+extern PyObject *PY_FALSE_OBJ;
+
+/* Integer */
+typedef struct {
+    PyObject ob;
+    int64_t  value;
+} PyInt;
+
+/* Float (double precision) */
+typedef struct {
+    PyObject ob;
+    double   value;
+} PyFloat;
+
+/* String (byte-oriented, FNV-1a hash precomputed) */
+typedef struct {
+    PyObject ob;
+    uint16_t len;       /* byte length */
+    uint16_t hash;      /* FNV-1a hash */
+    uint8_t  data[];    /* flexible array member (C99) */
+} PyStr;
+
+/* List (resizable inside arena via realloc-like bump strategy) */
+typedef struct {
+    PyObject   ob;
+    uint16_t   len;
+    uint16_t   cap;
+    PyObject **items;   /* points into arena */
+} PyList;
+
+/* Tuple (immutable, items stored inline after struct if small,
+ * or referenced like list items for large tuples — we use referenced) */
+typedef struct {
+    PyObject   ob;
+    uint16_t   len;
+    uint16_t   _pad;     /* explicit padding to keep 8-byte pointer aligned */
+    PyObject **items;    /* points into arena */
+} PyTuple;
+
+/* Dict: open-addressing hash table with linear probing */
+typedef struct {
+    PyObject   ob;
+    uint16_t   len;
+    uint16_t   cap;
+    /* slots follow: each slot = key (PyObject*) + value (PyObject*) */
+} PyDict;
+
+/* Convenience macro: get pointer to dict's slot array */
+#define PY_DICT_SLOTS(d) ((PyObject**)(((uint8_t*)(d)) + sizeof(PyDict)))
+
+/* Code object: compiled bytecode + metadata */
+typedef struct {
+    PyObject   ob;
+    uint32_t   bc_len;       /* bytecode length in bytes */
+    uint16_t   nconsts;      /* len of co_consts */
+    uint16_t   nnames;       /* len of co_names */
+    uint16_t   nvarnames;    /* len of co_varnames */
+    uint16_t   ncellvars;    /* len of co_cellvars (closure) */
+    /* Followed by: bytecode bytes, then consts[], names[], varnames[] ptrs */
+} PyCode;
+
+/* Function object (user-defined) */
+typedef struct {
+    PyObject   ob;
+    PyObject  *code;         /* PyCode */
+    PyObject  *globals;      /* PyDict */
+    PyObject  *closure;      /* tuple of cell vars, or NULL */
+    PyObject  *module;       /* module namespace, or NULL */
+    uint16_t   flags;        /* e.g. generator, async */
+    uint16_t   _pad;
+} PyFunction;
+
+/* Class */
+typedef struct {
+    PyObject  ob;
+    PyStr    *name;
+    PyDict   *attrs;
+    PyObject *base;          /* PyClass or NULL */
+} PyClass;
+
+/* Instance */
+typedef struct {
+    PyObject  ob;
+    PyClass   *cls;
+    PyDict    *attrs;
+} PyInstance;
+
+/* Module */
+typedef struct {
+    PyObject  ob;
+    PyStr    *name;
+    PyDict   *globals;
+} PyModule;
+
+/* Exception */
+typedef struct {
+    PyObject  ob;
+    PyClass   *cls;
+    PyObject  *args;         /* tuple */
+} PyException;
+
+/* Builtin function (C-implemented) */
+typedef PyObject* (*PyBuiltinFn)(PyObject *args, uint16_t nargs);
+
+typedef struct {
+    PyObject     ob;
+    PyStr       *name;
+    PyBuiltinFn  fn;
+    uint16_t     flags;
+    uint16_t     _pad;
+} PyBuiltin;
+
+#pragma pack(pop)
+
+/* -------------------------------------------------------------------------
+ * Bytecode opcodes (Python 3.12 simplified subset)
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+    /* Constants & names */
+    OP_LOAD_CONST       = 0x00,
+    OP_LOAD_NAME        = 0x01,
+    OP_STORE_NAME       = 0x02,
+    OP_DELETE_NAME      = 0x03,
+
+    /* Fast locals */
+    OP_LOAD_FAST        = 0x04,
+    OP_STORE_FAST       = 0x05,
+    OP_DELETE_FAST      = 0x06,
+
+    /* Globals */
+    OP_LOAD_GLOBAL      = 0x07,
+    OP_STORE_GLOBAL     = 0x08,
+    OP_DELETE_GLOBAL    = 0x09,
+
+    /* Closure */
+    OP_LOAD_DEREF       = 0x0A,
+    OP_STORE_DEREF      = 0x0B,
+
+    /* Attributes */
+    OP_LOAD_ATTR        = 0x0C,
+    OP_STORE_ATTR       = 0x0D,
+    OP_DELETE_ATTR      = 0x0E,
+
+    /* Subscript */
+    OP_LOAD_SUBSCR      = 0x0F,
+    OP_STORE_SUBSCR     = 0x10,
+    OP_DELETE_SUBSCR    = 0x11,
+
+    /* Binary operations */
+    OP_BINARY_ADD       = 0x12,
+    OP_BINARY_SUB       = 0x13,
+    OP_BINARY_MUL       = 0x14,
+    OP_BINARY_DIV       = 0x15,
+    OP_BINARY_MOD       = 0x16,
+    OP_BINARY_FLOORDIV  = 0x17,
+    OP_BINARY_POWER     = 0x18,
+    OP_BINARY_AND       = 0x19,
+    OP_BINARY_OR        = 0x1A,
+    OP_BINARY_XOR       = 0x1B,
+    OP_BINARY_LSHIFT    = 0x1C,
+    OP_BINARY_RSHIFT    = 0x1D,
+
+    /* Unary */
+    OP_UNARY_NEG        = 0x1E,
+    OP_UNARY_POS        = 0x1F,
+    OP_UNARY_INVERT     = 0x20,
+    OP_UNARY_NOT        = 0x21,
+
+    /* Compare */
+    OP_COMPARE_EQ       = 0x22,
+    OP_COMPARE_NE       = 0x23,
+    OP_COMPARE_LT       = 0x24,
+    OP_COMPARE_LE       = 0x25,
+    OP_COMPARE_GT       = 0x26,
+    OP_COMPARE_GE       = 0x27,
+    OP_COMPARE_IS       = 0x28,
+    OP_COMPARE_ISNOT    = 0x29,
+    OP_COMPARE_IN       = 0x2A,
+    OP_COMPARE_NOTIN    = 0x2B,
+
+    /* Control flow */
+    OP_JUMP_ABSOLUTE    = 0x2C,
+    OP_POP_JUMP_IF_FALSE = 0x2D,
+    OP_POP_JUMP_IF_TRUE = 0x2E,
+
+    /* Function calls */
+    OP_CALL_FUNCTION    = 0x2F,
+    OP_RETURN_VALUE     = 0x30,
+
+    /* Building */
+    OP_BUILD_LIST       = 0x31,
+    OP_BUILD_TUPLE      = 0x32,
+    OP_BUILD_DICT       = 0x33,
+    OP_BUILD_SET        = 0x34,
+    OP_MAKE_FUNCTION    = 0x35,
+    OP_LOAD_BUILD_CLASS = 0x36,
+    OP_BUILD_CLASS      = 0x37,
+
+    /* Stack manipulation */
+    OP_POP_TOP          = 0x38,
+    OP_DUP_TOP          = 0x39,
+    OP_ROT_TWO          = 0x3A,
+    OP_ROT_THREE        = 0x3B,
+
+    /* Import */
+    OP_IMPORT_NAME      = 0x3C,
+
+    /* Exception handling */
+    OP_RAISE_VARARGS    = 0x3D,
+} PyOpcode;
+
+/* -------------------------------------------------------------------------
+ * Frame — interpreter state
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    PyObject   *locals[PY_LOCAL_SIZE];
+    PyObject   *globals;       /* PyDict */
+    PyObject   *builtins;      /* PyDict */
+    PyCode     *code;          /* PyCode */
+    PyObject   *stack[PY_STACK_SIZE];
+    uint8_t    *ip;            /* instruction pointer (points into code->bytecode) */
+    uint16_t    sp;            /* stack pointer (index into stack[]) */
+    uint16_t    nexti;         /* next instruction index */
+    PyObject   *exc;           /* current exception or NULL */
+} PyFrame;
+
+/* -------------------------------------------------------------------------
+ * Arena public API (arena.c)
+ * ------------------------------------------------------------------------- */
+
+void   py_arena_init(void);
+void  *py_arena_alloc(uint32_t size, uint32_t align);
+void   py_arena_reset(void);
+uint32_t py_arena_used(void);
+uint32_t py_arena_cap(void);
+
+/* -------------------------------------------------------------------------
+ * Object model public API (obj.c)
+ * ------------------------------------------------------------------------- */
+
+/* Singletons (call py_arena_init first!) */
+PyObject *py_none(void);
+PyObject *py_true(void);
+PyObject *py_false(void);
+
+/* Constructors */
+PyObject *py_int_new(int64_t n);
+PyObject *py_float_new(double d);
+PyObject *py_str_new(const uint8_t *buf, uint16_t len);
+PyObject *py_bool_new(int b);          /* returns py_true/py_false or py_none */
+PyObject *py_list_new(void);
+PyObject *py_dict_new(void);
+PyObject *py_tuple_new(PyObject **items, uint16_t len);
+PyObject *py_set_new(void);
+PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
+                      PyObject **consts, uint16_t nconsts,
+                      PyObject **names, uint16_t nnames,
+                      PyObject **varnames, uint16_t nvarnames);
+PyObject *py_function_new(PyCode *code, PyObject *globals);
+PyObject *py_class_new(PyStr *name, PyObject *base);
+PyObject *py_instance_new(PyClass *cls);
+PyObject *py_module_new(PyStr *name);
+PyObject *py_exception_new(PyClass *cls, PyObject *args);
+PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn);
+
+/* Object identity */
+uint8_t py_kind(PyObject *o);
+int     py_is_truthy(PyObject *o);
+int     py_eq(PyObject *a, PyObject *b);
+int     py_ne(PyObject *a, PyObject *b);
+int     py_cmp(PyObject *a, PyObject *b);  /* -1, 0, 1 */
+int     py_is_instance(PyObject *obj, PyObject *cls);
+
+/* Reference counting */
+void    py_inc_ref(PyObject *o);
+void    py_dec_ref(PyObject *o);
+
+/* String */
+uint16_t py_str_hash(const uint8_t *buf, uint16_t len);
+
+/* List ops */
+int     py_list_append(PyList *list, PyObject *item);
+PyObject *py_list_get(PyList *list, int64_t idx);
+int     py_list_set(PyList *list, int64_t idx, PyObject *item);
+PyObject *py_list_pop(PyList *list);
+PyObject *py_list_len(PyList *list);  /* returns PyInt */
+
+/* Dict ops (open-addressing) */
+PyObject *py_dict_get(PyDict *dict, PyObject *key);
+int     py_dict_set(PyDict *dict, PyObject *key, PyObject *val);
+int     py_dict_has(PyDict *dict, PyObject *key);
+int     py_dict_del(PyDict *dict, PyObject *key);
+uint16_t py_dict_len(PyDict *dict);
+
+/* Attribute access */
+PyObject *py_get_attr(PyObject *obj, PyStr *name);
+int     py_set_attr(PyObject *obj, PyStr *name, PyObject *val);
+
+/* Subscript */
+PyObject *py_get_subscr(PyObject *obj, PyObject *key);
+int     py_set_subscr(PyObject *obj, PyObject *key, PyObject *val);
+
+/* Number ops */
+PyObject *py_add(PyObject *a, PyObject *b);
+PyObject *py_sub(PyObject *a, PyObject *b);
+PyObject *py_mul(PyObject *a, PyObject *b);
+PyObject *py_div(PyObject *a, PyObject *b);
+PyObject *py_mod(PyObject *a, PyObject *b);
+PyObject *py_floordiv(PyObject *a, PyObject *b);
+PyObject *py_pow(PyObject *a, PyObject *b);
+PyObject *py_neg(PyObject *a);
+PyObject *py_pos(PyObject *a);
+PyObject *py_invert(PyObject *a);
+
+/* Iteration helpers */
+int     py_len(PyObject *o, int64_t *out);   /* returns 0 on success */
+int     py_contains(PyObject *container, PyObject *item);
+
+/* -------------------------------------------------------------------------
+ * GC public API (gc.c)
+ * ------------------------------------------------------------------------- */
+
+void    py_gc_collect(void);
+void    py_gc_mark_root(PyObject *root);
+int     py_gc_should_collect(void);  /* true when arena > 80% used */
+
+/* -------------------------------------------------------------------------
+ * VM public API (vm.c)
+ * ------------------------------------------------------------------------- */
+
+void      py_vm_init(void);
+void      py_vm_clear(void);
+int32_t   py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals);
+int32_t   py_vm_eval(const uint8_t *bc, uint32_t bc_len);
+PyObject *py_vm_get_last_exception(void);
+
+#endif /* PY_NUS_H */
