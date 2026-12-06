@@ -346,12 +346,14 @@ fn draw(w: &mut wm::Win, st: &State) {
                          "Finishing creates the account and opens the desktop."));
             if !st.error.is_empty() {
                 w.text(ui::px(CONTENT_X), ui::px(306), ui::danger(), st.error);
-                let mut buf = [0u8; 12];
-                let rc = rc_text(st.err_rc, &mut buf);
-                w.text(ui::px(CONTENT_X), ui::px(330), ui::dim(), rc);
-                let mut buf2 = [0u8; 12];
-                let p = rc_text(st.err_rc2, &mut buf2);
-                w.text(ui::px(CONTENT_X) + ui::px(60), ui::px(330), ui::dim(), p);
+                if st.err_rc != 0 {
+                    let mut buf = [0u8; 12];
+                    let rc = rc_text(st.err_rc, &mut buf);
+                    w.text(ui::px(CONTENT_X), ui::px(330), ui::dim(), rc);
+                    let mut buf2 = [0u8; 12];
+                    let p = rc_text(st.err_rc2, &mut buf2);
+                    w.text(ui::px(CONTENT_X) + ui::px(60), ui::px(330), ui::dim(), p);
+                }
             }
         }
     }
@@ -395,26 +397,30 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
     let probe = sys::session(0, &st.username, st.user_len, &st.password, st.pass_len);
     let rc = sys::session(1, &st.username, st.user_len, &st.password, st.pass_len);
 
-    st.err_rc = rc;
-    st.err_rc2 = probe;
-    match rc {
-        0 => (true, ""),
-        -2 => (false, ui::l("账户已存在", "That account already exists")),
-        -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later")),
-        -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required")),
-        -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted")),
-        -5 => (false, ui::l("拒绝访问，无法创建账户", "Access denied: cannot create the account")),
-        -26 => (false, ui::l("无法创建账户目录", "Could not create the account directory")),
-        -27 => (false, ui::l("账户文件写入失败", "Writing the account file failed")),
-        -28 => (false, ui::l("无法创建账户文件", "Could not create the account file")),
-        -29 => (false, ui::l("账户目录路径无效", "The account directory path does not resolve")),
-        -30 => (false, ui::l("账户目录名过长", "The account directory name is too long")),
-        -31 => (false, ui::l("文件系统不支持创建目录", "This filesystem cannot create directories")),
-        -32 => (false, ui::l("创建目录被拒绝", "The filesystem refused to create the directory")),
-        -33 => (false, ui::l("创建目录失败：参数", "Creating the directory failed before touching the disk")),
-        -34 => (false, ui::l("系统分区未挂载", "The system partition is not mounted")),
-        _ => (false, ui::l("创建失败，请查看系统日志", "Could not create the account; see the log")),
-    }
+    let (ok, msg, known) = match rc {
+        0 => (true, "", true),
+        -2 => (false, ui::l("账户已存在", "That account already exists"), true),
+        -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later"), true),
+        -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required"), true),
+        -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
+        -5 => (false, ui::l("拒绝访问，无法创建账户", "Access denied: cannot create the account"), true),
+        -26 => (false, ui::l("无法创建账户目录", "Could not create the account directory"), true),
+        -27 => (false, ui::l("账户文件写入失败", "Writing the account file failed"), true),
+        -28 => (false, ui::l("无法创建账户文件", "Could not create the account file"), true),
+        -29 => (false, ui::l("账户目录路径无效", "The account directory path does not resolve"), true),
+        -30 => (false, ui::l("账户目录名过长", "The account directory name is too long"), true),
+        -31 => (false, ui::l("文件系统不支持创建目录", "This filesystem cannot create directories"), true),
+        -32 => (false, ui::l("创建目录被拒绝", "The filesystem refused to create the directory"), true),
+        -33 => (false, ui::l("创建目录失败：参数", "Creating the directory failed before touching the disk"), true),
+        -34 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
+        _ => (false, ui::l("创建失败，请查看系统日志", "Could not create the account; see the log"), false),
+    };
+    /* The number is a diagnostic, not something a person reads: it stays on
+     * screen only for a code this build has no sentence for, where it is the
+     * only information there is. */
+    st.err_rc = if known { 0 } else { rc };
+    st.err_rc2 = if known { 0 } else { probe };
+    (ok, msg)
 }
 
 fn next(w: &mut wm::Win, st: &mut State) {

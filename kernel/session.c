@@ -266,8 +266,14 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     kputs("[SESSION] user logged out\n");
     return 0;
   }
-  if (!username_valid(req)) return -21;
-  if (!password_valid(req)) return -22;
+  if (!username_valid(req)) {
+    kputs("[SESSION] refused: the name is not acceptable\n");
+    return -21;
+  }
+  if (!password_valid(req)) {
+    kputs("[SESSION] refused: the password is not acceptable\n");
+    return -22;
+  }
   if (req->op == SESSION_OP_SETUP) {
     if (g_record_ready) return -2;
     if (!vfs_root_persistent()) return -4;
@@ -293,7 +299,19 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   }
   if (req->op != SESSION_OP_LOGIN || !g_record_ready) return -2;
   if (sched_ticks() < g_lock_until) return -3;
-  if (!text_equal(req->username, g_record.username)) goto failed;
+  if (!text_equal(req->username, g_record.username)) {
+    /* Which half failed is the difference between "the account file came back
+     * with a different name" and "the password does not derive the same
+     * digest"; the count only, never the text itself. */
+    UINTN stored = 0;
+    while (g_record.username[stored] != '\0' && stored < SESSION_NAME_MAX) stored++;
+    kputs("[SESSION] login rejected: name typed=");
+    kputs_dec(req->name_len);
+    kputs(" stored=");
+    kputs_dec(stored);
+    kputs("\n");
+    goto failed;
+  }
   derive(g_record.salt, req->username, req->password, digest);
   {
     /* Accumulate every byte difference before branching, avoiding an
@@ -302,7 +320,12 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     UINT8 diff = 0;
     UINTN i;
     for (i = 0; i < sizeof(digest); i++) diff |= digest[i] ^ g_record.digest[i];
-    if (diff != 0) goto failed;
+    if (diff != 0) {
+      kputs("[SESSION] login rejected: digest, pass_len=");
+      kputs_dec(req->pass_len);
+      kputs("\n");
+      goto failed;
+    }
   }
   memset(digest, 0, sizeof(digest));
   g_logged_in = 1;

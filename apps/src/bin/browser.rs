@@ -486,6 +486,15 @@ fn wrap(w: &wm::Win, src: &[u8], width: i16) -> usize {
         if end <= start {
             end = utf8_next(src, start);
         }
+        /* A line must not end on an opening quote or bracket. Chinese has no
+         * spaces to break at, so the greedy cut strands "“" or "（" at the
+         * right edge and the next line starts with its closing half (the
+         * about page opened its second line with "前往”"). Pull the break
+         * back one character; if that empties the line the cut stands. */
+        let open = tail_len_open(src, end);
+        if open > 0 && end - open > start {
+            end -= open;
+        }
         while end < src.len() && src[end] == b' ' {
             end += 1;
         }
@@ -499,6 +508,24 @@ fn wrap(w: &wm::Win, src: &[u8], width: i16) -> usize {
 
 fn utf8_len(c: u8) -> usize {
     if c < 0x80 { 1 } else if c & 0xE0 == 0xC0 { 2 } else if c & 0xF0 == 0xE0 { 3 } else { 4 }
+}
+
+/* Length of a UTF-8 sequence that must never sit at the end of a line:
+ * “ U+201C, （ U+FF08, 《 U+300A, 「 U+300C. Returns 0 for anything else. */
+fn tail_len_open(src: &[u8], end: usize) -> usize {
+    const OPEN: [&[u8]; 4] = [
+        b"\xe2\x80\x9c",
+        b"\xef\xbc\x88",
+        b"\xe3\x80\x8a",
+        b"\xe3\x80\x8c",
+    ];
+
+    for o in OPEN {
+        if end >= o.len() && &src[end - o.len()..end] == o {
+            return o.len();
+        }
+    }
+    0
 }
 
 /* The status line carries a byte count when the response was a document and
