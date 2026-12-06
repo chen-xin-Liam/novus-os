@@ -91,8 +91,8 @@ RUST_HOST_LIB := build/rust-host/release/libnovuslib_rs.a
 # The package is counted twice in the live ESP - once for itself, once inside
 # the template - so it is the term that sets these two numbers.
 SYS_SIZE_MB     ?= 8
-ESP_TPL_SIZE_MB ?= 16
-ESP_SIZE_MB     ?= 31.99
+ESP_TPL_SIZE_MB ?= 24
+ESP_SIZE_MB     ?= 31
 
 ESP_TPL   := out/esp-tpl.img
 ESP_IMG   := out/esp.img
@@ -453,16 +453,16 @@ $(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 	    $(MODE_SHELL_MARK):SHELL.YES
 
 # The live ESP. BOOTX64.EFI is the firmware's default fallback path;
-# NOVUS/SYSTEM.IMG is the live root; NOVUS/ESP.IMG is the install
-# template; NOVUS/TEST.NKM is the signed module the loader verifies;
-# WPAPERS.PKG is the photo package the wallpaper layer stages;
-# APPS/DEMO.NUC is staged for the boot-stage NUC loader.
-$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) $(NKM_MOD) \
+# NOVUS/SYSTEM.IMG is the live root; NOVUS/TEST.NKM is the signed module
+# the loader verifies; WPAPERS.PKG is the photo package the wallpaper
+# layer stages; APPS/DEMO.NUC is staged for the boot-stage NUC loader.
+# ESP.IMG (the install template) is published in the ISO directory tree
+# instead — the installer reads it from the CD-ROM mount point.
+$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(NKM_MOD) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(WPKG_IMG) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
 	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
 	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(ESP_TPL):ESP.IMG \
 	    $(NKM_MOD):TEST.NKM \
 	    $(WPKG_IMG):WPAPERS.PKG \
 	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
@@ -561,12 +561,11 @@ $(INSTALL_MARKER): | out
 	: > $@
 
 $(INSTALL_ESP_IMG): $(MKFAT) $(INSTALL_MARKER) out/NOVUS.EFI $(NOVUS_IMG) \
-			$(ESP_TPL) $(NKM_MOD) $(WPKG_IMG) \
+			$(NKM_MOD) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
 	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
 	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(ESP_TPL):ESP.IMG \
 	    $(NKM_MOD):TEST.NKM \
 	    $(WPKG_IMG):WPAPERS.PKG \
 	    $(INSTALL_MARKER):INSTALL.YES \
