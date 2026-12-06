@@ -158,6 +158,10 @@ struct State {
     modal_path_len: usize,
     modal_name: [u8; 57],
     modal_name_len: usize,
+    /* Ticks until another attempt at a disk that was not ready yet. The
+     * live root and the session come up around the desktop start; a file
+     * manager opened in that window must not stay stuck on an error. */
+    retry_ticks: u16,
 }
 
 impl State {
@@ -349,9 +353,11 @@ impl State {
         self.offset = 0;
         if self.disk {
             if self.reload_disk() {
+                self.retry_ticks = 0;
                 self.status = "单击选择，再次单击或按 Enter 打开";
             } else {
-                self.status = "未检测到可用的文件系统";
+                self.status = "文件系统尚未就绪，正在重试";
+                self.retry_ticks = 30;
             }
         } else if self.reload(port) {
             self.status = "选中程序后按 Enter 运行";
@@ -420,8 +426,11 @@ impl State {
 
     fn refresh(&mut self, port: u64) {
         if self.disk {
-            if !self.reload_disk() {
-                self.status = "未检测到可用的文件系统";
+            if self.reload_disk() {
+                self.retry_ticks = 0;
+            } else {
+                self.status = "文件系统尚未就绪，正在重试";
+                self.retry_ticks = 30;
             }
         } else if !self.reload(port) {
             self.status = "无法连接系统服务";
@@ -1598,6 +1607,7 @@ pub extern "C" fn _start() -> ! {
         modal_path_len: 0,
         modal_name: [0; 57],
         modal_name_len: 0,
+        retry_ticks: 0,
     };
 
     if !st.reload(sys_port) {
@@ -1748,6 +1758,17 @@ pub extern "C" fn _start() -> ! {
                     draw(&mut win, &mut st, accent);
                 }
                 _ => {}
+            }
+        }
+        if st.retry_ticks > 0 {
+            st.retry_ticks -= 1;
+            if st.retry_ticks == 0 {
+                if st.reload_disk() {
+                    st.status = "文件系统已就绪";
+                    draw(&mut win, &mut st, accent);
+                } else {
+                    st.retry_ticks = 30;
+                }
             }
         }
         if ui::poll(sys_port) {

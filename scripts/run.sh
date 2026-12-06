@@ -24,6 +24,25 @@ if [ ! -f out/NOVUS.EFI ]; then
 fi
 cp out/NOVUS.EFI esp/EFI/BOOT/BOOTX64.EFI
 
+# The live root is the system image, not a directory the kernel can read
+# later: the boot stage reads SYSTEM.IMG off this ESP before it exits boot
+# services. Copying only the EFI binary here left the kernel with no root,
+# every file-manager/terminal path lookup failed, and the desktop showed
+# "未检测到可用的文件系统" although the image existed in out/. Always stage
+# the exact image this build produced, so a stale esp/ cannot make the
+# symptom reappear.
+if [ ! -f out/novus.img ]; then
+    echo "out/novus.img not found. Run 'make' first." >&2
+    exit 1
+fi
+cp out/novus.img esp/SYSTEM.IMG
+
+# The installer template is optional for a live desktop, but carrying it
+# keeps the "安装系统" entry working in a make run session too.
+if [ -f out/esp-tpl.img ]; then
+    cp out/esp-tpl.img esp/ESP.IMG
+fi
+
 # Stage the wallpaper package on the ESP so the live desktop shows a photo
 # rather than a flat colour. The boot stage reads WPAPERS.PKG off the ESP
 # before ExitBootServices; without it the loader falls back to a solid fill.
