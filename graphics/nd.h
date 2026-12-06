@@ -455,6 +455,14 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
 void nd_gradient_v(nd_surface_t *s, nd_rect_t r, nd_color_t top,
                    nd_color_t bottom);
 void nd_shadow(nd_surface_t *s, nd_rect_t r, INT32 spread, UINT8 alpha);
+/* Fluent Design layered shadow: elevations 1-4 for hover/card/menu/window. */
+void nd_shadow_fluent(nd_surface_t *s, nd_rect_t r, INT32 elevation);
+/* Fluent Acrylic wrappers over nd_glass_rect. Opacity/blur read from theme. */
+void nd_acrylic_rect(nd_surface_t *s, nd_rect_t r, INT32 radius);
+void nd_acrylic_title(nd_surface_t *s, nd_rect_t r, INT32 radius);
+void nd_acrylic_overlay(nd_surface_t *s, nd_rect_t r, INT32 radius);
+/* Fluent Mica desktop gradient: base grad + accent tint + noise grain. */
+void nd_mica_rect(nd_surface_t *s, nd_rect_t r);
 void nd_blit(nd_surface_t *dst, INT32 x, INT32 y, const nd_surface_t *src,
              nd_rect_t area);
 void nd_blit_alpha(nd_surface_t *dst, INT32 x, INT32 y,

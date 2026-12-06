@@ -572,7 +572,7 @@ void ng_panel_frame(ng_widget_t *w, int on) {
     return;
   }
   w->u.panel.frame = (on != 0) ? 1u : 0u;
-  w->u.panel.radius = 12u;
+  w->u.panel.radius = NG_CARD_CORNER;
   ng_damage_widget(w);
 }
 
@@ -856,8 +856,8 @@ static void draw_button(ng_widget_t *w) {
     bg = t->ctrl_bg;
     fg = t->text;
   }
-  nd_round_rect(s, w->abs, 6, bg);
-  nd_round_frame(s, w->abs, 6, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u
                      ? (w->state & NG_ST_PRESSED) != 0u ? t->accent
                                                         : t->ctrl_border
@@ -865,7 +865,7 @@ static void draw_button(ng_widget_t *w) {
   if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
     nd_round_frame(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
                               w->abs.h - 4),
-                   4, 1, t->accent);
+                   NG_CONTROL_CORNER - 2, 1, t->accent);
   }
   tw = nd_text_width(w->u.button.text, NG_TEXT_SCALE);
   ty = w->abs.y +
@@ -994,8 +994,8 @@ static void draw_textbox(ng_widget_t *w) {
   UINT32         cell;
   const char    *shown;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
 
   if (w->abs.w <= NG_PAD * 2) {
@@ -1132,8 +1132,8 @@ static void draw_list(ng_widget_t *w) {
   INT32             rows = list_visible_rows(w);
   INT32             i;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
   for (i = 0; i < rows; i++) {
     INT32 idx = w->u.list.top + i;
@@ -1220,8 +1220,8 @@ static void draw_tree(ng_widget_t *w) {
   INT32             skip = w->u.tree.top;
   INT32             i;
 
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
-  nd_round_frame(s, w->abs, 5, 1,
+  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, t->ctrl_bg);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
                  (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
   while (skip-- > 0) {
     idx = tree_next_visible(w, idx);
@@ -1275,7 +1275,7 @@ void ng_draw_caption(nd_surface_t *s, nd_rect_t frame, const ng_theme_t *t,
     int       hot = (hovered == (INT32)i + 1);
 
     if (hot) {
-      nd_fill_rect(s, b, is_close ? ND_RGB(0xC4, 0x2B, 0x1C) : t->ctrl_hover);
+      nd_fill_rect(s, b, is_close ? nd_tokens()->danger : t->ctrl_hover);
     }
     if (is_close) {
       INT32 c = b.x + bw / 2;
@@ -1299,26 +1299,21 @@ static void draw_window(ng_widget_t *w) {
   const ng_theme_t *t = &g_ctx.theme;
   nd_color_t        title_bg;
 
-  nd_shadow(s, w->abs, NG_SHADOW_SPREAD, 42);
-  nd_round_rect(s, w->abs, 10, t->win_bg);
+  nd_shadow_fluent(s, w->abs, 4);
+  nd_acrylic_rect(s, w->abs, NG_WINDOW_CORNER);
 
-  title_bg = (w->state & NG_ST_DRAG) != 0u ? t->win_title : t->win_title;
+  title_bg = (w->state & (NG_ST_DRAG | NG_ST_FOCUS)) != 0u ? t->win_title
+                                                           : t->win_title_dim;
   {
-    INT32 i;
-    /* Rounded top: a radius-10 corner curve, row by row. */
-    static const INT32 corner[10] = {10, 7, 5, 4, 3, 2, 2, 1, 1, 1};
-
-    for (i = 0; i < NG_TITLE_H && i < w->abs.h; i++) {
-      INT32 inset = (i < 10) ? corner[i] : 0;
-
-      nd_fill_rect(s, nd_rect(w->abs.x + inset, w->abs.y + i,
-                              w->abs.w - inset * 2, 1),
-                   title_bg);
-    }
+    nd_rect_t title_r = nd_rect(w->abs.x, w->abs.y, w->abs.w, NG_TITLE_H);
+    nd_surface_set_clip(s, title_r);
+    nd_acrylic_title(s, title_r, NG_WINDOW_CORNER);
+    nd_round_rect(s, title_r, NG_WINDOW_CORNER, title_bg);
+    nd_surface_set_clip(s, g_ctx.surf->clip);
   }
   nd_hline(s, w->abs.x + 1, w->abs.x + w->abs.w - 2,
            w->abs.y + NG_TITLE_H - 1, t->win_border);
-  nd_round_frame(s, w->abs, 10, 1, t->win_border);
+  nd_round_frame(s, w->abs, NG_WINDOW_CORNER, 1, t->win_border);
 
   nd_text(s, w->abs.x + 12,
           w->abs.y + (NG_TITLE_H - (INT32)nd_text_height(w->u.window.title, 2)) / 2,
@@ -1553,8 +1548,8 @@ static void draw_menu(ng_widget_t *w) {
   INT32 yy = w->abs.y + 4;
   UINT32 i;
 
-  nd_glass_rect(s, w->abs, 8, t->ctrl_bg, 196u, 4u);
-  nd_round_frame(s, w->abs, 8, 1, t->win_border);
+  nd_acrylic_overlay(s, w->abs, NG_CONTROL_CORNER);
+  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1, t->win_border);
   if (w->abs.h > 10) {
     nd_fill_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 4, 2,
                             w->abs.h - 8), t->accent);
@@ -1577,7 +1572,7 @@ static void draw_menu(ng_widget_t *w) {
     }
     if (label != 0 && label[0] != '\0') {
       nd_color_t fg = (flags & NG_MENU_DISABLED) != 0u ? t->text_dim
-                    : (flags & NG_MENU_DANGER) != 0u ? ND_RGB(0xC4, 0x2B, 0x1C)
+                    : (flags & NG_MENU_DANGER) != 0u ? nd_tokens()->danger
                                                      : t->text;
       nd_text(s, w->abs.x + 16, yy + 5, label, fg, 1);
     }
@@ -1588,8 +1583,10 @@ static void draw_menu(ng_widget_t *w) {
 static void draw_self(ng_widget_t *w) {
   switch (w->type) {
   case NG_DESKTOP:
-    /* Photo wallpaper when one is decoded, a flat design-token colour
-     * otherwise (no package on the medium, or a decode failure). */
+    /* Photo wallpaper when one is decoded, Fluent Mica gradient otherwise.
+     * Mica is painted first so a decoded image overrides it, giving both
+     * a consistent three-layer look when there is no wallpaper package. */
+    nd_mica_rect(g_ctx.surf, w->abs);
     nd_wallpaper_paint(g_ctx.surf, &w->abs, g_ctx.theme.desktop_top,
                       g_ctx.theme.desktop_bottom);
     break;
@@ -1599,11 +1596,9 @@ static void draw_self(ng_widget_t *w) {
   case NG_PANEL:
     if (w->u.panel.radius != 0u) {
       if (w->u.panel.frame != 0u) {
-        /* Floating shell surfaces (dock, start, quick settings) are glass:
-         * the wallpaper behind them is sampled and tinted by the panel
-         * colour, so the panel reads as acrylic instead of a flat card. */
-        nd_glass_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
-                      w->u.panel.color, 188u, 4u);
+        /* Floating shell surfaces (dock, start, quick settings) use Fluent
+         * Acrylic overlay: nearly opaque, glassy enough to feel layered. */
+        nd_acrylic_overlay(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
       } else {
         nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
                       w->u.panel.color);

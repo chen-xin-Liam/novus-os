@@ -556,8 +556,9 @@ pub fn shell(w: &mut wm::Win, cw: i16, ch: i16, title: &str, _accent: u32) {
 
 /// A card: rounded surface with a hairline border.
 pub fn card(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16) {
-    w.round_fill(x, y, cw, ch, 10, card_bg());
-    w.round_frame(x, y, cw, ch, 10, line());
+    let card_r = theme::METRICS.radius_card as u8;
+    w.round_fill(x, y, cw, ch, card_r, card_bg());
+    w.round_frame(x, y, cw, ch, card_r, line());
 }
 
 /// Section label inside a page (12 px, secondary).
@@ -580,11 +581,12 @@ pub fn row(
     selected: bool,
     color: u32,
 ) -> (i16, i16, i16, i16) {
+    let r = theme::METRICS.radius_list_row as u8;
     if selected {
-        w.round_fill(4, y, cw - 8, 26, 5, row_sel());
+        w.round_fill(4, y, cw - 8, 26, r, row_sel());
         w.round_fill(4, y + 5, 3, 16, 1, accent());
     } else {
-        w.round_fill(4, y, cw - 8, 26, 5, row_bg());
+        w.round_fill(4, y, cw - 8, 26, r, row_bg());
     }
     w.text(14, y + 6, if selected { text() } else { color }, label);
     if !value.is_empty() {
@@ -597,7 +599,8 @@ pub fn row(
 /// Rounded primary button. `color` is the fill; the caption colour is
 /// derived so a custom accent stays readable.
 pub fn button(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str, color: u32) -> (i16, i16, i16, i16) {
-    w.round_fill(x, y, bw, bh, 6, color);
+    let r = theme::METRICS.radius_control as u8;
+    w.round_fill(x, y, bw, bh, r, color);
     let tw = width(label);
     w.text(x + (bw - tw) / 2, y + (bh - 14) / 2, on_color(color), label);
     (x, y, bw, bh)
@@ -605,8 +608,9 @@ pub fn button(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str, co
 
 /// Secondary button: surface + hairline, used for cancel/back.
 pub fn ghost(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str) -> (i16, i16, i16, i16) {
-    w.round_fill(x, y, bw, bh, 6, card_bg());
-    w.round_frame(x, y, bw, bh, 6, line());
+    let r = theme::METRICS.radius_control as u8;
+    w.round_fill(x, y, bw, bh, r, card_bg());
+    w.round_frame(x, y, bw, bh, r, line());
     let tw = width(label);
     w.text(x + (bw - tw) / 2, y + (bh - 14) / 2, text(), label);
     (x, y, bw, bh)
@@ -614,8 +618,9 @@ pub fn ghost(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str) -> 
 
 /// Sidebar navigation item: selected gets a soft fill and an accent bar.
 pub fn nav(w: &mut wm::Win, x: i16, y: i16, nw: i16, label: &str, selected: bool) -> (i16, i16, i16, i16) {
+    let r = theme::METRICS.radius_control as u8;
     if selected {
-        w.round_fill(x, y, nw, 32, 6, row_sel());
+        w.round_fill(x, y, nw, 32, r, row_sel());
         w.round_fill(x, y + 7, 3, 18, 1, accent());
         w.text(x + 14, y + 9, text(), label);
     } else {
@@ -627,10 +632,11 @@ pub fn nav(w: &mut wm::Win, x: i16, y: i16, nw: i16, label: &str, selected: bool
 /// Progress bar with a percentage caption.
 pub fn progress(w: &mut wm::Win, x: i16, y: i16, pw: i16, permille: u16) {
     let fill = (pw as i32 * permille as i32 / 1000) as i16;
+    let r = theme::METRICS.radius_progress as u8;
 
-    w.round_fill(x, y, pw, 8, 4, line());
+    w.round_fill(x, y, pw, 8, r, line());
     if fill > 2 {
-        w.round_fill(x, y, fill, 8, 4, accent());
+        w.round_fill(x, y, fill, 8, r, accent());
     }
     let mut buf = [0u8; 8];
     let pct = (permille as u32 + 5) / 10;

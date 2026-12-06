@@ -54,8 +54,16 @@ struct nd_icon_s;
 /* Theme metrics, in pixels at text scale 2. */
 #define NG_TITLE_H  32
 /* Drop shadow falloff around a window, in pixels. Damage for a window has
- * to cover this ring as well as the window rectangle. */
-#define NG_SHADOW_SPREAD 14
+ * to cover this ring as well as the window rectangle. Elevation 4 is the
+ * window-level shadow from the Fluent Design System. */
+#define NG_SHADOW_SPREAD nd_metrics()->shadow_elevation_4
+/* Fluent Design corner radii, read from theme tokens so that one value change
+ * in theme.toml propagates to every control, card and window without hunting. */
+#define NG_WINDOW_CORNER  nd_metrics()->radius_window
+#define NG_CARD_CORNER    nd_metrics()->radius_card
+#define NG_CONTROL_CORNER nd_metrics()->radius_control
+#define NG_PROGRESS_CORNER nd_metrics()->radius_progress
+#define NG_PILL_CORNER    nd_metrics()->radius_pill
 #define NG_BORDER   1
 #define NG_PAD      10
 #define NG_ROW_H    24

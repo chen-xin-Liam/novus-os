@@ -18,6 +18,7 @@
 #include "heap.h"
 #include "nd.h"
 #include "nd_internal.h"
+#include "nd_theme.h"
 #include "nd_font_uni.h"
 #include "nd_lang.h"
 #include "gpu2d.h"
@@ -862,6 +863,179 @@ void nd_shadow(nd_surface_t *s, nd_rect_t r, INT32 spread, UINT8 alpha) {
                   (UINT8)a);
     nd_blend_rect(s, nd_rect(o.x + o.w - 1, o.y + 1, 1, o.h - 2),
                   ND_RGB(0, 0, 0), (UINT8)a);
+  }
+}
+
+/* Fluent Design System layered shadow. A window uses elevation 4 which is
+ * the deepest; menus and context panes use 3, cards in lists use 2,
+ * hover states and tooltips use 1. The two-pass structure keeps the
+ * expensive outer pass thick and short-lived while the cheap inner pass
+ * still paints a hard edge that makes the window feel grounded. */
+void nd_shadow_fluent(nd_surface_t *s, nd_rect_t r, INT32 elevation) {
+  const nd_metrics_t *m;
+  INT32               spread;
+  UINT8               alpha;
+  INT32               second_spread;
+  UINT8               second_alpha;
+
+  if (elevation <= 0) {
+    return;
+  }
+  m = nd_metrics();
+  spread = 0;
+  alpha = 0;
+  second_spread = 0;
+  second_alpha = 0;
+  switch (elevation) {
+    case 1:
+      spread = m->shadow_elevation_1;
+      alpha = 48;
+      second_spread = 0;
+      break;
+    case 2:
+      spread = m->shadow_elevation_2;
+      alpha = 64;
+      second_spread = m->shadow_elevation_1;
+      second_alpha = 32;
+      break;
+    case 3:
+      spread = m->shadow_elevation_3;
+      alpha = 72;
+      second_spread = m->shadow_elevation_2;
+      second_alpha = 40;
+      break;
+    case 4:
+    default:
+      spread = m->shadow_elevation_4;
+      alpha = 42;
+      second_spread = m->shadow_elevation_2;
+      second_alpha = 48;
+      break;
+  }
+  if (second_spread > 0) {
+    nd_shadow(s, r, second_spread, second_alpha);
+  }
+  nd_shadow(s, r, spread, alpha);
+}
+
+/* Windows Fluent Acrylic fill: frosted-glass panel with a tint that comes
+ * from the current theme tokens. Default is the standard surface Acrylic
+ * (opacity from `acrylic_opacity_std`), used for floating panels, menus and
+ * context drawers. */
+void nd_acrylic_rect(nd_surface_t *s, nd_rect_t r, INT32 radius) {
+  const nd_metrics_t *m = nd_metrics();
+  const nd_tokens_t *t = nd_tokens();
+  nd_glass_rect(s, r, radius, t->surface, (UINT8)m->acrylic_opacity_std, 4);
+}
+
+/* Title-bar Acrylic: more translucent than the surface version so that the
+ * window chrome reads as glassy without making the title text hard to read. */
+void nd_acrylic_title(nd_surface_t *s, nd_rect_t r, INT32 radius) {
+  const nd_metrics_t *m = nd_metrics();
+  const nd_tokens_t *t = nd_tokens();
+  nd_glass_rect(s, r, radius, t->surface, (UINT8)m->acrylic_opacity_title, 4);
+}
+
+/* Overlay Acrylic: for start menu and quick-settings. Nearly opaque so that
+ * the content inside stays crisp while the border still feels glassy. */
+void nd_acrylic_overlay(nd_surface_t *s, nd_rect_t r, INT32 radius) {
+  const nd_metrics_t *m = nd_metrics();
+  const nd_tokens_t *t = nd_tokens();
+  nd_glass_rect(s, r, radius, t->surface, (UINT8)m->acrylic_opacity_overlay, 4);
+}
+
+/* Fluent Mica desktop gradient. A three-layer paint: base vertical gradient
+ * from the current theme's canvas_top to canvas_bottom, then a 1-2% tint
+ * of the accent colour, then a very low-power per-pixel noise grain.
+ * This is deliberately cheaper than a sampled Acrylic - it has to run
+ * over the whole desktop every frame. */
+void nd_mica_rect(nd_surface_t *s, nd_rect_t r) {
+  const nd_metrics_t *m = nd_metrics();
+  const nd_tokens_t *t = nd_tokens();
+  INT32               y;
+  INT32               noise_bits;
+  INT32               tint_pct;
+  UINT32              seed;
+
+  if (s == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  noise_bits = (m->mica_noise_strength > 8) ? 8 : m->mica_noise_strength;
+  if (noise_bits < 2) {
+    noise_bits = 2; /* at least 2 bits so the LFSR shift is defined */
+  }
+  tint_pct = m->mica_tint_strength;
+  if (tint_pct > 25) {
+    tint_pct = 25; /* more than 25% accent tint looks muddy */
+  }
+  if (tint_pct < 0) {
+    tint_pct = 0;
+  }
+  if (r.h <= 1) {
+    nd_gradient_v(s, r, t->canvas_top, t->canvas_bottom);
+    return;
+  }
+  seed = 0xA5A5A5A5u ^ (UINT32)(r.w * 2654435761u) ^ (UINT32)(r.h);
+  for (y = 0; y < r.h; y++) {
+    INT32            x;
+    INT32            xlo = 0;
+    INT32            xhi = r.w;
+    nd_color_t       top = t->canvas_top;
+    nd_color_t       bot = t->canvas_bottom;
+    nd_color_t       tint_c = t->accent;
+    INT32            ty = y;
+    INT32            frac = (ty << 16) / (r.h - 1);
+
+    /* Base gradient: canvas_top -> canvas_bottom linearly. */
+    {
+      UINT32 rR = ((UINT32)ND_RED(top) * (65536u - (UINT32)frac) +
+                   (UINT32)ND_RED(bot) * (UINT32)frac) >> 16;
+      UINT32 rG = ((UINT32)ND_GREEN(top) * (65536u - (UINT32)frac) +
+                   (UINT32)ND_GREEN(bot) * (UINT32)frac) >> 16;
+      UINT32 rB = ((UINT32)ND_BLUE(top) * (65536u - (UINT32)frac) +
+                   (UINT32)ND_BLUE(bot) * (UINT32)frac) >> 16;
+      INT32 iR = ((rR * (100u - (UINT32)tint_pct)) +
+                  ((UINT32)ND_RED(tint_c) * (UINT32)tint_pct)) /
+                 100u;
+      INT32 iG = ((rG * (100u - (UINT32)tint_pct)) +
+                  ((UINT32)ND_GREEN(tint_c) * (UINT32)tint_pct)) /
+                 100u;
+      INT32 iB = ((rB * (100u - (UINT32)tint_pct)) +
+                  ((UINT32)ND_BLUE(tint_c) * (UINT32)tint_pct)) /
+                 100u;
+      nd_color_t row = ND_RGB(iR, iG, iB);
+
+      if (r.y + y < s->clip.y || r.y + y >= s->clip.y + s->clip.h) {
+        continue;
+      }
+      if (s->clip.x > r.x) {
+        xlo = s->clip.x - r.x;
+      }
+      if (s->clip.x + s->clip.w < r.x + r.w) {
+        xhi = s->clip.x + s->clip.w - r.x;
+      }
+      for (x = xlo; x < xhi; x++) {
+        /* Per-pixel noise: 0..noise_bits-1 centered at noise_bits/2 so the
+         * grain shifts brightness by at most half its LSB depth. */
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        {
+          INT32 nb = (INT32)((seed >> 27) & ((1u << noise_bits) - 1u)) -
+                     (1 << (noise_bits - 1));
+          INT32 pr = ND_RED(row) + nb;
+          INT32 pg = ND_GREEN(row) + nb;
+          INT32 pb = ND_BLUE(row) + nb;
+          if (pr < 0) pr = 0;
+          if (pr > 255) pr = 255;
+          if (pg < 0) pg = 0;
+          if (pg > 255) pg = 255;
+          if (pb < 0) pb = 0;
+          if (pb > 255) pb = 255;
+          nd_fill_rect(s, nd_rect(r.x + x, r.y + y, 1, 1), ND_RGB(pr, pg, pb));
+        }
+      }
+    }
   }
 }
 

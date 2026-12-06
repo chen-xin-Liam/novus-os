@@ -42,16 +42,37 @@ typedef struct {
   INT32 radius_control;
   INT32 radius_card;
   INT32 radius_pill;
+  INT32 radius_window;
+  INT32 radius_list_row;
+  INT32 radius_progress;
+  INT32 radius_focus_ring;
   INT32 space_xs;
   INT32 space_s;
   INT32 space_m;
   INT32 space_l;
   INT32 space_xl;
+  INT32 space_xxl;
   INT32 control_h;
   INT32 button_h;
   INT32 row_h;
   INT32 title_h;
-  INT32 shadow_spread;
+  INT32 caption_btn_w;
+  INT32 caption_btn_h;
+  INT32 shadow_elevation_1;
+  INT32 shadow_elevation_2;
+  INT32 shadow_elevation_3;
+  INT32 shadow_elevation_4;
+  INT32 acrylic_opacity_std;
+  INT32 acrylic_opacity_title;
+  INT32 acrylic_opacity_overlay;
+  INT32 mica_noise_strength;
+  INT32 mica_tint_strength;
+  INT32 duration_hover_ms;
+  INT32 duration_press_ms;
+  INT32 duration_focus_ms;
+  INT32 duration_open_ms;
+  INT32 duration_close_ms;
+  INT32 duration_window_reveal_frames;
 } nd_metrics_t;
 
 /* Current palette (auto already resolved), metrics, and runtime state. */

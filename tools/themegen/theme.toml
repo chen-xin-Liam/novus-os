@@ -12,22 +12,54 @@
 # the CJK font and the pinyin dictionary).
 
 [meta]
-version = "1.0"
+version = "2.0"
 
 [metrics]
-radius_control = 6
-radius_card = 10
-radius_pill = 18
+# ---- Windows 11 Fluent Design corner radii ----
+radius_control = 6       # buttons, inputs, sliders
+radius_card = 8          # cards, floating panels (was 10; Fluent 8)
+radius_pill = 18         # taskbar pill, capsule buttons, step dots
+radius_window = 12       # window frame (Windows 11 standard)
+radius_list_row = 5      # list row hover/selection blocks
+radius_progress = 4      # progress bar track & fill
+radius_focus_ring = 6    # focus ring corner (follows control)
+
+# ---- Spacing grid (4 px base) ----
 space_xs = 4
 space_s = 8
 space_m = 12
 space_l = 16
 space_xl = 24
+space_xxl = 32
+
+# ---- Sizing ----
 control_h = 32
 button_h = 36
 row_h = 28
 title_h = 32
-shadow_spread = 14
+caption_btn_w = 46       # caption button hit-area width (Win11)
+caption_btn_h = 32       # caption button hit-area height
+
+# ---- Elevation / shadows (Fluent depth 1-4) ----
+shadow_elevation_1 = 1   # subtle hover, tooltip
+shadow_elevation_2 = 4   # cards in lists
+shadow_elevation_3 = 8   # flyouts, context menus
+shadow_elevation_4 = 14  # windows, start menu (primary shadow)
+
+# ---- Acrylic / Mica parameters ----
+acrylic_opacity_std = 80       # standard surface opacity (0-255 scale)
+acrylic_opacity_title = 72     # title bar (more translucent for readability)
+acrylic_opacity_overlay = 90  # overlays (start menu, quick settings)
+mica_noise_strength = 4        # noise LSBs per pixel (1-8)
+mica_tint_strength = 12        # color tint blend % (0-100)
+
+# ---- Motion timing (ms) ----
+duration_hover_ms = 80
+duration_press_ms = 60
+duration_focus_ms = 120
+duration_open_ms = 200
+duration_close_ms = 160
+duration_window_reveal_frames = 8  # ease-out cubic over N frames
 
 [light]
 canvas_top = "#EEF2F8"

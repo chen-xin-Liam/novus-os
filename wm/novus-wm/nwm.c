@@ -41,8 +41,8 @@
 
 #if CONFIG_NOVUS_WM
 
-#define NWM_SHADOW   14
-#define NWM_CORNER   10
+#define NWM_SHADOW   (nd_metrics()->shadow_elevation_4)
+#define NWM_CORNER   12  /* Windows 11 window frame corner radius */
 #define NWM_MIN_W    120
 #define NWM_MIN_H    48
 /* Bottom strip the shell's floating taskbar pill occupies: 56 px of pill
@@ -688,7 +688,7 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
     return; /* minimized */
   }
   nd_surface_set_clip(s, clip);
-  nd_shadow(s, w->rect, NWM_SHADOW, 42);
+  nd_shadow_fluent(s, w->rect, 4);
   vis = nd_rect_intersect(w->rect, clip);
   if (nd_rect_empty(vis)) {
     return;
@@ -712,13 +712,11 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   }
 
   save_corners(s, w->rect);
-  /* Acrylic frame: the wallpaper shows through the title band, while the
-   * client fill below stays opaque for readability. */
-  nd_glass_rect(s, w->rect, 10, t->win_bg, 214u, 6u);
+  /* Fluent Acrylic frame: the wallpaper shows through the window chrome,
+   * while the client fill below stays opaque for readability. */
+  nd_acrylic_rect(s, w->rect, NWM_CORNER);
 
-  /* Title band: the window's own rounded body, clipped to the title rows.
-   * The arc stays antialiased at every radius; the old inset table stepped
-   * in whole pixels and read as a spike at the corners. */
+  /* Title band: Acrylic translucent title bar. */
   title_bg = (g_focus >= 0 && &g_wins[g_focus] == w) ? t->win_title
                                                      : t->win_title_dim;
   if (g_key_flash != 0u && g_key_flash_win == (int)(w - g_wins)) {
@@ -740,8 +738,11 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, nd_rect_intersect(
                             vis, nd_rect(w->rect.x, w->rect.y, w->rect.w,
                                          NWM_TITLE_H)));
-  nd_glass_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
-                10, title_bg, 118u, 6u);
+  nd_acrylic_title(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                   NWM_CORNER);
+  /* Title tint on top of Acrylic */
+  nd_round_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                NWM_CORNER, title_bg);
   nd_hline(s, w->rect.x + 1, w->rect.x + w->rect.w - 2,
            w->rect.y + NWM_TITLE_H - 1, t->win_border);
   nd_text(s, w->rect.x + 12,
@@ -797,7 +798,7 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
    * draw the hairline last so nothing can cut through it. */
   nd_surface_set_clip(s, vis);
   restore_corners(s, vis, w->rect, t->win_bg);
-  nd_round_frame(s, w->rect, 10, 1, t->win_border);
+  nd_round_frame(s, w->rect, NWM_CORNER, 1, t->win_border);
   nd_surface_set_clip(s, vis);
 }
 
