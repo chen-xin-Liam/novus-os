@@ -1,0 +1,79 @@
+name: Precheck
+
+# Developer gate for the Novus OS tree.
+#
+# The five steps below are the five stages of scripts/precheck.py, in the same
+# order and with the same flags as `make precheck`, so a local run and a CI run
+# cannot disagree:
+#
+#   1. 环境准备          environment      toolchain and working-directory preconditions
+#   2. 变更文件识别      changes          list changed paths with type and diff summary
+#   3. 静态分析          static-analysis  pointer/array out-of-bounds check on C sources
+#   4. 文件完整性校验    file-integrity   every path the build system names must exist
+#   5. 综合汇总          summary          aggregate verdict, failed stage, affected files
+#
+# A stage that fails stops the following stages (the summary still runs, marks
+# them BLOCKED and fails the job), so the failing stage and its files are named
+# in the job log, in the annotations and in the uploaded report.
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Scope: 'changed' (default) or 'all' (whole tracked tree)"
+        type: choice
+        options: [changed, all]
+        default: changed
+      base:
+        description: "Diff base revision for scope=changed (default: previous head)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: precheck-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON: python3
+  PRECHECK_SCOPE: ${{ github.event.inputs.scope || 'changed' }}
+  PRECHECK_BASE: ${{ github.event.inputs.base || github.event.before || '' }}
+
+jobs:
+  precheck:
+    name: 代码预检查 (precheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 环境准备 / checkout (full history for the diff base)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 环境准备 (environment)
+        run: make precheck-env
+
+      - name: 变更文件识别 (changes)
+        run: make precheck-changes
+
+      - name: 静态分析 (static-analysis, 含指针非法越界检测)
+        run: make precheck-static
+
+      - name: 文件完整性校验 (file-integrity, 检测缺失文件)
+        run: make precheck-files
+
+      - name: 综合汇总 (summary)
+        if: always()
+        run: make precheck-summary
+
+      - name: 上传检查报告 (upload report)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: precheck-report
+          path: out/ci/precheck/
+          retention-days: 14
+          if-no-files-found: ignore

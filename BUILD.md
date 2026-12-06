@@ -239,8 +239,14 @@ make
 | `make check` | 语法、生成物漂移、仓库卫生、两个 Rust crate `cargo check` |
 | `make check-lint` | clippy/rustfmt 与 `tools/ci/lint-baseline.json` 对比，仅新增问题失败 |
 | `make check-lint-update` | 显式刷新 lint 基线（不要随手用） |
+| `make precheck` | 提交前门禁：环境 → 变更文件 → 静态分析（含指针越界）→ 文件完整性 → 汇总；默认只查变更文件 |
+| `make precheck-all` | 同一流程覆盖整棵已跟踪源码树 |
 | `make smoke` | 构建 live ISO 后跑 300 s 有界无头启动 |
 | `make pipeline` / `make ci` | check → check-lint → build → smoke，写 `out/ci/report.*` |
+
+`make precheck` 与托管 CI 的 Precheck 工作流是同一个脚本、同一套判定，结果写
+`out/ci/precheck/report.{txt,json}`；阶段定义、检查范围、输出格式与退出码见
+[预检查工作流](docs/预检查工作流.md)。
 
 ---
 
@@ -419,14 +425,17 @@ python3 tools/langgen/langgen.py --check
 
 ```mermaid
 flowchart LR
+    P["make precheck"] --> P1["precheck.py<br/>环境 / 变更 / 越界 / 缺失文件 / 汇总"]
     A["make check"] --> A1["ci_check.py<br/>语法 / 漂移 / 卫生 / cargo check"]
     B["make check-lint"] --> B1["ci_lint.py<br/>clippy/rustfmt 基线比对"]
     C["make smoke"] --> C1["ci_smoke.py<br/>300 s 有界无头启动<br/>输出 JSON"]
     A & B & C --> D["make pipeline<br/>ci_pipeline.py"]
     D --> E["out/ci/report.txt"]
+    P --> F["out/ci/precheck/report.{txt,json}"]
 ```
 
-- 仓库**没有托管 CI**；未执行的检查必须在 PR 中明确说明。
+- 托管 CI 目前只跑 precheck（`.github/workflows/precheck.yml`，`push` 与
+  `workflow_dispatch` 触发）；构建、冒烟、真机等检查仍需在本地执行并在 PR 中明确说明。
 - QEMU 冒烟使用临时固件变量和 `-snapshot`，不修改源镜像、不保存测试账户。
 - VNC 只监听 `127.0.0.1:5901`，端口占用会直接失败。
 - 截图基线在 `scripts/baselines/qemu/{disk,no-root}`；缺失或不匹配即失败。普通回归**不得**带 `--update-baseline`，只有 UI 有意变更时才更新并逐张人工核验。

@@ -34,6 +34,10 @@
 #   make install      write that disk image to a device: DEVICE=/dev/sdX
 #   make check        fast source checks (syntax, generated drift, cargo check)
 #   make check-lint   clippy/rustfmt gate against the committed baseline
+#   make precheck     pre-commit gate: environment, changed files, static
+#                     analysis (incl. pointer bounds), file integrity, summary;
+#                     the same five stages the CI Precheck workflow runs
+#   make precheck-all the same five stages over the whole tracked tree
 #   make smoke        300 s bounded QEMU boot of the live ISO
 #   make pipeline     run check, check-lint, build and smoke in order
 #   make clean        remove build/, out/ and esp/
@@ -56,7 +60,8 @@ WINDRES := $(CROSS)windres
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
-else ifneq ($(filter-out clean cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host,$(MAKECMDGOALS)),)
+else ifneq ($(filter-out clean cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
+          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif

@@ -263,7 +263,7 @@ El Torito 的 sector count 只有 16 位、单位 512 字节，因此启动项�
 
 | 改动 | 最小必跑 | 追加验证 |
 |---|---|---|
-| 任意改动 | `make`、`make check-rootfs` | PR 中列出实际执行过的命令 |
+| 任意改动 | `make precheck`、`make`、`make check-rootfs` | PR 中列出实际执行过的命令 |
 | 内核启动、调度、IRQ | 上行 + `bash scripts/irq-selftest.sh` | QEMU 冒烟；必要时 `scripts/irq-qemu-test.ps1` |
 | FS、目录树、镜像打包 | 上行 + `python3 scripts/inspect_img.py out/novus.img` | `make disk-img`、QEMU 冒烟、`scripts/font_smoke.sh` |
 | GUI、主题、字体、IME、多语言 | 上行 + 完整 QEMU 冒烟 | `scripts/wm-churn.sh 4G 20`、生成器 `--check`、截图人工核验 |
@@ -279,6 +279,11 @@ El Torito 的 sector count 只有 16 位、单位 512 字节，因此启动项�
 ### 4.2 标准回归命令
 
 ```sh
+# 提交前门禁（与托管 CI 的 Precheck 工作流同一脚本、同一判定）
+make precheck
+# 需要覆盖未改动文件时（发版/大重构前）
+make precheck-all
+
 # 主机单测/自检
 bash scripts/display-selftest.sh
 bash scripts/irq-selftest.sh
@@ -327,7 +332,7 @@ QEMU 冒烟支持 `QEMU_BIN`、`OVMF_CODE`、`OVMF_VARS` 或 `--qemu`、`--code`
 - `tools/updatesrv/e2e-run.sh`
 - `scripts/run.sh`、`scripts/run-iso.sh`、`scripts/font_smoke.sh`、`scripts/wm-churn.sh`、`scripts/run-install-test.sh`
 
-`qtest.sh` 依次测试 IDE、AHCI、NVMe、USB xHCI，失败不会中断脚本；必须人工查看 `/tmp/b_*.log` 中的 `[MOUNT]` 标记。仓库没有 CI，未执行的检查必须在 PR 描述中明确说明。
+`qtest.sh` 依次测试 IDE、AHCI、NVMe、USB xHCI，失败不会中断脚本；必须人工查看 `/tmp/b_*.log` 中的 `[MOUNT]` 标记。托管 CI 只运行 `make precheck` 的五个阶段（`push` 与 `workflow_dispatch`），构建、冒烟、真机等未执行的检查必须在 PR 描述中明确说明；precheck 的范围、输出与退出码见[预检查工作流](docs/预检查工作流.md)。
 
 ### 4.4 日志、标记与调试入口
 
@@ -707,7 +712,7 @@ A：[SECURITY.md](SECURITY.md) §5 明确列出当前能力边界：CAP 最小�
 A：项目原则是"轻微错误不 panic"。NovusFS/VFS/ext4 自检失败、Merkle 结论异常都会降级继续启动。但**降级不等于通过**——PR 描述里必须写明日志里出现过哪些 WARN。
 
 **Q：贡献者需要跑完所有测试吗？**
-A：按 [§4.1](#41-必跑与按类型追加) 的改动矩阵跑最小必跑项。仓库没有托管 CI，未执行的检查必须在 PR 中明确说明；不要假装跑过。
+A：按 [§4.1](#41-必跑与按类型追加) 的改动矩阵跑最小必跑项。托管 CI 只跑 `make precheck`（`push` / `workflow_dispatch`），构建、冒烟、真机等未执行的检查必须在 PR 中明确说明；不要假装跑过。
 
 ---
 

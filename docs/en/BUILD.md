@@ -163,7 +163,7 @@ New config checklist: declare in Kconfig; default in defconfig; use `#if CONFIG_
 
 ### Validation
 
-`make check` (syntax/drift/hygiene/cargo check), `make check-lint` (clippy/rustfmt baseline), `make check-lint-update` (explicitly refresh baseline), `make smoke` (300 s bounded headless boot), `make pipeline`/`make ci` (check → lint → build → smoke, writes `out/ci/report.*`).
+`make precheck` (environment → changes → static analysis incl. pointer bounds → file integrity → summary; changed files by default, `make precheck-all` for the whole tree), `make check` (syntax/drift/hygiene/cargo check), `make check-lint` (clippy/rustfmt baseline), `make check-lint-update` (explicitly refresh baseline), `make smoke` (300 s bounded headless boot), `make pipeline`/`make ci` (check → lint → build → smoke, writes `out/ci/report.*`). Precheck details: [PRECHECK.md](PRECHECK.md).
 
 ## 6. Build process details
 
@@ -310,7 +310,7 @@ flowchart LR
     D --> E["out/ci/report.txt"]
 ```
 
-No hosted CI — state unexecuted checks in PRs. QEMU smoke uses temp firmware vars and `-snapshot`; VNC only on `127.0.0.1:5901`; baselines in `scripts/baselines/qemu/{disk,no-root}`; missing/mismatch fails; **never** `--update-baseline` in normal regression; UI changes require manual per-image review.
+Hosted CI runs `make precheck` on `push` and `workflow_dispatch` only; build, smoke and hardware checks still need a local run and a note in the PR (see [PRECHECK.md](PRECHECK.md)). QEMU smoke uses temp firmware vars and `-snapshot`; VNC only on `127.0.0.1:5901`; baselines in `scripts/baselines/qemu/{disk,no-root}`; missing/mismatch fails; **never** `--update-baseline` in normal regression; UI changes require manual per-image review.
 
 Security-related build validation: `make`, `check-rootfs`, `nkm-test-module`, `novupkg selftest`, `nkmgen selftest`, `updatesrv selftest`; update/TLS also `tools/updatesrv/e2e-run.sh` then plain `make` to confirm production has no test anchors.
 

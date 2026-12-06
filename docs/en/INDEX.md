@@ -16,6 +16,7 @@
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Layering, boot, kernel, VFS, GUI, network, build flows with Mermaid diagrams |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Hardware, media, filesystem, ABI, language and toolchain compatibility |
 | [BUILD.md](BUILD.md) | Toolchain, targets, images, verification and troubleshooting |
+| [PRECHECK.md](PRECHECK.md) | `make precheck` and the CI Precheck workflow: stages, scope, output, exit codes |
 | [CHANGELOG.md](CHANGELOG.md) | Version history with highlighted ABI BREAKs |
 | [GLOSSARY.md](GLOSSARY.md) | Project-specific terms, abbreviations and filename prefixes |
 | [ABI.md](ABI.md) | Implemented frozen ABI quick reference |
