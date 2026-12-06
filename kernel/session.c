@@ -184,8 +184,20 @@ static int write_record(void) {
    * partition written by an older image may not have it, and a write into a
    * missing directory fails with no explanation, so create the path first:
    * the wizard then works on either layout. */
-  if (vfs_mkdir_path(fs, "/ProgramData/Security") != 0) {
-    return -26;
+  {
+    /* -30 name too long, -31 the backing fs has no mkdir, -32 mkdir itself
+     * refused. They fail for entirely different reasons (a corrupted tree
+     * versus a read-only root), and the wizard shows the number. */
+    int mrc = vfs_mkdir_path(fs, "/ProgramData/Security");
+
+    if (mrc != 0) {
+      switch (mrc) {
+      case -2: return -30;
+      case -3: return -31;
+      case -4: return -32;
+      default: return -33;
+      }
+    }
   }
   {
     /* One code per step, so the wizard can name the branch that refused

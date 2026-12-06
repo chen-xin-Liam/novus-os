@@ -202,7 +202,12 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
  * directory. A caller that wants a file at /A/B/C writes /A/B here first:
  * vfs_write_file only creates the leaf, so on a freshly formatted root
  * (which holds nothing but /Novus) the intermediate directories do not
- * exist and the write fails with a bare -1. */
+ * exist and the write fails with a bare -1.
+ *
+ * Returns 0, or the step that failed: -1 bad argument, -2 a component is
+ * longer than the backend accepts, -3 the backend has no mkdir, -4 mkdir
+ * itself refused. A caller that only sees -1 cannot tell a name-length
+ * problem from a filesystem that has gone read-only. */
 int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
   UINT32      cur;
   const char *p;
@@ -223,7 +228,7 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
     while (*p != '\0' && *p != '/') {
       if (n >= VFS_NAME_MAX) {
         kputs("[VFS] mkdir_path: component too long\n");
-        return -1;
+        return -2;
       }
       comp[n++] = *p;
       p++;
@@ -236,12 +241,12 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
     if (next == 0u) {
       if (fs->mkdir == NULL) {
         kputs("[VFS] mkdir_path: backend has no mkdir\n");
-        return -1;
+        return -3;
       }
       next = fs->mkdir(fs, cur, comp);
       if (next == 0u) {
         kputs("[VFS] mkdir_path: mkdir failed\n");
-        return -1;
+        return -4;
       }
     }
     cur = next;

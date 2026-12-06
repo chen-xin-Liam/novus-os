@@ -402,11 +402,17 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
         -2 => (false, ui::l("账户已存在", "That account already exists")),
         -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later")),
         -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required")),
+        -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted")),
         -5 => (false, ui::l("拒绝访问，无法创建账户", "Access denied: cannot create the account")),
         -26 => (false, ui::l("无法创建账户目录", "Could not create the account directory")),
         -27 => (false, ui::l("账户文件写入失败", "Writing the account file failed")),
         -28 => (false, ui::l("无法创建账户文件", "Could not create the account file")),
         -29 => (false, ui::l("账户目录路径无效", "The account directory path does not resolve")),
+        -30 => (false, ui::l("账户目录名过长", "The account directory name is too long")),
+        -31 => (false, ui::l("文件系统不支持创建目录", "This filesystem cannot create directories")),
+        -32 => (false, ui::l("创建目录被拒绝", "The filesystem refused to create the directory")),
+        -33 => (false, ui::l("创建目录失败：参数", "Creating the directory failed before touching the disk")),
+        -34 => (false, ui::l("系统分区未挂载", "The system partition is not mounted")),
         _ => (false, ui::l("创建失败，请查看系统日志", "Could not create the account; see the log")),
     }
 }
