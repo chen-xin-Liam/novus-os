@@ -1,5 +1,6 @@
 #include "ahci.h"
 #include "blkdev.h"
+#include "irq.h"
 #include "kernel.h"
 #include "mm.h"
 #include "pci.h"
@@ -87,6 +88,9 @@ typedef struct {
   UINT64 block_count;
   int lba48;
   volatile int locked;
+  /* Where the current holder took the lock, so a leak names its caller
+   * instead of only the victim. */
+  UINT64 lock_ra;
   blkdev_t dev;
   char name[8];
 } ahci_port_t;
@@ -334,8 +338,11 @@ static int ahci_write_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
 
 static int ahci_lock(ahci_port_t *p) {
   UINT32 i;
+  UINT64 caller = (UINT64)(UINTN)__builtin_return_address(0);
+
   for (i = 0; i < AHCI_TIMEOUT; i++) {
     if (__sync_lock_test_and_set(&p->locked, 1) == 0) {
+      p->lock_ra = caller;
       return 0;
     }
   }
@@ -343,7 +350,11 @@ static int ahci_lock(ahci_port_t *p) {
     ahci_reported++;
     kputs("[AHCI] port ");
     kputs_hex((UINT64)(p - &ahci_ports[0]));
-    kputs(" lock busy, a transfer never released it\n");
+    kputs(" lock busy, a transfer never released it (held by 0x");
+    kputs_hex(p->lock_ra);
+    kputs(", wanted by 0x");
+    kputs_hex(caller);
+    kputs(")\n");
   }
   return -1;
 }
@@ -352,8 +363,8 @@ static void ahci_unlock(ahci_port_t *p) {
   __sync_lock_release(&p->locked);
 }
 
-static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
-                     void *buffer, int write) {
+static int ahci_xfer_inner(ahci_port_t *p, UINT64 sector, UINTN count,
+                           void *buffer, int write) {
   UINT8 *user;
   UINT32 spb;
   UINT32 block_bytes;
@@ -428,6 +439,26 @@ static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
   return 0;
 }
 
+/* A command sequence must run to its end once the port lock is taken.
+ * The kernel-idle context is disposable: sched_enter_kidle() clears
+ * g_current and builds a fresh frame, and sched_switch_frame() only saves a
+ * frame when g_current is set, so a timer that takes the CPU away from a
+ * half-finished transfer running in that context never comes back to it.
+ * The port lock then stays set forever - which is what a first boot showed:
+ * "[AHCI] lock busy, a transfer never released it" right after the power
+ * sweep ran in the idle context, and every later read of the inode table
+ * failing, so the wizard could not create its account directory. Interrupts
+ * stay off for the whole sequence; each command is bounded by AHCI_TIMEOUT
+ * and by the 128-block cap in the caller, so this is a few milliseconds. */
+static int ahci_xfer(ahci_port_t *p, UINT64 sector, UINTN count,
+                     void *buffer, int write) {
+  UINT64 saved = irq_save();
+  int rc = ahci_xfer_inner(p, sector, count, buffer, write);
+
+  irq_restore(saved);
+  return rc;
+}
+
 static int ahci_blk_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   return ahci_xfer((ahci_port_t *)ctx, sector, count, buf, 0);
 }
@@ -439,9 +470,15 @@ static int ahci_blk_write(void *ctx, UINT64 sector, UINTN count,
 
 static int ahci_blk_flush(void *ctx) {
   ahci_port_t *p = (ahci_port_t *)ctx;
+  UINT64 saved;
   int rc;
 
-  if (p == NULL || ahci_lock(p) != 0) {
+  if (p == NULL) {
+    return -1;
+  }
+  saved = irq_save();
+  if (ahci_lock(p) != 0) {
+    irq_restore(saved);
     return -1;
   }
   /* FLUSH CACHE EXT drains the drive's write cache for the whole device, so
@@ -450,6 +487,7 @@ static int ahci_blk_flush(void *ctx) {
   rc = ahci_issue(p, p->lba48 ? AHCI_CMD_FLUSH_EXT : AHCI_CMD_FLUSH,
                   0, 0, 0, 0);
   ahci_unlock(p);
+  irq_restore(saved);
   return rc;
 }
 
@@ -461,13 +499,20 @@ static int ahci_blk_flush(void *ctx) {
  * no explicit wake-up is needed anywhere above this. */
 static int ahci_blk_powerdown(void *ctx) {
   ahci_port_t *p = (ahci_port_t *)ctx;
+  UINT64 saved;
   int rc;
 
-  if (p == NULL || ahci_lock(p) != 0) {
+  if (p == NULL) {
+    return -1;
+  }
+  saved = irq_save();
+  if (ahci_lock(p) != 0) {
+    irq_restore(saved);
     return -1;
   }
   rc = ahci_issue(p, AHCI_CMD_STANDBY_IMM, 0, 0, 0, 0);
   ahci_unlock(p);
+  irq_restore(saved);
   return rc;
 }
 
