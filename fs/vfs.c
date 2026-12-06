@@ -249,6 +249,12 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
   return 0;
 }
 
+/* Write `len` bytes at offset 0, creating the leaf if it does not exist.
+ * Returns 0, or the step that failed: -1 for a bad argument, -2 when the
+ * parent directory cannot be resolved, -3 when the file cannot be created,
+ * -4 when the write itself comes back short or negative. The caller cannot
+ * tell those apart from a single -1, and "the account could not be saved"
+ * with no branch named is what a bug report cannot use. */
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len) {
   UINT32 ino;
@@ -271,16 +277,32 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
     }
     copy[n] = '\0';
     if (vfs_parent_path(fs, copy, &parent, &leaf) != 0) {
-      return -1;
+      kputs("[VFS] write_file: parent path not found: ");
+      kputs(path);
+      kputs("\n");
+      return -2;
     }
     ino = fs->creat(fs, parent, leaf);
     if (ino == 0u) {
-      return -1;
+      kputs("[VFS] write_file: creat refused: ");
+      kputs(path);
+      kputs("\n");
+      return -3;
     }
   }
   w = fs->write(fs, ino, 0, buf, len);
   if (w != (INT64)len) {
-    return -1;
+    /* A short or failed write is the one error a caller cannot explain on
+     * its own: the fs layer already printed its own branch, this line ties
+     * it to the path and the count. */
+    kputs("[VFS] write_file: write returned ");
+    kputs_hex((UINT64)(w < 0 ? (UINT64)(-w) : (UINT64)w));
+    kputs(w < 0 ? " (negative) for " : " of ");
+    kputs_hex(len);
+    kputs(" bytes: ");
+    kputs(path);
+    kputs("\n");
+    return -4;
   }
   if (fs->sync != NULL) {
     (void)fs->sync(fs);

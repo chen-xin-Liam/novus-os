@@ -185,11 +185,24 @@ static int write_record(void) {
    * missing directory fails with no explanation, so create the path first:
    * the wizard then works on either layout. */
   if (vfs_mkdir_path(fs, "/ProgramData/Security") != 0) {
-    return -25;
+    return -26;
   }
-  if (vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
-                     sizeof(g_record)) != 0) {
-    return -25;
+  {
+    /* One code per step, so the wizard can name the branch that refused
+     * instead of reporting "see the log" - and the log is not always
+     * reachable: the serial sink gives up after its cycle budget and a
+     * graphical boot reaches the wizard long after that. */
+    int wrc = vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
+                             sizeof(g_record));
+
+    if (wrc != 0) {
+      switch (wrc) {
+      case -2: return -29; /* the parent directory did not resolve */
+      case -3: return -28; /* the file could not be created */
+      case -4: return -27; /* the write came back short */
+      default: return -27;
+      }
+    }
   }
   return 0;
 }
