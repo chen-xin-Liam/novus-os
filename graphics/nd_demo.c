@@ -613,7 +613,7 @@ static UINT32       g_menu_win;       /* window the title-bar menu acts on */
 static ng_widget_t *g_menu_shell_win; /* shell demo window, not a WM one */
 static ng_widget_t *g_clock_label;
 static ng_widget_t *g_date_label;
-static ng_widget_t *g_run_dot[6];
+static ng_widget_t *g_run_dot[7];
 static UINT32       g_theme_seen;
 static UINT32       g_lang_seen;
 static char         g_clock[8] = "00:00";
@@ -623,8 +623,9 @@ static char         g_search[48];
 /* Taskbar running indicators follow the scheduler, not a private list:
  * an app started from the start menu lights its dot, one that exits
  * clears it. Names, not table indices - the installer moved the table. */
-static const char *const g_app_names[6] = {"fileman", "taskman", "settings",
-                                           "netman", "nsh", "devmgmt"};
+static const char *const g_app_names[7] = {"fileman", "taskman", "settings",
+                                           "netman", "nsh", "devmgmt",
+                                           "browser"};
 
 /* The dock is one unit: 1 + 2 taskbar buttons + 6 apps + 6 run dots + 2
  * tray icons + 2 clock rows = 19, with room for the dock to grow. */
@@ -790,7 +791,7 @@ static void clock_refresh(void) {
 static void running_refresh(void) {
   UINT32 i;
 
-  for (i = 0; i < 6u; i++) {
+  for (i = 0; i < 7u; i++) {
     if (g_run_dot[i] != 0) {
       ng_show(g_run_dot[i], sched_find_name(g_app_names[i]) != 0);
     }
@@ -1078,6 +1079,12 @@ static void on_launch_devmgmt(ng_ctx_t *ctx, ng_widget_t *w) {
   launch("devmgmt");
 }
 
+static void on_launch_browser(ng_ctx_t *ctx, ng_widget_t *w) {
+  (void)ctx;
+  (void)w;
+  launch("browser");
+}
+
 static void on_about(ng_ctx_t *ctx, ng_widget_t *w) {
   set_status("Novus OS：内核 C + 用户态 Rust，Novus Fluent 桌面");
   on_open_demo(ctx, w);
@@ -1165,6 +1172,7 @@ enum {
   CM_SETTINGS,
   CM_TERMINAL,
   CM_DEVMGR,
+  CM_BROWSER,
   CM_NET,
   CM_SETUP,
   CM_START,
@@ -1202,6 +1210,7 @@ static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
   case CM_TASKS: launch("taskman"); break;
   case CM_SETTINGS: launch("settings"); break;
   case CM_TERMINAL: launch("nsh"); break;
+  case CM_BROWSER: launch("browser"); break;
   case CM_DEVMGR: launch("devmgmt"); break;
   case CM_NET: launch("netman"); break;
   case CM_SETUP: launch("setup"); break;
@@ -1278,9 +1287,9 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
                                     CM_REBOOT, CM_SHUTDOWN};
   static const UINT8 quick_flags[] = {0, 0, 0, NG_MENU_SEPARATOR, 0,
                                       NG_MENU_DANGER};
-  static const char *task_text[] = {"任务管理器", "设置", "刷新桌面"};
-  static const INT32 task_ids[] = {CM_TASKS, CM_SETTINGS, CM_REFRESH};
-  static const UINT8 task_flags[] = {0, 0, 0};
+  static const char *task_text[] = {"任务管理器", "设置", "浏览器", "刷新桌面"};
+  static const INT32 task_ids[] = {CM_TASKS, CM_SETTINGS, CM_BROWSER, CM_REFRESH};
+  static const UINT8 task_flags[] = {0, 0, 0, 0};
   static const char *tray_text[] = {"快速设置", "音量", "网络", "刷新桌面"};
   static const INT32 tray_ids[] = {CM_QUICK, CM_VOLUME, CM_NET, CM_REFRESH};
   static const UINT8 tray_flags[] = {0, 0, 0, 0};
@@ -1327,14 +1336,14 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
     tx = dg.x;
     if (c->mouse_y >= dg.y) {
       if (c->mouse_x <= tx + ng_ui_px(100)) {
-        texts = task_text; values = task_ids; bits = task_flags; count = 3u;
+        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
       } else if (c->mouse_x >= tx + dg.app_x &&
-                 c->mouse_x <= tx + dg.app_x + 6 * dg.step) {
-        texts = task_text; values = task_ids; bits = task_flags; count = 3u;
+                 c->mouse_x <= tx + dg.app_x + 7 * dg.step) {
+        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
       } else if (c->mouse_x >= tx + dg.tray_x) {
         texts = tray_text; values = tray_ids; bits = tray_flags; count = 4u;
       } else {
-        texts = task_text; values = task_ids; bits = task_flags; count = 3u;
+        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
       }
     }
   }
@@ -1735,16 +1744,18 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     }
 
     {
-      static const ng_icon_kind_t kinds[6] = {
+      static const ng_icon_kind_t kinds[7] = {
           NG_ICON_FILES, NG_ICON_TASKS, NG_ICON_SETTINGS, NG_ICON_NET,
-          NG_ICON_TERM, NG_ICON_DEVICES};
-      static const char *const icon_names[6] = {"files", "tasks", "settings",
-                                                "net", "term", "devices"};
-      ng_action_fn acts[6] = {on_launch_files, on_launch_tasks,
+          NG_ICON_TERM, NG_ICON_DEVICES, NG_ICON_SEARCH};
+      static const char *const icon_names[7] = {"files", "tasks", "settings",
+                                                "net", "term", "devices",
+                                                "browser"};
+      ng_action_fn acts[7] = {on_launch_files, on_launch_tasks,
                               on_launch_settings, on_launch_net,
-                              on_launch_terminal, on_launch_devmgmt};
+                              on_launch_terminal, on_launch_devmgmt,
+                              on_launch_browser};
 
-      for (i = 0; i < 6; i++) {
+      for (i = 0; i < 7; i++) {
         INT32        ax = tx + dg.app_x + i * dg.step;
         ng_widget_t *ic = ng_icon(
             ng_create(ctx->root, NG_ICON, ax, icon_y, dg.icon, dg.icon),

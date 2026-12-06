@@ -5,6 +5,7 @@
 #include "nuc.h"
 #include "shared_mem.h"
 #include "../fs/vfs.h"
+#include "blkdev.h"
 #include "nvus_paths.h"
 #include "../lib/novuslib_rs.h"
 #include <stddef.h>
@@ -161,6 +162,8 @@ int session_logged_in(void) { return g_logged_in != 0; }
 
 int session_live(void) { return g_live != 0; }
 
+int session_ready(void) { return g_record_ready != 0; }
+
 /* Start the desktop environment. Split out of session_init() so the boot
  * menu can decide between the desktop and a bare shell before anything is
  * launched. Safe to call once the session is live (or, on an installed
@@ -173,9 +176,22 @@ void session_start_desktop(void) {
 
 static int write_record(void) {
   vfs_fs_t *fs = vfs_root();
-  if (fs == NULL) return -1;
-  return vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
-                        sizeof(g_record));
+
+  if (fs == NULL) {
+    return -24;
+  }
+  /* The account file lives in a directory the formatter seeds. A system
+   * partition written by an older image may not have it, and a write into a
+   * missing directory fails with no explanation, so create the path first:
+   * the wizard then works on either layout. */
+  if (vfs_mkdir_path(fs, "/ProgramData/Security") != 0) {
+    return -25;
+  }
+  if (vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
+                     sizeof(g_record)) != 0) {
+    return -25;
+  }
+  return 0;
 }
 
 /* A user name is any printable UTF-8 text that is not a path component
@@ -207,9 +223,17 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   if (req->op == SESSION_OP_STATUS) return g_record_ready ? 1 : 0;
   /* Mutating session operations are accepted only from the named session
    * manager task; STATUS is intentionally handled before this gate.
-   * That leaves status reads available without granting state changes. */
+   * That leaves status reads available without granting state changes.
+   * First boot is the one exception: the desktop does not exist yet, so
+   * `oobe` runs in its place and must be allowed to create the account.
+   * It may only do SETUP -- login/logout stay with the session task so an
+   * ordinary app cannot flip the logged-in flag. */
   manager = sched_find_name("session");
-  if (manager == NULL || manager->pid != caller_pid) return -5;
+  if (manager == NULL || manager->pid != caller_pid) {
+    task_t *oobe = sched_find_name("oobe");
+    if (oobe == NULL || oobe->pid != caller_pid ||
+        req->op != SESSION_OP_SETUP) return -5;
+  }
   if (req->op == SESSION_OP_LOGOUT) {
     g_logged_in = 0;
     g_failures = 0;
@@ -217,7 +241,8 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     kputs("[SESSION] user logged out\n");
     return 0;
   }
-  if (!username_valid(req) || !password_valid(req)) return -1;
+  if (!username_valid(req)) return -21;
+  if (!password_valid(req)) return -22;
   if (req->op == SESSION_OP_SETUP) {
     if (g_record_ready) return -2;
     if (!vfs_root_persistent()) return -4;
@@ -227,9 +252,12 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     memcpy(g_record.username, req->username, req->name_len + 1u);
     make_salt(caller_pid, g_record.salt);
     derive(g_record.salt, req->username, req->password, g_record.digest);
-    if (write_record() != 0) {
-      memset(&g_record, 0, sizeof(g_record));
-      return -1;
+    {
+      int wrc = write_record();
+      if (wrc != 0) {
+        memset(&g_record, 0, sizeof(g_record));
+        return wrc;
+      }
     }
     g_record_ready = 1;
     g_logged_in = 1;

@@ -333,11 +333,24 @@ static int wal_apply_record(novusfs_fs_t *fs, const wal_entry_t *e,
 /* Public transaction API                                              */
 /* ------------------------------------------------------------------ */
 
+static UINT32 wal_refusals;
+
 UINT64 wal_begin(novusfs_fs_t *fs) {
   UINT64 txid;
-
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || fs->wal_bytes == 0 ||
       fs->wal_active_txid != 0 || fs->next_txid == ~0ull) {
+    if (wal_refusals < 4u) {
+      wal_refusals++;
+      kputs("[WAL ] begin refused corrupt=");
+      kputs_hex(fs ? (UINT64)fs->wal_corrupt : 0xFFu);
+      kputs(" bytes=");
+      kputs_hex(fs ? fs->wal_bytes : 0u);
+      kputs(" active=");
+      kputs_hex(fs ? fs->wal_active_txid : 0u);
+      kputs(" next=");
+      kputs_hex(fs ? fs->next_txid : 0u);
+      kputs("\n");
+    }
     return 0;
   }
   if (fs->next_txid == 0) {

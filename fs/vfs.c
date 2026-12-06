@@ -198,6 +198,57 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
   return (n == (INT64)len) ? 0 : -1;
 }
 
+/* Create every missing component of `path` and leave the last one as a
+ * directory. A caller that wants a file at /A/B/C writes /A/B here first:
+ * vfs_write_file only creates the leaf, so on a freshly formatted root
+ * (which holds nothing but /Novus) the intermediate directories do not
+ * exist and the write fails with a bare -1. */
+int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
+  UINT32      cur;
+  const char *p;
+
+  if (fs == NULL || path == NULL) {
+    return -1;
+  }
+  cur = fs->root;
+  p = path;
+  while (*p != '\0') {
+    char  comp[VFS_NAME_MAX + 1u];
+    UINTN n = 0;
+    UINT32 next;
+
+    while (*p == '/') {
+      p++;
+    }
+    while (*p != '\0' && *p != '/') {
+      if (n >= VFS_NAME_MAX) {
+        kputs("[VFS] mkdir_path: component too long\n");
+        return -1;
+      }
+      comp[n++] = *p;
+      p++;
+    }
+    if (n == 0u) {
+      continue;
+    }
+    comp[n] = '\0';
+    next = fs->lookup(fs, cur, comp);
+    if (next == 0u) {
+      if (fs->mkdir == NULL) {
+        kputs("[VFS] mkdir_path: backend has no mkdir\n");
+        return -1;
+      }
+      next = fs->mkdir(fs, cur, comp);
+      if (next == 0u) {
+        kputs("[VFS] mkdir_path: mkdir failed\n");
+        return -1;
+      }
+    }
+    cur = next;
+  }
+  return 0;
+}
+
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len) {
   UINT32 ino;

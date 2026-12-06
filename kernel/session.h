@@ -35,4 +35,8 @@ void session_start_desktop(void);
  * for and the desktop starts already authenticated. */
 int session_live(void);
 
+/* 1 when a stored account record was loaded, so the machine is installed and
+ * past first run. The first-run guide is only correct when this is 0. */
+int session_ready(void);
+
 #endif

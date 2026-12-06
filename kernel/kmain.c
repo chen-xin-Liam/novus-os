@@ -1630,6 +1630,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
             nwm_repaint_all();
             if (session_live()) {
               session_start_desktop();
+            } else if (!session_ready()) {
+              /* Installed disk with no account: the first-run guide owns the
+               * language, zone, look and the account itself. It falls back to
+               * the plain login form if it cannot start. */
+              kputs("[BOOT] first run: starting the setup guide\n");
+              (void)apps_launch_name("oobe");
             } else {
               (void)apps_launch_name("session");
             }

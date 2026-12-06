@@ -734,6 +734,7 @@ static void sys_session(trap_frame_t *f) {
   session_req_t req;
   INT32 rc;
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    kputs("[TRAP] session: request copy failed\n");
     f->rax = (UINT64)-1;
     return;
   }

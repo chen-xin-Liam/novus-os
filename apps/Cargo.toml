@@ -56,3 +56,11 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[[bin]]
+name = "oobe"
+path = "src/bin/oobe.rs"
+
+[[bin]]
+name = "browser"
+path = "src/bin/browser.rs"

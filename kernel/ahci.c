@@ -93,6 +93,9 @@ typedef struct {
 
 static ahci_port_t ahci_ports[AHCI_MAX_PORTS];
 static UINTN ahci_port_count;
+/* One diagnostic line per port per boot, so a failing command does not flood
+ * the serial log on every retry of the transfer loop. */
+static UINT32 ahci_reported;
 
 static volatile UINT32 *ahci_reg(volatile UINT32 *base, UINT32 offset) {
   return (volatile UINT32 *)((volatile UINT8 *)base + offset);
@@ -238,12 +241,32 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
   for (i = 0; i < AHCI_TIMEOUT; i++) {
     UINT32 is = ahci_read(p->regs, AHCI_PXIS);
     if ((is & AHCI_IS_TFES) != 0) {
-      return -1;
+      goto fail;
     }
     if ((ahci_read(p->regs, AHCI_PXCI) & 1u) == 0) {
       __sync_synchronize();
-      return (ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_ERR) ? -1 : 0;
+      if ((ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_ERR) != 0) {
+        goto fail;
+      }
+      return 0;
     }
+  }
+fail:
+  /* First few failures only: probing empty ports aborts IDENTIFY on each of
+   * them, and that must not hide the interesting command. */
+  if (ahci_reported < 8u) {
+    ahci_reported++;
+    kputs("[AHCI] port ");
+    kputs_hex((UINT64)(p - &ahci_ports[0]));
+    kputs(" cmd ");
+    kputs_hex((UINT64)command);
+    kputs(" failed is ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXIS));
+    kputs(" tfd ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXTFD));
+    kputs(" serr ");
+    kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXSERR));
+    kputs("\n");
   }
   return -1;
 }
@@ -315,6 +338,12 @@ static int ahci_lock(ahci_port_t *p) {
     if (__sync_lock_test_and_set(&p->locked, 1) == 0) {
       return 0;
     }
+  }
+  if (ahci_reported < 8u) {
+    ahci_reported++;
+    kputs("[AHCI] port ");
+    kputs_hex((UINT64)(p - &ahci_ports[0]));
+    kputs(" lock busy, a transfer never released it\n");
   }
   return -1;
 }
