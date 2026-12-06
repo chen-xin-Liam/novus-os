@@ -18,6 +18,10 @@ name: Precheck
 
 on:
   push:
+  # PR 门禁：每次提交到 PR（opened / synchronize / reopened）都跑同一套检查，
+  # 检查范围是该 PR 相对目标分支的改动（base = pull_request.base.sha）。
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       scope:
@@ -40,7 +44,9 @@ concurrency:
 env:
   PYTHON: python3
   PRECHECK_SCOPE: ${{ github.event.inputs.scope || 'changed' }}
-  PRECHECK_BASE: ${{ github.event.inputs.base || github.event.before || '' }}
+  # push: 与上一个 head 比较；pull_request: 与目标分支的 base 提交比较；
+  # 其余情况留空，precheck.py 会退回本地模式。
+  PRECHECK_BASE: ${{ github.event.inputs.base || github.event.pull_request.base.sha || github.event.before || '' }}
 
 jobs:
   precheck:
