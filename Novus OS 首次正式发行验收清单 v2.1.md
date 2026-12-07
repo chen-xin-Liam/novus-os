@@ -1,4 +1,4 @@
-# Novus OS 首次正式发行验收清单 v2\.1（纯 UEFI 版·对标 Windows）
+# Novus OS 首次正式发行验收清单 v2\.1
 
 > 用途：Novus OS 首发公开发行（ISO / Live / qcow2）前的全量验收与放行评审。条目保留 Windows 参考维度，但判定以 Novus 当前实现为准；本修订不预置任何通过标记，未过项仍阻塞发布。
 > 
