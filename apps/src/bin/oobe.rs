@@ -1,0 +1,613 @@
+//! Novus OS first-boot setup (OOBE).
+//!
+//! Runs in place of the login window on a persistent root that has no
+//! account yet: the kernel only starts `session` there, and `session` used to
+//! show a bare "首次启动：创建本地账户" form with two fields. This walks the
+//! same first-run questions a desktop setup does - language, time zone,
+//! appearance, the account - and creates the account last, because
+//! `SESSION_OP_SETUP` starts the desktop as soon as it succeeds.
+//!
+//! Everything written here goes through real services: the language through
+//! SYSINFO_REQ_LANG, the theme mode and accent through SYSINFO_REQ_THEME (the
+//! same values the shell's quick settings read), the time zone through SYS_TZ,
+//! and the account through SESSION_OP_SETUP.
+
+#![no_main]
+#![no_std]
+
+use novus_apps::{ipc, lang, sinfo, sys, ui, wm};
+
+const KEY_BACK: u32 = wm::KEY_BACK;
+const KEY_ENTER: u32 = wm::KEY_ENTER;
+const KEY_TAB: u32 = wm::KEY_TAB;
+
+const DESIGN_W: i16 = 780;
+const DESIGN_H: i16 = 560;
+
+/* Rail geometry, in design pixels. */
+const RAIL_W: i16 = 224;
+const CONTENT_X: i16 = 264;
+const RIGHT_PAD: i16 = 24;
+
+const STEPS: usize = 5;
+const STEP_LABEL: [(&str, &str); STEPS] = [
+    ("语言", "Language"),
+    ("时区", "Time zone"),
+    ("外观", "Appearance"),
+    ("账户", "Account"),
+    ("完成", "Finish"),
+];
+const STEP_COUNT: [(&str, &str); STEPS] = [
+    ("第 1 步，共 5 步", "Step 1 of 5"),
+    ("第 2 步，共 5 步", "Step 2 of 5"),
+    ("第 3 步，共 5 步", "Step 3 of 5"),
+    ("第 4 步，共 5 步", "Step 4 of 5"),
+    ("第 5 步，共 5 步", "Step 5 of 5"),
+];
+const STEP_TITLE: [(&str, &str); STEPS] = [
+    ("选择界面语言", "Choose your language"),
+    ("选择时区", "Choose your time zone"),
+    ("选择外观", "Choose an appearance"),
+    ("创建本地账户", "Create your local account"),
+    ("一切就绪", "You are all set"),
+];
+
+/* Accents offered on the appearance page. The first one is the stock accent;
+ * the others are held here, not in the theme table, so picking one is an
+ * override the way the settings swatches are. */
+const ACCENTS: [u32; 5] = [0x2F6FED, 0x0F7B6C, 0x7A4FD0, 0xC0501E, 0xD4A017];
+
+struct State {
+    step: usize,
+    tz: u8,     /* 0 = UTC, 1 = UTC+8 (the two the kernel table holds) */
+    mode: u8,   /* 0 light, 1 dark, 2 follow time */
+    accent: u32,
+    username: [u8; 32],
+    user_len: usize,
+    password: [u8; 64],
+    pass_len: usize,
+    confirm: [u8; 64],
+    conf_len: usize,
+    focus: u8,
+    error: &'static str,
+    err_rc: i64,
+    err_rc2: i64,
+}
+
+/* Signed decimal for the status line. The wizard shows the kernel's return
+ * code next to a failed setup so a bug report names the branch that refused
+ * it instead of a bare "could not create the account". */
+fn rc_text(v: i64, buf: &mut [u8; 12]) -> &str {
+    let neg = v < 0;
+    let mut n = if neg { (-v) as u64 } else { v as u64 };
+    let mut i = buf.len();
+
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    }
+    while n > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg && i > 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("?")
+}
+
+fn as_str(bytes: &[u8], len: usize) -> &str {
+    core::str::from_utf8(&bytes[..len]).unwrap_or("")
+}
+
+fn add_char(buf: &mut [u8], len: &mut usize, key: u32, cap: usize) {
+    if key < 0x20 || key > 0x10FFFF {
+        return;
+    }
+    let Some(ch) = core::char::from_u32(key) else { return };
+    let mut enc = [0u8; 4];
+    let s = ch.encode_utf8(&mut enc);
+
+    if *len + s.len() <= cap {
+        buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
+        *len += s.len();
+    }
+}
+
+fn erase(buf: &mut [u8], len: &mut usize) {
+    if *len > 0 {
+        *len -= 1;
+        while *len > 0 && (buf[*len] & 0xC0) == 0x80 {
+            *len -= 1;
+        }
+        buf[*len] = 0;
+    }
+}
+
+/* ---- geometry ---------------------------------------------------------- */
+
+fn content_w() -> i16 {
+    ui::cw() - ui::px(CONTENT_X) - ui::px(RIGHT_PAD)
+}
+
+fn row_y(i: usize) -> i16 {
+    ui::px(104) + i as i16 * ui::px(64)
+}
+
+fn footer_y() -> i16 {
+    ui::ch() - ui::px(56)
+}
+
+fn back_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), footer_y(), ui::px(104), ui::px(34))
+}
+
+fn next_rect() -> (i16, i16, i16, i16) {
+    let w = ui::px(132);
+    (ui::px(CONTENT_X) + content_w() - w, footer_y(), w, ui::px(34))
+}
+
+fn option_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), row_y(i), content_w(), ui::px(54))
+}
+
+fn accent_rect(i: usize) -> (i16, i16, i16, i16) {
+    let d = ui::px(32);
+    /* Below the three mode cards (row 2 ends at 286), under the "强调色"
+     * caption. These used to sit at y=126, on top of the first card: the
+     * swatches covered 浅色 and every swatch click also landed on that
+     * card, so picking a colour silently also picked the light theme. */
+    (ui::px(CONTENT_X) + 4 + i as i16 * ui::px(48),
+     ui::px(336), d, d)
+}
+
+fn field_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X) + ui::px(112), ui::px(126) + i as i16 * ui::px(52),
+     ui::px(320), ui::px(32))
+}
+
+/* ---- painting ---------------------------------------------------------- */
+
+fn option(w: &mut wm::Win, i: usize, title: &str, sub: &str, sel: bool) {
+    let (x, y, ww, hh) = option_rect(i);
+
+    w.round_fill(x, y, ww, hh, 8, if sel { ui::row_sel() } else { ui::card_bg() });
+    w.round_frame(x, y, ww, hh, 8, if sel { ui::accent() } else { ui::line() });
+    if sel {
+        w.round_fill(x + ui::px(10), y + ui::px(13), ui::px(3), hh - ui::px(26), 1,
+                     ui::accent());
+        w.text(x + ui::px(22), y + ui::px(10), ui::text(), title);
+        if !sub.is_empty() {
+            w.text(x + ui::px(22), y + ui::px(30), ui::dim(), sub);
+        }
+    } else {
+        w.text(x + ui::px(18), y + ui::px(10), ui::text(), title);
+        if !sub.is_empty() {
+            w.text(x + ui::px(18), y + ui::px(30), ui::dim(), sub);
+        }
+    }
+}
+
+fn field(w: &mut wm::Win, i: usize, label: &str, value: &str, masked: bool,
+         focused: bool) {
+    let (x, y, ww, hh) = field_rect(i);
+    let n = value.as_bytes().len().min(64);
+    let stars = [b'*'; 64];
+    let shown = if masked {
+        core::str::from_utf8(&stars[..n]).unwrap_or("")
+    } else {
+        value
+    };
+
+    w.text(ui::px(CONTENT_X), y + ui::px(9), ui::dim(), label);
+    w.fill(x, y, ww, hh, ui::bg());
+    w.frame(x, y, ww, hh, if focused { ui::accent() } else { ui::line() });
+    w.text(x + ui::px(8), y + ui::px(9), ui::text(), shown);
+    if focused {
+        /* The caret stands on the measured width of what the field already
+         * holds (the same measure the terminal uses), so it lines up with the
+         * proportional advances the WM paints instead of a 6 px cell. */
+        let ink = ui::width(shown).max(0);
+
+        w.fill(x + ui::px(8) + ink, y + ui::px(6), ui::px(2), hh - ui::px(12),
+               ui::accent());
+    }
+}
+
+fn draw_rail(w: &mut wm::Win, st: &State) {
+    let cw = ui::cw();
+    let ch = ui::ch();
+
+    w.fill(0, 0, ui::px(RAIL_W), ch, ui::card_bg());
+    w.fill(ui::px(RAIL_W) - 1, 0, 1, ch, ui::line());
+    w.text(ui::px(24), ui::px(26), ui::text(), "Novus OS");
+    w.text(ui::px(24), ui::px(46), ui::dim(), ui::l("首次设置", "First-run setup"));
+    let _ = cw;
+    for i in 0..STEPS {
+        let y = ui::px(150) + i as i16 * ui::px(38);
+        let sel = i == st.step;
+        let done = i < st.step;
+
+        if sel {
+            w.round_fill(ui::px(14), y - ui::px(6), ui::px(RAIL_W) - ui::px(28),
+                         ui::px(32), 6, ui::row_sel());
+        }
+        w.round_fill(ui::px(28), y + ui::px(1), ui::px(18), ui::px(18), 9,
+                     if sel { ui::accent() }
+                     else if done { ui::good() }
+                     else { ui::line() });
+        let n = [b'1' + i as u8];
+        w.text(ui::px(28) + ui::px(6), y + ui::px(4),
+               ui::on_color(if sel { ui::accent() }
+                            else if done { ui::good() }
+                            else { ui::line() }),
+               core::str::from_utf8(&n).unwrap_or(""));
+        w.text(ui::px(56), y + ui::px(4),
+               if sel { ui::text() } else { ui::dim() },
+               ui::l(STEP_LABEL[i].0, STEP_LABEL[i].1));
+    }
+}
+
+fn draw(w: &mut wm::Win, st: &State) {
+    let cw = ui::cw();
+    let ch = ui::ch();
+
+    w.clear();
+    w.fill(0, 0, cw, ch, ui::bg());
+    draw_rail(w, st);
+
+    w.text_big(ui::px(CONTENT_X), ui::px(26), ui::text(),
+               ui::l(STEP_TITLE[st.step].0, STEP_TITLE[st.step].1));
+    w.text(ui::px(CONTENT_X), ui::px(60), ui::dim(),
+           ui::l(STEP_COUNT[st.step].0, STEP_COUNT[st.step].1));
+
+    match st.step {
+        0 => {
+            let zh = lang::get() == lang::ZH;
+            option(w, 0, "简体中文", "中文界面、中文应用文案", zh);
+            option(w, 1, "English", "English interface and app captions", !zh);
+            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(4), ui::dim(),
+                   ui::l("随时可以在设置里切换。", "You can change this later in Settings."));
+        }
+        1 => {
+            option(w, 0, "UTC+00:00 · UTC", ui::l("协调世界时", "Coordinated Universal Time"),
+                   st.tz == 0);
+            option(w, 1, "UTC+08:00 · 北京", ui::l("中国标准时间", "China Standard Time"),
+                   st.tz == 1);
+            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(4), ui::dim(),
+                   ui::l("时区只影响显示，不改变硬件时钟。",
+                         "The zone changes the clock display, not the hardware clock."));
+        }
+        2 => {
+            option(w, 0, ui::l("浅色", "Light"), ui::l("白色窗口和浅色壁纸", "White windows, light wallpaper"),
+                   st.mode == 0);
+            option(w, 1, ui::l("深色", "Dark"), ui::l("深色窗口和深色壁纸", "Dark windows, dark wallpaper"),
+                   st.mode == 1);
+            option(w, 2, ui::l("跟随时间", "Automatic"), ui::l("按当地时间在浅色和深色之间切换",
+                                                              "Switches with the local time of day"),
+                   st.mode == 2);
+            w.text(ui::px(CONTENT_X), ui::px(310), ui::dim(),
+                   ui::l("强调色", "Accent colour"));
+            for i in 0..ACCENTS.len() {
+                let (x, y, d, _) = accent_rect(i);
+                let sel = st.accent == ACCENTS[i];
+                let r = (d / 2) as u8;
+
+                w.round_fill(x, y, d, d, r, ACCENTS[i]);
+                w.round_frame(x, y, d, d, r,
+                              if sel { ui::text() } else { ui::line() });
+                if sel {
+                    let inner = d - ui::px(20);
+
+                    w.round_fill(x + ui::px(10), y + ui::px(10), inner, inner,
+                                 (inner / 2) as u8, ui::on_color(ACCENTS[i]));
+                }
+            }
+        }
+        3 => {
+            field(w, 0, ui::l("用户名", "User name"), as_str(&st.username, st.user_len),
+                  false, st.focus == 0);
+            field(w, 1, ui::l("密码", "Password"), as_str(&st.password, st.pass_len),
+                  true, st.focus == 1);
+            field(w, 2, ui::l("确认密码", "Confirm password"),
+                  as_str(&st.confirm, st.conf_len), true, st.focus == 2);
+            if !st.error.is_empty() {
+                w.text(ui::px(CONTENT_X), row_y(3) + ui::px(4), ui::danger(), st.error);
+            } else {
+                w.text(ui::px(CONTENT_X), row_y(3) + ui::px(4), ui::dim(),
+                       ui::l("密码至少 4 个字符，只保存在本机。",
+                             "At least 4 characters, stored on this machine only."));
+            }
+        }
+        _ => {
+            let lines = [
+                (ui::l("语言", "Language"),
+                 if lang::get() == lang::ZH { "简体中文" } else { "English" }),
+                (ui::l("时区", "Time zone"),
+                 if st.tz == 0 { "UTC+00:00" } else { "UTC+08:00" }),
+                (ui::l("外观", "Appearance"),
+                 match st.mode {
+                     0 => ui::l("浅色", "Light"),
+                     1 => ui::l("深色", "Dark"),
+                     _ => ui::l("跟随时间", "Automatic"),
+                 }),
+                (ui::l("账户", "Account"), as_str(&st.username, st.user_len)),
+            ];
+            for (i, (k, v)) in lines.iter().enumerate() {
+                let y = ui::px(104) + i as i16 * ui::px(38);
+
+                w.text(ui::px(CONTENT_X), y, ui::dim(), k);
+                w.text(ui::px(CONTENT_X) + ui::px(120), y, ui::text(), v);
+            }
+            w.text(ui::px(CONTENT_X), ui::px(280), ui::dim(),
+                   ui::l("按“完成设置”创建账户，随后进入桌面。",
+                         "Finishing creates the account and opens the desktop."));
+            if !st.error.is_empty() {
+                w.text(ui::px(CONTENT_X), ui::px(306), ui::danger(), st.error);
+                if st.err_rc != 0 {
+                    let mut buf = [0u8; 12];
+                    let rc = rc_text(st.err_rc, &mut buf);
+                    w.text(ui::px(CONTENT_X), ui::px(330), ui::dim(), rc);
+                    let mut buf2 = [0u8; 12];
+                    let p = rc_text(st.err_rc2, &mut buf2);
+                    w.text(ui::px(CONTENT_X) + ui::px(60), ui::px(330), ui::dim(), p);
+                }
+            }
+        }
+    }
+
+    if st.step > 0 {
+        ui::ghost(w, back_rect().0, back_rect().1, back_rect().2, back_rect().3,
+                  ui::l("上一步", "Back"));
+    }
+    ui::button(w, next_rect().0, next_rect().1, next_rect().2, next_rect().3,
+               if st.step + 1 == STEPS { ui::l("完成设置", "Finish") }
+               else { ui::l("下一步", "Next") },
+               ui::accent());
+    w.invalidate();
+}
+
+/* ---- actions ----------------------------------------------------------- */
+
+fn validate(st: &mut State) -> bool {
+    st.error = "";
+    if st.user_len < 2 {
+        st.error = ui::l("用户名至少 2 个字符", "Use at least 2 characters");
+        return false;
+    }
+    if st.pass_len < 4 {
+        st.error = ui::l("密码至少 4 个字符", "Use at least 4 characters");
+        return false;
+    }
+    if st.pass_len != st.conf_len
+        || st.password[..st.pass_len] != st.confirm[..st.conf_len] {
+        st.error = ui::l("两次输入的密码不一致", "The two passwords do not match");
+        return false;
+    }
+    true
+}
+
+/* Returns true once the account exists. The kernel starts the desktop from
+ * the setup call itself, so there is nothing left to launch here. */
+fn create_account(st: &mut State) -> (bool, &'static str) {
+    /* STATUS goes through session_handle before its caller gate, so it is a
+     * transport probe: if this fails the service path itself is closed. */
+    let probe = sys::session(0, &st.username, st.user_len, &st.password, st.pass_len);
+    let rc = sys::session(1, &st.username, st.user_len, &st.password, st.pass_len);
+
+    let (ok, msg, known) = match rc {
+        0 => (true, "", true),
+        -2 => (false, ui::l("账户已存在", "That account already exists"), true),
+        -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later"), true),
+        -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required"), true),
+        -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
+        -5 => (false, ui::l("拒绝访问，无法创建账户", "Access denied: cannot create the account"), true),
+        -26 => (false, ui::l("无法创建账户目录", "Could not create the account directory"), true),
+        -27 => (false, ui::l("账户文件写入失败", "Writing the account file failed"), true),
+        -28 => (false, ui::l("无法创建账户文件", "Could not create the account file"), true),
+        -29 => (false, ui::l("账户目录路径无效", "The account directory path does not resolve"), true),
+        -30 => (false, ui::l("账户目录名过长", "The account directory name is too long"), true),
+        -31 => (false, ui::l("文件系统不支持创建目录", "This filesystem cannot create directories"), true),
+        -32 => (false, ui::l("创建目录被拒绝", "The filesystem refused to create the directory"), true),
+        -33 => (false, ui::l("创建目录失败：参数", "Creating the directory failed before touching the disk"), true),
+        -34 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
+        _ => (false, ui::l("创建失败，请查看系统日志", "Could not create the account; see the log"), false),
+    };
+    /* The number is a diagnostic, not something a person reads: it stays on
+     * screen only for a code this build has no sentence for, where it is the
+     * only information there is. */
+    st.err_rc = if known { 0 } else { rc };
+    st.err_rc2 = if known { 0 } else { probe };
+    (ok, msg)
+}
+
+fn next(w: &mut wm::Win, st: &mut State) {
+    match st.step {
+        0 => {
+            /* The language was applied when the card was clicked; advancing
+             * must not touch it. This used to flip the language on "Next",
+             * so picking 简体中文 and pressing 下一步 produced an English
+             * wizard (seen in the first QEMU run of the guide). */
+            st.step = 1;
+        }
+        1 => st.step = 2,
+        2 => st.step = 3,
+        3 => {
+            if validate(st) {
+                st.step = 4;
+            }
+        }
+        _ => {
+            let (ok, msg) = create_account(st);
+            if ok {
+                w.clear();
+                w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
+                w.text(ui::px(32), ui::px(32), ui::text(),
+                       ui::l("正在进入桌面…", "Starting the desktop…"));
+                w.invalidate();
+                sys::sleep_ticks(60);
+                sys::exit(0);
+            }
+            st.error = msg;
+        }
+    }
+}
+
+fn apply_theme(st: &mut State, sys_port: u64) {
+    if sys_port != 0 {
+        if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_MODE, st.mode as u32) {
+            ui::set_palette(t.resolved == 1);
+        }
+    }
+}
+
+fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
+    match st.step {
+        0 => {
+            for i in 0..2 {
+                if ui::inside(option_rect(i), x, y) {
+                    lang::set(if i == 0 { lang::ZH } else { lang::EN });
+                    if sys_port != 0 {
+                        let _ = sinfo::set_lang(sys_port, if i == 0 { lang::ZH } else { lang::EN });
+                    }
+                }
+            }
+        }
+        1 => {
+            for i in 0..2 {
+                if ui::inside(option_rect(i), x, y) {
+                    st.tz = i as u8;
+                    sys::tz_set(if i == 0 { 0 } else { 8 });
+                }
+            }
+        }
+        2 => {
+            for i in 0..3 {
+                if ui::inside(option_rect(i), x, y) {
+                    st.mode = i as u8;
+                    apply_theme(st, sys_port);
+                }
+            }
+            for i in 0..ACCENTS.len() {
+                if ui::inside(accent_rect(i), x, y) {
+                    st.accent = ACCENTS[i];
+                    if sys_port != 0
+                        && sinfo::set_theme(sys_port, sinfo::THEME_ACCENT, ACCENTS[i]).is_some() {
+                        ui::set_accent_rgb(ACCENTS[i]);
+                    }
+                }
+            }
+        }
+        3 => {
+            for i in 0..3 {
+                if ui::inside(field_rect(i), x, y) {
+                    st.focus = i as u8;
+                }
+            }
+        }
+        _ => {}
+    }
+    draw(w, st);
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    sys::write(b"[APP] oobe up\n");
+    let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
+    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, DESIGN_W, DESIGN_H);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H,
+                                        ui::l("首次设置", "First-run setup")) else {
+        sys::exit(2)
+    };
+
+    ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
+    if sys_port != 0 {
+        ui::init(sys_port);
+    }
+    let mut st = State {
+        step: 0,
+        tz: if sys::tz_hours() == 8 { 1 } else { 0 },
+        mode: if ui::is_dark() { 1 } else { 0 },
+        accent: ui::accent(),
+        username: [0; 32],
+        user_len: 0,
+        password: [0; 64],
+        pass_len: 0,
+        confirm: [0; 64],
+        conf_len: 0,
+        focus: 0,
+        error: "",
+        err_rc: 0,
+        err_rc2: 0,
+    };
+
+    draw(&mut win, &st);
+    loop {
+        while let Some(ev) = win.next_event() {
+            match ev {
+                wm::Ev::Close => {
+                    /* The first run cannot be dismissed: no account means no
+                     * desktop to fall back to. */
+                }
+                wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
+                {
+                    if ui::inside(back_rect(), m.x, m.y) {
+                        if st.step > 0 { st.step -= 1; st.error = ""; }
+                        draw(&mut win, &st);
+                    } else if ui::inside(next_rect(), m.x, m.y) {
+                        next(&mut win, &mut st);
+                        draw(&mut win, &st);
+                    } else {
+                        choose(&mut win, &mut st, m.x, m.y, sys_port);
+                    }
+                }
+                wm::Ev::Key(key, _) => {
+                    match key {
+                        KEY_ENTER => {
+                            if st.step == 3 {
+                                if st.focus < 2 { st.focus += 1; }
+                                else { next(&mut win, &mut st); }
+                            } else {
+                                next(&mut win, &mut st);
+                            }
+                        }
+                        KEY_TAB => {
+                            if st.step == 3 { st.focus = (st.focus + 1) % 3; }
+                            else { next(&mut win, &mut st); }
+                        }
+                        KEY_BACK => {
+                            if st.step == 3 {
+                                match st.focus {
+                                    0 => erase(&mut st.username, &mut st.user_len),
+                                    1 => erase(&mut st.password, &mut st.pass_len),
+                                    _ => erase(&mut st.confirm, &mut st.conf_len),
+                                }
+                            }
+                        }
+                        _ => {
+                            if st.step == 3 {
+                                match st.focus {
+                                    0 => add_char(&mut st.username, &mut st.user_len, key, 31),
+                                    1 => add_char(&mut st.password, &mut st.pass_len, key, 63),
+                                    _ => add_char(&mut st.confirm, &mut st.conf_len, key, 63),
+                                }
+                            }
+                        }
+                    }
+                    draw(&mut win, &st);
+                }
+                _ => {}
+            }
+        }
+        if sys_port != 0 && ui::poll(sys_port) {
+            draw(&mut win, &st);
+        }
+        sys::sleep_ticks(1);
+    }
+}

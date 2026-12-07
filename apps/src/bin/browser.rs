@@ -1,0 +1,896 @@
+//! Novus Web: a small document browser over SYS_HTTPS.
+//!
+//! SYS_HTTPS (26) is the kernel's only outbound transport: it resolves the
+//! host, runs a TLS 1.3/1.2 client, writes a GET and copies the raw HTTP
+//! response into the caller's buffer. Everything a browser needs above that -
+//! status parsing, chunked framing, HTML to text, wrapping, scrolling - lives
+//! here in the application, so a broken page can never reach kernel state.
+//!
+//! Wrapping uses `ui::width()`, the same advance table the painter uses: the
+//! face has proportional widths, so a client that guesses 6 px per cell breaks
+//! lines in the wrong place, just like the terminal prompt did.
+
+#![no_main]
+#![no_std]
+
+use novus_apps::{ipc, sinfo, sys, ui, wm};
+
+const KEY_ENTER: u32 = wm::KEY_ENTER;
+const KEY_BACK: u32 = wm::KEY_BACK;
+const KEY_ESC: u32 = wm::KEY_ESC;
+const KEY_UP: u32 = wm::KEY_UP;
+const KEY_DOWN: u32 = wm::KEY_DOWN;
+const KEY_HOME: u32 = wm::KEY_HOME;
+const KEY_END: u32 = wm::KEY_END;
+const KEY_LEFT: u32 = wm::KEY_LEFT;
+const KEY_RIGHT: u32 = wm::KEY_RIGHT;
+
+const DESIGN_W: i16 = 940;
+const DESIGN_H: i16 = 620;
+
+const SYS_HTTPS: u64 = 26;
+const BODY_CAP: usize = 16384;
+const TEXT_CAP: usize = 12000;
+const MAX_LINES: usize = 700;
+const URL_MAX: usize = 200;
+
+/* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 340 bytes,
+ * the host and path NUL-terminated inside their arrays. */
+#[repr(C, packed)]
+struct HttpsReq {
+    host: [u8; 128],
+    path: [u8; 192],
+    port: u16,
+    method: u8,
+    reserved: u8,
+    range_start: u64,
+    range_len: u32,
+    response_cap: u32,
+}
+
+/* The app has one page open; keeping the buffers static keeps a 16 KB
+ * response off the small user stack. */
+static mut RAW: [u8; BODY_CAP] = [0; BODY_CAP];
+static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
+static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
+
+fn raw() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(RAW) as *mut u8, BODY_CAP) }
+}
+
+fn text() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEXT) as *mut u8, TEXT_CAP) }
+}
+
+fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINES) }
+}
+
+struct Page {
+    url: [u8; URL_MAX],
+    url_len: usize,
+    focused: bool,
+    status: &'static str,
+    detail: [u8; 64],
+    detail_len: usize,
+    nlines: usize,
+    scroll: usize,
+    ok: bool,
+}
+
+fn copy_str(dst: &mut [u8], s: &str) -> usize {
+    let n = s.len().min(dst.len() - 1);
+
+    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+    dst[n] = 0;
+    n
+}
+
+/* ---- transport --------------------------------------------------------- */
+
+fn fetch(host: &str, path: &str, out: &mut [u8]) -> i64 {
+    let mut req = HttpsReq {
+        host: [0; 128],
+        path: [0; 192],
+        port: 443,
+        method: 0, /* NOVU_HTTP_GET */
+        reserved: 0,
+        range_start: 0,
+        range_len: 0,
+        response_cap: out.len() as u32,
+    };
+
+    if host.len() >= 128 || path.len() >= 192 {
+        return -2;
+    }
+    req.host[..host.len()].copy_from_slice(host.as_bytes());
+    req.path[..path.len()].copy_from_slice(path.as_bytes());
+    sys::call(SYS_HTTPS, &req as *const HttpsReq as u64, out.as_mut_ptr() as u64,
+              out.len() as u64, 0)
+}
+
+/* "https://host[:port]/path" -> (host, path). The transport is TLS only, so a
+ * bare host is read as https and an http:// URL is refused by the caller. */
+fn split_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    let host = &rest[..end];
+    let path = if end < rest.len() { &rest[end..] } else { "/" };
+
+    if host.is_empty() || host.contains(':') {
+        /* An explicit port would need the port field; the ABI carries one but
+         * nothing in the UI offers changing it, so refuse instead of quietly
+         * connecting to 443. */
+        return None;
+    }
+    Some((host, path))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = 0;
+
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn lower(c: u8) -> u8 {
+    if c.is_ascii_uppercase() { c + 32 } else { c }
+}
+
+fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len()
+        && hay.iter().zip(needle.iter()).all(|(a, b)| lower(*a) == lower(*b))
+}
+
+/* Status line plus a header scan: the body starts after the blank line, and
+ * "transfer-encoding: chunked" has to be decoded before the body is markup. */
+fn parse_head(raw: &[u8]) -> Option<(i32, usize, bool)> {
+    let end = find(raw, b"\r\n\r\n")?;
+    let head = &raw[..end];
+    let mut code = 0i32;
+    let mut i = 0;
+
+    if !starts_ci(head, b"HTTP/") {
+        return None;
+    }
+    while i < head.len() && head[i] != b' ' {
+        i += 1;
+    }
+    while i < head.len() && head[i] == b' ' {
+        i += 1;
+    }
+    while i < head.len() && head[i].is_ascii_digit() {
+        code = code * 10 + (head[i] - b'0') as i32;
+        i += 1;
+    }
+    let chunked = head
+        .split(|c| *c == b'\n')
+        .any(|l| starts_ci(trim_cr(l), b"transfer-encoding:") && contains_ci(l, b"chunked"));
+    Some((code, end + 4, chunked))
+}
+
+fn trim_cr(l: &[u8]) -> &[u8] {
+    if l.last() == Some(&b'\r') { &l[..l.len() - 1] } else { l }
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0;
+
+    while i + needle.len() <= hay.len() {
+        if starts_ci(&hay[i..], needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as u32),
+        b'a'..=b'f' => Some((c - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((c - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/* Chunked bodies are rewrapped in place: the read offset is always ahead of
+ * the write offset, so the move is safe within one buffer. Returns the length
+ * of the decoded body that starts at `start`. */
+fn dechunk(buf: &mut [u8], start: usize, len: usize) -> usize {
+    let mut r = start;
+    let mut w = start;
+    let end = start + len;
+
+    while r < end {
+        let mut size = 0usize;
+        let mut digits = 0;
+
+        while r < end {
+            let c = buf[r];
+            r += 1;
+            if c == b'\r' || c == b'\n' {
+                continue;
+            }
+            match hex_val(c) {
+                Some(v) => {
+                    size = size.wrapping_mul(16).wrapping_add(v as usize);
+                    digits += 1;
+                }
+                None => break,
+            }
+        }
+        if digits == 0 || size == 0 {
+            break;
+        }
+        let take = size.min(end - r);
+        for _ in 0..take {
+            buf[w] = buf[r];
+            w += 1;
+            r += 1;
+        }
+        r += 2; /* the CRLF that closes every chunk */
+    }
+    w - start
+}
+
+/* ---- HTML to text ------------------------------------------------------ */
+
+const BLOCK_TAGS: [&[u8]; 26] = [
+    b"p", b"br", b"div", b"li", b"ul", b"ol", b"tr", b"table", b"section",
+    b"article", b"header", b"footer", b"nav", b"h1", b"h2", b"h3", b"h4",
+    b"h5", b"h6", b"blockquote", b"pre", b"hr", b"form", b"dd", b"dt",
+    b"figure",
+];
+
+fn tag_is(name: &[u8], want: &[u8]) -> bool {
+    name.len() == want.len() && starts_ci(name, want)
+}
+
+fn push_nl(out: &mut [u8], n: &mut usize) {
+    if *n > 0 && out[*n - 1] != b'\n' && *n + 1 < out.len() {
+        out[*n] = b'\n';
+        *n += 1;
+    }
+}
+
+fn push_byte(out: &mut [u8], n: &mut usize, c: u8) {
+    if *n + 1 < out.len() {
+        out[*n] = c;
+        *n += 1;
+    }
+}
+
+fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
+    /* Entities are short; a miss copies the '&' and lets the text through. */
+    let rest = &src[*i..];
+    let semi = rest.iter().take(12).position(|c| *c == b';');
+
+    if let Some(s) = semi {
+        let name = &rest[1..s];
+        let ch: Option<char> = if let Some(num) = name.strip_prefix(b"#") {
+            if let Some(hex) = num.strip_prefix(b"x").or_else(|| num.strip_prefix(b"X")) {
+                core::str::from_utf8(hex).ok().and_then(|t| u32::from_str_radix(t, 16).ok())
+                    .and_then(char::from_u32)
+            } else {
+                core::str::from_utf8(num).ok().and_then(|t| t.parse::<u32>().ok())
+                    .and_then(char::from_u32)
+            }
+        } else if tag_is(name, b"amp") {
+            Some('&')
+        } else if tag_is(name, b"lt") {
+            Some('<')
+        } else if tag_is(name, b"gt") {
+            Some('>')
+        } else if tag_is(name, b"quot") {
+            Some('"')
+        } else if tag_is(name, b"apos") {
+            Some('\'')
+        } else if tag_is(name, b"nbsp") {
+            Some(' ')
+        } else if tag_is(name, b"mdash") {
+            Some('-')
+        } else if tag_is(name, b"ndash") {
+            Some('-')
+        } else if tag_is(name, b"hellip") {
+            Some('.')
+        } else {
+            None
+        };
+        if let Some(c) = ch {
+            let mut enc = [0u8; 4];
+            for b in c.encode_utf8(&mut enc).as_bytes() {
+                push_byte(out, n, *b);
+            }
+            *i += s + 1;
+            return;
+        }
+    }
+    push_byte(out, n, b'&');
+    *i += 1;
+}
+
+/* A deliberately small reader: skip script/style bodies, drop every tag, keep
+ * the text, turn block elements into line breaks and decode the entities a
+ * plain page actually uses. */
+fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+
+    while i < src.len() {
+        match src[i] {
+            b'<' => {
+                let close = src[i..].iter().position(|c| *c == b'>');
+                let Some(len) = close else { break };
+                let mut name_start = i + 1;
+                if name_start < i + len && (src[name_start] == b'/' || src[name_start] == b'!') {
+                    name_start += 1;
+                }
+                let mut name_end = name_start;
+                while name_end < i + len
+                    && !src[name_end].is_ascii_whitespace() && src[name_end] != b'/'
+                {
+                    name_end += 1;
+                }
+                let name = &src[name_start..name_end];
+                let is_close = i + 1 < src.len() && src[i + 1] == b'/';
+
+                if !is_close && (tag_is(name, b"script") || tag_is(name, b"style")) {
+                    /* Skip to the matching close tag; a page without one ends
+                     * the document rather than dumping code as text. */
+                    let mut j = i + len + 1;
+                    let mut found = false;
+                    while j + 8 <= src.len() {
+                        if src[j] == b'<'
+                            && (starts_ci(&src[j..], b"</script") || starts_ci(&src[j..], b"</style"))
+                        {
+                            if let Some(k) = src[j..].iter().position(|c| *c == b'>') {
+                                i = j + k + 1;
+                                found = true;
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !found {
+                        i = src.len();
+                    }
+                    push_nl(out, &mut n);
+                    continue;
+                }
+                for b in BLOCK_TAGS {
+                    if tag_is(name, b) {
+                        push_nl(out, &mut n);
+                    }
+                }
+                if tag_is(name, b"td") || tag_is(name, b"th") {
+                    push_byte(out, &mut n, b' ');
+                }
+                i += len + 1;
+            }
+            b'&' => decode_entity(src, &mut i, out, &mut n),
+            b'\r' => i += 1,
+            b'\n' | b'\t' | b' ' => {
+                if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
+                    push_byte(out, &mut n, b' ');
+                }
+                i += 1;
+            }
+            c if c < 0x20 => i += 1,
+            c => {
+                push_byte(out, &mut n, c);
+                i += 1;
+            }
+        }
+    }
+    n
+}
+
+/* ---- layout ------------------------------------------------------------ */
+
+fn measured(bytes: &[u8]) -> i16 {
+    ui::width(core::str::from_utf8(bytes).unwrap_or(""))
+}
+
+/* Greedy word wrap against the painter's own measurement. A word that does not
+ * fit on a fresh line is split at a character boundary, so a long URL or a
+ * Chinese run without spaces still makes progress.
+ *
+ * The window is also bounded by the WM's text op: nwm_text_t carries at most
+ * TEXT_MAX (96) bytes, for drawing and for measurement alike. A run longer
+ * than that is measured on its first 96 bytes and painted truncated, which is
+ * how the first build of this page lost the tail of every long paragraph -
+ * the wrapping looked right and the missing text was never a line at all. */
+const LINE_BYTES: usize = 92;
+
+fn utf8_next(src: &[u8], i: usize) -> usize {
+    (i + utf8_len(src[i])).min(src.len())
+}
+
+fn wrap(w: &wm::Win, src: &[u8], width: i16) -> usize {
+    let table = lines();
+    let mut n = 0usize;
+    let mut pos = 0usize;
+
+    while pos < src.len() && n < MAX_LINES {
+        while pos < src.len() && (src[pos] == b' ' || src[pos] == b'\n') {
+            pos += 1;
+        }
+        if pos >= src.len() {
+            break;
+        }
+        let start = pos;
+        /* Walk whole characters up to the op limit; stopping on a byte offset
+         * would leave a partial sequence, and the painter drops the run as
+         * invalid UTF-8 (the whole paragraph came out blank that way). */
+        let mut limit = start;
+        while limit < src.len() {
+            let next = utf8_next(src, limit);
+            if next - start > LINE_BYTES {
+                break;
+            }
+            limit = next;
+            if src[limit - 1] == b'\n' {
+                break;
+            }
+        }
+        let mut ceiling = limit;
+        let mut nl = start;
+        while nl < limit {
+            if src[nl] == b'\n' {
+                ceiling = nl;
+                break;
+            }
+            nl += 1;
+        }
+        let mut end = start;
+        let mut p = start;
+
+        while p < ceiling {
+            if src[p] == b' ' {
+                p += 1;
+                continue;
+            }
+            let ws = p;
+            while p < ceiling && src[p] != b' ' && src[p] != b'\n' {
+                p += 1;
+            }
+            if measured(&src[start..p]) <= width {
+                end = p;
+                continue;
+            }
+            if end == start {
+                /* One word wider than the column: cut it. */
+                let mut cut = ws;
+                let mut q = ws;
+                while q < p {
+                    let next = utf8_next(src, q).min(p);
+                    if measured(&src[start..next]) > width && q > start {
+                        break;
+                    }
+                    cut = next;
+                    q = next;
+                }
+                end = if cut > start { cut } else { utf8_next(src, start) };
+            }
+            break;
+        }
+        if end <= start {
+            end = utf8_next(src, start);
+        }
+        /* A line must not end on an opening quote or bracket. Chinese has no
+         * spaces to break at, so the greedy cut strands "“" or "（" at the
+         * right edge and the next line starts with its closing half (the
+         * about page opened its second line with "前往”"). Pull the break
+         * back one character; if that empties the line the cut stands. */
+        let open = tail_len_open(src, end);
+        if open > 0 && end - open > start {
+            end -= open;
+        }
+        while end < src.len() && src[end] == b' ' {
+            end += 1;
+        }
+        let take = end - start;
+        table[n] = (start as u16, take as u16);
+        n += 1;
+        pos = end;
+    }
+    n
+}
+
+fn utf8_len(c: u8) -> usize {
+    if c < 0x80 { 1 } else if c & 0xE0 == 0xC0 { 2 } else if c & 0xF0 == 0xE0 { 3 } else { 4 }
+}
+
+/* Length of a UTF-8 sequence that must never sit at the end of a line:
+ * “ U+201C, （ U+FF08, 《 U+300A, 「 U+300C. Returns 0 for anything else. */
+fn tail_len_open(src: &[u8], end: usize) -> usize {
+    const OPEN: [&[u8]; 4] = [
+        b"\xe2\x80\x9c",
+        b"\xef\xbc\x88",
+        b"\xe3\x80\x8a",
+        b"\xe3\x80\x8c",
+    ];
+
+    for o in OPEN {
+        if end >= o.len() && &src[end - o.len()..end] == o {
+            return o.len();
+        }
+    }
+    0
+}
+
+/* The status line carries a byte count when the response was a document and
+ * the reason when it was not; the field is 64 bytes and printed as-is. */
+fn set_detail(p: &mut Page, s: &str) {
+    p.detail_len = copy_str(&mut p.detail, s);
+}
+
+fn digits(mut v: u64, out: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    while v > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    n
+}
+
+const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
+<p>\xe8\xbf\x99\xe6\x98\xaf Novus OS \xe7\x9a\x84\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\xe3\x80\x82\
+\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe8\xbe\x93\xe5\x85\xa5 https:// \xe5\xbc\x80\xe5\xa4\xb4\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80\xef\xbc\x8c\
+\xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\x8d\xb3\xe5\x8f\xaf\xe3\x80\x82</p>\
+<ul><li>SYS_HTTPS \xe8\xb4\x9f\xe8\xb4\xa3 DNS \xe3\x80\x81 TLS \xe4\xb8\x8e\xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x91\xe9\x80\x81\xef\xbc\x9b</li>\
+<li>\xe6\x9c\xac\xe9\xa1\xb5\xe5\xb1\x95\xe5\xbc\x80\xe5\xb1\x82\xe5\x9c\xa8\xe5\xba\x94\xe7\x94\xa8\xe5\x86\x85\xef\xbc\x9a\xe7\x8a\xb6\xe6\x80\x81\xe8\xa1\x8c\xe3\x80\x81 chunked \xe8\xa7\xa3\xe7\xa0\x81\xe3\x80\x81 HTML \xe5\x88\xb0\xe6\x96\x87\xe6\x9c\xac\xe3\x80\x81\xe6\x8d\xa2\xe8\xa1\x8c\xe3\x80\x82</li>\
+<li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xef\xbc\x8c Home / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xe3\x80\x82</li></ul>\
+<p>\xe5\xa6\x82\xe6\x9e\x9c\xe7\xbd\x91\xe7\xbb\x9c\xe6\x88\x96\xe8\xaf\x81\xe4\xb9\xa6\xe9\x93\xbe\xe4\xb8\x8d\xe5\x8f\xaf\xe7\x94\xa8\xef\xbc\x8c\
+\xe9\xa1\xb5\xe9\x9d\xa2\xe4\xbc\x9a\xe5\x81\x9c\xe5\x9c\xa8\xe8\xbf\x99\xe9\x87\x8c\xe8\x80\x8c\xe4\xb8\x8d\xe4\xbc\x9a\xe7\xa9\xba\xe7\x99\xbd\xe3\x80\x82</p>";
+
+fn load(w: &mut wm::Win, p: &mut Page) {
+    /* The address is copied out of the page record first: the load then
+     * mutates that record (status, detail, scroll) while the parsed host and
+     * path borrow this stack copy. */
+    let mut ubuf = [0u8; URL_MAX];
+    let un = p.url_len.min(URL_MAX);
+
+    ubuf[..un].copy_from_slice(&p.url[..un]);
+    let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+
+    p.scroll = 0;
+    if let Some(rest) = url.strip_prefix("about:") {
+        let _ = rest;
+        p.ok = true;
+        p.status = ui::l("内置页面", "Built-in page");
+        set_detail(p, "about:novus");
+        let mut t = text();
+        let tl = strip_html(ABOUT, &mut t);
+        p.nlines = wrap(w, &t[..tl], body_w());
+        return;
+    }
+    if !url.starts_with("https://") {
+        p.ok = false;
+        p.status = ui::l("仅支持 https://", "Only https:// is supported");
+        set_detail(p, "");
+        p.nlines = 0;
+        return;
+    }
+    let Some((host, path)) = split_url(url) else {
+        p.ok = false;
+        p.status = ui::l("地址无法解析", "Cannot parse that address");
+        set_detail(p, "");
+        p.nlines = 0;
+        return;
+    };
+
+    p.status = ui::l("正在加载…", "Loading…");
+    set_detail(p, host);
+    draw(w, p);
+
+    let buf = raw();
+    let rc = fetch(host, path, buf);
+
+    if rc < 0 {
+        p.ok = false;
+        p.status = match rc {
+            -2 => ui::l("地址过长", "Address too long"),
+            _ => ui::l("连接失败：网络或证书链不可用", "Connection failed: network or CA bundle"),
+        };
+        p.nlines = 0;
+        return;
+    }
+    let got = rc as usize;
+    let Some((code, body_at, chunked)) = parse_head(&buf[..got]) else {
+        p.ok = false;
+        p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
+        p.nlines = 0;
+        return;
+    };
+    let body_len = if chunked {
+        dechunk(buf, body_at, got - body_at)
+    } else {
+        got - body_at
+    };
+    let mut t = text();
+
+    let tl = strip_html(&buf[body_at..body_at + body_len], &mut t);
+    p.nlines = wrap(w, &t[..tl], body_w());
+    p.ok = code >= 200 && code < 400;
+
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n += digits(code.max(0) as u64, &mut d[n..]);
+    d[n] = b' ';
+    n += 1;
+    n += digits(body_len as u64, &mut d[n..]);
+    d[n] = b' ';
+    n += 1;
+    let n2 = copy_str(&mut d[n..], ui::l("字节", "bytes"));
+    n += n2;
+    d[n] = b' ';
+    n += 1;
+    let hn = host.len().min(48);
+    d[n..n + hn].copy_from_slice(&host.as_bytes()[..hn]);
+    n += hn;
+    p.detail_len = copy_str(&mut p.detail, core::str::from_utf8(&d[..n]).unwrap_or(""));
+    p.status = if p.ok {
+        ui::l("已完成", "Done")
+    } else {
+        ui::l("服务器返回错误", "The server returned an error")
+    };
+}
+
+/* ---- geometry ---------------------------------------------------------- */
+
+fn bar_h() -> i16 {
+    ui::px(44)
+}
+
+fn addr_rect() -> (i16, i16, i16, i16) {
+    (ui::px(12), ui::px(8), ui::cw() - ui::px(12 + 96 + 12 + 12), ui::px(28))
+}
+
+fn go_rect() -> (i16, i16, i16, i16) {
+    let (ax, ay, aw, ah) = addr_rect();
+    (ax + aw + ui::px(8), ay, ui::px(88), ah)
+}
+
+fn body_x() -> i16 {
+    ui::px(16)
+}
+
+fn body_w() -> i16 {
+    ui::cw() - ui::px(32)
+}
+
+fn body_y() -> i16 {
+    bar_h() + ui::px(6)
+}
+
+fn line_h() -> i16 {
+    /* Glyphs are painted at 1x (12 px tall), so a scaled pitch below 14 packs
+     * the lines into each other on a small screen. */
+    let h = ui::px(16);
+
+    if h < 14 { 14 } else { h }
+}
+
+fn visible() -> usize {
+    (((ui::ch() - body_y() - ui::px(10)) / line_h()).max(1)) as usize
+}
+
+/* ---- painting ---------------------------------------------------------- */
+
+fn draw(w: &mut wm::Win, p: &Page) {
+    w.clear();
+    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
+    w.fill(0, 0, ui::cw(), bar_h(), ui::card_bg());
+    w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
+
+    let (ax, ay, aw, ah) = addr_rect();
+    w.fill(ax, ay, aw, ah, ui::bg());
+    w.frame(ax, ay, aw, ah, if p.focused { ui::accent() } else { ui::line() });
+    let url = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
+    /* The address shows its tail: drop characters from the front until it
+     * fits the box and stays inside one text op (the WM carries 96 bytes). */
+    let mut shown = url;
+    while !shown.is_empty()
+        && (ui::width(shown) > aw - ui::px(16) || shown.len() > LINE_BYTES)
+    {
+        shown = &shown[utf8_next(shown.as_bytes(), 0)..];
+    }
+    w.text(ax + ui::px(8), ay + ui::px(7), ui::text(), shown);
+    if p.focused {
+        let ink = ui::width(shown).max(0);
+        w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
+    }
+    let (gx, gy, gw, gh) = go_rect();
+    ui::button(w, gx, gy, gw, gh, ui::l("前往", "Go"), ui::accent());
+
+    if p.nlines == 0 {
+        w.text(body_x(), body_y() + ui::px(8), ui::dim(),
+               if p.status.is_empty() { ui::l("输入地址后按回车", "Type an address and press Enter") }
+               else { p.status });
+        if p.detail_len > 0 {
+            w.text(body_x(), body_y() + ui::px(8) + line_h(), ui::dim(),
+                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+        }
+        w.invalidate();
+        return;
+    }
+
+    let t = text();
+    let table = lines();
+    let per = visible();
+    let mut y = body_y();
+
+    for i in p.scroll..p.nlines.min(p.scroll + per) {
+        let (s, len) = table[i];
+        let chunk = &t[s as usize..(s as usize + len as usize)];
+        w.text(body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
+        y += line_h();
+    }
+    /* Scroll position, right aligned under the last line. */
+    if p.nlines > per {
+        let mut d = [0u8; 32];
+        let mut n = 0;
+        n += digits((p.scroll + 1) as u64, &mut d[n..]);
+        d[n] = b'/';
+        n += 1;
+        n += digits(p.nlines as u64, &mut d[n..]);
+        let s = core::str::from_utf8(&d[..n]).unwrap_or("");
+        w.text(ui::cw() - ui::px(16) - ui::width(s).max(0),
+               ui::ch() - ui::px(14), ui::dim(), s);
+    }
+    /* One status row along the bottom: what happened, then the response
+     * facts. It used to sit at the top right, on top of the Go button. */
+    {
+        let by = ui::ch() - ui::px(14);
+        let sw = ui::width(p.status).max(0);
+        w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
+        if p.detail_len > 0 {
+            w.text(body_x() + sw + ui::px(14), by, ui::dim(),
+                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+        }
+    }
+    w.invalidate();
+}
+
+fn add_char(buf: &mut [u8], len: &mut usize, key: u32, cap: usize) {
+    if key < 0x20 || key > 0x10FFFF {
+        return;
+    }
+    let Some(ch) = core::char::from_u32(key) else { return };
+    let mut enc = [0u8; 4];
+    let s = ch.encode_utf8(&mut enc);
+
+    if *len + s.len() <= cap {
+        buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
+        *len += s.len();
+        buf[*len] = 0;
+    }
+}
+
+fn erase(buf: &mut [u8], len: &mut usize) {
+    if *len > 0 {
+        *len -= 1;
+        while *len > 0 && (buf[*len] & 0xC0) == 0x80 {
+            *len -= 1;
+        }
+        buf[*len] = 0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    sys::write(b"[APP] browser up\n");
+    let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
+    let sys_port = ipc::lookup(sinfo::PORT_NAME).unwrap_or(0);
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, DESIGN_W, DESIGN_H);
+    let Some(mut win) = wm::Win::create(wm_port, wx as i32, wy as i32,
+                                        cw as i32 + 2,
+                                        ch as i32 + wm::FRAME_H,
+                                        ui::l("Novus 浏览器", "Novus Web")) else {
+        sys::exit(2)
+    };
+
+    ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
+    if sys_port != 0 {
+        ui::init(sys_port);
+    }
+    let mut p = Page {
+        url: [0; URL_MAX],
+        url_len: 0,
+        focused: true,
+        status: "",
+        detail: [0; 64],
+        detail_len: 0,
+        nlines: 0,
+        scroll: 0,
+        ok: true,
+    };
+    /* Start on the built-in page: the first frame then proves the whole
+     * strip/wrap/paint path before any network is involved. */
+    p.url_len = copy_str(&mut p.url, "about:novus");
+    load(&mut win, &mut p);
+    draw(&mut win, &p);
+
+    loop {
+        while let Some(ev) = win.next_event() {
+            match ev {
+                wm::Ev::Close => {
+                    let _ = win.destroy();
+                    sys::exit(0);
+                }
+                wm::Ev::Mouse(m) if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT => {
+                    if ui::inside(addr_rect(), m.x, m.y) {
+                        p.focused = true;
+                    } else if ui::inside(go_rect(), m.x, m.y) {
+                        load(&mut win, &mut p);
+                    } else {
+                        p.focused = false;
+                    }
+                    draw(&mut win, &p);
+                }
+                wm::Ev::Key(key, mods) => {
+                    let _ = mods;
+                    match key {
+                        KEY_ENTER => {
+                            load(&mut win, &mut p);
+                        }
+                        KEY_ESC => p.focused = false,
+                        KEY_BACK => {
+                            if p.focused {
+                                erase(&mut p.url, &mut p.url_len);
+                            } else if p.scroll > 0 {
+                                p.scroll -= 1;
+                            }
+                        }
+                        KEY_UP => {
+                            if p.scroll > 0 {
+                                p.scroll -= 1;
+                            }
+                        }
+                        KEY_DOWN => {
+                            if p.scroll + visible() < p.nlines {
+                                p.scroll += 1;
+                            }
+                        }
+                        KEY_HOME => p.scroll = 0,
+                        KEY_END => {
+                            p.scroll = p.nlines.saturating_sub(visible());
+                        }
+                        KEY_LEFT | KEY_RIGHT => {}
+                        _ => {
+                            if p.focused {
+                                add_char(&mut p.url, &mut p.url_len, key, URL_MAX - 1);
+                            }
+                        }
+                    }
+                    draw(&mut win, &p);
+                }
+                _ => {}
+            }
+        }
+        if sys_port != 0 && ui::poll(sys_port) {
+            draw(&mut win, &p);
+        }
+        sys::sleep_ticks(1);
+    }
+}

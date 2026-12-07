@@ -189,21 +189,26 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IFILE);
   if (ino == 0) {
+    kputs("[NOVS] creat: no free inode\n");
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &pdin) != 0) {
+    kputs("[NOVS] creat: parent inode unreadable\n");
     return 0;
   }
   txid = wal_begin(fs);
   if (txid == 0) {
+    kputs("[NOVS] creat: wal_begin refused\n");
     return 0;
   }
   if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0 ||
       novusfs_inode_write_tx(fs, &pdin, txid) != 0) {
+    kputs("[NOVS] creat: dir_add failed\n");
     wal_abort(fs, txid);
     return 0;
   }
   if (wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] creat: wal_commit failed\n");
     return 0;
   }
   return ino;
@@ -394,21 +399,30 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IDIR);
   if (ino == 0) {
+    kputs("[NOVS] mkdir: no free inode\n");
     return 0;
   }
   if (novusfs_inode_read(fs, ino, &ndin) != 0) {
+    kputs("[NOVS] mkdir: new inode unreadable\n");
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &pdin) != 0) {
+    kputs("[NOVS] mkdir: parent inode unreadable\n");
     return 0;
   }
   txid = wal_begin(fs);
   if (txid == 0) {
+    kputs("[NOVS] mkdir: wal_begin refused\n");
     return 0;
   }
   /* "." and ".." of the new directory, then the entry in the parent. */
-  if (novusfs_dir_init(fs, &ndin, dir_ino, txid) != 0 ||
-      novusfs_dir_add(fs, &pdin, name, ino, txid) != 0) {
+  if (novusfs_dir_init(fs, &ndin, dir_ino, txid) != 0) {
+    kputs("[NOVS] mkdir: dir_init failed\n");
+    wal_abort(fs, txid);
+    return 0;
+  }
+  if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0) {
+    kputs("[NOVS] mkdir: dir_add failed\n");
     wal_abort(fs, txid);
     return 0;
   }
@@ -424,6 +438,7 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
     return 0;
   }
   if (wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] mkdir: wal_commit failed\n");
     return 0;
   }
   return ino;
@@ -459,7 +474,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   }
   txid = wal_begin(fs);
   if (txid == 0) {
-
+    kputs("[NOVS] write: wal_begin refused\n");
     return -1;
   }
   old_size = in.size;
@@ -478,7 +493,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     }
     blk = novusfs_inode_bmap(fs, &in, lblk, 1);
     if (blk == 0) {
-  
+      kputs("[NOVS] write: bmap out of blocks\n");
       wal_abort(fs, txid);
       return -1;
     }
@@ -505,7 +520,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     }
     /* Redo record first: the block itself is only written at commit. */
     if (wal_log_block(fs, txid, blk, fs->blkbuf, NOVUSFS_BLOCK_SIZE) != 0) {
-  
+      kputs("[NOVS] write: wal_log_block failed\n");
       wal_abort(fs, txid);
       return -1;
     }
@@ -518,12 +533,12 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   }
   in.mtime = ++fs->mtime_counter;
   if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
-
+    kputs("[NOVS] write: inode_write_tx failed\n");
     wal_abort(fs, txid);
     return -1;
   }
   if (wal_commit(fs, txid) != 0) {
-
+    kputs("[NOVS] write: wal_commit failed\n");
     return -1;
   }
   return (INT64)done;

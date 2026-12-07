@@ -80,7 +80,13 @@ static task_t *g_reap;
  * able to start a process again. This little stack and the loop below are
  * all that runs in that state - ring 0, no address space of its own. */
 static UINT8 g_kidle_stack[8192] __attribute__((aligned(16)));
+/* How many idle entries have explained themselves. The dump below used to
+ * repeat on every entry, and a desktop that idles between every tick turned
+ * the console into thousands of identical "[SCHED] task" lines - which also
+ * buried any real message the sink still had budget for. The first few
+ * entries carry the information; the rest are silence. */
 static int   g_kidle_reported;
+#define SCHED_KIDLE_REPORTS 4
 
 /* Rotating start index for the round-robin scan. Kept separate from the
  * task ring so a link mistake can never hide a runnable task. */
@@ -333,8 +339,8 @@ static UINT64 sched_kidle_frame(void) {
 /* Enter the kernel idle context: drop the dead task, give the kernel its
  * own page tables back, and return the frame to iretq into. */
 static UINT64 sched_enter_kidle(void) {
-  if (!g_kidle_reported) {
-    g_kidle_reported = 1;
+  if (g_kidle_reported < SCHED_KIDLE_REPORTS) {
+    g_kidle_reported++;
     kputs("[SCHED] no runnable task: kernel idle, desktop keeps running\n");
     sched_dump_tasks();
   }
@@ -629,7 +635,8 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   sched_user_fx = next->fx_state;
   next->state = TASK_RUNNING;
   next->slice = task_slice(next);
-  g_kidle_reported = 0; /* the next idle entry is a new event */
+  /* g_kidle_reported is deliberately not reset here: the entry dump is
+   * counted per boot (see SCHED_KIDLE_REPORTS), not per dispatch. */
 
   /* A dozen lines is enough to see whether the timer is switching tasks
    * or the tasks are only switching themselves. */

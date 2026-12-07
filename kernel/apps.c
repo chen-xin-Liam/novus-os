@@ -42,6 +42,9 @@ static const app_t g_apps[] = {
      * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
     {"hello", k_app_hello, &k_app_hello_len},
     {"imgview", k_app_imgview, &k_app_imgview_len},
+    /* 首次开机引导：持久盘上没有账户时由 kmain 拉起。 */
+    {"oobe", k_app_oobe, &k_app_oobe_len},
+    {"browser", k_app_browser, &k_app_browser_len},
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
@@ -101,7 +104,8 @@ static int name_is(const char *a, const char *b) {
  * being installed has no account yet). Names, not table positions - the
  * setup app shifted every index once already. */
 static int app_is_bootstrap(const char *name) {
-  return name_is(name, "session") || name_is(name, "setup");
+  return name_is(name, "session") || name_is(name, "setup") ||
+         name_is(name, "oobe");
 }
 
 int apps_launch(UINT32 i) {

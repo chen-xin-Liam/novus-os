@@ -219,9 +219,6 @@ static int wal_append_entry(novusfs_fs_t *fs, UINT64 txid, UINT32 type,
     return -1;
   }
   size = wal_entry_size(len);
-  if (wal_make_room(fs, size) != 0) {
-    return -1;
-  }
 
   memset(&e, 0, sizeof(e));
   e.magic = WAL_ENTRY_MAGIC;
@@ -230,6 +227,14 @@ static int wal_append_entry(novusfs_fs_t *fs, UINT64 txid, UINT32 type,
   e.block_no = blk;
   e.data_len = len;
 
+  /* The entry is assembled BEFORE room is made for it. `data` is frequently
+   * fs->scratch - every inode-table and directory record passes it - and
+   * wal_make_room() reads and rewrites parts of the ring through that same
+   * buffer. Copying afterwards logged whatever the reclaimer had left in
+   * scratch instead of the block, so the first transaction after the ring
+   * filled up replayed zeros onto the inode table: a boot that staged
+   * enough apps to wrap the ring then found its own directories gone and
+   * could not create /ProgramData/Security. */
   memcpy(fs->walbuf, &e, WAL_HDR_SIZE);
   if (len > 0 && data != NULL) {
     memcpy(fs->walbuf + WAL_HDR_SIZE, data, len);
@@ -243,6 +248,10 @@ static int wal_append_entry(novusfs_fs_t *fs, UINT64 txid, UINT32 type,
   }
   crc = novus_rs_crc32(0, fs->crcbuf, (UINT64)WAL_CRC_PREFIX + len);
   memcpy(fs->walbuf + WAL_CRC_PREFIX, &crc, sizeof(crc));
+
+  if (wal_make_room(fs, size) != 0) {
+    return -1;
+  }
 
   /* Alignment bytes are included in the ring entry size, but not in the
    * CRC input; the scanner advances over them without interpreting them.
@@ -333,11 +342,24 @@ static int wal_apply_record(novusfs_fs_t *fs, const wal_entry_t *e,
 /* Public transaction API                                              */
 /* ------------------------------------------------------------------ */
 
+static UINT32 wal_refusals;
+
 UINT64 wal_begin(novusfs_fs_t *fs) {
   UINT64 txid;
-
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || fs->wal_bytes == 0 ||
       fs->wal_active_txid != 0 || fs->next_txid == ~0ull) {
+    if (wal_refusals < 4u) {
+      wal_refusals++;
+      kputs("[WAL ] begin refused corrupt=");
+      kputs_hex(fs ? (UINT64)fs->wal_corrupt : 0xFFu);
+      kputs(" bytes=");
+      kputs_hex(fs ? fs->wal_bytes : 0u);
+      kputs(" active=");
+      kputs_hex(fs ? fs->wal_active_txid : 0u);
+      kputs(" next=");
+      kputs_hex(fs ? fs->next_txid : 0u);
+      kputs("\n");
+    }
     return 0;
   }
   if (fs->next_txid == 0) {

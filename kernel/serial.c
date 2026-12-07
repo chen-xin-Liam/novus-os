@@ -53,6 +53,19 @@ static UINT64 g_chars;     /* B-30: characters that went through the sink */
  * is far more than a healthy UART needs for the whole boot, and far less than
  * a pathological one spends in the first few hundred lines. */
 #define SERIAL_BUDGET_CYCLES 1500000000ULL
+/* B-31: the budget above used to mute the sink for the rest of the uptime,
+ * which is exactly wrong for the messages that matter: a filesystem refusing
+ * a write an hour after boot is the one line somebody wanted, and the wizard
+ * that hits it has no console left to say why. After the budget is gone the
+ * port still admits a slow trickle - one character every ~2 ms of TSC, a few
+ * hundred bytes a second - so a late failure prints its short line over a
+ * fraction of a second while a chatty path cannot flood a trapped port. */
+#define SERIAL_TRICKLE_GAP 5000000ULL
+
+static UINT64 g_serial_trickle_next; /* B-31: TSC of the next admitted character */
+/* B-31: a port that never reports THRE is not slow, it is absent. Silence is
+ * the only sane answer there, so the trickle checks this and not the budget. */
+static int    g_serial_dead;
 
 static UINT64 ser_rdtsc(void) {
   UINT32 lo, hi;
@@ -163,6 +176,8 @@ void serial_init(void) {
 
   g_irq_enabled = 0;
   g_serial_quiet = 0;
+  g_serial_dead = 0;
+  g_serial_trickle_next = 0;
   g_io_cost = 0;
   g_rx_head = g_rx_tail = 0;
   g_tx_head = g_tx_tail = 0;
@@ -217,6 +232,7 @@ void serial_init(void) {
         /* Nothing behind the port is draining it: the console is absent, so
          * stop paying for it instead of spinning through the rest of boot. */
         g_serial_quiet = 1;
+        g_serial_dead = 1;
         break;
       }
       io_out8(COM1 + REG_DATA, 0x00);
@@ -257,8 +273,10 @@ static void serial_putc_sync(UINT8 data) {
   if (!serial_wait_thre()) {
     /* A port that never reports THRE used to hold the kernel here, one
      * character at a time, while the screen was still blank. Drop the
-     * character and the sink with it. */
+     * character and the sink with it - and remember that the port itself is
+     * gone, so the post-boot trickle does not walk into the same wait. */
     g_serial_quiet = 1;
+    g_serial_dead = 1;
     return;
   }
   io_out8(COM1 + REG_DATA, data);
@@ -288,7 +306,18 @@ void serial_putc(char c) {
   UINT64 saved;
 
   if (g_serial_quiet) {
-    return;
+    UINT64 now;
+
+    if (g_serial_dead) {
+      return;
+    }
+    /* B-31: the budget is spent, but the sink still owes the operator the
+     * line that explains a failure an hour later. Admit a trickle. */
+    now = ser_rdtsc();
+    if (now < g_serial_trickle_next) {
+      return;
+    }
+    g_serial_trickle_next = now + SERIAL_TRICKLE_GAP;
   }
   saved = irq_save();
   UINT32 next = (g_tx_head + 1u) % SERIAL_QUEUE;

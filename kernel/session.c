@@ -5,6 +5,7 @@
 #include "nuc.h"
 #include "shared_mem.h"
 #include "../fs/vfs.h"
+#include "blkdev.h"
 #include "nvus_paths.h"
 #include "../lib/novuslib_rs.h"
 #include <stddef.h>
@@ -161,6 +162,8 @@ int session_logged_in(void) { return g_logged_in != 0; }
 
 int session_live(void) { return g_live != 0; }
 
+int session_ready(void) { return g_record_ready != 0; }
+
 /* Start the desktop environment. Split out of session_init() so the boot
  * menu can decide between the desktop and a bare shell before anything is
  * launched. Safe to call once the session is live (or, on an installed
@@ -173,9 +176,47 @@ void session_start_desktop(void) {
 
 static int write_record(void) {
   vfs_fs_t *fs = vfs_root();
-  if (fs == NULL) return -1;
-  return vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
-                        sizeof(g_record));
+
+  if (fs == NULL) {
+    return -24;
+  }
+  /* The account file lives in a directory the formatter seeds. A system
+   * partition written by an older image may not have it, and a write into a
+   * missing directory fails with no explanation, so create the path first:
+   * the wizard then works on either layout. */
+  {
+    /* -30 name too long, -31 the backing fs has no mkdir, -32 mkdir itself
+     * refused. They fail for entirely different reasons (a corrupted tree
+     * versus a read-only root), and the wizard shows the number. */
+    int mrc = vfs_mkdir_path(fs, "/ProgramData/Security");
+
+    if (mrc != 0) {
+      switch (mrc) {
+      case -2: return -30;
+      case -3: return -31;
+      case -4: return -32;
+      default: return -33;
+      }
+    }
+  }
+  {
+    /* One code per step, so the wizard can name the branch that refused
+     * instead of reporting "see the log" - and the log is not always
+     * reachable: the serial sink gives up after its cycle budget and a
+     * graphical boot reaches the wizard long after that. */
+    int wrc = vfs_write_file(fs, NVUS_USERS_DB_FILE, &g_record,
+                             sizeof(g_record));
+
+    if (wrc != 0) {
+      switch (wrc) {
+      case -2: return -29; /* the parent directory did not resolve */
+      case -3: return -28; /* the file could not be created */
+      case -4: return -27; /* the write came back short */
+      default: return -27;
+      }
+    }
+  }
+  return 0;
 }
 
 /* A user name is any printable UTF-8 text that is not a path component
@@ -207,9 +248,17 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   if (req->op == SESSION_OP_STATUS) return g_record_ready ? 1 : 0;
   /* Mutating session operations are accepted only from the named session
    * manager task; STATUS is intentionally handled before this gate.
-   * That leaves status reads available without granting state changes. */
+   * That leaves status reads available without granting state changes.
+   * First boot is the one exception: the desktop does not exist yet, so
+   * `oobe` runs in its place and must be allowed to create the account.
+   * It may only do SETUP -- login/logout stay with the session task so an
+   * ordinary app cannot flip the logged-in flag. */
   manager = sched_find_name("session");
-  if (manager == NULL || manager->pid != caller_pid) return -5;
+  if (manager == NULL || manager->pid != caller_pid) {
+    task_t *oobe = sched_find_name("oobe");
+    if (oobe == NULL || oobe->pid != caller_pid ||
+        req->op != SESSION_OP_SETUP) return -5;
+  }
   if (req->op == SESSION_OP_LOGOUT) {
     g_logged_in = 0;
     g_failures = 0;
@@ -217,7 +266,14 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     kputs("[SESSION] user logged out\n");
     return 0;
   }
-  if (!username_valid(req) || !password_valid(req)) return -1;
+  if (!username_valid(req)) {
+    kputs("[SESSION] refused: the name is not acceptable\n");
+    return -21;
+  }
+  if (!password_valid(req)) {
+    kputs("[SESSION] refused: the password is not acceptable\n");
+    return -22;
+  }
   if (req->op == SESSION_OP_SETUP) {
     if (g_record_ready) return -2;
     if (!vfs_root_persistent()) return -4;
@@ -227,9 +283,12 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     memcpy(g_record.username, req->username, req->name_len + 1u);
     make_salt(caller_pid, g_record.salt);
     derive(g_record.salt, req->username, req->password, g_record.digest);
-    if (write_record() != 0) {
-      memset(&g_record, 0, sizeof(g_record));
-      return -1;
+    {
+      int wrc = write_record();
+      if (wrc != 0) {
+        memset(&g_record, 0, sizeof(g_record));
+        return wrc;
+      }
     }
     g_record_ready = 1;
     g_logged_in = 1;
@@ -240,7 +299,19 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   }
   if (req->op != SESSION_OP_LOGIN || !g_record_ready) return -2;
   if (sched_ticks() < g_lock_until) return -3;
-  if (!text_equal(req->username, g_record.username)) goto failed;
+  if (!text_equal(req->username, g_record.username)) {
+    /* Which half failed is the difference between "the account file came back
+     * with a different name" and "the password does not derive the same
+     * digest"; the count only, never the text itself. */
+    UINTN stored = 0;
+    while (g_record.username[stored] != '\0' && stored < SESSION_NAME_MAX) stored++;
+    kputs("[SESSION] login rejected: name typed=");
+    kputs_dec(req->name_len);
+    kputs(" stored=");
+    kputs_dec(stored);
+    kputs("\n");
+    goto failed;
+  }
   derive(g_record.salt, req->username, req->password, digest);
   {
     /* Accumulate every byte difference before branching, avoiding an
@@ -249,7 +320,12 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
     UINT8 diff = 0;
     UINTN i;
     for (i = 0; i < sizeof(digest); i++) diff |= digest[i] ^ g_record.digest[i];
-    if (diff != 0) goto failed;
+    if (diff != 0) {
+      kputs("[SESSION] login rejected: digest, pass_len=");
+      kputs_dec(req->pass_len);
+      kputs("\n");
+      goto failed;
+    }
   }
   memset(digest, 0, sizeof(digest));
   g_logged_in = 1;

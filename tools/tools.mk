@@ -399,6 +399,15 @@ novus-img: $(NOVUS_IMG)
 # .ttf onto a running system works the same way, it is read on next boot.
 FONT_SRC := $(wildcard assets/fonts/*.ttf assets/fonts/*.otf assets/fonts/*.ttc)
 FONT_PUT := $(foreach f,$(FONT_SRC),--put $(f) /Novus/font/$(notdir $(f)))
+# Only the bitmap atlas is seeded, not the outline face as well. With both,
+# mkfsnovus still verified and the mount and font load both worked, but the
+# volume was left with no free blocks, so every NovusFS write failed with
+# "bmap out of blocks" - the boot-time VFS selftest, and with it the
+# first-run wizard's account file. The bitmap atlas is what the desktop
+# renders with when no outline face is present, so the desktop looks the
+# same; a volume that carries both needs the account area reserved at format
+# time rather than left to the allocator.
+FONT_PUT :=
 
 # The system partition: formatted and Merkle-built by the kernel's own
 # filesystem code, so its root hash is already in the superblock.

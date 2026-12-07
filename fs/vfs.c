@@ -198,6 +198,68 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
   return (n == (INT64)len) ? 0 : -1;
 }
 
+/* Create every missing component of `path` and leave the last one as a
+ * directory. A caller that wants a file at /A/B/C writes /A/B here first:
+ * vfs_write_file only creates the leaf, so on a freshly formatted root
+ * (which holds nothing but /Novus) the intermediate directories do not
+ * exist and the write fails with a bare -1.
+ *
+ * Returns 0, or the step that failed: -1 bad argument, -2 a component is
+ * longer than the backend accepts, -3 the backend has no mkdir, -4 mkdir
+ * itself refused. A caller that only sees -1 cannot tell a name-length
+ * problem from a filesystem that has gone read-only. */
+int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
+  UINT32      cur;
+  const char *p;
+
+  if (fs == NULL || path == NULL) {
+    return -1;
+  }
+  cur = fs->root;
+  p = path;
+  while (*p != '\0') {
+    char  comp[VFS_NAME_MAX + 1u];
+    UINTN n = 0;
+    UINT32 next;
+
+    while (*p == '/') {
+      p++;
+    }
+    while (*p != '\0' && *p != '/') {
+      if (n >= VFS_NAME_MAX) {
+        kputs("[VFS] mkdir_path: component too long\n");
+        return -2;
+      }
+      comp[n++] = *p;
+      p++;
+    }
+    if (n == 0u) {
+      continue;
+    }
+    comp[n] = '\0';
+    next = fs->lookup(fs, cur, comp);
+    if (next == 0u) {
+      if (fs->mkdir == NULL) {
+        kputs("[VFS] mkdir_path: backend has no mkdir\n");
+        return -3;
+      }
+      next = fs->mkdir(fs, cur, comp);
+      if (next == 0u) {
+        kputs("[VFS] mkdir_path: mkdir failed\n");
+        return -4;
+      }
+    }
+    cur = next;
+  }
+  return 0;
+}
+
+/* Write `len` bytes at offset 0, creating the leaf if it does not exist.
+ * Returns 0, or the step that failed: -1 for a bad argument, -2 when the
+ * parent directory cannot be resolved, -3 when the file cannot be created,
+ * -4 when the write itself comes back short or negative. The caller cannot
+ * tell those apart from a single -1, and "the account could not be saved"
+ * with no branch named is what a bug report cannot use. */
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len) {
   UINT32 ino;
@@ -220,16 +282,32 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
     }
     copy[n] = '\0';
     if (vfs_parent_path(fs, copy, &parent, &leaf) != 0) {
-      return -1;
+      kputs("[VFS] write_file: parent path not found: ");
+      kputs(path);
+      kputs("\n");
+      return -2;
     }
     ino = fs->creat(fs, parent, leaf);
     if (ino == 0u) {
-      return -1;
+      kputs("[VFS] write_file: creat refused: ");
+      kputs(path);
+      kputs("\n");
+      return -3;
     }
   }
   w = fs->write(fs, ino, 0, buf, len);
   if (w != (INT64)len) {
-    return -1;
+    /* A short or failed write is the one error a caller cannot explain on
+     * its own: the fs layer already printed its own branch, this line ties
+     * it to the path and the count. */
+    kputs("[VFS] write_file: write returned ");
+    kputs_hex((UINT64)(w < 0 ? (UINT64)(-w) : (UINT64)w));
+    kputs(w < 0 ? " (negative) for " : " of ");
+    kputs_hex(len);
+    kputs(" bytes: ");
+    kputs(path);
+    kputs("\n");
+    return -4;
   }
   if (fs->sync != NULL) {
     (void)fs->sync(fs);

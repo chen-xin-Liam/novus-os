@@ -21,8 +21,9 @@ include-dir
     Every ``-I`` directory on the kernel include path exists.
 header-include
     Every ``#include "..."`` in the files under analysis resolves next to the
-    including file, in one of the ``INC`` directories, or in ``build/`` for
-    generated headers.
+    including file, in one of the ``INC`` directories, or is a header the build
+    generates into ``build/`` (the generator rules in the makefiles name it, and
+    the file itself only appears after a build).
 required-file
     The fixed entry points of the repository (makefiles, defconfig, crate
     manifests, the precheck scripts and the workflow itself) exist.
@@ -246,10 +247,30 @@ def resolve_header(
     return Path(header).name in names
 
 
+def generated_header_names() -> set[str]:
+    """Header basenames the build generates into build/.
+
+    xxd turns the app and win32 blobs into `build/*_blobs.h`, and the font and
+    icon generators write their own headers, so these names exist nowhere in a
+    fresh checkout - `make` creates them before the first compile. The
+    `ROOT / "build" / header` candidate in resolve_header() therefore cannot
+    answer for them on CI, where the precheck runs before any build. Reading
+    the makefiles keeps the set honest: a header counts as generated only when
+    a rule names `build/<name>.h`.
+    """
+    names: set[str] = set()
+    for makefile in makefile_paths():
+        text = makefile.read_text(encoding="utf-8", errors="replace")
+        for match in re.finditer(r"build/([\w.+-]+\.h)\b", text):
+            names.add(match.group(1))
+    return names
+
+
 def check_includes(files: list[Path]) -> tuple[list[Finding], int]:
     findings: list[Finding] = []
     include_roots = include_dirs()
     names = tracked_header_names()
+    generated = generated_header_names()
     checked = 0
     for path in files:
         if path.suffix not in {".c", ".h", ".cc", ".cpp", ".hpp"} or not path.is_file():
@@ -266,6 +287,8 @@ def check_includes(files: list[Path]) -> tuple[list[Finding], int]:
                 continue
             header = match.group(1)
             checked += 1
+            if Path(header).name in generated:
+                continue
             if not resolve_header(path, header, include_roots, names):
                 findings.append(Finding(
                     rel, number, "header-include",

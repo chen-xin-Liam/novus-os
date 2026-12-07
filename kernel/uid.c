@@ -55,6 +55,14 @@ UINT32 uid_caps_for(const char *name) {
     /* The login window offers shutdown and reboot. */
     return caps | UID_CAP_SESSION | UID_CAP_POWER;
   }
+  /* The first-boot guide runs *instead of* the session manager (there is no
+   * account to log into yet), so it needs the session capability to create
+   * one. Without it svc.c refuses SYS_SESSION before the request reaches
+   * session_handle and the wizard can only report a generic failure. */
+  if (name[0] == 'o' && name[1] == 'o' && name[2] == 'b' && name[3] == 'e' &&
+      name[4] == '\0') {
+    return caps | UID_CAP_SESSION;
+  }
   /* Settings owns the update page; without UPDATE every button there is
    * refused after the service migration. */
   if (name[0] == 's' && name[1] == 'e' && name[2] == 't' && name[3] == 't' &&

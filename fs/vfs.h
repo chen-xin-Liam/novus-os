@@ -129,6 +129,8 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path);
  * is missing (write only). Both return 0 on success and -1 on failure;
  * the read requires the file to be exactly `len` bytes long. */
 int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len);
+/* Create the missing components of `path` as directories. */
+int vfs_mkdir_path(vfs_fs_t *fs, const char *path);
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len);
 
