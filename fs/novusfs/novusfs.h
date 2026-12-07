@@ -345,6 +345,15 @@ void novusfs_inode_free(novusfs_fs_t *fs, UINT32 ino);
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc);
 
+/* Release every block from logical block `keep_lblks` on: the data blocks,
+ * then any indirect level that has no pointer left. The inode copy is
+ * updated in place (dblock/iblk/diblk/blocks) and the caller persists it;
+ * returns the number of blocks returned to the bitmap. A file that shrinks
+ * without this keeps its tail blocks marked "taken" while no inode names
+ * them - the bitmap can never hand them out again. */
+UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks);
+
 /* ------------------------------------------------------------------ */
 /* dir.c - directories                                                 */
 /* ------------------------------------------------------------------ */

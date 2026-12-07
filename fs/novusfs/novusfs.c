@@ -529,6 +529,16 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   }
 
   if (replace_tail || pos > in.size) {
+    if (pos < in.size) {
+      /* A shorter rewrite ends the file earlier: the blocks past the new end
+       * are about to become unreachable while the bitmap still says they are
+       * taken, so hand them back before the inode records the shorter size.
+       * A staging bank that shrinks on every update would otherwise eat the
+       * volume a block at a time with nothing left to name them. */
+      (void)novusfs_inode_trim(fs, &in,
+                               (pos + NOVUSFS_BLOCK_SIZE - 1u) /
+                                   NOVUSFS_BLOCK_SIZE);
+    }
     in.size = (UINT32)pos;
   }
   in.mtime = ++fs->mtime_counter;

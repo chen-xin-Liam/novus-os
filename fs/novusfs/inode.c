@@ -368,3 +368,166 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
     }
   }
 }
+
+/* Free a pointer block and every data block it names. Used when a whole
+ * indirect level falls outside the new end of the file. */
+static UINT32 drop_pointer_block(novusfs_fs_t *fs, UINT64 blk) {
+  UINT64 *ent = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+  UINT32 dropped = 0;
+
+  if (ent == NULL) {
+    return 0; /* leak a few blocks rather than free somebody else's */
+  }
+  if (novusfs_read_block(fs, blk, ent) == 0) {
+    for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+      if (ent[i] != 0u) {
+        novusfs_balloc_free(fs, ent[i]);
+        dropped++;
+      }
+    }
+  }
+  kfree(ent);
+  novusfs_balloc_free(fs, blk);
+  return dropped + 1u;
+}
+
+UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks) {
+  const UINT64 base1 = (UINT64)NOVUSFS_NDIR;
+  const UINT64 base2 = base1 + (UINT64)NOVUSFS_INDIRECT_CNT;
+  const UINT64 limit = base2 + (UINT64)NOVUSFS_INDIRECT_CNT *
+                                  (UINT64)NOVUSFS_INDIRECT_CNT;
+  UINT32 dropped = 0;
+
+  if (fs == NULL || in == NULL || in->ino == 0u) {
+    return 0;
+  }
+  if (keep_lblks >= limit) {
+    return 0; /* nothing past the largest block this inode can reach */
+  }
+
+  /* Direct pointers: the simple case, one block each. */
+  for (UINT64 i = keep_lblks; i < (UINT64)NOVUSFS_NDIR; i++) {
+    if (in->dblock[i] != 0u) {
+      novusfs_balloc_free(fs, in->dblock[i]);
+      in->dblock[i] = 0;
+      dropped++;
+    }
+  }
+
+  /* Single indirect. Entries below the new end stay; the block itself only
+   * goes once no pointer is left, so a file trimmed inside this range keeps
+   * using it. */
+  if (in->iblk != 0u && keep_lblks < base2) {
+    UINT64 *ent = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+
+    if (ent != NULL) {
+      if (novusfs_read_block(fs, in->iblk, ent) == 0) {
+        UINT64 keep_in = keep_lblks > base1 ? keep_lblks - base1 : 0u;
+        UINT32 live = 0;
+
+        for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+          if ((UINT64)i < keep_in) {
+            if (ent[i] != 0u) {
+              live = 1;
+            }
+            continue;
+          }
+          if (ent[i] != 0u) {
+            novusfs_balloc_free(fs, ent[i]);
+            ent[i] = 0;
+            dropped++;
+          }
+        }
+        if (live != 0u) {
+          (VOID)novusfs_write_block(fs, in->iblk, ent);
+        } else {
+          novusfs_balloc_free(fs, in->iblk);
+          in->iblk = 0;
+          dropped++;
+        }
+      }
+      kfree(ent);
+    }
+  }
+
+  /* Double indirect: one L1 block per 512 logical blocks, each holding 512
+   * data pointers. Drop the data pointers first so a whole L1 block can be
+   * released when its range is entirely past the new end. */
+  if (in->diblk != 0u && keep_lblks < limit) {
+    UINT64 *e1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+
+    if (e1 != NULL) {
+      if (novusfs_read_block(fs, in->diblk, e1) == 0) {
+        UINT32 live = 0;
+
+        for (UINT32 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+          UINT64 first = base2 + (UINT64)i * (UINT64)NOVUSFS_INDIRECT_CNT;
+          UINT64 keep_in = 0;
+
+          if (e1[i] == 0u) {
+            continue;
+          }
+          if (keep_lblks > first) {
+            keep_in = keep_lblks - first;
+            if (keep_in > (UINT64)NOVUSFS_INDIRECT_CNT) {
+              keep_in = (UINT64)NOVUSFS_INDIRECT_CNT;
+            }
+          }
+          if (keep_in == (UINT64)NOVUSFS_INDIRECT_CNT) {
+            live = 1; /* untouched */
+            continue;
+          }
+          if (keep_in == 0u) {
+            dropped += drop_pointer_block(fs, e1[i]);
+            e1[i] = 0;
+            continue;
+          }
+          {
+            UINT64 *l2 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+
+            if (l2 != NULL && novusfs_read_block(fs, e1[i], l2) == 0) {
+              UINT32 still = 0;
+
+              for (UINT32 j = 0; j < NOVUSFS_INDIRECT_CNT; j++) {
+                if ((UINT64)j < keep_in) {
+                  if (l2[j] != 0u) {
+                    still = 1;
+                  }
+                  continue;
+                }
+                if (l2[j] != 0u) {
+                  novusfs_balloc_free(fs, l2[j]);
+                  l2[j] = 0;
+                  dropped++;
+                }
+              }
+              if (still != 0u) {
+                (VOID)novusfs_write_block(fs, e1[i], l2);
+                live = 1;
+              } else {
+                novusfs_balloc_free(fs, e1[i]);
+                e1[i] = 0;
+                dropped++;
+              }
+            } else {
+              live = 1; /* unreadable: leave the mapping alone */
+            }
+            kfree(l2);
+          }
+        }
+        if (live != 0u) {
+          (VOID)novusfs_write_block(fs, in->diblk, e1);
+        } else {
+          novusfs_balloc_free(fs, in->diblk);
+          in->diblk = 0;
+          dropped++;
+        }
+      }
+      kfree(e1);
+    }
+  }
+
+  in->blocks = in->blocks >= dropped ? in->blocks - dropped : 0u;
+  return dropped;
+}
