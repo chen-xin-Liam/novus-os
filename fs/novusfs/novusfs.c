@@ -194,17 +194,23 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   if (novusfs_inode_read(fs, dir_ino, &pdin) != 0) {
     kputs("[NOVS] creat: parent inode unreadable\n");
+    /* The inode was already marked in use on disk by inode_alloc: leaving it
+     * behind burns one inode per failed create, and nothing ever names it
+     * again. */
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   txid = wal_begin(fs);
   if (txid == 0) {
     kputs("[NOVS] creat: wal_begin refused\n");
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0 ||
       novusfs_inode_write_tx(fs, &pdin, txid) != 0) {
     kputs("[NOVS] creat: dir_add failed\n");
     wal_abort(fs, txid);
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   if (wal_commit(fs, txid) != 0) {
@@ -319,8 +325,10 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   novusfs_inode_t odin;
   novusfs_inode_t ndin;
+  novusfs_inode_t victim;
   UINT64          txid;
   UINT32          ino;
+  UINT32          done_ino;
 
   if (fs == NULL || !fs->mounted || old_name == NULL || new_name == NULL) {
     return -1;
@@ -328,6 +336,11 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   ino = novusfs_dir_lookup(fs, old_dir, old_name);
   if (ino == 0u) {
     return -1; /* source does not exist */
+  }
+  /* Renaming a name onto itself is a no-op, not "remove and re-add": the
+   * removal below would free the only inode that still owns the data. */
+  if (old_dir == new_dir && streq(old_name, new_name)) {
+    return 0;
   }
 
   /* The write-ahead log records a given block at most once per
@@ -338,9 +351,24 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
    * between them leaves the file under both names - recoverable - rather
    * than losing it. */
 
-  /* Step 1: if the destination already exists, remove it first. */
-  if (novusfs_dir_lookup(fs, new_dir, new_name) != 0u) {
-    if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
+  /* Step 1: if the destination already exists, remove it first. Replacing a
+   * file this way takes away its last name, so its inode and every block it
+   * names have to go back to the bitmaps right after the entry is gone:
+   * otherwise "write the new copy to a temp name, rename it over the real
+   * file" - the atomic-replace pattern every updater uses - leaks the whole
+   * old file on every single update, and on an 8 MiB system volume a few
+   * updates fill it with blocks nothing can name any more.
+   *
+   * A directory is never overwritten: its subtree would be orphaned with no
+   * way to reach it. The usual caller contract (EEXIST/ENOTEMPTY) is to fail
+   * the rename instead. */
+  done_ino = novusfs_dir_lookup(fs, new_dir, new_name);
+  if (done_ino != 0u) {
+    if (novusfs_inode_read(fs, new_dir, &ndin) != 0 ||
+        novusfs_inode_read(fs, done_ino, &victim) != 0) {
+      return -1;
+    }
+    if (victim.mode == NOVUSFS_IDIR) {
       return -1;
     }
     txid = wal_begin(fs);
@@ -352,6 +380,18 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         wal_commit(fs, txid) != 0) {
       wal_abort(fs, txid);
       return -1;
+    }
+    /* The entry is committed, so no path reaches the victim any more. Two
+     * names for one inode (a hard link) only lose the link that was
+     * replaced; anything else loses the inode with its blocks. */
+    if (done_ino == ino) {
+      if (victim.nlinks > 1u) {
+        victim.nlinks--;
+        (void)novusfs_inode_write(fs, &victim);
+      }
+    } else {
+      novusfs_free_inode_blocks(fs, &victim);
+      novusfs_inode_free(fs, done_ino);
     }
   }
 
@@ -404,26 +444,36 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   if (novusfs_inode_read(fs, ino, &ndin) != 0) {
     kputs("[NOVS] mkdir: new inode unreadable\n");
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &pdin) != 0) {
     kputs("[NOVS] mkdir: parent inode unreadable\n");
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   txid = wal_begin(fs);
   if (txid == 0) {
     kputs("[NOVS] mkdir: wal_begin refused\n");
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   /* "." and ".." of the new directory, then the entry in the parent. */
   if (novusfs_dir_init(fs, &ndin, dir_ino, txid) != 0) {
     kputs("[NOVS] mkdir: dir_init failed\n");
     wal_abort(fs, txid);
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0) {
     kputs("[NOVS] mkdir: dir_add failed\n");
     wal_abort(fs, txid);
+    /* dir_init already took a data block for "." and ".." and the inode was
+     * marked used on disk. Both are unreachable now: an aborted transaction
+     * only discards the staged block images, not the bitmap bits. On a full
+     * volume this used to burn one inode and one block per failed mkdir. */
+    novusfs_free_inode_blocks(fs, &ndin);
+    novusfs_inode_free(fs, ino);
     return 0;
   }
   pdin.nlinks++;
@@ -923,7 +973,50 @@ int novusfs_selftest(void) {
     fails += check("multi-block read matches", same);
   }
 
-  /* 11. Merkle tree over the protected region (README 4.2.2). */
+  /* 11. Rename over an existing file - the "write a temp, rename it over the
+   * real file" commit every updater uses. The replaced file loses its last
+   * name, so its data blocks and inode have to come back to the bitmaps in
+   * the same operation; leaving them marked in use is a permanent leak. */
+  {
+    UINT32 victim;
+    UINT32 repl;
+    UINT64 free_before;
+    UINT64 free_after;
+    novusfs_inode_t dead;
+    static UINT8 small[64];
+    for (UINT32 k = 0; k < sizeof(small); k++) {
+      small[k] = (UINT8)(0xA5u ^ k);
+    }
+    victim = novusfs_creat(fs, sysdir, "replace.me");
+    repl = novusfs_creat(fs, sysdir, "replacement");
+    if (victim == 0u || repl == 0u) {
+      fails += check("rename over existing: setup", 0);
+    } else if (novusfs_write(fs, victim, 0, small, sizeof(small)) !=
+               (INT64)sizeof(small)) {
+      fails += check("rename over existing: seed write", 0);
+    } else {
+      free_before = novusfs_balloc_free_count(fs);
+      fails += check("rename over existing",
+                     novusfs_rename(fs, sysdir, "replacement", sysdir,
+                                    "replace.me") == 0);
+      free_after = novusfs_balloc_free_count(fs);
+      fails += check("rename: name resolves to the new file",
+                     novusfs_dir_lookup(fs, sysdir, "replace.me") == repl &&
+                         novusfs_dir_lookup(fs, sysdir, "replacement") == 0u);
+      fails += check("rename: replaced file's block came back",
+                     free_after == free_before + 1u);
+      fails += check("rename: replaced inode released",
+                     novusfs_inode_read(fs, victim, &dead) == 0 &&
+                         dead.mode == NOVUSFS_IFREE);
+      fails += check("rename: same name is a no-op",
+                     novusfs_rename(fs, sysdir, "replace.me", sysdir,
+                                    "replace.me") == 0 &&
+                         novusfs_dir_lookup(fs, sysdir, "replace.me") == repl);
+      (void)novusfs_unlink(fs, sysdir, "replace.me");
+    }
+  }
+
+  /* 12. Merkle tree over the protected region (README 4.2.2). */
   fails += check("merkle build", novusfs_merkle_build(fs, NULL) == 0);
   fails += check("merkle verify after build",
                  novusfs_merkle_verify(fs, NULL) == NOVUSFS_MERKLE_OK);
@@ -933,7 +1026,7 @@ int novusfs_selftest(void) {
   nvfs_put_dec(fs->sb.merkle_height);
   kputs("\n");
 
-  /* 12. A committed transaction must drop the stored root's validity:
+  /* 13. A committed transaction must drop the stored root's validity:
    * the tree no longer describes the image. */
   n = novusfs_write(fs, file, 0, msg, msg_len);
   fails += check("merkle invalidated by a committed write",
@@ -945,7 +1038,7 @@ int novusfs_selftest(void) {
                  novusfs_merkle_build(fs, NULL) == 0 &&
                  novusfs_merkle_verify(fs, NULL) == NOVUSFS_MERKLE_OK);
 
-  /* 13. Flip one byte straight on the device, bypassing the filesystem:
+  /* 14. Flip one byte straight on the device, bypassing the filesystem:
    * the tree must detect it (README 18). */
   {
     /* static: a 512-byte frame in the middle of an already deep call
