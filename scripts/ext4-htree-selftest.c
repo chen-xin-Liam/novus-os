@@ -217,6 +217,73 @@ static void build_indexed_dir(UINT8 depth) {
   put_inode(BETA_INO, EXT4_INODE_FLAG_EXTENTS, 0, 0, 0);
 }
 
+/* A one-block linear directory whose block is exactly full: "." / "..", then
+ * 15 records of 264 bytes and a 112-byte tail. Every record's rec_len equals
+ * the length its name needs, so no live record carries slack - the only place
+ * a new name can go is the record the test deletes. */
+static void build_full_linear_dir(void) {
+  UINT8 *blk;
+  UINT32 off = 24;
+  UINT32 i;
+
+  memset(medium, 0, sizeof(medium));
+  memset(&fs, 0, sizeof(fs));
+  fs.block_size = BS;
+  fs.block_shift = 2;
+  fs.inodes_per_group = 16;
+  fs.inode_size = 256;
+  fs.blocks_count = BLOCKS;
+  allocs = frees = inode_allocs = 0;
+
+  blk = medium[100];
+  put_dirent(blk, 0, DIR_INO, 12, ".", EXT4_FT_DIR);
+  put_dirent(blk, 12, DIR_INO, 12, "..", EXT4_FT_DIR);
+  for (i = 0; i < 15u; i++) {
+    /* 255-byte names: dir_rec_len(255) is 264, exactly the record size, so
+     * there is no slack anywhere in this block. */
+    char name[256];
+
+    memset(name, 'x', sizeof(name));
+    name[0] = 'f';
+    name[1] = (char)('0' + (i / 10u) % 10u);
+    name[2] = (char)('0' + i % 10u);
+    name[254] = '\0';
+    put_dirent(blk, off, 10u + i, 264, name, EXT4_FT_REG_FILE);
+    off += 264;   /* 15 * 264 = 3960 -> off is 3984 */
+  }
+  /* The record the test deletes: a short name in an exactly sized record. */
+  put_dirent(blk, off, 30, 16, "alpha", EXT4_FT_REG_FILE);
+  off += 16;      /* 4000 */
+  {
+    char tail[89]; /* 88 bytes + NUL -> dir_rec_len 96 = the space left */
+
+    memset(tail, 't', sizeof(tail));
+    memcpy(tail, "last0", 5u);
+    tail[88] = '\0';
+    put_dirent(blk, off, 40, 96, tail, EXT4_FT_REG_FILE);
+    blk[off + 6] = 88u;
+  }
+  put_inode(DIR_INO, EXT4_INODE_FLAG_EXTENTS, BS, 1, 100);
+}
+
+/* Offset of the first record with a zero inode inside `blk`. */
+static UINT32 find_deleted_slot(UINT64 blk) {
+  UINT32 off = 0;
+
+  while (off + 8u <= BS) {
+    UINT32 rec = rd16(medium[blk] + off + 4);
+
+    if (rec < 8u) {
+      break;
+    }
+    if (rd32(medium[blk] + off) == 0u) {
+      return off;
+    }
+    off += rec;
+  }
+  return 0xFFFFFFFFu;
+}
+
 static UINT32 inode_field32(UINT32 ino, UINT32 off) {
   return rd32(medium[10] + ((ino - 1u) % 16u) * 256u + off);
 }
@@ -307,6 +374,32 @@ int main(void) {
   CHECK(ext4_lookup(&fs, DIR_INO, "alpha") == 0u);
   CHECK(ext4_lookup(&fs, DIR_INO, "beta") == BETA_INO);
   CHECK((inode_field32(DIR_INO, 0x20) & 0x1000u) == 0u);
+
+  /* ---- a freed record is reused -------------------------------------- */
+  /* A full linear block: 15 records of 264 bytes, then a 112-byte tail, so
+   * nothing fits anywhere except a slot that was just freed. Before the fix
+   * the deleted record was still charged for its old name and "zulu" had to
+   * grow the directory. */
+  build_full_linear_dir();
+  {
+    UINT32 slot;
+
+    rc = ext4_unlink(&fs, DIR_INO, "alpha");
+    CHECK(rc == 0);
+    slot = find_deleted_slot(100);
+    CHECK(slot != 0xFFFFFFFFu);
+    CHECK(rd16(medium[100] + slot + 4) == 16u);
+
+    ino = ext4_creat(&fs, DIR_INO, "zulu");
+    CHECK(ino == NEW_INO);
+    CHECK(allocs == 0);
+    CHECK(rd32(medium[100] + slot) == NEW_INO);
+    CHECK(rd16(medium[100] + slot + 4) == 16u);
+    CHECK(medium[100][slot + 6] == 4u);
+    CHECK(memcmp(medium[100] + slot + 8, "zulu", 4) == 0);
+    CHECK(ext4_lookup(&fs, DIR_INO, "zulu") == NEW_INO);
+    CHECK(ext4_lookup(&fs, DIR_INO, "alpha") == 0u);
+  }
 
   /* ---- depth 1 refuses instead of half converting -------------------- */
   /* A real two-level tree: the read path has to find both leaves through the

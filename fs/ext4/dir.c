@@ -377,8 +377,13 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     }
     while (off + 8u <= fs->block_size) {
       UINT32 rec = ext4_rd16(g_dirblk + off + 4);
+      UINT32 inode_hdr = ext4_rd32(g_dirblk + off);
       UINT8  nlen = g_dirblk[off + 6];
-      UINT32 used = dir_rec_len((UINT32)nlen);
+      /* A deleted record (inode 0) owns its whole rec_len: the name length it
+       * still carries is stale, and charging the record for the old name left
+       * the slot unusable. Directories therefore grew a block every time a
+       * deleted name was re-created under a longer one. */
+      UINT32 used = (inode_hdr == 0u) ? 0u : dir_rec_len((UINT32)nlen);
       UINT32 slack = rec - used;
 
       if (rec < 8u) {
