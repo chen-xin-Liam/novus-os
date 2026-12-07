@@ -1,0 +1,31 @@
+# Keep all text checkouts LF on every host.
+* text=auto eol=lf
+
+# Binary assets must never be line-ending normalised.
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.bin binary
+*.img binary
+*.iso binary
+*.efi binary
+*.exe binary
+*.nuc binary
+*.a binary
+*.lib binary
+*.o binary
+*.d binary
+*.fd binary
+*.pak binary
+*.gz binary
+*.zst binary
+*.zip binary
+*.pbf binary
