@@ -61,6 +61,18 @@ const HIST_MAX: usize = 16;
 static mut HIST_URL: [[u8; URL_MAX]; HIST_MAX] = [[0; URL_MAX]; HIST_MAX];
 static mut HIST_LEN: [u16; HIST_MAX] = [0; HIST_MAX];
 
+/* Links found while stripping the page. A span is a byte range of the text
+ * buffer; the painter turns it into an accent run plus an underline, and a
+ * click inside it navigates. Only the spans of the page on screen exist, so
+ * both tables are reset whenever a page is loaded. */
+const LINK_MAX: usize = 12;
+const SPAN_MAX: usize = 48;
+static mut LINK_URL: [[u8; URL_MAX]; LINK_MAX] = [[0; URL_MAX]; LINK_MAX];
+static mut LINK_LEN: [u16; LINK_MAX] = [0; LINK_MAX];
+static mut SPANS: [(u16, u16, u8); SPAN_MAX] = [(0, 0, 0); SPAN_MAX];
+static mut NLINK: u8 = 0;
+static mut NSPAN: u8 = 0;
+
 fn hist_url(i: usize) -> &'static mut [u8; URL_MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(HIST_URL).cast::<[u8; URL_MAX]>().add(i) }
 }
@@ -317,6 +329,91 @@ fn tag_is(name: &[u8], want: &[u8]) -> bool {
     name.len() == want.len() && starts_ci(name, want)
 }
 
+/* ---- links ------------------------------------------------------------- */
+
+fn link_url(i: usize) -> &'static [u8] {
+    let n = unsafe { *core::ptr::addr_of!(LINK_LEN).cast::<u16>().add(i) } as usize;
+
+    unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!(LINK_URL).cast::<u8>().add(i * URL_MAX), n)
+    }
+}
+
+fn span(i: usize) -> (u16, u16, u8) {
+    unsafe { *core::ptr::addr_of!(SPANS).cast::<(u16, u16, u8)>().add(i) }
+}
+
+fn link_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(NLINK) = 0;
+        *core::ptr::addr_of_mut!(NSPAN) = 0;
+    }
+}
+
+/* `href` inside a tag, quoted or bare. Returns the length copied. */
+fn find_href(tag: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0;
+
+    while i + 4 <= tag.len() {
+        if starts_ci(&tag[i..], b"href")
+            && (i == 0 || tag[i - 1].is_ascii_whitespace())
+        {
+            let mut j = i + 4;
+            while j < tag.len() && tag[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= tag.len() || tag[j] != b'=' {
+                i += 1;
+                continue;
+            }
+            j += 1;
+            while j < tag.len() && tag[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let quote = if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
+                let q = tag[j];
+                j += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let start = j;
+            while j < tag.len() {
+                if let Some(q) = quote {
+                    if tag[j] == q {
+                        break;
+                    }
+                } else if tag[j].is_ascii_whitespace() || tag[j] == b'/' {
+                    break;
+                }
+                j += 1;
+            }
+            let n = (j - start).min(out.len() - 1);
+            out[..n].copy_from_slice(&tag[start..start + n]);
+            out[n] = 0;
+            return if n > 0 { Some(n) } else { None };
+        }
+        i += 1;
+    }
+    None
+}
+
+/* The span of `line` that is a link, clipped to the line: the painter only
+ * needs the part of the run it is about to draw. */
+fn link_in_line(s: u16, len: u16) -> Option<(u16, u16, u8)> {
+    let e = s.saturating_add(len);
+    let count = unsafe { *core::ptr::addr_of!(NSPAN) } as usize;
+
+    for i in 0..count {
+        let (a, b, li) = span(i);
+        if b <= s || a >= e {
+            continue;
+        }
+        return Some((a.max(s), b.min(e), li));
+    }
+    None
+}
+
 fn push_nl(out: &mut [u8], n: &mut usize) {
     if *n > 0 && out[*n - 1] != b'\n' && *n + 1 < out.len() {
         out[*n] = b'\n';
@@ -386,6 +483,11 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
 fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
     let mut n = 0;
     let mut i = 0;
+    /* The open <a> and the text offset it started at, so </a> can close the
+     * span even when the anchor holds other tags. */
+    let mut open_link: Option<(u8, u16)> = None;
+
+    link_reset();
 
     while i < src.len() {
         match src[i] {
@@ -404,6 +506,37 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                 }
                 let name = &src[name_start..name_end];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
+
+                if tag_is(name, b"a") {
+                    if is_close {
+                        if let Some((li, start)) = open_link {
+                            let nspan = unsafe { *core::ptr::addr_of!(NSPAN) } as usize;
+                            if nspan < SPAN_MAX && n > start as usize {
+                                unsafe {
+                                    *core::ptr::addr_of_mut!(SPANS).cast::<(u16, u16, u8)>()
+                                        .add(nspan) = (start, n as u16, li);
+                                    *core::ptr::addr_of_mut!(NSPAN) = (nspan + 1) as u8;
+                                }
+                            }
+                            open_link = None;
+                        }
+                    } else if open_link.is_none() {
+                        let nl = unsafe { *core::ptr::addr_of!(NLINK) } as usize;
+                        let mut buf = [0u8; URL_MAX];
+                        if nl < LINK_MAX && find_href(&src[name_end..i + len], &mut buf).is_some() {
+                            let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
+                            unsafe {
+                                let dst = core::ptr::addr_of_mut!(LINK_URL).cast::<u8>()
+                                    .add(nl * URL_MAX);
+                                core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, hl);
+                                *dst.add(hl) = 0;
+                                *core::ptr::addr_of_mut!(LINK_LEN).cast::<u16>().add(nl) = hl as u16;
+                                *core::ptr::addr_of_mut!(NLINK) = (nl + 1) as u8;
+                            }
+                            open_link = Some((nl as u8, n as u16));
+                        }
+                    }
+                }
 
                 if !is_close && (tag_is(name, b"script") || tag_is(name, b"style")) {
                     /* Skip to the matching close tag; a page without one ends
@@ -624,7 +757,12 @@ const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
 <li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xef\xbc\x8c Home / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xe3\x80\x82</li>\
 <li>\xe5\xb7\xa5\xe5\x85\xb7\xe6\xa0\x8f\xe7\x9a\x84 &lt; &gt; \xe6\x88\x96\xe5\xb7\xa6\xe5\x8f\xb3\xe9\x94\xae\xe5\x9b\x9e\xe9\x80\x80\xe4\xb8\x8e\xe5\x89\x8d\xe8\xbf\x9b\xe3\x80\x82</li></ul>\
 <p>\xe5\xa6\x82\xe6\x9e\x9c\xe7\xbd\x91\xe7\xbb\x9c\xe6\x88\x96\xe8\xaf\x81\xe4\xb9\xa6\xe9\x93\xbe\xe4\xb8\x8d\xe5\x8f\xaf\xe7\x94\xa8\xef\xbc\x8c\
-\xe9\xa1\xb5\xe9\x9d\xa2\xe4\xbc\x9a\xe5\x81\x9c\xe5\x9c\xa8\xe8\xbf\x99\xe9\x87\x8c\xe8\x80\x8c\xe4\xb8\x8d\xe4\xbc\x9a\xe7\xa9\xba\xe7\x99\xbd\xe3\x80\x82</p>";
+\xe9\xa1\xb5\xe9\x9d\xa2\xe4\xbc\x9a\xe5\x81\x9c\xe5\x9c\xa8\xe8\xbf\x99\xe9\x87\x8c\xe8\x80\x8c\xe4\xb8\x8d\xe4\xbc\x9a\xe7\xa9\xba\xe7\x99\xbd\xe3\x80\x82</p>\
+<p><a href=\x22about:keys\x22>\xe6\x9f\xa5\xe7\x9c\x8b\xe5\x85\xa8\xe9\x83\xa8\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae</a></p>";
+
+/* A second built-in page, reachable only by following the link above: it is
+ * how a link gets exercised with no network at all. */
+const ABOUT_KEYS: &[u8] = b"<h1>\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae</h1><p>\xe4\xb8\x8b\xe9\x9d\xa2\xe8\xbf\x99\xe4\xba\x9b\xe9\x94\xae\xe5\x9c\xa8\xe4\xbb\xbb\xe4\xbd\x95\xe9\xa1\xb5\xe9\x9d\xa2\xe9\x83\xbd\xe6\x9c\x89\xe6\x95\x88\xe3\x80\x82</p><ul><li>\xe5\x9b\x9e\xe8\xbd\xa6\xef\xbc\x9a\xe5\x89\x8d\xe5\xbe\x80\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80</li><li>Esc\xef\xbc\x9a\xe7\xa6\xbb\xe5\xbc\x80\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xef\xbc\x8c\xe5\x9b\x9e\xe5\x88\xb0\xe9\xa1\xb5\xe9\x9d\xa2</li><li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xef\xbc\x9a\xe6\xbb\x9a\xe5\x8a\xa8\xe4\xb8\x80\xe5\xb1\x8f</li><li>Home / End\xef\xbc\x9a\xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe</li><li>\xe5\xb7\xa6\xe5\x8f\xb3\xe9\x94\xae\xef\xbc\x9a\xe5\x90\x8e\xe9\x80\x80 / \xe5\x89\x8d\xe8\xbf\x9b</li><li>\xe7\x82\xb9\xe5\x87\xbb\xe5\xb8\xa6\xe4\xb8\x8b\xe5\x88\x92\xe7\xba\xbf\xe7\x9a\x84\xe6\x96\x87\xe5\xad\x97\xef\xbc\x9a\xe8\xb7\x9f\xe9\x9a\x8f\xe9\x93\xbe\xe6\x8e\xa5</li></ul><p><a href=\x22about:novus\x22>\xe5\x9b\x9e\xe5\x88\xb0\xe5\x86\x85\xe7\xbd\xae\xe9\xa1\xb5\xe9\x9d\xa2</a></p>";
 
 fn load(w: &mut wm::Win, p: &mut Page) {
     /* The address is copied out of the page record first: the load then
@@ -637,13 +775,14 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
 
     p.scroll = 0;
+    link_reset();
     if let Some(rest) = url.strip_prefix("about:") {
-        let _ = rest;
+        let page = if rest == "keys" { ABOUT_KEYS } else { ABOUT };
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
-        set_detail(p, "about:novus");
+        set_detail(p, if rest == "keys" { "about:keys" } else { "about:novus" });
         let mut t = text();
-        let tl = strip_html(ABOUT, &mut t);
+        let tl = strip_html(page, &mut t);
         p.nlines = wrap(w, &t[..tl], body_w());
         return;
     }
@@ -831,8 +970,36 @@ fn draw(w: &mut wm::Win, p: &Page) {
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
         let (s, len) = table[i];
-        let chunk = &t[s as usize..(s as usize + len as usize)];
-        w.text(body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
+        let lo = s as usize;
+        let hi = lo + len as usize;
+        match link_in_line(s, len) {
+            None => {
+                let chunk = &t[lo..hi];
+                w.text(body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
+            }
+            Some((a, b, _)) => {
+                /* A linked run is drawn three times: the text before it, the
+                 * link itself in the accent colour with an underline, then the
+                 * rest of the line. Splitting instead of colouring the whole
+                 * line keeps a paragraph whose link sits mid-sentence honest. */
+                let (a, b) = (a as usize, b as usize);
+                let mut x = body_x();
+                let pre = core::str::from_utf8(&t[lo..a]).unwrap_or("");
+                if !pre.is_empty() {
+                    w.text(x, y, ui::text(), pre);
+                    x += ui::width(pre).max(0);
+                }
+                let mid = core::str::from_utf8(&t[a..b]).unwrap_or("");
+                w.text(x, y, ui::accent(), mid);
+                let mw = ui::width(mid).max(0);
+                w.fill(x, y + ui::px(13), mw, 1, ui::accent());
+                x += mw;
+                let post = core::str::from_utf8(&t[b..hi]).unwrap_or("");
+                if !post.is_empty() {
+                    w.text(x, y, ui::text(), post);
+                }
+            }
+        }
         y += line_h();
     }
     /* Scroll position, right aligned under the last line. */
@@ -944,6 +1111,37 @@ pub extern "C" fn _start() -> ! {
                     } else if ui::inside(go_rect(), m.x, m.y) {
                         remember(&mut p);
                         load(&mut win, &mut p);
+                    } else if m.y >= body_y() as i32 {
+                        /* A click on the page follows the link under it. Only
+                         * absolute targets are followed: without a base URL
+                         * there is nothing sane to resolve "/index.html"
+                         * against, and guessing would load a wrong host. */
+                        let row = ((m.y - body_y() as i32) / line_h() as i32).max(0) as usize;
+                        let idx = p.scroll + row;
+                        let mut target = [0u8; URL_MAX];
+                        let mut tlen = 0;
+                        if idx < p.nlines {
+                            let (s, len) = lines()[idx];
+                            if let Some((_, _, li)) = link_in_line(s, len) {
+                                let u = link_url(li as usize);
+                                let abs = u.starts_with(b"about:")
+                                    || u.starts_with(b"https://");
+                                if abs {
+                                    tlen = u.len().min(URL_MAX - 1);
+                                    target[..tlen].copy_from_slice(&u[..tlen]);
+                                }
+                            }
+                        }
+                        if tlen > 0 {
+                            p.url[..tlen].copy_from_slice(&target[..tlen]);
+                            p.url[tlen] = 0;
+                            p.url_len = tlen;
+                            p.focused = false;
+                            remember(&mut p);
+                            load(&mut win, &mut p);
+                        } else {
+                            p.focused = false;
+                        }
                     } else {
                         p.focused = false;
                     }
