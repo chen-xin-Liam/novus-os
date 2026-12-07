@@ -124,6 +124,10 @@ const UINT8 *nd_font_rows(UINT8 ch) {
   return g_font[ch - 32u];
 }
 
+/* Defined with the coverage synthesiser below; the loader reports through it
+ * once so a boot log says whether grey really came out. */
+static void nd_font_gray_selftest(void);
+
 /* ---- UTF-8 ------------------------------------------------------------ */
 
 /* The caller owns the byte cursor: successful decoding advances by one
@@ -272,14 +276,219 @@ int nd_font_load_from(struct novusfs_fs *fs) {
   kputs("[FONT] loaded ");
   kputs_hex(size);
   kputs(" bytes from system partition\n");
+  nd_font_gray_selftest();
   return 0;
 }
 
-/* Antialiased variant of nd_glyph_find: returns the 16-row 4-bit coverage
- * map (128 bytes, row-major, high nibble is the even column) for codepoints
- * the outline face covers, or NULL so the caller falls back to the packed
- * 1bpp cell. Only the outline path has sub-pixel coverage; the shipped
- * bitmap table has none by definition. */
+/* ---- coverage out of the monochrome tables -----------------------------
+ * The shipped face is a 1bpp bitmap: a pixel is ink or it is not, so text at
+ * 1x keeps a staircase wherever a stroke turns and text drawn at 2x or 3x is
+ * blocks of 2x2 or 3x3 pixels. Only the outline path had coverage, and a
+ * fresh system has no outline face - /Novus/fonts/font.bin is all it ships -
+ * so every glyph in the UI, console included, went out thresholded.
+ *
+ * This builds the grey the renderer already knows how to blend, from the same
+ * bitmap. Each output pixel takes the area of its footprint that is ink: at
+ * 1x the footprint is widened by a third of a pixel, so edges land between
+ * tones instead of stepping; at 2x and above the footprint is one output
+ * pixel, so a one pixel stem comes out two pixels of solid ink with a single
+ * soft pixel beside it. The coverage is then lifted with x*(2-x) so the
+ * boundary pixel keeps a hint of the stroke it belongs to and one pixel stems
+ * (which is most of a 16 pixel hanzi) stay at full weight.
+ *
+ * A miss costs one raster per (codepoint, cell). The slots mirror the outline
+ * cache, smaller because a screen holds far fewer distinct bitmap glyphs than
+ * a face has outlines.
+ */
+#define ND_AA_CELL_MAX (ND_CJK_W * 3u)
+#define ND_AA_SLOTS 96u
+
+typedef struct {
+  UINT32 cp;
+  UINT32 cell;
+  UINT32 used;
+  UINT8  cov[ND_AA_CELL_MAX * ND_AA_CELL_MAX];
+} nd_aa_slot_t;
+
+static nd_aa_slot_t g_aa[ND_AA_SLOTS];
+static UINT32       g_aa_clock;
+
+/* One axis of the resample: which source pixels output pixel k covers, and
+ * with what share. Coordinates are in 1/1024 of a source pixel and the shares
+ * are normalised to 256, so the two axes multiply into a 0..65536 coverage. */
+#define ND_AA_SPREAD 358u /* a third of an output pixel, in 1/1024 */
+#define ND_AA_WMAX 4u
+
+typedef struct {
+  UINT32 i; /* source pixel on this axis */
+  UINT32 w; /* its share of the output pixel, out of 256 */
+} aa_w_t;
+
+static UINT32 aa_axis(UINT32 cell, UINT32 k, UINT32 src, aa_w_t *o) {
+  UINT32 step = (src * 1024u) / cell;
+  UINT32 wide = step + (step * ND_AA_SPREAD) / 1024u;
+  INT32  lo = (INT32)(k * step + step / 2u) - (INT32)(wide / 2u);
+  INT32  hi = lo + (INT32)wide;
+  INT32  end = (INT32)(src * 1024u);
+  UINT32 n = 0;
+  UINT32 total = 0;
+  UINT32 acc = 0;
+  UINT32 s;
+  UINT32 p;
+
+  if (lo < 0) lo = 0;
+  if (hi > end) hi = end;
+  if (hi <= lo) {
+    o[0].i = (k * src) / cell;
+    if (o[0].i >= src) o[0].i = src - 1u;
+    o[0].w = 256u;
+    return 1u;
+  }
+  for (s = (UINT32)(lo / 1024); s < src && n < ND_AA_WMAX; s++) {
+    INT32  a = (INT32)(s * 1024u);
+    INT32  b = a + 1024;
+    INT32  from = (a > lo) ? a : lo;
+    INT32  to = (b < hi) ? b : hi;
+
+    if ((INT32)a >= hi) {
+      break;
+    }
+    if (to <= from) {
+      continue;
+    }
+    o[n].i = s;
+    o[n].w = (UINT32)(to - from);
+    total += o[n].w;
+    n++;
+  }
+  if (n == 0u || total == 0u) {
+    o[0].i = (k * src) / cell;
+    if (o[0].i >= src) o[0].i = src - 1u;
+    o[0].w = 256u;
+    return 1u;
+  }
+  for (p = 0; p < n; p++) {
+    o[p].w = (o[p].w * 256u + total / 2u) / total;
+    acc += o[p].w;
+  }
+  if (acc != 256u) { /* rounding drift lands on the heaviest source pixel */
+    UINT32 best = 0;
+    UINT32 bv = 0;
+
+    for (p = 0; p < n; p++) {
+      if (o[p].w > bv) {
+        bv = o[p].w;
+        best = p;
+      }
+    }
+    if (acc < 256u) {
+      o[best].w += 256u - acc;
+    } else if (o[best].w >= acc - 256u) {
+      o[best].w -= acc - 256u;
+    }
+  }
+  return n;
+}
+
+/* Rasterise one bitmap glyph into a `cell` x `cell` coverage map. ASCII comes
+ * from the 5x7 table and sits on the bottom of the 16 row cell the way
+ * draw_ascii places it; everything else comes from the packed 16x16 rows. */
+static const UINT8 *aa_build(UINT32 cp, UINT32 cell) {
+  UINT8         m[ND_CJK_H][ND_CJK_W];
+  UINT32        i;
+  UINT32        j;
+  UINT32        slot = ND_AA_SLOTS;
+  UINT32        oldest = 0xFFFFFFFFu;
+  nd_aa_slot_t *e;
+
+  for (i = 0; i < ND_CJK_H; i++) {
+    for (j = 0; j < ND_CJK_W; j++) m[i][j] = 0u;
+  }
+
+  if (cp < 0x80u) {
+    const UINT8 *rows = nd_font_rows((UINT8)cp);
+    UINT32       top = ND_CJK_H - ND_GLYPH_H;
+
+    for (i = 0; i < ND_GLYPH_H; i++) {
+      for (j = 0; j < ND_GLYPH_W; j++) {
+        if ((rows[i] & (UINT8)(1u << (4u - j))) != 0u) m[top + i][j] = 1u;
+      }
+    }
+  } else {
+    UINT32       w = ND_CJK_W;
+    const UINT8 *rows = nd_glyph_find(cp, &w);
+
+    if (rows == 0) {
+      return 0;
+    }
+    if (w > ND_CJK_W) w = ND_CJK_W;
+    for (i = 0; i < ND_CJK_H; i++) {
+      UINT16 bits = (UINT16)(((UINT16)rows[i * 2u] << 8) | rows[i * 2u + 1u]);
+
+      for (j = 0; j < w; j++) {
+        if ((bits & (UINT16)(0x8000u >> j)) != 0u) m[i][j] = 1u;
+      }
+    }
+  }
+
+  for (i = 0; i < ND_AA_SLOTS; i++) {
+    if (g_aa[i].used == 0u) {
+      slot = i;
+      break;
+    }
+    if (g_aa[i].used < oldest) {
+      oldest = g_aa[i].used;
+      slot = i;
+    }
+  }
+  e = &g_aa[slot];
+  e->cp = cp;
+  e->cell = cell;
+  e->used = ++g_aa_clock;
+
+  for (i = 0; i < cell; i++) {
+    aa_w_t wy[ND_AA_WMAX];
+    UINT32 ny = aa_axis(cell, i, ND_CJK_H, wy);
+    UINT32 a;
+
+    for (j = 0; j < cell; j++) {
+      aa_w_t wx[ND_AA_WMAX];
+      UINT32 nx = aa_axis(cell, j, ND_CJK_W, wx);
+      UINT32 cov = 0;
+      UINT32 lev;
+      UINT32 x;
+
+      for (a = 0; a < ny; a++) {
+        for (x = 0; x < nx; x++) {
+          if (m[wy[a].i][wx[x].i] != 0u) {
+            cov += wy[a].w * wx[x].w;
+          }
+        }
+      }
+      lev = (cov * 255u + 32768u) >> 16;
+      lev = (lev * (510u - lev)) / 255u;
+      e->cov[i * cell + j] = (UINT8)lev;
+    }
+  }
+  return e->cov;
+}
+
+static const UINT8 *aa_lookup(UINT32 cp, UINT32 cell) {
+  UINT32 i;
+
+  for (i = 0; i < ND_AA_SLOTS; i++) {
+    if (g_aa[i].used != 0u && g_aa[i].cp == cp && g_aa[i].cell == cell) {
+      g_aa[i].used = ++g_aa_clock;
+      return g_aa[i].cov;
+    }
+  }
+  return aa_build(cp, cell);
+}
+
+/* Antialiased variant of nd_glyph_find: returns a coverage map for any
+ * codepoint the UI can draw. An outline face is rasterised when one is
+ * loaded; otherwise the bitmap is blurred and sampled into the same shape, so
+ * "no .ttf dropped into /Novus/font" no longer means "no antialiasing". */
 /* Pick the raster cell for a text scale: one em is ND_CJK_W pixels, and
  * larger text is rasterised larger rather than magnified, up to three times
  * the base cell. A scale that is not a clean multiple of that falls back to
@@ -325,12 +534,65 @@ const UINT8 *nd_glyph_gray(UINT32 cp, UINT32 scale, UINT32 *px,
       return gray;
     }
   }
+  /* No outline face is loaded, or the face loaded but does not cover this
+   * codepoint. The bitmap gets the same treatment so the console, the
+   * wizard and every window are antialiased on a stock install. */
+  if (cp >= 0x20u) {
+    const UINT8 *cov = aa_lookup(cp, cell);
+
+    if (cov != 0) {
+      if (px != 0) {
+        *px = cell;
+      }
+      if (blk != 0) {
+        *blk = b;
+      }
+      return cov;
+    }
+  }
   return 0;
+}
+
+/* Boot-time proof that the bitmap path now yields grey: rasterise one Han
+ * glyph and one Latin glyph through the call the renderer uses, and count the
+ * pixels that are neither fully on nor fully off. Zero means the synthesis
+ * fell back to a threshold and the UI is still aliased. */
+static void nd_font_gray_selftest(void) {
+  static const UINT32 probes[2] = {0x4E2Du /* 中 */, 0x41u /* A */};
+  UINT32 p;
+
+  for (p = 0; p < 2u; p++) {
+    UINT32       px = 0u;
+    UINT32       blk = 0u;
+    const UINT8 *cov = nd_glyph_gray(probes[p], 1u, &px, &blk);
+    UINT32       soft = 0u;
+    UINT32       ink = 0u;
+    UINT32       i;
+
+    if (cov == 0 || px == 0u) {
+      kputs("[FONT] self-check U+");
+      kputs_hex(probes[p]);
+      kputs(": no coverage\n");
+      continue;
+    }
+    for (i = 0; i < px * px; i++) {
+      if (cov[i] != 0u) ink++;
+      if (cov[i] != 0u && cov[i] != 255u) soft++;
+    }
+    kputs("[FONT] self-check U+");
+    kputs_hex(probes[p]);
+    kputs(": ");
+    kputs_hex(px);
+    kputs("px cell, ");
+    kputs_hex(ink);
+    kputs(" covered, ");
+    kputs_hex(soft);
+    kputs(" antialiased\n");
+  }
 }
 
 const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide) {
   UINT16       slot;
-
   /* A TrueType face dropped into /Novus/font wins over the shipped bitmap
    * table: the user put it there precisely to change how text looks. Any
    * codepoint the face does not cover falls through to the bitmap paths
