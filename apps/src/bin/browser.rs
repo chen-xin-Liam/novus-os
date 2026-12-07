@@ -896,11 +896,14 @@ fn body_y() -> i16 {
 }
 
 fn line_h() -> i16 {
-    /* Glyphs are painted at 1x (12 px tall), so a scaled pitch below 14 packs
-     * the lines into each other on a small screen. */
-    let h = ui::px(16);
+    /* Glyphs are painted at 1x (12 px tall), so a scaled pitch below 16 packs
+     * the lines into each other on a small screen. 18 leaves six pixels of
+     * leading at 1x, which keeps a dense Chinese paragraph from reading as one
+     * grey block now that the glyph edges are antialiased. The wrap width
+     * (body_w) does not depend on this, so the break points do not move. */
+    let h = ui::px(18);
 
-    if h < 14 { 14 } else { h }
+    if h < 16 { 16 } else { h }
 }
 
 fn visible() -> usize {
