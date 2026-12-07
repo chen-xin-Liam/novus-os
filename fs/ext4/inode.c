@@ -110,13 +110,16 @@ int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
  * error. */
 int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
                     UINT64 *phys) {
-  UINT8  node[60];
-  UINT32 depth;
-  UINT32 entries;
-  UINT32 i;
+  /* The walk starts in the inode's own 60 bytes and continues in a whole
+   * block for every index step. Copying a child into a 60-byte buffer used to
+   * truncate a leaf to its first four extents, so the fifth run of a promoted
+   * tree read back as a hole. */
+  const UINT8 *node = in->i_block;
+  UINT32       depth;
+  UINT32       entries;
+  UINT32       i;
 
   *phys = 0;
-  memcpy(node, in->i_block, sizeof(node));
   depth = 0;
   for (;;) {
     if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
@@ -166,7 +169,7 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
         if (ext4_blk_read(fs, child, g_blk) != 0) {
           return -1;
         }
-        memcpy(node, g_blk, sizeof(node));
+        node = g_blk;
       }
     }
   }
@@ -237,14 +240,51 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }
-    /* The inode's own node is full. Moving the old entries into a leaf and
-     * turning the inode into an index is implemented, but the new extent
-     * has nowhere to go yet: returning success here used to drop it while
-     * the caller still wrote the data and grew i_size, leaving a hole and
-     * a leaked block. Fail the write instead of corrupting the file. */
+    /* The inode's own node is full: promote the tree to depth 1. The four
+     * extents move into a fresh leaf block and the inode keeps a single index
+     * entry pointing at it, which is the shape the reader below and the free
+     * path already walk. Returning success without doing this used to drop
+     * the new extent while the caller still wrote the data and grew i_size,
+     * leaving a hole and a leaked block. */
     {
-      kputs("[EXT4] inode extent node full (depth-1 growth not implemented)\n");
-      return -1;
+      UINT64 leaf = 0;
+      UINT32 leaf_max = (fs->block_size - 12u) / 12u;
+      UINT8  gen[4];
+      UINT32 first;
+
+      if (ext4_alloc_block(fs, &leaf) != 0) {
+        return -1;
+      }
+      memcpy(gen, root + 8u, sizeof(gen));
+      /* g_blk is filled only after the allocation: the allocator reads and
+       * writes bitmaps through it. */
+      memset(g_blk, 0, fs->block_size);
+      ext4_wr16(g_blk + 0, EXT4_EXTENT_MAGIC);
+      ext4_wr16(g_blk + 2, EXT4_EXTENTS_PER_LEAF);
+      ext4_wr16(g_blk + 4, (UINT16)leaf_max);
+      ext4_wr16(g_blk + 6, 0);
+      ext4_wr32(g_blk + 8, 0);
+      memcpy(g_blk + 12u, root + 12u, EXT4_EXTENTS_PER_LEAF * 12u);
+      if (ext4_leaf_insert(g_blk, lblk, len, phys, leaf_max) != 0) {
+        (void)ext4_free_block(fs, leaf);
+        return -1;
+      }
+      first = ext4_rd32(g_blk + 12u); /* the leaf's lowest logical block */
+      if (ext4_blk_write(fs, leaf, g_blk) != 0) {
+        (void)ext4_free_block(fs, leaf);
+        return -1;
+      }
+      memset(root, 0, sizeof(root));
+      ext4_wr16(root + 0, EXT4_EXTENT_MAGIC);
+      ext4_wr16(root + 2, 1);
+      ext4_wr16(root + 4, EXT4_EXTENTS_PER_LEAF);
+      ext4_wr16(root + 6, 1);
+      memcpy(root + 8u, gen, sizeof(gen));
+      ext4_wr32(root + 12u, first);
+      ext4_wr32(root + 16u, (UINT32)(leaf & 0xFFFFFFFFu));
+      ext4_wr16(root + 20u, (UINT16)(leaf >> 32));
+      memcpy(in->i_block, root, sizeof(root));
+      return 0;
     }
   }
 
