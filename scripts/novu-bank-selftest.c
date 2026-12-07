@@ -1,0 +1,289 @@
+/* Host-side check for the update backup banks.
+ *
+ * Two banks exist so that a completed update stays undoable while its
+ * successor applies. A one-level undo can only reach the bank named by
+ * state.active or state.pending, so the remaining file is a copy from two
+ * updates ago: nothing reads it back, but it still owns a full backup's
+ * worth of blocks. On the 8 MiB system volume that is roughly an eighth of
+ * the disk held by dead data, and the next update then has to fit its new
+ * bank beside it.
+ *
+ * novu_apply_release_stale_bank() is supposed to delete exactly the bank
+ * that the state cannot name. This test drives it over a block-counted
+ * stand-in volume: 600 blocks of 4096 bytes, two 256-block banks, so the
+ * volume cannot host a third 256-block bank until the dead one is gone.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "novu_apply.h"
+#include "novusfs.h"
+
+#define MAX_FILES 8
+#define BANK_BLOCKS 256u
+#define BANK_BYTES (BANK_BLOCKS * NOVUSFS_BLOCK_SIZE)
+#define CAP_BLOCKS 600u
+
+typedef struct {
+  char path[160];
+  UINT32 blocks;
+  UINT32 bytes;
+  UINT8 *data;
+} fake_file_t;
+
+static fake_file_t files[MAX_FILES];
+static UINT64 used_blocks;
+static UINT32 checks, failures;
+/* Bytes behind "/.novusfs/update-state": magic, active, pending, reserved. */
+static UINT8 g_state[8];
+
+#define CHECK(c) do { \
+  checks++; \
+  if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); \
+    failures++; \
+  } \
+} while (0)
+
+/* ---- heap / logging stubs --------------------------------------------- */
+
+void kputs(const char *s) { (void)s; }
+void kputs_hex(UINT64 v) { (void)v; }
+void *kmalloc(UINT64 size) { return malloc((size_t)size); }
+void kfree(void *p) { free(p); }
+
+/* ---- stand-in volume --------------------------------------------------- */
+
+static fake_file_t *find(const char *path) {
+  for (UINT32 i = 0; i < MAX_FILES; i++) {
+    if (files[i].blocks != 0u && strcmp(files[i].path, path) == 0) return &files[i];
+  }
+  return NULL;
+}
+
+static int store(const char *path, UINT32 bytes) {
+  fake_file_t *f = find(path);
+  UINT32 blocks = (bytes + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;
+
+  if (f == NULL) {
+    for (UINT32 i = 0; i < MAX_FILES; i++) {
+      if (files[i].blocks == 0u) { f = &files[i]; break; }
+    }
+    if (f == NULL) return -1;
+    strncpy(f->path, path, sizeof(f->path) - 1u);
+  } else {
+    used_blocks -= f->blocks;
+  }
+  if (used_blocks + blocks > CAP_BLOCKS) return -1;
+  used_blocks += blocks;
+  f->blocks = blocks;
+  f->bytes = bytes;
+  return 0;
+}
+
+static int drop(const char *path) {
+  fake_file_t *f = find(path);
+
+  if (f == NULL) return -1;
+  used_blocks -= f->blocks;
+  f->blocks = 0;
+  f->bytes = 0;
+  f->path[0] = 0;
+  return 0;
+}
+
+UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
+  (void)fs;
+  if (strcmp(path, "/.novusfs") == 0) return 100u;
+  for (UINT32 i = 0; i < MAX_FILES; i++) {
+    if (files[i].blocks != 0u && strcmp(files[i].path, path) == 0) return i + 1u;
+  }
+  return 0u;
+}
+
+int vfs_write_file(vfs_fs_t *fs, const char *path, const void *data, UINT32 len) {
+  (void)fs;
+  (void)data;
+  return store(path, len);
+}
+
+int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
+  (void)fs;
+  return drop(path);
+}
+
+/* Only reached through novu_apply_path()/undo, which this test does not
+ * drive; the linker needs them anyway because they share the object. */
+vfs_fs_t *vfs_root(void) { return NULL; }
+UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out) {
+  (void)path;
+  if (out) *out = NULL;
+  return 0u;
+}
+
+static INT64 fake_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
+  (void)fs;
+  if (ino == 0u || ino > MAX_FILES) return -1;
+  fake_file_t *f = &files[ino - 1u];
+  if (f->blocks == 0u || off > f->bytes || len > f->bytes - off) return -1;
+  if (strcmp(f->path, "/.novusfs/update-state") == 0) {
+    memcpy(buf, g_state + off, len);
+  } else {
+    memset(buf, 0x5a, len);
+  }
+  return (INT64)len;
+}
+
+static INT64 fake_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
+                        UINT32 len) {
+  (void)fs; (void)ino; (void)off; (void)buf;
+  return (INT64)len;
+}
+
+static int fake_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
+  (void)fs;
+  if (ino == 0u || ino > MAX_FILES) return -1;
+  if (size) *size = files[ino - 1u].bytes;
+  if (mode) *mode = VFS_MODE_FILE;
+  return 0;
+}
+
+static UINT32 fake_lookup(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  (void)fs; (void)dir; (void)name;
+  return 0u;
+}
+static UINT32 fake_creat(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  (void)fs; (void)dir; (void)name;
+  return 0u;
+}
+static UINT32 fake_mkdir(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  (void)fs; (void)dir; (void)name;
+  return 0u;
+}
+
+/* ---- file system / crypto stubs ---------------------------------------- */
+
+UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
+  (void)fs;
+  return CAP_BLOCKS - used_blocks;
+}
+
+INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
+                           const void *data, UINT32 len) {
+  (void)fs; (void)ino; (void)off; (void)data;
+  return (INT64)len;
+}
+
+int novusfs_merkle_build(novusfs_fs_t *fs, UINT8 *out_root) {
+  (void)fs;
+  if (out_root) memset(out_root, 0, 32);
+  return 0;
+}
+
+UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
+  UINT32 crc = ~seed;
+  while (len-- != 0) {
+    UINT32 bit;
+    crc ^= *buf++;
+    for (bit = 0; bit < 8u; bit++) {
+      crc = (crc >> 1u) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+INT32 novu_manifest_parse(const char *text, UINT32 len,
+                          novus_manifest_entry_t *out, UINT32 cap) {
+  (void)text; (void)len; (void)out; (void)cap;
+  return -1;
+}
+
+INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey, UINT64 cur_os_ver,
+                  novus_update_header_t *out_hdr) {
+  (void)buf; (void)len; (void)pubkey; (void)cur_os_ver; (void)out_hdr;
+  return -1;
+}
+
+const UINT8 *novu_update_root_pubkey(void) {
+  static const UINT8 key[32];
+  return key;
+}
+
+/* ---- fixture ----------------------------------------------------------- */
+
+static vfs_fs_t fs;
+static novusfs_fs_t backend;
+
+static void reset(INT32 active, INT32 pending, int banks) {
+  memset(files, 0, sizeof(files));
+  used_blocks = 0;
+  if (banks >= 1) CHECK(store("/.novusfs/update-0", BANK_BYTES) == 0);
+  if (banks >= 2) CHECK(store("/.novusfs/update-1", BANK_BYTES) == 0);
+
+  /* "/.novusfs/update-state": magic + active + pending + reserved. */
+  UINT8 state[8] = {0x4e, 0x52, 0x53, 0x31, (UINT8)active, (UINT8)pending, 0, 0};
+  memcpy(g_state, state, sizeof(state));
+  CHECK(store("/.novusfs/update-state", sizeof(state)) == 0);
+}
+
+static void setup_fs(void) {
+  memset(&fs, 0, sizeof(fs));
+  memset(&backend, 0, sizeof(backend));
+  fs.kind = VFS_KIND_NOVUSFS;
+  fs.ctx = &backend;
+  fs.root = 1u;
+  fs.persistent = 1;
+  fs.readonly = 0;
+  fs.lookup = fake_lookup;
+  fs.creat = fake_creat;
+  fs.mkdir = fake_mkdir;
+  fs.read = fake_read;
+  fs.write = fake_write;
+  fs.stat = fake_stat;
+}
+
+int main(void) {
+  setup_fs();
+
+  /* 1. One completed update: update-0 is the undo target, update-1 is two
+   *    generations old and must go -- that is the megabyte back. */
+  reset(1, 0, 2);
+  CHECK(used_blocks == 2u * BANK_BLOCKS + 1u);
+  CHECK(novu_apply_release_stale_bank(&fs) == 1);
+  CHECK(find("/.novusfs/update-0") != NULL);
+  CHECK(find("/.novusfs/update-1") == NULL);
+  CHECK(used_blocks == BANK_BLOCKS + 1u);
+  /* With 600 blocks total, a fresh 256-block bank could not fit beside two
+   * resident ones (88 free) but fits now (344 free). */
+  CHECK(novusfs_balloc_free_count(&backend) == CAP_BLOCKS - BANK_BLOCKS - 1u);
+  CHECK(store("/.novusfs/update-1", BANK_BYTES) == 0);
+
+  /* 2. Mirror case: active bank is update-1. */
+  reset(2, 0, 2);
+  CHECK(novu_apply_release_stale_bank(&fs) == 1);
+  CHECK(find("/.novusfs/update-0") == NULL);
+  CHECK(find("/.novusfs/update-1") != NULL);
+
+  /* 3. An interrupted update keeps both banks reachable: delete nothing. */
+  reset(1, 2, 2);
+  CHECK(novu_apply_release_stale_bank(&fs) == 0);
+  CHECK(find("/.novusfs/update-0") != NULL);
+  CHECK(find("/.novusfs/update-1") != NULL);
+  CHECK(used_blocks == 2u * BANK_BLOCKS + 1u);
+
+  /* 4. Crash before the first commit: both banks are leftovers. */
+  reset(0, 0, 2);
+  CHECK(novu_apply_release_stale_bank(&fs) == 2);
+  CHECK(used_blocks == 1u);
+
+  /* 5. A corrupt state must not be guessed at: refuse and keep the banks. */
+  reset(1, 0, 2);
+  CHECK(drop("/.novusfs/update-state") == 0);
+  CHECK(store("/.novusfs/update-state", 4u) == 0); /* wrong size */
+  CHECK(novu_apply_release_stale_bank(&fs) == NOVU_APPLY_EIO);
+  CHECK(find("/.novusfs/update-0") != NULL);
+  CHECK(find("/.novusfs/update-1") != NULL);
+
+  printf("novu-bank-selftest: %u checks, %u failures\n", checks, failures);
+  return failures == 0u ? 0 : 1;
+}

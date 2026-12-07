@@ -141,6 +141,27 @@ static int remove_file(vfs_fs_t *fs, const char *path) {
     return vfs_unlink_path(fs, path);
 }
 
+/* One-level undo can only reach the bank named by state.active or
+ * state.pending; the third possibility is a copy from two updates ago that
+ * nothing reads back. On the 8 MiB system volume a resident backup costs a
+ * full megabyte, so an unreachable bank is deleted as soon as the state says
+ * so instead of waiting to be overwritten some update later. Returns how
+ * many banks were removed, or a negative NOVU_APPLY_* code. */
+INT32 novu_apply_release_stale_bank(vfs_fs_t *fs) {
+    rollback_state_t state;
+    INT32 freed = 0;
+
+    if (!writable_root(fs)) return NOVU_APPLY_EDENY;
+    if (read_state(fs, &state) != 0) return NOVU_APPLY_EIO;
+    for (UINT8 slot = 1u; slot <= 2u; slot++) {
+        if (slot == state.active || slot == state.pending) continue;
+        if (vfs_lookup_path(fs, g_banks[slot]) == 0u) continue;
+        if (remove_file(fs, g_banks[slot]) != 0) return NOVU_APPLY_EIO;
+        freed++;
+    }
+    return freed;
+}
+
 static UINT32 bank_crc(backup_t *backup) {
     UINT32 old = backup->crc;
     UINT32 crc;
@@ -246,6 +267,16 @@ static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
     if (rc != 0) return rc;
 
     slot = state.active == 1u ? 2u : 1u;
+    /* The slot being written holds the bank of two updates ago: neither undo
+     * nor crash recovery can name it any more. Release it before allocating
+     * the new one, otherwise the replacement has to fit in the space left
+     * beside its own dead predecessor and a tight volume reports ENOSPC in
+     * the middle of the write. */
+    if (remove_file(fs, g_banks[slot]) != 0) return NOVU_APPLY_EIO;
+    if (novusfs_balloc_free_count((novusfs_fs_t *)fs->ctx) <
+        (sizeof(*backup) + backup->bytes + NOVUSFS_BLOCK_SIZE - 1u) /
+                NOVUSFS_BLOCK_SIZE + 8u)
+        return NOVU_APPLY_EFULL;
     if (replace_file(fs, g_banks[slot], (const UINT8 *)backup,
                      (UINT32)sizeof(*backup) + backup->bytes) != 0)
         return NOVU_APPLY_EIO;
@@ -264,6 +295,8 @@ static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
             if (restore_files(fs, backup) != 0) return NOVU_APPLY_EPENDING;
             state.pending = NO_BANK;
             if (store_state(fs, &state) != 0) return NOVU_APPLY_EPENDING;
+            /* The cancelled bank is unreachable again: give its blocks back. */
+            (void)novu_apply_release_stale_bank(fs);
             (void)novusfs_merkle_build(fs->ctx, NULL);
             return NOVU_APPLY_EIO;
         }
@@ -271,6 +304,8 @@ static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
     state.active = slot;
     state.pending = NO_BANK;
     if (store_state(fs, &state) != 0) return NOVU_APPLY_EPENDING;
+    /* Undo now reads `slot`, so the previous generation is dead weight. */
+    (void)novu_apply_release_stale_bank(fs);
     return novusfs_merkle_build(fs->ctx, NULL) == 0 ? NOVU_APPLY_OK : NOVU_APPLY_EIO;
 }
 
@@ -328,8 +363,11 @@ INT32 novu_apply_undo_last(const UINT8 uuid[8]) {
         } else if (restore_files(fs, backup) == 0) {
             if (state.pending != NO_BANK) state.pending = NO_BANK;
             else state.active = NO_BANK;
-            if (store_state(fs, &state) == 0 && novusfs_merkle_build(fs->ctx, NULL) == 0)
-                rc = NOVU_APPLY_OK;
+            if (store_state(fs, &state) == 0) {
+                /* Nothing is undoable now: both banks are stale. */
+                (void)novu_apply_release_stale_bank(fs);
+                if (novusfs_merkle_build(fs->ctx, NULL) == 0) rc = NOVU_APPLY_OK;
+            }
         }
     }
     kfree(backup);

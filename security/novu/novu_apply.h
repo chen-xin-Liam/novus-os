@@ -2,6 +2,7 @@
 #define NOVUS_NOVU_APPLY_H
 
 #include "novu_format.h"
+#include "vfs.h"
 
 #define NOVU_APPLY_OK           0
 #define NOVU_APPLY_EDENY       -1
@@ -19,5 +20,12 @@
  * changes. One completed update or an interrupted application can be undone. */
 INT32 novu_apply_path(const char *path);
 INT32 novu_apply_undo_last(const UINT8 uuid[8]);
+
+/* Delete backup banks that neither the active nor the pending slot names.
+ * One-level undo can only reach those two, so a third file is a copy from
+ * two updates ago that nothing reads back -- yet it still owns a full
+ * backup's worth of blocks. Returns the number of banks removed, or a
+ * negative NOVU_APPLY_* code. */
+INT32 novu_apply_release_stale_bank(vfs_fs_t *fs);
 
 #endif
