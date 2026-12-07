@@ -54,6 +54,25 @@ static mut RAW: [u8; BODY_CAP] = [0; BODY_CAP];
 static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
 static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 
+/* Visited addresses, oldest first. `hpos` is the entry on screen, so a new
+ * navigation truncates whatever was ahead of it - the same rule every browser
+ * uses, and the reason Back is not a plain stack of every URL ever typed. */
+const HIST_MAX: usize = 16;
+static mut HIST_URL: [[u8; URL_MAX]; HIST_MAX] = [[0; URL_MAX]; HIST_MAX];
+static mut HIST_LEN: [u16; HIST_MAX] = [0; HIST_MAX];
+
+fn hist_url(i: usize) -> &'static mut [u8; URL_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(HIST_URL).cast::<[u8; URL_MAX]>().add(i) }
+}
+
+fn hist_len(i: usize) -> u16 {
+    unsafe { *core::ptr::addr_of!(HIST_LEN).cast::<u16>().add(i) }
+}
+
+fn hist_set_len(i: usize, n: u16) {
+    unsafe { *core::ptr::addr_of_mut!(HIST_LEN).cast::<u16>().add(i) = n }
+}
+
 fn raw() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(RAW) as *mut u8, BODY_CAP) }
 }
@@ -76,6 +95,49 @@ struct Page {
     nlines: usize,
     scroll: usize,
     ok: bool,
+    hcount: usize,
+    hpos: usize,
+}
+
+/* Record `p.url` as the entry being visited. Called only for a navigation the
+ * user asked for (Enter, Go, a click on the page); Back and Forward replay an
+ * existing entry and must not rewrite the list. */
+fn remember(p: &mut Page) {
+    if p.hcount > 0 && p.hpos + 1 < p.hcount {
+        p.hcount = p.hpos + 1;
+    }
+    let mut slot = p.hcount.min(HIST_MAX - 1);
+
+    if p.hcount >= HIST_MAX {
+        /* Drop the oldest entry so the newest is always kept. */
+        let mut i = 1;
+        while i < HIST_MAX {
+            let (src, dst) = (hist_url(i) as *mut [u8; URL_MAX], hist_url(i - 1));
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, 1) };
+            hist_set_len(i - 1, hist_len(i));
+            i += 1;
+        }
+        slot = HIST_MAX - 1;
+        p.hcount = HIST_MAX;
+    }
+    let dst = hist_url(slot);
+    dst[..p.url_len].copy_from_slice(&p.url[..p.url_len]);
+    dst[p.url_len] = 0;
+    hist_set_len(slot, p.url_len as u16);
+    p.hpos = slot;
+    if p.hcount <= slot {
+        p.hcount = slot + 1;
+    }
+}
+
+fn go_entry(w: &mut wm::Win, p: &mut Page, i: usize) {
+    let n = hist_len(i) as usize;
+
+    p.hpos = i;
+    p.url_len = n;
+    p.url[..n].copy_from_slice(&hist_url(i)[..n]);
+    p.url[n] = 0;
+    load(w, p);
 }
 
 fn copy_str(dst: &mut [u8], s: &str) -> usize {
@@ -559,7 +621,8 @@ const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
 \xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\x8d\xb3\xe5\x8f\xaf\xe3\x80\x82</p>\
 <ul><li>SYS_HTTPS \xe8\xb4\x9f\xe8\xb4\xa3 DNS \xe3\x80\x81 TLS \xe4\xb8\x8e\xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x91\xe9\x80\x81\xef\xbc\x9b</li>\
 <li>\xe6\x9c\xac\xe9\xa1\xb5\xe5\xb1\x95\xe5\xbc\x80\xe5\xb1\x82\xe5\x9c\xa8\xe5\xba\x94\xe7\x94\xa8\xe5\x86\x85\xef\xbc\x9a\xe7\x8a\xb6\xe6\x80\x81\xe8\xa1\x8c\xe3\x80\x81 chunked \xe8\xa7\xa3\xe7\xa0\x81\xe3\x80\x81 HTML \xe5\x88\xb0\xe6\x96\x87\xe6\x9c\xac\xe3\x80\x81\xe6\x8d\xa2\xe8\xa1\x8c\xe3\x80\x82</li>\
-<li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xef\xbc\x8c Home / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xe3\x80\x82</li></ul>\
+<li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xef\xbc\x8c Home / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xe3\x80\x82</li>\
+<li>\xe5\xb7\xa5\xe5\x85\xb7\xe6\xa0\x8f\xe7\x9a\x84 &lt; &gt; \xe6\x88\x96\xe5\xb7\xa6\xe5\x8f\xb3\xe9\x94\xae\xe5\x9b\x9e\xe9\x80\x80\xe4\xb8\x8e\xe5\x89\x8d\xe8\xbf\x9b\xe3\x80\x82</li></ul>\
 <p>\xe5\xa6\x82\xe6\x9e\x9c\xe7\xbd\x91\xe7\xbb\x9c\xe6\x88\x96\xe8\xaf\x81\xe4\xb9\xa6\xe9\x93\xbe\xe4\xb8\x8d\xe5\x8f\xaf\xe7\x94\xa8\xef\xbc\x8c\
 \xe9\xa1\xb5\xe9\x9d\xa2\xe4\xbc\x9a\xe5\x81\x9c\xe5\x9c\xa8\xe8\xbf\x99\xe9\x87\x8c\xe8\x80\x8c\xe4\xb8\x8d\xe4\xbc\x9a\xe7\xa9\xba\xe7\x99\xbd\xe3\x80\x82</p>";
 
@@ -662,8 +725,18 @@ fn bar_h() -> i16 {
     ui::px(44)
 }
 
+fn back_rect() -> (i16, i16, i16, i16) {
+    (ui::px(12), ui::px(8), ui::px(28), ui::px(28))
+}
+
+fn fwd_rect() -> (i16, i16, i16, i16) {
+    (back_rect().0 + back_rect().2 + ui::px(4), ui::px(8), ui::px(28), ui::px(28))
+}
+
 fn addr_rect() -> (i16, i16, i16, i16) {
-    (ui::px(12), ui::px(8), ui::cw() - ui::px(12 + 96 + 12 + 12), ui::px(28))
+    (fwd_rect().0 + fwd_rect().2 + ui::px(8), ui::px(8),
+     ui::cw() - (fwd_rect().0 + fwd_rect().2 + ui::px(8)) - ui::px(96 + 12 + 12),
+     ui::px(28))
 }
 
 fn go_rect() -> (i16, i16, i16, i16) {
@@ -704,6 +777,22 @@ fn draw(w: &mut wm::Win, p: &Page) {
     w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
 
     let (ax, ay, aw, ah) = addr_rect();
+
+    /* Back / forward: filled when the entry exists, outlined otherwise, so the
+     * toolbar still reads as two buttons on the first page. */
+    let (bx, by, bw, bh) = back_rect();
+    let back_on = p.hpos > 0;
+    w.fill(bx, by, bw, bh, if back_on { ui::card_bg() } else { ui::bg() });
+    w.frame(bx, by, bw, bh, if back_on { ui::line() } else { ui::dim() });
+    w.text(bx + ui::px(10), by + ui::px(6),
+           if back_on { ui::text() } else { ui::dim() }, "<");
+    let (fx, fy, fw, fh) = fwd_rect();
+    let fwd_on = p.hpos + 1 < p.hcount;
+    w.fill(fx, fy, fw, fh, if fwd_on { ui::card_bg() } else { ui::bg() });
+    w.frame(fx, fy, fw, fh, if fwd_on { ui::line() } else { ui::dim() });
+    w.text(fx + ui::px(10), fy + ui::px(6),
+           if fwd_on { ui::text() } else { ui::dim() }, ">");
+
     w.fill(ax, ay, aw, ah, ui::bg());
     w.frame(ax, ay, aw, ah, if p.focused { ui::accent() } else { ui::line() });
     let url = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
@@ -824,10 +913,13 @@ pub extern "C" fn _start() -> ! {
         nlines: 0,
         scroll: 0,
         ok: true,
+        hcount: 0,
+        hpos: 0,
     };
     /* Start on the built-in page: the first frame then proves the whole
      * strip/wrap/paint path before any network is involved. */
     p.url_len = copy_str(&mut p.url, "about:novus");
+    remember(&mut p);
     load(&mut win, &mut p);
     draw(&mut win, &p);
 
@@ -839,9 +931,18 @@ pub extern "C" fn _start() -> ! {
                     sys::exit(0);
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT => {
-                    if ui::inside(addr_rect(), m.x, m.y) {
+                    if ui::inside(back_rect(), m.x, m.y) {
+                        if p.hpos > 0 {
+                            let prev = p.hpos - 1; go_entry(&mut win, &mut p, prev);
+                        }
+                    } else if ui::inside(fwd_rect(), m.x, m.y) {
+                        if p.hpos + 1 < p.hcount {
+                            let next = p.hpos + 1; go_entry(&mut win, &mut p, next);
+                        }
+                    } else if ui::inside(addr_rect(), m.x, m.y) {
                         p.focused = true;
                     } else if ui::inside(go_rect(), m.x, m.y) {
+                        remember(&mut p);
                         load(&mut win, &mut p);
                     } else {
                         p.focused = false;
@@ -852,6 +953,7 @@ pub extern "C" fn _start() -> ! {
                     let _ = mods;
                     match key {
                         KEY_ENTER => {
+                            remember(&mut p);
                             load(&mut win, &mut p);
                         }
                         KEY_ESC => p.focused = false,
@@ -876,7 +978,18 @@ pub extern "C" fn _start() -> ! {
                         KEY_END => {
                             p.scroll = p.nlines.saturating_sub(visible());
                         }
-                        KEY_LEFT | KEY_RIGHT => {}
+                        KEY_LEFT => {
+                            /* Outside the address field the arrows walk the
+                             * history, the way a viewer expects them to. */
+                            if !p.focused && p.hpos > 0 {
+                                let prev = p.hpos - 1; go_entry(&mut win, &mut p, prev);
+                            }
+                        }
+                        KEY_RIGHT => {
+                            if !p.focused && p.hpos + 1 < p.hcount {
+                                let next = p.hpos + 1; go_entry(&mut win, &mut p, next);
+                            }
+                        }
                         _ => {
                             if p.focused {
                                 add_char(&mut p.url, &mut p.url_len, key, URL_MAX - 1);
