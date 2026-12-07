@@ -36,6 +36,37 @@ static UINT8 g_dirblk[EXT4_BLOCK_MAX];
 /* The inode flag that says a directory is indexed (htree). */
 #define EXT4_INDEX_FL 0x1000u
 
+/* Bytes of a directory block that can hold entries. A metadata_csum volume
+ * spends the last 12 on the checksum tail; an entry that runs into it would
+ * both hide the tail and break the checksum. */
+static UINT32 dir_room(const ext4_fs_t *fs) {
+  return fs->block_size - (fs->metadata_csum != 0u ? EXT4_DIR_TAIL_SIZE : 0u);
+}
+
+/* Write one directory block, refreshing its checksum tail first. Every write
+ * of a directory block goes through here: a block whose tail is stale makes
+ * fsck throw the whole directory away. */
+static int dir_write(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 dir_ino,
+                     UINT64 phys, UINT8 *buf) {
+  if (fs->metadata_csum != 0u) {
+    UINT32 room = dir_room(fs);
+    UINT32 c;
+    UINT8  io[4];
+    UINT8  gen[4];
+
+    memset(buf + room, 0, EXT4_DIR_TAIL_SIZE);
+    ext4_wr16(buf + room + 4u, (UINT16)EXT4_DIR_TAIL_SIZE);
+    buf[room + 7u] = 0xDEu; /* EXT4_FT_DIR_CSUM */
+    ext4_wr32(io, dir_ino);
+    ext4_wr32(gen, dir->gen);
+    c = ext4_crc32c(fs->csum_seed, io, 4u);
+    c = ext4_crc32c(c, gen, 4u);
+    c = ext4_crc32c(c, buf, room);
+    ext4_wr32(buf + room + 8u, c);
+  }
+  return ext4_blk_write(fs, phys, buf);
+}
+
 /* Per-entry callback. Returns 1 to stop the walk early. */
 typedef int (*ext4_dirent_fn)(void *arg, UINT32 ino, const char *name,
                               UINT8 type);
@@ -375,7 +406,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
       return -1;
     }
-    while (off + 8u <= fs->block_size) {
+    while (off + 8u <= dir_room(fs)) {
       UINT32 rec = ext4_rd16(g_dirblk + off + 4);
       UINT32 inode_hdr = ext4_rd32(g_dirblk + off);
       UINT8  nlen = g_dirblk[off + 6];
@@ -398,7 +429,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
         g_dirblk[noff + 6] = (UINT8)namelen;
         g_dirblk[noff + 7] = type;
         memcpy(g_dirblk + noff + 8u, name, namelen);
-        if (ext4_blk_write(fs, phys, g_dirblk) != 0) {
+        if (dir_write(fs, &dir, dir_ino, phys, g_dirblk) != 0) {
           return -1;
         }
         return 0;
@@ -411,7 +442,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
    * entry. */
   {
     UINT64 newblk = 0;
-    UINT32 rec = fs->block_size;
+    UINT32 rec = dir_room(fs);
     UINT32 used = needed;
     UINT32 noff = 0;
 
@@ -426,7 +457,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     g_dirblk[noff + 6] = (UINT8)namelen;
     g_dirblk[noff + 7] = type;
     memcpy(g_dirblk + noff + 8u, name, namelen);
-    if (ext4_blk_write(fs, newblk, g_dirblk) != 0) {
+    if (dir_write(fs, &dir, dir_ino, newblk, g_dirblk) != 0) {
       (void)ext4_free_block(fs, newblk);
       return -1;
     }
@@ -504,15 +535,20 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   g_dirblk[7] = EXT4_FT_DIR;
   g_dirblk[8] = '.';
   ext4_wr32(g_dirblk + 12, dir_ino);                 /* ".." -> parent */
-  ext4_wr16(g_dirblk + 16, (UINT16)(fs->block_size - 12u));
+  ext4_wr16(g_dirblk + 16, (UINT16)(dir_room(fs) - 12u));
   g_dirblk[18] = 2;
   g_dirblk[19] = EXT4_FT_DIR;
   g_dirblk[20] = '.';
   g_dirblk[21] = '.';
-  if (ext4_blk_write(fs, blk, g_dirblk) != 0) {
-    (void)ext4_free_block(fs, blk);
-    (void)ext4_free_inode(fs, ino);
-    return 0;
+  {
+    ext4_inode_t self;
+    memset(&self, 0, sizeof(self));
+    self.gen = 0u;
+    if (dir_write(fs, &self, ino, blk, g_dirblk) != 0) {
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return 0;
+    }
   }
   memset(&in, 0, sizeof(in));
   in.mode = 0x41EDu; /* S_IFDIR | 0755 */
@@ -536,8 +572,25 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     return 0;
   }
   if (dir_add_entry(fs, dir_ino, name, ino, EXT4_FT_DIR) != 0) {
+    (void)ext4_free_block(fs, blk);
     (void)ext4_free_inode(fs, ino);
     return 0;
+  }
+  /* A subdirectory is one more name for the parent: the link count on the
+   * parent inode and the group's directory counter both have to follow, or
+   * every fsck reports the parent as over-linked. */
+  {
+    ext4_inode_t parent;
+    UINT32       g = (ino - 1u) / fs->inodes_per_group;
+
+    if (ext4_inode_read(fs, dir_ino, &parent) == 0) {
+      parent.links++;
+      (void)ext4_inode_write(fs, dir_ino, &parent);
+    }
+    if (g < fs->group_count) {
+      fs->groups[g].used_dirs++;
+      (void)ext4_group_update(fs, g);
+    }
   }
   return ino;
 }
@@ -573,7 +626,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
       return -1;
     }
-    while (off + 8u <= fs->block_size) {
+    while (off + 8u <= dir_room(fs)) {
       UINT32 inode = ext4_rd32(g_dirblk + off);
       UINT32 rec = ext4_rd16(g_dirblk + off + 4);
       UINT8  nlen = g_dirblk[off + 6];
@@ -591,7 +644,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         if (dir_name_eq(ename, name)) {
           found_ino = inode;
           ext4_wr32(g_dirblk + off, 0); /* mark deleted */
-          if (ext4_blk_write(fs, phys, g_dirblk) != 0) {
+          if (dir_write(fs, &dir, dir_ino, phys, g_dirblk) != 0) {
             return -1;
           }
           break;
@@ -615,14 +668,20 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       target.links--;
       return ext4_inode_write(fs, found_ino, &target);
     }
-    /* A directory takes one link away from its parent (the ".." entry). */
+    /* A directory takes one link away from its parent (the ".." entry), and
+     * the group it lived in has one directory less. */
     if ((target.mode & 0xF000u) == 0x4000u) {
       ext4_inode_t parent;
+      UINT32       g = (found_ino - 1u) / fs->inodes_per_group;
 
       if (ext4_inode_read(fs, dir_ino, &parent) == 0 &&
           parent.links > 0u) {
         parent.links--;
         (void)ext4_inode_write(fs, dir_ino, &parent);
+      }
+      if (g < fs->group_count && fs->groups[g].used_dirs > 0u) {
+        fs->groups[g].used_dirs--;
+        (void)ext4_group_update(fs, g);
       }
     }
   }

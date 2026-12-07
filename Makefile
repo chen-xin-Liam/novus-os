@@ -212,6 +212,7 @@ kernel/sysapps.c \
        fs/iso9660/vfs_iso9660.c \
        fs/ext4/volume.c \
        fs/ext4/alloc.c \
+       fs/ext4/csum.c \
        fs/ext4/mount.c \
        fs/ext4/format.c \
        fs/ext4/inode.c \

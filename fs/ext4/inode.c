@@ -41,6 +41,7 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
   p = g_blk + within;
   memset(out, 0, sizeof(*out));
   out->mode = ext4_rd16(p + 0x00);
+  out->gen = ext4_rd32(p + 0x64);
   out->links = ext4_rd16(p + 0x1A);
   out->blocks = ext4_rd32(p + 0x1C);
   out->flags = ext4_rd32(p + 0x20);
@@ -85,6 +86,9 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
     ext4_wr16(p + 0x80, in->extra_isize);
     ext4_wr32(p + 0x6C, (UINT32)(in->size >> 32));
   }
+  /* metadata_csum: the inode checksum covers the inode number, the
+   * generation (left alone here) and every byte of the raw inode. */
+  ext4_csum_inode(fs, ino, p);
   return ext4_blk_write(fs, blk, g_blk);
 }
 
@@ -270,6 +274,7 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
         return -1;
       }
       first = ext4_rd32(g_blk + 12u); /* the leaf's lowest logical block */
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk);
       if (ext4_blk_write(fs, leaf, g_blk) != 0) {
         (void)ext4_free_block(fs, leaf);
         return -1;
@@ -283,6 +288,8 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       ext4_wr32(root + 12u, first);
       ext4_wr32(root + 16u, (UINT32)(leaf & 0xFFFFFFFFu));
       ext4_wr16(root + 20u, (UINT16)(leaf >> 32));
+      /* The promoted leaf is a block of the file as much as its data is. */
+      in->blocks += fs->block_size / 512u;
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }
@@ -316,6 +323,7 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
     }
     if (ext4_leaf_insert(g_blk, lblk, len, phys,
                          (fs->block_size - 12u) / 12u) == 0) {
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk);
       if (ext4_blk_write(fs, leaf_block, g_blk) != 0) {
         return -1;
       }
@@ -346,15 +354,19 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
         ext4_wr16(e + 6, (UINT16)(phys >> 32));
         ext4_wr32(e + 8, (UINT32)(phys & 0xFFFFFFFFu));
       }
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk);
       if (ext4_blk_write(fs, fresh, g_blk) != 0) {
         (void)ext4_free_block(fs, fresh);
         return -1;
       }
+      in->blocks += fs->block_size / 512u;
       slot = root + 12u + entries * 12u;
       ext4_wr32(slot + 0, lblk);
       ext4_wr32(slot + 4, (UINT32)(fresh & 0xFFFFFFFFu));
       ext4_wr16(slot + 8, (UINT16)(fresh >> 32));
       ext4_wr16(root + 2, (UINT16)(entries + 1u));
+      /* The promoted leaf is a block of the file as much as its data is. */
+      in->blocks += fs->block_size / 512u;
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }

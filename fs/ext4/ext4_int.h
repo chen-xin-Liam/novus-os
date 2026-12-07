@@ -45,4 +45,20 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino);
 /* How many extents fit in one extent tree node. */
 #define EXT4_EXTENTS_PER_LEAF 4u
 
+/* metadata_csum: see csum.c. Every helper is a no-op on a volume without the
+ * feature, so callers never test it themselves. */
+UINT32 ext4_crc32c(UINT32 crc, const void *buf, UINT32 len);
+void   ext4_csum_seed_init(ext4_fs_t *fs);
+void   ext4_csum_super(ext4_fs_t *fs, UINT8 *sb);
+void   ext4_csum_group_desc(ext4_fs_t *fs, UINT32 g, UINT8 *desc);
+void   ext4_csum_inode(ext4_fs_t *fs, UINT32 ino, UINT8 *inode);
+void   ext4_csum_extent_block(ext4_fs_t *fs, UINT32 ino, UINT32 gen,
+                              UINT8 *blk);
+void   ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
+                              const UINT8 *bitmap);
+
+/* The group whose descriptor holds the block/inode bitmap of group `g`: in a
+ * flex group that is its first member. */
+UINT32 ext4_flex_leader(const ext4_fs_t *fs, UINT32 g);
+
 #endif /* NOVUS_EXT4_INT_H */

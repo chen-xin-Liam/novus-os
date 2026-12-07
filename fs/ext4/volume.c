@@ -88,6 +88,11 @@ int ext4_sb_load(ext4_fs_t *fs) {
   fs->journal_ino = ext4_rd32(sb + 0xF8);
   fs->root_ino = EXT4_ROOT_INO;
   fs->lost_found_ino = EXT4_LOST_FOUND_INO;
+  memcpy(fs->uuid, sb + EXT4_SB_UUID_OFF, 16u);
+  if ((fs->feature_incompat & EXT4_INCOMPAT_CSUM_SEED) != 0u) {
+    fs->csum_seed = ext4_rd32(sb + EXT4_SB_CSUM_SEED_OFF);
+  }
+  ext4_csum_seed_init(fs);
   return 0;
 }
 
@@ -100,6 +105,7 @@ int ext4_sb_store(ext4_fs_t *fs) {
   }
   ext4_wr32(sb + 0x0C, fs->free_blocks & 0xFFFFFFFFu);
   ext4_wr32(sb + 0x10, fs->free_inodes);
+  ext4_csum_super(fs, sb);
   if (blkdev_write(fs->dev, EXT4_SUPER_OFFSET / BLKDEV_SECTOR_SIZE,
                    EXT4_SUPER_SIZE / BLKDEV_SECTOR_SIZE, sb) != 0) {
     return -1;
@@ -132,14 +138,27 @@ int ext4_gd_read(ext4_fs_t *fs, UINT32 g, ext4_group_t *out) {
   out->free_blocks = ext4_rd16(p + 0x0C);
   out->free_inodes = ext4_rd16(p + 0x0E);
   out->used_dirs = ext4_rd16(p + 0x10);
+  out->itable_unused = ext4_rd16(p + 0x1C);
+  out->block_bitmap_csum = ext4_rd16(p + 0x18);
+  out->inode_bitmap_csum = ext4_rd16(p + 0x1A);
   if (fs->desc_size == 64u) {
     out->block_bitmap |= (UINT64)ext4_rd32(p + 0x20) << 32;
     out->inode_bitmap |= (UINT64)ext4_rd32(p + 0x24) << 32;
     out->inode_table |= (UINT64)ext4_rd32(p + 0x28) << 32;
     out->free_blocks |= (UINT32)ext4_rd16(p + 0x2C) << 16;
     out->free_inodes |= (UINT32)ext4_rd16(p + 0x2E) << 16;
+    out->itable_unused |= (UINT32)ext4_rd16(p + 0x32) << 16;
+    out->block_bitmap_csum |= (UINT32)ext4_rd16(p + 0x38) << 16;
+    out->inode_bitmap_csum |= (UINT32)ext4_rd16(p + 0x3A) << 16;
   }
   return 0;
+}
+
+UINT32 ext4_flex_leader(const ext4_fs_t *fs, UINT32 g) {
+  if ((fs->feature_incompat & EXT4_INCOMPAT_FLEX_BG) != 0u) {
+    return (g / 8u) * 8u;
+  }
+  return g;
 }
 
 int ext4_group_update(ext4_fs_t *fs, UINT32 g) {
@@ -163,12 +182,19 @@ int ext4_group_update(ext4_fs_t *fs, UINT32 g) {
   ext4_wr16(p + 0x0C, (UINT16)(grp->free_blocks & 0xFFFFu));
   ext4_wr16(p + 0x0E, (UINT16)(grp->free_inodes & 0xFFFFu));
   ext4_wr16(p + 0x10, (UINT16)(grp->used_dirs & 0xFFFFu));
+  ext4_wr16(p + 0x1C, (UINT16)(grp->itable_unused & 0xFFFFu));
+  ext4_wr16(p + 0x18, (UINT16)(grp->block_bitmap_csum & 0xFFFFu));
+  ext4_wr16(p + 0x1A, (UINT16)(grp->inode_bitmap_csum & 0xFFFFu));
   if (fs->desc_size == 64u) {
     ext4_wr32(p + 0x20, (UINT32)(grp->block_bitmap >> 32));
     ext4_wr32(p + 0x24, (UINT32)(grp->inode_bitmap >> 32));
     ext4_wr32(p + 0x28, (UINT32)(grp->inode_table >> 32));
     ext4_wr16(p + 0x2C, (UINT16)(grp->free_blocks >> 16));
     ext4_wr16(p + 0x2E, (UINT16)(grp->free_inodes >> 16));
+    ext4_wr16(p + 0x32, (UINT16)(grp->itable_unused >> 16));
+    ext4_wr16(p + 0x38, (UINT16)(grp->block_bitmap_csum >> 16));
+    ext4_wr16(p + 0x3A, (UINT16)(grp->inode_bitmap_csum >> 16));
   }
+  ext4_csum_group_desc(fs, g, p);
   return ext4_blk_write(fs, blk, g_blk);
 }
