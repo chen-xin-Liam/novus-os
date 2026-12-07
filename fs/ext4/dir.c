@@ -14,9 +14,12 @@
  *            we walk the tree instead.
  *
  * The inode flag EXT4_INDEX_FL (0x1000) marks an htree directory; a linear
- * one never has it. Writing (creat/mkdir/unlink) is implemented for linear
- * directories only; htree directories are read correctly but converting a
- * growing directory to htree is the next milestone.
+ * one never has it. Both shapes are read. Writing goes through the linear
+ * path, so a directory that Linux had indexed is converted back first
+ * (dir_deindex): a depth-0 tree needs nothing more than clearing the flag,
+ * because its block 0 is already shaped like an empty linear block and the
+ * leaves are ordinary record chains. Building an index of our own is the
+ * next milestone.
  */
 
 #include "kernel.h"
@@ -105,9 +108,9 @@ static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 lblk,
                         UINT8 levels, ext4_dirent_fn cb, void *arg,
                         int *stop) {
   UINT64 phys = 0;
-  const UINT8 *base;
   UINT32 h;
   UINT32 count;
+  UINT32 base;
   UINT32 i;
 
   if (*stop) {
@@ -126,16 +129,27 @@ static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 lblk,
   /* An index node: the countlimit overlays the first dx_entry. The root
    * sits at offset 32 (after "." / ".." and the dx_root_info); every other
    * node is a single 8-byte fake dirent followed by the entries. */
-  base = (lblk == 0u) ? g_dirblk + 32u : g_dirblk + 8u;
-  h = ext4_rd32(base);
+  base = (lblk == 0u) ? 32u : 8u;
+  h = ext4_rd32(g_dirblk + base);
   count = (h >> 16) & 0xFFFFu;
   if (count == 0u || count > fs->block_size / 8u) {
     return; /* implausible index: bail */
   }
   for (i = 1; i < count && !*stop; i++) {
-    const UINT8 *e = base + (UINT32)(8u * i);
-    UINT32 child = ext4_rd32(e + 4);
+    UINT32 child;
 
+    /* Descending reuses g_dirblk for the child's block, which used to
+     * destroy this node's remaining entries: every child after the first
+     * was read out of whatever leaf the previous recursion had left behind,
+     * so a directory with two or more leaves lost all but one of them. Read
+     * the node back before each entry. */
+    if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+      return;
+    }
+    child = ext4_rd32(g_dirblk + base + (UINT32)(8u * i) + 4u);
+    if (child == 0u) {
+      continue;
+    }
     dir_dx_walk(fs, dir, child, (UINT8)(levels - 1u), cb, arg, stop);
   }
 }
@@ -248,6 +262,75 @@ int ext4_readdir(ext4_fs_t *fs, UINT32 dir_ino,
 
 /* ---- writing: add / remove a directory entry --------------------------- */
 
+/* Convert an indexed (htree) directory back to a linear one.
+ *
+ * Both write paths scan blocks front to back, and an indexed directory has
+ * its entries in leaf blocks that the linear scan only reaches by accident:
+ * the leaves sit at logical blocks 1..n-1 in hash order, which is harmless,
+ * but at depth 1 and deeper the dx_node blocks sit among them and are not
+ * record chains at all. Before this, every insert into a directory Linux had
+ * grown past one block just failed.
+ *
+ * Depth 0 needs no data movement. Block 0 already looks like an empty linear
+ * first block - "." with rec_len 12, then ".." whose rec_len covers the rest
+ * of the block - and the dx_root_info plus the index entries live inside
+ * that ".." slack, which a linear scan skips over. So the conversion is
+ * exactly "clear EXT4_INDEX_FL": the leaves are plain record chains, and a
+ * linear scan returns the same entries the tree walk did, only in block
+ * order instead of hash order, which lookup, readdir and unlink do not care
+ * about. Linux or e2fsck will build a fresh index when it wants one.
+ *
+ * The guards below make sure the block really is the shape described above;
+ * anything else (depth >= 1, a block that is not a dx_root) keeps failing
+ * loudly instead of being half converted. */
+static int dir_deindex(ext4_fs_t *fs, ext4_inode_t *dir, UINT32 dir_ino) {
+  UINT64 phys = 0;
+  UINT32 bs = fs->block_size;
+
+  if (dir->size < (UINT64)bs * 2u) {
+    return -1; /* only the root block: nothing to linearise */
+  }
+  if (ext4_map_block(fs, dir, 0, &phys) != 1) {
+    return -1;
+  }
+  if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return -1;
+  }
+  /* dx_root_info at offset 24: reserved_zero, hash_version, info_length,
+   * indirect_levels, unused_flags. Only a one-level tree is converted. */
+  if (g_dirblk[30] != 0u) {
+    return -1;
+  }
+  /* "." at 0, ".." at 12. The index hides behind the ".." record length,
+   * which therefore already covers the rest of the block; a linear empty
+   * directory looks exactly the same, which is why nothing has to move. */
+  if (ext4_rd32(g_dirblk + 0) == 0u || ext4_rd16(g_dirblk + 4) != 12u ||
+      g_dirblk[6] != 1u || g_dirblk[8] != '.' ||
+      ext4_rd32(g_dirblk + 12) == 0u ||
+      ext4_rd16(g_dirblk + 16) != (UINT16)(bs - 12u) ||
+      g_dirblk[18] != 2u || g_dirblk[20] != '.' || g_dirblk[21] != '.') {
+    return -1;
+  }
+  dir->flags &= ~EXT4_INDEX_FL;
+  if (ext4_inode_write(fs, dir_ino, dir) != 0) {
+    return -1;
+  }
+  kputs("[EXT4] dir ");
+  kputs_dec(dir_ino);
+  kputs(" index -> linear\n");
+  return 0;
+}
+
+/* Clear the index flag of an indexed directory so the linear write path can
+ * work on it, or fail when the directory is not convertible. */
+static int dir_make_writable(ext4_fs_t *fs, ext4_inode_t *dir,
+                             UINT32 dir_ino) {
+  if ((dir->flags & EXT4_INDEX_FL) == 0u) {
+    return 0;
+  }
+  return dir_deindex(fs, dir, dir_ino);
+}
+
 /* Round a record length up to the 4-byte boundary ext4 requires. */
 static UINT32 dir_rec_len(UINT32 name_len) {
   return (8u + name_len + 3u) & ~(UINT32)3u;
@@ -267,8 +350,8 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
   if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
     return -1;
   }
-  if ((dir.flags & EXT4_INDEX_FL) != 0u) {
-    return -1; /* htree write not implemented yet */
+  if (dir_make_writable(fs, &dir, dir_ino) != 0) {
+    return -1;
   }
   namelen = dir_name_len(name);
   if (namelen == 0u || namelen > EXT4_NAME_MAX) {
@@ -470,8 +553,8 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
     return -1;
   }
-  if ((dir.flags & EXT4_INDEX_FL) != 0u) {
-    return -1; /* htree write not implemented yet */
+  if (dir_make_writable(fs, &dir, dir_ino) != 0) {
+    return -1;
   }
   size = dir.size;
   nblocks = (UINT32)((size + fs->block_size - 1u) / fs->block_size);
