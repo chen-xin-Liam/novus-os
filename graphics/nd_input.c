@@ -208,7 +208,11 @@ static UINT8  g_ps2_enable;   /* 0xF4 enable-reporting was acknowledged */
  * are. The width changes the decode: an IntelliMouse-class device always
  * sends four bytes, the fourth carrying the wheel. */
 static UINT8  g_ps2_pad;
-static UINT8  g_mouse_pkt_len;
+static UINT8  g_mouse_pkt_len = 3u; /* the standard three-byte packet until
+                                       * the AUX device reports otherwise: a byte
+                                       * can arrive before nd_input_init() runs,
+                                       * and a width of zero decoded every byte
+                                       * as a complete one-byte packet */
 /* B-45: 0 = the keyboard never answered its own 0xF4, 1 = it did, 2 = it
  * answered with something other than 0xFA. Distinct from `g_ps2_irq` and from
  * `g_stat_kbd`: "the interface is enabled and no byte ever arrived" is the

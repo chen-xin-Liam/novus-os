@@ -89,6 +89,16 @@ void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("%llx", (unsigned long long)value); }
 const nd_display_t *nd_display(void) { return &display; }
 
+/* nd_input.c reports every PS/2 key to the stop screen's hidden sequence
+ * (kernel/bsod.c). The stop screen owns the glass itself and is not part of
+ * this suite. The stub has to sit in this translation unit: the suite is
+ * built with -fwhole-program, so a definition in a separate file is
+ * internalised and then dropped by --gc-sections, leaving the reference
+ * unresolved. */
+void bsod_key_hook(UINT8 scancode, int down) {
+  (void)scancode;
+  (void)down;
+}
 #include "../kernel/irq.c"
 #include "../graphics/nd_input.c"
 #include "../kernel/serial.c"
@@ -295,17 +305,25 @@ static void test_input_arbitration(void) {
   nd_input_arbitration_stats(&moves, &keys);
   CHECK(moves == base_moves + 1u);
 
-  /* Absolute pointers are never arbitrated away; they suppress the stale
-   * relative delta instead. */
+  /* Absolute pointers are never arbitrated away: the absolute source
+   * already placed the cursor, so its own queued moves are skipped instead
+   * of being committed twice. The relative source still commits - c9a3d0e
+   * made that deliberate after a real laptop where a touchpad report
+   * silenced the USB mouse for the whole frame. */
   nd_arb_frame_begin();
   nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -9, 0, 0, 0);
   nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, 20, 0, 0, 1);
   nd_arb_frame_end();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
         event.dx == 20 && event.x == 135);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.dx == -9 && event.x == 126);
   CHECK(!nd_input_pop(&event));
   nd_input_arbitration_stats(&moves, &keys);
-  CHECK(moves == base_moves + 2u);
+  /* Nothing was suppressed here: the absolute source is skipped because it
+   * already placed the cursor, and the relative source is a different
+   * device, so the counter stays where the two-source frame left it. */
+  CHECK(moves == base_moves + 1u);
 
   /* Two keyboards reporting the same key in one frame: one keystroke. */
   nd_arb_frame_begin();

@@ -1306,10 +1306,17 @@ static void draw_window(ng_widget_t *w) {
                                                            : t->win_title_dim;
   {
     nd_rect_t title_r = nd_rect(w->abs.x, w->abs.y, w->abs.w, NG_TITLE_H);
-    nd_surface_set_clip(s, title_r);
+    nd_rect_t dmg = s->clip;
+
+    /* The title bar narrows the clip to its own rectangle, but it must not
+     * widen it: a title repaint is still only allowed inside the damage the
+     * WM asked for. Widening it here repainted the whole title band on every
+     * scanline, and the glass, which tints what is already there, got
+     * re-tinted once per line. */
+    nd_surface_set_clip(s, nd_rect_intersect(title_r, dmg));
     nd_acrylic_title(s, title_r, NG_WINDOW_CORNER);
     nd_round_rect(s, title_r, NG_WINDOW_CORNER, title_bg);
-    nd_surface_set_clip(s, g_ctx.surf->clip);
+    nd_surface_set_clip(s, dmg);
   }
   nd_hline(s, w->abs.x + 1, w->abs.x + w->abs.w - 2,
            w->abs.y + NG_TITLE_H - 1, t->win_border);

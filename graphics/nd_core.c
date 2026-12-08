@@ -698,14 +698,16 @@ void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
       INT32      sy;
       nd_color_t out;
 
-      /* Sample only inside this rectangle and the damage clip. Reading a
-       * block that spills below r used to tint neighbouring controls and
-       * made the glass depend on paint order. */
+      /* Sample only inside this rectangle and the damage clip, and only the
+       * row being written. Reading a block that spilled below r used to tint
+       * neighbouring controls; reading rows the damage rect has not repainted
+       * yet is worse, because the frost then depends on how the frame was
+       * split into work. A one-row band makes a pixel a function of its own
+       * row alone, so a full frame and the same frame repainted in scanlines
+       * agree pixel for pixel - which is what the WM relies on. */
+      sy_lim = 1;
       if (y + sy_lim > r.h) {
         sy_lim = r.h - y;
-      }
-      if (r.y + y + sy_lim > s->clip.y + s->clip.h) {
-        sy_lim = s->clip.y + s->clip.h - (r.y + y);
       }
       for (sy = 0; sy < sy_lim; sy += 2) {
         for (sx = 0; sx < bw; sx += 2) {

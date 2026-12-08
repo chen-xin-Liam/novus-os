@@ -1,5 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
+
+/* kmalloc() takes the heap lock with interrupts off, and `cli` is ring-0
+ * only: kernel/irq.h asks the build to supply the pair instead, which is
+ * what makes this suite runnable as a normal process at all. */
+#define IRQ_SAVE() 0ULL
+#define IRQ_RESTORE(flags) ((void)(flags))
 #include "../kernel/pmm.c"
 #include "../kernel/mm.h"
 #define ARENA_PAGES 128u
@@ -119,6 +125,22 @@ static void check_fragmented_heap(void) {
   REQUIRE(kmalloc((ARENA_PAGES + 1ULL) * 4096u) == NULL);
   REQUIRE(pmm_free_count() == before);
   REQUIRE(pmm_double_free_count() == 0);
+  /* The block released above is still quarantined: heap.c keeps the last
+   * HEAP_TOMB_MAX released ranges out of the first-fit search so a stale
+   * pointer cannot silently alias a fresh block. Age it out, then the bottom
+   * of the window is available again. */
+  {
+    void *flush[HEAP_TOMB_MAX];
+    UINT32 k;
+
+    for (k = 0; k < HEAP_TOMB_MAX; k++) {
+      flush[k] = kmalloc(MM_PAGE_SIZE);
+      REQUIRE(flush[k] != NULL);
+    }
+    for (k = 0; k < HEAP_TOMB_MAX; k++) {
+      kfree(flush[k]);
+    }
+  }
   buffer = kmalloc(4096);
   REQUIRE(buffer == heap_arena);
   REQUIRE(buffer[0] == 0);
