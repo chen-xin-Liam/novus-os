@@ -1942,6 +1942,18 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* Hand a pointer event to the shell and follow the keyboard if the shell has
+ * just taken a text field. Keystrokes follow focus, and focus only ever moved
+ * when another window was clicked: with a terminal open, a click in the start
+ * menu's search box drew its caret and then every letter went to the terminal
+ * behind the card - the box stayed empty no matter what was typed. */
+static void shell_input(const nd_event_t *ev) {
+  nd_demo_dispatch(ev);
+  if (nd_demo_wants_keys()) {
+    focus_set(-1);
+  }
+}
+
 /* Hardware mouse coordinates remain absolute for hit testing and shell
  * dispatch; deliver_mouse translates them into the selected client's space.
  * Press capture keeps release paired with its original window, while keys
@@ -1975,7 +1987,11 @@ static void route(const nd_event_t *ev) {
       (ev->type == ND_EV_MOUSE_MOVE || ev->type == ND_EV_MOUSE_DOWN ||
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
       ng_overlay_hit(ev->x, ev->y)) {
-    nd_demo_dispatch(ev);
+    if (ev->type == ND_EV_MOUSE_DOWN) {
+      shell_input(ev);
+    } else {
+      nd_demo_dispatch(ev);
+    }
     return;
   }
   /* Any press that missed an overlay dismisses the shell's context menu
@@ -2047,12 +2063,13 @@ static void route(const nd_event_t *ev) {
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
       if (modal < 0) {
-        /* The shell owns this click (dock/start/quick/desktop). Do not drop
-         * the focused window first: doing so sent FOCUS 0 then FOCUS 1 to
-         * the same client and damaged the whole window twice, turning every
-         * dock click into a full-screen repaint. Focus stays where it is
-         * until a window is actually selected. */
-        nd_demo_dispatch(ev);
+        /* The shell owns this click (dock/start/quick/desktop). The window is
+         * not unfocused first: doing so sent FOCUS 0 then FOCUS 1 to the same
+         * client and damaged the whole window twice, turning every dock click
+         * into a full-screen repaint. Focus stays where it is until a window
+         * is selected - or until the shell takes a text field, which is the
+         * one case where the keyboard has to move (see shell_input). */
+        shell_input(ev);
       }
       break;
     }

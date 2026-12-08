@@ -857,6 +857,89 @@ static void copy_name(char *dst, UINT32 cap, const char *src) {
   dst[i] = '\0';
 }
 
+/* ---- start menu search --------------------------------------------------
+ *
+ * The card's search box had nothing behind it: it took a click and a caret,
+ * and no code ever read the buffer, so "搜索应用、设置与文件" was a promise the
+ * shell did not keep. Every app entry the card offers registers here with the
+ * name a user would type; a query disables the entries that do not match.
+ *
+ * Disabling rather than hiding is deliberate: the grid keeps its layout, so a
+ * match stays where the user already knows it is instead of the whole card
+ * reshuffling under the pointer while they are still typing. */
+#define MENU_SEARCH_MAX 16
+typedef struct {
+  ng_widget_t *w;
+  const char  *name;
+  const char  *name_en;
+} menu_entry_t;
+
+static menu_entry_t g_menu_entries[MENU_SEARCH_MAX];
+static UINT32       g_menu_entry_n;
+static char         g_menu_query_seen[48];
+
+static void menu_entry_add(ng_widget_t *w, const char *name,
+                           const char *name_en) {
+  if (w == 0 || name == 0 || g_menu_entry_n >= MENU_SEARCH_MAX) {
+    return;
+  }
+  g_menu_entries[g_menu_entry_n].w = w;
+  g_menu_entries[g_menu_entry_n].name = name;
+  g_menu_entries[g_menu_entry_n].name_en = name_en;
+  g_menu_entry_n++;
+}
+
+/* Case-insensitive substring, so "files" finds "文件管理器"? no - it finds the
+ * Latin names the card carries ("Novus", "Live"), and a UTF-8 needle matches
+ * byte for byte, which is what a Chinese app name wants. */
+static int text_has(const char *hay, const char *needle) {
+  UINT32 i;
+
+  if (needle[0] == '\0') {
+    return 1;
+  }
+  for (i = 0; hay[i] != '\0'; i++) {
+    UINT32 j = 0;
+
+    while (hay[i + j] != '\0' && needle[j] != '\0') {
+      char a = hay[i + j];
+      char b = needle[j];
+
+      if (a >= 'A' && a <= 'Z') {
+        a = (char)(a - 'A' + 'a');
+      }
+      if (b >= 'A' && b <= 'Z') {
+        b = (char)(b - 'A' + 'a');
+      }
+      if (a != b) {
+        break;
+      }
+      j++;
+    }
+    if (needle[j] == '\0') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Apply the box's text to the entries, but only when it actually changed: this
+ * runs from the idle hook, and ng_set_enabled() damages a widget on every
+ * call. */
+static void menu_search_apply(void) {
+  UINT32 i;
+
+  if (same_name(g_search, g_menu_query_seen)) {
+    return;
+  }
+  copy_name(g_menu_query_seen, sizeof(g_menu_query_seen), g_search);
+  for (i = 0; i < g_menu_entry_n; i++) {
+    ng_set_enabled(g_menu_entries[i].w,
+                   text_has(g_menu_entries[i].name, g_search) ||
+                   text_has(g_menu_entries[i].name_en, g_search));
+  }
+}
+
 /* The quick-settings card states the same two facts the icons do, so the
  * icons never claim something the card contradicts. */
 static char         g_status_text[64] = "";
@@ -954,6 +1037,9 @@ void nd_demo_idle(void) {
       ng_damage(nd_rect(0, 0, s->w, s->h));
     }
   }
+  /* The search box writes into its own buffer; nothing else runs when it
+   * changes, so the card reads it here, once per tick. */
+  menu_search_apply();
 }
 
 static void overlays_close(void) {
@@ -1424,9 +1510,14 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     qy = 8;
   }
   /* A rebuild (theme switch) starts a new dock: the old pointers are dead
-   * and the resting positions are re-recorded below. */
+   * and the resting positions are re-recorded below. The start menu's search
+   * table holds widget pointers too, so it restarts with the tree, and the
+   * query is re-applied to the new widgets on the next idle. */
   g_dock_n = 0;
   memset(g_dock, 0, sizeof(g_dock));
+  g_menu_entry_n = 0;
+  memset(g_menu_entries, 0, sizeof(g_menu_entries));
+  g_menu_query_seen[0] = '\0';
 
   /* Window 1: renderer + settings. Hidden until the start menu opens it. */
   win = ng_create(ctx->root, NG_WINDOW, 40, 44, 520, 340);
@@ -1575,44 +1666,53 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
              sizeof(g_search), "搜索应用、设置与文件");
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 64, 200, 20), "已固定",
            ctx->theme.text, 1);
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
-                     "文件管理器", NG_ICON_FILES, on_launch_files),
-      nd_icon_get("files", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
-                     "任务管理器", NG_ICON_TASKS, on_launch_tasks),
-      nd_icon_get("tasks", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
-                     "设置", NG_ICON_SETTINGS, on_launch_settings),
-      nd_icon_get("settings", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
-                     "网络", NG_ICON_NET, on_launch_net),
-      nd_icon_get("net", 28));
-  ng_button_icon(
-      ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
-      "控件演示", NG_ICON_AUTO, on_open_demo);
-  if (install_available()) {
-    ng_button_icon_image(
-        ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
-                       "安装系统", NG_ICON_INSTALL, on_launch_install),
-        nd_icon_get("setup", 28));
+  {
+    /* Every entry below is one the search box can match, by its Chinese name
+     * or by the English one the card is translated to. */
+    ng_widget_t *b;
+
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
+                       "文件管理器", NG_ICON_FILES, on_launch_files);
+    ng_button_icon_image(b, nd_icon_get("files", 28));
+    menu_entry_add(b, "文件管理器", "files");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
+                       "任务管理器", NG_ICON_TASKS, on_launch_tasks);
+    ng_button_icon_image(b, nd_icon_get("tasks", 28));
+    menu_entry_add(b, "任务管理器", "task manager");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
+                       "设置", NG_ICON_SETTINGS, on_launch_settings);
+    ng_button_icon_image(b, nd_icon_get("settings", 28));
+    menu_entry_add(b, "设置", "settings");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
+                       "网络", NG_ICON_NET, on_launch_net);
+    ng_button_icon_image(b, nd_icon_get("net", 28));
+    menu_entry_add(b, "网络", "network");
+    b = ng_button_icon(
+        ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
+        "控件演示", NG_ICON_AUTO, on_open_demo);
+    menu_entry_add(b, "控件演示", "widgets");
+    if (install_available()) {
+      b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
+                         "安装系统", NG_ICON_INSTALL, on_launch_install);
+      ng_button_icon_image(b, nd_icon_get("setup", 28));
+      menu_entry_add(b, "安装系统", "install");
+    }
   }
 
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 316, 200, 20), "推荐",
            ctx->theme.text, 1);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 344, 440, 34), "控件与列表",
-            on_open_widgets);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 386, 440, 34), "控件演示",
-            on_open_demo);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 428, 440, 34), "关于本系统",
-            on_about);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 470, 210, 34), "终端",
-            on_launch_terminal);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 240, 470, 210, 34), "设备管理器",
-            on_launch_devmgmt);
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 344, 440, 34),
+                           "控件与列表", on_open_widgets), "控件与列表",
+                 "controls");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 386, 440, 34),
+                           "控件演示", on_open_demo), "控件演示", "widgets");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 428, 440, 34),
+                           "关于本系统", on_about), "关于本系统", "about");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 470, 210, 34),
+                           "终端", on_launch_terminal), "终端", "terminal");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 240, 470, 210, 34),
+                           "设备管理器", on_launch_devmgmt), "设备管理器",
+                 "devices");
 
   {
     ng_widget_t *line = ng_panel(
@@ -2240,6 +2340,19 @@ void nd_demo_dispatch(const nd_event_t *ev) {
   }
 }
 
+/* See nd.h: the WM asks this after handing the shell a press, so the keyboard
+ * follows the search box instead of staying with whatever window was last
+ * clicked. */
+int nd_demo_wants_keys(void) {
+  ng_widget_t *w;
+
+  if (!g_demo_ready) {
+    return 0;
+  }
+  w = ng_focus_get();
+  return (w != 0 && w->type == NG_TEXTBOX) ? 1 : 0;
+}
+
 int nd_demo_take_damage_region(nd_damage_t *out) {
   if (!g_demo_ready) {
     return 0;
@@ -2382,6 +2495,8 @@ void nd_demo_tick(void) {}
 int nd_demo_ready(void) { return 0; }
 
 void nd_demo_dispatch(const nd_event_t *ev) { (void)ev; }
+
+int nd_demo_wants_keys(void) { return 0; }
 
 int nd_demo_take_damage_region(nd_damage_t *out) {
   (void)out;

@@ -547,6 +547,12 @@ int nd_demo_ready(void);
  * coordinates, as nd_input produced them). */
 void nd_demo_dispatch(const nd_event_t *ev);
 
+/* 1 while the shell's focused widget is a text field (the start menu's search
+ * box). Keystrokes follow the focused window, and focus only ever moved when
+ * another window was clicked, so a card opened over a terminal took the click,
+ * drew its caret and then watched every letter go to the terminal behind it. */
+int nd_demo_wants_keys(void);
+
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
 /* Append the shell's damage to `out` instead of collapsing it into one box.
