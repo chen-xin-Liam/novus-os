@@ -97,6 +97,14 @@ typedef struct {
   UINT32      pend_text_n;
   nwm_text_t  pend_text[NWM_MAX_TEXTS];
   UINT8       frame_open;
+  /* Append-only update: a client that draws without CLEAR adds to the list it
+   * already published (that is how a one-field refresh avoids re-sending a
+   * 280-item page). `patch` is the area those additions cover, measured with
+   * the same font metrics the compositor paints with, so INVALIDATE can damage
+   * just that instead of the whole client area. */
+  nd_rect_t   patch;
+  UINT8       patch_used;
+  UINT8       patch_pad[3];
   /* Submission counter: every SHAPE/TEXT takes the next number, which is how
    * the frame is replayed in the order the program drew instead of all fills
    * first and all text after. A layer that paints over a client needs that. */
@@ -1319,10 +1327,27 @@ static void req_clear(const ipc_msg_t *m) {
   w->pend_shape_n = 0;
   w->pend_text_n = 0;
   w->frame_open = 1;
+  w->patch_used = 0;
   /* No damage here: the committed list is untouched until INVALIDATE, and
    * repainting now would show the previous frame over the new one's
    * background. */
   ack(m, w->id, NWM_OK);
+}
+
+/* Pixel extent of one display-list shape, in client coordinates. LINE stores
+ * its end point in (w,h) and the ellipses their radii, so neither is a rect. */
+static nd_rect_t shape_bounds(const nwm_shape_t *s) {
+  if (s->op == NWM_OP_LINE) {
+    INT32 x0 = s->x < s->x + s->w ? s->x : s->x + s->w;
+    INT32 y0 = s->y < s->y + s->h ? s->y : s->y + s->h;
+    INT32 x1 = s->x < s->x + s->w ? s->x + s->w : s->x;
+    INT32 y1 = s->y < s->y + s->h ? s->y + s->h : s->y;
+    return nd_rect(x0 - 1, y0 - 1, x1 - x0 + 3, y1 - y0 + 3);
+  }
+  if (s->op == NWM_OP_ELLIPSE || s->op == NWM_OP_ELLIPSE_FILL) {
+    return nd_rect(s->x - s->w - 1, s->y - s->h - 1, s->w * 2 + 3, s->h * 2 + 3);
+  }
+  return nd_rect(s->x, s->y, s->w, s->h);
 }
 
 static void req_shape(const ipc_msg_t *m) {
@@ -1361,6 +1386,12 @@ static void req_shape(const ipc_msg_t *m) {
       return;
     }
     w->shape[w->shape_n++] = s;
+    {
+      nd_rect_t b = shape_bounds(&s);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: a frame is painted as a whole when the client
    * says INVALIDATE, so a half-delivered list never reaches the screen. */
@@ -1411,6 +1442,18 @@ static void req_text(const ipc_msg_t *m) {
     w->pend_text[w->pend_text_n++] = t;
   } else {
     w->text[w->text_n++] = t;
+    /* Same patch bookkeeping as req_shape, with the run measured through the
+     * same metrics the compositor paints it with plus a pixel of slack for
+     * the antialiased edge. */
+    {
+      UINT32 sc = (t.scale != 0u) ? t.scale : 1u;
+      nd_rect_t b = nd_rect(t.x - 1, t.y - 1,
+                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2,
+                            (INT32)nd_text_height(t.text, sc) + 2);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: see req_shape. */
   ack(m, w->id, NWM_OK);
@@ -1502,8 +1545,26 @@ static UINT32 g_diag_reqs;
     w->pend_shape_n = 0;
     w->pend_text_n = 0;
     w->frame_open = 0;
+    damage(client_rect(w));
+  } else if (w->patch_used) {
+    /* Append-only update: the client added to the list without CLEAR, so the
+     * only pixels that can have changed are the ones those items cover. A
+     * single keystroke in a text field then costs a strip instead of the
+     * whole client area, which is the difference between a character that
+     * shows up at once and one that waits for the next full repaint. */
+    nd_rect_t cr = client_rect(w);
+    nd_rect_t pr = nd_rect_intersect(
+        nd_rect(cr.x + w->patch.x, cr.y + w->patch.y, w->patch.w, w->patch.h), cr);
+
+    if (nd_rect_empty(pr)) {
+      damage(cr);
+    } else {
+      damage(pr);
+    }
+  } else {
+    damage(client_rect(w));
   }
-  damage(client_rect(w));
+  w->patch_used = 0;
   g_frames++;
   if (diag_wants(&g_diag_frame, 24u)) {
     kputs("[NWM] frame win=");

@@ -1598,28 +1598,11 @@ fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
     x
 }
 
-fn draw(w: &mut wm::Win, p: &Page) {
-    w.clear();
-    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
-    w.fill(0, 0, ui::cw(), bar_h(), ui::card_bg());
-    w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
-
+/* The address field: fill, border, the tail of the URL that fits, the
+ * selection and the caret. Split out of draw() so an edit can repaint just
+ * this strip instead of the whole page (see patch_addr). */
+fn draw_addr(w: &mut wm::Win, p: &Page) {
     let (ax, ay, aw, ah) = addr_rect();
-
-    /* Back / forward: filled when the entry exists, outlined otherwise, so the
-     * toolbar still reads as two buttons on the first page. */
-    let (bx, by, bw, bh) = back_rect();
-    let back_on = p.hpos > 0;
-    w.fill(bx, by, bw, bh, if back_on { ui::card_bg() } else { ui::bg() });
-    w.frame(bx, by, bw, bh, if back_on { ui::line() } else { ui::dim() });
-    w.text(bx + ui::px(10), by + ui::px(6),
-           if back_on { ui::text() } else { ui::dim() }, "<");
-    let (fx, fy, fw, fh) = fwd_rect();
-    let fwd_on = p.hpos + 1 < p.hcount;
-    w.fill(fx, fy, fw, fh, if fwd_on { ui::card_bg() } else { ui::bg() });
-    w.frame(fx, fy, fw, fh, if fwd_on { ui::line() } else { ui::dim() });
-    w.text(fx + ui::px(10), fy + ui::px(6),
-           if fwd_on { ui::text() } else { ui::dim() }, ">");
 
     w.fill(ax, ay, aw, ah, ui::bg());
     w.frame(ax, ay, aw, ah, if p.focused { ui::accent() } else { ui::line() });
@@ -1653,6 +1636,40 @@ fn draw(w: &mut wm::Win, p: &Page) {
         let ink = ui::width(&url[skip..c]).max(0);
         w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
     }
+}
+
+/* Repaint only the address field. There is deliberately no clear(): the WM
+ * appends these items to the list it already published and replays it in
+ * submission order, so the fill below covers the field's old contents and
+ * everything after it lands on top. The page underneath keeps its pixels,
+ * which is what makes typing cheap. */
+fn patch_addr(w: &mut wm::Win, p: &Page) {
+    draw_addr(w, p);
+    w.invalidate();
+}
+
+fn draw(w: &mut wm::Win, p: &Page) {
+    w.clear();
+    w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
+    w.fill(0, 0, ui::cw(), bar_h(), ui::card_bg());
+    w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
+
+    /* Back / forward: filled when the entry exists, outlined otherwise, so the
+     * toolbar still reads as two buttons on the first page. */
+    let (bx, by, bw, bh) = back_rect();
+    let back_on = p.hpos > 0;
+    w.fill(bx, by, bw, bh, if back_on { ui::card_bg() } else { ui::bg() });
+    w.frame(bx, by, bw, bh, if back_on { ui::line() } else { ui::dim() });
+    w.text(bx + ui::px(10), by + ui::px(6),
+           if back_on { ui::text() } else { ui::dim() }, "<");
+    let (fx, fy, fw, fh) = fwd_rect();
+    let fwd_on = p.hpos + 1 < p.hcount;
+    w.fill(fx, fy, fw, fh, if fwd_on { ui::card_bg() } else { ui::bg() });
+    w.frame(fx, fy, fw, fh, if fwd_on { ui::line() } else { ui::dim() });
+    w.text(fx + ui::px(10), fy + ui::px(6),
+           if fwd_on { ui::text() } else { ui::dim() }, ">");
+
+    draw_addr(w, p);
     let (gx, gy, gw, gh) = go_rect();
     ui::button(w, gx, gy, gw, gh, ui::l("前往", "Go"), ui::accent());
 
@@ -1830,12 +1847,16 @@ pub extern "C" fn _start() -> ! {
     load(&mut win, &mut p);
     draw(&mut win, &p);
 
+    /* Graded repaint. A keystroke in the address bar changes about five items
+     * in the display list, but a full draw() re-sends the whole page - roughly
+     * 280 messages - and has the compositor replay all of it. Under TCG that
+     * was close to a second per character, which is why a typed character only
+     * seemed to appear after the next unrelated event. So: 2 = the page really
+     * changed, redraw everything; 1 = only the field changed, append a patch
+     * over it (the WM keeps the rest of the list and damages just the patch);
+     * 0 = nothing to paint. */
     loop {
-        /* One repaint per drained burst. Drawing inside the event loop painted
-         * the same page once per keystroke, which under TCG cost nearly a
-         * second per character; the WM now queues keys, so a burst arrives at
-         * once and the last state is the only one worth painting. */
-        let mut dirty = false;
+        let mut repaint: u8 = 0;
         while let Some(ev) = win.next_event() {
             match ev {
                 wm::Ev::Close => {
@@ -1861,7 +1882,7 @@ pub extern "C" fn _start() -> ! {
                         trace_wheel(m.x, m.y, notches, p.scroll as i32, next);
                         p.scroll = next as usize;
                     }
-                    dirty = true;
+                    repaint = 2;
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT => {
                     if ui::inside(back_rect(), m.x, m.y) {
@@ -1925,10 +1946,15 @@ pub extern "C" fn _start() -> ! {
                         p.focused = false;
                         p.sel = false;
                     }
-                    dirty = true;
+                    repaint = 2;
                 }
                 wm::Ev::Key(key, mods) => {
                     let _ = mods;
+                    /* Which parts of the window this key can touch. Anything
+                     * that loads, scrolls or walks history repaints the page;
+                     * an edit of the field only needs its strip. */
+                    let mut key_repaint: u8 = 1;
+
                     match key {
                         KEY_ENTER => {
                             /* Enter commits the address: the field gives up
@@ -1939,6 +1965,7 @@ pub extern "C" fn _start() -> ! {
                             p.sel = false;
                             remember(&mut p);
                             load(&mut win, &mut p);
+                            key_repaint = 2;
                         }
                         KEY_ESC => {
                             /* Esc cancels the edit rather than keeping the
@@ -1962,14 +1989,17 @@ pub extern "C" fn _start() -> ! {
                                 }
                             } else if p.scroll > 0 {
                                 p.scroll -= 1;
+                                key_repaint = 2;
                             }
                         }
                         KEY_UP => {
+                            key_repaint = 2;
                             if p.scroll > 0 {
                                 p.scroll -= 1;
                             }
                         }
                         KEY_DOWN => {
+                            key_repaint = 2;
                             if p.scroll + visible() < p.nlines {
                                 p.scroll += 1;
                             }
@@ -1983,6 +2013,7 @@ pub extern "C" fn _start() -> ! {
                                 p.sel = false;
                             } else {
                                 p.scroll = 0;
+                                key_repaint = 2;
                             }
                         }
                         KEY_END => {
@@ -1991,6 +2022,7 @@ pub extern "C" fn _start() -> ! {
                                 p.sel = false;
                             } else {
                                 p.scroll = p.nlines.saturating_sub(visible());
+                                key_repaint = 2;
                             }
                         }
                         KEY_PGUP => {
@@ -1998,21 +2030,25 @@ pub extern "C" fn _start() -> ! {
                              * the reader can keep their place across the jump. */
                             let step = visible().saturating_sub(1).max(1);
                             p.scroll = p.scroll.saturating_sub(step);
+                            key_repaint = 2;
                         }
                         KEY_PGDN => {
                             let step = visible().saturating_sub(1).max(1);
                             let last = p.nlines.saturating_sub(visible());
                             p.scroll = (p.scroll + step).min(last);
+                            key_repaint = 2;
                         }
                         KEY_F5 => {
                             /* Reload the current page in place: no new history
                              * entry, no change to the address field. */
                             load(&mut win, &mut p);
+                            key_repaint = 2;
                         }
                         KEY_LEFT => {
                             /* Inside the address field the arrow walks the
                              * caret; outside it walks the history, the way a
                              * viewer expects. */
+                            key_repaint = if p.focused { 1 } else { 2 };
                             if p.focused {
                                 if p.sel {
                                     p.caret = 0;
@@ -2025,6 +2061,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         KEY_RIGHT => {
+                            key_repaint = if p.focused { 1 } else { 2 };
                             if p.focused {
                                 if p.sel {
                                     p.caret = p.url_len;
@@ -2058,17 +2095,28 @@ pub extern "C" fn _start() -> ! {
                                 }
                                 insert_char(&mut p.url, &mut p.url_len, &mut p.caret,
                                             key, URL_MAX - 1);
+                            } else {
+                                key_repaint = 0;
                             }
                         }
                     }
-                    dirty = true;
+                    if key_repaint > repaint {
+                        repaint = key_repaint;
+                    }
                 }
                 _ => {}
             }
         }
-        if dirty {
-            /* `dirty` is re-armed at the top of every iteration. */
+        /* A patch keeps growing the committed list, and the WM drops items past
+         * its budget: rebuild from a full frame while there is still room, so
+         * a long typing session can never start losing the field. */
+        let (used_s, used_t) = win.list_used();
+        let room = used_s + 10 <= wm::MAX_SHAPES && used_t + 6 <= wm::MAX_TEXTS;
+
+        if repaint == 2 || (repaint == 1 && !room) {
             draw(&mut win, &p);
+        } else if repaint == 1 {
+            patch_addr(&mut win, &p);
         }
         if sys_port != 0 && ui::poll(sys_port) {
             draw(&mut win, &p);

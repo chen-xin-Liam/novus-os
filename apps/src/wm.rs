@@ -390,6 +390,13 @@ impl Win {
         send(self.port, REQ_CLEAR, 0, &w);
     }
 
+    /// Items the committed display list holds right now. A client that appends
+    /// without a clear (a one-field refresh) grows the list, and the WM drops
+    /// whatever goes past the budget, so it has to know how much room is left.
+    pub fn list_used(&self) -> (u16, u16) {
+        (self.shapes, self.texts)
+    }
+
     pub fn shape(&mut self, op: u8, x: i16, y: i16, w: i16, h: i16, color: u32) {
         self.shape_round(op, x, y, w, h, 0, color);
     }
