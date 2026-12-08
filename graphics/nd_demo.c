@@ -2207,6 +2207,21 @@ static int shell_toggle_press(const nd_event_t *ev) {
 }
 
 void nd_demo_dispatch(const nd_event_t *ev) {
+  /* Click trace. A press that lands nowhere useful is indistinguishable from
+   * a press that landed somewhere else once the pointer is composited by the
+   * GPU: the serial console is the only place the coordinates of a real click
+   * show up, and a UI bug report ("I clicked the dock icon and nothing
+   * happened") needs them to be answerable. Presses and releases are rare
+   * enough to log all of them. */
+  if (ev->type == ND_EV_MOUSE_DOWN || ev->type == ND_EV_MOUSE_UP) {
+    kputs(ev->type == ND_EV_MOUSE_DOWN ? "[NDC] press at " : "[NDC] release at ");
+    kputs_hex((UINT64)(UINT32)ev->x);
+    kputs(",");
+    kputs_hex((UINT64)(UINT32)ev->y);
+    kputs(ev->type == ND_EV_MOUSE_DOWN ? " btn=" : " held=");
+    kputs_hex((UINT64)ev->button);
+    kputs("\n");
+  }
   /* A press anywhere outside an open card closes it, the way it does on
    * Windows - including a press on a window the card was covering. */
   if (ev->type == ND_EV_MOUSE_DOWN && !shell_toggle_press(ev)) {
@@ -2301,6 +2316,17 @@ void nd_demo_tick(void) {
       nd_cursor_set(ev.x, ev.y);
     }
     nd_demo_dispatch(&ev);
+  }
+  {
+    /* Periodic pointer state. A frozen pointer leaves no damage, so the tick
+     * keeps printing this even when nothing moves; that is the whole point of
+     * the line - silence here means the shell itself stopped ticking. */
+    static UINT32 trace_seq;
+
+    trace_seq++;
+    if ((trace_seq % 60u) == 0u) {
+      nd_input_trace();
+    }
   }
   nd_damage_reset(&dmg);
   nd_demo_take_damage_region(&dmg);

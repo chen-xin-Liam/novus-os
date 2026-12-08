@@ -2418,6 +2418,18 @@ void nwm_tick(void) {
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
+  {
+    /* The live pointer state, once a second at 60 Hz. A frozen pointer or a
+     * button that never lifts is invisible in the picture - the arrow is just
+     * somewhere it should not be - so the tick publishes the numbers a bug
+     * report needs: position, mask, controller bytes, ring occupancy, pops. */
+    static UINT32 trace_seq;
+
+    trace_seq++;
+    if ((trace_seq % 60u) == 0u) {
+      nd_input_trace();
+    }
+  }
   pump();
   /* A client that was mid-repaint when its keystrokes arrived has had a whole
    * tick to drain by now, so the parked ones can go. */

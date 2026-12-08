@@ -1303,6 +1303,24 @@ static void mouse_byte(UINT8 b) {
       dy = 0;
     }
     /* PS/2 counts Y upward; the shared feed counts it downward. */
+    /* A delta this large is never a hand movement: it is either an overflow
+     * the flags did not mark or a packet that started mid-stream. Log the
+     * three bytes so a desync can be recognised instead of guessed at. */
+    if (dx > 60 || dx < -60 || dy > 60 || dy < -60) {
+      kputs("[NDJ] jump ");
+      ps2_dec((UINT32)(INT32)dx);
+      kputs(",");
+      ps2_dec((UINT32)(INT32)dy);
+      kputs(" raw=");
+      kputs_hex((UINT64)g_mouse_packet[0]);
+      kputs(" ");
+      kputs_hex((UINT64)g_mouse_packet[1]);
+      kputs(" ");
+      kputs_hex((UINT64)g_mouse_packet[2]);
+      kputs(" len=");
+      ps2_dec(g_mouse_pkt_len);
+      kputs("\n");
+    }
     nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, dx, -dy, buttons, 0);
     if (g_mouse_pkt_len == 4u) {
       /* The wheel lives in the low nibble of the fourth byte, in two's
@@ -1364,8 +1382,24 @@ static void vm_mouse_poll(void) {
     /* A virtual machine with no focused window keeps answering (0,0).
      * Accepting that as a real position teleports the pointer to the
      * corner the moment the relative mouse goes quiet. Once the pointer
-     * is already near the corner, (0,0) is a legitimate position again. */
-    if (x == 0 && y == 0 && buttons == 0u && (g_mx > 8 || g_my > 8)) {
+     * is already near the corner, (0,0) is a legitimate position again.
+     *
+     * The button mask must not enter this decision. A click is exactly when
+     * the virtual machine answers (0,0) again - QEMU has no host pointer to
+     * report, so the button event carries the corner - and gating the check
+     * on "no button held" let every press teleport the cursor to (0,0). A
+     * shell that acts on the release (dock icons, buttons, checkboxes) then
+     * saw the release arrive half a screen away from the press and did
+     * nothing, which reads as "clicking the dock icon does nothing". */
+    if (x == 0 && y == 0 && (g_mx > 8 || g_my > 8)) {
+      /* The position is not real, the buttons still are. In this setup the
+       * virtual machine answers (0,0) for every pointer report - there is no
+       * host pointer - and QEMU's PS/2 device here delivers no button bytes
+       * of its own, so this report is the only carrier of the press and the
+       * release. Dropping it whole is what made the dock icons dead; taking
+       * its position is what teleported the pointer to the corner on every
+       * click. Forward the edges, discard the position. */
+      nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, 0, 0, buttons, 1);
       continue;
     }
     nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, x - g_mx, y - g_my, buttons,
@@ -1645,6 +1679,40 @@ void nd_input_report(void) {
   ps2_dec(reports);
   kputs(" i2c=");
   ps2_dec((UINT32)(i2c_hid_state() < 0 ? 3u : (UINT32)i2c_hid_state()));
+  kputs("\n");
+}
+
+/* One line that answers "why is the pointer stuck": where the last position
+ * is, what the button mask says, how many bytes the controller handed over,
+ * how many of them the ring still holds (tail != head means the drain is not
+ * running), and how many events the router popped. A pointer that freezes
+ * after a click is indistinguishable from a pointer that never moved until
+ * these counters are on the wire. */
+void nd_input_trace(void) {
+  kputs("[NDX] at ");
+  ps2_dec((UINT32)g_mx);
+  kputs(",");
+  ps2_dec((UINT32)g_my);
+  kputs(" btn=");
+  ps2_dec(g_buttons);
+  kputs(" raw=");
+  ps2_dec(g_raw_tail);
+  kputs("/");
+  ps2_dec(g_raw_head);
+  kputs(" dropped=");
+  ps2_dec(g_raw_dropped);
+  kputs(" aux=");
+  ps2_dec(g_stat_aux);
+  kputs(" kbd=");
+  ps2_dec(g_stat_kbd);
+  kputs(" pkt=");
+  ps2_dec(g_diag_pkt_ok);
+  kputs(" bad=");
+  ps2_dec(g_diag_pkt_bad);
+  kputs(" pop=");
+  ps2_dec(g_diag_pop);
+  kputs(" abs=");
+  ps2_dec((UINT32)g_absolute_mouse);
   kputs("\n");
 }
 

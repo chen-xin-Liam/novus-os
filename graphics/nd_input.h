@@ -86,6 +86,11 @@ void nd_input_poll(void);
  * packets, discarded packets, committed moves. */
 void nd_input_report(void);
 
+/* One line with the pointer's live state: position, button mask, controller
+ * bytes, ring occupancy and popped-event count. Cheap enough to call from a
+ * periodic tick when the pointer looks frozen. */
+void nd_input_trace(void);
+
 /* 1 when nothing in the machine looks like a pointer at all: no PS/2 mouse
  * answered its reset and no USB HID mouse is enumerated. Callers use it to
  * keep the diagnostic line on the glass long enough to read. */
