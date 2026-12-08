@@ -103,6 +103,25 @@ static UINT8 g_irq_logged;
  * A dropped byte (ring full, parity error, controller timeout) leaves a
  * `gap` mark on the next stored slot so the decoder can resynchronise the
  * mouse packet state instead of decoding a shifted byte stream. */
+/* One controller byte into the raw ring. It is a function of its own because
+ * the keyboard probe below can have to take a mouse byte out of the shared
+ * output buffer while it waits for an answer: that byte belongs to the pointer
+ * and goes here instead of being thrown away. */
+static void ps2_ring_store(UINT8 data, UINT8 aux) {
+  UINT32 next = (g_raw_head + 1u) % ND_RAW_QUEUE;
+
+  if (next == g_raw_tail) {
+    g_raw_dropped++;
+    g_raw_gap = 1u;
+    return;
+  }
+  g_raw[g_raw_head].data = data;
+  g_raw[g_raw_head].aux = aux;
+  g_raw[g_raw_head].gap = g_raw_gap;
+  g_raw_gap = 0u;
+  g_raw_head = next;
+}
+
 static void ps2_irq(void *ctx) {
   UINT32 guard = ND_SCAN_LIMIT;
 
@@ -110,23 +129,17 @@ static void ps2_irq(void *ctx) {
   while (guard-- != 0u) {
     UINT8 status = io_in8(PS2_STATUS);
     UINT8 data;
-    UINT32 next;
 
     if ((status & PS2_ST_OUT_FULL) == 0u) {
       break;
     }
     data = io_in8(PS2_DATA);
-    next = (g_raw_head + 1u) % ND_RAW_QUEUE;
-    if ((status & PS2_ST_ERR) != 0u || next == g_raw_tail) {
+    if ((status & PS2_ST_ERR) != 0u) {
       g_raw_dropped++;
       g_raw_gap = 1u;
       continue;
     }
-    g_raw[g_raw_head].data = data;
-    g_raw[g_raw_head].aux = (UINT8)(status & PS2_ST_AUX);
-    g_raw[g_raw_head].gap = g_raw_gap;
-    g_raw_gap = 0u;
-    g_raw_head = next;
+    ps2_ring_store(data, (UINT8)(status & PS2_ST_AUX));
   }
 }
 
@@ -536,6 +549,39 @@ static int ps2_read_byte(UINT8 *out, UINT8 aux_only, UINT32 spins) {
   return 0;
 }
 
+/* Read one byte from the *keyboard* side of the controller.
+ *
+ * The keyboard and the pointer share one output buffer, so a plain read
+ * returns whichever device spoke last. Asking the keyboard a question and
+ * taking the pointer's next packet byte for an answer is how a dead keyboard
+ * used to look alive for the rest of a session: the hand on the mouse kept
+ * feeding the probe replies the keyboard never sent. Mouse bytes met here are
+ * therefore handed to the raw ring - the pointer's packet is not damaged, and
+ * only a byte with the aux bit clear can become a keyboard answer. */
+static int ps2_read_kbd(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    if ((status & PS2_ST_ERR) != 0u) {
+      (void)io_in8(PS2_DATA);
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(io_in8(PS2_DATA), PS2_ST_AUX);
+      continue;
+    }
+    *out = io_in8(PS2_DATA);
+    return 1;
+  }
+  return 0;
+}
+
 /* Both writers used to be void: when the command buffer stayed full for the
  * whole wait they returned without writing and without a trace. 0xAD/0xAE/
  * 0xF4 are the bytes that decide whether the keyboard reports at all, so a
@@ -589,7 +635,7 @@ static int ps2_kbd_arm(const char *why) {
       ps2_log(why, "0xF4 dropped (input buffer busy)", 0u, 0);
       continue;
     }
-    if (ps2_read_byte(&ack, 0u, PS2_TMO_CMD) == 0) {
+    if (ps2_read_kbd(&ack, PS2_TMO_CMD) == 0) {
       ps2_log(why, "no reply", 0u, 0);
       continue;
     }
@@ -622,7 +668,7 @@ static int ps2_kbd_alive(void) {
   if (!ps2_write(0xEEu)) {
     return ND_KBD_CANNOT_ASK;
   }
-  if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
     return ND_KBD_DEAD;
   }
   if (reply == 0xEEu) {
@@ -631,7 +677,7 @@ static int ps2_kbd_alive(void) {
   if (reply != PS2_ACK) {
     return ND_KBD_ALIVE; /* the device spoke, even if not with the echo */
   }
-  if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
     return ND_KBD_ALIVE; /* ACKed but the echo was lost: alive */
   }
   return ND_KBD_ALIVE;
@@ -649,7 +695,7 @@ static int ps2_kbd_reset(void) {
       ps2_log("keyboard reset", "0xFF dropped (input buffer busy)", 0u, 0);
       return 0;
     }
-    if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+    if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
       ps2_log("keyboard reset", "no ack", 0u, 0);
       return 0;
     }
@@ -662,7 +708,7 @@ static int ps2_kbd_reset(void) {
     }
     /* The BAT result can be slow on old hardware, and losing it is not proof
      * of anything: the re-arm afterwards is the real test. */
-    if (ps2_read_byte(&reply, 0u, PS2_TMO_BAT) != 0) {
+    if (ps2_read_kbd(&reply, PS2_TMO_BAT) != 0) {
       ps2_log("keyboard reset",
               reply == 0xAAu ? "self-test passed" : "self-test failed",
               reply, 1);
@@ -1905,8 +1951,9 @@ int nd_input_pointer_missing(void) {
  * ND_KBD_SILENT_POLLS passes with no byte at all: an idle keyboard still
  * answers 0xEE, so the echo separates "nobody is typing" from "the device is
  * not scanning" without re-arming on every quiet desktop. The probe is only
- * sent when the output buffer is empty, so it cannot swallow a scan code that
- * is already waiting.
+ * sent when no *keyboard* byte is waiting, so it cannot swallow a scan code
+ * that is already there; a waiting mouse byte is not evidence either way and
+ * is parked in the ring while the probe reads the keyboard's answer.
  *
  * The ladder is re-arm, device reset, controller re-init - cheapest first -
  * and each rung reports itself, so a machine that loses its keyboard can be
@@ -1914,6 +1961,7 @@ int nd_input_pointer_missing(void) {
 static void nd_kbd_watchdog(void) {
   UINT64 flags;
   int    state;
+  UINT8  status;
 
   if (g_ps2_ctl != 1u) {
     return;
@@ -1921,15 +1969,24 @@ static void nd_kbd_watchdog(void) {
   if (g_kbd_silent < ND_KBD_SILENT_POLLS) {
     return;
   }
-  g_kbd_silent = 0u;
   if (g_kbd_gaveup != 0u) {
+    g_kbd_silent = 0u;
     return; /* the log already has the verdict for this boot */
   }
   flags = irq_save();
-  if ((io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
+  status = io_in8(PS2_STATUS);
+  /* Only a *keyboard* byte waiting proves the keyboard is alive. The pointer
+   * shares the output buffer, and clearing the aux bit's absence here used to
+   * hand a dead keyboard a free pass: with a hand on the mouse one mouse byte
+   * is nearly always waiting, the window restarted before the probe could run,
+   * and the ladder never climbed. */
+  if ((status & PS2_ST_OUT_FULL) != 0u && (status & PS2_ST_ERR) == 0u &&
+      (status & PS2_ST_AUX) == 0u) {
+    g_kbd_silent = 0u;
     irq_restore(flags);
-    return; /* a byte is already waiting: the keyboard is alive */
+    return;
   }
+  g_kbd_silent = 0u;
   state = ps2_kbd_alive();
   if (state == ND_KBD_ALIVE) {
     irq_restore(flags);

@@ -51,6 +51,8 @@ static int    m_kbd_dead;     /* keyboard answers nothing, not even 0xEE */
 static int    m_to_mouse;     /* the next 0x60 write is an aux parameter */
 static int    m_cfg_pending;  /* the next 0x60 write is the config byte */
 static int    m_busy_ae;      /* fill the input buffer right after 0xAE */
+static UINT32 m_aux_period;   /* one aux byte every N status reads: a moving mouse */
+static UINT32 m_aux_reads;
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -62,6 +64,8 @@ static void mock_reset(void) {
   m_to_mouse = 0;
   m_cfg_pending = 0;
   m_busy_ae = 0;
+  m_aux_period = 0;
+  m_aux_reads = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -98,6 +102,12 @@ static UINT8 io_in8(UINT16 port) {
     if (m_active && m_in_busy > 0) {
       m_in_busy--;
       return 0x03u;
+    }
+    /* A pointer that keeps reporting while the guest waits on the keyboard:
+     * one aux byte every m_aux_period status reads is what a hand on the
+     * mouse looks like from inside the 8042's one-byte output buffer. */
+    if (m_active && m_aux_period > 0 && (++m_aux_reads % m_aux_period) == 0u) {
+      mock_reply(0x08u, 0x20u);
     }
     return port_tail < port_head ? (UINT8)(1u | port_aux[port_tail]) : 0u;
   }
@@ -514,6 +524,29 @@ static void test_ps2_bringup(void) {
   nd_input_poll();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
   CHECK(g_kbd_silent == 0u); /* a byte resets the silence counter */
+
+  /* 9. A moving mouse must not hide a dead keyboard. The pointer's bytes and
+   * the keyboard's arrive through the same one-byte output buffer, so the old
+   * probe read the next mouse byte as "the device spoke, it is alive", and a
+   * mouse byte waiting when the silence window closed reset the counter before
+   * the probe ran. The measured result was the open field report: the keyboard
+   * stops delivering for the rest of the session, the pointer keeps working,
+   * and no [PS2] line ever appears - the ladder never got to run. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_ee = 0;
+  m_f4 = 0;
+  g_kbd_repairs = 0;
+  m_kbd_dead = 1;      /* the keyboard answers nothing */
+  m_aux_period = 4u;   /* the hand is on the mouse the whole time */
+  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
+    nd_input_poll();
+  }
+  CHECK(g_kbd_repairs == 1u); /* the ladder ran instead of believing the mouse */
+  CHECK(m_ee == 1u);
+  CHECK(m_f4 == 3u);          /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
+  m_aux_period = 0;
 }
 
 static void test_input_arbitration(void) {
