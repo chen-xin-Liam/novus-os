@@ -240,6 +240,8 @@ kernel/sysapps.c \
        security/tls/chacha20poly1305.c \
        security/tls/rsa.c \
        security/tls/p256.c \
+       security/tls/p384.c \
+       security/tls/sha512.c \
        security/tls/csprng.c \
        security/tls/x509.c \
        security/tls/hmac.c \

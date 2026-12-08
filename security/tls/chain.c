@@ -20,15 +20,37 @@ static int name_eq(const UINT8 *a, UINT32 alen, const UINT8 *b, UINT32 blen) {
 
 INT32 tls_chain_last_sig_alg; /* diagnosis only: algorithm that was refused */
 
+/* True when `a` and `b` name the same subject and carry the same public key.
+ * Used to recognise a cross-signed trust anchor: servers commonly send the
+ * anchor's own certificate as the last element of the flight, but rolled over
+ * by another CA (the "cross-signed root" pattern), so its signature belongs to
+ * that other CA rather than to the key it carries. */
+static int same_subject_and_key(const x509_cert *a, const x509_cert *b) {
+    UINT32 i;
+    if (a->subject_len != b->subject_len || a->spki_len != b->spki_len) return 0;
+    if (a->subject_len == 0u || a->spki_len == 0u) return 0;
+    for (i = 0; i < a->subject_len; i++) {
+        if (a->subject[i] != b->subject[i]) return 0;
+    }
+    for (i = 0; i < a->spki_len; i++) {
+        if (a->spki[i] != b->spki[i]) return 0;
+    }
+    return 1;
+}
+
 /* Verify the chain against exactly one anchor. */
 static INT32 verify_with_root(const x509_der *certs, UINT32 count,
                               const x509_der *root, UINT64 now_unix,
                               const char *host,
                               void (*sha256)(const UINT8 *, UINT64, UINT8 *)) {
     UINT32 i;
+    x509_cert anchor;
 
     if (certs == (const x509_der *)0 || count == 0 ||
         root == (const x509_der *)0 || sha256 == (void *)0) {
+        return CHAIN_ERR_PARSE;
+    }
+    if (tls_x509_parse(root->der, root->len, &anchor) != 0) {
         return CHAIN_ERR_PARSE;
     }
 
@@ -47,27 +69,33 @@ static INT32 verify_with_root(const x509_der *certs, UINT32 count,
                 return CHAIN_ERR_PARSE;
             }
         } else {
-            if (tls_x509_parse(root->der, root->len, &issuer) != 0) {
-                return CHAIN_ERR_PARSE;
-            }
+            /* The anchor may itself be the last certificate of the flight. If
+             * so it is already trusted: demanding that it sign itself would
+             * reject every cross-signed root, which is how Cloudflare/SSL.com,
+             * Let's Encrypt (ISRG X1 -> X2) and others ship chains today. */
+            if (same_subject_and_key(&child, &anchor)) break;
+            issuer = anchor;
         }
         if (!issuer.is_ca) return CHAIN_ERR_ISSUER_NOT_CA;
 
-        if (child.sig_alg == X509_SIG_RSA_PKCS1_SHA256) {
+        if (child.sig_alg == X509_SIG_RSA_PKCS1_SHA256 ||
+            child.sig_alg == X509_SIG_RSA_PKCS1_SHA384) {
             const UINT8 *n;
             UINT32 n_len, e;
             if (tls_x509_pubkey_rsa(&issuer, &n, &n_len, &e) != 0) {
-                return CHAIN_ERR_PARSE;
+                return CHAIN_ERR_SIG_BAD; /* ECDSA key under an RSA signature */
             }
-            if (tls_x509_verify_rsa(&child, n, n_len, e, sha256) != 0) {
+            if (tls_x509_verify_rsa_alg(&child, n, n_len, e, sha256) != 0) {
                 return CHAIN_ERR_SIG_BAD;
             }
-        } else if (child.sig_alg == X509_SIG_ECDSA_SHA256) {
-            UINT8 qx[32], qy[32];
-            if (tls_x509_pubkey_ec(&issuer, qx, qy) != 0) {
-                return CHAIN_ERR_PARSE;
+        } else if (child.sig_alg == X509_SIG_ECDSA_SHA256 ||
+                   child.sig_alg == X509_SIG_ECDSA_SHA384) {
+            x509_ec_t curve;
+            UINT8 qx[X509_EC_MAX], qy[X509_EC_MAX];
+            if (tls_x509_pubkey_ec_curve(&issuer, &curve, qx, qy) != 0) {
+                return CHAIN_ERR_KEY_UNSUPPORTED; /* P-521 / secp256k1 key */
             }
-            if (tls_x509_verify_ecdsa(&child, qx, qy, sha256) != 0) {
+            if (tls_x509_verify_ecdsa_curve(&child, curve, qx, qy, sha256) != 0) {
                 return CHAIN_ERR_SIG_BAD;
             }
         } else {
@@ -79,14 +107,8 @@ static INT32 verify_with_root(const x509_der *certs, UINT32 count,
     }
 
     /* root validity (trust anchor still has a lifetime) */
-    {
-        x509_cert r;
-        if (tls_x509_parse(root->der, root->len, &r) != 0) {
-            return CHAIN_ERR_PARSE;
-        }
-        if (tls_x509_valid_at(&r, now_unix) != 1) {
-            return CHAIN_ERR_ANCHOR_EXPIRED;
-        }
+    if (tls_x509_valid_at(&anchor, now_unix) != 1) {
+        return CHAIN_ERR_ANCHOR_EXPIRED;
     }
 
     /* leaf hostname */
@@ -134,7 +156,15 @@ INT32 tls_chain_verify_set(const x509_der *certs, UINT32 count,
                 INT32 rc;
                 if (tls_x509_parse(roots[i].der, roots[i].len, &r) != 0) continue;
                 if (!name_eq(top.issuer, top.issuer_len,
-                             r.subject, r.subject_len)) continue;
+                             r.subject, r.subject_len) &&
+                    /* Anchors are also matched when the topmost certificate is
+                     * the anchor's cross-signed twin: same subject and key,
+                     * signature made by another CA. */
+                    !(name_eq(top.subject, top.subject_len,
+                              r.subject, r.subject_len) &&
+                      same_subject_and_key(&top, &r))) {
+                    continue;
+                }
                 matched = 1;
                 rc = verify_with_root(certs, count, &roots[i], now_unix,
                                       host, sha256);

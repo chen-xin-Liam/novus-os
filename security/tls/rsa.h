@@ -17,6 +17,11 @@ INT32 tls_rsa_pkcs1_sha256_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
                                   const UINT8 *sig, UINT32 sig_len,
                                   const UINT8 digest[32]);
 
+/* Same over a 48-byte SHA-384 digest (sha384WithRSAEncryption). */
+INT32 tls_rsa_pkcs1_sha384_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
+                                  const UINT8 *sig, UINT32 sig_len,
+                                  const UINT8 digest[48]);
+
 /* RSA-PSS (MGF1-SHA256, salt length = 32) over the 32-byte digest. The
  * SHA-256 is supplied by the caller so the kernel reuses novus_rs_sha256
  * while host tests can pass their own. Returns 0 or -1. */

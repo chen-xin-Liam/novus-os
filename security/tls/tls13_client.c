@@ -23,6 +23,21 @@ extern void kputs_hex(unsigned long long v);
 #define KLOG_HEX(x) ((void)0)
 #endif
 
+/* Failure diagnostics are NOT gated on the debug switch: a rejected handshake
+ * is the one event a shipped image still has to explain, and it happens once
+ * per connection. Without this a field report reads "tls13 rc=-1" and nothing
+ * else, which is exactly how the certificate-chain blocker went unexplained
+ * for several rounds. Host builds (TLS13_HOST_DEBUG) have no kernel sink. */
+#ifdef TLS13_HOST_DEBUG
+#define KPUTS(s) ((void)0)
+#define KPUTS_HEX(x) ((void)0)
+#else
+extern void kputs(const char *s);
+extern void kputs_hex(unsigned long long v);
+#define KPUTS(s) kputs(s)
+#define KPUTS_HEX(x) kputs_hex((unsigned long long)(x))
+#endif
+
 #ifdef TLS13_HOST_DEBUG
 #include <stdio.h>
 #define DBG(...) fprintf(stderr, "[tls13] " __VA_ARGS__), fprintf(stderr, "\n")
@@ -323,11 +338,11 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
         vrc = verify_certificate(c, body, body_len);
         if (vrc != 0) {
             DBG("cert chain fail rc=%d", vrc);
-            KLOG("[TLS13] cert chain fail rc=");
-            KLOG_HEX((UINT32)vrc);
-            KLOG(" sigalg=");
-            KLOG_HEX((UINT32)tls_chain_last_sig_alg);
-            KLOG("\n");
+            KPUTS("[TLS13] cert chain fail rc=");
+            KPUTS_HEX((UINT32)vrc);
+            KPUTS(" sigalg=");
+            KPUTS_HEX((UINT32)tls_chain_last_sig_alg);
+            KPUTS("\n");
             return -1;
         }
         DBG("cert chain ok");
@@ -337,7 +352,7 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
     if (type == TLS13_HS_CERT_VERIFY) {
         if (verify_certverify(c, body, body_len) != 0) {
             DBG("certverify fail");
-            KLOG("[TLS13] certverify FAIL\n");
+            KPUTS("[TLS13] certverify FAIL\n");
             return -1;
         }
         DBG("certverify ok");

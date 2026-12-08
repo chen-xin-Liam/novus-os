@@ -121,15 +121,22 @@ static void bn_modexp(const bn_t *base, UINT32 e, const bn_t *mod, UINT32 n,
     *out = r;
 }
 
-INT32 tls_rsa_pkcs1_sha256_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
-                                  const UINT8 *sig, UINT32 sig_len,
-                                  const UINT8 digest[32]) {
+/* DigestInfo prefixes for the digests this tree can compute. */
+static const UINT8 SHA384_DIGESTINFO[19] = {
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48,
+    0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+};
+
+static INT32 rsa_pkcs1_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
+                              const UINT8 *sig, UINT32 sig_len,
+                              const UINT8 *digest_info, UINT32 di_len,
+                              const UINT8 *digest, UINT32 digest_len) {
     bn_t mod, s, m;
     UINT8 em[512];
-    UINT32 i;
+    UINT32 i, want;
 
     if (n == (const UINT8 *)0 || sig == (const UINT8 *)0 ||
-        digest == (const UINT8 *)0) {
+        digest == (const UINT8 *)0 || digest_info == (const UINT8 *)0) {
         return -1;
     }
     if (n_len == 0 || n_len > 512) return -1;
@@ -147,18 +154,33 @@ INT32 tls_rsa_pkcs1_sha256_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
     if (i - 2 < 8) return -1;            /* at least 8 bytes of FF */
     if (i >= n_len || em[i] != 0x00) return -1;
     i++;
-    if (n_len - i != 51) return -1;      /* DigestInfo(19) + digest(32) */
+    want = di_len + digest_len;
+    if (n_len < i || n_len - i != want) return -1;
     {
-        const UINT8 *t = em + (n_len - 51);
+        const UINT8 *t = em + (n_len - want);
         UINT32 k;
-        for (k = 0; k < 19; k++) {
-            if (t[k] != SHA256_DIGESTINFO[k]) return -1;
+        for (k = 0; k < di_len; k++) {
+            if (t[k] != digest_info[k]) return -1;
         }
-        for (k = 0; k < 32; k++) {
-            if (t[19 + k] != digest[k]) return -1;
+        for (k = 0; k < digest_len; k++) {
+            if (t[di_len + k] != digest[k]) return -1;
         }
     }
     return 0;
+}
+
+INT32 tls_rsa_pkcs1_sha256_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
+                                  const UINT8 *sig, UINT32 sig_len,
+                                  const UINT8 digest[32]) {
+    return rsa_pkcs1_verify(n, n_len, e, sig, sig_len, SHA256_DIGESTINFO, 19u,
+                            digest, 32u);
+}
+
+INT32 tls_rsa_pkcs1_sha384_verify(const UINT8 *n, UINT32 n_len, UINT32 e,
+                                  const UINT8 *sig, UINT32 sig_len,
+                                  const UINT8 digest[48]) {
+    return rsa_pkcs1_verify(n, n_len, e, sig, sig_len, SHA384_DIGESTINFO, 19u,
+                            digest, 48u);
 }
 
 /* MGF1 over SHA-256. */

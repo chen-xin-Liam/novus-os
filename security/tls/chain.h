@@ -28,6 +28,7 @@ typedef struct {
 #define CHAIN_ERR_ANCHOR_EXPIRED (-6)
 #define CHAIN_ERR_HOSTNAME       (-7)
 #define CHAIN_ERR_NO_ANCHOR      (-8)
+#define CHAIN_ERR_KEY_UNSUPPORTED (-9)
 
 /* Diagnosis only: the x509_sig_t value the last verify pass refused with
  * CHAIN_ERR_SIG_UNSUPPORTED (0 when the last failure was something else). */
