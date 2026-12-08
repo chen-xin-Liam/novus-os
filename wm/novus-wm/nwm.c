@@ -32,6 +32,7 @@
 #include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
+#include "serial.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"
@@ -1813,12 +1814,18 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.key = ev->key;
   m.mods = ev->mods;
   /* Typing is rare, and knowing which window (and therefore which pid) the
-   * key went to is what a keyboard bug report needs. */
-  kputs("[NWM] key -> win=");
-  kputs_hex(w->id);
-  kputs(" pid=");
-  kputs_hex(w->owner);
-  kputs("\n");
+   * key went to is what a keyboard bug report needs. Once the console is on
+   * the post-budget trickle, though, one line per keystroke costs the port a
+   * tenth of a second each - typing an address fills the pending-line ring and
+   * pushes out the lines the request itself produces. Silence the keystroke
+   * echo there; a keyboard bug is diagnosed long before the budget runs out. */
+  if (!serial_is_quiet()) {
+    kputs("[NWM] key -> win=");
+    kputs_hex(w->id);
+    kputs(" pid=");
+    kputs_hex(w->owner);
+    kputs("\n");
+  }
   deliver(w->owner, NWM_EV_KEY, &m, sizeof(m));
   /* Visible acknowledgement of the keystroke: pulse this window's title
    * band. Some clients never submit a frame in response to a key, so a

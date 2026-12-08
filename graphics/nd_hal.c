@@ -38,6 +38,7 @@
 #include "fbcon.h"
 #include "nd.h"
 #include "boot_scanout.h"
+#include "serial.h"
 #include <stddef.h>
 
 #define ND_FB_MAX_WIDTH  8192u
@@ -196,6 +197,14 @@ void nd_frame_timing(const char *label, UINT64 t0, UINT64 t1,
   UINT64 cycles = (t1 >= t0) ? (t1 - t0) : 0u;
   UINT64 khz = nd_tsc_khz();
 
+  /* B-34: per-frame timing is a boot instrument. Once the console is down to
+   * the post-budget trickle a key press emits a handful of these, and each one
+   * occupies the port for a tenth of a second - long enough to fill the
+   * pending-line ring and push out the one line that says why a connect
+   * failed. Measured frame times are for the boot, not for the desktop. */
+  if (serial_is_quiet()) {
+    return;
+  }
   kputs("[NDF] ");
   kputs(label);
   kputs(" ");
@@ -1422,7 +1431,12 @@ void nd_present_region(const nd_damage_t *d) {
     int in = !nd_rect_empty(nd_rect_intersect(area, cur));
 
     g_diag_present_diag++;
-    if (full || nd_diag_rate(g_diag_present_diag, 60u)) {
+    /* B-34: same reason as the scheduler beacon - a per-sixtieth-frame line
+     * has no business outbidding a real diagnostic once the console is down
+     * to a trickle. The first four presents (the ones that prove the pipeline
+     * came up) still go out. */
+    if ((full || nd_diag_rate(g_diag_present_diag, 60u)) &&
+        (g_diag_present_diag <= 4u || !serial_is_quiet())) {
       kputs("[NDP] present#");
       hal_dec(g_diag_present_diag);
       kputs(" area=");

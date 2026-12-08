@@ -105,7 +105,17 @@ static int io_send(void *ctx, const UINT8 *buf, UINT32 len) {
 }
 
 static int io_recv(void *ctx, UINT8 *buf, UINT32 max) {
-  UINT32 spins = 0;
+  /* B-35: this wait used to be bounded by a spin count of two million. Each
+   * iteration runs net_tick() and sched_yield(), so on the emulator two
+   * million of them is minutes, not a timeout: a handshake that stalls - the
+   * peer sent FIN, or the certificate chain failed to chain - left the caller
+   * sitting here long enough that the whole service entry looked dead, since
+   * the request is served in the caller's own context and every other
+   * application's service call queued behind it. The bound belongs on the
+   * clock, and it has to be the idle clock: the handshake legitimately waits
+   * while a slow link delivers a certificate, but five seconds without a
+   * single byte is a peer that is not coming. */
+  UINT64 give_up = cpu_uptime_us() + 5000000ull;
 
   (void)ctx;
   for (;;) {
@@ -131,7 +141,8 @@ static int io_recv(void *ctx, UINT8 *buf, UINT32 max) {
      * fresh, non-reentrant call). */
     net_tick();
     sched_yield();
-    if (++spins > 2000000u) {
+    if (cpu_uptime_us() > give_up) {
+      kputs("[HTTP] tls read idle timeout\n");
       return -1;
     }
   }
@@ -174,6 +185,7 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
 
   if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
       host == (const char *)0) {
+    kputs("[HTTP] no cabundle\n");
     return -1; /* fail closed without a trust anchor */
   }
   if (!g_rng_ready) {
@@ -189,6 +201,7 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
 
   net_tcp_close();
   if (net_tcp_open(ip, port, (const UINT8 *)0, 0) != 0) {
+    kputs("[HTTP] tls tcp open refused\n");
     return -1;
   }
   /* Drive the network here too: the probe may run before the scheduler's tick
@@ -216,6 +229,7 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
     }
   }
   if (net_tcp_phase() != NET_TCP_OPEN) {
+    kputs("[HTTP] tls connect failed\n");
     net_tcp_close();
     return -1;
   }
@@ -229,6 +243,9 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
                                   g_roots, g_nroots,
                                   now, novus_rs_sha256, rng_bridge);
     if (rc != 0) {
+      kputs("[HTTP] tls13 rc=");
+      kputs_hex((UINT64)(UINT32)rc);
+      kputs("\n");
       /* Fall back to TLS 1.2 on a fresh connection. */
       net_tcp_close();
       mode = 0;
@@ -257,6 +274,9 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
                                     g_roots, g_nroots,
                                     now, novus_rs_sha256, rng_bridge);
       if (rc != 0) {
+        kputs("[HTTP] tls12 rc=");
+        kputs_hex((UINT64)(UINT32)rc);
+        kputs("\n");
         net_tcp_close();
         return -1;
       }
@@ -272,23 +292,50 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
     rc = tls12_client_write(&g_tls12, (const UINT8 *)req, rl);
   }
   if (rc != 0) {
+    kputs("[HTTP] tls write rc=");
+    kputs_hex((UINT64)(UINT32)rc);
+    kputs("\n");
     net_tcp_close();
     return -1;
   }
 
-  for (;;) {
-    if (off >= cap) {
-      break;
+  /* The reader only returns what is already decrypted, so a response that
+   * arrives in more than one segment ends the read early and the page would
+   * be truncated. Wait for further records while the connection is still up,
+   * with an idle bound so a silent peer cannot hang the fetch. */
+  {
+    UINT64 idle_until = cpu_uptime_us() + 3000000ull;
+
+    for (;;) {
+      if (off >= cap) {
+        break;
+      }
+      if (mode == 1) {
+        got = tls13_client_read(&g_tls13, out + off, cap - off);
+      } else {
+        got = tls12_client_read(&g_tls12, out + off, cap - off);
+      }
+      if (got > 0) {
+        off += (UINT32)got;
+        idle_until = cpu_uptime_us() + 3000000ull;
+        continue;
+      }
+      if (got < 0) {
+        break;
+      }
+      if (net_tcp_phase() != NET_TCP_OPEN || cpu_uptime_us() > idle_until) {
+        break;
+      }
+      net_tick();
+      sched_yield();
     }
-    if (mode == 1) {
-      got = tls13_client_read(&g_tls13, out + off, cap - off);
-    } else {
-      got = tls12_client_read(&g_tls12, out + off, cap - off);
-    }
-    if (got <= 0) {
-      break;
-    }
-    off += (UINT32)got;
+  }
+  if (off == 0u) {
+    kputs("[HTTP] tls read empty mode=");
+    kputs_dec((UINT64)mode);
+    kputs(" got=");
+    kputs_dec((UINT64)(UINT32)(got < 0 ? -got : got));
+    kputs("\n");
   }
   net_tcp_close();
   return (int)off;

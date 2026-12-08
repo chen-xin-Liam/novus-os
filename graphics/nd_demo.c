@@ -26,6 +26,7 @@
 #include "nd_lang.h"
 #include "fbcon.h"
 #include "sched.h"
+#include "serial.h"
 #include "nwm.h"
 #include "power.h"
 #include "install.h"
@@ -2252,7 +2253,8 @@ void nd_demo_paint(nd_rect_t clip) {
     /* (d) The area this paint regenerates. A pointer move must produce a
      * small clip around the arrow, not zero and not a swallowed rect; a WM
      * menu focus change must produce the widget's rect. */
-    if (paint_seq <= 4u || (paint_seq % 60u) == 0u) {
+    if ((paint_seq <= 4u || (paint_seq % 60u) == 0u) &&
+        (paint_seq <= 4u || !serial_is_quiet())) {
       kputs("[NDF] demo-paint#");
       kputs_hex(paint_seq);
       kputs(" ");

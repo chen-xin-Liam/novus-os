@@ -27,6 +27,7 @@
 #include "nwm.h"
 #include "sysinfo.h"
 #include "net.h"
+#include "serial.h"
 #include "novu_service.h"
 #include "nuc.h"
 #include "win32.h"
@@ -733,7 +734,14 @@ void sched_tick(void) {
 
   if (g_current != NULL) {
     task_charge_tick(g_current);
-    if ((g_ticks % 40u) == 0u) {
+    /* B-34: once the console is on the post-budget trickle every line costs
+     * a fifth of a second of port time, and this beacon prints one every
+     * forty ticks whether or not anything happened. It then competes with the
+     * one line somebody needs - a transport refusing a connect, a filesystem
+     * refusing a write - and wins, because it started first. The beacon is a
+     * boot-timeline instrument; after the budget is gone the timeline has
+     * already been recorded. */
+    if ((g_ticks % 40u) == 0u && !serial_is_quiet()) {
       kputs("[SCHED] ticks=");
       kputs_hex(g_ticks);
       kputs(" current=");
@@ -751,7 +759,7 @@ void sched_tick(void) {
      * finishes, the desktop is never painted and the machine looks frozen on
      * the splash. A tick before start only advances the counter. */
     g_need_resched = 1;
-    if ((g_ticks % 40u) == 0u) {
+    if ((g_ticks % 40u) == 0u && !serial_is_quiet()) {
       kputs("[SCHED] ticks=");
       kputs_hex(g_ticks);
       kputs(" current=(kernel idle)\n");

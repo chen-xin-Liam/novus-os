@@ -185,8 +185,26 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     }
     req.host[..host.len()].copy_from_slice(host.as_bytes());
     req.path[..path.len()].copy_from_slice(path.as_bytes());
-    sys::call(SYS_HTTPS, &req as *const HttpsReq as u64, out.as_mut_ptr() as u64,
-              out.len() as u64, 0)
+    /* One line per request on the app side too: the kernel's own `[HTTP]`
+     * lines only exist once the request reaches the service entry, so a
+     * request that dies on the way there (a lookup that failed, an inbox with
+     * no room) currently leaves the console completely silent and the browser
+     * showing the same generic failure as a bad certificate. The scheme is in
+     * the line because that is the half that differs between a request that
+     * works and one that does not. */
+    sys::write(if tls {
+        b"[APP] http req tls\n"
+    } else {
+        b"[APP] http req plain\n"
+    });
+    let rc = sys::call(SYS_HTTPS, &req as *const HttpsReq as u64, out.as_mut_ptr() as u64,
+                       out.len() as u64, 0);
+    sys::write(if rc < 0 {
+        b"[APP] http req refused\n"
+    } else {
+        b"[APP] http req ok\n"
+    });
+    rc
 }
 
 /* "http://host[:port]/path" or "https://host[:port]/path" -> (host, path,

@@ -76,36 +76,83 @@ static int    g_serial_dead;
  * whole lines: a line either goes out complete, or it does not go out at all,
  * and the line that is held back is charged against the same trickle. */
 #define SERIAL_TRICKLE_LINE 240u
-static UINT8  g_tr_line[SERIAL_TRICKLE_LINE + 1u];
+/* B-33: one pending line was one line too few. The gap above charges a line
+ * five million cycles per character, so a sixty-character line occupies the
+ * port for a third of a second; a diagnostic path that prints four lines back
+ * to back (the HTTP client does exactly that: request, connect, handshake,
+ * failure) had its second line overwritten by the third and the fourth before
+ * the first was even out. What survived was "the first line and nothing", and
+ * the first line is never the one that says why. A short ring keeps the burst
+ * whole and lets the trickle work through it in order. Sixteen slots of 240
+ * bytes is under 4 KiB of BSS, and a path that outruns even that is a path
+ * that would flood the port anyway: those lines are counted, not glued. */
+#define SERIAL_TRICKLE_SLOTS 16u
+static UINT8  g_tr_ring[SERIAL_TRICKLE_SLOTS][SERIAL_TRICKLE_LINE + 1u];
+static UINT16 g_tr_ring_len[SERIAL_TRICKLE_SLOTS];
+static UINT32 g_tr_ring_head; /* next slot to fill                          */
+static UINT32 g_tr_ring_tail; /* oldest slot still waiting for the port      */
+static UINT32 g_tr_lost;      /* lines dropped because the ring was full     */
+static UINT8  g_tr_line[SERIAL_TRICKLE_LINE + 1u]; /* line being assembled   */
 static UINT32 g_tr_len;
 static int    g_tr_drop;    /* this line is being discarded whole            */
 static int    g_line_open;  /* a line has started and not yet reached '\n'   */
 
-/* Push one buffered line through the port. Returns 1 when the line went out. */
+/* Push one buffered line through the port, oldest first, as fast as the
+ * trickle above allows. Returns 1 when at least one line went out. */
 static void serial_putc_sync(UINT8 data);
 static UINT64 ser_rdtsc(void);
 
-static int serial_trickle_line(void) {
+static int serial_trickle_pump(void) {
   UINT64 now;
-  UINT32 i;
+  UINT32 i, len;
   UINT64 saved;
+  int sent = 0;
 
-  if (g_tr_drop != 0 || g_tr_len == 0u) {
-    return 0;
+  while (g_tr_ring_tail != g_tr_ring_head) {
+    if (g_serial_dead != 0) {
+      return sent; /* the port is gone; nothing here can change that */
+    }
+    now = ser_rdtsc();
+    if (now < g_serial_trickle_next) {
+      return sent;
+    }
+    len = (UINT32)g_tr_ring_len[g_tr_ring_tail];
+    saved = irq_save();
+    for (i = 0u; i < len; i++) {
+      serial_putc_sync(g_tr_ring[g_tr_ring_tail][i]);
+    }
+    irq_restore(saved);
+    g_tr_ring_tail = (g_tr_ring_tail + 1u) % SERIAL_TRICKLE_SLOTS;
+    /* Charge the line what its characters are worth, so a chatty path cannot
+     * turn "a few hundred bytes a second" into "a few hundred lines". */
+    g_serial_trickle_next = now + SERIAL_TRICKLE_GAP * (UINT64)(len + 8u);
+    sent = 1;
   }
-  now = ser_rdtsc();
-  if (now < g_serial_trickle_next) {
-    return 0;
+  return sent;
+}
+
+/* A complete line: queue it for the trickle, dropping it whole if the ring is
+ * full. Dropping the newest keeps the port's order and the oldest lines, which
+ * are the ones that describe the beginning of whatever went wrong. */
+static void serial_trickle_commit(void) {
+  UINT32 next;
+
+  if (g_tr_drop == 0 && g_tr_len != 0u) {
+    g_tr_line[g_tr_len++] = '\n';
+    next = (g_tr_ring_head + 1u) % SERIAL_TRICKLE_SLOTS;
+    if (next == g_tr_ring_tail) {
+      g_tr_lost++;
+    } else {
+      UINT32 i;
+      for (i = 0u; i < g_tr_len; i++) {
+        g_tr_ring[g_tr_ring_head][i] = g_tr_line[i];
+      }
+      g_tr_ring_len[g_tr_ring_head] = (UINT16)g_tr_len;
+      g_tr_ring_head = next;
+    }
   }
-  saved = irq_save();
-  for (i = 0u; i < g_tr_len; i++) {
-    serial_putc_sync(g_tr_line[i]);
-  }
-  irq_restore(saved);
-  /* Charge the line what its characters are worth, so a chatty path cannot
-   * turn "a few hundred bytes a second" into "a few hundred lines". */
-  g_serial_trickle_next = now + SERIAL_TRICKLE_GAP * (UINT64)(g_tr_len + 8u);
-  return 1;
+  g_tr_len = 0;
+  g_tr_drop = 0;
 }
 
 static UINT64 ser_rdtsc(void) {
@@ -221,6 +268,9 @@ void serial_init(void) {
   g_serial_trickle_next = 0;
   g_tr_len = 0;
   g_tr_drop = 0;
+  g_tr_ring_head = 0;
+  g_tr_ring_tail = 0;
+  g_tr_lost = 0;
   g_line_open = 0;
   g_io_cost = 0;
   g_rx_head = g_rx_tail = 0;
@@ -359,8 +409,10 @@ void serial_putc(char c) {
     if (g_serial_dead) {
       return;
     }
-    /* B-32: hold the character until its line is complete, then let the
-     * trickle take the whole line or none of it. */
+    /* B-32/B-33: hold the character until its line is complete, then let the
+     * trickle take the whole line or none of it. Pumping here keeps the ring
+     * draining while the writer is between lines, not only at newlines. */
+    serial_trickle_pump();
     if (c != '\n') {
       if (g_tr_drop == 0 && g_tr_len < SERIAL_TRICKLE_LINE) {
         g_tr_line[g_tr_len++] = (UINT8)c;
@@ -369,15 +421,8 @@ void serial_putc(char c) {
       }
       return;
     }
-    if (g_tr_drop == 0) {
-      g_tr_line[g_tr_len++] = '\n';
-      if (serial_trickle_line() == 0) {
-        /* Not admitted yet: the line is gone, not stalled in a buffer that
-         * would then be glued to the next one. */
-      }
-    }
-    g_tr_len = 0;
-    g_tr_drop = 0;
+    serial_trickle_commit();
+    serial_trickle_pump();
     return;
   }
   saved = irq_save();
