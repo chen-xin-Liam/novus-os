@@ -274,6 +274,66 @@ static int hit_test(INT32 x, INT32 y) {
 
 static UINT32 g_evt_log;
 
+/* ---- keyboard backlog ---------------------------------------------------
+ *
+ * deliver() drops whatever the client's IPC queue cannot take. For pointer
+ * movement that is harmless, because the next sample supersedes it, but a
+ * dropped keystroke is silent data loss in the middle of a word. Typing an
+ * address into the browser at a normal speed produced "abchttp://10.0.2.2:8":
+ * every keystroke makes that client repaint a whole page, and while it is
+ * inside that frame its queue is full, so the tail of the address was simply
+ * never delivered.
+ *
+ * A refused key is parked here instead and retried from the tick, which
+ * already runs between frames. The ring only has to cover one client's
+ * repaint, not a paste, so it stays small and fixed. */
+#define NWM_KEY_BACKLOG 24
+static nwm_ev_key_t g_key_backlog[NWM_KEY_BACKLOG];
+static UINT64       g_key_owner[NWM_KEY_BACKLOG];
+static UINT32       g_key_head;
+static UINT32       g_key_count;
+static UINT32       g_key_overflow;
+
+static UINT32 key_park(UINT64 owner, const nwm_ev_key_t *m) {
+  UINT32 slot;
+
+  if (g_key_count >= NWM_KEY_BACKLOG) {
+    g_key_overflow++;
+    return 0;
+  }
+  slot = (g_key_head + g_key_count) % NWM_KEY_BACKLOG;
+  g_key_backlog[slot] = *m;
+  g_key_owner[slot] = owner;
+  g_key_count++;
+  return 1u;
+}
+
+/* Hand parked keys over again. One refused send stops the flush: the queue is
+ * still full, and the order the user typed has to be kept. */
+void nwm_key_backlog_flush(void) {
+  while (g_key_count != 0u) {
+    UINT64 owner = g_key_owner[g_key_head];
+    int rc;
+
+    if (sched_find_pid(owner) == 0) {
+      /* The window is gone; nobody is waiting for these keys any more. */
+      g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
+      g_key_count--;
+      continue;
+    }
+    rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                  &g_key_backlog[g_key_head], sizeof(nwm_ev_key_t));
+    if (rc != IPC_OK) {
+      return;
+    }
+    g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
+    g_key_count--;
+    g_events++;
+  }
+}
+
+UINT32 nwm_key_backlog_depth(void) { return g_key_count; }
+
 static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) {
   int rc;
 
@@ -1826,7 +1886,18 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
     kputs_hex(w->owner);
     kputs("\n");
   }
-  deliver(w->owner, NWM_EV_KEY, &m, sizeof(m));
+  /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
+   * than dropped (see the backlog above). */
+  {
+    int rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                      &m, sizeof(m));
+
+    if (rc == IPC_OK) {
+      g_events++;
+    } else {
+      (void)key_park(w->owner, &m);
+    }
+  }
   /* Visible acknowledgement of the keystroke: pulse this window's title
    * band. Some clients never submit a frame in response to a key, so a
    * client-side redraw cannot be relied on for keyboard feedback. */
@@ -2348,6 +2419,9 @@ void nwm_tick(void) {
     route(&ev);
   }
   pump();
+  /* A client that was mid-repaint when its keystrokes arrived has had a whole
+   * tick to drain by now, so the parked ones can go. */
+  nwm_key_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {

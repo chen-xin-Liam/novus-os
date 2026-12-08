@@ -270,6 +270,95 @@ fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     Some((host, path, port, tls))
 }
 
+/* A redirect chain is normal on the web (a bare name to a canonical path, an
+ * http URL to its https twin), but it must end: a server that points the page
+ * at itself would otherwise keep the browser inside one call forever. */
+const MAX_REDIRECTS: usize = 4;
+
+fn trim_blanks(s: &[u8]) -> &[u8] {
+    let mut a = 0;
+    let mut b = s.len();
+
+    while a < b && (s[a] == b' ' || s[a] == b'\t') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+/* One header value out of a response, matched case-insensitively on the field
+ * name and trimmed like a client is expected to (RFC 7230 3.2.4). */
+fn head_value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let end = find(raw, b"\r\n\r\n").unwrap_or(raw.len());
+    let head = &raw[..end];
+    let mut lines = head.split(|c| *c == b'\n');
+
+    let _ = lines.next(); /* status line */
+    for line in lines {
+        let line = trim_cr(line);
+        /* `name` already carries its colon ("location:"), so the match is the
+         * whole prefix: comparing line[name.len()] against ':' instead - the
+         * first version - looked one byte past the field name and found the
+         * space before the value, so every Location header read as absent. */
+        if starts_ci(line, name) {
+            return Some(trim_blanks(&line[name.len()..]));
+        }
+    }
+    None
+}
+
+/* Append up to three strings into a URL buffer, refusing anything that would
+ * be truncated: a cut URL is a request for a page nobody asked for. */
+fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let n = a.len() + b.len() + c.len();
+
+    if n == 0 || n >= URL_MAX {
+        return None;
+    }
+    out[..a.len()].copy_from_slice(a.as_bytes());
+    out[a.len()..a.len() + b.len()].copy_from_slice(b.as_bytes());
+    out[a.len() + b.len()..n].copy_from_slice(c.as_bytes());
+    out[n] = 0;
+    Some(n)
+}
+
+/* Resolve `loc` (a Location header or an href) against the page at `cur`.
+ * Absolute targets pass through; "//host" borrows the page's scheme; a path
+ * replaces the authority's; a bare name replaces the last path segment. The
+ * caller gets a full http(s) URL, which is the only thing load() and a link
+ * click can act on. */
+fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return concat_url(loc, "", "", out);
+    }
+    let sep = cur.find("://")?;
+    let scheme = &cur[..sep];
+    let after = &cur[sep + 3..];
+    let auth_end = after.find('/').unwrap_or(after.len());
+    let base = &cur[..sep + 3 + auth_end];
+
+    if loc.starts_with("//") {
+        /* Scheme-relative: "http:" + "//host/path" is the full URL. */
+        return concat_url(scheme, ":", loc, out);
+    }
+    if loc.starts_with('/') {
+        return concat_url(base, loc, "", out);
+    }
+    /* Relative: everything up to and including the last '/' of the page path.
+     * A bare "page.html" on "/a/b" becomes "/a/page.html"; on "/" it becomes
+     * "/page.html" because the base already ends with the slash. */
+    let dir_end = cur.rfind('/').map(|i| i + 1).unwrap_or(cur.len());
+    if dir_end <= sep + 2 {
+        return None;
+    }
+    concat_url(&cur[..dir_end], loc, "", out)
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -894,7 +983,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
      * mutates that record (status, detail, scroll) while the parsed host and
      * path borrow this stack copy. */
     let mut ubuf = [0u8; URL_MAX];
-    let un = p.url_len.min(URL_MAX);
+    let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
@@ -919,37 +1008,89 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         p.nlines = 0;
         return;
     }
-    let Some((host, path, port, tls)) = split_url(url) else {
-        p.ok = false;
-        p.status = ui::l("地址无法解析", "Cannot parse that address");
-        set_detail(p, "");
-        p.nlines = 0;
-        return;
-    };
-
     p.status = ui::l("正在加载…", "Loading…");
-    set_detail(p, host);
-    draw(w, p);
-
     let buf = raw();
-    let rc = fetch(host, path, port, tls, buf);
+    let mut hops = 0usize;
+    let mut code: i32;
+    let mut body_at: usize;
+    let mut chunked: bool;
+    let mut got: usize;
 
-    if rc < 0 {
-        p.ok = false;
-        p.status = match rc {
-            -2 => ui::l("地址过长", "Address too long"),
-            _ => ui::l("连接失败：网络或证书链不可用", "Connection failed: network or CA bundle"),
+    loop {
+        let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+        let Some((host, path, port, tls)) = split_url(url) else {
+            p.ok = false;
+            p.status = ui::l("地址无法解析", "Cannot parse that address");
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
         };
-        p.nlines = 0;
-        return;
+
+        if hops == 0 {
+            set_detail(p, host);
+            draw(w, p);
+        }
+        let rc = fetch(host, path, port, tls, buf);
+
+        if rc < 0 {
+            p.ok = false;
+            p.status = match rc {
+                -2 => ui::l("地址过长", "Address too long"),
+                _ => ui::l("连接失败：网络或证书链不可用", "Connection failed: network or CA bundle"),
+            };
+            p.nlines = 0;
+            return;
+        }
+        got = rc as usize;        let Some((c, b, ch)) = parse_head(&buf[..got]) else {
+            p.ok = false;
+            p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
+            p.nlines = 0;
+            return;
+        };
+        /* 301/302/303/307/308 carry no page: the body is at best a short
+         * "moved here" stub, so rendering it left the window blank under a
+         * "Done" status. Follow the Location instead, up to a bounded chain. */
+        if c >= 300 && c < 400 && hops < MAX_REDIRECTS {
+            let mut nbuf = [0u8; URL_MAX];
+            let mut next: Option<usize> = None;
+
+            if let Some(loc) = head_value(&buf[..got], b"location:") {
+                if let Ok(l) = core::str::from_utf8(loc) {
+                    next = resolve_url(url, l, &mut nbuf);
+                }
+            }
+            if let Some(n) = next {
+                ubuf[..n].copy_from_slice(&nbuf[..n]);
+                un = n;
+                hops += 1;
+                p.status = ui::l("正在跟随重定向…", "Following a redirect…");
+                set_detail(p, "");
+                draw(w, p);
+                continue;
+            }
+        }
+        code = c;
+        body_at = b;
+        chunked = ch;
+        break;
     }
-    let got = rc as usize;
-    let Some((code, body_at, chunked)) = parse_head(&buf[..got]) else {
-        p.ok = false;
-        p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
-        p.nlines = 0;
-        return;
-    };
+
+    /* The bar names the page that is actually on screen, so a chain leaves the
+     * final address behind. The history entry is rewritten instead of added:
+     * Back goes to the page before the chain, not to its first hop. */
+    if un != p.url_len || ubuf[..un] != p.url[..p.url_len] {
+        p.url_len = un;
+        p.url[..un].copy_from_slice(&ubuf[..un]);
+        p.url[un] = 0;
+        if p.hcount > 0 {
+            let dst = hist_url(p.hpos);
+            dst[..un].copy_from_slice(&ubuf[..un]);
+            dst[un] = 0;
+            hist_set_len(p.hpos, un as u16);
+        }
+    }
+    let final_url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+    let host = split_url(final_url).map(|(h, _, _, _)| h).unwrap_or("");
     let body_len = if chunked {
         dechunk(buf, body_at, got - body_at)
     } else {
@@ -969,7 +1110,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
 
     let tl = strip_html(&buf[body_at..body_at + body_len], &mut t);
     p.nlines = wrap(w, &t[..tl], body_w());
-    p.ok = code >= 200 && code < 400;
+    p.ok = code >= 200 && code < 300;
 
     let mut d = [0u8; 64];
     let mut n = 0;
@@ -989,6 +1130,12 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     p.detail_len = copy_str(&mut p.detail, core::str::from_utf8(&d[..n]).unwrap_or(""));
     p.status = if p.ok {
         ui::l("已完成", "Done")
+    } else if code >= 300 && code < 400 {
+        if hops >= MAX_REDIRECTS {
+            ui::l("重定向次数过多", "Too many redirects")
+        } else {
+            ui::l("重定向缺少 Location", "Redirect without a Location")
+        }
     } else {
         ui::l("服务器返回错误", "The server returned an error")
     };
@@ -1287,10 +1434,12 @@ pub extern "C" fn _start() -> ! {
                         remember(&mut p);
                         load(&mut win, &mut p);
                     } else if m.y >= body_y() as i32 {
-                        /* A click on the page follows the link under it. Only
-                         * absolute targets are followed: without a base URL
-                         * there is nothing sane to resolve "/index.html"
-                         * against, and guessing would load a wrong host. */
+                        /* A click on the page follows the link under it. The
+                         * href goes through the same resolver a redirect does,
+                         * so a relative target lands on the site that served
+                         * the page instead of being ignored - which is what
+                         * made every ordinary <a href="page.html"> a dead
+                         * link. */
                         let row = ((m.y - body_y() as i32) / line_h() as i32).max(0) as usize;
                         let idx = p.scroll + row;
                         let mut target = [0u8; URL_MAX];
@@ -1299,12 +1448,16 @@ pub extern "C" fn _start() -> ! {
                             let (s, len) = lines()[idx];
                             if let Some((_, _, li)) = link_in_line(s, len) {
                                 let u = link_url(li as usize);
-                                let abs = u.starts_with(b"about:")
-                                    || u.starts_with(b"https://")
-                                    || u.starts_with(b"http://");
-                                if abs {
-                                    tlen = u.len().min(URL_MAX - 1);
-                                    target[..tlen].copy_from_slice(&u[..tlen]);
+                                let text = core::str::from_utf8(u).unwrap_or("");
+                                if u.starts_with(b"about:") {
+                                    tlen = copy_str(&mut target, text);
+                                } else {
+                                    /* Resolved against the page on screen:
+                                     * "docs/x.html" belongs to the site that
+                                     * served the page, and hrefs are mostly
+                                     * written that way. */
+                                    let base = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
+                                    tlen = resolve_url(base, text, &mut target).unwrap_or(0);
                                 }
                             }
                         }
