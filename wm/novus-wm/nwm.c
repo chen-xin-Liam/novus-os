@@ -1863,6 +1863,16 @@ static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
   m.type = ev->type;
   m.button = ev->button;
   m.mods = ev->mods;
+  /* The notch count rides in the byte that used to be padding, so the event
+   * keeps its size and a client that never asked about the wheel is
+   * unaffected. */
+  if (ev->type == ND_EV_WHEEL && ev->dy > 127) {
+    m.wheel = 127;
+  } else if (ev->type == ND_EV_WHEEL && ev->dy < -128) {
+    m.wheel = -128;
+  } else if (ev->type == ND_EV_WHEEL) {
+    m.wheel = (INT8)ev->dy;
+  }
   deliver(w->owner, NWM_EV_MOUSE, &m, sizeof(m));
 }
 
@@ -2146,6 +2156,26 @@ static void route(const nd_event_t *ev) {
     if (idx >= 0) {
       deliver_mouse(&g_wins[idx], ev);
     } else if (modal < 0) {      nd_demo_dispatch(ev);
+    }
+    break;
+
+  case ND_EV_WHEEL:
+    /* A notch goes to the window under the pointer. The wheel is aimed by
+     * hovering, not by clicking, so it must not raise, focus or capture
+     * anything - and it must not fire while a window is being dragged.
+     * Without this case the notch fell through to the desktop branch and no
+     * client ever received one, which is why every list and page in the
+     * system could only be scrolled from the keyboard. */
+    if (g_drag < 0) {
+      idx = hit_test(ev->x, ev->y);
+      if (idx >= 0 && g_wins[idx].used) {
+        /* The caption is not a scroll view. */
+        if (ev->y >= g_wins[idx].rect.y + NWM_TITLE_H) {
+          deliver_mouse(&g_wins[idx], ev);
+        }
+      } else if (idx < 0 && modal < 0) {
+        nd_demo_dispatch(ev);
+      }
     }
     break;
 

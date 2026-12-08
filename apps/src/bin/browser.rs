@@ -674,8 +674,27 @@ fn trace_click(x: i32, s: u16, len: u16, at: i32, cx: i32, li: i32) {
     sys::write(&b[..n]);
 }
 
-fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {
-    for c in s {
+/* One line per wheel notch. Same reason as the click trace: "the wheel does
+ * nothing" is otherwise indistinguishable from "the notch never arrived". */
+fn trace_wheel(x: i32, y: i32, notches: i32, from: i32, to: i32) {
+    let mut b = [0u8; 80];
+    let mut n = 0;
+
+    push_lit(&mut b, &mut n, b"[WEB] wheel x=");
+    push_num(&mut b, &mut n, x);
+    push_lit(&mut b, &mut n, b" y=");
+    push_num(&mut b, &mut n, y);
+    push_lit(&mut b, &mut n, b" n=");
+    push_num(&mut b, &mut n, notches);
+    push_lit(&mut b, &mut n, b" scroll=");
+    push_num(&mut b, &mut n, from);
+    push_lit(&mut b, &mut n, b"->");
+    push_num(&mut b, &mut n, to);
+    push_lit(&mut b, &mut n, b"\n");
+    sys::write(&b[..n]);
+}
+
+fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {    for c in s {
         if *n < out.len() {
             out[*n] = *c;
             *n += 1;
@@ -1647,6 +1666,27 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Close => {
                     let _ = win.destroy();
                     sys::exit(0);
+                }
+                wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL => {
+                    /* The wheel scrolls the page, three lines a notch, and
+                     * never touches the field: a reader who rolls while the
+                     * address bar has the keyboard keeps both. */
+                    let notches = m.wheel as i32;
+
+                    if notches != 0 && p.nlines > 0 {
+                        let last = p.nlines.saturating_sub(visible()) as i32;
+                        let mut next = p.scroll as i32 - notches * 3;
+
+                        if next < 0 {
+                            next = 0;
+                        }
+                        if next > last {
+                            next = last;
+                        }
+                        trace_wheel(m.x, m.y, notches, p.scroll as i32, next);
+                        p.scroll = next as usize;
+                    }
+                    dirty = true;
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT => {
                     if ui::inside(back_rect(), m.x, m.y) {

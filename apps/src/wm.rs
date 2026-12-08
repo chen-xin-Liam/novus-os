@@ -167,7 +167,9 @@ pub struct MouseEvent {
     pub kind: u8,
     pub button: u8,
     pub mods: u8,
-    pub pad: u8,
+    /// Only meaningful for `MOUSE_WHEEL`: notches, positive is away from the
+    /// user. It occupies the byte the WM used to send as padding.
+    pub wheel: i8,
 }
 
 #[repr(C)]
@@ -182,6 +184,9 @@ struct KeyEvent {
 pub const MOUSE_MOVE: u8 = 1;
 pub const MOUSE_DOWN: u8 = 2;
 pub const MOUSE_UP: u8 = 3;
+/// A wheel notch delivered to the window under the pointer; the amount and
+/// the sign are in `MouseEvent.wheel`.
+pub const MOUSE_WHEEL: u8 = 5;
 
 /// Mouse button masks carried by `MouseEvent.button` (matches ND_BUTTON_*).
 pub const BUTTON_LEFT: u8 = 1;
