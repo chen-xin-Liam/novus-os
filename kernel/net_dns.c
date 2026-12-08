@@ -141,6 +141,21 @@ void net_dns_tick(void) {
   dns_send();
 }
 
+/* Resend the query in flight, for a caller that is waiting on it in its own
+ * context. The tick's retry is one second apart and needs the scheduler to run
+ * net_tick for this port; a task blocked inside a syscall cannot count on
+ * either. It also matters before the first retry: dns_send() gives up when the
+ * ARP entry for the server has aged out (net_send_ip returns -2 and the packet
+ * is gone), and nothing else re-arms the lookup, so the first second after a
+ * quiet period used to be a silent loss. Returns 1 when a query was resent. */
+int net_dns_kick(void) {
+  if (g_state != 1u || g_qlen == 0u) {
+    return 0;
+  }
+  dns_send();
+  return 1;
+}
+
 /* Dotted form for the log; the raw value is stored in wire byte order. */
 static void dns_log_ip(UINT32 ip) {
   char   s[16];
@@ -248,5 +263,6 @@ int    net_dns_status(void) { return 0; }
 UINT32 net_dns_addr(void) { return 0; }
 void   net_dns_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void   net_dns_tick(void) {}
+int    net_dns_kick(void) { return 0; }
 
 #endif

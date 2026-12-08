@@ -1062,7 +1062,7 @@ static void sys_update_call(trap_frame_t *f) {
  * Without an installed cabundle https_get fails closed (returns -1). */
 static UINT8 g_https_buf[NET_HTTP_MAX];
 
-static void sys_https_call(trap_frame_t *f) {
+static void sys_https_call_body(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
   UINT32 ip = 0, part = 0, dots = 0, i;
@@ -1118,18 +1118,42 @@ static void sys_https_call(trap_frame_t *f) {
     }
   }
   if (!ok || dots != 3u) {
-    UINT32 spins = 0;
+    UINT64 give_up;
     if (net_dns_resolve(req.host) != 0) {
       kputs("[HTTP] dns submit failed\n");
       f->rax = (UINT64)-1;
       return;
     }
-    while (net_dns_status() == 1) {
-      sched_yield();
-      if (++spins > 2000000u) {
-        kputs("[HTTP] dns timeout\n");
-        f->rax = (UINT64)-1;
-        return;
+    /* Drive the network from here. The resolver is advanced by net_tick(), and
+     * the caller is a task sitting inside its own syscall: nothing else is
+     * guaranteed to run the tick while it waits, so a lookup could sit at
+     * state 1 until the retry deadline expired with the reply never read -
+     * which is what "dns timeout" on a working link looked like. Bounded by the
+     * clock for the same reason the connect loop is: a spin count measures the
+     * host's speed, not the network's patience. */
+    give_up = cpu_uptime_us() + 5000000ull;
+    {
+      UINT64 kick_at = 0;
+
+      while (net_dns_status() == 1) {
+        UINT64 now = cpu_uptime_us();
+
+        net_tick();
+        /* The first send can be lost to an aged-out ARP entry for the server
+         * (net_send_ip returns -2 and the datagram is gone), and the tick's own
+         * retry is a second away at best. Resending every quarter second makes
+         * the lookup survive that window instead of reporting a timeout on a
+         * link that is up. */
+        if (now >= kick_at) {
+          (void)net_dns_kick();
+          kick_at = now + 250000ull;
+        }
+        sched_yield();
+        if (now > give_up) {
+          kputs("[HTTP] dns timeout\n");
+          f->rax = (UINT64)-1;
+          return;
+        }
       }
     }
     if (net_dns_status() != 2) {
@@ -1173,6 +1197,19 @@ static void sys_https_call(trap_frame_t *f) {
     return;
   }
   f->rax = (UINT64)rc;
+}
+
+/* B-34: the request path is the one place whose failure the ABI reports as a
+ * bare -1, so its lines must reach the port even after the boot budget has
+ * been spent. Marking the whole call gives every failure point inside
+ * https_get the same treatment without threading a flag through it, and the
+ * brief is bounded, so a path that hangs cannot re-open the flood. */
+static void sys_https_call(trap_frame_t *f) {
+  int marked = serial_urgent_begin();
+  sys_https_call_body(f);
+  if (marked) {
+    serial_urgent_end();
+  }
 }
 
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to

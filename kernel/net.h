@@ -145,6 +145,9 @@ int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
 UINT32 net_dns_addr(void);
 void   net_dns_input(const UINT8 *p, UINT32 len, UINT32 src);
 void   net_dns_tick(void);
+/* Resend the query in flight (1 when one was resent). For a caller waiting on
+ * the answer in its own context, where the tick's retry may not run. */
+int    net_dns_kick(void);
 
 /* ---- SNTP: automatic wall-clock sync from ntp.aliyun.com --------------- */
 

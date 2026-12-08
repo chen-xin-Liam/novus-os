@@ -187,6 +187,23 @@ static int serial_wait_thre(void) {
 
 int serial_is_quiet(void) { return g_serial_quiet; }
 
+/* B-34: the urgent mark. Characters written while it is set skip the pending
+ * line ring and go straight to the port, bounded by a fixed byte allowance so
+ * a diagnostic path cannot re-open the flood the budget was closed against. */
+static int    g_urgent;
+static UINT32 g_urgent_chars;
+#define SERIAL_URGENT_CHARS 2000u
+
+int serial_urgent_begin(void) {
+  if (g_serial_dead || g_urgent_chars >= SERIAL_URGENT_CHARS) {
+    return 0;
+  }
+  g_urgent = 1;
+  return 1;
+}
+
+void serial_urgent_end(void) { g_urgent = 0; }
+
 UINT64 serial_io_cost(void) { return g_io_cost; }
 
 UINT64 serial_char_cost(void) { return g_line_cost; }
@@ -265,6 +282,8 @@ void serial_init(void) {
   g_irq_enabled = 0;
   g_serial_quiet = 0;
   g_serial_dead = 0;
+  g_urgent = 0;
+  g_urgent_chars = 0;
   g_serial_trickle_next = 0;
   g_tr_len = 0;
   g_tr_drop = 0;
@@ -407,6 +426,17 @@ void serial_putc(char c) {
 
   if (g_serial_quiet) {
     if (g_serial_dead) {
+      return;
+    }
+    /* B-34: a path that is explaining a runtime failure speaks directly, up to
+     * its own byte allowance. Without this the explanation competes with the
+     * pending ring and loses, which is how "the request is stuck" and "the
+     * request never happened" came to look identical on the wire. */
+    if (g_urgent && g_urgent_chars < SERIAL_URGENT_CHARS) {
+      UINT64 s = irq_save();
+      serial_putc_sync((UINT8)c);
+      irq_restore(s);
+      g_urgent_chars++;
       return;
     }
     /* B-32/B-33: hold the character until its line is complete, then let the
