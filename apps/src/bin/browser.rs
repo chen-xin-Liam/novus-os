@@ -237,14 +237,37 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
  * port, tls). A bare host is refused: the scheme decides both the default port
  * and whether a certificate is expected, so guessing it would silently pick a
  * transport the user did not ask for. */
-fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
-    let (rest, tls, dport) = if let Some(r) = url.strip_prefix("https://") {
-        (r, true, PORT_HTTPS)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (r, false, PORT_HTTP)
+/* Case-insensitive strip of an ASCII prefix. RFC 3986 makes the scheme
+ * case-insensitive, and strip_prefix() is byte-exact: "HTTP://host/x" was
+ * refused at the door with "type an http:// address", and an href written in
+ * capitals was read as a relative path and resolved against the page, so the
+ * click asked for "http://host/HTTP://host/x" - a path no server has. The
+ * length of an ASCII prefix is a byte offset that also lands on a char
+ * boundary, so slicing the &str afterwards is safe. */
+fn strip_prefix_ci<'a>(s: &'a str, p: &[u8]) -> Option<&'a str> {
+    let b = s.as_bytes();
+
+    if b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p) {
+        Some(&s[p.len()..])
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+/* The scheme decides both the default port and whether a certificate is
+ * expected, so it is matched before anything else looks at the address. */
+fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
+    if let Some(rest) = strip_prefix_ci(url, b"https://") {
+        return Some((rest, true, PORT_HTTPS));
+    }
+    if let Some(rest) = strip_prefix_ci(url, b"http://") {
+        return Some((rest, false, PORT_HTTP));
+    }
+    None
+}
+
+fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
+    let (rest, tls, dport) = strip_scheme(url)?;
     let end = rest.find('/').unwrap_or(rest.len());
     let auth = &rest[..end];
     let path = if end < rest.len() { &rest[end..] } else { "/" };
@@ -367,7 +390,7 @@ fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
          * the anchor table. */
         return concat_url(strip_frag(cur), "", "", out);
     }
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    if strip_scheme(loc).is_some() {
         return concat_url(loc, "", "", out);
     }
     let sep = cur.find("://")?;
@@ -1176,7 +1199,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
 
     p.scroll = 0;
     link_reset();
-    if let Some(rest) = url.strip_prefix("about:") {
+    if let Some(rest) = strip_prefix_ci(url, b"about:") {
         let page = if rest == "keys" { ABOUT_KEYS } else { ABOUT };
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
@@ -1187,7 +1210,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         p.nlines = wrap(w, &t[..tl], body_w());
         return;
     }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if strip_scheme(url).is_none() {
         p.ok = false;
         p.status = ui::l("请输入 http:// 或 https:// 地址", "Type an http:// or https:// address");
         set_detail(p, "");
