@@ -1185,6 +1185,7 @@ pub extern "C" fn _start() -> ! {
                         p.focused = true;
                         p.sel = p.url_len > 0;
                     } else if ui::inside(go_rect(), m.x, m.y) {
+                        p.focused = false;
                         p.sel = false;
                         remember(&mut p);
                         load(&mut win, &mut p);
@@ -1232,6 +1233,11 @@ pub extern "C" fn _start() -> ! {
                     let _ = mods;
                     match key {
                         KEY_ENTER => {
+                            /* Enter commits the address: the field gives up
+                             * focus, so the page keeps the keyboard and the
+                             * arrows walk history (or scroll, for up/down)
+                             * instead of moving a caret nobody is watching. */
+                            p.focused = false;
                             p.sel = false;
                             remember(&mut p);
                             load(&mut win, &mut p);
