@@ -27,6 +27,7 @@ const KEY_PGUP: u32 = wm::KEY_PGUP;
 const KEY_PGDN: u32 = wm::KEY_PGDN;
 const KEY_LEFT: u32 = wm::KEY_LEFT;
 const KEY_RIGHT: u32 = wm::KEY_RIGHT;
+const KEY_DELETE: u32 = wm::KEY_DELETE;
 
 const DESIGN_W: i16 = 940;
 const DESIGN_H: i16 = 620;
@@ -109,6 +110,9 @@ fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
 struct Page {
     url: [u8; URL_MAX],
     url_len: usize,
+    /* Byte offset the next character goes to. Editing used to be append-only,
+     * so one wrong letter near the front cost the whole tail of the address. */
+    caret: usize,
     focused: bool,
     /* The whole address is selected: the next keystroke replaces it. */
     sel: bool,
@@ -158,6 +162,7 @@ fn go_entry(w: &mut wm::Win, p: &mut Page, i: usize) {
 
     p.hpos = i;
     p.url_len = n;
+    p.caret = n;
     p.url[..n].copy_from_slice(&hist_url(i)[..n]);
     p.url[n] = 0;
     load(w, p);
@@ -174,6 +179,7 @@ fn restore_addr(p: &mut Page) {
     let n = hist_len(p.hpos) as usize;
 
     p.url_len = n;
+    p.caret = n;
     p.url[..n].copy_from_slice(&hist_url(p.hpos)[..n]);
     p.url[n] = 0;
 }
@@ -1090,6 +1096,10 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         }
     }
     let final_url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+    /* A redirect chain rewrote the address, so put the caret at its end: an
+     * edit that starts right after a page loads must not insert in the middle
+     * of the old URL. */
+    p.caret = p.url_len;
     let host = split_url(final_url).map(|(h, _, _, _)| h).unwrap_or("");
     let body_len = if chunked {
         dechunk(buf, body_at, got - body_at)
@@ -1178,6 +1188,15 @@ fn body_y() -> i16 {
     bar_h() + ui::px(6)
 }
 
+/* Bottom strip for the response line. Nothing used to reserve it: the last
+ * body line ran underneath and the status text - the only place a failure
+ * explains itself - was drawn at `ch - 14`, half of it below the client area. */
+const STATUS_H: i16 = 24;
+
+fn status_y() -> i16 {
+    ui::ch() - ui::px(STATUS_H) + ui::px(6)
+}
+
 fn line_h() -> i16 {
     /* Glyphs are painted at 1x (12 px tall), so a scaled pitch below 16 packs
      * the lines into each other on a small screen. 18 leaves six pixels of
@@ -1190,7 +1209,7 @@ fn line_h() -> i16 {
 }
 
 fn visible() -> usize {
-    (((ui::ch() - body_y() - ui::px(10)) / line_h()).max(1)) as usize
+    (((ui::ch() - body_y() - ui::px(STATUS_H)) / line_h()).max(1)) as usize
 }
 
 /* ---- painting ---------------------------------------------------------- */
@@ -1250,10 +1269,13 @@ fn draw(w: &mut wm::Win, p: &Page) {
     /* The address shows its tail: drop characters from the front until it
      * fits the box and stays inside one text op (the WM carries 96 bytes). */
     let mut shown = url;
+    let mut skip = 0usize;
     while !shown.is_empty()
         && (ui::width(shown) > aw - ui::px(16) || shown.len() > OP_BYTES)
     {
-        shown = &shown[utf8_next(shown.as_bytes(), 0)..];
+        let step = utf8_next(shown.as_bytes(), 0);
+        skip += step;
+        shown = &shown[step..];
     }
     /* A click on the field selects the whole address, the way a desktop
      * browser does, so the next keystroke starts a new address instead of
@@ -1265,7 +1287,12 @@ fn draw(w: &mut wm::Win, p: &Page) {
     w.text(ax + ui::px(8), ay + ui::px(7),
            if p.sel { ui::bg() } else { ui::text() }, shown);
     if p.focused && !p.sel {
-        let ink = ui::width(shown).max(0);
+        /* The bar shows the tail of a long address, so the caret is measured
+         * from the first visible character, not from the start of the string.
+         * A caret scrolled out of view parks on the left edge instead of
+         * drawing outside the field. */
+        let c = p.caret.min(p.url_len).max(skip);
+        let ink = ui::width(&url[skip..c]).max(0);
         w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
     }
     let (gx, gy, gw, gh) = go_rect();
@@ -1320,7 +1347,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
         }
         y += line_h();
     }
-    /* Scroll position, right aligned under the last line. */
+    /* Scroll position, right aligned in the status strip. */
     if p.nlines > per {
         let mut d = [0u8; 32];
         let mut n = 0;
@@ -1330,12 +1357,13 @@ fn draw(w: &mut wm::Win, p: &Page) {
         n += digits(p.nlines as u64, &mut d[n..]);
         let s = core::str::from_utf8(&d[..n]).unwrap_or("");
         w.text(ui::cw() - ui::px(16) - ui::width(s).max(0),
-               ui::ch() - ui::px(14), ui::dim(), s);
+               status_y(), ui::dim(), s);
     }
     /* One status row along the bottom: what happened, then the response
      * facts. It used to sit at the top right, on top of the Go button. */
     {
-        let by = ui::ch() - ui::px(14);
+        let by = status_y();
+        w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
         let sw = ui::width(p.status).max(0);
         w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
         if p.detail_len > 0 {
@@ -1346,29 +1374,89 @@ fn draw(w: &mut wm::Win, p: &Page) {
     w.invalidate();
 }
 
-fn add_char(buf: &mut [u8], len: &mut usize, key: u32, cap: usize) {
+/* Insert a character at the caret. The buffer keeps one spare byte for the
+ * terminator, so a full-length address still ends in NUL after the shift. */
+fn insert_char(buf: &mut [u8], len: &mut usize, caret: &mut usize, key: u32, cap: usize) {
     if key < 0x20 || key > 0x10FFFF {
         return;
     }
     let Some(ch) = core::char::from_u32(key) else { return };
     let mut enc = [0u8; 4];
     let s = ch.encode_utf8(&mut enc);
+    let n = s.len();
 
-    if *len + s.len() <= cap {
-        buf[*len..*len + s.len()].copy_from_slice(s.as_bytes());
-        *len += s.len();
-        buf[*len] = 0;
+    if *len + n > cap {
+        return;
     }
+    let at = (*caret).min(*len);
+    let mut i = *len;
+    while i > at {
+        buf[i - 1 + n] = buf[i - 1];
+        i -= 1;
+    }
+    buf[at..at + n].copy_from_slice(s.as_bytes());
+    *len += n;
+    *caret = at + n;
+    buf[*len] = 0;
 }
 
-fn erase(buf: &mut [u8], len: &mut usize) {
-    if *len > 0 {
-        *len -= 1;
-        while *len > 0 && (buf[*len] & 0xC0) == 0x80 {
-            *len -= 1;
-        }
-        buf[*len] = 0;
+/* Drop `a..b` and close the gap. */
+fn remove_range(buf: &mut [u8], len: &mut usize, a: usize, b: usize) {
+    if a >= b || b > *len {
+        return;
     }
+    let mut i = b;
+    while i < *len {
+        buf[i - (b - a)] = buf[i];
+        i += 1;
+    }
+    *len -= b - a;
+    buf[*len] = 0;
+}
+
+/* The character boundary before `caret` and after it, so one Backspace or
+ * Delete removes a whole UTF-8 character and never splits a multi-byte one. */
+fn boundary_before(buf: &[u8], caret: usize) -> usize {
+    let mut a = caret;
+    if a == 0 || a > buf.len() {
+        return 0;
+    }
+    a -= 1;
+    while a > 0 && (buf[a] & 0xC0) == 0x80 {
+        a -= 1;
+    }
+    a
+}
+
+fn boundary_after(buf: &[u8], len: usize, caret: usize) -> usize {
+    let mut b = caret;
+    if b >= len {
+        return len;
+    }
+    b += 1;
+    while b < len && (buf[b] & 0xC0) == 0x80 {
+        b += 1;
+    }
+    b
+}
+
+/* Backspace: erase the character left of the caret. */
+fn erase_before(buf: &mut [u8], len: &mut usize, caret: &mut usize) {
+    if *caret == 0 {
+        return;
+    }
+    let a = boundary_before(buf, *caret);
+    remove_range(buf, len, a, *caret);
+    *caret = a;
+}
+
+/* Delete: erase the character right of the caret. */
+fn erase_at(buf: &mut [u8], len: &mut usize, caret: usize) {
+    if caret >= *len {
+        return;
+    }
+    let b = boundary_after(buf, *len, caret);
+    remove_range(buf, len, caret, b);
 }
 
 #[no_mangle]
@@ -1391,6 +1479,7 @@ pub extern "C" fn _start() -> ! {
     let mut p = Page {
         url: [0; URL_MAX],
         url_len: 0,
+        caret: 0,
         focused: true,
         sel: true,
         status: "",
@@ -1405,11 +1494,17 @@ pub extern "C" fn _start() -> ! {
     /* Start on the built-in page: the first frame then proves the whole
      * strip/wrap/paint path before any network is involved. */
     p.url_len = copy_str(&mut p.url, "about:novus");
+    p.caret = p.url_len;
     remember(&mut p);
     load(&mut win, &mut p);
     draw(&mut win, &p);
 
     loop {
+        /* One repaint per drained burst. Drawing inside the event loop painted
+         * the same page once per keystroke, which under TCG cost nearly a
+         * second per character; the WM now queues keys, so a burst arrives at
+         * once and the last state is the only one worth painting. */
+        let mut dirty = false;
         while let Some(ev) = win.next_event() {
             match ev {
                 wm::Ev::Close => {
@@ -1428,6 +1523,7 @@ pub extern "C" fn _start() -> ! {
                     } else if ui::inside(addr_rect(), m.x, m.y) {
                         p.focused = true;
                         p.sel = p.url_len > 0;
+                        p.caret = p.url_len;
                     } else if ui::inside(go_rect(), m.x, m.y) {
                         p.focused = false;
                         p.sel = false;
@@ -1477,7 +1573,7 @@ pub extern "C" fn _start() -> ! {
                         p.focused = false;
                         p.sel = false;
                     }
-                    draw(&mut win, &p);
+                    dirty = true;
                 }
                 wm::Ev::Key(key, mods) => {
                     let _ = mods;
@@ -1507,9 +1603,10 @@ pub extern "C" fn _start() -> ! {
                             if p.focused {
                                 if p.sel {
                                     p.url_len = 0;
+                                    p.caret = 0;
                                     p.sel = false;
                                 } else {
-                                    erase(&mut p.url, &mut p.url_len);
+                                    erase_before(&mut p.url, &mut p.url_len, &mut p.caret);
                                 }
                             } else if p.scroll > 0 {
                                 p.scroll -= 1;
@@ -1528,13 +1625,19 @@ pub extern "C" fn _start() -> ! {
                         KEY_HOME => {
                             /* Home / End belong to the page only once the
                              * address bar has given up the keyboard; while it
-                             * is being edited they must not jump the view. */
-                            if !p.focused {
+                             * is being edited they move the caret instead. */
+                            if p.focused {
+                                p.caret = 0;
+                                p.sel = false;
+                            } else {
                                 p.scroll = 0;
                             }
                         }
                         KEY_END => {
-                            if !p.focused {
+                            if p.focused {
+                                p.caret = p.url_len;
+                                p.sel = false;
+                            } else {
                                 p.scroll = p.nlines.saturating_sub(visible());
                             }
                         }
@@ -1555,31 +1658,65 @@ pub extern "C" fn _start() -> ! {
                             load(&mut win, &mut p);
                         }
                         KEY_LEFT => {
-                            /* Outside the address field the arrows walk the
-                             * history, the way a viewer expects them to. */
-                            if !p.focused && p.hpos > 0 {
+                            /* Inside the address field the arrow walks the
+                             * caret; outside it walks the history, the way a
+                             * viewer expects. */
+                            if p.focused {
+                                if p.sel {
+                                    p.caret = 0;
+                                    p.sel = false;
+                                } else {
+                                    p.caret = boundary_before(&p.url, p.caret);
+                                }
+                            } else if p.hpos > 0 {
                                 let prev = p.hpos - 1; go_entry(&mut win, &mut p, prev);
                             }
                         }
                         KEY_RIGHT => {
-                            if !p.focused && p.hpos + 1 < p.hcount {
+                            if p.focused {
+                                if p.sel {
+                                    p.caret = p.url_len;
+                                    p.sel = false;
+                                } else {
+                                    p.caret = boundary_after(&p.url, p.url_len, p.caret);
+                                }
+                            } else if p.hpos + 1 < p.hcount {
                                 let next = p.hpos + 1; go_entry(&mut win, &mut p, next);
+                            }
+                        }
+                        KEY_DELETE => {
+                            /* Delete only means something while editing: with
+                             * the page focused there is nothing to cut. */
+                            if p.focused {
+                                if p.sel {
+                                    p.url_len = 0;
+                                    p.caret = 0;
+                                    p.sel = false;
+                                } else {
+                                    erase_at(&mut p.url, &mut p.url_len, p.caret);
+                                }
                             }
                         }
                         _ => {
                             if p.focused {
                                 if p.sel {
                                     p.url_len = 0;
+                                    p.caret = 0;
                                     p.sel = false;
                                 }
-                                add_char(&mut p.url, &mut p.url_len, key, URL_MAX - 1);
+                                insert_char(&mut p.url, &mut p.url_len, &mut p.caret,
+                                            key, URL_MAX - 1);
                             }
                         }
                     }
-                    draw(&mut win, &p);
+                    dirty = true;
                 }
                 _ => {}
             }
+        }
+        if dirty {
+            /* `dirty` is re-armed at the top of every iteration. */
+            draw(&mut win, &p);
         }
         if sys_port != 0 && ui::poll(sys_port) {
             draw(&mut win, &p);
