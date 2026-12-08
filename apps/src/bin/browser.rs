@@ -649,18 +649,18 @@ fn measured(bytes: &[u8]) -> i16 {
  * fit on a fresh line is split at a character boundary, so a long URL or a
  * Chinese run without spaces still makes progress.
  *
- * The window is also bounded by the WM's text op: nwm_text_t carries at most
- * TEXT_MAX (96) bytes, for drawing and for measurement alike. A run longer
- * than that is measured on its first 96 bytes and painted truncated, which is
- * how the first build of this page lost the tail of every long paragraph -
- * the wrapping looked right and the missing text was never a line at all. */
-const LINE_BYTES: usize = 92;
-
+ * The line length is decided by the *width* alone. It used to be capped at
+ * LINE_BYTES (92) because a single WM text op carries at most NWM_TEXT_MAX
+ * (96) bytes, and that cap, not the column, was cutting words in half: on the
+ * example.com page "This is not a service" came out as "…not a s" / "ervice…"
+ * with 160 px of the line unused. Long lines are now painted in several ops
+ * (paint() below), so wrapping and drawing agree on the only limit that
+ * matters - the available width. */
 fn utf8_next(src: &[u8], i: usize) -> usize {
     (i + utf8_len(src[i])).min(src.len())
 }
 
-fn wrap(w: &wm::Win, src: &[u8], width: i16) -> usize {
+fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let table = lines();
     let mut n = 0usize;
     let mut pos = 0usize;
@@ -673,23 +673,10 @@ fn wrap(w: &wm::Win, src: &[u8], width: i16) -> usize {
             break;
         }
         let start = pos;
-        /* Walk whole characters up to the op limit; stopping on a byte offset
-         * would leave a partial sequence, and the painter drops the run as
-         * invalid UTF-8 (the whole paragraph came out blank that way). */
-        let mut limit = start;
-        while limit < src.len() {
-            let next = utf8_next(src, limit);
-            if next - start > LINE_BYTES {
-                break;
-            }
-            limit = next;
-            if src[limit - 1] == b'\n' {
-                break;
-            }
-        }
-        let mut ceiling = limit;
+        /* A hard line break ends the line; otherwise the column width does. */
+        let mut ceiling = src.len();
         let mut nl = start;
-        while nl < limit {
+        while nl < src.len() {
             if src[nl] == b'\n' {
                 ceiling = nl;
                 break;
@@ -962,6 +949,32 @@ fn visible() -> usize {
 
 /* ---- painting ---------------------------------------------------------- */
 
+/* One text op carries at most NWM_TEXT_MAX (96) bytes; keep a little headroom
+ * for the terminating NUL. A body line is now as wide as the column, so it is
+ * painted in several ops, each cut on a character boundary. */
+const OP_BYTES: usize = 92;
+
+/* Paint `s` starting at (x, y) and return the x where the next run goes. */
+fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
+    let mut x = x;
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        let mut n = rest.len().min(OP_BYTES);
+        while n > 0 && !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        if n == 0 {
+            break;
+        }
+        let part = &rest[..n];
+        w.text(x, y, color, part);
+        x += ui::width(part).max(0);
+        rest = &rest[n..];
+    }
+    x
+}
+
 fn draw(w: &mut wm::Win, p: &Page) {
     w.clear();
     w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
@@ -992,7 +1005,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
      * fits the box and stays inside one text op (the WM carries 96 bytes). */
     let mut shown = url;
     while !shown.is_empty()
-        && (ui::width(shown) > aw - ui::px(16) || shown.len() > LINE_BYTES)
+        && (ui::width(shown) > aw - ui::px(16) || shown.len() > OP_BYTES)
     {
         shown = &shown[utf8_next(shown.as_bytes(), 0)..];
     }
@@ -1028,7 +1041,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
         match link_in_line(s, len) {
             None => {
                 let chunk = &t[lo..hi];
-                w.text(body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
+                paint(w, body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
             }
             Some((a, b, _)) => {
                 /* A linked run is drawn three times: the text before it, the
@@ -1039,17 +1052,15 @@ fn draw(w: &mut wm::Win, p: &Page) {
                 let mut x = body_x();
                 let pre = core::str::from_utf8(&t[lo..a]).unwrap_or("");
                 if !pre.is_empty() {
-                    w.text(x, y, ui::text(), pre);
-                    x += ui::width(pre).max(0);
+                    x = paint(w, x, y, ui::text(), pre);
                 }
                 let mid = core::str::from_utf8(&t[a..b]).unwrap_or("");
-                w.text(x, y, ui::accent(), mid);
-                let mw = ui::width(mid).max(0);
-                w.fill(x, y + ui::px(13), mw, 1, ui::accent());
-                x += mw;
+                let x0 = x;
+                x = paint(w, x, y, ui::accent(), mid);
+                w.fill(x0, y + ui::px(13), (x - x0).max(0), 1, ui::accent());
                 let post = core::str::from_utf8(&t[b..hi]).unwrap_or("");
                 if !post.is_empty() {
-                    w.text(x, y, ui::text(), post);
+                    paint(w, x, y, ui::text(), post);
                 }
             }
         }
