@@ -231,8 +231,26 @@ static UINT8  g_ps2_kbd_enable;
  * rather than typing does not produce a line per keystroke. */
 #define ND_KBD_WAKE_POLLS   200u
 #define ND_KBD_REPAIR_MAX   3u
+/* A re-arm only re-opens the controller's keyboard port and sets the device's
+ * scanning bit, and it is the only repair the watchdog used to have. Two
+ * states survive it: a keyboard whose own state machine is wedged (it ignores
+ * both 0xEE and 0xF4) and a controller left with the keyboard interrupt bit
+ * cleared by a firmware POST. Both used to end the session with a dead
+ * keyboard and a "leaving it alone" line, which is the report this ladder
+ * answers: one device reset, then one controller re-init, then give up. */
+#define ND_KBD_RESET_MAX    1u
+#define ND_KBD_REINIT_MAX   1u
+/* Bit 0 of the 8042 configuration byte: keyboard interrupt enable. */
+#define PS2_CFG_KBD_IRQ     0x01
+/* What the 0xEE probe said. */
+#define ND_KBD_DEAD         1   /* answered nothing: re-arm or escalate */
+#define ND_KBD_ALIVE        2   /* echoed 0xEE, or spoke at all */
+#define ND_KBD_CANNOT_ASK   3   /* 0xEE never left: the controller is stuck */
 static UINT32 g_kbd_silent;   /* poll passes since the last keyboard byte */
 static UINT32 g_kbd_repairs;  /* re-arms performed after bring-up */
+static UINT32 g_kbd_resets;   /* device resets (0xFF) since bring-up */
+static UINT32 g_kbd_reinits;  /* controller config rewrites since bring-up */
+static UINT8  g_kbd_gaveup;   /* the ladder is exhausted; log once, then hush */
 static UINT32 g_diag_frames;  /* arbitration frames that carried movement */
 static UINT32 g_diag_pkt_ok;  /* complete PS/2 mouse packets decoded */
 static UINT32 g_diag_pkt_bad; /* resyncs: bytes that could not form a packet */
@@ -592,25 +610,105 @@ static int ps2_kbd_arm(const char *why) {
  * the device stopped scanning (or the port was closed under it) and only a
  * re-arm brings it back. Runs with interrupts parked so a live IRQ1 handler
  * cannot steal the reply out of the output buffer. A late 0xEE that reaches
- * the decoder instead is harmless: set 1 has no make code for it. */
+ * the decoder instead is harmless: set 1 has no make code for it.
+ *
+ * "Could not ask" is its own answer. The old code returned "alive" when the
+ * 0xEE byte never left the controller, so a wedged controller - input buffer
+ * full for the rest of the boot - made every later probe look like a healthy
+ * idle keyboard and the watchdog never fired again. */
 static int ps2_kbd_alive(void) {
   UINT8 reply = 0u;
 
   if (!ps2_write(0xEEu)) {
-    return 1; /* could not even ask: not evidence of a dead device */
+    return ND_KBD_CANNOT_ASK;
   }
   if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
-    return 0;
+    return ND_KBD_DEAD;
   }
   if (reply == 0xEEu) {
-    return 1;
+    return ND_KBD_ALIVE;
   }
   if (reply != PS2_ACK) {
-    return 1; /* the device spoke, even if not with the echo */
+    return ND_KBD_ALIVE; /* the device spoke, even if not with the echo */
   }
   if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
-    return 1; /* ACKed but the echo was lost: alive */
+    return ND_KBD_ALIVE; /* ACKed but the echo was lost: alive */
   }
+  return ND_KBD_ALIVE;
+}
+
+/* Ladder rung two: the device's own reset. 0xFF answers 0xFA and then 0xAA
+ * when the self-test passes; a device that ignores it is gone, but the re-arm
+ * that follows is what actually proves movement. */
+static int ps2_kbd_reset(void) {
+  UINT32 attempt;
+  UINT8  reply = 0u;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (!ps2_write(PS2_DEV_RESET)) {
+      ps2_log("keyboard reset", "0xFF dropped (input buffer busy)", 0u, 0);
+      return 0;
+    }
+    if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+      ps2_log("keyboard reset", "no ack", 0u, 0);
+      return 0;
+    }
+    if (reply == PS2_RESEND) {
+      continue; /* 0xFE: the device wants the command again */
+    }
+    if (reply != PS2_ACK) {
+      ps2_log("keyboard reset", "unexpected reply", reply, 1);
+      return 0;
+    }
+    /* The BAT result can be slow on old hardware, and losing it is not proof
+     * of anything: the re-arm afterwards is the real test. */
+    if (ps2_read_byte(&reply, 0u, PS2_TMO_BAT) != 0) {
+      ps2_log("keyboard reset",
+              reply == 0xAAu ? "self-test passed" : "self-test failed",
+              reply, 1);
+      return reply == 0xAAu;
+    }
+    ps2_log("keyboard reset", "self-test reply lost", 0u, 0);
+    return 1;
+  }
+  return 0;
+}
+
+/* Ladder rung three: the controller. 0xAE re-opens the keyboard port and bit 0
+ * of the configuration byte is the keyboard interrupt enable - the two pieces
+ * of state a firmware POST can leave cleared, which leaves a keyboard that
+ * answers commands but never raises IRQ1. The mouse keeps its own port, so
+ * nothing here disturbs the pointer. */
+static int ps2_kbd_reinit(void) {
+  UINT8 cfg = 0u;
+
+  if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+    ps2_log("keyboard reinit", "0xAE dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  io_wait();
+  if (!ps2_cmd(PS2_CMD_READ_CFG)) {
+    ps2_log("keyboard reinit", "0x20 dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  if (ps2_read_byte(&cfg, 0u, PS2_TMO_CMD) == 0) {
+    ps2_log("keyboard reinit", "config byte unreadable", 0u, 0);
+    return 0;
+  }
+  if ((cfg & PS2_CFG_KBD_IRQ) != 0u) {
+    ps2_log("keyboard reinit", "irq bit already set in config", cfg, 1);
+    return 1;
+  }
+  if (!ps2_cmd(PS2_CMD_WRITE_CFG)) {
+    ps2_log("keyboard reinit", "0x60 dropped (input buffer busy)", 0u, 0);
+    return 0;
+  }
+  if (!ps2_write((UINT8)(cfg | PS2_CFG_KBD_IRQ))) {
+    ps2_log("keyboard reinit", "config write dropped", 0u, 0);
+    return 0;
+  }
+  io_wait();
+  ps2_log("keyboard reinit", "keyboard irq enabled in config", cfg, 1);
   return 1;
 }
 
@@ -839,6 +937,9 @@ void nd_input_init(void) {
   g_ps2_kbd_enable = 0u;
   g_kbd_silent = 0u;
   g_kbd_repairs = 0u;
+  g_kbd_resets = 0u;
+  g_kbd_reinits = 0u;
+  g_kbd_gaveup = 0u;
   g_diag_pop = 0u;
   {
     UINT32 i;
@@ -1768,9 +1869,14 @@ int nd_input_pointer_missing(void) {
  * answers 0xEE, so the echo separates "nobody is typing" from "the device is
  * not scanning" without re-arming on every quiet desktop. The probe is only
  * sent when the output buffer is empty, so it cannot swallow a scan code that
- * is already waiting. */
+ * is already waiting.
+ *
+ * The ladder is re-arm, device reset, controller re-init - cheapest first -
+ * and each rung reports itself, so a machine that loses its keyboard can be
+ * read off the log instead of needing a reboot to find out. */
 static void nd_kbd_watchdog(void) {
   UINT64 flags;
+  int    state;
 
   if (g_ps2_ctl != 1u) {
     return;
@@ -1779,32 +1885,63 @@ static void nd_kbd_watchdog(void) {
     return;
   }
   g_kbd_silent = 0u;
-  if (g_kbd_repairs > ND_KBD_REPAIR_MAX) {
-    return; /* gave up on this boot: no more probes, no more re-arms */
+  if (g_kbd_gaveup != 0u) {
+    return; /* the log already has the verdict for this boot */
   }
   flags = irq_save();
   if ((io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
     irq_restore(flags);
     return; /* a byte is already waiting: the keyboard is alive */
   }
-  if (ps2_kbd_alive()) {
+  state = ps2_kbd_alive();
+  if (state == ND_KBD_ALIVE) {
     irq_restore(flags);
     return;
   }
-  if (g_kbd_repairs >= ND_KBD_REPAIR_MAX) {
-    g_kbd_repairs = ND_KBD_REPAIR_MAX + 1u; /* one line, then stay quiet */
+  /* A stuck input buffer means the question never reached the device, so the
+   * keyboard is unproven rather than dead: skip straight to the controller,
+   * which is the half that is actually wedged. */
+  if (state == ND_KBD_DEAD && g_kbd_repairs < ND_KBD_REPAIR_MAX) {
+    g_kbd_repairs++;
+    kputs("[PS2] keyboard silent (0xEE unanswered), re-arm #");
+    ps2_dec(g_kbd_repairs);
+    kputs("\n");
+    g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard re-arm") != 0 ? 1u : 2u);
+    ps2_flush();
+    irq_restore(flags);
+    return;
+  }
+  if (state == ND_KBD_DEAD && g_kbd_resets < ND_KBD_RESET_MAX) {
+    g_kbd_resets++;
     kputs("[PS2] keyboard still silent after ");
-    ps2_dec(ND_KBD_REPAIR_MAX);
-    kputs(" re-arms; leaving it alone (0xEE unanswered)\n");
+    ps2_dec(g_kbd_repairs);
+    kputs(" re-arms, resetting the device\n");
+    (void)ps2_kbd_reset();
+    g_ps2_kbd_enable =
+        (UINT8)(ps2_kbd_arm("re-arm after device reset") != 0 ? 1u : 2u);
+    ps2_flush();
     irq_restore(flags);
     return;
   }
-  g_kbd_repairs++;
-  kputs("[PS2] keyboard silent (0xEE unanswered), re-arm #");
+  if (g_kbd_reinits < ND_KBD_REINIT_MAX) {
+    g_kbd_reinits++;
+    kputs("[PS2] keyboard silent after re-arms and a reset, re-initialising "
+          "the controller\n");
+    (void)ps2_kbd_reinit();
+    g_ps2_kbd_enable =
+        (UINT8)(ps2_kbd_arm("re-arm after controller re-init") != 0 ? 1u : 2u);
+    ps2_flush();
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_gaveup = 1u;
+  kputs("[PS2] keyboard gave up: no answer to 0xEE after ");
   ps2_dec(g_kbd_repairs);
-  kputs("\n");
-  g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard re-arm") != 0 ? 1u : 2u);
-  ps2_flush();
+  kputs(" re-arms, ");
+  ps2_dec(g_kbd_resets);
+  kputs(" resets and ");
+  ps2_dec(g_kbd_reinits);
+  kputs(" controller re-inits; a reboot is needed to try again\n");
   irq_restore(flags);
 }
 
