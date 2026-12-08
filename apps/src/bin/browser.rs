@@ -787,6 +787,74 @@ fn digits(mut v: u64, out: &mut [u8]) -> usize {
     n
 }
 
+/* Case-insensitive byte search; the HTML tag names this needs are ASCII. */
+fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=hay.len() - needle.len() {
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/* The window title follows the page's <title>, the way a desktop browser names
+ * its window; the WM cuts the text on a character boundary and to 24 bytes.
+ * Tags inside the title are dropped and runs of whitespace collapse to one
+ * space, so a pretty-printed title does not leave a gap. Missing title, or one
+ * that is only whitespace, yields 0 and the caller keeps its own fallback. */
+fn page_title(html: &[u8], out: &mut [u8]) -> usize {
+    let Some(at) = find_ci(html, b"<title") else { return 0 };
+    let mut i = at + 6;
+    while i < html.len() && html[i] != b'>' {
+        i += 1;
+    }
+    if i >= html.len() {
+        return 0;
+    }
+    i += 1;
+    let end = find_ci(&html[i..], b"</title").map(|e| i + e).unwrap_or(html.len());
+    let mut n = 0;
+    let mut in_tag = false;
+
+    for &b in &html[i..end] {
+        if b == b'<' {
+            in_tag = true;
+            continue;
+        }
+        if b == b'>' {
+            in_tag = false;
+            continue;
+        }
+        if in_tag {
+            continue;
+        }
+        let b = if b == b'\n' || b == b'\r' || b == b'\t' { b' ' } else { b };
+        if b == b' ' && (n == 0 || out[n - 1] == b' ') {
+            continue;
+        }
+        if n + 1 >= out.len() {
+            break;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    while n > 0 && out[n - 1] == b' ' {
+        n -= 1;
+    }
+    /* The buffer is 32 bytes and a Chinese title is three bytes a character,
+     * so the copy usually stops inside a sequence. Back off to the last
+     * boundary: the caller only ever sees text it can display. */
+    for k in (1..=n).rev() {
+        if core::str::from_utf8(&out[..k]).is_ok() {
+            return k;
+        }
+    }
+    0
+}
+
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
 <p>\xe8\xbf\x99\xe6\x98\xaf Novus OS \xe7\x9a\x84\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\xe3\x80\x82\
 \xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe8\xbe\x93\xe5\x85\xa5 http:// \xe6\x88\x96 https:// \xe5\xbc\x80\xe5\xa4\xb4\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80\xef\xbc\x8c\
@@ -820,6 +888,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
         set_detail(p, if rest == "keys" { "about:keys" } else { "about:novus" });
+        w.set_title(ui::l("Novus 浏览器", "Novus Web"));
         let mut t = text();
         let tl = strip_html(page, &mut t);
         p.nlines = wrap(w, &t[..tl], body_w());
@@ -868,6 +937,16 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     } else {
         got - body_at
     };
+    /* The title bar names the page; a page without a usable title is named by
+     * its host, which is what the address already shows. */
+    let mut tb = [0u8; 32];
+    let tn = page_title(&buf[body_at..body_at + body_len], &mut tb);
+    let title = if tn > 0 {
+        core::str::from_utf8(&tb[..tn]).unwrap_or(host)
+    } else {
+        host
+    };
+    w.set_title(title);
     let mut t = text();
 
     let tl = strip_html(&buf[body_at..body_at + body_len], &mut t);
