@@ -344,6 +344,123 @@ fn head_value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
+/* ---- RFC 3986 5.2.4: dot-segment removal ---------------------------------
+ *
+ * A page at "http://h/a/b/" with <a href="../up.html"> resolves to
+ * "/a/b/../up.html" if the segments are only concatenated, and a server that
+ * does not normalise answers 404 for a link the author wrote correctly. The
+ * unresolved form also wasted budget: fetch() refuses a path of 192 bytes or
+ * more, so every "../" on a deep page ate into that limit for nothing.
+ *
+ * The algorithm is the one in the RFC, byte for byte: "../" and "./" are
+ * dropped, "/./" becomes "/", "/../" pops the last output segment, and a
+ * trailing "/." or "/.." leaves a directory slash behind. Empty segments
+ * ("/a//b") are preserved because they are not dot segments. */
+
+fn at_is(buf: &[u8], base: usize, at: usize, p: &[u8]) -> bool {
+    base + at + p.len() <= buf.len() && &buf[base + at..base + at + p.len()] == p
+}
+
+/* Drop the last segment written at `o` (and the '/' in front of it). */
+fn pop_seg(buf: &[u8], base: usize, mut o: usize) -> usize {
+    while o > 0 && buf[base + o - 1] != b'/' {
+        o -= 1;
+    }
+    if o > 0 {
+        o -= 1;
+    }
+    o
+}
+
+fn remove_dots(buf: &mut [u8; URL_MAX], base: usize, plen: usize) -> usize {
+    let mut i = 0usize; /* read offset inside the path */
+    let mut o = 0usize; /* write offset inside the path */
+
+    while i < plen {
+        let rest = plen - i;
+
+        if at_is(buf, base, i, b"../") {
+            i += 3;
+        } else if at_is(buf, base, i, b"./") {
+            i += 2;
+        } else if at_is(buf, base, i, b"/./") {
+            i += 2; /* input becomes "/..." */
+        } else if rest == 2 && buf[base + i] == b'/' && buf[base + i + 1] == b'.' {
+            i = plen;
+            buf[base + o] = b'/';
+            o += 1;
+        } else if at_is(buf, base, i, b"/../") {
+            i += 3; /* input becomes "/..." */
+            o = pop_seg(buf, base, o);
+        } else if rest == 3 && at_is(buf, base, i, b"/..") {
+            i = plen;
+            o = pop_seg(buf, base, o);
+            buf[base + o] = b'/';
+            o += 1;
+        } else if rest == 1 && buf[base + i] == b'.' {
+            i = plen;
+        } else if rest == 2 && buf[base + i] == b'.' && buf[base + i + 1] == b'.' {
+            i = plen;
+        } else {
+            /* Move the first path segment, leading '/' included. Writing at
+             * o <= start keeps every read ahead of the bytes already written. */
+            let start = i;
+
+            if buf[base + i] == b'/' {
+                i += 1;
+            }
+            while i < plen && buf[base + i] != b'/' {
+                i += 1;
+            }
+            let mut k = start;
+            while k < i {
+                buf[base + o] = buf[base + k];
+                o += 1;
+                k += 1;
+            }
+        }
+    }
+    o
+}
+
+/* Normalise the path of an absolute URL in place: everything between the
+ * authority and the '?'/"#" is rewritten, the query and fragment keep their
+ * bytes. A URL without a path ("http://host") has no segments to fold. */
+fn norm_url(buf: &mut [u8; URL_MAX], n: usize) -> usize {
+    let mut sep = 0usize;
+    let mut found = false;
+
+    while sep + 3 <= n {
+        if buf[sep] == b':' && buf[sep + 1] == b'/' && buf[sep + 2] == b'/' {
+            found = true;
+            break;
+        }
+        sep += 1;
+    }
+    if !found {
+        return n;
+    }
+    let mut a = sep + 3;
+    /* The authority ends at the first '/', like split_url() reads it. */
+    while a < n && buf[a] != b'/' && buf[a] != b'?' && buf[a] != b'#' {
+        a += 1;
+    }
+    if a >= n || buf[a] != b'/' {
+        return n;
+    }
+    let mut e = a;
+
+    while e < n && buf[e] != b'?' && buf[e] != b'#' {
+        e += 1;
+    }
+    let plen = e - a;
+    let newp = remove_dots(buf, a, plen);
+    if newp != plen {
+        buf.copy_within(e..n, a + newp);
+    }
+    a + newp + (n - e)
+}
+
 /* Append up to three strings into a URL buffer, refusing anything that would
  * be truncated: a cut URL is a request for a page nobody asked for. */
 fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
@@ -359,11 +476,6 @@ fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
     Some(n)
 }
 
-/* Resolve `loc` (a Location header or an href) against the page at `cur`.
- * Absolute targets pass through; "//host" borrows the page's scheme; a path
- * replaces the authority's; a bare name replaces the last path segment. The
- * caller gets a full http(s) URL, which is the only thing load() and a link
- * click can act on. */
 /* Everything in a URL up to the fragment: what a server may actually be
  * asked for. */
 fn strip_frag(s: &str) -> &str {
@@ -373,12 +485,16 @@ fn strip_frag(s: &str) -> &str {
     }
 }
 
-/* Resolve `loc` (a Location header or an href) against the page at `cur`.
- * Absolute targets pass through; "//host" borrows the page's scheme; a path
- * replaces the authority's; "?q" replaces the page's query; a bare name
- * replaces the last path segment. The caller gets a full http(s) URL, which is
- * the only thing load() and a link click can act on. */
+/* Resolve `loc` (a Location header or an href) against the page at `cur`, then
+ * fold "." and ".." out of the result: what goes on the request line and into
+ * the history is the normalised address (see remove_dots). */
 fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let n = resolve_raw(cur, loc, out)?;
+
+    Some(norm_url(out, n))
+}
+
+fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
     /* A fragment never crosses the wire, and it must not take part in
      * resolution either: the relative branch used to read "#top" as a file
      * name and build "http://?top" - not even an address - so every in-page
@@ -1227,6 +1343,9 @@ fn load(w: &mut wm::Win, p: &mut Page) {
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
     un = insert_root_path(&mut ubuf, un);
+    /* A typed address can carry dot segments too ("http://h/a/../b"), and the
+     * address bar must end up showing what was fetched. */
+    un = norm_url(&mut ubuf, un);
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
 
     p.scroll = 0;
@@ -1285,7 +1404,8 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             p.nlines = 0;
             return;
         }
-        got = rc as usize;        let Some((c, b, ch)) = parse_head(&buf[..got]) else {
+        got = rc as usize;
+        let Some((c, b, ch)) = parse_head(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
             p.nlines = 0;
