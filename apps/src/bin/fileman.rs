@@ -80,6 +80,8 @@ const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
 const KEY_HOME: u32 = wm::KEY_HOME;
 const KEY_END: u32 = wm::KEY_END;
+const KEY_PGUP: u32 = wm::KEY_PGUP;
+const KEY_PGDN: u32 = wm::KEY_PGDN;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ESC: u32 = wm::KEY_ESC;
@@ -1641,6 +1643,17 @@ pub extern "C" fn _start() -> ! {
                             }
                             KEY_HOME => st.sel = 0,
                             KEY_END => st.sel = st.dn.saturating_sub(1),
+                            /* A page is one screen of rows minus the selected
+                             * row itself, so the previous screen's last line
+                             * stays in view and the eye can follow the jump. */
+                            KEY_PGUP => {
+                                let step = visible_rows(&st).saturating_sub(1).max(1);
+                                st.sel = st.sel.saturating_sub(step);
+                            }
+                            KEY_PGDN => {
+                                let step = visible_rows(&st).saturating_sub(1).max(1);
+                                st.sel = (st.sel + step).min(st.dn.saturating_sub(1));
+                            }
                             KEY_ENTER => st.open_selected(sys_port),
                             KEY_BACK => st.up(sys_port),
                             KEY_DELETE => st.delete_begin(),
