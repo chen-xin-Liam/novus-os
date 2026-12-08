@@ -22,6 +22,9 @@ const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
 const KEY_HOME: u32 = wm::KEY_HOME;
 const KEY_END: u32 = wm::KEY_END;
+const KEY_F5: u32 = wm::KEY_F5;
+const KEY_PGUP: u32 = wm::KEY_PGUP;
+const KEY_PGDN: u32 = wm::KEY_PGDN;
 const KEY_LEFT: u32 = wm::KEY_LEFT;
 const KEY_RIGHT: u32 = wm::KEY_RIGHT;
 
@@ -1350,6 +1353,22 @@ pub extern "C" fn _start() -> ! {
                         KEY_HOME => p.scroll = 0,
                         KEY_END => {
                             p.scroll = p.nlines.saturating_sub(visible());
+                        }
+                        KEY_PGUP => {
+                            /* A page is one screen minus a line of overlap, so
+                             * the reader can keep their place across the jump. */
+                            let step = visible().saturating_sub(1).max(1);
+                            p.scroll = p.scroll.saturating_sub(step);
+                        }
+                        KEY_PGDN => {
+                            let step = visible().saturating_sub(1).max(1);
+                            let last = p.nlines.saturating_sub(visible());
+                            p.scroll = (p.scroll + step).min(last);
+                        }
+                        KEY_F5 => {
+                            /* Reload the current page in place: no new history
+                             * entry, no change to the address field. */
+                            load(&mut win, &mut p);
                         }
                         KEY_LEFT => {
                             /* Outside the address field the arrows walk the

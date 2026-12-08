@@ -1054,6 +1054,9 @@ static void key_down(UINT8 code) {
   case 0x1C:
     push_key(ND_KEY_ENTER);
     return;
+  case 0x3F:
+    push_key(ND_KEY_F5);
+    return;
   default:
     break;
   }
@@ -1080,6 +1083,12 @@ static void key_down(UINT8 code) {
       break;
     case 0x4F:
       push_key(ND_KEY_END);
+      break;
+    case 0x49:
+      push_key(ND_KEY_PGUP);
+      break;
+    case 0x51:
+      push_key(ND_KEY_PGDN);
       break;
     case 0x1C:
       push_key(ND_KEY_ENTER);

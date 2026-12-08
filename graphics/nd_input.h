@@ -57,6 +57,9 @@
 #define ND_KEY_TAB    (ND_KEY_BASE + 8u)
 #define ND_KEY_ENTER  (ND_KEY_BASE + 9u)
 #define ND_KEY_BACK   (ND_KEY_BASE + 10u)
+#define ND_KEY_F5     (ND_KEY_BASE + 11u)
+#define ND_KEY_PGUP   (ND_KEY_BASE + 12u)
+#define ND_KEY_PGDN   (ND_KEY_BASE + 13u)
 
 typedef struct {
   UINT8  type;

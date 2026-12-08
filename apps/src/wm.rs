@@ -202,6 +202,9 @@ pub const KEY_END: u32 = KEY_BASE + 7;
 pub const KEY_TAB: u32 = KEY_BASE + 8;
 pub const KEY_ENTER: u32 = KEY_BASE + 9;
 pub const KEY_BACK: u32 = KEY_BASE + 10;
+pub const KEY_F5: u32 = KEY_BASE + 11;
+pub const KEY_PGUP: u32 = KEY_BASE + 12;
+pub const KEY_PGDN: u32 = KEY_BASE + 13;
 
 pub enum Ev {
     Mouse(MouseEvent),
