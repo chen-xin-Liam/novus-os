@@ -248,6 +248,12 @@ fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     let end = rest.find('/').unwrap_or(rest.len());
     let auth = &rest[..end];
     let path = if end < rest.len() { &rest[end..] } else { "/" };
+    /* A fragment is client-side state, not part of the request target: a
+     * typed "http://host/page#sec" used to put "#sec" on the request line,
+     * which is a path no server has. It also must not be allowed to empty
+     * the path out from under us. */
+    let path = strip_frag(path);
+    let path = if path.is_empty() { "/" } else { path };
 
     if auth.is_empty() {
         return None;
@@ -335,9 +341,31 @@ fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
  * replaces the authority's; a bare name replaces the last path segment. The
  * caller gets a full http(s) URL, which is the only thing load() and a link
  * click can act on. */
+/* Everything in a URL up to the fragment: what a server may actually be
+ * asked for. */
+fn strip_frag(s: &str) -> &str {
+    match s.find('#') {
+        Some(i) => &s[..i],
+        None => s,
+    }
+}
+
+/* Resolve `loc` (a Location header or an href) against the page at `cur`.
+ * Absolute targets pass through; "//host" borrows the page's scheme; a path
+ * replaces the authority's; "?q" replaces the page's query; a bare name
+ * replaces the last path segment. The caller gets a full http(s) URL, which is
+ * the only thing load() and a link click can act on. */
 fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    /* A fragment never crosses the wire, and it must not take part in
+     * resolution either: the relative branch used to read "#top" as a file
+     * name and build "http://?top" - not even an address - so every in-page
+     * anchor and every "?page=2" link was a dead link. */
+    let loc = strip_frag(loc);
     if loc.is_empty() {
-        return None;
+        /* Pure "#fragment": the same document. Re-request it rather than
+         * jumping the scroll position, which this browser cannot do without
+         * the anchor table. */
+        return concat_url(strip_frag(cur), "", "", out);
     }
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return concat_url(loc, "", "", out);
@@ -347,6 +375,14 @@ fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
     let after = &cur[sep + 3..];
     let auth_end = after.find('/').unwrap_or(after.len());
     let base = &cur[..sep + 3 + auth_end];
+    /* The page's own request target, with its query and fragment removed:
+     * "?q" and "name" both resolve against this, not against the whole URL,
+     * whose query may contain slashes of its own. */
+    let page = strip_frag(&cur[sep + 3 + auth_end..]);
+    let page = match page.find('?') {
+        Some(i) => &page[..i],
+        None => page,
+    };
 
     if loc.starts_with("//") {
         /* Scheme-relative: "http:" + "//host/path" is the full URL. */
@@ -355,15 +391,21 @@ fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
     if loc.starts_with('/') {
         return concat_url(base, loc, "", out);
     }
+    if loc.starts_with('?') {
+        /* Query-only: keep the path, replace the query. */
+        return concat_url(base, if page.is_empty() { "/" } else { page }, loc, out);
+    }
     /* Relative: everything up to and including the last '/' of the page path.
      * A bare "page.html" on "/a/b" becomes "/a/page.html"; on "/" it becomes
-     * "/page.html" because the base already ends with the slash. */
-    let dir_end = cur.rfind('/').map(|i| i + 1).unwrap_or(cur.len());
-    if dir_end <= sep + 2 {
-        return None;
-    }
-    concat_url(&cur[..dir_end], loc, "", out)
+     * "/page.html" because the directory already ends with the slash. A page
+     * with no path at all ("http://host") gets "/". */
+    let dir = match page.rfind('/') {
+        Some(i) => &page[..i + 1],
+        None => "/",
+    };
+    concat_url(base, dir, loc, out)
 }
+
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
@@ -1017,9 +1059,12 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     p.status = ui::l("正在加载…", "Loading…");
     let buf = raw();
     let mut hops = 0usize;
-    let mut code: i32;
-    let mut body_at: usize;
-    let mut chunked: bool;
+    /* Each of these is written once, on the iteration that ends the redirect
+     * chain, so none of them needs `mut` - the compiler said so and warning
+     * noise in this build is how a real one gets missed. */
+    let code: i32;
+    let body_at: usize;
+    let chunked: bool;
     let mut got: usize;
 
     loop {
