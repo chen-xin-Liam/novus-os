@@ -14,7 +14,19 @@
 typedef enum {
     X509_SIG_UNKNOWN = 0,
     X509_SIG_RSA_PKCS1_SHA256 = 1,
-    X509_SIG_ECDSA_SHA256 = 2
+    X509_SIG_ECDSA_SHA256 = 2,
+    /* Recognised but not implemented yet. They are classified instead of
+     * collapsing into UNKNOWN so a chain failure can name the algorithm that
+     * was actually refused: modern CA chains sign intermediates with SHA-384
+     * long before they ever reach a leaf, and "unknown algorithm" gives the
+     * reader no way to tell a missing verifier from a corrupt signature. */
+    X509_SIG_RSA_PKCS1_SHA384 = 3,
+    X509_SIG_RSA_PKCS1_SHA512 = 4,
+    X509_SIG_RSA_PSS_SHA256 = 5,
+    X509_SIG_ECDSA_SHA384 = 6,
+    X509_SIG_ECDSA_SHA512 = 7,
+    X509_SIG_ECDSA_SHA1 = 8,
+    X509_SIG_RSA_PKCS1_SHA1 = 9
 } x509_sig_t;
 
 typedef struct {

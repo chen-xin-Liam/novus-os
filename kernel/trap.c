@@ -1187,7 +1187,17 @@ static void sys_https_call_body(trap_frame_t *f) {
   } else {
     rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
   }
-  kputs("[HTTP] rc="); kputs_dec((UINT64)(INT64)rc); kputs("\n");
+  /* Signed print: kputs_dec takes an unsigned value, so a failed fetch used to
+   * read "rc=18446744073709551615" instead of "-1" - the one log line a reader
+   * checks first was the least readable in the whole path. */
+  kputs("[HTTP] rc=");
+  if (rc < 0) {
+    kputs("-");
+    kputs_dec((UINT64)(-rc));
+  } else {
+    kputs_dec((UINT64)rc);
+  }
+  kputs("\n");
   if (rc <= 0) {
     f->rax = (UINT64)-1;
     return;

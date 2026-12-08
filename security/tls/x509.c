@@ -7,16 +7,49 @@
 #include "p256.h"
 
 static const UINT8 OID_RSA_SHA256[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0b};
+static const UINT8 OID_RSA_SHA384[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0c};
+static const UINT8 OID_RSA_SHA512[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0d};
+static const UINT8 OID_RSA_SHA1[9]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x05};
+static const UINT8 OID_RSA_PSS[9]    = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
 static const UINT8 OID_ECDSA_SHA256[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
+static const UINT8 OID_ECDSA_SHA384[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x03};
+static const UINT8 OID_ECDSA_SHA512[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x04};
+static const UINT8 OID_ECDSA_SHA1[8]   = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x01};
 static const UINT8 OID_BASIC_CONSTRAINTS[3] = {0x55,0x1d,0x13};
 static const UINT8 OID_SUBJECT_ALT_NAME[3] = {0x55,0x1d,0x11};
 
 static x509_sig_t classify_sig_alg(const UINT8 *oid, UINT32 len) {
-    if (len == 9 && __builtin_memcmp(oid, OID_RSA_SHA256, 9) == 0) {
-        return X509_SIG_RSA_PKCS1_SHA256;
+    if (len == 9) {
+        if (__builtin_memcmp(oid, OID_RSA_SHA256, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA256;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA384, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA384;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA512, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA512;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA1, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA1;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_PSS, 9) == 0) {
+            return X509_SIG_RSA_PSS_SHA256;
+        }
+        return X509_SIG_UNKNOWN;
     }
-    if (len == 8 && __builtin_memcmp(oid, OID_ECDSA_SHA256, 8) == 0) {
-        return X509_SIG_ECDSA_SHA256;
+    if (len == 8) {
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA256, 8) == 0) {
+            return X509_SIG_ECDSA_SHA256;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA384, 8) == 0) {
+            return X509_SIG_ECDSA_SHA384;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA512, 8) == 0) {
+            return X509_SIG_ECDSA_SHA512;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA1, 8) == 0) {
+            return X509_SIG_ECDSA_SHA1;
+        }
     }
     return X509_SIG_UNKNOWN;
 }

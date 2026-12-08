@@ -246,10 +246,14 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
       kputs("[HTTP] tls13 rc=");
       kputs_hex((UINT64)(UINT32)rc);
       kputs("\n");
-      /* Fall back to TLS 1.2 on a fresh connection. */
+      /* Fall back to TLS 1.2 on a fresh connection. Every step here used to
+       * return -1 silently, so a fallback that never got off the ground looked
+       * exactly like a TLS 1.3 failure in the log: the last line the reader saw
+       * was "tls13 rc=" and then a bare "-1" from the whole call. */
       net_tcp_close();
       mode = 0;
       if (net_tcp_open(ip, port, (const UINT8 *)0, 0) != 0) {
+        kputs("[HTTP] tls12 tcp open refused\n");
         return -1;
       }
       {
@@ -261,12 +265,16 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
           net_tcp_kick(tick_now);
           sched_yield();
           if (tick_now > give_up) {
+            kputs("[HTTP] tls12 connect timeout txrc=");
+            kputs_hex((UINT64)(UINT32)net_tcp_tx_rc());
+            kputs("\n");
             net_tcp_close();
             return -1;
           }
         }
       }
       if (net_tcp_phase() != NET_TCP_OPEN) {
+        kputs("[HTTP] tls12 connect failed\n");
         net_tcp_close();
         return -1;
       }

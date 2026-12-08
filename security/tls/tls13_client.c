@@ -154,6 +154,24 @@ static int verify_certificate(tls13_client *c, const UINT8 *body,
     __builtin_memcpy(c->leaf_buf, certs[0].der, certs[0].len);
     c->leaf_der = c->leaf_buf;
     c->leaf_len = certs[0].len;
+#ifdef TLS13_KERN_DEBUG
+    {
+        /* Which signature algorithm each certificate in the flight carries.
+         * A chain that fails with CHAIN_ERR_SIG_UNSUPPORTED names one of these
+         * numbers, so the log says exactly which verifier is missing. */
+        UINT32 ci;
+        for (ci = 0; ci < n; ci++) {
+            x509_cert cc;
+            if (tls_x509_parse(certs[ci].der, certs[ci].len, &cc) == 0) {
+                KLOG("[TLS13]   cert[");
+                KLOG_HEX((UINT64)ci);
+                KLOG("] sigalg=");
+                KLOG_HEX((UINT64)cc.sig_alg);
+                KLOG("\n");
+            }
+        }
+    }
+#endif
     if (c->nroots != 0u && c->roots != (const x509_der *)0) {
         return tls_chain_verify_set(certs, n, c->roots, c->nroots,
                                     c->now_unix, c->host, c->hash.hash);
@@ -300,10 +318,16 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
         return 0;
     }
     if (type == TLS13_HS_CERTIFICATE) {
+        int vrc;
         tls13_transcript_add(msg, total);
-        if (verify_certificate(c, body, body_len) != 0) {
-            DBG("cert chain fail");
-            KLOG("[TLS13] cert chain verify FAIL\n");
+        vrc = verify_certificate(c, body, body_len);
+        if (vrc != 0) {
+            DBG("cert chain fail rc=%d", vrc);
+            KLOG("[TLS13] cert chain fail rc=");
+            KLOG_HEX((UINT32)vrc);
+            KLOG(" sigalg=");
+            KLOG_HEX((UINT32)tls_chain_last_sig_alg);
+            KLOG("\n");
             return -1;
         }
         DBG("cert chain ok");
