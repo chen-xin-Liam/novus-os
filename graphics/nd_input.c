@@ -255,6 +255,21 @@ static UINT8  g_ps2_kbd_enable;
 #define ND_KBD_REINIT_MAX   1u
 /* Bit 0 of the 8042 configuration byte: keyboard interrupt enable. */
 #define PS2_CFG_KBD_IRQ     0x01
+/* Bit 2: the system flag, set on every booted machine. */
+#define PS2_CFG_SYS_FLAG    0x04
+/* Bit 3: "ignore keyboard clock". 0 on every controller this driver meets, and
+ * the one bit that tells a make code apart from a configuration byte. */
+#define PS2_CFG_IGNORE_KBD_CLK 0x08
+/* Bits 4/5: disable the keyboard/aux clock line. Setting either leaves the
+ * device silent without a single error, which is what a config byte written
+ * back unexamined can do. */
+#define PS2_CFG_KBD_CLK_OFF 0x10
+#define PS2_CFG_AUX_CLK_OFF 0x20
+/* Bit 6: translate set 2 scancodes to set 1. The decoder in this file reads set
+ * 1, so a cleared translation bit garbles every key. */
+#define PS2_CFG_TRANSLATE   0x40
+/* What this driver is willing to write: ports open, translation on, no bit 7. */
+#define PS2_CFG_SAFE_MASK   0xC7u
 /* What the 0xEE probe said. */
 #define ND_KBD_DEAD         1   /* answered nothing: re-arm or escalate */
 #define ND_KBD_ALIVE        2   /* echoed 0xEE, or spoke at all */
@@ -582,6 +597,53 @@ static int ps2_read_kbd(UINT8 *out, UINT32 spins) {
   return 0;
 }
 
+/* Read the controller's configuration byte.
+ *
+ * 0x20 is answered by the 8042 itself, but the answer comes through the same
+ * one-byte output buffer the devices use, and every other byte in that buffer
+ * is not a config byte. Rung three of the keyboard ladder is the worst moment
+ * to forget it: it runs right behind a 0xFF reset and a failed 0xF4, so a 0xFA,
+ * the slow BAT 0xAA or a make code can be waiting when the read goes out.
+ *
+ * Two rules tell the answer apart. Every device reply (0xFA, 0xFE, 0xEE, 0xAA,
+ * 0xFC) has bit 7 set and a config byte never does, so those are stale bytes of
+ * commands already given up on and are dropped. A make code with bit 3 set is a
+ * real keystroke that happened to be in front of the answer: it goes back to
+ * the raw ring. Bit 3 of the config byte itself ("ignore keyboard clock") is
+ * also 0 on every controller that matters, which is what makes a make code
+ * distinguishable at all. */
+static int ps2_read_cfg(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    b = io_in8(PS2_DATA);
+    if ((status & PS2_ST_ERR) != 0u) {
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(b, PS2_ST_AUX);
+      continue;
+    }
+    if ((b & 0x80u) != 0u) {
+      continue; /* a device reply: stale by the time it is read */
+    }
+    if ((b & PS2_CFG_IGNORE_KBD_CLK) != 0u) {
+      ps2_ring_store(b, 0u); /* a make code, not the configuration */
+      continue;
+    }
+    *out = b;
+    return 1;
+  }
+  return 0;
+}
+
 /* Both writers used to be void: when the command buffer stayed full for the
  * whole wait they returned without writing and without a trace. 0xAD/0xAE/
  * 0xF4 are the bytes that decide whether the keyboard reports at all, so a
@@ -724,9 +786,18 @@ static int ps2_kbd_reset(void) {
  * of the configuration byte is the keyboard interrupt enable - the two pieces
  * of state a firmware POST can leave cleared, which leaves a keyboard that
  * answers commands but never raises IRQ1. The mouse keeps its own port, so
- * nothing here disturbs the pointer. */
+ * nothing here disturbs the pointer.
+ *
+ * The byte that goes back is never the byte that was read. 0x1E/0x1F (make
+ * codes) and 0xFA/0xFB (device replies) are all values this register must not
+ * take: bit 4 gates the keyboard clock. Writing one back turned a keyboard
+ * whose re-arm failed into one that could not be rescued at all until reboot,
+ * with the pointer - USB on the machine that reported it - still alive. The
+ * read below refuses those bytes and this write forces the bits the driver
+ * needs, so a misread can only ever cost the two interrupt bits. */
 static int ps2_kbd_reinit(void) {
   UINT8 cfg = 0u;
+  UINT8 want;
 
   if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
     ps2_log("keyboard reinit", "0xAE dropped (input buffer busy)", 0u, 0);
@@ -737,24 +808,26 @@ static int ps2_kbd_reinit(void) {
     ps2_log("keyboard reinit", "0x20 dropped (input buffer busy)", 0u, 0);
     return 0;
   }
-  if (ps2_read_byte(&cfg, 0u, PS2_TMO_CMD) == 0) {
+  if (ps2_read_cfg(&cfg, PS2_TMO_CMD) == 0) {
     ps2_log("keyboard reinit", "config byte unreadable", 0u, 0);
     return 0;
   }
-  if ((cfg & PS2_CFG_KBD_IRQ) != 0u) {
-    ps2_log("keyboard reinit", "irq bit already set in config", cfg, 1);
+  want = (UINT8)((cfg | PS2_CFG_KBD_IRQ | PS2_CFG_TRANSLATE) &
+                 PS2_CFG_SAFE_MASK);
+  if (cfg == want) {
+    ps2_log("keyboard reinit", "config already correct", cfg, 1);
     return 1;
   }
   if (!ps2_cmd(PS2_CMD_WRITE_CFG)) {
     ps2_log("keyboard reinit", "0x60 dropped (input buffer busy)", 0u, 0);
     return 0;
   }
-  if (!ps2_write((UINT8)(cfg | PS2_CFG_KBD_IRQ))) {
+  if (!ps2_write(want)) {
     ps2_log("keyboard reinit", "config write dropped", 0u, 0);
     return 0;
   }
   io_wait();
-  ps2_log("keyboard reinit", "keyboard irq enabled in config", cfg, 1);
+  ps2_log("keyboard reinit", "config repaired", want, 1);
   return 1;
 }
 

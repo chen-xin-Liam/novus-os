@@ -53,6 +53,7 @@ static int    m_cfg_pending;  /* the next 0x60 write is the config byte */
 static int    m_busy_ae;      /* fill the input buffer right after 0xAE */
 static UINT32 m_aux_period;   /* one aux byte every N status reads: a moving mouse */
 static UINT32 m_aux_reads;
+static UINT8  m_cfg_stray;    /* device byte queued ahead of the 0x20 answer */
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -66,6 +67,7 @@ static void mock_reset(void) {
   m_busy_ae = 0;
   m_aux_period = 0;
   m_aux_reads = 0;
+  m_cfg_stray = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -144,7 +146,13 @@ static void io_out8(UINT16 port, UINT8 value) {
     case 0xAAu: mock_reply(0x55u, 0); break; /* self test pass */
     case 0xABu: mock_reply(0x00u, 0); break; /* interface test */
     case 0xA9u: mock_reply(0x00u, 0); break; /* aux port test pass */
-    case 0x20u: mock_reply(m_cfg, 0); break; /* read config */
+    case 0x20u:                              /* read config */
+      if (m_cfg_stray != 0u) {
+        mock_reply(m_cfg_stray, 0);          /* the device spoke first */
+        m_cfg_stray = 0;
+      }
+      mock_reply(m_cfg, 0);
+      break;
     case 0x60u: m_cfg_pending = 1; break;    /* write config */
     case 0xAEu: m_ae++;                      /* open keyboard port */
       if (m_busy_ae) {
@@ -547,6 +555,38 @@ static void test_ps2_bringup(void) {
   CHECK(m_ee == 1u);
   CHECK(m_f4 == 3u);          /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
   m_aux_period = 0;
+
+  /* 10. The controller's answer to 0x20 must not be read from the keyboard.
+   * Rung three of the ladder runs immediately behind a 0xFF reset and a failed
+   * 0xF4, so a 0xFA or the slow BAT 0xAA can still be sitting in the shared
+   * output buffer when the config byte is fetched. Written back unmasked, a
+   * make code like 0x1E becomes 0x1F and a reply like 0xFA becomes 0xFB: both
+   * set bit 4, the keyboard clock disable, and turn a keyboard the ladder was
+   * about to rescue into one that is silent for the rest of the boot while the
+   * pointer - USB on the affected machine - keeps working. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK((m_cfg & 0x46u) == 0x46u); /* bring-up leaves irq + translation on */
+  m_cfg_stray = 0x1Eu;             /* a make code ahead of the answer */
+  CHECK(ps2_kbd_reinit() == 1);
+  CHECK((m_cfg & 0x46u) == 0x46u);
+  CHECK((m_cfg & 0x38u) == 0u);    /* no clock line disabled */
+  m_cfg_stray = 0xFAu;             /* the other shape: a device reply */
+  CHECK(ps2_kbd_reinit() == 1);
+  CHECK((m_cfg & 0x46u) == 0x46u);
+  CHECK((m_cfg & 0x38u) == 0u);
+  /* A configuration that really does gate the keyboard clock - firmware state,
+   * not a misread - must come back out with the clock open. Read-and-write-back
+   * left it gated, so the rung meant to reopen the port closed it instead. */
+  m_cfg = 0x54u;
+  CHECK(ps2_kbd_reinit() == 1);
+  CHECK((m_cfg & 0x41u) == 0x41u); /* keyboard irq + translation kept on */
+  CHECK((m_cfg & 0x38u) == 0u);
+  /* The make code the config read skipped is still a real keystroke: it must
+   * reach the decoder instead of being thrown away with the stray reply. */
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
 }
 
 static void test_input_arbitration(void) {
