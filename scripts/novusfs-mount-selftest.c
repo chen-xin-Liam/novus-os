@@ -4,18 +4,18 @@
  * uninitialised struct, but it silently dropped the scratch buffers of a
  * session that was still live: novusfs_format() leaves the volume mounted,
  * the updaters' "format the volume, then mount it" sequence is a perfectly
- * natural thing to write, and every one of those leaked 16 KiB of kernel
- * heap (scratch, blkbuf, walbuf and crcbuf) while the second buffer set
+ * natural thing to write, and every one of those leaked 20 KiB of kernel
+ * heap (scratch, blkbuf, walbuf, crcbuf and bmapbuf) while the second buffer set
  * took over the same device.
  *
  * The allocator below counts outstanding allocations, so the leak is a
  * number in this run instead of a report from an external tool:
  *
- *   format          -> 4 live
- *   mount (live fs) -> -1, still 4 live
+ *   format          -> 5 live
+ *   mount (live fs) -> -1, still 5 live
  *   unmount         -> 0 live
- *   mount           -> 4 live, data still readable
- *   mount again     -> -1, still 4 live
+ *   mount           -> 5 live, data still readable
+ *   mount again     -> -1, still 5 live
  *   unmount twice   -> 0 live
  *
  * and a format that dies half way through (the stub starts refusing writes)
@@ -174,10 +174,10 @@ int main(void) {
 
   novusfs_set_allocator(counting_alloc, counting_free);
 
-  /* 1. format allocates exactly one set of four buffers. */
+  /* 1. format allocates exactly one set of five buffers. */
   CHECK(novusfs_format(&fs, &dev) == 0);
   CHECK(fs.mounted == 1);
-  CHECK(live_allocs == 4);
+  CHECK(live_allocs == 5);
 
   ino = novusfs_creat(&fs, fs.sb.root_inode, "a.txt");
   CHECK(ino != 0);
@@ -186,12 +186,12 @@ int main(void) {
   /* 2. A second mount on the live session is refused, and the refusal is
    *    not allowed to disturb either the buffers or the mounted volume. */
   CHECK(novusfs_mount(&fs, &dev) == -1);
-  CHECK(live_allocs == 4);
+  CHECK(live_allocs == 5);
   CHECK(fs.mounted == 1);
   CHECK(novusfs_read(&fs, ino, 0, buf, kPayloadLen) == (INT64)kPayloadLen);
   CHECK(memcmp(buf, kPayload, (size_t)kPayloadLen) == 0);
 
-  /* 3. unmount hands all four back; it is idempotent. */
+  /* 3. unmount hands all five back; it is idempotent. */
   novusfs_unmount(&fs);
   CHECK(live_allocs == 0);
   CHECK(fs.mounted == 0);
@@ -201,14 +201,14 @@ int main(void) {
   /* 4. A real mount allocates one set, finds the file, and refuses a second
    *    mount on top of itself. */
   CHECK(novusfs_mount(&fs, &dev) == 0);
-  CHECK(live_allocs == 4);
+  CHECK(live_allocs == 5);
   ino = novusfs_lookup_path(&fs, fs.sb.root_inode, "/a.txt");
   CHECK(ino != 0);
   memset(buf, 0, sizeof(buf));
   CHECK(novusfs_read(&fs, ino, 0, buf, kPayloadLen) == (INT64)kPayloadLen);
   CHECK(memcmp(buf, kPayload, (size_t)kPayloadLen) == 0);
   CHECK(novusfs_mount(&fs, &dev) == -1);
-  CHECK(live_allocs == 4);
+  CHECK(live_allocs == 5);
   novusfs_unmount(&fs);
   CHECK(live_allocs == 0);
 
@@ -216,7 +216,7 @@ int main(void) {
    *    old code grew by one buffer set per cycle). */
   for (int i = 0; i < 8; i++) {
     CHECK(novusfs_mount(&fs, &dev) == 0);
-    CHECK(live_allocs == 4);
+    CHECK(live_allocs == 5);
     novusfs_unmount(&fs);
     CHECK(live_allocs == 0);
   }
@@ -228,7 +228,7 @@ int main(void) {
 
   /* 7. A format that dies after the layout (the stub starts refusing writes
    *    at the point where the root tree is being seeded) must not leave the
-   *    session - and its four buffers - behind. */
+   *    session - and its five buffers - behind. */
   write_budget = -1;
   g_writes = 0;
   CHECK(novusfs_format(&fs, &dev) == 0);
@@ -245,7 +245,7 @@ int main(void) {
 
   /* 8. The struct is still usable after that failure. */
   CHECK(novusfs_format(&fs, &dev) == 0);
-  CHECK(live_allocs == 4);
+  CHECK(live_allocs == 5);
   novusfs_unmount(&fs);
   CHECK(live_allocs == 0);
 

@@ -23,6 +23,11 @@ static blkdev_t dev = {
 
 void kputs(const char *s) { (void)s; }
 void kputs_hex(UINT64 v) { (void)v; }
+
+/* super.c now syncs and invalidates the staged allocation bitmap at unmount
+ * and format; this case only looks at superblock parsing and geometry. */
+int novusfs_bmap_sync(novusfs_fs_t *fs) { (void)fs; return 0; }
+void novusfs_bmap_invalidate(novusfs_fs_t *fs) { (void)fs; }
 void *kmalloc(UINT64 size) {
   void *p;
   if (allocated >= alloc_limit) {
@@ -118,7 +123,7 @@ static void fixture(void) {
   CHECK(allocated == 0u);
   memset(medium, 0, sizeof(medium));
   dev.sector_count = BLOCKS * NOVUSFS_SECTORS_PER_BLOCK;
-  alloc_limit = 4u;
+  alloc_limit = 5u;   /* scratch, blkbuf, walbuf, crcbuf, bmapbuf */
   reads = writes = 0;
   bad_read = -1;
   cases++;

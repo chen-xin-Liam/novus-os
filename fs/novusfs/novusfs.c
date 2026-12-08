@@ -313,23 +313,32 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
     wal_abort(fs, txid);
     return -1;
   }
-  if (novusfs_inode_write_tx(fs, &din, txid) != 0) {
-    wal_abort(fs, txid);
-    return -1;
+  /* The name is about to disappear, so the inode and its blocks have to go
+   * in the same commit.  Releasing them after the commit left a window
+   * where a power cut kept the name gone but the data block still marked
+   * used (a leak), or worse, the other way round when the release itself
+   * failed.  A file with more than one name keeps its blocks: drop one link
+   * and keep the inode. */
+  {
+    novusfs_inode_t ins[2];
+    UINTN           n = 0;
+
+    ins[n++] = din;
+    if (target.nlinks > 1u && target.mode != NOVUSFS_IDIR) {
+      target.nlinks--;
+      ins[n++] = target;
+    } else {
+      novusfs_free_inode_blocks(fs, &target);
+      memset(&target, 0, sizeof(target));
+      target.ino = ino;
+      ins[n++] = target;
+    }
+    if (novusfs_inode_write_batch(fs, ins, n, txid) != 0) {
+      wal_abort(fs, txid);
+      return -1;
+    }
   }
-  if (wal_commit(fs, txid) != 0) {
-    return -1;
-  }
-  /* The name is gone from the journaled directory now. A file with more
-   * than one name still owns its blocks: drop one link and keep the inode.
-   * Only the last link (and an empty directory) releases them. */
-  if (target.nlinks > 1u && target.mode != NOVUSFS_IDIR) {
-    target.nlinks--;
-    return novusfs_inode_write(fs, &target);
-  }
-  novusfs_free_inode_blocks(fs, &target);
-  novusfs_inode_free(fs, ino);
-  return 0;
+  return wal_commit(fs, txid);
 }
 
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
@@ -929,11 +938,34 @@ int novusfs_selftest(void) {
                    ls.found == file && ls.count == 3u);
   }
 
-  /* 8. WAL state: records present, all checksums good. */
+  /* 8. WAL state. A commit checkpoints the ring - the tail is moved up to the
+   * write pointer in the same superblock flush that publishes the redo - so
+   * after the committed writes above there is nothing left to replay, and a
+   * later straight-through write cannot be rolled back by a stale record.
+   * The record format still has to verify while a transaction is open. */
   used = wal_used_bytes(fs);
-  valid = wal_verify(fs);
-  fails += check("wal used > 0", used > 0);
-  fails += check("wal entries verify (CRC-32)", valid > 0 && !fs->wal_corrupt);
+  fails += check("wal empty after commit", used == 0u);
+  fails += check("wal not marked corrupt", !fs->wal_corrupt);
+
+  {
+    UINT64 txid = wal_begin(fs);
+    fails += check("wal begin", txid != 0u);
+    /* buf is 64 bytes: log a partial record, never a whole block. */
+    memset(buf, 0, sizeof(buf));
+    fails += check("wal log block",
+                   txid != 0u &&
+                       wal_log_block(fs, txid, fs->data_start, buf,
+                                     sizeof(buf)) == 0);
+    used = wal_used_bytes(fs);
+    valid = wal_verify(fs);
+    fails += check("wal used > 0 while open", used > 0u);
+    fails += check("wal entries verify (CRC-32)",
+                   valid > 0u && !fs->wal_corrupt);
+    if (txid != 0u) {
+      wal_abort(fs, txid);
+    }
+    fails += check("wal empty after abort", wal_used_bytes(fs) == 0u);
+  }
   kputs("[NOVS] wal: used=");
   nvfs_put_dec(used);
   kputs(" bytes, entries=");

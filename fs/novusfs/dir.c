@@ -330,6 +330,13 @@ int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     memcpy(nbuf, de.name, de.name_len);
     nbuf[de.name_len] = '\0';
+    /* The cached image lives in fs->blkbuf, and the callback is free to run
+     * any other FS call: novusfs_read(), novusfs_stat(), a lookup - each of
+     * them reuses that same buffer. Keeping the cache valid across the call
+     * made every entry after the first one decode from whatever the callback
+     * left behind (a host check saw a 26-entry directory read back as one
+     * entry). Drop it and re-read for the next slot. */
+    have = 0;
     cb(ctx, de.ino, nbuf);
   }
   return 0;
