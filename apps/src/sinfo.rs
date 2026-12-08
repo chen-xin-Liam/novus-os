@@ -351,25 +351,41 @@ impl FileRec {
 /// Send a request and wait for the reply with `want`. Any other queued
 /// message (a stray event) is discarded - the apps only ever wait for
 /// their own reply here.
+/// How long a service query may hold the caller, in timer ticks (10 ms each).
+/// A window loop refreshes the theme and the language every 60 iterations, so
+/// waiting for the reply without a bound parked the whole client - keyboard
+/// and mouse included - for the full 5 s receive timeout, and every key typed
+/// in that window was stashed until it expired: that is why a character in the
+/// address bar only showed up after the next click. A slow or silent service
+/// now costs at most a third of a second, and the next refresh retries.
+const QUERY_WAIT_TICKS: u32 = 30;
+
 fn query(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
     if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
         return None;
     }
+    let mut waited = 0u32;
     loop {
-        let Some(m) = ipc::recv(0, true) else {
-            return None;
-        };
-
-        if m.ty == want {
-            return Some(m);
+        /* Drain what is already queued before sleeping. A kernel-side service
+         * (sysinfo) posts its reply inside the send above, so the common case
+         * answers here without giving up a tick at all. */
+        while let Some(m) = ipc::recv(0, false) {
+            if m.ty == want {
+                return Some(m);
+            }
+            if m.ty == RSP_ERR {
+                return None;
+            }
+            /* The WM sends its events to this same inbox. Keep them for the
+             * window loop instead of eating a close or focus change while a
+             * query is in flight. */
+            let _ = ipc::stash_push(m);
         }
-        if m.ty == RSP_ERR {
+        if waited >= QUERY_WAIT_TICKS {
             return None;
         }
-        /* The WM sends its events to this same inbox. Keep them for the
-         * window loop instead of eating a close or focus change while a
-         * query is in flight. */
-        let _ = ipc::stash_push(m);
+        waited += 1;
+        crate::sys::sleep_ticks(1);
     }
 }
 

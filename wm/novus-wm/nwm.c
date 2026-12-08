@@ -146,6 +146,17 @@ static UINT8 g_repaint_all;
 static UINT32    g_requests;
 static UINT32    g_events;
 static UINT32    g_dropped;
+/* Delivery path, stage by stage. A keystroke that never reaches the glass
+ * used to look exactly like one that did: the `[NWM] key ->` line was written
+ * before the send, so it proved only that the WM *tried*, and nothing counted
+ * the frames a client committed or the rectangles the compositor painted.
+ * These counters plus `snd=` on the key line name the stage that lost it. */
+static UINT32    g_key_sent;
+static UINT32    g_key_parked;
+static UINT32    g_key_flushed;
+static UINT32    g_frames;
+static UINT32    g_frames_dropped;
+static UINT32    g_paints;
 static UINT32    g_liveness_tick;
 static UINT32    g_next_stats;
 static UINT32    g_full_log;
@@ -329,6 +340,7 @@ void nwm_key_backlog_flush(void) {
     g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
     g_key_count--;
     g_events++;
+    g_key_flushed++;
   }
 }
 
@@ -1404,9 +1416,48 @@ static void req_text(const ipc_msg_t *m) {
   ack(m, w->id, NWM_OK);
 }
 
+/* ---- input-path tracing ------------------------------------------------ *
+ * The counters in the stats line are always on: six extra hex fields cost one
+ * line per stats interval and answer "did the key reach the client at all,
+ * and did the client answer with a frame" without a rebuild. The per-event
+ * lines below are the next level down - they name the frame a client commits
+ * and the requests it sends right after a keystroke - and they are switched
+ * off by default because a burst of typing would otherwise cost more serial
+ * time than the typing itself. Build with -DNWM_DIAG=1 to read them. */
+#ifndef NWM_DIAG
+#define NWM_DIAG 0
+#endif
+
+/* One line per committed frame while a keystroke's pulse is still running,
+ * and a bounded number overall. That window is where "the client never drew"
+ * and "the WM committed the frame but painted nothing" differ; outside it one
+ * line per repaint would cost more serial time than the repaint does.
+ *
+ * Frames and paint passes keep separate budgets: the key pulse repaints the
+ * title band every tick, and one shared budget went entirely on those before
+ * the first frame line could be written. */
+static int diag_wants(UINT32 *used, UINT32 cap) {
+  if (!NWM_DIAG || g_key_flash == 0u || *used >= cap) {
+    return 0;
+  }
+  (*used)++;
+  return 1;
+}
+static UINT32 g_diag_frame;
+static UINT32 g_diag_paint;
+/* Key routing lines are the one signal the pulse window cannot bound: they
+ * arrive before any repaint, so a fixed small budget keeps them readable
+ * even after the serial port has gone quiet. */
+static UINT32 g_diag_key;
+/* Requests a client sends while the pulse for its keystroke is running: the
+ * first frame after a key must show up here, so a missing one tells the two
+ * halves of the path apart. */
+static UINT64 g_diag_pid;
+static UINT32 g_diag_left;
+static UINT32 g_diag_reqs;
+
 /* Repaint the whole client from the list. The owner check is the same as
- * every other op: a window can only invalidate itself. */
-static void req_invalidate(const ipc_msg_t *m) {
+ * every other op: a window can only invalidate itself. */static void req_invalidate(const ipc_msg_t *m) {
   nwm_win_t     r;
   nwm_window_t *w;
   int           st = NWM_OK;
@@ -1433,6 +1484,7 @@ static void req_invalidate(const ipc_msg_t *m) {
   if (w->frame_open && w->pend_shape_n == 0u && w->pend_text_n == 0u &&
       (w->shape_n != 0u || w->text_n != 0u)) {
     w->frame_open = 0;
+    g_frames_dropped++;
     ack(m, w->id, NWM_OK);
     return;
   }
@@ -1452,6 +1504,16 @@ static void req_invalidate(const ipc_msg_t *m) {
     w->frame_open = 0;
   }
   damage(client_rect(w));
+  g_frames++;
+  if (diag_wants(&g_diag_frame, 24u)) {
+    kputs("[NWM] frame win=");
+    kputs_hex(w->id);
+    kputs(" sh=");
+    kputs_hex(w->shape_n);
+    kputs(" tx=");
+    kputs_hex(w->text_n);
+    kputs("\n");
+  }
   if (first && (w->shape_n != 0 || w->text_n != 0)) {
     log_request("first frame", w->id, w->owner);
   }
@@ -1883,29 +1945,31 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.win = w->id;
   m.key = ev->key;
   m.mods = ev->mods;
-  /* Typing is rare, and knowing which window (and therefore which pid) the
-   * key went to is what a keyboard bug report needs. Once the console is on
-   * the post-budget trickle, though, one line per keystroke costs the port a
-   * tenth of a second each - typing an address fills the pending-line ring and
-   * pushes out the lines the request itself produces. Silence the keystroke
-   * echo there; a keyboard bug is diagnosed long before the budget runs out. */
-  if (!serial_is_quiet()) {
-    kputs("[NWM] key -> win=");
-    kputs_hex(w->id);
-    kputs(" pid=");
-    kputs_hex(w->owner);
-    kputs("\n");
-  }
   /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
-   * than dropped (see the backlog above). */
+   * than dropped (see the backlog above). The line says which of the two
+   * happened; printed after the send, because before it the same line was
+   * written whether the client had the key or the backlog did. */
   {
     int rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
                       &m, sizeof(m));
 
     if (rc == IPC_OK) {
       g_events++;
+      g_key_sent++;
+      g_diag_pid = w->owner;
+      g_diag_left = 300;
+      g_diag_reqs = 0;
     } else {
+      g_key_parked++;
       (void)key_park(w->owner, &m);
+    }
+    if (NWM_DIAG && g_diag_key < 24u) {
+      g_diag_key++;
+      kputs("[NWM] key -> win=");
+      kputs_hex(w->id);
+      kputs(" pid=");
+      kputs_hex(w->owner);
+      kputs((rc == IPC_OK) ? " snd=ok\n" : " snd=park\n");
     }
   }
   /* Visible acknowledgement of the keystroke: pulse this window's title
@@ -2264,6 +2328,13 @@ static void pump(void) {
    * showed its new content. 96 per tick finishes the same frame in three
    * ticks while staying far below the tick budget. */
   while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
+    if (NWM_DIAG && g_diag_left != 0u && msg.hdr.sender == g_diag_pid &&
+        g_diag_reqs < 80u) {
+      g_diag_reqs++;
+      kputs("[NWM] req t=");
+      kputs_hex(msg.hdr.type);
+      kputs("\n");
+    }
     handle_request(&msg);
     n++;
   }
@@ -2292,6 +2363,20 @@ static void sweep_owners(void) {
     kputs_hex(g_events);
     kputs(" drop=");
     kputs_hex(g_dropped);
+    /* Delivery path: keys sent straight through / parked / flushed out of the
+     * backlog, frames committed / refused as empty, and paint passes. */
+    kputs(" ks=");
+    kputs_hex(g_key_sent);
+    kputs(" kp=");
+    kputs_hex(g_key_parked);
+    kputs(" kf=");
+    kputs_hex(g_key_flushed);
+    kputs(" fr=");
+    kputs_hex(g_frames);
+    kputs(" fx=");
+    kputs_hex(g_frames_dropped);
+    kputs(" pt=");
+    kputs_hex(g_paints);
     kputs("\n");
   }
 
@@ -2510,6 +2595,9 @@ void nwm_tick(void) {
   }
   /* Advance the keyboard feedback pulse one frame, repainting the title band
    * it tints until it fades out. */
+  if (g_diag_left != 0u) {
+    g_diag_left--;
+  }
   if (g_key_flash != 0u) {
     g_key_flash--;
     if (g_key_flash_win >= 0 && g_wins[g_key_flash_win].used) {
@@ -2555,6 +2643,18 @@ void nwm_tick(void) {
         g_damage.n++;
       }
       paint_region(&g_damage);
+      g_paints++;
+      if (diag_wants(&g_diag_paint, 6u)) {
+        nd_rect_t b = nd_damage_bounds(&g_damage);
+
+        kputs("[NWM] paint n=");
+        kputs_hex(g_damage.n);
+        kputs(" ");
+        kputs_hex((UINT64)(UINT32)b.w);
+        kputs("x");
+        kputs_hex((UINT64)(UINT32)b.h);
+        kputs("\n");
+      }
     } else {
       nd_rect_t cur;
       if (nd_cursor_take_damage(&cur)) {
@@ -2761,6 +2861,15 @@ void nwm_init(void) {
   g_requests = 0;
   g_events = 0;
   g_dropped = 0;
+  g_key_sent = 0;
+  g_key_parked = 0;
+  g_key_flushed = 0;
+  g_frames = 0;
+  g_frames_dropped = 0;
+  g_paints = 0;
+  g_diag_frame = 0;
+  g_diag_paint = 0;
+  g_diag_key = 0;
   g_liveness_tick = 0;
   g_key_flash = 0;
   g_key_flash_win = -1;
