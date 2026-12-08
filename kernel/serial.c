@@ -142,35 +142,54 @@ static void serial_lost_marker(void) {
   g_tr_ring_head = next;
 }
 
-static int serial_trickle_pump(void) {
+/* B-35: the byte the trickle is on inside the oldest slot. This used to be an
+ * all-or-nothing line at a time; a caller that only gets a few microseconds of
+ * interrupt context can now move a slice of a line instead of nothing. */
+static UINT32 g_tr_pos;
+
+static int serial_trickle_pump(UINT32 budget) {
   UINT64 now;
-  UINT32 i, len;
+  UINT32 len;
+  UINT8 ch;
   UINT64 saved;
-  int sent = 0;
+  UINT32 sent = 0u;
 
   while (g_tr_ring_tail != g_tr_ring_head) {
     if (g_serial_dead != 0) {
-      return sent; /* the port is gone; nothing here can change that */
+      return (int)sent; /* the port is gone; nothing here can change that */
+    }
+    if (budget != 0u && sent >= budget) {
+      return (int)sent;
     }
     now = ser_rdtsc();
     if (now < g_serial_trickle_next) {
-      return sent;
+      return (int)sent;
     }
     len = (UINT32)g_tr_ring_len[g_tr_ring_tail];
-    saved = irq_save();
-    for (i = 0u; i < len; i++) {
-      serial_putc_sync(g_tr_ring[g_tr_ring_tail][i]);
+    if (g_tr_pos >= len) {
+      g_tr_pos = 0u;
+      g_tr_ring_tail = (g_tr_ring_tail + 1u) % SERIAL_TRICKLE_SLOTS;
+      serial_lost_marker();
+      continue;
     }
+    ch = g_tr_ring[g_tr_ring_tail][g_tr_pos];
+    saved = irq_save();
+    serial_putc_sync(ch);
     irq_restore(saved);
-    g_tr_ring_tail = (g_tr_ring_tail + 1u) % SERIAL_TRICKLE_SLOTS;
-    /* A slot just came free, so a loss marker has room if one is owed. */
-    serial_lost_marker();
-    /* Charge the line what its characters are worth, so a chatty path cannot
-     * turn "a few hundred bytes a second" into "a few hundred lines". */
-    g_serial_trickle_next = now + SERIAL_TRICKLE_GAP * (UINT64)(len + 8u);
-    sent = 1;
+    g_tr_pos++;
+    sent++;
+    /* Charge every character, so a chatty path cannot turn "a few hundred
+     * bytes a second" into "a few hundred lines", and a caller that asked for
+     * a slice of a line still pays exactly for the slice it got. */
+    g_serial_trickle_next = now + SERIAL_TRICKLE_GAP;
+    if (g_tr_pos >= len) {
+      g_tr_pos = 0u;
+      g_tr_ring_tail = (g_tr_ring_tail + 1u) % SERIAL_TRICKLE_SLOTS;
+      /* A slot just came free, so a loss marker has room if one is owed. */
+      serial_lost_marker();
+    }
   }
-  return sent;
+  return (int)sent;
 }
 
 /* A complete line: queue it for the trickle, dropping it whole if the ring is
@@ -195,6 +214,219 @@ static void serial_trickle_commit(void) {
   }
   g_tr_len = 0;
   g_tr_drop = 0;
+}
+
+/* B-35: three latches, all of them silent, all of them permanent, and between
+ * them they are how "the log just stops" happened on a desktop that was still
+ * running. B-25/B-30 flip g_serial_quiet and nothing ever flips it back, which
+ * is right for a firmware-trap port and wrong for one that was merely busy for
+ * a while: the budget is a *sum*, so a healthy emulator reaches 1.5e9 cycles by
+ * printing 75 000 characters at ~20 000 each, and the console then goes dark
+ * for the rest of the boot with no note anywhere. B-32's trickle was supposed
+ * to be the way out, but its only driver was serial_putc(), while every
+ * periodic writer (sched beacons, the WM's key echo, frame timing) is gated on
+ * !serial_is_quiet() - so after the latch nothing is printed, nothing calls
+ * the pump, and the pending ring sits there forever: measured 70 bytes a
+ * minute, and a session whose console looked dead. The third one is
+ * g_serial_dead: one missed THRE after a 12 ms wait (a loaded host can do that
+ * to an emulated UART) kills the console for good.
+ *
+ * So: the budget decays while the machine is idle, a muted console is
+ * re-probed and comes back, a dead port is retried, and both transitions say
+ * so on the wire. The trickle gets a tick driver so it no longer depends on
+ * somebody else printing. */
+
+#define SERIAL_MUTE_BUDGET 1u
+#define SERIAL_MUTE_AVG    2u
+#define SERIAL_DEAD_STRIKES 4u
+/* Let the budget fall at one cycle per sixteen of uptime before re-probing:
+ * a flood that tripped it recovers in about ten seconds of quiet, and a trap
+ * port that is still being written keeps it spent, so it stays muted. */
+#define SERIAL_RESTORE_CYCLES 2000000000ULL /* ~1 s at 2 GHz since the mute */
+#define SERIAL_DEAD_BACKOFF   2000000000ULL /* ~1 s between probes of a dead port */
+
+static UINT32 g_mute_reason;
+static UINT32 g_mute_count;
+static UINT32 g_restore_count;
+static UINT64 g_mute_tsc;
+static UINT64 g_spent_tsc;
+static UINT32 g_dead_strikes;
+static UINT32 g_dead_revives;
+static UINT64 g_dead_next;
+static UINT64 g_dead_fails;
+
+/* B-34 (declared here because B-35's restore path gives the allowance back). */
+static int    g_urgent;
+static UINT32 g_urgent_chars;
+#define SERIAL_URGENT_CHARS 2000u
+
+static UINT32 ser_put_num(char *buf, UINT32 pos, UINT64 v) {
+  UINT8 d[20];
+  UINT32 n = 0u;
+
+  do {
+    d[n++] = (UINT8)('0' + (UINT8)(v % 10u));
+    v /= 10u;
+  } while (v != 0u);
+  while (n != 0u) {
+    buf[pos++] = (char)d[--n];
+  }
+  return pos;
+}
+
+static UINT32 ser_put_str(char *buf, UINT32 pos, const char *s) {
+  while (*s != '\0') {
+    buf[pos++] = *s++;
+  }
+  return pos;
+}
+
+/* Best effort straight to the port, bypassing the quiet path and the pending
+ * ring. Used to say something about the console itself, which is the one case
+ * where the console's own queue must not be in front of the message.
+ *
+ * B-35: and the status line is not charged either. Measuring it was how the
+ * test build produced "[SER] console restored" cut in half by a fresh mute on
+ * its own last character: the line that says the console is back must not be
+ * the line that turns it off again. The switch also stops a status line from
+ * being re-entered by its own mute. */
+static int g_status_line;
+
+static void serial_emit_direct(const char *s) {
+  UINT64 saved = irq_save();
+  int prev = g_status_line;
+
+  g_status_line = 1;
+  while (*s != '\0') {
+    serial_putc_sync((UINT8)*s++);
+  }
+  g_status_line = prev;
+  irq_restore(saved);
+}
+
+/* The clock the budget does not have: cost is refunded per cycle of uptime, so
+ * a console that spent its allowance during a boot burst gets it back once the
+ * machine goes quiet. Called from the tick and from every charged character;
+ * both are cheap when nothing has been charged recently. */
+static void serial_budget_decay(UINT64 now) {
+  UINT64 idle;
+  UINT64 credit;
+
+  if (g_spent == 0u) {
+    g_spent_tsc = now;
+    return;
+  }
+  if (g_spent_tsc == 0u || now <= g_spent_tsc) {
+    g_spent_tsc = now;
+    return;
+  }
+  idle = now - g_spent_tsc;
+  if (idle < (1ULL << 20)) {
+    return;
+  }
+  g_spent_tsc = now;
+  credit = idle / 16u;
+  g_spent = (g_spent > credit) ? g_spent - credit : 0u;
+  if (g_spent == 0u) {
+    g_chars = 0u; /* the next window starts from nothing, average included */
+  }
+}
+
+static UINT32 ser_reason_slot(UINT32 reason) {
+  return (reason < 3u) ? reason : 0u;
+}
+
+static void serial_mute(UINT32 reason) {
+  static const char *names[3] = { "?", "budget", "avg" };
+  char buf[160];
+  UINT32 p = 0u;
+
+  if (g_serial_quiet != 0) {
+    return;
+  }
+  if (g_line_open != 0) {
+    g_tr_drop = 1; /* a partial line is already out; drop its tail */
+  }
+  g_serial_quiet = 1;
+  g_mute_reason = reason;
+  g_mute_count++;
+  g_mute_tsc = ser_rdtsc();
+  p = ser_put_str(buf, p, "[SER] console muted: reason=");
+  p = ser_put_str(buf, p, names[ser_reason_slot(reason)]);
+  p = ser_put_str(buf, p, " spent=");
+  p = ser_put_num(buf, p, g_spent);
+  p = ser_put_str(buf, p, " chars=");
+  p = ser_put_num(buf, p, g_chars);
+  p = ser_put_str(buf, p, " avg=");
+  p = ser_put_num(buf, p, g_chars != 0u ? g_spent / g_chars : 0u);
+  p = ser_put_str(buf, p, " mute#");
+  p = ser_put_num(buf, p, g_mute_count);
+  buf[p++] = '\n';
+  buf[p] = '\0';
+  serial_emit_direct(buf);
+}
+
+static void serial_console_restore(void) {
+  static const char *names[3] = { "?", "budget", "avg" };
+  char buf[128];
+  UINT32 p = 0u;
+
+  g_serial_quiet = 0;
+  g_urgent_chars = 0; /* the diagnostic allowance comes back with the console */
+  g_restore_count++;
+  p = ser_put_str(buf, p, "[SER] console restored: was muted for ");
+  p = ser_put_str(buf, p, names[ser_reason_slot(g_mute_reason)]);
+  p = ser_put_str(buf, p, ", mute#");
+  p = ser_put_num(buf, p, g_mute_count);
+  p = ser_put_str(buf, p, " restore#");
+  p = ser_put_num(buf, p, g_restore_count);
+  p = ser_put_str(buf, p, " chars=");
+  p = ser_put_num(buf, p, g_chars);
+  buf[p++] = '\n';
+  buf[p] = '\0';
+  serial_emit_direct(buf);
+}
+
+static void serial_port_revive(UINT64 now) {
+  char buf[128];
+  UINT32 p = 0u;
+  UINT32 shift = (g_dead_revives < 6u) ? g_dead_revives : 6u;
+
+  g_serial_dead = 0;
+  g_dead_strikes = 0;
+  /* If this probe fails too, the next one waits twice as long: a machine
+   * with no UART behind 0x3F8 must not pay four 12 ms waits every second for
+   * the rest of its uptime. */
+  g_dead_revives++;
+  g_dead_next = now + (SERIAL_DEAD_BACKOFF << shift);
+  p = ser_put_str(buf, p, "[SER] port answering again after ");
+  p = ser_put_num(buf, p, g_dead_fails);
+  p = ser_put_str(buf, p, " failed THRE waits, mutes=");
+  p = ser_put_num(buf, p, g_mute_count);
+  buf[p++] = '\n';
+  buf[p] = '\0';
+  serial_emit_direct(buf);
+}
+
+/* B-35: driven from the scheduler's tick, so the pending ring drains whether
+ * or not anything else in the system feels like printing. Sixteen characters
+ * per call bounds the interrupt-context cost; the trickle gap already bounds
+ * how fast they may leave. */
+void serial_trickle_tick(void) {
+  UINT64 now = ser_rdtsc();
+
+  if (g_serial_dead != 0) {
+    if (now >= g_dead_next) {
+      serial_port_revive(now);
+    }
+    return;
+  }
+  serial_budget_decay(now);
+  if (g_serial_quiet != 0 && g_spent == 0u &&
+      (now - g_mute_tsc) > SERIAL_RESTORE_CYCLES) {
+    serial_console_restore();
+  }
+  (void)serial_trickle_pump(16u);
 }
 
 static UINT64 ser_rdtsc(void) {
@@ -231,10 +463,8 @@ int serial_is_quiet(void) { return g_serial_quiet; }
 
 /* B-34: the urgent mark. Characters written while it is set skip the pending
  * line ring and go straight to the port, bounded by a fixed byte allowance so
- * a diagnostic path cannot re-open the flood the budget was closed against. */
-static int    g_urgent;
-static UINT32 g_urgent_chars;
-#define SERIAL_URGENT_CHARS 2000u
+ * a diagnostic path cannot re-open the flood the budget was closed against.
+ * (Both live further up: B-35's restore path clears the allowance.) */
 
 int serial_urgent_begin(void) {
   if (g_serial_dead || g_urgent_chars >= SERIAL_URGENT_CHARS) {
@@ -333,6 +563,18 @@ void serial_init(void) {
   g_tr_ring_tail = 0;
   g_tr_lost = 0;
   g_line_open = 0;
+  g_tr_pos = 0;
+  g_mute_reason = 0;
+  g_mute_count = 0;
+  g_restore_count = 0;
+  g_mute_tsc = 0;
+  g_spent_tsc = 0;
+  g_spent = 0;
+  g_chars = 0;
+  g_dead_strikes = 0;
+  g_dead_revives = 0;
+  g_dead_fails = 0;
+  g_dead_next = 0;
   g_io_cost = 0;
   g_rx_head = g_rx_tail = 0;
   g_tx_head = g_tx_tail = 0;
@@ -385,9 +627,14 @@ void serial_init(void) {
     for (k = 0u; k < 8u; k++) {
       if (!serial_wait_thre()) {
         /* Nothing behind the port is draining it: the console is absent, so
-         * stop paying for it instead of spinning through the rest of boot. */
+         * stop paying for it instead of spinning through the rest of boot.
+         * B-35: absent for this probe is not absent for the uptime - the tick
+         * gets to retry it with a backoff, because "the port was busy for
+         * 12 ms during a cold boot" and "there is no UART in this machine"
+         * otherwise look exactly the same from here. */
         g_serial_quiet = 1;
         g_serial_dead = 1;
+        g_dead_next = ser_rdtsc() + SERIAL_DEAD_BACKOFF;
         break;
       }
       io_out8(COM1 + REG_DATA, 0x00);
@@ -428,38 +675,52 @@ static void serial_putc_sync(UINT8 data) {
   if (!serial_wait_thre()) {
     /* A port that never reports THRE used to hold the kernel here, one
      * character at a time, while the screen was still blank. Drop the
-     * character and the sink with it - and remember that the port itself is
-     * gone, so the post-boot trickle does not walk into the same wait. */
-    g_serial_quiet = 1;
-    g_serial_dead = 1;
+     * character - but B-35: one miss is not proof of death. A host under load
+     * can make an emulated UART miss THRE for 12 ms, and this used to latch
+     * g_serial_dead for the rest of the boot, which is a console that dies the
+     * moment the desktop starts drawing. Four in a row with no character
+     * getting through is; then the tick retries it and says so when it is
+     * back. */
+    g_dead_fails++;
+    if (g_dead_strikes < SERIAL_DEAD_STRIKES) {
+      g_dead_strikes++;
+      if (g_dead_strikes >= SERIAL_DEAD_STRIKES) {
+        g_serial_quiet = 1;
+        if (g_serial_dead == 0) {
+          g_serial_dead = 1;
+          g_dead_next = t0 + SERIAL_DEAD_BACKOFF;
+        }
+      }
+    }
     return;
   }
+  g_dead_strikes = 0;
+  g_dead_revives = 0;
   io_out8(COM1 + REG_DATA, data);
   t1 = ser_rdtsc();
+  if (g_status_line != 0) {
+    return; /* B-35: the console's own status line is not charged */
+  }
   /* B-25: decide on the *sum*, not on a single sample. Every character the
    * console actually moves is charged here, so a machine whose UART costs a
    * hundred milliseconds per line stops paying after about a second and a
    * half of total wait - the head of the log is already out by then, and the
    * timeline beacons keep going to the other sinks. A machine that is only
    * moderately slow, or one that is slow because something else is loading
-   * the CPU, keeps its console: it never reaches the budget. */
+   * the CPU, keeps its console: it never reaches the budget.
+   * B-35: and the sum is refunded while the machine is idle, so this caps a
+   * burst instead of muting the console for the rest of the boot. */
+  serial_budget_decay(t0);
   g_spent += t1 - t0;
   g_chars++;
   if (g_spent > SERIAL_BUDGET_CYCLES) {
-    if (g_serial_quiet == 0 && g_line_open != 0) {
-      g_tr_drop = 1; /* the line in flight is already partial: drop its tail */
-    }
-    g_serial_quiet = 1;
-    g_spent = SERIAL_BUDGET_CYCLES;
+    serial_mute(SERIAL_MUTE_BUDGET);
   }
   /* B-30: and the per-character form of the same test, so that a sink which
    * costs a firmware trap per byte stops after a hundred bytes instead of
    * after a second and a half of boot. */
   if (g_chars >= SERIAL_SLOW_MIN && (g_spent / g_chars) > SERIAL_SLOW_AVG) {
-    if (g_serial_quiet == 0 && g_line_open != 0) {
-      g_tr_drop = 1;
-    }
-    g_serial_quiet = 1;
+    serial_mute(SERIAL_MUTE_AVG);
   }
 }
 
@@ -484,7 +745,7 @@ void serial_putc(char c) {
     /* B-32/B-33: hold the character until its line is complete, then let the
      * trickle take the whole line or none of it. Pumping here keeps the ring
      * draining while the writer is between lines, not only at newlines. */
-    serial_trickle_pump();
+    serial_trickle_pump(0u);
     if (c != '\n') {
       if (g_tr_drop == 0 && g_tr_len < SERIAL_TRICKLE_LINE) {
         g_tr_line[g_tr_len++] = (UINT8)c;
@@ -494,7 +755,7 @@ void serial_putc(char c) {
       return;
     }
     serial_trickle_commit();
-    serial_trickle_pump();
+    serial_trickle_pump(0u);
     return;
   }
   saved = irq_save();

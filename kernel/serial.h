@@ -46,4 +46,12 @@ int serial_is_quiet(void);
 int  serial_urgent_begin(void);
 void serial_urgent_end(void);
 
+/* B-35: the console's tick. Refunds console budget while the machine is idle,
+ * re-probes a muted console and a port that stopped answering THRE, and moves
+ * up to sixteen bytes out of the post-budget pending ring. Called from the
+ * scheduler tick so the log no longer depends on somebody else printing in
+ * order to drain - that dependency is what turned a muted console into a log
+ * that never grew again. */
+void serial_trickle_tick(void);
+
 #endif /* NOVUS_SERIAL_H */

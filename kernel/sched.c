@@ -823,6 +823,16 @@ void sched_tick(void) {
   if ((g_ticks % 100u) == 0u) {
     blkdev_idle_sweep(1);
   }
+
+  /* B-35: the console's own ten-tick clock. Everything above prints through
+   * serial_putc(), so before this the post-budget pending ring only moved when
+   * some other writer happened to call in - and every periodic writer is gated
+   * on !serial_is_quiet(), so a muted console had no writer left and the log
+   * stopped growing altogether (measured: 70 bytes a minute on a live desktop).
+   * Sixteen bytes per call bounds the interrupt-context cost. */
+  if ((g_ticks % 10u) == 0u) {
+    serial_trickle_tick();
+  }
 }
 
 static void report_exit(task_t *t) {
