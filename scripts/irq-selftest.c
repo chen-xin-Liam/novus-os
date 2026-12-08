@@ -51,6 +51,9 @@ static int    m_kbd_dead;     /* keyboard answers nothing, not even 0xEE */
 static int    m_to_mouse;     /* the next 0x60 write is an aux parameter */
 static int    m_cfg_pending;  /* the next 0x60 write is the config byte */
 static int    m_busy_ae;      /* fill the input buffer right after 0xAE */
+static int    m_port_closed;  /* keyboard port closed: a device byte cannot leave */
+static UINT32 m_wedge;        /* device bytes written into a closed port */
+static UINT32 m_ff;           /* 0xFF writes that reached the device side */
 static UINT32 m_aux_period;   /* one aux byte every N status reads: a moving mouse */
 static UINT32 m_aux_reads;
 static UINT8  m_cfg_stray;    /* device byte queued ahead of the 0x20 answer */
@@ -65,6 +68,9 @@ static void mock_reset(void) {
   m_to_mouse = 0;
   m_cfg_pending = 0;
   m_busy_ae = 0;
+  m_port_closed = 0;
+  m_wedge = 0;
+  m_ff = 0;
   m_aux_period = 0;
   m_aux_reads = 0;
   m_cfg_stray = 0;
@@ -155,11 +161,13 @@ static void io_out8(UINT16 port, UINT8 value) {
       break;
     case 0x60u: m_cfg_pending = 1; break;    /* write config */
     case 0xAEu: m_ae++;                      /* open keyboard port */
+      m_port_closed = 0;
       if (m_busy_ae) {
         m_busy_ae = 0;
         m_in_busy = 100000; /* the next command cannot reach the controller */
       }
       break;
+    case 0xADu: m_port_closed = 1; break;    /* close keyboard port */
     case 0xD4u: m_to_mouse = 1; break;       /* next byte goes to aux */
     default: break;
     }
@@ -183,7 +191,16 @@ static void io_out8(UINT16 port, UINT8 value) {
     }
     return;
   }
+  /* A device byte behind a closed port never reaches the device: it stays in
+   * the controller's input buffer, and every later command times out until a
+   * reboot. This is the wedge the reset rung used to walk into. */
+  if (m_port_closed) {
+    m_wedge++;
+    m_in_busy = 1000000;
+    return;
+  }
   m_kbd_writes++;
+  if (value == 0xFFu) m_ff++;
   if (value == 0xF4u) m_f4++;
   if (value == 0xEEu) m_ee++;
   if (m_kbd_dead) {
@@ -214,6 +231,14 @@ void lapic_write(UINT64 base, UINT32 reg, UINT32 value) {
 void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("%llx", (unsigned long long)value); }
 const nd_display_t *nd_display(void) { return &display; }
+/* nd_input.c schedules its keyboard ladder on sched_ticks(), which lives in
+ * kernel/sched.c and is not part of this suite. Without this stub the file no
+ * longer links at all, which is how the ladder's time gate went in with the
+ * PS/2 cases silently unbuilt. The clock only moves when a case moves it, so
+ * "wait 15 s of ticks" is an exact number of iterations here instead of a
+ * wall-clock race. */
+static UINT64 test_ticks = 1u;
+UINT64 sched_ticks(void) { return test_ticks; }
 
 /* nd_input.c reports every PS/2 key to the stop screen's hidden sequence
  * (kernel/bsod.c). The stop screen owns the glass itself and is not part of
@@ -407,6 +432,19 @@ static void ps2_lines_clear(void) {
   memset(&g_lines[12], 0, sizeof(g_lines[12]));
 }
 
+/* Poll n times with the synthetic clock advancing one tick per pass, the way
+ * the 10 ms timer feeds nd_input_poll() on the real machine. The ladder is
+ * budgeted in wall time, so a case that wants "a rung has had its chance"
+ * has to move that clock, not just count poll passes. */
+static void ps2_poll_ticks(UINT32 n) {
+  UINT32 i;
+
+  for (i = 0; i < n; i++) {
+    test_ticks++;
+    nd_input_poll();
+  }
+}
+
 /* Bring-up and self-repair of the keyboard. Every case below drives the
  * scripted 8042 through nd_input_init()/nd_input_poll() and asserts on what
  * went out on the wire, because "the keyboard works" is not observable from a
@@ -467,9 +505,7 @@ static void test_ps2_bringup(void) {
   m_ee = 0;
   m_f4 = 0;
   g_kbd_repairs = 0;
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 5u; i++) {
-    nd_input_poll();
-  }
+  ps2_poll_ticks(ND_KBD_GRACE_TICKS + ND_KBD_SILENT_POLLS + 20u);
   CHECK(m_ee >= 1u && m_f4 == 0u && g_kbd_repairs == 0u);
   while (nd_input_pop(&event)) {
     keys++;
@@ -485,21 +521,20 @@ static void test_ps2_bringup(void) {
   m_f4 = 0;
   g_kbd_repairs = 0;
   m_kbd_dead = 1;
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
-    nd_input_poll();
-  }
+  ps2_poll_ticks(ND_KBD_GRACE_TICKS + ND_KBD_SILENT_POLLS + 20u);
   CHECK(m_ee == 1u);
   CHECK(g_kbd_repairs == 1u);
   CHECK(m_f4 == 3u); /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
   CHECK(g_ps2_kbd_enable == 2u);
 
   /* 7. The ladder is finite and ordered: the remaining re-arms, then one
-   * device reset, then one controller re-init. The old assertion expected a
-   * give-up one past ND_KBD_REPAIR_MAX, i.e. a watchdog that skipped the last
-   * two rungs - that is exactly the behaviour the ladder replaced, so the
-   * suite stayed red after it landed. */
-  for (i = 0; i < (ND_KBD_REPAIR_MAX + 1u) * (ND_KBD_SILENT_POLLS + 1u); i++) {
-    nd_input_poll();
+   * device reset, then one controller re-init. A rung needs the silence
+   * window to reopen *and* the inter-rung gap to pass, and the watchdog
+   * restarts the window on every look it takes, so step in whole windows and
+   * stop the moment the last rung has run - a fixed overshoot would walk into
+   * the verdict case below. */
+  for (i = 0; i < 12u && g_kbd_reinits == 0u; i++) {
+    ps2_poll_ticks(ND_KBD_RUNG_GAP_TICKS + 100u);
   }
   CHECK(g_kbd_repairs == ND_KBD_REPAIR_MAX);
   CHECK(g_kbd_resets == ND_KBD_RESET_MAX);
@@ -509,18 +544,20 @@ static void test_ps2_bringup(void) {
   /* 7b. One more silence window spends the ladder: the verdict is printed on
    * the probe that finds the last rung exhausted, so 0xEE did go out. */
   m_ee = 0;
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
-    nd_input_poll();
-  }
+  ps2_poll_ticks(ND_KBD_RUNG_GAP_TICKS + ND_KBD_SILENT_POLLS + 20u);
   CHECK(g_kbd_gaveup == 1u);
   CHECK(m_ee == 1u);
 
-  /* 7c. After the verdict the probe stays off for the rest of the boot. */
+  /* 7c. The verdict is no longer permanent: the probe stays off for the slow
+   * interval, then one slow re-arm goes out. A wedge that clears later (a
+   * re-run POST, an EC reopening the port) recovers without a reboot. */
   m_ee = 0;
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
-    nd_input_poll();
-  }
-  CHECK(m_ee == 0u);
+  m_f4 = 0;
+  ps2_poll_ticks(ND_KBD_SILENT_POLLS + 100u);
+  CHECK(m_ee == 0u && m_f4 == 0u && g_kbd_slow_retries == 0u);
+  ps2_poll_ticks(ND_KBD_SLOW_TICKS + 20u);
+  CHECK(g_kbd_slow_retries == 1u);
+  CHECK(m_f4 >= 1u);
 
   /* 8. A live byte still reaches the decoder with the watchdog in the poll
    * path: the probe must not have eaten the keyboard stream. */
@@ -548,9 +585,7 @@ static void test_ps2_bringup(void) {
   g_kbd_repairs = 0;
   m_kbd_dead = 1;      /* the keyboard answers nothing */
   m_aux_period = 4u;   /* the hand is on the mouse the whole time */
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
-    nd_input_poll();
-  }
+  ps2_poll_ticks(ND_KBD_GRACE_TICKS + ND_KBD_SILENT_POLLS + 20u);
   CHECK(g_kbd_repairs == 1u); /* the ladder ran instead of believing the mouse */
   CHECK(m_ee == 1u);
   CHECK(m_f4 == 3u);          /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
@@ -587,6 +622,69 @@ static void test_ps2_bringup(void) {
    * reach the decoder instead of being thrown away with the stray reply. */
   nd_input_poll();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* 11. Rung two must open the port before it writes 0xFF. A firmware POST, a
+   * suspend/resume or a lost 0xAE leaves the keyboard port closed; a device
+   * byte written into a closed port is never clocked out, it just occupies the
+   * controller's input buffer, after which every command - including the 0x60
+   * write that would reopen the port - times out until a reboot. That is the
+   * field report "the keyboard never comes back until I restart", and the old
+   * order walked into it at the worst moment: the rung meant to rescue a
+   * silent keyboard was the one that made it unrecoverable. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_kbd_dead = 1;
+  m_port_closed = 1;                 /* the port was closed behind the driver */
+  g_kbd_silent = ND_KBD_SILENT_POLLS;
+  g_kbd_repairs = ND_KBD_REPAIR_MAX; /* skip ahead to the reset rung */
+  g_kbd_resets = 0;
+  g_kbd_reinits = 0;
+  g_kbd_gaveup = 0;
+  g_kbd_next_retry = 0;
+  m_ff = 0;
+  nd_input_poll();
+  CHECK(g_kbd_resets == 1u);
+  CHECK(m_ff == 1u);      /* the reset byte did reach the device side */
+  CHECK(m_wedge == 0u);   /* and only after 0xAE had opened the port */
+  CHECK(g_in_busy == 0u); /* nothing was left wedged in the input buffer */
+
+  /* 11b. Counter-check, so the assertion above cannot pass vacuously: the old
+   * order - 0xFF straight to 0x60 - does wedge this mock, and the command that
+   * would open the port is then refused for good. */
+  mock_reset();
+  m_port_closed = 1;
+  CHECK(ps2_write(0xFFu) == 1);
+  CHECK(m_wedge == 1u);
+  CHECK(ps2_cmd(0xAEu) == 0); /* every later command times out */
+  mock_reset();
+
+  /* 12. A repair rung runs while the user may be typing. The flush after it
+   * used to drop up to 64 bytes unconditionally, make codes included, so a
+   * repair that worked could still lose the keystroke that proved it. Replies
+   * to commands already given up on still go, and a dropped pointer byte now
+   * marks a gap instead of silently breaking the mouse packet. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  g_kbd_flush_kept = 0;
+  mock_reply(0x1Eu, 0);     /* 'a', pressed during the rung */
+  mock_reply(0xFAu, 0);     /* a reply to a command that is already gone */
+  mock_reply(0x08u, 0x20u); /* half a pointer packet */
+  ps2_flush_keep(1);
+  CHECK(g_kbd_flush_kept == 1u);
+  CHECK((g_raw_head + ND_RAW_QUEUE - g_raw_tail) % ND_RAW_QUEUE == 1u);
+  CHECK(g_raw_gap == 1u); /* the dropped pointer byte broke its packet */
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* 12b. Bring-up still drops everything: those bytes predate the driver. */
+  mock_reply(0x1Eu, 0);
+  ps2_flush();
+  CHECK(g_raw_head == g_raw_tail);
 }
 
 static void test_input_arbitration(void) {

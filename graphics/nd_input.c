@@ -327,6 +327,21 @@ static UINT32 g_kbd_slow_retries; /* slow re-arms after the ladder ran out */
 static UINT8  g_kbd_gaveup;   /* the deep ladder is spent; slow re-arms remain */
 static UINT8  g_kbd_ladder_used; /* a rung ran since the last 0xEE answer */
 static UINT64 g_kbd_next_retry; /* sched tick before which no rung may run */
+/* Keystrokes rescued out of the output buffer by ps2_flush_keep(): a repair
+ * rung can run while the user is typing, and the old flush threw those make
+ * codes away with the stale replies. */
+static UINT32 g_kbd_flush_kept;
+/* Controller input buffer: total timeouts plus the current run of them. A
+ * run is the only shape that matters - one full buffer between a command and
+ * its ACK is normal, a buffer that never empties is a wedged controller and
+ * used to be completely silent. */
+static UINT32 g_in_busy;
+static UINT32 g_in_busy_total;
+/* nd_input_init() runs once for the boot menu and once for the desktop, and
+ * resets every counter above. Counting the runs is what tells a session where
+ * kbd= really was zero from one where the counters were merely reset under a
+ * second bring-up. */
+static UINT32 g_init_runs;
 static UINT32 g_diag_frames;  /* arbitration frames that carried movement */
 static UINT32 g_diag_pkt_ok;  /* complete PS/2 mouse packets decoded */
 static UINT32 g_diag_pkt_bad; /* resyncs: bytes that could not form a packet */
@@ -573,13 +588,33 @@ static void ps2_dec(UINT32 v) {
   kputs(buf);
 }
 
+/* Wait for the controller's input buffer to empty, so a command or data byte
+ * can be written. A full buffer is not an error by itself - the 8042 holds a
+ * byte for a moment while it clocks it out to a device - but a buffer that
+ * never empties is a controller with a byte it cannot deliver, and from then
+ * on every command times out. That state used to leave no trace at all: the
+ * callers logged "dropped" per attempt and the watchdog kept retrying into
+ * silence. The run length is counted and the third consecutive timeout prints
+ * one line, so a wedged port is visible on the wire instead of being inferred
+ * from a keyboard that never works again. */
 static int ps2_wait_in(void) {
   UINT32 spins;
 
   for (spins = 0; spins < 100000u; spins++) {
     if ((io_in8(PS2_STATUS) & PS2_ST_IN_FULL) == 0u) {
+      g_in_busy = 0u;
       return 1;
     }
+  }
+  g_in_busy++;
+  g_in_busy_total++;
+  if (g_in_busy == 3u) {
+    kputs("[PS2] controller input buffer stuck: three writes in a row timed "
+          "out (a device byte is not being clocked out)\n");
+  } else if (g_in_busy > 3u && (g_in_busy & 63u) == 0u) {
+    kputs("[PS2] controller input buffer still stuck after ");
+    ps2_dec(g_in_busy);
+    kputs(" write attempts\n");
   }
   return 0;
 }
@@ -715,12 +750,68 @@ static int ps2_write(UINT8 data) {
   return 1;
 }
 
-static void ps2_flush(void) {
+/* Empty the controller's output buffer. Two jobs share this loop and they want
+ * opposite things from a byte that is already there:
+ *
+ * - bring-up: everything waiting was produced before the driver owned the
+ *   ports, so all of it goes (keep_keys == 0);
+ * - after a repair rung: the user may have typed while the watchdog worked,
+ *   and a make code thrown away here is a keystroke that never appears - a
+ *   successful repair then still reads as "the keyboard is half dead"
+ *   (keep_keys != 0).
+ *
+ * Device replies (bit 7 set: 0xFA/0xFE/0xAA/0xEE/0xFC/0xFF) answer commands
+ * already given up on and are dropped either way; 0xE0/0xE1 are extended-key
+ * prefixes and count as keystrokes. A pointer byte dropped in keep mode marks
+ * a gap so the mouse decoder resynchronises instead of taking the rest of a
+ * half packet for a header. */
+static void ps2_flush_keep(int keep_keys) {
   UINT32 guard = 64;
 
-  while (guard-- > 0 && (io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
-    (void)io_in8(PS2_DATA);
+  while (guard-- > 0) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      break;
+    }
+    b = io_in8(PS2_DATA);
+    if (keep_keys == 0) {
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      g_raw_gap = 1u; /* the pointer's packet lost a byte here */
+      continue;
+    }
+    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
+      continue; /* a reply to a command that is already gone */
+    }
+    ps2_ring_store(b, 0u);
+    g_kbd_flush_kept++;
   }
+}
+
+static void ps2_flush(void) { ps2_flush_keep(0); }
+
+/* Open the controller's keyboard port (0xAE). Every byte addressed to the
+ * keyboard *device* has to go out through an open port: with the port closed
+ * (0xAD, a firmware POST, an 0xAE that was itself dropped) a 0x60 write is
+ * not clocked anywhere, the byte simply stays in the controller's input
+ * buffer, and from then on every command - including the 0x60 write that
+ * would clear the keyboard clock gate - times out. That is a keyboard that is
+ * gone until the next reboot, and rung two of the ladder used to walk into it
+ * by writing 0xFF to a port it had not opened.
+ *
+ * 0xAE is idempotent, so the repair path opens the port before every device
+ * byte instead of trusting a state bit that a firmware POST can invalidate
+ * behind the driver's back. Returns 0 when the command byte could not be
+ * written, which is also the signal that says "do not write the data byte". */
+static int ps2_kbd_open(void) {
+  if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+    return 0;
+  }
+  io_wait();
+  return 1;
 }
 
 /* Open the keyboard: 0xAE opens the controller's keyboard port, 0xF4 turns
@@ -736,11 +827,10 @@ static int ps2_kbd_arm(const char *why) {
   UINT8  ack = 0u;
 
   for (attempt = 0; attempt < PS2_TRIES; attempt++) {
-    if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+    if (!ps2_kbd_open()) {
       ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
       continue;
     }
-    io_wait();
     if (!ps2_write(PS2_DEV_ENABLE)) {
       ps2_log(why, "0xF4 dropped (input buffer busy)", 0u, 0);
       continue;
@@ -775,6 +865,13 @@ static int ps2_kbd_arm(const char *why) {
 static int ps2_kbd_alive(void) {
   UINT8 reply = 0u;
 
+  /* The echo is a device byte like any other: sending it through a closed
+   * port is exactly how the controller's input buffer gets wedged, and this
+   * probe runs on every silence window - the one place where that would
+   * happen before any repair rung could have tried to help. */
+  if (!ps2_kbd_open()) {
+    return ND_KBD_CANNOT_ASK;
+  }
   if (!ps2_write(0xEEu)) {
     return ND_KBD_CANNOT_ASK;
   }
@@ -795,11 +892,22 @@ static int ps2_kbd_alive(void) {
 
 /* Ladder rung two: the device's own reset. 0xFF answers 0xFA and then 0xAA
  * when the self-test passes; a device that ignores it is gone, but the re-arm
- * that follows is what actually proves movement. */
+ * that follows is what actually proves movement.
+ *
+ * The port is opened first. 0xFF is a device byte and the controller only
+ * clocks it out while the keyboard port is open; behind a closed port it
+ * occupies the input buffer and the controller then refuses every later
+ * command, including the re-init that would have reopened the port. The old
+ * order - 0xFF straight to 0x60 - turned "the ladder is about to rescue a
+ * silent keyboard" into "no keyboard until reboot". */
 static int ps2_kbd_reset(void) {
   UINT32 attempt;
   UINT8  reply = 0u;
 
+  if (!ps2_kbd_open()) {
+    ps2_log("keyboard reset", "0xAE dropped; 0xFF not sent", 0u, 0);
+    return 0;
+  }
   for (attempt = 0; attempt < PS2_TRIES; attempt++) {
     if (!ps2_write(PS2_DEV_RESET)) {
       ps2_log("keyboard reset", "0xFF dropped (input buffer busy)", 0u, 0);
@@ -847,11 +955,10 @@ static int ps2_kbd_reinit(void) {
   UINT8 cfg = 0u;
   UINT8 want;
 
-  if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+  if (!ps2_kbd_open()) {
     ps2_log("keyboard reinit", "0xAE dropped (input buffer busy)", 0u, 0);
     return 0;
   }
-  io_wait();
   if (!ps2_cmd(PS2_CMD_READ_CFG)) {
     ps2_log("keyboard reinit", "0x20 dropped (input buffer busy)", 0u, 0);
     return 0;
@@ -1109,8 +1216,21 @@ void nd_input_init(void) {
   g_kbd_gaveup = 0u;
   g_kbd_ladder_used = 0u;
   g_kbd_slow_retries = 0u;
+  g_kbd_flush_kept = 0u;
+  g_in_busy = 0u;
+  g_in_busy_total = 0u;
   /* No rung may run until the boot has settled; see nd_kbd_watchdog(). */
   g_kbd_next_retry = sched_ticks() + ND_KBD_GRACE_TICKS;
+  /* The counters above are per bring-up, and this function legitimately runs
+   * twice a boot (boot menu, then the desktop). Without a fingerprint, the
+   * second run makes [NDX] kbd=0 read as "not one byte ever arrived" when it
+   * only means "counting restarted here". */
+  g_init_runs++;
+  kputs("[NDI] init#");
+  ps2_dec(g_init_runs);
+  kputs(" ticks=");
+  ps2_dec((UINT32)sched_ticks());
+  kputs("\n");
   g_diag_pop = 0u;
   {
     UINT32 i;
@@ -2112,6 +2232,12 @@ void nd_input_trace(void) {
   ps2_dec((UINT32)g_kbd_gaveup);
   kputs(" ken=");
   ps2_dec(g_ps2_kbd_enable);
+  kputs(" flk=");
+  ps2_dec(g_kbd_flush_kept); /* keystrokes rescued from a repair's flush */
+  kputs(" ib=");
+  ps2_dec(g_in_busy); /* current run of write timeouts on the input buffer */
+  kputs("/");
+  ps2_dec(g_in_busy_total);
   kputs("\n");
 }
 
@@ -2216,7 +2342,7 @@ static void nd_kbd_watchdog_body(void) {
     ps2_dec(g_kbd_repairs);
     kputs("\n");
     g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard re-arm") != 0 ? 1u : 2u);
-    ps2_flush();
+    ps2_flush_keep(1); /* keep anything typed while the rung ran */
     irq_restore(flags);
     return;
   }
@@ -2229,7 +2355,7 @@ static void nd_kbd_watchdog_body(void) {
     (void)ps2_kbd_reset();
     g_ps2_kbd_enable =
         (UINT8)(ps2_kbd_arm("re-arm after device reset") != 0 ? 1u : 2u);
-    ps2_flush();
+    ps2_flush_keep(1);
     irq_restore(flags);
     return;
   }
@@ -2241,7 +2367,7 @@ static void nd_kbd_watchdog_body(void) {
     (void)ps2_kbd_reinit();
     g_ps2_kbd_enable =
         (UINT8)(ps2_kbd_arm("re-arm after controller re-init") != 0 ? 1u : 2u);
-    ps2_flush();
+    ps2_flush_keep(1);
     irq_restore(flags);
     return;
   }
@@ -2267,7 +2393,7 @@ static void nd_kbd_watchdog_body(void) {
   ps2_dec(g_kbd_slow_retries);
   kputs("\n");
   g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("slow re-arm") != 0 ? 1u : 2u);
-  ps2_flush();
+  ps2_flush_keep(1);
   g_kbd_next_retry = now + ND_KBD_SLOW_TICKS;
   irq_restore(flags);
 }
