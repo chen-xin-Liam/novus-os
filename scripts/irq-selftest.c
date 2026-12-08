@@ -475,15 +475,31 @@ static void test_ps2_bringup(void) {
   CHECK(m_f4 == 3u); /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
   CHECK(g_ps2_kbd_enable == 2u);
 
-  /* 7. Repairs stop being attempted after ND_KBD_REPAIR_MAX: a machine with
-   * no keyboard must not retry forever. `g_kbd_repairs` runs one past the
-   * limit to mark that the give-up line was printed. */
+  /* 7. The ladder is finite and ordered: the remaining re-arms, then one
+   * device reset, then one controller re-init. The old assertion expected a
+   * give-up one past ND_KBD_REPAIR_MAX, i.e. a watchdog that skipped the last
+   * two rungs - that is exactly the behaviour the ladder replaced, so the
+   * suite stayed red after it landed. */
   for (i = 0; i < (ND_KBD_REPAIR_MAX + 1u) * (ND_KBD_SILENT_POLLS + 1u); i++) {
     nd_input_poll();
   }
-  CHECK(g_kbd_repairs == ND_KBD_REPAIR_MAX + 1u);
+  CHECK(g_kbd_repairs == ND_KBD_REPAIR_MAX);
+  CHECK(g_kbd_resets == ND_KBD_RESET_MAX);
+  CHECK(g_kbd_reinits == ND_KBD_REINIT_MAX);
+  CHECK(g_kbd_gaveup == 0u);
+
+  /* 7b. One more silence window spends the ladder: the verdict is printed on
+   * the probe that finds the last rung exhausted, so 0xEE did go out. */
   m_ee = 0;
-  for (i = 0; i < ND_KBD_SILENT_POLLS + 1u; i++) {
+  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
+    nd_input_poll();
+  }
+  CHECK(g_kbd_gaveup == 1u);
+  CHECK(m_ee == 1u);
+
+  /* 7c. After the verdict the probe stays off for the rest of the boot. */
+  m_ee = 0;
+  for (i = 0; i < ND_KBD_SILENT_POLLS + 2u; i++) {
     nd_input_poll();
   }
   CHECK(m_ee == 0u);

@@ -1187,6 +1187,37 @@ const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
  * how a link gets exercised with no network at all. */
 const ABOUT_KEYS: &[u8] = b"<h1>\xe5\xbf\xab\xe6\x8d\xb7\xe9\x94\xae</h1><p>\xe4\xb8\x8b\xe9\x9d\xa2\xe8\xbf\x99\xe4\xba\x9b\xe9\x94\xae\xe5\x9c\xa8\xe4\xbb\xbb\xe4\xbd\x95\xe9\xa1\xb5\xe9\x9d\xa2\xe9\x83\xbd\xe6\x9c\x89\xe6\x95\x88\xe3\x80\x82</p><ul><li>\xe5\x9b\x9e\xe8\xbd\xa6\xef\xbc\x9a\xe5\x89\x8d\xe5\xbe\x80\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80</li><li>Esc\xef\xbc\x9a\xe5\x8f\x96\xe6\xb6\x88\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe7\x9a\x84\xe7\xbc\x96\xe8\xbe\x91\xef\xbc\x8c\xe5\x9b\x9e\xe5\x88\xb0\xe9\xa1\xb5\xe9\x9d\xa2</li><li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xef\xbc\x9a\xe6\xbb\x9a\xe5\x8a\xa8\xe4\xb8\x80\xe8\xa1\x8c</li><li>PgUp / PgDn\xef\xbc\x9a\xe6\x95\xb4\xe5\xb1\x8f\xe7\xbf\xbb\xe9\xa1\xb5</li><li>Home / End\xef\xbc\x9a\xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe</li><li>F5\xef\xbc\x9a\xe9\x87\x8d\xe6\x96\xb0\xe8\xbd\xbd\xe5\x85\xa5\xe5\xbd\x93\xe5\x89\x8d\xe9\xa1\xb5</li><li>\xe5\xb7\xa6\xe5\x8f\xb3\xe9\x94\xae\xef\xbc\x9a\xe5\x90\x8e\xe9\x80\x80 / \xe5\x89\x8d\xe8\xbf\x9b</li><li>\xe7\x82\xb9\xe5\x87\xbb\xe5\xb8\xa6\xe4\xb8\x8b\xe5\x88\x92\xe7\xba\xbf\xe7\x9a\x84\xe6\x96\x87\xe5\xad\x97\xef\xbc\x9a\xe8\xb7\x9f\xe9\x9a\x8f\xe9\x93\xbe\xe6\x8e\xa5</li></ul><p><a href=\x22about:novus\x22>\xe5\x9b\x9e\xe5\x88\xb0\xe5\x86\x85\xe7\xbd\xae\xe9\xa1\xb5\xe9\x9d\xa2</a></p>";
 
+/* "http://host?q" is an ordinary URL: the query hangs off "/" and the server
+ * has to see a request target. split_url() cuts the authority at '/' alone, so
+ * the '?' was read as part of the host name ("8004?probe=1" is not a port) and
+ * the address was refused before a socket was ever opened. Put the implied
+ * path in first; a URL with no room for that one byte was already too long to
+ * be a request. */
+fn insert_root_path(buf: &mut [u8; URL_MAX], n: usize) -> usize {
+    let b = &buf[..n];
+    let start = if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return n;
+    };
+    let mut q = start;
+
+    while q < n && buf[q] != b'/' && buf[q] != b'?' {
+        q += 1;
+    }
+    if q >= n || buf[q] != b'?' {
+        return n; /* the authority is already followed by a path */
+    }
+    if n + 1 >= URL_MAX {
+        return n;
+    }
+    buf.copy_within(q..n, q + 1);
+    buf[q] = b'/';
+    n + 1
+}
+
 fn load(w: &mut wm::Win, p: &mut Page) {
     /* The address is copied out of the page record first: the load then
      * mutates that record (status, detail, scroll) while the parsed host and
@@ -1195,6 +1226,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
+    un = insert_root_path(&mut ubuf, un);
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
 
     p.scroll = 0;
