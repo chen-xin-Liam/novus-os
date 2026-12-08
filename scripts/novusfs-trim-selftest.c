@@ -35,12 +35,27 @@ void kputs_hex(UINT64 v) { (void)v; }
 void *kmalloc(UINT64 size) { return malloc((size_t)size); }
 void kfree(void *p) { free(p); }
 
+/* `count` is a SECTOR count, `sector` a sector offset: the block span is
+ * ceil(count / sectors_per_block). Adding `count` to a block index (the old
+ * form) rejected every access to the last sectors_per_block-1 blocks, so no
+ * host run could ever reach the end of the fake disk. */
+static int stub_range_ok(UINT64 sector, UINTN count) {
+  UINT64 first, span;
+
+  if (count == 0u || sector % NOVUSFS_SECTORS_PER_BLOCK != 0) {
+    return 0;
+  }
+  first = sector / NOVUSFS_SECTORS_PER_BLOCK;
+  span = ((UINT64)count + NOVUSFS_SECTORS_PER_BLOCK - 1u) /
+         NOVUSFS_SECTORS_PER_BLOCK;
+  return first + span <= BLOCKS;
+}
+
 int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
   UINT64 block = sector / NOVUSFS_SECTORS_PER_BLOCK;
 
   (void)d;
-  if (count == 0u || sector % NOVUSFS_SECTORS_PER_BLOCK != 0 ||
-      block + count > BLOCKS) {
+  if (!stub_range_ok(sector, count)) {
     return -1;
   }
   memcpy(buf, medium[block], NOVUSFS_BLOCK_SIZE);
@@ -51,8 +66,7 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
   UINT64 block = sector / NOVUSFS_SECTORS_PER_BLOCK;
 
   (void)d;
-  if (count == 0u || sector % NOVUSFS_SECTORS_PER_BLOCK != 0 ||
-      block + count > BLOCKS) {
+  if (!stub_range_ok(sector, count)) {
     return -1;
   }
   memcpy(medium[block], buf, NOVUSFS_BLOCK_SIZE);
