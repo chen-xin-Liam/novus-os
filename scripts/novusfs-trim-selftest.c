@@ -192,6 +192,9 @@ int main(void) {
   fill(big, BIG_BYTES, 3u);
   memset(medium, 0, sizeof(medium));
   CHECK(novusfs_format(&fs, &dev) == 0);
+  /* format() leaves the volume mounted; mount() refuses a live session so
+   * the scratch buffers of the first one cannot be dropped on the floor. */
+  novusfs_unmount(&fs);
   CHECK(novusfs_mount(&fs, &dev) == 0);
 
   /* 512 KiB file: uses the double-indirect level on this geometry. */

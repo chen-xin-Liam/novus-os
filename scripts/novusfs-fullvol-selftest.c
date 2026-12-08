@@ -165,6 +165,9 @@ int main(void) {
   novusfs_inode_t in;
 
   CHECK(novusfs_format(&fs, &dev) == 0);
+  /* format() leaves the volume mounted; mount() refuses a live session so
+   * the scratch buffers of the first one cannot be dropped on the floor. */
+  novusfs_unmount(&fs);
   CHECK(novusfs_mount(&fs, &dev) == 0);
   free0 = novusfs_balloc_free_count(&fs);
   CHECK(free0 != 0u);

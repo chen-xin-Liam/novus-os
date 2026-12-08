@@ -24,6 +24,10 @@ static int fail_block;
 } while (0)
 
 void kputs(const char *s) { (void)s; }
+/* wal.c prints recovery diagnostics with kputs_hex(); without this stub the
+ * script did not even link ("undefined reference to kputs_hex"), so this
+ * recovery case had never actually run. */
+void kputs_hex(UINT64 v) { (void)v; }
 UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   UINT32 crc = ~seed;
   while (len-- != 0) {

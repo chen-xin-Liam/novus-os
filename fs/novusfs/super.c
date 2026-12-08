@@ -242,6 +242,16 @@ int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
   if (fs == NULL || dev == NULL) {
     return -1;
   }
+  /* The memset below would drop the scratch buffers of a session that is
+   * still live (novusfs_format() leaves the volume mounted) and the caller
+   * would leak them - 16 KiB every time, on a kernel heap that a repeated
+   * "format, then mount" sequence would eat. Refuse instead: an unmount is
+   * the only way one session ends, and that also keeps two buffer sets from
+   * ever pointing at the same device. */
+  if (fs->mounted) {
+    kputs("[NOVS] WARN mount refused: filesystem is still mounted\n");
+    return -1;
+  }
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
   total_blocks = dev->sector_count / NOVUSFS_SECTORS_PER_BLOCK;

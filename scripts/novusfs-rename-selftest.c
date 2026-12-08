@@ -252,6 +252,9 @@ int main(void) {
   fill(big, BIG_BYTES, 3u);
   fill(src, SRC_BYTES, 11u);
   CHECK(novusfs_format(&fs, &dev) == 0);
+  /* format() leaves the volume mounted; mount() refuses a live session so
+   * the scratch buffers of the first one cannot be dropped on the floor. */
+  novusfs_unmount(&fs);
   CHECK(novusfs_mount(&fs, &dev) == 0);
   free0 = novusfs_balloc_free_count(&fs);
   CHECK(free0 != 0u);

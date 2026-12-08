@@ -129,17 +129,17 @@ int novusfs_format(novusfs_fs_t *fs, blkdev_t *dev) {
   ino = novusfs_inode_alloc(fs, NOVUSFS_IDIR);
   if (ino == 0) {
     kputs("[NOVS] ERROR root inode allocation failed\n");
-    return -1;
+    goto failed;
   }
   if (novusfs_inode_read(fs, ino, &root) != 0) {
-    return -1;
+    goto failed;
   }
   if (novusfs_dir_init(fs, &root, ino, 0) != 0) {
     kputs("[NOVS] ERROR root directory init failed\n");
-    return -1;
+    goto failed;
   }
   if (novusfs_inode_write(fs, &root) != 0) {
-    return -1;
+    goto failed;
   }
   fs->sb.root_inode = ino;
   /* Seed the standard root tree before the superblock is flushed. All
@@ -147,9 +147,20 @@ int novusfs_format(novusfs_fs_t *fs, blkdev_t *dev) {
    * image builder, on a freshly installed disk and on the selftest ramdisk. */
   if (novusfs_seed_root(fs) != 0) {
     kputs("[NOVS] ERROR root layout seed failed\n");
-    return -1;
+    goto failed;
   }
-  return novusfs_super_flush(fs);
+  if (novusfs_super_flush(fs) != 0) {
+    goto failed;
+  }
+  return 0;
+
+failed:
+  /* format_layout() already allocated the scratch buffers and marked the
+   * volume mounted. Leaving that behind at -1 hands the caller a struct that
+   * still owns 16 KiB of heap, and a later mount() on it would fail as
+   * "still mounted" instead of saying what really happened. */
+  novusfs_unmount(fs);
+  return -1;
 }
 
 int novusfs_mount(novusfs_fs_t *fs, blkdev_t *dev) {
