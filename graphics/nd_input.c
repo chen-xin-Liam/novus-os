@@ -213,11 +213,23 @@ static UINT8  g_mouse_pkt_len = 3u; /* the standard three-byte packet until
                                        * can arrive before nd_input_init() runs,
                                        * and a width of zero decoded every byte
                                        * as a complete one-byte packet */
-/* B-45: 0 = the keyboard never answered its own 0xF4, 1 = it did, 2 = it
- * answered with something other than 0xFA. Distinct from `g_ps2_irq` and from
- * `g_stat_kbd`: "the interface is enabled and no byte ever arrived" is the
- * shape a scanning-disabled keyboard has, and it needs its own bit. */
+/* B-45: 0 = not tried yet, 1 = the device acknowledged 0xF4, 2 = it never did
+ * (dropped command, silence, or an unexpected reply). Distinct from
+ * `g_ps2_irq` and from `g_stat_kbd`: "the interface is enabled and no byte
+ * ever arrived" is the shape a scanning-disabled keyboard has, and it needs
+ * its own bit. */
 static UINT8  g_ps2_kbd_enable;
+/* Keyboard watchdog. A keyboard that acknowledged 0xF4 can still fall silent
+ * later (firmware re-runs its own POST, a hot-plug event closes the port, a
+ * dropped re-arm at resume), and the only symptom is that no byte ever
+ * arrives again. After this many poll passes without a byte the keyboard is
+ * probed with the 0xEE echo; silence triggers a re-arm, at most
+ * ND_KBD_REPAIR_MAX times per boot so a machine with no keyboard at all does
+ * not spend the session retrying. */
+#define ND_KBD_SILENT_POLLS 600u
+#define ND_KBD_REPAIR_MAX   3u
+static UINT32 g_kbd_silent;   /* poll passes since the last keyboard byte */
+static UINT32 g_kbd_repairs;  /* re-arms performed after bring-up */
 static UINT32 g_diag_frames;  /* arbitration frames that carried movement */
 static UINT32 g_diag_pkt_ok;  /* complete PS/2 mouse packets decoded */
 static UINT32 g_diag_pkt_bad; /* resyncs: bytes that could not form a packet */
@@ -503,18 +515,27 @@ static int ps2_read_byte(UINT8 *out, UINT8 aux_only, UINT32 spins) {
   return 0;
 }
 
-static void ps2_cmd(UINT8 cmd) {
-  if (ps2_wait_in()) {
-    io_out8(PS2_CMD, cmd);
-    io_wait(); /* the 8042 needs a settling delay between bytes */
+/* Both writers used to be void: when the command buffer stayed full for the
+ * whole wait they returned without writing and without a trace. 0xAD/0xAE/
+ * 0xF4 are the bytes that decide whether the keyboard reports at all, so a
+ * silently dropped one leaves a dead keyboard and a log that says nothing.
+ * They now report whether the byte actually went out. */
+static int ps2_cmd(UINT8 cmd) {
+  if (!ps2_wait_in()) {
+    return 0;
   }
+  io_out8(PS2_CMD, cmd);
+  io_wait(); /* the 8042 needs a settling delay between bytes */
+  return 1;
 }
 
-static void ps2_write(UINT8 data) {
-  if (ps2_wait_in()) {
-    io_out8(PS2_DATA, data);
-    io_wait();
+static int ps2_write(UINT8 data) {
+  if (!ps2_wait_in()) {
+    return 0;
   }
+  io_out8(PS2_DATA, data);
+  io_wait();
+  return 1;
 }
 
 static void ps2_flush(void) {
@@ -523,6 +544,71 @@ static void ps2_flush(void) {
   while (guard-- > 0 && (io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
     (void)io_in8(PS2_DATA);
   }
+}
+
+/* Open the keyboard: 0xAE opens the controller's keyboard port, 0xF4 turns
+ * scanning on inside the device. Both are one-shot bytes and either one can
+ * be lost - the 8042 input buffer may still be full (command dropped), or a
+ * device that came out of reset at 0xF5 answers nothing at all. A single lost
+ * ACK used to leave a keyboard that reports nothing for the rest of the boot
+ * while every other 8042 command still ACKs, which reads exactly like "the
+ * keyboard stopped working until a reboot". Retry the pair and report every
+ * attempt that does not land. Returns 1 when the device acknowledged 0xF4. */
+static int ps2_kbd_arm(const char *why) {
+  UINT32 attempt;
+  UINT8  ack = 0u;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (!ps2_cmd(PS2_CMD_ENABLE_K)) {
+      ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    io_wait();
+    if (!ps2_write(PS2_DEV_ENABLE)) {
+      ps2_log(why, "0xF4 dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (ps2_read_byte(&ack, 0u, PS2_TMO_CMD) == 0) {
+      ps2_log(why, "no reply", 0u, 0);
+      continue;
+    }
+    if (ack == PS2_ACK) {
+      ps2_log(why, attempt == 0u ? "ACK" : "ACK after retry", ack, 1);
+      return 1;
+    }
+    ps2_log(why, ack == PS2_RESEND ? "resend requested" : "unexpected", ack, 1);
+    if (ack != PS2_RESEND) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+/* B-45 echo probe: a keyboard that answers 0xEE is alive and simply has
+ * nothing to report, which is what an idle desktop looks like. Silence means
+ * the device stopped scanning (or the port was closed under it) and only a
+ * re-arm brings it back. Runs with interrupts parked so a live IRQ1 handler
+ * cannot steal the reply out of the output buffer. A late 0xEE that reaches
+ * the decoder instead is harmless: set 1 has no make code for it. */
+static int ps2_kbd_alive(void) {
+  UINT8 reply = 0u;
+
+  if (!ps2_write(0xEEu)) {
+    return 1; /* could not even ask: not evidence of a dead device */
+  }
+  if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+    return 0;
+  }
+  if (reply == 0xEEu) {
+    return 1;
+  }
+  if (reply != PS2_ACK) {
+    return 1; /* the device spoke, even if not with the echo */
+  }
+  if (ps2_read_byte(&reply, 0u, PS2_TMO_CMD) == 0) {
+    return 1; /* ACKed but the echo was lost: alive */
+  }
+  return 1;
 }
 
 /* One byte through the 8042 gate to the mouse, plus its acknowledgement.
@@ -747,6 +833,9 @@ void nd_input_init(void) {
   g_ps2_cfg = 0xFFu;
   g_ps2_irq = 0u;
   g_ps2_enable = 0u;
+  g_ps2_kbd_enable = 0u;
+  g_kbd_silent = 0u;
+  g_kbd_repairs = 0u;
   g_diag_pop = 0u;
   {
     UINT32 i;
@@ -899,44 +988,51 @@ void nd_input_init(void) {
       }
     }
 
-    ps2_cmd(PS2_CMD_ENABLE_K);
     /* B-45: enabling the 8042's keyboard *interface* (0xAE) says nothing to
      * the keyboard itself. A device that firmware left at 0xF5 keeps scanning
      * off and never sends a byte - on the board that reported
      * "aux_bytes=0 kbd_bytes=0 pkts=0" that is indistinguishable from a
      * keyboard that is not there, because every 8042 command still ACKs.
      * Linux's atkbd sends 0xF4 for exactly this reason after its own
-     * self-test. */
-    ps2_write(PS2_DEV_ENABLE);
-    {
-      UINT8 ack = 0u;
-
-      if (ps2_read_byte(&ack, 0u, PS2_TMO_CMD) == 0) {
-        ps2_log("keyboard enable (0xF4)", "no reply", 0u, 0);
-        g_ps2_kbd_enable = 0u;
-      } else if (ack == PS2_ACK) {
-        ps2_log("keyboard enable (0xF4)", "ACK", ack, 1);
-        g_ps2_kbd_enable = 1u;
-      } else {
-        ps2_log("keyboard enable (0xF4)", "unexpected", ack, 1);
-        g_ps2_kbd_enable = 2u;
-      }
-    }
+     * self-test. Both bytes are retried inside ps2_kbd_arm(). */
+    g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard enable (0xAE/0xF4)") != 0
+                                   ? 1u
+                                   : 2u);
     ps2_flush(); /* drop reports queued while the interrupt lines were off */
 
-    if (cfg_valid != 0 &&
-        irq_register(1u, 0u, ps2_irq, NULL, "ps2-keyboard") >= 0 &&
-        irq_register(12u, 0u, ps2_irq, NULL, "ps2-mouse") >= 0) {
-      cfg = (UINT8)((cfg | 0x47u) & 0xC7u);
-      ps2_cmd(PS2_CMD_WRITE_CFG);
-      ps2_write(cfg);
-      ps2_log("IRQ enable", "config", cfg, 1);
-      g_ps2_irq = 1u;
-      kputs("[PS2] keyboard IRQ1 + mouse IRQ12 enabled\n");
+    /* One IRQ line failing must not take the other with it: on boards whose
+     * ACPI marks IRQ12 level-triggered the aux registration is refused, and
+     * the old code then unregistered the keyboard's IRQ1 as well, killing a
+     * working keyboard to punish a mouse. */
+    if (cfg_valid != 0) {
+      int kbd_irq = irq_register(1u, 0u, ps2_irq, NULL, "ps2-keyboard");
+      int aux_irq = irq_register(12u, 0u, ps2_irq, NULL, "ps2-mouse");
+
+      if (aux_irq < 0) {
+        (void)irq_unregister(12u, ps2_irq, NULL);
+        kputs("[PS2] WARN mouse IRQ12 unavailable; keyboard IRQ1 kept\n");
+        /* bit0 keyboard IRQ, bit2 system flag, bit6 translation; bit1 (mouse
+         * IRQ) stays clear because nothing is behind it. */
+        cfg = (UINT8)((cfg | 0x45u) & 0xC7u);
+      } else {
+        cfg = (UINT8)((cfg | 0x47u) & 0xC7u);
+      }
+      if (kbd_irq >= 0) {
+        if (!ps2_cmd(PS2_CMD_WRITE_CFG) || !ps2_write(cfg)) {
+          ps2_log("IRQ enable", "config write dropped", 0u, 0);
+        }
+        ps2_log("IRQ enable", "config", cfg, 1);
+        g_ps2_irq = (UINT8)(aux_irq >= 0 ? 1u : 2u);
+        kputs("[PS2] keyboard IRQ1 enabled");
+        kputs(aux_irq >= 0 ? " + mouse IRQ12\n" : ", mouse IRQ12 missing\n");
+      } else {
+        (void)irq_unregister(12u, ps2_irq, NULL);
+        kputs("[PS2] WARN keyboard IRQ1 unavailable: polling only\n");
+      }
     } else {
       (void)irq_unregister(1u, ps2_irq, NULL);
       (void)irq_unregister(12u, ps2_irq, NULL);
-      kputs("[PS2] WARN PS/2 IRQ unavailable: input disabled\n");
+      kputs("[PS2] WARN config byte unreadable: PS/2 IRQ not enabled\n");
     }
     irq_restore(ps2_flags);
   }
@@ -1531,6 +1627,10 @@ void nd_input_report(void) {
   ps2_dec(g_stat_aux);
   kputs(" kbd_bytes=");
   ps2_dec(g_stat_kbd);
+  kputs(" kbd_en=");
+  ps2_dec(g_ps2_kbd_enable);
+  kputs(" kbd_fix=");
+  ps2_dec(g_kbd_repairs);
   kputs(" pkts=");
   ps2_dec(g_diag_pkt_ok);
   kputs(" bad=");
@@ -1553,6 +1653,51 @@ int nd_input_pointer_missing(void) {
 
   usb_hid_stats(&mice, 0);
   return (g_ps2_reset != 1u && mice == 0u) ? 1 : 0;
+}
+
+/* Bring back a keyboard that stopped reporting. Runs once every
+ * ND_KBD_SILENT_POLLS passes with no byte at all: an idle keyboard still
+ * answers 0xEE, so the echo separates "nobody is typing" from "the device is
+ * not scanning" without re-arming on every quiet desktop. The probe is only
+ * sent when the output buffer is empty, so it cannot swallow a scan code that
+ * is already waiting. */
+static void nd_kbd_watchdog(void) {
+  UINT64 flags;
+
+  if (g_ps2_ctl != 1u) {
+    return;
+  }
+  if (g_kbd_silent < ND_KBD_SILENT_POLLS) {
+    return;
+  }
+  g_kbd_silent = 0u;
+  if (g_kbd_repairs > ND_KBD_REPAIR_MAX) {
+    return; /* gave up on this boot: no more probes, no more re-arms */
+  }
+  flags = irq_save();
+  if ((io_in8(PS2_STATUS) & PS2_ST_OUT_FULL) != 0u) {
+    irq_restore(flags);
+    return; /* a byte is already waiting: the keyboard is alive */
+  }
+  if (ps2_kbd_alive()) {
+    irq_restore(flags);
+    return;
+  }
+  if (g_kbd_repairs >= ND_KBD_REPAIR_MAX) {
+    g_kbd_repairs = ND_KBD_REPAIR_MAX + 1u; /* one line, then stay quiet */
+    kputs("[PS2] keyboard still silent after ");
+    ps2_dec(ND_KBD_REPAIR_MAX);
+    kputs(" re-arms; leaving it alone (0xEE unanswered)\n");
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_repairs++;
+  kputs("[PS2] keyboard silent (0xEE unanswered), re-arm #");
+  ps2_dec(g_kbd_repairs);
+  kputs("\n");
+  g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("keyboard re-arm") != 0 ? 1u : 2u);
+  ps2_flush();
+  irq_restore(flags);
 }
 
 /* Copy and release each raw slot with interrupts briefly masked, then
@@ -1629,6 +1774,14 @@ void nd_input_poll(void) {
   } else {
     g_mouse_stall++;
   }
+  /* A keyboard byte resets the silence counter; the watchdog then only fires
+   * on a keyboard that has genuinely stopped delivering. */
+  if (kbd_bytes != 0u) {
+    g_kbd_silent = 0u;
+  } else if (g_ps2_ctl == 1u) {
+    g_kbd_silent++;
+  }
+  nd_kbd_watchdog();
   /* (a) Bytes that reached the decoder and what they became. kbd=N without a
    * matching (c) pop line means the decoder is fine and the queue side is
    * not; aux=N with pkts=0 means a packet never completed. */
