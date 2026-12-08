@@ -178,12 +178,17 @@ _Static_assert(sizeof(user_update_info_t) == 84u, "update info ABI drift");
 #define NOVU_HTTP_GET  0u
 #define NOVU_HTTP_HEAD 1u
 #define NOVU_HTTP_POST 2u
+/* Transport flags carried in `reserved`. With no flag the request is TLS
+ * (https://, port 443 by default); NOVU_HTTP_FLAG_PLAIN sends the same GET over
+ * bare TCP (http://, port 80 by default) and skips the trust-anchor check,
+ * because there is no certificate to verify. */
+#define NOVU_HTTP_FLAG_PLAIN 0x01u
 typedef struct __attribute__((packed)) {
     char   host[128];
     char   path[192];
     UINT16 port;
     UINT8  method;
-    UINT8  reserved;
+    UINT8  reserved;   /* NOVU_HTTP_FLAG_* */
     UINT64 range_start;
     UINT32 range_len;
     UINT32 response_cap;

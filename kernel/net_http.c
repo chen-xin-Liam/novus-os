@@ -137,15 +137,30 @@ static int io_recv(void *ctx, UINT8 *buf, UINT32 max) {
   }
 }
 
+/* Request line + Host header. `port` goes into the Host header only when it is
+ * not the scheme's default: HTTP/1.0 lets a client omit it, but a server on a
+ * non-standard port is entitled to reject a request whose Host disagrees with
+ * the socket it arrived on, and virtual hosts key off exactly this string. */
 static int build_request(char *req, UINT32 cap, const char *host,
-                         const char *path) {
+                         const char *path, UINT16 port, UINT16 dflt_port) {
   UINT32 n = 0;
   const char *p;
+  char digits[6];
+  UINT32 nd = 0;
+  UINT16 v = port;
 
   for (p = "GET "; *p != 0 && n < cap; p++) req[n++] = *p;
   for (p = (path && *path) ? path : "/"; *p != 0 && n < cap; p++) req[n++] = *p;
   for (p = " HTTP/1.0\r\nHost: "; *p != 0 && n < cap; p++) req[n++] = *p;
   for (p = host; *p != 0 && n < cap; p++) req[n++] = *p;
+  if (port != dflt_port && port != 0u) {
+    if (n < cap) req[n++] = ':';
+    while (v > 0u && nd < sizeof(digits)) {
+      digits[nd++] = (char)('0' + (v % 10u));
+      v = (UINT16)(v / 10u);
+    }
+    while (nd > 0u && n < cap) req[n++] = digits[--nd];
+  }
   for (p = "\r\nConnection: close\r\n\r\n"; *p != 0 && n < cap; p++) req[n++] = *p;
   return (int)n;
 }
@@ -154,7 +169,7 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap) {
   tls_io io;
   char req[256];
-  UINT32 off = 0, spins = 0, rl;
+  UINT32 off = 0, rl;
   int rc, got, mode;
 
   if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
@@ -179,13 +194,25 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
   /* Drive the network here too: the probe may run before the scheduler's tick
    * starts pumping net_tick(), and the 3-way handshake only completes once
    * net_tick() processes the peer's SYN-ACK. Without this the connection would
-   * never reach OPEN and the TLS client would fail before sending anything. */
-  while (net_tcp_phase() == NET_TCP_WAIT) {
-    net_tick();
-    sched_yield();
-    if (++spins > 2000000u) {
-      net_tcp_close();
-      return -1;
+   * never reach OPEN and the TLS client would fail before sending anything.
+   * Bounded by the clock rather than by a spin count: the count made the
+   * patience of a fetch depend on how fast the host happens to be, so a slow
+   * machine (or an ARP miss that needs the tick's retransmit) gave up early. */
+  {
+    UINT64 give_up = cpu_uptime_us() + 5000000ull;
+
+    while (net_tcp_phase() == NET_TCP_WAIT) {
+      UINT64 now = cpu_uptime_us();
+      net_tick();
+      net_tcp_kick(now);   /* the tick's own retry cannot fire here */
+      sched_yield();
+      if (now > give_up) {
+        kputs("[HTTP] tls connect timeout txrc=");
+        kputs_hex((UINT64)(UINT32)net_tcp_tx_rc());
+        kputs("\n");
+        net_tcp_close();
+        return -1;
+      }
     }
   }
   if (net_tcp_phase() != NET_TCP_OPEN) {
@@ -208,13 +235,18 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
       if (net_tcp_open(ip, port, (const UINT8 *)0, 0) != 0) {
         return -1;
       }
-      spins = 0;
-      while (net_tcp_phase() == NET_TCP_WAIT) {
-        net_tick();
-        sched_yield();
-        if (++spins > 2000000u) {
-          net_tcp_close();
-          return -1;
+      {
+        UINT64 give_up = cpu_uptime_us() + 5000000ull;
+
+        while (net_tcp_phase() == NET_TCP_WAIT) {
+          UINT64 tick_now = cpu_uptime_us();
+          net_tick();
+          net_tcp_kick(tick_now);
+          sched_yield();
+          if (tick_now > give_up) {
+            net_tcp_close();
+            return -1;
+          }
         }
       }
       if (net_tcp_phase() != NET_TCP_OPEN) {
@@ -232,7 +264,8 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
     }
   }
 
-  rl = (UINT32)build_request(req, sizeof(req), host, path);
+  rl = (UINT32)build_request(req, sizeof(req), host, path, port,
+                             (UINT16)NET_HTTP_PORT_TLS);
   if (mode == 1) {
     rc = tls13_client_write(&g_tls13, (const UINT8 *)req, rl);
   } else {
@@ -256,6 +289,106 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
       break;
     }
     off += (UINT32)got;
+  }
+  net_tcp_close();
+  return (int)off;
+}
+
+/* Plain HTTP/1.0 GET over bare TCP: the same request bytes https_get builds,
+ * sent without a handshake. There is no certificate and therefore nothing to
+ * verify, so this path deliberately does not look at g_nroots - that check
+ * belongs to TLS only, and applying it here is what made http:// unreachable. */
+int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
+             UINT8 *out, UINT32 cap) {
+  char req[288];
+  UINT32 off = 0, rl;
+
+  if (out == (UINT8 *)0 || cap == 0u || host == (const char *)0 ||
+      port == 0u || ip == 0u) {
+    return -1;
+  }
+
+  net_tcp_close();
+  if (net_tcp_open(ip, port, (const UINT8 *)0, 0) != 0) {
+    kputs("[HTTP] tcp open refused\n");
+    return -1;
+  }
+  /* Same reason as https_get: the handshake only completes when net_tick()
+   * sees the SYN-ACK, and the caller may not be inside a tick yet. */
+  {
+    UINT64 give_up = cpu_uptime_us() + 5000000ull;
+
+    while (net_tcp_phase() == NET_TCP_WAIT) {
+      UINT64 now = cpu_uptime_us();
+      net_tick();
+      net_tcp_kick(now);
+      sched_yield();
+      if (now > give_up) {
+        UINT8 mac[6];
+        kputs("[HTTP] connect timeout txrc=");
+        kputs_hex((UINT64)(UINT32)net_tcp_tx_rc());
+        kputs(" gw_arp=");
+        kputs_dec((UINT64)(net_arp_lookup(net_cfg()->gw, mac) ? 1 : 0));
+        kputs("\n");
+        net_tcp_close();
+        return -1;
+      }
+    }
+  }
+  if (net_tcp_phase() != NET_TCP_OPEN) {
+    kputs("[HTTP] connect failed\n");
+    net_tcp_close();
+    return -1;
+  }
+
+  rl = (UINT32)build_request(req, sizeof(req), host, path, port,
+                             (UINT16)NET_HTTP_PORT_PLAIN);
+  if (net_tcp_send((const UINT8 *)req, rl) != 0) {
+    kputs("[HTTP] send failed\n");
+    net_tcp_close();
+    return -1;
+  }
+  net_tick(); /* push the request out before waiting for the reply */
+
+  {
+    /* Idle deadline rather than a spin count: bytes reset it, so a slow link
+     * still delivers a large body while a dead peer is dropped in ~5 s. */
+    UINT64 idle_until = cpu_uptime_us() + 5000000ull;
+
+    for (;;) {
+      UINT32 avail = net_tcp_rx_len();
+
+      if (avail > 0u) {
+        const UINT8 *src = net_tcp_rx_data();
+        UINT32 take = (avail < cap - off) ? avail : (cap - off);
+        UINT32 i;
+
+        for (i = 0; i < take; i++) {
+          out[off + i] = src[i];
+        }
+        net_tcp_consume(take);
+        off += take;
+        idle_until = cpu_uptime_us() + 5000000ull;
+        if (off >= cap) {
+          break;
+        }
+        continue;
+      }
+      /* Drain before looking at the phase: the last segment and the FIN can be
+       * processed by the same tick, and returning early would drop the body. */
+      if (net_tcp_phase() == NET_TCP_FAIL || net_tcp_phase() == NET_TCP_IDLE ||
+          net_tcp_phase() == NET_TCP_CLOSED) {
+        break;
+      }
+      net_tick();
+      sched_yield();
+      if (cpu_uptime_us() > idle_until) {
+        kputs("[HTTP] body timeout rx=");
+        kputs_dec(net_tcp_rx_len());
+        kputs("\n");
+        break;
+      }
+    }
   }
   net_tcp_close();
   return (int)off;

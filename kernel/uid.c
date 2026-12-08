@@ -79,6 +79,16 @@ UINT32 uid_caps_for(const char *name) {
       name[4] == 's' && name[5] == 'd' && name[6] == '\0') {
     return caps | UID_CAP_UPDATE | UID_CAP_NET;
   }
+  /* The browser is the desktop's window onto the network: SYS_HTTPS is its
+   * only transport, and without NET every address it is asked for was refused
+   * by the service layer before the request was even built - the page could
+   * only render "connection failed", for http and https alike, on every
+   * machine. SYS_HTTPS is still capability-checked per call; this only says
+   * which program is allowed to make that call at all. */
+  if (name[0] == 'b' && name[1] == 'r' && name[2] == 'o' && name[3] == 'w' &&
+      name[4] == 's' && name[5] == 'e' && name[6] == 'r' && name[7] == '\0') {
+    return caps | UID_CAP_NET;
+  }
   /* A Win32 compatibility image may only reach its own gate. */
   if (name[0] == 'w' && name[1] == 'i' && name[2] == 'n' && name[3] == '3' &&
       name[4] == '2') {

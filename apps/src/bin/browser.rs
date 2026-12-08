@@ -35,7 +35,8 @@ const MAX_LINES: usize = 700;
 const URL_MAX: usize = 200;
 
 /* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 340 bytes,
- * the host and path NUL-terminated inside their arrays. */
+ * the host and path NUL-terminated inside their arrays. `reserved` carries
+ * NOVU_HTTP_FLAG_PLAIN for an http:// target. */
 #[repr(C, packed)]
 struct HttpsReq {
     host: [u8; 128],
@@ -47,6 +48,11 @@ struct HttpsReq {
     range_len: u32,
     response_cap: u32,
 }
+
+/* NOVU_HTTP_FLAG_PLAIN: bare TCP, no TLS, no trust anchor. */
+const HTTP_FLAG_PLAIN: u8 = 0x01;
+const PORT_HTTPS: u16 = 443;
+const PORT_HTTP: u16 = 80;
 
 /* The app has one page open; keeping the buffers static keeps a 16 KB
  * response off the small user stack. */
@@ -162,13 +168,13 @@ fn copy_str(dst: &mut [u8], s: &str) -> usize {
 
 /* ---- transport --------------------------------------------------------- */
 
-fn fetch(host: &str, path: &str, out: &mut [u8]) -> i64 {
+fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     let mut req = HttpsReq {
         host: [0; 128],
         path: [0; 192],
-        port: 443,
+        port,
         method: 0, /* NOVU_HTTP_GET */
-        reserved: 0,
+        reserved: if tls { 0 } else { HTTP_FLAG_PLAIN },
         range_start: 0,
         range_len: 0,
         response_cap: out.len() as u32,
@@ -183,21 +189,47 @@ fn fetch(host: &str, path: &str, out: &mut [u8]) -> i64 {
               out.len() as u64, 0)
 }
 
-/* "https://host[:port]/path" -> (host, path). The transport is TLS only, so a
- * bare host is read as https and an http:// URL is refused by the caller. */
-fn split_url(url: &str) -> Option<(&str, &str)> {
-    let rest = url.strip_prefix("https://")?;
+/* "http://host[:port]/path" or "https://host[:port]/path" -> (host, path,
+ * port, tls). A bare host is refused: the scheme decides both the default port
+ * and whether a certificate is expected, so guessing it would silently pick a
+ * transport the user did not ask for. */
+fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
+    let (rest, tls, dport) = if let Some(r) = url.strip_prefix("https://") {
+        (r, true, PORT_HTTPS)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (r, false, PORT_HTTP)
+    } else {
+        return None;
+    };
     let end = rest.find('/').unwrap_or(rest.len());
-    let host = &rest[..end];
+    let auth = &rest[..end];
     let path = if end < rest.len() { &rest[end..] } else { "/" };
 
-    if host.is_empty() || host.contains(':') {
-        /* An explicit port would need the port field; the ABI carries one but
-         * nothing in the UI offers changing it, so refuse instead of quietly
-         * connecting to 443. */
+    if auth.is_empty() {
         return None;
     }
-    Some((host, path))
+    let (host, port) = match auth.rfind(':') {
+        Some(c) => {
+            let h = &auth[..c];
+            let p = &auth[c + 1..];
+            if h.is_empty() || p.is_empty() || p.len() > 5 {
+                return None;
+            }
+            let mut v: u16 = 0;
+            for b in p.as_bytes() {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                v = v.checked_mul(10)?.checked_add((b - b'0') as u16)?;
+            }
+            if v == 0 {
+                return None; /* port 0 is not a connectable port */
+            }
+            (h, v)
+        }
+        None => (auth, dport),
+    };
+    Some((host, path, port, tls))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -750,9 +782,9 @@ fn digits(mut v: u64, out: &mut [u8]) -> usize {
 
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
 <p>\xe8\xbf\x99\xe6\x98\xaf Novus OS \xe7\x9a\x84\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\xe3\x80\x82\
-\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe8\xbe\x93\xe5\x85\xa5 https:// \xe5\xbc\x80\xe5\xa4\xb4\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80\xef\xbc\x8c\
+\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe8\xbe\x93\xe5\x85\xa5 http:// \xe6\x88\x96 https:// \xe5\xbc\x80\xe5\xa4\xb4\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80\xef\xbc\x8c\
 \xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\x8d\xb3\xe5\x8f\xaf\xe3\x80\x82</p>\
-<ul><li>SYS_HTTPS \xe8\xb4\x9f\xe8\xb4\xa3 DNS \xe3\x80\x81 TLS \xe4\xb8\x8e\xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x91\xe9\x80\x81\xef\xbc\x9b</li>\
+<ul><li>SYS_HTTPS \xe8\xb4\x9f\xe8\xb4\xa3 DNS \xe3\x80\x81TLS\xef\xbc\x88https\xef\xbc\x89\xe6\x88\x96\xe6\x98\x8e\xe6\x96\x87 HTTP\xef\xbc\x88http\xef\xbc\x89\xe4\xb8\x8e\xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x91\xe9\x80\x81\xef\xbc\x9b</li>\
 <li>\xe6\x9c\xac\xe9\xa1\xb5\xe5\xb1\x95\xe5\xbc\x80\xe5\xb1\x82\xe5\x9c\xa8\xe5\xba\x94\xe7\x94\xa8\xe5\x86\x85\xef\xbc\x9a\xe7\x8a\xb6\xe6\x80\x81\xe8\xa1\x8c\xe3\x80\x81 chunked \xe8\xa7\xa3\xe7\xa0\x81\xe3\x80\x81 HTML \xe5\x88\xb0\xe6\x96\x87\xe6\x9c\xac\xe3\x80\x81\xe6\x8d\xa2\xe8\xa1\x8c\xe3\x80\x82</li>\
 <li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xef\xbc\x8c Home / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xe3\x80\x82</li>\
 <li>\xe5\xb7\xa5\xe5\x85\xb7\xe6\xa0\x8f\xe7\x9a\x84 &lt; &gt; \xe6\x88\x96\xe5\xb7\xa6\xe5\x8f\xb3\xe9\x94\xae\xe5\x9b\x9e\xe9\x80\x80\xe4\xb8\x8e\xe5\x89\x8d\xe8\xbf\x9b\xe3\x80\x82</li></ul>\
@@ -786,14 +818,14 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         p.nlines = wrap(w, &t[..tl], body_w());
         return;
     }
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
         p.ok = false;
-        p.status = ui::l("仅支持 https://", "Only https:// is supported");
+        p.status = ui::l("请输入 http:// 或 https:// 地址", "Type an http:// or https:// address");
         set_detail(p, "");
         p.nlines = 0;
         return;
     }
-    let Some((host, path)) = split_url(url) else {
+    let Some((host, path, port, tls)) = split_url(url) else {
         p.ok = false;
         p.status = ui::l("地址无法解析", "Cannot parse that address");
         set_detail(p, "");
@@ -806,7 +838,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     draw(w, p);
 
     let buf = raw();
-    let rc = fetch(host, path, buf);
+    let rc = fetch(host, path, port, tls, buf);
 
     if rc < 0 {
         p.ok = false;
@@ -1128,7 +1160,8 @@ pub extern "C" fn _start() -> ! {
                             if let Some((_, _, li)) = link_in_line(s, len) {
                                 let u = link_url(li as usize);
                                 let abs = u.starts_with(b"about:")
-                                    || u.starts_with(b"https://");
+                                    || u.starts_with(b"https://")
+                                    || u.starts_with(b"http://");
                                 if abs {
                                     tlen = u.len().min(URL_MAX - 1);
                                     target[..tlen].copy_from_slice(&u[..tlen]);

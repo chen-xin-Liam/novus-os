@@ -1067,18 +1067,21 @@ static void sys_https_call(trap_frame_t *f) {
   user_https_req_t req;
   UINT32 ip = 0, part = 0, dots = 0, i;
   UINT32 cap;
-  int ok = 1, rc;
+  UINT16 dport;
+  int ok = 1, rc, plain;
 
+  kputs("[HTTP] enter\n");
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    kputs("[HTTP] bad request copy\n");
     f->rax = (UINT64)-1;
     return;
-  }
-  /* Both strings are fixed-size fields, and the parser below walks `host`
+  }  /* Both strings are fixed-size fields, and the parser below walks `host`
    * until it meets a NUL. A copy that used up the whole field has no
    * terminator inside it, so accepting it means reading past the struct -
    * and `https_get` would then send those bytes as the SNI name. */
   if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
       bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
+    kputs("[HTTP] unterminated host/path\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1090,6 +1093,7 @@ static void sys_https_call(trap_frame_t *f) {
     cap = req.response_cap;
   }
   if (cap == 0u) {
+    kputs("[HTTP] zero response cap\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1116,17 +1120,20 @@ static void sys_https_call(trap_frame_t *f) {
   if (!ok || dots != 3u) {
     UINT32 spins = 0;
     if (net_dns_resolve(req.host) != 0) {
+      kputs("[HTTP] dns submit failed\n");
       f->rax = (UINT64)-1;
       return;
     }
     while (net_dns_status() == 1) {
       sched_yield();
       if (++spins > 2000000u) {
+        kputs("[HTTP] dns timeout\n");
         f->rax = (UINT64)-1;
         return;
       }
     }
     if (net_dns_status() != 2) {
+      kputs("[HTTP] dns unresolved\n");
       f->rax = (UINT64)-1;
       return;
     }
@@ -1134,12 +1141,29 @@ static void sys_https_call(trap_frame_t *f) {
   } else {
     ip |= part << 24;
   }
-  if (net_http_ready() == 0) {
+  plain = (req.reserved & NOVU_HTTP_FLAG_PLAIN) != 0u;
+  /* A plain request has no certificate to verify, so the cabundle gate that
+   * guards TLS must not apply to it. */
+  if (!plain && net_http_ready() == 0) {
+    kputs("[HTTP] no cabundle\n");
     f->rax = (UINT64)-1; /* no cabundle: fail closed */
     return;
   }
-  rc = https_get(ip, (UINT16)(req.port != 0u ? req.port : 443u), req.host,
-                 req.path, 0u, g_https_buf, cap);
+  dport = (UINT16)(req.port != 0u ? req.port
+                                  : (plain ? NET_HTTP_PORT_PLAIN
+                                           : NET_HTTP_PORT_TLS));
+  /* One line per request on the serial console: the browser's only failure
+   * message is a generic "connection failed", so the transport has to say
+   * which half broke - scheme, host, port, or the exchange itself. */
+  kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
+  kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
+  kputs(" ip="); kputs_hex(ip); kputs("\n");
+  if (plain) {
+    rc = http_get(ip, dport, req.host, req.path, g_https_buf, cap);
+  } else {
+    rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
+  }
+  kputs("[HTTP] rc="); kputs_dec((UINT64)(INT64)rc); kputs("\n");
   if (rc <= 0) {
     f->rax = (UINT64)-1;
     return;
