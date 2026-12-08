@@ -1173,11 +1173,19 @@ static const char g_keymap_shift[128] = {
     [0x34] = '>', [0x35] = '?', [0x39] = ' ',
 };
 
+/* Keys the decoder has produced, and swallowed bytes it has already
+ * reported. A byte that arrives but produces no key is invisible from every
+ * other counter (the controller delivered, the queue stayed empty); see
+ * kbd_byte(). */
+static UINT32 g_diag_key_pushes;
+static UINT32 g_kbd_swallow_log;
+
 static void push_key(UINT32 key) {
   UINT8 mods = (UINT8)((g_shift ? ND_MOD_SHIFT : 0u) |
                        (g_ctrl ? ND_MOD_CTRL : 0u) |
                        (g_alt ? ND_MOD_ALT : 0u));
 
+  g_diag_key_pushes++;
   nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, key, mods);
 }
 
@@ -1328,6 +1336,9 @@ static void key_up(UINT8 code) {
 }
 
 static void kbd_byte(UINT8 b) {
+  UINT32 before = g_diag_key_pushes;
+  UINT8  was_extended = g_extended;
+
   if (b == 0xE0) {
     g_extended = 1;
     return;
@@ -1346,6 +1357,32 @@ static void kbd_byte(UINT8 b) {
     bsod_key_hook(b, 1);
     key_down(b);
     g_extended = 0;
+  }
+  /* A byte the decoder swallowed is the one case a "dead keyboard" report
+   * cannot be answered from the outside: the controller is delivering, the
+   * queue never sees a key, and neither counter moves. Report a printable
+   * make code that produced nothing (modifier and unmapped codes are
+   * legitimately silent) with the state that ate it, for the first few only -
+   * a whole keyboard of these would bury the console. */
+  if (g_diag_key_pushes == before && (b & 0x80u) == 0u &&
+      (g_keymap[b] != 0 || g_keymap_shift[b] != 0) &&
+      g_kbd_swallow_log < 24u) {
+    g_kbd_swallow_log++;
+    kputs("[KBD] byte ");
+    kputs_hex((UINT64)b);
+    kputs(" made no key ext=");
+    ps2_dec((UINT32)was_extended);
+    kputs(" shift=");
+    ps2_dec((UINT32)g_shift);
+    kputs(" ctrl=");
+    ps2_dec((UINT32)g_ctrl);
+    kputs(" alt=");
+    ps2_dec((UINT32)g_alt);
+    kputs(" caps=");
+    ps2_dec((UINT32)g_caps);
+    kputs(" uni=");
+    ps2_dec((UINT32)g_uni_mode);
+    kputs("\n");
   }
 }
 
@@ -2029,6 +2066,8 @@ void nd_input_poll(void) {
       ps2_dec(g_kbd_silent);
       kputs(" idle polls, kbd=");
       ps2_dec(g_stat_kbd);
+      kputs(" push=");
+      ps2_dec(g_diag_key_pushes);
       kputs("\n");
     }
     g_kbd_silent = 0u;

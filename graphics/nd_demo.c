@@ -929,6 +929,22 @@ static int text_has(const char *hay, const char *needle) {
 static void menu_search_apply(void) {
   UINT32 i;
 
+  /* A query belongs to the visit, not to the box. The card closed with the
+   * text still in it and reopened filtered: three apps greyed out and a
+   * half-typed word nobody asked to keep, which reads as the launcher having
+   * lost them. While the card is off screen, forget the query and put every
+   * entry back, so the next open shows the launcher whole. */
+  if (g_start_menu == 0 ||
+      (g_start_menu->flags & NG_WF_VISIBLE) == 0u) {
+    if (g_menu_query_seen[0] != '\0' || g_search[0] != '\0') {
+      g_menu_query_seen[0] = '\0';
+      g_search[0] = '\0';
+      for (i = 0; i < g_menu_entry_n; i++) {
+        ng_set_enabled(g_menu_entries[i].w, 1);
+      }
+    }
+    return;
+  }
   if (same_name(g_search, g_menu_query_seen)) {
     return;
   }
