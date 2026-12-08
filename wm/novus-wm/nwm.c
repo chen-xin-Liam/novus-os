@@ -2197,6 +2197,18 @@ static void route(const nd_event_t *ev) {
     break;
 
   case ND_EV_KEY:
+    /* Esc belongs to an open card before it belongs to a window. The start
+     * menu takes the keyboard into its search box the moment that box is
+     * clicked (shell_input drops the window focus so letters reach the box),
+     * and nothing in the box consumes Esc: the card stayed on screen until
+     * the mouse closed it, and a press on the dock was the only way out. A
+     * card is the shell's, so it gets first refusal - and only while one is
+     * open, so the browser's address-edit cancel and nsh's completion menu
+     * still see Esc normally. */
+    if (ev->key == ND_KEY_ESC &&
+        (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
+      break;
+    }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
     idx = (modal >= 0) ? modal : g_focus;

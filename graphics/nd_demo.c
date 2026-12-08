@@ -2369,6 +2369,44 @@ int nd_demo_wants_keys(void) {
   return (w != 0 && w->type == NG_TEXTBOX) ? 1 : 0;
 }
 
+/* Esc dismisses whatever card the shell has open, and says whether it did.
+ * The start menu hands the keyboard to its search box the moment the box is
+ * clicked (shell_input clears the window focus so letters reach the box), and
+ * from then on the key arrives with no widget that knows what to do with it:
+ * the box ignores Esc and the card stayed up until the mouse closed it. The
+ * card is the shell's, so the shell decides - but only when one is actually
+ * open, so a window that uses Esc (the browser cancelling an address edit,
+ * nsh closing its completion menu) still gets the key when nothing is up. */
+int nd_demo_escape(void) {
+  int open = 0;
+
+  if (!g_demo_ready) {
+    return 0;
+  }
+  if (g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  if (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  /* A context menu is a card too: the desktop and a window caption both open
+   * one, it is dismissed by a click anywhere else, and Esc is the key every
+   * other desktop uses to leave it. Without this the only way out of a menu
+   * opened by a stray right click was to click somewhere harmless. */
+  if (g_menu != 0 && (g_menu->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  if (open != 0) {
+    overlays_close();
+    nd_shell_menu_close();
+    /* One line, because "Esc did nothing" and "Esc closed something" look the
+     * same in a screenshot taken a second later, and the WM's key log only
+     * covers keys that went to a window. */
+    kputs("[ND] esc consumed by the shell\n");
+  }
+  return open;
+}
+
 int nd_demo_take_damage_region(nd_damage_t *out) {
   if (!g_demo_ready) {
     return 0;
