@@ -227,6 +227,9 @@ static UINT8  g_ps2_kbd_enable;
  * ND_KBD_REPAIR_MAX times per boot so a machine with no keyboard at all does
  * not spend the session retrying. */
 #define ND_KBD_SILENT_POLLS 600u
+/* Long enough that only a real pause qualifies: a user reading the screen
+ * rather than typing does not produce a line per keystroke. */
+#define ND_KBD_WAKE_POLLS   200u
 #define ND_KBD_REPAIR_MAX   3u
 static UINT32 g_kbd_silent;   /* poll passes since the last keyboard byte */
 static UINT32 g_kbd_repairs;  /* re-arms performed after bring-up */
@@ -1689,6 +1692,43 @@ void nd_input_report(void) {
  * after a click is indistinguishable from a pointer that never moved until
  * these counters are on the wire. */
 void nd_input_trace(void) {
+  /* Print only when the tuple changed. The port charges a line by its
+   * characters, and a trace that repeats the same numbers once a second is
+   * the reason a busy session runs the trickle ring dry and loses the lines
+   * that would have explained the session. An unchanged tuple is not news. */
+  static UINT32 last[12];
+  static int shown;
+  UINT32 now[12];
+  UINT32 i;
+
+  now[0] = (UINT32)g_mx;
+  now[1] = (UINT32)g_my;
+  now[2] = g_buttons;
+  now[3] = g_raw_tail;
+  now[4] = g_raw_head;
+  now[5] = g_raw_dropped;
+  now[6] = g_stat_aux;
+  now[7] = g_stat_kbd;
+  now[8] = g_diag_pkt_ok;
+  now[9] = g_diag_pkt_bad;
+  now[10] = g_diag_pop;
+  now[11] = (UINT32)g_absolute_mouse;
+  if (shown != 0) {
+    int same = 1;
+    for (i = 0u; i < 12u; i++) {
+      if (now[i] != last[i]) {
+        same = 0;
+        break;
+      }
+    }
+    if (same != 0) {
+      return;
+    }
+  }
+  for (i = 0u; i < 12u; i++) {
+    last[i] = now[i];
+  }
+  shown = 1;
   kputs("[NDX] at ");
   ps2_dec((UINT32)g_mx);
   kputs(",");
@@ -1843,8 +1883,17 @@ void nd_input_poll(void) {
     g_mouse_stall++;
   }
   /* A keyboard byte resets the silence counter; the watchdog then only fires
-   * on a keyboard that has genuinely stopped delivering. */
+   * on a keyboard that has genuinely stopped delivering. A keyboard that was
+   * quiet for long and then spoke is the one line worth having: "kbd=N" alone
+   * cannot show whether the keys in between were lost or never pressed. */
   if (kbd_bytes != 0u) {
+    if (g_kbd_silent >= ND_KBD_WAKE_POLLS) {
+      kputs("[KBD] first byte after ");
+      ps2_dec(g_kbd_silent);
+      kputs(" idle polls, kbd=");
+      ps2_dec(g_stat_kbd);
+      kputs("\n");
+    }
     g_kbd_silent = 0u;
   } else if (g_ps2_ctl == 1u) {
     g_kbd_silent++;

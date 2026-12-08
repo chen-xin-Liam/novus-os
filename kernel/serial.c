@@ -102,6 +102,46 @@ static int    g_line_open;  /* a line has started and not yet reached '\n'   */
 static void serial_putc_sync(UINT8 data);
 static UINT64 ser_rdtsc(void);
 
+/* Say that lines were lost. The trickle drops a line whole when no slot is
+ * free (see serial_trickle_commit), and until now that drop was silent: the
+ * log simply skipped from one message to the next, which reads exactly like a
+ * code path that never printed anything. One marker per loss burst, written
+ * as soon as a slot frees, keeps the evidence honest without adding traffic
+ * to the path that is already behind. */
+static void serial_lost_marker(void) {
+  static const char pre[] = "[SER] dropped ";
+  static const char mid[] = " log line(s): trickle ring was full\n";
+  UINT32 next, v, digits, i, pos;
+  UINT8 num[11];
+
+  if (g_tr_lost == 0u) {
+    return;
+  }
+  next = (g_tr_ring_head + 1u) % SERIAL_TRICKLE_SLOTS;
+  if (next == g_tr_ring_tail) {
+    return; /* still no room; the count waits for the next free slot */
+  }
+  v = g_tr_lost;
+  g_tr_lost = 0u;
+  digits = 0u;
+  do {
+    num[digits++] = (UINT8)('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u);
+  pos = 0u;
+  for (i = 0u; pre[i] != '\0'; i++) {
+    g_tr_ring[g_tr_ring_head][pos++] = (UINT8)pre[i];
+  }
+  while (digits != 0u) {
+    g_tr_ring[g_tr_ring_head][pos++] = num[--digits];
+  }
+  for (i = 0u; mid[i] != '\0'; i++) {
+    g_tr_ring[g_tr_ring_head][pos++] = (UINT8)mid[i];
+  }
+  g_tr_ring_len[g_tr_ring_head] = (UINT16)pos;
+  g_tr_ring_head = next;
+}
+
 static int serial_trickle_pump(void) {
   UINT64 now;
   UINT32 i, len;
@@ -123,6 +163,8 @@ static int serial_trickle_pump(void) {
     }
     irq_restore(saved);
     g_tr_ring_tail = (g_tr_ring_tail + 1u) % SERIAL_TRICKLE_SLOTS;
+    /* A slot just came free, so a loss marker has room if one is owed. */
+    serial_lost_marker();
     /* Charge the line what its characters are worth, so a chatty path cannot
      * turn "a few hundred bytes a second" into "a few hundred lines". */
     g_serial_trickle_next = now + SERIAL_TRICKLE_GAP * (UINT64)(len + 8u);
