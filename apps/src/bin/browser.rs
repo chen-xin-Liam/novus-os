@@ -605,20 +605,139 @@ fn find_href(tag: &[u8], out: &mut [u8]) -> Option<usize> {
     None
 }
 
-/* The span of `line` that is a link, clipped to the line: the painter only
- * needs the part of the run it is about to draw. */
-fn link_in_line(s: u16, len: u16) -> Option<(u16, u16, u8)> {
-    let e = s.saturating_add(len);
+/* The link that owns text byte `off`, if any. A line can hold several links,
+ * so every link question is asked per byte instead of per line: the old
+ * row-only hit test sent a click on the second of two links to the first, and
+ * a click on the plain words of a link line navigated too. */
+fn span_at(off: usize) -> Option<u8> {
     let count = unsafe { *core::ptr::addr_of!(NSPAN) } as usize;
 
     for i in 0..count {
         let (a, b, li) = span(i);
-        if b <= s || a >= e {
-            continue;
+        if (a as usize) <= off && off < (b as usize) {
+            return Some(li);
         }
-        return Some((a.max(s), b.min(e), li));
     }
     None
+}
+
+/* The link under a click at `x` inside line `(s, len)`. `x` walks the glyphs
+ * the painter would draw, so the answer is the character the user actually
+ * pointed at - and nothing at all for the space right of a short line. */
+fn link_at(x: i32, s: u16, len: u16) -> Option<u8> {
+    let t = text();
+    let lo = s as usize;
+    let hi = lo + len as usize;
+    let mut cx = body_x() as i32;
+    let mut i = lo;
+    let mut hit = None;
+    let mut at = 0usize;
+
+    if x >= cx {
+        while i < hi {
+            let nx = utf8_next(t, i).min(hi);
+            let c = core::str::from_utf8(&t[i..nx]).unwrap_or(" ");
+            let w = ui::width(c).max(0) as i32;
+            at = i - lo;
+            if x < cx + w {
+                hit = span_at(i);
+                break;
+            }
+            cx += w;
+            i = nx;
+        }
+    }
+    trace_click(x, s, len, at as i32, cx, match hit { Some(v) => v as i32, None => -1 });
+    hit
+}
+
+/* One diagnostic line per body click. A link that refuses to follow used to
+ * leave nothing behind: the click arrived, the page stayed, and there was no
+ * way to tell a miss from a bad href from a dead resolver. */
+fn trace_click(x: i32, s: u16, len: u16, at: i32, cx: i32, li: i32) {
+    let mut b = [0u8; 96];
+    let mut n = 0;
+
+    push_lit(&mut b, &mut n, b"[WEB] click x=");
+    push_num(&mut b, &mut n, x);
+    push_lit(&mut b, &mut n, b" line=");
+    push_num(&mut b, &mut n, s as i32);
+    push_lit(&mut b, &mut n, b"+");
+    push_num(&mut b, &mut n, len as i32);
+    push_lit(&mut b, &mut n, b" at=");
+    push_num(&mut b, &mut n, at);
+    push_lit(&mut b, &mut n, b" cx=");
+    push_num(&mut b, &mut n, cx);
+    push_lit(&mut b, &mut n, b" link=");
+    push_num(&mut b, &mut n, li);
+    push_lit(&mut b, &mut n, b"\n");
+    sys::write(&b[..n]);
+}
+
+fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {
+    for c in s {
+        if *n < out.len() {
+            out[*n] = *c;
+            *n += 1;
+        }
+    }
+}
+
+fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
+    let mut d = [0u8; 11];
+    let mut k = 0;
+    let mut v = v;
+    let neg = v < 0;
+
+    if neg {
+        v = -v;
+    }
+    if v == 0 {
+        d[0] = b'0';
+        k = 1;
+    }
+    while v > 0 {
+        d[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        k += 1;
+    }
+    if neg {
+        push_lit(out, n, b"-");
+    }
+    while k > 0 {
+        k -= 1;
+        let one = [d[k]];
+        push_lit(out, n, &one);
+    }
+}
+
+/* One body line, split where its links are. Only the linked runs take the
+ * accent colour and the underline, so prose with two links on one line keeps
+ * both of them visible and each owns its own words. */
+fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
+    let hi = s as usize + len as usize;
+    let mut x = x;
+    let mut i = s as usize;
+
+    while i < hi {
+        let li = span_at(i);
+        let run = i;
+        loop {
+            i = utf8_next(t, i).min(hi);
+            if i >= hi || span_at(i) != li {
+                break;
+            }
+        }
+        let piece = core::str::from_utf8(&t[run..i]).unwrap_or("");
+        match li {
+            Some(_) => {
+                let x0 = x;
+                x = paint(w, x, y, ui::accent(), piece);
+                w.fill(x0, y + ui::px(13), (x - x0).max(0), 1, ui::accent());
+            }
+            None => x = paint(w, x, y, ui::text(), piece),
+        }
+    }
 }
 
 fn push_nl(out: &mut [u8], n: &mut usize) {
@@ -1362,34 +1481,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
         let (s, len) = table[i];
-        let lo = s as usize;
-        let hi = lo + len as usize;
-        match link_in_line(s, len) {
-            None => {
-                let chunk = &t[lo..hi];
-                paint(w, body_x(), y, ui::text(), core::str::from_utf8(chunk).unwrap_or(""));
-            }
-            Some((a, b, _)) => {
-                /* A linked run is drawn three times: the text before it, the
-                 * link itself in the accent colour with an underline, then the
-                 * rest of the line. Splitting instead of colouring the whole
-                 * line keeps a paragraph whose link sits mid-sentence honest. */
-                let (a, b) = (a as usize, b as usize);
-                let mut x = body_x();
-                let pre = core::str::from_utf8(&t[lo..a]).unwrap_or("");
-                if !pre.is_empty() {
-                    x = paint(w, x, y, ui::text(), pre);
-                }
-                let mid = core::str::from_utf8(&t[a..b]).unwrap_or("");
-                let x0 = x;
-                x = paint(w, x, y, ui::accent(), mid);
-                w.fill(x0, y + ui::px(13), (x - x0).max(0), 1, ui::accent());
-                let post = core::str::from_utf8(&t[b..hi]).unwrap_or("");
-                if !post.is_empty() {
-                    paint(w, x, y, ui::text(), post);
-                }
-            }
-        }
+        paint_line(w, t, body_x(), y, s, len);
         y += line_h();
     }
     /* Scroll position, right aligned in the status strip. */
@@ -1587,7 +1679,7 @@ pub extern "C" fn _start() -> ! {
                         let mut tlen = 0;
                         if idx < p.nlines {
                             let (s, len) = lines()[idx];
-                            if let Some((_, _, li)) = link_in_line(s, len) {
+                            if let Some(li) = link_at(m.x, s, len) {
                                 let u = link_url(li as usize);
                                 let text = core::str::from_utf8(u).unwrap_or("");
                                 if u.starts_with(b"about:") {
