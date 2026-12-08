@@ -67,6 +67,47 @@ static UINT64 g_serial_trickle_next; /* B-31: TSC of the next admitted character
  * the only sane answer there, so the trickle checks this and not the budget. */
 static int    g_serial_dead;
 
+/* B-32: the trickle used to admit single characters, and that made every line
+ * printed after the budget ran out a skeleton of itself: drop one byte in
+ * three of "SCHED ticks=..." and what is left is not a shorter message, it is
+ * noise - a boot log that ends in a run of "[" and nothing a reader can use.
+ * Dropped escapes are worse than dropped letters: the terminal receives the
+ * tail of an SGR sequence as text. So once the budget is gone the sink admits
+ * whole lines: a line either goes out complete, or it does not go out at all,
+ * and the line that is held back is charged against the same trickle. */
+#define SERIAL_TRICKLE_LINE 240u
+static UINT8  g_tr_line[SERIAL_TRICKLE_LINE + 1u];
+static UINT32 g_tr_len;
+static int    g_tr_drop;    /* this line is being discarded whole            */
+static int    g_line_open;  /* a line has started and not yet reached '\n'   */
+
+/* Push one buffered line through the port. Returns 1 when the line went out. */
+static void serial_putc_sync(UINT8 data);
+static UINT64 ser_rdtsc(void);
+
+static int serial_trickle_line(void) {
+  UINT64 now;
+  UINT32 i;
+  UINT64 saved;
+
+  if (g_tr_drop != 0 || g_tr_len == 0u) {
+    return 0;
+  }
+  now = ser_rdtsc();
+  if (now < g_serial_trickle_next) {
+    return 0;
+  }
+  saved = irq_save();
+  for (i = 0u; i < g_tr_len; i++) {
+    serial_putc_sync(g_tr_line[i]);
+  }
+  irq_restore(saved);
+  /* Charge the line what its characters are worth, so a chatty path cannot
+   * turn "a few hundred bytes a second" into "a few hundred lines". */
+  g_serial_trickle_next = now + SERIAL_TRICKLE_GAP * (UINT64)(g_tr_len + 8u);
+  return 1;
+}
+
 static UINT64 ser_rdtsc(void) {
   UINT32 lo, hi;
 
@@ -178,6 +219,9 @@ void serial_init(void) {
   g_serial_quiet = 0;
   g_serial_dead = 0;
   g_serial_trickle_next = 0;
+  g_tr_len = 0;
+  g_tr_drop = 0;
+  g_line_open = 0;
   g_io_cost = 0;
   g_rx_head = g_rx_tail = 0;
   g_tx_head = g_tx_tail = 0;
@@ -291,6 +335,9 @@ static void serial_putc_sync(UINT8 data) {
   g_spent += t1 - t0;
   g_chars++;
   if (g_spent > SERIAL_BUDGET_CYCLES) {
+    if (g_serial_quiet == 0 && g_line_open != 0) {
+      g_tr_drop = 1; /* the line in flight is already partial: drop its tail */
+    }
     g_serial_quiet = 1;
     g_spent = SERIAL_BUDGET_CYCLES;
   }
@@ -298,6 +345,9 @@ static void serial_putc_sync(UINT8 data) {
    * costs a firmware trap per byte stops after a hundred bytes instead of
    * after a second and a half of boot. */
   if (g_chars >= SERIAL_SLOW_MIN && (g_spent / g_chars) > SERIAL_SLOW_AVG) {
+    if (g_serial_quiet == 0 && g_line_open != 0) {
+      g_tr_drop = 1;
+    }
     g_serial_quiet = 1;
   }
 }
@@ -306,18 +356,29 @@ void serial_putc(char c) {
   UINT64 saved;
 
   if (g_serial_quiet) {
-    UINT64 now;
-
     if (g_serial_dead) {
       return;
     }
-    /* B-31: the budget is spent, but the sink still owes the operator the
-     * line that explains a failure an hour later. Admit a trickle. */
-    now = ser_rdtsc();
-    if (now < g_serial_trickle_next) {
+    /* B-32: hold the character until its line is complete, then let the
+     * trickle take the whole line or none of it. */
+    if (c != '\n') {
+      if (g_tr_drop == 0 && g_tr_len < SERIAL_TRICKLE_LINE) {
+        g_tr_line[g_tr_len++] = (UINT8)c;
+      } else {
+        g_tr_drop = 1;
+      }
       return;
     }
-    g_serial_trickle_next = now + SERIAL_TRICKLE_GAP;
+    if (g_tr_drop == 0) {
+      g_tr_line[g_tr_len++] = '\n';
+      if (serial_trickle_line() == 0) {
+        /* Not admitted yet: the line is gone, not stalled in a buffer that
+         * would then be glued to the next one. */
+      }
+    }
+    g_tr_len = 0;
+    g_tr_drop = 0;
+    return;
   }
   saved = irq_save();
   UINT32 next = (g_tx_head + 1u) % SERIAL_QUEUE;
@@ -336,6 +397,7 @@ void serial_putc(char c) {
     g_tx_head = next;
     serial_tx_drain();
   }
+  g_line_open = (c != '\n') ? 1 : 0;
   irq_restore(saved);
 }
 
