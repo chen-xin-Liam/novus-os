@@ -107,6 +107,8 @@ struct Page {
     url: [u8; URL_MAX],
     url_len: usize,
     focused: bool,
+    /* The whole address is selected: the next keystroke replaces it. */
+    sel: bool,
     status: &'static str,
     detail: [u8; 64],
     detail_len: usize,
@@ -1009,8 +1011,16 @@ fn draw(w: &mut wm::Win, p: &Page) {
     {
         shown = &shown[utf8_next(shown.as_bytes(), 0)..];
     }
-    w.text(ax + ui::px(8), ay + ui::px(7), ui::text(), shown);
-    if p.focused {
+    /* A click on the field selects the whole address, the way a desktop
+     * browser does, so the next keystroke starts a new address instead of
+     * appending to the one already there. */
+    if p.sel && !shown.is_empty() {
+        let ink = ui::width(shown).min(aw - ui::px(16)).max(0);
+        w.fill(ax + ui::px(8), ay + ui::px(5), ink, ah - ui::px(10), ui::accent());
+    }
+    w.text(ax + ui::px(8), ay + ui::px(7),
+           if p.sel { ui::bg() } else { ui::text() }, shown);
+    if p.focused && !p.sel {
         let ink = ui::width(shown).max(0);
         w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
     }
@@ -1138,6 +1148,7 @@ pub extern "C" fn _start() -> ! {
         url: [0; URL_MAX],
         url_len: 0,
         focused: true,
+        sel: true,
         status: "",
         detail: [0; 64],
         detail_len: 0,
@@ -1172,7 +1183,9 @@ pub extern "C" fn _start() -> ! {
                         }
                     } else if ui::inside(addr_rect(), m.x, m.y) {
                         p.focused = true;
+                        p.sel = p.url_len > 0;
                     } else if ui::inside(go_rect(), m.x, m.y) {
+                        p.sel = false;
                         remember(&mut p);
                         load(&mut win, &mut p);
                     } else if m.y >= body_y() as i32 {
@@ -1202,13 +1215,16 @@ pub extern "C" fn _start() -> ! {
                             p.url[tlen] = 0;
                             p.url_len = tlen;
                             p.focused = false;
+                            p.sel = false;
                             remember(&mut p);
                             load(&mut win, &mut p);
                         } else {
                             p.focused = false;
+                            p.sel = false;
                         }
                     } else {
                         p.focused = false;
+                        p.sel = false;
                     }
                     draw(&mut win, &p);
                 }
@@ -1216,13 +1232,22 @@ pub extern "C" fn _start() -> ! {
                     let _ = mods;
                     match key {
                         KEY_ENTER => {
+                            p.sel = false;
                             remember(&mut p);
                             load(&mut win, &mut p);
                         }
-                        KEY_ESC => p.focused = false,
+                        KEY_ESC => {
+                            p.focused = false;
+                            p.sel = false;
+                        }
                         KEY_BACK => {
                             if p.focused {
-                                erase(&mut p.url, &mut p.url_len);
+                                if p.sel {
+                                    p.url_len = 0;
+                                    p.sel = false;
+                                } else {
+                                    erase(&mut p.url, &mut p.url_len);
+                                }
                             } else if p.scroll > 0 {
                                 p.scroll -= 1;
                             }
@@ -1255,6 +1280,10 @@ pub extern "C" fn _start() -> ! {
                         }
                         _ => {
                             if p.focused {
+                                if p.sel {
+                                    p.url_len = 0;
+                                    p.sel = false;
+                                }
                                 add_char(&mut p.url, &mut p.url_len, key, URL_MAX - 1);
                             }
                         }
