@@ -18,6 +18,8 @@
 #include "nd.h"
 #include "nd_input.h"
 #include "irq.h"
+#include "sched.h"
+#include "serial.h"
 #include "usb.h"
 #include "i2c_hid.h"
 
@@ -122,13 +124,25 @@ static void ps2_ring_store(UINT8 data, UINT8 aux) {
   g_raw_head = next;
 }
 
-static void ps2_irq(void *ctx) {
+/* Which entry point drained the controller: the real IRQ handler or the
+ * poll-time fallback that exists for machines whose aux line never reaches
+ * the IOAPIC. The two used to share one code path with no marker, so "a
+ * keyboard byte arrived" and "IRQ1 is actually being delivered" were
+ * indistinguishable on the wire - and on a wedged session that difference is
+ * the whole question. Bytes are counted where they are taken, not where they
+ * are decoded, so a full ring cannot hide a live interrupt. */
+static UINT32 g_stat_hw_kbd;
+static UINT32 g_stat_hw_aux;
+static UINT32 g_stat_poll_kbd;
+static UINT32 g_stat_poll_aux;
+
+static void ps2_drain(int from_poll) {
   UINT32 guard = ND_SCAN_LIMIT;
 
-  (void)ctx;
   while (guard-- != 0u) {
     UINT8 status = io_in8(PS2_STATUS);
     UINT8 data;
+    UINT8 aux;
 
     if ((status & PS2_ST_OUT_FULL) == 0u) {
       break;
@@ -139,8 +153,27 @@ static void ps2_irq(void *ctx) {
       g_raw_gap = 1u;
       continue;
     }
-    ps2_ring_store(data, (UINT8)(status & PS2_ST_AUX));
+    aux = (UINT8)(status & PS2_ST_AUX);
+    ps2_ring_store(data, aux);
+    if (from_poll != 0) {
+      if (aux != 0u) {
+        g_stat_poll_aux++;
+      } else {
+        g_stat_poll_kbd++;
+      }
+    } else {
+      if (aux != 0u) {
+        g_stat_hw_aux++;
+      } else {
+        g_stat_hw_kbd++;
+      }
+    }
   }
+}
+
+static void ps2_irq(void *ctx) {
+  (void)ctx;
+  ps2_drain(0);
 }
 
 static nd_event_t g_queue[ND_EVENT_QUEUE];
@@ -253,6 +286,18 @@ static UINT8  g_ps2_kbd_enable;
  * answers: one device reset, then one controller re-init, then give up. */
 #define ND_KBD_RESET_MAX    1u
 #define ND_KBD_REINIT_MAX   1u
+/* The ladder is budgeted per boot, but a budget is not a schedule. With the
+ * 10 ms timer tick the 600-poll window above is six seconds, so the whole
+ * ladder used to burn through inside the first minute - a firmware POST that
+ * still owned the controller then cost a keyboard for the rest of the
+ * session, and after the "gave up" line not even the 0xEE probe ran again.
+ * Rungs are now spaced by wall time, the first one waits out the boot, and an
+ * exhausted ladder keeps one slow re-arm going so a wedge that clears later
+ * (a re-run POST, a hot-plug event, an EC re-opening the port) recovers
+ * without a reboot. */
+#define ND_KBD_GRACE_TICKS   1500u  /* 15 s after input init before rung #1 */
+#define ND_KBD_RUNG_GAP_TICKS 1500u /* 15 s of silence between two rungs */
+#define ND_KBD_SLOW_TICKS   18000u  /* 3 min between slow re-arms */
 /* Bit 0 of the 8042 configuration byte: keyboard interrupt enable. */
 #define PS2_CFG_KBD_IRQ     0x01
 /* Bit 2: the system flag, set on every booted machine. */
@@ -278,7 +323,10 @@ static UINT32 g_kbd_silent;   /* poll passes since the last keyboard byte */
 static UINT32 g_kbd_repairs;  /* re-arms performed after bring-up */
 static UINT32 g_kbd_resets;   /* device resets (0xFF) since bring-up */
 static UINT32 g_kbd_reinits;  /* controller config rewrites since bring-up */
-static UINT8  g_kbd_gaveup;   /* the ladder is exhausted; log once, then hush */
+static UINT32 g_kbd_slow_retries; /* slow re-arms after the ladder ran out */
+static UINT8  g_kbd_gaveup;   /* the deep ladder is spent; slow re-arms remain */
+static UINT8  g_kbd_ladder_used; /* a rung ran since the last 0xEE answer */
+static UINT64 g_kbd_next_retry; /* sched tick before which no rung may run */
 static UINT32 g_diag_frames;  /* arbitration frames that carried movement */
 static UINT32 g_diag_pkt_ok;  /* complete PS/2 mouse packets decoded */
 static UINT32 g_diag_pkt_bad; /* resyncs: bytes that could not form a packet */
@@ -1059,6 +1107,10 @@ void nd_input_init(void) {
   g_kbd_resets = 0u;
   g_kbd_reinits = 0u;
   g_kbd_gaveup = 0u;
+  g_kbd_ladder_used = 0u;
+  g_kbd_slow_retries = 0u;
+  /* No rung may run until the boot has settled; see nd_kbd_watchdog(). */
+  g_kbd_next_retry = sched_ticks() + ND_KBD_GRACE_TICKS;
   g_diag_pop = 0u;
   {
     UINT32 i;
@@ -1921,6 +1973,10 @@ void nd_input_report(void) {
   ps2_dec(g_stat_aux);
   kputs(" kbd_bytes=");
   ps2_dec(g_stat_kbd);
+  kputs(" kbd_hw=");
+  ps2_dec(g_stat_hw_kbd);
+  kputs(" kbd_pl=");
+  ps2_dec(g_stat_poll_kbd);
   kputs(" kbd_en=");
   ps2_dec(g_ps2_kbd_enable);
   kputs(" kbd_fix=");
@@ -1947,16 +2003,27 @@ void nd_input_report(void) {
  * how many of them the ring still holds (tail != head means the drain is not
  * running), and how many events the router popped. A pointer that freezes
  * after a click is indistinguishable from a pointer that never moved until
- * these counters are on the wire. */
+ * these counters are on the wire.
+ *
+ * The tuple still suppresses repeats, but a heartbeat now prints the same
+ * line every ND_TRACE_HEARTBEAT_TICKS even when nothing moved. Without it a
+ * session where the keyboard has gone quiet and a session where the whole
+ * shell has stopped ticking look identical on the wire - which is exactly the
+ * ambiguity the long-session keyboard reports ran into. `t=` is the sched
+ * tick, `src=` splits controller bytes by entry point (hardware IRQ vs
+ * poll-time fallback), `irq1=`/`irq12=` are the dispatcher's own counts, and
+ * `kb=` carries the watchdog's silence window and what it has spent. */
+#define ND_TRACE_HEARTBEAT_TICKS 3000u /* 30 s at 10 ms per tick */
+
 void nd_input_trace(void) {
-  /* Print only when the tuple changed. The port charges a line by its
-   * characters, and a trace that repeats the same numbers once a second is
-   * the reason a busy session runs the trickle ring dry and loses the lines
-   * that would have explained the session. An unchanged tuple is not news. */
   static UINT32 last[12];
   static int shown;
+  static UINT32 last_emit;
   UINT32 now[12];
   UINT32 i;
+  UINT32 tick = (UINT32)sched_ticks();
+  irq_info_t irq1;
+  irq_info_t irq12;
 
   now[0] = (UINT32)g_mx;
   now[1] = (UINT32)g_my;
@@ -1978,7 +2045,7 @@ void nd_input_trace(void) {
         break;
       }
     }
-    if (same != 0) {
+    if (same != 0 && (tick - last_emit) < ND_TRACE_HEARTBEAT_TICKS) {
       return;
     }
   }
@@ -1986,7 +2053,10 @@ void nd_input_trace(void) {
     last[i] = now[i];
   }
   shown = 1;
-  kputs("[NDX] at ");
+  last_emit = tick;
+  kputs("[NDX] t=");
+  ps2_dec(tick);
+  kputs(" at ");
   ps2_dec((UINT32)g_mx);
   kputs(",");
   ps2_dec((UINT32)g_my);
@@ -2002,6 +2072,26 @@ void nd_input_trace(void) {
   ps2_dec(g_stat_aux);
   kputs(" kbd=");
   ps2_dec(g_stat_kbd);
+  kputs(" hw=");
+  ps2_dec(g_stat_hw_kbd);
+  kputs("/");
+  ps2_dec(g_stat_hw_aux);
+  kputs(" pl=");
+  ps2_dec(g_stat_poll_kbd);
+  kputs("/");
+  ps2_dec(g_stat_poll_aux);
+  if (irq_query(1u, &irq1) == 0) {
+    kputs(" irq1=");
+    ps2_dec((UINT32)irq1.count);
+    kputs("/");
+    ps2_dec((UINT32)irq1.unhandled);
+  }
+  if (irq_query(12u, &irq12) == 0) {
+    kputs(" irq12=");
+    ps2_dec((UINT32)irq12.count);
+    kputs("/");
+    ps2_dec((UINT32)irq12.unhandled);
+  }
   kputs(" pkt=");
   ps2_dec(g_diag_pkt_ok);
   kputs(" bad=");
@@ -2010,6 +2100,18 @@ void nd_input_trace(void) {
   ps2_dec(g_diag_pop);
   kputs(" abs=");
   ps2_dec((UINT32)g_absolute_mouse);
+  kputs(" kb=");
+  ps2_dec(g_kbd_silent);
+  kputs("/");
+  ps2_dec(g_kbd_repairs);
+  kputs("/");
+  ps2_dec(g_kbd_resets);
+  kputs("/");
+  ps2_dec(g_kbd_reinits);
+  kputs("/");
+  ps2_dec((UINT32)g_kbd_gaveup);
+  kputs(" ken=");
+  ps2_dec(g_ps2_kbd_enable);
   kputs("\n");
 }
 
@@ -2030,9 +2132,38 @@ int nd_input_pointer_missing(void) {
  *
  * The ladder is re-arm, device reset, controller re-init - cheapest first -
  * and each rung reports itself, so a machine that loses its keyboard can be
- * read off the log instead of needing a reboot to find out. */
+ * read off the log instead of needing a reboot to find out.
+ *
+ * Two rules keep the ladder from being spent before it can help. No rung runs
+ * before ND_KBD_GRACE_TICKS have passed since input init, so a firmware POST
+ * that still owns the controller cannot consume the budget in the first
+ * minute of boot; and two rungs are at least ND_KBD_RUNG_GAP_TICKS apart, so
+ * the last rung gets time to work before the next one tramples it. Once the
+ * deep ladder is spent the watchdog keeps asking with one slow re-arm every
+ * ND_KBD_SLOW_TICKS rather than walking away for the rest of the boot - a
+ * port an embedded controller re-opens half an hour later then recovers by
+ * itself. A keyboard that answers 0xEE again after a rung hands the budget
+ * back, so the next wedge in the same session gets the whole ladder. */
+/* The ladder only ever speaks when something is wrong, and it speaks in
+ * exactly the long sessions where the boot's serial budget is long gone - the
+ * state where the sink admits whole lines through the trickle at a crawl. A
+ * repair nobody can see on the wire is the situation this ladder exists to
+ * end, so its lines take the B-34 urgent path (bounded per boot by the sink
+ * itself) instead of queueing behind a trickle. */
+static void nd_kbd_watchdog_body(void);
+
 static void nd_kbd_watchdog(void) {
+  int marked = serial_urgent_begin();
+
+  nd_kbd_watchdog_body();
+  if (marked != 0) {
+    serial_urgent_end();
+  }
+}
+
+static void nd_kbd_watchdog_body(void) {
   UINT64 flags;
+  UINT64 now;
   int    state;
   UINT8  status;
 
@@ -2041,10 +2172,6 @@ static void nd_kbd_watchdog(void) {
   }
   if (g_kbd_silent < ND_KBD_SILENT_POLLS) {
     return;
-  }
-  if (g_kbd_gaveup != 0u) {
-    g_kbd_silent = 0u;
-    return; /* the log already has the verdict for this boot */
   }
   flags = irq_save();
   status = io_in8(PS2_STATUS);
@@ -2060,16 +2187,31 @@ static void nd_kbd_watchdog(void) {
     return;
   }
   g_kbd_silent = 0u;
+  now = sched_ticks();
+  if (now < g_kbd_next_retry) {
+    irq_restore(flags);
+    return; /* still in the post-init grace or in the gap between two rungs */
+  }
   state = ps2_kbd_alive();
   if (state == ND_KBD_ALIVE) {
+    if (g_kbd_ladder_used != 0u) {
+      g_kbd_ladder_used = 0u;
+      g_kbd_gaveup = 0u;
+      g_kbd_repairs = 0u;
+      g_kbd_resets = 0u;
+      g_kbd_reinits = 0u;
+      kputs("[PS2] keyboard answered again; repair budget restored\n");
+    }
     irq_restore(flags);
     return;
   }
+  g_kbd_ladder_used = 1u;
   /* A stuck input buffer means the question never reached the device, so the
    * keyboard is unproven rather than dead: skip straight to the controller,
    * which is the half that is actually wedged. */
   if (state == ND_KBD_DEAD && g_kbd_repairs < ND_KBD_REPAIR_MAX) {
     g_kbd_repairs++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
     kputs("[PS2] keyboard silent (0xEE unanswered), re-arm #");
     ps2_dec(g_kbd_repairs);
     kputs("\n");
@@ -2080,6 +2222,7 @@ static void nd_kbd_watchdog(void) {
   }
   if (state == ND_KBD_DEAD && g_kbd_resets < ND_KBD_RESET_MAX) {
     g_kbd_resets++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
     kputs("[PS2] keyboard still silent after ");
     ps2_dec(g_kbd_repairs);
     kputs(" re-arms, resetting the device\n");
@@ -2092,6 +2235,7 @@ static void nd_kbd_watchdog(void) {
   }
   if (g_kbd_reinits < ND_KBD_REINIT_MAX) {
     g_kbd_reinits++;
+    g_kbd_next_retry = now + ND_KBD_RUNG_GAP_TICKS;
     kputs("[PS2] keyboard silent after re-arms and a reset, re-initialising "
           "the controller\n");
     (void)ps2_kbd_reinit();
@@ -2101,14 +2245,30 @@ static void nd_kbd_watchdog(void) {
     irq_restore(flags);
     return;
   }
-  g_kbd_gaveup = 1u;
-  kputs("[PS2] keyboard gave up: no answer to 0xEE after ");
-  ps2_dec(g_kbd_repairs);
-  kputs(" re-arms, ");
-  ps2_dec(g_kbd_resets);
-  kputs(" resets and ");
-  ps2_dec(g_kbd_reinits);
-  kputs(" controller re-inits; a reboot is needed to try again\n");
+  if (g_kbd_gaveup == 0u) {
+    g_kbd_gaveup = 1u;
+    /* The last rung was a controller re-init; give it the slow interval to
+     * work before touching the port again. */
+    g_kbd_next_retry = now + ND_KBD_SLOW_TICKS;
+    kputs("[PS2] keyboard: deep ladder spent (");
+    ps2_dec(g_kbd_repairs);
+    kputs(" re-arms, ");
+    ps2_dec(g_kbd_resets);
+    kputs(" resets, ");
+    ps2_dec(g_kbd_reinits);
+    kputs(" controller re-inits); slow re-arm every ");
+    ps2_dec(ND_KBD_SLOW_TICKS / 100u);
+    kputs(" s from now on\n");
+    irq_restore(flags);
+    return;
+  }
+  g_kbd_slow_retries++;
+  kputs("[PS2] keyboard still silent, slow re-arm #");
+  ps2_dec(g_kbd_slow_retries);
+  kputs("\n");
+  g_ps2_kbd_enable = (UINT8)(ps2_kbd_arm("slow re-arm") != 0 ? 1u : 2u);
+  ps2_flush();
+  g_kbd_next_retry = now + ND_KBD_SLOW_TICKS;
   irq_restore(flags);
 }
 
@@ -2132,7 +2292,7 @@ void nd_input_poll(void) {
    * does, serialised against it by masking interrupts. */
   {
     UINT64 poll_flags = irq_save();
-    ps2_irq(NULL);
+    ps2_drain(1);
     irq_restore(poll_flags);
   }
   while (guard-- > 0) {
@@ -2192,6 +2352,11 @@ void nd_input_poll(void) {
    * cannot show whether the keys in between were lost or never pressed. */
   if (kbd_bytes != 0u) {
     if (g_kbd_silent >= ND_KBD_WAKE_POLLS) {
+      /* Same reason as the ladder: this is the line that says the repair (or
+       * the user) brought the keyboard back, and it lands long after the boot
+       * budget is gone. */
+      int marked = serial_urgent_begin();
+
       kputs("[KBD] first byte after ");
       ps2_dec(g_kbd_silent);
       kputs(" idle polls, kbd=");
@@ -2199,6 +2364,9 @@ void nd_input_poll(void) {
       kputs(" push=");
       ps2_dec(g_diag_key_pushes);
       kputs("\n");
+      if (marked != 0) {
+        serial_urgent_end();
+      }
     }
     g_kbd_silent = 0u;
   } else if (g_ps2_ctl == 1u) {
