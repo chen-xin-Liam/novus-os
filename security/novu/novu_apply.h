@@ -21,6 +21,12 @@
 INT32 novu_apply_path(const char *path);
 INT32 novu_apply_undo_last(const UINT8 uuid[8]);
 
+/* Delete the staged carrier file after its manifest has been applied, so the
+ * package's blocks go back to the volume instead of sitting beside the backup
+ * bank until the next update needs them. Refuses when `fs` is not the writable
+ * NovusFS root. */
+INT32 novu_apply_discard_package(vfs_fs_t *fs, const char *path);
+
 /* Delete backup banks that neither the active nor the pending slot names.
  * One-level undo can only reach those two, so a third file is a copy from
  * two updates ago that nothing reads back -- yet it still owns a full

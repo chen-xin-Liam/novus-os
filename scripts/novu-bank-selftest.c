@@ -103,8 +103,12 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
 
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *data, UINT32 len) {
   (void)fs;
-  (void)data;
-  return store(path, len);
+  if (store(path, len) != 0) return -1;
+  /* The state file is the one path whose bytes this test reads back. */
+  if (strcmp(path, "/.novusfs/update-state") == 0 && len == sizeof(g_state)) {
+    memcpy(g_state, data, len);
+  }
+  return 0;
 }
 
 int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
@@ -112,13 +116,15 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   return drop(path);
 }
 
-/* Only reached through novu_apply_path()/undo, which this test does not
- * drive; the linker needs them anyway because they share the object. */
-vfs_fs_t *vfs_root(void) { return NULL; }
+/* novu_apply_path() runs against this stand-in root and package. */
+static vfs_fs_t *g_root;
+static int g_verify_ok;
+
+vfs_fs_t *vfs_root(void) { return g_root; }
 UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out) {
-  (void)path;
-  if (out) *out = NULL;
-  return 0u;
+  UINT32 ino = g_root ? vfs_lookup_path(g_root, path) : 0u;
+  if (out) *out = ino ? g_root : NULL;
+  return ino;
 }
 
 static INT64 fake_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
@@ -136,25 +142,46 @@ static INT64 fake_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 l
 
 static INT64 fake_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                         UINT32 len) {
-  (void)fs; (void)ino; (void)off; (void)buf;
+  (void)fs; (void)buf;
+  if (ino == 0u || ino > MAX_FILES) return -1;
+  if (files[ino - 1u].blocks == 0u) return -1;
+  if (off + len > 0xffffffffu) return -1;
+  if (store(files[ino - 1u].path, (UINT32)(off + len)) != 0) return -1;
   return (INT64)len;
 }
 
 static int fake_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   (void)fs;
+  if (ino == 100u) {              /* "/.novusfs" is the only directory here */
+    if (size) *size = 0;
+    if (mode) *mode = VFS_MODE_DIR;
+    return 0;
+  }
   if (ino == 0u || ino > MAX_FILES) return -1;
   if (size) *size = files[ino - 1u].bytes;
   if (mode) *mode = VFS_MODE_FILE;
   return 0;
 }
 
+/* Child of `dir` as a full path, so the one table can serve lookups from both
+ * the root and "/.novusfs". */
+static void child_path(UINT32 dir, const char *name, char *out) {
+  if (dir == 100u) snprintf(out, 128, "/.novusfs/%s", name);
+  else snprintf(out, 128, "/%s", name);
+}
+
 static UINT32 fake_lookup(vfs_fs_t *fs, UINT32 dir, const char *name) {
-  (void)fs; (void)dir; (void)name;
-  return 0u;
+  char path[128];
+
+  child_path(dir, name, path);
+  return vfs_lookup_path(fs, path);
 }
 static UINT32 fake_creat(vfs_fs_t *fs, UINT32 dir, const char *name) {
-  (void)fs; (void)dir; (void)name;
-  return 0u;
+  char path[128];
+
+  child_path(dir, name, path);
+  if (store(path, 1u) != 0) return 0u;
+  return vfs_lookup_path(fs, path);
 }
 static UINT32 fake_mkdir(vfs_fs_t *fs, UINT32 dir, const char *name) {
   (void)fs; (void)dir; (void)name;
@@ -192,16 +219,35 @@ UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   return ~crc;
 }
 
+/* A one-entry manifest ("PUT 0 4 /a") and a header whose data region holds
+ * those four bytes, so novu_apply_path() exercises the real apply loop. */
 INT32 novu_manifest_parse(const char *text, UINT32 len,
                           novus_manifest_entry_t *out, UINT32 cap) {
-  (void)text; (void)len; (void)out; (void)cap;
-  return -1;
+  (void)text; (void)len;
+  if (cap == 0u) return -1;
+  memset(&out[0], 0, sizeof(out[0]));
+  out[0].op = NOVU_MANIFEST_PUT;
+  out[0].off = 0u;
+  out[0].len = 4u;
+  out[0].dst_len = 2u;
+  memcpy(out[0].dst, "/a", 3);
+  return 1;
 }
 
 INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey, UINT64 cur_os_ver,
                   novus_update_header_t *out_hdr) {
-  (void)buf; (void)len; (void)pubkey; (void)cur_os_ver; (void)out_hdr;
-  return -1;
+  (void)buf; (void)len; (void)pubkey; (void)cur_os_ver;
+  if (!g_verify_ok) return -1;
+  memset(out_hdr, 0, sizeof(*out_hdr));
+  out_hdr->magic = NOVU_FULL_MAGIC;
+  out_hdr->file_type = NOVU_TYPE_FULL;
+  out_hdr->entry_count = 1u;
+  out_hdr->meta_offset = 0u;
+  out_hdr->meta_len = 16u;
+  out_hdr->data_offset = 128u;
+  out_hdr->data_len = 64u;
+  for (UINT32 i = 0; i < 8u; i++) out_hdr->patch_uuid_bin[i] = (UINT8)(i + 1u);
+  return 0;
 }
 
 const UINT8 *novu_update_root_pubkey(void) {
@@ -240,6 +286,7 @@ static void setup_fs(void) {
   fs.read = fake_read;
   fs.write = fake_write;
   fs.stat = fake_stat;
+  g_root = &fs;
 }
 
 int main(void) {
@@ -283,6 +330,30 @@ int main(void) {
   CHECK(novu_apply_release_stale_bank(&fs) == NOVU_APPLY_EIO);
   CHECK(find("/.novusfs/update-0") != NULL);
   CHECK(find("/.novusfs/update-1") != NULL);
+
+  /* 6. An applied carrier is released. The package is read once, verified and
+   *    its manifest lands in the tree; keeping the file would hold its blocks
+   *    against the next update's bank on an 8 MiB volume. */
+  reset(1, 0, 2);
+  g_verify_ok = 1;
+  CHECK(store("/updates/u1.novu", 16u * NOVUSFS_BLOCK_SIZE) == 0);
+  UINT64 before = used_blocks;
+  CHECK(novu_apply_path("/updates/u1.novu") == NOVU_APPLY_OK);
+  CHECK(find("/updates/u1.novu") == NULL);
+  CHECK(used_blocks < before);
+  CHECK(find("/.novusfs/update-1") != NULL);   /* the new undo bank */
+
+  /* 7. A carrier that fails verification stays put: re-downloading it is the
+   *    only way to retry, and the caller may want to report its path. */
+  reset(1, 0, 2);
+  g_verify_ok = 0;
+  CHECK(store("/updates/bad.novu", 16u * NOVUSFS_BLOCK_SIZE) == 0);
+  CHECK(novu_apply_path("/updates/bad.novu") == NOVU_APPLY_EVERIFY);
+  CHECK(find("/updates/bad.novu") != NULL);
+
+  /* 8. Only the writable system volume owns its packages. */
+  CHECK(novu_apply_discard_package(NULL, "/updates/u1.novu") == NOVU_APPLY_EDENY);
+  g_verify_ok = 1;
 
   printf("novu-bank-selftest: %u checks, %u failures\n", checks, failures);
   return failures == 0u ? 0 : 1;

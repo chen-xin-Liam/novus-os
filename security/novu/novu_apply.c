@@ -338,7 +338,27 @@ INT32 novu_apply_path(const char *path) {
         }
     }
     kfree(pkg);
+    /* The carrier has done its work once the manifest is in the tree: every
+     * byte it holds is either applied or captured in the backup bank, and the
+     * next CHECK would only re-verify the same file. On the 8 MiB system
+     * volume a 1 MiB package is an eighth of the disk - leaving it behind is
+     * what made a successful update report a volume with no room for the next
+     * one. A failed apply keeps the file so the user can retry without
+     * downloading it again. */
+    if (rc == NOVU_APPLY_OK && source == root) {
+        (void)novu_apply_discard_package(root, path);
+    }
     return rc;
+}
+
+/* Release a carrier that has been applied (or is otherwise dead). Only the
+ * system volume is touched: a package staged on removable media belongs to
+ * whoever put it there. */
+INT32 novu_apply_discard_package(vfs_fs_t *fs, const char *path) {
+    if (fs == NULL || path == NULL || !writable_root(fs)) {
+        return NOVU_APPLY_EDENY;
+    }
+    return remove_file(fs, path) == 0 ? NOVU_APPLY_OK : NOVU_APPLY_EIO;
 }
 
 INT32 novu_apply_undo_last(const UINT8 uuid[8]) {
