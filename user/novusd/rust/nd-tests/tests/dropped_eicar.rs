@@ -7,7 +7,7 @@ use nd_platform_linux::LinuxHal;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DROPPED_EICAR: &str = "/mnt/c/Users/陈信/AppData/Local/Temp/codebuddy-dropped-files/7b17c74e-9e4c-4fc2-9293-37006c114d20/eicar.com";
+const DROPPED_EICAR_ENV: &str = "NOVUS_DROPPED_EICAR";
 const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
 fn builtin_db() -> Vec<u8> {
@@ -27,9 +27,11 @@ fn builtin_db() -> Vec<u8> {
 
 #[test]
 fn dropped_eicar_is_found_and_deleted() {
-    let source = Path::new(DROPPED_EICAR);
+    let source = std::env::var_os(DROPPED_EICAR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("codebuddy-dropped-files/eicar.com"));
     if !source.exists() {
-        eprintln!("skip: dropped EICAR sample not present at {DROPPED_EICAR}");
+        eprintln!("skip: set {DROPPED_EICAR_ENV} to the dropped EICAR sample path");
         return;
     }
 

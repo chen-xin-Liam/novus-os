@@ -5,8 +5,8 @@ SHELL := /bin/bash
 ROOT := $(CURDIR)
 export ROOT
 
-CARGO_HOME ?= /home/dev/.cargo
-RUSTUP_HOME ?= /home/dev/.rustup
+CARGO_HOME ?= $(HOME)/.cargo
+RUSTUP_HOME ?= $(HOME)/.rustup
 export CARGO_HOME RUSTUP_HOME
 export PATH := $(CARGO_HOME)/bin:$(PATH)
 

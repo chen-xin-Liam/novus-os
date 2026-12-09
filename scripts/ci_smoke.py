@@ -40,12 +40,14 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 OVSMF_CODE_CHOICES = (
     Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
     Path("/usr/share/OVMF/OVMF_CODE.fd"),
-    Path("/home/user/local/usr/share/OVMF/OVMF_CODE.fd"),
+    Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_CODE_4M.fd",
+    Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_CODE.fd",
 )
 OVMF_VARS_CHOICES = (
     Path("/usr/share/OVMF/OVMF_VARS_4M.fd"),
     Path("/usr/share/OVMF/OVMF_VARS.fd"),
-    Path("/home/user/local/usr/share/OVMF/OVMF_VARS.fd"),
+    Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_VARS_4M.fd",
+    Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_VARS.fd",
 )
 
 

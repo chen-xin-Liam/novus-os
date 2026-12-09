@@ -2,8 +2,8 @@
 # Shared environment setup. Usage: source scripts/env.sh [check]
 set -euo pipefail
 
-export CARGO_HOME="${CARGO_HOME:-/home/dev/.cargo}"
-export RUSTUP_HOME="${RUSTUP_HOME:-/home/dev/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 check() {
