@@ -100,6 +100,19 @@ fn is_builtin(name: &[u8]) -> bool {
     BUILTINS.iter().any(|(n, _)| n.as_bytes() == name)
 }
 
+/// Visit every word that can start a command line: the built-ins, then the
+/// applications the shell can spawn from `/bin`. Tab completion in the
+/// terminal walks this list instead of keeping a second hand-written copy,
+/// which is how `help` and the dispatcher once drifted apart.
+pub fn each_command(mut f: impl FnMut(&str)) {
+    for (n, _) in BUILTINS.iter() {
+        f(n);
+    }
+    for a in KNOWN_APPS.iter() {
+        f(a);
+    }
+}
+
 fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
     for (n, f) in BUILTINS.iter() {
         if n.as_bytes() == name {

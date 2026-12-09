@@ -9,7 +9,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{ipc, shell, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, shell, sinfo, sys, ui, wm};
 
 // A row is 864 px wide (144 ASCII cells) and 16 px tall, which is exactly
 // the Unicode cell height: ASCII keeps its 6x9 face, Chinese and other
@@ -632,6 +632,183 @@ fn con_recall(input: &mut [u8], ilen: &mut usize, icre: &mut usize, hist: &[u8],
     }
 }
 
+/* ---- Tab completion -------------------------------------------------------
+ * Tab used to be dead at both ends: the kernel console dropped it (it sits
+ * above ND_KEY_BASE, so the "not text" gate ate it before the byte path that
+ * only forwards >= 0x20), and even once delivered both front ends threw it
+ * away.
+ * One press now extends the word before the caret to the longest common prefix
+ * of what can come next - command names in command position, directory entries
+ * inside a word that names a path - and appends a space, or a slash when the
+ * single match is a directory. */
+
+/// Longest name completion will ever produce: a directory entry's name field is
+/// 57 bytes including the terminator.
+const COMP_MAX: usize = 56;
+
+/// Bytes that end a shell word for completion. Anything that starts a new
+/// token, a redirect or a quoted run leaves the word alone.
+fn word_break(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'|'
+            | b';'
+            | b'&'
+            | b'<'
+            | b'>'
+            | b'('
+            | b')'
+            | b'\''
+            | b'"'
+            | b'$'
+    )
+}
+
+fn word_start(input: &[u8], icre: usize) -> usize {
+    let mut i = icre;
+    while i > 0 && !word_break(input[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+/// Longest common prefix of the candidate names, plus enough context to decide
+/// what to append once there is only one candidate left.
+struct Comp {
+    lcp: [u8; COMP_MAX],
+    len: usize,
+    hits: usize,
+    dir: bool,
+}
+
+impl Comp {
+    fn new() -> Comp {
+        Comp { lcp: [0u8; COMP_MAX], len: 0, hits: 0, dir: false }
+    }
+
+    fn offer(&mut self, name: &[u8], is_dir: bool) {
+        if name.is_empty() {
+            return;
+        }
+        if self.hits == 0 {
+            let n = name.len().min(COMP_MAX);
+            self.lcp[..n].copy_from_slice(&name[..n]);
+            self.len = n;
+            self.dir = is_dir;
+        } else {
+            let mut k = 0usize;
+            while k < self.len && k < name.len() && self.lcp[k] == name[k] {
+                k += 1;
+            }
+            self.len = k;
+        }
+        self.hits += 1;
+    }
+}
+
+/// Insert `s` at the caret, shifting the tail right. Returns false when the
+/// input buffer has no room, in which case nothing changed.
+fn insert_bytes(input: &mut [u8], ilen: &mut usize, icre: &mut usize, s: &[u8]) -> bool {
+    if *ilen + s.len() > input.len() {
+        return false;
+    }
+    let mut i = *ilen;
+    while i > *icre {
+        input[i + s.len() - 1] = input[i - 1];
+        i -= 1;
+    }
+    input[*icre..*icre + s.len()].copy_from_slice(s);
+    *ilen += s.len();
+    *icre += s.len();
+    true
+}
+
+/// One Tab press on the text console.
+fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: &mut usize) {
+    let ws = word_start(&input[..*ilen], *icre);
+    let typed = *icre - ws;
+    if typed == 0 {
+        return;
+    }
+    let mut comp = Comp::new();
+    /* Bytes of the word that the candidates share with it: the whole word for a
+     * command name, only the last component when it names a path. The longest
+     * common prefix is measured against the candidates alone, so the append
+     * point has to be this prefix length - using the word length there made
+     * `cd /te` complete to `/tep/`, one byte of "temp" short of the start. */
+    let mut plen = typed;
+    {
+        let word = &input[ws..*icre];
+        let slash = word.iter().rposition(|&b| b == b'/');
+        if ws == 0 && slash.is_none() && word.first() != Some(&b'.') {
+            shell::cmds::each_command(|n| {
+                let nb = n.as_bytes();
+                if nb.starts_with(word) {
+                    comp.offer(nb, false);
+                }
+            });
+        } else {
+            /* Inside a path: only the last component is completed, and the
+             * part before it is what gets opened. */
+            let (dir, pat) = match slash {
+                Some(i) => {
+                    plen = word.len() - i - 1;
+                    (&word[..i + 1], &word[i + 1..])
+                }
+                None => (&word[..0], word),
+            };
+            let mut base = [0u8; shell::PATH_MAX];
+            let blen = if dir.is_empty() {
+                shell.abs_path(b".", &mut base)
+            } else {
+                shell.abs_path(dir, &mut base)
+            };
+            let bstr = match core::str::from_utf8(&base[..blen]) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if let Some(fd) = fs::opendir(bstr) {
+                while let Some(Some(e)) = fs::readdir(fd) {
+                    let nm = e.name().as_bytes();
+                    let dot = nm.first() == Some(&b'.');
+                    if dot && (nm == b"." || nm == b"..") {
+                        continue;
+                    }
+                    if dot && pat.first() != Some(&b'.') {
+                        continue;
+                    }
+                    if nm.starts_with(pat) {
+                        comp.offer(nm, e.mode == fs::MODE_DIR);
+                    }
+                }
+                fs::close(fd);
+            }
+        }
+    }
+    if comp.hits == 0 || comp.len <= plen {
+        return;
+    }
+
+    let mut tail = [0u8; COMP_MAX + 1];
+    let mut tn = comp.len - plen;
+    tail[..tn].copy_from_slice(&comp.lcp[plen..comp.len]);
+    if comp.hits == 1 {
+        tail[tn] = if comp.dir { b'/' } else { b' ' };
+        tn += 1;
+    }
+
+    /* Park the caret on the first byte of the word, then rewrite the row from
+     * there, which is what every other edit does. */
+    let back = con_chars(&input[ws..*icre]);
+    if back > 0 {
+        con_csi(back, b'D');
+    }
+    if insert_bytes(input, ilen, icre, &tail[..tn]) {
+        con_redraw_tail(&input[..], *ilen, ws, *icre);
+    }
+}
+
 /// Runs the shell over the text console, with no window manager. Chosen
 /// automatically when the WM port is absent (e.g. the "no desktop" boot
 /// option, which never initialises graphics and draws straight to the
@@ -826,12 +1003,21 @@ fn console_mode() -> ! {
                         hist_idx = shell.history_len();
                         break 'line;
                     }
+                    0x09 => {
+                        /* Tab: finish the word at the caret. */
+                        con_complete(&shell, &mut input, &mut ilen, &mut icre);
+                    }
                     0x15 => {
-                        if ilen > 0 {
+                        /* ^U: kill from the start of the line to the caret,
+                         * leaving the tail in place. It used to wipe the whole
+                         * row, text to the right of the caret included, so
+                         * fixing a typo at the end of a command with ^U threw
+                         * the command away as well. */
+                        if icre > 0 {
+                            con_remove_range(&mut input, &mut ilen, 0, icre);
                             icre = 0;
                             con_csi(pcols + 1, b'G');
-                            sys::console_write(b"\x1b[K");
-                            ilen = 0;
+                            con_redraw_tail(&input, ilen, 0, 0);
                         }
                     }
                     /* The remaining readline bindings the kernel already

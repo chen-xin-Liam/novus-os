@@ -440,6 +440,13 @@ static void con_feed_event(const nd_event_t *ev) {
     push_in(0x0du);
     return;
   }
+  /* Tab never reached a terminal: it is above ND_KEY_BASE, so the "not text"
+   * gate at the bottom of this function swallowed it, and the plain-byte path
+   * only forwards bytes >= 0x20. Send it as the control byte a PTY would. */
+  if (k == ND_KEY_TAB) {
+    push_in(0x09u);
+    return;
+  }
   if (k == ND_KEY_BACK) {
     push_in(0x08u);
     return;
