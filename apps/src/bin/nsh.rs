@@ -518,6 +518,108 @@ fn copy_to(dst: &mut [u8], o: &mut usize, src: &[u8]) {
     }
 }
 
+/// Display width of a UTF-8 run, in console cells: full-width CJK (3- and
+/// 4-byte sequences) takes two cells, everything else one.
+fn con_cols(s: &[u8]) -> usize {
+    let mut cols = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        cols += if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            1
+        } else {
+            2
+        };
+        i += 1;
+        while i < s.len() && (s[i] & 0xC0) == 0x80 {
+            i += 1;
+        }
+    }
+    cols
+}
+
+fn con_prev_char(s: &[u8], mut i: usize) -> usize {
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && (s[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+fn con_next_char(s: &[u8], mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    i += 1;
+    while i < s.len() && (s[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Emit `ESC[<n><final>`. The kernel console parses D (left), C (right),
+/// G (absolute column) and K (erase to end of line), which is all the editor
+/// below needs to move and rewrite the current row.
+fn con_csi(n: usize, final_byte: u8) {
+    let mut out = [0u8; 24];
+    let mut o = 0usize;
+    out[o] = 0x1b;
+    o += 1;
+    out[o] = b'[';
+    o += 1;
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = n;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        out[o] = digits[d];
+        o += 1;
+    }
+    out[o] = final_byte;
+    o += 1;
+    sys::console_write(&out[..o]);
+}
+
+/// Rewrite the row from `from` to the end of the line and put the caret back at
+/// `caret`. Used after any edit, so the console row and the shell buffer can
+/// never disagree.
+fn con_redraw_tail(input: &[u8], ilen: usize, from: usize, caret: usize) {
+    if from < ilen {
+        sys::console_write(&input[from..ilen]);
+    }
+    sys::console_write(b"\x1b[K");
+    let back = con_cols(&input[caret..ilen]);
+    if back > 0 {
+        con_csi(back, b'D');
+    }
+}
+
+fn con_remove_range(input: &mut [u8], ilen: &mut usize, from: usize, to: usize) {
+    if from >= to || to > *ilen {
+        return;
+    }
+    let n = to - from;
+    let mut i = from;
+    while i + n < *ilen {
+        input[i] = input[i + n];
+        i += 1;
+    }
+    *ilen -= n;
+}
+
 /// Runs the shell over the text console, with no window manager. Chosen
 /// automatically when the WM port is absent (e.g. the "no desktop" boot
 /// option, which never initialises graphics and draws straight to the
@@ -531,13 +633,23 @@ fn console_mode() -> ! {
     sys::console_write(b"\x1b[2J\x1b[H");
     sys::console_write(b"\x1b[36mNovus OS nsh (console)\x1b[0m - type 'help'.\r\n");
 
+    /* Caret position inside `input`, in bytes. The console used to be
+     * append-only: Left/Right/Home/End did nothing and Delete erased the
+     * character *before* the caret. The kernel now forwards those keys as ANSI
+     * sequences and parses the cursor escapes emitted here, so editing happens
+     * where the caret actually is. */
+    let mut icre = 0usize;
+    let mut esc = 0u8; /* 0 none, 1 after ESC, 2 inside ESC[ */
+    let mut esc_num = 0u32;
+
     loop {
         let plen = build_prompt(&shell, &mut prompt);
         sys::console_write(b"\x1b[36m");
         sys::console_write(&prompt[..plen]);
         sys::console_write(b"\x1b[0m");
+        icre = 0;
 
-        /* Read one command line, byte by byte, with minimal editing. */
+        /* Read one command line, with in-line editing. */
         let mut buf = [0u8; 64];
         'line: loop {
             let n = sys::console_read(&mut buf) as usize;
@@ -549,8 +661,93 @@ fn console_mode() -> ! {
             }
             for k in 0..n {
                 let b = buf[k];
+                if esc == 1 {
+                    if b == b'[' {
+                        esc = 2;
+                        esc_num = 0;
+                    } else {
+                        esc = 0;
+                    }
+                    continue;
+                }
+                if esc == 2 {
+                    if b.is_ascii_digit() {
+                        esc_num = esc_num * 10 + (b - b'0') as u32;
+                        if esc_num > 9999 {
+                            esc_num = 9999;
+                        }
+                        continue;
+                    }
+                    let param = if esc_num == 0 { 1 } else { esc_num as usize };
+                    esc = 0;
+                    esc_num = 0;
+                    match b {
+                        b'D' | b'C' => {
+                            let mut left = param;
+                            let mut moved = 0usize;
+                            while left > 0 {
+                                let to = if b == b'D' {
+                                    con_prev_char(&input[..ilen], icre)
+                                } else {
+                                    con_next_char(&input[..ilen], icre)
+                                };
+                                if to == icre {
+                                    break;
+                                }
+                                icre = to;
+                                moved += 1;
+                                left -= 1;
+                            }
+                            if moved > 0 {
+                                con_csi(moved, b);
+                            }
+                        }
+                        b'H' | b'F' => {
+                            let back = con_cols(&input[icre..ilen]);
+                            if b == b'H' {
+                                icre = 0;
+                                con_csi(plen + 1, b'G');
+                            } else {
+                                icre = ilen;
+                                if back > 0 {
+                                    con_csi(back, b'C');
+                                }
+                            }
+                        }
+                        b'~' => match param {
+                            3 => {
+                                /* Delete: drop the character to the *right* of
+                                 * the caret. */
+                                if icre < ilen {
+                                    let to = con_next_char(&input[..ilen], icre);
+                                    con_remove_range(&mut input, &mut ilen, icre, to);
+                                    con_redraw_tail(&input, ilen, icre, icre);
+                                }
+                            }
+                            1 | 7 => {
+                                icre = 0;
+                                con_csi(plen + 1, b'G');
+                            }
+                            4 | 8 => {
+                                let back = con_cols(&input[icre..ilen]);
+                                icre = ilen;
+                                if back > 0 {
+                                    con_csi(back, b'C');
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    continue;
+                }
                 match b {
+                    0x1b => esc = 1,
                     0x0d | 0x0a => {
+                        if icre < ilen {
+                            let back = con_cols(&input[icre..ilen]);
+                            con_csi(back, b'C');
+                        }
                         sys::console_write(b"\r\n");
                         {
                             let mut sink = SerialSink { line: [0u8; 1024], n: 0 };
@@ -560,30 +757,47 @@ fn console_mode() -> ! {
                             shell.push_history(&input[..ilen]);
                         }
                         ilen = 0;
+                        icre = 0;
                         break 'line;
                     }
                     0x7f | 0x08 => {
-                        if ilen > 0 {
-                            ilen -= 1;
-                            sys::console_write(b"\x08 \x08");
+                        if icre > 0 {
+                            let from = con_prev_char(&input[..ilen], icre);
+                            con_remove_range(&mut input, &mut ilen, from, icre);
+                            icre = from;
+                            con_redraw_tail(&input, ilen, icre, icre);
                         }
                     }
                     0x03 => {
+                        if icre < ilen {
+                            let back = con_cols(&input[icre..ilen]);
+                            con_csi(back, b'C');
+                        }
                         sys::console_write(b"^C\r\n");
                         ilen = 0;
+                        icre = 0;
                         break 'line;
                     }
                     0x15 => {
-                        while ilen > 0 {
-                            ilen -= 1;
-                            sys::console_write(b"\x08 \x08");
+                        if ilen > 0 {
+                            icre = 0;
+                            con_csi(plen + 1, b'G');
+                            sys::console_write(b"\x1b[K");
+                            ilen = 0;
                         }
                     }
                     _ => {
                         if b >= 0x20 && ilen < INPUT_MAX {
-                            input[ilen] = b;
+                            /* Insert at the caret, then rewrite the tail. */
+                            let mut i = ilen;
+                            while i > icre {
+                                input[i] = input[i - 1];
+                                i -= 1;
+                            }
+                            input[icre] = b;
                             ilen += 1;
-                            sys::console_write(&buf[k..k + 1]);
+                            icre += 1;
+                            con_redraw_tail(&input, ilen, icre - 1, icre);
                         }
                     }
                 }
