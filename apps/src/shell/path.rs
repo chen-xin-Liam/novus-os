@@ -89,6 +89,17 @@ pub fn normalize(cwd: &[u8], input: &[u8], out: &mut [u8]) -> usize {
                     k -= 1;
                 }
                 slen = k;
+                /* `k` stops *on* the separator that closed the component we
+                 * just left, so "/x/y/z" folded once becomes "/x/y/" and the
+                 * next ".." in the same command sees a trailing slash, walks
+                 * nowhere and returns the same buffer: "cd ../../.." from
+                 * /x/y/z landed on /x/y/ instead of /. Drop the separator so
+                 * every level of ".." really climbs one directory, which is
+                 * also what keeps the result free of the trailing slash the
+                 * callers assume (cp/mv compare canonical paths). */
+                while slen > 1 && stack[slen - 1] == b'/' {
+                    slen -= 1;
+                }
             }
             continue;
         }

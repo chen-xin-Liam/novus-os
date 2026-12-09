@@ -888,6 +888,18 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
             }
             copy_recursive(shell, sap, args[k], dap_str, dpath, out, &mut status);
         } else {
+            /* `cp dir file` used to run the directory through copy_file: the
+             * open succeeds, every read fails, an empty destination is
+             * created, then deleted again and the user is told "write failed".
+             * Say what is actually wrong instead, the way GNU cp does. */
+            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+            if src_is_dir {
+                puts(out, "cp: -r not specified; omitting directory '");
+                putb(out, args[k]);
+                puts(out, "'\n");
+                status = 1;
+                continue;
+            }
             copy_file(shell, sap, dap_str, out, &mut status);
         }
     }
