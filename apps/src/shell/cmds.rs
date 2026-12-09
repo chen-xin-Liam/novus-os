@@ -1437,11 +1437,32 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
-        if fs::open(ap, true).is_none() {
-            puts(out, "touch: cannot touch '");
-            putb(out, a);
-            putc(out, b'\n');
-            status = 1;
+        /* Two defects lived in the one-liner that used to be here. First, an
+         * existing path was opened only to prove it exists and the descriptor
+         * was never closed: the task table holds TASK_FD_MAX entries and the
+         * shell never exits, so thirteen touches in a row left every later
+         * redirect and even `ls` failing with "cannot open". Second, a
+         * directory opened just as happily and got a success, while GNU touch
+         * refuses it. Stat first: nothing to update on a file that already
+         * exists, and the create path closes the descriptor it opens. */
+        match fs::stat(ap) {
+            Some(st) => {
+                if st.mode == fs::MODE_DIR {
+                    puts(out, "touch: ");
+                    putb(out, a);
+                    puts(out, ": is a directory\n");
+                    status = 1;
+                }
+            }
+            None => match fs::open(ap, true) {
+                Some(fd) => { fs::close(fd); }
+                None => {
+                    puts(out, "touch: cannot touch '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    status = 1;
+                }
+            },
         }
     }
     status
