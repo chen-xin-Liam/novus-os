@@ -331,11 +331,18 @@ static UINT32 g_evt_log;
  * already runs between frames. The ring only has to cover one client's
  * repaint, not a paste, so it stays small and fixed. */
 #define NWM_KEY_BACKLOG 24
+/* A key that could not be delivered for three seconds has missed its moment:
+ * the user has typed past it and the client it belonged to is either gone or
+ * wedged. Dropping it bounds how long one bad entry can hold the ring. */
+#define NWM_KEY_PARK_TICKS 300u
 static nwm_ev_key_t g_key_backlog[NWM_KEY_BACKLOG];
 static UINT64       g_key_owner[NWM_KEY_BACKLOG];
+static UINT32       g_key_tick[NWM_KEY_BACKLOG];
 static UINT32       g_key_head;
 static UINT32       g_key_count;
 static UINT32       g_key_overflow;
+static UINT32       g_key_gone;   /* dropped: the owner's inbox is gone */
+static UINT32       g_key_stale;  /* dropped: window closed / entry aged out */
 
 static UINT32 key_park(UINT64 owner, const nwm_ev_key_t *m) {
   UINT32 slot;
@@ -347,27 +354,70 @@ static UINT32 key_park(UINT64 owner, const nwm_ev_key_t *m) {
   slot = (g_key_head + g_key_count) % NWM_KEY_BACKLOG;
   g_key_backlog[slot] = *m;
   g_key_owner[slot] = owner;
+  g_key_tick[slot] = (UINT32)sched_ticks();
   g_key_count++;
   return 1u;
 }
 
-/* Hand parked keys over again. One refused send stops the flush: the queue is
- * still full, and the order the user typed has to be kept. */
+static void key_drop_head(void) {
+  g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
+  g_key_count--;
+}
+
+/* Hand parked keys over again. A refused send with a *full* queue stops the
+ * flush - the order the user typed has to be kept, and the next tick retries -
+ * but every other outcome has to move the head on:
+ *
+ * - the window or the process is gone (closed while the key was parked: with
+ *   pids being task slots, the next window to open can occupy the same pid, so
+ *   a key parked for the old window must be matched against the window too);
+ * - the client's inbox does not exist (IPC_ENOENT - in tree that is a task
+ *   whose inbox could not be created at all, the "[IPC] warning: no inbox for
+ *   pid" case) or cannot take the payload;
+ * - the entry has been sitting here for NWM_KEY_PARK_TICKS.
+ *
+ * Before this, the flush returned on *any* error. One entry whose inbox was
+ * gone therefore never left the ring: every later keystroke could only park
+ * behind it, the ring filled up to NWM_KEY_BACKLOG, and from then on every key
+ * was dropped silently - a keyboard that "does not work any more" until the
+ * next reboot, with the PS/2 side perfectly healthy. That is the shape of the
+ * long session that opened and closed many windows. */
 void nwm_key_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+
   while (g_key_count != 0u) {
     UINT64 owner = g_key_owner[g_key_head];
+    nwm_window_t *w;
     int rc;
 
+    if ((UINT32)(now - g_key_tick[g_key_head]) >= NWM_KEY_PARK_TICKS) {
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    w = win_get(g_key_backlog[g_key_head].win);
+    if (w == 0 || w->owner != owner) {
+      /* Window closed, or its id now belongs to somebody else. */
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
     if (sched_find_pid(owner) == 0) {
       /* The window is gone; nobody is waiting for these keys any more. */
-      g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
-      g_key_count--;
+      g_key_stale++;
+      key_drop_head();
       continue;
     }
     rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
                   &g_key_backlog[g_key_head], sizeof(nwm_ev_key_t));
+    if (rc == IPC_EBUSY) {
+      return; /* queue still full: keep the order, retry next tick */
+    }
     if (rc != IPC_OK) {
-      return;
+      /* No inbox to answer: nothing this entry can ever reach again. */
+      g_key_gone++;
+      key_drop_head();
+      continue;
     }
     /* A parked key reaches the client here, not in deliver_key(): stamp the
      * ladder's B stage now so the measured latency covers the wait the user
@@ -377,8 +427,7 @@ void nwm_key_backlog_flush(void) {
       g_kt_win = g_key_backlog[g_key_head].win;
       g_kt_stage = 2u;
     }
-    g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
-    g_key_count--;
+    key_drop_head();
     g_events++;
     g_key_flushed++;
   }
@@ -3340,6 +3389,49 @@ int nwm_selftest(void) {
     fake_msg(&m, NWM_REQ_MOVE, 0xF003ull, &mv, sizeof(mv));
     handle_request(&m);
     pass &= expect(win_get(a) != 0 && win_get(a)->rect.x == before, "denied");
+  }
+
+  /* Keyboard backlog: an entry that can never be delivered again must not hold
+   * the ring. Two are parked for windows that no longer exist; the first one has
+   * to be dropped and the second one still has to be looked at, because a flush
+   * that stopped at the first bad entry is how the ring filled up and every
+   * later keystroke ended up on the floor. */
+  {
+    nwm_ev_key_t k;
+    UINT32       dropped_before = g_key_gone + g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'w';
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = 0x7FFEu;
+    pass &= expect(key_park(0xF002ull, &k) == 1u, "park behind it");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "a dead window does not wedge the ring");
+    pass &= expect(g_key_gone + g_key_stale - dropped_before == 2u,
+                   "both entries accounted for");
+  }
+  /* Every stale reason on its own: aged out, window closed, window id reused
+   * by another owner, process gone. */
+  {
+    nwm_ev_key_t k;
+    UINT32       stale_before = g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'y';
+    k.win = a;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park an aged key");
+    g_key_tick[(g_key_head + g_key_count - 1u) % NWM_KEY_BACKLOG] =
+        (UINT32)sched_ticks() - NWM_KEY_PARK_TICKS;
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = b;
+    pass &= expect(key_park(0xF009ull, &k) == 1u, "park across a reused id");
+    k.win = a;
+    pass &= expect(key_park(0xF008ull, &k) == 1u, "park for a dead process");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "stale keys are dropped, not retried");
+    pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
   }
 
   /* Tear down in the same order a client would. */
