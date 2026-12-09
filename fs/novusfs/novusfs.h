@@ -216,6 +216,10 @@ typedef struct novusfs_fs {
                                   * redo that makes them durable only runs
                                   * at commit, so dropping one mid-flight
                                   * loses the blocks it carried. */
+  UINT64    wal_tx_start;        /* write-pointer offset where the open
+                                  * transaction began; wal_abort() rewinds to
+                                  * it so an abandoned group does not sit in
+                                  * the ring shadowing a later group scan. */
   UINT64    data_start;          /* first data block (derived) */
   UINT64    data_blocks;         /* number of data blocks (derived) */
 
@@ -229,6 +233,14 @@ typedef struct novusfs_fs {
   UINT8    *blkbuf;              /* one block, data path (file/dir) */
   UINT8    *walbuf;              /* WAL_HDR_SIZE + payload assembly */
   UINT8    *crcbuf;              /* WAL_CRC_PREFIX + payload, for CRC-32 */
+
+  /* The bitmap block currently being edited, held back until the active
+   * transaction commits so that "block allocated" and "inode points at it"
+   * become durable together.  Writing the bit eagerly instead leaked the
+   * block on every power cut between the two (see balloc.c). */
+  UINT8    *bmapbuf;             /* one bitmap block image */
+  UINT64    bmap_blk;            /* block held in bmapbuf, 0 == empty */
+  UINTN     bmap_dirty;          /* 1 == image not yet on the medium */
 
   UINT64    next_txid;
   UINT64    mtime_counter;
@@ -310,6 +322,17 @@ void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
 /* Number of free data blocks (diagnostics). */
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
 
+/* Staged bitmap plumbing, driven by wal.c.  While a transaction is open the
+ * bitmap block it dirtied is held in bmapbuf; wal_commit() folds it into the
+ * log so the bit and the inode that names the block land in one commit.
+ * novusfs_bmap_commit() returns 0 on success (nothing to do counts as
+ * success); novusfs_bmap_sync() writes a dirty image straight through and is
+ * what abort and unmount need so an abandoned allocation does not stay
+ * half-persisted. */
+int  novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid);
+int  novusfs_bmap_sync(novusfs_fs_t *fs);
+void novusfs_bmap_invalidate(novusfs_fs_t *fs);
+
 /* ------------------------------------------------------------------ */
 /* inode.c - inode table                                               */
 /* ------------------------------------------------------------------ */
@@ -345,6 +368,15 @@ void novusfs_inode_free(novusfs_fs_t *fs, UINT32 ino);
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc);
 
+/* Release every block from logical block `keep_lblks` on: the data blocks,
+ * then any indirect level that has no pointer left. The inode copy is
+ * updated in place (dblock/iblk/diblk/blocks) and the caller persists it;
+ * returns the number of blocks returned to the bitmap. A file that shrinks
+ * without this keeps its tail blocks marked "taken" while no inode names
+ * them - the bitmap can never hand them out again. */
+UINT32 novusfs_inode_trim(novusfs_fs_t *fs, novusfs_inode_t *in,
+                          UINT64 keep_lblks);
+
 /* ------------------------------------------------------------------ */
 /* dir.c - directories                                                 */
 /* ------------------------------------------------------------------ */
@@ -373,6 +405,15 @@ int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
 /* Initialise a freshly allocated directory inode with "." and "..". */
 int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
                      UINT32 parent_ino, UINT64 txid);
+
+/* Point an existing directory's ".." at `parent_ino`, leaving "." and every
+ * other entry alone. Used by rename when a directory changes parent: the
+ * entry has to be rewritten in place, because dir_remove()+dir_add() would
+ * stage the same block twice inside one transaction and the WAL keeps only
+ * the first record for a block ("." and ".." are logged as one image for
+ * the same reason - see dir_init). */
+int novusfs_dir_set_parent(novusfs_fs_t *fs, novusfs_inode_t *din,
+                           UINT32 parent_ino, UINT64 txid);
 
 /* Call `cb` for every live entry of `dir_ino`. `ctx` is passed through. */
 typedef void (*novusfs_readdir_cb)(void *ctx, UINT32 ino, const char *name);

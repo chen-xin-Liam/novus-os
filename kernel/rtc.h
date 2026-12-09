@@ -21,7 +21,12 @@ _Static_assert(sizeof(rtc_calendar_t) == 8u, "calendar ABI");
 /* UTC when local == 0, system timezone otherwise. */
 int rtc_calendar_read(int local, rtc_calendar_t *out);
 int rtc_tz_hours(void);
+/* Sets the display offset (whole hours east of UTC) and persists it to the
+ * system partition. Returns -1 when the value is out of range. */
 int rtc_tz_set(UINT64 hours);
+/* Loads the persisted offset once the system partition is mounted; call it
+ * before anything asks for local time. */
+void rtc_tz_init(void);
 
 /* Current local time. Returns 1 on success, 0 when the chip did not
  * settle (or the machine has no RTC), in which case nothing is written. */

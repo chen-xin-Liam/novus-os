@@ -258,10 +258,10 @@ typedef struct {
 typedef struct {
   UINT32 win;
   INT32  x, y;      /* client-area local */
-  UINT8  type;      /* ND_EV_MOUSE_* */
+  UINT8  type;      /* ND_EV_MOUSE_* or ND_EV_WHEEL */
   UINT8  button;
   UINT8  mods;
-  UINT8  pad;
+  INT8   wheel;     /* ND_EV_WHEEL only: notches, + is away from the user */
 } nwm_ev_mouse_t;
 
 typedef struct {

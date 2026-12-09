@@ -367,6 +367,7 @@ UINT64 wal_begin(novusfs_fs_t *fs) {
   }
   txid = fs->next_txid++;
   fs->wal_active_txid = txid;
+  fs->wal_tx_start = fs->sb.wal_write_ptr % fs->wal_bytes;
   return txid;
 }
 
@@ -414,16 +415,32 @@ int wal_commit(novusfs_fs_t *fs, UINT64 txid) {
     return -1;
   }
   /* Commit marker: payload-less record carrying the transaction id. */
+  /* A bitmap block the transaction dirtied has to land in the same commit
+   * as the inode that names the block it allocated, otherwise a power cut
+   * between the two leaves the block marked used with nothing pointing at
+   * it.  Staging it here makes it one more redo record of this tx. */
+  if (novusfs_bmap_commit(fs, txid) != 0) {
+    (void)novusfs_bmap_sync(fs);
+    fs->wal_active_txid = 0;
+    return -1;
+  }
   if (wal_append_entry(fs, txid, NOVUSFS_TX_COMMIT, 0, NULL, 0) != 0) {
     fs->wal_active_txid = 0;
     return -1;
   }
-  /* The marker is what makes the transaction durable at recovery, and it
-   * only counts once the ring bytes behind it have reached the medium: left
-   * in the device's write cache, a power loss would let recovery replay a
-   * transaction whose records were never stored, or drop one that was
-   * already applied. */
-  if (blkdev_flush(fs->dev) != 0) {
+  /* Publish the ring and its advanced write pointer in one flush, with the
+   * tail still on the group's first record.
+   *
+   * The marker is what makes the transaction durable at recovery, but a
+   * mount can only replay what the superblock tells it to look at.  Writing
+   * the new write pointer here - before the redo, and together with the ring
+   * bytes, because the flush at the end of novusfs_super_flush covers both
+   * and the ring writes came first - means a crash anywhere from now on
+   * leaves a volume that knows about this transaction and will finish it.  A
+   * marker that reached the medium while the old superblock still said
+   * "ring empty" would be invisible: recovery would see nothing to replay
+   * and accept a half-redone home image. */
+  if (novusfs_super_flush(fs) != 0) {
     fs->wal_active_txid = 0;
     return -1;
   }
@@ -440,16 +457,38 @@ int wal_commit(novusfs_fs_t *fs, UINT64 txid) {
   /* Every record of the transaction has been redone, so the ring no
    * longer has to protect it. */
   fs->wal_active_txid = 0;
+  /* Checkpoint.  Everything this transaction carried is now in the home
+   * blocks, so nothing in the ring needs replaying.  Retiring it here (the
+   * tail moves to the write pointer in the very superblock flush below)
+   * keeps the ring empty between commits, and that is what makes the
+   * writes that bypass the log safe: the allocation bitmap is folded into
+   * this transaction, but inode updates, direct writes and the frees done
+   * after a commit still go straight to their blocks.  Left in the ring, an
+   * older record for one of those blocks would be replayed over a newer
+   * direct write on the next mount and silently revert it - a freed block
+   * coming back allocated, a directory entry reappearing. */
+  fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr % fs->wal_bytes;
   /* Persist the ring pointers together with the rest of the superblock. */
   return novusfs_super_flush(fs);
 }
 
 void wal_abort(novusfs_fs_t *fs, UINT64 txid) {
-  /* M2 records are only ever applied at commit time, so aborting is a
-   * no-op beyond leaving the records un-applied (they stay in the ring
-   * until the tail advances past them). */
+  /* Records are only applied at commit time, so an abort never has to undo
+   * anything on the home blocks. It does rewind the write pointer: the group
+   * is dropped, and leaving its bytes between tail and write would make the
+   * ring look occupied by a group that no marker ever closes - it would
+   * reprocess the same dead entries on the next mount and, in a tight ring,
+   * push live records out of the window. */
   if (fs != NULL && fs->wal_active_txid == txid) {
     fs->wal_active_txid = 0;
+    if (fs->wal_bytes != 0) {
+      fs->sb.wal_write_ptr = fs->wal_tx_start % fs->wal_bytes;
+    }
+    /* A block this transaction allocated has no inode pointing at it once
+     * the transaction is dropped.  Writing the staged bitmap through keeps
+     * that block reserved - a leak, but never a double allocation - and
+     * keeps later reads of the bitmap in step with the image on disk. */
+    (void)novusfs_bmap_sync(fs);
   }
   (VOID)txid;
 }

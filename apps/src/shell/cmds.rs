@@ -169,43 +169,48 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    if let Some(fd) = fs::opendir(ap) {
-                        let mut entries: [( [u8; 57], u16, usize ); 64] = [([0u8; 57], 0, 0); 64];
-                        let mut ec = 0;
-                        while let Some(Some(e)) = fs::readdir(fd) {
-                            let nm = e.name();
-                            if !all && nm.as_bytes().first() == Some(&b'.') {
-                                continue;
-                            }
-                            if ec < entries.len() {
-                                let mut buf = [0u8; 57];
-                                let l = super::fit_bytes(nm.as_bytes(), 56);
-                                buf[..l].copy_from_slice(&nm.as_bytes()[..l]);
-                                entries[ec] = (buf, e.mode, l);
-                                ec += 1;
-                            }
+                    match fs::opendir(ap) {
+                        None => {
+                            puts(out, "ls: ");
+                            putb(out, paths[pi]);
+                            puts(out, ": cannot open\n");
+                            status = 1;
                         }
-                        for ei in 0..ec {
-                            let (nm, mode, l) = entries[ei];
-                            if long {
-                                putc(out, if mode == fs::MODE_DIR { b'd' } else { b'-' });
-                                putc(out, b' ');
-                                let mut full = [0u8; PATH_MAX];
-                                let fl = join_path(&abs[..n], &nm[..l], &mut full);
-                                let sz = fs::stat(to_str(&full[..fl]))
-                                    .map(|s| s.size as u64)
-                                    .unwrap_or(0);
-                                put_size(out, sz, human);
-                                putc(out, b' ');
-                                putb(out, &nm[..l]);
+                        Some(fd) => {
+                            /* Print while walking instead of collecting into a
+                             * fixed 64-slot table: any directory with more than
+                             * 64 entries used to list silently short, which
+                             * makes an install see only part of its directory.
+                             * The table also re-copied every name into a 57-byte
+                             * buffer for no reason. The descriptor stays open
+                             * for the whole walk and is closed once at the end
+                             * (the shell's fd table holds only 16 entries). */
+                            while let Some(Some(e)) = fs::readdir(fd) {
+                                let nm = e.name();
+                                if !all && nm.as_bytes().first() == Some(&b'.') {
+                                    continue;
+                                }
+                                if long {
+                                    putc(out, if e.mode == fs::MODE_DIR { b'd' } else { b'-' });
+                                    putc(out, b' ');
+                                    let mut full = [0u8; PATH_MAX];
+                                    let fl = join_path(&abs[..n], nm.as_bytes(), &mut full);
+                                    let sz = fs::stat(to_str(&full[..fl]))
+                                        .map(|s| s.size as u64)
+                                        .unwrap_or(0);
+                                    put_size(out, sz, human);
+                                    putc(out, b' ');
+                                    putb(out, nm.as_bytes());
+                                    putc(out, b'\n');
+                                } else {
+                                    putb(out, nm.as_bytes());
+                                    putc(out, b' ');
+                                }
+                            }
+                            fs::close(fd);
+                            if !long {
                                 putc(out, b'\n');
-                            } else {
-                                putb(out, &nm[..l]);
-                                putc(out, b' ');
                             }
-                        }
-                        if !long {
-                            putc(out, b'\n');
                         }
                     }
                 } else {
@@ -283,16 +288,40 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        if r == 0 {
-            puts(out, "cat: ");
-            putb(out, a);
-            puts(out, ": no such file\n");
-            status = 1;
-        } else {
-            out.write(&buf[..r]);
+        let mut absp = [0u8; PATH_MAX];
+        let an = shell.abs_path(a, &mut absp);
+        let ap = to_str(&absp[..an]);
+        /* Stream instead of handing the whole file to one 4 KiB buffer: `cat`
+         * printed only the first block of anything larger, and `cat big >
+         * copy` therefore produced a truncated copy while claiming success.
+         * A file that exists but is empty is not "no such file" either. */
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": no such file\n");
+                status = 1;
+                continue;
+            }
+        };
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                fs::close(fd);
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": read error\n");
+                status = 1;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            out.write(&buf[..r as usize]);
         }
+        fs::close(fd);
     }
     status
 }
@@ -400,6 +429,69 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
+/* One entry of a directory, fetched without keeping the listing open.
+ *
+ * The kernel gives a task sixteen descriptors in total (TASK_FD_MAX in
+ * kernel/sched.h; 0..2 are stdio), and `readdir` starts again at entry zero
+ * on a fresh descriptor. A recursive walk that holds its parent open across
+ * the subtree therefore runs out of descriptors around depth thirteen and
+ * everything below that point silently disappears: `tree` still exited 0,
+ * `cp -r` reported success while skipping deep directories, and `rm -r` left
+ * them behind. Asking for "entry number N" one at a time keeps exactly one
+ * descriptor alive, and costs no more than before, because every `readdir`
+ * already rescans the directory from the top to honour its skip index. */
+enum DirPick {
+    Entry(fs::DirEntry),
+    End,
+    Unopenable,
+    Unreadable,
+}
+
+fn dir_entry_at(ap: &str, index: usize) -> DirPick {
+    let Some(fd) = fs::opendir(ap) else {
+        return DirPick::Unopenable;
+    };
+    let mut seen = 0usize;
+    let mut pick = DirPick::End;
+    loop {
+        match fs::readdir(fd) {
+            Some(Some(e)) => {
+                if seen == index {
+                    pick = DirPick::Entry(e);
+                    break;
+                }
+                seen += 1;
+            }
+            Some(None) => break,
+            None => {
+                pick = DirPick::Unreadable;
+                break;
+            }
+        }
+    }
+    fs::close(fd);
+    pick
+}
+
+fn dir_error(out: &mut dyn Sink, cmd: &str, path: &[u8], what: &str) {
+    puts(out, cmd);
+    puts(out, ": ");
+    putb(out, path);
+    puts(out, ": ");
+    puts(out, what);
+    putc(out, b'\n');
+}
+
+/* Back ends hand out the synthetic `.` and `..` entries, and a recursive walk
+ * that descends into them never reaches the bottom: `.` re-opens the
+ * directory it came from (bounded only by the depth guard), `..` walks back
+ * up and re-enters the subtree. `find` has always filtered them; the walkers
+ * below did not, and the old descriptor-starved code hid the damage by
+ * running out of descriptors a few levels in. */
+fn is_dot_entry(name: &str) -> bool {
+    name == "." || name == ".."
+}
+
 fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(ap) {
         None => {
@@ -409,15 +501,47 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
             *status = 1;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
-            if let Some(fd) = fs::opendir(ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
-                    let nm = e.name();
-                    let mut child = [0u8; PATH_MAX];
-                    let cl = join_path(path, nm.as_bytes(), &mut child);
-                    let mut cab = [0u8; PATH_MAX];
-                    let cn = shell.abs_path(&child[..cl], &mut cab);
-                    let cap = to_str(&cab[..cn]);
-                    remove_recursive(shell, cap, &child[..cl], out, status);
+            /* Step over the synthetic `.`/`..` at the head of the listing,
+             * then take the first real entry until the directory is empty:
+             * removing a child shifts the rest down, so an advancing index
+             * would skip every other one. */
+            let mut base = 0usize;
+            while let DirPick::Entry(e) = dir_entry_at(ap, base) {
+                if !is_dot_entry(e.name()) {
+                    break;
+                }
+                base += 1;
+            }
+            loop {
+                let e = match dir_entry_at(ap, base) {
+                    DirPick::Entry(e) => e,
+                    DirPick::End => break,
+                    DirPick::Unopenable => {
+                        dir_error(out, "rm", path, "cannot open directory");
+                        *status = 1;
+                        return;
+                    }
+                    DirPick::Unreadable => {
+                        dir_error(out, "rm", path, "cannot read directory");
+                        *status = 1;
+                        return;
+                    }
+                };
+                let nm = e.name();
+                let mut child = [0u8; PATH_MAX];
+                let cl = join_path(path, nm.as_bytes(), &mut child);
+                let mut cab = [0u8; PATH_MAX];
+                let cn = shell.abs_path(&child[..cl], &mut cab);
+                let cap = to_str(&cab[..cn]);
+                remove_recursive(shell, cap, &child[..cl], out, status);
+                /* Nothing came off: another pass would spin on the same
+                 * entry forever. */
+                if let DirPick::Entry(next) = dir_entry_at(ap, base) {
+                    if next.name() == nm {
+                        dir_error(out, "rm", &child[..cl], "cannot remove");
+                        *status = 1;
+                        return;
+                    }
                 }
             }
             if !fs::unlink(ap) && *status == 0 {
@@ -542,7 +666,34 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
-fn copy_file(shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+/// True when `child` is `parent` itself or lies underneath it. Both paths are
+/// canonical absolute paths (path::normalize has folded "." and ".." and drops
+/// trailing slashes), so a prefix test on whole segments is exact: "/a/bc"
+/// must not count as being inside "/a/b".
+fn path_within(child: &str, parent: &str) -> bool {
+    let p = parent.trim_end_matches('/');
+    if p.is_empty() {
+        /* The root: every absolute path is inside it. */
+        return true;
+    }
+    if child == p {
+        return true;
+    }
+    let cb = child.as_bytes();
+    let pb = p.as_bytes();
+    cb.len() > pb.len() && cb.starts_with(pb) && cb[pb.len()] == b'/'
+}
+
+fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+    if src == dst {
+        puts(out, "cp: '");
+        putb(out, src.as_bytes());
+        puts(out, "' and '");
+        putb(out, dst.as_bytes());
+        puts(out, "' are the same file\n");
+        *status = 1;
+        return;
+    }
     let fd = match fs::open(src, false) {
         Some(f) => f,
         None => {
@@ -551,21 +702,50 @@ fn copy_file(shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &m
             return;
         }
     };
-    let size = match fs::stat(src) {
-        Some(s) => s.size as usize,
+    /* Stream the file through a fixed buffer. This used to read once into a
+     * single 4 KiB buffer and write that: `cp` copied the first block of any
+     * larger file and reported success, which is silent data loss on a
+     * command people trust to make a backup. Both descriptors are closed on
+     * every path - the shell lives for the whole session and the kernel's
+     * table holds 16 of them. */
+    /* open() does not truncate, so a shorter copy over an existing name would
+     * leave the old tail behind; the VFS has no truncate, hence the unlink. */
+    let _ = fs::unlink(dst);
+    let d_fd = match fs::open(dst, true) {
+        Some(f) => f,
         None => {
+            fs::close(fd);
+            puts(out, "cp: cannot create: ");
+            putb(out, dst.as_bytes());
+            putc(out, b'\n');
             *status = 1;
             return;
         }
     };
-    let mut buf = [0u8; 4096];
-    let want = size.min(buf.len());
-    let got = fs::read(fd, &mut buf[..want]);
-    if got < 0 {
-        *status = 1;
-        return;
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut ok = true;
+
+    loop {
+        let n = fs::read(fd, &mut buf);
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if !fs::write_all(d_fd, &buf[..n as usize]) {
+            ok = false;
+            break;
+        }
     }
-    shell.write_file(dst.as_bytes(), &buf[..got as usize], false);
+    fs::close(fd);
+    fs::close(d_fd);
+    if !ok {
+        *status = 1;
+        puts(out, "cp: write failed\n");
+        let _ = fs::unlink(dst);
+    }
 }
 
 fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
@@ -584,8 +764,27 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                 *status = 1;
                 return;
             }
-            if let Some(fd) = fs::opendir(src_ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
+            let mut index = 0usize;
+            loop {
+                let e = match dir_entry_at(src_ap, index) {
+                    DirPick::Entry(e) => e,
+                    DirPick::End => break,
+                    DirPick::Unopenable => {
+                        dir_error(out, "cp", src_path, "cannot open directory");
+                        *status = 1;
+                        return;
+                    }
+                    DirPick::Unreadable => {
+                        dir_error(out, "cp", src_path, "cannot read directory");
+                        *status = 1;
+                        return;
+                    }
+                };
+                if is_dot_entry(e.name()) {
+                    index += 1;
+                    continue;
+                }
+                {
                     let nm = e.name();
                     let mut csrc = [0u8; PATH_MAX];
                     let cl = join_path(src_path, nm.as_bytes(), &mut csrc);
@@ -599,6 +798,7 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     let dap = to_str(&cdst_abs[..dn]);
                     copy_recursive(shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
                 }
+                index += 1;
             }
         }
         Some(_) => copy_file(shell, src_ap, dst_ap, out, status),
@@ -623,19 +823,32 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
         return 1;
     }
     let dest = args[ac - 1];
+    let mut dabs = [0u8; PATH_MAX];
+    let dn = shell.abs_path(dest, &mut dabs);
+    let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
+        .map(|s| s.mode == fs::MODE_DIR)
+        .unwrap_or(false);
+    /* With several sources the destination has to be a directory. Against a
+     * plain file every copy would land on the same name, so the last source
+     * wins and the earlier ones are silently lost - the VFS create replaces
+     * the directory entry, it does not refuse an existing target. */
+    if ac > 2 && !dest_is_dir {
+        puts(out, "cp: target '");
+        putb(out, dest);
+        puts(out, "' is not a directory\n");
+        return 1;
+    }
     let mut status = 0;
     for k in 0..ac - 1 {
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(args[k], &mut sabs);
         let sap = to_str(&sabs[..sn]);
-        let mut dabs = [0u8; PATH_MAX];
-        let dn = shell.abs_path(dest, &mut dabs);
         let mut cdst = [0u8; PATH_MAX];
         let mut cdst_abs = [0u8; PATH_MAX];
         let dap_str;
         let dpath;
         // If the destination is an existing directory, copy into it.
-        if fs::stat(to_str(&dabs[..dn])).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false) {
+        if dest_is_dir {
             let nm = match fs::stat(sap) {
                 Some(_) => {
                     // derive name from source
@@ -656,8 +869,37 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
             dpath = dest;
         }
         if recursive {
+            /* "cp -r /s /s/2" walks the source while writing the copy into a
+             * directory the walk itself is filling: the listing grows under
+             * the cursor and the copy descends /s/2/2/2/... until the path
+             * overflows, spraying a 250-character "cannot create directory"
+             * and leaving that garbage tree on the volume. GNU cp refuses the
+             * shape up front, and so do we: the destination is the source or
+             * lives inside it, so no copy can ever be complete. */
+            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+            if src_is_dir && path_within(dap_str, sap) {
+                puts(out, "cp: cannot copy a directory, '");
+                putb(out, args[k]);
+                puts(out, "', into itself, '");
+                putb(out, dpath);
+                puts(out, "'\n");
+                status = 1;
+                continue;
+            }
             copy_recursive(shell, sap, args[k], dap_str, dpath, out, &mut status);
         } else {
+            /* `cp dir file` used to run the directory through copy_file: the
+             * open succeeds, every read fails, an empty destination is
+             * created, then deleted again and the user is told "write failed".
+             * Say what is actually wrong instead, the way GNU cp does. */
+            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+            if src_is_dir {
+                puts(out, "cp: -r not specified; omitting directory '");
+                putb(out, args[k]);
+                puts(out, "'\n");
+                status = 1;
+                continue;
+            }
             copy_file(shell, sap, dap_str, out, &mut status);
         }
     }
@@ -674,6 +916,16 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
     let dest_is_dir = fs::stat(dap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    /* Several sources need a directory target. Against a plain file this loop
+     * renames every source onto the same name: the first one is replaced by
+     * the second (rename overwrites), so the command "succeeds" while quietly
+     * destroying the first file. */
+    if cmd.argc > 3 && !dest_is_dir {
+        puts(out, "mv: target '");
+        putb(out, dest);
+        puts(out, "' is not a directory\n");
+        return 1;
+    }
     let mut status = 0;
     for k in 1..cmd.argc - 1 {
         let src = cmd.argv[k];
@@ -1154,159 +1406,480 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
-fn count_bytes(b: &[u8]) -> (u64, u64, u64) {
-    let mut lines = 0u64;
-    let mut words = 0u64;
-    let mut bytes = 0u64;
-    let mut in_word = false;
-    for &c in b.iter() {
-        bytes += 1;
-        if c == b'\n' {
-            lines += 1;
-        }
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            in_word = false;
-        } else if !in_word {
-            words += 1;
-            in_word = true;
+/* Word counting has to survive chunk boundaries: files are read one 4 KiB
+ * block at a time, so `in_word` must carry over or every block boundary
+ * would invent one extra word. */
+#[derive(Default)]
+struct WcCount {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    in_word: bool,
+}
+
+impl WcCount {
+    fn feed(&mut self, b: &[u8]) {
+        for &c in b.iter() {
+            self.bytes += 1;
+            if c == b'\n' {
+                self.lines += 1;
+            }
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                self.in_word = false;
+            } else if !self.in_word {
+                self.words += 1;
+                self.in_word = true;
+            }
         }
     }
-    (lines, words, bytes)
+}
+
+#[derive(Clone, Copy)]
+struct WcSel {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+}
+
+fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>) {
+    let mut first = true;
+    if sel.lines {
+        put_dec(out, c.lines);
+        first = false;
+    }
+    if sel.words {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.words);
+        first = false;
+    }
+    if sel.bytes {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.bytes);
+    }
+    if let Some(n) = name {
+        putc(out, b' ');
+        putb(out, n);
+    }
+    putc(out, b'\n');
+}
+
+/* `wc -l` is the way everyone asks "how many lines is this", but the command
+ * had no option handling at all: `-l` fell through to the file loop and came
+ * back as "no such file". Accept `-l`, `-w`, `-c` and their combinations; the
+ * first flag seen turns the default all-three report into a selection. */
+fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
+    let mut sel = WcSel { lines: true, words: true, bytes: true };
+    let mut mask = 0u64;
+    let mut explicit = false;
+    for k in 1..cmd.argc.min(64) {
+        let a = cmd.argv[k];
+        if a.len() < 2 || a[0] != b'-' {
+            continue;
+        }
+        let (mut l, mut w, mut c) = (false, false, false);
+        let mut ok = true;
+        for &ch in a[1..].iter() {
+            match ch {
+                b'l' => l = true,
+                b'w' => w = true,
+                b'c' => c = true,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        mask |= 1u64 << k;
+        if !explicit {
+            sel = WcSel { lines: false, words: false, bytes: false };
+            explicit = true;
+        }
+        sel.lines |= l;
+        sel.words |= w;
+        sel.bytes |= c;
+    }
+    (sel, mask)
+}
+
+fn wc_is_opt(mask: u64, k: usize) -> bool {
+    k < 64 && mask & (1u64 << k) != 0
 }
 
 fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let mut tl = 0u64;
-    let mut tw = 0u64;
-    let mut tb = 0u64;
-    let mut files = 0;
-    if cmd.argc <= 1 {
-        let (l, w, b) = count_bytes(stdin);
-        tl += l;
-        tw += w;
-        tb += b;
-        put_dec(out, l);
-        putc(out, b' ');
-        put_dec(out, w);
-        putc(out, b' ');
-        put_dec(out, b);
-        putc(out, b'\n');
-    } else {
-        for k in 1..cmd.argc {
-            let a = cmd.argv[k];
-            let mut buf = [0u8; 4096];
-            let r = shell.read_file(a, &mut buf);
-            let (l, w, b) = count_bytes(&buf[..r]);
-            tl += l;
-            tw += w;
-            tb += b;
-            files += 1;
-            put_dec(out, l);
-            putc(out, b' ');
-            put_dec(out, w);
-            putc(out, b' ');
-            put_dec(out, b);
-            putc(out, b' ');
-            putb(out, a);
-            putc(out, b'\n');
+    let (sel, opt_mask) = parse_wc_flags(cmd);
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if !wc_is_opt(opt_mask, k) {
+            any_file = true;
+            break;
         }
     }
+    if !any_file {
+        let mut c = WcCount::default();
+        c.feed(stdin);
+        print_wc_line(out, &c, sel, None);
+        return 0;
+    }
+    let mut status = 0;
+    let mut total = WcCount::default();
+    let mut files = 0u32;
+    for k in 1..cmd.argc {
+        if wc_is_opt(opt_mask, k) {
+            continue;
+        }
+        let a = cmd.argv[k];
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(a, &mut abs);
+        let ap = to_str(&abs[..n]);
+        /* `wc` used to hand every file to a single 4 KiB buffer: a 20 KiB log
+         * was reported as 4096 bytes with the line/word counts of its first
+         * block, and a missing file came out as an empty one with exit 0. */
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": no such file\n");
+                status = 1;
+                continue;
+            }
+        };
+        let mut c = WcCount::default();
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": read error\n");
+                status = 1;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            c.feed(&buf[..r as usize]);
+        }
+        fs::close(fd);
+        files += 1;
+        total.lines += c.lines;
+        total.words += c.words;
+        total.bytes += c.bytes;
+        print_wc_line(out, &c, sel, Some(a));
+    }
     if files > 1 {
-        put_dec(out, tl);
-        putc(out, b' ');
-        put_dec(out, tw);
-        putc(out, b' ');
-        put_dec(out, tb);
-        puts(out, " total\n");
+        print_wc_line(out, &total, sel, Some(b"total"));
+    }
+    status
+}
+
+/// Offset of the first byte of the last `lines` lines of `data`.
+///
+/// A file that ends in a newline has one more line terminator than it has
+/// lines, so the terminating newline of the final line is not counted as the
+/// separator in front of a line that does not exist.
+fn tail_start(data: &[u8], lines: usize) -> usize {
+    if data.is_empty() || lines == 0 {
+        return data.len();
+    }
+    let trailing = data[data.len() - 1] == b'\n';
+    let target = lines + usize::from(trailing);
+    let mut seen = 0usize;
+    let mut i = data.len();
+    while i > 0 {
+        i -= 1;
+        if data[i] == b'\n' {
+            seen += 1;
+            if seen == target {
+                return i + 1;
+            }
+        }
     }
     0
 }
 
+/* Only the stdin payload is printed from memory here (a pipe hands over at
+ * most one block), and the old version kept line starts in a fixed
+ * 256-entry table, so `head -n 300` of a long log silently stopped at 256
+ * lines. Find the bounds by scanning instead. */
 fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
-    // Collect line boundaries.
-    let mut bounds: [usize; 256] = [0; 256];
-    let mut bc = 0;
-    for i in 0..data.len() {
-        if data[i] == b'\n' {
-            if bc < bounds.len() {
-                bounds[bc] = i + 1;
-                bc += 1;
+    if lines == 0 {
+        return;
+    }
+    if head {
+        let mut seen = 0usize;
+        for i in 0..data.len() {
+            if data[i] == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    out.write(&data[..i + 1]);
+                    return;
+                }
             }
         }
-    }
-    if bc == 0 && !data.is_empty() {
-        bounds[0] = data.len();
-        bc = 1;
-    }
-    let take = lines.min(bc);
-    if head {
-        let mut pos = 0;
-        for i in 0..take {
-            let end = bounds[i];
-            out.write(&data[pos..end]);
-            pos = end;
-        }
+        out.write(data);
     } else {
-        let start_idx = if bc > lines { bc - lines } else { 0 };
-        let mut pos = if start_idx > 0 { bounds[start_idx - 1] } else { 0 };
-        for i in start_idx..bc {
-            let end = bounds[i];
-            out.write(&data[pos..end]);
-            pos = end;
-        }
+        out.write(&data[tail_start(data, lines)..]);
     }
 }
 
-fn parse_n_arg(cmd: &Cmd, default: usize) -> usize {
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
-            let mut v: usize = 0;
-            for &c in &a[2..] {
-                if c.is_ascii_digit() {
-                    v = v * 10 + (c - b'0') as usize;
+/* `-n` accepts both the glued form (`-n3`) and the split one (`-n 3`).
+ * Returns the count and how many argv entries the option occupied. */
+fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
+    let a = cmd.argv[k];
+    if a.len() < 2 || a[0] != b'-' || a[1] != b'n' {
+        return None;
+    }
+    let count = |b: &[u8]| -> Option<usize> {
+        if b.is_empty() {
+            return None;
+        }
+        let mut v = 0usize;
+        for &c in b.iter() {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as usize;
+        }
+        Some(v)
+    };
+    if a.len() > 2 {
+        return count(&a[2..]).map(|v| (v, 1));
+    }
+    if k + 1 < cmd.argc {
+        return count(cmd.argv[k + 1]).map(|v| (v, 2));
+    }
+    None
+}
+
+/* `head`/`tail` used to read each file through one 4 KiB buffer, so both
+ * commands only ever answered about the first block: `tail -n 3` of a 20 KiB
+ * log printed lines from the head of the file and called it done. Stream the
+ * file instead - `head` stops as soon as it has enough lines, `tail` walks
+ * back from the end in blocks to find its start offset first. */
+fn head_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "head: bad path\n");
+        return 1;
+    }
+    let ap = to_str(&abs[..n]);
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut seen = 0usize;
+    let mut status = 0;
+    while seen < lines {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": read error\n");
+            status = 1;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        let n = r as usize;
+        let mut end = n;
+        for i in 0..n {
+            if buf[i] == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    end = i + 1;
+                    break;
                 }
             }
-            return if v == 0 { default } else { v };
+        }
+        out.write(&buf[..end]);
+        if seen >= lines {
+            break;
         }
     }
-    default
+    fs::close(fd);
+    status
+}
+
+fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "tail: bad path\n");
+        return 1;
+    }
+    let ap = to_str(&abs[..n]);
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let size = match fs::stat(ap) {
+        Some(st) => st.size,
+        None => 0,
+    };
+    let mut status = 0;
+    let mut start = 0u64;
+    if size > 0 && lines > 0 {
+        // A trailing newline closes the last line; it does not open a new one.
+        let mut trailing = false;
+        if fs::lseek(fd, -1, fs::SEEK_END) >= 0 {
+            let mut one = [0u8; 1];
+            if fs::read(fd, &mut one) == 1 && one[0] == b'\n' {
+                trailing = true;
+            }
+        }
+        let target = lines + usize::from(trailing);
+        let mut buf = [0u8; fs::IO_MAX];
+        let mut pos = size;
+        let mut seen = 0usize;
+        'back: while pos > 0 {
+            let chunk = (pos.min(fs::IO_MAX as u64)) as usize;
+            let base = pos - chunk as u64;
+            if fs::lseek(fd, base as i64, fs::SEEK_SET) < 0 {
+                start = 0;
+                break;
+            }
+            let mut got = 0usize;
+            while got < chunk {
+                let r = fs::read(fd, &mut buf[got..chunk]);
+                if r <= 0 {
+                    break;
+                }
+                got += r as usize;
+            }
+            let mut i = got;
+            while i > 0 {
+                i -= 1;
+                if buf[i] == b'\n' {
+                    seen += 1;
+                    if seen == target {
+                        start = base + i as u64 + 1;
+                        break 'back;
+                    }
+                }
+            }
+            pos = base;
+        }
+    }
+    if size > start && lines > 0 {
+        if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": seek error\n");
+            status = 1;
+        } else {
+            let mut buf = [0u8; fs::IO_MAX];
+            loop {
+                let r = fs::read(fd, &mut buf);
+                if r < 0 {
+                    puts(out, "tail: ");
+                    putb(out, path);
+                    puts(out, ": read error\n");
+                    status = 1;
+                    break;
+                }
+                if r == 0 {
+                    break;
+                }
+                out.write(&buf[..r as usize]);
+            }
+        }
+    }
+    fs::close(fd);
+    status
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let n = parse_n_arg(cmd, 10);
-    if cmd.argc <= 1 {
-        print_head_tail(out, stdin, n, true);
-        return 0;
-    }
+    let mut lines = 10usize;
+    let mut opt_at = usize::MAX;
+    let mut opt_span = 0usize;
     for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
+        if let Some((v, span)) = n_option(cmd, k) {
+            lines = v;
+            opt_at = k;
+            opt_span = span;
+            break;
+        }
+    }
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
             continue;
         }
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        print_head_tail(out, &buf[..r], n, true);
+        any_file = true;
+        break;
     }
-    0
+    if !any_file {
+        print_head_tail(out, stdin, lines, true);
+        return 0;
+    }
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+            continue;
+        }
+        status |= head_file(shell, cmd.argv[k], lines, out);
+    }
+    status
 }
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let n = parse_n_arg(cmd, 10);
-    if cmd.argc <= 1 {
-        print_head_tail(out, stdin, n, false);
-        return 0;
-    }
+    let mut lines = 10usize;
+    let mut opt_at = usize::MAX;
+    let mut opt_span = 0usize;
     for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
+        if let Some((v, span)) = n_option(cmd, k) {
+            lines = v;
+            opt_at = k;
+            opt_span = span;
+            break;
+        }
+    }
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
             continue;
         }
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        print_head_tail(out, &buf[..r], n, false);
+        any_file = true;
+        break;
     }
-    0
+    if !any_file {
+        print_head_tail(out, stdin, lines, false);
+        return 0;
+    }
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+            continue;
+        }
+        status |= tail_file(shell, cmd.argv[k], lines, out);
+    }
+    status
 }
+
+/* Guard against a pathological or cyclic tree; the apps' stack is up to
+ * 4 MiB (NUC_STACK_MAX), so this is far above anything real. */
+const TREE_MAX_DEPTH: usize = 64;
 
 fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn Sink, status: &mut i32) {
     // Indentation.
@@ -1321,21 +1894,50 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
         &path[i..]
     });
     putc(out, b'\n');
-    match fs::stat(ap) {
-        Some(st) if st.mode == fs::MODE_DIR => {
-            if let Some(fd) = fs::opendir(ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
-                    let nm = e.name();
-                    let mut child = [0u8; PATH_MAX];
-                    let cl = join_path(path, nm.as_bytes(), &mut child);
-                    let mut cab = [0u8; PATH_MAX];
-                    let cn = shell.abs_path(&child[..cl], &mut cab);
-                    let cap = to_str(&cab[..cn]);
-                    tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
-                }
-            }
+    if depth >= TREE_MAX_DEPTH {
+        for _ in 0..=depth {
+            puts(out, "  ");
         }
-        _ => {}
+        puts(out, "... depth limit\n");
+        *status = 1;
+        return;
+    }
+    let Some(st) = fs::stat(ap) else {
+        dir_error(out, "tree", path, "cannot stat");
+        *status = 1;
+        return;
+    };
+    if st.mode != fs::MODE_DIR {
+        return;
+    }
+    let mut index = 0usize;
+    loop {
+        let e = match dir_entry_at(ap, index) {
+            DirPick::Entry(e) => e,
+            DirPick::End => break,
+            DirPick::Unopenable => {
+                dir_error(out, "tree", path, "cannot open directory");
+                *status = 1;
+                return;
+            }
+            DirPick::Unreadable => {
+                dir_error(out, "tree", path, "cannot read directory");
+                *status = 1;
+                return;
+            }
+        };
+        if is_dot_entry(e.name()) {
+            index += 1;
+            continue;
+        }
+        let nm = e.name();
+        let mut child = [0u8; PATH_MAX];
+        let cl = join_path(path, nm.as_bytes(), &mut child);
+        let mut cab = [0u8; PATH_MAX];
+        let cn = shell.abs_path(&child[..cl], &mut cab);
+        let cap = to_str(&cab[..cn]);
+        tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
+        index += 1;
     }
 }
 

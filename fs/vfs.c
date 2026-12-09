@@ -386,6 +386,24 @@ static void vfs_emp_count(void *arg, UINT32 ino, const char *name) {
   ((vfs_emp_ctx_t *)arg)->count++;
 }
 
+/* Share the filter above with the mount-aware delete in vfs_mount.c. The two
+ * used to count separately, and the mount copy counted the "." and ".."
+ * records too, so `rmdir` on an empty directory failed on every back end
+ * that reports them - which is what `rm -r` does at the bottom of a tree. */
+int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count) {
+  vfs_emp_ctx_t emp;
+
+  if (fs == NULL || fs->readdir == NULL || count == NULL) {
+    return -1;
+  }
+  emp.count = 0u;
+  if (fs->readdir(fs, ino, vfs_emp_count, &emp) != 0) {
+    return -1;
+  }
+  *count = emp.count;
+  return 0;
+}
+
 int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   char          copy[VFS_PATH_MAX];
   UINT32        parent = 0;
@@ -393,7 +411,6 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   UINT32        ino;
   UINT64        size = 0;
   UINT16        mode = 0;
-  vfs_emp_ctx_t emp;
   UINTN         n = 0;
 
   if (fs == NULL || path == NULL) {
@@ -418,11 +435,8 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
     return -1;
   }
   if (mode == VFS_MODE_DIR) {
-    emp.count = 0u;
-    if (fs->readdir(fs, ino, vfs_emp_count, &emp) != 0) {
-      return -1;
-    }
-    if (emp.count != 0u) {
+    UINT32 entries = 0u;
+    if (vfs_dir_entry_count(fs, ino, &entries) != 0 || entries != 0u) {
       return -1; /* refuse to delete a non-empty directory */
     }
   }

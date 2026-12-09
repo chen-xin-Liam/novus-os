@@ -26,6 +26,7 @@
 #include "nd_lang.h"
 #include "fbcon.h"
 #include "sched.h"
+#include "serial.h"
 #include "nwm.h"
 #include "power.h"
 #include "install.h"
@@ -856,6 +857,105 @@ static void copy_name(char *dst, UINT32 cap, const char *src) {
   dst[i] = '\0';
 }
 
+/* ---- start menu search --------------------------------------------------
+ *
+ * The card's search box had nothing behind it: it took a click and a caret,
+ * and no code ever read the buffer, so "搜索应用、设置与文件" was a promise the
+ * shell did not keep. Every app entry the card offers registers here with the
+ * name a user would type; a query disables the entries that do not match.
+ *
+ * Disabling rather than hiding is deliberate: the grid keeps its layout, so a
+ * match stays where the user already knows it is instead of the whole card
+ * reshuffling under the pointer while they are still typing. */
+#define MENU_SEARCH_MAX 16
+typedef struct {
+  ng_widget_t *w;
+  const char  *name;
+  const char  *name_en;
+} menu_entry_t;
+
+static menu_entry_t g_menu_entries[MENU_SEARCH_MAX];
+static UINT32       g_menu_entry_n;
+static char         g_menu_query_seen[48];
+
+static void menu_entry_add(ng_widget_t *w, const char *name,
+                           const char *name_en) {
+  if (w == 0 || name == 0 || g_menu_entry_n >= MENU_SEARCH_MAX) {
+    return;
+  }
+  g_menu_entries[g_menu_entry_n].w = w;
+  g_menu_entries[g_menu_entry_n].name = name;
+  g_menu_entries[g_menu_entry_n].name_en = name_en;
+  g_menu_entry_n++;
+}
+
+/* Case-insensitive substring, so "files" finds "文件管理器"? no - it finds the
+ * Latin names the card carries ("Novus", "Live"), and a UTF-8 needle matches
+ * byte for byte, which is what a Chinese app name wants. */
+static int text_has(const char *hay, const char *needle) {
+  UINT32 i;
+
+  if (needle[0] == '\0') {
+    return 1;
+  }
+  for (i = 0; hay[i] != '\0'; i++) {
+    UINT32 j = 0;
+
+    while (hay[i + j] != '\0' && needle[j] != '\0') {
+      char a = hay[i + j];
+      char b = needle[j];
+
+      if (a >= 'A' && a <= 'Z') {
+        a = (char)(a - 'A' + 'a');
+      }
+      if (b >= 'A' && b <= 'Z') {
+        b = (char)(b - 'A' + 'a');
+      }
+      if (a != b) {
+        break;
+      }
+      j++;
+    }
+    if (needle[j] == '\0') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Apply the box's text to the entries, but only when it actually changed: this
+ * runs from the idle hook, and ng_set_enabled() damages a widget on every
+ * call. */
+static void menu_search_apply(void) {
+  UINT32 i;
+
+  /* A query belongs to the visit, not to the box. The card closed with the
+   * text still in it and reopened filtered: three apps greyed out and a
+   * half-typed word nobody asked to keep, which reads as the launcher having
+   * lost them. While the card is off screen, forget the query and put every
+   * entry back, so the next open shows the launcher whole. */
+  if (g_start_menu == 0 ||
+      (g_start_menu->flags & NG_WF_VISIBLE) == 0u) {
+    if (g_menu_query_seen[0] != '\0' || g_search[0] != '\0') {
+      g_menu_query_seen[0] = '\0';
+      g_search[0] = '\0';
+      for (i = 0; i < g_menu_entry_n; i++) {
+        ng_set_enabled(g_menu_entries[i].w, 1);
+      }
+    }
+    return;
+  }
+  if (same_name(g_search, g_menu_query_seen)) {
+    return;
+  }
+  copy_name(g_menu_query_seen, sizeof(g_menu_query_seen), g_search);
+  for (i = 0; i < g_menu_entry_n; i++) {
+    ng_set_enabled(g_menu_entries[i].w,
+                   text_has(g_menu_entries[i].name, g_search) ||
+                   text_has(g_menu_entries[i].name_en, g_search));
+  }
+}
+
 /* The quick-settings card states the same two facts the icons do, so the
  * icons never claim something the card contradicts. */
 static char         g_status_text[64] = "";
@@ -953,6 +1053,9 @@ void nd_demo_idle(void) {
       ng_damage(nd_rect(0, 0, s->w, s->h));
     }
   }
+  /* The search box writes into its own buffer; nothing else runs when it
+   * changes, so the card reads it here, once per tick. */
+  menu_search_apply();
 }
 
 static void overlays_close(void) {
@@ -1423,9 +1526,14 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     qy = 8;
   }
   /* A rebuild (theme switch) starts a new dock: the old pointers are dead
-   * and the resting positions are re-recorded below. */
+   * and the resting positions are re-recorded below. The start menu's search
+   * table holds widget pointers too, so it restarts with the tree, and the
+   * query is re-applied to the new widgets on the next idle. */
   g_dock_n = 0;
   memset(g_dock, 0, sizeof(g_dock));
+  g_menu_entry_n = 0;
+  memset(g_menu_entries, 0, sizeof(g_menu_entries));
+  g_menu_query_seen[0] = '\0';
 
   /* Window 1: renderer + settings. Hidden until the start menu opens it. */
   win = ng_create(ctx->root, NG_WINDOW, 40, 44, 520, 340);
@@ -1574,44 +1682,53 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
              sizeof(g_search), "搜索应用、设置与文件");
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 64, 200, 20), "已固定",
            ctx->theme.text, 1);
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
-                     "文件管理器", NG_ICON_FILES, on_launch_files),
-      nd_icon_get("files", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
-                     "任务管理器", NG_ICON_TASKS, on_launch_tasks),
-      nd_icon_get("tasks", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
-                     "设置", NG_ICON_SETTINGS, on_launch_settings),
-      nd_icon_get("settings", 28));
-  ng_button_icon_image(
-      ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
-                     "网络", NG_ICON_NET, on_launch_net),
-      nd_icon_get("net", 28));
-  ng_button_icon(
-      ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
-      "控件演示", NG_ICON_AUTO, on_open_demo);
-  if (install_available()) {
-    ng_button_icon_image(
-        ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
-                       "安装系统", NG_ICON_INSTALL, on_launch_install),
-        nd_icon_get("setup", 28));
+  {
+    /* Every entry below is one the search box can match, by its Chinese name
+     * or by the English one the card is translated to. */
+    ng_widget_t *b;
+
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 92, 136, 100),
+                       "文件管理器", NG_ICON_FILES, on_launch_files);
+    ng_button_icon_image(b, nd_icon_get("files", 28));
+    menu_entry_add(b, "文件管理器", "files");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
+                       "任务管理器", NG_ICON_TASKS, on_launch_tasks);
+    ng_button_icon_image(b, nd_icon_get("tasks", 28));
+    menu_entry_add(b, "任务管理器", "task manager");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
+                       "设置", NG_ICON_SETTINGS, on_launch_settings);
+    ng_button_icon_image(b, nd_icon_get("settings", 28));
+    menu_entry_add(b, "设置", "settings");
+    b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
+                       "网络", NG_ICON_NET, on_launch_net);
+    ng_button_icon_image(b, nd_icon_get("net", 28));
+    menu_entry_add(b, "网络", "network");
+    b = ng_button_icon(
+        ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
+        "控件演示", NG_ICON_AUTO, on_open_demo);
+    menu_entry_add(b, "控件演示", "widgets");
+    if (install_available()) {
+      b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
+                         "安装系统", NG_ICON_INSTALL, on_launch_install);
+      ng_button_icon_image(b, nd_icon_get("setup", 28));
+      menu_entry_add(b, "安装系统", "install");
+    }
   }
 
   ng_label(ng_create(g_start_menu, NG_LABEL, 20, 316, 200, 20), "推荐",
            ctx->theme.text, 1);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 344, 440, 34), "控件与列表",
-            on_open_widgets);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 386, 440, 34), "控件演示",
-            on_open_demo);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 428, 440, 34), "关于本系统",
-            on_about);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 470, 210, 34), "终端",
-            on_launch_terminal);
-  ng_button(ng_create(g_start_menu, NG_BUTTON, 240, 470, 210, 34), "设备管理器",
-            on_launch_devmgmt);
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 344, 440, 34),
+                           "控件与列表", on_open_widgets), "控件与列表",
+                 "controls");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 386, 440, 34),
+                           "控件演示", on_open_demo), "控件演示", "widgets");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 428, 440, 34),
+                           "关于本系统", on_about), "关于本系统", "about");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 20, 470, 210, 34),
+                           "终端", on_launch_terminal), "终端", "terminal");
+  menu_entry_add(ng_button(ng_create(g_start_menu, NG_BUTTON, 240, 470, 210, 34),
+                           "设备管理器", on_launch_devmgmt), "设备管理器",
+                 "devices");
 
   {
     ng_widget_t *line = ng_panel(
@@ -2206,6 +2323,21 @@ static int shell_toggle_press(const nd_event_t *ev) {
 }
 
 void nd_demo_dispatch(const nd_event_t *ev) {
+  /* Click trace. A press that lands nowhere useful is indistinguishable from
+   * a press that landed somewhere else once the pointer is composited by the
+   * GPU: the serial console is the only place the coordinates of a real click
+   * show up, and a UI bug report ("I clicked the dock icon and nothing
+   * happened") needs them to be answerable. Presses and releases are rare
+   * enough to log all of them. */
+  if (ev->type == ND_EV_MOUSE_DOWN || ev->type == ND_EV_MOUSE_UP) {
+    kputs(ev->type == ND_EV_MOUSE_DOWN ? "[NDC] press at " : "[NDC] release at ");
+    kputs_hex((UINT64)(UINT32)ev->x);
+    kputs(",");
+    kputs_hex((UINT64)(UINT32)ev->y);
+    kputs(ev->type == ND_EV_MOUSE_DOWN ? " btn=" : " held=");
+    kputs_hex((UINT64)ev->button);
+    kputs("\n");
+  }
   /* A press anywhere outside an open card closes it, the way it does on
    * Windows - including a press on a window the card was covering. */
   if (ev->type == ND_EV_MOUSE_DOWN && !shell_toggle_press(ev)) {
@@ -2222,6 +2354,57 @@ void nd_demo_dispatch(const nd_event_t *ev) {
   if (g_demo_ready) {
     ng_dispatch(ev);
   }
+}
+
+/* See nd.h: the WM asks this after handing the shell a press, so the keyboard
+ * follows the search box instead of staying with whatever window was last
+ * clicked. */
+int nd_demo_wants_keys(void) {
+  ng_widget_t *w;
+
+  if (!g_demo_ready) {
+    return 0;
+  }
+  w = ng_focus_get();
+  return (w != 0 && w->type == NG_TEXTBOX) ? 1 : 0;
+}
+
+/* Esc dismisses whatever card the shell has open, and says whether it did.
+ * The start menu hands the keyboard to its search box the moment the box is
+ * clicked (shell_input clears the window focus so letters reach the box), and
+ * from then on the key arrives with no widget that knows what to do with it:
+ * the box ignores Esc and the card stayed up until the mouse closed it. The
+ * card is the shell's, so the shell decides - but only when one is actually
+ * open, so a window that uses Esc (the browser cancelling an address edit,
+ * nsh closing its completion menu) still gets the key when nothing is up. */
+int nd_demo_escape(void) {
+  int open = 0;
+
+  if (!g_demo_ready) {
+    return 0;
+  }
+  if (g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  if (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  /* A context menu is a card too: the desktop and a window caption both open
+   * one, it is dismissed by a click anywhere else, and Esc is the key every
+   * other desktop uses to leave it. Without this the only way out of a menu
+   * opened by a stray right click was to click somewhere harmless. */
+  if (g_menu != 0 && (g_menu->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  if (open != 0) {
+    overlays_close();
+    nd_shell_menu_close();
+    /* One line, because "Esc did nothing" and "Esc closed something" look the
+     * same in a screenshot taken a second later, and the WM's key log only
+     * covers keys that went to a window. */
+    kputs("[ND] esc consumed by the shell\n");
+  }
+  return open;
 }
 
 int nd_demo_take_damage_region(nd_damage_t *out) {
@@ -2252,7 +2435,8 @@ void nd_demo_paint(nd_rect_t clip) {
     /* (d) The area this paint regenerates. A pointer move must produce a
      * small clip around the arrow, not zero and not a swallowed rect; a WM
      * menu focus change must produce the widget's rect. */
-    if (paint_seq <= 4u || (paint_seq % 60u) == 0u) {
+    if ((paint_seq <= 4u || (paint_seq % 60u) == 0u) &&
+        (paint_seq <= 4u || !serial_is_quiet())) {
       kputs("[NDF] demo-paint#");
       kputs_hex(paint_seq);
       kputs(" ");
@@ -2299,6 +2483,17 @@ void nd_demo_tick(void) {
       nd_cursor_set(ev.x, ev.y);
     }
     nd_demo_dispatch(&ev);
+  }
+  {
+    /* Periodic pointer state. A frozen pointer leaves no damage, so the tick
+     * keeps printing this even when nothing moves; that is the whole point of
+     * the line - silence here means the shell itself stopped ticking. */
+    static UINT32 trace_seq;
+
+    trace_seq++;
+    if ((trace_seq % 60u) == 0u) {
+      nd_input_trace();
+    }
   }
   nd_damage_reset(&dmg);
   nd_demo_take_damage_region(&dmg);
@@ -2354,6 +2549,8 @@ void nd_demo_tick(void) {}
 int nd_demo_ready(void) { return 0; }
 
 void nd_demo_dispatch(const nd_event_t *ev) { (void)ev; }
+
+int nd_demo_wants_keys(void) { return 0; }
 
 int nd_demo_take_damage_region(nd_damage_t *out) {
   (void)out;

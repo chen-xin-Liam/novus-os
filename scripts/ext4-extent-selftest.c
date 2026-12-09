@@ -1,0 +1,233 @@
+/**
+ * Novus OS - ext4 extent tree self test (host).
+ *
+ * Runs the real fs/ext4/inode.c against a RAM disk with a stubbed allocator,
+ * so the tree surgery can be checked without a kernel: a full depth-0 inode
+ * has to be promoted to depth 1 when the fifth run arrives, the leaf has to
+ * stay sorted, the reader has to resolve every run through the new index, and
+ * truncate has to free the data blocks and the leaf.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "ext4.h"
+#include "ext4_int.h"
+
+#define BLOCKS 512u
+
+static UINT8 medium[BLOCKS][EXT4_BLOCK_MAX];
+static ext4_fs_t fs;
+static UINT32 checks, failures;
+static UINT32 allocs, frees;
+static UINT64 next_block;
+static UINT64 freed[64];
+static UINT32 freed_n;
+
+#define CHECK(c) do { \
+  checks++; \
+  if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); \
+    failures++; \
+  } \
+} while (0)
+
+void kputs(const char *s) { (void)s; }
+void kputs_hex(UINT64 v) { (void)v; }
+void kputs_dec(UINT64 v) { (void)v; }
+
+int ext4_blk_read(ext4_fs_t *f, UINT64 blk, void *buf) {
+  if (blk >= BLOCKS) {
+    return -1;
+  }
+  memcpy(buf, medium[blk], f->block_size);
+  return 0;
+}
+
+int ext4_blk_write(ext4_fs_t *f, UINT64 blk, const void *buf) {
+  if (blk >= BLOCKS) {
+    return -1;
+  }
+  memcpy(medium[blk], buf, f->block_size);
+  return 0;
+}
+
+int ext4_alloc_block(ext4_fs_t *f, UINT64 *out) {
+  (void)f;
+  if (next_block >= BLOCKS) {
+    return -1;
+  }
+  allocs++;
+  *out = next_block++;
+  return 0;
+}
+
+int ext4_free_block(ext4_fs_t *f, UINT64 blk) {
+  (void)f;
+  if (freed_n < sizeof(freed) / sizeof(freed[0])) {
+    freed[freed_n++] = blk;
+  }
+  frees++;
+  return 0;
+}
+
+/* Every inode of this test lives at the start of block 10. */
+UINT64 ext4_inode_block(const ext4_fs_t *f, UINT32 ino) {
+  (void)f;
+  (void)ino;
+  return 10;
+}
+
+static void wr16(UINT8 *p, UINT16 v) {
+  p[0] = (UINT8)(v & 0xFFu);
+  p[1] = (UINT8)(v >> 8);
+}
+
+static void wr32(UINT8 *p, UINT32 v) {
+  p[0] = (UINT8)(v & 0xFFu);
+  p[1] = (UINT8)((v >> 8) & 0xFFu);
+  p[2] = (UINT8)((v >> 16) & 0xFFu);
+  p[3] = (UINT8)((v >> 24) & 0xFFu);
+}
+
+static UINT16 rd16(const UINT8 *p) {
+  return (UINT16)(p[0] | ((UINT16)p[1] << 8));
+}
+
+static UINT32 rd32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
+}
+
+static void put_extent(UINT8 *node, UINT32 i, UINT32 lblk, UINT32 len,
+                       UINT64 phys) {
+  UINT8 *e = node + 12u + i * 12u;
+
+  wr32(e + 0, lblk);
+  wr16(e + 4, (UINT16)len);
+  wr16(e + 6, (UINT16)(phys >> 32));
+  wr32(e + 8, (UINT32)(phys & 0xFFFFFFFFu));
+}
+
+int main(void) {
+  ext4_inode_t in;
+  UINT8       *root;
+  UINT32       i;
+  int          rc;
+
+  memset(&fs, 0, sizeof(fs));
+  memset(medium, 0, sizeof(medium));
+  fs.block_size = EXT4_BLOCK_MAX;
+  fs.block_shift = 2;
+  fs.inodes_per_group = 16;
+  fs.inode_size = 256;
+  fs.blocks_count = BLOCKS;
+  next_block = 200;
+
+  /* A depth-0 tree with four single-block runs: the inode's own node is full,
+   * so the fifth run has nowhere to go but a leaf block. */
+  memset(&in, 0, sizeof(in));
+  root = in.i_block;
+  wr16(root + 0, EXT4_EXTENT_MAGIC);
+  wr16(root + 2, EXT4_EXTENTS_PER_LEAF);
+  wr16(root + 4, EXT4_EXTENTS_PER_LEAF);
+  wr16(root + 6, 0);
+  wr32(root + 8, 7u);
+  for (i = 0; i < EXT4_EXTENTS_PER_LEAF; i++) {
+    put_extent(root, i, i, 1, 100u + i);
+  }
+  in.size = EXT4_EXTENTS_PER_LEAF * fs.block_size;
+
+  rc = ext4_add_extent(&fs, 1, &in, 4, 1, 104);
+  CHECK(rc == 0);
+  CHECK(allocs == 1);
+  CHECK(frees == 0);
+  CHECK(next_block == 201);
+
+  /* The inode is an index now: one entry, pointing at the fresh leaf, and the
+   * generation it carried is preserved. */
+  CHECK(rd16(in.i_block + 6) == 1);
+  CHECK(rd16(in.i_block + 2) == 1);
+  CHECK(rd32(in.i_block + 8) == 7u);
+  CHECK(rd32(in.i_block + 12) == 0u);
+  CHECK(rd32(in.i_block + 16) == 200u);
+  CHECK(rd16(in.i_block + 20) == 0u);
+
+  /* The leaf kept every run, in order, with the new one last. */
+  CHECK(rd16(medium[200] + 0) == EXT4_EXTENT_MAGIC);
+  CHECK(rd16(medium[200] + 2) == 5);
+  CHECK(rd16(medium[200] + 6) == 0);
+  for (i = 0; i < 5; i++) {
+    const UINT8 *e = medium[200] + 12u + i * 12u;
+
+    CHECK(rd32(e + 0) == i);
+    CHECK(rd16(e + 4) == 1);
+    CHECK(rd32(e + 8) == 100u + i);
+  }
+
+  /* The reader walks the index and finds all five runs; block 5 is a hole. */
+  for (i = 0; i < 5; i++) {
+    UINT64 phys = 0;
+    int    mrc = ext4_map_block(&fs, &in, i, &phys);
+
+    if (mrc != 1 || phys != 100u + i) {
+      fprintf(stderr, "map lblk=%u rc=%d phys=%llu\n", i, mrc,
+              (unsigned long long)phys);
+    }
+    CHECK(mrc == 1);
+    CHECK(phys == 100u + i);
+  }
+  {
+    UINT64 phys = 0;
+
+    CHECK(ext4_map_block(&fs, &in, 5, &phys) == 0);
+  }
+
+  /* A sixth run goes into the existing leaf: no second block is allocated. */
+  rc = ext4_add_extent(&fs, 1, &in, 5, 1, 105);
+  CHECK(rc == 0);
+  CHECK(allocs == 1);
+  CHECK(rd16(medium[200] + 2) == 6);
+  {
+    UINT64 phys = 0;
+
+    CHECK(ext4_map_block(&fs, &in, 5, &phys) == 1);
+    CHECK(phys == 105u);
+  }
+
+  /* Put the inode where the reader looks for it - block 10, offset 0, laid
+   * out the way ext4 does (size at 0x04, i_block at 0x28) - then truncate:
+   * six data blocks and the leaf have to be freed. */
+  {
+    UINT8 *raw = medium[10];
+
+    memset(raw, 0, fs.block_size);
+    wr16(raw + 0x00, 0100644);
+    wr16(raw + 0x1A, 1);
+    wr32(raw + 0x04, (UINT32)(6u * fs.block_size));
+    memcpy(raw + 0x28, in.i_block, sizeof(in.i_block));
+  }
+  frees = 0;
+  freed_n = 0;
+  rc = ext4_inode_truncate(&fs, 1);
+  CHECK(rc == 0);
+  if (frees != 7u) {
+    fprintf(stderr, "truncate freed %u blocks\n", frees);
+  }
+  CHECK(frees == 7);
+  {
+    int saw_leaf = 0;
+
+    for (i = 0; i < freed_n; i++) {
+      if (freed[i] == 200u) {
+        saw_leaf = 1;
+      }
+    }
+    CHECK(saw_leaf == 1);
+  }
+
+  printf("ext4 extent selftest: %u checks, %u failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

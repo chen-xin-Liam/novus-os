@@ -117,6 +117,12 @@ UINT32 net_tcp_bytes(void);
 int          net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen);
 void         net_tcp_close(void);
 int          net_tcp_phase(void);
+/* Return of the last transmit attempt (0 sent, <0 net_send_ip failure such as
+ * an ARP miss). Lets a waiting caller log whether its SYN left the host. */
+int          net_tcp_tx_rc(void);
+/* Retransmit the pending SYN at most every 250 ms, paced by the caller's own
+ * clock; needed because the tick-driven retry cannot fire inside a syscall. */
+void         net_tcp_kick(UINT64 now_us);
 UINT32       net_tcp_rx_len(void);
 const UINT8 *net_tcp_rx_data(void);
 
@@ -139,6 +145,9 @@ int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
 UINT32 net_dns_addr(void);
 void   net_dns_input(const UINT8 *p, UINT32 len, UINT32 src);
 void   net_dns_tick(void);
+/* Resend the query in flight (1 when one was resent). For a caller waiting on
+ * the answer in its own context, where the tick's retry may not run. */
+int    net_dns_kick(void);
 
 /* ---- SNTP: automatic wall-clock sync from ntp.aliyun.com --------------- */
 

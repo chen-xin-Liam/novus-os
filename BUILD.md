@@ -32,12 +32,16 @@
 ```sh
 # ① 一次性安装依赖（Ubuntu/Debian）
 sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-  binutils-mingw-w64-x86-64 mingw-w64 qemu-system-x86 ovmf python3 xxd
+  binutils-mingw-w64-x86-64 gcc-mingw-w64-i686 clang \
+  mingw-w64 qemu-system-x86 ovmf python3
 rustup target add x86_64-pc-windows-msvc
 rustup target add x86_64-unknown-none
 
 # ② 构建内核与内置应用
 make
+
+# 或者让脚本一次检查依赖并产出镜像（Linux 主机，含纯命令行环境）
+# scripts/build-linux.sh            -> out/novus-desktop.img + out/novus-live.iso
 
 # ③ 构建 live ISO 并校验目录树
 make iso
@@ -106,7 +110,7 @@ flowchart TB
 | Rust + `rustup` | 内核静态库与内置应用 | 需要静态库时报安装指引 |
 | `x86_64-pc-windows-msvc` target | 内核 Rust 静态库（COFF，mingw 链接器可直接消费） | 链接失败 |
 | `x86_64-unknown-none` target | 内置应用扁平 NUC blob | 应用构建失败 |
-| `make`、`gcc`（主机）、Python 3、`xxd` | 主机工具、生成器、blob 转换 | 相应目标失败 |
+| `make`、`gcc`（主机）、Python 3、`clang` | 主机工具、生成器、blob 转换（C 数组由 `tools/gen_cblob.py` 生成，不再依赖 xxd） | 相应目标失败 |
 | QEMU、OVMF、`qemu-img` | `run` / `run-iso` / 冒烟测试 | 无法启动 |
 
 > 为什么内核 Rust 用 `msvc` target：`x86_64-unknown-none` 产出 ELF 对象，无法链接进 PE 镜像；`x86_64-pc-windows-msvc` 产出 COFF，mingw 链接器可直接消费。见 `Makefile:296-306`。
@@ -116,8 +120,8 @@ flowchart TB
 ```sh
 sudo apt update
 sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-  binutils-mingw-w64-x86-64 mingw-w64 xorriso mtools grub-pc-bin \
-  qemu-system-x86 ovmf bison flex libelf-dev python3 xxd
+  binutils-mingw-w64-x86-64 gcc-mingw-w64-i686 clang mingw-w64 \
+  qemu-system-x86 ovmf python3
 
 rustup target add x86_64-pc-windows-msvc
 rustup target add x86_64-unknown-none

@@ -115,6 +115,10 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path);
  * the byte at the last '/' becomes NUL and *leaf points after it. */
 int vfs_parent_path(vfs_fs_t *fs, char *path, UINT32 *parent, char **leaf);
 
+/* Count the user-visible entries of a directory, skipping the synthetic
+ * "." and ".." records that some back ends report. Returns 0 on success. */
+int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count);
+
 /* Remove a file, or an empty directory, by path. Returns 0 on success and
  * -1 on failure (including a non-empty directory, which is refused so the
  * shell's `rm` has to recurse explicitly). */

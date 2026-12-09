@@ -157,14 +157,25 @@ static void check_repaints(nd_surface_t *s) {
   /* Scanline damage must reproduce a full frame, including shadow-only
    * rows and rounded edges, without any untouched white/black bands. */
   for (y = 0; y < s->h; y++) ng_render(nd_rect(0, y, s->w, 1));
-  for (y = 0; y < s->w * s->h; y++) {
-    if (reference[y] != s->px[y]) {
-      fprintf(stderr, "repaint mismatch (%d,%d): %08x != %08x\n",
-              y % s->w, y / s->w, reference[y], s->px[y]);
-      break;
+  {
+    long bad = 0, shown = 0;
+
+    for (y = 0; y < s->w * s->h; y++) {
+      if (reference[y] != s->px[y]) {
+        bad++;
+        if (shown < 8) {
+          fprintf(stderr, "repaint mismatch (%d,%d): %08x != %08x\n",
+                  y % s->w, y / s->w, reference[y], s->px[y]);
+          shown++;
+        }
+      }
     }
+    if (bad != 0) {
+      fprintf(stderr, "repaint: %ld of %ld pixels differ\n", bad,
+              (long)s->w * s->h);
+    }
+    REQUIRE(bad == 0);
   }
-  REQUIRE(memcmp(reference, s->px, (UINT64)s->w * s->h * 4) == 0);
   {
     nd_event_t ev = {0};
     nd_rect_t damage;

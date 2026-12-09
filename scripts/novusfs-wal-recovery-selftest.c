@@ -24,6 +24,15 @@ static int fail_block;
 } while (0)
 
 void kputs(const char *s) { (void)s; }
+/* wal.c prints recovery diagnostics with kputs_hex(); without this stub the
+ * script did not even link ("undefined reference to kputs_hex"), so this
+ * recovery case had never actually run. */
+void kputs_hex(UINT64 v) { (void)v; }
+
+/* wal_commit() stages the allocation bitmap through these; this case only
+ * replays hand-built rings, so they are no-ops here. */
+int novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid) { (void)fs; (void)txid; return 0; }
+int novusfs_bmap_sync(novusfs_fs_t *fs) { (void)fs; return 0; }
 UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   UINT32 crc = ~seed;
   while (len-- != 0) {
@@ -203,10 +212,11 @@ int main(void) {
   CHECK(wal_begin(&fs) == 11u);
 
   /* A straight-through write lands on a home block that a committed
-   * transaction had already redone. The ring still carries that record, so
-   * unless the writer retires it first, the next mount replays it and
-   * silently puts the older bytes back - the data written below would be
-   * gone with no error anywhere. */
+   * transaction had already redone.  A commit now checkpoints the ring - the
+   * tail moves up to the write pointer in the same superblock flush that
+   * persists the redo - so once it returns there is nothing left for a mount
+   * to replay, and the direct write below survives even though the writer
+   * never retired anything. */
   fixture(0u);
   {
     UINT64 tx = wal_begin(&fs);
@@ -216,9 +226,10 @@ int main(void) {
     memset(payload, 0xA5, sizeof(payload));
     CHECK(wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
     CHECK(wal_commit(&fs, tx) == 0);
-    CHECK(medium[HOME][0] == 0xA5 && wal_used_bytes(&fs) != 0u);
+    CHECK(medium[HOME][0] == 0xA5);
+    CHECK(wal_used_bytes(&fs) == 0u);   /* the commit retired its records */
 
-    /* What novusfs_write_direct() does before its first block write. */
+    /* A writer that still calls wal_retire() keeps working. */
     CHECK(wal_retire(&fs) == 0);
     CHECK(wal_used_bytes(&fs) == 0u);
     CHECK(wal_retire(&fs) == 0); /* already empty: harmless */

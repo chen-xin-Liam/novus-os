@@ -40,7 +40,14 @@
 #define IPC_MAGIC       0x4E495043u /* "NIPC" */
 #define IPC_HDR_SIZE    32u
 #define IPC_PAYLOAD_MAX 128u
-#define IPC_QUEUE_LEN   32u
+/* Deep enough to hold one whole frame from every visible client at once.
+ * A client repaints by sending CLEAR, then one FILL/TEXT per row: a 24-row
+ * terminal is ~27 messages, and four open windows are ~110. At 32 the ring
+ * was full before the second client's frame got in, so each refused message
+ * cost the sender a tick (EBUSY -> sleep_ticks(1)) and a keystroke echo took
+ * ~100 ticks to reach the compositor. 16 ports * 128 * 160 B = 320 KiB of
+ * zero-filled BSS, which is cheap next to a frame's worth of round trips. */
+#define IPC_QUEUE_LEN   128u
 #define IPC_MAX_PORTS   16u
 #define IPC_NAME_MAX    16u
 
@@ -88,6 +95,8 @@ typedef struct {
   UINT32 bad;      /* rejected: bad magic, length or checksum */
   UINT32 blocked;  /* tasks parked by a blocking receive */
   UINT32 woke;     /* blocked tasks woken by a message */
+  UINT32 rescue;   /* parked, found the message waiting anyway (lost wakeup) */
+  UINT32 late;     /* park expired, but the answer was already queued */
 } ipc_stats_t;
 
 void ipc_init(void);
@@ -132,8 +141,18 @@ int ipc_try_recv(UINT64 port, ipc_msg_t *out);
 
 const ipc_stats_t *ipc_stats(void);
 
+/* Bumped when a blocking receive that had already timed out found the
+ * answer queued anyway (see sys_ipc_recv). */
+void ipc_note_late_delivery(void);
+
 /* Dump every live port (index, id, owner, queued, name) to the log once. */
 void ipc_dump_ports(void);
 void ipc_selftest(void);
+
+/* Timestamp the next messages one task sends. The keystroke ladder measures
+ * when the WM *takes* a client's first request; this measures when the
+ * client *hands it over*, which is the only way to tell "the client did
+ * nothing for a second" from "the WM did not look for a second". */
+void ipc_probe_sender(UINT64 pid);
 
 #endif /* NOVUS_IPC_H */

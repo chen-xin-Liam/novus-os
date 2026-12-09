@@ -16,6 +16,10 @@ REQUIRED_SHELL = (
 )
 OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
+    "novusfs-trim-selftest.sh",
+    "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
+    "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
+    "check-stage3-installer-text.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

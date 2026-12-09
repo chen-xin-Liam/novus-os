@@ -5,18 +5,53 @@
 #include "asn1.h"
 #include "rsa.h"
 #include "p256.h"
+#include "p384.h"
+#include "sha512.h"
 
 static const UINT8 OID_RSA_SHA256[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0b};
+static const UINT8 OID_RSA_SHA384[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0c};
+static const UINT8 OID_RSA_SHA512[9] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0d};
+static const UINT8 OID_RSA_SHA1[9]   = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x05};
+static const UINT8 OID_RSA_PSS[9]    = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
 static const UINT8 OID_ECDSA_SHA256[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
+static const UINT8 OID_ECDSA_SHA384[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x03};
+static const UINT8 OID_ECDSA_SHA512[8] = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x04};
+static const UINT8 OID_ECDSA_SHA1[8]   = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x01};
 static const UINT8 OID_BASIC_CONSTRAINTS[3] = {0x55,0x1d,0x13};
 static const UINT8 OID_SUBJECT_ALT_NAME[3] = {0x55,0x1d,0x11};
 
 static x509_sig_t classify_sig_alg(const UINT8 *oid, UINT32 len) {
-    if (len == 9 && __builtin_memcmp(oid, OID_RSA_SHA256, 9) == 0) {
-        return X509_SIG_RSA_PKCS1_SHA256;
+    if (len == 9) {
+        if (__builtin_memcmp(oid, OID_RSA_SHA256, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA256;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA384, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA384;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA512, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA512;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_SHA1, 9) == 0) {
+            return X509_SIG_RSA_PKCS1_SHA1;
+        }
+        if (__builtin_memcmp(oid, OID_RSA_PSS, 9) == 0) {
+            return X509_SIG_RSA_PSS_SHA256;
+        }
+        return X509_SIG_UNKNOWN;
     }
-    if (len == 8 && __builtin_memcmp(oid, OID_ECDSA_SHA256, 8) == 0) {
-        return X509_SIG_ECDSA_SHA256;
+    if (len == 8) {
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA256, 8) == 0) {
+            return X509_SIG_ECDSA_SHA256;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA384, 8) == 0) {
+            return X509_SIG_ECDSA_SHA384;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA512, 8) == 0) {
+            return X509_SIG_ECDSA_SHA512;
+        }
+        if (__builtin_memcmp(oid, OID_ECDSA_SHA1, 8) == 0) {
+            return X509_SIG_ECDSA_SHA1;
+        }
     }
     return X509_SIG_UNKNOWN;
 }
@@ -238,6 +273,124 @@ INT32 tls_x509_verify_ecdsa(const x509_cert *c, const UINT8 qx[32],
     to32(ss, sd, sl);
     sha256(c->tbs, c->tbs_len, digest);
     return tls_p256_ecdsa_verify(qx, qy, r, ss, digest);
+}
+
+/* OIDs for the EC key types we verify. */
+static const UINT8 OID_EC_PUBKEY[7] = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+static const UINT8 OID_PRIME256V1[8] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
+static const UINT8 OID_SECP384R1[5]  = {0x2b,0x81,0x04,0x00,0x22};
+
+/* Right-align `len` bytes into a `w`-byte buffer (w >= len). */
+static void to_wide(UINT8 *out, UINT32 w, const UINT8 *src, UINT32 len) {
+    UINT32 i;
+    while (len > w) { src++; len--; }
+    for (i = 0; i < w; i++) out[i] = 0;
+    for (i = 0; i < len; i++) out[w - len + i] = src[i];
+}
+
+INT32 tls_x509_pubkey_ec_curve(const x509_cert *c, x509_ec_t *curve,
+                               UINT8 qx[X509_EC_MAX], UINT8 qy[X509_EC_MAX]) {
+    asn1_reader spki, r, alg;
+    const UINT8 *q, *val, *oid, *param;
+    UINT32 l, vlen, oid_len, param_len, w;
+    UINT8 tag;
+    x509_ec_t ec;
+
+    if (c == (const x509_cert *)0 || c->spki == (const UINT8 *)0) return -1;
+    asn1_init(&spki, c->spki, c->spki_len);
+    if (asn1_enter(&spki, ASN1_SEQUENCE, &r) != 0) return -1;
+    /* AlgorithmIdentifier { id-ecPublicKey, namedCurve } */
+    if (asn1_enter(&r, ASN1_SEQUENCE, &alg) != 0) return -1;
+    if (asn1_next(&alg, &tag, &oid, &oid_len) != 0 || tag != ASN1_OID) return -1;
+    if (oid_len != sizeof(OID_EC_PUBKEY) ||
+        __builtin_memcmp(oid, OID_EC_PUBKEY, sizeof(OID_EC_PUBKEY)) != 0) {
+        return -1;
+    }
+    if (asn1_next(&alg, &tag, &param, &param_len) != 0 || tag != ASN1_OID) {
+        return -1;
+    }
+    if (param_len == sizeof(OID_PRIME256V1) &&
+        __builtin_memcmp(param, OID_PRIME256V1, sizeof(OID_PRIME256V1)) == 0) {
+        ec = X509_EC_P256;
+    } else if (param_len == sizeof(OID_SECP384R1) &&
+               __builtin_memcmp(param, OID_SECP384R1, sizeof(OID_SECP384R1)) == 0) {
+        ec = X509_EC_P384;
+    } else {
+        return -1; /* secp256k1 / P-521 / binary curves: no verifier */
+    }
+    w = (UINT32)ec;
+    if (asn1_next(&r, &tag, &val, &vlen) != 0 || tag != ASN1_BIT_STRING) return -1;
+    if (vlen < 1u + 1u + 2u * w || val[0] != 0 || val[1] != 0x04) return -1;
+    to_wide(qx, w, val + 2, w);
+    to_wide(qy, w, val + 2 + w, w);
+    if (curve != (x509_ec_t *)0) *curve = ec;
+    return 0;
+}
+
+INT32 tls_x509_verify_ecdsa_curve(const x509_cert *c, x509_ec_t curve,
+                                  const UINT8 qx[X509_EC_MAX],
+                                  const UINT8 qy[X509_EC_MAX],
+                                  void (*sha256)(const UINT8 *, UINT64,
+                                                 UINT8 *)) {
+    asn1_reader s, seq;
+    const UINT8 *rd, *sd;
+    UINT32 rl, sl, w;
+    UINT8 tag;
+    UINT8 r[X509_EC_MAX], ss[X509_EC_MAX];
+    UINT8 d384[48], d256[32];
+
+    if (c == (const x509_cert *)0 || sha256 == (void *)0) return -1;
+    if (curve != X509_EC_P256 && curve != X509_EC_P384) return -1;
+    w = (UINT32)curve;
+
+    asn1_init(&s, c->sig, c->sig_len);
+    if (asn1_enter(&s, ASN1_SEQUENCE, &seq) != 0) return -1;
+    if (asn1_next(&seq, &tag, &rd, &rl) != 0 || tag != ASN1_INTEGER) return -1;
+    if (asn1_next(&seq, &tag, &sd, &sl) != 0 || tag != ASN1_INTEGER) return -1;
+    while (rl > 1 && rd[0] == 0) { rd++; rl--; }
+    while (sl > 1 && sd[0] == 0) { sd++; sl--; }
+    to_wide(r, w, rd, rl);
+    to_wide(ss, w, sd, sl);
+
+    switch (c->sig_alg) {
+    case X509_SIG_ECDSA_SHA384:
+        tls_sha384(c->tbs, c->tbs_len, d384);
+        /* ECDSA takes the leftmost min(hash bits, n bits) bits of the digest,
+         * so a P-256 key under a SHA-384 signature uses the first 32 bytes. */
+        if (curve == X509_EC_P384) {
+            return tls_p384_ecdsa_verify(qx, qy, r, ss, d384);
+        }
+        return tls_p256_ecdsa_verify(qx, qy, r, ss, d384);
+    case X509_SIG_ECDSA_SHA256:
+        sha256(c->tbs, c->tbs_len, d256);
+        if (curve == X509_EC_P384) {
+            /* P-384 under SHA-256: right-align the digest as the scalar. */
+            UINT8 e[48];
+            to_wide(e, 48, d256, 32);
+            return tls_p384_ecdsa_verify(qx, qy, r, ss, e);
+        }
+        return tls_p256_ecdsa_verify(qx, qy, r, ss, d256);
+    default:
+        return -1;
+    }
+}
+
+INT32 tls_x509_verify_rsa_alg(const x509_cert *c, const UINT8 *n, UINT32 n_len,
+                              UINT32 e,
+                              void (*sha256)(const UINT8 *, UINT64, UINT8 *)) {
+    UINT8 d384[48], d256[32];
+    if (c == (const x509_cert *)0) return -1;
+    switch (c->sig_alg) {
+    case X509_SIG_RSA_PKCS1_SHA256:
+        if (sha256 == (void *)0) return -1;
+        sha256(c->tbs, c->tbs_len, d256);
+        return tls_rsa_pkcs1_sha256_verify(n, n_len, e, c->sig, c->sig_len, d256);
+    case X509_SIG_RSA_PKCS1_SHA384:
+        tls_sha384(c->tbs, c->tbs_len, d384);
+        return tls_rsa_pkcs1_sha384_verify(n, n_len, e, c->sig, c->sig_len, d384);
+    default:
+        return -1;
+    }
 }
 
 /* Days since 1970-01-01 (Howard Hinnant's civil-from-days). */

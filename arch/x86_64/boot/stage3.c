@@ -1704,9 +1704,15 @@ static void wpkg_load(void) {
  * An unreadable disk is refused too: guessing here is not worth a
  * destroyed volume. */
 static int install_disk_is_foreign(blkdev_t *d) {
+  /* The partition type macros expand to brace initialisers, so they cannot be
+   * handed to memcmp directly; name them once here. */
+  static const UINT8 esp_guid[16]   = GPT_TYPE_ESP_BYTES;
+  static const UINT8 novus_guid[16] = GPT_TYPE_NOVUSFS_BYTES;
   static UINT8 first[BLKDEV_SECTOR_SIZE];
   gpt_table_t  gpt;
   gpt_part_t   part;
+  int          rc;
+  UINTN        k;
 
   if (blkdev_read(d, 0, 1, first) != 0) {
     return 1;
@@ -1717,7 +1723,32 @@ static int install_disk_is_foreign(blkdev_t *d) {
        memcmp(first + 82, "FAT32   ", 8) == 0)) {
     return 1;
   }
-  if (gpt_read(d, &gpt) == 0 && gpt_find_esp(&gpt, &part) == 0) {
+  rc = gpt_read(d, &gpt);
+  /* A table that is present but fails its checksum is not a blank disk: the
+   * partitions are still there and their data is still wanted by somebody.
+   * Treating the CRC failure as "no table" let the installer write a fresh
+   * GPT over a disk whose first 34 sectors merely went bad. */
+  if (rc == GPT_E_DAMAGED) {
+    return 1;
+  }
+  if (rc != 0) {
+    return 0; /* no table at all: a legitimately blank target */
+  }
+  if (gpt.count == 0) {
+    return 0; /* a table with no entries is as empty as a blank disk */
+  }
+  /* A table whose entries are all ours is a previous Novus install and can
+   * be reinstalled over. Anything else - a Windows ESP plus a data volume,
+   * a Linux layout - belongs to somebody else, and only one ESP was checked
+   * before. */
+  for (k = 0; k < gpt.count; k++) {
+    if (memcmp(gpt.part[k].type_guid, esp_guid, 16) == 0 ||
+        memcmp(gpt.part[k].type_guid, novus_guid, 16) == 0) {
+      continue;
+    }
+    return 1;
+  }
+  if (gpt_find_esp(&gpt, &part) == 0) {
     return 1;
   }
   return 0;

@@ -289,12 +289,16 @@ int nd_font_load_from(struct novusfs_fs *fs) {
  *
  * This builds the grey the renderer already knows how to blend, from the same
  * bitmap. Each output pixel takes the area of its footprint that is ink: at
- * 1x the footprint is widened by a third of a pixel, so edges land between
- * tones instead of stepping; at 2x and above the footprint is one output
- * pixel, so a one pixel stem comes out two pixels of solid ink with a single
- * soft pixel beside it. The coverage is then lifted with x*(2-x) so the
- * boundary pixel keeps a hint of the stroke it belongs to and one pixel stems
- * (which is most of a 16 pixel hanzi) stay at full weight.
+ * 2x and above the footprint is one output pixel, so a one pixel stem comes
+ * out two pixels of solid ink with a single soft pixel beside it. The coverage
+ * is then lifted with x*(2-x) so the boundary pixel keeps a hint of the stroke
+ * it belongs to and one pixel stems (which is most of a 16 pixel hanzi) stay
+ * at full weight.
+ *
+ * At 1x the raster is the bitmap itself, so the resample is the identity and
+ * the glyph stays exactly as authored: no halo, and a stem reaches the full
+ * requested colour instead of 93% of it. Blurring a one-to-one copy only cost
+ * contrast and pushed ink a row up; there is no sub-pixel shape to recover.
  *
  * A miss costs one raster per (codepoint, cell). The slots mirror the outline
  * cache, smaller because a screen holds far fewer distinct bitmap glyphs than
@@ -335,6 +339,17 @@ static UINT32 aa_axis(UINT32 cell, UINT32 k, UINT32 src, aa_w_t *o) {
   UINT32 acc = 0;
   UINT32 s;
   UINT32 p;
+
+  /* Native size: one output pixel per source pixel, so the honest coverage
+   * is the source pixel itself. Widening here would only add a grey halo and
+   * cap every stem below the requested colour - a one pixel stem came out at
+   * 237 of 255 with a 61 shadow either side, and the whole glyph never
+   * reached its foreground tone. */
+  if (cell == src) {
+    o[0].i = k;
+    o[0].w = 256u;
+    return 1u;
+  }
 
   if (lo < 0) lo = 0;
   if (hi > end) hi = end;
@@ -553,41 +568,55 @@ const UINT8 *nd_glyph_gray(UINT32 cp, UINT32 scale, UINT32 *px,
   return 0;
 }
 
-/* Boot-time proof that the bitmap path now yields grey: rasterise one Han
- * glyph and one Latin glyph through the call the renderer uses, and count the
- * pixels that are neither fully on nor fully off. Zero means the synthesis
- * fell back to a threshold and the UI is still aliased. */
+/* Boot-time proof that the bitmap path behaves at both sizes: rasterise one Han
+ * glyph and one Latin glyph through the call the renderer uses. At 1x the copy
+ * is one-to-one and every ink pixel must land on 255; at 2x the upscale must
+ * produce pixels that are neither fully on nor fully off. A 2x run with no grey
+ * means the synthesis fell back to a threshold and large text is aliased. */
 static void nd_font_gray_selftest(void) {
   static const UINT32 probes[2] = {0x4E2Du /* 中 */, 0x41u /* A */};
+  static const UINT32 scales[2] = {1u, 2u};
+  UINT32 s;
   UINT32 p;
 
-  for (p = 0; p < 2u; p++) {
-    UINT32       px = 0u;
-    UINT32       blk = 0u;
-    const UINT8 *cov = nd_glyph_gray(probes[p], 1u, &px, &blk);
-    UINT32       soft = 0u;
-    UINT32       ink = 0u;
-    UINT32       i;
+  for (s = 0; s < 2u; s++) {
+    for (p = 0; p < 2u; p++) {
+      UINT32       px = 0u;
+      UINT32       blk = 0u;
+      const UINT8 *cov = nd_glyph_gray(probes[p], scales[s], &px, &blk);
+      UINT32       soft = 0u;
+      UINT32       ink = 0u;
+      UINT32       full = 0u;
+      UINT32       i;
 
-    if (cov == 0 || px == 0u) {
+      if (cov == 0 || px == 0u) {
+        kputs("[FONT] self-check U+");
+        kputs_hex(probes[p]);
+        kputs(": no coverage\n");
+        continue;
+      }
+      for (i = 0; i < px * px; i++) {
+        if (cov[i] != 0u) ink++;
+        if (cov[i] == 255u) full++;
+        if (cov[i] != 0u && cov[i] != 255u) soft++;
+      }
       kputs("[FONT] self-check U+");
       kputs_hex(probes[p]);
-      kputs(": no coverage\n");
-      continue;
+      kputs(" @");
+      kputs_hex(scales[s]);
+      kputs("x: ");
+      kputs_hex(px);
+      kputs("px cell, ");
+      kputs_hex(ink);
+      kputs(" covered, ");
+      kputs_hex(full);
+      kputs(" solid, ");
+      kputs_hex(soft);
+      kputs(" antialiased\n");
+      if (scales[s] != 1u && soft == 0u) {
+        kputs("[FONT] self-check: upscaled text has no grey, aliased\n");
+      }
     }
-    for (i = 0; i < px * px; i++) {
-      if (cov[i] != 0u) ink++;
-      if (cov[i] != 0u && cov[i] != 255u) soft++;
-    }
-    kputs("[FONT] self-check U+");
-    kputs_hex(probes[p]);
-    kputs(": ");
-    kputs_hex(px);
-    kputs("px cell, ");
-    kputs_hex(ink);
-    kputs(" covered, ");
-    kputs_hex(soft);
-    kputs(" antialiased\n");
   }
 }
 

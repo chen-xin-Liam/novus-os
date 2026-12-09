@@ -32,6 +32,7 @@
 #include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
+#include "serial.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"
@@ -96,6 +97,14 @@ typedef struct {
   UINT32      pend_text_n;
   nwm_text_t  pend_text[NWM_MAX_TEXTS];
   UINT8       frame_open;
+  /* Append-only update: a client that draws without CLEAR adds to the list it
+   * already published (that is how a one-field refresh avoids re-sending a
+   * 280-item page). `patch` is the area those additions cover, measured with
+   * the same font metrics the compositor paints with, so INVALIDATE can damage
+   * just that instead of the whole client area. */
+  nd_rect_t   patch;
+  UINT8       patch_used;
+  UINT8       patch_pad[3];
   /* Submission counter: every SHAPE/TEXT takes the next number, which is how
    * the frame is replayed in the order the program drew instead of all fills
    * first and all text after. A layer that paints over a client needs that. */
@@ -145,7 +154,42 @@ static UINT8 g_repaint_all;
 static UINT32    g_requests;
 static UINT32    g_events;
 static UINT32    g_dropped;
+/* Delivery path, stage by stage. A keystroke that never reaches the glass
+ * used to look exactly like one that did: the `[NWM] key ->` line was written
+ * before the send, so it proved only that the WM *tried*, and nothing counted
+ * the frames a client committed or the rectangles the compositor painted.
+ * These counters plus `snd=` on the key line name the stage that lost it. */
+static UINT32    g_key_sent;
+static UINT32    g_key_parked;
+static UINT32    g_key_flushed;
+static UINT32    g_frames;
+static UINT32    g_frames_dropped;
+static UINT32    g_paints;
 static UINT32    g_liveness_tick;
+/* Keystroke latency ladder. When a key is pressed the four stages are stamped
+ * in ticks, so "typing feels slow" becomes "stage X held it for N ticks"
+ * without a serial line per stage: A is the decoder producing the event, B the
+ * WM putting it in the client's port, C the client's first request after it
+ * woke up, D the frame that finally contained it reaching the glass. */
+static UINT32    g_kt_a;
+static UINT32    g_kt_b;
+static UINT32    g_kt_c;
+static UINT32    g_kt_stage; /* 0 idle, 1 at A, 2 at B, 3 at C */
+static UINT32    g_kt_n;
+static UINT32    g_kt_lost;
+static UINT32    g_kt_fast;  /* presses answered within one slice */
+static UINT32    g_kt_win;   /* window the pending keystroke went to */
+static UINT32    g_kt_skip;  /* invalidates from other windows, not ours */
+static UINT32    g_kt_d1;    /* worst A->B */
+static UINT32    g_kt_d2;    /* worst B->C */
+static UINT32    g_kt_d3;    /* worst C->D */
+/* One-shot probe for the stage between B and C: the ladder only says how long
+ * the whole client half took, and "the client woke late" and "the client woke
+ * at once and then spent a second building its list" need different fixes.
+ * These two stamps bracket the wake itself. */
+static UINT32    g_key_t_b;
+static UINT32    g_key_t_first;
+static UINT64    g_key_t_pid;
 static UINT32    g_next_stats;
 static UINT32    g_full_log;
 /* Client-window IME mode: 0 passes keys straight through (English), 1
@@ -272,6 +316,124 @@ static int hit_test(INT32 x, INT32 y) {
 }
 
 static UINT32 g_evt_log;
+
+/* ---- keyboard backlog ---------------------------------------------------
+ *
+ * deliver() drops whatever the client's IPC queue cannot take. For pointer
+ * movement that is harmless, because the next sample supersedes it, but a
+ * dropped keystroke is silent data loss in the middle of a word. Typing an
+ * address into the browser at a normal speed produced "abchttp://10.0.2.2:8":
+ * every keystroke makes that client repaint a whole page, and while it is
+ * inside that frame its queue is full, so the tail of the address was simply
+ * never delivered.
+ *
+ * A refused key is parked here instead and retried from the tick, which
+ * already runs between frames. The ring only has to cover one client's
+ * repaint, not a paste, so it stays small and fixed. */
+#define NWM_KEY_BACKLOG 24
+/* A key that could not be delivered for three seconds has missed its moment:
+ * the user has typed past it and the client it belonged to is either gone or
+ * wedged. Dropping it bounds how long one bad entry can hold the ring. */
+#define NWM_KEY_PARK_TICKS 300u
+static nwm_ev_key_t g_key_backlog[NWM_KEY_BACKLOG];
+static UINT64       g_key_owner[NWM_KEY_BACKLOG];
+static UINT32       g_key_tick[NWM_KEY_BACKLOG];
+static UINT32       g_key_head;
+static UINT32       g_key_count;
+static UINT32       g_key_overflow;
+static UINT32       g_key_gone;   /* dropped: the owner's inbox is gone */
+static UINT32       g_key_stale;  /* dropped: window closed / entry aged out */
+
+static UINT32 key_park(UINT64 owner, const nwm_ev_key_t *m) {
+  UINT32 slot;
+
+  if (g_key_count >= NWM_KEY_BACKLOG) {
+    g_key_overflow++;
+    return 0;
+  }
+  slot = (g_key_head + g_key_count) % NWM_KEY_BACKLOG;
+  g_key_backlog[slot] = *m;
+  g_key_owner[slot] = owner;
+  g_key_tick[slot] = (UINT32)sched_ticks();
+  g_key_count++;
+  return 1u;
+}
+
+static void key_drop_head(void) {
+  g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
+  g_key_count--;
+}
+
+/* Hand parked keys over again. A refused send with a *full* queue stops the
+ * flush - the order the user typed has to be kept, and the next tick retries -
+ * but every other outcome has to move the head on:
+ *
+ * - the window or the process is gone (closed while the key was parked: with
+ *   pids being task slots, the next window to open can occupy the same pid, so
+ *   a key parked for the old window must be matched against the window too);
+ * - the client's inbox does not exist (IPC_ENOENT - in tree that is a task
+ *   whose inbox could not be created at all, the "[IPC] warning: no inbox for
+ *   pid" case) or cannot take the payload;
+ * - the entry has been sitting here for NWM_KEY_PARK_TICKS.
+ *
+ * Before this, the flush returned on *any* error. One entry whose inbox was
+ * gone therefore never left the ring: every later keystroke could only park
+ * behind it, the ring filled up to NWM_KEY_BACKLOG, and from then on every key
+ * was dropped silently - a keyboard that "does not work any more" until the
+ * next reboot, with the PS/2 side perfectly healthy. That is the shape of the
+ * long session that opened and closed many windows. */
+void nwm_key_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+
+  while (g_key_count != 0u) {
+    UINT64 owner = g_key_owner[g_key_head];
+    nwm_window_t *w;
+    int rc;
+
+    if ((UINT32)(now - g_key_tick[g_key_head]) >= NWM_KEY_PARK_TICKS) {
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    w = win_get(g_key_backlog[g_key_head].win);
+    if (w == 0 || w->owner != owner) {
+      /* Window closed, or its id now belongs to somebody else. */
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    if (sched_find_pid(owner) == 0) {
+      /* The window is gone; nobody is waiting for these keys any more. */
+      g_key_stale++;
+      key_drop_head();
+      continue;
+    }
+    rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                  &g_key_backlog[g_key_head], sizeof(nwm_ev_key_t));
+    if (rc == IPC_EBUSY) {
+      return; /* queue still full: keep the order, retry next tick */
+    }
+    if (rc != IPC_OK) {
+      /* No inbox to answer: nothing this entry can ever reach again. */
+      g_key_gone++;
+      key_drop_head();
+      continue;
+    }
+    /* A parked key reaches the client here, not in deliver_key(): stamp the
+     * ladder's B stage now so the measured latency covers the wait the user
+     * actually saw instead of timing out as a lost press. */
+    if (g_kt_stage == 1u) {
+      g_kt_b = (UINT32)sched_ticks();
+      g_kt_win = g_key_backlog[g_key_head].win;
+      g_kt_stage = 2u;
+    }
+    key_drop_head();
+    g_events++;
+    g_key_flushed++;
+  }
+}
+
+UINT32 nwm_key_backlog_depth(void) { return g_key_count; }
 
 static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) {
   int rc;
@@ -1246,10 +1408,27 @@ static void req_clear(const ipc_msg_t *m) {
   w->pend_shape_n = 0;
   w->pend_text_n = 0;
   w->frame_open = 1;
+  w->patch_used = 0;
   /* No damage here: the committed list is untouched until INVALIDATE, and
    * repainting now would show the previous frame over the new one's
    * background. */
   ack(m, w->id, NWM_OK);
+}
+
+/* Pixel extent of one display-list shape, in client coordinates. LINE stores
+ * its end point in (w,h) and the ellipses their radii, so neither is a rect. */
+static nd_rect_t shape_bounds(const nwm_shape_t *s) {
+  if (s->op == NWM_OP_LINE) {
+    INT32 x0 = s->x < s->x + s->w ? s->x : s->x + s->w;
+    INT32 y0 = s->y < s->y + s->h ? s->y : s->y + s->h;
+    INT32 x1 = s->x < s->x + s->w ? s->x + s->w : s->x;
+    INT32 y1 = s->y < s->y + s->h ? s->y + s->h : s->y;
+    return nd_rect(x0 - 1, y0 - 1, x1 - x0 + 3, y1 - y0 + 3);
+  }
+  if (s->op == NWM_OP_ELLIPSE || s->op == NWM_OP_ELLIPSE_FILL) {
+    return nd_rect(s->x - s->w - 1, s->y - s->h - 1, s->w * 2 + 3, s->h * 2 + 3);
+  }
+  return nd_rect(s->x, s->y, s->w, s->h);
 }
 
 static void req_shape(const ipc_msg_t *m) {
@@ -1288,6 +1467,12 @@ static void req_shape(const ipc_msg_t *m) {
       return;
     }
     w->shape[w->shape_n++] = s;
+    {
+      nd_rect_t b = shape_bounds(&s);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: a frame is painted as a whole when the client
    * says INVALIDATE, so a half-delivered list never reaches the screen. */
@@ -1338,14 +1523,68 @@ static void req_text(const ipc_msg_t *m) {
     w->pend_text[w->pend_text_n++] = t;
   } else {
     w->text[w->text_n++] = t;
+    /* Same patch bookkeeping as req_shape, with the run measured through the
+     * same metrics the compositor paints it with plus a pixel of slack for
+     * the antialiased edge. */
+    {
+      UINT32 sc = (t.scale != 0u) ? t.scale : 1u;
+      nd_rect_t b = nd_rect(t.x - 1, t.y - 1,
+                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2,
+                            (INT32)nd_text_height(t.text, sc) + 2);
+
+      w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
+      w->patch_used = 1;
+    }
   }
   /* Stored, not painted: see req_shape. */
   ack(m, w->id, NWM_OK);
 }
 
+/* ---- input-path tracing ------------------------------------------------ *
+ * The counters in the stats line are always on: six extra hex fields cost one
+ * line per stats interval and answer "did the key reach the client at all,
+ * and did the client answer with a frame" without a rebuild. The per-event
+ * lines below are the next level down - they name the frame a client commits
+ * and the requests it sends right after a keystroke - and they are switched
+ * off by default because a burst of typing would otherwise cost more serial
+ * time than the typing itself. Build with -DNWM_DIAG=1 to read them. */
+#ifndef NWM_DIAG
+#define NWM_DIAG 0
+#endif
+
+/* One line per committed frame while a keystroke's pulse is still running,
+ * and a bounded number overall. That window is where "the client never drew"
+ * and "the WM committed the frame but painted nothing" differ; outside it one
+ * line per repaint would cost more serial time than the repaint does.
+ *
+ * Frames and paint passes keep separate budgets: the key pulse repaints the
+ * title band every tick, and one shared budget went entirely on those before
+ * the first frame line could be written. */
+static int diag_wants(UINT32 *used, UINT32 cap) {
+  if (!NWM_DIAG || g_key_flash == 0u || *used >= cap) {
+    return 0;
+  }
+  (*used)++;
+  return 1;
+}
+static UINT32 g_diag_frame;
+static UINT32 g_diag_paint;
+/* Key routing lines are the one signal the pulse window cannot bound: they
+ * arrive before any repaint, so a fixed small budget keeps them readable
+ * even after the serial port has gone quiet. */
+static UINT32 g_diag_key;
+/* Own budget for the B->first-request probe so it cannot use up the key
+ * lines that say which window a press went to. */
+static UINT32 g_diag_kt;
+/* Requests a client sends while the pulse for its keystroke is running: the
+ * first frame after a key must show up here, so a missing one tells the two
+ * halves of the path apart. */
+static UINT64 g_diag_pid;
+static UINT32 g_diag_left;
+static UINT32 g_diag_reqs;
+
 /* Repaint the whole client from the list. The owner check is the same as
- * every other op: a window can only invalidate itself. */
-static void req_invalidate(const ipc_msg_t *m) {
+ * every other op: a window can only invalidate itself. */static void req_invalidate(const ipc_msg_t *m) {
   nwm_win_t     r;
   nwm_window_t *w;
   int           st = NWM_OK;
@@ -1361,6 +1600,19 @@ static void req_invalidate(const ipc_msg_t *m) {
     ack(m, r.win, st);
     return;
   }
+  /* Ladder stage C must be this client's own reaction. Any window may
+   * invalidate at any time - the settings page repaints once a second just
+   * to pick up a theme change - and an unowned stage C makes the reported
+   * "key -> repaint" latency measure whichever window happened to blink
+   * first, not the one that received the key. */
+  if (g_kt_stage == 2u) {
+    if (r.win == g_kt_win) {
+      g_kt_c = (UINT32)sched_ticks();
+      g_kt_stage = 3u;
+    } else {
+      g_kt_skip++;
+    }
+  }
   first = w->shape_n == 0 && w->text_n == 0;
   /* An idle client re-opens a frame - CLEAR, nothing drawn, INVALIDATE -
    * and committing that empty list erases a window it had already
@@ -1372,6 +1624,7 @@ static void req_invalidate(const ipc_msg_t *m) {
   if (w->frame_open && w->pend_shape_n == 0u && w->pend_text_n == 0u &&
       (w->shape_n != 0u || w->text_n != 0u)) {
     w->frame_open = 0;
+    g_frames_dropped++;
     ack(m, w->id, NWM_OK);
     return;
   }
@@ -1389,8 +1642,36 @@ static void req_invalidate(const ipc_msg_t *m) {
     w->pend_shape_n = 0;
     w->pend_text_n = 0;
     w->frame_open = 0;
+    damage(client_rect(w));
+  } else if (w->patch_used) {
+    /* Append-only update: the client added to the list without CLEAR, so the
+     * only pixels that can have changed are the ones those items cover. A
+     * single keystroke in a text field then costs a strip instead of the
+     * whole client area, which is the difference between a character that
+     * shows up at once and one that waits for the next full repaint. */
+    nd_rect_t cr = client_rect(w);
+    nd_rect_t pr = nd_rect_intersect(
+        nd_rect(cr.x + w->patch.x, cr.y + w->patch.y, w->patch.w, w->patch.h), cr);
+
+    if (nd_rect_empty(pr)) {
+      damage(cr);
+    } else {
+      damage(pr);
+    }
+  } else {
+    damage(client_rect(w));
   }
-  damage(client_rect(w));
+  w->patch_used = 0;
+  g_frames++;
+  if (diag_wants(&g_diag_frame, 24u)) {
+    kputs("[NWM] frame win=");
+    kputs_hex(w->id);
+    kputs(" sh=");
+    kputs_hex(w->shape_n);
+    kputs(" tx=");
+    kputs_hex(w->text_n);
+    kputs("\n");
+  }
   if (first && (w->shape_n != 0 || w->text_n != 0)) {
     log_request("first frame", w->id, w->owner);
   }
@@ -1802,6 +2083,16 @@ static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
   m.type = ev->type;
   m.button = ev->button;
   m.mods = ev->mods;
+  /* The notch count rides in the byte that used to be padding, so the event
+   * keeps its size and a client that never asked about the wheel is
+   * unaffected. */
+  if (ev->type == ND_EV_WHEEL && ev->dy > 127) {
+    m.wheel = 127;
+  } else if (ev->type == ND_EV_WHEEL && ev->dy < -128) {
+    m.wheel = -128;
+  } else if (ev->type == ND_EV_WHEEL) {
+    m.wheel = (INT8)ev->dy;
+  }
   deliver(w->owner, NWM_EV_MOUSE, &m, sizeof(m));
 }
 
@@ -1812,14 +2103,59 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.win = w->id;
   m.key = ev->key;
   m.mods = ev->mods;
-  /* Typing is rare, and knowing which window (and therefore which pid) the
-   * key went to is what a keyboard bug report needs. */
-  kputs("[NWM] key -> win=");
-  kputs_hex(w->id);
-  kputs(" pid=");
-  kputs_hex(w->owner);
-  kputs("\n");
-  deliver(w->owner, NWM_EV_KEY, &m, sizeof(m));
+  /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
+   * than dropped (see the backlog above). The line says which of the two
+   * happened; printed after the send, because before it the same line was
+   * written whether the client had the key or the backlog did. */
+  {
+    int rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_KEY, IPC_F_REPLY,
+                      &m, sizeof(m));
+
+    if (rc == IPC_OK) {
+      g_events++;
+      g_key_sent++;
+      if (g_kt_stage == 1u) {
+        g_kt_b = (UINT32)sched_ticks();
+        g_kt_win = w->id;
+        g_kt_stage = 2u;
+      }
+      /* Arm the B->first-request probe for this client, on both ends: the
+       * WM records when it *takes* the first request, the kernel records
+       * when the client *sends* it. */
+      g_key_t_b = (UINT32)sched_ticks();
+      g_key_t_pid = w->owner;
+      g_key_t_first = 0u;
+      ipc_probe_sender(w->owner);
+      /* And a scheduler timeline for the same task: park/wake/run with ticks,
+       * so the B->send gap can be split into "waited for the CPU" and
+       * "worked inside the client". */
+      sched_watch(w->owner);
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] B win=");
+        kputs_hex(w->id);
+        kputs(" pid=");
+        kputs_hex(w->owner);
+        kputs(" t=");
+        kputs_hex(g_key_t_b);
+        kputs("\n");
+      }
+      g_diag_pid = w->owner;
+      g_diag_left = 300;
+      g_diag_reqs = 0;
+    } else {
+      g_key_parked++;
+      (void)key_park(w->owner, &m);
+    }
+    if (NWM_DIAG && g_diag_key < 24u) {
+      g_diag_key++;
+      kputs("[NWM] key -> win=");
+      kputs_hex(w->id);
+      kputs(" pid=");
+      kputs_hex(w->owner);
+      kputs((rc == IPC_OK) ? " snd=ok\n" : " snd=park\n");
+    }
+  }
   /* Visible acknowledgement of the keystroke: pulse this window's title
    * band. Some clients never submit a frame in response to a key, so a
    * client-side redraw cannot be relied on for keyboard feedback. */
@@ -1852,6 +2188,18 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
     }
   }
   return 0;
+}
+
+/* Hand a pointer event to the shell and follow the keyboard if the shell has
+ * just taken a text field. Keystrokes follow focus, and focus only ever moved
+ * when another window was clicked: with a terminal open, a click in the start
+ * menu's search box drew its caret and then every letter went to the terminal
+ * behind the card - the box stayed empty no matter what was typed. */
+static void shell_input(const nd_event_t *ev) {
+  nd_demo_dispatch(ev);
+  if (nd_demo_wants_keys()) {
+    focus_set(-1);
+  }
 }
 
 /* Hardware mouse coordinates remain absolute for hit testing and shell
@@ -1887,7 +2235,11 @@ static void route(const nd_event_t *ev) {
       (ev->type == ND_EV_MOUSE_MOVE || ev->type == ND_EV_MOUSE_DOWN ||
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
       ng_overlay_hit(ev->x, ev->y)) {
-    nd_demo_dispatch(ev);
+    if (ev->type == ND_EV_MOUSE_DOWN) {
+      shell_input(ev);
+    } else {
+      nd_demo_dispatch(ev);
+    }
     return;
   }
   /* Any press that missed an overlay dismisses the shell's context menu
@@ -1959,12 +2311,13 @@ static void route(const nd_event_t *ev) {
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
       if (modal < 0) {
-        /* The shell owns this click (dock/start/quick/desktop). Do not drop
-         * the focused window first: doing so sent FOCUS 0 then FOCUS 1 to
-         * the same client and damaged the whole window twice, turning every
-         * dock click into a full-screen repaint. Focus stays where it is
-         * until a window is actually selected. */
-        nd_demo_dispatch(ev);
+        /* The shell owns this click (dock/start/quick/desktop). The window is
+         * not unfocused first: doing so sent FOCUS 0 then FOCUS 1 to the same
+         * client and damaged the whole window twice, turning every dock click
+         * into a full-screen repaint. Focus stays where it is until a window
+         * is selected - or until the shell takes a text field, which is the
+         * one case where the keyboard has to move (see shell_input). */
+        shell_input(ev);
       }
       break;
     }
@@ -2071,7 +2424,39 @@ static void route(const nd_event_t *ev) {
     }
     break;
 
+  case ND_EV_WHEEL:
+    /* A notch goes to the window under the pointer. The wheel is aimed by
+     * hovering, not by clicking, so it must not raise, focus or capture
+     * anything - and it must not fire while a window is being dragged.
+     * Without this case the notch fell through to the desktop branch and no
+     * client ever received one, which is why every list and page in the
+     * system could only be scrolled from the keyboard. */
+    if (g_drag < 0) {
+      idx = hit_test(ev->x, ev->y);
+      if (idx >= 0 && g_wins[idx].used) {
+        /* The caption is not a scroll view. */
+        if (ev->y >= g_wins[idx].rect.y + NWM_TITLE_H) {
+          deliver_mouse(&g_wins[idx], ev);
+        }
+      } else if (idx < 0 && modal < 0) {
+        nd_demo_dispatch(ev);
+      }
+    }
+    break;
+
   case ND_EV_KEY:
+    /* Esc belongs to an open card before it belongs to a window. The start
+     * menu takes the keyboard into its search box the moment that box is
+     * clicked (shell_input drops the window focus so letters reach the box),
+     * and nothing in the box consumes Esc: the card stayed on screen until
+     * the mouse closed it, and a press on the dock was the only way out. A
+     * card is the shell's, so it gets first refusal - and only while one is
+     * open, so the browser's address-edit cancel and nsh's completion menu
+     * still see Esc normally. */
+    if (ev->key == ND_KEY_ESC &&
+        (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
+      break;
+    }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
     idx = (modal >= 0) ? modal : g_focus;
@@ -2127,6 +2512,24 @@ static void pump(void) {
    * showed its new content. 96 per tick finishes the same frame in three
    * ticks while staying far below the tick budget. */
   while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
+    if (g_key_t_first == 0u && msg.hdr.sender == g_key_t_pid) {
+      g_key_t_first = 1u;
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] woken dt=");
+        kputs_hex((UINT64)((UINT32)sched_ticks() - g_key_t_b));
+        kputs(" type=");
+        kputs_hex(msg.hdr.type);
+        kputs("\n");
+      }
+    }
+    if (NWM_DIAG && g_diag_left != 0u && msg.hdr.sender == g_diag_pid &&
+        g_diag_reqs < 80u) {
+      g_diag_reqs++;
+      kputs("[NWM] req t=");
+      kputs_hex(msg.hdr.type);
+      kputs("\n");
+    }
     handle_request(&msg);
     n++;
   }
@@ -2155,6 +2558,49 @@ static void sweep_owners(void) {
     kputs_hex(g_events);
     kputs(" drop=");
     kputs_hex(g_dropped);
+    /* Delivery path: keys sent straight through / parked / flushed out of the
+     * backlog, frames committed / refused as empty, and paint passes. */
+    kputs(" ks=");
+    kputs_hex(g_key_sent);
+    kputs(" kp=");
+    kputs_hex(g_key_parked);
+    kputs(" kf=");
+    kputs_hex(g_key_flushed);
+    kputs(" fr=");
+    kputs_hex(g_frames);
+    kputs(" fx=");
+    kputs_hex(g_frames_dropped);
+    kputs(" pt=");
+    kputs_hex(g_paints);
+    /* Keystroke ladder: completed presses, worst A->B, B->C and C->D in
+     * ticks, and presses whose client never came back for the key. */
+    kputs(" kt=");
+    kputs_hex(g_kt_n);
+    kputs(" kb=");
+    kputs_hex(g_kt_d1);
+    kputs(" kc=");
+    kputs_hex(g_kt_d2);
+    kputs(" kd=");
+    kputs_hex(g_kt_d3);
+    kputs(" kl=");
+    kputs_hex(g_kt_lost);
+    /* Invalidates ignored because they came from a window other than the one
+     * holding the pending key. A large kx next to a large kc used to mean
+     * the reported latency was that other window's periodic repaint. */
+    kputs(" kx=");
+    kputs_hex(g_kt_skip);
+    /* Presses whose client came back within one scheduler slice. The worst
+     * case alone cannot tell "every key takes a second" from "one key hit a
+     * full-window repaint", and that is the difference between a slow client
+     * and a slow wake. */
+    kputs(" kq=");
+    kputs_hex(g_kt_fast);
+    /* Worst READY-to-running delay in the last window, from the scheduler.
+     * Zero or one means every wake was dispatched on the next switch; a
+     * large number next to a large kc means the client was never slow, it
+     * was never scheduled. */
+    kputs(" wl=");
+    kputs_hex(sched_wake_latency_take());
     kputs("\n");
   }
 
@@ -2296,6 +2742,27 @@ void nwm_tick(void) {
    * that drains the PS/2 controller and polls USB/I2C. Returning early here
    * used to leave both pointers frozen while the veil kept animating. */
   nd_input_poll();
+  /* Start the keystroke ladder at the decoder's own tick stamp. A key that
+   * arrives while an earlier stage is still pending does not restart it: the
+   * point is to follow one keystroke all the way to the glass. A stage that
+   * never advances is counted as lost and dropped, so one dead request cannot
+   * pin the counters for the rest of the session. */
+  if (g_kt_stage == 0u) {
+    UINT32 kt = nd_input_key_tick();
+
+    if (kt != g_kt_a) {
+      g_kt_a = kt;
+      g_kt_stage = 1u;
+    }
+  } else if ((g_kt_stage == 1u && ((UINT32)sched_ticks() - g_kt_a) > 400u) ||
+             (g_kt_stage >= 2u && ((UINT32)sched_ticks() - g_kt_b) > 400u)) {
+    /* Stage 1 needs the same deadline: a key the client's queue refused and
+     * the backlog has not drained is parked, and without a timeout the
+     * ladder sits in stage 1 for the rest of the session, so no later
+     * keystroke is ever measured again. */
+    g_kt_lost++;
+    g_kt_stage = 0u;
+  }
   /* Slow USB work - hot-plug, hub children, the boot log retry - belongs to
    * the desktop loop, not the input tick: a port that has just appeared can
    * cost tens of milliseconds to enumerate, and the pointer's movement is
@@ -2340,7 +2807,22 @@ void nwm_tick(void) {
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
+  {
+    /* The live pointer state, once a second at 60 Hz. A frozen pointer or a
+     * button that never lifts is invisible in the picture - the arrow is just
+     * somewhere it should not be - so the tick publishes the numbers a bug
+     * report needs: position, mask, controller bytes, ring occupancy, pops. */
+    static UINT32 trace_seq;
+
+    trace_seq++;
+    if ((trace_seq % 60u) == 0u) {
+      nd_input_trace();
+    }
+  }
   pump();
+  /* A client that was mid-repaint when its keystrokes arrived has had a whole
+   * tick to drain by now, so the parked ones can go. */
+  nwm_key_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {
@@ -2358,6 +2840,9 @@ void nwm_tick(void) {
   }
   /* Advance the keyboard feedback pulse one frame, repainting the title band
    * it tints until it fades out. */
+  if (g_diag_left != 0u) {
+    g_diag_left--;
+  }
   if (g_key_flash != 0u) {
     g_key_flash--;
     if (g_key_flash_win >= 0 && g_wins[g_key_flash_win].used) {
@@ -2403,6 +2888,46 @@ void nwm_tick(void) {
         g_damage.n++;
       }
       paint_region(&g_damage);
+      g_paints++;
+      if (g_kt_stage == 3u) {
+        UINT32 kt_now = (UINT32)sched_ticks();
+        UINT32 kt_d;
+
+        kt_d = g_kt_b - g_kt_a;
+        if (kt_d > g_kt_d1) {
+          g_kt_d1 = kt_d;
+        }
+        kt_d = g_kt_c - g_kt_b;
+        if (g_diag_kt < 20u) {
+          g_diag_kt++;
+          kputs("[NWK] C dt=");
+          kputs_hex(kt_d);
+          kputs("\n");
+        }
+        if (kt_d <= 8u) {
+          g_kt_fast++;
+        }
+        if (kt_d > g_kt_d2) {
+          g_kt_d2 = kt_d;
+        }
+        kt_d = kt_now - g_kt_c;
+        if (kt_d > g_kt_d3) {
+          g_kt_d3 = kt_d;
+        }
+        g_kt_n++;
+        g_kt_stage = 0u;
+      }
+      if (diag_wants(&g_diag_paint, 6u)) {
+        nd_rect_t b = nd_damage_bounds(&g_damage);
+
+        kputs("[NWM] paint n=");
+        kputs_hex(g_damage.n);
+        kputs(" ");
+        kputs_hex((UINT64)(UINT32)b.w);
+        kputs("x");
+        kputs_hex((UINT64)(UINT32)b.h);
+        kputs("\n");
+      }
     } else {
       nd_rect_t cur;
       if (nd_cursor_take_damage(&cur)) {
@@ -2609,6 +3134,20 @@ void nwm_init(void) {
   g_requests = 0;
   g_events = 0;
   g_dropped = 0;
+  g_key_sent = 0;
+  g_key_parked = 0;
+  g_key_flushed = 0;
+  g_kt_stage = 0;
+  g_kt_win = 0;
+  g_kt_skip = 0;
+  g_key_t_first = 1u;
+  g_frames = 0;
+  g_frames_dropped = 0;
+  g_paints = 0;
+  g_diag_frame = 0;
+  g_diag_paint = 0;
+  g_diag_key = 0;
+  g_diag_kt = 0;
   g_liveness_tick = 0;
   g_key_flash = 0;
   g_key_flash_win = -1;
@@ -2850,6 +3389,49 @@ int nwm_selftest(void) {
     fake_msg(&m, NWM_REQ_MOVE, 0xF003ull, &mv, sizeof(mv));
     handle_request(&m);
     pass &= expect(win_get(a) != 0 && win_get(a)->rect.x == before, "denied");
+  }
+
+  /* Keyboard backlog: an entry that can never be delivered again must not hold
+   * the ring. Two are parked for windows that no longer exist; the first one has
+   * to be dropped and the second one still has to be looked at, because a flush
+   * that stopped at the first bad entry is how the ring filled up and every
+   * later keystroke ended up on the floor. */
+  {
+    nwm_ev_key_t k;
+    UINT32       dropped_before = g_key_gone + g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'w';
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = 0x7FFEu;
+    pass &= expect(key_park(0xF002ull, &k) == 1u, "park behind it");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "a dead window does not wedge the ring");
+    pass &= expect(g_key_gone + g_key_stale - dropped_before == 2u,
+                   "both entries accounted for");
+  }
+  /* Every stale reason on its own: aged out, window closed, window id reused
+   * by another owner, process gone. */
+  {
+    nwm_ev_key_t k;
+    UINT32       stale_before = g_key_stale;
+
+    memset(&k, 0, sizeof(k));
+    k.key = 'y';
+    k.win = a;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park an aged key");
+    g_key_tick[(g_key_head + g_key_count - 1u) % NWM_KEY_BACKLOG] =
+        (UINT32)sched_ticks() - NWM_KEY_PARK_TICKS;
+    k.win = 0x7FFFu;
+    pass &= expect(key_park(0xF001ull, &k) == 1u, "park for a closed window");
+    k.win = b;
+    pass &= expect(key_park(0xF009ull, &k) == 1u, "park across a reused id");
+    k.win = a;
+    pass &= expect(key_park(0xF008ull, &k) == 1u, "park for a dead process");
+    nwm_key_backlog_flush();
+    pass &= expect(g_key_count == 0u, "stale keys are dropped, not retried");
+    pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
   }
 
   /* Tear down in the same order a client would. */

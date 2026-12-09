@@ -331,7 +331,16 @@ fn draw(w: &mut wm::Win, st: &State) {
                  match st.mode {
                      0 => ui::l("浅色", "Light"),
                      1 => ui::l("深色", "Dark"),
-                     _ => ui::l("跟随时间", "Automatic"),
+                     /* "Follow the clock" was reported by its name only, so a
+                      * wizard that went dark the moment a +08 time zone was
+                      * chosen still claimed "Light" on the summary page. */
+                     _ => {
+                         if ui::is_dark() {
+                             ui::l("跟随时间（当前深色）", "Automatic (dark now)")
+                         } else {
+                             ui::l("跟随时间（当前浅色）", "Automatic (light now)")
+                         }
+                     }
                  }),
                 (ui::l("账户", "Account"), as_str(&st.username, st.user_len)),
             ];
@@ -529,10 +538,20 @@ pub extern "C" fn _start() -> ! {
     if sys_port != 0 {
         ui::init(sys_port);
     }
+    /* The wizard used to snap the appearance choice to whatever the screen
+     * looked like at launch, so passing through the page without touching it
+     * silently turned "follow the clock" into a fixed light or dark mode -
+     * and the summary could then disagree with the screen after a time zone
+     * was picked. Start from the mode the system actually holds. */
+    let theme_mode = if sys_port != 0 {
+        sinfo::theme(sys_port).map(|t| t.mode).unwrap_or(sinfo::MODE_AUTO)
+    } else {
+        if ui::is_dark() { 1 } else { 0 }
+    };
     let mut st = State {
         step: 0,
         tz: if sys::tz_hours() == 8 { 1 } else { 0 },
-        mode: if ui::is_dark() { 1 } else { 0 },
+        mode: if theme_mode <= sinfo::MODE_AUTO { theme_mode as u8 } else { 2 },
         accent: ui::accent(),
         username: [0; 32],
         user_len: 0,

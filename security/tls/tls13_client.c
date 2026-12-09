@@ -23,6 +23,21 @@ extern void kputs_hex(unsigned long long v);
 #define KLOG_HEX(x) ((void)0)
 #endif
 
+/* Failure diagnostics are NOT gated on the debug switch: a rejected handshake
+ * is the one event a shipped image still has to explain, and it happens once
+ * per connection. Without this a field report reads "tls13 rc=-1" and nothing
+ * else, which is exactly how the certificate-chain blocker went unexplained
+ * for several rounds. Host builds (TLS13_HOST_DEBUG) have no kernel sink. */
+#ifdef TLS13_HOST_DEBUG
+#define KPUTS(s) ((void)0)
+#define KPUTS_HEX(x) ((void)0)
+#else
+extern void kputs(const char *s);
+extern void kputs_hex(unsigned long long v);
+#define KPUTS(s) kputs(s)
+#define KPUTS_HEX(x) kputs_hex((unsigned long long)(x))
+#endif
+
 #ifdef TLS13_HOST_DEBUG
 #include <stdio.h>
 #define DBG(...) fprintf(stderr, "[tls13] " __VA_ARGS__), fprintf(stderr, "\n")
@@ -154,6 +169,24 @@ static int verify_certificate(tls13_client *c, const UINT8 *body,
     __builtin_memcpy(c->leaf_buf, certs[0].der, certs[0].len);
     c->leaf_der = c->leaf_buf;
     c->leaf_len = certs[0].len;
+#ifdef TLS13_KERN_DEBUG
+    {
+        /* Which signature algorithm each certificate in the flight carries.
+         * A chain that fails with CHAIN_ERR_SIG_UNSUPPORTED names one of these
+         * numbers, so the log says exactly which verifier is missing. */
+        UINT32 ci;
+        for (ci = 0; ci < n; ci++) {
+            x509_cert cc;
+            if (tls_x509_parse(certs[ci].der, certs[ci].len, &cc) == 0) {
+                KLOG("[TLS13]   cert[");
+                KLOG_HEX((UINT64)ci);
+                KLOG("] sigalg=");
+                KLOG_HEX((UINT64)cc.sig_alg);
+                KLOG("\n");
+            }
+        }
+    }
+#endif
     if (c->nroots != 0u && c->roots != (const x509_der *)0) {
         return tls_chain_verify_set(certs, n, c->roots, c->nroots,
                                     c->now_unix, c->host, c->hash.hash);
@@ -300,10 +333,16 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
         return 0;
     }
     if (type == TLS13_HS_CERTIFICATE) {
+        int vrc;
         tls13_transcript_add(msg, total);
-        if (verify_certificate(c, body, body_len) != 0) {
-            DBG("cert chain fail");
-            KLOG("[TLS13] cert chain verify FAIL\n");
+        vrc = verify_certificate(c, body, body_len);
+        if (vrc != 0) {
+            DBG("cert chain fail rc=%d", vrc);
+            KPUTS("[TLS13] cert chain fail rc=");
+            KPUTS_HEX((UINT32)vrc);
+            KPUTS(" sigalg=");
+            KPUTS_HEX((UINT32)tls_chain_last_sig_alg);
+            KPUTS("\n");
             return -1;
         }
         DBG("cert chain ok");
@@ -313,7 +352,7 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
     if (type == TLS13_HS_CERT_VERIFY) {
         if (verify_certverify(c, body, body_len) != 0) {
             DBG("certverify fail");
-            KLOG("[TLS13] certverify FAIL\n");
+            KPUTS("[TLS13] certverify FAIL\n");
             return -1;
         }
         DBG("certverify ok");

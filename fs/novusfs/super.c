@@ -98,15 +98,19 @@ static int alloc_buffers(novusfs_fs_t *fs) {
   fs->blkbuf = (UINT8 *)fs_alloc(NOVUSFS_BLOCK_SIZE);
   fs->walbuf = (UINT8 *)fs_alloc(WAL_HDR_SIZE + WAL_MAX_PAYLOAD);
   fs->crcbuf = (UINT8 *)fs_alloc(WAL_CRC_PREFIX + WAL_MAX_PAYLOAD);
+  fs->bmapbuf = (UINT8 *)fs_alloc(NOVUSFS_BLOCK_SIZE);
 
   if (fs->scratch == NULL || fs->blkbuf == NULL || fs->walbuf == NULL ||
-      fs->crcbuf == NULL) {
+      fs->crcbuf == NULL || fs->bmapbuf == NULL) {
     if (fs->scratch != NULL) { fs_free(fs->scratch); fs->scratch = NULL; }
     if (fs->blkbuf != NULL) { fs_free(fs->blkbuf); fs->blkbuf = NULL; }
     if (fs->walbuf != NULL) { fs_free(fs->walbuf); fs->walbuf = NULL; }
     if (fs->crcbuf != NULL) { fs_free(fs->crcbuf); fs->crcbuf = NULL; }
+    if (fs->bmapbuf != NULL) { fs_free(fs->bmapbuf); fs->bmapbuf = NULL; }
     return -1;
   }
+  fs->bmap_blk = 0;
+  fs->bmap_dirty = 0;
   return 0;
 }
 
@@ -115,6 +119,9 @@ static void free_buffers(novusfs_fs_t *fs) {
   if (fs->blkbuf != NULL) { fs_free(fs->blkbuf); fs->blkbuf = NULL; }
   if (fs->walbuf != NULL) { fs_free(fs->walbuf); fs->walbuf = NULL; }
   if (fs->crcbuf != NULL) { fs_free(fs->crcbuf); fs->crcbuf = NULL; }
+  if (fs->bmapbuf != NULL) { fs_free(fs->bmapbuf); fs->bmapbuf = NULL; }
+  fs->bmap_blk = 0;
+  fs->bmap_dirty = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -240,6 +247,16 @@ int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
   int primary_ok = 0, backup_ok = 0;
 
   if (fs == NULL || dev == NULL) {
+    return -1;
+  }
+  /* The memset below would drop the scratch buffers of a session that is
+   * still live (novusfs_format() leaves the volume mounted) and the caller
+   * would leak them - 16 KiB every time, on a kernel heap that a repeated
+   * "format, then mount" sequence would eat. Refuse instead: an unmount is
+   * the only way one session ends, and that also keeps two buffer sets from
+   * ever pointing at the same device. */
+  if (fs->mounted) {
+    kputs("[NOVS] WARN mount refused: filesystem is still mounted\n");
     return -1;
   }
   memset(fs, 0, sizeof(*fs));
@@ -380,8 +397,13 @@ int novusfs_format_layout(novusfs_fs_t *fs, blkdev_t *dev) {
     }
   }
 
-  /* Empty inode table: mode == NOVUSFS_IFREE everywhere. */
-  for (b = 0; b < fs->sb.inode_tbl_blocks; b++) {
+  /* A bitmap image cached by an earlier session is now stale: formatting
+   * just replaced the block on the medium.  Writing that image back would
+   * clear the allocation bits of everything the seed pass sets from here
+   * on, so the cache has to be dropped before the first allocation. */
+  novusfs_bmap_invalidate(fs);
+
+  /* Empty inode table: mode == NOVUSFS_IFREE everywhere. */  for (b = 0; b < fs->sb.inode_tbl_blocks; b++) {
     if (novusfs_write_block(fs, fs->sb.inode_tbl_start + b, fs->blkbuf) != 0) {
       kputs("[NOVS] WARN inode table init failed\n");
       free_buffers(fs);
@@ -403,6 +425,13 @@ void novusfs_unmount(novusfs_fs_t *fs) {
   if (fs == NULL) {
     return;
   }
+  /* No transaction may still be open, but a dirty bitmap image must not be
+   * dropped silently: writing it through keeps the medium's copy of the
+   * allocator in step with what this session handed out. */
+  (void)novusfs_bmap_sync(fs);
+  /* A WAL state that still names an active transaction would make the next
+   * mount replay a transaction this session never committed. */
+  fs->wal_active_txid = 0;
   free_buffers(fs);
   memset(fs, 0, sizeof(*fs));
 }
