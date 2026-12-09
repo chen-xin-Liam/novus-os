@@ -291,6 +291,13 @@ static UINT64       g_watch_pid;
 static UINT32       g_switch_count;
 static UINT32       g_watch_sw0;
 static UINT32       g_watch_lines;
+/* Ticks the watched task actually held the CPU, and how many times it was
+ * dispatched, both since the watch was armed. The two together say whether a
+ * slow key is the scheduler's fault (few ticks of CPU spread over many
+ * dispatches) or the client's (it burns a whole slice and still is not done).
+ * Printing the ladder alone could not tell those apart. */
+static UINT32       g_watch_cpu;
+static UINT32       g_watch_runs;
 
 void sched_watch(UINT64 pid) {
   UINT32 i;
@@ -298,6 +305,8 @@ void sched_watch(UINT64 pid) {
   g_watch_pid = pid;
   g_watch_lines = 0;
   g_watch_sw0 = g_switch_count;
+  g_watch_cpu = 0;
+  g_watch_runs = 0;
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     const task_t *t = &g_tasks[i];
 
@@ -323,7 +332,13 @@ void sched_watch(UINT64 pid) {
 }
 
 static void sched_watch_note(const char *what, UINT64 extra) {
-  if (g_watch_pid == 0u || g_watch_lines >= 40u) {
+  int summary = (what[0] == 'p' && what[1] == 'a');
+
+  /* The closing summary line is the measurement, so it is never dropped; the
+   * ladder above it stays bounded. Forty was too small: one keystroke walk
+   * prints a pre/ready-seen pair per tick and used the budget up before the
+   * park line that carries runs/cpu ever got printed. */
+  if (g_watch_pid == 0u || (!summary && g_watch_lines >= 240u)) {
     return;
   }
   g_watch_lines++;
@@ -333,6 +348,17 @@ static void sched_watch_note(const char *what, UINT64 extra) {
   kputs_hex(g_ticks);
   kputs(" x=");
   kputs_hex(extra);
+  /* The closing line of a walk: how many dispatches the client needed and how
+   * much CPU it actually got. A frame that ends after "runs=5 cpu=5" is the
+   * scheduler handing out one tick per rotation; "runs=5 cpu=40" is the client
+   * spending a full quantum five times and is a render problem, not a
+   * scheduling one. */
+  if (summary) {
+    kputs(" runs=");
+    kputs_hex(g_watch_runs);
+    kputs(" cpu=");
+    kputs_hex(g_watch_cpu);
+  }
   kputs("\n");
 }
 
@@ -805,6 +831,18 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
       g_current->rsp = current_frame;
     }
     if (!g_need_resched && g_current->state != TASK_EXITED) {
+      /* No switch after all: the task keeps the CPU, so it must keep its
+       * RUNNING label too. The block above marked it READY before it knew
+       * that, and leaving it that way put a task that is executing right now
+       * into the picker's rotation: it counted as waiting (the "ready-seen"
+       * probe fired for the running task, which is what made the last two
+       * rounds chase a lost wake), its slice exhaustion stopped being
+       * reported (the WHY_SLICE print lives in the RUNNING branch, so the
+       * log showed why=0 on every line), and task_pick_next() could even
+       * hand the CPU back to itself. */
+      if (g_current->state == TASK_READY && g_current->rsp == (UINT64)(UINTN)current_frame) {
+        g_current->state = TASK_RUNNING;
+      }
       return current_frame;
     }
   }
@@ -814,7 +852,7 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
     /* A watched task that is READY but keeps being passed over is the
      * rotation, not a lost wake: say so once per switch so the two can be
      * told apart in the log. */
-    if (w != NULL && w->state == TASK_READY && g_watch_lines < 40u) {
+    if (w != NULL && w->state == TASK_READY && g_watch_lines < 240u) {
       g_watch_lines++;
       kputs("[SW] ready-seen t=");
       kputs_hex(g_ticks);
@@ -850,6 +888,7 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   next->state = TASK_RUNNING;
   g_switch_count++;
   if (next->pid == g_watch_pid) {
+    g_watch_runs++;
     sched_watch_note("run", (UINT64)(g_switch_count - g_watch_sw0));
   }
   /* A task that lost the CPU mid-slice keeps the budget it had left: being
@@ -999,6 +1038,9 @@ void sched_tick(void) {
 
   if (g_current != NULL) {
     task_charge_tick(g_current);
+    if (g_current->pid == g_watch_pid) {
+      g_watch_cpu++;
+    }
     /* B-34: once the console is on the post-budget trickle every line costs
      * a fifth of a second of port time, and this beacon prints one every
      * forty ticks whether or not anything happened. It then competes with the
