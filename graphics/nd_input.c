@@ -1432,7 +1432,13 @@ void nd_input_init(void) {
     irq_restore(ps2_flags);
   }
   nd_input_selftest_ps2();
-  vm_mouse_init(mouse_ok == 0);
+  /* The argument is "a PS/2 mouse answered", not "it failed to". The caller
+   * used to pass `mouse_ok == 0`, so a perfectly working PS/2 mouse had the
+   * VMware backdoor pointer switched on next to it. Under QEMU that pointer
+   * has no host position to report and keeps answering (0,0), which pinned
+   * the cursor in the top-left corner: the desktop looked alive, the pointer
+   * never moved, and every click landed on whatever is drawn at (0,0). */
+  vm_mouse_init(mouse_ok != 0);
 }
 
 /* ---- scancode set 1 --------------------------------------------------- */

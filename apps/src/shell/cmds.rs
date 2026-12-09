@@ -169,47 +169,48 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    if let Some(fd) = fs::opendir(ap) {
-                        let mut entries: [( [u8; 57], u16, usize ); 64] = [([0u8; 57], 0, 0); 64];
-                        let mut ec = 0;
-                        while let Some(Some(e)) = fs::readdir(fd) {
-                            let nm = e.name();
-                            if !all && nm.as_bytes().first() == Some(&b'.') {
-                                continue;
-                            }
-                            if ec < entries.len() {
-                                let mut buf = [0u8; 57];
-                                let l = super::fit_bytes(nm.as_bytes(), 56);
-                                buf[..l].copy_from_slice(&nm.as_bytes()[..l]);
-                                entries[ec] = (buf, e.mode, l);
-                                ec += 1;
-                            }
+                    match fs::opendir(ap) {
+                        None => {
+                            puts(out, "ls: ");
+                            putb(out, paths[pi]);
+                            puts(out, ": cannot open\n");
+                            status = 1;
                         }
-                        /* One descriptor per listing; without this the shell's
-                         * 16-entry table filled after about a dozen `ls` and
-                         * every later file command failed with no message. */
-                        fs::close(fd);
-                        for ei in 0..ec {
-                            let (nm, mode, l) = entries[ei];
-                            if long {
-                                putc(out, if mode == fs::MODE_DIR { b'd' } else { b'-' });
-                                putc(out, b' ');
-                                let mut full = [0u8; PATH_MAX];
-                                let fl = join_path(&abs[..n], &nm[..l], &mut full);
-                                let sz = fs::stat(to_str(&full[..fl]))
-                                    .map(|s| s.size as u64)
-                                    .unwrap_or(0);
-                                put_size(out, sz, human);
-                                putc(out, b' ');
-                                putb(out, &nm[..l]);
+                        Some(fd) => {
+                            /* Print while walking instead of collecting into a
+                             * fixed 64-slot table: any directory with more than
+                             * 64 entries used to list silently short, which
+                             * makes an install see only part of its directory.
+                             * The table also re-copied every name into a 57-byte
+                             * buffer for no reason. The descriptor stays open
+                             * for the whole walk and is closed once at the end
+                             * (the shell's fd table holds only 16 entries). */
+                            while let Some(Some(e)) = fs::readdir(fd) {
+                                let nm = e.name();
+                                if !all && nm.as_bytes().first() == Some(&b'.') {
+                                    continue;
+                                }
+                                if long {
+                                    putc(out, if e.mode == fs::MODE_DIR { b'd' } else { b'-' });
+                                    putc(out, b' ');
+                                    let mut full = [0u8; PATH_MAX];
+                                    let fl = join_path(&abs[..n], nm.as_bytes(), &mut full);
+                                    let sz = fs::stat(to_str(&full[..fl]))
+                                        .map(|s| s.size as u64)
+                                        .unwrap_or(0);
+                                    put_size(out, sz, human);
+                                    putc(out, b' ');
+                                    putb(out, nm.as_bytes());
+                                    putc(out, b'\n');
+                                } else {
+                                    putb(out, nm.as_bytes());
+                                    putc(out, b' ');
+                                }
+                            }
+                            fs::close(fd);
+                            if !long {
                                 putc(out, b'\n');
-                            } else {
-                                putb(out, &nm[..l]);
-                                putc(out, b' ');
                             }
-                        }
-                        if !long {
-                            putc(out, b'\n');
                         }
                     }
                 } else {
