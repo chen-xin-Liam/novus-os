@@ -666,6 +666,24 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
+/// True when `child` is `parent` itself or lies underneath it. Both paths are
+/// canonical absolute paths (path::normalize has folded "." and ".." and drops
+/// trailing slashes), so a prefix test on whole segments is exact: "/a/bc"
+/// must not count as being inside "/a/b".
+fn path_within(child: &str, parent: &str) -> bool {
+    let p = parent.trim_end_matches('/');
+    if p.is_empty() {
+        /* The root: every absolute path is inside it. */
+        return true;
+    }
+    if child == p {
+        return true;
+    }
+    let cb = child.as_bytes();
+    let pb = p.as_bytes();
+    cb.len() > pb.len() && cb.starts_with(pb) && cb[pb.len()] == b'/'
+}
+
 fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
     if src == dst {
         puts(out, "cp: '");
@@ -805,19 +823,32 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
         return 1;
     }
     let dest = args[ac - 1];
+    let mut dabs = [0u8; PATH_MAX];
+    let dn = shell.abs_path(dest, &mut dabs);
+    let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
+        .map(|s| s.mode == fs::MODE_DIR)
+        .unwrap_or(false);
+    /* With several sources the destination has to be a directory. Against a
+     * plain file every copy would land on the same name, so the last source
+     * wins and the earlier ones are silently lost - the VFS create replaces
+     * the directory entry, it does not refuse an existing target. */
+    if ac > 2 && !dest_is_dir {
+        puts(out, "cp: target '");
+        putb(out, dest);
+        puts(out, "' is not a directory\n");
+        return 1;
+    }
     let mut status = 0;
     for k in 0..ac - 1 {
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(args[k], &mut sabs);
         let sap = to_str(&sabs[..sn]);
-        let mut dabs = [0u8; PATH_MAX];
-        let dn = shell.abs_path(dest, &mut dabs);
         let mut cdst = [0u8; PATH_MAX];
         let mut cdst_abs = [0u8; PATH_MAX];
         let dap_str;
         let dpath;
         // If the destination is an existing directory, copy into it.
-        if fs::stat(to_str(&dabs[..dn])).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false) {
+        if dest_is_dir {
             let nm = match fs::stat(sap) {
                 Some(_) => {
                     // derive name from source
@@ -838,6 +869,23 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
             dpath = dest;
         }
         if recursive {
+            /* "cp -r /s /s/2" walks the source while writing the copy into a
+             * directory the walk itself is filling: the listing grows under
+             * the cursor and the copy descends /s/2/2/2/... until the path
+             * overflows, spraying a 250-character "cannot create directory"
+             * and leaving that garbage tree on the volume. GNU cp refuses the
+             * shape up front, and so do we: the destination is the source or
+             * lives inside it, so no copy can ever be complete. */
+            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+            if src_is_dir && path_within(dap_str, sap) {
+                puts(out, "cp: cannot copy a directory, '");
+                putb(out, args[k]);
+                puts(out, "', into itself, '");
+                putb(out, dpath);
+                puts(out, "'\n");
+                status = 1;
+                continue;
+            }
             copy_recursive(shell, sap, args[k], dap_str, dpath, out, &mut status);
         } else {
             copy_file(shell, sap, dap_str, out, &mut status);
@@ -856,6 +904,16 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
     let dest_is_dir = fs::stat(dap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    /* Several sources need a directory target. Against a plain file this loop
+     * renames every source onto the same name: the first one is replaced by
+     * the second (rename overwrites), so the command "succeeds" while quietly
+     * destroying the first file. */
+    if cmd.argc > 3 && !dest_is_dir {
+        puts(out, "mv: target '");
+        putb(out, dest);
+        puts(out, "' is not a directory\n");
+        return 1;
+    }
     let mut status = 0;
     for k in 1..cmd.argc - 1 {
         let src = cmd.argv[k];
