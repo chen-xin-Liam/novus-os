@@ -244,6 +244,10 @@ pub struct Cmd<'a> {
     pub redir_in: Option<&'a [u8]>,
     pub redir_out: Option<&'a [u8]>,
     pub append: bool,
+    /// A word outgrew the parse buffer. The truncated text can name a
+    /// different file than the one the user typed, so the statement is
+    /// refused instead of being run on the shorter name.
+    pub too_long: bool,
 }
 
 impl<'a> Cmd<'a> {
@@ -254,6 +258,7 @@ impl<'a> Cmd<'a> {
             redir_in: None,
             redir_out: None,
             append: false,
+            too_long: false,
         }
     }
 }
@@ -560,6 +565,34 @@ impl Shell {
             let seg = &stmt[ranges[i].0..ranges[i].1];
             let cmd = parse::parse_command(self, seg, &mut scratch);
             let is_last = i + 1 == n;
+
+            if cmd.too_long {
+                /* The word buffer is PATH_MAX bytes. Anything larger used to
+                 * be cut silently, so a long path resolved to a shorter one
+                 * (often a different, existing file) and a long argument was
+                 * quietly mangled. Refuse the statement and say why. */
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                self.clear_spill();
+                out.write(b"nsh: argument too long (max ");
+                {
+                    let mut d = [0u8; 4];
+                    let mut v = PATH_MAX - 1;
+                    let mut dn = 0usize;
+                    while v > 0 {
+                        d[dn] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        dn += 1;
+                    }
+                    while dn > 0 {
+                        dn -= 1;
+                        out.write(&d[dn..dn + 1]);
+                    }
+                }
+                out.write(b" bytes)\n");
+                return 1;
+            }
 
             if i == 0 {
                 if let Some(path) = cmd.redir_in {
@@ -883,6 +916,36 @@ fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
                     pos += 1;
                 }
                 if pos < len {
+                    pos += 1;
+                }
+                continue;
+            }
+            if c == b'$' && pos + 1 < len && stmt[pos + 1] == b'(' {
+                /* A pipe inside `$( ... )` belongs to the substitution, not
+                 * to this statement: splitting there used to hand the second
+                 * stage the text `head -1)` and leave the substitution
+                 * unterminated, so `echo $(cat f | head -1)` printed the
+                 * error of a file really named `-1)`. Walk to the matching
+                 * bracket, honouring quotes on the way. */
+                let mut depth = 0usize;
+                let mut q = 0u8;
+                while pos < len {
+                    let d = stmt[pos];
+                    if q != 0 {
+                        if d == q {
+                            q = 0;
+                        }
+                    } else if d == b'\'' || d == b'"' {
+                        q = d;
+                    } else if d == b'(' {
+                        depth += 1;
+                    } else if d == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            pos += 1;
+                            break;
+                        }
+                    }
                     pos += 1;
                 }
                 continue;
