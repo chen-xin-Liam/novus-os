@@ -341,11 +341,40 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   return wal_commit(fs, txid);
 }
 
+/* True when `dir` is `ancestor` itself or sits below it. rename() has to ask
+ * before it moves a directory: putting a directory inside its own subtree
+ * makes ".." point back into the loop, and every later lookup that climbs to
+ * the root - ".." from the moved directory, a path that walks through it -
+ * either spins or lands in the wrong place. The walk is bounded, so a volume
+ * that already carries a loop cannot hang the caller. */
+static int dir_within(novusfs_fs_t *fs, UINT32 ancestor, UINT32 dir) {
+  UINT32 cur = dir;
+  UINT32 hops = 0;
+
+  while (cur != 0u && hops++ < 64u) {
+    UINT32 up;
+
+    if (cur == ancestor) {
+      return 1;
+    }
+    if (cur == NOVUSFS_ROOT_INO) {
+      return 0;
+    }
+    up = novusfs_dir_lookup(fs, cur, "..");
+    if (up == 0u || up == cur) {
+      return 0; /* topless or already broken: not a descendant we can prove */
+    }
+    cur = up;
+  }
+  return 0;
+}
+
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   novusfs_inode_t odin;
   novusfs_inode_t ndin;
   novusfs_inode_t victim;
+  novusfs_inode_t src;
   UINT64          txid;
   UINT32          ino;
   UINT32          done_ino;
@@ -361,6 +390,15 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
    * removal below would free the only inode that still owns the data. */
   if (old_dir == new_dir && streq(old_name, new_name)) {
     return 0;
+  }
+  if (novusfs_inode_read(fs, ino, &src) != 0) {
+    return -1;
+  }
+  /* A directory may not move into its own subtree. Refusing here is the only
+   * point where the tree can still be kept a tree: the entry move below is
+   * already committed by the time ".." would show the loop. */
+  if (src.mode == NOVUSFS_IDIR && dir_within(fs, ino, new_dir)) {
+    return -1;
   }
 
   /* The write-ahead log records a given block at most once per
@@ -443,6 +481,54 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
       wal_commit(fs, txid) != 0) {
     wal_abort(fs, txid);
     return -1;
+  }
+
+  /* Step 4: a directory that changed parent carries two stale facts. Its own
+   * ".." still names the old parent, so ".." from inside it walks into the
+   * wrong tree; and the two parents' link counts no longer match how many
+   * directories hang below them (mkdir added one to the parent's count, so a
+   * move has to take one off the old parent and give one to the new one).
+   * Leaving them was invisible until someone actually moved a directory. */
+  if (src.mode == NOVUSFS_IDIR && old_dir != new_dir) {
+    if (novusfs_inode_read(fs, ino, &src) != 0 ||
+        novusfs_inode_read(fs, old_dir, &odin) != 0 ||
+        novusfs_inode_read(fs, new_dir, &ndin) != 0) {
+      return -1;
+    }
+    txid = wal_begin(fs);
+    if (txid == 0u) {
+      return -1;
+    }
+    if (novusfs_dir_set_parent(fs, &src, new_dir, txid) != 0 ||
+        novusfs_inode_write_tx(fs, &src, txid) != 0) {
+      wal_abort(fs, txid);
+      return -1;
+    }
+    if (wal_commit(fs, txid) != 0) {
+      return -1;
+    }
+    if (odin.nlinks > 0u) {
+      odin.nlinks--;
+    }
+    ndin.nlinks++;
+    /* Both parents usually live in one inode-table block, so they have to be
+     * written as one batch: two records for one block would let the second
+     * overwrite the first at replay time. */
+    {
+      novusfs_inode_t batch[2];
+
+      batch[0] = odin;
+      batch[1] = ndin;
+      txid = wal_begin(fs);
+      if (txid == 0u) {
+        return -1;
+      }
+      if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0 ||
+          wal_commit(fs, txid) != 0) {
+        wal_abort(fs, txid);
+        return -1;
+      }
+    }
   }
   return 0;
 }
@@ -1057,6 +1143,54 @@ int novusfs_selftest(void) {
                          novusfs_dir_lookup(fs, sysdir, "replace.me") == repl);
       (void)novusfs_unlink(fs, sysdir, "replace.me");
     }
+  }
+
+  /* 11b. Renaming a directory has to keep the tree a tree: it may not move
+   * into its own subtree, and after a move its ".." and both parents' link
+   * counts have to describe the new place. */
+  {
+    UINT32 a = novusfs_mkdir(fs, root, "ren_a");
+    UINT32 inner = 0;
+    UINT32 b = 0;
+    UINT32 moved = 0;
+    novusfs_inode_t r_before;
+    novusfs_inode_t r_after;
+    novusfs_inode_t mv;
+
+    fails += check("dir rename: mkdir a", a != 0);
+    if (a != 0u) {
+      inner = novusfs_mkdir(fs, a, "inner");
+    }
+    fails += check("dir rename: mkdir a/inner", inner != 0);
+    fails += check("dir rename: into own subtree refused",
+                   a != 0u && inner != 0u &&
+                       novusfs_rename(fs, root, "ren_a", inner, "loop") != 0);
+    fails += check("dir rename: tree unchanged after refusal",
+                   a != 0u && inner != 0u &&
+                       novusfs_dir_lookup(fs, root, "ren_a") == a &&
+                       novusfs_dir_lookup(fs, inner, "loop") == 0u);
+    b = novusfs_mkdir(fs, root, "ren_b");
+    fails += check("dir rename: mkdir b", b != 0);
+    fails += check("dir rename: root readable",
+                   novusfs_inode_read(fs, root, &r_before) == 0);
+    fails += check("dir rename: move a under b",
+                   b != 0u && novusfs_rename(fs, root, "ren_a", b, "moved") == 0);
+    moved = b != 0u ? novusfs_dir_lookup(fs, b, "moved") : 0u;
+    fails += check("dir rename: entry follows the move", moved == a && a != 0u);
+    fails += check("dir rename: subtree still reachable",
+                   moved != 0u && inner != 0u &&
+                       novusfs_dir_lookup(fs, moved, "inner") == inner);
+    fails += check("dir rename: \"..\" follows the new parent",
+                   moved != 0u && novusfs_dir_lookup(fs, moved, "..") == b);
+    fails += check("dir rename: old parent gave one link back",
+                   novusfs_inode_read(fs, root, &r_after) == 0 &&
+                       r_after.nlinks + 1u == r_before.nlinks);
+    fails += check("dir rename: moved dir keeps its own link count",
+                   moved != 0u && novusfs_inode_read(fs, moved, &mv) == 0 &&
+                       mv.nlinks == 3u);
+    /* The tree stays in place: the checks below only look at Merkle state and
+     * a ramdisk is formatted fresh on every boot, so there is nothing to undo.
+     */
   }
 
   /* 12. Merkle tree over the protected region (README 4.2.2). */

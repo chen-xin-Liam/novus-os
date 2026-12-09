@@ -356,6 +356,55 @@ int main(void) {
   /* The highest inode the loop ever used did not grow without bound. */
   CHECK(count_free_inodes() > fs.sb.inode_count / 2u);
 
+  /* --- 4b. moving a directory ------------------------------------------- */
+  /* rename() used to move the entry and stop there: the moved directory kept
+   * ".." pointing at the parent it left, and both parents kept the link count
+   * they had before the move. Nothing visible until someone moves a directory
+   * - then ".." from inside it walks into the other tree. A directory moved
+   * into its own subtree was accepted too, which makes ".." point at itself. */
+  {
+    UINT32 inner, sub2, moved;
+    novusfs_inode_t root_before, root_after, sub2_after, moved_in;
+    UINT32 sub_links_before;
+
+    inner = novusfs_mkdir(&fs, dir_ino, "inner");      /* /sub/inner */
+    sub2 = novusfs_mkdir(&fs, NOVUSFS_ROOT_INO, "sub2");
+    CHECK(inner != 0u && sub2 != 0u);
+    CHECK(novusfs_dir_lookup(&fs, inner, "..") == dir_ino);
+    /* Both counts as they stand before the move: the root counts /sub2 as
+     * well, and /sub counts the child that was just made inside it. */
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_before) == 0);
+    CHECK(novusfs_inode_read(&fs, dir_ino, &moved_in) == 0);
+    sub_links_before = moved_in.nlinks;
+
+    /* Into itself, and into its own descendant: both refused, nothing moved. */
+    CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "sub", dir_ino, "self") != 0);
+    CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "sub", inner, "sub") != 0);
+    CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "sub", inner, "deeper") != 0);
+    CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "sub") == dir_ino);
+    CHECK(novusfs_dir_lookup(&fs, dir_ino, "self") == 0u);
+    CHECK(novusfs_dir_lookup(&fs, inner, "deeper") == 0u);
+    CHECK(novusfs_dir_lookup(&fs, inner, "..") == dir_ino);
+
+    /* Across parents: the entry moves, ".." follows it, both counts move. */
+    CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "sub", sub2, "moved") == 0);
+    moved = novusfs_dir_lookup(&fs, sub2, "moved");
+    CHECK(moved == dir_ino);
+    CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "sub") == 0u);
+    CHECK(novusfs_dir_lookup(&fs, moved, "..") == sub2);
+    CHECK(novusfs_dir_lookup(&fs, moved, ".") == moved);
+    CHECK(novusfs_dir_lookup(&fs, sub2, "..") == NOVUSFS_ROOT_INO);
+    /* The child travelled with it and still climbs to its own parent. */
+    CHECK(novusfs_dir_lookup(&fs, moved, "inner") == inner);
+    CHECK(novusfs_dir_lookup(&fs, inner, "..") == moved);
+    CHECK(novusfs_inode_read(&fs, NOVUSFS_ROOT_INO, &root_after) == 0);
+    CHECK(novusfs_inode_read(&fs, sub2, &sub2_after) == 0);
+    CHECK(root_after.nlinks + 1u == root_before.nlinks);
+    CHECK(sub2_after.nlinks == 3u); /* "." plus the directory that arrived */
+    CHECK(novusfs_inode_read(&fs, moved, &moved_in) == 0);
+    CHECK(moved_in.nlinks == sub_links_before);
+  }
+
   /* --- 5. remount: the bitmap on disk is the one that was in memory ------ */
   {
     UINT64 free_before_remount = novusfs_balloc_free_count(&fs);
@@ -367,6 +416,16 @@ int main(void) {
   /* The replaced file survived the remount with the last round's bytes. */
   CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "old.bin") == src_ino);
   check_loop_content(src_ino, 100u + 29u, __LINE__);
+  /* So did the moved directory's "..": it was written as a normal WAL record,
+   * so a reload must find the new parent, not the one it left. */
+  {
+    UINT32 sub2 = novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "sub2");
+    UINT32 moved = sub2 != 0u ? novusfs_dir_lookup(&fs, sub2, "moved") : 0u;
+
+    CHECK(sub2 != 0u && moved != 0u);
+    CHECK(novusfs_dir_lookup(&fs, moved, "..") == sub2);
+    CHECK(novusfs_dir_lookup(&fs, NOVUSFS_ROOT_INO, "sub") == 0u);
+  }
 
   /* --- 6. a full volume must not burn an inode -------------------------- */
   {

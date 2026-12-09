@@ -406,6 +406,15 @@ int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
 int novusfs_dir_init(novusfs_fs_t *fs, novusfs_inode_t *din,
                      UINT32 parent_ino, UINT64 txid);
 
+/* Point an existing directory's ".." at `parent_ino`, leaving "." and every
+ * other entry alone. Used by rename when a directory changes parent: the
+ * entry has to be rewritten in place, because dir_remove()+dir_add() would
+ * stage the same block twice inside one transaction and the WAL keeps only
+ * the first record for a block ("." and ".." are logged as one image for
+ * the same reason - see dir_init). */
+int novusfs_dir_set_parent(novusfs_fs_t *fs, novusfs_inode_t *din,
+                           UINT32 parent_ino, UINT64 txid);
+
 /* Call `cb` for every live entry of `dir_ino`. `ctx` is passed through. */
 typedef void (*novusfs_readdir_cb)(void *ctx, UINT32 ino, const char *name);
 int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
