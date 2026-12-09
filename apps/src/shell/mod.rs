@@ -66,6 +66,145 @@ impl Sink for Capture {
     }
 }
 
+/// One pipeline stage's standard input.
+///
+/// A pipeline used to be a single 4 KiB array in `Shell::run_statement`:
+/// whatever a stage wrote past 4096 bytes was dropped without a word, so
+/// `tree / | wc -c` and `wc -c < big.txt` both answered 4096 for any larger
+/// file. A stage's output now spills to a scratch file and the consumer reads
+/// that descriptor in chunks; the in-memory form stays for the small case and
+/// for a file system that refuses the scratch file.
+pub const SPILL_RAM: usize = 4096;
+
+pub struct Stdin {
+    ram: [u8; SPILL_RAM],
+    len: usize,
+    pos: usize,
+    fd: Option<u64>,
+}
+
+impl Stdin {
+    pub fn new() -> Stdin {
+        Stdin {
+            ram: [0u8; SPILL_RAM],
+            len: 0,
+            pos: 0,
+            fd: None,
+        }
+    }
+
+    /// Input that fits in memory; anything past [`SPILL_RAM`] was already cut
+    /// by the producer, which reports that separately.
+    pub fn from_bytes(data: &[u8]) -> Stdin {
+        let mut s = Stdin::new();
+        let n = data.len().min(SPILL_RAM);
+        s.ram[..n].copy_from_slice(&data[..n]);
+        s.len = n;
+        s
+    }
+
+    pub fn from_fd(fd: u64) -> Stdin {
+        let mut s = Stdin::new();
+        s.fd = Some(fd);
+        s
+    }
+
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.pos = 0;
+        self.fd = None;
+    }
+
+    /// Fill `buf` with the next chunk of input; 0 means end of input.
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.ram[self.pos..self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+        match self.fd {
+            Some(fd) => {
+                let r = fs::read(fd, buf);
+                if r <= 0 {
+                    0
+                } else {
+                    r as usize
+                }
+            }
+            None => 0,
+        }
+    }
+
+    pub fn fd(&self) -> Option<u64> {
+        self.fd
+    }
+}
+
+/// Pipeline stage output: memory while it fits, the scratch descriptor after.
+pub struct SpillSink {
+    buf: [u8; SPILL_RAM],
+    len: usize,
+    fd: Option<u64>,
+    /// True once bytes had to be dropped because there was no file to spill to.
+    cut: bool,
+    ok: bool,
+}
+
+impl SpillSink {
+    pub fn new(fd: Option<u64>) -> SpillSink {
+        SpillSink {
+            buf: [0u8; SPILL_RAM],
+            len: 0,
+            fd,
+            cut: false,
+            ok: true,
+        }
+    }
+    pub fn spilled(&self) -> bool {
+        self.fd.is_some()
+    }
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Sink for SpillSink {
+    fn write(&mut self, data: &[u8]) {
+        if !self.ok {
+            return;
+        }
+        if let Some(fd) = self.fd {
+            /* Everything goes to the file from now on: flush what is still in
+             * memory first so the order survives the switch. */
+            if self.len != 0 {
+                if !fs::write_all(fd, &self.buf[..self.len]) {
+                    self.ok = false;
+                    return;
+                }
+                self.len = 0;
+            }
+            if !fs::write_all(fd, data) {
+                self.ok = false;
+            }
+            return;
+        }
+        let room = self.buf.len() - self.len;
+        let n = room.min(data.len());
+        self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+        self.len += n;
+        if n < data.len() {
+            self.cut = true;
+        }
+    }
+}
+
 /// Output redirected to a file, written as it is produced.
 ///
 /// `> file` used to run the command into a 4 KiB [`Capture`] and then write
@@ -150,6 +289,10 @@ pub struct Shell {
     hist_len: [usize; HIST_MAX],
     hcount: usize,
     sdepth: usize,
+    /// Scratch-file ring for pipe stages: the last index handed out, and the
+    /// one whose file is still open for the next stage to read.
+    spill_seq: u32,
+    spill_live: u32,
 }
 
 impl Shell {
@@ -178,6 +321,8 @@ impl Shell {
             hist_len: [0usize; HIST_MAX],
             hcount: 0,
             sdepth: 0,
+            spill_seq: 0,
+            spill_live: 0,
         };
         s.cwd[0] = b'/';
         /* A home directory that exists. The standard tree gives every user
@@ -403,10 +548,10 @@ impl Shell {
             return 0;
         }
 
-        // Stdin for the first stage: from `< file` if present, else empty.
-        let mut pipe: [u8; 4096] = [0u8; 4096];
-        let mut pipe_len = 0usize;
-        let mut first_is_file = false;
+        // Stdin for the current stage: a descriptor for `< file` and for the
+        // spill file a previous stage wrote, memory otherwise.
+        let mut stdin = Stdin::new();
+        let mut stdin_fd: Option<u64> = None;
 
         let mut scratch = [0u8; SCRATCH];
         let mut status = 0i32;
@@ -414,26 +559,27 @@ impl Shell {
         for i in 0..n {
             let seg = &stmt[ranges[i].0..ranges[i].1];
             let cmd = parse::parse_command(self, seg, &mut scratch);
-            let is_first = i == 0;
             let is_last = i + 1 == n;
 
-            if is_first && cmd.redir_in.is_some() {
-                let mut fb = [0u8; 4096];
-                let r = self.read_file(cmd.redir_in.unwrap(), &mut fb);
-                pipe_len = r;
-                pipe[..r].copy_from_slice(&fb[..r]);
-                first_is_file = true;
-            }
-
-            let stdin: &[u8] = if is_first {
-                if first_is_file {
-                    &pipe[..pipe_len]
-                } else {
-                    &[]
+            if i == 0 {
+                if let Some(path) = cmd.redir_in {
+                    match self.open_input(path) {
+                        Some(fd) => {
+                            stdin = Stdin::from_fd(fd);
+                            stdin_fd = Some(fd);
+                        }
+                        None => {
+                            /* A missing `< file` used to read as an empty
+                             * stream, so `wc -l < typo.txt` printed 0 without
+                             * a word instead of failing. */
+                            out.write(b"nsh: cannot open: ");
+                            out.write(path);
+                            out.write(b"\n");
+                            return 1;
+                        }
+                    }
                 }
-            } else {
-                &pipe[..pipe_len]
-            };
+            }
 
             if is_last && cmd.redir_out.is_some() {
                 /* Stream straight into the file. A missing target is reported
@@ -464,7 +610,7 @@ impl Shell {
                             return 1;
                         }
                         let mut fsink = FileSink::new(fd);
-                        status = cmds::run(self, &cmd, stdin, &mut fsink);
+                        status = cmds::run(self, &cmd, &mut stdin, &mut fsink);
                         fs::close(fd);
                         if !fsink.ok() {
                             out.write(b"nsh: redirect: write failed\n");
@@ -473,15 +619,103 @@ impl Shell {
                     }
                 }
             } else if is_last {
-                status = cmds::run(self, &cmd, stdin, out);
+                status = cmds::run(self, &cmd, &mut stdin, out);
             } else {
-                let mut cap = Capture::new();
-                status = cmds::run(self, &cmd, stdin, &mut cap);
-                pipe_len = cap.len.min(pipe.len());
-                pipe[..pipe_len].copy_from_slice(&cap.buf[..pipe_len]);
+                /* Middle stage: spill so the next one is not limited to a
+                 * 4 KiB window. If no scratch file can be created the stage
+                 * still runs into memory, and the cut is reported instead of
+                 * being passed on as if the stream had ended there. */
+                let (fd, at) = self.open_spill();
+                let mut sink = SpillSink::new(fd);
+                status = cmds::run(self, &cmd, &mut stdin, &mut sink);
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                stdin.reset();
+                if let Some(f) = fd {
+                    if !sink.ok() || fs::lseek(f, 0, fs::SEEK_SET) < 0 {
+                        out.write(b"nsh: pipe: write failed\n");
+                        fs::close(f);
+                        self.drop_spill(at);
+                        status = 1;
+                    } else {
+                        stdin = Stdin::from_fd(f);
+                        stdin_fd = Some(f);
+                        self.keep_spill(at);
+                    }
+                } else {
+                    if sink.cut() {
+                        out.write(b"nsh: pipe: output truncated at 4096 bytes\n");
+                    }
+                    stdin = Stdin::from_bytes(sink.bytes());
+                }
             }
         }
+        if let Some(f) = stdin_fd.take() {
+            fs::close(f);
+        }
+        self.clear_spill();
         status
+    }
+
+    /// Open `path` (relative to cwd) for reading.
+    fn open_input(&self, path: &[u8]) -> Option<u64> {
+        let mut abs = [0u8; PATH_MAX];
+        let n = self.abs_path(path, &mut abs);
+        if n == 0 {
+            return None;
+        }
+        fs::open(to_str(&abs[..n]), false)
+    }
+
+    /// Open a scratch file for one middle pipeline stage, if any directory
+    /// will take it. Returns the descriptor and the spill index to keep or
+    /// drop afterwards.
+    fn open_spill(&mut self) -> (Option<u64>, u32) {
+        const DIRS: [&str; 3] = ["/temp", "/tmp", "/"];
+        self.spill_seq = self.spill_seq.wrapping_add(1);
+        let seq = self.spill_seq;
+        for dir in DIRS {
+            let mut p = [0u8; 40];
+            let n = spill_path(dir, seq, &mut p);
+            let ap = to_str(&p[..n]);
+            let _ = fs::unlink(ap);
+            if let Some(fd) = fs::open(ap, true) {
+                return (Some(fd), seq);
+            }
+        }
+        /* Nothing writable: stay in memory and let the caller report the cut. */
+        (None, seq)
+    }
+
+    /// Remember the scratch file of the stage that just ran, so the next one
+    /// can drop it once it has been read.
+    fn keep_spill(&mut self, seq: u32) {
+        self.spill_live = seq;
+    }
+
+    fn drop_spill(&mut self, seq: u32) {
+        self.remove_spill(seq);
+        if self.spill_live == seq {
+            self.spill_live = 0;
+        }
+    }
+
+    fn remove_spill(&self, seq: u32) {
+        const DIRS: [&str; 3] = ["/temp", "/tmp", "/"];
+        for dir in DIRS {
+            let mut p = [0u8; 40];
+            let n = spill_path(dir, seq, &mut p);
+            let _ = fs::unlink(to_str(&p[..n]));
+        }
+    }
+
+    fn clear_spill(&mut self) {
+        if self.spill_live != 0 {
+            let seq = self.spill_live;
+            self.spill_live = 0;
+            self.remove_spill(seq);
+        }
     }
 
     /// Read a whole file (relative to cwd) into `buf`. Returns bytes read.
@@ -675,3 +909,44 @@ fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
     }
     count
 }
+
+/// `"<dir>/.nshpipe<seq>"` into `out`, returning the length. The name carries
+/// the sequence number so a pipeline nested in `$( ... )` cannot read the
+/// scratch file its parent is still feeding.
+fn spill_path(dir: &str, seq: u32, out: &mut [u8; 40]) -> usize {
+    const NAME: &[u8] = b"/.nshpipe";
+    let mut n = 0usize;
+
+    for &b in dir.as_bytes() {
+        if n < out.len() {
+            out[n] = b;
+            n += 1;
+        }
+    }
+    for &b in NAME {
+        if n < out.len() {
+            out[n] = b;
+            n += 1;
+        }
+    }
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = seq;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        if n < out.len() {
+            out[n] = digits[d];
+            n += 1;
+        }
+    }
+    n
+}
+

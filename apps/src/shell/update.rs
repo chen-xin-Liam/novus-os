@@ -5,7 +5,7 @@
 //! SHA-256 -> Ed25519 -> queue). The kernel independently verifies packages
 //! before applying them and stores rollback files on the installed root.
 
-use super::{to_str, Cmd, Shell, Sink};
+use super::{to_str, Cmd, Shell, Sink, Stdin};
 use super::crypto;
 use crate::fs;
 use crate::sys;
@@ -262,7 +262,7 @@ fn rollback(out: &mut dyn Sink, uuid: [u8; 8]) -> i32 {
     if rc == 0 { 0 } else { 1 }
 }
 
-pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc <= 1 {
         puts_help(out);
         return 0;

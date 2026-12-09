@@ -1,5 +1,5 @@
 //! Read-only text and path search builtins.
-use super::{to_str, Cmd, Shell, Sink, PATH_MAX, WORD_MAX};
+use super::{to_str, Cmd, Shell, Sink, Stdin, PATH_MAX, WORD_MAX};
 use crate::fs;
 
 fn fold(byte: u8, insensitive: bool) -> u8 {
@@ -96,7 +96,7 @@ fn grep_file(fd: u64, needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> R
     }
 }
 
-pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, _: &[u8], out: &mut dyn Sink) -> i32 {
+pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let insensitive = cmd.argc == 4 && cmd.argv[1] == b"-i";
     let index = if insensitive { 2 } else { 1 };
     if cmd.argc != index + 2 {
@@ -209,7 +209,7 @@ fn find_dir(path: &[u8], name: &[u8], pattern: &[u8], depth: usize, out: &mut dy
     ok
 }
 
-pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &[u8], out: &mut dyn Sink) -> i32 {
+pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc != 3 {
         out.write(b"usage: find <directory> <name pattern>\n");
         return 2;
