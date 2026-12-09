@@ -2361,6 +2361,80 @@ fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 
 /* ---- dispatch ---------------------------------------------------------- */
 
+/// Longest line an alias expansion can produce: an interactive line
+/// (nsh::LINE_MAX, 320) with the alias name swapped for its value (at most 48
+/// bytes longer), plus room for the arguments re-quoted.
+const ALIAS_LINE_MAX: usize = 512;
+
+fn alias_put(line: &mut [u8], n: &mut usize, b: u8) -> bool {
+    if *n >= line.len() {
+        return false;
+    }
+    line[*n] = b;
+    *n += 1;
+    true
+}
+
+/// Append one argument, quoted so the second parse sees exactly the bytes the
+/// first parse produced. Arguments have already been unquoted and glob-expanded
+/// once; pasting them back bare would expand `$`/`*` a second time.
+fn alias_put_arg(line: &mut [u8], n: &mut usize, arg: &[u8]) -> bool {
+    if !arg.iter().any(|&b| b == b'\'') {
+        if !alias_put(line, n, b'\'') {
+            return false;
+        }
+        for &b in arg {
+            if !alias_put(line, n, b) {
+                return false;
+            }
+        }
+        return alias_put(line, n, b'\'');
+    }
+    /* A single quote cannot live inside single quotes; use double quotes and
+     * escape the three bytes the parser still treats specially there. */
+    if !alias_put(line, n, b'"') {
+        return false;
+    }
+    for &b in arg {
+        if b == b'"' || b == b'\\' || b == b'$' {
+            if !alias_put(line, n, b'\\') {
+                return false;
+            }
+        }
+        if !alias_put(line, n, b) {
+            return false;
+        }
+    }
+    alias_put(line, n, b'"')
+}
+
+/// Run `alias_val` with the caller's arguments appended. Reports an expansion
+/// that cannot fit instead of dropping the tail of the command line.
+fn run_alias_value(shell: &mut Shell, alias_val: &[u8], cmd: &Cmd, out: &mut dyn Sink) -> i32 {
+    let mut line = [0u8; ALIAS_LINE_MAX];
+    let mut n = 0usize;
+    let mut fits = true;
+    for &b in alias_val {
+        if !alias_put(&mut line, &mut n, b) {
+            fits = false;
+            break;
+        }
+    }
+    for k in 1..cmd.argc {
+        if !fits {
+            break;
+        }
+        fits = alias_put(&mut line, &mut n, b' ') && alias_put_arg(&mut line, &mut n, cmd.argv[k]);
+    }
+    if !fits {
+        puts(out, "alias: ");
+        putb(out, cmd.argv[0]);
+        puts(out, ": expansion too long\n");
+        return 1;
+    }
+    shell.run_line(&line[..n], out)
+}
+
 /// Resolve and run a command. Returns the exit status (127 = not found).
 pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 0 {
@@ -2368,12 +2442,27 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let name = cmd.argv[0];
 
-    // User-defined aliases (single expansion, no recursion guard needed).
-    if let Some(alias_val) = shell.get_alias(name) {
-        let alen = alias_val.len().min(63);
-        let mut owned = [0u8; 64];
-        owned[..alen].copy_from_slice(&alias_val[..alen]);
-        return shell.run_line(&owned[..alen], out);
+    // User-defined aliases. The value replaces the name and the caller's
+    // arguments are appended, so `alias l='ls -l'` followed by `l /tmp` still
+    // lists /tmp. The old code ran the bare value and dropped every argument -
+    // and because the value usually starts with the aliased word itself
+    // (`alias ls='ls -l'`), it also re-expanded without end.
+    let mut aval = [0u8; 64];
+    let mut avlen = 0usize;
+    if let Some(v) = shell.get_alias(name) {
+        avlen = v.len();
+        aval[..avlen].copy_from_slice(v);
+    }
+    if avlen > 0 && !shell.alias_in_flight(name) {
+        if !shell.alias_enter(name) {
+            puts(out, "alias: ");
+            putb(out, name);
+            puts(out, ": expansion nested too deep\n");
+            return 1;
+        }
+        let rc = run_alias_value(shell, &aval[..avlen], cmd, out);
+        shell.alias_leave();
+        return rc;
     }
 
     if let Some(f) = lookup_builtin(name) {

@@ -32,6 +32,10 @@ pub const SCRATCH: usize = 1536;
 pub const WORD_MAX: usize = 256;
 pub const VAR_MAX: usize = 32;
 pub const HIST_MAX: usize = 64;
+/// How many aliases may be expanded on the way to one command. Eight is more
+/// than any real chain and still bounded, so a ring of aliases reports itself
+/// instead of running until the stack is gone.
+pub const SHELL_AEXP_MAX: usize = 8;
 
 /// Anything the shell can write to: the terminal window, or a capture buffer
 /// used for `$(...)` and pipes.
@@ -290,6 +294,13 @@ pub struct Shell {
     vcount: usize,
     aliases: [Alias; 16],
     acount: usize,
+    /// Alias names already expanded on the way to the command being run. The
+    /// ordinary redefinition `alias ls='ls -l'` expands to a command that
+    /// starts with the very same name, so without this stack the shell
+    /// re-expanded itself until the kernel stack gave out.
+    aexp_name: [[u8; 16]; SHELL_AEXP_MAX],
+    aexp_nlen: [usize; SHELL_AEXP_MAX],
+    aexp_count: usize,
     hist: [[u8; 128]; HIST_MAX],
     hist_len: [usize; HIST_MAX],
     hcount: usize,
@@ -322,6 +333,9 @@ impl Shell {
                 vlen: 0,
             }; 16],
             acount: 0,
+            aexp_name: [[0u8; 16]; SHELL_AEXP_MAX],
+            aexp_nlen: [0usize; SHELL_AEXP_MAX],
+            aexp_count: 0,
             hist: [[0u8; 128]; HIST_MAX],
             hist_len: [0usize; HIST_MAX],
             hcount: 0,
@@ -449,6 +463,37 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// True when `name` is already being expanded further up the stack: the
+    /// command it expanded to starts with the same word, and expanding it
+    /// again would never finish.
+    pub fn alias_in_flight(&self, name: &[u8]) -> bool {
+        for i in 0..self.aexp_count {
+            if self.aexp_nlen[i] == name.len() && &self.aexp_name[i][..self.aexp_nlen[i]] == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Push an alias onto the expansion stack. Returns false when the stack is
+    /// full, which only happens with a chain longer than SHELL_AEXP_MAX.
+    pub fn alias_enter(&mut self, name: &[u8]) -> bool {
+        if self.aexp_count >= SHELL_AEXP_MAX {
+            return false;
+        }
+        let n = fit_bytes(name, 16);
+        self.aexp_name[self.aexp_count][..n].copy_from_slice(&name[..n]);
+        self.aexp_nlen[self.aexp_count] = n;
+        self.aexp_count += 1;
+        true
+    }
+
+    pub fn alias_leave(&mut self) {
+        if self.aexp_count > 0 {
+            self.aexp_count -= 1;
+        }
     }
 
     /// Push a command line into the history ring.
