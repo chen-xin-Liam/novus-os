@@ -237,16 +237,6 @@ int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
 /* Path-level operations on the resolved back end                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-  UINT32 count;
-} mount_emp_ctx_t;
-
-static void mount_emp_count(void *arg, UINT32 ino, const char *name) {
-  (void)ino;
-  (void)name;
-  ((mount_emp_ctx_t *)arg)->count++;
-}
-
 static void bounded_copy(char *dst, const char *src, UINTN cap) {
   UINTN i = 0;
 
@@ -288,7 +278,7 @@ int vfs_mount_unlink_path(const char *path) {
   char           *leaf;
   UINT64          size = 0;
   UINT16          mode = 0;
-  mount_emp_ctx_t emp;
+  UINT32          entries = 0u;
 
   if (path == NULL || vfs_mount_find_path(path) != NULL ||
       path_is_system(path)) {
@@ -304,9 +294,10 @@ int vfs_mount_unlink_path(const char *path) {
     return -1;
   }
   if (mode == VFS_MODE_DIR) {
-    emp.count = 0u;
-    if (fs->readdir(fs, ino, mount_emp_count, &emp) != 0 ||
-        emp.count != 0u) {
+    /* Count through the shared filter: back ends that report "." and ".."
+     * would otherwise make every empty directory look non-empty and no
+     * `rmdir` / `rm -r` could ever finish at the bottom of a tree. */
+    if (vfs_dir_entry_count(fs, ino, &entries) != 0 || entries != 0u) {
       return -1;
     }
   }

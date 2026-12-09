@@ -429,6 +429,69 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
+/* One entry of a directory, fetched without keeping the listing open.
+ *
+ * The kernel gives a task sixteen descriptors in total (TASK_FD_MAX in
+ * kernel/sched.h; 0..2 are stdio), and `readdir` starts again at entry zero
+ * on a fresh descriptor. A recursive walk that holds its parent open across
+ * the subtree therefore runs out of descriptors around depth thirteen and
+ * everything below that point silently disappears: `tree` still exited 0,
+ * `cp -r` reported success while skipping deep directories, and `rm -r` left
+ * them behind. Asking for "entry number N" one at a time keeps exactly one
+ * descriptor alive, and costs no more than before, because every `readdir`
+ * already rescans the directory from the top to honour its skip index. */
+enum DirPick {
+    Entry(fs::DirEntry),
+    End,
+    Unopenable,
+    Unreadable,
+}
+
+fn dir_entry_at(ap: &str, index: usize) -> DirPick {
+    let Some(fd) = fs::opendir(ap) else {
+        return DirPick::Unopenable;
+    };
+    let mut seen = 0usize;
+    let mut pick = DirPick::End;
+    loop {
+        match fs::readdir(fd) {
+            Some(Some(e)) => {
+                if seen == index {
+                    pick = DirPick::Entry(e);
+                    break;
+                }
+                seen += 1;
+            }
+            Some(None) => break,
+            None => {
+                pick = DirPick::Unreadable;
+                break;
+            }
+        }
+    }
+    fs::close(fd);
+    pick
+}
+
+fn dir_error(out: &mut dyn Sink, cmd: &str, path: &[u8], what: &str) {
+    puts(out, cmd);
+    puts(out, ": ");
+    putb(out, path);
+    puts(out, ": ");
+    puts(out, what);
+    putc(out, b'\n');
+}
+
+/* Back ends hand out the synthetic `.` and `..` entries, and a recursive walk
+ * that descends into them never reaches the bottom: `.` re-opens the
+ * directory it came from (bounded only by the depth guard), `..` walks back
+ * up and re-enters the subtree. `find` has always filtered them; the walkers
+ * below did not, and the old descriptor-starved code hid the damage by
+ * running out of descriptors a few levels in. */
+fn is_dot_entry(name: &str) -> bool {
+    name == "." || name == ".."
+}
+
 fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(ap) {
         None => {
@@ -438,20 +501,48 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
             *status = 1;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
-            if let Some(fd) = fs::opendir(ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
-                    let nm = e.name();
-                    let mut child = [0u8; PATH_MAX];
-                    let cl = join_path(path, nm.as_bytes(), &mut child);
-                    let mut cab = [0u8; PATH_MAX];
-                    let cn = shell.abs_path(&child[..cl], &mut cab);
-                    let cap = to_str(&cab[..cn]);
-                    remove_recursive(shell, cap, &child[..cl], out, status);
+            /* Step over the synthetic `.`/`..` at the head of the listing,
+             * then take the first real entry until the directory is empty:
+             * removing a child shifts the rest down, so an advancing index
+             * would skip every other one. */
+            let mut base = 0usize;
+            while let DirPick::Entry(e) = dir_entry_at(ap, base) {
+                if !is_dot_entry(e.name()) {
+                    break;
                 }
-                /* Close before unlinking, and never leave the listing open:
-                 * `rm -r` walks one directory per level and the shell's table
-                 * is 16 entries in total. */
-                fs::close(fd);
+                base += 1;
+            }
+            loop {
+                let e = match dir_entry_at(ap, base) {
+                    DirPick::Entry(e) => e,
+                    DirPick::End => break,
+                    DirPick::Unopenable => {
+                        dir_error(out, "rm", path, "cannot open directory");
+                        *status = 1;
+                        return;
+                    }
+                    DirPick::Unreadable => {
+                        dir_error(out, "rm", path, "cannot read directory");
+                        *status = 1;
+                        return;
+                    }
+                };
+                let nm = e.name();
+                let mut child = [0u8; PATH_MAX];
+                let cl = join_path(path, nm.as_bytes(), &mut child);
+                let mut cab = [0u8; PATH_MAX];
+                let cn = shell.abs_path(&child[..cl], &mut cab);
+                let cap = to_str(&cab[..cn]);
+                remove_recursive(shell, cap, &child[..cl], out, status);
+                /* Nothing came off: another pass would spin on the same
+                 * entry forever. */
+                if let DirPick::Entry(next) = dir_entry_at(ap, base) {
+                    if next.name() == nm {
+                        dir_error(out, "rm", &child[..cl], "cannot remove");
+                        *status = 1;
+                        return;
+                    }
+                }
             }
             if !fs::unlink(ap) && *status == 0 {
                 puts(out, "rm: cannot remove directory: ");
@@ -655,8 +746,27 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                 *status = 1;
                 return;
             }
-            if let Some(fd) = fs::opendir(src_ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
+            let mut index = 0usize;
+            loop {
+                let e = match dir_entry_at(src_ap, index) {
+                    DirPick::Entry(e) => e,
+                    DirPick::End => break,
+                    DirPick::Unopenable => {
+                        dir_error(out, "cp", src_path, "cannot open directory");
+                        *status = 1;
+                        return;
+                    }
+                    DirPick::Unreadable => {
+                        dir_error(out, "cp", src_path, "cannot read directory");
+                        *status = 1;
+                        return;
+                    }
+                };
+                if is_dot_entry(e.name()) {
+                    index += 1;
+                    continue;
+                }
+                {
                     let nm = e.name();
                     let mut csrc = [0u8; PATH_MAX];
                     let cl = join_path(src_path, nm.as_bytes(), &mut csrc);
@@ -670,7 +780,7 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     let dap = to_str(&cdst_abs[..dn]);
                     copy_recursive(shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
                 }
-                fs::close(fd);
+                index += 1;
             }
         }
         Some(_) => copy_file(shell, src_ap, dst_ap, out, status),
@@ -1697,6 +1807,10 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i
     status
 }
 
+/* Guard against a pathological or cyclic tree; the apps' stack is up to
+ * 4 MiB (NUC_STACK_MAX), so this is far above anything real. */
+const TREE_MAX_DEPTH: usize = 64;
+
 fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn Sink, status: &mut i32) {
     // Indentation.
     for _ in 0..depth {
@@ -1710,22 +1824,50 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
         &path[i..]
     });
     putc(out, b'\n');
-    match fs::stat(ap) {
-        Some(st) if st.mode == fs::MODE_DIR => {
-            if let Some(fd) = fs::opendir(ap) {
-                while let Some(Some(e)) = fs::readdir(fd) {
-                    let nm = e.name();
-                    let mut child = [0u8; PATH_MAX];
-                    let cl = join_path(path, nm.as_bytes(), &mut child);
-                    let mut cab = [0u8; PATH_MAX];
-                    let cn = shell.abs_path(&child[..cl], &mut cab);
-                    let cap = to_str(&cab[..cn]);
-                    tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
-                }
-                fs::close(fd);
-            }
+    if depth >= TREE_MAX_DEPTH {
+        for _ in 0..=depth {
+            puts(out, "  ");
         }
-        _ => {}
+        puts(out, "... depth limit\n");
+        *status = 1;
+        return;
+    }
+    let Some(st) = fs::stat(ap) else {
+        dir_error(out, "tree", path, "cannot stat");
+        *status = 1;
+        return;
+    };
+    if st.mode != fs::MODE_DIR {
+        return;
+    }
+    let mut index = 0usize;
+    loop {
+        let e = match dir_entry_at(ap, index) {
+            DirPick::Entry(e) => e,
+            DirPick::End => break,
+            DirPick::Unopenable => {
+                dir_error(out, "tree", path, "cannot open directory");
+                *status = 1;
+                return;
+            }
+            DirPick::Unreadable => {
+                dir_error(out, "tree", path, "cannot read directory");
+                *status = 1;
+                return;
+            }
+        };
+        if is_dot_entry(e.name()) {
+            index += 1;
+            continue;
+        }
+        let nm = e.name();
+        let mut child = [0u8; PATH_MAX];
+        let cl = join_path(path, nm.as_bytes(), &mut child);
+        let mut cab = [0u8; PATH_MAX];
+        let cn = shell.abs_path(&child[..cl], &mut cab);
+        let cap = to_str(&cab[..cn]);
+        tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
+        index += 1;
     }
 }
 
