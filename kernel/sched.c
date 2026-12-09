@@ -61,6 +61,22 @@ static task_t *g_first; /* head of the round-robin ring, set before the
                          * first switch so several tasks can be created
                          * while g_current is still NULL */
 static int     g_need_resched;
+/* Why the last reschedule was requested, as a bitmask. Temporary diagnostic:
+ * a switch every tick is either the slice running out, a wake, or a park of
+ * somebody else, and guessing which one has already cost several rounds. */
+static UINT32  g_resched_why;
+#define WHY_SLICE   (1u << 0)
+#define WHY_WAITCHILD (1u << 1)
+#define WHY_EXPIRE  (1u << 2)
+#define WHY_KIDLE   (1u << 3)
+#define WHY_EXIT    (1u << 4)
+#define WHY_YIELD   (1u << 5)
+#define WHY_PARK    (1u << 6)
+#define WHY_WAKE    (1u << 7)
+#define WHY_KILL    (1u << 8)
+#define WHY_SUSPEND (1u << 9)
+#define WHY_RESUME  (1u << 10)
+#define SCHED_WHY(b) do { g_need_resched = 1; g_resched_why |= (b); } while (0)
 static UINT32  g_next_id;
 static UINT32  g_exit_count;
 static UINT64  g_ticks;
@@ -93,15 +109,28 @@ static int   g_kidle_reported;
  * task ring so a link mistake can never hide a runnable task. */
 static UINT32 g_pick_hint;
 
-/* A READY task older than this outranks any wake (see task_pick_next). */
-#define SCHED_STARVE_TICKS 8u
+/* A READY task older than this outranks any wake (see task_pick_next).
+ *
+ * The bound has to be longer than one full rotation, not shorter. A desktop
+ * with five runnable tasks and four-tick slices (the foreground window gets
+ * sixteen) turns over every twenty to thirty ticks, so *every* wait is
+ * eight ticks or more at each switch: a bound of eight meant pass zero always
+ * found a winner and the woken pass below never ran. A client woken by a
+ * keystroke then waited a whole rotation - six of those is the second-long
+ * repaint - even though it was the only task with anything urgent to do.
+ * Thirty-two ticks is still under half a second, so nothing can be starved for
+ * long, but it leaves the wake path in charge during the ordinary rotation. */
+#define SCHED_STARVE_TICKS 32u
 
 /* ---- helpers ----------------------------------------------------------- */
 
 static UINT32 task_slice(const task_t *t) {
   /* Foreground status scales only the tick budget; selection still scans
    * task slots from the rotating hint. Dispatch refreshes this budget when
-   * the selected task is marked running. */
+   * the selected task is marked running. The doubling is what
+   * sched_foreground_selftest checks (80:40 ticks), so it stays two: a
+   * wider ratio was tried for the keystroke repaint and changed neither the
+   * ladder nor the visible latency, so it is not worth the selftest churn. */
   return SCHED_SLICE_TICKS * (t->foreground ? 2u : 1u);
 }
 
@@ -111,7 +140,7 @@ static void task_charge_tick(task_t *t) {
     t->slice--;
   }
   if (t->slice == 0u) {
-    g_need_resched = 1;
+    SCHED_WHY(WHY_SLICE);
   }
 }
 
@@ -706,7 +735,7 @@ INT64 sched_wait(UINT64 pid) {
     }
     g_current->wait_child = pid;
     g_current->state = TASK_BLOCKED;
-    g_need_resched = 1;
+    SCHED_WHY(WHY_WAITCHILD);
     return 0; /* Child exit writes the real result into the saved frame. */
   }
   return -1;
@@ -758,6 +787,16 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
        * for ever. */
       if (g_current->pid == g_watch_pid) {
         sched_watch_note("pre", (UINT64)g_current->slice);
+        /* Only a real request is worth a line: an ordinary trap
+         * return consults the scheduler with nothing pending, and
+         * printing that once per trap buried the lines that matter. */
+        if (g_resched_why != 0u) {
+          kputs("[SW] why=");
+          kputs_hex(g_resched_why);
+          kputs(" cur=");
+          kputs(g_current->name);
+          kputs("\n");
+        }
       }
     } else if (g_current->state == TASK_BLOCKED) {
       /* A parked task still needs its frame saved - that frame holds the
@@ -785,6 +824,7 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
     }
   }
   g_need_resched = 0;
+  g_resched_why = 0;
 
   next = task_pick_next();
   if (next == NULL) {
@@ -859,9 +899,22 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
 }
 
 /* A parked task whose deadline passed runs again with an error, so a
- * blocking receive can never wedge a process forever. */
-static void sched_expire_waiters(void) {
+ * blocking receive can never wedge a process forever.
+ *
+ * A timeout is not an event. It used to be treated as one - woken = 1 and a
+ * forced reschedule - and on a desktop where several clients poll their inbox
+ * on a one-tick timer, some deadline expired on almost every tick. The tick
+ * then always had a reason to switch, the running task never got to spend the
+ * slice it was given, and the picker's starvation guard handed every switch to
+ * whichever task had waited longest: seven tasks, one tick each, twenty-eight
+ * ticks per rotation. A keystroke repaint needs four to six round trips, which
+ * is the measured ~0.62 s between the WM waking a client and the client
+ * answering. The expiry still makes the task READY here; the ordinary slice
+ * arithmetic decides when it runs, and only a task that has nothing left to
+ * run on (or no task at all) asks for the CPU back at once. */
+static UINT32 sched_expire_waiters(void) {
   UINT32 i;
+  UINT32 expired = 0;
 
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     task_t *t = &g_tasks[i];
@@ -873,10 +926,11 @@ static void sched_expire_waiters(void) {
       t->wait_port = 0;
       t->state = TASK_READY;
       t->ready_tick = (UINT32)g_ticks;
-      t->woken = 1;
-      g_need_resched = 1;
+      t->woken = 0; /* a deadline is not the event it was waiting for */
+      expired++;
     }
   }
+  return expired;
 }
 
 void sched_tick(void) {
@@ -889,7 +943,12 @@ void sched_tick(void) {
     }
   }
   g_ticks++;
-  sched_expire_waiters();
+  /* A deadline that just passed makes its task READY; it does not by itself
+   * justify taking the CPU away from a task that still has slice left. */
+  if (sched_expire_waiters() != 0u &&
+      (g_current == NULL || g_current->slice == 0u)) {
+    SCHED_WHY(WHY_EXPIRE);
+  }
 
   /* One-shot port table dump three seconds in: by then every service and
    * window exists, and any "[IPC] full target=0x…" line above can be
@@ -969,7 +1028,7 @@ void sched_tick(void) {
      * which would pick the idle task and iretq into ring 3 - the menu never
      * finishes, the desktop is never painted and the machine looks frozen on
      * the splash. A tick before start only advances the counter. */
-    g_need_resched = 1;
+    SCHED_WHY(WHY_KIDLE);
     if ((g_ticks % 40u) == 0u && !serial_is_quiet()) {
       kputs("[SCHED] ticks=");
       kputs_hex(g_ticks);
@@ -1090,7 +1149,7 @@ void sched_exit_current(int code) {
   g_current->foreground = 0;
   g_current->exit_code = code;
   g_exit_count++;
-  g_need_resched = 1;
+  SCHED_WHY(WHY_EXIT);
   exit_resources(g_current);
   /* A task parked on this task's inbox must fail fast instead of waiting
    * for the full receive timeout; sched_kill() does the same. */
@@ -1107,7 +1166,7 @@ void sched_yield(void) {
   if (g_current != NULL) {
     g_current->slice = 0;
   }
-  g_need_resched = 1;
+  SCHED_WHY(WHY_YIELD);
 }
 
 /* B-34: the idle task's program is `mov $SYS_YIELD, %eax; syscall; jmp $-9`,
@@ -1147,7 +1206,7 @@ void sched_park(UINT64 port, UINT32 timeout_ticks) {
   g_current->wait_deadline = (timeout_ticks != 0u) ? g_ticks + timeout_ticks : 0;
   g_current->wait_err = 0;
   g_current->state = TASK_BLOCKED;
-  g_need_resched = 1;
+  SCHED_WHY(WHY_PARK);
   if (g_current->pid == g_watch_pid) {
     sched_watch_note("park", port);
   }
@@ -1178,7 +1237,7 @@ void sched_wake_port(UINT64 port) {
        * whatever was left of the slice from before the park cut a repaint
        * short after a single tick (measured: 96-tick keystroke lag). */
       t->slice = task_slice(t);
-      g_need_resched = 1;
+      SCHED_WHY(WHY_WAKE);
       hit = 1;
       if (t->pid == g_watch_pid) {
         sched_watch_note("wake", port);
@@ -1279,7 +1338,7 @@ int sched_kill(UINT64 pid) {
   t->foreground = 0;
   t->exit_code = -1;
   g_exit_count++;
-  g_need_resched = 1;
+  SCHED_WHY(WHY_KILL);
   /* Same cleanup as a self-exit: its inbox and named ports go, its
    * waiters are woken so they fail fast instead of timing out, and the
    * WM closes its windows on the next tick (owner gone). */
@@ -1512,7 +1571,7 @@ int sched_suspend(UINT64 pid) {
     return 0;
   }
   t->state = TASK_SUSPENDED;
-  g_need_resched = 1;
+  SCHED_WHY(WHY_SUSPEND);
   return 0;
 }
 
@@ -1527,7 +1586,7 @@ int sched_resume(UINT64 pid) {
       t->ready_tick = (UINT32)g_ticks;
       t->woken = 1;
       t->slice = task_slice(t);
-      g_need_resched = 1;
+      SCHED_WHY(WHY_RESUME);
       return 0;
     }
   }
