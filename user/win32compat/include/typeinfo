@@ -1,7 +1,7 @@
 #ifndef NOVUS_TYPEINFO
 #define NOVUS_TYPEINFO
+/* std::type_info itself is declared by __novus_except.h, which this layer
+ * needs anyway: the typeid macro maps to novus_typeid_impl(), whose result
+ * type has to be nameable as std::type_info on every supported GCC. */
 #include "__novus_except.h"
-namespace std {
-  typedef novus_type_info type_info;
-}
 #endif

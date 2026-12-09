@@ -13,7 +13,21 @@ typedef struct { void* __novus_jb[8]; } novus_jmp_buf;
 extern "C" int  __builtin_setjmp(void*);
 extern "C" void __builtin_longjmp(void*, int);
 
-struct novus_type_info { const char* __name; novus_type_info(const char* n):__name(n){} };
+/* std::type_info as an empty base, and the novus one derived from it.
+ * A bare `typedef novus_type_info type_info;` inside namespace std works
+ * only on compilers that do not declare std::type_info themselves: GCC 10
+ * (Ubuntu 22.04 mingw-w64) declares the class in <built-in> even under
+ * -fno-rtti, and the typedef then collides with that declaration. Deriving
+ * instead keeps `const type_info& ti = typeid(double)` valid on both, since
+ * the reference simply binds to the base subobject; nothing in the tree
+ * touches type_info members. Defining the class here is safe in either
+ * direction: on GCC 10 it completes the compiler's declaration, on GCC 15
+ * (msys2, where current builds run) it is the only declaration. */
+namespace std { struct type_info { }; }
+struct novus_type_info : ::std::type_info {
+  const char* __name;
+  novus_type_info(const char* n):__name(n){}
+};
 
 struct novus_thrower {
   novus_jmp_buf* jb;
