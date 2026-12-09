@@ -2410,7 +2410,13 @@ fn alias_put_arg(line: &mut [u8], n: &mut usize, arg: &[u8]) -> bool {
 
 /// Run `alias_val` with the caller's arguments appended. Reports an expansion
 /// that cannot fit instead of dropping the tail of the command line.
-fn run_alias_value(shell: &mut Shell, alias_val: &[u8], cmd: &Cmd, out: &mut dyn Sink) -> i32 {
+fn run_alias_value(
+    shell: &mut Shell,
+    alias_val: &[u8],
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
     let mut line = [0u8; ALIAS_LINE_MAX];
     let mut n = 0usize;
     let mut fits = true;
@@ -2432,7 +2438,7 @@ fn run_alias_value(shell: &mut Shell, alias_val: &[u8], cmd: &Cmd, out: &mut dyn
         puts(out, ": expansion too long\n");
         return 1;
     }
-    shell.run_line(&line[..n], out)
+    shell.run_line_inherit(&line[..n], out, stdin)
 }
 
 /// Resolve and run a command. Returns the exit status (127 = not found).
@@ -2460,7 +2466,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             puts(out, ": expansion nested too deep\n");
             return 1;
         }
-        let rc = run_alias_value(shell, &aval[..avlen], cmd, out);
+        let rc = run_alias_value(shell, &aval[..avlen], cmd, stdin, out);
         shell.alias_leave();
         return rc;
     }

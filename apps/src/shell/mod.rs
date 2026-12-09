@@ -148,6 +148,13 @@ impl Stdin {
     pub fn fd(&self) -> Option<u64> {
         self.fd
     }
+
+    /// Hand the pending input to another statement and leave this one empty.
+    /// The descriptor is not closed: whoever opened it still owns it, so the
+    /// alias path cannot close a pipe the caller is still going to close.
+    pub fn take(&mut self) -> Stdin {
+        core::mem::replace(self, Stdin::new())
+    }
 }
 
 /// Pipeline stage output: memory while it fits, the scratch descriptor after.
@@ -572,6 +579,29 @@ impl Shell {
     /// Run a whole command line (one logical input line). Returns the exit
     /// status of the last command.
     pub fn run_line(&mut self, line: &[u8], out: &mut dyn Sink) -> i32 {
+        self.run_line_with(line, out, None)
+    }
+
+    /// Like [`Shell::run_line`], but the first statement's first stage reads
+    /// `stdin` instead of an empty stream. Alias expansion needs this: `echo
+    /// hi | c` with `alias c=cat` used to start a brand-new statement inside
+    /// the expansion, so `cat` saw no input at all and the pipeline's data
+    /// stayed behind in the caller.
+    pub fn run_line_inherit(
+        &mut self,
+        line: &[u8],
+        out: &mut dyn Sink,
+        stdin: &mut Stdin,
+    ) -> i32 {
+        self.run_line_with(line, out, Some(stdin))
+    }
+
+    fn run_line_with(
+        &mut self,
+        line: &[u8],
+        out: &mut dyn Sink,
+        mut inh: Option<&mut Stdin>,
+    ) -> i32 {
         let mut pos = 0usize;
         let len = line.len();
         let mut skip = false;
@@ -579,7 +609,7 @@ impl Shell {
             let (sep, next) = scan_sep(line, pos);
             let stmt = trim(&line[pos..sep]);
             if !stmt.is_empty() && !skip {
-                self.last = self.run_statement(stmt, out);
+                self.last = self.run_statement(stmt, out, inh.take());
             }
             /* Classify the separator the scan just stopped at. Passing `pos`
              * (the start of the statement that was just run) instead of `sep`
@@ -613,8 +643,14 @@ impl Shell {
     }
 
     /// Run one `;`-/`&&`/`||`-separated statement, which may be a pipeline of
-    /// `|`-separated commands.
-    fn run_statement(&mut self, stmt: &[u8], out: &mut dyn Sink) -> i32 {
+    /// `|`-separated commands. `inh` supplies the input of the first stage
+    /// when the caller already has one (alias expansion inside a pipeline).
+    fn run_statement(
+        &mut self,
+        stmt: &[u8],
+        out: &mut dyn Sink,
+        inh: Option<&mut Stdin>,
+    ) -> i32 {
         let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
         let n = scan_pipe(stmt, &mut ranges);
         if n == 0 {
@@ -622,8 +658,12 @@ impl Shell {
         }
 
         // Stdin for the current stage: a descriptor for `< file` and for the
-        // spill file a previous stage wrote, memory otherwise.
-        let mut stdin = Stdin::new();
+        // spill file a previous stage wrote, memory otherwise. An inherited
+        // descriptor is moved in whole; closing it stays with its owner.
+        let mut stdin = match inh {
+            Some(s) => s.take(),
+            None => Stdin::new(),
+        };
         let mut stdin_fd: Option<u64> = None;
 
         let mut scratch = [0u8; SCRATCH];
