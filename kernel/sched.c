@@ -239,19 +239,65 @@ static task_t *task_find_free(void) {
   return NULL;
 }
 
+/* Longest READY-to-running delay seen since the counters were last taken, in
+ * ticks. Printed by the WM with its keystroke ladder: it is what separates
+ * "the client was slow" from "the scheduler made the client wait". The name
+ * of the task that waited is kept too - a delay is only actionable once it is
+ * attributed. */
+static UINT32       g_wlat_max;
+static const char  *g_wlat_name = "?";
+
+UINT32 sched_wake_latency_take(void) {
+  UINT32 v = g_wlat_max;
+
+  g_wlat_max = 0;
+  return v;
+}
+
+/* Woken first, then longest-waiting.
+ *
+ * The scan used to stop at the first READY slot after the rotating hint, and
+ * a woken task therefore waited for the rotation to come round again: with
+ * seven tasks and four-tick slices that is up to twenty-eight ticks per wake,
+ * which is why a typed character took a second to appear even though input
+ * decoding and the WM were sub-millisecond. Ordering strictly by ready_tick is
+ * not enough either - a task that sleeps one tick every iteration is ready
+ * again immediately, so the freshly woken client still lands behind it.
+ *
+ * Two passes: a task that became READY because something woke it runs next
+ * (it was waiting for exactly the event that just arrived); after that the
+ * longest-waiting READY task, so the rotation still gives every task its turn
+ * and nothing can pin the CPU by never sleeping. */
 static task_t *task_pick_next(void) {
-  UINT32 i;
+  task_t *best = NULL;
+  UINT32  i;
 
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     UINT32  idx = (g_pick_hint + i) % SCHED_MAX_TASKS;
     task_t *t = &g_tasks[idx];
 
-    if (t->state == TASK_READY) {
+    if (t->state == TASK_READY && t->woken != 0u) {
+      t->woken = 0;
       g_pick_hint = (idx + 1u) % SCHED_MAX_TASKS;
       return t;
     }
   }
-  return NULL;
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    UINT32  idx = (g_pick_hint + i) % SCHED_MAX_TASKS;
+    task_t *t = &g_tasks[idx];
+
+    if (t->state != TASK_READY) {
+      continue;
+    }
+    /* Signed difference, so the comparison survives a tick wrap. */
+    if (best == NULL || (INT32)(t->ready_tick - best->ready_tick) < 0) {
+      best = t;
+    }
+  }
+  if (best != NULL) {
+    g_pick_hint = ((UINT32)(best - &g_tasks[0]) + 1u) % SCHED_MAX_TASKS;
+  }
+  return best;
 }
 
 static int task_name_alive(const char *name) {
@@ -488,6 +534,8 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   (void)ipc_task_attach(t->pid);
   task_build_frame(t, entry, user_rsp);
   t->state = TASK_READY;
+  t->ready_tick = (UINT32)g_ticks;
+  t->woken = 1; /* a new task runs before the rotation gets back to it */
 
   /* Ring the task into the round-robin list behind the current head. */
   if (g_first == NULL) {
@@ -601,6 +649,10 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
        * which is how a scheduled-out idle task disappears. */
       g_current->rsp = current_frame;
       g_current->state = TASK_READY;
+      g_current->ready_tick = (UINT32)g_ticks;
+      /* Preempted, not woken: this is the ordinary rotation, and it must not
+       * claim the priority a task that was waiting for an event gets. */
+      g_current->woken = 0;
     } else if (g_current->state == TASK_BLOCKED) {
       /* A parked task still needs its frame saved - that frame holds the
        * rewound RIP a blocked syscall left behind, and it is the only way
@@ -636,6 +688,16 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   sched_user_fx = next->fx_state;
   next->state = TASK_RUNNING;
   next->slice = task_slice(next);
+  /* How long this task sat READY before it was dispatched. The WM reports
+   * the worst of these next to the keystroke ladder. */
+  {
+    UINT32 lat = (UINT32)g_ticks - next->ready_tick;
+
+    if (lat > g_wlat_max) {
+      g_wlat_max = lat;
+      g_wlat_name = next->name;
+    }
+  }
   /* g_kidle_reported is deliberately not reset here: the entry dump is
    * counted per boot (see SCHED_KIDLE_REPORTS), not per dispatch. */
 
@@ -675,6 +737,8 @@ static void sched_expire_waiters(void) {
       t->wait_deadline = 0;
       t->wait_port = 0;
       t->state = TASK_READY;
+      t->ready_tick = (UINT32)g_ticks;
+      t->woken = 1;
       g_need_resched = 1;
     }
   }
@@ -753,7 +817,12 @@ void sched_tick(void) {
       kputs_hex(g_ticks);
       kputs(" current=");
       kputs(g_current->name);
+      kputs(" wlat=");
+      kputs_hex(g_wlat_max);
+      kputs(" wltask=");
+      kputs(g_wlat_name);
       kputs("\n");
+      g_wlat_max = 0;
     }
   } else if (g_sched_started) {
     /* Kernel idle: ask for a switch every tick so the first process that
@@ -854,6 +923,8 @@ static void report_exit(task_t *t) {
       saved->rax = (UINT32)t->exit_code;
       other->wait_child = 0;
       other->state = TASK_READY;
+      other->ready_tick = (UINT32)g_ticks;
+      other->woken = 1;
       t->waitable = 0;
     }
     if (other->waitable && other->ppid == t->pid) {
@@ -961,6 +1032,8 @@ void sched_wake_port(UINT64 port) {
       t->wait_port = 0;
       t->wait_deadline = 0;
       t->state = TASK_READY;
+      t->ready_tick = (UINT32)g_ticks;
+      t->woken = 1;
       g_need_resched = 1;
     }
   }
@@ -1277,6 +1350,8 @@ int sched_resume(UINT64 pid) {
 
     if (t->state == TASK_SUSPENDED && t->pid == pid) {
       t->state = TASK_READY;
+      t->ready_tick = (UINT32)g_ticks;
+      t->woken = 1;
       t->slice = task_slice(t);
       g_need_resched = 1;
       return 0;

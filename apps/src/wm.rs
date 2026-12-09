@@ -606,4 +606,29 @@ impl Win {
             }
         }
     }
+
+    /// Next event for this window, parking in the kernel until one arrives.
+    ///
+    /// Polling with `sleep_ticks(1)` only gets the task looked at when its
+    /// slice comes round again, and with five windows open a full rotation
+    /// is tens of ticks - that is the "the characters show up a second or
+    /// more after the key" symptom. Parking on the inbox instead puts the
+    /// task on the port's wait list, where ipc_send() wakes exactly it.
+    /// Returns None when the park timed out with nothing to do, which is the
+    /// caller's cue to repaint and wait again.
+    pub fn wait_event(&self) -> Option<Ev> {
+        loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_for(m, self.id) {
+                    return Some(ev);
+                }
+                continue;
+            }
+            let m = ipc::recv(0, true)?;
+
+            if let Some(ev) = decode_for(m, self.id) {
+                return Some(ev);
+            }
+        }
+    }
 }

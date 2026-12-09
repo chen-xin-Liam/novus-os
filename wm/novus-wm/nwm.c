@@ -177,6 +177,7 @@ static UINT32    g_kt_c;
 static UINT32    g_kt_stage; /* 0 idle, 1 at A, 2 at B, 3 at C */
 static UINT32    g_kt_n;
 static UINT32    g_kt_lost;
+static UINT32    g_kt_fast;  /* presses answered within one slice */
 static UINT32    g_kt_d1;    /* worst A->B */
 static UINT32    g_kt_d2;    /* worst B->C */
 static UINT32    g_kt_d3;    /* worst C->D */
@@ -2472,6 +2473,18 @@ static void sweep_owners(void) {
     kputs_hex(g_kt_d3);
     kputs(" kl=");
     kputs_hex(g_kt_lost);
+    /* Presses whose client came back within one scheduler slice. The worst
+     * case alone cannot tell "every key takes a second" from "one key hit a
+     * full-window repaint", and that is the difference between a slow client
+     * and a slow wake. */
+    kputs(" kq=");
+    kputs_hex(g_kt_fast);
+    /* Worst READY-to-running delay in the last window, from the scheduler.
+     * Zero or one means every wake was dispatched on the next switch; a
+     * large number next to a large kc means the client was never slow, it
+     * was never scheduled. */
+    kputs(" wl=");
+    kputs_hex(sched_wake_latency_take());
     kputs("\n");
   }
 
@@ -2764,6 +2777,9 @@ void nwm_tick(void) {
           g_kt_d1 = kt_d;
         }
         kt_d = g_kt_c - g_kt_b;
+        if (kt_d <= 8u) {
+          g_kt_fast++;
+        }
         if (kt_d > g_kt_d2) {
           g_kt_d2 = kt_d;
         }

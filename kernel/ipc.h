@@ -40,7 +40,14 @@
 #define IPC_MAGIC       0x4E495043u /* "NIPC" */
 #define IPC_HDR_SIZE    32u
 #define IPC_PAYLOAD_MAX 128u
-#define IPC_QUEUE_LEN   32u
+/* Deep enough to hold one whole frame from every visible client at once.
+ * A client repaints by sending CLEAR, then one FILL/TEXT per row: a 24-row
+ * terminal is ~27 messages, and four open windows are ~110. At 32 the ring
+ * was full before the second client's frame got in, so each refused message
+ * cost the sender a tick (EBUSY -> sleep_ticks(1)) and a keystroke echo took
+ * ~100 ticks to reach the compositor. 16 ports * 128 * 160 B = 320 KiB of
+ * zero-filled BSS, which is cheap next to a frame's worth of round trips. */
+#define IPC_QUEUE_LEN   128u
 #define IPC_MAX_PORTS   16u
 #define IPC_NAME_MAX    16u
 
