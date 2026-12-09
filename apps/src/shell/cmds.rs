@@ -130,15 +130,43 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut human = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if !a.is_empty() && a[0] == b'-' {
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--all" {
+                all = true;
+                continue;
+            }
+            if a == b"--human-readable" {
+                human = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "ls: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
             for &f in &a[1..] {
                 match f {
                     b'l' => long = true,
                     b'a' => all = true,
                     b'h' => human = true,
-                    _ => {}
+                    _ => {
+                        /* Silently dropping an unknown switch is worse than
+                         * refusing it: `ls -R` listed only the top level and
+                         * exited 0, so anything that asked for a recursive
+                         * listing got one directory and believed it had the
+                         * tree. A dashed option after `--` is a file name and
+                         * is handled by the branch below. */
+                        puts(out, "ls: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
         } else if pc < MAX_ARGS {
@@ -630,14 +658,42 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut force = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if !a.is_empty() && a[0] == b'-' {
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--recursive" {
+                recursive = true;
+                continue;
+            }
+            if a == b"--force" {
+                force = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                /* Every unanswered switch used to be dropped and the removal
+                 * went ahead anyway: `rm -i x` deleted without asking,
+                 * `rm -R d` (meant recursive) exited 0 having removed
+                 * nothing, and `rm --dry-run d` picked the 'r' out of the
+                 * word and really deleted the tree. Anything this shell does
+                 * not implement must abort the whole command. */
+                puts(out, "rm: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
             for &f in &a[1..] {
                 match f {
-                    b'r' => recursive = true,
+                    b'r' | b'R' => recursive = true,
                     b'f' => force = true,
-                    _ => {}
+                    _ => {
+                        puts(out, "rm: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
         } else if pc < MAX_ARGS {
@@ -893,10 +949,39 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut recursive = false;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-r" || a == b"-R" || a == b"--recursive" {
-            recursive = true;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--recursive" {
+                recursive = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "cp: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    /* Only the bundled forms were understood before, and an
+                     * unrecognised one became a source operand: `cp -rf a b`
+                     * asked to copy a file called "-rf" and then refused with
+                     * "target 'b' is not a directory", so the backup it was
+                     * supposed to make silently never happened. */
+                    b'r' | b'R' => recursive = true,
+                    b'f' => {} /* cp already replaces the target; accepted */
+                    _ => {
+                        puts(out, "cp: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
         } else if ac < MAX_ARGS {
             args[ac] = a;
             ac += 1;
@@ -991,11 +1076,51 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc < 3 {
+    /* Options were never parsed here: every argument was an operand, so
+     * `mv -f a b` counted "-f" as the source and the last name as the
+     * destination of a two-source move, then failed with "target 'b' is not
+     * a directory" - a move that should have been trivial. */
+    let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut ac = 0;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--force" {
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "mv: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'f' => {} /* rename already replaces the target */
+                    _ => {
+                        /* -i and -n cannot be honoured: there is no prompt
+                         * and rename always overwrites, so accepting them
+                         * would quietly do the opposite of what was asked. */
+                        puts(out, "mv: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if ac < MAX_ARGS {
+            args[ac] = a;
+            ac += 1;
+        }
+    }
+    if ac < 2 {
         puts(out, "mv: missing destination\n");
         return 1;
     }
-    let dest = cmd.argv[cmd.argc - 1];
+    let dest = args[ac - 1];
     let mut dabs = [0u8; PATH_MAX];
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
@@ -1004,15 +1129,15 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
      * renames every source onto the same name: the first one is replaced by
      * the second (rename overwrites), so the command "succeeds" while quietly
      * destroying the first file. */
-    if cmd.argc > 3 && !dest_is_dir {
+    if ac > 2 && !dest_is_dir {
         puts(out, "mv: target '");
         putb(out, dest);
         puts(out, "' is not a directory\n");
         return 1;
     }
     let mut status = 0;
-    for k in 1..cmd.argc - 1 {
-        let src = cmd.argv[k];
+    for k in 0..ac - 1 {
+        let src = args[k];
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(src, &mut sabs);
         let sap = to_str(&sabs[..sn]);
