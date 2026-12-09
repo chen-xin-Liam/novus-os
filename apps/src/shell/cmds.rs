@@ -449,14 +449,14 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
  * them behind. Asking for "entry number N" one at a time keeps exactly one
  * descriptor alive, and costs no more than before, because every `readdir`
  * already rescans the directory from the top to honour its skip index. */
-enum DirPick {
+pub(super) enum DirPick {
     Entry(fs::DirEntry),
     End,
     Unopenable,
     Unreadable,
 }
 
-fn dir_entry_at(ap: &str, index: usize) -> DirPick {
+pub(super) fn dir_entry_at(ap: &str, index: usize) -> DirPick {
     let Some(fd) = fs::opendir(ap) else {
         return DirPick::Unopenable;
     };
