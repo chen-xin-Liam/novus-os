@@ -69,6 +69,14 @@ typedef struct task {
                         * freed only after the task has been switched away */
   UINT32   ticks;
   UINT32   slice;
+  /* Tick at which the task last became READY, and whether it became READY
+   * because something woke it (an IPC message landed, a sleep expired, a
+   * child exited) rather than because its slice ran out. A woken task is
+   * dispatched on the very next switch: it was waiting for exactly the event
+   * that just arrived, and putting it behind every runnable task is what made
+   * a typed character take a second to appear (see task_pick_next). */
+  UINT32   ready_tick;
+  UINT8    woken;
   UINT8    foreground;
   UINT32   started; /* tick when the task was created */
   int      exit_code;
@@ -125,6 +133,12 @@ UINT64 sched_switch_frame(UINT64 current_frame);
 /* Timer tick: charge the slice, ask for a switch when it runs out. */
 void sched_tick(void);
 
+/* Worst wake-to-run delay in ticks since the last call, and reset. A task
+ * that is woken (by an IPC message or by an expired sleep) should be running
+ * on the next switch; anything larger than a couple of ticks is a stuck
+ * input path, not a busy machine. The WM prints it with its own counters. */
+UINT32 sched_wake_latency_take(void);
+
 /* Kernel WM only, with interrupts disabled; NONE selects the kernel shell. */
 int sched_set_foreground(UINT64 pid);
 int sched_selftest(void);
@@ -155,6 +169,11 @@ void sched_park(UINT64 port, UINT32 timeout_ticks);
 
 /* Make every task parked on `port` runnable again. */
 void sched_wake_port(UINT64 port);
+
+/* Bounded timeline of one task across park/wake/dispatch/preempt, used by the
+ * WM's keystroke ladder: it says whether the missing second is spent waiting
+ * for the scheduler or spent inside the client. */
+void sched_watch(UINT64 pid);
 
 /* Timer tick count, used for park deadlines. */
 UINT64 sched_ticks(void);

@@ -70,6 +70,29 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     sys::call(10, fd, buf.as_ptr() as u64, buf.len() as u64, 0)
 }
 
+/// One file call moves at most this many bytes: the kernel copies every
+/// payload through a fixed 4 KiB staging buffer (FS_IO_MAX in kernel/trap.c)
+/// and returns the short count. A caller that passes a larger slice in one go
+/// and only tests the result for "not negative" silently loses the tail - the
+/// shell did exactly that with `cp` and `>>`, which dropped everything past
+/// the first block of any file bigger than 4 KiB.
+pub const IO_MAX: usize = 4096;
+
+/// Write every byte of `buf`, in kernel-sized pieces.
+pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    let mut off = 0usize;
+
+    while off < buf.len() {
+        let end = (off + IO_MAX).min(buf.len());
+        let n = write(fd, &buf[off..end]);
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
 pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;

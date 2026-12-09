@@ -1,12 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* pmm.c now takes the IRQ lock around bitmap search/set. cli is privileged,
- * so the host harness supplies user-mode stubs instead of the inline ones. */
-#define NOVUS_IRQ_H
-static unsigned long long irq_save(void) { return 0; }
-static void irq_restore(unsigned long long flags) { (void)flags; }
-
+/* pmm.c and kmalloc() take their locks with interrupts off, and `cli` is
+ * ring-0 only: kernel/irq.h asks the build to supply these macros so this
+ * suite can run as a normal process instead of trapping on privileged I/O. */
+#define IRQ_SAVE() 0ULL
+#define IRQ_RESTORE(flags) ((void)(flags))
 #include "../kernel/pmm.c"
 #include "../kernel/mm.h"
 #define ARENA_PAGES 128u
@@ -126,6 +125,22 @@ static void check_fragmented_heap(void) {
   REQUIRE(kmalloc((ARENA_PAGES + 1ULL) * 4096u) == NULL);
   REQUIRE(pmm_free_count() == before);
   REQUIRE(pmm_double_free_count() == 0);
+  /* The block released above is still quarantined: heap.c keeps the last
+   * HEAP_TOMB_MAX released ranges out of the first-fit search so a stale
+   * pointer cannot silently alias a fresh block. Age it out, then the bottom
+   * of the window is available again. */
+  {
+    void *flush[HEAP_TOMB_MAX];
+    UINT32 k;
+
+    for (k = 0; k < HEAP_TOMB_MAX; k++) {
+      flush[k] = kmalloc(MM_PAGE_SIZE);
+      REQUIRE(flush[k] != NULL);
+    }
+    for (k = 0; k < HEAP_TOMB_MAX; k++) {
+      kfree(flush[k]);
+    }
+  }
   buffer = kmalloc(4096);
   /* The heap keeps a quarantine of recently released ranges, so the first
    * free page is not necessarily the arena's first page any more. Check the

@@ -90,6 +90,7 @@
 #include "gfx3d.h"
 #include "vidmem.h"
 #include "crtc.h"
+#include "rtc.h"
 #include "net.h"
 #include "hda.h"
 #include "irq.h"
@@ -1381,6 +1382,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* M11: pick up the persisted language before any UI text is built. */
   nd_boot_stage(98, "启动会话");
   lang_init();
+  /* The display timezone is picked in the first-boot wizard and has to
+   * survive the reboot that follows it: the taskbar clock, the calendar, the
+   * browser date stamps and the automatic light/dark switch all read it. */
+  rtc_tz_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */

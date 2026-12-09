@@ -1,0 +1,182 @@
+/**
+ * Novus OS - ext4 metadata checksums (crc32c).
+ *
+ * mkfs.ext4 has enabled the metadata_csum feature by default since 2012, so
+ * nearly every ext4 volume made by a current Linux carries a crc32c over the
+ * superblock, each group descriptor, each block/inode bitmap and each inode.
+ * The driver used to mount such a volume read-only because it could not keep
+ * those checksums in step with the metadata it changed. This file is the
+ * crc32c and the four checksum layouts, so writing to a default-formatted
+ * volume leaves it consistent instead of "needs fsck".
+ *
+ * The seeds and covered ranges are the ones e2fsprogs and the Linux kernel
+ * use (verified against a freshly made image with e2fsck):
+ *
+ *   csum_seed        crc32c(~0, s_uuid[16])       (or s_checksum_seed)
+ *   superblock       crc32c(~0, sb, 0x3FC)
+ *   group descriptor crc32c(seed, le32(group), desc[0..desc_size)) with
+ *                    bg_checksum itself zeroed
+ *   block bitmap     crc32c(seed, bitmap, blocks_per_group / 8)
+ *   inode bitmap     crc32c(seed, bitmap, inodes_per_group / 8)
+ *   inode            crc32c(seed, le32(ino), le32(i_generation),
+ *                    raw_inode[0..inode_size)) with i_checksum zeroed
+ */
+
+#include "kernel.h"
+#include "blkdev.h"
+#include "ext4.h"
+#include "ext4_int.h"
+#include "ext4_le.h"
+
+#define EXT4_CRC32C_POLY 0x82F63B78u
+
+static UINT32 g_crc_tab[256];
+static UINT8  g_crc_ready;
+
+static void crc32c_init(void) {
+  UINT32 i;
+  UINT32 c;
+
+  for (i = 0u; i < 256u; i++) {
+    UINT32 k;
+    c = i;
+    for (k = 0u; k < 8u; k++) {
+      c = (c & 1u) != 0u ? (c >> 1) ^ EXT4_CRC32C_POLY : (c >> 1);
+    }
+    g_crc_tab[i] = c;
+  }
+  g_crc_ready = 1u;
+}
+
+UINT32 ext4_crc32c(UINT32 crc, const void *buf, UINT32 len) {
+  const UINT8 *p = (const UINT8 *)buf;
+  UINT32       i;
+
+  if (!g_crc_ready) {
+    crc32c_init();
+  }
+  for (i = 0u; i < len; i++) {
+    crc = g_crc_tab[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+  }
+  return crc;
+}
+
+void ext4_csum_seed_init(ext4_fs_t *fs) {
+  if (fs == NULL) {
+    return;
+  }
+  /* s_checksum_seed is only authoritative when the incompat bit says so;
+   * otherwise the seed is derived from the uuid. */
+  if ((fs->feature_incompat & EXT4_INCOMPAT_CSUM_SEED) == 0u) {
+    fs->csum_seed = ext4_crc32c(0xFFFFFFFFu, fs->uuid, 16u);
+  }
+}
+
+void ext4_csum_super(ext4_fs_t *fs, UINT8 *sb) {
+  if (fs == NULL || sb == NULL || fs->metadata_csum == 0u) {
+    return;
+  }
+  ext4_wr32(sb + 0x3FC, ext4_crc32c(0xFFFFFFFFu, sb, 0x3FCu));
+}
+
+void ext4_csum_group_desc(ext4_fs_t *fs, UINT32 g, UINT8 *desc) {
+  UINT32 c;
+  UINT8  grp[4];
+
+  if (fs == NULL || desc == NULL || fs->metadata_csum == 0u) {
+    return;
+  }
+  /* The checksum field is part of what is hashed, so it must read as zero
+   * while the hash is taken. */
+  desc[0x1EU] = 0u;
+  desc[0x1FU] = 0u;
+  ext4_wr32(grp, g);
+  c = ext4_crc32c(fs->csum_seed, grp, 4u);
+  c = ext4_crc32c(c, desc, fs->desc_size);
+  ext4_wr16(desc + 0x1EU, (UINT16)(c & 0xFFFFu));
+}
+
+void ext4_csum_inode(ext4_fs_t *fs, UINT32 ino, UINT8 *inode) {
+  UINT32 c;
+  UINT8  io[4];
+
+  if (fs == NULL || inode == NULL || fs->metadata_csum == 0u) {
+    return;
+  }
+  /* i_checksum_hi only exists when i_extra_isize reaches it. A 256-byte
+   * inode whose i_extra_isize is 0 has just the 16-bit checksum, and the
+   * bytes at 0x82 are then ordinary data that the hash has to cover as they
+   * are - zeroing them (as if there were a high half) makes e2fsck disagree
+   * with the checksum. */
+  {
+    UINT16 extra = (fs->inode_size > 0x80u) ? ext4_rd16(inode + 0x80) : 0u;
+    int    has_hi = (fs->inode_size > 0x82u) && (extra >= 4u);
+
+    ext4_wr16(inode + 0x7Cu, 0);
+    if (has_hi) {
+      ext4_wr16(inode + 0x82u, 0);
+    }
+    ext4_wr32(io, ino);
+    /* i_generation sits at 0x64 and this driver never changes it, so it can
+     * be read straight out of the inode being written. */
+    c = ext4_crc32c(fs->csum_seed, io, 4u);
+    c = ext4_crc32c(c, inode + 0x64, 4u);
+    c = ext4_crc32c(c, inode, fs->inode_size);
+    ext4_wr16(inode + 0x7Cu, (UINT16)(c & 0xFFFFu));
+    if (has_hi) {
+      ext4_wr16(inode + 0x82u, (UINT16)(c >> 16));
+    }
+  }
+}
+
+void ext4_csum_extent_block(ext4_fs_t *fs, UINT32 ino, UINT32 gen,
+                            UINT8 *blk) {
+  UINT32 max;
+  UINT32 tail;
+  UINT32 c;
+  UINT8  io[4];
+  UINT8  g[4];
+
+  if (fs == NULL || blk == NULL || fs->metadata_csum == 0u) {
+    return;
+  }
+  /* The tail sits right after the node's declared capacity, not at a fixed
+   * offset: 12 + eh_max * 12. With the capacity ext4 uses it lands on the
+   * last four bytes of the block. */
+  max = ext4_rd16(blk + 4u);
+  tail = 12u + max * 12u;
+  if (tail + 4u > fs->block_size) {
+    return;
+  }
+  ext4_wr32(blk + tail, 0);
+  ext4_wr32(io, ino);
+  ext4_wr32(g, gen);
+  c = ext4_crc32c(fs->csum_seed, io, 4u);
+  c = ext4_crc32c(c, g, 4u);
+  c = ext4_crc32c(c, blk, tail);
+  ext4_wr32(blk + tail, c);
+}
+
+void ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
+                            const UINT8 *bitmap) {
+  UINT32 c;
+  UINT32 len;
+
+  if (fs == NULL || bitmap == NULL || fs->metadata_csum == 0u) {
+    return;
+  }
+  if (leader >= fs->group_count) {
+    return;
+  }
+  len = (inode_bitmap != 0) ? (fs->inodes_per_group / 8u)
+                            : (fs->blocks_per_group / 8u);
+  if (len > fs->block_size) {
+    len = fs->block_size;
+  }
+  c = ext4_crc32c(fs->csum_seed, bitmap, len);
+  if (inode_bitmap != 0) {
+    fs->groups[leader].inode_bitmap_csum = c;
+  } else {
+    fs->groups[leader].block_bitmap_csum = c;
+  }
+}

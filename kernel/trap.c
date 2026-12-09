@@ -788,12 +788,6 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EBADF;
     return;
   }
-  /* A previous park that timed out reports its error here, once. */
-  if (t->wait_err != 0) {
-    f->rax = (UINT64)(INT64)t->wait_err;
-    t->wait_err = 0;
-    return;
-  }
   if (port == 0) {
     port = t->pid;
   }
@@ -801,17 +795,39 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EMSGSIZE;
     return;
   }
-  rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
-  if (rc == IPC_ERETRY) {
-    /* Rewind to the `syscall` instruction and leave RAX alone: it still
-     * holds the syscall number, which is exactly what the replay needs.
-     * The other argument registers were never touched either. */
-    f->rip -= SYSCALL_INSN_LEN;
-    return;
-  }
-  if (rc < 0) {
-    f->rax = (UINT64)(INT64)rc;
-    return;
+  /* A previous park reports its error here, once - but only when the inbox
+   * is genuinely empty. sched_expire_waiters() cannot know whether the
+   * message being waited for arrived in the same instant the deadline
+   * passed, and answering "timed out" while the answer was already queued
+   * turned a delivered reply into a failed Win::create(). Data wins: drain
+   * first, and fall back to the error only on an empty queue. */
+  if (t->wait_err != 0) {
+    int err = t->wait_err;
+
+    t->wait_err = 0;
+    rc = ipc_recv(port, &msg, 0);
+    if (rc == IPC_EAGAIN) {
+      f->rax = (UINT64)(INT64)err;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
+    ipc_note_late_delivery();
+  } else {
+    rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
+    if (rc == IPC_ERETRY) {
+      /* Rewind to the `syscall` instruction and leave RAX alone: it still
+       * holds the syscall number, which is exactly what the replay needs.
+       * The other argument registers were never touched either. */
+      f->rip -= SYSCALL_INSN_LEN;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
   }
   {
     UINT32 total = (UINT32)IPC_HDR_SIZE + (UINT32)rc;
@@ -1062,23 +1078,26 @@ static void sys_update_call(trap_frame_t *f) {
  * Without an installed cabundle https_get fails closed (returns -1). */
 static UINT8 g_https_buf[NET_HTTP_MAX];
 
-static void sys_https_call(trap_frame_t *f) {
+static void sys_https_call_body(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
   UINT32 ip = 0, part = 0, dots = 0, i;
   UINT32 cap;
-  int ok = 1, rc;
+  UINT16 dport;
+  int ok = 1, rc, plain;
 
+  kputs("[HTTP] enter\n");
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    kputs("[HTTP] bad request copy\n");
     f->rax = (UINT64)-1;
     return;
-  }
-  /* Both strings are fixed-size fields, and the parser below walks `host`
+  }  /* Both strings are fixed-size fields, and the parser below walks `host`
    * until it meets a NUL. A copy that used up the whole field has no
    * terminator inside it, so accepting it means reading past the struct -
    * and `https_get` would then send those bytes as the SNI name. */
   if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
       bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
+    kputs("[HTTP] unterminated host/path\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1090,6 +1109,7 @@ static void sys_https_call(trap_frame_t *f) {
     cap = req.response_cap;
   }
   if (cap == 0u) {
+    kputs("[HTTP] zero response cap\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1114,19 +1134,46 @@ static void sys_https_call(trap_frame_t *f) {
     }
   }
   if (!ok || dots != 3u) {
-    UINT32 spins = 0;
+    UINT64 give_up;
     if (net_dns_resolve(req.host) != 0) {
+      kputs("[HTTP] dns submit failed\n");
       f->rax = (UINT64)-1;
       return;
     }
-    while (net_dns_status() == 1) {
-      sched_yield();
-      if (++spins > 2000000u) {
-        f->rax = (UINT64)-1;
-        return;
+    /* Drive the network from here. The resolver is advanced by net_tick(), and
+     * the caller is a task sitting inside its own syscall: nothing else is
+     * guaranteed to run the tick while it waits, so a lookup could sit at
+     * state 1 until the retry deadline expired with the reply never read -
+     * which is what "dns timeout" on a working link looked like. Bounded by the
+     * clock for the same reason the connect loop is: a spin count measures the
+     * host's speed, not the network's patience. */
+    give_up = cpu_uptime_us() + 5000000ull;
+    {
+      UINT64 kick_at = 0;
+
+      while (net_dns_status() == 1) {
+        UINT64 now = cpu_uptime_us();
+
+        net_tick();
+        /* The first send can be lost to an aged-out ARP entry for the server
+         * (net_send_ip returns -2 and the datagram is gone), and the tick's own
+         * retry is a second away at best. Resending every quarter second makes
+         * the lookup survive that window instead of reporting a timeout on a
+         * link that is up. */
+        if (now >= kick_at) {
+          (void)net_dns_kick();
+          kick_at = now + 250000ull;
+        }
+        sched_yield();
+        if (now > give_up) {
+          kputs("[HTTP] dns timeout\n");
+          f->rax = (UINT64)-1;
+          return;
+        }
       }
     }
     if (net_dns_status() != 2) {
+      kputs("[HTTP] dns unresolved\n");
       f->rax = (UINT64)-1;
       return;
     }
@@ -1134,12 +1181,39 @@ static void sys_https_call(trap_frame_t *f) {
   } else {
     ip |= part << 24;
   }
-  if (net_http_ready() == 0) {
+  plain = (req.reserved & NOVU_HTTP_FLAG_PLAIN) != 0u;
+  /* A plain request has no certificate to verify, so the cabundle gate that
+   * guards TLS must not apply to it. */
+  if (!plain && net_http_ready() == 0) {
+    kputs("[HTTP] no cabundle\n");
     f->rax = (UINT64)-1; /* no cabundle: fail closed */
     return;
   }
-  rc = https_get(ip, (UINT16)(req.port != 0u ? req.port : 443u), req.host,
-                 req.path, 0u, g_https_buf, cap);
+  dport = (UINT16)(req.port != 0u ? req.port
+                                  : (plain ? NET_HTTP_PORT_PLAIN
+                                           : NET_HTTP_PORT_TLS));
+  /* One line per request on the serial console: the browser's only failure
+   * message is a generic "connection failed", so the transport has to say
+   * which half broke - scheme, host, port, or the exchange itself. */
+  kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
+  kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
+  kputs(" ip="); kputs_hex(ip); kputs("\n");
+  if (plain) {
+    rc = http_get(ip, dport, req.host, req.path, g_https_buf, cap);
+  } else {
+    rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
+  }
+  /* Signed print: kputs_dec takes an unsigned value, so a failed fetch used to
+   * read "rc=18446744073709551615" instead of "-1" - the one log line a reader
+   * checks first was the least readable in the whole path. */
+  kputs("[HTTP] rc=");
+  if (rc < 0) {
+    kputs("-");
+    kputs_dec((UINT64)(-rc));
+  } else {
+    kputs_dec((UINT64)rc);
+  }
+  kputs("\n");
   if (rc <= 0) {
     f->rax = (UINT64)-1;
     return;
@@ -1149,6 +1223,19 @@ static void sys_https_call(trap_frame_t *f) {
     return;
   }
   f->rax = (UINT64)rc;
+}
+
+/* B-34: the request path is the one place whose failure the ABI reports as a
+ * bare -1, so its lines must reach the port even after the boot budget has
+ * been spent. Marking the whole call gives every failure point inside
+ * https_get the same treatment without threading a flag through it, and the
+ * brief is bounded, so a path that hangs cannot re-open the flood. */
+static void sys_https_call(trap_frame_t *f) {
+  int marked = serial_urgent_begin();
+  sys_https_call_body(f);
+  if (marked) {
+    serial_urgent_end();
+  }
 }
 
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to

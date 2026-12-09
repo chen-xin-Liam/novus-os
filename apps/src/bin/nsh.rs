@@ -657,12 +657,25 @@ fn window_mode() -> ! {
     let mut hist_idx = shell.history_len();
     let mut menu = ui::Menu::new();
 
-    loop {
-        render(&mut win, &shell, &scroll, &input, ilen, cursor);
-        menu.draw(&mut win);
-        win.invalidate();
+    /* Repaint only when the view can have changed. wait_event() comes back
+     * empty when its park timed out with nothing to do, and repainting then
+     * redrew an identical frame - a full window fill plus every scrollback row
+     * every park timeout, which is pure background load competing with the
+     * window manager for the same CPU. */
+    let mut dirty = true;
 
-        match win.next_event() {
+    loop {
+        if dirty {
+            render(&mut win, &shell, &scroll, &input, ilen, cursor);
+            menu.draw(&mut win);
+            win.invalidate();
+            dirty = false;
+        }
+
+        let ev = win.wait_event();
+        dirty = ev.is_some();
+
+        match ev {
             Some(wm::Ev::Key(key, mods)) => match key {
                 k if k == wm::KEY_ESC && menu.is_open() => menu.close(),
                 KEY_ENTER => {
@@ -847,11 +860,11 @@ fn window_mode() -> ! {
                 }
             }
             Some(wm::Ev::Other(_)) => {}
-            /* B-39: no event pending -- wait for the next tick rather than
-             * re-polling at ring3 speed. */
-            None => {
-                sys::sleep_ticks(1);
-            }
+            /* wait_event() parks on the inbox and only comes back empty when
+             * its park timed out, so the loop just repaints and parks again.
+             * Polling with sleep_ticks(1) here instead made every keystroke
+             * wait for this task's turn in the rotation. */
+            None => {}
         }
     }
 }

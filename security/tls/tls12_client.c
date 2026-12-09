@@ -24,6 +24,18 @@
 #define DBG(...) ((void)0)
 #endif
 
+/* Kernel-side debug sink: the same switch as the TLS 1.3 client, so one
+ * E2E=1 build can explain a handshake failure on either protocol version. */
+#ifdef TLS13_KERN_DEBUG
+extern void kputs(const char *s);
+extern void kputs_hex(unsigned long long v);
+#define KLOG(...) kputs(__VA_ARGS__)
+#define KLOG_HEX(x) kputs_hex((unsigned long long)(x))
+#else
+#define KLOG(...) ((void)0)
+#define KLOG_HEX(x) ((void)0)
+#endif
+
 #define HS_FINISHED    20u
 #define HS_CCS         20u
 #define HS_ALERT       21u
@@ -454,7 +466,12 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
                                   c->host, c->hash.hash);
         }
         if (vr != 0) {
-            DBG("cert chain FAIL");
+            DBG("cert chain rc=%d", vr);
+            KLOG("[TLS12] cert chain fail rc=");
+            KLOG_HEX((UINT32)vr);
+            KLOG(" sigalg=");
+            KLOG_HEX((UINT32)tls_chain_last_sig_alg);
+            KLOG("\n");
             return -1;
         }
         DBG("cert chain ok n=%u", ncerts);

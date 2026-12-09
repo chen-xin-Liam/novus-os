@@ -167,7 +167,9 @@ pub struct MouseEvent {
     pub kind: u8,
     pub button: u8,
     pub mods: u8,
-    pub pad: u8,
+    /// Only meaningful for `MOUSE_WHEEL`: notches, positive is away from the
+    /// user. It occupies the byte the WM used to send as padding.
+    pub wheel: i8,
 }
 
 #[repr(C)]
@@ -182,6 +184,9 @@ struct KeyEvent {
 pub const MOUSE_MOVE: u8 = 1;
 pub const MOUSE_DOWN: u8 = 2;
 pub const MOUSE_UP: u8 = 3;
+/// A wheel notch delivered to the window under the pointer; the amount and
+/// the sign are in `MouseEvent.wheel`.
+pub const MOUSE_WHEEL: u8 = 5;
 
 /// Mouse button masks carried by `MouseEvent.button` (matches ND_BUTTON_*).
 pub const BUTTON_LEFT: u8 = 1;
@@ -202,6 +207,9 @@ pub const KEY_END: u32 = KEY_BASE + 7;
 pub const KEY_TAB: u32 = KEY_BASE + 8;
 pub const KEY_ENTER: u32 = KEY_BASE + 9;
 pub const KEY_BACK: u32 = KEY_BASE + 10;
+pub const KEY_F5: u32 = KEY_BASE + 11;
+pub const KEY_PGUP: u32 = KEY_BASE + 12;
+pub const KEY_PGDN: u32 = KEY_BASE + 13;
 
 pub enum Ev {
     Mouse(MouseEvent),
@@ -380,6 +388,13 @@ impl Win {
         self.shapes = 0;
         self.texts = 0;
         send(self.port, REQ_CLEAR, 0, &w);
+    }
+
+    /// Items the committed display list holds right now. A client that appends
+    /// without a clear (a one-field refresh) grows the list, and the WM drops
+    /// whatever goes past the budget, so it has to know how much room is left.
+    pub fn list_used(&self) -> (u16, u16) {
+        (self.shapes, self.texts)
     }
 
     pub fn shape(&mut self, op: u8, x: i16, y: i16, w: i16, h: i16, color: u32) {
@@ -585,6 +600,31 @@ impl Win {
                 continue;
             }
             let m = ipc::recv(0, false)?;
+
+            if let Some(ev) = decode_for(m, self.id) {
+                return Some(ev);
+            }
+        }
+    }
+
+    /// Next event for this window, parking in the kernel until one arrives.
+    ///
+    /// Polling with `sleep_ticks(1)` only gets the task looked at when its
+    /// slice comes round again, and with five windows open a full rotation
+    /// is tens of ticks - that is the "the characters show up a second or
+    /// more after the key" symptom. Parking on the inbox instead puts the
+    /// task on the port's wait list, where ipc_send() wakes exactly it.
+    /// Returns None when the park timed out with nothing to do, which is the
+    /// caller's cue to repaint and wait again.
+    pub fn wait_event(&self) -> Option<Ev> {
+        loop {
+            if let Some(m) = ipc::stash_pop() {
+                if let Some(ev) = decode_for(m, self.id) {
+                    return Some(ev);
+                }
+                continue;
+            }
+            let m = ipc::recv(0, true)?;
 
             if let Some(ev) = decode_for(m, self.id) {
                 return Some(ev);

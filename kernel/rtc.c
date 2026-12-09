@@ -12,6 +12,7 @@
 #include "cpu.h"
 #include "irq.h"
 #include "rtc.h"
+#include "../fs/vfs.h"
 
 #define CMOS_INDEX 0x70u
 #define CMOS_DATA  0x71u
@@ -30,20 +31,79 @@ static UINT8 bcd_to_bin(UINT8 v) { return (UINT8)((v & 0x0Fu) + ((v >> 4) * 10u)
  * hardware keeps ticking; only the offset changes when a sync succeeds. */
 static volatile INT64 g_clock_adj;
 
-/* UTC hardware/NTP time is independent of the chosen display timezone. */
-static const UINT8 g_tz_hours[] = {0, 8};
-static UINT32 g_tz;
+/* Display offset east of UTC, in whole hours. The CMOS clock and NTP both
+ * carry UTC; only the presentation is shifted. This used to be a two entry
+ * table ({0, 8}) with its index held in RAM, which meant the choice made in
+ * the first-boot wizard was gone after the next reboot - the taskbar clock,
+ * the calendar and the automatic light/dark switch all fell back to UTC. */
+static INT32 g_tz_offset;
 
-int rtc_tz_hours(void) { return g_tz_hours[g_tz]; }
+#define RTC_TZ_FILE  "/Novus/kernel/core/timezone.cfg"
+#define RTC_TZ_MAGIC 0x425A5456u /* "VTZB" */
+#define RTC_TZ_MAX   14
+
+typedef struct {
+  UINT32 magic;
+  INT32  hours;
+} rtc_tz_cfg_t;
+
+int rtc_tz_hours(void) { return (int)g_tz_offset; }
+
+static void rtc_tz_save(void) {
+  rtc_tz_cfg_t cfg;
+  vfs_fs_t    *fs;
+
+  if (!vfs_root_persistent()) {
+    return;
+  }
+  fs = vfs_root();
+  if (fs == NULL) {
+    return;
+  }
+  cfg.magic = RTC_TZ_MAGIC;
+  cfg.hours = g_tz_offset;
+  if (vfs_write_file(fs, RTC_TZ_FILE, &cfg, sizeof(cfg)) != 0) {
+    kputs("[RTC] timezone: could not be saved\n");
+  }
+}
+
+void rtc_tz_init(void) {
+  rtc_tz_cfg_t cfg;
+  vfs_fs_t    *fs;
+
+  g_tz_offset = 0;
+  if (!vfs_root_persistent()) {
+    kputs("[RTC] live session: timezone kept in memory\n");
+    return;
+  }
+  fs = vfs_root();
+  if (fs == NULL) {
+    return;
+  }
+  if (vfs_read_file(fs, RTC_TZ_FILE, &cfg, sizeof(cfg)) != 0 ||
+      cfg.magic != RTC_TZ_MAGIC || cfg.hours < -RTC_TZ_MAX ||
+      cfg.hours > RTC_TZ_MAX) {
+    return;
+  }
+  g_tz_offset = cfg.hours;
+  kputs("[RTC] timezone: UTC");
+  if (g_tz_offset < 0) {
+    kputs("-");
+    kputs_dec((UINT32)(-g_tz_offset));
+  } else {
+    kputs("+");
+    kputs_dec((UINT32)g_tz_offset);
+  }
+  kputs("\n");
+}
 
 int rtc_tz_set(UINT64 hours) {
-  for (UINT32 i = 0; i < sizeof(g_tz_hours); i++) {
-    if (g_tz_hours[i] == hours) {
-      g_tz = i;
-      return 0;
-    }
+  if ((INT64)hours > RTC_TZ_MAX || (INT64)hours < -RTC_TZ_MAX) {
+    return -1;
   }
-  return -1;
+  g_tz_offset = (INT32)hours;
+  rtc_tz_save();
+  return 0;
 }
 
 /* Days since 1970-01-01 (Howard Hinnant's civil-from-days), 32-bit years. */
@@ -81,7 +141,15 @@ int rtc_calendar_read(int local, rtc_calendar_t *out) {
   UINT64 tod;
 
   if (t == 0u || out == NULL) return 0;
-  if (local) t += (UINT64)rtc_tz_hours() * 3600u;
+  if (local) {
+    /* Shifting by whole hours can leave the Unix epoch on the west side of
+     * zero, so the adjustment is signed and clamped before the unsigned
+     * day split. */
+    INT64 shifted = (INT64)t + (INT64)rtc_tz_hours() * 3600;
+
+    t = (shifted > 0) ? (UINT64)shifted : 0u;
+    if (t == 0u) return 0;
+  }
   rtc_civil_from_days(t / 86400u, &year, &month, &day);
   if (year < 1970 || year > 65535) return 0;
   tod = t % 86400u;

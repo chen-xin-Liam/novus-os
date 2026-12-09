@@ -96,11 +96,18 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
         return -1;
       }
+      /* The bitmap belongs to the flex leader's descriptor, so its crc32c
+       * travels with that descriptor, not with the group that lost the
+       * block. */
+      ext4_csum_bitmap_store(fs, flex, 0, bitmap);
       fs->groups[owner].free_blocks--;
       if (fs->free_blocks > 0u) {
         fs->free_blocks--;
       }
       (void)ext4_group_update(fs, owner);
+      if (flex != owner) {
+        (void)ext4_group_update(fs, flex);
+      }
       (void)ext4_sb_store(fs);
       *out = blk;
       return 0;
@@ -142,9 +149,13 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   if (ext4_blk_write(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
     return -1;
   }
+  ext4_csum_bitmap_store(fs, flex, 0, bitmap);
   fs->groups[g].free_blocks++;
   fs->free_blocks++;
   (void)ext4_group_update(fs, g);
+  if (flex != g) {
+    (void)ext4_group_update(fs, flex);
+  }
   (void)ext4_sb_store(fs);
   return 0;
 }
@@ -202,11 +213,23 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
         return -1;
       }
+      ext4_csum_bitmap_store(fs, flex, 1, bitmap);
+      {
+        UINT32 idx = i % fs->inodes_per_group;
+        UINT32 unused = fs->inodes_per_group - 1u - idx;
+
+        if (fs->groups[owner].itable_unused > unused) {
+          fs->groups[owner].itable_unused = unused;
+        }
+      }
       fs->groups[owner].free_inodes--;
       if (fs->free_inodes > 0u) {
         fs->free_inodes--;
       }
       (void)ext4_group_update(fs, owner);
+      if (flex != owner) {
+        (void)ext4_group_update(fs, flex);
+      }
       (void)ext4_sb_store(fs);
       *out = ino;
       return 0;
@@ -248,9 +271,13 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   if (ext4_blk_write(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
     return -1;
   }
+  ext4_csum_bitmap_store(fs, flex, 1, bitmap);
   fs->groups[g].free_inodes++;
   fs->free_inodes++;
   (void)ext4_group_update(fs, g);
+  if (flex != g) {
+    (void)ext4_group_update(fs, flex);
+  }
   (void)ext4_sb_store(fs);
   return 0;
 }

@@ -42,15 +42,20 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   /* An unknown incompat feature means the on-disk layout is not the one
    * this driver knows; reading it at all is a guess. An unknown ro_compat
    * feature is safe to read but not to write. Checksummed metadata is
-   * readable but every write would leave a stale checksum. */
+   * readable and writable now: every metadata block the driver touches is
+   * re-checksummed in csum.c, so a default mkfs.ext4 volume (which has had
+   * metadata_csum on for a decade) mounts read-write. The old 32-bit
+   * GDT_CSUM variant is a different algorithm and still forces read-only. */
   if ((fs->feature_incompat & ~EXT4_INCOMPAT_KNOWN) != 0u) {
     kputs("[EXT4] unknown incompat feature; refusing to mount\n");
     return -1;
   }
   if ((fs->feature_ro_compat & ~EXT4_RO_COMPAT_KNOWN) != 0u ||
-      (fs->feature_ro_compat & (EXT4_RO_COMPAT_METADATA_CSUM |
-                                EXT4_RO_COMPAT_GDT_CSUM)) != 0u) {
+      (fs->feature_ro_compat & EXT4_RO_COMPAT_GDT_CSUM) != 0u) {
     fs->read_only = 1u;
+  }
+  if ((fs->feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0u) {
+    fs->metadata_csum = 1u;
   }
   fs->group_count = (UINT32)((fs->blocks_count - fs->first_data_block +
                               fs->blocks_per_group - 1u) /

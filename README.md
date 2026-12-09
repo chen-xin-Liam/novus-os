@@ -55,11 +55,12 @@
 ```sh
 # 依赖（Ubuntu/Debian）
 sudo apt install -y build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-  binutils-mingw-w64-x86-64 mingw-w64 qemu-system-x86 ovmf python3 xxd
+  binutils-mingw-w64-x86-64 gcc-mingw-w64-i686 clang \
+  mingw-w64 qemu-system-x86 ovmf python3
 rustup target add x86_64-pc-windows-msvc
 rustup target add x86_64-unknown-none
 
-# 构建并启动
+# 构建并启动（Linux 主机也可以直接 scripts/build-linux.sh，它会先检查上面这些依赖）
 make
 make run
 ```

@@ -112,6 +112,38 @@ static UINT16 tcp_window(void) {
   return (UINT16)((free > 4096u) ? 4096u : free);
 }
 
+/* Result of the most recent transmit attempt. A caller that gives up waiting
+ * for a SYN-ACK needs to know whether the SYN ever left the host at all; an
+ * ARP miss and an unanswered SYN look identical from the phase alone. */
+static int g_tx_rc = -127;
+
+int net_tcp_tx_rc(void) { return g_tx_rc; }
+
+/*
+ * Caller-driven SYN retransmit. net_tcp_tick() paces itself against
+ * sched_ticks(), and a service call runs with the timer tick stopped: the
+ * deadline never expires there, so a first SYN that failed on an ARP miss was
+ * never resent and every fetch ended in a connect timeout. The wait loop owns
+ * the real clock (cpu_uptime_us), so the retry is driven from there.
+ */
+static UINT64 g_kick_us;
+
+static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len);
+
+void net_tcp_kick(UINT64 now_us) {
+  if (g_phase != NET_TCP_WAIT) {
+    return;
+  }
+  if (g_kick_us != 0u && (now_us - g_kick_us) < 250000ull) {
+    return; /* 250 ms between attempts */
+  }
+  g_kick_us = now_us;
+  if (g_tries < 8u) {
+    g_tries++;
+  }
+  (void)tcp_emit(g_iss, TF_SYN, 0, 0);
+}
+
 /* Returns 0 when the frame went out, or the net_send_ip result. */
 static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
   UINT8  seg[20u + NET_TCP_TX_CAP];
@@ -132,6 +164,7 @@ static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
   }
   put16w(seg + 16, csum_tcp(net_cfg()->ip, g_dst, seg, 20u + len));
   rc = net_send_ip(g_dst, 6u, seg, 20u + len);
+  g_tx_rc = rc;
   return rc;
 }
 
@@ -164,6 +197,7 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_tries = 0;
   g_phase = NET_TCP_WAIT;
   g_deadline = sched_ticks() + 100u;
+  g_kick_us = 0;
   (void)tcp_emit(g_iss, TF_SYN, 0, 0); /* ARP miss is retried by the tick */
   kputs("[NET] tcp connect\n");
   return 0;

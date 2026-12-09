@@ -62,7 +62,7 @@ pub fn poll(sys_port: u64) -> bool {
     if POLL.fetch_add(1, Ordering::Relaxed) % 60 != 0 {
         return false;
     }
-    let Some(v) = sinfo::lang(sys_port) else { return false };
+    let Some(v) = sinfo::lang_now(sys_port) else { return false };
     if v.version == VERSION.load(Ordering::Relaxed) {
         return false;
     }

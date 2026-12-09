@@ -145,6 +145,8 @@ typedef struct {
 
 static arp_entry_t g_arp[8];
 static UINT32      g_arp_log;
+static UINT32      g_arp_req_log;  /* how many request lines were printed */
+static UINT32      g_arp_exp_log;  /* how many expiry lines were printed */
 
 int net_arp_lookup(UINT32 ip, UINT8 *mac) {
   int i;
@@ -184,6 +186,14 @@ void net_arp_request(UINT32 ip) {
   }
   ip_to_wire(f + 28, g_cfg.ip);
   ip_to_wire(f + 38, ip);
+  /* A dead ARP path is indistinguishable from a dead peer unless both sides
+   * of the exchange are logged, so the request is traced too. */
+  if (g_arp_req_log < 8u) {
+    g_arp_req_log++;
+    kputs("[NET] arp request for ");
+    kputs_hex(ip);
+    kputs("\n");
+  }
   (void)net_send_frame(f, 42u);
 }
 
@@ -235,6 +245,12 @@ void net_arp_tick(void) {
 
   for (i = 0; i < 8; i++) {
     if (g_arp[i].valid && (now - g_arp[i].age) > 3000u) { /* 30 s */
+      if (g_arp_exp_log < 8u) {
+        g_arp_exp_log++;
+        kputs("[NET] arp expire ");
+        kputs_hex(g_arp[i].ip);
+        kputs("\n");
+      }
       g_arp[i].valid = 0;
     }
   }
@@ -664,6 +680,8 @@ UINT32 net_ping_rtt_ms(void) { return 0; }
 UINT32 net_ping_target(void) { return 0; }
 int net_tcp_test(UINT32 ip, UINT16 port) { (void)ip; (void)port; return -1; }
 int net_tcp_status(void) { return 0; }
+int net_tcp_tx_rc(void) { return -1; }
+void net_tcp_kick(UINT64 now_us) { (void)now_us; }
 UINT32 net_tcp_bytes(void) { return 0; }
 void net_log(void) {}
 void net_arp_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }

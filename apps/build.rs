@@ -57,10 +57,15 @@ fn main() {
         Ok(s) if s.success() => {
             println!("cargo:rustc-link-arg-bin=imgview={}", imgview_object.display());
         }
-        _ => {
-            println!("cargo:warning=clang not available: skipping imgview JPEG decoder build");
-            return; /* nothing to link — leave the rest of build.rs early */
-        }
+        // Failing here is the only honest answer: imgview.rs calls
+        // imgview_decode() unconditionally, so skipping the object only moves
+        // the error to the linker, where it reads "undefined symbol:
+        // imgview_decode" and says nothing about clang or the missing tool.
+        other => fail(&format!(
+            "imgview JPEG decoder did not compile: {:?} (clang = {}); \
+             install clang and retry",
+            other, clang.to_string_lossy()
+        )),
     }
 
     // nus-python C core
@@ -74,9 +79,21 @@ fn main() {
             Ok(s) if s.success() => {
                 println!("cargo:rustc-link-arg-bin=nuspython={}", object.display());
             }
-            _ => {
-                println!("cargo:warning=nus-python C source {src} failed to compile (not yet written? skipping)");
+            // A source that is not written yet may be skipped; one that is
+            // present and does not compile is an error, for the same reason
+            // as above: nuspython.rs links py_vm_init/py_vm_exec openly.
+            _ if !std::path::Path::new(src).exists() => {
+                println!("cargo:warning=nus-python C source {src} not present yet; skipping");
             }
+            other => fail(&format!(
+                "nus-python C source {src} did not compile: {:?} (clang = {})",
+                other, clang.to_string_lossy()
+            )),
         }
     }
+}
+
+fn fail(msg: &str) -> ! {
+    println!("cargo:warning={msg}");
+    panic!("{msg}");
 }

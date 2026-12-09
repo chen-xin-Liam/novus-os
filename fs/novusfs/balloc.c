@@ -43,17 +43,98 @@ static int bmap_locate(novusfs_fs_t *fs, UINT64 bit, UINT64 *blk,
   return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Staged bitmap block                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Hand a dirty image to the medium.  Returns 0 on success. */
+int novusfs_bmap_sync(novusfs_fs_t *fs) {
+  if (fs == NULL || !fs->mounted || !fs->bmap_dirty) {
+    return 0;
+  }
+  if (novusfs_write_block(fs, fs->bmap_blk, fs->bmapbuf) != 0) {
+    return -1;
+  }
+  fs->bmap_dirty = 0;
+  return 0;
+}
+
+/* Fold the dirty image into `txid` so the allocation becomes durable in the
+ * same commit as the inode that names the block.  Called by wal_commit()
+ * before the commit marker is appended. */
+int novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid) {
+  if (fs == NULL || !fs->mounted || !fs->bmap_dirty) {
+    return 0;
+  }
+  if (wal_log_block(fs, txid, fs->bmap_blk, fs->bmapbuf,
+                    NOVUSFS_BLOCK_SIZE) != 0) {
+    return -1;
+  }
+  /* The redo that commit() runs writes the home block right after the
+   * marker, so the image on disk is current once the transaction lands. */
+  fs->bmap_dirty = 0;
+  return 0;
+}
+
+/* Drop the cached image without writing it.  Needed whenever the bitmap
+ * block on the medium is replaced behind the cache's back (format). */
+void novusfs_bmap_invalidate(novusfs_fs_t *fs) {
+  if (fs == NULL) {
+    return;
+  }
+  fs->bmap_blk = 0;
+  fs->bmap_dirty = 0;
+}
+
+/* Return the editable image of bitmap block `bblk`, loading it when it is
+ * not the one already held.  Only one block is cached: a volume large enough
+ * to need several bitmap blocks still touches one of them per allocation. */
+static UINT8 *bmap_image(novusfs_fs_t *fs, UINT64 bblk) {
+  if (fs->bmapbuf == NULL) {
+    return NULL;
+  }
+  if (fs->bmap_blk == bblk && fs->bmap_blk != 0) {
+    return fs->bmapbuf;
+  }
+  if (fs->bmap_dirty) {
+    if (novusfs_bmap_sync(fs) != 0) {
+      return NULL;
+    }
+  }
+  if (novusfs_read_block(fs, bblk, fs->bmapbuf) != 0) {
+    return NULL;
+  }
+  fs->bmap_blk = bblk;
+  return fs->bmapbuf;
+}
+
+/* Finish an edit of the cached image.
+ *
+ * Inside a transaction the write is deferred to commit (that is the whole
+ * point of the staging).  Outside one - formatting, the seed pass, a direct
+ * write - there is no commit to ride along with, so the block goes straight
+ * to the medium exactly as it used to. */
+static int bmap_done(novusfs_fs_t *fs) {
+  fs->bmap_dirty = 1;
+  if (fs->wal_active_txid != 0) {
+    return 0;
+  }
+  return novusfs_bmap_sync(fs);
+}
+
 int novusfs_balloc_is_used(novusfs_fs_t *fs, UINT64 blk) {
   UINT64 bit, bblk, boff;
+  UINT8 *img;
 
   if (bmap_bit_of(fs, blk, &bit) != 0 ||
       bmap_locate(fs, bit, &bblk, &boff) != 0) {
     return -1;
   }
-  if (novusfs_read_block(fs, bblk, fs->scratch) != 0) {
+  img = bmap_image(fs, bblk);
+  if (img == NULL) {
     return -1;
   }
-  return (fs->scratch[boff] >> (bit & 7u)) & 1u;
+  return (img[boff] >> (bit & 7u)) & 1u;
 }
 
 UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs) {
@@ -63,10 +144,12 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs) {
     return 0;
   }
   /* Walk the bitmap block by block: one read, one linear scan, one
-   * write when a free bit turns up. */
+   * update when a free bit turns up. */
   for (b = 0; b < fs->sb.free_bmap_blocks; b++) {
+    UINT64 bblk = fs->sb.free_bmap_start + b;
     UINT64 base_bit = b * (UINT64)NOVUSFS_BLOCK_SIZE * 8u;
     UINT64 nbits = (UINT64)NOVUSFS_BLOCK_SIZE * 8u;
+    UINT8 *img;
     INT64 idx;
 
     if (base_bit >= fs->data_blocks) {
@@ -75,17 +158,21 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs) {
     if (fs->data_blocks - base_bit < nbits) {
       nbits = fs->data_blocks - base_bit;
     }
-    if (novusfs_read_block(fs, fs->sb.free_bmap_start + b, fs->scratch) != 0) {
+    img = bmap_image(fs, bblk);
+    if (img == NULL) {
       return 0;
     }
-    idx = novus_rs_bitmap_find_first_clear_run(fs->scratch, nbits, 1);
+    idx = novus_rs_bitmap_find_first_clear_run(img, nbits, 1);
     if (idx >= 0) {
       UINT64 bit = base_bit + (UINT64)idx;
-      /* Persist the allocation bit before returning the corresponding
-       * absolute data block; callers must not treat this as WAL-staged
-       * metadata, since this bitmap update is written directly here. */
-      novus_rs_bitmap_set(fs->scratch, (UINT64)idx);
-      if (novusfs_write_block(fs, fs->sb.free_bmap_start + b, fs->scratch) != 0) {
+      /* The bit and the inode that will name this block must reach the
+       * medium together: a power cut in between used to leave the block
+       * allocated with nothing pointing at it.  Inside a transaction the
+       * block this image belongs to is logged at commit; outside one it is
+       * written here. */
+      novus_rs_bitmap_set(img, (UINT64)idx);
+      if (bmap_done(fs) != 0) {
+        img[(UINT64)idx / 8u] &= (UINT8)~(1u << ((UINT64)idx & 7u));
         return 0;
       }
       return fs->data_start + bit;
@@ -96,18 +183,20 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs) {
 
 void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk) {
   UINT64 bit, bblk, boff;
+  UINT8 *img;
 
   if (bmap_bit_of(fs, blk, &bit) != 0 ||
       bmap_locate(fs, bit, &bblk, &boff) != 0) {
     return;
   }
-  if (novusfs_read_block(fs, bblk, fs->scratch) != 0) {
+  img = bmap_image(fs, bblk);
+  if (img == NULL) {
     return;
   }
   /* Clear the bit in place; LSB-first within the byte, matching the
    * novuslib-rs bit ordering. */
-  fs->scratch[boff] &= (UINT8)~(1u << (bit & 7u));
-  (VOID)novusfs_write_block(fs, bblk, fs->scratch);
+  img[boff] &= (UINT8)~(1u << (bit & 7u));
+  (VOID)bmap_done(fs);
 }
 
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
@@ -119,18 +208,22 @@ UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
   }
   for (bit = 0; bit < fs->data_blocks; bit++) {
     UINT64 bblk, boff;
+    UINT8 *img;
+
     if (bmap_locate(fs, bit, &bblk, &boff) != 0) {
       break; /* data area larger than the bitmap: stop counting */
     }
     /* A bitmap block is loaded only at its first byte; subsequent bits
-     * in that block are counted from the same scratch-buffer image.
-     * This bounds reads by bitmap blocks instead of individual bits. */
-    if (boff == 0) {
-      if (novusfs_read_block(fs, bblk, fs->scratch) != 0) {
+     * in that block are counted from the same cached image. */
+    if (boff == 0 || fs->bmap_blk != bblk) {
+      img = bmap_image(fs, bblk);
+      if (img == NULL) {
         break;
       }
+    } else {
+      img = fs->bmapbuf;
     }
-    if (((fs->scratch[boff] >> (bit & 7u)) & 1u) == 0u) {
+    if (((img[boff] >> (bit & 7u)) & 1u) == 0u) {
       free_cnt++;
     }
   }

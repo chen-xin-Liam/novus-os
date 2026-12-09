@@ -28,16 +28,41 @@ fn push_bytes(scratch: &mut [u8], spos: &mut usize, b: &[u8]) -> (usize, usize) 
     (start, *spos)
 }
 
+/// Append one byte to the current word, remembering whether it was quoted.
+///
+/// The quoting mask is what lets [`add_arg_with_glob`] tell a wildcard the
+/// user typed from one a `'...'`, `"..."` or `\` turned into a literal, and
+/// it is kept byte-for-byte aligned with `w` so the UTF-8 tail trim in
+/// [`finish_word`] needs no separate bookkeeping.
+fn push_char(
+    w: &mut [u8; WORD_MAX],
+    q: &mut [bool; WORD_MAX],
+    wlen: &mut usize,
+    c: u8,
+    quoted: bool,
+) {
+    if *wlen < WORD_MAX {
+        w[*wlen] = c;
+        q[*wlen] = quoted;
+        *wlen += 1;
+    }
+}
+
 fn add_arg_with_glob(
     shell: &mut Shell,
     word: &[u8],
+    glob: bool,
     scratch: &mut [u8],
     spos: &mut usize,
     offs: &mut [(usize, usize); MAX_ARGS],
     argc: &mut usize,
 ) {
-    let has_glob = word.iter().any(|&b| b == b'*' || b == b'?');
-    if !has_glob {
+    /* `glob` is decided by the tokeniser from the *quoting mask*: a `*` or
+     * `?` the user quoted, or escaped with a backslash, is a literal byte.
+     * Matching on the finished bytes alone made `echo "*"`, `ls 'a*'` and -
+     * far worse - `rm "*.txt"` expand, so a quoted name deleted every file
+     * the pattern happened to match. */
+    if !glob {
         if *argc < MAX_ARGS {
             offs[*argc] = push_bytes(scratch, spos, word);
             *argc += 1;
@@ -57,7 +82,19 @@ fn add_arg_with_glob(
     let mut matched = 0usize;
     if let Some(fd) = fs::opendir(bstr) {
         while let Some(Some(e)) = fs::readdir(fd) {
-            if path::glob_match(pat, e.name().as_bytes()) {
+            let nm = e.name().as_bytes();
+            /* Wildcards never see the two synthetic entries, and (as in every
+             * POSIX shell) a leading dot must be spelled out in the pattern:
+             * "echo *" used to print ".  ..  a.txt" because the VFS walk hands
+             * those names back and "*" matches any run. */
+            let dot = nm.first() == Some(&b'.');
+            if dot && (nm == b"." || nm == b"..") {
+                continue;
+            }
+            if dot && pat.first() != Some(&b'.') {
+                continue;
+            }
+            if path::glob_match(pat, nm) {
                 let mut full = [0u8; super::path::PATH_MAX];
                 let mut fl = 0usize;
                 if !dir.is_empty() {
@@ -81,6 +118,9 @@ fn add_arg_with_glob(
                 matched += 1;
             }
         }
+        /* Every glob expansion opens the directory; the shell lives for the
+         * whole session and the kernel's fd table holds 16 entries. */
+        fs::close(fd);
     }
     if matched > 0 {
         return;
@@ -96,6 +136,8 @@ fn add_arg_with_glob(
 fn finish_word(
     w: &mut [u8; WORD_MAX],
     wlen: &mut usize,
+    q: &[bool; WORD_MAX],
+    saw_quote: &mut bool,
     redir_mode: &mut u8,
     shell: &mut Shell,
     scratch: &mut [u8],
@@ -114,7 +156,17 @@ fn finish_word(
             *wlen = e.valid_up_to();
         }
         if *redir_mode == 0 {
-            add_arg_with_glob(shell, &w[..*wlen], scratch, spos, offs, argc);
+            /* Expand only when a wildcard survived unquoted. */
+            let mut glob = false;
+            let mut k = 0;
+            while k < *wlen {
+                if !q[k] && (w[k] == b'*' || w[k] == b'?') {
+                    glob = true;
+                    break;
+                }
+                k += 1;
+            }
+            add_arg_with_glob(shell, &w[..*wlen], glob, scratch, spos, offs, argc);
         } else {
             let o = push_bytes(scratch, spos, &w[..*wlen]);
             match *redir_mode {
@@ -131,7 +183,16 @@ fn finish_word(
             *b = 0;
         }
         *wlen = 0;
+        *saw_quote = false;
     } else {
+        /* `echo a "" b` must keep the middle field: an empty word that came
+         * from quotes is still an argument, and dropping it silently shifted
+         * every following argument one slot left. */
+        if *saw_quote && *redir_mode == 0 && *argc < MAX_ARGS {
+            offs[*argc] = push_bytes(scratch, spos, b"");
+            *argc += 1;
+        }
+        *saw_quote = false;
         *redir_mode = 0;
     }
 }
@@ -140,7 +201,9 @@ fn finish_word(
 pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -> Cmd<'a> {
     let mut cmd = Cmd::new();
     let mut w = [0u8; WORD_MAX];
+    let mut q = [false; WORD_MAX];
     let mut wlen = 0usize;
+    let mut saw_quote = false;
     let mut in_word = false;
     let mut in_single = false;
     let mut in_double = false;
@@ -162,9 +225,8 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             if c == b'\'' {
                 in_single = false;
                 in_word = true;
-            } else if wlen < WORD_MAX {
-                w[wlen] = c;
-                wlen += 1;
+            } else {
+                push_char(&mut w, &mut q, &mut wlen, c, true);
                 in_word = true;
             }
             i += 1;
@@ -175,24 +237,20 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 in_double = false;
                 in_word = true;
             } else if c == b'$' && i + 1 < len && seg[i + 1] == b'(' {
-                finish_subst(shell, seg, &mut i, &mut w, &mut wlen);
+                finish_subst(shell, seg, &mut i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
                 continue;
             } else if c == b'$' {
-                i = expand_var(shell, seg, i, &mut w, &mut wlen);
+                i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
                 continue;
             } else if c == b'\\' && i + 1 < len {
-                if wlen < WORD_MAX {
-                    w[wlen] = seg[i + 1];
-                    wlen += 1;
-                }
+                push_char(&mut w, &mut q, &mut wlen, seg[i + 1], true);
                 i += 2;
                 in_word = true;
                 continue;
-            } else if wlen < WORD_MAX {
-                w[wlen] = c;
-                wlen += 1;
+            } else {
+                push_char(&mut w, &mut q, &mut wlen, c, true);
                 in_word = true;
             }
             i += 1;
@@ -203,8 +261,8 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
             if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &mut redir_mode, shell, scratch, &mut spos, &mut offs,
-                    &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
                 );
             }
             i += 1;
@@ -212,31 +270,30 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         }
         if c == b'\'' {
             in_single = true;
+            saw_quote = true;
             in_word = true;
             i += 1;
             continue;
         }
         if c == b'"' {
             in_double = true;
+            saw_quote = true;
             in_word = true;
             i += 1;
             continue;
         }
         if c == b'$' {
             if i + 1 < len && seg[i + 1] == b'(' {
-                finish_subst(shell, seg, &mut i, &mut w, &mut wlen);
+                finish_subst(shell, seg, &mut i, &mut w, &mut q, &mut wlen, false);
                 in_word = true;
                 continue;
             }
-            i = expand_var(shell, seg, i, &mut w, &mut wlen);
+            i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, false);
             in_word = true;
             continue;
         }
         if c == b'\\' && i + 1 < len {
-            if wlen < WORD_MAX {
-                w[wlen] = seg[i + 1];
-                wlen += 1;
-            }
+            push_char(&mut w, &mut q, &mut wlen, seg[i + 1], true);
             i += 2;
             in_word = true;
             continue;
@@ -244,9 +301,14 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         if c == b'<' {
             if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &mut redir_mode, shell, scratch, &mut spos, &mut offs,
-                    &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
                 );
+                /* finish_word emptied the word buffer, so the next
+                 * whitespace must not run it again: the empty-word path in
+                 * finish_word clears redir_mode, which silently turned
+                 * "cmd < file" into "cmd file" with no input redirection. */
+                in_word = false;
             }
             redir_mode = 1;
             i += 1;
@@ -255,10 +317,14 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         if c == b'>' {
             if in_word {
                 finish_word(
-                    &mut w, &mut wlen, &mut redir_mode, shell, scratch, &mut spos, &mut offs,
-                    &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
                 );
             }
+            /* Same as '<': drop in_word so the space after ">" cannot
+             * re-enter finish_word with an empty buffer and wipe the
+             * pending redirect ("echo hi > /a" used to print "hi /a"). */
+            in_word = false;
             if i + 1 < len && seg[i + 1] == b'>' {
                 redir_mode = 3;
                 i += 2;
@@ -268,17 +334,14 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             }
             continue;
         }
-        if wlen < WORD_MAX {
-            w[wlen] = c;
-            wlen += 1;
-            in_word = true;
-        }
+        push_char(&mut w, &mut q, &mut wlen, c, false);
+        in_word = true;
         i += 1;
     }
     if in_word {
         finish_word(
-            &mut w, &mut wlen, &mut redir_mode, shell, scratch, &mut spos, &mut offs, &mut argc,
-            &mut in_off, &mut out_off, &mut append_flag,
+            &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch, &mut spos,
+            &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
         );
     }
 
@@ -298,7 +361,16 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
 
 /// Run `$(...)` starting at a `$` that precedes `(`; advances `i` past the
 /// closing `)`. The result is appended to `w`.
-fn finish_subst(shell: &mut Shell, seg: &[u8], i: &mut usize, w: &mut [u8; WORD_MAX], wlen: &mut usize) {
+#[allow(clippy::too_many_arguments)]
+fn finish_subst(
+    shell: &mut Shell,
+    seg: &[u8],
+    i: &mut usize,
+    w: &mut [u8; WORD_MAX],
+    q: &mut [bool; WORD_MAX],
+    wlen: &mut usize,
+    quoted: bool,
+) {
     let start = *i;
     let mut depth = 1usize;
     let mut j = start + 2;
@@ -322,24 +394,32 @@ fn finish_subst(shell: &mut Shell, seg: &[u8], i: &mut usize, w: &mut [u8; WORD_
         if dlen > 0 && cap.buf[dlen - 1] == b'\n' {
             dlen -= 1;
         }
+        /* A substitution inside quotes feeds literal text; unquoted it is
+         * still eligible for wildcard expansion, exactly like a POSIX shell
+         * (the result is not field-split here - see the module header). */
         let mut k = 0;
         while k < dlen && *wlen < WORD_MAX {
-            w[*wlen] = cap.buf[k];
-            *wlen += 1;
+            push_char(w, q, wlen, cap.buf[k], quoted);
             k += 1;
         }
         *i = j + 1;
     } else {
-        if *wlen < WORD_MAX {
-            w[*wlen] = b'$';
-            *wlen += 1;
-        }
+        push_char(w, q, wlen, b'$', quoted);
         *i = start + 1;
     }
 }
 
 /// Expand `$NAME` starting at a `$`; advances `i` past the name.
-fn expand_var(shell: &mut Shell, seg: &[u8], i: usize, w: &mut [u8; WORD_MAX], wlen: &mut usize) -> usize {
+#[allow(clippy::too_many_arguments)]
+fn expand_var(
+    shell: &mut Shell,
+    seg: &[u8],
+    i: usize,
+    w: &mut [u8; WORD_MAX],
+    q: &mut [bool; WORD_MAX],
+    wlen: &mut usize,
+    quoted: bool,
+) -> usize {
     let mut j = i + 1;
     let len = seg.len();
     while j < len && is_var_char(seg[j]) {
@@ -348,19 +428,15 @@ fn expand_var(shell: &mut Shell, seg: &[u8], i: usize, w: &mut [u8; WORD_MAX], w
     if j > i + 1 {
         let name = &seg[i + 1..j];
         if let Some(val) = shell.get_var(name) {
-            let mut k = 0;
-            while k < val.len() && *wlen < WORD_MAX {
-                w[*wlen] = val[k];
-                *wlen += 1;
-                k += 1;
+            /* "$var" must not glob; $var still may, so the flag travels
+             * with the byte instead of being re-guessed later. */
+            for &b in val.iter() {
+                push_char(w, q, wlen, b, quoted);
             }
         }
         j
     } else {
-        if *wlen < WORD_MAX {
-            w[*wlen] = b'$';
-            *wlen += 1;
-        }
+        push_char(w, q, wlen, b'$', quoted);
         i + 1
     }
 }
