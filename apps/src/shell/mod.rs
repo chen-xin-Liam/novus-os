@@ -66,6 +66,36 @@ impl Sink for Capture {
     }
 }
 
+/// Output redirected to a file, written as it is produced.
+///
+/// `> file` used to run the command into a 4 KiB [`Capture`] and then write
+/// that buffer out: `ls > list.txt` was fine, but `cat big.bin > copy.bin`
+/// produced a 4 KiB copy of a larger file and reported success, and `>>`
+/// inherited the same ceiling. Streaming to the descriptor the redirection
+/// opened removes both the cap and the second copy; the Sink stays tiny
+/// because [`fs::write_all`] already splits into kernel-sized writes.
+pub struct FileSink {
+    fd: u64,
+    ok: bool,
+}
+
+impl FileSink {
+    pub fn new(fd: u64) -> FileSink {
+        FileSink { fd, ok: true }
+    }
+    pub fn ok(&self) -> bool {
+        self.ok
+    }
+}
+
+impl Sink for FileSink {
+    fn write(&mut self, data: &[u8]) {
+        if self.ok && !fs::write_all(self.fd, data) {
+            self.ok = false;
+        }
+    }
+}
+
 /// One parsed command (a pipeline stage): its argument vector, which points
 /// into the scratch buffer passed to [`parse::parse_command`], and any
 /// redirections attached to it.
@@ -406,9 +436,42 @@ impl Shell {
             };
 
             if is_last && cmd.redir_out.is_some() {
-                let mut cap = Capture::new();
-                status = cmds::run(self, &cmd, stdin, &mut cap);
-                self.write_file(cmd.redir_out.unwrap(), &cap.buf[..cap.len], cmd.append);
+                /* Stream straight into the file. A missing target is reported
+                 * here instead of being swallowed as an empty write_file. */
+                let mut abs = [0u8; PATH_MAX];
+                let an = self.abs_path(cmd.redir_out.unwrap(), &mut abs);
+                if an == 0 {
+                    out.write(b"nsh: redirect: path too long\n");
+                    return 1;
+                }
+                let ap = to_str(&abs[..an]);
+                if !cmd.append {
+                    let _ = fs::unlink(ap);
+                }
+                match fs::open(ap, true) {
+                    None => {
+                        out.write(b"nsh: redirect: cannot open ");
+                        out.write(ap.as_bytes());
+                        out.write(b"\n");
+                        return 1;
+                    }
+                    Some(fd) => {
+                        if cmd.append && fs::lseek(fd, 0, fs::SEEK_END) < 0 {
+                            fs::close(fd);
+                            out.write(b"nsh: redirect: cannot seek ");
+                            out.write(ap.as_bytes());
+                            out.write(b"\n");
+                            return 1;
+                        }
+                        let mut fsink = FileSink::new(fd);
+                        status = cmds::run(self, &cmd, stdin, &mut fsink);
+                        fs::close(fd);
+                        if !fsink.ok() {
+                            out.write(b"nsh: redirect: write failed\n");
+                            status = 1;
+                        }
+                    }
+                }
             } else if is_last {
                 status = cmds::run(self, &cmd, stdin, out);
             } else {
@@ -433,12 +496,21 @@ impl Shell {
             Some(f) => f,
             None => return 0,
         };
+        /* The descriptor table holds TASK_FD_MAX entries per task and the
+         * shell never exits, so every open that is not closed again is one
+         * step towards "ls stopped printing anything". Before this the fd
+         * was simply dropped here: a dozen cats or a glob per command
+         * exhausted the table and the terminal looked dead. */
         let size = match fs::stat(ap) {
             Some(st) => st.size as usize,
-            None => return 0,
+            None => {
+                fs::close(fd);
+                return 0;
+            }
         };
         let want = size.min(buf.len());
         let got = fs::read(fd, &mut buf[..want]);
+        fs::close(fd);
         if got < 0 {
             0
         } else {
@@ -463,22 +535,26 @@ impl Shell {
                 Some(f) => f,
                 None => return false,
             };
-            let w = fs::write(fd, data);
-            w >= 0
+            let ok = fs::write_all(fd, data);
+            fs::close(fd);
+            ok
         } else {
-            // Concatenate: read the old content, then write old+new.
-            let mut old = [0u8; 4096];
-            let old_n = self.read_file(path, &mut old);
-            fs::unlink(ap);
+            /* Append is a seek, not a re-read. The old code read the previous
+             * content into one 4 KiB buffer, deleted the file and wrote the
+             * copy back: everything past the first block of the file was
+             * dropped, and appending a file to itself did not work at all.
+             * open() does not truncate, so seek to the end and write there. */
             let fd = match fs::open(ap, true) {
                 Some(f) => f,
                 None => return false,
             };
-            if old_n > 0 && fs::write(fd, &old[..old_n]) < 0 {
+            if fs::lseek(fd, 0, fs::SEEK_END) < 0 {
+                fs::close(fd);
                 return false;
             }
-            let w = fs::write(fd, data);
-            w >= 0
+            let ok = fs::write_all(fd, data);
+            fs::close(fd);
+            ok
         }
     }
 }

@@ -81,6 +81,9 @@ fn add_arg_with_glob(
                 matched += 1;
             }
         }
+        /* Every glob expansion opens the directory; the shell lives for the
+         * whole session and the kernel's fd table holds 16 entries. */
+        fs::close(fd);
     }
     if matched > 0 {
         return;

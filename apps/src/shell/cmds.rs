@@ -185,6 +185,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
                                 ec += 1;
                             }
                         }
+                        /* One descriptor per listing; without this the shell's
+                         * 16-entry table filled after about a dozen `ls` and
+                         * every later file command failed with no message. */
+                        fs::close(fd);
                         for ei in 0..ec {
                             let (nm, mode, l) = entries[ei];
                             if long {
@@ -283,16 +287,40 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        if r == 0 {
-            puts(out, "cat: ");
-            putb(out, a);
-            puts(out, ": no such file\n");
-            status = 1;
-        } else {
-            out.write(&buf[..r]);
+        let mut absp = [0u8; PATH_MAX];
+        let an = shell.abs_path(a, &mut absp);
+        let ap = to_str(&absp[..an]);
+        /* Stream instead of handing the whole file to one 4 KiB buffer: `cat`
+         * printed only the first block of anything larger, and `cat big >
+         * copy` therefore produced a truncated copy while claiming success.
+         * A file that exists but is empty is not "no such file" either. */
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": no such file\n");
+                status = 1;
+                continue;
+            }
+        };
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                fs::close(fd);
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": read error\n");
+                status = 1;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            out.write(&buf[..r as usize]);
         }
+        fs::close(fd);
     }
     status
 }
@@ -419,6 +447,10 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
                     let cap = to_str(&cab[..cn]);
                     remove_recursive(shell, cap, &child[..cl], out, status);
                 }
+                /* Close before unlinking, and never leave the listing open:
+                 * `rm -r` walks one directory per level and the shell's table
+                 * is 16 entries in total. */
+                fs::close(fd);
             }
             if !fs::unlink(ap) && *status == 0 {
                 puts(out, "rm: cannot remove directory: ");
@@ -542,7 +574,16 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
-fn copy_file(shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+    if src == dst {
+        puts(out, "cp: '");
+        putb(out, src.as_bytes());
+        puts(out, "' and '");
+        putb(out, dst.as_bytes());
+        puts(out, "' are the same file\n");
+        *status = 1;
+        return;
+    }
     let fd = match fs::open(src, false) {
         Some(f) => f,
         None => {
@@ -551,21 +592,50 @@ fn copy_file(shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &m
             return;
         }
     };
-    let size = match fs::stat(src) {
-        Some(s) => s.size as usize,
+    /* Stream the file through a fixed buffer. This used to read once into a
+     * single 4 KiB buffer and write that: `cp` copied the first block of any
+     * larger file and reported success, which is silent data loss on a
+     * command people trust to make a backup. Both descriptors are closed on
+     * every path - the shell lives for the whole session and the kernel's
+     * table holds 16 of them. */
+    /* open() does not truncate, so a shorter copy over an existing name would
+     * leave the old tail behind; the VFS has no truncate, hence the unlink. */
+    let _ = fs::unlink(dst);
+    let d_fd = match fs::open(dst, true) {
+        Some(f) => f,
         None => {
+            fs::close(fd);
+            puts(out, "cp: cannot create: ");
+            putb(out, dst.as_bytes());
+            putc(out, b'\n');
             *status = 1;
             return;
         }
     };
-    let mut buf = [0u8; 4096];
-    let want = size.min(buf.len());
-    let got = fs::read(fd, &mut buf[..want]);
-    if got < 0 {
-        *status = 1;
-        return;
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut ok = true;
+
+    loop {
+        let n = fs::read(fd, &mut buf);
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if !fs::write_all(d_fd, &buf[..n as usize]) {
+            ok = false;
+            break;
+        }
     }
-    shell.write_file(dst.as_bytes(), &buf[..got as usize], false);
+    fs::close(fd);
+    fs::close(d_fd);
+    if !ok {
+        *status = 1;
+        puts(out, "cp: write failed\n");
+        let _ = fs::unlink(dst);
+    }
 }
 
 fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
@@ -599,6 +669,7 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     let dap = to_str(&cdst_abs[..dn]);
                     copy_recursive(shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
                 }
+                fs::close(fd);
             }
         }
         Some(_) => copy_file(shell, src_ap, dst_ap, out, status),
@@ -1333,6 +1404,7 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
                     let cap = to_str(&cab[..cn]);
                     tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
                 }
+                fs::close(fd);
             }
         }
         _ => {}

@@ -920,7 +920,14 @@ fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize>
 }
 
 fn copy_file(src: &str, dst: &str) -> bool {
+    if src == dst {
+        return false;
+    }
     let Some(sf) = fs::open(src, false) else { return false };
+    /* open() does not truncate and the VFS has no truncate call, so pasting a
+     * short file over a longer one used to keep the old tail: the copy looked
+     * successful and the file was corrupt. Drop the destination first. */
+    let _ = fs::unlink(dst);
     let Some(df) = fs::open(dst, true) else {
         fs::close(sf);
         return false;
