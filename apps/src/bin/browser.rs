@@ -206,11 +206,24 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
         response_cap: out.len() as u32,
     };
 
-    if host.len() >= 128 || path.len() >= 192 {
+    /* RFC 3986 3.3: the path may be empty and the query is the part that starts
+     * with '?'. "http://host?q=1" therefore has an empty path and a query, and
+     * split_url() hands it over as "?q=1". The request line needs an absolute
+     * path, so the query is put behind the root: "GET /?q=1 HTTP/1.1". Without
+     * the slash the line was "GET ?q=1 HTTP/1.1", which no server accepts. */
+    let add_slash = !path.starts_with('/');
+    let plen = path.len() + if add_slash { 1 } else { 0 };
+
+    if host.len() >= 128 || plen >= 192 {
         return -2;
     }
     req.host[..host.len()].copy_from_slice(host.as_bytes());
-    req.path[..path.len()].copy_from_slice(path.as_bytes());
+    if add_slash {
+        req.path[0] = b'/';
+        req.path[1..1 + path.len()].copy_from_slice(path.as_bytes());
+    } else {
+        req.path[..path.len()].copy_from_slice(path.as_bytes());
+    }
     /* One line per request on the app side too: the kernel's own `[HTTP]`
      * lines only exist once the request reaches the service entry, so a
      * request that dies on the way there (a lookup that failed, an inbox with
@@ -268,7 +281,12 @@ fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
 
 fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     let (rest, tls, dport) = strip_scheme(url)?;
-    let end = rest.find('/').unwrap_or(rest.len());
+    /* The authority ends at the first '/', '?' or '#' (RFC 3986 3.2). Splitting
+     * on '/' alone left the query inside the host name: "http://host?q=1" asked
+     * DNS for a machine called "host?q=1", and a port that followed the host
+     * ("http://h:80?q=1") only failed the digit check, so a perfectly legal
+     * address never left the machine. */
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
     let auth = &rest[..end];
     let path = if end < rest.len() { &rest[end..] } else { "/" };
     /* A fragment is client-side state, not part of the request target: a
