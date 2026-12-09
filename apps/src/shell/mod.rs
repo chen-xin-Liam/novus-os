@@ -32,6 +32,11 @@ pub const SCRATCH: usize = 1536;
 pub const WORD_MAX: usize = 256;
 pub const VAR_MAX: usize = 32;
 pub const HIST_MAX: usize = 64;
+/// Longest command line kept in the history ring. It matches the interactive
+/// input limit (nsh's `INPUT_MAX`), so a recalled entry is the line that was
+/// typed instead of a prefix of it: at 128 a 150-character command came back
+/// through Up-arrow already cut, and running it did something else.
+pub const HIST_LINE_MAX: usize = 192;
 /// How many aliases may be expanded on the way to one command. Eight is more
 /// than any real chain and still bounded, so a ring of aliases reports itself
 /// instead of running until the stack is gone.
@@ -301,7 +306,7 @@ pub struct Shell {
     aexp_name: [[u8; 16]; SHELL_AEXP_MAX],
     aexp_nlen: [usize; SHELL_AEXP_MAX],
     aexp_count: usize,
-    hist: [[u8; 128]; HIST_MAX],
+    hist: [[u8; HIST_LINE_MAX]; HIST_MAX],
     hist_len: [usize; HIST_MAX],
     hcount: usize,
     sdepth: usize,
@@ -336,7 +341,7 @@ impl Shell {
             aexp_name: [[0u8; 16]; SHELL_AEXP_MAX],
             aexp_nlen: [0usize; SHELL_AEXP_MAX],
             aexp_count: 0,
-            hist: [[0u8; 128]; HIST_MAX],
+            hist: [[0u8; HIST_LINE_MAX]; HIST_MAX],
             hist_len: [0usize; HIST_MAX],
             hcount: 0,
             sdepth: 0,
@@ -506,16 +511,29 @@ impl Shell {
             self.hcount += 1;
             i
         } else {
-            // Shift the ring down by one (cheap: HIST_MAX is small).
+            /* Shift the ring down by one (cheap: HIST_MAX is small). The
+             * length array has to move with the text: shifting only `hist`
+             * left every entry after the first wrap reporting the length of
+             * the command that used to sit one slot earlier, so `history`
+             * printed truncated lines - or, when the stale length was longer,
+             * the leftover tail of an older command - and Up-arrow recalled
+             * that same mangled line to run again. */
             for k in 1..HIST_MAX {
                 self.hist[k - 1] = self.hist[k];
+                self.hist_len[k - 1] = self.hist_len[k];
             }
             HIST_MAX - 1
         };
         /* Record the real length: callers index the entry as a byte slice,
-         * and a full 128-byte array would hand them trailing zeros. */
-        let n = fit_bytes(line, 128);
+         * and a full HIST_LINE_MAX array would hand them trailing zeros. */
+        let n = fit_bytes(line, HIST_LINE_MAX);
         self.hist[i][..n].copy_from_slice(&line[..n]);
+        /* Clear what the slot held before. A shorter command must not be
+         * followed by the tail of the longer one it replaced if any length
+         * ever disagrees with the text again. */
+        for b in self.hist[i][n..].iter_mut() {
+            *b = 0;
+        }
         self.hist_len[i] = n;
     }
 
