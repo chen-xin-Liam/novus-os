@@ -178,9 +178,18 @@ static UINT32    g_kt_stage; /* 0 idle, 1 at A, 2 at B, 3 at C */
 static UINT32    g_kt_n;
 static UINT32    g_kt_lost;
 static UINT32    g_kt_fast;  /* presses answered within one slice */
+static UINT32    g_kt_win;   /* window the pending keystroke went to */
+static UINT32    g_kt_skip;  /* invalidates from other windows, not ours */
 static UINT32    g_kt_d1;    /* worst A->B */
 static UINT32    g_kt_d2;    /* worst B->C */
 static UINT32    g_kt_d3;    /* worst C->D */
+/* One-shot probe for the stage between B and C: the ladder only says how long
+ * the whole client half took, and "the client woke late" and "the client woke
+ * at once and then spent a second building its list" need different fixes.
+ * These two stamps bracket the wake itself. */
+static UINT32    g_key_t_b;
+static UINT32    g_key_t_first;
+static UINT64    g_key_t_pid;
 static UINT32    g_next_stats;
 static UINT32    g_full_log;
 /* Client-window IME mode: 0 passes keys straight through (English), 1
@@ -359,6 +368,14 @@ void nwm_key_backlog_flush(void) {
                   &g_key_backlog[g_key_head], sizeof(nwm_ev_key_t));
     if (rc != IPC_OK) {
       return;
+    }
+    /* A parked key reaches the client here, not in deliver_key(): stamp the
+     * ladder's B stage now so the measured latency covers the wait the user
+     * actually saw instead of timing out as a lost press. */
+    if (g_kt_stage == 1u) {
+      g_kt_b = (UINT32)sched_ticks();
+      g_kt_win = g_key_backlog[g_key_head].win;
+      g_kt_stage = 2u;
     }
     g_key_head = (g_key_head + 1u) % NWM_KEY_BACKLOG;
     g_key_count--;
@@ -1507,6 +1524,9 @@ static UINT32 g_diag_paint;
  * arrive before any repaint, so a fixed small budget keeps them readable
  * even after the serial port has gone quiet. */
 static UINT32 g_diag_key;
+/* Own budget for the B->first-request probe so it cannot use up the key
+ * lines that say which window a press went to. */
+static UINT32 g_diag_kt;
 /* Requests a client sends while the pulse for its keystroke is running: the
  * first frame after a key must show up here, so a missing one tells the two
  * halves of the path apart. */
@@ -1531,9 +1551,18 @@ static UINT32 g_diag_reqs;
     ack(m, r.win, st);
     return;
   }
+  /* Ladder stage C must be this client's own reaction. Any window may
+   * invalidate at any time - the settings page repaints once a second just
+   * to pick up a theme change - and an unowned stage C makes the reported
+   * "key -> repaint" latency measure whichever window happened to blink
+   * first, not the one that received the key. */
   if (g_kt_stage == 2u) {
-    g_kt_c = (UINT32)sched_ticks();
-    g_kt_stage = 3u;
+    if (r.win == g_kt_win) {
+      g_kt_c = (UINT32)sched_ticks();
+      g_kt_stage = 3u;
+    } else {
+      g_kt_skip++;
+    }
   }
   first = w->shape_n == 0 && w->text_n == 0;
   /* An idle client re-opens a frame - CLEAR, nothing drawn, INVALIDATE -
@@ -2038,7 +2067,25 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
       g_key_sent++;
       if (g_kt_stage == 1u) {
         g_kt_b = (UINT32)sched_ticks();
+        g_kt_win = w->id;
         g_kt_stage = 2u;
+      }
+      /* Arm the B->first-request probe for this client, on both ends: the
+       * WM records when it *takes* the first request, the kernel records
+       * when the client *sends* it. */
+      g_key_t_b = (UINT32)sched_ticks();
+      g_key_t_pid = w->owner;
+      g_key_t_first = 0u;
+      ipc_probe_sender(w->owner);
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] B win=");
+        kputs_hex(w->id);
+        kputs(" pid=");
+        kputs_hex(w->owner);
+        kputs(" t=");
+        kputs_hex(g_key_t_b);
+        kputs("\n");
       }
       g_diag_pid = w->owner;
       g_diag_left = 300;
@@ -2412,6 +2459,17 @@ static void pump(void) {
    * showed its new content. 96 per tick finishes the same frame in three
    * ticks while staying far below the tick budget. */
   while (n < 96u && ipc_try_recv(g_port, &msg) >= 0) {
+    if (g_key_t_first == 0u && msg.hdr.sender == g_key_t_pid) {
+      g_key_t_first = 1u;
+      if (g_diag_kt < 20u) {
+        g_diag_kt++;
+        kputs("[NWK] woken dt=");
+        kputs_hex((UINT64)((UINT32)sched_ticks() - g_key_t_b));
+        kputs(" type=");
+        kputs_hex(msg.hdr.type);
+        kputs("\n");
+      }
+    }
     if (NWM_DIAG && g_diag_left != 0u && msg.hdr.sender == g_diag_pid &&
         g_diag_reqs < 80u) {
       g_diag_reqs++;
@@ -2473,6 +2531,11 @@ static void sweep_owners(void) {
     kputs_hex(g_kt_d3);
     kputs(" kl=");
     kputs_hex(g_kt_lost);
+    /* Invalidates ignored because they came from a window other than the one
+     * holding the pending key. A large kx next to a large kc used to mean
+     * the reported latency was that other window's periodic repaint. */
+    kputs(" kx=");
+    kputs_hex(g_kt_skip);
     /* Presses whose client came back within one scheduler slice. The worst
      * case alone cannot tell "every key takes a second" from "one key hit a
      * full-window repaint", and that is the difference between a slow client
@@ -2638,7 +2701,12 @@ void nwm_tick(void) {
       g_kt_a = kt;
       g_kt_stage = 1u;
     }
-  } else if (g_kt_stage >= 2u && ((UINT32)sched_ticks() - g_kt_b) > 400u) {
+  } else if ((g_kt_stage == 1u && ((UINT32)sched_ticks() - g_kt_a) > 400u) ||
+             (g_kt_stage >= 2u && ((UINT32)sched_ticks() - g_kt_b) > 400u)) {
+    /* Stage 1 needs the same deadline: a key the client's queue refused and
+     * the backlog has not drained is parked, and without a timeout the
+     * ladder sits in stage 1 for the rest of the session, so no later
+     * keystroke is ever measured again. */
     g_kt_lost++;
     g_kt_stage = 0u;
   }
@@ -2777,6 +2845,12 @@ void nwm_tick(void) {
           g_kt_d1 = kt_d;
         }
         kt_d = g_kt_c - g_kt_b;
+        if (g_diag_kt < 20u) {
+          g_diag_kt++;
+          kputs("[NWK] C dt=");
+          kputs_hex(kt_d);
+          kputs("\n");
+        }
         if (kt_d <= 8u) {
           g_kt_fast++;
         }
@@ -3010,12 +3084,17 @@ void nwm_init(void) {
   g_key_sent = 0;
   g_key_parked = 0;
   g_key_flushed = 0;
+  g_kt_stage = 0;
+  g_kt_win = 0;
+  g_kt_skip = 0;
+  g_key_t_first = 1u;
   g_frames = 0;
   g_frames_dropped = 0;
   g_paints = 0;
   g_diag_frame = 0;
   g_diag_paint = 0;
   g_diag_key = 0;
+  g_diag_kt = 0;
   g_liveness_tick = 0;
   g_key_flash = 0;
   g_key_flash_win = -1;

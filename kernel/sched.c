@@ -246,6 +246,8 @@ static task_t *task_find_free(void) {
  * attributed. */
 static UINT32       g_wlat_max;
 static const char  *g_wlat_name = "?";
+/* Bounded diagnostics for a wake that found its owner parked elsewhere. */
+static UINT32       g_wake_miss;
 
 UINT32 sched_wake_latency_take(void) {
   UINT32 v = g_wlat_max;
@@ -1023,6 +1025,7 @@ void sched_park(UINT64 port, UINT32 timeout_ticks) {
 
 void sched_wake_port(UINT64 port) {
   UINT32 i;
+  UINT32 hit = 0;
 
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     task_t *t = &g_tasks[i];
@@ -1035,6 +1038,33 @@ void sched_wake_port(UINT64 port) {
       t->ready_tick = (UINT32)g_ticks;
       t->woken = 1;
       g_need_resched = 1;
+      hit = 1;
+    }
+  }
+  /* A message nobody was waiting for is normal (the client had not parked
+   * yet) and the receiver picks it up on its next receive. A message sent to
+   * a port whose owner *is* parked on something else is not: the owner then
+   * sits on the old park until its deadline, which is the difference between
+   * "the client repaints at once" and "the client repaints a second later".
+   * Name the mismatch instead of leaving it to be guessed from latency. */
+  if (hit == 0u && g_wake_miss < 16u) {
+    for (i = 0; i < SCHED_MAX_TASKS; i++) {
+      task_t *t = &g_tasks[i];
+
+      /* The inbox of a task is its pid, so this is the owner the sender
+       * meant. Only a parked-on-something-else owner is a defect; a busy
+       * owner simply drains the queue itself on its next receive. */
+      if (t->pid == port && t->state == TASK_BLOCKED && t->wait_port != 0u) {
+        g_wake_miss++;
+        kputs("[SCHED] wake miss port=");
+        kputs_hex(port);
+        kputs(" waiter=");
+        kputs(t->name);
+        kputs(" on=");
+        kputs_hex(t->wait_port);
+        kputs("\n");
+        break;
+      }
     }
   }
 }

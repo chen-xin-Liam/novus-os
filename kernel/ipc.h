@@ -149,4 +149,10 @@ void ipc_note_late_delivery(void);
 void ipc_dump_ports(void);
 void ipc_selftest(void);
 
+/* Timestamp the next messages one task sends. The keystroke ladder measures
+ * when the WM *takes* a client's first request; this measures when the
+ * client *hands it over*, which is the only way to tell "the client did
+ * nothing for a second" from "the WM did not look for a second". */
+void ipc_probe_sender(UINT64 pid);
+
 #endif /* NOVUS_IPC_H */

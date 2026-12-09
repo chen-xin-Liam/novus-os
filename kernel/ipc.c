@@ -30,6 +30,10 @@ typedef struct {
 
 static ipc_port_t  g_ports[IPC_MAX_PORTS];
 static ipc_stats_t g_stats;
+/* Sender-side keystroke probe: which task to timestamp and how many lines
+ * are left. See ipc_probe_sender(). */
+static UINT64      g_probe_sender;
+static UINT32      g_probe_left;
 static UINT64      g_next_id = IPC_PORT_BASE;
 
 /* FNV-1a over the fields the kernel owns plus the payload. Cheap, and it
@@ -217,6 +221,14 @@ int ipc_send(UINT64 dst_port, UINT64 sender, UINT16 type, UINT16 flags,
   ipc_msg_t  *m;
   UINT32      next;
 
+  if (g_probe_left != 0u && sender == g_probe_sender) {
+    g_probe_left--;
+    kputs("[IPS] send type=");
+    kputs_hex(type);
+    kputs(" t=");
+    kputs_hex(sched_ticks());
+    kputs("\n");
+  }
   if (p == 0) {
     return IPC_ENOENT;
   }
@@ -362,6 +374,13 @@ const ipc_stats_t *ipc_stats(void) { return &g_stats; }
  * machine where it happens often is visible in the stats line instead of
  * looking like a slow client. */
 void ipc_note_late_delivery(void) { g_stats.late++; }
+
+/* One task at a time; the next key re-arms it. Bounded so a chatty client
+ * cannot flood the serial line. */
+void ipc_probe_sender(UINT64 pid) {
+  g_probe_sender = pid;
+  g_probe_left = 40u;
+}
 
 /* ---- self test --------------------------------------------------------- */
 
