@@ -25,17 +25,60 @@ fn emit_line(fd: u64, start: i64, end: i64, out: &mut dyn Sink) -> Result<(), ()
     Ok(())
 }
 
+/// Options `grep` understands. One struct so the file walk, the in-memory
+/// pipeline buffer and the `-c` counter all select lines the same way.
+#[derive(Clone, Copy, Default)]
+struct GrepFlags {
+    insensitive: bool,
+    number: bool,
+    count: bool,
+    invert: bool,
+}
+
+impl GrepFlags {
+    /// `-v` inverts the decision; everything else is unchanged.
+    fn selects(&self, contains_needle: bool) -> bool {
+        contains_needle != self.invert
+    }
+}
+
+/// Decimal output without allocating - the shell has no allocator and every
+/// other builtin writes digits by hand as well.
+fn emit_num(out: &mut dyn Sink, mut v: u64) {
+    let mut d = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        d[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    if n == 0 {
+        out.write(b"0");
+        return;
+    }
+    while n > 0 {
+        n -= 1;
+        out.write(&d[n..n + 1]);
+    }
+}
+
 /// Print one matched line, prefixed with `label` when the caller is searching
-/// more than one file (the usual `name:line` shape).
+/// more than one file (the usual `name:line` shape) and with `lineno` under
+/// `-n`.
 fn emit_match(
     fd: u64,
     start: i64,
     end: i64,
     label: Option<&[u8]>,
+    lineno: Option<u64>,
     out: &mut dyn Sink,
 ) -> Result<(), ()> {
     if let Some(l) = label {
         out.write(l);
+        out.write(b":");
+    }
+    if let Some(n) = lineno {
+        emit_num(out, n);
         out.write(b":");
     }
     emit_line(fd, start, end, out)?;
@@ -43,13 +86,40 @@ fn emit_match(
     Ok(())
 }
 
+/// Record one selected line: bump the counters and echo the line unless `-c`
+/// asked for numbers only. Returns true when the line was actually written,
+/// because only that path moves the read cursor (it seeks back to re-read the
+/// line) and the caller has to restore it.
+#[allow(clippy::too_many_arguments)]
+fn take_line(
+    fd: u64,
+    start: i64,
+    end: i64,
+    label: Option<&[u8]>,
+    flags: GrepFlags,
+    lineno: u64,
+    any: &mut bool,
+    count: &mut usize,
+    out: &mut dyn Sink,
+) -> Result<bool, ()> {
+    *count += 1;
+    *any = true;
+    if flags.count {
+        return Ok(false);
+    }
+    let num = if flags.number { Some(lineno) } else { None };
+    emit_match(fd, start, end, label, num, out)?;
+    Ok(true)
+}
+
 fn grep_file(
     fd: u64,
     label: Option<&[u8]>,
     needle: &[u8],
-    insensitive: bool,
+    flags: GrepFlags,
     out: &mut dyn Sink,
-) -> Result<bool, ()> {
+) -> Result<(bool, usize), ()> {
+    let insensitive = flags.insensitive;
     let mut pattern = [0; WORD_MAX];
     if needle.len() > pattern.len() {
         return Err(());
@@ -76,6 +146,8 @@ fn grep_file(
     let mut start = 0i64;
     let mut pos = 0i64;
     let mut any = false;
+    let mut count = 0usize;
+    let mut lineno = 1u64;
     let mut hit = pattern.is_empty();
     matched = 0;
     loop {
@@ -84,22 +156,22 @@ fn grep_file(
             return Err(());
         }
         if n == 0 {
-            if pos > start && hit {
-                emit_match(fd, start, pos, label, out)?;
-                any = true;
+            if pos > start && flags.selects(hit) {
+                take_line(fd, start, pos, label, flags, lineno, &mut any, &mut count, out)?;
             }
-            return Ok(any);
+            return Ok((any, count));
         }
         let resume = pos + n;
         let mut reread = false;
         for &byte in &buf[..n as usize] {
             pos += 1;
             if byte == b'\n' {
-                if hit {
-                    emit_match(fd, start, pos, label, out)?;
-                    reread = true;
-                    any = true;
+                if flags.selects(hit) {
+                    reread |= take_line(
+                        fd, start, pos, label, flags, lineno, &mut any, &mut count, out,
+                    )?;
                 }
+                lineno += 1;
                 start = pos;
                 matched = 0;
                 hit = pattern.is_empty();
@@ -151,33 +223,88 @@ fn contains(line: &[u8], needle: &[u8], insensitive: bool) -> bool {
 /// once, and print it from the remembered start. Lines are bounded by the
 /// buffer itself, and a producer that had to cut its output reports that on
 /// its own, so nothing is silently shortened here either.
-fn grep_mem(data: &[u8], needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> bool {
+fn grep_mem(data: &[u8], needle: &[u8], flags: GrepFlags, out: &mut dyn Sink) -> (bool, usize) {
     let mut any = false;
+    let mut count = 0usize;
+    let mut lineno = 1u64;
     let mut start = 0usize;
     for (i, &byte) in data.iter().enumerate() {
         if byte == b'\n' {
-            if contains(&data[start..i], needle, insensitive) {
-                out.write(&data[start..i]);
-                out.write(b"\n");
-                any = true;
-            }
+            mem_line(&data[start..i], needle, flags, lineno, &mut any, &mut count, out);
+            lineno += 1;
             start = i + 1;
         }
     }
-    if start < data.len() && contains(&data[start..], needle, insensitive) {
-        out.write(&data[start..]);
-        out.write(b"\n");
-        any = true;
+    if start < data.len() {
+        mem_line(&data[start..], needle, flags, lineno, &mut any, &mut count, out);
     }
-    any
+    (any, count)
+}
+
+/// One already-buffered line, under the same `-c`/`-n`/`-v` rules the file
+/// walk uses.
+fn mem_line(
+    text: &[u8],
+    needle: &[u8],
+    flags: GrepFlags,
+    lineno: u64,
+    any: &mut bool,
+    count: &mut usize,
+    out: &mut dyn Sink,
+) {
+    if !flags.selects(contains(text, needle, flags.insensitive)) {
+        return;
+    }
+    *count += 1;
+    *any = true;
+    if flags.count {
+        return;
+    }
+    if flags.number {
+        emit_num(out, lineno);
+        out.write(b":");
+    }
+    out.write(text);
+    out.write(b"\n");
 }
 
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Options come first, and every one of them has to be understood.
+     *
+     * This parser used to look at `argv[1]` for `-i` and nothing else, so any
+     * other option fell through and was taken as the *pattern*: `grep -n beta
+     * f1.txt` searched the two characters "-n" for a file called "beta" and
+     * reported `grep: beta: cannot open file`, which blames the wrong operand
+     * and silently answers a question nobody asked. `-c` and `-v` failed the
+     * same way. Recognise the switches, combine them (`-in`), honour `--`,
+     * and reject what is left instead of reinterpreting it. */
+    let mut flags = GrepFlags::default();
     let mut index = 1;
-    let mut insensitive = false;
-    if cmd.argc > 1 && cmd.argv[1] == b"-i" {
-        insensitive = true;
-        index = 2;
+    while index < cmd.argc {
+        let a = cmd.argv[index];
+        if a == b"--" {
+            index += 1;
+            break;
+        }
+        if a.len() < 2 || a[0] != b'-' {
+            break;
+        }
+        for &f in &a[1..] {
+            match f {
+                b'i' => flags.insensitive = true,
+                b'n' => flags.number = true,
+                b'c' => flags.count = true,
+                b'v' => flags.invert = true,
+                _ => {
+                    out.write(b"grep: invalid option -- '");
+                    out.write(&[f]);
+                    out.write(b"'\n");
+                    out.write(b"usage: grep [-i] [-n] [-c] [-v] <text> [file...]\n");
+                    return 2;
+                }
+            }
+        }
+        index += 1;
     }
     /* `grep <text>` reads standard input, which is what every pipeline
      * expects: `cat log | grep SCHED` used to answer "usage: grep ..." and
@@ -185,7 +312,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
      * a file first. Files are optional and may be several; with more than one
      * the matched line is prefixed with its file name, as elsewhere. */
     if cmd.argc <= index {
-        out.write(b"usage: grep [-i] <text> [file...]\n");
+        out.write(b"usage: grep [-i] [-n] [-c] [-v] <text> [file...]\n");
         return 2;
     }
     let needle = cmd.argv[index];
@@ -193,9 +320,14 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
 
     if files.is_empty() {
         let sparse = if let Some(fd) = stdin.fd() {
-            match grep_file(fd, None, needle, insensitive, out) {
-                Ok(true) => 0,
-                Ok(false) => 1,
+            match grep_file(fd, None, needle, flags, out) {
+                Ok((any, count)) => {
+                    if flags.count {
+                        emit_num(out, count as u64);
+                        out.write(b"\n");
+                    }
+                    if any { 0 } else { 1 }
+                }
                 Err(()) => {
                     out.write(b"grep: cannot read standard input\n");
                     2
@@ -214,11 +346,12 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     break;
                 }
             }
-            if grep_mem(&buf[..len], needle, insensitive, out) {
-                0
-            } else {
-                1
+            let (any, count) = grep_mem(&buf[..len], needle, flags, out);
+            if flags.count {
+                emit_num(out, count as u64);
+                out.write(b"\n");
             }
+            if any { 0 } else { 1 }
         };
         return sparse;
     }
@@ -245,9 +378,20 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             continue;
         };
         let label = if many { Some(*file) } else { None };
-        match grep_file(fd, label, needle, insensitive, out) {
-            Ok(true) => status = 0,
-            Ok(false) => {}
+        match grep_file(fd, label, needle, flags, out) {
+            Ok((hit, count)) => {
+                if hit {
+                    status = 0;
+                }
+                if flags.count {
+                    if let Some(l) = label {
+                        out.write(l);
+                        out.write(b":");
+                    }
+                    emit_num(out, count as u64);
+                    out.write(b"\n");
+                }
+            }
             Err(()) => {
                 out.write(b"grep: ");
                 out.write(file);
