@@ -93,6 +93,9 @@ static int   g_kidle_reported;
  * task ring so a link mistake can never hide a runnable task. */
 static UINT32 g_pick_hint;
 
+/* A READY task older than this outranks any wake (see task_pick_next). */
+#define SCHED_STARVE_TICKS 8u
+
 /* ---- helpers ----------------------------------------------------------- */
 
 static UINT32 task_slice(const task_t *t) {
@@ -248,6 +251,61 @@ static UINT32       g_wlat_max;
 static const char  *g_wlat_name = "?";
 /* Bounded diagnostics for a wake that found its owner parked elsewhere. */
 static UINT32       g_wake_miss;
+/* One task can be watched at a time (the client the WM just handed a key
+ * to). Every transition of that task is printed with the tick, so "the
+ * character appears a second later" stops being a guess: park -> wake ->
+ * dispatch shows the scheduler's share, and the gap from dispatch to the
+ * client's first IPC send (logged by ipc.c) is the client's own share. */
+static UINT64       g_watch_pid;
+/* Dispatches since the watch was armed: tells a stalled scheduler (small)
+ * from a scheduler that keeps picking somebody else (large). */
+static UINT32       g_switch_count;
+static UINT32       g_watch_sw0;
+static UINT32       g_watch_lines;
+
+void sched_watch(UINT64 pid) {
+  UINT32 i;
+
+  g_watch_pid = pid;
+  g_watch_lines = 0;
+  g_watch_sw0 = g_switch_count;
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    const task_t *t = &g_tasks[i];
+
+    if (t->pid == pid && t->state != TASK_FREE) {
+      /* The state at the moment the key was handed over decides which
+       * explanation fits: BLOCKED on its inbox (a wake has to hit), READY
+       * (the wake has nothing to do and the wait is a rotation), or
+       * BLOCKED on a plain timeout (a message cannot reach it at all). */
+      kputs("[SW] arm pid=");
+      kputs_hex(pid);
+      kputs(" st=");
+      kputs_hex(t->state);
+      kputs(" wp=");
+      kputs_hex(t->wait_port);
+      kputs(" rt=");
+      kputs_hex(t->ready_tick);
+      kputs(" t=");
+      kputs_hex(g_ticks);
+      kputs("\n");
+      return;
+    }
+  }
+}
+
+static void sched_watch_note(const char *what, UINT64 extra) {
+  if (g_watch_pid == 0u || g_watch_lines >= 40u) {
+    return;
+  }
+  g_watch_lines++;
+  kputs("[SW] ");
+  kputs(what);
+  kputs(" t=");
+  kputs_hex(g_ticks);
+  kputs(" x=");
+  kputs_hex(extra);
+  kputs("\n");
+}
 
 UINT32 sched_wake_latency_take(void) {
   UINT32 v = g_wlat_max;
@@ -273,6 +331,38 @@ UINT32 sched_wake_latency_take(void) {
 static task_t *task_pick_next(void) {
   task_t *best = NULL;
   UINT32  i;
+
+  /* Pass zero: starvation guard.
+   *
+   * The woken pass below hands the CPU to whoever an event just unblocked,
+   * and on a desktop four clients wake on *every* tick (each polls its inbox
+   * on a timer). A task that is READY but not woken - the client preempted
+   * halfway through drawing a keystroke - is therefore never selected by that
+   * pass, and the longest-waiting pass behind it is never reached while any
+   * wake is pending. Measured: the terminal sat READY with the oldest
+   * ready_tick in the table for 96 ticks while every other task was picked in
+   * turn, which is exactly the "the character shows up a second later"
+   * report. A task that has waited longer than a couple of slices outranks a
+   * wake; the bound keeps woken tasks ahead in the normal case. */
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *t = &g_tasks[i];
+
+    if (t->state != TASK_READY) {
+      continue;
+    }
+    if ((UINT32)(g_ticks - t->ready_tick) < SCHED_STARVE_TICKS) {
+      continue;
+    }
+    if (best == NULL || (INT32)(t->ready_tick - best->ready_tick) < 0) {
+      best = t;
+    }
+  }
+  if (best != NULL) {
+    best->woken = 0;
+    g_pick_hint = ((UINT32)(best - &g_tasks[0]) + 1u) % SCHED_MAX_TASKS;
+    return best;
+  }
+  best = NULL;
 
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     UINT32  idx = (g_pick_hint + i) % SCHED_MAX_TASKS;
@@ -651,10 +741,24 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
        * which is how a scheduled-out idle task disappears. */
       g_current->rsp = current_frame;
       g_current->state = TASK_READY;
-      g_current->ready_tick = (UINT32)g_ticks;
       /* Preempted, not woken: this is the ordinary rotation, and it must not
        * claim the priority a task that was waiting for an event gets. */
       g_current->woken = 0;
+      /* ...but it keeps its place in the rotation while it still has budget
+       * left. Restamping ready_tick here made every involuntary preemption a
+       * trip to the back of the queue: a client woken by a keystroke ran one
+       * tick, was pushed out by another task's wake, then waited a whole
+       * rotation (~31 ticks with five clients) for its next tick - four
+       * rounds of that is the second-long keyboard lag. Only a task that
+       * used up its slice loses its seniority. */
+      /* ready_tick is restamped when a task is dispatched, so it already
+       * means "ticks since this task last had the CPU". Rewriting it here
+       * (or on any preemption) loses that and, together with the starvation
+       * guard below, hands the CPU to whichever task became ready earliest
+       * for ever. */
+      if (g_current->pid == g_watch_pid) {
+        sched_watch_note("pre", (UINT64)g_current->slice);
+      }
     } else if (g_current->state == TASK_BLOCKED) {
       /* A parked task still needs its frame saved - that frame holds the
        * rewound RIP a blocked syscall left behind, and it is the only way
@@ -663,6 +767,21 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
     }
     if (!g_need_resched && g_current->state != TASK_EXITED) {
       return current_frame;
+    }
+  }
+  {
+    task_t *w = sched_find_pid(g_watch_pid);
+
+    /* A watched task that is READY but keeps being passed over is the
+     * rotation, not a lost wake: say so once per switch so the two can be
+     * told apart in the log. */
+    if (w != NULL && w->state == TASK_READY && g_watch_lines < 40u) {
+      g_watch_lines++;
+      kputs("[SW] ready-seen t=");
+      kputs_hex(g_ticks);
+      kputs(" rt=");
+      kputs_hex(w->ready_tick);
+      kputs("\n");
     }
   }
   g_need_resched = 0;
@@ -689,12 +808,26 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   g_current = next;
   sched_user_fx = next->fx_state;
   next->state = TASK_RUNNING;
-  next->slice = task_slice(next);
+  g_switch_count++;
+  if (next->pid == g_watch_pid) {
+    sched_watch_note("run", (UINT64)(g_switch_count - g_watch_sw0));
+  }
+  /* A task that lost the CPU mid-slice keeps the budget it had left: being
+   * preempted by somebody else's wake is not the task's own turn ending, and
+   * handing it a fresh slice on every redispatch would let one bursty client
+   * take half a rotation each time it was picked. */
+  if (next->slice == 0u) {
+    next->slice = task_slice(next);
+  }
   /* How long this task sat READY before it was dispatched. The WM reports
    * the worst of these next to the keystroke ladder. */
   {
     UINT32 lat = (UINT32)g_ticks - next->ready_tick;
 
+    /* It is running now, so its wait is over: the starvation guard measures
+     * "ticks since I last had the CPU", which is what makes the guard
+     * bounded in both directions instead of pinning one oldest task. */
+    next->ready_tick = (UINT32)g_ticks;
     if (lat > g_wlat_max) {
       g_wlat_max = lat;
       g_wlat_name = next->name;
@@ -1015,6 +1148,9 @@ void sched_park(UINT64 port, UINT32 timeout_ticks) {
   g_current->wait_err = 0;
   g_current->state = TASK_BLOCKED;
   g_need_resched = 1;
+  if (g_current->pid == g_watch_pid) {
+    sched_watch_note("park", port);
+  }
   /* Parking on IPC is as close to "nothing to do" as this scheduler gets
    * while a desktop task still exists - the idle loop below is only
    * reached once no task is runnable at all. Both call the same sweep,
@@ -1037,8 +1173,16 @@ void sched_wake_port(UINT64 port) {
       t->state = TASK_READY;
       t->ready_tick = (UINT32)g_ticks;
       t->woken = 1;
+      /* Time spent blocked is not time spent running: the event that woke
+       * the task is the reason it has work to do, and charging that work to
+       * whatever was left of the slice from before the park cut a repaint
+       * short after a single tick (measured: 96-tick keystroke lag). */
+      t->slice = task_slice(t);
       g_need_resched = 1;
       hit = 1;
+      if (t->pid == g_watch_pid) {
+        sched_watch_note("wake", port);
+      }
     }
   }
   /* A message nobody was waiting for is normal (the client had not parked

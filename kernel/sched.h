@@ -170,6 +170,11 @@ void sched_park(UINT64 port, UINT32 timeout_ticks);
 /* Make every task parked on `port` runnable again. */
 void sched_wake_port(UINT64 port);
 
+/* Bounded timeline of one task across park/wake/dispatch/preempt, used by the
+ * WM's keystroke ladder: it says whether the missing second is spent waiting
+ * for the scheduler or spent inside the client. */
+void sched_watch(UINT64 pid);
+
 /* Timer tick count, used for park deadlines. */
 UINT64 sched_ticks(void);
 

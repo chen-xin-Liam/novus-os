@@ -2077,6 +2077,10 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
       g_key_t_pid = w->owner;
       g_key_t_first = 0u;
       ipc_probe_sender(w->owner);
+      /* And a scheduler timeline for the same task: park/wake/run with ticks,
+       * so the B->send gap can be split into "waited for the CPU" and
+       * "worked inside the client". */
+      sched_watch(w->owner);
       if (g_diag_kt < 20u) {
         g_diag_kt++;
         kputs("[NWK] B win=");
