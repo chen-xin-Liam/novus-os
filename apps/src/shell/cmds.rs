@@ -594,6 +594,25 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
             continue;
         }
         let ap = to_str(&abs[..n]);
+        /* Preserve-root failsafe, as in GNU rm. `abs_path` folds "//" and
+         * "/." onto "/" and "." into the current directory, so a recursive
+         * removal would walk and unlink the whole tree - the root volume, or
+         * the caller's own directory - before anybody could stop it. Both the
+         * resolved path and the literal argument are checked: the literals are
+         * what GNU names in its refusal, and they are the only way to tell
+         * `rm -r .` apart from `rm -r $PWD`, which stays legal. */
+        if recursive && ap == "/" {
+            puts(out, "rm: it is dangerous to operate recursively on '/'\n");
+            status = 1;
+            continue;
+        }
+        if recursive && (paths[pi] == b"." || paths[pi] == b"..") {
+            puts(out, "rm: refusing to remove '.' or '..' directory: skipping ");
+            putb(out, paths[pi]);
+            putc(out, b'\n');
+            status = 1;
+            continue;
+        }
         match fs::stat(ap) {
             None => {
                 if !force {
