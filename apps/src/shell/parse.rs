@@ -250,6 +250,11 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                     &mut w, &mut wlen, &mut redir_mode, shell, scratch, &mut spos, &mut offs,
                     &mut argc, &mut in_off, &mut out_off, &mut append_flag,
                 );
+                /* finish_word emptied the word buffer, so the next
+                 * whitespace must not run it again: the empty-word path in
+                 * finish_word clears redir_mode, which silently turned
+                 * "cmd < file" into "cmd file" with no input redirection. */
+                in_word = false;
             }
             redir_mode = 1;
             i += 1;
@@ -262,6 +267,10 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                     &mut argc, &mut in_off, &mut out_off, &mut append_flag,
                 );
             }
+            /* Same as '<': drop in_word so the space after ">" cannot
+             * re-enter finish_word with an empty buffer and wipe the
+             * pending redirect ("echo hi > /a" used to print "hi /a"). */
+            in_word = false;
             if i + 1 < len && seg[i + 1] == b'>' {
                 redir_mode = 3;
                 i += 2;
