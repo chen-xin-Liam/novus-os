@@ -1857,7 +1857,31 @@ pub extern "C" fn _start() -> ! {
      * 0 = nothing to paint. */
     loop {
         let mut repaint: u8 = 0;
-        while let Some(ev) = win.next_event() {
+        /* Park on the inbox for the first event of a batch. ipc_send() wakes
+         * exactly this task, so the next key is handled in the next slice
+         * instead of waiting for this task's turn in the rotation. Draining
+         * whatever is already queued afterwards keeps a burst of keystrokes to
+         * one frame.
+         *
+         * Polling with sleep_ticks(1) - what this loop used to do - was the
+         * "characters show up a second after the key" symptom in the address
+         * bar: a key that arrived right after the task went to sleep waited a
+         * full rotation to be looked at again, and the loop kept waking every
+         * tick to re-poll three syscalls with nothing to do. */
+        let mut first_ev = true;
+        loop {
+            let ev = if first_ev {
+                first_ev = false;
+                match win.wait_event() {
+                    Some(e) => e,
+                    None => break,
+                }
+            } else {
+                match win.next_event() {
+                    Some(e) => e,
+                    None => break,
+                }
+            };
             match ev {
                 wm::Ev::Close => {
                     let _ = win.destroy();
@@ -2121,6 +2145,9 @@ pub extern "C" fn _start() -> ! {
         if sys_port != 0 && ui::poll(sys_port) {
             draw(&mut win, &p);
         }
-        sys::sleep_ticks(1);
+        /* No sleep here: the loop parks on the inbox at the top, so an idle
+         * browser costs nothing and the next key wakes it directly. The wait
+         * above still returns empty every few seconds, which is what keeps the
+         * ui::poll() above alive without a per-tick poll. */
     }
 }
