@@ -274,8 +274,69 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let target: &[u8] = if cmd.argc > 1 {
-        cmd.argv[1]
+    /* Operands and switches. The command used to read argv[1] and nothing
+     * else, so `cd -` looked for a directory literally named "-" (the shell
+     * never recorded OLDPWD at all) and `cd /a /b` silently went to /a and
+     * exited 0, which is how a script that mis-quoted a path ended up in the
+     * wrong directory believing it had failed. -L/-P are the logical versus
+     * physical spelling of the same normalized path here, so they are
+     * accepted and do nothing; anything else aborts the command. */
+    let mut operand: Option<&[u8]> = None;
+    let mut extra = 0usize;
+    let mut dash = false;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a == b"-" {
+            dash = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                puts(out, "cd: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'L' | b'P' => {}
+                    _ => {
+                        puts(out, "cd: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if operand.is_none() {
+            operand = Some(a);
+        } else {
+            extra += 1;
+        }
+    }
+    if extra > 0 || (dash && operand.is_some()) {
+        puts(out, "cd: too many arguments\n");
+        return 1;
+    }
+    /* `cd -` returns to OLDPWD and names the directory it landed in, which is
+     * what makes `cd -` usable when the two paths look alike. */
+    let mut back = [0u8; PATH_MAX];
+    let mut back_len = 0usize;
+    let target: &[u8] = if dash {
+        match shell.get_var(b"OLDPWD") {
+            Some(v) => {
+                back_len = v.len().min(PATH_MAX);
+                back[..back_len].copy_from_slice(&v[..back_len]);
+                &back[..back_len]
+            }
+            None => {
+                puts(out, "cd: OLDPWD not set\n");
+                return 1;
+            }
+        }
+    } else if let Some(t) = operand {
+        t
     } else {
         shell.get_var(b"HOME").unwrap_or(b"/Users/alice")
     };
@@ -294,9 +355,17 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     match fs::stat(ap) {
         Some(st) if st.mode == fs::MODE_DIR => {
+            let mut prev = [0u8; PATH_MAX];
+            let prev_len = shell.cwd_len;
+            prev[..prev_len].copy_from_slice(&shell.cwd[..prev_len]);
             shell.cwd[..n].copy_from_slice(&abs[..n]);
             shell.cwd_len = n;
+            shell.set_var(b"OLDPWD", &prev[..prev_len]);
             shell.set_var(b"PWD", &abs[..n]);
+            if dash {
+                putb(out, &abs[..n]);
+                putc(out, b'\n');
+            }
             0
         }
         Some(_) => {
@@ -426,13 +495,47 @@ fn mkdir_one(_shell: &Shell, ap: &str) -> bool {
 }
 
 fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Only the exact word "-p" was recognized, so the very common `mkdir -pv
+     * a/b` (and `-pm`, and `--parents`) fell through to the operand list and
+     * created a directory literally named "-pv" in the current directory
+     * before failing on the real path. Bundled flags are split here and an
+     * unknown switch aborts the command instead of becoming a file name. */
     let mut parents = false;
+    let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-p" {
-            parents = true;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--parents" {
+                parents = true;
+                continue;
+            }
+            if a == b"--verbose" {
+                verbose = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "mkdir: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => parents = true,
+                    b'v' => verbose = true,
+                    _ => {
+                        puts(out, "mkdir: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
         } else if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
@@ -484,6 +587,11 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                             failed = true;
                             break;
                         }
+                        if verbose {
+                            puts(out, "mkdir: created directory '");
+                            putb(out, cur.as_bytes());
+                            puts(out, "'\n");
+                        }
                     }
                 }
                 i = j + 1;
@@ -514,6 +622,10 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 putb(out, paths[pi]);
                 putc(out, b'\n');
                 status = 1;
+            } else if verbose {
+                puts(out, "mkdir: created directory '");
+                putb(out, paths[pi]);
+                puts(out, "'\n");
             }
         }
     }
@@ -769,38 +881,127 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut status = 0;
+    /* rmdir never looked at a single argument: `rmdir -p a/b` tried to remove
+     * a directory called "-p" and then died on "no such file", `rmdir -- x`
+     * did the same with "--", and `rmdir .` on an empty directory really
+     * unlinked the shell's own cwd and left the session standing in a
+     * directory that no longer existed. The literal "." / ".." refusal is
+     * the one GNU rmdir makes, and it is the only thing standing between a
+     * typo and a dangling cwd. */
+    let mut parents = false;
+    let mut ignore_nonempty = false;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(a, &mut abs);
-        if n == 0 {
-            puts(out, "rmdir: path too long\n");
-            status = 1;
-            continue;
-        }
-        let ap = to_str(&abs[..n]);
-        match fs::stat(ap) {
-            None => {
-                puts(out, "rmdir: failed to remove '");
-                putb(out, a);
-                puts(out, "': no such file or directory\n");
-                status = 1;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--parents" {
+                parents = true;
+                continue;
             }
-            Some(st) if st.mode != fs::MODE_DIR => {
-                puts(out, "rmdir: failed to remove '");
-                putb(out, a);
-                puts(out, "': not a directory\n");
-                status = 1;
+            if a == b"--ignore-fail-on-non-empty" {
+                ignore_nonempty = true;
+                continue;
             }
-            _ => {
-                if !fs::unlink(ap) {
-                    puts(out, "rmdir: failed to remove '");
-                    putb(out, a);
-                    puts(out, "': directory not empty\n");
-                    status = 1;
+            if a.starts_with(b"--") {
+                puts(out, "rmdir: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => parents = true,
+                    _ => {
+                        puts(out, "rmdir: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
+        } else if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+    }
+    if pc == 0 {
+        puts(out, "rmdir: missing operand\n");
+        return 1;
+    }
+    let mut status = 0;
+    for pi in 0..pc {
+        let mut arg = paths[pi];
+        loop {
+            if arg == b"." || arg == b".." {
+                puts(out, "rmdir: refusing to remove '.' or '..' directory: skipping ");
+                putb(out, arg);
+                putc(out, b'\n');
+                status = 1;
+                break;
+            }
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(arg, &mut abs);
+            if n == 0 {
+                puts(out, "rmdir: path too long\n");
+                status = 1;
+                break;
+            }
+            let ap = to_str(&abs[..n]);
+            match fs::stat(ap) {
+                None => {
+                    puts(out, "rmdir: failed to remove '");
+                    putb(out, arg);
+                    puts(out, "': no such file or directory\n");
+                    status = 1;
+                    break;
+                }
+                Some(st) if st.mode != fs::MODE_DIR => {
+                    puts(out, "rmdir: failed to remove '");
+                    putb(out, arg);
+                    puts(out, "': not a directory\n");
+                    status = 1;
+                    break;
+                }
+                _ => {
+                    if !fs::unlink(ap) {
+                        if !ignore_nonempty {
+                            puts(out, "rmdir: failed to remove '");
+                            putb(out, arg);
+                            puts(out, "': directory not empty\n");
+                            status = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !parents {
+                break;
+            }
+            /* -p walks up: drop the last component and try its parent, which
+             * stops as soon as one of them is not empty (or missing). */
+            let mut cut = arg.len();
+            while cut > 0 && arg[cut - 1] == b'/' {
+                cut -= 1;
+            }
+            let mut slash = cut;
+            while slash > 0 && arg[slash - 1] != b'/' {
+                slash -= 1;
+            }
+            if slash == 0 {
+                break;
+            }
+            let mut end = slash;
+            while end > 0 && arg[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            arg = &arg[..end];
         }
     }
     status
