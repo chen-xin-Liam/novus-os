@@ -501,12 +501,31 @@ fn find_dir(path: &[u8], name: &[u8], pattern: &[u8], out: &mut dyn Sink) -> boo
 }
 
 pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc != 3 {
-        out.write(b"usage: find <directory> <name pattern>\n");
-        return 2;
-    }
+    /* Three shapes are accepted, the first two because they are what people
+     * type out of muscle memory from GNU find:
+     *
+     *   find <directory> <name pattern>
+     *   find <directory> -name <name pattern>
+     *   find <directory>                 (everything under it)
+     *
+     * Only the `find <dir> <pattern>` form used to be understood, so the
+     * canonical `find . -name '*.txt'` came back as the usage line with status
+     * 2 - and, read as a "no match", sent the caller looking for a missing
+     * file. The option is recognised literally (no prefix matching, no "-iname"
+     * yet); anything else is still a usage error so a typo cannot quietly
+     * search for a pattern that means nothing. */
+    let (start, pattern): (&[u8], &[u8]) = match cmd.argc {
+        2 => (cmd.argv[1], b"*"),
+        3 if cmd.argv[1] == b"-name" => (b".", cmd.argv[2]),
+        3 => (cmd.argv[1], cmd.argv[2]),
+        4 if cmd.argv[2] == b"-name" => (cmd.argv[1], cmd.argv[3]),
+        _ => {
+            out.write(b"usage: find <directory> [-name] <name pattern>\n");
+            return 2;
+        }
+    };
     let mut path = [0; PATH_MAX];
-    let n = shell.abs_path(cmd.argv[1], &mut path);
+    let n = shell.abs_path(start, &mut path);
     let path = &path[..n];
     let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
@@ -516,9 +535,9 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      * did not match. */
     if let Some(st) = fs::stat(to_str(path)) {
         if st.mode != fs::MODE_DIR {
-            emit_path(path, name, cmd.argv[2], out);
+            emit_path(path, name, pattern, out);
             return 0;
         }
     }
-    if find_dir(path, name, cmd.argv[2], out) { 0 } else { 1 }
+    if find_dir(path, name, pattern, out) { 0 } else { 1 }
 }

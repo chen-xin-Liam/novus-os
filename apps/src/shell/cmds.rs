@@ -317,6 +317,19 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
          * printed only the first block of anything larger, and `cat big >
          * copy` therefore produced a truncated copy while claiming success.
          * A file that exists but is empty is not "no such file" either. */
+        /* A directory opens fine on this VFS - only the reads fail - so
+         * `cat /temp` used to dribble out "cat: /temp: read error" with status
+         * 1, which reads as a damaged volume rather than a wrong operand. Ask
+         * stat first and say what the operand actually is. */
+        if let Some(st) = fs::stat(ap) {
+            if st.mode == fs::MODE_DIR {
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": is a directory\n");
+                status = 1;
+                continue;
+            }
+        }
         let fd = match fs::open(ap, false) {
             Some(f) => f,
             None => {
@@ -349,14 +362,25 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Only a leading `-n` is the "no newline" flag, as in every POSIX shell,
+     * and `--` ends the option scan. The flag used to be recognised anywhere
+     * in the argument list, so `echo a -n` printed "a" with no newline and
+     * silently lost the "-n": redirected into a file it welded itself onto the
+     * previous line, and `echo done $x -n` looked like it had printed "-n".
+     * Any later `-n` is ordinary text now, exactly like `echo a -- -n`. */
+    let mut start = 1;
     let mut nflag = false;
-    let mut first = true;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if !nflag && a == b"-n" {
+    if cmd.argc > 1 {
+        if cmd.argv[1] == b"-n" {
             nflag = true;
-            continue;
+            start = 2;
+        } else if cmd.argv[1] == b"--" {
+            start = 2;
         }
+    }
+    let mut first = true;
+    for k in start..cmd.argc {
+        let a = cmd.argv[k];
         if !first {
             putc(out, b' ');
         }
@@ -400,6 +424,7 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             // Walk components, creating each that is missing.
             let mut acc = [0u8; PATH_MAX];
             let mut acc_len = 0usize;
+            let mut failed = false;
             if abs[0] == b'/' {
                 acc[0] = b'/';
                 acc_len = 1;
@@ -428,11 +453,27 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                             putb(out, paths[pi]);
                             putc(out, b'\n');
                             status = 1;
+                            failed = true;
                             break;
                         }
                     }
                 }
                 i = j + 1;
+            }
+            /* Every component either existed or was just created, yet the
+             * target may still not be a directory: `mkdir -p f` and
+             * `mkdir -p f/x` both walk over a regular file at `f` and "succeed"
+             * doing nothing (the second one then fails on its own). GNU reports
+             * "File exists" and exits 1, and so must this: an installer that
+             * mistook that for a created directory writes into a file path. */
+            if !failed {
+                let made = fs::stat(ap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+                if !made {
+                    puts(out, "mkdir: cannot create directory: ");
+                    putb(out, paths[pi]);
+                    puts(out, ": file exists\n");
+                    status = 1;
+                }
             }
         } else {
             if !fs::stat(ap).is_none() {
@@ -645,12 +686,14 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 }
             }
             Some(st) if st.mode == fs::MODE_DIR && !recursive => {
-                if !force {
-                    puts(out, "rm: cannot remove '");
-                    putb(out, paths[pi]);
-                    puts(out, "': is a directory (use -r)\n");
-                    status = 1;
-                }
+                /* -f suppresses "no such file", not "this is a directory":
+                 * `rm -f /temp` used to exit 0 with no output while the
+                 * directory was still there, so a clean-up loop believed it
+                 * had removed everything it was pointed at. */
+                puts(out, "rm: cannot remove '");
+                putb(out, paths[pi]);
+                puts(out, "': is a directory (use -r)\n");
+                status = 1;
             }
             _ => {
                 if recursive {
