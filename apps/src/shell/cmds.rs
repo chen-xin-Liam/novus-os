@@ -1,13 +1,13 @@
 //! Built-in commands for `nsh`.
 //!
-//! Every builtin matches the signature `fn(&mut Shell, &Cmd, &[u8], &mut dyn
+//! Every builtin matches the signature `fn(&mut Shell, &Cmd, &mut Stdin, &mut dyn
 //! Sink) -> i32`, so they can read their arguments out of the parsed [`Cmd`],
-//! pull redirected stdin from the byte slice, and write to the active [`Sink`]
+//! read their standard input in chunks, and write to the active [`Sink`]
 //! (terminal or a capture buffer). External commands are resolved through
 //! `sinfo::spawn_name` by [`run`]; there is no exec, so a builtin that needs
 //! another program simply runs it as a nested pipeline stage.
 
-use super::{to_str, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink};
+use super::{to_str, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::update::cmd_update;
 use super::search::{cmd_find, cmd_grep};
 use crate::fs;
@@ -94,7 +94,7 @@ fn join_path(parent: &[u8], name: &[u8], out: &mut [u8]) -> usize {
 
 const KNOWN_APPS: &[&str] = &["fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd"];
 
-type Bfn = fn(&mut Shell, &Cmd, &[u8], &mut dyn Sink) -> i32;
+type Bfn = fn(&mut Shell, &Cmd, &mut Stdin, &mut dyn Sink) -> i32;
 
 fn is_builtin(name: &[u8]) -> bool {
     BUILTINS.iter().any(|(n, _)| n.as_bytes() == name)
@@ -111,7 +111,7 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
 
 /* ---- builtins ---------------------------------------------------------- */
 
-fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut long = false;
     let mut all = false;
     let mut human = false;
@@ -232,7 +232,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     status
 }
 
-fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let target: &[u8] = if cmd.argc > 1 {
         cmd.argv[1]
     } else {
@@ -273,16 +273,25 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     }
 }
 
-fn cmd_pwd(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_pwd(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     // The cwd lives in the shell; pwd reads it through the accessor.
     puts(out, to_str(&_shell.cwd[.._shell.cwd_len]));
     putc(out, b'\n');
     0
 }
 
-fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc <= 1 {
-        out.write(stdin);
+        /* Read the stream in chunks: a `cat < big.txt` or `... | cat` used to
+         * receive one 4 KiB slice and stop there. */
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = stdin.read(&mut buf);
+            if r == 0 {
+                break;
+            }
+            out.write(&buf[..r]);
+        }
         return 0;
     }
     let mut status = 0;
@@ -326,7 +335,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
     status
 }
 
-fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut nflag = false;
     let mut first = true;
     for k in 1..cmd.argc {
@@ -351,7 +360,7 @@ fn mkdir_one(_shell: &Shell, ap: &str) -> bool {
     fs::mkdir(ap)
 }
 
-fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut parents = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
@@ -562,7 +571,7 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
     }
 }
 
-fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut recursive = false;
     let mut force = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
@@ -647,7 +656,7 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     status
 }
 
-fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
@@ -824,7 +833,7 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
     }
 }
 
-fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut recursive = false;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
@@ -925,7 +934,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
     status
 }
 
-fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 3 {
         puts(out, "mv: missing destination\n");
         return 1;
@@ -976,7 +985,7 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i3
 
 /* WOW32: run a PE32 image straight from a VFS path. Unlike a bare app name
  * this does not go through the built-in table, so any installed .exe works. */
-fn cmd_run(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_run(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         puts(out, "run: missing PE32 path\n");
         return 1;
@@ -998,7 +1007,7 @@ fn cmd_run(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i
  * is read-only, so a real install needs a persistent root (an installed
  * system or a mounted writable volume); the copy failure is reported rather
  * than claiming an install that will vanish at reboot. */
-fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         puts(out, "install: missing source .exe\n");
         return 1;
@@ -1056,7 +1065,7 @@ fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) 
     0
 }
 
-fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         puts(out, "stat: missing operand\n");
         return 1;
@@ -1090,7 +1099,7 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     status
 }
 
-fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     for v in shell.vars.iter() {
         putb(out, &v.name[..v.nlen]);
         putc(out, b'=');
@@ -1100,7 +1109,7 @@ fn cmd_env(shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     0
 }
 
-fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc <= 1 {
         return cmd_env(shell, cmd, _stdin, out);
     }
@@ -1137,7 +1146,7 @@ fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
     0
 }
 
-fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     for k in 1..cmd.argc {
         shell.del_var(cmd.argv[k]);
     }
@@ -1145,12 +1154,12 @@ fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     0
 }
 
-fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     out.clear_screen();
     0
 }
 
-fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     use core::fmt::{self, Write};
 
     struct Output<'a>(&'a mut dyn Sink);
@@ -1189,7 +1198,7 @@ fn tz_name() -> &'static str {
     if crate::sys::tz_hours() == 8 { "UTC+8" } else { "UTC" }
 }
 
-fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 3 && cmd.argv[1] == b"set" {
         let hours = match cmd.argv[2] {
             b"0" | b"+0" | b"UTC" => Some(0),
@@ -1209,7 +1218,7 @@ fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i
     0
 }
 
-fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let Some(now) = crate::sys::localtime() else {
         puts(out, "date: RTC unavailable\n");
         return 1;
@@ -1231,7 +1240,7 @@ fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
     0
 }
 
-fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let child = crate::sys::fork();
     if child == 0 {
         crate::sys::write(b"forktest: child exiting with 7\n");
@@ -1258,7 +1267,7 @@ fn cmd_forktest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sin
     }
 }
 
-fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     const LEN: usize = 1024 * 1024;
     let addr = crate::sys::mmap(LEN, crate::sys::PROT_READ | crate::sys::PROT_WRITE);
     let ok = if addr > 0 {
@@ -1280,7 +1289,7 @@ fn cmd_memtest(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink
     if ok { 0 } else { 1 }
 }
 
-fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc != 2 {
         puts(out, "usage: seektest <nonempty file>\n");
         return 2;
@@ -1313,7 +1322,7 @@ fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink)
     if ok { 0 } else { 1 }
 }
 
-fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let lines = match cmd.argc {
         1 => Some(20),
         2 => to_str(cmd.argv[1]).parse::<usize>().ok().filter(|&n| n > 0),
@@ -1350,7 +1359,7 @@ fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
     0
 }
 
-fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     puts(out, "nsh built-ins:\n");
     for (n, _) in BUILTINS.iter() {
         putb(out, n.as_bytes());
@@ -1364,7 +1373,7 @@ fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
     0
 }
 
-fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     for i in 0..shell.history_len() {
         if let Some(line) = shell.history(i) {
             put_dec(out, (i + 1) as u64);
@@ -1376,20 +1385,20 @@ fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink)
     0
 }
 
-fn cmd_true(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], _out: &mut dyn Sink) -> i32 {
+fn cmd_true(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
     0
 }
 
-fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], _out: &mut dyn Sink) -> i32 {
+fn cmd_false(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
     1
 }
 
-fn cmd_whoami(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_whoami(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     puts(out, "user\n");
     0
 }
 
-fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     for k in 1..cmd.argc {
         let name = cmd.argv[k];
         if is_builtin(name) {
@@ -1408,7 +1417,7 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
     0
 }
 
-fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut status = 0;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
@@ -1531,7 +1540,7 @@ fn wc_is_opt(mask: u64, k: usize) -> bool {
     k < 64 && mask & (1u64 << k) != 0
 }
 
-fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let (sel, opt_mask) = parse_wc_flags(cmd);
     let mut any_file = false;
     for k in 1..cmd.argc {
@@ -1542,7 +1551,14 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32
     }
     if !any_file {
         let mut c = WcCount::default();
-        c.feed(stdin);
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = stdin.read(&mut buf);
+            if r == 0 {
+                break;
+            }
+            c.feed(&buf[..r]);
+        }
         print_wc_line(out, &c, sel, None);
         return 0;
     }
@@ -1649,13 +1665,12 @@ fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
     }
 }
 
-/* `-n` accepts both the glued form (`-n3`) and the split one (`-n 3`).
- * Returns the count and how many argv entries the option occupied. */
+/* `-n` accepts both the glued form (`-n3`) and the split one (`-n 3`), and the
+ * historical bare form (`-3`). Without the bare form `head -3 file` parsed
+ * `-3` as a file name: it printed "head: -3: no such file" and then dumped the
+ * default ten lines of the real file, so the count the user asked for was
+ * silently replaced by ten. */
 fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
-    let a = cmd.argv[k];
-    if a.len() < 2 || a[0] != b'-' || a[1] != b'n' {
-        return None;
-    }
     let count = |b: &[u8]| -> Option<usize> {
         if b.is_empty() {
             return None;
@@ -1669,6 +1684,17 @@ fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
         }
         Some(v)
     };
+    let a = cmd.argv[k];
+    if a.len() < 2 || a[0] != b'-' {
+        return None;
+    }
+    if a[1] != b'n' {
+        return if a[1].is_ascii_digit() {
+            count(&a[1..]).map(|v| (v, 1))
+        } else {
+            None
+        };
+    }
     if a.len() > 2 {
         return count(&a[2..]).map(|v| (v, 1));
     }
@@ -1752,12 +1778,21 @@ fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i3
             return 1;
         }
     };
-    let size = match fs::stat(ap) {
-        Some(st) => st.size,
-        None => 0,
-    };
+    let status = tail_fd(fd, lines, out);
+    fs::close(fd);
+    status
+}
+
+/// Last `lines` lines of an open file. Split out of [`tail_file`] so `tail`
+/// can run on the descriptor a pipeline stage left behind, instead of on the
+/// 4 KiB slice its stdin used to be.
+fn tail_fd(fd: u64, lines: usize, out: &mut dyn Sink) -> i32 {
     let mut status = 0;
     let mut start = 0u64;
+    let size = match fs::lseek(fd, 0, fs::SEEK_END) {
+        v if v >= 0 => v as u64,
+        _ => 0,
+    };
     if size > 0 && lines > 0 {
         // A trailing newline closes the last line; it does not open a new one.
         let mut trailing = false;
@@ -1802,18 +1837,14 @@ fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i3
     }
     if size > start && lines > 0 {
         if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
-            puts(out, "tail: ");
-            putb(out, path);
-            puts(out, ": seek error\n");
+            puts(out, "tail: seek error\n");
             status = 1;
         } else {
             let mut buf = [0u8; fs::IO_MAX];
             loop {
                 let r = fs::read(fd, &mut buf);
                 if r < 0 {
-                    puts(out, "tail: ");
-                    putb(out, path);
-                    puts(out, ": read error\n");
+                    puts(out, "tail: read error\n");
                     status = 1;
                     break;
                 }
@@ -1824,11 +1855,41 @@ fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i3
             }
         }
     }
-    fs::close(fd);
     status
 }
 
-fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
+/// First `lines` lines of a stream, read in chunks so a long input is only
+/// pulled as far as the last line that gets printed.
+fn head_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
+    if lines == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut seen = 0usize;
+    loop {
+        let r = stdin.read(&mut buf);
+        if r == 0 {
+            break;
+        }
+        let mut end = r;
+        for i in 0..r {
+            if buf[i] == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    end = i + 1;
+                    break;
+                }
+            }
+        }
+        out.write(&buf[..end]);
+        if seen >= lines {
+            break;
+        }
+    }
+    0
+}
+
+fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut lines = 10usize;
     let mut opt_at = usize::MAX;
     let mut opt_span = 0usize;
@@ -1849,8 +1910,7 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i
         break;
     }
     if !any_file {
-        print_head_tail(out, stdin, lines, true);
-        return 0;
+        return head_stream(stdin, lines, out);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
@@ -1862,7 +1922,7 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i
     status
 }
 
-fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut lines = 10usize;
     let mut opt_at = usize::MAX;
     let mut opt_span = 0usize;
@@ -1883,7 +1943,25 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i
         break;
     }
     if !any_file {
-        print_head_tail(out, stdin, lines, false);
+        /* A pipeline stage hands over an open file: scan it backwards in
+         * place. Only a memory stream (`< file` too small to spill, or no
+         * scratch space) is materialised, and then it is at most SPILL_RAM. */
+        if let Some(fd) = stdin.fd() {
+            return tail_fd(fd, lines, out);
+        }
+        let mut buf = [0u8; super::SPILL_RAM];
+        let mut n = 0usize;
+        loop {
+            let r = stdin.read(&mut buf[n..]);
+            if r == 0 {
+                break;
+            }
+            n += r;
+            if n == buf.len() {
+                break;
+            }
+        }
+        print_head_tail(out, &buf[..n], lines, false);
         return 0;
     }
     let mut status = 0;
@@ -1960,7 +2038,7 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
     }
 }
 
-fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let target = if cmd.argc > 1 { cmd.argv[1] } else { b"." };
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(target, &mut abs);
@@ -1970,7 +2048,7 @@ fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> 
     status
 }
 
-fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc <= 1 {
         for a in shell.aliases.iter() {
             if a.nlen == 0 {
@@ -2015,7 +2093,7 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
 
 /// Run a Nuomi (糯米) script. The interpreter lives in [`crate::nuomi`]; this
 /// builtin only exists so the language is reachable as `nuomi script.nuomi`.
-fn cmd_nuomi(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_nuomi(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     crate::nuomi::command(shell, cmd, out)
 }
 
@@ -2084,12 +2162,12 @@ fn list_mounts(out: &mut dyn Sink) -> i32 {
     0
 }
 
-fn cmd_drives(_shell: &mut Shell, _cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_drives(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     list_mounts(out)
 }
 
 /// mount [-a] | mount <dev> <path> [fstype]
-fn cmd_mount(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_mount(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 1 {
         return list_mounts(out);
     }
@@ -2150,7 +2228,7 @@ fn cmd_mount(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     }
 }
 
-fn cmd_umount(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_umount(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
         puts(out, "usage: umount <path>\n");
         return 2;
@@ -2176,7 +2254,7 @@ fn novusd_read(path: &str, buf: &mut [u8]) -> Option<usize> {
     if n < 0 { None } else { Some(n as usize) }
 }
 
-fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     use crate::novusd_proto as np;
 
     let req_path = core::str::from_utf8(np::REQ_PATH).unwrap_or("");
@@ -2284,7 +2362,7 @@ fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -
 /* ---- dispatch ---------------------------------------------------------- */
 
 /// Resolve and run a command. Returns the exit status (127 = not found).
-pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
+pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 0 {
         return 0;
     }
@@ -2336,7 +2414,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 /* Report the 3D engine and optionally rasterise a small triangle into a
  * vidmem object. The object is never presented, so this cannot disturb the
  * desktop; it exercises the whole syscall path end to end. */
-fn cmd_gfx3d(_shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) -> i32 {
+fn cmd_gfx3d(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut q = sys::Gfx3dQuery {
         available: 0, intel_ready: 0, intel_gen: 0, max_vertices: 0,
         max_pixels: 0, backend: 0, triangles: 0, reserved: 0,
