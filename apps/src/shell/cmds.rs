@@ -1225,158 +1225,475 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &[u8], out: &mut dyn Sink) ->
     status
 }
 
-fn count_bytes(b: &[u8]) -> (u64, u64, u64) {
-    let mut lines = 0u64;
-    let mut words = 0u64;
-    let mut bytes = 0u64;
-    let mut in_word = false;
-    for &c in b.iter() {
-        bytes += 1;
-        if c == b'\n' {
-            lines += 1;
-        }
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            in_word = false;
-        } else if !in_word {
-            words += 1;
-            in_word = true;
+/* Word counting has to survive chunk boundaries: files are read one 4 KiB
+ * block at a time, so `in_word` must carry over or every block boundary
+ * would invent one extra word. */
+#[derive(Default)]
+struct WcCount {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    in_word: bool,
+}
+
+impl WcCount {
+    fn feed(&mut self, b: &[u8]) {
+        for &c in b.iter() {
+            self.bytes += 1;
+            if c == b'\n' {
+                self.lines += 1;
+            }
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                self.in_word = false;
+            } else if !self.in_word {
+                self.words += 1;
+                self.in_word = true;
+            }
         }
     }
-    (lines, words, bytes)
+}
+
+#[derive(Clone, Copy)]
+struct WcSel {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+}
+
+fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]>) {
+    let mut first = true;
+    if sel.lines {
+        put_dec(out, c.lines);
+        first = false;
+    }
+    if sel.words {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.words);
+        first = false;
+    }
+    if sel.bytes {
+        if !first {
+            putc(out, b' ');
+        }
+        put_dec(out, c.bytes);
+    }
+    if let Some(n) = name {
+        putc(out, b' ');
+        putb(out, n);
+    }
+    putc(out, b'\n');
+}
+
+/* `wc -l` is the way everyone asks "how many lines is this", but the command
+ * had no option handling at all: `-l` fell through to the file loop and came
+ * back as "no such file". Accept `-l`, `-w`, `-c` and their combinations; the
+ * first flag seen turns the default all-three report into a selection. */
+fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
+    let mut sel = WcSel { lines: true, words: true, bytes: true };
+    let mut mask = 0u64;
+    let mut explicit = false;
+    for k in 1..cmd.argc.min(64) {
+        let a = cmd.argv[k];
+        if a.len() < 2 || a[0] != b'-' {
+            continue;
+        }
+        let (mut l, mut w, mut c) = (false, false, false);
+        let mut ok = true;
+        for &ch in a[1..].iter() {
+            match ch {
+                b'l' => l = true,
+                b'w' => w = true,
+                b'c' => c = true,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        mask |= 1u64 << k;
+        if !explicit {
+            sel = WcSel { lines: false, words: false, bytes: false };
+            explicit = true;
+        }
+        sel.lines |= l;
+        sel.words |= w;
+        sel.bytes |= c;
+    }
+    (sel, mask)
+}
+
+fn wc_is_opt(mask: u64, k: usize) -> bool {
+    k < 64 && mask & (1u64 << k) != 0
 }
 
 fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let mut tl = 0u64;
-    let mut tw = 0u64;
-    let mut tb = 0u64;
-    let mut files = 0;
-    if cmd.argc <= 1 {
-        let (l, w, b) = count_bytes(stdin);
-        tl += l;
-        tw += w;
-        tb += b;
-        put_dec(out, l);
-        putc(out, b' ');
-        put_dec(out, w);
-        putc(out, b' ');
-        put_dec(out, b);
-        putc(out, b'\n');
-    } else {
-        for k in 1..cmd.argc {
-            let a = cmd.argv[k];
-            let mut buf = [0u8; 4096];
-            let r = shell.read_file(a, &mut buf);
-            let (l, w, b) = count_bytes(&buf[..r]);
-            tl += l;
-            tw += w;
-            tb += b;
-            files += 1;
-            put_dec(out, l);
-            putc(out, b' ');
-            put_dec(out, w);
-            putc(out, b' ');
-            put_dec(out, b);
-            putc(out, b' ');
-            putb(out, a);
-            putc(out, b'\n');
+    let (sel, opt_mask) = parse_wc_flags(cmd);
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if !wc_is_opt(opt_mask, k) {
+            any_file = true;
+            break;
         }
     }
+    if !any_file {
+        let mut c = WcCount::default();
+        c.feed(stdin);
+        print_wc_line(out, &c, sel, None);
+        return 0;
+    }
+    let mut status = 0;
+    let mut total = WcCount::default();
+    let mut files = 0u32;
+    for k in 1..cmd.argc {
+        if wc_is_opt(opt_mask, k) {
+            continue;
+        }
+        let a = cmd.argv[k];
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(a, &mut abs);
+        let ap = to_str(&abs[..n]);
+        /* `wc` used to hand every file to a single 4 KiB buffer: a 20 KiB log
+         * was reported as 4096 bytes with the line/word counts of its first
+         * block, and a missing file came out as an empty one with exit 0. */
+        let fd = match fs::open(ap, false) {
+            Some(f) => f,
+            None => {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": no such file\n");
+                status = 1;
+                continue;
+            }
+        };
+        let mut c = WcCount::default();
+        let mut buf = [0u8; fs::IO_MAX];
+        loop {
+            let r = fs::read(fd, &mut buf);
+            if r < 0 {
+                puts(out, "wc: ");
+                putb(out, a);
+                puts(out, ": read error\n");
+                status = 1;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            c.feed(&buf[..r as usize]);
+        }
+        fs::close(fd);
+        files += 1;
+        total.lines += c.lines;
+        total.words += c.words;
+        total.bytes += c.bytes;
+        print_wc_line(out, &c, sel, Some(a));
+    }
     if files > 1 {
-        put_dec(out, tl);
-        putc(out, b' ');
-        put_dec(out, tw);
-        putc(out, b' ');
-        put_dec(out, tb);
-        puts(out, " total\n");
+        print_wc_line(out, &total, sel, Some(b"total"));
+    }
+    status
+}
+
+/// Offset of the first byte of the last `lines` lines of `data`.
+///
+/// A file that ends in a newline has one more line terminator than it has
+/// lines, so the terminating newline of the final line is not counted as the
+/// separator in front of a line that does not exist.
+fn tail_start(data: &[u8], lines: usize) -> usize {
+    if data.is_empty() || lines == 0 {
+        return data.len();
+    }
+    let trailing = data[data.len() - 1] == b'\n';
+    let target = lines + usize::from(trailing);
+    let mut seen = 0usize;
+    let mut i = data.len();
+    while i > 0 {
+        i -= 1;
+        if data[i] == b'\n' {
+            seen += 1;
+            if seen == target {
+                return i + 1;
+            }
+        }
     }
     0
 }
 
+/* Only the stdin payload is printed from memory here (a pipe hands over at
+ * most one block), and the old version kept line starts in a fixed
+ * 256-entry table, so `head -n 300` of a long log silently stopped at 256
+ * lines. Find the bounds by scanning instead. */
 fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
-    // Collect line boundaries.
-    let mut bounds: [usize; 256] = [0; 256];
-    let mut bc = 0;
-    for i in 0..data.len() {
-        if data[i] == b'\n' {
-            if bc < bounds.len() {
-                bounds[bc] = i + 1;
-                bc += 1;
+    if lines == 0 {
+        return;
+    }
+    if head {
+        let mut seen = 0usize;
+        for i in 0..data.len() {
+            if data[i] == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    out.write(&data[..i + 1]);
+                    return;
+                }
             }
         }
-    }
-    if bc == 0 && !data.is_empty() {
-        bounds[0] = data.len();
-        bc = 1;
-    }
-    let take = lines.min(bc);
-    if head {
-        let mut pos = 0;
-        for i in 0..take {
-            let end = bounds[i];
-            out.write(&data[pos..end]);
-            pos = end;
-        }
+        out.write(data);
     } else {
-        let start_idx = if bc > lines { bc - lines } else { 0 };
-        let mut pos = if start_idx > 0 { bounds[start_idx - 1] } else { 0 };
-        for i in start_idx..bc {
-            let end = bounds[i];
-            out.write(&data[pos..end]);
-            pos = end;
-        }
+        out.write(&data[tail_start(data, lines)..]);
     }
 }
 
-fn parse_n_arg(cmd: &Cmd, default: usize) -> usize {
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
-            let mut v: usize = 0;
-            for &c in &a[2..] {
-                if c.is_ascii_digit() {
-                    v = v * 10 + (c - b'0') as usize;
+/* `-n` accepts both the glued form (`-n3`) and the split one (`-n 3`).
+ * Returns the count and how many argv entries the option occupied. */
+fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
+    let a = cmd.argv[k];
+    if a.len() < 2 || a[0] != b'-' || a[1] != b'n' {
+        return None;
+    }
+    let count = |b: &[u8]| -> Option<usize> {
+        if b.is_empty() {
+            return None;
+        }
+        let mut v = 0usize;
+        for &c in b.iter() {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as usize;
+        }
+        Some(v)
+    };
+    if a.len() > 2 {
+        return count(&a[2..]).map(|v| (v, 1));
+    }
+    if k + 1 < cmd.argc {
+        return count(cmd.argv[k + 1]).map(|v| (v, 2));
+    }
+    None
+}
+
+/* `head`/`tail` used to read each file through one 4 KiB buffer, so both
+ * commands only ever answered about the first block: `tail -n 3` of a 20 KiB
+ * log printed lines from the head of the file and called it done. Stream the
+ * file instead - `head` stops as soon as it has enough lines, `tail` walks
+ * back from the end in blocks to find its start offset first. */
+fn head_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "head: bad path\n");
+        return 1;
+    }
+    let ap = to_str(&abs[..n]);
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut seen = 0usize;
+    let mut status = 0;
+    while seen < lines {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": read error\n");
+            status = 1;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        let n = r as usize;
+        let mut end = n;
+        for i in 0..n {
+            if buf[i] == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    end = i + 1;
+                    break;
                 }
             }
-            return if v == 0 { default } else { v };
+        }
+        out.write(&buf[..end]);
+        if seen >= lines {
+            break;
         }
     }
-    default
+    fs::close(fd);
+    status
+}
+
+fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "tail: bad path\n");
+        return 1;
+    }
+    let ap = to_str(&abs[..n]);
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let size = match fs::stat(ap) {
+        Some(st) => st.size,
+        None => 0,
+    };
+    let mut status = 0;
+    let mut start = 0u64;
+    if size > 0 && lines > 0 {
+        // A trailing newline closes the last line; it does not open a new one.
+        let mut trailing = false;
+        if fs::lseek(fd, -1, fs::SEEK_END) >= 0 {
+            let mut one = [0u8; 1];
+            if fs::read(fd, &mut one) == 1 && one[0] == b'\n' {
+                trailing = true;
+            }
+        }
+        let target = lines + usize::from(trailing);
+        let mut buf = [0u8; fs::IO_MAX];
+        let mut pos = size;
+        let mut seen = 0usize;
+        'back: while pos > 0 {
+            let chunk = (pos.min(fs::IO_MAX as u64)) as usize;
+            let base = pos - chunk as u64;
+            if fs::lseek(fd, base as i64, fs::SEEK_SET) < 0 {
+                start = 0;
+                break;
+            }
+            let mut got = 0usize;
+            while got < chunk {
+                let r = fs::read(fd, &mut buf[got..chunk]);
+                if r <= 0 {
+                    break;
+                }
+                got += r as usize;
+            }
+            let mut i = got;
+            while i > 0 {
+                i -= 1;
+                if buf[i] == b'\n' {
+                    seen += 1;
+                    if seen == target {
+                        start = base + i as u64 + 1;
+                        break 'back;
+                    }
+                }
+            }
+            pos = base;
+        }
+    }
+    if size > start && lines > 0 {
+        if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": seek error\n");
+            status = 1;
+        } else {
+            let mut buf = [0u8; fs::IO_MAX];
+            loop {
+                let r = fs::read(fd, &mut buf);
+                if r < 0 {
+                    puts(out, "tail: ");
+                    putb(out, path);
+                    puts(out, ": read error\n");
+                    status = 1;
+                    break;
+                }
+                if r == 0 {
+                    break;
+                }
+                out.write(&buf[..r as usize]);
+            }
+        }
+    }
+    fs::close(fd);
+    status
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let n = parse_n_arg(cmd, 10);
-    if cmd.argc <= 1 {
-        print_head_tail(out, stdin, n, true);
-        return 0;
-    }
+    let mut lines = 10usize;
+    let mut opt_at = usize::MAX;
+    let mut opt_span = 0usize;
     for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
+        if let Some((v, span)) = n_option(cmd, k) {
+            lines = v;
+            opt_at = k;
+            opt_span = span;
+            break;
+        }
+    }
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
             continue;
         }
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        print_head_tail(out, &buf[..r], n, true);
+        any_file = true;
+        break;
     }
-    0
+    if !any_file {
+        print_head_tail(out, stdin, lines, true);
+        return 0;
+    }
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+            continue;
+        }
+        status |= head_file(shell, cmd.argv[k], lines, out);
+    }
+    status
 }
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i32 {
-    let n = parse_n_arg(cmd, 10);
-    if cmd.argc <= 1 {
-        print_head_tail(out, stdin, n, false);
-        return 0;
-    }
+    let mut lines = 10usize;
+    let mut opt_at = usize::MAX;
+    let mut opt_span = 0usize;
     for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if a.len() > 2 && &a[..2] == b"-n" {
+        if let Some((v, span)) = n_option(cmd, k) {
+            lines = v;
+            opt_at = k;
+            opt_span = span;
+            break;
+        }
+    }
+    let mut any_file = false;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
             continue;
         }
-        let mut buf = [0u8; 4096];
-        let r = shell.read_file(a, &mut buf);
-        print_head_tail(out, &buf[..r], n, false);
+        any_file = true;
+        break;
     }
-    0
+    if !any_file {
+        print_head_tail(out, stdin, lines, false);
+        return 0;
+    }
+    let mut status = 0;
+    for k in 1..cmd.argc {
+        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+            continue;
+        }
+        status |= tail_file(shell, cmd.argv[k], lines, out);
+    }
+    status
 }
 
 fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn Sink, status: &mut i32) {
