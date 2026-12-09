@@ -92,7 +92,20 @@ fn join_path(parent: &[u8], name: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
-const KNOWN_APPS: &[&str] = &["fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd"];
+/// The applications `spawn_name` can start, in the kernel's own table order
+/// (`kernel/apps.c`). This list had drifted: `browser`, `hello`, `imgview`,
+/// `oobe` and `dwm` were registered and runnable, yet `which browser` said
+/// "not found" and Tab never offered them, because only the first nine rows
+/// were copied here. Keep it in step with `g_apps`.
+const KNOWN_APPS: &[&str] = &[
+    "fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd",
+    "dwm", "hello", "imgview", "oobe", "browser",
+];
+
+/// Where the kernel seeds those applications (`kernel/sysapps.h`): one NUC
+/// file per row of the table, on a root that is writable.
+const SYSAPP_DIR: &str = "/Novus/bin";
+const SYSAPP_EXT: &str = ".nuc";
 
 type Bfn = fn(&mut Shell, &Cmd, &mut Stdin, &mut dyn Sink) -> i32;
 
@@ -1787,9 +1800,16 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
             putb(out, name);
             puts(out, " is a shell builtin\n");
         } else if KNOWN_APPS.iter().any(|a| a.as_bytes() == name) {
+            /* The kernel seeds every built-in to /Novus/bin as a NUC file on a
+             * writable root and runs that copy; on a read-only root the same
+             * image runs from the kernel blob. This used to answer "/bin/",
+             * a directory that does not exist anywhere in the tree. */
             putb(out, name);
-            puts(out, " is /bin/");
+            puts(out, " is ");
+            puts(out, SYSAPP_DIR);
+            putc(out, b'/');
             putb(out, name);
+            puts(out, SYSAPP_EXT);
             putc(out, b'\n');
         } else {
             putb(out, name);

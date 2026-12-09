@@ -724,12 +724,26 @@ fn insert_bytes(input: &mut [u8], ilen: &mut usize, icre: &mut usize, s: &[u8]) 
     true
 }
 
-/// One Tab press on the text console.
-fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: &mut usize) {
-    let ws = word_start(&input[..*ilen], *icre);
-    let typed = *icre - ws;
+/// What one Tab press would insert, and where the word it completes starts.
+/// Shared by the text console (which has to walk the caret back with ANSI
+/// escapes before rewriting the row) and the window terminal (which only
+/// rewrites the input buffer), so the two cannot drift apart - the window
+/// terminal's Tab was wired to nothing while the console had completion.
+struct Completion {
+    ws: usize,
+    tail: [u8; COMP_MAX + 1],
+    n: usize,
+}
+
+/// Resolve the word under the caret to the bytes a Tab press should append:
+/// the rest of the shared prefix, then a space, or a slash when the single
+/// match is a directory. `None` when there is nothing to add - no match, or
+/// several matches that share no byte beyond what is already typed.
+fn complete_word(shell: &shell::Shell, line: &[u8], icre: usize) -> Option<Completion> {
+    let ws = word_start(line, icre);
+    let typed = icre - ws;
     if typed == 0 {
-        return;
+        return None;
     }
     let mut comp = Comp::new();
     /* Bytes of the word that the candidates share with it: the whole word for a
@@ -739,7 +753,7 @@ fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: 
      * `cd /te` complete to `/tep/`, one byte of "temp" short of the start. */
     let mut plen = typed;
     {
-        let word = &input[ws..*icre];
+        let word = &line[ws..icre];
         let slash = word.iter().rposition(|&b| b == b'/');
         if ws == 0 && slash.is_none() && word.first() != Some(&b'.') {
             shell::cmds::each_command(|n| {
@@ -766,7 +780,7 @@ fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: 
             };
             let bstr = match core::str::from_utf8(&base[..blen]) {
                 Ok(s) => s,
-                Err(_) => return,
+                Err(_) => return None,
             };
             if let Some(fd) = fs::opendir(bstr) {
                 while let Some(Some(e)) = fs::readdir(fd) {
@@ -786,26 +800,39 @@ fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: 
             }
         }
     }
-    if comp.hits == 0 || comp.len <= plen {
-        return;
+    /* Several matches with nothing left to add is a dead end; a single match
+     * still gets its separator even when the name is already complete, which is
+     * what makes `cd /tmp` + Tab move on to the next word. */
+    if comp.hits == 0 || comp.len < plen || (comp.hits > 1 && comp.len == plen) {
+        return None;
     }
 
-    let mut tail = [0u8; COMP_MAX + 1];
+    let mut c = Completion { ws, tail: [0u8; COMP_MAX + 1], n: 0 };
     let mut tn = comp.len - plen;
-    tail[..tn].copy_from_slice(&comp.lcp[plen..comp.len]);
+    c.tail[..tn].copy_from_slice(&comp.lcp[plen..comp.len]);
     if comp.hits == 1 {
-        tail[tn] = if comp.dir { b'/' } else { b' ' };
+        c.tail[tn] = if comp.dir { b'/' } else { b' ' };
         tn += 1;
     }
+    c.n = tn;
+    Some(c)
+}
+
+/// One Tab press on the text console.
+fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: &mut usize) {
+    let c = match complete_word(shell, &input[..*ilen], *icre) {
+        Some(c) => c,
+        None => return,
+    };
 
     /* Park the caret on the first byte of the word, then rewrite the row from
      * there, which is what every other edit does. */
-    let back = con_chars(&input[ws..*icre]);
+    let back = con_chars(&input[c.ws..*icre]);
     if back > 0 {
         con_csi(back, b'D');
     }
-    if insert_bytes(input, ilen, icre, &tail[..tn]) {
-        con_redraw_tail(&input[..], *ilen, ws, *icre);
+    if insert_bytes(input, ilen, icre, &c.tail[..c.n]) {
+        con_redraw_tail(&input[..], *ilen, c.ws, *icre);
     }
 }
 
@@ -1271,7 +1298,15 @@ fn window_mode() -> ! {
                         cursor = l;
                     }
                 }
-                KEY_TAB => {}
+                KEY_TAB => {
+                    /* Same completion table and the same word rules as the
+                     * text console: only the caret moves through a different
+                     * path, because this terminal redraws the whole line from
+                     * `input` instead of rewriting it through ANSI escapes. */
+                    if let Some(c) = complete_word(&shell, &input[..ilen], cursor) {
+                        insert_bytes(&mut input, &mut ilen, &mut cursor, &c.tail[..c.n]);
+                    }
+                }
                 KEY_ESC => {}
                 _ => {
                     if (mods & MOD_CTRL) == 0 && key >= 0x20 && key <= 0x10FFFF {
