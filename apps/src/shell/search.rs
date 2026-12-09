@@ -1,5 +1,5 @@
 //! Read-only text and path search builtins.
-use super::{to_str, Cmd, Shell, Sink, Stdin, PATH_MAX, WORD_MAX};
+use super::{to_str, Cmd, Shell, Sink, Stdin, PATH_MAX, SPILL_RAM, WORD_MAX};
 use super::cmds::{dir_entry_at, DirPick};
 use crate::fs;
 
@@ -25,7 +25,31 @@ fn emit_line(fd: u64, start: i64, end: i64, out: &mut dyn Sink) -> Result<(), ()
     Ok(())
 }
 
-fn grep_file(fd: u64, needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> Result<bool, ()> {
+/// Print one matched line, prefixed with `label` when the caller is searching
+/// more than one file (the usual `name:line` shape).
+fn emit_match(
+    fd: u64,
+    start: i64,
+    end: i64,
+    label: Option<&[u8]>,
+    out: &mut dyn Sink,
+) -> Result<(), ()> {
+    if let Some(l) = label {
+        out.write(l);
+        out.write(b":");
+    }
+    emit_line(fd, start, end, out)?;
+    out.write(b"\n");
+    Ok(())
+}
+
+fn grep_file(
+    fd: u64,
+    label: Option<&[u8]>,
+    needle: &[u8],
+    insensitive: bool,
+    out: &mut dyn Sink,
+) -> Result<bool, ()> {
     let mut pattern = [0; WORD_MAX];
     if needle.len() > pattern.len() {
         return Err(());
@@ -61,8 +85,7 @@ fn grep_file(fd: u64, needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> R
         }
         if n == 0 {
             if pos > start && hit {
-                emit_line(fd, start, pos, out)?;
-                out.write(b"\n");
+                emit_match(fd, start, pos, label, out)?;
                 any = true;
             }
             return Ok(any);
@@ -73,7 +96,7 @@ fn grep_file(fd: u64, needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> R
             pos += 1;
             if byte == b'\n' {
                 if hit {
-                    emit_line(fd, start, pos, out)?;
+                    emit_match(fd, start, pos, label, out)?;
                     reread = true;
                     any = true;
                 }
@@ -97,29 +120,144 @@ fn grep_file(fd: u64, needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> R
     }
 }
 
-pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let insensitive = cmd.argc == 4 && cmd.argv[1] == b"-i";
-    let index = if insensitive { 2 } else { 1 };
-    if cmd.argc != index + 2 {
-        out.write(b"usage: grep [-i] <text> <file>\n");
-        return 2;
+/// `needle` occurs in `line`?
+fn contains(line: &[u8], needle: &[u8], insensitive: bool) -> bool {
+    if needle.is_empty() {
+        return true;
     }
-    let mut path = [0; PATH_MAX];
-    let n = shell.abs_path(cmd.argv[index + 1], &mut path);
-    let Some(fd) = fs::open(to_str(&path[..n]), false) else {
-        out.write(b"grep: cannot open file\n");
-        return 2;
-    };
-    let result = grep_file(fd, cmd.argv[index], insensitive, out);
-    fs::close(fd);
-    match result {
-        Ok(true) => 0,
-        Ok(false) => 1,
-        Err(()) => {
-            out.write(b"grep: cannot read file\n");
-            2
+    if needle.len() > line.len() {
+        return false;
+    }
+    for start in 0..=line.len() - needle.len() {
+        let mut hit = true;
+        for (i, &n) in needle.iter().enumerate() {
+            if fold(line[start + i], insensitive) != fold(n, insensitive) {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            return true;
         }
     }
+    false
+}
+
+/// `grep` over input that only exists in memory.
+///
+/// A pipeline that fits in RAM leaves [`Stdin`] with no descriptor, so the
+/// seek-back trick `grep_file` uses to re-read a matched line is unavailable.
+/// Here the whole line is already in the buffer: wait until its newline, decide
+/// once, and print it from the remembered start. Lines are bounded by the
+/// buffer itself, and a producer that had to cut its output reports that on
+/// its own, so nothing is silently shortened here either.
+fn grep_mem(data: &[u8], needle: &[u8], insensitive: bool, out: &mut dyn Sink) -> bool {
+    let mut any = false;
+    let mut start = 0usize;
+    for (i, &byte) in data.iter().enumerate() {
+        if byte == b'\n' {
+            if contains(&data[start..i], needle, insensitive) {
+                out.write(&data[start..i]);
+                out.write(b"\n");
+                any = true;
+            }
+            start = i + 1;
+        }
+    }
+    if start < data.len() && contains(&data[start..], needle, insensitive) {
+        out.write(&data[start..]);
+        out.write(b"\n");
+        any = true;
+    }
+    any
+}
+
+pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut index = 1;
+    let mut insensitive = false;
+    if cmd.argc > 1 && cmd.argv[1] == b"-i" {
+        insensitive = true;
+        index = 2;
+    }
+    /* `grep <text>` reads standard input, which is what every pipeline
+     * expects: `cat log | grep SCHED` used to answer "usage: grep ..." and
+     * exit 2, so the only way to search a command's output was to write it to
+     * a file first. Files are optional and may be several; with more than one
+     * the matched line is prefixed with its file name, as elsewhere. */
+    if cmd.argc <= index {
+        out.write(b"usage: grep [-i] <text> [file...]\n");
+        return 2;
+    }
+    let needle = cmd.argv[index];
+    let files = &cmd.argv[index + 1..cmd.argc];
+
+    if files.is_empty() {
+        let sparse = if let Some(fd) = stdin.fd() {
+            match grep_file(fd, None, needle, insensitive, out) {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(()) => {
+                    out.write(b"grep: cannot read standard input\n");
+                    2
+                }
+            }
+        } else {
+            let mut buf = [0u8; SPILL_RAM];
+            let mut len = 0usize;
+            loop {
+                let n = stdin.read(&mut buf[len..]);
+                if n == 0 {
+                    break;
+                }
+                len += n;
+                if len == buf.len() {
+                    break;
+                }
+            }
+            if grep_mem(&buf[..len], needle, insensitive, out) {
+                0
+            } else {
+                1
+            }
+        };
+        return sparse;
+    }
+
+    let many = files.len() > 1;
+    let mut status = 1;
+    let mut any_err = false;
+    for file in files {
+        let mut path = [0; PATH_MAX];
+        let n = shell.abs_path(file, &mut path);
+        let fd = if n == 0 {
+            None
+        } else {
+            fs::open(to_str(&path[..n]), false)
+        };
+        let Some(fd) = fd else {
+            /* Name the file that failed: the old message said only "cannot
+             * open file", so with two operands there was no way to tell which
+             * one was missing. */
+            out.write(b"grep: ");
+            out.write(file);
+            out.write(b": cannot open file\n");
+            any_err = true;
+            continue;
+        };
+        let label = if many { Some(*file) } else { None };
+        match grep_file(fd, label, needle, insensitive, out) {
+            Ok(true) => status = 0,
+            Ok(false) => {}
+            Err(()) => {
+                out.write(b"grep: ");
+                out.write(file);
+                out.write(b": cannot read file\n");
+                any_err = true;
+            }
+        }
+        fs::close(fd);
+    }
+    if any_err { 2 } else { status }
 }
 
 fn name_matches(name: &[u8], pattern: &[u8]) -> bool {

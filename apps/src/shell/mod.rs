@@ -563,7 +563,12 @@ impl Shell {
             if !stmt.is_empty() && !skip {
                 self.last = self.run_statement(stmt, out);
             }
-            match sep_kind(line, pos) {
+            /* Classify the separator the scan just stopped at. Passing `pos`
+             * (the start of the statement that was just run) instead of `sep`
+             * made every kind look like "plain `;`", so `&&` and `||` never
+             * gated anything: `grep missing /nope && echo hit` printed `hit`
+             * and `false || echo no` printed `no`, both sides always ran. */
+            match sep_kind(line, sep) {
                 2 => skip = self.last != 0, // &&
                 3 => skip = self.last == 0, // ||
                 _ => skip = false,
