@@ -132,6 +132,22 @@ task_t *sched_create_user(const char *name, const vm_space_t *sp,
   return &task;
 }
 
+/* nuc.c now starts programs through the unified entry point. Keep the
+ * same observable behavior for the loader test. */
+task_t *prog_spawn_user(const char *name, const vm_space_t *sp,
+                        UINT64 ip, UINT64 stack, UINT8 abi,
+                        UINT32 caps, UINT32 mem_pages) {
+  (void)abi;
+  (void)caps;
+  (void)mem_pages;
+  return sched_create_user(name, sp, ip, stack);
+}
+
+task_t *prog_create_kernel(const char *name, const vm_space_t *sp,
+                           UINT64 ip, UINT64 stack) {
+  return sched_create_user(name, sp, ip, stack);
+}
+
 static void put(UINT32 at, UINT64 value, UINT32 width) {
   UINT32 i;
   for (i = 0; i < width; i++) {

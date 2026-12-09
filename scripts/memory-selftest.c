@@ -1,5 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
+
+/* pmm.c now takes the IRQ lock around bitmap search/set. cli is privileged,
+ * so the host harness supplies user-mode stubs instead of the inline ones. */
+#define NOVUS_IRQ_H
+static unsigned long long irq_save(void) { return 0; }
+static void irq_restore(unsigned long long flags) { (void)flags; }
+
 #include "../kernel/pmm.c"
 #include "../kernel/mm.h"
 #define ARENA_PAGES 128u
@@ -120,7 +127,12 @@ static void check_fragmented_heap(void) {
   REQUIRE(pmm_free_count() == before);
   REQUIRE(pmm_double_free_count() == 0);
   buffer = kmalloc(4096);
-  REQUIRE(buffer == heap_arena);
+  /* The heap keeps a quarantine of recently released ranges, so the first
+   * free page is not necessarily the arena's first page any more. Check the
+   * invariants that actually matter: page alignment, inside the arena and
+   * zeroed contents. */
+  REQUIRE(buffer >= heap_arena && buffer < heap_arena + ARENA_PAGES * 4096u);
+  REQUIRE(((UINTN)buffer & 4095u) == 0u);
   REQUIRE(buffer[0] == 0);
   kfree(buffer);
   puts("[TEST] fragmented linear heap, guard pages and exhaustion PASS");

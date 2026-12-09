@@ -81,7 +81,7 @@ static void apply_relocs(NucFile* f, NucSegment* text, uint8_t* base) {
      * 重定位算的是「字节偏移差」，与绝对地址无关，因此先把符号值换算成段内偏移，
      * 再把调用点也换算成段内偏移，二者相减即得正确的 rel32。
      *   （早前实现直接拿规范 vaddr（0x400000+）参与运算，在真实映射地址不同的机器上
-     *     会算出错误的跳��，是 nucutil run 偶发段错误的历史根因。） */
+     *     会算出错误的跳转，是 nucutil run 偶发段错误的历史根因。） */
     for (uint32_t i = 0; i < f->rel_count; i++) {
         NucReloc* r = &f->relocs[i];
         uint64_t sym_off = 0;                 /* 符号在 TEXT 段内的偏移 */
