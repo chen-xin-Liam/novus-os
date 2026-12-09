@@ -44,6 +44,7 @@
 #   make modules      compile every enabled module's objects independently
 #   make module-<name> compile one module, e.g. make module-kernel
 #   make ENABLE_fs=0 all build without the fs module's sources
+#   make core         build the core image without graphics/wm/apps/win32/novusd
 #   make clean        remove build/, out/ and esp/
 #
 # The image targets (iso / run-iso / disk-img / install / novus-img) are
@@ -284,6 +285,18 @@ CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 
 # Kconfig-derived preprocessor switches: config 'y' becomes 1, 'n'/unset
 # becomes 0, so sources can test them with #if CONFIG_NOVUS_XXX.
+# ENABLE_* is authoritative: a disabled module gets a 0 macro even when the
+# defconfig still says y, otherwise guarded kernel code keeps calling symbols
+# whose sources were dropped from SRC.
+NOVUS_CFG_DISPLAY := $(if $(filter 1,$(ENABLE_graphics)),$(CONFIG_NOVUS_DISPLAY),n)
+NOVUS_CFG_GUI     := $(if $(filter 1,$(ENABLE_graphics)),$(CONFIG_NOVUS_GUI),n)
+NOVUS_CFG_WM      := $(if $(filter 1,$(ENABLE_wm)),$(CONFIG_NOVUS_WM),n)
+NOVUS_CFG_DWM     := $(if $(filter 1,$(ENABLE_graphics)),$(if $(filter 1,$(ENABLE_apps)),$(CONFIG_NOVUS_DWM),n),n)
+NOVUS_CFG_DWM_HW  := $(if $(filter y,$(NOVUS_CFG_DWM)),$(CONFIG_NOVUS_DWM_HW),n)
+NOVUS_CFG_WIN32   := $(if $(filter 1,$(ENABLE_win32)),$(CONFIG_NOVUS_WIN32),n)
+NOVUS_CFG_APPS    := $(if $(filter 1,$(ENABLE_apps)),y,n)
+NOVUS_CFG_NOVUSD  := $(if $(filter 1,$(ENABLE_apps)),$(if $(filter 1,$(ENABLE_novusd)),y,n),n)
+
 CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DISABLE)),1,0) \
           -DCONFIG_NOVUS_SMP=$(if $(filter y,$(CONFIG_NOVUS_SMP)),1,0) \
           -DCONFIG_NOVUS_NOVUSFS=$(if $(filter y,$(CONFIG_NOVUS_NOVUSFS)),1,0) \
@@ -297,17 +310,19 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
           -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
           -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
-          -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(CONFIG_NOVUS_DISPLAY)),1,0) \
-          -DCONFIG_NOVUS_GUI=$(if $(filter y,$(CONFIG_NOVUS_GUI)),1,0) \
-          -DCONFIG_NOVUS_WM=$(if $(filter y,$(CONFIG_NOVUS_WM)),1,0) \
-          -DCONFIG_NOVUS_DWM=$(if $(filter y,$(CONFIG_NOVUS_DWM)),1,0) \
-          -DCONFIG_NOVUS_DWM_HW=$(if $(filter y,$(CONFIG_NOVUS_DWM_HW)),1,0) \
+          -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(NOVUS_CFG_DISPLAY)),1,0) \
+          -DCONFIG_NOVUS_GUI=$(if $(filter y,$(NOVUS_CFG_GUI)),1,0) \
+          -DCONFIG_NOVUS_WM=$(if $(filter y,$(NOVUS_CFG_WM)),1,0) \
+          -DCONFIG_NOVUS_DWM=$(if $(filter y,$(NOVUS_CFG_DWM)),1,0) \
+          -DCONFIG_NOVUS_DWM_HW=$(if $(filter y,$(NOVUS_CFG_DWM_HW)),1,0) \
           -DCONFIG_NOVUS_GPU_RING_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_GPU_RING_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_IPC=$(if $(filter y,$(CONFIG_NOVUS_IPC)),1,0) \
           -DCONFIG_NOVUS_PCI=$(if $(filter y,$(CONFIG_NOVUS_PCI)),1,0) \
           -DCONFIG_NOVUS_NET=$(if $(filter y,$(CONFIG_NOVUS_NET)),1,0) \
           -DCONFIG_NOVUS_NTP=$(if $(filter y,$(CONFIG_NOVUS_NTP)),1,0) \
-          -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(CONFIG_NOVUS_WIN32)),1,0) \
+          -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(NOVUS_CFG_WIN32)),1,0) \
+          -DCONFIG_NOVUS_APPS=$(if $(filter y,$(NOVUS_CFG_APPS)),1,0) \
+          -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
           -DNOVUS_HTTPS_E2E_PROBE=$(E2E) \
           -DNOVUS_HDA_SELFTEST=$(if $(filter 1,$(HDA)),1,0) \
           -DNOVUS_PAT_LATE=$(if $(filter 0,$(PATLATE)),0,1) \
@@ -390,13 +405,19 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all run clean banner
+.PHONY: all core run clean banner
 
 all: banner out/NOVUS.EFI
 
+# Bootable core image: keep arch/kernel/fs/security and drop the optional
+# user-facing layers. The switches are passed to a sub-make so every derived
+# object and generated header uses the same configuration.
+core:
+	$(MAKE) ENABLE_graphics=0 ENABLE_wm=0 ENABLE_apps=0 ENABLE_win32=0 ENABLE_novusd=0 all
+
 # Configuration summary printed before anything is built.
 banner:
-	@echo "Novus OS build: arch=$(CONFIG_NOVUS_ARCH) min_mem=$(CONFIG_NOVUS_MIN_MEMORY_MB)MB smp=$(CONFIG_NOVUS_SMP) a_core_disable=$(CONFIG_NOVUS_A_CORE_DISABLE) novusfs=$(CONFIG_NOVUS_NOVUSFS) wal=$(CONFIG_NOVUS_WAL) merkle=$(CONFIG_NOVUS_MERKLE) nkm=$(CONFIG_NOVUS_NKM) installer=$(CONFIG_NOVUS_INSTALLER) display=$(CONFIG_NOVUS_DISPLAY) gui=$(CONFIG_NOVUS_GUI) ipc=$(CONFIG_NOVUS_IPC) wm=$(CONFIG_NOVUS_WM) cppcc=$(CONFIG_USER_CPPCC) win32=$(CONFIG_NOVUS_WIN32)"
+	@echo "Novus OS build: arch=$(CONFIG_NOVUS_ARCH) min_mem=$(CONFIG_NOVUS_MIN_MEMORY_MB)MB smp=$(CONFIG_NOVUS_SMP) a_core_disable=$(CONFIG_NOVUS_A_CORE_DISABLE) novusfs=$(CONFIG_NOVUS_NOVUSFS) wal=$(CONFIG_NOVUS_WAL) merkle=$(CONFIG_NOVUS_MERKLE) nkm=$(CONFIG_NOVUS_NKM) installer=$(CONFIG_NOVUS_INSTALLER) display=$(NOVUS_CFG_DISPLAY) gui=$(NOVUS_CFG_GUI) ipc=$(CONFIG_NOVUS_IPC) wm=$(NOVUS_CFG_WM) cppcc=$(CONFIG_USER_CPPCC) win32=$(NOVUS_CFG_WIN32) apps=$(NOVUS_CFG_APPS) novusd=$(NOVUS_CFG_NOVUSD)"
 
 # ---------------------------------------------------------------------------
 # Wallpaper photos (assets/backgrounds)
