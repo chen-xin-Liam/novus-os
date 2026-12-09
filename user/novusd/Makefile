@@ -28,7 +28,7 @@ c-lib:
 	@bash $(ROOT)/scripts/env.sh check
 	@mkdir -p $(ROOT)/build/c
 	@for f in $(ROOT)/c/core/src/*.c; do \
-	  $(CC) $(CFLAGS) -c "$$f" -o "$(ROOT)/build/c/$$(basename $$f .c).o" || exit 1; \
+	$(CC) $(CFLAGS) -c "$$f" -o "$(ROOT)/build/c/$$(basename $$f .c).o" || exit 1; \
 	done
 	$(AR) rcs $(ROOT)/build/c/libndcore.a $(ROOT)/build/c/*.o
 
@@ -38,15 +38,15 @@ rust-build:
 link: rust-build
 	@mkdir -p $(ROOT)/out
 	cp $(ROOT)/target/x86_64-unknown-linux-gnu/release/nd-cli $(ROOT)/out/novusd 2>/dev/null || \
-	  cp $(ROOT)/target/release/nd-cli $(ROOT)/out/novusd
-	  @bash $(ROOT)/scripts/check-static.sh $(ROOT)/out/novusd
+	cp $(ROOT)/target/release/nd-cli $(ROOT)/out/novusd
+	@bash $(ROOT)/scripts/check-static.sh $(ROOT)/out/novusd
 
 test: test-c test-rust
 
 test-c: c-lib
 	@mkdir -p $(ROOT)/build/c-tests
 	@for f in $(ROOT)/c/core/tests/test_*.c $(ROOT)/c/core/tests/test_harness.c; do \
-	  $(CC) $(CFLAGS) -I$(ROOT)/c/core/tests -c "$$f" -o "$(ROOT)/build/c-tests/$$(basename $$f .c).o" || exit 1; \
+	$(CC) $(CFLAGS) -I$(ROOT)/c/core/tests -c "$$f" -o "$(ROOT)/build/c-tests/$$(basename $$f .c).o" || exit 1; \
 	done
 	$(CC) $(ROOT)/build/c-tests/*.o $(ROOT)/build/c/libndcore.a -o $(ROOT)/build/c-tests/run-tests
 	$(ROOT)/build/c-tests/run-tests

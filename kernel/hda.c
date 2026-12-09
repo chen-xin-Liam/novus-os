@@ -378,7 +378,7 @@ int hda_init(void) {
   {
     /* Register read-back: whether the rings took the configuration and
      * whether the controller is really out of reset. */
-    hda_log_u32("[HDA] dbg gctl=", hda_rd32(HDA_GCTL));
+    hda_log_u32("[HDA] gctl=", hda_rd32(HDA_GCTL));
     hda_log_u32(" corbctl=", (UINT32)hda_rd8(HDA_CORBCTL));
     hda_log_u32(" rirbctl=", (UINT32)hda_rd8(HDA_RIRBCTL));
     hda_log_u32(" corbrp=", (UINT32)hda_rd16(HDA_CORBRP));
@@ -407,7 +407,7 @@ int hda_init(void) {
     kputs("[HDA] root subnode query got no answer\n");
   }
   {
-    hda_log_u32("[HDA] dbg corbwp=", (UINT32)hda_rd16(HDA_CORBWP));
+    hda_log_u32("[HDA] corbwp=", (UINT32)hda_rd16(HDA_CORBWP));
     hda_log_u32(" rirbwp=", (UINT32)hda_rd16(HDA_RIRBWP));
     hda_log_u32(" intsts=", hda_rd32(HDA_INTSTS));
     kputs("\n");

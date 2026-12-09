@@ -2,9 +2,9 @@
  * Novus OS - M9 Win32 sample: files and libraries.
  *
  * A window proves the layer can draw; this proves it can work. Every check
- * goes through the same Win32 entry points a real program would call - 
+ * goes through the same Win32 entry points a real program would call -
  * CreateFileA, WriteFile, ReadFile, GetFileSize, GetFileAttributesA,
- * CreateDirectoryA, FindFirstFileA/FindNextFileA/FindClose, DeleteFileA - 
+ * CreateDirectoryA, FindFirstFileA/FindNextFileA/FindClose, DeleteFileA -
  * and then confirms the effect through a second path (the bytes read back,
  * the enumeration that finds the name) rather than trusting a return value
  * alone.

@@ -9,28 +9,28 @@ config NOVUS_ARCH
 	string
 	default "x86_64"
 	help
-	  Target architecture Novus OS is built for.
-	  M0 supports x86_64 only.
+  Target architecture Novus OS is built for.
+  M0 supports x86_64 only.
 
 config NOVUS_MIN_MEMORY_MB
 	int
 	default 2048
 	help
-	  Minimum amount of guest/host memory (in MB) the kernel expects
-	  to find at boot. Boot fails below this floor.
+  Minimum amount of guest/host memory (in MB) the kernel expects
+  to find at boot. Boot fails below this floor.
 
 config NOVUS_BOOT_VGA
 	bool
 	default y
 	help
-	  Enable VGA text-mode output during early boot.
+  Enable VGA text-mode output during early boot.
 
 config NOVUS_SMEP_SMAP
 	bool "Enable experimental SMEP and SMAP"
 	default n
 	help
-	  Enable both supervisor protections on a CPU that supports them.
-	  The active user address space is accessed through bounded SMAP windows.
+  Enable both supervisor protections on a CPU that supports them.
+  The active user address space is accessed through bounded SMAP windows.
 
 config NOVUS_ASLR
 	bool "Randomize NUC user stack and anonymous mappings"
@@ -40,124 +40,124 @@ config NOVUS_STACK_CANARY
 	bool "Request stack canaries (reserved until runtime support exists)"
 	default y
 	help
-	  Exposes the build option without enabling compiler instrumentation.
+  Exposes the build option without enabling compiler instrumentation.
 
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y
 	help
-	  Enable serial (COM1) debug output. Useful when running under
-	  QEMU with -serial stdio.
+  Enable serial (COM1) debug output. Useful when running under
+  QEMU with -serial stdio.
 
 config NOVUS_BUILD_M0
 	bool
 	default y
 	help
-	  Selected when building the M0 milestone deliverables.
+  Selected when building the M0 milestone deliverables.
 
 config NOVUS_A_CORE_DISABLE
 	bool
 	default n
 	help
-	  Disable the A core (BSP): it skips the early self-check and sleeps
-	  right after firmware handoff, so the B core (AP) loads and runs
-	  the main kernel. See README section 2.2 step 7; the matching
-	  shared-memory flag can still be flipped at runtime by the M8
-	  settings UI.
+  Disable the A core (BSP): it skips the early self-check and sleeps
+  right after firmware handoff, so the B core (AP) loads and runs
+  the main kernel. See README section 2.2 step 7; the matching
+  shared-memory flag can still be flipped at runtime by the M8
+  settings UI.
 
 config NOVUS_SMP
 	bool
 	default y
 	help
-	  Enable SMP: assemble the 16-bit AP trampoline and wake the B core
-	  during boot. 'make run' boots QEMU with -smp 2 (AB dual-core,
-	  README part 2).
+  Enable SMP: assemble the 16-bit AP trampoline and wake the B core
+  during boot. 'make run' boots QEMU with -smp 2 (AB dual-core,
+  README part 2).
 
 config NOVUS_PCI
 	bool
 	default y
 	help
-	  PCI bus enumeration (README part 20): config space over 0xCF8/0xCFC,
-	  BAR sizing, memory decoding and bus mastering. Needed by the network
-	  drivers.
+  PCI bus enumeration (README part 20): config space over 0xCF8/0xCFC,
+  BAR sizing, memory decoding and bus mastering. Needed by the network
+  drivers.
 
 config NOVUS_NET
 	bool
 	default y
 	help
-	  Network stack (README part 20): netdev registry, e1000 and igb(82576)
-	  drivers, WiFi device class, ARP / IPv4 / ICMP / UDP / DHCP and a
-	  minimal TCP client. Requires NOVUS_PCI.
+  Network stack (README part 20): netdev registry, e1000 and igb(82576)
+  drivers, WiFi device class, ARP / IPv4 / ICMP / UDP / DHCP and a
+  minimal TCP client. Requires NOVUS_PCI.
 
 config NOVUS_NTP
 	bool
 	default y
 	depends on NOVUS_NET
 	help
-	  Automatically synchronise the wall clock from ntp.aliyun.com (SNTP
-	  over UDP/123) once DHCP is bound, then once an hour. Uses the DNS
-	  resolver and falls back to 203.107.6.88 if DNS is unavailable.
+  Automatically synchronise the wall clock from ntp.aliyun.com (SNTP
+  over UDP/123) once DHCP is bound, then once an hour. Uses the DNS
+  resolver and falls back to 203.107.6.88 if DNS is unavailable.
 
 config NOVUS_NOVUSFS
 	bool
 	default y
 	help
-	  Build the NovusFS filesystem core (README part 4): superblock with
-	  dual copies, block bitmap, inode table, directories and the
-	  block-device ramdisk backend the M2 selftest formats.
+  Build the NovusFS filesystem core (README part 4): superblock with
+  dual copies, block bitmap, inode table, directories and the
+  block-device ramdisk backend the M2 selftest formats.
 
 config NOVUS_WAL
 	bool
 	default y
 	help
-	  Build the NovusFS write-ahead log (README 4.2.1): fixed circular
-	  buffer, per-record CRC-32, commit markers and replay on mount.
-	  Requires NOVUS_NOVUSFS.
+  Build the NovusFS write-ahead log (README 4.2.1): fixed circular
+  buffer, per-record CRC-32, commit markers and replay on mount.
+  Requires NOVUS_NOVUSFS.
 
 config NOVUS_MERKLE
 	bool
 	default y
 	help
-	  Build the NovusFS integrity tree (README 4.2.2): a Merkle tree
-	  over the bitmap, inode table and data area, whose root hash is
-	  stored in both superblock copies. Verification happens in the boot
-	  stage, before ExitBootServices, because that is the only phase
-	  that can still read the real disk.
-	  Requires NOVUS_NOVUSFS.
+  Build the NovusFS integrity tree (README 4.2.2): a Merkle tree
+  over the bitmap, inode table and data area, whose root hash is
+  stored in both superblock copies. Verification happens in the boot
+  stage, before ExitBootServices, because that is the only phase
+  that can still read the real disk.
+  Requires NOVUS_NOVUSFS.
 
 config NOVUS_NKM
 	bool
 	default y
 	help
-	  Build the Novus kernel module loader (README part 5): header
-	  parsing, the zeroed-field SHA-256 digest and Ed25519 verification
-	  against the built-in root keys. Unsigned or tampered modules are
-	  refused, never fatal.
+  Build the Novus kernel module loader (README part 5): header
+  parsing, the zeroed-field SHA-256 digest and Ed25519 verification
+  against the built-in root keys. Unsigned or tampered modules are
+  refused, never fatal.
 
 config NOVUS_INSTALLER
 	bool
 	default y
 	help
-	  Build the boot-stage installer: writes a GPT, an ESP and a
-	  NovusFS system partition to a target disk and builds the Merkle
-	  tree over the result. Requires NOVUS_MERKLE.
+  Build the boot-stage installer: writes a GPT, an ESP and a
+  NovusFS system partition to a target disk and builds the Merkle
+  tree over the result. Requires NOVUS_MERKLE.
 
 # Host-side C++11 compiler library and tools (M7).
 config USER_CPPCC
 	bool "Build the cppcc host compiler"
 	default y
 	help
-	  Build the Rust host executable under build/tools and compile the
-	  C++11 Hello sample to out/cppcc/hello.nuc. `make run` stages it as
-	  APPS/DEMO.NUC on the vvfat ESP for the existing boot-stage loader.
+  Build the Rust host executable under build/tools and compile the
+  C++11 Hello sample to out/cppcc/hello.nuc. `make run` stages it as
+  APPS/DEMO.NUC on the vvfat ESP for the existing boot-stage loader.
 
 config USER_CPPCC_MULTITARGET
 	bool "Build cppcc multi-target tools and C ABI library"
 	depends on USER_CPPCC
 	default y
 	help
-	  Build cppcc_to_win64 (PE32+), cppcc_to_linux (ELF64) and the
-	  cppcc C ABI static library under build/tools.
+  Build cppcc_to_win64 (PE32+), cppcc_to_linux (ELF64) and the
+  cppcc C ABI static library under build/tools.
 
 # User-space language modules live in their own trees and bring their own
 # Kconfig with them, so the option is declared next to the code it builds.
@@ -167,10 +167,10 @@ config NOVUS_SCHED
 	bool
 	default y
 	help
-	  Build the M4 ring-3 stack: GDT/TSS, IDT and exception handling,
-	  the LAPIC timer, per-process address spaces, the syscall gate and
-	  the NUC loader. The scheduler comes up on the B core; the A core
-	  stays parked (README 2.2 step 6).
+  Build the M4 ring-3 stack: GDT/TSS, IDT and exception handling,
+  the LAPIC timer, per-process address spaces, the syscall gate and
+  the NUC loader. The scheduler comes up on the B core; the A core
+  stays parked (README 2.2 step 6).
 
 config NOVUS_TRAP_PF_SELFTEST
 	bool "Stop boot with an intentional ring-0 page fault"
@@ -181,71 +181,71 @@ config NOVUS_IRQ
 	default y
 	depends on NOVUS_SCHED
 	help
-	  Route device IRQs through IOAPIC to the BSP, using ACPI MADT or
-	  the explicit QEMU fallback. Enables PS/2, COM1 and e1000 INTx.
+  Route device IRQs through IOAPIC to the BSP, using ACPI MADT or
+  the explicit QEMU fallback. Enables PS/2, COM1 and e1000 INTx.
 
 config NOVUS_WIN32
 	bool
 	default y
 	depends on NOVUS_SCHED
 	help
-	  Build the M9 Win32 compatibility prototype: the PE32+ loader, the
-	  SYS_WIN32 gate with its thunk ABI, fifteen kernel32/advapi32 calls
-	  and the simulated registry. A compatibility process is confined to
-	  SYS_WIN32 and SYS_EXIT by the syscall dispatcher. No GUI, no file
-	  APIs and no arbitrary path loading in this milestone.
+  Build the M9 Win32 compatibility prototype: the PE32+ loader, the
+  SYS_WIN32 gate with its thunk ABI, fifteen kernel32/advapi32 calls
+  and the simulated registry. A compatibility process is confined to
+  SYS_WIN32 and SYS_EXIT by the syscall dispatcher. No GUI, no file
+  APIs and no arbitrary path loading in this milestone.
 
 config NOVUS_DISPLAY
 	bool
 	default y
 	help
-	  Build NovusDisplay (README part 11): the Graphics Output Protocol
-	  framebuffer HAL captured before ExitBootServices, the 2D software
-	  renderer (rectangles, lines, circles, rounded shapes, alpha blend,
-	  blitting, the built-in 5x7 font), PS/2 keyboard/mouse input and
-	  the M5 demo desktop. Without a usable linear framebuffer the VGA
-	  text console stays active as the fallback.
+  Build NovusDisplay (README part 11): the Graphics Output Protocol
+  framebuffer HAL captured before ExitBootServices, the 2D software
+  renderer (rectangles, lines, circles, rounded shapes, alpha blend,
+  blitting, the built-in 5x7 font), PS/2 keyboard/mouse input and
+  the M5 demo desktop. Without a usable linear framebuffer the VGA
+  text console stays active as the fallback.
 
 config NOVUS_GUI
 	bool
 	default y
 	depends on NOVUS_DISPLAY
 	help
-	  Build the NovusGUI widget library: window, panel, label, button,
-	  checkbox, text box, slider, progress bar, list and tree. Requires
-	  NOVUS_DISPLAY.
+  Build the NovusGUI widget library: window, panel, label, button,
+  checkbox, text box, slider, progress bar, list and tree. Requires
+  NOVUS_DISPLAY.
 
 config NOVUS_IPC
 	bool
 	default y
 	depends on NOVUS_SCHED
 	help
-	  Build the M6 message IPC: bounded per-port queues, the stamped
-	  message header with its checksum, blocking receive that parks the
-	  caller, and the ipc_* syscalls. Every task gets an inbox port named
-	  by its pid. Requires NOVUS_SCHED.
+  Build the M6 message IPC: bounded per-port queues, the stamped
+  message header with its checksum, blocking receive that parks the
+  caller, and the ipc_* syscalls. Every task gets an inbox port named
+  by its pid. Requires NOVUS_SCHED.
 
 config NOVUS_WM
 	bool
 	default y
 	depends on NOVUS_GUI && NOVUS_IPC
 	help
-	  Build Novus-WM (README part 10): window objects with decorations,
-	  z-order, focus, input routing, clipped compositing and the server
-	  side of the GUI protocol on the well-known port "nwm". The timer
-	  tick drives it instead of the M5 demo tick; the demo desktop stays
-	  as the shell scene underneath. Requires NOVUS_GUI and NOVUS_IPC.
+  Build Novus-WM (README part 10): window objects with decorations,
+  z-order, focus, input routing, clipped compositing and the server
+  side of the GUI protocol on the well-known port "nwm". The timer
+  tick drives it instead of the M5 demo tick; the demo desktop stays
+  as the shell scene underneath. Requires NOVUS_GUI and NOVUS_IPC.
 
 config NOVUS_DWM
 	bool "Mini-DWM compositor"
 	default y
 	depends on NOVUS_WM && NOVUS_DISPLAY
 	help
-	  Build the Mini-DWM display base: the vidmem object allocator, the
-	  CRTC/VSync scanout abstraction and the display syscall ABI, plus a
-	  user-space compositor process. The existing in-kernel Novus-WM stays
-	  as the fallback desktop, so a compositor that fails to start cannot
-	  blank the screen. Requires NOVUS_WM and NOVUS_DISPLAY.
+  Build the Mini-DWM display base: the vidmem object allocator, the
+  CRTC/VSync scanout abstraction and the display syscall ABI, plus a
+  user-space compositor process. The existing in-kernel Novus-WM stays
+  as the fallback desktop, so a compositor that fails to start cannot
+  blank the screen. Requires NOVUS_WM and NOVUS_DISPLAY.
 
 config NOVUS_GPU_RING_SELFTEST
 	bool "Intel legacy BCS scratch-write selftest"
@@ -257,6 +257,6 @@ config NOVUS_DWM_HW
 	default n
 	depends on NOVUS_DWM
 	help
-	  Allow a vendor GPU backend to register a hardware compositing pipeline.
-	  No vendor driver exists yet, so the default is the software backend over
-	  gpu2d/NovusDisplay. Enabling this without a driver changes nothing.
+  Allow a vendor GPU backend to register a hardware compositing pipeline.
+  No vendor driver exists yet, so the default is the software backend over
+  gpu2d/NovusDisplay. Enabling this without a driver changes nothing.

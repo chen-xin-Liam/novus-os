@@ -19,7 +19,7 @@
  * trampoline and run INIT-SIPI-SIPI for every enabled AP. Each AP gets
  * its own stack and a bounded wait; failures degrade to fewer CPUs. */
 void smp_wake_ap(UINT64 kernel_cr3, UINT64 mmap, UINT64 map_size,
-				 UINT64 desc_size);
+    UINT64 desc_size);
 
 /* AP-side C entry, called by the trampoline in long mode on the AP's
  * own stack with the kernel CR3 already loaded. Publishes the serial

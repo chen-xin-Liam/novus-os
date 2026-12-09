@@ -163,7 +163,7 @@ $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
             tools/novupkg/Cargo.toml | $(TOOLS_OUT)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/novupkg && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    $(CARGO) build --quiet
+	$(CARGO) build --quiet
 	cp $(CURDIR)/build/rust-host/debug/novupkg $@
 
 # blkdev.h belongs to these interfaces: blkdev_t is built field by field and
@@ -229,7 +229,7 @@ $(MKDISK): $(TOOLS_OUT)/tools_mkdisk_mkdisk.o $(TOOLS_OUT)/kernel_gpt.o \
 $(RUST_HOST_LIB): $(RUST_DEPS)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd $(RUST_DIR) && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    RUSTFLAGS="-C debuginfo=0" $(CARGO) build --release
+	RUSTFLAGS="-C debuginfo=0" $(CARGO) build --release
 
 # ---------------------------------------------------------------------------
 # cppcc: C++11 compilation library and host-side tools
@@ -365,12 +365,12 @@ $(MOCHI): $(MOCHI_LANG_SRC) $(MOCHI_FMT_SRC) $(MOCHI_DIR)/include/mochi.h \
           | $(TOOLS_OUT)
 	@test -f $(MOCHI_DIR)/src/codegen.c || { echo "ERROR: $(MOCHI_DIR) is empty - run: git submodule update --init" >&2; exit 1; }
 	$(HOSTCC) $(HOSTCFLAGS) -I$(MOCHI_DIR)/include $(MOCHI_LANG_SRC) \
-	    $(MOCHI_FMT_SRC) -o $@ -lm
+	$(MOCHI_FMT_SRC) -o $@ -lm
 
 $(NUCUTIL): $(MOCHI_UTIL_SRC) $(MOCHI_FMT_SRC) $(MOCHI_DIR)/include/nucfmt.h \
             | $(TOOLS_OUT)
 	$(HOSTCC) $(HOSTCFLAGS) -I$(MOCHI_DIR)/include $(MOCHI_UTIL_SRC) \
-	    $(MOCHI_FMT_SRC) -o $@ -lm
+	$(MOCHI_FMT_SRC) -o $@ -lm
 
 # One source in, one .nuc out, validated before anything packs it.
 $(NUC_APP): $(NUC_APP_SRC) $(MOCHI) $(NUCUTIL) | out
@@ -427,10 +427,10 @@ esp: $(ESP_IMG)
 $(ESP_TPL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 # The marker files. One line of content each, so the image is self-describing
 # when its ESP is mounted on a host; the boot stage only tests for presence.
@@ -446,20 +446,20 @@ $(MODE_SHELL_MARK): | out
 $(ESP_DESKTOP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_DESKTOP_MARK) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
-	    $(MODE_DESKTOP_MARK):DESKTOP.YES
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
+	$(MODE_DESKTOP_MARK):DESKTOP.YES
 
 $(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_SHELL_MARK) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
-	    $(MODE_SHELL_MARK):SHELL.YES
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
+	$(MODE_SHELL_MARK):SHELL.YES
 
 # The live ESP. BOOTX64.EFI is the firmware's default fallback path;
 # NOVUS/SYSTEM.IMG is the live root; NOVUS/TEST.NKM is the signed module
@@ -470,11 +470,11 @@ $(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 $(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(NKM_MOD) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(WPKG_IMG) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(NKM_MOD):TEST.NKM \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(NKM_MOD):TEST.NKM \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 # A signed test module, produced by the same Ed25519 code the kernel
 # verifies with. One nkmgen run writes both outputs - the C array the
@@ -484,8 +484,8 @@ $(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(NKM_MOD) \
 $(NKM_TEST_H) $(NKM_MOD): $(RUST_DEPS)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/nkmgen && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
-	    $(CARGO) run --quiet -- mkmod "$(NKM_SEED)" 1 \
-	    ../../$(NKM_TEST_H) ../../$(NKM_MOD)
+	$(CARGO) run --quiet -- mkmod "$(NKM_SEED)" 1 \
+	../../$(NKM_TEST_H) ../../$(NKM_MOD)
 
 # 'iso' is phony, so this recipe always runs and naming the artifact is
 # what keeps an up-to-date tree from looking like nothing happened. Only
@@ -504,9 +504,9 @@ iso: $(ISO_IMG)
 # the boot loader and the system image and nothing else.
 $(ISO_IMG): $(MKISO) $(ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) | out
 	$(MKISO) $@ $(ESP_IMG) NOVUS_LIVE \
-	    --file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
-	    --file SYSTEM.IMG $(NOVUS_IMG) \
-	    --file ESP.IMG $(ESP_TPL)
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	--file ESP.IMG $(ESP_TPL)
 
 # A live ISO that also publishes the host's testapp/ folder at /TESTAPP.
 # The files live in the ISO directory tree, not in the El Torito boot image,
@@ -530,17 +530,17 @@ iso-testapp: $(TESTAPP_ISO)
 # stays under the El Torito 32 MiB limit.
 $(TESTAPP_ESP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) $(NKM_MOD) | out
 	$(MKFAT) $@ $(TESTAPP_ESP_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(NKM_MOD):TEST.NKM \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(NKM_MOD):TEST.NKM \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 $(TESTAPP_ISO): $(MKISO) $(TESTAPP_ESP) out/NOVUS.EFI $(NOVUS_IMG) $(TESTAPP_SRC) | out
 	$(MKISO) $@ $(TESTAPP_ESP) NOVUS_TESTAPP \
-	    --file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
-	    --file SYSTEM.IMG $(NOVUS_IMG) \
-	    $(TESTAPP_ISO_ARGS)
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	$(TESTAPP_ISO_ARGS)
 
 # Host-side structural check: the ISO really carries every source file at
 # /TESTAPP with the right size. No QEMU needed, so it is fast enough for a
@@ -573,19 +573,19 @@ $(INSTALL_ESP_IMG): $(MKFAT) $(INSTALL_MARKER) out/NOVUS.EFI $(NOVUS_IMG) \
 			$(NKM_MOD) $(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
-	    out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	    $(NOVUS_IMG):SYSTEM.IMG \
-	    $(NKM_MOD):TEST.NKM \
-	    $(WPKG_IMG):WPAPERS.PKG \
-	    $(INSTALL_MARKER):INSTALL.YES \
-	    $(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
+	$(NOVUS_IMG):SYSTEM.IMG \
+	$(NKM_MOD):TEST.NKM \
+	$(WPKG_IMG):WPAPERS.PKG \
+	$(INSTALL_MARKER):INSTALL.YES \
+	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 $(INSTALL_ISO_IMG): $(MKISO) $(INSTALL_ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) \
 			$(ESP_TPL) | out
 	$(MKISO) $@ $(INSTALL_ESP_IMG) NOVUS_LIVE \
-	    --file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
-	    --file SYSTEM.IMG $(NOVUS_IMG) \
-	    --file ESP.IMG $(ESP_TPL)
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	--file ESP.IMG $(ESP_TPL)
 
 $(INSTALL_TARGET): | out
 	truncate -s 5G $@

@@ -489,16 +489,16 @@ fn emit_array(out: &mut String, name: &str, img: &[u8]) {
     out.push_str("[] = {\n");
     for (i, b) in img.iter().enumerate() {
         if i % 12 == 0 {
+            if i != 0 {
+                out.push('\n');
+            }
             out.push_str("    ");
+        } else {
+            out.push(' ');
         }
-        out.push_str(&format!("0x{:02x}, ", b));
-        if i % 12 == 11 {
-            out.push('\n');
-        }
+        out.push_str(&format!("0x{:02x},", b));
     }
-    if img.len() % 12 != 0 {
-        out.push('\n');
-    }
+    out.push('\n');
     out.push_str("};\n\n");
 }
 
