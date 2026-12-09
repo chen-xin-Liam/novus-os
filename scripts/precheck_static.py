@@ -295,7 +295,13 @@ def declarations(code: str) -> list[Array]:
         start = statement_start(code, match.start())
         if depth_in(code, start, match.start()) != 0:
             continue
-        if not any(start <= typed_match.start() < match.start() for typed_match in typed):
+        # ``statement_start`` returns the offset *after* the ``;{}`` delimiter,
+        # but DECL_RE consumes that delimiter as part of its match. A typed
+        # declarator that opens the statement therefore starts one byte before
+        # ``start``; requiring ``start <= typed.start()`` silently dropped every
+        # ``T a[N], b[M];`` and left ``b`` unknown, so a later ``b[K]`` either
+        # went unreported or resolved to an unrelated declaration.
+        if not any(start - 1 <= typed_match.start() < match.start() for typed_match in typed):
             continue
         record(match.group(1), int(match.group(2)), match.start(1), match.end())
 
