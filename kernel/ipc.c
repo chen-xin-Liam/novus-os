@@ -336,10 +336,32 @@ int ipc_recv(UINT64 port, ipc_msg_t *out, int block) {
   }
   g_stats.blocked++;
   sched_park(port, 500u); /* 5 s at 100 Hz, then ETIMEDOUT via wait_err */
+  /* Checking for a message and going to sleep cannot be made one step here:
+   * the timer that drives the WM can deliver a message between the empty
+   * queue above and the park below, and sched_wake_port() then finds no
+   * waiter (wait_port is still 0), so the wakeup is lost and the message
+   * sits in the queue until the 5 s deadline expires. Re-check once: a
+   * message that landed in that window is the answer we were waiting for,
+   * and the park is undone instead of sleeping on it. */
+  {
+    int again = ipc_try_recv(port, out);
+
+    if (again != IPC_EAGAIN) {
+      g_stats.rescue++;
+      sched_wake_port(port); /* clears wait_port/deadline, task is READY */
+      return again;
+    }
+  }
   return IPC_ERETRY;
 }
 
 const ipc_stats_t *ipc_stats(void) { return &g_stats; }
+
+/* A blocking receive whose park had already expired answered anyway: the
+ * reply was queued the moment the deadline passed. Counted separately so a
+ * machine where it happens often is visible in the stats line instead of
+ * looking like a slow client. */
+void ipc_note_late_delivery(void) { g_stats.late++; }
 
 /* ---- self test --------------------------------------------------------- */
 

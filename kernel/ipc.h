@@ -88,6 +88,8 @@ typedef struct {
   UINT32 bad;      /* rejected: bad magic, length or checksum */
   UINT32 blocked;  /* tasks parked by a blocking receive */
   UINT32 woke;     /* blocked tasks woken by a message */
+  UINT32 rescue;   /* parked, found the message waiting anyway (lost wakeup) */
+  UINT32 late;     /* park expired, but the answer was already queued */
 } ipc_stats_t;
 
 void ipc_init(void);
@@ -131,6 +133,10 @@ int ipc_port_set_handler(UINT64 port, ipc_handler_fn fn, void *ctx);
 int ipc_try_recv(UINT64 port, ipc_msg_t *out);
 
 const ipc_stats_t *ipc_stats(void);
+
+/* Bumped when a blocking receive that had already timed out found the
+ * answer queued anyway (see sys_ipc_recv). */
+void ipc_note_late_delivery(void);
 
 /* Dump every live port (index, id, owner, queued, name) to the log once. */
 void ipc_dump_ports(void);

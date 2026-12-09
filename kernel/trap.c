@@ -788,12 +788,6 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EBADF;
     return;
   }
-  /* A previous park that timed out reports its error here, once. */
-  if (t->wait_err != 0) {
-    f->rax = (UINT64)(INT64)t->wait_err;
-    t->wait_err = 0;
-    return;
-  }
   if (port == 0) {
     port = t->pid;
   }
@@ -801,17 +795,39 @@ static void sys_ipc_recv(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)IPC_EMSGSIZE;
     return;
   }
-  rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
-  if (rc == IPC_ERETRY) {
-    /* Rewind to the `syscall` instruction and leave RAX alone: it still
-     * holds the syscall number, which is exactly what the replay needs.
-     * The other argument registers were never touched either. */
-    f->rip -= SYSCALL_INSN_LEN;
-    return;
-  }
-  if (rc < 0) {
-    f->rax = (UINT64)(INT64)rc;
-    return;
+  /* A previous park reports its error here, once - but only when the inbox
+   * is genuinely empty. sched_expire_waiters() cannot know whether the
+   * message being waited for arrived in the same instant the deadline
+   * passed, and answering "timed out" while the answer was already queued
+   * turned a delivered reply into a failed Win::create(). Data wins: drain
+   * first, and fall back to the error only on an empty queue. */
+  if (t->wait_err != 0) {
+    int err = t->wait_err;
+
+    t->wait_err = 0;
+    rc = ipc_recv(port, &msg, 0);
+    if (rc == IPC_EAGAIN) {
+      f->rax = (UINT64)(INT64)err;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
+    ipc_note_late_delivery();
+  } else {
+    rc = ipc_recv(port, &msg, (flags & IPC_F_BLOCK) != 0u);
+    if (rc == IPC_ERETRY) {
+      /* Rewind to the `syscall` instruction and leave RAX alone: it still
+       * holds the syscall number, which is exactly what the replay needs.
+       * The other argument registers were never touched either. */
+      f->rip -= SYSCALL_INSN_LEN;
+      return;
+    }
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)rc;
+      return;
+    }
   }
   {
     UINT32 total = (UINT32)IPC_HDR_SIZE + (UINT32)rc;

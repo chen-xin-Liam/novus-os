@@ -715,6 +715,13 @@ void sched_tick(void) {
     kputs_hex(st->dropped);
     kputs(" bad=");
     kputs_hex(st->bad);
+    /* Parked-and-already-answered (a lost wakeup), and parked past the
+     * deadline with the reply queued. Both are a "slow key/compose" from the
+     * user's side, so they get their own columns. */
+    kputs(" rescue=");
+    kputs_hex(st->rescue);
+    kputs(" late=");
+    kputs_hex(st->late);
     kputs("\n");
   }
 
