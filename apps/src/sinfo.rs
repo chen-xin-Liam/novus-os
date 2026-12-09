@@ -195,6 +195,11 @@ pub fn lang(port: u64) -> Option<Lang> {
     query(port, REQ_LANG, &[], RSP_OK)?.read::<Lang>()
 }
 
+/// Language for the periodic refresh: never waits, same contract as theme_now.
+pub fn lang_now(port: u64) -> Option<Lang> {
+    query_now(port, REQ_LANG, &[], RSP_OK)?.read::<Lang>()
+}
+
 pub fn set_lang(port: u64, lang: u32) -> Option<Lang> {
     let q = LangReq { set: 1, value: lang };
 
@@ -360,6 +365,28 @@ impl FileRec {
 /// now costs at most a third of a second, and the next refresh retries.
 const QUERY_WAIT_TICKS: u32 = 30;
 
+/// Same wire exchange without ever giving up a tick. A cosmetic refresh (the
+/// accent colour, the language) is not worth blocking a repaint for: the
+/// window polls once a second, and a service that answers from another task
+/// puts its reply in the inbox for the next poll to pick up. Waiting here made
+/// every keystroke behind a refresh wait too, which is what the 30-tick bound
+/// above only shortened.
+fn query_now(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
+    if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
+        return None;
+    }
+    while let Some(m) = ipc::recv(0, false) {
+        if m.ty == want {
+            return Some(m);
+        }
+        if m.ty == RSP_ERR {
+            return None;
+        }
+        let _ = ipc::stash_push(m);
+    }
+    None
+}
+
 fn query(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
     if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
         return None;
@@ -442,6 +469,18 @@ pub fn theme(port: u64) -> Option<Theme> {
     };
 
     query(port, REQ_THEME, ipc::bytes_of(&req), RSP_THEME)?.read()
+}
+
+/// Theme for the periodic refresh: answered inline by the kernel-side service,
+/// or picked up by the next poll. Never waits.
+pub fn theme_now(port: u64) -> Option<Theme> {
+    let req = ThemeReq {
+        id: 0,
+        pad: [0; 3],
+        value: 0,
+    };
+
+    query_now(port, REQ_THEME, ipc::bytes_of(&req), RSP_THEME)?.read()
 }
 
 /// Apply one theme value: THEME_ACCENT (rgb) or THEME_WALLPAPER (index).

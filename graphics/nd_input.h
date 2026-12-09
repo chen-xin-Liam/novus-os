@@ -97,6 +97,9 @@ void nd_input_trace(void);
 int nd_input_pointer_missing(void);
 
 int nd_input_pop(nd_event_t *out);
+/* Tick stamp of the most recent key event the decoder produced, for the
+ * keystroke ladder the WM keeps (see nwm.c). */
+UINT32 nd_input_key_tick(void);
 void nd_input_push(const nd_event_t *ev);
 
 void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons);

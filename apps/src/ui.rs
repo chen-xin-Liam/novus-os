@@ -122,7 +122,7 @@ pub fn poll(sys_port: u64) -> bool {
     }
     let mut changed = false;
 
-    if let Some(t) = sinfo::theme(sys_port) {
+    if let Some(t) = sinfo::theme_now(sys_port) {
         if t.version != VERSION.load(Ordering::Relaxed) {
             apply(&t);
             changed = true;

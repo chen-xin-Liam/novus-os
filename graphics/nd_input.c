@@ -1469,6 +1469,10 @@ static const char g_keymap_shift[128] = {
  * other counter (the controller delivered, the queue stayed empty); see
  * kbd_byte(). */
 static UINT32 g_diag_key_pushes;
+/* Tick at which the last key event was produced. The WM stamps its own side
+ * of the keystroke ladder from here, so "the key reached the decoder" and "the
+ * key reached the glass" stop being the same claim. */
+static UINT32 g_key_push_tick;
 static UINT32 g_kbd_swallow_log;
 
 static void push_key(UINT32 key) {
@@ -1477,8 +1481,12 @@ static void push_key(UINT32 key) {
                        (g_alt ? ND_MOD_ALT : 0u));
 
   g_diag_key_pushes++;
+  g_key_push_tick = (UINT32)sched_ticks();
   nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, key, mods);
 }
+
+/* Read by the WM's keystroke ladder; defined here so the static stays private. */
+UINT32 nd_input_key_tick(void) { return g_key_push_tick; }
 
 static void key_down(UINT8 code) {
   char ch;

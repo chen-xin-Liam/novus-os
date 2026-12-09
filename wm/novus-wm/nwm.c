@@ -166,6 +166,20 @@ static UINT32    g_frames;
 static UINT32    g_frames_dropped;
 static UINT32    g_paints;
 static UINT32    g_liveness_tick;
+/* Keystroke latency ladder. When a key is pressed the four stages are stamped
+ * in ticks, so "typing feels slow" becomes "stage X held it for N ticks"
+ * without a serial line per stage: A is the decoder producing the event, B the
+ * WM putting it in the client's port, C the client's first request after it
+ * woke up, D the frame that finally contained it reaching the glass. */
+static UINT32    g_kt_a;
+static UINT32    g_kt_b;
+static UINT32    g_kt_c;
+static UINT32    g_kt_stage; /* 0 idle, 1 at A, 2 at B, 3 at C */
+static UINT32    g_kt_n;
+static UINT32    g_kt_lost;
+static UINT32    g_kt_d1;    /* worst A->B */
+static UINT32    g_kt_d2;    /* worst B->C */
+static UINT32    g_kt_d3;    /* worst C->D */
 static UINT32    g_next_stats;
 static UINT32    g_full_log;
 /* Client-window IME mode: 0 passes keys straight through (English), 1
@@ -1516,6 +1530,10 @@ static UINT32 g_diag_reqs;
     ack(m, r.win, st);
     return;
   }
+  if (g_kt_stage == 2u) {
+    g_kt_c = (UINT32)sched_ticks();
+    g_kt_stage = 3u;
+  }
   first = w->shape_n == 0 && w->text_n == 0;
   /* An idle client re-opens a frame - CLEAR, nothing drawn, INVALIDATE -
    * and committing that empty list erases a window it had already
@@ -2017,6 +2035,10 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
     if (rc == IPC_OK) {
       g_events++;
       g_key_sent++;
+      if (g_kt_stage == 1u) {
+        g_kt_b = (UINT32)sched_ticks();
+        g_kt_stage = 2u;
+      }
       g_diag_pid = w->owner;
       g_diag_left = 300;
       g_diag_reqs = 0;
@@ -2438,6 +2460,18 @@ static void sweep_owners(void) {
     kputs_hex(g_frames_dropped);
     kputs(" pt=");
     kputs_hex(g_paints);
+    /* Keystroke ladder: completed presses, worst A->B, B->C and C->D in
+     * ticks, and presses whose client never came back for the key. */
+    kputs(" kt=");
+    kputs_hex(g_kt_n);
+    kputs(" kb=");
+    kputs_hex(g_kt_d1);
+    kputs(" kc=");
+    kputs_hex(g_kt_d2);
+    kputs(" kd=");
+    kputs_hex(g_kt_d3);
+    kputs(" kl=");
+    kputs_hex(g_kt_lost);
     kputs("\n");
   }
 
@@ -2579,6 +2613,22 @@ void nwm_tick(void) {
    * that drains the PS/2 controller and polls USB/I2C. Returning early here
    * used to leave both pointers frozen while the veil kept animating. */
   nd_input_poll();
+  /* Start the keystroke ladder at the decoder's own tick stamp. A key that
+   * arrives while an earlier stage is still pending does not restart it: the
+   * point is to follow one keystroke all the way to the glass. A stage that
+   * never advances is counted as lost and dropped, so one dead request cannot
+   * pin the counters for the rest of the session. */
+  if (g_kt_stage == 0u) {
+    UINT32 kt = nd_input_key_tick();
+
+    if (kt != g_kt_a) {
+      g_kt_a = kt;
+      g_kt_stage = 1u;
+    }
+  } else if (g_kt_stage >= 2u && ((UINT32)sched_ticks() - g_kt_b) > 400u) {
+    g_kt_lost++;
+    g_kt_stage = 0u;
+  }
   /* Slow USB work - hot-plug, hub children, the boot log retry - belongs to
    * the desktop loop, not the input tick: a port that has just appeared can
    * cost tens of milliseconds to enumerate, and the pointer's movement is
@@ -2705,6 +2755,25 @@ void nwm_tick(void) {
       }
       paint_region(&g_damage);
       g_paints++;
+      if (g_kt_stage == 3u) {
+        UINT32 kt_now = (UINT32)sched_ticks();
+        UINT32 kt_d;
+
+        kt_d = g_kt_b - g_kt_a;
+        if (kt_d > g_kt_d1) {
+          g_kt_d1 = kt_d;
+        }
+        kt_d = g_kt_c - g_kt_b;
+        if (kt_d > g_kt_d2) {
+          g_kt_d2 = kt_d;
+        }
+        kt_d = kt_now - g_kt_c;
+        if (kt_d > g_kt_d3) {
+          g_kt_d3 = kt_d;
+        }
+        g_kt_n++;
+        g_kt_stage = 0u;
+      }
       if (diag_wants(&g_diag_paint, 6u)) {
         nd_rect_t b = nd_damage_bounds(&g_damage);
 
