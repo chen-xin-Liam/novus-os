@@ -114,7 +114,7 @@
 
 * [x] 0013｜目录分层清晰：kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/；模块边界与依赖方向有文档说明
 
-* [ ] 0014｜模块边界清晰；主 Makefile 与 tools/*.mk 集中管理构建，可单独编译、单独禁用、单独替换，禁止跨层隐式依赖
+* [x] 0014｜模块边界清晰；主 Makefile 与 tools/*.mk 集中管理构建，可单独编译、单独禁用、单独替换，禁止跨层隐式依赖
 
 * [ ] 0015｜模块可裁剪：关闭非核心模块后系统仍可完整启动
 

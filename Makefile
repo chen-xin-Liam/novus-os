@@ -40,6 +40,10 @@
 #   make precheck-all the same five stages over the whole tracked tree
 #   make smoke        300 s bounded QEMU boot of the live ISO
 #   make pipeline     run check, check-lint, build and smoke in order
+#   make module-list  list build modules, enable state and object counts
+#   make modules      compile every enabled module's objects independently
+#   make module-<name> compile one module, e.g. make module-kernel
+#   make ENABLE_fs=0 all build without the fs module's sources
 #   make clean        remove build/, out/ and esp/
 #
 # The image targets (iso / run-iso / disk-img / install / novus-img) are
@@ -60,7 +64,7 @@ WINDRES := $(CROSS)windres
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
-else ifneq ($(filter-out clean cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
+else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
@@ -263,6 +267,11 @@ endif
 # preprocessor over the file first; gcc invokes the assembler itself.
 ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S
 
+# Explicit module registry. Included after SRC/ASM_SRC are assembled and
+# before OBJS is derived, so ENABLE_* switches and per-module targets apply
+# to the same source set the kernel image links.
+include tools/modules.mk
+
 INC := -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
        -Ifs/fat -Ifs/iso9660 -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
 
@@ -421,12 +430,19 @@ WP_IMGS := $(WP_DIR)/novus-paper-polar.jpg \
            $(WP_DIR)/treptoweralex-usa-9889580.jpg \
            $(WP_DIR)/pexels-snapsbyclark-12981877.jpg
 
-FONT_UI_SOURCES := $(wildcard graphics/*.c kernel/*.c wm/novus-wm/*.c) \
-                   $(shell find apps/src -name '*.rs' -type f)
+# Cross-layer glyph inputs are explicit, one entry per owning module, so a
+# disabled module never leaves a dangling prerequisite and no wildcard can
+# silently pull another layer into the font generator.
+FONT_UI_SOURCES := $(if $(filter 1,$(ENABLE_graphics)),$(wildcard graphics/*.c)) \
+                   $(if $(filter 1,$(ENABLE_kernel)),$(wildcard kernel/*.c)) \
+                   $(if $(filter 1,$(ENABLE_wm)),$(wildcard wm/novus-wm/*.c)) \
+                   $(if $(filter 1,$(ENABLE_apps)),$(shell find apps/src -name '*.rs' -type f))
 build/nd_font_fallback.h: tools/fontgen/fallback.py graphics/nd_font_data.bin $(FONT_UI_SOURCES) | build
 	python3 tools/fontgen/fallback.py $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_font.o: build/nd_font_fallback.h
+endif
 
 # ---------------------------------------------------------------------------
 # Shell icons (assets/icons)
@@ -469,7 +485,9 @@ $(ICON_BLOB_H): $(ICON_IMGS) | build
 	  echo '#endif'; \
 	} > $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_icon.o: $(ICON_BLOB_H)
+endif
 
 # Boot logo: the splash runs before the heap and before any image decoder, so
 # boot.png is baked into a plain ARGB blob that nd_boot.c can blit directly.
@@ -479,7 +497,9 @@ BOOT_LOGO_H   := build/boot_logo.h
 $(BOOT_LOGO_H): $(BOOT_LOGO_PNG) tools/splash/mkbootlogo.py | build
 	python3 tools/splash/mkbootlogo.py $@
 
+ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_boot.o: $(BOOT_LOGO_H)
+endif
 
 # EDK II splash: keep the PNG alpha channel for the standalone GOP app. This
 # header is an input to the EDK II build, not to the normal kernel build, so
@@ -529,6 +549,7 @@ APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
 APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview nuspython oobe browser
+APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 APPS_BINS   := $(addprefix out/apps/,$(addsuffix .bin,$(APPS_NAMES)))
 APPS_BLOB_H := build/apps_blobs.h
 APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null) \
@@ -561,7 +582,7 @@ out/apps/%.bin: $(APPS_STAMP) | out
 	$(OBJCOPY) -O binary $(APPS_TARGET)/x86_64-unknown-none/release/$* $@
 	@printf 'apps: %s %s bytes\n' $* "$$(wc -c < $@)"
 
-$(NOVUSD_STAMP): $(NOVUSD_DEPS) $(APPS_STAMP) | build
+$(NOVUSD_STAMP): $(NOVUSD_DEPS) $(if $(filter 1,$(ENABLE_apps)),$(APPS_STAMP)) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(NOVUSD_DIR)/rust/nd-platform-novus && \
 	    CARGO_TARGET_DIR=$(NOVUSD_TARGET) $(CARGO) build --release --features app
@@ -588,6 +609,7 @@ $(APPS_BLOB_H): $(APPS_BINS) | build
 # process. It is linked at 0x400000 while the kernel maps it at 0x50000000,
 # which forces the base relocation path that M9 exists to exercise.
 WIN32_BINS   := out/win32/hello.exe out/win32/window.exe out/win32/tlsdemo.exe out/win32/msgdemo.exe out/win32/fileio.exe out/win32/wsdemo.exe out/win32/ctrldemo.exe out/win32/menudemo.exe out/win32/cpp98test.exe out/win32/resdemo.exe out/win32/editdemo.exe out/win32/verdemo.exe
+WIN32_BINS   := $(if $(filter 1,$(ENABLE_win32)),$(WIN32_BINS))
 # Not compilable here: this toolchain has no 32-bit target, and a .COM is
 # 16-bit real mode rather than a container. Both are written byte for byte by
 # tools/mkpe32.py so the loader's refusal path has real inputs.
@@ -687,7 +709,8 @@ $(WIN32_BLOB_H): $(WIN32_BINS) $(WIN32_GEN) $(WOW32_DEMO) | build
 	   echo '#endif'; } > $@
 
 # apps.c includes the generated headers; nothing else does.
-build/kernel_apps.o: $(APPS_BLOB_H) $(WIN32_BLOB_H)
+build/kernel_apps.o: $(if $(filter 1,$(ENABLE_apps)),$(APPS_BLOB_H)) \
+                     $(if $(filter 1,$(ENABLE_win32)),$(WIN32_BLOB_H))
 
 # 16-bit AP trampoline: real-mode code, so dedicated flags (no -mcmodel,
 # no -fshort-wchar, no unwind tables, no stack protector).
@@ -710,6 +733,13 @@ $(TRAMP_BLOB_S): $(TRAMPOLINE_BIN)
 $(TRAMP_BLOB_OBJ): $(TRAMP_BLOB_S) | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The AP trampoline is arch-owned even though it is built from generated
+# artifacts rather than an arch/ source path. Declare the cross-step edge
+# explicitly so `make modules` covers every object the kernel image links.
+ifeq ($(ENABLE_arch),1)
+module-arch: $(TRAMPOLINE_OBJ) $(TRAMP_BLOB_OBJ)
+endif
+
 # Compile every C/asm source into a flat object under build/. One explicit
 # rule per source is generated from $(SRC) and $(ASM_SRC) (a single pattern
 # rule cannot portably reverse the flattened stem back to the real source
@@ -731,7 +761,11 @@ $(foreach src,$(SRC) $(ASM_SRC),$(eval $(call COMPILE_rule,$(src))))
 # nkm.c embeds the generated test module array. Without this edge a
 # regenerated module (make nkm-test-module) leaves the object untouched
 # and the kernel keeps carrying a module image that exists nowhere else.
+ifeq ($(ENABLE_security),1)
+ifeq ($(CONFIG_NOVUS_NKM),y)
 build/security_nkm_nkm.o: security/nkm/nkm_test_module.h
+endif
+endif
 
 # Output directories.
 out build:
