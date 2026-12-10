@@ -35,26 +35,37 @@ int ntf_write_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count,
   return blkdev_write(fs->dev, sector, (UINTN)sectors, buf);
 }
 
-static void ntf_fixup_read(UINT8 *rec, UINT32 size) {
+/* Undo the update-sequence array of one MFT record.
+ *
+ * Each sector of an NTFS record ends with the record's sequence number; the
+ * two bytes it displaced live in the USA array. Reading has to compare the
+ * last two bytes of every sector against that number and then put the saved
+ * bytes back. This used to compare the *array entries* against it instead -
+ * so the comparison failed on every record the driver itself wrote (the
+ * array holds the displaced bytes, not the number), the function returned
+ * early, and no sector was ever restored. Nothing detected a torn record,
+ * and sector-end bytes stayed as the sequence number. */
+static int ntf_fixup_read(UINT8 *rec, UINT32 size) {
   UINT16 usa_off = ntf_le16(rec + 4);
   UINT16 usa_cnt = ntf_le16(rec + 6);
   UINT16 usn;
   UINT32 i;
 
   if (usa_off == 0u || usa_cnt < 2u || (UINT32)usa_off + 2u * usa_cnt > size) {
-    return;
+    return -1;
   }
   usn = ntf_le16(rec + usa_off);
   for (i = 1u; i < usa_cnt; i++) {
     UINT32 at = i * NTFS_SECTOR_SIZE;
     if (at > size) {
-      break;
+      return -1;
     }
-    if (ntf_le16(rec + usa_off + 2u * i) != usn) {
-      return;
+    if (ntf_le16(rec + at - 2u) != usn) {
+      return -1;
     }
-    ntf_st16(rec + at - 2u, usn);
+    ntf_st16(rec + at - 2u, ntf_le16(rec + usa_off + 2u * i));
   }
+  return 0;
 }
 
 void ntf_fixup_encode(UINT8 *rec, UINT32 size) {
@@ -204,7 +215,12 @@ int ntfs_record_read(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
   if (memcmp(buf, "FILE", 4) != 0) {
     return -1;
   }
-  ntf_fixup_read(buf, fs->mft_record_size);
+  /* A record whose sectors do not carry the same sequence number is a torn
+   * write. Reporting it as an I/O error is what lets the caller say so
+   * instead of indexing names out of a half-written record. */
+  if (ntf_fixup_read(buf, fs->mft_record_size) != 0) {
+    return -1;
+  }
   return 0;
 }
 
@@ -729,7 +745,9 @@ static int ntf_boot_record(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
                   buf) != 0 || memcmp(buf, "FILE", 4) != 0) {
     return -1;
   }
-  ntf_fixup_read(buf, fs->mft_record_size);
+  if (ntf_fixup_read(buf, fs->mft_record_size) != 0) {
+    return -1;
+  }
   return 0;
 }
 

@@ -23,6 +23,7 @@ OPTIONAL_SHELL = (
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
+    "ntfs-index-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
 )
 REQUIRED_PYTHON = (
