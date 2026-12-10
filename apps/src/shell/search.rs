@@ -465,8 +465,46 @@ fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], insensitive: bool, out: &
     }
 }
 
-/* Walk the tree without holding a descriptor.
+/* What `find` prints, gathered once so the walker does not have to re-derive
+ * it at every level: the name pattern and its case sensitivity, an optional
+ * `-type` filter, and an optional `-maxdepth`. */
+struct FindOpts<'a> {
+    pattern: &'a [u8],
+    insensitive: bool,
+    kind: Option<u16>,
+    maxdepth: Option<usize>,
+}
+
+impl FindOpts<'_> {
+    fn emit(&self, path: &[u8], name: &[u8], mode: u16, depth: usize, out: &mut dyn Sink) {
+        if let Some(max) = self.maxdepth {
+            if depth > max {
+                return;
+            }
+        }
+        if let Some(kind) = self.kind {
+            if kind != mode {
+                return;
+            }
+        }
+        emit_path(path, name, self.pattern, self.insensitive, out);
+    }
+
+    /// Whether the walk may still descend below `depth`.
+    fn descends(&self, depth: usize) -> bool {
+        self.maxdepth.map_or(true, |max| depth < max)
+    }
+}
+
+/* `find <dir>` used to accept exactly one shape, so `find . -type f` (the way
+ * every shell script enumerates files) exited 2 on the usage line, which reads
+ * as "nothing found". Two predicates cover most of what those scripts want:
+ * `-type f|d` to tell files from directories, and `-maxdepth N` to stop the
+ * walk from crossing into the whole tree. Predicates and the starting path may
+ * appear in any order, `--` ends the predicates, and an unknown predicate is
+ * an error instead of a pattern that matches nothing.
  *
+ * Walk the tree without holding a descriptor.
  * The kernel gives a task sixteen descriptors (TASK_FD_MAX in
  * kernel/sched.h; 0..2 are stdio), so a recursive walk that keeps its parent
  * directory open dies around depth thirteen. This walker used to guard itself
@@ -480,11 +518,14 @@ fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], insensitive: bool, out: &
 fn find_dir(
     path: &[u8],
     name: &[u8],
-    pattern: &[u8],
-    insensitive: bool,
+    opts: &FindOpts,
+    depth: usize,
     out: &mut dyn Sink,
 ) -> bool {
-    emit_path(path, name, pattern, insensitive, out);
+    opts.emit(path, name, fs::MODE_DIR, depth, out);
+    if !opts.descends(depth) {
+        return true;
+    }
     let mut ok = true;
     let mut index = 0usize;
     loop {
@@ -526,12 +567,36 @@ fn find_dir(
         }
         child[name_start..end].copy_from_slice(name);
         if entry.mode == fs::MODE_DIR {
-            ok &= find_dir(&child[..end], name, pattern, insensitive, out);
+            ok &= find_dir(&child[..end], name, opts, depth + 1, out);
         } else {
-            emit_path(&child[..end], name, pattern, insensitive, out);
+            opts.emit(&child[..end], name, entry.mode, depth + 1, out);
         }
     }
     ok
+}
+
+/// The value of a predicate that takes one argument.
+fn take_arg<'a>(cmd: &Cmd<'a>, k: &mut usize) -> Option<&'a [u8]> {
+    if *k >= cmd.argc {
+        return None;
+    }
+    let v = cmd.argv[*k];
+    *k += 1;
+    Some(v)
+}
+
+fn parse_depth(b: &[u8]) -> Option<usize> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0usize;
+    for &c in b.iter() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as usize;
+    }
+    Some(v)
 }
 
 pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -542,34 +607,94 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      *   find <directory> (-name|-iname) <name pattern>
      *   find <directory>                 (everything under it)
      *
-     * Only the `find <dir> <pattern>` form used to be understood, so the
-     * canonical `find . -name '*.txt'` came back as the usage line with status
-     * 2 - and, read as a "no match", sent the caller looking for a missing
-     * file. `-iname` was missing for the same reason but with a worse failure:
-     * it is the one form people reach for on a file system that preserves case
-     * (`find / -iname '*.png'`), and it exited 2 on the usage line, which reads
-     * as "no such file" in a script. Both options are recognised literally (no
-     * prefix matching); anything else is still a usage error so a typo cannot
-     * quietly search for a pattern that means nothing. */
+     * Plus the predicates that turn the walk into an enumeration: `-type f|d`,
+     * `-maxdepth N` and a `--` that lets a path begin with a dash. Predicates
+     * are recognised literally; anything else is a usage error so a typo
+     * cannot quietly search for a pattern that means nothing. */
+    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-type f|d] [-maxdepth N]\n";
+    let mut start: Option<&[u8]> = None;
+    let mut pattern: &[u8] = b"*";
     let mut insensitive = false;
-    let (start, pattern): (&[u8], &[u8]) = match cmd.argc {
-        2 => (cmd.argv[1], b"*"),
-        3 if cmd.argv[1] == b"-name" => (b".", cmd.argv[2]),
-        3 if cmd.argv[1] == b"-iname" => {
-            insensitive = true;
-            (b".", cmd.argv[2])
+    let mut kind: Option<u16> = None;
+    let mut maxdepth: Option<usize> = None;
+    let mut k = 1usize;
+    let mut operands_only = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        k += 1;
+        if !operands_only && a == b"--" {
+            operands_only = true;
+            continue;
         }
-        3 => (cmd.argv[1], cmd.argv[2]),
-        4 if cmd.argv[2] == b"-name" => (cmd.argv[1], cmd.argv[3]),
-        4 if cmd.argv[2] == b"-iname" => {
-            insensitive = true;
-            (cmd.argv[1], cmd.argv[3])
+        if !operands_only && a.len() > 1 && a[0] == b'-' {
+            match a {
+                b"-name" | b"-iname" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '");
+                        out.write(a);
+                        out.write(b"'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    pattern = v;
+                    insensitive = a == b"-iname";
+                }
+                b"-type" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '-type'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    kind = match v {
+                        b"f" => Some(fs::MODE_FILE),
+                        b"d" => Some(fs::MODE_DIR),
+                        _ => {
+                            out.write(b"find: unknown argument to -type: '");
+                            out.write(v);
+                            out.write(b"'\n");
+                            out.write(USAGE);
+                            return 2;
+                        }
+                    };
+                }
+                b"-maxdepth" => {
+                    let Some(v) = take_arg(cmd, &mut k) else {
+                        out.write(b"find: missing argument to '-maxdepth'\n");
+                        out.write(USAGE);
+                        return 2;
+                    };
+                    maxdepth = match parse_depth(v) {
+                        Some(n) => Some(n),
+                        None => {
+                            out.write(b"find: invalid argument to -maxdepth: '");
+                            out.write(v);
+                            out.write(b"'\n");
+                            out.write(USAGE);
+                            return 2;
+                        }
+                    };
+                }
+                /* `-print` is the default action of GNU find; accepting it keeps
+                 * the common `find . -type f -print` from failing. */
+                b"-print" => {}
+                _ => {
+                    out.write(b"find: unknown predicate '");
+                    out.write(a);
+                    out.write(b"'\n");
+                    out.write(USAGE);
+                    return 2;
+                }
+            }
+            continue;
         }
-        _ => {
-            out.write(b"usage: find <directory> [-name|-iname] <name pattern>\n");
+        if start.is_some() {
+            out.write(b"find: only one starting path is supported\n");
+            out.write(USAGE);
             return 2;
         }
-    };
+        start = Some(a);
+    }
+    let start = start.unwrap_or(b".");
     let mut path = [0; PATH_MAX];
     let n = shell.abs_path(start, &mut path);
     let path = &path[..n];
@@ -584,14 +709,15 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
         return 2;
     };
     let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
+    let opts = FindOpts { pattern, insensitive, kind, maxdepth };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
      * whether that one name matches. The walker only knows how to open
      * directories, so a regular file used to come back as "cannot open" with
      * status 1, which reads as a broken file system rather than a filter that
      * did not match. */
     if st.mode != fs::MODE_DIR {
-        emit_path(path, name, pattern, insensitive, out);
+        opts.emit(path, name, st.mode, 0, out);
         return 0;
     }
-    if find_dir(path, name, pattern, insensitive, out) { 0 } else { 1 }
+    if find_dir(path, name, &opts, 0, out) { 0 } else { 1 }
 }
