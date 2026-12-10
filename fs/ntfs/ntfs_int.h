@@ -9,6 +9,9 @@
 
 #define NTFS_USA_OFF 0x30u
 #define NTFS_ATTR_HDR 0x18u
+#define NTFS_UPCASE_RECORD 10u
+#define NTF_UPCASE_ENTRIES 65536u
+#define NTF_UPCASE_BYTES  (NTF_UPCASE_ENTRIES * 2u) /* 128 KiB, the $UpCase file */
 
 static inline UINT16 ntf_le16(const UINT8 *p) {
   return (UINT16)((UINT16)p[0] | ((UINT16)p[1] << 8));
@@ -41,8 +44,7 @@ static inline void ntf_st64(UINT8 *p, UINT64 v) {
 }
 
 /* Raw volume transfer. */
-int ntf_read_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count, void *buf);
-int ntf_write_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count,
+int ntf_read_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count, void *buf);int ntf_write_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count,
                        const void *buf);
 
 /* Record helpers. */
@@ -62,6 +64,11 @@ int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out);
 int ntf_cluster_free(ntfs_fs_t *fs, UINT64 lcn, UINT64 count);
 UINT32 ntf_record_from_ref(UINT64 ref);
 UINT64 ntf_ref_make(UINT32 rec, UINT16 seq);
+
+/* Uppercase mapping for one code point when $UpCase is not available (or has
+ * no entry for it): ASCII, Latin-1, Greek and Cyrillic, exactly the table the
+ * formatter writes, so a name compares the same before and after a mount. */
+UINT32 ntf_upcase_fallback(UINT32 cp);
 
 /* Directory index iteration. `cb` returns 1 to stop. */
 typedef int (*ntf_index_cb_t)(void *arg, UINT32 rec, const char *name,

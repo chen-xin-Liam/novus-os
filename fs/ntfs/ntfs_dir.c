@@ -23,18 +23,64 @@ static UINT32 ntf_strlen(const char *s) {
   return n;
 }
 
-static int ntf_strcmp(const char *a, const char *b) {
-  UINT32 i = 0u;
-  if (a == NULL || b == NULL) {
-    return (a == b) ? 0 : 1;
-  }
-  while (a[i] != '\0' && b[i] != '\0') {
-    if ((UINT8)a[i] != (UINT8)b[i]) {
-      return (int)(UINT8)a[i] - (int)(UINT8)b[i];
+static UINT32 ntf_utf8_next(const char *s, UINT32 *cp);
+
+/* NTFS compares names after mapping every code unit through $UpCase, so
+ * "README.TXT" and "readme.txt" are one name. A zero entry - or a volume
+ * with no readable table - falls back to the formatter's own fold. */
+static UINT32 ntf_fold(ntfs_fs_t *fs, UINT32 cp) {
+  if (cp < (UINT32)NTF_UPCASE_ENTRIES && fs != NULL && fs->upcase != NULL) {
+    UINT32 u = (UINT32)fs->upcase[cp];
+    if (u != 0u) {
+      return u;
     }
-    i++;
   }
-  return (int)(UINT8)a[i] - (int)(UINT8)b[i];
+  return ntf_upcase_fallback(cp);
+}
+
+/* Compare two UTF-8 names the way an NTFS index does. Returns <0, 0, >0. */
+static int ntf_name_cmp(ntfs_fs_t *fs, const char *a, const char *b) {
+  UINT32 ia = 0u;
+  UINT32 ib = 0u;
+
+  if (a == NULL || b == NULL) {
+    return (a == b) ? 0 : (a == NULL ? -1 : 1);
+  }
+  for (;;) {
+    UINT32 ca = 0u;
+    UINT32 cb = 0u;
+    UINT32 na;
+    UINT32 nb;
+    UINT32 fa;
+    UINT32 fb;
+
+    na = (a[ia] != '\0') ? ntf_utf8_next(a + ia, &ca) : 0u;
+    nb = (b[ib] != '\0') ? ntf_utf8_next(b + ib, &cb) : 0u;
+    if (na == 0u && a[ia] != '\0') { /* malformed: compare the raw byte */
+      ca = (UINT8)a[ia];
+      na = 1u;
+    }
+    if (nb == 0u && b[ib] != '\0') {
+      cb = (UINT8)b[ib];
+      nb = 1u;
+    }
+    if (na == 0u && nb == 0u) {
+      return 0;
+    }
+    if (na == 0u) {
+      return -1;
+    }
+    if (nb == 0u) {
+      return 1;
+    }
+    fa = ntf_fold(fs, ca);
+    fb = ntf_fold(fs, cb);
+    ia += na;
+    ib += nb;
+    if (fa != fb) {
+      return fa < fb ? -1 : 1;
+    }
+  }
 }
 
 /* Decode one UTF-8 sequence. Returns the number of bytes consumed (0 on a
@@ -469,6 +515,7 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
 }
 
 typedef struct {
+  ntfs_fs_t  *fs;
   const char *want;
   UINT32      found;
 } ntf_find_ctx_t;
@@ -478,7 +525,7 @@ static int ntf_find_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
   ntf_find_ctx_t *c = (ntf_find_ctx_t *)arg;
   (void)is_dir;
   (void)size;
-  if (ntf_strcmp(c->want, name) == 0) {
+  if (ntf_name_cmp(c->fs, c->want, name) == 0) {
     c->found = rec;
     return 1;
   }
@@ -491,10 +538,10 @@ UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   if (name == NULL) {
     return 0u;
   }
-  if (ntf_strcmp(name, ".") == 0) {
+  if (name[0] == '.' && name[1] == '\0') {
     return dir;
   }
-  if (ntf_strcmp(name, "..") == 0) {
+  if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
     UINT8 rec[NTFS_RECORD_SIZE];
     if (ntfs_record_read(fs, dir, rec) != 0) {
       return 0u;
@@ -518,6 +565,7 @@ UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name) {
     }
     return 0u;
   }
+  c.fs = fs;
   c.want = name;
   c.found = 0u;
   (void)ntf_index_walk(fs, dir, ntf_find_cb, &c);
@@ -745,7 +793,27 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   return ntfs_record_write(fs, recno, rec);
 }
 
-/* Rebuild one INDX block with an entry inserted or removed. */
+/* One index entry whose key is the FILE_NAME attribute for `name`. */
+static UINT32 ntf_entry_len(const char *name) {
+  return ntf_align8(0x10u + 0x42u + (UINT32)ntf_strlen(name) * 2u);
+}
+
+static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
+                              UINT32 rec, UINT8 is_dir, UINT64 size) {
+  UINT32 elen = ntf_entry_len(name);
+  UINT32 keylen = 0x42u + (UINT32)ntf_strlen(name) * 2u;
+  UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
+
+  memset(dst, 0, elen);
+  ntf_st64(dst, ntf_ref_make(rec, 1u));
+  ntf_st16(dst + 8, (UINT16)elen);
+  ntf_st16(dst + 10, (UINT16)keylen);
+  memset(key, 0, sizeof(key));
+  (void)ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  memcpy(dst + 0x10, key, keylen);
+  return elen;
+}
+
 static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
                                   const char *add_name, UINT32 add_rec,
                                   UINT8 add_dir, UINT64 add_size,
@@ -756,10 +824,15 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
   UINT8  nv[NTFS_CLUSTER_SIZE];
   UINT32 nvlen = base;
   UINT32 at = base;
+  UINT32 add_len = 0u;
+  int    added = 0;
 
   memset(nv, 0, sizeof(nv));
   /* Preserve the block header, then rebuild the entry list. */
   memcpy(nv, h, base);
+  if (add_name != NULL) {
+    add_len = ntf_entry_len(add_name);
+  }
   while (at + 0x10u <= base + total && at + 0x10u <= fs->cluster_size) {
     const UINT8 *e = h + at;
     UINT32 elen = ntf_le16(e + 8);
@@ -767,18 +840,35 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
     char    name[NTFS_NAME_UTF8_MAX];
+    int     have_name = 0;
     int     drop = 0;
 
     if (elen < 0x10u || (flags & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    if (remove_name != NULL && keylen >= 0x42u) {
+    if (keylen >= 0x42u &&
+        (remove_name != NULL || (add_name != NULL && added == 0))) {
       ntf_name_from_u16(key + 0x42, key[0x40], name, sizeof(name));
-      if (ntf_strcmp(name, remove_name) == 0) {
-        drop = 1;
-      }
+      have_name = 1;
+    }
+    if (remove_name != NULL && have_name != 0 &&
+        ntf_name_cmp(fs, name, remove_name) == 0) {
+      drop = 1;
     }
     if (!drop) {
+      /* An NTFS index is sorted by the same collation used to compare:
+       * appending turned every create into an out-of-order index, which
+       * Windows reports as damage. Insert where the name belongs. */
+      if (add_name != NULL && added == 0 && have_name != 0 &&
+          ntf_name_cmp(fs, add_name, name) < 0) {
+        if (nvlen + add_len + 0x10u > sizeof(nv)) {
+          return -1;
+        }
+        (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                              add_size);
+        nvlen += add_len;
+        added = 1;
+      }
       if (nvlen + elen + 0x10u > sizeof(nv)) {
         return -1;
       }
@@ -787,25 +877,13 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
     }
     at += elen;
   }
-  if (add_name != NULL) {
-    UINT32 nlen = (UINT32)ntf_strlen(add_name);
-    UINT32 keylen = 0x42u + nlen * 2u;
-    UINT32 elen = ntf_align8(0x10u + keylen);
-    UINT8 *e;
-    UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
-
-    if (nvlen + elen + 0x10u > sizeof(nv)) {
+  if (add_name != NULL && added == 0) {
+    if (nvlen + add_len + 0x10u > sizeof(nv)) {
       return -1;
     }
-    e = nv + nvlen;
-    memset(e, 0, elen);
-    ntf_st64(e, ntf_ref_make(add_rec, 1u));
-    ntf_st16(e + 8, (UINT16)elen);
-    ntf_st16(e + 10, (UINT16)keylen);
-    memset(key, 0, sizeof(key));
-    (void)ntf_filename_value(key, dir, add_name, add_dir, add_size, 1u);
-    memcpy(e + 0x10, key, keylen);
-    nvlen += elen;
+    (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                          add_size);
+    nvlen += add_len;
   }
   {
     UINT8 *e = nv + nvlen;
@@ -837,6 +915,8 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   UINT32       attr_off = 0u;
   UINT32       attr_len = 0u;
   UINT32       used;
+  UINT32       add_len = 0u;
+  int          added = 0;
   UINT8       *blk;
 
   blk = ntf_indx_read(fs, dir);
@@ -866,6 +946,9 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   memcpy(nv, v, 0x10u + entries_off);
   nvlen = 0x10u + entries_off;
   at = 0x10u + entries_off;
+  if (add_name != NULL) {
+    add_len = ntf_entry_len(add_name);
+  }
 
   while (at + 0x10u <= 0x10u + total && at + 0x10u <= vlen) {
     const UINT8 *e = v + at;
@@ -874,6 +957,7 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
     char    name[NTFS_NAME_UTF8_MAX];
+    int     have_name = 0;
     int     drop = 0;
 
     if (elen < 0x10u) {
@@ -883,13 +967,27 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
       break;
     }
     name[0] = '\0';
-    if (remove_name != NULL && keylen >= 0x42u) {
+    if (keylen >= 0x42u &&
+        (remove_name != NULL || (add_name != NULL && added == 0))) {
       ntf_name_from_u16(key + 0x42, key[0x40], name, sizeof(name));
-      if (ntf_strcmp(name, remove_name) == 0) {
-        drop = 1;
-      }
+      have_name = 1;
+    }
+    if (remove_name != NULL && have_name != 0 &&
+        ntf_name_cmp(fs, name, remove_name) == 0) {
+      drop = 1;
     }
     if (!drop) {
+      /* Sorted insert, as in the INDX block path above. */
+      if (add_name != NULL && added == 0 && have_name != 0 &&
+          ntf_name_cmp(fs, add_name, name) < 0) {
+        if (nvlen + add_len > sizeof(nv) - 0x30u) {
+          return -1;
+        }
+        (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                              add_size);
+        nvlen += add_len;
+        added = 1;
+      }
       if (nvlen + elen > sizeof(nv) - 0x30u) {
         return -1;
       }
@@ -899,26 +997,13 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     at += elen;
   }
 
-  if (add_name != NULL) {
-    UINT32 nlen = (UINT32)ntf_strlen(add_name);
-    UINT32 keylen = 0x42u + nlen * 2u;
-    UINT32 elen = ntf_align8(0x10u + keylen);
-    UINT8 *e;
-    UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
-
-    if (nvlen + elen + 0x10u > sizeof(nv)) {
+  if (add_name != NULL && added == 0) {
+    if (nvlen + add_len > sizeof(nv) - 0x30u) {
       return -1;
     }
-    e = nv + nvlen;
-    memset(e, 0, elen);
-    ntf_st64(e, ntf_ref_make(add_rec, 1u));
-    ntf_st16(e + 8, (UINT16)elen);
-    ntf_st16(e + 10, (UINT16)keylen);
-    ntf_st16(e + 12, 0u);
-    memset(key, 0, sizeof(key));
-    (void)ntf_filename_value(key, dir, add_name, add_dir, add_size, 1u);
-    memcpy(e + 0x10, key, keylen);
-    nvlen += elen;
+    (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                          add_size);
+    nvlen += add_len;
   }
 
   /* Last entry. */

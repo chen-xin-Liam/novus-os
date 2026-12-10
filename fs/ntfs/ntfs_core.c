@@ -84,6 +84,86 @@ UINT64 ntf_ref_make(UINT32 rec, UINT16 seq) {
   return (UINT64)rec | ((UINT64)seq << 48);
 }
 
+UINT32 ntf_upcase_fallback(UINT32 c) {
+  if (c >= 'a' && c <= 'z') {
+    return c - 0x20u;
+  }
+  if (c >= 0xE0u && c <= 0xFEu && c != 0xF7u) {
+    return c - 0x20u;
+  }
+  if (c == 0xFFu) {
+    return 0x178u;
+  }
+  if (c >= 0x3B1u && c <= 0x3C9u) {
+    return c == 0x3C2u ? 0x3A3u : c - 0x20u;
+  }
+  if (c >= 0x430u && c <= 0x44Fu) {
+    return c - 0x20u;
+  }
+  if (c >= 0x450u && c <= 0x45Fu) {
+    return c - 0x50u;
+  }
+  return c;
+}
+
+/* Read $UpCase (MFT record 10, $DATA) into the session. Every NTFS name
+ * comparison is defined on this table, so the driver has to have it: with
+ * nothing but byte comparison "README.TXT" and "readme.txt" were different
+ * files, and creating the second spelling put two entries in one directory.
+ *
+ * A volume with no readable table is not refused - the fallback fold covers
+ * the names the formatter writes - but the mount says so once. */
+static void ntf_load_upcase(ntfs_fs_t *fs) {
+  ntfs_attr_t at;
+  UINT16     *tab;
+  UINT32      want = NTF_UPCASE_BYTES;
+  UINT32      got;
+
+  fs->upcase = NULL;
+  fs->upcase_ok = 0u;
+  if (ntfs_attr_load(fs, NTFS_UPCASE_RECORD, NTFS_AT_DATA, &at) != 0) {
+    kputs("[NTFS] $UpCase missing; names fold ASCII only\n");
+    return;
+  }
+  tab = (UINT16 *)kmalloc(want);
+  if (tab == NULL) {
+    if (!at.non_resident) {
+      kfree(at.value);
+      at.value = NULL;
+    }
+    kputs("[NTFS] $UpCase: out of memory; names fold ASCII only\n");
+    return;
+  }
+  if (at.non_resident) {
+    got = (at.data_size < (UINT64)want) ? (UINT32)at.data_size : want;
+    if (got < 2u ||
+        ntf_run_read(fs, at.runs, at.n_runs, 0u, tab, got) != 0) {
+      kfree(tab);
+      kputs("[NTFS] $UpCase unreadable; names fold ASCII only\n");
+      return;
+    }
+  } else {
+    got = (at.value_len < want) ? at.value_len : want;
+    if (got < 2u) {
+      kfree(at.value);
+      at.value = NULL;
+      kfree(tab);
+      kputs("[NTFS] $UpCase empty; names fold ASCII only\n");
+      return;
+    }
+    memcpy(tab, at.value, got);
+    kfree(at.value);
+    at.value = NULL;
+  }
+  /* kmalloc zeroes, and a zero entry means "no mapping" below, so a table
+   * that stops short behaves like the shorter table it is. */
+  fs->upcase = tab;
+  fs->upcase_ok = (UINT8)(got >= want ? 1u : 0u);
+  if (fs->upcase_ok == 0u) {
+    kputs("[NTFS] $UpCase short; missing entries fold ASCII\n");
+  }
+}
+
 /* Resolve an MFT record number to its byte offset through the $MFT runs. */
 static int ntf_mft_off(ntfs_fs_t *fs, UINT32 rec, UINT64 *byte_off,
                        UINT64 *lcn, UINT64 *cluster_off) {
@@ -768,6 +848,7 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
     fs->mounted = 0u;
     return -1;
   }
+  ntf_load_upcase(fs);
   kputs("[NTFS] mounted: ");
   kputs_hex(fs->cluster_count);
   kputs(" clusters of ");
@@ -779,6 +860,11 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
 void ntfs_unmount(ntfs_fs_t *fs) {
   if (fs != NULL) {
     fs->mounted = 0u;
+    if (fs->upcase != NULL) {
+      kfree(fs->upcase);
+      fs->upcase = NULL;
+    }
+    fs->upcase_ok = 0u;
   }
 }
 

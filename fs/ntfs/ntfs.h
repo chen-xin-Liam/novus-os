@@ -87,6 +87,13 @@ typedef struct {
   ntfs_run_t bmp_runs[NTFS_MAX_RUNS];
   UINT32     bmp_n_runs;
   UINT64     bmp_bytes;
+
+  /* $UpCase, the 65536-entry map every NTFS name comparison goes through,
+   * loaded at mount (128 KiB). NULL when the volume has no readable table;
+   * comparisons then fall back to the ASCII/Latin-1/Greek/Cyrillic fold the
+   * formatter writes, so the driver still behaves like the volume it made. */
+  UINT16    *upcase;
+  UINT8      upcase_ok;
 } ntfs_fs_t;
 
 /* API --------------------------------------------------------------- */
