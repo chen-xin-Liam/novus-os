@@ -55,12 +55,42 @@ static int fake_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
   return rename_result;
 }
 
+/* Removal side: every name below a directory is a one-byte regular file, so
+ * the only thing that can stop vfs_mount_unlink_path() is the path guard. */
+static int unlink_calls;
+static char last_unlink[VFS_NAME_MAX + 1u];
+
+static int fake_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
+  (void)fs;
+  if (ino == 0u) {
+    return -1;
+  }
+  if (size != NULL) {
+    *size = 0u;
+  }
+  if (mode != NULL) {
+    *mode = VFS_MODE_FILE;
+  }
+  return 0;
+}
+
+static int fake_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  (void)fs;
+  (void)dir;
+  unlink_calls++;
+  strncpy(last_unlink, name, VFS_NAME_MAX);
+  last_unlink[VFS_NAME_MAX] = '\0';
+  return 0;
+}
+
 static void fs_init(vfs_fs_t *fs, UINT32 root, int with_rename) {
   memset(fs, 0, sizeof(*fs));
   fs->kind = VFS_KIND_NOVUSFS;
   fs->root = root;
   fs->persistent = 1;
   fs->lookup = fake_lookup;
+  fs->stat = fake_stat;
+  fs->unlink = fake_unlink;
   fs->rename = with_rename ? fake_rename : NULL;
 }
 
@@ -132,6 +162,57 @@ int main(void) {
   CHECK(vfs_mount_rename_path("/Novus/kernel.efi", "/Novus/x.efi") == -1);
   CHECK(vfs_mount_rename_path("/disk0", "/disk0x") == -1);
   CHECK(vfs_mount_rename_path("/nogone/a.txt", "/disk0/a.txt") == -1);
+
+  /* /Novus is the boot root's program tree: nothing in it may be removed or
+   * moved. The path arrives as the raw bytes of a syscall buffer, so the
+   * guard has to hold for every spelling of it, not only the canonical one.
+   * `//Novus/sh.bin` used to walk straight past the guard and unlink the
+   * program: the shell folds slashes before it calls in, a program that does
+   * not need not be written in Rust to reach this. */
+  unlink_calls = 0;
+  CHECK(vfs_mount_unlink_path("/Novus/sh.bin") == -1);
+  CHECK(vfs_mount_unlink_path("//Novus/sh.bin") == -1);
+  CHECK(vfs_mount_unlink_path("///Novus//sh.bin") == -1);
+  CHECK(vfs_mount_unlink_path("//Novus") == -1);
+  CHECK(vfs_mount_unlink_path("Novus/sh.bin") == -1); /* relative to root */
+  CHECK(unlink_calls == 0);
+
+  rename_calls = 0;
+  CHECK(vfs_mount_rename_path("//Novus/sh.bin", "/tmp/sh.bin") == -1);
+  CHECK(vfs_mount_rename_path("/tmp/sh.bin", "//Novus/sh.bin") == -1);
+  CHECK(vfs_mount_rename_path("Novus/sh.bin", "/tmp/sh.bin") == -1);
+  CHECK(vfs_mount_rename_path("/tmp/a.bin", "Novus/a.bin") == -1);
+  CHECK(rename_calls == 0);
+
+  /* A mount point is not a directory entry of the back end underneath it,
+   * whichever way the path is spelled: `rm //disk0` must not reach the
+   * hidden directory that the mount covers. */
+  unlink_calls = 0;
+  CHECK(vfs_mount_unlink_path("//disk0") == -1);
+  CHECK(vfs_mount_unlink_path("/mnt//ext4") == -1);
+  CHECK(vfs_mount_unlink_path("/disk0/") == -1);
+  CHECK(unlink_calls == 0);
+
+  /* Spelling must not cost the ordinary case: the canonical form of a
+   * doubled separator still names the file the user meant. */
+  unlink_calls = 0;
+  CHECK(vfs_mount_unlink_path("/tmp//ok.txt") == 0);
+  CHECK(unlink_calls == 1);
+  CHECK(strcmp(last_unlink, "ok.txt") == 0);
+
+  rename_calls = 0;
+  rename_result = 0; /* the refusal above left the back end saying no */
+  CHECK(vfs_mount_rename_path("//disk0//a.txt", "/disk0/b.txt") == 0);
+  CHECK(rename_calls == 1);
+  CHECK(strcmp(last_old, "a.txt") == 0);
+  CHECK(strcmp(last_new, "b.txt") == 0);
+
+  /* "/" alone names no entry to remove or move. */
+  unlink_calls = 0;
+  CHECK(vfs_mount_unlink_path("/") == -1);
+  CHECK(vfs_mount_unlink_path("//") == -1);
+  CHECK(unlink_calls == 0);
+
   printf("[VFS-RENAME-TEST] %u checks, %u failures\n", checks, failures);
   return failures == 0u ? 0 : 1;
 }

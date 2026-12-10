@@ -237,16 +237,53 @@ int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
 /* Path-level operations on the resolved back end                       */
 /* ------------------------------------------------------------------ */
 
-static void bounded_copy(char *dst, const char *src, UINTN cap) {
+/* One spelling for every comparison in this file.
+ *
+ * The path reaching the remove/rename entry points is the raw content of a
+ * syscall buffer, so `/Novus/x`, `//Novus/x`, `///Novus//x` and `Novus/x`
+ * (relative to the root) all name the same entry. The mount table and the
+ * /Novus guard keep canonical strings, and a raw comparison against them
+ * lets `//Novus/sh.bin` through the guard - the guard then resolves it and
+ * deletes a program out of the boot root. The shell happens to fold slashes
+ * before it calls in, which is exactly why the hole stayed invisible: the
+ * protection has to hold for programs that do not.
+ *
+ * Canonical form: absolute, single slashes, no trailing slash, no component
+ * folding - "." and ".." are directory entries to a back end, not spelling,
+ * and resolving them here would invent a lookup the file system may not
+ * have. A bare "/" is refused: it is not a removable entry and not a move
+ * target. */
+static int canon_path(char *dst, UINTN cap, const char *src) {
+  UINTN o = 0;
   UINTN i = 0;
 
-  if (src != NULL) {
-    while (i + 1u < cap && src[i] != '\0') {
-      dst[i] = src[i];
+  if (dst == NULL || src == NULL || cap < 2u) {
+    return -1;
+  }
+  while (src[i] != '\0') {
+    UINTN start;
+
+    if (src[i] == '/') {
+      i++;
+      continue;
+    }
+    start = i;
+    while (src[i] != '\0' && src[i] != '/') {
       i++;
     }
+    dst[o++] = '/';
+    if (o + (i - start) >= cap) {
+      return -1; /* would be cut short: refuse instead of acting on a prefix */
+    }
+    while (start < i) {
+      dst[o++] = src[start++];
+    }
   }
-  dst[i] = '\0';
+  if (o == 0u) {
+    return -1;
+  }
+  dst[o] = '\0';
+  return 0;
 }
 
 /* /Novus is the system tree: programs may read it, run what is in it, and
@@ -280,11 +317,15 @@ int vfs_mount_unlink_path(const char *path) {
   UINT16          mode = 0;
   UINT32          entries = 0u;
 
-  if (path == NULL || vfs_mount_find_path(path) != NULL ||
-      path_is_system(path)) {
+  if (path == NULL) {
     return -1;
   }
-  bounded_copy(copy, path, sizeof(copy));
+  if (canon_path(copy, sizeof(copy), path) != 0) {
+    return -1;
+  }
+  if (vfs_mount_find_path(copy) != NULL || path_is_system(copy)) {
+    return -1;
+  }
   if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
       fs->readonly != 0u) {
     return -1;
@@ -314,14 +355,17 @@ int vfs_mount_rename_path(const char *old_path, const char *new_path) {
   char     *oleaf;
   char     *nleaf;
 
-  if (old_path == NULL || new_path == NULL ||
-      path_is_system(old_path) || path_is_system(new_path) ||
-      vfs_mount_find_path(old_path) != NULL ||
-      vfs_mount_find_path(new_path) != NULL) {
+  if (old_path == NULL || new_path == NULL) {
     return -1;
   }
-  bounded_copy(oc, old_path, sizeof(oc));
-  bounded_copy(nc, new_path, sizeof(nc));
+  if (canon_path(oc, sizeof(oc), old_path) != 0 ||
+      canon_path(nc, sizeof(nc), new_path) != 0) {
+    return -1;
+  }
+  if (path_is_system(oc) || path_is_system(nc) ||
+      vfs_mount_find_path(oc) != NULL || vfs_mount_find_path(nc) != NULL) {
+    return -1;
+  }
   if (vfs_resolve_parent(oc, &ofs, &oparent, &oleaf) != 0 ||
       vfs_resolve_parent(nc, &nfs, &nparent, &nleaf) != 0) {
     return -1;
