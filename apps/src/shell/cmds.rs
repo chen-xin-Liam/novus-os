@@ -471,31 +471,109 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     status
 }
 
-fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* Only a leading `-n` is the "no newline" flag, as in every POSIX shell,
-     * and `--` ends the option scan. The flag used to be recognised anywhere
-     * in the argument list, so `echo a -n` printed "a" with no newline and
-     * silently lost the "-n": redirected into a file it welded itself onto the
-     * previous line, and `echo done $x -n` looked like it had printed "-n".
-     * Any later `-n` is ordinary text now, exactly like `echo a -- -n`. */
-    let mut start = 1;
-    let mut nflag = false;
-    if cmd.argc > 1 {
-        if cmd.argv[1] == b"-n" {
-            nflag = true;
-            start = 2;
-        } else if cmd.argv[1] == b"--" {
-            start = 2;
+/* Write one `echo -e` argument, interpreting the backslash escapes bash's
+ * builtin understands. Returns true when `\c` was seen: that stops everything,
+ * including the trailing newline, exactly like bash.
+ *
+ * Unknown escapes are copied through with their backslash (`\q` stays `\q`),
+ * because a path or a regular expression on the command line must survive
+ * `echo -e` unchanged - bash does the same and scripts rely on it. */
+fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b'\\' || i + 1 >= a.len() {
+            putc(out, a[i]);
+            i += 1;
+            continue;
+        }
+        let c = a[i + 1];
+        i += 2;
+        match c {
+            b'n' => putc(out, b'\n'),
+            b't' => putc(out, b'\t'),
+            b'r' => putc(out, b'\r'),
+            b'a' => putc(out, 0x07),
+            b'b' => putc(out, 0x08),
+            b'e' => putc(out, 0x1b),
+            b'\\' => putc(out, b'\\'),
+            b'c' => return true,
+            /* `\0NNN`: up to three octal digits after the zero, as in bash.
+             * No digits at all still emits the NUL byte. */
+            b'0' => {
+                let mut val: u32 = 0;
+                let mut digits = 0;
+                while digits < 3 && i < a.len() && (b'0'..=b'7').contains(&a[i]) {
+                    val = val * 8 + (a[i] - b'0') as u32;
+                    i += 1;
+                    digits += 1;
+                }
+                putc(out, (val & 0xff) as u8);
+            }
+            _ => {
+                putc(out, b'\\');
+                putc(out, c);
+            }
         }
     }
+    false
+}
+
+fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Leading flags only, as in every POSIX shell, and `--` ends the option
+     * scan. The flag used to be recognised anywhere in the argument list, so
+     * `echo a -n` printed "a" with no newline and silently lost the "-n":
+     * redirected into a file it welded itself onto the previous line, and
+     * `echo done $x -n` looked like it had printed "-n". Any later `-n` is
+     * ordinary text now, exactly like `echo a -- -n`.
+     *
+     * `-e` and bundled forms (`-ne`, `-en`) were missing altogether: they fell
+     * into the operand list and came out as the literal text "-e", so
+     * `echo -e 'a\tb'` printed the two characters backslash-t and every script
+     * that used a tab or a newline in a message got the raw escape instead.
+     * An unknown letter after the dash is still ordinary text, not a silent
+     * flag, so `echo -x` keeps printing "-x". */
+    let mut start = 1;
+    let mut nflag = false;
+    let mut eflag = false;
+    while start < cmd.argc && cmd.argv[start].len() > 1 && cmd.argv[start][0] == b'-' {
+        let a = cmd.argv[start];
+        if a == b"--" {
+            start += 1;
+            break;
+        }
+        let mut ok = true;
+        for &f in &a[1..] {
+            match f {
+                b'n' => nflag = true,
+                b'e' => eflag = true,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        start += 1;
+    }
     let mut first = true;
+    let mut stop = false;
     for k in start..cmd.argc {
         let a = cmd.argv[k];
         if !first {
             putc(out, b' ');
         }
-        putb(out, a);
+        if eflag {
+            stop = echo_escaped(out, a);
+        } else {
+            putb(out, a);
+        }
         first = false;
+        if stop {
+            /* `\c` suppresses the rest of the line and the newline too. */
+            return 0;
+        }
     }
     if !nflag {
         putc(out, b'\n');
