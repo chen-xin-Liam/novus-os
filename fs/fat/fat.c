@@ -17,11 +17,20 @@ static UINT32 le32(const UINT8 *p) {
          ((UINT32)p[3] << 24);
 }
 
-static int str_eq(const char *a, const char *b) {
+/* FAT is a case-insensitive file system, so a typed component has to resolve
+ * whatever spelling the entry was created with: the same rule exFAT and NTFS
+ * already follow (fs/exfat/exfat.c fold()). Bytes outside ASCII are compared
+ * as they are - the 8.3 name space is OEM code page, not Unicode, and folding
+ * it without a code page table would be a guess. */
+static UINT8 fold(UINT8 c) {
+  return (c >= 'A' && c <= 'Z') ? (UINT8)(c - 'A' + 'a') : c;
+}
+
+static int str_ieq(const char *a, const char *b) {
   UINTN i = 0;
 
   for (;; i++) {
-    if (a[i] != b[i]) {
+    if (fold((UINT8)a[i]) != fold((UINT8)b[i])) {
       return 0;
     }
     if (a[i] == '\0') {
@@ -178,17 +187,38 @@ void fat_unmount(fat_fs_t *fs) {
   }
 }
 
+/* Spell one 8.3 entry the way the media records it.
+ *
+ * The name is stored upper-cased, and the case it was created with lives in
+ * the VT-NTRes byte (offset 12): 0x08 lower-cases the base, 0x10 the
+ * extension. Every mainstream writer sets it (Windows, macOS, Linux vfat), so
+ * ignoring it shows "README.TXT" for the file the same stick shows as
+ * "readme.txt" everywhere else.
+ *
+ * A first byte of 0x05 stands for 0xE5: 0xE5 in that position would read as
+ * "deleted entry", so FAT escapes it. */
 static void decode_83(const UINT8 *e, char *out) {
   UINTN i;
   UINTN n = 0;
+  UINT8 ntres = e[12];
 
   for (i = 0; i < 8u && e[i] != ' '; i++) {
-    out[n++] = (char)e[i];
+    UINT8 c = (i == 0u && e[0] == 0x05u) ? 0xE5u : e[i];
+
+    if ((ntres & 0x08u) != 0u) {
+      c = fold(c);
+    }
+    out[n++] = (char)c;
   }
   if (e[8] != ' ') {
     out[n++] = '.';
     for (i = 8; i < 11u && e[i] != ' '; i++) {
-      out[n++] = (char)e[i];
+      UINT8 c = e[i];
+
+      if ((ntres & 0x10u) != 0u) {
+        c = fold(c);
+      }
+      out[n++] = (char)c;
     }
   }
   out[n] = '\0';
@@ -298,7 +328,7 @@ UINT32 fat_lookup(fat_fs_t *fs, UINT32 dir, const char *name) {
   }
   for (i = 1; i < fs->used_nodes; i++) {
     if (fs->nodes[i].used && fs->nodes[i].parent == dir &&
-        str_eq(fs->nodes[i].name, name)) {
+        str_ieq(fs->nodes[i].name, name)) {
       return i;
     }
   }
