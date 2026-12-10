@@ -129,18 +129,69 @@ void iso9660_unmount(iso9660_fs_t *fs) {
   }
 }
 
-/* Decode a directory record's identifier. Joliet uses UCS-2BE; non-ASCII
- * characters are rendered as '?' because the VFS ABI is byte-oriented. */
+/* Encode one code point as UTF-8 into `out`, which has room for four bytes.
+ * Returns the byte count. */
+static UINT32 utf8_put(char *out, UINT32 cp) {
+  if (cp < 0x80u) {
+    out[0] = (char)cp;
+    return 1u;
+  }
+  if (cp < 0x800u) {
+    out[0] = (char)(0xC0u | (cp >> 6));
+    out[1] = (char)(0x80u | (cp & 0x3Fu));
+    return 2u;
+  }
+  if (cp < 0x10000u) {
+    out[0] = (char)(0xE0u | (cp >> 12));
+    out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[2] = (char)(0x80u | (cp & 0x3Fu));
+    return 3u;
+  }
+  out[0] = (char)(0xF0u | (cp >> 18));
+  out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+  out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+  out[3] = (char)(0x80u | (cp & 0x3Fu));
+  return 4u;
+}
+
+/* Decode a directory record's identifier. Joliet stores UCS-2BE, which is
+ * re-encoded as UTF-8 because that is what the VFS ABI and every string the
+ * kernel draws use: "中文.txt" used to list as "??.txt", so the file could
+ * not be typed at a prompt and a lookup for its real name missed it. A name
+ * longer than the VFS limit is cut on a code point boundary, and an unpaired
+ * surrogate becomes U+FFFD, so a damaged name still lists. ISO 9660 primary
+ * names are d-characters and stay byte-for-byte. */
 static void decode_name(iso9660_fs_t *fs, const UINT8 *id, UINT32 len,
                         char *out) {
   UINT32 i;
   UINT32 n = 0;
 
   if (fs->joliet != 0u) {
-    for (i = 0; i + 1u < len && n + 1u < VFS_NAME_MAX; i += 2u) {
-      out[n++] = (id[i] == 0u && id[i + 1u] < 0x80u)
-                     ? (char)id[i + 1u]
-                     : '?';
+    for (i = 0; i + 1u < len; i += 2u) {
+      UINT32 cp = ((UINT32)id[i] << 8) | (UINT32)id[i + 1u];
+      char   enc[4];
+      UINT32 need;
+      UINT32 k;
+
+      if (cp >= 0xD800u && cp <= 0xDBFFu && i + 3u < len) {
+        UINT32 lo = ((UINT32)id[i + 2u] << 8) | (UINT32)id[i + 3u];
+
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+          i += 2u;
+        } else {
+          cp = 0xFFFDu;
+        }
+      } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        cp = 0xFFFDu;
+      }
+      need = utf8_put(enc, cp);
+      if (n + need > VFS_NAME_MAX - 1u) {
+        break; /* no room for the whole code point: stop on a boundary */
+      }
+      for (k = 0; k < need; k++) {
+        out[n++] = enc[k];
+      }
     }
   } else {
     for (i = 0; i < len && n + 1u < VFS_NAME_MAX; i++) {

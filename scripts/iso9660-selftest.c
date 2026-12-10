@@ -308,6 +308,16 @@ static void build_primary(UINT8 *img, int with_joliet) {
   memcpy(sector_ptr(img, 34), "HELLO", 5);
 }
 
+/* One more file record in the Joliet root, built from raw UCS-2BE bytes. */
+static void joliet_add_raw(UINT8 *img, UINT32 *off, const UINT8 *raw,
+                           UINT32 n) {
+  UINT8  tmp[280];
+  UINT32 len = rec_build(tmp, 0, 0, 0x00, raw, n);
+
+  memcpy(sector_ptr(img, 40) + *off, tmp, len);
+  *off += len;
+}
+
 /* The Joliet volume: spaces, mixed case, an over-long name, a non-ASCII one. */
 static void build_joliet(UINT8 *img) {
   UINT32 off;
@@ -333,7 +343,7 @@ static void build_joliet(UINT8 *img) {
     dir_add(img, &jlba, &off, longname, 0, 0, 0x00, 1);
   }
   {
-    /* U+4E2D U+6587 then an ASCII tail */
+    /* U+4E2D U+6587 then an ASCII tail: must list as UTF-8 "中文.txt" */
     UINT8 raw[2 * 8];
     UINT32 n = 0;
 
@@ -343,16 +353,32 @@ static void build_joliet(UINT8 *img) {
     raw[n++] = 0x00; raw[n++] = 't';
     raw[n++] = 0x00; raw[n++] = 'x';
     raw[n++] = 0x00; raw[n++] = 't';
-    {
-      UINT8 tmp[280];
-      UINT32 len = rec_build(tmp, 0, 0, 0x00, raw, n);
+    joliet_add_raw(img, &off, raw, n);
+  }
+  {
+    /* U+1F600 as a surrogate pair (D83D DE00): a four-byte UTF-8 name */
+    UINT8 raw[2 * 8];
+    UINT32 n = 0;
 
-      if (off + 280u > 2048u) {
-        off = 0;
-      }
-      memcpy(sector_ptr(img, 40) + off, tmp, len);
-      off += len;
+    raw[n++] = 0xD8; raw[n++] = 0x3D;
+    raw[n++] = 0xDE; raw[n++] = 0x00;
+    raw[n++] = 0x00; raw[n++] = '.';
+    raw[n++] = 0x00; raw[n++] = 't';
+    raw[n++] = 0x00; raw[n++] = 'x';
+    raw[n++] = 0x00; raw[n++] = 't';
+    joliet_add_raw(img, &off, raw, n);
+  }
+  {
+    /* 30 x U+4E2D = 90 UTF-8 bytes: too long for one VFS name, and the cut
+     * must land between code points, never inside one */
+    UINT8 raw[2 * 32];
+    UINT32 n = 0;
+    UINT32 i;
+
+    for (i = 0; i < 30u; i++) {
+      raw[n++] = 0x4E; raw[n++] = 0x2D;
     }
+    joliet_add_raw(img, &off, raw, n);
   }
 
   s = sector_ptr(img, 44);
@@ -650,10 +676,41 @@ int main(void) {
   CHECK(fs_joliet.joliet == 1u);
   CHECK(fs_joliet.root_lba == 40u);
   CHECK(list_dir(&fs_joliet, ISO9660_ROOT_INO, &ls) == 0);
-  CHECK(ls.total == 4u);
+  CHECK(ls.total == 6u);
   CHECK(has_name(&ls, "Hello World.txt"));
   CHECK(has_name(&ls, "Sub Dir"));
-  CHECK(has_name(&ls, "??.txt"));
+  /* Joliet UCS-2BE used to decode to "??.txt": the name could not be typed
+   * and a lookup for the real name missed the file. Both directions of the
+   * UTF-8 round trip are checked here (the literal is 中文.txt). */
+  CHECK(has_name(&ls, "\xE4\xB8\xAD\xE6\x96\x87.txt"));
+  CHECK(iso9660_lookup(&fs_joliet, ISO9660_ROOT_INO,
+                       "\xE4\xB8\xAD\xE6\x96\x87.txt") != 0u);
+  CHECK(has_name(&ls, "\xF0\x9F\x98\x80.txt")); /* U+1F600 via a surrogate pair */
+  CHECK(iso9660_lookup(&fs_joliet, ISO9660_ROOT_INO,
+                       "\xF0\x9F\x98\x80.txt") != 0u);
+  {
+    /* 30 x U+4E2D is 90 bytes: truncate to whole code points, so 18 chars
+     * (54 bytes) and every third byte starts a new sequence */
+    UINT32 k;
+    UINT32 hit = 0u;
+
+    for (k = 0; k < ls.total && k < 16u; k++) {
+      if ((UINT8)ls.name[k][0] == 0xE4u && (UINT8)ls.name[k][1] == 0xB8u &&
+          (UINT8)ls.name[k][2] == 0xADu && (UINT8)ls.name[k][3] == 0xE4u) {
+        UINTN m;
+
+        hit = 1u;
+        CHECK(strlen(ls.name[k]) == 54u);
+        for (m = 0; m < 54u; m += 3u) {
+          CHECK((UINT8)ls.name[k][m] == 0xE4u);
+          CHECK((UINT8)ls.name[k][m + 1u] == 0xB8u);
+          CHECK((UINT8)ls.name[k][m + 2u] == 0xADu);
+        }
+        CHECK(iso9660_lookup(&fs_joliet, ISO9660_ROOT_INO, ls.name[k]) != 0u);
+      }
+    }
+    CHECK(hit == 1u);
+  }
   {
     UINT32 ino_h = iso9660_lookup(&fs_joliet, ISO9660_ROOT_INO,
                                   "Hello World.txt");
