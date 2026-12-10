@@ -404,7 +404,7 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     if any_err { 2 } else { status }
 }
 
-fn name_matches(name: &[u8], pattern: &[u8]) -> bool {
+fn name_matches(name: &[u8], pattern: &[u8], insensitive: bool) -> bool {
     let (mut i, mut p) = (0, 0);
     let mut star = None;
     let mut retry = 0;
@@ -415,7 +415,7 @@ fn name_matches(name: &[u8], pattern: &[u8]) -> bool {
                 retry = i;
                 p += 1;
             }
-            Some(&byte) if byte == b'?' || byte == name[i] => {
+            Some(&byte) if byte == b'?' || fold(byte, insensitive) == fold(name[i], insensitive) => {
                 i += 1;
                 p += 1;
             }
@@ -430,8 +430,8 @@ fn name_matches(name: &[u8], pattern: &[u8]) -> bool {
     pattern[p..].iter().all(|&byte| byte == b'*')
 }
 
-fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], out: &mut dyn Sink) {
-    if name_matches(name, pattern) {
+fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], insensitive: bool, out: &mut dyn Sink) {
+    if name_matches(name, pattern, insensitive) {
         out.write(path);
         out.write(b"\n");
     }
@@ -449,8 +449,14 @@ fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], out: &mut dyn Sink) {
  * for "entry N" one at a time (cmds::dir_entry_at), which keeps exactly one
  * descriptor alive; do the same here. The only bound left is the path buffer,
  * and that one is reported instead of swallowed. */
-fn find_dir(path: &[u8], name: &[u8], pattern: &[u8], out: &mut dyn Sink) -> bool {
-    emit_path(path, name, pattern, out);
+fn find_dir(
+    path: &[u8],
+    name: &[u8],
+    pattern: &[u8],
+    insensitive: bool,
+    out: &mut dyn Sink,
+) -> bool {
+    emit_path(path, name, pattern, insensitive, out);
     let mut ok = true;
     let mut index = 0usize;
     loop {
@@ -492,9 +498,9 @@ fn find_dir(path: &[u8], name: &[u8], pattern: &[u8], out: &mut dyn Sink) -> boo
         }
         child[name_start..end].copy_from_slice(name);
         if entry.mode == fs::MODE_DIR {
-            ok &= find_dir(&child[..end], name, pattern, out);
+            ok &= find_dir(&child[..end], name, pattern, insensitive, out);
         } else {
-            emit_path(&child[..end], name, pattern, out);
+            emit_path(&child[..end], name, pattern, insensitive, out);
         }
     }
     ok
@@ -505,39 +511,59 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dy
      * type out of muscle memory from GNU find:
      *
      *   find <directory> <name pattern>
-     *   find <directory> -name <name pattern>
+     *   find <directory> (-name|-iname) <name pattern>
      *   find <directory>                 (everything under it)
      *
      * Only the `find <dir> <pattern>` form used to be understood, so the
      * canonical `find . -name '*.txt'` came back as the usage line with status
      * 2 - and, read as a "no match", sent the caller looking for a missing
-     * file. The option is recognised literally (no prefix matching, no "-iname"
-     * yet); anything else is still a usage error so a typo cannot quietly
-     * search for a pattern that means nothing. */
+     * file. `-iname` was missing for the same reason but with a worse failure:
+     * it is the one form people reach for on a file system that preserves case
+     * (`find / -iname '*.png'`), and it exited 2 on the usage line, which reads
+     * as "no such file" in a script. Both options are recognised literally (no
+     * prefix matching); anything else is still a usage error so a typo cannot
+     * quietly search for a pattern that means nothing. */
+    let mut insensitive = false;
     let (start, pattern): (&[u8], &[u8]) = match cmd.argc {
         2 => (cmd.argv[1], b"*"),
         3 if cmd.argv[1] == b"-name" => (b".", cmd.argv[2]),
+        3 if cmd.argv[1] == b"-iname" => {
+            insensitive = true;
+            (b".", cmd.argv[2])
+        }
         3 => (cmd.argv[1], cmd.argv[2]),
         4 if cmd.argv[2] == b"-name" => (cmd.argv[1], cmd.argv[3]),
+        4 if cmd.argv[2] == b"-iname" => {
+            insensitive = true;
+            (cmd.argv[1], cmd.argv[3])
+        }
         _ => {
-            out.write(b"usage: find <directory> [-name] <name pattern>\n");
+            out.write(b"usage: find <directory> [-name|-iname] <name pattern>\n");
             return 2;
         }
     };
     let mut path = [0; PATH_MAX];
     let n = shell.abs_path(start, &mut path);
     let path = &path[..n];
+    /* A start path that does not exist is not a filter that found nothing: the
+     * old code fell through to the walker and printed "find: cannot open /nope",
+     * the message reserved for a directory the kernel refused, so a typo looked
+     * like a broken file system. Report it as what it is. */
+    let Some(st) = fs::stat(to_str(path)) else {
+        out.write(b"find: ");
+        out.write(path);
+        out.write(b": no such file or directory\n");
+        return 2;
+    };
     let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
      * whether that one name matches. The walker only knows how to open
      * directories, so a regular file used to come back as "cannot open" with
      * status 1, which reads as a broken file system rather than a filter that
      * did not match. */
-    if let Some(st) = fs::stat(to_str(path)) {
-        if st.mode != fs::MODE_DIR {
-            emit_path(path, name, pattern, out);
-            return 0;
-        }
+    if st.mode != fs::MODE_DIR {
+        emit_path(path, name, pattern, insensitive, out);
+        return 0;
     }
-    if find_dir(path, name, pattern, out) { 0 } else { 1 }
+    if find_dir(path, name, pattern, insensitive, out) { 0 } else { 1 }
 }
