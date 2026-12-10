@@ -447,8 +447,9 @@ static int lfn_name(fat_fs_t *fs, const UINT8 *e, char *out) {
  * The table is the only place a name can live (inode numbers are indices into
  * it), so a full table is the end of what this reader can describe. Dropping
  * the rest and returning success made `ls` show the first 126 names of a
- * 200-file directory with exit code 0 and `cp -r` copy 126 files of 200 -
- * exFAT already refuses in the same situation (EXFAT_MAX_NODES). */
+ * 200-file directory with exit code 0 and `cp -r` copy 126 files of 200.
+ * FAT keeps a fixed table because an inode number is its index; exFAT, which
+ * has the same property, now grows its table on the heap instead. */
 static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   UINTN i;
 

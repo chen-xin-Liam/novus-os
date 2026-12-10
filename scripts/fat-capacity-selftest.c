@@ -14,8 +14,9 @@
  *   - `cat` on any later file answered "no such file", which is also what a
  *     genuinely absent name gets, so the two cannot be told apart.
  *
- * exFAT in the same tree already refuses in that situation (EXFAT_MAX_NODES);
- * FAT was the only reader that answered a full table with a short success.
+ * FAT keeps its table fixed at 128 slots (an inode number is the index into it)
+ * and now answers a full table with an error instead of a short success; exFAT,
+ * which has the same property, grows its table on the heap.
  * The reader now returns -1 (rollback included) and says why once in the log.
  *
  * The image is built here sector by sector: a 4 MiB FAT16 volume whose root

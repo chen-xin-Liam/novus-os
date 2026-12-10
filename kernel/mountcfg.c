@@ -487,10 +487,10 @@ static void backend_release(vfs_fs_t *view) {
       if (hit) iso9660_unmount(&g_iso[i]);
       break;
     case FS_EXFAT:
-      /* exFAT keeps no heap state (its node table lives inside the struct),
-       * so clearing it is the whole unmount. */
+      /* The node table is one heap block now, so an unmount has to release
+       * it; clearing the struct alone would leak it on every unmount. */
       hit = (view->ctx == (void *)&g_exfat[i]);
-      if (hit) memset(&g_exfat[i], 0, sizeof(g_exfat[i]));
+      if (hit) exfat_unmount(&g_exfat[i]);
       break;
     default:
       break;

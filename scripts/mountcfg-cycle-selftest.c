@@ -384,6 +384,8 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   return 0;
 }
 
+void exfat_unmount(exfat_fs_t *fs) { memset(fs, 0, sizeof(*fs)); }
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */

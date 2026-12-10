@@ -24,9 +24,18 @@
  *     not the same as one without;
  *   - ASCII folding keeps working in every case.
  *
- * The 64 KiB image is built here sector by sector, including the boot-region
+ * The 256 KiB image is built here sector by sector, including the boot-region
  * checksum, and every directory entry set is stamped with the checksum the
  * reader verifies.
+ *
+ * The last group covers directory capacity. The node table that holds the
+ * volume's entries used to be 256 fixed slots shared by the whole volume, and
+ * the root takes one: a directory of 255 files filled it and the next entry made
+ * the reader abandon the directory as a whole - readdir failed and every lookup
+ * inside it answered "no such file". The table now grows by doubling on the
+ * heap, so this image puts 300 entries in one directory, spread over a 57
+ * cluster chain, and checks that all of them list, that the first and the last
+ * are reachable by name, and that the table really did grow past the old bound.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,18 +44,20 @@
 #include "gpt.h"
 
 #define SECTOR        512u
-#define TOTAL_SECTORS 128u
+#define TOTAL_SECTORS 512u
 #define FAT_SECTOR    24u
-#define FAT_LENGTH    1u
+#define FAT_LENGTH    4u
 #define HEAP_SECTOR   28u
-#define CLUSTERS      40u
-#define TABLE_CLUSTER 3u
-#define FILE_CLUSTER  20u /* after the table, which is at most 8 clusters */
+#define CLUSTERS      480u
+#define TABLE_CLUSTER 400u
+#define FILE_CLUSTER  410u /* after the table, which is at most 8 clusters */
+#define BIG_FILES     300u
 
 #define MODE_GOOD       0
 #define MODE_BADSUM     1
 #define MODE_NOTABLE    2
 #define MODE_SHORTCOUNT 3
+#define MODE_BIG        4
 
 static UINT8 image[TOTAL_SECTORS * SECTOR];
 static exfat_fs_t fs;
@@ -61,6 +72,13 @@ static UINT32 table_clusters;
     failures++; \
   } \
 } while (0)
+
+/* The reader keeps its directory entries in a heap block that grows, and
+ * announces a refused directory through kputs. The host has neither heap nor
+ * serial port, so the symbols only have to exist. */
+void *kmalloc(UINT64 size) { return calloc(1, (size_t)size); }
+void kfree(void *p) { free(p); }
+void kputs(const char *s) { (void)s; }
 
 /* ---- the block device the reader sees --------------------------------- */
 
@@ -253,6 +271,7 @@ static void build_boot(void) {
 
 static void build_image(int mode) {
   static UINT8 table[4096];
+  static UINT8 rootbuf[64u * SECTOR];
   static const UINT16 cafe[] = { 'C', 'a', 'f', 0x00E9u, '.', 't', 'x', 't' };
   static const UINT16 greek[] = { 0x03A3u, 0x03BFu, 0x03C6u, 0x03AFu, 0x03B1u,
                                   '.', 't', 'x', 't' };
@@ -260,15 +279,15 @@ static void build_image(int mode) {
                                 0x0442u, '.', 't', 'x', 't' };
   static const UINT16 readme[] = { 'R', 'E', 'A', 'D', 'M', 'E', '.', 't', 'x',
                                    't' };
-  UINT8 *root = cluster(2);
-  UINT32 sum = 0, slot = 0, i;
+  UINT8 *root = rootbuf;
+  UINT32 sum = 0, slot = 0, i, root_bytes, root_clusters;
 
   memset(image, 0, sizeof(image));
+  memset(rootbuf, 0, sizeof(rootbuf));
   build_boot();
 
   fat_set(0, 0xFFFFFFF8u);
   fat_set(1, 0xFFFFFFFFu);
-  fat_set(2, 0xFFFFFFFFu); /* root directory: one cluster */
 
   table_len = encode_upcase(table, sizeof(table));
   table_clusters = (table_len + SECTOR - 1u) / SECTOR;
@@ -305,16 +324,43 @@ static void build_image(int mode) {
     slot = 1u;
   }
 
-  slot = put_file(root, slot, cafe, 8u, 0x20u, FILE_CLUSTER + 0u, 5u);
-  slot = put_file(root, slot, greek, 9u, 0x20u, FILE_CLUSTER + 1u, 5u);
-  slot = put_file(root, slot, cyr, 10u, 0x20u, FILE_CLUSTER + 2u, 3u);
-  slot = put_file(root, slot, readme, 10u, 0x20u, FILE_CLUSTER + 3u, 4u);
-  for (i = 0; i < 4u; i++) fat_set(FILE_CLUSTER + i, 0xFFFFFFFFu);
-  memcpy(cluster(FILE_CLUSTER + 0u), "hello", 5);
-  memcpy(cluster(FILE_CLUSTER + 1u), "greek", 5);
-  memcpy(cluster(FILE_CLUSTER + 2u), "cyr", 3);
-  memcpy(cluster(FILE_CLUSTER + 3u), "read", 4);
-  (void)slot;
+  if (mode == MODE_BIG) {
+    /* 300 empty files: `f000.txt` .. `f299.txt`, three entries each, so the
+     * root directory needs a chain and the node table has to grow. */
+    static const UINT16 base[8] = { 'f', '0', '0', '0', '.', 't', 'x', 't' };
+
+    for (i = 0; i < BIG_FILES; i++) {
+      UINT16 name[8];
+
+      memcpy(name, base, sizeof(name));
+      name[1] = (UINT16)('0' + (i / 100u) % 10u);
+      name[2] = (UINT16)('0' + (i / 10u) % 10u);
+      name[3] = (UINT16)('0' + i % 10u);
+      slot = put_file(root, slot, name, 8u, 0x20u, 0u, 0u);
+    }
+    root_bytes = slot * 32u;
+  } else {
+    slot = put_file(root, slot, cafe, 8u, 0x20u, FILE_CLUSTER + 0u, 5u);
+    slot = put_file(root, slot, greek, 9u, 0x20u, FILE_CLUSTER + 1u, 5u);
+    slot = put_file(root, slot, cyr, 10u, 0x20u, FILE_CLUSTER + 2u, 3u);
+    slot = put_file(root, slot, readme, 10u, 0x20u, FILE_CLUSTER + 3u, 4u);
+    for (i = 0; i < 4u; i++) fat_set(FILE_CLUSTER + i, 0xFFFFFFFFu);
+    memcpy(cluster(FILE_CLUSTER + 0u), "hello", 5);
+    memcpy(cluster(FILE_CLUSTER + 1u), "greek", 5);
+    memcpy(cluster(FILE_CLUSTER + 2u), "cyr", 3);
+    memcpy(cluster(FILE_CLUSTER + 3u), "read", 4);
+    root_bytes = slot * 32u;
+  }
+
+  /* The root is a chain of whole clusters, like any directory that outgrew
+   * one cluster; the reader walks the FAT, so the tail of the last cluster is
+   * the end-of-directory hole. */
+  root_clusters = (root_bytes + SECTOR - 1u) / SECTOR;
+  if (root_clusters == 0u) root_clusters = 1u;
+  for (i = 0; i < root_clusters; i++) {
+    fat_set(2u + i, i + 1u < root_clusters ? 3u + i : 0xFFFFFFFFu);
+    memcpy(cluster(2u + i), rootbuf + (UINTN)i * SECTOR, SECTOR);
+  }
 }
 
 /* ---- assertions -------------------------------------------------------- */
@@ -344,6 +390,29 @@ static int has_name(const listing_t *l, const char *want) {
   return 0;
 }
 
+/* Counts entries without keeping them, for the 300 entry directory. */
+typedef struct {
+  UINT32 n;
+  UINT32 first;
+  UINT32 last;
+  UINT32 other;
+} big_t;
+
+static void big_cb(void *arg, UINT32 ino, const char *name) {
+  big_t *b = (big_t *)arg;
+  UINT32 i, shaped = strlen(name) == 8u && name[0] == 'f' &&
+                    name[4] == '.' && strcmp(name + 5, "txt") == 0;
+
+  (void)ino;
+  for (i = 1; shaped && i < 4u; i++) {
+    shaped = name[i] >= '0' && name[i] <= '9';
+  }
+  if (shaped && strcmp(name, "f000.txt") == 0) b->first++;
+  else if (shaped && strcmp(name, "f299.txt") == 0) b->last++;
+  else if (!shaped) b->other++;
+  b->n++;
+}
+
 static int mount_image(int mode, vfs_fs_t *view) {
   blkdev_t dev;
 
@@ -353,6 +422,9 @@ static int mount_image(int mode, vfs_fs_t *view) {
   dev.sector_count = TOTAL_SECTORS;
   dev.block_size = SECTOR;
   dev.flags = BLKDEV_FLAG_READONLY;
+  /* The same struct is mounted again and again: an unmount first, so the
+   * previous node table is released instead of being leaked by the mount. */
+  exfat_unmount(&fs);
   memset(view, 0, sizeof(*view));
   return exfat_mount(view, &fs, &dev);
 }
@@ -370,6 +442,7 @@ int main(void) {
   static const char cyr_lower[] = "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.txt";
   vfs_fs_t view;
   listing_t ls;
+  big_t big;
   char buf[32];
   UINT64 size = 0;
   UINT16 mode = 0;
@@ -454,6 +527,53 @@ int main(void) {
 
   /* 5. The checksum is the documented rotate-and-add: a fixed vector. */
   CHECK(rotate_sum(rotate_sum(0u, 0x41u), 0x00u) == 0x80000020u);
+
+  /* 6. One directory of 300 entries: more than the table used to hold, and more
+   *    than fits in one cluster, so both the chain walk and the grow run. The
+   *    window build cannot list this directory at all; group 8 covers it. */
+#ifndef EXFAT_SMALL_WINDOW
+  CHECK(mount_image(MODE_BIG, &view) == 0);
+  memset(&big, 0, sizeof(big));
+  CHECK(view.readdir(&view, view.root, big_cb, &big) == 0);
+  CHECK(big.n == BIG_FILES);
+  CHECK(big.first == 1u);
+  CHECK(big.last == 1u);
+  CHECK(big.other == 0u);          /* nothing lost, nothing renamed */
+  CHECK(fs.used == BIG_FILES + 1u); /* the root itself takes one slot */
+  CHECK(fs.node_cap > 256u);        /* the bound that used to refuse */
+  CHECK(fs.node_cap >= fs.used);
+  CHECK(view.lookup(&view, view.root, "f000.txt") != 0u);
+  CHECK(view.lookup(&view, view.root, "F299.TXT") != 0u); /* still folds */
+  CHECK(view.lookup(&view, view.root, "f300.txt") == 0u);
+  CHECK(view.stat(&view, view.lookup(&view, view.root, "f150.txt"), &size,
+                  &mode) == 0);
+  CHECK(size == 0u);
+  CHECK(mode == VFS_MODE_FILE);
+#endif
+
+  /* 7. The struct mounts again after an unmount: no stale table is reused. */
+  CHECK(mount_image(MODE_GOOD, &view) == 0);
+  memset(&ls, 0, sizeof(ls));
+  CHECK(view.readdir(&view, view.root, list_cb, &ls) == 0);
+  CHECK(ls.n == 4u);
+  CHECK(fs.used == 5u);
+
+#ifdef EXFAT_SMALL_WINDOW
+  /* 8. Build the same 300 entry directory with the scan window shrunk to one
+   *    cluster (the builder passes -DEXFAT_DIR_LIMIT=512). It cannot fit, so
+   *    the directory has to be refused as a whole, with nothing handed to the
+   *    callback and the table rolled back - the reader used to list what fit,
+   *    mark the directory scanned and return success. */
+  CHECK(mount_image(MODE_BIG, &view) == 0);
+  memset(&big, 0, sizeof(big));
+  CHECK(view.readdir(&view, view.root, big_cb, &big) == -1);
+  CHECK(big.n == 0u);
+  CHECK(fs.used == 1u);            /* only the root is left in the table */
+  CHECK(view.lookup(&view, view.root, "f000.txt") == 0u);
+  memset(&big, 0, sizeof(big));
+  CHECK(view.readdir(&view, view.root, big_cb, &big) == -1); /* same answer */
+  CHECK(big.n == 0u);
+#endif
 
   printf("[EXFAT-UPCASE-TEST] %u checks, %u failures (table %u bytes, %u "
          "clusters, %u mapped units)\n",

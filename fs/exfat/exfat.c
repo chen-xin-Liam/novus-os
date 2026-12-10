@@ -1,10 +1,23 @@
 /* Read-only exFAT 1.x, Microsoft specification sections 3, 4 and 7. */
 #include "exfat.h"
 #include "gpt.h"
+#include "heap.h"
 
 #define EXFAT_ROOT 1u
 #define EXFAT_EOC 0xFFFFFFFFu
+/* How much of one directory a single listing may walk. The root has no
+ * recorded size (its chain carries none), so it always runs to this window; a
+ * directory whose entries continue past the window is refused rather than
+ * listed in part. The host test shrinks it to make that refusal reachable. */
+#ifndef EXFAT_DIR_LIMIT
 #define EXFAT_DIR_LIMIT (4u * 1024u * 1024u)
+#endif
+
+/* The up-case table covers 65536 units of two bytes, so 128 KiB is its hard
+ * ceiling and the real ones are about 6 KiB. It used to be checked against the
+ * directory window, which answers a different question: a table is not a
+ * directory, and the window must be free to be small. */
+#define EXFAT_UPCASE_BYTES (128u * 1024u)
 
 static UINT16 le16(const UINT8 *p) {
   return (UINT16)(p[0] | ((UINT32)p[1] << 8));
@@ -238,7 +251,7 @@ static int upcase_read(exfat_fs_t *fs, UINT32 root) {
     cluster = le32(entry + 20);
     data = le64(entry + 24);
     if (units == 0u || (UINT64)first + units > 0x10000ULL || data < 2u ||
-        data > EXFAT_DIR_LIMIT || !valid_cluster(fs, cluster)) return -1;
+        data > EXFAT_UPCASE_BYTES || !valid_cluster(fs, cluster)) return -1;
     memset(&table, 0, sizeof(table));
     table.fs = fs;
     table.cluster = table.anchor = cluster;
@@ -370,18 +383,66 @@ static int read_set(stream_t *s, const UINT8 *primary, UINT64 *off,
   return node->size <= max_clusters * cluster_bytes;
 }
 
+/* The node table is one heap block that doubles when it fills. `used` entries
+ * are live and an inode number is an index into the table, so a grow copies
+ * the live part into the larger block and every number keeps pointing at the
+ * same entry. */
+static int nodes_reserve(exfat_fs_t *fs, UINT32 need) {
+  UINT32       cap;
+  exfat_node_t *grow;
+
+  if (need <= fs->node_cap) return 0;
+  if (need > EXFAT_NODES_MAX) return -1;
+  cap = fs->node_cap != 0u ? fs->node_cap : EXFAT_NODES_INIT;
+  while (cap < need && cap < EXFAT_NODES_MAX) cap *= 2u;
+  if (cap < need) cap = EXFAT_NODES_MAX;
+  grow = kmalloc((UINT64)cap * sizeof(*grow));
+  if (grow == NULL) return -1;
+  if (fs->nodes != NULL) {
+    memcpy(grow, fs->nodes, (UINTN)fs->used * sizeof(*grow));
+    kfree(fs->nodes);
+  }
+  fs->nodes = grow;
+  fs->node_cap = cap;
+  return 0;
+}
+
+/* The table or the scan window ran out. Refuse the directory as a whole and
+ * say so once in a while: listing the part that fits and returning success is
+ * the shape that makes `ls` and `cp -r` drop entries silently, which is what
+ * the FAT reader did before it was fixed the same way. */
+static int scan_refused(exfat_fs_t *fs, UINT32 saved, const char *why) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs(why);
+  }
+  fs->used = saved;
+  return -1;
+}
+
 static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
   if (ino == 0u || ino > fs->used || !fs->nodes[ino - 1u].directory) return -1;
   exfat_node_t *dir = &fs->nodes[ino - 1u];
-  UINT64 limit = dir->size;
+  UINT64 size = dir->size;
+  UINT64 limit = size;
   UINT32 saved = fs->used;
+  UINT64 off;
+  int clipped;
   stream_t stream;
   UINT8 entry[32];
 
   if (dir->scanned) return 0;
+  /* The root directory has no recorded size (its chain carries none), so it
+   * gets the window like any oversized directory. The window bounds the work
+   * one listing may do, not what the volume holds: entries that continue past
+   * it are refused below, so a window can never become a short listing that
+   * claims to be complete. */
   if (ino == EXFAT_ROOT || limit > EXFAT_DIR_LIMIT) limit = EXFAT_DIR_LIMIT;
+  clipped = limit != size;
   stream_init(&stream, fs, dir);
-  for (UINT64 off = 0; off + sizeof(entry) <= limit;) {
+  for (off = 0; off + sizeof(entry) <= limit;) {
     int rc = stream_read(&stream, off, entry, sizeof(entry));
 
     if (rc < 0 || (rc == 0 && ino != EXFAT_ROOT)) goto error;
@@ -391,13 +452,19 @@ static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
       exfat_node_t node = {0};
 
       rc = read_set(&stream, entry, &off, limit, &node);
-      if (rc < 0 || (rc != 0 && fs->used == EXFAT_MAX_NODES)) goto error;
+      if (rc < 0) goto error;
       if (rc != 0) {
+        if (nodes_reserve(fs, fs->used + 1u) != 0)
+          return scan_refused(fs, saved,
+                              "[EXFAT] node table full; directory listing refused\n");
         node.parent = ino;
         fs->nodes[fs->used++] = node;
       }
     }
   }
+  if (clipped && off + sizeof(entry) > limit)
+    return scan_refused(fs, saved,
+                        "[EXFAT] directory past the scan window; listing refused\n");
   dir->scanned = 1;
   return 0;
 
@@ -546,6 +613,7 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   if (boot[110] == 2u && (boot[106] & 1u)) fs->fat += fat_len;
   if (check_boot(fs, boot) != 0) return -1;
 
+  if (nodes_reserve(fs, 1u) != 0) return -1;
   fs->used = 1;
   fs->nodes[0].first = root;
   fs->nodes[0].directory = 1;
@@ -561,4 +629,9 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   view->read = read_file;
   view->sync = sync_ro;
   return 0;
+}
+
+void exfat_unmount(exfat_fs_t *fs) {
+  if (fs->nodes != NULL) kfree(fs->nodes);
+  memset(fs, 0, sizeof(*fs));
 }
