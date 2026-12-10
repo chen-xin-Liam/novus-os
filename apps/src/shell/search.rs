@@ -33,6 +33,12 @@ struct GrepFlags {
     number: bool,
     count: bool,
     invert: bool,
+    /// `-q`: decide, print nothing. Scripts branch on `grep -q x f && ...`,
+    /// and without it the only way to ask "is it there" was to grep the
+    /// output again.
+    quiet: bool,
+    /// `-l`: print the names of the files that matched instead of the lines.
+    names: bool,
 }
 
 impl GrepFlags {
@@ -104,7 +110,7 @@ fn take_line(
 ) -> Result<bool, ()> {
     *count += 1;
     *any = true;
-    if flags.count {
+    if flags.quiet || flags.names || flags.count {
         return Ok(false);
     }
     let num = if flags.number { Some(lineno) } else { None };
@@ -257,7 +263,7 @@ fn mem_line(
     }
     *count += 1;
     *any = true;
-    if flags.count {
+    if flags.quiet || flags.names || flags.count {
         return;
     }
     if flags.number {
@@ -267,6 +273,8 @@ fn mem_line(
     out.write(text);
     out.write(b"\n");
 }
+
+const GREP_USAGE: &[u8] = b"usage: grep [-i] [-n] [-c] [-v] [-q] [-l] <text> [file...]\n";
 
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Options come first, and every one of them has to be understood.
@@ -295,11 +303,13 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 b'n' => flags.number = true,
                 b'c' => flags.count = true,
                 b'v' => flags.invert = true,
+                b'q' => flags.quiet = true,
+                b'l' => flags.names = true,
                 _ => {
                     out.write(b"grep: invalid option -- '");
                     out.write(&[f]);
                     out.write(b"'\n");
-                    out.write(b"usage: grep [-i] [-n] [-c] [-v] <text> [file...]\n");
+                    out.write(GREP_USAGE);
                     return 2;
                 }
             }
@@ -312,25 +322,19 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
      * a file first. Files are optional and may be several; with more than one
      * the matched line is prefixed with its file name, as elsewhere. */
     if cmd.argc <= index {
-        out.write(b"usage: grep [-i] [-n] [-c] [-v] <text> [file...]\n");
+        out.write(GREP_USAGE);
         return 2;
     }
     let needle = cmd.argv[index];
     let files = &cmd.argv[index + 1..cmd.argc];
 
     if files.is_empty() {
-        let sparse = if let Some(fd) = stdin.fd() {
+        let (any, count) = if let Some(fd) = stdin.fd() {
             match grep_file(fd, None, needle, flags, out) {
-                Ok((any, count)) => {
-                    if flags.count {
-                        emit_num(out, count as u64);
-                        out.write(b"\n");
-                    }
-                    if any { 0 } else { 1 }
-                }
+                Ok(result) => result,
                 Err(()) => {
                     out.write(b"grep: cannot read standard input\n");
-                    2
+                    return 2;
                 }
             }
         } else {
@@ -346,14 +350,21 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     break;
                 }
             }
-            let (any, count) = grep_mem(&buf[..len], needle, flags, out);
-            if flags.count {
+            grep_mem(&buf[..len], needle, flags, out)
+        };
+        /* A pipeline has no name, but `-l` still has to answer something, and
+         * `(standard input)` is what grep prints for this case everywhere. */
+        if !flags.quiet {
+            if flags.names {
+                if any {
+                    out.write(b"(standard input)\n");
+                }
+            } else if flags.count {
                 emit_num(out, count as u64);
                 out.write(b"\n");
             }
-            if any { 0 } else { 1 }
-        };
-        return sparse;
+        }
+        return if any { 0 } else { 1 };
     }
 
     let many = files.len() > 1;
@@ -377,19 +388,37 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             any_err = true;
             continue;
         };
-        let label = if many { Some(*file) } else { None };
-        match grep_file(fd, label, needle, flags, out) {
+        /* `-l` speaks about files, so it needs the name even for a single
+         * operand, where lines are printed without a prefix. Lines themselves
+         * are suppressed under `-l`, so passing the label is harmless. */
+        let label = if many || flags.names { Some(*file) } else { None };
+        let outcome = grep_file(fd, label, needle, flags, out);
+        fs::close(fd);
+        match outcome {
             Ok((hit, count)) => {
                 if hit {
                     status = 0;
                 }
-                if flags.count {
-                    if let Some(l) = label {
-                        out.write(l);
-                        out.write(b":");
+                if !flags.quiet {
+                    if flags.names {
+                        if hit {
+                            out.write(file);
+                            out.write(b"\n");
+                        }
+                    } else if flags.count {
+                        if let Some(l) = label {
+                            out.write(l);
+                            out.write(b":");
+                        }
+                        emit_num(out, count as u64);
+                        out.write(b"\n");
                     }
-                    emit_num(out, count as u64);
-                    out.write(b"\n");
+                }
+                /* `grep -q` only has to answer yes or no, so the first hit ends
+                 * the search: the rest of the files are not opened, which is
+                 * also what makes `grep -q x huge.log` cheap to ask. */
+                if flags.quiet {
+                    return 0;
                 }
             }
             Err(()) => {
@@ -399,7 +428,6 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                 any_err = true;
             }
         }
-        fs::close(fd);
     }
     if any_err { 2 } else { status }
 }
