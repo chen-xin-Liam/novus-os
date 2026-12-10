@@ -408,6 +408,101 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
   return ntfs_record_write(fs, recno, rec);
 }
 
+/* Damage shapes for a resident index, one per geometry field that a crashed
+ * writer or a bad sector can leave behind. */
+enum {
+  SMALL_OK = 0,    /* healthy */
+  SMALL_LEN0,      /* an entry claims zero bytes */
+  SMALL_UNALIGNED, /* an entry length is not a multiple of 8 */
+  SMALL_SHORT_KEY, /* key length does not cover the FILE_NAME header */
+  SMALL_OVERLONG,  /* an entry runs past the index root's value */
+  SMALL_EMPTY_NAME /* a name-bearing entry with a zero-length name */
+};
+
+/* A directory whose whole index sits in $INDEX_ROOT - what Windows writes for
+ * a directory with a handful of children, and a shape our own formatter never
+ * produces (it always allocates one index record), so it had no coverage. */
+static int build_small_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
+                           const char *const *names, UINT32 n, int damage) {
+  UINT8  rec[NTFS_RECORD_SIZE];
+  UINT8  v[512];
+  UINT32 off = 0x38u;
+  UINT32 at;
+  UINT16 id = 1u;
+  UINT32 nl = (UINT32)strlen(name);
+  UINT32 i;
+
+  memset(rec, 0, sizeof(rec));
+  memcpy(rec, "FILE", 4);
+  put16(rec + 4, 0x30u);
+  put16(rec + 6, 3u);
+  put16(rec + 0x10, 1u);
+  put16(rec + 0x12, 1u);
+  put16(rec + 0x14, 0x38u);
+  put16(rec + 0x16, NTFS_REC_IN_USE | NTFS_REC_DIR);
+  put32(rec + 0x1C, NTFS_RECORD_SIZE);
+  put16(rec + 0x28, 4u);
+  put32(rec + 0x2C, recno);
+
+  memset(v, 0, 48u);
+  put32(v, 0x20u);
+  off += attr_resident(rec, off, NTFS_AT_STANDARD_INFO, id++, v, 48u);
+
+  memset(v, 0, sizeof(v));
+  put32(v, fs->root_record);
+  put32(v + 0x38, 0x10u);
+  v[0x40] = (UINT8)nl;
+  v[0x41] = 1u;
+  for (i = 0u; i < nl; i++) {
+    v[0x42 + i * 2u] = (UINT8)name[i];
+    v[0x42 + i * 2u + 1u] = 0u;
+  }
+  off += attr_resident(rec, off, NTFS_AT_FILE_NAME, id++, v, 0x42u + nl * 2u);
+
+  /* $INDEX_ROOT: collation and record size, then the index header at 0x10. */
+  memset(v, 0, sizeof(v));
+  put32(v, NTFS_AT_FILE_NAME);
+  put32(v + 4, 1u);
+  put32(v + 8, 1024u);
+  v[0x0C] = 1u;
+  put32(v + 0x10, 0x10u); /* entries start past the index header */
+  at = 0x20u;
+  for (i = 0u; i < n; i++) {
+    at += put_entry(v, at, names[i], 1000u + i, 0u);
+  }
+  at += put_last(v, at);
+  put32(v + 0x14, at); /* total */
+  put32(v + 0x18, at); /* allocated */
+  v[0x1C] = 0u;        /* no $INDEX_ALLOCATION: the index is resident */
+
+  switch (damage) {
+  case SMALL_LEN0:
+    put16(v + 0x20 + 8u, 0x00u);
+    break;
+  case SMALL_UNALIGNED:
+    put16(v + 0x20 + 8u, (UINT32)(ntf_le16(v + 0x20 + 8u) + 1u));
+    break;
+  case SMALL_SHORT_KEY:
+    put16(v + 0x20 + 10u, 0x20u);
+    break;
+  case SMALL_OVERLONG:
+    put16(v + 0x20 + 8u, 0x2000u);
+    break;
+  case SMALL_EMPTY_NAME:
+    v[0x20 + 0x10 + 0x40] = 0u;
+    break;
+  default:
+    break;
+  }
+  off += attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v, at);
+
+  put32(rec + off, NTFS_AT_END);
+  put32(rec + off + 4, 0u);
+  off += 8u;
+  put32(rec + 0x18, off);
+  return ntfs_record_write(fs, recno, rec);
+}
+
 /* Write `nrec` INDX records of `rsize` bytes at `lcn`, one record list each. */
 static void write_records(ntfs_fs_t *fs, UINT64 lcn, UINT32 rsize, UINT32 nrec,
                           const char *const *names, UINT32 per) {
@@ -601,11 +696,14 @@ int main(void) {
     CHECK(ntfs_record_alloc(&fs, &d) == 0);
     CHECK(ntf_cluster_alloc(&fs, 1u, &lcn) == 0);
     /* Record 0 sized 8192 with no entries at all: enough to reach the size
-     * check before any name is parsed. */
+     * check before any name is parsed. Its entries start at 0x50, past the
+     * update-sequence array (17 sectors keep their last two bytes at
+     * 0x28 + 2 * 17 = 0x4a); a record whose entries overlapped the USA is not
+     * a shape any writer produces, and the reader now says so. */
     {
       UINT8 *blk = (UINT8 *)malloc(8192u);
 
-      indx_record(blk, 8192u, 0u, 0x40u, NULL, 0u);
+      indx_record(blk, 8192u, 0u, 0x50u, NULL, 0u);
       indx_encode(blk, 8192u);
       (void)blkdev_write(&dev, lcn * fs.sectors_per_cluster, 8192u / SECTOR,
                          blk);
@@ -748,7 +846,91 @@ int main(void) {
     CHECK(ntfs_creat(&fs, d, "s11") == 0u);
   }
 
-  /* --- 14. everything reads the same after a remount ------------------ */
+  /* --- 14. a small directory whose index lives in $INDEX_ROOT ---------- */
+  /* Windows keeps the whole index resident until the names outgrow the
+   * attribute; this driver never wrote that shape, so the resident read path
+   * had no test at all. Each `damage` below is one geometry field a crashed
+   * writer or a bad sector leaves behind. All of them used to end the walk
+   * with a success code and whatever names came before the damage - a short
+   * listing that reads exactly like a complete one. */
+  {
+    static const char *const two[2] = {"r0", "r1"};
+    static const char *const one[1] = {"q0"};
+    static const char *const *sets[6] = {two, two, two, two, two, one};
+    int    damage;
+
+    for (damage = 0; damage <= 5; damage++) {
+      UINT32 d = 0u;
+      UINT32 n = (damage == 5) ? 1u : 2u;
+
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(build_small_dir(&fs, d, "small", sets[damage], n, damage) == 0);
+      ls_reset(&ls);
+      if (damage == 0) {
+        /* The healthy shape still reads: both names, no error. */
+        CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+        CHECK(ls.n == 2u);
+        CHECK(ls_has(&ls, "r0"));
+        CHECK(ls_has(&ls, "r1"));
+        CHECK(ntfs_lookup(&fs, d, "r1") == 1001u);
+      } else {
+        CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+        CHECK(ls.n == 0u); /* no half list handed to `ls` */
+      }
+    }
+    /* A create must not run on a directory whose index cannot be read. */
+    {
+      UINT32 d = 0u;
+
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(build_small_dir(&fs, d, "small-bad", two, 2u, 2) == 0);
+      CHECK(ntfs_creat(&fs, d, "r9") == 0u);
+    }
+  }
+
+  /* --- 15. index records whose geometry points outside the entries ----- */
+  /* $INDEX_ALLOCATION holds the records, and each one states where its
+   * entries start. An offset inside the record's own header, or an entry
+   * length of zero, made the walk decode header bytes as an entry, find
+   * nothing and answer "this directory is empty" - with a success code. */
+  {
+    static const char *const names[2] = {"g0", "g1"};
+    UINT8 *buf = (UINT8 *)malloc(1024u);
+
+    CHECK(buf != NULL);
+    if (buf != NULL) {
+      UINT32 d = 0u;
+
+      /* entries offset points into the index header */
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      indx_record(buf, 1024u, 0u, 0x40u, names, 2u);
+      put32(buf + 0x18, 0x08u);
+      indx_encode(buf, 1024u);
+      CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2u, buf) == 0);
+      CHECK(build_dir(&fs, d, "off-in-hdr", fs.root_record, 1024u, lcn, 2u, 1u,
+                      0, 0x01u, 0u, NULL) == 0);
+      ls_reset(&ls);
+      CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+      CHECK(ls.n == 0u);
+
+      /* the first entry claims to be zero bytes long */
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      indx_record(buf, 1024u, 0u, 0x40u, names, 2u);
+      put16(buf + 0x40 + 8u, 0x00u);
+      indx_encode(buf, 1024u);
+      CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2u, buf) == 0);
+      CHECK(build_dir(&fs, d, "zero-len", fs.root_record, 1024u, lcn, 2u, 1u,
+                      0, 0x01u, 0u, NULL) == 0);
+      ls_reset(&ls);
+      CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+      CHECK(ls.n == 0u);
+      free(buf);
+    }
+  }
+
+  /* --- 16. everything reads the same after a remount ------------------ */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   ls_reset(&ls);

@@ -432,6 +432,22 @@ static const UINT8 *ntf_index_root_value(const UINT8 *rec, UINT32 *vlen) {
   return a + ntf_le16(a + 0x14);
 }
 
+/* One damaged entry spoils the whole listing. Stopping at it handed back the
+ * names in front of it with a success code, and skipping it hid that one name
+ * from `ls` and made `lookup` answer "no such file" - both read exactly like a
+ * healthy directory. */
+static int ntf_index_damage(const char *why) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] damaged index entry (");
+    kputs(why);
+    kputs("); listing refused\n");
+  }
+  return -1;
+}
+
 static int ntf_index_scan(const UINT8 *v, UINT32 base, UINT32 total,
                           UINT32 limit, ntf_index_cb_t cb, void *arg) {
   UINT32 at = base;
@@ -453,19 +469,30 @@ static int ntf_index_scan(const UINT8 *v, UINT32 base, UINT32 total,
     UINT64  size;
 
     if (elen < 0x10u) {
-      break;
+      return ntf_index_damage("length 0");
+    }
+    if ((elen & 7u) != 0u) {
+      return ntf_index_damage("unaligned length");
+    }
+    if (elen > limit - at) {
+      return ntf_index_damage("overruns the record");
     }
     if ((flags & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    if (keylen >= 0x42u && 0x42u + (UINT32)key[0x40] * 2u <= keylen) {
-      nl = key[0x40];
-      ntf_name_from_u16(key + 0x42, nl, name, sizeof(name));
-      is_dir = ((ntf_le32(key + 0x38) & 0x10u) != 0u) ? 1u : 0u;
-      size = ntf_le64(key + 0x30);
-      if (cb(arg, recno, name, is_dir, size) != 0) {
-        return 1;
-      }
+    /* A FILE_NAME key is a 0x42-byte fixed part followed by the name in
+     * UTF-16; a key length that does not cover both is not a name we can
+     * read, and guessing at it is how a name goes missing. */
+    if (keylen < 0x42u || key[0x40] == 0u ||
+        0x42u + (UINT32)key[0x40] * 2u > keylen) {
+      return ntf_index_damage("name length");
+    }
+    nl = key[0x40];
+    ntf_name_from_u16(key + 0x42, nl, name, sizeof(name));
+    is_dir = ((ntf_le32(key + 0x38) & 0x10u) != 0u) ? 1u : 0u;
+    size = ntf_le64(key + 0x30);
+    if (cb(arg, recno, name, is_dir, size) != 0) {
+      return 1;
     }
     at += elen;
   }
@@ -581,12 +608,22 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
       h = blk + 0x18;
       entries_off = ntf_le32(h);
       total = ntf_le32(h + 4);
-      if (entries_off > rsize - 0x18u || total > rsize - 0x18u) {
+      /* The entries live past the index header, so an offset inside it (or
+       * past the record) would be scanned as if it held entries: the header
+       * bytes decode into a truncated entry and the listing comes back empty
+       * or short with a success code. */
+      if (entries_off < 0x10u || entries_off > rsize - 0x18u ||
+          total < 0x10u || total > rsize - 0x18u) {
         bad = 1;
         break;
       }
       visited = 1;
-      if (ntf_index_scan(h, entries_off, total, rsize - 0x18u, cb, arg) != 0) {
+      rc = ntf_index_scan(h, entries_off, total, rsize - 0x18u, cb, arg);
+      if (rc < 0) {
+        bad = 1;
+        break;
+      }
+      if (rc != 0) {
         stop = 1;
       }
     }
@@ -612,8 +649,16 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
 
       entries_off = ntf_le32(v + 0x10);
       total = ntf_le32(v + 0x14);
-      (void)ntf_index_scan(v, 0x10u + entries_off, total, vlen,
-                           ntf_count_cb, &sep);
+      /* A root whose entries start inside its own header, or end past the
+       * value, cannot be counted. Counting it as "no separators" would answer
+       * an empty directory. */
+      if (entries_off < 0x10u || 0x10u + entries_off > vlen || total > vlen) {
+        return ntf_index_damage("index root entries out of range");
+      }
+      if (ntf_index_scan(v, 0x10u + entries_off, total, vlen,
+                         ntf_count_cb, &sep) < 0) {
+        return -1;
+      }
       if (sep != 0u) {
         kputs("[NTFS] index tree has no live record but the root keeps ");
         kputs_hex(sep);
@@ -625,7 +670,16 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
   }
   entries_off = ntf_le32(v + 0x10);
   total = ntf_le32(v + 0x14);
-  (void)ntf_index_scan(v, 0x10u + entries_off, total, vlen, cb, arg);
+  /* A directory small enough to keep its whole index in $INDEX_ROOT used to
+   * be read with the scan's answer thrown away, so a damaged entry there was
+   * a successful, short listing. */
+  if (entries_off < 0x10u || 0x10u + entries_off > vlen ||
+      total < 0x10u || total > vlen) {
+    return ntf_index_damage("index root entries out of range");
+  }
+  if (ntf_index_scan(v, 0x10u + entries_off, total, vlen, cb, arg) < 0) {
+    return -1;
+  }
   return 0;
 }
 
