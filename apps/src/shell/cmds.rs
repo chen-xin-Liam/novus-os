@@ -2069,8 +2069,14 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
  * `--` ends the options, as in every other nsh command that parses switches:
  * without it `wc -l -- log` tried to open an operand literally named "--",
  * printed "wc: --: no such file" and exited 1 after counting the real file, so
- * a correct invocation looked like a failure to any `&&` chain. */
-fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
+ * a correct invocation looked like a failure to any `&&` chain.
+ *
+ * An unknown switch used to be skipped here (`ok = false; continue;`), which
+ * dropped it back into the operand loop: `wc -x log` answered
+ * "wc: -x: no such file" and then counted the file anyway, so a typo looked
+ * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
+ * not a switch: it is the operand that names standard input. */
+fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
     let mut sel = WcSel { lines: true, words: true, bytes: true };
     let mut mask = 0u64;
     let mut explicit = false;
@@ -2084,20 +2090,16 @@ fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
             continue;
         }
         let (mut l, mut w, mut c) = (false, false, false);
-        let mut ok = true;
         for &ch in a[1..].iter() {
             match ch {
                 b'l' => l = true,
                 b'w' => w = true,
                 b'c' => c = true,
                 _ => {
-                    ok = false;
-                    break;
+                    bad_option(out, b"wc", ch, WC_USAGE);
+                    return Err(2);
                 }
             }
-        }
-        if !ok {
-            continue;
         }
         mask |= 1u64 << k;
         if !explicit {
@@ -2108,7 +2110,19 @@ fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
         sel.words |= w;
         sel.bytes |= c;
     }
-    (sel, mask)
+    Ok((sel, mask))
+}
+
+const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-c] [file...]\n";
+
+/// `<cmd>: invalid option -- 'x'` followed by the usage line, which is how
+/// `grep` already answers a switch it does not know.
+fn bad_option(out: &mut dyn Sink, cmd: &[u8], ch: u8, usage: &[u8]) {
+    putb(out, cmd);
+    puts(out, ": invalid option -- '");
+    putc(out, ch);
+    puts(out, "'\n");
+    out.write(usage);
 }
 
 /// Was argument `k` consumed as an option (so it is not an operand)?
@@ -2117,7 +2131,10 @@ fn arg_is_opt(mask: u64, k: usize) -> bool {
 }
 
 fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let (sel, opt_mask) = parse_wc_flags(cmd);
+    let (sel, opt_mask) = match parse_wc_flags(cmd, out) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     let mut any_file = false;
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
@@ -2146,6 +2163,26 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
             continue;
         }
         let a = cmd.argv[k];
+        /* `cat log | wc -` is how everyone spells "count what came down the
+         * pipe"; the "-" used to be opened as a file and answered
+         * "wc: -: no such file" with exit 1. */
+        if a == b"-" {
+            let mut c = WcCount::default();
+            let mut buf = [0u8; fs::IO_MAX];
+            loop {
+                let r = stdin.read(&mut buf);
+                if r == 0 {
+                    break;
+                }
+                c.feed(&buf[..r]);
+            }
+            files += 1;
+            total.lines += c.lines;
+            total.words += c.words;
+            total.bytes += c.bytes;
+            print_wc_line(out, &c, sel, Some(b"-"));
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
@@ -2245,8 +2282,19 @@ fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
  * historical bare form (`-3`). Without the bare form `head -3 file` parsed
  * `-3` as a file name: it printed "head: -3: no such file" and then dumped the
  * default ten lines of the real file, so the count the user asked for was
- * silently replaced by ten. */
-fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
+ * silently replaced by ten.
+ *
+ * The result tells the caller *why* it did not get a count: `head -n` with
+ * nothing after it, and `head -n abc`, both used to fall through to the operand
+ * loop and be reported as missing files. */
+enum NOpt<'a> {
+    Count(usize, usize),
+    Missing,
+    Bad(&'a [u8]),
+    NotOpt,
+}
+
+fn n_option<'a>(cmd: &Cmd<'a>, k: usize) -> NOpt<'a> {
     let count = |b: &[u8]| -> Option<usize> {
         if b.is_empty() {
             return None;
@@ -2262,22 +2310,27 @@ fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
     };
     let a = cmd.argv[k];
     if a.len() < 2 || a[0] != b'-' {
-        return None;
+        return NOpt::NotOpt;
     }
     if a[1] != b'n' {
-        return if a[1].is_ascii_digit() {
-            count(&a[1..]).map(|v| (v, 1))
-        } else {
-            None
+        return match count(&a[1..]) {
+            Some(v) => NOpt::Count(v, 1),
+            None => NOpt::NotOpt,
         };
     }
     if a.len() > 2 {
-        return count(&a[2..]).map(|v| (v, 1));
+        return match count(&a[2..]) {
+            Some(v) => NOpt::Count(v, 1),
+            None => NOpt::Bad(&a[2..]),
+        };
     }
-    if k + 1 < cmd.argc {
-        return count(cmd.argv[k + 1]).map(|v| (v, 2));
+    if k + 1 >= cmd.argc {
+        return NOpt::Missing;
     }
-    None
+    match count(cmd.argv[k + 1]) {
+        Some(v) => NOpt::Count(v, 2),
+        None => NOpt::Bad(cmd.argv[k + 1]),
+    }
 }
 
 /* `head`/`tail` used to read each file through one 4 KiB buffer, so both
@@ -2473,8 +2526,13 @@ fn head_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
  * operand called "--", printed "head: --: no such file" and still dumped the
  * file, so a correct invocation exited 1 and broke the `&&` chain. A second
  * `-n` overrides the first instead of being read as a file name, which is what
- * GNU head/tail do. */
-fn head_tail_opts(cmd: &Cmd, lines: &mut usize) -> u64 {
+ * GNU head/tail do.
+ *
+ * A switch the command does not have is refused (`head -q log` used to grep
+ * the file list for a file named "-q"), and `-n` without a usable count is a
+ * usage error rather than another missing file. */
+fn head_tail_opts(cmd: &Cmd, name: &[u8], lines: &mut usize, out: &mut dyn Sink) -> Result<u64, i32> {
+    let usage: &[u8] = if name == b"head" { HEAD_USAGE } else { TAIL_USAGE };
     let mut mask = 0u64;
     let mut k = 1usize;
     while k < cmd.argc.min(64) {
@@ -2484,22 +2542,59 @@ fn head_tail_opts(cmd: &Cmd, lines: &mut usize) -> u64 {
             break;
         }
         match n_option(cmd, k) {
-            Some((v, span)) => {
+            NOpt::Count(v, span) => {
                 *lines = v;
                 for j in k..(k + span).min(64) {
                     mask |= 1u64 << j;
                 }
                 k += span;
             }
-            None => break,
+            NOpt::Missing => {
+                bad_count(out, name, None, usage);
+                return Err(2);
+            }
+            NOpt::Bad(bad) => {
+                bad_count(out, name, Some(bad), usage);
+                return Err(2);
+            }
+            NOpt::NotOpt => {
+                /* A lone "-" is an operand (standard input), not a switch. */
+                if a.len() > 1 && a[0] == b'-' {
+                    bad_option(out, name, a[1], usage);
+                    return Err(2);
+                }
+                break;
+            }
         }
     }
-    mask
+    Ok(mask)
+}
+
+const HEAD_USAGE: &[u8] = b"usage: head [-n N|-N] [file...]\n";
+const TAIL_USAGE: &[u8] = b"usage: tail [-n N|-N] [file...]\n";
+
+fn bad_count(out: &mut dyn Sink, name: &[u8], bad: Option<&[u8]>, usage: &[u8]) {
+    match bad {
+        Some(b) => {
+            putb(out, name);
+            puts(out, ": invalid number of lines: '");
+            putb(out, b);
+            puts(out, "'\n");
+        }
+        None => {
+            putb(out, name);
+            puts(out, ": option requires an argument -- 'n'\n");
+        }
+    }
+    out.write(usage);
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut lines = 10usize;
-    let opt_mask = head_tail_opts(cmd, &mut lines);
+    let opt_mask = match head_tail_opts(cmd, b"head", &mut lines, out) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
     let mut any_file = false;
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
@@ -2515,6 +2610,12 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         if arg_is_opt(opt_mask, k) {
             continue;
         }
+        /* "-" is the operand that names standard input, so `cat log | head -`
+         * works instead of opening a file called "-". */
+        if cmd.argv[k] == b"-" {
+            status |= head_stream(stdin, lines, out);
+            continue;
+        }
         status |= head_file(shell, cmd.argv[k], lines, out);
     }
     status
@@ -2522,7 +2623,10 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut lines = 10usize;
-    let opt_mask = head_tail_opts(cmd, &mut lines);
+    let opt_mask = match head_tail_opts(cmd, b"tail", &mut lines, out) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
     let mut any_file = false;
     for k in 1..cmd.argc {
         if !arg_is_opt(opt_mask, k) {
@@ -2531,35 +2635,44 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         }
     }
     if !any_file {
-        /* A pipeline stage hands over an open file: scan it backwards in
-         * place. Only a memory stream (`< file` too small to spill, or no
-         * scratch space) is materialised, and then it is at most SPILL_RAM. */
-        if let Some(fd) = stdin.fd() {
-            return tail_fd(fd, lines, out);
-        }
-        let mut buf = [0u8; super::SPILL_RAM];
-        let mut n = 0usize;
-        loop {
-            let r = stdin.read(&mut buf[n..]);
-            if r == 0 {
-                break;
-            }
-            n += r;
-            if n == buf.len() {
-                break;
-            }
-        }
-        print_head_tail(out, &buf[..n], lines, false);
-        return 0;
+        return tail_stream(stdin, lines, out);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
         if arg_is_opt(opt_mask, k) {
             continue;
         }
+        if cmd.argv[k] == b"-" {
+            status |= tail_stream(stdin, lines, out);
+            continue;
+        }
         status |= tail_file(shell, cmd.argv[k], lines, out);
     }
     status
+}
+
+/// Last `lines` lines of whatever is on standard input: a pipeline stage hands
+/// over an open file, which is scanned backwards in place. Only a memory
+/// stream (`< file` too small to spill, or no scratch space) is materialised,
+/// and then it is at most SPILL_RAM.
+fn tail_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
+    if let Some(fd) = stdin.fd() {
+        return tail_fd(fd, lines, out);
+    }
+    let mut buf = [0u8; super::SPILL_RAM];
+    let mut n = 0usize;
+    loop {
+        let r = stdin.read(&mut buf[n..]);
+        if r == 0 {
+            break;
+        }
+        n += r;
+        if n == buf.len() {
+            break;
+        }
+    }
+    print_head_tail(out, &buf[..n], lines, false);
+    0
 }
 
 /* Guard against a pathological or cyclic tree; the apps' stack is up to
