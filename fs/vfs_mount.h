@@ -57,6 +57,12 @@ int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
 /* Path-level operations that must use the back end of the resolved mount,
  * not the boot root. */
 int vfs_mount_unlink_path(const char *path);
+/* Returns 0, -1 (path problem) or one of the two answers below that tell the
+ * caller a move is possible but needs a copy: a bare -1 could not be told
+ * apart from "no such file", so `mv` reported every cross-file-system move
+ * as an impossible one. */
+#define VFS_RENAME_EXDEV (-2) /* two different back ends */
+#define VFS_RENAME_NOSYS (-3) /* back end has no rename, or is read-only */
 int vfs_mount_rename_path(const char *old_path, const char *new_path);
 
 #endif /* NOVUS_VFS_MOUNT_H */

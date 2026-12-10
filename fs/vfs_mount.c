@@ -327,8 +327,11 @@ int vfs_mount_rename_path(const char *old_path, const char *new_path) {
     return -1;
   }
   /* Inodes are only meaningful inside their own back end. */
-  if (ofs != nfs || ofs->readonly != 0u || ofs->rename == NULL) {
-    return -1;
+  if (ofs != nfs) {
+    return VFS_RENAME_EXDEV;
+  }
+  if (ofs->readonly != 0u || ofs->rename == NULL) {
+    return VFS_RENAME_NOSYS;
   }
   return ofs->rename(ofs, oparent, oleaf, nparent, nleaf);
 }

@@ -168,14 +168,29 @@ pub fn unlink(path: &str) -> bool {
     rc == 0
 }
 
-/* Rename/move `from` to `to`. Returns false when the file system back end
- * lacks rename support (e.g. an ext4 mount) or either path is invalid. */
+/* Rename/move `from` to `to`. Returns false when the move did not happen:
+ * the file system back end lacks rename support (e.g. an ext4 mount), the two
+ * paths are on different mounts, or either path is invalid. Use
+ * `rename_code` when the difference matters. */
 pub fn rename(from: &str, to: &str) -> bool {
-    let a = match path_arg(from) { Some(value) => value, None => return false };
-    let b = match path_arg(to) { Some(value) => value, None => return false };
+    rename_code(from, to) == 0
+}
+
+/// The two paths are on different mounts. Nothing is wrong with either one:
+/// the move needs copy + delete. (kernel/trap.c FS_EXDEV)
+pub const ERR_EXDEV: i64 = -3;
+
+/// Same mount, but the back end has no rename (ext4) or the mount is
+/// read-only. (kernel/trap.c FS_ENOTSUP)
+pub const ERR_NOSYS: i64 = -4;
+
+/// Raw answer of SYS_RENAME: 0, or one of the codes above / -1.
+pub fn rename_code(from: &str, to: &str) -> i64 {
+    let a = match path_arg(from) { Some(value) => value, None => return -1 };
+    let b = match path_arg(to) { Some(value) => value, None => return -1 };
     let rc = sys::call(21, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0);
     let _keep_alive = (a, b);
-    rc == 0
+    rc
 }
 
 /* Run a PE32 (i386) image directly from the VFS through the WOW32 executor. */

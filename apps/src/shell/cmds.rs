@@ -708,10 +708,13 @@ fn is_dot_entry(name: &str) -> bool {
     name == "." || name == ".."
 }
 
-fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+/* `prog` names the command in every message: `rm` deletes, and `mv` runs the
+ * same walk to drop a source it has already copied to another mount. */
+fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(ap) {
         None => {
-            puts(out, "rm: cannot remove: ");
+            puts(out, prog);
+            puts(out, ": cannot remove: ");
             putb(out, path);
             puts(out, ": no such file or directory\n");
             *status = 1;
@@ -733,12 +736,12 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
                     DirPick::Entry(e) => e,
                     DirPick::End => break,
                     DirPick::Unopenable => {
-                        dir_error(out, "rm", path, "cannot open directory");
+                        dir_error(out, prog, path, "cannot open directory");
                         *status = 1;
                         return;
                     }
                     DirPick::Unreadable => {
-                        dir_error(out, "rm", path, "cannot read directory");
+                        dir_error(out, prog, path, "cannot read directory");
                         *status = 1;
                         return;
                     }
@@ -749,19 +752,20 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
                 let mut cab = [0u8; PATH_MAX];
                 let cn = shell.abs_path(&child[..cl], &mut cab);
                 let cap = to_str(&cab[..cn]);
-                remove_recursive(shell, cap, &child[..cl], out, status);
+                remove_recursive(prog, shell, cap, &child[..cl], out, status);
                 /* Nothing came off: another pass would spin on the same
                  * entry forever. */
                 if let DirPick::Entry(next) = dir_entry_at(ap, base) {
                     if next.name() == nm {
-                        dir_error(out, "rm", &child[..cl], "cannot remove");
+                        dir_error(out, prog, &child[..cl], "cannot remove");
                         *status = 1;
                         return;
                     }
                 }
             }
             if !fs::unlink(ap) && *status == 0 {
-                puts(out, "rm: cannot remove directory: ");
+                puts(out, prog);
+                puts(out, ": cannot remove directory: ");
                 putb(out, path);
                 putc(out, b'\n');
                 *status = 1;
@@ -769,7 +773,8 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
         }
         Some(_) => {
             if !fs::unlink(ap) {
-                puts(out, "rm: cannot remove: ");
+                puts(out, prog);
+                puts(out, ": cannot remove: ");
                 putb(out, path);
                 putc(out, b'\n');
                 *status = 1;
@@ -878,7 +883,7 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             _ => {
                 if recursive {
-                    remove_recursive(shell, ap, paths[pi], out, &mut status);
+                    remove_recursive("rm", shell, ap, paths[pi], out, &mut status);
                 } else if !fs::unlink(ap) {
                     if !force {
                         puts(out, "rm: cannot remove: ");
@@ -1038,9 +1043,13 @@ fn path_within(child: &str, parent: &str) -> bool {
     cb.len() > pb.len() && cb.starts_with(pb) && cb[pb.len()] == b'/'
 }
 
-fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+/* `prog` is the command that owns the message: `cp` copies, and `mv` reuses
+ * the same walk when a move has to be emulated (cross-mount, or a back end
+ * without rename), so a failure there must not be reported as `cp:`. */
+fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
     if src == dst {
-        puts(out, "cp: '");
+        puts(out, prog);
+        puts(out, ": '");
         putb(out, src.as_bytes());
         puts(out, "' and '");
         putb(out, dst.as_bytes());
@@ -1051,7 +1060,10 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
     let fd = match fs::open(src, false) {
         Some(f) => f,
         None => {
-            puts(out, "cp: cannot open for read\n");
+            puts(out, prog);
+            puts(out, ": cannot open for read: ");
+            putb(out, src.as_bytes());
+            putc(out, b'\n');
             *status = 1;
             return;
         }
@@ -1069,7 +1081,8 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
         Some(f) => f,
         None => {
             fs::close(fd);
-            puts(out, "cp: cannot create: ");
+            puts(out, prog);
+            puts(out, ": cannot create: ");
             putb(out, dst.as_bytes());
             putc(out, b'\n');
             *status = 1;
@@ -1097,22 +1110,26 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
     fs::close(d_fd);
     if !ok {
         *status = 1;
-        puts(out, "cp: write failed\n");
+        puts(out, prog);
+        puts(out, ": write failed: ");
+        putb(out, dst.as_bytes());
+        putc(out, b'\n');
         let _ = fs::unlink(dst);
     }
 }
 
-fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(src_ap) {
         None => {
-            puts(out, "cp: cannot stat source\n");
+            dir_error(out, prog, src_path, "cannot stat source");
             *status = 1;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
             if !fs::stat(dst_ap).is_none() {
                 // ok, already exists
             } else if !fs::mkdir(dst_ap) {
-                puts(out, "cp: cannot create directory: ");
+                puts(out, prog);
+                puts(out, ": cannot create directory: ");
                 putb(out, dst_path);
                 putc(out, b'\n');
                 *status = 1;
@@ -1124,12 +1141,12 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     DirPick::Entry(e) => e,
                     DirPick::End => break,
                     DirPick::Unopenable => {
-                        dir_error(out, "cp", src_path, "cannot open directory");
+                        dir_error(out, prog, src_path, "cannot open directory");
                         *status = 1;
                         return;
                     }
                     DirPick::Unreadable => {
-                        dir_error(out, "cp", src_path, "cannot read directory");
+                        dir_error(out, prog, src_path, "cannot read directory");
                         *status = 1;
                         return;
                     }
@@ -1150,12 +1167,12 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     let mut cdst_abs = [0u8; PATH_MAX];
                     let dn = shell.abs_path(&cdst[..dl], &mut cdst_abs);
                     let dap = to_str(&cdst_abs[..dn]);
-                    copy_recursive(shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
+                    copy_recursive(prog, shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
                 }
                 index += 1;
             }
         }
-        Some(_) => copy_file(shell, src_ap, dst_ap, out, status),
+        Some(_) => copy_file(prog, shell, src_ap, dst_ap, out, status),
     }
 }
 
@@ -1269,7 +1286,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_recursive(shell, sap, args[k], dap_str, dpath, out, &mut status);
+            copy_recursive("cp", shell, sap, args[k], dap_str, dpath, out, &mut status);
         } else {
             /* `cp dir file` used to run the directory through copy_file: the
              * open succeeds, every read fails, an empty destination is
@@ -1283,10 +1300,48 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_file(shell, sap, dap_str, out, &mut status);
+            copy_file("cp", shell, sap, dap_str, out, &mut status);
         }
     }
     status
+}
+
+/* A move the rename syscall cannot perform: the two paths live on different
+ * mounts (the kernel answers EXDEV), or the owning back end has no rename
+ * operation at all (ERR_NOSYS - every ext4 mount today). Both are real moves
+ * the user asked for, so do what mv(1) does: copy the contents, then drop the
+ * source - and drop the source only once the copy is complete, so a failure
+ * half way leaves the original where it was. */
+fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out: &mut dyn Sink) -> bool {
+    let is_dir = fs::stat(src_ap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    if is_dir && path_within(dst_ap, src_ap) {
+        puts(out, "mv: cannot move '");
+        putb(out, src_disp);
+        puts(out, "' into a subdirectory of itself, '");
+        putb(out, dst_ap.as_bytes());
+        puts(out, "'\n");
+        return false;
+    }
+    let mut bad = 0i32;
+    if is_dir {
+        copy_recursive("mv", shell, src_ap, src_disp, dst_ap, dst_ap.as_bytes(), out, &mut bad);
+    } else {
+        copy_file("mv", shell, src_ap, dst_ap, out, &mut bad);
+    }
+    if bad != 0 {
+        return false;
+    }
+    if is_dir {
+        remove_recursive("mv", shell, src_ap, src_disp, out, &mut bad);
+        return bad == 0;
+    }
+    if !fs::unlink(src_ap) {
+        puts(out, "mv: cannot remove source: ");
+        putb(out, src_disp);
+        putc(out, b'\n');
+        return false;
+    }
+    true
 }
 
 fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -1368,12 +1423,22 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             shell.abs_path(dest, &mut tbuf)
         };
         let target = to_str(&tbuf[..tn]);
-        if !fs::rename(sap, target) {
-            puts(out, "mv: cannot move '");
-            putb(out, src);
-            puts(out, "'\n");
-            status = 1;
+        let rc = fs::rename_code(sap, target);
+        if rc == 0 {
+            continue;
         }
+        /* Both of these mean "the rename syscall cannot do it, the move can
+         * still happen": different mounts, or a back end without rename. */
+        if rc == fs::ERR_EXDEV || rc == fs::ERR_NOSYS {
+            if !move_by_copy(shell, sap, src, target, out) {
+                status = 1;
+            }
+            continue;
+        }
+        puts(out, "mv: cannot move '");
+        putb(out, src);
+        puts(out, "'\n");
+        status = 1;
     }
     status
 }
