@@ -25,10 +25,14 @@ int usb_init(void);
  * immediately. */
 void usb_hub_probe_all(void);
 
-/* Deferred work: hot-plug scans, hub child ports and log-medium retries.
- * These can wait for a device for hundreds of milliseconds, so they run
- * from the idle loop, never from the input tick. */
-void usb_service_deferred(void);
+/* Slow USB work: hot-plug scans, hub child ports and log-medium retries.
+ * These can wait for a device for hundreds of milliseconds, so they never run
+ * from the input tick. Safe to call from any loop - the kernel idle loop, the
+ * desktop frame, the text console's read path - because the function enforces
+ * its own cadence on the scheduler tick (hot-plug once a second, hub children
+ * every three seconds, log retry every two seconds for the first 16 tries),
+ * and never runs the whole pass twice inside 200 ms. */
+void usb_housekeeping(void);
 
 /* Advance the port pass for at most budget_ms (0 = unbounded) and return 1
  * while ports remain, 0 when the pass is finished. The input tick feeds it
@@ -39,11 +43,6 @@ int usb_hub_step(UINT32 budget_ms);
 /* Poll attached USB HID devices (keyboard/mouse) for new reports. Non-blocking:
  * call it from the input tick. A no-op build provides an empty stub. */
 void usb_hid_poll(void);
-
-/* Slow USB work that must stay out of the input tick: hot-plug scan, hub
- * downstream ports and the boot log's retry. Call once per second from the
- * desktop loop; every branch keeps its own internal cadence. */
-void usb_housekeeping(void);
 
 /* B-89: install the xHCI interrupt handlers and turn INTE on. Must be called
  * after irq_init(): before that there is no vector for the line to land in,

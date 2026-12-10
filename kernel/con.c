@@ -18,6 +18,7 @@
 #include "nd.h"
 #include "nd_input.h"
 #include "serial.h"
+#include "usb.h"
 #include "con.h"
 
 #define CON_MAX_ROWS 300u
@@ -507,6 +508,16 @@ static void con_feed_event(const nd_event_t *ev) {
 UINT32 con_in_read(UINT8 *buf, UINT32 len) {
   if (g_in_n == 0u) {
     nd_event_t ev;
+
+    /* The text console used to be the one session type that never ran the
+     * slow USB work: it called nd_input_poll() and nothing else, so a
+     * keyboard or stick plugged in after boot stayed invisible for the whole
+     * session, and a device that was pulled stayed "live" - every frame kept
+     * submitting an interrupt transfer to a slot the controller had already
+     * handed back, and the log filled with reserved-TRB probes. The call is
+     * gated on the scheduler tick inside usb_housekeeping(), so polling here
+     * costs one clock read per key the shell asks for, not an enumeration. */
+    usb_housekeeping();
     nd_input_poll();
     while (nd_input_pop(&ev)) {
       con_feed_event(&ev);

@@ -18,6 +18,7 @@
 #include "uhci.h"
 #include "usblog.h"
 #include "kernel.h"
+#include "sched.h"
 #include "pci.h"
 #include "pmm.h"
 #include "mm.h"
@@ -284,24 +285,31 @@ static UINTN g_usb_disks;
  * refuses to enumerate (a dead cable, a hub the controller cannot address)
  * is retried a few times and then left alone until it reads as empty again,
  * so a broken socket cannot turn the input tick into an enumeration loop. */
-#define USB_HOTPLUG_EVERY   32u  /* input ticks between two scans */
-/* Hub child ports: one GET_PORT_STATUS per tick, full sweep every this many
- * ticks. A hub with eight ports therefore gets each port looked at about once
- * per 96 input ticks, which is the cost of one four-byte control request. */
-#define USB_CHILD_EVERY     96u
+/* The slow USB work is scheduled off the scheduler's 100 Hz tick, not off
+ * "how many times the caller called me". The callers run at rates that
+ * differ by two orders of magnitude - the kernel idle loop wakes up to a
+ * hundred times a second, the desktop loop about once, and the text console
+ * only when the shell asks for a key - so a per-call counter meant a hot-plug
+ * scan every 0.3 s on an idle machine, every 32 s on the desktop, and never
+ * at all in the console. One policy in milliseconds keeps all three honest. */
+#define USB_HK_TICK_MS      10u   /* sched tick is 100 Hz */
+#define USB_HK_MIN_MS       200u  /* the whole pass never runs twice this fast */
+#define USB_HK_HOTPLUG_MS   1000u /* root ports: reset + enumerate a newcomer */
+#define USB_HK_CHILD_MS     3000u /* hub children: one GET_PORT_STATUS sweep */
+#define USB_HK_LOG_MS       2000u /* boot-race log medium, first 16 tries */
+#define USB_HK_ELAPSED(now, then, ms) \
+  (((now) - (then)) * (UINT64)USB_HK_TICK_MS >= (UINT64)(ms))
 #define USB_PORT_OFF(p)     (0x400u + ((p) - 1u) * 0x10u)
 #define USB_HOTPLUG_RETRIES 3u
 
 static UINT8  g_port_fail[USB_MAX_CONTROLLERS][USB_MAX_PORTS + 1u];
-static UINT32 g_hotplug_ticks;
-/* Boot-race log retry: see usb_hid_poll(); 64 ticks is a few seconds at the
- * input tick rate, and 16 attempts cover the first minute of the desktop. */
-#define USB_LOG_RETRY_EVERY 64u
-static UINT32 g_log_retry_ticks;
+static UINT64 g_hk_last;                /* tick of the last pass */
+static UINT64 g_hk_hotplug;             /* tick of the last port scan */
+static UINT64 g_hk_child;               /* tick of the last child sweep */
+static UINT64 g_hk_log;                 /* tick of the last log retry */
 static UINT32 g_log_retries;
 static UINT32 g_child_hub;              /* runtime child-port sweep cursor */
 static UINT32 g_child_port = 1u;
-static UINT32 g_child_ticks;
 /* xHCI chain counters for the on-screen strip; see usb_banner(). */
 static UINT32 g_bn_xhci;
 static UINT32 g_bn_ports;
@@ -3641,18 +3649,27 @@ void usb_hid_poll(void) {
 /* Slow work that must not run in the input tick: hot-plug detection (a port
  * that just appeared has to be reset and enumerated, which costs tens of
  * milliseconds), hub downstream ports (polled, one per call) and the boot
- * log's retry against a stick that arrived after the boot pass. The desktop
- * loop calls this once a second; each branch keeps its own cadence so the
- * enumeration does not happen on every call. */
+ * log's retry against a stick that arrived after the boot pass.
+ *
+ * Safe to call from any loop: the kernel idle loop (which wakes on every
+ * tick), the desktop frame and the text console's read path all call it, and
+ * the rate is enforced here in milliseconds. Each branch keeps its own
+ * period, so a caller that wakes a hundred times a second does not make the
+ * controller enumerate a hundred times a second. */
 void usb_housekeeping(void) {
-  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
-    g_hotplug_ticks = 0u;
-    if (g_hub_done != 0u) {
-      xhci_hotplug_scan();
-    }
+  UINT64 now = sched_ticks();
+
+  if (now >= (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS) &&
+      now - g_hk_last < (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS)) {
+    return;
   }
-  if (g_hub_done != 0u && ++g_child_ticks >= USB_CHILD_EVERY) {
-    g_child_ticks = 0u;
+  g_hk_last = now;
+  if (g_hub_done != 0u && USB_HK_ELAPSED(now, g_hk_hotplug, USB_HK_HOTPLUG_MS)) {
+    g_hk_hotplug = now;
+    xhci_hotplug_scan();
+  }
+  if (g_hub_done != 0u && USB_HK_ELAPSED(now, g_hk_child, USB_HK_CHILD_MS)) {
+    g_hk_child = now;
     hub_child_step();
   }
   /* A stick that appears while the desktop runs is taken by the scan above,
@@ -3661,14 +3678,13 @@ void usb_housekeeping(void) {
    * enumerating the very device it would write to, and then nothing ever
    * looks again. Retry on a slow cadence for the first minute, then stop
    * paying for it. */
-  if (usblog_state() != 1 && g_log_retries < 16u) {
-    if (++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
-      g_log_retry_ticks = 0u;
-      g_log_retries++;
-      usblog_retry();
-      if (usblog_state() == 1) {
-        usblog_flush(1);
-      }
+  if (usblog_state() != 1 && g_log_retries < 16u &&
+      USB_HK_ELAPSED(now, g_hk_log, USB_HK_LOG_MS)) {
+    g_hk_log = now;
+    g_log_retries++;
+    usblog_retry();
+    if (usblog_state() == 1) {
+      usblog_flush(1);
     }
   }
 }
@@ -4999,8 +5015,8 @@ static void hub_walk(usb_t *hub) {
  * only behind the hub's own class requests, which is why Linux runs a hub
  * event workqueue with a status-change interrupt endpoint. This driver has no
  * interrupt endpoint plumbing for hubs, so it polls - one GET_PORT_STATUS per
- * tick, cursor kept across calls, whole hub set swept once every
- * USB_CHILD_EVERY input ticks. A port that already enumerated is skipped by
+ * call, cursor kept across calls, whole hub set swept once every
+ * USB_HK_CHILD_MS. A port that already enumerated is skipped by
  * route_in_use(), so the sweep is idempotent and costs one 4-byte control
  * request per tick in the common case. */
 
@@ -5697,30 +5713,12 @@ void usb_hub_probe_all(void) {
   }
 }
 
-void usb_service_deferred(void) {
-  if (g_hub_done == 0u) {
-    return; /* the boot pass is still claiming the ports */
-  }
-  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
-    g_hotplug_ticks = 0u;
-    xhci_hotplug_scan();
-  }
-  if (++g_child_ticks >= USB_CHILD_EVERY) {
-    g_child_ticks = 0u;
-    hub_child_step();
-  }
-  /* A stick that appears after the boot pass is picked up by the scan
-   * above; retry the log medium here, where a flush may block. */
-  if (usblog_state() != 1 && g_log_retries < 16u &&
-      ++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
-    g_log_retry_ticks = 0u;
-    g_log_retries++;
-    usblog_retry();
-    if (usblog_state() == 1) {
-      usblog_flush(1);
-    }
-  }
-}
+/* usb_service_deferred() used to live here as a second copy of the policy in
+ * usb_housekeeping(), sharing the same counters with it. Two callers with
+ * different rates - this one from the idle loop, the other from the desktop
+ * frame - advanced one counter, so the "32 calls between scans" rule meant
+ * whatever the faster caller made it mean. There is one entry point now;
+ * the scheduler's idle loop calls usb_housekeeping() like everybody else. */
 
 /* ---- enumeration for the device manager -------------------------------- */
 
