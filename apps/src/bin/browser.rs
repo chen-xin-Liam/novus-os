@@ -194,6 +194,22 @@ fn copy_str(dst: &mut [u8], s: &str) -> usize {
 
 /* ---- transport --------------------------------------------------------- */
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/* Bytes that cannot appear raw in a request target: controls and the space
+ * (they end the line or the token), everything from 0x7F up (non-ASCII has to
+ * be sent as UTF-8 percent-escapes), and the delimiters RFC 3986 2.2 reserves
+ * for the URI grammar itself. '/' '?' '&' '=' ':' '@' '+' '$' ',' ';' '!' '*'
+ * '(' ')' "'" are query/path syntax a server has to see, so they stay. */
+fn needs_pct(b: u8) -> bool {
+    b <= 0x20
+        || b >= 0x7f
+        || matches!(
+            b,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+}
+
 fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     let mut req = HttpsReq {
         host: [0; 128],
@@ -212,18 +228,46 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
      * path, so the query is put behind the root: "GET /?q=1 HTTP/1.1". Without
      * the slash the line was "GET ?q=1 HTTP/1.1", which no server accepts. */
     let add_slash = !path.starts_with('/');
-    let plen = path.len() + if add_slash { 1 } else { 0 };
+    let mut enc = [0u8; 192];
+    let mut o = 0usize;
 
-    if host.len() >= 128 || plen >= 192 {
+    if add_slash {
+        enc[0] = b'/';
+        o = 1;
+    }
+    /* RFC 3986 3.3: the request target is a URI path, not free text. A space in
+     * it ends the request line early ("GET /a b.txt HTTP/1.1" tells the server
+     * the version is "b.txt"), and any byte above 0x7E is not allowed in a URI
+     * at all, so it has to travel percent-encoded. Typing "http://h/a b.txt" or
+     * following <a href="中文.html"> therefore produced a request no server can
+     * parse: the reply was a 400 with an empty page and a "Done" status, which
+     * reads as a broken site rather than a broken address. Encode here, at the
+     * boundary where the string stops being an address the user typed and
+     * becomes bytes on the wire; a literal '%' is left alone so an address that
+     * is already encoded is not encoded twice. */
+    for &b in path.as_bytes() {
+        if needs_pct(b) {
+            if o + 3 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b'%';
+            enc[o + 1] = HEX[(b >> 4) as usize];
+            enc[o + 2] = HEX[(b & 0x0f) as usize];
+            o += 3;
+        } else {
+            if o + 1 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b;
+            o += 1;
+        }
+    }
+
+    if host.len() >= 128 || o >= 192 {
         return -2;
     }
     req.host[..host.len()].copy_from_slice(host.as_bytes());
-    if add_slash {
-        req.path[0] = b'/';
-        req.path[1..1 + path.len()].copy_from_slice(path.as_bytes());
-    } else {
-        req.path[..path.len()].copy_from_slice(path.as_bytes());
-    }
+    req.path[..o].copy_from_slice(&enc[..o]);
     /* One line per request on the app side too: the kernel's own `[HTTP]`
      * lines only exist once the request reaches the service entry, so a
      * request that dies on the way there (a lookup that failed, an inbox with
@@ -1428,6 +1472,31 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
+    /* ASCII whitespace around a typed address is not part of it: every browser
+     * trims it, because the most common way to get one is a copy-paste that
+     * brought a trailing space or newline along. Here the space went into the
+     * path ("/a b.txt " asked for a file whose name ends in spaces) and the newline
+     * into the host name, so the page 404'd or the lookup failed for an address
+     * that was right except for one invisible byte. The bar and the history
+     * entry are rewritten to the trimmed form so a reload stays consistent. */
+    while un > 0 && (ubuf[0] == b' ' || ubuf[0] == b'\t') {
+        ubuf.copy_within(1..un, 0);
+        un -= 1;
+    }
+    while un > 0 && (ubuf[un - 1] == b' ' || ubuf[un - 1] == b'\t' || ubuf[un - 1] == b'\r') {
+        un -= 1;
+    }
+    if un != p.url_len {
+        p.url_len = un;
+        p.url[..un].copy_from_slice(&ubuf[..un]);
+        p.url[un] = 0;
+        if p.hcount > 0 {
+            let dst = hist_url(p.hpos);
+            dst[..un].copy_from_slice(&ubuf[..un]);
+            dst[un] = 0;
+            hist_set_len(p.hpos, un as u16);
+        }
+    }
     let (un2, sfix) = ensure_scheme(&mut ubuf, un);
     un = un2;
     if sfix == SCHEME_UNKNOWN {
