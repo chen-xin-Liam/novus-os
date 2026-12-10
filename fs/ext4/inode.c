@@ -22,6 +22,9 @@
 #include "ext4_le.h"
 
 static UINT8 g_blk[EXT4_BLOCK_MAX];
+/* A second node buffer: a leaf split trims the old leaf and fills the new one
+ * in the same step, and the two must not share bytes. */
+static UINT8 g_blk2[EXT4_BLOCK_MAX];
 
 /* ---- inode ------------------------------------------------------------- */
 
@@ -336,36 +339,98 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
     }
     {
       UINT64 fresh = 0;
+      UINT32 leaf_max = (fs->block_size - 12u) / 12u;
+      UINT32 n = ext4_rd16(g_blk + 2);
+      UINT32 total;
+      UINT32 keep;
+      UINT32 move;
+      UINT32 pos;
+      UINT32 split_key;
+      UINT32 j;
+      UINT8  newext[12];
       UINT8 *slot;
 
       if (ext4_alloc_block(fs, &fresh) != 0) {
         return -1;
       }
-      memset(g_blk, 0, fs->block_size);
-      ext4_wr16(g_blk + 0, EXT4_EXTENT_MAGIC);
-      ext4_wr16(g_blk + 2, 1);
-      ext4_wr16(g_blk + 4, (UINT16)((fs->block_size - 12u) / 12u));
-      ext4_wr16(g_blk + 6, 0);
-      {
-        UINT8 *e = g_blk + 12u;
-
-        ext4_wr32(e + 0, lblk);
-        ext4_wr16(e + 4, (UINT16)len);
-        ext4_wr16(e + 6, (UINT16)(phys >> 32));
-        ext4_wr32(e + 8, (UINT32)(phys & 0xFFFFFFFFu));
+      /* Where the new run belongs among the leaf's runs. */
+      pos = n;
+      for (j = 0; j < n; j++) {
+        if (ext4_rd32(g_blk + 12u + j * 12u) > lblk) {
+          pos = j;
+          break;
+        }
       }
+      ext4_wr32(newext + 0, lblk);
+      ext4_wr16(newext + 4, (UINT16)len);
+      ext4_wr16(newext + 6, (UINT16)(phys >> 32));
+      ext4_wr32(newext + 8, (UINT32)(phys & 0xFFFFFFFFu));
+      /* A full leaf that also receives a run from the middle of its range
+       * cannot hand just that run a leaf of its own: the new index key would
+       * then sit before the old leaf's last runs, and the reader - which picks
+       * the last key not above the block - would look for those runs in the
+       * new leaf and report a hole. Fill the gap by splitting the runs in
+       * half, so the two leaves cover disjoint, ordered ranges. */
+      total = n + 1u;
+      keep = total / 2u;
+      move = total - keep;
+      if (keep < pos) {
+        split_key = ext4_rd32(g_blk + 12u + keep * 12u);
+      } else if (keep == pos) {
+        split_key = lblk;
+      } else {
+        split_key = ext4_rd32(g_blk + 12u + (keep - 1u) * 12u);
+      }
+      memset(g_blk2, 0, fs->block_size);
+      ext4_wr16(g_blk2 + 0, EXT4_EXTENT_MAGIC);
+      ext4_wr16(g_blk2 + 2, (UINT16)move);
+      ext4_wr16(g_blk2 + 4, (UINT16)leaf_max);
+      ext4_wr16(g_blk2 + 6, 0);
+      for (j = 0; j < move; j++) {
+        UINT32 s = keep + j;
+        UINT8 *dst = g_blk2 + 12u + j * 12u;
+
+        if (s < pos) {
+          memcpy(dst, g_blk + 12u + s * 12u, 12u);
+        } else if (s == pos) {
+          memcpy(dst, newext, sizeof(newext));
+        } else {
+          memcpy(dst, g_blk + 12u + (s - 1u) * 12u, 12u);
+        }
+      }
+      /* Trim the old leaf in place, and put the new run where it belongs.
+       * Walking downwards keeps every source slot intact until it is copied:
+       * a kept entry only ever moves to a higher slot. */
+      j = keep;
+      while (j > 0u) {
+        j--;
+        if (j == pos) {
+          memcpy(g_blk + 12u + j * 12u, newext, sizeof(newext));
+        } else if (j > pos) {
+          memcpy(g_blk + 12u + j * 12u, g_blk + 12u + (j - 1u) * 12u, 12u);
+        }
+        /* j < pos: the old entry already sits at its slot. */
+      }
+      ext4_wr16(g_blk + 2, (UINT16)keep);
       ext4_csum_extent_block(fs, ino, in->gen, g_blk);
-      if (ext4_blk_write(fs, fresh, g_blk) != 0) {
+      if (ext4_blk_write(fs, leaf_block, g_blk) != 0) {
         (void)ext4_free_block(fs, fresh);
         return -1;
       }
-      /* The new leaf is a block of the file as much as its data is. It is
-       * counted once, above: the same line used to run again after the index
-       * entry was written, so a file that needed a second leaf reported one
-       * block more than it owned and e2fsck had to correct i_blocks. */
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk2);
+      if (ext4_blk_write(fs, fresh, g_blk2) != 0) {
+        (void)ext4_free_block(fs, fresh);
+        return -1;
+      }
+      /* The new leaf is a block of the file as much as its data is, and it is
+       * counted once: the same line used to run twice on the promotion path. */
       in->blocks += fs->block_size / 512u;
-      slot = root + 12u + entries * 12u;
-      ext4_wr32(slot + 0, lblk);
+      /* Keep the index sorted: the new key sits right after the chosen one. */
+      for (j = entries; j > chosen + 1u; j--) {
+        memcpy(root + 12u + j * 12u, root + 12u + (j - 1u) * 12u, 12u);
+      }
+      slot = root + 12u + (chosen + 1u) * 12u;
+      ext4_wr32(slot + 0, split_key);
       ext4_wr32(slot + 4, (UINT32)(fresh & 0xFFFFFFFFu));
       ext4_wr16(slot + 8, (UINT16)(fresh >> 32));
       ext4_wr16(root + 2, (UINT16)(entries + 1u));

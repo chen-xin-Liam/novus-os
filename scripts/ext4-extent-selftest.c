@@ -244,6 +244,83 @@ int main(void) {
     }
   }
 
+  /* A full leaf that receives a run from the middle of its own range. The
+   * new run cannot get a leaf of its own with the run's key: that key would
+   * sit before the old leaf's last runs, and the reader would look for them in
+   * the new leaf and answer "hole". The runs have to be split in half, and the
+   * new index entry inserted in key order. */
+  {
+    ext4_inode_t in3;
+    UINT8       *r3 = in3.i_block;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+    UINT64       phys = 0;
+
+    memset(&in3, 0, sizeof(in3));
+    wr16(r3 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r3 + 2, 2);
+    wr16(r3 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r3 + 6, 1); /* depth 1 */
+    wr32(r3 + 8, 5u); /* generation */
+    wr32(r3 + 12, 0u); /* leaf 300 covers logical 0.. */
+    wr32(r3 + 16, 300u);
+    wr16(r3 + 20, 0u);
+    wr32(r3 + 24, 400u); /* leaf 301 covers logical 400.. */
+    wr32(r3 + 28, 301u);
+    wr16(r3 + 32, 0u);
+
+    /* Leaf 300: every run single-block, covering 6..345, so logical block 5
+     * is a hole inside its range. */
+    memset(medium[300], 0, fs.block_size);
+    wr16(medium[300] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[300] + 2, (UINT16)leaf_max);
+    wr16(medium[300] + 4, (UINT16)leaf_max);
+    wr16(medium[300] + 6, 0);
+    for (i = 0; i < leaf_max; i++) {
+      put_extent(medium[300], i, 6u + i, 1, 2000u + i);
+    }
+    memset(medium[301], 0, fs.block_size);
+    wr16(medium[301] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[301] + 2, 1);
+    wr16(medium[301] + 4, (UINT16)leaf_max);
+    wr16(medium[301] + 6, 0);
+    put_extent(medium[301], 0, 400u, 1, 4000u);
+
+    in3.blocks = 2u * (fs.block_size / 512u);
+    in3.size = 400u * fs.block_size;
+    allocs = 0;
+    rc = ext4_add_extent(&fs, 3, &in3, 5, 1, 6000u);
+    CHECK(rc == 0);
+    CHECK(allocs == 1); /* one new leaf, nothing else */
+    CHECK(in3.blocks == 3u * (fs.block_size / 512u));
+    /* Index: three entries, ascending keys, the new leaf between the others. */
+    CHECK(rd16(in3.i_block + 2) == 3);
+    CHECK(rd32(in3.i_block + 12) == 0u);
+    CHECK(rd32(in3.i_block + 16) == 300u);
+    CHECK(rd32(in3.i_block + 24) == 175u); /* first run the split moved */
+    CHECK(rd32(in3.i_block + 28) == 202u); /* the fresh leaf */
+    CHECK(rd32(in3.i_block + 36) == 400u);
+    CHECK(rd32(in3.i_block + 40) == 301u);
+    /* The two leaves now cover disjoint, ordered ranges: the new run fills the
+     * hole in the old leaf, the tail of the old range moves to the new leaf. */
+    CHECK(rd16(medium[300] + 2) == 170);
+    CHECK(rd32(medium[300] + 12) == 5u);
+    CHECK(rd32(medium[300] + 20) == 6000u);
+    CHECK(rd32(medium[300] + 24) == 6u);
+    CHECK(rd32(medium[300] + 12u + 169u * 12u) == 174u);
+    CHECK(rd16(medium[202] + 2) == 171);
+    CHECK(rd32(medium[202] + 12) == 175u);
+    CHECK(rd32(medium[202] + 20) == 2169u);
+    CHECK(rd32(medium[202] + 12u + 170u * 12u) == 345u);
+    /* The reader finds the new run, both halves of the old leaf and the
+     * untouched second leaf; 399 is still a hole. */
+    CHECK(ext4_map_block(&fs, &in3, 5, &phys) == 1 && phys == 6000u);
+    CHECK(ext4_map_block(&fs, &in3, 100, &phys) == 1 && phys == 2094u);
+    CHECK(ext4_map_block(&fs, &in3, 170, &phys) == 1 && phys == 2164u);
+    CHECK(ext4_map_block(&fs, &in3, 345, &phys) == 1 && phys == 2339u);
+    CHECK(ext4_map_block(&fs, &in3, 400, &phys) == 1 && phys == 4000u);
+    CHECK(ext4_map_block(&fs, &in3, 399, &phys) == 0);
+  }
+
   /* Put the inode where the reader looks for it - block 10, offset 0, laid
    * out the way ext4 does (size at 0x04, i_block at 0x28) - then truncate:
    * six data blocks and the leaf have to be freed. */
