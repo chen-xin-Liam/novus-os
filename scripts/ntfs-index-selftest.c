@@ -47,6 +47,8 @@ static UINT32    checks, failures;
  * A real disk can drop a sector it already acknowledged, so the driver has to
  * leave the directory consistent when the index write never lands. */
 static UINT32 fail_after_writes = 0xFFFFFFFFu;
+/* Same for reads: a sector that fails to come back after the write landed. */
+static UINT32 fail_after_reads = 0xFFFFFFFFu;
 
 #define CHECK(c) do { \
   checks++; \
@@ -72,6 +74,13 @@ int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
     return -1;
   }
   memcpy(buf, image + sector * SECTOR, (size_t)count * SECTOR);
+  if (fail_after_reads == 0u) {
+    fail_after_reads = 0xFFFFFFFFu; /* fail once */
+    return -1;
+  }
+  if (fail_after_reads != 0xFFFFFFFFu) {
+    fail_after_reads--;
+  }
   return 0;
 }
 
@@ -400,6 +409,56 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
     off += attr_nonres(rec, off, NTFS_AT_BITMAP, id++, bm_lcn, 1u, 1u,
                        fs->cluster_size);
   }
+
+  put32(rec + off, NTFS_AT_END);
+  put32(rec + off + 4, 0u);
+  off += 8u;
+  put32(rec + 0x18, off);
+  return ntfs_record_write(fs, recno, rec);
+}
+
+/* One file record whose $DATA is non-resident: `clusters` clusters at `lcn`,
+ * with `data_size` bytes already accounted for. The rest of the record is the
+ * same shape the driver writes, so the data path accepts it. */
+static int build_file(ntfs_fs_t *fs, UINT32 recno, const char *name,
+                      UINT32 parent, UINT64 lcn, UINT64 clusters,
+                      UINT64 data_size) {
+  UINT8  rec[NTFS_RECORD_SIZE];
+  UINT8  v[512];
+  UINT32 off = 0x38u;
+  UINT16 id = 1u;
+  UINT32 n = (UINT32)strlen(name);
+  UINT32 i;
+
+  memset(rec, 0, sizeof(rec));
+  memcpy(rec, "FILE", 4);
+  put16(rec + 4, 0x30u);
+  put16(rec + 6, 3u);
+  put16(rec + 0x10, 1u);
+  put16(rec + 0x12, 1u);
+  put16(rec + 0x14, 0x38u);
+  put16(rec + 0x16, NTFS_REC_IN_USE);
+  put32(rec + 0x1C, NTFS_RECORD_SIZE);
+  put16(rec + 0x28, 4u);
+  put32(rec + 0x2C, recno);
+
+  memset(v, 0, 48u);
+  put32(v, 0x20u);
+  off += attr_resident(rec, off, NTFS_AT_STANDARD_INFO, id++, v, 48u);
+
+  memset(v, 0, sizeof(v));
+  put32(v, parent);
+  put32(v + 0x38, 0x20u); /* regular file */
+  v[0x40] = (UINT8)n;
+  v[0x41] = 1u;
+  for (i = 0u; i < n; i++) {
+    v[0x42 + i * 2u] = (UINT8)name[i];
+    v[0x42 + i * 2u + 1u] = 0u;
+  }
+  off += attr_resident(rec, off, NTFS_AT_FILE_NAME, id++, v, 0x42u + n * 2u);
+
+  off += attr_nonres(rec, off, NTFS_AT_DATA, id++, lcn, clusters, data_size,
+                     clusters * fs->cluster_size);
 
   put32(rec + off, NTFS_AT_END);
   put32(rec + off + 4, 0u);
@@ -1053,7 +1112,99 @@ int main(void) {
     }
   }
 
-  /* --- 20. everything reads the same after a remount ------------------ */
+  /* --- 20. a bitmap write that fails half way gives the clusters back -- */
+  /* ntf_cluster_alloc marks the run one bit at a time. When one of those
+   * writes failed it returned -1 having already marked the clusters in front
+   * of it: the allocation reported failure, the caller retried, and the
+   * volume had lost that space until chkdsk. */
+  {
+    UINT64 span;
+    UINT64 probe = 0u;
+    UINT64 again = 0u;
+    UINT8 *was;
+    UINT8 *now;
+
+    CHECK(fs.bmp_n_runs >= 1u);
+    CHECK(fs.bmp_runs[0].sparse == 0u);
+    span = fs.bmp_runs[0].count * fs.cluster_size;
+    was = (UINT8 *)malloc((size_t)span);
+    now = (UINT8 *)malloc((size_t)span);
+    CHECK(was != NULL && now != NULL);
+    if (was != NULL && now != NULL) {
+      /* Establish where a three-cluster run lands, then hand it back so the
+       * failing attempt starts from the same place. */
+      CHECK(ntf_cluster_alloc(&fs, 3u, &probe) == 0);
+      CHECK(ntf_cluster_free(&fs, probe, 3u) == 0);
+      memcpy(was, image + fs.bmp_runs[0].lcn * fs.cluster_size, (size_t)span);
+      /* Two bits land, the third write does not. */
+      fail_after_writes = 2u;
+      CHECK(ntf_cluster_alloc(&fs, 3u, &again) == -1);
+      fail_after_writes = 0xFFFFFFFFu;
+      memcpy(now, image + fs.bmp_runs[0].lcn * fs.cluster_size, (size_t)span);
+      CHECK(memcmp(was, now, (size_t)span) == 0);
+      /* And the space is usable again: the same run comes back. */
+      CHECK(ntf_cluster_alloc(&fs, 3u, &again) == 0);
+      CHECK(again == probe);
+      CHECK(ntf_cluster_free(&fs, again, 3u) == 0);
+      free(was);
+      free(now);
+    }
+  }
+
+  /* --- 21. a write the disk cannot finish is not reported as done ------ */
+  /* The bytes land, then the $DATA size update fails. The old tail fell
+   * through to `return len`: the write looked successful while the file stayed
+   * at its old length, so everything past it was unreadable and nobody knew. */
+  {
+    UINT8  buf[4096];
+    UINT32 f = 0u;
+    UINT64 size = ~(UINT64)0u;
+
+    memset(buf, 0xA5, sizeof(buf));
+    CHECK(ntfs_record_alloc(&fs, &f) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+    CHECK(build_file(&fs, f, "grow.txt", fs.root_record, lcn, 2u, 512u) == 0);
+    CHECK(ntfs_data_size(&fs, f, &size) == 0);
+    CHECK(size == 512u);
+    if (size == 512u) {
+      /* First write: the data. Second: the record that would record the new
+       * length. The device drops the second one. */
+      fail_after_writes = 1u;
+      CHECK(ntfs_data_write(&fs, f, 0u, buf, sizeof(buf)) == -1);
+      fail_after_writes = 0xFFFFFFFFu;
+      CHECK(ntfs_data_size(&fs, f, &size) == 0);
+      CHECK(size == 512u);
+      /* The same write, with the disk behaving: the size follows the data. */
+      CHECK(ntfs_data_write(&fs, f, 0u, buf, sizeof(buf)) == (int)sizeof(buf));
+      CHECK(ntfs_data_size(&fs, f, &size) == 0);
+      CHECK(size == sizeof(buf));
+    }
+
+    /* Second file: the data lands, then the record cannot be read back to
+     * record the new length. The old tail only handled a failed *write* and
+     * returned `len` here, so the caller kept a length the volume never got. */
+    {
+      UINT32 g = 0u;
+      UINT64 gsize = ~(UINT64)0u;
+
+      CHECK(ntfs_record_alloc(&fs, &g) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      CHECK(build_file(&fs, g, "half.txt", fs.root_record, lcn, 2u, 512u) == 0);
+      CHECK(ntfs_data_size(&fs, g, &gsize) == 0);
+      CHECK(gsize == 512u);
+      if (gsize == 512u) {
+        /* Read 1: $DATA while loading the runs. Read 2: the record that
+         * would have taken the new length. The device drops read 2. */
+        fail_after_reads = 1u;
+        CHECK(ntfs_data_write(&fs, g, 0u, buf, sizeof(buf)) == -1);
+        fail_after_reads = 0xFFFFFFFFu;
+        CHECK(ntfs_data_size(&fs, g, &gsize) == 0);
+        CHECK(gsize == 512u);
+      }
+    }
+  }
+
+  /* --- 22. everything reads the same after a remount ------------------ */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   ls_reset(&ls);

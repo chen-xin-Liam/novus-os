@@ -582,6 +582,24 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   return (int)len;
 }
 
+/* One line per cause, capped, for the non-resident write path below. */
+static void ntf_data_log(const char *why) {
+  static UINT32 reported;
+  static const char *last;
+
+  if (reported >= 8u) {
+    return;
+  }
+  if (last == why) {
+    return;
+  }
+  last = why;
+  reported++;
+  kputs("[NTFS] non-resident write incomplete: ");
+  kputs(why);
+  kputs("\n");
+}
+
 int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
                     UINT32 len) {
   ntfs_attr_t at;
@@ -639,24 +657,33 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
   if (off + len > 0u) {
     UINT8  rbuf[NTFS_RECORD_SIZE];
     UINT8 *a;
+    UINT64 end = off + len;
+    int    grow = 0;
 
-    if (ntfs_record_read(fs, rec, rbuf) == 0) {
-      a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
-      if (a != NULL && a[0x08] != 0u) {
-        UINT64 end = off + len;
-        UINT64 cur = ntf_le64(a + 0x30);
-        UINT64 ini = ntf_le64(a + 0x38);
-
-        if (end > cur) {
-          ntf_st64(a + 0x30, end);
-        }
-        if (end > ini) {
-          ntf_st64(a + 0x38, end);
-        }
-        if (ntfs_record_write(fs, rec, rbuf) != 0) {
-          return -1;
-        }
-      }
+    /* A record that cannot be re-read or re-written means the length was not
+     * recorded. That used to fall through to `return len`: the write looked
+     * successful while the file stayed at its old size and everything past it
+     * was invisible - the data was on disk and nobody could read it. */
+    if (ntfs_record_read(fs, rec, rbuf) != 0) {
+      ntf_data_log("record unreadable after the write");
+      return -1;
+    }
+    a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
+    if (a == NULL || a[0x08] == 0u) {
+      ntf_data_log("$DATA attribute vanished after the write");
+      return -1;
+    }
+    if (end > ntf_le64(a + 0x30)) {
+      ntf_st64(a + 0x30, end);
+      grow = 1;
+    }
+    if (end > ntf_le64(a + 0x38)) {
+      ntf_st64(a + 0x38, end);
+      grow = 1;
+    }
+    if (grow && ntfs_record_write(fs, rec, rbuf) != 0) {
+      ntf_data_log("size update refused by the disk");
+      return -1;
     }
   }
   return (int)len;
@@ -693,6 +720,17 @@ static int ntf_bmp_set(ntfs_fs_t *fs, UINT64 bit, int used) {
   return ntf_run_write(fs, fs->bmp_runs, fs->bmp_n_runs, bit / 8u, &b, 1u);
 }
 
+/* One line per failure, capped: a disk that stops accepting writes would
+ * otherwise print this on every allocation attempt. */
+static void ntf_alloc_log(void) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] cluster bitmap write failed; allocation rolled back\n");
+  }
+}
+
 int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out) {
   UINT64 start = 0u;
   UINT64 run = 0u;
@@ -711,6 +749,17 @@ int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out) {
         UINT64 k;
         for (k = 0u; k < count; k++) {
           if (ntf_bmp_set(fs, start + k, 1) != 0) {
+            /* Roll back the bits already claimed. A bitmap write that fails
+             * half way left the leading clusters of the run marked in use with
+             * no attribute owning them: the allocation reported failure, the
+             * caller retried, and the volume had permanently lost that much
+             * space (only chkdsk got it back). */
+            UINT64 j;
+
+            for (j = 0u; j < k; j++) {
+              (void)ntf_bmp_set(fs, start + j, 0);
+            }
+            ntf_alloc_log();
             return -1;
           }
         }
