@@ -609,7 +609,19 @@ impl Shell {
             let (sep, next) = scan_sep(line, pos);
             let stmt = trim(&line[pos..sep]);
             if !stmt.is_empty() && !skip {
-                self.last = self.run_statement(stmt, out, inh.take());
+                if has_bg_amp(stmt) {
+                    /* `cmd &` asks for a background job. There are none, and
+                     * the character used to travel into the command as an
+                     * ordinary operand: `echo hi &` printed "hi &", `ls &`
+                     * reported a file called "&", and a long build written as
+                     * `make & exit` looked accepted while the shell stayed
+                     * blocked. Refuse the statement instead of inventing a
+                     * meaning it does not have. */
+                    out.write(b"nsh: background jobs ('&') are not supported\n");
+                    self.last = 2;
+                } else {
+                    self.last = self.run_statement(stmt, out, inh.take());
+                }
             }
             /* Classify the separator the scan just stopped at. Passing `pos`
              * (the start of the statement that was just run) instead of `sep`
@@ -960,6 +972,30 @@ pub fn trim(b: &[u8]) -> &[u8] {
         e -= 1;
     }
     &b[s..e]
+}
+
+/// Does this statement carry a top-level `&` of its own? `&&` is a separator
+/// and never reaches here (scan_sep cuts the statement at it), so any single
+/// ampersand outside quotes is a request for a background job.
+fn has_bg_amp(stmt: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < stmt.len() {
+        let c = stmt[pos];
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            pos += 1;
+            while pos < stmt.len() && stmt[pos] != q {
+                pos += 1;
+            }
+            pos += 1;
+            continue;
+        }
+        if c == b'&' {
+            return true;
+        }
+        pos += 1;
+    }
+    false
 }
 
 /// Find the next statement separator (`;`, `&&`, `||`) at the top level
