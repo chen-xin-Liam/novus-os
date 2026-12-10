@@ -632,6 +632,13 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             pc += 1;
         }
     }
+    /* No operand used to run the loop zero times and return 0, so `mkdir`
+     * with an expanded-to-nothing variable reported success and the installer
+     * that trusted it wrote into a directory that was never created. */
+    if pc == 0 {
+        puts(out, "mkdir: missing operand\n");
+        return 1;
+    }
     let mut status = 0;
     for pi in 0..pc {
         let mut abs = [0u8; PATH_MAX];
@@ -1370,7 +1377,16 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         }
     }
     if ac < 2 {
-        puts(out, "cp: missing file operand\n");
+        /* One operand names a source that has nowhere to go; GNU says so and
+         * repeats it, so the message tells the reader which file was left
+         * out instead of a bare "missing operand". */
+        if ac == 0 {
+            puts(out, "cp: missing file operand\n");
+        } else {
+            puts(out, "cp: missing destination file operand after '");
+            putb(out, args[0]);
+            puts(out, "'\n");
+        }
         return 1;
     }
     let dest = args[ac - 1];
@@ -1537,7 +1553,16 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         }
     }
     if ac < 2 {
-        puts(out, "mv: missing destination\n");
+        /* Zero operands never reached a rename and returned 1 with a message
+         * that did not say which operand was missing; a single operand has a
+         * source but no target, which GNU spells out. */
+        if ac == 0 {
+            puts(out, "mv: missing file operand\n");
+        } else {
+            puts(out, "mv: missing destination file operand after '");
+            putb(out, args[0]);
+            puts(out, "'\n");
+        }
         return 1;
     }
     let dest = args[ac - 1];
@@ -2036,9 +2061,57 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 }
 
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut status = 0;
+    /* Nothing here was parsed as an option: every argument was a path, so
+     * `touch -c /w/x` created a file literally named "-c" in the current
+     * directory and then touched the real path, and `touch -q /w/x` did the
+     * same instead of refusing a switch it cannot honour. Only -c/--no-create
+     * is implemented: the VFS has no utime, so -a/-m/-d/-t/-r would be
+     * accepted and then change nothing - refused instead of lying. */
+    let mut no_create = false;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--no-create" {
+                no_create = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "touch: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'c' => no_create = true,
+                    _ => {
+                        puts(out, "touch: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+    }
+    /* Zero operands used to return 0 silently - same shape as the `rm` bug:
+     * a script that expanded its file list to nothing believed it had
+     * touched something. */
+    if pc == 0 {
+        puts(out, "touch: missing file operand\n");
+        return 1;
+    }
+    let mut status = 0;
+    for pi in 0..pc {
+        let a = paths[pi];
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
@@ -2059,15 +2132,20 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                     status = 1;
                 }
             }
-            None => match fs::open(ap, true) {
-                Some(fd) => { fs::close(fd); }
-                None => {
-                    puts(out, "touch: cannot touch '");
-                    putb(out, a);
-                    puts(out, "'\n");
-                    status = 1;
+            None => {
+                if no_create {
+                    continue;
                 }
-            },
+                match fs::open(ap, true) {
+                    Some(fd) => { fs::close(fd); }
+                    None => {
+                        puts(out, "touch: cannot touch '");
+                        putb(out, a);
+                        puts(out, "'\n");
+                        status = 1;
+                    }
+                }
+            }
         }
     }
     status
