@@ -2278,6 +2278,153 @@ fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
     }
 }
 
+/* `head -c N` / `tail -c N`: first / last N bytes. Line counting answers "how
+ * many records", but a log tail is often asked for in bytes, and both commands
+ * refused `-c` outright. The byte paths below are the streaming forms of the
+ * line paths: `head` stops after N bytes, `tail` seeks to size-N. */
+fn head_file_bytes(shell: &Shell, path: &[u8], bytes: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "head: bad path\n");
+        return 1;
+    }
+    let fd = match fs::open(to_str(&abs[..n]), false) {
+        Some(f) => f,
+        None => {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let status = dump_prefix(fd, bytes, out, b"head", path);
+    fs::close(fd);
+    status
+}
+
+fn head_stream_bytes(stdin: &mut Stdin, bytes: usize, out: &mut dyn Sink) -> i32 {
+    if bytes == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut left = bytes;
+    while left > 0 {
+        let want = left.min(buf.len());
+        let r = stdin.read(&mut buf[..want]);
+        if r == 0 {
+            break;
+        }
+        out.write(&buf[..r]);
+        left -= r;
+    }
+    0
+}
+
+fn tail_file_bytes(shell: &Shell, path: &[u8], bytes: usize, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "tail: bad path\n");
+        return 1;
+    }
+    let fd = match fs::open(to_str(&abs[..n]), false) {
+        Some(f) => f,
+        None => {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let status = tail_fd_bytes(fd, bytes, out);
+    fs::close(fd);
+    status
+}
+
+fn tail_fd_bytes(fd: u64, bytes: usize, out: &mut dyn Sink) -> i32 {
+    if bytes == 0 {
+        return 0;
+    }
+    let size = match fs::lseek(fd, 0, fs::SEEK_END) {
+        v if v >= 0 => v as u64,
+        _ => return 0,
+    };
+    let start = size.saturating_sub(bytes as u64);
+    if start >= size {
+        return 0;
+    }
+    if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
+        puts(out, "tail: seek error\n");
+        return 1;
+    }
+    dump_fd(fd, out, b"tail")
+}
+
+fn tail_stream_bytes(stdin: &mut Stdin, bytes: usize, out: &mut dyn Sink) -> i32 {
+    if bytes == 0 {
+        return 0;
+    }
+    if let Some(fd) = stdin.fd() {
+        return tail_fd_bytes(fd, bytes, out);
+    }
+    let mut buf = [0u8; super::SPILL_RAM];
+    let mut n = 0usize;
+    loop {
+        let r = stdin.read(&mut buf[n..]);
+        if r == 0 {
+            break;
+        }
+        n += r;
+        if n == buf.len() {
+            break;
+        }
+    }
+    let start = n.saturating_sub(bytes);
+    out.write(&buf[start..n]);
+    0
+}
+
+/// Copy at most `bytes` bytes of an open descriptor to `out`.
+fn dump_prefix(fd: u64, bytes: usize, out: &mut dyn Sink, name: &[u8], path: &[u8]) -> i32 {
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut left = bytes;
+    while left > 0 {
+        let want = left.min(buf.len());
+        let r = fs::read(fd, &mut buf[..want]);
+        if r < 0 {
+            putb(out, name);
+            puts(out, ": ");
+            putb(out, path);
+            puts(out, ": read error\n");
+            return 1;
+        }
+        if r == 0 {
+            break;
+        }
+        out.write(&buf[..r as usize]);
+        left -= r as usize;
+    }
+    0
+}
+
+/// Copy an open descriptor from its current offset to the end.
+fn dump_fd(fd: u64, out: &mut dyn Sink, name: &[u8]) -> i32 {
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            putb(out, name);
+            puts(out, ": read error\n");
+            return 1;
+        }
+        if r == 0 {
+            return 0;
+        }
+        out.write(&buf[..r as usize]);
+    }
+}
+
 /* `-n` accepts both the glued form (`-n3`) and the split one (`-n 3`), and the
  * historical bare form (`-3`). Without the bare form `head -3 file` parsed
  * `-3` as a file name: it printed "head: -3: no such file" and then dumped the
@@ -2330,6 +2477,73 @@ fn n_option<'a>(cmd: &Cmd<'a>, k: usize) -> NOpt<'a> {
     match count(cmd.argv[k + 1]) {
         Some(v) => NOpt::Count(v, 2),
         None => NOpt::Bad(cmd.argv[k + 1]),
+    }
+}
+
+/* `head`/`tail` could only count lines, so `tail -c 200 access.log` looked for
+ * a file called "-c" and then dumped ten lines of the log: the byte count a
+ * user needs for a log tail was silently replaced by a line count. Track which
+ * unit was asked for; the last of `-n`/`-c` wins, as in GNU. */
+#[derive(Clone, Copy)]
+enum HTMode {
+    Lines(usize),
+    Bytes(usize),
+}
+
+/// One recognised count option. `Missing`/`Bad` carry the switch letter so the
+/// diagnostic can name the right unit (`-c` counts bytes, `-n` lines).
+enum COpt<'a> {
+    Count(HTMode, usize),
+    Missing(u8),
+    Bad(u8, &'a [u8]),
+    NotOpt,
+}
+
+fn count_option<'a>(cmd: &Cmd<'a>, k: usize) -> COpt<'a> {
+    let num = |b: &[u8]| -> Option<usize> {
+        if b.is_empty() {
+            return None;
+        }
+        let mut v = 0usize;
+        for &c in b.iter() {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as usize;
+        }
+        Some(v)
+    };
+    let a = cmd.argv[k];
+    if a.len() < 2 || a[0] != b'-' {
+        return COpt::NotOpt;
+    }
+    let kind = a[1];
+    if kind != b'n' && kind != b'c' {
+        /* Bare `-3` is the historical lines form. */
+        return match num(&a[1..]) {
+            Some(v) => COpt::Count(HTMode::Lines(v), 1),
+            None => COpt::NotOpt,
+        };
+    }
+    let wrap = |v: usize| {
+        if kind == b'c' {
+            HTMode::Bytes(v)
+        } else {
+            HTMode::Lines(v)
+        }
+    };
+    if a.len() > 2 {
+        return match num(&a[2..]) {
+            Some(v) => COpt::Count(wrap(v), 1),
+            None => COpt::Bad(kind, &a[2..]),
+        };
+    }
+    if k + 1 >= cmd.argc {
+        return COpt::Missing(kind);
+    }
+    match num(cmd.argv[k + 1]) {
+        Some(v) => COpt::Count(wrap(v), 2),
+        None => COpt::Bad(kind, cmd.argv[k + 1]),
     }
 }
 
@@ -2531,7 +2745,7 @@ fn head_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
  * A switch the command does not have is refused (`head -q log` used to grep
  * the file list for a file named "-q"), and `-n` without a usable count is a
  * usage error rather than another missing file. */
-fn head_tail_opts(cmd: &Cmd, name: &[u8], lines: &mut usize, out: &mut dyn Sink) -> Result<u64, i32> {
+fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<u64, i32> {
     let usage: &[u8] = if name == b"head" { HEAD_USAGE } else { TAIL_USAGE };
     let mut mask = 0u64;
     let mut k = 1usize;
@@ -2541,23 +2755,23 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], lines: &mut usize, out: &mut dyn Sink)
             mask |= 1u64 << k;
             break;
         }
-        match n_option(cmd, k) {
-            NOpt::Count(v, span) => {
-                *lines = v;
+        match count_option(cmd, k) {
+            COpt::Count(m, span) => {
+                *mode = m;
                 for j in k..(k + span).min(64) {
                     mask |= 1u64 << j;
                 }
                 k += span;
             }
-            NOpt::Missing => {
-                bad_count(out, name, None, usage);
+            COpt::Missing(kind) => {
+                bad_count(out, name, kind, None, usage);
                 return Err(2);
             }
-            NOpt::Bad(bad) => {
-                bad_count(out, name, Some(bad), usage);
+            COpt::Bad(kind, bad) => {
+                bad_count(out, name, kind, Some(bad), usage);
                 return Err(2);
             }
-            NOpt::NotOpt => {
+            COpt::NotOpt => {
                 /* A lone "-" is an operand (standard input), not a switch. */
                 if a.len() > 1 && a[0] == b'-' {
                     bad_option(out, name, a[1], usage);
@@ -2570,28 +2784,34 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], lines: &mut usize, out: &mut dyn Sink)
     Ok(mask)
 }
 
-const HEAD_USAGE: &[u8] = b"usage: head [-n N|-N] [file...]\n";
-const TAIL_USAGE: &[u8] = b"usage: tail [-n N|-N] [file...]\n";
+const HEAD_USAGE: &[u8] = b"usage: head [-n N|-c N|-N] [file...]\n";
+const TAIL_USAGE: &[u8] = b"usage: tail [-n N|-c N|-N] [file...]\n";
 
-fn bad_count(out: &mut dyn Sink, name: &[u8], bad: Option<&[u8]>, usage: &[u8]) {
+fn bad_count(out: &mut dyn Sink, name: &[u8], kind: u8, bad: Option<&[u8]>, usage: &[u8]) {
     match bad {
         Some(b) => {
             putb(out, name);
-            puts(out, ": invalid number of lines: '");
+            puts(out, if kind == b'c' {
+                ": invalid number of bytes: '"
+            } else {
+                ": invalid number of lines: '"
+            });
             putb(out, b);
             puts(out, "'\n");
         }
         None => {
             putb(out, name);
-            puts(out, ": option requires an argument -- 'n'\n");
+            puts(out, ": option requires an argument -- '");
+            putc(out, kind);
+            puts(out, "'\n");
         }
     }
     out.write(usage);
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut lines = 10usize;
-    let opt_mask = match head_tail_opts(cmd, b"head", &mut lines, out) {
+    let mut mode = HTMode::Lines(10);
+    let opt_mask = match head_tail_opts(cmd, b"head", &mut mode, out) {
         Ok(m) => m,
         Err(code) => return code,
     };
@@ -2603,7 +2823,10 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         }
     }
     if !any_file {
-        return head_stream(stdin, lines, out);
+        return match mode {
+            HTMode::Lines(n) => head_stream(stdin, n, out),
+            HTMode::Bytes(n) => head_stream_bytes(stdin, n, out),
+        };
     }
     let mut status = 0;
     for k in 1..cmd.argc {
@@ -2613,17 +2836,23 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         /* "-" is the operand that names standard input, so `cat log | head -`
          * works instead of opening a file called "-". */
         if cmd.argv[k] == b"-" {
-            status |= head_stream(stdin, lines, out);
+            status |= match mode {
+                HTMode::Lines(n) => head_stream(stdin, n, out),
+                HTMode::Bytes(n) => head_stream_bytes(stdin, n, out),
+            };
             continue;
         }
-        status |= head_file(shell, cmd.argv[k], lines, out);
+        status |= match mode {
+            HTMode::Lines(n) => head_file(shell, cmd.argv[k], n, out),
+            HTMode::Bytes(n) => head_file_bytes(shell, cmd.argv[k], n, out),
+        };
     }
     status
 }
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut lines = 10usize;
-    let opt_mask = match head_tail_opts(cmd, b"tail", &mut lines, out) {
+    let mut mode = HTMode::Lines(10);
+    let opt_mask = match head_tail_opts(cmd, b"tail", &mut mode, out) {
         Ok(m) => m,
         Err(code) => return code,
     };
@@ -2635,7 +2864,10 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         }
     }
     if !any_file {
-        return tail_stream(stdin, lines, out);
+        return match mode {
+            HTMode::Lines(n) => tail_stream(stdin, n, out),
+            HTMode::Bytes(n) => tail_stream_bytes(stdin, n, out),
+        };
     }
     let mut status = 0;
     for k in 1..cmd.argc {
@@ -2643,10 +2875,16 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
             continue;
         }
         if cmd.argv[k] == b"-" {
-            status |= tail_stream(stdin, lines, out);
+            status |= match mode {
+                HTMode::Lines(n) => tail_stream(stdin, n, out),
+                HTMode::Bytes(n) => tail_stream_bytes(stdin, n, out),
+            };
             continue;
         }
-        status |= tail_file(shell, cmd.argv[k], lines, out);
+        status |= match mode {
+            HTMode::Lines(n) => tail_file(shell, cmd.argv[k], n, out),
+            HTMode::Bytes(n) => tail_file_bytes(shell, cmd.argv[k], n, out),
+        };
     }
     status
 }
