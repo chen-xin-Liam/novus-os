@@ -12,14 +12,22 @@
  *   - the node table simply stopped adding entries when it filled up (128
  *     nodes), with no error. A disc with more names than that - a normal
  *     install image - listed the first ones and looked complete.
+ *   - a file bigger than one extent is stored as two or more records with
+ *     the same name, all but the last flagged 0x80. Each record became its
+ *     own node: `ls` printed the name twice, `lookup` answered with the
+ *     first record only, and `cat` returned the first 4 GiB of the file and
+ *     called it the whole file.
  *
  * The images below are built byte by byte in memory: a primary volume with a
  * two-sector root, a subdirectory, a file that crosses sectors, an empty
- * file, and a directory with more names than the node table; a Joliet volume
- * with spaces, mixed case, a name longer than the VFS allows and a non-ASCII
- * name; and a copy of the primary volume with one record length corrupted.
- * The device stub can fail a chosen sector once so the retry path is checked
- * against a real device error rather than a hand-set flag.
+ * file, a file split over two extents, a directory whose only file has more
+ * extents than the table holds, a torn multi-extent pair, a 0x80 with no
+ * continuation at all, and a directory with more names than the node table;
+ * a Joliet volume with spaces, mixed case, a name longer than the VFS allows
+ * and a non-ASCII name; and a copy of the primary volume with one record
+ * length corrupted. The device stub can fail a chosen sector once so the
+ * retry path is checked against a real device error rather than a hand-set
+ * flag.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,6 +225,11 @@ static void build_primary(UINT8 *img, int with_joliet) {
     dir_add(img, &rlba, &off, "EMPTY;1", 0, 0, 0x00, 0);
     dir_add(img, &rlba, &off, "MANY;1", 60, 10240, 0x02, 0);
     dir_add(img, &rlba, &off, "README.;1", 0, 0, 0x00, 0);
+    dir_add(img, &rlba, &off, "BIG.BIN;1", 100, 3000, 0x80, 0);
+    dir_add(img, &rlba, &off, "BIG.BIN;1", 120, 1000, 0x00, 0);
+    dir_add(img, &rlba, &off, "SPLIT;1", 70, 2048, 0x02, 0);
+    dir_add(img, &rlba, &off, "TORN;1", 72, 2048, 0x02, 0);
+    dir_add(img, &rlba, &off, "TAIL;1", 74, 2048, 0x02, 0);
   }
 
   /* SUB: one file */
@@ -243,8 +256,54 @@ static void build_primary(UINT8 *img, int with_joliet) {
     }
   }
 
+  /* SPLIT: one file, five extents - one more than the extent table holds */
+  s = sector_ptr(img, 70);
+  off = 0;
+  off += rec_build(s + off, 70, 2048, 0x02u, (const UINT8 *)"\x00", 1);
+  off += rec_build(s + off, 70, 2048, 0x02u, (const UINT8 *)"\x01", 1);
+  {
+    UINT32 slba = 70;
+
+    for (i = 0; i < 5u; i++) {
+      dir_add(img, &slba, &off, "BIG5.BIN;1", 130u + i, 100,
+              (UINT8)(i == 4u ? 0x00u : 0x80u), 0);
+    }
+  }
+
+  /* TORN: the 0x80 record is followed by a different name */
+  s = sector_ptr(img, 72);
+  off = 0;
+  off += rec_build(s + off, 72, 2048, 0x02u, (const UINT8 *)"\x00", 1);
+  off += rec_build(s + off, 72, 2048, 0x02u, (const UINT8 *)"\x01", 1);
+  {
+    UINT32 tlba = 72;
+
+    dir_add(img, &tlba, &off, "TORN.BIN;1", 140, 200, 0x80, 0);
+    dir_add(img, &tlba, &off, "OTHER.BIN;1", 142, 100, 0x00, 0);
+  }
+
+  /* TAIL: 0x80 on the last record of the directory, nothing follows */
+  s = sector_ptr(img, 74);
+  off = 0;
+  off += rec_build(s + off, 74, 2048, 0x02u, (const UINT8 *)"\x00", 1);
+  off += rec_build(s + off, 74, 2048, 0x02u, (const UINT8 *)"\x01", 1);
+  {
+    UINT32 llba = 74;
+
+    dir_add(img, &llba, &off, "TAIL.BIN;1", 144, 100, 0x80, 0);
+  }
+
   for (i = 0; i < 5000u; i++) {
     sector_ptr(img, 30)[i] = (UINT8)((i * 7u + 3u) & 0xFFu);
+  }
+  /* BIG.BIN: offsets 0..2999 in one extent, 3000..3999 in another; the
+   * pattern is a function of the offset in the file, so reading an extent
+   * at the wrong place in the stream shows up immediately */
+  for (i = 0; i < 4000u; i++) {
+    UINT32 at = (i < 3000u) ? 100u : 120u;
+    UINT32 rel = (i < 3000u) ? i : (i - 3000u);
+
+    sector_ptr(img, at)[rel] = (UINT8)((i * 11u + 5u) & 0xFFu);
   }
   memcpy(sector_ptr(img, 34), "HELLO", 5);
 }
@@ -380,11 +439,12 @@ int main(void) {
   fail_lba = 0xFFFFFFFFu;
   /* ... and the retry has to read the disc again, not answer from a cache */
   CHECK(list_dir(&fs_primary, ISO9660_ROOT_INO, &ls) == 0);
-  CHECK(ls.total == 5u);
+  CHECK(ls.total == 9u);
   CHECK(has_name(&ls, "A.TXT"));
   CHECK(has_name(&ls, "SUB"));
   CHECK(has_name(&ls, "EMPTY"));
   CHECK(has_name(&ls, "MANY"));
+  CHECK(has_name(&ls, "BIG.BIN"));
   CHECK(!has_name(&ls, "A.TXT;1"));
   /* "README.;1" is how a disc stores a file with no extension: the version
    * suffix goes, and so does the dot that is left in front of it */
@@ -427,6 +487,50 @@ int main(void) {
   CHECK(size == 0u);
   CHECK(iso9660_read(&fs_primary, ino_sub, 0, buf, 100) == 0);
 
+  /* ---- a file split over several extents (record flag 0x80) ---------- */
+  {
+    UINT32 ino_big = iso9660_lookup(&fs_primary, ISO9660_ROOT_INO, "BIG.BIN");
+    UINT32 k;
+
+    CHECK(ino_big != 0u);
+    CHECK(iso9660_stat(&fs_primary, ino_big, &size, &mode) == 0);
+    /* the size is the whole file, not the first extent's 3000 bytes */
+    CHECK(size == 4000u);
+    memset(buf, 0, sizeof(buf));
+    CHECK(iso9660_read(&fs_primary, ino_big, 0, buf, 4000) == 4000);
+    for (i = 0; i < 4000u; i++) {
+      if (buf[i] != (UINT8)((i * 11u + 5u) & 0xFFu)) {
+        break;
+      }
+    }
+    CHECK(i == 4000u);
+    /* a read that starts in the first extent and ends in the second */
+    memset(buf, 0, sizeof(buf));
+    CHECK(iso9660_read(&fs_primary, ino_big, 2900, buf, 300) == 300);
+    for (i = 0; i < 300u; i++) {
+      if (buf[i] != (UINT8)(((2900u + i) * 11u + 5u) & 0xFFu)) {
+        break;
+      }
+    }
+    CHECK(i == 300u);
+    /* one that lives entirely in the second extent, and EOF */
+    memset(buf, 0, sizeof(buf));
+    CHECK(iso9660_read(&fs_primary, ino_big, 3500, buf, 600) == 500);
+    CHECK(buf[0] == (UINT8)((3500u * 11u + 5u) & 0xFFu));
+    CHECK(iso9660_read(&fs_primary, ino_big, 4000, buf, 10) == 0);
+    /* two records, one name: the listing shows it once */
+    {
+      UINT32 seen = 0u;
+
+      for (k = 0; k < ls.total && k < 16u; k++) {
+        if (strcmp(ls.name[k], "BIG.BIN") == 0) {
+          seen++;
+        }
+      }
+      CHECK(seen == 1u);
+    }
+  }
+
   /* ---- subdirectory ------------------------------------------------- */
   ino_sub = iso9660_lookup(&fs_primary, ISO9660_ROOT_INO, "SUB");
   CHECK(ino_sub != 0u);
@@ -465,7 +569,41 @@ int main(void) {
     CHECK(fs_primary.nodes[ino_many].scanned == 0u);
     /* the rest of the volume still works after the refusal */
     CHECK(list_dir(&fs_primary, ISO9660_ROOT_INO, &ls) == 0);
-    CHECK(ls.total == 5u);
+    CHECK(ls.total == 9u);
+  }
+
+  /* ---- broken multi-extent chains ------------------------------------ */
+  {
+    /* five extents, the table holds four: refusing is the only answer that
+     * does not hand back a file with a chunk missing */
+    UINT32 ino_sp = iso9660_lookup(&fs_primary, ISO9660_ROOT_INO, "SPLIT");
+    UINT32 before;
+
+    CHECK(ino_sp != 0u);
+    before = fs_primary.used_nodes;
+    CHECK(list_dir(&fs_primary, ino_sp, &ls) == -1);
+    CHECK(fs_primary.used_nodes == before);
+    CHECK(fs_primary.nodes[ino_sp].scanned == 0u);
+  }
+  {
+    /* a 0x80 record followed by a different name: the pair was torn */
+    UINT32 ino_t = iso9660_lookup(&fs_primary, ISO9660_ROOT_INO, "TORN");
+    UINT32 before;
+
+    CHECK(ino_t != 0u);
+    before = fs_primary.used_nodes;
+    CHECK(list_dir(&fs_primary, ino_t, &ls) == -1);
+    CHECK(fs_primary.used_nodes == before);
+  }
+  {
+    /* 0x80 on the last record of the directory, with no continuation */
+    UINT32 ino_tl = iso9660_lookup(&fs_primary, ISO9660_ROOT_INO, "TAIL");
+    UINT32 before;
+
+    CHECK(ino_tl != 0u);
+    before = fs_primary.used_nodes;
+    CHECK(list_dir(&fs_primary, ino_tl, &ls) == -1);
+    CHECK(fs_primary.used_nodes == before);
   }
 
   /* ---- a record whose length runs past its sector -------------------- */
@@ -479,7 +617,32 @@ int main(void) {
    * not cached */
   sector_ptr(img_b, 20)[34] = 34u; /* ".." record: 33 + one name byte */
   CHECK(list_dir(&fs_corrupt, ISO9660_ROOT_INO, &ls) == 0);
-  CHECK(ls.total == 5u);
+  CHECK(ls.total == 9u);
+
+  /* ---- a device whose block is one 512-byte sector ------------------- */
+  {
+    blkdev_t small;
+
+    memset(&small, 0, sizeof(small));
+    small.block_size = 512;
+    small.sector_count = IMG_SECTORS;
+    cur_img = img_a;
+    CHECK(iso9660_mount(&fs_bad, &small) == 0);
+    CHECK(fs_bad.spb == 1u);
+    {
+      UINT32 ino = iso9660_lookup(&fs_bad, ISO9660_ROOT_INO, "A.TXT");
+
+      CHECK(ino != 0u);
+      memset(buf, 0, sizeof(buf));
+      CHECK(iso9660_read(&fs_bad, ino, 0, buf, 5000) == 5000);
+      for (i = 0; i < 5000u; i++) {
+        if (buf[i] != (UINT8)((i * 7u + 3u) & 0xFFu)) {
+          break;
+        }
+      }
+      CHECK(i == 5000u);
+    }
+  }
 
   /* ---- Joliet ------------------------------------------------------- */
   cur_img = img_j;

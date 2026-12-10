@@ -113,8 +113,10 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   fs->nodes[ISO9660_ROOT_INO].used = 1u;
   fs->nodes[ISO9660_ROOT_INO].is_dir = 1u;
   fs->nodes[ISO9660_ROOT_INO].parent = 0u;
-  fs->nodes[ISO9660_ROOT_INO].lba = fs->root_lba;
-  fs->nodes[ISO9660_ROOT_INO].size = fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].ext_lba[0] = fs->root_lba;
+  fs->nodes[ISO9660_ROOT_INO].ext_size[0] = fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].size = (UINT64)fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].nextents = 1u;
   fs->nodes[ISO9660_ROOT_INO].name[0] = '\0';
   fs->mounted = 1u;
   return 0;
@@ -164,6 +166,7 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   UINT32 total;
   UINT32 s;
   UINT32 mark;
+  UINT32 pending = 0u; /* node still collecting multi-extent records */
   int    rc = 0;
 
   if (dir == 0u || dir >= ISO9660_MAX_NODES || !fs->nodes[dir].used ||
@@ -174,8 +177,8 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
     return 0;
   }
   mark = fs->used_nodes;
-  lba = fs->nodes[dir].lba;
-  total = (fs->nodes[dir].size + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+  lba = fs->nodes[dir].ext_lba[0];
+  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
   if (total == 0u) {
     total = 1u;
   }
@@ -224,6 +227,33 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
         rc = -1;
         break;
       }
+      if (pending != 0u) {
+        /* The record after one with flag 0x80 continues the same file: same
+         * name, next extent. Anything else means the pair was torn, and the
+         * file the first record described is missing its tail. */
+        nd = &fs->nodes[pending];
+        if ((flags & 0x02u) != 0u) {
+          rc = -1;
+          break;
+        }
+        if (!str_eq(nd->name, name)) {
+          rc = -1;
+          break;
+        }
+        if (nd->nextents >= ISO9660_MAX_EXTENTS) {
+          rc = -3;
+          break;
+        }
+        nd->ext_lba[nd->nextents] = extent;
+        nd->ext_size[nd->nextents] = size;
+        nd->nextents++;
+        nd->size += (UINT64)size;
+        if ((flags & 0x80u) == 0u) {
+          pending = 0u;
+        }
+        off += rec;
+        continue;
+      }
       if (fs->used_nodes >= ISO9660_MAX_NODES) {
         rc = -2;
         break;
@@ -232,8 +262,10 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       nd = &fs->nodes[ino];
       nd->used = 1u;
       nd->parent = dir;
-      nd->lba = extent;
-      nd->size = size;
+      nd->ext_lba[0] = extent;
+      nd->ext_size[0] = size;
+      nd->size = (UINT64)size;
+      nd->nextents = 1u;
       nd->is_dir = (UINT8)((flags & 0x02u) != 0u);
       nd->scanned = 0u;
       {
@@ -243,8 +275,19 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
         }
         nd->name[k] = '\0';
       }
+      if ((flags & 0x80u) != 0u) {
+        /* Directories are never split; a 0x80 on one is a broken record. */
+        if (nd->is_dir != 0u) {
+          rc = -1;
+          break;
+        }
+        pending = ino;
+      }
       off += rec;
     }
+  }
+  if (pending != 0u && rc == 0) {
+    rc = -1; /* the multi-extent chain ran off the end of the directory */
   }
   if (rc != 0) {
     /* A half-read directory is not a directory. Roll back every node this
@@ -260,7 +303,8 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
     if (iso_reported < 8u) {
       iso_reported++;
       kputs(rc == -2 ? "[ISO9660] node table full, directory listing rejected\n"
-                     : "[ISO9660] directory record damaged, listing rejected\n");
+           : rc == -3 ? "[ISO9660] multi-extent file longer than the extent table\n"
+                      : "[ISO9660] directory record damaged, listing rejected\n");
     }
     return -1;
   }
@@ -305,7 +349,7 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
     return -1;
   }
   if (size != NULL) {
-    *size = fs->nodes[ino].is_dir ? 0u : (UINT64)fs->nodes[ino].size;
+    *size = fs->nodes[ino].is_dir ? 0u : fs->nodes[ino].size;
   }
   if (mode != NULL) {
     *mode = fs->nodes[ino].is_dir ? VFS_MODE_DIR : VFS_MODE_FILE;
@@ -315,19 +359,44 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 
 INT64 iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                    UINT32 len) {
+  iso9660_node_t *nd;
+  UINT8  *out = (UINT8 *)buf;
+  UINT64  skip;
+  UINT32  done = 0u;
+  UINT32  i;
+
   if (fs == NULL || ino == 0u || ino >= fs->used_nodes ||
       !fs->nodes[ino].used || fs->nodes[ino].is_dir || buf == NULL) {
     return -1;
   }
-  if (off >= (UINT64)fs->nodes[ino].size) {
+  nd = &fs->nodes[ino];
+  if (off >= nd->size) {
     return 0;
   }
-  if ((UINT64)len > (UINT64)fs->nodes[ino].size - off) {
-    len = (UINT32)((UINT64)fs->nodes[ino].size - off);
+  if ((UINT64)len > nd->size - off) {
+    len = (UINT32)(nd->size - off);
   }
-  if (dev_read_bytes(fs, (UINT64)fs->nodes[ino].lba * ISO9660_SECTOR + off,
-                     buf, len) != 0) {
-    return -1;
+  /* A file split over several records reads as one stream: walk the extents
+   * until the byte range asked for is covered. */
+  skip = off;
+  for (i = 0; i < nd->nextents && done < len; i++) {
+    UINT64 elen = (UINT64)nd->ext_size[i];
+    UINT32 chunk;
+
+    if (skip >= elen) {
+      skip -= elen;
+      continue;
+    }
+    chunk = (UINT32)(elen - skip);
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    if (dev_read_bytes(fs, (UINT64)nd->ext_lba[i] * ISO9660_SECTOR + skip,
+                       out + done, chunk) != 0) {
+      return -1;
+    }
+    done += chunk;
+    skip = 0u;
   }
-  return (INT64)len;
+  return (INT64)done;
 }

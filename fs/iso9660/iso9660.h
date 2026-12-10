@@ -12,19 +12,26 @@
 #include "blkdev.h"
 #include "vfs.h"
 
-#define ISO9660_SECTOR    2048u
-#define ISO9660_MAX_NODES 128u
-#define ISO9660_ROOT_INO  1u
+#define ISO9660_SECTOR      2048u
+#define ISO9660_MAX_NODES   128u
+#define ISO9660_ROOT_INO    1u
+/* A file larger than one extent (4 GiB minus one, the most a directory
+ * record's 32-bit length field can hold) is stored as several records with
+ * the same name, all but the last carrying the multi-extent flag 0x80. A
+ * boot disc rarely needs this; a backup disc or a disc image built on a
+ * filesystem without a 4 GiB limit does. Four extents cover 16 GiB. */
+#define ISO9660_MAX_EXTENTS 4u
 
 typedef struct {
   char   name[VFS_NAME_MAX + 1u];
   UINT32 parent;
-  UINT32 lba;      /* 2048-byte logical sector of the extent */
-  UINT32 size;
+  UINT32 ext_lba[ISO9660_MAX_EXTENTS];  /* 2048-byte logical sectors */
+  UINT32 ext_size[ISO9660_MAX_EXTENTS]; /* bytes in each extent */
+  UINT64 size;                          /* total over every extent */
   UINT8  is_dir;
   UINT8  used;
   UINT8  scanned;
-  UINT8  pad;
+  UINT8  nextents;
 } iso9660_node_t;
 
 typedef struct iso9660_fs {
