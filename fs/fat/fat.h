@@ -47,7 +47,9 @@ typedef struct fat_fs {
   UINT32    root_dir_sectors;
   UINT32    data_start;      /* 512-byte sector index */
   UINT32    root_cluster;
-  UINT32    eoc;
+  UINT32    eoc;             /* first end-of-chain mark for this FAT width */
+  UINT32    cluster_count;   /* data clusters on the volume */
+  UINT32    max_cluster;     /* highest cluster number that exists (count+1) */
   UINT32    used_nodes;
   UINT8     fat_type;        /* 12, 16 or 32 */
   UINT8     mounted;

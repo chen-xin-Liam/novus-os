@@ -89,6 +89,82 @@ static UINT32 fat_next(fat_fs_t *fs, UINT32 clus) {
   return le32(b) & 0x0FFFFFFFu;
 }
 
+/* Whether a FAT entry names a cluster that can actually be read next.
+ *
+ * The end-of-chain mark (>= eoc) is the normal stop. Two other things reach
+ * this function from real media: the bad-cluster mark, which is always exactly
+ * one below eoc, and a value left over from a torn update or a stale FAT that
+ * points somewhere past the last cluster of the volume. Neither is a cluster.
+ * A reader that keeps believing them computes an offset beyond the data area
+ * and asks the device for sectors that do not exist, so one damaged directory
+ * chain turns a listing into an I/O error instead of showing what survived.
+ *
+ * The bad mark never has to be tested for on its own: FAT32 tops out at
+ * 0x0FFFFFF5 clusters, so the highest cluster that can exist is 0x0FFFFFF6 and
+ * a bad mark of 0x0FFFFFF7 is always past max_cluster (FAT12/16 likewise). */
+static int chain_done(fat_fs_t *fs, UINT32 clus) {
+  return (clus < 2u || clus >= fs->eoc || clus > fs->max_cluster) ? 1 : 0;
+}
+
+/* How many distinct clusters a chain visits before it ends or repeats.
+ *
+ * A chain is a singly linked list whose nodes are the FAT entries, so a walk
+ * that only follows it has no way to notice a loop: a directory whose last
+ * cluster links back to an earlier one makes the scan read the same sectors
+ * for ever, and re-list the same files until the node table fills up. Floyd's
+ * algorithm finds the loop with two pointers and no extra memory, and its
+ * first step `mu` is exactly how much of the chain is still traversable, so a
+ * damaged chain is shown once instead of endlessly. A straight chain just
+ * counts to its end; the volume's cluster count bounds both walks. */
+static UINT32 chain_span(fat_fs_t *fs, UINT32 start) {
+  UINT32 slow;
+  UINT32 fast;
+  UINT32 steps;
+  UINT32 n;
+
+  if (chain_done(fs, start) != 0) {
+    return 0u;
+  }
+  slow = start;
+  fast = start;
+  for (steps = 0u; steps <= fs->cluster_count; steps++) {
+    slow = fat_next(fs, slow);
+    fast = fat_next(fs, fast);
+    if (chain_done(fs, fast) != 0) {
+      break; /* the chain ends: no loop */
+    }
+    fast = fat_next(fs, fast);
+    if (chain_done(fs, fast) != 0) {
+      break;
+    }
+    if (slow == fast) {
+      /* Inside the loop. Walk once more from the head to find where the loop
+       * starts, then once around it for its length. */
+      UINT32 mu = 0u;
+      UINT32 lam = 1u;
+
+      slow = start;
+      while (slow != fast && mu <= fs->cluster_count) {
+        slow = fat_next(fs, slow);
+        fast = fat_next(fs, fast);
+        mu++;
+      }
+      fast = fat_next(fs, slow);
+      while (fast != slow && lam <= fs->cluster_count) {
+        fast = fat_next(fs, fast);
+        lam++;
+      }
+      return mu + lam;
+    }
+  }
+  n = 0u;
+  while (chain_done(fs, start) == 0 && n <= fs->cluster_count) {
+    start = fat_next(fs, start);
+    n++;
+  }
+  return n;
+}
+
 static UINT64 cluster_offset(fat_fs_t *fs, UINT32 clus) {
   return ((UINT64)fs->data_start +
           (UINT64)(clus - 2u) * fs->sec_per_clus) * 512u;
@@ -154,6 +230,11 @@ int fat_mount(fat_fs_t *fs, blkdev_t *dev) {
   }
   data_secs = total - fs->data_start;
   clusters = data_secs / fs->sec_per_clus;
+  if (clusters == 0u) {
+    return -1; /* a data area with no cluster cannot hold a root directory */
+  }
+  fs->cluster_count = clusters;
+  fs->max_cluster = clusters + 1u; /* cluster numbers start at 2 */
   if (clusters < 4085u) {
     fs->fat_type = 12u;
     fs->eoc = 0x0FF8u;
@@ -414,10 +495,23 @@ static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   return 0;
 }
 
+/* Undo the nodes a failed scan appended. A retry has to start from the same
+ * table it would have started from, or every file the prefix named is added a
+ * second time and the listing shows it twice. */
+static void scan_rollback(fat_fs_t *fs, UINT32 dir, UINT32 mark) {
+  while (fs->used_nodes > mark) {
+    fs->used_nodes--;
+    memset(&fs->nodes[fs->used_nodes], 0, sizeof(fs->nodes[0]));
+  }
+  fs->nodes[dir].scanned = 0u; /* let a later call try again */
+}
+
 static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
   UINT8  sec[512];
   UINT32 clus;
   UINT32 s;
+  UINT32 span;
+  UINT32 mark;
 
   if (dir == 0u || dir >= FAT_MAX_NODES || !fs->nodes[dir].used ||
       !fs->nodes[dir].is_dir) {
@@ -427,11 +521,13 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
     return 0; /* already materialised */
   }
   fs->nodes[dir].scanned = 1u; /* set first: a cycle cannot recurse */
+  mark = fs->used_nodes;
   lfn_reset(fs);               /* no fragment run may leak across directories */
   if (fs->fat_type != 32u && fs->nodes[dir].first_cluster == 0u) {
     for (s = 0; s < fs->root_dir_sectors; s++) {
       if (dev_read_bytes(fs, (UINT64)(fs->root_dir_start + s) * 512u,
                          sec, sizeof(sec)) != 0) {
+        scan_rollback(fs, dir, mark);
         return -1;
       }
       if (scan_sector(fs, dir, sec) != 0) {
@@ -441,12 +537,22 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
     return 0;
   }
   clus = fs->nodes[dir].first_cluster;
-  while (clus >= 2u && clus < fs->eoc) {
+  /* No chain is longer than the volume has clusters, and the distinct clusters
+   * of a chain that loops back on itself is what can still be shown. Without
+   * this bound a FAT that links a directory onto an earlier cluster - the shape
+   * a half-finished repair leaves behind - spins here forever, because a cyclic
+   * chain never reaches an end-of-directory marker. */
+  span = chain_span(fs, clus);
+  while (span != 0u && chain_done(fs, clus) == 0) {
     int ended = 0;
 
+    span--;
     for (s = 0; s < fs->sec_per_clus; s++) {
       if (dev_read_bytes(fs, cluster_offset(fs, clus) + (UINT64)s * 512u,
                          sec, sizeof(sec)) != 0) {
+        /* Leave the directory unscanned, and drop what the prefix collected:
+         * reporting it as the whole directory hides every later file. */
+        scan_rollback(fs, dir, mark);
         return -1;
       }
       if (scan_sector(fs, dir, sec) != 0) {
@@ -513,6 +619,7 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   UINT64  skip = off;
   UINT32  clus;
   UINT32  clus_bytes;
+  UINT32  guard;
   UINTN   done = 0;
 
   if (fs == NULL || ino == 0u || ino >= fs->used_nodes ||
@@ -527,9 +634,13 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   }
   clus = fs->nodes[ino].first_cluster;
   clus_bytes = fs->sec_per_clus * 512u;
-  while (done < len && clus >= 2u && clus < fs->eoc) {
+  /* Same bound as the directory walk: a chain cannot be longer than the
+   * volume, so a cycle ends the read instead of repeating clusters. */
+  guard = fs->cluster_count;
+  while (done < len && guard != 0u && chain_done(fs, clus) == 0) {
     UINTN chunk;
 
+    guard--;
     if (skip >= (UINT64)clus_bytes) {
       skip -= clus_bytes;
       clus = fat_next(fs, clus);
