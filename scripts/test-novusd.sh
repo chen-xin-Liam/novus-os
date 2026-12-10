@@ -3,7 +3,7 @@
 # through the serial console. Mirrors qtest.sh's OVMF/QEMU setup.
 set -euo pipefail
 
-ROOT=/home/dev/novus-os/novus-os
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then

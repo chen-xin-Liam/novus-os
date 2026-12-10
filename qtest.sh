@@ -1,6 +1,6 @@
 #!/bin/bash
 set -e
-cd /home/dev/novus-os/novus-os
+cd "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 qemu-img create -f raw /tmp/disk.img 64M >/dev/null 2>&1
 OVMF=/usr/share/OVMF

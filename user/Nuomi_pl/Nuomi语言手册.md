@@ -9,8 +9,8 @@
 ## 1. 怎么跑起来
 
 ```bash
-# 编译（本机用绿色版 TCC 即可，无需安装）
-TCC=/c/Users/RAYN/AppData/Local/tcc/tcc/tcc.exe
+# 编译（可用 PATH 中的 TCC，或用 TCC 环境变量指定可执行文件）
+TCC=${TCC:-tcc}
 $TCC -Iinclude -O2 src/value.c src/reader.c src/env.c src/eval.c src/native.c src/main.c -o nuomi.exe
 
 # 跑一个脚本文件

@@ -93,6 +93,11 @@ static UINT64 irq_save(void) {
   return saved;
 }
 static void irq_restore(UINT64 flags) { test_if = flags; }
+void bsod_key_hook_mods(UINT8 scancode, int down, UINT8 mods) {
+  (void)scancode;
+  (void)down;
+  (void)mods;
+}
 static void io_wait(void) {}
 static void cpuid(UINT32 leaf, UINT32 sub, UINT32 *a, UINT32 *b,
                   UINT32 *c, UINT32 *d) {
@@ -381,6 +386,9 @@ static void test_ps2(void) {
   UINT32 index;
 
   memset(&display, 0, sizeof(display));
+  /* The real boot path calls this before any PS/2 byte is decoded; without
+   * it the packet length stays 0 and a three-byte packet never completes. */
+  nd_input_init();
   g_mx = 100;
   g_my = 100;
   port_head = 5;
@@ -728,9 +736,9 @@ static void test_input_arbitration(void) {
 
   /* Absolute pointers are never arbitrated away: the absolute source
    * already placed the cursor, so its own queued moves are skipped instead
-   * of being committed twice. The relative source still commits - c9a3d0e
-   * made that deliberate after a real laptop where a touchpad report
-   * silenced the USB mouse for the whole frame. */
+   * of being committed twice. A different relative source in the same frame
+   * still contributes its own motion - c9a3d0e made that deliberate after a
+   * real laptop where a touchpad report silenced the USB mouse for a frame. */
   nd_arb_frame_begin();
   nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -9, 0, 0, 0);
   nd_input_feed_mouse_src(ND_INPUT_SRC_VMWARE, 20, 0, 0, 1);

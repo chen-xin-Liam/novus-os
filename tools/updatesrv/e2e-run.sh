@@ -21,7 +21,9 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
-export PATH=/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/home/dev/.cargo/bin:/usr/bin:/bin
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export PATH="$CARGO_HOME/bin:/usr/bin:/bin:${PATH}"
 LOGDIR="${NOVUS_E2E_LOGDIR:-/tmp/novus-e2e}"
 SECONDS="${1:-90}"
 mkdir -p "$LOGDIR/pkgs"

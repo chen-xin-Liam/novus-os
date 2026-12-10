@@ -9,7 +9,7 @@
 #     USB never comes up at all, which is exactly the state this laptop is in.
 #
 # Usage:
-#   .\read-usblog.ps1 -Image C:\novus\out\novus-desktop.img
+#   .\read-usblog.ps1 -Image ..\..\out\novus-desktop.img
 #   .\read-usblog.ps1 -Disk 4                 # stick, needs admin
 #   .\read-usblog.ps1 -Disk 0 -Layout disk    # internal NVMe gap, needs admin
 #

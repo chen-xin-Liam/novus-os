@@ -8,8 +8,8 @@
       "args": [],
       "stopAtEntry": false,
       "externalConsole": true,
-      "cwd": "//wsl.localhost/Debian/home/dev/novus-os/novus-os/graphics",
-      "program": "//wsl.localhost/Debian/home/dev/novus-os/novus-os/graphics/build/Debug/outDebug",
+      "cwd": "${workspaceFolder}/graphics",
+      "program": "${workspaceFolder}/graphics/build/Debug/outDebug",
       "MIMode": "gdb",
       "miDebuggerPath": "gdb",
       "setupCommands": [

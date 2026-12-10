@@ -241,28 +241,28 @@ static void vcb(void *ctx, UINT32 ino, const char *name) {
   v_full++;
 }
 
-/* Debug: every block a live inode points at must be marked used. */
+/* Check: every block a live inode points at must be marked used. */
 static void check_alloc(const char *tag) {
   UINT32 d = novusfs_lookup_path(&fs, fs.sb.root_inode, "/d");
   novusfs_inode_t in;
   char name[16];
 
-  fprintf(stderr, "[dbg] %s tail=%llu write=%llu used=%llu\n", tag,
+  fprintf(stderr, "[check] %s tail=%llu write=%llu used=%llu\n", tag,
           (unsigned long long)fs.sb.wal_tail_ptr,
           (unsigned long long)fs.sb.wal_write_ptr,
           (unsigned long long)(fs.data_blocks - novusfs_balloc_free_count(&fs)));
   if (d == 0) {
-    fprintf(stderr, "[dbg]   no /d\n");
+    fprintf(stderr, "check_alloc: no /d\n");
     return;
   }
   if (novusfs_inode_read(&fs, d, &in) != 0) {
-    fprintf(stderr, "[dbg]   /d inode unreadable\n");
+    fprintf(stderr, "check_alloc: /d inode unreadable\n");
     return;
   }
   for (UINT32 i = 0; i < NOVUSFS_NDIR; i++) {
     if (in.dblock[i] != 0 &&
         novusfs_balloc_is_used(&fs, in.dblock[i]) != 1) {
-      fprintf(stderr, "[dbg]   /d block %llu marked free\n",
+      fprintf(stderr, "check_alloc: /d block %llu marked free\n",
               (unsigned long long)in.dblock[i]);
     }
   }
@@ -280,7 +280,7 @@ static void check_alloc(const char *tag) {
     for (UINT32 i = 0; i < NOVUSFS_NDIR; i++) {
       if (in.dblock[i] != 0 &&
           novusfs_balloc_is_used(&fs, in.dblock[i]) != 1) {
-        fprintf(stderr, "[dbg]   %s block %llu marked free\n", name,
+        fprintf(stderr, "check_alloc: %s block %llu marked free\n", name,
                 (unsigned long long)in.dblock[i]);
       }
     }
@@ -476,14 +476,14 @@ int main(int argc, char **argv) {
 
   /* Debug mode: one cut point with the FS's own serial output visible. */
   if (single_cut >= 0) {
-    fprintf(stderr, "[dbg] layout bmap@%llu inode@%llu data@%llu blocks=%llu\n",
+    fprintf(stderr, "[cut] layout bmap@%llu inode@%llu data@%llu blocks=%llu\n",
             (unsigned long long)fs.sb.free_bmap_start,
             (unsigned long long)fs.sb.inode_tbl_start,
             (unsigned long long)fs.data_start,
             (unsigned long long)fs.data_blocks);
     for (int i = single_cut - 6; i < single_cut + 6; i++) {
       if (i >= 0) {
-        fprintf(stderr, "[dbg] op%d %s blk=%llu len=%u\n", i,
+        fprintf(stderr, "[cut] op%d %s blk=%llu len=%u\n", i,
                 ops[i].kind == 1 ? "flush" : "write",
                 (unsigned long long)(ops[i].off / NOVUSFS_BLOCK_SIZE),
                 ops[i].len);
@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
       novusfs_unmount(&fs);
       rebuild(single_cut, single_model == 0 ? -1 : 1 + single_cut % 3, single_model == 3 ? 1 : 0);
     } else {
-      fprintf(stderr, "[dbg] mount refused\n");
+      fprintf(stderr, "[cut] mount refused\n");
     }
     if (verify_work(1, 1, 0) != 0) {
       fprintf(stderr, "single cut %d model %d: FAILED\n", single_cut,

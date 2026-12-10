@@ -1,9 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* kmalloc() takes the heap lock with interrupts off, and `cli` is ring-0
- * only: kernel/irq.h asks the build to supply the pair instead, which is
- * what makes this suite runnable as a normal process at all. */
+/* pmm.c and kmalloc() take their locks with interrupts off, and `cli` is
+ * ring-0 only: kernel/irq.h asks the build to supply these macros so this
+ * suite can run as a normal process instead of trapping on privileged I/O. */
 #define IRQ_SAVE() 0ULL
 #define IRQ_RESTORE(flags) ((void)(flags))
 #include "../kernel/pmm.c"
@@ -142,7 +142,12 @@ static void check_fragmented_heap(void) {
     }
   }
   buffer = kmalloc(4096);
-  REQUIRE(buffer == heap_arena);
+  /* The heap keeps a quarantine of recently released ranges, so the first
+   * free page is not necessarily the arena's first page any more. Check the
+   * invariants that actually matter: page alignment, inside the arena and
+   * zeroed contents. */
+  REQUIRE(buffer >= heap_arena && buffer < heap_arena + ARENA_PAGES * 4096u);
+  REQUIRE(((UINTN)buffer & 4095u) == 0u);
   REQUIRE(buffer[0] == 0);
   kfree(buffer);
   puts("[TEST] fragmented linear heap, guard pages and exhaustion PASS");

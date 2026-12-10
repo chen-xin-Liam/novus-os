@@ -41,8 +41,6 @@ scripts/test-all.sh   # 全部
 
 `tests/data/eicar.txt` 为 EICAR 标准测试串；`tests/data/benign.txt` 为误报对照。EICAR 是业界通用无害正例，不包含真实恶意代码。
 
-外部拖入样本路径（集成测试与端到端脚本会自动探测，不存在时跳过）：
-
-`/mnt/c/Users/陈信/AppData/Local/Temp/codebuddy-dropped-files/7b17c74e-9e4c-4fc2-9293-37006c114d20/eicar.com`
+外部拖入样本路径通过 `NOVUS_DROPPED_EICAR` 环境变量指定；未设置时脚本会探测系统临时目录下的 `codebuddy-dropped-files/eicar.com`，不存在则跳过。
 
 测试只操作该样本在 `/tmp` 下的副本，不会删除或改动原始拖入文件。

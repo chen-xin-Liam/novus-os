@@ -5,6 +5,9 @@
 /* Only the block layer's logging and scheduler clock are stubbed. */
 void kputs(const char *s) { fputs(s, stdout); }
 UINT64 sched_ticks(void) { return 1u; }
+/* The host harness has no physmap; the block layer only needs an address
+ * translation for the ramdisk backend's page walk. */
+void *phys_to_virt(UINT64 phys) { return (void *)(UINTN)phys; }
 
 static UINT32 checks;
 #define CHECK(condition) do { \

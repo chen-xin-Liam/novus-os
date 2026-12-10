@@ -16,9 +16,9 @@
 #
 # Defaults (all overridable):
 #   image URL   --url / NOVUS_IMAGE_URL / out/latest-image-url.txt / built-in
-#   QEMU        --qemu / QEMU_BIN (/home/user/local/bin/qemu-novus if present)
-#   OVMF        --ovmf-dir  (default /home/user/local/usr/share/OVMF)
-#   QEMU data   --qemu-share (default /home/user/local/usr/share/qemu)
+#   QEMU        --qemu / QEMU_BIN (~/local/bin/qemu-novus if present)
+#   OVMF        --ovmf-dir  (default ~/local/usr/share/OVMF)
+#   QEMU data   --qemu-share (default ~/local/usr/share/qemu)
 #   artifacts   --output    (default out/qemu-smoke)
 #
 set -uo pipefail
@@ -31,8 +31,9 @@ SCENARIOS=all
 IMAGE=""
 URL="${NOVUS_IMAGE_URL:-}"
 QEMU_BIN="${QEMU_BIN:-}"
-OVMF_DIR="${OVMF_DIR:-/home/user/local/usr/share/OVMF}"
-QEMU_SHARE="${QEMU_SHARE:-/home/user/local/usr/share/qemu}"
+QEMU_LOCAL="${HOME}/local"
+OVMF_DIR="${OVMF_DIR:-${QEMU_LOCAL}/usr/share/OVMF}"
+QEMU_SHARE="${QEMU_SHARE:-${QEMU_LOCAL}/usr/share/qemu}"
 KEEP=0
 
 # Latest build artifact published on the project CDN. Change this one line (or
@@ -134,8 +135,8 @@ command -v "$PYTHON" >/dev/null 2>&1 || die "python3 not found (set PYTHON)"
   die "Pillow is required: $PYTHON -m pip install pillow"
 
 if [[ -z "$QEMU_BIN" ]]; then
-  if [[ -x /home/user/local/bin/qemu-novus ]]; then
-    QEMU_BIN=/home/user/local/bin/qemu-novus
+  if [[ -x "${QEMU_LOCAL}/bin/qemu-novus" ]]; then
+    QEMU_BIN="${QEMU_LOCAL}/bin/qemu-novus"
   else
     QEMU_BIN=qemu-system-x86_64
   fi
@@ -143,10 +144,10 @@ fi
 QEMU_PATH=$(command -v "$QEMU_BIN" 2>/dev/null || true)
 [[ -n "$QEMU_PATH" && -x "$QEMU_PATH" ]] || die "QEMU is not executable: $QEMU_BIN"
 
-# The project ships QEMU under /home/user/local with its own shared libraries
+# A locally installed QEMU may carry its own shared libraries
 # (libfuse3, libpmem, ...). Only touch the loader path for that install.
-if [[ "$QEMU_PATH" == /home/user/local/* ]]; then
-  for d in /home/user/local/usr/lib/x86_64-linux-gnu /home/user/local/lib/x86_64-linux-gnu; do
+if [[ "$QEMU_PATH" == "$QEMU_LOCAL"/* ]]; then
+  for d in "${QEMU_LOCAL}/usr/lib/x86_64-linux-gnu" "${QEMU_LOCAL}/lib/x86_64-linux-gnu"; do
     [[ -d "$d" ]] && LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   done
   export LD_LIBRARY_PATH

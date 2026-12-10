@@ -2,12 +2,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="${1:-$ROOT/out/novusd}"
-SRC="/mnt/c/Users/陈信/AppData/Local/Temp/codebuddy-dropped-files/7b17c74e-9e4c-4fc2-9293-37006c114d20/eicar.com"
+SRC="${NOVUS_DROPPED_EICAR:-${TMPDIR:-/tmp}/codebuddy-dropped-files/eicar.com}"
 HASH="275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
 WORK="/tmp/nd_dropped_flow_$$"
 
 if [ ! -f "$SRC" ]; then
-  echo "SKIP: dropped EICAR sample not found"
+  echo "SKIP: dropped EICAR sample not found (set NOVUS_DROPPED_EICAR)"
   exit 0
 fi
 

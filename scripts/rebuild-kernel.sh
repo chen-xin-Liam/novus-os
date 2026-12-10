@@ -2,8 +2,10 @@
 # Force-rebuild the kernel (NOVUS.EFI) and the live ISO after a kernel-side
 # source change, then re-run the headless smoke test.
 set -euo pipefail
-export PATH="/home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/home/dev/.cargo/bin:${PATH}"
-cd /home/dev/novus-os/novus-os
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export PATH="$CARGO_HOME/bin:${PATH}"
+cd "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 rm -f build/graphics_nd_font.o out/NOVUS.EFI out/novus-live.iso
 make iso
 echo "=== iso built ==="

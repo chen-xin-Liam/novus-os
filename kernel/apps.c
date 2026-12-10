@@ -7,7 +7,9 @@
  */
 
 #include "apps.h"
+#if CONFIG_NOVUS_APPS
 #include "apps_blobs.h"
+#endif
 #include "nuc.h"
 #include "nwm.h"
 #include "sched.h"
@@ -27,6 +29,7 @@ typedef struct {
   const unsigned int  *size;
 } app_t;
 
+#if CONFIG_NOVUS_APPS
 static const app_t g_apps[] = {
     {"fileman", k_app_fileman, &k_app_fileman_len},
     {"taskman", k_app_taskman, &k_app_taskman_len},
@@ -36,7 +39,9 @@ static const app_t g_apps[] = {
     {"setup", k_app_setup, &k_app_setup_len},
     {"nsh", k_app_nsh, &k_app_nsh_len},
     {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len},
+#if CONFIG_NOVUS_NOVUSD
     {"novusd", k_app_novusd, &k_app_novusd_len},
+#endif
     {"dwm", k_app_dwm, &k_app_dwm_len},
     /* 图形应用最小示例：docs/应用图形化开发指南.md 的配套程序。
      * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
@@ -99,6 +104,7 @@ static int name_is(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
+#if CONFIG_NOVUS_APPS
 /* Two applications are allowed before a session exists, and both are
  * bootstrap paths: the login window itself, and the installer (a machine
  * being installed has no account yet). Names, not table positions - the
@@ -107,6 +113,7 @@ static int app_is_bootstrap(const char *name) {
   return name_is(name, "session") || name_is(name, "setup") ||
          name_is(name, "oobe");
 }
+#endif
 
 int apps_launch(UINT32 i) {
   int rc;
@@ -206,6 +213,18 @@ int apps_launch_service(const char *name) {
     return rc;
   }
 }
+
+#else /* !CONFIG_NOVUS_APPS */
+
+UINT32 apps_count(void) { return 0; }
+const char *apps_name(UINT32 i) { (void)i; return 0; }
+UINT32 apps_size(UINT32 i) { (void)i; return 0; }
+const UINT8 *apps_data(UINT32 i) { (void)i; return 0; }
+int apps_find(const char *name) { (void)name; return -1; }
+int apps_launch(UINT32 i) { (void)i; return -1; }
+int apps_launch_service(const char *name) { (void)name; return -1; }
+
+#endif /* CONFIG_NOVUS_APPS */
 
 /* ---- deferred launch ---------------------------------------------------
  *

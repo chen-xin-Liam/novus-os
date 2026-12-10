@@ -3177,7 +3177,7 @@ static void gui_menu_draw(task_t *t, win32_gui_t *gu, win32_wnd_t *w) {
 
         if (it->sep) {
           (void)nwm_owner_shape(t->pid, w->win, NWM_OP_HLINE,
-                                (INT16)(sx + 6), (INT16)(y + 3), 
+                                (INT16)(sx + 6), (INT16)(y + 3),
                                 WIN32_MENU_POPUP_W - 12, 1, 0xC0C0C0u);
           gu->nshape++;
           y += 7;

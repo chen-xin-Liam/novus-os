@@ -766,7 +766,7 @@ int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     }
     blk = novusfs_inode_bmap(fs, &in, lblk, 1);
     if (blk == 0) {
-  
+
       return -1;
     }
     if (chunk == NOVUSFS_BLOCK_SIZE) {

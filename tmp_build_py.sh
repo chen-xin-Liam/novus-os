@@ -1,6 +1,6 @@
 #!/bin/bash
 set -e
-cd /home/dev/novus-os/novus-os
+cd "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p /tmp/py-test
 
 CC="x86_64-w64-mingw32-gcc"

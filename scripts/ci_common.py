@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CI_OUT = ROOT / "out" / "ci"
 BASELINE = ROOT / "tools" / "ci" / "lint-baseline.json"
-DEV_HOME = Path("/home/dev")
+DEV_HOME = Path.home()
 
 GENERATORS = ("tools/themegen/themegen.py", "tools/langgen/langgen.py")
 
