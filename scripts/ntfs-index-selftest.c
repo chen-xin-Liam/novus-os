@@ -416,7 +416,8 @@ enum {
   SMALL_UNALIGNED, /* an entry length is not a multiple of 8 */
   SMALL_SHORT_KEY, /* key length does not cover the FILE_NAME header */
   SMALL_OVERLONG,  /* an entry runs past the index root's value */
-  SMALL_EMPTY_NAME /* a name-bearing entry with a zero-length name */
+  SMALL_EMPTY_NAME, /* a name-bearing entry with a zero-length name */
+  SMALL_KEY_PAST_ENTRY /* an entry is shorter than the key it declares */
 };
 
 /* A directory whose whole index sits in $INDEX_ROOT - what Windows writes for
@@ -491,6 +492,11 @@ static int build_small_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
   case SMALL_EMPTY_NAME:
     v[0x20 + 0x10 + 0x40] = 0u;
     break;
+  case SMALL_KEY_PAST_ENTRY:
+    /* The entry is 0x58 bytes but declares a 0x200-byte key, so the name it
+     * decodes comes from whatever the next entry happens to hold. */
+    put16(v + 0x20 + 10u, 0x200u);
+    break;
   default:
     break;
   }
@@ -526,6 +532,7 @@ int main(void) {
   UINT32   i;
   UINT32   dir;
   UINT32   plain = 0u;
+  UINT32   small_rw = 0u;
   UINT64   lcn = 0u;
   UINT64   bm_lcn = 0u;
   ls_ctx_t ls;
@@ -856,10 +863,10 @@ int main(void) {
   {
     static const char *const two[2] = {"r0", "r1"};
     static const char *const one[1] = {"q0"};
-    static const char *const *sets[6] = {two, two, two, two, two, one};
+    static const char *const *sets[7] = {two, two, two, two, two, one, two};
     int    damage;
 
-    for (damage = 0; damage <= 5; damage++) {
+    for (damage = 0; damage <= 6; damage++) {
       UINT32 d = 0u;
       UINT32 n = (damage == 5) ? 1u : 2u;
 
@@ -930,13 +937,135 @@ int main(void) {
     }
   }
 
-  /* --- 16. everything reads the same after a remount ------------------ */
+  /* --- 16. a rebuild refuses a root whose entries it cannot parse ------ */
+  /* The index writer rebuilt the entry list from whatever it could parse in
+   * front of the damage and wrote that back: a create or a delete behind one
+   * torn entry silently removed every name after it. Both writers now check
+   * the geometry first and refuse, leaving the record byte for byte as it
+   * was. */
+  {
+    static const char *const two[2] = {"r0", "r1"};
+    UINT8  before[NTFS_RECORD_SIZE];
+    UINT8  after[NTFS_RECORD_SIZE];
+    UINT32 d = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(build_small_dir(&fs, d, "nowr", two, 2u, SMALL_LEN0) == 0);
+    CHECK(ntfs_record_read(&fs, d, before) == 0);
+    /* Called straight, so the refusal has to come from the writer itself and
+     * not from the lookup that a creat or an unlink does first. */
+    CHECK(ntf_index_remove(&fs, d, "r0") != 0);
+    CHECK(ntf_index_add(&fs, d, 1000u, "r9", 0u, 0u) != 0);
+    CHECK(ntfs_record_read(&fs, d, after) == 0);
+    CHECK(memcmp(before, after, NTFS_RECORD_SIZE) == 0);
+  }
+
+  /* --- 17. the same for an index record -------------------------------- */
+  /* The block states where its entries start; a start inside its own header
+   * made the rebuild copy the header as an entry and write the block back. */
+  {
+    static const char *const names[2] = {"h0", "h1"};
+    UINT8 *blk = (UINT8 *)malloc(1024u);
+    UINT8 *was = (UINT8 *)malloc(1024u);
+    UINT8 *now = (UINT8 *)malloc(1024u);
+    UINT32 d = 0u;
+
+    CHECK(blk != NULL && was != NULL && now != NULL);
+    if (blk != NULL && was != NULL && now != NULL) {
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      indx_record(blk, 1024u, 0u, 0x40u, names, 2u);
+      put32(blk + 0x18, 0x08u);
+      indx_encode(blk, 1024u);
+      CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2u, blk) == 0);
+      CHECK(build_dir(&fs, d, "hdr-nowr", fs.root_record, 1024u, lcn, 2u, 1u,
+                      0, 0x01u, 0u, NULL) == 0);
+      CHECK(blkdev_read(&dev, lcn * fs.sectors_per_cluster, 2u, was) == 0);
+      CHECK(ntf_index_add(&fs, d, 1000u, "h9", 0u, 0u) != 0);
+      CHECK(blkdev_read(&dev, lcn * fs.sectors_per_cluster, 2u, now) == 0);
+      CHECK(memcmp(was, now, 1024u) == 0);
+      ls_reset(&ls);
+      CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+    }
+    free(blk);
+    free(was);
+    free(now);
+  }
+
+  /* --- 18. a healthy resident index still takes a create --------------- */
+  /* The resident write path had no test at all, so the off-by-one-header it
+   * wrote into IndexLength went unnoticed. */
+  {
+    static const char *const two[2] = {"w0", "w1"};
+
+    CHECK(ntfs_record_alloc(&fs, &small_rw) == 0);
+    CHECK(build_small_dir(&fs, small_rw, "small-rw", two, 2u, SMALL_OK) == 0);
+    CHECK(ntfs_creat(&fs, small_rw, "w2") != 0u);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, small_rw, ls_cb, &ls) == 0);
+    CHECK(ls.n == 3u);
+    CHECK(ls_has(&ls, "w0"));
+    CHECK(ls_has(&ls, "w1"));
+    CHECK(ls_has(&ls, "w2"));
+    CHECK(ntfs_lookup(&fs, small_rw, "w2") != 0u);
+  }
+
+  /* --- 19. a live record that holds no names, root keeps a separator --- */
+  /* Every name deleted from a record leaves the record in use, and the root
+   * still keeps the last name it held as a separator. A tree in that state
+   * used to be walked, found to hold nothing, and reported as an empty
+   * directory - `ls` printed nothing while the names were still on disk. */
+  {
+    static const char *const names[2] = {"g0", "g1"};
+    UINT8 *buf = (UINT8 *)malloc(1024u);
+    UINT32 d = 0u;
+
+    CHECK(buf != NULL);
+    if (buf != NULL) {
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      indx_record(buf, 1024u, 0u, 0x40u, NULL, 0u);
+      indx_encode(buf, 1024u);
+      CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2u, buf) == 0);
+      CHECK(build_dir(&fs, d, "ghost", fs.root_record, 1024u, lcn, 2u, 1u, 0,
+                      0x01u, 0u, "ghost1") == 0);
+      ls_reset(&ls);
+      CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+      CHECK(ls.n == 0u);
+      /* And a create must not read "could not list" as "not there". */
+      CHECK(ntfs_creat(&fs, d, "ghost2") == 0u);
+
+      /* Control: the same tree with names in the record lists them, with the
+       * root still holding a separator. */
+      CHECK(ntfs_record_alloc(&fs, &d) == 0);
+      CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+      indx_record(buf, 1024u, 0u, 0x40u, names, 2u);
+      indx_encode(buf, 1024u);
+      CHECK(blkdev_write(&dev, lcn * fs.sectors_per_cluster, 2u, buf) == 0);
+      CHECK(build_dir(&fs, d, "live", fs.root_record, 1024u, lcn, 2u, 1u, 0,
+                      0x01u, 0u, "g1") == 0);
+      ls_reset(&ls);
+      CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+      CHECK(ls.n == 2u);
+      CHECK(ls_has(&ls, "g0"));
+      CHECK(ls_has(&ls, "g1"));
+      free(buf);
+    }
+  }
+
+  /* --- 20. everything reads the same after a remount ------------------ */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   ls_reset(&ls);
   CHECK(ntfs_readdir(&fs, dir, ls_cb, &ls) == 0);
   CHECK(ls.n == 8u);
   CHECK(ls_has(&ls, "n3b"));
+  /* The resident directory written through by case 18 keeps all three names,
+   * which also proves the IndexLength it now writes is the one it reads. */
+  ls_reset(&ls);
+  CHECK(ntfs_readdir(&fs, small_rw, ls_cb, &ls) == 0);
+  CHECK(ls.n == 3u);
+  CHECK(ls_has(&ls, "w2"));
   ntfs_unmount(&fs);
 
   fprintf(stderr, "[NTFS-INDEX-TEST] %u checks, %u failures\n", checks,
