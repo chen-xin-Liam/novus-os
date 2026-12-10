@@ -172,6 +172,14 @@ int ext4_inode_truncate(ext4_fs_t *f, UINT32 ino) {
   return 0;
 }
 
+/* dir.c asks before it removes the last name; this harness never deletes a
+ * file with data, so "yes, freeable" is the honest answer. */
+int ext4_inode_can_free(ext4_fs_t *f, UINT32 ino) {
+  (void)f;
+  (void)ino;
+  return 1;
+}
+
 static void wr16(UINT8 *p, UINT16 v) {
   p[0] = (UINT8)(v & 0xFFu);
   p[1] = (UINT8)(v >> 8);

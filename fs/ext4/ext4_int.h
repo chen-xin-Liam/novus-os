@@ -39,8 +39,14 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
 int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in, UINT32 lblk,
                     UINT32 len, UINT64 phys);
 
-/* Free every data block of an inode and reset its extent tree. */
+/* Free every data block of an inode and reset its extent tree. Returns -1
+ * when the tree is not one this driver can walk, in which case nothing was
+ * released. */
 int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino);
+
+/* Would ext4_inode_truncate() be able to free this inode's blocks? Answered
+ * before a name is removed, so an un-walkable tree leaves the name in place. */
+int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino);
 
 /* How many extents fit in one extent tree node. */
 #define EXT4_EXTENTS_PER_LEAF 4u

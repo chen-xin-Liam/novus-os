@@ -18,7 +18,7 @@ OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
-    "ext4-dir-grow-selftest.sh",
+    "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",

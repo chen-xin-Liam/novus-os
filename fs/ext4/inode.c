@@ -555,16 +555,147 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   return (INT64)done;
 }
 
-/* Free every data block of an inode and reset its extent tree. Handles the
- * depth-0 and depth-1 trees the writer creates. */
+/* ---- releasing an extent tree ------------------------------------------
+ * Every node of a tree carries the same magic, leaf or index, so a walk that
+ * does not know how deep it is cannot "read as far as it goes": an index
+ * entry would be taken for an extent, and its child pointer handed to the
+ * allocator as a block number. That is how a large file made by Linux (whose
+ * trees reach depth 2) used to have blocks of other files cleared out of the
+ * bitmap when it was deleted. The walk below only accepts the depths it
+ * understands, checks each node's own header against the depth its parent
+ * promised, and validates the whole tree before releasing a single block.
+ *
+ * Depth 0 lives in the inode, depth 1 in leaf blocks, depth 2 in index blocks
+ * whose children are leaves. */
+#define EXT4_EXTENT_DEPTH_MAX 2u
+
+static int extent_run_ok(const ext4_fs_t *fs, UINT64 start, UINT32 len) {
+  if (len == 0u || start < fs->first_data_block ||
+      start >= fs->blocks_count || len > fs->blocks_count - start) {
+    return 0;
+  }
+  return 1;
+}
+
+/* One node header: the magic, the depth the parent promised, and an entry
+ * count that fits the buffer the node was read into. */
+static int extent_node_ok(const ext4_fs_t *fs, const UINT8 *node,
+                          UINT32 want_depth, UINT32 max_entries) {
+  (void)fs;
+  return ext4_rd16(node) == EXT4_EXTENT_MAGIC &&
+         ext4_rd16(node + 6) == want_depth &&
+         ext4_rd16(node + 2) <= max_entries;
+}
+
+/* Free every data block a leaf node describes. With dry_run the runs are only
+ * validated, which is what lets a refusal happen before anything is freed. */
+static int extent_free_leaf(ext4_fs_t *fs, const UINT8 *leaf, int dry_run) {
+  UINT32 entries = ext4_rd16(leaf + 2);
+  UINT32 i;
+
+  for (i = 0; i < entries; i++) {
+    const UINT8 *e = leaf + 12u + i * 12u;
+    UINT32 len = ext4_rd16(e + 4);
+    UINT64 start = ((UINT64)ext4_rd16(e + 6) << 32) | ext4_rd32(e + 8);
+    UINT32 j;
+
+    if (len > 32768u) {
+      len &= 0x7FFFu; /* the high bit marks an unwritten extent */
+    }
+    if (!extent_run_ok(fs, start, len)) {
+      return -1;
+    }
+    if (dry_run) {
+      continue;
+    }
+    for (j = 0; j < len; j++) {
+      (void)ext4_free_block(fs, start + j);
+    }
+  }
+  return 0;
+}
+
+static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
+  UINT32 depth = ext4_rd16(root + 6);
+  UINT32 entries = ext4_rd16(root + 2);
+  UINT32 max_entries = (fs->block_size - 12u) / 12u;
+  UINT32 i;
+
+  if (depth > EXT4_EXTENT_DEPTH_MAX ||
+      !extent_node_ok(fs, root, depth, EXT4_EXTENTS_PER_LEAF)) {
+    return -1;
+  }
+  if (depth == 0u) {
+    return extent_free_leaf(fs, root, dry_run);
+  }
+  for (i = 0; i < entries; i++) {
+    const UINT8 *e = root + 12u + i * 12u;
+    UINT64 child = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
+
+    if (ext4_blk_read(fs, child, g_blk) != 0) {
+      return -1;
+    }
+    if (depth == 1u) {
+      if (!extent_node_ok(fs, g_blk, 0u, max_entries) ||
+          extent_free_leaf(fs, g_blk, dry_run) != 0) {
+        return -1;
+      }
+      if (!dry_run) {
+        (void)ext4_free_block(fs, child);
+      }
+      continue;
+    }
+    {
+      UINT32 kids = ext4_rd16(g_blk + 2);
+      UINT32 k;
+
+      if (!extent_node_ok(fs, g_blk, depth - 1u, max_entries)) {
+        return -1;
+      }
+      for (k = 0; k < kids; k++) {
+        const UINT8 *ie = g_blk + 12u + k * 12u;
+        UINT64 leaf = ((UINT64)ext4_rd16(ie + 8) << 32) | ext4_rd32(ie + 4);
+
+        if (ext4_blk_read(fs, leaf, g_blk2) != 0 ||
+            !extent_node_ok(fs, g_blk2, 0u, max_entries) ||
+            extent_free_leaf(fs, g_blk2, dry_run) != 0) {
+          return -1;
+        }
+        if (!dry_run) {
+          (void)ext4_free_block(fs, leaf);
+        }
+      }
+      if (!dry_run) {
+        (void)ext4_free_block(fs, child);
+      }
+    }
+  }
+  return 0;
+}
+
+/* Can this inode's blocks be released one by one? A caller that is about to
+ * delete the name asks first, so a tree the driver cannot walk leaves both the
+ * name and the inode in place instead of half-freed. */
+int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
+  ext4_inode_t in;
+  UINT8       root[60];
+
+  if (fs == NULL || ext4_inode_read(fs, ino, &in) != 0) {
+    return 0;
+  }
+  memcpy(root, in.i_block, sizeof(root));
+  if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
+    return 1; /* no tree: nothing to walk */
+  }
+  return extent_walk(fs, root, 1) == 0;
+}
+
+/* Free every data block of an inode and reset its extent tree. */
 int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   ext4_inode_t in;
   UINT8       node[60];
-  UINT32      depth;
-  UINT32      entries;
-  UINT32      i;
 
-  if (ext4_inode_read(fs, ino, &in) != 0) {
+  if (fs == NULL || ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
   memcpy(node, in.i_block, sizeof(node));
@@ -573,53 +704,10 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
     memset(in.i_block, 0, sizeof(in.i_block));
     return ext4_inode_write(fs, ino, &in);
   }
-  depth = ext4_rd16(node + 6);
-  if (depth == 0u) {
-    entries = ext4_rd16(node + 2);
-    for (i = 0; i < entries; i++) {
-      const UINT8 *e = node + 12u + i * 12u;
-      UINT32 len = ext4_rd16(e + 4);
-      UINT64 start = ((UINT64)ext4_rd16(e + 6) << 32) | ext4_rd32(e + 8);
-      UINT32 j;
-
-      if (len > 32768u) {
-        len = len & 0x7FFFu;
-      }
-      for (j = 0; j < len; j++) {
-        (void)ext4_free_block(fs, start + j);
-      }
-    }
-  } else {
-    entries = ext4_rd16(node + 2);
-    for (i = 0; i < entries; i++) {
-      const UINT8 *e = node + 12u + i * 12u;
-      UINT64       leaf = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
-      UINT32       le;
-      UINT32       lentries;
-
-      if (ext4_blk_read(fs, leaf, g_blk) != 0) {
-        continue;
-      }
-      if (ext4_rd16(g_blk) != EXT4_EXTENT_MAGIC) {
-        (void)ext4_free_block(fs, leaf);
-        continue;
-      }
-      lentries = ext4_rd16(g_blk + 2);
-      for (le = 0; le < lentries; le++) {
-        const UINT8 *le_e = g_blk + 12u + le * 12u;
-        UINT32 len = ext4_rd16(le_e + 4);
-        UINT64 start = ((UINT64)ext4_rd16(le_e + 6) << 32) | ext4_rd32(le_e + 8);
-        UINT32 j;
-
-        if (len > 32768u) {
-          len = len & 0x7FFFu;
-        }
-        for (j = 0; j < len; j++) {
-          (void)ext4_free_block(fs, start + j);
-        }
-      }
-      (void)ext4_free_block(fs, leaf);
-    }
+  /* Validate the whole tree first: refusing halfway would leave the inode
+   * pointing at blocks that are already back in the bitmap. */
+  if (extent_walk(fs, node, 1) != 0 || extent_walk(fs, node, 0) != 0) {
+    return -1;
   }
   in.size = 0;
   in.blocks = 0;

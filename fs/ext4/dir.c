@@ -606,6 +606,8 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   UINT32       nblocks;
   UINT32       lblk;
   UINT32       found_ino = 0;
+  UINT64       found_phys = 0;
+  UINT32       found_off = 0;
 
   if (fs == NULL || name == NULL) {
     return -1;
@@ -648,10 +650,8 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         ename[nlen] = '\0';
         if (dir_name_eq(ename, name)) {
           found_ino = inode;
-          ext4_wr32(g_dirblk + off, 0); /* mark deleted */
-          if (dir_write(fs, &dir, dir_ino, phys, g_dirblk) != 0) {
-            return -1;
-          }
+          found_phys = phys;
+          found_off = off;
           break;
         }
       }
@@ -670,8 +670,23 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     /* Another name still points at this inode: drop one link and keep the
      * data. Truncating here made every other hard link a dangling name. */
     if (target.links > 1u) {
+      ext4_wr32(g_dirblk + found_off, 0); /* mark deleted */
+      if (dir_write(fs, &dir, dir_ino, found_phys, g_dirblk) != 0) {
+        return -1;
+      }
       target.links--;
       return ext4_inode_write(fs, found_ino, &target);
+    }
+    /* The last name is about to go, so the blocks have to be freeable. Asking
+     * first keeps a tree this driver cannot walk from being half-released
+     * behind a name that no longer exists. */
+    if (!ext4_inode_can_free(fs, found_ino)) {
+      kputs("[EXT4] inode extent tree cannot be freed; unlink refused\n");
+      return -1;
+    }
+    ext4_wr32(g_dirblk + found_off, 0); /* mark deleted */
+    if (dir_write(fs, &dir, dir_ino, found_phys, g_dirblk) != 0) {
+      return -1;
     }
     /* A directory takes one link away from its parent (the ".." entry), and
      * the group it lived in has one directory less. */
@@ -690,7 +705,9 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       }
     }
   }
-  (void)ext4_inode_truncate(fs, found_ino);
+  if (ext4_inode_truncate(fs, found_ino) != 0) {
+    return -1;
+  }
   (void)ext4_free_inode(fs, found_ino);
   return 0;
 }

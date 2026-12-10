@@ -352,6 +352,126 @@ int main(void) {
     CHECK(saw_leaf == 1);
   }
 
+  /* A depth-2 tree: the inode's index points at an index block, which points
+   * at a leaf. Linux makes this shape for a large fragmented file. The old
+   * truncate knew depth 0 and "anything else is a leaf", so it read the inner
+   * index as a leaf: an index entry's child pointer became an extent's
+   * physical block and blocks belonging to other files were handed back to
+   * the allocator. */
+  {
+    ext4_inode_t in4;
+    UINT8       *r4 = in4.i_block;
+    UINT8       *raw = medium[10];
+    UINT64       phys = 0;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+
+    memset(&in4, 0, sizeof(in4));
+    wr16(r4 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r4 + 2, 1); /* one child */
+    wr16(r4 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r4 + 6, 2); /* depth 2 */
+    wr32(r4 + 8, 11u);
+    wr32(r4 + 12, 0u); /* the child's lowest logical block */
+    wr32(r4 + 16, 500u); /* the inner index block */
+    wr16(r4 + 20, 0u);
+
+    memset(medium[500], 0, fs.block_size);
+    wr16(medium[500] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[500] + 2, 1);
+    wr16(medium[500] + 4, (UINT16)leaf_max);
+    wr16(medium[500] + 6, 1); /* depth 1 */
+    wr32(medium[500] + 8, 12u);
+    wr32(medium[500] + 12, 0u);
+    wr32(medium[500] + 16, 501u); /* the leaf */
+    wr16(medium[500] + 20, 0u);
+
+    memset(medium[501], 0, fs.block_size);
+    wr16(medium[501] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[501] + 2, 2);
+    wr16(medium[501] + 4, (UINT16)leaf_max);
+    wr16(medium[501] + 6, 0);
+    put_extent(medium[501], 0, 0, 2, 300u); /* blocks 300, 301 */
+    put_extent(medium[501], 1, 7, 3, 400u); /* blocks 400..402 */
+
+    /* The reader already walks any depth; it has to see both runs. */
+    CHECK(ext4_map_block(&fs, &in4, 1, &phys) == 1 && phys == 301u);
+    CHECK(ext4_map_block(&fs, &in4, 8, &phys) == 1 && phys == 401u);
+
+    memset(raw, 0, fs.block_size);
+    wr16(raw + 0x00, 0100644);
+    wr16(raw + 0x1A, 1);
+    wr32(raw + 0x04, (UINT32)(10u * fs.block_size));
+    memcpy(raw + 0x28, in4.i_block, sizeof(in4.i_block));
+
+    frees = 0;
+    freed_n = 0;
+    CHECK(ext4_inode_can_free(&fs, 1) == 1);
+    rc = ext4_inode_truncate(&fs, 1);
+    CHECK(rc == 0);
+    /* Five data blocks, the leaf and the inner index - nothing else. */
+    if (frees != 7u) {
+      fprintf(stderr, "depth-2 truncate freed %u blocks\n", frees);
+    }
+    CHECK(frees == 7u);
+    {
+      static const UINT64 want[7] = {300u, 301u, 400u, 401u, 402u, 501u, 500u};
+      UINT32 w;
+
+      for (w = 0; w < 7u; w++) {
+        int    saw = 0;
+        UINT32 f;
+
+        for (f = 0; f < freed_n; f++) {
+          if (freed[f] == want[w]) {
+            saw = 1;
+          }
+        }
+        if (!saw) {
+          fprintf(stderr, "depth-2 truncate did not free %llu\n",
+                  (unsigned long long)want[w]);
+        }
+        CHECK(saw == 1);
+      }
+    }
+  }
+
+  /* A depth-3 tree is past what the walker understands. It must be refused
+   * with the inode untouched: guessing would free whatever the child pointers
+   * happen to name. */
+  {
+    ext4_inode_t in5;
+    UINT8       *r5 = in5.i_block;
+    UINT8       *raw = medium[10];
+
+    memset(&in5, 0, sizeof(in5));
+    wr16(r5 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r5 + 2, 1);
+    wr16(r5 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r5 + 6, 3); /* depth 3 */
+    wr32(r5 + 8, 12u);
+    wr32(r5 + 12, 0u);
+    wr32(r5 + 16, 500u);
+    wr16(r5 + 20, 0u);
+
+    memset(raw, 0, fs.block_size);
+    wr16(raw + 0x00, 0100644);
+    wr16(raw + 0x1A, 1);
+    wr32(raw + 0x04, (UINT32)(10u * fs.block_size));
+    memcpy(raw + 0x28, in5.i_block, sizeof(in5.i_block));
+
+    frees = 0;
+    freed_n = 0;
+    CHECK(ext4_inode_can_free(&fs, 1) == 0);
+    CHECK(ext4_inode_truncate(&fs, 1) == -1);
+    if (frees != 0u) {
+      fprintf(stderr, "depth-3 truncate freed %u blocks\n", frees);
+    }
+    CHECK(frees == 0u);
+    /* The inode still carries its tree and its size. */
+    CHECK(rd16(raw + 0x28 + 6) == 3);
+    CHECK(rd32(raw + 0x04) == 10u * fs.block_size);
+  }
+
   printf("ext4 extent selftest: %u checks, %u failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

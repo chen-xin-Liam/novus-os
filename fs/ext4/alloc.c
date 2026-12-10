@@ -123,6 +123,9 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   UINT64 base;
   UINT32 i;
 
+  if (fs == NULL) {
+    return -1;
+  }
   if (blk < fs->first_data_block) {
     return -1;
   }
@@ -143,6 +146,13 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
     return -1;
   }
   if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+    return -1;
+  }
+  /* A block that is already free is not this caller's to release: paying the
+   * free counters a second time lets the allocator hand the same block to two
+   * owners, which is the cross-linked shape e2fsck reports as multiply-claimed
+   * blocks. The bit is the authority, so refuse and leave the counters alone. */
+  if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) == 0u) {
     return -1;
   }
   bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
@@ -248,6 +258,9 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   if (ino == 0u) {
     return -1;
   }
+  if (fs == NULL) {
+    return -1;
+  }
   if (fs->read_only != 0u) {
     return -1; /* journal needs replay: see ext4_mount() */
   }
@@ -265,6 +278,11 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
     return -1;
   }
   if (ext4_blk_read(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+    return -1;
+  }
+  /* Same rule as ext4_free_block(): an inode bit that is already clear is not
+   * released a second time, or one inode number ends up owned by two names. */
+  if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) == 0u) {
     return -1;
   }
   bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
