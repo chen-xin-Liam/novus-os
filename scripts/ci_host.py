@@ -25,6 +25,7 @@ OPTIONAL_SHELL = (
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
+    "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh",
 )
 REQUIRED_PYTHON = (

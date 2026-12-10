@@ -48,6 +48,11 @@ static UINT32 checks, failures;
 
 /* ---- the block device the reader sees --------------------------------- */
 
+/* The reader logs a refused directory through kputs; the host test has no
+ * serial port, so it only has to exist for the link. */
+void kputs(const char *s) { (void)s; }
+void kputs_hex(UINT64 v) { (void)v; }
+
 int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
   (void)d;
   if (count == 0u || sector + count > TOTAL_SECTORS) {

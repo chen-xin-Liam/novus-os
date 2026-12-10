@@ -4,7 +4,9 @@
  * Transfers are in 512-byte sectors through blkdev_read(); a bounce buffer
  * makes every access a whole hardware block, which is what 4Kn devices
  * need. No allocation: the node table is fixed and a directory is scanned
- * at most once.
+ * at most once. A directory holding more names than the table has slots is
+ * refused (readdir returns -1) rather than truncated, because a listing that
+ * silently stops half way reads exactly like a complete one.
  */
 #include "fat.h"
 
@@ -439,7 +441,14 @@ static int lfn_name(fat_fs_t *fs, const UINT8 *e, char *out) {
   return lfn_text(fs, out, FAT_NAME_MAX) > 0 ? 1 : 0;
 }
 
-/* Returns 1 when the 0x00 end-of-directory marker is reached. */
+/* Returns 1 when the 0x00 end-of-directory marker is reached, 0 to keep
+ * scanning, and -1 when the node table has no room left for another entry.
+ *
+ * The table is the only place a name can live (inode numbers are indices into
+ * it), so a full table is the end of what this reader can describe. Dropping
+ * the rest and returning success made `ls` show the first 126 names of a
+ * 200-file directory with exit code 0 and `cp -r` copy 126 files of 200 -
+ * exFAT already refuses in the same situation (EXFAT_MAX_NODES). */
 static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   UINTN i;
 
@@ -469,8 +478,11 @@ static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
       decode_83(e, name);
     }
     lfn_reset(fs);
-    if (name[0] == '\0' || fs->used_nodes >= FAT_MAX_NODES) {
-      continue;
+    if (name[0] == '\0') {
+      continue; /* an all-space 8.3 field is not a name */
+    }
+    if (fs->used_nodes >= FAT_MAX_NODES) {
+      return -1; /* table full; see the note above */
     }
     clus = (UINT32)le16(e + 26);
     if (fs->fat_type == 32u) {
@@ -506,6 +518,20 @@ static void scan_rollback(fat_fs_t *fs, UINT32 dir, UINT32 mark) {
   fs->nodes[dir].scanned = 0u; /* let a later call try again */
 }
 
+/* Report a directory this reader cannot describe in full, then undo it.
+ * The log is capped: one big directory asked for by `ls`, `find` and a shell
+ * completion would otherwise print the same line for every call. */
+static int scan_refused(fat_fs_t *fs, UINT32 dir, UINT32 mark) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[FAT] node table full; directory listing refused\n");
+  }
+  scan_rollback(fs, dir, mark);
+  return -1;
+}
+
 static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
   UINT8  sec[512];
   UINT32 clus;
@@ -525,12 +551,18 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
   lfn_reset(fs);               /* no fragment run may leak across directories */
   if (fs->fat_type != 32u && fs->nodes[dir].first_cluster == 0u) {
     for (s = 0; s < fs->root_dir_sectors; s++) {
+      int rc;
+
       if (dev_read_bytes(fs, (UINT64)(fs->root_dir_start + s) * 512u,
                          sec, sizeof(sec)) != 0) {
         scan_rollback(fs, dir, mark);
         return -1;
       }
-      if (scan_sector(fs, dir, sec) != 0) {
+      rc = scan_sector(fs, dir, sec);
+      if (rc < 0) {
+        return scan_refused(fs, dir, mark);
+      }
+      if (rc != 0) {
         break;
       }
     }
@@ -548,6 +580,8 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
 
     span--;
     for (s = 0; s < fs->sec_per_clus; s++) {
+      int rc;
+
       if (dev_read_bytes(fs, cluster_offset(fs, clus) + (UINT64)s * 512u,
                          sec, sizeof(sec)) != 0) {
         /* Leave the directory unscanned, and drop what the prefix collected:
@@ -555,7 +589,11 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
         scan_rollback(fs, dir, mark);
         return -1;
       }
-      if (scan_sector(fs, dir, sec) != 0) {
+      rc = scan_sector(fs, dir, sec);
+      if (rc < 0) {
+        return scan_refused(fs, dir, mark);
+      }
+      if (rc != 0) {
         ended = 1;
         break;
       }
