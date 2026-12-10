@@ -275,11 +275,58 @@ static UINT32 attr_nonres(UINT8 *rec, UINT32 off, UINT32 type, UINT16 id,
   return total;
 }
 
+/* Point at one attribute of a directory record. Returns NULL when the record
+ * cannot be read or does not carry it. */
+static UINT8 *rec_attr(ntfs_fs_t *fs, UINT32 recno, UINT32 type, UINT8 *rec,
+                       UINT32 *len_out) {
+  UINT32 off;
+  UINT32 used;
+
+  if (ntfs_record_read(fs, recno, rec) != 0) {
+    return NULL;
+  }
+  used = ntf_le32(rec + 0x18);
+  off = ntf_le16(rec + 0x14);
+  while (off + 0x18u <= used && off + 0x18u <= NTFS_RECORD_SIZE) {
+    UINT32 t = ntf_le32(rec + off);
+    UINT32 len = ntf_le32(rec + off + 4);
+
+    if (t == NTFS_AT_END || len < 0x18u) {
+      break;
+    }
+    if (t == type) {
+      if (len_out != NULL) {
+        *len_out = len;
+      }
+      return rec + off;
+    }
+    off += len;
+  }
+  return NULL;
+}
+
+/* Shrink a resident attribute's declared value length, the shape a bitmap
+ * half-written by a power cut has. */
+static int attr_set_vlen(ntfs_fs_t *fs, UINT32 recno, UINT32 type,
+                         UINT32 vlen) {
+  UINT8  rec[NTFS_RECORD_SIZE];
+  UINT8 *a = rec_attr(fs, recno, type, rec, NULL);
+
+  if (a == NULL) {
+    return -1;
+  }
+  put32(a + 0x10, vlen);
+  return ntfs_record_write(fs, recno, rec);
+}
+
 /* Build one directory record whose index lives in `nrec` records of `rsize`
- * bytes at `lcn`. `bm_nonres` puts $BITMAP in its own cluster. */
+ * bytes at `lcn`. `bm_nonres` puts $BITMAP in its own cluster, and
+ * `root_name` gives $INDEX_ROOT one named separator - the last name of a
+ * child record, which is how a real tree looks. */
 static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
                      UINT32 parent, UINT32 rsize, UINT64 lcn, UINT64 clusters,
-                     UINT32 nrec, int bm_nonres, UINT8 bits, UINT64 bm_lcn) {
+                     UINT32 nrec, int bm_nonres, UINT8 bits, UINT64 bm_lcn,
+                     const char *root_name) {
   UINT8  rec[NTFS_RECORD_SIZE];
   UINT8  v[512];
   UINT32 off = 0x38u;
@@ -314,19 +361,33 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
   }
   off += attr_resident(rec, off, NTFS_AT_FILE_NAME, id++, v, 0x42u + n * 2u);
 
-  /* INDEX_ROOT: declares the record size and points at record 0. */
-  memset(v, 0, 0x38u);
+  /* INDEX_ROOT: declares the record size and, for a real tree, keeps one
+   * named separator pointing at record 0. */
+  memset(v, 0, sizeof(v));
   put32(v, NTFS_AT_FILE_NAME);
   put32(v + 4, 1u);                  /* COLLATION_FILE_NAME */
   put32(v + 8, rsize);               /* index record size */
   v[0x0C] = (UINT8)clusters;
   put32(v + 0x10, 0x10u);            /* entries offset */
-  put32(v + 0x14, 0x28u);            /* total */
-  put32(v + 0x18, 0x28u);            /* allocated */
-  v[0x1C] = 1u;                      /* has index allocation */
-  put16(v + 0x20 + 8u, 0x18u);
-  put16(v + 0x20 + 12u, NTFS_IDX_HAS_CHILD | NTFS_IDX_LAST);
-  off += attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v, 0x38u);
+  if (root_name == NULL) {
+    put32(v + 0x14, 0x28u);          /* total */
+    put32(v + 0x18, 0x28u);          /* allocated */
+    v[0x1C] = 1u;                    /* has index allocation */
+    put16(v + 0x20 + 8u, 0x18u);
+    put16(v + 0x20 + 12u, NTFS_IDX_HAS_CHILD | NTFS_IDX_LAST);
+    off += attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v, 0x38u);
+  } else {
+    UINT32 at = 0x20u;
+    UINT32 elen = put_entry(v, at, root_name, 1000u, 0u);
+
+    put16(v + at + 12u, NTFS_IDX_HAS_CHILD); /* entry points at record 0 */
+    at += elen;
+    at += put_last(v, at);
+    put32(v + 0x14, at);             /* total */
+    put32(v + 0x18, at);             /* allocated */
+    v[0x1C] = 1u;
+    off += attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v, at);
+  }
 
   off += attr_nonres(rec, off, NTFS_AT_INDEX_ALLOC, id++, lcn, clusters,
                      (UINT64)nrec * rsize, clusters * fs->cluster_size);
@@ -402,7 +463,7 @@ int main(void) {
     CHECK(ntf_cluster_alloc(&fs, 1u, &lcn) == 0);
     write_records(&fs, lcn, 1024u, 4u, names, 2u);
     CHECK(build_dir(&fs, dir, "quad", fs.root_record, 1024u, lcn, 1u, 4u, 0,
-                    0x0Fu, 0u) == 0);
+                    0x0Fu, 0u, NULL) == 0);
     ls_reset(&ls);
     CHECK(ntfs_readdir(&fs, dir, ls_cb, &ls) == 0);
     CHECK(ls.n == 8u);
@@ -427,7 +488,7 @@ int main(void) {
     memset(image + lcn * fs.cluster_size + 1024u, 0, 1024u);
     memset(image + lcn * fs.cluster_size + 3072u, 0, 1024u);
     CHECK(build_dir(&fs, d, "sparse-bits", fs.root_record, 1024u, lcn, 2u, 4u,
-                    0, 0x05u, 0u) == 0);
+                    0, 0x05u, 0u, NULL) == 0);
     ls_reset(&ls);
     CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
     CHECK(ls.n == 2u);
@@ -447,7 +508,7 @@ int main(void) {
     write_records(&fs, lcn, 1024u, 2u, names, 2u);
     image[bm_lcn * fs.cluster_size] = 0x03u; /* both records in use */
     CHECK(build_dir(&fs, d, "bm-nonres", fs.root_record, 1024u, lcn, 2u, 2u,
-                    1, 0u, bm_lcn) == 0);
+                    1, 0u, bm_lcn, NULL) == 0);
     ls_reset(&ls);
     CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
     CHECK(ls.n == 4u);
@@ -477,7 +538,7 @@ int main(void) {
                        blk) == 0);
     free(blk);
     CHECK(build_dir(&fs, d, "wide", fs.root_record, 8192u, lcn, 2u, 1u, 0,
-                    0x01u, 0u) == 0);
+                    0x01u, 0u, NULL) == 0);
     ls_reset(&ls);
     CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
     CHECK(ls.n == 2u);
@@ -500,7 +561,7 @@ int main(void) {
     image[base + 1022u] = 0x5Au;
     image[base + 1023u] = 0xA5u;
     CHECK(build_dir(&fs, d, "torn", fs.root_record, 4096u, lcn, 2u, 2u, 0,
-                    0x03u, 0u) == 0);
+                    0x03u, 0u, NULL) == 0);
     ls_reset(&ls);
     /* Half a directory list is not a directory list: the caller gets an
      * error it can report, not a success with two names missing. */
@@ -522,7 +583,7 @@ int main(void) {
     CHECK(ntf_cluster_alloc(&fs, 1u, &lcn) == 0);
     write_records(&fs, lcn, 1024u, 4u, names, 2u);
     CHECK(build_dir(&fs, d, "norw", fs.root_record, 1024u, lcn, 1u, 4u, 0,
-                    0x0Fu, 0u) == 0);
+                    0x0Fu, 0u, NULL) == 0);
     CHECK(ntfs_creat(&fs, d, "newfile") == 0u);
     CHECK(ntfs_lookup(&fs, d, "newfile") == 0u);
     ls_reset(&ls);
@@ -551,7 +612,7 @@ int main(void) {
       free(blk);
     }
     CHECK(build_dir(&fs, d, "wide-rw", fs.root_record, 8192u, lcn, 2u, 1u, 0,
-                    0x01u, 0u) == 0);
+                    0x01u, 0u, NULL) == 0);
     ls_reset(&ls);
     CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
     CHECK(ls.n == 0u);
@@ -568,10 +629,15 @@ int main(void) {
     UINT32 at;
     UINT8  saved;
     UINT32 u;
+    static const UINT8 plain_u16[10] = {'p', 0u, 'l', 0u, 'a', 0u,
+                                        'i', 0u, 'n', 0u};
 
     /* Locate the FILE record that carries "plain" as its own name. */
     for (u = 0u; u + 1024u + 12u <= sizeof(image); u += 2u) {
-      if (memcmp(image + u, "p\0l\0a\0i\0n\0", 12u) == 0) {
+      /* Ten bytes: "plain" in UTF-16LE. Comparing a longer span read past
+       * the end of the literal, so whether the record was found depended on
+       * the byte the compiler happened to place after it. */
+      if (memcmp(image + u, plain_u16, sizeof(plain_u16)) == 0) {
         UINT32 base = u & ~1023u;
         if (memcmp(image + base, "FILE", 4) == 0 &&
             image[base + 0x1D] == 0x04u && image[base + 0x1E] == 0x00u) {
@@ -620,7 +686,69 @@ int main(void) {
     CHECK(ls.n == 5u);
   }
 
-  /* --- 11. everything reads the same after a remount ------------------ */
+  /* --- 12. "$INDEX_ALLOCATION allocated, $BITMAP all zero" ------------ */
+  /* Two very different volumes look like this: a directory whose children
+   * were all removed (empty root, and an empty listing is the truth), and a
+   * volume whose bitmap was zeroed by a crash (root still keeps the last
+   * name of every child record). The old walk fell through to the root for
+   * both, so the second shape answered with one separator per record and
+   * reported a complete directory. */
+  {
+    static const char *const names[4] = {"z0", "z1", "z2", "z3"};
+    UINT32 d = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+    write_records(&fs, lcn, 1024u, 4u, names, 1u);
+    CHECK(build_dir(&fs, d, "all-free", fs.root_record, 1024u, lcn, 2u, 4u,
+                    0, 0x00u, 0u, NULL) == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0); /* empty is an answer */
+    CHECK(ls.n == 0u);
+  }
+  {
+    static const char *const names[4] = {"y0", "y1", "y2", "y3"};
+    UINT32 d = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 2u, &lcn) == 0);
+    write_records(&fs, lcn, 1024u, 4u, names, 1u);
+    CHECK(build_dir(&fs, d, "zeroed-bm", fs.root_record, 1024u, lcn, 2u, 4u,
+                    0, 0x00u, 0u, "y3") == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+    CHECK(!ls_has(&ls, "y3"));
+    /* A create must not read "could not list" as "not there". */
+    CHECK(ntfs_creat(&fs, d, "y3") == 0u);
+  }
+
+  /* --- 13. a bitmap shorter than the records it describes ------------- */
+  /* One byte of $BITMAP covers eight records. A directory with twelve index
+   * records whose bitmap declares a single byte has four records nobody can
+   * account for; the old code read those bits as "free", dropped every name
+   * in them and still returned a successful listing. */
+  {
+    char        names[12][NTFS_NAME_UTF8_MAX];
+    const char *list[12];
+    UINT32      d = 0u;
+    UINT32      k;
+
+    for (k = 0u; k < 12u; k++) {
+      snprintf(names[k], sizeof(names[k]), "s%02u", k);
+      list[k] = names[k];
+    }
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 3u, &lcn) == 0);
+    write_records(&fs, lcn, 1024u, 12u, list, 1u);
+    CHECK(build_dir(&fs, d, "short-bm", fs.root_record, 1024u, lcn, 3u, 12u,
+                    0, 0x0Fu, 0u, NULL) == 0);
+    CHECK(attr_set_vlen(&fs, d, NTFS_AT_BITMAP, 1u) == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == -1);
+    CHECK(ntfs_creat(&fs, d, "s11") == 0u);
+  }
+
+  /* --- 14. everything reads the same after a remount ------------------ */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   ls_reset(&ls);

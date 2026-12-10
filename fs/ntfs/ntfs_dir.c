@@ -1,10 +1,11 @@
 /**
  * Novus OS - NTFS directories, records and formatting.
  *
- * Directory indexes are kept resident in the INDEX_ROOT attribute. That is
- * enough for the standard Novus tree (a few dozen names per directory) and
- * avoids the INDX allocation path on the write side. Reading a foreign NTFS
- * volume with INDEX_ALLOCATION is not supported yet; the mount logs it.
+ * Directory indexes are kept resident in the INDEX_ROOT attribute on the
+ * write side: that is enough for the standard Novus tree (a few dozen names
+ * per directory) and avoids the INDX allocation path when inserting. Reading
+ * a foreign NTFS volume whose names live in INDX records is supported - the
+ * walk follows $INDEX_ROOT's record size and $BITMAP, one record at a time.
  */
 
 #include "kernel.h"
@@ -481,18 +482,35 @@ static int ntf_indx_bit(ntfs_fs_t *fs, const ntfs_attr_t *bm, UINT32 vcn) {
 
   if (bm->non_resident) {
     if (off >= bm->data_size) {
-      return 0;
+      /* A bitmap that stops before the records it describes cannot say
+       * whether they are in use. Answering "free" dropped every name in
+       * them and still reported a complete listing. */
+      return -1;
     }
     if (ntf_run_read(fs, bm->runs, bm->n_runs, off, &b, 1u) != 0) {
       return -1;
     }
   } else {
     if (off >= bm->value_len) {
-      return 0;
+      return -1;
     }
     b = bm->value[off];
   }
   return (int)((b >> (vcn % 8u)) & 1u);
+}
+
+/* Counts the name-bearing entries of an index, for the "is the tree really
+ * empty" check below. */
+static int ntf_count_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                        UINT64 size) {
+  (void)rec;
+  (void)name;
+  (void)is_dir;
+  (void)size;
+  if (arg != NULL) {
+    (*(UINT32 *)arg)++;
+  }
+  return 0;
 }
 
 int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
@@ -578,11 +596,32 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
     }
     kfree(at.value);
     if (bad) {
+      kputs("[NTFS] index record or $BITMAP unreadable; listing refused\n");
       return -1;
     }
     if (visited) {
       return 0;
     }
+    /* $INDEX_ALLOCATION holds records, yet $BITMAP marked none of them in
+     * use. That is legal for a directory whose children were all removed,
+     * and then the root has no entries either: the root keeps the last name
+     * of each child record, so answering with those returned one separator
+     * per record as if it were the whole directory. */
+    {
+      UINT32 sep = 0u;
+
+      entries_off = ntf_le32(v + 0x10);
+      total = ntf_le32(v + 0x14);
+      (void)ntf_index_scan(v, 0x10u + entries_off, total, vlen,
+                           ntf_count_cb, &sep);
+      if (sep != 0u) {
+        kputs("[NTFS] index tree has no live record but the root keeps ");
+        kputs_hex(sep);
+        kputs(" separator(s); listing refused\n");
+        return -1;
+      }
+    }
+    return 0;
   }
   entries_off = ntf_le32(v + 0x10);
   total = ntf_le32(v + 0x14);
