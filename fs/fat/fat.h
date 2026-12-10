@@ -15,6 +15,11 @@
 #define FAT_MAX_NODES 128u
 #define FAT_NAME_MAX  VFS_NAME_MAX
 #define FAT_ROOT_INO  1u
+#define FAT_LFN_CHARS 255u /* a VFAT long name is at most 255 UTF-16 units */
+/* Storage for a fragment chain: 20 fragments of 13 units each. The last
+ * fragment of a 255-unit name runs past the name itself, so the buffer is
+ * the chain's size rather than the name's. */
+#define FAT_LFN_UNITS (20u * 13u)
 
 typedef struct {
   char   name[FAT_NAME_MAX + 1u];
@@ -46,6 +51,15 @@ typedef struct fat_fs {
   UINT32    used_nodes;
   UINT8     fat_type;        /* 12, 16 or 32 */
   UINT8     mounted;
+  /* Long-name state for the directory walk in progress. The 0x0F fragments
+   * that carry a VFAT long name sit immediately in front of the short entry
+   * they belong to and run backwards, and a run may straddle a sector
+   * boundary, so the fragments have to be accumulated across sectors. */
+  UINT8     lfn_seq;         /* fragment count of the run, 0 = no run */
+  UINT8     lfn_next;        /* fragment number expected next */
+  UINT8     lfn_have;        /* fragments accepted so far */
+  UINT8     lfn_sum;         /* checksum every fragment must carry */
+  UINT16    lfn_chars[FAT_LFN_UNITS];
   fat_node_t nodes[FAT_MAX_NODES];
 } fat_fs_t;
 

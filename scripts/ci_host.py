@@ -22,7 +22,7 @@ OPTIONAL_SHELL = (
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
-    "fat-name-selftest.sh", "ntfs-name-selftest.sh",
+    "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

@@ -224,6 +224,140 @@ static void decode_83(const UINT8 *e, char *out) {
   out[n] = '\0';
 }
 
+/* ---- VFAT long names --------------------------------------------------- */
+
+static void lfn_reset(fat_fs_t *fs) {
+  fs->lfn_seq = 0u;
+  fs->lfn_next = 0u;
+  fs->lfn_have = 0u;
+  fs->lfn_sum = 0u;
+}
+
+/* The 11-byte short name a long-name run belongs to, hashed the way the VFAT
+ * spec says: a rotated one-bit sum. It is the only thing that ties a fragment
+ * chain to its file, so a run left behind by a delete is not pasted onto
+ * whatever entry follows it. */
+static UINT8 lfn_sum_of(const UINT8 *raw) {
+  UINT8 sum = 0u;
+  UINTN i;
+
+  for (i = 0; i < 11u; i++) {
+    sum = (UINT8)((((sum & 1u) != 0u) ? 0x80u : 0u) + (sum >> 1) + raw[i]);
+  }
+  return sum;
+}
+
+/* One fragment carries 13 UTF-16 units: 5 + 6 + 2, skipping the bytes that
+ * hold the sequence number, attributes and checksum. */
+static void lfn_store(fat_fs_t *fs, const UINT8 *e, UINT32 seq) {
+  static const UINT8 at[3]  = { 1u, 14u, 28u };
+  static const UINT8 cnt[3] = { 5u, 6u, 2u };
+  UINT32 k = (seq - 1u) * 13u;
+  UINTN  i;
+  UINTN  j;
+
+  for (i = 0; i < 3u; i++) {
+    for (j = 0; j < cnt[i]; j++, k++) {
+      fs->lfn_chars[k] = (UINT16)((UINT16)e[at[i] + j * 2u] |
+                                  ((UINT16)e[at[i] + j * 2u + 1u] << 8));
+    }
+  }
+}
+
+static void lfn_take(fat_fs_t *fs, const UINT8 *e) {
+  UINT32 seq = (UINT32)(e[0] & 0x1Fu);
+  UINTN  i;
+
+  if (seq == 0u || seq > (FAT_LFN_CHARS + 12u) / 13u) {
+    lfn_reset(fs); /* impossible fragment count: nothing to trust */
+    return;
+  }
+  if ((e[0] & 0x40u) != 0u) {
+    /* The highest-numbered fragment is the one written first: a run starts
+     * here. Anything still half-collected is abandoned. */
+    for (i = 0; i < FAT_LFN_UNITS; i++) {
+      fs->lfn_chars[i] = 0xFFFFu;
+    }
+    fs->lfn_seq = (UINT8)seq;
+    fs->lfn_sum = e[13];
+    fs->lfn_have = 0u;
+  } else if (fs->lfn_seq == 0u || seq != (UINT32)fs->lfn_next ||
+             e[13] != fs->lfn_sum) {
+    lfn_reset(fs); /* out of order or from another run */
+    return;
+  }
+  lfn_store(fs, e, seq);
+  fs->lfn_have++;
+  fs->lfn_next = (UINT8)(seq - 1u);
+}
+
+/* Convert the collected run to UTF-8. Returns the byte count, or -1 when the
+ * name does not fit one node slot (FAT_NAME_MAX bytes). */
+static int lfn_text(fat_fs_t *fs, char *out, UINTN cap) {
+  UINTN  n = 0;
+  UINT32 i;
+
+  for (i = 0; i < FAT_LFN_UNITS; i++) {
+    UINT32 cp = fs->lfn_chars[i];
+
+    if (cp == 0x0000u || cp == 0xFFFFu) {
+      break; /* terminator, or the padding after it */
+    }
+    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1u < FAT_LFN_UNITS &&
+        fs->lfn_chars[i + 1u] >= 0xDC00u && fs->lfn_chars[i + 1u] <= 0xDFFFu) {
+      cp = 0x10000u + ((cp - 0xD800u) << 10) +
+           ((UINT32)fs->lfn_chars[i + 1u] - 0xDC00u);
+      i++;
+    } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+      cp = 0xFFFDu; /* lone surrogate: keep a printable placeholder */
+    }
+    if (cp < 0x80u) {
+      if (n + 1u > cap) {
+        return -1;
+      }
+      out[n++] = (char)cp;
+    } else if (cp < 0x800u) {
+      if (n + 2u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xC0u | (cp >> 6));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+      if (n + 3u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xE0u | (cp >> 12));
+      out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else {
+      if (n + 4u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xF0u | (cp >> 18));
+      out[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+      out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+  }
+  if (n == 0u) {
+    return -1;
+  }
+  out[n] = '\0';
+  return (int)n;
+}
+
+/* Name of a short entry, preferring the long-name run in front of it. A run
+ * is only believed when every fragment arrived, in order, and its checksum
+ * matches this entry's 8.3 name - the same rule Windows applies when it
+ * decides a stray fragment chain belongs to nobody. */
+static int lfn_name(fat_fs_t *fs, const UINT8 *e, char *out) {
+  if (fs->lfn_seq == 0u || fs->lfn_have != fs->lfn_seq ||
+      lfn_sum_of(e) != fs->lfn_sum) {
+    return 0;
+  }
+  return lfn_text(fs, out, FAT_NAME_MAX) > 0 ? 1 : 0;
+}
+
 /* Returns 1 when the 0x00 end-of-directory marker is reached. */
 static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   UINTN i;
@@ -232,18 +366,28 @@ static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
     const UINT8 *e = sec + i * 32u;
     UINT32 clus;
     UINT32 ino;
-    char   name[13];
+    char   name[FAT_NAME_MAX + 1u];
 
     if (e[0] == 0x00u) {
+      lfn_reset(fs);
       return 1;
     }
-    if (e[0] == 0xE5u || e[0] == '.') {
+    if (e[0] == 0xE5u) {
+      lfn_reset(fs); /* deleted, whether or not it was a long-name fragment */
       continue;
     }
-    if ((e[11] & 0x08u) != 0u || (e[11] & 0x0Fu) == 0x0Fu) {
-      continue; /* volume label or long-name fragment */
+    if ((e[11] & 0x3Fu) == 0x0Fu) {
+      lfn_take(fs, e);
+      continue;
     }
-    decode_83(e, name);
+    if ((e[11] & 0x08u) != 0u || e[0] == '.') {
+      lfn_reset(fs); /* volume label, or the directory's own "." / ".." */
+      continue;
+    }
+    if (lfn_name(fs, e, name) == 0) {
+      decode_83(e, name);
+    }
+    lfn_reset(fs);
     if (name[0] == '\0' || fs->used_nodes >= FAT_MAX_NODES) {
       continue;
     }
@@ -283,6 +427,7 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
     return 0; /* already materialised */
   }
   fs->nodes[dir].scanned = 1u; /* set first: a cycle cannot recurse */
+  lfn_reset(fs);               /* no fragment run may leak across directories */
   if (fs->fat_type != 32u && fs->nodes[dir].first_cluster == 0u) {
     for (s = 0; s < fs->root_dir_sectors; s++) {
       if (dev_read_bytes(fs, (UINT64)(fs->root_dir_start + s) * 512u,
