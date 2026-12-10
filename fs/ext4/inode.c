@@ -673,6 +673,16 @@ static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
   return 0;
 }
 
+/* An inode that owns blocks but whose i_block holds no extent header is a
+ * classic block map (direct pointers plus single/double/triple indirect), the
+ * layout every ext2/ext3 volume uses and one this driver's read and truncate
+ * paths do not walk. i_blocks is the authority on whether there is anything to
+ * release: it counts 512-byte units, so a never-written file or a fast symlink
+ * leaves it at zero while a block-mapped file does not. */
+static int inode_has_block_map(const ext4_inode_t *in) {
+  return ext4_rd16(in->i_block) != EXT4_EXTENT_MAGIC && in->blocks != 0u;
+}
+
 /* Can this inode's blocks be released one by one? A caller that is about to
  * delete the name asks first, so a tree the driver cannot walk leaves both the
  * name and the inode in place instead of half-freed. */
@@ -685,7 +695,11 @@ int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
   }
   memcpy(root, in.i_block, sizeof(root));
   if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
-    return 1; /* no tree: nothing to walk */
+    /* Treating "no tree" as "nothing to walk" threw every block of a
+     * block-mapped inode away with the name: the walked step below only
+     * frees what an extent tree names, so a file that owns blocks without one
+     * has to be refused, not released. */
+    return inode_has_block_map(&in) ? 0 : 1;
   }
   return extent_walk(fs, root, 1) == 0;
 }
@@ -700,6 +714,16 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   }
   memcpy(node, in.i_block, sizeof(node));
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
+    /* Zeroing i_block here without releasing anything returned success to the
+     * unlink that called it, and the file's blocks (and every indirect block
+     * above them) stayed marked used for good. Refuse while blocks are owned;
+     * an empty file still goes away. */
+    if (inode_has_block_map(&in)) {
+      kputs("[EXT4] inode ");
+      kputs_dec(ino);
+      kputs(" uses a block map; truncate refused\n");
+      return -1;
+    }
     in.size = 0;
     memset(in.i_block, 0, sizeof(in.i_block));
     return ext4_inode_write(fs, ino, &in);
