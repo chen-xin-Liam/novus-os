@@ -6,6 +6,13 @@
 
 #define EXFAT_MAX_NODES 256u
 
+/* Distinct units in the volume's up-case table. Windows writes ~1000 changed
+ * mappings; the run-length encoding carries the identity runs cheaply, so the
+ * pairs we keep are few. A table that needs more than this is not applied at
+ * all (names then fold as ASCII only, the behaviour before this table existed)
+ * rather than being applied halfway. */
+#define EXFAT_UPCASE_MAX 2048u
+
 typedef struct {
   UINT64 size;
   UINT64 valid;
@@ -28,6 +35,10 @@ typedef struct {
   UINT32 sector_bytes;
   UINT32 spb;
   UINT32 used;
+  UINT32 up_count; /* mapped units in the volume's up-case table */
+  UINT8 up_ok;     /* the table loaded and its checksum matched */
+  UINT16 up_from[EXFAT_UPCASE_MAX];
+  UINT16 up_to[EXFAT_UPCASE_MAX];
   exfat_node_t nodes[EXFAT_MAX_NODES];
 } exfat_fs_t;
 
