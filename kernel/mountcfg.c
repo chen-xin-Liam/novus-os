@@ -343,11 +343,30 @@ static cfg_fs_kind_t detect_kind(blkdev_t *dev) {
   if (sectors < spb) {
     sectors = spb;
   }
-  /* ISO 9660 descriptors start at 2048-byte LBA 16 == 512-byte sector 64. */
-  if (blkdev_read(dev, 64u, 4u, vd) == 0 &&
-      memcmp(vd + 1, "CD001", 5) == 0 &&
-      (vd[0] == 1u || vd[0] == 2u)) {
-    return FS_ISO9660;
+  /* ISO 9660 descriptors start at 2048-byte LBA 16 == 512-byte sector 64.
+   * A bootable image (El Torito, which is what every install CD and the live
+   * ISO are) puts a type 0 "boot record" descriptor first and the primary
+   * descriptor one sector behind it, so reading only the first descriptor
+   * rejected exactly the media people boot from. Walk the descriptor set the
+   * same way iso9660_mount() does: skip the boot record, stop at the
+   * terminator or at the first block without the CD001 signature. */
+  {
+    UINT32 lba;
+
+    for (lba = 16u; lba < 48u; lba++) {
+      if (blkdev_read(dev, (UINT64)lba * 4u, 4u, vd) != 0) {
+        break;
+      }
+      if (memcmp(vd + 1, "CD001", 5) != 0) {
+        break;
+      }
+      if (vd[0] == 1u || vd[0] == 2u) {
+        return FS_ISO9660;
+      }
+      if (vd[0] == 255u) {
+        break;
+      }
+    }
   }
   if (blkdev_read(dev, 0, sectors, probe) != 0) {
     return FS_AUTO;

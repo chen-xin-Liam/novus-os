@@ -92,6 +92,26 @@ static blkdev_t g_usb0;
 static blkdev_t g_usb1;
 static blkdev_t g_disk0;
 
+/* A synthetic bootable ISO 9660 image: what every install CD and the live
+ * ISO look like on the medium. LBA 16 is the El Torito boot record (type 0),
+ * the primary volume descriptor is at LBA 17 and the terminator at LBA 18. */
+#define ISO_IMG_LBAS 24u
+static UINT8 g_iso_img[ISO_IMG_LBAS * 2048u];
+static int   g_iso_img_on;
+
+static void iso_img_reset(void) {
+  memset(g_iso_img, 0, sizeof(g_iso_img));
+  g_iso_img[16u * 2048u + 0u] = 0u;          /* boot record */
+  memcpy(g_iso_img + 16u * 2048u + 1u, "CD001", 5);
+  g_iso_img[16u * 2048u + 6u] = 1u;
+  g_iso_img[17u * 2048u + 0u] = 1u;          /* primary descriptor */
+  memcpy(g_iso_img + 17u * 2048u + 1u, "CD001", 5);
+  g_iso_img[17u * 2048u + 6u] = 1u;
+  g_iso_img[18u * 2048u + 0u] = 255u;        /* terminator */
+  memcpy(g_iso_img + 18u * 2048u + 1u, "CD001", 5);
+  g_iso_img[18u * 2048u + 6u] = 1u;
+}
+
 static void dev_init(blkdev_t *d, const char *name) {
   memset(d, 0, sizeof(*d));
   d->name = name;
@@ -100,11 +120,23 @@ static void dev_init(blkdev_t *d, const char *name) {
 }
 
 static int dev_read_stub(void *ctx, UINT64 sector, UINTN count, void *buf) {
+  UINT8 *out = (UINT8 *)buf;
+  UINTN  i;
+
   (void)ctx;
-  (void)sector;
-  (void)count;
-  if (buf != NULL) {
-    memset(buf, 0, count * 512u);
+  if (out == NULL) {
+    return 0;
+  }
+  memset(out, 0, count * 512u);
+  if (g_iso_img_on) {
+    for (i = 0; i < count; i++) {
+      UINT64 off = (sector + i) * 512u;
+
+      if (off + 512u > (UINT64)sizeof(g_iso_img)) {
+        break;
+      }
+      memcpy(out + i * 512u, g_iso_img + off, 512u);
+    }
   }
   return 0;
 }
@@ -492,6 +524,27 @@ int main(void) {
 
   /* 10. Umounting something that is not mounted still refuses. */
   CHECK(mountcfg_umount("/media/usb1") == -1);
+
+  /* 11. Auto-detection has to recognise a *bootable* ISO 9660 image. El
+   *     Torito puts the type 0 boot record at LBA 16 and the primary
+   *     descriptor at LBA 17; probing only the first descriptor said "no
+   *     recognised volume" for every install CD and for the live ISO. */
+  reset_all();
+  iso_img_reset();
+  g_iso_img_on = 1;
+  {
+    int before = iso_mounts;
+
+    CHECK(mountcfg_mount("/media/cdrom0", "usb0", NULL) == 0);
+    CHECK(iso_mounts == before + 1);
+    CHECK(mount_at("/media/cdrom0") != NULL);
+    CHECK(mountcfg_umount("/media/cdrom0") == 0);
+  }
+  /* ... and a medium with no descriptor at all is still refused. */
+  g_iso_img_on = 0;
+  reset_all();
+  CHECK(mountcfg_mount("/media/cdrom0", "usb0", NULL) == -1);
+  CHECK(log_has("no recognised volume"));
 
   printf("[MOUNTCFG-TEST] %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
