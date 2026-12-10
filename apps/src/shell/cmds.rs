@@ -788,7 +788,15 @@ fn is_dot_entry(name: &str) -> bool {
 
 /* `prog` names the command in every message: `rm` deletes, and `mv` runs the
  * same walk to drop a source it has already copied to another mount. */
-fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+fn remove_recursive(
+    prog: &str,
+    shell: &Shell,
+    ap: &str,
+    path: &[u8],
+    out: &mut dyn Sink,
+    status: &mut i32,
+    verbose: bool,
+) {
     match fs::stat(ap) {
         None => {
             puts(out, prog);
@@ -830,7 +838,7 @@ fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut 
                 let mut cab = [0u8; PATH_MAX];
                 let cn = shell.abs_path(&child[..cl], &mut cab);
                 let cap = to_str(&cab[..cn]);
-                remove_recursive(prog, shell, cap, &child[..cl], out, status);
+                remove_recursive(prog, shell, cap, &child[..cl], out, status, verbose);
                 /* Nothing came off: another pass would spin on the same
                  * entry forever. */
                 if let DirPick::Entry(next) = dir_entry_at(ap, base) {
@@ -841,7 +849,13 @@ fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut 
                     }
                 }
             }
-            if !fs::unlink(ap) && *status == 0 {
+            if fs::unlink(ap) {
+                if verbose {
+                    puts(out, "removed directory '");
+                    putb(out, path);
+                    puts(out, "'\n");
+                }
+            } else if *status == 0 {
                 puts(out, prog);
                 puts(out, ": cannot remove directory: ");
                 putb(out, path);
@@ -850,7 +864,13 @@ fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut 
             }
         }
         Some(_) => {
-            if !fs::unlink(ap) {
+            if fs::unlink(ap) {
+                if verbose {
+                    puts(out, "removed '");
+                    putb(out, path);
+                    puts(out, "'\n");
+                }
+            } else {
                 puts(out, prog);
                 puts(out, ": cannot remove: ");
                 putb(out, path);
@@ -864,6 +884,14 @@ fn remove_recursive(prog: &str, shell: &Shell, ap: &str, path: &[u8], out: &mut 
 fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut recursive = false;
     let mut force = false;
+    /* `rm -d empty` / `rm -v gone` / `rm --dir` / `rm --verbose` used to be
+     * rejected as invalid or unrecognised options, so a clean-up script that
+     * asked for the GNU spelling got exit 1 and left the directory standing -
+     * and nobody could see what a batch removal had actually touched. Both
+     * switches are what coreutils documents: `-d` removes empty directories
+     * (the rmdir action), `-v` names each path it removes, on stdout. */
+    let mut dir_ok = false;
+    let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
     let mut opts_done = false;
@@ -878,6 +906,14 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             if a == b"--force" {
                 force = true;
+                continue;
+            }
+            if a == b"--dir" {
+                dir_ok = true;
+                continue;
+            }
+            if a == b"--verbose" {
+                verbose = true;
                 continue;
             }
             if a.starts_with(b"--") {
@@ -896,6 +932,8 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 match f {
                     b'r' | b'R' => recursive = true,
                     b'f' => force = true,
+                    b'd' => dir_ok = true,
+                    b'v' => verbose = true,
                     _ => {
                         puts(out, "rm: invalid option -- '");
                         putc(out, f);
@@ -908,6 +946,17 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             paths[pc] = a;
             pc += 1;
         }
+    }
+    /* A bare `rm` answered nothing: with no operand the loop below ran zero
+     * times and the command exited 0, so a script whose variable expanded
+     * empty believed it had deleted something. POSIX singles this case out:
+     * without -f it is an error, with -f it stays silent and successful. */
+    if pc == 0 {
+        if force {
+            return 0;
+        }
+        puts(out, "rm: missing operand\n");
+        return 1;
     }
     let mut status = 0;
     for pi in 0..pc {
@@ -950,25 +999,49 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 }
             }
             Some(st) if st.mode == fs::MODE_DIR && !recursive => {
-                /* -f suppresses "no such file", not "this is a directory":
-                 * `rm -f /temp` used to exit 0 with no output while the
-                 * directory was still there, so a clean-up loop believed it
-                 * had removed everything it was pointed at. */
-                puts(out, "rm: cannot remove '");
-                putb(out, paths[pi]);
-                puts(out, "': is a directory (use -r)\n");
-                status = 1;
+                if dir_ok {
+                    /* `-d` turns rm into rmdir for this operand: the kernel
+                     * unlink refuses a non-empty directory, so an empty one
+                     * goes and anything else is reported without touching the
+                     * contents. -f does not soften that (it only silences
+                     * "no such file"), same as coreutils. */
+                    if fs::unlink(ap) {
+                        if verbose {
+                            puts(out, "removed directory '");
+                            putb(out, paths[pi]);
+                            puts(out, "'\n");
+                        }
+                    } else {
+                        puts(out, "rm: cannot remove '");
+                        putb(out, paths[pi]);
+                        puts(out, "': Directory not empty\n");
+                        status = 1;
+                    }
+                } else {
+                    /* -f suppresses "no such file", not "this is a directory":
+                     * `rm -f /temp` used to exit 0 with no output while the
+                     * directory was still there, so a clean-up loop believed it
+                     * had removed everything it was pointed at. */
+                    puts(out, "rm: cannot remove '");
+                    putb(out, paths[pi]);
+                    puts(out, "': is a directory (use -r)\n");
+                    status = 1;
+                }
             }
             _ => {
                 if recursive {
-                    remove_recursive("rm", shell, ap, paths[pi], out, &mut status);
-                } else if !fs::unlink(ap) {
-                    if !force {
-                        puts(out, "rm: cannot remove: ");
+                    remove_recursive("rm", shell, ap, paths[pi], out, &mut status, verbose);
+                } else if fs::unlink(ap) {
+                    if verbose {
+                        puts(out, "removed '");
                         putb(out, paths[pi]);
-                        putc(out, b'\n');
-                        status = 1;
+                        puts(out, "'\n");
                     }
+                } else if !force {
+                    puts(out, "rm: cannot remove: ");
+                    putb(out, paths[pi]);
+                    putc(out, b'\n');
+                    status = 1;
                 }
             }
         }
@@ -1410,7 +1483,7 @@ fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out:
         return false;
     }
     if is_dir {
-        remove_recursive("mv", shell, src_ap, src_disp, out, &mut bad);
+        remove_recursive("mv", shell, src_ap, src_disp, out, &mut bad, false);
         return bad == 0;
     }
     if !fs::unlink(src_ap) {
