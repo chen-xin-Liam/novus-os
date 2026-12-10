@@ -3,6 +3,11 @@
  */
 #include "iso9660.h"
 
+/* One line per boot per failure kind: a caller (shell `ls`, the installer)
+ * may retry a damaged directory many times, and a disc that cannot be read
+ * must not flood the serial log. */
+static UINT32 iso_reported;
+
 static UINT32 le32(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
          ((UINT32)p[3] << 24);
@@ -63,7 +68,14 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
   fs->spb = blkdev_sectors_per_block(dev);
-  if (fs->spb == 0u || fs->spb > BLKDEV_BLOCK_MAX / 512u) {
+  /* Every extent is addressed in 2048-byte logical sectors, and
+   * dev_read_bytes() rounds a byte offset down to a device block with a
+   * bit mask - which is only "round down" when the block is a power of two
+   * number of 512-byte sectors. A three-sector block would silently read a
+   * block that is not the one holding the bytes asked for. */
+  if (fs->spb == 0u || (fs->spb & (fs->spb - 1u)) != 0u ||
+      fs->spb > BLKDEV_BLOCK_MAX / 512u) {
+    kputs("[ISO9660] device block size is not a power-of-two multiple of 512\n");
     return -1;
   }
   for (lba = 16u; lba < 48u; lba++) {
@@ -137,6 +149,12 @@ static void decode_name(iso9660_fs_t *fs, const UINT8 *id, UINT32 len,
   if (n >= 2u && out[n - 2u] == ';' && out[n - 1u] == '1') {
     n -= 2u;
   }
+  /* A primary name with no extension is "README.;1": dropping the version
+   * leaves a trailing dot, and a lookup for "README" then missed the file.
+   * Joliet keeps whatever the disc builder wrote, dots included. */
+  if (fs->joliet == 0u && n > 1u && out[n - 1u] == '.') {
+    n--;
+  }
   out[n] = '\0';
 }
 
@@ -145,6 +163,8 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   UINT32 lba;
   UINT32 total;
   UINT32 s;
+  UINT32 mark;
+  int    rc = 0;
 
   if (dir == 0u || dir >= ISO9660_MAX_NODES || !fs->nodes[dir].used ||
       !fs->nodes[dir].is_dir) {
@@ -153,17 +173,18 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   if (fs->nodes[dir].scanned != 0u) {
     return 0;
   }
-  fs->nodes[dir].scanned = 1u;
+  mark = fs->used_nodes;
   lba = fs->nodes[dir].lba;
   total = (fs->nodes[dir].size + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
   if (total == 0u) {
     total = 1u;
   }
-  for (s = 0; s < total; s++) {
+  for (s = 0; s < total && rc == 0; s++) {
     UINT32 off = 0;
 
     if (read_sector(fs, lba + s, sec) != 0) {
-      return -1;
+      rc = -1;
+      break;
     }
     while (off + 33u <= ISO9660_SECTOR) {
       UINT32       rec = sec[off];
@@ -178,11 +199,16 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       if (rec == 0u) {
         break; /* rest of this sector is padding */
       }
+      /* A record that runs past the sector, or one shorter than the fixed
+       * header, means the directory is damaged. Stopping here and reporting
+       * success would hand the caller a listing that looks complete. */
       if (rec < 33u || off + rec > ISO9660_SECTOR) {
+        rc = -1;
         break;
       }
       nlen = sec[off + 32u];
-      if (off + 33u + nlen > ISO9660_SECTOR) {
+      if (nlen == 0u || off + 33u + nlen > ISO9660_SECTOR) {
+        rc = -1;
         break;
       }
       if (nlen == 1u && (sec[off + 33u] == 0x00u ||
@@ -194,26 +220,51 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       size = le32(sec + off + 10u);
       flags = sec[off + 25u];
       decode_name(fs, sec + off + 33u, nlen, name);
-      if (name[0] != '\0' && fs->used_nodes < ISO9660_MAX_NODES) {
-        ino = fs->used_nodes++;
-        nd = &fs->nodes[ino];
-        nd->used = 1u;
-        nd->parent = dir;
-        nd->lba = extent;
-        nd->size = size;
-        nd->is_dir = (UINT8)((flags & 0x02u) != 0u);
-        nd->scanned = 0u;
-        {
-          UINTN k;
-          for (k = 0; k + 1u < sizeof(nd->name) && name[k] != '\0'; k++) {
-            nd->name[k] = name[k];
-          }
-          nd->name[k] = '\0';
+      if (name[0] == '\0') {
+        rc = -1;
+        break;
+      }
+      if (fs->used_nodes >= ISO9660_MAX_NODES) {
+        rc = -2;
+        break;
+      }
+      ino = fs->used_nodes++;
+      nd = &fs->nodes[ino];
+      nd->used = 1u;
+      nd->parent = dir;
+      nd->lba = extent;
+      nd->size = size;
+      nd->is_dir = (UINT8)((flags & 0x02u) != 0u);
+      nd->scanned = 0u;
+      {
+        UINTN k;
+        for (k = 0; k + 1u < sizeof(nd->name) && name[k] != '\0'; k++) {
+          nd->name[k] = name[k];
         }
+        nd->name[k] = '\0';
       }
       off += rec;
     }
   }
+  if (rc != 0) {
+    /* A half-read directory is not a directory. Roll back every node this
+     * attempt created and leave the directory unscanned, so the next lookup
+     * re-reads it from the disc instead of answering from a truncated
+     * listing for the rest of the boot. */
+    UINT32 i;
+
+    for (i = mark; i < fs->used_nodes; i++) {
+      memset(&fs->nodes[i], 0, sizeof(fs->nodes[i]));
+    }
+    fs->used_nodes = mark;
+    if (iso_reported < 8u) {
+      iso_reported++;
+      kputs(rc == -2 ? "[ISO9660] node table full, directory listing rejected\n"
+                     : "[ISO9660] directory record damaged, listing rejected\n");
+    }
+    return -1;
+  }
+  fs->nodes[dir].scanned = 1u;
   return 0;
 }
 
