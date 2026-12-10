@@ -17,6 +17,45 @@ fn is_var_char(c: u8) -> bool {
         || c == b'_'
 }
 
+/// Bytes a backslash may escape inside double quotes (POSIX 2.2.3). The shell
+/// has no backtick substitution yet, but the list is kept complete so adding
+/// it later does not have to touch the quoting rule as well.
+fn is_dq_escape(c: u8) -> bool {
+    c == b'$' || c == b'`' || c == b'"' || c == b'\\'
+}
+
+/// Append the decimal form of `v`; `$?` expands through this.
+fn push_int(
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    v: i32,
+    quoted: bool,
+) {
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    let mut mag = v as i64;
+    if mag < 0 {
+        mag = -mag;
+    }
+    if mag == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while mag > 0 {
+        tmp[n] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        n += 1;
+    }
+    if v < 0 {
+        push_char(w, q, wlen, b'-', quoted);
+    }
+    while n > 0 {
+        n -= 1;
+        push_char(w, q, wlen, tmp[n], quoted);
+    }
+}
+
 fn push_bytes(scratch: &mut [u8], spos: &mut usize, b: &[u8]) -> (usize, usize) {
     let start = *spos;
     let mut k = 0;
@@ -249,12 +288,22 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
                 continue;
-            } else if c == b'\\' && i + 1 < len {
+            } else if c == b'\\' && i + 1 < len && seg[i + 1] == b'\n' {
+                /* Backslash-newline is a line continuation: both bytes go,
+                 * even between double quotes (POSIX 2.2.3). */
+                i += 2;
+                in_word = true;
+                continue;
+            } else if c == b'\\' && i + 1 < len && is_dq_escape(seg[i + 1]) {
                 push_char(&mut w, &mut q, &mut wlen, seg[i + 1], true);
                 i += 2;
                 in_word = true;
                 continue;
             } else {
+                /* Every other backslash between double quotes is a literal
+                 * backslash. Eating it for any following byte turned
+                 * `echo "C:\Users"` into `C:Users` and `echo "a\bc"` into
+                 * `abc`, which is not what a POSIX shell does. */
                 push_char(&mut w, &mut q, &mut wlen, c, true);
                 in_word = true;
             }
@@ -295,6 +344,11 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             }
             i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, false);
             in_word = true;
+            continue;
+        }
+        if c == b'\\' && i + 1 < len && seg[i + 1] == b'\n' {
+            /* Line continuation outside quotes: drop the pair. */
+            i += 2;
             continue;
         }
         if c == b'\\' && i + 1 < len {
@@ -428,6 +482,13 @@ fn expand_var(
 ) -> usize {
     let mut j = i + 1;
     let len = seg.len();
+    if j < len && seg[j] == b'?' {
+        /* `$?` is the exit status of the last command. It used to come out
+         * as a literal `$?` because `?` is not a variable-name byte, so
+         * `cmd; echo $?` - the one idiom every script uses - printed `$?`. */
+        push_int(w, q, wlen, shell.last, quoted);
+        return j + 1;
+    }
     while j < len && is_var_char(seg[j]) {
         j += 1;
     }
