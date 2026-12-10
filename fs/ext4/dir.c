@@ -466,6 +466,11 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
       return -1;
     }
     dir.size = (UINT64)(nblocks + 1u) * fs->block_size;
+    /* The new block belongs to the directory inode, and i_blocks is what says
+     * so: growing only i_size left every multi-block directory reporting one
+     * block less than it owned, which e2fsck corrects as "i_blocks is N,
+     * should be M". */
+    dir.blocks += fs->block_size / 512u;
     if (ext4_inode_write(fs, dir_ino, &dir) != 0) {
       return -1;
     }

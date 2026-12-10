@@ -154,6 +154,9 @@ int main(void) {
   CHECK(rd32(in.i_block + 12) == 0u);
   CHECK(rd32(in.i_block + 16) == 200u);
   CHECK(rd16(in.i_block + 20) == 0u);
+  /* One leaf block now belongs to the inode, so i_blocks has to count it -
+   * once. Every leaf counted twice makes e2fsck rewrite the field. */
+  CHECK(in.blocks == fs.block_size / 512u);
 
   /* The leaf kept every run, in order, with the new one last. */
   CHECK(rd16(medium[200] + 0) == EXT4_EXTENT_MAGIC);
@@ -195,6 +198,50 @@ int main(void) {
 
     CHECK(ext4_map_block(&fs, &in, 5, &phys) == 1);
     CHECK(phys == 105u);
+  }
+
+  /* A depth-1 inode whose one leaf is completely full. The next run cannot
+   * go into that leaf, so a second leaf is allocated and the inode's index
+   * grows to two entries. i_blocks must grow by exactly one block: the
+   * promotion path used to add it twice, and a fragmented file then claimed
+   * a block it did not own. */
+  {
+    ext4_inode_t in2;
+    UINT8       *r2 = in2.i_block;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+
+    memset(&in2, 0, sizeof(in2));
+    wr16(r2 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r2 + 2, 1);
+    wr16(r2 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r2 + 6, 1); /* depth 1: i_block holds index entries */
+    wr32(r2 + 8, 3u); /* generation */
+    wr32(r2 + 12, 0u); /* the leaf's first logical block */
+    wr32(r2 + 16, 300u); /* the leaf's physical block */
+    wr16(r2 + 20, 0u);
+    memset(medium[300], 0, fs.block_size);
+    wr16(medium[300] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[300] + 2, (UINT16)leaf_max);
+    wr16(medium[300] + 4, (UINT16)leaf_max);
+    wr16(medium[300] + 6, 0);
+    for (i = 0; i < leaf_max; i++) {
+      put_extent(medium[300], i, i, 1, 1000u + i);
+    }
+    in2.blocks = fs.block_size / 512u; /* the leaf it already has */
+    in2.size = (UINT64)leaf_max * fs.block_size;
+
+    allocs = 0;
+    rc = ext4_add_extent(&fs, 2, &in2, leaf_max, 1, 5000u);
+    CHECK(rc == 0);
+    CHECK(allocs == 1);
+    CHECK(in2.blocks == 2u * (fs.block_size / 512u));
+    CHECK(rd16(in2.i_block + 2) == 2);
+    {
+      UINT64 phys = 0;
+
+      CHECK(ext4_map_block(&fs, &in2, leaf_max, &phys) == 1);
+      CHECK(phys == 5000u);
+    }
   }
 
   /* Put the inode where the reader looks for it - block 10, offset 0, laid

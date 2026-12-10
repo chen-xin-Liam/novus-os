@@ -359,14 +359,16 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
         (void)ext4_free_block(fs, fresh);
         return -1;
       }
+      /* The new leaf is a block of the file as much as its data is. It is
+       * counted once, above: the same line used to run again after the index
+       * entry was written, so a file that needed a second leaf reported one
+       * block more than it owned and e2fsck had to correct i_blocks. */
       in->blocks += fs->block_size / 512u;
       slot = root + 12u + entries * 12u;
       ext4_wr32(slot + 0, lblk);
       ext4_wr32(slot + 4, (UINT32)(fresh & 0xFFFFFFFFu));
       ext4_wr16(slot + 8, (UINT16)(fresh >> 32));
       ext4_wr16(root + 2, (UINT16)(entries + 1u));
-      /* The promoted leaf is a block of the file as much as its data is. */
-      in->blocks += fs->block_size / 512u;
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }
