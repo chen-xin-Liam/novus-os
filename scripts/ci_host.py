@@ -21,6 +21,7 @@ OPTIONAL_SHELL = (
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
+    "novu-bank-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

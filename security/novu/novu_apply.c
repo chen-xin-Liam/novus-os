@@ -250,6 +250,43 @@ static INT32 capture(vfs_fs_t *fs, const novus_update_header_t *h,
     return NOVU_APPLY_OK;
 }
 
+static UINT64 blocks_for(UINT64 bytes) {
+    return (bytes + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;
+}
+
+/* Blocks the manifest still needs on top of the backup bank.
+ *
+ * Writing the bank first and only then running out of room is the worst order
+ * on the 8 MiB system volume: the payload stops half-applied, the undo bank
+ * already owns a megabyte, and the restore itself has nowhere to put the old
+ * bytes. The old check only asked whether the bank fit, so a payload of up to
+ * the package limit went in unchecked.
+ *
+ * A file that is rewritten keeps the blocks its current copy already holds -
+ * replace_file() overwrites in place - so only the growth counts; a path that
+ * does not exist yet needs its whole size. Two blocks of slack per entry cover
+ * the directory entry, the inode record and a possible extra tail block when
+ * the new size is an exact multiple of the block size. */
+static void payload_blocks(vfs_fs_t *fs, const novus_manifest_entry_t *entries,
+                           UINT32 count, UINT64 *out) {
+    UINT64 need = 0u;
+
+    for (UINT32 i = 0u; i < count; i++) {
+        UINT64 old = 0u, size, fresh, kept;
+        UINT16 mode;
+        UINT32 ino;
+
+        if (entries[i].op != NOVU_MANIFEST_PUT) continue;
+        ino = vfs_lookup_path(fs, entries[i].dst);
+        if (ino != 0u && fs->stat(fs, ino, &size, &mode) == 0 && mode == VFS_MODE_FILE)
+            old = size;
+        fresh = blocks_for(entries[i].len);
+        kept = blocks_for(old);
+        need += (fresh > kept ? fresh - kept : 0u) + 2u;
+    }
+    *out = need;
+}
+
 static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
                             const UINT8 *pkg, backup_t *backup) {
     novus_manifest_entry_t entries[NOVU_QUEUE_MAX];
@@ -273,9 +310,14 @@ static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
      * beside its own dead predecessor and a tight volume reports ENOSPC in
      * the middle of the write. */
     if (remove_file(fs, g_banks[slot]) != 0) return NOVU_APPLY_EIO;
+    /* Both halves of the update have to fit before either is written: the
+     * bank, then every byte the manifest still puts into the tree. Asking only
+     * about the bank let a full-size payload start on a volume that could not
+     * hold it and fail halfway, with the undo bank already resident. */
+    UINT64 payload = 0u;
+    payload_blocks(fs, entries, (UINT32)count, &payload);
     if (novusfs_balloc_free_count((novusfs_fs_t *)fs->ctx) <
-        (sizeof(*backup) + backup->bytes + NOVUSFS_BLOCK_SIZE - 1u) /
-                NOVUSFS_BLOCK_SIZE + 8u)
+        blocks_for(sizeof(*backup) + backup->bytes) + payload + 8u)
         return NOVU_APPLY_EFULL;
     if (replace_file(fs, g_banks[slot], (const UINT8 *)backup,
                      (UINT32)sizeof(*backup) + backup->bytes) != 0)
