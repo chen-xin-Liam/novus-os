@@ -1,0 +1,498 @@
+/*
+ * Host-side check for the back-end slots behind the mount table.
+ *
+ * kernel/mountcfg.c hands every mounted volume a fixed back-end slot
+ * (g_fat[], g_ext4[], g_novus[], ... MOUNTCFG_PER_KIND of each) and the
+ * slot was never returned: the counters only ever grew. Two consequences,
+ * both reachable from the shell:
+ *
+ *   - `mount /media/usb0 usb0 fat`, `umount /media/usb0`, then mounting the
+ *     same stick again worked once more and then failed for the rest of the
+ *     boot - two slots per filesystem type, no reuse. A stick could be
+ *     plugged in and out twice, and then nothing of that type mounted again
+ *     until reboot;
+ *   - the volume behind an `umount` was never detached, so its cached blocks
+ *     were never flushed or released either;
+ *   - and running out of slots came back as a bare -1, so `mount` said
+ *     "failed" with no hint whether the media or the system was at fault.
+ *
+ * The real kernel/mountcfg.c and fs/vfs_mount.c are compiled here; only the
+ * block layer and the five back ends are stubbed, and the stubs record
+ * whether the volume was really released on umount.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "kernel.h"
+#include "blkdev.h"
+#include "vfs.h"
+#include "vfs_mount.h"
+#include "mountcfg.h"
+#include "fat.h"
+#include "iso9660.h"
+#include "ntfs.h"
+#include "ext4.h"
+#include "exfat/exfat.h"
+
+static int checks, failures;
+
+#define CHECK(c) do { \
+  checks++; \
+  if (!(c)) { \
+    fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); \
+    failures++; \
+  } \
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/* Captured kernel log, so "no free fat slot" is an assertion          */
+/* ------------------------------------------------------------------ */
+
+static char   g_log[8192];
+static size_t g_log_len;
+
+static void log_reset(void) {
+  g_log_len = 0;
+  g_log[0] = '\0';
+}
+
+void kputs(const char *s) {
+  size_t n = (s != NULL) ? strlen(s) : 0u;
+
+  if (g_log_len + n + 1u >= sizeof(g_log)) {
+    n = sizeof(g_log) - g_log_len - 1u;
+  }
+  if (n > 0u) {
+    memcpy(g_log + g_log_len, s, n);
+    g_log_len += n;
+    g_log[g_log_len] = '\0';
+  }
+}
+
+void kputs_dec(UINT64 v) {
+  char b[24];
+  snprintf(b, sizeof(b), "%llu", (unsigned long long)v);
+  kputs(b);
+}
+
+void kputs_hex(UINT64 v) {
+  char b[24];
+  snprintf(b, sizeof(b), "%llx", (unsigned long long)v);
+  kputs(b);
+}
+
+static int log_has(const char *needle) {
+  return strstr(g_log, needle) != NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Block layer                                                         */
+/* ------------------------------------------------------------------ */
+
+static blkdev_t g_usb0;
+static blkdev_t g_usb1;
+static blkdev_t g_disk0;
+
+static void dev_init(blkdev_t *d, const char *name) {
+  memset(d, 0, sizeof(*d));
+  d->name = name;
+  d->sector_count = 4096u;
+  d->block_size = 512u;
+}
+
+static int dev_read_stub(void *ctx, UINT64 sector, UINTN count, void *buf) {
+  (void)ctx;
+  (void)sector;
+  (void)count;
+  if (buf != NULL) {
+    memset(buf, 0, count * 512u);
+  }
+  return 0;
+}
+
+blkdev_t *blkdev_get_by_name(const char *name) {
+  if (name == NULL) {
+    return NULL;
+  }
+  if (strcmp(name, "usb0") == 0) return &g_usb0;
+  if (strcmp(name, "usb1") == 0) return &g_usb1;
+  if (strcmp(name, "disk0") == 0) return &g_disk0;
+  return NULL;
+}
+
+UINTN blkdev_count(void) { return 0u; }
+
+blkdev_t *blkdev_get_at(UINTN index) {
+  (void)index;
+  return NULL;
+}
+
+int blkdev_read(blkdev_t *dev, UINT64 sector, UINTN count, void *buf) {
+  (void)dev;
+  return dev_read_stub(NULL, sector, count, buf);
+}
+
+int blkdev_write(blkdev_t *dev, UINT64 sector, UINTN count, const void *buf) {
+  (void)dev;
+  (void)sector;
+  (void)count;
+  (void)buf;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* VFS root the mount table resolves against                           */
+/* ------------------------------------------------------------------ */
+
+static UINT32 root_lookup(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  (void)fs;
+  (void)dir;
+  (void)name;
+  return 0u;
+}
+
+static INT64 root_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
+                       UINT32 len) {
+  (void)fs;
+  (void)ino;
+  (void)off;
+  (void)buf;
+  (void)len;
+  return -1;
+}
+
+static int root_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
+  (void)fs;
+  (void)ino;
+  (void)size;
+  (void)mode;
+  return -1;
+}
+
+static vfs_fs_t g_root;
+
+vfs_fs_t *vfs_root(void) {
+  return &g_root;
+}
+
+UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
+  (void)fs;
+  (void)path;
+  return 0u;
+}
+
+int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count) {
+  (void)fs;
+  (void)ino;
+  if (count != NULL) {
+    *count = 0u;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Back ends (stubs that only record what the mount table asked of    */
+/* them)                                                              */
+/* ------------------------------------------------------------------ */
+
+static int fat_mounts, fat_unmounts;
+static int fat_mount_result;          /* 0 = success */
+static int iso_mounts, iso_unmounts;
+static int novus_mounts, novus_unmounts;
+static int novus_syncs;
+static int novus_mount_result;
+static int ext4_mounts, ext4_unmounts;
+static int ntfs_mounts, ntfs_unmounts;
+static int exfat_mounts;
+
+int fat_mount(fat_fs_t *fs, blkdev_t *dev) {
+  fat_mounts++;
+  if (fat_mount_result != 0) {
+    return -1;
+  }
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->mounted = 1u;
+  return 0;
+}
+
+void fat_unmount(fat_fs_t *fs) {
+  fat_unmounts++;
+  if (fs != NULL) {
+    fs->mounted = 0u;
+    fs->dev = NULL;
+  }
+}
+
+void fat_vfs_init(vfs_fs_t *view, fat_fs_t *fs) {
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_FAT;
+  view->ctx = fs;
+  view->root = 0u;
+  view->readonly = 1u;
+}
+
+int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
+  iso_mounts++;
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->mounted = 1u;
+  return 0;
+}
+
+void iso9660_unmount(iso9660_fs_t *fs) {
+  iso_unmounts++;
+  if (fs != NULL) {
+    fs->mounted = 0u;
+    fs->dev = NULL;
+  }
+}
+
+void iso9660_vfs_init(vfs_fs_t *view, iso9660_fs_t *fs) {
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_ISO9660;
+  view->ctx = fs;
+  view->root = 0u;
+  view->readonly = 1u;
+}
+
+static int novus_sync(vfs_fs_t *fs) {
+  (void)fs;
+  novus_syncs++;
+  return 0;
+}
+
+int novusfs_mount(novusfs_fs_t *fs, blkdev_t *dev) {
+  novus_mounts++;
+  if (novus_mount_result != 0) {
+    return -1;
+  }
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->mounted = 1;
+  fs->wal_bytes = 64u * 4096u;
+  return 0;
+}
+
+void novusfs_unmount(novusfs_fs_t *fs) {
+  novus_unmounts++;
+  if (fs != NULL) {
+    memset(fs, 0, sizeof(*fs));
+  }
+}
+
+void vfs_novusfs_init(vfs_fs_t *view, novusfs_fs_t *fs) {
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_NOVUSFS;
+  view->ctx = fs;
+  view->root = 1u;
+  view->persistent = 1u;
+  view->sync = novus_sync;
+}
+
+int ext4_probe(blkdev_t *dev) { (void)dev; return 0; }
+
+int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
+  ext4_mounts++;
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->mounted = 1;
+  return 0;
+}
+
+void ext4_unmount(ext4_fs_t *fs) {
+  ext4_unmounts++;
+  if (fs != NULL) {
+    fs->mounted = 0;
+  }
+}
+
+void ext4_vfs_init(vfs_fs_t *view, ext4_fs_t *fs) {
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_EXT4;
+  view->ctx = fs;
+  view->root = 2u;
+}
+
+int ntfs_probe(blkdev_t *dev) { (void)dev; return 0; }
+
+int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
+  ntfs_mounts++;
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->mounted = 1u;
+  return 0;
+}
+
+void ntfs_unmount(ntfs_fs_t *fs) {
+  ntfs_unmounts++;
+  if (fs != NULL) {
+    fs->mounted = 0u;
+  }
+}
+
+void ntfs_vfs_init(vfs_fs_t *view, ntfs_fs_t *fs) {
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_NTFS;
+  view->ctx = fs;
+  view->root = 5u;
+}
+
+int exfat_probe(blkdev_t *dev) { (void)dev; return 0; }
+
+int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
+  exfat_mounts++;
+  memset(fs, 0, sizeof(*fs));
+  fs->dev = dev;
+  fs->used = 1;
+  memset(view, 0, sizeof(*view));
+  view->kind = VFS_KIND_EXFAT;
+  view->ctx = fs;
+  view->root = 0u;
+  view->readonly = 1u;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+static const vfs_mount_t *mount_at(const char *path) {
+  return vfs_mount_find_path(path);
+}
+
+static void reset_all(void) {
+  /* The mount table has no public "clear" entry; each test umounts what it
+   * mounted, so only the counters and the log need resetting. */
+  log_reset();
+}
+
+int main(void) {
+  dev_init(&g_usb0, "usb0");
+  dev_init(&g_usb1, "usb1");
+  dev_init(&g_disk0, "disk0");
+  g_usb0.read = dev_read_stub;
+  g_usb1.read = dev_read_stub;
+  g_disk0.read = dev_read_stub;
+  memset(&g_root, 0, sizeof(g_root));
+  g_root.kind = VFS_KIND_NOVUSFS;
+  g_root.root = 1u;
+  g_root.lookup = root_lookup;
+  g_root.read = root_read;
+  g_root.stat = root_stat;
+
+  /* 1. Mount, unmount, mount again: the slot has to come back. The old
+   *    counters allowed two mounts of a type per boot, so the third pass
+   *    failed even though nothing was mounted at that point. */
+  for (int i = 0; i < 4; i++) {
+    const vfs_mount_t *m;
+
+    reset_all();
+    CHECK(mountcfg_mount("/media/usb0", "usb0", "fat") == 0);
+    m = mount_at("/media/usb0");
+    CHECK(m != NULL);
+    CHECK(m != NULL && m->readonly == 1u);
+    CHECK(mountcfg_umount("/media/usb0") == 0);
+    CHECK(mount_at("/media/usb0") == NULL);
+    /* umount releases the volume instead of parking it for the rest of the
+     * boot: the back end must have been unmounted exactly once per cycle. */
+    CHECK(fat_unmounts == i + 1);
+  }
+  CHECK(fat_mounts == 4);
+
+  /* 2. Two different volumes of one type can be mounted at the same time,
+   *    and they get different back ends. */
+  reset_all();
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "fat") == 0);
+  CHECK(mountcfg_mount("/media/usb1", "usb1", "fat") == 0);
+  CHECK(mount_at("/media/usb0") != NULL && mount_at("/media/usb1") != NULL);
+  CHECK(mount_at("/media/usb0") != NULL && mount_at("/media/usb1") != NULL &&
+        mount_at("/media/usb0")->fs->ctx != mount_at("/media/usb1")->fs->ctx);
+
+  /* 3. A third one is refused, and the refusal says why. */
+  reset_all();
+  CHECK(mountcfg_mount("/disk0", "disk0", "fat") == -1);
+  CHECK(log_has("no free fat slot"));
+
+  /* 4. Releasing one of the two makes room again: the slot table tracks
+   *    live mounts, not a high-water mark. */
+  CHECK(mountcfg_umount("/media/usb0") == 0);
+  reset_all();
+  CHECK(mountcfg_mount("/disk0", "disk0", "fat") == 0);
+  CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(mountcfg_umount("/media/usb1") == 0);
+
+  /* 5. Mounting onto a mount point that is already taken is refused before
+   *    a back-end slot is touched, and the two volumes that are mounted stay
+   *    reachable afterwards. */
+  reset_all();
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "fat") == 0);
+  CHECK(mountcfg_mount("/media/usb0", "usb1", "fat") == -1);
+  CHECK(log_has("path is not a free mount point"));
+  CHECK(mount_at("/media/usb0") != NULL && mount_at("/media/usb1") == NULL);
+  CHECK(mountcfg_mount("/media/usb1", "usb1", "fat") == 0);
+  CHECK(mountcfg_umount("/media/usb1") == 0);
+  CHECK(mountcfg_umount("/media/usb0") == 0);
+
+  /* 6. A volume that fails to mount does not burn a slot either, and the
+   *    failure names the back end. */
+  reset_all();
+  fat_mount_result = -1;
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "fat") == -1);
+  CHECK(log_has("fat cannot mount"));
+  fat_mount_result = 0;
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "fat") == 0);
+  CHECK(mountcfg_mount("/media/usb1", "usb1", "fat") == 0);
+  CHECK(mountcfg_umount("/media/usb0") == 0);
+  CHECK(mountcfg_umount("/media/usb1") == 0);
+
+  /* 7. A writable back end is flushed before it is released: unmount drops
+   *    the cached blocks, so anything staged has to reach the medium first. */
+  reset_all();
+  CHECK(mountcfg_mount("/disk0", "disk0", "novusfs") == 0);
+  {
+    int syncs_before = novus_syncs;
+    int unmounts_before = novus_unmounts;
+    CHECK(mountcfg_umount("/disk0") == 0);
+    CHECK(novus_syncs == syncs_before + 1);
+    CHECK(novus_unmounts == unmounts_before + 1);
+  }
+  /* ... and the NovusFS slot serves the next mount, not just the second. */
+  CHECK(mountcfg_mount("/disk0", "disk0", "novusfs") == 0);
+  CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(mountcfg_mount("/disk1", "usb0", "novusfs") == 0);
+  CHECK(mountcfg_umount("/disk1") == 0);
+
+  /* 8. A NovusFS mount that fails is refused and gives its slot back. */
+  reset_all();
+  novus_mount_result = -1;
+  CHECK(mountcfg_mount("/disk0", "disk0", "novusfs") == -1);
+  CHECK(log_has("novusfs cannot mount"));
+  novus_mount_result = 0;
+  CHECK(mountcfg_mount("/disk0", "disk0", "novusfs") == 0);
+  CHECK(mountcfg_mount("/disk1", "disk1", "novusfs") == -1); /* unknown device */
+  CHECK(mountcfg_umount("/disk0") == 0);
+
+  /* 9. The other back ends are released the same way. */
+  reset_all();
+  CHECK(mountcfg_mount("/media/cdrom0", "usb0", "iso9660") == 0);
+  CHECK(mount_at("/media/cdrom0") != NULL && mount_at("/media/cdrom0")->readonly == 1u);
+  CHECK(mountcfg_umount("/media/cdrom0") == 0);
+  CHECK(iso_unmounts >= 1);
+  CHECK(mountcfg_mount("/disk0", "disk0", "ext4") == 0);
+  CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(ext4_unmounts >= 1);
+  CHECK(mountcfg_mount("/disk0", "disk0", "ntfs") == 0);
+  CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(ntfs_unmounts >= 1);
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "exfat") == 0);
+  CHECK(mountcfg_umount("/media/usb0") == 0);
+  CHECK(mountcfg_mount("/media/usb0", "usb0", "exfat") == 0);
+  CHECK(mountcfg_umount("/media/usb0") == 0);
+  CHECK(exfat_mounts == 2);
+
+  /* 10. Umounting something that is not mounted still refuses. */
+  CHECK(mountcfg_umount("/media/usb1") == -1);
+
+  printf("[MOUNTCFG-TEST] %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

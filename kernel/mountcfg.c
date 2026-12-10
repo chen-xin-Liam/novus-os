@@ -44,19 +44,33 @@ static UINTN       g_devmap_count;
 static cfg_entry_t g_entries[MOUNTCFG_MAX_ENTRIES];
 static UINT32      g_entry_count;
 
+/* Which file system a mount is. Declared here because the slot table
+ * below is indexed by it. */
+typedef enum {
+  FS_AUTO = 0,
+  FS_NOVUSFS,
+  FS_EXT4,
+  FS_NTFS,
+  FS_FAT,
+  FS_ISO9660,
+  FS_EXFAT
+} cfg_fs_kind_t;
+
 static vfs_fs_t     g_views[MOUNTCFG_SLOTS];
 static exfat_fs_t   g_exfat[MOUNTCFG_PER_KIND];
-static UINT32       g_used_exfat;
 static fat_fs_t     g_fat[MOUNTCFG_PER_KIND];
 static iso9660_fs_t g_iso[MOUNTCFG_PER_KIND];
 static novusfs_fs_t g_novus[MOUNTCFG_PER_KIND];
 static ext4_fs_t    g_ext4[MOUNTCFG_PER_KIND];
 static ntfs_fs_t    g_ntfs[MOUNTCFG_PER_KIND];
-static UINT32       g_used_fat;
-static UINT32       g_used_iso;
-static UINT32       g_used_novus;
-static UINT32       g_used_ext4;
-static UINT32       g_used_ntfs;
+
+/* One flag per (filesystem kind, back-end slot). These used to be
+ * free-running counters that only ever grew: mounting and unmounting one USB
+ * stick twice consumed both slots a type has, and every later mount of that
+ * type failed - silently, because mount_kind() had no message for it. A slot
+ * is held only while a mount uses it, so umount hands it back and the stick
+ * can be mounted again. */
+static UINT8 g_slot_used[FS_EXFAT + 1u][MOUNTCFG_PER_KIND];
 
 /* ------------------------------------------------------------------ */
 /* Small bounded string helpers (freestanding: no libc)                 */
@@ -295,16 +309,6 @@ static blkdev_t *find_dev(const char *logical) {
 /* Volume detection and mounting                                       */
 /* ------------------------------------------------------------------ */
 
-typedef enum {
-  FS_AUTO = 0,
-  FS_NOVUSFS,
-  FS_EXT4,
-  FS_NTFS,
-  FS_FAT,
-  FS_ISO9660,
-  FS_EXFAT
-} cfg_fs_kind_t;
-
 static cfg_fs_kind_t kind_from_name(const char *name) {
   if (c_eq(name, "novusfs")) return FS_NOVUSFS;
   if (c_eq(name, "ext4")) return FS_EXT4;
@@ -380,54 +384,158 @@ static vfs_fs_t *free_view(void) {
   return NULL;
 }
 
+/* Claim one back-end slot of `kind`. Returns 0 and the slot index, or -1
+ * when every slot of that kind is in use - reported, because "mount: failed"
+ * with no reason leaves the user guessing whether the stick or the system is
+ * at fault. */
+static int slot_take(cfg_fs_kind_t kind, UINT32 *idx) {
+  UINT32 i;
+
+  if (kind <= FS_AUTO || kind > FS_EXFAT || idx == NULL) {
+    return -1;
+  }
+  for (i = 0; i < MOUNTCFG_PER_KIND; i++) {
+    if (g_slot_used[kind][i] == 0u) {
+      g_slot_used[kind][i] = 1u;
+      *idx = i;
+      return 0;
+    }
+  }
+  kputs("[MOUNT] no free ");
+  kputs(kind_name(kind));
+  kputs(" slot\n");
+  return -1;
+}
+
+static void slot_put(cfg_fs_kind_t kind, UINT32 idx) {
+  if (kind > FS_AUTO && kind <= FS_EXFAT && idx < MOUNTCFG_PER_KIND) {
+    g_slot_used[kind][idx] = 0u;
+  }
+}
+
+/* The slot row a mounted view came from. */
+static cfg_fs_kind_t kind_of_view(const vfs_fs_t *view) {
+  switch (view->kind) {
+  case VFS_KIND_NOVUSFS: return FS_NOVUSFS;
+  case VFS_KIND_EXT4:    return FS_EXT4;
+  case VFS_KIND_NTFS:    return FS_NTFS;
+  case VFS_KIND_FAT:     return FS_FAT;
+  case VFS_KIND_ISO9660: return FS_ISO9660;
+  case VFS_KIND_EXFAT:   return FS_EXFAT;
+  default:               return FS_AUTO;
+  }
+}
+
+/* Detach a view's back end and hand its slot back.
+ *
+ * The sync comes first: unmount drops the cached blocks, so anything still
+ * staged has to reach the medium while the back end can still write. Then the
+ * back end is released and the slot returns to the free table, which is what
+ * lets the same stick be mounted again after `umount`. */
+static void backend_release(vfs_fs_t *view) {
+  UINT32        i;
+  cfg_fs_kind_t kind;
+
+  if (view == NULL || view->ctx == NULL) {
+    return;
+  }
+  if (view->sync != NULL) {
+    (VOID)view->sync(view);
+  }
+  kind = kind_of_view(view);
+  for (i = 0; i < MOUNTCFG_PER_KIND; i++) {
+    int hit = 0;
+
+    switch (kind) {
+    case FS_NOVUSFS:
+      hit = (view->ctx == (void *)&g_novus[i]);
+      if (hit) novusfs_unmount(&g_novus[i]);
+      break;
+    case FS_EXT4:
+      hit = (view->ctx == (void *)&g_ext4[i]);
+      if (hit) ext4_unmount(&g_ext4[i]);
+      break;
+    case FS_NTFS:
+      hit = (view->ctx == (void *)&g_ntfs[i]);
+      if (hit) ntfs_unmount(&g_ntfs[i]);
+      break;
+    case FS_FAT:
+      hit = (view->ctx == (void *)&g_fat[i]);
+      if (hit) fat_unmount(&g_fat[i]);
+      break;
+    case FS_ISO9660:
+      hit = (view->ctx == (void *)&g_iso[i]);
+      if (hit) iso9660_unmount(&g_iso[i]);
+      break;
+    case FS_EXFAT:
+      /* exFAT keeps no heap state (its node table lives inside the struct),
+       * so clearing it is the whole unmount. */
+      hit = (view->ctx == (void *)&g_exfat[i]);
+      if (hit) memset(&g_exfat[i], 0, sizeof(g_exfat[i]));
+      break;
+    default:
+      break;
+    }
+    if (hit) {
+      slot_put(kind, i);
+      return;
+    }
+  }
+}
+
 static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
                       cfg_fs_kind_t kind, int readonly) {
   vfs_fs_t *view = free_view();
+  UINT32    slot = 0;
 
   if (view == NULL || dev == NULL) {
     return -1;
   }
+  /* Claim the slot before the back end is initialised into it: writing over
+   * a slot another volume still owns would corrupt a live filesystem. */
+  if (slot_take(kind, &slot) != 0) {
+    return -1;
+  }
   switch (kind) {
   case FS_EXFAT:
-    if (g_used_exfat >= MOUNTCFG_PER_KIND ||
-        exfat_mount(view, &g_exfat[g_used_exfat], dev) != 0) return -1;
+    if (exfat_mount(view, &g_exfat[slot], dev) != 0) goto mount_failed;
     readonly = 1;
     break;
   case FS_FAT:
-    if (g_used_fat >= MOUNTCFG_PER_KIND) return -1;
-    if (fat_mount(&g_fat[g_used_fat], dev) != 0) return -1;
-    fat_vfs_init(view, &g_fat[g_used_fat++]);
+    if (fat_mount(&g_fat[slot], dev) != 0) goto mount_failed;
+    fat_vfs_init(view, &g_fat[slot]);
     readonly = 1;
     break;
   case FS_ISO9660:
-    if (g_used_iso >= MOUNTCFG_PER_KIND) return -1;
-    if (iso9660_mount(&g_iso[g_used_iso], dev) != 0) return -1;
-    iso9660_vfs_init(view, &g_iso[g_used_iso++]);
+    if (iso9660_mount(&g_iso[slot], dev) != 0) goto mount_failed;
+    iso9660_vfs_init(view, &g_iso[slot]);
     readonly = 1;
     break;
   case FS_NOVUSFS:
-    if (g_used_novus >= MOUNTCFG_PER_KIND) return -1;
-    if (novusfs_mount(&g_novus[g_used_novus], dev) != 0) return -1;
-    vfs_novusfs_init(view, &g_novus[g_used_novus++]);
+    if (novusfs_mount(&g_novus[slot], dev) != 0) goto mount_failed;
+    vfs_novusfs_init(view, &g_novus[slot]);
     break;
   case FS_EXT4:
-    if (g_used_ext4 >= MOUNTCFG_PER_KIND) return -1;
-    if (ext4_mount(&g_ext4[g_used_ext4], dev) != 0) return -1;
-    ext4_vfs_init(view, &g_ext4[g_used_ext4++]);
+    if (ext4_mount(&g_ext4[slot], dev) != 0) goto mount_failed;
+    ext4_vfs_init(view, &g_ext4[slot]);
     break;
   case FS_NTFS:
-    if (g_used_ntfs >= MOUNTCFG_PER_KIND) return -1;
-    if (ntfs_mount(&g_ntfs[g_used_ntfs], dev) != 0) return -1;
-    ntfs_vfs_init(view, &g_ntfs[g_used_ntfs++]);
+    if (ntfs_mount(&g_ntfs[slot], dev) != 0) goto mount_failed;
+    ntfs_vfs_init(view, &g_ntfs[slot]);
     break;
   default:
-    return -1;
+    goto mount_failed;
   }
   if (vfs_mount_add(path, view, logical, kind_name(kind), readonly) != 0) {
+    kputs("[MOUNT] mount point refused: ");
+    kputs(path);
+    kputs("\n");
+    /* The volume is mounted but unreachable: release it instead of holding
+     * the slot (and, for NovusFS, its buffers) for the rest of the boot. */
+    backend_release(view);
     memset(view, 0, sizeof(*view));
     return -1;
   }
-  if (kind == FS_EXFAT) g_used_exfat++;
   kputs("[MOUNT] ");
   kputs(path);
   kputs(" -> ");
@@ -436,6 +544,16 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
   kputs(kind_name(kind));
   kputs(readonly != 0 ? ", ro)\n" : ", rw)\n");
   return 0;
+
+mount_failed:
+  kputs("[MOUNT] ");
+  kputs(kind_name(kind));
+  kputs(" cannot mount ");
+  kputs(logical != NULL ? logical : "?");
+  kputs("\n");
+  slot_put(kind, slot);
+  memset(view, 0, sizeof(*view));
+  return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,10 +683,16 @@ int mountcfg_umount(const char *path) {
   if (vfs_mount_remove(path) != 0) {
     return -1;
   }
-  /* The view is reusable; the back-end slot stays alive until reboot, so
-   * no open descriptor can be left pointing at freed state. */
+  /* The mount is gone, so the back end behind it has no user left: flush it,
+   * release it and hand its slot back. Keeping the slot "alive until reboot"
+   * (the old behaviour) meant the second mount of the same filesystem type
+   * still worked but had to share the table with a volume nobody could reach
+   * any more - the third mount of that type failed, so a stick could be
+   * plugged in and out only twice per boot. */
   if (view != NULL) {
     UINT32 i;
+
+    backend_release(view);
     for (i = 0; i < MOUNTCFG_SLOTS; i++) {
       if (&g_views[i] == view) {
         memset(&g_views[i], 0, sizeof(g_views[i]));

@@ -26,7 +26,7 @@ OPTIONAL_SHELL = (
     "ntfs-index-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
-    "sched-selftest.sh", "iso9660-selftest.sh",
+    "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
