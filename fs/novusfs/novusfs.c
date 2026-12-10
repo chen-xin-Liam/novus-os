@@ -604,6 +604,35 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
 /* Data IO                                                             */
 /* ------------------------------------------------------------------ */
 
+/* Map one block of `in`, and report whether the mapping had to be created.
+ *
+ * novusfs_inode_bmap(alloc=1) only hands out a block number; the data block
+ * itself is not zeroed (unlike the indirect blocks, see inode.c). A partial
+ * write that lands in a brand new block used to copy the request into
+ * whatever the block held from its previous owner and then zero only the
+ * bytes *after* the request. The bytes before the write offset are inside the
+ * new file size and read back through the mapping instead of through the
+ * sparse-hole path, so a file written at offset 10 with 4 bytes reported 10
+ * bytes of somebody else's data as its own prefix. Asking the mapping first
+ * with alloc=0 tells the caller which case it is, and it costs one lookup
+ * because a hit returns before the allocator runs. */
+static UINT64 map_block(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 lblk,
+                        int *fresh) {
+  UINT64 blk = novusfs_inode_bmap(fs, in, lblk, 0);
+
+  if (blk != 0) {
+    if (fresh != NULL) {
+      *fresh = 0;
+    }
+    return blk;
+  }
+  blk = novusfs_inode_bmap(fs, in, lblk, 1);
+  if (blk != 0 && fresh != NULL) {
+    *fresh = 1;
+  }
+  return blk;
+}
+
 static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                         const void *data, UINT64 len, int replace_tail) {
   novusfs_inode_t in;
@@ -643,11 +672,12 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     UINT64 boff = pos % NOVUSFS_BLOCK_SIZE;
     UINT64 chunk = NOVUSFS_BLOCK_SIZE - boff;
     UINT64 blk;
+    int    fresh = 0;
 
     if (chunk > len - done) {
       chunk = len - done;
     }
-    blk = novusfs_inode_bmap(fs, &in, lblk, 1);
+    blk = map_block(fs, &in, lblk, &fresh);
     if (blk == 0) {
       kputs("[NOVS] write: bmap out of blocks\n");
       wal_abort(fs, txid);
@@ -656,6 +686,12 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     if (chunk == NOVUSFS_BLOCK_SIZE) {
       /* Whole block: no need to preserve previous contents. */
       memcpy(fs->blkbuf, src + done, chunk);
+    } else if (fresh != 0) {
+      /* Nothing in this block is part of the file yet: every byte outside the
+       * request - before it as well as after it - is a hole and has to read
+       * as zero. Reading the block would publish its previous contents. */
+      memset(fs->blkbuf, 0, NOVUSFS_BLOCK_SIZE);
+      memcpy(fs->blkbuf + boff, src + done, chunk);
     } else {
       UINT64 end;
       UINT64 tail;
@@ -760,17 +796,24 @@ int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     UINT64 boff = pos % NOVUSFS_BLOCK_SIZE;
     UINT64 chunk = NOVUSFS_BLOCK_SIZE - boff;
     UINT64 blk;
+    int    fresh = 0;
 
     if (chunk > len - done) {
       chunk = len - done;
     }
-    blk = novusfs_inode_bmap(fs, &in, lblk, 1);
+    blk = map_block(fs, &in, lblk, &fresh);
     if (blk == 0) {
 
       return -1;
     }
     if (chunk == NOVUSFS_BLOCK_SIZE) {
       memcpy(fs->blkbuf, src + done, chunk);
+    } else if (fresh != 0) {
+      /* Same reason as write_data(): a block that was only just allocated
+       * holds its predecessor's bytes, and the ones in front of the request
+       * are part of the file now. */
+      memset(fs->blkbuf, 0, NOVUSFS_BLOCK_SIZE);
+      memcpy(fs->blkbuf + boff, src + done, chunk);
     } else {
       UINT64 end = boff + chunk;
       if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
