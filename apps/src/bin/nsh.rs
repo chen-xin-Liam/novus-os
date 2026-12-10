@@ -836,6 +836,128 @@ fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: 
     }
 }
 
+/// One history step on the text console, redrawn through `con_recall()`.
+/// Shared by Up/Down (ESC[A/ESC[B) and ^P/^N so the two paths cannot drift.
+fn con_hist_step(
+    shell: &shell::Shell,
+    hist_idx: &mut usize,
+    up: bool,
+    input: &mut [u8; INPUT_MAX],
+    ilen: &mut usize,
+    icre: &mut usize,
+    pcols: usize,
+) {
+    let hlen = shell.history_len();
+    if up {
+        if hlen > 0 {
+            if *hist_idx > 0 {
+                *hist_idx -= 1;
+            }
+            if let Some(h) = shell.history(*hist_idx) {
+                con_recall(input, ilen, icre, h, pcols);
+            }
+        }
+    } else {
+        if *hist_idx < hlen {
+            *hist_idx += 1;
+        }
+        if *hist_idx >= hlen {
+            /* Past the newest entry: back to a blank line, as an editor
+             * leaves the draft. */
+            con_recall(input, ilen, icre, b"", pcols);
+        } else if let Some(h) = shell.history(*hist_idx) {
+            con_recall(input, ilen, icre, h, pcols);
+        }
+    }
+}
+
+/// One history step in the graphical terminal. Same walk as the text console;
+/// the whole row is repainted from `input`, so only the buffer and the caret
+/// move here. Shared by Up/Down and ^P/^N.
+fn hist_step(
+    shell: &shell::Shell,
+    hist_idx: &mut usize,
+    up: bool,
+    input: &mut [u8; INPUT_MAX],
+    ilen: &mut usize,
+    cursor: &mut usize,
+) {
+    let len = shell.history_len();
+    if up {
+        if len > 0 {
+            if *hist_idx > 0 {
+                *hist_idx -= 1;
+            }
+            if let Some(h) = shell.history(*hist_idx) {
+                let l = truncate_utf8(&h, INPUT_MAX);
+                input[..l].copy_from_slice(&h[..l]);
+                *ilen = l;
+                *cursor = l;
+            }
+        }
+    } else {
+        if *hist_idx < len {
+            *hist_idx += 1;
+        }
+        if *hist_idx >= len {
+            *ilen = 0;
+            *cursor = 0;
+        } else if let Some(h) = shell.history(*hist_idx) {
+            let l = truncate_utf8(&h, INPUT_MAX);
+            input[..l].copy_from_slice(&h[..l]);
+            *ilen = l;
+            *cursor = l;
+        }
+    }
+}
+
+/// Drop the codepoint at the caret, leaving the caret in place. Delete and ^D
+/// are the same edit, so both go through here.
+fn del_char_at(input: &mut [u8; INPUT_MAX], ilen: &mut usize, cursor: &mut usize) {
+    if *cursor < *ilen {
+        let end = next_char(&input[..*ilen], *cursor);
+        let cut = end - *cursor;
+        let mut i = *cursor;
+        while i + cut < *ilen {
+            input[i] = input[i + cut];
+            i += 1;
+        }
+        *ilen -= cut;
+    }
+}
+
+/// Drop the word before the caret plus the blanks between it and the caret
+/// (readline's unix-word-rubout), keeping everything from the caret on.
+fn kill_word_before(input: &mut [u8; INPUT_MAX], ilen: &mut usize, cursor: &mut usize) {
+    let mut from = *cursor;
+    while from > 0 {
+        let p = prev_char(&input[..*ilen], from);
+        if input[p] == b' ' || input[p] == b'\t' {
+            from = p;
+        } else {
+            break;
+        }
+    }
+    let mut start = from;
+    while start > 0 {
+        let p = prev_char(&input[..*ilen], start);
+        if input[p] == b' ' || input[p] == b'\t' {
+            break;
+        }
+        start = p;
+    }
+    if start < *cursor {
+        let cut = *cursor - start;
+        let mut i = start;
+        while i + cut < *ilen {
+            input[i] = input[i + cut];
+            i += 1;
+        }
+        *ilen -= cut;
+        *cursor = start;
+    }
+}
+
 /// Runs the shell over the text console, with no window manager. Chosen
 /// automatically when the WM port is absent (e.g. the "no desktop" boot
 /// option, which never initialises graphics and draws straight to the
@@ -943,28 +1065,15 @@ fn console_mode() -> ! {
                          * on the other end understood it, so the recall that
                          * nsh already had was unreachable without a desktop. */
                         b'A' | b'B' => {
-                            let hlen = shell.history_len();
-                            if b == b'A' {
-                                if hlen > 0 {
-                                    if hist_idx > 0 {
-                                        hist_idx -= 1;
-                                    }
-                                    if let Some(h) = shell.history(hist_idx) {
-                                        con_recall(&mut input, &mut ilen, &mut icre, h, pcols);
-                                    }
-                                }
-                            } else {
-                                if hist_idx < hlen {
-                                    hist_idx += 1;
-                                }
-                                if hist_idx >= hlen {
-                                    /* Past the newest entry: back to a blank
-                                     * line, as an editor leaves the draft. */
-                                    con_recall(&mut input, &mut ilen, &mut icre, b"", pcols);
-                                } else if let Some(h) = shell.history(hist_idx) {
-                                    con_recall(&mut input, &mut ilen, &mut icre, h, pcols);
-                                }
-                            }
+                            con_hist_step(
+                                &shell,
+                                &mut hist_idx,
+                                b == b'A',
+                                &mut input,
+                                &mut ilen,
+                                &mut icre,
+                                pcols,
+                            );
                         }
                         b'~' => match param {
                             3 => {
@@ -1106,6 +1215,61 @@ fn console_mode() -> ! {
                             }
                             con_redraw_tail(&input, ilen, icre, icre);
                         }
+                    }
+                    /* The control bytes below reached the shell and were dropped
+                     * here: only ^A/^C/^E/^K/^U/^W/Tab were wired up, so a
+                     * keyboard that has ^L for "clear", ^D for "delete the
+                     * character under the caret", ^N/^P for history or ^B/^F
+                     * for caret motion did nothing at all on a machine without
+                     * a desktop. The graphical terminal already had ^L; these
+                     * bring the two back to the same set. */
+                    0x0c => {
+                        /* ^L: wipe the screen, then repaint the prompt and the
+                         * line being edited. ESC[2J leaves the caret at the
+                         * top-left of the cleared screen, so the repaint is the
+                         * same sequence the shell writes at startup. */
+                        sys::console_write(b"\x1b[2J\x1b[H");
+                        sys::console_write(b"\x1b[36m");
+                        sys::console_write(&prompt[..plen]);
+                        sys::console_write(b"\x1b[0m");
+                        sys::console_write(&input[..ilen]);
+                        let back = con_chars(&input[icre..ilen]);
+                        if back > 0 {
+                            con_csi(back, b'D');
+                        }
+                    }
+                    0x04 => {
+                        /* ^D: delete the character at the caret. */
+                        if icre < ilen {
+                            let to = con_next_char(&input[..ilen], icre);
+                            con_remove_range(&mut input, &mut ilen, icre, to);
+                            con_redraw_tail(&input, ilen, icre, icre);
+                        }
+                    }
+                    0x02 | 0x06 => {
+                        /* ^B/^F: move the caret one character, which on this
+                         * console is an ESC[D / ESC[C away from the kernel. */
+                        let to = if b == 0x02 {
+                            con_prev_char(&input[..ilen], icre)
+                        } else {
+                            con_next_char(&input[..ilen], icre)
+                        };
+                        if to != icre {
+                            con_csi(1, if b == 0x02 { b'D' } else { b'C' });
+                            icre = to;
+                        }
+                    }
+                    0x0e | 0x10 => {
+                        /* ^N/^P: the same history walk as Down/Up. */
+                        con_hist_step(
+                            &shell,
+                            &mut hist_idx,
+                            b == 0x10,
+                            &mut input,
+                            &mut ilen,
+                            &mut icre,
+                            pcols,
+                        );
                     }
                     _ => {
                         if b >= 0x20 && ilen < INPUT_MAX {
@@ -1251,18 +1415,7 @@ fn window_mode() -> ! {
                         cursor = start;
                     }
                 }
-                KEY_DELETE => {
-                    if cursor < ilen {
-                        let end = next_char(&input[..ilen], cursor);
-                        let cut = end - cursor;
-                        let mut k = cursor;
-                        while k + cut < ilen {
-                            input[k] = input[k + cut];
-                            k += 1;
-                        }
-                        ilen -= cut;
-                    }
-                }
+                KEY_DELETE => del_char_at(&mut input, &mut ilen, &mut cursor),
                 KEY_LEFT => {
                     cursor = prev_char(&input[..ilen], cursor);
                 }
@@ -1271,32 +1424,9 @@ fn window_mode() -> ! {
                 }
                 KEY_HOME => cursor = 0,
                 KEY_END => cursor = ilen,
-                KEY_UP => {
-                    if shell.history_len() > 0 {
-                        if hist_idx > 0 {
-                            hist_idx -= 1;
-                        }
-                        if let Some(h) = shell.history(hist_idx) {
-                            let l = truncate_utf8(&h, INPUT_MAX);
-                            input[..l].copy_from_slice(&h[..l]);
-                            ilen = l;
-                            cursor = l;
-                        }
-                    }
-                }
+                KEY_UP => hist_step(&shell, &mut hist_idx, true, &mut input, &mut ilen, &mut cursor),
                 KEY_DOWN => {
-                    if hist_idx < shell.history_len() {
-                        hist_idx += 1;
-                    }
-                    if hist_idx >= shell.history_len() {
-                        ilen = 0;
-                        cursor = 0;
-                    } else if let Some(h) = shell.history(hist_idx) {
-                        let l = truncate_utf8(&h, INPUT_MAX);
-                        input[..l].copy_from_slice(&h[..l]);
-                        ilen = l;
-                        cursor = l;
-                    }
+                    hist_step(&shell, &mut hist_idx, false, &mut input, &mut ilen, &mut cursor)
                 }
                 KEY_TAB => {
                     /* Same completion table and the same word rules as the
@@ -1329,29 +1459,63 @@ fn window_mode() -> ! {
                             }
                         }
                     } else if (mods & MOD_CTRL) != 0 {
-                        if key == b'c' as u32 {
-                            let mut eb = [0u8; 200];
-                            let mut en = build_prompt(&shell, &mut eb);
-                            for k in 0..ilen {
-                                if en < 196 {
-                                    eb[en] = input[k];
-                                    en += 1;
+                        /* Only ^C and ^L were wired up here, so every other
+                         * readline binding the text console has did nothing in
+                         * the graphical terminal: ^A/^E/^K/^W/^U were dropped
+                         * and ^D inserted nothing either. Same set, same
+                         * semantics as console_mode(); the only difference is
+                         * that this terminal repaints the whole row from
+                         * `input` on the next frame instead of rewriting it
+                         * through ANSI escapes. */
+                        match key {
+                            k if k == b'c' as u32 => {
+                                let mut eb = [0u8; 200];
+                                let mut en = build_prompt(&shell, &mut eb);
+                                for k in 0..ilen {
+                                    if en < 196 {
+                                        eb[en] = input[k];
+                                        en += 1;
+                                    }
                                 }
+                                eb[en] = b'^';
+                                en += 1;
+                                eb[en] = b'C';
+                                en += 1;
+                                eb[en] = b'\n';
+                                en += 1;
+                                for k in 0..en {
+                                    scroll.push_byte(eb[k]);
+                                }
+                                ilen = 0;
+                                cursor = 0;
+                                hist_idx = shell.history_len();
                             }
-                            eb[en] = b'^';
-                            en += 1;
-                            eb[en] = b'C';
-                            en += 1;
-                            eb[en] = b'\n';
-                            en += 1;
-                            for k in 0..en {
-                                scroll.push_byte(eb[k]);
+                            k if k == b'l' as u32 => scroll.clear(),
+                            k if k == b'a' as u32 => cursor = 0,
+                            k if k == b'e' as u32 => cursor = ilen,
+                            k if k == b'k' as u32 => ilen = cursor,
+                            k if k == b'u' as u32 => {
+                                /* Kill to the caret, keeping the tail. */
+                                let cut = cursor;
+                                let mut i = 0usize;
+                                while i + cut < ilen {
+                                    input[i] = input[i + cut];
+                                    i += 1;
+                                }
+                                ilen -= cut;
+                                cursor = 0;
                             }
-                            ilen = 0;
-                            cursor = 0;
-                            hist_idx = shell.history_len();
-                        } else if key == b'l' as u32 {
-                            scroll.clear();
+                            k if k == b'w' as u32 => {
+                                kill_word_before(&mut input, &mut ilen, &mut cursor)
+                            }
+                            k if k == b'd' as u32 => del_char_at(&mut input, &mut ilen, &mut cursor),
+                            k if k == b'p' as u32 => {
+                                hist_step(&shell, &mut hist_idx, true, &mut input, &mut ilen, &mut cursor)
+                            }
+                            k if k == b'n' as u32 => {
+                                hist_step(&shell, &mut hist_idx, false, &mut input, &mut ilen, &mut cursor)
+                            }
+                            _ => {}
                         }
                     }
                 }
