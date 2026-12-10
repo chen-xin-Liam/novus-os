@@ -13,6 +13,7 @@
  */
 
 #include "usb.h"
+#include "usb_defer.h"
 #include "hid_boot.h"
 #include "uhci.h"
 #include "usblog.h"
@@ -515,80 +516,10 @@ static void hub_child_step(void);
 
 /* Transfer events that arrived on an endpoint we were not actively waiting for
  * (e.g. a HID report delivered while a disk read was draining the event ring)
- * are parked here so the HID poll can pick them up instead of losing them. */
-#define USB_DEFER_MAX 32u
-typedef struct {
-  UINT8  slot;    /* device slot: (dci, epid) alone is not unique - a keyboard
-                  * and a mouse both use endpoint 1 IN, so the pair matched two
-                  * different devices and one stole the other's report */
-  UINT8  dci;     /* doorbell DCI — primary key for lookup */
-  UINT8  epid;    /* USB endpoint number: must match device->hid_in_num for a
-                  * valid deferred entry. Prevents cross-talk between HID
-                  * interfaces on a shared xHCI event ring. */
-  UINT8  code;
-  UINT32 resid;
-  UINT8  valid;
-} usb_defer_t;
-static usb_defer_t g_defer[USB_DEFER_MAX];
-
-/* Park a transfer completion that arrived on an endpoint nobody is waiting on
- * right now; usb_hid_poll reclaims it later keyed by dci+epid.
- *
- * Both fields must match for a successful reclaim: dci identifies WHICH
- * endpoint the event belongs to (the doorbell target), and epid identifies
- * THE SAME ENDPOINT from the USB perspective (the raw endpoint number).
- * Storing both prevents one HID interface's deferred report from being
- * incorrectly claimed by another interface that happens to share a DCI
- * collision on a prior enumeration round, and from the race described in
- * the HID cross-talk bug where ep-A steals ep-B's event from the ring. */
-static void usb_defer_push(UINT8 slot, UINT8 dci, UINT8 epid, UINT8 code,
-                           UINT32 resid) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid == 0u) {
-      g_defer[k].slot = slot;
-      g_defer[k].dci = dci;
-      g_defer[k].epid = epid;
-      g_defer[k].code = code;
-      g_defer[k].resid = resid;
-      g_defer[k].valid = 1u;
-      return;
-    }
-  }
-}
-
-/* Reclaim a previously parked transfer for endpoint dci whose epid also
- * matches. Returns 1 on success; 0 if no matching entry was found. */
-static int usb_defer_take(UINT8 slot, UINT8 dci, UINT8 epid, UINT8 *code_out,
-                          UINT32 *resid_out) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid != 0u && g_defer[k].slot == slot &&
-        g_defer[k].dci == dci && g_defer[k].epid == epid) {
-      *code_out = g_defer[k].code;
-      *resid_out = g_defer[k].resid;
-      g_defer[k].valid = 0u;
-      return 1;
-    }
-  }
-  return 0;
-}
-
-/* Throw away anything parked for one endpoint. Called before a fresh control
- * TD is published: a completion left behind by the previous attempt must not
- * be mistaken for the answer to the new request. */
-static void usb_defer_drop(UINT8 slot, UINT8 dci, UINT8 epid) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid != 0u && g_defer[k].slot == slot &&
-        g_defer[k].dci == dci && g_defer[k].epid == epid) {
-      g_defer[k].valid = 0u;
-    }
-  }
-}
+ * are parked here so the HID poll can pick them up instead of losing them. The
+ * table itself is in usb_defer.h so the host selftest can drive the same code
+ * without a controller. */
+static usb_defer_tbl_t g_defer;
 
 static inline void mfence(void) { __asm__ volatile("mfence" ::: "memory"); }
 
@@ -1147,7 +1078,7 @@ static int wait_cmd(usb_t *u, UINT32 *slot_out, const trb_t *cmd,
 
         g_ev_xfer++;
         if (epid != 0u) {
-          usb_defer_push((UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+          usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                          (UINT8)(epid >> 1),
                          (UINT8)((ev.p[2] >> 24) & 0xFFu),
                          ev.p[2] & 0xFFFFFFu);
@@ -1253,7 +1184,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
      * only at the live ring turns a delivered completion into "no event at
      * all", which is the reading that sent nine rounds of this driver
      * hunting a controller fault that was not there. */
-    if (usb_defer_take((UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
+    if (usb_defer_take(&g_defer, (UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
                        (UINT8)((ep == 0u) ? 0u : (ep >> 1)),
                        &dcode, &dresid)) {
       if (code_out != NULL) {
@@ -1330,7 +1261,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
         /* dci keys the parked transfer (the event's endpoint id is the
          * doorbell target), while the stored epid is the USB endpoint number
          * usb_hid_poll validates against; dci = 2 * number + direction. */
-        usb_defer_push((UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+        usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                        (UINT8)(epid >> 1),
                        (UINT8)((ev.p[2] >> 24) & 0xFFu),
                        ev.p[2] & 0xFFFFFFu);
@@ -1462,7 +1393,7 @@ static int ep0_wait_stopped(usb_t *u, UINT32 budget_ms) {
       if (epid != 1u || slot != (UINT32)u->slot) {
         /* Another endpoint, or another device on the same endpoint number.
          * Park it for its owner; it is not proof that this endpoint stopped. */
-        usb_defer_push((UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+        usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                        (UINT8)code, ev.p[2] & 0xFFFFFFu);
         continue;
       }
@@ -1636,7 +1567,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
   kputs("\n");
   /* A completion parked for EP0 by an earlier attempt is not the answer to
    * this request: drop it before the new TD becomes visible. */
-  usb_defer_drop((UINT8)u->slot, 1u, 0u);
+  usb_defer_drop(&g_defer, (UINT8)u->slot, 1u, 0u);
   if (u->ep0_idx >= USB_RING_TRBS - 1u) {
     ring_link(u->ep0, u->ep0_phys, u->ep0_cycle);
     u->ep0_idx = 0;
@@ -3617,7 +3548,7 @@ void usb_hid_poll(void) {
     /* hid_in_num is the USB endpoint number; hid_in_dci is the doorbell DCI
      * (= 2*ep + 1 for interrupt IN). Both are needed: dci keys the defer
      * buffer, epid validates that a deferred entry really belongs to us. */
-    if (usb_defer_take((UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
+    if (usb_defer_take(&g_defer, (UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
                        &resid)) {
       got = 1;
     } else {
@@ -3638,7 +3569,7 @@ void usb_hid_poll(void) {
              * EP1 IN, so without the slot one device's report is handed to the
              * other (observed as a mouse_move arriving as an 8-byte "keyboard"
              * report while the cursor never moved). */
-            usb_defer_push((UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+            usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                            (UINT8)((ev.p[2] >> 24) & 0xFFu),
                            ev.p[2] & 0xFFFFFFu);
           }
@@ -3748,6 +3679,12 @@ void usb_housekeeping(void) {
  * slot instead of burning one of the 16 entries for every plug cycle. */
 static void xhci_dev_release(usb_t *u) {
   if (u->hc != NULL && u->slot != 0u) {
+    /* Nothing will ever come back to collect a completion parked for this
+     * slot, and the slot number is handed to the next device that enumerates.
+     * Leaving the entries behind filled the deferral table for good after
+     * enough plug cycles: later pushes found it full and returned silently,
+     * and a live keyboard's reports were dropped on the floor. */
+    usb_defer_purge_slot(&g_defer, (UINT8)u->slot);
     if (cmd_submit(u, TRB_DISABLE_SLOT, 0u, 0u, 0u, u->slot, NULL) != 0) {
       /* The device is already off the bus; a slot that will not disable is
        * useless but not fatal, so report it once and carry on. */
@@ -5196,7 +5133,7 @@ int usb_init(void) {
       g_bn_c03++;
     }
   }
-  memset(g_defer, 0, sizeof(g_defer));
+  memset(&g_defer, 0, sizeof(g_defer));
   memset(g_ctrl_silent, 0, sizeof(g_ctrl_silent));
   memset(g_ctrl_silent_hits, 0, sizeof(g_ctrl_silent_hits));
   memset(g_ctrl_silent_mask, 0, sizeof(g_ctrl_silent_mask));
