@@ -2064,13 +2064,22 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
 /* `wc -l` is the way everyone asks "how many lines is this", but the command
  * had no option handling at all: `-l` fell through to the file loop and came
  * back as "no such file". Accept `-l`, `-w`, `-c` and their combinations; the
- * first flag seen turns the default all-three report into a selection. */
+ * first flag seen turns the default all-three report into a selection.
+ *
+ * `--` ends the options, as in every other nsh command that parses switches:
+ * without it `wc -l -- log` tried to open an operand literally named "--",
+ * printed "wc: --: no such file" and exited 1 after counting the real file, so
+ * a correct invocation looked like a failure to any `&&` chain. */
 fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
     let mut sel = WcSel { lines: true, words: true, bytes: true };
     let mut mask = 0u64;
     let mut explicit = false;
     for k in 1..cmd.argc.min(64) {
         let a = cmd.argv[k];
+        if a == b"--" {
+            mask |= 1u64 << k;
+            break;
+        }
         if a.len() < 2 || a[0] != b'-' {
             continue;
         }
@@ -2102,7 +2111,8 @@ fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
     (sel, mask)
 }
 
-fn wc_is_opt(mask: u64, k: usize) -> bool {
+/// Was argument `k` consumed as an option (so it is not an operand)?
+fn arg_is_opt(mask: u64, k: usize) -> bool {
     k < 64 && mask & (1u64 << k) != 0
 }
 
@@ -2110,7 +2120,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
     let (sel, opt_mask) = parse_wc_flags(cmd);
     let mut any_file = false;
     for k in 1..cmd.argc {
-        if !wc_is_opt(opt_mask, k) {
+        if !arg_is_opt(opt_mask, k) {
             any_file = true;
             break;
         }
@@ -2132,7 +2142,7 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
     let mut total = WcCount::default();
     let mut files = 0u32;
     for k in 1..cmd.argc {
-        if wc_is_opt(opt_mask, k) {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
         let a = cmd.argv[k];
@@ -2455,32 +2465,54 @@ fn head_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
     0
 }
 
-fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut lines = 10usize;
-    let mut opt_at = usize::MAX;
-    let mut opt_span = 0usize;
-    for k in 1..cmd.argc {
-        if let Some((v, span)) = n_option(cmd, k) {
-            lines = v;
-            opt_at = k;
-            opt_span = span;
+/* Options are scanned here once for both `head` and `tail`; the returned mask
+ * marks the argument positions that were taken as options, so the caller only
+ * walks real operands.
+ *
+ * `--` ends the options. Neither command knew it: `head -n 2 -- log` opened an
+ * operand called "--", printed "head: --: no such file" and still dumped the
+ * file, so a correct invocation exited 1 and broke the `&&` chain. A second
+ * `-n` overrides the first instead of being read as a file name, which is what
+ * GNU head/tail do. */
+fn head_tail_opts(cmd: &Cmd, lines: &mut usize) -> u64 {
+    let mut mask = 0u64;
+    let mut k = 1usize;
+    while k < cmd.argc.min(64) {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            mask |= 1u64 << k;
             break;
         }
+        match n_option(cmd, k) {
+            Some((v, span)) => {
+                *lines = v;
+                for j in k..(k + span).min(64) {
+                    mask |= 1u64 << j;
+                }
+                k += span;
+            }
+            None => break,
+        }
     }
+    mask
+}
+
+fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut lines = 10usize;
+    let opt_mask = head_tail_opts(cmd, &mut lines);
     let mut any_file = false;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
-            continue;
+        if !arg_is_opt(opt_mask, k) {
+            any_file = true;
+            break;
         }
-        any_file = true;
-        break;
     }
     if !any_file {
         return head_stream(stdin, lines, out);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
         status |= head_file(shell, cmd.argv[k], lines, out);
@@ -2490,23 +2522,13 @@ fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
 
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut lines = 10usize;
-    let mut opt_at = usize::MAX;
-    let mut opt_span = 0usize;
-    for k in 1..cmd.argc {
-        if let Some((v, span)) = n_option(cmd, k) {
-            lines = v;
-            opt_at = k;
-            opt_span = span;
-            break;
-        }
-    }
+    let opt_mask = head_tail_opts(cmd, &mut lines);
     let mut any_file = false;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
-            continue;
+        if !arg_is_opt(opt_mask, k) {
+            any_file = true;
+            break;
         }
-        any_file = true;
-        break;
     }
     if !any_file {
         /* A pipeline stage hands over an open file: scan it backwards in
@@ -2532,7 +2554,7 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
     }
     let mut status = 0;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
         status |= tail_file(shell, cmd.argv[k], lines, out);
