@@ -400,6 +400,97 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
   }
 }
 
+/* Take one logical block back out of `in`'s mapping.
+ *
+ * A request that maps a block and then fails before its record commits leaves
+ * that block named by a level block which went straight to the medium. The
+ * rollback trims from the file's old end on, so a block mapped *inside* the
+ * file - the first block of a hole being filled - is invisible to it: the file
+ * keeps reading the block a freed-but-still-stale medium holds there, and the
+ * block stays marked used for good. This is the undo for exactly that pointer.
+ *
+ * The pointer is cleared first and the block returned second: a crash in
+ * between leaves a free block with no name (a leak, which the volume tolerates)
+ * rather than a name pointing at a block the bitmap can hand to another file.
+ *
+ * Returns 1 when a block was released, 0 when the logical block was already a
+ * hole or the level block could not be read/written. */
+UINT32 novusfs_inode_unmap(novusfs_fs_t *fs, novusfs_inode_t *in,
+                           UINT64 lblk) {
+  const UINT64 base1 = (UINT64)NOVUSFS_NDIR;
+  const UINT64 base2 = base1 + (UINT64)NOVUSFS_INDIRECT_CNT;
+  UINT64 blk;
+
+  if (fs == NULL || in == NULL || in->ino == 0u) {
+    return 0;
+  }
+  if (lblk < base1) {
+    blk = in->dblock[lblk];
+    if (blk == 0u) {
+      return 0;
+    }
+    in->dblock[lblk] = 0;
+    novusfs_balloc_free(fs, blk);
+    in->blocks = in->blocks != 0u ? in->blocks - 1u : 0u;
+    return 1;
+  }
+  if (lblk < base2) {
+    UINT64 *ent;
+
+    if (in->iblk == 0u) {
+      return 0;
+    }
+    if (novusfs_read_block(fs, in->iblk, fs->scratch) != 0) {
+      return 0;
+    }
+    ent = (UINT64 *)(VOID *)(fs->scratch + (lblk - base1) * 8u);
+    blk = *ent;
+    if (blk == 0u) {
+      return 0;
+    }
+    *ent = 0;
+    if (novusfs_write_block(fs, in->iblk, fs->scratch) != 0) {
+      return 0; /* the name is still there; give nothing back */
+    }
+    novusfs_balloc_free(fs, blk);
+    in->blocks = in->blocks != 0u ? in->blocks - 1u : 0u;
+    return 1;
+  }
+  {
+    UINT64 rel = lblk - base2;
+    UINT64 l1 = rel / (UINT64)NOVUSFS_INDIRECT_CNT;
+    UINT64 l2 = rel % (UINT64)NOVUSFS_INDIRECT_CNT;
+    UINT64 l1blk;
+    UINT64 *ent;
+
+    if (l1 >= (UINT64)NOVUSFS_INDIRECT_CNT || in->diblk == 0u) {
+      return 0;
+    }
+    if (novusfs_read_block(fs, in->diblk, fs->scratch) != 0) {
+      return 0;
+    }
+    l1blk = *(UINT64 *)(VOID *)(fs->scratch + l1 * 8u);
+    if (l1blk == 0u) {
+      return 0;
+    }
+    if (novusfs_read_block(fs, l1blk, fs->scratch) != 0) {
+      return 0;
+    }
+    ent = (UINT64 *)(VOID *)(fs->scratch + l2 * 8u);
+    blk = *ent;
+    if (blk == 0u) {
+      return 0;
+    }
+    *ent = 0;
+    if (novusfs_write_block(fs, l1blk, fs->scratch) != 0) {
+      return 0;
+    }
+    novusfs_balloc_free(fs, blk);
+    in->blocks = in->blocks != 0u ? in->blocks - 1u : 0u;
+    return 1;
+  }
+}
+
 /* Free a pointer block and every data block it names. Used when a whole
  * indirect level falls outside the new end of the file. */
 static UINT32 drop_pointer_block(novusfs_fs_t *fs, UINT64 blk) {

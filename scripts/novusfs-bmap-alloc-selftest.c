@@ -410,7 +410,81 @@ int main(void) {
   CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "dbl.bin") == 0);
   CHECK(novusfs_balloc_free_count(&fs) == free0);
 
-  /* ---- 4. the bitmap survives a remount with the same free count. ---- */
+  /* ---- 4. a failed write into a hole must leave the hole a hole. ----
+   * The level block is updated before the record is appended, and it is
+   * written straight to the medium. When the request then fails, the rollback
+   * only trims from the file's old end on - so a block mapped inside the file
+   * (a hole the request was about to fill) stays named by the mapping while
+   * the request reports failure. The file's contents change behind the
+   * caller's back: the hole reads as whatever that block held before, which
+   * is the block of a file that was deleted a moment ago, and the block stays
+   * marked used for good. */
+  CHECK(mount_fresh(&dev) == 0);
+  /* Lay down a recognisable pattern, then delete the file: its blocks are
+   * free again and still hold those bytes. */
+  ino = novusfs_creat(&fs, NOVUSFS_ROOT_INO, "victim.bin");
+  CHECK(ino != 0u);
+  pattern(buf, 200u * NOVUSFS_BLOCK_SIZE, 51);
+  CHECK(novusfs_write(&fs, ino, 0u, buf, 200u * NOVUSFS_BLOCK_SIZE) ==
+        (INT64)(200u * NOVUSFS_BLOCK_SIZE));
+  CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "victim.bin") == 0);
+
+  ino = novusfs_creat(&fs, NOVUSFS_ROOT_INO, "hole.bin");
+  CHECK(ino != 0u);
+  pattern(buf, NOVUSFS_BLOCK_SIZE, 52);
+  /* One block at 400: lblk 0..399 is a hole and the inode has an iblk. */
+  CHECK(novusfs_write(&fs, ino, 400u * NOVUSFS_BLOCK_SIZE, buf,
+                      NOVUSFS_BLOCK_SIZE) == (INT64)NOVUSFS_BLOCK_SIZE);
+  CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+  CHECK(in.iblk != 0u);
+  CHECK(novusfs_inode_bmap(&fs, &in, 300u, 0) == 0u);
+  before = novusfs_balloc_free_count(&fs);
+  device_fail_fired = 0u;
+  device_fail_after = 2u; /* 1: the iblk entry, 2: the record append */
+  pattern(buf, NOVUSFS_BLOCK_SIZE, 53);
+  w = novusfs_write(&fs, ino, 300u * NOVUSFS_BLOCK_SIZE, buf,
+                    NOVUSFS_BLOCK_SIZE);
+  after = novusfs_balloc_free_count(&fs);
+  CHECK(w == -1);
+  CHECK(device_fail_fired == 1u);
+  printf("[BMAPALLOC] hole write failed: w=%lld, free %llu -> %llu\n",
+         (long long)w, (unsigned long long)before,
+         (unsigned long long)after);
+  CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+  CHECK(in.size == 401u * NOVUSFS_BLOCK_SIZE);
+  CHECK(novusfs_inode_bmap(&fs, &in, 300u, 0) == 0u);
+  CHECK(after == before);
+  CHECK(pointers_all_allocated(&in));
+  CHECK(novusfs_read(&fs, ino, 300u * NOVUSFS_BLOCK_SIZE, back,
+                     NOVUSFS_BLOCK_SIZE) == (INT64)NOVUSFS_BLOCK_SIZE);
+  {
+    UINT32 nonzero = 0u;
+
+    for (UINT32 i = 0; i < NOVUSFS_BLOCK_SIZE; i++) {
+      if (back[i] != 0u) {
+        nonzero++;
+      }
+    }
+    printf("[BMAPALLOC] hole bytes after the failed write: %u nonzero\n",
+           nonzero);
+    CHECK(nonzero == 0u);
+  }
+  /* The retry has to land, and only then may the hole hold data. */
+  w = novusfs_write(&fs, ino, 300u * NOVUSFS_BLOCK_SIZE, buf,
+                    NOVUSFS_BLOCK_SIZE);
+  CHECK(w == (INT64)NOVUSFS_BLOCK_SIZE);
+  {
+    UINT8 want[NOVUSFS_BLOCK_SIZE];
+
+    pattern(want, NOVUSFS_BLOCK_SIZE, 53);
+    CHECK(novusfs_read(&fs, ino, 300u * NOVUSFS_BLOCK_SIZE, back,
+                       NOVUSFS_BLOCK_SIZE) == (INT64)NOVUSFS_BLOCK_SIZE);
+    CHECK(memcmp(back, want, NOVUSFS_BLOCK_SIZE) == 0);
+  }
+  CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "hole.bin") == 0);
+  CHECK(novusfs_balloc_free_count(&fs) == free0);
+
+  /* ---- 5. the bitmap survives a remount with the same free count. ---- */
   novusfs_unmount(&fs);
   CHECK(novusfs_mount(&fs, &dev) == 0);
   CHECK(novusfs_balloc_free_count(&fs) == free0);

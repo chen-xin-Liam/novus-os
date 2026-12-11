@@ -368,6 +368,22 @@ void novusfs_inode_free(novusfs_fs_t *fs, UINT32 ino);
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc);
 
+/* Take the pointer for logical block `lblk` back out of `in` and return the
+ * block it named to the bitmap. The inode copy is updated in place
+ * (dblock/iblk/diblk/blocks) and the caller persists it.
+ *
+ * This exists for the one case a trim cannot cover: a request that mapped a
+ * block and then failed before the record committing it, where the block sits
+ * *inside* the file (the first block of a hole being filled) instead of past
+ * its old end. Without it the mapping keeps naming a block the request was
+ * told not to write, so the hole reads as whatever that block still held and
+ * the block is never handed out again.
+ *
+ * Returns 1 when a block was released, 0 when `lblk` was already a hole or the
+ * level block could not be read. */
+UINT32 novusfs_inode_unmap(novusfs_fs_t *fs, novusfs_inode_t *in,
+                           UINT64 lblk);
+
 /* Release every block from logical block `keep_lblks` on: the data blocks,
  * then any indirect level that has no pointer left. The inode copy is
  * updated in place (dblock/iblk/diblk/blocks) and the caller persists it;

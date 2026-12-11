@@ -665,6 +665,38 @@ static UINT32 write_seg_blocks(const novusfs_fs_t *fs) {
   return (UINT32)fit;
 }
 
+/* Take back the mapping a failed request built for blocks that never
+ * committed.
+ *
+ * The rollback below trims from the file's old end on, which covers every
+ * block an extension added. It cannot cover a block the request mapped
+ * *inside* the file - the first block of a hole it was filling - because that
+ * logical block is below the old end. bmap() had already written the pointer
+ * into the level block, straight to the medium, so the file would keep naming
+ * a block whose record was thrown away: the hole reads the block's previous
+ * contents (a deleted file's data) and the bitmap never hands the block out
+ * again.
+ *
+ * `lblks` is the list of logical blocks the uncommitted part of the request
+ * allocated a block for. It has to be that list and not a range: the pointer
+ * is in the level block on the medium by the time this runs, so re-walking
+ * the inode would show every one of them as "already part of the file".
+ * Recording the allocation as it happens is the only place that still knows
+ * the difference. */
+static void undo_fresh_mapping(novusfs_fs_t *fs, novusfs_inode_t *in,
+                               const UINT64 *lblks, UINT32 count) {
+  UINT32 i;
+
+  if (fs == NULL || in == NULL || lblks == NULL) {
+    return;
+  }
+  for (i = 0; i < count; i++) {
+    if (novusfs_inode_bmap(fs, in, lblks[i], 0) != 0u) {
+      (VOID)novusfs_inode_unmap(fs, in, lblks[i]);
+    }
+  }
+}
+
 /* Give back what a failed request allocated beyond `committed` bytes.
  *
  * The data records of the open transaction are dropped by wal_abort() and the
@@ -770,6 +802,11 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   UINT64 committed;   /* bytes of this request already durable */
   UINT64 pos = off;
   UINT64 done = 0;
+  /* Logical blocks the uncommitted part of this request allocated a block for;
+   * they are what a failure has to take back. Cleared at every segment commit,
+   * so a block an earlier segment made durable is never in here. */
+  UINT64 fresh_lblks[WRITE_SEG_MAX_BLOCKS];
+  UINT32 fresh_n = 0;
   UINT64 txid;
   UINT32 seg_blocks;
   UINT32 seg_used = 0;
@@ -818,6 +855,12 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     if (blk == 0) {
       kputs("[NOVS] write: bmap out of blocks\n");
       goto fail;
+    }
+    if (fresh != 0 && fresh_n < WRITE_SEG_MAX_BLOCKS) {
+      /* Remember what this request allocated: bmap already put the pointer in
+       * the level block on the medium, so nothing else can tell it apart from
+       * a block the file always had. */
+      fresh_lblks[fresh_n++] = lblk;
     }
     if (chunk == NOVUSFS_BLOCK_SIZE) {
       /* Whole block: no need to preserve previous contents. */
@@ -869,10 +912,12 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
           novusfs_wal_commit(fs, txid) != 0) {
         kputs("[NOVS] write: segment commit failed\n");
         novusfs_wal_abort(fs, txid);
+        undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
         write_rollback(fs, &in, committed, old_size, pos);
         return -1;
       }
       committed = pos;
+      fresh_n = 0; /* everything up to here is durable and named by the inode */
       seg_used = 0;
       txid = novusfs_wal_begin(fs);
       if (txid == 0) {
@@ -901,11 +946,13 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
     kputs("[NOVS] write: inode_write_tx failed\n");
     novusfs_wal_abort(fs, txid);
+    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
     write_rollback(fs, &in, committed, old_size, pos);
     return -1;
   }
   if (novusfs_wal_commit(fs, txid) != 0) {
     kputs("[NOVS] write: novusfs_wal_commit failed\n");
+    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
     write_rollback(fs, &in, committed, old_size, pos);
     return -1;
   }
@@ -913,6 +960,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
 fail:
   novusfs_wal_abort(fs, txid);
+  undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
   write_rollback(fs, &in, committed, old_size, pos);
   return -1;
 }
