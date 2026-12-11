@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 
 from ci_common import (
@@ -100,11 +101,38 @@ def check_hygiene(files: list[Path]) -> tuple[bool, str]:
         if b"\0" in raw:
             continue
         text = raw.decode("utf-8", errors="replace")
-        if "<<<<<<<" in text or ">>>>>>>" in text:
+        # A marker only counts at column 0 with its usual trailing branch
+        # label. A plain substring test would flag this checker's own source.
+        if re.search(r"^(?:<{7}(?: |$)|\={7}$|>{7}(?: |$))", text, re.M):
             problems.append(f"{path}: unresolved merge conflict marker")
         if path.suffix == ".sh" and b"\r\n" in raw:
             problems.append(f"{path}: CRLF line endings in a shell script")
     return not problems, "no keys, oversized blobs or conflict markers" if not problems else "; ".join(problems[:8])
+
+
+def check_c_style(files: list[Path]) -> tuple[bool, str]:
+    """checkpatch-style whitespace rules over tracked C sources and headers."""
+    problems: list[str] = []
+    sources = [p for p in source_files(files) if p.suffix in (".c", ".h")]
+    for path in sources:
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            problems.append(f"{path}: unreadable ({exc})")
+            continue
+        if b"\r\n" in raw:
+            problems.append(f"{path}: CRLF line endings")
+            continue
+        if raw and not raw.endswith(b"\n"):
+            problems.append(f"{path}: missing final newline")
+        for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+            if line.rstrip() != line:
+                problems.append(f"{path}:{lineno}: trailing whitespace")
+                break
+            if line.startswith("\t"):
+                problems.append(f"{path}:{lineno}: tab indentation")
+                break
+    return not problems, f"{len(sources)} C/H files" if not problems else "; ".join(problems[:8])
 
 
 RUST_CRATES = (
@@ -140,6 +168,7 @@ def main() -> int:
         ("shell-syntax", lambda: check_shell(files)),
         ("generated-drift", check_generated),
         ("repo-hygiene", lambda: check_hygiene(files)),
+        ("c-style", lambda: check_c_style(files)),
         ("rust-check", check_rust),
     ):
         try:

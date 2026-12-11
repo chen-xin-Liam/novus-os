@@ -12,6 +12,6 @@
 typedef struct {
     int (*send)(void *ctx, const UINT8 *buf, UINT32 len);
     int (*recv)(void *ctx, UINT8 *buf, UINT32 max);
-} tls_io;
+} tls_io_t;
 
 #endif /* NOVUS_TLS_IO_H */

@@ -516,7 +516,7 @@ static int ramdisk_write(void *ctx, UINT64 sector, UINTN count,
   return ramdisk_xfer(rd, sector, count, (void *)buf, 1);
 }
 
-blkdev_t *ramdisk_init(UINT64 bytes) {
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) {
   UINT64 page_count;
   UINT64 i;
 

@@ -64,8 +64,8 @@ const UINT8 novus_e2e_root_der[801] = {
     0x31, 0xa5, 0xa6, 0xf5, 0x01, 0x90, 0x26, 0xcf, 0xff, 0xe2, 0x32, 0x22, 0xab, 0x7e, 0xcd, 0x09,
     0x44,
 };
-const UINT32 novus_e2e_root_len = 801u;
-const UINT32 novus_e2e_root_count = 1u;
+const UINT32 g_novus_e2e_root_len = 801u;
+const UINT32 g_novus_e2e_root_count = 1u;
 const UINT32 novus_e2e_root_off[1] = {
     0u
 };

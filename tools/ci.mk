@@ -7,6 +7,9 @@
 #   make check-lint       clippy/rustfmt baseline gate (fails on new issues)
 #   make check-lint-update
 #                         deliberately refresh tools/ci/lint-baseline.json
+#   make check-format     clang-format baseline gate (fails on new issues)
+#   make check-format-update
+#                         refresh tools/ci/clang-format-baseline.json
 #   make smoke            build the live ISO, then a 300 s bounded QEMU boot
 #   make pipeline / ci    run all stages in order and write out/ci/report.txt
 #
@@ -40,7 +43,8 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-lint check-lint-update smoke pipeline ci \
+.PHONY: check-host check check-lint check-lint-update check-format \
+        check-format-update smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
 
@@ -58,6 +62,12 @@ check-lint: | $(CI_DIR)
 
 check-lint-update: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py --update-baseline
+
+check-format: | $(CI_DIR)
+	$(PYTHON) scripts/ci_format.py
+
+check-format-update: | $(CI_DIR)
+	$(PYTHON) scripts/ci_format.py --update-baseline
 
 smoke: $(SMOKE_IMAGE) | $(CI_DIR)
 	$(PYTHON) scripts/ci_smoke.py --image $(SMOKE_IMAGE) --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE) --output $(CI_DIR)/smoke

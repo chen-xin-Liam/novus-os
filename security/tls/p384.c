@@ -11,7 +11,7 @@
 #define L 6   /* limbs per field element / scalar */
 #define L2 12 /* limbs of a raw product */
 
-typedef struct { UINT64 v[L]; } fe;
+typedef struct { UINT64 v[L]; } fe_t;
 
 static const UINT8 P_BE[48] = {
     0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
@@ -114,7 +114,7 @@ static void reduce12(const UINT64 *t, const UINT64 *m, UINT64 *out) {
     for (k = 0; k < L; k++) out[k] = R[k];
 }
 
-static void fe_add(fe *o, const fe *a, const fe *b) {
+static void fe_add(fe_t *o, const fe_t *a, const fe_t *b) {
     UINT64 t[L + 1];
     UINT64 carry = 0;
     int i;
@@ -135,7 +135,7 @@ static void fe_add(fe *o, const fe *a, const fe *b) {
     for (i = 0; i < L; i++) o->v[i] = t[i];
 }
 
-static void fe_sub(fe *o, const fe *a, const fe *b) {
+static void fe_sub(fe_t *o, const fe_t *a, const fe_t *b) {
     UINT64 t[L];
     UINT64 borrow = 0;
     int i;
@@ -155,24 +155,24 @@ static void fe_sub(fe *o, const fe *a, const fe *b) {
     for (i = 0; i < L; i++) o->v[i] = t[i];
 }
 
-static void fe_mul(fe *o, const fe *a, const fe *b) {
+static void fe_mul(fe_t *o, const fe_t *a, const fe_t *b) {
     UINT64 t[L2];
     mul_raw(a->v, b->v, t);
     reduce12(t, PG, o->v);
 }
 
-static void fe_sq(fe *o, const fe *a) { fe_mul(o, a, a); }
+static void fe_sq(fe_t *o, const fe_t *a) { fe_mul(o, a, a); }
 
-static void fe_dbl(fe *o, const fe *a) { fe_add(o, a, a); }
+static void fe_dbl(fe_t *o, const fe_t *a) { fe_add(o, a, a); }
 
-static int fe_is_zero(const fe *a) {
+static int fe_is_zero(const fe_t *a) {
     int i, acc = 0;
     for (i = 0; i < L; i++) acc |= (int)(a->v[i] != 0);
     return acc == 0;
 }
 
-static void fe_pow(fe *o, const fe *base, const UINT64 exp[L]) {
-    fe r, b;
+static void fe_pow(fe_t *o, const fe_t *base, const UINT64 exp[L]) {
+    fe_t r, b;
     int bit;
     r.v[0] = 1;
     for (bit = 1; bit < L; bit++) r.v[bit] = 0;
@@ -184,7 +184,7 @@ static void fe_pow(fe *o, const fe *base, const UINT64 exp[L]) {
     *o = r;
 }
 
-static void fe_inv(fe *o, const fe *a) { fe_pow(o, a, PM2); }
+static void fe_inv(fe_t *o, const fe_t *a) { fe_pow(o, a, PM2); }
 
 static void mod_mul6(const UINT64 *a, const UINT64 *b, const UINT64 *m,
                      UINT64 *out) {
@@ -207,10 +207,10 @@ static void mod_pow6(const UINT64 *base, const UINT64 *exp, const UINT64 *m,
     for (i = 0; i < L; i++) out[i] = r[i];
 }
 
-typedef struct { fe x, y, z; } jac;
+typedef struct { fe_t x, y, z; } jac_t;
 
-static void jac_double(jac *o, const jac *p) {
-    fe YY, S, M, Z2, Z4, X2, t, X3, Y3, Z3;
+static void jac_double(jac_t *o, const jac_t *p) {
+    fe_t YY, S, M, Z2, Z4, X2, t, X3, Y3, Z3;
     if (fe_is_zero(&p->z) || fe_is_zero(&p->y)) {
         int i;
         for (i = 0; i < L; i++) o->z.v[i] = 0;
@@ -237,8 +237,8 @@ static void jac_double(jac *o, const jac *p) {
     o->x = X3; o->y = Y3; o->z = Z3;
 }
 
-static void jac_add_mixed(jac *o, const jac *p, const fe *qx, const fe *qy) {
-    fe Z1Z1, U2, S2, H, r, I, J, V, X3, Y3, Z3, t1, t2;
+static void jac_add_mixed(jac_t *o, const jac_t *p, const fe_t *qx, const fe_t *qy) {
+    fe_t Z1Z1, U2, S2, H, r, I, J, V, X3, Y3, Z3, t1, t2;
     int i;
 
     if (fe_is_zero(&p->z)) {
@@ -280,8 +280,8 @@ static void jac_add_mixed(jac *o, const jac *p, const fe *qx, const fe *qy) {
     o->x = X3; o->y = Y3; o->z = Z3;
 }
 
-static void jac_to_affine(fe *ax, fe *ay, const jac *p, int *inf) {
-    fe zi, zi2, zi3;
+static void jac_to_affine(fe_t *ax, fe_t *ay, const jac_t *p, int *inf) {
+    fe_t zi, zi2, zi3;
     if (fe_is_zero(&p->z)) { *inf = 1; return; }
     *inf = 0;
     fe_inv(&zi, &p->z);
@@ -291,7 +291,7 @@ static void jac_to_affine(fe *ax, fe *ay, const jac *p, int *inf) {
     fe_mul(ay, &p->y, &zi3);
 }
 
-static void scalar_mult(jac *r, const UINT64 *k, const fe *qx, const fe *qy) {
+static void scalar_mult(jac_t *r, const UINT64 *k, const fe_t *qx, const fe_t *qy) {
     int bit, i;
     for (i = 0; i < L; i++) r->z.v[i] = 0;
     for (bit = 64 * L - 1; bit >= 0; bit--) {
@@ -304,9 +304,9 @@ INT32 tls_p384_ecdsa_verify(const UINT8 qx_be[48], const UINT8 qy_be[48],
                             const UINT8 r_be[48], const UINT8 s_be[48],
                             const UINT8 hash[48]) {
     UINT64 r[L], s[L], e[L], w[L], u1[L], u2[L];
-    fe qx, qy, gx, gy;
-    jac r1, r2, rr;
-    fe rx, ry;
+    fe_t qx, qy, gx, gy;
+    jac_t r1, r2, rr;
+    fe_t rx, ry;
     int inf;
 
     load_consts();
@@ -344,7 +344,7 @@ INT32 tls_p384_ecdsa_verify(const UINT8 qx_be[48], const UINT8 qy_be[48],
     } else if (fe_is_zero(&r2.z)) {
         rr = r1;
     } else {
-        fe ax, ay;
+        fe_t ax, ay;
         jac_to_affine(&ax, &ay, &r2, &inf);
         if (inf) { rr = r1; }
         else { jac_add_mixed(&rr, &r1, &ax, &ay); }

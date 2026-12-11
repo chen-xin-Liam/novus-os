@@ -19,8 +19,8 @@
 #define NOVUS_CABUNDLE_MAX 192u
 
 extern const UINT8 novus_cabundle_der[];
-extern const UINT32 novus_cabundle_len;       /* total DER bytes in the blob */
-extern const UINT32 novus_cabundle_count;     /* number of roots */
+extern const UINT32 g_novus_cabundle_len;       /* total DER bytes in the blob */
+extern const UINT32 g_novus_cabundle_count;     /* number of roots */
 extern const UINT32 novus_cabundle_off[];     /* offset of each root */
 extern const UINT32 novus_cabundle_root_len[];/* length of each root */
 
@@ -28,7 +28,7 @@ extern const UINT32 novus_cabundle_root_len[];/* length of each root */
  * E2E=1. Never present in a production image. */
 #if NOVUS_HTTPS_E2E_PROBE
 extern const UINT8 novus_e2e_root_der[];
-extern const UINT32 novus_e2e_root_len;
+extern const UINT32 g_novus_e2e_root_len;
 #endif
 
 #endif /* NOVUS_CABUNDLE_H */

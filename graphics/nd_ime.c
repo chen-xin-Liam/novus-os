@@ -10,7 +10,6 @@
 #include "kernel.h"
 #include "nd_internal.h"
 #include "nd_ime.h"
-#include "nd_font_uni.h"
 #include "nvgui.h"
 
 #if CONFIG_NOVUS_GUI

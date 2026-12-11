@@ -321,7 +321,7 @@ int blkdev_release(blkdev_t *dev);
  * 4096-aligned and at most 16 MiB. Registers the resulting device and
  * returns it, or NULL on bad arguments / PMM exhaustion (pages already
  * allocated are handed back to the PMM on failure). */
-blkdev_t *ramdisk_init(UINT64 bytes);
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes);
 
 /* Memory-image backend (M3, kernel stage).
  *

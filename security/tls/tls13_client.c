@@ -1,5 +1,5 @@
 /**
- * Novus OS - TLS 1.3 client handshake (see tls13_client.h).
+ * Novus OS - TLS 1.3 client handshake (see tls13_client_t.h).
  */
 #include "tls13_client.h"
 #include "tls13_msg.h"
@@ -79,7 +79,7 @@ static UINT32 rd24(const UINT8 *p) {
     return ((UINT32)p[0] << 16) | ((UINT32)p[1] << 8) | p[2];
 }
 
-static int read_exact(tls13_client *c, UINT8 *buf, UINT32 n) {
+static int read_exact(tls13_client_t *c, UINT8 *buf, UINT32 n) {
     UINT32 got = 0;
     while (got < n) {
         int r = c->io.recv(c->io_ctx, buf + got, n - got);
@@ -89,11 +89,11 @@ static int read_exact(tls13_client *c, UINT8 *buf, UINT32 n) {
     return 0;
 }
 
-static int send_all(tls13_client *c, const UINT8 *buf, UINT32 n) {
+static int send_all(tls13_client_t *c, const UINT8 *buf, UINT32 n) {
     return c->io.send(c->io_ctx, buf, n);
 }
 
-static int read_record(tls13_client *c, UINT8 *type, UINT8 *pl, UINT32 *plen) {
+static int read_record(tls13_client_t *c, UINT8 *type, UINT8 *pl, UINT32 *plen) {
     UINT8 h[5];
     UINT32 l;
     if (read_exact(c, h, 5) != 0) return -1;
@@ -105,7 +105,7 @@ static int read_record(tls13_client *c, UINT8 *type, UINT8 *pl, UINT32 *plen) {
     return 0;
 }
 
-static void derive_hs_keys(tls13_client *c, const UINT8 *shared) {
+static void derive_hs_keys(tls13_client_t *c, const UINT8 *shared) {
     UINT8 zeros[32] = {0};
     UINT8 empty_hash[32];
     UINT8 early[32], derived[32], handshake[32], th1[32];
@@ -136,10 +136,10 @@ static void derive_hs_keys(tls13_client *c, const UINT8 *shared) {
     c->s_seq = 0;
 }
 
-static int verify_certificate(tls13_client *c, const UINT8 *body,
+static int verify_certificate(tls13_client_t *c, const UINT8 *body,
                               UINT32 body_len) {
     UINT32 ctxlen, listlen, p, end;
-    x509_der certs[8];
+    x509_der_t certs[8];
     UINT32 n = 0;
 
     if (body_len < 4) return -1;
@@ -176,7 +176,7 @@ static int verify_certificate(tls13_client *c, const UINT8 *body,
          * numbers, so the log says exactly which verifier is missing. */
         UINT32 ci;
         for (ci = 0; ci < n; ci++) {
-            x509_cert cc;
+            x509_cert_t cc;
             if (tls_x509_parse(certs[ci].der, certs[ci].len, &cc) == 0) {
                 KLOG("[TLS13]   cert[");
                 KLOG_HEX((UINT64)ci);
@@ -187,7 +187,7 @@ static int verify_certificate(tls13_client *c, const UINT8 *body,
         }
     }
 #endif
-    if (c->nroots != 0u && c->roots != (const x509_der *)0) {
+    if (c->nroots != 0u && c->roots != (const x509_der_t *)0) {
         return tls_chain_verify_set(certs, n, c->roots, c->nroots,
                                     c->now_unix, c->host, c->hash.hash);
     }
@@ -197,7 +197,7 @@ static int verify_certificate(tls13_client *c, const UINT8 *body,
                             c->hash.hash);
 }
 
-static int verify_certverify(tls13_client *c, const UINT8 *body,
+static int verify_certverify(tls13_client_t *c, const UINT8 *body,
                              UINT32 body_len) {
     static const char ctx[] = "TLS 1.3, server CertificateVerify";
     UINT16 scheme;
@@ -205,7 +205,7 @@ static int verify_certverify(tls13_client *c, const UINT8 *body,
     const UINT8 *sig;
     UINT8 sc[64 + sizeof(ctx) + 1 + 32];
     UINT8 digest[32];
-    x509_cert leaf;
+    x509_cert_t leaf;
 
     if (body_len < 4) return -1;
     scheme = rd16(body);
@@ -243,7 +243,7 @@ static int verify_certverify(tls13_client *c, const UINT8 *body,
         return tls_rsa_pkcs1_sha256_verify(n, n_len, e, sig, sig_len, digest);
     } else if (scheme == 0x0403u) { /* ecdsa_secp256r1_sha256 */
         UINT8 qx[32], qy[32], r[32], s[32];
-        asn1_reader sr, seq;
+        asn1_reader_t sr, seq;
         const UINT8 *rv, *sv;
         UINT32 rl, sl;
         UINT8 tag;
@@ -265,7 +265,7 @@ static int verify_certverify(tls13_client *c, const UINT8 *body,
     return -1;
 }
 
-static int send_client_finished(tls13_client *c, const UINT8 *th4) {
+static int send_client_finished(tls13_client_t *c, const UINT8 *th4) {
     UINT8 fk[32], verify[32];
     UINT8 msg[4 + 32];
     UINT8 payload[4 + 32 + 1 + 16];
@@ -293,7 +293,7 @@ static int send_client_finished(tls13_client *c, const UINT8 *th4) {
     return send_all(c, rec, 5 + rl);
 }
 
-static int derive_app_keys(tls13_client *c, const UINT8 *th4) {
+static int derive_app_keys(tls13_client_t *c, const UINT8 *th4) {
     UINT8 c_ap[32], s_ap[32];
     tls13_derive_secret(&c->hash, c->master, 32, "c ap traffic", th4, c_ap);
     tls13_derive_secret(&c->hash, c->master, 32, "s ap traffic", th4, s_ap);
@@ -306,7 +306,7 @@ static int derive_app_keys(tls13_client *c, const UINT8 *th4) {
     return 0;
 }
 
-static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
+static int handle_msg(tls13_client_t *c, const UINT8 *msg, UINT32 total) {
     UINT8 type = msg[0];
     const UINT8 *body = msg + 4;
     UINT32 body_len = total - 4;
@@ -401,9 +401,9 @@ static int handle_msg(tls13_client *c, const UINT8 *msg, UINT32 total) {
 
 /* Shared handshake body. `roots`/`nroots` select the multi-anchor path; the
  * legacy single-anchor API passes NULL/0 and relies on root_der/root_len. */
-static int tls13_connect_common(tls13_client *c, const char *host, tls_io io,
+static int tls13_connect_common(tls13_client_t *c, const char *host, tls_io_t io,
                                 void *io_ctx, const UINT8 *root_der,
-                                UINT32 root_len, const x509_der *roots,
+                                UINT32 root_len, const x509_der_t *roots,
                                 UINT32 nroots, UINT64 now_unix,
                                 void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                                 void (*rng)(UINT8 *, UINT32)) {
@@ -413,7 +413,7 @@ static int tls13_connect_common(tls13_client *c, const char *host, tls_io io,
     UINT8 random32[32];
     UINT8 base[32];
 
-    if (c == (tls13_client *)0 || io.send == 0 || io.recv == 0 || sha256 == 0 ||
+    if (c == (tls13_client_t *)0 || io.send == 0 || io.recv == 0 || sha256 == 0 ||
         rng == 0 || (root_der == 0 && (roots == 0 || nroots == 0u))) {
         return -1;
     }
@@ -510,17 +510,17 @@ static int tls13_connect_common(tls13_client *c, const char *host, tls_io io,
     return 0;
 }
 
-int tls13_client_connect(tls13_client *c, const char *host, tls_io io,
+int tls13_client_connect(tls13_client_t *c, const char *host, tls_io_t io,
                          void *io_ctx, const UINT8 *root_der, UINT32 root_len,
                          UINT64 now_unix,
                          void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                          void (*rng)(UINT8 *, UINT32)) {
     return tls13_connect_common(c, host, io, io_ctx, root_der, root_len,
-                                (const x509_der *)0, 0u, now_unix, sha256, rng);
+                                (const x509_der_t *)0, 0u, now_unix, sha256, rng);
 }
 
-int tls13_client_connect_set(tls13_client *c, const char *host, tls_io io,
-                             void *io_ctx, const x509_der *roots, UINT32 nroots,
+int tls13_client_connect_set(tls13_client_t *c, const char *host, tls_io_t io,
+                             void *io_ctx, const x509_der_t *roots, UINT32 nroots,
                              UINT64 now_unix,
                              void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                              void (*rng)(UINT8 *, UINT32)) {
@@ -528,7 +528,7 @@ int tls13_client_connect_set(tls13_client *c, const char *host, tls_io io,
                                 roots, nroots, now_unix, sha256, rng);
 }
 
-int tls13_client_write(tls13_client *c, const UINT8 *data, UINT32 len) {
+int tls13_client_write(tls13_client_t *c, const UINT8 *data, UINT32 len) {
     UINT32 rl = 0;
     if (c->state != TLS13_C_STATE_HS_DONE) return -1;
     if (len > 16384) return -1;
@@ -547,7 +547,7 @@ int tls13_client_write(tls13_client *c, const UINT8 *data, UINT32 len) {
     return send_all(c, g_rec, 5 + rl);
 }
 
-int tls13_client_read(tls13_client *c, UINT8 *buf, UINT32 max) {
+int tls13_client_read(tls13_client_t *c, UINT8 *buf, UINT32 max) {
     for (;;) {
         UINT8 type, ctype = 0;
         UINT32 plen, ptlen = 0;

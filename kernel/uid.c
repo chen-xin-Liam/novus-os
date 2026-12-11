@@ -61,7 +61,7 @@ UINT32 uid_caps_for(const char *name) {
    * session_handle and the wizard can only report a generic failure. */
   if (name[0] == 'o' && name[1] == 'o' && name[2] == 'b' && name[3] == 'e' &&
       name[4] == '\0') {
-    return caps | UID_CAP_SESSION;
+    return caps | UID_CAP_SESSION | UID_CAP_DIAG;
   }
   /* Settings owns the update page; without UPDATE every button there is
    * refused after the service migration. */
@@ -70,9 +70,11 @@ UINT32 uid_caps_for(const char *name) {
       name[8] == '\0') {
     return caps | UID_CAP_UPDATE;
   }
-  /* The shell's gfx3d/vmem demonstration needs the GPU service. */
+  /* The shell owns the diagnostics: kernel log, process list, timezone and
+   * raw console input. All four are capability-gated so no other app can
+   * read another task's keystrokes or the kernel's trap frames. */
   if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
-    return caps | UID_CAP_GPU;
+    return caps | UID_CAP_GPU | UID_CAP_DIAG;
   }
   /* The update daemon talks to the network. */
   if (name[0] == 'n' && name[1] == 'o' && name[2] == 'v' && name[3] == 'u' &&

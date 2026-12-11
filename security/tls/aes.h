@@ -16,12 +16,12 @@
 typedef struct {
     UINT8  rk[240];  /* round keys: 16 * (Nr + 1) bytes */
     UINT32 nr;       /* number of rounds (10 or 14)     */
-} aes_ctx;
+} aes_ctx_t;
 
 /* key_len must be 16 (AES-128) or 32 (AES-256). Returns 0 on success. */
-int aes_init(aes_ctx *ctx, const UINT8 *key, UINT32 key_len);
+int aes_init(aes_ctx_t *ctx, const UINT8 *key, UINT32 key_len);
 
 /* Encrypt one 16-byte block. `in` and `out` may alias. */
-void aes_encrypt_block(const aes_ctx *ctx, const UINT8 in[16], UINT8 out[16]);
+void aes_encrypt_block(const aes_ctx_t *ctx, const UINT8 in[16], UINT8 out[16]);
 
 #endif /* NOVUS_TLS_AES_H */

@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
 
 /* mount.c also carries the in-kernel self test, which wants a ramdisk and a
  * formatter. This harness has neither; the symbols only need to exist. */
-blkdev_t *ramdisk_init(UINT64 bytes) { (void)bytes; return NULL; }
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) { (void)bytes; return NULL; }
 int ext4_format(ext4_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   (void)fs; (void)dev; (void)bytes;
   return -1;

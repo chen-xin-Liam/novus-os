@@ -10,7 +10,6 @@
  * (16x16 and 8x16, GPLv2+ with the font embedding exception).
  */
 
-#include "nd_internal.h"
 #include "nd_font_uni.h"
 
 const UINT16 g_uni_page_count = 4352u;

@@ -28,11 +28,9 @@
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
-#include "usblog.h"
 #include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
-#include "serial.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"

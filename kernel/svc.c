@@ -93,8 +93,12 @@ UINT32 svc_cap_for_op(UINT32 op) {
     return UID_CAP_NET;
   case SYS_WIN32:
     return UID_CAP_WIN32;
+  case SYS_DMESG:
+  case SYS_PS:
+  case SYS_TZ:
+    return UID_CAP_DIAG;
   default:
-    return 0u; /* open to every program: logging, pid, console */
+    return 0u; /* open to every program: logging, pid, console output */
   }
 }
 

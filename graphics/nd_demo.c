@@ -31,7 +31,6 @@
 #include "power.h"
 #include "install.h"
 #include "nd_icon.h"
-#include "nd_oemlogo.h"
 #include "net.h"
 
 #if CONFIG_NOVUS_GUI

@@ -149,7 +149,7 @@ VOID novus_rs_sha256(const UINT8 *data, UINT64 len, UINT8 *out) {
   memset(out, 0, NOVUS_SHA256_LEN);
 }
 
-blkdev_t *ramdisk_init(UINT64 bytes) {
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) {
   (void)bytes;
   return NULL;
 }

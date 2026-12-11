@@ -108,7 +108,7 @@ static void splash_status(nd_surface_t *s);
 /* The surface to draw on: the real screen once the kernel has bound it,
  * otherwise a temporary view of the captured framebuffer. Exported so the
  * boot menu can draw on the same surface the splash uses. */
-nd_surface_t *splash_surface(void) {
+nd_surface_t *nd_splash_surface(void) {
   /* Draw into the compositor's canvas whenever one exists. Writing the
    * scanout directly makes the next nd_present() copy the stale canvas back
    * over the splash (and leaves black bands outside the copied rectangle). */
@@ -452,7 +452,7 @@ void nd_boot_spin(UINT32 tick) {
   if (!g_splash.active) {
     return;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0 || r.w <= 0 || r.h <= 0) {
     return;
   }
@@ -617,7 +617,7 @@ int nd_boot_anim_begin(void) {
   if (g_splash.active) {
     return 1;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0) {
     return 0;
   }
@@ -642,7 +642,7 @@ void nd_boot_anim_frame(UINT32 logo_scale, UINT8 logo_alpha, UINT32 bar,
   if (!g_splash.active) {
     return;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0) {
     return;
   }
@@ -796,7 +796,7 @@ void nd_boot_log_refresh(void) {
   if (!g_splash.active || g_splash.log_owned || g_painting) {
     return;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0) {
     return;
   }
@@ -873,7 +873,7 @@ void nd_boot_logo_draw(nd_surface_t *s, nd_rect_t r, UINT8 alpha) {
  * can reproduce exactly instead of cutting the bar and the stage line away
  * in one step. Runs in the kernel, right before nd_boot_transition(). */
 void nd_boot_anim_close(void) {
-  nd_surface_t *s = splash_surface();
+  nd_surface_t *s = nd_splash_surface();
   nd_rect_t     full;
   nd_rect_t     mark;
   INT32         i;
@@ -936,7 +936,7 @@ int nd_boot_splash(void) {
   if (g_splash.active) {
     return 1;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0) {
     return 0;
   }
@@ -970,7 +970,7 @@ int nd_boot_splash(void) {
  * thing again - black field, the board's mark, the rail, the status line and
  * the bottom log - so the hand-over does not show as a black screen. */
 int nd_boot_splash_rebind(void) {
-  nd_surface_t *s = splash_surface();
+  nd_surface_t *s = nd_splash_surface();
 
   if (s == 0) {
     return 0;
@@ -1028,7 +1028,7 @@ void nd_boot_stage(UINT32 percent, const char *text) {
   if (!changed && klog_version() == g_splash.log_seen) {
     return;
   }
-  s = splash_surface();
+  s = nd_splash_surface();
   if (s == 0) {
     return;
   }

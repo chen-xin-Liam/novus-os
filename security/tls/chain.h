@@ -13,7 +13,7 @@
 typedef struct {
     const UINT8 *der;
     UINT32 len;
-} x509_der;
+} x509_der_t;
 
 /* Failure reasons. Every one of these used to be a bare -1, which made a
  * refused signature algorithm indistinguishable from a forged signature, an
@@ -36,15 +36,15 @@ extern INT32 tls_chain_last_sig_alg;
 
 /* certs[0] = leaf, certs[1..count-1] = intermediates in order; `root` is the
  * trusted anchor. Returns CHAIN_OK on success, a CHAIN_ERR_* code otherwise. */
-INT32 tls_chain_verify(const x509_der *certs, UINT32 count, const x509_der *root,
+INT32 tls_chain_verify(const x509_der_t *certs, UINT32 count, const x509_der_t *root,
                        UINT64 now_unix, const char *host,
                        void (*sha256)(const UINT8 *, UINT64, UINT8 *));
 
 /* Same, but with a set of trust anchors (the production vendor root bundle).
  * The anchor is selected by matching the topmost certificate's issuer Name
  * against each root's subject Name, with a bounded fallback scan. */
-INT32 tls_chain_verify_set(const x509_der *certs, UINT32 count,
-                           const x509_der *roots, UINT32 nroots,
+INT32 tls_chain_verify_set(const x509_der_t *certs, UINT32 count,
+                           const x509_der_t *roots, UINT32 nroots,
                            UINT64 now_unix, const char *host,
                            void (*sha256)(const UINT8 *, UINT64, UINT8 *));
 

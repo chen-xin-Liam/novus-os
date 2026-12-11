@@ -67,7 +67,7 @@ int novusfs_inode_write_tx(novusfs_fs_t *fs, const novusfs_inode_t *in,
   if (txid != 0) {
     /* Redo record: the whole inode-table block is replayed onto the
      * table when the transaction commits. */
-    return wal_log_block(fs, txid, blk, fs->scratch, NOVUSFS_BLOCK_SIZE);
+    return novusfs_wal_log_block(fs, txid, blk, fs->scratch, NOVUSFS_BLOCK_SIZE);
   }
   return novusfs_write_block(fs, blk, fs->scratch);
 }
@@ -126,7 +126,7 @@ int novusfs_inode_write_batch(novusfs_fs_t *fs, const novusfs_inode_t *ins,
       }
     }
     if (txid != 0) {
-      if (wal_log_block(fs, txid, blk, fs->scratch,
+      if (novusfs_wal_log_block(fs, txid, blk, fs->scratch,
                         NOVUSFS_BLOCK_SIZE) != 0) {
         return -1;
       }

@@ -57,7 +57,7 @@ static void inc32(UINT8 ctr[16]) {
 }
 
 /* Run GCM counter mode over `in` (or just advance if out is NULL). */
-static void ctr_crypt(const aes_ctx *aes, const UINT8 J0[16],
+static void ctr_crypt(const aes_ctx_t *aes, const UINT8 J0[16],
                       const UINT8 *in, UINT32 n, UINT8 *out) {
     UINT8 ctr[16];
     UINT8 ks[16];
@@ -76,7 +76,7 @@ static void ctr_crypt(const aes_ctx *aes, const UINT8 J0[16],
 }
 
 /* Compute the 16-byte tag. ct may be NULL when only AAD is present. */
-static void gcm_tag(const aes_ctx *aes, const UINT8 H[16], const UINT8 J0[16],
+static void gcm_tag(const aes_ctx_t *aes, const UINT8 H[16], const UINT8 J0[16],
                     const UINT8 *aad, UINT32 aad_len,
                     const UINT8 *ct, UINT32 ct_len, UINT8 tag[16]) {
     UINT8 Y[16];
@@ -103,7 +103,7 @@ INT32 gcm_encrypt(const UINT8 *key, UINT32 key_len, const UINT8 iv[12],
                   const UINT8 *aad, UINT32 aad_len,
                   const UINT8 *pt, UINT32 pt_len,
                   UINT8 *ct, UINT8 tag[16]) {
-    aes_ctx aes;
+    aes_ctx_t aes;
     UINT8 H[16];
     UINT8 J0[16];
     UINT8 zero[16];
@@ -124,7 +124,7 @@ INT32 gcm_decrypt(const UINT8 *key, UINT32 key_len, const UINT8 iv[12],
                   const UINT8 *aad, UINT32 aad_len,
                   const UINT8 *ct, UINT32 ct_len,
                   const UINT8 tag[16], UINT8 *pt) {
-    aes_ctx aes;
+    aes_ctx_t aes;
     UINT8 H[16];
     UINT8 J0[16];
     UINT8 zero[16];

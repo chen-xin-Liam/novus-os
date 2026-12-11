@@ -14,7 +14,7 @@
 typedef struct {
     const UINT8 *p;
     const UINT8 *end;
-} asn1_reader;
+} asn1_reader_t;
 
 /* DER tags used by X.509. */
 #define ASN1_BOOLEAN        0x01u
@@ -31,21 +31,21 @@ typedef struct {
 #define ASN1_SET            0x31u
 
 /* Take a top-level reader over `buf[0..len)`. */
-void asn1_init(asn1_reader *r, const UINT8 *buf, UINT32 len);
+void asn1_init(asn1_reader_t *r, const UINT8 *buf, UINT32 len);
 
 /* Read the next TLV. On success writes the tag, value pointer and value
  * length, and advances the reader past it. Returns 0 or -1. */
-int asn1_next(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len);
+int asn1_next(asn1_reader_t *r, UINT8 *tag, const UINT8 **val, UINT32 *len);
 
 /* Read one TLV expecting `tag` and set `out` to its contents. */
-int asn1_enter(asn1_reader *r, UINT8 tag, asn1_reader *out);
+int asn1_enter(asn1_reader_t *r, UINT8 tag, asn1_reader_t *out);
 
 /* Peek the next tag without consuming it. Returns 0 or -1. */
-int asn1_peek(const asn1_reader *r, UINT8 *tag);
+int asn1_peek(const asn1_reader_t *r, UINT8 *tag);
 
 /* Read the next TLV and also report the whole TLV span (header+content),
  * which X.509 needs to hash the exact tbsCertificate bytes. */
-int asn1_next_full(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len,
+int asn1_next_full(asn1_reader_t *r, UINT8 *tag, const UINT8 **val, UINT32 *len,
                    const UINT8 **tlv, UINT32 *tlv_len);
 
 /* Decode an unsigned INTEGER value (big-endian, <= 8 bytes kept). */

@@ -6,19 +6,19 @@
  */
 #include "x25519.h"
 
-typedef struct { UINT64 v[5]; } fe;
+typedef struct { UINT64 v[5]; } fe_t;
 
 #define MASK51 0x7ffffffffffffULL
 
-static void fe_0(fe *h) { int i; for (i = 0; i < 5; i++) h->v[i] = 0; }
-static void fe_1(fe *h) { h->v[0] = 1; h->v[1] = h->v[2] = h->v[3] = h->v[4] = 0; }
+static void fe_0(fe_t *h) { int i; for (i = 0; i < 5; i++) h->v[i] = 0; }
+static void fe_1(fe_t *h) { h->v[0] = 1; h->v[1] = h->v[2] = h->v[3] = h->v[4] = 0; }
 
-static void fe_add(fe *h, const fe *f, const fe *g) {
+static void fe_add(fe_t *h, const fe_t *f, const fe_t *g) {
     int i;
     for (i = 0; i < 5; i++) h->v[i] = f->v[i] + g->v[i];
 }
 
-static void fe_sub(fe *h, const fe *f, const fe *g) {
+static void fe_sub(fe_t *h, const fe_t *f, const fe_t *g) {
     /* add 2p so the subtraction never underflows */
     h->v[0] = f->v[0] + 0x0FFFFFFFFFFFDAULL - g->v[0];
     h->v[1] = f->v[1] + 0x0FFFFFFFFFFFFEULL - g->v[1];
@@ -27,7 +27,7 @@ static void fe_sub(fe *h, const fe *f, const fe *g) {
     h->v[4] = f->v[4] + 0x0FFFFFFFFFFFFEULL - g->v[4];
 }
 
-static void fe_mul(fe *h, const fe *f, const fe *g) {
+static void fe_mul(fe_t *h, const fe_t *f, const fe_t *g) {
     UINT64 f0 = f->v[0], f1 = f->v[1], f2 = f->v[2], f3 = f->v[3], f4 = f->v[4];
     UINT64 g0 = g->v[0], g1 = g->v[1], g2 = g->v[2], g3 = g->v[3], g4 = g->v[4];
     __uint128_t r0, r1, r2, r3, r4;
@@ -55,9 +55,9 @@ static void fe_mul(fe *h, const fe *f, const fe *g) {
     c = h->v[0] >> 51; h->v[0] &= MASK51; h->v[1] += c;
 }
 
-static void fe_sq(fe *h, const fe *f) { fe_mul(h, f, f); }
+static void fe_sq(fe_t *h, const fe_t *f) { fe_mul(h, f, f); }
 
-static void fe_frombytes(fe *h, const UINT8 s[32]) {
+static void fe_frombytes(fe_t *h, const UINT8 s[32]) {
     UINT64 t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     int i;
     for (i = 0; i < 8; i++) t0 |= (UINT64)s[i] << (8 * i);
@@ -71,7 +71,7 @@ static void fe_frombytes(fe *h, const UINT8 s[32]) {
     h->v[4] = (t3 >> 12) & MASK51;
 }
 
-static void fe_tobytes(UINT8 out[32], const fe *h) {
+static void fe_tobytes(UINT8 out[32], const fe_t *h) {
     UINT64 t[5];
     UINT64 q;
     int i, b;
@@ -104,7 +104,7 @@ static void fe_tobytes(UINT8 out[32], const fe *h) {
     }
 }
 
-static void fe_cswap(fe *f, fe *g, UINT64 b) {
+static void fe_cswap(fe_t *f, fe_t *g, UINT64 b) {
     UINT64 mask = (UINT64)0 - b;
     int i;
     for (i = 0; i < 5; i++) {
@@ -122,9 +122,9 @@ static const UINT8 P_MINUS_2[32] = {
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 };
 
-static void fe_invert(fe *out, const fe *z) {
-    fe base = *z;
-    fe res;
+static void fe_invert(fe_t *out, const fe_t *z) {
+    fe_t base = *z;
+    fe_t res;
     int i;
     fe_1(&res);
     for (i = 254; i >= 0; i--) {
@@ -136,7 +136,7 @@ static void fe_invert(fe *out, const fe *z) {
     *out = res;
 }
 
-static void fe_copy(fe *h, const fe *f) {
+static void fe_copy(fe_t *h, const fe_t *f) {
     int i;
     for (i = 0; i < 5; i++) h->v[i] = f->v[i];
 }
@@ -144,8 +144,8 @@ static void fe_copy(fe *h, const fe *f) {
 void tls_x25519(UINT8 out[32], const UINT8 scalar_in[32],
                 const UINT8 point[32]) {
     UINT8 e[32];
-    fe x1, x2, z2, x3, z3;
-    fe a24;
+    fe_t x1, x2, z2, x3, z3;
+    fe_t a24;
     UINT64 swap = 0;
     int pos;
 
@@ -161,7 +161,7 @@ void tls_x25519(UINT8 out[32], const UINT8 scalar_in[32],
 
     for (pos = 254; pos >= 0; pos--) {
         UINT64 b = (e[pos >> 3] >> (pos & 7)) & 1u;
-        fe A, B, C, D, DA, CB, AA, BB, E, t;
+        fe_t A, B, C, D, DA, CB, AA, BB, E, t;
 
         swap ^= b;
         fe_cswap(&x2, &x3, swap);
@@ -198,7 +198,7 @@ void tls_x25519(UINT8 out[32], const UINT8 scalar_in[32],
     fe_cswap(&z2, &z3, swap);
 
     {
-        fe inv;
+        fe_t inv;
         fe_invert(&inv, &z2);
         fe_mul(&x2, &x2, &inv);
     }

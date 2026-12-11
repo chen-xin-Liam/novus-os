@@ -1,5 +1,5 @@
 /**
- * Novus OS - TLS 1.2 client (see tls12_client.h).
+ * Novus OS - TLS 1.2 client (see tls12_client_t.h).
  *
  * ECDHE over x25519 (RFC 8422) with AEAD record protection
  * (AES-128-GCM / ChaCha20-Poly1305, RFC 5288 / RFC 7905). The server
@@ -83,11 +83,11 @@ static void tr_add(const UINT8 *p, UINT32 n) {
         g_trlen += n;
     }
 }
-static void tr_hash(const tls_hash *h, UINT8 out[32]) {
+static void tr_hash(const tls_hash_t *h, UINT8 out[32]) {
     h->hash(g_tr, g_trlen, out);
 }
 
-static int read_exact(tls12_client *c, UINT8 *buf, UINT32 n) {
+static int read_exact(tls12_client_t *c, UINT8 *buf, UINT32 n) {
     UINT32 got = 0;
     while (got < n) {
         int r = c->io.recv(c->io_ctx, buf + got, n - got);
@@ -96,13 +96,13 @@ static int read_exact(tls12_client *c, UINT8 *buf, UINT32 n) {
     }
     return 0;
 }
-static int send_all(tls12_client *c, const UINT8 *buf, UINT32 n) {
+static int send_all(tls12_client_t *c, const UINT8 *buf, UINT32 n) {
     return c->io.send(c->io_ctx, buf, n);
 }
 
 /* ---- records ----------------------------------------------------------- */
 
-static int rec_read(tls12_client *c, UINT8 *type, UINT8 *payload, UINT32 *plen) {
+static int rec_read(tls12_client_t *c, UINT8 *type, UINT8 *payload, UINT32 *plen) {
     UINT8 hdr[5];
     UINT32 i, len;
 
@@ -145,7 +145,7 @@ static int rec_read(tls12_client *c, UINT8 *type, UINT8 *payload, UINT32 *plen) 
     return 0;
 }
 
-static int rec_write(tls12_client *c, UINT8 type, const UINT8 *payload,
+static int rec_write(tls12_client_t *c, UINT8 type, const UINT8 *payload,
                      UINT32 len) {
     UINT8 hdr[5];
 
@@ -190,7 +190,7 @@ static int rec_write(tls12_client *c, UINT8 type, const UINT8 *payload,
 /* ---- handshake framing ------------------------------------------------- */
 
 /* Returns the next complete handshake message (4-byte header included). */
-static int hs_next(tls12_client *c, UINT8 *msg, UINT32 cap, UINT32 *msglen) {
+static int hs_next(tls12_client_t *c, UINT8 *msg, UINT32 cap, UINT32 *msglen) {
     for (;;) {
         UINT8 type;
         UINT32 plen;
@@ -326,7 +326,7 @@ static void suite_params(UINT16 suite, UINT32 *key_len, UINT32 *iv_len) {
     }
 }
 
-static void derive_keys(tls12_client *c, const UINT8 pre_master[32]) {
+static void derive_keys(tls12_client_t *c, const UINT8 pre_master[32]) {
     UINT8 seed[64];
     UINT8 kb[160];
     UINT32 need;
@@ -349,7 +349,7 @@ static void derive_keys(tls12_client *c, const UINT8 pre_master[32]) {
 
 /* ---- handshake --------------------------------------------------------- */
 
-static int parse_certificate(const UINT8 *body, UINT32 len, x509_der *certs,
+static int parse_certificate(const UINT8 *body, UINT32 len, x509_der_t *certs,
                              UINT32 *ncerts) {
     UINT32 total, off, n = 0;
 
@@ -371,9 +371,9 @@ static int parse_certificate(const UINT8 *body, UINT32 len, x509_der *certs,
     return 0;
 }
 
-static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
+static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t io,
                                   void *io_ctx, const UINT8 *root_der,
-                                  UINT32 root_len, const x509_der *roots,
+                                  UINT32 root_len, const x509_der_t *roots,
                                   UINT32 nroots, UINT64 now_unix,
                                   void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                                   void (*rng)(UINT8 *, UINT32)) {
@@ -384,13 +384,13 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
     UINT8 pre_master[32];
     UINT8 base[32];
     UINT8 peer_pub[32];
-    x509_der certs[4];
+    x509_der_t certs[4];
     UINT32 chlen, mlen, i, ncerts = 0, siglen, sigalg, leaf_len;
     UINT8 tag;
     const UINT8 *body;
     UINT32 blen;
 
-    if (c == (tls12_client *)0 || io.send == 0 || io.recv == 0 ||
+    if (c == (tls12_client_t *)0 || io.send == 0 || io.recv == 0 ||
         sha256 == 0 || rng == 0 || host == (const char *)0 ||
         (root_der == 0 && (roots == 0 || nroots == 0u))) {
         return -1;
@@ -456,7 +456,7 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
     if (parse_certificate(body, blen, certs, &ncerts) != 0) return -1;
     {
         INT32 vr;
-        if (c->nroots != 0u && c->roots != (const x509_der *)0) {
+        if (c->nroots != 0u && c->roots != (const x509_der_t *)0) {
             vr = tls_chain_verify_set(certs, ncerts, c->roots, c->nroots,
                                       c->now_unix, c->host, c->hash.hash);
         } else {
@@ -507,7 +507,7 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
 
     /* Verify the ServerKeyExchange signature over the transcript. */
     {
-        x509_cert leaf;
+        x509_cert_t leaf;
         /*
          * RFC 5246 section 7.4.3 (and RFC 8422 for ECDHE): the signature
          * covers the client and server randoms followed by the
@@ -557,7 +557,7 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
             }
         } else if (sigalg == 0x0403u) {
             UINT8 qx[32], qy[32], r[32], s[32];
-            asn1_reader rd, seq;
+            asn1_reader_t rd, seq;
             const UINT8 *rp, *sp;
             UINT32 rl, sl, k;
             if (tls_x509_pubkey_ec(&leaf, qx, qy) != 0) return -1;
@@ -656,17 +656,17 @@ static INT32 tls12_connect_common(tls12_client *c, const char *host, tls_io io,
     return 0;
 }
 
-INT32 tls12_client_connect(tls12_client *c, const char *host, tls_io io,
+INT32 tls12_client_connect(tls12_client_t *c, const char *host, tls_io_t io,
                            void *io_ctx, const UINT8 *root_der, UINT32 root_len,
                            UINT64 now_unix,
                            void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                            void (*rng)(UINT8 *, UINT32)) {
     return tls12_connect_common(c, host, io, io_ctx, root_der, root_len,
-                                (const x509_der *)0, 0u, now_unix, sha256, rng);
+                                (const x509_der_t *)0, 0u, now_unix, sha256, rng);
 }
 
-INT32 tls12_client_connect_set(tls12_client *c, const char *host, tls_io io,
-                               void *io_ctx, const x509_der *roots,
+INT32 tls12_client_connect_set(tls12_client_t *c, const char *host, tls_io_t io,
+                               void *io_ctx, const x509_der_t *roots,
                                UINT32 nroots, UINT64 now_unix,
                                void (*sha256)(const UINT8 *, UINT64, UINT8 *),
                                void (*rng)(UINT8 *, UINT32)) {
@@ -674,13 +674,13 @@ INT32 tls12_client_connect_set(tls12_client *c, const char *host, tls_io io,
                                 roots, nroots, now_unix, sha256, rng);
 }
 
-int tls12_client_write(tls12_client *c, const UINT8 *data, UINT32 len) {
+int tls12_client_write(tls12_client_t *c, const UINT8 *data, UINT32 len) {
     if (c->state != TLS12_C_STATE_HS_DONE) return -1;
     if (len > 16384u) return -1;
     return rec_write(c, HS_APPLICATION, data, len);
 }
 
-int tls12_client_read(tls12_client *c, UINT8 *buf, UINT32 max) {
+int tls12_client_read(tls12_client_t *c, UINT8 *buf, UINT32 max) {
     for (;;) {
         UINT8 type;
         UINT32 plen;

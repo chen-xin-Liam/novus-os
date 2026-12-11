@@ -37,7 +37,7 @@ void *kmalloc(UINT64 size) {
 }
 void kfree(void *p) { free(p); }
 
-blkdev_t *ramdisk_init(UINT64 bytes) { (void)bytes; return NULL; }
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) { (void)bytes; return NULL; }
 
 static int img_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   (void)ctx;

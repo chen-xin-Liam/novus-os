@@ -23,7 +23,7 @@ void novus_sha256_host(const UINT8 *data, UINT64 len, UINT8 *out);
  * offset/length tables. This host repro checks a single connection against
  * one anchor (the QEMU test CA), so it uses the test anchor blob directly. */
 extern const UINT8 novus_e2e_root_der[];
-extern const UINT32 novus_e2e_root_len;
+extern const UINT32 g_novus_e2e_root_len;
 
 static int g_sock = -1;
 
@@ -56,7 +56,7 @@ static void my_rng(UINT8 *out, UINT32 len) {
 
 int main(void) {
     struct sockaddr_in sa;
-    tls13_client c;
+    tls13_client_t c;
     int rc;
     setvbuf(stderr, NULL, _IONBF, 0);
     const char *host = "10.0.2.2";
@@ -74,10 +74,10 @@ int main(void) {
         return 2;
     }
     fprintf(stderr, "[host] connected to 127.0.0.1:8443, root_len=%u\n",
-            novus_e2e_root_len);
+            g_novus_e2e_root_len);
 
-    rc = tls13_client_connect(&c, host, (tls_io){io_send, io_recv},
-                             (void *)0, novus_e2e_root_der, novus_e2e_root_len,
+    rc = tls13_client_connect(&c, host, (tls_io_t){io_send, io_recv},
+                             (void *)0, novus_e2e_root_der, g_novus_e2e_root_len,
                              (UINT64)time(NULL), my_sha256, my_rng);
     fprintf(stderr, "[host] tls13_client_connect rc=%d\n", rc);
     if (rc != 0) return 1;

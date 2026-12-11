@@ -60,13 +60,13 @@ int novusfs_bmap_sync(novusfs_fs_t *fs) {
 }
 
 /* Fold the dirty image into `txid` so the allocation becomes durable in the
- * same commit as the inode that names the block.  Called by wal_commit()
+ * same commit as the inode that names the block.  Called by novusfs_wal_commit()
  * before the commit marker is appended. */
 int novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid) {
   if (fs == NULL || !fs->mounted || !fs->bmap_dirty) {
     return 0;
   }
-  if (wal_log_block(fs, txid, fs->bmap_blk, fs->bmapbuf,
+  if (novusfs_wal_log_block(fs, txid, fs->bmap_blk, fs->bmapbuf,
                     NOVUSFS_BLOCK_SIZE) != 0) {
     return -1;
   }

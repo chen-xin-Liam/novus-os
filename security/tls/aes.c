@@ -89,12 +89,12 @@ static UINT8 rcon(int i) {
     return c;
 }
 
-int aes_init(aes_ctx *ctx, const UINT8 *key, UINT32 key_len) {
+int aes_init(aes_ctx_t *ctx, const UINT8 *key, UINT32 key_len) {
     UINT32 nk, nr, total, i;
     UINT8 w[60][4];
 
     build_sbox();
-    if (ctx == (aes_ctx *)0 || key == (const UINT8 *)0) return -1;
+    if (ctx == (aes_ctx_t *)0 || key == (const UINT8 *)0) return -1;
     if (key_len != 16 && key_len != 32) return -1;
     nk = key_len / 4;
     nr = nk + 6;
@@ -137,7 +137,7 @@ int aes_init(aes_ctx *ctx, const UINT8 *key, UINT32 key_len) {
     return 0;
 }
 
-void aes_encrypt_block(const aes_ctx *ctx, const UINT8 in[16], UINT8 out[16]) {
+void aes_encrypt_block(const aes_ctx_t *ctx, const UINT8 in[16], UINT8 out[16]) {
     UINT8 st[16];
     UINT32 r;
     int i;
