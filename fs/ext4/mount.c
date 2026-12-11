@@ -27,6 +27,7 @@ int ext4_probe(blkdev_t *dev) {
 
 int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   UINT32 i;
+  int    clamped = 0;
 
   if (fs == NULL || dev == NULL) {
     return -1;
@@ -35,6 +36,29 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   fs->dev = dev;
   if (ext4_sb_load(fs) != 0) {
     return -1;
+  }
+  /* s_blocks_count is what the formatter wrote, not what the medium holds: an
+   * image that stopped downloading, or a partition shrunk without telling
+   * ext4, leaves the volume describing blocks no sector backs. The allocator
+   * bounds itself with blocks_count (alloc.c), so a phantom tail is not
+   * "free space that fails later": ext4_alloc_block() hands a tail block to
+   * the write path, the bitmap bit and the free counters are already on the
+   * medium when the data write fails, and the block is leaked with an I/O
+   * error on top. The medium is the authority, as in fs/fat and fs/ntfs:
+   * shrink the volume to what exists and say so. */
+  if (dev->sector_count != 0u) {
+    UINT64 device_blocks = (UINT64)dev->sector_count /
+                           (UINT64)(fs->block_size / BLKDEV_SECTOR_SIZE);
+
+    if (fs->blocks_count > device_blocks) {
+      kputs("[EXT4] volume claims ");
+      kputs_hex(fs->blocks_count);
+      kputs(" blocks, device has ");
+      kputs_hex(device_blocks);
+      kputs(" blocks; using the device size\n");
+      fs->blocks_count = device_blocks;
+      clamped = 1;
+    }
   }
   if (fs->blocks_count <= (UINT64)fs->first_data_block) {
     return -1;
@@ -68,6 +92,18 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
     if (ext4_gd_read(fs, i, &fs->groups[i]) != 0) {
       kputs("[EXT4] group descriptor read failed\n");
       return -1;
+    }
+  }
+  /* The counters the formatter wrote describe the volume it saw. Once the
+   * volume has been shrunk to the medium, they count blocks that no longer
+   * exist, so the bitmaps are counted again under the real end. */
+  if (clamped != 0) {
+    if (ext4_recount_free(fs) == 0) {
+      kputs("[EXT4] free blocks recounted over the device: ");
+      kputs_hex(fs->free_blocks);
+      kputs(" free\n");
+    } else {
+      kputs("[EXT4] free counts left as recorded (bitmap unreadable)\n");
     }
   }
   fs->mounted = 1;

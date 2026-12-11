@@ -23,6 +23,7 @@ OPTIONAL_SHELL = (
     "ext4-rmdir-selftest.sh",
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
+    "ext4-clamp-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
