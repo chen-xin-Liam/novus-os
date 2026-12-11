@@ -84,6 +84,12 @@ endif
 # any launcher or recipe. See configs/host_paths.mk.
 -include configs/host_paths.mk
 
+# Reproducible builds: __DATE__/__TIME__ in the kernel sources would make
+# every rebuild differ. GCC honours SOURCE_DATE_EPOCH, so pin it here;
+# override it (or the environment variable) to stamp a real release date.
+SOURCE_DATE_EPOCH ?= 1767225600
+export SOURCE_DATE_EPOCH
+
 # When enabled, `make run` also builds and stages the C++98 smoke program.
 CPPCC_RUN_DEP := $(if $(filter y,$(CONFIG_USER_CPPCC)),cppcc-demo,)
 
@@ -336,8 +342,11 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
 
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
+# --no-insert-timestamp keeps the PE/COFF header timestamp at zero, so a
+# rebuild of the same sources produces byte-identical images.
 LDFLAGS := -shared -nostdlib -Wl,-dll -Wl,--subsystem,10 -Wl,-e,efi_main \
-           -Wl,--strip-debug -Wl,-Map=build/novus.map
+           -Wl,--strip-debug -Wl,--no-insert-timestamp \
+           -Wl,-Map=build/novus.map
 
 # Flat object naming: path separators become underscores, e.g.
 #   arch/x86_64/boot/main.c -> build/arch_x86_64_boot_main.o
@@ -658,7 +667,8 @@ out/win32/%.exe: user/win32compat/samples/%.c | out
 	-nostdlib -nostartfiles \
 	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
 	-Wl,--dynamicbase -Wl,--enable-reloc-section \
-	-Wl,--disable-auto-import -Wl,-e,novus_win32_main \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
 	-o $@ $< -lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
 
 # Self-hosted C++98 sample: the G++ frontend compiles the unmodified test
@@ -677,7 +687,8 @@ out/win32/cpp98test.exe: $(CPP98_SRC) $(CPP98_INC)/novus_entry.cpp | out
 	$(CXX) -nostdlib -nostartfiles \
 	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
 	-Wl,--dynamicbase -Wl,--enable-reloc-section \
-	-Wl,--disable-auto-import -Wl,-e,novus_win32_main \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
 	-o $@ $(@D)/cpp98test.o $(@D)/cpp98test_entry.o -lkernel32
 
 # resdemo.exe carries a .rsrc section: windres turns the .rc into a COFF
@@ -692,7 +703,8 @@ out/win32/resdemo.exe: user/win32compat/samples/resdemo.c out/win32/resdemo.res.
 	-nostdlib -nostartfiles \
 	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
 	-Wl,--dynamicbase -Wl,--enable-reloc-section \
-	-Wl,--disable-auto-import -Wl,-e,novus_win32_main \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,novus_win32_main \
 	-o $@ $< out/win32/resdemo.res.o \
 	-lkernel32 -ladvapi32 -luser32 -lgdi32 -lws2_32
 
@@ -711,7 +723,8 @@ $(WOW32_DEMO): user/win32compat/samples/wowdemo32.c | out
 	$(WOW32_CC) -O2 -ffreestanding -fno-stack-protector \
 	-fno-asynchronous-unwind-tables -nostdlib -nostartfiles \
 	-Wl,--subsystem,console -Wl,--image-base,0x400000 \
-	-Wl,--disable-auto-import -Wl,-e,__start \
+	-Wl,--disable-auto-import -Wl,--no-insert-timestamp \
+	-Wl,-e,__start \
 	-o $@ $< -lkernel32
 
 $(WIN32_BLOB_H): $(WIN32_BINS) $(WIN32_GEN) $(WOW32_DEMO) | build

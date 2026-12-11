@@ -113,6 +113,10 @@ flowchart TB
 | `make`、`gcc`（主机）、Python 3、`clang` | 主机工具、生成器、blob 转换（C 数组由 `tools/gen_cblob.py` 生成，不再依赖 xxd） | 相应目标失败 |
 | QEMU、OVMF、`qemu-img` | `run` / `run-iso` / 冒烟测试 | 无法启动 |
 
+> 工具链版本锁定在仓库根的 `deps.lock` 里，`make check` 会逐项比对宿主工具的
+> `--version` 输出；不一致即失败（`NOVUS_TOOLCHAIN_STRICT=0` 可降级为警告）。
+> 完整版本表与安装说明见 [构建环境](docs/build-env.md)。
+
 > 为什么内核 Rust 用 `msvc` target：`x86_64-unknown-none` 产出 ELF 对象，无法链接进 PE 镜像；`x86_64-pc-windows-msvc` 产出 COFF，mingw 链接器可直接消费。见 `Makefile:296-306`。
 
 ### 3.2 安装命令
@@ -243,10 +247,13 @@ make
 | `make check` | 语法、生成物漂移、仓库卫生、两个 Rust crate `cargo check` |
 | `make check-lint` | clippy/rustfmt 与 `tools/ci/lint-baseline.json` 对比，仅新增问题失败 |
 | `make check-lint-update` | 显式刷新 lint 基线（不要随手用） |
+| `make check-format` | clang-format 基线门禁，仅新增违规失败 |
+| `make check-artifacts` | 产物完整性（无 0 字节/截断/损坏文件）与镜像内容洁净检查 |
+| `make check-repro` | 两次干净全量构建的产物哈希必须逐字节一致 |
 | `make precheck` | 提交前门禁：环境 → 变更文件 → 静态分析（含指针越界）→ 文件完整性 → 汇总；默认只查变更文件 |
 | `make precheck-all` | 同一流程覆盖整棵已跟踪源码树 |
 | `make smoke` | 构建 live ISO 后跑 300 s 有界无头启动 |
-| `make pipeline` / `make ci` | check → check-lint → build → smoke，写 `out/ci/report.*` |
+| `make pipeline` / `make ci` | check-host → check → check-lint → check-format → build → check-artifacts → smoke，写 `out/ci/report.*` |
 
 `make precheck` 与托管 CI 的 Precheck 工作流是同一个脚本、同一套判定，结果写
 `out/ci/precheck/report.{txt,json}`；阶段定义、检查范围、输出格式与退出码见

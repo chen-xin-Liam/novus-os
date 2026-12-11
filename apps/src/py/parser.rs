@@ -15,7 +15,6 @@
 use crate::py::arena::Arena;
 use crate::py::ast::*;
 use crate::py::lexer::{Token, TokenKind};
-use crate::py::SYNTAX_ERR;
 
 pub struct Parser<'a> {
     tokens: &'a [Token<'a>],
@@ -196,7 +195,7 @@ impl<'a> Parser<'a> {
                     }
                     self.advance(); /* skip async */
                     if self.match_keyword(b"def") {
-                        let mut n = self.parse_function_def_raw();
+                        let n = self.parse_function_def_raw();
                         /* mark as async */
                         unsafe {
                             let p = n as *mut FunctionDefNode;
@@ -718,7 +717,7 @@ impl<'a> Parser<'a> {
                     if let Some(aname) = self.match_name() {
                         /* overwrite as "as_name" — we keep original name + note alias length */
                         unsafe {
-                            let slot = names.add(n as usize);
+                            let _ = names.add(n as usize);
                             /* push "as" as an extra pair not here — just mark last as alias */
                             /* Simpler: store as_name in same slot with a special encoding */
                             /* For MVP: just keep as_name as extra; compiler handles */
@@ -938,7 +937,7 @@ impl<'a> Parser<'a> {
             let targets = self.arena.alloc(max_targets as usize * core::mem::size_of::<*mut u8>(),
                                            core::mem::align_of::<*mut u8>())
                 as *mut *mut u8;
-            let mut nt: u16 = 0;
+            let mut nt: u16;
             unsafe { *targets.add(0) = expr; nt = 1; }
             /* chained: a = b = c = val */
             while self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {

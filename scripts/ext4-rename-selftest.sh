@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
-"$HOSTCC" -Iarch/x86_64/include -Ikernel -Ifs/ext4 \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Ifs/ext4 \
     -O1 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 scripts/ext4-rename-selftest.c \
     fs/ext4/volume.c fs/ext4/alloc.c fs/ext4/inode.c fs/ext4/dir.c \

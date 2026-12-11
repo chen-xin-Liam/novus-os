@@ -2,21 +2,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
-flags=(-Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
+flags=(-DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
        -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections
        -Wall -Wextra -Werror)
 link=(-Wl,--gc-sections)
-case "$("$HOSTCC" -dumpmachine)" in
+case "$("$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -dumpmachine)" in
     *mingw*)
         link=(-Wl,--gc-sections -Wl,--image-base,0x400000 -Wl,--disable-dynamicbase)
         ;;
 esac
 mkdir -p build/tests
 python3 tools/fontgen/fallback.py build/nd_font_fallback.h
-"$HOSTCC" "${flags[@]}" scripts/memory-selftest.c scripts/host_stubs.c "${link[@]}" \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" scripts/memory-selftest.c scripts/host_stubs.c "${link[@]}" \
     -o build/tests/memory-selftest.exe
 build/tests/memory-selftest.exe
-"$HOSTCC" "${flags[@]}" -DCONFIG_NOVUS_GUI=1 -DND_SELFTEST_ONLY=1 scripts/display-selftest.c \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" -DCONFIG_NOVUS_GUI=1 -DND_SELFTEST_ONLY=1 scripts/display-selftest.c \
     graphics/nd_core.c graphics/nd_font.c graphics/nd_font_uni.c \
     graphics/nd_lang.c graphics/nd_lang_dict.c graphics/nd_theme.c \
     graphics/nd_jpeg.c graphics/nd_demo.c \

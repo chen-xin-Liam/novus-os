@@ -10,6 +10,8 @@
 #   make check-format     clang-format baseline gate (fails on new issues)
 #   make check-format-update
 #                         refresh tools/ci/clang-format-baseline.json
+#   make check-artifacts  artifact integrity and image content hygiene
+#   make check-repro      two clean builds must hash identically
 #   make smoke            build the live ISO, then a 300 s bounded QEMU boot
 #   make pipeline / ci    run all stages in order and write out/ci/report.txt
 #
@@ -44,7 +46,7 @@ PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
 .PHONY: check-host check check-lint check-lint-update check-format \
-        check-format-update smoke pipeline ci \
+        check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
 
@@ -68,6 +70,16 @@ check-format: | $(CI_DIR)
 
 check-format-update: | $(CI_DIR)
 	$(PYTHON) scripts/ci_format.py --update-baseline
+
+# Artifact checks need the images, so they run after the build stage.
+check-artifacts: out/novus-live.iso | $(CI_DIR)
+	$(PYTHON) scripts/artifact_check.py
+	$(PYTHON) scripts/image_content_check.py
+
+# Two clean builds must produce byte-identical artifacts. Slow (it builds
+# twice), so it is a separate target rather than part of the pipeline.
+check-repro:
+	$(PYTHON) scripts/repro_check.py
 
 smoke: $(SMOKE_IMAGE) | $(CI_DIR)
 	$(PYTHON) scripts/ci_smoke.py --image $(SMOKE_IMAGE) --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE) --output $(CI_DIR)/smoke

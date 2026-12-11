@@ -1,0 +1,27 @@
+# Novus OS - pinned host dependencies.
+#
+# This file is the single source of truth for the host toolchain and build
+# dependencies the release was built and verified with. scripts/toolchain_check.py
+# compares the installed tools against these entries before a build; a mismatch
+# is an error unless NOVUS_TOOLCHAIN_STRICT=0 is set.
+#
+# The version column is the exact string that must appear in the tool's
+# `--version` output. Update an entry deliberately, together with the matching
+# table in docs/build-env.md, when the toolchain moves.
+#
+# Format: <kind> <name> <version>
+#   toolchain  - required to build; the build fails without it
+#   tool       - optional, used by tests or packaging only
+#
+toolchain x86_64-w64-mingw32-gcc 14-win32
+toolchain x86_64-w64-mingw32-g++ 14-win32
+toolchain x86_64-w64-mingw32-ld 2.44
+toolchain x86_64-w64-mingw32-objcopy 2.44
+toolchain x86_64-w64-mingw32-windres 2.44
+toolchain gcc 14.2.0
+toolchain ld 2.44
+toolchain rustc 1.100.1
+toolchain cargo 1.100.1
+toolchain python3 3.13.5
+toolchain make 4.4.1
+tool qemu-system-x86_64 10.0.13

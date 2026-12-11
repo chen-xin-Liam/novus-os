@@ -23,6 +23,12 @@ typedef short              INT16;
 typedef int                INT32;
 typedef long long          INT64;
 
+/* Lets a header that needs the fixed-width types reuse these instead of
+ * defining its own. The two spellings are not the same type on LP64
+ * hosts (unsigned long long vs unsigned long), so a translation unit
+ * must pick exactly one of them. */
+#define NOVUS_TYPES_DEFINED 1
+
 /* x86_64 UEFI: pointer-sized natural types. On the Windows ABI a plain
  * "long" is 32 bits, so "long long" is the 64-bit integer of choice. */
 typedef UINT64 UINTN;

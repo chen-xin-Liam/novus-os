@@ -469,17 +469,15 @@ $(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
 	$(MODE_SHELL_MARK):SHELL.YES
 
 # The live ESP. BOOTX64.EFI is the firmware's default fallback path;
-# NOVUS/SYSTEM.IMG is the live root; NOVUS/TEST.NKM is the signed module
-# the loader verifies; WPAPERS.PKG is the photo package the wallpaper
+# NOVUS/SYSTEM.IMG is the live root; WPAPERS.PKG is the photo package the wallpaper
 # layer stages; APPS/DEMO.NUC is staged for the boot-stage NUC loader.
 # ESP.IMG (the install template) is published in the ISO directory tree
 # instead — the installer reads it from the CD-ROM mount point.
-$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(NKM_MOD) \
+$(ESP_IMG): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(WPKG_IMG) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
 	$(NOVUS_IMG):SYSTEM.IMG \
-	$(NKM_MOD):TEST.NKM \
 	$(WPKG_IMG):WPAPERS.PKG \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
@@ -535,12 +533,11 @@ iso-testapp: $(TESTAPP_ISO)
 # no longer fits the 16 MiB template. The testapp disc is for running the
 # bundled installers, so the install template is not needed here. It still
 # stays under the El Torito 32 MiB limit.
-$(TESTAPP_ESP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) $(NKM_MOD) | out
+$(TESTAPP_ESP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) | out
 	$(MKFAT) $@ $(TESTAPP_ESP_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
 	$(NOVUS_IMG):SYSTEM.IMG \
 	$(WPKG_IMG):WPAPERS.PKG \
-	$(NKM_MOD):TEST.NKM \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
 
 $(TESTAPP_ISO): $(MKISO) $(TESTAPP_ESP) out/NOVUS.EFI $(NOVUS_IMG) $(TESTAPP_SRC) | out
@@ -577,12 +574,11 @@ $(INSTALL_MARKER): | out
 	: > $@
 
 $(INSTALL_ESP_IMG): $(MKFAT) $(INSTALL_MARKER) out/NOVUS.EFI $(NOVUS_IMG) \
-			$(NKM_MOD) $(WPKG_IMG) \
+			$(WPKG_IMG) \
 			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
 	$(MKFAT) $@ $(ESP_SIZE_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
 	$(NOVUS_IMG):SYSTEM.IMG \
-	$(NKM_MOD):TEST.NKM \
 	$(WPKG_IMG):WPAPERS.PKG \
 	$(INSTALL_MARKER):INSTALL.YES \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)

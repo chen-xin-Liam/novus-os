@@ -224,6 +224,42 @@ def check_include_cycles(files: list[Path]) -> tuple[bool, str]:
     return True, f"{len(known)} files, {sum(map(len, edges.values()))} include edges, acyclic"
 
 
+def check_toolchain(files: list[Path]) -> tuple[bool, str]:
+    """Verify the host toolchain against the pinned deps.lock entries."""
+    lock = ROOT / "deps.lock"
+    if not lock.is_file():
+        return False, "deps.lock is missing"
+    import subprocess
+    import shutil
+    problems = []
+    checked = 0
+    for raw in lock.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            problems.append(f"malformed deps.lock line: {raw!r}")
+            continue
+        kind, name, pinned = parts
+        binary = shutil.which(name)
+        if binary is None:
+            if kind == "toolchain":
+                problems.append(f"{name}: not found on PATH")
+            continue
+        result = subprocess.run([binary, "--version"], capture_output=True,
+                                text=True, timeout=30)
+        output = (result.stdout or result.stderr or "").strip().splitlines()
+        reported = output[0] if output else ""
+        checked += 1
+        pattern = rf"(?<![0-9A-Za-z._-]){re.escape(pinned)}(?![0-9A-Za-z._-])"
+        if re.search(pattern, reported) is None:
+            problems.append(f"{name}: expected {pinned}, found {reported!r}")
+    if problems:
+        return False, "; ".join(problems[:6])
+    return True, f"{checked} pinned toolchain entries"
+
+
 RUST_CRATES = (
     ("apps", Path("apps/Cargo.toml"), ("--lib", "--bins")),
     ("novuslib-rs", Path("lib/novuslib-rs/Cargo.toml"), ("--lib",)),
@@ -260,6 +296,7 @@ def main() -> int:
         ("c-style", lambda: check_c_style(files)),
         ("commented-code", lambda: check_commented_code(files)),
         ("include-graph", lambda: check_include_cycles(files)),
+        ("toolchain", lambda: check_toolchain(files)),
         ("rust-check", check_rust),
     ):
         try:

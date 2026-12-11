@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
 
-"$HOSTCC" -O2 -Wall -Wextra -Werror scripts/dwm-selftest.c \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -O2 -Wall -Wextra -Werror scripts/dwm-selftest.c \
     -o build/tests/dwm-selftest
 build/tests/dwm-selftest
 

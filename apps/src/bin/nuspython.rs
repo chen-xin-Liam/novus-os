@@ -95,8 +95,15 @@ fn run_smoke(buf: &mut [u8; 512], len: &mut u16) {
      * We use raw pointers to separate the mutable-borrow lifetime (lex) from
      * the immutable-borrow lifetime (parser) — Lexer<'a> carries a lifetime
      * that would otherwise keep tokens mutably borrowed past the scope end. */
-    let mut tokens: [novus_apps::py::lexer::Token; 4096] =
-        unsafe { core::mem::zeroed() };
+    let mut tokens: [novus_apps::py::lexer::Token; 4096] = core::array::from_fn(|_| {
+        novus_apps::py::lexer::Token {
+            kind: novus_apps::py::lexer::TokenKind::Error,
+            line: 0,
+            start: 0,
+            len: 0,
+            text: b"",
+        }
+    });
     let n_toks: usize = {
         let lex_tokens = unsafe {
             core::slice::from_raw_parts_mut(tokens.as_mut_ptr(), 4096)

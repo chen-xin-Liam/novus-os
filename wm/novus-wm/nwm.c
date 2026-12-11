@@ -1008,11 +1008,6 @@ static void compose(nd_rect_t clip) {
    * repaints the software pointer on top. */
 }
 
-static void paint(nd_rect_t clip) {
-  compose(clip);
-  nd_present(clip);
-}
-
 /* One frame from several dirty rectangles: compose each patch off-screen,
  * then hand the whole list to one present. Several presents would each wait
  * for their own blank, so the patches have to travel together - that is the
