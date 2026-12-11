@@ -131,6 +131,22 @@ int ext4_add_extent(ext4_fs_t *f, UINT32 ino, ext4_inode_t *in, UINT32 lblk,
   return 0;
 }
 
+/* This fixture is an extents volume: its inodes carry an extent tree, so the
+ * directory growth path never takes the classic block-map branch. Both symbols
+ * exist because dir.c links against them. */
+int ext4_extents_on(ext4_fs_t *f) {
+  (void)f;
+  return 1;
+}
+
+int blockmap_link(ext4_fs_t *f, ext4_inode_t *in, UINT32 lblk, UINT64 blk) {
+  (void)f;
+  (void)in;
+  (void)lblk;
+  (void)blk;
+  return -1;
+}
+
 int ext4_inode_read(ext4_fs_t *f, UINT32 ino, ext4_inode_t *out) {
   (void)f;
   if (ino != DIR_INO) {

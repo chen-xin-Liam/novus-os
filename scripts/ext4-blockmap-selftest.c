@@ -719,6 +719,150 @@ int main(void) {
     CHECK(fs.free_inodes == inodes0);
   }
 
+  /* A volume without the extents feature: ext2/ext3, and ext4 made with
+   * -O ^extent. Every inode there is a classic block map, so creating a file
+   * must not write an extent header or set the extents flag - and a directory
+   * that has to grow must grow through pointers. Growing it through
+   * ext4_add_extent() put a header over the direct slots and every entry the
+   * directory held, "." and ".." included, became unreachable. The feature bit
+   * is what decides, so the case is reached by clearing it. */
+  {
+    UINT32 blocks0 = fs.free_blocks;
+    UINT32 inodes0 = fs.free_inodes;
+    UINT32 bs = fs.block_size;
+    UINT32 ino;
+    UINT8  data[3000];
+    UINT8  got[64];
+
+    fs.feature_incompat &= ~EXT4_INCOMPAT_EXTENTS;
+
+    ino = ext4_creat(&fs, fs.root_ino, "legacy.txt");
+    CHECK(ino != 0u);
+    {
+      ext4_inode_t in;
+
+      CHECK(ext4_inode_read(&fs, ino, &in) == 0);
+      CHECK((in.flags & EXT4_INODE_FLAG_EXTENTS) == 0u);
+      CHECK(get_le16(in.i_block) != 0xF30Au);
+    }
+    for (i = 0; i < sizeof(data); i++) {
+      data[i] = (UINT8)(i * 7u + 3u);
+    }
+    CHECK(ext4_write(&fs, ino, 0u, data, sizeof(data)) == (int)sizeof(data));
+    {
+      ext4_inode_t in;
+      UINT32       want = ((UINT32)sizeof(data) + bs - 1u) / bs;
+
+      CHECK(ext4_inode_read(&fs, ino, &in) == 0);
+      CHECK((in.flags & EXT4_INODE_FLAG_EXTENTS) == 0u);
+      CHECK(get_le16(in.i_block) != 0xF30Au);
+      CHECK(in.size == sizeof(data));
+      CHECK(in.blocks == want * (bs / 512u));
+    }
+    CHECK(ext4_read(&fs, ino, 0u, got, sizeof(got)) == (INT64)sizeof(got));
+    CHECK(memcmp(got, data, sizeof(got)) == 0);
+    CHECK(ext4_read(&fs, ino, sizeof(data) - 8u, got, 8u) == 8);
+    CHECK(memcmp(got, data + sizeof(data) - 8u, 8u) == 0);
+
+    /* A directory on such a volume, filled until it needs a second block. */
+    {
+      UINT32 din = ext4_mkdir(&fs, fs.root_ino, "olddir");
+      char   name[32];
+      UINT32 first = 0u;
+      UINT32 k;
+      int    all = 1;
+
+      CHECK(din != 0u);
+      {
+        ext4_inode_t d;
+
+        CHECK(ext4_inode_read(&fs, din, &d) == 0);
+        CHECK((d.flags & EXT4_INODE_FLAG_EXTENTS) == 0u);
+        CHECK(get_le16(d.i_block) != 0xF30Au);
+        CHECK(get_le32(d.i_block) != 0u);
+      }
+      /* Shape the directory the way an ext2/ext3 volume stores it: one direct
+       * pointer and no extent tree, which is what a directory made by ext2 and
+       * then grown here looked like. The growth path has to keep it a block
+       * map; hanging an extent tree off it replaced the direct pointers, and
+       * every entry in the first block - "." and ".." included - went with
+       * them. */
+      {
+        ext4_inode_t d;
+        UINT64       phys;
+
+        CHECK(ext4_inode_read(&fs, din, &d) == 0);
+        if (get_le16(d.i_block) == 0xF30Au) {
+          phys = ((UINT64)get_le16(d.i_block + 18) << 32) |
+                 get_le32(d.i_block + 20);
+        } else {
+          phys = get_le32(d.i_block);
+        }
+        CHECK(phys != 0u);
+        memset(d.i_block, 0, sizeof(d.i_block));
+        put_le32(d.i_block, (UINT32)phys);
+        d.flags &= ~EXT4_INODE_FLAG_EXTENTS;
+        CHECK(ext4_inode_write(&fs, din, &d) == 0);
+      }
+      for (k = 0; k < 200u; k++) {
+        UINT32 c;
+
+        snprintf(name, sizeof(name), "f%03u_%s.txt", k,
+                 "abcdefghijklmnop");
+        c = ext4_creat(&fs, din, name);
+        if (c == 0u) {
+          all = 0;
+        } else if (k == 0u) {
+          first = c;
+        }
+      }
+      CHECK(all == 1);
+      {
+        ext4_inode_t d;
+
+        CHECK(ext4_inode_read(&fs, din, &d) == 0);
+        CHECK(d.size > (UINT64)bs);          /* it did have to grow */
+        CHECK(get_le16(d.i_block) != 0xF30Au);
+      }
+      /* The entries that lived in the first block are still reachable. */
+      CHECK(first != 0u);
+      CHECK(ext4_lookup(&fs, din, "f000_abcdefghijklmnop.txt") == first);
+      g_seen = 0u;
+      CHECK(ext4_readdir(&fs, din, list_cb, NULL) == 0);
+      CHECK(g_seen >= 202u); /* "." and ".." plus the two hundred files */
+      /* ... and the first block still holds "." and "..". */
+      CHECK(ext4_lookup(&fs, din, ".") == din);
+      CHECK(ext4_lookup(&fs, din, "..") == fs.root_ino);
+
+      /* Take it apart again: the grown block map must give every block back. */
+      {
+        int ok = 1;
+
+        for (k = 0; k < 200u; k++) {
+          snprintf(name, sizeof(name), "f%03u_%s.txt", k,
+                   "abcdefghijklmnop");
+          if (ext4_unlink(&fs, din, name) != 0) {
+            ok = 0;
+          }
+        }
+        CHECK(ok == 1);
+      }
+      CHECK(ext4_unlink(&fs, fs.root_ino, "olddir") == 0);
+      {
+        ext4_inode_t lb;
+
+        CHECK(ext4_inode_read(&fs, ino, &lb) == 0);
+        CHECK(lb.blocks == bs / 512u);
+        CHECK(lb.size == sizeof(data));
+      }
+      CHECK(ext4_inode_can_free(&fs, ino) == 1);
+      CHECK(ext4_unlink(&fs, fs.root_ino, "legacy.txt") == 0);
+      CHECK(ext4_lookup(&fs, fs.root_ino, "legacy.txt") == 0u);
+      CHECK(fs.free_blocks == blocks0);
+      CHECK(fs.free_inodes == inodes0);
+    }
+  }
+
   CHECK(ext4_readdir(&fs, fs.root_ino, list_cb, NULL) == 0);
   CHECK(g_seen >= 2u);
   CHECK(ext4_sync(&fs) == 0);

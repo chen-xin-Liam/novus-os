@@ -461,16 +461,28 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
       (void)ext4_free_block(fs, newblk);
       return -1;
     }
-    if (ext4_add_extent(fs, dir_ino, &dir, nblocks, 1, newblk) != 0) {
-      (void)ext4_free_block(fs, newblk);
-      return -1;
+    if (ext4_rd16(dir.i_block) == EXT4_EXTENT_MAGIC) {
+      if (ext4_add_extent(fs, dir_ino, &dir, nblocks, 1, newblk) != 0) {
+        (void)ext4_free_block(fs, newblk);
+        return -1;
+      }
+      /* The new block belongs to the directory inode, and i_blocks is what says
+       * so: growing only i_size left every multi-block directory reporting one
+       * block less than it owned, which e2fsck corrects as "i_blocks is N,
+       * should be M". */
+      dir.blocks += fs->block_size / 512u;
+    } else {
+      /* A classic block map (an ext2/ext3 volume, or a directory moved here
+       * from one) grows through its direct slots and indirect trees. Calling
+       * ext4_add_extent() on it wrote an extent header over those slots, and
+       * every entry the directory already held - "." and ".." included - went
+       * with them. blockmap_link() counts the block itself. */
+      if (blockmap_link(fs, &dir, nblocks, newblk) != 0) {
+        (void)ext4_free_block(fs, newblk);
+        return -1;
+      }
     }
     dir.size = (UINT64)(nblocks + 1u) * fs->block_size;
-    /* The new block belongs to the directory inode, and i_blocks is what says
-     * so: growing only i_size left every multi-block directory reporting one
-     * block less than it owned, which e2fsck corrects as "i_blocks is N,
-     * should be M". */
-    dir.blocks += fs->block_size / 512u;
     if (ext4_inode_write(fs, dir_ino, &dir) != 0) {
       return -1;
     }
@@ -494,15 +506,21 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   memset(&in, 0, sizeof(in));
   in.mode = 0x81A4u; /* S_IFREG | 0644 */
   in.links = 1;
-  in.flags = EXT4_INODE_FLAG_EXTENTS;
   in.size = 0;
   in.extra_isize = 32;
-  /* Start with an empty extent tree so a hole maps cleanly on the first
-   * write instead of being treated as a corrupt inode. */
-  ext4_wr16(in.i_block + 0, EXT4_EXTENT_MAGIC);
-  ext4_wr16(in.i_block + 2, 0); /* zero extents */
-  ext4_wr16(in.i_block + 4, 4); /* room for four */
-  ext4_wr16(in.i_block + 6, 0); /* depth: a leaf */
+  /* Only a volume that has the extents feature may hold an extent tree: on an
+   * ext2/ext3 volume the inode is a classic block map and starts with no
+   * pointers at all, and an extent header written there is an inode the rest of
+   * the world calls corrupt. */
+  if (ext4_extents_on(fs) != 0) {
+    in.flags = EXT4_INODE_FLAG_EXTENTS;
+    /* Start with an empty extent tree so a hole maps cleanly on the first
+     * write instead of being treated as a corrupt inode. */
+    ext4_wr16(in.i_block + 0, EXT4_EXTENT_MAGIC);
+    ext4_wr16(in.i_block + 2, 0); /* zero extents */
+    ext4_wr16(in.i_block + 4, 4); /* room for four */
+    ext4_wr16(in.i_block + 6, 0); /* depth: a leaf */
+  }
   if (ext4_inode_write(fs, ino, &in) != 0) {
     (void)ext4_free_inode(fs, ino);
     return 0;
@@ -558,19 +576,31 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   memset(&in, 0, sizeof(in));
   in.mode = 0x41EDu; /* S_IFDIR | 0755 */
   in.links = 2;
-  in.flags = EXT4_INODE_FLAG_EXTENTS;
   in.size = fs->block_size;
   in.blocks = fs->block_size / 512u;
-  memset(eb, 0, sizeof(eb));
-  ext4_wr16(eb + 0, EXT4_EXTENT_MAGIC);
-  ext4_wr16(eb + 2, 1);   /* one extent */
-  ext4_wr16(eb + 4, 4);   /* room for four */
-  ext4_wr16(eb + 6, 0);   /* depth: a leaf */
-  ext4_wr32(eb + 12, 0);  /* first logical block */
-  ext4_wr16(eb + 16, 1);  /* length 1 */
-  ext4_wr16(eb + 18, (UINT16)(blk >> 32));
-  ext4_wr32(eb + 20, (UINT32)(blk & 0xFFFFFFFFu));
-  memcpy(in.i_block, eb, sizeof(in.i_block));
+  if (ext4_extents_on(fs) != 0) {
+    in.flags = EXT4_INODE_FLAG_EXTENTS;
+    memset(eb, 0, sizeof(eb));
+    ext4_wr16(eb + 0, EXT4_EXTENT_MAGIC);
+    ext4_wr16(eb + 2, 1);   /* one extent */
+    ext4_wr16(eb + 4, 4);   /* room for four */
+    ext4_wr16(eb + 6, 0);   /* depth: a leaf */
+    ext4_wr32(eb + 12, 0);  /* first logical block */
+    ext4_wr16(eb + 16, 1);  /* length 1 */
+    ext4_wr16(eb + 18, (UINT16)(blk >> 32));
+    ext4_wr32(eb + 20, (UINT32)(blk & 0xFFFFFFFFu));
+    memcpy(in.i_block, eb, sizeof(in.i_block));
+  } else {
+    /* No extents feature: the first block is the first direct pointer. A block
+     * number the 32-bit slot cannot hold is not addressable in a classic map. */
+    if ((blk >> 32) != 0u) {
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return 0;
+    }
+    in.flags = 0u;
+    ext4_wr32(in.i_block, (UINT32)blk);
+  }
   if (ext4_inode_write(fs, ino, &in) != 0) {
     (void)ext4_free_block(fs, blk);
     (void)ext4_free_inode(fs, ino);
@@ -719,6 +749,14 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         kputs("[EXT4] unlink: directory is not empty\n");
         return -1;
       }
+    }
+    /* dir_is_empty() walked the child and left its first block in g_dirblk, so
+     * the record below would be marked deleted in a copy of the *child's*
+     * block and that copy written over the parent's - every other name in the
+     * parent's block went with it, which is how deleting a subdirectory made its
+     * siblings disappear. Read the parent's block back before touching it. */
+    if (ext4_blk_read(fs, found_phys, g_dirblk) != 0) {
+      return -1;
     }
     /* Another name still points at this inode: drop one link and keep the
      * data. Truncating here made every other hard link a dangling name. That

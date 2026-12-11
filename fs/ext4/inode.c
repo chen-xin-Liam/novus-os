@@ -117,6 +117,8 @@ static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
                            UINT64 *phys);
 static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
                         UINT64 *phys);
+int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
+int ext4_extents_on(ext4_fs_t *fs);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -137,7 +139,8 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
    * map (the ext2/ext3 layout). Reading one used to stop here with -1, so such
    * a file could be stat'ed and - since the last batch - deleted, but never
    * read. */
-  if (ext4_rd16(node) != EXT4_EXTENT_MAGIC && inode_has_block_map(in)) {
+  if (ext4_rd16(node) != EXT4_EXTENT_MAGIC &&
+      (ext4_extents_on(fs) == 0 || inode_has_block_map(in))) {
     return blockmap_lookup(fs, in, lblk, phys);
   }
   depth = 0;
@@ -528,7 +531,7 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
    * tree, and a write that starts there must fail whole - a partial write that
    * stopped at the first unnameable block would leave the file half updated. */
   blockmap = (ext4_rd16(in.i_block) != EXT4_EXTENT_MAGIC &&
-              inode_has_block_map(&in)) ? 1 : 0;
+              (ext4_extents_on(fs) == 0 || inode_has_block_map(&in))) ? 1 : 0;
   if (blockmap != 0 && len != 0u) {
     UINT64 ptrs = fs->block_size / 4u;
     UINT64 limit = 12u + ptrs + ptrs * ptrs + ptrs * ptrs * ptrs;
@@ -827,8 +830,26 @@ static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
  * level names the one below it. Every block this call took off the bitmap is
  * released again, and every slot it wrote is cleared, if a later step fails, so
  * a failed write leaves the map exactly as it was. */
-static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
-                        UINT64 *phys) {
+/* Why the feature bit and not the inode decides an inode's layout: an ext2 or
+ * ext3 volume (and an ext4 volume made with -O ^extent) has no extents feature,
+ * so every inode there is a classic block map. Writing an extent header into
+ * such an inode produces something only this driver can read - ext2 drivers and
+ * e2fsck see a corrupt inode - and growing a directory through
+ * ext4_add_extent() overwrote the twelve direct slots it was pointing at, which
+ * made every entry of that directory vanish. */
+int ext4_extents_on(ext4_fs_t *fs) {
+  if (fs == NULL) {
+    return 0;
+  }
+  return (fs->feature_incompat & EXT4_INCOMPAT_EXTENTS) != 0u ? 1 : 0;
+}
+
+/* Hang `data` (or a freshly allocated block when `data` is 0) off `lblk`,
+ * creating whatever pointer blocks the map is missing. On failure only the
+ * blocks this call allocated are released; a block handed in by the caller
+ * stays the caller's to free. */
+static int blockmap_hook(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
+                         UINT64 data, UINT64 *phys) {
   UINT32 n = blockmap_ptrs(fs);
   UINT32 idx;
   UINT32 depth;
@@ -843,13 +864,13 @@ static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
   UINT64 wblk[3]; /* pointer blocks already rewritten, and the slot in each */
   UINT32 wslot[3];
   UINT32 nw = 0;
-  UINT64 data = 0;
+  int    own = (data == 0u) ? 1 : 0;
   UINT64 top;
   UINT32 blocks_before = in->blocks;
 
   *phys = 0;
   if (lblk < 12u) {
-    if (ext4_alloc_block(fs, &data) != 0) {
+    if (own != 0 && ext4_alloc_block(fs, &data) != 0) {
       return -1;
     }
     ext4_wr32(in->i_block + lblk * 4u, (UINT32)data);
@@ -914,10 +935,12 @@ static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
       in->blocks += fs->block_size / 512u;
     }
   }
-  if (ext4_alloc_block(fs, &data) != 0) {
-    goto fail;
+  if (own != 0) {
+    if (ext4_alloc_block(fs, &data) != 0) {
+      goto fail;
+    }
+    made[nmade++] = data;
   }
-  made[nmade++] = data;
   for (d = 1u; d <= depth; d++) {
     UINT64 child = (d == 1u) ? data : path[d - 2u];
 
@@ -956,6 +979,20 @@ fail:
   }
   in->blocks = blocks_before;
   return -1;
+}
+
+/* Give `lblk` a fresh block and name it in the map. */
+static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
+                        UINT64 *phys) {
+  return blockmap_hook(fs, in, lblk, 0u, phys);
+}
+
+/* Name a block the caller already allocated and filled, which is how a
+ * directory block joins the map. */
+int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk) {
+  UINT64 ignored = 0;
+
+  return blockmap_hook(fs, in, lblk, blk, &ignored);
 }
 
 /* Release one indirect subtree. `depth` counts how many pointer levels sit
