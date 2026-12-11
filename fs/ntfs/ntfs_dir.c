@@ -1499,13 +1499,71 @@ UINT32 ntfs_mkdir(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   return ntf_new_record(fs, dir, name, 1u);
 }
 
+static int ntf_record_release(ntfs_fs_t *fs, UINT32 rec, int free_it);
+
+typedef struct {
+  UINT32 count;
+} ntf_kid_ctx_t;
+
+static int ntf_kid_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                      UINT64 size) {
+  ntf_kid_ctx_t *c = (ntf_kid_ctx_t *)arg;
+
+  (void)rec;
+  (void)is_dir;
+  (void)size;
+  if (name == NULL) {
+    return 0;
+  }
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return 0;
+  }
+  c->count++;
+  return 1;
+}
+
+/* A directory is empty when its index holds nothing but "." and "..". The VFS
+ * checks this before it calls, but a back end that removes the name anyway
+ * orphans every child record and every cluster they own, so it checks too. */
+static int ntf_dir_is_empty(ntfs_fs_t *fs, UINT32 dir, UINT32 *count) {
+  ntf_kid_ctx_t c;
+
+  c.count = 0u;
+  if (ntf_index_walk(fs, dir, ntf_kid_cb, &c) != 0) {
+    return -1;
+  }
+  *count = c.count;
+  return 0;
+}
+
 int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   UINT32 rec = 0u;
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT16 flags;
 
   if (ntf_lookup_rec(fs, dir, name, &rec) != 0) {
     return -1;
   }
   if (rec == 0u || rec == fs->root_record || rec < NTFS_FIRST_USER_RECORD) {
+    return -1;
+  }
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  flags = ntf_le16(buf + 0x16);
+  if ((flags & NTFS_REC_DIR) != 0u) {
+    UINT32 kids = 0u;
+
+    if (ntf_dir_is_empty(fs, rec, &kids) != 0 || kids != 0u) {
+      kputs("[NTFS] unlink: directory is not empty\n");
+      return -1;
+    }
+  }
+  /* Ask before removing the name: a record whose runlist cannot be decoded
+   * used to lose its name and then free whatever the broken offsets named. */
+  if (ntf_record_release(fs, rec, 0) != 0) {
+    kputs("[NTFS] unlink: record runs cannot be decoded; refused\n");
     return -1;
   }
   if (ntf_index_remove(fs, dir, name) != 0) {
@@ -1563,50 +1621,139 @@ int ntfs_record_alloc(ntfs_fs_t *fs, UINT32 *rec_out) {
   return -1;
 }
 
-int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
-  UINT8 buf[NTFS_RECORD_SIZE];
+/* Walk one non-resident attribute's runlist and, when `free_it` is set, hand
+ * every run back to the bitmap.
+ *
+ * The on-disk encoding is a chain of (length, relative-LCN) pairs: each field
+ * is as wide as its own header nibble says, and the LCN is a delta from the
+ * previous run. The old release path read the offset field as an absolute LCN
+ * *with the length's width* and stopped after the first pair. A file whose
+ * first run sat past cluster 255 therefore freed whatever cluster the low
+ * byte of the offset named - often the MFT - while its real clusters stayed
+ * marked in use, and a fragmented file leaked every run past the first.
+ *
+ * `free_it == 0` only validates, so the caller can refuse a record whose runs
+ * it cannot decode before the name is removed. */
+static int ntf_runlist_walk(ntfs_fs_t *fs, const UINT8 *a, int free_it) {
+  UINT32 end;
+  UINT32 at;
+  UINT32 seen = 0u;
+
+  if (fs == NULL || a == NULL) {
+    return -1;
+  }
+  if (a[8] == 0u) {
+    return 0; /* resident: nothing on disk belongs to it */
+  }
+  end = ntf_le32(a + 4);
+  if (end < NTFS_ATTR_HDR || end > NTFS_RECORD_SIZE) {
+    return -1;
+  }
+  at = ntf_le16(a + 0x20);
+  if (at < NTFS_ATTR_HDR || at >= end) {
+    return -1;
+  }
+  {
+    UINT64 lcn = 0u;
+
+    while (at < end) {
+      UINT8  hdr = a[at++];
+      UINT32 lb;
+      UINT32 ob;
+      UINT64 count = 0u;
+      INT64  delta = 0;
+      UINT32 i;
+
+      if (hdr == 0u) {
+        break; /* runlist terminator */
+      }
+      lb = hdr & 0x0Fu;
+      ob = (hdr >> 4) & 0x0Fu;
+      if (lb == 0u || lb > 8u || ob > 8u || at + lb + ob > end) {
+        return -1;
+      }
+      for (i = 0u; i < lb; i++) {
+        count |= (UINT64)a[at++] << (8u * i);
+      }
+      for (i = 0u; i < ob; i++) {
+        delta |= (INT64)(UINT64)a[at++] << (8u * i);
+      }
+      if (ob == 8u && delta < 0) {
+        return -1; /* negation below would overflow */
+      }
+      if (ob != 0u && ob < 8u && (delta & ((INT64)1 << (ob * 8u - 1u))) != 0) {
+        delta |= -(INT64)((UINT64)1 << (ob * 8u));
+      }
+      if (count == 0u || count > fs->cluster_count) {
+        return -1;
+      }
+      seen++;
+      if (ob == 0u) {
+        continue; /* sparse run: owns no clusters */
+      }
+      if (delta < 0 && (UINT64)(-delta) > lcn) {
+        return -1;
+      }
+      lcn = (UINT64)((INT64)lcn + delta);
+      if (lcn >= fs->cluster_count || count > fs->cluster_count - lcn) {
+        return -1;
+      }
+      if (free_it != 0 && ntf_cluster_free(fs, lcn, count) != 0) {
+        return -1;
+      }
+    }
+  }
+  return seen == 0u ? -1 : 0;
+}
+
+/* Every non-resident $DATA / $INDEX_ALLOCATION attribute of one record, in
+ * both passes: validate all of them first, release only when the whole record
+ * decoded. A record refused here keeps its clusters and stays in use. */
+static int ntf_record_release(ntfs_fs_t *fs, UINT32 rec, int free_it) {
+  UINT8  buf[NTFS_RECORD_SIZE];
   UINT32 off;
   UINT32 used;
 
-  if (rec < NTFS_FIRST_USER_RECORD || ntfs_record_read(fs, rec, buf) != 0) {
+  if (ntfs_record_read(fs, rec, buf) != 0) {
     return -1;
   }
   off = ntf_rec_attr_off(buf);
   used = ntf_le32(buf + 0x18);
+  if (used < NTFS_ATTR_HDR || used > NTFS_RECORD_SIZE) {
+    return -1;
+  }
   while (off + NTFS_ATTR_HDR <= used) {
     UINT32 t = ntf_le32(buf + off);
     UINT32 len = ntf_le32(buf + off + 4);
-    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR || off + len > used) {
       break;
     }
-    if (t == NTFS_AT_DATA && buf[off + 8] != 0u) {
-      UINT64 lcn = 0u;
-      UINT64 clusters = 0u;
-      const UINT8 *rl = buf + off + ntf_le16(buf + off + 0x20);
-      if (rl[0] != 0u) {
-        UINT32 lb = rl[0] & 0x0Fu;
-        UINT32 i;
-        if (lb >= 1u) {
-          clusters = rl[1];
-        }
-        for (i = 1u; i < lb; i++) {
-          clusters |= (UINT64)rl[1 + i] << (8u * i);
-        }
-        if ((rl[0] >> 4) != 0u) {
-          /* The LCN is `lb` bytes wide, just like the run length. Reading
-           * one byte freed the wrong cluster on volumes where the run
-           * offset needs more than 8 bits, corrupting unrelated files. */
-          for (i = 0u; i < lb; i++) {
-            lcn |= (UINT64)rl[1 + lb + i] << (8u * i);
-          }
-        }
-      }
-      if (clusters != 0u) {
-        (void)ntf_cluster_free(fs, lcn, clusters);
+    if ((t == NTFS_AT_DATA || t == NTFS_AT_INDEX_ALLOC) &&
+        buf[off + 8] != 0u && buf[off + 9] == 0u) {
+      if (ntf_runlist_walk(fs, buf + off, free_it) != 0) {
+        return -1;
       }
     }
     off += len;
   }
+  return 0;
+}
+
+int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
+  UINT8 buf[NTFS_RECORD_SIZE];
+
+  if (rec < NTFS_FIRST_USER_RECORD || ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  if (ntf_record_release(fs, rec, 0) != 0) {
+    kputs("[NTFS] record runs cannot be decoded; release refused\n");
+    return -1;
+  }
+  if (ntf_record_release(fs, rec, 1) != 0) {
+    return -1;
+  }
   ntf_st16(buf + 0x16, 0u);
   return ntfs_record_write(fs, rec, buf);
 }
+
