@@ -366,6 +366,72 @@ int main(void) {
   CHECK(vfs_truncate(view, ino) == 0);
   CHECK(novusfs_balloc_free_count(&fs) == free_empty);
 
+  /* Depth 2: a file big enough to need the double-indirect block. The
+   * sections above only reach the direct and single-indirect levels, so a
+   * trim that stopped there would empty the inode, report size 0 and leak
+   * one diblk + one L1 + one L2 per file - invisible to every check above,
+   * because each of them measures a file below 524 blocks. */
+  {
+    const UINT64 deep_blocks = 1100u; /* past NDIR + 512: needs diblk */
+    const UINT64 deep_len = deep_blocks * NOVUSFS_BLOCK_SIZE;
+    UINT8       *deep = (UINT8 *)malloc((size_t)deep_len);
+    UINT64       b;
+
+    CHECK(deep != NULL);
+    if (deep != NULL) {
+      for (b = 0; b < deep_len; b++) {
+        deep[b] = (UINT8)((b / NOVUSFS_BLOCK_SIZE) * 37u + (b % 251u));
+      }
+      CHECK(vfs_write_file(view, "/deep.bin", deep, (UINT32)deep_len) == 0);
+      ino = vfs_lookup_path(view, "/deep.bin");
+      CHECK(ino != 0u);
+      {
+        UINT64 size = 0;
+        UINT16 mode = 0;
+
+        CHECK(view->stat(view, ino, &size, &mode) == 0);
+        CHECK(size == deep_len);
+      }
+      CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+      CHECK(in.diblk != 0u); /* the level this section exists for */
+      CHECK(pointers_all_allocated(&in));
+      /* Three samples: first, middle and last block read back. */
+      CHECK(view->read(view, ino, 0, back, 512) == 512);
+      CHECK(memcmp(back, deep, 512) == 0);
+      CHECK(view->read(view, ino, deep_len / 2u, back, 512) == 512);
+      CHECK(memcmp(back, deep + deep_len / 2u, 512) == 0);
+      CHECK(view->read(view, ino, deep_len - 512u, back, 512) == 512);
+      CHECK(memcmp(back, deep + deep_len - 512u, 512) == 0);
+
+      /* Every block, including the indirect layers, comes back. */
+      CHECK(vfs_truncate(view, ino) == 0);
+      CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+      {
+        UINT64 size = 12345;
+        UINT16 mode = 0;
+
+        CHECK(view->stat(view, ino, &size, &mode) == 0);
+        CHECK(size == 0u);
+      }
+      CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+      CHECK(in.blocks == 0u);
+      CHECK(in.iblk == 0u);
+      CHECK(in.diblk == 0u);
+
+      /* And it stays empty across a remount: nothing was left half-freed. */
+      novusfs_unmount(&fs);
+      CHECK(novusfs_mount(&fs, &dev) == 0);
+      view = vfs_novusfs_wrap(&fs);
+      CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+      ino = vfs_lookup_path(view, "/deep.bin");
+      CHECK(ino != 0u);
+      CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+      CHECK(in.size == 0u);
+      CHECK(in.diblk == 0u);
+      free(deep);
+    }
+  }
+
   /* The whole run never asked the device for something outside the volume. */
   CHECK(bad_device_calls == 0u);
   CHECK(device_writes != 0u);

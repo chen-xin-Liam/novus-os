@@ -40,6 +40,7 @@ OPTIONAL_SHELL = (
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
     "vfs-trunc-selftest.sh",
+    "vfs-longpath-selftest.sh",
     "ahci-cfis-selftest.sh",
     "browser-chunk-selftest.sh",
 )
