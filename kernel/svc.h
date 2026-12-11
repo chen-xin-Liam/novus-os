@@ -76,6 +76,11 @@
  * dispatcher found the sleep first. The 3D calls moved to 42 and 43. */
 #define SYS_GFX3D_DRAW       42u
 #define SYS_GFX3D_QUERY      43u
+/* Diagnostics published here instead of living as private numbers in
+ * trap.c: they all require UID_CAP_DIAG. */
+#define SYS_DMESG            61u /* read the kernel log ring            */
+#define SYS_LSEEK            62u /* seek an open file                   */
+#define SYS_PS               63u /* list processes                      */
 #define SYS_MMAP             64u
 #define SYS_MUNMAP           65u
 #define SYS_FORK             66u

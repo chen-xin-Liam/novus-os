@@ -19,9 +19,9 @@
  * too large to copy; see tools/cabundle/roots.pem for the current count) or
  * into a small bump buffer for roots installed at runtime (single-root
  * compatibility API and the isolated E2E test anchor). */
-static tls13_client g_tls13;
-static tls12_client g_tls12;
-static x509_der g_roots[NET_HTTP_MAX_ROOTS];
+static tls13_client_t g_tls13;
+static tls12_client_t g_tls12;
+static x509_der_t g_roots[NET_HTTP_MAX_ROOTS];
 static UINT32 g_nroots;
 static UINT8 g_ca_store[8192];
 static UINT32 g_ca_store_used;
@@ -178,7 +178,7 @@ static int build_request(char *req, UINT32 cap, const char *host,
 
 int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap) {
-  tls_io io;
+  tls_io_t io;
   char req[256];
   UINT32 off = 0, rl;
   int rc, got, mode;

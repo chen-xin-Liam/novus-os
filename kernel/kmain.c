@@ -33,7 +33,6 @@
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
-#include "../fs/vfs_mount.h"
 #include "mountcfg.h"
 #include "../fs/novusfs/novusfs.h"
 /* M12: the ext4 driver, built from fs/ext4. */
@@ -73,7 +72,6 @@
 #include "fbcon.h"
 #include "nd_font_uni.h"
 #include "nd_icon.h"
-#include "nd_oemlogo.h"
 /* M6: kernel-assisted IPC and the Novus-WM window manager. */
 #include "ipc.h"
 #include "svc.h"
@@ -1306,13 +1304,13 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * mid-flight when the machine died must come back as an error, not as
    * "checking" forever. */
   novu_service_restore();
-  if (novus_cabundle_count > 0u &&
-      novus_cabundle_count <= NOVUS_CABUNDLE_MAX) {
+  if (g_novus_cabundle_count > 0u &&
+      g_novus_cabundle_count <= NOVUS_CABUNDLE_MAX) {
     if (net_http_set_ca_set(novus_cabundle_der, novus_cabundle_off,
                             novus_cabundle_root_len,
-                            novus_cabundle_count) == 0) {
+                            g_novus_cabundle_count) == 0) {
       kputs("[NET] https cabundle: vendor roots=");
-      kputs_hex((UINT64)novus_cabundle_count);
+      kputs_hex((UINT64)g_novus_cabundle_count);
       kputs("\n");
     }
   } else {
@@ -1321,7 +1319,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #if NOVUS_HTTPS_E2E_PROBE
   /* The QEMU reference server uses a dedicated test CA. It is trusted ONLY in
    * an E2E build, and its private key never enters the OS image. */
-  if (net_http_add_ca(novus_e2e_root_der, novus_e2e_root_len) == 0) {
+  if (net_http_add_ca(novus_e2e_root_der, g_novus_e2e_root_len) == 0) {
     kputs("[E2E] QEMU test anchor added, total roots=");
     kputs_hex((UINT64)net_http_root_count());
     kputs("\n");

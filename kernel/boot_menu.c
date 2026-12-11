@@ -196,7 +196,7 @@ void boot_menu_select(void) {
 
   kputs("[BOOT] menu: entered\n");
   if (s == 0) {
-    s = splash_surface();
+    s = nd_splash_surface();
     kputs("[BOOT] menu: nd_screen null, splash used\n");
   }
   g_boot_no_desktop = 0;
@@ -281,7 +281,7 @@ void boot_menu_finish(void) {
    * splash, so the bare shell starts on a clean, neutral screen. */
   nd_surface_t *s = nd_screen();
   if (s == 0) {
-    s = splash_surface();
+    s = nd_splash_surface();
   }
   if (s != 0) {
     nd_clear(s, MENU_BG_TOP);

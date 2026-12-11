@@ -10,7 +10,7 @@ static UINT8 g_in[HKDF_BLOCK_MAX + HKDF_MSG_MAX];
 static UINT8 g_out[HKDF_BLOCK_MAX + 64];
 static UINT8 g_msg[HKDF_MSG_MAX];
 
-static void hmac(const tls_hash *h, const UINT8 *key, UINT32 key_len,
+static void hmac(const tls_hash_t *h, const UINT8 *key, UINT32 key_len,
                  const UINT8 *msg, UINT32 msg_len, UINT8 *out) {
     UINT8 k[HKDF_BLOCK_MAX];
     UINT8 pad[HKDF_BLOCK_MAX];
@@ -35,10 +35,10 @@ static void hmac(const tls_hash *h, const UINT8 *key, UINT32 key_len,
     h->hash(g_out, (UINT64)h->block_len + h->out_len, out);
 }
 
-INT32 tls_hkdf_extract(const tls_hash *h, const UINT8 *salt, UINT32 salt_len,
+INT32 tls_hkdf_extract(const tls_hash_t *h, const UINT8 *salt, UINT32 salt_len,
                        const UINT8 *ikm, UINT32 ikm_len, UINT8 *prk) {
     static const UINT8 zero[64] = {0};
-    if (h == (const tls_hash *)0 || prk == (UINT8 *)0) return -1;
+    if (h == (const tls_hash_t *)0 || prk == (UINT8 *)0) return -1;
     if (salt_len == 0) {
         salt = zero;
         salt_len = h->out_len;
@@ -47,7 +47,7 @@ INT32 tls_hkdf_extract(const tls_hash *h, const UINT8 *salt, UINT32 salt_len,
     return 0;
 }
 
-INT32 tls_hkdf_expand(const tls_hash *h, const UINT8 *prk, UINT32 prk_len,
+INT32 tls_hkdf_expand(const tls_hash_t *h, const UINT8 *prk, UINT32 prk_len,
                       const UINT8 *info, UINT32 info_len, UINT8 *out,
                       UINT32 out_len) {
     UINT32 done = 0;
@@ -55,7 +55,7 @@ INT32 tls_hkdf_expand(const tls_hash *h, const UINT8 *prk, UINT32 prk_len,
     UINT8 t[64];
     UINT32 i = 1;
 
-    if (h == (const tls_hash *)0 || out == (UINT8 *)0) return -1;
+    if (h == (const tls_hash_t *)0 || out == (UINT8 *)0) return -1;
     if (info_len > HKDF_MSG_MAX - 65) return -1;
     while (done < out_len) {
         UINT32 pos = 0;
@@ -81,8 +81,8 @@ INT32 tls_hkdf_expand(const tls_hash *h, const UINT8 *prk, UINT32 prk_len,
     return 0;
 }
 
-tls_hash tls_hash_sha256(void (*sha256_fn)(const UINT8 *, UINT64, UINT8 *)) {
-    tls_hash h;
+tls_hash_t tls_hash_sha256(void (*sha256_fn)(const UINT8 *, UINT64, UINT8 *)) {
+    tls_hash_t h;
     h.hash = sha256_fn;
     h.out_len = 32;
     h.block_len = 64;

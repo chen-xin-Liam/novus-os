@@ -66,11 +66,11 @@ typedef struct {
     UINT32 r[5], h[5], pad[4];
     UINT8  buf[16];
     UINT32 leftover;
-} poly_ctx;
+} poly_ctx_t;
 
 static const UINT32 P1305_MASK = 0x3ffffffu;
 
-static void poly_init(poly_ctx *st, const UINT8 key[32]) {
+static void poly_init(poly_ctx_t *st, const UINT8 key[32]) {
     UINT32 t0 = ld32(key + 0), t1 = ld32(key + 4);
     UINT32 t2 = ld32(key + 8), t3 = ld32(key + 12);
     st->r[0] = (t0) & P1305_MASK;
@@ -86,7 +86,7 @@ static void poly_init(poly_ctx *st, const UINT8 key[32]) {
     st->leftover = 0;
 }
 
-static void poly_blocks(poly_ctx *st, const UINT8 *m, UINT32 bytes,
+static void poly_blocks(poly_ctx_t *st, const UINT8 *m, UINT32 bytes,
                         UINT32 hibit) {
     UINT32 r0 = st->r[0], r1 = st->r[1], r2 = st->r[2], r3 = st->r[3],
            r4 = st->r[4];
@@ -129,7 +129,7 @@ static void poly_blocks(poly_ctx *st, const UINT8 *m, UINT32 bytes,
     st->h[0] = h0; st->h[1] = h1; st->h[2] = h2; st->h[3] = h3; st->h[4] = h4;
 }
 
-static void poly_update(poly_ctx *st, const UINT8 *m, UINT32 bytes) {
+static void poly_update(poly_ctx_t *st, const UINT8 *m, UINT32 bytes) {
     if (st->leftover) {
         UINT32 want = 16 - st->leftover;
         UINT32 take = (bytes < want) ? bytes : want;
@@ -156,7 +156,7 @@ static void poly_update(poly_ctx *st, const UINT8 *m, UINT32 bytes) {
     }
 }
 
-static void poly_finish(poly_ctx *st, UINT8 mac[16]) {
+static void poly_finish(poly_ctx_t *st, UINT8 mac[16]) {
     UINT32 h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3],
            h4 = st->h[4];
     UINT32 g0, g1, g2, g3, g4, c, mask;
@@ -211,7 +211,7 @@ static void poly_finish(poly_ctx *st, UINT8 mac[16]) {
 
 static void aead_mac(const UINT8 polykey[32], const UINT8 *aad, UINT32 aad_len,
                      const UINT8 *ct, UINT32 ct_len, UINT8 tag[16]) {
-    poly_ctx st;
+    poly_ctx_t st;
     UINT8 lens[16];
     UINT32 i;
     poly_init(&st, polykey);

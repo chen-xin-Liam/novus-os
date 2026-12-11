@@ -12,20 +12,20 @@
 
 void tls13_transcript_reset(void);
 void tls13_transcript_add(const UINT8 *msg, UINT32 len);
-void tls13_transcript_hash(const tls_hash *h, UINT8 *out);
+void tls13_transcript_hash(const tls_hash_t *h, UINT8 *out);
 const UINT8 *tls13_transcript_data(UINT32 *len);
 
-int tls13_hkdf_expand_label(const tls_hash *h, const UINT8 *secret,
+int tls13_hkdf_expand_label(const tls_hash_t *h, const UINT8 *secret,
                             UINT32 secret_len, const char *label,
                             const UINT8 *context, UINT32 ctx_len, UINT8 *out,
                             UINT32 out_len);
-int tls13_derive_secret(const tls_hash *h, const UINT8 *secret,
+int tls13_derive_secret(const tls_hash_t *h, const UINT8 *secret,
                         UINT32 secret_len, const char *label,
                         const UINT8 *transcript_hash, UINT8 *out);
-void tls13_traffic_keys(const tls_hash *h, const UINT8 *secret,
+void tls13_traffic_keys(const tls_hash_t *h, const UINT8 *secret,
                         UINT32 secret_len, UINT32 key_len, UINT8 *key,
                         UINT8 *iv);
-void tls13_finished_verify(const tls_hash *h, const UINT8 *base_key,
+void tls13_finished_verify(const tls_hash_t *h, const UINT8 *base_key,
                            UINT32 base_key_len, const UINT8 *transcript_hash,
                            UINT8 *out);
 

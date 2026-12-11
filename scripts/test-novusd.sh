@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 # Boot the live image, select the no-desktop shell, and smoke-test novusd
 # through the serial console. Mirrors qtest.sh's OVMF/QEMU setup.
 set -euo pipefail
@@ -16,14 +18,14 @@ test -s out/apps/novusd.bin
 grep -q 'k_app_novusd' build/apps_blobs.h
 test "$(wc -c < out/apps/novusd.bin)" -le 131072
 
-OVMF=/usr/share/OVMF
-CODE="$OVMF/OVMF_CODE_4M.fd"
+OVMF="${OVMF_DIR}"
+CODE="${OVMF_CODE}"
 VARS=/tmp/novusd-smoke-vars.fd
 DISK=/tmp/novusd-smoke-disk.img
 SOCK=/tmp/novusd-smoke-socks
 mkdir -p "$SOCK"
 rm -f "$SOCK"/*.sock "$VARS"
-cp "$OVMF/OVMF_VARS_4M.fd" "$VARS"
+cp "${OVMF_VARS}" "$VARS"
 qemu-img create -f raw "$DISK" 64M >/dev/null 2>&1
 
 qemu-system-x86_64 -machine pc -smp 2 -m 4G \

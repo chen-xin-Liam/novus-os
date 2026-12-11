@@ -34,7 +34,7 @@ int ntfs_selftest(void) {
   UINT32     f, d, i;
   int        ok = 1;
 
-  dev = ramdisk_init(NTFS_TEST_BYTES);
+  dev = blkdev_ramdisk_init(NTFS_TEST_BYTES);
   if (dev == NULL) {
     kputs("[NTFS] selftest FAIL (ramdisk)\n");
     return -1;

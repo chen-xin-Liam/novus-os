@@ -41,7 +41,7 @@
 | **nsh** | Novus Shell | 窗口化终端，144×26 字符网格；引擎在 `apps/src/shell/`；35 条内建命令 |
 | **nvgui** | Novus GUI | 用户态控件库，固定池 192 个控件（窗口/按钮/文本框/滑块/列表/树/菜单） |
 | **Mini-DWM** | 迷你桌面窗口管理器 | 表面重定向 + 软件合成 + 显示 syscall；当前只有 CPU 后端 |
-| **Nuomi（糯米）** | 项目自创 Lisp 风格语言 | 两条实现线：宿主 C 参考实现（`user/Nuomi_pl`）与设备端 `no_std` 内置解释器 |
+| **Nuomi（糯米）** | 项目自创 Lisp 风格语言 | 两条实现线：宿主 C 参考实现（`third_party/nuomi_pl`）与设备端 `no_std` 内置解释器 |
 | **cppcc** | C++ 子集编译器 | 主机端 Rust 工具，输出 NUC / PE32+ / ELF64 三目标；不是完整 C++11 |
 | **Mochi** | 另一门 Lisp 风格语言 | 规范存在，但当前工作树**没有** `user/mochi` 子模块 **[规范目标]** |
 | **MicroPython** | 用户态 Python 运行时 | 只在 README 路线图中，无源码、无构建目标 **[规范目标]** |

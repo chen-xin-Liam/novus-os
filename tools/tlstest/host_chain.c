@@ -78,7 +78,7 @@ static const char *err_name(INT32 rc) {
 }
 
 int main(int argc, char **argv) {
-    x509_der certs[8];
+    x509_der_t certs[8];
     UINT8 *blobs[16];
     UINT32 lens[16];
     int n, i;
@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
         certs[i].len = lens[i];
     }
     for (i = 0; i < n; i++) {
-        x509_cert c;
+        x509_cert_t c;
         x509_ec_t curve;
         UINT8 qx[X509_EC_MAX], qy[X509_EC_MAX];
         if (tls_x509_parse(certs[i].der, certs[i].len, &c) != 0) {

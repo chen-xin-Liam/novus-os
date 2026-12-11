@@ -16,16 +16,20 @@
 #ifndef NOVUS_NOVU_FORMAT_H
 #define NOVUS_NOVU_FORMAT_H
 
-#ifndef UINT8
+#ifndef NOVUS_TYPES_DEFINED
+/* The kernel's <uefi.h> defines the same names with "unsigned long
+ * long"; on an LP64 host that is a different type than uint64_t, so a
+ * translation unit has to use one spelling only. */
 #include <stdint.h>
-typedef uint8_t  UINT8;
-typedef uint16_t UINT16;
-typedef uint32_t UINT32;
-typedef uint64_t UINT64;
-#endif
-#ifndef INT32
-typedef int32_t  INT32;
-typedef int64_t  INT64;
+/* The same spelling the kernel uses, so a translation unit that sees this
+ * header first and <uefi.h> second ends up with one set of types. */
+typedef unsigned char      UINT8;
+typedef unsigned short     UINT16;
+typedef unsigned int       UINT32;
+typedef unsigned long long UINT64;
+typedef int                INT32;
+typedef long long          INT64;
+#define NOVUS_TYPES_DEFINED 1
 #endif
 
 /* ---- carrier types (header.file_type) ---- */

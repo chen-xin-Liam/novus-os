@@ -29,7 +29,7 @@ void kputs(const char *s) { (void)s; }
  * recovery case had never actually run. */
 void kputs_hex(UINT64 v) { (void)v; }
 
-/* wal_commit() stages the allocation bitmap through these; this case only
+/* novusfs_wal_commit() stages the allocation bitmap through these; this case only
  * replays hand-built rings, so they are no-ops here. */
 int novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid) { (void)fs; (void)txid; return 0; }
 int novusfs_bmap_sync(novusfs_fs_t *fs) { (void)fs; return 0; }
@@ -101,8 +101,8 @@ static void raw(UINT64 txid, UINT32 type, UINT64 block, UINT32 len, UINT8 byte) 
   wal_entry_t e;
   UINT8 data[WAL_HDR_SIZE + WAL_MAX_PAYLOAD];
   UINT8 crc[WAL_CRC_PREFIX + WAL_MAX_PAYLOAD];
-  UINT64 i, size = wal_entry_size(len);
-  CHECK(len <= WAL_MAX_PAYLOAD && wal_used_bytes(&fs) + size < RING_BYTES);
+  UINT64 i, size = novusfs_wal_entry_size(len);
+  CHECK(len <= WAL_MAX_PAYLOAD && novusfs_wal_used_bytes(&fs) + size < RING_BYTES);
   memset(&e, 0, sizeof(e));
   e.magic = WAL_ENTRY_MAGIC;
   e.txid = txid;
@@ -126,9 +126,9 @@ static void data(UINT64 txid, UINT64 block, UINT32 len, UINT8 byte) {
 }
 static void commit(UINT64 txid) { raw(txid, NOVUSFS_TX_COMMIT, 0, 0, 0); }
 static void corrupt_expect(void) {
-  CHECK(wal_recover(&fs) == 0u);
+  CHECK(novusfs_wal_recover(&fs) == 0u);
   CHECK(fs.wal_corrupt && home_writes == 0u);
-  CHECK(wal_begin(&fs) == 0u);
+  CHECK(novusfs_wal_begin(&fs) == 0u);
 }
 
 int main(void) {
@@ -140,7 +140,7 @@ int main(void) {
     commit(i);
   }
   data(999u, HOME, NOVUSFS_BLOCK_SIZE, 0xCC);
-  CHECK(wal_recover(&fs) == 0u);
+  CHECK(novusfs_wal_recover(&fs) == 0u);
   CHECK(home_writes == 0u && medium[HOME][0] == 0u);
   CHECK(fs.next_txid == 1000u && !fs.wal_corrupt);
 
@@ -150,7 +150,7 @@ int main(void) {
     commit(i);
   }
   data(71u, HOME, 8u, 0xCC);
-  CHECK(wal_recover(&fs) == 70u && home_writes == 70u);
+  CHECK(novusfs_wal_recover(&fs) == 70u && home_writes == 70u);
   CHECK(medium[HOME][0] == 70u && medium[HOME][8] == 0u);
   CHECK(fs.next_txid == 72u && !fs.wal_corrupt);
 
@@ -161,8 +161,8 @@ int main(void) {
   data(11u, HOME, 8u, 0x33);
   data(12u, HOME + 2u, 16u, 0x34);
   commit(12u);
-  CHECK(wal_verify(&fs) == 6u);
-  CHECK(wal_recover(&fs) == 3u && home_writes == 3u);
+  CHECK(novusfs_wal_verify(&fs) == 6u);
+  CHECK(novusfs_wal_recover(&fs) == 3u && home_writes == 3u);
   CHECK(medium[HOME][0] == 0x31 && medium[HOME][4095] == 0x31);
   CHECK(medium[HOME + 1u][8] == 0x32 && medium[HOME + 1u][9] == 0u);
   CHECK(medium[HOME + 2u][15] == 0x34 && medium[HOME + 2u][16] == 0u);
@@ -172,7 +172,7 @@ int main(void) {
   data(1u, HOME, 8u, 0x11); commit(1u);
   data(2u, HOME, 8u, 0x22); commit(2u);
   data(1u, HOME, 8u, 0x99); /* legacy reused ID without a new commit */
-  CHECK(wal_recover(&fs) == 2u && medium[HOME][0] == 0x22);
+  CHECK(novusfs_wal_recover(&fs) == 2u && medium[HOME][0] == 0x22);
   CHECK(fs.next_txid == 3u);
 
   fixture(0u);
@@ -198,18 +198,18 @@ int main(void) {
   fixture(0u);
   data(7u, HOME, 8u, 1u); commit(7u);
   data(8u, HOME, 8u, 2u);
-  CHECK(wal_recover(&fs) == 1u);
-  txid = wal_begin(&fs);
-  CHECK(txid == 9u && wal_begin(&fs) == 0u);
-  CHECK(wal_log_block(&fs, txid + 1u, HOME, payload, sizeof(payload)) != 0);
-  CHECK(wal_log_block(&fs, txid, WAL_START, payload, sizeof(payload)) != 0);
-  CHECK(wal_commit(&fs, txid + 1u) != 0);
-  CHECK(wal_log_block(&fs, txid, HOME, payload, sizeof(payload)) == 0);
-  CHECK(wal_commit(&fs, txid) == 0);
+  CHECK(novusfs_wal_recover(&fs) == 1u);
+  txid = novusfs_wal_begin(&fs);
+  CHECK(txid == 9u && novusfs_wal_begin(&fs) == 0u);
+  CHECK(novusfs_wal_log_block(&fs, txid + 1u, HOME, payload, sizeof(payload)) != 0);
+  CHECK(novusfs_wal_log_block(&fs, txid, WAL_START, payload, sizeof(payload)) != 0);
+  CHECK(novusfs_wal_commit(&fs, txid + 1u) != 0);
+  CHECK(novusfs_wal_log_block(&fs, txid, HOME, payload, sizeof(payload)) == 0);
+  CHECK(novusfs_wal_commit(&fs, txid) == 0);
   CHECK(memcmp(medium[HOME], payload, sizeof(payload)) == 0);
-  CHECK(wal_begin(&fs) == 10u);
-  wal_abort(&fs, 10u);
-  CHECK(wal_begin(&fs) == 11u);
+  CHECK(novusfs_wal_begin(&fs) == 10u);
+  novusfs_wal_abort(&fs, 10u);
+  CHECK(novusfs_wal_begin(&fs) == 11u);
 
   /* A straight-through write lands on a home block that a committed
    * transaction had already redone.  A commit now checkpoints the ring - the
@@ -219,39 +219,39 @@ int main(void) {
    * never retired anything. */
   fixture(0u);
   {
-    UINT64 tx = wal_begin(&fs);
+    UINT64 tx = novusfs_wal_begin(&fs);
     UINT32 before;
 
     CHECK(tx == 1u);
     memset(payload, 0xA5, sizeof(payload));
-    CHECK(wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
-    CHECK(wal_commit(&fs, tx) == 0);
+    CHECK(novusfs_wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
+    CHECK(novusfs_wal_commit(&fs, tx) == 0);
     CHECK(medium[HOME][0] == 0xA5);
-    CHECK(wal_used_bytes(&fs) == 0u);   /* the commit retired its records */
+    CHECK(novusfs_wal_used_bytes(&fs) == 0u);   /* the commit retired its records */
 
-    /* A writer that still calls wal_retire() keeps working. */
-    CHECK(wal_retire(&fs) == 0);
-    CHECK(wal_used_bytes(&fs) == 0u);
-    CHECK(wal_retire(&fs) == 0); /* already empty: harmless */
+    /* A writer that still calls novusfs_wal_retire() keeps working. */
+    CHECK(novusfs_wal_retire(&fs) == 0);
+    CHECK(novusfs_wal_used_bytes(&fs) == 0u);
+    CHECK(novusfs_wal_retire(&fs) == 0); /* already empty: harmless */
 
     memset(medium[HOME], 0x5A, NOVUSFS_BLOCK_SIZE); /* the direct write */
     before = home_writes;
     fs.wal_corrupt = 0;
-    CHECK(wal_recover(&fs) == 0u && home_writes == before);
+    CHECK(novusfs_wal_recover(&fs) == 0u && home_writes == before);
     CHECK(medium[HOME][0] == 0x5A);
-    CHECK(wal_begin(&fs) == 2u);
+    CHECK(novusfs_wal_begin(&fs) == 2u);
   }
 
   /* Retiring under an open transaction would drop its redo; the writer has
    * to fail instead of retiring. */
   fixture(0u);
   {
-    UINT64 tx = wal_begin(&fs);
+    UINT64 tx = novusfs_wal_begin(&fs);
 
     CHECK(tx == 1u);
-    CHECK(wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
-    CHECK(wal_retire(&fs) != 0);
-    CHECK(wal_commit(&fs, tx) == 0);
+    CHECK(novusfs_wal_log_block(&fs, tx, HOME, payload, sizeof(payload)) == 0);
+    CHECK(novusfs_wal_retire(&fs) != 0);
+    CHECK(novusfs_wal_commit(&fs, tx) == 0);
     CHECK(medium[HOME][0] == 0xA5);
   }
 

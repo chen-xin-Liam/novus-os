@@ -60,9 +60,16 @@ UINT64 hpet_us(void);
 #else
 #define NOVUS_MEMORY_ABI
 #endif
+#if defined(NOVUS_HOSTED_BUILD)
+/* A hosted build (the C self-tests) links against the libc, which owns
+ * these; the freestanding prototypes below would be a conflicting
+ * second declaration. */
+#include <string.h>
+#else
 void *NOVUS_MEMORY_ABI memcpy(void *dst, const void *src, UINT64 n);
 void *NOVUS_MEMORY_ABI memset(void *dst, int c, UINT64 n);
 int NOVUS_MEMORY_ABI memcmp(const void *a, const void *b, UINT64 n);
+#endif
 
 /* Copy between user memory and a kernel buffer through a task's page
  * tables (trap.c). Returns 0, or -1 as soon as a page is not mapped.

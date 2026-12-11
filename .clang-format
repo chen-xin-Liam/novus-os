@@ -1,0 +1,28 @@
+---
+# Novus OS C style, derived from CODESTYLE.md section 2.
+# The existing tree is the reference: this config avoids reflowing long
+# lines and comments so that `clang-format --dry-run --Werror` reports
+# only genuine indentation/spacing drift, not whole-file churn.
+Language: Cpp
+BasedOnStyle: LLVM
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ColumnLimit: 0
+ReflowComments: false
+SortIncludes: false
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+PointerAlignment: Right
+DerivePointerAlignment: false
+SpaceBeforeParens: ControlStatements
+AlignAfterOpenBracket: Align
+AlignConsecutiveDeclarations: true
+AlignConsecutiveAssignments: true
+ContinuationIndentWidth: 2
+IndentCaseLabels: false
+FixNamespaceComments: false
+InsertNewlineAtEOF: true
+...

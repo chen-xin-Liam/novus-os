@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../configs/host_paths.sh"
 # Novus OS HTTPS end-to-end test (kernel-side, real vendor roots).
 #
 # Boots the kernel with E2E=1 under QEMU user-mode networking and runs the
@@ -46,7 +48,7 @@ make E2E=1 iso >"$LOGDIR/build.log" 2>&1
 # with SYSTEM.IMG/ESP.IMG, so the live root is mounted). A vvfat directory
 # presents as a 504 MiB disk whose FAT Novus' built-in reader cannot always
 # parse, which silently drops the live root and stalls boot.
-cp /usr/share/OVMF/OVMF_VARS_4M.fd "$LOGDIR/OVMF_VARS.fd"
+cp ${OVMF_VARS} "$LOGDIR/OVMF_VARS.fd"
 
 python3 tools/updatesrv/updatesrv.py --https 8443 \
   --cert tools/updatesrv/server.pem --key tools/updatesrv/server.key \
@@ -56,7 +58,7 @@ sleep 1
 
 rm -f "$LOGDIR/serial.log"
 qemu-system-x86_64 -machine q35 -smp 2 -m 4G \
-  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
   -drive if=pflash,format=raw,file="$LOGDIR/OVMF_VARS.fd" \
   -cdrom out/novus-live.iso \
   -serial file:"$LOGDIR/serial.log" -no-reboot -display none \

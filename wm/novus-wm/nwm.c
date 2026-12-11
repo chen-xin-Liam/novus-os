@@ -28,11 +28,9 @@
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
-#include "usblog.h"
 #include "usb.h"
 #include "nwm_proto.h"
 #include "power.h"
-#include "serial.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"
@@ -1008,11 +1006,6 @@ static void compose(nd_rect_t clip) {
    * rectangle to the glass (phased to the vertical blank when the hardware
    * exposes one), refreshes the mirror outputs from the same buffer, and
    * repaints the software pointer on top. */
-}
-
-static void paint(nd_rect_t clip) {
-  compose(clip);
-  nd_present(clip);
 }
 
 /* One frame from several dirty rectangles: compose each patch off-screen,

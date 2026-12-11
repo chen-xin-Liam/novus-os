@@ -1,6 +1,6 @@
 //! Nuomi (糯米) interpreter for `nsh`.
 //!
-//! This is the on-device port of `user/Nuomi_pl`: the same Lisp-flavoured
+//! This is the on-device port of `third_party/nuomi_pl`: the same Lisp-flavoured
 //! language, the same special forms and the same primitive names, rewritten
 //! for the constraints of a built-in application (no `std`, no heap, no
 //! libm). The original C implementation is the specification; where this
@@ -12,7 +12,7 @@
 //! an "out of memory" error when it runs dry, so loops that build a list per
 //! iteration should keep the lists short.
 //!
-//! Deliberate limits relative to `user/Nuomi_pl`:
+//! Deliberate limits relative to `third_party/nuomi_pl`:
 //!   * no JSON / HTTP / process / window primitives (different platform
 //!     surface, not needed to run a script from the terminal);
 //!   * `input`/`key` cannot block on the terminal, so `key` yields `nil` and
@@ -2336,7 +2336,7 @@ pub fn command(shell: &Shell, cmd: &Cmd<'_>, out: &mut dyn Sink) -> i32 {
         }
         src_len = n;
     } else if cmd.argv[1] == &b"-c"[..] || cmd.argv[1] == &b"--compile"[..] {
-        out.write(b"nuomi: -c needs the host toolchain (user/Nuomi_pl), not nsh\n");
+        out.write(b"nuomi: -c needs the host toolchain (third_party/nuomi_pl), not nsh\n");
         return 1;
     } else {
         let mut abs = [0u8; PATH_MAX];

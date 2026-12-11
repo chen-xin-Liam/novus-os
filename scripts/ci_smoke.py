@@ -37,13 +37,22 @@ FATAL = re.compile(
     r"selftest(?:\s*:\s*|\s+)FAIL\b|app launch failed"
 )
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# configs/host_paths.sh and host_paths.mk export these; the literal paths
+# remain as last-resort fallbacks for hosts that do not source either file.
+_OVMF_DIR = os.environ.get("OVMF_DIR")
+_OVMF_CODE = os.environ.get("OVMF_CODE")
+_OVMF_VARS = os.environ.get("OVMF_VARS")
 OVSMF_CODE_CHOICES = (
+    *((Path(_OVMF_CODE),) if _OVMF_CODE else ()),
+    *((Path(_OVMF_DIR) / "OVMF_CODE_4M.fd",) if _OVMF_DIR else ()),
     Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
     Path("/usr/share/OVMF/OVMF_CODE.fd"),
     Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_CODE_4M.fd",
     Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_CODE.fd",
 )
 OVMF_VARS_CHOICES = (
+    *((Path(_OVMF_VARS),) if _OVMF_VARS else ()),
+    *((Path(_OVMF_DIR) / "OVMF_VARS_4M.fd",) if _OVMF_DIR else ()),
     Path("/usr/share/OVMF/OVMF_VARS_4M.fd"),
     Path("/usr/share/OVMF/OVMF_VARS.fd"),
     Path.home() / "local" / "usr" / "share" / "OVMF" / "OVMF_VARS_4M.fd",

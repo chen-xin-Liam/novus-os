@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 # Mini-DWM self test. Compiles and runs the host-side composition operator
 # checks; with QEMU=1 it also boots the image and greps the serial log for the
 # kernel selftest / compositor startup markers.
@@ -7,7 +9,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
 
-"$HOSTCC" -O2 -Wall -Wextra -Werror scripts/dwm-selftest.c \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -O2 -Wall -Wextra -Werror scripts/dwm-selftest.c \
     -o build/tests/dwm-selftest
 build/tests/dwm-selftest
 
@@ -23,13 +25,13 @@ if [ "${QEMU:-0}" = "1" ]; then
     mkdir -p esp/EFI/BOOT
     cp out/NOVUS.EFI esp/EFI/BOOT/BOOTX64.EFI
     if [ -f out/wallpapers.pkg ]; then cp out/wallpapers.pkg esp/WPAPERS.PKG; fi
-    [ -f out/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd out/OVMF_VARS.fd
+    [ -f out/OVMF_VARS.fd ] || cp ${OVMF_VARS} out/OVMF_VARS.fd
 
     log=$(mktemp)
     trap 'rm -f -- "$log"' EXIT
     timeout "${TIMEOUT:-25}" qemu-system-x86_64 -machine q35 -smp 2 \
         -m "${MEM:-4G}" \
-        -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+        -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
         -drive if=pflash,format=raw,file=out/OVMF_VARS.fd \
         -drive format=raw,file=fat:rw:esp \
         -serial "file:$log" -display none -no-reboot \

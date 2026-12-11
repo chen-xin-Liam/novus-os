@@ -176,7 +176,7 @@ int ext4_selftest(void) {
   UINT32        i;
   int           ok = 1;
 
-  dev = ramdisk_init(EXT4_TEST_BYTES);
+  dev = blkdev_ramdisk_init(EXT4_TEST_BYTES);
   if (dev == NULL) {
     kputs("[EXT4] selftest FAIL (ramdisk)\n");
     return -1;

@@ -51,18 +51,13 @@
 #include "uid.h"
 
 /* The service operation numbers live in svc.h: the numbers did not change,
- * only the way an application reaches them. The ones below are this
- * branch's additions and are not part of the svc.h table yet. */
+ * only the way an application reaches them. */
 #include "panic.h"
 #include "klog.h"
 #if CONFIG_NOVUS_SMEP_SMAP
 #include "cpu.h"
 #endif
 #include "nksym.h"
-
-#define SYS_DMESG       61u
-#define SYS_LSEEK       62u
-#define SYS_PS          63u
 
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX 4096u
@@ -1300,6 +1295,13 @@ static void sys_console(trap_frame_t *f) {
   } else if (op == 1u) { /* read: keyboard when a console is bound, else serial */
     UINT64 got = 0;
 
+    /* The input queue is shared by every console-bound task. Without this
+     * check any program could drain keystrokes typed into another one.
+     * Output (op 0) stays open: console_write() is how apps print to COM1. */
+    if (uid_has(uid_current(), UID_CAP_DIAG) == 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
     while (got < len) {
       UINT64 room = len - got;
       UINT64 n = 0;

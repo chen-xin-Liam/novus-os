@@ -116,17 +116,17 @@ impl<'a> Compiler<'a> {
         let kind = unsafe { kind_of(node) };
         match kind {
             AstKind::TupleNode => {
-                let t = unsafe { node as *const TupleNode };
+                let t = node as *const TupleNode;
                 for i in 0..unsafe { (*t).n } as usize {
                     self.collect_scopes(unsafe { *(*t).elts.add(i) });
                 }
             }
             AstKind::Identifier => {
-                let id = unsafe { node as *const IdentifierNode };
+                let id = node as *const IdentifierNode;
                 self.add_name((*id).name, (*id).len);
             }
             AstKind::FunctionDef => {
-                let fd = unsafe { node as *const FunctionDefNode };
+                let fd = node as *const FunctionDefNode;
                 self.add_name((*fd).name, (*fd).name_len);
                 for i in 0..(*fd).nargs as usize {
                     let name = unsafe { *(*fd).args_names.add(i) };
@@ -138,7 +138,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::ClassDef => {
-                let cd = unsafe { node as *const ClassDefNode };
+                let cd = node as *const ClassDefNode;
                 self.add_name((*cd).name, (*cd).name_len);
                 for i in 0..(*cd).nbases as usize {
                     self.collect_scopes(unsafe { *(*cd).bases.add(i) });
@@ -148,7 +148,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::Global => {
-                let gn = unsafe { node as *const GlobalNode };
+                let gn = node as *const GlobalNode;
                 for i in 0..(*gn).n as usize {
                     let name = unsafe { *(*gn).names.add(i) };
                     let len = unsafe { *(*gn).lens.add(i) };
@@ -157,7 +157,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::Nonlocal => {
-                let nn = unsafe { node as *const NonlocalNode };
+                let nn = node as *const NonlocalNode;
                 for i in 0..(*nn).n as usize {
                     let name = unsafe { *(*nn).names.add(i) };
                     let len = unsafe { *(*nn).lens.add(i) };
@@ -166,26 +166,26 @@ impl<'a> Compiler<'a> {
             }
             /* recurse into compound statements and expressions */
             AstKind::If => {
-                let i = unsafe { node as *const IfNode };
+                let i = node as *const IfNode;
                 self.collect_scopes((*i).cond);
                 for j in 0..(*i).nbody as usize { self.collect_scopes(unsafe { *(*i).body.add(j) }); }
                 for j in 0..(*i).nor as usize { self.collect_scopes(unsafe { *(*i).orelse.add(j) }); }
             }
             AstKind::While => {
-                let w = unsafe { node as *const WhileNode };
+                let w = node as *const WhileNode;
                 self.collect_scopes((*w).cond);
                 for j in 0..(*w).nbody as usize { self.collect_scopes(unsafe { *(*w).body.add(j) }); }
                 for j in 0..(*w).nor as usize { self.collect_scopes(unsafe { *(*w).orelse.add(j) }); }
             }
             AstKind::For => {
-                let f = unsafe { node as *const ForNode };
+                let f = node as *const ForNode;
                 self.collect_scopes((*f).target);
                 self.collect_scopes((*f).iter);
                 for j in 0..(*f).nbody as usize { self.collect_scopes(unsafe { *(*f).body.add(j) }); }
                 for j in 0..(*f).nor as usize { self.collect_scopes(unsafe { *(*f).orelse.add(j) }); }
             }
             AstKind::Try => {
-                let t = unsafe { node as *const TryNode };
+                let t = node as *const TryNode;
                 for j in 0..(*t).nbody as usize { self.collect_scopes(unsafe { *(*t).body.add(j) }); }
                 for j in 0..(*t).nexcepts as usize {
                     let c_ptr: *const ExceptClause = unsafe { (*t).excepts.add(j) };
@@ -197,7 +197,7 @@ impl<'a> Compiler<'a> {
                 for j in 0..(*t).nfin as usize { self.collect_scopes(unsafe { *(*t).finally.add(j) }); }
             }
             AstKind::With => {
-                let w = unsafe { node as *const WithNode };
+                let w = node as *const WithNode;
                 for i in 0..(*w).nitems as usize {
                     let it_ptr: *const WithItem = unsafe { (*w).items.add(i) };
                     let it = unsafe { &*it_ptr };
@@ -206,27 +206,27 @@ impl<'a> Compiler<'a> {
                 }
                 for j in 0..(*w).nbody as usize { self.collect_scopes(unsafe { *(*w).body.add(j) }); }
             }
-            AstKind::Return => { let r = unsafe { node as *const ReturnNode }; if !(*r).value.is_null() { self.collect_scopes((*r).value); } }
-            AstKind::Yield => { let y = unsafe { node as *const YieldNode }; if !(*y).value.is_null() { self.collect_scopes((*y).value); } }
-            AstKind::Raise => { let r = unsafe { node as *const RaiseNode }; if !(*r).exc.is_null() { self.collect_scopes((*r).exc); } if !(*r).cause.is_null() { self.collect_scopes((*r).cause); } }
+            AstKind::Return => { let r = node as *const ReturnNode; if !(*r).value.is_null() { self.collect_scopes((*r).value); } }
+            AstKind::Yield => { let y = node as *const YieldNode; if !(*y).value.is_null() { self.collect_scopes((*y).value); } }
+            AstKind::Raise => { let r = node as *const RaiseNode; if !(*r).exc.is_null() { self.collect_scopes((*r).exc); } if !(*r).cause.is_null() { self.collect_scopes((*r).cause); } }
             AstKind::Import | AstKind::ImportFrom => {}
             AstKind::Assign => {
-                let a = unsafe { node as *const AssignNode };
+                let a = node as *const AssignNode;
                 for i in 0..(*a).ntargets as usize { self.collect_scopes(unsafe { *(*a).targets.add(i) }); }
                 self.collect_scopes((*a).value);
             }
-            AstKind::AugAssign => { let a = unsafe { node as *const AugAssignNode }; self.collect_scopes((*a).target); self.collect_scopes((*a).value); }
-            AstKind::Delete => { let d = unsafe { node as *const DeleteNode }; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).targets.add(i) }); } }
-            AstKind::ExprStmt => { let e = unsafe { node as *const ExprStmtNode }; self.collect_scopes((*e).expr); }
-            AstKind::Attribute => { let a = unsafe { node as *const AttributeNode }; self.collect_scopes((*a).value); self.add_name((*a).attr, (*a).attr_len); }
-            AstKind::BinOp => { let b = unsafe { node as *const BinOpNode }; self.collect_scopes((*b).left); self.collect_scopes((*b).right); }
-            AstKind::UnaryOp => { let u = unsafe { node as *const UnaryOpNode }; self.collect_scopes((*u).operand); }
-            AstKind::Compare => { let c = unsafe { node as *const CompareNode }; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
-            AstKind::BoolOp => { let b = unsafe { node as *const BoolOpNode }; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
-            AstKind::Call => { let c = unsafe { node as *const CallNode }; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
-            AstKind::Subscript => { let s = unsafe { node as *const SubscriptNode }; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
-            AstKind::ListNode | AstKind::TupleNode | AstKind::SetNode => { let t = unsafe { node as *const TupleNode }; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
-            AstKind::DictNode => { let d = unsafe { node as *const DictNode }; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
+            AstKind::AugAssign => { let a = node as *const AugAssignNode; self.collect_scopes((*a).target); self.collect_scopes((*a).value); }
+            AstKind::Delete => { let d = node as *const DeleteNode; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).targets.add(i) }); } }
+            AstKind::ExprStmt => { let e = node as *const ExprStmtNode; self.collect_scopes((*e).expr); }
+            AstKind::Attribute => { let a = node as *const AttributeNode; self.collect_scopes((*a).value); self.add_name((*a).attr, (*a).attr_len); }
+            AstKind::BinOp => { let b = node as *const BinOpNode; self.collect_scopes((*b).left); self.collect_scopes((*b).right); }
+            AstKind::UnaryOp => { let u = node as *const UnaryOpNode; self.collect_scopes((*u).operand); }
+            AstKind::Compare => { let c = node as *const CompareNode; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
+            AstKind::BoolOp => { let b = node as *const BoolOpNode; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
+            AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
+            AstKind::Subscript => { let s = node as *const SubscriptNode; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
+            AstKind::ListNode | AstKind::SetNode => { let t = node as *const TupleNode; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
+            AstKind::DictNode => { let d = node as *const DictNode; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
             _ => {}
         }
     }
@@ -339,7 +339,7 @@ impl<'a> Compiler<'a> {
         if node.is_null() { return; }
         let kind = unsafe { kind_of(node) };
         if kind == AstKind::TupleNode {
-            let t = unsafe { node as *const TupleNode };
+            let t = node as *const TupleNode;
             for i in 0..unsafe { (*t).n } as usize {
                 self.compile_stmt(unsafe { *(*t).elts.add(i) });
             }
@@ -353,19 +353,19 @@ impl<'a> Compiler<'a> {
         let kind = unsafe { kind_of(node) };
         match kind {
             AstKind::ExprStmt => {
-                let e = unsafe { node as *const ExprStmtNode };
+                let e = node as *const ExprStmtNode;
                 self.compile_expr((*e).expr);
                 self.emit(OP_POP_TOP, 0);
             }
             AstKind::Assign => {
-                let a = unsafe { node as *const AssignNode };
+                let a = node as *const AssignNode;
                 self.compile_expr((*a).value);
                 for i in (0..(*a).ntargets as usize).rev() {
                     self.compile_store(unsafe { *(*a).targets.add(i) });
                 }
             }
             AstKind::AugAssign => {
-                let a = unsafe { node as *const AugAssignNode };
+                let a = node as *const AugAssignNode;
                 self.compile_expr((*a).target);
                 self.compile_expr((*a).value);
                 let op = aug_bc_op((*a).op);
@@ -373,12 +373,12 @@ impl<'a> Compiler<'a> {
                 self.compile_store((*a).target);
             }
             AstKind::Return => {
-                let r = unsafe { node as *const ReturnNode };
+                let r = node as *const ReturnNode;
                 if (*r).value.is_null() { self.emit(OP_LOAD_CONST, 0); } else { self.compile_expr((*r).value); }
                 self.emit(OP_RETURN_VALUE, 0);
             }
             AstKind::Raise => {
-                let r = unsafe { node as *const RaiseNode };
+                let r = node as *const RaiseNode;
                 if (*r).exc.is_null() { self.emit(OP_RAISE_VARARGS, 0); }
                 else { self.compile_expr((*r).exc); self.emit(OP_RAISE_VARARGS, 1); }
             }
@@ -387,18 +387,18 @@ impl<'a> Compiler<'a> {
             AstKind::Continue => { self.emit(OP_JUMP_ABSOLUTE, 0); }
             AstKind::Global | AstKind::Nonlocal => {}
             AstKind::Delete => {
-                let d = unsafe { node as *const DeleteNode };
+                let d = node as *const DeleteNode;
                 for i in 0..(*d).n as usize { self.compile_delete(unsafe { *(*d).targets.add(i) }); }
             }
             AstKind::FunctionDef => {
-                let fd = unsafe { node as *const FunctionDefNode };
+                let fd = node as *const FunctionDefNode;
                 self.emit(OP_LOAD_CONST, 0);  /* placeholder */
                 self.emit(OP_MAKE_FUNCTION, 0);
                 let target = self.mk_id_ptr((*fd).name, (*fd).name_len);
                 self.compile_store(target);
             }
             AstKind::ClassDef => {
-                let cd = unsafe { node as *const ClassDefNode };
+                let cd = node as *const ClassDefNode;
                 self.emit(OP_LOAD_BUILD_CLASS, 0);
                 self.emit(OP_LOAD_CONST, 0);  /* name placeholder */
                 for i in 0..(*cd).nbases as usize { self.compile_expr(unsafe { *(*cd).bases.add(i) }); }
@@ -407,7 +407,7 @@ impl<'a> Compiler<'a> {
                 self.compile_store(target);
             }
             AstKind::Import => {
-                let im = unsafe { node as *const ImportNode };
+                let im = node as *const ImportNode;
                 for i in 0..(*im).n as usize {
                     let module = unsafe { *(*im).names.add(i) };
                     let mod_len = unsafe { *(*im).name_lens.add(i) };
@@ -423,7 +423,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::ImportFrom => {
-                let im = unsafe { node as *const ImportFromNode };
+                let im = node as *const ImportFromNode;
                 self.emit(OP_LOAD_CONST, 0);
                 for i in 0..(*im).n as usize {
                     let n = unsafe { *(*im).names.add(i) };
@@ -440,7 +440,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::If => {
-                let i = unsafe { node as *const IfNode };
+                let i = node as *const IfNode;
                 self.compile_expr((*i).cond);
                 let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
                 for j in 0..(*i).nbody as usize { self.compile_stmt(unsafe { *(*i).body.add(j) }); }
@@ -452,7 +452,7 @@ impl<'a> Compiler<'a> {
                 if jump_end != 0xFFFF { self.backpatch(jump_end, end); }
             }
             AstKind::While => {
-                let w = unsafe { node as *const WhileNode };
+                let w = node as *const WhileNode;
                 let loop_start = self.pc();
                 self.compile_expr((*w).cond);
                 let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
@@ -463,7 +463,7 @@ impl<'a> Compiler<'a> {
                 for j in 0..(*w).nor as usize { self.compile_stmt(unsafe { *(*w).orelse.add(j) }); }
             }
             AstKind::For => {
-                let f = unsafe { node as *const ForNode };
+                let f = node as *const ForNode;
                 self.compile_expr((*f).iter);
                 let loop_start = self.pc();
                 self.emit(OP_LOAD_NEXT, 0);
@@ -476,7 +476,7 @@ impl<'a> Compiler<'a> {
                 self.emit(OP_POP_TOP, 0);
             }
             AstKind::Try => {
-                let t = unsafe { node as *const TryNode };
+                let t = node as *const TryNode;
                 let setup_off = self.emit_placeholder_jump(OP_SETUP_FINALLY);
                 let _body_start = self.pc();
                 for j in 0..(*t).nbody as usize { self.compile_stmt(unsafe { *(*t).body.add(j) }); }
@@ -493,7 +493,7 @@ impl<'a> Compiler<'a> {
                 for j in 0..(*t).nfin as usize { self.compile_stmt(unsafe { *(*t).finally.add(j) }); }
             }
             AstKind::With => {
-                let w = unsafe { node as *const WithNode };
+                let w = node as *const WithNode;
                 for i in 0..(*w).nitems as usize {
                     let it_ptr = unsafe { (*w).items.add(i) };
                     self.compile_expr(unsafe { (*it_ptr).expr });
@@ -516,12 +516,12 @@ impl<'a> Compiler<'a> {
             AstKind::Float => { self.emit(OP_LOAD_CONST, 0); }
             AstKind::Str => { self.emit(OP_LOAD_CONST, 0); }
             AstKind::Bool => {
-                let b = unsafe { node as *const BoolNode };
+                let b = node as *const BoolNode;
                 self.emit(OP_LOAD_CONST, if (*b).value != 0 { 1 } else { 0 });
             }
             AstKind::NoneVal => { self.emit(OP_LOAD_CONST, 0); }
             AstKind::Identifier => {
-                let id = unsafe { node as *const IdentifierNode };
+                let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name) { self.emit(OP_LOAD_GLOBAL, self.name_index(name)); }
@@ -536,24 +536,24 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::BinOp => {
-                let b = unsafe { node as *const BinOpNode };
+                let b = node as *const BinOpNode;
                 self.compile_expr((*b).left);
                 self.compile_expr((*b).right);
                 self.emit(bin_bc_op((*b).op), 0);
             }
             AstKind::UnaryOp => {
-                let u = unsafe { node as *const UnaryOpNode };
+                let u = node as *const UnaryOpNode;
                 self.compile_expr((*u).operand);
                 self.emit(unary_bc_op((*u).op), 0);
             }
             AstKind::Compare => {
-                let c = unsafe { node as *const CompareNode };
+                let c = node as *const CompareNode;
                 self.compile_expr((*c).left);
                 self.compile_expr((*c).right);
                 self.emit(cmp_bc_op((*c).op), 0);
             }
             AstKind::BoolOp => {
-                let b = unsafe { node as *const BoolOpNode };
+                let b = node as *const BoolOpNode;
                 let op = (*b).op;
                 for i in 0..(*b).n as usize {
                     self.compile_expr(unsafe { *(*b).values.add(i) });
@@ -566,30 +566,30 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::Call => {
-                let c = unsafe { node as *const CallNode };
+                let c = node as *const CallNode;
                 self.compile_expr((*c).func);
                 for i in 0..(*c).nargs as usize { self.compile_expr(unsafe { *(*c).args.add(i) }); }
                 self.emit(OP_CALL_FUNCTION, (*c).nargs);
             }
             AstKind::Attribute => {
-                let a = unsafe { node as *const AttributeNode };
+                let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
                 self.emit(OP_LOAD_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
-                let s = unsafe { node as *const SubscriptNode };
+                let s = node as *const SubscriptNode;
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
                 self.emit(OP_LOAD_SUBSCR, 0);
             }
             AstKind::ListNode | AstKind::TupleNode => {
-                let t = unsafe { node as *const TupleNode };
+                let t = node as *const TupleNode;
                 for i in 0..(*t).n as usize { self.compile_expr(unsafe { *(*t).elts.add(i) }); }
                 let build = if kind == AstKind::ListNode { OP_BUILD_LIST } else { OP_BUILD_TUPLE };
                 self.emit(build, (*t).n);
             }
             AstKind::DictNode => {
-                let d = unsafe { node as *const DictNode };
+                let d = node as *const DictNode;
                 for i in 0..(*d).n as usize {
                     self.compile_expr(unsafe { *(*d).keys.add(i) });
                     self.compile_expr(unsafe { *(*d).values.add(i) });
@@ -597,7 +597,7 @@ impl<'a> Compiler<'a> {
                 self.emit(OP_BUILD_DICT, (*d).n);
             }
             AstKind::SetNode => {
-                let s = unsafe { node as *const SetNode };
+                let s = node as *const SetNode;
                 for i in 0..(*s).n as usize { self.compile_expr(unsafe { *(*s).elts.add(i) }); }
                 self.emit(OP_BUILD_SET, (*s).n);
             }
@@ -610,7 +610,7 @@ impl<'a> Compiler<'a> {
         let kind = unsafe { kind_of(node) };
         match kind {
             AstKind::Identifier => {
-                let id = unsafe { node as *const IdentifierNode };
+                let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name) { self.emit(OP_STORE_GLOBAL, self.name_index(name)); }
@@ -625,13 +625,13 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::Attribute => {
-                let a = unsafe { node as *const AttributeNode };
+                let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
                 self.emit(OP_ROT_THREE, 0);
                 self.emit(OP_STORE_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
-                let s = unsafe { node as *const SubscriptNode };
+                let s = node as *const SubscriptNode;
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
                 self.emit(OP_ROT_THREE, 0);
@@ -646,7 +646,7 @@ impl<'a> Compiler<'a> {
         let kind = unsafe { kind_of(node) };
         match kind {
             AstKind::Identifier => {
-                let id = unsafe { node as *const IdentifierNode };
+                let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name) { self.emit(OP_DELETE_GLOBAL, self.name_index(name)); }
@@ -660,12 +660,12 @@ impl<'a> Compiler<'a> {
                 }
             }
             AstKind::Attribute => {
-                let a = unsafe { node as *const AttributeNode };
+                let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
                 self.emit(OP_DELETE_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
-                let s = unsafe { node as *const SubscriptNode };
+                let s = node as *const SubscriptNode;
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
                 self.emit(OP_DELETE_SUBSCR, 0);

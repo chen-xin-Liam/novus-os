@@ -3,7 +3,7 @@
  */
 #include "asn1.h"
 
-void asn1_init(asn1_reader *r, const UINT8 *buf, UINT32 len) {
+void asn1_init(asn1_reader_t *r, const UINT8 *buf, UINT32 len) {
     r->p = buf;
     r->end = buf + len;
 }
@@ -30,7 +30,7 @@ static int read_len(const UINT8 **p, const UINT8 *end, UINT32 *len) {
     }
 }
 
-int asn1_next(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len) {
+int asn1_next(asn1_reader_t *r, UINT8 *tag, const UINT8 **val, UINT32 *len) {
     UINT8 t;
     UINT32 l;
     if (r->p >= r->end) return -1;
@@ -44,7 +44,7 @@ int asn1_next(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len) {
     return 0;
 }
 
-int asn1_enter(asn1_reader *r, UINT8 tag, asn1_reader *out) {
+int asn1_enter(asn1_reader_t *r, UINT8 tag, asn1_reader_t *out) {
     UINT8 t;
     const UINT8 *v;
     UINT32 l;
@@ -55,7 +55,7 @@ int asn1_enter(asn1_reader *r, UINT8 tag, asn1_reader *out) {
     return 0;
 }
 
-int asn1_next_full(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len,
+int asn1_next_full(asn1_reader_t *r, UINT8 *tag, const UINT8 **val, UINT32 *len,
                    const UINT8 **tlv, UINT32 *tlv_len) {
     const UINT8 *start = r->p;
     const UINT8 *v;
@@ -68,7 +68,7 @@ int asn1_next_full(asn1_reader *r, UINT8 *tag, const UINT8 **val, UINT32 *len,
     return 0;
 }
 
-int asn1_peek(const asn1_reader *r, UINT8 *tag) {
+int asn1_peek(const asn1_reader_t *r, UINT8 *tag) {
     if (r->p >= r->end) return -1;
     *tag = *r->p;
     return 0;

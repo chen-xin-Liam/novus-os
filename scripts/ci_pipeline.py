@@ -20,7 +20,9 @@ STAGES = (
     ("check-host", ("check-host",)),
     ("check", ("check",)),
     ("check-lint", ("check-lint",)),
+    ("check-format", ("check-format",)),
     ("build", ("out/novus-live.iso",)),
+    ("check-artifacts", ("check-artifacts",)),
     ("smoke", ("smoke",)),
 )
 

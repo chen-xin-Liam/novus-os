@@ -33,14 +33,14 @@
 /* Ring geometry                                                       */
 /* ------------------------------------------------------------------ */
 
-UINT64 wal_entry_size(UINT32 data_len) {
+UINT64 novusfs_wal_entry_size(UINT32 data_len) {
   UINT64 raw = (UINT64)WAL_HDR_SIZE + (UINT64)data_len;
   /* Keep every entry 8-byte aligned so the next header is naturally
    * aligned inside the ring. */
   return (raw + 7u) & ~(UINT64)7u;
 }
 
-UINT64 wal_used_bytes(novusfs_fs_t *fs) {
+UINT64 novusfs_wal_used_bytes(novusfs_fs_t *fs) {
   UINT64 write, tail;
   if (fs == NULL || fs->wal_bytes == 0) {
     return 0;
@@ -54,7 +54,7 @@ UINT64 wal_used_bytes(novusfs_fs_t *fs) {
 }
 
 static UINT64 wal_free_bytes(novusfs_fs_t *fs) {
-  return fs->wal_bytes - wal_used_bytes(fs);
+  return fs->wal_bytes - novusfs_wal_used_bytes(fs);
 }
 
 /* ------------------------------------------------------------------ */
@@ -191,7 +191,7 @@ static int wal_make_room(novusfs_fs_t *fs, UINT64 size) {
        * the blocks it carried - the caller has to fail instead. */
       return -1;
     }
-    esz = wal_entry_size(e.data_len);
+    esz = novusfs_wal_entry_size(e.data_len);
     fs->sb.wal_tail_ptr = (tail + esz) % fs->wal_bytes;
 
     /* If the tail caught up with the write pointer the ring is now
@@ -218,7 +218,7 @@ static int wal_append_entry(novusfs_fs_t *fs, UINT64 txid, UINT32 type,
   if (len > WAL_MAX_PAYLOAD) {
     return -1;
   }
-  size = wal_entry_size(len);
+  size = novusfs_wal_entry_size(len);
 
   memset(&e, 0, sizeof(e));
   e.magic = WAL_ENTRY_MAGIC;
@@ -312,7 +312,7 @@ static UINT64 wal_entry_at(novusfs_fs_t *fs, UINT64 off, wal_entry_t *out,
   if (out != NULL) {
     memcpy(out, &e, sizeof(e));
   }
-  return wal_entry_size(e.data_len);
+  return novusfs_wal_entry_size(e.data_len);
 }
 
 /* Apply one DATA record: write its payload onto its target block.
@@ -344,7 +344,7 @@ static int wal_apply_record(novusfs_fs_t *fs, const wal_entry_t *e,
 
 static UINT32 wal_refusals;
 
-UINT64 wal_begin(novusfs_fs_t *fs) {
+UINT64 novusfs_wal_begin(novusfs_fs_t *fs) {
   UINT64 txid;
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || fs->wal_bytes == 0 ||
       fs->wal_active_txid != 0 || fs->next_txid == ~0ull) {
@@ -371,7 +371,7 @@ UINT64 wal_begin(novusfs_fs_t *fs) {
   return txid;
 }
 
-int wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
+int novusfs_wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                   const void *data, UINT32 len) {
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
       fs->wal_active_txid != txid || !wal_home_block(fs, blk) ||
@@ -384,7 +384,7 @@ int wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
 /* Redo every DATA record belonging to `txid`. */
 static UINT64 wal_redo_txid(novusfs_fs_t *fs, UINT64 txid) {
   UINT64 off = fs->sb.wal_tail_ptr % fs->wal_bytes;
-  UINT64 remaining = wal_used_bytes(fs);
+  UINT64 remaining = novusfs_wal_used_bytes(fs);
   UINT64 applied = 0;
 
   while (remaining > 0) {
@@ -409,7 +409,7 @@ static UINT64 wal_redo_txid(novusfs_fs_t *fs, UINT64 txid) {
   return applied;
 }
 
-int wal_commit(novusfs_fs_t *fs, UINT64 txid) {
+int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
       fs->wal_active_txid != txid) {
     return -1;
@@ -472,7 +472,7 @@ int wal_commit(novusfs_fs_t *fs, UINT64 txid) {
   return novusfs_super_flush(fs);
 }
 
-void wal_abort(novusfs_fs_t *fs, UINT64 txid) {
+void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid) {
   /* Records are only applied at commit time, so an abort never has to undo
    * anything on the home blocks. It does rewind the write pointer: the group
    * is dropped, and leaving its bytes between tail and write would make the
@@ -494,7 +494,7 @@ void wal_abort(novusfs_fs_t *fs, UINT64 txid) {
 }
 
 /* Retire the whole ring without replaying it. The home blocks are the
- * authoritative image: wal_commit() applies every committed record to them
+ * authoritative image: novusfs_wal_commit() applies every committed record to them
  * at commit time, and novusfs_write_direct() writes them again later without
  * a log entry. Because the redo records in the ring can therefore be STALE
  * with respect to the home blocks, replaying them on a later mount would
@@ -507,7 +507,7 @@ void wal_abort(novusfs_fs_t *fs, UINT64 txid) {
  * discarded in the same superblock flush that persists the new root. Callers
  * must invoke this only at a quiescent point (formatter, installer, update
  * applier, selftest) - never with a transaction still open. */
-void wal_discard(novusfs_fs_t *fs) {
+void novusfs_wal_discard(novusfs_fs_t *fs) {
   UINT64 b;
 
   if (fs == NULL || !fs->mounted || fs->dev == NULL ||
@@ -526,7 +526,7 @@ void wal_discard(novusfs_fs_t *fs) {
 
 /* Retire the live ring without replaying it (see novusfs.h). Used by the
  * straight-through writer, whose blocks bypass the log entirely. */
-int wal_retire(novusfs_fs_t *fs) {
+int novusfs_wal_retire(novusfs_fs_t *fs) {
   if (fs == NULL || !fs->mounted || fs->dev == NULL || fs->wal_bytes == 0) {
     return -1;
   }
@@ -535,7 +535,7 @@ int wal_retire(novusfs_fs_t *fs) {
      * applied yet. */
     return -1;
   }
-  if (wal_used_bytes(fs) == 0) {
+  if (novusfs_wal_used_bytes(fs) == 0) {
     return 0;
   }
   fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr % fs->wal_bytes;
@@ -570,7 +570,7 @@ static int wal_replay_group(novusfs_fs_t *fs, UINT64 off, UINT64 remaining,
   return 0;
 }
 
-UINT64 wal_recover(novusfs_fs_t *fs) {
+UINT64 novusfs_wal_recover(novusfs_fs_t *fs) {
   UINT64 off, remaining, max_txid = 0;
   UINT64 group_off = 0, group_bytes = 0, group_txid = 0;
   UINT64 applied = 0;
@@ -581,14 +581,14 @@ UINT64 wal_recover(novusfs_fs_t *fs) {
   if (fs->wal_bytes == 0) {
     goto corrupt;
   }
-  if (wal_used_bytes(fs) == 0) {
+  if (novusfs_wal_used_bytes(fs) == 0) {
     return 0;
   }
 
   /* Validate the whole live ring before modifying any home block. Also
    * recover the largest observed ID, including aborted transactions. */
   off = fs->sb.wal_tail_ptr % fs->wal_bytes;
-  remaining = wal_used_bytes(fs);
+  remaining = novusfs_wal_used_bytes(fs);
   while (remaining > 0) {
     wal_entry_t e;
     UINT64 esz = wal_entry_at(fs, off, &e, 1);
@@ -614,7 +614,7 @@ UINT64 wal_recover(novusfs_fs_t *fs) {
    * group, not every record in the ring with the same numeric ID. A
    * commit without DATA is legal (e.g. the old tail cut off its DATA). */
   off = fs->sb.wal_tail_ptr % fs->wal_bytes;
-  remaining = wal_used_bytes(fs);
+  remaining = novusfs_wal_used_bytes(fs);
   while (remaining > 0) {
     wal_entry_t e;
     UINT64 esz = wal_entry_at(fs, off, &e, 1);
@@ -648,7 +648,7 @@ corrupt:
   return applied;
 }
 
-UINT64 wal_verify(novusfs_fs_t *fs) {
+UINT64 novusfs_wal_verify(novusfs_fs_t *fs) {
   UINT64 off;
   UINT64 remaining;
   UINT64 valid = 0;
@@ -657,7 +657,7 @@ UINT64 wal_verify(novusfs_fs_t *fs) {
     return 0;
   }
   off = fs->sb.wal_tail_ptr % fs->wal_bytes;
-  remaining = wal_used_bytes(fs);
+  remaining = novusfs_wal_used_bytes(fs);
   while (remaining > 0) {
     wal_entry_t e;
     UINT64 esz = wal_entry_at(fs, off, &e, 1);

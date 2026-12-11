@@ -35,7 +35,8 @@ typedef UINT32 uid_t;
 #define UID_CAP_UPDATE  (1u << 6)  /* the update service                */
 #define UID_CAP_WIN32   (1u << 7)  /* the Win32 compatibility gate      */
 #define UID_CAP_NET     (1u << 8)  /* https and the network stack       */
-#define UID_CAP_ALL     0x1FFu
+#define UID_CAP_DIAG    (1u << 9)  /* kernel log, process list, console input, timezone */
+#define UID_CAP_ALL     0x3FFu
 
 /* Default budgets for a normal application. The memory budget counts the
  * kernel pages an application may hold at the same time. */

@@ -217,7 +217,7 @@ typedef struct novusfs_fs {
                                   * at commit, so dropping one mid-flight
                                   * loses the blocks it carried. */
   UINT64    wal_tx_start;        /* write-pointer offset where the open
-                                  * transaction began; wal_abort() rewinds to
+                                  * transaction began; novusfs_wal_abort() rewinds to
                                   * it so an abandoned group does not sit in
                                   * the ring shadowing a later group scan. */
   UINT64    data_start;          /* first data block (derived) */
@@ -323,7 +323,7 @@ void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
 
 /* Staged bitmap plumbing, driven by wal.c.  While a transaction is open the
- * bitmap block it dirtied is held in bmapbuf; wal_commit() folds it into the
+ * bitmap block it dirtied is held in bmapbuf; novusfs_wal_commit() folds it into the
  * log so the bit and the inode that names the block land in one commit.
  * novusfs_bmap_commit() returns 0 on success (nothing to do counts as
  * success); novusfs_bmap_sync() writes a dirty image straight through and is
@@ -425,37 +425,37 @@ int novusfs_dir_readdir(novusfs_fs_t *fs, UINT32 dir_ino,
 /* ------------------------------------------------------------------ */
 
 /* Size in bytes of one log entry: header + payload, rounded up to 8. */
-UINT64 wal_entry_size(UINT32 data_len);
+UINT64 novusfs_wal_entry_size(UINT32 data_len);
 
 /* Open a transaction and return its TXID (0 == failure). */
-UINT64 wal_begin(novusfs_fs_t *fs);
+UINT64 novusfs_wal_begin(novusfs_fs_t *fs);
 
 /* Append a redo record: `len` bytes will be written to absolute block
  * `blk`. Must be called before the block itself is touched. */
-int wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
+int novusfs_wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                   const void *data, UINT32 len);
 
 /* Append the commit marker and apply (redo) every record of `txid` to
  * the data area, then persist the ring pointers. */
-int wal_commit(novusfs_fs_t *fs, UINT64 txid);
+int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid);
 
 /* Abandon a transaction: no redo records of `txid` are applied. */
-void wal_abort(novusfs_fs_t *fs, UINT64 txid);
+void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid);
 
 /* Replay committed transactions found between tail and write pointer.
  * Called on mount; idempotent, so re-running over an already-applied
  * log is harmless. Returns the number of entries replayed. */
-UINT64 wal_recover(novusfs_fs_t *fs);
+UINT64 novusfs_wal_recover(novusfs_fs_t *fs);
 
 /* Retire the whole ring WITHOUT replaying it: zero the region and reset
  * both pointers, with the caller flushing the superblock afterwards. Use
  * only at a Merkle build / image checkpoint, where every committed record
  * has already been applied to the home blocks and replaying a stale record
  * would revert later direct writes. */
-void wal_discard(novusfs_fs_t *fs);
+void novusfs_wal_discard(novusfs_fs_t *fs);
 
 /* Retire the live ring without replaying it and without zeroing it: every
- * committed transaction was redone at commit time (wal_commit() calls
+ * committed transaction was redone at commit time (novusfs_wal_commit() calls
  * wal_redo_txid() before it returns), so whatever is still sitting in the
  * ring is history. novusfs_write_direct() must call this before its first
  * home-block write: those bytes carry no log record of their own, so a stale
@@ -464,19 +464,19 @@ void wal_discard(novusfs_fs_t *fs);
  *
  * The pointer move is flushed before the caller touches any home block: a
  * crash before the flush keeps the old ring and the untouched home blocks, a
- * crash after it finds nothing to replay. Unlike wal_discard() the entry
- * bytes stay where they are - wal_used_bytes() reports zero once tail equals
+ * crash after it finds nothing to replay. Unlike novusfs_wal_discard() the entry
+ * bytes stay where they are - novusfs_wal_used_bytes() reports zero once tail equals
  * write, and the next append overwrites them. Returns 0 when the ring is
  * retired or already empty, -1 when it could not be (open transaction, no
  * ring, flush failure). */
-int wal_retire(novusfs_fs_t *fs);
+int novusfs_wal_retire(novusfs_fs_t *fs);
 
 /* Walk the ring and verify every entry's magic + CRC-32. Returns the
  * number of valid entries; sets fs->wal_corrupt on the first failure. */
-UINT64 wal_verify(novusfs_fs_t *fs);
+UINT64 novusfs_wal_verify(novusfs_fs_t *fs);
 
 /* Bytes currently in use in the ring (diagnostics). */
-UINT64 wal_used_bytes(novusfs_fs_t *fs);
+UINT64 novusfs_wal_used_bytes(novusfs_fs_t *fs);
 
 /* ------------------------------------------------------------------ */
 /* merkle.c - integrity tree (README 4.2.2)                            */

@@ -347,9 +347,8 @@ fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     if n == 0 || starts_ci(b, b"https://") || starts_ci(b, b"http://") || starts_ci(b, b"about:") {
         return (n, SCHEME_AS_IS);
     }
-    let mut i = 0;
     if b[0].is_ascii_alphabetic() {
-        i = 1;
+        let mut i = 1;
         while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'+' || b[i] == b'-' || b[i] == b'.') {
             i += 1;
         }

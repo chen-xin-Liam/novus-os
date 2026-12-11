@@ -368,7 +368,7 @@ int novusfs_merkle_build(novusfs_fs_t *fs, UINT8 *out_root) {
 
   /* A build is a checkpoint: from here the home blocks are the authoritative
    * image and the log must not be replayed over them. Retire it first.
-   * wal_commit() has already applied every committed record to the home
+   * novusfs_wal_commit() has already applied every committed record to the home
    * blocks; the records that remain can be STALE because write_direct()
    * updates the same inodes/data later without logging them. Leaving them
    * in the ring would make the next mount replay stale bytes, change the
@@ -378,7 +378,7 @@ int novusfs_merkle_build(novusfs_fs_t *fs, UINT8 *out_root) {
    *
    * The WAL region sits before merkle_start, outside the tree's leaf range,
    * so clearing it does not change any byte this build hashes. */
-  wal_discard(fs);
+  novusfs_wal_discard(fs);
   if (merkle_rebuild(fs, root, 1) != 0) {
     return -1;
   }
@@ -422,7 +422,7 @@ void novusfs_merkle_invalidate(novusfs_fs_t *fs) {
   /* Any protected-block mutation makes the saved digest stale; validity
    * is cleared rather than attempting an incremental path update here.
    * Later verification must rebuild and compare the complete tree. */
-  /* Persisting is the caller's job - wal_commit already flushes the
+  /* Persisting is the caller's job - novusfs_wal_commit already flushes the
    * superblock right after this, and flushing twice per transaction
    * would double the metadata writes. */
   fs->sb.merkle_valid = 0;

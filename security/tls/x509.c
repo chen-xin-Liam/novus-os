@@ -56,13 +56,13 @@ static x509_sig_t classify_sig_alg(const UINT8 *oid, UINT32 len) {
     return X509_SIG_UNKNOWN;
 }
 
-static void parse_extensions(const UINT8 *p, UINT32 len, x509_cert *c) {
-    asn1_reader er, seq;
+static void parse_extensions(const UINT8 *p, UINT32 len, x509_cert_t *c) {
+    asn1_reader_t er, seq;
     UINT8 tag;
     asn1_init(&er, p, len);
     if (asn1_enter(&er, ASN1_SEQUENCE, &seq) != 0) return;
     while (asn1_peek(&seq, &tag) == 0) {
-        asn1_reader ext;
+        asn1_reader_t ext;
         const UINT8 *oid, *val;
         UINT32 oid_len, val_len;
         if (asn1_enter(&seq, ASN1_SEQUENCE, &ext) != 0) break;
@@ -78,7 +78,7 @@ static void parse_extensions(const UINT8 *p, UINT32 len, x509_cert *c) {
         if (oid_len == 3 && oid[0] == OID_BASIC_CONSTRAINTS[0] &&
             oid[1] == OID_BASIC_CONSTRAINTS[1] &&
             oid[2] == OID_BASIC_CONSTRAINTS[2]) {
-            asn1_reader bc, bc2;
+            asn1_reader_t bc, bc2;
             asn1_init(&bc, val, val_len);
             if (asn1_enter(&bc, ASN1_SEQUENCE, &bc2) == 0) {
                 if (asn1_peek(&bc2, &tag) == 0 && tag == ASN1_BOOLEAN) {
@@ -97,13 +97,13 @@ static void parse_extensions(const UINT8 *p, UINT32 len, x509_cert *c) {
     }
 }
 
-INT32 tls_x509_parse(const UINT8 *der, UINT32 len, x509_cert *out) {
-    asn1_reader top, cert, tbs_r, alg;
+INT32 tls_x509_parse(const UINT8 *der, UINT32 len, x509_cert_t *out) {
+    asn1_reader_t top, cert, tbs_r, alg;
     const UINT8 *tlv, *val, *q;
     UINT32 tlv_len, vlen, l;
     UINT8 tag;
 
-    if (der == (const UINT8 *)0 || out == (x509_cert *)0) return -1;
+    if (der == (const UINT8 *)0 || out == (x509_cert_t *)0) return -1;
     __builtin_memset(out, 0, sizeof(*out));
     out->der = der;
     out->der_len = len;
@@ -139,7 +139,7 @@ INT32 tls_x509_parse(const UINT8 *der, UINT32 len, x509_cert *out) {
     }
     /* validity */
     {
-        asn1_reader v;
+        asn1_reader_t v;
         if (asn1_enter(&tbs_r, ASN1_SEQUENCE, &v) != 0) return -1;
         if (asn1_next(&v, &tag, &q, &l) != 0) return -1;
         out->not_before = q;
@@ -193,14 +193,14 @@ INT32 tls_x509_parse(const UINT8 *der, UINT32 len, x509_cert *out) {
     return 0;
 }
 
-INT32 tls_x509_pubkey_rsa(const x509_cert *c, const UINT8 **n, UINT32 *n_len,
+INT32 tls_x509_pubkey_rsa(const x509_cert_t *c, const UINT8 **n, UINT32 *n_len,
                           UINT32 *e) {
-    asn1_reader spki, r, k;
+    asn1_reader_t spki, r, k;
     const UINT8 *q, *val;
     UINT32 l, vlen;
     UINT8 tag;
 
-    if (c == (const x509_cert *)0 || c->spki == (const UINT8 *)0) return -1;
+    if (c == (const x509_cert_t *)0 || c->spki == (const UINT8 *)0) return -1;
     asn1_init(&spki, c->spki, c->spki_len);
     if (asn1_enter(&spki, ASN1_SEQUENCE, &r) != 0) return -1; /* SPKI content */
     if (asn1_next(&r, &tag, &q, &l) != 0) return -1;          /* algorithm */
@@ -221,13 +221,13 @@ INT32 tls_x509_pubkey_rsa(const x509_cert *c, const UINT8 **n, UINT32 *n_len,
     return 0;
 }
 
-INT32 tls_x509_pubkey_ec(const x509_cert *c, UINT8 qx[32], UINT8 qy[32]) {
-    asn1_reader spki, r;
+INT32 tls_x509_pubkey_ec(const x509_cert_t *c, UINT8 qx[32], UINT8 qy[32]) {
+    asn1_reader_t spki, r;
     const UINT8 *q, *val;
     UINT32 l, vlen;
     UINT8 tag;
 
-    if (c == (const x509_cert *)0 || c->spki == (const UINT8 *)0) return -1;
+    if (c == (const x509_cert_t *)0 || c->spki == (const UINT8 *)0) return -1;
     asn1_init(&spki, c->spki, c->spki_len);
     if (asn1_enter(&spki, ASN1_SEQUENCE, &r) != 0) return -1;
     if (asn1_next(&r, &tag, &q, &l) != 0) return -1; /* algorithm */
@@ -245,7 +245,7 @@ static void to32(UINT8 out[32], const UINT8 *src, UINT32 len) {
     for (i = 0; i < len; i++) out[32 - len + i] = src[i];
 }
 
-INT32 tls_x509_verify_rsa(const x509_cert *c, const UINT8 *n, UINT32 n_len,
+INT32 tls_x509_verify_rsa(const x509_cert_t *c, const UINT8 *n, UINT32 n_len,
                           UINT32 e,
                           void (*sha256)(const UINT8 *, UINT64, UINT8 *)) {
     UINT8 digest[32];
@@ -254,10 +254,10 @@ INT32 tls_x509_verify_rsa(const x509_cert *c, const UINT8 *n, UINT32 n_len,
     return tls_rsa_pkcs1_sha256_verify(n, n_len, e, c->sig, c->sig_len, digest);
 }
 
-INT32 tls_x509_verify_ecdsa(const x509_cert *c, const UINT8 qx[32],
+INT32 tls_x509_verify_ecdsa(const x509_cert_t *c, const UINT8 qx[32],
                             const UINT8 qy[32],
                             void (*sha256)(const UINT8 *, UINT64, UINT8 *)) {
-    asn1_reader s, seq;
+    asn1_reader_t s, seq;
     const UINT8 *rd, *sd;
     UINT32 rl, sl;
     UINT8 tag, r[32], ss[32], digest[32];
@@ -288,15 +288,15 @@ static void to_wide(UINT8 *out, UINT32 w, const UINT8 *src, UINT32 len) {
     for (i = 0; i < len; i++) out[w - len + i] = src[i];
 }
 
-INT32 tls_x509_pubkey_ec_curve(const x509_cert *c, x509_ec_t *curve,
+INT32 tls_x509_pubkey_ec_curve(const x509_cert_t *c, x509_ec_t *curve,
                                UINT8 qx[X509_EC_MAX], UINT8 qy[X509_EC_MAX]) {
-    asn1_reader spki, r, alg;
-    const UINT8 *q, *val, *oid, *param;
-    UINT32 l, vlen, oid_len, param_len, w;
+    asn1_reader_t spki, r, alg;
+    const UINT8 *val, *oid, *param;
+    UINT32 vlen, oid_len, param_len, w;
     UINT8 tag;
     x509_ec_t ec;
 
-    if (c == (const x509_cert *)0 || c->spki == (const UINT8 *)0) return -1;
+    if (c == (const x509_cert_t *)0 || c->spki == (const UINT8 *)0) return -1;
     asn1_init(&spki, c->spki, c->spki_len);
     if (asn1_enter(&spki, ASN1_SEQUENCE, &r) != 0) return -1;
     /* AlgorithmIdentifier { id-ecPublicKey, namedCurve } */
@@ -327,19 +327,19 @@ INT32 tls_x509_pubkey_ec_curve(const x509_cert *c, x509_ec_t *curve,
     return 0;
 }
 
-INT32 tls_x509_verify_ecdsa_curve(const x509_cert *c, x509_ec_t curve,
+INT32 tls_x509_verify_ecdsa_curve(const x509_cert_t *c, x509_ec_t curve,
                                   const UINT8 qx[X509_EC_MAX],
                                   const UINT8 qy[X509_EC_MAX],
                                   void (*sha256)(const UINT8 *, UINT64,
                                                  UINT8 *)) {
-    asn1_reader s, seq;
+    asn1_reader_t s, seq;
     const UINT8 *rd, *sd;
     UINT32 rl, sl, w;
     UINT8 tag;
     UINT8 r[X509_EC_MAX], ss[X509_EC_MAX];
     UINT8 d384[48], d256[32];
 
-    if (c == (const x509_cert *)0 || sha256 == (void *)0) return -1;
+    if (c == (const x509_cert_t *)0 || sha256 == (void *)0) return -1;
     if (curve != X509_EC_P256 && curve != X509_EC_P384) return -1;
     w = (UINT32)curve;
 
@@ -375,11 +375,11 @@ INT32 tls_x509_verify_ecdsa_curve(const x509_cert *c, x509_ec_t curve,
     }
 }
 
-INT32 tls_x509_verify_rsa_alg(const x509_cert *c, const UINT8 *n, UINT32 n_len,
+INT32 tls_x509_verify_rsa_alg(const x509_cert_t *c, const UINT8 *n, UINT32 n_len,
                               UINT32 e,
                               void (*sha256)(const UINT8 *, UINT64, UINT8 *)) {
     UINT8 d384[48], d256[32];
-    if (c == (const x509_cert *)0) return -1;
+    if (c == (const x509_cert_t *)0) return -1;
     switch (c->sig_alg) {
     case X509_SIG_RSA_PKCS1_SHA256:
         if (sha256 == (void *)0) return -1;
@@ -434,9 +434,9 @@ static int parse_time(const UINT8 *s, UINT32 len, UINT64 *out) {
     return 0;
 }
 
-int tls_x509_valid_at(const x509_cert *c, UINT64 now_unix) {
+int tls_x509_valid_at(const x509_cert_t *c, UINT64 now_unix) {
     UINT64 nb, na;
-    if (c == (const x509_cert *)0) return -1;
+    if (c == (const x509_cert_t *)0) return -1;
     if (parse_time(c->not_before, c->nb_len, &nb) != 0) return -1;
     if (parse_time(c->not_after, c->na_len, &na) != 0) return -1;
     return (now_unix >= nb && now_unix <= na) ? 1 : 0;
@@ -478,13 +478,13 @@ static int parse_ipv4_bytes(const char *host, UINT8 out[4]) {
     return 0;
 }
 
-int tls_x509_hostname_match(const x509_cert *c, const char *host) {
-    asn1_reader s, seq;
+int tls_x509_hostname_match(const x509_cert_t *c, const char *host) {
+    asn1_reader_t s, seq;
     const UINT8 *val;
     UINT32 len, hl = 0;
     UINT8 tag;
 
-    if (c == (const x509_cert *)0 || c->san == (const UINT8 *)0 ||
+    if (c == (const x509_cert_t *)0 || c->san == (const UINT8 *)0 ||
         c->san_len == 0 || host == (const char *)0) {
         return 0;
     }

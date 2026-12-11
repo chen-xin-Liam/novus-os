@@ -377,7 +377,6 @@ impl<'a> Lexer<'a> {
         }
         if skip2 { self.skip(2); }
 
-        let mut is_float = false;
         loop {
             let c = self.peek(0);
             if c == b'_' { self.advance(); continue; }
@@ -387,12 +386,10 @@ impl<'a> Lexer<'a> {
             if base == 10 && is_digit(c) { self.advance(); continue; }
             /* floating point part — only for base 10 */
             if base == 10 && c == b'.' {
-                is_float = true;
                 self.advance();
                 continue;
             }
             if base == 10 && (c == b'e' || c == b'E') {
-                is_float = true;
                 self.advance();
                 let n = self.peek(0);
                 if n == b'+' || n == b'-' { self.advance(); }

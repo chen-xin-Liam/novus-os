@@ -334,7 +334,7 @@ flowchart LR
 
 ### 7.2 Nuomi 语言
 
-| 维度 | 宿主 C 参考实现（`user/Nuomi_pl/`） | 设备端内置（`apps/src/nuomi.rs`） |
+| 维度 | 宿主 C 参考实现（`third_party/nuomi_pl/`） | 设备端内置（`apps/src/nuomi.rs`） |
 |---|---|---|
 | 运行时 | 带 GC；`nuomi -c` 走 NUC 工具链 | `no_std`、无堆、无 libm、无 GC 的 bump arena |
 | JSON/HTTP/进程/窗口原语 | 有（HTTP/进程部分仅 Windows） | **无** |

@@ -7,12 +7,12 @@
  * becomes one transaction and gets committed (README 4.2.1).
  *
  * Write path of a file update, in order:
- *   1. wal_begin()                     open a transaction
- *   2. wal_log_block() per data block  redo record, before the block
+ *   1. novusfs_wal_begin()                     open a transaction
+ *   2. novusfs_wal_log_block() per data block  redo record, before the block
  *                                      is touched on disk
  *   3. novusfs_inode_write_tx()        log the inode-table block that
  *                                      carries the new size
- *   4. wal_commit()                    commit marker, then apply every
+ *   4. novusfs_wal_commit()                    commit marker, then apply every
  *                                      record of the transaction
  *
  * Nothing writes to the data area before step 4, so an interrupted
@@ -172,7 +172,7 @@ int novusfs_mount(novusfs_fs_t *fs, blkdev_t *dev) {
   /* Recovery uses the geometry and ring pointers selected from the
    * superblock; Merkle verification is a separate API, not done here.
    * This keeps log recovery independent of the caller's integrity policy. */
-  replayed = wal_recover(fs);
+  replayed = novusfs_wal_recover(fs);
   if (fs->wal_corrupt) {
     kputs("[NOVS] ERROR WAL recovery failed, mount refused\n");
     novusfs_unmount(fs);
@@ -211,21 +211,21 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
     novusfs_inode_free(fs, ino);
     return 0;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0) {
-    kputs("[NOVS] creat: wal_begin refused\n");
+    kputs("[NOVS] creat: novusfs_wal_begin refused\n");
     novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0 ||
       novusfs_inode_write_tx(fs, &pdin, txid) != 0) {
     kputs("[NOVS] creat: dir_add failed\n");
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     novusfs_inode_free(fs, ino);
     return 0;
   }
-  if (wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] creat: wal_commit failed\n");
+  if (novusfs_wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] creat: novusfs_wal_commit failed\n");
     return 0;
   }
   return ino;
@@ -305,12 +305,12 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (ino == 0u || novusfs_inode_read(fs, ino, &target) != 0) {
     return -1;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0u) {
     return -1;
   }
   if (novusfs_dir_remove(fs, &din, name, txid) != 0) {
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
   /* The name is about to disappear, so the inode and its blocks have to go
@@ -334,11 +334,11 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
       ins[n++] = target;
     }
     if (novusfs_inode_write_batch(fs, ins, n, txid) != 0) {
-      wal_abort(fs, txid);
+      novusfs_wal_abort(fs, txid);
       return -1;
     }
   }
-  return wal_commit(fs, txid);
+  return novusfs_wal_commit(fs, txid);
 }
 
 /* True when `dir` is `ancestor` itself or sits below it. rename() has to ask
@@ -429,14 +429,14 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
     if (victim.mode == NOVUSFS_IDIR) {
       return -1;
     }
-    txid = wal_begin(fs);
+    txid = novusfs_wal_begin(fs);
     if (txid == 0u) {
       return -1;
     }
     if (novusfs_dir_remove(fs, &ndin, new_name, txid) != 0 ||
         novusfs_inode_write_tx(fs, &ndin, txid) != 0 ||
-        wal_commit(fs, txid) != 0) {
-      wal_abort(fs, txid);
+        novusfs_wal_commit(fs, txid) != 0) {
+      novusfs_wal_abort(fs, txid);
       return -1;
     }
     /* The entry is committed, so no path reaches the victim any more. Two
@@ -457,14 +457,14 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   if (novusfs_inode_read(fs, new_dir, &ndin) != 0) {
     return -1;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0u) {
     return -1;
   }
   if (novusfs_dir_add(fs, &ndin, new_name, ino, txid) != 0 ||
       novusfs_inode_write_tx(fs, &ndin, txid) != 0 ||
-      wal_commit(fs, txid) != 0) {
-    wal_abort(fs, txid);
+      novusfs_wal_commit(fs, txid) != 0) {
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
 
@@ -472,14 +472,14 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   if (novusfs_inode_read(fs, old_dir, &odin) != 0) {
     return -1;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0u) {
     return -1;
   }
   if (novusfs_dir_remove(fs, &odin, old_name, txid) != 0 ||
       novusfs_inode_write_tx(fs, &odin, txid) != 0 ||
-      wal_commit(fs, txid) != 0) {
-    wal_abort(fs, txid);
+      novusfs_wal_commit(fs, txid) != 0) {
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
 
@@ -495,16 +495,16 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
         novusfs_inode_read(fs, new_dir, &ndin) != 0) {
       return -1;
     }
-    txid = wal_begin(fs);
+    txid = novusfs_wal_begin(fs);
     if (txid == 0u) {
       return -1;
     }
     if (novusfs_dir_set_parent(fs, &src, new_dir, txid) != 0 ||
         novusfs_inode_write_tx(fs, &src, txid) != 0) {
-      wal_abort(fs, txid);
+      novusfs_wal_abort(fs, txid);
       return -1;
     }
-    if (wal_commit(fs, txid) != 0) {
+    if (novusfs_wal_commit(fs, txid) != 0) {
       return -1;
     }
     if (odin.nlinks > 0u) {
@@ -519,13 +519,13 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
 
       batch[0] = odin;
       batch[1] = ndin;
-      txid = wal_begin(fs);
+      txid = novusfs_wal_begin(fs);
       if (txid == 0u) {
         return -1;
       }
       if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0 ||
-          wal_commit(fs, txid) != 0) {
-        wal_abort(fs, txid);
+          novusfs_wal_commit(fs, txid) != 0) {
+        novusfs_wal_abort(fs, txid);
         return -1;
       }
     }
@@ -558,22 +558,22 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
     novusfs_inode_free(fs, ino);
     return 0;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0) {
-    kputs("[NOVS] mkdir: wal_begin refused\n");
+    kputs("[NOVS] mkdir: novusfs_wal_begin refused\n");
     novusfs_inode_free(fs, ino);
     return 0;
   }
   /* "." and ".." of the new directory, then the entry in the parent. */
   if (novusfs_dir_init(fs, &ndin, dir_ino, txid) != 0) {
     kputs("[NOVS] mkdir: dir_init failed\n");
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     novusfs_inode_free(fs, ino);
     return 0;
   }
   if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0) {
     kputs("[NOVS] mkdir: dir_add failed\n");
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     /* dir_init already took a data block for "." and ".." and the inode was
      * marked used on disk. Both are unreachable now: an aborted transaction
      * only discards the staged block images, not the bitmap bits. On a full
@@ -590,11 +590,11 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   batch[0] = ndin;
   batch[1] = pdin;
   if (novusfs_inode_write_batch(fs, batch, 2, txid) != 0) {
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     return 0;
   }
-  if (wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] mkdir: wal_commit failed\n");
+  if (novusfs_wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] mkdir: novusfs_wal_commit failed\n");
     return 0;
   }
   return ino;
@@ -657,9 +657,9 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
-  txid = wal_begin(fs);
+  txid = novusfs_wal_begin(fs);
   if (txid == 0) {
-    kputs("[NOVS] write: wal_begin refused\n");
+    kputs("[NOVS] write: novusfs_wal_begin refused\n");
     return -1;
   }
   old_size = in.size;
@@ -680,7 +680,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     blk = map_block(fs, &in, lblk, &fresh);
     if (blk == 0) {
       kputs("[NOVS] write: bmap out of blocks\n");
-      wal_abort(fs, txid);
+      novusfs_wal_abort(fs, txid);
       return -1;
     }
     if (chunk == NOVUSFS_BLOCK_SIZE) {
@@ -697,7 +697,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
       UINT64 tail;
 
       if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
-        wal_abort(fs, txid);
+        novusfs_wal_abort(fs, txid);
         return -1;
       }
       memcpy(fs->blkbuf + boff, src + done, chunk);
@@ -711,9 +711,9 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
       }
     }
     /* Redo record first: the block itself is only written at commit. */
-    if (wal_log_block(fs, txid, blk, fs->blkbuf, NOVUSFS_BLOCK_SIZE) != 0) {
-      kputs("[NOVS] write: wal_log_block failed\n");
-      wal_abort(fs, txid);
+    if (novusfs_wal_log_block(fs, txid, blk, fs->blkbuf, NOVUSFS_BLOCK_SIZE) != 0) {
+      kputs("[NOVS] write: novusfs_wal_log_block failed\n");
+      novusfs_wal_abort(fs, txid);
       return -1;
     }
     pos += chunk;
@@ -736,11 +736,11 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   in.mtime = ++fs->mtime_counter;
   if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
     kputs("[NOVS] write: inode_write_tx failed\n");
-    wal_abort(fs, txid);
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
-  if (wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] write: wal_commit failed\n");
+  if (novusfs_wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] write: novusfs_wal_commit failed\n");
     return -1;
   }
   return (INT64)done;
@@ -788,7 +788,7 @@ int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
    * record it holds, but the bytes stay live until the next checkpoint, and
    * a power loss in between would let the next mount replay them over the
    * data written below. Retire (and flush) before the first block moves. */
-  if (wal_retire(fs) != 0) {
+  if (novusfs_wal_retire(fs) != 0) {
     return -1;
   }
   while (done < len) {
@@ -997,9 +997,9 @@ int novusfs_selftest(void) {
   kputs("[NOVS] === M3 selftest: NovusFS + WAL + Merkle ===\n");
 
   /* 1. Backing device. */
-  dev = ramdisk_init(NOVUSFS_TEST_DISK_BYTES);
+  dev = blkdev_ramdisk_init(NOVUSFS_TEST_DISK_BYTES);
   if (dev == NULL) {
-    kputs("[NOVS] FAIL ramdisk_init (no PMM pages?)\n");
+    kputs("[NOVS] FAIL blkdev_ramdisk_init (no PMM pages?)\n");
     return -1;
   }
   kputs("[NOVS] ramdisk: ");
@@ -1072,28 +1072,28 @@ int novusfs_selftest(void) {
    * after the committed writes above there is nothing left to replay, and a
    * later straight-through write cannot be rolled back by a stale record.
    * The record format still has to verify while a transaction is open. */
-  used = wal_used_bytes(fs);
+  used = novusfs_wal_used_bytes(fs);
   fails += check("wal empty after commit", used == 0u);
   fails += check("wal not marked corrupt", !fs->wal_corrupt);
 
   {
-    UINT64 txid = wal_begin(fs);
+    UINT64 txid = novusfs_wal_begin(fs);
     fails += check("wal begin", txid != 0u);
     /* buf is 64 bytes: log a partial record, never a whole block. */
     memset(buf, 0, sizeof(buf));
     fails += check("wal log block",
                    txid != 0u &&
-                       wal_log_block(fs, txid, fs->data_start, buf,
+                       novusfs_wal_log_block(fs, txid, fs->data_start, buf,
                                      sizeof(buf)) == 0);
-    used = wal_used_bytes(fs);
-    valid = wal_verify(fs);
+    used = novusfs_wal_used_bytes(fs);
+    valid = novusfs_wal_verify(fs);
     fails += check("wal used > 0 while open", used > 0u);
     fails += check("wal entries verify (CRC-32)",
                    valid > 0u && !fs->wal_corrupt);
     if (txid != 0u) {
-      wal_abort(fs, txid);
+      novusfs_wal_abort(fs, txid);
     }
-    fails += check("wal empty after abort", wal_used_bytes(fs) == 0u);
+    fails += check("wal empty after abort", novusfs_wal_used_bytes(fs) == 0u);
   }
   kputs("[NOVS] wal: used=");
   nvfs_put_dec(used);

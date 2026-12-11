@@ -2,7 +2,7 @@
 
 **一个从零自研的 x86_64 UEFI 桌面操作系统。**
 
-内核、文件系统、图形栈、窗口管理器、可执行格式、模块签名、更新体系——全部自研，不依赖外部开源项目。GPLv2 开源。
+内核、文件系统、图形栈、窗口管理器、可执行格式、模块签名、更新体系——全部自研。外部来源的代码与数据集中在 `third_party/`（见该目录 README）。GPLv2 开源。
 
 <div align="center">
 
@@ -131,7 +131,7 @@ flowchart TB
 
 ## 设计原则
 
-1. **全部自研**：不引入外部开源内核/库（Unifont 字形数据是已记录例外）。
+1. **核心全部自研**：不引入外部开源内核/库；外部来源的 Nuomi C 参考实现、Noto 字体与 Unifont 派生字形集中在 `third_party/` 登记并隔离。
 2. **单向依赖**：模块解耦，禁止循环依赖；驱动与协议分层清晰。
 3. **ABI 冻结**：NUC/NKM/NUP/INS/IPC 等格式字段与版本冻结，同主版本向下兼容。
 4. **故障降级**：用户程序 bug 不拖垮内核；轻微错误 WARN 继续运行，不轻易 panic。
@@ -149,7 +149,8 @@ security/      NKM 签名、TLS、更新校验、CA bundle
 graphics/      NovusDisplay、控件库、桌面、字体、主题、IME
 wm/novus-wm/   窗口管理器与协议服务端
 apps/          Rust no_std 内置应用、nsh、Nuomi
-user/          Nuomi_pl、cppcc、win32compat、novusd
+user/          cppcc、win32compat、novusd
+third_party/   外部来源代码与数据（Nuomi C 参考实现、Noto 字体）
 tools/         主机端镜像/打包/签名/生成器
 scripts/       自检、QEMU 测试、镜像检查、本地 CI
 docs/          设计与冻结格式规范

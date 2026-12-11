@@ -208,7 +208,7 @@ UINT64 virt_to_phys(const void *v) {
   return 0;
 }
 
-blkdev_t *ramdisk_init(UINT64 bytes) {
+blkdev_t *blkdev_ramdisk_init(UINT64 bytes) {
   (void)bytes;
   return NULL;
 }

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 #
 # Novus OS - QEMU runner
 #
@@ -55,7 +57,7 @@ fi
 # Copy pristine OVMF non-volatile variables on first use only, so boot
 # entries and firmware state persist across runs.
 if [ ! -f out/OVMF_VARS.fd ]; then
-    cp /usr/share/OVMF/OVMF_VARS_4M.fd out/OVMF_VARS.fd
+    cp ${OVMF_VARS} out/OVMF_VARS.fd
 fi
 
 # Show a window when a display is available; otherwise run headless.
@@ -77,7 +79,7 @@ fi
 # Pick one with NOVUS_NIC, e.g.  NOVUS_NIC=virtio-net-pci make run
 NIC="${NOVUS_NIC:-e1000}"
 exec qemu-system-x86_64 -machine q35 -smp 2 -m "$MEM" \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
     -drive if=pflash,format=raw,file=out/OVMF_VARS.fd \
     -drive format=raw,file=fat:rw:esp \
     -serial stdio -no-reboot $DISPLAY_ARGS \

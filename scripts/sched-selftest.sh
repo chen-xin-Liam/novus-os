@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
-"$HOSTCC" -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs \
     -Ifs/novusfs -Ifs/fat -Ifs/iso9660 -Isecurity/nkm -Isecurity/novu \
     -Isecurity/tls -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 -DCONFIG_NOVUS_SCHED=1 -DCONFIG_NOVUS_DISPLAY=1 \

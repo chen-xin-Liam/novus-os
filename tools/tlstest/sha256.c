@@ -20,8 +20,6 @@ void novus_sha256_host(const UINT8 *data, UINT64 len, UINT8 *out) {
                   0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
     UINT32 w[64];
     UINT64 bitlen = len * 8;
-    /* single buffer with padding */
-    UINT8 buf[64];
     UINT64 i, j;
     const UINT8 *p = data;
     UINT64 remaining = len;

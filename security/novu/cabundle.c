@@ -10666,8 +10666,8 @@ const UINT8 novus_cabundle_der[170396] = {
     0x27, 0x21, 0x9b, 0x08, 0x82, 0x7e, 0x82, 0xa4, 0xc9, 0xf0, 0x0a, 0x15, 0x7d, 0xe3, 0xaf, 0x28,
     0x44, 0x4d, 0xb4, 0x6d, 0xda, 0xaa, 0xf7, 0xe1, 0xa8, 0xee, 0x0e, 0x04,
 };
-const UINT32 novus_cabundle_len = 170396u;
-const UINT32 novus_cabundle_count = 160u;
+const UINT32 g_novus_cabundle_len = 170396u;
+const UINT32 g_novus_cabundle_count = 160u;
 const UINT32 novus_cabundle_off[160] = {
     0u, 2007u, 3422u, 4048u, 5571u, 7042u, 7890u, 8738u,
     10092u, 10606u, 11443u, 12792u, 13234u, 13736u, 14627u, 15164u,

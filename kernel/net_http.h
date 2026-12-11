@@ -1,7 +1,7 @@
 /**
  * Novus OS - HTTPS client over the minimal TCP stack (TLS 1.3 / 1.2).
  *
- * The TLS clients (security/tls/*) drive net_tcp through a tls_io adapter.
+ * The TLS clients (security/tls/) drive net_tcp through a tls_io_t adapter.
  * Trust anchors are installed at boot from the generated cabundle (a set of
  * real vendor roots). Until at least one anchor is installed https_get fails
  * closed rather than trusting everything.

@@ -156,7 +156,7 @@ No `system/`, `drivers/`, `user/shell/`, `user/micropython/`.
 
 - `apps/src/bin/`: `fileman`, `taskman`, `settings`, `netman`, `session`, `setup`, `nsh`, `devmgmt`, `dwm`; plus `novusd`.
 - nsh: 35 builtins (`ls cd pwd cat ... nuomi update novusd run install`), pipes, redirection, `$(...)`, vars, glob, history, aliases, `; && ||`.
-- Nuomi: `apps/src/nuomi.rs` no_std heapless port (256 KiB arena, 6 KiB source, ~500 calls); `user/Nuomi_pl/` C reference with GC + NUC toolchain.
+- Nuomi: `apps/src/nuomi.rs` no_std heapless port (256 KiB arena, 6 KiB source, ~500 calls); `third_party/nuomi_pl/` C reference with GC + NUC toolchain.
 - cppcc: host C++ subset compiler with NUC/PE32+/ELF64 backends; C++11 phase 2 in progress.
 - novusd: 6 delivery stages; five capabilities degraded on device (file events/process tracing/audit/sandbox/argv).
 - Win32: PE32+ at `0x50000000`, DIR64, name-based IAT, 32 B syscall thunks, 141 APIs, simulated registry.

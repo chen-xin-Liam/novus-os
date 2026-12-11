@@ -7,7 +7,6 @@
 //! Opcode values live in [`bc`] and MUST stay in lockstep with the `PyOpcode`
 //! enum in `apps/src/py/py.h` (C-side).
 
-#![no_std]
 
 pub mod bc;
 pub mod ast;

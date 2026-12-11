@@ -4,7 +4,7 @@
 
 感谢参与 Novus OS 开发。
 
-Novus OS 是 x86_64 UEFI 桌面操作系统：内核主体为 C，内置应用为 Rust `no_std`，并包含自研 NovusFS、NovusDisplay、Novus-WM、NUC 可执行格式、NKM 内核模块格式与 Win32 兼容层。项目采用 GPLv2，最低内存 2 GiB（引导拒绝线），推荐 4–8 GiB（早期文档以 4 GiB 为工作线），并坚持“不依赖外部开源项目、全部自研”的约束。
+Novus OS 是 x86_64 UEFI 桌面操作系统：内核主体为 C，内置应用为 Rust `no_std`，并包含自研 NovusFS、NovusDisplay、Novus-WM、NUC 可执行格式、NKM 内核模块格式与 Win32 兼容层。项目采用 GPLv2，最低内存 2 GiB（引导拒绝线），推荐 4–8 GiB（早期文档以 4 GiB 为工作线），并坚持核心组件全部自研；外部来源代码与数据统一放入 `third_party/` 并登记许可证。
 
 本文按“先跑起来 → 再理解结构 → 然后动手 → 最后验证”的顺序组织。新手建议先读 [§2.2 第一次构建](#22-第一次构建逐步走通)，再按改动类型查 [§10 常见开发任务配方](#10-常见开发任务配方recipes)；遇到启动失败或测试不过时查 [§11 故障排查手册](#11-故障排查手册troubleshooting)。
 
@@ -44,7 +44,8 @@ graphics/          NovaDisplay、控件库、桌面壳层、字体、主题、IM
 wm/novus-wm/       内核态合成器与窗口协议；nwm_proto.h 是协议真源
 apps/              Rust no_std 用户态运行时、内置应用、nsh、Nuomi 解释器
 templates/         GUI 应用、nsh 命令、Nuomi 脚本模板
-user/              Nuomi_pl 参考实现、cppcc、win32compat、ssl
+user/              cppcc、win32compat、ssl
+third_party/       Nuomi C 参考实现、Noto 字体等外部来源代码
 tools/             主机端镜像/打包/签名/生成器与 tools.mk
 scripts/           构建辅助、镜像检查、自检、QEMU 测试
 configs/           当前真正生效的 defconfig
@@ -273,7 +274,7 @@ El Torito 的 sector count 只有 16 位、单位 512 字节，因此启动项�
 | 更新、TLS、CA | 常规构建 | `tools/updatesrv/selftest.py`、`novupkg selftest`、E2E |
 | NKM/NUC/ABI | 常规构建 | `nkmgen selftest`、`make nkm-test-module`、格式规范要求的相关测试 |
 | cppcc | `cargo test --manifest-path user/cppcc/Cargo.toml` | `make cppcc-demo` + `make run` 检查串口标记 |
-| Nuomi 实现 | 宿主参考实现测试 + `nsh` 实测 | `user/Nuomi_pl/test-linux.sh`、`python3 user/Nuomi_pl/tests/nuc/run-tests.py` |
+| Nuomi 实现 | 宿主参考实现测试 + `nsh` 实测 | `third_party/nuomi_pl/test-linux.sh`、`python3 third_party/nuomi_pl/tests/nuc/run-tests.py` |
 | 发版/大重构 | 全量洁净重建 | 下节完整命令 |
 
 ### 4.2 标准回归命令
@@ -396,7 +397,7 @@ AP trampoline 是特例：16 位裸二进制必须小于 4 KiB、无重定位，
 - 文件路径上限 256 字节，单次 I/O 上限 4096 字节，fd 从 3 开始。
 - `ipc_recv` 的阻塞实现依赖“返回帧 RIP 回退 2 字节重放 syscall”，`syscall; ret` 的指令布局属于 ABI。
 - Win32 兼容进程只允许 `SYS_WIN32(40)` 和 `SYS_EXIT(60)`；调度器记录 ABI 类型，分发器强制隔离。
-- 用户侧头文件 `user/Nuomi_pl/include/novus_syscall.h` 必须与内核表同步，不能让工具链长期写裸数字。
+- 用户侧头文件 `third_party/nuomi_pl/include/novus_syscall.h` 必须与内核表同步，不能让工具链长期写裸数字。
 
 ### 5.4 进程、内存与栈
 
@@ -508,7 +509,7 @@ fn cmd_xxx(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 
 ### 7.5 Nuomi 两条实现线
 
-- `user/Nuomi_pl/` 是宿主 C 参考实现与 NUC 工具链，带 GC，`nuomi -c` 只能由这套工具链完成；语言规范以 `user/Nuomi_pl/docs/Nuomi语言规范.md` 为准。
+- `third_party/nuomi_pl/` 是宿主 C 参考实现与 NUC 工具链，带 GC，`nuomi -c` 只能由这套工具链完成；语言规范以 `third_party/nuomi_pl/docs/Nuomi语言规范.md` 为准。
 - `apps/src/nuomi.rs` 是 nsh 内置的 `no_std`、无堆、无 libm 移植；脚本无需编译或注册：`nuomi file.nuomi`、`nuomi -e "(+ 1 2)"`。
 
 设备内刻意限制：
@@ -565,7 +566,7 @@ fn cmd_xxx(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 - 遵循所在文件的既有风格和命名；不要为个人偏好做大规模无关注释/格式化改动。
 - C 与主机工具代码不引入新的 `-Wall -Wextra` 警告；自检脚本按 `-Werror` 要求处理。
 - Rust 使用 2021 edition；内置应用 profile 为 `panic=abort, opt-level=s, lto=true, strip=true`。尽量运行 `cargo fmt`，避免不必要的 `unsafe`。
-- 不引入外部开源依赖；如确有必要，先在 Issue 中论证自研替代方案和许可证边界。Unifont 字体嵌入例外是当前明确记录的例外。
+- 不引入外部开源依赖；如确有必要，先在 Issue 中论证自研替代方案和许可证边界，并把代码或数据放入 `third_party/` 登记。Unifont 派生字形例外见 `third_party/README.md`。
 - 一个 PR 只做一件事；标题和描述说明动机、实现方式、兼容性影响、测试方法与未执行项。
 - 更新相关 README、`docs/`、`changes.md`。`changes.md` 的惯例是“主题标题 → 精确到路径的要点 → 验证结果”，并如实列出未运行项。
 - 不要提交 `build/`、`out/`、`esp/`、`target/`、`*.o`、OVMF VARS 副本、临时日志或机器特定绝对路径。
@@ -632,7 +633,7 @@ fn cmd_xxx(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 
 1. 在 `kernel/trap.c` 分配**新编号**（只追加，不复用/重排），加入 `g_syscalls[]` 并实现 `sys_*`。
 2. 用户指针不得直接解引用，按任务 CR3 逐页复制；长度与边界显式检查。
-3. 同步用户侧头文件 `user/Nuomi_pl/include/novus_syscall.h` 与 `apps/src/sys.rs`，不要让工具链长期写裸数字。
+3. 同步用户侧头文件 `third_party/nuomi_pl/include/novus_syscall.h` 与 `apps/src/sys.rs`，不要让工具链长期写裸数字。
 4. 若涉及权限，先确认 [SECURITY.md](SECURITY.md) §5 的能力状态——CAP 目前是规范目标而非已落地实现。
 5. 验证：`kernel/trap.c` 的未知编号告警不出现；新增拒绝非法输入的回归用例；`docs/Novus OS Debug 级接口手册 V1.0.md` 同步。
 

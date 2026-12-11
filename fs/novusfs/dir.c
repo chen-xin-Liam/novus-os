@@ -66,7 +66,7 @@ static UINT64 dir_slots(const novusfs_inode_t *din) {
 static int dir_write_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
                            const UINT8 *buf) {
   if (txid != 0) {
-    return wal_log_block(fs, txid, blk, buf, NOVUSFS_BLOCK_SIZE);
+    return novusfs_wal_log_block(fs, txid, blk, buf, NOVUSFS_BLOCK_SIZE);
   }
   return novusfs_write_block(fs, blk, buf);
 }

@@ -335,7 +335,7 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     /* `cd -` returns to OLDPWD and names the directory it landed in, which is
      * what makes `cd -` usable when the two paths look alike. */
     let mut back = [0u8; PATH_MAX];
-    let mut back_len = 0usize;
+    let back_len;
     let target: &[u8] = if dash {
         match shell.get_var(b"OLDPWD") {
             Some(v) => {
