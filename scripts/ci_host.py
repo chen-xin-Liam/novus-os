@@ -20,6 +20,7 @@ OPTIONAL_SHELL = (
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
     "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
     "ext4-blockmap-selftest.sh",
+    "ext4-rmdir-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",

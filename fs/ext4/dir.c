@@ -600,6 +600,40 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   return ino;
 }
 
+/* A directory is empty when nothing but "." and ".." is in it. The VFS layer
+ * checks this before it calls, but a back end that removes the name anyway
+ * orphans the child and every block under it, so it checks for itself. */
+typedef struct {
+  UINT32 count;
+} dir_empt_ctx_t;
+
+static int dir_empt_cb(void *arg, UINT32 ino, const char *name, UINT8 type) {
+  dir_empt_ctx_t *c = (dir_empt_ctx_t *)arg;
+
+  (void)ino;
+  (void)type;
+  if (name == NULL) {
+    return 0;
+  }
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return 0;
+  }
+  c->count++;
+  return 1;
+}
+
+static int dir_is_empty(ext4_fs_t *fs, UINT32 dir_ino, UINT32 *count) {
+  dir_empt_ctx_t c;
+
+  c.count = 0u;
+  if (dir_each_entry(fs, dir_ino, dir_empt_cb, &c) != 0) {
+    return -1;
+  }
+  *count = c.count;
+  return 0;
+}
+
 int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   ext4_inode_t dir;
   UINT64       size;
@@ -667,9 +701,29 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     if (ext4_inode_read(fs, found_ino, &target) != 0) {
       return -1;
     }
+    if ((target.mode & 0xF000u) == 0x4000u) {
+      UINT32 entries = 0u;
+
+      /* A directory's link count is "itself plus one per subdirectory": two
+       * means empty, anything else means the tree was never emptied through
+       * this driver. Removing the name in either state used to fall into the
+       * hard-link branch below (2 > 1), keep the inode and its block, and leave
+       * both marked used for good. */
+      if (target.links != 2u) {
+        kputs("[EXT4] unlink: directory link count is ");
+        kputs_dec(target.links);
+        kputs("; expected 2\n");
+        return -1;
+      }
+      if (dir_is_empty(fs, found_ino, &entries) != 0 || entries != 0u) {
+        kputs("[EXT4] unlink: directory is not empty\n");
+        return -1;
+      }
+    }
     /* Another name still points at this inode: drop one link and keep the
-     * data. Truncating here made every other hard link a dangling name. */
-    if (target.links > 1u) {
+     * data. Truncating here made every other hard link a dangling name. That
+     * is a file rule: a directory's count is not a count of its names. */
+    if (target.links > 1u && (target.mode & 0xF000u) != 0x4000u) {
       ext4_wr32(g_dirblk + found_off, 0); /* mark deleted */
       if (dir_write(fs, &dir, dir_ino, found_phys, g_dirblk) != 0) {
         return -1;
