@@ -8,8 +8,10 @@
  * left every block (and every indirect block above them) marked used for good;
  * refusing the map outright left the file undeletable; and the read path walked
  * extent trees only, so such a file could be stat'ed and deleted but never
- * read. All three are covered here, including a write that would need a block
- * the map cannot name.
+ * read. All three are covered here, together with growing the map - a write
+ * past the last mapped block appends a block through the direct slots or one of
+ * the three trees - and the address past the triple indirection, which no block
+ * map can name.
  *
  * The fixtures are built by allocating real blocks, filling the indirect
  * pointer blocks by hand and rewriting the inode into the block-map shape, so
@@ -91,6 +93,11 @@ static void list_cb(void *arg, UINT32 ino, const char *name) {
 
 static UINT32 get_le16(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8);
+}
+
+static UINT32 get_le32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
 }
 
 static void put_le32(UINT8 *p, UINT32 v) {  p[0] = (UINT8)v;
@@ -340,29 +347,63 @@ int main(void) {
         CHECK(memcmp(after.i_block, before.i_block, 60) == 0);
       }
 
-      /* ---- refusing to grow ------------------------------------------
-       * A new block cannot be hung off a block map: ext4_add_extent() would
-       * write an extent header over the direct pointers and leave an inode no
-       * driver understands. The write is refused whole - including one that
-       * starts in the mapped triple block and runs past it - and the inode
-       * keeps its bytes, size and block count. */
+      /* ---- growing the map --------------------------------------------
+       * A write past the last mapped block appends a block through the map
+       * instead of failing: the twelve direct slots and the three trees are
+       * all the room a classic inode has, and nothing here needs an extent
+       * header. The bytes already in the file stay, the append reads back, and
+       * the address past the triple tree is still refused whole. */
       {
         ext4_inode_t before, after;
-        UINT32       fb = fs.free_blocks;
-        UINT8        ib[60];
+        UINT32       spb = sectors_per_block(&fs);
+        UINT32       fb;
 
         CHECK(ext4_inode_read(&fs, ino, &before) == 0);
-        memcpy(ib, before.i_block, sizeof(ib));
-        CHECK(ext4_write(&fs, ino, (lblk[6] + 1u) * bs, "X", 1u) == -1);
+        fb = fs.free_blocks;
+
+        /* One write that starts inside the mapped triple data block and runs
+         * past it: one data block, one entry in the level-1 pointer block whose
+         * slot 1 was empty. */
         CHECK(ext4_write(&fs, ino, lblk[6] * bs + bs - 10u,
-                         "0123456789ABCDEFGHIJ", 20u) == -1);
+                         "0123456789ABCDEFGHIJ", 20u) == 20);
+        CHECK(fs.free_blocks + 1u == fb);
         CHECK(ext4_inode_read(&fs, ino, &after) == 0);
-        CHECK(memcmp(after.i_block, ib, sizeof(ib)) == 0);
-        CHECK(after.blocks == before.blocks);
-        CHECK(after.size == before.size);
-        CHECK(fs.free_blocks == fb);
+        CHECK(after.blocks == before.blocks + spb);
+        CHECK(after.size == lblk[6] * bs + bs + 10u);
+        CHECK(ext4_read(&fs, ino, lblk[6] * bs + bs - 10u, got, 20u) == 20);
+        CHECK(got[0] == '0' && got[9] == '9' && got[10] == 'A' && got[19] == 'J');
         CHECK(ext4_read(&fs, ino, lblk[6] * bs + 90u, got, 10u) == 10);
         CHECK(got[0] == 0xA6u && got[9] == 0xA6u);
+
+        /* A direct slot that was a hole: one data block, no pointer block, and
+         * the size does not move because the file already reaches past it. */
+        {
+          UINT32 fb2 = fs.free_blocks;
+
+          CHECK(ext4_write(&fs, ino, 2u * bs + 7u, "hole", 4u) == 4);
+          CHECK(fs.free_blocks + 1u == fb2);
+          CHECK(ext4_read(&fs, ino, 2u * bs, got, 16u) == 16);
+          CHECK(got[0] == 0u && got[7] == 'h' && got[10] == 'e');
+          CHECK(ext4_inode_read(&fs, ino, &after) == 0);
+          CHECK(after.size == lblk[6] * bs + bs + 10u);
+        }
+
+        /* The block past the triple indirect tree cannot be named: refused
+         * without touching the map or the bitmap. */
+        {
+          UINT32       fb3 = fs.free_blocks;
+          ext4_inode_t keep;
+          UINT64       n = bs / 4u;
+          UINT64       limit = 12u + n + n * n + n * n * n;
+
+          CHECK(ext4_inode_read(&fs, ino, &keep) == 0);
+          CHECK(ext4_write(&fs, ino, limit * bs, "X", 1u) == -1);
+          CHECK(ext4_inode_read(&fs, ino, &after) == 0);
+          CHECK(memcmp(after.i_block, keep.i_block, 60) == 0);
+          CHECK(after.blocks == keep.blocks);
+          CHECK(after.size == keep.size);
+          CHECK(fs.free_blocks == fb3);
+        }
       }
     }
 
@@ -381,8 +422,8 @@ int main(void) {
   }
 
   /* A zero pointer inside the mapped range is a hole, not an error: it reads
-   * as zeros, the blocks on either side still read their own bytes, and the
-   * hole cannot be filled by a write. */
+   * as zeros, the blocks on either side still read their own bytes, and a
+   * write fills it by giving it a block of its own. */
   {
     UINT8  map[60];
     UINT64 a = 0;
@@ -417,10 +458,160 @@ int main(void) {
     CHECK(i == sizeof(got));
     CHECK(ext4_read(&fs, ino, (UINT64)2u * bs, got, 4u) == 4);
     CHECK(got[0] == 0x88u && got[3] == 0x88u);
-    CHECK(ext4_write(&fs, ino, (UINT64)bs, "Z", 1u) == -1);
+    /* Filling the hole costs one block, moves no other byte and keeps the
+     * size: the file already reached past the hole. */
+    {
+      UINT32       fb = fs.free_blocks;
+      ext4_inode_t before, after;
+
+      CHECK(ext4_inode_read(&fs, ino, &before) == 0);
+      CHECK(ext4_write(&fs, ino, (UINT64)bs, "Z", 1u) == 1);
+      CHECK(fs.free_blocks + 1u == fb);
+      CHECK(ext4_read(&fs, ino, (UINT64)bs, got, 3u) == 3);
+      CHECK(got[0] == 'Z' && got[1] == 0u && got[2] == 0u);
+      CHECK(ext4_read(&fs, ino, (UINT64)bs - 1u, got, 3u) == 3);
+      CHECK(got[0] == 0x77u && got[1] == 'Z');
+      CHECK(ext4_read(&fs, ino, (UINT64)2u * bs - 1u, got, 2u) == 2);
+      CHECK(got[0] == 0u && got[1] == 0x88u);
+      CHECK(ext4_inode_read(&fs, ino, &after) == 0);
+      CHECK(after.blocks == before.blocks + spb);
+      CHECK(after.size == before.size);
+    }
 
     CHECK(ext4_inode_can_free(&fs, ino) == 1);
     CHECK(ext4_unlink(&fs, fs.root_ino, "hole.txt") == 0);
+  }
+
+  /* Growing a map that has no tree at all: the first block past the twelve
+   * direct slots has to create the single indirect block before it can name a
+   * data block, and a double indirect write creates two levels. A step that
+   * runs out of space gives back everything it took, including the slot it
+   * wrote in a parent that was already there. */
+  {
+    UINT8  map[60];
+    UINT64 d0 = 0;
+    UINT32 ino;
+    UINT32 spb = sectors_per_block(&fs);
+    UINT32 bs = fs.block_size;
+    UINT32 n = fs.block_size / 4u;
+    UINT32 fb;
+    UINT8  got[32];
+
+    memset(map, 0, sizeof(map));
+    CHECK(ext4_alloc_block(&fs, &d0) == 0);
+    put_le32(map, (UINT32)d0);
+    ino = ext4_creat(&fs, fs.root_ino, "grow.txt");
+    CHECK(ino != 0u);
+    CHECK(set_block_map(&fs, ino, map, 1u * spb, bs) == 0);
+    fb = fs.free_blocks;
+
+    /* Logical block 12: one indirect block plus one data block. */
+    CHECK(ext4_write(&fs, ino, 12u * (UINT64)bs + 3u, "single", 6u) == 6);
+    CHECK(fs.free_blocks + 2u == fb);
+    CHECK(ext4_read(&fs, ino, 12u * (UINT64)bs, got, 9u) == 9);
+    CHECK(got[3] == 's' && got[8] == 'e');
+    {
+      ext4_inode_t in;
+      UINT8        ib[EXT4_BLOCK_MAX];
+      UINT64       ptr;
+
+      CHECK(ext4_inode_read(&fs, ino, &in) == 0);
+      CHECK(in.blocks == 3u * spb); /* direct + indirect + data */
+      CHECK(in.size == 12u * (UINT64)bs + 9u);
+      ptr = get_le32(in.i_block + 12u * 4u);
+      CHECK(ptr != 0u);
+      CHECK(ext4_blk_read(&fs, ptr, ib) == 0);
+      CHECK(get_le32(ib + 0u) != 0u); /* slot 0 names the data block */
+      CHECK(get_le32(ib + 4u) == 0u); /* the rest of the block is zero */
+      CHECK(get_le32(ib + (bs - 4u)) == 0u);
+    }
+
+    /* Logical block 12 + n: the double indirect root, one middle block and the
+     * data block all have to appear. */
+    {
+      UINT32 fb2 = fs.free_blocks;
+      UINT64 lblk = 12u + n;
+
+      CHECK(ext4_write(&fs, ino, lblk * (UINT64)bs, "double", 6u) == 6);
+      CHECK(fs.free_blocks + 3u == fb2);
+      CHECK(ext4_read(&fs, ino, lblk * (UINT64)bs, got, 6u) == 6);
+      CHECK(memcmp(got, "double", 6) == 0);
+      CHECK(ext4_read(&fs, ino, 12u * (UINT64)bs + 3u, got, 6u) == 6);
+      CHECK(memcmp(got, "single", 6) == 0);
+    }
+
+    /* With one block left, a write that needs two (a middle block and its data
+     * block) fails whole: the middle block is released and the slot it took in
+     * the level-1 block above is zero again. */
+    {
+      static UINT64 held[4096];
+      UINT32        nheld = 0;
+      int           drained = 0;
+      ext4_inode_t  before, after;
+
+      while (nheld < 4096u && ext4_alloc_block(&fs, &held[nheld]) == 0) {
+        nheld++;
+      }
+      drained = (fs.free_blocks == 0u && nheld < 4096u) ? 1 : 0;
+      CHECK(drained == 1);
+      CHECK(ext4_free_block(&fs, held[--nheld]) == 0);
+      CHECK(fs.free_blocks == 1u);
+
+      CHECK(ext4_inode_read(&fs, ino, &before) == 0);
+      CHECK(ext4_write(&fs, ino, (12u + n + n) * (UINT64)bs, "z", 1u) == -1);
+      CHECK(fs.free_blocks == 1u);
+      CHECK(ext4_inode_read(&fs, ino, &after) == 0);
+      CHECK(memcmp(after.i_block, before.i_block, 60) == 0);
+      CHECK(after.blocks == before.blocks);
+      CHECK(after.size == before.size);
+      {
+        UINT8  ib[EXT4_BLOCK_MAX];
+        UINT64 l1 = get_le32(after.i_block + 13u * 4u);
+        int    slot_clear = 0;
+
+        CHECK(l1 != 0u);
+        CHECK(ext4_blk_read(&fs, l1, ib) == 0);
+        /* slot 0 was the middle block of the double range, slot 1 was the one
+         * the failed write created and has to be gone again. */
+        slot_clear = (get_le32(ib + 0u) != 0u && get_le32(ib + 4u) == 0u) ? 1 : 0;
+        CHECK(slot_clear == 1);
+      }
+      drained = 0;
+      for (i = 0; i < nheld; i++) {
+        if (ext4_free_block(&fs, held[i]) != 0) {
+          drained = -1;
+        }
+      }
+      CHECK(drained == 0);
+    }
+
+    /* Past the triple tree nothing can be named: refused without a change. */
+    {
+      UINT64       limit = 12u + n + (UINT64)n * n + (UINT64)n * n * n;
+      UINT32       fb3 = fs.free_blocks;
+      ext4_inode_t keep, after;
+
+      CHECK(ext4_inode_read(&fs, ino, &keep) == 0);
+      CHECK(ext4_write(&fs, ino, limit * (UINT64)bs, "X", 1u) == -1);
+      CHECK(fs.free_blocks == fb3);
+      CHECK(ext4_inode_read(&fs, ino, &after) == 0);
+      CHECK(memcmp(after.i_block, keep.i_block, 60) == 0);
+      CHECK(after.blocks == keep.blocks);
+      CHECK(after.size == keep.size);
+    }
+
+    /* Every block the growth added - direct, both trees and both data blocks -
+     * comes back when the name goes. */
+    {
+      UINT32 fb4 = fs.free_blocks;
+      ext4_inode_t in;
+
+      CHECK(ext4_inode_read(&fs, ino, &in) == 0);
+      CHECK(in.blocks == 6u * spb);
+      CHECK(ext4_inode_can_free(&fs, ino) == 1);
+      CHECK(ext4_unlink(&fs, fs.root_ino, "grow.txt") == 0);
+      CHECK(fs.free_blocks == fb4 + 6u);
+    }
   }
 
   /* A pointer outside the volume is corrupt: refuse before clearing any bit,

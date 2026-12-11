@@ -115,6 +115,8 @@ int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 static int inode_has_block_map(const ext4_inode_t *in);
 static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
                            UINT64 *phys);
+static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
+                        UINT64 *phys);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -504,6 +506,8 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   const UINT8    *src = (const UINT8 *)buf;
   UINT32          done = 0;
   UINT32          fresh_blocks = 0;
+  UINT32          blocks_before;
+  int             blockmap;
   int             changed = 0;
 
   if (fs == NULL || buf == NULL) {
@@ -515,30 +519,23 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   if (ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
-  /* A block map has no room for an extent header, so a fresh block can never be
+  blocks_before = in.blocks;
+  /* A block map has no room for an extent header, so an extent may never be
    * hung off it: ext4_add_extent() would overwrite the direct pointers with an
-   * extent tree and turn the inode into something no driver understands. Check
-   * every logical block up front - a partial write that stops at the first
-   * unallocated block would leave the file half updated. */
-  if (ext4_rd16(in.i_block) != EXT4_EXTENT_MAGIC && inode_has_block_map(&in) &&
-      len != 0u) {
-    UINT32 first = (UINT32)(off / fs->block_size);
-    UINT32 last = (UINT32)((off + len - 1u) / fs->block_size);
-    UINT32 lblk;
+   * extent tree and turn the inode into something no driver understands. It
+   * does have room for more pointers, and blockmap_add() below grows the map
+   * through them. What it cannot name is anything past the triple indirect
+   * tree, and a write that starts there must fail whole - a partial write that
+   * stopped at the first unnameable block would leave the file half updated. */
+  blockmap = (ext4_rd16(in.i_block) != EXT4_EXTENT_MAGIC &&
+              inode_has_block_map(&in)) ? 1 : 0;
+  if (blockmap != 0 && len != 0u) {
+    UINT64 ptrs = fs->block_size / 4u;
+    UINT64 limit = 12u + ptrs + ptrs * ptrs + ptrs * ptrs * ptrs;
+    UINT64 last = (off + (UINT64)len - 1u) / fs->block_size;
 
-    for (lblk = first; lblk <= last; lblk++) {
-      UINT64 phys = 0;
-      int    rc = ext4_map_block(fs, &in, lblk, &phys);
-
-      if (rc < 0) {
-        return -1;
-      }
-      if (rc == 0) {
-        kputs("[EXT4] inode ");
-        kputs_dec(ino);
-        kputs(": growing a block-mapped file is not supported\n");
-        return -1;
-      }
+    if (last >= limit) {
+      return -1;
     }
   }
   while (done < len) {
@@ -557,15 +554,26 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
       return -1;
     }
     if (rc == 0) {
-      /* The block has no space yet: give it one and remember it. */
-      if (ext4_alloc_block(fs, &phys) != 0) {
-        return -1;
+      if (blockmap != 0) {
+        if (blockmap_add(fs, &in, lblk, &phys) != 0) {
+          /* Blocks earlier in this write are already in the map: store the
+           * inode so they are not leaked, then report the failure. */
+          if (changed != 0 || in.blocks != blocks_before) {
+            (void)ext4_inode_write(fs, ino, &in);
+          }
+          return -1;
+        }
+      } else {
+        /* The block has no space yet: give it one and remember it. */
+        if (ext4_alloc_block(fs, &phys) != 0) {
+          return -1;
+        }
+        if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
+          (void)ext4_free_block(fs, phys);
+          return -1;
+        }
+        fresh_blocks++;
       }
-      if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
-        (void)ext4_free_block(fs, phys);
-        return -1;
-      }
-      fresh_blocks++;
       memset(g_blk, 0, fs->block_size);
     } else if (ext4_blk_read(fs, phys, g_blk) != 0) {
       return -1;
@@ -798,6 +806,156 @@ static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
   }
   *phys = blk;
   return 1;
+}
+
+/* ---- growing a classic block map --------------------------------------- */
+
+/* Give `lblk` a fresh block, hanging it off the direct slot or the indirect
+ * tree that names it, and hand the block back in `phys`.
+ *
+ * A block map is grown, never converted: the twelve direct slots and the three
+ * trees are all a classic inode has, and everything a write needs is reachable
+ * through one of them. Growing used to be refused outright ("growing a
+ * block-mapped file is not supported"), which froze every file on an ext2/ext3
+ * volume at the size it had when Novus first wrote it - `cat >> file` and `cp`
+ * of a bigger file both stopped at the first block past the map.
+ *
+ * The path is walked first, while no allocation is in flight: ext4_alloc_block
+ * rewrites a group descriptor through g_blk, so a path parked in that buffer
+ * would be overwritten under the walk. Missing levels are then allocated top
+ * down and the data block last; the pointers are stored bottom up, because each
+ * level names the one below it. Every block this call took off the bitmap is
+ * released again, and every slot it wrote is cleared, if a later step fails, so
+ * a failed write leaves the map exactly as it was. */
+static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
+                        UINT64 *phys) {
+  UINT32 n = blockmap_ptrs(fs);
+  UINT32 idx;
+  UINT32 depth;
+  UINT32 span;
+  UINT32 k;
+  UINT32 d;
+  UINT64 path[3]; /* the pointer block at each level, 0 when it is missing */
+  UINT32 slot[3]; /* the slot that level has to name */
+  int    fresh[3];/* that pointer block was created by this call */
+  UINT64 made[4]; /* every block this call took off the bitmap */
+  UINT32 nmade = 0;
+  UINT64 wblk[3]; /* pointer blocks already rewritten, and the slot in each */
+  UINT32 wslot[3];
+  UINT32 nw = 0;
+  UINT64 data = 0;
+  UINT64 top;
+  UINT32 blocks_before = in->blocks;
+
+  *phys = 0;
+  if (lblk < 12u) {
+    if (ext4_alloc_block(fs, &data) != 0) {
+      return -1;
+    }
+    ext4_wr32(in->i_block + lblk * 4u, (UINT32)data);
+    in->blocks += fs->block_size / 512u;
+    *phys = data;
+    return 0;
+  }
+  idx = lblk - 12u;
+  depth = 1u;
+  span = n;
+  while (depth < 3u && idx >= span) {
+    idx -= span;
+    span *= n;
+    depth++;
+  }
+  if (idx >= span) {
+    return -1; /* past the triple indirect tree: not addressable */
+  }
+  top = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+  if (top != 0u && !extent_run_ok(fs, top, 1)) {
+    return -1;
+  }
+  {
+    UINT64 cur = top;
+    UINT32 rem = idx;
+
+    for (d = depth; d >= 1u; d--) {
+      UINT32 stride = 1u;
+
+      for (k = 0; k + 1u < d; k++) {
+        stride *= n;
+      }
+      slot[d - 1u] = rem / stride;
+      rem %= stride;
+      path[d - 1u] = cur;
+      fresh[d - 1u] = 0;
+      /* A zero pointer means the levels below are missing too: nothing can
+       * reference them, so there is nothing to read. */
+      if (d > 1u && cur != 0u) {
+        if (ext4_blk_read(fs, cur, g_blk2) != 0) {
+          return -1;
+        }
+        cur = ext4_rd32(g_blk2 + slot[d - 1u] * 4u);
+        if (cur != 0u && !extent_run_ok(fs, cur, 1)) {
+          return -1;
+        }
+      } else if (d > 1u) {
+        cur = 0;
+      }
+    }
+  }
+  for (d = depth; d >= 1u; d--) {
+    if (path[d - 1u] == 0u) {
+      UINT64 b = 0;
+
+      if (ext4_alloc_block(fs, &b) != 0) {
+        goto fail;
+      }
+      path[d - 1u] = b;
+      fresh[d - 1u] = 1;
+      made[nmade++] = b;
+      in->blocks += fs->block_size / 512u;
+    }
+  }
+  if (ext4_alloc_block(fs, &data) != 0) {
+    goto fail;
+  }
+  made[nmade++] = data;
+  for (d = 1u; d <= depth; d++) {
+    UINT64 child = (d == 1u) ? data : path[d - 2u];
+
+    if (fresh[d - 1u] != 0) {
+      memset(g_blk3, 0, fs->block_size);
+    } else if (ext4_blk_read(fs, path[d - 1u], g_blk3) != 0) {
+      goto fail;
+    }
+    ext4_wr32(g_blk3 + slot[d - 1u] * 4u, (UINT32)child);
+    if (ext4_blk_write(fs, path[d - 1u], g_blk3) != 0) {
+      goto fail;
+    }
+    wblk[nw] = path[d - 1u];
+    wslot[nw] = slot[d - 1u];
+    nw++;
+  }
+  if (top == 0u) {
+    /* The tree hangs off a slot that was empty: the inode carries the root. */
+    ext4_wr32(in->i_block + (12u + depth - 1u) * 4u, (UINT32)path[depth - 1u]);
+  }
+  in->blocks += fs->block_size / 512u;
+  *phys = data;
+  return 0;
+
+fail:
+  /* Clear the slots first: a pointer that survives would name a block the
+   * bitmap is about to hand to someone else. */
+  for (k = nw; k > 0u; k--) {
+    if (ext4_blk_read(fs, wblk[k - 1u], g_blk3) == 0) {
+      ext4_wr32(g_blk3 + wslot[k - 1u] * 4u, 0);
+      (void)ext4_blk_write(fs, wblk[k - 1u], g_blk3);
+    }
+  }
+  for (k = 0; k < nmade; k++) {
+    (void)ext4_free_block(fs, made[k]);
+  }
+  in->blocks = blocks_before;
+  return -1;
 }
 
 /* Release one indirect subtree. `depth` counts how many pointer levels sit
