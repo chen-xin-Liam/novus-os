@@ -96,6 +96,31 @@ typedef struct {
   UINT8      upcase_ok;
 } ntfs_fs_t;
 
+/* Volume geometry, and the single gate the mount path goes through.
+ *
+ * Every offset in this driver is derived from these five numbers, and the boot
+ * sector they come from is untrusted input. Three shapes used to get past the
+ * old checks: a "sectors per cluster" that is not a power of two (NTFS requires
+ * one) - the volume mounted and every cluster offset became 512*3, so reads
+ * returned the wrong bytes with no error; a negative "clusters per record" byte
+ * below -12, where `1u << n` shifted a 32-bit value by 32 or more, which is
+ * undefined in C; and an index record size that is not a power of two, which no
+ * formatter writes and which makes the record stride straddle two records.
+ */
+#define NTFS_MAX_CLUSTER 65536u /* 128 sectors of 512: the largest NTFS cluster */
+typedef struct {
+  UINT32 bytes_per_sector;
+  UINT32 sectors_per_cluster;
+  UINT32 cluster_size;
+  UINT32 mft_record_size;
+  UINT32 index_record_size;
+} ntfs_geom_t;
+
+/* 1 when the boot sector describes a volume this driver can address, 0 when it
+ * does not. `why` receives a static reason ("sector size", "cluster size", ...)
+ * so the refusal names the field that was wrong instead of "bad geometry". */
+int ntf_geometry(const UINT8 *boot, ntfs_geom_t *out, const char **why);
+
 /* API --------------------------------------------------------------- */
 
 int  ntfs_probe(blkdev_t *dev);

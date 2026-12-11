@@ -1559,6 +1559,100 @@ static int ntf_load_system_runs(ntfs_fs_t *fs) {
   return 0;
 }
 
+static int ntf_pow2(UINT32 v) { return v != 0u && (v & (v - 1u)) == 0u; }
+
+int ntf_geometry(const UINT8 *sb, ntfs_geom_t *out, const char **why) {
+  static ntfs_geom_t scratch;
+  ntfs_geom_t *g = (out != NULL) ? out : &scratch;
+  UINT32 bps;
+  UINT32 spc;
+  INT32  rec_byte;
+  INT32  idx_byte;
+  UINT32 rec;
+  UINT32 idx;
+
+  if (why != NULL) {
+    *why = "";
+  }
+  if (sb == NULL) {
+    return 0;
+  }
+  bps = ntf_le16(sb + 0x0B);
+  spc = sb[0x0D];
+  /* blkdev addresses in 512-byte units and so does every offset computed below,
+   * which is why a 4Kn volume (bps 4096) stays out of reach even though its
+   * signature says NTFS. That is a scope limit, not a corruption, and the
+   * reason string says which it is by naming the field. */
+  if (bps != NTFS_SECTOR_SIZE) {
+    if (why != NULL) {
+      *why = "sector size";
+    }
+    return 0;
+  }
+  if (!ntf_pow2(spc) || bps * spc > NTFS_MAX_CLUSTER) {
+    if (why != NULL) {
+      *why = "cluster size";
+    }
+    return 0;
+  }
+  /* Nothing is written to `out` until every field has passed: mount() copies
+   * the whole struct into the session, and a refusal that left half of it
+   * behind described a volume that does not exist. */
+  /* "Clusters per record": negative means 1 << -n bytes, positive means n
+   * clusters. The shift count is bounded before it is applied - -64 from a
+   * corrupt byte asked for a shift by 64 of a 32-bit value, and the hardware
+   * answers 1 << 0 for that, so the volume was refused for a reason that had
+   * nothing to do with what was on the disk. Bounding it makes the refusal
+   * say "MFT record size" for a record size byte that is out of range. */
+  rec_byte = (INT32)(INT8)sb[0x40];
+  idx_byte = (INT32)(INT8)sb[0x44];
+  if (rec_byte < 0) {
+    if (rec_byte < -16) {
+      if (why != NULL) {
+        *why = "MFT record size";
+      }
+      return 0;
+    }
+    rec = 1u << (UINT32)(-rec_byte);
+  } else {
+    rec = (UINT32)rec_byte * (bps * spc);
+  }
+  if (rec != NTFS_RECORD_SIZE) {
+    if (why != NULL) {
+      *why = "MFT record size";
+    }
+    return 0;
+  }
+  if (idx_byte < 0) {
+    if (idx_byte < -16) {
+      if (why != NULL) {
+        *why = "index record size";
+      }
+      return 0;
+    }
+    idx = 1u << (UINT32)(-idx_byte);
+  } else {
+    idx = (UINT32)idx_byte * (bps * spc);
+  }
+  if (!ntf_pow2(idx) || idx < NTFS_RECORD_SIZE || idx > 65536u) {
+    if (why != NULL) {
+      *why = "index record size";
+    }
+    return 0;
+  }
+  g->bytes_per_sector = bps;
+  g->sectors_per_cluster = spc;
+  g->cluster_size = bps * spc;
+  g->mft_record_size = rec;
+  g->index_record_size = idx;
+  return 1;
+}
+
+/* Detection, not admission: this answers "is the volume NTFS at all", and
+ * mount() is where a geometry this driver cannot address is refused with the
+ * field that was wrong. Keeping the two apart is deliberate - returning 0 here
+ * for a 4Kn volume would turn "NTFS with unsupported sectors" into "unknown
+ * filesystem", which is a worse answer than the one mount() can give. */
 int ntfs_probe(blkdev_t *dev) {
   UINT8 sb[512];
   UINT16 bps;
@@ -1581,8 +1675,8 @@ int ntfs_probe(blkdev_t *dev) {
 
 int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
   UINT8  sb[512];
-  INT8   rec_clusters;
-  INT8   idx_clusters;
+  ntfs_geom_t geom;
+  const char *why = "";
 
   if (fs == NULL || dev == NULL || blkdev_read(dev, 0u, 1u, sb) != 0) {
     return -1;
@@ -1590,33 +1684,41 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
   if (memcmp(sb + 3, "NTFS    ", 8) != 0) {
     return -1;
   }
+  if (!ntf_geometry(sb, &geom, &why)) {
+    /* Name the field and the bytes it held. A corrupt or unusable geometry used
+     * to be reported as "unsupported sector/cluster geometry" whether the byte
+     * that was wrong was the sector size, the cluster size or a record size. */
+    kputs("[NTFS] refused geometry: ");
+    kputs(why);
+    kputs(" (bps=");
+    kputs_hex(ntf_le16(sb + 0x0B));
+    kputs(" spc=");
+    kputs_hex(sb[0x0D]);
+    kputs(" rec=");
+    kputs_hex((UINT8)sb[0x40]);
+    kputs(" idx=");
+    kputs_hex((UINT8)sb[0x44]);
+    kputs(")\n");
+    return -1;
+  }
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
-  fs->bytes_per_sector = ntf_le16(sb + 0x0B);
-  fs->sectors_per_cluster = sb[0x0D];
-  if (fs->bytes_per_sector != NTFS_SECTOR_SIZE ||
-      fs->sectors_per_cluster == 0u) {
-    kputs("[NTFS] unsupported sector/cluster geometry\n");
-    return -1;
-  }
-  fs->cluster_size = fs->bytes_per_sector * fs->sectors_per_cluster;
-  rec_clusters = (INT8)sb[0x40];
-  idx_clusters = (INT8)sb[0x44];
-  fs->mft_record_size = (rec_clusters < 0)
-                            ? (1u << (UINT32)(-rec_clusters))
-                            : (UINT32)rec_clusters * fs->cluster_size;
-  fs->index_record_size = (idx_clusters < 0)
-                              ? (1u << (UINT32)(-idx_clusters))
-                              : (UINT32)idx_clusters * fs->cluster_size;
-  if (fs->mft_record_size != NTFS_RECORD_SIZE ||
-      fs->index_record_size < NTFS_RECORD_SIZE) {
-    kputs("[NTFS] unsupported record size\n");
-    return -1;
-  }
+  fs->bytes_per_sector = geom.bytes_per_sector;
+  fs->sectors_per_cluster = geom.sectors_per_cluster;
+  fs->cluster_size = geom.cluster_size;
+  fs->mft_record_size = geom.mft_record_size;
+  fs->index_record_size = geom.index_record_size;
   fs->total_sectors = ntf_le64(sb + 0x28);
   fs->mft_lcn = ntf_le64(sb + 0x30);
   fs->mftmirr_lcn = ntf_le64(sb + 0x38);
   if (fs->total_sectors == 0u || fs->mft_lcn == 0u) {
+    return -1;
+  }
+  /* A volume of total_sectors < one cluster divides down to zero clusters, and
+   * every allocation then fails with "no space" on a volume whose boot sector
+   * is the thing that is wrong. */
+  if (fs->total_sectors < fs->sectors_per_cluster) {
+    kputs("[NTFS] refused geometry: volume smaller than one cluster\n");
     return -1;
   }
   fs->cluster_count = fs->total_sectors / fs->sectors_per_cluster;
