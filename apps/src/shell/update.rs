@@ -240,7 +240,7 @@ fn apply(shell: &Shell, path: &[u8], out: &mut dyn Sink) -> i32 {
         -1 => b"update: requires a signed-in session and a writable installed NovusFS root\n",
         -2 => b"update: invalid manifest\n",
         -3 => b"update: package size or payload range invalid\n",
-        -5 => b"update: backup exceeds limits or memory is unavailable\n",
+        -5 => b"update: no room for the backup bank and the payload (free space or memory)\n",
         -7 => b"update: pending update; run update rollback\n",
         -8 => b"update: signature or package verification failed\n",
         _ => b"update: package read, storage or integrity check failed\n",

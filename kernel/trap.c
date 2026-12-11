@@ -322,6 +322,17 @@ static vfs_fs_t *fd_fs(task_t *t, int index) {
  * cannot tell the two apart tells the user the disk is empty when it is
  * only locked. */
 #define FS_EDENIED (-2)
+/* -3: the two paths are on different file systems. Neither is at fault; the
+ * move is possible, it just needs a copy and a delete, which the caller (the
+ * shell's `mv`) does. Reported as a distinct code because the release
+ * checklist asks cross-partition rename for EXDEV. */
+#define FS_EXDEV (-3)
+/* -4: same file system, but this back end has no rename operation or the mount
+ * is read-only. NovusFS, NTFS and ext4 all implement one; a back end without it
+ * (FAT, ISO9660, exFAT) still gets a working move because the shell emulates it
+ * with a copy and a delete, and a read-only mount fails at create time with its
+ * own message. */
+#define FS_ENOTSUP (-4)
 
 static UINT64 fs_fail(task_t *t) {
   return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
@@ -535,19 +546,35 @@ static void sys_fs_unlink(trap_frame_t *f) {
   f->rax = 0;
 }
 
-/* Rename (move) a path. Cross-mount moves are refused: inode numbers are
- * only meaningful inside one back end. */
+/* Rename (move) a path. Inode numbers are only meaningful inside one back
+ * end, so the two paths must resolve to the same mount; when they do not the
+ * answer is FS_EXDEV rather than a flat failure, because the operation is
+ * still possible through copy + delete and the shell needs to know that. */
 static void sys_fs_rename(trap_frame_t *f) {
   task_t *t = sched_current();
   char from[FS_PATH_MAX];
   char to[FS_PATH_MAX];
+  int rc;
+
   if (t == NULL || !session_logged_in() ||
-      user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0 ||
-      vfs_mount_rename_path(from, to) != 0) {
+      user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0) {
     f->rax = fs_fail(t);
     return;
   }
-  f->rax = 0;
+  rc = vfs_mount_rename_path(from, to);
+  if (rc == 0) {
+    f->rax = 0;
+    return;
+  }
+  if (rc == VFS_RENAME_EXDEV) {
+    f->rax = (UINT64)FS_EXDEV;
+    return;
+  }
+  if (rc == VFS_RENAME_NOSYS) {
+    f->rax = (UINT64)FS_ENOTSUP;
+    return;
+  }
+  f->rax = fs_fail(t);
 }
 
 /* ------------------------------------------------------------------ */

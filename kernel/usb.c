@@ -13,10 +13,12 @@
  */
 
 #include "usb.h"
+#include "usb_defer.h"
 #include "hid_boot.h"
 #include "uhci.h"
 #include "usblog.h"
 #include "kernel.h"
+#include "sched.h"
 #include "pci.h"
 #include "pmm.h"
 #include "mm.h"
@@ -283,24 +285,31 @@ static UINTN g_usb_disks;
  * refuses to enumerate (a dead cable, a hub the controller cannot address)
  * is retried a few times and then left alone until it reads as empty again,
  * so a broken socket cannot turn the input tick into an enumeration loop. */
-#define USB_HOTPLUG_EVERY   32u  /* input ticks between two scans */
-/* Hub child ports: one GET_PORT_STATUS per tick, full sweep every this many
- * ticks. A hub with eight ports therefore gets each port looked at about once
- * per 96 input ticks, which is the cost of one four-byte control request. */
-#define USB_CHILD_EVERY     96u
+/* The slow USB work is scheduled off the scheduler's 100 Hz tick, not off
+ * "how many times the caller called me". The callers run at rates that
+ * differ by two orders of magnitude - the kernel idle loop wakes up to a
+ * hundred times a second, the desktop loop about once, and the text console
+ * only when the shell asks for a key - so a per-call counter meant a hot-plug
+ * scan every 0.3 s on an idle machine, every 32 s on the desktop, and never
+ * at all in the console. One policy in milliseconds keeps all three honest. */
+#define USB_HK_TICK_MS      10u   /* sched tick is 100 Hz */
+#define USB_HK_MIN_MS       200u  /* the whole pass never runs twice this fast */
+#define USB_HK_HOTPLUG_MS   1000u /* root ports: reset + enumerate a newcomer */
+#define USB_HK_CHILD_MS     3000u /* hub children: one GET_PORT_STATUS sweep */
+#define USB_HK_LOG_MS       2000u /* boot-race log medium, first 16 tries */
+#define USB_HK_ELAPSED(now, then, ms) \
+  (((now) - (then)) * (UINT64)USB_HK_TICK_MS >= (UINT64)(ms))
 #define USB_PORT_OFF(p)     (0x400u + ((p) - 1u) * 0x10u)
 #define USB_HOTPLUG_RETRIES 3u
 
 static UINT8  g_port_fail[USB_MAX_CONTROLLERS][USB_MAX_PORTS + 1u];
-static UINT32 g_hotplug_ticks;
-/* Boot-race log retry: see usb_hid_poll(); 64 ticks is a few seconds at the
- * input tick rate, and 16 attempts cover the first minute of the desktop. */
-#define USB_LOG_RETRY_EVERY 64u
-static UINT32 g_log_retry_ticks;
+static UINT64 g_hk_last;                /* tick of the last pass */
+static UINT64 g_hk_hotplug;             /* tick of the last port scan */
+static UINT64 g_hk_child;               /* tick of the last child sweep */
+static UINT64 g_hk_log;                 /* tick of the last log retry */
 static UINT32 g_log_retries;
 static UINT32 g_child_hub;              /* runtime child-port sweep cursor */
 static UINT32 g_child_port = 1u;
-static UINT32 g_child_ticks;
 /* xHCI chain counters for the on-screen strip; see usb_banner(). */
 static UINT32 g_bn_xhci;
 static UINT32 g_bn_ports;
@@ -515,80 +524,10 @@ static void hub_child_step(void);
 
 /* Transfer events that arrived on an endpoint we were not actively waiting for
  * (e.g. a HID report delivered while a disk read was draining the event ring)
- * are parked here so the HID poll can pick them up instead of losing them. */
-#define USB_DEFER_MAX 32u
-typedef struct {
-  UINT8  slot;    /* device slot: (dci, epid) alone is not unique - a keyboard
-                  * and a mouse both use endpoint 1 IN, so the pair matched two
-                  * different devices and one stole the other's report */
-  UINT8  dci;     /* doorbell DCI — primary key for lookup */
-  UINT8  epid;    /* USB endpoint number: must match device->hid_in_num for a
-                  * valid deferred entry. Prevents cross-talk between HID
-                  * interfaces on a shared xHCI event ring. */
-  UINT8  code;
-  UINT32 resid;
-  UINT8  valid;
-} usb_defer_t;
-static usb_defer_t g_defer[USB_DEFER_MAX];
-
-/* Park a transfer completion that arrived on an endpoint nobody is waiting on
- * right now; usb_hid_poll reclaims it later keyed by dci+epid.
- *
- * Both fields must match for a successful reclaim: dci identifies WHICH
- * endpoint the event belongs to (the doorbell target), and epid identifies
- * THE SAME ENDPOINT from the USB perspective (the raw endpoint number).
- * Storing both prevents one HID interface's deferred report from being
- * incorrectly claimed by another interface that happens to share a DCI
- * collision on a prior enumeration round, and from the race described in
- * the HID cross-talk bug where ep-A steals ep-B's event from the ring. */
-static void usb_defer_push(UINT8 slot, UINT8 dci, UINT8 epid, UINT8 code,
-                           UINT32 resid) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid == 0u) {
-      g_defer[k].slot = slot;
-      g_defer[k].dci = dci;
-      g_defer[k].epid = epid;
-      g_defer[k].code = code;
-      g_defer[k].resid = resid;
-      g_defer[k].valid = 1u;
-      return;
-    }
-  }
-}
-
-/* Reclaim a previously parked transfer for endpoint dci whose epid also
- * matches. Returns 1 on success; 0 if no matching entry was found. */
-static int usb_defer_take(UINT8 slot, UINT8 dci, UINT8 epid, UINT8 *code_out,
-                          UINT32 *resid_out) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid != 0u && g_defer[k].slot == slot &&
-        g_defer[k].dci == dci && g_defer[k].epid == epid) {
-      *code_out = g_defer[k].code;
-      *resid_out = g_defer[k].resid;
-      g_defer[k].valid = 0u;
-      return 1;
-    }
-  }
-  return 0;
-}
-
-/* Throw away anything parked for one endpoint. Called before a fresh control
- * TD is published: a completion left behind by the previous attempt must not
- * be mistaken for the answer to the new request. */
-static void usb_defer_drop(UINT8 slot, UINT8 dci, UINT8 epid) {
-  UINT32 k;
-
-  for (k = 0; k < USB_DEFER_MAX; k++) {
-    if (g_defer[k].valid != 0u && g_defer[k].slot == slot &&
-        g_defer[k].dci == dci && g_defer[k].epid == epid) {
-      g_defer[k].valid = 0u;
-    }
-  }
-}
+ * are parked here so the HID poll can pick them up instead of losing them. The
+ * table itself is in usb_defer.h so the host selftest can drive the same code
+ * without a controller. */
+static usb_defer_tbl_t g_defer;
 
 static inline void mfence(void) { __asm__ volatile("mfence" ::: "memory"); }
 
@@ -1147,7 +1086,7 @@ static int wait_cmd(usb_t *u, UINT32 *slot_out, const trb_t *cmd,
 
         g_ev_xfer++;
         if (epid != 0u) {
-          usb_defer_push((UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+          usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                          (UINT8)(epid >> 1),
                          (UINT8)((ev.p[2] >> 24) & 0xFFu),
                          ev.p[2] & 0xFFFFFFu);
@@ -1253,7 +1192,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
      * only at the live ring turns a delivered completion into "no event at
      * all", which is the reading that sent nine rounds of this driver
      * hunting a controller fault that was not there. */
-    if (usb_defer_take((UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
+    if (usb_defer_take(&g_defer, (UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
                        (UINT8)((ep == 0u) ? 0u : (ep >> 1)),
                        &dcode, &dresid)) {
       if (code_out != NULL) {
@@ -1330,7 +1269,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
         /* dci keys the parked transfer (the event's endpoint id is the
          * doorbell target), while the stored epid is the USB endpoint number
          * usb_hid_poll validates against; dci = 2 * number + direction. */
-        usb_defer_push((UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+        usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                        (UINT8)(epid >> 1),
                        (UINT8)((ev.p[2] >> 24) & 0xFFu),
                        ev.p[2] & 0xFFFFFFu);
@@ -1462,7 +1401,7 @@ static int ep0_wait_stopped(usb_t *u, UINT32 budget_ms) {
       if (epid != 1u || slot != (UINT32)u->slot) {
         /* Another endpoint, or another device on the same endpoint number.
          * Park it for its owner; it is not proof that this endpoint stopped. */
-        usb_defer_push((UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+        usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                        (UINT8)code, ev.p[2] & 0xFFFFFFu);
         continue;
       }
@@ -1636,7 +1575,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
   kputs("\n");
   /* A completion parked for EP0 by an earlier attempt is not the answer to
    * this request: drop it before the new TD becomes visible. */
-  usb_defer_drop((UINT8)u->slot, 1u, 0u);
+  usb_defer_drop(&g_defer, (UINT8)u->slot, 1u, 0u);
   if (u->ep0_idx >= USB_RING_TRBS - 1u) {
     ring_link(u->ep0, u->ep0_phys, u->ep0_cycle);
     u->ep0_idx = 0;
@@ -3617,7 +3556,7 @@ void usb_hid_poll(void) {
     /* hid_in_num is the USB endpoint number; hid_in_dci is the doorbell DCI
      * (= 2*ep + 1 for interrupt IN). Both are needed: dci keys the defer
      * buffer, epid validates that a deferred entry really belongs to us. */
-    if (usb_defer_take((UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
+    if (usb_defer_take(&g_defer, (UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
                        &resid)) {
       got = 1;
     } else {
@@ -3638,7 +3577,7 @@ void usb_hid_poll(void) {
              * EP1 IN, so without the slot one device's report is handed to the
              * other (observed as a mouse_move arriving as an 8-byte "keyboard"
              * report while the cursor never moved). */
-            usb_defer_push((UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+            usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                            (UINT8)((ev.p[2] >> 24) & 0xFFu),
                            ev.p[2] & 0xFFFFFFu);
           }
@@ -3710,18 +3649,27 @@ void usb_hid_poll(void) {
 /* Slow work that must not run in the input tick: hot-plug detection (a port
  * that just appeared has to be reset and enumerated, which costs tens of
  * milliseconds), hub downstream ports (polled, one per call) and the boot
- * log's retry against a stick that arrived after the boot pass. The desktop
- * loop calls this once a second; each branch keeps its own cadence so the
- * enumeration does not happen on every call. */
+ * log's retry against a stick that arrived after the boot pass.
+ *
+ * Safe to call from any loop: the kernel idle loop (which wakes on every
+ * tick), the desktop frame and the text console's read path all call it, and
+ * the rate is enforced here in milliseconds. Each branch keeps its own
+ * period, so a caller that wakes a hundred times a second does not make the
+ * controller enumerate a hundred times a second. */
 void usb_housekeeping(void) {
-  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
-    g_hotplug_ticks = 0u;
-    if (g_hub_done != 0u) {
-      xhci_hotplug_scan();
-    }
+  UINT64 now = sched_ticks();
+
+  if (now >= (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS) &&
+      now - g_hk_last < (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS)) {
+    return;
   }
-  if (g_hub_done != 0u && ++g_child_ticks >= USB_CHILD_EVERY) {
-    g_child_ticks = 0u;
+  g_hk_last = now;
+  if (g_hub_done != 0u && USB_HK_ELAPSED(now, g_hk_hotplug, USB_HK_HOTPLUG_MS)) {
+    g_hk_hotplug = now;
+    xhci_hotplug_scan();
+  }
+  if (g_hub_done != 0u && USB_HK_ELAPSED(now, g_hk_child, USB_HK_CHILD_MS)) {
+    g_hk_child = now;
     hub_child_step();
   }
   /* A stick that appears while the desktop runs is taken by the scan above,
@@ -3730,14 +3678,13 @@ void usb_housekeeping(void) {
    * enumerating the very device it would write to, and then nothing ever
    * looks again. Retry on a slow cadence for the first minute, then stop
    * paying for it. */
-  if (usblog_state() != 1 && g_log_retries < 16u) {
-    if (++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
-      g_log_retry_ticks = 0u;
-      g_log_retries++;
-      usblog_retry();
-      if (usblog_state() == 1) {
-        usblog_flush(1);
-      }
+  if (usblog_state() != 1 && g_log_retries < 16u &&
+      USB_HK_ELAPSED(now, g_hk_log, USB_HK_LOG_MS)) {
+    g_hk_log = now;
+    g_log_retries++;
+    usblog_retry();
+    if (usblog_state() == 1) {
+      usblog_flush(1);
     }
   }
 }
@@ -3748,6 +3695,12 @@ void usb_housekeeping(void) {
  * slot instead of burning one of the 16 entries for every plug cycle. */
 static void xhci_dev_release(usb_t *u) {
   if (u->hc != NULL && u->slot != 0u) {
+    /* Nothing will ever come back to collect a completion parked for this
+     * slot, and the slot number is handed to the next device that enumerates.
+     * Leaving the entries behind filled the deferral table for good after
+     * enough plug cycles: later pushes found it full and returned silently,
+     * and a live keyboard's reports were dropped on the floor. */
+    usb_defer_purge_slot(&g_defer, (UINT8)u->slot);
     if (cmd_submit(u, TRB_DISABLE_SLOT, 0u, 0u, 0u, u->slot, NULL) != 0) {
       /* The device is already off the bus; a slot that will not disable is
        * useless but not fatal, so report it once and carry on. */
@@ -5062,8 +5015,8 @@ static void hub_walk(usb_t *hub) {
  * only behind the hub's own class requests, which is why Linux runs a hub
  * event workqueue with a status-change interrupt endpoint. This driver has no
  * interrupt endpoint plumbing for hubs, so it polls - one GET_PORT_STATUS per
- * tick, cursor kept across calls, whole hub set swept once every
- * USB_CHILD_EVERY input ticks. A port that already enumerated is skipped by
+ * call, cursor kept across calls, whole hub set swept once every
+ * USB_HK_CHILD_MS. A port that already enumerated is skipped by
  * route_in_use(), so the sweep is idempotent and costs one 4-byte control
  * request per tick in the common case. */
 
@@ -5196,7 +5149,7 @@ int usb_init(void) {
       g_bn_c03++;
     }
   }
-  memset(g_defer, 0, sizeof(g_defer));
+  memset(&g_defer, 0, sizeof(g_defer));
   memset(g_ctrl_silent, 0, sizeof(g_ctrl_silent));
   memset(g_ctrl_silent_hits, 0, sizeof(g_ctrl_silent_hits));
   memset(g_ctrl_silent_mask, 0, sizeof(g_ctrl_silent_mask));
@@ -5760,30 +5713,12 @@ void usb_hub_probe_all(void) {
   }
 }
 
-void usb_service_deferred(void) {
-  if (g_hub_done == 0u) {
-    return; /* the boot pass is still claiming the ports */
-  }
-  if (++g_hotplug_ticks >= USB_HOTPLUG_EVERY) {
-    g_hotplug_ticks = 0u;
-    xhci_hotplug_scan();
-  }
-  if (++g_child_ticks >= USB_CHILD_EVERY) {
-    g_child_ticks = 0u;
-    hub_child_step();
-  }
-  /* A stick that appears after the boot pass is picked up by the scan
-   * above; retry the log medium here, where a flush may block. */
-  if (usblog_state() != 1 && g_log_retries < 16u &&
-      ++g_log_retry_ticks >= USB_LOG_RETRY_EVERY) {
-    g_log_retry_ticks = 0u;
-    g_log_retries++;
-    usblog_retry();
-    if (usblog_state() == 1) {
-      usblog_flush(1);
-    }
-  }
-}
+/* usb_service_deferred() used to live here as a second copy of the policy in
+ * usb_housekeeping(), sharing the same counters with it. Two callers with
+ * different rates - this one from the idle loop, the other from the desktop
+ * frame - advanced one counter, so the "32 calls between scans" rule meant
+ * whatever the faster caller made it mean. There is one entry point now;
+ * the scheduler's idle loop calls usb_housekeeping() like everybody else. */
 
 /* ---- enumeration for the device manager -------------------------------- */
 

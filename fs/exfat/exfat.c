@@ -1,10 +1,23 @@
 /* Read-only exFAT 1.x, Microsoft specification sections 3, 4 and 7. */
 #include "exfat.h"
 #include "gpt.h"
+#include "heap.h"
 
 #define EXFAT_ROOT 1u
 #define EXFAT_EOC 0xFFFFFFFFu
+/* How much of one directory a single listing may walk. The root has no
+ * recorded size (its chain carries none), so it always runs to this window; a
+ * directory whose entries continue past the window is refused rather than
+ * listed in part. The host test shrinks it to make that refusal reachable. */
+#ifndef EXFAT_DIR_LIMIT
 #define EXFAT_DIR_LIMIT (4u * 1024u * 1024u)
+#endif
+
+/* The up-case table covers 65536 units of two bytes, so 128 KiB is its hard
+ * ceiling and the real ones are about 6 KiB. It used to be checked against the
+ * directory window, which answers a different question: a table is not a
+ * directory, and the window must be free to be small. */
+#define EXFAT_UPCASE_BYTES (128u * 1024u)
 
 static UINT16 le16(const UINT8 *p) {
   return (UINT16)(p[0] | ((UINT32)p[1] << 8));
@@ -191,6 +204,100 @@ static int stream_read(stream_t *s, UINT64 off, UINT8 *out, UINT32 len) {
   return 1;
 }
 
+/* ---- the volume's up-case table -----------------------------------------
+ * exFAT names are case-insensitive through a table the volume carries in its
+ * root directory as entry type 0x82: a run-length compressed list of UTF-16
+ * mappings, where 0xFFFF starts a run of units that map to themselves and
+ * every other value maps the next unit. Folding ASCII bytes only made every
+ * non-ASCII case pair unreachable through lookup - "Caf\"e.txt" could not be
+ * opened as "CAF\'E.TXT", nor a Greek or Cyrillic name typed in the other
+ * case - on a volume whose contents are otherwise readable. The table is
+ * checksummed, so a torn copy is ignored instead of silently folding wrong. */
+
+static int up_byte(stream_t *s, UINT64 off, UINT32 *sum, UINT8 *out) {
+  if (stream_read(s, off, out, 1u) != 1) return -1;
+  *sum = ((*sum >> 1) | (*sum << 31)) + *out;
+  return 0;
+}
+
+static int up_unit(stream_t *s, UINT64 off, UINT32 *sum, UINT16 *out) {
+  UINT8 b[2];
+
+  if (up_byte(s, off, sum, &b[0]) != 0 ||
+      up_byte(s, off + 1u, sum, &b[1]) != 0) return -1;
+  *out = le16(b);
+  return 0;
+}
+
+static int upcase_read(exfat_fs_t *fs, UINT32 root) {
+  exfat_node_t dir = {0};
+  stream_t scan, table;
+  UINT8 entry[32];
+
+  dir.first = root;
+  dir.size = EXFAT_DIR_LIMIT;
+  stream_init(&scan, fs, &dir);
+  for (UINT64 off = 0; off + sizeof(entry) <= EXFAT_DIR_LIMIT; off += 32u) {
+    UINT32 first, units, cluster;
+    UINT64 data, at;
+    UINT32 idx, end, sum = 0;
+
+    if (stream_read(&scan, off, entry, sizeof(entry)) != 1) return -1;
+    if (entry[0] == 0u) return -1; /* end of the root directory: no table */
+    if (entry[0] != 0x82u) continue;
+    if (entry[1] != 0u) continue; /* a table entry carries no secondaries */
+    first = le32(entry + 8);
+    units = le32(entry + 12);
+    cluster = le32(entry + 20);
+    data = le64(entry + 24);
+    if (units == 0u || (UINT64)first + units > 0x10000ULL || data < 2u ||
+        data > EXFAT_UPCASE_BYTES || !valid_cluster(fs, cluster)) return -1;
+    memset(&table, 0, sizeof(table));
+    table.fs = fs;
+    table.cluster = table.anchor = cluster;
+    table.interval = 1u;
+    table.cached = ~0ULL;
+    idx = first;
+    end = first + units;
+    at = 0;
+    while (idx < end) {
+      UINT16 v, skip;
+
+      if (up_unit(&table, at, &sum, &v) != 0) return -1;
+      at += 2u;
+      if (v == 0xFFFFu) {
+        if (up_unit(&table, at, &sum, &skip) != 0) return -1;
+        at += 2u;
+        if (skip > end - idx) return -1;
+        idx += skip;
+        continue;
+      }
+      if (at > data) return -1;
+      if (v != (UINT16)idx) {
+        if (fs->up_count == EXFAT_UPCASE_MAX) return -1;
+        fs->up_from[fs->up_count] = (UINT16)idx;
+        fs->up_to[fs->up_count] = v;
+        fs->up_count++;
+      }
+      idx++;
+    }
+    if (sum != le32(entry + 4)) return -1;
+    return at == data ? 0 : -1;
+  }
+  return -1;
+}
+
+/* Folding is all-or-nothing: either the volume's own table applies to every
+ * name on it, or (no table, torn table, table too large) names fold the way
+ * they did before - ASCII only. Half a table would make two names that the
+ * volume considers equal compare unequal and vice versa. */
+static void upcase_load(exfat_fs_t *fs, UINT32 root) {
+  fs->up_count = 0;
+  fs->up_ok = 0;
+  if (upcase_read(fs, root) != 0) fs->up_count = 0;
+  else fs->up_ok = 1;
+}
+
 static int append_utf8(char *out, UINT32 *len, UINT32 c) {
   UINT32 bytes = c < 0x80u ? 1u : c < 0x800u ? 2u : c < 0x10000u ? 3u : 4u;
 
@@ -276,18 +383,66 @@ static int read_set(stream_t *s, const UINT8 *primary, UINT64 *off,
   return node->size <= max_clusters * cluster_bytes;
 }
 
+/* The node table is one heap block that doubles when it fills. `used` entries
+ * are live and an inode number is an index into the table, so a grow copies
+ * the live part into the larger block and every number keeps pointing at the
+ * same entry. */
+static int nodes_reserve(exfat_fs_t *fs, UINT32 need) {
+  UINT32       cap;
+  exfat_node_t *grow;
+
+  if (need <= fs->node_cap) return 0;
+  if (need > EXFAT_NODES_MAX) return -1;
+  cap = fs->node_cap != 0u ? fs->node_cap : EXFAT_NODES_INIT;
+  while (cap < need && cap < EXFAT_NODES_MAX) cap *= 2u;
+  if (cap < need) cap = EXFAT_NODES_MAX;
+  grow = kmalloc((UINT64)cap * sizeof(*grow));
+  if (grow == NULL) return -1;
+  if (fs->nodes != NULL) {
+    memcpy(grow, fs->nodes, (UINTN)fs->used * sizeof(*grow));
+    kfree(fs->nodes);
+  }
+  fs->nodes = grow;
+  fs->node_cap = cap;
+  return 0;
+}
+
+/* The table or the scan window ran out. Refuse the directory as a whole and
+ * say so once in a while: listing the part that fits and returning success is
+ * the shape that makes `ls` and `cp -r` drop entries silently, which is what
+ * the FAT reader did before it was fixed the same way. */
+static int scan_refused(exfat_fs_t *fs, UINT32 saved, const char *why) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs(why);
+  }
+  fs->used = saved;
+  return -1;
+}
+
 static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
   if (ino == 0u || ino > fs->used || !fs->nodes[ino - 1u].directory) return -1;
   exfat_node_t *dir = &fs->nodes[ino - 1u];
-  UINT64 limit = dir->size;
+  UINT64 size = dir->size;
+  UINT64 limit = size;
   UINT32 saved = fs->used;
+  UINT64 off;
+  int clipped;
   stream_t stream;
   UINT8 entry[32];
 
   if (dir->scanned) return 0;
+  /* The root directory has no recorded size (its chain carries none), so it
+   * gets the window like any oversized directory. The window bounds the work
+   * one listing may do, not what the volume holds: entries that continue past
+   * it are refused below, so a window can never become a short listing that
+   * claims to be complete. */
   if (ino == EXFAT_ROOT || limit > EXFAT_DIR_LIMIT) limit = EXFAT_DIR_LIMIT;
+  clipped = limit != size;
   stream_init(&stream, fs, dir);
-  for (UINT64 off = 0; off + sizeof(entry) <= limit;) {
+  for (off = 0; off + sizeof(entry) <= limit;) {
     int rc = stream_read(&stream, off, entry, sizeof(entry));
 
     if (rc < 0 || (rc == 0 && ino != EXFAT_ROOT)) goto error;
@@ -297,13 +452,19 @@ static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
       exfat_node_t node = {0};
 
       rc = read_set(&stream, entry, &off, limit, &node);
-      if (rc < 0 || (rc != 0 && fs->used == EXFAT_MAX_NODES)) goto error;
+      if (rc < 0) goto error;
       if (rc != 0) {
+        if (nodes_reserve(fs, fs->used + 1u) != 0)
+          return scan_refused(fs, saved,
+                              "[EXFAT] node table full; directory listing refused\n");
         node.parent = ino;
         fs->nodes[fs->used++] = node;
       }
     }
   }
+  if (clipped && off + sizeof(entry) > limit)
+    return scan_refused(fs, saved,
+                        "[EXFAT] directory past the scan window; listing refused\n");
   dir->scanned = 1;
   return 0;
 
@@ -312,23 +473,61 @@ error:
   return -1;
 }
 
-static UINT8 fold(UINT8 c) {
-  return c >= 'a' && c <= 'z' ? (UINT8)(c - 'a' + 'A') : c;
+/* One code point of a UTF-8 string; a malformed byte stands for itself so a
+ * name that is not valid UTF-8 can only ever match the same bad bytes. */
+static UINT32 utf8_step(const UINT8 **p) {
+  static const UINT32 mask[4] = {0x7Fu, 0x1Fu, 0x0Fu, 0x07u};
+  const UINT8 *s = *p;
+  UINT32 need, i, v;
+
+  if (s[0] < 0x80u) {
+    *p = s + 1;
+    return s[0];
+  }
+  need = s[0] >= 0xF0u ? 3u : s[0] >= 0xE0u ? 2u : s[0] >= 0xC0u ? 1u : 0u;
+  for (i = 1; i <= need; i++)
+    if ((s[i] & 0xC0u) != 0x80u) break;
+  if (need == 0u || i <= need) {
+    *p = s + 1;
+    return s[0];
+  }
+  v = s[0] & mask[need];
+  for (i = 1; i <= need; i++) v = (v << 6) | (s[i] & 0x3Fu);
+  *p = s + 1 + need;
+  return v;
 }
 
-static int equal_name(const char *a, const char *b) {
-  while (*a != 0 && fold((UINT8)*a) == fold((UINT8)*b)) {
-    a++;
-    b++;
+static UINT32 fold(exfat_fs_t *fs, UINT32 c) {
+  UINT32 lo = 0, hi = fs->up_count;
+
+  if (!fs->up_ok || c >= 0x10000u)
+    return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
+  while (lo < hi) {
+    UINT32 mid = (lo + hi) / 2u;
+
+    if (fs->up_from[mid] < c) lo = mid + 1u;
+    else hi = mid;
   }
-  return fold((UINT8)*a) == fold((UINT8)*b);
+  return lo < fs->up_count && fs->up_from[lo] == c ? fs->up_to[lo] : c;
+}
+
+static int equal_name(exfat_fs_t *fs, const char *a, const char *b) {
+  const UINT8 *pa = (const UINT8 *)a, *pb = (const UINT8 *)b;
+
+  for (;;) {
+    UINT32 ca = *pa != 0u ? utf8_step(&pa) : 0u;
+    UINT32 cb = *pb != 0u ? utf8_step(&pb) : 0u;
+
+    if (ca == 0u || cb == 0u) return ca == cb;
+    if (fold(fs, ca) != fold(fs, cb)) return 0;
+  }
 }
 
 static UINT32 lookup(vfs_fs_t *view, UINT32 dir, const char *name) {
   exfat_fs_t *fs = view->ctx;
   if (scan_dir(fs, dir) != 0) return 0;
   for (UINT32 i = 1; i < fs->used; i++)
-    if (fs->nodes[i].parent == dir && equal_name(fs->nodes[i].name, name))
+    if (fs->nodes[i].parent == dir && equal_name(fs, fs->nodes[i].name, name))
       return i + 1u;
   return 0;
 }
@@ -414,9 +613,11 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   if (boot[110] == 2u && (boot[106] & 1u)) fs->fat += fat_len;
   if (check_boot(fs, boot) != 0) return -1;
 
+  if (nodes_reserve(fs, 1u) != 0) return -1;
   fs->used = 1;
   fs->nodes[0].first = root;
   fs->nodes[0].directory = 1;
+  upcase_load(fs, root);
   memset(view, 0, sizeof(*view));
   view->kind = VFS_KIND_EXFAT;
   view->ctx = fs;
@@ -428,4 +629,9 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   view->read = read_file;
   view->sync = sync_ro;
   return 0;
+}
+
+void exfat_unmount(exfat_fs_t *fs) {
+  if (fs->nodes != NULL) kfree(fs->nodes);
+  memset(fs, 0, sizeof(*fs));
 }

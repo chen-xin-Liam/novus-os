@@ -1,10 +1,11 @@
 /**
  * Novus OS - NTFS directories, records and formatting.
  *
- * Directory indexes are kept resident in the INDEX_ROOT attribute. That is
- * enough for the standard Novus tree (a few dozen names per directory) and
- * avoids the INDX allocation path on the write side. Reading a foreign NTFS
- * volume with INDEX_ALLOCATION is not supported yet; the mount logs it.
+ * Directory indexes are kept resident in the INDEX_ROOT attribute on the
+ * write side: that is enough for the standard Novus tree (a few dozen names
+ * per directory) and avoids the INDX allocation path when inserting. Reading
+ * a foreign NTFS volume whose names live in INDX records is supported - the
+ * walk follows $INDEX_ROOT's record size and $BITMAP, one record at a time.
  */
 
 #include "kernel.h"
@@ -23,18 +24,64 @@ static UINT32 ntf_strlen(const char *s) {
   return n;
 }
 
-static int ntf_strcmp(const char *a, const char *b) {
-  UINT32 i = 0u;
-  if (a == NULL || b == NULL) {
-    return (a == b) ? 0 : 1;
-  }
-  while (a[i] != '\0' && b[i] != '\0') {
-    if ((UINT8)a[i] != (UINT8)b[i]) {
-      return (int)(UINT8)a[i] - (int)(UINT8)b[i];
+static UINT32 ntf_utf8_next(const char *s, UINT32 *cp);
+
+/* NTFS compares names after mapping every code unit through $UpCase, so
+ * "README.TXT" and "readme.txt" are one name. A zero entry - or a volume
+ * with no readable table - falls back to the formatter's own fold. */
+static UINT32 ntf_fold(ntfs_fs_t *fs, UINT32 cp) {
+  if (cp < (UINT32)NTF_UPCASE_ENTRIES && fs != NULL && fs->upcase != NULL) {
+    UINT32 u = (UINT32)fs->upcase[cp];
+    if (u != 0u) {
+      return u;
     }
-    i++;
   }
-  return (int)(UINT8)a[i] - (int)(UINT8)b[i];
+  return ntf_upcase_fallback(cp);
+}
+
+/* Compare two UTF-8 names the way an NTFS index does. Returns <0, 0, >0. */
+static int ntf_name_cmp(ntfs_fs_t *fs, const char *a, const char *b) {
+  UINT32 ia = 0u;
+  UINT32 ib = 0u;
+
+  if (a == NULL || b == NULL) {
+    return (a == b) ? 0 : (a == NULL ? -1 : 1);
+  }
+  for (;;) {
+    UINT32 ca = 0u;
+    UINT32 cb = 0u;
+    UINT32 na;
+    UINT32 nb;
+    UINT32 fa;
+    UINT32 fb;
+
+    na = (a[ia] != '\0') ? ntf_utf8_next(a + ia, &ca) : 0u;
+    nb = (b[ib] != '\0') ? ntf_utf8_next(b + ib, &cb) : 0u;
+    if (na == 0u && a[ia] != '\0') { /* malformed: compare the raw byte */
+      ca = (UINT8)a[ia];
+      na = 1u;
+    }
+    if (nb == 0u && b[ib] != '\0') {
+      cb = (UINT8)b[ib];
+      nb = 1u;
+    }
+    if (na == 0u && nb == 0u) {
+      return 0;
+    }
+    if (na == 0u) {
+      return -1;
+    }
+    if (nb == 0u) {
+      return 1;
+    }
+    fa = ntf_fold(fs, ca);
+    fb = ntf_fold(fs, cb);
+    ia += na;
+    ib += nb;
+    if (fa != fb) {
+      return fa < fb ? -1 : 1;
+    }
+  }
 }
 
 /* Decode one UTF-8 sequence. Returns the number of bytes consumed (0 on a
@@ -197,15 +244,20 @@ static void ntf_name_from_u16(const UINT8 *src, UINT32 len, char *out,
 static UINT32 ntf_align8(UINT32 v) { return (v + 7u) & ~7u; }
 
 /* INDX records carry the same update-sequence fixup as MFT records, but at
- * offset 0x28 and with an index header at 0x18. */
-static void ntf_indx_fixup(UINT8 *b, UINT32 size, int encode) {
+ * offset 0x28 and with an index header at 0x18.
+ *
+ * Returns 0 when every sector ended in the recorded sequence number and -1
+ * when one did not. The old version returned silently on a mismatch, so a
+ * block torn by a power cut was then parsed with each sector's last two
+ * bytes still replaced by the sequence number: one garbage name, no error. */
+static int ntf_indx_fixup(UINT8 *b, UINT32 size, int encode) {
   UINT16 uo = ntf_le16(b + 4);
   UINT16 uc = ntf_le16(b + 6);
   UINT16 usn;
   UINT32 i;
 
   if (uo == 0u || uc < 2u || (UINT32)uo + 2u * uc > size) {
-    return;
+    return -1;
   }
   usn = encode ? (UINT16)(ntf_le16(b + uo) + 1u) : ntf_le16(b + uo);
   if (encode) {
@@ -214,103 +266,122 @@ static void ntf_indx_fixup(UINT8 *b, UINT32 size, int encode) {
   for (i = 1u; i < uc; i++) {
     UINT32 at = i * NTFS_SECTOR_SIZE;
     if (at > size) {
-      break;
+      return -1;
     }
     if (encode) {
       ntf_st16(b + uo + 2u * i, ntf_le16(b + at - 2u));
       ntf_st16(b + at - 2u, usn);
     } else {
-      if (ntf_le16(b + uo + 2u * i) != usn) {
-        return;
+      /* The sector's last two bytes hold the sequence number; the bytes it
+       * displaced are the array entry. Comparing the array entry (as this
+       * did) never matches, and restoring the number instead of the saved
+       * bytes left the block permanently modified. */
+      if (ntf_le16(b + at - 2u) != usn) {
+        return -1;
       }
-      ntf_st16(b + at - 2u, usn);
+      ntf_st16(b + at - 2u, ntf_le16(b + uo + 2u * i));
     }
   }
+  return 0;
 }
 
-/* Read the directory's first INDX block. Returns a kmalloc'd 4 KiB buffer
- * or NULL when the directory still uses a resident root only. */
-static UINT8 *ntf_indx_read(ntfs_fs_t *fs, UINT32 dir) {
+/* Size of one index record for this directory. $INDEX_ROOT carries it at
+ * offset 8; the boot sector's "clusters per index record" is only the
+ * volume default, and the two differ on a volume with 64 KiB clusters (one
+ * cluster holds sixteen 4 KiB index records). A value that cannot be a
+ * record - not a whole number of sectors, below one MFT record, or larger
+ * than anything this driver allocates - falls back to the volume default. */
+static UINT32 ntf_index_block_size(const UINT8 *v, UINT32 vlen, UINT32 def) {
+  UINT32 s;
+
+  if (v == NULL || vlen < 0x10u) {
+    return def;
+  }
+  s = ntf_le32(v + 8);
+  if (s >= NTFS_RECORD_SIZE && s <= 65536u && (s % NTFS_SECTOR_SIZE) == 0u) {
+    return s;
+  }
+  return def;
+}
+
+/* How many index records $INDEX_ALLOCATION describes, or 0 when the
+ * directory keeps its entries in the resident root. This counts records,
+ * not clusters: on a 64 KiB-cluster volume one cluster holds sixteen 4 KiB
+ * records, and counting clusters made the write path believe a sixteen
+ * record directory was a single-block one and rewrite only the first. */
+static UINT32 ntf_indx_records(ntfs_fs_t *fs, UINT32 dir, UINT32 rsize) {
   ntfs_attr_t at;
-  UINT8      *buf;
+  UINT64      bytes;
+  UINT32      n;
 
   if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
       !at.non_resident || at.n_runs == 0u) {
     kfree(at.value);
-    return NULL;
-  }
-  if (at.runs[0].sparse || at.runs[0].count == 0u) {
-    kfree(at.value);
-    return NULL;
-  }
-  buf = (UINT8 *)kmalloc(fs->cluster_size);
-  if (buf == NULL) {
-    kfree(at.value);
-    return NULL;
-  }
-  if (ntf_read_clusters(fs, at.runs[0].lcn, 1u, buf) != 0) {
-    kfree(buf);
-    kfree(at.value);
-    return NULL;
-  }
-  kfree(at.value);
-  if (memcmp(buf, "INDX", 4) != 0) {
-    kfree(buf);
-    return NULL;
-  }
-  ntf_indx_fixup(buf, fs->cluster_size, 0);
-  return buf;
-}
-
-/* Number of INDX blocks in $INDEX_ALLOCATION. The write path only knows how
- * to rebuild the first block, so it must refuse a multi-block directory
- * rather than re-sort one block of a tree whose other blocks still hold the
- * entries that block's separators point at. */
-static UINT32 ntf_indx_blocks(ntfs_fs_t *fs, UINT32 dir) {
-  ntfs_attr_t at;
-  UINT32      n = 0u;
-  UINT32      r;
-
-  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
-      !at.non_resident) {
-    kfree(at.value);
     return 0u;
   }
-  for (r = 0u; r < at.n_runs; r++) {
-    if (!at.runs[r].sparse) {
-      n += at.runs[r].count;
-    }
+  bytes = at.data_size;
+  if (at.alloc_size != 0u && at.alloc_size < bytes) {
+    bytes = at.alloc_size;
   }
   kfree(at.value);
-  return n;
+  if (rsize == 0u) {
+    return 0u;
+  }
+  n = (UINT32)(bytes / rsize);
+  return (n > 0x10000u) ? 0x10000u : n;
 }
 
-static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf) {
+/* Read index record `vcn` into `buf` (rsize bytes). Returns 0 on success and
+ * -1 when the record cannot be read, does not start with the INDX signature,
+ * or its update sequence does not match (a torn write). */
+static int ntf_indx_record_read(ntfs_fs_t *fs, const ntfs_attr_t *at,
+                                UINT32 rsize, UINT32 vcn, UINT8 *buf) {
+  if (ntf_run_read(fs, at->runs, at->n_runs, (UINT64)vcn * rsize, buf,
+                   rsize) != 0) {
+    return -1;
+  }
+  if (memcmp(buf, "INDX", 4) != 0) {
+    return -1;
+  }
+  if (ntf_indx_fixup(buf, rsize, 0) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
+/* Write index record 0 back. Unlike the old version this writes exactly one
+ * record: when a cluster holds several records, writing the whole cluster
+ * put back the other records as they were read, undoing any fixup the
+ * volume had in place for them. */
+static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize) {
   ntfs_attr_t at;
   int         rc;
 
   if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) != 0 ||
-      !at.non_resident || at.n_runs == 0u || at.runs[0].sparse) {
+      !at.non_resident || at.n_runs == 0u) {
     kfree(at.value);
     return -1;
   }
-  ntf_indx_fixup(buf, fs->cluster_size, 1);
-  rc = ntf_write_clusters(fs, at.runs[0].lcn, 1u, buf);
+  if (ntf_indx_fixup(buf, rsize, 1) != 0) {
+    kfree(at.value);
+    return -1;
+  }
+  rc = ntf_run_write(fs, at.runs, at.n_runs, 0u, buf, rsize);
   kfree(at.value);
   return rc;
 }
 
-/* Build an empty 4 KiB INDX block in `buf`. */
-static void ntf_indx_init(UINT8 *buf, UINT32 vcn) {
-  memset(buf, 0, NTFS_CLUSTER_SIZE);
+/* Build an empty INDX record of `rsize` bytes in `buf`. */
+static void ntf_indx_init(UINT8 *buf, UINT32 rsize, UINT32 vcn) {
+  memset(buf, 0, rsize);
   memcpy(buf, "INDX", 4);
   ntf_st16(buf + 4, 0x28u);
-  ntf_st16(buf + 6, (UINT16)(NTFS_CLUSTER_SIZE / NTFS_SECTOR_SIZE + 1u));
+  ntf_st16(buf + 6, (UINT16)(rsize / NTFS_SECTOR_SIZE + 1u));
   ntf_st64(buf + 0x10, vcn);
   /* Entries start after the update-sequence array: 0x18 + 0x28 = 0x40. */
   ntf_st32(buf + 0x18, 0x28u);
   ntf_st32(buf + 0x1C, 0x38u);
-  ntf_st32(buf + 0x20, NTFS_CLUSTER_SIZE - 0x18u);
+  ntf_st32(buf + 0x20, rsize - 0x18u);
   buf[0x24] = 0u;
   ntf_st16(buf + 0x40 + 8u, 0x10u);
   ntf_st16(buf + 0x40 + 12u, NTFS_IDX_LAST);
@@ -361,44 +432,187 @@ static const UINT8 *ntf_index_root_value(const UINT8 *rec, UINT32 *vlen) {
   return a + ntf_le16(a + 0x14);
 }
 
+/* One damaged entry spoils the whole listing. Stopping at it handed back the
+ * names in front of it with a success code, and skipping it hid that one name
+ * from `ls` and made `lookup` answer "no such file" - both read exactly like a
+ * healthy directory. */
+static int ntf_index_damage(const char *why) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] damaged index entry (");
+    kputs(why);
+    kputs("); listing refused\n");
+  }
+  return -1;
+}
+
+/* The same, for a rebuild: a write that cannot trust the entries it is about
+ * to copy is refused, because the alternative it used to take - rebuilding
+ * from the entries in front of the damage - deleted the rest of the
+ * directory and returned success. */
+static int ntf_index_write_refuse(const char *why) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] damaged index entry (");
+    kputs(why);
+    kputs("); write refused\n");
+  }
+  return -1;
+}
+
+/* Geometry that both a listing and a rebuild may trust. The read path and the
+ * two write paths each carried their own idea of "well formed", and the write
+ * ones treated a zero entry length as the end of the list: one torn entry made
+ * a create rewrite the block with a list that ended there, permanently
+ * deleting every name behind it, and report success. Returns NULL when the
+ * whole list is well formed, otherwise the reason. */
+static const char *ntf_index_geom(const UINT8 *v, UINT32 base, UINT32 total,
+                                  UINT32 limit) {
+  UINT32 at = base;
+  UINT32 end;
+
+  if (base < 0x10u || base + 0x10u > limit || total < 0x10u) {
+    return "entries out of range";
+  }
+  /* `total` is documented as the length of the entries themselves, but both
+   * our own writer and some real volumes count it from the start of the value
+   * instead. The bytes that actually exist are the hard bound; `total` only
+   * says where a writer believes the entries stop. */
+  end = (total > limit - base) ? limit : base + total;
+  for (;;) {
+    const UINT8 *e;
+    UINT32       elen;
+    UINT32       keylen;
+
+    if (at + 0x10u > end) {
+      return "no end marker";
+    }
+    e = v + at;
+    elen = ntf_le16(e + 8);
+    keylen = ntf_le16(e + 10);
+    if (elen < 0x10u) {
+      return "length 0";
+    }
+    if ((elen & 7u) != 0u) {
+      return "unaligned length";
+    }
+    if (elen > end - at) {
+      return "overruns the record";
+    }
+    if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
+      return NULL;
+    }
+    /* A FILE_NAME key is a 0x42-byte fixed part followed by the name in
+     * UTF-16. A key that does not cover both, a zero name length, or a key
+     * that does not fit inside its own entry is not a name we can read:
+     * reading one of those decoded bytes of the next entry as a name. */
+    if (keylen < 0x42u || e[0x10u + 0x40u] == 0u ||
+        0x42u + (UINT32)e[0x10u + 0x40u] * 2u > keylen ||
+        0x10u + keylen > elen) {
+      return "name length";
+    }
+    at += elen;
+  }
+}
+
 static int ntf_index_scan(const UINT8 *v, UINT32 base, UINT32 total,
                           UINT32 limit, ntf_index_cb_t cb, void *arg) {
-  UINT32 at = base;
+  const char *why = ntf_index_geom(v, base, total, limit);
+  UINT32      at = base;
+  UINT32      end;
 
-  if (total == 0u || base >= limit) {
-    return 0;
+  if (why != NULL) {
+    return ntf_index_damage(why);
   }
-  while (at + 0x10u <= limit && at + 0x10u <= base + total) {
+  end = (total > limit - base) ? limit : base + total;
+  while (at + 0x10u <= end) {
     const UINT8 *e = v + at;
     UINT32 elen = ntf_le16(e + 8);
     UINT16 flags = ntf_le16(e + 12);
     UINT64 ref = ntf_le64(e);
     UINT32 recno = ntf_record_from_ref(ref);
     const UINT8 *key = e + 0x10;
-    UINT32 keylen = ntf_le16(e + 10);
     char    name[NTFS_NAME_UTF8_MAX];
     UINT32  nl;
     UINT8   is_dir;
     UINT64  size;
 
-    if (elen < 0x10u) {
-      break;
-    }
     if ((flags & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    if (keylen >= 0x42u && 0x42u + (UINT32)key[0x40] * 2u <= keylen) {
-      nl = key[0x40];
-      ntf_name_from_u16(key + 0x42, nl, name, sizeof(name));
-      is_dir = ((ntf_le32(key + 0x38) & 0x10u) != 0u) ? 1u : 0u;
-      size = ntf_le64(key + 0x30);
-      if (cb(arg, recno, name, is_dir, size) != 0) {
-        return 1;
-      }
+    nl = key[0x40];
+    ntf_name_from_u16(key + 0x42, nl, name, sizeof(name));
+    is_dir = ((ntf_le32(key + 0x38) & 0x10u) != 0u) ? 1u : 0u;
+    size = ntf_le64(key + 0x30);
+    if (cb(arg, recno, name, is_dir, size) != 0) {
+      return 1;
     }
     at += elen;
   }
   return 0;
+}
+
+/* 1 when $BITMAP marks index record `vcn` in use, 0 when it is free, -1 when
+ * the bitmap cannot be read. NTFS keeps the bit set for exactly the records
+ * that hold entries, so a preallocated tail of zeroed records is skipped
+ * instead of being mistaken for damage. */
+static int ntf_indx_bit(ntfs_fs_t *fs, const ntfs_attr_t *bm, UINT32 vcn) {
+  UINT64 off = (UINT64)(vcn / 8u);
+  UINT8  b;
+
+  if (bm->non_resident) {
+    if (off >= bm->data_size) {
+      /* A bitmap that stops before the records it describes cannot say
+       * whether they are in use. Answering "free" dropped every name in
+       * them and still reported a complete listing. */
+      return -1;
+    }
+    if (ntf_run_read(fs, bm->runs, bm->n_runs, off, &b, 1u) != 0) {
+      return -1;
+    }
+  } else {
+    if (off >= bm->value_len) {
+      return -1;
+    }
+    b = bm->value[off];
+  }
+  return (int)((b >> (vcn % 8u)) & 1u);
+}
+
+/* Counts the name-bearing entries of an index, for the "is the tree really
+ * empty" check below. */
+static int ntf_count_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                        UINT64 size) {
+  (void)rec;
+  (void)name;
+  (void)is_dir;
+  (void)size;
+  if (arg != NULL) {
+    (*(UINT32 *)arg)++;
+  }
+  return 0;
+}
+
+/* Counts names on the way to the caller's callback. "The tree was read and
+ * holds names" and "the tree was read and holds nothing" are different
+ * answers: the second one has to be checked against the root before it is
+ * reported as an empty directory. */
+typedef struct {
+  ntf_index_cb_t cb;
+  void          *arg;
+  UINT32         names;
+} ntf_pump_t;
+
+static int ntf_pump_name(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                         UINT64 size) {
+  ntf_pump_t *p = (ntf_pump_t *)arg;
+
+  p->names++;
+  return p->cb(p->arg, rec, name, is_dir, size);
 }
 
 int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
@@ -406,69 +620,151 @@ int ntf_index_walk(ntfs_fs_t *fs, UINT32 dir, ntf_index_cb_t cb, void *arg) {
   UINT32       vlen = 0u;
   const UINT8 *v;
   ntfs_attr_t  at;
+  ntfs_attr_t  bm;
   UINT8       *blk;
+  UINT32       rsize;
+  UINT32       nrec;
+  UINT32       vcn;
   UINT32       entries_off;
   UINT32       total;
-  UINT32       r;
-  UINT32       k;
-  int          alloc = 0;
+  ntf_pump_t   pump;
+  int          have_bm = 0;
+  int          bad = 0;
+  int          stop = 0;
 
   if (cb == NULL || ntfs_record_read(fs, dir, rec) != 0) {
     return -1;
   }
+  pump.cb = cb;
+  pump.arg = arg;
+  pump.names = 0u;
   v = ntf_index_root_value(rec, &vlen);
   if (v == NULL || vlen < 0x30u) {
     return -1;
   }
-  /* A directory larger than INDEX_ROOT can hold is an index *tree*: the
-   * entries live in one or more INDX blocks reached through
-   * $INDEX_ALLOCATION, and the root only keeps the separators. Reading just
-   * the first block - which is all this used to do - silently hid every
-   * name that sorted after the first 4 KiB of the directory. */
+  rsize = ntf_index_block_size(v, vlen, fs->index_record_size);
+  /* A directory larger than INDEX_ROOT can hold is an index *tree*: entries
+   * live in INDX records reached through $INDEX_ALLOCATION, and the root
+   * only keeps the separators. Walking it is per record, not per cluster:
+   * one cluster holds sixteen 4 KiB records on a 64 KiB-cluster volume, and
+   * an 8 KiB record spans eight 1 KiB clusters. Stepping by cluster read one
+   * record per cluster and scanned past the rest of the directory. */
   if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &at) == 0 &&
       at.non_resident && at.n_runs != 0u) {
-    blk = (UINT8 *)kmalloc(fs->cluster_size);
-    if (blk != NULL) {
-      for (r = 0u; r < at.n_runs; r++) {
-        if (at.runs[r].sparse || at.runs[r].count == 0u) {
-          continue;
-        }
-        for (k = 0u; k < at.runs[r].count; k++) {
-          const UINT8 *h;
+    nrec = ntf_indx_records(fs, dir, rsize);
+    blk = (UINT8 *)kmalloc(rsize);
+    if (blk == NULL) {
+      bad = 1;
+    }
+    if (ntfs_attr_load(fs, dir, NTFS_AT_BITMAP, &bm) == 0) {
+      have_bm = 1;
+    }
+    for (vcn = 0u; !bad && !stop && vcn < nrec; vcn++) {
+      const UINT8 *h;
+      int          used = 1;
+      int          rc;
 
-          if (ntf_read_clusters(fs, at.runs[r].lcn + k, 1u, blk) != 0) {
-            break;
-          }
-          if (memcmp(blk, "INDX", 4) != 0) {
-            continue;
-          }
-          ntf_indx_fixup(blk, fs->cluster_size, 0);
-          h = blk + 0x18;
-          entries_off = ntf_le32(h);
-          total = ntf_le32(h + 4);
-          alloc = 1;
-          if (ntf_index_scan(h, entries_off, total, fs->cluster_size, cb,
-                             arg) != 0) {
-            k = at.runs[r].count; /* the callback asked to stop */
-            r = at.n_runs;
-            break;
-          }
+      if (have_bm) {
+        used = ntf_indx_bit(fs, &bm, vcn);
+        if (used < 0) {
+          bad = 1; /* the bitmap itself is unreadable: cannot tell */
+          break;
         }
       }
-      kfree(blk);
+      if (used == 0) {
+        continue;
+      }
+      rc = ntf_indx_record_read(fs, &at, rsize, vcn, blk);
+      if (rc != 0) {
+        /* An allocated record that cannot be read - or whose update
+         * sequence does not match, i.e. a torn write - must fail the walk.
+         * Skipping it returned a directory listing that silently lacked
+         * every name in that record. */
+        bad = 1;
+        break;
+      }
+      h = blk + 0x18;
+      entries_off = ntf_le32(h);
+      total = ntf_le32(h + 4);
+      /* The entries live past the index header, so an offset inside it (or
+       * past the record) would be scanned as if it held entries: the header
+       * bytes decode into a truncated entry and the listing comes back empty
+       * or short with a success code. */
+      if (entries_off < 0x10u || entries_off > rsize - 0x18u ||
+          total < 0x10u || total > rsize - 0x18u) {
+        bad = 1;
+        break;
+      }
+      rc = ntf_index_scan(h, entries_off, total, rsize - 0x18u,
+                          ntf_pump_name, &pump);
+      if (rc < 0) {
+        bad = 1;
+        break;
+      }
+      if (rc != 0) {
+        stop = 1;
+      }
+    }
+    kfree(blk);
+    if (have_bm) {
+      kfree(bm.value);
     }
     kfree(at.value);
-    if (alloc) {
+    if (bad) {
+      kputs("[NTFS] index record or $BITMAP unreadable; listing refused\n");
+      return -1;
+    }
+    if (pump.names != 0u) {
       return 0;
     }
+    /* No record handed back a single name, so the tree either really is
+     * empty or it is damaged in a way that reads exactly like empty. The root
+     * keeps the last name of each child record as a separator: while it still
+     * keeps one, the records it points at lost their entries, and answering
+     * "empty directory" hides that - `ls` printed nothing while every name
+     * was still on disk. A tree whose children were all removed has no
+     * separators left, which is the legal shape this must not reject. */
+    {
+      UINT32 sep = 0u;
+
+      entries_off = ntf_le32(v + 0x10);
+      total = ntf_le32(v + 0x14);
+      /* A root whose entries start inside its own header, or end past the
+       * value, cannot be counted. Counting it as "no separators" would answer
+       * an empty directory. */
+      if (entries_off < 0x10u || 0x10u + entries_off > vlen || total > vlen) {
+        return ntf_index_damage("index root entries out of range");
+      }
+      if (ntf_index_scan(v, 0x10u + entries_off, total, vlen,
+                         ntf_count_cb, &sep) < 0) {
+        return -1;
+      }
+      if (sep != 0u) {
+        kputs("[NTFS] index tree listed no names but the root keeps ");
+        kputs_hex(sep);
+        kputs(" separator(s); listing refused\n");
+        return -1;
+      }
+    }
+    return 0;
   }
   entries_off = ntf_le32(v + 0x10);
   total = ntf_le32(v + 0x14);
-  (void)ntf_index_scan(v, 0x10u + entries_off, total, vlen, cb, arg);
+  /* A directory small enough to keep its whole index in $INDEX_ROOT used to
+   * be read with the scan's answer thrown away, so a damaged entry there was
+   * a successful, short listing. */
+  if (entries_off < 0x10u || 0x10u + entries_off > vlen ||
+      total < 0x10u || total > vlen) {
+    return ntf_index_damage("index root entries out of range");
+  }
+  if (ntf_index_scan(v, 0x10u + entries_off, total, vlen, cb, arg) < 0) {
+    return -1;
+  }
   return 0;
 }
 
 typedef struct {
+  ntfs_fs_t  *fs;
   const char *want;
   UINT32      found;
 } ntf_find_ctx_t;
@@ -478,50 +774,78 @@ static int ntf_find_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
   ntf_find_ctx_t *c = (ntf_find_ctx_t *)arg;
   (void)is_dir;
   (void)size;
-  if (ntf_strcmp(c->want, name) == 0) {
+  if (ntf_name_cmp(c->fs, c->want, name) == 0) {
     c->found = rec;
     return 1;
   }
   return 0;
 }
 
-UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name) {
+/* Same as ntfs_lookup, but tells "not there" (0, *rec_out = 0) apart from
+ * "the index could not be read" (-1). The create paths use this one: a walk
+ * that failed made ntfs_lookup answer "not found", and creating the name
+ * then appended a second entry for a file that was there all along. */
+static int ntf_lookup_rec(ntfs_fs_t *fs, UINT32 dir, const char *name,
+                          UINT32 *rec_out) {
   ntf_find_ctx_t c;
 
-  if (name == NULL) {
-    return 0u;
+  if (rec_out != NULL) {
+    *rec_out = 0u;
   }
-  if (ntf_strcmp(name, ".") == 0) {
-    return dir;
+  if (name == NULL || name[0] == '\0') {
+    return 0;
   }
-  if (ntf_strcmp(name, "..") == 0) {
+  if (name[0] == '.' && name[1] == '\0') {
+    if (rec_out != NULL) {
+      *rec_out = dir;
+    }
+    return 0;
+  }
+  if (name[0] == '.' && name[1] == '.' && name[2] == '\0') {
     UINT8 rec[NTFS_RECORD_SIZE];
+    UINT32 off;
+    UINT32 used;
+
     if (ntfs_record_read(fs, dir, rec) != 0) {
-      return 0u;
+      return -1;
     }
     /* The FILE_NAME attribute of the directory names its parent. */
-    {
-      UINT32 off = ntf_rec_attr_off(rec);
-      UINT32 used = ntf_le32(rec + 0x18);
-      while (off + NTFS_ATTR_HDR <= used) {
-        UINT32 t = ntf_le32(rec + off);
-        UINT32 len = ntf_le32(rec + off + 4);
-        if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
-          break;
-        }
-        if (t == NTFS_AT_FILE_NAME && rec[off + 9] == 0u) {
-          const UINT8 *v = rec + off + ntf_le16(rec + off + 0x14);
-          return (UINT32)ntf_le64(v) & 0xFFFFFFFFu;
-        }
-        off += len;
+    off = ntf_rec_attr_off(rec);
+    used = ntf_le32(rec + 0x18);
+    while (off + NTFS_ATTR_HDR <= used) {
+      UINT32 t = ntf_le32(rec + off);
+      UINT32 len = ntf_le32(rec + off + 4);
+      if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+        break;
       }
+      if (t == NTFS_AT_FILE_NAME && rec[off + 9] == 0u) {
+        const UINT8 *v = rec + off + ntf_le16(rec + off + 0x14);
+        if (rec_out != NULL) {
+          *rec_out = (UINT32)ntf_le64(v) & 0xFFFFFFFFu;
+        }
+        return 0;
+      }
+      off += len;
     }
-    return 0u;
+    return 0;
   }
+  c.fs = fs;
   c.want = name;
   c.found = 0u;
-  (void)ntf_index_walk(fs, dir, ntf_find_cb, &c);
-  return c.found;
+  if (ntf_index_walk(fs, dir, ntf_find_cb, &c) != 0) {
+    return -1;
+  }
+  if (rec_out != NULL) {
+    *rec_out = c.found;
+  }
+  return 0;
+}
+
+UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name) {
+  UINT32 rec = 0u;
+
+  (void)ntf_lookup_rec(fs, dir, name, &rec);
+  return rec;
 }
 
 typedef struct {
@@ -686,31 +1010,88 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
     } else {
       UINT64 clusters = (data_len + fs->cluster_size - 1u) / fs->cluster_size;
       UINT64 lcn = 0u;
-      if (ntf_cluster_alloc(fs, clusters, &lcn) != 0 ||
-          ntf_write_clusters(fs, lcn, clusters, data) != 0) {
+      UINT64 done = 0u;
+      UINT64 ci;
+      UINT8 *cb;
+
+      if (ntf_cluster_alloc(fs, clusters, &lcn) != 0) {
         return -1;
       }
+      /* The caller owns `data_len` bytes - install.c hands over a kmalloc
+       * of exactly that size. Writing whole clusters straight from it read
+       * up to cluster_size-1 bytes past the end (a 4100-byte payload on a
+       * 4 KiB-cluster volume made the driver read 8192 bytes: the host
+       * probe took a SIGSEGV) and stored that memory as the last cluster's
+       * slack. Pad each cluster from a zeroed buffer instead. */
+      cb = (UINT8 *)kmalloc(fs->cluster_size);
+      if (cb == NULL) {
+        return -1;
+      }
+      for (ci = 0u; ci < clusters; ci++) {
+        UINT32 n = (data_len > done) ? (UINT32)(data_len - done) : 0u;
+        if (n > fs->cluster_size) {
+          n = fs->cluster_size;
+        }
+        memset(cb, 0, fs->cluster_size);
+        if (n != 0u && data != NULL) {
+          memcpy(cb, data + done, n);
+        }
+        if (ntf_write_clusters(fs, lcn + ci, 1u, cb) != 0) {
+          kfree(cb);
+          return -1;
+        }
+        done += n;
+      }
+      kfree(cb);
       off += ntf_put_attr_nonres(rec, off, NTFS_AT_DATA, id++, lcn, clusters,
                                  data_len, clusters * fs->cluster_size);
     }
   } else {
     UINT64 idx_lcn = 0u;
+    UINT64 idx_clusters;
     UINT8 *block = NULL;
+    UINT32 rsize = fs->index_record_size;
 
-    if (ntf_cluster_alloc(fs, 1u, &idx_lcn) != 0) {
+    /* One index record, which is not always one cluster: on a volume with
+     * 64 KiB clusters sixteen records share a cluster and this must still
+     * write a whole record, not a whole cluster at some other record's
+     * expense. */
+    if (rsize < NTFS_RECORD_SIZE) {
+      rsize = fs->cluster_size;
+    }
+    idx_clusters = (rsize + fs->cluster_size - 1u) / fs->cluster_size;
+    if (ntf_cluster_alloc(fs, idx_clusters, &idx_lcn) != 0) {
       return -1;
     }
-    block = (UINT8 *)kmalloc(fs->cluster_size);
+    block = (UINT8 *)kmalloc(rsize);
     if (block == NULL) {
-      (void)ntf_cluster_free(fs, idx_lcn, 1u);
+      (void)ntf_cluster_free(fs, idx_lcn, idx_clusters);
       return -1;
     }
-    ntf_indx_init(block, 0u);
-    ntf_indx_fixup(block, fs->cluster_size, 1);
-    if (ntf_write_clusters(fs, idx_lcn, 1u, block) != 0) {
+    ntf_indx_init(block, rsize, 0u);
+    if (ntf_indx_fixup(block, rsize, 1) != 0) {
       kfree(block);
-      (void)ntf_cluster_free(fs, idx_lcn, 1u);
+      (void)ntf_cluster_free(fs, idx_lcn, idx_clusters);
       return -1;
+    }
+    {
+      /* Pad to whole clusters so the write covers the whole allocation. */
+      UINT8 *io = (UINT8 *)kmalloc(idx_clusters * fs->cluster_size);
+
+      if (io == NULL) {
+        kfree(block);
+        (void)ntf_cluster_free(fs, idx_lcn, idx_clusters);
+        return -1;
+      }
+      memset(io, 0, (UINT32)(idx_clusters * fs->cluster_size));
+      memcpy(io, block, rsize);
+      if (ntf_write_clusters(fs, idx_lcn, idx_clusters, io) != 0) {
+        kfree(io);
+        kfree(block);
+        (void)ntf_cluster_free(fs, idx_lcn, idx_clusters);
+        return -1;
+      }
+      kfree(io);
     }
     kfree(block);
 
@@ -718,8 +1099,8 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
     memset(v, 0, 0x38u);
     ntf_st32(v, NTFS_AT_FILE_NAME);
     ntf_st32(v + 4, 1u);
-    ntf_st32(v + 8, fs->cluster_size);
-    v[0x0C] = 1u;
+    ntf_st32(v + 8, rsize);
+    v[0x0C] = (UINT8)idx_clusters;
     ntf_st32(v + 0x10, 0x10u);
     ntf_st32(v + 0x14, 0x28u);
     ntf_st32(v + 0x18, 0x28u);
@@ -731,7 +1112,8 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
     off += ntf_put_attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v,
                                  0x38u);
     off += ntf_put_attr_nonres(rec, off, NTFS_AT_INDEX_ALLOC, id++, idx_lcn,
-                               1u, fs->cluster_size, fs->cluster_size);
+                               idx_clusters, rsize,
+                               idx_clusters * fs->cluster_size);
     memset(v, 0, 8u);
     v[0] = 1u; /* block 0 in use */
     off += ntf_put_attr_resident(rec, off, NTFS_AT_BITMAP, id++, v, 8u);
@@ -745,10 +1127,31 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   return ntfs_record_write(fs, recno, rec);
 }
 
-/* Rebuild one INDX block with an entry inserted or removed. */
+/* One index entry whose key is the FILE_NAME attribute for `name`. */
+static UINT32 ntf_entry_len(const char *name) {
+  return ntf_align8(0x10u + 0x42u + (UINT32)ntf_strlen(name) * 2u);
+}
+
+static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
+                              UINT32 rec, UINT8 is_dir, UINT64 size) {
+  UINT32 elen = ntf_entry_len(name);
+  UINT32 keylen = 0x42u + (UINT32)ntf_strlen(name) * 2u;
+  UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
+
+  memset(dst, 0, elen);
+  ntf_st64(dst, ntf_ref_make(rec, 1u));
+  ntf_st16(dst + 8, (UINT16)elen);
+  ntf_st16(dst + 10, (UINT16)keylen);
+  memset(key, 0, sizeof(key));
+  (void)ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  memcpy(dst + 0x10, key, keylen);
+  return elen;
+}
+
 static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
-                                  const char *add_name, UINT32 add_rec,
-                                  UINT8 add_dir, UINT64 add_size,
+                                  UINT32 rsize, const char *add_name,
+                                  UINT32 add_rec, UINT8 add_dir,
+                                  UINT64 add_size,
                                   const char *remove_name) {
   UINT8 *h = blk + 0x18;
   UINT32 base = ntf_le32(h);
@@ -756,29 +1159,62 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
   UINT8  nv[NTFS_CLUSTER_SIZE];
   UINT32 nvlen = base;
   UINT32 at = base;
+  UINT32 add_len = 0u;
+  const char *why;
+  int    added = 0;
 
+  if (rsize > NTFS_CLUSTER_SIZE || rsize < 0x18u) {
+    return -1;
+  }
+  why = ntf_index_geom(h, base, total, rsize - 0x18u);
+  if (why != NULL) {
+    return ntf_index_write_refuse(why);
+  }
   memset(nv, 0, sizeof(nv));
   /* Preserve the block header, then rebuild the entry list. */
   memcpy(nv, h, base);
-  while (at + 0x10u <= base + total && at + 0x10u <= fs->cluster_size) {
+  if (add_name != NULL) {
+    add_len = ntf_entry_len(add_name);
+  }
+  while (at + 0x10u <= base + total && at + 0x10u <= rsize - 0x18u) {
     const UINT8 *e = h + at;
     UINT32 elen = ntf_le16(e + 8);
     UINT16 flags = ntf_le16(e + 12);
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
     char    name[NTFS_NAME_UTF8_MAX];
+    int     have_name = 0;
     int     drop = 0;
 
-    if (elen < 0x10u || (flags & NTFS_IDX_LAST) != 0u) {
+    if ((flags & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    if (remove_name != NULL && keylen >= 0x42u) {
+    if (elen < 0x10u) {
+      return ntf_index_write_refuse("length 0");
+    }
+    if (keylen >= 0x42u &&
+        (remove_name != NULL || (add_name != NULL && added == 0))) {
       ntf_name_from_u16(key + 0x42, key[0x40], name, sizeof(name));
-      if (ntf_strcmp(name, remove_name) == 0) {
-        drop = 1;
-      }
+      have_name = 1;
+    }
+    if (remove_name != NULL && have_name != 0 &&
+        ntf_name_cmp(fs, name, remove_name) == 0) {
+      drop = 1;
     }
     if (!drop) {
+      /* An NTFS index is sorted by the same collation used to compare:
+       * appending turned every create into an out-of-order index, which
+       * Windows reports as damage. Insert where the name belongs. */
+      if (add_name != NULL && added == 0 && have_name != 0 &&
+          ntf_name_cmp(fs, add_name, name) < 0) {
+        if (nvlen + add_len + 0x10u > sizeof(nv)) {
+          return -1;
+        }
+        (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                              add_size);
+        nvlen += add_len;
+        added = 1;
+      }
       if (nvlen + elen + 0x10u > sizeof(nv)) {
         return -1;
       }
@@ -787,25 +1223,13 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
     }
     at += elen;
   }
-  if (add_name != NULL) {
-    UINT32 nlen = (UINT32)ntf_strlen(add_name);
-    UINT32 keylen = 0x42u + nlen * 2u;
-    UINT32 elen = ntf_align8(0x10u + keylen);
-    UINT8 *e;
-    UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
-
-    if (nvlen + elen + 0x10u > sizeof(nv)) {
+  if (add_name != NULL && added == 0) {
+    if (nvlen + add_len + 0x10u > sizeof(nv)) {
       return -1;
     }
-    e = nv + nvlen;
-    memset(e, 0, elen);
-    ntf_st64(e, ntf_ref_make(add_rec, 1u));
-    ntf_st16(e + 8, (UINT16)elen);
-    ntf_st16(e + 10, (UINT16)keylen);
-    memset(key, 0, sizeof(key));
-    (void)ntf_filename_value(key, dir, add_name, add_dir, add_size, 1u);
-    memcpy(e + 0x10, key, keylen);
-    nvlen += elen;
+    (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                          add_size);
+    nvlen += add_len;
   }
   {
     UINT8 *e = nv + nvlen;
@@ -814,12 +1238,12 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
     ntf_st16(e + 12, NTFS_IDX_LAST);
     nvlen += 0x10u;
   }
-  if (nvlen > fs->cluster_size) {
+  if (nvlen > rsize - 0x18u) {
     return -1;
   }
   memcpy(h, nv, nvlen);
   ntf_st32(h + 4, nvlen - base);
-  return ntf_indx_write(fs, dir, blk);
+  return ntf_indx_write(fs, dir, blk, rsize);
 }
 
 /* Rebuild the root index with `add` inserted (or `remove_name` removed). */
@@ -837,23 +1261,15 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   UINT32       attr_off = 0u;
   UINT32       attr_len = 0u;
   UINT32       used;
-  UINT8       *blk;
+  UINT32       add_len = 0u;
+  UINT32       rsize;
+  const char  *why;
+  int          added = 0;
+  UINT8       *blk = NULL;
+  ntfs_attr_t  ia;
+  int          have_ia;
+  int          rc;
 
-  blk = ntf_indx_read(fs, dir);
-  if (blk != NULL) {
-    int rc;
-
-    if (ntf_indx_blocks(fs, dir) > 1u) {
-      kfree(blk);
-      kputs("[NTFS] directory index spans several INDX blocks; "
-            "write refused\n");
-      return -1; /* the tree editor is not implemented */
-    }
-    rc = ntf_index_block_update(fs, dir, blk, add_name, add_rec,
-                                add_dir, add_size, remove_name);
-    kfree(blk);
-    return rc;
-  }
   if (ntfs_record_read(fs, dir, rec) != 0) {
     return -1;
   }
@@ -861,11 +1277,59 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   if (v == NULL || vlen < 0x30u) {
     return -1;
   }
+  rsize = ntf_index_block_size(v, vlen, fs->index_record_size);
+  have_ia = (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) == 0 &&
+             ia.non_resident && ia.n_runs != 0u);
+  kfree(ia.value);
+  if (have_ia) {
+    UINT32 nrec = ntf_indx_records(fs, dir, rsize);
+
+    /* The write path only knows how to rebuild one record. Rewriting record
+     * 0 of a tree leaves the separators in $INDEX_ROOT pointing at names
+     * that record no longer holds, so a multi-record directory is refused
+     * rather than half-updated. */
+    if (nrec != 1u) {
+      kputs("[NTFS] directory index has ");
+      kputs_hex(nrec);
+      kputs(" INDX records; write refused\n");
+      return -1; /* the tree editor is not implemented */
+    }
+    if (rsize > NTFS_CLUSTER_SIZE) {
+      kputs("[NTFS] index record larger than 4 KiB; write refused\n");
+      return -1;
+    }
+    blk = (UINT8 *)kmalloc(rsize);
+    if (blk == NULL || ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+        ntf_indx_record_read(fs, &ia, rsize, 0u, blk) != 0) {
+      kfree(blk);
+      kfree(ia.value);
+      /* The directory does have $INDEX_ALLOCATION, so falling back to the
+       * resident root would leave the root and the block disagreeing. */
+      kputs("[NTFS] index record 0 unreadable; write refused\n");
+      return -1;
+    }
+    kfree(ia.value);
+    rc = ntf_index_block_update(fs, dir, blk, rsize, add_name, add_rec,
+                                add_dir, add_size, remove_name);
+    kfree(blk);
+    return rc;
+  }
   entries_off = ntf_le32(v + 0x10);
   total = ntf_le32(v + 0x14);
+  /* The root states where its entries start and how many bytes they take;
+   * both were used as-is. A start past the value made the rebuild copy the
+   * bytes behind the attribute and a zero length made it drop every entry,
+   * and either way the shortened index was written back as a success. */
+  why = ntf_index_geom(v, 0x10u + entries_off, total, vlen);
+  if (why != NULL) {
+    return ntf_index_write_refuse(why);
+  }
   memcpy(nv, v, 0x10u + entries_off);
   nvlen = 0x10u + entries_off;
   at = 0x10u + entries_off;
+  if (add_name != NULL) {
+    add_len = ntf_entry_len(add_name);
+  }
 
   while (at + 0x10u <= 0x10u + total && at + 0x10u <= vlen) {
     const UINT8 *e = v + at;
@@ -874,22 +1338,37 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     const UINT8 *key = e + 0x10;
     UINT32 keylen = ntf_le16(e + 10);
     char    name[NTFS_NAME_UTF8_MAX];
+    int     have_name = 0;
     int     drop = 0;
 
-    if (elen < 0x10u) {
-      break;
-    }
     if ((flags & NTFS_IDX_LAST) != 0u) {
       break;
     }
+    if (elen < 0x10u) {
+      return ntf_index_write_refuse("length 0");
+    }
     name[0] = '\0';
-    if (remove_name != NULL && keylen >= 0x42u) {
+    if (keylen >= 0x42u &&
+        (remove_name != NULL || (add_name != NULL && added == 0))) {
       ntf_name_from_u16(key + 0x42, key[0x40], name, sizeof(name));
-      if (ntf_strcmp(name, remove_name) == 0) {
-        drop = 1;
-      }
+      have_name = 1;
+    }
+    if (remove_name != NULL && have_name != 0 &&
+        ntf_name_cmp(fs, name, remove_name) == 0) {
+      drop = 1;
     }
     if (!drop) {
+      /* Sorted insert, as in the INDX block path above. */
+      if (add_name != NULL && added == 0 && have_name != 0 &&
+          ntf_name_cmp(fs, add_name, name) < 0) {
+        if (nvlen + add_len > sizeof(nv) - 0x30u) {
+          return -1;
+        }
+        (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                              add_size);
+        nvlen += add_len;
+        added = 1;
+      }
       if (nvlen + elen > sizeof(nv) - 0x30u) {
         return -1;
       }
@@ -899,26 +1378,13 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     at += elen;
   }
 
-  if (add_name != NULL) {
-    UINT32 nlen = (UINT32)ntf_strlen(add_name);
-    UINT32 keylen = 0x42u + nlen * 2u;
-    UINT32 elen = ntf_align8(0x10u + keylen);
-    UINT8 *e;
-    UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
-
-    if (nvlen + elen + 0x10u > sizeof(nv)) {
+  if (add_name != NULL && added == 0) {
+    if (nvlen + add_len > sizeof(nv) - 0x30u) {
       return -1;
     }
-    e = nv + nvlen;
-    memset(e, 0, elen);
-    ntf_st64(e, ntf_ref_make(add_rec, 1u));
-    ntf_st16(e + 8, (UINT16)elen);
-    ntf_st16(e + 10, (UINT16)keylen);
-    ntf_st16(e + 12, 0u);
-    memset(key, 0, sizeof(key));
-    (void)ntf_filename_value(key, dir, add_name, add_dir, add_size, 1u);
-    memcpy(e + 0x10, key, keylen);
-    nvlen += elen;
+    (void)ntf_entry_build(nv + nvlen, dir, add_name, add_rec, add_dir,
+                          add_size);
+    nvlen += add_len;
   }
 
   /* Last entry. */
@@ -929,8 +1395,11 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
     ntf_st16(e + 12, NTFS_IDX_LAST);
     nvlen += 0x10u;
   }
-  ntf_st32(nv + 0x14, nvlen - 0x10u);
-  ntf_st32(nv + 0x18, nvlen - 0x10u);
+  /* Length of the entries themselves, counted from where they start: the old
+   * value counted from the value start, one header too far, so every root this
+   * wrote declared 0x10 bytes more entries than it held. */
+  ntf_st32(nv + 0x14, nvlen - (0x10u + entries_off));
+  ntf_st32(nv + 0x18, nvlen - (0x10u + entries_off));
 
   /* Replace the INDEX_ROOT attribute value in the record. */
   {
@@ -1010,10 +1479,12 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
 }
 
 UINT32 ntfs_creat(ntfs_fs_t *fs, UINT32 dir, const char *name) {
+  UINT32 have = 0u;
+
   if (name == NULL || name[0] == '\0') {
     return 0u;
   }
-  if (ntfs_lookup(fs, dir, name) != 0u) {
+  if (ntf_lookup_rec(fs, dir, name, &have) != 0 || have != 0u) {
     return 0u;
   }
   return ntf_new_record(fs, dir, name, 0u);
@@ -1022,8 +1493,12 @@ UINT32 ntfs_creat(ntfs_fs_t *fs, UINT32 dir, const char *name) {
 UINT32 ntfs_create_with_data(ntfs_fs_t *fs, UINT32 dir, const char *name,
                              const UINT8 *data, UINT32 len) {
   UINT32 rec = 0u;
+  UINT32 have = 0u;
 
-  if (name == NULL || name[0] == '\0' || ntfs_lookup(fs, dir, name) != 0u) {
+  if (name == NULL || name[0] == '\0') {
+    return 0u;
+  }
+  if (ntf_lookup_rec(fs, dir, name, &have) != 0 || have != 0u) {
     return 0u;
   }
   if (ntfs_record_alloc(fs, &rec) != 0) {
@@ -1042,19 +1517,404 @@ UINT32 ntfs_create_with_data(ntfs_fs_t *fs, UINT32 dir, const char *name,
 }
 
 UINT32 ntfs_mkdir(ntfs_fs_t *fs, UINT32 dir, const char *name) {
+  UINT32 have = 0u;
+
   if (name == NULL || name[0] == '\0') {
     return 0u;
   }
-  if (ntfs_lookup(fs, dir, name) != 0u) {
+  if (ntf_lookup_rec(fs, dir, name, &have) != 0 || have != 0u) {
     return 0u;
   }
   return ntf_new_record(fs, dir, name, 1u);
 }
 
-int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
-  UINT32 rec = ntfs_lookup(fs, dir, name);
+static int ntf_record_release(ntfs_fs_t *fs, UINT32 rec, int free_it);
 
+typedef struct {
+  UINT32 count;
+} ntf_kid_ctx_t;
+
+static int ntf_kid_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                      UINT64 size) {
+  ntf_kid_ctx_t *c = (ntf_kid_ctx_t *)arg;
+
+  (void)rec;
+  (void)is_dir;
+  (void)size;
+  if (name == NULL) {
+    return 0;
+  }
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return 0;
+  }
+  c->count++;
+  return 1;
+}
+
+/* A directory is empty when its index holds nothing but "." and "..". The VFS
+ * checks this before it calls, but a back end that removes the name anyway
+ * orphans every child record and every cluster they own, so it checks too. */
+static int ntf_dir_is_empty(ntfs_fs_t *fs, UINT32 dir, UINT32 *count) {
+  ntf_kid_ctx_t c;
+
+  c.count = 0u;
+  if (ntf_index_walk(fs, dir, ntf_kid_cb, &c) != 0) {
+    return -1;
+  }
+  *count = c.count;
+  return 0;
+}
+
+/* Locate the unnamed $FILE_NAME attribute of a record. Returns its offset, or
+ * 0 when the record does not have exactly the shape this driver writes. */
+static UINT32 ntf_fn_attr(const UINT8 *rec, UINT32 *alen_out, UINT32 *vlen_out,
+                          UINT32 *voff_out) {
+  UINT32 off = ntf_rec_attr_off(rec);
+  UINT32 used = ntf_le32(rec + 0x18);
+
+  if (used > NTFS_RECORD_SIZE) {
+    return 0u;
+  }
+  while (off + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(rec + off);
+    UINT32 len = ntf_le32(rec + off + 4);
+    UINT32 voff;
+    UINT32 vlen;
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR || off + len > used) {
+      break;
+    }
+    if (t == NTFS_AT_FILE_NAME && rec[off + 9] == 0u) {
+      voff = off + ntf_le16(rec + off + 0x14);
+      vlen = ntf_le32(rec + off + 0x10);
+      if (vlen < 0x42u || voff < off + NTFS_ATTR_HDR ||
+          voff > NTFS_RECORD_SIZE || vlen > NTFS_RECORD_SIZE - voff) {
+        return 0u;
+      }
+      if (alen_out != NULL) {
+        *alen_out = len;
+      }
+      if (vlen_out != NULL) {
+        *vlen_out = vlen;
+      }
+      if (voff_out != NULL) {
+        *voff_out = voff;
+      }
+      return off;
+    }
+    off += len;
+  }
+  return 0u;
+}
+
+/* Rewrite the record's own $FILE_NAME: the parent it names and the name. Both
+ * live in the record, not only in the parent's index, and ".." is resolved
+ * from the parent field here - so a rename that moved only the index entry
+ * left the record claiming its old name and its old parent. The attribute can
+ * change length, so the tail moves and attributes stay 8-byte aligned. */
+static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
+                            const char *name) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT8  out[NTFS_RECORD_SIZE];
+  UINT8  val[0x42u + NTFS_NAME_MAX * 2u];
+  UINT32 off;
+  UINT32 used;
+  UINT32 alen = 0u;
+  UINT32 vlen = 0u;
+  UINT32 voff = 0u;
+  UINT32 n = 0u;
+  UINT32 nvlen;
+  UINT32 nal;
+
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  off = ntf_fn_attr(buf, &alen, &vlen, &voff);
+  if (off == 0u || vlen > sizeof(val)) {
+    return -1;
+  }
+  used = ntf_le32(buf + 0x18);
+  memcpy(val, buf + voff, vlen);
+  ntf_st64(val, (UINT64)parent);
+  ntf_name_to_u16(name, val + 0x42, &n, NTFS_NAME_MAX * 2u);
+  val[0x40] = (UINT8)n;
+  nvlen = 0x42u + n * 2u;
+  nal = ntf_align8(NTFS_ATTR_HDR + nvlen);
+  if (used - alen + nal + 8u > NTFS_RECORD_SIZE) {
+    return -1;
+  }
+  /* Attributes stay 8-byte aligned. No memmove in freestanding code: rebuild
+   * the record around the resized attribute instead. */
+  memset(out, 0, sizeof(out));
+  memcpy(out, buf, off);
+  memcpy(out + off, buf + off, NTFS_ATTR_HDR);
+  ntf_st32(out + off + 4, nal);
+  ntf_st32(out + off + 0x10, nvlen);
+  ntf_st16(out + off + 0x14, NTFS_ATTR_HDR);
+  memcpy(out + off + NTFS_ATTR_HDR, val, nvlen);
+  memcpy(out + off + nal, buf + off + alen, used - (off + alen));
+  ntf_st32(out + 0x18, used - alen + nal);
+  return ntfs_record_write(fs, rec, out);
+}
+
+/* Move the two size fields of one index entry when it names `rec`. An index
+ * entry repeats the FILE_NAME key, and a listing answers from this copy, so a
+ * file written past its creation length kept showing its old size (Windows
+ * showed 0 bytes for a file it had just been handed). Sizes only grow here: a
+ * write never shortens a file, and lowering the copy would disagree with
+ * $DATA the other way. */
+static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
+                               UINT64 real) {
+  UINT8 *key = e + 0x10;
+
+  if (ntf_le16(e + 10) < 0x42u || ntf_record_from_ref(ntf_le64(e)) != rec) {
+    return 0;
+  }
+  if (alloc > ntf_le64(key + 0x28)) {
+    ntf_st64(key + 0x28, alloc);
+  }
+  if (real > ntf_le64(key + 0x30)) {
+    ntf_st64(key + 0x30, real);
+  }
+  return 1;
+}
+
+/* Patch every entry that names `rec` in one entry list. Same geometry gate as
+ * the add/remove paths: a list that cannot be trusted is not patched. */
+static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
+                                 UINT32 total, UINT32 limit, UINT32 rec,
+                                 UINT64 alloc, UINT64 real) {
+  const char *why = ntf_index_geom(v, base, total, limit);
+  UINT32      at = base;
+  UINT32      end;
+  UINT32      hits = 0u;
+
+  (void)fs;
+  if (why != NULL) {
+    return ntf_index_write_refuse(why);
+  }
+  if (rec == 0u) {
+    return -1;
+  }
+  end = (total > limit - base) ? limit : base + total;
+  while (at + 0x10u <= end) {
+    UINT8 *e = v + at;
+    UINT32 elen = ntf_le16(e + 8);
+
+    if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
+      break;
+    }
+    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real);
+    at += elen;
+  }
+  if (hits == 0u) {
+    static UINT32 reported;
+
+    if (reported < 8u) {
+      reported++;
+      kputs("[NTFS] size update: record ");
+      kputs_hex(rec);
+      kputs(" is not in this directory index; sizes left stale\n");
+    }
+    return -1;
+  }
+  return 0;
+}
+
+/* Record `alloc`/`real` in the parent's index entry for `rec`. Returns 0 when
+ * the entry was rewritten, 1 when the tree cannot be patched yet (more than
+ * one INDX record: the tree editor is not implemented) or the name is not in
+ * it, and -1 on an I/O failure. */
+int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
+                       UINT64 real) {
+  UINT8        rec_buf[NTFS_RECORD_SIZE];
+  UINT32       vlen = 0u;
+  const UINT8 *v;
+  UINT32       rsize;
+  ntfs_attr_t  ia;
+  int          have_ia;
+  int          rc;
+
+  if (ntfs_record_read(fs, dir, rec_buf) != 0) {
+    return -1;
+  }
+  v = ntf_index_root_value(rec_buf, &vlen);
+  if (v == NULL || vlen < 0x30u) {
+    return -1;
+  }
+  rsize = ntf_index_block_size(v, vlen, fs->index_record_size);
+  have_ia = (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) == 0 &&
+             ia.non_resident && ia.n_runs != 0u);
+  kfree(ia.value);
+  if (have_ia) {
+    UINT32 nrec = ntf_indx_records(fs, dir, rsize);
+    UINT8 *blk;
+    UINT8 *h;
+
+    if (nrec != 1u || rsize > NTFS_CLUSTER_SIZE) {
+      static UINT32 reported;
+
+      if (reported < 8u) {
+        reported++;
+        kputs("[NTFS] size update: parent index has ");
+        kputs_hex(nrec);
+        kputs(" INDX records; sizes left stale\n");
+      }
+      return 1;
+    }
+    blk = (UINT8 *)kmalloc(rsize);
+    if (blk == NULL || ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+        ntf_indx_record_read(fs, &ia, rsize, 0u, blk) != 0) {
+      kfree(blk);
+      kfree(ia.value);
+      return -1;
+    }
+    kfree(ia.value);
+    h = blk + 0x18;
+    rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
+                               rsize - 0x18u, rec, alloc, real);
+    if (rc != 0) {
+      /* No entry for this record (a test-built record, or a name that moved
+       * out from under us): the sizes stay stale but a data write must not
+       * fail for it. A damaged list is refused the same way, and both have
+       * said why. */
+      kfree(blk);
+      return 1;
+    }
+    rc = ntf_indx_write(fs, dir, blk, rsize);
+    kfree(blk);
+    return rc == 0 ? 0 : -1;
+  }
+  {
+    UINT32 entries_off = ntf_le32(v + 0x10);
+
+    rc = ntf_index_patch_range(fs, (UINT8 *)v, 0x10u + entries_off,
+                               ntf_le32(v + 0x14), vlen, rec, alloc, real);
+  }
+  if (rc != 0) {
+    return 1;
+  }
+  return ntfs_record_write(fs, dir, rec_buf);
+}
+
+/* Carry the size of the $DATA stream into the two copies that a listing reads:
+ * the record's unnamed $FILE_NAME and the parent directory's index entry. Both
+ * were left at the creation length, so a file that grew kept reporting its old
+ * size to anything that did not open it. Sizes only grow. */
+int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  char   name[NTFS_NAME_UTF8_MAX];
+  UINT32 off;
+  UINT32 alen = 0u;
+  UINT32 vlen = 0u;
+  UINT32 voff = 0u;
+  UINT32 parent;
+
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  off = ntf_fn_attr(buf, &alen, &vlen, &voff);
+  if (off == 0u) {
+    return -1;
+  }
+  if (alloc <= ntf_le64(buf + voff + 0x28) &&
+      real <= ntf_le64(buf + voff + 0x30)) {
+    return 0;
+  }
+  parent = (UINT32)ntf_le64(buf + voff);
+  ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name, sizeof(name));
+  if (alloc > ntf_le64(buf + voff + 0x28)) {
+    ntf_st64(buf + voff + 0x28, alloc);
+  }
+  if (real > ntf_le64(buf + voff + 0x30)) {
+    ntf_st64(buf + voff + 0x30, real);
+  }
+  if (ntfs_record_write(fs, rec, buf) != 0) {
+    return -1;
+  }
+  return ntf_index_set_size(fs, parent, rec, alloc, real);
+}
+
+/* Is `anc` `dir` itself or one of its ancestors? Walks the same ".." chain
+ * lookup uses, capped, so a volume that already holds a loop cannot hang the
+ * caller. 1 = inside, 0 = not, -1 = could not tell (also refused). */
+static int ntf_dir_inside(ntfs_fs_t *fs, UINT32 dir, UINT32 anc) {
+  UINT32 cur = dir;
+  UINT32 i;
+
+  for (i = 0u; i < 256u; i++) {
+    UINT32 up = 0u;
+
+    if (cur == anc) {
+      return 1;
+    }
+    if (ntf_lookup_rec(fs, cur, "..", &up) != 0) {
+      return -1;
+    }
+    if (up == 0u || up == cur) {
+      return 0; /* reached the root (or a record with no parent) */
+    }
+    cur = up;
+  }
+  return -1;
+}
+
+static int ntf_name_is_dot(const char *name) {
+  if (name == NULL || name[0] == '\0') {
+    return 1;
+  }
+  if (name[0] == '.' && name[1] == '\0') {
+    return 1;
+  }
+  return name[0] == '.' && name[1] == '.' && name[2] == '\0';
+}
+
+/* Whether two names are byte-for-byte equal. The index collation folds case,
+ * so "a.txt" and "A.TXT" compare equal there; a rename that only changes case
+ * is still a rename and has to reach the record and the index entry. */
+static int ntf_name_exact(const char *a, const char *b) {
+  UINT32 i = 0u;
+
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  while (a[i] != '\0' || b[i] != '\0') {
+    if (a[i] != b[i]) {
+      return 0;
+    }
+    i++;
+  }
+  return 1;
+}
+
+int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
+  UINT32 rec = 0u;
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT16 flags;
+
+  if (ntf_lookup_rec(fs, dir, name, &rec) != 0) {
+    return -1;
+  }
   if (rec == 0u || rec == fs->root_record || rec < NTFS_FIRST_USER_RECORD) {
+    return -1;
+  }
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  flags = ntf_le16(buf + 0x16);
+  if ((flags & NTFS_REC_DIR) != 0u) {
+    UINT32 kids = 0u;
+
+    if (ntf_dir_is_empty(fs, rec, &kids) != 0 || kids != 0u) {
+      kputs("[NTFS] unlink: directory is not empty\n");
+      return -1;
+    }
+  }
+  /* Ask before removing the name: a record whose runlist cannot be decoded
+   * used to lose its name and then free whatever the broken offsets named. */
+  if (ntf_record_release(fs, rec, 0) != 0) {
+    kputs("[NTFS] unlink: record runs cannot be decoded; refused\n");
     return -1;
   }
   if (ntf_index_remove(fs, dir, name) != 0) {
@@ -1063,27 +1923,107 @@ int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   return ntfs_record_free(fs, rec);
 }
 
+/* Moving a directory has to move three things: the name entry in the old
+ * parent, the name entry in the new parent, and the moved record's own
+ * $FILE_NAME (which names its parent and is what ".." reads), plus the ".."
+ * entry inside the moved directory. The name entry alone is what this used to
+ * move, so after a cross-parent rename ".." went back to the old parent, and
+ * a directory could be moved under one of its own children, building a loop
+ * that no later lookup climbing ".." could ever leave. */
 int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
                 UINT32 newdir, const char *newname) {
-  UINT32 rec = ntfs_lookup(fs, olddir, oldname);
+  UINT32 rec = 0u;
+  UINT32 clash = 0u;
+  UINT32 off;
+  UINT32 voff = 0u;
   UINT8  buf[NTFS_RECORD_SIZE];
   UINT16 flags;
+  UINT8  is_dir;
+  UINT64 size = 0u;
 
-  if (rec == 0u || ntfs_lookup(fs, newdir, newname) != 0u) {
+  if (ntf_name_is_dot(oldname) || ntf_name_is_dot(newname)) {
+    kputs("[NTFS] rename: \".\" and \"..\" cannot be renamed\n");
     return -1;
+  }
+  if (ntf_lookup_rec(fs, olddir, oldname, &rec) != 0 || rec == 0u) {
+    return -1;
+  }
+  /* Comparing with the index collation alone made "a.txt" -> "A.TXT" look
+   * like the name it already has, so the rename returned success and the
+   * stored name kept its old case forever. */
+  if (olddir == newdir && ntf_name_exact(oldname, newname)) {
+    return 0; /* already there: no index or record write */
   }
   if (ntfs_record_read(fs, rec, buf) != 0) {
     return -1;
   }
   flags = ntf_le16(buf + 0x16);
-  if (ntf_index_remove(fs, olddir, oldname) != 0) {
+  is_dir = (UINT8)((flags & NTFS_REC_DIR) ? 1u : 0u);
+  off = ntf_fn_attr(buf, NULL, NULL, &voff);
+  if (off != 0u) {
+    size = ntf_le64(buf + voff + 0x28);
+  }
+
+  if (is_dir) {
+    if (newdir == rec || ntf_dir_inside(fs, newdir, rec) != 0) {
+      kputs("[NTFS] rename: cannot move a directory into itself\n");
+      return -1;
+    }
+  }
+
+  /* POSIX rename replaces an existing target. An NTFS index holds one entry
+   * per name, so the target has to go before the new entry can be added: the
+   * kinds must match (a file does not replace a directory and the reverse),
+   * and a directory target has to be empty (ntfs_unlink refuses otherwise). */
+  if (ntf_lookup_rec(fs, newdir, newname, &clash) != 0) {
     return -1;
   }
-  if (ntf_index_add(fs, newdir, rec, newname, (flags & NTFS_REC_DIR) ? 1u : 0u,
-                    0u) != 0) {
-    (void)ntf_index_add(fs, olddir, rec, oldname,
-                        (flags & NTFS_REC_DIR) ? 1u : 0u, 0u);
+  if (clash == rec) {
+    clash = 0u; /* case-only change: this is the source's own entry */
+  }
+  if (clash != 0u) {
+    UINT8  cbuf[NTFS_RECORD_SIZE];
+    UINT16 cflags;
+
+    if (ntfs_record_read(fs, clash, cbuf) != 0) {
+      return -1;
+    }
+    cflags = ntf_le16(cbuf + 0x16);
+    if ((UINT8)((cflags & NTFS_REC_DIR) ? 1u : 0u) != is_dir) {
+      kputs("[NTFS] rename: cannot replace an entry of the other type\n");
+      return -1;
+    }
+  }
+
+  if (ntf_record_rekey(fs, rec, newdir, newname) != 0) {
+    kputs("[NTFS] rename: cannot rewrite the record's FILE_NAME\n");
     return -1;
+  }
+  if (ntf_index_remove(fs, olddir, oldname) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    return -1;
+  }
+  if (clash != 0u && ntfs_unlink(fs, newdir, newname) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+    kputs("[NTFS] rename: cannot remove the entry being replaced\n");
+    return -1;
+  }
+  if (ntf_index_add(fs, newdir, rec, newname, is_dir, size) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+    return -1;
+  }
+  /* The moved directory's own ".." entry still names the old parent. */
+  if (is_dir && olddir != newdir) {
+    if (ntf_index_remove(fs, rec, "..") != 0 ||
+        ntf_index_add(fs, rec, newdir, "..", 1u, 0u) != 0) {
+      (void)ntf_index_remove(fs, newdir, newname);
+      (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+      (void)ntf_record_rekey(fs, rec, olddir, oldname);
+      kputs("[NTFS] rename: cannot repoint the moved directory's \"..\"\n");
+      return -1;
+    }
   }
   return 0;
 }
@@ -1108,50 +2048,139 @@ int ntfs_record_alloc(ntfs_fs_t *fs, UINT32 *rec_out) {
   return -1;
 }
 
-int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
-  UINT8 buf[NTFS_RECORD_SIZE];
+/* Walk one non-resident attribute's runlist and, when `free_it` is set, hand
+ * every run back to the bitmap.
+ *
+ * The on-disk encoding is a chain of (length, relative-LCN) pairs: each field
+ * is as wide as its own header nibble says, and the LCN is a delta from the
+ * previous run. The old release path read the offset field as an absolute LCN
+ * *with the length's width* and stopped after the first pair. A file whose
+ * first run sat past cluster 255 therefore freed whatever cluster the low
+ * byte of the offset named - often the MFT - while its real clusters stayed
+ * marked in use, and a fragmented file leaked every run past the first.
+ *
+ * `free_it == 0` only validates, so the caller can refuse a record whose runs
+ * it cannot decode before the name is removed. */
+static int ntf_runlist_walk(ntfs_fs_t *fs, const UINT8 *a, int free_it) {
+  UINT32 end;
+  UINT32 at;
+  UINT32 seen = 0u;
+
+  if (fs == NULL || a == NULL) {
+    return -1;
+  }
+  if (a[8] == 0u) {
+    return 0; /* resident: nothing on disk belongs to it */
+  }
+  end = ntf_le32(a + 4);
+  if (end < NTFS_ATTR_HDR || end > NTFS_RECORD_SIZE) {
+    return -1;
+  }
+  at = ntf_le16(a + 0x20);
+  if (at < NTFS_ATTR_HDR || at >= end) {
+    return -1;
+  }
+  {
+    UINT64 lcn = 0u;
+
+    while (at < end) {
+      UINT8  hdr = a[at++];
+      UINT32 lb;
+      UINT32 ob;
+      UINT64 count = 0u;
+      INT64  delta = 0;
+      UINT32 i;
+
+      if (hdr == 0u) {
+        break; /* runlist terminator */
+      }
+      lb = hdr & 0x0Fu;
+      ob = (hdr >> 4) & 0x0Fu;
+      if (lb == 0u || lb > 8u || ob > 8u || at + lb + ob > end) {
+        return -1;
+      }
+      for (i = 0u; i < lb; i++) {
+        count |= (UINT64)a[at++] << (8u * i);
+      }
+      for (i = 0u; i < ob; i++) {
+        delta |= (INT64)(UINT64)a[at++] << (8u * i);
+      }
+      if (ob == 8u && delta < 0) {
+        return -1; /* negation below would overflow */
+      }
+      if (ob != 0u && ob < 8u && (delta & ((INT64)1 << (ob * 8u - 1u))) != 0) {
+        delta |= -(INT64)((UINT64)1 << (ob * 8u));
+      }
+      if (count == 0u || count > fs->cluster_count) {
+        return -1;
+      }
+      seen++;
+      if (ob == 0u) {
+        continue; /* sparse run: owns no clusters */
+      }
+      if (delta < 0 && (UINT64)(-delta) > lcn) {
+        return -1;
+      }
+      lcn = (UINT64)((INT64)lcn + delta);
+      if (lcn >= fs->cluster_count || count > fs->cluster_count - lcn) {
+        return -1;
+      }
+      if (free_it != 0 && ntf_cluster_free(fs, lcn, count) != 0) {
+        return -1;
+      }
+    }
+  }
+  return seen == 0u ? -1 : 0;
+}
+
+/* Every non-resident $DATA / $INDEX_ALLOCATION attribute of one record, in
+ * both passes: validate all of them first, release only when the whole record
+ * decoded. A record refused here keeps its clusters and stays in use. */
+static int ntf_record_release(ntfs_fs_t *fs, UINT32 rec, int free_it) {
+  UINT8  buf[NTFS_RECORD_SIZE];
   UINT32 off;
   UINT32 used;
 
-  if (rec < NTFS_FIRST_USER_RECORD || ntfs_record_read(fs, rec, buf) != 0) {
+  if (ntfs_record_read(fs, rec, buf) != 0) {
     return -1;
   }
   off = ntf_rec_attr_off(buf);
   used = ntf_le32(buf + 0x18);
+  if (used < NTFS_ATTR_HDR || used > NTFS_RECORD_SIZE) {
+    return -1;
+  }
   while (off + NTFS_ATTR_HDR <= used) {
     UINT32 t = ntf_le32(buf + off);
     UINT32 len = ntf_le32(buf + off + 4);
-    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR) {
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR || off + len > used) {
       break;
     }
-    if (t == NTFS_AT_DATA && buf[off + 8] != 0u) {
-      UINT64 lcn = 0u;
-      UINT64 clusters = 0u;
-      const UINT8 *rl = buf + off + ntf_le16(buf + off + 0x20);
-      if (rl[0] != 0u) {
-        UINT32 lb = rl[0] & 0x0Fu;
-        UINT32 i;
-        if (lb >= 1u) {
-          clusters = rl[1];
-        }
-        for (i = 1u; i < lb; i++) {
-          clusters |= (UINT64)rl[1 + i] << (8u * i);
-        }
-        if ((rl[0] >> 4) != 0u) {
-          /* The LCN is `lb` bytes wide, just like the run length. Reading
-           * one byte freed the wrong cluster on volumes where the run
-           * offset needs more than 8 bits, corrupting unrelated files. */
-          for (i = 0u; i < lb; i++) {
-            lcn |= (UINT64)rl[1 + lb + i] << (8u * i);
-          }
-        }
-      }
-      if (clusters != 0u) {
-        (void)ntf_cluster_free(fs, lcn, clusters);
+    if ((t == NTFS_AT_DATA || t == NTFS_AT_INDEX_ALLOC) &&
+        buf[off + 8] != 0u && buf[off + 9] == 0u) {
+      if (ntf_runlist_walk(fs, buf + off, free_it) != 0) {
+        return -1;
       }
     }
     off += len;
   }
+  return 0;
+}
+
+int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
+  UINT8 buf[NTFS_RECORD_SIZE];
+
+  if (rec < NTFS_FIRST_USER_RECORD || ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  if (ntf_record_release(fs, rec, 0) != 0) {
+    kputs("[NTFS] record runs cannot be decoded; release refused\n");
+    return -1;
+  }
+  if (ntf_record_release(fs, rec, 1) != 0) {
+    return -1;
+  }
   ntf_st16(buf + 0x16, 0u);
   return ntfs_record_write(fs, rec, buf);
 }
+

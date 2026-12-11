@@ -219,8 +219,12 @@ UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   return ~crc;
 }
 
-/* A one-entry manifest ("PUT 0 4 /a") and a header whose data region holds
- * those four bytes, so novu_apply_path() exercises the real apply loop. */
+/* A one-entry manifest ("PUT 0 <g_put_len> /a") and a header whose data
+ * region holds that payload, so novu_apply_path() exercises the real apply
+ * loop. g_put_len lets a case drive a payload too large for the free space
+ * that is left beside the backup bank. */
+static UINT32 g_put_len = 4u;
+
 INT32 novu_manifest_parse(const char *text, UINT32 len,
                           novus_manifest_entry_t *out, UINT32 cap) {
   (void)text; (void)len;
@@ -228,7 +232,7 @@ INT32 novu_manifest_parse(const char *text, UINT32 len,
   memset(&out[0], 0, sizeof(out[0]));
   out[0].op = NOVU_MANIFEST_PUT;
   out[0].off = 0u;
-  out[0].len = 4u;
+  out[0].len = g_put_len;
   out[0].dst_len = 2u;
   memcpy(out[0].dst, "/a", 3);
   return 1;
@@ -245,7 +249,7 @@ INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey, UINT64 cur_os_ver
   out_hdr->meta_offset = 0u;
   out_hdr->meta_len = 16u;
   out_hdr->data_offset = 128u;
-  out_hdr->data_len = 64u;
+  out_hdr->data_len = g_put_len;
   for (UINT32 i = 0; i < 8u; i++) out_hdr->patch_uuid_bin[i] = (UINT8)(i + 1u);
   return 0;
 }
@@ -354,6 +358,30 @@ int main(void) {
   /* 8. Only the writable system volume owns its packages. */
   CHECK(novu_apply_discard_package(NULL, "/updates/u1.novu") == NOVU_APPLY_EDENY);
   g_verify_ok = 1;
+
+  /* 9. A payload that cannot fit beside the bank is refused before the bank
+   *    is written. Writing a 256-block bank first and only then discovering
+   *    there is no room for the payload leaves the volume holding an undo
+   *    copy it can neither use nor free. 600 blocks total, 500 used: exactly
+   *    100 free, while the payload alone needs 102. */
+  reset(1, 0, 1);
+  g_put_len = 100u * NOVUSFS_BLOCK_SIZE;
+  CHECK(store("/updates/big.novu", g_put_len + NOVUSFS_BLOCK_SIZE) == 0);
+  CHECK(store("/filler", 142u * NOVUSFS_BLOCK_SIZE) == 0);
+  CHECK(novusfs_balloc_free_count(&backend) == 100u);
+  UINT64 before_big = used_blocks;
+  CHECK(novu_apply_path("/updates/big.novu") == NOVU_APPLY_EFULL);
+  CHECK(used_blocks == before_big);           /* the bank never landed */
+  CHECK(find("/.novusfs/update-1") == NULL);
+  CHECK(find("/a") == NULL);                  /* nor did the payload */
+  CHECK(find("/updates/big.novu") != NULL);   /* package stays retryable */
+
+  /* 10. The same payload with the filler gone fits bank plus payload, so the
+   *     update applies and the carrier is released. */
+  CHECK(drop("/filler") == 0);
+  CHECK(novu_apply_path("/updates/big.novu") == NOVU_APPLY_OK);
+  CHECK(find("/updates/big.novu") == NULL);
+  CHECK(find("/.novusfs/update-1") != NULL);
 
   printf("novu-bank-selftest: %u checks, %u failures\n", checks, failures);
   return failures == 0u ? 0 : 1;

@@ -4,7 +4,9 @@
  * Transfers are in 512-byte sectors through blkdev_read(); a bounce buffer
  * makes every access a whole hardware block, which is what 4Kn devices
  * need. No allocation: the node table is fixed and a directory is scanned
- * at most once.
+ * at most once. A directory holding more names than the table has slots is
+ * refused (readdir returns -1) rather than truncated, because a listing that
+ * silently stops half way reads exactly like a complete one.
  */
 #include "fat.h"
 
@@ -17,11 +19,20 @@ static UINT32 le32(const UINT8 *p) {
          ((UINT32)p[3] << 24);
 }
 
-static int str_eq(const char *a, const char *b) {
+/* FAT is a case-insensitive file system, so a typed component has to resolve
+ * whatever spelling the entry was created with: the same rule exFAT and NTFS
+ * already follow (fs/exfat/exfat.c fold()). Bytes outside ASCII are compared
+ * as they are - the 8.3 name space is OEM code page, not Unicode, and folding
+ * it without a code page table would be a guess. */
+static UINT8 fold(UINT8 c) {
+  return (c >= 'A' && c <= 'Z') ? (UINT8)(c - 'A' + 'a') : c;
+}
+
+static int str_ieq(const char *a, const char *b) {
   UINTN i = 0;
 
   for (;; i++) {
-    if (a[i] != b[i]) {
+    if (fold((UINT8)a[i]) != fold((UINT8)b[i])) {
       return 0;
     }
     if (a[i] == '\0') {
@@ -78,6 +89,82 @@ static UINT32 fat_next(fat_fs_t *fs, UINT32 clus) {
     return fs->eoc;
   }
   return le32(b) & 0x0FFFFFFFu;
+}
+
+/* Whether a FAT entry names a cluster that can actually be read next.
+ *
+ * The end-of-chain mark (>= eoc) is the normal stop. Two other things reach
+ * this function from real media: the bad-cluster mark, which is always exactly
+ * one below eoc, and a value left over from a torn update or a stale FAT that
+ * points somewhere past the last cluster of the volume. Neither is a cluster.
+ * A reader that keeps believing them computes an offset beyond the data area
+ * and asks the device for sectors that do not exist, so one damaged directory
+ * chain turns a listing into an I/O error instead of showing what survived.
+ *
+ * The bad mark never has to be tested for on its own: FAT32 tops out at
+ * 0x0FFFFFF5 clusters, so the highest cluster that can exist is 0x0FFFFFF6 and
+ * a bad mark of 0x0FFFFFF7 is always past max_cluster (FAT12/16 likewise). */
+static int chain_done(fat_fs_t *fs, UINT32 clus) {
+  return (clus < 2u || clus >= fs->eoc || clus > fs->max_cluster) ? 1 : 0;
+}
+
+/* How many distinct clusters a chain visits before it ends or repeats.
+ *
+ * A chain is a singly linked list whose nodes are the FAT entries, so a walk
+ * that only follows it has no way to notice a loop: a directory whose last
+ * cluster links back to an earlier one makes the scan read the same sectors
+ * for ever, and re-list the same files until the node table fills up. Floyd's
+ * algorithm finds the loop with two pointers and no extra memory, and its
+ * first step `mu` is exactly how much of the chain is still traversable, so a
+ * damaged chain is shown once instead of endlessly. A straight chain just
+ * counts to its end; the volume's cluster count bounds both walks. */
+static UINT32 chain_span(fat_fs_t *fs, UINT32 start) {
+  UINT32 slow;
+  UINT32 fast;
+  UINT32 steps;
+  UINT32 n;
+
+  if (chain_done(fs, start) != 0) {
+    return 0u;
+  }
+  slow = start;
+  fast = start;
+  for (steps = 0u; steps <= fs->cluster_count; steps++) {
+    slow = fat_next(fs, slow);
+    fast = fat_next(fs, fast);
+    if (chain_done(fs, fast) != 0) {
+      break; /* the chain ends: no loop */
+    }
+    fast = fat_next(fs, fast);
+    if (chain_done(fs, fast) != 0) {
+      break;
+    }
+    if (slow == fast) {
+      /* Inside the loop. Walk once more from the head to find where the loop
+       * starts, then once around it for its length. */
+      UINT32 mu = 0u;
+      UINT32 lam = 1u;
+
+      slow = start;
+      while (slow != fast && mu <= fs->cluster_count) {
+        slow = fat_next(fs, slow);
+        fast = fat_next(fs, fast);
+        mu++;
+      }
+      fast = fat_next(fs, slow);
+      while (fast != slow && lam <= fs->cluster_count) {
+        fast = fat_next(fs, fast);
+        lam++;
+      }
+      return mu + lam;
+    }
+  }
+  n = 0u;
+  while (chain_done(fs, start) == 0 && n <= fs->cluster_count) {
+    start = fat_next(fs, start);
+    n++;
+  }
+  return n;
 }
 
 static UINT64 cluster_offset(fat_fs_t *fs, UINT32 clus) {
@@ -145,6 +232,11 @@ int fat_mount(fat_fs_t *fs, blkdev_t *dev) {
   }
   data_secs = total - fs->data_start;
   clusters = data_secs / fs->sec_per_clus;
+  if (clusters == 0u) {
+    return -1; /* a data area with no cluster cannot hold a root directory */
+  }
+  fs->cluster_count = clusters;
+  fs->max_cluster = clusters + 1u; /* cluster numbers start at 2 */
   if (clusters < 4085u) {
     fs->fat_type = 12u;
     fs->eoc = 0x0FF8u;
@@ -178,23 +270,186 @@ void fat_unmount(fat_fs_t *fs) {
   }
 }
 
+/* Spell one 8.3 entry the way the media records it.
+ *
+ * The name is stored upper-cased, and the case it was created with lives in
+ * the VT-NTRes byte (offset 12): 0x08 lower-cases the base, 0x10 the
+ * extension. Every mainstream writer sets it (Windows, macOS, Linux vfat), so
+ * ignoring it shows "README.TXT" for the file the same stick shows as
+ * "readme.txt" everywhere else.
+ *
+ * A first byte of 0x05 stands for 0xE5: 0xE5 in that position would read as
+ * "deleted entry", so FAT escapes it. */
 static void decode_83(const UINT8 *e, char *out) {
   UINTN i;
   UINTN n = 0;
+  UINT8 ntres = e[12];
 
   for (i = 0; i < 8u && e[i] != ' '; i++) {
-    out[n++] = (char)e[i];
+    UINT8 c = (i == 0u && e[0] == 0x05u) ? 0xE5u : e[i];
+
+    if ((ntres & 0x08u) != 0u) {
+      c = fold(c);
+    }
+    out[n++] = (char)c;
   }
   if (e[8] != ' ') {
     out[n++] = '.';
     for (i = 8; i < 11u && e[i] != ' '; i++) {
-      out[n++] = (char)e[i];
+      UINT8 c = e[i];
+
+      if ((ntres & 0x10u) != 0u) {
+        c = fold(c);
+      }
+      out[n++] = (char)c;
     }
   }
   out[n] = '\0';
 }
 
-/* Returns 1 when the 0x00 end-of-directory marker is reached. */
+/* ---- VFAT long names --------------------------------------------------- */
+
+static void lfn_reset(fat_fs_t *fs) {
+  fs->lfn_seq = 0u;
+  fs->lfn_next = 0u;
+  fs->lfn_have = 0u;
+  fs->lfn_sum = 0u;
+}
+
+/* The 11-byte short name a long-name run belongs to, hashed the way the VFAT
+ * spec says: a rotated one-bit sum. It is the only thing that ties a fragment
+ * chain to its file, so a run left behind by a delete is not pasted onto
+ * whatever entry follows it. */
+static UINT8 lfn_sum_of(const UINT8 *raw) {
+  UINT8 sum = 0u;
+  UINTN i;
+
+  for (i = 0; i < 11u; i++) {
+    sum = (UINT8)((((sum & 1u) != 0u) ? 0x80u : 0u) + (sum >> 1) + raw[i]);
+  }
+  return sum;
+}
+
+/* One fragment carries 13 UTF-16 units: 5 + 6 + 2, skipping the bytes that
+ * hold the sequence number, attributes and checksum. */
+static void lfn_store(fat_fs_t *fs, const UINT8 *e, UINT32 seq) {
+  static const UINT8 at[3]  = { 1u, 14u, 28u };
+  static const UINT8 cnt[3] = { 5u, 6u, 2u };
+  UINT32 k = (seq - 1u) * 13u;
+  UINTN  i;
+  UINTN  j;
+
+  for (i = 0; i < 3u; i++) {
+    for (j = 0; j < cnt[i]; j++, k++) {
+      fs->lfn_chars[k] = (UINT16)((UINT16)e[at[i] + j * 2u] |
+                                  ((UINT16)e[at[i] + j * 2u + 1u] << 8));
+    }
+  }
+}
+
+static void lfn_take(fat_fs_t *fs, const UINT8 *e) {
+  UINT32 seq = (UINT32)(e[0] & 0x1Fu);
+  UINTN  i;
+
+  if (seq == 0u || seq > (FAT_LFN_CHARS + 12u) / 13u) {
+    lfn_reset(fs); /* impossible fragment count: nothing to trust */
+    return;
+  }
+  if ((e[0] & 0x40u) != 0u) {
+    /* The highest-numbered fragment is the one written first: a run starts
+     * here. Anything still half-collected is abandoned. */
+    for (i = 0; i < FAT_LFN_UNITS; i++) {
+      fs->lfn_chars[i] = 0xFFFFu;
+    }
+    fs->lfn_seq = (UINT8)seq;
+    fs->lfn_sum = e[13];
+    fs->lfn_have = 0u;
+  } else if (fs->lfn_seq == 0u || seq != (UINT32)fs->lfn_next ||
+             e[13] != fs->lfn_sum) {
+    lfn_reset(fs); /* out of order or from another run */
+    return;
+  }
+  lfn_store(fs, e, seq);
+  fs->lfn_have++;
+  fs->lfn_next = (UINT8)(seq - 1u);
+}
+
+/* Convert the collected run to UTF-8. Returns the byte count, or -1 when the
+ * name does not fit one node slot (FAT_NAME_MAX bytes). */
+static int lfn_text(fat_fs_t *fs, char *out, UINTN cap) {
+  UINTN  n = 0;
+  UINT32 i;
+
+  for (i = 0; i < FAT_LFN_UNITS; i++) {
+    UINT32 cp = fs->lfn_chars[i];
+
+    if (cp == 0x0000u || cp == 0xFFFFu) {
+      break; /* terminator, or the padding after it */
+    }
+    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1u < FAT_LFN_UNITS &&
+        fs->lfn_chars[i + 1u] >= 0xDC00u && fs->lfn_chars[i + 1u] <= 0xDFFFu) {
+      cp = 0x10000u + ((cp - 0xD800u) << 10) +
+           ((UINT32)fs->lfn_chars[i + 1u] - 0xDC00u);
+      i++;
+    } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+      cp = 0xFFFDu; /* lone surrogate: keep a printable placeholder */
+    }
+    if (cp < 0x80u) {
+      if (n + 1u > cap) {
+        return -1;
+      }
+      out[n++] = (char)cp;
+    } else if (cp < 0x800u) {
+      if (n + 2u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xC0u | (cp >> 6));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+      if (n + 3u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xE0u | (cp >> 12));
+      out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    } else {
+      if (n + 4u > cap) {
+        return -1;
+      }
+      out[n++] = (char)(0xF0u | (cp >> 18));
+      out[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+      out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+      out[n++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+  }
+  if (n == 0u) {
+    return -1;
+  }
+  out[n] = '\0';
+  return (int)n;
+}
+
+/* Name of a short entry, preferring the long-name run in front of it. A run
+ * is only believed when every fragment arrived, in order, and its checksum
+ * matches this entry's 8.3 name - the same rule Windows applies when it
+ * decides a stray fragment chain belongs to nobody. */
+static int lfn_name(fat_fs_t *fs, const UINT8 *e, char *out) {
+  if (fs->lfn_seq == 0u || fs->lfn_have != fs->lfn_seq ||
+      lfn_sum_of(e) != fs->lfn_sum) {
+    return 0;
+  }
+  return lfn_text(fs, out, FAT_NAME_MAX) > 0 ? 1 : 0;
+}
+
+/* Returns 1 when the 0x00 end-of-directory marker is reached, 0 to keep
+ * scanning, and -1 when the node table has no room left for another entry.
+ *
+ * The table is the only place a name can live (inode numbers are indices into
+ * it), so a full table is the end of what this reader can describe. Dropping
+ * the rest and returning success made `ls` show the first 126 names of a
+ * 200-file directory with exit code 0 and `cp -r` copy 126 files of 200.
+ * FAT keeps a fixed table because an inode number is its index; exFAT, which
+ * has the same property, now grows its table on the heap instead. */
 static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   UINTN i;
 
@@ -202,20 +457,33 @@ static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
     const UINT8 *e = sec + i * 32u;
     UINT32 clus;
     UINT32 ino;
-    char   name[13];
+    char   name[FAT_NAME_MAX + 1u];
 
     if (e[0] == 0x00u) {
+      lfn_reset(fs);
       return 1;
     }
-    if (e[0] == 0xE5u || e[0] == '.') {
+    if (e[0] == 0xE5u) {
+      lfn_reset(fs); /* deleted, whether or not it was a long-name fragment */
       continue;
     }
-    if ((e[11] & 0x08u) != 0u || (e[11] & 0x0Fu) == 0x0Fu) {
-      continue; /* volume label or long-name fragment */
-    }
-    decode_83(e, name);
-    if (name[0] == '\0' || fs->used_nodes >= FAT_MAX_NODES) {
+    if ((e[11] & 0x3Fu) == 0x0Fu) {
+      lfn_take(fs, e);
       continue;
+    }
+    if ((e[11] & 0x08u) != 0u || e[0] == '.') {
+      lfn_reset(fs); /* volume label, or the directory's own "." / ".." */
+      continue;
+    }
+    if (lfn_name(fs, e, name) == 0) {
+      decode_83(e, name);
+    }
+    lfn_reset(fs);
+    if (name[0] == '\0') {
+      continue; /* an all-space 8.3 field is not a name */
+    }
+    if (fs->used_nodes >= FAT_MAX_NODES) {
+      return -1; /* table full; see the note above */
     }
     clus = (UINT32)le16(e + 26);
     if (fs->fat_type == 32u) {
@@ -240,10 +508,37 @@ static int scan_sector(fat_fs_t *fs, UINT32 dir, const UINT8 *sec) {
   return 0;
 }
 
+/* Undo the nodes a failed scan appended. A retry has to start from the same
+ * table it would have started from, or every file the prefix named is added a
+ * second time and the listing shows it twice. */
+static void scan_rollback(fat_fs_t *fs, UINT32 dir, UINT32 mark) {
+  while (fs->used_nodes > mark) {
+    fs->used_nodes--;
+    memset(&fs->nodes[fs->used_nodes], 0, sizeof(fs->nodes[0]));
+  }
+  fs->nodes[dir].scanned = 0u; /* let a later call try again */
+}
+
+/* Report a directory this reader cannot describe in full, then undo it.
+ * The log is capped: one big directory asked for by `ls`, `find` and a shell
+ * completion would otherwise print the same line for every call. */
+static int scan_refused(fat_fs_t *fs, UINT32 dir, UINT32 mark) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[FAT] node table full; directory listing refused\n");
+  }
+  scan_rollback(fs, dir, mark);
+  return -1;
+}
+
 static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
   UINT8  sec[512];
   UINT32 clus;
   UINT32 s;
+  UINT32 span;
+  UINT32 mark;
 
   if (dir == 0u || dir >= FAT_MAX_NODES || !fs->nodes[dir].used ||
       !fs->nodes[dir].is_dir) {
@@ -253,28 +548,53 @@ static int fat_scan_dir(fat_fs_t *fs, UINT32 dir) {
     return 0; /* already materialised */
   }
   fs->nodes[dir].scanned = 1u; /* set first: a cycle cannot recurse */
+  mark = fs->used_nodes;
+  lfn_reset(fs);               /* no fragment run may leak across directories */
   if (fs->fat_type != 32u && fs->nodes[dir].first_cluster == 0u) {
     for (s = 0; s < fs->root_dir_sectors; s++) {
+      int rc;
+
       if (dev_read_bytes(fs, (UINT64)(fs->root_dir_start + s) * 512u,
                          sec, sizeof(sec)) != 0) {
+        scan_rollback(fs, dir, mark);
         return -1;
       }
-      if (scan_sector(fs, dir, sec) != 0) {
+      rc = scan_sector(fs, dir, sec);
+      if (rc < 0) {
+        return scan_refused(fs, dir, mark);
+      }
+      if (rc != 0) {
         break;
       }
     }
     return 0;
   }
   clus = fs->nodes[dir].first_cluster;
-  while (clus >= 2u && clus < fs->eoc) {
+  /* No chain is longer than the volume has clusters, and the distinct clusters
+   * of a chain that loops back on itself is what can still be shown. Without
+   * this bound a FAT that links a directory onto an earlier cluster - the shape
+   * a half-finished repair leaves behind - spins here forever, because a cyclic
+   * chain never reaches an end-of-directory marker. */
+  span = chain_span(fs, clus);
+  while (span != 0u && chain_done(fs, clus) == 0) {
     int ended = 0;
 
+    span--;
     for (s = 0; s < fs->sec_per_clus; s++) {
+      int rc;
+
       if (dev_read_bytes(fs, cluster_offset(fs, clus) + (UINT64)s * 512u,
                          sec, sizeof(sec)) != 0) {
+        /* Leave the directory unscanned, and drop what the prefix collected:
+         * reporting it as the whole directory hides every later file. */
+        scan_rollback(fs, dir, mark);
         return -1;
       }
-      if (scan_sector(fs, dir, sec) != 0) {
+      rc = scan_sector(fs, dir, sec);
+      if (rc < 0) {
+        return scan_refused(fs, dir, mark);
+      }
+      if (rc != 0) {
         ended = 1;
         break;
       }
@@ -298,7 +618,7 @@ UINT32 fat_lookup(fat_fs_t *fs, UINT32 dir, const char *name) {
   }
   for (i = 1; i < fs->used_nodes; i++) {
     if (fs->nodes[i].used && fs->nodes[i].parent == dir &&
-        str_eq(fs->nodes[i].name, name)) {
+        str_ieq(fs->nodes[i].name, name)) {
       return i;
     }
   }
@@ -338,6 +658,7 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   UINT64  skip = off;
   UINT32  clus;
   UINT32  clus_bytes;
+  UINT32  guard;
   UINTN   done = 0;
 
   if (fs == NULL || ino == 0u || ino >= fs->used_nodes ||
@@ -352,9 +673,13 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   }
   clus = fs->nodes[ino].first_cluster;
   clus_bytes = fs->sec_per_clus * 512u;
-  while (done < len && clus >= 2u && clus < fs->eoc) {
+  /* Same bound as the directory walk: a chain cannot be longer than the
+   * volume, so a cycle ends the read instead of repeating clusters. */
+  guard = fs->cluster_count;
+  while (done < len && guard != 0u && chain_done(fs, clus) == 0) {
     UINTN chunk;
 
+    guard--;
     if (skip >= (UINT64)clus_bytes) {
       skip -= clus_bytes;
       clus = fat_next(fs, clus);

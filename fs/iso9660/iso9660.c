@@ -3,6 +3,11 @@
  */
 #include "iso9660.h"
 
+/* One line per boot per failure kind: a caller (shell `ls`, the installer)
+ * may retry a damaged directory many times, and a disc that cannot be read
+ * must not flood the serial log. */
+static UINT32 iso_reported;
+
 static UINT32 le32(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
          ((UINT32)p[3] << 24);
@@ -63,7 +68,14 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
   fs->spb = blkdev_sectors_per_block(dev);
-  if (fs->spb == 0u || fs->spb > BLKDEV_BLOCK_MAX / 512u) {
+  /* Every extent is addressed in 2048-byte logical sectors, and
+   * dev_read_bytes() rounds a byte offset down to a device block with a
+   * bit mask - which is only "round down" when the block is a power of two
+   * number of 512-byte sectors. A three-sector block would silently read a
+   * block that is not the one holding the bytes asked for. */
+  if (fs->spb == 0u || (fs->spb & (fs->spb - 1u)) != 0u ||
+      fs->spb > BLKDEV_BLOCK_MAX / 512u) {
+    kputs("[ISO9660] device block size is not a power-of-two multiple of 512\n");
     return -1;
   }
   for (lba = 16u; lba < 48u; lba++) {
@@ -101,8 +113,10 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   fs->nodes[ISO9660_ROOT_INO].used = 1u;
   fs->nodes[ISO9660_ROOT_INO].is_dir = 1u;
   fs->nodes[ISO9660_ROOT_INO].parent = 0u;
-  fs->nodes[ISO9660_ROOT_INO].lba = fs->root_lba;
-  fs->nodes[ISO9660_ROOT_INO].size = fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].ext_lba[0] = fs->root_lba;
+  fs->nodes[ISO9660_ROOT_INO].ext_size[0] = fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].size = (UINT64)fs->root_size;
+  fs->nodes[ISO9660_ROOT_INO].nextents = 1u;
   fs->nodes[ISO9660_ROOT_INO].name[0] = '\0';
   fs->mounted = 1u;
   return 0;
@@ -115,18 +129,69 @@ void iso9660_unmount(iso9660_fs_t *fs) {
   }
 }
 
-/* Decode a directory record's identifier. Joliet uses UCS-2BE; non-ASCII
- * characters are rendered as '?' because the VFS ABI is byte-oriented. */
+/* Encode one code point as UTF-8 into `out`, which has room for four bytes.
+ * Returns the byte count. */
+static UINT32 utf8_put(char *out, UINT32 cp) {
+  if (cp < 0x80u) {
+    out[0] = (char)cp;
+    return 1u;
+  }
+  if (cp < 0x800u) {
+    out[0] = (char)(0xC0u | (cp >> 6));
+    out[1] = (char)(0x80u | (cp & 0x3Fu));
+    return 2u;
+  }
+  if (cp < 0x10000u) {
+    out[0] = (char)(0xE0u | (cp >> 12));
+    out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[2] = (char)(0x80u | (cp & 0x3Fu));
+    return 3u;
+  }
+  out[0] = (char)(0xF0u | (cp >> 18));
+  out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+  out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+  out[3] = (char)(0x80u | (cp & 0x3Fu));
+  return 4u;
+}
+
+/* Decode a directory record's identifier. Joliet stores UCS-2BE, which is
+ * re-encoded as UTF-8 because that is what the VFS ABI and every string the
+ * kernel draws use: "中文.txt" used to list as "??.txt", so the file could
+ * not be typed at a prompt and a lookup for its real name missed it. A name
+ * longer than the VFS limit is cut on a code point boundary, and an unpaired
+ * surrogate becomes U+FFFD, so a damaged name still lists. ISO 9660 primary
+ * names are d-characters and stay byte-for-byte. */
 static void decode_name(iso9660_fs_t *fs, const UINT8 *id, UINT32 len,
                         char *out) {
   UINT32 i;
   UINT32 n = 0;
 
   if (fs->joliet != 0u) {
-    for (i = 0; i + 1u < len && n + 1u < VFS_NAME_MAX; i += 2u) {
-      out[n++] = (id[i] == 0u && id[i + 1u] < 0x80u)
-                     ? (char)id[i + 1u]
-                     : '?';
+    for (i = 0; i + 1u < len; i += 2u) {
+      UINT32 cp = ((UINT32)id[i] << 8) | (UINT32)id[i + 1u];
+      char   enc[4];
+      UINT32 need;
+      UINT32 k;
+
+      if (cp >= 0xD800u && cp <= 0xDBFFu && i + 3u < len) {
+        UINT32 lo = ((UINT32)id[i + 2u] << 8) | (UINT32)id[i + 3u];
+
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+          i += 2u;
+        } else {
+          cp = 0xFFFDu;
+        }
+      } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+        cp = 0xFFFDu;
+      }
+      need = utf8_put(enc, cp);
+      if (n + need > VFS_NAME_MAX - 1u) {
+        break; /* no room for the whole code point: stop on a boundary */
+      }
+      for (k = 0; k < need; k++) {
+        out[n++] = enc[k];
+      }
     }
   } else {
     for (i = 0; i < len && n + 1u < VFS_NAME_MAX; i++) {
@@ -137,6 +202,12 @@ static void decode_name(iso9660_fs_t *fs, const UINT8 *id, UINT32 len,
   if (n >= 2u && out[n - 2u] == ';' && out[n - 1u] == '1') {
     n -= 2u;
   }
+  /* A primary name with no extension is "README.;1": dropping the version
+   * leaves a trailing dot, and a lookup for "README" then missed the file.
+   * Joliet keeps whatever the disc builder wrote, dots included. */
+  if (fs->joliet == 0u && n > 1u && out[n - 1u] == '.') {
+    n--;
+  }
   out[n] = '\0';
 }
 
@@ -145,6 +216,9 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   UINT32 lba;
   UINT32 total;
   UINT32 s;
+  UINT32 mark;
+  UINT32 pending = 0u; /* node still collecting multi-extent records */
+  int    rc = 0;
 
   if (dir == 0u || dir >= ISO9660_MAX_NODES || !fs->nodes[dir].used ||
       !fs->nodes[dir].is_dir) {
@@ -153,17 +227,18 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   if (fs->nodes[dir].scanned != 0u) {
     return 0;
   }
-  fs->nodes[dir].scanned = 1u;
-  lba = fs->nodes[dir].lba;
-  total = (fs->nodes[dir].size + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+  mark = fs->used_nodes;
+  lba = fs->nodes[dir].ext_lba[0];
+  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
   if (total == 0u) {
     total = 1u;
   }
-  for (s = 0; s < total; s++) {
+  for (s = 0; s < total && rc == 0; s++) {
     UINT32 off = 0;
 
     if (read_sector(fs, lba + s, sec) != 0) {
-      return -1;
+      rc = -1;
+      break;
     }
     while (off + 33u <= ISO9660_SECTOR) {
       UINT32       rec = sec[off];
@@ -178,11 +253,16 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       if (rec == 0u) {
         break; /* rest of this sector is padding */
       }
+      /* A record that runs past the sector, or one shorter than the fixed
+       * header, means the directory is damaged. Stopping here and reporting
+       * success would hand the caller a listing that looks complete. */
       if (rec < 33u || off + rec > ISO9660_SECTOR) {
+        rc = -1;
         break;
       }
       nlen = sec[off + 32u];
-      if (off + 33u + nlen > ISO9660_SECTOR) {
+      if (nlen == 0u || off + 33u + nlen > ISO9660_SECTOR) {
+        rc = -1;
         break;
       }
       if (nlen == 1u && (sec[off + 33u] == 0x00u ||
@@ -194,26 +274,92 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       size = le32(sec + off + 10u);
       flags = sec[off + 25u];
       decode_name(fs, sec + off + 33u, nlen, name);
-      if (name[0] != '\0' && fs->used_nodes < ISO9660_MAX_NODES) {
-        ino = fs->used_nodes++;
-        nd = &fs->nodes[ino];
-        nd->used = 1u;
-        nd->parent = dir;
-        nd->lba = extent;
-        nd->size = size;
-        nd->is_dir = (UINT8)((flags & 0x02u) != 0u);
-        nd->scanned = 0u;
-        {
-          UINTN k;
-          for (k = 0; k + 1u < sizeof(nd->name) && name[k] != '\0'; k++) {
-            nd->name[k] = name[k];
-          }
-          nd->name[k] = '\0';
+      if (name[0] == '\0') {
+        rc = -1;
+        break;
+      }
+      if (pending != 0u) {
+        /* The record after one with flag 0x80 continues the same file: same
+         * name, next extent. Anything else means the pair was torn, and the
+         * file the first record described is missing its tail. */
+        nd = &fs->nodes[pending];
+        if ((flags & 0x02u) != 0u) {
+          rc = -1;
+          break;
         }
+        if (!str_eq(nd->name, name)) {
+          rc = -1;
+          break;
+        }
+        if (nd->nextents >= ISO9660_MAX_EXTENTS) {
+          rc = -3;
+          break;
+        }
+        nd->ext_lba[nd->nextents] = extent;
+        nd->ext_size[nd->nextents] = size;
+        nd->nextents++;
+        nd->size += (UINT64)size;
+        if ((flags & 0x80u) == 0u) {
+          pending = 0u;
+        }
+        off += rec;
+        continue;
+      }
+      if (fs->used_nodes >= ISO9660_MAX_NODES) {
+        rc = -2;
+        break;
+      }
+      ino = fs->used_nodes++;
+      nd = &fs->nodes[ino];
+      nd->used = 1u;
+      nd->parent = dir;
+      nd->ext_lba[0] = extent;
+      nd->ext_size[0] = size;
+      nd->size = (UINT64)size;
+      nd->nextents = 1u;
+      nd->is_dir = (UINT8)((flags & 0x02u) != 0u);
+      nd->scanned = 0u;
+      {
+        UINTN k;
+        for (k = 0; k + 1u < sizeof(nd->name) && name[k] != '\0'; k++) {
+          nd->name[k] = name[k];
+        }
+        nd->name[k] = '\0';
+      }
+      if ((flags & 0x80u) != 0u) {
+        /* Directories are never split; a 0x80 on one is a broken record. */
+        if (nd->is_dir != 0u) {
+          rc = -1;
+          break;
+        }
+        pending = ino;
       }
       off += rec;
     }
   }
+  if (pending != 0u && rc == 0) {
+    rc = -1; /* the multi-extent chain ran off the end of the directory */
+  }
+  if (rc != 0) {
+    /* A half-read directory is not a directory. Roll back every node this
+     * attempt created and leave the directory unscanned, so the next lookup
+     * re-reads it from the disc instead of answering from a truncated
+     * listing for the rest of the boot. */
+    UINT32 i;
+
+    for (i = mark; i < fs->used_nodes; i++) {
+      memset(&fs->nodes[i], 0, sizeof(fs->nodes[i]));
+    }
+    fs->used_nodes = mark;
+    if (iso_reported < 8u) {
+      iso_reported++;
+      kputs(rc == -2 ? "[ISO9660] node table full, directory listing rejected\n"
+           : rc == -3 ? "[ISO9660] multi-extent file longer than the extent table\n"
+                      : "[ISO9660] directory record damaged, listing rejected\n");
+    }
+    return -1;
+  }
+  fs->nodes[dir].scanned = 1u;
   return 0;
 }
 
@@ -254,7 +400,7 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
     return -1;
   }
   if (size != NULL) {
-    *size = fs->nodes[ino].is_dir ? 0u : (UINT64)fs->nodes[ino].size;
+    *size = fs->nodes[ino].is_dir ? 0u : fs->nodes[ino].size;
   }
   if (mode != NULL) {
     *mode = fs->nodes[ino].is_dir ? VFS_MODE_DIR : VFS_MODE_FILE;
@@ -264,19 +410,44 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 
 INT64 iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                    UINT32 len) {
+  iso9660_node_t *nd;
+  UINT8  *out = (UINT8 *)buf;
+  UINT64  skip;
+  UINT32  done = 0u;
+  UINT32  i;
+
   if (fs == NULL || ino == 0u || ino >= fs->used_nodes ||
       !fs->nodes[ino].used || fs->nodes[ino].is_dir || buf == NULL) {
     return -1;
   }
-  if (off >= (UINT64)fs->nodes[ino].size) {
+  nd = &fs->nodes[ino];
+  if (off >= nd->size) {
     return 0;
   }
-  if ((UINT64)len > (UINT64)fs->nodes[ino].size - off) {
-    len = (UINT32)((UINT64)fs->nodes[ino].size - off);
+  if ((UINT64)len > nd->size - off) {
+    len = (UINT32)(nd->size - off);
   }
-  if (dev_read_bytes(fs, (UINT64)fs->nodes[ino].lba * ISO9660_SECTOR + off,
-                     buf, len) != 0) {
-    return -1;
+  /* A file split over several records reads as one stream: walk the extents
+   * until the byte range asked for is covered. */
+  skip = off;
+  for (i = 0; i < nd->nextents && done < len; i++) {
+    UINT64 elen = (UINT64)nd->ext_size[i];
+    UINT32 chunk;
+
+    if (skip >= elen) {
+      skip -= elen;
+      continue;
+    }
+    chunk = (UINT32)(elen - skip);
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    if (dev_read_bytes(fs, (UINT64)nd->ext_lba[i] * ISO9660_SECTOR + skip,
+                       out + done, chunk) != 0) {
+      return -1;
+    }
+    done += chunk;
+    skip = 0u;
   }
-  return (INT64)len;
+  return (INT64)done;
 }

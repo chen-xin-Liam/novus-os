@@ -170,28 +170,9 @@ static UINT32 fmt_finish(UINT8 *rec, UINT32 off) {
 
 /* Enough of the Unicode uppercase table for the names Novus writes. ntfs-3g
  * validates the $UpCase file, so a pure identity table is rejected even
- * though it is monotonic. */
-static UINT16 fmt_upcase(UINT16 c) {
-  if (c >= 'a' && c <= 'z') {
-    return (UINT16)(c - 0x20u);
-  }
-  if (c >= 0xE0u && c <= 0xFEu && c != 0xF7u) {
-    return (UINT16)(c - 0x20u);
-  }
-  if (c == 0xFFu) {
-    return 0x178u;
-  }
-  if (c >= 0x3B1u && c <= 0x3C9u) {
-    return c == 0x3C2u ? 0x3A3u : (UINT16)(c - 0x20u);
-  }
-  if (c >= 0x430u && c <= 0x44Fu) {
-    return (UINT16)(c - 0x20u);
-  }
-  if (c >= 0x450u && c <= 0x45Fu) {
-    return (UINT16)(c - 0x50u);
-  }
-  return c;
-}
+ * though it is monotonic. The mapping itself lives in ntf_upcase_fallback()
+ * because the reader applies the same one when a volume has no table. */
+static UINT16 fmt_upcase(UINT16 c) { return (UINT16)ntf_upcase_fallback(c); }
 
 int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   UINT64 cluster_count;

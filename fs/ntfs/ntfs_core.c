@@ -35,26 +35,37 @@ int ntf_write_clusters(ntfs_fs_t *fs, UINT64 lcn, UINT64 count,
   return blkdev_write(fs->dev, sector, (UINTN)sectors, buf);
 }
 
-static void ntf_fixup_read(UINT8 *rec, UINT32 size) {
+/* Undo the update-sequence array of one MFT record.
+ *
+ * Each sector of an NTFS record ends with the record's sequence number; the
+ * two bytes it displaced live in the USA array. Reading has to compare the
+ * last two bytes of every sector against that number and then put the saved
+ * bytes back. This used to compare the *array entries* against it instead -
+ * so the comparison failed on every record the driver itself wrote (the
+ * array holds the displaced bytes, not the number), the function returned
+ * early, and no sector was ever restored. Nothing detected a torn record,
+ * and sector-end bytes stayed as the sequence number. */
+static int ntf_fixup_read(UINT8 *rec, UINT32 size) {
   UINT16 usa_off = ntf_le16(rec + 4);
   UINT16 usa_cnt = ntf_le16(rec + 6);
   UINT16 usn;
   UINT32 i;
 
   if (usa_off == 0u || usa_cnt < 2u || (UINT32)usa_off + 2u * usa_cnt > size) {
-    return;
+    return -1;
   }
   usn = ntf_le16(rec + usa_off);
   for (i = 1u; i < usa_cnt; i++) {
     UINT32 at = i * NTFS_SECTOR_SIZE;
     if (at > size) {
-      break;
+      return -1;
     }
-    if (ntf_le16(rec + usa_off + 2u * i) != usn) {
-      return;
+    if (ntf_le16(rec + at - 2u) != usn) {
+      return -1;
     }
-    ntf_st16(rec + at - 2u, usn);
+    ntf_st16(rec + at - 2u, ntf_le16(rec + usa_off + 2u * i));
   }
+  return 0;
 }
 
 void ntf_fixup_encode(UINT8 *rec, UINT32 size) {
@@ -82,6 +93,86 @@ UINT32 ntf_record_from_ref(UINT64 ref) { return (UINT32)(ref & 0xFFFFFFFFFFFFull
 
 UINT64 ntf_ref_make(UINT32 rec, UINT16 seq) {
   return (UINT64)rec | ((UINT64)seq << 48);
+}
+
+UINT32 ntf_upcase_fallback(UINT32 c) {
+  if (c >= 'a' && c <= 'z') {
+    return c - 0x20u;
+  }
+  if (c >= 0xE0u && c <= 0xFEu && c != 0xF7u) {
+    return c - 0x20u;
+  }
+  if (c == 0xFFu) {
+    return 0x178u;
+  }
+  if (c >= 0x3B1u && c <= 0x3C9u) {
+    return c == 0x3C2u ? 0x3A3u : c - 0x20u;
+  }
+  if (c >= 0x430u && c <= 0x44Fu) {
+    return c - 0x20u;
+  }
+  if (c >= 0x450u && c <= 0x45Fu) {
+    return c - 0x50u;
+  }
+  return c;
+}
+
+/* Read $UpCase (MFT record 10, $DATA) into the session. Every NTFS name
+ * comparison is defined on this table, so the driver has to have it: with
+ * nothing but byte comparison "README.TXT" and "readme.txt" were different
+ * files, and creating the second spelling put two entries in one directory.
+ *
+ * A volume with no readable table is not refused - the fallback fold covers
+ * the names the formatter writes - but the mount says so once. */
+static void ntf_load_upcase(ntfs_fs_t *fs) {
+  ntfs_attr_t at;
+  UINT16     *tab;
+  UINT32      want = NTF_UPCASE_BYTES;
+  UINT32      got;
+
+  fs->upcase = NULL;
+  fs->upcase_ok = 0u;
+  if (ntfs_attr_load(fs, NTFS_UPCASE_RECORD, NTFS_AT_DATA, &at) != 0) {
+    kputs("[NTFS] $UpCase missing; names fold ASCII only\n");
+    return;
+  }
+  tab = (UINT16 *)kmalloc(want);
+  if (tab == NULL) {
+    if (!at.non_resident) {
+      kfree(at.value);
+      at.value = NULL;
+    }
+    kputs("[NTFS] $UpCase: out of memory; names fold ASCII only\n");
+    return;
+  }
+  if (at.non_resident) {
+    got = (at.data_size < (UINT64)want) ? (UINT32)at.data_size : want;
+    if (got < 2u ||
+        ntf_run_read(fs, at.runs, at.n_runs, 0u, tab, got) != 0) {
+      kfree(tab);
+      kputs("[NTFS] $UpCase unreadable; names fold ASCII only\n");
+      return;
+    }
+  } else {
+    got = (at.value_len < want) ? at.value_len : want;
+    if (got < 2u) {
+      kfree(at.value);
+      at.value = NULL;
+      kfree(tab);
+      kputs("[NTFS] $UpCase empty; names fold ASCII only\n");
+      return;
+    }
+    memcpy(tab, at.value, got);
+    kfree(at.value);
+    at.value = NULL;
+  }
+  /* kmalloc zeroes, and a zero entry means "no mapping" below, so a table
+   * that stops short behaves like the shorter table it is. */
+  fs->upcase = tab;
+  fs->upcase_ok = (UINT8)(got >= want ? 1u : 0u);
+  if (fs->upcase_ok == 0u) {
+    kputs("[NTFS] $UpCase short; missing entries fold ASCII\n");
+  }
 }
 
 /* Resolve an MFT record number to its byte offset through the $MFT runs. */
@@ -124,7 +215,12 @@ int ntfs_record_read(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
   if (memcmp(buf, "FILE", 4) != 0) {
     return -1;
   }
-  ntf_fixup_read(buf, fs->mft_record_size);
+  /* A record whose sectors do not carry the same sequence number is a torn
+   * write. Reporting it as an I/O error is what lets the caller say so
+   * instead of indexing names out of a half-written record. */
+  if (ntf_fixup_read(buf, fs->mft_record_size) != 0) {
+    return -1;
+  }
   return 0;
 }
 
@@ -331,17 +427,27 @@ int ntf_run_read(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
           UINT64 sector = lcn * fs->sectors_per_cluster +
                           coff / NTFS_SECTOR_SIZE;
           UINT32 bytes = chunk;
-          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
-              (bytes % NTFS_SECTOR_SIZE) != 0u) {
-            UINT8 tmp[NTFS_CLUSTER_SIZE];
-            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
-            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
-              return -1;
+          UINT32 shift = (UINT32)(coff % NTFS_SECTOR_SIZE);
+          if (shift != 0u || (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8  tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n;
+
+            /* One bounce buffer of NTFS_CLUSTER_SIZE bytes holds at most
+             * sizeof(tmp) - shift usable bytes. The request may be larger:
+             * a single 20 KiB read over one run has shift 0 but rounds to
+             * 40 sectors, which used to fail the `n * 512 > sizeof(tmp)`
+             * check and return -1 - any read whose length was not a
+             * multiple of 512 and larger than 4 KiB failed outright.
+             * Clamp the step and let the loop continue. */
+            if (bytes > (UINT32)sizeof(tmp) - shift) {
+              bytes = (UINT32)sizeof(tmp) - shift;
+              chunk = bytes;
             }
+            n = (shift + bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
             if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }
-            memcpy(dst + done, tmp + (coff % NTFS_SECTOR_SIZE), bytes);
+            memcpy(dst + done, tmp + shift, bytes);
           } else if (blkdev_read(fs->dev, sector,
                                  bytes / NTFS_SECTOR_SIZE, dst + done) != 0) {
             return -1;
@@ -387,17 +493,22 @@ int ntf_run_write(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
           UINT64 sector = lcn * fs->sectors_per_cluster +
                           coff / NTFS_SECTOR_SIZE;
           UINT32 bytes = chunk;
-          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
-              (bytes % NTFS_SECTOR_SIZE) != 0u) {
-            UINT8 tmp[NTFS_CLUSTER_SIZE];
-            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
-            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
-              return -1;
+          UINT32 shift = (UINT32)(coff % NTFS_SECTOR_SIZE);
+          if (shift != 0u || (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8  tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n;
+
+            /* Same clamp as the read path: a write longer than one bounce
+             * buffer must go out in several steps, not fail. */
+            if (bytes > (UINT32)sizeof(tmp) - shift) {
+              bytes = (UINT32)sizeof(tmp) - shift;
+              chunk = bytes;
             }
+            n = (shift + bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
             if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }
-            memcpy(tmp + (coff % NTFS_SECTOR_SIZE), src + done, bytes);
+            memcpy(tmp + shift, src + done, bytes);
             if (blkdev_write(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }
@@ -486,6 +597,440 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   return (int)len;
 }
 
+/* One line per cause, capped, for the non-resident write path below. */
+static void ntf_data_log(const char *why) {
+  static UINT32 reported;
+  static const char *last;
+
+  if (reported >= 8u) {
+    return;
+  }
+  if (last == why) {
+    return;
+  }
+  last = why;
+  reported++;
+  kputs("[NTFS] non-resident write incomplete: ");
+  kputs(why);
+  kputs("\n");
+}
+
+static UINT32 ntf_rec_align8(UINT32 v) { return (v + 7u) & ~7u; }
+
+/* Bytes needed for one runlist length field. */
+static UINT32 ntf_run_len_bytes(UINT64 v) {
+  UINT32 n = 1u;
+
+  while (n < 8u && (v >> (8u * n)) != 0u) {
+    n++;
+  }
+  return n;
+}
+
+/* Bytes needed for a signed runlist offset (two's complement, sign extended). */
+static UINT32 ntf_run_off_bytes(INT64 v) {
+  UINT32 n = 1u;
+
+  while (n < 8u) {
+    INT64 lim = (INT64)1 << (8u * n - 1u);
+    if (v >= -lim && v < lim) {
+      break;
+    }
+    n++;
+  }
+  return n;
+}
+
+/* Encode runs[] as an NTFS runlist (with its terminating zero byte). Returns
+ * the byte count, or 0 when it does not fit in `cap`. */
+static UINT32 ntf_runlist_encode(UINT8 *out, UINT32 cap, const ntfs_run_t *runs,
+                                 UINT32 n) {
+  UINT32 at = 0u;
+  UINT64 prev = 0u;
+  UINT32 i;
+
+  for (i = 0u; i < n; i++) {
+    UINT64 count = runs[i].count;
+    UINT32 lb = ntf_run_len_bytes(count);
+    INT64  delta = (INT64)runs[i].lcn - (INT64)prev;
+    UINT32 ob = runs[i].sparse ? 0u : ntf_run_off_bytes(delta);
+    UINT32 k;
+
+    if (count == 0u || at + 1u + lb + ob > cap) {
+      return 0u;
+    }
+    out[at++] = (UINT8)((lb & 0x0Fu) | ((ob & 0x0Fu) << 4));
+    for (k = 0u; k < lb; k++) {
+      out[at++] = (UINT8)((count >> (8u * k)) & 0xFFu);
+    }
+    for (k = 0u; k < ob; k++) {
+      out[at++] = (UINT8)((((UINT64)delta) >> (8u * k)) & 0xFFu);
+    }
+    if (!runs[i].sparse) {
+      prev = runs[i].lcn;
+    }
+  }
+  if (at >= cap) {
+    return 0u;
+  }
+  out[at++] = 0u;
+  return at;
+}
+
+/* Give back the clusters of the runs this call appended (indices
+ * `from`..`to-1`); the runs that were already in the record are untouched. */
+static void ntf_extend_release(ntfs_fs_t *fs, const ntfs_run_t *runs,
+                               UINT32 from, UINT32 to) {
+  UINT32 i;
+
+  for (i = from; i < to; i++) {
+    (void)ntf_cluster_free(fs, runs[i].lcn, runs[i].count);
+  }
+}
+
+/* Grow a non-resident $DATA so that a write of `len` bytes at `off` fits,
+ * then write those bytes. Clusters are claimed first, the runlist in the
+ * record is rewritten with the new run, and only then does the data go out -
+ * so a record that cannot hold the longer runlist refuses before any cluster
+ * is committed to it.
+ *
+ * Before this the write path answered -1 for anything past `alloc_size`:
+ * a file could be created with content but never appended to, and `cp` of a
+ * larger file into a small one simply failed. */
+static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
+                           const void *buf, UINT32 len, const ntfs_attr_t *at) {
+  UINT8      na[0x40u + 0x100u];
+  UINT8      recbuf[NTFS_RECORD_SIZE];
+  UINT8      out[NTFS_RECORD_SIZE];
+  ntfs_run_t runs[NTFS_MAX_RUNS];
+  UINT64     need = off + (UINT64)len;
+  UINT64     old_cl = (at->alloc_size + fs->cluster_size - 1u) /
+                      fs->cluster_size;
+  UINT64     new_cl = (need + fs->cluster_size - 1u) / fs->cluster_size;
+  UINT64     delta;
+  UINT64     remaining;
+  UINT64     vcn;
+  UINT64     i;
+  UINT32     nr;
+  UINT32     nl;
+  UINT32     nattr;
+  UINT32     off_a = 0u;
+  UINT32     alen = 0u;
+  UINT32     used;
+  UINT32     tail;
+  UINT32     o;
+  UINT8     *cb;
+  int        found = 0;
+
+  if (new_cl <= old_cl || at->n_runs == 0u || at->n_runs >= NTFS_MAX_RUNS) {
+    return -1;
+  }
+  for (i = 0u; i < at->n_runs; i++) {
+    if (at->runs[i].sparse) {
+      /* The allocator cannot place a run inside a hole; extending there would
+       * change the file's layout instead of appending to it. */
+      ntf_data_log("append to a sparse file is not implemented");
+      return -1;
+    }
+    runs[i] = at->runs[i];
+  }
+  delta = new_cl - old_cl;
+  /* Claim the clusters as one run when the volume can give one, otherwise as
+   * whatever contiguous runs it still has. The old code asked the allocator
+   * for one run of `delta` and gave up if that failed, so a volume whose free
+   * space was a row of single clusters answered "no free clusters" for an
+   * append it had room for - `cat >>` died with space left on the disk. */
+  cb = (UINT8 *)kmalloc(fs->cluster_size);
+  if (cb == NULL) {
+    return -1;
+  }
+  memset(cb, 0, fs->cluster_size);
+  nr = at->n_runs;
+  vcn = old_cl;
+  remaining = delta;
+  while (remaining != 0u) {
+    UINT64 want = remaining;
+    UINT64 run_lcn = 0u;
+    UINT64 got = 0u;
+    UINT64 k;
+
+    while (want != 0u) {
+      if (ntf_cluster_alloc(fs, want, &run_lcn) == 0) {
+        got = want;
+        break;
+      }
+      want--;
+    }
+    if (got == 0u) {
+      ntf_extend_release(fs, runs, at->n_runs, nr);
+      kfree(cb);
+      ntf_data_log("no free clusters to grow the file");
+      return -1;
+    }
+    /* Whatever the clusters held before, the gap between the old end and this
+     * write must read as zeros - and a write that only covers part of the new
+     * tail must not expose them. */
+    for (k = 0u; k < got; k++) {
+      if (ntf_write_clusters(fs, run_lcn + k, 1u, cb) != 0) {
+        (void)ntf_cluster_free(fs, run_lcn, got);
+        ntf_extend_release(fs, runs, at->n_runs, nr);
+        kfree(cb);
+        return -1;
+      }
+    }
+    if (nr + 1u > NTFS_MAX_RUNS) {
+      (void)ntf_cluster_free(fs, run_lcn, got);
+      ntf_extend_release(fs, runs, at->n_runs, nr);
+      kfree(cb);
+      ntf_data_log("the file would need more extents than the record holds");
+      return -1;
+    }
+    runs[nr].lcn = run_lcn;
+    runs[nr].vcn = vcn;
+    runs[nr].count = got;
+    runs[nr].sparse = 0u;
+    nr++;
+    vcn += got;
+    remaining -= got;
+  }
+  kfree(cb);
+  memset(na, 0, sizeof(na));
+  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, runs, nr);
+  if (nl == 0u) {
+    ntf_extend_release(fs, runs, at->n_runs, nr);
+    ntf_data_log("runlist for the new extent does not fit an attribute");
+    return -1;
+  }
+  nattr = ntf_rec_align8(0x40u + nl);
+
+  if (ntfs_record_read(fs, rec, recbuf) != 0) {
+    ntf_extend_release(fs, runs, at->n_runs, nr);
+    return -1;
+  }
+  used = ntf_le32(recbuf + 0x18);
+  o = ntf_rec_attr_off(recbuf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(recbuf + o);
+    UINT32 l = ntf_le32(recbuf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == NTFS_AT_DATA && recbuf[o + 8] != 0u) {
+      off_a = o;
+      alen = l;
+      found = 1;
+      break;
+    }
+    o += l;
+  }
+  if (found == 0 || alen < 0x40u) {
+    ntf_extend_release(fs, runs, at->n_runs, nr);
+    return -1;
+  }
+  tail = used - (off_a + alen);
+  if (off_a + nattr + tail + 8u > NTFS_RECORD_SIZE) {
+    ntf_extend_release(fs, runs, at->n_runs, nr);
+    ntf_data_log("no room in the record for a longer runlist");
+    return -1;
+  }
+  memcpy(na, recbuf + off_a, NTFS_ATTR_HDR);
+  ntf_st32(na + 4, nattr);
+  ntf_st16(na + 0x20, 0x40u);
+  ntf_st64(na + 0x18, new_cl - 1u);
+  ntf_st64(na + 0x28, new_cl * fs->cluster_size);
+  memset(out, 0, sizeof(out));
+  memcpy(out, recbuf, off_a);
+  memcpy(out + off_a, na, nattr);
+  memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
+  ntf_st32(out + 0x18, used - alen + nattr);
+  if (ntfs_record_write(fs, rec, out) != 0) {
+    ntf_extend_release(fs, runs, at->n_runs, nr);
+    ntf_data_log("record refused the longer runlist");
+    return -1;
+  }
+  if (ntf_run_write(fs, runs, nr, off, buf, len) != 0) {
+    ntf_data_log("write into the new extent failed");
+    return -1;
+  }
+  return 0;
+}
+
+/* Move a resident $DATA out of the record so the file can hold more than the
+ * capacity reserved at create (700 bytes).
+ *
+ * A small file keeps its content inside its MFT record, and the write path can
+ * grow that value in place only up to the reserved slack; past it the write
+ * answered -1 for good, so a 700-byte file could never become 701 bytes - `cp`
+ * of a larger file onto it, `cat >>` and any program appending to its own
+ * output all failed permanently. Growing has to change the attribute kind.
+ *
+ * The clusters are claimed and filled first (resident value, the new bytes,
+ * everything else zeroed so the gap reads as zeros), the record is rewritten
+ * last. A record that cannot hold the runlist, or a volume with no room, gives
+ * the clusters back and leaves the file exactly as it was. */
+static int ntf_data_promote(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
+                            const void *buf, UINT32 len) {
+  UINT8      recbuf[NTFS_RECORD_SIZE];
+  UINT8      out[NTFS_RECORD_SIZE];
+  UINT8      na[0x40u + 0x100u];
+  ntfs_run_t run;
+  UINT64     new_len;
+  UINT64     clusters;
+  UINT64     alloc;
+  UINT64     lcn = 0u;
+  UINT64     i;
+  UINT32     off_a = 0u;
+  UINT32     alen = 0u;
+  UINT32     voff = 0u;
+  UINT32     vlen = 0u;
+  UINT32     used;
+  UINT32     tail;
+  UINT32     nattr;
+  UINT32     nl;
+  UINT32     o;
+  UINT8     *cb;
+  int        found = 0;
+
+  if (ntfs_record_read(fs, rec, recbuf) != 0) {
+    return -1;
+  }
+  used = ntf_le32(recbuf + 0x18);
+  o = ntf_rec_attr_off(recbuf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(recbuf + o);
+    UINT32 l = ntf_le32(recbuf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    /* The conversion changes where every later attribute sits; an attribute
+     * list records those offsets, so the record can no longer be edited this
+     * way. Nothing here builds one, but a record written by Windows can have
+     * it, and silently moving attributes under a stale list is corrupting. */
+    if (t == NTFS_AT_ATTRIBUTE_LIST) {
+      ntf_data_log("record has an attribute list; conversion refused");
+      return -1;
+    }
+    if (t == NTFS_AT_DATA && recbuf[o + 8] == 0u && found == 0) {
+      off_a = o;
+      alen = l;
+      found = 1;
+    }
+    o += l;
+  }
+  if (found == 0) {
+    return -1;
+  }
+  if (recbuf[off_a + 9] != 0u) {
+    ntf_data_log("named $DATA stream; conversion refused");
+    return -1;
+  }
+  vlen = ntf_le32(recbuf + off_a + 0x10);
+  voff = ntf_le16(recbuf + off_a + 0x14);
+  if (voff < NTFS_ATTR_HDR || voff > alen || vlen > alen - voff) {
+    return -1;
+  }
+
+  new_len = (UINT64)vlen;
+  if (off + (UINT64)len > new_len) {
+    new_len = off + (UINT64)len;
+  }
+  clusters = (new_len + fs->cluster_size - 1u) / fs->cluster_size;
+  if (clusters == 0u) {
+    return -1;
+  }
+  alloc = clusters * fs->cluster_size;
+  if (ntf_cluster_alloc(fs, clusters, &lcn) != 0) {
+    ntf_data_log("no free clusters to take the file out of the record");
+    return -1;
+  }
+  /* Zero the whole run first: the bytes between the old end and this write
+   * are part of the file now and must read as zeros, not as whatever the
+   * clusters held before. */
+  cb = (UINT8 *)kmalloc(fs->cluster_size);
+  if (cb == NULL) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    return -1;
+  }
+  memset(cb, 0, fs->cluster_size);
+  for (i = 0u; i < clusters; i++) {
+    if (ntf_write_clusters(fs, lcn + i, 1u, cb) != 0) {
+      kfree(cb);
+      (void)ntf_cluster_free(fs, lcn, clusters);
+      return -1;
+    }
+  }
+  kfree(cb);
+  run.lcn = lcn;
+  run.vcn = 0u;
+  run.count = clusters;
+  run.sparse = 0u;
+  if (vlen != 0u &&
+      ntf_run_write(fs, &run, 1u, 0u, recbuf + off_a + voff, vlen) != 0) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    ntf_data_log("could not move the resident value into clusters");
+    return -1;
+  }
+  if (ntf_run_write(fs, &run, 1u, off, buf, len) != 0) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    ntf_data_log("write into the new clusters failed");
+    return -1;
+  }
+
+  /* Non-resident $DATA: same type/flags/id, the runlist in place of the value.
+   * The attribute is shorter than the resident one it replaces, so the rest of
+   * the record moves up and the record stays contiguous. */
+  memset(na, 0, sizeof(na));
+  memcpy(na, recbuf + off_a, 0x10u);
+  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, &run, 1u);
+  if (nl == 0u) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    ntf_data_log("runlist for the converted file does not fit an attribute");
+    return -1;
+  }
+  nattr = ntf_rec_align8(0x40u + nl);
+  na[8] = 1u;                        /* non-resident */
+  ntf_st16(na + 0x0A, 0u);           /* no name */
+  ntf_st32(na + 4, nattr);
+  ntf_st64(na + 0x10, 0u);           /* starting VCN */
+  ntf_st64(na + 0x18, clusters - 1u);/* last VCN */
+  ntf_st16(na + 0x20, 0x40u);        /* runlist offset */
+  ntf_st16(na + 0x22, 0u);           /* no compression unit */
+  ntf_st64(na + 0x28, alloc);        /* allocated size */
+  ntf_st64(na + 0x30, new_len);      /* data size */
+  ntf_st64(na + 0x38, new_len);      /* initialised size */
+
+  tail = used - (off_a + alen);
+  if (off_a + nattr + tail + 8u > NTFS_RECORD_SIZE) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    ntf_data_log("no room in the record for a non-resident $DATA");
+    return -1;
+  }
+  memset(out, 0, sizeof(out));
+  memcpy(out, recbuf, off_a);
+  memcpy(out + off_a, na, nattr);
+  memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
+  ntf_st32(out + 0x18, used - alen + nattr);
+  if (ntfs_record_write(fs, rec, out) != 0) {
+    (void)ntf_cluster_free(fs, lcn, clusters);
+    ntf_data_log("record refused the converted $DATA");
+    return -1;
+  }
+  {
+    int rc = ntfs_size_sync(fs, rec, alloc, new_len);
+
+    if (rc < 0) {
+      ntf_data_log("file name size update refused");
+      return -1;
+    }
+    if (rc > 0) {
+      ntf_data_log("parent index size left stale");
+    }
+  }
+  return 0;
+}
+
 int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
                     UINT32 len) {
   ntfs_attr_t at;
@@ -513,24 +1058,53 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     vlen = ntf_le32(a + 0x10);
     voff = ntf_le16(a + 0x14);
     alen = ntf_le32(a + 4);
-    if (voff < NTFS_ATTR_HDR || voff > NTFS_RECORD_SIZE ||
-        (UINT64)off + len > (UINT64)NTFS_RECORD_SIZE - voff ||
-        alen < NTFS_ATTR_HDR || off + len > alen - NTFS_ATTR_HDR) {
+    if (alen < NTFS_ATTR_HDR || alen > NTFS_RECORD_SIZE ||
+        voff < NTFS_ATTR_HDR || voff > alen || vlen > alen - voff) {
       kfree(at.value);
       return -1;
+    }
+    if ((UINT64)off + len > (UINT64)(alen - voff)) {
+      /* Past the room reserved in the record for this value, so it cannot be
+       * grown in place: the file has to become non-resident, which is what
+       * every other NTFS writer does the moment the value outgrows its record.
+       * This used to answer -1 and stop the file growing for good - a file
+       * created with 700 bytes could never reach 701. */
+      kfree(at.value);
+      return ntf_data_promote(fs, rec, off, buf, len) == 0 ? (int)len : -1;
     }
     memcpy(a + voff + off, buf, len);
     if (off + len > vlen) {
       ntf_st32(a + 0x10, (UINT32)(off + len));
+      vlen = (UINT32)(off + len);
+    }
+    if (ntfs_record_write(fs, rec, rbuf) != 0) {
+      kfree(at.value);
+      return -1;
     }
     kfree(at.value);
-    return ntfs_record_write(fs, rec, rbuf) == 0 ? (int)len : -1;
+    /* The same size also lives in the record's $FILE_NAME and in the parent's
+     * index entry; a listing answers from those copies, so a file that grew
+     * from 10 to 300 bytes still reported 10 there. */
+    {
+      int rc = ntfs_size_sync(fs, rec, vlen, vlen);
+
+      if (rc < 0) {
+        ntf_data_log("file name size update refused");
+        return -1;
+      }
+      if (rc > 0) {
+        ntf_data_log("parent index size left stale");
+      }
+    }
+    return (int)len;
   }
   if (off + len > at.alloc_size) {
-    kfree(at.value);
-    return -1;
-  }
-  if (ntf_run_write(fs, at.runs, at.n_runs, off, buf, len) != 0) {
+    /* Past the last allocated cluster: claim more and record them. */
+    if (ntf_data_extend(fs, rec, off, buf, len, &at) != 0) {
+      kfree(at.value);
+      return -1;
+    }
+  } else if (ntf_run_write(fs, at.runs, at.n_runs, off, buf, len) != 0) {
     kfree(at.value);
     return -1;
   }
@@ -543,23 +1117,47 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
   if (off + len > 0u) {
     UINT8  rbuf[NTFS_RECORD_SIZE];
     UINT8 *a;
+    UINT64 end = off + len;
+    int    grow = 0;
 
-    if (ntfs_record_read(fs, rec, rbuf) == 0) {
-      a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
-      if (a != NULL && a[0x08] != 0u) {
-        UINT64 end = off + len;
-        UINT64 cur = ntf_le64(a + 0x30);
-        UINT64 ini = ntf_le64(a + 0x38);
+    /* A record that cannot be re-read or re-written means the length was not
+     * recorded. That used to fall through to `return len`: the write looked
+     * successful while the file stayed at its old size and everything past it
+     * was invisible - the data was on disk and nobody could read it. */
+    if (ntfs_record_read(fs, rec, rbuf) != 0) {
+      ntf_data_log("record unreadable after the write");
+      return -1;
+    }
+    a = (UINT8 *)ntf_attr_find_raw(rbuf, NTFS_AT_DATA, 0u);
+    if (a == NULL || a[0x08] == 0u) {
+      ntf_data_log("$DATA attribute vanished after the write");
+      return -1;
+    }
+    if (end > ntf_le64(a + 0x30)) {
+      ntf_st64(a + 0x30, end);
+      grow = 1;
+    }
+    if (end > ntf_le64(a + 0x38)) {
+      ntf_st64(a + 0x38, end);
+      grow = 1;
+    }
+    if (grow && ntfs_record_write(fs, rec, rbuf) != 0) {
+      ntf_data_log("size update refused by the disk");
+      return -1;
+    }
+    /* $DATA is the size every read here uses, but a listing reads the copies
+     * in $FILE_NAME and in the parent's index entry, and both still said what
+     * the file was when it was created (Windows listed it as 0 bytes). */
+    {
+      int rc = ntfs_size_sync(fs, rec, ntf_le64(a + 0x28),
+                              ntf_le64(a + 0x30));
 
-        if (end > cur) {
-          ntf_st64(a + 0x30, end);
-        }
-        if (end > ini) {
-          ntf_st64(a + 0x38, end);
-        }
-        if (ntfs_record_write(fs, rec, rbuf) != 0) {
-          return -1;
-        }
+      if (rc < 0) {
+        ntf_data_log("file name and index size update refused");
+        return -1;
+      }
+      if (rc > 0) {
+        ntf_data_log("parent index size left stale");
       }
     }
   }
@@ -597,6 +1195,17 @@ static int ntf_bmp_set(ntfs_fs_t *fs, UINT64 bit, int used) {
   return ntf_run_write(fs, fs->bmp_runs, fs->bmp_n_runs, bit / 8u, &b, 1u);
 }
 
+/* One line per failure, capped: a disk that stops accepting writes would
+ * otherwise print this on every allocation attempt. */
+static void ntf_alloc_log(void) {
+  static UINT32 reported;
+
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] cluster bitmap write failed; allocation rolled back\n");
+  }
+}
+
 int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out) {
   UINT64 start = 0u;
   UINT64 run = 0u;
@@ -615,6 +1224,17 @@ int ntf_cluster_alloc(ntfs_fs_t *fs, UINT64 count, UINT64 *lcn_out) {
         UINT64 k;
         for (k = 0u; k < count; k++) {
           if (ntf_bmp_set(fs, start + k, 1) != 0) {
+            /* Roll back the bits already claimed. A bitmap write that fails
+             * half way left the leading clusters of the run marked in use with
+             * no attribute owning them: the allocation reported failure, the
+             * caller retried, and the volume had permanently lost that much
+             * space (only chkdsk got it back). */
+            UINT64 j;
+
+            for (j = 0u; j < k; j++) {
+              (void)ntf_bmp_set(fs, start + j, 0);
+            }
+            ntf_alloc_log();
             return -1;
           }
         }
@@ -649,7 +1269,9 @@ static int ntf_boot_record(ntfs_fs_t *fs, UINT32 rec, UINT8 *buf) {
                   buf) != 0 || memcmp(buf, "FILE", 4) != 0) {
     return -1;
   }
-  ntf_fixup_read(buf, fs->mft_record_size);
+  if (ntf_fixup_read(buf, fs->mft_record_size) != 0) {
+    return -1;
+  }
   return 0;
 }
 
@@ -768,6 +1390,7 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
     fs->mounted = 0u;
     return -1;
   }
+  ntf_load_upcase(fs);
   kputs("[NTFS] mounted: ");
   kputs_hex(fs->cluster_count);
   kputs(" clusters of ");
@@ -779,6 +1402,11 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
 void ntfs_unmount(ntfs_fs_t *fs) {
   if (fs != NULL) {
     fs->mounted = 0u;
+    if (fs->upcase != NULL) {
+      kfree(fs->upcase);
+      fs->upcase = NULL;
+    }
+    fs->upcase_ok = 0u;
   }
 }
 

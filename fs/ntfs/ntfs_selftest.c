@@ -63,6 +63,12 @@ int ntfs_selftest(void) {
     ok = 0;
     goto done;
   }
+  if (ntfs_data_read(&fs, f, 0u, back, sizeof(back)) != (int)sizeof(back) ||
+      memcmp(back, pattern, sizeof(back)) != 0) {
+    kputs("[NTFS] selftest FAIL (read back)\n");
+    ok = 0;
+    goto done;
+  }
   d = ntfs_mkdir(&fs, fs.root_record, "ntfsdir");
   if (d == 0u) {
     kputs("[NTFS] selftest FAIL (mkdir)\n");

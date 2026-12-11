@@ -171,7 +171,14 @@ $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
 # say) has to rebuild every host object that describes the struct. Without
 # this, an incremental build leaves one side compiled against the old layout
 # and the new field reads whatever sits past the end of the old struct.
-HOST_BLKDEPS := kernel/blkdev.h kernel/kernel.h fs/novusfs/novusfs.h
+#
+# rootfs_layout.h is the same story for the formatters: the directory tree,
+# the mount table and the fsinfo/mounts.json payloads are compiled into
+# fs/novusfs/*.o, so editing the layout without rebuilding those objects
+# leaves `make disk-img iso` succeeding while the system volume still carries
+# the previous tree - the new mount points simply are not on the medium.
+HOST_BLKDEPS := kernel/blkdev.h kernel/kernel.h fs/novusfs/novusfs.h \
+                fs/novusfs/rootfs_layout.h
 
 # One rule per kernel filesystem source, flattened like the kernel's own
 # object naming, so the host build and the kernel build never share an

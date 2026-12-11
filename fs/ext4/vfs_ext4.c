@@ -30,6 +30,11 @@ static int v_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
   return ext4_unlink((ext4_fs_t *)fs->ctx, dir, name);
 }
 
+static int v_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
+                    UINT32 newdir, const char *newname) {
+  return ext4_rename((ext4_fs_t *)fs->ctx, olddir, oldname, newdir, newname);
+}
+
 static INT64 v_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                     UINT32 len) {
   return ext4_read((ext4_fs_t *)fs->ctx, ino, off, buf, len);
@@ -81,6 +86,7 @@ void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   v->creat = v_creat;
   v->mkdir = v_mkdir;
   v->unlink = v_unlink;
+  v->rename = v_rename;
   v->read = v_read;
   v->write = v_write;
   v->stat = v_stat;

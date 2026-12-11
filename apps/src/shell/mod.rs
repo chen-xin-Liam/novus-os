@@ -32,6 +32,15 @@ pub const SCRATCH: usize = 1536;
 pub const WORD_MAX: usize = 256;
 pub const VAR_MAX: usize = 32;
 pub const HIST_MAX: usize = 64;
+/// Longest command line kept in the history ring. It matches the interactive
+/// input limit (nsh's `INPUT_MAX`), so a recalled entry is the line that was
+/// typed instead of a prefix of it: at 128 a 150-character command came back
+/// through Up-arrow already cut, and running it did something else.
+pub const HIST_LINE_MAX: usize = 192;
+/// How many aliases may be expanded on the way to one command. Eight is more
+/// than any real chain and still bounded, so a ring of aliases reports itself
+/// instead of running until the stack is gone.
+pub const SHELL_AEXP_MAX: usize = 8;
 
 /// Anything the shell can write to: the terminal window, or a capture buffer
 /// used for `$(...)` and pipes.
@@ -139,6 +148,13 @@ impl Stdin {
     pub fn fd(&self) -> Option<u64> {
         self.fd
     }
+
+    /// Hand the pending input to another statement and leave this one empty.
+    /// The descriptor is not closed: whoever opened it still owns it, so the
+    /// alias path cannot close a pipe the caller is still going to close.
+    pub fn take(&mut self) -> Stdin {
+        core::mem::replace(self, Stdin::new())
+    }
 }
 
 /// Pipeline stage output: memory while it fits, the scratch descriptor after.
@@ -244,6 +260,10 @@ pub struct Cmd<'a> {
     pub redir_in: Option<&'a [u8]>,
     pub redir_out: Option<&'a [u8]>,
     pub append: bool,
+    /// A word outgrew the parse buffer. The truncated text can name a
+    /// different file than the one the user typed, so the statement is
+    /// refused instead of being run on the shorter name.
+    pub too_long: bool,
 }
 
 impl<'a> Cmd<'a> {
@@ -254,6 +274,7 @@ impl<'a> Cmd<'a> {
             redir_in: None,
             redir_out: None,
             append: false,
+            too_long: false,
         }
     }
 }
@@ -285,7 +306,14 @@ pub struct Shell {
     vcount: usize,
     aliases: [Alias; 16],
     acount: usize,
-    hist: [[u8; 128]; HIST_MAX],
+    /// Alias names already expanded on the way to the command being run. The
+    /// ordinary redefinition `alias ls='ls -l'` expands to a command that
+    /// starts with the very same name, so without this stack the shell
+    /// re-expanded itself until the kernel stack gave out.
+    aexp_name: [[u8; 16]; SHELL_AEXP_MAX],
+    aexp_nlen: [usize; SHELL_AEXP_MAX],
+    aexp_count: usize,
+    hist: [[u8; HIST_LINE_MAX]; HIST_MAX],
     hist_len: [usize; HIST_MAX],
     hcount: usize,
     sdepth: usize,
@@ -317,7 +345,10 @@ impl Shell {
                 vlen: 0,
             }; 16],
             acount: 0,
-            hist: [[0u8; 128]; HIST_MAX],
+            aexp_name: [[0u8; 16]; SHELL_AEXP_MAX],
+            aexp_nlen: [0usize; SHELL_AEXP_MAX],
+            aexp_count: 0,
+            hist: [[0u8; HIST_LINE_MAX]; HIST_MAX],
             hist_len: [0usize; HIST_MAX],
             hcount: 0,
             sdepth: 0,
@@ -446,6 +477,37 @@ impl Shell {
         None
     }
 
+    /// True when `name` is already being expanded further up the stack: the
+    /// command it expanded to starts with the same word, and expanding it
+    /// again would never finish.
+    pub fn alias_in_flight(&self, name: &[u8]) -> bool {
+        for i in 0..self.aexp_count {
+            if self.aexp_nlen[i] == name.len() && &self.aexp_name[i][..self.aexp_nlen[i]] == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Push an alias onto the expansion stack. Returns false when the stack is
+    /// full, which only happens with a chain longer than SHELL_AEXP_MAX.
+    pub fn alias_enter(&mut self, name: &[u8]) -> bool {
+        if self.aexp_count >= SHELL_AEXP_MAX {
+            return false;
+        }
+        let n = fit_bytes(name, 16);
+        self.aexp_name[self.aexp_count][..n].copy_from_slice(&name[..n]);
+        self.aexp_nlen[self.aexp_count] = n;
+        self.aexp_count += 1;
+        true
+    }
+
+    pub fn alias_leave(&mut self) {
+        if self.aexp_count > 0 {
+            self.aexp_count -= 1;
+        }
+    }
+
     /// Push a command line into the history ring.
     pub fn push_history(&mut self, line: &[u8]) {
         if line.is_empty() {
@@ -456,16 +518,29 @@ impl Shell {
             self.hcount += 1;
             i
         } else {
-            // Shift the ring down by one (cheap: HIST_MAX is small).
+            /* Shift the ring down by one (cheap: HIST_MAX is small). The
+             * length array has to move with the text: shifting only `hist`
+             * left every entry after the first wrap reporting the length of
+             * the command that used to sit one slot earlier, so `history`
+             * printed truncated lines - or, when the stale length was longer,
+             * the leftover tail of an older command - and Up-arrow recalled
+             * that same mangled line to run again. */
             for k in 1..HIST_MAX {
                 self.hist[k - 1] = self.hist[k];
+                self.hist_len[k - 1] = self.hist_len[k];
             }
             HIST_MAX - 1
         };
         /* Record the real length: callers index the entry as a byte slice,
-         * and a full 128-byte array would hand them trailing zeros. */
-        let n = fit_bytes(line, 128);
+         * and a full HIST_LINE_MAX array would hand them trailing zeros. */
+        let n = fit_bytes(line, HIST_LINE_MAX);
         self.hist[i][..n].copy_from_slice(&line[..n]);
+        /* Clear what the slot held before. A shorter command must not be
+         * followed by the tail of the longer one it replaced if any length
+         * ever disagrees with the text again. */
+        for b in self.hist[i][n..].iter_mut() {
+            *b = 0;
+        }
         self.hist_len[i] = n;
     }
 
@@ -504,6 +579,29 @@ impl Shell {
     /// Run a whole command line (one logical input line). Returns the exit
     /// status of the last command.
     pub fn run_line(&mut self, line: &[u8], out: &mut dyn Sink) -> i32 {
+        self.run_line_with(line, out, None)
+    }
+
+    /// Like [`Shell::run_line`], but the first statement's first stage reads
+    /// `stdin` instead of an empty stream. Alias expansion needs this: `echo
+    /// hi | c` with `alias c=cat` used to start a brand-new statement inside
+    /// the expansion, so `cat` saw no input at all and the pipeline's data
+    /// stayed behind in the caller.
+    pub fn run_line_inherit(
+        &mut self,
+        line: &[u8],
+        out: &mut dyn Sink,
+        stdin: &mut Stdin,
+    ) -> i32 {
+        self.run_line_with(line, out, Some(stdin))
+    }
+
+    fn run_line_with(
+        &mut self,
+        line: &[u8],
+        out: &mut dyn Sink,
+        mut inh: Option<&mut Stdin>,
+    ) -> i32 {
         let mut pos = 0usize;
         let len = line.len();
         let mut skip = false;
@@ -511,9 +609,26 @@ impl Shell {
             let (sep, next) = scan_sep(line, pos);
             let stmt = trim(&line[pos..sep]);
             if !stmt.is_empty() && !skip {
-                self.last = self.run_statement(stmt, out);
+                if has_bg_amp(stmt) {
+                    /* `cmd &` asks for a background job. There are none, and
+                     * the character used to travel into the command as an
+                     * ordinary operand: `echo hi &` printed "hi &", `ls &`
+                     * reported a file called "&", and a long build written as
+                     * `make & exit` looked accepted while the shell stayed
+                     * blocked. Refuse the statement instead of inventing a
+                     * meaning it does not have. */
+                    out.write(b"nsh: background jobs ('&') are not supported\n");
+                    self.last = 2;
+                } else {
+                    self.last = self.run_statement(stmt, out, inh.take());
+                }
             }
-            match sep_kind(line, pos) {
+            /* Classify the separator the scan just stopped at. Passing `pos`
+             * (the start of the statement that was just run) instead of `sep`
+             * made every kind look like "plain `;`", so `&&` and `||` never
+             * gated anything: `grep missing /nope && echo hit` printed `hit`
+             * and `false || echo no` printed `no`, both sides always ran. */
+            match sep_kind(line, sep) {
                 2 => skip = self.last != 0, // &&
                 3 => skip = self.last == 0, // ||
                 _ => skip = false,
@@ -540,8 +655,14 @@ impl Shell {
     }
 
     /// Run one `;`-/`&&`/`||`-separated statement, which may be a pipeline of
-    /// `|`-separated commands.
-    fn run_statement(&mut self, stmt: &[u8], out: &mut dyn Sink) -> i32 {
+    /// `|`-separated commands. `inh` supplies the input of the first stage
+    /// when the caller already has one (alias expansion inside a pipeline).
+    fn run_statement(
+        &mut self,
+        stmt: &[u8],
+        out: &mut dyn Sink,
+        inh: Option<&mut Stdin>,
+    ) -> i32 {
         let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
         let n = scan_pipe(stmt, &mut ranges);
         if n == 0 {
@@ -549,8 +670,12 @@ impl Shell {
         }
 
         // Stdin for the current stage: a descriptor for `< file` and for the
-        // spill file a previous stage wrote, memory otherwise.
-        let mut stdin = Stdin::new();
+        // spill file a previous stage wrote, memory otherwise. An inherited
+        // descriptor is moved in whole; closing it stays with its owner.
+        let mut stdin = match inh {
+            Some(s) => s.take(),
+            None => Stdin::new(),
+        };
         let mut stdin_fd: Option<u64> = None;
 
         let mut scratch = [0u8; SCRATCH];
@@ -560,6 +685,34 @@ impl Shell {
             let seg = &stmt[ranges[i].0..ranges[i].1];
             let cmd = parse::parse_command(self, seg, &mut scratch);
             let is_last = i + 1 == n;
+
+            if cmd.too_long {
+                /* The word buffer is PATH_MAX bytes. Anything larger used to
+                 * be cut silently, so a long path resolved to a shorter one
+                 * (often a different, existing file) and a long argument was
+                 * quietly mangled. Refuse the statement and say why. */
+                if let Some(f) = stdin_fd.take() {
+                    fs::close(f);
+                }
+                self.clear_spill();
+                out.write(b"nsh: argument too long (max ");
+                {
+                    let mut d = [0u8; 4];
+                    let mut v = PATH_MAX - 1;
+                    let mut dn = 0usize;
+                    while v > 0 {
+                        d[dn] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        dn += 1;
+                    }
+                    while dn > 0 {
+                        dn -= 1;
+                        out.write(&d[dn..dn + 1]);
+                    }
+                }
+                out.write(b" bytes)\n");
+                return 1;
+            }
 
             if i == 0 {
                 if let Some(path) = cmd.redir_in {
@@ -821,6 +974,30 @@ pub fn trim(b: &[u8]) -> &[u8] {
     &b[s..e]
 }
 
+/// Does this statement carry a top-level `&` of its own? `&&` is a separator
+/// and never reaches here (scan_sep cuts the statement at it), so any single
+/// ampersand outside quotes is a request for a background job.
+fn has_bg_amp(stmt: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < stmt.len() {
+        let c = stmt[pos];
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            pos += 1;
+            while pos < stmt.len() && stmt[pos] != q {
+                pos += 1;
+            }
+            pos += 1;
+            continue;
+        }
+        if c == b'&' {
+            return true;
+        }
+        pos += 1;
+    }
+    false
+}
+
 /// Find the next statement separator (`;`, `&&`, `||`) at the top level
 /// (outside quotes). Returns `(sep_index, next_pos)`; `sep_index == len` means
 /// end of line.
@@ -883,6 +1060,36 @@ fn scan_pipe(stmt: &[u8], ranges: &mut [(usize, usize); 8]) -> usize {
                     pos += 1;
                 }
                 if pos < len {
+                    pos += 1;
+                }
+                continue;
+            }
+            if c == b'$' && pos + 1 < len && stmt[pos + 1] == b'(' {
+                /* A pipe inside `$( ... )` belongs to the substitution, not
+                 * to this statement: splitting there used to hand the second
+                 * stage the text `head -1)` and leave the substitution
+                 * unterminated, so `echo $(cat f | head -1)` printed the
+                 * error of a file really named `-1)`. Walk to the matching
+                 * bracket, honouring quotes on the way. */
+                let mut depth = 0usize;
+                let mut q = 0u8;
+                while pos < len {
+                    let d = stmt[pos];
+                    if q != 0 {
+                        if d == q {
+                            q = 0;
+                        }
+                    } else if d == b'\'' || d == b'"' {
+                        q = d;
+                    } else if d == b'(' {
+                        depth += 1;
+                    } else if d == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            pos += 1;
+                            break;
+                        }
+                    }
                     pos += 1;
                 }
                 continue;

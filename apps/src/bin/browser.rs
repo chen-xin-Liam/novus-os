@@ -194,6 +194,22 @@ fn copy_str(dst: &mut [u8], s: &str) -> usize {
 
 /* ---- transport --------------------------------------------------------- */
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/* Bytes that cannot appear raw in a request target: controls and the space
+ * (they end the line or the token), everything from 0x7F up (non-ASCII has to
+ * be sent as UTF-8 percent-escapes), and the delimiters RFC 3986 2.2 reserves
+ * for the URI grammar itself. '/' '?' '&' '=' ':' '@' '+' '$' ',' ';' '!' '*'
+ * '(' ')' "'" are query/path syntax a server has to see, so they stay. */
+fn needs_pct(b: u8) -> bool {
+    b <= 0x20
+        || b >= 0x7f
+        || matches!(
+            b,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+}
+
 fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     let mut req = HttpsReq {
         host: [0; 128],
@@ -212,18 +228,46 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
      * path, so the query is put behind the root: "GET /?q=1 HTTP/1.1". Without
      * the slash the line was "GET ?q=1 HTTP/1.1", which no server accepts. */
     let add_slash = !path.starts_with('/');
-    let plen = path.len() + if add_slash { 1 } else { 0 };
+    let mut enc = [0u8; 192];
+    let mut o = 0usize;
 
-    if host.len() >= 128 || plen >= 192 {
+    if add_slash {
+        enc[0] = b'/';
+        o = 1;
+    }
+    /* RFC 3986 3.3: the request target is a URI path, not free text. A space in
+     * it ends the request line early ("GET /a b.txt HTTP/1.1" tells the server
+     * the version is "b.txt"), and any byte above 0x7E is not allowed in a URI
+     * at all, so it has to travel percent-encoded. Typing "http://h/a b.txt" or
+     * following <a href="中文.html"> therefore produced a request no server can
+     * parse: the reply was a 400 with an empty page and a "Done" status, which
+     * reads as a broken site rather than a broken address. Encode here, at the
+     * boundary where the string stops being an address the user typed and
+     * becomes bytes on the wire; a literal '%' is left alone so an address that
+     * is already encoded is not encoded twice. */
+    for &b in path.as_bytes() {
+        if needs_pct(b) {
+            if o + 3 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b'%';
+            enc[o + 1] = HEX[(b >> 4) as usize];
+            enc[o + 2] = HEX[(b & 0x0f) as usize];
+            o += 3;
+        } else {
+            if o + 1 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b;
+            o += 1;
+        }
+    }
+
+    if host.len() >= 128 || o >= 192 {
         return -2;
     }
     req.host[..host.len()].copy_from_slice(host.as_bytes());
-    if add_slash {
-        req.path[0] = b'/';
-        req.path[1..1 + path.len()].copy_from_slice(path.as_bytes());
-    } else {
-        req.path[..path.len()].copy_from_slice(path.as_bytes());
-    }
+    req.path[..o].copy_from_slice(&enc[..o]);
     /* One line per request on the app side too: the kernel's own `[HTTP]`
      * lines only exist once the request reaches the service entry, so a
      * request that dies on the way there (a lookup that failed, an inbox with
@@ -279,6 +323,60 @@ fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
     None
 }
 
+/* ---- 地址栏输入的 scheme 补全 -------------------------------------------
+ *
+ * 地址栏收到的常常不是一个 URL: "example.com/x"、"10.0.2.2:8000/" 都得先补上
+ * "http://" 才能进 split_url。此前只有原样带 scheme 的地址能过闸门, 于是最常敲
+ * 的两种输入都被 "请输入 http:// 或 https:// 地址" 挡下 - 一台机器明明就在
+ * 网络里, 用户却得先知道本浏览器只认哪个前缀。
+ *
+ * 判断依据是 RFC 3986 3.1 的 scheme 文法: ALPHA *( ALPHA / DIGIT / "+" / "-" /
+ * "." ) 后面紧跟 ':'. 这条文法会把 "localhost:8000" 也读成 scheme, 所以再加一条
+ * 反向判断: 冒号之后到 (结尾|'/'|'?'|'#') 之间全是数字且不超过 5 位, 那是端口而
+ * 不是 scheme, 仍然补 http://. 真正带了别的 scheme (ftp://, file://, mailto:)
+ * 的输入不会被猜成 http, 而是明确报"不支持的协议" - 悄悄换传输比拒绝更坏。
+ */
+const SCHEME_AS_IS: u8 = 0;   /* 已经带 http(s):// 或 about:, 未改动 */
+const SCHEME_ADDED: u8 = 1;   /* 补上了 http:// */
+const SCHEME_UNKNOWN: u8 = 2; /* 是别的 scheme, 本浏览器不支持 */
+const SCHEME_NOROOM: u8 = 3;  /* 补前缀会超出 URL_MAX */
+
+fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
+    let b = &buf[..n];
+
+    if n == 0 || starts_ci(b, b"https://") || starts_ci(b, b"http://") || starts_ci(b, b"about:") {
+        return (n, SCHEME_AS_IS);
+    }
+    let mut i = 0;
+    if b[0].is_ascii_alphabetic() {
+        i = 1;
+        while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'+' || b[i] == b'-' || b[i] == b'.') {
+            i += 1;
+        }
+        if i < n && b[i] == b':' {
+            let mut j = i + 1;
+            while j < n && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let ndigits = j - (i + 1);
+            /* "host:port" 与 "scheme:" 就靠冒号后面这一段区分。 */
+            let port_like = ndigits > 0
+                && ndigits <= 5
+                && (j == n || b[j] == b'/' || b[j] == b'?' || b[j] == b'#');
+            if !port_like {
+                return (n, SCHEME_UNKNOWN);
+            }
+        }
+    }
+    const PREFIX: &[u8] = b"http://";
+    if n + PREFIX.len() >= URL_MAX {
+        return (n, SCHEME_NOROOM);
+    }
+    buf.copy_within(0..n, PREFIX.len());
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    (n + PREFIX.len(), SCHEME_ADDED)
+}
+
 fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     let (rest, tls, dport) = strip_scheme(url)?;
     /* The authority ends at the first '/', '?' or '#' (RFC 3986 3.2). Splitting
@@ -299,6 +397,20 @@ fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     if auth.is_empty() {
         return None;
     }
+    /* RFC 3986 3.2.1: userinfo 在最后一个 '@' 之前, 不属于主机名. 之前
+     * "user:pw@host" 被 rfind(':') 切成 host="user"、port="pw@host", 端口校验
+     * 失败, 一个合法地址被整个拒掉. 本实现不发 Authorization 头, 所以这里只把
+     * userinfo 丢掉, 而不是把它当凭证偷偷发出去。 */
+    let auth = match auth.rfind('@') {
+        Some(at) => {
+            let a = &auth[at + 1..];
+            if a.is_empty() {
+                return None;
+            }
+            a
+        }
+        None => auth,
+    };
     let (host, port) = match auth.rfind(':') {
         Some(c) => {
             let h = &auth[..c];
@@ -1307,8 +1419,8 @@ fn page_title(html: &[u8], out: &mut [u8]) -> usize {
 
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
 <p>\xe8\xbf\x99\xe6\x98\xaf Novus OS \xe7\x9a\x84\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\xe3\x80\x82\
-\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe8\xbe\x93\xe5\x85\xa5 http:// \xe6\x88\x96 https:// \xe5\xbc\x80\xe5\xa4\xb4\xe7\x9a\x84\xe5\x9c\xb0\xe5\x9d\x80\xef\xbc\x8c\
-\xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\x8d\xb3\xe5\x8f\xaf\xe3\x80\x82</p>\
+\xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe7\x9b\xb4\xe6\x8e\xa5\xe8\xbe\x93\xe5\x85\xa5\xe5\x9c\xb0\xe5\x9d\x80\xe5\x8d\xb3\xe5\x8f\xaf\xef\xbc\x8chttp:// \xe5\x8f\xaf\xe4\xbb\xa5\xe7\x9c\x81\xe7\x95\xa5\xef\xbc\x8c\
+\xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\xbc\x80\xe5\xa7\x8b\xe5\x8a\xa0\xe8\xbd\xbd\xe3\x80\x82</p>\
 <ul><li>SYS_HTTPS \xe8\xb4\x9f\xe8\xb4\xa3 DNS \xe3\x80\x81TLS\xef\xbc\x88https\xef\xbc\x89\xe6\x88\x96\xe6\x98\x8e\xe6\x96\x87 HTTP\xef\xbc\x88http\xef\xbc\x89\xe4\xb8\x8e\xe8\xaf\xb7\xe6\xb1\x82\xe5\x8f\x91\xe9\x80\x81\xef\xbc\x9b</li>\
 <li>\xe6\x9c\xac\xe9\xa1\xb5\xe5\xb1\x95\xe5\xbc\x80\xe5\xb1\x82\xe5\x9c\xa8\xe5\xba\x94\xe7\x94\xa8\xe5\x86\x85\xef\xbc\x9a\xe7\x8a\xb6\xe6\x80\x81\xe8\xa1\x8c\xe3\x80\x81 chunked \xe8\xa7\xa3\xe7\xa0\x81\xe3\x80\x81 HTML \xe5\x88\xb0\xe6\x96\x87\xe6\x9c\xac\xe3\x80\x81\xe6\x8d\xa2\xe8\xa1\x8c\xe3\x80\x82</li>\
 <li>\xe4\xb8\x8a\xe4\xb8\x8b\xe9\x94\xae\xe6\xbb\x9a\xe5\x8a\xa8\xe4\xb8\x80\xe8\xa1\x8c\xef\xbc\x8cPgUp / PgDn \xe6\x95\xb4\xe5\xb1\x8f\xe7\xbf\xbb\xe9\xa1\xb5\xef\xbc\x8cHome / End \xe5\x88\xb0\xe9\xa6\x96\xe5\xb0\xbe\xef\xbc\x8cF5 \xe9\x87\x8d\xe6\x96\xb0\xe8\xbd\xbd\xe5\x85\xa5\xe3\x80\x82</li>\
@@ -1360,6 +1472,47 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
+    /* ASCII whitespace around a typed address is not part of it: every browser
+     * trims it, because the most common way to get one is a copy-paste that
+     * brought a trailing space or newline along. Here the space went into the
+     * path ("/a b.txt " asked for a file whose name ends in spaces) and the newline
+     * into the host name, so the page 404'd or the lookup failed for an address
+     * that was right except for one invisible byte. The bar and the history
+     * entry are rewritten to the trimmed form so a reload stays consistent. */
+    while un > 0 && (ubuf[0] == b' ' || ubuf[0] == b'\t') {
+        ubuf.copy_within(1..un, 0);
+        un -= 1;
+    }
+    while un > 0 && (ubuf[un - 1] == b' ' || ubuf[un - 1] == b'\t' || ubuf[un - 1] == b'\r') {
+        un -= 1;
+    }
+    if un != p.url_len {
+        p.url_len = un;
+        p.url[..un].copy_from_slice(&ubuf[..un]);
+        p.url[un] = 0;
+        if p.hcount > 0 {
+            let dst = hist_url(p.hpos);
+            dst[..un].copy_from_slice(&ubuf[..un]);
+            dst[un] = 0;
+            hist_set_len(p.hpos, un as u16);
+        }
+    }
+    let (un2, sfix) = ensure_scheme(&mut ubuf, un);
+    un = un2;
+    if sfix == SCHEME_UNKNOWN {
+        p.ok = false;
+        p.status = ui::l("不支持的协议，只支持 http 与 https", "Unsupported scheme: only http and https");
+        set_detail(p, "");
+        p.nlines = 0;
+        return;
+    }
+    if sfix == SCHEME_NOROOM {
+        p.ok = false;
+        p.status = ui::l("地址过长", "Address too long");
+        set_detail(p, "");
+        p.nlines = 0;
+        return;
+    }
     un = insert_root_path(&mut ubuf, un);
     /* A typed address can carry dot segments too ("http://h/a/../b"), and the
      * address bar must end up showing what was fetched. */
@@ -1381,10 +1534,27 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     }
     if strip_scheme(url).is_none() {
         p.ok = false;
-        p.status = ui::l("请输入 http:// 或 https:// 地址", "Type an http:// or https:// address");
+        p.status = if un == 0 {
+            ui::l("请输入地址", "Type an address")
+        } else {
+            ui::l("地址无法解析", "Cannot parse that address")
+        };
         set_detail(p, "");
         p.nlines = 0;
         return;
+    }
+    /* IPv6 字面量: 这一层的网栈只有 IPv4 (kernel/trap.c 的 host 解析只认点分
+     * 十进制), 而 "[::1]:8000" 进 split_url 会被 rfind(':') 当成坏端口, 用户看到
+     * 的是"地址无法解析" - 像是自己写错了. 明确说清这一层不支持, 而不是让一个
+     * 合法地址背锅。 */
+    if let Some((rest, _, _)) = strip_scheme(url) {
+        if rest.starts_with('[') {
+            p.ok = false;
+            p.status = ui::l("暂不支持 IPv6 地址", "IPv6 addresses are not supported yet");
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
+        }
     }
     p.status = ui::l("正在加载…", "Loading…");
     let buf = raw();

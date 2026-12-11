@@ -9,7 +9,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{ipc, shell, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, shell, sinfo, sys, ui, wm};
 
 // A row is 864 px wide (144 ASCII cells) and 16 px tall, which is exactly
 // the Unicode cell height: ASCII keeps its 6x9 face, Chinese and other
@@ -518,6 +518,446 @@ fn copy_to(dst: &mut [u8], o: &mut usize, src: &[u8]) {
     }
 }
 
+/// Number of UTF-8 characters in a run. This is what ESC[C/ESC[D/ESC[G are
+/// counted in: the kernel console keeps its caret as a byte offset and steps it
+/// one character at a time (`next_char`/`prev_char`), so a wide CJK character
+/// counts as one step even though it is drawn two cells wide. Counting display
+/// columns here instead made the caret jump past the start of the input (and
+/// straight over the prompt) after editing a line that contained CJK.
+fn con_chars(s: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        if (b & 0xC0) != 0x80 {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn con_prev_char(s: &[u8], mut i: usize) -> usize {
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && (s[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+fn con_next_char(s: &[u8], mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    i += 1;
+    while i < s.len() && (s[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Emit `ESC[<n><final>`. The kernel console parses D (left), C (right),
+/// G (absolute column) and K (erase to end of line), which is all the editor
+/// below needs to move and rewrite the current row.
+fn con_csi(n: usize, final_byte: u8) {
+    let mut out = [0u8; 24];
+    let mut o = 0usize;
+    out[o] = 0x1b;
+    o += 1;
+    out[o] = b'[';
+    o += 1;
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = n;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        out[o] = digits[d];
+        o += 1;
+    }
+    out[o] = final_byte;
+    o += 1;
+    sys::console_write(&out[..o]);
+}
+
+/// Rewrite the row from `from` to the end of the line and put the caret back at
+/// `caret`. Used after any edit, so the console row and the shell buffer can
+/// never disagree.
+fn con_redraw_tail(input: &[u8], ilen: usize, from: usize, caret: usize) {
+    if from < ilen {
+        sys::console_write(&input[from..ilen]);
+    }
+    sys::console_write(b"\x1b[K");
+    let back = con_chars(&input[caret..ilen]);
+    if back > 0 {
+        con_csi(back, b'D');
+    }
+}
+
+fn con_remove_range(input: &mut [u8], ilen: &mut usize, from: usize, to: usize) {
+    if from >= to || to > *ilen {
+        return;
+    }
+    let n = to - from;
+    let mut i = from;
+    while i + n < *ilen {
+        input[i] = input[i + n];
+        i += 1;
+    }
+    *ilen -= n;
+}
+
+/// Replace the edit line with `hist`. The row is rewritten as a whole: park the
+/// caret at the start of the input area (ESC[G is absolute), erase to the end of
+/// the row, then write the recalled text, which leaves the caret at its end.
+fn con_recall(input: &mut [u8], ilen: &mut usize, icre: &mut usize, hist: &[u8], pcols: usize) {
+    con_csi(pcols + 1, b'G');
+    sys::console_write(b"\x1b[K");
+    let l = truncate_utf8(hist, INPUT_MAX);
+    input[..l].copy_from_slice(&hist[..l]);
+    *ilen = l;
+    *icre = l;
+    if l > 0 {
+        sys::console_write(&input[..l]);
+    }
+}
+
+/* ---- Tab completion -------------------------------------------------------
+ * Tab used to be dead at both ends: the kernel console dropped it (it sits
+ * above ND_KEY_BASE, so the "not text" gate ate it before the byte path that
+ * only forwards >= 0x20), and even once delivered both front ends threw it
+ * away.
+ * One press now extends the word before the caret to the longest common prefix
+ * of what can come next - command names in command position, directory entries
+ * inside a word that names a path - and appends a space, or a slash when the
+ * single match is a directory. */
+
+/// Longest name completion will ever produce: a directory entry's name field is
+/// 57 bytes including the terminator.
+const COMP_MAX: usize = 56;
+
+/// Bytes that end a shell word for completion. Anything that starts a new
+/// token, a redirect or a quoted run leaves the word alone.
+fn word_break(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'|'
+            | b';'
+            | b'&'
+            | b'<'
+            | b'>'
+            | b'('
+            | b')'
+            | b'\''
+            | b'"'
+            | b'$'
+    )
+}
+
+fn word_start(input: &[u8], icre: usize) -> usize {
+    let mut i = icre;
+    while i > 0 && !word_break(input[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+/// Longest common prefix of the candidate names, plus enough context to decide
+/// what to append once there is only one candidate left.
+struct Comp {
+    lcp: [u8; COMP_MAX],
+    len: usize,
+    hits: usize,
+    dir: bool,
+}
+
+impl Comp {
+    fn new() -> Comp {
+        Comp { lcp: [0u8; COMP_MAX], len: 0, hits: 0, dir: false }
+    }
+
+    fn offer(&mut self, name: &[u8], is_dir: bool) {
+        if name.is_empty() {
+            return;
+        }
+        if self.hits == 0 {
+            let n = name.len().min(COMP_MAX);
+            self.lcp[..n].copy_from_slice(&name[..n]);
+            self.len = n;
+            self.dir = is_dir;
+        } else {
+            let mut k = 0usize;
+            while k < self.len && k < name.len() && self.lcp[k] == name[k] {
+                k += 1;
+            }
+            self.len = k;
+        }
+        self.hits += 1;
+    }
+}
+
+/// Insert `s` at the caret, shifting the tail right. Returns false when the
+/// input buffer has no room, in which case nothing changed.
+fn insert_bytes(input: &mut [u8], ilen: &mut usize, icre: &mut usize, s: &[u8]) -> bool {
+    if *ilen + s.len() > input.len() {
+        return false;
+    }
+    let mut i = *ilen;
+    while i > *icre {
+        input[i + s.len() - 1] = input[i - 1];
+        i -= 1;
+    }
+    input[*icre..*icre + s.len()].copy_from_slice(s);
+    *ilen += s.len();
+    *icre += s.len();
+    true
+}
+
+/// What one Tab press would insert, and where the word it completes starts.
+/// Shared by the text console (which has to walk the caret back with ANSI
+/// escapes before rewriting the row) and the window terminal (which only
+/// rewrites the input buffer), so the two cannot drift apart - the window
+/// terminal's Tab was wired to nothing while the console had completion.
+struct Completion {
+    ws: usize,
+    tail: [u8; COMP_MAX + 1],
+    n: usize,
+}
+
+/// Resolve the word under the caret to the bytes a Tab press should append:
+/// the rest of the shared prefix, then a space, or a slash when the single
+/// match is a directory. `None` when there is nothing to add - no match, or
+/// several matches that share no byte beyond what is already typed.
+fn complete_word(shell: &shell::Shell, line: &[u8], icre: usize) -> Option<Completion> {
+    let ws = word_start(line, icre);
+    let typed = icre - ws;
+    if typed == 0 {
+        return None;
+    }
+    let mut comp = Comp::new();
+    /* Bytes of the word that the candidates share with it: the whole word for a
+     * command name, only the last component when it names a path. The longest
+     * common prefix is measured against the candidates alone, so the append
+     * point has to be this prefix length - using the word length there made
+     * `cd /te` complete to `/tep/`, one byte of "temp" short of the start. */
+    let mut plen = typed;
+    {
+        let word = &line[ws..icre];
+        let slash = word.iter().rposition(|&b| b == b'/');
+        if ws == 0 && slash.is_none() && word.first() != Some(&b'.') {
+            shell::cmds::each_command(|n| {
+                let nb = n.as_bytes();
+                if nb.starts_with(word) {
+                    comp.offer(nb, false);
+                }
+            });
+        } else {
+            /* Inside a path: only the last component is completed, and the
+             * part before it is what gets opened. */
+            let (dir, pat) = match slash {
+                Some(i) => {
+                    plen = word.len() - i - 1;
+                    (&word[..i + 1], &word[i + 1..])
+                }
+                None => (&word[..0], word),
+            };
+            let mut base = [0u8; shell::PATH_MAX];
+            let blen = if dir.is_empty() {
+                shell.abs_path(b".", &mut base)
+            } else {
+                shell.abs_path(dir, &mut base)
+            };
+            let bstr = match core::str::from_utf8(&base[..blen]) {
+                Ok(s) => s,
+                Err(_) => return None,
+            };
+            if let Some(fd) = fs::opendir(bstr) {
+                while let Some(Some(e)) = fs::readdir(fd) {
+                    let nm = e.name().as_bytes();
+                    let dot = nm.first() == Some(&b'.');
+                    if dot && (nm == b"." || nm == b"..") {
+                        continue;
+                    }
+                    if dot && pat.first() != Some(&b'.') {
+                        continue;
+                    }
+                    if nm.starts_with(pat) {
+                        comp.offer(nm, e.mode == fs::MODE_DIR);
+                    }
+                }
+                fs::close(fd);
+            }
+        }
+    }
+    /* Several matches with nothing left to add is a dead end; a single match
+     * still gets its separator even when the name is already complete, which is
+     * what makes `cd /tmp` + Tab move on to the next word. */
+    if comp.hits == 0 || comp.len < plen || (comp.hits > 1 && comp.len == plen) {
+        return None;
+    }
+
+    let mut c = Completion { ws, tail: [0u8; COMP_MAX + 1], n: 0 };
+    let mut tn = comp.len - plen;
+    c.tail[..tn].copy_from_slice(&comp.lcp[plen..comp.len]);
+    if comp.hits == 1 {
+        c.tail[tn] = if comp.dir { b'/' } else { b' ' };
+        tn += 1;
+    }
+    c.n = tn;
+    Some(c)
+}
+
+/// One Tab press on the text console.
+fn con_complete(shell: &shell::Shell, input: &mut [u8], ilen: &mut usize, icre: &mut usize) {
+    let c = match complete_word(shell, &input[..*ilen], *icre) {
+        Some(c) => c,
+        None => return,
+    };
+
+    /* Park the caret on the first byte of the word, then rewrite the row from
+     * there, which is what every other edit does. */
+    let back = con_chars(&input[c.ws..*icre]);
+    if back > 0 {
+        con_csi(back, b'D');
+    }
+    if insert_bytes(input, ilen, icre, &c.tail[..c.n]) {
+        con_redraw_tail(&input[..], *ilen, c.ws, *icre);
+    }
+}
+
+/// One history step on the text console, redrawn through `con_recall()`.
+/// Shared by Up/Down (ESC[A/ESC[B) and ^P/^N so the two paths cannot drift.
+fn con_hist_step(
+    shell: &shell::Shell,
+    hist_idx: &mut usize,
+    up: bool,
+    input: &mut [u8; INPUT_MAX],
+    ilen: &mut usize,
+    icre: &mut usize,
+    pcols: usize,
+) {
+    let hlen = shell.history_len();
+    if up {
+        if hlen > 0 {
+            if *hist_idx > 0 {
+                *hist_idx -= 1;
+            }
+            if let Some(h) = shell.history(*hist_idx) {
+                con_recall(input, ilen, icre, h, pcols);
+            }
+        }
+    } else {
+        if *hist_idx < hlen {
+            *hist_idx += 1;
+        }
+        if *hist_idx >= hlen {
+            /* Past the newest entry: back to a blank line, as an editor
+             * leaves the draft. */
+            con_recall(input, ilen, icre, b"", pcols);
+        } else if let Some(h) = shell.history(*hist_idx) {
+            con_recall(input, ilen, icre, h, pcols);
+        }
+    }
+}
+
+/// One history step in the graphical terminal. Same walk as the text console;
+/// the whole row is repainted from `input`, so only the buffer and the caret
+/// move here. Shared by Up/Down and ^P/^N.
+fn hist_step(
+    shell: &shell::Shell,
+    hist_idx: &mut usize,
+    up: bool,
+    input: &mut [u8; INPUT_MAX],
+    ilen: &mut usize,
+    cursor: &mut usize,
+) {
+    let len = shell.history_len();
+    if up {
+        if len > 0 {
+            if *hist_idx > 0 {
+                *hist_idx -= 1;
+            }
+            if let Some(h) = shell.history(*hist_idx) {
+                let l = truncate_utf8(&h, INPUT_MAX);
+                input[..l].copy_from_slice(&h[..l]);
+                *ilen = l;
+                *cursor = l;
+            }
+        }
+    } else {
+        if *hist_idx < len {
+            *hist_idx += 1;
+        }
+        if *hist_idx >= len {
+            *ilen = 0;
+            *cursor = 0;
+        } else if let Some(h) = shell.history(*hist_idx) {
+            let l = truncate_utf8(&h, INPUT_MAX);
+            input[..l].copy_from_slice(&h[..l]);
+            *ilen = l;
+            *cursor = l;
+        }
+    }
+}
+
+/// Drop the codepoint at the caret, leaving the caret in place. Delete and ^D
+/// are the same edit, so both go through here.
+fn del_char_at(input: &mut [u8; INPUT_MAX], ilen: &mut usize, cursor: &mut usize) {
+    if *cursor < *ilen {
+        let end = next_char(&input[..*ilen], *cursor);
+        let cut = end - *cursor;
+        let mut i = *cursor;
+        while i + cut < *ilen {
+            input[i] = input[i + cut];
+            i += 1;
+        }
+        *ilen -= cut;
+    }
+}
+
+/// Drop the word before the caret plus the blanks between it and the caret
+/// (readline's unix-word-rubout), keeping everything from the caret on.
+fn kill_word_before(input: &mut [u8; INPUT_MAX], ilen: &mut usize, cursor: &mut usize) {
+    let mut from = *cursor;
+    while from > 0 {
+        let p = prev_char(&input[..*ilen], from);
+        if input[p] == b' ' || input[p] == b'\t' {
+            from = p;
+        } else {
+            break;
+        }
+    }
+    let mut start = from;
+    while start > 0 {
+        let p = prev_char(&input[..*ilen], start);
+        if input[p] == b' ' || input[p] == b'\t' {
+            break;
+        }
+        start = p;
+    }
+    if start < *cursor {
+        let cut = *cursor - start;
+        let mut i = start;
+        while i + cut < *ilen {
+            input[i] = input[i + cut];
+            i += 1;
+        }
+        *ilen -= cut;
+        *cursor = start;
+    }
+}
+
 /// Runs the shell over the text console, with no window manager. Chosen
 /// automatically when the WM port is absent (e.g. the "no desktop" boot
 /// option, which never initialises graphics and draws straight to the
@@ -531,13 +971,30 @@ fn console_mode() -> ! {
     sys::console_write(b"\x1b[2J\x1b[H");
     sys::console_write(b"\x1b[36mNovus OS nsh (console)\x1b[0m - type 'help'.\r\n");
 
+    /* Caret position inside `input`, in bytes. The console used to be
+     * append-only: Left/Right/Home/End did nothing and Delete erased the
+     * character *before* the caret. The kernel now forwards those keys as ANSI
+     * sequences and parses the cursor escapes emitted here, so editing happens
+     * where the caret actually is. */
+    let mut icre;
+    let mut esc = 0u8; /* 0 none, 1 after ESC, 2 inside ESC[ */
+    let mut esc_num = 0u32;
+    /* Index into the shell history while the user walks it with Up/Down; equal
+     * to history_len() means "the line being edited". */
+    let mut hist_idx = shell.history_len();
+
     loop {
         let plen = build_prompt(&shell, &mut prompt);
+        /* The kernel counts ESC[G columns in characters, and a CJK path in the
+         * prompt is one character per 3 bytes, so hand it the character count
+         * rather than the byte length. */
+        let pcols = con_chars(&prompt[..plen]);
         sys::console_write(b"\x1b[36m");
         sys::console_write(&prompt[..plen]);
         sys::console_write(b"\x1b[0m");
+        icre = 0;
 
-        /* Read one command line, byte by byte, with minimal editing. */
+        /* Read one command line, with in-line editing. */
         let mut buf = [0u8; 64];
         'line: loop {
             let n = sys::console_read(&mut buf) as usize;
@@ -549,8 +1006,109 @@ fn console_mode() -> ! {
             }
             for k in 0..n {
                 let b = buf[k];
+                if esc == 1 {
+                    if b == b'[' {
+                        esc = 2;
+                        esc_num = 0;
+                    } else {
+                        esc = 0;
+                    }
+                    continue;
+                }
+                if esc == 2 {
+                    if b.is_ascii_digit() {
+                        esc_num = esc_num * 10 + (b - b'0') as u32;
+                        if esc_num > 9999 {
+                            esc_num = 9999;
+                        }
+                        continue;
+                    }
+                    let param = if esc_num == 0 { 1 } else { esc_num as usize };
+                    esc = 0;
+                    esc_num = 0;
+                    match b {
+                        b'D' | b'C' => {
+                            let mut left = param;
+                            let mut moved = 0usize;
+                            while left > 0 {
+                                let to = if b == b'D' {
+                                    con_prev_char(&input[..ilen], icre)
+                                } else {
+                                    con_next_char(&input[..ilen], icre)
+                                };
+                                if to == icre {
+                                    break;
+                                }
+                                icre = to;
+                                moved += 1;
+                                left -= 1;
+                            }
+                            if moved > 0 {
+                                con_csi(moved, b);
+                            }
+                        }
+                        b'H' | b'F' => {
+                            let ahead = con_chars(&input[icre..ilen]);
+                            if b == b'H' {
+                                icre = 0;
+                                con_csi(pcols + 1, b'G');
+                            } else {
+                                icre = ilen;
+                                if ahead > 0 {
+                                    con_csi(ahead, b'C');
+                                }
+                            }
+                        }
+                        /* Up/Down walk the command history, the same way they do
+                         * in the graphical terminal. Before this the console
+                         * dropped them: the kernel sent ESC[A/ESC[B and nothing
+                         * on the other end understood it, so the recall that
+                         * nsh already had was unreachable without a desktop. */
+                        b'A' | b'B' => {
+                            con_hist_step(
+                                &shell,
+                                &mut hist_idx,
+                                b == b'A',
+                                &mut input,
+                                &mut ilen,
+                                &mut icre,
+                                pcols,
+                            );
+                        }
+                        b'~' => match param {
+                            3 => {
+                                /* Delete: drop the character to the *right* of
+                                 * the caret. */
+                                if icre < ilen {
+                                    let to = con_next_char(&input[..ilen], icre);
+                                    con_remove_range(&mut input, &mut ilen, icre, to);
+                                    con_redraw_tail(&input, ilen, icre, icre);
+                                }
+                            }
+                            1 | 7 => {
+                                icre = 0;
+                                con_csi(pcols + 1, b'G');
+                            }
+                            4 | 8 => {
+                                let ahead = con_chars(&input[icre..ilen]);
+                                icre = ilen;
+                                if ahead > 0 {
+                                    con_csi(ahead, b'C');
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    continue;
+                }
                 match b {
+                    0x1b => esc = 1,
                     0x0d | 0x0a => {
+                        if icre < ilen {
+                            let ahead = con_chars(&input[icre..ilen]);
+                            con_csi(ahead, b'C');
+                        }
                         sys::console_write(b"\r\n");
                         {
                             let mut sink = SerialSink { line: [0u8; 1024], n: 0 };
@@ -560,30 +1118,171 @@ fn console_mode() -> ! {
                             shell.push_history(&input[..ilen]);
                         }
                         ilen = 0;
+                        hist_idx = shell.history_len();
                         break 'line;
                     }
                     0x7f | 0x08 => {
-                        if ilen > 0 {
-                            ilen -= 1;
-                            sys::console_write(b"\x08 \x08");
+                        if icre > 0 {
+                            let from = con_prev_char(&input[..ilen], icre);
+                            con_remove_range(&mut input, &mut ilen, from, icre);
+                            icre = from;
+                            con_redraw_tail(&input, ilen, icre, icre);
                         }
                     }
                     0x03 => {
+                        if icre < ilen {
+                            let ahead = con_chars(&input[icre..ilen]);
+                            con_csi(ahead, b'C');
+                        }
                         sys::console_write(b"^C\r\n");
                         ilen = 0;
+                        hist_idx = shell.history_len();
                         break 'line;
                     }
+                    0x09 => {
+                        /* Tab: finish the word at the caret. */
+                        con_complete(&shell, &mut input, &mut ilen, &mut icre);
+                    }
                     0x15 => {
-                        while ilen > 0 {
-                            ilen -= 1;
-                            sys::console_write(b"\x08 \x08");
+                        /* ^U: kill from the start of the line to the caret,
+                         * leaving the tail in place. It used to wipe the whole
+                         * row, text to the right of the caret included, so
+                         * fixing a typo at the end of a command with ^U threw
+                         * the command away as well. */
+                        if icre > 0 {
+                            con_remove_range(&mut input, &mut ilen, 0, icre);
+                            icre = 0;
+                            con_csi(pcols + 1, b'G');
+                            con_redraw_tail(&input, ilen, 0, 0);
                         }
+                    }
+                    /* The remaining readline bindings the kernel already
+                     * delivers as control bytes (^A/^E/^K/^W). They were
+                     * silently dropped before, so a mistyped word in the middle
+                     * of a long command had to be fixed one Backspace at a
+                     * time. */
+                    0x01 => {
+                        /* ^A: caret to the start of the input area. */
+                        if icre > 0 {
+                            let back = con_chars(&input[..icre]);
+                            con_csi(back, b'D');
+                            icre = 0;
+                        }
+                    }
+                    0x05 => {
+                        /* ^E: caret to the end of the line. */
+                        if icre < ilen {
+                            let ahead = con_chars(&input[icre..ilen]);
+                            con_csi(ahead, b'C');
+                            icre = ilen;
+                        }
+                    }
+                    0x0b => {
+                        /* ^K: kill from the caret to the end of the line. */
+                        if icre < ilen {
+                            sys::console_write(b"\x1b[K");
+                            ilen = icre;
+                        }
+                    }
+                    0x17 => {
+                        /* ^W: delete the word (and the blanks) before the
+                         * caret. */
+                        if icre > 0 {
+                            let mut from = icre;
+                            while from > 0 {
+                                let p = con_prev_char(&input[..ilen], from);
+                                let c = input[p];
+                                if c == b' ' || c == b'\t' {
+                                    from = p;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut start = from;
+                            while start > 0 {
+                                let p = con_prev_char(&input[..ilen], start);
+                                let c = input[p];
+                                if c == b' ' || c == b'\t' {
+                                    break;
+                                }
+                                start = p;
+                            }
+                            let back = con_chars(&input[start..icre]);
+                            con_remove_range(&mut input, &mut ilen, start, icre);
+                            icre = start;
+                            if back > 0 {
+                                con_csi(back, b'D');
+                            }
+                            con_redraw_tail(&input, ilen, icre, icre);
+                        }
+                    }
+                    /* The control bytes below reached the shell and were dropped
+                     * here: only ^A/^C/^E/^K/^U/^W/Tab were wired up, so a
+                     * keyboard that has ^L for "clear", ^D for "delete the
+                     * character under the caret", ^N/^P for history or ^B/^F
+                     * for caret motion did nothing at all on a machine without
+                     * a desktop. The graphical terminal already had ^L; these
+                     * bring the two back to the same set. */
+                    0x0c => {
+                        /* ^L: wipe the screen, then repaint the prompt and the
+                         * line being edited. ESC[2J leaves the caret at the
+                         * top-left of the cleared screen, so the repaint is the
+                         * same sequence the shell writes at startup. */
+                        sys::console_write(b"\x1b[2J\x1b[H");
+                        sys::console_write(b"\x1b[36m");
+                        sys::console_write(&prompt[..plen]);
+                        sys::console_write(b"\x1b[0m");
+                        sys::console_write(&input[..ilen]);
+                        let back = con_chars(&input[icre..ilen]);
+                        if back > 0 {
+                            con_csi(back, b'D');
+                        }
+                    }
+                    0x04 => {
+                        /* ^D: delete the character at the caret. */
+                        if icre < ilen {
+                            let to = con_next_char(&input[..ilen], icre);
+                            con_remove_range(&mut input, &mut ilen, icre, to);
+                            con_redraw_tail(&input, ilen, icre, icre);
+                        }
+                    }
+                    0x02 | 0x06 => {
+                        /* ^B/^F: move the caret one character, which on this
+                         * console is an ESC[D / ESC[C away from the kernel. */
+                        let to = if b == 0x02 {
+                            con_prev_char(&input[..ilen], icre)
+                        } else {
+                            con_next_char(&input[..ilen], icre)
+                        };
+                        if to != icre {
+                            con_csi(1, if b == 0x02 { b'D' } else { b'C' });
+                            icre = to;
+                        }
+                    }
+                    0x0e | 0x10 => {
+                        /* ^N/^P: the same history walk as Down/Up. */
+                        con_hist_step(
+                            &shell,
+                            &mut hist_idx,
+                            b == 0x10,
+                            &mut input,
+                            &mut ilen,
+                            &mut icre,
+                            pcols,
+                        );
                     }
                     _ => {
                         if b >= 0x20 && ilen < INPUT_MAX {
-                            input[ilen] = b;
+                            /* Insert at the caret, then rewrite the tail. */
+                            let mut i = ilen;
+                            while i > icre {
+                                input[i] = input[i - 1];
+                                i -= 1;
+                            }
+                            input[icre] = b;
                             ilen += 1;
-                            sys::console_write(&buf[k..k + 1]);
+                            icre += 1;
+                            con_redraw_tail(&input, ilen, icre - 1, icre);
                         }
                     }
                 }
@@ -669,7 +1368,6 @@ fn window_mode() -> ! {
             render(&mut win, &shell, &scroll, &input, ilen, cursor);
             menu.draw(&mut win);
             win.invalidate();
-            dirty = false;
         }
 
         let ev = win.wait_event();
@@ -717,18 +1415,7 @@ fn window_mode() -> ! {
                         cursor = start;
                     }
                 }
-                KEY_DELETE => {
-                    if cursor < ilen {
-                        let end = next_char(&input[..ilen], cursor);
-                        let cut = end - cursor;
-                        let mut k = cursor;
-                        while k + cut < ilen {
-                            input[k] = input[k + cut];
-                            k += 1;
-                        }
-                        ilen -= cut;
-                    }
-                }
+                KEY_DELETE => del_char_at(&mut input, &mut ilen, &mut cursor),
                 KEY_LEFT => {
                     cursor = prev_char(&input[..ilen], cursor);
                 }
@@ -737,34 +1424,19 @@ fn window_mode() -> ! {
                 }
                 KEY_HOME => cursor = 0,
                 KEY_END => cursor = ilen,
-                KEY_UP => {
-                    if shell.history_len() > 0 {
-                        if hist_idx > 0 {
-                            hist_idx -= 1;
-                        }
-                        if let Some(h) = shell.history(hist_idx) {
-                            let l = truncate_utf8(&h, INPUT_MAX);
-                            input[..l].copy_from_slice(&h[..l]);
-                            ilen = l;
-                            cursor = l;
-                        }
-                    }
-                }
+                KEY_UP => hist_step(&shell, &mut hist_idx, true, &mut input, &mut ilen, &mut cursor),
                 KEY_DOWN => {
-                    if hist_idx < shell.history_len() {
-                        hist_idx += 1;
-                    }
-                    if hist_idx >= shell.history_len() {
-                        ilen = 0;
-                        cursor = 0;
-                    } else if let Some(h) = shell.history(hist_idx) {
-                        let l = truncate_utf8(&h, INPUT_MAX);
-                        input[..l].copy_from_slice(&h[..l]);
-                        ilen = l;
-                        cursor = l;
+                    hist_step(&shell, &mut hist_idx, false, &mut input, &mut ilen, &mut cursor)
+                }
+                KEY_TAB => {
+                    /* Same completion table and the same word rules as the
+                     * text console: only the caret moves through a different
+                     * path, because this terminal redraws the whole line from
+                     * `input` instead of rewriting it through ANSI escapes. */
+                    if let Some(c) = complete_word(&shell, &input[..ilen], cursor) {
+                        insert_bytes(&mut input, &mut ilen, &mut cursor, &c.tail[..c.n]);
                     }
                 }
-                KEY_TAB => {}
                 KEY_ESC => {}
                 _ => {
                     if (mods & MOD_CTRL) == 0 && key >= 0x20 && key <= 0x10FFFF {
@@ -787,29 +1459,63 @@ fn window_mode() -> ! {
                             }
                         }
                     } else if (mods & MOD_CTRL) != 0 {
-                        if key == b'c' as u32 {
-                            let mut eb = [0u8; 200];
-                            let mut en = build_prompt(&shell, &mut eb);
-                            for k in 0..ilen {
-                                if en < 196 {
-                                    eb[en] = input[k];
-                                    en += 1;
+                        /* Only ^C and ^L were wired up here, so every other
+                         * readline binding the text console has did nothing in
+                         * the graphical terminal: ^A/^E/^K/^W/^U were dropped
+                         * and ^D inserted nothing either. Same set, same
+                         * semantics as console_mode(); the only difference is
+                         * that this terminal repaints the whole row from
+                         * `input` on the next frame instead of rewriting it
+                         * through ANSI escapes. */
+                        match key {
+                            k if k == b'c' as u32 => {
+                                let mut eb = [0u8; 200];
+                                let mut en = build_prompt(&shell, &mut eb);
+                                for k in 0..ilen {
+                                    if en < 196 {
+                                        eb[en] = input[k];
+                                        en += 1;
+                                    }
                                 }
+                                eb[en] = b'^';
+                                en += 1;
+                                eb[en] = b'C';
+                                en += 1;
+                                eb[en] = b'\n';
+                                en += 1;
+                                for k in 0..en {
+                                    scroll.push_byte(eb[k]);
+                                }
+                                ilen = 0;
+                                cursor = 0;
+                                hist_idx = shell.history_len();
                             }
-                            eb[en] = b'^';
-                            en += 1;
-                            eb[en] = b'C';
-                            en += 1;
-                            eb[en] = b'\n';
-                            en += 1;
-                            for k in 0..en {
-                                scroll.push_byte(eb[k]);
+                            k if k == b'l' as u32 => scroll.clear(),
+                            k if k == b'a' as u32 => cursor = 0,
+                            k if k == b'e' as u32 => cursor = ilen,
+                            k if k == b'k' as u32 => ilen = cursor,
+                            k if k == b'u' as u32 => {
+                                /* Kill to the caret, keeping the tail. */
+                                let cut = cursor;
+                                let mut i = 0usize;
+                                while i + cut < ilen {
+                                    input[i] = input[i + cut];
+                                    i += 1;
+                                }
+                                ilen -= cut;
+                                cursor = 0;
                             }
-                            ilen = 0;
-                            cursor = 0;
-                            hist_idx = shell.history_len();
-                        } else if key == b'l' as u32 {
-                            scroll.clear();
+                            k if k == b'w' as u32 => {
+                                kill_word_before(&mut input, &mut ilen, &mut cursor)
+                            }
+                            k if k == b'd' as u32 => del_char_at(&mut input, &mut ilen, &mut cursor),
+                            k if k == b'p' as u32 => {
+                                hist_step(&shell, &mut hist_idx, true, &mut input, &mut ilen, &mut cursor)
+                            }
+                            k if k == b'n' as u32 => {
+                                hist_step(&shell, &mut hist_idx, false, &mut input, &mut ilen, &mut cursor)
+                            }
+                            _ => {}
                         }
                     }
                 }

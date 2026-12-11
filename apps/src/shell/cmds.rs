@@ -92,12 +92,38 @@ fn join_path(parent: &[u8], name: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
-const KNOWN_APPS: &[&str] = &["fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd"];
+/// The applications `spawn_name` can start, in the kernel's own table order
+/// (`kernel/apps.c`). This list had drifted: `browser`, `hello`, `imgview`,
+/// `oobe` and `dwm` were registered and runnable, yet `which browser` said
+/// "not found" and Tab never offered them, because only the first nine rows
+/// were copied here. Keep it in step with `g_apps`.
+const KNOWN_APPS: &[&str] = &[
+    "fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd",
+    "dwm", "hello", "imgview", "oobe", "browser",
+];
+
+/// Where the kernel seeds those applications (`kernel/sysapps.h`): one NUC
+/// file per row of the table, on a root that is writable.
+const SYSAPP_DIR: &str = "/Novus/bin";
+const SYSAPP_EXT: &str = ".nuc";
 
 type Bfn = fn(&mut Shell, &Cmd, &mut Stdin, &mut dyn Sink) -> i32;
 
 fn is_builtin(name: &[u8]) -> bool {
     BUILTINS.iter().any(|(n, _)| n.as_bytes() == name)
+}
+
+/// Visit every word that can start a command line: the built-ins, then the
+/// applications the shell can spawn from `/bin`. Tab completion in the
+/// terminal walks this list instead of keeping a second hand-written copy,
+/// which is how `help` and the dispatcher once drifted apart.
+pub fn each_command(mut f: impl FnMut(&str)) {
+    for (n, _) in BUILTINS.iter() {
+        f(n);
+    }
+    for a in KNOWN_APPS.iter() {
+        f(a);
+    }
 }
 
 fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
@@ -117,15 +143,43 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut human = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if !a.is_empty() && a[0] == b'-' {
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--all" {
+                all = true;
+                continue;
+            }
+            if a == b"--human-readable" {
+                human = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "ls: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
             for &f in &a[1..] {
                 match f {
                     b'l' => long = true,
                     b'a' => all = true,
                     b'h' => human = true,
-                    _ => {}
+                    _ => {
+                        /* Silently dropping an unknown switch is worse than
+                         * refusing it: `ls -R` listed only the top level and
+                         * exited 0, so anything that asked for a recursive
+                         * listing got one directory and believed it had the
+                         * tree. A dashed option after `--` is a file name and
+                         * is handled by the branch below. */
+                        puts(out, "ls: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
         } else if pc < MAX_ARGS {
@@ -233,8 +287,69 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let target: &[u8] = if cmd.argc > 1 {
-        cmd.argv[1]
+    /* Operands and switches. The command used to read argv[1] and nothing
+     * else, so `cd -` looked for a directory literally named "-" (the shell
+     * never recorded OLDPWD at all) and `cd /a /b` silently went to /a and
+     * exited 0, which is how a script that mis-quoted a path ended up in the
+     * wrong directory believing it had failed. -L/-P are the logical versus
+     * physical spelling of the same normalized path here, so they are
+     * accepted and do nothing; anything else aborts the command. */
+    let mut operand: Option<&[u8]> = None;
+    let mut extra = 0usize;
+    let mut dash = false;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a == b"-" {
+            dash = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                puts(out, "cd: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'L' | b'P' => {}
+                    _ => {
+                        puts(out, "cd: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if operand.is_none() {
+            operand = Some(a);
+        } else {
+            extra += 1;
+        }
+    }
+    if extra > 0 || (dash && operand.is_some()) {
+        puts(out, "cd: too many arguments\n");
+        return 1;
+    }
+    /* `cd -` returns to OLDPWD and names the directory it landed in, which is
+     * what makes `cd -` usable when the two paths look alike. */
+    let mut back = [0u8; PATH_MAX];
+    let mut back_len = 0usize;
+    let target: &[u8] = if dash {
+        match shell.get_var(b"OLDPWD") {
+            Some(v) => {
+                back_len = v.len().min(PATH_MAX);
+                back[..back_len].copy_from_slice(&v[..back_len]);
+                &back[..back_len]
+            }
+            None => {
+                puts(out, "cd: OLDPWD not set\n");
+                return 1;
+            }
+        }
+    } else if let Some(t) = operand {
+        t
     } else {
         shell.get_var(b"HOME").unwrap_or(b"/Users/alice")
     };
@@ -253,9 +368,17 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     match fs::stat(ap) {
         Some(st) if st.mode == fs::MODE_DIR => {
+            let mut prev = [0u8; PATH_MAX];
+            let prev_len = shell.cwd_len;
+            prev[..prev_len].copy_from_slice(&shell.cwd[..prev_len]);
             shell.cwd[..n].copy_from_slice(&abs[..n]);
             shell.cwd_len = n;
+            shell.set_var(b"OLDPWD", &prev[..prev_len]);
             shell.set_var(b"PWD", &abs[..n]);
+            if dash {
+                putb(out, &abs[..n]);
+                putc(out, b'\n');
+            }
             0
         }
         Some(_) => {
@@ -304,6 +427,19 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
          * printed only the first block of anything larger, and `cat big >
          * copy` therefore produced a truncated copy while claiming success.
          * A file that exists but is empty is not "no such file" either. */
+        /* A directory opens fine on this VFS - only the reads fail - so
+         * `cat /temp` used to dribble out "cat: /temp: read error" with status
+         * 1, which reads as a damaged volume rather than a wrong operand. Ask
+         * stat first and say what the operand actually is. */
+        if let Some(st) = fs::stat(ap) {
+            if st.mode == fs::MODE_DIR {
+                puts(out, "cat: ");
+                putb(out, a);
+                puts(out, ": is a directory\n");
+                status = 1;
+                continue;
+            }
+        }
         let fd = match fs::open(ap, false) {
             Some(f) => f,
             None => {
@@ -335,20 +471,109 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     status
 }
 
-fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut nflag = false;
-    let mut first = true;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        if !nflag && a == b"-n" {
-            nflag = true;
+/* Write one `echo -e` argument, interpreting the backslash escapes bash's
+ * builtin understands. Returns true when `\c` was seen: that stops everything,
+ * including the trailing newline, exactly like bash.
+ *
+ * Unknown escapes are copied through with their backslash (`\q` stays `\q`),
+ * because a path or a regular expression on the command line must survive
+ * `echo -e` unchanged - bash does the same and scripts rely on it. */
+fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b'\\' || i + 1 >= a.len() {
+            putc(out, a[i]);
+            i += 1;
             continue;
         }
+        let c = a[i + 1];
+        i += 2;
+        match c {
+            b'n' => putc(out, b'\n'),
+            b't' => putc(out, b'\t'),
+            b'r' => putc(out, b'\r'),
+            b'a' => putc(out, 0x07),
+            b'b' => putc(out, 0x08),
+            b'e' => putc(out, 0x1b),
+            b'\\' => putc(out, b'\\'),
+            b'c' => return true,
+            /* `\0NNN`: up to three octal digits after the zero, as in bash.
+             * No digits at all still emits the NUL byte. */
+            b'0' => {
+                let mut val: u32 = 0;
+                let mut digits = 0;
+                while digits < 3 && i < a.len() && (b'0'..=b'7').contains(&a[i]) {
+                    val = val * 8 + (a[i] - b'0') as u32;
+                    i += 1;
+                    digits += 1;
+                }
+                putc(out, (val & 0xff) as u8);
+            }
+            _ => {
+                putc(out, b'\\');
+                putc(out, c);
+            }
+        }
+    }
+    false
+}
+
+fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Leading flags only, as in every POSIX shell, and `--` ends the option
+     * scan. The flag used to be recognised anywhere in the argument list, so
+     * `echo a -n` printed "a" with no newline and silently lost the "-n":
+     * redirected into a file it welded itself onto the previous line, and
+     * `echo done $x -n` looked like it had printed "-n". Any later `-n` is
+     * ordinary text now, exactly like `echo a -- -n`.
+     *
+     * `-e` and bundled forms (`-ne`, `-en`) were missing altogether: they fell
+     * into the operand list and came out as the literal text "-e", so
+     * `echo -e 'a\tb'` printed the two characters backslash-t and every script
+     * that used a tab or a newline in a message got the raw escape instead.
+     * An unknown letter after the dash is still ordinary text, not a silent
+     * flag, so `echo -x` keeps printing "-x". */
+    let mut start = 1;
+    let mut nflag = false;
+    let mut eflag = false;
+    while start < cmd.argc && cmd.argv[start].len() > 1 && cmd.argv[start][0] == b'-' {
+        let a = cmd.argv[start];
+        if a == b"--" {
+            start += 1;
+            break;
+        }
+        let mut ok = true;
+        for &f in &a[1..] {
+            match f {
+                b'n' => nflag = true,
+                b'e' => eflag = true,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        start += 1;
+    }
+    let mut first = true;
+    let mut stop = false;
+    for k in start..cmd.argc {
+        let a = cmd.argv[k];
         if !first {
             putc(out, b' ');
         }
-        putb(out, a);
+        if eflag {
+            stop = echo_escaped(out, a);
+        } else {
+            putb(out, a);
+        }
         first = false;
+        if stop {
+            /* `\c` suppresses the rest of the line and the newline too. */
+            return 0;
+        }
     }
     if !nflag {
         putc(out, b'\n');
@@ -361,17 +586,58 @@ fn mkdir_one(_shell: &Shell, ap: &str) -> bool {
 }
 
 fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* Only the exact word "-p" was recognized, so the very common `mkdir -pv
+     * a/b` (and `-pm`, and `--parents`) fell through to the operand list and
+     * created a directory literally named "-pv" in the current directory
+     * before failing on the real path. Bundled flags are split here and an
+     * unknown switch aborts the command instead of becoming a file name. */
     let mut parents = false;
+    let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-p" {
-            parents = true;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--parents" {
+                parents = true;
+                continue;
+            }
+            if a == b"--verbose" {
+                verbose = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "mkdir: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => parents = true,
+                    b'v' => verbose = true,
+                    _ => {
+                        puts(out, "mkdir: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
         } else if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+    }
+    /* No operand used to run the loop zero times and return 0, so `mkdir`
+     * with an expanded-to-nothing variable reported success and the installer
+     * that trusted it wrote into a directory that was never created. */
+    if pc == 0 {
+        puts(out, "mkdir: missing operand\n");
+        return 1;
     }
     let mut status = 0;
     for pi in 0..pc {
@@ -387,6 +653,7 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             // Walk components, creating each that is missing.
             let mut acc = [0u8; PATH_MAX];
             let mut acc_len = 0usize;
+            let mut failed = false;
             if abs[0] == b'/' {
                 acc[0] = b'/';
                 acc_len = 1;
@@ -415,11 +682,32 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                             putb(out, paths[pi]);
                             putc(out, b'\n');
                             status = 1;
+                            failed = true;
                             break;
+                        }
+                        if verbose {
+                            puts(out, "mkdir: created directory '");
+                            putb(out, cur.as_bytes());
+                            puts(out, "'\n");
                         }
                     }
                 }
                 i = j + 1;
+            }
+            /* Every component either existed or was just created, yet the
+             * target may still not be a directory: `mkdir -p f` and
+             * `mkdir -p f/x` both walk over a regular file at `f` and "succeed"
+             * doing nothing (the second one then fails on its own). GNU reports
+             * "File exists" and exits 1, and so must this: an installer that
+             * mistook that for a created directory writes into a file path. */
+            if !failed {
+                let made = fs::stat(ap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+                if !made {
+                    puts(out, "mkdir: cannot create directory: ");
+                    putb(out, paths[pi]);
+                    puts(out, ": file exists\n");
+                    status = 1;
+                }
             }
         } else {
             if !fs::stat(ap).is_none() {
@@ -432,6 +720,10 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 putb(out, paths[pi]);
                 putc(out, b'\n');
                 status = 1;
+            } else if verbose {
+                puts(out, "mkdir: created directory '");
+                putb(out, paths[pi]);
+                puts(out, "'\n");
             }
         }
     }
@@ -449,14 +741,14 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
  * them behind. Asking for "entry number N" one at a time keeps exactly one
  * descriptor alive, and costs no more than before, because every `readdir`
  * already rescans the directory from the top to honour its skip index. */
-enum DirPick {
+pub(super) enum DirPick {
     Entry(fs::DirEntry),
     End,
     Unopenable,
     Unreadable,
 }
 
-fn dir_entry_at(ap: &str, index: usize) -> DirPick {
+pub(super) fn dir_entry_at(ap: &str, index: usize) -> DirPick {
     let Some(fd) = fs::opendir(ap) else {
         return DirPick::Unopenable;
     };
@@ -501,10 +793,21 @@ fn is_dot_entry(name: &str) -> bool {
     name == "." || name == ".."
 }
 
-fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+/* `prog` names the command in every message: `rm` deletes, and `mv` runs the
+ * same walk to drop a source it has already copied to another mount. */
+fn remove_recursive(
+    prog: &str,
+    shell: &Shell,
+    ap: &str,
+    path: &[u8],
+    out: &mut dyn Sink,
+    status: &mut i32,
+    verbose: bool,
+) {
     match fs::stat(ap) {
         None => {
-            puts(out, "rm: cannot remove: ");
+            puts(out, prog);
+            puts(out, ": cannot remove: ");
             putb(out, path);
             puts(out, ": no such file or directory\n");
             *status = 1;
@@ -526,12 +829,12 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
                     DirPick::Entry(e) => e,
                     DirPick::End => break,
                     DirPick::Unopenable => {
-                        dir_error(out, "rm", path, "cannot open directory");
+                        dir_error(out, prog, path, "cannot open directory");
                         *status = 1;
                         return;
                     }
                     DirPick::Unreadable => {
-                        dir_error(out, "rm", path, "cannot read directory");
+                        dir_error(out, prog, path, "cannot read directory");
                         *status = 1;
                         return;
                     }
@@ -542,27 +845,41 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
                 let mut cab = [0u8; PATH_MAX];
                 let cn = shell.abs_path(&child[..cl], &mut cab);
                 let cap = to_str(&cab[..cn]);
-                remove_recursive(shell, cap, &child[..cl], out, status);
+                remove_recursive(prog, shell, cap, &child[..cl], out, status, verbose);
                 /* Nothing came off: another pass would spin on the same
                  * entry forever. */
                 if let DirPick::Entry(next) = dir_entry_at(ap, base) {
                     if next.name() == nm {
-                        dir_error(out, "rm", &child[..cl], "cannot remove");
+                        dir_error(out, prog, &child[..cl], "cannot remove");
                         *status = 1;
                         return;
                     }
                 }
             }
-            if !fs::unlink(ap) && *status == 0 {
-                puts(out, "rm: cannot remove directory: ");
+            if fs::unlink(ap) {
+                if verbose {
+                    puts(out, "removed directory '");
+                    putb(out, path);
+                    puts(out, "'\n");
+                }
+            } else if *status == 0 {
+                puts(out, prog);
+                puts(out, ": cannot remove directory: ");
                 putb(out, path);
                 putc(out, b'\n');
                 *status = 1;
             }
         }
         Some(_) => {
-            if !fs::unlink(ap) {
-                puts(out, "rm: cannot remove: ");
+            if fs::unlink(ap) {
+                if verbose {
+                    puts(out, "removed '");
+                    putb(out, path);
+                    puts(out, "'\n");
+                }
+            } else {
+                puts(out, prog);
+                puts(out, ": cannot remove: ");
                 putb(out, path);
                 putc(out, b'\n');
                 *status = 1;
@@ -574,22 +891,79 @@ fn remove_recursive(shell: &Shell, ap: &str, path: &[u8], out: &mut dyn Sink, st
 fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut recursive = false;
     let mut force = false;
+    /* `rm -d empty` / `rm -v gone` / `rm --dir` / `rm --verbose` used to be
+     * rejected as invalid or unrecognised options, so a clean-up script that
+     * asked for the GNU spelling got exit 1 and left the directory standing -
+     * and nobody could see what a batch removal had actually touched. Both
+     * switches are what coreutils documents: `-d` removes empty directories
+     * (the rmdir action), `-v` names each path it removes, on stdout. */
+    let mut dir_ok = false;
+    let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if !a.is_empty() && a[0] == b'-' {
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--recursive" {
+                recursive = true;
+                continue;
+            }
+            if a == b"--force" {
+                force = true;
+                continue;
+            }
+            if a == b"--dir" {
+                dir_ok = true;
+                continue;
+            }
+            if a == b"--verbose" {
+                verbose = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                /* Every unanswered switch used to be dropped and the removal
+                 * went ahead anyway: `rm -i x` deleted without asking,
+                 * `rm -R d` (meant recursive) exited 0 having removed
+                 * nothing, and `rm --dry-run d` picked the 'r' out of the
+                 * word and really deleted the tree. Anything this shell does
+                 * not implement must abort the whole command. */
+                puts(out, "rm: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
             for &f in &a[1..] {
                 match f {
-                    b'r' => recursive = true,
+                    b'r' | b'R' => recursive = true,
                     b'f' => force = true,
-                    _ => {}
+                    b'd' => dir_ok = true,
+                    b'v' => verbose = true,
+                    _ => {
+                        puts(out, "rm: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
         } else if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+    }
+    /* A bare `rm` answered nothing: with no operand the loop below ran zero
+     * times and the command exited 0, so a script whose variable expanded
+     * empty believed it had deleted something. POSIX singles this case out:
+     * without -f it is an error, with -f it stays silent and successful. */
+    if pc == 0 {
+        if force {
+            return 0;
+        }
+        puts(out, "rm: missing operand\n");
+        return 1;
     }
     let mut status = 0;
     for pi in 0..pc {
@@ -632,7 +1006,29 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 }
             }
             Some(st) if st.mode == fs::MODE_DIR && !recursive => {
-                if !force {
+                if dir_ok {
+                    /* `-d` turns rm into rmdir for this operand: the kernel
+                     * unlink refuses a non-empty directory, so an empty one
+                     * goes and anything else is reported without touching the
+                     * contents. -f does not soften that (it only silences
+                     * "no such file"), same as coreutils. */
+                    if fs::unlink(ap) {
+                        if verbose {
+                            puts(out, "removed directory '");
+                            putb(out, paths[pi]);
+                            puts(out, "'\n");
+                        }
+                    } else {
+                        puts(out, "rm: cannot remove '");
+                        putb(out, paths[pi]);
+                        puts(out, "': Directory not empty\n");
+                        status = 1;
+                    }
+                } else {
+                    /* -f suppresses "no such file", not "this is a directory":
+                     * `rm -f /temp` used to exit 0 with no output while the
+                     * directory was still there, so a clean-up loop believed it
+                     * had removed everything it was pointed at. */
                     puts(out, "rm: cannot remove '");
                     putb(out, paths[pi]);
                     puts(out, "': is a directory (use -r)\n");
@@ -641,14 +1037,18 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             _ => {
                 if recursive {
-                    remove_recursive(shell, ap, paths[pi], out, &mut status);
-                } else if !fs::unlink(ap) {
-                    if !force {
-                        puts(out, "rm: cannot remove: ");
+                    remove_recursive("rm", shell, ap, paths[pi], out, &mut status, verbose);
+                } else if fs::unlink(ap) {
+                    if verbose {
+                        puts(out, "removed '");
                         putb(out, paths[pi]);
-                        putc(out, b'\n');
-                        status = 1;
+                        puts(out, "'\n");
                     }
+                } else if !force {
+                    puts(out, "rm: cannot remove: ");
+                    putb(out, paths[pi]);
+                    putc(out, b'\n');
+                    status = 1;
                 }
             }
         }
@@ -657,38 +1057,127 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 }
 
 fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut status = 0;
+    /* rmdir never looked at a single argument: `rmdir -p a/b` tried to remove
+     * a directory called "-p" and then died on "no such file", `rmdir -- x`
+     * did the same with "--", and `rmdir .` on an empty directory really
+     * unlinked the shell's own cwd and left the session standing in a
+     * directory that no longer existed. The literal "." / ".." refusal is
+     * the one GNU rmdir makes, and it is the only thing standing between a
+     * typo and a dangling cwd. */
+    let mut parents = false;
+    let mut ignore_nonempty = false;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(a, &mut abs);
-        if n == 0 {
-            puts(out, "rmdir: path too long\n");
-            status = 1;
-            continue;
-        }
-        let ap = to_str(&abs[..n]);
-        match fs::stat(ap) {
-            None => {
-                puts(out, "rmdir: failed to remove '");
-                putb(out, a);
-                puts(out, "': no such file or directory\n");
-                status = 1;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--parents" {
+                parents = true;
+                continue;
             }
-            Some(st) if st.mode != fs::MODE_DIR => {
-                puts(out, "rmdir: failed to remove '");
-                putb(out, a);
-                puts(out, "': not a directory\n");
-                status = 1;
+            if a == b"--ignore-fail-on-non-empty" {
+                ignore_nonempty = true;
+                continue;
             }
-            _ => {
-                if !fs::unlink(ap) {
-                    puts(out, "rmdir: failed to remove '");
-                    putb(out, a);
-                    puts(out, "': directory not empty\n");
-                    status = 1;
+            if a.starts_with(b"--") {
+                puts(out, "rmdir: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => parents = true,
+                    _ => {
+                        puts(out, "rmdir: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
                 }
             }
+        } else if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+    }
+    if pc == 0 {
+        puts(out, "rmdir: missing operand\n");
+        return 1;
+    }
+    let mut status = 0;
+    for pi in 0..pc {
+        let mut arg = paths[pi];
+        loop {
+            if arg == b"." || arg == b".." {
+                puts(out, "rmdir: refusing to remove '.' or '..' directory: skipping ");
+                putb(out, arg);
+                putc(out, b'\n');
+                status = 1;
+                break;
+            }
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(arg, &mut abs);
+            if n == 0 {
+                puts(out, "rmdir: path too long\n");
+                status = 1;
+                break;
+            }
+            let ap = to_str(&abs[..n]);
+            match fs::stat(ap) {
+                None => {
+                    puts(out, "rmdir: failed to remove '");
+                    putb(out, arg);
+                    puts(out, "': no such file or directory\n");
+                    status = 1;
+                    break;
+                }
+                Some(st) if st.mode != fs::MODE_DIR => {
+                    puts(out, "rmdir: failed to remove '");
+                    putb(out, arg);
+                    puts(out, "': not a directory\n");
+                    status = 1;
+                    break;
+                }
+                _ => {
+                    if !fs::unlink(ap) {
+                        if !ignore_nonempty {
+                            puts(out, "rmdir: failed to remove '");
+                            putb(out, arg);
+                            puts(out, "': directory not empty\n");
+                            status = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !parents {
+                break;
+            }
+            /* -p walks up: drop the last component and try its parent, which
+             * stops as soon as one of them is not empty (or missing). */
+            let mut cut = arg.len();
+            while cut > 0 && arg[cut - 1] == b'/' {
+                cut -= 1;
+            }
+            let mut slash = cut;
+            while slash > 0 && arg[slash - 1] != b'/' {
+                slash -= 1;
+            }
+            if slash == 0 {
+                break;
+            }
+            let mut end = slash;
+            while end > 0 && arg[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            arg = &arg[..end];
         }
     }
     status
@@ -712,9 +1201,13 @@ fn path_within(child: &str, parent: &str) -> bool {
     cb.len() > pb.len() && cb.starts_with(pb) && cb[pb.len()] == b'/'
 }
 
-fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
+/* `prog` is the command that owns the message: `cp` copies, and `mv` reuses
+ * the same walk when a move has to be emulated (cross-mount, or a back end
+ * without rename), so a failure there must not be reported as `cp:`. */
+fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &mut i32) {
     if src == dst {
-        puts(out, "cp: '");
+        puts(out, prog);
+        puts(out, ": '");
         putb(out, src.as_bytes());
         puts(out, "' and '");
         putb(out, dst.as_bytes());
@@ -725,7 +1218,10 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
     let fd = match fs::open(src, false) {
         Some(f) => f,
         None => {
-            puts(out, "cp: cannot open for read\n");
+            puts(out, prog);
+            puts(out, ": cannot open for read: ");
+            putb(out, src.as_bytes());
+            putc(out, b'\n');
             *status = 1;
             return;
         }
@@ -743,7 +1239,8 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
         Some(f) => f,
         None => {
             fs::close(fd);
-            puts(out, "cp: cannot create: ");
+            puts(out, prog);
+            puts(out, ": cannot create: ");
             putb(out, dst.as_bytes());
             putc(out, b'\n');
             *status = 1;
@@ -771,22 +1268,26 @@ fn copy_file(_shell: &Shell, src: &str, dst: &str, out: &mut dyn Sink, status: &
     fs::close(d_fd);
     if !ok {
         *status = 1;
-        puts(out, "cp: write failed\n");
+        puts(out, prog);
+        puts(out, ": write failed: ");
+        putb(out, dst.as_bytes());
+        putc(out, b'\n');
         let _ = fs::unlink(dst);
     }
 }
 
-fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
+fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, dst_path: &[u8], out: &mut dyn Sink, status: &mut i32) {
     match fs::stat(src_ap) {
         None => {
-            puts(out, "cp: cannot stat source\n");
+            dir_error(out, prog, src_path, "cannot stat source");
             *status = 1;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
             if !fs::stat(dst_ap).is_none() {
                 // ok, already exists
             } else if !fs::mkdir(dst_ap) {
-                puts(out, "cp: cannot create directory: ");
+                puts(out, prog);
+                puts(out, ": cannot create directory: ");
                 putb(out, dst_path);
                 putc(out, b'\n');
                 *status = 1;
@@ -798,12 +1299,12 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     DirPick::Entry(e) => e,
                     DirPick::End => break,
                     DirPick::Unopenable => {
-                        dir_error(out, "cp", src_path, "cannot open directory");
+                        dir_error(out, prog, src_path, "cannot open directory");
                         *status = 1;
                         return;
                     }
                     DirPick::Unreadable => {
-                        dir_error(out, "cp", src_path, "cannot read directory");
+                        dir_error(out, prog, src_path, "cannot read directory");
                         *status = 1;
                         return;
                     }
@@ -824,12 +1325,12 @@ fn copy_recursive(shell: &Shell, src_ap: &str, src_path: &[u8], dst_ap: &str, ds
                     let mut cdst_abs = [0u8; PATH_MAX];
                     let dn = shell.abs_path(&cdst[..dl], &mut cdst_abs);
                     let dap = to_str(&cdst_abs[..dn]);
-                    copy_recursive(shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
+                    copy_recursive(prog, shell, cap, &csrc[..cl], dap, &cdst[..dl], out, status);
                 }
                 index += 1;
             }
         }
-        Some(_) => copy_file(shell, src_ap, dst_ap, out, status),
+        Some(_) => copy_file(prog, shell, src_ap, dst_ap, out, status),
     }
 }
 
@@ -837,17 +1338,55 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut recursive = false;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-r" || a == b"-R" || a == b"--recursive" {
-            recursive = true;
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--recursive" {
+                recursive = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "cp: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    /* Only the bundled forms were understood before, and an
+                     * unrecognised one became a source operand: `cp -rf a b`
+                     * asked to copy a file called "-rf" and then refused with
+                     * "target 'b' is not a directory", so the backup it was
+                     * supposed to make silently never happened. */
+                    b'r' | b'R' => recursive = true,
+                    b'f' => {} /* cp already replaces the target; accepted */
+                    _ => {
+                        puts(out, "cp: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
         } else if ac < MAX_ARGS {
             args[ac] = a;
             ac += 1;
         }
     }
     if ac < 2 {
-        puts(out, "cp: missing file operand\n");
+        /* One operand names a source that has nowhere to go; GNU says so and
+         * repeats it, so the message tells the reader which file was left
+         * out instead of a bare "missing operand". */
+        if ac == 0 {
+            puts(out, "cp: missing file operand\n");
+        } else {
+            puts(out, "cp: missing destination file operand after '");
+            putb(out, args[0]);
+            puts(out, "'\n");
+        }
         return 1;
     }
     let dest = args[ac - 1];
@@ -914,7 +1453,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_recursive(shell, sap, args[k], dap_str, dpath, out, &mut status);
+            copy_recursive("cp", shell, sap, args[k], dap_str, dpath, out, &mut status);
         } else {
             /* `cp dir file` used to run the directory through copy_file: the
              * open succeeds, every read fails, an empty destination is
@@ -928,18 +1467,105 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 status = 1;
                 continue;
             }
-            copy_file(shell, sap, dap_str, out, &mut status);
+            copy_file("cp", shell, sap, dap_str, out, &mut status);
         }
     }
     status
 }
 
+/* A move the rename syscall cannot perform: the two paths live on different
+ * mounts (the kernel answers EXDEV), or the owning back end has no rename
+ * operation at all (ERR_NOSYS - every ext4 mount today). Both are real moves
+ * the user asked for, so do what mv(1) does: copy the contents, then drop the
+ * source - and drop the source only once the copy is complete, so a failure
+ * half way leaves the original where it was. */
+fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out: &mut dyn Sink) -> bool {
+    let is_dir = fs::stat(src_ap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+    if is_dir && path_within(dst_ap, src_ap) {
+        puts(out, "mv: cannot move '");
+        putb(out, src_disp);
+        puts(out, "' into a subdirectory of itself, '");
+        putb(out, dst_ap.as_bytes());
+        puts(out, "'\n");
+        return false;
+    }
+    let mut bad = 0i32;
+    if is_dir {
+        copy_recursive("mv", shell, src_ap, src_disp, dst_ap, dst_ap.as_bytes(), out, &mut bad);
+    } else {
+        copy_file("mv", shell, src_ap, dst_ap, out, &mut bad);
+    }
+    if bad != 0 {
+        return false;
+    }
+    if is_dir {
+        remove_recursive("mv", shell, src_ap, src_disp, out, &mut bad, false);
+        return bad == 0;
+    }
+    if !fs::unlink(src_ap) {
+        puts(out, "mv: cannot remove source: ");
+        putb(out, src_disp);
+        putc(out, b'\n');
+        return false;
+    }
+    true
+}
+
 fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc < 3 {
-        puts(out, "mv: missing destination\n");
+    /* Options were never parsed here: every argument was an operand, so
+     * `mv -f a b` counted "-f" as the source and the last name as the
+     * destination of a two-source move, then failed with "target 'b' is not
+     * a directory" - a move that should have been trivial. */
+    let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut ac = 0;
+    let mut opts_done = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--force" {
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "mv: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'f' => {} /* rename already replaces the target */
+                    _ => {
+                        /* -i and -n cannot be honoured: there is no prompt
+                         * and rename always overwrites, so accepting them
+                         * would quietly do the opposite of what was asked. */
+                        puts(out, "mv: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if ac < MAX_ARGS {
+            args[ac] = a;
+            ac += 1;
+        }
+    }
+    if ac < 2 {
+        /* Zero operands never reached a rename and returned 1 with a message
+         * that did not say which operand was missing; a single operand has a
+         * source but no target, which GNU spells out. */
+        if ac == 0 {
+            puts(out, "mv: missing file operand\n");
+        } else {
+            puts(out, "mv: missing destination file operand after '");
+            putb(out, args[0]);
+            puts(out, "'\n");
+        }
         return 1;
     }
-    let dest = cmd.argv[cmd.argc - 1];
+    let dest = args[ac - 1];
     let mut dabs = [0u8; PATH_MAX];
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
@@ -948,15 +1574,15 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
      * renames every source onto the same name: the first one is replaced by
      * the second (rename overwrites), so the command "succeeds" while quietly
      * destroying the first file. */
-    if cmd.argc > 3 && !dest_is_dir {
+    if ac > 2 && !dest_is_dir {
         puts(out, "mv: target '");
         putb(out, dest);
         puts(out, "' is not a directory\n");
         return 1;
     }
     let mut status = 0;
-    for k in 1..cmd.argc - 1 {
-        let src = cmd.argv[k];
+    for k in 0..ac - 1 {
+        let src = args[k];
         let mut sabs = [0u8; PATH_MAX];
         let sn = shell.abs_path(src, &mut sabs);
         let sap = to_str(&sabs[..sn]);
@@ -973,12 +1599,22 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             shell.abs_path(dest, &mut tbuf)
         };
         let target = to_str(&tbuf[..tn]);
-        if !fs::rename(sap, target) {
-            puts(out, "mv: cannot move '");
-            putb(out, src);
-            puts(out, "'\n");
-            status = 1;
+        let rc = fs::rename_code(sap, target);
+        if rc == 0 {
+            continue;
         }
+        /* Both of these mean "the rename syscall cannot do it, the move can
+         * still happen": different mounts, or a back end without rename. */
+        if rc == fs::ERR_EXDEV || rc == fs::ERR_NOSYS {
+            if !move_by_copy(shell, sap, src, target, out) {
+                status = 1;
+            }
+            continue;
+        }
+        puts(out, "mv: cannot move '");
+        putb(out, src);
+        puts(out, "'\n");
+        status = 1;
     }
     status
 }
@@ -1405,9 +2041,16 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
             putb(out, name);
             puts(out, " is a shell builtin\n");
         } else if KNOWN_APPS.iter().any(|a| a.as_bytes() == name) {
+            /* The kernel seeds every built-in to /Novus/bin as a NUC file on a
+             * writable root and runs that copy; on a read-only root the same
+             * image runs from the kernel blob. This used to answer "/bin/",
+             * a directory that does not exist anywhere in the tree. */
             putb(out, name);
-            puts(out, " is /bin/");
+            puts(out, " is ");
+            puts(out, SYSAPP_DIR);
+            putc(out, b'/');
             putb(out, name);
+            puts(out, SYSAPP_EXT);
             putc(out, b'\n');
         } else {
             putb(out, name);
@@ -1418,17 +2061,91 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 }
 
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut status = 0;
+    /* Nothing here was parsed as an option: every argument was a path, so
+     * `touch -c /w/x` created a file literally named "-c" in the current
+     * directory and then touched the real path, and `touch -q /w/x` did the
+     * same instead of refusing a switch it cannot honour. Only -c/--no-create
+     * is implemented: the VFS has no utime, so -a/-m/-d/-t/-r would be
+     * accepted and then change nothing - refused instead of lying. */
+    let mut no_create = false;
+    let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pc = 0;
+    let mut opts_done = false;
     for k in 1..cmd.argc {
         let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--no-create" {
+                no_create = true;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "touch: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                return 1;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'c' => no_create = true,
+                    _ => {
+                        puts(out, "touch: invalid option -- '");
+                        putc(out, f);
+                        puts(out, "'\n");
+                        return 1;
+                    }
+                }
+            }
+        } else if pc < MAX_ARGS {
+            paths[pc] = a;
+            pc += 1;
+        }
+    }
+    /* Zero operands used to return 0 silently - same shape as the `rm` bug:
+     * a script that expanded its file list to nothing believed it had
+     * touched something. */
+    if pc == 0 {
+        puts(out, "touch: missing file operand\n");
+        return 1;
+    }
+    let mut status = 0;
+    for pi in 0..pc {
+        let a = paths[pi];
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
-        if fs::open(ap, true).is_none() {
-            puts(out, "touch: cannot touch '");
-            putb(out, a);
-            putc(out, b'\n');
-            status = 1;
+        /* Two defects lived in the one-liner that used to be here. First, an
+         * existing path was opened only to prove it exists and the descriptor
+         * was never closed: the task table holds TASK_FD_MAX entries and the
+         * shell never exits, so thirteen touches in a row left every later
+         * redirect and even `ls` failing with "cannot open". Second, a
+         * directory opened just as happily and got a success, while GNU touch
+         * refuses it. Stat first: nothing to update on a file that already
+         * exists, and the create path closes the descriptor it opens. */
+        match fs::stat(ap) {
+            Some(st) => {
+                if st.mode == fs::MODE_DIR {
+                    puts(out, "touch: ");
+                    putb(out, a);
+                    puts(out, ": is a directory\n");
+                    status = 1;
+                }
+            }
+            None => {
+                if no_create {
+                    continue;
+                }
+                match fs::open(ap, true) {
+                    Some(fd) => { fs::close(fd); }
+                    None => {
+                        puts(out, "touch: cannot touch '");
+                        putb(out, a);
+                        puts(out, "'\n");
+                        status = 1;
+                    }
+                }
+            }
         }
     }
     status
@@ -1498,31 +2215,42 @@ fn print_wc_line(out: &mut dyn Sink, c: &WcCount, sel: WcSel, name: Option<&[u8]
 /* `wc -l` is the way everyone asks "how many lines is this", but the command
  * had no option handling at all: `-l` fell through to the file loop and came
  * back as "no such file". Accept `-l`, `-w`, `-c` and their combinations; the
- * first flag seen turns the default all-three report into a selection. */
-fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
+ * first flag seen turns the default all-three report into a selection.
+ *
+ * `--` ends the options, as in every other nsh command that parses switches:
+ * without it `wc -l -- log` tried to open an operand literally named "--",
+ * printed "wc: --: no such file" and exited 1 after counting the real file, so
+ * a correct invocation looked like a failure to any `&&` chain.
+ *
+ * An unknown switch used to be skipped here (`ok = false; continue;`), which
+ * dropped it back into the operand loop: `wc -x log` answered
+ * "wc: -x: no such file" and then counted the file anyway, so a typo looked
+ * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
+ * not a switch: it is the operand that names standard input. */
+fn parse_wc_flags(cmd: &Cmd, out: &mut dyn Sink) -> Result<(WcSel, u64), i32> {
     let mut sel = WcSel { lines: true, words: true, bytes: true };
     let mut mask = 0u64;
     let mut explicit = false;
     for k in 1..cmd.argc.min(64) {
         let a = cmd.argv[k];
+        if a == b"--" {
+            mask |= 1u64 << k;
+            break;
+        }
         if a.len() < 2 || a[0] != b'-' {
             continue;
         }
         let (mut l, mut w, mut c) = (false, false, false);
-        let mut ok = true;
         for &ch in a[1..].iter() {
             match ch {
                 b'l' => l = true,
                 b'w' => w = true,
                 b'c' => c = true,
                 _ => {
-                    ok = false;
-                    break;
+                    bad_option(out, b"wc", ch, WC_USAGE);
+                    return Err(2);
                 }
             }
-        }
-        if !ok {
-            continue;
         }
         mask |= 1u64 << k;
         if !explicit {
@@ -1533,18 +2261,34 @@ fn parse_wc_flags(cmd: &Cmd) -> (WcSel, u64) {
         sel.words |= w;
         sel.bytes |= c;
     }
-    (sel, mask)
+    Ok((sel, mask))
 }
 
-fn wc_is_opt(mask: u64, k: usize) -> bool {
+const WC_USAGE: &[u8] = b"usage: wc [-l] [-w] [-c] [file...]\n";
+
+/// `<cmd>: invalid option -- 'x'` followed by the usage line, which is how
+/// `grep` already answers a switch it does not know.
+fn bad_option(out: &mut dyn Sink, cmd: &[u8], ch: u8, usage: &[u8]) {
+    putb(out, cmd);
+    puts(out, ": invalid option -- '");
+    putc(out, ch);
+    puts(out, "'\n");
+    out.write(usage);
+}
+
+/// Was argument `k` consumed as an option (so it is not an operand)?
+fn arg_is_opt(mask: u64, k: usize) -> bool {
     k < 64 && mask & (1u64 << k) != 0
 }
 
 fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let (sel, opt_mask) = parse_wc_flags(cmd);
+    let (sel, opt_mask) = match parse_wc_flags(cmd, out) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     let mut any_file = false;
     for k in 1..cmd.argc {
-        if !wc_is_opt(opt_mask, k) {
+        if !arg_is_opt(opt_mask, k) {
             any_file = true;
             break;
         }
@@ -1566,10 +2310,30 @@ fn cmd_wc(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -
     let mut total = WcCount::default();
     let mut files = 0u32;
     for k in 1..cmd.argc {
-        if wc_is_opt(opt_mask, k) {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
         let a = cmd.argv[k];
+        /* `cat log | wc -` is how everyone spells "count what came down the
+         * pipe"; the "-" used to be opened as a file and answered
+         * "wc: -: no such file" with exit 1. */
+        if a == b"-" {
+            let mut c = WcCount::default();
+            let mut buf = [0u8; fs::IO_MAX];
+            loop {
+                let r = stdin.read(&mut buf);
+                if r == 0 {
+                    break;
+                }
+                c.feed(&buf[..r]);
+            }
+            files += 1;
+            total.lines += c.lines;
+            total.words += c.words;
+            total.bytes += c.bytes;
+            print_wc_line(out, &c, sel, Some(b"-"));
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         let ap = to_str(&abs[..n]);
@@ -1644,24 +2408,216 @@ fn tail_start(data: &[u8], lines: usize) -> usize {
  * most one block), and the old version kept line starts in a fixed
  * 256-entry table, so `head -n 300` of a long log silently stopped at 256
  * lines. Find the bounds by scanning instead. */
-fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
-    if lines == 0 {
-        return;
+/// Offset of the (1-based) `n`th line of `data`, i.e. where `tail -n +N`
+/// starts. A buffer that does not hold that many lines yields its length, so
+/// the caller prints nothing instead of repeating the last line.
+fn line_start(data: &[u8], n: usize) -> usize {
+    if n <= 1 {
+        return 0;
     }
-    if head {
-        let mut seen = 0usize;
-        for i in 0..data.len() {
-            if data[i] == b'\n' {
-                seen += 1;
-                if seen == lines {
-                    out.write(&data[..i + 1]);
-                    return;
-                }
+    let mut seen = 0usize;
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == n - 1 {
+                return i + 1;
             }
         }
-        out.write(data);
-    } else {
-        out.write(&data[tail_start(data, lines)..]);
+    }
+    data.len()
+}
+
+/* `head -c N` / `tail -c N`: first / last N bytes. Line counting answers "how
+ * many records", but a log tail is often asked for in bytes, and both commands
+ * refused `-c` outright. The byte paths below are the streaming forms of the
+ * line paths: `head` stops after N bytes, `tail` seeks to size-N.
+ *
+ * The signed spellings are the ones a log reader actually needs and neither
+ * command could express: `head -c -N` / `head -n -N` drop a trailer ("all but
+ * the last N"), and `tail -c +N` / `tail -n +N` start at a known offset, which
+ * is how a script resumes after the part it has already read. */
+#[derive(Clone, Copy)]
+enum ByteLimit {
+    First(usize),
+    AllBut(usize),
+}
+
+#[derive(Clone, Copy)]
+enum ByteFrom {
+    Last(usize),
+    From(usize),
+}
+
+/// Read a stream into `buf` until it fills up or the writer closes; returns
+/// how much landed in the buffer. Input longer than the buffer is cut.
+fn slurp(stdin: &mut Stdin, buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    loop {
+        let r = stdin.read(&mut buf[n..]);
+        if r == 0 {
+            break;
+        }
+        n += r;
+        if n == buf.len() {
+            break;
+        }
+    }
+    n
+}
+
+fn head_file_bytes(shell: &Shell, path: &[u8], lim: ByteLimit, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "head: bad path\n");
+        return 1;
+    }
+    let fd = match fs::open(to_str(&abs[..n]), false) {
+        Some(f) => f,
+        None => {
+            puts(out, "head: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let limit = match lim {
+        ByteLimit::First(v) => v as u64,
+        ByteLimit::AllBut(v) => match fs::lseek(fd, 0, fs::SEEK_END) {
+            size if size >= 0 => (size as u64).saturating_sub(v as u64),
+            _ => 0,
+        },
+    };
+    if fs::lseek(fd, 0, fs::SEEK_SET) < 0 {
+        fs::close(fd);
+        puts(out, "head: seek error\n");
+        return 1;
+    }
+    let status = dump_prefix(fd, limit as usize, out, b"head", path);
+    fs::close(fd);
+    status
+}
+
+fn head_stream_bytes(stdin: &mut Stdin, lim: ByteLimit, out: &mut dyn Sink) -> i32 {
+    match lim {
+        ByteLimit::First(0) => 0,
+        ByteLimit::First(bytes) => {
+            let mut buf = [0u8; fs::IO_MAX];
+            let mut left = bytes;
+            while left > 0 {
+                let want = left.min(buf.len());
+                let r = stdin.read(&mut buf[..want]);
+                if r == 0 {
+                    break;
+                }
+                out.write(&buf[..r]);
+                left -= r;
+            }
+            0
+        }
+        /* "All but the last N" is only decidable once the input ends, so the
+         * stream is materialised - at most SPILL_RAM, like `tail` on a stream. */
+        ByteLimit::AllBut(bytes) => {
+            let mut buf = [0u8; super::SPILL_RAM];
+            let n = slurp(stdin, &mut buf);
+            out.write(&buf[..n.saturating_sub(bytes)]);
+            0
+        }
+    }
+}
+
+fn tail_file_bytes(shell: &Shell, path: &[u8], from: ByteFrom, out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(path, &mut abs);
+    if n == 0 {
+        puts(out, "tail: bad path\n");
+        return 1;
+    }
+    let fd = match fs::open(to_str(&abs[..n]), false) {
+        Some(f) => f,
+        None => {
+            puts(out, "tail: ");
+            putb(out, path);
+            puts(out, ": no such file\n");
+            return 1;
+        }
+    };
+    let status = tail_fd_bytes(fd, from, out);
+    fs::close(fd);
+    status
+}
+
+fn tail_fd_bytes(fd: u64, from: ByteFrom, out: &mut dyn Sink) -> i32 {
+    let size = match fs::lseek(fd, 0, fs::SEEK_END) {
+        v if v >= 0 => v as u64,
+        _ => return 0,
+    };
+    let start = match from {
+        ByteFrom::Last(bytes) => size.saturating_sub(bytes as u64),
+        /* `+N` counts from one, like every other line/byte number here. */
+        ByteFrom::From(nth) => (nth as u64).saturating_sub(1).min(size),
+    };
+    if start >= size {
+        return 0;
+    }
+    if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
+        puts(out, "tail: seek error\n");
+        return 1;
+    }
+    dump_fd(fd, out, b"tail")
+}
+
+fn tail_stream_bytes(stdin: &mut Stdin, from: ByteFrom, out: &mut dyn Sink) -> i32 {
+    if let Some(fd) = stdin.fd() {
+        return tail_fd_bytes(fd, from, out);
+    }
+    let mut buf = [0u8; super::SPILL_RAM];
+    let n = slurp(stdin, &mut buf);
+    let start = match from {
+        ByteFrom::Last(bytes) => n.saturating_sub(bytes),
+        ByteFrom::From(nth) => nth.saturating_sub(1).min(n),
+    };
+    out.write(&buf[start..n]);
+    0
+}
+
+/// Copy at most `bytes` bytes of an open descriptor to `out`.
+fn dump_prefix(fd: u64, bytes: usize, out: &mut dyn Sink, name: &[u8], path: &[u8]) -> i32 {
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut left = bytes;
+    while left > 0 {
+        let want = left.min(buf.len());
+        let r = fs::read(fd, &mut buf[..want]);
+        if r < 0 {
+            putb(out, name);
+            puts(out, ": ");
+            putb(out, path);
+            puts(out, ": read error\n");
+            return 1;
+        }
+        if r == 0 {
+            break;
+        }
+        out.write(&buf[..r as usize]);
+        left -= r as usize;
+    }
+    0
+}
+
+/// Copy an open descriptor from its current offset to the end.
+fn dump_fd(fd: u64, out: &mut dyn Sink, name: &[u8]) -> i32 {
+    let mut buf = [0u8; fs::IO_MAX];
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            putb(out, name);
+            puts(out, ": read error\n");
+            return 1;
+        }
+        if r == 0 {
+            return 0;
+        }
+        out.write(&buf[..r as usize]);
     }
 }
 
@@ -1669,8 +2625,19 @@ fn print_head_tail(out: &mut dyn Sink, data: &[u8], lines: usize, head: bool) {
  * historical bare form (`-3`). Without the bare form `head -3 file` parsed
  * `-3` as a file name: it printed "head: -3: no such file" and then dumped the
  * default ten lines of the real file, so the count the user asked for was
- * silently replaced by ten. */
-fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
+ * silently replaced by ten.
+ *
+ * The result tells the caller *why* it did not get a count: `head -n` with
+ * nothing after it, and `head -n abc`, both used to fall through to the operand
+ * loop and be reported as missing files. */
+enum NOpt<'a> {
+    Count(usize, usize),
+    Missing,
+    Bad(&'a [u8]),
+    NotOpt,
+}
+
+fn n_option<'a>(cmd: &Cmd<'a>, k: usize) -> NOpt<'a> {
     let count = |b: &[u8]| -> Option<usize> {
         if b.is_empty() {
             return None;
@@ -1686,22 +2653,138 @@ fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
     };
     let a = cmd.argv[k];
     if a.len() < 2 || a[0] != b'-' {
-        return None;
+        return NOpt::NotOpt;
     }
     if a[1] != b'n' {
-        return if a[1].is_ascii_digit() {
-            count(&a[1..]).map(|v| (v, 1))
-        } else {
-            None
+        return match count(&a[1..]) {
+            Some(v) => NOpt::Count(v, 1),
+            None => NOpt::NotOpt,
         };
     }
     if a.len() > 2 {
-        return count(&a[2..]).map(|v| (v, 1));
+        return match count(&a[2..]) {
+            Some(v) => NOpt::Count(v, 1),
+            None => NOpt::Bad(&a[2..]),
+        };
     }
-    if k + 1 < cmd.argc {
-        return count(cmd.argv[k + 1]).map(|v| (v, 2));
+    if k + 1 >= cmd.argc {
+        return NOpt::Missing;
     }
-    None
+    match count(cmd.argv[k + 1]) {
+        Some(v) => NOpt::Count(v, 2),
+        None => NOpt::Bad(cmd.argv[k + 1]),
+    }
+}
+
+/* `head`/`tail` could only count lines, so `tail -c 200 access.log` looked for
+ * a file called "-c" and then dumped ten lines of the log: the byte count a
+ * user needs for a log tail was silently replaced by a line count. Track which
+ * unit was asked for; the last of `-n`/`-c` wins, as in GNU.
+ *
+ * A count may also carry a sign. `head` reads a minus as "all but the last N"
+ * and `tail` reads a plus as "start at N", which is how a script resumes where
+ * it stopped reading. The sign that means nothing for the command at hand is
+ * refused instead of being dropped: `head -c +5` and `head -c 5` differ in
+ * which end of the file survives, so guessing is worse than an error. */
+#[derive(Clone, Copy, PartialEq)]
+enum Sign {
+    Plain,
+    Plus,
+    Minus,
+}
+
+#[derive(Clone, Copy)]
+enum HTMode {
+    Lines(usize),
+    Bytes(usize),
+    LinesFrom(usize),
+    LinesAllBut(usize),
+    BytesFrom(usize),
+    BytesAllBut(usize),
+}
+
+/// `[+-]?digits`. An empty tail, a letter, or a sign in the middle is not a
+/// count and stays an error.
+fn signed_num(b: &[u8]) -> Option<(Sign, usize)> {
+    let (sign, digits) = match b.first() {
+        Some(b'+') => (Sign::Plus, &b[1..]),
+        Some(b'-') => (Sign::Minus, &b[1..]),
+        _ => (Sign::Plain, b),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut v = 0usize;
+    for &c in digits.iter() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as usize;
+    }
+    Some((sign, v))
+}
+
+/// One recognised count option. `Missing`/`Bad` carry the switch letter so the
+/// diagnostic can name the right unit (`-c` counts bytes, `-n` lines); `raw`
+/// keeps the spelled count so a refused sign is echoed back verbatim.
+enum COpt<'a> {
+    Count {
+        sign: Sign,
+        unit: u8,
+        v: usize,
+        span: usize,
+        raw: &'a [u8],
+    },
+    Missing(u8),
+    Bad(u8, &'a [u8]),
+    NotOpt,
+}
+
+fn count_option<'a>(cmd: &Cmd<'a>, k: usize) -> COpt<'a> {
+    let a = cmd.argv[k];
+    if a.len() < 2 || a[0] != b'-' {
+        return COpt::NotOpt;
+    }
+    let kind = a[1];
+    if kind != b'n' && kind != b'c' {
+        /* Bare `-3` is the historical lines form. */
+        return match signed_num(&a[1..]) {
+            Some((sign, v)) => COpt::Count { sign, unit: b'n', v, span: 1, raw: &a[1..] },
+            None => COpt::NotOpt,
+        };
+    }
+    if a.len() > 2 {
+        return match signed_num(&a[2..]) {
+            Some((sign, v)) => COpt::Count { sign, unit: kind, v, span: 1, raw: &a[2..] },
+            None => COpt::Bad(kind, &a[2..]),
+        };
+    }
+    if k + 1 >= cmd.argc {
+        return COpt::Missing(kind);
+    }
+    let raw = cmd.argv[k + 1];
+    match signed_num(raw) {
+        Some((sign, v)) => COpt::Count { sign, unit: kind, v, span: 2, raw },
+        None => COpt::Bad(kind, raw),
+    }
+}
+
+/// Map a parsed count onto the command's mode, refusing the one sign it has no
+/// meaning for: `head` only reads `-`, `tail` only reads `+`, and the unsigned
+/// form means "the last N" for `tail` and "the first N" for `head`.
+fn mode_from(tail: bool, unit: u8, sign: Sign, v: usize) -> Option<HTMode> {
+    let bytes = unit == b'c';
+    match (tail, bytes, sign) {
+        (false, false, Sign::Plain) => Some(HTMode::Lines(v)),
+        (false, false, Sign::Minus) => Some(HTMode::LinesAllBut(v)),
+        (false, true, Sign::Plain) => Some(HTMode::Bytes(v)),
+        (false, true, Sign::Minus) => Some(HTMode::BytesAllBut(v)),
+        (true, false, Sign::Plus) => Some(HTMode::LinesFrom(v)),
+        (true, true, Sign::Plus) => Some(HTMode::BytesFrom(v)),
+        (true, false, _) => Some(HTMode::Lines(v)),
+        (true, true, _) => Some(HTMode::Bytes(v)),
+        _ => None,
+    }
 }
 
 /* `head`/`tail` used to read each file through one 4 KiB buffer, so both
@@ -1709,7 +2792,99 @@ fn n_option(cmd: &Cmd, k: usize) -> Option<(usize, usize)> {
  * log printed lines from the head of the file and called it done. Stream the
  * file instead - `head` stops as soon as it has enough lines, `tail` walks
  * back from the end in blocks to find its start offset first. */
-fn head_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+#[derive(Clone, Copy)]
+enum LineLimit {
+    First(usize),
+    AllBut(usize),
+}
+
+#[derive(Clone, Copy)]
+enum LineFrom {
+    Last(usize),
+    From(usize),
+}
+
+/// Byte offset of the first byte of the last `lines` lines of a `size`-byte
+/// file behind `fd`, or the size when `lines` is zero. Shared: `tail` starts
+/// printing there, and `head -n -N` stops there.
+fn tail_start_fd(fd: u64, size: u64, lines: usize) -> u64 {
+    if lines == 0 {
+        return size;
+    }
+    if size == 0 {
+        return 0;
+    }
+    // A trailing newline closes the last line; it does not open a new one.
+    let mut trailing = false;
+    if fs::lseek(fd, -1, fs::SEEK_END) >= 0 {
+        let mut one = [0u8; 1];
+        if fs::read(fd, &mut one) == 1 && one[0] == b'\n' {
+            trailing = true;
+        }
+    }
+    let target = lines + usize::from(trailing);
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut pos = size;
+    let mut seen = 0usize;
+    while pos > 0 {
+        let chunk = (pos.min(fs::IO_MAX as u64)) as usize;
+        let base = pos - chunk as u64;
+        if fs::lseek(fd, base as i64, fs::SEEK_SET) < 0 {
+            return 0;
+        }
+        let mut got = 0usize;
+        while got < chunk {
+            let r = fs::read(fd, &mut buf[got..chunk]);
+            if r <= 0 {
+                break;
+            }
+            got += r as usize;
+        }
+        let mut i = got;
+        while i > 0 {
+            i -= 1;
+            if buf[i] == b'\n' {
+                seen += 1;
+                if seen == target {
+                    return base + i as u64 + 1;
+                }
+            }
+        }
+        pos = base;
+    }
+    0
+}
+
+/// Byte offset of the 1-based `n`th line of the file behind `fd`. `None` means
+/// the file holds fewer lines, so `tail -n +N` has nothing to print.
+fn line_start_fd(fd: u64, n: usize) -> Option<u64> {
+    if n <= 1 {
+        return Some(0);
+    }
+    if fs::lseek(fd, 0, fs::SEEK_SET) < 0 {
+        return None;
+    }
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut base = 0u64;
+    let mut seen = 0usize;
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r <= 0 {
+            return None;
+        }
+        for (i, &b) in buf[..r as usize].iter().enumerate() {
+            if b == b'\n' {
+                seen += 1;
+                if seen == n - 1 {
+                    return Some(base + i as u64 + 1);
+                }
+            }
+        }
+        base += r as u64;
+    }
+}
+
+fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, out: &mut dyn Sink) -> i32 {
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -1726,42 +2901,62 @@ fn head_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i3
             return 1;
         }
     };
-    let mut buf = [0u8; fs::IO_MAX];
-    let mut seen = 0usize;
-    let mut status = 0;
-    while seen < lines {
-        let r = fs::read(fd, &mut buf);
-        if r < 0 {
-            puts(out, "head: ");
-            putb(out, path);
-            puts(out, ": read error\n");
-            status = 1;
-            break;
-        }
-        if r == 0 {
-            break;
-        }
-        let n = r as usize;
-        let mut end = n;
-        for i in 0..n {
-            if buf[i] == b'\n' {
-                seen += 1;
-                if seen == lines {
-                    end = i + 1;
+    let status = match lim {
+        LineLimit::AllBut(lines) => match fs::lseek(fd, 0, fs::SEEK_END) {
+            size if size >= 0 => {
+                let stop = tail_start_fd(fd, size as u64, lines);
+                if fs::lseek(fd, 0, fs::SEEK_SET) < 0 {
+                    puts(out, "head: seek error\n");
+                    1
+                } else {
+                    dump_prefix(fd, stop as usize, out, b"head", path)
+                }
+            }
+            _ => {
+                puts(out, "head: seek error\n");
+                1
+            }
+        },
+        LineLimit::First(lines) => {
+            let mut buf = [0u8; fs::IO_MAX];
+            let mut seen = 0usize;
+            let mut status = 0;
+            while seen < lines {
+                let r = fs::read(fd, &mut buf);
+                if r < 0 {
+                    puts(out, "head: ");
+                    putb(out, path);
+                    puts(out, ": read error\n");
+                    status = 1;
+                    break;
+                }
+                if r == 0 {
+                    break;
+                }
+                let n = r as usize;
+                let mut end = n;
+                for i in 0..n {
+                    if buf[i] == b'\n' {
+                        seen += 1;
+                        if seen == lines {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                }
+                out.write(&buf[..end]);
+                if seen >= lines {
                     break;
                 }
             }
+            status
         }
-        out.write(&buf[..end]);
-        if seen >= lines {
-            break;
-        }
-    }
+    };
     fs::close(fd);
     status
 }
 
-fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i32 {
+fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, out: &mut dyn Sink) -> i32 {
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -1778,200 +2973,305 @@ fn tail_file(shell: &Shell, path: &[u8], lines: usize, out: &mut dyn Sink) -> i3
             return 1;
         }
     };
-    let status = tail_fd(fd, lines, out);
+    let status = tail_fd(fd, from, out);
     fs::close(fd);
     status
 }
 
-/// Last `lines` lines of an open file. Split out of [`tail_file`] so `tail`
-/// can run on the descriptor a pipeline stage left behind, instead of on the
-/// 4 KiB slice its stdin used to be.
-fn tail_fd(fd: u64, lines: usize, out: &mut dyn Sink) -> i32 {
-    let mut status = 0;
-    let mut start = 0u64;
+/// Last `lines` lines, or everything from line `n` on, of an open file. Split
+/// out of [`tail_file`] so `tail` can run on the descriptor a pipeline stage
+/// left behind, instead of on the 4 KiB slice its stdin used to be.
+fn tail_fd(fd: u64, from: LineFrom, out: &mut dyn Sink) -> i32 {
     let size = match fs::lseek(fd, 0, fs::SEEK_END) {
         v if v >= 0 => v as u64,
         _ => 0,
     };
-    if size > 0 && lines > 0 {
-        // A trailing newline closes the last line; it does not open a new one.
-        let mut trailing = false;
-        if fs::lseek(fd, -1, fs::SEEK_END) >= 0 {
-            let mut one = [0u8; 1];
-            if fs::read(fd, &mut one) == 1 && one[0] == b'\n' {
-                trailing = true;
-            }
-        }
-        let target = lines + usize::from(trailing);
-        let mut buf = [0u8; fs::IO_MAX];
-        let mut pos = size;
-        let mut seen = 0usize;
-        'back: while pos > 0 {
-            let chunk = (pos.min(fs::IO_MAX as u64)) as usize;
-            let base = pos - chunk as u64;
-            if fs::lseek(fd, base as i64, fs::SEEK_SET) < 0 {
-                start = 0;
-                break;
-            }
-            let mut got = 0usize;
-            while got < chunk {
-                let r = fs::read(fd, &mut buf[got..chunk]);
-                if r <= 0 {
-                    break;
-                }
-                got += r as usize;
-            }
-            let mut i = got;
-            while i > 0 {
-                i -= 1;
-                if buf[i] == b'\n' {
-                    seen += 1;
-                    if seen == target {
-                        start = base + i as u64 + 1;
-                        break 'back;
-                    }
-                }
-            }
-            pos = base;
-        }
+    let start = match from {
+        LineFrom::Last(lines) => tail_start_fd(fd, size, lines),
+        LineFrom::From(n) => match line_start_fd(fd, n) {
+            Some(s) => s,
+            None => return 0,
+        },
+    };
+    if start >= size {
+        return 0;
     }
-    if size > start && lines > 0 {
-        if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
-            puts(out, "tail: seek error\n");
-            status = 1;
-        } else {
+    if fs::lseek(fd, start as i64, fs::SEEK_SET) < 0 {
+        puts(out, "tail: seek error\n");
+        return 1;
+    }
+    dump_fd(fd, out, b"tail")
+}
+
+/// The first `lines` lines of a stream, read in chunks so a long input is only
+/// pulled as far as the last line that gets printed, or everything except the
+/// last `lines` lines, which can only be decided at end of input.
+fn head_stream(stdin: &mut Stdin, lim: LineLimit, out: &mut dyn Sink) -> i32 {
+    match lim {
+        LineLimit::First(0) => 0,
+        LineLimit::First(lines) => {
             let mut buf = [0u8; fs::IO_MAX];
+            let mut seen = 0usize;
             loop {
-                let r = fs::read(fd, &mut buf);
-                if r < 0 {
-                    puts(out, "tail: read error\n");
-                    status = 1;
-                    break;
-                }
+                let r = stdin.read(&mut buf);
                 if r == 0 {
                     break;
                 }
-                out.write(&buf[..r as usize]);
-            }
-        }
-    }
-    status
-}
-
-/// First `lines` lines of a stream, read in chunks so a long input is only
-/// pulled as far as the last line that gets printed.
-fn head_stream(stdin: &mut Stdin, lines: usize, out: &mut dyn Sink) -> i32 {
-    if lines == 0 {
-        return 0;
-    }
-    let mut buf = [0u8; fs::IO_MAX];
-    let mut seen = 0usize;
-    loop {
-        let r = stdin.read(&mut buf);
-        if r == 0 {
-            break;
-        }
-        let mut end = r;
-        for i in 0..r {
-            if buf[i] == b'\n' {
-                seen += 1;
-                if seen == lines {
-                    end = i + 1;
+                let mut end = r;
+                for i in 0..r {
+                    if buf[i] == b'\n' {
+                        seen += 1;
+                        if seen == lines {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                }
+                out.write(&buf[..end]);
+                if seen >= lines {
                     break;
                 }
             }
+            0
         }
-        out.write(&buf[..end]);
-        if seen >= lines {
-            break;
+        LineLimit::AllBut(lines) => {
+            let mut buf = [0u8; super::SPILL_RAM];
+            let n = slurp(stdin, &mut buf);
+            let stop = tail_start(&buf[..n], lines);
+            out.write(&buf[..stop]);
+            0
         }
     }
-    0
+}
+
+/* Options are scanned here once for both `head` and `tail`; the returned mask
+ * marks the argument positions that were taken as options, so the caller only
+ * walks real operands.
+ *
+ * `--` ends the options. Neither command knew it: `head -n 2 -- log` opened an
+ * operand called "--", printed "head: --: no such file" and still dumped the
+ * file, so a correct invocation exited 1 and broke the `&&` chain. A second
+ * `-n` overrides the first instead of being read as a file name, which is what
+ * GNU head/tail do.
+ *
+ * A switch the command does not have is refused (`head -q log` used to grep
+ * the file list for a file named "-q"), and `-n` without a usable count is a
+ * usage error rather than another missing file. */
+fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<u64, i32> {
+    let usage: &[u8] = if name == b"head" { HEAD_USAGE } else { TAIL_USAGE };
+    let mut mask = 0u64;
+    let mut k = 1usize;
+    while k < cmd.argc.min(64) {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            mask |= 1u64 << k;
+            break;
+        }
+        match count_option(cmd, k) {
+            COpt::Count { sign, unit, v, span, raw } => {
+                let Some(m) = mode_from(name == b"tail", unit, sign, v) else {
+                    /* The sign is spelled but meaningless here (`head -c +5`):
+                     * name it instead of silently printing the other end. */
+                    bad_count(out, name, unit, Some(raw), usage);
+                    return Err(2);
+                };
+                *mode = m;
+                for j in k..(k + span).min(64) {
+                    mask |= 1u64 << j;
+                }
+                k += span;
+            }
+            COpt::Missing(kind) => {
+                bad_count(out, name, kind, None, usage);
+                return Err(2);
+            }
+            COpt::Bad(kind, bad) => {
+                bad_count(out, name, kind, Some(bad), usage);
+                return Err(2);
+            }
+            COpt::NotOpt => {
+                /* A lone "-" is an operand (standard input), not a switch. */
+                if a.len() > 1 && a[0] == b'-' {
+                    bad_option(out, name, a[1], usage);
+                    return Err(2);
+                }
+                break;
+            }
+        }
+    }
+    Ok(mask)
+}
+
+const HEAD_USAGE: &[u8] = b"usage: head [-n N|-c N|-N] [file...]\n";
+const TAIL_USAGE: &[u8] = b"usage: tail [-n N|-c N|-N] [file...]\n";
+
+fn bad_count(out: &mut dyn Sink, name: &[u8], kind: u8, bad: Option<&[u8]>, usage: &[u8]) {
+    match bad {
+        Some(b) => {
+            putb(out, name);
+            puts(out, if kind == b'c' {
+                ": invalid number of bytes: '"
+            } else {
+                ": invalid number of lines: '"
+            });
+            putb(out, b);
+            puts(out, "'\n");
+        }
+        None => {
+            putb(out, name);
+            puts(out, ": option requires an argument -- '");
+            putc(out, kind);
+            puts(out, "'\n");
+        }
+    }
+    out.write(usage);
 }
 
 fn cmd_head(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut lines = 10usize;
-    let mut opt_at = usize::MAX;
-    let mut opt_span = 0usize;
+    let mut mode = HTMode::Lines(10);
+    let opt_mask = match head_tail_opts(cmd, b"head", &mut mode, out) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let mut any_file = false;
     for k in 1..cmd.argc {
-        if let Some((v, span)) = n_option(cmd, k) {
-            lines = v;
-            opt_at = k;
-            opt_span = span;
+        if !arg_is_opt(opt_mask, k) {
+            any_file = true;
             break;
         }
     }
-    let mut any_file = false;
-    for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
-            continue;
-        }
-        any_file = true;
-        break;
-    }
     if !any_file {
-        return head_stream(stdin, lines, out);
+        return head_run(shell, b"-", mode, stdin, out);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
-        status |= head_file(shell, cmd.argv[k], lines, out);
+        /* "-" is the operand that names standard input, so `cat log | head -`
+         * works instead of opening a file called "-". */
+        status |= head_run(shell, cmd.argv[k], mode, stdin, out);
     }
     status
 }
 
+/// Run one `head` operand (`-` = standard input) in the mode the options asked
+/// for, so the four ways of counting are written once instead of per operand.
+fn head_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let file = path != b"-";
+    match mode {
+        HTMode::Lines(n) => {
+            if file {
+                head_file(shell, path, LineLimit::First(n), out)
+            } else {
+                head_stream(stdin, LineLimit::First(n), out)
+            }
+        }
+        HTMode::LinesAllBut(n) => {
+            if file {
+                head_file(shell, path, LineLimit::AllBut(n), out)
+            } else {
+                head_stream(stdin, LineLimit::AllBut(n), out)
+            }
+        }
+        HTMode::Bytes(n) => {
+            if file {
+                head_file_bytes(shell, path, ByteLimit::First(n), out)
+            } else {
+                head_stream_bytes(stdin, ByteLimit::First(n), out)
+            }
+        }
+        HTMode::BytesAllBut(n) => {
+            if file {
+                head_file_bytes(shell, path, ByteLimit::AllBut(n), out)
+            } else {
+                head_stream_bytes(stdin, ByteLimit::AllBut(n), out)
+            }
+        }
+        /* `+` is refused while the options are parsed, so these cannot arrive. */
+        HTMode::LinesFrom(_) | HTMode::BytesFrom(_) => 0,
+    }
+}
+
 fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut lines = 10usize;
-    let mut opt_at = usize::MAX;
-    let mut opt_span = 0usize;
+    let mut mode = HTMode::Lines(10);
+    let opt_mask = match head_tail_opts(cmd, b"tail", &mut mode, out) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let mut any_file = false;
     for k in 1..cmd.argc {
-        if let Some((v, span)) = n_option(cmd, k) {
-            lines = v;
-            opt_at = k;
-            opt_span = span;
+        if !arg_is_opt(opt_mask, k) {
+            any_file = true;
             break;
         }
     }
-    let mut any_file = false;
-    for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
-            continue;
-        }
-        any_file = true;
-        break;
-    }
     if !any_file {
-        /* A pipeline stage hands over an open file: scan it backwards in
-         * place. Only a memory stream (`< file` too small to spill, or no
-         * scratch space) is materialised, and then it is at most SPILL_RAM. */
-        if let Some(fd) = stdin.fd() {
-            return tail_fd(fd, lines, out);
-        }
-        let mut buf = [0u8; super::SPILL_RAM];
-        let mut n = 0usize;
-        loop {
-            let r = stdin.read(&mut buf[n..]);
-            if r == 0 {
-                break;
-            }
-            n += r;
-            if n == buf.len() {
-                break;
-            }
-        }
-        print_head_tail(out, &buf[..n], lines, false);
-        return 0;
+        return tail_run(shell, b"-", mode, stdin, out);
     }
     let mut status = 0;
     for k in 1..cmd.argc {
-        if opt_at != usize::MAX && k >= opt_at && k < opt_at + opt_span {
+        if arg_is_opt(opt_mask, k) {
             continue;
         }
-        status |= tail_file(shell, cmd.argv[k], lines, out);
+        status |= tail_run(shell, cmd.argv[k], mode, stdin, out);
     }
     status
+}
+
+fn tail_run(shell: &Shell, path: &[u8], mode: HTMode, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let file = path != b"-";
+    match mode {
+        HTMode::Lines(n) => {
+            if file {
+                tail_file(shell, path, LineFrom::Last(n), out)
+            } else {
+                tail_stream(stdin, LineFrom::Last(n), out)
+            }
+        }
+        HTMode::LinesFrom(n) => {
+            if file {
+                tail_file(shell, path, LineFrom::From(n), out)
+            } else {
+                tail_stream(stdin, LineFrom::From(n), out)
+            }
+        }
+        HTMode::Bytes(n) => {
+            if file {
+                tail_file_bytes(shell, path, ByteFrom::Last(n), out)
+            } else {
+                tail_stream_bytes(stdin, ByteFrom::Last(n), out)
+            }
+        }
+        HTMode::BytesFrom(n) => {
+            if file {
+                tail_file_bytes(shell, path, ByteFrom::From(n), out)
+            } else {
+                tail_stream_bytes(stdin, ByteFrom::From(n), out)
+            }
+        }
+        /* `-` is folded into the unsigned form while the options are parsed. */
+        HTMode::LinesAllBut(_) | HTMode::BytesAllBut(_) => 0,
+    }
+}
+
+/// The last `lines` lines of whatever is on standard input, or everything from
+/// line `n` on: a pipeline stage hands over an open file, which is scanned in
+/// place. Only a memory stream (`< file` too small to spill, or no scratch
+/// space) is materialised, and then it is at most SPILL_RAM.
+fn tail_stream(stdin: &mut Stdin, from: LineFrom, out: &mut dyn Sink) -> i32 {
+    if let Some(fd) = stdin.fd() {
+        return tail_fd(fd, from, out);
+    }
+    let mut buf = [0u8; super::SPILL_RAM];
+    let n = slurp(stdin, &mut buf);
+    let data = &buf[..n];
+    let start = match from {
+        LineFrom::Last(lines) => tail_start(data, lines),
+        LineFrom::From(line) => line_start(data, line),
+    };
+    out.write(&data[start..]);
+    0
 }
 
 /* Guard against a pathological or cyclic tree; the apps' stack is up to
@@ -2361,6 +3661,86 @@ fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 
 /* ---- dispatch ---------------------------------------------------------- */
 
+/// Longest line an alias expansion can produce: an interactive line
+/// (nsh::LINE_MAX, 320) with the alias name swapped for its value (at most 48
+/// bytes longer), plus room for the arguments re-quoted.
+const ALIAS_LINE_MAX: usize = 512;
+
+fn alias_put(line: &mut [u8], n: &mut usize, b: u8) -> bool {
+    if *n >= line.len() {
+        return false;
+    }
+    line[*n] = b;
+    *n += 1;
+    true
+}
+
+/// Append one argument, quoted so the second parse sees exactly the bytes the
+/// first parse produced. Arguments have already been unquoted and glob-expanded
+/// once; pasting them back bare would expand `$`/`*` a second time.
+fn alias_put_arg(line: &mut [u8], n: &mut usize, arg: &[u8]) -> bool {
+    if !arg.iter().any(|&b| b == b'\'') {
+        if !alias_put(line, n, b'\'') {
+            return false;
+        }
+        for &b in arg {
+            if !alias_put(line, n, b) {
+                return false;
+            }
+        }
+        return alias_put(line, n, b'\'');
+    }
+    /* A single quote cannot live inside single quotes; use double quotes and
+     * escape the three bytes the parser still treats specially there. */
+    if !alias_put(line, n, b'"') {
+        return false;
+    }
+    for &b in arg {
+        if b == b'"' || b == b'\\' || b == b'$' {
+            if !alias_put(line, n, b'\\') {
+                return false;
+            }
+        }
+        if !alias_put(line, n, b) {
+            return false;
+        }
+    }
+    alias_put(line, n, b'"')
+}
+
+/// Run `alias_val` with the caller's arguments appended. Reports an expansion
+/// that cannot fit instead of dropping the tail of the command line.
+fn run_alias_value(
+    shell: &mut Shell,
+    alias_val: &[u8],
+    cmd: &Cmd,
+    stdin: &mut Stdin,
+    out: &mut dyn Sink,
+) -> i32 {
+    let mut line = [0u8; ALIAS_LINE_MAX];
+    let mut n = 0usize;
+    let mut fits = true;
+    for &b in alias_val {
+        if !alias_put(&mut line, &mut n, b) {
+            fits = false;
+            break;
+        }
+    }
+    for k in 1..cmd.argc {
+        if !fits {
+            break;
+        }
+        fits = alias_put(&mut line, &mut n, b' ') && alias_put_arg(&mut line, &mut n, cmd.argv[k]);
+    }
+    if !fits {
+        puts(out, "alias: ");
+        putb(out, cmd.argv[0]);
+        puts(out, ": expansion too long\n");
+        return 1;
+    }
+    shell.run_line_inherit(&line[..n], out, stdin)
+}
+
 /// Resolve and run a command. Returns the exit status (127 = not found).
 pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 0 {
@@ -2368,12 +3748,27 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let name = cmd.argv[0];
 
-    // User-defined aliases (single expansion, no recursion guard needed).
-    if let Some(alias_val) = shell.get_alias(name) {
-        let alen = alias_val.len().min(63);
-        let mut owned = [0u8; 64];
-        owned[..alen].copy_from_slice(&alias_val[..alen]);
-        return shell.run_line(&owned[..alen], out);
+    // User-defined aliases. The value replaces the name and the caller's
+    // arguments are appended, so `alias l='ls -l'` followed by `l /tmp` still
+    // lists /tmp. The old code ran the bare value and dropped every argument -
+    // and because the value usually starts with the aliased word itself
+    // (`alias ls='ls -l'`), it also re-expanded without end.
+    let mut aval = [0u8; 64];
+    let mut avlen = 0usize;
+    if let Some(v) = shell.get_alias(name) {
+        avlen = v.len();
+        aval[..avlen].copy_from_slice(v);
+    }
+    if avlen > 0 && !shell.alias_in_flight(name) {
+        if !shell.alias_enter(name) {
+            puts(out, "alias: ");
+            putb(out, name);
+            puts(out, ": expansion nested too deep\n");
+            return 1;
+        }
+        let rc = run_alias_value(shell, &aval[..avlen], cmd, stdin, out);
+        shell.alias_leave();
+        return rc;
     }
 
     if let Some(f) = lookup_builtin(name) {

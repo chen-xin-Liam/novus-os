@@ -13,6 +13,11 @@
  *                     survive; everything after the last flush is gone.
  *   2. flush torn   - same, plus a prefix of the interrupted flush, with the
  *                     write that was in flight half-landed.
+ *   3. flush torn   - the same, but the interrupted write stops in the middle
+ *      mid-sector     of a sector instead of on a boundary. A rotating disk
+ *                     cannot do this; the flash on a stick can, and a sector
+ *                     whose head is new and tail is old must not be mistaken
+ *                     for either version.
  *
  * Each rebuilt image must then: mount, expose /d, show every file as either
  * absent, empty (the creat landed but the write did not) or complete and
@@ -357,8 +362,9 @@ out:
  * Every write before the last completed flush is durable.  With
  * `torn_writes < 0` the rest is simply gone (the cache died); otherwise the
  * first `torn_writes - 1` writes of the interrupted flush landed and the
- * next one is torn in half. */
-static void rebuild(int cut, int torn_writes) {
+ * next one is torn in half.  `sub_sector` makes that half-landing stop 100
+ * bytes into a sector instead of on the sector boundary. */
+static void rebuild(int cut, int torn_writes, int sub_sector) {
   int last_flush = -1;
 
   for (int i = 0; i < cut; i++) {
@@ -382,6 +388,9 @@ static void rebuild(int cut, int torn_writes) {
       if (torn_writes == 1) {
         part = ops[i].len / 2u;
         part -= part % BLKDEV_SECTOR_SIZE;
+        if (sub_sector) {
+          part += 100u;   /* stop inside the sector, not on its boundary */
+        }
         memcpy(img + ops[i].off, ops[i].data, part);
         break;
       }
@@ -395,7 +404,7 @@ int main(int argc, char **argv) {
   UINT8 buf[NOVUSFS_BLOCK_SIZE];
   UINT32 d;
   int images = 0;
-  int model1_fail = 0, model2_fail = 0;
+  int model1_fail = 0, model2_fail = 0, model3_fail = 0;
   int single_cut = -1;
   int single_model = 0;
 
@@ -480,12 +489,12 @@ int main(int argc, char **argv) {
                 ops[i].len);
       }
     }
-    rebuild(single_cut, single_model == 0 ? -1 : 1 + single_cut % 3);
+    rebuild(single_cut, single_model == 0 ? -1 : 1 + single_cut % 3, single_model == 3 ? 1 : 0);
     memset(&fs, 0, sizeof(fs));
     if (novusfs_mount(&fs, &g_dev) == 0) {
       check_alloc("mounted");
       novusfs_unmount(&fs);
-      rebuild(single_cut, single_model == 0 ? -1 : 1 + single_cut % 3);
+      rebuild(single_cut, single_model == 0 ? -1 : 1 + single_cut % 3, single_model == 3 ? 1 : 0);
     } else {
       fprintf(stderr, "[cut] mount refused\n");
     }
@@ -503,7 +512,7 @@ int main(int argc, char **argv) {
   for (int cut = 0; cut <= nops; cut++) {
     int tear = 1 + cut % 3;
 
-    rebuild(cut, -1);
+    rebuild(cut, -1, 0);
     if (verify_work(1, 0, 0) != 0) {
       failures++;
       model1_fail++;
@@ -512,7 +521,7 @@ int main(int argc, char **argv) {
     checks++;
     images++;
 
-    rebuild(cut, tear);
+    rebuild(cut, tear, 0);
     if (verify_work(1, 0, 0) != 0) {
       failures++;
       model2_fail++;
@@ -520,15 +529,28 @@ int main(int argc, char **argv) {
     }
     checks++;
     images++;
+
+    /* Third model: the interrupted write stops 100 bytes into a sector, so
+     * that sector is neither the old version nor the new one. */
+    rebuild(cut, tear, 1);
+    if (verify_work(1, 0, 0) != 0) {
+      failures++;
+      model3_fail++;
+      fprintf(stderr, "  ^ cut=%d model=flush-torn-partial-sector tear=%d\n",
+              cut, tear);
+    }
+    checks++;
+    images++;
   }
-  printf("[CRASH] %d cut points x 2 models = %d images (cache-lost fail=%d, "
-         "flush-torn fail=%d)\n", nops + 1, images, model1_fail, model2_fail);
+  printf("[CRASH] %d cut points x 3 models = %d images (cache-lost fail=%d, "
+         "flush-torn fail=%d, partial-sector fail=%d)\n", nops + 1, images,
+         model1_fail, model2_fail, model3_fail);
 
   /* 5. A crashed-and-recovered volume must still behave like a volume:
    *    take a new file, then mount twice more without complaint. */
-  rebuild(nops / 2, 1);
+  rebuild(nops / 2, 1, 0);
   CHECK(verify_work(1, 1, 1) == 0);
-  rebuild(nops / 3, 2);
+  rebuild(nops / 3, 2, 0);
   CHECK(verify_work(1, 0, 1) == 0);
   CHECK(verify_work(1, 0, 1) == 0);
 

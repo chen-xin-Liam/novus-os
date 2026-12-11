@@ -500,8 +500,10 @@ static void sched_kernel_idle(void) {
     __asm__ volatile("sti; hlt");
     apps_service_deferred();
     /* Hot-plug and log-medium retries can block on a device: this is the
-     * only context where that time is not taken from the input tick. */
-    usb_service_deferred();
+     * only context where that time is not taken from the input tick. The
+     * function enforces its own millisecond cadence, so waking on every
+     * tick does not mean scanning on every tick. */
+    usb_housekeeping();
     if (sched_ticks() - last_sweep >= 100u) {
       last_sweep = sched_ticks();
       blkdev_idle_sweep(0);

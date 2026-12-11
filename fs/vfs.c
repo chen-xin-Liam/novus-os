@@ -190,6 +190,9 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
   if (fs == NULL || path == NULL || buf == NULL) {
     return -1;
   }
+  if (fs->lookup == NULL || fs->read == NULL) {
+    return -1; /* a back end without these cannot answer a read */
+  }
   ino = vfs_lookup_path(fs, path);
   if (ino == 0u) {
     return -1;
@@ -255,11 +258,16 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
 }
 
 /* Write `len` bytes at offset 0, creating the leaf if it does not exist.
- * Returns 0, or the step that failed: -1 for a bad argument, -2 when the
- * parent directory cannot be resolved, -3 when the file cannot be created,
- * -4 when the write itself comes back short or negative. The caller cannot
- * tell those apart from a single -1, and "the account could not be saved"
- * with no branch named is what a bug report cannot use. */
+ * Returns 0, or the step that failed: -1 for a bad argument or a volume the
+ * VFS cannot write at all (read-only mount, or a back end with no creat /
+ * write), -2 when the parent directory cannot be resolved, -3 when the file
+ * cannot be created, -4 when the write itself comes back short or negative.
+ * The caller cannot tell those apart from a single -1, and "the account could
+ * not be saved" with no branch named is what a bug report cannot use.
+ *
+ * The read-only check is here rather than only in the syscall layer because
+ * kernel callers (timezone, language, account database, registry) come
+ * through this function, and a root mounted `ro` was still being written. */
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len) {
   UINT32 ino;
@@ -270,6 +278,13 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
   INT64  w;
 
   if (fs == NULL || path == NULL || buf == NULL) {
+    return -1;
+  }
+  if (fs->readonly != 0u || fs->lookup == NULL || fs->creat == NULL ||
+      fs->write == NULL) {
+    kputs("[VFS] write_file: read-only volume or no back-end write: ");
+    kputs(path);
+    kputs("\n");
     return -1;
   }
   ino = vfs_lookup_path(fs, path);
@@ -416,6 +431,16 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   if (fs == NULL || path == NULL) {
     return -1;
   }
+  /* Same reason as vfs_write_file: a read-only mount (FAT/ISO/exFAT, or `ro`)
+   * must refuse here too, and exFAT leaves unlink NULL, so a caller that
+   * reached this point used to jump through a null pointer. */
+  if (fs->readonly != 0u || fs->lookup == NULL || fs->stat == NULL ||
+      fs->unlink == NULL) {
+    kputs("[VFS] unlink_path: read-only volume or no back-end unlink: ");
+    kputs(path);
+    kputs("\n");
+    return -1;
+  }
   while (path[n] != '\0') {
     if (n + 1u >= sizeof(copy)) {
       return -1; /* path too long: refuse instead of deleting a prefix */
@@ -455,8 +480,8 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path) {
   if (fs == NULL || old_path == NULL || new_path == NULL) {
     return -1;
   }
-  if (fs->rename == NULL) {
-    return -1; /* back end does not support rename */
+  if (fs->rename == NULL || fs->readonly != 0u || fs->lookup == NULL) {
+    return -1; /* back end does not support rename, or the volume is read-only */
   }
   while (old_path[n] != '\0') {
     if (n + 1u >= sizeof(oc)) {

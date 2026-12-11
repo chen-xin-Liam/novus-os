@@ -7,7 +7,7 @@
 //! redirection markers.
 
 use super::path;
-use super::{to_str, Capture, Cmd, MAX_ARGS, Shell, WORD_MAX};
+use super::{to_str, Capture, Cmd, MAX_ARGS, Shell, PATH_MAX};
 use crate::fs;
 
 fn is_var_char(c: u8) -> bool {
@@ -15,6 +15,45 @@ fn is_var_char(c: u8) -> bool {
         || (c >= b'A' && c <= b'Z')
         || (c >= b'0' && c <= b'9')
         || c == b'_'
+}
+
+/// Bytes a backslash may escape inside double quotes (POSIX 2.2.3). The shell
+/// has no backtick substitution yet, but the list is kept complete so adding
+/// it later does not have to touch the quoting rule as well.
+fn is_dq_escape(c: u8) -> bool {
+    c == b'$' || c == b'`' || c == b'"' || c == b'\\'
+}
+
+/// Append the decimal form of `v`; `$?` expands through this.
+fn push_int(
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
+    wlen: &mut usize,
+    v: i32,
+    quoted: bool,
+) {
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    let mut mag = v as i64;
+    if mag < 0 {
+        mag = -mag;
+    }
+    if mag == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    }
+    while mag > 0 {
+        tmp[n] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        n += 1;
+    }
+    if v < 0 {
+        push_char(w, q, wlen, b'-', quoted);
+    }
+    while n > 0 {
+        n -= 1;
+        push_char(w, q, wlen, tmp[n], quoted);
+    }
 }
 
 fn push_bytes(scratch: &mut [u8], spos: &mut usize, b: &[u8]) -> (usize, usize) {
@@ -35,13 +74,13 @@ fn push_bytes(scratch: &mut [u8], spos: &mut usize, b: &[u8]) -> (usize, usize) 
 /// it is kept byte-for-byte aligned with `w` so the UTF-8 tail trim in
 /// [`finish_word`] needs no separate bookkeeping.
 fn push_char(
-    w: &mut [u8; WORD_MAX],
-    q: &mut [bool; WORD_MAX],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
     c: u8,
     quoted: bool,
 ) {
-    if *wlen < WORD_MAX {
+    if *wlen < PATH_MAX {
         w[*wlen] = c;
         q[*wlen] = quoted;
         *wlen += 1;
@@ -134,9 +173,9 @@ fn add_arg_with_glob(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_word(
-    w: &mut [u8; WORD_MAX],
+    w: &mut [u8; PATH_MAX],
     wlen: &mut usize,
-    q: &[bool; WORD_MAX],
+    q: &[bool; PATH_MAX],
     saw_quote: &mut bool,
     redir_mode: &mut u8,
     shell: &mut Shell,
@@ -147,7 +186,11 @@ fn finish_word(
     in_off: &mut Option<(usize, usize)>,
     out_off: &mut Option<(usize, usize)>,
     append_flag: &mut bool,
+    too_long: &mut bool,
 ) {
+    if *wlen >= PATH_MAX {
+        *too_long = true;
+    }
     if *wlen > 0 {
         /* The word buffer is capped in bytes; a multi-byte character may
          * have been cut at the cap. Drop the partial tail so every argv
@@ -200,8 +243,8 @@ fn finish_word(
 /// Parse one segment (no top-level `|`) into a [`Cmd`].
 pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -> Cmd<'a> {
     let mut cmd = Cmd::new();
-    let mut w = [0u8; WORD_MAX];
-    let mut q = [false; WORD_MAX];
+    let mut w = [0u8; PATH_MAX];
+    let mut q = [false; PATH_MAX];
     let mut wlen = 0usize;
     let mut saw_quote = false;
     let mut in_word = false;
@@ -209,6 +252,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     let mut in_double = false;
     let mut spos = 0usize;
     let mut redir_mode = 0u8;
+    let mut too_long = false;
 
     let mut offs: [(usize, usize); MAX_ARGS] = [(0, 0); MAX_ARGS];
     let mut argc = 0usize;
@@ -244,12 +288,22 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                 i = expand_var(shell, seg, i, &mut w, &mut q, &mut wlen, true);
                 in_word = true;
                 continue;
-            } else if c == b'\\' && i + 1 < len {
+            } else if c == b'\\' && i + 1 < len && seg[i + 1] == b'\n' {
+                /* Backslash-newline is a line continuation: both bytes go,
+                 * even between double quotes (POSIX 2.2.3). */
+                i += 2;
+                in_word = true;
+                continue;
+            } else if c == b'\\' && i + 1 < len && is_dq_escape(seg[i + 1]) {
                 push_char(&mut w, &mut q, &mut wlen, seg[i + 1], true);
                 i += 2;
                 in_word = true;
                 continue;
             } else {
+                /* Every other backslash between double quotes is a literal
+                 * backslash. Eating it for any following byte turned
+                 * `echo "C:\Users"` into `C:Users` and `echo "a\bc"` into
+                 * `abc`, which is not what a POSIX shell does. */
                 push_char(&mut w, &mut q, &mut wlen, c, true);
                 in_word = true;
             }
@@ -262,7 +316,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             if in_word {
                 finish_word(
                     &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
-                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
             }
             i += 1;
@@ -292,6 +346,11 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             in_word = true;
             continue;
         }
+        if c == b'\\' && i + 1 < len && seg[i + 1] == b'\n' {
+            /* Line continuation outside quotes: drop the pair. */
+            i += 2;
+            continue;
+        }
         if c == b'\\' && i + 1 < len {
             push_char(&mut w, &mut q, &mut wlen, seg[i + 1], true);
             i += 2;
@@ -302,7 +361,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             if in_word {
                 finish_word(
                     &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
-                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
                 /* finish_word emptied the word buffer, so the next
                  * whitespace must not run it again: the empty-word path in
@@ -318,7 +377,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
             if in_word {
                 finish_word(
                     &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch,
-                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+                    &mut spos, &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
                 );
             }
             /* Same as '<': drop in_word so the space after ">" cannot
@@ -341,13 +400,14 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     if in_word {
         finish_word(
             &mut w, &mut wlen, &q, &mut saw_quote, &mut redir_mode, shell, scratch, &mut spos,
-            &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag,
+            &mut offs, &mut argc, &mut in_off, &mut out_off, &mut append_flag, &mut too_long,
         );
     }
 
     for k in 0..argc {
         cmd.argv[k] = &scratch[offs[k].0..offs[k].1];
     }
+    cmd.too_long = too_long;
     cmd.argc = argc;
     if let Some(o) = in_off {
         cmd.redir_in = Some(&scratch[o.0..o.1]);
@@ -366,8 +426,8 @@ fn finish_subst(
     shell: &mut Shell,
     seg: &[u8],
     i: &mut usize,
-    w: &mut [u8; WORD_MAX],
-    q: &mut [bool; WORD_MAX],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
     quoted: bool,
 ) {
@@ -398,7 +458,7 @@ fn finish_subst(
          * still eligible for wildcard expansion, exactly like a POSIX shell
          * (the result is not field-split here - see the module header). */
         let mut k = 0;
-        while k < dlen && *wlen < WORD_MAX {
+        while k < dlen && *wlen < PATH_MAX {
             push_char(w, q, wlen, cap.buf[k], quoted);
             k += 1;
         }
@@ -415,13 +475,20 @@ fn expand_var(
     shell: &mut Shell,
     seg: &[u8],
     i: usize,
-    w: &mut [u8; WORD_MAX],
-    q: &mut [bool; WORD_MAX],
+    w: &mut [u8; PATH_MAX],
+    q: &mut [bool; PATH_MAX],
     wlen: &mut usize,
     quoted: bool,
 ) -> usize {
     let mut j = i + 1;
     let len = seg.len();
+    if j < len && seg[j] == b'?' {
+        /* `$?` is the exit status of the last command. It used to come out
+         * as a literal `$?` because `?` is not a variable-name byte, so
+         * `cmd; echo $?` - the one idiom every script uses - printed `$?`. */
+        push_int(w, q, wlen, shell.last, quoted);
+        return j + 1;
+    }
     while j < len && is_var_char(seg[j]) {
         j += 1;
     }

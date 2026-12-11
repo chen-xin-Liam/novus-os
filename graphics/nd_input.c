@@ -1658,6 +1658,15 @@ static void kbd_byte(UINT8 b) {
 
     bsod_key_hook(sc, 0);
     key_up(sc);
+    /* A break byte closes whatever key the 0xE0 prefix introduced, so the
+     * prefix state ends here as well. Only the make path used to clear it:
+     * the release of an arrow/Home/End/Delete key (E0 48 then E0 C8) left
+     * `g_extended` set, the next ordinary keystroke took the extended
+     * branch, matched none of the arrow codes and was dropped - every
+     * arrow press silently ate the character typed after it. */
+    if (was_extended != 0u) {
+      g_extended = 0;
+    }
   } else {
     bsod_key_hook(b, 1);
     key_down(b);

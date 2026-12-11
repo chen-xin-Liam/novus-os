@@ -154,6 +154,9 @@ int main(void) {
   CHECK(rd32(in.i_block + 12) == 0u);
   CHECK(rd32(in.i_block + 16) == 200u);
   CHECK(rd16(in.i_block + 20) == 0u);
+  /* One leaf block now belongs to the inode, so i_blocks has to count it -
+   * once. Every leaf counted twice makes e2fsck rewrite the field. */
+  CHECK(in.blocks == fs.block_size / 512u);
 
   /* The leaf kept every run, in order, with the new one last. */
   CHECK(rd16(medium[200] + 0) == EXT4_EXTENT_MAGIC);
@@ -197,6 +200,127 @@ int main(void) {
     CHECK(phys == 105u);
   }
 
+  /* A depth-1 inode whose one leaf is completely full. The next run cannot
+   * go into that leaf, so a second leaf is allocated and the inode's index
+   * grows to two entries. i_blocks must grow by exactly one block: the
+   * promotion path used to add it twice, and a fragmented file then claimed
+   * a block it did not own. */
+  {
+    ext4_inode_t in2;
+    UINT8       *r2 = in2.i_block;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+
+    memset(&in2, 0, sizeof(in2));
+    wr16(r2 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r2 + 2, 1);
+    wr16(r2 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r2 + 6, 1); /* depth 1: i_block holds index entries */
+    wr32(r2 + 8, 3u); /* generation */
+    wr32(r2 + 12, 0u); /* the leaf's first logical block */
+    wr32(r2 + 16, 300u); /* the leaf's physical block */
+    wr16(r2 + 20, 0u);
+    memset(medium[300], 0, fs.block_size);
+    wr16(medium[300] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[300] + 2, (UINT16)leaf_max);
+    wr16(medium[300] + 4, (UINT16)leaf_max);
+    wr16(medium[300] + 6, 0);
+    for (i = 0; i < leaf_max; i++) {
+      put_extent(medium[300], i, i, 1, 1000u + i);
+    }
+    in2.blocks = fs.block_size / 512u; /* the leaf it already has */
+    in2.size = (UINT64)leaf_max * fs.block_size;
+
+    allocs = 0;
+    rc = ext4_add_extent(&fs, 2, &in2, leaf_max, 1, 5000u);
+    CHECK(rc == 0);
+    CHECK(allocs == 1);
+    CHECK(in2.blocks == 2u * (fs.block_size / 512u));
+    CHECK(rd16(in2.i_block + 2) == 2);
+    {
+      UINT64 phys = 0;
+
+      CHECK(ext4_map_block(&fs, &in2, leaf_max, &phys) == 1);
+      CHECK(phys == 5000u);
+    }
+  }
+
+  /* A full leaf that receives a run from the middle of its own range. The
+   * new run cannot get a leaf of its own with the run's key: that key would
+   * sit before the old leaf's last runs, and the reader would look for them in
+   * the new leaf and answer "hole". The runs have to be split in half, and the
+   * new index entry inserted in key order. */
+  {
+    ext4_inode_t in3;
+    UINT8       *r3 = in3.i_block;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+    UINT64       phys = 0;
+
+    memset(&in3, 0, sizeof(in3));
+    wr16(r3 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r3 + 2, 2);
+    wr16(r3 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r3 + 6, 1); /* depth 1 */
+    wr32(r3 + 8, 5u); /* generation */
+    wr32(r3 + 12, 0u); /* leaf 300 covers logical 0.. */
+    wr32(r3 + 16, 300u);
+    wr16(r3 + 20, 0u);
+    wr32(r3 + 24, 400u); /* leaf 301 covers logical 400.. */
+    wr32(r3 + 28, 301u);
+    wr16(r3 + 32, 0u);
+
+    /* Leaf 300: every run single-block, covering 6..345, so logical block 5
+     * is a hole inside its range. */
+    memset(medium[300], 0, fs.block_size);
+    wr16(medium[300] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[300] + 2, (UINT16)leaf_max);
+    wr16(medium[300] + 4, (UINT16)leaf_max);
+    wr16(medium[300] + 6, 0);
+    for (i = 0; i < leaf_max; i++) {
+      put_extent(medium[300], i, 6u + i, 1, 2000u + i);
+    }
+    memset(medium[301], 0, fs.block_size);
+    wr16(medium[301] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[301] + 2, 1);
+    wr16(medium[301] + 4, (UINT16)leaf_max);
+    wr16(medium[301] + 6, 0);
+    put_extent(medium[301], 0, 400u, 1, 4000u);
+
+    in3.blocks = 2u * (fs.block_size / 512u);
+    in3.size = 400u * fs.block_size;
+    allocs = 0;
+    rc = ext4_add_extent(&fs, 3, &in3, 5, 1, 6000u);
+    CHECK(rc == 0);
+    CHECK(allocs == 1); /* one new leaf, nothing else */
+    CHECK(in3.blocks == 3u * (fs.block_size / 512u));
+    /* Index: three entries, ascending keys, the new leaf between the others. */
+    CHECK(rd16(in3.i_block + 2) == 3);
+    CHECK(rd32(in3.i_block + 12) == 0u);
+    CHECK(rd32(in3.i_block + 16) == 300u);
+    CHECK(rd32(in3.i_block + 24) == 175u); /* first run the split moved */
+    CHECK(rd32(in3.i_block + 28) == 202u); /* the fresh leaf */
+    CHECK(rd32(in3.i_block + 36) == 400u);
+    CHECK(rd32(in3.i_block + 40) == 301u);
+    /* The two leaves now cover disjoint, ordered ranges: the new run fills the
+     * hole in the old leaf, the tail of the old range moves to the new leaf. */
+    CHECK(rd16(medium[300] + 2) == 170);
+    CHECK(rd32(medium[300] + 12) == 5u);
+    CHECK(rd32(medium[300] + 20) == 6000u);
+    CHECK(rd32(medium[300] + 24) == 6u);
+    CHECK(rd32(medium[300] + 12u + 169u * 12u) == 174u);
+    CHECK(rd16(medium[202] + 2) == 171);
+    CHECK(rd32(medium[202] + 12) == 175u);
+    CHECK(rd32(medium[202] + 20) == 2169u);
+    CHECK(rd32(medium[202] + 12u + 170u * 12u) == 345u);
+    /* The reader finds the new run, both halves of the old leaf and the
+     * untouched second leaf; 399 is still a hole. */
+    CHECK(ext4_map_block(&fs, &in3, 5, &phys) == 1 && phys == 6000u);
+    CHECK(ext4_map_block(&fs, &in3, 100, &phys) == 1 && phys == 2094u);
+    CHECK(ext4_map_block(&fs, &in3, 170, &phys) == 1 && phys == 2164u);
+    CHECK(ext4_map_block(&fs, &in3, 345, &phys) == 1 && phys == 2339u);
+    CHECK(ext4_map_block(&fs, &in3, 400, &phys) == 1 && phys == 4000u);
+    CHECK(ext4_map_block(&fs, &in3, 399, &phys) == 0);
+  }
+
   /* Put the inode where the reader looks for it - block 10, offset 0, laid
    * out the way ext4 does (size at 0x04, i_block at 0x28) - then truncate:
    * six data blocks and the leaf have to be freed. */
@@ -226,6 +350,126 @@ int main(void) {
       }
     }
     CHECK(saw_leaf == 1);
+  }
+
+  /* A depth-2 tree: the inode's index points at an index block, which points
+   * at a leaf. Linux makes this shape for a large fragmented file. The old
+   * truncate knew depth 0 and "anything else is a leaf", so it read the inner
+   * index as a leaf: an index entry's child pointer became an extent's
+   * physical block and blocks belonging to other files were handed back to
+   * the allocator. */
+  {
+    ext4_inode_t in4;
+    UINT8       *r4 = in4.i_block;
+    UINT8       *raw = medium[10];
+    UINT64       phys = 0;
+    UINT32       leaf_max = (fs.block_size - 12u) / 12u;
+
+    memset(&in4, 0, sizeof(in4));
+    wr16(r4 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r4 + 2, 1); /* one child */
+    wr16(r4 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r4 + 6, 2); /* depth 2 */
+    wr32(r4 + 8, 11u);
+    wr32(r4 + 12, 0u); /* the child's lowest logical block */
+    wr32(r4 + 16, 500u); /* the inner index block */
+    wr16(r4 + 20, 0u);
+
+    memset(medium[500], 0, fs.block_size);
+    wr16(medium[500] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[500] + 2, 1);
+    wr16(medium[500] + 4, (UINT16)leaf_max);
+    wr16(medium[500] + 6, 1); /* depth 1 */
+    wr32(medium[500] + 8, 12u);
+    wr32(medium[500] + 12, 0u);
+    wr32(medium[500] + 16, 501u); /* the leaf */
+    wr16(medium[500] + 20, 0u);
+
+    memset(medium[501], 0, fs.block_size);
+    wr16(medium[501] + 0, EXT4_EXTENT_MAGIC);
+    wr16(medium[501] + 2, 2);
+    wr16(medium[501] + 4, (UINT16)leaf_max);
+    wr16(medium[501] + 6, 0);
+    put_extent(medium[501], 0, 0, 2, 300u); /* blocks 300, 301 */
+    put_extent(medium[501], 1, 7, 3, 400u); /* blocks 400..402 */
+
+    /* The reader already walks any depth; it has to see both runs. */
+    CHECK(ext4_map_block(&fs, &in4, 1, &phys) == 1 && phys == 301u);
+    CHECK(ext4_map_block(&fs, &in4, 8, &phys) == 1 && phys == 401u);
+
+    memset(raw, 0, fs.block_size);
+    wr16(raw + 0x00, 0100644);
+    wr16(raw + 0x1A, 1);
+    wr32(raw + 0x04, (UINT32)(10u * fs.block_size));
+    memcpy(raw + 0x28, in4.i_block, sizeof(in4.i_block));
+
+    frees = 0;
+    freed_n = 0;
+    CHECK(ext4_inode_can_free(&fs, 1) == 1);
+    rc = ext4_inode_truncate(&fs, 1);
+    CHECK(rc == 0);
+    /* Five data blocks, the leaf and the inner index - nothing else. */
+    if (frees != 7u) {
+      fprintf(stderr, "depth-2 truncate freed %u blocks\n", frees);
+    }
+    CHECK(frees == 7u);
+    {
+      static const UINT64 want[7] = {300u, 301u, 400u, 401u, 402u, 501u, 500u};
+      UINT32 w;
+
+      for (w = 0; w < 7u; w++) {
+        int    saw = 0;
+        UINT32 f;
+
+        for (f = 0; f < freed_n; f++) {
+          if (freed[f] == want[w]) {
+            saw = 1;
+          }
+        }
+        if (!saw) {
+          fprintf(stderr, "depth-2 truncate did not free %llu\n",
+                  (unsigned long long)want[w]);
+        }
+        CHECK(saw == 1);
+      }
+    }
+  }
+
+  /* A depth-3 tree is past what the walker understands. It must be refused
+   * with the inode untouched: guessing would free whatever the child pointers
+   * happen to name. */
+  {
+    ext4_inode_t in5;
+    UINT8       *r5 = in5.i_block;
+    UINT8       *raw = medium[10];
+
+    memset(&in5, 0, sizeof(in5));
+    wr16(r5 + 0, EXT4_EXTENT_MAGIC);
+    wr16(r5 + 2, 1);
+    wr16(r5 + 4, EXT4_EXTENTS_PER_LEAF);
+    wr16(r5 + 6, 3); /* depth 3 */
+    wr32(r5 + 8, 12u);
+    wr32(r5 + 12, 0u);
+    wr32(r5 + 16, 500u);
+    wr16(r5 + 20, 0u);
+
+    memset(raw, 0, fs.block_size);
+    wr16(raw + 0x00, 0100644);
+    wr16(raw + 0x1A, 1);
+    wr32(raw + 0x04, (UINT32)(10u * fs.block_size));
+    memcpy(raw + 0x28, in5.i_block, sizeof(in5.i_block));
+
+    frees = 0;
+    freed_n = 0;
+    CHECK(ext4_inode_can_free(&fs, 1) == 0);
+    CHECK(ext4_inode_truncate(&fs, 1) == -1);
+    if (frees != 0u) {
+      fprintf(stderr, "depth-3 truncate freed %u blocks\n", frees);
+    }
+    CHECK(frees == 0u);
+    /* The inode still carries its tree and its size. */
+    CHECK(rd16(raw + 0x28 + 6) == 3);
+    CHECK(rd32(raw + 0x04) == 10u * fs.block_size);
   }
 
   printf("ext4 extent selftest: %u checks, %u failures\n", checks, failures);
