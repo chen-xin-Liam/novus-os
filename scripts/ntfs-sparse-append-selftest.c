@@ -14,8 +14,11 @@
  * owned instead of the VCNs covered - claiming the holes as allocated made the
  * next mount report the file as holding space the volume never handed out.
  *
- * Writing *inside* an existing hole still needs the hole to be filled with
- * clusters first; that stays refused rather than dropping those bytes.
+ * Writing *inside* an existing hole is the other half of the same bug: a hole
+ * has no cluster behind it and `ntf_run_write` refuses a sparse run, so a write
+ * that landed in one failed. Those holes are now backed with zeroed clusters
+ * first (see ntfs-sparse-hole-selftest for the layouts that exercise it), which
+ * is what section 3 here checks from the append side.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,40 +224,53 @@ int main(void) {
   CHECK(i == 2u * CS);
   CHECK(memcmp(rd + 2u * CS, tail, 100u) == 0);
 
-  /* ---- 3. a write that starts inside the hole is still refused --------- */
+  /* ---- 3. a write that starts inside the hole is backed, not refused ---- */
   {
     UINT64 before = data_size_of(rec);
     UINT64 frees = free_clusters();
 
-    CHECK(ntfs_data_write(&fs, rec, CS + 100u, tail, 50u) == -1);
-    CHECK(data_size_of(rec) == before);
-    CHECK(free_clusters() == frees);
+    CHECK(ntfs_data_write(&fs, rec, CS + 100u, tail, 50u) == 50);
+    CHECK(data_size_of(rec) == before);   /* inside the file: it does not grow */
+    CHECK(free_clusters() == frees - 1u); /* one cluster backs the hole */
     CHECK(ntfs_attr_load(&fs, rec, NTFS_AT_DATA, &at) == 0);
-    CHECK(at.alloc_size == 2u * CS);
+    CHECK(at.alloc_size == 3u * CS);
     CHECK(at.n_runs == 3u);
+    CHECK(at.runs[0].sparse == 0u);
+    CHECK(at.runs[1].sparse == 0u);       /* the hole is gone */
+    CHECK(at.runs[2].sparse == 0u);
     kfree(at.value);
+    memset(rd, 0xEE, 32768u);
+    CHECK(ntfs_data_read(&fs, rec, 0u, rd, 2u * CS + 100u) ==
+          (int)(2u * CS + 100u));
+    CHECK(rd[CS] == 0u);                  /* the part of the hole not written */
+    CHECK(memcmp(rd + CS + 100u, tail, 50u) == 0);
+    CHECK(rd[CS + 150u] == 0u);
+    CHECK(memcmp(rd, src, CS) == 0);
+    CHECK(memcmp(rd + 2u * CS, tail, 100u) == 0);
   }
 
-  /* ---- 4. the appended run survives a remount -------------------------- */
+  /* ---- 4. everything survives a remount -------------------------------- */
   CHECK(ntfs_sync(&fs) == 0);
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   CHECK(data_size_of(rec) == 2u * CS + 100u);
   CHECK(ntfs_attr_load(&fs, rec, NTFS_AT_DATA, &at) == 0);
-  CHECK(at.alloc_size == 2u * CS);
+  CHECK(at.alloc_size == 3u * CS);
   CHECK(at.n_runs == 3u);
-  CHECK(at.runs[1].sparse != 0u);
+  CHECK(at.runs[0].sparse == 0u);
+  CHECK(at.runs[1].sparse == 0u);
   kfree(at.value);
   memset(rd, 0xEE, 32768u);
   CHECK(ntfs_data_read(&fs, rec, 0u, rd, 2u * CS + 100u) ==
         (int)(2u * CS + 100u));
+  CHECK(memcmp(rd + CS + 100u, tail, 50u) == 0);
   CHECK(memcmp(rd + 2u * CS, tail, 100u) == 0);
   CHECK(rd[CS] == 0u);
 
   /* ---- 5. unlinking gives back the clusters it owns, not the hole ------ */
   free2 = free_clusters();
   CHECK(ntfs_unlink(&fs, fs.root_record, "sp.bin") == 0);
-  CHECK(free_clusters() == free2 + 2u);
+  CHECK(free_clusters() == free2 + 3u);
 
   printf("ntfs sparse append selftest: %u checks, %u failures\n", checks,
          failures);

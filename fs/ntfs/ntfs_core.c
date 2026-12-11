@@ -688,6 +688,251 @@ static void ntf_extend_release(ntfs_fs_t *fs, const ntfs_run_t *runs,
   }
 }
 
+/* Rewrite the record's non-resident $DATA runlist. `alloc_bytes` is what the
+ * attribute's allocated size has to say: the clusters the file really owns,
+ * which is not the VCN range when the runlist has holes.
+ *
+ * Shared by the two writers that change a runlist (append past the layout and
+ * hole filling), so both leave the record in the same shape. Returns 0 when
+ * the record now holds the runs, -1 when nothing was written. */
+static int ntf_data_store_runs(ntfs_fs_t *fs, UINT32 rec,
+                               const ntfs_run_t *runs, UINT32 nr,
+                               UINT64 alloc_bytes) {
+  UINT8  recbuf[NTFS_RECORD_SIZE];
+  UINT8  out[NTFS_RECORD_SIZE];
+  UINT8  na[0x40u + 0x100u];
+  UINT64 vcn_end = 0u;
+  UINT32 nl;
+  UINT32 nattr;
+  UINT32 off_a = 0u;
+  UINT32 alen = 0u;
+  UINT32 used;
+  UINT32 tail;
+  UINT32 o;
+  UINT32 i;
+  int    found = 0;
+
+  if (nr == 0u || nr > NTFS_MAX_RUNS) {
+    return -1;
+  }
+  for (i = 0u; i < nr; i++) {
+    if (runs[i].count == 0u) {
+      return -1;
+    }
+    vcn_end += runs[i].count;
+  }
+  if (vcn_end == 0u || vcn_end > 0x100000000ULL) {
+    return -1;
+  }
+  memset(na, 0, sizeof(na));
+  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, runs, nr);
+  if (nl == 0u) {
+    ntf_data_log("runlist for the new extent does not fit an attribute");
+    return -1;
+  }
+  nattr = ntf_rec_align8(0x40u + nl);
+
+  if (ntfs_record_read(fs, rec, recbuf) != 0) {
+    return -1;
+  }
+  used = ntf_le32(recbuf + 0x18);
+  o = ntf_rec_attr_off(recbuf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(recbuf + o);
+    UINT32 l = ntf_le32(recbuf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == NTFS_AT_DATA && recbuf[o + 8] != 0u) {
+      off_a = o;
+      alen = l;
+      found = 1;
+      break;
+    }
+    o += l;
+  }
+  if (found == 0 || alen < 0x40u) {
+    return -1;
+  }
+  tail = used - (off_a + alen);
+  if (off_a + nattr + tail + 8u > NTFS_RECORD_SIZE) {
+    ntf_data_log("no room in the record for a longer runlist");
+    return -1;
+  }
+  /* The whole non-resident header, not just its first 0x18 bytes: the data and
+   * initialised sizes at 0x30/0x38 live past that, and leaving them zero made
+   * the write path shrink a file to whatever the next write happened to cover. */
+  memcpy(na, recbuf + off_a, 0x40u);
+  ntf_st32(na + 4, nattr);
+  ntf_st16(na + 0x20, 0x40u);
+  ntf_st64(na + 0x18, vcn_end - 1u);
+  ntf_st64(na + 0x28, alloc_bytes);
+  memset(out, 0, sizeof(out));
+  memcpy(out, recbuf, off_a);
+  memcpy(out + off_a, na, nattr);
+  memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
+  ntf_st32(out + 0x18, used - alen + nattr);
+  if (ntfs_record_write(fs, rec, out) != 0) {
+    ntf_data_log("record refused the longer runlist");
+    return -1;
+  }
+  return 0;
+}
+
+/* Back the holes a write lands in with real clusters.
+ *
+ * A hole is a run with no location: those VCNs own no cluster and read as
+ * zeros, and `ntf_run_write` refuses a sparse run. So every write that touched
+ * a hole failed - not only a seek into a punched-out region, but any write
+ * anywhere in a file that had one, because the runlist walk hits the hole.
+ * `dd conv=notrunc seek=`, a journal growing over a hole, a file Windows
+ * created with SetEndOfFile and then wrote into: all of them got -1.
+ *
+ * The holes the write range covers are claimed cluster by cluster (never the
+ * whole hole, so a 1 GiB hole is not materialised for a 4 KiB write), the new
+ * clusters are zeroed first - the part of the hole the write does not cover has
+ * to keep reading as zeros - and only then is the runlist rewritten. A record
+ * that cannot hold the longer list, or a volume out of clusters, gives the
+ * clusters back and leaves the file exactly as it was.
+ *
+ * `at` is the runlist as loaded; the caller reloads it afterwards. */
+static int ntf_data_fill_holes(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
+                               UINT32 len, const ntfs_attr_t *at) {
+  ntfs_run_t runs[NTFS_MAX_RUNS];
+  ntfs_run_t added[NTFS_MAX_RUNS];
+  UINT8     *cb;
+  UINT64     cs = fs->cluster_size;
+  UINT64     lo = off / cs;
+  UINT64     hi = (off + (UINT64)len + cs - 1u) / cs; /* exclusive */
+  UINT64     c = 0u;
+  UINT64     real_cl = 0u;
+  UINT32     nr = 0u;
+  UINT32     nadd = 0u;
+  UINT32     i;
+  int        hit = 0;
+  int        ret = -1;
+
+  if (at->n_runs == 0u || at->n_runs > NTFS_MAX_RUNS || hi <= lo ||
+      hi > 0x100000000ULL) {
+    return -1;
+  }
+  cb = (UINT8 *)kmalloc(cs);
+  if (cb == NULL) {
+    return -1;
+  }
+  memset(cb, 0, cs);
+  for (i = 0u; i < at->n_runs; i++) {
+    UINT64 s = c;
+    UINT64 e = c + at->runs[i].count;
+    UINT64 m0;
+    UINT64 m1;
+
+    c = e;
+    if (at->runs[i].count == 0u) {
+      goto fail;
+    }
+    if (at->runs[i].sparse == 0u) {
+      if (nr >= NTFS_MAX_RUNS) {
+        goto fail;
+      }
+      runs[nr++] = at->runs[i];
+      real_cl += at->runs[i].count;
+      continue;
+    }
+    if (e <= lo || s >= hi) {
+      if (nr >= NTFS_MAX_RUNS) {
+        goto fail;
+      }
+      runs[nr++] = at->runs[i];
+      continue;
+    }
+    hit = 1;
+    m0 = (s > lo) ? s : lo;
+    m1 = (e < hi) ? e : hi;
+    if (m0 > s) {
+      /* The front of the hole stays a hole. */
+      if (nr >= NTFS_MAX_RUNS) {
+        goto fail;
+      }
+      runs[nr].lcn = 0u;
+      runs[nr].vcn = s;
+      runs[nr].count = m0 - s;
+      runs[nr].sparse = 1u;
+      nr++;
+    }
+    while (m0 < m1) {
+      UINT64 want = m1 - m0;
+      UINT64 lcn = 0u;
+      UINT64 got = 0u;
+      UINT64 k;
+
+      /* Ask for a run of the whole remainder first; a fragmented volume
+       * answers with the longest run it has, as it does when appending. */
+      while (want != 0u) {
+        if (ntf_cluster_alloc(fs, want, &lcn) == 0) {
+          got = want;
+          break;
+        }
+        want--;
+      }
+      if (got == 0u) {
+        ntf_data_log("no free clusters to back the hole");
+        goto fail;
+      }
+      for (k = 0u; k < got; k++) {
+        if (ntf_write_clusters(fs, lcn + k, 1u, cb) != 0) {
+          (void)ntf_cluster_free(fs, lcn, k);
+          ntf_data_log("zeroing the new clusters failed");
+          goto fail;
+        }
+      }
+      if (nr >= NTFS_MAX_RUNS) {
+        (void)ntf_cluster_free(fs, lcn, got);
+        goto fail;
+      }
+      runs[nr].lcn = lcn;
+      runs[nr].vcn = m0;
+      runs[nr].count = got;
+      runs[nr].sparse = 0u;
+      nr++;
+      added[nadd].lcn = lcn;
+      added[nadd].vcn = m0;
+      added[nadd].count = got;
+      added[nadd].sparse = 0u;
+      nadd++;
+      real_cl += got;
+      m0 += got;
+    }
+    if (e > m1) {
+      /* The tail of the hole stays a hole. */
+      if (nr >= NTFS_MAX_RUNS) {
+        goto fail;
+      }
+      runs[nr].lcn = 0u;
+      runs[nr].vcn = m1;
+      runs[nr].count = e - m1;
+      runs[nr].sparse = 1u;
+      nr++;
+    }
+  }
+  if (hit != 0 &&
+      ntf_data_store_runs(fs, rec, runs, nr, real_cl * cs) != 0) {
+    goto fail;
+  }
+  ret = 0;
+  goto out;
+
+fail:
+  for (i = 0u; i < nadd; i++) {
+    (void)ntf_cluster_free(fs, added[i].lcn, added[i].count);
+  }
+  ret = -1;
+out:
+  kfree(cb);
+  return ret;
+}
+
 /* Grow a non-resident $DATA so that a write of `len` bytes at `off` fits,
  * then write those bytes. Clusters are claimed first, the runlist in the
  * record is rewritten with the new run, and only then does the data go out -
@@ -699,9 +944,6 @@ static void ntf_extend_release(ntfs_fs_t *fs, const ntfs_run_t *runs,
  * larger file into a small one simply failed. */
 static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
                            const void *buf, UINT32 len, const ntfs_attr_t *at) {
-  UINT8      na[0x40u + 0x100u];
-  UINT8      recbuf[NTFS_RECORD_SIZE];
-  UINT8      out[NTFS_RECORD_SIZE];
   ntfs_run_t runs[NTFS_MAX_RUNS];
   UINT64     need = off + (UINT64)len;
   UINT64     old_cl = (at->alloc_size + fs->cluster_size - 1u) /
@@ -715,16 +957,8 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   UINT64     vcn;
   UINT64     i;
   UINT32     nr;
-  UINT32     nl;
-  UINT32     nattr;
-  UINT32     off_a = 0u;
-  UINT32     alen = 0u;
-  UINT32     used;
-  UINT32     tail;
-  UINT32     o;
   UINT8     *cb;
   UINT8      holey = 0u;
-  int        found = 0;
 
   if (at->n_runs == 0u || at->n_runs >= NTFS_MAX_RUNS) {
     return -1;
@@ -744,13 +978,9 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
    * read-only past its allocation: `cat >>` on one failed, and so did any
    * program that wrote past the bytes it had actually stored.
    *
-   * Only bytes at or past the last mapped VCN are handled here. A write that
-   * starts inside an existing hole would have to claim clusters for the hole
-   * first; that is still refused rather than silently dropping those bytes. */
-  if (holey != 0u && off < vcn_end * fs->cluster_size) {
-    ntf_data_log("write inside a sparse hole is not implemented");
-    return -1;
-  }
+   * A write that starts inside a hole has already had the hole backed with
+   * clusters by the caller (`ntf_data_fill_holes`), so the only growth left
+   * here starts at the end of the layout - holes count, they are part of it. */
   grow_from = (holey != 0u) ? vcn_end : old_cl;
   if (new_cl <= grow_from) {
     return -1;
@@ -815,62 +1045,12 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
     remaining -= got;
   }
   kfree(cb);
-  memset(na, 0, sizeof(na));
-  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, runs, nr);
-  if (nl == 0u) {
-    ntf_extend_release(fs, runs, at->n_runs, nr);
-    ntf_data_log("runlist for the new extent does not fit an attribute");
-    return -1;
-  }
-  nattr = ntf_rec_align8(0x40u + nl);
-
-  if (ntfs_record_read(fs, rec, recbuf) != 0) {
-    ntf_extend_release(fs, runs, at->n_runs, nr);
-    return -1;
-  }
-  used = ntf_le32(recbuf + 0x18);
-  o = ntf_rec_attr_off(recbuf);
-  while (o + NTFS_ATTR_HDR <= used) {
-    UINT32 t = ntf_le32(recbuf + o);
-    UINT32 l = ntf_le32(recbuf + o + 4);
-
-    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
-      break;
-    }
-    if (t == NTFS_AT_DATA && recbuf[o + 8] != 0u) {
-      off_a = o;
-      alen = l;
-      found = 1;
-      break;
-    }
-    o += l;
-  }
-  if (found == 0 || alen < 0x40u) {
-    ntf_extend_release(fs, runs, at->n_runs, nr);
-    return -1;
-  }
-  tail = used - (off_a + alen);
-  if (off_a + nattr + tail + 8u > NTFS_RECORD_SIZE) {
-    ntf_extend_release(fs, runs, at->n_runs, nr);
-    ntf_data_log("no room in the record for a longer runlist");
-    return -1;
-  }
-  memcpy(na, recbuf + off_a, NTFS_ATTR_HDR);
-  ntf_st32(na + 4, nattr);
-  ntf_st16(na + 0x20, 0x40u);
-  ntf_st64(na + 0x18, new_cl - 1u);
   /* Allocated size counts the clusters the file owns, not the VCNs it covers:
    * a hole owns none, so `new_cl * cluster_size` would claim space the volume
    * never handed out and the next mount would read the file as corrupt. */
-  ntf_st64(na + 0x28, (real_cl + delta) * fs->cluster_size);
-  memset(out, 0, sizeof(out));
-  memcpy(out, recbuf, off_a);
-  memcpy(out + off_a, na, nattr);
-  memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
-  ntf_st32(out + 0x18, used - alen + nattr);
-  if (ntfs_record_write(fs, rec, out) != 0) {
+  if (ntf_data_store_runs(fs, rec, runs, nr,
+                          (real_cl + delta) * fs->cluster_size) != 0) {
     ntf_extend_release(fs, runs, at->n_runs, nr);
-    ntf_data_log("record refused the longer runlist");
     return -1;
   }
   if (ntf_run_write(fs, runs, nr, off, buf, len) != 0) {
@@ -1121,6 +1301,39 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
       }
     }
     return (int)len;
+  }
+  /* A hole owns no cluster, so nothing on the volume is there to overwrite and
+   * `ntf_run_write` refuses a sparse run: every write that touched a hole
+   * failed. Back the covered holes with zeroed clusters first, then let the
+   * ordinary write (or the append past the layout) run against a runlist that
+   * is real where the bytes go. */
+  {
+    UINT64 lo = off / fs->cluster_size;
+    UINT64 hi = (off + (UINT64)len + fs->cluster_size - 1u) / fs->cluster_size;
+    UINT64 c = 0u;
+    UINT32 i;
+    int    hole = 0;
+
+    for (i = 0u; i < at.n_runs; i++) {
+      UINT64 s = c;
+      UINT64 e = c + at.runs[i].count;
+
+      c = e;
+      if (at.runs[i].sparse != 0u && e > lo && s < hi) {
+        hole = 1;
+        break;
+      }
+    }
+    if (hole != 0) {
+      if (ntf_data_fill_holes(fs, rec, off, len, &at) != 0) {
+        kfree(at.value);
+        return -1;
+      }
+      kfree(at.value);
+      if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+        return -1;
+      }
+    }
   }
   if (off + len > at.alloc_size) {
     /* Past the last allocated cluster: claim more and record them. */
