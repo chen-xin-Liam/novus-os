@@ -16,14 +16,6 @@
 
 #define NTF_IDX_ROOT_SPACE (NTFS_RECORD_SIZE - 0x80u)
 
-static UINT32 ntf_strlen(const char *s) {
-  UINT32 n = 0u;
-  while (s != NULL && s[n] != '\0') {
-    n++;
-  }
-  return n;
-}
-
 static UINT32 ntf_utf8_next(const char *s, UINT32 *cp);
 
 /* NTFS compares names after mapping every code unit through $UpCase, so
@@ -202,6 +194,49 @@ void ntf_name_to_u16(const char *name, UINT8 *out, UINT32 *len_out,
     at += used;
   }
   *len_out = n;
+}
+
+/* Units a name occupies in UTF-16, saturating one past the NTFS limit. Every
+ * field that describes a stored name counts code units, not UTF-8 bytes: the
+ * index entry's key length, the FILE_NAME key's own length and the "is this
+ * name too long" check all have to agree on this number. Counting bytes made
+ * every non-ASCII name produce an entry whose key length ran past the name it
+ * held ("中文.txt" is 10 bytes but 6 units, so 8 bytes of zero padding were
+ * declared as part of the key), which Windows reads as a damaged index. */
+static UINT32 ntf_name_units(const char *name) {
+  UINT32 at = 0u;
+  UINT32 n = 0u;
+
+  if (name == NULL) {
+    return 0u;
+  }
+  while (name[at] != '\0') {
+    UINT32 cp = 0u;
+    UINT32 used = ntf_utf8_next(name + at, &cp);
+
+    if (used == 0u) {
+      at++;
+      continue;
+    }
+    n += (cp >= 0x10000u) ? 2u : 1u;
+    if (n > NTFS_NAME_MAX) {
+      return n;
+    }
+    at += used;
+  }
+  return n;
+}
+
+/* A name that does not fit used to be stored truncated: create reported
+ * success, the entry and the FILE_NAME attribute both held a different name,
+ * lookup of what the caller asked for failed, and a second over-long name
+ * could fold onto the first one. Refuse the operation instead. */
+static int ntf_name_fits(const char *name) {
+  if (name == NULL || name[0] == '\0' || ntf_name_units(name) > NTFS_NAME_MAX) {
+    kputs("[NTFS] name is empty or longer than 255 characters\n");
+    return 0;
+  }
+  return 1;
 }
 
 static void ntf_name_from_u16(const UINT8 *src, UINT32 len, char *out,
@@ -959,8 +994,6 @@ static UINT32 ntf_filename_value(UINT8 *v, UINT32 parent, const char *name,
   ntf_st64(v + 0x28, size);
   ntf_st64(v + 0x30, size);
   ntf_st32(v + 0x38, is_dir ? 0x10u : 0x20u);
-  v[0x40] = (UINT8)(ntf_strlen(name) > NTFS_NAME_MAX ? NTFS_NAME_MAX
-                                                 : ntf_strlen(name));
   v[0x41] = ns;
   ntf_name_to_u16(name, v + 0x42, &n, NTFS_NAME_MAX * 2u);
   v[0x40] = (UINT8)n;
@@ -1127,23 +1160,35 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   return ntfs_record_write(fs, recno, rec);
 }
 
-/* One index entry whose key is the FILE_NAME attribute for `name`. */
+/* One index entry whose key is the FILE_NAME attribute for `name`. Both the
+ * entry size and the key length are counted in UTF-16 units (see
+ * ntf_name_units), so the declared key is exactly the bytes copied into it.
+ * Over-long names are refused by the callers; the clamp here only keeps the
+ * sizing off the end of the key buffer if one ever gets through. */
 static UINT32 ntf_entry_len(const char *name) {
-  return ntf_align8(0x10u + 0x42u + (UINT32)ntf_strlen(name) * 2u);
+  UINT32 units = ntf_name_units(name);
+
+  if (units > NTFS_NAME_MAX) {
+    units = NTFS_NAME_MAX;
+  }
+  return ntf_align8(0x10u + 0x42u + units * 2u);
 }
 
 static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
                               UINT32 rec, UINT8 is_dir, UINT64 size) {
   UINT32 elen = ntf_entry_len(name);
-  UINT32 keylen = 0x42u + (UINT32)ntf_strlen(name) * 2u;
+  UINT32 keylen;
   UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
 
   memset(dst, 0, elen);
   ntf_st64(dst, ntf_ref_make(rec, 1u));
   ntf_st16(dst + 8, (UINT16)elen);
-  ntf_st16(dst + 10, (UINT16)keylen);
   memset(key, 0, sizeof(key));
-  (void)ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  /* The key length is what the FILE_NAME value actually is, not a second
+   * guess at it: the old code multiplied the UTF-8 byte count by two and
+   * copied that many bytes out of a 255-unit buffer. */
+  keylen = ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  ntf_st16(dst + 10, (UINT16)keylen);
   memcpy(dst + 0x10, key, keylen);
   return elen;
 }
@@ -1457,6 +1502,9 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
                              UINT8 is_dir) {
   UINT32 rec = 0u;
 
+  if (!ntf_name_fits(name)) {
+    return 0u;
+  }
   if (ntfs_record_alloc(fs, &rec) != 0) {
     return 0u;
   }
@@ -1943,6 +1991,9 @@ int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
 
   if (ntf_name_is_dot(oldname) || ntf_name_is_dot(newname)) {
     kputs("[NTFS] rename: \".\" and \"..\" cannot be renamed\n");
+    return -1;
+  }
+  if (!ntf_name_fits(newname)) {
     return -1;
   }
   if (ntf_lookup_rec(fs, olddir, oldname, &rec) != 0 || rec == 0u) {
