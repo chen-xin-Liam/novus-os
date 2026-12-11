@@ -251,9 +251,12 @@ static int nvme_queue_init(nvme_ctrl_t *ctrl, nvme_queue_t *queue,
   return 0;
 }
 
+static UINT32 nvme_cmd_errors;
+
 static int nvme_submit(nvme_queue_t *queue, const nvme_cmd_t *command) {
   nvme_cpl_t completion;
   UINT32 i;
+  int rc;
 
   /* A command becomes visible before the SQ tail doorbell notifies the
    * controller. Completion phase distinguishes a fresh CQ entry from
@@ -265,8 +268,22 @@ static int nvme_submit(nvme_queue_t *queue, const nvme_cmd_t *command) {
   for (i = 0; i < NVME_TIMEOUT; i++) {
     completion = queue->cq[queue->cq_head];
     if ((completion.status & 1u) == queue->phase) {
-      if ((completion.status >> 1) != 0u) {
-        return -1;
+      /* The completion is consumed before its status is judged. A failing
+       * command used to return with cq_head still on that entry, and its phase
+       * bit keeps matching until the head moves: every later submit read the
+       * same entry back, reported the same error and never wrote a doorbell,
+       * so one refused command (a write to a write-protected namespace, an LBA
+       * the drive rejected) turned the controller into a device that answered
+       * nothing until the next boot - reads included. */
+      rc = ((completion.status >> 1) != 0u) ? -1 : 0;
+      if (rc != 0 && nvme_cmd_errors < 8u) {
+        /* First few failures only, so a bad namespace does not bury the log. */
+        nvme_cmd_errors++;
+        kputs("[NVME] cmd ");
+        kputs_hex((UINT64)command->opcode);
+        kputs(" failed status ");
+        kputs_hex((UINT64)(completion.status >> 1));
+        kputs("\n");
       }
       queue->cq_head++;
       if (queue->cq_head == queue->depth) {
@@ -275,7 +292,7 @@ static int nvme_submit(nvme_queue_t *queue, const nvme_cmd_t *command) {
       }
       __sync_synchronize();
       *queue->cq_db = queue->cq_head;
-      return 0;
+      return rc;
     }
   }
   return -1;
