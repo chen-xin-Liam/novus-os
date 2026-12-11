@@ -707,6 +707,9 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   UINT64     old_cl = (at->alloc_size + fs->cluster_size - 1u) /
                       fs->cluster_size;
   UINT64     new_cl = (need + fs->cluster_size - 1u) / fs->cluster_size;
+  UINT64     vcn_end = 0u;   /* VCNs the runlist covers, holes included */
+  UINT64     real_cl = 0u;   /* clusters the file actually owns */
+  UINT64     grow_from;
   UINT64     delta;
   UINT64     remaining;
   UINT64     vcn;
@@ -720,21 +723,39 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   UINT32     tail;
   UINT32     o;
   UINT8     *cb;
+  UINT8      holey = 0u;
   int        found = 0;
 
-  if (new_cl <= old_cl || at->n_runs == 0u || at->n_runs >= NTFS_MAX_RUNS) {
+  if (at->n_runs == 0u || at->n_runs >= NTFS_MAX_RUNS) {
     return -1;
   }
   for (i = 0u; i < at->n_runs; i++) {
-    if (at->runs[i].sparse) {
-      /* The allocator cannot place a run inside a hole; extending there would
-       * change the file's layout instead of appending to it. */
-      ntf_data_log("append to a sparse file is not implemented");
-      return -1;
-    }
     runs[i] = at->runs[i];
+    vcn_end += at->runs[i].count;
+    if (at->runs[i].sparse) {
+      holey = 1u;
+    } else {
+      real_cl += at->runs[i].count;
+    }
   }
-  delta = new_cl - old_cl;
+  /* A file with holes covers more VCNs than it owns clusters, so "the end of
+   * the allocated clusters" is not where its layout stops. Appending to a
+   * sparse file used to be refused outright, which made every sparse file
+   * read-only past its allocation: `cat >>` on one failed, and so did any
+   * program that wrote past the bytes it had actually stored.
+   *
+   * Only bytes at or past the last mapped VCN are handled here. A write that
+   * starts inside an existing hole would have to claim clusters for the hole
+   * first; that is still refused rather than silently dropping those bytes. */
+  if (holey != 0u && off < vcn_end * fs->cluster_size) {
+    ntf_data_log("write inside a sparse hole is not implemented");
+    return -1;
+  }
+  grow_from = (holey != 0u) ? vcn_end : old_cl;
+  if (new_cl <= grow_from) {
+    return -1;
+  }
+  delta = new_cl - grow_from;
   /* Claim the clusters as one run when the volume can give one, otherwise as
    * whatever contiguous runs it still has. The old code asked the allocator
    * for one run of `delta` and gave up if that failed, so a volume whose free
@@ -746,7 +767,7 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   }
   memset(cb, 0, fs->cluster_size);
   nr = at->n_runs;
-  vcn = old_cl;
+  vcn = grow_from;
   remaining = delta;
   while (remaining != 0u) {
     UINT64 want = remaining;
@@ -838,7 +859,10 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   ntf_st32(na + 4, nattr);
   ntf_st16(na + 0x20, 0x40u);
   ntf_st64(na + 0x18, new_cl - 1u);
-  ntf_st64(na + 0x28, new_cl * fs->cluster_size);
+  /* Allocated size counts the clusters the file owns, not the VCNs it covers:
+   * a hole owns none, so `new_cl * cluster_size` would claim space the volume
+   * never handed out and the next mount would read the file as corrupt. */
+  ntf_st64(na + 0x28, (real_cl + delta) * fs->cluster_size);
   memset(out, 0, sizeof(out));
   memcpy(out, recbuf, off_a);
   memcpy(out + off_a, na, nattr);

@@ -30,6 +30,7 @@ OPTIONAL_SHELL = (
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
+    "ntfs-sparse-append-selftest.sh",
     "ntfs-promote-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
