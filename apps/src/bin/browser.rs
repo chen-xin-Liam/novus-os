@@ -13,6 +13,7 @@
 #![no_main]
 #![no_std]
 
+use novus_apps::http_chunk::dechunk;
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const KEY_ENTER: u32 = wm::KEY_ENTER;
@@ -742,54 +743,10 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn hex_val(c: u8) -> Option<u32> {
-    match c {
-        b'0'..=b'9' => Some((c - b'0') as u32),
-        b'a'..=b'f' => Some((c - b'a' + 10) as u32),
-        b'A'..=b'F' => Some((c - b'A' + 10) as u32),
-        _ => None,
-    }
-}
-
-/* Chunked bodies are rewrapped in place: the read offset is always ahead of
- * the write offset, so the move is safe within one buffer. Returns the length
- * of the decoded body that starts at `start`. */
-fn dechunk(buf: &mut [u8], start: usize, len: usize) -> usize {
-    let mut r = start;
-    let mut w = start;
-    let end = start + len;
-
-    while r < end {
-        let mut size = 0usize;
-        let mut digits = 0;
-
-        while r < end {
-            let c = buf[r];
-            r += 1;
-            if c == b'\r' || c == b'\n' {
-                continue;
-            }
-            match hex_val(c) {
-                Some(v) => {
-                    size = size.wrapping_mul(16).wrapping_add(v as usize);
-                    digits += 1;
-                }
-                None => break,
-            }
-        }
-        if digits == 0 || size == 0 {
-            break;
-        }
-        let take = size.min(end - r);
-        for _ in 0..take {
-            buf[w] = buf[r];
-            w += 1;
-            r += 1;
-        }
-        r += 2; /* the CRLF that closes every chunk */
-    }
-    w - start
-}
+/* Chunked framing lives in novus_apps::http_chunk so the host regression test
+ * can drive the exact same code: every chunk used to lose its first data byte
+ * (and every chunk with an extension decoded from inside the extension), which
+ * turned any Transfer-Encoding: chunked page into garbage. */
 
 /* ---- HTML to text ------------------------------------------------------ */
 
