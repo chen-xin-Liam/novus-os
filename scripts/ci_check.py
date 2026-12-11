@@ -135,6 +135,36 @@ def check_c_style(files: list[Path]) -> tuple[bool, str]:
     return not problems, f"{len(sources)} C/H files" if not problems else "; ".join(problems[:8])
 
 
+# Deliberately narrow: prose comments often mention a code symbol, so only
+# line-leading statements and directives are treated as commented-out code.
+COMMENTED_CODE = re.compile(
+    r"^\s*//\s*(?:#(?:include|define|if|ifdef|ifndef|pragma)\b|"
+    r"return\b|if\s*\(|for\s*\(|while\s*\(|switch\s*\(|"
+    r"let\s+\w+\s*=|fn\s+\w+\s*\(|pub\s+fn\s+\w+\s*\()"
+)
+DISABLED_BLOCK = re.compile(r"^\s*#\s*if\s+0\b")
+
+
+def check_commented_code(files: list[Path]) -> tuple[bool, str]:
+    """Reject commented-out statements and #if 0 blocks (item 0004)."""
+    problems: list[str] = []
+    sources = [p for p in source_files(files) if p.suffix in (".c", ".h", ".rs")]
+    for path in sources:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            problems.append(f"{path}: unreadable ({exc})")
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if COMMENTED_CODE.match(line):
+                problems.append(f"{path}:{lineno}: commented-out code")
+                break
+            if path.suffix != ".rs" and DISABLED_BLOCK.match(line):
+                problems.append(f"{path}:{lineno}: #if 0 disabled block")
+                break
+    return not problems, f"{len(sources)} C/H/RS files" if not problems else "; ".join(problems[:8])
+
+
 RUST_CRATES = (
     ("apps", Path("apps/Cargo.toml"), ("--lib", "--bins")),
     ("novuslib-rs", Path("lib/novuslib-rs/Cargo.toml"), ("--lib",)),
@@ -169,6 +199,7 @@ def main() -> int:
         ("generated-drift", check_generated),
         ("repo-hygiene", lambda: check_hygiene(files)),
         ("c-style", lambda: check_c_style(files)),
+        ("commented-code", lambda: check_commented_code(files)),
         ("rust-check", check_rust),
     ):
         try:
