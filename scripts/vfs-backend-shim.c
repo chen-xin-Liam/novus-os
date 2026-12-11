@@ -67,6 +67,12 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   return -1;
 }
 
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
+  (void)fs;
+  (void)ino;
+  return -1;
+}
+
 INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                     const void *data, UINT64 len) {
   (void)fs;

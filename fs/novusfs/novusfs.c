@@ -1129,6 +1129,45 @@ int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
   return 0;
 }
 
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
+  novusfs_inode_t in;
+  novusfs_inode_t old;
+  UINT32 freed;
+  UINT32 i;
+
+  if (fs == NULL || !fs->mounted) {
+    return -1;
+  }
+  if (novusfs_inode_read(fs, ino, &in) != 0) {
+    return -1;
+  }
+  if (in.mode != NOVUSFS_IFILE) {
+    return -1; /* a directory is removed, not emptied */
+  }
+  /* Keep the mapping that is about to be dropped: it is what the second half
+   * of the operation returns to the bitmap. */
+  old = in;
+  for (i = 0; i < NOVUSFS_NDIR; i++) {
+    in.dblock[i] = 0;
+  }
+  in.iblk = 0;
+  in.diblk = 0;
+  in.blocks = 0;
+  in.size = 0;
+  if (novusfs_inode_write(fs, &in) != 0) {
+    kputs("[NOVS] truncate: cleared inode not persisted\n");
+    return -1; /* nothing was released, the file is untouched */
+  }
+  /* Only now that no name points at them may the blocks go back. A release
+   * that ran first could be undone by a power cut, and the next allocation
+   * would hand a block out while this inode still named it. */
+  freed = novusfs_inode_trim(fs, &old, 0);
+  if (freed != 0u) {
+    (void)novusfs_bmap_sync(fs);
+  }
+  return 0;
+}
+
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
                            const char *path) {
   UINT32 cur = dir_ino;

@@ -86,6 +86,11 @@ struct vfs_fs {
    * (e.g. a read-only or foreign file system). */
   int    (*rename)(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                    UINT32 newdir, const char *newname);
+  /* Drop every byte of `ino` and hand its blocks back; the size becomes 0.
+   * NULL when the back end has no way to give storage back (NTFS today, and
+   * every read-only volume), in which case the caller falls back to removing
+   * the entry and creating it again. */
+  int    (*trunc)(vfs_fs_t *fs, UINT32 ino);
 };
 
 /* ---- the root the syscalls talk to ------------------------------------ */
@@ -137,6 +142,16 @@ int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len);
 int vfs_mkdir_path(vfs_fs_t *fs, const char *path);
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len);
+
+/* Empty the file `ino` (size 0, blocks back). Returns 0 on success, -1 when
+ * the inode is not a file, the volume is read-only, or the back end failed.
+ *
+ * This is what an open with O_TRUNC means, and why it cannot be faked with a
+ * write: writing `len` bytes at offset 0 leaves everything the file already
+ * held past `len` in place, so `echo short > f` over a longer f kept the old
+ * tail. The syscall layer used to reach for unlink + creat instead, which
+ * destroys the entry outright if the create then fails. */
+int vfs_truncate(vfs_fs_t *fs, UINT32 ino);
 
 /* ---- NovusFS adapter -------------------------------------------------- */
 

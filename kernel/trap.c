@@ -333,6 +333,17 @@ static UINT64 fs_fail(task_t *t) {
   return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
 }
 
+/* The two open() flags the kernel acts on. SYS_OPEN takes the path in rdi
+ * (NUL-terminated), the flags in rsi; bit 0 means "create when missing" - the
+ * value the desktop has always passed - and 0x200 is O_TRUNC, the POSIX bit
+ * applications already define in apps/src/sys.rs. O_TRUNC used to be accepted
+ * and ignored: a program that opened a file for rewrite kept every byte past
+ * what it wrote, so `echo short > f` over a longer f stayed long. The shell
+ * and the file manager worked around it by unlinking the target first, which
+ * loses the file outright if the create that follows fails. */
+#define FS_OPEN_CREATE 1u
+#define FS_OPEN_TRUNC  0x200u
+
 static void sys_fs_open(trap_frame_t *f) {
   task_t *t = sched_current();
   vfs_fs_t *fs = NULL;
@@ -344,7 +355,33 @@ static void sys_fs_open(trap_frame_t *f) {
   UINT32 i;
   if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = fs_fail(t); return; }
   ino = vfs_resolve_path(path, &fs);
-  if (ino == 0 && (f->rsi & 1u) != 0u) {
+  if (ino != 0 && (f->rsi & FS_OPEN_TRUNC) != 0u) {
+    UINT64 size = 0;
+    UINT16 mode = 0;
+    /* Empty the existing file. A directory or a read-only volume is refused
+     * here, with the same answer as a failed create: the caller asked for a
+     * writable empty file and did not get one. */
+    if (fs == NULL || fs->readonly != 0u || fs->stat(fs, ino, &size, &mode) != 0 ||
+        mode != VFS_MODE_FILE) {
+      f->rax = fs_fail(t);
+      return;
+    }
+    if (fs->trunc != NULL) {
+      if (fs->trunc(fs, ino) != 0) { f->rax = fs_fail(t); return; }
+    } else {
+      /* A back end with no way to give storage back: drop the entry and make
+       * a new one, which is what the desktop used to do itself. */
+      path_copy(copy, path, sizeof(copy));
+      if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
+          fs->unlink(fs, parent, leaf) != 0) {
+        f->rax = fs_fail(t);
+        return;
+      }
+      ino = fs->creat(fs, parent, leaf);
+      if (ino == 0) { f->rax = fs_fail(t); return; }
+    }
+  }
+  if (ino == 0 && (f->rsi & FS_OPEN_CREATE) != 0u) {
     path_copy(copy, path, sizeof(copy));
     if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
         fs->readonly != 0u) { f->rax = fs_fail(t); return; }

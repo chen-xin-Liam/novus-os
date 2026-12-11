@@ -59,6 +59,10 @@ static int nv_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                         newname);
 }
 
+static int nv_trunc(vfs_fs_t *fs, UINT32 ino) {
+  return novusfs_truncate((novusfs_fs_t *)fs->ctx, ino);
+}
+
 void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   memset(v, 0, sizeof(*v));
   v->kind = VFS_KIND_NOVUSFS;
@@ -74,6 +78,7 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->readdir = nv_readdir;
   v->sync = nv_sync;
   v->rename = nv_rename;
+  v->trunc = nv_trunc;
   v->persistent = (UINT8)(novusfs_root_persistent() ? 1u : 0u);
 }
 
@@ -330,6 +335,33 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
   return 0;
 }
 
+/* Empty a file through the back end. See fs/vfs.h for why a write cannot do
+ * this job and why the entry is not removed instead. */
+int vfs_truncate(vfs_fs_t *fs, UINT32 ino) {
+  UINT64 size = 0;
+  UINT16 mode = 0;
+
+  if (fs == NULL || fs->readonly != 0u || fs->stat == NULL) {
+    return -1;
+  }
+  if (fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_FILE) {
+    kputs("[VFS] truncate: not a file\n");
+    return -1;
+  }
+  if (size == 0u) {
+    return 0; /* already empty */
+  }
+  if (fs->trunc == NULL) {
+    kputs("[VFS] truncate: back end has no truncate\n");
+    return -1;
+  }
+  if (fs->trunc(fs, ino) != 0) {
+    kputs("[VFS] truncate: back end refused\n");
+    return -1;
+  }
+  return 0;
+}
+
 /* Length of a NUL-terminated string, never reading past `cap` bytes. The
  * caller uses it to make sure a name fits the file system. */
 static UINTN vfs_strlen(const char *s, UINTN cap) {
@@ -575,6 +607,32 @@ int vfs_selftest(void) {
         mode != VFS_MODE_FILE || size != (UINT64)sizeof(pattern)) {
       kputs("[VFS] selftest FAIL (stat)\n");
       ok = 0;
+    }
+  }
+  /* O_TRUNC is how `>` and every "write this file" caller asks for an empty
+   * file. The check is here because this is the only path that runs the
+   * back end's truncate against the real root at boot: a dispatch that is
+   * wired to the wrong operation would show up as a FAIL here, not as a
+   * corrupt file days later. */
+  {
+    UINT32 ino = vfs_lookup_path(fs, VFS_TEST_FILE);
+    UINT64 size = 64;
+    UINT16 mode = 0;
+
+    if (ino == 0u || vfs_truncate(fs, ino) != 0 ||
+        fs->stat(fs, ino, &size, &mode) != 0 || size != 0u ||
+        fs->read(fs, ino, 0, back, sizeof(back)) != 0) {
+      kputs("[VFS] selftest FAIL (truncate)\n");
+      ok = 0;
+    } else {
+      /* An emptied file has to take a write again, at the same size. */
+      memset(back, 0, sizeof(back));
+      if (vfs_write_file(fs, VFS_TEST_FILE, pattern, sizeof(pattern)) != 0 ||
+          vfs_read_file(fs, VFS_TEST_FILE, back, sizeof(back)) != 0 ||
+          memcmp(back, pattern, sizeof(pattern)) != 0) {
+        kputs("[VFS] selftest FAIL (truncate+write)\n");
+        ok = 0;
+      }
     }
   }
   {

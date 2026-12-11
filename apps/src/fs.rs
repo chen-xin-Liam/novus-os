@@ -53,8 +53,22 @@ fn path_arg(path: &str) -> Option<[u8; PATH_MAX]> {
 }
 
 pub fn open(path: &str, create: bool) -> Option<u64> {
+    open_flags(path, if create { CREATE } else { 0 })
+}
+
+/// Bit 0 is not O_CREAT's POSIX value: the kernel's open() takes "create when
+/// missing" in the lowest bit and O_TRUNC at 0x200 (see FS_OPEN_CREATE in
+/// kernel/trap.c). Keeping the two numbers named here stops a caller from
+/// passing O_CREAT (0x40) and silently getting a read-only open.
+pub const CREATE: u32 = 1;
+pub const TRUNC: u32 = 0x200;
+
+/// Open `path` with explicit flags. `CREATE | TRUNC` is what a rewrite wants:
+/// the file is emptied in place, so a shorter document does not keep the tail
+/// of the longer one, and the entry survives if the open then fails.
+pub fn open_flags(path: &str, flags: u32) -> Option<u64> {
     let bytes = path_arg(path)?;
-    let fd = sys::call(8, bytes.as_ptr() as u64, create as u64, 0, 0);
+    let fd = sys::call(8, bytes.as_ptr() as u64, flags as u64, 0, 0);
     let _keep_alive = bytes;
     if fd < 3 { None } else { Some(fd as u64) }
 }
