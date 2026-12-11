@@ -173,7 +173,97 @@ int main(void) {
     CHECK(free_clusters() == freeb);
   }
 
-  /* ---- 5. the grown file survives a remount ---------------------------- */
+  /* ---- 5. appending into a fragmented volume ---------------------------
+   * The allocator is only ever asked for one contiguous run by the old code,
+   * so a volume whose free space is single clusters said "no free clusters"
+   * while the bytes still fit. Fill the volume around two isolated holes and
+   * append across both. */
+  {
+    UINT32 t2, pad1, pad2, hole1, hole2, fill;
+    UINT64 cs = fs.cluster_size;
+    UINT64 freec, before;
+
+    freec = free_clusters();
+    CHECK(freec > 8u && cs == 4096u);
+    /* t2 takes the first free cluster; the small files after it take theirs,
+     * so the clusters handed out here are consecutive. */
+    t2 = ntfs_create_with_data(&fs, fs.root_record, "t2.bin", src, 1000u);
+    CHECK(t2 != 0u);
+    CHECK(ntfs_data_write(&fs, t2, 0u, src, (UINT32)cs) == (int)cs);
+    pad1 = ntfs_create_with_data(&fs, fs.root_record, "pad1.bin", src, 1000u);
+    hole1 = ntfs_create_with_data(&fs, fs.root_record, "hole1.bin", src, 1000u);
+    pad2 = ntfs_create_with_data(&fs, fs.root_record, "pad2.bin", src, 1000u);
+    hole2 = ntfs_create_with_data(&fs, fs.root_record, "hole2.bin", src, 1000u);
+    CHECK(pad1 != 0u && hole1 != 0u && pad2 != 0u && hole2 != 0u);
+    CHECK(free_clusters() == freec - 5u);
+
+    /* Everything that is left goes into one file, so the only holes left on
+     * the volume are the two we punch next. */
+    fill = ntfs_creat(&fs, fs.root_record, "fill.bin");
+    CHECK(fill != 0u);
+    freec = free_clusters();
+    CHECK(freec > 4u);
+    CHECK(ntfs_data_write(&fs, fill, 0u, huge, (UINT32)(freec * cs)) ==
+          (int)(freec * cs));
+    CHECK(free_clusters() == 0u);
+    CHECK(ntfs_unlink(&fs, fs.root_record, "hole1.bin") == 0);
+    CHECK(ntfs_unlink(&fs, fs.root_record, "hole2.bin") == 0);
+    CHECK(free_clusters() == 2u); /* two single clusters, nothing contiguous */
+
+    before = data_size_of(t2);
+    CHECK(before == cs);
+    /* Two more clusters cannot come from one run any more. */
+    CHECK(ntfs_data_write(&fs, t2, cs, src, (UINT32)(cs + 500u)) ==
+          (int)(cs + 500u));
+    CHECK(data_size_of(t2) == 2u * cs + 500u);
+    CHECK(free_clusters() == 0u);
+    {
+      ntfs_attr_t at2;
+
+      CHECK(ntfs_attr_load(&fs, t2, NTFS_AT_DATA, &at2) == 0);
+      CHECK(at2.alloc_size == 3u * cs);
+      CHECK(at2.n_runs >= 3u); /* one run per cluster, none contiguous */
+      kfree(at2.value);
+    }
+    memset(rd, 0xEE, 65536u);
+    CHECK(ntfs_data_read(&fs, t2, 0u, rd, (UINT32)(2u * cs + 500u)) ==
+          (int)(2u * cs + 500u));
+    CHECK(memcmp(rd, src, (size_t)cs) == 0);
+    CHECK(memcmp(rd + cs, src, (size_t)(cs + 500u)) == 0);
+
+    /* Surviving a remount proves the multi-run runlist landed in the record. */
+    ntfs_unmount(&fs);
+    CHECK(ntfs_mount(&fs, &dev) == 0);
+    CHECK(data_size_of(t2) == 2u * cs + 500u);
+    memset(rd, 0xEE, 65536u);
+    CHECK(ntfs_data_read(&fs, t2, 0u, rd, (UINT32)(2u * cs + 500u)) ==
+          (int)(2u * cs + 500u));
+    CHECK(memcmp(rd + cs, src, (size_t)(cs + 500u)) == 0);
+    /* Unlinking gives all three clusters back. */
+    CHECK(ntfs_unlink(&fs, fs.root_record, "t2.bin") == 0);
+    CHECK(free_clusters() == 3u);
+
+    /* A grow the volume cannot cover must hand back the clusters it did take
+     * and leave the file alone - with three single holes and a four-cluster
+     * gap needed, the run has to be rolled back half way. */
+    {
+      UINT64 sizeb = data_size_of(pad2);
+      ntfs_attr_t atb;
+
+      CHECK(ntfs_attr_load(&fs, pad2, NTFS_AT_DATA, &atb) == 0);
+      CHECK(atb.n_runs == 1u);
+      kfree(atb.value);
+      CHECK(ntfs_data_write(&fs, pad2, cs, src, (UINT32)(4u * cs)) == -1);
+      CHECK(data_size_of(pad2) == sizeb);
+      CHECK(free_clusters() == 3u); /* nothing leaked, nothing taken */
+      CHECK(ntfs_attr_load(&fs, pad2, NTFS_AT_DATA, &atb) == 0);
+      CHECK(atb.n_runs == 1u);
+      CHECK(atb.alloc_size == cs);
+      kfree(atb.value);
+    }
+  }
+
+  /* ---- 6. the grown file survives a remount ---------------------------- */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   CHECK(data_size_of(a) == ONE_CLUSTER + TAIL);

@@ -677,6 +677,17 @@ static UINT32 ntf_runlist_encode(UINT8 *out, UINT32 cap, const ntfs_run_t *runs,
   return at;
 }
 
+/* Give back the clusters of the runs this call appended (indices
+ * `from`..`to-1`); the runs that were already in the record are untouched. */
+static void ntf_extend_release(ntfs_fs_t *fs, const ntfs_run_t *runs,
+                               UINT32 from, UINT32 to) {
+  UINT32 i;
+
+  for (i = from; i < to; i++) {
+    (void)ntf_cluster_free(fs, runs[i].lcn, runs[i].count);
+  }
+}
+
 /* Grow a non-resident $DATA so that a write of `len` bytes at `off` fits,
  * then write those bytes. Clusters are claimed first, the runlist in the
  * record is rewritten with the new run, and only then does the data go out -
@@ -697,8 +708,10 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
                       fs->cluster_size;
   UINT64     new_cl = (need + fs->cluster_size - 1u) / fs->cluster_size;
   UINT64     delta;
-  UINT64     lcn = 0u;
+  UINT64     remaining;
+  UINT64     vcn;
   UINT64     i;
+  UINT32     nr;
   UINT32     nl;
   UINT32     nattr;
   UINT32     off_a = 0u;
@@ -722,43 +735,76 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
     runs[i] = at->runs[i];
   }
   delta = new_cl - old_cl;
-  if (ntf_cluster_alloc(fs, delta, &lcn) != 0) {
-    ntf_data_log("no free clusters to grow the file");
-    return -1;
-  }
-  /* Whatever the clusters held before, the gap between the old end and this
-   * write must read as zeros - and a write that only covers part of the new
-   * tail must not expose them. */
+  /* Claim the clusters as one run when the volume can give one, otherwise as
+   * whatever contiguous runs it still has. The old code asked the allocator
+   * for one run of `delta` and gave up if that failed, so a volume whose free
+   * space was a row of single clusters answered "no free clusters" for an
+   * append it had room for - `cat >>` died with space left on the disk. */
   cb = (UINT8 *)kmalloc(fs->cluster_size);
   if (cb == NULL) {
-    (void)ntf_cluster_free(fs, lcn, delta);
     return -1;
   }
   memset(cb, 0, fs->cluster_size);
-  for (i = 0u; i < delta; i++) {
-    if (ntf_write_clusters(fs, lcn + i, 1u, cb) != 0) {
+  nr = at->n_runs;
+  vcn = old_cl;
+  remaining = delta;
+  while (remaining != 0u) {
+    UINT64 want = remaining;
+    UINT64 run_lcn = 0u;
+    UINT64 got = 0u;
+    UINT64 k;
+
+    while (want != 0u) {
+      if (ntf_cluster_alloc(fs, want, &run_lcn) == 0) {
+        got = want;
+        break;
+      }
+      want--;
+    }
+    if (got == 0u) {
+      ntf_extend_release(fs, runs, at->n_runs, nr);
       kfree(cb);
-      (void)ntf_cluster_free(fs, lcn, delta);
+      ntf_data_log("no free clusters to grow the file");
       return -1;
     }
+    /* Whatever the clusters held before, the gap between the old end and this
+     * write must read as zeros - and a write that only covers part of the new
+     * tail must not expose them. */
+    for (k = 0u; k < got; k++) {
+      if (ntf_write_clusters(fs, run_lcn + k, 1u, cb) != 0) {
+        (void)ntf_cluster_free(fs, run_lcn, got);
+        ntf_extend_release(fs, runs, at->n_runs, nr);
+        kfree(cb);
+        return -1;
+      }
+    }
+    if (nr + 1u > NTFS_MAX_RUNS) {
+      (void)ntf_cluster_free(fs, run_lcn, got);
+      ntf_extend_release(fs, runs, at->n_runs, nr);
+      kfree(cb);
+      ntf_data_log("the file would need more extents than the record holds");
+      return -1;
+    }
+    runs[nr].lcn = run_lcn;
+    runs[nr].vcn = vcn;
+    runs[nr].count = got;
+    runs[nr].sparse = 0u;
+    nr++;
+    vcn += got;
+    remaining -= got;
   }
   kfree(cb);
-  runs[at->n_runs].lcn = lcn;
-  runs[at->n_runs].vcn = old_cl;
-  runs[at->n_runs].count = delta;
-  runs[at->n_runs].sparse = 0u;
   memset(na, 0, sizeof(na));
-  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, runs,
-                          at->n_runs + 1u);
+  nl = ntf_runlist_encode(na + 0x40, sizeof(na) - 0x40u, runs, nr);
   if (nl == 0u) {
-    (void)ntf_cluster_free(fs, lcn, delta);
+    ntf_extend_release(fs, runs, at->n_runs, nr);
     ntf_data_log("runlist for the new extent does not fit an attribute");
     return -1;
   }
   nattr = ntf_rec_align8(0x40u + nl);
 
   if (ntfs_record_read(fs, rec, recbuf) != 0) {
-    (void)ntf_cluster_free(fs, lcn, delta);
+    ntf_extend_release(fs, runs, at->n_runs, nr);
     return -1;
   }
   used = ntf_le32(recbuf + 0x18);
@@ -779,12 +825,12 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
     o += l;
   }
   if (found == 0 || alen < 0x40u) {
-    (void)ntf_cluster_free(fs, lcn, delta);
+    ntf_extend_release(fs, runs, at->n_runs, nr);
     return -1;
   }
   tail = used - (off_a + alen);
   if (off_a + nattr + tail + 8u > NTFS_RECORD_SIZE) {
-    (void)ntf_cluster_free(fs, lcn, delta);
+    ntf_extend_release(fs, runs, at->n_runs, nr);
     ntf_data_log("no room in the record for a longer runlist");
     return -1;
   }
@@ -799,11 +845,11 @@ static int ntf_data_extend(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
   ntf_st32(out + 0x18, used - alen + nattr);
   if (ntfs_record_write(fs, rec, out) != 0) {
-    (void)ntf_cluster_free(fs, lcn, delta);
+    ntf_extend_release(fs, runs, at->n_runs, nr);
     ntf_data_log("record refused the longer runlist");
     return -1;
   }
-  if (ntf_run_write(fs, runs, at->n_runs + 1u, off, buf, len) != 0) {
+  if (ntf_run_write(fs, runs, nr, off, buf, len) != 0) {
     ntf_data_log("write into the new extent failed");
     return -1;
   }
