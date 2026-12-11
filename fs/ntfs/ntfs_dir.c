@@ -1537,6 +1537,132 @@ static int ntf_dir_is_empty(ntfs_fs_t *fs, UINT32 dir, UINT32 *count) {
   return 0;
 }
 
+/* Locate the unnamed $FILE_NAME attribute of a record. Returns its offset, or
+ * 0 when the record does not have exactly the shape this driver writes. */
+static UINT32 ntf_fn_attr(const UINT8 *rec, UINT32 *alen_out, UINT32 *vlen_out,
+                          UINT32 *voff_out) {
+  UINT32 off = ntf_rec_attr_off(rec);
+  UINT32 used = ntf_le32(rec + 0x18);
+
+  if (used > NTFS_RECORD_SIZE) {
+    return 0u;
+  }
+  while (off + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(rec + off);
+    UINT32 len = ntf_le32(rec + off + 4);
+    UINT32 voff;
+    UINT32 vlen;
+
+    if (t == NTFS_AT_END || len < NTFS_ATTR_HDR || off + len > used) {
+      break;
+    }
+    if (t == NTFS_AT_FILE_NAME && rec[off + 9] == 0u) {
+      voff = off + ntf_le16(rec + off + 0x14);
+      vlen = ntf_le32(rec + off + 0x10);
+      if (vlen < 0x42u || voff < off + NTFS_ATTR_HDR ||
+          voff > NTFS_RECORD_SIZE || vlen > NTFS_RECORD_SIZE - voff) {
+        return 0u;
+      }
+      if (alen_out != NULL) {
+        *alen_out = len;
+      }
+      if (vlen_out != NULL) {
+        *vlen_out = vlen;
+      }
+      if (voff_out != NULL) {
+        *voff_out = voff;
+      }
+      return off;
+    }
+    off += len;
+  }
+  return 0u;
+}
+
+/* Rewrite the record's own $FILE_NAME: the parent it names and the name. Both
+ * live in the record, not only in the parent's index, and ".." is resolved
+ * from the parent field here - so a rename that moved only the index entry
+ * left the record claiming its old name and its old parent. The attribute can
+ * change length, so the tail moves and attributes stay 8-byte aligned. */
+static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
+                            const char *name) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  UINT8  out[NTFS_RECORD_SIZE];
+  UINT8  val[0x42u + NTFS_NAME_MAX * 2u];
+  UINT32 off;
+  UINT32 used;
+  UINT32 alen = 0u;
+  UINT32 vlen = 0u;
+  UINT32 voff = 0u;
+  UINT32 n = 0u;
+  UINT32 nvlen;
+  UINT32 nal;
+
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  off = ntf_fn_attr(buf, &alen, &vlen, &voff);
+  if (off == 0u || vlen > sizeof(val)) {
+    return -1;
+  }
+  used = ntf_le32(buf + 0x18);
+  memcpy(val, buf + voff, vlen);
+  ntf_st64(val, (UINT64)parent);
+  ntf_name_to_u16(name, val + 0x42, &n, NTFS_NAME_MAX * 2u);
+  val[0x40] = (UINT8)n;
+  nvlen = 0x42u + n * 2u;
+  nal = ntf_align8(NTFS_ATTR_HDR + nvlen);
+  if (used - alen + nal + 8u > NTFS_RECORD_SIZE) {
+    return -1;
+  }
+  /* Attributes stay 8-byte aligned. No memmove in freestanding code: rebuild
+   * the record around the resized attribute instead. */
+  memset(out, 0, sizeof(out));
+  memcpy(out, buf, off);
+  memcpy(out + off, buf + off, NTFS_ATTR_HDR);
+  ntf_st32(out + off + 4, nal);
+  ntf_st32(out + off + 0x10, nvlen);
+  ntf_st16(out + off + 0x14, NTFS_ATTR_HDR);
+  memcpy(out + off + NTFS_ATTR_HDR, val, nvlen);
+  memcpy(out + off + nal, buf + off + alen, used - (off + alen));
+  ntf_st32(out + 0x18, used - alen + nal);
+  return ntfs_record_write(fs, rec, out);
+}
+
+/* Is `anc` `dir` itself or one of its ancestors? Walks the same ".." chain
+ * lookup uses, capped, so a volume that already holds a loop cannot hang the
+ * caller. 1 = inside, 0 = not, -1 = could not tell (also refused). */
+static int ntf_dir_inside(ntfs_fs_t *fs, UINT32 dir, UINT32 anc) {
+  UINT32 cur = dir;
+  UINT32 i;
+
+  for (i = 0u; i < 256u; i++) {
+    UINT32 up = 0u;
+
+    if (cur == anc) {
+      return 1;
+    }
+    if (ntf_lookup_rec(fs, cur, "..", &up) != 0) {
+      return -1;
+    }
+    if (up == 0u || up == cur) {
+      return 0; /* reached the root (or a record with no parent) */
+    }
+    cur = up;
+  }
+  return -1;
+}
+
+static int ntf_name_is_dot(const char *name) {
+  if (name == NULL || name[0] == '\0') {
+    return 1;
+  }
+  if (name[0] == '.' && name[1] == '\0') {
+    return 1;
+  }
+  return name[0] == '.' && name[1] == '.' && name[2] == '\0';
+}
+
 int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   UINT32 rec = 0u;
   UINT8  buf[NTFS_RECORD_SIZE];
@@ -1572,31 +1698,81 @@ int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   return ntfs_record_free(fs, rec);
 }
 
+/* Moving a directory has to move three things: the name entry in the old
+ * parent, the name entry in the new parent, and the moved record's own
+ * $FILE_NAME (which names its parent and is what ".." reads), plus the ".."
+ * entry inside the moved directory. The name entry alone is what this used to
+ * move, so after a cross-parent rename ".." went back to the old parent, and
+ * a directory could be moved under one of its own children, building a loop
+ * that no later lookup climbing ".." could ever leave. */
 int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
                 UINT32 newdir, const char *newname) {
   UINT32 rec = 0u;
   UINT32 clash = 0u;
+  UINT32 off;
+  UINT32 voff = 0u;
   UINT8  buf[NTFS_RECORD_SIZE];
   UINT16 flags;
+  UINT8  is_dir;
+  UINT64 size = 0u;
 
+  if (ntf_name_is_dot(oldname) || ntf_name_is_dot(newname)) {
+    kputs("[NTFS] rename: \".\" and \"..\" cannot be renamed\n");
+    return -1;
+  }
   if (ntf_lookup_rec(fs, olddir, oldname, &rec) != 0 || rec == 0u) {
     return -1;
   }
-  if (ntf_lookup_rec(fs, newdir, newname, &clash) != 0 || clash != 0u) {
+  if (olddir == newdir && ntf_name_cmp(fs, oldname, newname) == 0) {
+    return 0; /* already there: no index or record write */
+  }
+  if (ntf_lookup_rec(fs, newdir, newname, &clash) != 0) {
+    return -1;
+  }
+  if (clash != 0u) {
+    kputs("[NTFS] rename: target name already exists\n");
     return -1;
   }
   if (ntfs_record_read(fs, rec, buf) != 0) {
     return -1;
   }
   flags = ntf_le16(buf + 0x16);
-  if (ntf_index_remove(fs, olddir, oldname) != 0) {
+  is_dir = (UINT8)((flags & NTFS_REC_DIR) ? 1u : 0u);
+  off = ntf_fn_attr(buf, NULL, NULL, &voff);
+  if (off != 0u) {
+    size = ntf_le64(buf + voff + 0x28);
+  }
+
+  if (is_dir) {
+    if (newdir == rec || ntf_dir_inside(fs, newdir, rec) != 0) {
+      kputs("[NTFS] rename: cannot move a directory into itself\n");
+      return -1;
+    }
+  }
+
+  if (ntf_record_rekey(fs, rec, newdir, newname) != 0) {
+    kputs("[NTFS] rename: cannot rewrite the record's FILE_NAME\n");
     return -1;
   }
-  if (ntf_index_add(fs, newdir, rec, newname, (flags & NTFS_REC_DIR) ? 1u : 0u,
-                    0u) != 0) {
-    (void)ntf_index_add(fs, olddir, rec, oldname,
-                        (flags & NTFS_REC_DIR) ? 1u : 0u, 0u);
+  if (ntf_index_remove(fs, olddir, oldname) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
     return -1;
+  }
+  if (ntf_index_add(fs, newdir, rec, newname, is_dir, size) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+    return -1;
+  }
+  /* The moved directory's own ".." entry still names the old parent. */
+  if (is_dir && olddir != newdir) {
+    if (ntf_index_remove(fs, rec, "..") != 0 ||
+        ntf_index_add(fs, rec, newdir, "..", 1u, 0u) != 0) {
+      (void)ntf_index_remove(fs, newdir, newname);
+      (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+      (void)ntf_record_rekey(fs, rec, olddir, oldname);
+      kputs("[NTFS] rename: cannot repoint the moved directory's \"..\"\n");
+      return -1;
+    }
   }
   return 0;
 }
