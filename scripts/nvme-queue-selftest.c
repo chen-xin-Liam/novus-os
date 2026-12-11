@@ -125,6 +125,38 @@ int main(void) {
   (void)cq_db_writes;
   CHECK(nvme_cmd_errors >= 1u);
 
+  /* --- a queue nobody set up reports an error, it does not fault ------- */
+  /* nvme_submit writes a 64-byte command through queue->sq. When a block
+   * device is probed with a queue whose pages were never mapped, that store
+   * went straight through NULL and took the boot to the blue screen (QEMU:
+   * #PF write cr2=0 at the sq store). Every missing piece has to come back as
+   * a failed transfer instead. */
+  rig_init(&r);
+  r.queue.sq = NULL;
+  CHECK(nvme_submit(&r.queue, &r.cmd) == -1);
+  CHECK(r.sq_db == 0u);          /* nothing was told to the controller */
+  CHECK(r.queue.sq_tail == 0u);  /* the ring did not advance either */
+
+  rig_init(&r);
+  r.queue.cq = NULL;
+  CHECK(nvme_submit(&r.queue, &r.cmd) == -1);
+
+  rig_init(&r);
+  r.queue.depth = 0u;            /* rank % depth would divide by zero */
+  CHECK(nvme_submit(&r.queue, &r.cmd) == -1);
+
+  rig_init(&r);
+  r.queue.sq_db = NULL;
+  CHECK(nvme_submit(&r.queue, &r.cmd) == -1);
+
+  rig_init(&r);
+  r.queue.cq_db = NULL;
+  CHECK(nvme_submit(&r.queue, &r.cmd) == -1);
+
+  rig_init(&r);
+  CHECK(nvme_submit(NULL, &r.cmd) == -1);
+  CHECK(nvme_submit(&r.queue, NULL) == -1);
+
   printf("[NVME-TEST] %u checks passed\n", checks);
   return 0;
 }

@@ -258,6 +258,19 @@ static int nvme_submit(nvme_queue_t *queue, const nvme_cmd_t *command) {
   UINT32 i;
   int rc;
 
+  /* A queue nobody set up has no pages behind it: sq/cq and both doorbells are
+   * NULL and depth is 0. Writing the command into sq[tail] then stores 64
+   * bytes through a NULL pointer, which takes the whole machine to the blue
+   * screen during a mount probe (observed on QEMU with an NVMe namespace
+   * attached: #PF, write, cr2=0, movups %xmm0,(%rax) at the sq store). A block
+   * device whose queue is missing should report an I/O error so the caller can
+   * skip it, not fault. */
+  if (queue == NULL || command == NULL || queue->sq == NULL ||
+      queue->cq == NULL || queue->sq_db == NULL || queue->cq_db == NULL ||
+      queue->depth == 0u) {
+    return -1;
+  }
+
   /* A command becomes visible before the SQ tail doorbell notifies the
    * controller. Completion phase distinguishes a fresh CQ entry from
    * entries left from the previous wrap of this fixed-depth queue. */
