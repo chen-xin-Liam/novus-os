@@ -674,9 +674,15 @@ static UINT32 write_seg_blocks(const novusfs_fs_t *fs) {
  * any indirect level the extension allocated; the trimmed inode is then
  * persisted in a transaction of its own so the release survives a power cut.
  *
- * Only a request that grew the file past its old size can be undone this way:
- * blocks handed out for holes inside an existing file sit below old_size and
- * the mapping cannot tell them from data that was always there. */
+ * `keep` is the file's end before the request, rounded up to a block: trim
+ * only ever frees at or past it, so blocks that were already part of the file
+ * are untouchable. An earlier version also required pos > old_size, on the
+ * theory that a hole inside the file cannot be told from data that was always
+ * there - but the range at or past the old end is extension by definition,
+ * and the guard skipped exactly the most common failure: the first record of
+ * an extension (pos == old_size, one block already mapped and already named
+ * by the level block on the medium). That leaked one block per failed
+ * attempt on an 8 MiB volume, which is what the bmap-alloc case measures. */
 static void write_rollback(novusfs_fs_t *fs, novusfs_inode_t *in,
                            UINT64 committed, UINT64 old_size, UINT64 pos) {
   novusfs_inode_t fix;
@@ -684,7 +690,9 @@ static void write_rollback(novusfs_fs_t *fs, novusfs_inode_t *in,
   UINT64 txid;
   UINT32 freed;
 
-  if (fs == NULL || in == NULL || pos <= old_size) {
+  (void)pos;
+  (void)old_size;
+  if (fs == NULL || in == NULL) {
     return;
   }
   keep = (committed + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;

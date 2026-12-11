@@ -198,6 +198,27 @@ static int zero_block(novusfs_fs_t *fs, UINT64 blk) {
   return novusfs_write_block(fs, blk, fs->scratch);
 }
 
+/* Give back a block this walk allocated and then could not name.
+ *
+ * The allocator sets the bitmap bit the moment it hands a block out, so a
+ * data block whose pointer never reached its indirect block - or a level
+ * block whose own write failed before anything pointed at it - stays marked
+ * used with nothing in the file system referring to it.  On an 8 MiB volume a
+ * device error at the level-block write cost one block per attempt, and an
+ * inode trim cannot find it afterwards: the on-disk level block does not name
+ * it yet, which is exactly why the write failed.
+ *
+ * Ownership rule: only blocks with no persisted reference at all are passed
+ * here.  A level block that a *successful* diblk write already points at is
+ * never abandoned - it is zeroed before it is linked in, so the reference
+ * cannot exist while a failure is still possible. */
+static UINT64 bmap_abandon(novusfs_fs_t *fs, UINT64 blk) {
+  if (blk != 0u) {
+    novusfs_balloc_free(fs, blk);
+  }
+  return 0;
+}
+
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc) {
   UINT64 res = 0;
@@ -242,7 +263,10 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
           return 0;
         }
         if (zero_block(fs, in->iblk) != 0) {
-          return 0;
+          UINT64 lost = in->iblk;
+
+          in->iblk = 0;
+          return bmap_abandon(fs, lost);
         }
         /* The indirect block is initialized eagerly, before its eventual
          * inode-table update; later pointer edits also write this block directly.
@@ -266,12 +290,12 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
       /* novusfs_balloc_alloc() clobbers fs->scratch, so re-read the
        * indirect block before patching its entry. */
       if (novusfs_read_block(fs, in->iblk, fs->scratch) != 0) {
-        return 0;
+        return bmap_abandon(fs, res);
       }
       ent = (UINT64 *)(VOID *)(fs->scratch + idx * 8u);
       *ent = res;
       if (novusfs_write_block(fs, in->iblk, fs->scratch) != 0) {
-        return 0;
+        return bmap_abandon(fs, res);
       }
       in->blocks++;
       return res;
@@ -299,7 +323,10 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
           return 0;
         }
         if (zero_block(fs, in->diblk) != 0) {
-          return 0;
+          UINT64 lost = in->diblk;
+
+          in->diblk = 0;
+          return bmap_abandon(fs, lost);
         }
         in->blocks++;
       }
@@ -318,18 +345,22 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
           if (new_l1 == 0) {
             return 0;
           }
+          /* Zero the new level before anything points at it: a level block
+           * that a *persisted* diblk already names cannot be given back if a
+           * later step fails, so the zeroing - the step that can fail - runs
+           * first. */
+          if (zero_block(fs, new_l1) != 0) {
+            return bmap_abandon(fs, new_l1);
+          }
           /* balloc() clobbered fs->scratch, so re-read the diblk before
            * patching its L1 pointer and persisting it. */
           if (novusfs_read_block(fs, in->diblk, fs->scratch) != 0) {
-            return 0;
+            return bmap_abandon(fs, new_l1);
           }
           e1 = (UINT64 *)(VOID *)(fs->scratch + l1 * 8u);
           *e1 = new_l1;
           if (novusfs_write_block(fs, in->diblk, fs->scratch) != 0) {
-            return 0;
-          }
-          if (zero_block(fs, new_l1) != 0) {
-            return 0;
+            return bmap_abandon(fs, new_l1);
           }
           in->blocks++;
           l1blk = new_l1;
@@ -355,12 +386,12 @@ UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
         /* balloc() clobbered fs->scratch, so re-read the L2 block before
          * patching its data pointer and persisting it. */
         if (novusfs_read_block(fs, l1blk, fs->scratch) != 0) {
-          return 0;
+          return bmap_abandon(fs, res);
         }
         e2 = (UINT64 *)(VOID *)(fs->scratch + l2 * 8u);
         *e2 = res;
         if (novusfs_write_block(fs, l1blk, fs->scratch) != 0) {
-          return 0;
+          return bmap_abandon(fs, res);
         }
         in->blocks++;
         return res;
