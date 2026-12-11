@@ -1,20 +1,27 @@
 /*
  * Host-side check for the back-end slots behind the mount table.
  *
- * kernel/mountcfg.c hands every mounted volume a fixed back-end slot
- * (g_fat[], g_ext4[], g_novus[], ... MOUNTCFG_PER_KIND of each) and the
- * slot was never returned: the counters only ever grew. Two consequences,
- * both reachable from the shell:
+ * kernel/mountcfg.c hands every mounted volume its own back-end context, and
+ * used to hand out a fixed per-kind slot (g_fat[2], g_ext4[2], ...) that was
+ * never returned: the counters only ever grew. Consequences, all reachable
+ * from the shell:
  *
  *   - `mount /media/usb0 usb0 fat`, `umount /media/usb0`, then mounting the
  *     same stick again worked once more and then failed for the rest of the
- *     boot - two slots per filesystem type, no reuse. A stick could be
+ *     boot - two contexts per filesystem type, no reuse. A stick could be
  *     plugged in and out twice, and then nothing of that type mounted again
  *     until reboot;
+ *   - a third volume of the same type could not be mounted at all while the
+ *     first two were busy, even with free mount points: "[MOUNT] no free fat
+ *     slot". The disk machine this test builds has four hard disks and three
+ *     sticks, so that limit hit on an ordinary machine;
  *   - the volume behind an `umount` was never detached, so its cached blocks
  *     were never flushed or released either;
  *   - and running out of slots came back as a bare -1, so `mount` said
  *     "failed" with no hint whether the media or the system was at fault.
+ *
+ * A slot now carries one context of whatever type the volume is, so the only
+ * ceiling is the mount-point table (checked here with seven volumes at once).
  *
  * The real kernel/mountcfg.c and fs/vfs_mount.c are compiled here; only the
  * block layer and the five back ends are stubbed, and the stubs record
@@ -490,17 +497,30 @@ int main(void) {
   CHECK(mount_at("/media/usb0") != NULL && mount_at("/media/usb1") != NULL &&
         mount_at("/media/usb0")->fs->ctx != mount_at("/media/usb1")->fs->ctx);
 
-  /* 3. A third one is refused, and the refusal says why. */
-  reset_all();
-  CHECK(mountcfg_mount("/disk0", "disk0", "fat") == -1);
-  CHECK(log_has("no free fat slot"));
-
-  /* 4. Releasing one of the two makes room again: the slot table tracks
-   *    live mounts, not a high-water mark. */
-  CHECK(mountcfg_umount("/media/usb0") == 0);
+  /* 3. A third volume of the same type mounts too. The back-end table used to
+   *    hold two entries per file system kind, so the third FAT volume was
+   *    refused with "no free fat slot" even though a mount point and a view
+   *    slot were both free - and it stayed refused until one of the two
+   *    earlier volumes was unmounted. */
   reset_all();
   CHECK(mountcfg_mount("/disk0", "disk0", "fat") == 0);
+  CHECK(mount_at("/disk0") != NULL);
+  CHECK(mount_at("/disk0") != NULL && mount_at("/media/usb0") != NULL &&
+        mount_at("/media/usb1") != NULL);
+  CHECK(mount_at("/disk0") != NULL && mount_at("/media/usb0") != NULL &&
+        mount_at("/media/usb1") != NULL &&
+        mount_at("/disk0")->fs->ctx != mount_at("/media/usb0")->fs->ctx &&
+        mount_at("/media/usb0")->fs->ctx != mount_at("/media/usb1")->fs->ctx);
+
+  /* 4. Each release hands only its own context back: the other two volumes
+   *    stay mounted and keep their back ends. */
   CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(mount_at("/disk0") == NULL);
+  CHECK(mount_at("/media/usb0") != NULL && mount_at("/media/usb1") != NULL);
+  CHECK(mountcfg_mount("/disk0", "disk0", "fat") == 0);
+  CHECK(mount_at("/disk0") != NULL && mount_at("/disk0")->fs->ctx != NULL);
+  CHECK(mountcfg_umount("/disk0") == 0);
+  CHECK(mountcfg_umount("/media/usb0") == 0);
   CHECK(mountcfg_umount("/media/usb1") == 0);
 
   /* 5. Mounting onto a mount point that is already taken is refused before
@@ -640,6 +660,50 @@ int main(void) {
           ((fat_fs_t *)mount_at("/disk1")->fs->ctx)->dev == &g_disk2);
     CHECK(mountcfg_umount("/disk1") == 0);
     g_devtab_on = 0;
+  }
+
+  /* 13. Seven FAT volumes at once - four hard disks and three sticks. This is
+   *     what the root layout now publishes (/disk0..3, /media/usb0..3), and
+   *     the old two-per-kind back-end table made five of them impossible. */
+  reset_all();
+  {
+    static const struct {
+      const char *path;
+      const char *dev;
+    } vols[7] = {
+      {"/disk0", "disk0"}, {"/disk1", "disk1"}, {"/disk2", "disk2"},
+      {"/disk3", "disk3"}, {"/media/usb0", "usb0"},
+      {"/media/usb1", "usb1"}, {"/media/usb2", "usb2"}
+    };
+    const void *seen[7];
+    UINT32      i;
+    UINT32      j;
+    int         distinct = 1;
+    int         all_mounted = 1;
+
+    for (i = 0; i < 7u; i++) {
+      if (mountcfg_mount(vols[i].path, vols[i].dev, "fat") != 0) {
+        all_mounted = 0;
+      }
+      seen[i] = mount_at(vols[i].path) != NULL ? mount_at(vols[i].path)->fs->ctx
+                                               : NULL;
+      if (seen[i] == NULL) {
+        all_mounted = 0;
+      }
+    }
+    CHECK(all_mounted);
+    for (i = 0; i < 7u; i++) {
+      for (j = i + 1u; j < 7u; j++) {
+        if (seen[i] != NULL && seen[i] == seen[j]) {
+          distinct = 0;
+        }
+      }
+    }
+    CHECK(distinct);
+    for (i = 0; i < 7u; i++) {
+      CHECK(mountcfg_umount(vols[i].path) == 0);
+    }
+    CHECK(mount_at("/media/usb2") == NULL);
   }
 
   printf("[MOUNTCFG-TEST] %d checks, %d failures\n", checks, failures);

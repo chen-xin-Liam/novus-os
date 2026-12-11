@@ -14,7 +14,11 @@
 
 #include "vfs.h"
 
-#define VFS_MOUNT_MAX 8u
+/* Mount points are cheap: a row is a path, a device name and a view pointer.
+ * The table has to hold every mount point the root layout publishes at once
+ * (root + disk0..3 + media/cdrom0..1 + media/usb0..3 = 11 today, plus spare),
+ * so it is sized well above that and kernel/mountcfg.c asserts the fit. */
+#define VFS_MOUNT_MAX 16u
 
 typedef struct vfs_mount {
   char      path[VFS_PATH_MAX];

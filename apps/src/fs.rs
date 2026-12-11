@@ -203,7 +203,10 @@ pub fn pe32_exec(path: &str) -> bool {
 
 /* ---- mount points (calls 22-24, ABI mirrors kernel/mountcfg.h) -------- */
 
-pub const MOUNT_MAX: usize = 8;
+/* Mirrors VFS_MOUNT_MAX in fs/vfs_mount.h: the kernel refuses a buffer with
+ * more rows than its own table, and a shell that asked for only 8 would stop
+ * seeing mounts once the root layout publishes more than that. */
+pub const MOUNT_MAX: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
