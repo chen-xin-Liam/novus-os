@@ -165,6 +165,9 @@ int main(void) {
   memset(&dev, 0, sizeof(dev));
   memset(&fs, 0, sizeof(fs));
   memset(image, 0, sizeof(image));
+  /* The mount gate compares the boot sector's TotalSectors against the medium,
+   * so the stub has to describe the medium the way blkdev does. */
+  dev.sector_count = TOTAL_SECTORS;
 
   printf("[NTFS-GEOM] gate cases\n");
   /* The shape the formatter writes: 512-byte sectors, 8 sectors per cluster,
@@ -250,6 +253,72 @@ int main(void) {
       CHECK(memcmp(rd, payload, sizeof(rd)) == 0);
     }
     ntfs_unmount(&fs);
+  }
+
+  printf("[NTFS-GEOM] volume larger than the medium\n");
+  {
+    /* A clean 8 MiB volume whose boot sector is then made to claim more sectors
+     * than the device holds: a truncated image (a partial download, a partition
+     * shrunk behind NTFS's back). The claim used to be copied straight into
+     * total_sectors, so cluster_count - the allocator's bound and the size df
+     * reports - described a device that is not there. Allocation handed out
+     * clusters in the phantom tail, the file was created, and the write failed
+     * afterwards: an empty file plus an I/O error, with the space accounting
+     * still claiming both halves. */
+    UINT64 claims[2];
+    UINT8  rd[sizeof(payload)];
+
+    memset(image, 0, sizeof(image));
+    CHECK(ntfs_format(&fs, &dev, (UINT64)TOTAL_SECTORS * SECTOR) == 0);
+    ntfs_unmount(&fs);
+
+    claims[0] = (UINT64)TOTAL_SECTORS * 2u; /* twice the medium */
+    claims[1] = 0xFFFFF0ULL;                /* a wild claim */
+    for (i = 0u; i < 2u; i++) {
+      UINT32 rec;
+
+      for (UINT32 b = 0u; b < 8u; b++)
+        image[0x28u + b] = (UINT8)((claims[i] >> (8u * b)) & 0xFFu);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(ntfs_mount(&fs, &dev) == 0);
+      CHECK(fs.mounted == 1u);
+      /* The medium decides, not the boot sector. */
+      CHECK(fs.total_sectors == (UINT64)TOTAL_SECTORS);
+      CHECK(fs.cluster_count == TOTAL_SECTORS / 8u);
+      /* The invariant the old code broke: every cluster the driver can name has
+       * a sector behind it. Old mount() divided the claim instead, so a device
+       * of TOTAL_SECTORS sectors was described as claims[i]/8 clusters, and the
+       * top ones addressed sectors the medium does not have. */
+      CHECK((UINT64)fs.cluster_count * fs.sectors_per_cluster <=
+            (UINT64)TOTAL_SECTORS);
+      printf("  claim=%-12llu -> total=%-6llu clusters=%u (old said %llu)\n",
+             (unsigned long long)claims[i],
+             (unsigned long long)fs.total_sectors, (UINT32)fs.cluster_count,
+             (unsigned long long)(claims[i] / 8u));
+      /* Every cluster the driver can hand out now has a sector behind it, so a
+       * write after the clamp round-trips instead of failing mid-file. */
+      rec = ntfs_create_with_data(&fs, fs.root_record,
+                                  i == 0u ? "clamp.bin" : "wild.bin", payload,
+                                  (UINT32)sizeof(payload));
+      CHECK(rec != 0u);
+      memset(rd, 0, sizeof(rd));
+      CHECK(ntfs_data_read(&fs, rec, 0u, rd, (UINT32)sizeof(rd)) ==
+            (int)sizeof(rd));
+      CHECK(memcmp(rd, payload, sizeof(rd)) == 0);
+      rec = ntfs_lookup(&fs, fs.root_record,
+                        i == 0u ? "clamp.bin" : "wild.bin");
+      CHECK(rec != 0u);
+      ntfs_unmount(&fs);
+    }
+
+    /* A volume that claims less than one cluster is still refused: after the
+     * clamp it would divide down to zero clusters and every allocation would
+     * report "no space" on a boot sector that is the thing that is wrong. */
+    for (UINT32 b = 0u; b < 8u; b++)
+      image[0x28u + b] = (UINT8)((4u >> (8u * b)) & 0xFFu);
+    memset(&fs, 0, sizeof(fs));
+    CHECK(ntfs_mount(&fs, &dev) != 0);
+    CHECK(fs.mounted == 0u);
   }
 
   if (failures != 0u) {

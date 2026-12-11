@@ -1714,6 +1714,23 @@ int ntfs_mount(ntfs_fs_t *fs, blkdev_t *dev) {
   if (fs->total_sectors == 0u || fs->mft_lcn == 0u) {
     return -1;
   }
+  /* The boot sector states how large the volume is, but the medium in front of
+   * us is the authority: a truncated image (a partial download, a partition
+   * shrunk while NTFS still carries the old size) keeps the number it was
+   * formatted with. Believing it made cluster_count - and with it the
+   * allocator's bound and the free-space accounting - reach past the end of the
+   * device: `df` reported a tail that no sector backs, allocation handed out
+   * clusters in it, and the write then failed after the file had already been
+   * created. FAT clamps to the device for the same reason; this is that rule,
+   * with the claim printed so the truncation is visible instead of silent. */
+  if (dev->sector_count != 0u && fs->total_sectors > dev->sector_count) {
+    kputs("[NTFS] volume claims ");
+    kputs_hex(fs->total_sectors);
+    kputs(" sectors, device has ");
+    kputs_hex(dev->sector_count);
+    kputs("; using the device size\n");
+    fs->total_sectors = dev->sector_count;
+  }
   /* A volume of total_sectors < one cluster divides down to zero clusters, and
    * every allocation then fails with "no space" on a volume whose boot sector
    * is the thing that is wrong. */
