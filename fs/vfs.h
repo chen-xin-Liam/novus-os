@@ -120,6 +120,24 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path);
  * the byte at the last '/' becomes NUL and *leaf points after it. */
 int vfs_parent_path(vfs_fs_t *fs, char *path, UINT32 *parent, char **leaf);
 
+/* 1 when `name` is exactly "." or "..". Resolution treats both as ordinary
+ * entries (a back end may hold them, and `/a/../b` has to work), but they are
+ * never a *leaf* for remove or rename: those act on the entry itself, and the
+ * two dot entries are the directory's own identity and its parent link.
+ * NovusFS stores them literally, so removing "." emptied the directory's last
+ * record and freed its inode while the name stayed in the parent (the next
+ * file to reuse that number appeared under it), and renaming *from* "." put
+ * the directory's second name on something it never owned. */
+static inline int vfs_name_is_dot(const char *name) {
+  if (name == NULL || name[0] != '.') {
+    return 0;
+  }
+  if (name[1] == '\0') {
+    return 1;
+  }
+  return (name[1] == '.' && name[2] == '\0') ? 1 : 0;
+}
+
 /* Count the user-visible entries of a directory, skipping the synthetic
  * "." and ".." records that some back ends report. Returns 0 on success. */
 int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count);

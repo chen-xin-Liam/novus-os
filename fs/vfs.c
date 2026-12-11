@@ -521,6 +521,17 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
   if (vfs_parent_path(fs, copy, &parent, &leaf) != 0) {
     return -1;
   }
+  /* "." and ".." are entries of the directory itself, not names a caller may
+   * remove: NovusFS stores both on disk, so `rmdir /d/..` used to clear the
+   * ".." record of /d and report success - the directory then had no parent
+   * link, and the next move of it failed in the back end. See
+   * vfs_name_is_dot(). */
+  if (vfs_name_is_dot(leaf)) {
+    kputs("[VFS] unlink_path: refusing \".\" or \"..\": ");
+    kputs(path);
+    kputs("\n");
+    return -1;
+  }
   ino = fs->lookup(fs, parent, leaf);
   if (ino == 0u) {
     return -1;
@@ -571,6 +582,19 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path) {
   nc[n] = '\0';
   if (vfs_parent_path(fs, oc, &oparent, &oleaf) != 0 ||
       vfs_parent_path(fs, nc, &nparent, &nleaf) != 0) {
+    return -1;
+  }
+  /* Neither side may end in a dot entry: renaming onto "." points the
+   * target directory's own "." record at the source inode, and renaming
+   * *from* "." moves the directory through a name that is not an entry the
+   * caller owns. Both used to be handed straight to the back end, which has
+   * no way to see that the name is special. */
+  if (vfs_name_is_dot(oleaf) || vfs_name_is_dot(nleaf)) {
+    kputs("[VFS] rename_path: refusing \".\" or \"..\": ");
+    kputs(old_path);
+    kputs(" -> ");
+    kputs(new_path);
+    kputs("\n");
     return -1;
   }
   return fs->rename(fs, oparent, oleaf, nparent, nleaf);
@@ -717,6 +741,21 @@ int vfs_selftest(void) {
         fs->unlink(fs, parent, leaf) != 0) {
       kputs("[VFS] selftest FAIL (unlink)\n");
       ok = 0;
+    }
+  }
+  /* "." and ".." are records of the directory itself, never a removable
+   * leaf. Handed to the back end they were not harmless: NovusFS stores both,
+   * so `rmdir /d/.` removed the last entry of /d, the inode was freed with
+   * the name still in the parent, and the next file to reuse that number
+   * appeared as /d. Refused here before anything is touched. */
+  if (fs->readonly != 0u) {
+    kputs("[VFS] selftest: dot-leaf check skipped (read-only root)\n");
+  } else {
+    if (vfs_unlink_path(fs, "/.") != -1 || vfs_unlink_path(fs, "/..") != -1) {
+      kputs("[VFS] selftest FAIL (dot leaf)\n");
+      ok = 0;
+    } else {
+      kputs("[VFS] selftest: \".\" and \"..\" refused as leaves\n");
     }
   }
   if (ok) {
