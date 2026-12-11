@@ -92,6 +92,21 @@ static blkdev_t g_usb0;
 static blkdev_t g_usb1;
 static blkdev_t g_disk0;
 
+/* A machine with more devices than the old logical-name table could describe:
+ * four disks, three sticks, two CD drives, plus the two devices that must not
+ * be named at all (the in-memory ramdisk and the firmware-owned boot disk). */
+static blkdev_t g_disk1;
+static blkdev_t g_disk2;
+static blkdev_t g_disk3;
+static blkdev_t g_usb2;
+static blkdev_t g_cdrom0;
+static blkdev_t g_cdrom1;
+static blkdev_t g_ramdisk;
+static blkdev_t g_uefi;
+static blkdev_t *g_devtab[11];
+static UINTN     g_devtab_n;
+static int       g_devtab_on;
+
 /* A synthetic bootable ISO 9660 image: what every install CD and the live
  * ISO look like on the medium. LBA 16 is the El Torito boot record (type 0),
  * the primary volume descriptor is at LBA 17 and the terminator at LBA 18. */
@@ -151,11 +166,13 @@ blkdev_t *blkdev_get_by_name(const char *name) {
   return NULL;
 }
 
-UINTN blkdev_count(void) { return 0u; }
+UINTN blkdev_count(void) { return g_devtab_on != 0 ? g_devtab_n : 0u; }
 
 blkdev_t *blkdev_get_at(UINTN index) {
-  (void)index;
-  return NULL;
+  if (g_devtab_on == 0 || index >= g_devtab_n) {
+    return NULL;
+  }
+  return g_devtab[index];
 }
 
 int blkdev_read(blkdev_t *dev, UINT64 sector, UINTN count, void *buf) {
@@ -407,6 +424,37 @@ int main(void) {
   g_usb0.read = dev_read_stub;
   g_usb1.read = dev_read_stub;
   g_disk0.read = dev_read_stub;
+  /* The devices of the wide machine. Their physical names are deliberately
+   * not "diskN": on real hardware they are ahciN / atapiN / etc., so the
+   * logical name the mount table hands out is the only name a user can type.
+   * The table itself stays off until section 12, so every earlier section
+   * keeps mounting by explicit name only. */
+  dev_init(&g_disk1, "ahci1");
+  dev_init(&g_disk2, "ahci2");
+  dev_init(&g_disk3, "ahci3");
+  dev_init(&g_usb2, "usbdisk2");
+  dev_init(&g_cdrom0, "atapi0");
+  dev_init(&g_cdrom1, "atapi1");
+  dev_init(&g_ramdisk, "ramdisk0");
+  dev_init(&g_uefi, "uefi0");
+  g_usb0.flags |= BLKDEV_FLAG_REMOVABLE;
+  g_usb1.flags |= BLKDEV_FLAG_REMOVABLE;
+  g_usb2.flags |= BLKDEV_FLAG_REMOVABLE;
+  g_cdrom0.flags |= BLKDEV_FLAG_REMOVABLE | BLKDEV_FLAG_READONLY;
+  g_cdrom1.flags |= BLKDEV_FLAG_REMOVABLE | BLKDEV_FLAG_READONLY;
+  g_uefi.flags |= BLKDEV_FLAG_BOOT_ONLY;
+  g_devtab[0] = &g_disk0;
+  g_devtab[1] = &g_disk1;
+  g_devtab[2] = &g_disk2;
+  g_devtab[3] = &g_disk3;
+  g_devtab[4] = &g_usb0;
+  g_devtab[5] = &g_usb1;
+  g_devtab[6] = &g_usb2;
+  g_devtab[7] = &g_cdrom0;
+  g_devtab[8] = &g_cdrom1;
+  g_devtab[9] = &g_ramdisk;
+  g_devtab[10] = &g_uefi;
+  g_devtab_n = 11u;
   memset(&g_root, 0, sizeof(g_root));
   g_root.kind = VFS_KIND_NOVUSFS;
   g_root.root = 1u;
@@ -547,6 +595,52 @@ int main(void) {
   reset_all();
   CHECK(mountcfg_mount("/media/cdrom0", "usb0", NULL) == -1);
   CHECK(log_has("no recognised volume"));
+
+  /* 12. More than two devices of one class: every detected device gets a
+   *     logical name. The table used to stop at two per class, so a third
+   *     disk was never named - and an unnamed device cannot be written in
+   *     mounts.json or typed at the shell's `mount` prompt at all, because
+   *     its physical name is ahciN, not diskN. It stayed unreachable for the
+   *     whole boot. */
+  reset_all();
+  {
+    static const char *want[9] = {
+      "disk0", "disk1", "disk2", "disk3", "usb0", "usb1", "usb2",
+      "cdrom0", "cdrom1"
+    };
+    UINT32 i;
+    int    named = 1;
+    int    before;
+
+    g_devtab_on = 1;
+    CHECK(mountcfg_apply() == 0);
+    for (i = 0; i < 9u; i++) {
+      const char *got = mountcfg_logical_name(i);
+
+      if (got == NULL || strcmp(got, want[i]) != 0) {
+        fprintf(stderr, "devmap %u: got %s want %s\n", i,
+                got != NULL ? got : "(null)", want[i]);
+        named = 0;
+      }
+    }
+    CHECK(named);
+    /* The in-memory ramdisk and the firmware-owned boot disk are not volumes
+     * a user can mount, so they get no name. */
+    CHECK(mountcfg_logical_name(9) == NULL);
+    CHECK(mountcfg_logical_name(10) == NULL);
+    CHECK(mountcfg_logical_name(11) == NULL); /* past the end, not a crash */
+    /* ... and the third disk really is reachable under that name: mounting
+     * it at a free allowed mount point reaches the *third* device, not the
+     * first one the fallback name lookup would have found. */
+    before = fat_mounts;
+    CHECK(mountcfg_mount("/disk1", "disk2", "fat") == 0);
+    CHECK(fat_mounts == before + 1);
+    CHECK(mount_at("/disk1") != NULL);
+    CHECK(mount_at("/disk1") != NULL &&
+          ((fat_fs_t *)mount_at("/disk1")->fs->ctx)->dev == &g_disk2);
+    CHECK(mountcfg_umount("/disk1") == 0);
+    g_devtab_on = 0;
+  }
 
   printf("[MOUNTCFG-TEST] %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

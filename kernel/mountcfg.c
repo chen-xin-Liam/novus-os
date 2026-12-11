@@ -250,6 +250,23 @@ static UINT32 parse_mounts(const char *text) {
 /* Devices                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Write "<prefix><n>" into `out` (16 bytes of logical name). Two digits are
+ * enough for a hundred devices of one class, which is far past what the block
+ * layer holds; the guard in build_devmap() is the backstop. */
+static void devmap_name(char *out, const char *prefix, UINTN n) {
+  UINTN i = 0;
+
+  while (prefix[i] != '\0' && i < 12u) {
+    out[i] = prefix[i];
+    i++;
+  }
+  if (n >= 10u) {
+    out[i++] = (char)('0' + (n / 10u));
+  }
+  out[i++] = (char)('0' + (n % 10u));
+  out[i] = '\0';
+}
+
 static void build_devmap(void) {
   UINTN i;
   UINTN disk = 0;
@@ -270,20 +287,23 @@ static void build_devmap(void) {
       continue;
     }
     name[0] = '\0';
+    /* Every detected device gets a name, not the first two of each class: the
+     * old caps (diskN / usbN / cdromN with N < 2) left a third disk unnamed,
+     * and an unnamed device cannot be named in the mount table or on the
+     * shell's `mount` line at all - it was simply unreachable for the whole
+     * boot. The single-digit name also used to be written as '0' + count,
+     * which turned the eleventh device of a class into a punctuation mark. */
     if ((dev->flags & BLKDEV_FLAG_REMOVABLE) != 0u &&
         (dev->flags & BLKDEV_FLAG_READONLY) != 0u) {
-      if (cd < 2u) {
-        name[0] = 'c'; name[1] = 'd'; name[2] = 'r'; name[3] = 'o';
-        name[4] = 'm'; name[5] = (char)('0' + cd++); name[6] = '\0';
+      if (cd < 100u) {
+        devmap_name(name, "cdrom", cd++);
       }
     } else if ((dev->flags & BLKDEV_FLAG_REMOVABLE) != 0u) {
-      if (usb < 2u) {
-        name[0] = 'u'; name[1] = 's'; name[2] = 'b';
-        name[3] = (char)('0' + usb++); name[4] = '\0';
+      if (usb < 100u) {
+        devmap_name(name, "usb", usb++);
       }
-    } else if (disk < 2u) {
-      name[0] = 'd'; name[1] = 'i'; name[2] = 's'; name[3] = 'k';
-      name[4] = (char)('0' + disk++); name[5] = '\0';
+    } else if (disk < 100u) {
+      devmap_name(name, "disk", disk++);
     }
     c_copy(g_devmap[i].logical, sizeof(g_devmap[i].logical), name);
     g_devmap[i].dev = dev;
