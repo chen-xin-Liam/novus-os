@@ -27,6 +27,7 @@ OPTIONAL_SHELL = (
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
+    "novusfs-bigwrite-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
