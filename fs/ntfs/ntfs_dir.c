@@ -1010,10 +1010,39 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
     } else {
       UINT64 clusters = (data_len + fs->cluster_size - 1u) / fs->cluster_size;
       UINT64 lcn = 0u;
-      if (ntf_cluster_alloc(fs, clusters, &lcn) != 0 ||
-          ntf_write_clusters(fs, lcn, clusters, data) != 0) {
+      UINT64 done = 0u;
+      UINT64 ci;
+      UINT8 *cb;
+
+      if (ntf_cluster_alloc(fs, clusters, &lcn) != 0) {
         return -1;
       }
+      /* The caller owns `data_len` bytes - install.c hands over a kmalloc
+       * of exactly that size. Writing whole clusters straight from it read
+       * up to cluster_size-1 bytes past the end (a 4100-byte payload on a
+       * 4 KiB-cluster volume made the driver read 8192 bytes: the host
+       * probe took a SIGSEGV) and stored that memory as the last cluster's
+       * slack. Pad each cluster from a zeroed buffer instead. */
+      cb = (UINT8 *)kmalloc(fs->cluster_size);
+      if (cb == NULL) {
+        return -1;
+      }
+      for (ci = 0u; ci < clusters; ci++) {
+        UINT32 n = (data_len > done) ? (UINT32)(data_len - done) : 0u;
+        if (n > fs->cluster_size) {
+          n = fs->cluster_size;
+        }
+        memset(cb, 0, fs->cluster_size);
+        if (n != 0u && data != NULL) {
+          memcpy(cb, data + done, n);
+        }
+        if (ntf_write_clusters(fs, lcn + ci, 1u, cb) != 0) {
+          kfree(cb);
+          return -1;
+        }
+        done += n;
+      }
+      kfree(cb);
       off += ntf_put_attr_nonres(rec, off, NTFS_AT_DATA, id++, lcn, clusters,
                                  data_len, clusters * fs->cluster_size);
     }

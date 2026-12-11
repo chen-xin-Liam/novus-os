@@ -427,17 +427,27 @@ int ntf_run_read(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
           UINT64 sector = lcn * fs->sectors_per_cluster +
                           coff / NTFS_SECTOR_SIZE;
           UINT32 bytes = chunk;
-          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
-              (bytes % NTFS_SECTOR_SIZE) != 0u) {
-            UINT8 tmp[NTFS_CLUSTER_SIZE];
-            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
-            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
-              return -1;
+          UINT32 shift = (UINT32)(coff % NTFS_SECTOR_SIZE);
+          if (shift != 0u || (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8  tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n;
+
+            /* One bounce buffer of NTFS_CLUSTER_SIZE bytes holds at most
+             * sizeof(tmp) - shift usable bytes. The request may be larger:
+             * a single 20 KiB read over one run has shift 0 but rounds to
+             * 40 sectors, which used to fail the `n * 512 > sizeof(tmp)`
+             * check and return -1 - any read whose length was not a
+             * multiple of 512 and larger than 4 KiB failed outright.
+             * Clamp the step and let the loop continue. */
+            if (bytes > (UINT32)sizeof(tmp) - shift) {
+              bytes = (UINT32)sizeof(tmp) - shift;
+              chunk = bytes;
             }
+            n = (shift + bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
             if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }
-            memcpy(dst + done, tmp + (coff % NTFS_SECTOR_SIZE), bytes);
+            memcpy(dst + done, tmp + shift, bytes);
           } else if (blkdev_read(fs->dev, sector,
                                  bytes / NTFS_SECTOR_SIZE, dst + done) != 0) {
             return -1;
@@ -483,17 +493,22 @@ int ntf_run_write(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
           UINT64 sector = lcn * fs->sectors_per_cluster +
                           coff / NTFS_SECTOR_SIZE;
           UINT32 bytes = chunk;
-          if ((coff % NTFS_SECTOR_SIZE) != 0u ||
-              (bytes % NTFS_SECTOR_SIZE) != 0u) {
-            UINT8 tmp[NTFS_CLUSTER_SIZE];
-            UINT32 n = (bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
-            if (n * NTFS_SECTOR_SIZE > sizeof(tmp)) {
-              return -1;
+          UINT32 shift = (UINT32)(coff % NTFS_SECTOR_SIZE);
+          if (shift != 0u || (bytes % NTFS_SECTOR_SIZE) != 0u) {
+            UINT8  tmp[NTFS_CLUSTER_SIZE];
+            UINT32 n;
+
+            /* Same clamp as the read path: a write longer than one bounce
+             * buffer must go out in several steps, not fail. */
+            if (bytes > (UINT32)sizeof(tmp) - shift) {
+              bytes = (UINT32)sizeof(tmp) - shift;
+              chunk = bytes;
             }
+            n = (shift + bytes + NTFS_SECTOR_SIZE - 1u) / NTFS_SECTOR_SIZE;
             if (blkdev_read(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }
-            memcpy(tmp + (coff % NTFS_SECTOR_SIZE), src + done, bytes);
+            memcpy(tmp + shift, src + done, bytes);
             if (blkdev_write(fs->dev, sector, n, tmp) != 0) {
               return -1;
             }

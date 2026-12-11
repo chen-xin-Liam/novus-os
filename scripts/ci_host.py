@@ -27,7 +27,7 @@ OPTIONAL_SHELL = (
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
-    "ntfs-rename-selftest.sh",
+    "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
