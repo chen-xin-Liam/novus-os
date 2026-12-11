@@ -89,6 +89,12 @@ int ntf_index_add(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, const char *name,
                   UINT8 is_dir, UINT64 size);
 int ntf_index_remove(ntfs_fs_t *fs, UINT32 dir, const char *name);
 
+/* After a data write, carry the new size into the places that repeat it: the
+ * record's own unnamed $FILE_NAME and the copy in the parent's index entry.
+ * 0 = recorded, 1 = parent index left stale (tree has more than one record;
+ * the caller only warns), -1 = write failed. */
+int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
+
 /* Format helpers. */
 int ntf_write_boot(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes);
 

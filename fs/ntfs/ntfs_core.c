@@ -651,9 +651,28 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     memcpy(a + voff + off, buf, len);
     if (off + len > vlen) {
       ntf_st32(a + 0x10, (UINT32)(off + len));
+      vlen = (UINT32)(off + len);
+    }
+    if (ntfs_record_write(fs, rec, rbuf) != 0) {
+      kfree(at.value);
+      return -1;
     }
     kfree(at.value);
-    return ntfs_record_write(fs, rec, rbuf) == 0 ? (int)len : -1;
+    /* The same size also lives in the record's $FILE_NAME and in the parent's
+     * index entry; a listing answers from those copies, so a file that grew
+     * from 10 to 300 bytes still reported 10 there. */
+    {
+      int rc = ntfs_size_sync(fs, rec, vlen, vlen);
+
+      if (rc < 0) {
+        ntf_data_log("file name size update refused");
+        return -1;
+      }
+      if (rc > 0) {
+        ntf_data_log("parent index size left stale");
+      }
+    }
+    return (int)len;
   }
   if (off + len > at.alloc_size) {
     kfree(at.value);
@@ -699,6 +718,21 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     if (grow && ntfs_record_write(fs, rec, rbuf) != 0) {
       ntf_data_log("size update refused by the disk");
       return -1;
+    }
+    /* $DATA is the size every read here uses, but a listing reads the copies
+     * in $FILE_NAME and in the parent's index entry, and both still said what
+     * the file was when it was created (Windows listed it as 0 bytes). */
+    {
+      int rc = ntfs_size_sync(fs, rec, ntf_le64(a + 0x28),
+                              ntf_le64(a + 0x30));
+
+      if (rc < 0) {
+        ntf_data_log("file name and index size update refused");
+        return -1;
+      }
+      if (rc > 0) {
+        ntf_data_log("parent index size left stale");
+      }
     }
   }
   return (int)len;

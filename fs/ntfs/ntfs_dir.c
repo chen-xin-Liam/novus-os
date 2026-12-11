@@ -1658,6 +1658,184 @@ static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
   return ntfs_record_write(fs, rec, out);
 }
 
+/* Move the two size fields of one index entry when it names `rec`. An index
+ * entry repeats the FILE_NAME key, and a listing answers from this copy, so a
+ * file written past its creation length kept showing its old size (Windows
+ * showed 0 bytes for a file it had just been handed). Sizes only grow here: a
+ * write never shortens a file, and lowering the copy would disagree with
+ * $DATA the other way. */
+static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
+                               UINT64 real) {
+  UINT8 *key = e + 0x10;
+
+  if (ntf_le16(e + 10) < 0x42u || ntf_record_from_ref(ntf_le64(e)) != rec) {
+    return 0;
+  }
+  if (alloc > ntf_le64(key + 0x28)) {
+    ntf_st64(key + 0x28, alloc);
+  }
+  if (real > ntf_le64(key + 0x30)) {
+    ntf_st64(key + 0x30, real);
+  }
+  return 1;
+}
+
+/* Patch every entry that names `rec` in one entry list. Same geometry gate as
+ * the add/remove paths: a list that cannot be trusted is not patched. */
+static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
+                                 UINT32 total, UINT32 limit, UINT32 rec,
+                                 UINT64 alloc, UINT64 real) {
+  const char *why = ntf_index_geom(v, base, total, limit);
+  UINT32      at = base;
+  UINT32      end;
+  UINT32      hits = 0u;
+
+  (void)fs;
+  if (why != NULL) {
+    return ntf_index_write_refuse(why);
+  }
+  if (rec == 0u) {
+    return -1;
+  }
+  end = (total > limit - base) ? limit : base + total;
+  while (at + 0x10u <= end) {
+    UINT8 *e = v + at;
+    UINT32 elen = ntf_le16(e + 8);
+
+    if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
+      break;
+    }
+    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real);
+    at += elen;
+  }
+  if (hits == 0u) {
+    static UINT32 reported;
+
+    if (reported < 8u) {
+      reported++;
+      kputs("[NTFS] size update: record ");
+      kputs_hex(rec);
+      kputs(" is not in this directory index; sizes left stale\n");
+    }
+    return -1;
+  }
+  return 0;
+}
+
+/* Record `alloc`/`real` in the parent's index entry for `rec`. Returns 0 when
+ * the entry was rewritten, 1 when the tree cannot be patched yet (more than
+ * one INDX record: the tree editor is not implemented) or the name is not in
+ * it, and -1 on an I/O failure. */
+int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
+                       UINT64 real) {
+  UINT8        rec_buf[NTFS_RECORD_SIZE];
+  UINT32       vlen = 0u;
+  const UINT8 *v;
+  UINT32       rsize;
+  ntfs_attr_t  ia;
+  int          have_ia;
+  int          rc;
+
+  if (ntfs_record_read(fs, dir, rec_buf) != 0) {
+    return -1;
+  }
+  v = ntf_index_root_value(rec_buf, &vlen);
+  if (v == NULL || vlen < 0x30u) {
+    return -1;
+  }
+  rsize = ntf_index_block_size(v, vlen, fs->index_record_size);
+  have_ia = (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) == 0 &&
+             ia.non_resident && ia.n_runs != 0u);
+  kfree(ia.value);
+  if (have_ia) {
+    UINT32 nrec = ntf_indx_records(fs, dir, rsize);
+    UINT8 *blk;
+    UINT8 *h;
+
+    if (nrec != 1u || rsize > NTFS_CLUSTER_SIZE) {
+      static UINT32 reported;
+
+      if (reported < 8u) {
+        reported++;
+        kputs("[NTFS] size update: parent index has ");
+        kputs_hex(nrec);
+        kputs(" INDX records; sizes left stale\n");
+      }
+      return 1;
+    }
+    blk = (UINT8 *)kmalloc(rsize);
+    if (blk == NULL || ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+        ntf_indx_record_read(fs, &ia, rsize, 0u, blk) != 0) {
+      kfree(blk);
+      kfree(ia.value);
+      return -1;
+    }
+    kfree(ia.value);
+    h = blk + 0x18;
+    rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
+                               rsize - 0x18u, rec, alloc, real);
+    if (rc != 0) {
+      /* No entry for this record (a test-built record, or a name that moved
+       * out from under us): the sizes stay stale but a data write must not
+       * fail for it. A damaged list is refused the same way, and both have
+       * said why. */
+      kfree(blk);
+      return 1;
+    }
+    rc = ntf_indx_write(fs, dir, blk, rsize);
+    kfree(blk);
+    return rc == 0 ? 0 : -1;
+  }
+  {
+    UINT32 entries_off = ntf_le32(v + 0x10);
+
+    rc = ntf_index_patch_range(fs, (UINT8 *)v, 0x10u + entries_off,
+                               ntf_le32(v + 0x14), vlen, rec, alloc, real);
+  }
+  if (rc != 0) {
+    return 1;
+  }
+  return ntfs_record_write(fs, dir, rec_buf);
+}
+
+/* Carry the size of the $DATA stream into the two copies that a listing reads:
+ * the record's unnamed $FILE_NAME and the parent directory's index entry. Both
+ * were left at the creation length, so a file that grew kept reporting its old
+ * size to anything that did not open it. Sizes only grow. */
+int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  UINT8  buf[NTFS_RECORD_SIZE];
+  char   name[NTFS_NAME_UTF8_MAX];
+  UINT32 off;
+  UINT32 alen = 0u;
+  UINT32 vlen = 0u;
+  UINT32 voff = 0u;
+  UINT32 parent;
+
+  if (ntfs_record_read(fs, rec, buf) != 0) {
+    return -1;
+  }
+  off = ntf_fn_attr(buf, &alen, &vlen, &voff);
+  if (off == 0u) {
+    return -1;
+  }
+  if (alloc <= ntf_le64(buf + voff + 0x28) &&
+      real <= ntf_le64(buf + voff + 0x30)) {
+    return 0;
+  }
+  parent = (UINT32)ntf_le64(buf + voff);
+  ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name, sizeof(name));
+  if (alloc > ntf_le64(buf + voff + 0x28)) {
+    ntf_st64(buf + voff + 0x28, alloc);
+  }
+  if (real > ntf_le64(buf + voff + 0x30)) {
+    ntf_st64(buf + voff + 0x30, real);
+  }
+  if (ntfs_record_write(fs, rec, buf) != 0) {
+    return -1;
+  }
+  return ntf_index_set_size(fs, parent, rec, alloc, real);
+}
+
 /* Is `anc` `dir` itself or one of its ancestors? Walks the same ".." chain
  * lookup uses, capped, so a volume that already holds a loop cannot hang the
  * caller. 1 = inside, 0 = not, -1 = could not tell (also refused). */
