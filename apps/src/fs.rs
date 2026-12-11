@@ -169,7 +169,7 @@ pub fn unlink(path: &str) -> bool {
 }
 
 /* Rename/move `from` to `to`. Returns false when the move did not happen:
- * the file system back end lacks rename support (e.g. an ext4 mount), the two
+ * the file system back end lacks rename support (FAT, ISO9660, exFAT), the two
  * paths are on different mounts, or either path is invalid. Use
  * `rename_code` when the difference matters. */
 pub fn rename(from: &str, to: &str) -> bool {
@@ -180,8 +180,8 @@ pub fn rename(from: &str, to: &str) -> bool {
 /// the move needs copy + delete. (kernel/trap.c FS_EXDEV)
 pub const ERR_EXDEV: i64 = -3;
 
-/// Same mount, but the back end has no rename (ext4) or the mount is
-/// read-only. (kernel/trap.c FS_ENOTSUP)
+/// Same mount, but the back end has no rename (FAT/ISO9660/exFAT) or the mount
+/// is read-only. (kernel/trap.c FS_ENOTSUP)
 pub const ERR_NOSYS: i64 = -4;
 
 /// Raw answer of SYS_RENAME: 0, or one of the codes above / -1.

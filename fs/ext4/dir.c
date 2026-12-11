@@ -664,34 +664,23 @@ static int dir_is_empty(ext4_fs_t *fs, UINT32 dir_ino, UINT32 *count) {
   return 0;
 }
 
-int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
-  ext4_inode_t dir;
-  UINT64       size;
-  UINT32       nblocks;
-  UINT32       lblk;
-  UINT32       found_ino = 0;
-  UINT64       found_phys = 0;
-  UINT32       found_off = 0;
+/* Find one name inside `dir` and report where its record lives: the physical
+ * block, the offset inside that block, and the inode it names. Returns 0 when
+ * the name is there. Rename needs the location twice (before and after the new
+ * name is inserted, because the insert may split the very record it sits in),
+ * and unlink needs it once, so it lives here rather than in either caller. */
+static int dir_find_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
+                          const char *name, UINT32 *ino_out,
+                          UINT64 *phys_out, UINT32 *off_out) {
+  UINT32 size = (UINT32)dir->size;
+  UINT32 nblocks = (size + fs->block_size - 1u) / fs->block_size;
+  UINT32 lblk;
 
-  if (fs == NULL || name == NULL) {
-    return -1;
-  }
-  if (fs->read_only != 0u) {
-    return -1; /* journal needs replay: see ext4_mount() */
-  }
-  if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
-    return -1;
-  }
-  if (dir_make_writable(fs, &dir, dir_ino) != 0) {
-    return -1;
-  }
-  size = dir.size;
-  nblocks = (UINT32)((size + fs->block_size - 1u) / fs->block_size);
-  for (lblk = 0; lblk < nblocks && found_ino == 0u; lblk++) {
+  for (lblk = 0; lblk < nblocks; lblk++) {
     UINT64 phys = 0;
     UINT32 off = 0;
 
-    if (ext4_map_block(fs, &dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -713,16 +702,38 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         }
         ename[nlen] = '\0';
         if (dir_name_eq(ename, name)) {
-          found_ino = inode;
-          found_phys = phys;
-          found_off = off;
-          break;
+          *ino_out = inode;
+          *phys_out = phys;
+          *off_out = off;
+          return 0;
         }
       }
       off += rec;
     }
   }
-  if (found_ino == 0u) {
+  return -1;
+}
+
+int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
+  ext4_inode_t dir;
+  UINT32       found_ino = 0;
+  UINT64       found_phys = 0;
+  UINT32       found_off = 0;
+
+  if (fs == NULL || name == NULL) {
+    return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
+  }
+  if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
+    return -1;
+  }
+  if (dir_make_writable(fs, &dir, dir_ino) != 0) {
+    return -1;
+  }
+  if (dir_find_entry(fs, &dir, name, &found_ino, &found_phys,
+                     &found_off) != 0) {
     return -1;
   }
   {
@@ -801,5 +812,217 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     return -1;
   }
   (void)ext4_free_inode(fs, found_ino);
+  return 0;
+}
+
+/* Point a directory's own ".." record at `parent`. A directory that changed
+ * parents without this kept pointing at the old one, so `cd ..` from it landed
+ * in the wrong place and `..` disagreed with the link counts. */
+static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
+                              UINT32 parent) {
+  ext4_inode_t child;
+  UINT64       phys = 0;
+  UINT32       off = 0;
+
+  if (ext4_inode_read(fs, child_ino, &child) != 0) {
+    return -1;
+  }
+  if (ext4_map_block(fs, &child, 0, &phys) != 1) {
+    return -1;
+  }
+  if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return -1;
+  }
+  while (off + 8u <= dir_room(fs)) {
+    UINT32 rec = ext4_rd16(g_dirblk + off + 4);
+
+    if (rec < 8u) {
+      break;
+    }
+    if (ext4_rd32(g_dirblk + off) != 0u && g_dirblk[off + 6] == 2u &&
+        g_dirblk[off + 8u] == '.' && g_dirblk[off + 9u] == '.') {
+      ext4_wr32(g_dirblk + off, parent);
+      return dir_write(fs, &child, child_ino, phys, g_dirblk);
+    }
+    off += rec;
+  }
+  return -1; /* not a directory block: leave the name where it is */
+}
+
+/* Rename one entry: `oldname` in `olddir` becomes `newname` in `newdir`.
+ *
+ * The back end had no rename at all, so the dispatch layer's rename hook was
+ * NULL and every `mv` inside an ext4 volume fell back to copy-and-delete: the
+ * data crossed the bus twice, a file needed free space equal to its own size,
+ * and a directory tree was torn down and rebuilt record by record.
+ *
+ * The steps follow what the format requires, in an order where a failure never
+ * loses a name:
+ *
+ *   1. resolve the old entry; refuse "." and ".." - they are structure.
+ *   2. refuse to move a directory into its own subtree, by walking ".." up
+ *      from the new parent until the root or the victim.
+ *   3. drop an existing destination name first (a file may replace a file;
+ *      replacing a directory is refused, since that would have to empty it).
+ *   4. insert the new name, pointing at the same inode.
+ *   5. re-find the old record and mark it deleted: step 4 may have split the
+ *      block the record sits in, or grown a same-parent directory.
+ *   6. for a directory that changed parent, repoint its ".." and move one link
+ *      count from the old parent to the new one.
+ */
+int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
+                UINT32 newdir, const char *newname) {
+  ext4_inode_t srcdir;
+  ext4_inode_t dstdir;
+  ext4_inode_t src;
+  UINT32       src_ino = 0;
+  UINT64       src_phys = 0;
+  UINT32       src_off = 0;
+  UINT32       seen = 0;
+  UINT32       dst_ino;
+  UINT8        ftype;
+  int          is_dir;
+
+  if (fs == NULL || oldname == NULL || newname == NULL) {
+    return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
+  }
+  if (dir_name_len(oldname) == 0u || dir_name_len(newname) == 0u ||
+      dir_name_len(newname) > EXT4_NAME_MAX) {
+    return -1;
+  }
+  if (dir_name_eq(oldname, ".") || dir_name_eq(oldname, "..") ||
+      dir_name_eq(newname, ".") || dir_name_eq(newname, "..")) {
+    kputs("[EXT4] rename: refusing to move . or ..\n");
+    return -1;
+  }
+  if (ext4_inode_read(fs, olddir, &srcdir) != 0 ||
+      ext4_inode_read(fs, newdir, &dstdir) != 0) {
+    return -1;
+  }
+  if ((srcdir.mode & 0xF000u) != 0x4000u ||
+      (dstdir.mode & 0xF000u) != 0x4000u) {
+    return -1; /* the dispatch layer hands a rename two directories */
+  }
+  if (dir_make_writable(fs, &srcdir, olddir) != 0 ||
+      dir_make_writable(fs, &dstdir, newdir) != 0) {
+    return -1;
+  }
+  if (dir_find_entry(fs, &srcdir, oldname, &src_ino, &src_phys,
+                     &src_off) != 0) {
+    return -1;
+  }
+  if (olddir == newdir && dir_name_eq(oldname, newname)) {
+    return 0; /* same name in the same parent: nothing to do */
+  }
+  if (ext4_inode_read(fs, src_ino, &src) != 0) {
+    return -1;
+  }
+  is_dir = ((src.mode & 0xF000u) == 0x4000u) ? 1 : 0;
+
+  /* Walking the parents is the only parent pointer ext4 has, and it is also
+   * what catches "rename a into a/b": the walk from the new parent reaches
+   * `a` itself. */
+  if (is_dir != 0 && newdir != olddir) {
+    UINT32 cur = newdir;
+    UINT32 guard = 0;
+
+    while (cur != 0u && guard++ < 1024u) {
+      if (cur == src_ino) {
+        kputs("[EXT4] rename: directory into its own subtree\n");
+        return -1;
+      }
+      if (cur == fs->root_ino) {
+        break;
+      }
+      {
+        UINT32 up = ext4_lookup(fs, cur, "..");
+
+        if (up == 0u || up == cur) {
+          break;
+        }
+        cur = up;
+      }
+    }
+  }
+
+  dst_ino = ext4_lookup(fs, newdir, newname);
+  if (dst_ino == src_ino) {
+    return 0; /* a hard link renamed onto another of its own names */
+  }
+  if (dst_ino != 0u) {
+    ext4_inode_t dst;
+
+    if (ext4_inode_read(fs, dst_ino, &dst) != 0) {
+      return -1;
+    }
+    if ((dst.mode & 0xF000u) == 0x4000u) {
+      kputs("[EXT4] rename: destination is a directory\n");
+      return -1;
+    }
+    if (is_dir != 0) {
+      kputs("[EXT4] rename: a directory cannot replace a file\n");
+      return -1;
+    }
+    if (ext4_unlink(fs, newdir, newname) != 0) {
+      return -1;
+    }
+    /* Dropping the destination freed its blocks and rewrote directory
+     * records; the two cached parents are no longer what is on the volume. */
+    if (ext4_inode_read(fs, olddir, &srcdir) != 0 ||
+        ext4_inode_read(fs, newdir, &dstdir) != 0) {
+      return -1;
+    }
+  }
+
+  /* New name first: if the entry cannot be inserted, the old name is still
+   * there and nothing has been lost. */
+  ftype = (UINT8)((is_dir != 0) ? EXT4_FT_DIR : EXT4_FT_REG_FILE);
+  if (dir_add_entry(fs, newdir, newname, src_ino, ftype) != 0) {
+    return -1;
+  }
+
+  /* Re-find instead of reusing the offsets from above: dir_add_entry() may
+   * have split the record the old name sits in, and a same-parent insert can
+   * have appended a block. */
+  if (ext4_inode_read(fs, olddir, &srcdir) != 0) {
+    return -1;
+  }
+  if (dir_find_entry(fs, &srcdir, oldname, &seen, &src_phys,
+                     &src_off) != 0) {
+    return -1;
+  }
+  if (ext4_blk_read(fs, src_phys, g_dirblk) != 0) {
+    return -1;
+  }
+  ext4_wr32(g_dirblk + src_off, 0); /* mark deleted */
+  if (dir_write(fs, &srcdir, olddir, src_phys, g_dirblk) != 0) {
+    return -1;
+  }
+
+  if (is_dir != 0 && newdir != olddir) {
+    ext4_inode_t parent;
+
+    if (dir_repoint_dotdot(fs, src_ino, newdir) != 0) {
+      return -1;
+    }
+    /* The ".." that arrived adds one link to the new parent and the one that
+     * left takes one from the old parent. The directory's own count is
+     * "itself plus one per subdirectory", so it does not change. */
+    if (ext4_inode_read(fs, olddir, &parent) == 0 && parent.links > 0u) {
+      parent.links--;
+      if (ext4_inode_write(fs, olddir, &parent) != 0) {
+        return -1;
+      }
+    }
+    if (ext4_inode_read(fs, newdir, &parent) == 0) {
+      parent.links++;
+      if (ext4_inode_write(fs, newdir, &parent) != 0) {
+        return -1;
+      }
+    }
+  }
   return 0;
 }

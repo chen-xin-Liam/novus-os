@@ -327,10 +327,11 @@ static vfs_fs_t *fd_fs(task_t *t, int index) {
  * shell's `mv`) does. Reported as a distinct code because the release
  * checklist asks cross-partition rename for EXDEV. */
 #define FS_EXDEV (-3)
-/* -4: same file system, but this back end has no rename operation (ext4) or
- * the mount is read-only. A copy still works for the former, so the shell
- * emulates the move the same way; a read-only mount fails at create time
- * with its own message. */
+/* -4: same file system, but this back end has no rename operation or the mount
+ * is read-only. NovusFS, NTFS and ext4 all implement one; a back end without it
+ * (FAT, ISO9660, exFAT) still gets a working move because the shell emulates it
+ * with a copy and a delete, and a read-only mount fails at create time with its
+ * own message. */
 #define FS_ENOTSUP (-4)
 
 static UINT64 fs_fail(task_t *t) {
