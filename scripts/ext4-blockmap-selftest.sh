@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ext4 block-mapped inode test: a classic block map (no extent header,
-# i_blocks != 0) must give every data block and every indirect block back on
-# delete, and must be refused before any bit is cleared when a pointer is
-# outside the volume or names a block twice. Runs entirely in memory with our
-# own formatter.
+# i_blocks != 0) must read through all four levels, must give every data block
+# and every indirect block back on delete, and must be refused before any bit
+# is cleared when a pointer is outside the volume or names a block twice. A
+# write that would need a block the map cannot name is refused without touching
+# the inode. Runs entirely in memory with our own formatter.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"

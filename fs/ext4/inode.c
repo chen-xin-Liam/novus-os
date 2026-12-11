@@ -112,6 +112,10 @@ int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 
 /* ---- the extent tree --------------------------------------------------- */
 
+static int inode_has_block_map(const ext4_inode_t *in);
+static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
+                           UINT64 *phys);
+
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
  * error. */
@@ -127,6 +131,13 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
   UINT32       i;
 
   *phys = 0;
+  /* An inode that owns blocks but carries no extent header is a classic block
+   * map (the ext2/ext3 layout). Reading one used to stop here with -1, so such
+   * a file could be stat'ed and - since the last batch - deleted, but never
+   * read. */
+  if (ext4_rd16(node) != EXT4_EXTENT_MAGIC && inode_has_block_map(in)) {
+    return blockmap_lookup(fs, in, lblk, phys);
+  }
   depth = 0;
   for (;;) {
     if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
@@ -504,6 +515,32 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   if (ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
+  /* A block map has no room for an extent header, so a fresh block can never be
+   * hung off it: ext4_add_extent() would overwrite the direct pointers with an
+   * extent tree and turn the inode into something no driver understands. Check
+   * every logical block up front - a partial write that stops at the first
+   * unallocated block would leave the file half updated. */
+  if (ext4_rd16(in.i_block) != EXT4_EXTENT_MAGIC && inode_has_block_map(&in) &&
+      len != 0u) {
+    UINT32 first = (UINT32)(off / fs->block_size);
+    UINT32 last = (UINT32)((off + len - 1u) / fs->block_size);
+    UINT32 lblk;
+
+    for (lblk = first; lblk <= last; lblk++) {
+      UINT64 phys = 0;
+      int    rc = ext4_map_block(fs, &in, lblk, &phys);
+
+      if (rc < 0) {
+        return -1;
+      }
+      if (rc == 0) {
+        kputs("[EXT4] inode ");
+        kputs_dec(ino);
+        kputs(": growing a block-mapped file is not supported\n");
+        return -1;
+      }
+    }
+  }
   while (done < len) {
     UINT64 pos = off + done;
     UINT32 lblk = (UINT32)(pos / fs->block_size);
@@ -692,6 +729,75 @@ static UINT8 g_blk3[EXT4_BLOCK_MAX];
 
 static UINT32 blockmap_ptrs(const ext4_fs_t *fs) {
   return fs->block_size / 4u;
+}
+
+/* Resolve one logical block through a classic block map: twelve direct
+ * pointers, then single, double and triple indirect trees. The level is picked
+ * from the block number first, so a hole above the last allocated block costs
+ * one subtraction instead of three block reads; a zero pointer at any level is
+ * the hole itself. `depth` counts the pointer levels still to follow, and each
+ * level keeps its own buffer because the parent's list is still being walked
+ * while the child is loaded. */
+static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
+                           UINT64 *phys) {
+  UINT32 n = blockmap_ptrs(fs);
+  UINT32 depth;
+  UINT32 idx;
+  UINT32 span;
+  UINT64 blk;
+
+  *phys = 0;
+  if (lblk < 12u) {
+    blk = ext4_rd32(in->i_block + lblk * 4u);
+    if (blk == 0u) {
+      return 0;
+    }
+    if (!extent_run_ok(fs, blk, 1)) {
+      return -1;
+    }
+    *phys = blk;
+    return 1;
+  }
+  idx = lblk - 12u;
+  depth = 1u;
+  span = n;
+  while (depth < 3u && idx >= span) {
+    idx -= span;
+    span *= n;
+    depth++;
+  }
+  if (idx >= span) {
+    return -1; /* past the triple indirect tree: not addressable */
+  }
+  blk = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+  if (blk == 0u) {
+    return 0;
+  }
+  if (!extent_run_ok(fs, blk, 1)) {
+    return -1;
+  }
+  for (; depth > 0u; depth--) {
+    UINT8 *buf = (depth == 3u) ? g_blk : (depth == 2u ? g_blk2 : g_blk3);
+    UINT32 stride = 1u;
+    UINT32 k;
+
+    for (k = 0; k + 1u < depth; k++) {
+      stride *= n;
+    }
+    if (ext4_blk_read(fs, blk, buf) != 0) {
+      return -1;
+    }
+    blk = ext4_rd32(buf + (idx / stride) * 4u);
+    idx %= stride;
+    if (blk == 0u) {
+      return 0;
+    }
+    if (!extent_run_ok(fs, blk, 1)) {
+      return -1;
+    }
+  }
+  *phys = blk;
+  return 1;
 }
 
 /* Release one indirect subtree. `depth` counts how many pointer levels sit
