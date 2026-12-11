@@ -683,6 +683,111 @@ static int inode_has_block_map(const ext4_inode_t *in) {
   return ext4_rd16(in->i_block) != EXT4_EXTENT_MAGIC && in->blocks != 0u;
 }
 
+/* ---- releasing a classic block map ------------------------------------- */
+
+/* The map's four levels of indirection need one block buffer each while a
+ * parent's pointer list is still being walked, so a third buffer joins the
+ * two the extent code uses. */
+static UINT8 g_blk3[EXT4_BLOCK_MAX];
+
+static UINT32 blockmap_ptrs(const ext4_fs_t *fs) {
+  return fs->block_size / 4u;
+}
+
+/* Release one indirect subtree. `depth` counts how many pointer levels sit
+ * between this block and the data: a data block is depth 0, a block whose
+ * entries are data pointers is depth 1, and so on. With dry_run nothing is
+ * freed and only the shape is checked, which is what lets the caller refuse a
+ * corrupt map before the first bit is cleared. */
+static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
+                              int dry_run, UINT32 *freed) {
+  UINT32 i;
+  UINT32 n = blockmap_ptrs(fs);
+  UINT8 *buf;
+
+  if (!extent_run_ok(fs, blk, 1)) {
+    return -1;
+  }
+  if (depth == 0u) {
+    if (!dry_run && ext4_free_block(fs, blk) != 0) {
+      return -1;
+    }
+    (*freed)++;
+    return 0;
+  }
+  if (depth > 3u) {
+    return -1;
+  }
+  buf = (depth == 3u) ? g_blk : (depth == 2u ? g_blk2 : g_blk3);
+  if (ext4_blk_read(fs, blk, buf) != 0) {
+    return -1;
+  }
+  for (i = 0; i < n; i++) {
+    UINT64 child = ext4_rd32(buf + i * 4u);
+
+    if (child == 0u) {
+      continue;
+    }
+    if (blockmap_free_tree(fs, child, depth - 1u, dry_run, freed) != 0) {
+      return -1;
+    }
+  }
+  /* The indirect block itself is part of the file's allocation and only goes
+   * away once every pointer in it has been released. */
+  if (!dry_run && ext4_free_block(fs, blk) != 0) {
+    return -1;
+  }
+  (*freed)++;
+  return 0;
+}
+
+/* Walk the twelve direct pointers and the single/double/triple indirect trees
+ * of a block-mapped inode. i_blocks (in 512-byte units) is the ceiling: a map
+ * that names more blocks than the inode claims has duplicated or forged
+ * pointers, so it is refused rather than freed twice. */
+static int blockmap_walk(ext4_fs_t *fs, const ext4_inode_t *in, int dry_run,
+                         UINT32 *freed) {
+  UINT32 i;
+  UINT32 limit;
+  UINT32 depth;
+
+  *freed = 0;
+  if (in->blocks == 0u) {
+    return 0;
+  }
+  /* Rounded up: the formatter gives tiny volumes a 1000-byte block, so a block
+   * is not always a whole number of i_blocks units, and rounding down would
+   * refuse a map that is in fact consistent. */
+  limit = (UINT32)(((UINT64)in->blocks * 512u + fs->block_size - 1u) /
+                   fs->block_size);
+  for (i = 0; i < 12u; i++) {
+    UINT64 p = ext4_rd32(in->i_block + i * 4u);
+
+    if (p == 0u) {
+      continue;
+    }
+    if (blockmap_free_tree(fs, p, 0u, dry_run, freed) != 0) {
+      return -1;
+    }
+  }
+  for (depth = 1u; depth <= 3u; depth++) {
+    UINT64 p = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+
+    if (p == 0u) {
+      continue;
+    }
+    if (blockmap_free_tree(fs, p, depth, dry_run, freed) != 0) {
+      return -1;
+    }
+  }
+  /* The inode also pays for its xattr block, so i_blocks may exceed the map;
+   * naming more blocks than that is the shape a duplicated pointer takes. */
+  if (*freed > limit) {
+    return -1;
+  }
+  return 0;
+}
+
 /* Can this inode's blocks be released one by one? A caller that is about to
  * delete the name asks first, so a tree the driver cannot walk leaves both the
  * name and the inode in place instead of half-freed. */
@@ -695,11 +800,14 @@ int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
   }
   memcpy(root, in.i_block, sizeof(root));
   if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
-    /* Treating "no tree" as "nothing to walk" threw every block of a
-     * block-mapped inode away with the name: the walked step below only
-     * frees what an extent tree names, so a file that owns blocks without one
-     * has to be refused, not released. */
-    return inode_has_block_map(&in) ? 0 : 1;
+    UINT32 freed;
+
+    if (!inode_has_block_map(&in)) {
+      return 1; /* nothing allocated: a never-written file or a fast symlink */
+    }
+    /* A block map is walked level by level, so the same dry run the extent
+     * code uses decides whether the whole thing is releasable. */
+    return blockmap_walk(fs, &in, 1, &freed) == 0;
   }
   return extent_walk(fs, root, 1) == 0;
 }
@@ -714,17 +822,26 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   }
   memcpy(node, in.i_block, sizeof(node));
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
+    UINT32 freed;
+
     /* Zeroing i_block here without releasing anything returned success to the
      * unlink that called it, and the file's blocks (and every indirect block
-     * above them) stayed marked used for good. Refuse while blocks are owned;
-     * an empty file still goes away. */
-    if (inode_has_block_map(&in)) {
+     * above them) stayed marked used for good. Release the map instead: data
+     * blocks first, then each indirect block as its pointer list drains. */
+    if (!inode_has_block_map(&in)) {
+      in.size = 0;
+      memset(in.i_block, 0, sizeof(in.i_block));
+      return ext4_inode_write(fs, ino, &in);
+    }
+    if (blockmap_walk(fs, &in, 1, &freed) != 0 ||
+        blockmap_walk(fs, &in, 0, &freed) != 0) {
       kputs("[EXT4] inode ");
       kputs_dec(ino);
-      kputs(" uses a block map; truncate refused\n");
+      kputs(" has a block map this driver cannot release\n");
       return -1;
     }
     in.size = 0;
+    in.blocks = 0;
     memset(in.i_block, 0, sizeof(in.i_block));
     return ext4_inode_write(fs, ino, &in);
   }
