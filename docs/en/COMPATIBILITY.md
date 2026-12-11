@@ -195,7 +195,7 @@ C++98 STL port: 122 libstdc++ imports, ~20 implemented, 85 `msvcrt.dll` missing;
 
 ### Nuomi
 
-| Dimension | Host C (`user/Nuomi_pl/`) | Device (`apps/src/nuomi.rs`) |
+| Dimension | Host C (`third_party/nuomi_pl/`) | Device (`apps/src/nuomi.rs`) |
 |---|---|---|
 | Runtime | With GC, `nuomi -c` NUC toolchain | `no_std`, heapless, libm-free, bump arena, no GC |
 | JSON/HTTP/process/window primitives | Yes (HTTP/process partly Windows only) | **None** |

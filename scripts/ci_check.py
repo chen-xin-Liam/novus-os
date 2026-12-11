@@ -165,6 +165,65 @@ def check_commented_code(files: list[Path]) -> tuple[bool, str]:
     return not problems, f"{len(sources)} C/H/RS files" if not problems else "; ".join(problems[:8])
 
 
+QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"')
+
+
+def include_dirs() -> list[Path]:
+    """The -I search path from the Makefile's INC assignment, in order."""
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^INC\s*:=\s*((?:[^\n]*\\\n)*[^\n]*)", makefile, re.M)
+    if match is None:
+        return []
+    return [ROOT / item for item in re.findall(r"-I(\S+)", match.group(1))]
+
+
+def check_include_cycles(files: list[Path]) -> tuple[bool, str]:
+    """Reject cycles in the quoted local-header graph (item 0017)."""
+    sources = [p for p in source_files(files) if p.suffix in (".c", ".h")]
+    known = {str(p) for p in sources}
+    search = include_dirs()
+    edges: dict[str, list[str]] = {name: [] for name in known}
+    for path in sources:
+        rel = str(path)
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = QUOTED_INCLUDE.match(line)
+            if not match or not match.group(1).endswith(".h"):
+                continue
+            name = match.group(1)
+            candidates = [ROOT / path.parent / name, *(directory / name for directory in search)]
+            for candidate in candidates:
+                try:
+                    target = str(candidate.resolve().relative_to(ROOT))
+                except (OSError, ValueError):
+                    continue
+                if target in known:
+                    edges[rel].append(target)
+                    break
+
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    cycle: list[str] = []
+
+    def visit(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in edges.get(node, ()):
+            if state.get(nxt, 0) == 0:
+                visit(nxt)
+            elif state.get(nxt) == 1 and not cycle:
+                start = stack.index(nxt)
+                cycle.extend(stack[start:] + [nxt])
+        stack.pop()
+        state[node] = 2
+
+    for node in known:
+        if state.get(node, 0) == 0 and not cycle:
+            visit(node)
+    if cycle:
+        return False, " -> ".join(cycle)
+    return True, f"{len(known)} files, {sum(map(len, edges.values()))} include edges, acyclic"
+
+
 RUST_CRATES = (
     ("apps", Path("apps/Cargo.toml"), ("--lib", "--bins")),
     ("novuslib-rs", Path("lib/novuslib-rs/Cargo.toml"), ("--lib",)),
@@ -200,6 +259,7 @@ def main() -> int:
         ("repo-hygiene", lambda: check_hygiene(files)),
         ("c-style", lambda: check_c_style(files)),
         ("commented-code", lambda: check_commented_code(files)),
+        ("include-graph", lambda: check_include_cycles(files)),
         ("rust-check", check_rust),
     ):
         try:

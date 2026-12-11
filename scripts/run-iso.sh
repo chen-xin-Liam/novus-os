@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 #
 # Novus OS - QEMU runner for the live ISO
 #
@@ -35,7 +37,7 @@ fi
 # boots an old disk with no SYSTEM.IMG/ESP.IMG and the installer says the
 # payloads are missing. Use a dedicated file and start pristine on each run.
 VARS=out/OVMF_VARS_ISO.fd
-cp /usr/share/OVMF/OVMF_VARS_4M.fd "$VARS"
+cp ${OVMF_VARS} "$VARS"
 
 if [ -n "${DISPLAY:-}" ]; then
     DISPLAY_ARGS="-display gtk"
@@ -55,7 +57,7 @@ fi
 # -no-reboot turns a triple fault into an exit instead of a loop, and the
 # serial port on stdio is where the live menu and the Merkle report go.
 exec qemu-system-x86_64 -machine q35 -smp 2 -m "$MEM" \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
     -drive if=pflash,format=raw,file="$VARS" \
     -drive "file=$ISO,media=cdrom,if=ide" \
     -boot order=d \

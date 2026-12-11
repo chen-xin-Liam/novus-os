@@ -1090,7 +1090,7 @@ DBG（定义 `TLS13_HOST_DEBUG` 后 `fprintf(stderr,"[tls13] ")`）：`:117–11
 | 文本 | 位置 | 触发条件 |
 |---|---|---|
 | `Nuomi 0.3.0 - a Lisp-flavoured scripting language` + usage | `:2308–2309` | 无参数 |
-| `nuomi: -e needs an expression` / `nuomi: -c needs the host toolchain (user/Nuomi_pl), not nsh` / `nuomi: path too long` / `nuomi: script too large (limit 6 KiB)` / `nuomi: cannot open {path}` / `nuomi: cannot read {path}` | `:2317–2364` | 命令行/加载 |
+| `nuomi: -e needs an expression` / `nuomi: -c needs the host toolchain (third_party/nuomi_pl), not nsh` / `nuomi: path too long` / `nuomi: script too large (limit 6 KiB)` / `nuomi: cannot open {path}` / `nuomi: cannot read {path}` | `:2317–2364` | 命令行/加载 |
 | `nuomi: {msg}` | `:2397–2399` | 统一由 `fail()` 加前缀输出 |
 
 运行时/求值错误串（约 60 条，全部经 `fail()` 输出）：解析/环境 `vector too long`(:435)、`no environment`(:490)、`too many bindings`(:504)、`reader nesting too deep`(:517)、`unexpected end of input`(:521)、`unexpected )`(:534)、`unterminated list`(:572)、`mismatched bracket`(:579)、`list literal too long`(:582)、`empty atom`(:609)、`maximum recursion depth exceeded`(:632)、`unterminated string`(:1918)、`string too long`(:1925)；求值/绑定 `unbound variable`(:651/789)、`set!: unbound variable`(:727)、`set!: not a symbol`(:732)、`too many arguments`(:798)、`out of memory`(:827 等)、`define: bad function name`(:850)、`define: bad form`(:854)、`closure: parameter is not a symbol`(:867)、`too many parameters`(:870)、`let: binding name is not a symbol`(:914)、`let: too many bindings`(:917)、`let*: binding name is not a symbol`(:959)、`letrec: binding name is not a symbol`(:985)、`arity mismatch`(:1014)、`not a callable`(:1031)、`missing argument`(:1814)、`expects a number`(:1820)、`expects a string`(:1827)；算术/比较 `- expects numbers`(:1056)、`/ expects numbers`(:1080)、`division by zero`(:1089)、`% expects two numbers`(:1097)、`modulo by zero`(:1103)、`not expects 1 arg`(:1130)、`pow expects 2 args`(:1596)、`min/max expects numbers`(:1602)；列表/向量/字符串/集合 `cons expects 2 args`(:1176)、`car: not a pair`(:1182)、`cdr: not a pair`(:1186)、`length expects 1 arg`(:1191)、`length: bad type`(:1198)、`get expects (coll index)`(:1204)、`set expects (vec index val)`(:1244)、`set: index out of range`(:1252)、`set: not a vector`(:1261)、`substring expects (s [start [end]])`(:1278)、`string-search expects (haystack needle [start])`(:1298)、`last expects 1 arg`(:1326)、`last expects a non-empty list`(:1329)、`reverse expects 1 arg`(:1335)、`reverse: bad type`(:1337)、`append expects 2 args`(:1347)、`append expects lists or vectors`(:1349–1350)、`member? expects (x coll)`(:1385)、`member? expects a list or vector`(:1387)、`map expects (fn coll)`(:1398)、`map expects a list or vector`(:1401)、`filter expects (pred coll)`(:1425)、`filter expects a list or vector`(:1428)、`reduce expects (fn coll) or (fn init coll)`(:1455)、`reduce: one arg must be a list or vector`(:1473)、`reduce expects a list or vector`(:1476)、`range expects (n [end [step]])`(:1494)、`range: zero step`(:1505)、`assoc expects (list key [val])`(:1531)；文件/进程 `write-file expects (path text)`(:1652)、`mv expects (from to)`(:1710)、`cp expects (from to)`(:1727)。
@@ -1111,7 +1111,7 @@ DBG（定义 `TLS13_HOST_DEBUG` 后 `fprintf(stderr,"[tls13] ")`）：`:117–11
 
 **更新/密钥/证书工具**：`tools/updatesrv/updatesrv.py` 日志前缀 `[updatesrv] `（`:99/157`，`--quiet` 静音）；`selftest.py` 输出 `<name> OK/FAIL`、`ALL PASS (n failures)`（`:21/76`）；`tools/novupkg/src/main.rs` 输出 `novupkg: ...`、`PASS/FAIL <name>`、`novupkg selftest: OK / N FAILED`、usage（`:142–381`）；`tools/nkmgen/src/main.rs` 输出 `[NKMGEN] SHA-256 / SHA-512 known answers`、`[NKMGEN] Ed25519 RFC 8032 vectors`、`PASS/FAIL <name>`、`seed:/pub:/pub C array:`（`:52–582`）；`tools/tlstest/host_tls13.c` 输出 `[io] ...`/`[host] ...`（`:38–91`）。
 
-**Nuomi 主机工具链 `user/Nuomi_pl/`**：
+**Nuomi 主机工具链 `third_party/nuomi_pl/`**：
 
 | 文件 | 输出 |
 |---|---|
@@ -1420,7 +1420,7 @@ nuomi nuc dump <file.nuc>
 nuomi nuc validate <file.nuc>
 
 # 在 Unicorn 上模拟内核执行，打印 [syscall] 轨迹（-v 详细模式）
-python3 user/Nuomi_pl/tools/nucrun.py -v <file.nuc>
+python3 third_party/nuomi_pl/tools/nucrun.py -v <file.nuc>
 
 # C 解释器开启调试插桩（[eval]/[apply]/[free]/[FATAL] over-release 检测）
 gcc -DNUOMI_DEBUG ...
@@ -1461,7 +1461,7 @@ cppcc -E input.cc
 | `E2E=1`（`make E2E=1 iso`） | `Makefile:69–71,202–206,240–241` | 追加 `-DNOVUS_HTTPS_E2E_PROBE`、`-DTLS13_KERN_DEBUG=1`；开机做 HTTPS 探测 |
 | `TLS13_KERN_DEBUG` / `TLS13_HOST_DEBUG` / `TLS12_HOST_DEBUG` | `tls13_client.c:14–39`、`tls12_client.c:22–24` | TLS 关键失败日志 / 主机侧全量调试 + transcript 转储 |
 | `NOVUS_NIC=<model>` | `scripts/run.sh:57–59` | 切换网卡模型 |
-| `NUOMI_DEBUG`（主机 C 工具链） | `user/Nuomi_pl/src/value.c:16` | `[eval]/[apply]/[free]/[FATAL]` 插桩 |
+| `NUOMI_DEBUG`（主机 C 工具链） | `third_party/nuomi_pl/src/value.c:16` | `[eval]/[apply]/[free]/[FATAL]` 插桩 |
 
 ### 13.12 分场景排错流程（按日志逐段收敛）
 

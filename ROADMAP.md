@@ -4,7 +4,7 @@
 
 > 文档版本：v1.0（基于 2026-11-27 工作树全量盘点）
 > 对应规范：Novus OS V1.6 完整技术规范（冻结正式版）、Debug 接口手册内容版本 V1.1
-> 适用平台：x86_64 UEFI；协议：GPLv2；约束：底层全部自研，不引入外部开源项目（Unifont 字形数据为已记录例外）
+> 适用平台：x86_64 UEFI；协议：GPLv2；约束：底层全部自研，不引入外部开源内核/库；外部来源代码与数据集中在 `third_party/` 登记
 >
 > 本文件是对 `arch/`、`kernel/`、`fs/`、`security/`、`graphics/`、`wm/`、`apps/`、`user/`、`tools/`、`scripts/`、`templates/`、`configs/`、`assets/` 与全部 `docs/`、`.trae/specs/`、`.codebuddy/plans/` 逐目录盘点后的统一路线图。它描述**当前真实代码状态**、**已知缺口**与**分阶段落地计划**，不重复规范正文；所有"已完成"结论以源码、冻结格式规范与构建产物为准。
 
@@ -72,7 +72,8 @@ graphics/          NovusDisplay、nvgui 控件、桌面壳层、字体/Unicode/I
 wm/novus-wm/       内核态合成器 + 窗口协议（nwm_proto.h 为协议真源）
 apps/              Rust no_std 用户态运行时、9 个 bin、nsh、Nuomi、devmgr、dwm
 templates/         GUI 应用 / nsh 命令 / Nuomi 脚本模板
-user/              Nuomi_pl 参考实现、cppcc、win32compat、novusd、ssl 证书
+user/              cppcc、win32compat、novusd、ssl 证书
+third_party/       Nuomi C 参考实现、Noto 字体等外部来源代码
 tools/             主机端镜像/打包/签名/生成器 + ci.mk / tools.mk
 scripts/           自检、QEMU 冒烟、安装/生命周期测试、镜像检查、CI 本地入口
 configs/           真正生效的 defconfig（Kconfig 仅声明占位）
@@ -174,7 +175,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 
 - `apps/src/bin/`：`fileman`、`taskman`、`settings`、`netman`、`session`、`setup`、`nsh`、`devmgmt`、`dwm`；另有 `novusd`（来自 `user/novusd`）。
 - `nsh`：35 条内建命令（`ls cd pwd cat echo mkdir rmdir rm cp mv stat env export unset clear help history true false whoami which touch wc head tail tree alias drives mount umount nuomi update novusd run install`）；管道、重定向、`$(...)`、变量、glob、历史、别名、`; && ||`。
-- Nuomi：`apps/src/nuomi.rs` 是 `no_std` 无堆移植（256 KiB arena / 6 KiB 源码 / 约 500 层递归）；`user/Nuomi_pl/` 是带 GC 的宿主 C 参考实现与 NUC 工具链。
+- Nuomi：`apps/src/nuomi.rs` 是 `no_std` 无堆移植（256 KiB arena / 6 KiB 源码 / 约 500 层递归）；`third_party/nuomi_pl/` 是带 GC 的宿主 C 参考实现与 NUC 工具链。
 - cppcc：主机端 Rust C++ 子集编译器，NUC V1.0 / Win64 PE32+ / Linux ELF64 三后端；阶段 2（C++11 核心）进行中。
 - novusd：6 阶段交付（检测核心、Rust 平台层、CLI、隔离、更新、E2E）；设备内能力降级（文件事件/进程追踪/审计/沙盒/argv）。
 - Win32：PE32+ 映射到 `0x50000000`，DIR64 重定位、按名 IAT、32 B syscall thunk；首批 15 个 API + 后续 GUI/ws2_32 原型；注册表持久化。
@@ -234,7 +235,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-F06 | novusd 设备侧 5 项能力降级，缺内核文件事件/审计源/强制沙盒（`NOVUS_PORTING.md:32-51`） | 主动防护弱 | P1/P2 |
 | G-F07 | cppcc 阶段 2/3 未完：类/继承/虚表/模板/多 TU/constexpr/异常/RTTI/new/浮点/STL（`C++11 支持矩阵.md:35-45`） | C++ 生态受限 | P2 |
 | G-F08 | Win32：磁盘 EXE、PE32 32 位、16 位 COM/NE/LE、序号/延迟导入、真实 DLL、TLS、多线程、SEH 未实现（`M9 Win32 兼容层原型.md:32-45,620`） | 原型边界 | P2/P3 |
-| G-F09 | Nuomi 宿主实现缺 HTTP/进程（非 Windows）、ZIP、SHA-1、并发下载、GUI 窗口；宏/模块/异常未实现（`Nuomi_pl/README.md:225-236`） | 语言生态受限 | P2/P3 |
+| G-F09 | Nuomi 宿主实现缺 HTTP/进程（非 Windows）、ZIP、SHA-1、并发下载、GUI 窗口；宏/模块/异常未实现（`third_party/nuomi_pl/README.md:225-236`） | 语言生态受限 | P2/P3 |
 | G-F10 | MicroPython 仅 README 路线图，无源码/构建目标；Mochi 子模块缺失（`CONTRIBUTING.md:51,114,421`） | 规划未落地 | P3 |
 | G-F11 | C++98 STL/异常测试移植：122 个导入 API 仅约 20 个实现，85 个 `msvcrt.dll` 全缺（`C++98 测试程序移植说明.md:13-15`） | 兼容性非常有限 | P3 |
 | G-F12 | Debug 手册声明的 `log_print`/`panic_handler`/运行时 assert/日志持久化均不存在（`Debug 接口手册 V1.0.md:612-619`） | 调试/可靠性能力缺口 | P1 |

@@ -38,7 +38,7 @@
 | **nsh** | Novus Shell | Windowed terminal, 144×26 grid; engine in `apps/src/shell/`; 35 builtins |
 | **nvgui** | Novus GUI widget library | Fixed pool of 192 widgets |
 | **Mini-DWM** | Mini desktop window manager | Surface redirection + software compositing + display syscalls |
-| **Nuomi** | Custom Lisp-like language | Host C reference (`user/Nuomi_pl`) + device-side `no_std` interpreter |
+| **Nuomi** | Custom Lisp-like language | Host C reference (`third_party/nuomi_pl`) + device-side `no_std` interpreter |
 | **cppcc** | C++ subset compiler | Host Rust tool; NUC/PE32+/ELF64 targets |
 | **Mochi** | Another Lisp-like language | Spec only, no `user/mochi` submodule **[spec goal]** |
 | **MicroPython** | User-space Python runtime | Roadmap only, no source **[spec goal]** |

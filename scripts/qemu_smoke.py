@@ -231,8 +231,13 @@ def firmware(name: str, explicit: str | None, qemu: str) -> Path:
         if not path.is_file():
             raise FileNotFoundError(f"firmware does not exist: {path}")
         return path.absolute()
+    env_dir = os.environ.get("OVMF_DIR")
+    env_image = os.environ.get(f"OVMF_{name.upper()}")
+    file_name = "OVMF_CODE_4M.fd" if name == "code" else "OVMF_VARS_4M.fd"
     choices = [
-        Path("/usr/share/OVMF") / ("OVMF_CODE_4M.fd" if name == "code" else "OVMF_VARS_4M.fd"),
+        *([Path(env_image)] if env_image else []),
+        *([Path(env_dir) / file_name] if env_dir else []),
+        Path("/usr/share/OVMF") / file_name,
         Path(qemu).absolute().parent / "share" /
         ("edk2-x86_64-code.fd" if name == "code" else "edk2-i386-vars.fd"),
     ]

@@ -36,6 +36,7 @@ def tracked_sources() -> list[str]:
     skip = {"build", "out", "target"}
     return [
         item for item in result.stdout.split("\0") if item
+        and (ROOT / item).is_file()
         and not any(part in skip for part in Path(item).parts)
     ]
 

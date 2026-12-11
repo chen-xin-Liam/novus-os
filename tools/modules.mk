@@ -39,6 +39,19 @@ ENABLE_apps ?= 1
 ENABLE_win32 ?= 1
 ENABLE_novusd ?= 1
 
+# Declared cross-module prerequisite: kernel/win32.c calls nwm_* and nd_*
+# directly, so the compatibility layer cannot be built without the window
+# manager and graphics modules. Stating it here turns what used to be a
+# link-time accident into an explicit, checked build dependency.
+ifeq ($(ENABLE_win32),1)
+  ifneq ($(ENABLE_wm),1)
+    $(error ENABLE_win32=1 requires ENABLE_wm=1 (kernel/win32.c uses nwm_*))
+  endif
+  ifneq ($(ENABLE_graphics),1)
+    $(error ENABLE_win32=1 requires ENABLE_graphics=1 (kernel/win32.c uses nd_*))
+  endif
+endif
+
 # Module ownership is expressed as an explicit path prefix match. A command
 # line SRC_<module> value replaces that module's source set, which is the
 # supported way to substitute an alternative implementation.

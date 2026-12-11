@@ -2,7 +2,7 @@
 
 **A from-scratch x86_64 UEFI desktop operating system.**
 
-Kernel, filesystem, graphics stack, window manager, executable format, module signing and update system — all self-developed, with no external open-source dependencies. GPLv2.
+Kernel, filesystem, graphics stack, window manager, executable format, module signing and update system are all self-developed. Externally sourced code and data are isolated under `third_party/` (see its README). GPLv2.
 
 <div align="center">
 
@@ -148,7 +148,8 @@ security/      NKM signing, TLS, update verification, CA bundle
 graphics/      NovusDisplay, widgets, desktop, fonts, themes, IME
 wm/novus-wm/   window manager and protocol server
 apps/          Rust no_std built-in apps, nsh, Nuomi
-user/          Nuomi_pl, cppcc, win32compat, novusd
+user/          cppcc, win32compat, novusd
+third_party/   externally sourced code and data (Nuomi C reference, Noto font)
 tools/         host-side image/package/signing/generator tools
 scripts/       self-tests, QEMU tests, image checks, local CI
 docs/          design and frozen format specifications

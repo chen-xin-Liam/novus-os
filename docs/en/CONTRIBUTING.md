@@ -35,7 +35,8 @@ graphics/      NovusDisplay, widgets, desktop, fonts, themes, IME, wallpaper
 wm/novus-wm/   in-kernel compositor and window protocol; nwm_proto.h is truth
 apps/          Rust no_std runtime, built-in apps, nsh, Nuomi
 templates/     GUI app / nsh command / Nuomi script templates
-user/          Nuomi_pl reference, cppcc, win32compat, ssl
+user/          cppcc, win32compat, ssl
+third_party/   externally sourced code (Nuomi C reference, Noto font)
 tools/         host image/package/signing/generator tools + tools.mk
 scripts/       build helpers, image checks, self-tests, QEMU tests
 configs/       effective defconfig
@@ -253,7 +254,7 @@ Hard constraints: NKM needs heap/PMM; NovusFS self-test before AP wake (no secon
 - Paths ≤256 B, I/O ≤4096 B, fd from 3.
 - `ipc_recv` blocking relies on rewinding return RIP by 2 bytes — the `syscall; ret` layout is ABI.
 - Win32 tasks only `SYS_WIN32(40)` and `SYS_EXIT(60)`.
-- `user/Nuomi_pl/include/novus_syscall.h` must stay in sync.
+- `third_party/nuomi_pl/include/novus_syscall.h` must stay in sync.
 
 ### 5.4 Process, memory and stack
 
@@ -339,7 +340,7 @@ Args already expanded (variables/glob/quotes); `MAX_ARGS=40`, word ≤256 B; `st
 
 ### 7.5 Nuomi two implementation lines
 
-- `user/Nuomi_pl/`: host C reference + NUC toolchain with GC; `nuomi -c` only here; language spec in `user/Nuomi_pl/docs/Nuomi语言规范.md`.
+- `third_party/nuomi_pl/`: host C reference + NUC toolchain with GC; `nuomi -c` only here; language spec in `third_party/nuomi_pl/docs/Nuomi语言规范.md`.
 - `apps/src/nuomi.rs`: nsh built-in `no_std`, heapless, libm-free port; `nuomi file.nuomi`, `nuomi -e "(+ 1 2)"`.
 
 Device limits: source 6 KiB, bump arena 256 KiB (128 KiB env reclaimable, no GC), depth `MAX_DEPTH=1500` (~500 calls), 24 args, 24 bindings, 64 literal elements, 1024 B format buffer. Platform differences: no JSON/HTTP/process/window primitives; no `input`, `key` is `nil`; `pow` integer exponent only, `sqrt` self-computed; repeated `cons` in loops exhausts arena.
@@ -421,7 +422,7 @@ Add to Makefile `SRC`/`ASM_SRC`/`INC`; sync Kconfig/defconfig/`#if`/docs; regist
 
 ### 10.4 Add a syscall
 
-Allocate a new number (append only) in `kernel/trap.c`, add to `g_syscalls[]`, implement `sys_*`; copy user pointers page-by-page; sync `user/Nuomi_pl/include/novus_syscall.h` and `apps/src/sys.rs`; add rejection tests for bad input.
+Allocate a new number (append only) in `kernel/trap.c`, add to `g_syscalls[]`, implement `sys_*`; copy user pointers page-by-page; sync `third_party/nuomi_pl/include/novus_syscall.h` and `apps/src/sys.rs`; add rejection tests for bad input.
 
 ### 10.5 Add an IPC port service
 

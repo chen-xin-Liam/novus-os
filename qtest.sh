@@ -1,14 +1,16 @@
 #!/bin/bash
+# shellcheck source=configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configs/host_paths.sh"
 set -e
 cd "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 qemu-img create -f raw /tmp/disk.img 64M >/dev/null 2>&1
-OVMF=/usr/share/OVMF
-CODE=$OVMF/OVMF_CODE_4M.fd
+OVMF="${OVMF_DIR}"
+CODE=${OVMF_CODE}
 VARS=/tmp/ovmf.fd
 # OVMF persists BootOrder in the VARS file; restart from a clean one each run
 # so a failed boot never poisons the next test.
-cp "$OVMF/OVMF_VARS_4M.fd" "$VARS"
+cp "${OVMF_VARS}" "$VARS"
 
 run() {
   local mc="$1" log="$2" extra="$3"

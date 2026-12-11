@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 #
 # Novus OS - end-to-end installer smoke test.
 #
@@ -47,10 +49,10 @@ rm -f "$SERIAL" "$SHOT" "$MON"
 
 # A pristine variable store, so the CD is first in the boot order even if
 # an earlier run left a Novus entry behind.
-cp -f /usr/share/OVMF/OVMF_VARS_4M.fd /tmp/novus-install-vars.fd
+cp -f ${OVMF_VARS} /tmp/novus-install-vars.fd
 
 qemu-system-x86_64 -machine q35 -smp 2 -m 4G \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
     -drive if=pflash,format=raw,file=/tmp/novus-install-vars.fd \
     -cdrom out/novus-live.iso \
     -drive file="$TARGET",if=none,id=target,format=raw \

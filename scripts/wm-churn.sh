@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck source=../configs/host_paths.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../configs/host_paths.sh"
 #
 # Novus OS - M8 application churn test
 #
@@ -69,10 +71,10 @@ else
     BOOT_ARGS=(-drive "format=raw,file=fat:rw:esp")
 fi
 
-[ -f out/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd out/OVMF_VARS.fd
+[ -f out/OVMF_VARS.fd ] || cp ${OVMF_VARS} out/OVMF_VARS.fd
 
 qemu-system-x86_64 -machine q35 -smp 2 -m "$MEM" \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
     -drive if=pflash,format=raw,file=out/OVMF_VARS.fd \
     "${BOOT_ARGS[@]}" \
     -serial "file:$LOG" -no-reboot -display none \

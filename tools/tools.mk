@@ -160,7 +160,7 @@ $(WPKG): tools/wpkg/wpkg.c graphics/wpkg.h | $(TOOLS_OUT)
 
 # novupkg: host-side update package builder (Rust, reuses kernel crypto).
 $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
-            tools/novupkg/Cargo.toml | $(TOOLS_OUT)
+            tools/novupkg/Cargo.toml tools/novupkg/Cargo.lock | $(TOOLS_OUT)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/novupkg && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \
 	$(CARGO) build --quiet
@@ -253,13 +253,13 @@ CPPCC_TO_WIN64   := $(TOOLS_OUT)/cppcc_to_win64$(CPPCC_HOST_SUFFIX)
 CPPCC_TO_LINUX   := $(TOOLS_OUT)/cppcc_to_linux$(CPPCC_HOST_SUFFIX)
 CPPCC_HELLO_SRC  := $(CPPCC_DIR)/examples/hello.cc
 CPPCC_HELLO_NUC  := out/cppcc/hello.nuc
-CPPCC_DEPS       := $(shell find $(CPPCC_DIR) -type f -not -path '$(CPPCC_DIR)/target/*' 2>/dev/null)
+CPPCC_DEPS       := $(shell find $(CPPCC_DIR) -type f -not -path '$(CPPCC_DIR)/target/*' 2>/dev/null | sort)
 
 CPPCC_CABI_DIR        := user/cppcc-cabi
 CPPCC_CABI_TARGET_DIR := $(CURDIR)/build/rust-cppcc-cabi
 CPPCC_CABI_BUILT      := $(if $(filter Windows_NT,$(OS)),$(CPPCC_CABI_TARGET_DIR)/release/cppcc_cabi.lib,$(CPPCC_CABI_TARGET_DIR)/release/libcppcc_cabi.a)
 CPPCC_CABI_OUT        := $(TOOLS_OUT)/$(if $(filter Windows_NT,$(OS)),cppcc_cabi.lib,libcppcc_cabi.a)
-CPPCC_CABI_DEPS       := $(shell find $(CPPCC_CABI_DIR) $(CPPCC_DIR) -type f -not -path '*/target/*' 2>/dev/null)
+CPPCC_CABI_DEPS       := $(shell find $(CPPCC_CABI_DIR) $(CPPCC_DIR) -type f -not -path '*/target/*' 2>/dev/null | sort)
 
 .PHONY: cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools
 cppcc: $(CPPCC)
@@ -400,11 +400,11 @@ endif # MOCHI_PRESENT
 
 novus-img: $(NOVUS_IMG)
 
-# Outline faces committed under assets/fonts are seeded into the user's
+# Outline faces committed under third_party/fonts are seeded into the user's
 # drop folder /Novus/font, where the kernel picks the first one that parses.
 # An empty or absent directory simply leaves the folder empty: dropping a
 # .ttf onto a running system works the same way, it is read on next boot.
-FONT_SRC := $(wildcard assets/fonts/*.ttf assets/fonts/*.otf assets/fonts/*.ttc)
+FONT_SRC := $(sort $(wildcard third_party/fonts/*.ttf third_party/fonts/*.otf third_party/fonts/*.ttc))
 FONT_PUT := $(foreach f,$(FONT_SRC),--put $(f) /Novus/font/$(notdir $(f)))
 # Only the bitmap atlas is seeded, not the outline face as well. With both,
 # mkfsnovus still verified and the mount and font load both worked, but the
@@ -520,7 +520,7 @@ $(ISO_IMG): $(MKISO) $(ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) | out
 # so a 300 MiB installer does not have to fit in the 32 MiB ESP. The running
 # system sees them through its auto-mounted /media/cdrom0 (mountcfg).
 TESTAPP_DIR     ?= testapp
-TESTAPP_SRC     := $(wildcard $(TESTAPP_DIR)/*)
+TESTAPP_SRC     := $(sort $(wildcard $(TESTAPP_DIR)/*))
 TESTAPP_ISO     := out/novus-testapp.iso
 TESTAPP_ESP     := out/esp-testapp.img
 TESTAPP_ESP_MB  ?= 24
