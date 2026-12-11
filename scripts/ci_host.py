@@ -37,6 +37,7 @@ OPTIONAL_SHELL = (
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
+    "ahci-cfis-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
