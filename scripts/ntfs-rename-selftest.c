@@ -159,6 +159,35 @@ static UINT32 listing_ino(const listing_t *l, const char *name) {
   return 0u;
 }
 
+/* Clusters the volume bitmap still reports free. */
+static UINT64 free_clusters(void) {
+  UINT64 n = 0u;
+  UINT64 i;
+  UINT8  b = 0u;
+
+  for (i = 0u; i < fs.cluster_count; i++) {
+    if ((i % 8u) == 0u) {
+      if (ntf_run_read(&fs, fs.bmp_runs, fs.bmp_n_runs, i / 8u, &b, 1u) != 0) {
+        return ~(UINT64)0u;
+      }
+    }
+    if (((b >> (i % 8u)) & 1u) == 0u) {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* A record slot whose in-use flag is clear. */
+static int record_is_free(UINT32 rec) {
+  UINT8 buf[NTFS_RECORD_SIZE];
+
+  if (ntfs_record_read(&fs, rec, buf) != 0) {
+    return 0;
+  }
+  return (ntf_le16(buf + 0x16) & NTFS_REC_IN_USE) == 0u;
+}
+
 int main(void) {
   blkdev_t dev;
   fname_t  fi;
@@ -166,6 +195,8 @@ int main(void) {
   UINT64   size = 0u;
   UINT8    data[8];
   UINT32   f, a, b, c, d, kid, taken, g;
+  UINT32   rep, src, dst, srcd, nkid, full, u, big;
+  UINT64   big0, big1, big2;
 
   memset(&dev, 0, sizeof(dev));
   CHECK(ntfs_format(&fs, &dev, (UINT64)TOTAL_SECTORS * SECTOR) == 0);
@@ -193,12 +224,26 @@ int main(void) {
   CHECK(ntfs_data_read(&fs, f, 0u, data, 5u) == 5);
   CHECK(memcmp(data, "abcde", 5u) == 0);
 
-  /* Renaming to the same name (any case) is a no-op, not a remove + add. */
+  /* Renaming to the exact same name is a no-op: no index or record write. */
+  CHECK(ntfs_rename(&fs, fs.root_record, "new.txt", fs.root_record,
+                    "new.txt") == 0);
+  CHECK(fname_info(&fs, f, &fi) == 0);
+  CHECK(strcmp(fi.name, "new.txt") == 0);
+
+  /* A case-only rename is a real rename. The index collation folds case, so
+   * this used to compare equal to the old name and return success without
+   * touching the record: the stored name kept its old case forever. */
   CHECK(ntfs_rename(&fs, fs.root_record, "new.txt", fs.root_record,
                     "NEW.TXT") == 0);
   CHECK(ntfs_lookup(&fs, fs.root_record, "new.txt") == f);
+  CHECK(ntfs_lookup(&fs, fs.root_record, "NEW.TXT") == f);
   CHECK(fname_info(&fs, f, &fi) == 0);
-  CHECK(strcmp(fi.name, "new.txt") == 0);
+  CHECK(strcmp(fi.name, "NEW.TXT") == 0); /* the old code left "new.txt" */
+  CHECK(fi.parent == fs.root_record);
+  CHECK(fi.size == 5u);
+  memset(&ls, 0, sizeof(ls));
+  CHECK(ntfs_readdir(&fs, fs.root_record, listing_cb, &ls) == 0);
+  CHECK(listing_ino(&ls, "NEW.TXT") == f);
 
   /* ---- 2. cross-parent move of a directory: parent and ".." follow ---- */
   a = ntfs_mkdir(&fs, fs.root_record, "a");
@@ -259,14 +304,91 @@ int main(void) {
   CHECK(ntfs_lookup(&fs, b, "..") == c);
   CHECK(ntfs_lookup(&fs, b, ".") == b);
 
-  /* ---- 5. an occupied target name is refused, source untouched -------- */
-  taken = ntfs_mkdir(&fs, c, "taken");
+  /* ---- 5. an occupied target name is replaced (POSIX rename) ---------- */
+  /* Rename used to refuse any occupied target, so `mv a b` with b present
+   * failed, and every "write a temp file, then move it into place" pattern
+   * (novu's own update apply, editors) could not work. */
+  taken = ntfs_create_with_data(&fs, c, "taken.txt",
+                                (const UINT8 *)"aaaa", 4u);
   CHECK(taken != 0u);
-  CHECK(ntfs_rename(&fs, c, "moved", c, "taken") != 0);
-  CHECK(ntfs_lookup(&fs, c, "moved") == b);
-  CHECK(ntfs_lookup(&fs, c, "taken") == taken);
-  CHECK(fname_info(&fs, b, &fi) == 0);
-  CHECK(strcmp(fi.name, "moved") == 0);
+  rep = ntfs_create_with_data(&fs, c, "rep.txt", (const UINT8 *)"bbbbbb", 6u);
+  CHECK(rep != 0u);
+  CHECK(ntfs_rename(&fs, c, "rep.txt", c, "taken.txt") == 0);
+  CHECK(ntfs_lookup(&fs, c, "rep.txt") == 0u);
+  CHECK(ntfs_lookup(&fs, c, "taken.txt") == rep); /* the source took the name */
+  CHECK(record_is_free(taken));                   /* the old record is gone */
+  CHECK(fname_info(&fs, rep, &fi) == 0);
+  CHECK(strcmp(fi.name, "taken.txt") == 0);
+  CHECK(fi.parent == c);
+  CHECK(fi.size == 6u);
+  memset(data, 0, sizeof(data));
+  CHECK(ntfs_data_read(&fs, rep, 0u, data, 6u) == 6);
+  CHECK(memcmp(data, "bbbbbb", 6u) == 0);
+
+  /* The same replace across directories: the source moves in from "a". */
+  u = ntfs_create_with_data(&fs, a, "src2.txt", (const UINT8 *)"hello", 5u);
+  CHECK(u != 0u);
+  CHECK(ntfs_rename(&fs, a, "src2.txt", c, "taken.txt") == 0);
+  CHECK(ntfs_lookup(&fs, a, "src2.txt") == 0u);
+  CHECK(ntfs_lookup(&fs, c, "taken.txt") == u);
+  CHECK(record_is_free(rep));
+  CHECK(fname_info(&fs, u, &fi) == 0);
+  CHECK(fi.parent == c);
+  CHECK(strcmp(fi.name, "taken.txt") == 0);
+  CHECK(fi.size == 5u);
+  memset(data, 0, sizeof(data));
+  CHECK(ntfs_data_read(&fs, u, 0u, data, 5u) == 5);
+  CHECK(memcmp(data, "hello", 5u) == 0);
+
+  /* The replaced file's clusters go back to the bitmap. */
+  big0 = free_clusters();
+  CHECK(big0 > 100u);
+  big = ntfs_create_with_data(&fs, c, "big_old.bin",
+                              (const UINT8 *)"0123456789abcdef", 16u);
+  CHECK(big != 0u);
+  CHECK(ntfs_data_write(&fs, big, 4000u, (const UINT8 *)"z", 1u) == 1);
+  big1 = free_clusters();
+  CHECK(big1 + 1u == big0); /* the target owns one cluster now */
+  src = ntfs_create_with_data(&fs, c, "big_new.bin", (const UINT8 *)"q", 1u);
+  CHECK(src != 0u);
+  CHECK(ntfs_rename(&fs, c, "big_new.bin", c, "big_old.bin") == 0);
+  CHECK(ntfs_lookup(&fs, c, "big_old.bin") == src);
+  CHECK(record_is_free(big));
+  big2 = free_clusters();
+  CHECK(big2 == big1 + 1u); /* the replaced file handed its cluster back */
+
+  /* An empty directory may be replaced by a directory. */
+  dst = ntfs_mkdir(&fs, c, "emptydst");
+  CHECK(dst != 0u);
+  srcd = ntfs_mkdir(&fs, c, "emptysrc");
+  CHECK(srcd != 0u);
+  CHECK(ntfs_rename(&fs, c, "emptysrc", c, "emptydst") == 0);
+  CHECK(ntfs_lookup(&fs, c, "emptydst") == srcd);
+  CHECK(ntfs_lookup(&fs, c, "emptysrc") == 0u);
+  CHECK(record_is_free(dst));
+  CHECK(ntfs_lookup(&fs, srcd, "..") == c);
+
+  /* A non-empty directory target is refused and nothing moves. */
+  full = ntfs_mkdir(&fs, c, "full");
+  CHECK(full != 0u);
+  nkid = ntfs_create_with_data(&fs, full, "inside.txt",
+                               (const UINT8 *)"x", 1u);
+  CHECK(nkid != 0u);
+  srcd = ntfs_mkdir(&fs, c, "emptysrc2");
+  CHECK(srcd != 0u);
+  CHECK(ntfs_rename(&fs, c, "emptysrc2", c, "full") != 0);
+  CHECK(ntfs_lookup(&fs, c, "emptysrc2") == srcd);
+  CHECK(ntfs_lookup(&fs, c, "full") == full);
+  CHECK(ntfs_lookup(&fs, full, "inside.txt") == nkid);
+
+  /* The kinds have to match: a file does not replace a directory. */
+  CHECK(ntfs_rename(&fs, c, "taken.txt", c, "full") != 0);
+  CHECK(ntfs_rename(&fs, c, "full", c, "taken.txt") != 0);
+  CHECK(ntfs_lookup(&fs, c, "taken.txt") == u);
+  CHECK(ntfs_lookup(&fs, c, "full") == full);
+  CHECK(ntfs_lookup(&fs, full, "inside.txt") == nkid);
+  CHECK(fname_info(&fs, u, &fi) == 0);
+  CHECK(strcmp(fi.name, "taken.txt") == 0);
 
   /* ---- 6. a file moved across directories keeps name, parent and data - */
   g = ntfs_create_with_data(&fs, a, "data.bin", (const UINT8 *)"abcde", 5u);
@@ -289,6 +411,11 @@ int main(void) {
   CHECK(ntfs_lookup(&fs, b, "kid.txt") == kid);
   CHECK(ntfs_lookup(&fs, c, "moved") == b);
   CHECK(ntfs_lookup(&fs, c, "data2.bin") == g);
+  /* The replaced entry is the source record, still, after a remount. */
+  CHECK(ntfs_lookup(&fs, c, "taken.txt") == u);
+  memset(data, 0, sizeof(data));
+  CHECK(ntfs_data_read(&fs, u, 0u, data, 5u) == 5);
+  CHECK(memcmp(data, "hello", 5u) == 0);
   CHECK(fname_info(&fs, b, &fi) == 0);
   CHECK(fi.parent == c);
   CHECK(strcmp(fi.name, "moved") == 0);

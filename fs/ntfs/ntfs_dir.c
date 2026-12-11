@@ -1870,6 +1870,24 @@ static int ntf_name_is_dot(const char *name) {
   return name[0] == '.' && name[1] == '.' && name[2] == '\0';
 }
 
+/* Whether two names are byte-for-byte equal. The index collation folds case,
+ * so "a.txt" and "A.TXT" compare equal there; a rename that only changes case
+ * is still a rename and has to reach the record and the index entry. */
+static int ntf_name_exact(const char *a, const char *b) {
+  UINT32 i = 0u;
+
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  while (a[i] != '\0' || b[i] != '\0') {
+    if (a[i] != b[i]) {
+      return 0;
+    }
+    i++;
+  }
+  return 1;
+}
+
 int ntfs_unlink(ntfs_fs_t *fs, UINT32 dir, const char *name) {
   UINT32 rec = 0u;
   UINT8  buf[NTFS_RECORD_SIZE];
@@ -1930,15 +1948,11 @@ int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
   if (ntf_lookup_rec(fs, olddir, oldname, &rec) != 0 || rec == 0u) {
     return -1;
   }
-  if (olddir == newdir && ntf_name_cmp(fs, oldname, newname) == 0) {
+  /* Comparing with the index collation alone made "a.txt" -> "A.TXT" look
+   * like the name it already has, so the rename returned success and the
+   * stored name kept its old case forever. */
+  if (olddir == newdir && ntf_name_exact(oldname, newname)) {
     return 0; /* already there: no index or record write */
-  }
-  if (ntf_lookup_rec(fs, newdir, newname, &clash) != 0) {
-    return -1;
-  }
-  if (clash != 0u) {
-    kputs("[NTFS] rename: target name already exists\n");
-    return -1;
   }
   if (ntfs_record_read(fs, rec, buf) != 0) {
     return -1;
@@ -1957,12 +1971,42 @@ int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
     }
   }
 
+  /* POSIX rename replaces an existing target. An NTFS index holds one entry
+   * per name, so the target has to go before the new entry can be added: the
+   * kinds must match (a file does not replace a directory and the reverse),
+   * and a directory target has to be empty (ntfs_unlink refuses otherwise). */
+  if (ntf_lookup_rec(fs, newdir, newname, &clash) != 0) {
+    return -1;
+  }
+  if (clash == rec) {
+    clash = 0u; /* case-only change: this is the source's own entry */
+  }
+  if (clash != 0u) {
+    UINT8  cbuf[NTFS_RECORD_SIZE];
+    UINT16 cflags;
+
+    if (ntfs_record_read(fs, clash, cbuf) != 0) {
+      return -1;
+    }
+    cflags = ntf_le16(cbuf + 0x16);
+    if ((UINT8)((cflags & NTFS_REC_DIR) ? 1u : 0u) != is_dir) {
+      kputs("[NTFS] rename: cannot replace an entry of the other type\n");
+      return -1;
+    }
+  }
+
   if (ntf_record_rekey(fs, rec, newdir, newname) != 0) {
     kputs("[NTFS] rename: cannot rewrite the record's FILE_NAME\n");
     return -1;
   }
   if (ntf_index_remove(fs, olddir, oldname) != 0) {
     (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    return -1;
+  }
+  if (clash != 0u && ntfs_unlink(fs, newdir, newname) != 0) {
+    (void)ntf_record_rekey(fs, rec, olddir, oldname);
+    (void)ntf_index_add(fs, olddir, rec, oldname, is_dir, size);
+    kputs("[NTFS] rename: cannot remove the entry being replaced\n");
     return -1;
   }
   if (ntf_index_add(fs, newdir, rec, newname, is_dir, size) != 0) {
