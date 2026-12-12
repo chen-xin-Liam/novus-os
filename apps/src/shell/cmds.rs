@@ -137,10 +137,142 @@ fn lookup_builtin(name: &[u8]) -> Option<Bfn> {
 
 /* ---- builtins ---------------------------------------------------------- */
 
+/* One directory's entries, printed while walking instead of collected into a
+ * fixed 64-slot table: any directory with more than 64 entries used to list
+ * silently short, which makes an install see only part of its directory. The
+ * descriptor is closed before returning so the recursive walk below starts
+ * each level with the whole fd table free. */
+fn ls_list(out: &mut dyn Sink, shown: &str, abs: &[u8], all: bool, long: bool,
+           human: bool, status: &mut i32) {
+    let fd = match fs::opendir(shown) {
+        Some(fd) => fd,
+        None => {
+            puts(out, "ls: ");
+            putb(out, abs);
+            puts(out, ": cannot open\n");
+            *status = 1;
+            return;
+        }
+    };
+    while let Some(Some(e)) = fs::readdir(fd) {
+        let nm = e.name();
+        if !all && nm.as_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        if long {
+            putc(out, if e.mode == fs::MODE_DIR { b'd' } else { b'-' });
+            putc(out, b' ');
+            let mut full = [0u8; PATH_MAX];
+            let fl = join_path(abs, nm.as_bytes(), &mut full);
+            let sz = fs::stat(to_str(&full[..fl]))
+                .map(|s| s.size as u64)
+                .unwrap_or(0);
+            put_size(out, sz, human);
+            putc(out, b' ');
+            putb(out, nm.as_bytes());
+            putc(out, b'\n');
+        } else {
+            putb(out, nm.as_bytes());
+            putc(out, b' ');
+        }
+    }
+    fs::close(fd);
+    if !long {
+        putc(out, b'\n');
+    }
+}
+
+/* How far -R descends. Every level holds one directory descriptor while it
+ * walks its children, and the fd table has 16 slots, so the cap is what keeps
+ * the descent from running the table dry. A deeper tree is reported instead
+ * of quietly cut. */
+const LS_DEPTH_MAX: usize = 6;
+
+/* Descend into every child directory of `abs`. The parent descriptor stays
+ * open for the walk (readdir has no seek, so a second pass over the directory
+ * would be the only alternative) and recursion reuses the same function one
+ * level down. Dot entries are never followed: "." would make the walk stand
+ * still and ".." would climb back into the parent it came from. */
+fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], all: bool,
+           long: bool, human: bool, depth: usize, status: &mut i32) {
+    if depth >= LS_DEPTH_MAX {
+        puts(out, "ls: ");
+        putb(out, disp);
+        puts(out, ": too deep, -R stops here\n");
+        *status = 1;
+        return;
+    }
+    let fd = match fs::opendir(shown) {
+        Some(fd) => fd,
+        None => {
+            puts(out, "ls: ");
+            putb(out, disp);
+            puts(out, ": cannot open\n");
+            *status = 1;
+            return;
+        }
+    };
+    loop {
+        let e = match fs::readdir(fd) {
+            Some(Some(e)) => e,
+            _ => break,
+        };
+        let nm = e.name();
+        let nb = nm.as_bytes();
+        if e.mode != fs::MODE_DIR || nb == b"." || nb == b".." {
+            continue;
+        }
+        let mut full = [0u8; PATH_MAX];
+        let fl = join_path(abs, nb, &mut full);
+        if fl == 0 || fl >= PATH_MAX {
+            puts(out, "ls: ");
+            putb(out, abs);
+            puts(out, ": path too long to recurse\n");
+            *status = 1;
+            continue;
+        }
+        /* Headers keep the operand's own spelling (`x/y:`), the way any
+         * other ls prints them; the absolute path is only what opendir and
+         * stat are given. A run that mixed the two spellings made the same
+         * tree look like two different trees. */
+        let mut dfull = [0u8; PATH_MAX];
+        let mut dl = disp.len();
+        let mut dok = true;
+        if dl > 0 {
+            if dl + 1 > PATH_MAX {
+                dok = false;
+            } else {
+                dfull[..dl].copy_from_slice(disp);
+                if disp[dl - 1] != b'/' {
+                    dfull[dl] = b'/';
+                    dl += 1;
+                }
+            }
+        }
+        if dok {
+            if dl + nb.len() > PATH_MAX {
+                dok = false;
+            } else {
+                dfull[dl..dl + nb.len()].copy_from_slice(nb);
+                dl += nb.len();
+            }
+        }
+        let dpath: &[u8] = if dok { &dfull[..dl] } else { nb };
+        putc(out, b'\n');
+        putb(out, dpath);
+        puts(out, ":\n");
+        ls_list(out, to_str(&full[..fl]), &full[..fl], all, long, human, status);
+        ls_walk(out, to_str(&full[..fl]), &full[..fl], dpath, all, long, human,
+                depth + 1, status);
+    }
+    fs::close(fd);
+}
+
 fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut long = false;
     let mut all = false;
     let mut human = false;
+    let mut recursive = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0;
     let mut opts_done = false;
@@ -168,6 +300,7 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     b'l' => long = true,
                     b'a' => all = true,
                     b'h' => human = true,
+                    b'R' => recursive = true,
                     _ => {
                         /* Silently dropping an unknown switch is worse than
                          * refusing it: `ls -R` listed only the top level and
@@ -219,53 +352,17 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             Some(st) => {
                 if st.mode == fs::MODE_DIR {
-                    if pc > 1 {
+                    /* -R needs a header per directory, and so does any run
+                     * with more than one operand: without it the second
+                     * tree's entries look like the first one's. */
+                    if pc > 1 || recursive {
                         putb(out, paths[pi]);
                         puts(out, ":\n");
                     }
-                    match fs::opendir(ap) {
-                        None => {
-                            puts(out, "ls: ");
-                            putb(out, paths[pi]);
-                            puts(out, ": cannot open\n");
-                            status = 1;
-                        }
-                        Some(fd) => {
-                            /* Print while walking instead of collecting into a
-                             * fixed 64-slot table: any directory with more than
-                             * 64 entries used to list silently short, which
-                             * makes an install see only part of its directory.
-                             * The table also re-copied every name into a 57-byte
-                             * buffer for no reason. The descriptor stays open
-                             * for the whole walk and is closed once at the end
-                             * (the shell's fd table holds only 16 entries). */
-                            while let Some(Some(e)) = fs::readdir(fd) {
-                                let nm = e.name();
-                                if !all && nm.as_bytes().first() == Some(&b'.') {
-                                    continue;
-                                }
-                                if long {
-                                    putc(out, if e.mode == fs::MODE_DIR { b'd' } else { b'-' });
-                                    putc(out, b' ');
-                                    let mut full = [0u8; PATH_MAX];
-                                    let fl = join_path(&abs[..n], nm.as_bytes(), &mut full);
-                                    let sz = fs::stat(to_str(&full[..fl]))
-                                        .map(|s| s.size as u64)
-                                        .unwrap_or(0);
-                                    put_size(out, sz, human);
-                                    putc(out, b' ');
-                                    putb(out, nm.as_bytes());
-                                    putc(out, b'\n');
-                                } else {
-                                    putb(out, nm.as_bytes());
-                                    putc(out, b' ');
-                                }
-                            }
-                            fs::close(fd);
-                            if !long {
-                                putc(out, b'\n');
-                            }
-                        }
+                    ls_list(out, ap, &abs[..n], all, long, human, &mut status);
+                    if recursive {
+                        ls_walk(out, ap, &abs[..n], paths[pi], all, long, human, 0,
+                                &mut status);
                     }
                 } else {
                     if long {
