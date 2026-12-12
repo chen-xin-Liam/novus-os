@@ -245,6 +245,15 @@ typedef struct novusfs_fs {
   UINT64    next_txid;
   UINT64    mtime_counter;
   UINTN     wal_corrupt;         /* 1 == WAL failed checksum verification */
+
+  /* novusfs_dir_lookup() answers 0 both for "no such name" and for "the
+   * directory block could not be read". For a query that is only a lie; for
+   * a *create* it is the difference between "make a new file" and "there is
+   * already a file with this name" - the create would add a second entry for
+   * the same name, leaving the first inode unreachable and a later unlink
+   * unable to make the name go away. The walker raises this flag on every
+   * read failure so creat()/mkdir() can refuse instead of guessing. */
+  UINTN     lookup_err;          /* 1 == last directory walk hit a read error */
 } novusfs_fs_t;
 
 /* The single mounted instance. Returns NULL while nothing is mounted,

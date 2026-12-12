@@ -97,6 +97,8 @@ UINT32 novusfs_dir_lookup(novusfs_fs_t *fs, UINT32 dir_ino,
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &din) != 0) {
+    /* Not "the name is absent": the directory itself could not be read. */
+    fs->lookup_err = 1u;
     return 0;
   }
   if (din.mode != NOVUSFS_IDIR) {
@@ -113,6 +115,8 @@ UINT32 novusfs_dir_lookup(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     if (!have || cached != blk) {
       if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
+        /* The scan stopped before the end: "not found" is not established. */
+        fs->lookup_err = 1u;
         return 0;
       }
       cached = blk;
