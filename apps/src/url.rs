@@ -36,6 +36,120 @@ pub fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
     None
 }
 
+/// Verdicts from `ensure_scheme()`. Two of them are refusals the address bar
+/// reports instead of sending: a scheme this browser cannot fetch, and an
+/// address whose rewrite would not fit the shared buffer.
+pub const SCHEME_AS_IS: u8 = 0; /* already http(s):// or about: */
+pub const SCHEME_ADDED: u8 = 1; /* the scheme was filled in */
+pub const SCHEME_UNKNOWN: u8 = 2; /* another scheme, not fetchable here */
+pub const SCHEME_NOROOM: u8 = 3; /* the rewrite does not fit URL_MAX */
+
+fn starts_ci(b: &[u8], p: &[u8]) -> bool {
+    b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p)
+}
+
+fn is_scheme_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'+' || c == b'-' || c == b'.'
+}
+
+/// Insert `p` at `at`, moving the rest of the address right. `at` is 0 for the
+/// scheme prefix and the end of the scheme for the missing slashes.
+fn shift_in(buf: &mut [u8; URL_MAX], n: usize, at: usize, p: &[u8]) -> (usize, u8) {
+    let dst = at + p.len();
+
+    if dst + (n - at) + 1 > URL_MAX {
+        return (n, SCHEME_NOROOM);
+    }
+    buf.copy_within(at..n, dst);
+    buf[at..dst].copy_from_slice(p);
+    (n + p.len(), SCHEME_ADDED)
+}
+
+/// Rewrite address-bar input in place into something `split_url()` accepts.
+///
+/// The address bar usually does not receive a URL. "example.com/x" and
+/// "10.0.2.2:8000/" both need "http://" in front before anything else can look
+/// at them; "//host/path" needs "http:" in front; and "http:host",
+/// "http:/host" name the very scheme this browser fetches, with the slashes
+/// left out. All three used to be refused: the first two with "type an http://
+/// address" (before this function existed), the last two with "unsupported
+/// scheme - only http and https", for an address that already was http.
+///
+/// The test for "is this a scheme" is RFC 3986 3.1: ALPHA *( ALPHA / DIGIT /
+/// "+" / "-" / "." ) then ':'. That grammar also reads "localhost:8000" as a
+/// scheme, so a colon whose tail is all digits, at most five of them, and ends
+/// the authority (end of string, '/', '?' or '#') is a port: the address is
+/// still a bare host and gets "http://".
+///
+/// A scheme this browser cannot fetch (ftp:, file:, mailto:, data:, ...) is
+/// reported, never quietly turned into http: - swapping the transport changes
+/// what the user asked for.
+pub fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
+    let b = &buf[..n];
+
+    if n == 0 {
+        return (n, SCHEME_AS_IS);
+    }
+    if starts_ci(b, b"about:") {
+        return (n, SCHEME_AS_IS);
+    }
+    /* Scheme-relative: "//host/path" names "the authority of whatever this is
+     * resolved against". A typed address is resolved against nothing, and this
+     * browser's default transport is the plain one, so "http:" is the right
+     * base. Prefixing the whole string with "http://" instead produced
+     * "http:////host/path": its authority is empty, split_url() returned None,
+     * and the user was told the address could not be parsed. */
+    if n >= 2 && b[0] == b'/' && b[1] == b'/' {
+        return shift_in(buf, n, 0, b"http:");
+    }
+    if b[0].is_ascii_alphabetic() {
+        let mut i = 1;
+        while i < n && is_scheme_byte(b[i]) {
+            i += 1;
+        }
+        if i < n && b[i] == b':' {
+            let mut j = i + 1;
+            while j < n && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let ndigits = j - (i + 1);
+            let port_like = ndigits > 0
+                && ndigits <= 5
+                && (j == n || b[j] == b'/' || b[j] == b'?' || b[j] == b'#');
+            if !port_like {
+                let scheme = &b[..i];
+                let fetchable = scheme.eq_ignore_ascii_case(b"http")
+                    || scheme.eq_ignore_ascii_case(b"https");
+                if fetchable {
+                    /* The hierarchical form needs exactly two slashes. Fewer
+                     * are added, more are collapsed: "http:////host/x" is the
+                     * same request as "http://host/x" and nobody types the
+                     * extra ones on purpose. A canonical "http://" is left
+                     * alone, which is what the address bar passes through
+                     * after every load. */
+                    let mut s = i + 1;
+                    while s < n && b[s] == b'/' {
+                        s += 1;
+                    }
+                    let dst = i + 3;
+                    if dst == s {
+                        return (n, SCHEME_AS_IS);
+                    }
+                    if dst + (n - s) + 1 > URL_MAX {
+                        return (n, SCHEME_NOROOM);
+                    }
+                    buf.copy_within(s..n, dst);
+                    buf[i + 1] = b'/';
+                    buf[i + 2] = b'/';
+                    return (dst + (n - s), SCHEME_ADDED);
+                }
+                return (n, SCHEME_UNKNOWN);
+            }
+        }
+    }
+    shift_in(buf, n, 0, b"http://")
+}
+
 /// The scheme a string names, if any, per RFC 3986 3.1: ALPHA followed by
 /// ALPHA / DIGIT / "+" / "-" / "." and then ":". Used to tell "a scheme this
 /// browser cannot fetch" (mailto:, javascript:, ftp:, tel:, data:) apart from

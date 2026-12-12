@@ -15,8 +15,8 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci, strip_scheme, trim_url_space,
-    URL_MAX,
+    ensure_scheme, norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci, strip_scheme,
+    trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -305,56 +305,11 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
  * boundary, so slicing the &str afterwards is safe. */
 /* ---- 地址栏输入的 scheme 补全 -------------------------------------------
  *
- * 地址栏收到的常常不是一个 URL: "example.com/x"、"10.0.2.2:8000/" 都得先补上
- * "http://" 才能进 split_url。此前只有原样带 scheme 的地址能过闸门, 于是最常敲
- * 的两种输入都被 "请输入 http:// 或 https:// 地址" 挡下 - 一台机器明明就在
- * 网络里, 用户却得先知道本浏览器只认哪个前缀。
- *
- * 判断依据是 RFC 3986 3.1 的 scheme 文法: ALPHA *( ALPHA / DIGIT / "+" / "-" /
- * "." ) 后面紧跟 ':'. 这条文法会把 "localhost:8000" 也读成 scheme, 所以再加一条
- * 反向判断: 冒号之后到 (结尾|'/'|'?'|'#') 之间全是数字且不超过 5 位, 那是端口而
- * 不是 scheme, 仍然补 http://. 真正带了别的 scheme (ftp://, file://, mailto:)
- * 的输入不会被猜成 http, 而是明确报"不支持的协议" - 悄悄换传输比拒绝更坏。
+ * 补全规则本身搬到了 apps/src/url.rs 的 ensure_scheme(): 它只处理字节, 不碰
+ * 窗口、网络和分配器, 所以 scripts/browser-url-selftest.rs 能直接编译那份代码,
+ * 把地址栏里真会出现的输入一条条喂进去。留在这里的时候, 唯一能验证的办法是
+ * 启动桌面再用鼠标敲地址, 于是 "//host/path" 这种也就一直没人试过。
  */
-const SCHEME_AS_IS: u8 = 0;   /* 已经带 http(s):// 或 about:, 未改动 */
-const SCHEME_ADDED: u8 = 1;   /* 补上了 http:// */
-const SCHEME_UNKNOWN: u8 = 2; /* 是别的 scheme, 本浏览器不支持 */
-const SCHEME_NOROOM: u8 = 3;  /* 补前缀会超出 URL_MAX */
-
-fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
-    let b = &buf[..n];
-
-    if n == 0 || starts_ci(b, b"https://") || starts_ci(b, b"http://") || starts_ci(b, b"about:") {
-        return (n, SCHEME_AS_IS);
-    }
-    if b[0].is_ascii_alphabetic() {
-        let mut i = 1;
-        while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'+' || b[i] == b'-' || b[i] == b'.') {
-            i += 1;
-        }
-        if i < n && b[i] == b':' {
-            let mut j = i + 1;
-            while j < n && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            let ndigits = j - (i + 1);
-            /* "host:port" 与 "scheme:" 就靠冒号后面这一段区分。 */
-            let port_like = ndigits > 0
-                && ndigits <= 5
-                && (j == n || b[j] == b'/' || b[j] == b'?' || b[j] == b'#');
-            if !port_like {
-                return (n, SCHEME_UNKNOWN);
-            }
-        }
-    }
-    const PREFIX: &[u8] = b"http://";
-    if n + PREFIX.len() >= URL_MAX {
-        return (n, SCHEME_NOROOM);
-    }
-    buf.copy_within(0..n, PREFIX.len());
-    buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    (n + PREFIX.len(), SCHEME_ADDED)
-}
 
 /* A redirect chain is normal on the web (a bare name to a canonical path, an
  * http URL to its https twin), but it must end: a server that points the page
