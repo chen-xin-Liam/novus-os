@@ -199,6 +199,32 @@ void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk) {
   (VOID)bmap_done(fs);
 }
 
+/* Mark `blk` used again, undoing a free that must not stand.
+ *
+ * The only caller is the failure path of an operation that already cleared
+ * the block's owner: when the commit's redo could not be written home, the
+ * inode on the medium still names the block, so handing it to the allocator
+ * would let two files own one block. Returning it to "used" keeps the volume
+ * in the state the caller is told about (the operation failed). */
+int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk) {
+  UINT64 bit, bblk, boff;
+  UINT8 *img;
+
+  if (fs == NULL || !fs->mounted) {
+    return -1;
+  }
+  if (bmap_bit_of(fs, blk, &bit) != 0 ||
+      bmap_locate(fs, bit, &bblk, &boff) != 0) {
+    return -1;
+  }
+  img = bmap_image(fs, bblk);
+  if (img == NULL) {
+    return -1;
+  }
+  img[boff] |= (UINT8)(1u << (bit & 7u));
+  return bmap_done(fs);
+}
+
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
   UINT64 free_cnt = 0;
   UINT64 bit;

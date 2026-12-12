@@ -458,6 +458,16 @@ int main(int argc, char **argv) {
   }
   CHECK(novusfs_unlink(&fs, d, "f3") == 0);
   CHECK(novusfs_unlink(&fs, d, "f7") == 0);
+  /* Emptying a file is the other way blocks go back to the bitmap, and it has
+   * to be as atomic as unlink: the cleared inode and the freed bits reach the
+   * medium in one commit, or a cut between them leaves the volume with a
+   * zero-length file whose blocks nothing will ever hand out again. */
+  {
+    UINT32 t = novusfs_dir_lookup(&fs, d, "f5");
+
+    CHECK(t != 0);
+    CHECK(novusfs_truncate(&fs, t) == 0);
+  }
   novusfs_unmount(&fs);
   record_ops = 0;
   CHECK(nops > 40);
@@ -471,8 +481,8 @@ int main(int argc, char **argv) {
    *    not hand its callers a stale directory block. */
   CHECK(verify_work(1, 1, 1) == 0);
   CHECK(v_files == NFILES - 2);
-  CHECK(v_full == NFILES - 2);
-  CHECK(v_empty == 0);
+  CHECK(v_full == NFILES - 3);   /* f5 was truncated: present but empty */
+  CHECK(v_empty == 1);
 
   /* Debug mode: one cut point with the FS's own serial output visible. */
   if (single_cut >= 0) {

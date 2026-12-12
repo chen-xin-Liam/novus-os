@@ -303,6 +303,59 @@ static void novusfs_free_inode_blocks(novusfs_fs_t *fs,
   kfree(l1);
 }
 
+/* Take back every block an inode mapping names. This is the mirror of the
+ * release above and only runs when a release turned out not to be durable:
+ * the inode on the medium still owns those blocks, so they must not stay on
+ * offer. A block that is already marked used is simply left alone. */
+static void novusfs_inode_reserve(novusfs_fs_t *fs,
+                                  const novusfs_inode_t *in) {
+  UINT64 *l1;
+  UINT32  i;
+  UINT32  j;
+
+  if (fs == NULL || in == NULL) {
+    return;
+  }
+  for (i = 0u; i < NOVUSFS_NDIR; i++) {
+    if (in->dblock[i] != 0u) {
+      (VOID)novusfs_balloc_reserve(fs, in->dblock[i]);
+    }
+  }
+  l1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+  if (l1 == NULL) {
+    return;
+  }
+  if (in->iblk != 0u && novusfs_read_block(fs, in->iblk, l1) == 0) {
+    for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
+      if (l1[i] != 0u) {
+        (VOID)novusfs_balloc_reserve(fs, l1[i]);
+      }
+    }
+    (VOID)novusfs_balloc_reserve(fs, in->iblk);
+  }
+  if (in->diblk != 0u && novusfs_read_block(fs, in->diblk, l1) == 0) {
+    UINT64 *list = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
+
+    if (list != NULL) {
+      memcpy(list, l1, NOVUSFS_BLOCK_SIZE);
+      for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
+        if (list[i] == 0u || novusfs_read_block(fs, list[i], l1) != 0) {
+          continue;
+        }
+        for (j = 0u; j < NOVUSFS_INDIRECT_CNT; j++) {
+          if (l1[j] != 0u) {
+            (VOID)novusfs_balloc_reserve(fs, l1[j]);
+          }
+        }
+        (VOID)novusfs_balloc_reserve(fs, list[i]);
+      }
+      kfree(list);
+    }
+    (VOID)novusfs_balloc_reserve(fs, in->diblk);
+  }
+  kfree(l1);
+}
+
 /* Remove one name from a directory. The change goes through the write
  * ahead log like every other metadata change, so a power cut leaves the
  * directory as it was. */
@@ -1182,7 +1235,9 @@ int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
 int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
   novusfs_inode_t in;
   novusfs_inode_t old;
-  UINT32 freed;
+  novusfs_inode_t drop;
+  novusfs_inode_t back;
+  UINT64 txid;
   UINT32 i;
 
   if (fs == NULL || !fs->mounted) {
@@ -1195,8 +1250,10 @@ int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
     return -1; /* a directory is removed, not emptied */
   }
   /* Keep the mapping that is about to be dropped: it is what the second half
-   * of the operation returns to the bitmap. */
+   * of the operation returns to the bitmap, and what a commit that never
+   * reached the medium has to give back. */
   old = in;
+  drop = in;
   for (i = 0; i < NOVUSFS_NDIR; i++) {
     in.dblock[i] = 0;
   }
@@ -1204,16 +1261,45 @@ int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
   in.diblk = 0;
   in.blocks = 0;
   in.size = 0;
-  if (novusfs_inode_write(fs, &in) != 0) {
-    kputs("[NOVS] truncate: cleared inode not persisted\n");
-    return -1; /* nothing was released, the file is untouched */
+
+  /* Emptying a file is two metadata changes at once - the inode stops naming
+   * the blocks and the bitmap starts offering them again - and the volume
+   * must never show one without the other. Written straight through, a cut
+   * between the two left a zero-length file whose blocks stayed marked used
+   * and could never be allocated again; the allocator, not the file, ended up
+   * owning them.
+   *
+   * Both changes therefore ride one transaction. The cleared inode is staged
+   * first: if that fails nothing has been released and the file is untouched.
+   * The frees only touch the staged bitmap image here, and the commit logs
+   * that image together with the inode before its marker lands, so replay
+   * applies both or neither. */
+  txid = novusfs_wal_begin(fs);
+  if (txid == 0u) {
+    return -1;
   }
-  /* Only now that no name points at them may the blocks go back. A release
-   * that ran first could be undone by a power cut, and the next allocation
-   * would hand a block out while this inode still named it. */
-  freed = novusfs_inode_trim(fs, &old, 0);
-  if (freed != 0u) {
-    (void)novusfs_bmap_sync(fs);
+  if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
+    novusfs_wal_abort(fs, txid);
+    kputs("[NOVS] truncate: cleared inode not staged\n");
+    return -1;
+  }
+  (VOID)novusfs_inode_trim(fs, &drop, 0);
+  if (novusfs_wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] truncate: commit failed\n");
+    return -1;
+  }
+
+  /* A commit whose redo never reached the home block leaves the old inode on
+   * the medium while the bitmap already offers its blocks. That is the one
+   * direction that corrupts data instead of leaking space: the next writer
+   * would take a block this inode still names. Read the inode back and, when
+   * the clear did not land, take the blocks back and fail the call - the file
+   * then really does still hold its bytes and its blocks. */
+  if (novusfs_inode_read(fs, ino, &back) != 0 || back.size != 0 ||
+      back.blocks != 0u || back.iblk != 0u || back.diblk != 0u) {
+    kputs("[NOVS] truncate: clear not durable, blocks taken back\n");
+    novusfs_inode_reserve(fs, &old);
+    return -1;
   }
   return 0;
 }

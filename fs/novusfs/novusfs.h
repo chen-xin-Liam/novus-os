@@ -328,6 +328,10 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs);
 /* Release one data block obtained from novusfs_balloc_alloc(). */
 void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
 
+/* Take a released block back. Used when a change that freed it turned out not
+ * to be durable, so the block still belongs to its old owner. */
+int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk);
+
 /* Number of free data blocks (diagnostics). */
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
 
