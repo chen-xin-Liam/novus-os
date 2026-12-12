@@ -198,6 +198,23 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (fs == NULL || !fs->mounted || name == NULL || name[0] == '\0') {
     return 0;
   }
+  /* One name, one entry. dir_add() happily appends a second record for a name
+   * that is already there, and a lookup that hit a read error answers 0 just
+   * like "absent" - so every caller that checks first and then creates was one
+   * bad read away from a directory holding two entries for one name: the first
+   * inode became unreachable, and unlink() cleared only the second, leaving the
+   * name resolving after a "successful" rm. The walk is repeated here, where it
+   * cannot be skipped, and a failed walk refuses the create instead of
+   * claiming the name is free. */
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, dir_ino, name) != 0u) {
+    kputs("[NOVS] creat: name already exists\n");
+    return 0;
+  }
+  if (fs->lookup_err != 0u) {
+    kputs("[NOVS] creat: directory unreadable, refusing to create\n");
+    return 0;
+  }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IFILE);
   if (ino == 0) {
     kputs("[NOVS] creat: no free inode\n");
@@ -541,6 +558,19 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   UINT64 txid;
 
   if (fs == NULL || !fs->mounted || name == NULL || name[0] == '\0') {
+    return 0;
+  }
+  /* Same rule as creat(): the entry layer accepts duplicates, so the decision
+   * not to make one has to be taken here. A second "d" would hide the first
+   * directory with all of its contents, and rmdir would remove only the empty
+   * one - the tree would look like it refused to go away. */
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, dir_ino, name) != 0u) {
+    kputs("[NOVS] mkdir: name already exists\n");
+    return 0;
+  }
+  if (fs->lookup_err != 0u) {
+    kputs("[NOVS] mkdir: directory unreadable, refusing to create\n");
     return 0;
   }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IDIR);
