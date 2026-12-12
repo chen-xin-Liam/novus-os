@@ -45,6 +45,7 @@ OPTIONAL_SHELL = (
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
     "browser-chunk-selftest.sh",
+    "browser-url-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
@@ -129,4 +130,5 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
