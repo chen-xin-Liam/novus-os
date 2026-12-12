@@ -398,79 +398,308 @@ static int mode_drawable(const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info,
   return 1;
 }
 
-/* What does the display ask for?
- *
- * The EDID block names the preferred timing and whether the link is
- * digital (DP, eDP, HDMI) or analog (VGA). A display without EDID keeps
- * the mode the firmware picked. */
-static void edid_preferred(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle,
-                           UINT32 *w, UINT32 *h, UINT8 *digital) {
-  EFI_GUID                  guid = EFI_EDID_ACTIVE_PROTOCOL_GUID;
-  EFI_EDID_ACTIVE_PROTOCOL *edid = NULL;
-  UINT8                    *d;
+/* ---- EDID and mode choice --------------------------------------------- */
 
-  *w = 0u;
-  *h = 0u;
-  *digital = 0u;
-  if (EFI_ERROR(st->BootServices->HandleProtocol(handle, &guid,
-                                                (VOID **)&edid)) ||
-      edid == 0 || edid->Data == 0) {
-    return;
+/* Installed by some firmware for an output that exists but is not the
+ * active one. A laptop panel usually only carries Active, and a fair number
+ * of 2012-era firmwares carry neither - which is exactly why nothing below
+ * requires EDID to succeed. */
+#define ND_EDID_DISCOVERED_GUID                                          \
+  NOVUS_EFI_GUID(0x1C0C34F6, 0xD380, 0x41FA, 0xA0, 0x49, 0x8A, 0xD0, 0x6C, \
+                 0x1A, 0x66, 0xAA)
+
+typedef struct {
+  UINT32      w;
+  UINT32      h;
+  UINT8       digital;
+  const char *source; /* which protocol answered, for the serial log */
+} nd_pref_t;
+
+/* Byte 54 starts the first 18-byte descriptor. Bytes 56..61 are only a
+ * resolution when that descriptor is a detailed timing: a descriptor with a
+ * zero pixel clock is a monitor name/serial/range block, and reading a
+ * resolution out of it invents a mode (0x0, or 52x68) that matches no GOP
+ * entry. That silent mismatch is why the old exact-match loop could do
+ * nothing at all on a panel whose EDID was readable. */
+static int edid_parse(const UINT8 *d, UINT32 size, nd_pref_t *p) {
+  UINT32 w;
+  UINT32 h;
+
+  if (d == 0 || size < 128u || d[0] != 0x00u || d[1] != 0xFFu ||
+      d[18] != 0x01u) {
+    return 0;
   }
-  d = edid->Data;
-  if (d[0] != 0x00u || d[1] != 0xFFu || d[18] == 0x00u) {
-    return; /* not an EDID block, or no detailed timing descriptor */
+  if (d[54] == 0x00u && d[55] == 0x00u) {
+    return 0;
   }
-  /* Byte 20, bit 7: 1 = digital input, 0 = analog. */
-  *digital = (d[20] & 0x80u) ? 1u : 0u;
-  /* The first detailed timing descriptor starts at byte 54. */
-  *w = (UINT32)d[56] | ((UINT32)(d[58] & 0xF0u) << 4);
-  *h = (UINT32)d[59] | ((UINT32)(d[61] & 0xF0u) << 4);
+  w = (UINT32)d[56] | ((UINT32)(d[58] & 0xF0u) << 4);
+  h = (UINT32)d[59] | ((UINT32)(d[61] & 0xF0u) << 4);
+  if (w < 320u || h < 200u || w > ND_FB_MAX_WIDTH || h > ND_FB_MAX_HEIGHT) {
+    return 0;
+  }
+  p->w = w;
+  p->h = h;
+  /* Byte 20, bit 7: 1 = digital input (DP, eDP, HDMI), 0 = analog. */
+  p->digital = (d[20] & 0x80u) ? 1u : 0u;
+  return 1;
 }
 
-/* Switch the output to the mode the display prefers, when the controller
- * offers one. The firmware's own mode is kept when it does not. */
-static void gop_apply_preferred(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, UINT32 pw,
-                                UINT32 ph) {
-  UINT32 m;
+static int edid_try(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle, EFI_GUID *guid,
+                    const char *source, nd_pref_t *p) {
+  EFI_EDID_ACTIVE_PROTOCOL *edid = NULL;
 
-  if (pw == 0u || ph == 0u || gop->QueryMode == 0) {
+  if (EFI_ERROR(st->BootServices->HandleProtocol(handle, guid,
+                                                (VOID **)&edid)) ||
+      edid == 0 || edid->Data == 0 || edid->Size < 128u) {
+    return 0;
+  }
+  if (!edid_parse(edid->Data, edid->Size, p)) {
+    return 0;
+  }
+  p->source = source;
+  return 1;
+}
+
+/* What does the display ask for? Only a hint: the mode list is what the
+ * output can actually do, and the choice below still works without this. */
+static void edid_preferred(EFI_SYSTEM_TABLE *st, EFI_HANDLE handle,
+                           nd_pref_t *p) {
+  EFI_GUID  active = EFI_EDID_ACTIVE_PROTOCOL_GUID;
+  EFI_GUID  discovered = ND_EDID_DISCOVERED_GUID;
+  nd_pref_t t;
+
+  memset(p, 0, sizeof(*p));
+  p->source = "none";
+  if (edid_try(st, handle, &active, "edid-active", &t)) {
+    *p = t;
     return;
   }
-  /* Already there? SetMode re-initialises the whole scanout (and on
-   * firmware that means a full mode set through the display controller),
-   * which is one of the most expensive calls in the boot stage. The
-   * firmware has usually picked the panel's preferred mode already, so
-   * comparing against the live mode first is the difference between
-   * hundreds of milliseconds and none. */
-  if (gop->Mode != 0 && gop->Mode->Info != 0 &&
-      gop->Mode->Info->HorizontalResolution == pw &&
-      gop->Mode->Info->VerticalResolution == ph) {
-    UINT32 bgr = 0;
-
-    if (mode_drawable(gop->Mode->Info, &bgr)) {
-      return;
-    }
+  if (edid_try(st, handle, &discovered, "edid-discovered", &t)) {
+    *p = t;
+    return;
   }
-  for (m = 0; m < gop->Mode->MaxMode; m++) {
+}
+
+static UINT32 mode_distance(UINT32 w, UINT32 h, UINT32 pw, UINT32 ph) {
+  return (w > pw ? w - pw : pw - w) + (h > ph ? h - ph : ph - h);
+}
+
+/* One line with everything the firmware admits to offering. On a machine
+ * stuck at 640x480 this line alone answers the only question that matters:
+ * did POST leave a better mode unused (our selection bug), or does the
+ * controller genuinely have nothing above the VGA fallback (a native mode
+ * set is the only way out)? */
+static void gop_mode_report(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                            UINT32 out_index) {
+  UINT32 m;
+  UINT32 shown = 0u;
+
+  if (gop->Mode == 0 || gop->QueryMode == 0) {
+    return;
+  }
+  kputs("[ND] output ");
+  kputs_hex(out_index);
+  kputs(" modes(");
+  kputs_hex(gop->Mode->MaxMode);
+  kputs("):");
+  for (m = 0; m < gop->Mode->MaxMode && shown < 24u; m++) {
     UINTN                                size = 0;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
-    UINT32                               bgr = 0;
 
     if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0) {
       continue;
     }
-    if (info->HorizontalResolution != pw || info->VerticalResolution != ph) {
+    kputs(" ");
+    kputs_hex(m);
+    kputs("=");
+    kputs_hex(info->HorizontalResolution);
+    kputs("x");
+    kputs_hex(info->VerticalResolution);
+    if (m == gop->Mode->Mode) {
+      kputs("*");
+    }
+    shown++;
+  }
+  if (shown < gop->Mode->MaxMode) {
+    kputs(" ...");
+  }
+  kputs("\n");
+}
+
+/* Pick the best mode this output offers.
+ *
+ * The firmware's mode at handover is whatever its POST left behind, and on a
+ * machine that could not read the panel EDID at POST that is the VGA
+ * fallback, 640x480. The previous logic switched only when EDID named a
+ * resolution and the list contained that exact one, and its EDID probe was
+ * skipped entirely above 1024x600. A single failed or misparsed EDID read
+ * therefore pinned the desktop at 640x480 for the life of the install even
+ * when 1366x768 sat unused in the list.
+ *
+ * Order now: (1) the mode closest to the display's preferred timing, when
+ * one is known and it is not smaller than what is on screen; (2) otherwise
+ * the largest drawable mode. A switch only happens when it improves on the
+ * current mode, so firmware that already picked the panel mode is left
+ * alone and no mode set is paid for. */
+static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                            const nd_pref_t *pref, UINT32 out_index) {
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *cur;
+  UINT32 best = 0xFFFFFFFFu;
+  UINT32 best_w = 0u;
+  UINT32 best_h = 0u;
+  UINT32 best_dist = 0xFFFFFFFFu;
+  UINT64 best_area = 0u;
+  UINT64 cur_area;
+  UINT32 cur_w;
+  UINT32 cur_h;
+  UINT32 bgr = 0;
+  UINT32 m;
+
+  if (gop->Mode == 0 || gop->Mode->Info == 0 || gop->QueryMode == 0 ||
+      gop->SetMode == 0) {
+    return;
+  }
+  cur = gop->Mode->Info;
+  cur_w = cur->HorizontalResolution;
+  cur_h = cur->VerticalResolution;
+  cur_area = (UINT64)cur_w * (UINT64)cur_h;
+  if (!mode_drawable(cur, &bgr)) {
+    cur_area = 0u; /* not drawable: any drawable mode is an improvement */
+  }
+
+  for (m = 0; m < gop->Mode->MaxMode; m++) {
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+    UINTN                                 size = 0;
+    UINT64                                area;
+    UINT32                                d;
+
+    if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0) {
       continue;
     }
-    if (!mode_drawable(info, &bgr)) {
+    if (info->HorizontalResolution < 320u || info->VerticalResolution < 200u ||
+        info->HorizontalResolution > ND_FB_MAX_WIDTH ||
+        info->VerticalResolution > ND_FB_MAX_HEIGHT ||
+        !mode_drawable(info, &bgr)) {
       continue;
     }
-    if (EFI_ERROR(gop->SetMode(gop, m))) {
+    area = (UINT64)info->HorizontalResolution *
+           (UINT64)info->VerticalResolution;
+    /* A near match to the preferred timing is the panel mode. Anything
+     * further away than 64 lines/pixels is not "the panel at a different
+     * timings", it is a different mode, and size judges it better. */
+    if (pref->w != 0u && pref->h != 0u) {
+      d = mode_distance(info->HorizontalResolution, info->VerticalResolution,
+                        pref->w, pref->h);
+      if (d <= 64u && area >= cur_area &&
+          (d < best_dist || (d == best_dist && area > best_area))) {
+        best_dist = d;
+        best_area = area;
+        best = m;
+        best_w = info->HorizontalResolution;
+        best_h = info->VerticalResolution;
+      }
       continue;
+    }
+    if (area > cur_area && area > best_area) {
+      best_area = area;
+      best = m;
+      best_w = info->HorizontalResolution;
+      best_h = info->VerticalResolution;
+    }
+  }
+
+  if (best_dist == 0xFFFFFFFFu) {
+    /* No preferred timing, or none near enough: fall back to the largest
+     * mode, which is what a list of 640x480/800x600/1024x768/1366x768
+     * needs. Run again because the loop above skipped every entry while a
+     * preference was set. */
+    for (m = 0; m < gop->Mode->MaxMode; m++) {
+      EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+      UINTN                                 size = 0;
+      UINT64                                area;
+
+      if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0 ||
+          !mode_drawable(info, &bgr)) {
+        continue;
+      }
+      if (info->HorizontalResolution > ND_FB_MAX_WIDTH ||
+          info->VerticalResolution > ND_FB_MAX_HEIGHT) {
+        continue;
+      }
+      area = (UINT64)info->HorizontalResolution *
+             (UINT64)info->VerticalResolution;
+      if (area > cur_area && area > best_area) {
+        best_area = area;
+        best = m;
+        best_w = info->HorizontalResolution;
+        best_h = info->VerticalResolution;
+      }
+    }
+  }
+
+  if (best == 0xFFFFFFFFu || best == gop->Mode->Mode) {
+    if (cur_area <= 640u * 480u) {
+      /* The evidence a native mode set needs: the firmware left the VGA
+       * fallback and has nothing better to give. */
+      kputs("[ND] output ");
+      kputs_hex(out_index);
+      kputs(": no mode better than ");
+      kputs_hex(cur_w);
+      kputs("x");
+      kputs_hex(cur_h);
+      kputs(", firmware left its fallback\n");
     }
     return;
   }
+
+  if (EFI_ERROR(gop->SetMode(gop, best))) {
+    kputs("[ND] output ");
+    kputs_hex(out_index);
+    kputs(": SetMode ");
+    kputs_hex(best);
+    kputs(" failed, keeping ");
+    kputs_hex(cur_w);
+    kputs("x");
+    kputs_hex(cur_h);
+    kputs("\n");
+    return;
+  }
+  /* SetMode re-reads the mode block; a firmware that lies about what it
+   * switched to is caught here instead of producing a stretched desktop
+   * nobody can explain. */
+  if (gop->Mode->Info == 0 ||
+      gop->Mode->Info->HorizontalResolution != best_w ||
+      gop->Mode->Info->VerticalResolution != best_h) {
+    kputs("[ND] output ");
+    kputs_hex(out_index);
+    kputs(": SetMode ");
+    kputs_hex(best);
+    kputs(" did not stick\n");
+    return;
+  }
+  kputs("[ND] output ");
+  kputs_hex(out_index);
+  kputs(": mode ");
+  kputs_hex(cur_w);
+  kputs("x");
+  kputs_hex(cur_h);
+  kputs(" -> ");
+  kputs_hex(best_w);
+  kputs("x");
+  kputs_hex(best_h);
+  kputs(" (index ");
+  kputs_hex(best);
+  kputs("/");
+  kputs_hex(gop->Mode->MaxMode);
+  kputs(", ");
+  kputs(pref->source);
+  if (pref->w != 0u) {
+    kputs(" ");
+    kputs_hex(pref->w);
+    kputs("x");
+    kputs_hex(pref->h);
+  }
+  kputs(")\n");
 }
 
 int nd_capture_boot(void *system_table) {
@@ -506,9 +735,7 @@ int nd_capture_boot(void *system_table) {
       EFI_GRAPHICS_OUTPUT_PROTOCOL         *gop = NULL;
       EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info;
       nd_output_t *o = &g_outputs[count];
-      UINT32       pw = 0;
-      UINT32       ph = 0;
-      UINT8        digital = 0;
+      nd_pref_t    pref;
       UINT32       bgr = 0;
       UINT64       size;
 
@@ -517,26 +744,23 @@ int nd_capture_boot(void *system_table) {
           gop == 0 || gop->Mode == 0 || gop->Mode->Info == 0) {
         continue;
       }
-      /* The EDID block only has one job left: naming a better mode than the
-       * one the firmware already picked. A firmware mode of 1024x600 or more
-       * is a panel mode on every machine this has run on, so asking for the
-       * preferred timing there buys nothing and a failed protocol lookup on
-       * some firmwares costs seconds. Ask only when the mode on screen is
-       * clearly the fallback. */
-      if (gop->Mode->Info->HorizontalResolution >= 1024u &&
-          gop->Mode->Info->VerticalResolution >= 600u) {
-        pw = 0u;
-        ph = 0u;
-      } else {
-        edid_preferred(st, handles[i], &pw, &ph, &digital);
-      }
+      /* What the firmware admits to offering, always - this is the line a
+       * machine stuck at 640x480 is diagnosed from. Asking for it costs one
+       * QueryMode per entry and no mode set. */
+      gop_mode_report(gop, count);
+      /* EDID only refines the choice between modes of similar size; it is
+       * no longer the gate that decides whether a better mode is used at
+       * all. Probing it unconditionally is also what makes a panel whose
+       * post-1024x600 firmware mode was stretched to the wrong timing get
+       * its native mode back. */
+      edid_preferred(st, handles[i], &pref);
       if (count == 0u) {
         cap_ms("edid probe", t_step);
       }
       t_step = cap_now();
-      gop_apply_preferred(gop, pw, ph);
+      gop_choose_mode(gop, &pref, count);
       if (count == 0u) {
-        cap_ms("apply preferred", t_step);
+        cap_ms("mode choose", t_step);
       }
       t_step = cap_now();
 
@@ -560,13 +784,13 @@ int nd_capture_boot(void *system_table) {
 
       o->available = 1;
       o->bgr = (UINT8)bgr;
-      o->digital = digital;
+      o->digital = pref.digital;
       o->primary = (count == 0u) ? 1u : 0u;
       o->width = info->HorizontalResolution;
       o->height = info->VerticalResolution;
       o->pitch = info->PixelsPerScanLine;
-      o->pref_width = pw;
-      o->pref_height = ph;
+      o->pref_width = pref.w;
+      o->pref_height = pref.h;
       o->fb_phys = gop->Mode->FrameBufferBase;
       o->fb_size = (UINT32)size;
       count++;
