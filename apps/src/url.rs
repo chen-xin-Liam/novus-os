@@ -386,6 +386,327 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     Some((host, path, port, tls))
 }
 
+/* ---- IDN: a host name typed in its own script ---------------------------
+ *
+ * DNS and the Host header carry ASCII only. A name typed the way it is written
+ * ("中文.example") therefore has to become its punycode form (RFC 3492) before
+ * the request is built; without that the resolver is asked for a machine whose
+ * name is a UTF-8 byte string, the answer is NXDOMAIN, and the bar blames the
+ * user for an address that is perfectly ordinary everywhere else.
+ *
+ * The mapping is the plain one on purpose: labels split on '.', ASCII letters
+ * fold to lower case, ASCII-only labels pass through after a character check
+ * (LDH: letters, digits, hyphen, and no hyphen at either end), and any label
+ * carrying a non-ASCII code point is encoded behind "xn--". Unicode case
+ * folding and NFC normalisation are not done - a name that needs them gets the
+ * punycode of exactly what was typed, which resolves whenever the typed form
+ * is the registered one, and fails visibly instead of quietly pointing at a
+ * different host. */
+
+const PUNY_BASE: u64 = 36;
+const PUNY_TMIN: u64 = 1;
+const PUNY_TMAX: u64 = 26;
+const PUNY_SKEW: u64 = 38;
+const PUNY_DAMP: u64 = 700;
+const PUNY_INITIAL_BIAS: u64 = 72;
+const PUNY_INITIAL_N: u64 = 0x80;
+const HOST_LABEL_MAX: usize = 63;
+const HOST_NAME_MAX: usize = 253;
+
+fn puny_digit(d: u64) -> u8 {
+    if d < 26 {
+        b'a' + d as u8
+    } else {
+        b'0' + (d - 26) as u8
+    }
+}
+
+/* RFC 3492 6.1: the bias adaptation after one code point was written. */
+fn puny_adapt(mut delta: u64, numpoints: u64, first: bool) -> u64 {
+    delta = if first { delta / PUNY_DAMP } else { delta / 2 };
+    delta += delta / numpoints;
+    let mut k = 0u64;
+    while delta > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2 {
+        delta /= PUNY_BASE - PUNY_TMIN;
+        k += PUNY_BASE;
+    }
+    k + ((PUNY_BASE - PUNY_TMIN + 1) * delta) / (delta + PUNY_SKEW)
+}
+
+/// RFC 3492 6.3 encoding of one label, without the "xn--" prefix.
+fn punycode(label: &str, out: &mut [u8]) -> Option<usize> {
+    let mut cps = [0u32; 64];
+    let mut ncp = 0usize;
+    for ch in label.chars() {
+        if ncp >= cps.len() {
+            return None;
+        }
+        cps[ncp] = ch as u32;
+        ncp += 1;
+    }
+    if ncp == 0 {
+        return None;
+    }
+    let mut o = 0usize;
+    let mut basic = 0usize;
+    for i in 0..ncp {
+        let c = cps[i];
+        if c < 0x80 {
+            let b = c as u8;
+            let l = if b.is_ascii_uppercase() { b + 32 } else { b };
+            if !(l.is_ascii_lowercase() || l.is_ascii_digit() || l == b'-') {
+                return None;
+            }
+            if o >= out.len() {
+                return None;
+            }
+            out[o] = l;
+            o += 1;
+            basic += 1;
+        }
+    }
+    if basic > 0 {
+        if o >= out.len() {
+            return None;
+        }
+        out[o] = b'-';
+        o += 1;
+    }
+    let mut n = PUNY_INITIAL_N;
+    let mut delta = 0u64;
+    let mut bias = PUNY_INITIAL_BIAS;
+    let mut h = basic;
+    while h < ncp {
+        let mut m = u64::MAX;
+        for i in 0..ncp {
+            let c = cps[i] as u64;
+            if c >= n && c < m {
+                m = c;
+            }
+        }
+        if m == u64::MAX {
+            return None;
+        }
+        delta += (m - n) * (h as u64 + 1);
+        n = m;
+        for i in 0..ncp {
+            let c = cps[i] as u64;
+            if c < n {
+                delta += 1;
+            } else if c == n {
+                let mut q = delta;
+                let mut k = PUNY_BASE;
+                loop {
+                    let t = if k <= bias + PUNY_TMIN {
+                        PUNY_TMIN
+                    } else if k >= bias + PUNY_TMAX {
+                        PUNY_TMAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    if o >= out.len() {
+                        return None;
+                    }
+                    out[o] = puny_digit(t + (q - t) % (PUNY_BASE - t));
+                    o += 1;
+                    q = (q - t) / (PUNY_BASE - t);
+                    k += PUNY_BASE;
+                }
+                if o >= out.len() {
+                    return None;
+                }
+                out[o] = puny_digit(q);
+                o += 1;
+                bias = puny_adapt(delta, h as u64 + 1, h == basic);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(o)
+}
+
+/// One label in wire form: ASCII labels are lower-cased and checked, anything
+/// else becomes "xn--" plus its punycode. None when the label cannot be a host
+/// label at all (bad character, empty, hyphen at an end, longer than 63 bytes).
+fn ascii_label(label: &str, out: &mut [u8]) -> Option<usize> {
+    if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+        return None;
+    }
+    let nonascii = label.chars().any(|ch| (ch as u32) >= 0x80);
+    if !nonascii {
+        let mut n = 0usize;
+        for b in label.bytes() {
+            let l = if b.is_ascii_uppercase() { b + 32 } else { b };
+            if !(l.is_ascii_lowercase() || l.is_ascii_digit() || l == b'-') {
+                return None;
+            }
+            if n >= out.len() {
+                return None;
+            }
+            out[n] = l;
+            n += 1;
+        }
+        if n > HOST_LABEL_MAX || out[0] == b'-' || out[n - 1] == b'-' {
+            return None;
+        }
+        return Some(n);
+    }
+    let mut enc = [0u8; 64];
+    let m = punycode(label, &mut enc)?;
+    if m + 4 > HOST_LABEL_MAX || m + 4 > out.len() {
+        return None;
+    }
+    out[..4].copy_from_slice(b"xn--");
+    out[4..4 + m].copy_from_slice(&enc[..m]);
+    Some(m + 4)
+}
+
+/// Map a host name to the ASCII form DNS and the Host header carry. Labels are
+/// split on the ASCII dot and on the three full-width dots a Chinese keyboard
+/// produces (U+3002, U+FF0E, U+FF61); a single trailing dot is kept, because it
+/// names the root rather than an empty label.
+pub fn ascii_host(host: &str, out: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut label_start = 0usize;
+    let mut have_label = false;
+    let mut pos = 0usize;
+
+    while pos <= host.len() {
+        let mut sep_len = 0usize;
+        if pos < host.len() {
+            let ch = host[pos..].chars().next()?;
+            if ch == '.' || ch == '\u{3002}' || ch == '\u{ff0e}' || ch == '\u{ff61}' {
+                sep_len = ch.len_utf8();
+            }
+        }
+        if sep_len != 0 || pos == host.len() {
+            let lab = &host[label_start..pos];
+            if lab.is_empty() {
+                if pos == host.len() && have_label {
+                    if n >= out.len() {
+                        return None;
+                    }
+                    out[n] = b'.';
+                    n += 1;
+                    break;
+                }
+                return None;
+            }
+            let mut lb = [0u8; 68];
+            let ln = ascii_label(lab, &mut lb)?;
+            if n + ln > out.len() {
+                return None;
+            }
+            out[n..n + ln].copy_from_slice(&lb[..ln]);
+            n += ln;
+            have_label = true;
+            if pos == host.len() {
+                break;
+            }
+            if pos + sep_len == host.len() {
+                if n >= out.len() {
+                    return None;
+                }
+                out[n] = b'.';
+                n += 1;
+                break;
+            }
+            if n >= out.len() {
+                return None;
+            }
+            out[n] = b'.';
+            n += 1;
+            label_start = pos + sep_len;
+            pos = label_start;
+            continue;
+        }
+        pos += host[pos..].chars().next()?.len_utf8();
+    }
+    if !have_label || n > HOST_NAME_MAX {
+        return None;
+    }
+    Some(n)
+}
+
+/// Rewrite the host of an absolute URL to its ASCII form, in place: userinfo and
+/// port stay, an IPv6 literal is left alone (it is ASCII by construction), and
+/// a URL without "//" is returned untouched. None when the host cannot be
+/// written as ASCII or the result no longer fits URL_MAX.
+pub fn ascii_url(buf: &mut [u8; URL_MAX], n: usize) -> Option<usize> {
+    let n = if n > URL_MAX { URL_MAX } else { n };
+    let mut sep = 0usize;
+    let mut found = false;
+
+    while sep + 3 <= n {
+        if buf[sep] == b':' && buf[sep + 1] == b'/' && buf[sep + 2] == b'/' {
+            found = true;
+            break;
+        }
+        sep += 1;
+    }
+    if !found {
+        return Some(n);
+    }
+    let a = sep + 3;
+    let mut e = a;
+    while e < n && buf[e] != b'/' && buf[e] != b'?' && buf[e] != b'#' {
+        e += 1;
+    }
+    if a >= e {
+        return Some(n);
+    }
+    let mut hs = a;
+    for i in a..e {
+        if buf[i] == b'@' {
+            hs = i + 1;
+        }
+    }
+    if hs >= e {
+        return None;
+    }
+    if buf[hs] == b'[' {
+        return Some(n); /* IPv6 literal */
+    }
+    let mut he = e;
+    for i in (hs..e).rev() {
+        if buf[i] == b':' {
+            let mut port = e > i + 1;
+            for j in i + 1..e {
+                if !buf[j].is_ascii_digit() {
+                    port = false;
+                    break;
+                }
+            }
+            if port {
+                he = i;
+            }
+            break;
+        }
+    }
+    let host = core::str::from_utf8(&buf[hs..he]).ok()?;
+    let mut hb = [0u8; 260];
+    let hn = ascii_host(host, &mut hb)?;
+    if he - hs == hn && buf[hs..he] == hb[..hn] {
+        return Some(n);
+    }
+    if hs + hn + (n - he) > URL_MAX {
+        return None;
+    }
+    let mut out = [0u8; URL_MAX];
+    out[..hs].copy_from_slice(&buf[..hs]);
+    out[hs..hs + hn].copy_from_slice(&hb[..hn]);
+    out[hs + hn..hs + hn + (n - he)].copy_from_slice(&buf[he..n]);
+    let len = hs + hn + (n - he);
+    buf[..len].copy_from_slice(&out[..len]);
+    Some(len)
+}
+
 /* `..` and `.` only count as segments when they end at a '/' or at the end of
  * the path (RFC 3986 5.2.4), so "/a/..b" and "a..b" are ordinary names. The
  * helpers below work on bytes inside `buf` because the path is folded in

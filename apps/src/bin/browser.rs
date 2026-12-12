@@ -15,8 +15,8 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of, search_url,
-    split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM,
+    ascii_url, ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of,
+    search_url, split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM,
     SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
@@ -1139,6 +1139,23 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     /* A typed address can carry dot segments too ("http://h/a/../b"), and the
      * address bar must end up showing what was fetched. */
     un = norm_url(&mut ubuf, un);
+    /* A host name typed the way it is written ("中文.example") cannot go on the
+     * wire as UTF-8: DNS and the Host header carry ASCII, so it becomes its
+     * punycode form here, after the address is final and before any request is
+     * built. The bar keeps what the user typed; only the request changes. */
+    match ascii_url(&mut ubuf, un) {
+        Some(k) => un = k,
+        None => {
+            p.ok = false;
+            p.status = ui::l(
+                "域名无法转换为 ASCII",
+                "Host name is not encodable as ASCII",
+            );
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
+        }
+    }
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
 
     p.scroll = 0;
@@ -1227,10 +1244,33 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         if c >= 300 && c < 400 && hops < MAX_REDIRECTS {
             let mut nbuf = [0u8; URL_MAX];
             let mut next: Option<usize> = None;
+            let mut bad_host = false;
 
             if let Some(loc) = head_value(&buf[..got], b"location:") {
                 if let Ok(l) = core::str::from_utf8(loc) {
                     next = resolve_url(url, l, &mut nbuf);
+                    /* A Location can name a host in its own script as well, so
+                     * the same mapping runs here: otherwise one redirect takes
+                     * the request back to a UTF-8 host name. */
+                    if let Some(n) = next {
+                        match ascii_url(&mut nbuf, n) {
+                            Some(k) => next = Some(k),
+                            None => {
+                                next = None;
+                                bad_host = true;
+                            }
+                        }
+                    }
+                    if bad_host {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "重定向到的域名无法转换为 ASCII",
+                            "Redirect host is not encodable as ASCII",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    }
                     /* A redirect to a scheme this browser cannot fetch is a
                      * definite stop, not a page to render: the stub body of a
                      * 302 says nothing, and rendering it put the user on a

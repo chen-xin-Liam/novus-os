@@ -157,6 +157,23 @@ impl Runner {
             );
         }
     }
+
+    /// 主机名 ASCII 化（IDN）：整条地址进，整条地址出，None = 这个主机名
+    /// 写不成 ASCII（或转换后放不进 URL_MAX）。
+    fn idn(&mut self, name: &str, raw: &str, want: Option<&str>) {
+        let mut buf = [0u8; URL_MAX];
+        let b = raw.as_bytes();
+        assert!(b.len() <= URL_MAX, "test url does not fit URL_MAX");
+        buf[..b.len()].copy_from_slice(b);
+        let got = url::ascii_url(&mut buf, b.len())
+            .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned());
+        self.checks += 1;
+        let want = want.map(|s| s.to_string());
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: ascii_url({:?}) = {:?}, want {:?}", name, raw, got, want);
+        }
+    }
 }
 
 /// 旧实现的补全判定（从 bin/browser.rs 原样搬来，做反证用）：带 http(s):// 或
@@ -570,6 +587,55 @@ fn main() {
     r.tag("empty value", " href=\"\"", Some(""));
     r.tag("wrapped value", " href=\"/a\n/b\"", Some("/a/b"));
     r.tag("followed by attr", " href=/a/b class=x", Some("/a/b"));
+
+    /* ---- IDN：主机名按书写形式输入，上线路的必须是 ASCII ------------------
+     * DNS 和 Host 头只认 ASCII。以前 "http://中文.example/" 被原样当主机名
+     * 交给解析器：查的是一个 UTF-8 字节串，结果 NXDOMAIN，界面上写"连接失败"，
+     * 而地址本身在别的浏览器里是好的。punycode 向量取自 RFC 3492 第 7.1 节和
+     * Python 的 punycode 编解码器（同一算法的独立实现）。 */
+    r.idn("chinese label", "http://中文.example/", Some("http://xn--fiq228c.example/"));
+    r.idn("german label", "http://bücher.example/", Some("http://xn--bcher-kva.example/"));
+    /* RFC 3492 7.1 (B): 他们为什么不说中文 */
+    r.idn("rfc3492 sample B", "http://他们为什么不说中文.example/",
+          Some("http://xn--ihqwcrb4cv8a8dqg056pqjye.example/"));
+    r.idn("two non-ascii labels", "http://例え.テスト/",
+          Some("http://xn--r8jz45g.xn--zckzah/"));
+    r.idn("umlaut", "http://münchen.example/", Some("http://xn--mnchen-3ya.example/"));
+    /* RFC 3492 7.1 (J)。RFC 的原文保留基础码点的大小写（"Tisaoh...Vit-"），
+     * 而 IDNA 的 ToASCII 先折叠成小写，所以这里跟 Python 的 idna 编解码器对：
+     * xn--tisaohkhngthchnitingvit-kjcr8268qyxafd2f1b9g。 */
+    r.idn("rfc3492 sample J", "http://TạisaohọkhôngthểchỉnóitiếngViệt.example/",
+          Some("http://xn--tisaohkhngthchnitingvit-kjcr8268qyxafd2f1b9g.example/"));
+    r.idn("mixed case basic", "http://Bücher.example/", Some("http://xn--bcher-kva.example/"));
+    r.idn("ascii and non-ascii", "http://Ab中文.example/", Some("http://xn--ab-ry2cs33g.example/"));
+    /* 中文键盘打出来的句号也是分隔符（IDNA 的三个点号），否则整条会被当成一个
+     * 标签，编码出来的名字没人注册。 */
+    r.idn("ideographic full stop", "http://中文。example/", Some("http://xn--fiq228c.example/"));
+    r.idn("fullwidth full stop", "http://中文．example/", Some("http://xn--fiq228c.example/"));
+    r.idn("halfwidth ideographic full stop", "http://中文｡example/",
+          Some("http://xn--fiq228c.example/"));
+    /* 根点保留，它指向根而不是一个空标签。 */
+    r.idn("trailing root dot", "http://中文.example./", Some("http://xn--fiq228c.example./"));
+    /* ASCII 主机一律小写（DNS 大小写不敏感，Host 也该是规范形式），路径和查询
+     * 一个字节都不动。 */
+    r.idn("ascii host lowercased", "HTTP://WWW.Example.COM/Path?Q=1",
+          Some("HTTP://www.example.com/Path?Q=1"));
+    r.idn("port kept", "http://中文.example:8080/a?b=1",
+          Some("http://xn--fiq228c.example:8080/a?b=1"));
+    r.idn("userinfo kept", "http://user:pw@中文.example/x",
+          Some("http://user:pw@xn--fiq228c.example/x"));
+    /* 已经是 ASCII（含已经写好的 punycode）就一个字节不改。 */
+    r.idn("punycode already", "http://xn--fiq228c.example/", Some("http://xn--fiq228c.example/"));
+    r.idn("ipv6 literal", "http://[::1]:80/x", Some("http://[::1]:80/x"));
+    r.idn("about page", "about:novus", Some("about:novus"));
+    /* 写不成主机名的名字明确拒绝，不猜一个相近的：空格、超长标签、破折号在
+     * 两端、中间的空标签、编码后超过 63 字节的标签。 */
+    r.idn("space in host", "http://中文 example/", None);
+    r.idn("label of 64 ascii", &format!("http://{}.example/", "a".repeat(64)), None);
+    r.idn("leading hyphen", "http://-a.example/", None);
+    r.idn("trailing hyphen", "http://a-.example/", None);
+    r.idn("empty middle label", "http://a..b/", None);
+    r.idn("punycode longer than 63", &format!("http://{}.example/", "日".repeat(60)), None);
 
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;
