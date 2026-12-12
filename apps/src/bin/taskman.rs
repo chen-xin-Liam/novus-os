@@ -303,33 +303,101 @@ fn draw_performance(
     count: usize,
     head: usize,
     cpu: u32,
+    mem_used_kb: u32,
+    mem_total_kb: u32,
+    disk_kb: u32,
+    net_kb: u32,
     accent: u32,
 ) {
-    w.text(ui::px(128), ui::px(42), ui::text(), "CPU 使用率");
-    let x = ui::px(128);
-    let y = ui::px(62);
-    let width = ui::cw() - ui::px(154);
-    let height = ui::px(296);
-    w.fill(x, y, width, height, ui::row_bg());
+    let x0 = ui::px(128);
+    let panel_w = ui::cw() - ui::px(154);
+
+    /* CPU 主图面板。 */
+    w.text(x0, ui::px(16), ui::text(), "CPU 使用率");
+    let mut cb = ui::Buf::new();
+    cb.num(cpu).s("%");
+    w.text(x0 + panel_w - ui::px(60), ui::px(16), ui::dim(), cb.str());
+    let py = ui::px(40);
+    let ph = ui::px(264);
+    w.fill(x0, py, panel_w, ph, ui::row_bg());
     for i in 0..=4 {
-        let gy = y + (height - 1) * i / 4;
-        w.shape(wm::OP_HLINE, x, gy, width, 1, ui::line());
+        let gy = py + (ph - 1) * i / 4;
+        w.shape(wm::OP_HLINE, x0, gy, panel_w, 1, ui::line());
     }
-    let visible = count.min(27);
+    let visible = count.min(GRAPH_SAMPLES);
     for i in 0..visible {
         let sample_offset = if visible <= 1 { 0 } else {
             i * count.min(GRAPH_SAMPLES).saturating_sub(1) / (visible - 1)
         };
         let index = (head + GRAPH_SAMPLES - count.min(GRAPH_SAMPLES) + sample_offset) % GRAPH_SAMPLES;
         let value = history[index] as i16;
-        let bar_h = (height - ui::px(10)) * value / 100;
-        let bx = x + ui::px(4) + i as i16 * (width - ui::px(8)) / visible.max(1) as i16;
-        w.fill(bx, y + height - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
+        let bar_h = (ph - ui::px(10)) * value / 100;
+        let bx = x0 + ui::px(4) + i as i16 * (panel_w - ui::px(8)) / visible.max(1) as i16;
+        w.fill(bx, py + ph - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
     }
-    let mut line = ui::Buf::new();
-    line.s("当前 ").num(cpu).s("%     历史采样");
-    w.text(ui::px(128), ui::px(390), ui::text(), line.str());
-    w.text(ui::px(128), ui::px(410), ui::dim(), "CPU 占用按采样周期内非 idle 任务 tick 计算");
+
+    /* 资源三卡：内存 / 磁盘 / 网络。 */
+    let gap = ui::px(10);
+    let card_w = (panel_w - 2 * gap) / 3;
+    let card_y = ui::px(312);
+    let card_h = ui::px(102);
+    let card_x = [x0, x0 + card_w + gap, x0 + 2 * (card_w + gap)];
+
+    let mem_pct = if mem_total_kb > 0 {
+        mem_used_kb.min(mem_total_kb) * 100 / mem_total_kb
+    } else {
+        0
+    };
+    let disk_pct = (disk_kb / 65536).min(100);
+    let net_pct = (net_kb / 65536).min(100);
+
+    /* 卡 1：内存。 */
+    perf_card(w, card_x[0], card_y, card_w, card_h, "内存",
+              mem_used_kb / 1024, mem_total_kb / 1024, mem_pct, accent);
+    /* 卡 2：磁盘（累计读写）。 */
+    perf_card_kb(w, card_x[1], card_y, card_w, card_h, "磁盘", disk_kb, disk_pct, accent);
+    /* 卡 3：网络（累计收发，内核暂记 0）。 */
+    perf_card_kb(w, card_x[2], card_y, card_w, card_h, "网络", net_kb, net_pct, accent);
+}
+
+/* A resource card with a used/total readout and a progress track. */
+fn perf_card(
+    w: &mut wm::Win,
+    x: i16, y: i16, cw: i16, ch: i16,
+    title: &str, used_mb: u32, total_mb: u32, pct: u32, accent: u32,
+) {
+    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
+    w.round_frame(x, y, cw, ch, 8, ui::line());
+    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
+    let mut b = ui::Buf::new();
+    b.num(used_mb).s("/").num(total_mb).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
+    let track_y = y + ch - ui::px(16);
+    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
+    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
+    if fill_w > 0 {
+        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
+    }
+}
+
+/* A resource card showing a cumulative KB counter with a progress track. */
+fn perf_card_kb(
+    w: &mut wm::Win,
+    x: i16, y: i16, cw: i16, ch: i16,
+    title: &str, kb: u32, pct: u32, accent: u32,
+) {
+    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
+    w.round_frame(x, y, cw, ch, 8, ui::line());
+    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
+    let mut b = ui::Buf::new();
+    b.num(kb / 1024).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
+    let track_y = y + ch - ui::px(16);
+    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
+    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
+    if fill_w > 0 {
+        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
+    }
 }
 
 /* ---- run-new-task dialog -------------------------------------------------- */
@@ -377,6 +445,10 @@ fn render(
     history_count: usize,
     history_head: usize,
     cpu: u32,
+    mem_used_kb: u32,
+    mem_total_kb: u32,
+    disk_kb: u32,
+    net_kb: u32,
     dlg_open: bool,
     cmd: &[u8],
     cmd_len: usize,
@@ -391,7 +463,8 @@ fn render(
     if tab == 0 {
         draw_processes(win, rows, n, vis, vis_n, selected, scroll, accent);
     } else {
-        draw_performance(win, history, history_count, history_head, cpu, accent);
+        draw_performance(win, history, history_count, history_head, cpu,
+                         mem_used_kb, mem_total_kb, disk_kb, net_kb, accent);
     }
     if dlg_open {
         draw_dialog(win, cmd, cmd_len);
@@ -504,6 +577,10 @@ pub extern "C" fn _start() -> ! {
     let mut previous = rows;
     let mut previous_uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(0);
     let mut cpu = 0u32;
+    let mut mem_used_kb = 0u32;
+    let mut mem_total_kb = 0u32;
+    let mut disk_kb = 0u32;
+    let mut net_kb = 0u32;
     let mut history = [0u8; GRAPH_SAMPLES];
     let mut history_count = 0usize;
     let mut history_head = 0usize;
@@ -525,8 +602,8 @@ pub extern "C" fn _start() -> ! {
 
     render(
         &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
-        &history, history_count, history_head, cpu, dlg_open, &cmd, cmd_len,
-        &mut menu, accent,
+        &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
+        disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
     );
 
     loop {
@@ -702,15 +779,27 @@ pub extern "C" fn _start() -> ! {
         if idle >= 40 {
             idle = 0;
             let old = previous;
-            let uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(previous_uptime);
+            let stats = sinfo::stats(sys_port);
+            let uptime = stats.as_ref().map(|s| s.uptime).unwrap_or(previous_uptime);
+            mem_total_kb = stats.as_ref().map(|s| s.total_kb as u32).unwrap_or(0);
+            mem_used_kb = stats
+                .as_ref()
+                .map(|s| s.total_kb.saturating_sub(s.free_kb) as u32)
+                .unwrap_or(0);
             let (a, b) = load(sys_port, &mut rows);
             n = a;
             total = b;
             cpu = sample_cpu(&rows, n, &old, uptime.wrapping_sub(previous_uptime));
             previous_uptime = uptime;
+            let mut dk = 0u64;
+            let mut nk = 0u64;
             for i in 0..n {
                 rows[i].cpu_pct = cpu;
+                dk += rows[i].disk_kb as u64;
+                nk += (rows[i].net_rx_kb + rows[i].net_tx_kb) as u64;
             }
+            disk_kb = dk.min(u32::MAX as u64) as u32;
+            net_kb = nk.min(u32::MAX as u64) as u32;
             previous = rows;
             history[history_head] = cpu.min(100) as u8;
             history_head = (history_head + 1) % GRAPH_SAMPLES;
@@ -726,8 +815,8 @@ pub extern "C" fn _start() -> ! {
         if redraw {
             render(
                 &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
-                &history, history_count, history_head, cpu, dlg_open, &cmd, cmd_len,
-                &mut menu, accent,
+                &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
+                disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
             );
             redraw = false;
         }
