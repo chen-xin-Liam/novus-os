@@ -420,11 +420,24 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * between the two leaves the block marked used with nothing pointing at
    * it.  Staging it here makes it one more redo record of this tx. */
   if (novusfs_bmap_commit(fs, txid) != 0) {
-    (void)novusfs_bmap_sync(fs);
+    /* The bitmap never entered the ring, so the commit cannot describe the
+     * change the caller staged. Flushing the image through here used to make
+     * a *freed* block durable while the inode that names it stayed on the
+     * medium untouched - the next allocation would hand that block out. Drop
+     * the cache instead and let the medium answer again. */
+    novusfs_bmap_invalidate(fs);
     fs->wal_active_txid = 0;
     return -1;
   }
   if (wal_append_entry(fs, txid, NOVUSFS_TX_COMMIT, 0, NULL, 0) != 0) {
+    /* The group never got its marker, so nothing in it will ever be replayed.
+     * The staged bitmap image, however, was already logged and marked clean:
+     * left in the cache, the frees (or allocations) this transaction made
+     * would ride the next direct bitmap write and reach the medium although
+     * the inode that explains them never did. Dropping the cache makes the
+     * medium's copy authoritative again - the same state the caller is told
+     * about when it sees the failure. */
+    novusfs_bmap_invalidate(fs);
     fs->wal_active_txid = 0;
     return -1;
   }
@@ -441,6 +454,11 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * "ring empty" would be invisible: recovery would see nothing to replay
    * and accept a half-redone home image. */
   if (novusfs_super_flush(fs) != 0) {
+    /* Same reasoning as above: the marker may be on the medium, but the
+     * superblock still points at the old ring position, so this group will
+     * not be replayed either. The staged bitmap image must not outlive the
+     * transaction that explained it. */
+    novusfs_bmap_invalidate(fs);
     fs->wal_active_txid = 0;
     return -1;
   }
@@ -484,11 +502,15 @@ void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid) {
     if (fs->wal_bytes != 0) {
       fs->sb.wal_write_ptr = fs->wal_tx_start % fs->wal_bytes;
     }
-    /* A block this transaction allocated has no inode pointing at it once
-     * the transaction is dropped.  Writing the staged bitmap through keeps
-     * that block reserved - a leak, but never a double allocation - and
-     * keeps later reads of the bitmap in step with the image on disk. */
-    (void)novusfs_bmap_sync(fs);
+    /* The transaction is being dropped, so none of its bitmap edits may
+     * survive: the whole point of staging the image is that it becomes
+     * durable together with the inode that explains it.  Writing it through
+     * here used to keep an allocated block reserved (a leak), but it also
+     * made a *freed* block durable while the inode that names it stayed on
+     * the medium untouched - and that block would then be handed out again.
+     * Dropping the cache instead leaves the medium's image in charge, which
+     * is exactly the state that matches the untouched inode. */
+    novusfs_bmap_invalidate(fs);
   }
   (VOID)txid;
 }

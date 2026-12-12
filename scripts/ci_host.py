@@ -18,6 +18,7 @@ OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
     "novusfs-crash-selftest.sh",
+    "novusfs-commit-fail-selftest.sh",
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
     "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
     "ext4-blockmap-selftest.sh",

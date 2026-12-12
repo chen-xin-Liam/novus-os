@@ -303,12 +303,15 @@ static void novusfs_free_inode_blocks(novusfs_fs_t *fs,
   kfree(l1);
 }
 
-/* Take back every block an inode mapping names. This is the mirror of the
- * release above and only runs when a release turned out not to be durable:
- * the inode on the medium still owns those blocks, so they must not stay on
- * offer. A block that is already marked used is simply left alone. */
-static void novusfs_inode_reserve(novusfs_fs_t *fs,
-                                  const novusfs_inode_t *in) {
+/* Apply one decision to every block an inode mapping names.
+ *
+ * `release` hands each block back to the bitmap (only when it is still marked
+ * used, so repeating the walk costs nothing); otherwise each block is marked
+ * used again. The walk never modifies the inode, and it reads the indirect
+ * lists from the medium - their bytes stay readable after the release, which
+ * is what makes "release, then take back" possible at all. */
+static void novusfs_inode_map_apply(novusfs_fs_t *fs,
+                                    const novusfs_inode_t *in, int release) {
   UINT64 *l1;
   UINT32  i;
   UINT32  j;
@@ -318,7 +321,13 @@ static void novusfs_inode_reserve(novusfs_fs_t *fs,
   }
   for (i = 0u; i < NOVUSFS_NDIR; i++) {
     if (in->dblock[i] != 0u) {
-      (VOID)novusfs_balloc_reserve(fs, in->dblock[i]);
+      if (release != 0) {
+        if (novusfs_balloc_is_used(fs, in->dblock[i]) == 1) {
+          novusfs_balloc_free(fs, in->dblock[i]);
+        }
+      } else {
+        (VOID)novusfs_balloc_reserve(fs, in->dblock[i]);
+      }
     }
   }
   l1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
@@ -328,10 +337,22 @@ static void novusfs_inode_reserve(novusfs_fs_t *fs,
   if (in->iblk != 0u && novusfs_read_block(fs, in->iblk, l1) == 0) {
     for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
       if (l1[i] != 0u) {
-        (VOID)novusfs_balloc_reserve(fs, l1[i]);
+        if (release != 0) {
+          if (novusfs_balloc_is_used(fs, l1[i]) == 1) {
+            novusfs_balloc_free(fs, l1[i]);
+          }
+        } else {
+          (VOID)novusfs_balloc_reserve(fs, l1[i]);
+        }
       }
     }
-    (VOID)novusfs_balloc_reserve(fs, in->iblk);
+    if (release != 0) {
+      if (novusfs_balloc_is_used(fs, in->iblk) == 1) {
+        novusfs_balloc_free(fs, in->iblk);
+      }
+    } else {
+      (VOID)novusfs_balloc_reserve(fs, in->iblk);
+    }
   }
   if (in->diblk != 0u && novusfs_read_block(fs, in->diblk, l1) == 0) {
     UINT64 *list = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
@@ -344,16 +365,42 @@ static void novusfs_inode_reserve(novusfs_fs_t *fs,
         }
         for (j = 0u; j < NOVUSFS_INDIRECT_CNT; j++) {
           if (l1[j] != 0u) {
-            (VOID)novusfs_balloc_reserve(fs, l1[j]);
+            if (release != 0) {
+              if (novusfs_balloc_is_used(fs, l1[j]) == 1) {
+                novusfs_balloc_free(fs, l1[j]);
+              }
+            } else {
+              (VOID)novusfs_balloc_reserve(fs, l1[j]);
+            }
           }
         }
-        (VOID)novusfs_balloc_reserve(fs, list[i]);
+        if (release != 0) {
+          if (novusfs_balloc_is_used(fs, list[i]) == 1) {
+            novusfs_balloc_free(fs, list[i]);
+          }
+        } else {
+          (VOID)novusfs_balloc_reserve(fs, list[i]);
+        }
       }
       kfree(list);
     }
-    (VOID)novusfs_balloc_reserve(fs, in->diblk);
+    if (release != 0) {
+      if (novusfs_balloc_is_used(fs, in->diblk) == 1) {
+        novusfs_balloc_free(fs, in->diblk);
+      }
+    } else {
+      (VOID)novusfs_balloc_reserve(fs, in->diblk);
+    }
   }
   kfree(l1);
+}
+
+/* Take back every block an inode mapping names. Runs when a release turned
+ * out not to be durable: the inode on the medium still owns those blocks, so
+ * they must not stay on offer. A block already marked used is left alone. */
+static void novusfs_inode_reserve(novusfs_fs_t *fs,
+                                  const novusfs_inode_t *in) {
+  novusfs_inode_map_apply(fs, in, 0);
 }
 
 /* Remove one name from a directory. The change goes through the write
@@ -1285,23 +1332,37 @@ int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
   }
   (VOID)novusfs_inode_trim(fs, &drop, 0);
   if (novusfs_wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] truncate: commit failed\n");
-    return -1;
+    kputs("[NOVS] truncate: commit reported a failure\n");
   }
 
-  /* A commit whose redo never reached the home block leaves the old inode on
-   * the medium while the bitmap already offers its blocks. That is the one
-   * direction that corrupts data instead of leaking space: the next writer
-   * would take a block this inode still names. Read the inode back and, when
-   * the clear did not land, take the blocks back and fail the call - the file
-   * then really does still hold its bytes and its blocks. */
-  if (novusfs_inode_read(fs, ino, &back) != 0 || back.size != 0 ||
-      back.blocks != 0u || back.iblk != 0u || back.diblk != 0u) {
-    kputs("[NOVS] truncate: clear not durable, blocks taken back\n");
-    novusfs_inode_reserve(fs, &old);
+  /* The commit's own answer is not the last word: a failure can come before
+   * the redo (nothing changed, the file is untouched) or after it, in the
+   * bookkeeping flush that follows (the cleared inode is home and only the
+   * ring pointer lagged). What the caller is told has to match what the
+   * volume now holds, so the home inode is read back and decides.
+   *
+   * Cleared: the transaction is on the medium - finish the job by making the
+   * bitmap agree, in case the commit died between the inode redo and the
+   * bitmap redo. The walk only frees bits that are still set, so the normal
+   * path costs no write here.
+   *
+   * Still holding blocks: the bitmap may already be offering them (a commit
+   * that died after the bitmap redo), and that is the one direction that
+   * corrupts data instead of leaking space - the next writer would take a
+   * block this inode still names. Take every block back and fail the call;
+   * the file then really does still hold its bytes and its blocks. */
+  if (novusfs_inode_read(fs, ino, &back) != 0) {
+    kputs("[NOVS] truncate: inode unreadable after commit\n");
     return -1;
   }
-  return 0;
+  if (back.size == 0u && back.blocks == 0u && back.iblk == 0u &&
+      back.diblk == 0u) {
+    novusfs_inode_map_apply(fs, &old, 1);
+    return 0;
+  }
+  kputs("[NOVS] truncate: clear not durable, blocks taken back\n");
+  novusfs_inode_reserve(fs, &old);
+  return -1;
 }
 
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
