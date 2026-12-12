@@ -415,8 +415,20 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
     kputs("\n");
     return -4;
   }
-  if (fs->sync != NULL) {
-    (void)fs->sync(fs);
+  /* The bytes being in the back end's hands is not the file being on the
+   * medium. Every caller of this function is saving something it expects to
+   * survive a power cut (timezone, language, account database, registry, the
+   * update journal), and on NovusFS the commit point is the superblock pair
+   * plus the device flush: the redo is durable but the mount pointer that
+   * makes it visible is not, so a remount would resolve the old version and
+   * the record would be lost even though the write "succeeded". Swallowing
+   * that error was the one place the whole save path could report success
+   * for data it no longer had. -7 says exactly that: written, not durable. */
+  if (fs->sync != NULL && fs->sync(fs) != 0) {
+    kputs("[VFS] write_file: written but the commit flush failed: ");
+    kputs(path);
+    kputs("\n");
+    return -7;
   }
   return 0;
 }

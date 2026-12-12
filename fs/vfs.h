@@ -162,6 +162,14 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path);
 int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len);
 /* Create the missing components of `path` as directories. */
 int vfs_mkdir_path(vfs_fs_t *fs, const char *path);
+/* Make the content of `path` exactly `buf[0..len)` - see the comment above
+ * vfs_read_file for the shrink rule and for -6.
+ *
+ * Returns 0 only when the content also reached the medium: the commit flush
+ * at the end is part of the operation. -7 means the bytes were handed to the
+ * back end but the flush that makes them durable failed (on NovusFS the redo
+ * is in the WAL and the mount pointer is not), so a power cut would lose the
+ * write. Callers must treat -7 as "not saved", not as a partial success. */
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len);
 

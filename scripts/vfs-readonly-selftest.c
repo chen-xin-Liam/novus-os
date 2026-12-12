@@ -34,6 +34,8 @@ static int g_write;
 static int g_unlink;
 static int g_read;
 static int g_rename;
+static int g_sync;
+static int g_sync_fail;
 
 static UINT32 t_lookup(vfs_fs_t *fs, UINT32 dir, const char *name) {
   (void)fs;
@@ -86,6 +88,14 @@ static int t_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   return 0;
 }
 
+/* The commit flush at the end of vfs_write_file(). Counted, and switchable to
+ * failure, so the test can tell "not called" apart from "called and ignored". */
+static int t_sync(vfs_fs_t *fs) {
+  (void)fs;
+  g_sync++;
+  return g_sync_fail != 0 ? -1 : 0;
+}
+
 static int t_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
   (void)fs;
   (void)dir;
@@ -131,6 +141,7 @@ static void fake(vfs_fs_t *v, UINT8 readonly) {  memset(v, 0, sizeof(*v));
   v->stat = t_stat;
   v->unlink = t_unlink;
   v->rename = t_rename;
+  v->sync = t_sync;
 }
 
 static void reset_counts(void) {
@@ -139,6 +150,8 @@ static void reset_counts(void) {
   g_unlink = 0;
   g_read = 0;
   g_rename = 0;
+  g_sync = 0;
+  g_sync_fail = 0;
 }
 
 int main(void) {
@@ -181,6 +194,31 @@ int main(void) {
   fs.rename = NULL;
   CHECK(vfs_rename_path(&fs, "/old.txt", "/new2.txt") == -1); /* op missing */
   fs.rename = t_rename;
+
+  /* ---- the commit flush is part of the write, not a best-effort extra ----
+   * Every caller of vfs_write_file is saving something that has to survive a
+   * power cut. When the flush behind it fails, the bytes may be in the back
+   * end while the commit point that makes them visible is not, so answering 0
+   * told the caller "saved" for a record a remount would not find. */
+  fake(&fs, 0u);
+  reset_counts();
+  CHECK(vfs_write_file(&fs, "/old.txt", "abc", 3u) == 0);
+  CHECK(g_write == 1);
+  CHECK(g_sync == 1); /* the flush really runs on a successful save */
+
+  fake(&fs, 0u);
+  reset_counts();
+  g_sync_fail = 1;
+  CHECK(vfs_write_file(&fs, "/old.txt", "abc", 3u) == -7);
+  CHECK(g_write == 1); /* the bytes did reach the back end ... */
+  CHECK(g_sync == 1);  /* ... and the flush was attempted, not skipped */
+
+  /* A back end with no flush entry has nothing that can fail: unchanged. */
+  fake(&fs, 0u);
+  reset_counts();
+  fs.sync = NULL;
+  CHECK(vfs_write_file(&fs, "/old.txt", "abc", 3u) == 0);
+  CHECK(g_sync == 0);
 
   /* ---- a back end missing an operation must not be called through NULL ---- */
   fake(&fs, 0u);
