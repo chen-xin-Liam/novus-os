@@ -138,6 +138,23 @@ fn main() {
           Some("http://h/a/up.html"));
     r.res("deep dot segments", "http://h/a/b/c", "../../../x", Some("http://h/x"));
     r.res("query on dir page", "http://h/a/b?x=1", "c?y=2", Some("http://h/a/c?y=2"));
+
+    /* ---- 非 http/https 的 scheme：必须拒绝，不能拼成相对路径 -------------
+     * 旧实现只认 http:// 与 https://，其余一律落到相对分支：点一个
+     * <a href="mailto:a@b"> 会对页面所在的域发一个 "/dir/mailto:a@b" 请求，
+     * 地址栏也被改写成这个不存在的地址。 */
+    r.res("mailto refused", "http://h/dir/page", "mailto:a@b", None);
+    r.res("javascript refused", "http://h/dir/page", "javascript:void(0)", None);
+    r.res("ftp refused", "http://h/dir/page", "ftp://files.example/x", None);
+    r.res("tel refused", "http://h/dir/page", "tel:+8610", None);
+    r.res("data refused", "http://h/dir/page", "data:text/html,hi", None);
+    r.res("uppercase scheme still taken", "http://h/dir/page", "HTTPS://Other/x",
+          Some("HTTPS://Other/x"));
+    /* 形如 host:port 的不是 scheme：冒号后全是数字，仍按相对路径解析。 */
+    r.res("host:port is relative", "http://h/dir/page", "example.com:8080/x",
+          Some("http://h/dir/example.com:8080/x"));
+    /* 纯片段仍然解析成同一文档（不能被 scheme 检查误伤）。 */
+    r.res("fragment still same doc", "http://h/a#x", "#sec", Some("http://h/a"));
     r.res("absolute href wins", "http://h/a", "https://other/z", Some("https://other/z"));
     r.res("absolute href case", "http://h/a", "HTTP://H/x", Some("HTTP://H/x"));
     r.res("pure fragment", "http://h/a", "#sec", Some("http://h/a"));

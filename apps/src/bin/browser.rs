@@ -15,7 +15,8 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    norm_url, resolve_url, split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX,
+    norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci, strip_scheme, trim_url_space,
+    URL_MAX,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -1276,6 +1277,20 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             if let Some(loc) = head_value(&buf[..got], b"location:") {
                 if let Ok(l) = core::str::from_utf8(loc) {
                     next = resolve_url(url, l, &mut nbuf);
+                    /* A redirect to a scheme this browser cannot fetch is a
+                     * definite stop, not a page to render: the stub body of a
+                     * 302 says nothing, and rendering it put the user on a
+                     * blank page under "Done". */
+                    if next.is_none() && scheme_of(l).is_some() {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "重定向到不受支持的协议",
+                            "Redirected to an unsupported scheme",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    }
                 }
             }
             if let Some(n) = next {
@@ -1806,6 +1821,17 @@ pub extern "C" fn _start() -> ! {
                                      * written that way. */
                                     let base = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
                                     tlen = resolve_url(base, text, &mut target).unwrap_or(0);
+                                    /* A link this browser cannot fetch
+                                     * (mailto:, javascript:, ftp: ...) is not
+                                     * a dead link: say why nothing happened
+                                     * instead of leaving the row looking
+                                     * broken. */
+                                    if tlen == 0 && scheme_of(text).is_some() {
+                                        p.status = ui::l(
+                                            "此链接的协议不受支持（只支持 http / https / about）",
+                                            "Link scheme not supported (http / https / about only)",
+                                        );
+                                    }
                                 }
                             }
                         }

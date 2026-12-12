@@ -36,6 +36,43 @@ pub fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
     None
 }
 
+/// The scheme a string names, if any, per RFC 3986 3.1: ALPHA followed by
+/// ALPHA / DIGIT / "+" / "-" / "." and then ":". Used to tell "a scheme this
+/// browser cannot fetch" (mailto:, javascript:, ftp:, tel:, data:) apart from
+/// "a relative path that happens to contain a colon".
+///
+/// An all-digit tail that looks like a port is not treated as a scheme:
+/// "example.com:8080/x" is a host and a port, which the relative branch
+/// already handles, and a scheme name is not allowed to look like that.
+pub fn scheme_of(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b':' {
+            let mut d = i + 1;
+            while d < b.len() && b[d].is_ascii_digit() {
+                d += 1;
+            }
+            let digits = d - (i + 1);
+            let ends = d == b.len() || b[d] == b'/' || b[d] == b'?' || b[d] == b'#';
+            if digits > 0 && digits <= 5 && ends {
+                return None; /* "host:8080": an address, not a scheme */
+            }
+            return Some(&s[..i]);
+        }
+        if c.is_ascii_alphanumeric() || c == b'+' || c == b'-' || c == b'.' {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 /// Split "http://host[:port]/path" into (host, path, port, tls).
 pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     let (rest, tls, dport) = strip_scheme(url)?;
@@ -291,6 +328,16 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
     }
     if strip_scheme(loc).is_some() {
         return concat_url(loc, "", "", out);
+    }
+    /* Any other scheme is something this browser cannot fetch. Before this
+     * check such an href fell through to the relative branch: clicking
+     * <a href="mailto:a@b"> asked DNS for the page's host and requested
+     * "/dir/mailto:a@b" - a request no server answers - and the address bar
+     * was rewritten to that imaginary address. `javascript:` links did the
+     * same. Refusing here lets the caller say "unsupported scheme" instead of
+     * pretending the user typed a bad address. */
+    if scheme_of(loc).is_some() {
+        return None;
     }
     let sep = cur.find("://")?;
     let scheme = &cur[..sep];
