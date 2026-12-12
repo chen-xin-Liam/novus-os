@@ -10,12 +10,22 @@
  *     followed read past the buffer. Names that came out at 145..255 wire
  *     bytes, which RFC 1035 allows, were reported as "bad name" instead.
  *
- *  2. skip_name() walked a label whose top bits were 01/10 as if its byte were
- *     a length, so a malformed answer sent the parser wandering through the
- *     message and it took whatever A record it ran into.
+ *  2. The name walk treated a label whose top bits were 01/10 as if its byte
+ *     were a length, so a malformed answer sent the parser wandering through
+ *     the message and it took whatever A record it ran into.
  *
  *  3. A response with TC (truncated) set was parsed anyway and reported as
  *     "no A record", which reads like "this name has no address".
+ *
+ *  4. Answers were never checked against the question. The first A record in
+ *     the answer section was taken whatever name it belonged to, so a reply
+ *     for a different name - or one carrying an unrelated record - handed the
+ *     caller that address. CNAME chains worked only by accident, because the
+ *     target's A record was accepted without being asked for.
+ *
+ *  5. Only the sender's address was checked, not its port; and RCODE 3
+ *     (NXDOMAIN, "this name does not exist") was logged as "server error",
+ *     the same line as SERVFAIL and REFUSED.
  *
  * The test includes the real file so the static query buffer is visible, and
  * drives it through a fake link that captures what would be sent.
@@ -57,8 +67,23 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
 static UINT64 g_ticks;
 UINT64 sched_ticks(void) { return g_ticks; }
 
-void kputs(const char *s) { (void)s; }
+/* The log lines are part of what the resolver says: "no such name" and
+ * "server error" are different outcomes for the caller. */
+static char   g_log[512];
+static UINT32 g_loglen;
+
+void kputs(const char *s) {
+  while (*s != '\0' && g_loglen + 1u < sizeof(g_log)) {
+    g_log[g_loglen++] = *s++;
+  }
+  g_log[g_loglen] = '\0';
+}
 void kputs_hex(UINT64 v) { (void)v; }
+
+static void log_reset(void) {
+  g_loglen = 0;
+  g_log[0] = '\0';
+}
 
 /* ---- test helpers -------------------------------------------------------- */
 
@@ -116,12 +141,19 @@ static UINT32 reply_header(UINT8 *p, UINT8 flags, UINT16 qd, UINT16 an) {
   return 12u;
 }
 
+/* The question section a resolver copies back: the name asked for, spelled out
+ * at offset 12 (that is where the real query has it, and the answers below
+ * point at it), then QTYPE/QCLASS. */
 static UINT32 put_question(UINT8 *p, UINT32 off) {
-  p[off + 0] = 0xC0u; /* pointer to the question name at offset 12 */
-  p[off + 1] = 0x0Cu;
-  put_be16(p + off + 2, 1); /* QTYPE A */
-  put_be16(p + off + 4, 1); /* QCLASS IN */
-  return off + 6u;
+  UINT32 i;
+
+  for (i = 0; i < g_qnamelen; i++) {
+    p[off + i] = g_qname[i];
+  }
+  off += g_qnamelen;
+  put_be16(p + off, 1); /* QTYPE A */
+  put_be16(p + off + 2, 1); /* QCLASS IN */
+  return off + 4u;
 }
 
 static UINT32 put_a_answer(UINT8 *p, UINT32 off, UINT16 type, UINT16 rdlen) {
@@ -134,12 +166,43 @@ static UINT32 put_a_answer(UINT8 *p, UINT32 off, UINT16 type, UINT16 rdlen) {
   return off + 12u;
 }
 
+/* Write `s` (dotted) as an uncompressed wire name; returns the new offset. */
+static UINT32 put_name(UINT8 *p, UINT32 off, const char *s) {
+  while (*s != '\0') {
+    const char *dot = strchr(s, '.');
+    UINT32 lbl = (dot != NULL) ? (UINT32)(dot - s) : (UINT32)strlen(s);
+
+    p[off++] = (UINT8)lbl;
+    memcpy(p + off, s, lbl);
+    off += lbl;
+    s += lbl;
+    if (*s == '.') {
+      s++;
+    }
+  }
+  p[off++] = 0u;
+  return off;
+}
+
+/* A record header (or any type) whose owner name is written out in full. The
+ * rdata is left to the caller at the returned offset. */
+static UINT32 put_record(UINT8 *p, UINT32 off, const char *owner, UINT16 type,
+                         UINT16 rdlen) {
+  off = put_name(p, off, owner);
+  put_be16(p + off, type);
+  put_be16(p + off + 2, 1); /* class IN */
+  p[off + 4] = p[off + 5] = p[off + 6] = p[off + 7] = 0; /* TTL */
+  put_be16(p + off + 8, rdlen);
+  return off + 10u;
+}
+
 static const UINT32 k_peer = 0x0302A8C0u; /* 192.168.2.3, wire order */
+static const UINT16 k_sport = 53u;        /* where the resolver answers from */
 
 int main(void) {
   char name[320];
   UINT8 rep[512];
-  UINT32 off, rc, len;
+  UINT32 off, rc;
 
   g_cfg.ip = 0x0201A8C0u; /* 192.168.1.2 */
   g_cfg.mask = 0x00FFFFFFu;
@@ -228,33 +291,44 @@ int main(void) {
 
   /* 7. A well-formed answer sets the address. 1.2.3.4 on the wire. */
   ok(net_dns_resolve("example.com") == 0, "resolve for the answer tests");
+  log_reset();
   off = reply_header(rep, 0x81u, 1u, 1u);
   off = put_question(rep, off);
   off = put_a_answer(rep, off, 1u, 4u);
   rep[off + 0] = 1u; rep[off + 1] = 2u; rep[off + 2] = 3u; rep[off + 3] = 4u;
   off += 4u;
-  net_dns_input(rep, off, k_peer);
+  net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 2, "A record accepted");
   ok(net_dns_addr() == 0x04030201u, "address stored in wire order");
 
   /* 8. The same answer from the wrong peer is ignored. */
   ok(net_dns_resolve("example.com") == 0, "resolve for the wrong peer test");
-  net_dns_input(rep, off, k_peer ^ 1u);
+  net_dns_input(rep, off, k_peer ^ 1u, k_sport);
   ok(net_dns_status() == 1, "answer from another host ignored");
   ok(net_dns_addr() == 0u, "no address from another host");
 
-  /* 9. CNAME then A: the answer that matters is the second record. */
+  /* 8b. ...and so is one from the right host but a port other than 53. Only
+   *     the address used to be checked. */
+  net_dns_input(rep, off, k_peer, 54u);
+  ok(net_dns_status() == 1, "answer from another port ignored");
+  ok(net_dns_addr() == 0u, "no address from another port");
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "the same answer from the resolver's port is taken");
+  ok(net_dns_addr() == 0x04030201u, "address from the resolver's port");
+
+  /* 9. CNAME then A, the CNAME carrying a compressed target: the A record that
+   *    matters belongs to the target, not to the question. */
   ok(net_dns_resolve("example.com") == 0, "resolve for the CNAME test");
   off = reply_header(rep, 0x81u, 1u, 2u);
   off = put_question(rep, off);
-  off = put_a_answer(rep, off, 5u, 2u); /* CNAME, two rdata bytes */
+  off = put_a_answer(rep, off, 5u, 2u); /* CNAME, rdata is a pointer to 12 */
   rep[off + 0] = 0xC0u;
   rep[off + 1] = 0x0Cu;
   off += 2u;
   off = put_a_answer(rep, off, 1u, 4u);
   rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
   off += 4u;
-  net_dns_input(rep, off, k_peer);
+  net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 2, "answer after a CNAME accepted");
   ok(net_dns_addr() == 0x0900000Au, "CNAME chain address");
 
@@ -276,7 +350,7 @@ int main(void) {
   off = put_a_answer(rep, off, 1u, 4u);
   rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
   off += 4u;
-  net_dns_input(rep, off, k_peer);
+  net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 1, "reserved label type aborts the parse");
   ok(net_dns_addr() == 0u, "no address from a malformed message");
 
@@ -290,7 +364,7 @@ int main(void) {
   off = put_a_answer(rep, off, 1u, 4u);
   rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
   off += 4u;
-  net_dns_input(rep, off, k_peer);
+  net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 3, "truncated response is a failure");
   ok(net_dns_addr() == 0u, "no address from a truncated response");
 
@@ -301,23 +375,139 @@ int main(void) {
   off = put_a_answer(rep, off, 1u, 6u);
   memset(rep + off, 0xAB, 6);
   off += 6u;
-  net_dns_input(rep, off, k_peer);
+  net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 3, "wrong rdlen is refused");
   ok(net_dns_addr() == 0u, "no address from a wrong rdlen");
 
-  /* 13. skip_name() itself: pointer past the end, and a name that never
-   *     terminates. Both report the end of the message. */
+  /* 13. read_name() itself: a plain name decodes, and the malformed shapes are
+   *     refused instead of being walked as lengths. */
   {
-    UINT8 buf[8] = {0xC0u, 0x0Cu, 0x03u, 'a', 'b', 'c', 0x03u, 0xC0u};
-    len = skip_name(buf, sizeof(buf), 0u);
-    ok(len == 2u, "a pointer name is two bytes");
-    len = skip_name(buf, sizeof(buf), 2u);
-    ok(len == sizeof(buf), "unterminated name stops the walk");
-    len = skip_name(buf, sizeof(buf), 7u);
-    ok(len == sizeof(buf), "pointer past the end stops the walk");
-    len = skip_name(buf, 1u, 0u);
-    ok(len == 1u, "zero-length buffer");
+    UINT8 buf[8] = {0x03u, 'a', 'b', 'c', 0x00u, 0xC0u, 0x00u, 0x00u};
+    UINT8 buf2[2] = {0xC0u, 0x0Cu};
+    UINT8 buf3[2] = {0x03u, 'a'};
+    UINT8 out[DNS_NAME_MAX + 1u];
+    UINT32 outlen = 0;
+
+    ok(read_name(buf, sizeof(buf), 0u, out, &outlen) == 5u,
+       "a plain name decodes");
+    ok(outlen == 5u && out[0] == 3u && out[1] == 'a' && out[4] == 0u,
+       "decoded name keeps its wire form");
+    ok(read_name(buf, sizeof(buf), 5u, out, &outlen) == 7u,
+       "a pointer to an earlier name decodes");
+    ok(outlen == 5u && out[1] == 'a', "the pointer expands to the same name");
+    ok(read_name(buf2, sizeof(buf2), 0u, out, &outlen) == 0u,
+       "a forward pointer is malformed");
+    ok(read_name(buf3, sizeof(buf3), 0u, out, &outlen) == 0u,
+       "a label past the end is malformed");
+    ok(read_name(buf, 1u, 0u, out, &outlen) == 0u, "empty buffer is malformed");
   }
+
+  /* 14. An A record for a name nobody asked about is not the answer. The old
+   *     parser took the first A record in the section whatever its owner and
+   *     handed back 6.6.6.6 for a question about example.com. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the foreign-owner test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "evil.test", 1u, 4u);
+  rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "A record for another name is refused");
+  ok(net_dns_addr() == 0u, "no address from a foreign owner");
+  ok(strstr(g_log, "no A record") != NULL, "a foreign owner is not an address");
+
+  /* 15. A real chain, written out: example.com CNAME cdn.example.net, then the
+   *     A record of the target. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the real chain test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 2u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u); /* "cdn.example.net" = 17 wire bytes */
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "the target's A record ends the chain");
+  ok(net_dns_addr() == 0x0900000Au, "address from the chain target");
+
+  /* 15b. The same two records the other way round: the target's A record first,
+   *      the CNAME second. The chase has to come back for it. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the out-of-order chain");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 2u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
+  off += 4u;
+  off = put_a_answer(rep, off, 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "a chain in either order is followed");
+  ok(net_dns_addr() == 0x0900000Au, "address from the out-of-order chain");
+
+  /* 16. The question the server echoes back is what ties the answer to the
+   *     query: a message with no question, or one for another name, is not an
+   *     answer to the query in flight. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the no-question test");
+  off = reply_header(rep, 0x81u, 0u, 1u);
+  off = put_record(rep, off, "example.com", 1u, 4u);
+  rep[off + 0] = 5u; rep[off + 1] = 5u; rep[off + 2] = 5u; rep[off + 3] = 5u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 1, "a response without the question is ignored");
+  ok(net_dns_addr() == 0u, "no address without the question");
+
+  ok(net_dns_resolve("example.com") == 0, "resolve for the other-question test");
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  off = put_name(rep, off, "other.test");
+  put_be16(rep + off, 1); /* QTYPE A */
+  put_be16(rep + off + 2, 1); /* QCLASS IN */
+  off += 4u;
+  off = put_record(rep, off, "other.test", 1u, 4u);
+  rep[off + 0] = 7u; rep[off + 1] = 7u; rep[off + 2] = 7u; rep[off + 3] = 7u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 1, "an answer to another question is ignored");
+  ok(net_dns_addr() == 0u, "no address from another question");
+
+  /* 17. Names compare the way DNS compares them: the case a server echoes back
+   *     is not a different name. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the case test");
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  off = put_name(rep, off, "EXAMPLE.COM");
+  put_be16(rep + off, 1);
+  put_be16(rep + off + 2, 1);
+  off += 4u;
+  off = put_record(rep, off, "Example.Com", 1u, 4u);
+  rep[off + 0] = 8u; rep[off + 1] = 8u; rep[off + 2] = 4u; rep[off + 3] = 4u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "owner names compare case-insensitively");
+  ok(net_dns_addr() == 0x04040808u, "address from a differently cased answer");
+
+  /* 18. RCODE 3 is NXDOMAIN - a definite "this name does not exist" - and used
+   *     to be logged as "server error", the same line as SERVFAIL. */
+  ok(net_dns_resolve("nosuch.example") == 0, "resolve for the NXDOMAIN test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  rep[3] = 0x83u; /* RA + rcode 3 */
+  off = put_question(rep, off);
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "NXDOMAIN is a failure");
+  ok(strstr(g_log, "no such name") != NULL, "NXDOMAIN says the name is missing");
+  ok(strstr(g_log, "server error") == NULL, "NXDOMAIN is not a server error");
+
+  /* 18b. SERVFAIL still is one. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the SERVFAIL test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  rep[3] = 0x82u; /* RA + rcode 2 */
+  off = put_question(rep, off);
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "SERVFAIL is a failure");
+  ok(strstr(g_log, "server error") != NULL, "SERVFAIL says server error");
 
   printf("%u checks, %u failures\n", g_checks, g_fails);
   return g_fails == 0u ? 0 : 1;
