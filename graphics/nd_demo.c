@@ -1188,7 +1188,7 @@ static void on_launch_browser(ng_ctx_t *ctx, ng_widget_t *w) {
 }
 
 static void on_about(ng_ctx_t *ctx, ng_widget_t *w) {
-  set_status("Novus OS：内核 C + 用户态 Rust，Novus Fluent 桌面");
+  set_status("Novus OS：内核 C + 用户态 Rust，Liquid Glass 桌面");
   on_open_demo(ctx, w);
 }
 
@@ -1611,7 +1611,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
         light ? ND_ARGB(190, 255, 255, 255) : ND_ARGB(145, 12, 20, 32));
     ng_label(ng_create(brand, NG_LABEL, 12, 48, 138, 24), "Novus OS", ink, 2);
     ng_label(ng_create(brand, NG_LABEL, 14, 76, 136, 16),
-             "Novus Fluent", ink, 1);
+             "Liquid Glass", ink, 1);
     set_status("就绪");
     g_status_label = ng_label(
         ng_create(brand, NG_LABEL, 12, 12, 138, 20), g_status, ink, 1);

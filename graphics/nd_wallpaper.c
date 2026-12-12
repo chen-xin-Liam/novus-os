@@ -312,6 +312,8 @@ int nd_wallpaper_set(UINT32 index) {
   return 0;
 }
 
+nd_surface_t *nd_wallpaper_backdrop(void) { return g_ready ? &g_img : 0; }
+
 UINT32 nd_wallpaper_luma(nd_rect_t area, nd_color_t fallback) {
   UINT64 sum = 0;
   UINT32 count = 0;

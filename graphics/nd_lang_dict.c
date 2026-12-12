@@ -35,7 +35,7 @@ static const nd_lang_pair_t g_pairs[] = {
   {"Novus OS 图形安装程序：四步完成系统安装。", "Novus OS graphical installer: four steps to a working system."},
   {"Novus OS 登录", "Novus OS sign-in"},
   {"Novus OS 设置", "Novus OS Settings"},
-  {"Novus OS：内核 C + 用户态 Rust，Novus Fluent 桌面", "Novus OS: C kernel + Rust userland, Novus Fluent desktop"},
+  {"Novus OS：内核 C + 用户态 Rust，Liquid Glass 桌面", "Novus OS: C kernel + Rust userland, Liquid Glass desktop"},
   {"Novus 使用 GPT：一个 EFI 系统分区和一个 NovusFS 系统分区。", "Novus uses GPT: one EFI system partition and one NovusFS system partition."},
   {"Novus 用户", "Novus user"},
   {"Novus 虚拟机", "Novus virtual machine"},
