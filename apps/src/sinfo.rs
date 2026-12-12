@@ -645,6 +645,14 @@ pub struct Tasks2Rsp {
     pub rec: [Task2; 3],
 }
 
+/// The kernel's `sysinfo_tasks2_t` is `u16 total, u8 n, u8 pad` followed by
+/// three `sched_info2_t` (40 bytes each) - no padding word in between, so the
+/// first record sits at byte 4. It used to carry an extra `UINT32 pad0` and
+/// every field arrived one field late (empty name column, state read as 0).
+/// kernel/sysinfo.c asserts the same numbers from its side.
+const _: () = assert!(core::mem::size_of::<Tasks2Rsp>() == 4 + 3 * 40);
+const _: () = assert!(core::mem::size_of::<Task2>() == 40);
+
 pub const TACT_KILL: u8 = 0;
 pub const TACT_SUSPEND: u8 = 1;
 pub const TACT_RESUME: u8 = 2;

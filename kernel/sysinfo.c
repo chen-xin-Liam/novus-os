@@ -425,6 +425,18 @@ static void req_ncsi(const ipc_msg_t *m) {
 
 /* ---- task manager: rich records and actions --------------------------- */
 
+/* The client reads this reply as `u16 total, u8 n, u8 pad, Task2 rec[3]`
+ * (apps/src/sinfo.rs Tasks2Rsp), so the first record has to start at byte 4.
+ * The kernel side once carried an extra 4-byte pad word here; the sender then
+ * wrote records at byte 8 while the reader kept taking them from byte 4, which
+ * shifted every field by one: the name column came out empty (it began in the
+ * zeroed tail of the previous field) and every process's state read as 0 and
+ * printed "idle". These two asserts fail the build if either half drifts. */
+_Static_assert(__builtin_offsetof(sysinfo_tasks2_t, rec) == 4u,
+               "tasks2 records must start at byte 4 (Tasks2Rsp layout)");
+_Static_assert(sizeof(sysinfo_tasks2_t) == 4u + 3u * 40u,
+               "tasks2 reply must be a 4-byte header plus three 40-byte records");
+
 static void req_tasks2(const ipc_msg_t *m) {
   sysinfo_list_req_t q;
   sysinfo_tasks2_t   r;
