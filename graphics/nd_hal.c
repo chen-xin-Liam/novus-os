@@ -484,6 +484,21 @@ static UINT32 mode_distance(UINT32 w, UINT32 h, UINT32 pw, UINT32 ph) {
   return (w > pw ? w - pw : pw - w) + (h > ph ? h - ph : ph - h);
 }
 
+/* A desktop shape: 5:4 through 19:10. Mode lists also carry 1:1 entries that
+ * no laptop or monitor presents - QEMU's OVMF lists 2048x2048 among the VBE
+ * modes - and "largest area" walks straight into one. Without EDID there is
+ * nothing better to go on than "a screen is not square". */
+static int mode_aspect_sane(UINT32 w, UINT32 h) {
+  return (UINT64)w * 10u >= (UINT64)h * 12u &&
+         (UINT64)w * 10u <= (UINT64)h * 19u;
+}
+
+/* Below this the firmware is not presenting a desktop: 640x480 is its VGA
+ * fallback, 800x600 one step above it. A mode at or above 1024x768 is left
+ * alone unless EDID names something larger, so a machine that already boots
+ * at a usable size pays no mode set and sees no change. */
+#define ND_MODE_GOOD_AREA (1024ULL * 768ULL)
+
 /* One line with everything the firmware admits to offering. On a machine
  * stuck at 640x480 this line alone answers the only question that matters:
  * did POST leave a better mode unused (our selection bug), or does the
@@ -536,11 +551,11 @@ static void gop_mode_report(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
  * therefore pinned the desktop at 640x480 for the life of the install even
  * when 1366x768 sat unused in the list.
  *
- * Order now: (1) the mode closest to the display's preferred timing, when
- * one is known and it is not smaller than what is on screen; (2) otherwise
- * the largest drawable mode. A switch only happens when it improves on the
- * current mode, so firmware that already picked the panel mode is left
- * alone and no mode set is paid for. */
+ * Order now: (1) the mode closest to the display's preferred timing, when one
+ * is known and it is not smaller than what is on screen; (2) when the firmware
+ * left a fallback (below 1024x768), the largest desktop-shaped mode. A switch
+ * only happens when it improves on the current mode, so firmware that already
+ * picked a usable mode is left alone and no mode set is paid for. */
 static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                             const nd_pref_t *pref, UINT32 out_index) {
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *cur;
@@ -598,21 +613,15 @@ static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         best_w = info->HorizontalResolution;
         best_h = info->VerticalResolution;
       }
-      continue;
-    }
-    if (area > cur_area && area > best_area) {
-      best_area = area;
-      best = m;
-      best_w = info->HorizontalResolution;
-      best_h = info->VerticalResolution;
     }
   }
 
-  if (best_dist == 0xFFFFFFFFu) {
-    /* No preferred timing, or none near enough: fall back to the largest
-     * mode, which is what a list of 640x480/800x600/1024x768/1366x768
-     * needs. Run again because the loop above skipped every entry while a
-     * preference was set. */
+  if (best_dist == 0xFFFFFFFFu && cur_area < ND_MODE_GOOD_AREA) {
+    /* No preferred timing, or none near enough, and the firmware is sitting
+     * on a fallback: take the largest desktop-shaped mode. Rescuing a
+     * 640x480 boot is the whole point; re-sizing a machine that already came
+     * up at 1024x768 or better is not, so that case never enters here and
+     * never pays a SetMode. */
     for (m = 0; m < gop->Mode->MaxMode; m++) {
       EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
       UINTN                                 size = 0;
@@ -623,7 +632,9 @@ static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         continue;
       }
       if (info->HorizontalResolution > ND_FB_MAX_WIDTH ||
-          info->VerticalResolution > ND_FB_MAX_HEIGHT) {
+          info->VerticalResolution > ND_FB_MAX_HEIGHT ||
+          !mode_aspect_sane(info->HorizontalResolution,
+                            info->VerticalResolution)) {
         continue;
       }
       area = (UINT64)info->HorizontalResolution *
