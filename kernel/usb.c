@@ -1166,7 +1166,14 @@ static int cmd_submit(usb_t *u, UINT32 type, UINT32 p0, UINT32 p1,
   return cmd_submit_ep(u, type, p0, p1, p2, slot, 0u, 0u, slot_out);
 }
 
-static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
+/* `resid_out` is the controller's "bytes still to move" count for the matching
+ * transfer event (xHCI 6.4.2.1, status dword bits 23:0). It is the only place
+ * a short data phase is visible: a bulk IN that the device ends early
+ * completes *successfully* with a residue, and a caller that ignores it copies
+ * whatever the buffer held before - zeros on a fresh allocation, which is
+ * exactly what a "U disk reads all zero" report looks like. */
+static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out,
+                         UINT32 *resid_out) {
   UINT32 i;
   UINT32 epid = 0;
   UINT32 budget = (g_xfer_budget_ms != 0u) ? g_xfer_budget_ms : USB_WAIT_MS;
@@ -1197,6 +1204,9 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
                        &dcode, &dresid)) {
       if (code_out != NULL) {
         *code_out = dcode;
+      }
+      if (resid_out != NULL) {
+        *resid_out = dresid;
       }
       return (dcode == USB_CC_SUCCESS || dcode == USB_CC_SHORT) ? 0
                                                                : -(int)dcode;
@@ -1281,6 +1291,9 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out) {
 
       if (code_out != NULL) {
         *code_out = code;
+      }
+      if (resid_out != NULL) {
+        *resid_out = ev.p[2] & 0xFFFFFFu;
       }
       if (code != USB_CC_SUCCESS && code != USB_CC_SHORT) {
         kputs("[USB] transfer failed ep=");
@@ -1702,7 +1715,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
 
   {
     UINT32 code = 0;
-    int    trc = wait_transfer(u, 0u, &code);
+    int    trc = wait_transfer(u, 0u, &code, NULL);
 
     if (trc != 0) {
       UINT32 k;
@@ -1817,35 +1830,110 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
 
 /* Send one bulk buffer. The caller owns the staging: the command block
  * wrapper and the data phase need different buffers, so the buffer is
- * passed in together with its physical address. */
+ * passed in together with its physical address.
+ *
+ * Two things a single 64 KiB Normal TRB does not survive on real controllers:
+ *
+ *  - the transfer descriptor's TD Size field (TRB bits 21:17) counts the
+ *    packets still to move *after* this TRB, capped at 31. Leaving it 0 on a
+ *    128-packet data phase tells the controller the TD is one packet long. A
+ *    PCH may then accept the TD, move nothing and complete the endpoint,
+ *    which reaches the caller as a successful transfer with a full residue -
+ *    and a data buffer that still holds the zeros it was allocated with.
+ *  - the endpoint ring is walked one TD at a time, so a TD of 40 000 bytes
+ *    also leaves no per-chunk point to report progress against.
+ *
+ * The phase is therefore split into chunks of at most 31 packets and chained
+ * (CH on every TRB but the last, IOC only on the last), which is the shape
+ * Linux's xhci_queue_bulk_tx produces for the same size. A residue on the
+ * completion is reported as a failure instead of being copied out: BOT has no
+ * use for a short data phase, and the retry ladder below resets the device
+ * rather than leaving it half-synchronised. */
+#define USB_BULK_TRB_PKTS 31u
+
+static UINT32 g_bulk_split_logged;
+
 static int bulk_send(usb_t *u, int in, UINT64 dma_phys, UINT32 len) {
   UINT8 ep = in ? u->ep_in_dci : u->ep_out_dci;
   trb_t *ring = in ? u->ep_in : u->ep_out;
   UINT64 phys = in ? u->ep_in_phys : u->ep_out_phys;
   UINT32 *idx = in ? &u->ep_in_idx : &u->ep_out_idx;
   UINT8 *cycle = in ? &u->ep_in_cycle : &u->ep_out_cycle;
+  UINT32 mps = in ? u->ep_in_mps : u->ep_out_mps;
+  UINT32 chunk;
+  UINT32 off;
+  UINT32 trbs = 0u;
 
   if (len == 0u || len > USB_DATA_BYTES) {
     return -1;
   }
-  if (*idx >= USB_RING_TRBS - 1u) {
-    ring_link(ring, phys, *cycle);
-    *idx = 0;
-    *cycle ^= 1u;
+  if (mps == 0u || mps > 1024u) {
+    mps = 512u; /* descriptor said nothing usable: high-speed bulk default */
   }
-  trb_write(&ring[*idx], (UINT32)dma_phys, (UINT32)(dma_phys >> 32),
-            len, (TRB_NORMAL << 10) | (1u << 5) |
-                 (in ? (1u << 16) : 0u) | (UINT32)*cycle);
-  (*idx)++;
+  chunk = mps * USB_BULK_TRB_PKTS;
+  if (chunk > USB_DATA_BYTES) {
+    chunk = USB_DATA_BYTES;
+  }
+  for (off = 0u; off < len; off += chunk) {
+    UINT32 n = (len - off > chunk) ? chunk : (len - off);
+    UINT32 left = len - off - n;
+    UINT32 td_size = (left + mps - 1u) / mps;
+    UINT32 last = (left == 0u) ? 1u : 0u;
+
+    if (td_size > 31u) {
+      td_size = 31u;
+    }
+    if (*idx >= USB_RING_TRBS - 1u) {
+      ring_link(ring, phys, *cycle);
+      *idx = 0;
+      *cycle ^= 1u;
+    }
+    trb_write(&ring[*idx],
+              (UINT32)(dma_phys + (UINT64)off),
+              (UINT32)((dma_phys + (UINT64)off) >> 32),
+              n,
+              (TRB_NORMAL << 10) | (td_size << 17) |
+                  (last ? ((1u << 5)) : ((1u << 4))) |
+                  (in ? (1u << 16) : 0u) | (UINT32)*cycle);
+    (*idx)++;
+    trbs++;
+  }
   mfence();
   u->hc->db[u->slot] = ep;
 
+  if (trbs > 1u && g_bulk_split_logged == 0u) {
+    g_bulk_split_logged = 1u;
+    kputs("[USB] bulk ");
+    kputs_hex(len);
+    kputs(" B queued as ");
+    kputs_hex(trbs);
+    kputs(" chained TRBs mps=");
+    kputs_hex(mps);
+    kputs("\n");
+  }
+
   {
     UINT32 code = 0;
-    int    trc = wait_transfer(u, ep, &code);
+    UINT32 resid = 0;
+    int    trc = wait_transfer(u, ep, &code, &resid);
 
     if (trc != 0) {
       kputs("[USB] bulk transfer failed, code ");
+      kputs_hex(code);
+      kputs("\n");
+      return -1;
+    }
+    if (resid != 0u) {
+      /* Short data phase. The bytes that did arrive are in the buffer, but
+       * the caller asked for `len` and BOT's next phase (a 13-byte CSW) is
+       * only aligned if all of them moved. */
+      kputs("[USB] bulk short ep=");
+      kputs_hex(ep);
+      kputs(" want=");
+      kputs_hex(len);
+      kputs(" resid=");
+      kputs_hex(resid);
+      kputs(" code=");
       kputs_hex(code);
       kputs("\n");
       return -1;
@@ -4067,7 +4155,7 @@ static void ep0_noop_probe(usb_t *u) {
   u->ep0_idx++;
   mfence();
   u->hc->db[u->slot] = 1u;
-  rc = wait_transfer(u, 0u, &code);
+  rc = wait_transfer(u, 0u, &code, NULL);
   kputs("[USB] noop probe slot=");
   kputs_hex(u->slot);
   kputs(" port=");
