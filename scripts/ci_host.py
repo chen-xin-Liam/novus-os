@@ -29,6 +29,7 @@ OPTIONAL_SHELL = (
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
+    "novusfs-rename-dup-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
