@@ -100,8 +100,15 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
  * helpers below work on bytes inside `buf` because the path is folded in
  * place, in front of the query that is still to be moved. */
 
-fn at_is(buf: &[u8], base: usize, at: usize, p: &[u8]) -> bool {
-    base + at + p.len() <= buf.len() && &buf[base + at..base + at + p.len()] == p
+/* `plen` is the path's real length. Bounding the compare by `plen` and not by
+ * `buf.len()` matters: the address bar and the resolver reuse one
+ * `[u8; URL_MAX]`, so bytes past the current URL are leftovers from a longer
+ * previous address. Reading them made "/a/." (which must fold to "/a/") look
+ * like "/./" whenever a stale '/' sat right after the dot, which dropped the
+ * trailing slash - and a page at "/a/" that loses its slash sends every
+ * relative link one directory up. */
+fn at_is(buf: &[u8], base: usize, plen: usize, at: usize, p: &[u8]) -> bool {
+    at + p.len() <= plen && &buf[base + at..base + at + p.len()] == p
 }
 
 /* Drop the last segment written at `o` (and the '/' in front of it). */
@@ -122,20 +129,20 @@ fn remove_dots(buf: &mut [u8; URL_MAX], base: usize, plen: usize) -> usize {
     while i < plen {
         let rest = plen - i;
 
-        if at_is(buf, base, i, b"../") {
+        if at_is(buf, base, plen, i, b"../") {
             i += 3;
-        } else if at_is(buf, base, i, b"./") {
+        } else if at_is(buf, base, plen, i, b"./") {
             i += 2;
-        } else if at_is(buf, base, i, b"/./") {
+        } else if at_is(buf, base, plen, i, b"/./") {
             i += 2; /* input becomes "/..." */
         } else if rest == 2 && buf[base + i] == b'/' && buf[base + i + 1] == b'.' {
             i = plen;
             buf[base + o] = b'/';
             o += 1;
-        } else if at_is(buf, base, i, b"/../") {
+        } else if at_is(buf, base, plen, i, b"/../") {
             i += 3; /* input becomes "/..." */
             o = pop_seg(buf, base, o);
-        } else if rest == 3 && at_is(buf, base, i, b"/..") {
+        } else if rest == 3 && at_is(buf, base, plen, i, b"/..") {
             i = plen;
             o = pop_seg(buf, base, o);
             buf[base + o] = b'/';

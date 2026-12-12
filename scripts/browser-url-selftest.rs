@@ -42,6 +42,28 @@ impl Runner {
         }
     }
 
+    /// 折叠一条**写进复用缓冲**的地址：缓冲前半段是上一次更长的地址，`url` 只
+    /// 覆盖真正的长度 `n`，后面留着旧字节。浏览器地址栏就是同一个 `[u8; URL_MAX]`
+    /// 被反复覆写，所以这条路径必须只看 `n` 以内。
+    fn norm_stale(&mut self, name: &str, stale: &str, url: &str, want: &str) {
+        let mut buf = [0u8; URL_MAX];
+        let s = stale.as_bytes();
+        let u = url.as_bytes();
+        assert!(s.len() > u.len(), "stale must be longer than url");
+        buf[..s.len()].copy_from_slice(s);
+        buf[..u.len()].copy_from_slice(u);
+        let n = url::norm_url(&mut buf, u.len());
+        let got = String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into());
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: norm({:?} in buffer {:?}) = {:?}, want {:?}",
+                name, url, stale, got, want
+            );
+        }
+    }
+
     fn split(&mut self, url: &str, want: Option<(&str, &str, u16, bool)>) {
         self.checks += 1;
         let got = split_url(url);
@@ -123,7 +145,22 @@ fn main() {
     r.split("ftp://h/x", None);
     r.split("http:///x", None);
 
-    /* ---- 旧实现的反证：同样的输入，旧算法拼出的地址 --------------------- */
+    /* ---- 点段折叠不得读越本条 URL 的长度 -------------------------------- */
+    /* 地址栏/解析缓冲是复用的：上一条更长的地址会在 `n` 之后留字节。旧实现
+     * `at_is()` 拿 buf.len() 判界，`"/a/."` 后面残留一个 '/' 就被当成 `"/./"`，
+     * 尾斜杠被吃掉，地址栏显示 "http://h/a"，页面上的相对链接于是解析到上一级
+     * 目录。 */
+    r.norm_stale("dot leaf after longer page", "http://h/a/b/c", "http://h/a/.",
+                 "http://h/a/");
+    r.norm_stale("dot leaf deeper after longer page", "http://h/a/b/c/",
+                 "http://h/a/b/.", "http://h/a/b/");
+    /* 反方向：`..b` 是普通名字，陈旧字节也不能让它被当成 `..` 段。 */
+    r.norm_stale("dotted name untouched", "http://h/a/b/c/", "http://h/a/..b",
+                 "http://h/a/..b");
+    r.norm_stale("double dot leaf", "http://h/a/b/c/d",
+                 "http://h/a/b/..", "http://h/a/");
+
+
     r.checks += 1;
     if old_base("http://host?q=1", "page.html") != "http://host?q=1/page.html" {
         r.fails += 1;
