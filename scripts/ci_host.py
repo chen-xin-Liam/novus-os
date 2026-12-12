@@ -54,6 +54,7 @@ OPTIONAL_SHELL = (
     "browser-url-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
+    "dns-selftest.sh",
     "nd-liquid-selftest.sh",
 )
 REQUIRED_PYTHON = (

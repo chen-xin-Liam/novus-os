@@ -20,7 +20,17 @@ static UINT8  g_state; /* 0 idle 1 running 2 ok 3 fail */
 static UINT32 g_addr;
 static UINT32 g_deadline;
 static UINT8  g_tries;
-static UINT8  g_query[160];
+/* 12-byte header + the longest name the wire form allows (255 bytes,
+ * terminator included) + QTYPE/QCLASS. The buffer used to be 160 bytes, which
+ * silently capped names at 144 wire bytes - a legal, if unusual, name came
+ * back as "bad name" - and the length passed to encode_name() left out the
+ * four bytes of QTYPE/QCLASS, so a name that filled the old buffer exactly put
+ * those two writes at g_query[160..161], past the end of the array and into
+ * the next static (g_qlen). */
+#define DNS_QCAP     272u
+#define DNS_NAME_MAX 255u
+
+static UINT8  g_query[DNS_QCAP];
 static UINT32 g_qlen;
 
 void net_dns_set_server(UINT32 ip) { g_server = ip; }
@@ -45,11 +55,23 @@ static UINT32 ip_from_wire(const UINT8 *p) {
          ((UINT32)p[3] << 24);
 }
 
-/* "a.b.c" -> 3 a 1 b 1 c 0; returns the encoded length or 0 on a bad name. */
+/* "a.b.c" -> 3 a 1 b 1 c 0; returns the encoded length or 0 on a bad name.
+ *
+ * `cap` covers the terminator as well as the labels, and the wire form may not
+ * exceed DNS_NAME_MAX bytes in total (RFC 1035 2.3.4): a name that would is
+ * refused here rather than sent as a query no resolver has to answer. One
+ * trailing dot is the explicit root label and encodes exactly like the
+ * implicit one. */
 static UINT32 encode_name(const char *name, UINT8 *out, UINT32 cap) {
   UINT32 n = 0;
   UINT32 i = 0;
 
+  /* An empty string is a caller with no host name, not a query for the root:
+   * the old code encoded it as a lone root label and sent it, so every failed
+   * URL parse turned into one pointless question to the resolver. */
+  if (name[0] == '\0') {
+    return 0;
+  }
   while (name[i] != '\0') {
     UINT32 start = i;
     UINT32 lbl;
@@ -58,7 +80,9 @@ static UINT32 encode_name(const char *name, UINT8 *out, UINT32 cap) {
       i++;
     }
     lbl = i - start;
-    if (lbl == 0u || lbl > 63u || n + lbl + 2u > cap) {
+    /* An empty label is "a..b" or ".a": nothing legal is spelled that way. */
+    if (lbl == 0u || lbl > 63u || n + 1u + lbl + 1u > cap ||
+        n + 1u + lbl + 1u > DNS_NAME_MAX) {
       return 0;
     }
     out[n++] = (UINT8)lbl;
@@ -67,10 +91,10 @@ static UINT32 encode_name(const char *name, UINT8 *out, UINT32 cap) {
     }
     if (name[i] == '.') {
       i++;
+      if (name[i] == '\0') {
+        break; /* "example.com." is the root-terminated form of the same name */
+      }
     }
-  }
-  if (n + 1u > cap) {
-    return 0;
   }
   out[n++] = 0u;
   return n;
@@ -108,8 +132,16 @@ int net_dns_resolve(const char *name) {
   g_query[9] = 0x00u;
   g_query[10] = 0x00u;
   g_query[11] = 0x00u;
-  n = 12u + encode_name(name, g_query + 12, (UINT32)sizeof(g_query) - 14u);
+  n = 12u + encode_name(name, g_query + 12u, DNS_QCAP - 12u - 4u);
   if (n <= 12u) {
+    kputs("[DNS] bad name\n");
+    return -1;
+  }
+  /* The question is the header, the name and four more bytes. encode_name()
+   * already leaves room, so this only catches a future change to the two
+   * constants above; a query one byte longer than the buffer would otherwise
+   * read past g_query in net_udp_send(). */
+  if (n + 4u > DNS_QCAP) {
     kputs("[DNS] bad name\n");
     return -1;
   }
@@ -180,7 +212,12 @@ static void dns_log_ip(UINT32 ip) {
   kputs(s);
 }
 
-/* Skip a (possibly compressed) name; returns the offset after it. */
+/* Skip a (possibly compressed) name; returns the offset after it. A label
+ * whose two top bits are 01 or 10 is a reserved encoding, not a length: the
+ * old walk added its byte value to the offset and wandered through the rest of
+ * the message, taking whatever A record it ran into. `len` is returned for a
+ * reserved type or a pointer that runs off the end, which every caller already
+ * treats as "the message is over". */
 static UINT32 skip_name(const UINT8 *p, UINT32 len, UINT32 off) {
   while (off < len) {
     UINT8 c = p[off];
@@ -189,7 +226,10 @@ static UINT32 skip_name(const UINT8 *p, UINT32 len, UINT32 off) {
       return off + 1u;
     }
     if ((c & 0xC0u) == 0xC0u) {
-      return off + 2u;
+      return (off + 2u <= len) ? off + 2u : len;
+    }
+    if ((c & 0xC0u) != 0u) {
+      return len;
     }
     off += (UINT32)c + 1u;
   }
@@ -209,6 +249,16 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src) {
   }
   if ((p[2] & 0x80u) == 0u) {
     return; /* not a response */
+  }
+  /* TC: the server could only fit part of the answer in a UDP message and
+   * wants the question asked over TCP, which this resolver does not do. Saying
+   * so is not the same as "the name has no address", and the old code walked
+   * the truncated section and reported "no A record" - or worse, took the A
+   * record of an unrelated name that happened to survive the cut. */
+  if ((p[2] & 0x02u) != 0u) {
+    g_state = 3;
+    kputs("[DNS] truncated response\n");
+    return;
   }
   if ((p[3] & 0x0Fu) != 0u) {
     g_state = 3;

@@ -1,0 +1,324 @@
+/* Host regression for kernel/net_dns.c: the question the resolver puts on the
+ * wire, and what it accepts as an answer.
+ *
+ * What was wrong:
+ *
+ *  1. The query buffer was 160 bytes and the length handed to encode_name()
+ *     left out the four bytes of QTYPE/QCLASS. A name that filled the buffer
+ *     exactly put those two 16-bit writes at g_query[160..161] - past the end
+ *     of the array and into the next static (g_qlen) - and the query that
+ *     followed read past the buffer. Names that came out at 145..255 wire
+ *     bytes, which RFC 1035 allows, were reported as "bad name" instead.
+ *
+ *  2. skip_name() walked a label whose top bits were 01/10 as if its byte were
+ *     a length, so a malformed answer sent the parser wandering through the
+ *     message and it took whatever A record it ran into.
+ *
+ *  3. A response with TC (truncated) set was parsed anyway and reported as
+ *     "no A record", which reads like "this name has no address".
+ *
+ * The test includes the real file so the static query buffer is visible, and
+ * drives it through a fake link that captures what would be sent.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include "../kernel/net_dns.c"
+
+/* ---- host stubs ---------------------------------------------------------- */
+
+static net_cfg_t g_cfg;
+static netdev_t g_dev;
+
+netdev_t *net_active(void) { return &g_dev; }
+const net_cfg_t *net_cfg(void) { return &g_cfg; }
+
+static UINT8  g_out[1024];
+static UINT32 g_out_len;
+static UINT32 g_out_count;
+static UINT32 g_out_sport;
+static UINT32 g_out_dport;
+
+int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
+                 UINT32 len) {
+  (void)dst;
+  if (len > sizeof(g_out)) {
+    return -1;
+  }
+  memcpy(g_out, data, len);
+  g_out_len = len;
+  g_out_sport = sport;
+  g_out_dport = dport;
+  g_out_count++;
+  return 0;
+}
+
+static UINT64 g_ticks;
+UINT64 sched_ticks(void) { return g_ticks; }
+
+void kputs(const char *s) { (void)s; }
+void kputs_hex(UINT64 v) { (void)v; }
+
+/* ---- test helpers -------------------------------------------------------- */
+
+static UINT32 g_checks;
+static UINT32 g_fails;
+
+static void ok(int cond, const char *name) {
+  g_checks++;
+  if (!cond) {
+    g_fails++;
+    printf("FAIL %s\n", name);
+  }
+}
+
+static void put_be16(UINT8 *p, UINT16 v) {
+  p[0] = (UINT8)(v >> 8);
+  p[1] = (UINT8)v;
+}
+
+static void reset_link(void) {
+  g_out_len = 0;
+  g_out_count = 0;
+}
+
+/* Build "l1.l2.l3..." with the given label lengths. Returns the string length
+ * in bytes, or 0 when the shape would not fit the scratch buffer. */
+static UINT32 make_name(char *out, UINT32 cap, const UINT32 *lens, UINT32 n) {
+  UINT32 i, k, at = 0;
+
+  for (i = 0; i < n; i++) {
+    if (at + lens[i] + 2u > cap) {
+      return 0;
+    }
+    if (i != 0u) {
+      out[at++] = '.';
+    }
+    for (k = 0; k < lens[i]; k++) {
+      out[at++] = (char)('a' + (i % 26u));
+    }
+  }
+  out[at] = '\0';
+  return at;
+}
+
+/* A response for the query in flight: header, one question echoed as a
+ * compression pointer, then `ancount` answers built by the caller. */
+static UINT32 reply_header(UINT8 *p, UINT8 flags, UINT16 qd, UINT16 an) {
+  p[0] = (UINT8)(g_id >> 8);
+  p[1] = (UINT8)g_id;
+  p[2] = flags;
+  p[3] = 0x80u; /* RA */
+  put_be16(p + 4, qd);
+  put_be16(p + 6, an);
+  p[8] = p[9] = p[10] = p[11] = 0;
+  return 12u;
+}
+
+static UINT32 put_question(UINT8 *p, UINT32 off) {
+  p[off + 0] = 0xC0u; /* pointer to the question name at offset 12 */
+  p[off + 1] = 0x0Cu;
+  put_be16(p + off + 2, 1); /* QTYPE A */
+  put_be16(p + off + 4, 1); /* QCLASS IN */
+  return off + 6u;
+}
+
+static UINT32 put_a_answer(UINT8 *p, UINT32 off, UINT16 type, UINT16 rdlen) {
+  p[off + 0] = 0xC0u;
+  p[off + 1] = 0x0Cu;
+  put_be16(p + off + 2, type);
+  put_be16(p + off + 4, 1);
+  p[off + 6] = p[off + 7] = p[off + 8] = p[off + 9] = 0; /* TTL */
+  put_be16(p + off + 10, rdlen);
+  return off + 12u;
+}
+
+static const UINT32 k_peer = 0x0302A8C0u; /* 192.168.2.3, wire order */
+
+int main(void) {
+  char name[320];
+  UINT8 rep[512];
+  UINT32 off, rc, len;
+
+  g_cfg.ip = 0x0201A8C0u; /* 192.168.1.2 */
+  g_cfg.mask = 0x00FFFFFFu;
+  g_cfg.gw = 0x0101A8C0u;
+  memset(&g_dev, 0, sizeof(g_dev));
+  net_dns_set_server(k_peer);
+
+  /* 1. The plain case, and the bytes the resolver is supposed to send. */
+  reset_link();
+  rc = net_dns_resolve("example.com");
+  ok(rc == 0, "simple name accepted");
+  ok(g_out_count == 1u, "simple name sends one query");
+  ok(g_out_len == 12u + 13u + 4u, "simple query length");
+  ok(g_out_len == g_qlen, "reported length is what went out");
+  ok(g_out[12] == 7u && memcmp(g_out + 13, "example", 7) == 0,
+     "first label on the wire");
+  ok(g_out[20] == 3u && memcmp(g_out + 21, "com", 3) == 0, "second label");
+  ok(g_out[24] == 0u, "root terminator");
+  ok(g_out[25] == 0u && g_out[26] == 1u, "QTYPE A after the name");
+  ok(g_out[27] == 0u && g_out[28] == 1u, "QCLASS IN after QTYPE");
+  ok(g_out_dport == 53u, "sent to the DNS port");
+  ok(g_out_sport == NET_DNS_LOCAL_PORT, "sent from the resolver's own port");
+  ok((g_out[2] & 0x01u) != 0u && g_out[5] == 1u, "RD set, one question");
+
+  /* 2. "example.com." is the same name, not a second label "" . */
+  reset_link();
+  ok(net_dns_resolve("example.com.") == 0, "trailing dot accepted");
+  ok(g_out_len == 29u && g_out[24] == 0u, "trailing dot encodes the same");
+
+  /* 3. Shapes that are not names. None of them may put a query on the wire. */
+  reset_link();
+  ok(net_dns_resolve("a..b") == -1, "empty label refused");
+  ok(g_out_count == 0u, "empty label sends nothing");
+  ok(net_dns_resolve(".") == -1, "bare dot refused");
+  ok(net_dns_resolve("") == -1, "empty name refused");
+
+  {
+    UINT32 lens[1] = {64u};
+    make_name(name, sizeof(name), lens, 1);
+    reset_link();
+    ok(net_dns_resolve(name) == -1, "64-byte label refused");
+    ok(g_out_count == 0u, "64-byte label sends nothing");
+  }
+
+  /* 4. A name the old buffer could not hold: 63+63+63+61 = 255 wire bytes. */
+  {
+    UINT32 lens[4] = {63u, 63u, 63u, 61u};
+    make_name(name, sizeof(name), lens, 4);
+    reset_link();
+    rc = net_dns_resolve(name);
+    ok(rc == 0, "255-byte name accepted");
+    ok(g_qlen == 12u + 255u + 4u, "255-byte name query length");
+    ok(g_qlen <= (UINT32)sizeof(g_query), "255-byte query fits the buffer");
+    ok(g_out_len == g_qlen && g_out[12] == 63u, "255-byte name on the wire");
+    ok(g_out[12u + 254u] == 0u, "root terminator inside the name");
+    ok(g_out[12u + 255u] == 0u && g_out[12u + 256u] == 1u,
+       "QTYPE A after a 255-byte name");
+    ok(g_out[12u + 257u] == 0u && g_out[12u + 258u] == 1u,
+       "QCLASS IN after a 255-byte name");
+  }
+
+  /* 5. One byte too long is still refused - and the query length never
+   *    exceeds the buffer, which is the invariant that used to break at 146. */
+  {
+    UINT32 lens[4] = {63u, 63u, 63u, 62u};
+    make_name(name, sizeof(name), lens, 4);
+    reset_link();
+    ok(net_dns_resolve(name) == -1, "256-byte name refused");
+    ok(g_out_count == 0u, "256-byte name sends nothing");
+  }
+
+  /* 6. The exact boundary the old code overflowed at: a 146-byte wire name.
+   *    Under the old arithmetic this produced g_qlen == 162 for a 160-byte
+   *    buffer, i.e. a query that read past the array. */
+  {
+    UINT32 lens[3] = {63u, 63u, 16u};
+    make_name(name, sizeof(name), lens, 3);
+    reset_link();
+    rc = net_dns_resolve(name);
+    ok(rc == 0, "146-byte name accepted");
+    ok(g_qlen == 12u + 146u + 4u, "146-byte name query length");
+    ok(g_qlen <= (UINT32)sizeof(g_query), "146-byte query stays in bounds");
+    ok(g_out_len == g_qlen, "146-byte query length on the wire");
+    ok(g_out[12u + 146u + 3u] == 1u, "QCLASS is the last byte of the query");
+  }
+
+  /* 7. A well-formed answer sets the address. 1.2.3.4 on the wire. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the answer tests");
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 1u, 4u);
+  rep[off + 0] = 1u; rep[off + 1] = 2u; rep[off + 2] = 3u; rep[off + 3] = 4u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer);
+  ok(net_dns_status() == 2, "A record accepted");
+  ok(net_dns_addr() == 0x04030201u, "address stored in wire order");
+
+  /* 8. The same answer from the wrong peer is ignored. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the wrong peer test");
+  net_dns_input(rep, off, k_peer ^ 1u);
+  ok(net_dns_status() == 1, "answer from another host ignored");
+  ok(net_dns_addr() == 0u, "no address from another host");
+
+  /* 9. CNAME then A: the answer that matters is the second record. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the CNAME test");
+  off = reply_header(rep, 0x81u, 1u, 2u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 2u); /* CNAME, two rdata bytes */
+  rep[off + 0] = 0xC0u;
+  rep[off + 1] = 0x0Cu;
+  off += 2u;
+  off = put_a_answer(rep, off, 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer);
+  ok(net_dns_status() == 2, "answer after a CNAME accepted");
+  ok(net_dns_addr() == 0x0900000Au, "CNAME chain address");
+
+  /* 10. A reserved label type in the question name is a malformed message, not
+   *     a length. The old walk added 0x41+1 to the offset, so the "answers"
+   *     this test places exactly where that walk lands were accepted as real:
+   *     an address out of a message the server never sent in that form. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the reserved-label test");
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  rep[off + 0] = 0x41u; /* 0b01xxxxxx: reserved, byte value 65 */
+  memset(rep + off + 1, 'x', 65);
+  off += 66u;
+  rep[off + 0] = 0xC0u; /* the name the old walk thought it was reading */
+  rep[off + 1] = 0x0Cu;
+  put_be16(rep + off + 2, 1); /* QTYPE, where the old walk thought it was */
+  put_be16(rep + off + 4, 1);
+  off += 6u;
+  ok(off == 84u, "the fake answer starts where the old walk landed");
+  off = put_a_answer(rep, off, 1u, 4u);
+  rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer);
+  ok(net_dns_status() == 1, "reserved label type aborts the parse");
+  ok(net_dns_addr() == 0u, "no address from a malformed message");
+
+  /* 11. A truncated response is its own failure. The answer section here does
+   *     hold an A record - a server that set TC and still appended one - and
+   *     the old code took it: status 2 with an address out of a message the
+   *     server itself said was incomplete. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the TC test");
+  off = reply_header(rep, 0x83u, 1u, 1u); /* QR + TC */
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 1u, 4u);
+  rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer);
+  ok(net_dns_status() == 3, "truncated response is a failure");
+  ok(net_dns_addr() == 0u, "no address from a truncated response");
+
+  /* 12. An answer that is not 4 bytes of IPv4 is not an address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the rdlen test");
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 1u, 6u);
+  memset(rep + off, 0xAB, 6);
+  off += 6u;
+  net_dns_input(rep, off, k_peer);
+  ok(net_dns_status() == 3, "wrong rdlen is refused");
+  ok(net_dns_addr() == 0u, "no address from a wrong rdlen");
+
+  /* 13. skip_name() itself: pointer past the end, and a name that never
+   *     terminates. Both report the end of the message. */
+  {
+    UINT8 buf[8] = {0xC0u, 0x0Cu, 0x03u, 'a', 'b', 'c', 0x03u, 0xC0u};
+    len = skip_name(buf, sizeof(buf), 0u);
+    ok(len == 2u, "a pointer name is two bytes");
+    len = skip_name(buf, sizeof(buf), 2u);
+    ok(len == sizeof(buf), "unterminated name stops the walk");
+    len = skip_name(buf, sizeof(buf), 7u);
+    ok(len == sizeof(buf), "pointer past the end stops the walk");
+    len = skip_name(buf, 1u, 0u);
+    ok(len == 1u, "zero-length buffer");
+  }
+
+  printf("%u checks, %u failures\n", g_checks, g_fails);
+  return g_fails == 0u ? 0 : 1;
+}
