@@ -423,6 +423,46 @@ static void test_ps2(void) {
     nd_input_push(&event);
   }
   CHECK((g_head + 1u) % ND_EVENT_QUEUE == g_tail);
+
+  /* Numeric keypad. Set 1 sends 0x47..0x53 without the 0xE0 prefix, so these
+   * bytes are only ever the pad; the decoder used to look them up in the
+   * printable map, find nothing there and drop them. NumLock (0x45) picks
+   * between the digits and the navigation labels printed on the same keys. */
+  while (nd_input_pop(&event)) {
+    /* the queue was filled to the brim above */
+  }
+  g_num = 1;
+  g_extended = 0;
+  key_down(0x48u); /* KP8 */
+  key_down(0x52u); /* KP0 */
+  key_down(0x53u); /* KP. */
+  key_down(0x4Au); /* KP- */
+  key_down(0x4Eu); /* KP+ */
+  key_down(0x37u); /* KP* */
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '8');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '0');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '.');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '-');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '+');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '*');
+  CHECK(!nd_input_pop(&event));
+  key_down(0x45u); /* NumLock off: the pad becomes the navigation cluster */
+  key_down(0x47u); /* KP7 -> Home */
+  key_down(0x48u); /* KP8 -> Up */
+  key_down(0x4Bu); /* KP4 -> Left */
+  key_down(0x51u); /* KP3 -> PgDn */
+  key_down(0x53u); /* KP. -> Delete */
+  key_down(0x4Cu); /* KP5: nothing, and nothing logged as swallowed */
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == ND_KEY_HOME);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_UP);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_LEFT);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_PGDN);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_DELETE);
+  CHECK(!nd_input_pop(&event));
+  key_down(0x45u); /* back to digits */
+  key_down(0x47u);
+  CHECK(nd_input_pop(&event) && event.key == '7');
+  CHECK(!nd_input_pop(&event));
 }
 
 /* irq_unregister() only masks a line; it keeps the vector and the flags, so a

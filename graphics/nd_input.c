@@ -423,6 +423,14 @@ static UINT8 g_extended;
 
 static int g_shift;
 static int g_caps;
+/* NumLock. The 8042 cannot be asked for this bit - the lock lives in the
+ * keyboard, not the controller - so the driver owns it and starts from the
+ * state firmware leaves on almost every PC: lighting the pad as digits. 0x45
+ * flips it from then on. Without it the numeric pad had no meaning at all:
+ * set 1 sends 0x47..0x53 for the pad without the 0xE0 prefix the arrow
+ * cluster uses, and g_keymap has no entry there, so every key on a desk
+ * keyboard's pad was silently dropped. */
+static int g_num;
 static int g_ctrl;
 static int g_alt;
 
@@ -1177,6 +1185,10 @@ void nd_input_init(void) {
   g_extended = 0;
   g_shift = 0;
   g_caps = 0;
+  /* Firmware lights NumLock on a typical PC and there is no register that says
+   * which way it left the lock, so the pad starts out typing digits. Pressing
+   * NumLock (0x45) moves it to the navigation labels and back. */
+  g_num = 1;
   g_ctrl = 0;
   g_buttons = 0;
   {
@@ -1454,7 +1466,7 @@ static const char g_keymap[128] = {
     [0x24] = 'j', [0x25] = 'k', [0x26] = 'l', [0x27] = ';', [0x28] = '\'',
     [0x29] = '`', [0x2B] = '\\', [0x2C] = 'z', [0x2D] = 'x', [0x2E] = 'c',
     [0x2F] = 'v', [0x30] = 'b', [0x31] = 'n', [0x32] = 'm', [0x33] = ',',
-    [0x34] = '.', [0x35] = '/', [0x39] = ' ',
+    [0x34] = '.', [0x35] = '/', [0x37] = '*', [0x39] = ' ',
 };
 
 static const char g_keymap_shift[128] = {
@@ -1467,7 +1479,7 @@ static const char g_keymap_shift[128] = {
     [0x24] = 'J', [0x25] = 'K', [0x26] = 'L', [0x27] = ':', [0x28] = '"',
     [0x29] = '~', [0x2B] = '|', [0x2C] = 'Z', [0x2D] = 'X', [0x2E] = 'C',
     [0x2F] = 'V', [0x30] = 'B', [0x31] = 'N', [0x32] = 'M', [0x33] = '<',
-    [0x34] = '>', [0x35] = '?', [0x39] = ' ',
+    [0x34] = '>', [0x35] = '?', [0x37] = '*', [0x39] = ' ',
 };
 
 /* Keys the decoder has produced, and swallowed bytes it has already
@@ -1559,6 +1571,14 @@ static void key_down(UINT8 code) {
   case 0x3A:
     g_caps = !g_caps;
     return;
+  case 0x45:
+    g_num = !g_num;
+    return;
+  case 0x46:
+    /* Scroll Lock: nothing in this system scrolls to a lock, but the make
+     * code must not fall through to a keymap lookup that finds nothing and
+     * then logs the byte as swallowed. */
+    return;
   case 0x01:
     push_key(ND_KEY_ESC);
     return;
@@ -1611,6 +1631,40 @@ static void key_down(UINT8 code) {
       push_key(ND_KEY_ENTER);
       break;
     default:
+      break;
+    }
+    return;
+  }
+
+  /* Numeric keypad. Set 1 sends 0x47..0x53 for the pad *without* the 0xE0
+   * prefix, which is what makes it distinguishable from the arrow cluster that
+   * reuses the same bytes extended. Every one of these codes used to reach the
+   * g_keymap lookup below, find nothing there, and be dropped: a desk keyboard
+   * with NumLock lit typed no digits at all from the pad, and with it unlit the
+   * labelled Home/End/PgUp/PgDn/arrows were dead too. NumLock picks which set
+   * of labels is in force, the way the key says. */
+  if (code >= 0x47u && code <= 0x53u) {
+    static const char pad_digits[13] = {
+        '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.',
+    };
+
+    if (g_num != 0) {
+      push_key((UINT32)(UINT8)pad_digits[code - 0x47u]);
+      return;
+    }
+    switch (code) {
+    case 0x47: push_key(ND_KEY_HOME);   break; /* KP7 */
+    case 0x48: push_key(ND_KEY_UP);     break; /* KP8 */
+    case 0x49: push_key(ND_KEY_PGUP);   break; /* KP9 */
+    case 0x4B: push_key(ND_KEY_LEFT);   break; /* KP4 */
+    case 0x4D: push_key(ND_KEY_RIGHT);  break; /* KP6 */
+    case 0x4F: push_key(ND_KEY_END);    break; /* KP1 */
+    case 0x50: push_key(ND_KEY_DOWN);   break; /* KP2 */
+    case 0x51: push_key(ND_KEY_PGDN);   break; /* KP3 */
+    case 0x53: push_key(ND_KEY_DELETE); break; /* KP. */
+    default:
+      /* KP5, KP- and KP+ have no second label; the one Insert would need is
+       * not a key this system has. */
       break;
     }
     return;
