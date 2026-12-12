@@ -153,7 +153,8 @@ static int io_recv(void *ctx, UINT8 *buf, UINT32 max) {
  * non-standard port is entitled to reject a request whose Host disagrees with
  * the socket it arrived on, and virtual hosts key off exactly this string. */
 static int build_request(char *req, UINT32 cap, const char *host,
-                         const char *path, UINT16 port, UINT16 dflt_port) {
+                         const char *path, const char *cookie,
+                         UINT16 port, UINT16 dflt_port) {
   UINT32 n = 0;
   const char *p;
   char digits[6];
@@ -172,14 +173,33 @@ static int build_request(char *req, UINT32 cap, const char *host,
     }
     while (nd > 0u && n < cap) req[n++] = digits[--nd];
   }
+  /* The session id a dynamic page handed out. It has to travel on the same
+   * request that asks for the next page, or a PHP session (and any login)
+   * starts over on every click. */
+  if (cookie != (const char *)0 && *cookie != 0) {
+    for (p = "\r\nCookie: "; *p != 0 && n < cap; p++) req[n++] = *p;
+    for (p = cookie; *p != 0 && n < cap; p++) req[n++] = *p;
+  }
   for (p = "\r\nConnection: close\r\n\r\n"; *p != 0 && n < cap; p++) req[n++] = *p;
   return (int)n;
 }
 
+/* Same request without a Cookie header: the entry points that have no session
+ * (the updater, the E2E probe) keep their old signatures. */
 int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap) {
+  return https_get_ex(ip, port, host, path, (const char *)0, now_unix, out, cap);
+}
+
+int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
+             UINT8 *out, UINT32 cap) {
+  return http_get_ex(ip, port, host, path, (const char *)0, out, cap);
+}
+
+int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                 const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap) {
   tls_io_t io;
-  char req[256];
+  char req[640];
   UINT32 off = 0, rl;
   int rc, got, mode;
 
@@ -292,7 +312,7 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
     }
   }
 
-  rl = (UINT32)build_request(req, sizeof(req), host, path, port,
+  rl = (UINT32)build_request(req, sizeof(req), host, path, cookie, port,
                              (UINT16)NET_HTTP_PORT_TLS);
   if (mode == 1) {
     rc = tls13_client_write(&g_tls13, (const UINT8 *)req, rl);
@@ -353,9 +373,9 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
  * sent without a handshake. There is no certificate and therefore nothing to
  * verify, so this path deliberately does not look at g_nroots - that check
  * belongs to TLS only, and applying it here is what made http:// unreachable. */
-int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
-             UINT8 *out, UINT32 cap) {
-  char req[288];
+int http_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                const char *cookie, UINT8 *out, UINT32 cap) {
+  char req[640];
   UINT32 off = 0, rl;
 
   if (out == (UINT8 *)0 || cap == 0u || host == (const char *)0 ||
@@ -396,7 +416,7 @@ int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
     return -1;
   }
 
-  rl = (UINT32)build_request(req, sizeof(req), host, path, port,
+  rl = (UINT32)build_request(req, sizeof(req), host, path, cookie, port,
                              (UINT16)NET_HTTP_PORT_PLAIN);
   if (net_tcp_send((const UINT8 *)req, rl) != 0) {
     kputs("[HTTP] send failed\n");

@@ -13,6 +13,8 @@
 #![no_main]
 #![no_std]
 
+use novus_apps::cookie::Jar;
+use novus_apps::html_entity;
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
     ascii_url, ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of,
@@ -43,9 +45,9 @@ const BODY_CAP: usize = 16384;
 const TEXT_CAP: usize = 12000;
 const MAX_LINES: usize = 700;
 
-/* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 340 bytes,
- * the host and path NUL-terminated inside their arrays. `reserved` carries
- * NOVU_HTTP_FLAG_PLAIN for an http:// target. */
+/* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 532 bytes,
+ * the host, path and cookie NUL-terminated inside their arrays. `reserved`
+ * carries NOVU_HTTP_FLAG_PLAIN for an http:// target. */
 #[repr(C, packed)]
 struct HttpsReq {
     host: [u8; 128],
@@ -56,6 +58,11 @@ struct HttpsReq {
     range_start: u64,
     range_len: u32,
     response_cap: u32,
+    /* `Cookie:` header value from the jar, "" when the host has no live
+     * session. Dynamic pages (PHP's session_start(), any login) hand back a
+     * session id in Set-Cookie and expect it on every later request; a client
+     * that drops it is a new visitor on every page. */
+    cookie: [u8; 192],
 }
 
 /* NOVU_HTTP_FLAG_PLAIN: bare TCP, no TLS, no trust anchor. */
@@ -64,6 +71,11 @@ const HTTP_FLAG_PLAIN: u8 = 0x01;
 /* The app has one page open; keeping the buffers static keeps a 16 KB
  * response off the small user stack. */
 static mut RAW: [u8; BODY_CAP] = [0; BODY_CAP];
+/* Session cookies for the sites visited in this run of the app: the whole
+ * jar is ~1 KB of BSS and survives navigations, which is the entire point -
+ * a PHP session id handed out on the first page has to come back on the
+ * second one. */
+static mut JAR: Jar = Jar::new();
 static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
 static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 
@@ -223,7 +235,19 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
         range_start: 0,
         range_len: 0,
         response_cap: out.len() as u32,
+        cookie: [0; 192],
     };
+
+    /* Cookies for this host, if a previous page set any. 191 bytes kept free
+     * of the NUL so the kernel-side copy always finds a terminator. */
+    {
+        let jar = unsafe { &*core::ptr::addr_of!(JAR) };
+        let n = jar.header(host.as_bytes(), &mut req.cookie[..191]);
+        req.cookie[n] = 0;
+        if n > 0 {
+            sys::write(b"[APP] http cookie\n");
+        }
+    }
 
     /* RFC 3986 3.3: the path may be empty and the query is the part that starts
      * with '?'. "http://host?q=1" therefore has an empty path and a query, and
@@ -626,42 +650,14 @@ fn push_byte(out: &mut [u8], n: &mut usize, c: u8) {
 }
 
 fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
-    /* Entities are short; a miss copies the '&' and lets the text through. */
+    /* Entities are short; a miss copies the '&' and lets the text through.
+     * The names themselves live in apps/src/html_entity.rs so the host test
+     * drives the same table the browser uses. */
     let rest = &src[*i..];
     let semi = rest.iter().take(12).position(|c| *c == b';');
 
     if let Some(s) = semi {
-        let name = &rest[1..s];
-        let ch: Option<char> = if let Some(num) = name.strip_prefix(b"#") {
-            if let Some(hex) = num.strip_prefix(b"x").or_else(|| num.strip_prefix(b"X")) {
-                core::str::from_utf8(hex).ok().and_then(|t| u32::from_str_radix(t, 16).ok())
-                    .and_then(char::from_u32)
-            } else {
-                core::str::from_utf8(num).ok().and_then(|t| t.parse::<u32>().ok())
-                    .and_then(char::from_u32)
-            }
-        } else if tag_is(name, b"amp") {
-            Some('&')
-        } else if tag_is(name, b"lt") {
-            Some('<')
-        } else if tag_is(name, b"gt") {
-            Some('>')
-        } else if tag_is(name, b"quot") {
-            Some('"')
-        } else if tag_is(name, b"apos") {
-            Some('\'')
-        } else if tag_is(name, b"nbsp") {
-            Some(' ')
-        } else if tag_is(name, b"mdash") {
-            Some('-')
-        } else if tag_is(name, b"ndash") {
-            Some('-')
-        } else if tag_is(name, b"hellip") {
-            Some('.')
-        } else {
-            None
-        };
-        if let Some(c) = ch {
+        if let Some(c) = html_entity::decode(&rest[1..s]) {
             let mut enc = [0u8; 4];
             for b in c.encode_utf8(&mut enc).as_bytes() {
                 push_byte(out, n, *b);
@@ -672,6 +668,23 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
     }
     push_byte(out, n, b'&');
     *i += 1;
+}
+
+/* Absorb every Set-Cookie the response carried. Called before a redirect
+ * hop is followed, so a login flow that answers 302 with a fresh session id
+ * arrives at the next page already holding it - PHP's header("Location: …")
+ * after session_start() is exactly this shape. */
+fn cookie_absorb(host: &str, raw: &[u8]) {
+    let end = find(raw, b"\r\n\r\n").unwrap_or(raw.len());
+    let head = &raw[..end];
+    let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
+
+    for line in head.split(|c| *c == b'\n') {
+        let line = trim_cr(line);
+        if starts_ci(line, b"set-cookie:") {
+            jar.store(host.as_bytes(), trim_blanks(&line[11..]));
+        }
+    }
 }
 
 /* A deliberately small reader: skip script/style bodies, drop every tag, keep
@@ -735,14 +748,27 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     }
                 }
 
-                if !is_close && (tag_is(name, b"script") || tag_is(name, b"style")) {
+                if !is_close
+                    && (tag_is(name, b"script")
+                        || tag_is(name, b"style")
+                        || tag_is(name, b"title"))
+                {
                     /* Skip to the matching close tag; a page without one ends
-                     * the document rather than dumping code as text. */
+                     * the document rather than dumping code as text.
+                     *
+                     * `title` belongs here for the same reason `script` does:
+                     * its text is not body content. Leaving it in made every
+                     * page with a <title> start with the title as a duplicate
+                     * first line ("PHP 会话演示" twice, "echo" above "第二页"),
+                     * which reads as a rendering fault rather than the page
+                     * saying the same thing twice. */
                     let mut j = i + len + 1;
                     let mut found = false;
                     while j + 8 <= src.len() {
                         if src[j] == b'<'
-                            && (starts_ci(&src[j..], b"</script") || starts_ci(&src[j..], b"</style"))
+                            && (starts_ci(&src[j..], b"</script")
+                                || starts_ci(&src[j..], b"</style")
+                                || starts_ci(&src[j..], b"</title"))
                         {
                             if let Some(k) = src[j..].iter().position(|c| *c == b'>') {
                                 i = j + k + 1;
@@ -1232,6 +1258,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             return;
         }
         got = rc as usize;
+        cookie_absorb(host, &buf[..got]);
         let Some((c, b, ch)) = parse_head(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");

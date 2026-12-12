@@ -33,7 +33,13 @@ int net_http_add_ca(const UINT8 *der, UINT32 len);
 UINT32 net_http_root_count(void);
 
 /* Perform a GET and write the response body into out[cap]. Returns the body
- * length, or -1. `now_unix` feeds certificate validity checking. */
+ * length, or -1. `now_unix` feeds certificate validity checking. `cookie` is a
+ * `Cookie:` header value ("" or NULL for none): dynamic pages hand out a
+ * session id in Set-Cookie and expect it on every later request. */
+int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                 const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap);
+
+/* Same, no cookies. */
 int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap);
 
@@ -41,6 +47,9 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
  * line, headers, body) into out[cap]. Same request bytes as https_get; there is
  * no handshake and no trust anchor to check, which is what an http:// URL
  * means. Returns the byte count, or -1. */
+int http_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                const char *cookie, UINT8 *out, UINT32 cap);
+
 int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
              UINT8 *out, UINT32 cap);
 

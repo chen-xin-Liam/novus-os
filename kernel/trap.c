@@ -1187,8 +1187,9 @@ static void sys_https_call_body(trap_frame_t *f) {
    * terminator inside it, so accepting it means reading past the struct -
    * and `https_get` would then send those bytes as the SNI name. */
   if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
-      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
-    kputs("[HTTP] unterminated host/path\n");
+      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path) ||
+      bounded_strlen(req.cookie, sizeof(req.cookie)) >= sizeof(req.cookie)) {
+    kputs("[HTTP] unterminated host/path/cookie\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1288,11 +1289,15 @@ static void sys_https_call_body(trap_frame_t *f) {
    * which half broke - scheme, host, port, or the exchange itself. */
   kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
   kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
-  kputs(" ip="); kputs_hex(ip); kputs("\n");
+  kputs(" ip="); kputs_hex(ip);
+  if (req.cookie[0] != 0) {
+    kputs(" cookie="); kputs_dec(bounded_strlen(req.cookie, sizeof(req.cookie)));
+  }
+  kputs("\n");
   if (plain) {
-    rc = http_get(ip, dport, req.host, req.path, g_https_buf, cap);
+    rc = http_get_ex(ip, dport, req.host, req.path, req.cookie, g_https_buf, cap);
   } else {
-    rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
+    rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u, g_https_buf, cap);
   }
   /* Signed print: kputs_dec takes an unsigned value, so a failed fetch used to
    * read "rc=18446744073709551615" instead of "-1" - the one log line a reader
