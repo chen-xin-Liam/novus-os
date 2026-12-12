@@ -59,6 +59,35 @@ impl Runner {
         }
     }
 
+    /// `href` 属性值 → 地址：喂进去的是标签里那两个引号之间的原始字节，
+    /// 比对解码 + 去空白之后的名字。`None` 表示这个链接应当被丢掉。
+    fn href(&mut self, name: &str, raw: &str, want: Option<&str>) {
+        let mut buf = [0u8; URL_MAX];
+        let got = url::href_attr(raw.as_bytes(), &mut buf).map(|n| {
+            String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into())
+        });
+        self.checks += 1;
+        let want = want.map(|s| s.to_string());
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: href_attr({:?}) = {:?}, want {:?}", name, raw, got, want);
+        }
+    }
+
+    /// 标签（`<a` 之后、`>` 之前的字节）里的 href → 地址。
+    fn tag(&mut self, name: &str, tag: &str, want: Option<&str>) {
+        let mut buf = [0u8; URL_MAX];
+        let got = url::find_href(tag.as_bytes(), &mut buf).map(|n| {
+            String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into())
+        });
+        self.checks += 1;
+        let want = want.map(|s| s.to_string());
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: find_href({:?}) = {:?}, want {:?}", name, tag, got, want);
+        }
+    }
+
     /// 折叠一条**写进复用缓冲**的地址：缓冲前半段是上一次更长的地址，`url` 只
     /// 覆盖真正的长度 `n`，后面留着旧字节。浏览器地址栏就是同一个 `[u8; URL_MAX]`
     /// 被反复覆写，所以这条路径必须只看 `n` 以内。
@@ -292,6 +321,78 @@ fn main() {
         r.scheme("too long", &long, (long.as_str(), SCHEME_NOROOM));
     }
     r.scheme("empty stays empty", "", ("", SCHEME_AS_IS));
+
+    /* ---- href 属性值：字符引用与换行 ------------------------------------
+     * 属性不是 URL。页面里 `?p=2&amp;q=x` 过去被原样塞进链接表，服务器收到
+     * 的第二个参数叫 "amp;q"；`href="/a\n/b"` 把裸换行写进请求行，请求行
+     * 在 "/a" 之后就被截断。 */
+    r.href("amp in query", "?p=2&amp;q=x", Some("?p=2&q=x"));
+    r.href("numeric amp", "?a=1&#38;b=2", Some("?a=1&b=2"));
+    r.href("hex numeric amp", "?a=1&#x26;b=2", Some("?a=1&b=2"));
+    r.href("uppercase entity", "?a=1&AMP;b=2", Some("?a=1&b=2"));
+    r.href("lt and gt", "/x?a=&lt;b&gt;", Some("/x?a=<b>"));
+    r.href("quot", "/q?a=&quot;v&quot;", Some("/q?a=\"v\""));
+    r.href("apos", "/q?a=&apos;v&apos;", Some("/q?a='v'"));
+    /* 不认识的实体与裸 & 都是普通文本，不能凭空吃掉。 */
+    r.href("unknown entity kept", "/q?a=&foo;b", Some("/q?a=&foo;b"));
+    r.href("bare ampersand kept", "/q?a=1&b=2", Some("/q?a=1&b=2"));
+    r.href("half entity kept", "/q?a=&ampb", Some("/q?a=&ampb"));
+    /* 折行的属性值：制表/换行属于排版，不属于地址；首尾空白裁掉，
+     * 中间的空格保留（请求目标那一步会百分号编码）。 */
+    r.href("newline inside", "/a\n/b", Some("/a/b"));
+    r.href("tab inside", "/a\t/b", Some("/a/b"));
+    r.href("crlf inside", "/a\r\n/b", Some("/a/b"));
+    r.href("padded", "  /a/b  ", Some("/a/b"));
+    r.href("inner space kept", "/a b", Some("/a b"));
+    r.href("utf8 numeric", "&#20013;.html", Some("中.html"));
+    r.href("empty", "", None);
+    r.href("only space", "   ", None);
+    r.href("nul ref replaced", "/a&#0;b", Some("/a\u{FFFD}b"));
+
+    /* 端到端：属性 → 解析出的完整地址。 */
+    {
+        let mut buf = [0u8; URL_MAX];
+        let n = url::href_attr(b"?p=2&amp;q=x", &mut buf).unwrap();
+        let loc = String::from_utf8(buf[..n].to_vec()).unwrap();
+        let got = resolve_url("http://host/list?p=1", &loc, &mut buf)
+            .map(|m| String::from_utf8(buf[..m].to_vec()).unwrap());
+        r.checks += 1;
+        if got.as_deref() != Some("http://host/list?p=2&q=x") {
+            r.fails += 1;
+            println!("FAIL href->resolve amp: got {:?}", got);
+        }
+        /* 无引号 `/a/b`：旧实现遇到 '/' 就断，名字为空，链接整个消失。 */
+        let n = url::href_attr(b"/a/b", &mut buf).unwrap();
+        let loc = String::from_utf8(buf[..n].to_vec()).unwrap();
+        let got = resolve_url("http://host/dir/page.html", &loc, &mut buf)
+            .map(|m| String::from_utf8(buf[..m].to_vec()).unwrap());
+        r.checks += 1;
+        if got.as_deref() != Some("http://host/a/b") {
+            r.fails += 1;
+            println!("FAIL href->resolve unquoted: got {:?}", got);
+        }
+    }
+    /* 超长属性值拒绝，不截断成另一个地址。 */
+    {
+        let long = format!("/{}", "a".repeat(URL_MAX));
+        r.href("too long refused", &long, None);
+    }
+
+    /* 标签里取 href：引号 / 无引号 / 大小写 / 缺等号 / 没有 href。
+     * ` href=/a/b` 旧实现遇到 '/' 就断，取到空串，链接整个消失。 */
+    r.tag("quoted", " href=\"/a/b\"", Some("/a/b"));
+    r.tag("quoted single", " href='/a/b'", Some("/a/b"));
+    r.tag("unquoted path", " href=/a/b", Some("/a/b"));
+    r.tag("unquoted trailing slash", " href=/a/", Some("/a/"));
+    r.tag("unquoted amp entity", " href=\"?p=2&amp;q=x\"", Some("?p=2&q=x"));
+    r.tag("unquoted with entity", " href=?p=2&amp;q=x", Some("?p=2&q=x"));
+    r.tag("uppercase", " HREF=\"/x\"", Some("/x"));
+    r.tag("space around =", " href = \"/x\" ", Some("/x"));
+    r.tag("missing equals", " hreffoo=\"/x\"", None);
+    r.tag("no href", " id=\"main\"", None);
+    r.tag("empty value", " href=\"\"", None);
+    r.tag("wrapped value", " href=\"/a\n/b\"", Some("/a/b"));
+    r.tag("followed by attr", " href=/a/b class=x", Some("/a/b"));
 
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;

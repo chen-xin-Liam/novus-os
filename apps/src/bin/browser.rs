@@ -15,8 +15,8 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    ensure_scheme, norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci, strip_scheme,
-    trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
+    ensure_scheme, find_href, norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci,
+    strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -454,54 +454,6 @@ fn link_reset() {
         *core::ptr::addr_of_mut!(NLINK) = 0;
         *core::ptr::addr_of_mut!(NSPAN) = 0;
     }
-}
-
-/* `href` inside a tag, quoted or bare. Returns the length copied. */
-fn find_href(tag: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut i = 0;
-
-    while i + 4 <= tag.len() {
-        if starts_ci(&tag[i..], b"href")
-            && (i == 0 || tag[i - 1].is_ascii_whitespace())
-        {
-            let mut j = i + 4;
-            while j < tag.len() && tag[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j >= tag.len() || tag[j] != b'=' {
-                i += 1;
-                continue;
-            }
-            j += 1;
-            while j < tag.len() && tag[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let quote = if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
-                let q = tag[j];
-                j += 1;
-                Some(q)
-            } else {
-                None
-            };
-            let start = j;
-            while j < tag.len() {
-                if let Some(q) = quote {
-                    if tag[j] == q {
-                        break;
-                    }
-                } else if tag[j].is_ascii_whitespace() || tag[j] == b'/' {
-                    break;
-                }
-                j += 1;
-            }
-            let n = (j - start).min(out.len() - 1);
-            out[..n].copy_from_slice(&tag[start..start + n]);
-            out[n] = 0;
-            return if n > 0 { Some(n) } else { None };
-        }
-        i += 1;
-    }
-    None
 }
 
 /* The link that owns text byte `off`, if any. A line can hold several links,
