@@ -100,8 +100,15 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
  * helpers below work on bytes inside `buf` because the path is folded in
  * place, in front of the query that is still to be moved. */
 
-fn at_is(buf: &[u8], base: usize, at: usize, p: &[u8]) -> bool {
-    base + at + p.len() <= buf.len() && &buf[base + at..base + at + p.len()] == p
+/* `plen` is the path's real length. Bounding the compare by `plen` and not by
+ * `buf.len()` matters: the address bar and the resolver reuse one
+ * `[u8; URL_MAX]`, so bytes past the current URL are leftovers from a longer
+ * previous address. Reading them made "/a/." (which must fold to "/a/") look
+ * like "/./" whenever a stale '/' sat right after the dot, which dropped the
+ * trailing slash - and a page at "/a/" that loses its slash sends every
+ * relative link one directory up. */
+fn at_is(buf: &[u8], base: usize, plen: usize, at: usize, p: &[u8]) -> bool {
+    at + p.len() <= plen && &buf[base + at..base + at + p.len()] == p
 }
 
 /* Drop the last segment written at `o` (and the '/' in front of it). */
@@ -122,20 +129,20 @@ fn remove_dots(buf: &mut [u8; URL_MAX], base: usize, plen: usize) -> usize {
     while i < plen {
         let rest = plen - i;
 
-        if at_is(buf, base, i, b"../") {
+        if at_is(buf, base, plen, i, b"../") {
             i += 3;
-        } else if at_is(buf, base, i, b"./") {
+        } else if at_is(buf, base, plen, i, b"./") {
             i += 2;
-        } else if at_is(buf, base, i, b"/./") {
+        } else if at_is(buf, base, plen, i, b"/./") {
             i += 2; /* input becomes "/..." */
         } else if rest == 2 && buf[base + i] == b'/' && buf[base + i + 1] == b'.' {
             i = plen;
             buf[base + o] = b'/';
             o += 1;
-        } else if at_is(buf, base, i, b"/../") {
+        } else if at_is(buf, base, plen, i, b"/../") {
             i += 3; /* input becomes "/..." */
             o = pop_seg(buf, base, o);
-        } else if rest == 3 && at_is(buf, base, i, b"/..") {
+        } else if rest == 3 && at_is(buf, base, plen, i, b"/..") {
             i = plen;
             o = pop_seg(buf, base, o);
             buf[base + o] = b'/';
@@ -202,6 +209,39 @@ pub fn norm_url(buf: &mut [u8; URL_MAX], n: usize) -> usize {
         buf.copy_within(e..n, a + newp);
     }
     a + newp + (n - e)
+}
+
+/* ASCII whitespace around an address typed or pasted into the bar is not part
+ * of it. The trimming lives here, next to the rest of the address rules, so
+ * the host-side test can drive it with the exact bytes a paste carries.
+ *
+ * This started as two loops inside browser.rs that removed ' ' and '\t' at the
+ * front and ' ', '\t' and '\r' at the end. A URL copied out of a terminal, a
+ * mail or a Windows clipboard arrives as "http://host/page\r\n": the '\r' went
+ * away, the '\n' stayed, and it ended up inside the request target (or the host
+ * name when the copy had the newline in front), so a correct address failed
+ * the lookup. All of ASCII whitespace is trimmed now, on both sides. */
+pub fn trim_url_space(buf: &mut [u8; URL_MAX], n: usize) -> usize {
+    let mut n = if n > URL_MAX { URL_MAX } else { n };
+    let mut start = 0usize;
+
+    while start < n && is_url_space(buf[start]) {
+        start += 1;
+    }
+    while n > start && is_url_space(buf[n - 1]) {
+        n -= 1;
+    }
+    if start > 0 {
+        buf.copy_within(start..n, 0);
+        n -= start;
+    }
+    n
+}
+
+/* The five ASCII whitespace bytes plus the two C ones: a paste can carry any of
+ * them, and none of them belongs in an address. */
+fn is_url_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0b || b == 0x0c
 }
 
 /* Append up to three strings into a URL buffer, refusing anything that would
