@@ -50,6 +50,20 @@
 #define AHCI_CMD_FLUSH_EXT 0xEAu
 #define AHCI_CMD_FLUSH 0xE7u
 #define AHCI_CMD_STANDBY_IMM 0xE0u
+#define AHCI_PXSIG 0x24u
+
+/* PxSIG (AHCI 1.3 3.3.9) says what answered on the link, and it is the only
+ * thing that does: the DET bits only claim "something is there". Only 0x101 is
+ * an ATA disk. */
+#define AHCI_SIG_ATA   0x00000101u
+#define AHCI_SIG_ATAPI 0xEB140101u
+#define AHCI_SIG_SEMB  0xC33C0101u
+#define AHCI_SIG_PM    0x96690101u
+#define AHCI_SIGK_ATA   0
+#define AHCI_SIGK_ATAPI 1
+#define AHCI_SIGK_SEMB  2
+#define AHCI_SIGK_PM    3
+#define AHCI_SIGK_ODD   4
 
 typedef struct {
   UINT32 dba;
@@ -552,6 +566,24 @@ static int ahci_blk_powerdown(void *ctx) {
  * therefore reports UNKNOWN for an AHCI drive rather than a state nobody
  * can vouch for. */
 
+/* Classify a port signature. Kept apart from the probe so the host test can
+ * pin the table: everything except 0x101 must stay away from IDENTIFY. */
+static int ahci_sig_kind(UINT32 sig) {
+  if (sig == AHCI_SIG_ATA) {
+    return AHCI_SIGK_ATA;
+  }
+  if (sig == AHCI_SIG_ATAPI) {
+    return AHCI_SIGK_ATAPI;
+  }
+  if (sig == AHCI_SIG_SEMB) {
+    return AHCI_SIGK_SEMB;
+  }
+  if (sig == AHCI_SIG_PM) {
+    return AHCI_SIGK_PM;
+  }
+  return AHCI_SIGK_ODD;
+}
+
 static int ahci_port_init(volatile UINT32 *hba, UINT32 index,
                           UINT64 controller_id) {
   ahci_port_t *p;
@@ -605,6 +637,48 @@ static int ahci_port_init(volatile UINT32 *hba, UINT32 index,
   ahci_write(p->regs, AHCI_PXIS, 0xFFFFFFFFu);
   ahci_write(p->regs, AHCI_PXSERR, 0xFFFFFFFFu);
   ahci_start_engine(p->regs);
+  /* A trained link is not a disk. PxSIG names the device class, and a q35
+   * machine with -drive if=ide puts the optical drive on port 1 as an ATAPI
+   * device - which does not implement IDENTIFY DEVICE at all, so it aborts the
+   * command (tfd error 0x04 ABRT) and every boot logged
+   * "[AHCI] port 1 cmd 0xEC failed is 0x40000001 tfd 0x441" for a port that was
+   * never a disk.
+   *
+   * The read has to come *after* the engine starts: the signature is loaded
+   * from the D2H Register FIS the device sends to the FIS receive area, so
+   * PxSIG reads 0xFFFFFFFF before PxCMD.ST (AHCI 1.3 3.3.9, "valid only when
+   * PxCMD.ST is set"). Reading it earlier cost the disk: the very first build
+   * of this check ran before ahci_start_engine() and skipped port 0 - the boot
+   * came up with no block device at all. So the ordering is part of the fix.
+   *
+   * A signature nobody loaded (0 or a floating bus) is not evidence of a
+   * non-disk: that case falls through to IDENTIFY, exactly as before, and a
+   * failure there stays visible in the log. */
+  {
+    static UINT32 said;
+    UINT32 sig = ahci_read(p->regs, AHCI_PXSIG);
+    int    kind = ahci_sig_kind(sig);
+
+    if (kind != AHCI_SIGK_ATA && kind != AHCI_SIGK_ODD) {
+      UINT32 bit = 1u << (UINT32)kind;
+
+      if ((said & bit) == 0u) {
+        said |= bit;
+        kputs("[AHCI] port ");
+        kputs_hex((UINT64)index);
+        if (kind == AHCI_SIGK_ATAPI) {
+          kputs(": ATAPI device (no ATA block interface), skipped\n");
+        } else if (kind == AHCI_SIGK_SEMB) {
+          kputs(": enclosure management bridge, skipped\n");
+        } else {
+          kputs(": port multiplier, skipped\n");
+        }
+      }
+      ahci_stop_engine(p->regs);
+      ahci_release_port(p);
+      return 0;
+    }
+  }
   if (ahci_identify(p) != 0) {
     ahci_stop_engine(p->regs);
     ahci_release_port(p);
