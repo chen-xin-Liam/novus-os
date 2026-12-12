@@ -154,7 +154,11 @@ int vfs_rename_path(vfs_fs_t *fs, const char *old_path, const char *new_path);
 
 /* Read or write a whole small file by path. The file is created when it
  * is missing (write only). Both return 0 on success and -1 on failure;
- * the read requires the file to be exactly `len` bytes long. */
+ * the read requires the file to be exactly `len` bytes long.
+ *
+ * The write replaces the file: writing fewer bytes than the file already
+ * holds shrinks it, it does not leave the old tail behind. A back end that
+ * cannot give the tail blocks back answers -6 instead of pretending. */
 int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len);
 /* Create the missing components of `path` as directories. */
 int vfs_mkdir_path(vfs_fs_t *fs, const char *path);

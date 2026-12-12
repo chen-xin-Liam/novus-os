@@ -105,8 +105,22 @@ static int t_rename(vfs_fs_t *fs, UINT32 od, const char *on, UINT32 nd,
   return 0;
 }
 
-static void fake(vfs_fs_t *v, UINT8 readonly) {
-  memset(v, 0, sizeof(*v));
+/* fs/vfs.c shrinks a shorter whole-file rewrite through this on a NovusFS
+ * view. Every view here is FAT and reports size 0, so the call must never
+ * happen; the symbol is only needed to link. */
+INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
+                           const void *data, UINT32 len) {
+  (void)fs;
+  (void)ino;
+  (void)off;
+  (void)data;
+  (void)len;
+  failures++;
+  printf("FAIL: novusfs_replace_tail reached on a non-NovusFS view\n");
+  return -1;
+}
+
+static void fake(vfs_fs_t *v, UINT8 readonly) {  memset(v, 0, sizeof(*v));
   v->kind = VFS_KIND_FAT;
   v->root = 1u;
   v->readonly = readonly;

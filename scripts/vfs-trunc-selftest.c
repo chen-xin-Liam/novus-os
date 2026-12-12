@@ -21,6 +21,12 @@
  *     exactly as it was: nothing is released before the inode that named those
  *     blocks is durable.
  *
+ * The second half covers the same tail rule one level up, in vfs_write_file():
+ * a whole-file write shorter than the file already is - the update service
+ * journal is the kernel caller that changes length - must shrink the file, and
+ * the shorter size must survive a remount. Without it the reader of that file
+ * parsed the new head together with the previous, longer record.
+ *
  * Build/run: scripts/vfs-trunc-selftest.sh */
 
 #include <stdio.h>
@@ -363,6 +369,100 @@ int main(void) {
   CHECK(pointers_all_allocated(&in));
 
   /* Retrying on a disk that answers works, and returns exactly five blocks. */
+  CHECK(vfs_truncate(view, ino) == 0);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+
+  /* A whole-file write that is shorter than what the file holds has to
+   * shrink it. vfs_write_file() is the writer the kernel's own components
+   * use (the update service journal is 60..120 bytes depending on the
+   * message, the session record is fixed), and it wrote at offset 0 only:
+   * the file stayed at the old size and every byte past `len` survived, so a
+   * 60-byte journal was read back as the previous 120-byte one plus a new
+   * head. The reader trusts the size it gets, so the record it parsed was
+   * never the one that was written. */
+  pattern(data, FILE_LEN, 31u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 5u);
+  pattern(data, SHORT_LEN, 37u);
+  CHECK(vfs_write_file(view, "/big.bin", data, SHORT_LEN) == 0);
+  {
+    UINT64 size = 12345;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == SHORT_LEN);
+    CHECK(mode == VFS_MODE_FILE);
+  }
+  CHECK(file_matches(ino, SHORT_LEN, 37u));
+  CHECK(view->read(view, ino, SHORT_LEN, back, 16) == 0); /* past the new end */
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 1u);
+  CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+  CHECK(in.blocks == 1u);
+  CHECK(in.iblk == 0u);
+  CHECK(in.diblk == 0u);
+  CHECK(pointers_all_allocated(&in));
+
+  /* Between the two extremes: four old blocks down to two, still a shrink
+   * inside blocks the file already owned. */
+  pattern(data, FILE_LEN, 41u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  {
+    const UINT32 mid_len = NOVUSFS_BLOCK_SIZE + 100u;
+
+    pattern(data, mid_len, 43u);
+    CHECK(vfs_write_file(view, "/big.bin", data, mid_len) == 0);
+    {
+      UINT64 size = 0;
+      UINT16 mode = 0;
+
+      CHECK(view->stat(view, ino, &size, &mode) == 0);
+      CHECK(size == mid_len);
+    }
+    CHECK(file_matches(ino, mid_len, 43u));
+    CHECK(novusfs_balloc_free_count(&fs) == free_empty - 2u);
+    CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+    CHECK(in.blocks == 2u);
+
+    /* Empty content is a shrink to zero, not a no-op. */
+    CHECK(vfs_write_file(view, "/big.bin", data, 0u) == 0);
+    {
+      UINT64 size = 12345;
+      UINT16 mode = 0;
+
+      CHECK(view->stat(view, ino, &size, &mode) == 0);
+      CHECK(size == 0u);
+    }
+    CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+    CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+    CHECK(in.blocks == 0u);
+    CHECK(in.iblk == 0u);
+    CHECK(in.diblk == 0u);
+  }
+
+  /* The shorter inode survives a remount: the size the writer asked for is on
+   * the medium, not only in the in-memory copy. */
+  pattern(data, FILE_LEN, 47u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 5u);
+  pattern(data, SHORT_LEN, 53u);
+  CHECK(vfs_write_file(view, "/big.bin", data, SHORT_LEN) == 0);
+  novusfs_unmount(&fs);
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  view = vfs_novusfs_wrap(&fs);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  {
+    UINT64 size = 0;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == SHORT_LEN);
+  }
+  CHECK(file_matches(ino, SHORT_LEN, 53u));
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 1u);
+  /* Back to an empty volume for the sections that measure against free_empty. */
   CHECK(vfs_truncate(view, ino) == 0);
   CHECK(novusfs_balloc_free_count(&fs) == free_empty);
 
