@@ -1183,10 +1183,13 @@ UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
   while (*p != '\0') {
     char comp[NOVUSFS_NAME_MAX + 1u];
     UINTN n = 0;
+    int over = 0;
 
     while (*p != '\0' && *p != '/') {
       if (n < NOVUSFS_NAME_MAX) {
         comp[n++] = *p;
+      } else {
+        over = 1;
       }
       p++;
     }
@@ -1196,6 +1199,13 @@ UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     if (n == 0) {
       continue;
+    }
+    /* A component longer than the volume stores cannot exist here, so the
+     * walk has to fail instead of resolving its 56-byte prefix: the truncation
+     * made "/<57 chars>" answer the inode of "/<56 chars>" - a silently
+     * different file than the one that was asked for. */
+    if (over != 0) {
+      return 0;
     }
     /* "." and ".." are real entries, so plain lookup handles them. */
     cur = novusfs_dir_lookup(fs, cur, comp);
