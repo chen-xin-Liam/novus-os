@@ -151,6 +151,67 @@ fn button(w: &mut wm::Win, x: i16, y: i16, bw: i16, bh: i16, label: &str, accent
     w.text(x + 8, y + (bh - 14) / 2, fg, label);
 }
 
+/* A page glyph for the navigation rail. Every rail row used to be preceded by
+ * a plain filled square, so the five sections were indistinguishable at a
+ * glance: the only thing telling them apart was the colour, which also happens
+ * to be the selection state. These are drawn from the same axis-aligned
+ * primitives the rest of the window uses (apps cannot blit the shell's ICO
+ * artwork), in a 14 px box that fits the rail's 42 px pitch. */
+fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
+    let g = ui::px(14);
+    /* Tenths of the glyph box: `px()` rounds the box down to 10 at the scale
+     * this window gets, so absolute offsets would collapse onto each other. */
+    let at = |t: i16| -> i16 { y + g * t / 10 };
+    let cx = x + g / 2;
+    let cy = at(5);
+
+    match page {
+        Page::System => {
+            /* Monitor: screen, then a centred stand. */
+            w.round_frame(x, y, g, at(7) - y, 1, c);
+            w.fill(cx - 1, at(7), 2, at(9) - at(7), c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 7 / 10, 1, c);
+        }
+        Page::Look => {
+            /* Sun: the brightness the appearance page controls. OP_CIRCLE
+             * takes a centre and a radius (not a box), and OP_VLINE a length. */
+            let r = g * 3 / 10;
+            let ray = g * 2 / 10;
+
+            w.shape(wm::OP_CIRCLE, cx, cy, r, 1, c);
+            w.shape(wm::OP_HLINE, x, cy, ray, 1, c);
+            w.shape(wm::OP_HLINE, x + g - ray, cy, ray, 1, c);
+            w.shape(wm::OP_VLINE, cx, y, 0, ray, c);
+            w.shape(wm::OP_VLINE, cx, at(10) - ray, 0, ray, c);
+        }
+        Page::Apps => {
+            /* Four tiles, the grid every app launcher uses. */
+            let t = g * 4 / 10;
+            let s = g * 5 / 10;
+
+            w.fill(x, y, t, t, c);
+            w.fill(x + s, y, t, t, c);
+            w.fill(x, y + s, t, t, c);
+            w.fill(x + s, y + s, t, t, c);
+        }
+        Page::Update => {
+            /* Download arrow: a stem over a head that narrows to the point. */
+            w.shape(wm::OP_VLINE, cx, at(1), 0, at(4) - at(1), c);
+            w.shape(wm::OP_HLINE, cx - g * 9 / 20, at(4), g * 9 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx - g * 7 / 20, at(5), g * 7 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx - g * 5 / 20, at(6), g * 5 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 20, at(7), g * 3 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx, at(8), 1, 1, c);
+        }
+        Page::About => {
+            /* Circled "i": dot over a stem, the standard information mark. */
+            w.shape(wm::OP_CIRCLE, cx, cy, g * 4 / 10, 1, c);
+            w.fill(cx - 1, cy - g * 3 / 10, 2, 2, c);
+            w.fill(cx - 1, cy, 2, g * 4 / 10, c);
+        }
+    }
+}
+
 fn nav(w: &mut wm::Win, s: &State) {
     w.fill(0, 0, ui::nav_w(), ui::ch(), ui::card_bg());
     w.shape(wm::OP_VLINE, ui::nav_w(), 0, ui::ch(), 1, ui::line());
@@ -171,8 +232,8 @@ fn nav(w: &mut wm::Win, s: &State) {
              * fileman's rail highlights with subtle(); use the same. */
             w.fill(ui::px(8), y, ui::nav_w() - ui::px(16), ui::px(40), ui::subtle());
         }
-        w.fill(ui::px(28), y + ui::px(16), ui::px(8), ui::px(8),
-               if sel { s.accent } else { ui::dim() });
+        nav_glyph(w, ui::px(26), y + ui::px(13), *p,
+                  if sel { s.accent } else { ui::dim() });
         w.text(ui::px(46), y + ui::px(12),
                if sel { ui::text() } else { ui::dim() }, PAGE_NAMES[i]);
     }

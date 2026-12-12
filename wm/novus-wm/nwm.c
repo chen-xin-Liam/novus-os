@@ -604,11 +604,16 @@ static void paint_shape(nd_rect_t client, UINT8 op, INT32 x, INT32 y, INT32 w,
   case NWM_OP_FRAME:
     nd_frame(s, r, (thickness > 0) ? thickness : 1, color);
     break;
+  /* A line op is one pixel thick, so a client that hands the run length in
+   * either field still means the same line: take the longer side. Clients
+   * have always put the length of a VLINE in `w` (w = ui::ch(), h = 1), and
+   * reading only `h` silently collapsed every vertical rule in the shell to
+   * a single pixel. */
   case NWM_OP_HLINE:
-    nd_hline(s, r.x, r.x + r.w, r.y, color);
+    nd_hline(s, r.x, r.x + ((r.w > r.h) ? r.w : r.h), r.y, color);
     break;
   case NWM_OP_VLINE:
-    nd_vline(s, r.x, r.y, r.y + r.h, color);
+    nd_vline(s, r.x, r.y, r.y + ((r.h > r.w) ? r.h : r.w), color);
     break;
   case NWM_OP_CIRCLE:
     nd_circle(s, r.x, r.y, (w > 0) ? w : 1, color);
