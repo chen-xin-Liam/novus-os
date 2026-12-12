@@ -187,6 +187,24 @@ UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
   return cur;
 }
 
+int vfs_space_path(const char *path, UINT64 *total_bytes, UINT64 *free_bytes,
+                   const char **fstype) {
+  vfs_fs_t *fs = NULL;
+  UINT32    ino;
+
+  if (path == NULL || total_bytes == NULL || free_bytes == NULL) {
+    return -1;
+  }
+  /* Resolving the path (not just its leading mount prefix) is what makes a
+   * typo answer -1 instead of reporting the root disk's numbers, and it is
+   * also how a mount point below "/" is reached at all. */
+  ino = vfs_resolve_path(path, &fs);
+  if (ino == 0u || fs == NULL || fs->statfs == NULL) {
+    return -1;
+  }
+  return fs->statfs(fs, total_bytes, free_bytes, fstype);
+}
+
 int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
                        char **leaf) {
   UINTN    len;

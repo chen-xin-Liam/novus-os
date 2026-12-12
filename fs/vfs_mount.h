@@ -42,6 +42,18 @@ typedef struct {
 
 _Static_assert(sizeof(user_mount_t) == 96u, "mount ABI drift");
 
+/* The answer to SYS_STATFS. Rust mirrors this layout in apps/src/fs.rs. The
+ * back end's name travels with the numbers so `df` prints what the volume
+ * really is instead of guessing from the mount path. */
+typedef struct {
+  UINT64 total_bytes;
+  UINT64 free_bytes;
+  char   fstype[12];
+  UINT32 pad;
+} user_space_t;
+
+_Static_assert(sizeof(user_space_t) == 32u, "statfs ABI drift");
+
 /* Register/remove a mount. "/" is reserved for the boot root. */
 int vfs_mount_add(const char *path, vfs_fs_t *fs, const char *dev,
                   const char *fstype, int readonly);

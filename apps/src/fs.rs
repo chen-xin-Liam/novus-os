@@ -145,6 +145,36 @@ pub fn stat(path: &str) -> Option<Stat> {
     if rc == 0 { Some(out) } else { None }
 }
 
+/// SYS_STATFS' answer. Mirrors user_space_t in fs/vfs_mount.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+    fstype: [u8; 12],
+    pad: u32,
+}
+
+const _: [(); 32] = [(); core::mem::size_of::<Space>()];
+
+impl Space {
+    pub fn zeroed() -> Space {
+        Space { total: 0, free: 0, fstype: [0; 12], pad: 0 }
+    }
+    pub fn fstype(&self) -> &str { field(&self.fstype) }
+}
+
+/// Total and free bytes of the volume that holds `path` (SYS_STATFS). `None`
+/// when the path is absent or the back end has no counter - the shell prints
+/// "no space info" rather than a made-up zero.
+pub fn space(path: &str) -> Option<Space> {
+    let bytes = path_arg(path)?;
+    let mut out = Space::zeroed();
+    let rc = sys::call(71, bytes.as_ptr() as u64, &mut out as *mut Space as u64, 0, 0);
+    let _keep_alive = bytes;
+    if rc == 0 { Some(out) } else { None }
+}
+
 pub fn opendir(path: &str) -> Option<u64> {
     let bytes = path_arg(path)?;
     let fd = sys::call(13, bytes.as_ptr() as u64, 0, 0, 0);

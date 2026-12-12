@@ -495,6 +495,36 @@ static void sys_fs_stat(trap_frame_t *f) {
   f->rax = user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) == 0 ? 0 : (UINT64)-1;
 }
 
+/* Total and free bytes of the volume that holds `rdi`. `rsi` points at a
+ * user_space_t; nothing is written unless the back end answered, so a failed
+ * call cannot hand the caller two zeros that read as an empty but healthy
+ * disk. */
+static void sys_fs_statfs(trap_frame_t *f) {
+  task_t       *t = sched_current();
+  char          path[FS_PATH_MAX];
+  user_space_t  out;
+  const char   *kind = NULL;
+  UINTN         n = 0;
+
+  memset(&out, 0, sizeof(out));
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
+      vfs_space_path(path, &out.total_bytes, &out.free_bytes, &kind) != 0) {
+    f->rax = fs_fail(t);
+    return;
+  }
+  if (kind != NULL) {
+    /* One byte short of the field: the copy must stay NUL-terminated even if
+     * a back end name ever grows. */
+    while (kind[n] != '\0' && n + 1u < sizeof(out.fstype)) {
+      out.fstype[n] = kind[n];
+      n++;
+    }
+  }
+  f->rax = user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) == 0
+               ? 0
+               : (UINT64)-1;
+}
+
 static void sys_fs_opendir(trap_frame_t *f) {
   task_t *t = sched_current();
   vfs_fs_t *fs = NULL;
@@ -1530,6 +1560,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_TZ, "tz", sys_tz},
     {SYS_LOCALTIME, "localtime", sys_localtime},
     {SYS_FONT_TABLE, "font_table", sys_font_table},
+  {SYS_STATFS, "statfs", sys_fs_statfs},
 };
 
 /* Unknown numbers are reported once each and refused; a wrong ABI must be

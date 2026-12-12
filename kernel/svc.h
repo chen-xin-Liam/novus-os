@@ -89,6 +89,8 @@
 #define SYS_LOCALTIME        69u
 /* Fill 256 u16 glyph advances (codepoints 0..255) from the active face. */
 #define SYS_FONT_TABLE       70u
+/* Total/free bytes of the volume holding a path; see user_space_t. */
+#define SYS_STATFS           71u
 #define SYS_EXIT             60u
 
 /* The port an application sends its service requests to. */
