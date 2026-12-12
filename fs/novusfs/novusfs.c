@@ -399,9 +399,13 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
   if (fs == NULL || !fs->mounted || old_name == NULL || new_name == NULL) {
     return -1;
   }
+  fs->lookup_err = 0u;
   ino = novusfs_dir_lookup(fs, old_dir, old_name);
   if (ino == 0u) {
-    return -1; /* source does not exist */
+    if (fs->lookup_err != 0u) {
+      kputs("[NOVS] rename: source directory unreadable, refusing\n");
+    }
+    return -1; /* source does not exist, or its directory could not be read */
   }
   /* Renaming a name onto itself is a no-op, not "remove and re-add": the
    * removal below would free the only inode that still owns the data. */
@@ -437,7 +441,23 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
    * A directory is never overwritten: its subtree would be orphaned with no
    * way to reach it. The usual caller contract (EEXIST/ENOTEMPTY) is to fail
    * the rename instead. */
+  /* "No destination" and "the destination directory could not be read" are the
+   * same answer from dir_lookup(). Taking the second one as "the name is free"
+   * is how the atomic-replace pattern ("write a temp name, rename it over the
+   * real file") produced a second entry for the real name: the removal below
+   * was skipped, the new name was appended on top, and the rename reported
+   * success with the old file unreachable but still holding its blocks. A
+   * transient read error is enough, and nothing has been written yet at this
+   * point, so refuse and leave the tree as it was. dir_add() refuses the
+   * duplicate as well; this check is what keeps the *destination* from being
+   * deleted first. */
+  fs->lookup_err = 0u;
   done_ino = novusfs_dir_lookup(fs, new_dir, new_name);
+  if (fs->lookup_err != 0u) {
+    kputs("[NOVS] rename: target directory unreadable, refusing\n");
+    return -1;
+  }
+
   if (done_ino != 0u) {
     if (novusfs_inode_read(fs, new_dir, &ndin) != 0 ||
         novusfs_inode_read(fs, done_ino, &victim) != 0) {

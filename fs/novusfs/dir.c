@@ -7,6 +7,11 @@
  * place instead of compacting the array, which keeps removal a single
  * block update and keeps slot indices stable.
  *
+ * An entry with ino != 0 owns its name: dir_add() walks the records it is
+ * about to write next to and refuses a name that is already there. Two
+ * entries for one name leave the first inode unreachable while it still
+ * holds its blocks, and make unlink() clear only one of them.
+ *
  * Directory size therefore always stays a multiple of the record size,
  * and the slot count is derived from it - there is no separate entry
  * count to keep in sync.
@@ -157,6 +162,28 @@ int novusfs_dir_add(novusfs_fs_t *fs, novusfs_inode_t *din,
   memcpy(de.name, name, nlen);
 
   slots = dir_slots(din);
+
+  /* One name, one entry - checked here as well as in the creators.
+   *
+   * This is the only layer that can see what is actually stored, and every
+   * caller above had to decide "the name is free" from a lookup that answers 0
+   * both for "absent" and for "the block could not be read". Appending on top of
+   * a name that is already there leaves the first inode unreachable while it
+   * still holds its blocks, and unlink() then clears only one record - "rm"
+   * reports success and the name still resolves. The scan cannot be left to the
+   * free-slot loop below either: that loop returns at the first free record,
+   * which is in front of an entry that a removal earlier in the directory put
+   * there. dir_lookup() walks every block once and reports a failed walk
+   * through fs->lookup_err. */
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, din->ino, name) != 0u) {
+    kputs("[NOVS] dir_add: name already exists\n");
+    return -1;
+  }
+  if (fs->lookup_err != 0u) {
+    kputs("[NOVS] dir_add: directory unreadable, refusing to add\n");
+    return -1;
+  }
 
   /* First pass: reuse a slot freed by an earlier removal. */
   for (i = 0; i < slots; i++) {

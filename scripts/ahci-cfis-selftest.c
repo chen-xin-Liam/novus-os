@@ -222,6 +222,24 @@ int main(void) {
     }
   }
 
+  /* --- port signature classification --------------------------------- */
+
+  /* The probe used to hand every trained link to IDENTIFY DEVICE. A q35 guest
+   * with -drive if=ide has the optical drive on port 1 as an ATAPI device,
+   * which aborts 0xEC (tfd error 0x04 ABRT) every boot: the log said
+   * "cmd 0xEC failed" about a device that was never a disk. PxSIG decides, so
+   * pin the table and, in particular, that nothing but 0x101 is ATA. */
+  CHECK(ahci_sig_kind(AHCI_SIG_ATA) == AHCI_SIGK_ATA);
+  CHECK(ahci_sig_kind(AHCI_SIG_ATAPI) == AHCI_SIGK_ATAPI);
+  CHECK(ahci_sig_kind(AHCI_SIG_SEMB) == AHCI_SIGK_SEMB);
+  CHECK(ahci_sig_kind(AHCI_SIG_PM) == AHCI_SIGK_PM);
+  /* An empty port reads a floating bus, not a signature. */
+  CHECK(ahci_sig_kind(0xFFFFFFFFu) == AHCI_SIGK_ODD);
+  CHECK(ahci_sig_kind(0x00000000u) == AHCI_SIGK_ODD);
+  /* ATA signature one bit away from the ATA value (LBA bit cleared) is not an
+   * ATA disk either: the whole word is compared, not a masked subset. */
+  CHECK(ahci_sig_kind(AHCI_SIG_ATA & ~1u) == AHCI_SIGK_ODD);
+
   printf("[AHCI-TEST] %u checks passed\n", (unsigned)checks);
   return 0;
 }
