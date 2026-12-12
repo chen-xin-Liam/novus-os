@@ -42,6 +42,20 @@ impl Runner {
         }
     }
 
+    /// 地址栏首尾空白裁剪：喂进去的就是粘贴进来的原始字节。
+    fn trim(&mut self, name: &str, raw: &str, want: &str) {
+        let mut buf = [0u8; URL_MAX];
+        let b = raw.as_bytes();
+        buf[..b.len()].copy_from_slice(b);
+        let n = url::trim_url_space(&mut buf, b.len());
+        let got = String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into());
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: trim({:?}) = {:?}, want {:?}", name, raw, got, want);
+        }
+    }
+
     /// 折叠一条**写进复用缓冲**的地址：缓冲前半段是上一次更长的地址，`url` 只
     /// 覆盖真正的长度 `n`，后面留着旧字节。浏览器地址栏就是同一个 `[u8; URL_MAX]`
     /// 被反复覆写，所以这条路径必须只看 `n` 以内。
@@ -159,6 +173,15 @@ fn main() {
                  "http://h/a/..b");
     r.norm_stale("double dot leaf", "http://h/a/b/c/d",
                  "http://h/a/b/..", "http://h/a/");
+
+    /* ---- 地址栏首尾空白：粘贴来的 CRLF 也要裁掉 -------------------------- */
+    r.trim("paste trailing LF", "http://h/a\n", "http://h/a");
+    r.trim("paste trailing CRLF", "http://h/a\r\n", "http://h/a");
+    r.trim("paste leading LF", "\nhttp://h/a", "http://h/a");
+    r.trim("paste leading spaces", "  http://h/a", "http://h/a");
+    r.trim("paste trailing space only", "http://h/a?q=1 ", "http://h/a?q=1");
+    r.trim("inner space kept", "http://h/a b", "http://h/a b");
+    r.trim("all blank", " \t\r\n", "");
 
 
     r.checks += 1;

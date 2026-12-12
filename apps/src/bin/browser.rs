@@ -15,7 +15,7 @@
 
 use novus_apps::http_chunk::dechunk;
 use novus_apps::url::{
-    norm_url, resolve_url, split_url, strip_prefix_ci, strip_scheme, URL_MAX,
+    norm_url, resolve_url, split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -1148,18 +1148,11 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     ubuf[..un].copy_from_slice(&p.url[..un]);
     /* ASCII whitespace around a typed address is not part of it: every browser
      * trims it, because the most common way to get one is a copy-paste that
-     * brought a trailing space or newline along. Here the space went into the
-     * path ("/a b.txt " asked for a file whose name ends in spaces) and the newline
-     * into the host name, so the page 404'd or the lookup failed for an address
-     * that was right except for one invisible byte. The bar and the history
-     * entry are rewritten to the trimmed form so a reload stays consistent. */
-    while un > 0 && (ubuf[0] == b' ' || ubuf[0] == b'\t') {
-        ubuf.copy_within(1..un, 0);
-        un -= 1;
-    }
-    while un > 0 && (ubuf[un - 1] == b' ' || ubuf[un - 1] == b'\t' || ubuf[un - 1] == b'\r') {
-        un -= 1;
-    }
+     * brought a trailing space or newline along. The rule itself lives in
+     * url::trim_url_space() so the host test can drive it with the bytes a
+     * paste actually carries. The bar and the history entry are rewritten to
+     * the trimmed form so a reload stays consistent. */
+    un = trim_url_space(&mut ubuf, un);
     if un != p.url_len {
         p.url_len = un;
         p.url[..un].copy_from_slice(&ubuf[..un]);

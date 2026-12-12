@@ -211,6 +211,39 @@ pub fn norm_url(buf: &mut [u8; URL_MAX], n: usize) -> usize {
     a + newp + (n - e)
 }
 
+/* ASCII whitespace around an address typed or pasted into the bar is not part
+ * of it. The trimming lives here, next to the rest of the address rules, so
+ * the host-side test can drive it with the exact bytes a paste carries.
+ *
+ * This started as two loops inside browser.rs that removed ' ' and '\t' at the
+ * front and ' ', '\t' and '\r' at the end. A URL copied out of a terminal, a
+ * mail or a Windows clipboard arrives as "http://host/page\r\n": the '\r' went
+ * away, the '\n' stayed, and it ended up inside the request target (or the host
+ * name when the copy had the newline in front), so a correct address failed
+ * the lookup. All of ASCII whitespace is trimmed now, on both sides. */
+pub fn trim_url_space(buf: &mut [u8; URL_MAX], n: usize) -> usize {
+    let mut n = if n > URL_MAX { URL_MAX } else { n };
+    let mut start = 0usize;
+
+    while start < n && is_url_space(buf[start]) {
+        start += 1;
+    }
+    while n > start && is_url_space(buf[n - 1]) {
+        n -= 1;
+    }
+    if start > 0 {
+        buf.copy_within(start..n, 0);
+        n -= start;
+    }
+    n
+}
+
+/* The five ASCII whitespace bytes plus the two C ones: a paste can carry any of
+ * them, and none of them belongs in an address. */
+fn is_url_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0b || b == 0x0c
+}
+
 /* Append up to three strings into a URL buffer, refusing anything that would
  * be truncated: a cut URL is a request for a page nobody asked for. */
 pub fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
