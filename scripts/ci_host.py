@@ -51,6 +51,7 @@ OPTIONAL_SHELL = (
     "ahci-cfis-selftest.sh",
     "browser-chunk-selftest.sh",
     "browser-url-selftest.sh",
+    "tz-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

@@ -121,8 +121,12 @@ pub fn tz_hours() -> i64 {
     call(68, 0, 0, 0, 0)
 }
 
-pub fn tz_set(hours: u64) -> bool {
-    call(68, 1, hours, 0, 0) == 0
+/// `hours` is signed: the kernel shifts the clock display by `hours * 3600` and
+/// accepts -14..+14. The argument used to be `u64`, so every west-of-UTC zone
+/// arrived as a two's-complement number near 2^64, the kernel's range check
+/// rejected it, and userland had no way to ask for one at all.
+pub fn tz_set(hours: i64) -> bool {
+    call(68, 1, hours as u64, 0, 0) == 0
 }
 
 pub fn getpid() -> u64 {
