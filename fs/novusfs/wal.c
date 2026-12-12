@@ -29,6 +29,12 @@
 /* Hard bound on the tail-advance loop: one iteration per 8-byte grain. */
 #define WAL_MAX_ITERS (NOVUSFS_WAL_BLOCKS * NOVUSFS_BLOCK_SIZE / 8u)
 
+/* How many times a commit tries to get its redo onto the home blocks before
+ * it leaves the group in the ring for the next mount. A single failed write
+ * that answers on the retry is the ordinary transient case; a device that
+ * keeps refusing is what the retained group is for. */
+#define WAL_REDO_ATTEMPTS 3u
+
 /* ------------------------------------------------------------------ */
 /* Ring geometry                                                       */
 /* ------------------------------------------------------------------ */
@@ -381,35 +387,64 @@ int novusfs_wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
   return wal_append_entry(fs, txid, NOVUSFS_TX_DATA, blk, data, len);
 }
 
-/* Redo every DATA record belonging to `txid`. */
-static UINT64 wal_redo_txid(novusfs_fs_t *fs, UINT64 txid) {
+/* Apply one committed group's DATA records (defined below, next to recovery:
+ * the same walk answers "did the whole group reach its home blocks"). */
+static int wal_replay_group(novusfs_fs_t *fs, UINT64 off, UINT64 remaining,
+                            UINT64 txid, UINT64 *applied);
+
+/* Apply every committed group still in the ring, oldest first.
+ *
+ * The commit path used to redo only its own group and then retire the tail
+ * unconditionally. A record whose write failed was skipped (the walk broke
+ * out) and the group it belonged to was checkpointed away in the same call:
+ * the only copy of those bytes was gone, the caller had already been told the
+ * transaction succeeded, and no later mount had anything left to replay - the
+ * home block simply kept its old contents. Retiring is only legal once every
+ * record has landed, so the walk reports that instead of deciding it.
+ *
+ * A group without a marker is skipped: it belongs to a transaction that was
+ * abandoned, and applying it would publish bytes nobody committed. Replaying
+ * a group twice is harmless - each record carries the whole final image.
+ * Returns 0 when the ring is drained, -1 when a record could not be written. */
+static int wal_redo_pending(novusfs_fs_t *fs, UINT64 *applied) {
   UINT64 off = fs->sb.wal_tail_ptr % fs->wal_bytes;
   UINT64 remaining = novusfs_wal_used_bytes(fs);
-  UINT64 applied = 0;
+  UINT64 group_off = 0, group_bytes = 0, group_txid = 0;
 
   while (remaining > 0) {
     wal_entry_t e;
     UINT64 esz = wal_entry_at(fs, off, &e, 1);
-    UINT64 pay_off;
 
     if (esz == 0 || esz > remaining) {
-      break; /* corrupt or truncated record: stop the scan */
+      kputs("[WAL ] WARN redo: unreadable record in the ring\n");
+      return -1;
     }
-    pay_off = (off + WAL_HDR_SIZE) % fs->wal_bytes;
-    if (e.type == NOVUSFS_TX_DATA && e.txid == txid) {
-      if (wal_apply_record(fs, &e, pay_off) != 0) {
-        kputs("[WAL ] WARN redo failed\n");
-        break;
+    if (e.type == NOVUSFS_TX_DATA) {
+      if (group_txid != e.txid) {
+        group_txid = e.txid;
+        group_off = off;
+        group_bytes = 0;
       }
-      applied++;
+      group_bytes += esz;
+    } else {
+      if (group_txid == e.txid && group_bytes != 0 &&
+          wal_replay_group(fs, group_off, group_bytes, group_txid, applied) != 0) {
+        kputs("[WAL ] WARN redo failed\n");
+        return -1;
+      }
+      group_txid = 0;
+      group_bytes = 0;
     }
     off = (off + esz) % fs->wal_bytes;
     remaining -= esz;
   }
-  return applied;
+  return 0;
 }
 
 int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
+  UINT64 applied = 0;
+  UINT32 attempt;
+
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
       fs->wal_active_txid != txid) {
     return -1;
@@ -463,18 +498,45 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
     return -1;
   }
   /* Ordering is marker (now durable), block redo, then the superblock
-   * pointer write. Only the flush inside novusfs_super_flush() persists the
-   * redo loop's result: the loop returns before the pointer moves, so a
-   * failure there still leaves blocks that a later mount will re-redo. */
-  wal_redo_txid(fs, txid);
+   * pointer write. The marker is on the medium, so from here on the group is
+   * committed and recovery will finish it.
+   *
+   * The redo is retried a bounded number of times: a media write that fails
+   * once and answers on the retry is the ordinary transient case, and healing
+   * it here keeps the session's view of the file identical to the medium's.
+   * Only when every attempt fails does the group stay in the ring, and then
+   * the tail is NOT retired - retiring was the bug. The walk used to break on
+   * the first failed record and the commit then checkpointed the whole group
+   * away in the same call, so the one copy of the bytes that did not make it
+   * was dropped and no later mount could replay them. The caller had already
+   * been told "committed". */
+  for (attempt = 0; attempt < WAL_REDO_ATTEMPTS; attempt++) {
+    if (wal_redo_pending(fs, &applied) == 0) {
+      break;
+    }
+  }
   /* The transaction has changed protected blocks, so the stored Merkle
-   * root no longer describes the image. Clearing the flag here is what
-   * stops a later mount from accepting a stale root as valid; it is
-   * persisted by the flush below, not by a second flush of its own. */
+   * root no longer describes the image. Clearing the flag is what stops a
+   * later mount from accepting a stale root as valid; it is persisted by the
+   * flush below, not by a second flush of its own. */
   novusfs_merkle_invalidate(fs);
-  /* Every record of the transaction has been redone, so the ring no
-   * longer has to protect it. */
   fs->wal_active_txid = 0;
+  if (attempt >= WAL_REDO_ATTEMPTS) {
+    /* The marker is durable, so the transaction is committed and the ring now
+     * holds the only copy of the records that did not reach their home blocks.
+     * Keep the group (the tail stays on its first record) so the next mount -
+     * or the next commit, which drains the ring the same way - finishes it.
+     *
+     * The staged bitmap image goes with it: it describes a state that only the
+     * replay can bring about. Handing an allocation the bits it freed would
+     * hand out a block a home inode still names. Dropping the cache leaves the
+     * medium's image in charge, which is the state the -1 below reports. */
+    novusfs_bmap_invalidate(fs);
+    fs->wal_redo_pending = 1;
+    kputs("[WAL ] WARN commit: redo incomplete, group kept for replay\n");
+    (VOID)novusfs_super_flush(fs);
+    return -1;
+  }
   /* Checkpoint.  Everything this transaction carried is now in the home
    * blocks, so nothing in the ring needs replaying.  Retiring it here (the
    * tail moves to the write pointer in the very superblock flush below)
@@ -486,6 +548,9 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * direct write on the next mount and silently revert it - a freed block
    * coming back allocated, a directory entry reappearing. */
   fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr % fs->wal_bytes;
+  /* Every group the ring held is on its home blocks again, so a later
+   * straight-through write may retire the ring. */
+  fs->wal_redo_pending = 0;
   /* Persist the ring pointers together with the rest of the superblock. */
   return novusfs_super_flush(fs);
 }
@@ -555,6 +620,13 @@ int novusfs_wal_retire(novusfs_fs_t *fs) {
   if (fs->wal_active_txid != 0) {
     /* Retiring would drop redo records of a transaction that has not been
      * applied yet. */
+    return -1;
+  }
+  if (fs->wal_redo_pending != 0u) {
+    /* A committed group never made it onto its home blocks. The ring still
+     * holds the only copy of those bytes, so it cannot be handed to a writer
+     * that is about to change the same blocks without a record: the caller
+     * has to fail instead of silently dropping the redo. */
     return -1;
   }
   if (novusfs_wal_used_bytes(fs) == 0) {

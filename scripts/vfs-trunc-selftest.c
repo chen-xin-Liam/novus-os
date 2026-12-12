@@ -49,7 +49,8 @@ static vfs_fs_t *view;
 static UINT32 checks, failures;
 static UINT64 bad_device_calls;
 static UINT64 device_writes;
-static UINT64 device_fail_block; /* one-shot write error on this block, 0 = none */
+static UINT64 device_fail_block; /* write errors on this block, 0 = none */
+static UINT32 device_fail_left;  /* how many of those writes still fail */
 static UINT32 device_fail_fired;
 
 #define CHECK(c) do { \
@@ -100,8 +101,9 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *bufin) {
     return -1;
   }
   device_writes++;
-  if (device_fail_block != 0u && block == device_fail_block) {
-    device_fail_block = 0u; /* exactly one write fails, the disk is back after */
+  if (device_fail_block != 0u && block == device_fail_block &&
+      device_fail_left != 0u) {
+    device_fail_left--; /* the disk answers again once this budget is spent */
     device_fail_fired++;
     return -1;
   }
@@ -342,9 +344,11 @@ int main(void) {
   CHECK(vfs_truncate(view, 900u) == -1);
   CHECK(novusfs_balloc_free_count(&fs) == free_keep);
 
-  /* A device error on the inode-table block: the file keeps its bytes and
-   * its blocks. The cleared inode was never durable, so nothing may have
-   * been handed back - the old inode still names every one of them. */
+  /* One write error on the inode-table block is healed by the retry inside the
+   * commit: the truncate completes and hands back exactly the file's blocks.
+   * Before the retry existed the single failure ended the redo, the commit
+   * retired the group anyway, and the file stayed as it was under a "failed"
+   * answer - see the persistent case below for what that cost. */
   pattern(data, FILE_LEN, 23u);
   CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
   ino = vfs_lookup_path(view, "/big.bin");
@@ -352,13 +356,46 @@ int main(void) {
   free_full = novusfs_balloc_free_count(&fs);
   CHECK(free_full == free_empty - 5u);
   device_fail_block = inode_table_block(ino);
+  device_fail_left = 1u;
+  device_fail_fired = 0u;
+  CHECK(vfs_truncate(view, ino) == 0);
+  CHECK(device_fail_fired == 1u);
+  {
+    UINT64 size = 1u;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == 0u);
+  }
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+  CHECK(novusfs_wal_used_bytes(&fs) == 0u);
+
+  /* A block that keeps refusing. The commit marker is already on the medium,
+   * so the transaction IS committed: the call reports success and the ring
+   * keeps the group, because the home inode could not be written yet. What
+   * must never happen is the old behaviour - retiring the group, which threw
+   * away the only copy of the cleared inode and left the file whole forever
+   * under a "committed" answer. Nothing may be handed back while the home
+   * inode still names the blocks, and a remount after the device recovers
+   * has to finish the redo instead of leaving the truncate half done. */
+  pattern(data, FILE_LEN, 23u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  free_full = novusfs_balloc_free_count(&fs);
+  CHECK(free_full == free_empty - 5u);
+  device_fail_block = inode_table_block(ino);
+  device_fail_left = 1000u;
   device_fail_fired = 0u;
   CHECK(vfs_truncate(view, ino) == -1);
-  CHECK(device_fail_fired == 1u);
+  CHECK(device_fail_fired >= 2u); /* the commit retried before keeping the group */
+  CHECK(novusfs_wal_used_bytes(&fs) != 0u);
   {
     UINT64 size = 0;
     UINT16 mode = 0;
 
+    /* The home image is one failed write behind, and it still says the file
+     * is whole: that is why nothing may be freed here. */
     CHECK(view->stat(view, ino, &size, &mode) == 0);
     CHECK(size == FILE_LEN);
   }
@@ -367,6 +404,23 @@ int main(void) {
   CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
   CHECK(in.blocks == 5u);
   CHECK(pointers_all_allocated(&in));
+
+  /* The device answers again; the remount replays the kept group. */
+  device_fail_block = 0u;
+  device_fail_left = 0u;
+  novusfs_unmount(&fs);
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  view = vfs_novusfs_wrap(&fs);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  {
+    UINT64 size = 1u;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == 0u);
+  }
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
 
   /* Retrying on a disk that answers works, and returns exactly five blocks. */
   CHECK(vfs_truncate(view, ino) == 0);
