@@ -101,6 +101,10 @@ static vfs_fs_t g_ro;      /* rename op present, mount read-only */
 
 vfs_fs_t *vfs_root(void) { return &g_root; }
 
+/* vfs_mount.c prints the reason a path was refused (a dot leaf, a system
+ * subtree). The kernel sends that to COM1; here it only has to link. */
+void kputs(const char *s) { (void)s; }
+
 /* Only used by vfs_mount_unlink_path(), which this test does not exercise. */
 int vfs_dir_entry_count(vfs_fs_t *fs, UINT32 ino, UINT32 *count) {
   (void)fs;

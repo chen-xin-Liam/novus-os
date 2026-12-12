@@ -3466,6 +3466,26 @@ fn cmd_drives(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
     list_mounts(out)
 }
 
+/// Is `path` already a live mount point? `mount -a` replays the configured
+/// table, but boot has already mounted everything in it and the kernel refuses
+/// a second mount on a path that is in use (vfs_mount_add returns -1). A blind
+/// replay therefore reported every configured volume as "not mounted" on a
+/// system that was in fact fully mounted.
+fn is_mounted(path: &[u8]) -> bool {
+    let mut table = [fs::MountInfo::zeroed(); fs::MOUNT_MAX];
+    let n = fs::mounts(&mut table);
+    if n <= 0 {
+        return false;
+    }
+    for i in 0..n as usize {
+        let m = &table[i];
+        if m.active != 0 && m.path().as_bytes() == path {
+            return true;
+        }
+    }
+    false
+}
+
 /// mount [-a] | mount <dev> <path> [fstype]
 fn cmd_mount(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 1 {
@@ -3496,8 +3516,18 @@ fn cmd_mount(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             let fstype = json_field(line, b"fstype");
             if let (Some(p), Some(d), Some(f)) = (path, dev, fstype) {
                 if p.len() != 1 || p[0] != b'/' {
+                    /* Already mounted where the table wants it: that is the
+                     * state this command is trying to reach, so skip it. */
+                    if is_mounted(p) {
+                        continue;
+                    }
                     if !fs::mount(to_str(p), to_str(d), to_str(f)) {
                         failed += 1;
+                        puts(out, "mount: ");
+                        puts(out, to_str(p));
+                        puts(out, " (");
+                        puts(out, to_str(d));
+                        puts(out, ") not mounted\n");
                     }
                 }
             }

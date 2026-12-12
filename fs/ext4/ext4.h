@@ -226,6 +226,10 @@ int    ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);
 /* Write the metadata back to the volume. */
 int    ext4_sync(ext4_fs_t *fs);
 
+/* Recount the free blocks from the bitmaps, bounded by blocks_count. Used by
+ * the mount path when the medium is smaller than the volume claims to be. */
+int    ext4_recount_free(ext4_fs_t *fs);
+
 /* Format a ramdisk, mount it and exercise the read/write/lookup/readdir/
  * unlink paths end to end. Returns 0 on success, -1 on failure. Runs at boot
  * as a built-in regression test. */

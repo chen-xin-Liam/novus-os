@@ -71,6 +71,13 @@ static int v_sync(vfs_fs_t *fs) {
   return ext4_sync((ext4_fs_t *)fs->ctx);
 }
 
+static int v_trunc(vfs_fs_t *fs, UINT32 ino) {
+  /* ext4_inode_truncate() frees the data, the index levels and the inode's
+   * block counters, then writes the inode back; the same call rmdir and
+   * unlink use, so an emptied file is left in the state a fresh one has. */
+  return ext4_inode_truncate((ext4_fs_t *)fs->ctx, ino);
+}
+
 void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   vfs_fs_t *v = view;
 
@@ -92,6 +99,7 @@ void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   v->stat = v_stat;
   v->readdir = v_readdir;
   v->sync = v_sync;
+  v->trunc = v_trunc;
 }
 
 vfs_fs_t *ext4_vfs(ext4_fs_t *fs) {

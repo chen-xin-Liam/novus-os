@@ -190,8 +190,47 @@ static void ahci_start_engine(volatile UINT32 *regs) {
              ahci_read(regs, AHCI_PXCMD) | AHCI_CMD_ST);
 }
 
+/* Fill the 16-byte command FIS of a command.
+ *
+ * The LBA moves through two different layouts depending on whether the
+ * command is one of the 48-bit forms:
+ *
+ * - 28-bit commands (READ/WRITE DMA, IDENTIFY, the flush and standby
+ *   forms) carry LBA[23:0] in bytes 4-6 and the top four bits, LBA[27:24],
+ *   in the low nibble of the device register (byte 7). That nibble is not
+ *   decoration: a drive only ever sees 28 bits of address, so a command
+ *   without it addresses LBA & 0xFFFFFF, which on a disk larger than 8 GiB
+ *   is a different sector than the caller asked for - silently, with no
+ *   error bit anywhere. Bytes 8-10 are the high-order feature/count
+ *   registers and must stay zero for these commands.
+ * - 48-bit commands (the *EXT forms) carry LBA[23:0] in bytes 4-6 and
+ *   LBA[47:24] in bytes 8-10; the device nibble is the fixed LBA bit only.
+ *
+ * `lba48` says which of the two the caller issued. Kept out of ahci_issue
+ * so a host test can check the bytes without an emulated HBA. */
+static void ahci_build_cfis(UINT8 *fis, UINT8 command, UINT64 lba,
+                            UINT16 count, int lba48) {
+  memset(fis, 0, 16);
+  fis[0] = 0x27; /* host-to-device register FIS */
+  fis[1] = 1u << 7;
+  fis[2] = command;
+  fis[4] = (UINT8)lba;
+  fis[5] = (UINT8)(lba >> 8);
+  fis[6] = (UINT8)(lba >> 16);
+  fis[7] = 1u << 6; /* LBA addressing */
+  if (lba48) {
+    fis[8] = (UINT8)(lba >> 24);
+    fis[9] = (UINT8)(lba >> 32);
+    fis[10] = (UINT8)(lba >> 40);
+  } else {
+    fis[7] |= (UINT8)((lba >> 24) & 0x0Fu);
+  }
+  fis[12] = (UINT8)count;
+  fis[13] = (UINT8)(count >> 8);
+}
+
 static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
-                      UINT16 count, UINT32 bytes, int write) {
+                      UINT16 count, UINT32 bytes, int write, int lba48) {
   ahci_cmd_header_t *header = &p->headers[0];
   UINT8 *fis = p->table->cfis;
   UINT32 tfd;
@@ -226,18 +265,7 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
   /* The single command slot and shared data page are reused for every
    * request, so callers serialize access to this port. Publish the filled
    * command before setting PxCI, which hands it to the controller. */
-  fis[0] = 0x27;
-  fis[1] = 1u << 7;
-  fis[2] = command;
-  fis[4] = (UINT8)lba;
-  fis[5] = (UINT8)(lba >> 8);
-  fis[6] = (UINT8)(lba >> 16);
-  fis[7] = 1u << 6;
-  fis[8] = (UINT8)(lba >> 24);
-  fis[9] = (UINT8)(lba >> 32);
-  fis[10] = (UINT8)(lba >> 40);
-  fis[12] = (UINT8)count;
-  fis[13] = (UINT8)(count >> 8);
+  ahci_build_cfis(fis, command, lba, count, lba48);
 
   __sync_synchronize();
   ahci_write(p->regs, AHCI_PXIS, 0xFFFFFFFFu);
@@ -280,7 +308,7 @@ static int ahci_identify(ahci_port_t *p) {
   UINT32 logical_bytes = BLKDEV_SECTOR_SIZE;
   UINT64 blocks;
 
-  if (ahci_issue(p, AHCI_CMD_IDENTIFY, 0, 1, 512, 0) != 0) {
+  if (ahci_issue(p, AHCI_CMD_IDENTIFY, 0, 1, 512, 0, 0) != 0) {
     return -1;
   }
   if ((id[83] & (1u << 10)) != 0) {
@@ -314,14 +342,16 @@ static int ahci_read_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
   UINT32 bytes = (UINT32)count * p->block_size;
 
   /* A 28-bit drive rejects the EXT command even though IDENTIFY succeeded.
-   * Keep the LBA in range so the upper register bytes stay zero. */
+   * Keep the LBA inside the 28-bit range the command can name; the top four
+   * of those 28 bits ride in the device register, which ahci_build_cfis()
+   * fills in for this form. */
   if (p->lba48 == 0u) {
     if (lba > 0x0FFFFFFFu || count > 0x100u) {
       return -1;
     }
-    return ahci_issue(p, AHCI_CMD_READ_DMA, lba, count, bytes, 0);
+    return ahci_issue(p, AHCI_CMD_READ_DMA, lba, count, bytes, 0, 0);
   }
-  return ahci_issue(p, AHCI_CMD_READ_DMA_EXT, lba, count, bytes, 0);
+  return ahci_issue(p, AHCI_CMD_READ_DMA_EXT, lba, count, bytes, 0, 1);
 }
 
 static int ahci_write_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
@@ -331,9 +361,9 @@ static int ahci_write_blocks(ahci_port_t *p, UINT64 lba, UINT16 count) {
     if (lba > 0x0FFFFFFFu || count > 0x100u) {
       return -1;
     }
-    return ahci_issue(p, AHCI_CMD_WRITE_DMA, lba, count, bytes, 1);
+    return ahci_issue(p, AHCI_CMD_WRITE_DMA, lba, count, bytes, 1, 0);
   }
-  return ahci_issue(p, AHCI_CMD_WRITE_DMA_EXT, lba, count, bytes, 1);
+  return ahci_issue(p, AHCI_CMD_WRITE_DMA_EXT, lba, count, bytes, 1, 1);
 }
 
 static int ahci_lock(ahci_port_t *p) {
@@ -485,7 +515,7 @@ static int ahci_blk_flush(void *ctx) {
    * LBA and count stay zero and the command has no data phase. Devices that
    * do not advertise LBA48 fall back to the 28-bit form. */
   rc = ahci_issue(p, p->lba48 ? AHCI_CMD_FLUSH_EXT : AHCI_CMD_FLUSH,
-                  0, 0, 0, 0);
+                  0, 0, 0, 0, p->lba48);
   ahci_unlock(p);
   irq_restore(saved);
   return rc;
@@ -510,7 +540,7 @@ static int ahci_blk_powerdown(void *ctx) {
     irq_restore(saved);
     return -1;
   }
-  rc = ahci_issue(p, AHCI_CMD_STANDBY_IMM, 0, 0, 0, 0);
+  rc = ahci_issue(p, AHCI_CMD_STANDBY_IMM, 0, 0, 0, 0, 0);
   ahci_unlock(p);
   irq_restore(saved);
   return rc;

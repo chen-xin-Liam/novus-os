@@ -16,14 +16,6 @@
 
 #define NTF_IDX_ROOT_SPACE (NTFS_RECORD_SIZE - 0x80u)
 
-static UINT32 ntf_strlen(const char *s) {
-  UINT32 n = 0u;
-  while (s != NULL && s[n] != '\0') {
-    n++;
-  }
-  return n;
-}
-
 static UINT32 ntf_utf8_next(const char *s, UINT32 *cp);
 
 /* NTFS compares names after mapping every code unit through $UpCase, so
@@ -202,6 +194,49 @@ void ntf_name_to_u16(const char *name, UINT8 *out, UINT32 *len_out,
     at += used;
   }
   *len_out = n;
+}
+
+/* Units a name occupies in UTF-16, saturating one past the NTFS limit. Every
+ * field that describes a stored name counts code units, not UTF-8 bytes: the
+ * index entry's key length, the FILE_NAME key's own length and the "is this
+ * name too long" check all have to agree on this number. Counting bytes made
+ * every non-ASCII name produce an entry whose key length ran past the name it
+ * held ("中文.txt" is 10 bytes but 6 units, so 8 bytes of zero padding were
+ * declared as part of the key), which Windows reads as a damaged index. */
+static UINT32 ntf_name_units(const char *name) {
+  UINT32 at = 0u;
+  UINT32 n = 0u;
+
+  if (name == NULL) {
+    return 0u;
+  }
+  while (name[at] != '\0') {
+    UINT32 cp = 0u;
+    UINT32 used = ntf_utf8_next(name + at, &cp);
+
+    if (used == 0u) {
+      at++;
+      continue;
+    }
+    n += (cp >= 0x10000u) ? 2u : 1u;
+    if (n > NTFS_NAME_MAX) {
+      return n;
+    }
+    at += used;
+  }
+  return n;
+}
+
+/* A name that does not fit used to be stored truncated: create reported
+ * success, the entry and the FILE_NAME attribute both held a different name,
+ * lookup of what the caller asked for failed, and a second over-long name
+ * could fold onto the first one. Refuse the operation instead. */
+static int ntf_name_fits(const char *name) {
+  if (name == NULL || name[0] == '\0' || ntf_name_units(name) > NTFS_NAME_MAX) {
+    kputs("[NTFS] name is empty or longer than 255 characters\n");
+    return 0;
+  }
+  return 1;
 }
 
 static void ntf_name_from_u16(const UINT8 *src, UINT32 len, char *out,
@@ -959,8 +994,6 @@ static UINT32 ntf_filename_value(UINT8 *v, UINT32 parent, const char *name,
   ntf_st64(v + 0x28, size);
   ntf_st64(v + 0x30, size);
   ntf_st32(v + 0x38, is_dir ? 0x10u : 0x20u);
-  v[0x40] = (UINT8)(ntf_strlen(name) > NTFS_NAME_MAX ? NTFS_NAME_MAX
-                                                 : ntf_strlen(name));
   v[0x41] = ns;
   ntf_name_to_u16(name, v + 0x42, &n, NTFS_NAME_MAX * 2u);
   v[0x40] = (UINT8)n;
@@ -1127,23 +1160,35 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   return ntfs_record_write(fs, recno, rec);
 }
 
-/* One index entry whose key is the FILE_NAME attribute for `name`. */
+/* One index entry whose key is the FILE_NAME attribute for `name`. Both the
+ * entry size and the key length are counted in UTF-16 units (see
+ * ntf_name_units), so the declared key is exactly the bytes copied into it.
+ * Over-long names are refused by the callers; the clamp here only keeps the
+ * sizing off the end of the key buffer if one ever gets through. */
 static UINT32 ntf_entry_len(const char *name) {
-  return ntf_align8(0x10u + 0x42u + (UINT32)ntf_strlen(name) * 2u);
+  UINT32 units = ntf_name_units(name);
+
+  if (units > NTFS_NAME_MAX) {
+    units = NTFS_NAME_MAX;
+  }
+  return ntf_align8(0x10u + 0x42u + units * 2u);
 }
 
 static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
                               UINT32 rec, UINT8 is_dir, UINT64 size) {
   UINT32 elen = ntf_entry_len(name);
-  UINT32 keylen = 0x42u + (UINT32)ntf_strlen(name) * 2u;
+  UINT32 keylen;
   UINT8  key[0x42u + NTFS_NAME_MAX * 2u];
 
   memset(dst, 0, elen);
   ntf_st64(dst, ntf_ref_make(rec, 1u));
   ntf_st16(dst + 8, (UINT16)elen);
-  ntf_st16(dst + 10, (UINT16)keylen);
   memset(key, 0, sizeof(key));
-  (void)ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  /* The key length is what the FILE_NAME value actually is, not a second
+   * guess at it: the old code multiplied the UTF-8 byte count by two and
+   * copied that many bytes out of a 255-unit buffer. */
+  keylen = ntf_filename_value(key, dir, name, is_dir, size, 1u);
+  ntf_st16(dst + 10, (UINT16)keylen);
   memcpy(dst + 0x10, key, keylen);
   return elen;
 }
@@ -1457,6 +1502,9 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
                              UINT8 is_dir) {
   UINT32 rec = 0u;
 
+  if (!ntf_name_fits(name)) {
+    return 0u;
+  }
   if (ntfs_record_alloc(fs, &rec) != 0) {
     return 0u;
   }
@@ -1665,16 +1713,19 @@ static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
  * write never shortens a file, and lowering the copy would disagree with
  * $DATA the other way. */
 static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
-                               UINT64 real) {
+                               UINT64 real, int shrink) {
   UINT8 *key = e + 0x10;
 
   if (ntf_le16(e + 10) < 0x42u || ntf_record_from_ref(ntf_le64(e)) != rec) {
     return 0;
   }
-  if (alloc > ntf_le64(key + 0x28)) {
+  /* A write can only make a file longer; a truncate has to make the entry
+   * smaller, or `ls` keeps printing the size the file had before it was
+   * emptied. */
+  if (shrink != 0 || alloc > ntf_le64(key + 0x28)) {
     ntf_st64(key + 0x28, alloc);
   }
-  if (real > ntf_le64(key + 0x30)) {
+  if (shrink != 0 || real > ntf_le64(key + 0x30)) {
     ntf_st64(key + 0x30, real);
   }
   return 1;
@@ -1684,7 +1735,7 @@ static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
  * the add/remove paths: a list that cannot be trusted is not patched. */
 static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
                                  UINT32 total, UINT32 limit, UINT32 rec,
-                                 UINT64 alloc, UINT64 real) {
+                                 UINT64 alloc, UINT64 real, int shrink) {
   const char *why = ntf_index_geom(v, base, total, limit);
   UINT32      at = base;
   UINT32      end;
@@ -1705,7 +1756,7 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
     if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real);
+    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real, shrink);
     at += elen;
   }
   if (hits == 0u) {
@@ -1726,8 +1777,8 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
  * the entry was rewritten, 1 when the tree cannot be patched yet (more than
  * one INDX record: the tree editor is not implemented) or the name is not in
  * it, and -1 on an I/O failure. */
-int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
-                       UINT64 real) {
+static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
+                                UINT64 alloc, UINT64 real, int shrink) {
   UINT8        rec_buf[NTFS_RECORD_SIZE];
   UINT32       vlen = 0u;
   const UINT8 *v;
@@ -1773,7 +1824,7 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
     kfree(ia.value);
     h = blk + 0x18;
     rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
-                               rsize - 0x18u, rec, alloc, real);
+                               rsize - 0x18u, rec, alloc, real, shrink);
     if (rc != 0) {
       /* No entry for this record (a test-built record, or a name that moved
        * out from under us): the sizes stay stale but a data write must not
@@ -1790,7 +1841,8 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
     UINT32 entries_off = ntf_le32(v + 0x10);
 
     rc = ntf_index_patch_range(fs, (UINT8 *)v, 0x10u + entries_off,
-                               ntf_le32(v + 0x14), vlen, rec, alloc, real);
+                               ntf_le32(v + 0x14), vlen, rec, alloc, real,
+                               shrink);
   }
   if (rc != 0) {
     return 1;
@@ -1801,8 +1853,11 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
 /* Carry the size of the $DATA stream into the two copies that a listing reads:
  * the record's unnamed $FILE_NAME and the parent directory's index entry. Both
  * were left at the creation length, so a file that grew kept reporting its old
- * size to anything that did not open it. Sizes only grow. */
-int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+ * size to anything that did not open it. Sizes only grow, unless `shrink` is
+ * set: emptying a file (ntfs_data_truncate) has to lower them, or `ls` and
+ * Windows keep listing the size the file had before it was truncated. */
+static int ntf_size_store(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real,
+                          int shrink) {
   UINT8  buf[NTFS_RECORD_SIZE];
   char   name[NTFS_NAME_UTF8_MAX];
   UINT32 off;
@@ -1818,22 +1873,36 @@ int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
   if (off == 0u) {
     return -1;
   }
-  if (alloc <= ntf_le64(buf + voff + 0x28) &&
+  if (alloc == ntf_le64(buf + voff + 0x28) &&
+      real == ntf_le64(buf + voff + 0x30)) {
+    return 0;
+  }
+  if (shrink == 0 && alloc <= ntf_le64(buf + voff + 0x28) &&
       real <= ntf_le64(buf + voff + 0x30)) {
     return 0;
   }
   parent = (UINT32)ntf_le64(buf + voff);
   ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name, sizeof(name));
-  if (alloc > ntf_le64(buf + voff + 0x28)) {
+  if (shrink != 0 || alloc > ntf_le64(buf + voff + 0x28)) {
     ntf_st64(buf + voff + 0x28, alloc);
   }
-  if (real > ntf_le64(buf + voff + 0x30)) {
+  if (shrink != 0 || real > ntf_le64(buf + voff + 0x30)) {
     ntf_st64(buf + voff + 0x30, real);
   }
   if (ntfs_record_write(fs, rec, buf) != 0) {
     return -1;
   }
-  return ntf_index_set_size(fs, parent, rec, alloc, real);
+  return ntf_index_set_size_x(fs, parent, rec, alloc, real, shrink);
+}
+
+int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  return ntf_size_store(fs, rec, alloc, real, 0);
+}
+
+/* The same two copies, this time allowed to move down. Only a truncate asks
+ * for it: every other caller writes bytes and can only make a file longer. */
+int ntfs_size_set(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  return ntf_size_store(fs, rec, alloc, real, 1);
 }
 
 /* Is `anc` `dir` itself or one of its ancestors? Walks the same ".." chain
@@ -1943,6 +2012,9 @@ int ntfs_rename(ntfs_fs_t *fs, UINT32 olddir, const char *oldname,
 
   if (ntf_name_is_dot(oldname) || ntf_name_is_dot(newname)) {
     kputs("[NTFS] rename: \".\" and \"..\" cannot be renamed\n");
+    return -1;
+  }
+  if (!ntf_name_fits(newname)) {
     return -1;
   }
   if (ntf_lookup_rec(fs, olddir, oldname, &rec) != 0 || rec == 0u) {
@@ -2183,4 +2255,6 @@ int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
   ntf_st16(buf + 0x16, 0u);
   return ntfs_record_write(fs, rec, buf);
 }
+
+
 

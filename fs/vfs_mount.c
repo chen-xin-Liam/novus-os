@@ -330,6 +330,17 @@ int vfs_mount_unlink_path(const char *path) {
       fs->readonly != 0u) {
     return -1;
   }
+  /* A leaf of "." or ".." names an entry of the directory itself. NovusFS
+   * keeps both on disk, so this used to clear the record and return success:
+   * `rmdir /d/..` removed /d's parent link (its next move then failed in the
+   * back end with "no .. anywhere") and `rmdir /d/.` reported deleting
+   * something it only damaged. See vfs_name_is_dot(). */
+  if (vfs_name_is_dot(leaf)) {
+    kputs("[VFS] unlink_path: refusing \".\" or \"..\": ");
+    kputs(path);
+    kputs("\n");
+    return -1;
+  }
   ino = fs->lookup(fs, parent, leaf);
   if (ino == 0u || fs->stat(fs, ino, &size, &mode) != 0) {
     return -1;
@@ -368,6 +379,14 @@ int vfs_mount_rename_path(const char *old_path, const char *new_path) {
   }
   if (vfs_resolve_parent(oc, &ofs, &oparent, &oleaf) != 0 ||
       vfs_resolve_parent(nc, &nfs, &nparent, &nleaf) != 0) {
+    return -1;
+  }
+  if (vfs_name_is_dot(oleaf) || vfs_name_is_dot(nleaf)) {
+    kputs("[VFS] rename_path: refusing \".\" or \"..\": ");
+    kputs(old_path);
+    kputs(" -> ");
+    kputs(new_path);
+    kputs("\n");
     return -1;
   }
   /* Inodes are only meaningful inside their own back end. */

@@ -18,6 +18,8 @@
 #![no_std]
 
 pub mod ipc;
+pub mod http_chunk;
+pub mod url;
 pub mod svc;
 pub mod fs;
 pub mod sinfo;
@@ -50,3 +52,4 @@ fn panic(_info: &PanicInfo) -> ! {
     sys::write(b"[APP] panic\n");
     sys::exit(3)
 }
+

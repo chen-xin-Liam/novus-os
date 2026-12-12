@@ -25,11 +25,24 @@
  * The volume is built by the driver's own formatter, so the $UpCase table
  * the test folds against is the one the formatter writes, read back through
  * ntfs_mount() exactly as at boot.
+ *
+ * The third defect here is how a name is measured. NTFS stores a name as
+ * UTF-16, so the key length of its index entry, the FILE_NAME key's own
+ * length and the length limit are all in code units. The driver counted
+ * UTF-8 bytes and doubled them: "中文名字.txt" is 12 bytes but 6 units, so
+ * its entry declared 12 bytes of padding as part of the key, and the copy
+ * out of a 255-unit buffer read past the end for any name over 255 bytes.
+ * A name over the limit was also stored truncated - create answered success
+ * and the entry held a different name - so the test now walks the raw index
+ * (both the resident $INDEX_ROOT and the default INDX block) and checks
+ * every entry's key length against its own name length, and checks that a
+ * 255-unit name is stored whole while 256 units are refused.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ntfs.h"
+#include "ntfs_int.h"
 
 #define TOTAL_SECTORS 8192u /* 4 MiB, the size the built-in selftest uses */
 #define SECTOR        512u
@@ -224,6 +237,154 @@ static UINT32 count_attr(ntfs_fs_t *fs, UINT32 recno, UINT32 type_want) {
   return n;
 }
 
+/* ---- index key audit -------------------------------------------------- */
+
+/* An $I30 index entry's key is a FILE_NAME structure, so its declared length
+ * is exactly 0x42 + name_length*2 bytes and has to fit inside the entry.
+ * Counting the key in UTF-8 bytes instead declared more key than the name
+ * held: "中文名字.txt" is 12 bytes but 6 units, so the entry claimed 12 bytes
+ * of zero padding as part of its key. Windows reads that as a damaged index;
+ * this audit walks a node and checks every entry against its own name. */
+static UINT32 rd16(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8);
+}
+
+static UINT32 rd32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
+}
+
+static UINT32 audit_entries(const UINT8 *v, UINT32 base, UINT32 limit,
+                            UINT32 *bad) {
+  UINT32 at = base;
+  UINT32 seen = 0u;
+
+  if (base < 0x10u || base + 0x10u > limit) {
+    *bad = 1u;
+    return 0u;
+  }
+  while (at + 0x10u <= limit) {
+    const UINT8 *e = v + at;
+    UINT32 elen = rd16(e + 8);
+    UINT32 keylen = rd16(e + 10);
+    UINT32 flags = rd16(e + 12);
+
+    if ((flags & 0x02u) != 0u) { /* NTFS_IDX_LAST */
+      break;
+    }
+    seen++;
+    if (elen < 0x10u || (elen & 7u) != 0u || elen > limit - at) {
+      (*bad)++;
+      break;
+    }
+    if (keylen < 0x42u || 0x10u + keylen > elen ||
+        keylen != 0x42u + (UINT32)e[0x10u + 0x40u] * 2u) {
+      (*bad)++;
+    }
+    at += elen;
+  }
+  return seen;
+}
+
+/* The resident $INDEX_ROOT of `dir`, using the driver's own offsets: entries
+ * start at 0x10 + "offset to first entry", and "total size" counts them. */
+static UINT32 audit_root_index(ntfs_fs_t *fs, UINT32 dir, UINT32 *bad) {
+  UINT8  rec[NTFS_RECORD_SIZE];
+  UINT32 off, used;
+
+  *bad = 1u;
+  if (ntfs_record_read(fs, dir, rec) != 0) {
+    return 0u;
+  }
+  off = rd16(rec + 0x14);
+  used = rd32(rec + 0x18);
+  while (off + 0x18u <= used) {
+    UINT32 type = rd32(rec + off);
+    UINT32 len = rd32(rec + off + 4);
+
+    if (type == 0xFFFFFFFFu || len < 0x18u) {
+      break;
+    }
+    if (type == 0x90u && rec[off + 8] == 0u) {
+      UINT32 vlen = rd32(rec + off + 0x10);
+      UINT32 voff = off + rd16(rec + off + 0x14);
+      UINT32 base, limit;
+
+      if (voff + vlen > sizeof(rec)) {
+        return 0u;
+      }
+      base = 0x10u + rd32(rec + voff + 0x10);
+      limit = base + rd32(rec + voff + 0x14);
+      if (limit > vlen) {
+        limit = vlen;
+      }
+      *bad = 0u;
+      return audit_entries(rec + voff, base, limit, bad);
+    }
+    off += len;
+  }
+  return 0u;
+}
+
+/* The first $INDEX_ALLOCATION record of `dir`, with its update sequence
+ * applied - the default path, since the driver gives every directory one. */
+static UINT32 audit_block_index(ntfs_fs_t *fs, UINT32 dir, UINT32 *bad) {
+  ntfs_attr_t at;
+  UINT32      rsize = fs->index_record_size;
+  UINT8      *blk;
+  UINT32      usa_off, usa_cnt, per, i, base, limit, seen;
+
+  *bad = 1u;
+  if (rsize < NTFS_RECORD_SIZE) {
+    rsize = fs->cluster_size;
+  }
+  blk = (UINT8 *)malloc(rsize);
+  if (blk == NULL) {
+    return 0u;
+  }
+  memset(&at, 0, sizeof(at));
+  if (ntfs_attr_load(fs, dir, 0xA0u /* $INDEX_ALLOCATION */, &at) != 0) {
+    free(blk);
+    return 0u;
+  }
+  if (ntf_run_read(fs, at.runs, at.n_runs, 0u, blk, rsize) != 0) {
+    free(at.value);
+    free(blk);
+    return 0u;
+  }
+  free(at.value);
+  if (memcmp(blk, "INDX", 4) != 0) {
+    free(blk);
+    return 0u;
+  }
+  usa_off = rd16(blk + 4);
+  usa_cnt = rd16(blk + 6);
+  if (usa_cnt < 2u || usa_off + usa_cnt * 2u > rsize) {
+    free(blk);
+    return 0u;
+  }
+  per = rsize / (usa_cnt - 1u);
+  for (i = 1u; i < usa_cnt; i++) {
+    UINT8 *tail = blk + i * per - 2u;
+
+    if (rd16(tail) != rd16(blk + usa_off)) {
+      free(blk); /* torn record: not this test's subject */
+      return 0u;
+    }
+    tail[0] = blk[usa_off + i * 2u];
+    tail[1] = blk[usa_off + i * 2u + 1u];
+  }
+  base = 0x18u + rd32(blk + 0x18);
+  limit = base + rd32(blk + 0x1Cu);
+  if (limit > rsize) {
+    limit = rsize;
+  }
+  *bad = 0u;
+  seen = audit_entries(blk, base, limit, bad);
+  free(blk);
+  return seen;
+}
+
 int main(void) {
   blkdev_t dev;
   UINT8    payload[16];
@@ -231,7 +392,6 @@ int main(void) {
   UINT32   readme, docs, cyr, latin, d;
   UINT32   i;
   ls_ctx_t ls;
-
   memset(&dev, 0, sizeof(dev));
   for (i = 0u; i < sizeof(payload); i++) {
     payload[i] = (UINT8)(0x40u + i);
@@ -331,7 +491,77 @@ int main(void) {
   CHECK(ntfs_unlink(&fs, d, "ZULU") == 0);
   CHECK(ntfs_lookup(&fs, d, "zulu") == 0u);
 
-  /* --- 8. everything survives a remount ------------------------------- */
+  /* --- 8. names and index keys are counted in UTF-16 units ------------- */
+  /* A name is stored as UTF-16, so every length that describes it - the key
+   * length of its index entry, the FILE_NAME key's own length and the limit
+   * check - is in code units. Two defects came from counting UTF-8 bytes:
+   * every non-ASCII name produced an entry whose declared key ran past the
+   * name into padding, and a name over the limit was stored truncated
+   * (create answered success, the entry held a different name). */
+  {
+    static const char cjk[] = "中文名字.txt"; /* 12 bytes, 6 units */
+    char   emoji[4u * 127u + 1u];
+    char   longname[NTFS_NAME_MAX + 2u];
+    UINT32 r;
+    UINT32 over;
+    UINT32 bad = 0u;
+    UINT32 seen;
+    UINT32 k;
+
+    r = ntfs_create_with_data(&fs, fs.root_record, cjk, payload,
+                              sizeof(payload));
+    CHECK(r != 0u);
+    CHECK(ntfs_lookup(&fs, fs.root_record, cjk) == r);
+    seen = audit_block_index(&fs, fs.root_record, &bad);
+    CHECK(seen >= 5u); /* the names added so far, not counting ".", ".." */
+    CHECK(bad == 0u);
+
+    /* 255 units is the limit and has to be stored whole. */
+    memset(longname, 'L', NTFS_NAME_MAX);
+    longname[NTFS_NAME_MAX] = '\0';
+    r = ntfs_creat(&fs, fs.root_record, longname);
+    CHECK(r != 0u);
+    CHECK(ntfs_lookup(&fs, fs.root_record, longname) == r);
+
+    /* One unit more is refused rather than truncated to 255. */
+    memset(longname, 'M', NTFS_NAME_MAX + 1u);
+    longname[NTFS_NAME_MAX + 1u] = '\0';
+    over = ntfs_creat(&fs, fs.root_record, longname);
+    CHECK(over == 0u);
+    CHECK(ntfs_lookup(&fs, fs.root_record, longname) == 0u);
+    seen = audit_block_index(&fs, fs.root_record, &bad);
+    CHECK(bad == 0u);
+
+    /* 127 astral characters are 508 UTF-8 bytes but only 254 units, so the
+     * name fits; counting bytes refused it. */
+    for (k = 0u; k < 127u; k++) {
+      emoji[k * 4u + 0u] = (char)0xF0u;
+      emoji[k * 4u + 1u] = (char)0x9Fu;
+      emoji[k * 4u + 2u] = (char)0x98u;
+      emoji[k * 4u + 3u] = (char)0x80u;
+    }
+    emoji[4u * 127u] = '\0';
+    r = ntfs_creat(&fs, fs.root_record, emoji);
+    CHECK(r != 0u);
+    CHECK(ntfs_lookup(&fs, fs.root_record, emoji) == r);
+    seen = audit_block_index(&fs, fs.root_record, &bad);
+    CHECK(bad == 0u);
+
+    /* The resident $INDEX_ROOT path shares the entry builder. */
+    {
+      UINT32 rd = ntfs_mkdir(&fs, fs.root_record, "resident2");
+      CHECK(rd != 0u);
+      CHECK(make_index_resident(&fs, rd) == 0);
+      CHECK(count_attr(&fs, rd, 0xA0u) == 0u);
+      CHECK(ntfs_create_with_data(&fs, rd, cjk, payload, sizeof(payload)) != 0u);
+      seen = audit_root_index(&fs, rd, &bad);
+      CHECK(seen == 1u);
+      CHECK(bad == 0u);
+      CHECK(ntfs_lookup(&fs, rd, cjk) != 0u);
+    }
+  }
+
+  /* --- 9. everything survives a remount ------------------------------- */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   CHECK(ntfs_lookup(&fs, fs.root_record, "DOCS") == docs);

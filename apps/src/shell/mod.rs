@@ -744,10 +744,12 @@ impl Shell {
                     return 1;
                 }
                 let ap = to_str(&abs[..an]);
-                if !cmd.append {
-                    let _ = fs::unlink(ap);
-                }
-                match fs::open(ap, true) {
+                /* `>` empties the target through O_TRUNC inside open(). It
+                 * used to unlink first and create afterwards, so a full disk
+                 * (or a failure in between) left the user with no file at all
+                 * where a shell with truncate leaves an empty one. */
+                let flags = if cmd.append { fs::CREATE } else { fs::CREATE | fs::TRUNC };
+                match fs::open_flags(ap, flags) {
                     None => {
                         out.write(b"nsh: redirect: cannot open ");
                         out.write(ap.as_bytes());
@@ -905,9 +907,9 @@ impl Shell {
         }
     }
 
-    /// Write `data` to a file. `append == false` truncates (delete + recreate,
-    /// since the VFS has no truncate syscall); `append == true` concatenates
-    /// onto the existing contents.
+    /// Write `data` to a file. `append == false` empties the file in place
+    /// (O_TRUNC, so a crash between the two syscalls cannot lose the entry);
+    /// `append == true` concatenates onto the existing contents.
     pub fn write_file(&self, path: &[u8], data: &[u8], append: bool) -> bool {
         let mut abs = [0u8; PATH_MAX];
         let n = self.abs_path(path, &mut abs);
@@ -917,8 +919,10 @@ impl Shell {
         let ap = to_str(&abs[..n]);
 
         if !append {
-            fs::unlink(ap);
-            let fd = match fs::open(ap, true) {
+            /* O_TRUNC, not unlink + create: the kernel empties the file now,
+             * and the entry stays in the directory if anything goes wrong
+             * after this call. */
+            let fd = match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
                 Some(f) => f,
                 None => return false,
             };

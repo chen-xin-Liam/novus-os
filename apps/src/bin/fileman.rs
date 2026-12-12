@@ -924,11 +924,10 @@ fn copy_file(src: &str, dst: &str) -> bool {
         return false;
     }
     let Some(sf) = fs::open(src, false) else { return false };
-    /* open() does not truncate and the VFS has no truncate call, so pasting a
-     * short file over a longer one used to keep the old tail: the copy looked
-     * successful and the file was corrupt. Drop the destination first. */
-    let _ = fs::unlink(dst);
-    let Some(df) = fs::open(dst, true) else {
+    /* The destination is emptied by O_TRUNC inside open(), so pasting a short
+     * file over a longer one no longer keeps the old tail, and the entry is
+     * still there if the open fails (an unlink-first version lost it). */
+    let Some(df) = fs::open_flags(dst, fs::CREATE | fs::TRUNC) else {
         fs::close(sf);
         return false;
     };

@@ -23,18 +23,30 @@ OPTIONAL_SHELL = (
     "ext4-rmdir-selftest.sh",
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
+    "ext4-clamp-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
+    "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
+    "novusfs-namelen-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
-    "ntfs-promote-selftest.sh",
+    "ntfs-sparse-append-selftest.sh",
+    "ntfs-sparse-hole-selftest.sh",
+    "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
-    "vfs-readonly-selftest.sh",
+    "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
+    "vfs-trunc-selftest.sh",
+    "vfs-longpath-selftest.sh",
+    "vfs-dotleaf-selftest.sh",
+    "ntfs-trunc-selftest.sh",
+    "ahci-cfis-selftest.sh",
+    "browser-chunk-selftest.sh",
+    "browser-url-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
@@ -119,3 +131,5 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

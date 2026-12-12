@@ -13,6 +13,10 @@
 #![no_main]
 #![no_std]
 
+use novus_apps::http_chunk::dechunk;
+use novus_apps::url::{
+    norm_url, resolve_url, split_url, strip_prefix_ci, strip_scheme, URL_MAX,
+};
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const KEY_ENTER: u32 = wm::KEY_ENTER;
@@ -36,7 +40,6 @@ const SYS_HTTPS: u64 = 26;
 const BODY_CAP: usize = 16384;
 const TEXT_CAP: usize = 12000;
 const MAX_LINES: usize = 700;
-const URL_MAX: usize = 200;
 
 /* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 340 bytes,
  * the host and path NUL-terminated inside their arrays. `reserved` carries
@@ -55,8 +58,6 @@ struct HttpsReq {
 
 /* NOVU_HTTP_FLAG_PLAIN: bare TCP, no TLS, no trust anchor. */
 const HTTP_FLAG_PLAIN: u8 = 0x01;
-const PORT_HTTPS: u16 = 443;
-const PORT_HTTP: u16 = 80;
 
 /* The app has one page open; keeping the buffers static keeps a 16 KB
  * response off the small user stack. */
@@ -301,28 +302,6 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
  * click asked for "http://host/HTTP://host/x" - a path no server has. The
  * length of an ASCII prefix is a byte offset that also lands on a char
  * boundary, so slicing the &str afterwards is safe. */
-fn strip_prefix_ci<'a>(s: &'a str, p: &[u8]) -> Option<&'a str> {
-    let b = s.as_bytes();
-
-    if b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p) {
-        Some(&s[p.len()..])
-    } else {
-        None
-    }
-}
-
-/* The scheme decides both the default port and whether a certificate is
- * expected, so it is matched before anything else looks at the address. */
-fn strip_scheme(url: &str) -> Option<(&str, bool, u16)> {
-    if let Some(rest) = strip_prefix_ci(url, b"https://") {
-        return Some((rest, true, PORT_HTTPS));
-    }
-    if let Some(rest) = strip_prefix_ci(url, b"http://") {
-        return Some((rest, false, PORT_HTTP));
-    }
-    None
-}
-
 /* ---- 地址栏输入的 scheme 补全 -------------------------------------------
  *
  * 地址栏收到的常常不是一个 URL: "example.com/x"、"10.0.2.2:8000/" 都得先补上
@@ -376,64 +355,6 @@ fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     (n + PREFIX.len(), SCHEME_ADDED)
 }
 
-fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
-    let (rest, tls, dport) = strip_scheme(url)?;
-    /* The authority ends at the first '/', '?' or '#' (RFC 3986 3.2). Splitting
-     * on '/' alone left the query inside the host name: "http://host?q=1" asked
-     * DNS for a machine called "host?q=1", and a port that followed the host
-     * ("http://h:80?q=1") only failed the digit check, so a perfectly legal
-     * address never left the machine. */
-    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
-    let auth = &rest[..end];
-    let path = if end < rest.len() { &rest[end..] } else { "/" };
-    /* A fragment is client-side state, not part of the request target: a
-     * typed "http://host/page#sec" used to put "#sec" on the request line,
-     * which is a path no server has. It also must not be allowed to empty
-     * the path out from under us. */
-    let path = strip_frag(path);
-    let path = if path.is_empty() { "/" } else { path };
-
-    if auth.is_empty() {
-        return None;
-    }
-    /* RFC 3986 3.2.1: userinfo 在最后一个 '@' 之前, 不属于主机名. 之前
-     * "user:pw@host" 被 rfind(':') 切成 host="user"、port="pw@host", 端口校验
-     * 失败, 一个合法地址被整个拒掉. 本实现不发 Authorization 头, 所以这里只把
-     * userinfo 丢掉, 而不是把它当凭证偷偷发出去。 */
-    let auth = match auth.rfind('@') {
-        Some(at) => {
-            let a = &auth[at + 1..];
-            if a.is_empty() {
-                return None;
-            }
-            a
-        }
-        None => auth,
-    };
-    let (host, port) = match auth.rfind(':') {
-        Some(c) => {
-            let h = &auth[..c];
-            let p = &auth[c + 1..];
-            if h.is_empty() || p.is_empty() || p.len() > 5 {
-                return None;
-            }
-            let mut v: u16 = 0;
-            for b in p.as_bytes() {
-                if !b.is_ascii_digit() {
-                    return None;
-                }
-                v = v.checked_mul(10)?.checked_add((b - b'0') as u16)?;
-            }
-            if v == 0 {
-                return None; /* port 0 is not a connectable port */
-            }
-            (h, v)
-        }
-        None => (auth, dport),
-    };
-    Some((host, path, port, tls))
-}
-
 /* A redirect chain is normal on the web (a bare name to a canonical path, an
  * http URL to its https twin), but it must end: a server that points the page
  * at itself would otherwise keep the browser inside one call forever. */
@@ -472,208 +393,6 @@ fn head_value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     }
     None
 }
-
-/* ---- RFC 3986 5.2.4: dot-segment removal ---------------------------------
- *
- * A page at "http://h/a/b/" with <a href="../up.html"> resolves to
- * "/a/b/../up.html" if the segments are only concatenated, and a server that
- * does not normalise answers 404 for a link the author wrote correctly. The
- * unresolved form also wasted budget: fetch() refuses a path of 192 bytes or
- * more, so every "../" on a deep page ate into that limit for nothing.
- *
- * The algorithm is the one in the RFC, byte for byte: "../" and "./" are
- * dropped, "/./" becomes "/", "/../" pops the last output segment, and a
- * trailing "/." or "/.." leaves a directory slash behind. Empty segments
- * ("/a//b") are preserved because they are not dot segments. */
-
-fn at_is(buf: &[u8], base: usize, at: usize, p: &[u8]) -> bool {
-    base + at + p.len() <= buf.len() && &buf[base + at..base + at + p.len()] == p
-}
-
-/* Drop the last segment written at `o` (and the '/' in front of it). */
-fn pop_seg(buf: &[u8], base: usize, mut o: usize) -> usize {
-    while o > 0 && buf[base + o - 1] != b'/' {
-        o -= 1;
-    }
-    if o > 0 {
-        o -= 1;
-    }
-    o
-}
-
-fn remove_dots(buf: &mut [u8; URL_MAX], base: usize, plen: usize) -> usize {
-    let mut i = 0usize; /* read offset inside the path */
-    let mut o = 0usize; /* write offset inside the path */
-
-    while i < plen {
-        let rest = plen - i;
-
-        if at_is(buf, base, i, b"../") {
-            i += 3;
-        } else if at_is(buf, base, i, b"./") {
-            i += 2;
-        } else if at_is(buf, base, i, b"/./") {
-            i += 2; /* input becomes "/..." */
-        } else if rest == 2 && buf[base + i] == b'/' && buf[base + i + 1] == b'.' {
-            i = plen;
-            buf[base + o] = b'/';
-            o += 1;
-        } else if at_is(buf, base, i, b"/../") {
-            i += 3; /* input becomes "/..." */
-            o = pop_seg(buf, base, o);
-        } else if rest == 3 && at_is(buf, base, i, b"/..") {
-            i = plen;
-            o = pop_seg(buf, base, o);
-            buf[base + o] = b'/';
-            o += 1;
-        } else if rest == 1 && buf[base + i] == b'.' {
-            i = plen;
-        } else if rest == 2 && buf[base + i] == b'.' && buf[base + i + 1] == b'.' {
-            i = plen;
-        } else {
-            /* Move the first path segment, leading '/' included. Writing at
-             * o <= start keeps every read ahead of the bytes already written. */
-            let start = i;
-
-            if buf[base + i] == b'/' {
-                i += 1;
-            }
-            while i < plen && buf[base + i] != b'/' {
-                i += 1;
-            }
-            let mut k = start;
-            while k < i {
-                buf[base + o] = buf[base + k];
-                o += 1;
-                k += 1;
-            }
-        }
-    }
-    o
-}
-
-/* Normalise the path of an absolute URL in place: everything between the
- * authority and the '?'/"#" is rewritten, the query and fragment keep their
- * bytes. A URL without a path ("http://host") has no segments to fold. */
-fn norm_url(buf: &mut [u8; URL_MAX], n: usize) -> usize {
-    let mut sep = 0usize;
-    let mut found = false;
-
-    while sep + 3 <= n {
-        if buf[sep] == b':' && buf[sep + 1] == b'/' && buf[sep + 2] == b'/' {
-            found = true;
-            break;
-        }
-        sep += 1;
-    }
-    if !found {
-        return n;
-    }
-    let mut a = sep + 3;
-    /* The authority ends at the first '/', like split_url() reads it. */
-    while a < n && buf[a] != b'/' && buf[a] != b'?' && buf[a] != b'#' {
-        a += 1;
-    }
-    if a >= n || buf[a] != b'/' {
-        return n;
-    }
-    let mut e = a;
-
-    while e < n && buf[e] != b'?' && buf[e] != b'#' {
-        e += 1;
-    }
-    let plen = e - a;
-    let newp = remove_dots(buf, a, plen);
-    if newp != plen {
-        buf.copy_within(e..n, a + newp);
-    }
-    a + newp + (n - e)
-}
-
-/* Append up to three strings into a URL buffer, refusing anything that would
- * be truncated: a cut URL is a request for a page nobody asked for. */
-fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
-    let n = a.len() + b.len() + c.len();
-
-    if n == 0 || n >= URL_MAX {
-        return None;
-    }
-    out[..a.len()].copy_from_slice(a.as_bytes());
-    out[a.len()..a.len() + b.len()].copy_from_slice(b.as_bytes());
-    out[a.len() + b.len()..n].copy_from_slice(c.as_bytes());
-    out[n] = 0;
-    Some(n)
-}
-
-/* Everything in a URL up to the fragment: what a server may actually be
- * asked for. */
-fn strip_frag(s: &str) -> &str {
-    match s.find('#') {
-        Some(i) => &s[..i],
-        None => s,
-    }
-}
-
-/* Resolve `loc` (a Location header or an href) against the page at `cur`, then
- * fold "." and ".." out of the result: what goes on the request line and into
- * the history is the normalised address (see remove_dots). */
-fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
-    let n = resolve_raw(cur, loc, out)?;
-
-    Some(norm_url(out, n))
-}
-
-fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
-    /* A fragment never crosses the wire, and it must not take part in
-     * resolution either: the relative branch used to read "#top" as a file
-     * name and build "http://?top" - not even an address - so every in-page
-     * anchor and every "?page=2" link was a dead link. */
-    let loc = strip_frag(loc);
-    if loc.is_empty() {
-        /* Pure "#fragment": the same document. Re-request it rather than
-         * jumping the scroll position, which this browser cannot do without
-         * the anchor table. */
-        return concat_url(strip_frag(cur), "", "", out);
-    }
-    if strip_scheme(loc).is_some() {
-        return concat_url(loc, "", "", out);
-    }
-    let sep = cur.find("://")?;
-    let scheme = &cur[..sep];
-    let after = &cur[sep + 3..];
-    let auth_end = after.find('/').unwrap_or(after.len());
-    let base = &cur[..sep + 3 + auth_end];
-    /* The page's own request target, with its query and fragment removed:
-     * "?q" and "name" both resolve against this, not against the whole URL,
-     * whose query may contain slashes of its own. */
-    let page = strip_frag(&cur[sep + 3 + auth_end..]);
-    let page = match page.find('?') {
-        Some(i) => &page[..i],
-        None => page,
-    };
-
-    if loc.starts_with("//") {
-        /* Scheme-relative: "http:" + "//host/path" is the full URL. */
-        return concat_url(scheme, ":", loc, out);
-    }
-    if loc.starts_with('/') {
-        return concat_url(base, loc, "", out);
-    }
-    if loc.starts_with('?') {
-        /* Query-only: keep the path, replace the query. */
-        return concat_url(base, if page.is_empty() { "/" } else { page }, loc, out);
-    }
-    /* Relative: everything up to and including the last '/' of the page path.
-     * A bare "page.html" on "/a/b" becomes "/a/page.html"; on "/" it becomes
-     * "/page.html" because the directory already ends with the slash. A page
-     * with no path at all ("http://host") gets "/". */
-    let dir = match page.rfind('/') {
-        Some(i) => &page[..i + 1],
-        None => "/",
-    };
-    concat_url(base, dir, loc, out)
-}
-
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
@@ -742,54 +461,10 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn hex_val(c: u8) -> Option<u32> {
-    match c {
-        b'0'..=b'9' => Some((c - b'0') as u32),
-        b'a'..=b'f' => Some((c - b'a' + 10) as u32),
-        b'A'..=b'F' => Some((c - b'A' + 10) as u32),
-        _ => None,
-    }
-}
-
-/* Chunked bodies are rewrapped in place: the read offset is always ahead of
- * the write offset, so the move is safe within one buffer. Returns the length
- * of the decoded body that starts at `start`. */
-fn dechunk(buf: &mut [u8], start: usize, len: usize) -> usize {
-    let mut r = start;
-    let mut w = start;
-    let end = start + len;
-
-    while r < end {
-        let mut size = 0usize;
-        let mut digits = 0;
-
-        while r < end {
-            let c = buf[r];
-            r += 1;
-            if c == b'\r' || c == b'\n' {
-                continue;
-            }
-            match hex_val(c) {
-                Some(v) => {
-                    size = size.wrapping_mul(16).wrapping_add(v as usize);
-                    digits += 1;
-                }
-                None => break,
-            }
-        }
-        if digits == 0 || size == 0 {
-            break;
-        }
-        let take = size.min(end - r);
-        for _ in 0..take {
-            buf[w] = buf[r];
-            w += 1;
-            r += 1;
-        }
-        r += 2; /* the CRLF that closes every chunk */
-    }
-    w - start
-}
+/* Chunked framing lives in novus_apps::http_chunk so the host regression test
+ * can drive the exact same code: every chunk used to lose its first data byte
+ * (and every chunk with an extension decoded from inside the extension), which
+ * turned any Transfer-Encoding: chunked page into garbage. */
 
 /* ---- HTML to text ------------------------------------------------------ */
 
@@ -2338,3 +2013,4 @@ pub extern "C" fn _start() -> ! {
          * ui::poll() above alive without a per-tick poll. */
     }
 }
+

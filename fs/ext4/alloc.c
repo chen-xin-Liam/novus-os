@@ -170,6 +170,85 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   return 0;
 }
 
+/* Recount every group's free blocks from its bitmap, bounded by the volume's
+ * own block count. ext4_mount() calls this when it had to shrink the volume to
+ * the size of the medium: the counters in the superblock and group descriptors
+ * were written for the volume the formatter saw, and every bit past the end of
+ * the medium is a block that cannot exist. Leaving those counted means the
+ * volume reports free space - and a group keeps accepting allocations - for
+ * blocks the device does not have. The bitmaps are the authority for what is
+ * free, so counting them again under the real end is exact, not a guess.
+ * Returns -1 when a bitmap the recount needs cannot be read, leaving the
+ * recorded counters alone. */
+int ext4_recount_free(ext4_fs_t *fs) {
+  UINT8 *bitmap = ext4_bitmap_buffer();
+  UINT64 total = 0;
+  UINT32 g;
+
+  if (fs == NULL) {
+    return -1;
+  }
+  for (g = 0; g < fs->group_count; g++) {
+    UINT32 flex = flex_first_group(fs, g);
+    UINT32 span;
+    UINT32 bits;
+    UINT64 base;
+    UINT32 j;
+
+    if (g != flex) {
+      continue; /* the bitmap is shared inside a flex group */
+    }
+    bits = flex_block_bits(fs, flex, &span);
+    base = flex_first_block(fs, flex);
+    if (base >= fs->blocks_count) {
+      /* The whole flex group is past the end of the medium: no block it could
+       * describe exists any more. */
+      for (j = 0; j < span; j++) {
+        fs->groups[flex + j].free_blocks = 0;
+      }
+      continue;
+    }
+    if ((UINT64)bits > fs->blocks_count - base) {
+      bits = (UINT32)(fs->blocks_count - base);
+    }
+    if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+      return -1;
+    }
+    for (j = 0; j < span; j++) {
+      UINT32 owner = flex + j;
+      UINT64 from = (UINT64)j * fs->blocks_per_group;
+      UINT64 to = from + fs->blocks_per_group;
+      UINT64 k;
+      UINT32 free_here = 0;
+
+      if (from >= (UINT64)bits) {
+        /* This group starts past the end; the tail of the flex group that is
+         * still inside is covered by the groups before it. */
+        fs->groups[owner].free_blocks = 0;
+        continue;
+      }
+      if (to > (UINT64)bits) {
+        to = (UINT64)bits;
+      }
+      for (k = from; k < to; k++) {
+        if ((bitmap[k / 8u] & (UINT8)(1u << (k % 8u))) == 0u) {
+          free_here++;
+        }
+      }
+      fs->groups[owner].free_blocks = free_here;
+      total += free_here;
+    }
+  }
+  /* s_free_blocks_count is a 32-bit field in the superblock; a recount that
+   * does not fit is reported as "as many as the field can hold" rather than
+   * truncated to a number no reader could make sense of. */
+  if (total > 0xFFFFFFFFu) {
+    total = 0xFFFFFFFFu;
+  }
+  fs->free_blocks = (UINT32)total;
+  return 0;
+}
+
 int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
   UINT8 *bitmap = ext4_bitmap_buffer();
   UINT32 g;

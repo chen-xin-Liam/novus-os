@@ -206,6 +206,15 @@ int novusfs_dir_remove(novusfs_fs_t *fs, novusfs_inode_t *din,
   if (fs == NULL || din == NULL || name == NULL || name[0] == '\0') {
     return -1;
   }
+  /* "." and ".." are this directory's own records, written by dir_init() and
+   * rewritten by dir_set_parent(). They are not removable entries: clearing
+   * them leaves a directory with no self reference (or, for "..", no parent
+   * link, which makes dir_set_parent() fail "no .. anywhere" on the next
+   * move). dir_add() still accepts both because dir_init() writes them. */
+  if (name[0] == '.' &&
+      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+    return -1;
+  }
   if (din->mode != NOVUSFS_IDIR) {
     return -1;
   }

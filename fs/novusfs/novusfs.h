@@ -368,6 +368,22 @@ void novusfs_inode_free(novusfs_fs_t *fs, UINT32 ino);
 UINT64 novusfs_inode_bmap(novusfs_fs_t *fs, novusfs_inode_t *in,
                           UINT64 lblk, int alloc);
 
+/* Take the pointer for logical block `lblk` back out of `in` and return the
+ * block it named to the bitmap. The inode copy is updated in place
+ * (dblock/iblk/diblk/blocks) and the caller persists it.
+ *
+ * This exists for the one case a trim cannot cover: a request that mapped a
+ * block and then failed before the record committing it, where the block sits
+ * *inside* the file (the first block of a hole being filled) instead of past
+ * its old end. Without it the mapping keeps naming a block the request was
+ * told not to write, so the hole reads as whatever that block still held and
+ * the block is never handed out again.
+ *
+ * Returns 1 when a block was released, 0 when `lblk` was already a hole or the
+ * level block could not be read. */
+UINT32 novusfs_inode_unmap(novusfs_fs_t *fs, novusfs_inode_t *in,
+                           UINT64 lblk);
+
 /* Release every block from logical block `keep_lblks` on: the data blocks,
  * then any indirect level that has no pointer left. The inode copy is
  * updated in place (dblock/iblk/diblk/blocks) and the caller persists it;
@@ -582,6 +598,19 @@ INT64 novusfs_read(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 /* stat: file size and mode into `out_size` / `out_mode`. */
 int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
                  UINT16 *out_mode);
+
+/* Drop every byte of `ino`: size becomes 0 and the whole block tree goes
+ * back to the bitmap. Returns 0 on success, -1 when the inode cannot be read
+ * or the cleared inode cannot be made durable.
+ *
+ * The order is the point: the inode is committed WITHOUT its pointers first,
+ * and only then are those blocks returned. NovusFS hands a freed block out on
+ * the next allocation, so a release that landed ahead of the inode would leave
+ * a name pointing at a block another file may already own - the file would
+ * read someone else's data. Done this way a power cut between the two halves
+ * costs a few leaked blocks, which the trim path can still find, instead of
+ * corrupting a file. */
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino);
 
 /* Resolve a '/'-separated path relative to `dir_ino`; 0 == not found. */
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino, const char *path);

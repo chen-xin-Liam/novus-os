@@ -633,14 +633,183 @@ static UINT64 map_block(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 lblk,
   return blk;
 }
 
+/* How many data blocks one transaction may carry.
+ *
+ * A transaction cannot reclaim the ring it is still writing into
+ * (wal_make_room() refuses to move the tail past a record whose txid is the
+ * active one), so the number of entries a single novusfs_wal_begin/commit pair
+ * may hold is bounded by the ring: NOVUSFS_WAL_BLOCKS images of block_size
+ * bytes. One 4 KiB data record costs novusfs_wal_entry_size(4096) bytes, so a
+ * request larger than roughly 240 KiB used to reach "no room", abort, and
+ * leave every block it had already allocated marked used in the bitmap with
+ * no inode naming it - a write through vfs_write_file() of a 1 MiB update
+ * package leaked ~64 blocks and then reported failure. The reserve covers
+ * what a commit adds on top of the data records: the commit marker, the
+ * dirty bitmap blocks and the inode-table block. */
+#define WRITE_SEG_MAX_BLOCKS 48u
+
+static UINT32 write_seg_blocks(const novusfs_fs_t *fs) {
+  UINT64 per = novusfs_wal_entry_size(NOVUSFS_BLOCK_SIZE);
+  UINT64 fit;
+
+  if (fs == NULL || fs->wal_bytes == 0u || per == 0u) {
+    return 1u;
+  }
+  fit = fs->wal_bytes / per;
+  if (fit > WRITE_SEG_MAX_BLOCKS) {
+    fit = WRITE_SEG_MAX_BLOCKS;
+  }
+  if (fit < 1u) {
+    fit = 1u;
+  }
+  return (UINT32)fit;
+}
+
+/* Take back the mapping a failed request built for blocks that never
+ * committed.
+ *
+ * The rollback below trims from the file's old end on, which covers every
+ * block an extension added. It cannot cover a block the request mapped
+ * *inside* the file - the first block of a hole it was filling - because that
+ * logical block is below the old end. bmap() had already written the pointer
+ * into the level block, straight to the medium, so the file would keep naming
+ * a block whose record was thrown away: the hole reads the block's previous
+ * contents (a deleted file's data) and the bitmap never hands the block out
+ * again.
+ *
+ * `lblks` is the list of logical blocks the uncommitted part of the request
+ * allocated a block for. It has to be that list and not a range: the pointer
+ * is in the level block on the medium by the time this runs, so re-walking
+ * the inode would show every one of them as "already part of the file".
+ * Recording the allocation as it happens is the only place that still knows
+ * the difference. */
+static void undo_fresh_mapping(novusfs_fs_t *fs, novusfs_inode_t *in,
+                               const UINT64 *lblks, UINT32 count) {
+  UINT32 i;
+
+  if (fs == NULL || in == NULL || lblks == NULL) {
+    return;
+  }
+  for (i = 0; i < count; i++) {
+    if (novusfs_inode_bmap(fs, in, lblks[i], 0) != 0u) {
+      (VOID)novusfs_inode_unmap(fs, in, lblks[i]);
+    }
+  }
+}
+
+/* Give back what a failed request allocated beyond `committed` bytes.
+ *
+ * The data records of the open transaction are dropped by wal_abort() and the
+ * inode that would have named the blocks was never persisted, so those blocks
+ * are unreachable while the bitmap still says "used". novusfs_inode_trim()
+ * walks the same mapping the request built and returns the data blocks plus
+ * any indirect level the extension allocated; the trimmed inode is then
+ * persisted in a transaction of its own so the release survives a power cut.
+ *
+ * `keep` is the file's end before the request, rounded up to a block: trim
+ * only ever frees at or past it, so blocks that were already part of the file
+ * are untouchable. An earlier version also required pos > old_size, on the
+ * theory that a hole inside the file cannot be told from data that was always
+ * there - but the range at or past the old end is extension by definition,
+ * and the guard skipped exactly the most common failure: the first record of
+ * an extension (pos == old_size, one block already mapped and already named
+ * by the level block on the medium). That leaked one block per failed
+ * attempt on an 8 MiB volume, which is what the bmap-alloc case measures. */
+static void write_rollback(novusfs_fs_t *fs, novusfs_inode_t *in,
+                           UINT64 committed, UINT64 old_size, UINT64 pos) {
+  novusfs_inode_t fix;
+  UINT64 keep;
+  UINT64 txid;
+  UINT32 freed;
+
+  (void)pos;
+  (void)old_size;
+  if (fs == NULL || in == NULL) {
+    return;
+  }
+  keep = (committed + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;
+  fix = *in;
+  freed = novusfs_inode_trim(fs, &fix, keep);
+  fix.size = (UINT32)committed;
+  txid = novusfs_wal_begin(fs);
+  if (txid == 0) {
+    kputs("[NOVS] write: rollback could not open a transaction\n");
+    return;
+  }
+  if (novusfs_inode_write_tx(fs, &fix, txid) != 0 ||
+      novusfs_wal_commit(fs, txid) != 0) {
+    kputs("[NOVS] write: rollback inode not persisted\n");
+    return;
+  }
+  if (freed != 0u) {
+    kputs("[NOVS] write: rollback returned ");
+    kputs_hex(freed);
+    kputs(" blocks\n");
+  }
+}
+
+/* Refuse a request that the volume cannot hold BEFORE a single block is
+ * allocated.
+ *
+ * The alternative - discovering it halfway through - is what left blocks
+ * behind: the allocator marks them used as the request walks the mapping, the
+ * transaction that would have named them is aborted, and on a volume that is
+ * already tight every retry ate another chunk of it. Walking the mapping with
+ * alloc=0 costs one lookup per block of the request and changes nothing. */
+static int write_has_room(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 off,
+                          UINT64 len) {
+  UINT64 first = off / NOVUSFS_BLOCK_SIZE;
+  UINT64 end = off + len;
+  UINT64 last;
+  UINT64 need = 0;
+  UINT64 i;
+  UINT64 free_blocks;
+
+  if (end < off) {
+    return -1; /* offset + length overflowed */
+  }
+  last = (end + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;
+  for (i = first; i < last; i++) {
+    if (novusfs_inode_bmap(fs, in, i, 0) == 0u) {
+      need++;
+    }
+  }
+  if (need == 0u) {
+    return 0;
+  }
+  /* A request that grows past the direct pointers also needs the indirect
+   * levels that map it (one single-indirect, and one L1 block per 512 blocks
+   * beyond that). Two blocks of slack covers every file this driver formats;
+   * the trim rollback below still guards the rest. */
+  need += 2u;
+  free_blocks = novusfs_balloc_free_count(fs);
+  if (need > free_blocks) {
+    kputs("[NOVS] write: ");
+    kputs_hex(need);
+    kputs(" blocks needed, ");
+    kputs_hex(free_blocks);
+    kputs(" free\n");
+    return -1;
+  }
+  return 0;
+}
+
 static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                         const void *data, UINT64 len, int replace_tail) {
   novusfs_inode_t in;
   const UINT8 *src = (const UINT8 *)data;
   UINT64 old_size;
+  UINT64 committed;   /* bytes of this request already durable */
   UINT64 pos = off;
   UINT64 done = 0;
+  /* Logical blocks the uncommitted part of this request allocated a block for;
+   * they are what a failure has to take back. Cleared at every segment commit,
+   * so a block an earlier segment made durable is never in here. */
+  UINT64 fresh_lblks[WRITE_SEG_MAX_BLOCKS];
+  UINT32 fresh_n = 0;
   UINT64 txid;
+  UINT32 seg_blocks;
+  UINT32 seg_used = 0;
 
   if (fs == NULL || !fs->mounted || data == NULL) {
 
@@ -657,12 +826,17 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
+  if (write_has_room(fs, &in, off, len) != 0) {
+    return -1;
+  }
   txid = novusfs_wal_begin(fs);
   if (txid == 0) {
     kputs("[NOVS] write: novusfs_wal_begin refused\n");
     return -1;
   }
   old_size = in.size;
+  committed = old_size;   /* nothing of this request is on disk yet */
+  seg_blocks = write_seg_blocks(fs);
 
   /* Split the request at block boundaries: each iteration logs a complete
    * post-write block image, including untouched bytes from partial writes.
@@ -680,8 +854,13 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     blk = map_block(fs, &in, lblk, &fresh);
     if (blk == 0) {
       kputs("[NOVS] write: bmap out of blocks\n");
-      novusfs_wal_abort(fs, txid);
-      return -1;
+      goto fail;
+    }
+    if (fresh != 0 && fresh_n < WRITE_SEG_MAX_BLOCKS) {
+      /* Remember what this request allocated: bmap already put the pointer in
+       * the level block on the medium, so nothing else can tell it apart from
+       * a block the file always had. */
+      fresh_lblks[fresh_n++] = lblk;
     }
     if (chunk == NOVUSFS_BLOCK_SIZE) {
       /* Whole block: no need to preserve previous contents. */
@@ -697,8 +876,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
       UINT64 tail;
 
       if (novusfs_read_block(fs, blk, fs->blkbuf) != 0) {
-        novusfs_wal_abort(fs, txid);
-        return -1;
+        goto fail;
       }
       memcpy(fs->blkbuf + boff, src + done, chunk);
 
@@ -713,11 +891,42 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
     /* Redo record first: the block itself is only written at commit. */
     if (novusfs_wal_log_block(fs, txid, blk, fs->blkbuf, NOVUSFS_BLOCK_SIZE) != 0) {
       kputs("[NOVS] write: novusfs_wal_log_block failed\n");
-      novusfs_wal_abort(fs, txid);
-      return -1;
+      goto fail;
     }
     pos += chunk;
     done += chunk;
+    seg_used++;
+    if (seg_used >= seg_blocks && done < len) {
+      /* The ring cannot reclaim records of the transaction that is writing
+       * them, so close this one before it fills up and continue in a fresh
+       * transaction. The inode goes out with every segment: a power cut
+       * between two of them leaves a file whose size matches the bytes that
+       * are actually replayed. */
+      novusfs_inode_t mid = in;
+
+      if ((UINT64)mid.size < pos) {
+        mid.size = (UINT32)pos;
+      }
+      mid.mtime = ++fs->mtime_counter;
+      if (novusfs_inode_write_tx(fs, &mid, txid) != 0 ||
+          novusfs_wal_commit(fs, txid) != 0) {
+        kputs("[NOVS] write: segment commit failed\n");
+        novusfs_wal_abort(fs, txid);
+        undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+        write_rollback(fs, &in, committed, old_size, pos);
+        return -1;
+      }
+      committed = pos;
+      fresh_n = 0; /* everything up to here is durable and named by the inode */
+      seg_used = 0;
+      txid = novusfs_wal_begin(fs);
+      if (txid == 0) {
+        /* The earlier segments are durable and named by the inode; there is
+         * nothing left to undo. */
+        kputs("[NOVS] write: segment begin refused\n");
+        return -1;
+      }
+    }
   }
 
   if (replace_tail || pos > in.size) {
@@ -737,13 +946,23 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
   if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
     kputs("[NOVS] write: inode_write_tx failed\n");
     novusfs_wal_abort(fs, txid);
+    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+    write_rollback(fs, &in, committed, old_size, pos);
     return -1;
   }
   if (novusfs_wal_commit(fs, txid) != 0) {
     kputs("[NOVS] write: novusfs_wal_commit failed\n");
+    undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+    write_rollback(fs, &in, committed, old_size, pos);
     return -1;
   }
   return (INT64)done;
+
+fail:
+  novusfs_wal_abort(fs, txid);
+  undo_fresh_mapping(fs, &in, fresh_lblks, fresh_n);
+  write_rollback(fs, &in, committed, old_size, pos);
+  return -1;
 }
 
 INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
@@ -910,6 +1129,45 @@ int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
   return 0;
 }
 
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
+  novusfs_inode_t in;
+  novusfs_inode_t old;
+  UINT32 freed;
+  UINT32 i;
+
+  if (fs == NULL || !fs->mounted) {
+    return -1;
+  }
+  if (novusfs_inode_read(fs, ino, &in) != 0) {
+    return -1;
+  }
+  if (in.mode != NOVUSFS_IFILE) {
+    return -1; /* a directory is removed, not emptied */
+  }
+  /* Keep the mapping that is about to be dropped: it is what the second half
+   * of the operation returns to the bitmap. */
+  old = in;
+  for (i = 0; i < NOVUSFS_NDIR; i++) {
+    in.dblock[i] = 0;
+  }
+  in.iblk = 0;
+  in.diblk = 0;
+  in.blocks = 0;
+  in.size = 0;
+  if (novusfs_inode_write(fs, &in) != 0) {
+    kputs("[NOVS] truncate: cleared inode not persisted\n");
+    return -1; /* nothing was released, the file is untouched */
+  }
+  /* Only now that no name points at them may the blocks go back. A release
+   * that ran first could be undone by a power cut, and the next allocation
+   * would hand a block out while this inode still named it. */
+  freed = novusfs_inode_trim(fs, &old, 0);
+  if (freed != 0u) {
+    (void)novusfs_bmap_sync(fs);
+  }
+  return 0;
+}
+
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
                            const char *path) {
   UINT32 cur = dir_ino;
@@ -925,10 +1183,13 @@ UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
   while (*p != '\0') {
     char comp[NOVUSFS_NAME_MAX + 1u];
     UINTN n = 0;
+    int over = 0;
 
     while (*p != '\0' && *p != '/') {
       if (n < NOVUSFS_NAME_MAX) {
         comp[n++] = *p;
+      } else {
+        over = 1;
       }
       p++;
     }
@@ -938,6 +1199,13 @@ UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,
     }
     if (n == 0) {
       continue;
+    }
+    /* A component longer than the volume stores cannot exist here, so the
+     * walk has to fail instead of resolving its 56-byte prefix: the truncation
+     * made "/<57 chars>" answer the inode of "/<56 chars>" - a silently
+     * different file than the one that was asked for. */
+    if (over != 0) {
+      return 0;
     }
     /* "." and ".." are real entries, so plain lookup handles them. */
     cur = novusfs_dir_lookup(fs, cur, comp);
