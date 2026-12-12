@@ -53,6 +53,7 @@ OPTIONAL_SHELL = (
     "browser-url-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
+    "nd-liquid-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

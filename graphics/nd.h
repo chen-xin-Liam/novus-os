@@ -448,6 +448,25 @@ void nd_ellipse(nd_surface_t *s, INT32 cx, INT32 cy, INT32 rx, INT32 ry,
 void nd_round_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t c);
 void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
                     nd_color_t c);
+/* Same silhouette, translucent: the whole shape is blended at `alpha`, and
+ * the anti-aliased arc pixels carry `alpha` scaled by their coverage, so a
+ * pill or a glass card never shows a hard corner. */
+void nd_round_blend_rect(nd_surface_t *s, nd_rect_t r, INT32 radius,
+                         nd_color_t c, UINT8 alpha);
+/* Pixels the outline has moved inwards at row `y` of `r` (0-based), i.e. the
+ * first fully covered column taken from either side. Callers that paint a
+ * rounded band row by row - glass fills, sheens, gradients - use this
+ * instead of re-deriving the arc. */
+INT32 nd_round_row_inset(nd_rect_t r, INT32 radius, INT32 y);
+/* Coverage of one pixel of the rounded silhouette in 0..64 (64 = solid).
+ * Outside the shape it is 0; the corner pixels get the sub-pixel share. */
+UINT32 nd_round_pixel_cov(nd_rect_t r, INT32 radius, INT32 x, INT32 y);
+/* 1 px specular ring for a glass edge: `alpha_top` on the top edge, fading
+ * to `alpha_bottom` along the bottom, anti-aliased with the same coverage
+ * as the fill. The light comes from above, which is what makes a flat
+ * translucent panel read as a bevelled piece of glass. */
+void nd_round_rim(nd_surface_t *s, nd_rect_t r, INT32 radius, UINT8 alpha_top,
+                  UINT8 alpha_bottom);
 /* Frosted acrylic: samples the already-composed background, tints it and
  * writes an opaque mosaic back. `blur` is the block size (2..8). */
 void nd_glass_rect(nd_surface_t *s, nd_rect_t r, INT32 radius, nd_color_t tint,
@@ -461,6 +480,29 @@ void nd_shadow_fluent(nd_surface_t *s, nd_rect_t r, INT32 elevation);
 void nd_acrylic_rect(nd_surface_t *s, nd_rect_t r, INT32 radius);
 void nd_acrylic_title(nd_surface_t *s, nd_rect_t r, INT32 radius);
 void nd_acrylic_overlay(nd_surface_t *s, nd_rect_t r, INT32 radius);
+
+/* ---- Liquid Glass (graphics/nd_liquid.c) ------------------------------ */
+/* Apple's iOS 26 material, as far as a software rasteriser can carry it:
+ * the background behind `r` is blurred by downsampling it to a cell grid
+ * and interpolating back, the result is pushed towards saturation (glass
+ * concentrates the colour behind it instead of washing it grey), tinted,
+ * and finished with a specular top edge. Unlike nd_glass_rect's opaque
+ * mosaic the panel stays translucent and smooth - no block boundaries, no
+ * fixed opacity - which is what separates the two materials on screen. */
+void nd_liquid_fill(nd_surface_t *s, nd_rect_t r, INT32 radius,
+                    UINT8 tint_alpha);
+/* The layer the material samples: the decoded wallpaper surface, in desktop
+ * coordinates. Register it once per frame (NULL when no photo is decoded, in
+ * which case the theme's canvas gradient stands in). The material never reads
+ * the destination surface, so a partial repaint produces exactly the pixels a
+ * full frame would. */
+void nd_liquid_set_backdrop(nd_surface_t *s);
+/* The soft highlight that hugs the inside of the top edge. `alpha` is its
+ * strength at the top row; it falls off as the square of the distance. */
+void nd_liquid_sheen(nd_surface_t *s, nd_rect_t r, INT32 radius, UINT8 alpha);
+/* A floating surface: fill + sheen + rim, i.e. the dock, the start menu,
+ * quick settings and context menus. */
+void nd_liquid_panel(nd_surface_t *s, nd_rect_t r, INT32 radius);
 /* Fluent Mica desktop gradient: base grad + accent tint + noise grain. */
 void nd_mica_rect(nd_surface_t *s, nd_rect_t r);
 void nd_blit(nd_surface_t *dst, INT32 x, INT32 y, const nd_surface_t *src,

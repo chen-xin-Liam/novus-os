@@ -877,9 +877,15 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   }
 
   save_corners(s, w->rect);
-  /* Fluent Acrylic frame: the wallpaper shows through the window chrome,
-   * while the client fill below stays opaque for readability. */
-  nd_acrylic_rect(s, w->rect, NWM_CORNER);
+  /* Liquid Glass chrome. The client area keeps an opaque fill (a terminal or
+   * a page has to stay readable), while the title band becomes a real pane
+   * of glass: the wallpaper behind it is blurred, saturated and tinted, and
+   * a specular rim outlines the frame instead of the old flat hairline.
+   *
+   * The band is deliberately NOT primed with an opaque fill first - whatever
+   * the desktop already put under the window is what the glass samples, so
+   * the chrome carries the wallpaper's colours instead of a flat grey plate.
+   * The client area below is filled further down. */
 
   /* Title band: Acrylic translucent title bar. */
   title_bg = (g_focus >= 0 && &g_wins[g_focus] == w) ? t->win_title
@@ -903,11 +909,17 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
   nd_surface_set_clip(s, nd_rect_intersect(
                             vis, nd_rect(w->rect.x, w->rect.y, w->rect.w,
                                          NWM_TITLE_H)));
-  nd_acrylic_title(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
-                   NWM_CORNER);
-  /* Title tint on top of Acrylic */
-  nd_round_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
-                NWM_CORNER, title_bg);
+  nd_liquid_fill(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                 NWM_CORNER, 120u);
+  nd_liquid_sheen(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                  NWM_CORNER, 44u);
+  /* Focus tint on top of the glass: the active window warms a little, the
+   * inactive one stays neutral, which is the only difference the two states
+   * need once the frame is translucent. */
+  nd_round_blend_rect(s, nd_rect(w->rect.x, w->rect.y, w->rect.w, NWM_TITLE_H),
+                      NWM_CORNER, title_bg,
+                      (UINT8)((g_focus >= 0 && &g_wins[g_focus] == w) ? 58u
+                                                                     : 30u));
   nd_hline(s, w->rect.x + 1, w->rect.x + w->rect.w - 2,
            w->rect.y + NWM_TITLE_H - 1, t->win_border);
   nd_text(s, w->rect.x + 12,
@@ -963,7 +975,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
    * draw the hairline last so nothing can cut through it. */
   nd_surface_set_clip(s, vis);
   restore_corners(s, vis, w->rect, t->win_bg);
-  nd_round_frame(s, w->rect, NWM_CORNER, 1, t->win_border);
+  /* Specular rim in place of the hairline: bright along the top edge, dimmer
+   * at the bottom, so the frame reads as a bevelled piece of glass. */
+  nd_round_rim(s, w->rect, NWM_CORNER, 128u, 42u);
   nd_surface_set_clip(s, vis);
 }
 
@@ -976,6 +990,11 @@ static void compose(nd_rect_t clip) {
   if (dst == 0 || dst->px == 0) {
     return;
   }
+  /* The material samples the wallpaper, never the framebuffer it is writing:
+   * on a damage-rectangle repaint the pixels around the rectangle belong to
+   * the previous frame, so reading them back would re-tint the same glass on
+   * every band (and a moved window would carry its old colours with it). */
+  nd_liquid_set_backdrop(nd_wallpaper_backdrop());
   /* Shell underlay first: it owns the desktop gradient and the M5 scene. */
   nd_demo_paint(clip);
 

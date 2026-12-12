@@ -44,4 +44,9 @@ UINT32      nd_wallpaper_luma(nd_rect_t area, nd_color_t fallback);
 void        nd_wallpaper_paint(nd_surface_t *s, const nd_rect_t *area,
                                nd_color_t top, nd_color_t bottom);
 
+/* The decoded, screen-sized wallpaper surface (desktop coordinates), or NULL
+ * while no photo is ready. The glass material samples this instead of the
+ * framebuffer; see nd_liquid_set_backdrop(). */
+nd_surface_t *nd_wallpaper_backdrop(void);
+
 #endif /* NOVUS_ND_WALLPAPER_H */

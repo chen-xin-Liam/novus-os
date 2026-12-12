@@ -572,7 +572,10 @@ void ng_panel_frame(ng_widget_t *w, int on) {
     return;
   }
   w->u.panel.frame = (on != 0) ? 1u : 0u;
-  w->u.panel.radius = NG_CARD_CORNER;
+  /* Floating surfaces are glass, and glass reads as a lens only when the
+   * corner is generous: the old 8 px card radius kept them looking like
+   * Windows 11 flyouts. 18 px is the pill radius from the token table. */
+  w->u.panel.radius = (UINT8)NG_PILL_CORNER;
   ng_damage_widget(w);
 }
 
@@ -856,16 +859,28 @@ static void draw_button(ng_widget_t *w) {
     bg = t->ctrl_bg;
     fg = t->text;
   }
-  nd_round_rect(s, w->abs, NG_CONTROL_CORNER, bg);
-  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1,
-                 (w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u
-                     ? (w->state & NG_ST_PRESSED) != 0u ? t->accent
-                                                        : t->ctrl_border
-                     : t->ctrl_border);
-  if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
-    nd_round_frame(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                              w->abs.h - 4),
-                   NG_CONTROL_CORNER - 2, 1, t->accent);
+  /* Liquid Glass pill: a capsule rather than the old 6 px rectangle, a
+   * translucent body so the surface behind it still shows, and the specular
+   * rim that makes it read as a lens instead of a sticker. */
+  {
+    INT32 br = w->abs.h / 2;
+    UINT8 body = 150u;
+
+    if ((w->state & NG_ST_PRESSED) != 0u) {
+      body = 212u;
+    } else if ((w->state & NG_ST_HOVER) != 0u) {
+      body = 186u;
+    }
+    if ((w->flags & NG_WF_ENABLED) == 0u) {
+      body = 116u;
+    }
+    nd_round_blend_rect(s, w->abs, br, bg, body);
+    nd_round_rim(s, w->abs, br, 96u, 28u);
+    if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
+      nd_round_frame(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
+                                w->abs.h - 6),
+                     br - 3, 1, t->accent);
+    }
   }
   tw = nd_text_width(w->u.button.text, NG_TEXT_SCALE);
   ty = w->abs.y +
@@ -877,21 +892,43 @@ static void draw_button(ng_widget_t *w) {
 static void draw_checkbox(ng_widget_t *w) {
   nd_surface_t  *s = g_ctx.surf;
   const ng_theme_t *t = &g_ctx.theme;
-  nd_rect_t      box = nd_rect(w->abs.x, w->abs.y + (w->abs.h - 18) / 2, 18, 18);
-  nd_color_t     fg =
-      ((w->flags & NG_WF_ENABLED) != 0u) ? t->text : t->text_dim;
+  INT32          th = (w->abs.h < 30) ? w->abs.h - 4 : 26;
+  INT32          tw;
+  INT32          ty;
+  INT32          knob_r;
+  INT32          kx;
+  nd_rect_t     track;
+  int            on = w->u.check.checked != 0u;
+  int            enabled = (w->flags & NG_WF_ENABLED) != 0u;
+  nd_color_t     fg = enabled ? t->text : t->text_dim;
 
-  nd_round_rect(s, box, 4, (w->state & NG_ST_HOVER) != 0u ? t->ctrl_hover
-                                                          : t->ctrl_bg);
-  nd_round_frame(s, box, 4, 1,
-                 (w->state & NG_ST_FOCUS) != 0u ? t->accent : t->ctrl_border);
-  if (w->u.check.checked != 0u) {
-    nd_line(s, box.x + 4, box.y + 9, box.x + 8, box.y + 13, t->accent);
-    nd_line(s, box.x + 8, box.y + 13, box.x + 14, box.y + 5, t->accent);
-    nd_line(s, box.x + 5, box.y + 9, box.x + 9, box.y + 13, t->accent);
-    nd_line(s, box.x + 9, box.y + 13, box.x + 15, box.y + 5, t->accent);
+  /* iOS-style switch. The old 18 px checkbox square is the one control in
+   * the shell that never matched a phone at all; a capsule track with a
+   * white knob is the shape the design language is built around. */
+  if (th < 14) {
+    th = 14;
   }
-  nd_text(s, box.x + 28,
+  tw = (th * 44) / 26;
+  if (tw > w->abs.w) {
+    tw = w->abs.w;
+  }
+  ty = w->abs.y + (w->abs.h - th) / 2;
+  knob_r = th / 2 - 2;
+  track = nd_rect(w->abs.x, ty, tw, th);
+
+  nd_round_blend_rect(s, track, th / 2,
+                      on ? (enabled ? t->accent : t->ctrl_border)
+                         : t->ctrl_border,
+                      (UINT8)(on ? (enabled ? 236u : 150u) : 168u));
+  nd_round_rim(s, track, th / 2, 96u, 30u);
+  if ((w->state & NG_ST_FOCUS) != 0u) {
+    nd_round_frame(s, nd_rect(track.x - 2, track.y - 2, track.w + 4,
+                              track.h + 4),
+                   th / 2 + 2, 1, t->accent);
+  }
+  kx = on ? (w->abs.x + tw - th / 2) : (w->abs.x + th / 2);
+  nd_fill_circle(s, kx, ty + th / 2, knob_r, ND_RGB(0xFF, 0xFF, 0xFF));
+  nd_text(s, w->abs.x + tw + 12,
           w->abs.y +
               (w->abs.h - (INT32)nd_text_height(w->u.check.text, 2)) / 2,
           w->u.check.text, fg, NG_TEXT_SCALE);
@@ -1068,12 +1105,18 @@ static void draw_slider(ng_widget_t *w) {
   if (x1 <= x0) {
     return;
   }
-  nd_fill_rect(s, nd_rect(x0, cy - 2, x1 - x0, 4), t->ctrl_border);
-  nd_fill_rect(s, nd_rect(x0, cy - 2, knob - x0, 4), t->accent);
-  nd_fill_circle(s, knob, cy, r, t->ctrl_hover);
-  nd_circle(s, knob, cy, r, (w->state & NG_ST_FOCUS) != 0u ? t->accent
-                                                           : t->win_border);
-  nd_fill_circle(s, knob, cy, 3, t->accent);
+  /* iOS slider: a thin capsule track, the filled part in the accent, and a
+   * plain white knob. The old version painted a 4 px bar and put an accent
+   * dot in the middle of the knob, which reads as a radio button. */
+  nd_round_blend_rect(s, nd_rect(x0, cy - 3, x1 - x0, 6), 3,
+                      ND_RGB(0x8A, 0x90, 0x9A), 120u);
+  if (knob - x0 > 4) {
+    nd_round_rect(s, nd_rect(x0, cy - 3, knob - x0, 6), 3, t->accent);
+  }
+  nd_fill_circle(s, knob, cy, r, ND_RGB(0xFF, 0xFF, 0xFF));
+  if ((w->state & NG_ST_FOCUS) != 0u) {
+    nd_circle(s, knob, cy, r + 2, t->accent);
+  }
 }
 
 static void draw_progress(ng_widget_t *w) {
@@ -1089,13 +1132,12 @@ static void draw_progress(ng_widget_t *w) {
   if (pw > 1000) {
     pw = 1000;
   }
-  nd_round_rect(s, w->abs, 5, t->ctrl_bg);
+  nd_round_blend_rect(s, w->abs, w->abs.h / 2, ND_RGB(0x8A, 0x90, 0x9A), 118u);
   if (pw > 0) {
     nd_round_rect(s, nd_rect(w->abs.x, w->abs.y,
                              w->abs.w * pw / 1000, w->abs.h),
-                  5, t->accent);
+                  w->abs.h / 2, t->accent);
   }
-  nd_round_frame(s, w->abs, 5, 1, t->ctrl_border);
   if (w->u.progress.text != 0) {
     text[0] = '\0';
     nd_text(s, w->abs.x + NG_PAD,
@@ -1300,7 +1342,9 @@ static void draw_window(ng_widget_t *w) {
   nd_color_t        title_bg;
 
   nd_shadow_fluent(s, w->abs, 4);
-  nd_acrylic_rect(s, w->abs, NG_WINDOW_CORNER);
+  /* Shell windows are Liquid Glass all the way through: their client area
+   * has no opaque fill of its own, so the body is the material. */
+  nd_liquid_fill(s, w->abs, NG_WINDOW_CORNER, 130u);
 
   title_bg = (w->state & (NG_ST_DRAG | NG_ST_FOCUS)) != 0u ? t->win_title
                                                            : t->win_title_dim;
@@ -1314,13 +1358,17 @@ static void draw_window(ng_widget_t *w) {
      * scanline, and the glass, which tints what is already there, got
      * re-tinted once per line. */
     nd_surface_set_clip(s, nd_rect_intersect(title_r, dmg));
-    nd_acrylic_title(s, title_r, NG_WINDOW_CORNER);
-    nd_round_rect(s, title_r, NG_WINDOW_CORNER, title_bg);
+    nd_liquid_fill(s, title_r, NG_WINDOW_CORNER, 116u);
+    nd_liquid_sheen(s, title_r, NG_WINDOW_CORNER, 42u);
+    nd_round_blend_rect(s, title_r, NG_WINDOW_CORNER, title_bg,
+                        (UINT8)((w->state & (NG_ST_DRAG | NG_ST_FOCUS)) != 0u
+                                    ? 56u
+                                    : 28u));
     nd_surface_set_clip(s, dmg);
   }
   nd_hline(s, w->abs.x + 1, w->abs.x + w->abs.w - 2,
            w->abs.y + NG_TITLE_H - 1, t->win_border);
-  nd_round_frame(s, w->abs, NG_WINDOW_CORNER, 1, t->win_border);
+  nd_round_rim(s, w->abs, NG_WINDOW_CORNER, 128u, 40u);
 
   nd_text(s, w->abs.x + 12,
           w->abs.y + (NG_TITLE_H - (INT32)nd_text_height(w->u.window.title, 2)) / 2,
@@ -1555,8 +1603,7 @@ static void draw_menu(ng_widget_t *w) {
   INT32 yy = w->abs.y + 4;
   UINT32 i;
 
-  nd_acrylic_overlay(s, w->abs, NG_CONTROL_CORNER);
-  nd_round_frame(s, w->abs, NG_CONTROL_CORNER, 1, t->win_border);
+  nd_liquid_panel(s, w->abs, NG_CONTROL_CORNER + 4);
   if (w->abs.h > 10) {
     nd_fill_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 4, 2,
                             w->abs.h - 8), t->accent);
@@ -1603,16 +1650,13 @@ static void draw_self(ng_widget_t *w) {
   case NG_PANEL:
     if (w->u.panel.radius != 0u) {
       if (w->u.panel.frame != 0u) {
-        /* Floating shell surfaces (dock, start, quick settings) use Fluent
-         * Acrylic overlay: nearly opaque, glassy enough to feel layered. */
-        nd_acrylic_overlay(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
+        /* Floating shell surfaces (dock, start, quick settings) are Liquid
+         * Glass: the wallpaper behind them is defocused and tinted, and the
+         * rim carries the light from above. */
+        nd_liquid_panel(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
       } else {
         nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
                       w->u.panel.color);
-      }
-      if (w->u.panel.frame != 0u) {
-        nd_round_frame(g_ctx.surf, w->abs, (INT32)w->u.panel.radius, 1,
-                       g_ctx.theme.win_border);
       }
     } else {
       nd_fill_rect(g_ctx.surf, w->abs, w->u.panel.color);
@@ -1711,6 +1755,10 @@ void ng_render(nd_rect_t clip) {
     return;
   }
   nd_surface_set_clip(g_ctx.surf, area);
+  /* What the glass reads: the wallpaper, not the surface being painted. A
+   * scanline repaint then reproduces exactly the full frame, which is the
+   * property scripts/display-selftest.c pins down. */
+  nd_liquid_set_backdrop(nd_wallpaper_backdrop());
   draw_widget(g_ctx.root);
   /* The IME popup is a layer of its own: drawn last, inside the damage
    * rectangle like everything else. */

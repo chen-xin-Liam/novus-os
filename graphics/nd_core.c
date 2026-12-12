@@ -817,9 +817,160 @@ void nd_round_frame(nd_surface_t *s, nd_rect_t r, INT32 radius, INT32 thick,
   }
 }
 
-void nd_gradient_v(nd_surface_t *s, nd_rect_t r, nd_color_t top,
-                   nd_color_t bottom) {
+/* Row geometry, exposed once so the glass material and the rim can walk the
+ * same silhouette the fill rasterises instead of inventing a second one. */
+static INT32 round_clamp_radius(nd_rect_t r, INT32 radius) {
+  INT32 max_r = (r.w < r.h) ? r.w : r.h;
+
+  if (radius > max_r / 2) {
+    radius = max_r / 2;
+  }
+  return (radius > 0) ? radius : 0;
+}
+
+INT32 nd_round_row_inset(nd_rect_t r, INT32 radius, INT32 y) {
+  INT32 ins[ROUND_AA_SUB];
+  INT32 p0;
+  INT32 p1;
+
+  if (y < 0 || y >= r.h) {
+    return 0;
+  }
+  radius = round_clamp_radius(r, radius);
+  if (radius <= 0) {
+    return 0;
+  }
+  round_row_insets(y, r.h, radius, ins, &p0, &p1);
+  return p1;
+}
+
+UINT32 nd_round_pixel_cov(nd_rect_t r, INT32 radius, INT32 x, INT32 y) {
+  INT32 ins[ROUND_AA_SUB];
+  INT32 p0;
+  INT32 p1;
+  INT32 p;
+
+  if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) {
+    return 0u;
+  }
+  radius = round_clamp_radius(r, radius);
+  if (radius <= 0) {
+    return 64u;
+  }
+  round_row_insets(y - r.y, r.h, radius, ins, &p0, &p1);
+  p = x - r.x;
+  if (p >= p1 && p < r.w - p1) {
+    return 64u;
+  }
+  if (p >= p1 || p >= r.w - 1 - p) {
+    /* The right half mirrors the left one: reflect the column back so the
+     * same sub-row insets answer for both arcs. */
+    p = r.w - 1 - p;
+    if (p < 0) {
+      return 0u;
+    }
+  }
+  return (p < p1) ? round_cov(ins, p, 0) : 0u;
+}
+
+void nd_round_blend_rect(nd_surface_t *s, nd_rect_t r, INT32 radius,
+                         nd_color_t c, UINT8 alpha) {
   INT32 y;
+
+  if (s == 0 || nd_rect_empty(r) || alpha == 0u) {
+    return;
+  }
+  radius = round_clamp_radius(r, radius);
+  for (y = 0; y < r.h; y++) {
+    INT32 ins = nd_round_row_inset(r, radius, y);
+    INT32 w = r.w - ins * 2;
+    INT32 i;
+
+    if (w <= 0) {
+      continue;
+    }
+    nd_blend_rect(s, nd_rect(r.x + ins, r.y + y, w, 1), c, alpha);
+    /* The arc pixels carry the blend scaled by their coverage. Without this
+     * a translucent pill ends in a one-pixel staircase of raw background. */
+    for (i = 0; i < ins; i++) {
+      UINT32 cov = nd_round_pixel_cov(r, radius, r.x + i, r.y + y);
+      UINT32 a = ((UINT32)alpha * cov) / 64u;
+
+      if (a != 0u) {
+        nd_blend_rect(s, nd_rect(r.x + i, r.y + y, 1, 1), c, (UINT8)a);
+        nd_blend_rect(s, nd_rect(r.x + r.w - 1 - i, r.y + y, 1, 1), c,
+                      (UINT8)a);
+      }
+    }
+  }
+}
+
+void nd_round_rim(nd_surface_t *s, nd_rect_t r, INT32 radius, UINT8 alpha_top,
+                  UINT8 alpha_bottom) {
+  const nd_color_t c = ND_RGB(0xFF, 0xFF, 0xFF);
+  INT32            y;
+
+  if (s == 0 || nd_rect_empty(r)) {
+    return;
+  }
+  radius = round_clamp_radius(r, radius);
+  for (y = 0; y < r.h; y++) {
+    INT32  ins[ROUND_AA_SUB];
+    INT32  p0;
+    INT32  p1;
+    INT32  p;
+    UINT32 a;
+
+    /* Light from above: the top edge carries the specular, the bottom edge
+     * keeps a dimmer bounce so the silhouette still reads over a dark
+     * wallpaper. Interpolating down the height also lights the upper halves
+     * of both side arcs, which is where a real bevel is brightest. */
+    if (r.h > 1) {
+      /* Signed ramp: the difference is negative on purpose (light from
+       * above), and mixing it with a UINT32 row index would wrap the
+       * subtraction and paint the bottom edge almost white. */
+      INT32 ramp = ((INT32)alpha_bottom - (INT32)alpha_top) * y /
+                   (r.h - 1);
+
+      a = (UINT32)((INT32)alpha_top + ramp);
+    } else {
+      a = alpha_top;
+    }
+    if (a == 0u) {
+      continue;
+    }
+    if (radius <= 0) {
+      nd_blend_rect(s, nd_rect(r.x, r.y + y, r.w, 1), c, (UINT8)a);
+      continue;
+    }
+    round_row_insets(y, r.h, radius, ins, &p0, &p1);
+    if (p1 * 2 >= r.w) {
+      continue;
+    }
+    if (y == 0 || y == r.h - 1) {
+      nd_blend_rect(s, nd_rect(r.x + p1, r.y + y, r.w - p1 * 2, 1), c,
+                    (UINT8)a);
+    } else {
+      nd_blend_rect(s, nd_rect(r.x + p1, r.y + y, 1, 1), c, (UINT8)a);
+      nd_blend_rect(s, nd_rect(r.x + r.w - 1 - p1, r.y + y, 1, 1), c,
+                    (UINT8)a);
+    }
+    for (p = p0; p < p1 && p * 2 < r.w; p++) {
+      UINT32 cov = round_cov(ins, p, 0);
+      UINT32 ca = ((UINT32)a * cov) / 64u;
+
+      if (ca == 0u) {
+        continue;
+      }
+      nd_blend_rect(s, nd_rect(r.x + p, r.y + y, 1, 1), c, (UINT8)ca);
+      nd_blend_rect(s, nd_rect(r.x + r.w - 1 - p, r.y + y, 1, 1), c,
+                    (UINT8)ca);
+    }
+  }
+}
+
+void nd_gradient_v(nd_surface_t *s, nd_rect_t r, nd_color_t top,
+                   nd_color_t bottom) {  INT32 y;
 
   if (nd_rect_empty(r)) {
     return;
