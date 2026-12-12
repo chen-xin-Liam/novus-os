@@ -763,6 +763,37 @@ static void test_input_arbitration(void) {
   CHECK(!nd_input_pop(&event));
   nd_input_arbitration_stats(&moves, &keys);
   CHECK(keys == base_keys + 1u);
+
+  /* A press that arrives together with motion has to be stamped with the
+   * position that motion produced. The edge used to be committed before the
+   * sample, so the click carried the coordinates of one packet ago - on a
+   * 127 px packet that is a click on the next window. */
+  g_mx = 200;
+  g_my = 150;
+  g_buttons = 0;
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 6, 4, 1, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 206 && event.y == 154);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_DOWN &&
+        event.x == 206 && event.y == 154);
+  CHECK(!nd_input_pop(&event));
+  /* The same for a release, and with a movement sample already queued for
+   * this frame: the queued one is folded into the edge's position instead of
+   * being applied a second time afterwards. */
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -1, 1, 1, 0);
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -2, 1, 0, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 205 && event.y == 155);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 203 && event.y == 156);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_UP &&
+        event.x == 203 && event.y == 156);
+  CHECK(!nd_input_pop(&event));
+  CHECK(g_buttons == 0u);
 }
 
 static void test_serial(void) {

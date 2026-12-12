@@ -1900,6 +1900,28 @@ static void nd_commit_move(INT32 dx, INT32 dy) {
   }
 }
 
+/* Fold every movement sample queued for one source into a single commit. A
+ * button edge that arrives in the same packet (or later in the same frame)
+ * needs the pointer to be at the position that packet produced before the edge
+ * is stamped, otherwise the click is delivered where the arrow was one packet
+ * ago. Called only by the edge path below; the plain path still lets the
+ * arbiter decide at frame end. */
+static void nd_flush_src_moves(UINT8 src) {
+  nd_src_moves_t *s = &g_src_moves[src];
+  UINT32 i;
+  INT32  dx = 0;
+  INT32  dy = 0;
+
+  for (i = 0; i < s->count; i++) {
+    dx += s->move[i].dx;
+    dy += s->move[i].dy;
+  }
+  s->count = 0u;
+  if (dx != 0 || dy != 0) {
+    nd_commit_move(dx, dy);
+  }
+}
+
 /* Button edges stay immediate: g_buttons is shared by every source, so a
  * second source reporting the same buttons adds no second edge. */
 static void nd_commit_buttons(UINT8 buttons) {
@@ -1938,9 +1960,28 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
   nd_src_moves_t *s;
   nd_move_sample_t *mv;
 
-  nd_commit_buttons(buttons);
   if (src >= ND_INPUT_SRC_COUNT) {
     src = ND_INPUT_SRC_OTHER;
+  }
+  /* A button edge is an event with a position, and that position must be the
+   * one this packet (and the packets before it in this frame) produced. It
+   * used to be stamped before the movement was applied, so a press that came
+   * with motion carried the coordinates the arrow had one packet ago - up to
+   * 127 px on a fast PS/2 device, which is enough to miss the button the user
+   * pointed at, and on a drag it put the press on the previous window. Motion
+   * is committed here instead of at frame end for exactly this case; the
+   * plain path below is unchanged. */
+  if ((buttons ^ g_buttons) != 0u) {
+    nd_flush_src_moves(src);
+    if (dx != 0 || dy != 0) {
+      if (absolute != 0) {
+        g_absolute_frame = 1;
+        g_absolute_src = src;
+      }
+      nd_commit_move(dx, dy);
+    }
+    nd_commit_buttons(buttons);
+    return;
   }
   s = &g_src_moves[src];
   if (dx == 0 && dy == 0) {
