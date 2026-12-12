@@ -80,6 +80,12 @@ typedef struct task {
   UINT8    foreground;
   UINT32   started; /* tick when the task was created */
   int      exit_code;
+  /* Per-task I/O accounting for the task manager. Byte totals accumulate in
+   * the scheduler; the sysinfo record exposes them in KB. Network RX/TX is
+   * attributed best-effort to the task driving the protocol stack. */
+  UINT64   disk_bytes;
+  UINT64   net_rx_bytes;
+  UINT64   net_tx_bytes;
   UINT64   wait_child;    /* child PID for a blocked wait, zero otherwise */
   UINT8    waitable;      /* forked child whose parent owns its exit status */
   UINT8    fx_state[512] __attribute__((aligned(16)));
@@ -186,15 +192,18 @@ task_t *sched_find_pid(UINT64 pid);
 /* Task by name among live tasks, or NULL. */
 task_t *sched_find_name(const char *name);
 
-/* Snapshot of one task slot, for the M8 task manager. Returns 0 on
- * success, -1 for a free or out-of-range slot. */
-/* Rich task record for the task manager (M10): 32 bytes so three of them
- * plus the list header still fit in one 128-byte IPC payload. */
+/* Snapshot of one task slot, for the task manager. Returns 0 on
+ * success, -1 for a free or out-of-range slot. The record is 40 bytes so
+ * three records plus the list header still fit one 128-byte IPC payload.
+ * PID/PPID are 32-bit: scheduler slots are in the SCHED_MAX_TASKS range. */
 typedef struct {
-  UINT64 pid;
+  UINT32 pid;
+  UINT32 ppid;
   UINT32 cpu_ticks;
   UINT32 mem_pages;
-  UINT32 started;
+  UINT32 disk_kb;
+  UINT32 net_rx_kb;
+  UINT32 net_tx_kb;
   UINT8  state;
   UINT8  prio;
   char   name[10];

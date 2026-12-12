@@ -17,6 +17,9 @@ REQUIRED_SHELL = (
 OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
+    "novusfs-crash-selftest.sh",
+    "novusfs-commit-fail-selftest.sh",
+    "novusfs-redo-retry-selftest.sh",
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
     "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
     "ext4-blockmap-selftest.sh",
@@ -48,6 +51,8 @@ OPTIONAL_SHELL = (
     "ahci-cfis-selftest.sh",
     "browser-chunk-selftest.sh",
     "browser-url-selftest.sh",
+    "tz-selftest.sh",
+    "net-tcp-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

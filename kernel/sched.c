@@ -1581,10 +1581,13 @@ int sched_task_info2(UINT32 idx, sched_info2_t *out) {
   if (t->state == TASK_FREE) {
     return -1;
   }
-  out->pid = t->pid;
+  out->pid = (UINT32)t->pid;
+  out->ppid = (UINT32)t->ppid;
   out->cpu_ticks = t->ticks;
   out->mem_pages = vm_space_pages(&t->space);
-  out->started = t->started;
+  out->disk_kb = (UINT32)(t->disk_bytes / 1024u);
+  out->net_rx_kb = (UINT32)(t->net_rx_bytes / 1024u);
+  out->net_tx_kb = (UINT32)(t->net_tx_bytes / 1024u);
   out->state = (UINT8)t->state;
   out->prio = (UINT8)(t->slice != 0u ? t->slice : 0u);
   {

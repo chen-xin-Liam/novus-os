@@ -21,6 +21,12 @@
  *     exactly as it was: nothing is released before the inode that named those
  *     blocks is durable.
  *
+ * The second half covers the same tail rule one level up, in vfs_write_file():
+ * a whole-file write shorter than the file already is - the update service
+ * journal is the kernel caller that changes length - must shrink the file, and
+ * the shorter size must survive a remount. Without it the reader of that file
+ * parsed the new head together with the previous, longer record.
+ *
  * Build/run: scripts/vfs-trunc-selftest.sh */
 
 #include <stdio.h>
@@ -43,7 +49,8 @@ static vfs_fs_t *view;
 static UINT32 checks, failures;
 static UINT64 bad_device_calls;
 static UINT64 device_writes;
-static UINT64 device_fail_block; /* one-shot write error on this block, 0 = none */
+static UINT64 device_fail_block; /* write errors on this block, 0 = none */
+static UINT32 device_fail_left;  /* how many of those writes still fail */
 static UINT32 device_fail_fired;
 
 #define CHECK(c) do { \
@@ -94,8 +101,9 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *bufin) {
     return -1;
   }
   device_writes++;
-  if (device_fail_block != 0u && block == device_fail_block) {
-    device_fail_block = 0u; /* exactly one write fails, the disk is back after */
+  if (device_fail_block != 0u && block == device_fail_block &&
+      device_fail_left != 0u) {
+    device_fail_left--; /* the disk answers again once this budget is spent */
     device_fail_fired++;
     return -1;
   }
@@ -336,9 +344,11 @@ int main(void) {
   CHECK(vfs_truncate(view, 900u) == -1);
   CHECK(novusfs_balloc_free_count(&fs) == free_keep);
 
-  /* A device error on the inode-table block: the file keeps its bytes and
-   * its blocks. The cleared inode was never durable, so nothing may have
-   * been handed back - the old inode still names every one of them. */
+  /* One write error on the inode-table block is healed by the retry inside the
+   * commit: the truncate completes and hands back exactly the file's blocks.
+   * Before the retry existed the single failure ended the redo, the commit
+   * retired the group anyway, and the file stayed as it was under a "failed"
+   * answer - see the persistent case below for what that cost. */
   pattern(data, FILE_LEN, 23u);
   CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
   ino = vfs_lookup_path(view, "/big.bin");
@@ -346,13 +356,46 @@ int main(void) {
   free_full = novusfs_balloc_free_count(&fs);
   CHECK(free_full == free_empty - 5u);
   device_fail_block = inode_table_block(ino);
+  device_fail_left = 1u;
+  device_fail_fired = 0u;
+  CHECK(vfs_truncate(view, ino) == 0);
+  CHECK(device_fail_fired == 1u);
+  {
+    UINT64 size = 1u;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == 0u);
+  }
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+  CHECK(novusfs_wal_used_bytes(&fs) == 0u);
+
+  /* A block that keeps refusing. The commit marker is already on the medium,
+   * so the transaction IS committed: the call reports success and the ring
+   * keeps the group, because the home inode could not be written yet. What
+   * must never happen is the old behaviour - retiring the group, which threw
+   * away the only copy of the cleared inode and left the file whole forever
+   * under a "committed" answer. Nothing may be handed back while the home
+   * inode still names the blocks, and a remount after the device recovers
+   * has to finish the redo instead of leaving the truncate half done. */
+  pattern(data, FILE_LEN, 23u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  free_full = novusfs_balloc_free_count(&fs);
+  CHECK(free_full == free_empty - 5u);
+  device_fail_block = inode_table_block(ino);
+  device_fail_left = 1000u;
   device_fail_fired = 0u;
   CHECK(vfs_truncate(view, ino) == -1);
-  CHECK(device_fail_fired == 1u);
+  CHECK(device_fail_fired >= 2u); /* the commit retried before keeping the group */
+  CHECK(novusfs_wal_used_bytes(&fs) != 0u);
   {
     UINT64 size = 0;
     UINT16 mode = 0;
 
+    /* The home image is one failed write behind, and it still says the file
+     * is whole: that is why nothing may be freed here. */
     CHECK(view->stat(view, ino, &size, &mode) == 0);
     CHECK(size == FILE_LEN);
   }
@@ -362,7 +405,118 @@ int main(void) {
   CHECK(in.blocks == 5u);
   CHECK(pointers_all_allocated(&in));
 
+  /* The device answers again; the remount replays the kept group. */
+  device_fail_block = 0u;
+  device_fail_left = 0u;
+  novusfs_unmount(&fs);
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  view = vfs_novusfs_wrap(&fs);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  {
+    UINT64 size = 1u;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == 0u);
+  }
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+
   /* Retrying on a disk that answers works, and returns exactly five blocks. */
+  CHECK(vfs_truncate(view, ino) == 0);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+
+  /* A whole-file write that is shorter than what the file holds has to
+   * shrink it. vfs_write_file() is the writer the kernel's own components
+   * use (the update service journal is 60..120 bytes depending on the
+   * message, the session record is fixed), and it wrote at offset 0 only:
+   * the file stayed at the old size and every byte past `len` survived, so a
+   * 60-byte journal was read back as the previous 120-byte one plus a new
+   * head. The reader trusts the size it gets, so the record it parsed was
+   * never the one that was written. */
+  pattern(data, FILE_LEN, 31u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 5u);
+  pattern(data, SHORT_LEN, 37u);
+  CHECK(vfs_write_file(view, "/big.bin", data, SHORT_LEN) == 0);
+  {
+    UINT64 size = 12345;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == SHORT_LEN);
+    CHECK(mode == VFS_MODE_FILE);
+  }
+  CHECK(file_matches(ino, SHORT_LEN, 37u));
+  CHECK(view->read(view, ino, SHORT_LEN, back, 16) == 0); /* past the new end */
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 1u);
+  CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+  CHECK(in.blocks == 1u);
+  CHECK(in.iblk == 0u);
+  CHECK(in.diblk == 0u);
+  CHECK(pointers_all_allocated(&in));
+
+  /* Between the two extremes: four old blocks down to two, still a shrink
+   * inside blocks the file already owned. */
+  pattern(data, FILE_LEN, 41u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  {
+    const UINT32 mid_len = NOVUSFS_BLOCK_SIZE + 100u;
+
+    pattern(data, mid_len, 43u);
+    CHECK(vfs_write_file(view, "/big.bin", data, mid_len) == 0);
+    {
+      UINT64 size = 0;
+      UINT16 mode = 0;
+
+      CHECK(view->stat(view, ino, &size, &mode) == 0);
+      CHECK(size == mid_len);
+    }
+    CHECK(file_matches(ino, mid_len, 43u));
+    CHECK(novusfs_balloc_free_count(&fs) == free_empty - 2u);
+    CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+    CHECK(in.blocks == 2u);
+
+    /* Empty content is a shrink to zero, not a no-op. */
+    CHECK(vfs_write_file(view, "/big.bin", data, 0u) == 0);
+    {
+      UINT64 size = 12345;
+      UINT16 mode = 0;
+
+      CHECK(view->stat(view, ino, &size, &mode) == 0);
+      CHECK(size == 0u);
+    }
+    CHECK(novusfs_balloc_free_count(&fs) == free_empty);
+    CHECK(novusfs_inode_read(&fs, ino, &in) == 0);
+    CHECK(in.blocks == 0u);
+    CHECK(in.iblk == 0u);
+    CHECK(in.diblk == 0u);
+  }
+
+  /* The shorter inode survives a remount: the size the writer asked for is on
+   * the medium, not only in the in-memory copy. */
+  pattern(data, FILE_LEN, 47u);
+  CHECK(vfs_write_file(view, "/big.bin", data, FILE_LEN) == 0);
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 5u);
+  pattern(data, SHORT_LEN, 53u);
+  CHECK(vfs_write_file(view, "/big.bin", data, SHORT_LEN) == 0);
+  novusfs_unmount(&fs);
+  CHECK(novusfs_mount(&fs, &dev) == 0);
+  view = vfs_novusfs_wrap(&fs);
+  ino = vfs_lookup_path(view, "/big.bin");
+  CHECK(ino != 0u);
+  {
+    UINT64 size = 0;
+    UINT16 mode = 0;
+
+    CHECK(view->stat(view, ino, &size, &mode) == 0);
+    CHECK(size == SHORT_LEN);
+  }
+  CHECK(file_matches(ino, SHORT_LEN, 53u));
+  CHECK(novusfs_balloc_free_count(&fs) == free_empty - 1u);
+  /* Back to an empty volume for the sections that measure against free_empty. */
   CHECK(vfs_truncate(view, ino) == 0);
   CHECK(novusfs_balloc_free_count(&fs) == free_empty);
 

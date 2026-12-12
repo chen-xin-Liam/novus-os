@@ -609,13 +609,18 @@ pub fn tcp_test(port: u64, ip: u32, tcp_port: u16) -> Option<i32> {
 
 /* ---- rich task records ------------------------------------------------ */
 
+/// Rich task record for the task manager, 40 bytes to fit three records in one
+/// 128-byte IPC payload. `disk_kb`/`net_rx_kb`/`net_tx_kb` are cumulative KB.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Task2 {
-    pub pid: u64,
+    pub pid: u32,
+    pub ppid: u32,
     pub cpu_ticks: u32,
     pub mem_pages: u32,
-    pub started: u32,
+    pub disk_kb: u32,
+    pub net_rx_kb: u32,
+    pub net_tx_kb: u32,
     pub state: u8,
     pub prio: u8,
     pub name: [u8; 10],
@@ -639,6 +644,14 @@ pub struct Tasks2Rsp {
     pub pad: u8,
     pub rec: [Task2; 3],
 }
+
+/// The kernel's `sysinfo_tasks2_t` is `u16 total, u8 n, u8 pad` followed by
+/// three `sched_info2_t` (40 bytes each) - no padding word in between, so the
+/// first record sits at byte 4. It used to carry an extra `UINT32 pad0` and
+/// every field arrived one field late (empty name column, state read as 0).
+/// kernel/sysinfo.c asserts the same numbers from its side.
+const _: () = assert!(core::mem::size_of::<Tasks2Rsp>() == 4 + 3 * 40);
+const _: () = assert!(core::mem::size_of::<Task2>() == 40);
 
 pub const TACT_KILL: u8 = 0;
 pub const TACT_SUSPEND: u8 = 1;

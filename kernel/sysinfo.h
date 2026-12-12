@@ -233,10 +233,17 @@ typedef struct {
   UINT16 total;
   UINT8  n;
   UINT8  pad;
-  UINT32 pad0; /* keeps rec 8-byte aligned, matching the Rust layout */
   /* sched_info2_t rec[3] follows; declared as raw bytes so this header
-   * does not depend on sched.h. */
-  UINT8  rec[3 * 32];
+   * does not depend on sched.h. Each record is 40 bytes.
+   *
+   * There is deliberately no padding word between the header and the
+   * records: the client (apps/src/sinfo.rs Tasks2Rsp) is `u16 total, u8 n,
+   * u8 pad, Task2 rec[3]`, so its first record starts at byte 4. A `UINT32
+   * pad0` here used to move the kernel's records to byte 8 while the client
+   * kept reading from byte 4 - every field came back one field late, which
+   * is why the task manager showed an empty name column and "idle" for the
+   * state of every process. Keep the two layouts identical. */
+  UINT8  rec[3 * 40];
 } sysinfo_tasks2_t;
 
 typedef struct {

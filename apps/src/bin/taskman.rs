@@ -6,27 +6,34 @@
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const MAX_ROWS: usize = 64;
-const VISIBLE_ROWS: usize = 11;
 const GRAPH_SAMPLES: usize = 60;
+const NAME_MAX: usize = 10;
+const CMD_MAX: usize = 16;
 
-/// One task row, measured from the top of the client area.
-fn row_y(i: i16) -> i16 { ui::px(108) + i * ui::px(ui::ROW_H) }
-/// The button band below the task list.
-fn toolbar_y() -> i16 { ui::px(370) }
+/* ---- design-space layout (client area 640x430) --------------------------- */
+fn nav_y(i: usize) -> i16 { ui::px(10) + (i as i16) * ui::px(42) }
+fn list_top() -> i16 { ui::px(64) }
+fn list_h() -> i16 { ui::px(354) }
+fn visible_rows() -> usize { (list_h() / ui::ROW_H) as usize }
 
 #[derive(Clone, Copy)]
 struct Row {
-    pid: u64,
-    ticks: u32,
+    pid: u32,
+    ppid: u32,
+    cpu_ticks: u32,
+    mem_pages: u32,
+    disk_kb: u32,
+    net_rx_kb: u32,
+    net_tx_kb: u32,
     state: u8,
-    slice: u8,
-    name: [u8; 14],
+    cpu_pct: u32,
+    expanded: bool,
+    name: [u8; NAME_MAX],
 }
 
 impl Row {
     fn name(&self) -> &str {
         let mut n = 0;
-
         while n < self.name.len() && self.name[n] != 0 {
             n += 1;
         }
@@ -59,7 +66,7 @@ fn sort_rows(rows: &mut [Row; MAX_ROWS], n: usize, mode: u8) {
         for i in 0..end {
             let swap = match mode {
                 1 => rows[i].pid > rows[i + 1].pid,
-                2 => rows[i].ticks < rows[i + 1].ticks,
+                2 => rows[i].cpu_ticks < rows[i + 1].cpu_ticks,
                 _ => rows[i].name() > rows[i + 1].name(),
             };
             if swap {
@@ -69,8 +76,9 @@ fn sort_rows(rows: &mut [Row; MAX_ROWS], n: usize, mode: u8) {
     }
 }
 
-fn sample_cpu(rows: &[Row; MAX_ROWS], n: usize, previous: &[Row; MAX_ROWS], elapsed_ticks: u64) -> u32 {
-    if elapsed_ticks == 0 {
+/* CPU usage from per-task tick deltas between snapshots, matched by PID. */
+fn sample_cpu(rows: &[Row], n: usize, previous: &[Row], elapsed: u64) -> u32 {
+    if elapsed == 0 {
         return 0;
     }
     let mut active_delta = 0u64;
@@ -78,162 +86,116 @@ fn sample_cpu(rows: &[Row; MAX_ROWS], n: usize, previous: &[Row; MAX_ROWS], elap
         let mut old_ticks = None;
         for old in previous {
             if old.pid == rows[i].pid {
-                old_ticks = Some(old.ticks);
+                old_ticks = Some(old.cpu_ticks);
                 break;
             }
         }
         let Some(old_ticks) = old_ticks else { continue };
-        let delta = rows[i].ticks.wrapping_sub(old_ticks) as u64;
+        let delta = rows[i].cpu_ticks.wrapping_sub(old_ticks) as u64;
         if rows[i].name() != "idle" {
             active_delta += delta;
         }
     }
-    ((active_delta.saturating_mul(100) / elapsed_ticks).min(100)) as u32
+    ((active_delta.saturating_mul(100) / elapsed).min(100)) as u32
 }
 
-/* CPU usage is derived from per-task tick deltas between snapshots rather
- * than a hardware counter. Matching by PID avoids attributing a recycled
- * scheduler slot to the task that occupied it in the previous sample. */
-fn draw_processes(
-    w: &mut wm::Win,
-    rows: &[Row; MAX_ROWS],
-    n: usize,
-    page: usize,
-    selected: usize,
-    cpu: u32,
-    total: u16,
-    accent: u32,
-    message: &str,
-) {
-    w.text(ui::px(12), ui::px(89), ui::dim(), "名称");
-    w.text(ui::px(216), ui::px(89), ui::dim(), "状态      PID       CPU ticks    时间片");
-    let start = page * VISIBLE_ROWS;
-    let end = (start + VISIBLE_ROWS).min(n);
-    for i in start..end {
-        let r = &rows[i];
-        let y = row_y((i - start) as i16);
-        let mut b = [0u8; 12];
-        let mut details = ui::Buf::new();
-        w.fill(ui::px(6), y, ui::cw() - ui::px(12), ui::px(ui::ROW_H) - 1,
-               if i == selected { ui::row_sel() } else { ui::row_bg() });
-        w.text(ui::px(14), y + ui::px(5), state_color(r.state), r.name());
-        details.s(state_name(r.state)).s("  #").s(ui::fmt_u32(r.pid as u32, &mut b))
-            .s("  ").s(ui::fmt_u32(r.ticks, &mut b)).s(" ticks  ").s(ui::fmt_u32(r.slice as u32, &mut b));
-        w.text(ui::px(216), y + ui::px(5), state_color(r.state), details.str());
-    }
-    if n == 0 {
-        w.text(ui::px(14), ui::px(116), ui::dim(), "当前没有可显示的任务");
-    }
-    ui::button(w, ui::px(10), toolbar_y(), ui::px(92), ui::px(26), "结束任务", accent);
-    ui::button(w, ui::px(110), toolbar_y(), ui::px(74), ui::px(26), "刷新", accent);
-    ui::button(w, ui::cw() - ui::px(166), toolbar_y(), ui::px(66), ui::px(26), "上页", accent);
-    ui::button(w, ui::cw() - ui::px(92), toolbar_y(), ui::px(66), ui::px(26), "下页", accent);
-    w.text(ui::px(10), ui::px(405), ui::dim(), message);
-    let mut status = ui::Buf::new();
-    status.s("进程: ").num(n as u32).s(" / ").num(total as u32).s("    CPU: ").num(cpu).s("%");
-    /* Anchored to the right edge like the page buttons above it: a bare 390
-     * is a 640-wide design constant, so on a 1024-wide window it landed under
-     * the left-hand message instead of opposite it. */
-    w.text(ui::cw() - ui::px(250), ui::px(405), ui::dim(), status.str());
+/* ---- process tree -------------------------------------------------------- */
+
+#[derive(Clone, Copy)]
+struct Vis {
+    idx: usize,
+    depth: i16,
+    has_child: bool,
 }
 
-fn draw_performance(w: &mut wm::Win, history: &[u8; GRAPH_SAMPLES], count: usize, head: usize, cpu: u32, tasks: usize, total: u16, accent: u32) {
-    w.text(18, ui::px(92), ui::text(), "CPU 使用率");
-    /* The graph sits between the caption above it and the readout below,
-     * so its box has to be scaled like both of them: at 1.56x the bare
-     * y=112 put the top of the panel above the caption at px(92)=144 and
-     * the fixed 230 height left the bottom two thirds of the page empty. */
-    let x = ui::px(130);
-    let y = ui::px(112);
-    let width = ui::cw() - ui::px(154);
-    let height = ui::px(230);
-    w.fill(x, y, width, height, ui::row_bg());
-    for i in 0..=4 {
-        let gy = y + (height - 1) * i / 4;
-        w.shape(wm::OP_HLINE, x, gy, width, 1, ui::line());
-    }
-    let visible = count.min(27);
-    for i in 0..visible {
-        let sample_offset = if visible <= 1 { 0 } else {
-            i * count.min(GRAPH_SAMPLES).saturating_sub(1) / (visible - 1)
-        };
-        let index = (head + GRAPH_SAMPLES - count.min(GRAPH_SAMPLES) + sample_offset) % GRAPH_SAMPLES;
-        let value = history[index] as i16;
-        let bar_h = (height - ui::px(10)) * value / 100;
-        let bx = x + ui::px(4) + i as i16 * (width - ui::px(8)) / visible.max(1) as i16;
-        w.fill(bx, y + height - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
-    }
-    let mut line = ui::Buf::new();
-    line.s("当前 ").num(cpu).s("%     历史采样");
-    w.text(18, ui::px(365), ui::text(), line.str());
-    w.text(18, ui::px(396), ui::dim(), "CPU 占用按采样周期内非 idle 任务 tick 计算");
-    let mut status = ui::Buf::new();
-    status.s("进程: ").num(tasks as u32).s(" / ").num(total as u32).s("    CPU: ").num(cpu).s("%");
-    w.text(ui::cw() - ui::px(250), ui::px(405), ui::dim(), status.str());
+fn has_child(rows: &[Row], n: usize, pid: u32) -> bool {
+    (0..n).any(|j| rows[j].ppid == pid)
 }
 
-fn draw(
-    w: &mut wm::Win,
-    rows: &[Row; MAX_ROWS],
-    n: usize,
-    total: u16,
-    page: usize,
-    selected: usize,
-    tab: u8,
-    cpu: u32,
-    history: &[u8; GRAPH_SAMPLES],
-    history_count: usize,
-    history_head: usize,
-    accent: u32,
-    message: &str,
-    menu: &ui::Menu,
-) {
-    w.clear();
-    ui::shell(w, ui::cw(), ui::ch(), "任务管理器", accent);
-    w.text(10, ui::px(38), ui::dim(), "文件    选项    查看");
-    w.fill(0, ui::px(60), ui::cw(), ui::px(26), ui::card_bg());
-    w.fill(if tab == 0 { 10 } else { 104 }, ui::px(84), 82, 2, accent);
-    w.text(18, ui::px(69), if tab == 0 { ui::text() } else { ui::dim() }, "进程");
-    w.text(112, ui::px(69), if tab == 1 { ui::text() } else { ui::dim() }, "性能");
-    if tab == 0 {
-        draw_processes(w, rows, n, page, selected, cpu, total, accent, message);
-    } else {
-        draw_performance(w, history, history_count, history_head, cpu, n, total, accent);
+/* Depth-first expand: roots are tasks with no parent in the snapshot. */
+fn build_visible(rows: &[Row], n: usize, vis: &mut [Vis]) -> usize {
+    let mut count = 0usize;
+
+    fn walk(rows: &[Row], n: usize, vis: &mut [Vis], count: &mut usize, pid: u32, depth: i16) {
+        if *count >= MAX_ROWS {
+            return;
+        }
+        for j in 0..n {
+            if rows[j].ppid != pid {
+                continue;
+            }
+            if *count >= MAX_ROWS {
+                return;
+            }
+            let child = has_child(rows, n, rows[j].pid);
+            vis[*count] = Vis { idx: j, depth, has_child: child };
+            *count += 1;
+            if rows[j].expanded {
+                walk(rows, n, vis, count, rows[j].pid, depth + 1);
+            }
+        }
     }
-    menu.draw(w);
-    w.invalidate();
+
+    /* ppid == 0 is a boot task; a parent missing from the snapshot also roots. */
+    for i in 0..n {
+        let parent_known = (0..n).any(|j| rows[j].pid == rows[i].ppid);
+        if rows[i].ppid != 0 && parent_known {
+            continue;
+        }
+        if count >= MAX_ROWS {
+            break;
+        }
+        let child = has_child(rows, n, rows[i].pid);
+        vis[count] = Vis { idx: i, depth: 0, has_child: child };
+        count += 1;
+        if rows[i].expanded {
+            walk(rows, n, vis, &mut count, rows[i].pid, 1);
+        }
+    }
+    count
 }
 
-/* Task records arrive three at a time because each response must fit the
- * bounded IPC payload. The total comes from the service; the returned count
- * controls advancement so this snapshot follows the exact paging contract. */
+/* ---- data load ----------------------------------------------------------- */
+
 fn load(port: u64, out: &mut [Row; MAX_ROWS]) -> (usize, u16) {
     let mut n = 0;
     let mut total = 0u16;
     let mut index = 0u16;
 
     while n < MAX_ROWS {
-        let Some(page) = sinfo::tasks(port, index) else {
+        let Some(page) = sinfo::tasks2(port, index) else {
             break;
         };
-        total = page.h.total;
-        if page.h.n == 0 {
+        total = page.total;
+        if page.n == 0 {
             break;
         }
-        for i in 0..page.h.n as usize {
-            if n < MAX_ROWS {
-                out[n] = Row {
-                    pid: page.rec[i].pid,
-                    ticks: page.rec[i].ticks,
-                    state: page.rec[i].state,
-                    slice: page.rec[i].slice,
-                    name: page.rec[i].name,
-                };
-                n += 1;
+        for i in 0..page.n as usize {
+            if n >= MAX_ROWS {
+                break;
             }
+            let r = &page.rec[i];
+            let mut name = [0u8; NAME_MAX];
+            let src = r.name();
+            let nlen = src.len().min(NAME_MAX);
+            name[..nlen].copy_from_slice(&src.as_bytes()[..nlen]);
+            out[n] = Row {
+                pid: r.pid,
+                ppid: r.ppid,
+                cpu_ticks: r.cpu_ticks,
+                mem_pages: r.mem_pages,
+                disk_kb: r.disk_kb,
+                net_rx_kb: r.net_rx_kb,
+                net_tx_kb: r.net_tx_kb,
+                state: r.state,
+                cpu_pct: 0,
+                expanded: true,
+                name,
+            };
+            n += 1;
         }
-        index += page.h.n as u16;
-        if index >= page.h.total {
+        index += page.n as u16;
+        if index >= page.total {
             break;
         }
     }
@@ -246,73 +208,340 @@ fn kill_selected(
     n: &mut usize,
     total: &mut u16,
     selected: &mut usize,
-    page: &mut usize,
-    message: &mut &'static str,
 ) {
-    if *selected >= *n || rows[*selected].pid == sys::getpid() {
-        *message = "不能结束任务管理器自身";
+    if *selected >= *n || rows[*selected].pid as u64 == sys::getpid() {
         return;
     }
-    match sinfo::kill(sys_port, rows[*selected].pid) {
-        Some(0) => *message = "任务已结束",
-        Some(-2) => *message = "系统任务受保护，无法结束",
-        Some(-3) => *message = "任务正在退出",
-        _ => *message = "结束失败：任务不存在或权限不足",
-    }
+    let _ = sinfo::kill(sys_port, rows[*selected].pid as u64);
     let (a, b) = load(sys_port, rows);
     *n = a;
     *total = b;
     if *selected >= *n && *n > 0 {
         *selected = *n - 1;
     }
-    *page = *selected / VISIBLE_ROWS;
 }
+
+/* ---- drawing ------------------------------------------------------------- */
+
+fn draw_processes(
+    w: &mut wm::Win,
+    rows: &[Row],
+    _n: usize,
+    vis: &[Vis],
+    vis_n: usize,
+    selected: usize,
+    scroll: usize,
+    accent: u32,
+) {
+    /* Toolbar: run new task (ghost) + end task (primary), right aligned. */
+    ui::ghost(w, ui::px(328), ui::px(16), ui::px(92), ui::px(26), ui::l("运行新任务", "Run new task"));
+    ui::button(w, ui::px(428), ui::px(16), ui::px(92), ui::px(26), ui::l("结束任务", "End task"), accent);
+
+    /* Column headers. */
+    let hy = ui::px(44);
+    w.text(ui::px(122), hy, ui::dim(), "名称");
+    w.text(ui::px(280), hy, ui::dim(), "状态");
+    w.text(ui::px(350), hy, ui::dim(), "CPU");
+    w.text(ui::px(395), hy, ui::dim(), "内存");
+    w.text(ui::px(455), hy, ui::dim(), "磁盘");
+    w.text(ui::px(528), hy, ui::dim(), "网络");
+
+    let top = list_top();
+    let rh = ui::ROW_H;
+    /* Only rows inside the list's visible band are painted; rows scrolled
+       past the bottom edge must not leave a clipped background block behind. */
+    let limit = vis_n.min(visible_rows());
+    for v in 0..limit {
+        let row_slot = scroll + v;
+        if row_slot >= vis_n {
+            break;
+        }
+        let vis_row = vis[row_slot];
+        let r = &rows[vis_row.idx];
+        let y = top + (v as i16) * rh;
+        let sel = vis_row.idx == selected;
+
+        w.fill(
+            ui::px(6),
+            y,
+            ui::cw() - ui::px(12),
+            rh - 1,
+            if sel { ui::row_sel() } else { ui::row_bg() },
+        );
+
+        let indent = ui::px(24) + vis_row.depth * ui::px(16);
+        if vis_row.has_child {
+            let arrow = if r.expanded { "▼" } else { "▶" };
+            w.text(ui::px(12), y + ui::px(5), ui::dim(), arrow);
+        }
+        w.text(indent, y + ui::px(5), state_color(r.state), r.name());
+
+        w.text(ui::px(280), y + ui::px(5), state_color(r.state), state_name(r.state));
+
+        let mut b = [0u8; 12];
+        let mut buf = ui::Buf::new();
+        buf.num(r.cpu_pct).s("%");
+        w.text(ui::px(376), y + ui::px(5), ui::text(), buf.str());
+
+        let mem_kb = r.mem_pages * 4;
+        let s = ui::fmt_u32(mem_kb, &mut b);
+        let mut buf = ui::Buf::new();
+        buf.s(s).s(" KB");
+        w.text(ui::px(395), y + ui::px(5), ui::text(), buf.str());
+
+        let mut buf = ui::Buf::new();
+        buf.num(r.disk_kb).s(" KB");
+        w.text(ui::px(455), y + ui::px(5), ui::text(), buf.str());
+
+        let net_total = r.net_rx_kb + r.net_tx_kb;
+        let mut buf = ui::Buf::new();
+        buf.num(net_total).s(" KB");
+        w.text(ui::px(528), y + ui::px(5), ui::text(), buf.str());
+    }
+}
+
+fn draw_performance(
+    w: &mut wm::Win,
+    history: &[u8; GRAPH_SAMPLES],
+    count: usize,
+    head: usize,
+    cpu: u32,
+    mem_used_kb: u32,
+    mem_total_kb: u32,
+    disk_kb: u32,
+    net_kb: u32,
+    accent: u32,
+) {
+    let x0 = ui::px(128);
+    let panel_w = ui::cw() - ui::px(154);
+
+    /* CPU 主图面板。 */
+    w.text(x0, ui::px(16), ui::text(), "CPU 使用率");
+    let mut cb = ui::Buf::new();
+    cb.num(cpu).s("%");
+    w.text(x0 + panel_w - ui::px(60), ui::px(16), ui::dim(), cb.str());
+    let py = ui::px(40);
+    let ph = ui::px(264);
+    w.fill(x0, py, panel_w, ph, ui::row_bg());
+    for i in 0..=4 {
+        let gy = py + (ph - 1) * i / 4;
+        w.shape(wm::OP_HLINE, x0, gy, panel_w, 1, ui::line());
+    }
+    let visible = count.min(GRAPH_SAMPLES);
+    for i in 0..visible {
+        let sample_offset = if visible <= 1 { 0 } else {
+            i * count.min(GRAPH_SAMPLES).saturating_sub(1) / (visible - 1)
+        };
+        let index = (head + GRAPH_SAMPLES - count.min(GRAPH_SAMPLES) + sample_offset) % GRAPH_SAMPLES;
+        let value = history[index] as i16;
+        let bar_h = (ph - ui::px(10)) * value / 100;
+        let bx = x0 + ui::px(4) + i as i16 * (panel_w - ui::px(8)) / visible.max(1) as i16;
+        w.fill(bx, py + ph - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
+    }
+
+    /* 资源三卡：内存 / 磁盘 / 网络。 */
+    let gap = ui::px(10);
+    let card_w = (panel_w - 2 * gap) / 3;
+    let card_y = ui::px(312);
+    let card_h = ui::px(102);
+    let card_x = [x0, x0 + card_w + gap, x0 + 2 * (card_w + gap)];
+
+    let mem_pct = if mem_total_kb > 0 {
+        mem_used_kb.min(mem_total_kb) * 100 / mem_total_kb
+    } else {
+        0
+    };
+    let disk_pct = (disk_kb / 65536).min(100);
+    let net_pct = (net_kb / 65536).min(100);
+
+    /* 卡 1：内存。 */
+    perf_card(w, card_x[0], card_y, card_w, card_h, "内存",
+              mem_used_kb / 1024, mem_total_kb / 1024, mem_pct, accent);
+    /* 卡 2：磁盘（累计读写）。 */
+    perf_card_kb(w, card_x[1], card_y, card_w, card_h, "磁盘", disk_kb, disk_pct, accent);
+    /* 卡 3：网络（累计收发，内核暂记 0）。 */
+    perf_card_kb(w, card_x[2], card_y, card_w, card_h, "网络", net_kb, net_pct, accent);
+}
+
+/* A resource card with a used/total readout and a progress track. */
+fn perf_card(
+    w: &mut wm::Win,
+    x: i16, y: i16, cw: i16, ch: i16,
+    title: &str, used_mb: u32, total_mb: u32, pct: u32, accent: u32,
+) {
+    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
+    w.round_frame(x, y, cw, ch, 8, ui::line());
+    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
+    let mut b = ui::Buf::new();
+    b.num(used_mb).s("/").num(total_mb).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
+    let track_y = y + ch - ui::px(16);
+    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
+    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
+    if fill_w > 0 {
+        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
+    }
+}
+
+/* A resource card showing a cumulative KB counter with a progress track. */
+fn perf_card_kb(
+    w: &mut wm::Win,
+    x: i16, y: i16, cw: i16, ch: i16,
+    title: &str, kb: u32, pct: u32, accent: u32,
+) {
+    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
+    w.round_frame(x, y, cw, ch, 8, ui::line());
+    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
+    let mut b = ui::Buf::new();
+    b.num(kb / 1024).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
+    let track_y = y + ch - ui::px(16);
+    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
+    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
+    if fill_w > 0 {
+        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
+    }
+}
+
+/* ---- run-new-task dialog -------------------------------------------------- */
+
+fn draw_dialog(w: &mut wm::Win, cmd: &[u8], cmd_len: usize) {
+    let cw = ui::cw();
+    let ch = ui::ch();
+    w.fill(0, 0, cw, ch, ui::dim());
+    /* Dim overlay: reuse the line colour at a low contrast is not available as
+     * an alpha fill, so a translucent-looking neutral is drawn over the list. */
+    let dx = cw / 2 - ui::px(150);
+    let dy = ch / 2 - ui::px(70);
+    let dw = ui::px(300);
+    let dh = ui::px(140);
+    w.round_fill(dx, dy, dw, dh, 10, ui::bg());
+    w.round_frame(dx, dy, dw, dh, 10, ui::line());
+    w.text(dx + ui::px(14), dy + ui::px(12), ui::text(), "运行新任务");
+
+    let ix = dx + ui::px(14);
+    let iy = dy + ui::px(42);
+    let iw = dw - ui::px(28);
+    w.round_frame(ix, iy, iw, ui::px(28), 6, ui::line());
+    let shown = core::str::from_utf8(&cmd[..cmd_len]).unwrap_or("");
+    if shown.is_empty() {
+        w.text(ix + ui::px(8), iy + ui::px(7), ui::dim(), "输入程序名称…");
+    } else {
+        w.text(ix + ui::px(8), iy + ui::px(7), ui::text(), shown);
+    }
+
+    ui::ghost(w, dx + dw - ui::px(118), dy + dh - ui::px(38), ui::px(46), ui::px(26), "取消");
+    ui::button(w, dx + dw - ui::px(64), dy + dh - ui::px(38), ui::px(46), ui::px(26), "确定", ui::accent());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render(
+    win: &mut wm::Win,
+    rows: &[Row],
+    n: usize,
+    vis: &[Vis],
+    vis_n: usize,
+    selected: usize,
+    scroll: usize,
+    tab: u8,
+    history: &[u8; GRAPH_SAMPLES],
+    history_count: usize,
+    history_head: usize,
+    cpu: u32,
+    mem_used_kb: u32,
+    mem_total_kb: u32,
+    disk_kb: u32,
+    net_kb: u32,
+    dlg_open: bool,
+    cmd: &[u8],
+    cmd_len: usize,
+    menu: &mut ui::Menu,
+    accent: u32,
+) {
+    win.clear();
+    win.fill(0, 0, ui::px(110), ui::ch(), ui::card_bg());
+    win.fill(ui::px(110), 0, ui::cw() - ui::px(110), ui::ch(), ui::bg());
+    ui::nav(win, ui::px(6), nav_y(0), ui::px(98), ui::l("进程", "Processes"), tab == 0);
+    ui::nav(win, ui::px(6), nav_y(1), ui::px(98), ui::l("性能", "Performance"), tab == 1);
+
+    if tab == 0 {
+        draw_processes(win, rows, n, vis, vis_n, selected, scroll, accent);
+    } else {
+        draw_performance(win, history, history_count, history_head, cpu,
+                         mem_used_kb, mem_total_kb, disk_kb, net_kb, accent);
+    }
+    if dlg_open {
+        draw_dialog(win, cmd, cmd_len);
+    }
+    menu.draw(win);
+    win.invalidate();
+}
+
+fn encode_utf8(cp: u32, out: &mut [u8]) -> usize {
+    if cp < 0x80 {
+        out[0] = cp as u8;
+        1
+    } else if cp < 0x800 {
+        out[0] = (0xC0 | (cp >> 6)) as u8;
+        out[1] = (0x80 | (cp & 0x3F)) as u8;
+        2
+    } else {
+        out[0] = (0xE0 | (cp >> 12)) as u8;
+        out[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        out[2] = (0x80 | (cp & 0x3F)) as u8;
+        3
+    }
+}
+
+/* ---- context menu --------------------------------------------------------- */
 
 fn taskman_menu(
     menu: &mut ui::Menu,
     x: i32,
     y: i32,
-    rows: &[Row; MAX_ROWS],
-    n: usize,
-    selected: usize,
-    page: usize,
+    rows: &[Row],
+    vis: &[Vis],
+    vis_n: usize,
+    scroll: usize,
 ) -> usize {
     let self_pid = sys::getpid();
-    let top = row_y(0) as i32;
-    let on_row = y >= top && y < top + VISIBLE_ROWS as i32 * ui::px(ui::ROW_H) as i32;
-    let row_index = if on_row {
-        page * VISIBLE_ROWS + (y - top) as usize / ui::px(ui::ROW_H) as usize
-    } else {
-        usize::MAX
-    };
+    let top = list_top() as i32;
+    let on_row = y >= top && y < top + visible_rows() as i32 * ui::ROW_H as i32;
+    let slot = if on_row { scroll + scroll_row(y) } else { usize::MAX };
+    let hit = if slot < vis_n { vis[slot].idx } else { usize::MAX };
 
-    if on_row && row_index < n {
-        let kill_flags = if rows[row_index].pid == self_pid { ui::MENU_DISABLED } else { ui::MENU_DANGER };
+    if on_row && hit < rows.len() {
+        let kill_flags = if rows[hit].pid as u64 == self_pid { ui::MENU_DISABLED } else { ui::MENU_DANGER };
         menu.set(&[
             ui::MenuItem::new(ui::l("结束任务", "End task"), 1, kill_flags),
             ui::MenuItem::new(ui::l("属性", "Properties"), 6, 0),
             ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
-            ui::MenuItem::new(ui::l("刷新", "Refresh"), 2, 0),
             ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 3, 0),
         ]);
-    } else if y >= ui::px(88) as i32 && y < ui::px(108) as i32 {
+    } else if y >= ui::px(44) as i32 && y < ui::px(64) as i32 {
         menu.set(&[
             ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 3, 0),
             ui::MenuItem::new(ui::l("按 PID 排序", "Sort by PID"), 4, 0),
             ui::MenuItem::new(ui::l("按 CPU 排序", "Sort by CPU"), 5, 0),
-            ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
-            ui::MenuItem::new(ui::l("刷新", "Refresh"), 2, 0),
         ]);
     } else {
         menu.set(&[
-            ui::MenuItem::new(ui::l("刷新", "Refresh"), 2, 0),
             ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 3, 0),
             ui::MenuItem::new(ui::l("性能", "Performance"), 7, 0),
         ]);
     }
-    let _ = selected;
     menu.open(x, y, ui::cw(), ui::ch());
-    if row_index < n { row_index } else { usize::MAX }
+    hit
+}
+
+/* Resolve a client y to a visible-tree slot index (menu hit path). */
+fn scroll_row(y: i32) -> usize {
+    let top = list_top() as i32;
+    if y < top {
+        0
+    } else {
+        ((y - top) / ui::ROW_H as i32) as usize
+    }
 }
 
 #[no_mangle]
@@ -333,30 +562,54 @@ pub extern "C" fn _start() -> ! {
     };
     ui::set_layout(cw, ch, 640, 430);
     ui::init(sys_port);
-    let mut accent = ui::accent();
+    let accent = ui::accent();
+
     let mut rows = [Row {
         pid: 0,
-        ticks: 0,
+        ppid: 0,
+        cpu_ticks: 0,
+        mem_pages: 0,
+        disk_kb: 0,
+        net_rx_kb: 0,
+        net_tx_kb: 0,
         state: 0,
-        slice: 0,
-        name: [0; 14],
+        cpu_pct: 0,
+        expanded: true,
+        name: [0; NAME_MAX],
     }; MAX_ROWS];
     let (mut n, mut total) = load(sys_port, &mut rows);
     let mut previous = rows;
     let mut previous_uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(0);
     let mut cpu = 0u32;
+    let mut mem_used_kb = 0u32;
+    let mut mem_total_kb = 0u32;
+    let mut disk_kb = 0u32;
+    let mut net_kb = 0u32;
     let mut history = [0u8; GRAPH_SAMPLES];
     let mut history_count = 0usize;
     let mut history_head = 0usize;
     let mut selected = 0usize;
-    let mut page = 0usize;
+    let mut scroll = 0usize;
     let mut tab = 0u8;
-    let mut message = "选择一个进程以结束任务";
     let mut menu = ui::Menu::new();
-    draw(&mut win, &rows, n, total, page, selected, tab, cpu, &history, history_count, history_head, accent, message, &menu);
+
+    let mut vis: [Vis; MAX_ROWS] = [Vis { idx: 0, depth: 0, has_child: false }; MAX_ROWS];
+    let mut vis_n = build_visible(&rows, n, &mut vis);
+
+    /* Run-new-task dialog state. */
+    let mut dlg_open = false;
+    let mut cmd = [0u8; CMD_MAX];
+    let mut cmd_len = 0usize;
 
     let mut idle = 0u32;
     let mut redraw = false;
+
+    render(
+        &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
+        &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
+        disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
+    );
+
     loop {
         while let Some(ev) = win.next_event() {
             match ev {
@@ -371,34 +624,26 @@ pub extern "C" fn _start() -> ! {
                     redraw = true;
                 }
                 wm::Ev::Mouse(m)
-                    if menu.is_open()
-                        && m.kind == wm::MOUSE_DOWN
+                    if menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_RIGHT =>
                 {
-                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, n, selected, page);
+                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, &vis, vis_n, scroll);
                     if hit < n {
                         selected = hit;
                     }
                     redraw = true;
                 }
                 wm::Ev::Mouse(m)
-                    if menu.is_open()
-                        && m.kind == wm::MOUSE_DOWN
+                    if menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
                     if let Some(action) = menu.click(m.x, m.y) {
                         match action {
-                            1 => kill_selected(sys_port, &mut rows, &mut n, &mut total,
-                                               &mut selected, &mut page, &mut message),
-                            2 => {
-                                let (a, b) = load(sys_port, &mut rows);
-                                n = a;
-                                total = b;
-                            }
+                            1 => kill_selected(sys_port, &mut rows, &mut n, &mut total, &mut selected),
                             3 => sort_rows(&mut rows, n, 0),
                             4 => sort_rows(&mut rows, n, 1),
                             5 => sort_rows(&mut rows, n, 2),
-                            6 => message = "进程属性：选中项已在列表中标记",
+                            6 => {}
                             7 => tab = 1,
                             _ => {}
                         }
@@ -408,103 +653,177 @@ pub extern "C" fn _start() -> ! {
                     redraw = true;
                 }
                 wm::Ev::Mouse(m)
-                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
+                    if !menu.is_open() && m.kind == wm::MOUSE_DOWN
+                        && m.button == wm::BUTTON_RIGHT =>
                 {
-                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, n, selected, page);
+                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, &vis, vis_n, scroll);
                     if hit < n {
                         selected = hit;
                     }
                     redraw = true;
                 }
-                wm::Ev::Key(k, _)
-                    if k == wm::KEY_ESC && menu.is_open() =>
+
+                /* Dialog takes over the mouse while open. */
+                wm::Ev::Mouse(m)
+                    if dlg_open && m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
                 {
-                    menu.close();
+                    let cw = ui::cw() as i32;
+                    let ch = ui::ch() as i32;
+                    let dx = cw / 2 - ui::px(150) as i32;
+                    let dy = ch / 2 - ui::px(70) as i32;
+                    let dw = ui::px(300) as i32;
+                    let dh = ui::px(140) as i32;
+                    /* Cancel button. */
+                    if m.x >= dx + dw - ui::px(118) as i32 && m.x < dx + dw - ui::px(72) as i32
+                        && m.y >= dy + dh - ui::px(38) as i32 && m.y < dy + dh - ui::px(12) as i32
+                    {
+                        dlg_open = false;
+                        cmd_len = 0;
+                        cmd = [0u8; CMD_MAX];
+                    }
+                    /* OK button: launch by name. */
+                    else if m.x >= dx + dw - ui::px(64) as i32 && m.x < dx + dw - ui::px(18) as i32
+                        && m.y >= dy + dh - ui::px(38) as i32 && m.y < dy + dh - ui::px(12) as i32
+                    {
+                        if cmd_len > 0 {
+                            let name = core::str::from_utf8(&cmd[..cmd_len]).unwrap_or("");
+                            let _ = sinfo::spawn_name(sys_port, name);
+                        }
+                        dlg_open = false;
+                        cmd_len = 0;
+                        cmd = [0u8; CMD_MAX];
+                    }
                     redraw = true;
                 }
+
+                wm::Ev::Key(key, _) if dlg_open => {
+                    if key == wm::KEY_ESC {
+                        dlg_open = false;
+                        cmd_len = 0;
+                        cmd = [0u8; CMD_MAX];
+                    } else if key == wm::KEY_ENTER {
+                        if cmd_len > 0 {
+                            let name = core::str::from_utf8(&cmd[..cmd_len]).unwrap_or("");
+                            let _ = sinfo::spawn_name(sys_port, name);
+                        }
+                        dlg_open = false;
+                        cmd_len = 0;
+                        cmd = [0u8; CMD_MAX];
+                    } else if key == wm::KEY_BACK {
+                        if cmd_len > 0 {
+                            cmd_len -= 1;
+                            cmd[cmd_len] = 0;
+                        }
+                    } else if key < wm::KEY_BASE && cmd_len < CMD_MAX {
+                        let cp = key;
+                        let mut tmp = [0u8; 4];
+                        let n = encode_utf8(cp, &mut tmp);
+                        if cmd_len + n <= CMD_MAX {
+                            cmd[cmd_len..cmd_len + n].copy_from_slice(&tmp[..n]);
+                            cmd_len += n;
+                        }
+                    }
+                    redraw = true;
+                }
+
+                /* Wheel scroll over the process list. */
                 wm::Ev::Mouse(m)
-                    if !menu.is_open()
-                        && m.kind == wm::MOUSE_DOWN
+                    if !dlg_open && m.kind == wm::MOUSE_WHEEL && tab == 0 =>
+                {
+                    if m.wheel > 0 {
+                        scroll = scroll.saturating_sub(1);
+                    } else if m.wheel < 0 && scroll + visible_rows() < vis_n {
+                        scroll += 1;
+                    }
+                    redraw = true;
+                }
+
+                wm::Ev::Mouse(m)
+                    if !dlg_open && !menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    redraw = true;
-                    if m.y >= ui::px(60) as i32 && m.y < ui::px(86) as i32 {
-                        /* The labels sit at their design x (18 / 112) and only
-                         * their baseline is scaled, so the split is the design
-                         * midpoint too - scaling x here would push the right
-                         * half of the "性能" label back onto "进程". */
-                        tab = if m.x < 100 { 0 } else { 1 };
-                    } else if tab == 0 && m.y >= row_y(0) as i32
-                        && m.y < row_y(VISIBLE_ROWS as i16) as i32 {
-                        let row = page * VISIBLE_ROWS
-                            + (m.y as usize - row_y(0) as usize)
-                                / ui::px(ui::ROW_H) as usize;
-                        if row < n {
-                            selected = row;
+                    /* Rail tabs. */
+                    if m.x < ui::px(110) as i32 {
+                        if m.y >= nav_y(0) as i32 && m.y < nav_y(0) as i32 + ui::px(32) as i32 {
+                            tab = 0;
+                        } else if m.y >= nav_y(1) as i32 && m.y < nav_y(1) as i32 + ui::px(32) as i32 {
+                            tab = 1;
                         }
-                    } else if tab == 0 && m.y >= toolbar_y() as i32
-                        && m.y < (toolbar_y() + ui::px(30)) as i32 && m.x < ui::px(104) as i32 {
-                        kill_selected(sys_port, &mut rows, &mut n, &mut total,
-                                      &mut selected, &mut page, &mut message);
-                    } else if tab == 0 && m.y >= toolbar_y() as i32
-                        && m.y < (toolbar_y() + ui::px(30)) as i32 && m.x < ui::px(194) as i32 {
-                        let (a, b) = load(sys_port, &mut rows);
-                        n = a;
-                        total = b;
-                    } else if tab == 0 && m.y >= ui::px(88) as i32 && m.y < ui::px(108) as i32 {
-                        let mode = if m.x < ui::px(210) as i32 { 0 } else if m.x < ui::px(350) as i32 { 1 } else { 2 };
-                        sort_rows(&mut rows, n, mode);
-                    } else if tab == 0 && m.y >= toolbar_y() as i32
-                        && m.y < (toolbar_y() + ui::px(30)) as i32
-                        && m.x >= ui::cw() as i32 - ui::px(166) as i32
-                        && m.x < ui::cw() as i32 - ui::px(100) as i32 {
-                        page = page.saturating_sub(1);
-                        selected = page * VISIBLE_ROWS;
-                    } else if tab == 0 && m.y >= toolbar_y() as i32
-                        && m.y < (toolbar_y() + ui::px(30)) as i32
-                        && m.x >= ui::cw() as i32 - ui::px(100) as i32 {
-                        if (page + 1) * VISIBLE_ROWS < n {
-                            page += 1;
-                            selected = page * VISIBLE_ROWS;
+                        redraw = true;
+                    } else if tab == 0 && m.y >= list_top() as i32 && m.y < list_top() as i32 + list_h() as i32 {
+                        let slot = scroll + scroll_row(m.y);
+                        if slot < vis_n {
+                            let vis_row = vis[slot];
+                            let arrow_x = ui::px(12) as i32;
+                            if vis_row.has_child && m.x >= arrow_x && m.x < arrow_x + ui::px(16) as i32 {
+                                rows[vis_row.idx].expanded = !rows[vis_row.idx].expanded;
+                                vis_n = build_visible(&rows, n, &mut vis);
+                            } else {
+                                selected = vis_row.idx;
+                            }
                         }
+                        redraw = true;
+                    } else if tab == 0 && m.y >= ui::px(16) as i32 && m.y < ui::px(42) as i32 {
+                        /* Toolbar buttons. */
+                        if m.x >= ui::px(328) as i32 && m.x < ui::px(420) as i32 {
+                            dlg_open = true;
+                            cmd_len = 0;
+                            cmd = [0u8; CMD_MAX];
+                        } else if m.x >= ui::px(428) as i32 && m.x < ui::px(520) as i32 {
+                            kill_selected(sys_port, &mut rows, &mut n, &mut total, &mut selected);
+                        }
+                        redraw = true;
                     }
                 }
                 _ => {}
             }
         }
+
         idle += 1;
         if idle >= 40 {
             idle = 0;
             let old = previous;
-            let uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(previous_uptime);
+            let stats = sinfo::stats(sys_port);
+            let uptime = stats.as_ref().map(|s| s.uptime).unwrap_or(previous_uptime);
+            mem_total_kb = stats.as_ref().map(|s| s.total_kb as u32).unwrap_or(0);
+            mem_used_kb = stats
+                .as_ref()
+                .map(|s| s.total_kb.saturating_sub(s.free_kb) as u32)
+                .unwrap_or(0);
             let (a, b) = load(sys_port, &mut rows);
             n = a;
             total = b;
             cpu = sample_cpu(&rows, n, &old, uptime.wrapping_sub(previous_uptime));
             previous_uptime = uptime;
+            let mut dk = 0u64;
+            let mut nk = 0u64;
+            for i in 0..n {
+                rows[i].cpu_pct = cpu;
+                dk += rows[i].disk_kb as u64;
+                nk += (rows[i].net_rx_kb + rows[i].net_tx_kb) as u64;
+            }
+            disk_kb = dk.min(u32::MAX as u64) as u32;
+            net_kb = nk.min(u32::MAX as u64) as u32;
             previous = rows;
             history[history_head] = cpu.min(100) as u8;
             history_head = (history_head + 1) % GRAPH_SAMPLES;
             history_count = (history_count + 1).min(GRAPH_SAMPLES);
             if n > 0 && selected >= n { selected = n - 1; }
-            page = if n == 0 { 0 } else { (selected / VISIBLE_ROWS).min((n - 1) / VISIBLE_ROWS) };
+            if scroll + visible_rows() > n { scroll = n.saturating_sub(visible_rows()); }
+            vis_n = build_visible(&rows, n, &mut vis);
             redraw = true;
         }
         if ui::poll(sys_port) {
-            accent = ui::accent();
             redraw = true;
         }
         if redraw {
-            draw(&mut win, &rows, n, total, page, selected, tab, cpu, &history, history_count, history_head, accent, message, &menu);
+            render(
+                &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
+                &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
+                disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
+            );
             redraw = false;
         }
-        /* B-39: one tick per iteration. With yield_now() the `idle >= 40`
-         * sampling counter above counted loop iterations, so the window
-         * re-read the task table and repainted the whole list thousands of
-         * times a second - the graph and every row are shapes and text
-         * runs, so each repaint pushed ~100 IPC messages at a WM that
-         * serves ~640/s, and the surplus showed up as 13k IPC_EBUSY
-         * refusals per second in the kernel's counters. */
         sys::sleep_ticks(1);
     }
 }

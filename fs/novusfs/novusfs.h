@@ -246,6 +246,15 @@ typedef struct novusfs_fs {
   UINT64    mtime_counter;
   UINTN     wal_corrupt;         /* 1 == WAL failed checksum verification */
 
+  /* A commit whose redo could not be written completely: the group is
+   * committed (its marker is on the medium) but the home blocks still hold
+   * part of the old image, so the ring keeps the group for the next mount to
+   * finish. Callers that decide their answer by reading the home image back
+   * (truncate) have to know that this state is "committed, applied later"
+   * rather than "not applied", or they take back blocks the replay will free
+   * again. */
+  UINTN     wal_redo_pending;
+
   /* novusfs_dir_lookup() answers 0 both for "no such name" and for "the
    * directory block could not be read". For a query that is only a lie; for
    * a *create* it is the difference between "make a new file" and "there is
@@ -327,6 +336,10 @@ UINT64 novusfs_balloc_alloc(novusfs_fs_t *fs);
 
 /* Release one data block obtained from novusfs_balloc_alloc(). */
 void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
+
+/* Take a released block back. Used when a change that freed it turned out not
+ * to be durable, so the block still belongs to its old owner. */
+int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk);
 
 /* Number of free data blocks (diagnostics). */
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
@@ -480,9 +493,12 @@ UINT64 novusfs_wal_recover(novusfs_fs_t *fs);
 void novusfs_wal_discard(novusfs_fs_t *fs);
 
 /* Retire the live ring without replaying it and without zeroing it: every
- * committed transaction was redone at commit time (novusfs_wal_commit() calls
- * wal_redo_txid() before it returns), so whatever is still sitting in the
- * ring is history. novusfs_write_direct() must call this before its first
+ * committed transaction was redone at commit time (novusfs_wal_commit()
+ * drains the whole ring's committed groups before it retires the tail), so
+ * whatever is still sitting in the ring is history - unless a commit could
+ * not get its redo onto the home blocks, in which case the tail stays where
+ * it is and this call refuses. novusfs_write_direct() must call this before
+ * its first
  * home-block write: those bytes carry no log record of their own, so a stale
  * redo left live by a power loss would be replayed over them on the next
  * mount and silently revert the write.

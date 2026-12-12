@@ -1115,6 +1115,105 @@ fn nav_color(i: usize) -> u32 {
     }
 }
 
+/* A destination glyph for the navigation pane. Each row used to start with the
+ * same 8x8 rounded square, so the only thing telling the eight destinations
+ * apart was the colour - and the colour also carried the kind of thing the row
+ * pointed at, which made two different questions look like one. Drawn from the
+ * same axis-aligned primitives the rest of the window uses, in a px(14) box
+ * (10 px at the desktop's 700 UI scale), with every offset a tenth of the box
+ * so the shapes do not collapse into each other when `px()` rounds down. */
+fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, i: usize, c: u32) {
+    let g = ui::px(14);
+    let at = |t: i16| -> i16 { y + g * t / 10 };
+    let cx = x + g / 2;
+
+    match i {
+        0 => {
+            /* Apps: four tiles, the launcher grid. */
+            let t = g * 4 / 10;
+            let s = g * 5 / 10;
+
+            w.fill(x, y, t, t, c);
+            w.fill(x + s, y, t, t, c);
+            w.fill(x, y + s, t, t, c);
+            w.fill(x + s, y + s, t, t, c);
+        }
+        1 => {
+            /* Devices: a monitor on its stand. */
+            w.round_frame(x, y, g, at(7) - y, 1, c);
+            w.fill(cx - 1, at(7), 2, at(9) - at(7), c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 7 / 10, 1, c);
+        }
+        2 => {
+            /* Processes: three bars on a baseline, the shape of a running
+             * load rather than a list. */
+            w.shape(wm::OP_VLINE, x, at(5), 0, at(9) - at(5), c);
+            w.shape(wm::OP_VLINE, cx, at(2), 0, at(9) - at(2), c);
+            w.shape(wm::OP_VLINE, x + g - 1, at(4), 0, at(9) - at(4), c);
+            w.shape(wm::OP_HLINE, x, at(9), g, 1, c);
+        }
+        3 => {
+            /* Programs: a window with a title band and two text lines. */
+            w.round_frame(x, y, g, at(9) - y, 1, c);
+            w.shape(wm::OP_HLINE, x + 1, at(3), g - 2, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(5), g * 5 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(7), g * 3 / 10, 1, c);
+        }
+        4 => {
+            /* Disk: a drive body with the slot across its lower half and a
+             * separate activity window under the slot. The old layout put a
+             * 2x2 dot just above the slot line, which at 10 px merged with
+             * the line and read as "a box with a dot" - the same picture the
+             * metadata entry drew, so the two rows were indistinguishable. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.fill(x + g * 2 / 10, at(5), g * 6 / 10, at(7) - at(5), c);
+            w.fill(x + g * 2 / 10, at(8), g * 3 / 10, 1, c);
+        }
+        5 => {
+            /* Home: head over a U-shaped torso. At 10 px a filled head or an
+             * oval shoulder outline turns the whole row into a blob, so both
+             * parts are one-pixel strokes. */
+            w.shape(wm::OP_CIRCLE, cx, at(3), g * 2 / 10, 1, c);
+            w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 6 / 10, 1, c);
+            w.shape(wm::OP_VLINE, cx - g * 3 / 10, at(7), 0, at(9) - at(7), c);
+            w.shape(wm::OP_VLINE, cx + g * 3 / 10, at(7), 0, at(9) - at(7), c);
+        }
+        6 => {
+            /* Media: a play triangle. A note was tried twice and failed twice
+             * at this size: a single flagged note read as "L", and a beamed
+             * pair merged into a gate (a beam, two stems and two heads are
+             * five shapes in a 16 px box). One solid triangle survives the
+             * budget and says "play this".
+             *
+             * The runs are centred on the middle of the box, not stepped from
+             * both ends: `at()` rounds to whole tenths, so on a 16 px glyph
+             * at(1)..at(9) spans 13 rows, and two loops walked from the ends
+             * left a four-row hole in the middle (the first cut drew two
+             * small triangles). */
+            let top = at(1);
+            let bot = at(9);
+            let mid = (top + bot) / 2;
+            let half = (bot - top) / 2;
+            let left = x + g * 2 / 10;
+            for k in 0..=half {
+                let run = g * 2 / 10 + (g * 6 / 10) * k / if half > 0 { half } else { 1 };
+
+                w.fill(left, mid - k, run, 1, c);
+                w.fill(left, mid + k, run, 1, c);
+            }
+        }
+        _ => {
+            /* Metadata: a record card - a spine down the left and two field
+             * lines to its right. The old box-with-one-dot was the same shape
+             * as the disk entry and the same size as the program window. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.shape(wm::OP_VLINE, x + g * 3 / 10, at(2), 0, at(8) - at(2), c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(4), g * 3 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(6), g * 3 / 10, 1, c);
+        }
+    }
+}
+
 fn kind_label(st: &State, r: &Row) -> &'static str {
     if st.disk {
         if r.kind == fs::MODE_DIR as u8 {
@@ -1332,8 +1431,7 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
         } else if st.hover_nav == i as i8 {
             w.round_fill(nx, ny, nw, nh, 5, ui::subtle());
         }
-        w.round_fill(nx + ui::px(14), ny + ui::px(9), ui::px(8), ui::px(8),
-                     ui::px(2) as u8, nav_color(i));
+        nav_glyph(w, nx + ui::px(13), ny + ui::px(4), i, nav_color(i));
         w.text(nx + ui::px(28), ny + ui::px(6),
                if sel { ui::text() } else { ui::dim() }, nav_label(i));
     }

@@ -33,6 +33,7 @@ void kputs_hex(UINT64 v) { (void)v; }
  * replays hand-built rings, so they are no-ops here. */
 int novusfs_bmap_commit(novusfs_fs_t *fs, UINT64 txid) { (void)fs; (void)txid; return 0; }
 int novusfs_bmap_sync(novusfs_fs_t *fs) { (void)fs; return 0; }
+void novusfs_bmap_invalidate(novusfs_fs_t *fs) { (void)fs; }
 UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   UINT32 crc = ~seed;
   while (len-- != 0) {

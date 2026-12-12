@@ -1830,26 +1830,33 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     0
 }
 
-fn tz_name() -> &'static str {
-    if crate::sys::tz_hours() == 8 { "UTC+8" } else { "UTC" }
+/// "UTC+08:00" / "UTC-03:00", from the rules in apps/src/tzfmt.rs so the host
+/// test drives the same code. The old two-entry label answered "UTC" for every
+/// offset but +8: `date` under a +5 kernel zone printed a shifted time beside a
+/// "UTC" that denied the shift, and a west-of-UTC zone could not be named.
+fn put_tz(out: &mut dyn Sink, hours: i64) {
+    let mut buf = [0u8; 9];
+
+    if let Some(n) = crate::tzfmt::format_hours(hours, &mut buf) {
+        out.write(&buf[..n]);
+    }
 }
 
 fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 3 && cmd.argv[1] == b"set" {
-        let hours = match cmd.argv[2] {
-            b"0" | b"+0" | b"UTC" => Some(0),
-            b"8" | b"+8" | b"UTC+8" => Some(8),
-            _ => None,
+        let Some(hours) = crate::tzfmt::parse_hours(cmd.argv[2]) else {
+            puts(out, "tz: expected a whole-hour offset from -14 to +14, for example UTC+8 or -3\n");
+            return 1;
         };
-        if !hours.is_some_and(crate::sys::tz_set) {
-            puts(out, "tz: expected UTC or UTC+8\n");
+        if !crate::sys::tz_set(hours) {
+            puts(out, "tz: the kernel rejected that offset\n");
             return 1;
         }
     } else if cmd.argc != 1 && !(cmd.argc == 2 && cmd.argv[1] == b"show") {
-        puts(out, "usage: tz [show|set UTC|set UTC+8]\n");
+        puts(out, "usage: tz [show | set <UTC+N | UTC-N | N | -N>]\n");
         return 1;
     }
-    puts(out, tz_name());
+    put_tz(out, crate::sys::tz_hours());
     putc(out, b'\n');
     0
 }
@@ -1871,7 +1878,7 @@ fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         put_dec(out, value as u64);
     }
     putc(out, b' ');
-    puts(out, tz_name());
+    put_tz(out, crate::sys::tz_hours());
     putc(out, b'\n');
     0
 }

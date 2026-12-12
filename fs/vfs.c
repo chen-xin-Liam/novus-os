@@ -284,7 +284,8 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
  * VFS cannot write at all (read-only mount, or a back end with no creat /
  * write), -2 when the parent directory cannot be resolved, -3 when the file
  * cannot be created, -4 when the write itself comes back short or negative,
- * -5 when the path does not fit VFS_PATH_MAX.
+ * -5 when the path does not fit VFS_PATH_MAX, -6 when the file being replaced
+ * is longer than `len` and the back end cannot give its tail blocks back.
  * The caller cannot tell those apart from a single -1, and "the account could
  * not be saved" with no branch named is what a bug report cannot use.
  *
@@ -302,7 +303,37 @@ int vfs_mkdir_path(vfs_fs_t *fs, const char *path) {
  *
  * The read-only check is here rather than only in the syscall layer because
  * kernel callers (timezone, language, account database, registry) come
- * through this function, and a root mounted `ro` was still being written. */
+ * through this function, and a root mounted `ro` was still being written.
+ *
+ * "The whole file is these bytes" also has to hold when the new image is
+ * *shorter* than the old one. Writing at offset 0 alone never removes the old
+ * tail: the file keeps its previous size and every byte past `len`. The
+ * syscalls got this fixed with open(O_TRUNC), but the kernel's own writers
+ * (the update service journal is the variable-length one: 60..120 bytes
+ * depending on the message) still ended up with a file longer than what they
+ * wrote. The journal's reader trusts the size it reads back, so a shorter
+ * record followed by the old tail was parsed as one longer record and either
+ * rejected or, worse, half-accepted. -6 is "this back end cannot shrink a
+ * file", which only a back end without truncate (NTFS today) can produce. */
+static INT64 write_shorter(vfs_fs_t *fs, UINT32 ino, const void *buf,
+                           UINT32 len) {
+  /* NovusFS hands the blocks back in the same transaction that moves the
+   * size, so a failure leaves the old file whole. Doing it as truncate +
+   * write would empty the file first and lose it if the write then failed. */
+  if (fs->kind == VFS_KIND_NOVUSFS && fs->ctx != NULL) {
+    return novusfs_replace_tail((novusfs_fs_t *)fs->ctx, ino, 0, buf, len);
+  }
+  if (fs->trunc == NULL) {
+    kputs("[VFS] write_file: back end cannot shrink a shorter rewrite\n");
+    return -6;
+  }
+  if (fs->trunc(fs, ino) != 0) {
+    kputs("[VFS] write_file: truncate refused, file left as it was\n");
+    return -1;
+  }
+  return fs->write(fs, ino, 0, buf, len);
+}
+
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
                    UINT32 len) {
   UINT32 ino;
@@ -310,6 +341,8 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
   char  *leaf;
   char   copy[VFS_PATH_MAX];
   UINTN  n = 0;
+  UINT64 old_size = 0u;
+  UINT16 old_mode = 0u;
   INT64  w;
 
   if (fs == NULL || path == NULL || buf == NULL) {
@@ -352,7 +385,23 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
       return -3;
     }
   }
-  w = fs->write(fs, ino, 0, buf, len);
+  /* A rewrite into an existing, longer file is a whole-file replace too: the
+   * tail past `len` has to go, or the next reader gets this record followed by
+   * whatever the previous, longer one left. */
+  old_size = 0u;
+  old_mode = 0u;
+  if (fs->stat != NULL && fs->stat(fs, ino, &old_size, &old_mode) == 0 &&
+      old_mode == VFS_MODE_FILE && old_size > (UINT64)len) {
+    w = write_shorter(fs, ino, buf, len);
+    if (w == -6) {
+      kputs("[VFS] write_file: cannot shrink a longer file: ");
+      kputs(path);
+      kputs("\n");
+      return -6;
+    }
+  } else {
+    w = fs->write(fs, ino, 0, buf, len);
+  }
   if (w != (INT64)len) {
     /* A short or failed write is the one error a caller cannot explain on
      * its own: the fs layer already printed its own branch, this line ties
@@ -366,8 +415,20 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
     kputs("\n");
     return -4;
   }
-  if (fs->sync != NULL) {
-    (void)fs->sync(fs);
+  /* The bytes being in the back end's hands is not the file being on the
+   * medium. Every caller of this function is saving something it expects to
+   * survive a power cut (timezone, language, account database, registry, the
+   * update journal), and on NovusFS the commit point is the superblock pair
+   * plus the device flush: the redo is durable but the mount pointer that
+   * makes it visible is not, so a remount would resolve the old version and
+   * the record would be lost even though the write "succeeded". Swallowing
+   * that error was the one place the whole save path could report success
+   * for data it no longer had. -7 says exactly that: written, not durable. */
+  if (fs->sync != NULL && fs->sync(fs) != 0) {
+    kputs("[VFS] write_file: written but the commit flush failed: ");
+    kputs(path);
+    kputs("\n");
+    return -7;
   }
   return 0;
 }
