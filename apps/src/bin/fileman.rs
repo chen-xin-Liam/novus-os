@@ -1160,12 +1160,14 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, i: usize, c: u32) {
             w.shape(wm::OP_HLINE, x + g * 2 / 10, at(7), g * 3 / 10, 1, c);
         }
         4 => {
-            /* Disk: a drive body, its slot below the middle and the activity
-             * dot above it. A slot drawn at one tenth from the bottom merged
-             * with the frame and the row read as an empty box. */
-            w.round_frame(x, at(2), g, at(9) - at(2), 1, c);
-            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(7), g * 6 / 10, 1, c);
-            w.fill(x + g * 6 / 10, at(4), 2, 2, c);
+            /* Disk: a drive body with the slot across its lower half and a
+             * separate activity window under the slot. The old layout put a
+             * 2x2 dot just above the slot line, which at 10 px merged with
+             * the line and read as "a box with a dot" - the same picture the
+             * metadata entry drew, so the two rows were indistinguishable. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.fill(x + g * 2 / 10, at(5), g * 6 / 10, at(7) - at(5), c);
+            w.fill(x + g * 2 / 10, at(8), g * 3 / 10, 1, c);
         }
         5 => {
             /* Home: head over a U-shaped torso. At 10 px a filled head or an
@@ -1177,18 +1179,37 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, i: usize, c: u32) {
             w.shape(wm::OP_VLINE, cx + g * 3 / 10, at(7), 0, at(9) - at(7), c);
         }
         6 => {
-            /* Media: an eighth note - a 4x3 head at the foot, the stem up the
-             * right side and a flag off the top. A one-pixel head plus a flag
-             * on the far right read as "L", not as a note. */
-            w.shape(wm::OP_VLINE, x + g * 6 / 10, at(2), 0, at(9) - at(2), c);
-            w.fill(x + g * 2 / 10, at(6), g * 4 / 10, at(9) - at(6), c);
-            w.shape(wm::OP_HLINE, x + g * 6 / 10, at(2), g * 3 / 10, 1, c);
-            w.shape(wm::OP_HLINE, x + g * 6 / 10, at(4), g * 3 / 10, 1, c);
+            /* Media: a play triangle. A note was tried twice and failed twice
+             * at this size: a single flagged note read as "L", and a beamed
+             * pair merged into a gate (a beam, two stems and two heads are
+             * five shapes in a 16 px box). One solid triangle survives the
+             * budget and says "play this".
+             *
+             * The runs are centred on the middle of the box, not stepped from
+             * both ends: `at()` rounds to whole tenths, so on a 16 px glyph
+             * at(1)..at(9) spans 13 rows, and two loops walked from the ends
+             * left a four-row hole in the middle (the first cut drew two
+             * small triangles). */
+            let top = at(1);
+            let bot = at(9);
+            let mid = (top + bot) / 2;
+            let half = (bot - top) / 2;
+            let left = x + g * 2 / 10;
+            for k in 0..=half {
+                let run = g * 2 / 10 + (g * 6 / 10) * k / if half > 0 { half } else { 1 };
+
+                w.fill(left, mid - k, run, 1, c);
+                w.fill(left, mid + k, run, 1, c);
+            }
         }
         _ => {
-            /* Meta: a record box with its one field dot. */
-            w.round_frame(x, at(1), g, at(8) - at(1), 1, c);
-            w.fill(cx - 1, at(4), 2, 2, c);
+            /* Metadata: a record card - a spine down the left and two field
+             * lines to its right. The old box-with-one-dot was the same shape
+             * as the disk entry and the same size as the program window. */
+            w.round_frame(x, at(1), g, at(9) - at(1), 1, c);
+            w.shape(wm::OP_VLINE, x + g * 3 / 10, at(2), 0, at(8) - at(2), c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(4), g * 3 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 5 / 10, at(6), g * 3 / 10, 1, c);
         }
     }
 }
