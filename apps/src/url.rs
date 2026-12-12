@@ -395,6 +395,127 @@ fn is_url_space(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0b || b == 0x0c
 }
 
+/* One character reference at `at` (which holds '&'): the five predefined names
+ * plus `&#38;` / `&#x26;`. Returns the code point and the index just past the
+ * ';', or None when this '&' is literal text. */
+fn attr_ref(raw: &[u8], at: usize) -> Option<(u32, usize)> {
+    let mut i = at + 1;
+
+    if i < raw.len() && raw[i] == b'#' {
+        i += 1;
+        let hex = i < raw.len() && (raw[i] == b'x' || raw[i] == b'X');
+        if hex {
+            i += 1;
+        }
+        let start = i;
+        let mut v: u32 = 0;
+
+        while i < raw.len() {
+            let d = match (raw[i] as char).to_digit(if hex { 16 } else { 10 }) {
+                Some(d) => d,
+                None => break,
+            };
+            v = v * if hex { 16 } else { 10 } + d;
+            i += 1;
+            if i - start > 7 {
+                return None;
+            }
+        }
+        if i == start || i >= raw.len() || raw[i] != b';' {
+            return None;
+        }
+        /* A number outside Unicode (0, a surrogate half, past 10FFFF) is a
+         * parse error in HTML and becomes U+FFFD; it never makes the rest of
+         * the address disappear. */
+        if v == 0 || v > 0x10FFFF {
+            return Some((0xFFFD, i + 1));
+        }
+        return Some((v, i + 1));
+    }
+    let start = i;
+
+    while i < raw.len() && i - start < 10 && raw[i] != b';' {
+        i += 1;
+    }
+    if i >= raw.len() || raw[i] != b';' {
+        return None;
+    }
+    let name = &raw[start..i];
+    let v = if name.eq_ignore_ascii_case(b"amp") {
+        0x26
+    } else if name.eq_ignore_ascii_case(b"lt") {
+        0x3C
+    } else if name.eq_ignore_ascii_case(b"gt") {
+        0x3E
+    } else if name.eq_ignore_ascii_case(b"quot") {
+        0x22
+    } else if name.eq_ignore_ascii_case(b"apos") {
+        0x27
+    } else {
+        return None;
+    };
+    Some((v, i + 1))
+}
+
+/// The address an `href` / `src` attribute value names.
+///
+/// An attribute is not a URL: HTML lets it carry character references, and it
+/// lets a wrapped line put a tab or a newline in the middle of the value. Both
+/// used to be copied verbatim into the link table, so `<a href="?p=2&amp;q=x">`
+/// asked the server for `?p=2&amp;q=x` (the second parameter arrived as
+/// "amp;q") and `<a href="/a\n/b">` put a raw newline on the request line,
+/// which ends it early. The HTML rules followed here are the ones a plain page
+/// depends on: decode the references, drop tabs and newlines anywhere, trim the
+/// space at both ends.
+///
+/// A value that does not fit is refused rather than cut: a truncated address is
+/// a request for a page nobody named (see `concat_url`).
+pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+
+    while i < raw.len() && is_url_space(raw[i]) {
+        i += 1;
+    }
+    while i < raw.len() {
+        let mut enc = [0u8; 4];
+        let piece: &[u8] = if raw[i] == b'&' {
+            match attr_ref(raw, i) {
+                Some((v, next)) => match char::from_u32(v) {
+                    Some(c) => {
+                        i = next;
+                        c.encode_utf8(&mut enc).as_bytes()
+                    }
+                    None => return None,
+                },
+                None => {
+                    i += 1;
+                    &raw[i - 1..i]
+                }
+            }
+        } else if raw[i] == b'\t' || raw[i] == b'\r' || raw[i] == b'\n' {
+            i += 1;
+            continue;
+        } else {
+            i += 1;
+            &raw[i - 1..i]
+        };
+        if n + piece.len() >= URL_MAX {
+            return None;
+        }
+        out[n..n + piece.len()].copy_from_slice(piece);
+        n += piece.len();
+    }
+    while n > 0 && is_url_space(out[n - 1]) {
+        n -= 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    out[n] = 0;
+    Some(n)
+}
+
 /* Append up to three strings into a URL buffer, refusing anything that would
  * be truncated: a cut URL is a request for a page nobody asked for. */
 pub fn concat_url(a: &str, b: &str, c: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
@@ -495,4 +616,56 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
         None => "/",
     };
     concat_url(base, dir, loc, out)
+}
+
+/// The `href` of one tag, quoted or bare, as the address it names.
+///
+/// `tag` is the bytes between `<a` and the closing `>`, which is what the HTML
+/// reader already has in hand. The value ends at the closing quote, or for a
+/// bare value at the next whitespace: HTML does not end an unquoted attribute
+/// value at `/<`, so `href=/a/b` is a path, not an empty value. Reading it as
+/// empty made every relative link written without quotes disappear.
+///
+/// Returns the length written to `out` (see `href_attr` for what the value is
+/// cleaned of), or None when the tag has no usable href.
+pub fn find_href(tag: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let mut i = 0;
+
+    while i + 4 <= tag.len() {
+        if starts_ci(&tag[i..], b"href") && (i == 0 || tag[i - 1].is_ascii_whitespace()) {
+            let mut j = i + 4;
+            while j < tag.len() && tag[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= tag.len() || tag[j] != b'=' {
+                i += 1;
+                continue;
+            }
+            j += 1;
+            while j < tag.len() && tag[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let quote = if j < tag.len() && (tag[j] == b'"' || tag[j] == b'\'') {
+                let q = tag[j];
+                j += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let start = j;
+            while j < tag.len() {
+                if let Some(q) = quote {
+                    if tag[j] == q {
+                        break;
+                    }
+                } else if tag[j].is_ascii_whitespace() {
+                    break;
+                }
+                j += 1;
+            }
+            return href_attr(&tag[start..j], out);
+        }
+        i += 1;
+    }
+    None
 }
