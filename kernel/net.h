@@ -143,7 +143,10 @@ UINT32 net_dns_server(void);
 int    net_dns_resolve(const char *name);
 int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
 UINT32 net_dns_addr(void);
-void   net_dns_input(const UINT8 *p, UINT32 len, UINT32 src);
+/* A reply only counts when it comes from the server that was asked, from the
+ * resolver's port (53) back to NET_DNS_LOCAL_PORT: `src`/`sport` are the
+ * sender's IP and UDP source port. */
+void   net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport);
 void   net_dns_tick(void);
 /* Resend the query in flight (1 when one was resent). For a caller waiting on
  * the answer in its own context, where the tick's retry may not run. */

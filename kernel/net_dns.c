@@ -32,6 +32,19 @@ static UINT8  g_tries;
 
 static UINT8  g_query[DNS_QCAP];
 static UINT32 g_qlen;
+/* The name asked for, in wire form, so a reply's owner names can be checked
+ * against it. The old parser took the first A record in the answer section
+ * whatever name it belonged to: one unrelated record, or a server answering a
+ * different question, and the caller got that address as if it were the one it
+ * asked for. */
+static UINT8  g_qname[DNS_NAME_MAX + 1u];
+static UINT32 g_qnamelen;
+
+/* CNAME targets are followed up to this many hops; two buffers so the name
+ * being chased and the next one do not overlap. */
+#define DNS_CHAIN_MAX 8u
+static UINT8  g_chain_a[DNS_NAME_MAX + 1u];
+static UINT8  g_chain_b[DNS_NAME_MAX + 1u];
 
 void net_dns_set_server(UINT32 ip) { g_server = ip; }
 
@@ -145,6 +158,16 @@ int net_dns_resolve(const char *name) {
     kputs("[DNS] bad name\n");
     return -1;
   }
+  /* Keep the name for the answer check. encode_name() just wrote it at
+   * g_query + 12 and n counts the header, so the wire length is n - 12. */
+  g_qnamelen = n - 12u;
+  {
+    UINT32 i;
+
+    for (i = 0; i < g_qnamelen; i++) {
+      g_qname[i] = g_query[12u + i];
+    }
+  }
   put16w(g_query + n, 1u); /* QTYPE A */
   put16w(g_query + n + 2u, 1u); /* QCLASS IN */
   g_qlen = n + 4u;
@@ -212,36 +235,116 @@ static void dns_log_ip(UINT32 ip) {
   kputs(s);
 }
 
-/* Skip a (possibly compressed) name; returns the offset after it. A label
- * whose two top bits are 01 or 10 is a reserved encoding, not a length: the
- * old walk added its byte value to the offset and wandered through the rest of
- * the message, taking whatever A record it ran into. `len` is returned for a
- * reserved type or a pointer that runs off the end, which every caller already
- * treats as "the message is over". */
-static UINT32 skip_name(const UINT8 *p, UINT32 len, UINT32 off) {
-  while (off < len) {
-    UINT8 c = p[off];
+/* Decode a (possibly compressed) name at `off` into its uncompressed wire form
+ * in `out` (DNS_NAME_MAX + 1 bytes) and report its length through `outlen`.
+ * Returns the offset just past the name in the message, or 0 when the name is
+ * malformed.
+ *
+ * This replaced a walk that only measured names: a label whose two top bits
+ * were 01 or 10 was added to the offset as if its byte were a length, so a
+ * malformed answer sent the parser wandering through the message and it took
+ * whatever A record it ran into. Decoding also makes the owner name available,
+ * which is what the answer check needs. */
+static UINT32 read_name(const UINT8 *p, UINT32 len, UINT32 off, UINT8 *out,
+                        UINT32 *outlen) {
+  UINT32 n = 0;
+  UINT32 next = 0; /* where the message continues after a compressed name */
+  UINT32 hops = 0;
 
+  for (;;) {
+    UINT8 c;
+
+    if (off >= len) {
+      return 0;
+    }
+    c = p[off];
     if (c == 0u) {
-      return off + 1u;
+      out[n++] = 0u;
+      *outlen = n;
+      return (next != 0u) ? next : off + 1u;
     }
     if ((c & 0xC0u) == 0xC0u) {
-      return (off + 2u <= len) ? off + 2u : len;
+      UINT32 ptr;
+
+      if (off + 2u > len) {
+        return 0;
+      }
+      ptr = ((UINT32)(c & 0x3Fu) << 8) | (UINT32)p[off + 1u];
+      if (next == 0u) {
+        next = off + 2u;
+      }
+      /* A compression pointer may only point at an earlier byte. Anything else
+       * is a loop, and the hop cap keeps a chain of pointers to earlier
+       * pointers from taking forever. */
+      if (ptr >= off || ++hops > DNS_NAME_MAX) {
+        return 0;
+      }
+      off = ptr;
+      continue;
     }
     if ((c & 0xC0u) != 0u) {
-      return len;
+      return 0; /* 01/10: reserved label type, not a length */
     }
-    off += (UINT32)c + 1u;
+    if (off + 1u + (UINT32)c > len) {
+      return 0;
+    }
+    if (n + 1u + (UINT32)c + 1u > DNS_NAME_MAX + 1u) {
+      return 0; /* more than the 255 bytes RFC 1035 allows */
+    }
+    out[n++] = c;
+    {
+      UINT32 k;
+
+      for (k = 0; k < (UINT32)c; k++) {
+        out[n++] = p[off + 1u + k];
+      }
+    }
+    off += 1u + (UINT32)c;
   }
-  return len;
 }
 
-void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src) {
-  UINT32 off;
-  UINT32 ancount;
+/* Wire-form names compared the way DNS does: case-insensitive in the ASCII
+ * letters. Length bytes are 0..63 and never collide with 'A'..'Z'. */
+static int name_eq(const UINT8 *a, UINT32 alen, const UINT8 *b, UINT32 blen) {
   UINT32 i;
 
-  if (g_state != 1u || len < 12u || src != g_server) {
+  if (alen != blen) {
+    return 0;
+  }
+  for (i = 0; i < alen; i++) {
+    UINT8 x = a[i];
+    UINT8 y = b[i];
+
+    if (x >= (UINT8)'A' && x <= (UINT8)'Z') {
+      x = (UINT8)(x + 32u);
+    }
+    if (y >= (UINT8)'A' && y <= (UINT8)'Z') {
+      y = (UINT8)(y + 32u);
+    }
+    if (x != y) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
+  UINT8  oname[DNS_NAME_MAX + 1u];
+  UINT32 onamelen;
+  UINT32 an_start;
+  const UINT8 *cur = g_qname;
+  UINT32 curlen = g_qnamelen;
+  UINT8 *alt = g_chain_a;
+  UINT32 altlen = 0;
+  UINT32 ancount;
+  UINT32 i;
+  UINT32 pass;
+  UINT32 off;
+
+  /* `sport` matters: the reply has to come back from the resolver's port on
+   * the server that was asked. Only the sender's address used to be checked,
+   * so any UDP packet from that host could stand in for the answer. */
+  if (g_state != 1u || len < 12u || src != g_server || sport != 53u) {
     return;
   }
   if (get16w(p) != g_id) {
@@ -260,45 +363,90 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src) {
     kputs("[DNS] truncated response\n");
     return;
   }
+  /* RCODE 3 is NXDOMAIN: the name does not exist, which is a definite answer
+   * and not the server failing at something. It used to be logged as "server
+   * error", the same line as SERVFAIL and REFUSED. */
+  if ((p[3] & 0x0Fu) == 3u) {
+    g_state = 3;
+    kputs("[DNS] no such name\n");
+    return;
+  }
   if ((p[3] & 0x0Fu) != 0u) {
     g_state = 3;
     kputs("[DNS] server error\n");
     return;
   }
-  ancount = get16w(p + 6);
-  off = 12u;
-  for (i = 0; i < (UINT32)get16w(p + 4); i++) { /* questions */
-    off = skip_name(p, len, off);
-    if (off + 4u > len) {
-      return;
-    }
-    off += 4u;
+  /* We always send exactly one question and a resolver has to copy it back; a
+   * message without it cannot be matched to what was asked. Ignored rather than
+   * failed, so a stray packet does not end the lookup that is still in
+   * flight - the retry and the timeout still cover this query. */
+  if (get16w(p + 4) == 0u) {
+    return;
   }
-  for (i = 0; i < ancount; i++) { /* answers */
-    UINT16 type;
-    UINT16 cls;
-    UINT16 rdlen;
+  off = 12u;
+  for (i = 0; i < (UINT32)get16w(p + 4); i++) {
+    UINT32 after = read_name(p, len, off, oname, &onamelen);
 
-    off = skip_name(p, len, off);
-    if (off + 10u > len) {
-      return;
+    if (after == 0u || after + 4u > len) {
+      return; /* malformed */
     }
-    type = get16w(p + off);
-    cls = get16w(p + off + 2u);
-    rdlen = get16w(p + off + 8u);
-    off += 10u;
-    if (off + rdlen > len) {
-      return;
+    if (i == 0u &&
+        (!name_eq(oname, onamelen, g_qname, g_qnamelen) ||
+         get16w(p + after) != 1u || get16w(p + after + 2u) != 1u)) {
+      return; /* answered a different question than the one in flight */
     }
-    if (type == 1u && cls == 1u && rdlen == 4u) {
-      g_addr = ip_from_wire(p + off);
-      g_state = 2;
-      kputs("[DNS] answer ");
-      dns_log_ip(g_addr);
-      kputs("\n");
-      return;
+    off = after + 4u;
+  }
+  an_start = off;
+  ancount = get16w(p + 6);
+
+  /* A record only counts when its owner name is the name being chased, and a
+   * CNAME only counts the same way - it then moves the chase to its target.
+   * Records for other names are skipped, and the pass loop lets a target's A
+   * record come before or after the CNAME. */
+  for (pass = 0; pass <= DNS_CHAIN_MAX; pass++) {
+    int followed = 0;
+
+    off = an_start;
+    for (i = 0; i < ancount; i++) {
+      UINT32 after = read_name(p, len, off, oname, &onamelen);
+      UINT16 type;
+      UINT16 cls;
+      UINT16 rdlen;
+      UINT32 data;
+
+      if (after == 0u || after + 10u > len) {
+        return; /* malformed */
+      }
+      type = get16w(p + after);
+      cls = get16w(p + after + 2u);
+      rdlen = get16w(p + after + 8u);
+      data = after + 10u;
+      if (data + rdlen > len) {
+        return; /* malformed */
+      }
+      if (cls == 1u && name_eq(oname, onamelen, cur, curlen)) {
+        if (type == 1u && rdlen == 4u) {
+          g_addr = ip_from_wire(p + data);
+          g_state = 2;
+          kputs("[DNS] answer ");
+          dns_log_ip(g_addr);
+          kputs("\n");
+          return;
+        }
+        if (type == 5u && pass < DNS_CHAIN_MAX &&
+            read_name(p, len, data, alt, &altlen) != 0u) {
+          followed = 1;
+        }
+      }
+      off = data + rdlen;
     }
-    off += rdlen;
+    if (followed == 0) {
+      break;
+    }
+    cur = alt;
+    curlen = altlen;
+    alt = (alt == g_chain_a) ? g_chain_b : g_chain_a;
   }
   g_state = 3;
   kputs("[DNS] no A record\n");
@@ -311,7 +459,12 @@ UINT32 net_dns_server(void) { return 0; }
 int    net_dns_resolve(const char *name) { (void)name; return -1; }
 int    net_dns_status(void) { return 0; }
 UINT32 net_dns_addr(void) { return 0; }
-void   net_dns_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
+void   net_dns_input(const UINT8 *p, UINT32 l, UINT32 s, UINT16 sp) {
+  (void)p;
+  (void)l;
+  (void)s;
+  (void)sp;
+}
 void   net_dns_tick(void) {}
 int    net_dns_kick(void) { return 0; }
 

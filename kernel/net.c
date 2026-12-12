@@ -508,7 +508,7 @@ void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
     return;
   }
   if (dport == NET_DNS_LOCAL_PORT) { /* our one DNS query socket */
-    net_dns_input(p + 8, len - 8u, src);
+    net_dns_input(p + 8, len - 8u, src, get16(p));
     return;
   }
   if (dport == NET_NTP_LOCAL_PORT) { /* reply from the SNTP server */
