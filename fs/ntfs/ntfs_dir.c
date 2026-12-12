@@ -1713,16 +1713,19 @@ static int ntf_record_rekey(ntfs_fs_t *fs, UINT32 rec, UINT32 parent,
  * write never shortens a file, and lowering the copy would disagree with
  * $DATA the other way. */
 static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
-                               UINT64 real) {
+                               UINT64 real, int shrink) {
   UINT8 *key = e + 0x10;
 
   if (ntf_le16(e + 10) < 0x42u || ntf_record_from_ref(ntf_le64(e)) != rec) {
     return 0;
   }
-  if (alloc > ntf_le64(key + 0x28)) {
+  /* A write can only make a file longer; a truncate has to make the entry
+   * smaller, or `ls` keeps printing the size the file had before it was
+   * emptied. */
+  if (shrink != 0 || alloc > ntf_le64(key + 0x28)) {
     ntf_st64(key + 0x28, alloc);
   }
-  if (real > ntf_le64(key + 0x30)) {
+  if (shrink != 0 || real > ntf_le64(key + 0x30)) {
     ntf_st64(key + 0x30, real);
   }
   return 1;
@@ -1732,7 +1735,7 @@ static int ntf_index_patch_one(UINT8 *e, UINT32 rec, UINT64 alloc,
  * the add/remove paths: a list that cannot be trusted is not patched. */
 static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
                                  UINT32 total, UINT32 limit, UINT32 rec,
-                                 UINT64 alloc, UINT64 real) {
+                                 UINT64 alloc, UINT64 real, int shrink) {
   const char *why = ntf_index_geom(v, base, total, limit);
   UINT32      at = base;
   UINT32      end;
@@ -1753,7 +1756,7 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
     if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
       break;
     }
-    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real);
+    hits += (UINT32)ntf_index_patch_one(e, rec, alloc, real, shrink);
     at += elen;
   }
   if (hits == 0u) {
@@ -1774,8 +1777,8 @@ static int ntf_index_patch_range(ntfs_fs_t *fs, UINT8 *v, UINT32 base,
  * the entry was rewritten, 1 when the tree cannot be patched yet (more than
  * one INDX record: the tree editor is not implemented) or the name is not in
  * it, and -1 on an I/O failure. */
-int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
-                       UINT64 real) {
+static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
+                                UINT64 alloc, UINT64 real, int shrink) {
   UINT8        rec_buf[NTFS_RECORD_SIZE];
   UINT32       vlen = 0u;
   const UINT8 *v;
@@ -1821,7 +1824,7 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
     kfree(ia.value);
     h = blk + 0x18;
     rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
-                               rsize - 0x18u, rec, alloc, real);
+                               rsize - 0x18u, rec, alloc, real, shrink);
     if (rc != 0) {
       /* No entry for this record (a test-built record, or a name that moved
        * out from under us): the sizes stay stale but a data write must not
@@ -1838,7 +1841,8 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
     UINT32 entries_off = ntf_le32(v + 0x10);
 
     rc = ntf_index_patch_range(fs, (UINT8 *)v, 0x10u + entries_off,
-                               ntf_le32(v + 0x14), vlen, rec, alloc, real);
+                               ntf_le32(v + 0x14), vlen, rec, alloc, real,
+                               shrink);
   }
   if (rc != 0) {
     return 1;
@@ -1849,8 +1853,11 @@ int ntf_index_set_size(ntfs_fs_t *fs, UINT32 dir, UINT32 rec, UINT64 alloc,
 /* Carry the size of the $DATA stream into the two copies that a listing reads:
  * the record's unnamed $FILE_NAME and the parent directory's index entry. Both
  * were left at the creation length, so a file that grew kept reporting its old
- * size to anything that did not open it. Sizes only grow. */
-int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+ * size to anything that did not open it. Sizes only grow, unless `shrink` is
+ * set: emptying a file (ntfs_data_truncate) has to lower them, or `ls` and
+ * Windows keep listing the size the file had before it was truncated. */
+static int ntf_size_store(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real,
+                          int shrink) {
   UINT8  buf[NTFS_RECORD_SIZE];
   char   name[NTFS_NAME_UTF8_MAX];
   UINT32 off;
@@ -1866,22 +1873,36 @@ int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
   if (off == 0u) {
     return -1;
   }
-  if (alloc <= ntf_le64(buf + voff + 0x28) &&
+  if (alloc == ntf_le64(buf + voff + 0x28) &&
+      real == ntf_le64(buf + voff + 0x30)) {
+    return 0;
+  }
+  if (shrink == 0 && alloc <= ntf_le64(buf + voff + 0x28) &&
       real <= ntf_le64(buf + voff + 0x30)) {
     return 0;
   }
   parent = (UINT32)ntf_le64(buf + voff);
   ntf_name_from_u16(buf + voff + 0x42, buf[voff + 0x40], name, sizeof(name));
-  if (alloc > ntf_le64(buf + voff + 0x28)) {
+  if (shrink != 0 || alloc > ntf_le64(buf + voff + 0x28)) {
     ntf_st64(buf + voff + 0x28, alloc);
   }
-  if (real > ntf_le64(buf + voff + 0x30)) {
+  if (shrink != 0 || real > ntf_le64(buf + voff + 0x30)) {
     ntf_st64(buf + voff + 0x30, real);
   }
   if (ntfs_record_write(fs, rec, buf) != 0) {
     return -1;
   }
-  return ntf_index_set_size(fs, parent, rec, alloc, real);
+  return ntf_index_set_size_x(fs, parent, rec, alloc, real, shrink);
+}
+
+int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  return ntf_size_store(fs, rec, alloc, real, 0);
+}
+
+/* The same two copies, this time allowed to move down. Only a truncate asks
+ * for it: every other caller writes bytes and can only make a file longer. */
+int ntfs_size_set(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real) {
+  return ntf_size_store(fs, rec, alloc, real, 1);
 }
 
 /* Is `anc` `dir` itself or one of its ancestors? Walks the same ".." chain
@@ -2234,4 +2255,6 @@ int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
   ntf_st16(buf + 0x16, 0u);
   return ntfs_record_write(fs, rec, buf);
 }
+
+
 

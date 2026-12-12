@@ -60,6 +60,14 @@ static int v_sync(vfs_fs_t *fs) {
   return ntfs_sync((ntfs_fs_t *)fs->ctx);
 }
 
+/* open(O_TRUNC) has a hook here now. Without it the dispatch layer removed the
+ * entry and created a fresh file instead (kernel/trap.c, sys_fs_open): the
+ * name came back as a different record, a create that failed lost the file
+ * outright, and a second handle on the old record pointed at freed storage. */
+static int v_trunc(vfs_fs_t *fs, UINT32 ino) {
+  return ntfs_data_truncate((ntfs_fs_t *)fs->ctx, ino);
+}
+
 static int v_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                     UINT32 newdir, const char *newname) {
   return ntfs_rename((ntfs_fs_t *)fs->ctx, olddir, oldname, newdir, newname);
@@ -85,6 +93,7 @@ void ntfs_vfs_init(struct vfs_fs *view, ntfs_fs_t *fs) {
   v->stat = v_stat;
   v->readdir = v_readdir;
   v->sync = v_sync;
+  v->trunc = v_trunc;
   v->rename = v_rename;
 }
 

@@ -95,6 +95,10 @@ int ntf_index_remove(ntfs_fs_t *fs, UINT32 dir, const char *name);
  * the caller only warns), -1 = write failed. */
 int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
 
+/* The same two copies, allowed to move down. Only truncate uses it: a file
+ * being emptied has to stop reporting the size it had before. */
+int ntfs_size_set(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
+
 /* Format helpers. */
 int ntf_write_boot(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes);
 

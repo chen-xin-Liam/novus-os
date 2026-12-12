@@ -598,7 +598,7 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
 }
 
 /* One line per cause, capped, for the non-resident write path below. */
-static void ntf_data_log(const char *why) {
+static void ntf_why_log(const char *prefix, const char *why) {
   static UINT32 reported;
   static const char *last;
 
@@ -610,9 +610,19 @@ static void ntf_data_log(const char *why) {
   }
   last = why;
   reported++;
-  kputs("[NTFS] non-resident write incomplete: ");
+  kputs(prefix);
   kputs(why);
   kputs("\n");
+}
+
+static void ntf_data_log(const char *why) {
+  ntf_why_log("[NTFS] non-resident write incomplete: ", why);
+}
+
+/* Truncate refusals get their own prefix: the write-path wording ("write
+ * incomplete") reads as a bug in the log when the caller only emptied a file. */
+static void ntf_trunc_log(const char *why) {
+  ntf_why_log("[NTFS] truncate refused: ", why);
 }
 
 static UINT32 ntf_rec_align8(UINT32 v) { return (v + 7u) & ~7u; }
@@ -1235,6 +1245,148 @@ static int ntf_data_promote(ntfs_fs_t *fs, UINT32 rec, UINT64 off,
   return 0;
 }
 
+/* Empty a file in place and hand its clusters back.
+ *
+ * open(O_TRUNC) on an NTFS volume had no truncate hook to call
+ * (fs/ntfs/vfs_ntfs.c never set vfs_fs_t.trunc), so the kernel fell back to
+ * "unlink the entry, create a new file" (kernel/trap.c, sys_fs_open). That
+ * fallback takes the file away before it knows whether the create can follow:
+ * a create that fails leaves nothing where the data was, a second open handle
+ * on the old record now names a freed MFT entry, and the "same" file comes
+ * back as a different inode with a different timestamp.
+ *
+ * The entry, its name, its record number and its attributes stay. Only the
+ * $DATA stream is emptied: every cluster of a non-resident stream is given
+ * back, and the record is left holding an empty *resident* $DATA - a
+ * non-resident attribute with a zero-length runlist cannot be loaded at all
+ * (ntf_attr_runs() refuses n == 0), which would leave the file unreadable and
+ * unwritable. The order is record first, clusters second: a crash in between
+ * leaks clusters, while freeing first would leave the record naming clusters
+ * the bitmap has already handed to somebody else.
+ *
+ * Both size copies ($FILE_NAME in the record, the entry in the parent index)
+ * are lowered as well; ntfs_size_sync() deliberately only grows, so this path
+ * goes through ntfs_size_set(). */
+int ntfs_data_truncate(ntfs_fs_t *fs, UINT32 rec) {
+  UINT8       recbuf[NTFS_RECORD_SIZE];
+  UINT8       out[NTFS_RECORD_SIZE];
+  UINT8       na[0x40u];
+  ntfs_attr_t at;
+  UINT32      off_a = 0u;
+  UINT32      alen = 0u;
+  UINT32      used;
+  UINT32      tail;
+  UINT32      nattr;
+  UINT32      o;
+  UINT32      i;
+  int         found = 0;
+  int         released = 0;
+  int         rc;
+
+  if (fs == NULL) {
+    return -1;
+  }
+  if (ntfs_record_read(fs, rec, recbuf) != 0) {
+    return -1;
+  }
+  /* A directory has no data stream to empty; its $INDEX_ROOT is the content.
+   * Zeroing anything here would destroy the listing. */
+  if ((ntf_le16(recbuf + 0x16) & NTFS_REC_DIR) != 0u) {
+    ntf_trunc_log("a directory has no data stream to empty");
+    return -1;
+  }
+  used = ntf_le32(recbuf + 0x18);
+  o = ntf_rec_attr_off(recbuf);
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(recbuf + o);
+    UINT32 l = ntf_le32(recbuf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    /* Changing the attribute's length moves every attribute after it, and an
+     * attribute list holds those offsets. Nothing here writes one, but a
+     * record from Windows can, and editing under a stale list is corruption. */
+    if (t == NTFS_AT_ATTRIBUTE_LIST) {
+      ntf_trunc_log("record has an attribute list");
+      return -1;
+    }
+    if (t == NTFS_AT_DATA && recbuf[o + 9] == 0u &&
+        found == 0) {
+      off_a = o;
+      alen = l;
+      found = 1;
+    }
+    o += l;
+  }
+  if (found == 0 || alen < NTFS_ATTR_HDR) {
+    return -1;
+  }
+  if (recbuf[off_a + 8] == 0u) {
+    /* Resident: the value is inside the record, so dropping it is a field
+     * write. The bytes are zeroed too - they would otherwise sit in the
+     * record's slack and show up in a freed-and-reused MFT entry. */
+    UINT32 vlen = ntf_le32(recbuf + off_a + 0x10);
+    UINT32 voff = ntf_le16(recbuf + off_a + 0x14);
+
+    if (voff < NTFS_ATTR_HDR || voff > alen || vlen > alen - voff) {
+      return -1;
+    }
+    ntf_st32(recbuf + off_a + 0x10, 0u);
+    if (vlen != 0u) {
+      memset(recbuf + off_a + voff, 0, vlen);
+    }
+    if (ntfs_record_write(fs, rec, recbuf) != 0) {
+      return -1;
+    }
+  } else {
+    if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0 ||
+        at.non_resident == 0u) {
+      kfree(at.value);
+      return -1;
+    }
+    memset(na, 0, sizeof(na));
+    memcpy(na, recbuf + off_a, 0x10u);  /* type, flags and attribute id */
+    na[8] = 0u;                         /* resident again */
+    ntf_st16(na + 0x0A, 0u);            /* no name */
+    nattr = NTFS_ATTR_HDR;              /* header only: the value is empty */
+    ntf_st32(na + 4, nattr);
+    ntf_st32(na + 0x10, 0u);            /* value length */
+    ntf_st16(na + 0x14, (UINT16)nattr); /* value starts right after the header */
+    tail = used - (off_a + alen);
+    memset(out, 0, sizeof(out));
+    memcpy(out, recbuf, off_a);
+    memcpy(out + off_a, na, nattr);
+    memcpy(out + off_a + nattr, recbuf + off_a + alen, tail);
+    ntf_st32(out + 0x18, used - alen + nattr);
+    if (ntfs_record_write(fs, rec, out) != 0) {
+      kfree(at.value);
+      ntf_data_log("record refused the empty $DATA");
+      return -1;
+    }
+    for (i = 0u; i < at.n_runs; i++) {
+      if (at.runs[i].sparse == 0u && at.runs[i].count != 0u) {
+        if (ntf_cluster_free(fs, at.runs[i].lcn, at.runs[i].count) != 0) {
+          released = -1; /* the record is already empty; a leak, not a lie */
+        }
+      }
+    }
+    kfree(at.value);
+    if (released != 0) {
+      ntf_data_log("some clusters of the emptied file could not be freed");
+    }
+  }
+  rc = ntfs_size_set(fs, rec, 0u, 0u);
+  if (rc < 0) {
+    ntf_data_log("file name size update refused");
+    return -1;
+  }
+  if (rc > 0) {
+    ntf_data_log("parent index size left stale");
+  }
+  return 0;
+}
+
 int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
                     UINT32 len) {
   ntfs_attr_t at;
@@ -1783,3 +1935,7 @@ int ntfs_sync(ntfs_fs_t *fs) {
   fs->dirty = 0u;
   return 0;
 }
+
+
+
+

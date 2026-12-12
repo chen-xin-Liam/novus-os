@@ -139,6 +139,10 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf, UINT32 len)
 int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
                     UINT32 len);
 int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size);
+/* Empty the file's $DATA stream in place, freeing its clusters. The entry,
+ * its name and its record number are left alone: this is what open(O_TRUNC)
+ * needs, and what "unlink the entry, create a new file" cannot promise. */
+int ntfs_data_truncate(ntfs_fs_t *fs, UINT32 rec);
 int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode);
 
 /* Directory operations. */

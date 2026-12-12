@@ -42,6 +42,7 @@ OPTIONAL_SHELL = (
     "vfs-trunc-selftest.sh",
     "vfs-longpath-selftest.sh",
     "vfs-dotleaf-selftest.sh",
+    "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
     "browser-chunk-selftest.sh",
 )
@@ -128,3 +129,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
