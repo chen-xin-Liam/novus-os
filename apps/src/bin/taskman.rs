@@ -248,7 +248,10 @@ fn draw_processes(
 
     let top = list_top();
     let rh = ui::ROW_H;
-    for v in 0..vis_n {
+    /* Only rows inside the list's visible band are painted; rows scrolled
+       past the bottom edge must not leave a clipped background block behind. */
+    let limit = vis_n.min(visible_rows());
+    for v in 0..limit {
         let row_slot = scroll + v;
         if row_slot >= vis_n {
             break;
@@ -457,6 +460,7 @@ fn render(
 ) {
     win.clear();
     win.fill(0, 0, ui::px(110), ui::ch(), ui::card_bg());
+    win.fill(ui::px(110), 0, ui::cw() - ui::px(110), ui::ch(), ui::bg());
     ui::nav(win, ui::px(6), nav_y(0), ui::px(98), ui::l("进程", "Processes"), tab == 0);
     ui::nav(win, ui::px(6), nav_y(1), ui::px(98), ui::l("性能", "Performance"), tab == 1);
 
