@@ -57,6 +57,16 @@
  * comment was trying to prevent. */
 #define PS2_DEV_SCALE_1_1 0xE6
 #define PS2_DEV_ENABLE    0xF4
+/* Lock lamps: 0xED takes one parameter byte, low three bits, and the keyboard
+ * answers both bytes with 0xFA. */
+#define PS2_DEV_SET_LEDS  0xED
+#define PS2_LED_SCROLL    0x01u
+#define PS2_LED_NUM       0x02u
+#define PS2_LED_CAPS      0x04u
+/* "no mask commanded yet": a real mask never has bit 7, so the first compare
+ * below always differs and the boot state is sent once. */
+#define PS2_LED_UNKNOWN   0xFFu
+#define ND_LED_TRIES_MAX  3u
 
 /* What the AUX port turned out to be. The packet width is the part that
  * matters downstream: an IntelliMouse-class device sends a fourth byte with
@@ -431,6 +441,18 @@ static int g_caps;
  * cluster uses, and g_keymap has no entry there, so every key on a desk
  * keyboard's pad was silently dropped. */
 static int g_num;
+/* What the keyboard's lamps say, and whether a lock changed since the last
+ * successful 0xED. The lamps are the only externally visible trace of the two
+ * locks: nothing in the 8042 can be read back, so a mask that is never written
+ * leaves the keyboard showing whatever firmware chose while the decoder
+ * uppercases (or types digits) from a different state - on a machine whose
+ * firmware boots with NumLock off, the pad types digits under a dark lamp and
+ * the first CapsLock press lights a lamp that does not match the next letter. */
+static UINT8  g_led_mask = PS2_LED_UNKNOWN;
+static UINT8  g_led_pending;
+static UINT32 g_led_sets;   /* 0xED pairs the keyboard acknowledged */
+static UINT32 g_led_fails;  /* pairs that never landed */
+static UINT8  g_led_gaveup; /* the keyboard does not take 0xED; stop asking */
 static int g_ctrl;
 static int g_alt;
 
@@ -859,6 +881,146 @@ static int ps2_kbd_arm(const char *why) {
   return 0;
 }
 
+/* Read one *device reply* from the keyboard side, keeping keystrokes.
+ *
+ * ps2_read_kbd() hands back whatever arrived first, which is right for the
+ * probes that only want to know whether the device spoke. A command that has
+ * a parameter byte and two answers cannot afford that: a make code that
+ * happened to be in front of the 0xFA would be taken for the answer, the
+ * command would be given up on, and the keystroke would be gone. Every device
+ * reply has bit 7 set, while 0xE0/0xE1 are keystroke prefixes with the same
+ * bit, so those two go back into the raw ring along with every make and break
+ * code. */
+static int ps2_kbd_reply(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    if ((status & PS2_ST_ERR) != 0u) {
+      (void)io_in8(PS2_DATA);
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(io_in8(PS2_DATA), PS2_ST_AUX);
+      continue;
+    }
+    b = io_in8(PS2_DATA);
+    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
+      *out = b;
+      return 1;
+    }
+    ps2_ring_store(b, 0u); /* a keystroke ahead of the answer */
+  }
+  return 0;
+}
+
+/* The mask the decoder's two locks add up to. */
+static UINT8 nd_led_mask(void) {
+  return (UINT8)((g_caps != 0 ? PS2_LED_CAPS : 0u) |
+                 (g_num != 0 ? PS2_LED_NUM : 0u));
+}
+
+/* Set the lock lamps: 0xED, then the mask, each answered with 0xFA.
+ *
+ * open_port == 0 skips the 0xAE, for the call right behind ps2_kbd_arm() that
+ * has just opened the port; everywhere else the port is opened first because a
+ * device byte written through a closed port wedges the controller (see
+ * ps2_kbd_open). */
+static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
+  UINT32 attempt;
+  UINT8  reply = 0u;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (open_port != 0 && !ps2_kbd_open()) {
+      ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_write(PS2_DEV_SET_LEDS)) {
+      ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+      ps2_log(why, "no ack to 0xED", 0u, 0);
+      continue;
+    }
+    if (reply == PS2_RESEND) {
+      continue;
+    }
+    if (reply != PS2_ACK) {
+      ps2_log(why, "0xED refused", reply, 1);
+      g_led_fails++;
+      return 0;
+    }
+    if (!ps2_write(mask)) {
+      ps2_log(why, "led byte dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+      ps2_log(why, "no ack to the led byte", 0u, 0);
+      continue;
+    }
+    if (reply == PS2_RESEND) {
+      continue;
+    }
+    if (reply != PS2_ACK) {
+      ps2_log(why, "led byte refused", reply, 1);
+      g_led_fails++;
+      return 0;
+    }
+    g_led_mask = mask;
+    g_led_sets++;
+    ps2_log(why, "lamps set", mask, 1);
+    return 1;
+  }
+  g_led_fails++;
+  return 0;
+}
+
+/* Push a pending lamp change. Called from the poll pass rather than from
+ * key_down(): that runs inside the IRQ1 handler, and the two 0xFA answers have
+ * to be read out of the same one-byte output buffer the handler is draining.
+ * A keyboard that never took 0xED is asked ND_LED_TRIES_MAX times and then
+ * left alone, so one refusal cannot turn every poll pass into a timeout. */
+static void kbd_led_flush(void) {
+  UINT8 mask;
+  UINT64 flags;
+
+  if (g_led_pending == 0u || g_led_gaveup != 0u) {
+    return;
+  }
+  /* Nothing is listening on the device side until 0xF4 was acknowledged; the
+   * byte would sit in the controller's input buffer and wedge every later
+   * command. The request stays pending across a re-arm. */
+  if (g_ps2_kbd_enable != 1u) {
+    return;
+  }
+  mask = nd_led_mask();
+  if (mask == g_led_mask) {
+    g_led_pending = 0u;
+    return;
+  }
+  flags = irq_save();
+  (void)ps2_kbd_leds(mask, "keyboard leds", 1);
+  irq_restore(flags);
+  if (g_led_mask == mask) {
+    g_led_pending = 0u;
+    return;
+  }
+  if (g_led_fails >= ND_LED_TRIES_MAX) {
+    g_led_pending = 0u;
+    g_led_gaveup = 1u;
+    kputs("[PS2] keyboard leds: giving up after ");
+    ps2_dec(g_led_fails);
+    kputs(" failed sets\n");
+  }
+}
+
 /* B-45 echo probe: a keyboard that answers 0xEE is alive and simply has
  * nothing to report, which is what an idle desktop looks like. Silence means
  * the device stopped scanning (or the port was closed under it) and only a
@@ -1189,6 +1351,14 @@ void nd_input_init(void) {
    * which way it left the lock, so the pad starts out typing digits. Pressing
    * NumLock (0x45) moves it to the navigation labels and back. */
   g_num = 1;
+  /* The lamps start out unknown: the mask below is sent once the keyboard has
+   * taken 0xF4, so the hardware matches the state above instead of keeping
+   * whatever the firmware left lit. */
+  g_led_mask = PS2_LED_UNKNOWN;
+  g_led_pending = 0u;
+  g_led_sets = 0u;
+  g_led_fails = 0u;
+  g_led_gaveup = 0u;
   g_ctrl = 0;
   g_buttons = 0;
   {
@@ -1407,6 +1577,19 @@ void nd_input_init(void) {
                                    : 2u);
     ps2_flush(); /* drop reports queued while the interrupt lines were off */
 
+    /* Line the lamps up with the decoder's locks before the first key: the
+     * firmware's NumLock state cannot be read back anywhere, so the state
+     * assumed in nd_input_init() is written out rather than guessed at. The
+     * port is open from the arm above, so this needs no 0xAE. A refusal is
+     * retried from the poll path, which spends the budget and then stops. */
+    if (g_ps2_kbd_enable == 1u) {
+      if (ps2_kbd_leds(nd_led_mask(), "keyboard leds", 0) != 0) {
+        g_led_pending = 0u;
+      } else {
+        g_led_pending = 1u;
+      }
+    }
+
     /* One IRQ line failing must not take the other with it: on boards whose
      * ACPI marks IRQ12 level-triggered the aux registration is refused, and
      * the old code then unregistered the keyboard's IRQ1 as well, killing a
@@ -1570,9 +1753,14 @@ static void key_down(UINT8 code) {
     return;
   case 0x3A:
     g_caps = !g_caps;
+    /* The lamp follows the lock, and only a command can move it: the 8042
+     * exposes no LED register, the keyboard owns its own lamps. Deferred to
+     * the poll pass, see kbd_led_flush(). */
+    g_led_pending = 1u;
     return;
   case 0x45:
     g_num = !g_num;
+    g_led_pending = 1u;
     return;
   case 0x46:
     /* Scroll Lock: nothing in this system scrolls to a lock, but the make
@@ -2578,6 +2766,10 @@ void nd_input_poll(void) {
       kbd_byte(data);
     }
   }
+  /* A lock key pressed in the IRQ handler only left a flag: the lamps are set
+   * here, outside interrupt context, because the command's two answers share
+   * the output buffer with the keystroke stream. */
+  kbd_led_flush();
   /* A packet with no progress across two passes lost bytes before the rest
    * of it could arrive: the bytes of one packet are sent back to back, so
    * they would have been in the ring by the next pass. Drop the partial
