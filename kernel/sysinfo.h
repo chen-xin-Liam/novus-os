@@ -235,8 +235,8 @@ typedef struct {
   UINT8  pad;
   UINT32 pad0; /* keeps rec 8-byte aligned, matching the Rust layout */
   /* sched_info2_t rec[3] follows; declared as raw bytes so this header
-   * does not depend on sched.h. */
-  UINT8  rec[3 * 32];
+   * does not depend on sched.h. Each record is 40 bytes. */
+  UINT8  rec[3 * 40];
 } sysinfo_tasks2_t;
 
 typedef struct {
