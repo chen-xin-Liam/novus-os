@@ -91,6 +91,15 @@ struct vfs_fs {
    * every read-only volume), in which case the caller falls back to removing
    * the entry and creating it again. */
   int    (*trunc)(vfs_fs_t *fs, UINT32 ino);
+  /* Total and free bytes of the volume. Bytes rather than blocks so the
+   * caller never has to know a back end's block size; `free` means "a write
+   * of this many bytes can still succeed", so it counts only space the
+   * allocator can actually hand out, not metadata. `fstype`, when not NULL,
+   * receives a display name for the back end. NULL when the back end has no
+   * counter to report (FAT/ISO9660 media, or a mount that never finished).
+   * Outputs are written only on success. */
+  int    (*statfs)(vfs_fs_t *fs, UINT64 *total_bytes, UINT64 *free_bytes,
+                   const char **fstype);
 };
 
 /* ---- the root the syscalls talk to ------------------------------------ */
@@ -182,6 +191,13 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
  * tail. The syscall layer used to reach for unlink + creat instead, which
  * destroys the entry outright if the create then fails. */
 int vfs_truncate(vfs_fs_t *fs, UINT32 ino);
+
+/* Space of the volume that holds `path`: total and free bytes, 0 on success.
+ * Answers for the back end the path resolves to, so a mount point reports its
+ * own disk rather than the boot root. -1 when the path is absent or the back
+ * end has no statfs. `fstype`, when not NULL, receives the back end's name. */
+int vfs_space_path(const char *path, UINT64 *total_bytes, UINT64 *free_bytes,
+                   const char **fstype);
 
 /* ---- NovusFS adapter -------------------------------------------------- */
 

@@ -78,6 +78,30 @@ static int v_trunc(vfs_fs_t *fs, UINT32 ino) {
   return ext4_inode_truncate((ext4_fs_t *)fs->ctx, ino);
 }
 
+/* The superblock's free-block counter, kept in step by ext4_free_block() and
+ * by the allocator (see ext4_int.h). Groups the formatter left as metadata
+ * only (block bitmaps, inode tables) are inside blocks_count and inside the
+ * free counter exactly as the on-disk superblock records them, so total and
+ * free answer the same question a Linux `df` would of this volume. */
+static int v_statfs(vfs_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                    const char **fstype) {
+  ext4_fs_t *e = (ext4_fs_t *)fs->ctx;
+
+  if (e == NULL || e->block_size == 0u) {
+    return -1;
+  }
+  if (total != NULL) {
+    *total = e->blocks_count * (UINT64)e->block_size;
+  }
+  if (freeb != NULL) {
+    *freeb = (UINT64)e->free_blocks * (UINT64)e->block_size;
+  }
+  if (fstype != NULL) {
+    *fstype = "ext4";
+  }
+  return 0;
+}
+
 void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   vfs_fs_t *v = view;
 
@@ -100,6 +124,7 @@ void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   v->readdir = v_readdir;
   v->sync = v_sync;
   v->trunc = v_trunc;
+  v->statfs = v_statfs;
 }
 
 vfs_fs_t *ext4_vfs(ext4_fs_t *fs) {

@@ -3510,6 +3510,150 @@ fn put_pad(out: &mut dyn Sink, s: &str, width: usize) {
     }
 }
 
+/// One size for `df`, padded to `width`: "7.8M", "512K", "900B". The system
+/// volume is 8 MiB, where whole megabytes would show "7M" and hide most of the
+/// answer, so M and G carry one decimal.
+fn put_space(out: &mut dyn Sink, bytes: u64, width: usize) {
+    let mut text = [0u8; 12];
+    let mut n = 0usize;
+    let (unit, den, dec) = if bytes >= 1u64 << 30 {
+        (b'G', 1u64 << 30, true)
+    } else if bytes >= 1u64 << 20 {
+        (b'M', 1u64 << 20, true)
+    } else if bytes >= 1u64 << 10 {
+        (b'K', 1u64 << 10, false)
+    } else {
+        (b'B', 1u64, false)
+    };
+    let whole = bytes / den;
+    let mut digits = [0u8; 20];
+    let mut dn = 0usize;
+    let mut v = whole;
+    loop {
+        digits[dn] = b'0' + (v % 10) as u8;
+        v /= 10;
+        dn += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    while dn > 0 {
+        dn -= 1;
+        text[n] = digits[dn];
+        n += 1;
+    }
+    if dec {
+        let tenths = (bytes % den) * 10 / den;
+        text[n] = b'.';
+        n += 1;
+        text[n] = b'0' + tenths as u8;
+        n += 1;
+    }
+    text[n] = unit;
+    n += 1;
+    put_pad(out, core::str::from_utf8(&text[..n]).unwrap_or("?"), width);
+}
+
+/// `df`: how much room each volume has left. The kernel had no way to ask for
+/// it at all - `df` simply did not exist - so a full (or nearly full) disk was
+/// first visible as a failed write, with no command to explain it.
+///
+/// With no operand the root and every active mount are listed, each answering
+/// for its own back end. With operands each path reports the volume it lives
+/// on, so `df /disk0` answers about disk0 and a typo says so instead of
+/// silently reporting the root disk.
+fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut status = 0i32;
+    if cmd.argc > 1 {
+        for i in 1..cmd.argc {
+            let raw = cmd.argv[i];
+            if raw.first() == Some(&b'-') && raw.len() > 1 {
+                puts(out, "df: unsupported option: ");
+                putb(out, raw);
+                puts(out, "\n");
+                return 2;
+            }
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(raw, &mut abs);
+            if n == 0 {
+                puts(out, "df: path too long\n");
+                status = 1;
+                continue;
+            }
+            let path = to_str(&abs[..n]);
+            match fs::space(path) {
+                Some(s) => {
+                    put_pad(out, s.fstype(), 10);
+                    put_space(out, s.total, 8);
+                    put_space(out, s.total.saturating_sub(s.free), 8);
+                    put_space(out, s.free, 8);
+                    puts(out, path);
+                    putc(out, b'\n');
+                }
+                None => {
+                    puts(out, "df: ");
+                    puts(out, path);
+                    puts(out, ": no space info\n");
+                    status = 1;
+                }
+            }
+        }
+        return status;
+    }
+
+    puts(out, "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
+    let mut rows = 0i32;
+    let root = fs::space("/");
+    if let Some(s) = root {
+        put_pad(out, s.fstype(), 10);
+        put_space(out, s.total, 8);
+        put_space(out, s.total.saturating_sub(s.free), 8);
+        put_space(out, s.free, 8);
+        puts(out, "/\n");
+        rows += 1;
+    }
+    let mut table = [fs::MountInfo::zeroed(); fs::MOUNT_MAX];
+    let n = fs::mounts(&mut table);
+    if n > 0 {
+        for i in 0..n as usize {
+            let m = &table[i];
+            /* "/" is the boot root, already printed above: the mount table can
+             * name it too, and listing it twice would read as two disks. */
+            if m.active == 0 || m.path() == "/" {
+                continue;
+            }
+            match fs::space(m.path()) {
+                Some(s) => {
+                    put_pad(out, s.fstype(), 10);
+                    put_space(out, s.total, 8);
+                    put_space(out, s.total.saturating_sub(s.free), 8);
+                    put_space(out, s.free, 8);
+                    puts(out, m.path());
+                    putc(out, b'\n');
+                    rows += 1;
+                }
+                None => {
+                    /* A read-only or counter-less volume still belongs in the
+                     * list; saying so is better than leaving the reader to
+                     * wonder why a mounted disk is missing. */
+                    put_pad(out, m.fstype(), 10);
+                    put_pad(out, "-", 8);
+                    put_pad(out, "-", 8);
+                    put_pad(out, "-", 8);
+                    puts(out, m.path());
+                    puts(out, "  (no space info)\n");
+                    rows += 1;
+                }
+            }
+        }
+    }
+    if rows == 0 {
+        puts(out, "df: no volume to report\n");
+        return 1;
+    }
+    status
+}
+
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -4031,6 +4175,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tree", cmd_tree),
     ("alias", cmd_alias),
     ("drives", cmd_drives),
+    ("df", cmd_df),
     ("mount", cmd_mount),
     ("umount", cmd_umount),
     ("nuomi", cmd_nuomi),

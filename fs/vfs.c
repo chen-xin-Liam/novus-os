@@ -67,6 +67,34 @@ static int nv_trunc(vfs_fs_t *fs, UINT32 ino) {
   return novusfs_truncate((novusfs_fs_t *)fs->ctx, ino);
 }
 
+/* Only the data area is reported: the WAL, the free bitmap, the inode table
+ * and the Merkle tree live outside it and can never be handed to a file, so
+ * counting them as "free" would promise space the allocator does not have.
+ * data_blocks is what the bitmap covers and what balloc counts, so used bytes
+ * are exactly (data_blocks - free blocks) * block_size. */
+static int nv_statfs(vfs_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                     const char **fstype) {
+  novusfs_fs_t *n = (novusfs_fs_t *)fs->ctx;
+  UINT64        bs;
+
+  if (n == NULL || n->mounted == 0u || n->sb.block_size == 0u) {
+    return -1;
+  }
+  bs = (UINT64)n->sb.block_size;
+  if (total != NULL) {
+    *total = n->data_blocks * bs;
+  }
+  if (freeb != NULL) {
+    *freeb = novusfs_balloc_free_count(n) * bs;
+  }
+  if (fstype != NULL) {
+    /* Same spelling as vfs_kind_name(), kept here so a back-end test can link
+     * this adapter without dragging in the whole dispatch layer. */
+    *fstype = "NovusFS";
+  }
+  return 0;
+}
+
 void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   memset(v, 0, sizeof(*v));
   v->kind = VFS_KIND_NOVUSFS;
@@ -83,6 +111,7 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->sync = nv_sync;
   v->rename = nv_rename;
   v->trunc = nv_trunc;
+  v->statfs = nv_statfs;
   v->persistent = (UINT8)(novusfs_root_persistent() ? 1u : 0u);
 }
 

@@ -73,6 +73,14 @@ int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
   return -1;
 }
 
+/* fs/vfs.c's statfs adapter asks the bitmap how many blocks are free. No view
+ * built by these regressions is a mounted NovusFS, so the answer is never
+ * used; the symbol is only needed to link. */
+UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
+  (void)fs;
+  return 0u;
+}
+
 INT64 novusfs_write(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
                     const void *data, UINT64 len) {
   (void)fs;

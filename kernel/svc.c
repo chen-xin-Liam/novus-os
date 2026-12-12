@@ -62,6 +62,7 @@ UINT32 svc_cap_for_op(UINT32 op) {
   case SYS_MOUNT:
   case SYS_UMOUNT:
   case SYS_MOUNTS:
+  case SYS_STATFS:
     return UID_CAP_FS;
   case SYS_MMAP:
   case SYS_MUNMAP:
