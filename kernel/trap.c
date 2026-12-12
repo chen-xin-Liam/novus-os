@@ -417,6 +417,7 @@ static void sys_fs_read(trap_frame_t *f) {
   n = fs->read(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
   if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
+  t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
 }
 
@@ -434,6 +435,7 @@ static void sys_fs_write(trap_frame_t *f) {
   n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
   if (n < 0) { f->rax = fs_fail(t); return; }
   t->fd[index].offset += (UINT64)n;
+  t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
 }
 

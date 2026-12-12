@@ -609,13 +609,18 @@ pub fn tcp_test(port: u64, ip: u32, tcp_port: u16) -> Option<i32> {
 
 /* ---- rich task records ------------------------------------------------ */
 
+/// Rich task record for the task manager, 40 bytes to fit three records in one
+/// 128-byte IPC payload. `disk_kb`/`net_rx_kb`/`net_tx_kb` are cumulative KB.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Task2 {
-    pub pid: u64,
+    pub pid: u32,
+    pub ppid: u32,
     pub cpu_ticks: u32,
     pub mem_pages: u32,
-    pub started: u32,
+    pub disk_kb: u32,
+    pub net_rx_kb: u32,
+    pub net_tx_kb: u32,
     pub state: u8,
     pub prio: u8,
     pub name: [u8; 10],
