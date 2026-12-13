@@ -2411,6 +2411,16 @@ void ng_dispatch(const nd_event_t *ev) {
       g_ctx.buttons |= ev->button;
       return;
     }
+    /* Only the left button operates a widget. This used to fall straight
+     * through into the left path, so the middle button pressed whatever sat
+     * under the pointer - dock icon, launcher tile, checkbox, text box - and
+     * the matching release fired it, with a middle click on a text box
+     * moving its caret to the click point. Windows leaves the middle button
+     * alone on a control, and the shell has nothing to do with it either. */
+    if ((ev->button & ND_BUTTON_LEFT) == 0u) {
+      g_ctx.buttons |= ev->button;
+      return;
+    }
     w = hit_test(ev->x, ev->y);
     /* A press that follows a lost release must not be judged against the
      * previous widget. The old capture was cleared on the release, so a
@@ -2522,7 +2532,11 @@ void ng_dispatch(const nd_event_t *ev) {
     if (menu_dispatch(ev)) {
       return;
     }
-    if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
+    if ((ev->button & ND_BUTTON_LEFT) == 0u) {
+      /* The right button opens the shell's context menu and the middle
+       * button is inert: neither owns the press-capture the left path
+       * clears, and a middle release must not fire the button a left press
+       * left behind. */
       g_ctx.buttons &= (UINT8)~ev->button;
       return;
     }

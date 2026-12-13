@@ -222,6 +222,66 @@ static void check_textbox_enter_action(nd_surface_t *s) {
   ng_shutdown();
 }
 
+/* The middle button is not the left button.
+ *
+ * Every press used to land in the left-button path: the widget under the
+ * pointer was pressed, a text box moved its caret to the click point, and the
+ * matching release fired the action. A middle click on a dock icon therefore
+ * launched the app, exactly like a left click, and on a launcher tile it
+ * launched one too. Windows leaves the middle button alone on a control; this
+ * asserts the shell does the same and that the left button still works. */
+static void check_middle_button_inert(nd_surface_t *s) {
+  static char  text[8] = "abc";
+  nd_event_t   ev;
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *btn;
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  g_fire_count = 0;
+  btn = ng_button(ng_create(ctx->root, NG_BUTTON, 40, 40, 160, 36), "OK",
+                  count_action);
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 40, 120, 200, 34),
+                    text, sizeof(text), 0);
+  REQUIRE(btn != NULL && edit != NULL);
+  ng_layout();
+
+  memset(&ev, 0, sizeof(ev));
+  ev.button = ND_BUTTON_MIDDLE;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_PRESSED) == 0u); /* never pressed */
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 0);                  /* and never fired */
+
+  /* A middle click at the right end of a text box must not drag the caret
+   * there: that is what made a middle click look like a left one. The caret
+   * starts at the head, so any move to the end is the bug. */
+  edit->u.edit.cursor = 0;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ev.x = edit->abs.x + edit->abs.w - 4;
+  ev.y = edit->abs.y + edit->abs.h / 2;
+  ng_dispatch(&ev);
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.cursor == 0u);
+
+  /* The left button still presses and fires. */
+  ev.button = ND_BUTTON_LEFT;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_PRESSED) != 0u);
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);
+  ng_shutdown();
+}
+
 /* Darkest ink inside a widget's box, ignoring the background. */
 static UINT32 ink_min_luma(nd_surface_t *s, ng_widget_t *w, nd_color_t bg) {
   INT32  x, y;
@@ -485,6 +545,7 @@ int main(int argc, char **argv) {
   check_placeholder_bounds(&surface);
   check_multibyte_insert(&surface);
   check_textbox_enter_action(&surface);
+  check_middle_button_inert(&surface);
   check_tile_disabled_ink(&surface);
   check_repaints(&surface);
   check_wallpaper();
