@@ -131,6 +131,9 @@ static INT32     g_mouse_y;
 static UINT32    g_next_id;
 static int       g_ready;
 static int       g_focus;   /* index, -1 = the shell */
+/* The window the shell's text field took the keyboard away from, so the tick
+ * can hand it back once the shell is done with it (nwm_shell_release). */
+static int       g_focus_stash = -1;
 static int       g_drag;    /* index being dragged by its title bar */
 static int       g_capture; /* index that received the press */
 /* A press on a caption button (close / maximize / minimize) is fully
@@ -515,6 +518,11 @@ static void focus_set(int idx) {
                    g_wins[old].rect.w, NWM_TITLE_H));
   }
   g_focus = idx;
+  /* A real focus move retires the stash: the window the shell took the
+   * keyboard from is no longer the one that should get it back. */
+  if (idx >= 0) {
+    g_focus_stash = -1;
+  }
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
                                  ? g_wins[idx].owner : SCHED_FOREGROUND_NONE);
   if (idx >= 0) {
@@ -1148,6 +1156,9 @@ static void req_destroy(const ipc_msg_t *m) {
   }
   if (g_focus == (int)(w - g_wins)) {
     focus_set(-1);
+  }
+  if (g_focus_stash == (int)(w - g_wins)) {
+    g_focus_stash = -1; /* nothing left to hand the keyboard back to */
   }
   if (g_drag == (int)(w - g_wins)) {
     g_drag = -1;
@@ -2241,6 +2252,39 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* The shell has taken the keyboard for one of its own text fields. Remember
+ * which window lost it: the field is the shell's, so closing the card that
+ * owns it must not leave the keyboard with a dead dispatch. */
+static void nwm_shell_grab(void) {
+  if (g_focus >= 0 && g_wins[g_focus].used) {
+    g_focus_stash = g_focus;
+  }
+  focus_set(-1);
+}
+
+/* Give the keyboard back to the window the shell took it from. Called once
+ * per tick while the shell no longer holds a text field; before this existed
+ * nothing ever restored it, so g_focus stayed at -1 once a search box had
+ * been used: every keystroke went to the shell's dispatch - which had nothing
+ * to do with it - and the window kept looking dead until it was clicked
+ * again. */
+static void nwm_shell_release(void) {
+  nwm_window_t *w;
+
+  if (g_focus >= 0 || g_focus_stash < 0) {
+    return;
+  }
+  w = &g_wins[g_focus_stash];
+  if (w->used == 0u || w->state == 1u) {
+    g_focus_stash = -1; /* the window it was taken from is gone */
+    return;
+  }
+  focus_set(g_focus_stash); /* a real move retires the stash */
+  kputs("[NWM] keyboard returned to win=");
+  kputs_hex(w->id);
+  kputs("\n");
+}
+
 /* Hand a pointer event to the shell and follow the keyboard if the shell has
  * just taken a text field. Keystrokes follow focus, and focus only ever moved
  * when another window was clicked: with a terminal open, a click in the start
@@ -2249,7 +2293,7 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
 static void shell_input(const nd_event_t *ev) {
   nd_demo_dispatch(ev);
   if (nd_demo_wants_keys()) {
-    focus_set(-1);
+    nwm_shell_grab();
   }
 }
 
@@ -2858,6 +2902,14 @@ void nwm_tick(void) {
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
+  /* The shell's search box may have closed with the window it borrowed the
+   * keyboard from still open: hand it back here, once per tick, instead of
+   * waiting for the user to click that window again. A sheet keeps the
+   * keyboard to itself, and so does a field the shell still owns. */
+  if (g_focus < 0 && g_focus_stash >= 0 && modal_index() < 0 &&
+      !nd_demo_wants_keys()) {
+    nwm_shell_release();
+  }
   {
     /* The live pointer state, once a second at 60 Hz. A frozen pointer or a
      * button that never lifts is invisible in the picture - the arrow is just
@@ -3134,6 +3186,7 @@ static void shutdown_advance(void) {
     }
     g_zcount = 0;
     g_focus = -1;
+    g_focus_stash = -1;
     g_drag = -1;
     g_capture = -1;
     compose_shutdown_frame(0u);
@@ -3179,6 +3232,7 @@ void nwm_init(void) {
   g_zcount = 0;
   g_next_id = 1;
   g_focus = -1;
+  g_focus_stash = -1;
   g_drag = -1;
   g_capture = -1;
   nd_damage_reset(&g_damage);
@@ -3405,6 +3459,21 @@ int nwm_selftest(void) {
     pass &= expect(nwm_activate_owner(0xF001ull) && window->state == 0 &&
                        g_focus == win_index(a) && g_z[g_zcount - 1] == win_index(a),
                    "launcher restores and focuses existing window");
+  }
+
+  /* The keyboard the shell borrowed for its search box comes back by itself.
+   * nwm_shell_grab() is what the start menu does when its box is clicked, and
+   * nothing used to undo it: after the card closed the window behind still
+   * had g_focus == -1 and swallowed every keystroke until it was clicked. */
+  {
+    int ai = win_index(a);
+
+    nwm_shell_grab();
+    pass &= expect(g_focus == -1 && g_focus_stash == ai,
+                   "shell's text field takes the keyboard");
+    nwm_shell_release();
+    pass &= expect(g_focus == ai && g_focus_stash == -1,
+                   "keyboard returns to the window without a click");
   }
 
   memset(&ef, 0, sizeof(ef));
