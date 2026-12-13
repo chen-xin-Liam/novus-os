@@ -150,6 +150,36 @@ pub fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     shift_in(buf, n, 0, b"http://")
 }
 
+/// The documents `about:` can name. The browser renders the first three and
+/// refuses the last one: a name with no document behind it used to be rendered
+/// as the welcome page and labelled `about:novus`, so a typo loaded a page and
+/// looked exactly like a page that exists.
+pub const ABOUT_PAGE_HOME: u8 = 0;
+pub const ABOUT_PAGE_KEYS: u8 = 1;
+pub const ABOUT_PAGE_BLANK: u8 = 2;
+pub const ABOUT_PAGE_NONE: u8 = 3;
+
+/// Classify the text after `about:`.
+///
+/// Case-insensitive, because RFC 3986 makes scheme names case-insensitive and
+/// people type `About:Blank`. `about:` with nothing after it and `about:home`
+/// name the same welcome document as `about:novus` - that is what the start
+/// page is, and refusing them would break the aliases the interface links to.
+pub fn about_page(rest: &str) -> u8 {
+    if rest.is_empty()
+        || rest.eq_ignore_ascii_case("novus")
+        || rest.eq_ignore_ascii_case("home")
+    {
+        ABOUT_PAGE_HOME
+    } else if rest.eq_ignore_ascii_case("keys") {
+        ABOUT_PAGE_KEYS
+    } else if rest.eq_ignore_ascii_case("blank") {
+        ABOUT_PAGE_BLANK
+    } else {
+        ABOUT_PAGE_NONE
+    }
+}
+
 /// The default search engine: everything typed into the bar that is not an
 /// address ends up here, percent-encoded as its `q` parameter.
 ///

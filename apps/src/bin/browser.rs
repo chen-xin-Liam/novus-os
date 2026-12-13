@@ -21,9 +21,10 @@ use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
 use novus_apps::inflate;
 use novus_apps::url::{
-    ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address, norm_url,
-    resolve_url, same_document, scheme_of, search_url, split_url, strip_prefix_ci, strip_scheme,
-    trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
+    about_page, ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address,
+    norm_url, resolve_url, same_document, scheme_of, search_url, split_url, strip_prefix_ci,
+    strip_scheme, trim_url_space, ABOUT_PAGE_BLANK, ABOUT_PAGE_KEYS, ABOUT_PAGE_NONE, URL_MAX,
+    SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -2026,11 +2027,42 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     link_reset();
     css_reset();
     if let Some(rest) = strip_prefix_ci(url, b"about:") {
-        let page = if rest == "keys" { ABOUT_KEYS } else { ABOUT };
+        /* Which built-in page this address names. The old code had exactly
+         * two answers - keys or everything else - so `about:blank` rendered
+         * the welcome page under the label `about:novus`, and any typo
+         * ("about:key") did the same: a page that loaded and a name that does
+         * not exist looked identical. `about:blank` is the empty document a
+         * browser has to have (it is what tools and tests point at), so it is
+         * a real page here, and a name that is not in the table is refused. */
+        let which = about_page(rest);
+        if which == ABOUT_PAGE_NONE {
+            p.ok = false;
+            p.status = ui::l("没有这个内置页面", "No such built-in page");
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
+        }
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
-        set_detail(p, if rest == "keys" { "about:keys" } else { "about:novus" });
+        set_detail(
+            p,
+            if which == ABOUT_PAGE_KEYS {
+                "about:keys"
+            } else if which == ABOUT_PAGE_BLANK {
+                "about:blank"
+            } else {
+                "about:novus"
+            },
+        );
+        if which == ABOUT_PAGE_BLANK {
+            /* Nothing to strip and nothing to wrap: the document is empty. */
+            p.nlines = 0;
+            p.scroll = 0;
+            w.set_title("about:blank");
+            return;
+        }
         w.set_title(ui::l("Novus 浏览器", "Novus Web"));
+        let page = if which == ABOUT_PAGE_KEYS { ABOUT_KEYS } else { ABOUT };
         let mut t = text();
         let tl = strip_html(page, &mut t, false);
         p.nlines = wrap(w, &t[..tl], body_w());

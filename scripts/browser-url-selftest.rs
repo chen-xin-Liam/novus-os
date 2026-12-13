@@ -45,6 +45,15 @@ impl Runner {
         }
     }
 
+    /// 一条布尔断言：名字 + 条件，失败时只打名字。
+    fn yes(&mut self, name: &str, ok: bool) {
+        self.checks += 1;
+        if !ok {
+            self.fails += 1;
+            println!("FAIL {}", name);
+        }
+    }
+
     /// 地址栏首尾空白裁剪：喂进去的就是粘贴进来的原始字节。
     fn trim(&mut self, name: &str, raw: &str, want: &str) {
         let mut buf = [0u8; URL_MAX];
@@ -697,6 +706,29 @@ fn main() {
     r.anchor("bad escape stays literal", "a%zzb", "a%25zzb", true);
     r.anchor("truncated escape", "a%2", "a%252", true);
     r.anchor("empty id never matches", "", "x", false);
+
+    /* ---- about: 内置页面：空白页要真空白，写错名字要拒绝 -----------------
+     * 旧实现只有两个答案：`about:keys` 或"其它"，于是 `about:blank` 渲染成
+     * 欢迎页并且状态栏还写 `about:novus`，`about:key` 这种拼错的名字同样
+     * "加载成功"——存在与不存在的名字在屏幕上一模一样。 */
+    r.yes("about:keys",
+          url::about_page("keys") == url::ABOUT_PAGE_KEYS);
+    r.yes("about:KEYS is case-insensitive",
+          url::about_page("KEYS") == url::ABOUT_PAGE_KEYS);
+    r.yes("about:blank",
+          url::about_page("blank") == url::ABOUT_PAGE_BLANK);
+    r.yes("about:Blank is case-insensitive",
+          url::about_page("Blank") == url::ABOUT_PAGE_BLANK);
+    r.yes("about:novus",
+          url::about_page("novus") == url::ABOUT_PAGE_HOME);
+    r.yes("about:home is the same document",
+          url::about_page("home") == url::ABOUT_PAGE_HOME);
+    r.yes("about: with nothing after the colon",
+          url::about_page("") == url::ABOUT_PAGE_HOME);
+    r.yes("about:key is refused",
+          url::about_page("key") == url::ABOUT_PAGE_NONE);
+    r.yes("about:blanket is refused",
+          url::about_page("blanket") == url::ABOUT_PAGE_NONE);
 
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;
