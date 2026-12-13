@@ -127,7 +127,96 @@ static mut ANCHOR_NAME_BUF: [[u8; ANCHOR_NAME]; ANCHOR_MAX] =
 static mut ANCHOR_OFF: [u16; ANCHOR_MAX] = [0; ANCHOR_MAX];
 static mut ANCHOR_NLEN: [u8; ANCHOR_MAX] = [0; ANCHOR_MAX];
 static mut NANCHOR: u8 = 0;
+/* ---- styling / scripting state ----------------------------------------- *
+ * There is no DOM tree here: the page is a flat byte buffer. Keeping one
+ * style byte per text byte is enough to paint inline <style>, <link rel=
+ * stylesheet> and style="" without turning the renderer into a full layout
+ * engine. All of it is static - this app has no allocator and a small stack. */
+const CSS_MAX: usize = 4096;
+const JS_MAX: usize = 4096;
+const SUB_CAP: usize = 8192;
+const STYLE_CAP: usize = 12;
+const RULE_CAP: usize = 48;
+const RES_MAX: usize = 8;
+const ID_MAX: usize = 24;
+const ID_NAME_MAX: usize = 24;
+const JS_VAR_MAX: usize = 16;
+const JS_VAL_MAX: usize = 128;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CssStyle {
+    color: u32,
+    bg: u32,
+    bold: bool,
+    underline: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CssRule {
+    sel: [u8; 32],
+    sel_len: u8,
+    style: CssStyle,
+}
+
+#[derive(Clone, Copy)]
+struct DomId {
+    name: [u8; ID_NAME_MAX],
+    name_len: u8,
+    start: u16,
+    end: u16,
+}
+
+#[derive(Clone, Copy)]
+struct JsVar {
+    name: [u8; 16],
+    name_len: u8,
+    val: [u8; JS_VAL_MAX],
+    val_len: u8,
+}
+
+static mut CSS_SRC: [u8; CSS_MAX] = [0; CSS_MAX];
+static mut CSS_LEN: usize = 0;
+static mut JS_SRC: [u8; JS_MAX] = [0; JS_MAX];
+static mut JS_LEN: usize = 0;
+static mut SUB: [u8; SUB_CAP] = [0; SUB_CAP];
+static mut STYLES: [CssStyle; STYLE_CAP] = [CssStyle::new(); STYLE_CAP];
+static mut NSTYLE: usize = 0;
+static mut STYLE: [u8; TEXT_CAP] = [0; TEXT_CAP];
+static mut RULES: [CssRule; RULE_CAP] = [CssRule::new(); RULE_CAP];
+static mut NRULE: usize = 0;
+static mut RES_URL: [[u8; URL_MAX]; RES_MAX] = [[0; URL_MAX]; RES_MAX];
+static mut RES_LEN: [u16; RES_MAX] = [0; RES_MAX];
+static mut RES_KIND: [u8; RES_MAX] = [0; RES_MAX]; /* 1 = css, 2 = js */
+static mut NRES: usize = 0;
+static mut IDS: [DomId; ID_MAX] = [DomId::new(); ID_MAX];
+static mut NID: usize = 0;
+static mut JS_VARS: [JsVar; JS_VAR_MAX] = [JsVar::new(); JS_VAR_MAX];
+static mut NJVAR: usize = 0;
+static mut PAGE_TLEN: usize = 0;
+
+impl CssStyle {
+    const fn new() -> Self {
+        CssStyle { color: 0, bg: 0, bold: false, underline: false }
+    }
+}
+
+impl CssRule {
+    const fn new() -> Self {
+        CssRule { sel: [0; 32], sel_len: 0, style: CssStyle::new() }
+    }
+}
+
+impl DomId {
+    const fn new() -> Self {
+        DomId { name: [0; ID_NAME_MAX], name_len: 0, start: 0, end: 0 }
+    }
+}
+
+impl JsVar {
+    const fn new() -> Self {
+        JsVar { name: [0; 16], name_len: 0, val: [0; JS_VAL_MAX], val_len: 0 }
+    }
+}
 fn hist_url(i: usize) -> &'static mut [u8; URL_MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(HIST_URL).cast::<[u8; URL_MAX]>().add(i) }
 }
@@ -142,6 +231,10 @@ fn hist_set_len(i: usize, n: u16) {
 
 fn raw() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(RAW) as *mut u8, BODY_CAP) }
+}
+
+fn sub() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(SUB) as *mut u8, SUB_CAP) }
 }
 
 fn text() -> &'static mut [u8] {
@@ -503,6 +596,202 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
  * (and every chunk with an extension decoded from inside the extension), which
  * turned any Transfer-Encoding: chunked page into garbage. */
 
+/* ---- CSS --------------------------------------------------------------- */
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| lower(*x) == lower(*y))
+}
+
+fn trim_ws(mut s: &[u8]) -> &[u8] {
+    while s.first().is_some_and(|c| c.is_ascii_whitespace()) { s = &s[1..]; }
+    while s.last().is_some_and(|c| c.is_ascii_whitespace()) { s = &s[..s.len() - 1]; }
+    s
+}
+
+fn named_color(name: &[u8]) -> Option<u32> {
+    let c: &[u8] = match name {
+        b"black" => b"000000", b"white" => b"FFFFFF", b"red" => b"FF0000",
+        b"green" => b"008000", b"blue" => b"0000FF", b"yellow" => b"FFFF00",
+        b"cyan" => b"00FFFF", b"aqua" => b"00FFFF", b"magenta" => b"FF00FF",
+        b"fuchsia" => b"FF00FF", b"gray" => b"808080", b"grey" => b"808080",
+        b"silver" => b"C0C0C0", b"orange" => b"FFA500", b"purple" => b"800080",
+        b"navy" => b"000080", b"teal" => b"008080", b"olive" => b"808000",
+        b"maroon" => b"800000", b"lime" => b"00FF00", _ => return None,
+    };
+    hex_color(c)
+}
+
+fn hex_color(h: &[u8]) -> Option<u32> {
+    if h.first() == Some(&b'#') { return hex_color(&h[1..]); }
+    let want = if h.len() == 3 { 3 } else if h.len() == 6 { 6 } else { return None };
+    let mut v = 0u32;
+    for &c in h {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | d as u32;
+    }
+    if want == 3 {
+        let r = (v >> 8) & 0xF;
+        let g = (v >> 4) & 0xF;
+        let b = v & 0xF;
+        Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
+    } else {
+        Some(v)
+    }
+}
+
+fn parse_color(v: &[u8]) -> Option<u32> {
+    let v = trim_ws(v);
+    if v.eq_ignore_ascii_case(b"transparent") {
+        return Some(0);
+    }
+    hex_color(v).or_else(|| named_color(v))
+}
+
+fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
+    let Some(colon) = decl.iter().position(|c| *c == b':') else { return };
+    let prop = trim_ws(&decl[..colon]);
+    let val = trim_ws(&decl[colon + 1..]);
+    if eq_ci(prop, b"color") {
+        if let Some(c) = parse_color(val) { st.color = c; }
+    } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
+        if let Some(c) = parse_color(val) { st.bg = c; }
+    } else if eq_ci(prop, b"font-weight") {
+        st.bold = val.eq_ignore_ascii_case(b"bold")
+            || val.eq_ignore_ascii_case(b"bolder")
+            || val == b"600" || val == b"700" || val == b"800" || val == b"900";
+    } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
+        st.underline = contains_ci(val, b"underline");
+    }
+}
+
+fn css_reset() {
+    unsafe {
+        *core::ptr::addr_of_mut!(CSS_LEN) = 0;
+        *core::ptr::addr_of_mut!(JS_LEN) = 0;
+        *core::ptr::addr_of_mut!(NSTYLE) = 1;
+        *core::ptr::addr_of_mut!(NRULE) = 0;
+        *core::ptr::addr_of_mut!(NRES) = 0;
+        *core::ptr::addr_of_mut!(NID) = 0;
+        *core::ptr::addr_of_mut!(NJVAR) = 0;
+        *core::ptr::addr_of_mut!(PAGE_TLEN) = 0;
+        STYLES[0] = CssStyle::new();
+    }
+}
+
+fn css_append(src: &[u8]) {
+    unsafe {
+        let n = *core::ptr::addr_of!(CSS_LEN);
+        let take = src.len().min(CSS_MAX - n);
+        CSS_SRC[n..n + take].copy_from_slice(&src[..take]);
+        *core::ptr::addr_of_mut!(CSS_LEN) = n + take;
+    }
+}
+
+fn js_append(src: &[u8]) {
+    unsafe {
+        let n = *core::ptr::addr_of!(JS_LEN);
+        let take = src.len().min(JS_MAX - n);
+        JS_SRC[n..n + take].copy_from_slice(&src[..take]);
+        *core::ptr::addr_of_mut!(JS_LEN) = n + take;
+    }
+}
+
+fn res_add(url: &[u8], kind: u8) {
+    unsafe {
+        let i = *core::ptr::addr_of!(NRES);
+        if i >= RES_MAX || url.is_empty() || url.len() >= URL_MAX { return; }
+        RES_URL[i][..url.len()].copy_from_slice(url);
+        RES_LEN[i] = url.len() as u16;
+        RES_KIND[i] = kind;
+        *core::ptr::addr_of_mut!(NRES) = i + 1;
+    }
+}
+
+fn parse_css(src: &[u8]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(src.len());
+            continue;
+        }
+        let Some(open) = src[i..].iter().position(|c| *c == b'{') else { break };
+        let brace = i + open;
+        let Some(close) = src[brace..].iter().position(|c| *c == b'}') else { break };
+        let end = brace + close;
+        let selectors = trim_ws(&src[i..brace]);
+        let mut st = CssStyle::new();
+        for decl in src[brace + 1..end].split(|c| *c == b';') {
+            apply_decl(&mut st, decl);
+        }
+        for sel in selectors.split(|c| *c == b',') {
+            let sel = trim_ws(sel);
+            if sel.is_empty() || sel.len() >= 32 { continue; }
+            unsafe {
+                let n = *core::ptr::addr_of!(NRULE);
+                if n >= RULE_CAP { break; }
+                let r = &mut *core::ptr::addr_of_mut!(RULES).cast::<CssRule>().add(n);
+                for (d, s) in r.sel.iter_mut().zip(sel.iter()) { *d = lower(*s); }
+                r.sel_len = sel.len() as u8;
+                r.style = st;
+                *core::ptr::addr_of_mut!(NRULE) = n + 1;
+            }
+        }
+        i = end + 1;
+    }
+}
+
+fn intern_style(st: CssStyle) -> u8 {
+    unsafe {
+        let n = *core::ptr::addr_of!(NSTYLE);
+        for i in 0..n {
+            if STYLES[i] == st { return i as u8; }
+        }
+        if n >= STYLE_CAP { return 0; }
+        STYLES[n] = st;
+        *core::ptr::addr_of_mut!(NSTYLE) = n + 1;
+        n as u8
+    }
+}
+
+fn style_at(off: usize) -> u8 {
+    let n = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
+    if off >= n { 0 } else { unsafe { STYLE[off] } }
+}
+
+fn style_of(idx: u8) -> CssStyle {
+    unsafe { STYLES[(idx as usize).min(STYLE_CAP - 1)] }
+}
+
+/* One simple selector: *, tag, .class, #id or tag.class#id. Descendant
+ * selectors are matched against the innermost element only, which covers
+ * the CSS used by ordinary small pages without a DOM tree. */
+fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
+    if sel == b"*" { return true; }
+    let mut rest = sel;
+    while !rest.is_empty() && rest[0] != b'.' && rest[0] != b'#' { rest = &rest[1..]; }
+    let tag_part = &sel[..sel.len() - rest.len()];
+    if !tag_part.is_empty() && !eq_ci(tag, tag_part) { return false; }
+    while !rest.is_empty() {
+        let kind = rest[0];
+        rest = &rest[1..];
+        let mut end = 0;
+        while end < rest.len() && rest[end] != b'.' && rest[end] != b'#' { end += 1; }
+        let name = &rest[..end];
+        if (kind == b'.' && !eq_ci(class, name)) || (kind == b'#' && !eq_ci(id, name)) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
 /* ---- HTML to text ------------------------------------------------------ */
 
 const BLOCK_TAGS: [&[u8]; 26] = [
@@ -514,6 +803,131 @@ const BLOCK_TAGS: [&[u8]; 26] = [
 
 fn tag_is(name: &[u8], want: &[u8]) -> bool {
     name.len() == want.len() && starts_ci(name, want)
+}
+
+/* Attribute lookup on the raw tag text (`<a class="x" href="y">`). Quoted
+ * values keep spaces; an unquoted one stops at whitespace or '>'. Entity
+ * decoding is deliberately shallow here: class/id/href in real pages are
+ * almost always plain ASCII, and a miss still leaves the tag readable. */
+fn attr_value(tag: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + name.len() <= tag.len() {
+        if eq_ci(&tag[i..i + name.len()], name) {
+            let mut p = i + name.len();
+            while p < tag.len() && tag[p].is_ascii_whitespace() { p += 1; }
+            if p >= tag.len() || tag[p] != b'=' { i += 1; continue; }
+            p += 1;
+            while p < tag.len() && tag[p].is_ascii_whitespace() { p += 1; }
+            let quote = if p < tag.len() && (tag[p] == b'"' || tag[p] == b'\'') {
+                let q = tag[p]; p += 1; Some(q)
+            } else { None };
+            let start = p;
+            while p < tag.len() {
+                let c = tag[p];
+                let done = match quote {
+                    Some(q) => c == q,
+                    None => c.is_ascii_whitespace() || c == b'>',
+                };
+                if done { break; }
+                p += 1;
+            }
+            let n = (p - start).min(out.len().saturating_sub(1));
+            out[..n].copy_from_slice(&tag[start..start + n]);
+            out[n] = 0;
+            return Some(n);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_close(src: &[u8], from: usize, name: &[u8]) -> usize {
+    let mut i = from;
+    while i + 4 < src.len() {
+        if src[i] == b'<' && src[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < src.len() && !src[j].is_ascii_whitespace() && src[j] != b'>' { j += 1; }
+            if eq_ci(&src[i + 2..j], name) { return i; }
+        }
+        i += 1;
+    }
+    src.len()
+}
+
+#[derive(Clone, Copy)]
+struct OpenEl {
+    tag: [u8; 16],
+    tag_len: u8,
+    class: [u8; ID_NAME_MAX],
+    class_len: u8,
+    id: [u8; ID_NAME_MAX],
+    id_len: u8,
+    raw: [u8; 96],
+    raw_len: u8,
+}
+
+impl OpenEl {
+    const fn new() -> Self {
+        OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
+                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 96], raw_len: 0 }
+    }
+}
+
+static mut OPEN: [OpenEl; 16] = [OpenEl::new(); 16];
+static mut NOPEN: usize = 0;
+
+fn void_tag(name: &[u8]) -> bool {
+    [&b"br"[..], &b"hr"[..], &b"img"[..], &b"input"[..], &b"meta"[..],
+     &b"link"[..], &b"source"[..], &b"wbr"[..]]
+        .iter().any(|t| tag_is(name, t))
+}
+
+fn effective_style(apply: bool) -> u8 {
+    if !apply { return 0; }
+    unsafe {
+        let mut st = CssStyle::new();
+        let n = *core::ptr::addr_of!(NRULE);
+        let depth = *core::ptr::addr_of!(NOPEN);
+        for ri in 0..n {
+            let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
+            let sel = &r.sel[..r.sel_len as usize];
+            let mut matched = false;
+            if depth == 0 {
+                matched = simple_match(sel, b"", b"", b"");
+            } else {
+                for oi in 0..depth {
+                    let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(oi);
+                    if simple_match(sel, &e.tag[..e.tag_len as usize],
+                                    &e.class[..e.class_len as usize],
+                                    &e.id[..e.id_len as usize]) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                if r.style.color != 0 { st.color = r.style.color; }
+                if r.style.bg != 0 { st.bg = r.style.bg; }
+                st.bold |= r.style.bold;
+                st.underline |= r.style.underline;
+            }
+        }
+        if depth > 0 {
+            let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
+            if e.tag_len > 0 || e.class_len > 0 || e.id_len > 0 {
+                let mut inline = CssStyle::new();
+                let mut attr = [0u8; ID_NAME_MAX * 2];
+                if let Some(n) = attr_value(&e.raw[..e.raw_len as usize], b"style", &mut attr) {
+                    for decl in attr[..n].split(|c| *c == b';') { apply_decl(&mut inline, decl); }
+                }
+                if inline.color != 0 { st.color = inline.color; }
+                if inline.bg != 0 { st.bg = inline.bg; }
+                st.bold |= inline.bold;
+                st.underline |= inline.underline;
+            }
+        }
+        intern_style(st)
+    }
 }
 
 /* ---- links ------------------------------------------------------------- */
@@ -592,16 +1006,6 @@ fn line_of(nlines: usize, off: usize) -> usize {
         }
     }
     nlines.saturating_sub(1)
-}
-
-fn anchor_line(name: &[u8], nlines: usize) -> Option<usize> {
-    for i in 0..anchor_count() {
-        if anchor_name_at(i) == name {
-            let off = unsafe { *core::ptr::addr_of!(ANCHOR_OFF).cast::<u16>().add(i) } as usize;
-            return Some(line_of(nlines, off));
-        }
-    }
-    None
 }
 
 /* Scroll to the fragment in `url` against the page already parsed (the anchor
@@ -753,9 +1157,10 @@ fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
     }
 }
 
-/* One body line, split where its links are. Only the linked runs take the
- * accent colour and the underline, so prose with two links on one line keeps
- * both of them visible and each owns its own words. */
+/* One body line, split where its links or CSS styles change. Only the runs
+ * that carry a rule take its colour/background, and only links take the
+ * accent underline, so a paragraph with several links still keeps each one
+ * distinct. */
 fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
     let hi = s as usize + len as usize;
     let mut x = x;
@@ -763,21 +1168,36 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
 
     while i < hi {
         let li = span_at(i);
+        let sid = style_at(i);
         let run = i;
         loop {
             i = utf8_next(t, i).min(hi);
-            if i >= hi || span_at(i) != li {
+            if i >= hi || span_at(i) != li || style_at(i) != sid {
                 break;
             }
         }
         let piece = core::str::from_utf8(&t[run..i]).unwrap_or("");
-        match li {
-            Some(_) => {
-                let x0 = x;
-                x = paint(w, x, y, ui::accent(), piece);
-                w.fill(x0, y + ui::px(13), (x - x0).max(0), 1, ui::accent());
-            }
-            None => x = paint(w, x, y, ui::text(), piece),
+        let st = style_of(sid);
+        let x0 = x;
+        let wid = ui::width(piece).max(0);
+        if st.bg != 0 {
+            w.fill(x0, y, wid, ui::px(15), st.bg);
+        }
+        let color = if st.color != 0 {
+            st.color
+        } else if li.is_some() {
+            ui::accent()
+        } else {
+            ui::text()
+        };
+        x = paint(w, x, y, color, piece);
+        if st.bold || li.is_some() {
+            /* The face has no bold variant; a one-pixel second pass thickens
+             * the strokes without changing the wrap measurements. */
+            paint(w, x0 + 1, y, color, piece);
+        }
+        if st.underline || li.is_some() {
+            w.fill(x0, y + ui::px(13), wid.max(1), 1, color);
         }
     }
 }
@@ -837,7 +1257,25 @@ fn cookie_absorb(host: &str, raw: &[u8]) {
 /* A deliberately small reader: skip script/style bodies, drop every tag, keep
  * the text, turn block elements into line breaks and decode the entities a
  * plain page actually uses. */
-fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
+fn push_styled(out: &mut [u8], n: &mut usize, c: u8, sid: u8) {
+    let at = *n;
+    push_byte(out, n, c);
+    if *n > at {
+        unsafe { STYLE[at] = sid; }
+    }
+}
+
+fn push_styled_nl(out: &mut [u8], n: &mut usize, sid: u8) {
+    let at = *n;
+    push_nl(out, n);
+    if *n > at {
+        unsafe { STYLE[at] = sid; }
+    }
+}
+
+/* `apply` is false for the first pass, which only collects stylesheets and
+ * scripts; the second pass applies the now-known CSS to the text. */
+fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
     let mut n = 0;
     let mut i = 0;
     /* The open <a> and the text offset it started at, so </a> can close the
@@ -846,7 +1284,7 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
 
     link_reset();
     anchor_reset();
-
+    unsafe { *core::ptr::addr_of_mut!(NOPEN) = 0; }
     while i < src.len() {
         match src[i] {
             b'<' => {
@@ -867,6 +1305,8 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                  * the attribute readers want (html_tag::attr, find_href). */
                 let attrs = &src[name_end..i + len];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
+                let raw = &src[i..i + len + 1];
+                let sid = effective_style(apply);
 
                 if tag_is(name, b"a") {
                     if is_close {
@@ -884,8 +1324,7 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     } else if open_link.is_none() {
                         let nl = unsafe { *core::ptr::addr_of!(NLINK) } as usize;
                         let mut buf = [0u8; URL_MAX];
-                        if nl < LINK_MAX && find_href(attrs, &mut buf).is_some() {
-                            let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
+                        if nl < LINK_MAX && find_href(attrs, &mut buf).is_some() {                            let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
                             unsafe {
                                 let dst = core::ptr::addr_of_mut!(LINK_URL).cast::<u8>()
                                     .add(nl * URL_MAX);
@@ -899,21 +1338,40 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     }
                 }
 
+                if !is_close && tag_is(name, b"link") {
+                    let mut rel = [0u8; 32];
+                    let mut href = [0u8; URL_MAX];
+                    if attr_value(raw, b"rel", &mut rel).is_some_and(|r| contains_ci(&rel[..r], b"stylesheet")) {
+                        if let Some(h) = attr_value(raw, b"href", &mut href) {
+                            res_add(&href[..h], 1);
+                        }
+                    }
+                }
+                if !is_close && tag_is(name, b"script") {
+                    let mut src_attr = [0u8; URL_MAX];
+                    if let Some(s) = attr_value(raw, b"src", &mut src_attr) {
+                        res_add(&src_attr[..s], 2);
+                    }
+                }
+
                 if !is_close
                     && (tag_is(name, b"script")
                         || tag_is(name, b"style")
                         || tag_is(name, b"title"))
                 {
                     /* Skip to the matching close tag; a page without one ends
-                     * the document rather than dumping code as text.
+                     * the document rather than dumping code as text. In the
+                     * first pass the body is exactly what we need: inline CSS
+                     * and inline JavaScript.
                      *
                      * `title` belongs here for the same reason `script` does:
                      * its text is not body content. Leaving it in made every
                      * page with a <title> start with the title as a duplicate
-                     * first line ("PHP 会话演示" twice, "echo" above "第二页"),
-                     * which reads as a rendering fault rather than the page
-                     * saying the same thing twice. */
-                    let mut j = i + len + 1;
+                     * first line, which reads as a rendering fault rather than
+                     * the page saying the same thing twice. */
+                    let body_start = i + len + 1;
+                    let mut j = body_start;
+                    let mut body_end = src.len();
                     let mut found = false;
                     while j + 8 <= src.len() {
                         if src[j] == b'<'
@@ -921,23 +1379,88 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                                 || starts_ci(&src[j..], b"</style")
                                 || starts_ci(&src[j..], b"</title"))
                         {
+                            body_end = j;
+                            found = true;
                             if let Some(k) = src[j..].iter().position(|c| *c == b'>') {
                                 i = j + k + 1;
-                                found = true;
+                            } else {
+                                i = src.len();
                             }
                             break;
                         }
                         j += 1;
                     }
-                    if !found {
-                        i = src.len();
+                    if !found { i = src.len(); }
+                    if !apply && body_end > body_start {
+                        if tag_is(name, b"style") {
+                            css_append(&src[body_start..body_end]);
+                        } else if tag_is(name, b"script") {
+                            js_append(&src[body_start..body_end]);
+                        }
                     }
-                    push_nl(out, &mut n);
+                    push_styled_nl(out, &mut n, sid);
                     continue;
                 }
+
+                if is_close {
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        let mut k = depth;
+                        while k > 0 {
+                            if tag_is(&OPEN[k - 1].tag[..OPEN[k - 1].tag_len as usize], name) {
+                                break;
+                            }
+                            k -= 1;
+                        }
+                        if k > 0 {
+                            let mut d = k;
+                            while d < depth {
+                                *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(d - 1) =
+                                    *core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(d);
+                                d += 1;
+                            }
+                            *core::ptr::addr_of_mut!(NOPEN) = depth - 1;
+                        }
+                    }
+                } else if !void_tag(name) {
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        if depth < 16 {
+                            let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth);
+                            let nt = name.len().min(16);
+                            e.tag[..nt].copy_from_slice(&name[..nt]);
+                            e.tag_len = nt as u8;
+                            let mut a = [0u8; ID_NAME_MAX];
+                            if let Some(v) = attr_value(raw, b"class", &mut a) {
+                                e.class[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+                                e.class_len = v.min(ID_NAME_MAX) as u8;
+                            } else { e.class_len = 0; }
+                            if let Some(v) = attr_value(raw, b"id", &mut a) {
+                                e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+                                e.id_len = v.min(ID_NAME_MAX) as u8;
+                                if apply {
+                                    let ni = *core::ptr::addr_of!(NID);
+                                    if ni < ID_MAX {
+                                        let d = &mut *core::ptr::addr_of_mut!(IDS).cast::<DomId>().add(ni);
+                                        d.name[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+                                        d.name_len = v.min(ID_NAME_MAX) as u8;
+                                        d.start = n as u16;
+                                        d.end = find_close(src, i + len + 1, name).min(TEXT_CAP) as u16;
+                                        *core::ptr::addr_of_mut!(NID) = ni + 1;
+                                    }
+                                }
+                            } else { e.id_len = 0; }
+                            let nr = raw.len().min(96);
+                            e.raw[..nr].copy_from_slice(&raw[..nr]);
+                            e.raw_len = nr as u8;
+                            *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
+                        }
+                    }
+                }
+
                 for b in BLOCK_TAGS {
                     if tag_is(name, b) {
-                        push_nl(out, &mut n);
+                        push_styled_nl(out, &mut n, sid);
                     }
                 }
                 /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
@@ -961,21 +1484,26 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     push_lit(out, &mut n, &ph[..pn]);
                 }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
-                    push_byte(out, &mut n, b' ');
+                    push_styled(out, &mut n, b' ', sid);
                 }
                 i += len + 1;
             }
-            b'&' => decode_entity(src, &mut i, out, &mut n),
+            b'&' => {
+                let before = n;
+                decode_entity(src, &mut i, out, &mut n);
+                let sid = effective_style(apply);
+                unsafe { for k in before..n { STYLE[k] = sid; } }
+            }
             b'\r' => i += 1,
             b'\n' | b'\t' | b' ' => {
                 if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
-                    push_byte(out, &mut n, b' ');
+                    push_styled(out, &mut n, b' ', effective_style(apply));
                 }
                 i += 1;
             }
             c if c < 0x20 => i += 1,
             c => {
-                push_byte(out, &mut n, c);
+                push_styled(out, &mut n, c, effective_style(apply));
                 i += 1;
             }
         }
@@ -1129,19 +1657,6 @@ fn digits(mut v: u64, out: &mut [u8]) -> usize {
     n
 }
 
-/* Case-insensitive byte search; the HTML tag names this needs are ASCII. */
-fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /* The window title follows the page's <title>, the way a desktop browser names
  * its window; the WM cuts the text on a character boundary and to 24 bytes.
  * Tags inside the title are dropped, runs of whitespace collapse to one space
@@ -1232,6 +1747,35 @@ fn set_nav_url(p: &mut Page, url: &[u8]) {
 /* One user navigation: the refresh budget starts over here. Every internal
  * re-entry (a followed refresh) goes through load_inner, so it spends from the
  * same budget instead of resetting it and looping forever. */
+/* Fetch the stylesheets and scripts the first pass found. Each resource gets
+ * one bounded request; a missing asset simply leaves the page unstyled rather
+ * than hiding the document itself. */
+fn load_resources(base: &str) {
+    unsafe {
+        let count = *core::ptr::addr_of!(NRES);
+        for i in 0..count {
+            let rl = *core::ptr::addr_of!(RES_LEN).cast::<u16>().add(i) as usize;
+            let url = core::str::from_utf8(&RES_URL[i][..rl]).unwrap_or("");
+            let mut resolved = [0u8; URL_MAX];
+            let Some(gl) = resolve_url(base, url, &mut resolved) else { continue };
+            let full = core::str::from_utf8(&resolved[..gl]).unwrap_or("");
+            let Some((host, path, port, tls)) = split_url(full) else { continue };
+            let buf = sub();
+            let rc = fetch(host, path, port, tls, buf);
+            if rc < 0 { continue; }
+            let got = rc as usize;
+            let Some((_, body_at, chunked)) = parse_head(&buf[..got]) else { continue };
+            let body_len = if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
+            if body_at + body_len > got { continue; }
+            let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
+            if kind == 1 {
+                parse_css(&buf[body_at..body_at + body_len]);
+            } else if kind == 2 {
+                js_append(&buf[body_at..body_at + body_len]);
+            }
+        }
+    }
+}
 fn load(w: &mut wm::Win, p: &mut Page) {
     unsafe { AUTO_DEPTH = 0; }
     load_inner(w, p);
@@ -1334,6 +1878,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
 
     p.scroll = 0;
     link_reset();
+    css_reset();
     if let Some(rest) = strip_prefix_ci(url, b"about:") {
         let page = if rest == "keys" { ABOUT_KEYS } else { ABOUT };
         p.ok = true;
@@ -1341,7 +1886,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
         set_detail(p, if rest == "keys" { "about:keys" } else { "about:novus" });
         w.set_title(ui::l("Novus 浏览器", "Novus Web"));
         let mut t = text();
-        let tl = strip_html(page, &mut t);
+        let tl = strip_html(page, &mut t, false);
         p.nlines = wrap(w, &t[..tl], body_w());
         p.scroll = 0;
         scroll_to_frag(p, &ubuf[..un]);
@@ -1634,9 +2179,19 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     };
     w.set_title(title);
     let mut t = text();
+    let body = &buf[body_at..body_at + body_len];
 
-    let tl = strip_html(body, &mut t);
-    p.nlines = wrap(w, &t[..tl], body_w());
+    /* Pass one finds inline CSS/JS and <link>/<script src> URLs; pass two
+     * paints with the rules now known. A stylesheet after the body therefore
+     * still styles the body, the way the browser would apply a document's
+     * complete style sheet before laying it out. */
+    let _ = strip_html(body, &mut t, false);
+    load_resources(final_url);
+    unsafe { parse_css(&CSS_SRC[..*core::ptr::addr_of!(CSS_LEN)]); }
+    let tl = strip_html(body, &mut t, true);
+    unsafe { *core::ptr::addr_of_mut!(PAGE_TLEN) = tl; }
+    run_js(w, p);
+    let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };    p.nlines = wrap(w, &t[..tl], body_w());
     p.ok = code >= 200 && code < 300;
     /* A typed or linked "page.html#part2" opens on the anchor, not on the
      * first line: the anchor table was just filled by strip_html(). */
@@ -1671,6 +2226,441 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     } else {
         ui::l("服务器返回错误", "The server returned an error")
     };
+}
+
+/* ---- a deliberately small JavaScript subset --------------------------- *
+ * Enough for the scripts that ship with a static page: variables, string
+ * concatenation, document.write, alert/console.log and DOM text/style writes
+ * through getElementById. Anything else is logged and ignored rather than
+ * failing the whole page load. */
+fn js_get_var(name: &[u8]) -> Option<(usize, usize)> {
+    unsafe {
+        let n = *core::ptr::addr_of!(NJVAR);
+        for i in 0..n {
+            let v = &*core::ptr::addr_of!(JS_VARS).cast::<JsVar>().add(i);
+            let nl = v.name_len as usize;
+            if nl == name.len() && eq_ci(&v.name[..nl], name) {
+                return Some((i, v.val_len as usize));
+            }
+        }
+    }
+    None
+}
+
+fn js_var_value(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (i, n) = js_get_var(name)?;
+    unsafe {
+        let v = &*core::ptr::addr_of!(JS_VARS).cast::<JsVar>().add(i);
+        let take = n.min(out.len());
+        out[..take].copy_from_slice(&v.val[..take]);
+        Some(take)
+    }
+}
+
+fn js_set_var(name: &[u8], val: &[u8]) {
+    if name.is_empty() || name.len() > 16 { return; }
+    unsafe {
+        if let Some((i, _)) = js_get_var(name) {
+            let v = &mut *core::ptr::addr_of_mut!(JS_VARS).cast::<JsVar>().add(i);
+            let n = val.len().min(JS_VAL_MAX);
+            v.val[..n].copy_from_slice(&val[..n]);
+            v.val_len = n as u8;
+            return;
+        }
+        let i = *core::ptr::addr_of!(NJVAR);
+        if i >= JS_VAR_MAX { return; }
+        let v = &mut *core::ptr::addr_of_mut!(JS_VARS).cast::<JsVar>().add(i);
+        v.name[..name.len()].copy_from_slice(name);
+        v.name_len = name.len() as u8;
+        let n = val.len().min(JS_VAL_MAX);
+        v.val[..n].copy_from_slice(&val[..n]);
+        v.val_len = n as u8;
+        *core::ptr::addr_of_mut!(NJVAR) = i + 1;
+    }
+}
+
+fn dom_find(name: &[u8]) -> Option<usize> {
+    unsafe {
+        let n = *core::ptr::addr_of!(NID);
+        for i in 0..n {
+            let d = &*core::ptr::addr_of!(IDS).cast::<DomId>().add(i);
+            let nl = d.name_len as usize;
+            if nl == name.len() && eq_ci(&d.name[..nl], name) { return Some(i); }
+        }
+    }
+    None
+}
+
+fn html_fragment(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < src.len() && n + 1 < out.len() {
+        match src[i] {
+            b'<' => {
+                let Some(k) = src[i..].iter().position(|c| *c == b'>') else { break };
+                i += k + 1;
+            }
+            b'&' => {
+                let before = n;
+                decode_entity(src, &mut i, out, &mut n);
+                if n == before { out[n] = b'&'; n += 1; }
+            }
+            b'\r' => i += 1,
+            c if c.is_ascii_whitespace() => {
+                if n > 0 && out[n - 1] != b' ' { out[n] = b' '; n += 1; }
+                i += 1;
+            }
+            c => { out[n] = c; n += 1; i += 1; }
+        }
+    }
+    out[n] = 0;
+    n
+}
+
+fn dom_replace(idx: usize, val: &[u8], as_html: bool) {
+    let mut buf = [0u8; 512];
+    let frag_len = if as_html { html_fragment(val, &mut buf) } else { 0 };
+    let text = if as_html { &buf[..frag_len] } else { val };
+    if text.len() >= TEXT_CAP { return; }
+    unsafe {
+        let tlen = *core::ptr::addr_of!(PAGE_TLEN);
+        let d = &*core::ptr::addr_of!(IDS).cast::<DomId>().add(idx);
+        let a = d.start as usize;
+        let b = (d.end as usize).min(tlen);
+        if b < a || b > tlen { return; }
+        let old = b - a;
+        let new = text.len();
+        if new > TEXT_CAP - (tlen - old) { return; }
+        let delta = new as isize - old as isize;
+
+        if delta != 0 {
+            let to = (b as isize + delta) as usize;
+            let count = tlen - b;
+            let text_src = core::ptr::addr_of!(TEXT).cast::<u8>().add(b);
+            let text_dst = core::ptr::addr_of_mut!(TEXT).cast::<u8>().add(to);
+            let style_src = core::ptr::addr_of!(STYLE).cast::<u8>().add(b);
+            let style_dst = core::ptr::addr_of_mut!(STYLE).cast::<u8>().add(to);
+            core::ptr::copy(text_src, text_dst, count);
+            core::ptr::copy(style_src, style_dst, count);
+        }
+        TEXT[a..a + new].copy_from_slice(text);
+        for k in a..a + new { STYLE[k] = 0; }
+        let nt = (tlen as isize + delta) as usize;
+        *core::ptr::addr_of_mut!(PAGE_TLEN) = nt;
+
+        let ni = *core::ptr::addr_of!(NID);
+        for k in 0..ni {
+            let e = &mut *core::ptr::addr_of_mut!(IDS).cast::<DomId>().add(k);
+            let (s0, e0) = (e.start as usize, e.end as usize);
+            if k == idx {
+                e.end = (a + new) as u16;
+            } else if s0 >= b {
+                e.start = (s0 as isize + delta) as u16;
+                e.end = (e0 as isize + delta) as u16;
+            } else if e0 > a {
+                e.end = a as u16;
+            }
+        }
+        let ns = *core::ptr::addr_of!(NSPAN);
+        for k in 0..ns as usize {
+            let p = core::ptr::addr_of_mut!(SPANS).cast::<(u16, u16, u8)>().add(k);
+            let (s0, e0, li) = *p;
+            let (s0, e0) = (s0 as usize, e0 as usize);
+            if s0 >= b {
+                *p = ((s0 as isize + delta) as u16, (e0 as isize + delta) as u16, li);
+            } else if e0 > a {
+                *p = (s0 as u16, (a + new) as u16, li);
+            }
+        }
+    }
+}
+
+fn dom_style_range(idx: usize, color: u32, bg: u32, bold: bool, underline: bool) {
+    unsafe {
+        let tlen = *core::ptr::addr_of!(PAGE_TLEN);
+        let d = &*core::ptr::addr_of!(IDS).cast::<DomId>().add(idx);
+        let a = d.start as usize;
+        let b = (d.end as usize).min(tlen);
+        for i in a..b {
+            let mut st = style_of(STYLE[i]);
+            if color != 0 { st.color = color; }
+            if bg != 0 { st.bg = bg; }
+            st.bold |= bold;
+            st.underline |= underline;
+            STYLE[i] = intern_style(st);
+        }
+    }
+}
+
+fn js_write_text(val: &[u8]) {
+    let mut buf = [0u8; 512];
+    let n = html_fragment(val, &mut buf);
+    let s = &buf[..n];
+    unsafe {
+        let n = *core::ptr::addr_of!(PAGE_TLEN);
+        let take = s.len().min(TEXT_CAP - n);
+        TEXT[n..n + take].copy_from_slice(&s[..take]);
+        for i in n..n + take { STYLE[i] = 0; }
+        *core::ptr::addr_of_mut!(PAGE_TLEN) = n + take;
+    }
+}
+
+fn js_term(src: &[u8], out: &mut [u8]) -> Option<usize> {
+    let t = trim_ws(src);
+    if t.is_empty() { return None; }
+    if t[0] == b'"' || t[0] == b'\'' {
+        let q = t[0];
+        let mut n = 0;
+        let mut i = 1;
+        while i < t.len() && t[i] != q {
+            if t[i] == b'\\' && i + 1 < t.len() {
+                i += 1;
+                let c = match t[i] {
+                    b'n' => b'\n', b't' => b'\t', b'r' => b'\r', x => x,
+                };
+                if n < out.len() { out[n] = c; n += 1; }
+                i += 1;
+                continue;
+            }
+            if n < out.len() { out[n] = t[i]; n += 1; }
+            i += 1;
+        }
+        return Some(n);
+    }
+    if t[0].is_ascii_digit() || t[0] == b'-' {
+        let n = t.len().min(out.len());
+        out[..n].copy_from_slice(&t[..n]);
+        return Some(n);
+    }
+    if let Some(n) = js_var_value(t, out) { return Some(n); }
+    /* A read of an element's text is common enough to support: it makes
+     * `var s = document.getElementById("x").textContent` useful. */
+    if starts_ci(t, b"document.getElementById(") {
+        if let Some(id) = js_id_arg(t) {
+            if let Some(i) = dom_find(id) {
+                unsafe {
+                    let d = &*core::ptr::addr_of!(IDS).cast::<DomId>().add(i);
+                    let a = d.start as usize;
+                    let b = (d.end as usize).min(*core::ptr::addr_of!(PAGE_TLEN));
+                    let n = (b - a).min(out.len());
+                    out[..n].copy_from_slice(&TEXT[a..a + n]);
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn js_id_arg(t: &[u8]) -> Option<&[u8]> {
+    let mut i = t.iter().position(|c| *c == b'(')? + 1;
+    while i < t.len() && t[i].is_ascii_whitespace() { i += 1; }
+    let q = *t.get(i)?;
+    if q != b'"' && q != b'\'' { return None; }
+    i += 1;
+    let a = i;
+    while i < t.len() && t[i] != q { i += 1; }
+    if i >= t.len() { None } else { Some(&t[a..i]) }
+}
+
+fn js_expr(src: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut parts: [[u8; JS_VAL_MAX]; 8] = [[0; JS_VAL_MAX]; 8];
+    let mut lens = [0usize; 8];
+    let mut count = 0;
+    let mut start = 0;
+    let mut quote = 0u8;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i <= src.len() {
+        let c = if i < src.len() { src[i] } else { b'+' };
+        if quote != 0 {
+            if c == quote && (i == 0 || src[i - 1] != b'\\') { quote = 0; }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+        } else if c == b'+' && depth == 0 && count < parts.len() {
+            let v = js_term(&src[start..i], &mut parts[count])?;
+            lens[count] = v;
+            count += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if count == 0 {
+        let n = js_term(src, out)?;
+        return Some(n);
+    }
+    let mut total = 0usize;
+    let mut number = true;
+    for k in 0..count {
+        total += lens[k];
+        if parts[k][..lens[k]].iter().any(|c| !c.is_ascii_digit() && *c != b'-') {
+            number = false;
+        }
+    }
+    if number {
+        let mut sum: i32 = 0;
+        for k in 0..count {
+            let v = core::str::from_utf8(&parts[k][..lens[k]]).ok()?.parse::<i32>().ok()?;
+            sum = sum.saturating_add(v);
+        }
+        let mut d = [0u8; 12];
+        let n = {
+            let mut k = 0;
+            let neg = sum < 0;
+            let mut v = if neg { -sum } else { sum } as u32;
+            if neg { d[k] = b'-'; k += 1; }
+            let mut tmp = [0u8; 10];
+            let mut t = 0;
+            if v == 0 { tmp[t] = b'0'; t += 1; }
+            while v > 0 { tmp[t] = b'0' + (v % 10) as u8; v /= 10; t += 1; }
+            while t > 0 { t -= 1; d[k] = tmp[t]; k += 1; }
+            k
+        };
+        out[..n].copy_from_slice(&d[..n]);
+        return Some(n);
+    }
+    if total > out.len() { return None; }
+    let mut n = 0;
+    for k in 0..count {
+        out[n..n + lens[k]].copy_from_slice(&parts[k][..lens[k]]);
+        n += lens[k];
+    }
+    Some(n)
+}
+
+fn js_assign(lhs: &[u8], val: &[u8], w: &mut wm::Win, p: &mut Page) {
+    let lhs = trim_ws(lhs);
+    if lhs.is_empty() { return; }
+    if eq_ci(lhs, b"document.title") {
+        w.set_title(core::str::from_utf8(val).unwrap_or(""));
+        return;
+    }
+    if starts_ci(lhs, b"document.body.style.") {
+        let prop = &lhs[b"document.body.style.".len()..];
+        unsafe {
+            let tlen = *core::ptr::addr_of!(PAGE_TLEN);
+            let mut st = CssStyle::new();
+            if eq_ci(prop, b"color") { st.color = parse_color(val).unwrap_or(0); }
+            else if eq_ci(prop, b"backgroundColor") || eq_ci(prop, b"background-color") {
+                st.bg = parse_color(val).unwrap_or(0);
+            } else if eq_ci(prop, b"fontWeight") { st.bold = true; }
+            else { return; }
+            let sid = intern_style(st);
+            for i in 0..tlen { STYLE[i] = sid; }
+        }
+        return;
+    }
+    if starts_ci(lhs, b"document.getElementById(") {
+        let Some(id) = js_id_arg(lhs) else { return };
+        let Some(i) = dom_find(id) else { return };
+        let prop = lhs.iter().position(|c| *c == b')').map(|k| &lhs[k + 1..]).unwrap_or(b"");
+        let mut prop = trim_ws(prop);
+        while prop.first() == Some(&b'.') { prop = &prop[1..]; }
+        if eq_ci(prop, b"innerHTML") || eq_ci(prop, b"textContent") {
+            dom_replace(i, val, eq_ci(prop, b"innerHTML"));
+        } else if prop.starts_with(b"style.") {
+            let key = &prop[b"style.".len()..];
+            if eq_ci(key, b"color") {
+                dom_style_range(i, parse_color(val).unwrap_or(0), 0, false, false);
+            } else if eq_ci(key, b"backgroundColor") || eq_ci(key, b"background-color") {
+                dom_style_range(i, 0, parse_color(val).unwrap_or(0), false, false);
+            } else if eq_ci(key, b"fontWeight") {
+                dom_style_range(i, 0, 0, true, false);
+            } else if eq_ci(key, b"textDecoration") || eq_ci(key, b"text-decoration") {
+                dom_style_range(i, 0, 0, false, true);
+            }
+        }
+        return;
+    }
+    js_set_var(lhs, val);
+    let _ = p;
+}
+
+fn js_statement(s: &[u8], w: &mut wm::Win, p: &mut Page) {
+    let mut s = trim_ws(s);
+    if s.starts_with(b"//") { return; }
+    if s.starts_with(b"/*") {
+        let Some(end) = s.windows(2).position(|x| x == b"*/") else { return };
+        s = trim_ws(&s[end + 2..]);
+    }
+    if s.starts_with(b"var ") { s = trim_ws(&s[4..]); }
+    if s.is_empty() { return; }
+
+    if let Some(rest) = s.strip_prefix(b"alert(").or_else(|| s.strip_prefix(b"console.log(")) {
+        let arg = rest.strip_suffix(b")").unwrap_or(rest);
+        let mut v = [0u8; JS_VAL_MAX];
+        if let Some(n) = js_expr(arg, &mut v) {
+            let mut line = [0u8; JS_VAL_MAX + 16];
+            let k = copy_str(&mut line, "[WEB] js: ");
+            line[k..k + n].copy_from_slice(&v[..n]);
+            line[k + n] = b'\n';
+            sys::write(&line[..k + n + 1]);
+        }
+        return;
+    }
+    if let Some(rest) = s.strip_prefix(b"document.write(") {
+        let arg = rest.strip_suffix(b")").unwrap_or(rest);
+        let mut v = [0u8; JS_VAL_MAX];
+        if let Some(n) = js_expr(arg, &mut v) {
+            js_write_text(&v[..n]);
+            p.detail_len = copy_str(&mut p.detail, "script ran");
+        }
+        return;
+    }
+
+    let mut quote = 0u8;
+    let mut depth = 0i32;
+    let mut eq = None;
+    for (i, &c) in s.iter().enumerate() {
+        if quote != 0 {
+            if c == quote && (i == 0 || s[i - 1] != b'\\') { quote = 0; }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+        } else if c == b'=' && depth == 0 {
+            eq = Some(i);
+            break;
+        }
+    }
+    let Some(at) = eq else { return };
+    let mut v = [0u8; JS_VAL_MAX];
+    if let Some(n) = js_expr(&s[at + 1..], &mut v) {
+        js_assign(&s[..at], &v[..n], w, p);
+    }
+}
+
+fn run_js(w: &mut wm::Win, p: &mut Page) {
+    unsafe {
+        let n = *core::ptr::addr_of!(JS_LEN);
+        if n == 0 { return; }
+        let mut i = 0;
+        let mut start = 0;
+        let mut quote = 0u8;
+        let mut depth = 0i32;
+        while i <= n {
+            let c = if i < n { JS_SRC[i] } else { b';' };
+            if quote != 0 {
+                if c == quote && (i == 0 || JS_SRC[i - 1] != b'\\') { quote = 0; }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+            } else if (c == b';' || c == b'\n') && depth == 0 {
+                js_statement(&JS_SRC[start..i], w, p);
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
 }
 
 /* ---- geometry ---------------------------------------------------------- */
@@ -2107,9 +3097,19 @@ pub extern "C" fn _start() -> ! {
                             let (s, len) = lines()[idx];
                             if let Some(li) = link_at(m.x, s, len) {
                                 let u = link_url(li as usize);
-                                let text = core::str::from_utf8(u).unwrap_or("");
-                                if u.starts_with(b"about:") {
-                                    tlen = copy_str(&mut target, text);
+                                let href_text = core::str::from_utf8(u).unwrap_or("");
+                                if u.starts_with(b"javascript:") {
+                                    /* A javascript: href is code, not an
+                                     * address: run it against the page that
+                                     * is already on screen, then relayout. */
+                                    js_statement(&u[11..], &mut win, &mut p);
+                                    unsafe {
+                                        let tl = *core::ptr::addr_of!(PAGE_TLEN);
+                                        p.nlines = wrap(&win, &text()[..tl], body_w());
+                                    }
+                                    p.status = ui::l("脚本已运行", "Script ran");
+                                } else if u.starts_with(b"about:") {
+                                    tlen = copy_str(&mut target, href_text);
                                 } else {
                                     /* Resolved against the page on screen:
                                      * "docs/x.html" belongs to the site that
@@ -2123,13 +3123,11 @@ pub extern "C" fn _start() -> ! {
                                     } else {
                                         core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("")
                                     };
-                                    tlen = resolve_url(base, text, &mut target).unwrap_or(0);
-                                    /* A link this browser cannot fetch
-                                     * (mailto:, javascript:, ftp: ...) is not
-                                     * a dead link: say why nothing happened
-                                     * instead of leaving the row looking
-                                     * broken. */
-                                    if tlen == 0 && scheme_of(text).is_some() {
+                                    tlen = resolve_url(base, href_text, &mut target).unwrap_or(0);                                    /* A link this browser cannot fetch
+                                     * (mailto:, ftp: ...) is not a dead link:
+                                     * say why nothing happened instead of
+                                     * leaving the row looking broken. */
+                                    if tlen == 0 && scheme_of(href_text).is_some() {
                                         p.status = ui::l(
                                             "此链接的协议不受支持（只支持 http / https / about）",
                                             "Link scheme not supported (http / https / about only)",

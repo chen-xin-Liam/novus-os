@@ -16,8 +16,16 @@ INT32 tls_p256_ecdsa_verify(const UINT8 qx[32], const UINT8 qy[32],
                             const UINT8 r[32], const UINT8 s[32],
                             const UINT8 hash[32]);
 
-/* ECDHE key pair and shared secret (RFC 8422 named_curve secp256r1).
- * Both take/return big-endian 32-byte scalars and coordinates. */
+/* TLS 1.2 ECDHE support. The private scalar is a 32-byte big-endian value;
+ * out receives an uncompressed point (0x04 || X || Y). Shared output is the
+ * X coordinate, the TLS premaster secret. Returns 0 or -1. */
+void tls_p256_public(const UINT8 priv[32], UINT8 out[65]);
+INT32 tls_p256_shared(const UINT8 priv[32], const UINT8 peer[65],
+                      UINT8 out[32]);
+
+/* Split-coordinate view of the same ECDHE primitives (RFC 8422
+ * named_curve secp256r1); callers that already hold X and Y separately use
+ * these. Returns 0 or -1. */
 INT32 tls_p256_pubkey(const UINT8 priv[32], UINT8 qx[32], UINT8 qy[32]);
 INT32 tls_p256_ecdh(const UINT8 priv[32], const UINT8 peer_x[32],
                     const UINT8 peer_y[32], UINT8 out_x[32]);

@@ -39,6 +39,10 @@ static UINT32 g_tx_seq;  /* sequence number of g_tx[0]; lets a retransmit skip
 static UINT32 g_rxlen;
 static UINT8  g_tx[NET_TCP_TX_CAP];
 static UINT8  g_rx[NET_TCP_RX_CAP];
+/* Each open gets a fresh 4-tuple (see tcp_ident below). Reusing the port and ISN
+ * after a TLS fallback made the second SYN collide with the just-closed
+ * connection's TIME_WAIT entry, so the handshake sat in WAIT until the caller
+ * timed out. */
 
 int          net_tcp_phase(void) { return (int)g_phase; }
 UINT32       net_tcp_rx_len(void) { return g_rxlen; }

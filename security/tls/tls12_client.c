@@ -413,8 +413,7 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     UINT8 pre_master[32];
     UINT8 base[32];
     UINT8 peer_pub[65];
-    UINT16 curven = 0;
-    x509_der_t certs[4];
+    UINT16 curven = 0;    x509_der_t certs[4];
     UINT32 chlen, mlen, i, ncerts = 0, siglen, sigalg, leaf_len;
     UINT8 tag;
     const UINT8 *body;
@@ -547,8 +546,7 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
             /* secp256r1: only the uncompressed encoding (RFC 8422 5.4). */
             if (pklen != 65u || body[4] != 4u) return -1;
             __builtin_memcpy(peer_pub, body + 4, 65);
-        }
-        i = 4u + pklen;
+        }        i = 4u + pklen;
         sigalg = rd16(body + i);
         i += 2;
         siglen = rd16(body + i);
@@ -636,8 +634,7 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     } else if (tls_p256_ecdh(c->priv256, peer_pub + 1, peer_pub + 33,
                              pre_master) != 0) {
         DBG("p256 ecdh FAIL");
-        return -1;
-    }
+        return -1;    }
     derive_keys(c, pre_master);
 
     /* ServerHelloDone */

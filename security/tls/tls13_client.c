@@ -54,6 +54,7 @@ extern void kputs_hex(unsigned long long v);
 #endif
 
 #define HS_CCS 20
+#define HS_ALERT 21
 #define HS_HANDSHAKE 22
 #define HS_APP 23
 
@@ -313,7 +314,13 @@ static int handle_msg(tls13_client_t *c, const UINT8 *msg, UINT32 total) {
 
     if (type == TLS13_HS_SERVER_HELLO) {
         UINT8 server_pub[32], shared[32], base[32];
-        if (tls13_parse_serverhello(msg, total, &c->suite, server_pub) != 0) {
+        int shrc = tls13_parse_serverhello(msg, total, &c->suite, server_pub);
+
+        if (shrc == -2) {
+            KLOG("[TLS13] peer selected TLS1.2\n");
+            return -2;
+        }
+        if (shrc != 0) {
             DBG("SH parse fail");
             KLOG("[TLS13] ServerHello parse fail\n");
             return -1;
@@ -484,6 +491,13 @@ static int tls13_connect_common(tls13_client_t *c, const char *host, tls_io_t io
             __builtin_memcpy(c->hsbuf + c->hslen, g_pt, ptlen);
             c->hslen += ptlen;
         } else {
+            if (type == HS_ALERT && plen >= 2u) {
+                KPUTS("[TLS13] alert ");
+                KPUTS_HEX((UINT64)g_pl[0]);
+                KPUTS(" ");
+                KPUTS_HEX((UINT64)g_pl[1]);
+                KPUTS("\n");
+            }
             DBG("unexpected record type=%u b0=%02x b1=%02x", (unsigned)type,
                 plen > 0 ? g_pl[0] : 0, plen > 1 ? g_pl[1] : 0);
             return -1;
@@ -491,11 +505,16 @@ static int tls13_connect_common(tls13_client_t *c, const char *host, tls_io_t io
         while (c->hslen >= 4) {
             UINT32 bl = rd24(c->hsbuf + 1);
             if (4 + bl > c->hslen) break;
-            if (handle_msg(c, c->hsbuf, 4 + bl) != 0) {
-                KLOG("[TLS13] handle_msg fail (msgtype=");
-                KLOG_HEX((UINT64)c->hsbuf[0]);
-                KLOG(")\n");
-                return -1;
+            {
+                int hrc = handle_msg(c, c->hsbuf, 4 + bl);
+
+                if (hrc == -2) return -2; /* TLS 1.2 was negotiated */
+                if (hrc != 0) {
+                    KLOG("[TLS13] handle_msg fail (msgtype=");
+                    KLOG_HEX((UINT64)c->hsbuf[0]);
+                    KLOG(")\n");
+                    return -1;
+                }
             }
             {
                 UINT32 mv = c->hslen - (4 + bl);

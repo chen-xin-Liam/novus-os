@@ -17,6 +17,9 @@ static const UINT8 GX_BE[32] = {
 static const UINT8 GY_BE[32] = {
     0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,
     0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5};
+static const UINT8 B_BE[32] = {
+    0x5a,0xc6,0x35,0xd8,0xaa,0x3a,0x93,0xe7,0xb3,0xeb,0xbd,0x55,0x76,0x98,0x86,0xbc,
+    0x65,0x1d,0x06,0xb0,0xcc,0x53,0xb0,0xf6,0x3b,0xce,0x3c,0x3e,0x27,0xd2,0x60,0x4b};
 
 static UINT64 PG[4], NG[4], GX[4], GY[4], PM2[4], NM2[4];
 static int g_ready;
@@ -28,6 +31,33 @@ static void be4(const UINT8 *be, UINT64 *v) {
         int pos = 31 - i; /* i-th from LSB */
         v[i >> 3] |= (UINT64)be[pos] << (8 * (i & 7));
     }
+}
+
+static void to_be4(const UINT64 *v, UINT8 *be) {
+    int i;
+    for (i = 0; i < 32; i++) {
+        be[31 - i] = (UINT8)(v[i >> 3] >> (8 * (i & 7)));
+    }
+}
+
+static int cmp4(const UINT64 *a, const UINT64 *b);
+
+/* A fresh 256-bit random scalar can be a few multiples of n. Fold it into
+ * [1,n-1]; the same reduction is used for ECDSA nonce handling elsewhere. */
+static void clamp_scalar(UINT64 k[4]) {
+    UINT64 zero[4] = {0, 0, 0, 0};
+    int guard;
+    if (cmp4(k, zero) == 0) { k[0] = 1; return; }
+    for (guard = 0; guard < 4 && cmp4(k, NG) >= 0; guard++) {
+        UINT64 borrow = 0;
+        int i;
+        for (i = 0; i < 4; i++) {
+            __uint128_t d = (__uint128_t)k[i] - NG[i] - borrow;
+            k[i] = (UINT64)d;
+            borrow = (UINT64)((d >> 64) & 1);
+        }
+    }
+    if (cmp4(k, zero) == 0) k[0] = 1;
 }
 
 static void load_consts(void) {
@@ -348,60 +378,98 @@ INT32 tls_p256_ecdsa_verify(const UINT8 qx_be[32], const UINT8 qy_be[32],
  * predates X25519 - an OpenSSL 1.0.x edge, which is exactly the kind that also
  * refuses TLS 1.3 with a protocol_version alert - then had no group in common
  * and answered with a handshake_failure alert before sending any ServerHello.
- * These two entry points reuse the ladder below: P-256 key generation and the
- * ECDH shared secret (the x coordinate of d*Q, which is what RFC 8422 puts in
- * the pre-master secret).
+ * tls_p256_public/shared implement P-256 key generation and the ECDH shared
+ * secret (the x coordinate of d*Q, which is what RFC 8422 puts in the
+ * pre-master secret). tls_p256_pubkey/ecdh are the split-coordinate wrappers
+ * the TLS 1.2 client and the host test vectors already call.
  */
 
-static void be4_out(const UINT64 *v, UINT8 *be) {
-    int i;
-    for (i = 0; i < 32; i++) {
-        int pos = 31 - i;
-        be[pos] = (UINT8)((v[i >> 3] >> (8 * (i & 7))) & 0xFFu);
-    }
-}
-
-INT32 tls_p256_pubkey(const UINT8 priv_be[32], UINT8 qx_be[32], UINT8 qy_be[32]) {
+void tls_p256_public(const UINT8 priv[32], UINT8 out[65]) {
     UINT64 k[4];
     fe_t gx, gy, ax, ay;
     jac_t r;
-    int inf;
+    int inf, i;
 
     load_consts();
-    be4(priv_be, k);
-    if ((k[0] | k[1] | k[2] | k[3]) == 0u) return -1;
-    if (cmp4(k, NG) >= 0) return -1;
+    be4(priv, k);
+    clamp_scalar(k);
     be4(GX_BE, gx.v);
     be4(GY_BE, gy.v);
     scalar_mult(&r, k, &gx, &gy);
     jac_to_affine(&ax, &ay, &r, &inf);
+    out[0] = 0x04u;
+    if (inf) {
+        for (i = 0; i < 32; i++) out[1 + i] = 0;
+        for (i = 0; i < 32; i++) out[33 + i] = 0;
+        return;
+    }
+    to_be4(ax.v, out + 1);
+    to_be4(ay.v, out + 33);
+}
+
+INT32 tls_p256_shared(const UINT8 priv[32], const UINT8 peer[65],
+                      UINT8 out[32]) {
+    UINT64 k[4];
+    fe_t x, y, y2, x2, x3, three, tx, b, rhs;
+    jac_t r;
+    fe_t ax, ay;
+    int inf, i;
+
+    if (peer[0] != 0x04u) return -1;
+    load_consts();
+    be4(peer + 1, x.v);
+    be4(peer + 33, y.v);
+    /* Reject a point outside the curve before doing a scalar multiply: a
+     * hostile peer key would otherwise steer the premaster to a value it
+     * alone knows how to interpret. */
+    fe_sq(&y2, &y);
+    fe_sq(&x2, &x);
+    fe_mul(&x3, &x2, &x);
+    three.v[0] = 3; three.v[1] = three.v[2] = three.v[3] = 0;
+    fe_mul(&tx, &three, &x);
+    fe_sub(&rhs, &x3, &tx);
+    be4(B_BE, b.v);
+    fe_add(&rhs, &rhs, &b);
+    for (i = 0; i < 4; i++) {
+        if (y2.v[i] != rhs.v[i]) return -1;
+    }
+    if (fe_is_zero(&x) && fe_is_zero(&y)) return -1;
+
+    be4(priv, k);
+    clamp_scalar(k);
+    scalar_mult(&r, k, &x, &y);
+    jac_to_affine(&ax, &ay, &r, &inf);
     if (inf) return -1;
-    be4_out(ax.v, qx_be);
-    be4_out(ay.v, qy_be);
+    to_be4(ax.v, out);
+    return 0;
+}
+
+INT32 tls_p256_pubkey(const UINT8 priv_be[32], UINT8 qx_be[32], UINT8 qy_be[32]) {
+    UINT64 k[4];
+    UINT8 pt[65];
+    int i, zero = 1;
+
+    /* The split view refuses the scalars a caller could hand it by mistake;
+     * tls_p256_public folds them for its own random-scalar use. */
+    load_consts();
+    be4(priv_be, k);
+    if ((k[0] | k[1] | k[2] | k[3]) == 0u) return -1;
+    if (cmp4(k, NG) >= 0) return -1;
+    tls_p256_public(priv_be, pt);
+    for (i = 1; i < 65; i++) if (pt[i] != 0u) { zero = 0; break; }
+    if (zero) return -1;
+    for (i = 0; i < 32; i++) qx_be[i] = pt[1 + i];
+    for (i = 0; i < 32; i++) qy_be[i] = pt[33 + i];
     return 0;
 }
 
 INT32 tls_p256_ecdh(const UINT8 priv_be[32], const UINT8 peer_x_be[32],
                     const UINT8 peer_y_be[32], UINT8 out_x_be[32]) {
-    UINT64 k[4];
-    fe_t px, py, ax, ay;
-    jac_t r;
-    int inf;
+    UINT8 pt[65];
+    int i;
 
-    load_consts();
-    be4(priv_be, k);
-    if ((k[0] | k[1] | k[2] | k[3]) == 0u || cmp4(k, NG) >= 0) return -1;
-    /* The peer point is signed by the ServerKeyExchange signature covering
-     * these exact bytes, so it is authentic. What still has to be refused is an
-     * encoding that would run the ladder on garbage: non-canonical coordinates
-     * or the identity. */
-    be4(peer_x_be, px.v);
-    be4(peer_y_be, py.v);
-    if (cmp4(px.v, PG) >= 0 || cmp4(py.v, PG) >= 0) return -1;
-    if (fe_is_zero(&px) && fe_is_zero(&py)) return -1;
-    scalar_mult(&r, k, &px, &py);
-    jac_to_affine(&ax, &ay, &r, &inf);
-    if (inf) return -1;
-    be4_out(ax.v, out_x_be);
-    return 0;
+    pt[0] = 0x04u;
+    for (i = 0; i < 32; i++) pt[1 + i] = peer_x_be[i];
+    for (i = 0; i < 32; i++) pt[33 + i] = peer_y_be[i];
+    return tls_p256_shared(priv_be, pt, out_x_be);
 }

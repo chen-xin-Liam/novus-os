@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -76,6 +77,18 @@ REQUIRED_PYTHON = (
 )
 
 
+def host_bash() -> str:
+    """The bash the shell cases are run with.
+
+    A bare "bash" is not enough on Windows: the name is also an App Execution
+    alias that starts WSL, and a machine without a distro gets a stub that
+    exits 1 before it runs anything. Resolving the real interpreter from PATH
+    (MSYS bash here) keeps every case from "failing" for the launcher's sake.
+    """
+    found = shutil.which("bash")
+    return found if found else "bash"
+
+
 def suite(root: Path) -> list[tuple[str, list[str]]]:
     scripts = root / "scripts"
     missing = [name for name in REQUIRED_SHELL + REQUIRED_PYTHON
@@ -84,7 +97,8 @@ def suite(root: Path) -> list[tuple[str, list[str]]]:
         raise RuntimeError("missing required host tests: " + ", ".join(missing))
     names = REQUIRED_SHELL + tuple(name for name in OPTIONAL_SHELL
                                    if (scripts / name).is_file())
-    return [(name, ["bash", f"scripts/{name}"]) for name in names] + [
+    bash = host_bash()
+    return [(name, [bash, f"scripts/{name}"]) for name in names] + [
         ("python-unittest", [sys.executable, "-m", "unittest", "discover",
                              "-s", "scripts", "-p", "*_test.py"]),
     ]
