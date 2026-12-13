@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, launch, openwith, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, launch, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -164,6 +164,13 @@ struct State {
      * live root and the session come up around the desktop start; a file
      * manager opened in that window must not stay stuck on an error. */
     retry_ticks: u16,
+    /* The address bar is an input field, not a label: clicking it starts an
+     * edit seeded with the current path and select-all (typing replaces it),
+     * Backspace deletes a character instead of going Up, Enter navigates to
+     * whatever was typed. The rules live in `pathbar` so the host tests can
+     * compile them. */
+    pbar: pathbar::Bar,
+    pbar_focus: bool,
 }
 
 impl State {
@@ -341,6 +348,8 @@ impl State {
     fn apply(&mut self, v: View, port: u64) {
         self.filter_len = 0;
         self.filter_focus = false;
+        self.pbar_focus = false;
+        self.pbar.clear();
         self.disk = v.disk;
         self.dir = v.dir;
         if v.disk {
@@ -685,6 +694,71 @@ impl State {
             SORT_TYPE => "按类型排序",
             _ => "按名称排序",
         };
+    }
+
+    /// The address bar has focus. Backspace edits (it must NOT run `up()`:
+    /// that is what made it feel like a label with a trap in it), Enter
+    /// navigates, Esc puts the field back as it was.
+    fn path_key(&mut self, key: u32, port: u64) {
+        match key {
+            KEY_ESC => {
+                self.pbar.clear();
+                self.pbar_focus = false;
+                self.status = "已放弃输入路径";
+            }
+            KEY_ENTER => self.path_commit(port),
+            KEY_BACK => {
+                if self.pbar.back() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_DELETE => {
+                if self.pbar.del() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            _ => {
+                let Some(c) = char::from_u32(key) else { return };
+                if c.is_control() {
+                    return;
+                }
+                let mut enc = [0u8; 4];
+                let bytes = c.encode_utf8(&mut enc);
+
+                if !self.pbar.insert(bytes) {
+                    self.status = "路径太长，最多 127 字节";
+                }
+            }
+        }
+    }
+
+    /// Take what was typed into the address bar to the file system. The
+    /// target has to exist and be a directory: a typo must say so instead of
+    /// showing an empty list as if the directory existed.
+    fn path_commit(&mut self, port: u64) {
+        let cur = if self.disk { self.path() } else { "/" };
+        let mut p = [0u8; PATH_CAP];
+        let Some(n) = pathbar::resolve(cur, self.pbar.text(), &mut p) else {
+            self.status = "路径为空或含非法字符";
+            return;
+        };
+        let Ok(target) = core::str::from_utf8(&p[..n]) else {
+            self.status = "路径不是有效的 UTF-8";
+            return;
+        };
+        match fs::stat(target) {
+            Some(st) if st.mode == fs::MODE_DIR => {
+                self.pbar_focus = false;
+                self.pbar.clear();
+                self.go(View::disk_path(p, n), port);
+            }
+            Some(_) => {
+                /* A file, not a folder: say which, the user may have opened
+                 * by habit and only the last segment is wrong. */
+                self.status = "这是一个文件，不是文件夹";
+            }
+            None => self.status = "没有这个目录",
+        }
     }
 
     fn search_key(&mut self, key: u32) {
@@ -1296,6 +1370,7 @@ enum Hit {
     Btn(u8),
     Cmd(usize),
     Search,
+    Addr,
     Row(usize),
     Nav(usize),
 }
@@ -1313,6 +1388,11 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
     }
     if inside(search_rect(), x, y) {
         return Hit::Search;
+    }
+    /* The address field. It is painted like an input box, so it has to be
+     * one: clicking here starts an edit of the current path. */
+    if inside((addr_x(), ui::px(8), addr_w(), ui::px(BTN_H)), x, y) {
+        return Hit::Addr;
     }
     for i in 0..NAV_COUNT {
         if inside(nav_rect(i), x, y) {
@@ -1367,12 +1447,28 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
                labels[i as usize]);
     }
 
-    /* Address bar: the full path, with the current segment in accent. */
+    /* Address bar: the full path, with the current segment in accent. While
+     * it is being edited it shows what was typed and a caret, and the frame
+     * takes the accent colour the same way the search field does. */
     w.round_fill(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
                  ui::px(6) as u8, ui::bg());
     w.round_frame(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
-                  ui::px(6) as u8, ui::line());
-    {
+                  ui::px(6) as u8,
+                  if st.pbar_focus { accent } else { ui::line() });
+    if st.pbar_focus {
+        let t = st.pbar.text();
+        let tx = addr_x() + ui::px(8);
+
+        w.text(tx, ui::px(13), ui::text(), ui::fit(t, addr_w() - ui::px(16)));
+        if !st.pbar.select_all() {
+            let cx = tx + ui::width(t);
+            let cw = ui::char_adv('M');
+
+            if cx + cw < addr_x() + addr_w() - ui::px(6) {
+                w.fill(cx, ui::px(13), cw, 13, accent);
+            }
+        }
+    } else {
         let mut ab = ui::Buf::new();
 
         if st.disk {
@@ -1733,6 +1829,8 @@ pub extern "C" fn _start() -> ! {
         modal_name: [0; 57],
         modal_name_len: 0,
         retry_ticks: 0,
+        pbar: pathbar::Bar::new(),
+        pbar_focus: false,
     };
 
     if !st.reload(sys_port) {
@@ -1752,6 +1850,8 @@ pub extern "C" fn _start() -> ! {
                         st.modal_key(k, sys_port);
                     } else if st.filter_focus {
                         st.search_key(k);
+                    } else if st.pbar_focus {
+                        st.path_key(k, sys_port);
                     } else {
                         match k {
                             KEY_UP => {
@@ -1837,6 +1937,7 @@ pub extern "C" fn _start() -> ! {
                         Hit::Nav(i) => (-1, i as i8, -1, -1),
                         Hit::Row(i) => (-1, -1, i as i8, -1),
                         Hit::None => (-1, -1, -1, -1),
+                        Hit::Addr => (-1, -1, -1, -1),
                     };
 
                     if hb != st.hover_btn
@@ -1861,6 +1962,9 @@ pub extern "C" fn _start() -> ! {
                     if !matches!(hit, Hit::Search) {
                         st.filter_focus = false;
                     }
+                    if !matches!(hit, Hit::Addr) {
+                        st.pbar_focus = false;
+                    }
                     match hit {
                         Hit::Btn(i) => match i {
                             0 => st.back(sys_port),
@@ -1880,6 +1984,23 @@ pub extern "C" fn _start() -> ! {
                         },
                         Hit::Search => {
                             st.filter_focus = true;
+                        }
+                        Hit::Addr => {
+                            /* Copy first: `st.path()` borrows the state that
+                             * `st.pbar.start()` has to mutate. */
+                            let mut cur = [0u8; PATH_CAP];
+                            let n = if st.disk { st.path_len.min(PATH_CAP - 1) } else { 0 };
+
+                            if n > 0 {
+                                cur[..n].copy_from_slice(&st.path[..n]);
+                            } else {
+                                cur[0] = b'/';
+                            }
+                            let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
+
+                            st.pbar.start(cur);
+                            st.pbar_focus = true;
+                            st.status = "输入路径后按 Enter";
                         }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {
