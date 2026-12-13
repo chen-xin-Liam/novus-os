@@ -122,10 +122,52 @@ static void refresh(void) {
   g_ime.sel = 0;
 }
 
+/* Where nd_ime_draw() would put the popup for the current caret, in screen
+ * coordinates. The geometry has to match draw_popup() exactly, or the repaint
+ * rectangle and the painted popup drift apart. */
+static void clamp_popup(nd_surface_t *s, INT32 *bx, INT32 *by);
+
+/* draw_popup() also paints a drop shadow that spreads outside the box, so the
+ * rectangle to repaint is the box grown by that spread on every side; damaging
+ * the box alone would leave a ring of shadow behind once the popup goes away. */
+#define POPUP_SPREAD 8
+
+static nd_rect_t popup_visual(INT32 bx, INT32 by) {
+  return nd_rect(bx - POPUP_SPREAD, by - POPUP_SPREAD,
+                 236 + POPUP_SPREAD * 2, 52 + POPUP_SPREAD * 2);
+}
+
+static nd_rect_t popup_target(void) {
+  ng_ctx_t   *ctx = ng_ctx_get();
+  nd_rect_t  caret;
+  INT32      bx;
+  INT32      by;
+
+  if (ctx == 0 || ctx->surf == 0 || !ng_focus_caret(&caret)) {
+    return nd_rect(0, 0, 0, 0);
+  }
+  bx = caret.x - 6;
+  by = caret.y + 24;
+  if (by + 52 > (INT32)ctx->surf->h - 8) {
+    by = caret.y - 52 - 8;
+  }
+  clamp_popup(ctx->surf, &bx, &by);
+  return popup_visual(bx, by);
+}
+
+/* Anything that changes the composition has to repaint the candidate window.
+ * The first version only damaged the box the popup had already been painted
+ * into, and the popup is drawn on top of the caret's widget - not inside it -
+ * so the one repaint a keystroke triggers (the text box's own rectangle)
+ * never covered a single popup pixel. In a window the WM repaints the whole
+ * client, which hid the bug; in the shell's cards the field is the whole
+ * damage region, so pinyin typed there produced no composing text and no
+ * candidates at all. Damage the place the popup belongs, every time. */
 static void damage_popup(void) {
   if (g_ime.drawn) {
-    ng_damage(g_ime.box);
+    ng_damage(popup_visual(g_ime.box.x, g_ime.box.y));
   }
+  ng_damage(popup_target());
 }
 
 /* Finish the composition and hand back the selected codepoint (0 when the
@@ -295,9 +337,6 @@ int nd_ime_key(void *editw, UINT32 key) {
   consumed = ime_step(key, &cp);
   if (consumed && cp != 0u) {
     (void)ng_edit_insert_cp(edit, cp);
-  }
-  if (consumed) {
-    ng_damage(nd_rect(0, 0, 0, 0)); /* force the caret to repaint */
   }
   return consumed;
 }

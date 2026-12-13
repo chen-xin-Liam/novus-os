@@ -980,8 +980,15 @@ int ng_edit_insert_cp(ng_widget_t *w, UINT32 cp) {
     return 0;
   }
   off = w->u.edit.cursor;
-  for (i = w->u.edit.len + len; i > off; i--) {
-    w->u.edit.buf[i] = w->u.edit.buf[i - len];
+  /* Shift the tail [off, len) right by `len`. Walking the *source* down keeps
+   * the index a plain byte offset; the earlier form read `buf[i - len]` while
+   * `i > off`, so inserting a multi-byte codepoint at the start (off < len)
+   * walked `i` below `len`, the unsigned subtraction wrapped to 0xFFFFFFFF
+   * and the read landed four gigabytes above the buffer - a kernel #PF on
+   * the first committed pinyin character. */
+  for (i = w->u.edit.len; i > off; ) {
+    i--;
+    w->u.edit.buf[i + len] = w->u.edit.buf[i];
   }
   for (i = 0; i < len; i++) {
     w->u.edit.buf[off + i] = (char)enc[i];
@@ -1046,6 +1053,20 @@ static void draw_textbox(ng_widget_t *w) {
   if (w->u.edit.len == 0u && w->u.edit.placeholder != 0) {
     nd_text_limit(s, tx, ty, w->u.edit.placeholder, max_px, t->text_dim,
                   NG_TEXT_SCALE);
+    /* An empty box still has a caret, at the text start, and the composing
+     * window is anchored to it. Returning here without recording the caret
+     * left ng_focus_caret() false, so nd_ime_draw() bailed out and pinyin
+     * typed into a freshly clicked box showed neither the letters nor the
+     * candidates until something had already been committed. */
+    if ((w->state & NG_ST_FOCUS) != 0u) {
+      INT32 cx = tx + 3;
+
+      nd_fill_rect(s, nd_rect(cx, ty - 1, 2, (INT32)cell + 2), t->accent);
+      g_caret = nd_rect(cx, ty, 2, (INT32)cell);
+      g_caret_ok = 1;
+    } else if (g_ctx.focus == w) {
+      g_caret_ok = 0;
+    }
     return;
   }
 

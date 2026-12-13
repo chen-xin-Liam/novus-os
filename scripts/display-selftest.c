@@ -142,6 +142,37 @@ static void check_placeholder_bounds(nd_surface_t *s) {
   ng_shutdown();
 }
 
+/* A committed pinyin character is a multi-byte codepoint inserted at the
+ * caret, and the caret is often at offset 0 (an empty search box). The old
+ * shift loop read `buf[i - len]` while `i > off`, so for off < len the
+ * unsigned source index wrapped to 0xFFFFFFFF and the read landed four
+ * gigabytes above the buffer: the kernel took a #PF the first time a user
+ * pressed Enter on a composition. */
+static void check_multibyte_insert(nd_surface_t *s) {
+  char text[8] = "";
+  ng_ctx_t *ctx = ng_init(s);
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 20, 20, 200, 34),
+                    text, sizeof(text), 0);
+  ng_layout();
+  REQUIRE(edit->u.edit.len == 0u);
+  REQUIRE(ng_edit_insert_cp(edit, 0x6587u) == 1); /* 文 */
+  REQUIRE(edit->u.edit.len == 3u);
+  REQUIRE(strcmp(text, "\xE6\x96\x87") == 0);
+  /* Same codepoint again, but at the head of the buffer. */
+  edit->u.edit.cursor = 0;
+  REQUIRE(ng_edit_insert_cp(edit, 0x4E2Du) == 1); /* 中 */
+  REQUIRE(edit->u.edit.len == 6u);
+  REQUIRE(edit->u.edit.cursor == 3u);
+  REQUIRE(strcmp(text, "\xE4\xB8\xAD\xE6\x96\x87") == 0);
+  /* Capacity guard still refuses the third character (6 + 3 + 1 > 8). */
+  REQUIRE(ng_edit_insert_cp(edit, 0x4E2Du) == 0);
+  REQUIRE(edit->u.edit.len == 6u);
+  ng_shutdown();
+}
+
 static void check_repaints(nd_surface_t *s) {
   UINT32 *reference = malloc((size_t)s->w * s->h * 4);
   ng_ctx_t *ctx = ng_init(s);
@@ -330,6 +361,7 @@ int main(int argc, char **argv) {
   REQUIRE(nd_surface_create(&surface, 1024, 768) == 0);
   check_icons(&surface);
   check_placeholder_bounds(&surface);
+  check_multibyte_insert(&surface);
   check_repaints(&surface);
   check_wallpaper();
   nd_surface_destroy(&surface);
