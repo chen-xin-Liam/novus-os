@@ -21,6 +21,7 @@ pub mod ipc;
 pub mod http_chunk;
 pub mod cookie;
 pub mod html_entity;
+pub mod inflate;
 pub mod url;
 pub mod tzfmt;
 pub mod svc;

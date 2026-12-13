@@ -180,6 +180,14 @@ static int build_request(char *req, UINT32 cap, const char *host,
     for (p = "\r\nCookie: "; *p != 0 && n < cap; p++) req[n++] = *p;
     for (p = cookie; *p != 0 && n < cap; p++) req[n++] = *p;
   }
+  /* Declare the two codings the browser can decode. Without this line every
+   * server sends the page uncompressed, and a 16 KB response buffer then holds
+   * maybe one screen of a modern page; with it, the same buffer carries four or
+   * five times the text. A server is still free to ignore the header, which is
+   * why the browser also decodes a body that arrives compressed anyway. */
+  for (p = "\r\nAccept-Encoding: gzip, deflate"; *p != 0 && n < cap; p++) {
+    req[n++] = *p;
+  }
   for (p = "\r\nConnection: close\r\n\r\n"; *p != 0 && n < cap; p++) req[n++] = *p;
   return (int)n;
 }

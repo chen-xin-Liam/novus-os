@@ -16,6 +16,7 @@
 use novus_apps::cookie::Jar;
 use novus_apps::html_entity;
 use novus_apps::http_chunk::dechunk;
+use novus_apps::inflate;
 use novus_apps::url::{
     ascii_url, ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of,
     search_url, split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM,
@@ -77,6 +78,10 @@ static mut RAW: [u8; BODY_CAP] = [0; BODY_CAP];
  * second one. */
 static mut JAR: Jar = Jar::new();
 static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
+/* Decompressed body. The wire body is at most BODY_CAP bytes, but a page can
+ * inflate to far more than that; the plain text that survives strip_html is
+ * what TEXT holds, so this buffer only has to hold one body, not two. */
+static mut PLAIN: [u8; BODY_CAP] = [0; BODY_CAP];
 static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 
 /* Visited addresses, oldest first. `hpos` is the entry on screen, so a new
@@ -116,6 +121,10 @@ fn raw() -> &'static mut [u8] {
 
 fn text() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEXT) as *mut u8, TEXT_CAP) }
+}
+
+fn plain() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PLAIN) as *mut u8, BODY_CAP) }
 }
 
 fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
@@ -1243,6 +1252,11 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         };
 
         if hops == 0 {
+            /* While loading, and on every failure path below, the title bar
+             * names the host being fetched. Without this a failed load left the
+             * previous page's title over an empty body, which reads as "that
+             * page is still here". A rendered page replaces it with <title>. */
+            w.set_title(host);
             set_detail(p, host);
             draw(w, p);
         }
@@ -1350,15 +1364,46 @@ fn load(w: &mut wm::Win, p: &mut Page) {
      * of the old URL. */
     p.caret = p.url_len;
     let host = split_url(final_url).map(|(h, _, _, _)| h).unwrap_or("");
-    let body_len = if chunked {
+    let mut body_len = if chunked {
         dechunk(buf, body_at, got - body_at)
     } else {
         got - body_at
     };
+    /* A server answering our Accept-Encoding (or one that compresses without
+     * waiting to be asked) sends deflate/gzip. Painting those bytes as text is
+     * a wall of mojibake with no title and no links; decoding here is also what
+     * lets the 16 KB response buffer carry a whole page rather than one
+     * screen. A body that claims to be compressed and then fails to decode is
+     * an error to report, not binary to render. */
+    let mut body: &[u8] = &buf[body_at..body_at + body_len];
+    if let Some(enc) = head_value(&buf[..got], b"content-encoding:") {
+        if inflate::is_encoded(enc) {
+            let scr = plain();
+            /* Truncating at the 16 KB page buffer is the normal case for a
+             * compressed page, not an error: what is left is exactly what the
+             * window can show. */
+            match inflate::decode_body_fill(enc, body, scr) {
+                Some((n, cut)) => {
+                    body = &scr[..n];
+                    body_len = n;
+                    if cut {
+                        sys::write(b"[APP] http body truncated at cap\n");
+                    }
+                }
+                None => {
+                    p.ok = false;
+                    p.status = ui::l("正文解压失败", "Could not decompress the page body");
+                    set_detail(p, "");
+                    p.nlines = 0;
+                    return;
+                }
+            }
+        }
+    }
     /* The title bar names the page; a page without a usable title is named by
      * its host, which is what the address already shows. */
     let mut tb = [0u8; 32];
-    let tn = page_title(&buf[body_at..body_at + body_len], &mut tb);
+    let tn = page_title(body, &mut tb);
     let title = if tn > 0 {
         core::str::from_utf8(&tb[..tn]).unwrap_or(host)
     } else {
@@ -1367,7 +1412,7 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     w.set_title(title);
     let mut t = text();
 
-    let tl = strip_html(&buf[body_at..body_at + body_len], &mut t);
+    let tl = strip_html(body, &mut t);
     p.nlines = wrap(w, &t[..tl], body_w());
     p.ok = code >= 200 && code < 300;
 
