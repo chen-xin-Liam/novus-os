@@ -1,0 +1,160 @@
+//! 宿主机用例：`apps/src/html_tag.rs`（属性读取 / `<title>` / 非文本元素占位）。
+//!
+//! 这里钉住三件在浏览器里看得见的事：
+//!
+//! * `<title>A&amp;B</title>` 的窗口标题必须是 "A&B"——正文早就解码引用，
+//!   标题不解码，同一个页面两处对同一串字节给出两种结果。
+//! * `<img>` / `<input>` 不能整段消失：以前图片站是一页空白、登录页只剩
+//!   "用户名 密码 登录"，现在至少留一行占位，且 `hidden` 字段不留。
+//! * 属性名大小写不敏感、值里的字符引用解码、值不存在时返回 None。
+//!
+//! 编译方式见 scripts/browser-tag-selftest.sh。
+
+#[path = "../apps/src/html_entity.rs"]
+mod html_entity;
+#[path = "../apps/src/html_tag.rs"]
+mod html_tag;
+
+struct Runner {
+    checks: u32,
+    fails: u32,
+}
+
+impl Runner {
+    fn new() -> Runner {
+        Runner { checks: 0, fails: 0 }
+    }
+
+    fn num(&mut self, what: &str, got: usize, want: usize) {
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: want {}, got {}", what, want, got);
+        }
+    }
+
+    fn attr(&mut self, what: &str, tag: &[u8], name: &[u8], want: Option<&[u8]>) {
+        let mut buf = [0u8; 64];
+        let got = html_tag::attr(tag, name, &mut buf);
+        self.checks += 1;
+        match (got, want) {
+            (None, None) => {}
+            (Some(n), Some(w)) => {
+                if &buf[..n] != w {
+                    self.fails += 1;
+                    println!(
+                        "FAIL {}: want {:?}, got {:?}",
+                        what,
+                        core::str::from_utf8(w).unwrap_or("<bytes>"),
+                        core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>")
+                    );
+                }
+            }
+            (got, want) => {
+                self.fails += 1;
+                println!("FAIL {}: want {:?}, got {:?}", what, want, got);
+            }
+        }
+    }
+
+    fn title(&mut self, what: &str, html: &[u8], want: &[u8], cap: usize) {
+        let mut buf = [0u8; 32];
+        let n = html_tag::title(html, &mut buf[..cap]);
+        self.checks += 1;
+        if &buf[..n] != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: want {:?}, got {:?}",
+                what,
+                core::str::from_utf8(want).unwrap_or("<bytes>"),
+                core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>")
+            );
+        }
+    }
+
+    fn ph(&mut self, what: &str, tag: &[u8], name: &[u8], want: &[u8]) {
+        let mut buf = [0u8; 64];
+        let n = html_tag::placeholder(name, tag, &mut buf);
+        self.checks += 1;
+        if &buf[..n] != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: want {:?}, got {:?}",
+                what,
+                core::str::from_utf8(want).unwrap_or("<bytes>"),
+                core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>")
+            );
+        }
+    }
+}
+
+fn main() {
+    let mut r = Runner::new();
+
+    /* ---- 属性值 ------------------------------------------------------- */
+    r.attr("double quoted", b" href=\"/a\" class=x", b"href", Some(b"/a"));
+    r.attr("single quoted", b" href='/b'", b"href", Some(b"/b"));
+    r.attr("bare value", b" href=/c/d", b"href", Some(b"/c/d"));
+    r.attr("name is case-insensitive", b" HREF=\"/e\"", b"href", Some(b"/e"));
+    r.attr("entity decoded", b" alt=\"C&amp;J\"", b"alt", Some(b"C&J"));
+    r.attr("numeric entity", b" alt=\"&#xA9;2026\"", b"alt", Some(b"\xc2\xa92026"));
+    r.attr("tab and newline dropped", b" alt=\"a\tb\nc\"", b"alt", Some(b"abc"));
+    r.attr("spaces around =", b" href = \"/f\"", b"href", Some(b"/f"));
+    r.attr("missing attribute", b" class=x", b"href", None);
+    r.attr("empty quoted value", b" alt=\"\"", b"alt", Some(b""));
+    r.attr("prefix is not a match", b" altx=\"no\"", b"alt", None);
+    r.attr("attr without value", b" alt", b"alt", Some(b""));
+    r.attr("unknown entity kept", b" alt=\"a&nope;b\"", b"alt", Some(b"a&nope;b"));
+    /* 值超长：宁可不认，也不把截断的地址/文案交给页面。 */
+    {
+        let mut big = [b'x'; 200];
+        for (i, b) in b" alt=\"".iter().enumerate() {
+            big[i] = *b;
+        }
+        big[199] = b'"';
+        let mut buf = [0u8; 16];
+        r.num("value too long is refused", html_tag::attr(&big, b"alt", &mut buf).is_none() as usize, 1);
+    }
+
+    /* ---- <title> ------------------------------------------------------ */
+    r.title("plain", b"<html><title>Hello</title>", b"Hello", 32);
+    r.title("amp decoded", b"<title>A&amp;B</title>", b"A&B", 32);
+    r.title("numeric decoded", b"<title>&#x4E2D;&#x6587;</title>", "\u{4E2D}\u{6587}".as_bytes(), 32);
+    r.title("pretty printed", b"<head>\n<title>\n  Dev\n  Ops\n</title>", b"Dev Ops", 32);
+    r.title("nested tag dropped", b"<title>a<b>c</b>d</title>", b"acd", 32);
+    r.title("titlex is not title", b"<titlex>no</titlex><title>yes</title>", b"yes", 32);
+    r.title("missing title", b"<p>none</p>", b"", 32);
+    r.title("whitespace only", b"<title>   </title>", b"", 32);
+    r.title("no close tag", b"<title>open", b"open", 32);
+    /* 中文标题在 32 字节缓冲里通常切在序列中间：必须退到边界。 */
+    r.title("truncate on char boundary", "<title>abcdefghij中文</title>".as_bytes(), b"abcdefghij", 12);
+    r.title("out cap respected", b"<title>abcdef</title>", b"abc", 4);
+
+    /* ---- <img> -------------------------------------------------------- */
+    r.ph("img with alt", " src=\"/a.png\" alt=\"架构图\"".as_bytes(), b"img", "[图片: 架构图]".as_bytes());
+    r.ph("img without alt", b" src=\"/a.png\"", b"img", "[图片]".as_bytes());
+    r.ph("img alt entity", " alt=\"C&amp;J 合影\"".as_bytes(), b"img", "[图片: C&J 合影]".as_bytes());
+    r.ph("img tag case", b" alt=x", b"IMG", "[图片: x]".as_bytes());
+
+    /* ---- <input> ------------------------------------------------------ */
+    r.ph("input default is text", b" name=user", b"input", "[输入框]".as_bytes());
+    r.ph("input password", b" type=\"password\"", b"input", "[输入框]".as_bytes());
+    r.ph("input submit with value", " type=submit value=\"登录\"".as_bytes(), b"input", "[按钮: 登录]".as_bytes());
+    r.ph("input submit without value", b" type=\"submit\"", b"input", "[按钮]".as_bytes());
+    r.ph("input button", " type=button value=\"搜索\"".as_bytes(), b"input", "[按钮: 搜索]".as_bytes());
+    r.ph("input hidden leaves nothing", b" type=\"hidden\" name=csrf value=t", b"input", b"");
+    r.ph("input checkbox", b" type=checkbox", b"input", "[选项]".as_bytes());
+    r.ph("input radio", b" type=\"radio\"", b"input", "[选项]".as_bytes());
+
+    /* ---- 别的标签不留占位 --------------------------------------------- */
+    r.ph("span leaves nothing", b" class=x", b"span", b"");
+    r.ph("br leaves nothing", b"", b"br", b"");
+
+    println!(
+        "browser-tag-selftest: {} checks, {} failures",
+        r.checks, r.fails
+    );
+    if r.fails != 0 {
+        std::process::exit(1);
+    }
+}

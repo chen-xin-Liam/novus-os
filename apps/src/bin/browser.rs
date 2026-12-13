@@ -17,6 +17,7 @@ use novus_apps::charset;
 use novus_apps::cookie::Jar;
 use novus_apps::html_entity;
 use novus_apps::html_redirect;
+use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
 use novus_apps::inflate;
 use novus_apps::url::{
@@ -751,6 +752,9 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     name_end += 1;
                 }
                 let name = &src[name_start..name_end];
+                /* Everything between the element name and '>', which is what
+                 * the attribute readers want (html_tag::attr, find_href). */
+                let attrs = &src[name_end..i + len];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
 
                 if tag_is(name, b"a") {
@@ -769,7 +773,7 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     } else if open_link.is_none() {
                         let nl = unsafe { *core::ptr::addr_of!(NLINK) } as usize;
                         let mut buf = [0u8; URL_MAX];
-                        if nl < LINK_MAX && find_href(&src[name_end..i + len], &mut buf).is_some() {
+                        if nl < LINK_MAX && find_href(attrs, &mut buf).is_some() {
                             let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
                             unsafe {
                                 let dst = core::ptr::addr_of_mut!(LINK_URL).cast::<u8>()
@@ -824,6 +828,16 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                     if tag_is(name, b) {
                         push_nl(out, &mut n);
                     }
+                }
+                /* 不画出来的元素也要留个记号（html_tag::placeholder）：以前
+                 * <img> 和 <input> 整段消失，图片站是一页空白，登录页只剩
+                 * "用户名 密码 登录"，看不出哪里能输入。占位是正文的一部分，
+                 * 所以放在锚点的 span 里——<a href="/big.png"><img …></a>
+                 * 这种只有图的链接因此也点得动了。 */
+                if !is_close {
+                    let mut ph = [0u8; 64];
+                    let pn = html_tag::placeholder(name, attrs, &mut ph);
+                    push_lit(out, &mut n, &ph[..pn]);
                 }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
                     push_byte(out, &mut n, b' ');
@@ -1009,57 +1023,14 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /* The window title follows the page's <title>, the way a desktop browser names
  * its window; the WM cuts the text on a character boundary and to 24 bytes.
- * Tags inside the title are dropped and runs of whitespace collapse to one
- * space, so a pretty-printed title does not leave a gap. Missing title, or one
- * that is only whitespace, yields 0 and the caller keeps its own fallback. */
+ * Tags inside the title are dropped, runs of whitespace collapse to one space
+ * and character references are decoded (html_tag::title): `<title>A&amp;B</title>`
+ * used to reach the title bar as the literal "A&amp;B", which is the same page
+ * telling two different stories about the same bytes - the body decoded the
+ * reference and the title did not. Missing title, or one that is only
+ * whitespace, yields 0 and the caller keeps its own fallback. */
 fn page_title(html: &[u8], out: &mut [u8]) -> usize {
-    let Some(at) = find_ci(html, b"<title") else { return 0 };
-    let mut i = at + 6;
-    while i < html.len() && html[i] != b'>' {
-        i += 1;
-    }
-    if i >= html.len() {
-        return 0;
-    }
-    i += 1;
-    let end = find_ci(&html[i..], b"</title").map(|e| i + e).unwrap_or(html.len());
-    let mut n = 0;
-    let mut in_tag = false;
-
-    for &b in &html[i..end] {
-        if b == b'<' {
-            in_tag = true;
-            continue;
-        }
-        if b == b'>' {
-            in_tag = false;
-            continue;
-        }
-        if in_tag {
-            continue;
-        }
-        let b = if b == b'\n' || b == b'\r' || b == b'\t' { b' ' } else { b };
-        if b == b' ' && (n == 0 || out[n - 1] == b' ') {
-            continue;
-        }
-        if n + 1 >= out.len() {
-            break;
-        }
-        out[n] = b;
-        n += 1;
-    }
-    while n > 0 && out[n - 1] == b' ' {
-        n -= 1;
-    }
-    /* The buffer is 32 bytes and a Chinese title is three bytes a character,
-     * so the copy usually stops inside a sequence. Back off to the last
-     * boundary: the caller only ever sees text it can display. */
-    for k in (1..=n).rev() {
-        if core::str::from_utf8(&out[..k]).is_ok() {
-            return k;
-        }
-    }
-    0
+    html_tag::title(html, out)
 }
 
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
