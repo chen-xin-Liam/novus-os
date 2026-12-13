@@ -45,9 +45,9 @@ const DESIGN_W: i16 = 940;
 const DESIGN_H: i16 = 620;
 
 const SYS_HTTPS: u64 = 26;
-const BODY_CAP: usize = 16384;
-const TEXT_CAP: usize = 12000;
-const MAX_LINES: usize = 700;
+const BODY_CAP: usize = 65536;
+const TEXT_CAP: usize = 48000;
+const MAX_LINES: usize = 2000;
 
 /* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 532 bytes,
  * the host, path and cookie NUL-terminated inside their arrays. `reserved`
@@ -97,7 +97,7 @@ static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 /* Visited addresses, oldest first. `hpos` is the entry on screen, so a new
  * navigation truncates whatever was ahead of it - the same rule every browser
  * uses, and the reason Back is not a plain stack of every URL ever typed. */
-const HIST_MAX: usize = 16;
+const HIST_MAX: usize = 32;
 static mut HIST_URL: [[u8; URL_MAX]; HIST_MAX] = [[0; URL_MAX]; HIST_MAX];
 static mut HIST_LEN: [u16; HIST_MAX] = [0; HIST_MAX];
 
@@ -105,13 +105,13 @@ static mut HIST_LEN: [u16; HIST_MAX] = [0; HIST_MAX];
  * buffer; the painter turns it into an accent run plus an underline, and a
  * click inside it navigates. Only the spans of the page on screen exist, so
  * both tables are reset whenever a page is loaded. */
-const LINK_MAX: usize = 12;
-const SPAN_MAX: usize = 48;
+const LINK_MAX: usize = 64;
+const SPAN_MAX: usize = 512;
 static mut LINK_URL: [[u8; URL_MAX]; LINK_MAX] = [[0; URL_MAX]; LINK_MAX];
 static mut LINK_LEN: [u16; LINK_MAX] = [0; LINK_MAX];
 static mut SPANS: [(u16, u16, u8); SPAN_MAX] = [(0, 0, 0); SPAN_MAX];
-static mut NLINK: u8 = 0;
-static mut NSPAN: u8 = 0;
+static mut NLINK: u16 = 0;
+static mut NSPAN: u16 = 0;
 
 /* In-page anchors (`id=` on any element, `<a name=…>`), each with the body
  * byte offset it sits at. This is what a fragment link scrolls to; before the
@@ -132,16 +132,16 @@ static mut NANCHOR: u8 = 0;
  * style byte per text byte is enough to paint inline <style>, <link rel=
  * stylesheet> and style="" without turning the renderer into a full layout
  * engine. All of it is static - this app has no allocator and a small stack. */
-const CSS_MAX: usize = 4096;
-const JS_MAX: usize = 4096;
-const SUB_CAP: usize = 8192;
-const STYLE_CAP: usize = 12;
-const RULE_CAP: usize = 48;
-const RES_MAX: usize = 8;
-const ID_MAX: usize = 24;
-const ID_NAME_MAX: usize = 24;
-const JS_VAR_MAX: usize = 16;
-const JS_VAL_MAX: usize = 128;
+const CSS_MAX: usize = 32768;
+const JS_MAX: usize = 32768;
+const SUB_CAP: usize = 32768;
+const STYLE_CAP: usize = 64;
+const RULE_CAP: usize = 512;
+const RES_MAX: usize = 64;
+const ID_MAX: usize = 256;
+const ID_NAME_MAX: usize = 64;
+const JS_VAR_MAX: usize = 64;
+const JS_VAL_MAX: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct CssStyle {
@@ -149,11 +149,12 @@ struct CssStyle {
     bg: u32,
     bold: bool,
     underline: bool,
+    italic: bool,
 }
 
 #[derive(Clone, Copy)]
 struct CssRule {
-    sel: [u8; 32],
+    sel: [u8; 128],
     sel_len: u8,
     style: CssStyle,
 }
@@ -196,13 +197,13 @@ static mut PAGE_TLEN: usize = 0;
 
 impl CssStyle {
     const fn new() -> Self {
-        CssStyle { color: 0, bg: 0, bold: false, underline: false }
+        CssStyle { color: 0, bg: 0, bold: false, underline: false, italic: false }
     }
 }
 
 impl CssRule {
     const fn new() -> Self {
-        CssRule { sel: [0; 32], sel_len: 0, style: CssStyle::new() }
+        CssRule { sel: [0; 128], sel_len: 0, style: CssStyle::new() }
     }
 }
 
@@ -649,6 +650,43 @@ fn parse_color(v: &[u8]) -> Option<u32> {
     if v.eq_ignore_ascii_case(b"transparent") {
         return Some(0);
     }
+    if v.starts_with(b"rgb") || v.starts_with(b"RGB") {
+        /* rgb(r,g,b) / rgba(r,g,b,a): extract the comma/space separated
+         * values between '(' and ')'. Supports "100%" (scaled 100% -> 255),
+         * percentages ("50%" -> 128, rounded half up) and decimal alpha
+         * (decimal point truncated, 0.5 -> 0 since the painter has no
+         * opacity yet - the alpha channel is dropped). */
+        let lparen = v.iter().position(|c| *c == b'(')?;
+        let rparen = lparen + v[lparen..].iter().position(|c| *c == b')')?;
+        let inside = &v[lparen + 1..rparen];
+        let mut parts = [0u8; 4];
+        let mut n = 0usize;
+        for tok in inside.split(|c| *c == b',' || *c == b'/' || c.is_ascii_whitespace()) {
+            if tok.is_empty() { continue; }
+            let is_pct = tok.last() == Some(&b'%');
+            let tok = if is_pct { &tok[..tok.len() - 1] } else { tok };
+            /* Truncate decimal point (e.g. "0.5" -> "0", "127.9%" -> "127")
+             * so the u16 parse never fails on decimal alpha or fractional
+             * channels that CSS Color Level 4 allows. */
+            let int_tok = if let Some(dot) = tok.iter().position(|c| *c == b'.') {
+                &tok[..dot]
+            } else { tok };
+            let val: u16 = core::str::from_utf8(int_tok).ok()?.parse::<u16>().ok()?;
+            let mapped = if is_pct {
+                /* "100%" -> 255, "0%" -> 0, "50%" -> 128 (round half up). */
+                let scaled = (val as u32).saturating_mul(255);
+                (((scaled + 50) / 100).min(255)) as u8
+            } else {
+                (val.min(255)) as u8
+            };
+            parts[n] = mapped;
+            n += 1;
+            if n >= 4 { break; }
+        }
+        if n >= 3 {
+            return Some(((parts[0] as u32) << 16) | ((parts[1] as u32) << 8) | (parts[2] as u32));
+        }
+    }
     hex_color(v).or_else(|| named_color(v))
 }
 
@@ -664,8 +702,10 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
         st.bold = val.eq_ignore_ascii_case(b"bold")
             || val.eq_ignore_ascii_case(b"bolder")
             || val == b"600" || val == b"700" || val == b"800" || val == b"900";
+    } else if eq_ci(prop, b"font-style") {
+        st.italic = val.eq_ignore_ascii_case(b"italic") || val.eq_ignore_ascii_case(b"oblique");
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
-        st.underline = contains_ci(val, b"underline");
+        st.underline = contains_ci(val, b"underline") || contains_ci(val, b"line-through");
     }
 }
 
@@ -769,11 +809,10 @@ fn style_of(idx: u8) -> CssStyle {
     unsafe { STYLES[(idx as usize).min(STYLE_CAP - 1)] }
 }
 
-/* One simple selector: *, tag, .class, #id or tag.class#id. Descendant
- * selectors are matched against the innermost element only, which covers
- * the CSS used by ordinary small pages without a DOM tree. */
+/* One simple selector token: *, tag, .class, #id or tag.class#id. Return
+ * true when the innermost element in OPEN matches this token. */
 fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
-    if sel == b"*" { return true; }
+    if sel.is_empty() || sel == b"*" { return true; }
     let mut rest = sel;
     while !rest.is_empty() && rest[0] != b'.' && rest[0] != b'#' { rest = &rest[1..]; }
     let tag_part = &sel[..sel.len() - rest.len()];
@@ -790,6 +829,124 @@ fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
         rest = &rest[end..];
     }
     true
+}
+
+/* Split a full selector into tokens + combinators. Tokens are selector ids
+ * (tag.class#id), combinators are either b'>' (child) or b' ' (descendant).
+ * Walks left-to-right producing: (token_borrow, combinator_before). A selector
+ * like "div.container > p span" yields
+ *   [("div.container", None), ("p", Some('>')), ("span", Some(' '))].
+ * Descendant combinators are runs of ASCII whitespace between two non-space
+ * characters. */
+#[derive(Clone, Copy)]
+struct SelToken<'a> {
+    tok: &'a [u8],
+    prev: u8,    /* 0 = root, 1 = ' ' descendant, 2 = '>' child */
+}
+
+fn split_selector<'a>(sel: &'a [u8], out: &mut [SelToken<'a>], max: usize) -> usize {
+    /* Tokenize left-to-right first, then reverse and remap combinators so
+     * that out[0] is the rightmost (innermost) token and out[k].prev is the
+     * combinator between out[k-1] and out[k]. */
+    let mut toks: [SelToken<'a>; 16] = [SelToken { tok: b"", prev: 0 }; 16];
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut pending_combinator: u8 = 0;
+    while i < sel.len() && n < 16 {
+        while i < sel.len() && sel[i].is_ascii_whitespace() { i += 1; }
+        if i >= sel.len() { break; }
+        let tok_start = i;
+        while i < sel.len() && !sel[i].is_ascii_whitespace() && sel[i] != b'>' { i += 1; }
+        let tok = &sel[tok_start..i];
+        if !tok.is_empty() {
+            toks[n] = SelToken { tok, prev: pending_combinator };
+            n += 1;
+        }
+        if i < sel.len() {
+            if sel[i] == b'>' { pending_combinator = 2; i += 1; } else { pending_combinator = 1; }
+            while i < sel.len() && sel[i].is_ascii_whitespace() { i += 1; }
+        } else {
+            pending_combinator = 0;
+        }
+    }
+    if n == 0 { return 0; }
+    /* toks[0..n] has left-to-right order. We want right-to-left where
+     * out[k].prev = combinator between out[k-1] and out[k] (0 = root,
+     * i.e. out[0] gets prev=0). The combinator at output position k comes
+     * from input position (n - k) because toks[k].prev describes the link
+     * from its LEFT ancestor (which after reversal becomes the INNER
+     * ancestor / previous entry in our output). */
+    for k in 0..n {
+        out[k] = SelToken {
+            tok: toks[n - 1 - k].tok,
+            prev: if k == 0 { 0 } else { toks[n - k].prev },
+        };
+    }
+    n.min(max)
+}
+
+/* Full selector matching: walk OPEN bottom-up against split tokens. Token 0
+ * is the rightmost token (closest to the current element), which OPEN[depth-1]
+ * is the current element; subsequent tokens walk ancestors. The combinator
+ * between token[k] and token[k-1] describes how those two relate in the OPEN
+ * stack. */
+fn selector_match(sel: &[u8]) -> bool {
+    unsafe {
+        let depth = *core::ptr::addr_of!(NOPEN);
+        if depth == 0 {
+            /* Nothing is open yet - only universal selectors match an empty
+             * DOM tree. */
+            return sel == b"*" || sel.is_empty();
+        }
+        let mut tokens: [SelToken; 16] = [SelToken { tok: b"", prev: 0 }; 16];
+        let n = split_selector(sel, &mut tokens, 16);
+        if n == 0 { return false; }
+
+        /* Token 0 matches the current (innermost) open element. */
+        let last = depth - 1;
+        let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(last);
+        if !simple_match(tokens[0].tok, &e.tag[..e.tag_len as usize],
+                         &e.class[..e.class_len as usize],
+                         &e.id[..e.id_len as usize]) {
+            return false;
+        }
+        if n == 1 { return true; }
+
+        /* Walk ancestor tokens 1..n-1. A descendant combinator (prev == 1) can
+         * match any ancestor above us. A child combinator (prev == 2) must be
+         * exactly the next ancestor up. */
+        let mut idx = last;
+        for k in 1..n {
+            let tok = tokens[k].tok;
+            let prev = tokens[k].prev;
+            if prev == 2 {
+                /* Child: exactly the ancestor at idx - 1. */
+                if idx == 0 { return false; }
+                idx -= 1;
+                let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(idx);
+                if !simple_match(tok, &e.tag[..e.tag_len as usize],
+                                 &e.class[..e.class_len as usize],
+                                 &e.id[..e.id_len as usize]) {
+                    return false;
+                }
+            } else {
+                /* Descendant: scan ancestors above idx. */
+                let mut found = false;
+                while idx > 0 {
+                    idx -= 1;
+                    let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(idx);
+                    if simple_match(tok, &e.tag[..e.tag_len as usize],
+                                    &e.class[..e.class_len as usize],
+                                    &e.id[..e.id_len as usize]) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found { return false; }
+            }
+        }
+        true
+    }
 }
 
 /* ---- HTML to text ------------------------------------------------------ */
@@ -862,18 +1019,18 @@ struct OpenEl {
     class_len: u8,
     id: [u8; ID_NAME_MAX],
     id_len: u8,
-    raw: [u8; 96],
-    raw_len: u8,
+    raw: [u8; 256],
+    raw_len: u16,
 }
 
 impl OpenEl {
     const fn new() -> Self {
         OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
-                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 96], raw_len: 0 }
+                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0 }
     }
 }
 
-static mut OPEN: [OpenEl; 16] = [OpenEl::new(); 16];
+static mut OPEN: [OpenEl; 32] = [OpenEl::new(); 32];
 static mut NOPEN: usize = 0;
 
 fn void_tag(name: &[u8]) -> bool {
@@ -887,36 +1044,24 @@ fn effective_style(apply: bool) -> u8 {
     unsafe {
         let mut st = CssStyle::new();
         let n = *core::ptr::addr_of!(NRULE);
-        let depth = *core::ptr::addr_of!(NOPEN);
         for ri in 0..n {
             let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
             let sel = &r.sel[..r.sel_len as usize];
-            let mut matched = false;
-            if depth == 0 {
-                matched = simple_match(sel, b"", b"", b"");
-            } else {
-                for oi in 0..depth {
-                    let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(oi);
-                    if simple_match(sel, &e.tag[..e.tag_len as usize],
-                                    &e.class[..e.class_len as usize],
-                                    &e.id[..e.id_len as usize]) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
+            let matched = selector_match(sel);
             if matched {
                 if r.style.color != 0 { st.color = r.style.color; }
                 if r.style.bg != 0 { st.bg = r.style.bg; }
                 st.bold |= r.style.bold;
                 st.underline |= r.style.underline;
+                st.italic |= r.style.italic;
             }
         }
+        let depth = *core::ptr::addr_of!(NOPEN);
         if depth > 0 {
             let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
             if e.tag_len > 0 || e.class_len > 0 || e.id_len > 0 {
                 let mut inline = CssStyle::new();
-                let mut attr = [0u8; ID_NAME_MAX * 2];
+                let mut attr = [0u8; ID_NAME_MAX * 4];
                 if let Some(n) = attr_value(&e.raw[..e.raw_len as usize], b"style", &mut attr) {
                     for decl in attr[..n].split(|c| *c == b';') { apply_decl(&mut inline, decl); }
                 }
@@ -924,6 +1069,7 @@ fn effective_style(apply: bool) -> u8 {
                 if inline.bg != 0 { st.bg = inline.bg; }
                 st.bold |= inline.bold;
                 st.underline |= inline.underline;
+                st.italic |= inline.italic;
             }
         }
         intern_style(st)
@@ -1316,7 +1462,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                                 unsafe {
                                     *core::ptr::addr_of_mut!(SPANS).cast::<(u16, u16, u8)>()
                                         .add(nspan) = (start, n as u16, li);
-                                    *core::ptr::addr_of_mut!(NSPAN) = (nspan + 1) as u8;
+                                    *core::ptr::addr_of_mut!(NSPAN) = (nspan + 1) as u16;
                                 }
                             }
                             open_link = None;
@@ -1331,7 +1477,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                                 core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, hl);
                                 *dst.add(hl) = 0;
                                 *core::ptr::addr_of_mut!(LINK_LEN).cast::<u16>().add(nl) = hl as u16;
-                                *core::ptr::addr_of_mut!(NLINK) = (nl + 1) as u8;
+                                *core::ptr::addr_of_mut!(NLINK) = (nl + 1) as u16;
                             }
                             open_link = Some((nl as u8, n as u16));
                         }
@@ -1450,9 +1596,9 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                                     }
                                 }
                             } else { e.id_len = 0; }
-                            let nr = raw.len().min(96);
+                            let nr = raw.len().min(256);
                             e.raw[..nr].copy_from_slice(&raw[..nr]);
-                            e.raw_len = nr as u8;
+                            e.raw_len = nr as u16;
                             *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
                         }
                     }
