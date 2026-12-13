@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, launch, openwith, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -481,7 +481,10 @@ impl State {
                 self.go(View::disk_path(path, len), port);
                 return;
             }
-            if text.ends_with(".exe") {
+            /* `.EXE` as well as `.exe`: a FAT stick from Windows lists
+             * SETUP.EXE upper-case, and the bare ends_with(".exe") sent it to
+             * "no program for this file". */
+            if openwith::is_exe(row.name()) {
                 self.status = if fs::pe32_exec(text) {
                     "已交给 WOW32 执行"
                 } else {
@@ -489,7 +492,23 @@ impl State {
                 };
                 return;
             }
-            self.status = "文件：无法确定用什么程序打开";
+            /* A photo gets the viewer. The path rides in a launch slot because
+             * spawn_name() carries only the app's name; if the viewer is
+             * already up it drains the slot on its next idle poll and swaps the
+             * picture, so the second double-click is not a no-op. */
+            if let Some(app) = openwith::app_for(row.name()) {
+                self.status = if !launch::put(app, text.as_bytes()) {
+                    "无法把路径交给看图"
+                } else {
+                    match sinfo::spawn_name(port, app) {
+                        Some(0) => "已用看图打开",
+                        Some(-100) => "看图已在运行，正在换图",
+                        _ => "无法启动看图",
+                    }
+                };
+                return;
+            }
+            self.status = "文件：没有能打开这类文件的应用";
         } else {
             match row.kind {
                 sinfo::KIND_APP | sinfo::KIND_EXE => {

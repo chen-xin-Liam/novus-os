@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, sys, ui, wm};
+use novus_apps::{fs, ipc, launch, openwith, sys, ui, wm};
 
 /* A phone camera writes 2-5 MiB for a 12 MP frame (a quality-92 frame with
  * real detail lands at ~5 MB), so the smaller 512 KiB input bank rejected
@@ -17,6 +17,10 @@ const PIXEL_CAP: usize = 512 * 320;
 const INPUT_VA: u64 = 0x1000_0000; /* input + scratch: 0x1000_0000-0x10A0_0000 */
 const PIXEL_VA: u64 = 0x1200_0000; /* first free page after that span */
 const IMAGE_TOP: i32 = 28;
+/* How often an idle window looks for a file handed to it by the file manager:
+ * 25 ticks of the 1-tick sleep above, so a swap lands well under a second
+ * after the double-click without stat-ing the file system every tick. */
+const SLOT_POLL_TICKS: u32 = 25;
 
 extern "C" {
     fn imgview_decode(file: *const u8, len: u32, work: *mut u8, work_size: u32,
@@ -86,8 +90,21 @@ pub extern "C" fn _start() -> ! {
         .and_then(|_| buffer(PIXEL_CAP * 4, PIXEL_VA));
     let mut path = [0u8; 254];
     let mut len = 0;
+    let mut slot = [0u8; 254];
     let mut error = if handle.is_none() { Some("Image memory unavailable") } else { None };
     let mut have_image = false;
+    /* A launcher (fileman) may already have left a path for us. */
+    if let Some(n) = launch::take(openwith::VIEWER, &mut slot) {
+        path[..n].copy_from_slice(&slot[..n]);
+        len = n;
+        if let Some(handle) = handle {
+            let target = core::str::from_utf8(&path[..len]).unwrap_or("");
+            error = show(&win, target, handle).err();
+            have_image |= error.is_none();
+        }
+    }
+    let mut idle = 0u32;
+    let mut wake_from_slot = false;
     loop {
         win.clear();
         let label = core::str::from_utf8(&path[..len]).unwrap_or("");
@@ -105,16 +122,51 @@ pub extern "C" fn _start() -> ! {
 
         let key = loop {
             match win.next_event() {
-                Some(wm::Ev::Key(key, _)) => break key,
+                Some(wm::Ev::Key(key, _)) => break Some(key),
                 Some(wm::Ev::Close) => { win.destroy(); sys::exit(0); }
                 Some(_) => {}
-                None => { sys::sleep_ticks(1); }
+                None => {
+                    sys::sleep_ticks(1);
+                    /* Already running and handed another file: swap it. The
+                     * slot is only touched every SLOT_POLL_TICKS so a plain
+                     * idle window is not stat-ing the file system per tick. */
+                    idle += 1;
+                    if idle >= SLOT_POLL_TICKS {
+                        idle = 0;
+                        if let Some(n) = launch::take(openwith::VIEWER, &mut slot) {
+                            path[..n].copy_from_slice(&slot[..n]);
+                            len = n;
+                            wake_from_slot = true;
+                            break None;
+                        }
+                    }
+                }
             }
+        };
+        let Some(key) = key else {
+            if wake_from_slot {
+                wake_from_slot = false;
+                /* The launcher that handed the path is the window under the
+                 * pointer, so it was just raised by the click that chose the
+                 * file. Swapping the image without raising this window left
+                 * the new picture behind the file manager: the status bar said
+                 * "swapping" and nothing visible changed. */
+                win.raise();
+                if let Some(handle) = handle {
+                    let target = core::str::from_utf8(&path[..len]).unwrap_or("");
+                    error = show(&win, target, handle).err();
+                    have_image |= error.is_none();
+                }
+            }
+            continue;
         };
         match key {
             wm::KEY_ENTER => {
                 if let Some(handle) = handle {
-                    error = show(&win, label, handle).err();
+                    /* Recomputed here: `label` borrowed `path` and the wait
+                     * loop above may rewrite it from a launch slot. */
+                    let target = core::str::from_utf8(&path[..len]).unwrap_or("");
+                    error = show(&win, target, handle).err();
                     have_image |= error.is_none();
                 }
             }

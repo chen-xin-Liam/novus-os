@@ -65,6 +65,7 @@ OPTIONAL_SHELL = (
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",
     "imgview-fit-selftest.sh",
+    "openwith-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
