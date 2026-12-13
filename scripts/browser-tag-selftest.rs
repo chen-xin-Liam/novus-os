@@ -86,6 +86,22 @@ impl Runner {
             );
         }
     }
+
+    fn anchor(&mut self, what: &str, tag: &[u8], attrs: &[u8], want: Option<&[u8]>) {
+        let mut buf = [0u8; 40];
+        let n = html_tag::anchor_name(tag, attrs, &mut buf);
+        self.checks += 1;
+        let got = if n > 0 { Some(&buf[..n]) } else { None };
+        if got != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: want {:?}, got {:?}",
+                what,
+                want.map(|w| core::str::from_utf8(w).unwrap_or("<bytes>")),
+                got.map(|g| core::str::from_utf8(g).unwrap_or("<bytes>"))
+            );
+        }
+    }
 }
 
 fn main() {
@@ -149,6 +165,20 @@ fn main() {
     /* ---- 别的标签不留占位 --------------------------------------------- */
     r.ph("span leaves nothing", b" class=x", b"span", b"");
     r.ph("br leaves nothing", b"", b"br", b"");
+
+    /* ---- 页内锚点：《a href="#x"> 滚动到哪个 id ------------------------ */
+    r.anchor("h2 id", b"h2", b" id=\"part2\"", Some(b"part2"));
+    r.anchor("a name", b"a", b" name=\"top\"", Some(b"top"));
+    r.anchor("a id wins over name", b"a", b" id=\"x\" name=\"y\"", Some(b"x"));
+    r.anchor("attr name case", b"h3", b" ID=Intro", Some(b"Intro"));
+    r.anchor("id entity decoded", b"div", b" id=\"C&amp;J\"", Some(b"C&J"));
+    r.anchor("id with space rejected", b"div", b" id=\"two words\"", None);
+    r.anchor("empty id rejected", b"div", b" id=\"\"", None);
+    r.anchor("name only counts on a", b"meta", b" name=\"keywords\"", None);
+    r.anchor("a without anchor", b"a", b" href=\"/x\"", None);
+    r.anchor("forty bytes fit", b"div", format!(" id=\"{}\"", "a".repeat(40)).as_bytes(),
+             Some("a".repeat(40).as_bytes()));
+    r.anchor("forty-one refused", b"div", format!(" id=\"{}\"", "a".repeat(41)).as_bytes(), None);
 
     println!(
         "browser-tag-selftest: {} checks, {} failures",

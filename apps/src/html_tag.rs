@@ -343,3 +343,24 @@ fn trim_utf8(s: &[u8]) -> usize {
     }
     0
 }
+
+/// 一个开始标签声明的页内锚点名字，0 表示没有。
+///
+/// 任意元素的 `id` 都是锚点（HTML 5 允许 `<h2 id="part2">` 直接当目标），
+/// `<a name>` 是 HTML 4 那套旧写法，两者都要认。空白不是合法名字的一部分：
+/// 属性里夹了空白说明页面写坏了，宁可当作没有锚点，也不要拿一个页面上
+/// 永远不会出现的字符串去比——那样链接看起来是死的。名字超长同样返回 0。
+pub fn anchor_name(tag: &[u8], attrs: &[u8], out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut n = attr(attrs, b"id", out).unwrap_or(0);
+
+    if n == 0 && eq_ci(tag, b"a") {
+        n = attr(attrs, b"name", out).unwrap_or(0);
+    }
+    if n == 0 || out[..n].iter().any(|c| is_space(*c) || *c < 0x20) {
+        return 0;
+    }
+    n
+}

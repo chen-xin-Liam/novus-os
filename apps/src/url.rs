@@ -1018,16 +1018,25 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
     /* A fragment never crosses the wire, and it must not take part in
      * resolution either: the relative branch used to read "#top" as a file
      * name and build "http://?top" - not even an address - so every in-page
-     * anchor and every "?page=2" link was a dead link. */
+     * anchor and every "?page=2" link was a dead link.
+     *
+     * It is still part of the address, though, and dropping it here is why an
+     * in-page table of contents did nothing: "#part2" resolved to the same
+     * document *without* the fragment, the browser re-downloaded the whole
+     * page and painted it from the top, and a typed "page#sec" lost "sec" the
+     * moment the bar was rewritten. Keep the fragment aside and paste it back
+     * onto whatever the resolution produced (see `with_frag`). */
+    let frag = loc.find('#').map(|i| &loc[i..]).unwrap_or("");
     let loc = strip_frag(loc);
     if loc.is_empty() {
-        /* Pure "#fragment": the same document. Re-request it rather than
-         * jumping the scroll position, which this browser cannot do without
-         * the anchor table. */
-        return concat_url(strip_frag(cur), "", "", out);
+        /* Pure "#fragment": the same document. The caller compares it with the
+         * page on screen (`same_document`) and scrolls instead of re-fetching. */
+        let n = concat_url(strip_frag(cur), "", "", out)?;
+        return with_frag(out, n, frag);
     }
     if strip_scheme(loc).is_some() {
-        return concat_url(loc, "", "", out);
+        let n = concat_url(loc, "", "", out)?;
+        return with_frag(out, n, frag);
     }
     let sep = cur.find("://")?;
     let scheme = &cur[..sep];
@@ -1055,7 +1064,8 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
             }
             let rest = &loc[other.len() + 1..];
             if rest.is_empty() {
-                return concat_url(strip_frag(cur), "", "", out);
+                let n = concat_url(strip_frag(cur), "", "", out)?;
+                return with_frag(out, n, frag);
             }
             rest
         }
@@ -1083,14 +1093,17 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
 
     if loc.starts_with("//") {
         /* Scheme-relative: "http:" + "//host/path" is the full URL. */
-        return concat_url(scheme, ":", loc, out);
+        let n = concat_url(scheme, ":", loc, out)?;
+        return with_frag(out, n, frag);
     }
     if loc.starts_with('/') {
-        return concat_url(base, loc, "", out);
+        let n = concat_url(base, loc, "", out)?;
+        return with_frag(out, n, frag);
     }
     if loc.starts_with('?') {
         /* Query-only: keep the path, replace the query. */
-        return concat_url(base, if page.is_empty() { "/" } else { page }, loc, out);
+        let n = concat_url(base, if page.is_empty() { "/" } else { page }, loc, out)?;
+        return with_frag(out, n, frag);
     }
     /* Relative: everything up to and including the last '/' of the page path.
      * A bare "page.html" on "/a/b" becomes "/a/page.html"; on "/" it becomes
@@ -1100,7 +1113,81 @@ pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
         Some(i) => &page[..i + 1],
         None => "/",
     };
-    concat_url(base, dir, loc, out)
+    let n = concat_url(base, dir, loc, out)?;
+    with_frag(out, n, frag)
+}
+
+/* Put the reference's fragment back after the resolved address. A fragment
+ * that does not fit the buffer is dropped rather than failing the whole
+ * address: the page itself is still the thing the user asked for. */
+fn with_frag(out: &mut [u8; URL_MAX], n: usize, frag: &str) -> Option<usize> {
+    if frag.is_empty() {
+        return Some(n);
+    }
+    let bytes = frag.as_bytes();
+    if n + bytes.len() > URL_MAX {
+        return Some(n);
+    }
+    out[n..n + bytes.len()].copy_from_slice(bytes);
+    Some(n + bytes.len())
+}
+
+/// 地址里的片段：`#` 之后的部分，不含 `#`。没有片段返回 None。
+pub fn fragment(s: &str) -> Option<&str> {
+    s.find('#').map(|i| &s[i + 1..])
+}
+
+/// 两条地址指向同一份文档（片段不同不算不同文档）。
+///
+/// 页内 `#toc` 链接就是靠这个判断决定「滚动」还是「重新请求」：以前解析
+/// 时把片段整个丢掉，`related.html#sec` 和 `related.html` 分不出来，
+/// 每次点目录都重新下载整页并停在顶部。
+pub fn same_document(a: &str, b: &str) -> bool {
+    strip_frag(a) == strip_frag(b)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 片段与 `id` 是否指同一个锚点。
+///
+/// 链接里的片段按 URL 规则百分号编码（`#第%201%20节`），而页面上的 `id`
+/// 是解码后的文本，所以先解码再比；完全相同的字节优先，其次才是 ASCII
+/// 大小写不敏感——HTML 找锚点就是这个顺序（`#Part2` 也能落到 `id="part2"`）。
+pub fn frag_matches(id: &str, frag: &str) -> bool {
+    let want = id.as_bytes();
+
+    if frag.as_bytes() == want {
+        return true;
+    }
+    let raw = frag.as_bytes();
+    let mut dec = [0u8; 96];
+    let mut n = 0usize;
+    let mut i = 0usize;
+
+    while i < raw.len() && n < dec.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(h), Some(l)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                dec[n] = (h << 4) | l;
+                n += 1;
+                i += 3;
+                continue;
+            }
+        }
+        dec[n] = raw[i];
+        n += 1;
+        i += 1;
+    }
+    if &dec[..n] == want {
+        return true;
+    }
+    n == want.len() && dec[..n].eq_ignore_ascii_case(want)
 }
 
 /// The `href` of one tag, quoted or bare, as the address it names.

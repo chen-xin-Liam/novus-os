@@ -21,9 +21,9 @@ use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
 use novus_apps::inflate;
 use novus_apps::url::{
-    ascii_url, ensure_scheme, find_href, looks_like_address, norm_url, resolve_url, scheme_of,
-    search_url, split_url, strip_prefix_ci, strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM,
-    SCHEME_UNKNOWN,
+    ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address, norm_url,
+    resolve_url, same_document, scheme_of, search_url, split_url, strip_prefix_ci, strip_scheme,
+    trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -112,6 +112,21 @@ static mut LINK_LEN: [u16; LINK_MAX] = [0; LINK_MAX];
 static mut SPANS: [(u16, u16, u8); SPAN_MAX] = [(0, 0, 0); SPAN_MAX];
 static mut NLINK: u8 = 0;
 static mut NSPAN: u8 = 0;
+
+/* In-page anchors (`id=` on any element, `<a name=…>`), each with the body
+ * byte offset it sits at. This is what a fragment link scrolls to; before the
+ * table existed the browser resolved "#toc" to the same document without the
+ * fragment, so every table of contents re-downloaded the whole page and left
+ * the reader at the top. Names are compared byte for byte against the
+ * percent-decoded fragment (url::frag_matches); the first declaration of a
+ * name wins, as HTML says. */
+const ANCHOR_MAX: usize = 24;
+const ANCHOR_NAME: usize = 40;
+static mut ANCHOR_NAME_BUF: [[u8; ANCHOR_NAME]; ANCHOR_MAX] =
+    [[0; ANCHOR_NAME]; ANCHOR_MAX];
+static mut ANCHOR_OFF: [u16; ANCHOR_MAX] = [0; ANCHOR_MAX];
+static mut ANCHOR_NLEN: [u8; ANCHOR_MAX] = [0; ANCHOR_MAX];
+static mut NANCHOR: u8 = 0;
 
 fn hist_url(i: usize) -> &'static mut [u8; URL_MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(HIST_URL).cast::<[u8; URL_MAX]>().add(i) }
@@ -518,6 +533,97 @@ fn link_reset() {
     }
 }
 
+/* ---- in-page anchors ---------------------------------------------------- */
+
+fn anchor_reset() {
+    unsafe { *core::ptr::addr_of_mut!(NANCHOR) = 0 };
+}
+
+fn anchor_count() -> usize {
+    (unsafe { *core::ptr::addr_of!(NANCHOR) }) as usize
+}
+
+fn anchor_name_at(i: usize) -> &'static [u8] {
+    let n = unsafe { *core::ptr::addr_of!(ANCHOR_NLEN).cast::<u8>().add(i) } as usize;
+
+    unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(ANCHOR_NAME_BUF).cast::<u8>().add(i * ANCHOR_NAME),
+            n,
+        )
+    }
+}
+
+fn anchor_add(name: &[u8], off: usize) {
+    let n = anchor_count();
+
+    if name.is_empty() || name.len() > ANCHOR_NAME || n >= ANCHOR_MAX || off > u16::MAX as usize {
+        return;
+    }
+    /* First declaration wins: a page that repeats an id is broken, and the
+     * browser everyone compares against jumps to the first one. */
+    for i in 0..n {
+        if anchor_name_at(i) == name {
+            return;
+        }
+    }
+    unsafe {
+        let dst = core::ptr::addr_of_mut!(ANCHOR_NAME_BUF).cast::<u8>().add(n * ANCHOR_NAME);
+        core::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+        *core::ptr::addr_of_mut!(ANCHOR_OFF).cast::<u16>().add(n) = off as u16;
+        *core::ptr::addr_of_mut!(ANCHOR_NLEN).cast::<u8>().add(n) = name.len() as u8;
+        *core::ptr::addr_of_mut!(NANCHOR) = (n + 1) as u8;
+    }
+}
+
+/* The line a body byte offset falls on: the first line whose range reaches
+ * past it. Offsets outside the table clamp to the last line. */
+fn line_of(nlines: usize, off: usize) -> usize {
+    let table = lines();
+
+    for i in 0..nlines {
+        let (s, len) = table[i];
+        if (s as usize) + (len as usize) > off {
+            return i;
+        }
+    }
+    nlines.saturating_sub(1)
+}
+
+fn anchor_line(name: &[u8], nlines: usize) -> Option<usize> {
+    for i in 0..anchor_count() {
+        if anchor_name_at(i) == name {
+            let off = unsafe { *core::ptr::addr_of!(ANCHOR_OFF).cast::<u16>().add(i) } as usize;
+            return Some(line_of(nlines, off));
+        }
+    }
+    None
+}
+
+/* Scroll to the fragment in `url` against the page already parsed (the anchor
+ * table belongs to it). Returns false when the address has no fragment or no
+ * such anchor; an empty fragment, as in a bare "#", means the top of the page,
+ * which is what every browser does with it. */
+fn scroll_to_frag(p: &mut Page, url: &[u8]) -> bool {
+    let s = core::str::from_utf8(url).unwrap_or("");
+    let Some(frag) = fragment(s) else { return false };
+    let last = p.nlines.saturating_sub(visible());
+
+    if frag.is_empty() {
+        p.scroll = 0;
+        return true;
+    }
+    for i in 0..anchor_count() {
+        let name = core::str::from_utf8(anchor_name_at(i)).unwrap_or("");
+        if frag_matches(name, frag) {
+            let off = unsafe { *core::ptr::addr_of!(ANCHOR_OFF).cast::<u16>().add(i) } as usize;
+            p.scroll = line_of(p.nlines, off).min(last);
+            return true;
+        }
+    }
+    false
+}
+
 /* The link that owns text byte `off`, if any. A line can hold several links,
  * so every link question is asked per byte instead of per line: the old
  * row-only hit test sent a click on the second of two links to the first, and
@@ -735,6 +841,7 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
     let mut open_link: Option<(u8, u16)> = None;
 
     link_reset();
+    anchor_reset();
 
     while i < src.len() {
         match src[i] {
@@ -827,6 +934,16 @@ fn strip_html(src: &[u8], out: &mut [u8]) -> usize {
                 for b in BLOCK_TAGS {
                     if tag_is(name, b) {
                         push_nl(out, &mut n);
+                    }
+                }
+                /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
+                 * 偏移。记在块级换行之后，锚点才落在标题自己那一行的行首，
+                 * 而不是上一段的末尾。 */
+                if !is_close {
+                    let mut anb = [0u8; ANCHOR_NAME];
+                    let an = html_tag::anchor_name(name, attrs, &mut anb);
+                    if an > 0 {
+                        anchor_add(&anb[..an], n);
                     }
                 }
                 /* 不画出来的元素也要留个记号（html_tag::placeholder）：以前
@@ -1219,6 +1336,8 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
         let mut t = text();
         let tl = strip_html(page, &mut t);
         p.nlines = wrap(w, &t[..tl], body_w());
+        p.scroll = 0;
+        scroll_to_frag(p, &ubuf[..un]);
         return;
     }
     if strip_scheme(url).is_none() {
@@ -1490,6 +1609,11 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     let tl = strip_html(body, &mut t);
     p.nlines = wrap(w, &t[..tl], body_w());
     p.ok = code >= 200 && code < 300;
+    /* A typed or linked "page.html#part2" opens on the anchor, not on the
+     * first line: the anchor table was just filled by strip_html(). */
+    if !scroll_to_frag(p, &ubuf[..un]) {
+        p.scroll = 0;
+    }
 
     let mut d = [0u8; 64];
     let mut n = 0;
@@ -1977,13 +2101,27 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         if tlen > 0 {
+                            let target_s = core::str::from_utf8(&target[..tlen]).unwrap_or("");
+                            let cur_s = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
+                            /* 页内目录（<a href="#part2">）的目标就是眼前这份
+                             * 文档：重新请求一遍等于把整页从网上下第二遍，
+                             * 而且停在顶部——目录点下去像没反应。这里只改
+                             * 地址并把滚动位置移到锚点。 */
+                            let hash_here = target_s.contains('#')
+                                && same_document(target_s, cur_s)
+                                && p.nlines > 0;
+
                             p.url[..tlen].copy_from_slice(&target[..tlen]);
                             p.url[tlen] = 0;
                             p.url_len = tlen;
                             p.focused = false;
                             p.sel = false;
                             remember(&mut p);
-                            load(&mut win, &mut p);
+                            if hash_here {
+                                scroll_to_frag(&mut p, &target[..tlen]);
+                            } else {
+                                load(&mut win, &mut p);
+                            }
                         } else {
                             p.focused = false;
                             p.sel = false;

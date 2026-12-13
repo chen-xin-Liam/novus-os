@@ -141,6 +141,36 @@ impl Runner {
         }
     }
 
+    /// 两条地址是否同一份文档（片段不算）。
+    fn same(&mut self, name: &str, a: &str, b: &str, want: bool) {
+        let got = url::same_document(a, b);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: same_document({:?}, {:?}) = {}, want {}", name, a, b, got, want);
+        }
+    }
+
+    /// 片段与页面上的 `id` 是否指同一个锚点。
+    fn anchor(&mut self, name: &str, id: &str, frag: &str, want: bool) {
+        let got = url::frag_matches(id, frag);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: frag_matches({:?}, {:?}) = {}, want {}", name, id, frag, got, want);
+        }
+    }
+
+    /// 地址里的片段部分。
+    fn frag(&mut self, name: &str, url: &str, want: Option<&str>) {
+        let got = url::fragment(url);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: fragment({:?}) = {:?}, want {:?}", name, url, got, want);
+        }
+    }
+
     /// 地址栏输入的补全：喂进去的是用户敲的原始字节，比对补完的地址与判定码。
     fn scheme(&mut self, name: &str, raw: &str, want: (&str, u8)) {
         let mut buf = [0u8; URL_MAX];
@@ -242,7 +272,7 @@ fn main() {
     r.res("query page + relative", "http://host?q=1", "page.html",
           Some("http://host/page.html"));
     r.res("query page + nested relative", "http://host?v=2", "a/b.html?x=1#f",
-          Some("http://host/a/b.html?x=1"));
+          Some("http://host/a/b.html?x=1#f"));
     r.res("query page + root absolute", "http://host?q=1", "/root",
           Some("http://host/root"));
     r.res("query page + query only", "http://host?q=1", "?p=2",
@@ -277,11 +307,11 @@ fn main() {
     /* 形如 host:port 的不是 scheme：冒号后全是数字，仍按相对路径解析。 */
     r.res("host:port is relative", "http://h/dir/page", "example.com:8080/x",
           Some("http://h/dir/example.com:8080/x"));
-    /* 纯片段仍然解析成同一文档（不能被 scheme 检查误伤）。 */
-    r.res("fragment still same doc", "http://h/a#x", "#sec", Some("http://h/a"));
+    /* 纯片段仍然解析成同一文档，并且片段留在地址里（见下面的锚点组）。 */
+    r.res("fragment still same doc", "http://h/a#x", "#sec", Some("http://h/a#sec"));
     r.res("absolute href wins", "http://h/a", "https://other/z", Some("https://other/z"));
     r.res("absolute href case", "http://h/a", "HTTP://H/x", Some("HTTP://H/x"));
-    r.res("pure fragment", "http://h/a", "#sec", Some("http://h/a"));
+    r.res("pure fragment", "http://h/a", "#sec", Some("http://h/a#sec"));
     r.res("port kept", "http://h:8080/a", "b", Some("http://h:8080/b"));
     r.res("userinfo kept in base", "http://u:p@h/a", "b", Some("http://u:p@h/b"));
     r.res("empty href", "http://h/a", "", Some("http://h/a"));
@@ -289,9 +319,8 @@ fn main() {
 
     /* ---- RFC 3986 5.4：参考实现给的标准向量 ----------------------------
      * 这些不是随手编的地址，而是 RFC 5.4.1/5.4.2 里逐条列出的 base + 引用 →
-     * 目标。片段不上线（本浏览器没有锚点表，纯 "#frag" 重新请求同一文档），
-     * 所以期望值是去片段后的那一列。42 条里只有 "http:g" 一条会失败：它把
-     * 页面自己的 scheme 也当成"别的协议"拒了。 */
+     * 目标。片段不参与解析（它不是路径的一部分），但属于地址：以前它被整个
+     * 丢掉，"#s" 和 "g#s" 的期望值都不带片段；现在接回去了，见每条的期望值。 */
     let base = "http://a/b/c/d;p?q";
     let rfc: &[(&str, &str)] = &[
         ("g", "http://a/b/c/g"),
@@ -301,12 +330,12 @@ fn main() {
         ("//g", "http://g"),
         ("?y", "http://a/b/c/d;p?y"),
         ("g?y", "http://a/b/c/g?y"),
-        ("#s", "http://a/b/c/d;p?q"),
-        ("g#s", "http://a/b/c/g"),
-        ("g?y#s", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"),
+        ("g#s", "http://a/b/c/g#s"),
+        ("g?y#s", "http://a/b/c/g?y#s"),
         (";x", "http://a/b/c/;x"),
         ("g;x", "http://a/b/c/g;x"),
-        ("g;x?y#s", "http://a/b/c/g;x?y"),
+        ("g;x?y#s", "http://a/b/c/g;x?y#s"),
         ("", "http://a/b/c/d;p?q"),
         (".", "http://a/b/c/"),
         ("./", "http://a/b/c/"),
@@ -334,8 +363,8 @@ fn main() {
         /* 查询串里的点段不是路径：原样保留。 */
         ("g?y/./x", "http://a/b/c/g?y/./x"),
         ("g?y/../x", "http://a/b/c/g?y/../x"),
-        ("g#s/./x", "http://a/b/c/g"),
-        ("g#s/../x", "http://a/b/c/g"),
+        ("g#s/./x", "http://a/b/c/g#s/./x"),
+        ("g#s/../x", "http://a/b/c/g#s/../x"),
         /* 5.4.2 的 "http:g"（浏览器读法，不是 RFC 的严格读法）。 */
         ("http:g", "http://a/b/c/g"),
     ];
@@ -636,6 +665,38 @@ fn main() {
     r.idn("trailing hyphen", "http://a-.example/", None);
     r.idn("empty middle label", "http://a..b/", None);
     r.idn("punycode longer than 63", &format!("http://{}.example/", "日".repeat(60)), None);
+
+    /* ---- 片段：属于地址、不参与解析、决定滚动 ---------------------------- */
+    r.res("typed page with fragment", "http://h/", "http://h/doc#part2",
+          Some("http://h/doc#part2"));
+    r.res("relative with fragment", "http://h/a/page", "x.html#p1",
+          Some("http://h/a/x.html#p1"));
+    r.res("root path with fragment", "http://h/a/page", "/b#p1", Some("http://h/b#p1"));
+    r.res("query with fragment", "http://h/a", "?q=1#p1", Some("http://h/a?q=1#p1"));
+    r.res("bare hash", "http://h/a", "#", Some("http://h/a#"));
+    r.res("empty href has no fragment", "http://h/a#x", "", Some("http://h/a"));
+    r.res("fragment keeps dots out of the path", "http://h/a/b", "c#x/./y",
+          Some("http://h/a/c#x/./y"));
+    r.frag("fragment of a page", "http://h/a#part2", Some("part2"));
+    r.frag("no fragment", "http://h/a", None);
+    r.frag("empty fragment", "http://h/a#", Some(""));
+    /* 页内目录靠这个判断「滚动」还是「重新请求」：host、path、query 都得一样，
+     * 只差片段；http/https 与查询串不同都算另一份文档。 */
+    r.same("hash nav is same doc", "http://h/a#x", "http://h/a", true);
+    r.same("two fragments same doc", "http://h/a#x", "http://h/a#y", true);
+    r.same("query differs", "http://h/a", "http://h/a?q=1", false);
+    r.same("host differs", "http://h/a", "http://g/a", false);
+    r.same("scheme differs", "https://h/a", "http://h/a", false);
+    r.same("path differs", "http://h/a/x", "http://h/a/y", false);
+    /* 锚点匹配：原样优先，其次百分号解码，最后 ASCII 大小写不敏感。 */
+    r.anchor("exact", "part2", "part2", true);
+    r.anchor("case-insensitive", "part2", "Part2", true);
+    r.anchor("percent decoded", "第 1 节", "%E7%AC%AC%201%20%E8%8A%82", true);
+    r.anchor("wrong anchor", "part2", "part3", false);
+    r.anchor("not decoded twice", "a%20b", "a%2520b", true);
+    r.anchor("bad escape stays literal", "a%zzb", "a%25zzb", true);
+    r.anchor("truncated escape", "a%2", "a%252", true);
+    r.anchor("empty id never matches", "", "x", false);
 
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;
