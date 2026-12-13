@@ -243,9 +243,13 @@ int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
                                   g_roots, g_nroots,
                                   now, novus_rs_sha256, rng_bridge);
     if (rc != 0) {
-      kputs("[HTTP] tls13 rc=");
-      kputs_hex((UINT64)(UINT32)rc);
-      kputs("\n");
+      if (rc == -2) {
+        kputs("[HTTP] tls13 negotiated TLS1.2\n");
+      } else {
+        kputs("[HTTP] tls13 rc=");
+        kputs_hex((UINT64)(UINT32)rc);
+        kputs("\n");
+      }
       /* Fall back to TLS 1.2 on a fresh connection. Every step here used to
        * return -1 silently, so a fallback that never got off the ground looked
        * exactly like a TLS 1.3 failure in the log: the last line the reader saw

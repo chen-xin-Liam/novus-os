@@ -275,14 +275,18 @@ static UINT32 build_clienthello(UINT8 *out, UINT32 cap, const char *host,
         __builtin_memcpy(p, host, hostlen);
         p += hostlen;
     }
-    /* supported_groups: x25519 */
+    /* supported_groups: x25519, secp256r1. Some TLS 1.2 servers (notably
+     * large CDNs) ignore x25519-only hellos and select ECDHE over P-256;
+     * offering both lets us talk to either without changing suites. */
     put16(p, 0x000A);
+    p += 2;
+    put16(p, 6);
     p += 2;
     put16(p, 4);
     p += 2;
-    put16(p, 2);
-    p += 2;
     put16(p, 0x001D);
+    p += 2;
+    put16(p, 0x0017);
     p += 2;
     /* ec_point_formats: uncompressed */
     put16(p, 0x000B);
@@ -383,7 +387,9 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     UINT8 seed[64];
     UINT8 pre_master[32];
     UINT8 base[32];
-    UINT8 peer_pub[32];
+    UINT8 peer_pub[65];
+    UINT8 p256_pub[65];
+    UINT16 curve = 0x001Du;
     x509_der_t certs[4];
     UINT32 chlen, mlen, i, ncerts = 0, siglen, sigalg, leaf_len;
     UINT8 tag;
@@ -489,12 +495,14 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     blen = mlen - 4u;
     if (blen < 4u) return -1;
     if (body[0] != 3u) return -1; /* named_curve */
-    if (rd16(body + 1) != 0x001Du) return -1; /* x25519 */
+    curve = (UINT16)rd16(body + 1);
+    if (curve != 0x001Du && curve != 0x0017u) return -1;
     {
         UINT32 pklen = body[3];
         if (blen < 4u + pklen + 4u) return -1;
-        if (pklen != 32u) return -1;
-        __builtin_memcpy(peer_pub, body + 4, 32);
+        if (curve == 0x001Du && pklen != 32u) return -1;
+        if (curve == 0x0017u && (pklen != 65u || body[4] != 0x04u)) return -1;
+        __builtin_memcpy(peer_pub, body + 4, pklen);
         i = 4u + pklen;
         sigalg = rd16(body + i);
         i += 2;
@@ -578,7 +586,11 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
     }
     DBG("ske signature ok");
 
-    tls_x25519(pre_master, c->priv, peer_pub);
+    if (curve == 0x0017u) {
+        if (tls_p256_shared(c->priv, peer_pub, pre_master) != 0) return -1;
+    } else {
+        tls_x25519(pre_master, c->priv, peer_pub);
+    }
     derive_keys(c, pre_master);
 
     /* ServerHelloDone */
@@ -592,15 +604,24 @@ static INT32 tls12_connect_common(tls12_client_t *c, const char *host, tls_io_t 
 
     /* ClientKeyExchange */
     {
-        UINT8 cke[1 + 32];
-        UINT8 hsmsg[4 + 1 + 32];
-        cke[0] = 32;
-        __builtin_memcpy(cke + 1, c->pub, 32);
+        UINT8 cke[1 + 65];
+        UINT8 hsmsg[4 + 1 + 65];
+        UINT32 cke_len;
+
+        if (curve == 0x0017u) {
+            tls_p256_public(c->priv, p256_pub);
+            cke[0] = 65;
+            __builtin_memcpy(cke + 1, p256_pub, 65);
+        } else {
+            cke[0] = 32;
+            __builtin_memcpy(cke + 1, c->pub, 32);
+        }
+        cke_len = 1u + cke[0];
         hsmsg[0] = HS_CLIENT_KEY_EXCHANGE;
-        put24(hsmsg + 1, 33);
-        __builtin_memcpy(hsmsg + 4, cke, 33);
-        tr_add(hsmsg, sizeof(hsmsg));
-        if (rec_write(c, HS_HANDSHAKE, hsmsg, sizeof(hsmsg)) != 0) return -1;
+        put24(hsmsg + 1, cke_len);
+        __builtin_memcpy(hsmsg + 4, cke, cke_len);
+        tr_add(hsmsg, 4u + cke_len);
+        if (rec_write(c, HS_HANDSHAKE, hsmsg, 4u + cke_len) != 0) return -1;
         DBG("CKE sent");
     }
 

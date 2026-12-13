@@ -37,6 +37,10 @@ static UINT32 g_txlen;
 static UINT32 g_rxlen;
 static UINT8  g_tx[NET_TCP_TX_CAP];
 static UINT8  g_rx[NET_TCP_RX_CAP];
+/* Each open gets a fresh 4-tuple. Reusing the port and ISN after a TLS
+ * fallback made the second SYN collide with the just-closed connection's
+ * TIME_WAIT entry, so the handshake sat in WAIT until the caller timed out. */
+static UINT32 g_conn_nonce;
 
 int          net_tcp_phase(void) { return (int)g_phase; }
 UINT32       net_tcp_rx_len(void) { return g_rxlen; }
@@ -187,8 +191,13 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_txlen = txlen;
   g_dst = ip;
   g_dport = port;
-  g_sport = (UINT16)(40000u + (sched_ticks() & 0x3FFu));
-  g_iss = 0x10000u + (sched_ticks() << 8);
+  g_conn_nonce++;
+  {
+    UINT64 wall = cpu_uptime_us();
+    UINT32 mix = g_conn_nonce * 0x9E3779B9u + (UINT32)(wall >> 10);
+    g_sport = (UINT16)(40000u + (mix % 20000u));
+    g_iss = 0x10000u + (UINT32)(wall >> 4) + g_conn_nonce * 0x10000u;
+  }
   g_snd = g_iss + 1u;
   g_snd_una = g_iss + 1u;
   g_rcv = 0;

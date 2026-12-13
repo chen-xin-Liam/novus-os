@@ -37,7 +37,7 @@ UINT32 tls13_build_clienthello(const char *host, const UINT8 random[32],
         return 0;
     }
     while (host && host[host_len]) host_len++;
-    if (cap < 4 + 2 + 32 + 33 + 2 + 4 + 2 + 300) return 0;
+    if (cap < 512u) return 0;
 
     p = out;
     p[0] = TLS13_HS_CLIENT_HELLO;
@@ -48,19 +48,29 @@ UINT32 tls13_build_clienthello(const char *host, const UINT8 random[32],
     __builtin_memcpy(p, random, 32); p += 32;
     *p++ = 32;                              /* legacy_session_id */
     __builtin_memcpy(p, session_id, 32); p += 32;
-    put16(p, 4); p += 2;                    /* cipher_suites len */
+    /* Offer TLS 1.2 suites alongside the TLS 1.3 ones. A number of large
+     * TLS 1.2-only endpoints answer a TLS-1.3-only hello with a fatal
+     * protocol_version alert; with both versions in supported_versions and
+     * familiar cipher IDs in the list they negotiate TLS 1.2 instead. The
+     * TLS 1.3 state machine detects that ServerHello and hands back to the
+     * TLS 1.2 client. */
+    put16(p, 12); p += 2;                   /* cipher_suites len */
     put16(p, 0x1301); p += 2;               /* TLS_AES_128_GCM_SHA256 */
     put16(p, 0x1303); p += 2;               /* TLS_CHACHA20_POLY1305_SHA256 */
+    put16(p, 0xC02F); p += 2;               /* ECDHE-RSA-AES128-GCM */
+    put16(p, 0xCCA8); p += 2;               /* ECDHE-RSA-CHACHA20 */
+    put16(p, 0xC02B); p += 2;               /* ECDHE-ECDSA-AES128-GCM */
+    put16(p, 0xCCA9); p += 2;               /* ECDHE-ECDSA-CHACHA20 */
     *p++ = 1; *p++ = 0;                     /* compression_methods */
 
     ext_lenp = p;
     p += 2;                                 /* extensions length */
     ext = p;
 
-    /* supported_versions: [0x0304] */
+    /* supported_versions: [0x0304, 0x0303] */
     put16(p, EXT_SUPPORTED_VERSIONS); p += 2;
-    put16(p, 3); p += 2;
-    *p++ = 2; put16(p, 0x0304); p += 2;
+    put16(p, 5); p += 2;
+    *p++ = 4; put16(p, 0x0304); p += 2; put16(p, 0x0303); p += 2;
 
     /* supported_groups: x25519 */
     put16(p, EXT_SUPPORTED_GROUPS); p += 2;
@@ -132,7 +142,17 @@ INT32 tls13_parse_serverhello(const UINT8 *msg, UINT32 len, UINT16 *cipher,
     if (p + i > end) return -1;
     p += i;
     if (p + 2 > end) return -1;
-    if (cipher) *cipher = rd16(p);
+    {
+        UINT16 chosen = rd16(p);
+        /* A TLS 1.2 ServerHello uses the same wire format but no TLS 1.3
+         * key_share. Report it distinctly so the caller can hand the
+         * connection to the TLS 1.2 client instead of deriving garbage
+         * keys from an x25519 share that was never sent. */
+        if (chosen != 0x1301u && chosen != 0x1302u && chosen != 0x1303u) {
+            return -2;
+        }
+        if (cipher) *cipher = chosen;
+    }
     p += 2;
     if (p >= end) return -1;
     i = *p++;         /* compression */

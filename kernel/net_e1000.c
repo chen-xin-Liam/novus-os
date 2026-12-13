@@ -214,7 +214,8 @@ static int e1000_send(netdev_t *d, const UINT8 *frame, UINT32 len) {
   e1000_desc_t *desc = &c->tx[i];
 
   if (len > BUF_SIZE || (*(volatile UINT8 *)&desc->status & 1u) == 0u) {
-    kputs("[NET] e1000_send BUSY slot="); { char b[12]; UINT32 p=0; b[p++]='0'; kputs(b); }
+    kputs("[NET] e1000_send BUSY slot=");
+    kputs_dec((UINT64)c->tx_tail);
     kputs("\n");
     return -1;
   }
@@ -228,7 +229,9 @@ static int e1000_send(netdev_t *d, const UINT8 *frame, UINT32 len) {
   __asm__ volatile("" : : : "memory");
   c->tx_tail = (c->tx_tail + 1u) % TX_COUNT;
   wr(c, E1000_TDT, c->tx_tail);
-  kputs("[NET] e1000_send OK len="); { char b[12]; UINT32 p=0; if (len>9){b[p++]='0'+len/10;b[p++]='0'+len%10;}else{b[p++]='0'+len;} kputs(b); kputs("\n"); }
+  kputs("[NET] e1000_send OK len=");
+  kputs_dec((UINT64)len);
+  kputs("\n");
   return 0;
 }
 
