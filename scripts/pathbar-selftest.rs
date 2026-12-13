@@ -16,11 +16,17 @@ mod pathbar;
 
 use pathbar::{resolve, Bar, CAP};
 
+static mut CHECKS: u32 = 0;
+
+fn tick() {
+    unsafe { CHECKS += 1 }
+}
+
 fn main() {
-    let mut checks = 0u32;
     let mut bad = 0u32;
 
     fn eq_str(name: &str, got: &str, want: &str, bad: &mut u32) {
+        tick();
         if got != want {
             *bad += 1;
             println!("FAIL {}: got {:?}, want {:?}", name, got, want);
@@ -28,6 +34,7 @@ fn main() {
     }
 
     fn eq_bool(name: &str, got: bool, want: bool, bad: &mut u32) {
+        tick();
         if got != want {
             *bad += 1;
             println!("FAIL {}: got {}, want {}", name, got, want);
@@ -35,6 +42,7 @@ fn main() {
     }
 
     fn res(name: &str, cur: &str, typed: &str, want: Option<&str>, bad: &mut u32) {
+        tick();
         let mut out = [0u8; CAP];
         let got = resolve(cur, typed, &mut out).map(|n| core::str::from_utf8(&out[..n]).unwrap().to_string());
         let want = want.map(|s| s.to_string());
@@ -81,6 +89,7 @@ fn main() {
     b.clear();
     eq_bool("fill-to-cap", b.insert(&s), true, &mut bad);
     eq_str("cap.text", b.text(), &s, &mut bad);
+    tick();
     if b.len() != s.len() {
         bad += 1;
         println!("FAIL cap.len: got {}, want {}", b.len(), s.len());
@@ -111,17 +120,115 @@ fn main() {
     eq_str("back.select-all.text", b.text(), "", &mut bad);
     eq_bool("back.select-all.all", b.select_all(), false, &mut bad);
 
+    /* Delete 删插入点后面那个字符：插入点在行尾时什么也不删。 */
     let mut b = Bar::new();
     b.clear();
-    b.insert("/ab"); /* 手打过内容的普通状态（非全选） */
-    eq_bool("del", b.del(), true, &mut bad);
-    eq_str("del.text", b.text(), "/a", &mut bad);
+    b.insert("/ab");
+    eq_bool("del.at-end", b.del(), false, &mut bad);
+    eq_str("del.at-end.text", b.text(), "/ab", &mut bad);
+    eq_bool("del.left", b.left(), true, &mut bad);
+    eq_bool("del.left2", b.left(), true, &mut bad);
+    eq_bool("del.mid", b.del(), true, &mut bad);
+    eq_str("del.mid.text", b.text(), "/b", &mut bad);
+
+    let mut b = Bar::new();
+    b.start("/disk0");
+    eq_bool("del.select-all", b.del(), true, &mut bad);
+    eq_str("del.select-all.text", b.text(), "", &mut bad);
 
     let mut b = Bar::new();
     b.start("/a/b");
     b.clear();
     eq_str("clear", b.text(), "", &mut bad);
     eq_bool("clear.empty", b.is_empty(), true, &mut bad);
+
+    /* ---- 插入点：方向键 / Home / End，在中间插和删 ---------------------- */
+    let mut b = Bar::new();
+    b.clear();
+    b.insert("/ac");
+    eq_bool("mid.left", b.left(), true, &mut bad);
+    eq_bool("mid.insert", b.insert("b"), true, &mut bad);
+    eq_str("mid.text", b.text(), "/abc", &mut bad);
+    if b.caret() != 3 {
+        bad += 1;
+        println!("FAIL mid.caret: got {}, want 3", b.caret());
+    }
+    tick();
+
+    let mut b = Bar::new();
+    b.clear();
+    b.insert("/abc");
+    eq_bool("back.mid.left1", b.left(), true, &mut bad);
+    eq_bool("back.mid.left2", b.left(), true, &mut bad);
+    eq_bool("back.mid", b.back(), true, &mut bad);
+    eq_str("back.mid.text", b.text(), "/bc", &mut bad);
+
+    let mut b = Bar::new();
+    b.clear();
+    b.insert("/\u{4e2d}x"); /* "/中x" = 1 + 3 + 1 字节 */
+    if b.caret() != 5 {
+        bad += 1;
+        println!("FAIL cjk.caret: got {}, want 5", b.caret());
+    }
+    tick();
+    eq_bool("cjk.left.one", b.left(), true, &mut bad);
+    eq_bool("cjk.left.two", b.left(), true, &mut bad);
+    if b.caret() != 1 {
+        bad += 1;
+        println!("FAIL cjk.caret.after: got {}, want 1", b.caret());
+    }
+    tick();
+    eq_bool("cjk.back", b.back(), true, &mut bad);
+    eq_str("cjk.back.text", b.text(), "\u{4e2d}x", &mut bad);
+    eq_str("cjk.head", b.head(), "", &mut bad);
+
+    /* 全选状态下按方向键等于收起选择：文本不变，插入点落到那一端。 */
+    let mut b = Bar::new();
+    b.start("/disk0");
+    eq_bool("sel.left", b.left(), true, &mut bad);
+    eq_bool("sel.left.all", b.select_all(), false, &mut bad);
+    eq_str("sel.left.text", b.text(), "/disk0", &mut bad);
+    if b.caret() != 0 {
+        bad += 1;
+        println!("FAIL sel.left.caret: got {}, want 0", b.caret());
+    }
+    tick();
+
+    let mut b = Bar::new();
+    b.start("/disk0");
+    eq_bool("sel.right", b.right(), true, &mut bad);
+    eq_bool("sel.right.all", b.select_all(), false, &mut bad);
+    if b.caret() != 6 {
+        bad += 1;
+        println!("FAIL sel.right.caret: got {}, want 6", b.caret());
+    }
+    tick();
+
+    let mut b = Bar::new();
+    b.clear();
+    b.insert("/ab");
+    eq_bool("home", b.home(), true, &mut bad);
+    if b.caret() != 0 {
+        bad += 1;
+        println!("FAIL home.caret: got {}, want 0", b.caret());
+    }
+    tick();
+    eq_str("home.head", b.head(), "", &mut bad);
+    eq_bool("end", b.end(), true, &mut bad);
+    if b.caret() != 3 {
+        bad += 1;
+        println!("FAIL end.caret: got {}, want 3", b.caret());
+    }
+    tick();
+    let mut b = Bar::new();
+    b.clear();
+    b.insert("a");
+    eq_bool("left.at-start", b.left(), true, &mut bad);
+    eq_bool("left.at-start.again", b.left(), false, &mut bad);
+    eq_bool("right.from-start", b.right(), true, &mut bad);
+    eq_bool("right.at-end", b.right(), false, &mut bad);
+    b.clear();
+    eq_bool("del.empty", b.del(), false, &mut bad);
 
     /* ---- 解析成绝对路径 -------------------------------------------------- */
     res("abs", "/disk0", "/disk0", Some("/disk0"), &mut bad);
@@ -166,7 +273,7 @@ fn main() {
     }
     res("cjk-too-long", "/", &cjk, None, &mut bad);
 
-    checks += 58;
+    let checks = unsafe { CHECKS };
     println!("pathbar-selftest: {} checks, {} failures", checks, bad);
     if bad != 0 {
         std::process::exit(1);

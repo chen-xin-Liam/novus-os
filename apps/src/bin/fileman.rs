@@ -78,6 +78,8 @@ const SORT_TYPE: u8 = 2;
 
 const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
+const KEY_LEFT: u32 = wm::KEY_LEFT;
+const KEY_RIGHT: u32 = wm::KEY_RIGHT;
 const KEY_HOME: u32 = wm::KEY_HOME;
 const KEY_END: u32 = wm::KEY_END;
 const KEY_PGUP: u32 = wm::KEY_PGUP;
@@ -707,6 +709,26 @@ impl State {
                 self.status = "已放弃输入路径";
             }
             KEY_ENTER => self.path_commit(port),
+            KEY_LEFT => {
+                if self.pbar.left() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_RIGHT => {
+                if self.pbar.right() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_HOME => {
+                if self.pbar.home() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_END => {
+                if self.pbar.end() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
             KEY_BACK => {
                 if self.pbar.back() {
                     self.status = "输入路径后按 Enter";
@@ -1461,7 +1483,7 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
 
         w.text(tx, ui::px(13), ui::text(), ui::fit(t, addr_w() - ui::px(16)));
         if !st.pbar.select_all() {
-            let cx = tx + ui::width(t);
+            let cx = tx + ui::width(st.pbar.head());
             let cw = ui::char_adv('M');
 
             if cx + cw < addr_x() + addr_w() - ui::px(6) {

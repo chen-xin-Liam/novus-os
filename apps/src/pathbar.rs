@@ -19,17 +19,19 @@ fn printable(s: &str) -> bool {
     s.as_bytes().iter().all(|&b| b >= 0x20 && b != 0x7f)
 }
 
-/// 一行可编辑的路径。
+/// 一行可编辑的路径。`caret` 是插入点（0..=len，且总落在 UTF-8 边界上），
+/// 方向键 / Home / End 移动它，插入和删除发生在它那里。
 #[derive(Clone, Copy)]
 pub struct Bar {
     buf: [u8; CAP],
     len: usize,
+    caret: usize,
     all: bool,
 }
 
 impl Bar {
     pub const fn new() -> Bar {
-        Bar { buf: [0u8; CAP], len: 0, all: false }
+        Bar { buf: [0u8; CAP], len: 0, caret: 0, all: false }
     }
 
     /// 点进地址栏：用当前路径填满，并置为「全选」。装不下时截到最后一个
@@ -42,6 +44,7 @@ impl Bar {
         self.buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
         self.buf[n..].fill(0);
         self.len = n;
+        self.caret = n;
         self.all = n > 0;
     }
 
@@ -49,8 +52,17 @@ impl Bar {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 
+    /// 插入点前面的那段文字：画光标时要按它的宽度定位。
+    pub fn head(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.caret]).unwrap_or("")
+    }
+
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub fn caret(&self) -> usize {
+        self.caret
     }
 
     pub fn is_empty(&self) -> bool {
@@ -64,50 +76,133 @@ impl Bar {
 
     pub fn clear(&mut self) {
         self.len = 0;
+        self.caret = 0;
         self.all = false;
         self.buf.fill(0);
     }
 
-    /// 追加一段文字（全选时先替换）。装不下、含控制符或空串返回 false，
-    /// 且不改动已有内容：半截路径会把用户带到另一个目录，不如不进去。
+    /// 插入一段文字（全选时先替换），插在插入点处。装不下、含控制符或空串
+    /// 返回 false，且不改动已有内容：半截路径会把用户带到另一个目录。
     pub fn insert(&mut self, s: &str) -> bool {
         if s.is_empty() || !printable(s) {
             return false;
         }
         if self.all {
             self.len = 0;
+            self.caret = 0;
             self.all = false;
         }
         if self.len + s.len() > CAP - 1 {
             return false;
         }
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        let at = self.caret;
+        let tail = self.len - at;
+        self.buf.copy_within(at..at + tail, at + s.len());
+        self.buf[at..at + s.len()].copy_from_slice(s.as_bytes());
         self.len += s.len();
+        self.caret += s.len();
         true
     }
 
-    /// 退格：删掉最后一个字符（中文按一个字符算）；全选时清空整行。
+    /// 退格：删掉插入点前面那个字符（中文按一个字符算）；全选时清空整行。
     pub fn back(&mut self) -> bool {
         if self.all {
             let had = self.len > 0;
             self.clear();
             return had;
         }
-        if self.len == 0 {
+        if self.caret == 0 {
             return false;
         }
-        let mut n = self.len - 1;
+        let mut n = self.caret - 1;
         while n > 0 && self.buf[n] & 0xc0 == 0x80 {
             n -= 1;
         }
-        self.len = n;
-        self.buf[n..].fill(0);
+        let d = self.caret - n;
+        let tail = self.len - self.caret;
+        self.buf.copy_within(self.caret..self.caret + tail, n);
+        self.len -= d;
+        self.caret = n;
+        self.buf[self.len..].fill(0);
         true
     }
 
-    /// Delete：没有光标，视觉上和退格一样删行尾那个字符。
+    /// Delete：删掉插入点后面的那个字符；全选时清空整行。
     pub fn del(&mut self) -> bool {
-        self.back()
+        if self.all {
+            let had = self.len > 0;
+            self.clear();
+            return had;
+        }
+        if self.caret >= self.len {
+            return false;
+        }
+        let mut end = self.caret + 1;
+        while end < self.len && self.buf[end] & 0xc0 == 0x80 {
+            end += 1;
+        }
+        let d = end - self.caret;
+        let tail = self.len - end;
+        self.buf.copy_within(end..end + tail, self.caret);
+        self.len -= d;
+        self.buf[self.len..].fill(0);
+        true
+    }
+
+    /// 左箭头：全选时收起选择、插入点落到行首，否则往前挪一个字符。
+    pub fn left(&mut self) -> bool {
+        if self.all {
+            self.all = false;
+            self.caret = 0;
+            return true;
+        }
+        if self.caret == 0 {
+            return false;
+        }
+        let mut n = self.caret - 1;
+        while n > 0 && self.buf[n] & 0xc0 == 0x80 {
+            n -= 1;
+        }
+        self.caret = n;
+        true
+    }
+
+    /// 右箭头：全选时收起选择、插入点落到行尾，否则往后挪一个字符。
+    pub fn right(&mut self) -> bool {
+        if self.all {
+            self.all = false;
+            self.caret = self.len;
+            return true;
+        }
+        if self.caret >= self.len {
+            return false;
+        }
+        let mut n = self.caret + 1;
+        while n < self.len && self.buf[n] & 0xc0 == 0x80 {
+            n += 1;
+        }
+        self.caret = n;
+        true
+    }
+
+    /// Home：插入点移到行首（选择同时收起）。
+    pub fn home(&mut self) -> bool {
+        if !self.all && self.caret == 0 {
+            return false;
+        }
+        self.all = false;
+        self.caret = 0;
+        true
+    }
+
+    /// End：插入点移到行尾（选择同时收起）。
+    pub fn end(&mut self) -> bool {
+        if !self.all && self.caret == self.len {
+            return false;
+        }
+        self.all = false;
+        self.caret = self.len;
+        true
     }
 }
 
