@@ -1,5 +1,5 @@
 /**
- * Novus OS - read-only ISO 9660 / Joliet volume reader.
+ * Novus OS - read-only ISO 9660 / Joliet / Rock Ridge volume reader.
  */
 #include "iso9660.h"
 
@@ -12,6 +12,10 @@ static UINT32 le32(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
          ((UINT32)p[3] << 24);
 }
+
+/* Rock Ridge ("SP"/"NM") support lives further down; mount() needs the first
+ * of the two to decide whether names may be read from the System Use Area. */
+static int rr_declared(const UINT8 *rec, UINT32 rec_len);
 
 static int str_eq(const char *a, const char *b) {
   UINTN i = 0;
@@ -61,6 +65,10 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   UINT32 jol_lba = 0;
   UINT32 jol_size = 0;
   UINT32 lba;
+  /* The chosen descriptor's root directory record, kept for the SUSP check:
+   * the "SP" entry that turns "NM" into a name lives in this one record. */
+  UINT8  root_rec[256];
+  UINT32 root_rec_len = 0;
 
   if (fs == NULL || dev == NULL) {
     return -1;
@@ -89,6 +97,11 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
     if (vd[0] == 1u && prim_lba == 0u) {
       prim_lba = le32(vd + 158);
       prim_size = le32(vd + 166);
+      root_rec_len = vd[156];
+      if (root_rec_len > sizeof(root_rec)) {
+        root_rec_len = sizeof(root_rec);
+      }
+      memcpy(root_rec, vd + 156, root_rec_len);
     }
     if (vd[0] == 2u && memcmp(vd + 88, "%/E", 3) == 0 &&
         jol_lba == 0u) {
@@ -105,6 +118,13 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
     fs->root_size = prim_size;
   } else {
     return -1;
+  }
+  /* Rock Ridge names only matter when Joliet did not already answer with the
+   * real ones; on a disc carrying both, the two agree and Joliet is already
+   * read. On a Linux-burned disc there is no Joliet at all - that is exactly
+   * the volume whose entries used to list as 8.3. */
+  if (fs->joliet == 0u) {
+    fs->rr = (UINT8)(rr_declared(root_rec, root_rec_len) != 0 ? 1u : 0u);
   }
   if (fs->root_size == 0u) {
     fs->root_size = ISO9660_SECTOR;
@@ -211,6 +231,138 @@ static void decode_name(iso9660_fs_t *fs, const UINT8 *id, UINT32 len,
   out[n] = '\0';
 }
 
+/* ---- Rock Ridge (SUSP) names ------------------------------------------
+ *
+ * A disc built on Linux (`genisoimage -R`, xorriso's default) keeps the real
+ * names in the System Use Area of each directory record as SUSP entries; the
+ * ISO identifier beside them is the 8.3 upper-case form. Reading only that
+ * identifier turned "Read Me.txt" into "READ_ME.TXT" (and two names differing
+ * past byte 8 into the same one), so a file could not be opened by the name
+ * its own volume lists. The entries used here:
+ *
+ *   SP  4 bytes of len/version/"SP"/0xBE/0xEF, in the *root* record only.
+ *       Its presence is what makes "NM" trustworthy: other extensions also
+ *       write opaque bytes into this area.
+ *   NM  flags byte + name bytes; bit0 says another NM carries the rest,
+ *       bits 1 and 2 mark the "." and ".." names and are not file names.
+ *
+ * A continuation area ("CE") is not followed: a name split across one keeps
+ * the ISO identifier rather than half of the long one. Damaged or over-long
+ * entries stop the walk, and the caller falls back to the ISO name. */
+
+/* Does this record's System Use Area declare SUSP with Rock Ridge? */
+static int rr_declared(const UINT8 *rec, UINT32 rec_len) {
+  UINT32 nlen;
+  UINT32 p;
+
+  if (rec == NULL || rec_len < 34u) {
+    return 0;
+  }
+  nlen = rec[32];
+  p = 33u + nlen;
+  if ((nlen & 1u) == 0u) {
+    p++; /* ISO 9660 9.1.12: a padding byte follows an even identifier */
+  }
+  while (p + 4u <= rec_len) {
+    UINT32 elen = rec[p];
+
+    if (elen == 0u) {
+      return 0; /* rest of the area is padding */
+    }
+    if (elen < 4u || p + elen > rec_len) {
+      return 0;
+    }
+    if (rec[p + 2u] == 'S' && rec[p + 3u] == 'P' && elen >= 7u &&
+        rec[p + 4u] == 0xBEu && rec[p + 5u] == 0xEFu) {
+      return 1;
+    }
+    p += elen;
+  }
+  return 0;
+}
+
+/* Assemble the name from the "NM" entries in one System Use Area. Returns 1
+ * when a complete name was assembled, 0 when there is none, it is damaged, or
+ * it does not fit the VFS limit (a partial name would name nothing: the caller
+ * keeps the ISO identifier instead). */
+static int rr_name(const UINT8 *sua, UINT32 len, char *out) {
+  UINT32 p = 0;
+  UINT32 n = 0;
+  int    overlong = 0;
+  int    pending = 0;
+
+  if (sua == NULL || out == NULL) {
+    return 0;
+  }
+  out[0] = '\0';
+  while (p + 4u <= len) {
+    UINT32 elen = sua[p];
+    UINT8  flags;
+    UINT32 k;
+
+    if (elen == 0u) {
+      break; /* padding to the end of the record */
+    }
+    if (elen < 4u || p + elen > len) {
+      return 0; /* a length that leaves the record: nothing after it is real */
+    }
+    if (sua[p + 2u] != 'N' || sua[p + 3u] != 'M') {
+      p += elen;
+      continue;
+    }
+    if (elen < 5u) {
+      return 0;
+    }
+    flags = sua[p + 4u];
+    pending = (flags & 0x01u) != 0u;
+    if ((flags & 0x06u) != 0u) {
+      /* "self" or "parent" pseudo-name, not something to look up. */
+      p += elen;
+      if (pending) {
+        return 0;
+      }
+      continue;
+    }
+    for (k = 5u; k < elen; k++) {
+      if (n + 1u >= (UINT32)VFS_NAME_MAX) {
+        overlong = 1;
+        break;
+      }
+      out[n++] = (char)sua[p + k];
+    }
+    p += elen;
+    if (overlong != 0) {
+      break;
+    }
+  }
+  if (pending != 0 || overlong != 0) {
+    /* A prefix is not the file's name, and neither is a cut one: keep the
+     * ISO identifier. */
+    out[0] = '\0';
+    return 0;
+  }
+  out[n] = '\0';
+  /* A name the VFS cannot address ("/" would split the path, NUL ends it)
+   * is no better than the ISO identifier. The two relative names are not
+   * file names either: a record renamed to "." would shadow the directory
+   * itself on every lookup. */
+  if (n == 0u) {
+    return 0;
+  }
+  if ((n == 1u && out[0] == '.') ||
+      (n == 2u && out[0] == '.' && out[1] == '.')) {
+    out[0] = '\0';
+    return 0;
+  }
+  for (p = 0; p < n; p++) {
+    if (out[p] == '/' || out[p] == '\0') {
+      out[0] = '\0';
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   UINT8  sec[ISO9660_SECTOR];
   UINT32 lba;
@@ -274,6 +426,25 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
       size = le32(sec + off + 10u);
       flags = sec[off + 25u];
       decode_name(fs, sec + off + 33u, nlen, name);
+      if (fs->rr != 0u) {
+        /* The System Use Area follows the identifier and its padding byte
+         * and runs to the end of this record. */
+        UINT32 sua = off + 33u + nlen;
+        char   rrname[VFS_NAME_MAX + 1u];
+
+        if ((nlen & 1u) == 0u) {
+          sua++;
+        }
+        if (sua < off + rec &&
+            rr_name(sec + sua, off + rec - sua, rrname) != 0) {
+          UINT32 k;
+
+          for (k = 0; k + 1u < sizeof(name) && rrname[k] != '\0'; k++) {
+            name[k] = rrname[k];
+          }
+          name[k] = '\0';
+        }
+      }
       if (name[0] == '\0') {
         rc = -1;
         break;
