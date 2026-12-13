@@ -170,10 +170,28 @@ static void damage_popup(void) {
   ng_damage(popup_target());
 }
 
+/* Drop the composition and repaint the popup's pixels. take_commit() can
+ * rely on the caret still being there (it damages the target box as well);
+ * this one is called exactly when the caret may already be gone - a card
+ * hiding, the focus moving to another widget - so the box the popup was
+ * last painted into is the only rectangle known to be dirty. */
+void nd_ime_cancel(void) {
+  if (!g_ime.active && !g_ime.drawn) {
+    return;
+  }
+  if (g_ime.drawn) {
+    ng_damage(popup_visual(g_ime.box.x, g_ime.box.y));
+  }
+  ng_damage(popup_target());
+  g_ime.active = 0;
+  g_ime.n = 0;
+  g_ime.py[0] = '\0';
+  g_ime.drawn = 0;
+}
+
 /* Finish the composition and hand back the selected codepoint (0 when the
  * candidate list was empty). A selection is a Unicode codepoint, not a byte
- * from the candidate table. */
-static UINT32 take_commit(void) {
+ * from the candidate table. */static UINT32 take_commit(void) {
   UINT32 cp = 0;
 
   if (g_ime.n != 0u && g_ime.sel < g_ime.n) {
@@ -457,6 +475,7 @@ int nd_ime_key_ex(UINT32 key, UINT32 *commit) {
   return 0;
 }
 int  nd_ime_active(void) { return 0; }
+void nd_ime_cancel(void) {}
 void nd_ime_bounds(INT32 *x, INT32 *y, INT32 *w, INT32 *h) {
   (void)x;
   (void)y;

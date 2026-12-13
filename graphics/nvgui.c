@@ -613,6 +613,11 @@ void ng_show(ng_widget_t *w, int visible) {
   } else {
     w->flags &= ~NG_WF_VISIBLE;
     if (widget_contains(w, g_ctx.focus)) {
+      /* The caret is about to disappear: the candidate window is painted
+       * outside this widget, so nothing would ever repaint those pixels -
+       * closing the start menu with pinyin still composing left the popup
+       * floating over the desktop. */
+      nd_ime_cancel();
       g_ctx.focus = 0;
     }
     if (widget_contains(w, g_ctx.hover)) {
@@ -692,6 +697,12 @@ void ng_focus_set(ng_widget_t *w) {
     return;
   }
   if (g_ctx.focus != 0) {
+    /* Moving the keyboard off a text box ends its composition, and the popup
+     * it drew has to go with it - a click on another control used to leave
+     * the candidate window on screen with nothing left to redraw. */
+    if (g_ctx.focus->type == NG_TEXTBOX) {
+      nd_ime_cancel();
+    }
     g_ctx.focus->state &= ~NG_ST_FOCUS;
     ng_damage_widget(g_ctx.focus);
   }
