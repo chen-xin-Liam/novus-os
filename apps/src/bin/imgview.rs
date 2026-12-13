@@ -35,13 +35,13 @@ fn buffer(size: usize, va: u64) -> Option<u32> {
     Some(handle)
 }
 
-fn read_jpeg(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
+fn read_image(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
     let stat = fs::stat(path).filter(|s| s.mode == fs::MODE_FILE)
-        .ok_or("Cannot open JPEG")?;
+        .ok_or("Cannot open image")?;
     if stat.size == 0 || stat.size > dst.len() as u64 {
-        return Err("JPEG must be between 1 byte and 8 MiB");
+        return Err("Image must be between 1 byte and 8 MiB");
     }
-    let fd = fs::open(path, false).ok_or("Cannot open JPEG")?;
+    let fd = fs::open(path, false).ok_or("Cannot open image")?;
     let result = (|| {
         let mut n = 0;
         let size = stat.size as usize;
@@ -49,7 +49,7 @@ fn read_jpeg(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
             let end = (n + 4096).min(size);
             let got = fs::read(fd, &mut dst[n..end]);
             if got <= 0 {
-                return Err("Cannot read JPEG");
+                return Err("Cannot read image");
             }
             n += got as usize;
         }
@@ -61,29 +61,29 @@ fn read_jpeg(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
 
 fn show(win: &wm::Win, path: &str, handle: u32) -> Result<(), &'static str> {
     if !path.starts_with('/') {
-        return Err("Enter an absolute JPEG path");
+        return Err("Enter an absolute image path");
     }
     let mut dims = [0; 2];
     let rc = unsafe {
         let input = core::slice::from_raw_parts_mut(INPUT_VA as *mut u8, INPUT_CAP);
-        let len = read_jpeg(path, input)?;
+        let len = read_image(path, input)?;
         imgview_decode(input.as_ptr(), len as u32, (INPUT_VA as usize + INPUT_CAP) as *mut u8,
                        WORK_CAP as u32, PIXEL_VA as *mut u32, PIXEL_CAP as u32, dims.as_mut_ptr())
     };
     if rc != 0 {
-        return Err("Cannot decode JPEG within the image limits");
+        return Err("Cannot decode image within the image limits");
     }
     if !win.surface_fit(handle, IMAGE_TOP, dims[0], dims[1]) {
-        return Err("Cannot display JPEG surface");
+        return Err("Cannot display image surface");
     }
-    sys::write(b"[APP] imgview: JPEG decoded\n");
+    sys::write(b"[APP] imgview: image decoded\n");
     Ok(())
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let Some(port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
-    let Some(mut win) = wm::Win::create(port, 180, 120, 512, 348 + wm::FRAME_H, "JPEG Viewer")
+    let Some(mut win) = wm::Win::create(port, 180, 120, 512, 348 + wm::FRAME_H, "Image Viewer")
         else { sys::exit(1) };
 
     let handle = buffer(INPUT_CAP + WORK_CAP, INPUT_VA)
@@ -110,7 +110,7 @@ pub extern "C" fn _start() -> ! {
         let label = core::str::from_utf8(&path[..len]).unwrap_or("");
         let mut start = label.len().saturating_sub(48);
         while !label.is_char_boundary(start) { start += 1; }
-        win.text(8, 6, ui::text(), if len == 0 { "Absolute JPEG path, then Enter" } else { &label[start..] });
+        win.text(8, 6, ui::text(), if len == 0 { "Absolute image path, then Enter" } else { &label[start..] });
         if let Some(message) = error {
             if have_image {
                 // Cover the previous image while the error is displayed.

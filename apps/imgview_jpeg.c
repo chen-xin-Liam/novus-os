@@ -283,10 +283,23 @@ void imgview_emit(const nd_surface_t *src, UINT32 *dst, UINT32 dw, UINT32 dh,
   }
 }
 
+/* GIF decoder: see imgview_gif.c. It shares the fit geometry and the scratch
+ * bank with the JPEG path, so it is included here rather than compiled as a
+ * second translation unit. */
+#include "imgview_gif.c"
+
 int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
                    UINT32 *pixels, UINT32 pixel_cap, UINT32 dims[2]) {
   nd_surface_t image = {0};
   int w, h, scale = 1, orientation;
+
+  if (file == NULL || work == NULL || pixels == NULL || dims == NULL) return -1;
+  scratch = work;
+  capacity = work_size;
+  used = 0u;
+  if (imgview_is_gif(file, len)) {
+    return imgview_gif_decode(file, len, pixels, pixel_cap, dims);
+  }
   if (nd_jpeg_size(file, len, &w, &h) != 0 || w <= 0 || h <= 0 ||
       w > 4096 || h > 4096) return -1;
   /* Shrink with the decoder's own IDCT while that is enough to fit the
@@ -297,9 +310,6 @@ int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
                        ((h + scale - 1) / scale) > IMGVIEW_DECODE_PX) {
     scale *= 2;
   }
-  scratch = work;
-  capacity = work_size;
-  used = 0u;
   if (nd_jpeg_decode(file, len, scale, &image) != 0) return -1;
   orientation = imgview_orientation(file, len);
   if (orientation == 1 && (UINT64)image.w * (UINT64)image.h <= pixel_cap) {

@@ -40,6 +40,14 @@ fn main() {
         expect(&format!("app_for({})", name), app_for(name), want, &mut bad);
         checks += 1;
     }
+    /* The viewer decodes GIF too (imgview_gif.c); the file manager has to
+     * route .gif there or a double-click still says no application. */
+    const ANIMATIONS: [&str; 4] = ["anim.gif", "ANIM.GIF", "a.b.GiF", "x.tar.gif.2024"];
+    for (i, name) in ANIMATIONS.iter().enumerate() {
+        let want = if i + 1 == ANIMATIONS.len() { None } else { Some(VIEWER) };
+        expect(&format!("app_for({})", name), app_for(name), want, &mut bad);
+        checks += 1;
+    }
     const NOT_IMAGES: [&str; 8] = [
         "photo.png",
         "photo",

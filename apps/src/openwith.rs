@@ -5,9 +5,10 @@
 //! this module answers *which* app should get it, and launch.rs hands that app
 //! the path through a small file under /temp/launch.
 //!
-//! The table is deliberately tiny. The viewer decodes JPEG only (nd_jpeg), and
-//! no built-in app can take a local file of any other type yet - inventing an
-//! association would only open a window that says "cannot open". The extension
+//! The table is deliberately tiny. The viewer decodes JPEG and GIF
+//! (apps/imgview_jpeg.c, imgview_gif.c), and no built-in app can take a local
+//! file of any other type yet - inventing an association would only open a
+//! window that says "cannot open". The extension
 //! match is ASCII case-insensitive because a FAT16/FAT32 stick from Windows
 //! stores names upper-case: its `SETUP.EXE` used to fall through to
 //! "no program for this file" while `setup.exe` ran.
@@ -39,7 +40,7 @@ pub fn is_exe(name: &str) -> bool {
 
 /// The app that opens `name`, or None when nothing built in can.
 pub fn app_for(name: &str) -> Option<&'static str> {
-    if ext_is(name, "jpg") || ext_is(name, "jpeg") {
+    if ext_is(name, "jpg") || ext_is(name, "jpeg") || ext_is(name, "gif") {
         Some(VIEWER)
     } else {
         None
