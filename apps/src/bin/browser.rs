@@ -3470,6 +3470,23 @@ pub extern "C" fn _start() -> ! {
                         repaint = key_repaint;
                     }
                 }
+                /* Maximized / restored: the column width and the number of
+                   visible rows both follow the new client area, so the page
+                   has to be rewrapped or a window that grew keeps its old
+                   break points and its old scroll range. */
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        if p.nlines > 0 {
+                            let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
+                            p.nlines = wrap(&win, &text()[..tl], body_w());
+                            let last = p.nlines.saturating_sub(visible());
+                            if p.scroll > last {
+                                p.scroll = last;
+                            }
+                        }
+                        repaint = 2;
+                    }
+                }
                 _ => {}
             }
         }

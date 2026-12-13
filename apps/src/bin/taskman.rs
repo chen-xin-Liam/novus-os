@@ -910,6 +910,17 @@ pub extern "C" fn _start() -> ! {
                         redraw = true;
                     }
                 }
+                /* The WM reports the client area after a maximize or a
+                   restore. Adopting it re-scales the layout; the list has to
+                   re-clamp its scroll against the new number of visible rows,
+                   or a value that was legal in the old geometry scrolls past
+                   the last row. */
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        list.settle();
+                        redraw = true;
+                    }
+                }
                 _ => {}
             }
         }

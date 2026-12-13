@@ -2211,6 +2211,17 @@ pub extern "C" fn _start() -> ! {
                     }
                     draw(&mut win, &mut st, accent);
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        /* More rows fit in a taller client area; the scroll
+                         * offset that was legal before may now be past the
+                         * end of the listing. Wheel with zero notches is the
+                         * clamp. */
+                        let shown = visible_rows(&st).max(1);
+                        st.offset = listview::wheel_offset(st.offset, st.dn, shown, 0);
+                        draw(&mut win, &mut st, accent);
+                    }
+                }
                 _ => {}
             }
         }

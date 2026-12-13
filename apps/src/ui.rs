@@ -303,6 +303,8 @@ pub fn window_size(sys_port: u64, design_w: i16, design_h: i16) -> (i16, i16, i1
 
 static L_W: AtomicI16 = AtomicI16::new(DESIGN_W);
 static L_H: AtomicI16 = AtomicI16::new(DESIGN_H);
+static L_DW: AtomicI16 = AtomicI16::new(DESIGN_W);
+static L_DH: AtomicI16 = AtomicI16::new(DESIGN_H);
 static L_SCALE: AtomicI16 = AtomicI16::new(1000);
 static L_NAV: AtomicI16 = AtomicI16::new(168);
 static L_CX: AtomicI16 = AtomicI16::new(188);
@@ -322,6 +324,8 @@ static L_BIG: AtomicBool = AtomicBool::new(false);
 pub fn set_layout(w: i16, h: i16, design_w: i16, design_h: i16) {
     let l = layout_for(w, h, design_w, design_h);
 
+    L_DW.store(design_w, Ordering::Relaxed);
+    L_DH.store(design_h, Ordering::Relaxed);
     L_W.store(l.w, Ordering::Relaxed);
     L_H.store(l.h, Ordering::Relaxed);
     L_SCALE.store(l.scale, Ordering::Relaxed);
@@ -335,6 +339,20 @@ pub fn set_layout(w: i16, h: i16, design_w: i16, design_h: i16) {
     L_SUB.store(l.subtitle_y, Ordering::Relaxed);
     L_FOOT.store(l.footer_h, Ordering::Relaxed);
     L_BIG.store(l.big_type, Ordering::Relaxed);
+}
+
+/// The window's client area changed (the user maximized or restored the
+/// window): recompute the layout against the design size this application
+/// published. Returns whether the area really moved, so the caller only
+/// repaints when there is something new to draw. Without this an application
+/// kept the geometry it was created with and painted a maximized window full
+/// of empty space.
+pub fn adopt_client_size(w: i16, h: i16) -> bool {
+    if w == cw() && h == ch() {
+        return false;
+    }
+    set_layout(w, h, L_DW.load(Ordering::Relaxed), L_DH.load(Ordering::Relaxed));
+    true
 }
 
 /// The client width the window was given.

@@ -35,6 +35,7 @@ pub const RSP_ERR: u16 = 0x0002;
 pub const EV_MOUSE: u16 = 0x0202;
 pub const EV_KEY: u16 = 0x0203;
 pub const EV_FOCUS: u16 = 0x0204;
+pub const EV_RESIZE: u16 = 0x0205;
 pub const EV_CLOSE: u16 = 0x0206;
 
 pub const OP_FILL: u8 = 1;
@@ -181,8 +182,17 @@ struct KeyEvent {
     pad: [u8; 3],
 }
 
-pub const MOUSE_MOVE: u8 = 1;
-pub const MOUSE_DOWN: u8 = 2;
+/// The client area the window has now, sent after maximize, restore or
+/// un-minimizing a maximized window.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResizeEvent {
+    win: u32,
+    w: i32,
+    h: i32,
+}
+
+pub const MOUSE_MOVE: u8 = 1;pub const MOUSE_DOWN: u8 = 2;
 pub const MOUSE_UP: u8 = 3;
 /// A wheel notch delivered to the window under the pointer; the amount and
 /// the sign are in `MouseEvent.wheel`.
@@ -215,6 +225,8 @@ pub enum Ev {
     Mouse(MouseEvent),
     Key(u32, u8),
     Focus(u32),
+    /// New client area width and height (see `ui::adopt_client_size`).
+    Resize(i32, i32),
     Close,
     Other(u16),
 }
@@ -297,6 +309,11 @@ fn decode_any(m: ipc::Msg) -> Option<(u32, Ev)> {
             let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
             return Some((w, Ev::Focus(w)));
         }
+        EV_RESIZE => {
+            if let Some(e) = m.read::<ResizeEvent>() {
+                return Some((e.win, Ev::Resize(e.w, e.h)));
+            }
+        }
         other => return Some((0, Ev::Other(other))),
     }
     None
@@ -324,6 +341,13 @@ fn decode_for(m: ipc::Msg, id: u32) -> Option<Ev> {
             }
         }
         EV_FOCUS => return Some(Ev::Focus(id)),
+        EV_RESIZE => {
+            if let Some(e) = m.read::<ResizeEvent>() {
+                if e.win == id {
+                    return Some(Ev::Resize(e.w, e.h));
+                }
+            }
+        }
         other => return Some(Ev::Other(other)),
     }
     None

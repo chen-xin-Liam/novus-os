@@ -568,6 +568,7 @@ static void clamp_rect(nd_rect_t *r) {
 }
 
 static void win_unminimize(nwm_window_t *w);
+static void notify_client_size(nwm_window_t *w);
 
 int nwm_activate_owner(UINT64 owner) {
   INT32 z;
@@ -575,12 +576,17 @@ int nwm_activate_owner(UINT64 owner) {
     UINT32 i = g_z[z];
     nwm_window_t *w = &g_wins[i];
     if (w->used && w->owner == owner) {
+      INT32 ow = client_rect(w).w;
+      INT32 oh = client_rect(w).h;
       /* A minimized window keeps its pre-minimize geometry: do not stamp
        * state 0 over a maximized one, and do not lose the restore rect. */
       win_unminimize(w);
       z_raise((int)i);
       focus_set((int)i);
       damage_frame(w->rect);
+      if (client_rect(w).w != ow || client_rect(w).h != oh) {
+        notify_client_size(w);
+      }
       return 1;
     }
   }
@@ -1235,6 +1241,22 @@ static void req_raise(const ipc_msg_t *m) {
   ack(m, id, NWM_OK);
 }
 
+/* Tell the client what its client area is now. Every application draws in
+ * client coordinates and sizes its layout from the area it was given, but
+ * maximizing only used to change the frame: the client kept painting at the
+ * size it was created with, so a maximized window showed its contents in a
+ * corner and a blank field everywhere else. The event is only sent when the
+ * area really changed, so a minimize (which keeps the rectangle) stays quiet. */
+static void notify_client_size(nwm_window_t *w) {
+  nwm_ev_resize_t ev;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.win = w->id;
+  ev.w = client_rect(w).w;
+  ev.h = client_rect(w).h;
+  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+}
+
 /* The geometry a maximized window takes: the screen without the dock band.
  * Both the title-bar path and the context menu use it. */
 static nd_rect_t win_max_rect(void) {
@@ -1296,6 +1318,7 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
   UINT32     id = 0;
   nwm_window_t *w;
   int        st = NWM_OK;
+  INT32      ow, oh;
 
   if (m->hdr.len < 4u) {
     ack(m, 0, NWM_EBADPAY);
@@ -1308,6 +1331,8 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
     return;
   }
   damage_frame(w->rect);
+  ow = client_rect(w).w;
+  oh = client_rect(w).h;
   if (mode == 1u) {
     if (w->state == 1u) {
       win_unminimize(w);
@@ -1334,6 +1359,9 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
     }
   }
   damage_frame(w->rect);
+  if (client_rect(w).w != ow || client_rect(w).h != oh) {
+    notify_client_size(w);
+  }
   ack(m, id, NWM_OK);
 }
 
@@ -2040,10 +2068,13 @@ static void handle_request(const ipc_msg_t *m) {
  * rectangles; the compositor paints them on the same tick. */
 void nwm_window_command(UINT32 id, UINT32 op) {
   nwm_window_t *w = win_get(id);
+  INT32         ow, oh;
 
   if (w == 0 || w->used == 0u) {
     return;
   }
+  ow = client_rect(w).w;
+  oh = client_rect(w).h;
   damage_frame(w->rect);
   switch (op) {
   case 0u: /* restore */
@@ -2085,6 +2116,9 @@ void nwm_window_command(UINT32 id, UINT32 op) {
     break;
   }
   damage_frame(w->rect);
+  if (client_rect(w).w != ow || client_rect(w).h != oh) {
+    notify_client_size(w);
+  }
 }
 
 /* ---- input routing ---------------------------------------------------- */

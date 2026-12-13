@@ -1641,6 +1641,12 @@ fn window_mode() -> ! {
                     }
                 }
             }
+            /* A maximized terminal has more rows and columns: the layout has
+               to follow or the last lines of the viewport are blank. */
+            Some(wm::Ev::Resize(w, h)) => {
+                ui::adopt_client_size(w as i16, h as i16);
+                view = 0;
+            }
             Some(wm::Ev::Other(_)) => {}
             /* wait_event() parks on the inbox and only comes back empty when
              * its park timed out, so the loop just repaints and parks again.
