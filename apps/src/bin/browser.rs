@@ -2960,33 +2960,56 @@ fn draw_addr(w: &mut wm::Win, p: &Page) {
     w.fill(ax, ay, aw, ah, ui::bg());
     w.frame(ax, ay, aw, ah, if p.focused { ui::accent() } else { ui::line() });
     let url = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
-    /* The address shows its tail: drop characters from the front until it
-     * fits the box and stays inside one text op (the WM carries 96 bytes). */
+    let avail = (aw - ui::px(16)).max(0);
+    /* The address shows its tail: drop characters from the front until what
+     * is left fits the box and stays inside one text op (the WM carries 96
+     * bytes). That is the right window for a caret at the end, which is where
+     * the field starts and where most typing happens. It was the wrong window
+     * for every other caret position: Home, or a click that left the caret in
+     * the head of a long address, drew the caret on the left edge while the
+     * bar went on showing the far end of the string, so the characters being
+     * edited were not on screen at all. When the caret sits left of the tail
+     * window, the window starts at the caret and is cut at the right edge
+     * instead, the way the caret-visible scrolling in a desktop browser works. */
     let mut shown = url;
     let mut skip = 0usize;
     while !shown.is_empty()
-        && (ui::width(shown) > aw - ui::px(16) || shown.len() > OP_BYTES)
+        && (ui::width(shown) > avail || shown.len() > OP_BYTES)
     {
         let step = utf8_next(shown.as_bytes(), 0);
         skip += step;
         shown = &shown[step..];
     }
+    if p.focused && !p.sel {
+        let c = p.caret.min(p.url_len);
+        if c < skip {
+            skip = c;
+            shown = ui::fit(&url[skip..], avail);
+            if shown.len() > OP_BYTES {
+                let mut n = OP_BYTES;
+                while n > 0 && !shown.is_char_boundary(n) {
+                    n -= 1;
+                }
+                shown = &shown[..n];
+            }
+        }
+    }
     /* A click on the field selects the whole address, the way a desktop
      * browser does, so the next keystroke starts a new address instead of
      * appending to the one already there. */
     if p.sel && !shown.is_empty() {
-        let ink = ui::width(shown).min(aw - ui::px(16)).max(0);
+        let ink = ui::width(shown).min(avail).max(0);
         w.fill(ax + ui::px(8), ay + ui::px(5), ink, ah - ui::px(10), ui::accent());
     }
     w.text(ax + ui::px(8), ay + ui::px(7),
            if p.sel { ui::bg() } else { ui::text() }, shown);
     if p.focused && !p.sel {
-        /* The bar shows the tail of a long address, so the caret is measured
-         * from the first visible character, not from the start of the string.
-         * A caret scrolled out of view parks on the left edge instead of
-         * drawing outside the field. */
+        /* The bar shows a window into a long address, so the caret is
+         * measured from the first visible character, not from the start of
+         * the string, and stays inside the field even when it sits past the
+         * last visible one. */
         let c = p.caret.min(p.url_len).max(skip);
-        let ink = ui::width(&url[skip..c]).max(0);
+        let ink = ui::width(&url[skip..c]).min(avail).max(0);
         w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
     }
 }
