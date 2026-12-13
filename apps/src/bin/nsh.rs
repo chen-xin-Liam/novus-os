@@ -64,6 +64,8 @@ const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
 const KEY_HOME: u32 = wm::KEY_HOME;
 const KEY_END: u32 = wm::KEY_END;
+const KEY_PGUP: u32 = wm::KEY_PGUP;
+const KEY_PGDN: u32 = wm::KEY_PGDN;
 const KEY_DELETE: u32 = wm::KEY_DELETE;
 const KEY_ESC: u32 = wm::KEY_ESC;
 const MOD_CTRL: u8 = 0x02;
@@ -159,6 +161,21 @@ fn truncate_utf8(text: &[u8], max: usize) -> usize {
         n -= 1;
     }
     n
+}
+
+/// Visual rows the whole scrollback occupies, in the current window width.
+fn history_rows(scroll: &Scroll) -> usize {
+    let mut t = 0usize;
+    for i in 0..scroll.count {
+        let li = (scroll.head + SCROLL_CAP - scroll.count + i) % SCROLL_CAP;
+        t += vis_rows(&scroll.buf[li][..scroll.len[li]]);
+    }
+    t
+}
+
+/// How far back the view can go: one full box of history above the bottom.
+fn max_view(scroll: &Scroll) -> usize {
+    history_rows(scroll).saturating_sub(rows() as usize)
 }
 
 /// Append a byte to the scrollback, splitting on `'\n'`.
@@ -344,7 +361,15 @@ fn build_prompt(shell: &shell::Shell, buf: &mut [u8]) -> usize {
     n
 }
 
-fn render(win: &mut wm::Win, shell: &shell::Shell, scroll: &Scroll, input: &[u8], ilen: usize, cursor: usize) {
+fn render(
+    win: &mut wm::Win,
+    shell: &shell::Shell,
+    scroll: &Scroll,
+    input: &[u8],
+    ilen: usize,
+    cursor: usize,
+    view: usize,
+) {
     win.clear();
     win.fill(0, 0, ui::cw(), ui::ch(), BG);
 
@@ -370,16 +395,22 @@ fn render(win: &mut wm::Win, shell: &shell::Shell, scroll: &Scroll, input: &[u8]
         0
     };
 
-    let mut t = 0usize;
-    for i in 0..scroll.count {
-        let li = (scroll.head + SCROLL_CAP - scroll.count + i) % SCROLL_CAP;
-        t += vis_rows(&scroll.buf[li][..scroll.len[li]]);
-    }
-    let mut skip = if t > avail { t - avail } else { 0 };
+    /* At the bottom the edit line owns the last rows; while looking back the
+     * terminal is history only, so the whole box is history and `view` counts
+     * rows above the bottom edge of that window. */
+    let budget = if view > 0 { rows() as usize } else { avail };
+    let t = history_rows(scroll);
+    let mut skip = t.saturating_sub(budget).saturating_sub(view);
 
     for i in 0..scroll.count {
         let li = (scroll.head + SCROLL_CAP - scroll.count + i) % SCROLL_CAP;
         render_line(win, &scroll.buf[li][..scroll.len[li]], FG, &mut skip, &mut y);
+    }
+
+    /* Scrolled back: the prompt and the caret belong to the bottom of the
+     * history, so they are not painted at all instead of floating mid-screen. */
+    if view > 0 {
+        return;
     }
 
     // Input line, coloured, with the caret drawn inline at the edit position.
@@ -1362,16 +1393,25 @@ fn window_mode() -> ! {
      * every park timeout, which is pure background load competing with the
      * window manager for the same CPU. */
     let mut dirty = true;
+    /* Rows scrolled back from the bottom of the scrollback. The terminal used
+     * to paint only the tail that fit and had no way to see anything older:
+     * `ls -R /` printed a hundred rows and the first ones were gone. */
+    let mut view = 0usize;
 
     loop {
         if dirty {
-            render(&mut win, &shell, &scroll, &input, ilen, cursor);
+            render(&mut win, &shell, &scroll, &input, ilen, cursor, view);
             menu.draw(&mut win);
             win.invalidate();
         }
 
         let ev = win.wait_event();
         dirty = ev.is_some();
+        /* Any key that touches the edit line means the user is typing again,
+         * so the view jumps back to the bottom; only the scroll keys keep it. */
+        if matches!(&ev, Some(wm::Ev::Key(k, _)) if *k != KEY_PGUP && *k != KEY_PGDN) {
+            view = 0;
+        }
 
         match ev {
             Some(wm::Ev::Key(key, mods)) => match key {
@@ -1427,6 +1467,16 @@ fn window_mode() -> ! {
                 KEY_UP => hist_step(&shell, &mut hist_idx, true, &mut input, &mut ilen, &mut cursor),
                 KEY_DOWN => {
                     hist_step(&shell, &mut hist_idx, false, &mut input, &mut ilen, &mut cursor)
+                }
+                /* A page is one box of rows minus the row the caret keeps, so
+                 * the last line of the previous screen stays in view. */
+                KEY_PGUP => {
+                    let step = (rows() as usize).saturating_sub(1).max(1);
+                    view = (view + step).min(max_view(&scroll));
+                }
+                KEY_PGDN => {
+                    let step = (rows() as usize).saturating_sub(1).max(1);
+                    view = view.saturating_sub(step);
                 }
                 KEY_TAB => {
                     /* Same completion table and the same word rules as the
@@ -1490,7 +1540,10 @@ fn window_mode() -> ! {
                                 cursor = 0;
                                 hist_idx = shell.history_len();
                             }
-                            k if k == b'l' as u32 => scroll.clear(),
+                            k if k == b'l' as u32 => {
+                                view = 0;
+                                scroll.clear()
+                            },
                             k if k == b'a' as u32 => cursor = 0,
                             k if k == b'e' as u32 => cursor = ilen,
                             k if k == b'k' as u32 => ilen = cursor,
@@ -1523,6 +1576,23 @@ fn window_mode() -> ! {
             Some(wm::Ev::Close) => sys::exit(0),
             Some(wm::Ev::Focus(_)) => {}
             Some(wm::Ev::Mouse(m)) => {
+                if m.kind == wm::MOUSE_WHEEL {
+                    /* Three rows per notch, the same step the file manager
+                     * and the browser use; positive is away from the user. */
+                    let step = 3usize;
+                    if m.wheel > 0 {
+                        view = (view + step).min(max_view(&scroll));
+                    } else if m.wheel < 0 {
+                        view = view.saturating_sub(step);
+                    }
+                    continue;
+                }
+                /* A click in the terminal puts the view back at the prompt
+                 * before it acts, so a menu command's output lands on screen
+                 * instead of being appended below a scrolled-back view. */
+                if m.kind == wm::MOUSE_DOWN {
+                    view = 0;
+                }
                 if menu.is_open() && m.kind == wm::MOUSE_MOVE {
                     menu.motion(m.x, m.y);
                 } else if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT {
@@ -1537,7 +1607,10 @@ fn window_mode() -> ! {
                         menu.open(m.x, m.y, ui::cw(), ui::ch());
                     } else if let Some(action) = menu.click(m.x, m.y) {
                         match action {
-                            1 => scroll.clear(),
+                            1 => {
+                                view = 0;
+                                scroll.clear()
+                            },
                             2 => menu_command(&mut shell, &mut scroll, "help"),
                             3 => menu_command(&mut shell, &mut scroll, "history"),
                             4 => menu_command(&mut shell, &mut scroll, "whoami"),
@@ -1553,7 +1626,10 @@ fn window_mode() -> ! {
                 {
                     if let Some(action) = menu.click(m.x, m.y) {
                         match action {
-                            1 => scroll.clear(),
+                            1 => {
+                                view = 0;
+                                scroll.clear()
+                            },
                             2 => menu_command(&mut shell, &mut scroll, "help"),
                             3 => menu_command(&mut shell, &mut scroll, "history"),
                             4 => menu_command(&mut shell, &mut scroll, "whoami"),
