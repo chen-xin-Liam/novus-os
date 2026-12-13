@@ -61,6 +61,14 @@
  * never submit a frame after a keystroke (blank content) at least show that
  * the key reached the window, which is what the keyboard smoke test checks. */
 #define NWM_KEY_FLASH_FRAMES 96u
+/* Double-click on a caption toggles maximize, the way every desktop does.
+ * nd_event_t carries no timestamp, so the pair is judged on the scheduler
+ * tick - 100 Hz, which makes 50 ticks the usual half-second window. The
+ * two presses also have to stay within a few pixels of each other: a shaky
+ * hand drifts a pixel or two, a deliberate second click somewhere else on
+ * the band does not. */
+#define NWM_DBLCLICK_TICKS 50u
+#define NWM_DBLCLICK_SLOP  4
 
 typedef struct {
   UINT8     used;
@@ -143,6 +151,20 @@ static int       g_capture; /* index that received the press */
  * desktop, where it counts as a click on whatever icon sits underneath:
  * closing a window also launched the app behind the X. */
 static UINT8     g_swallow_up;
+
+/* Last press that landed on a title band whose caption button it missed:
+ * window index (-1 none), the tick it arrived on and the point. Only kept
+ * for the double click, and forgotten by any press that goes elsewhere. */
+static int       g_click_win = -1;
+static UINT32    g_click_tick;
+static INT32     g_click_x;
+static INT32     g_click_y;
+/* Where the current caption drag started. A press that barely moves is a
+ * click, not a move, so the double-click pair survives a shaky hand; a drag
+ * that travelled is a move, and the next press on the band is a fresh first
+ * half. */
+static INT32     g_drag_x0;
+static INT32     g_drag_y0;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
@@ -2252,6 +2274,50 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* Any press that is not half of a caption pair forgets the sequence, so a
+ * click on the desk (or on a client area, or on a caption button) followed
+ * by a press on the title is never read as a double click. */
+static void caption_click_forget(void) {
+  g_click_win = -1;
+  g_click_tick = 0u;
+}
+
+/* Returns 1 when this press on the title band is the second half of a
+ * double click. The band's caption buttons are excluded by the caller;
+ * here only the window, the tick and the point are compared. A third press
+ * a couple of ticks later starts a fresh pair instead of toggling again. */
+static INT32 caption_double_click(int idx, INT32 x, INT32 y) {
+  UINT32 now = (UINT32)sched_ticks();
+  INT32  dx, dy;
+
+  if (g_click_win != idx || g_click_tick == 0u ||
+      now - g_click_tick > NWM_DBLCLICK_TICKS) {
+    g_click_win = idx;
+    g_click_tick = now;
+    g_click_x = x;
+    g_click_y = y;
+    return 0;
+  }
+  dx = x - g_click_x;
+  dy = y - g_click_y;
+  if (dx < 0) {
+    dx = -dx;
+  }
+  if (dy < 0) {
+    dy = -dy;
+  }
+  if (dx > NWM_DBLCLICK_SLOP || dy > NWM_DBLCLICK_SLOP) {
+    /* Same window, pointer in a different place: a second click on the
+     * band, not a double click. This press becomes the new first half. */
+    g_click_x = x;
+    g_click_y = y;
+    g_click_tick = now;
+    return 0;
+  }
+  caption_click_forget();
+  return 1;
+}
+
 /* The shell has taken the keyboard for one of its own text fields. Remember
  * which window lost it: the field is the shell's, so closing the card that
  * owns it must not leave the keyboard with a dead dispatch. */
@@ -2331,6 +2397,7 @@ static void route(const nd_event_t *ev) {
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
       ng_overlay_hit(ev->x, ev->y)) {
     if (ev->type == ND_EV_MOUSE_DOWN) {
+      caption_click_forget();
       shell_input(ev);
     } else {
       nd_demo_dispatch(ev);
@@ -2405,6 +2472,7 @@ static void route(const nd_event_t *ev) {
 
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
+      caption_click_forget();
       if (modal < 0) {
         /* The shell owns this click (dock/start/quick/desktop). The window is
          * not unfocused first: doing so sent FOCUS 0 then FOCUS 1 to the same
@@ -2427,6 +2495,7 @@ static void route(const nd_event_t *ev) {
        * press opens the window's context menu instead (drawing by the
        * shell's overlay so it matches the desktop and dock menus). */
       if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
+        caption_click_forget();
         nd_shell_window_menu(ev->x, ev->y, g_wins[idx].id,
                              (UINT8)g_wins[idx].state);
         break;
@@ -2441,6 +2510,31 @@ static void route(const nd_event_t *ev) {
          * release arrives, so no capture is kept for it. */
         g_capture = -1;
         g_swallow_up = 1u;
+        caption_click_forget();
+      }
+
+      /* A second press on the band, away from the caption buttons, is the
+       * double click every desktop uses for maximize / restore. It must not
+       * become a drag - the window is about to change size, and a drag from
+       * that press would fight the new geometry - and its release is
+       * swallowed like a caption button's, because the client never saw a
+       * press to pair it with. */
+      if (b == 0u && caption_double_click(idx, ev->x, ev->y) != 0) {
+        ipc_msg_t self;
+        UINT8     was_max = (g_wins[idx].state == 2u) ? 1u : 0u;
+
+        memset(&self, 0, sizeof(self));
+        self.hdr.type = NWM_REQ_MAXIMIZE;
+        self.hdr.len = 4;
+        self.hdr.sender = NWM_PID_SHELL;
+        memcpy(self.payload, &g_wins[idx].id, 4);
+        handle_request(&self);
+        g_capture = -1;
+        g_swallow_up = 1u;
+        kputs("[NWM] caption double-click win=");
+        kputs_hex(g_wins[idx].id);
+        kputs(was_max != 0u ? " -> restore\n" : " -> maximize\n");
+        break;
       }
 
       if (b == 1u) {
@@ -2476,10 +2570,13 @@ static void route(const nd_event_t *ev) {
         handle_request(&self);
       } else {
         g_drag = idx;
+        g_drag_x0 = ev->x;
+        g_drag_y0 = ev->y;
         g_drag_dx = ev->x - g_wins[idx].rect.x;
         g_drag_dy = ev->y - g_wins[idx].rect.y;
       }
     } else {
+      caption_click_forget();
       g_capture = idx;
       deliver_mouse(&g_wins[idx], ev);
     }
@@ -2494,8 +2591,23 @@ static void route(const nd_event_t *ev) {
       break;
     }
     if (g_drag >= 0) {
+      INT32 dx, dy;
+
       if (g_wins[g_drag].used) {
         damage_frame(g_wins[g_drag].rect);
+      }
+      dx = ev->x - g_drag_x0;
+      dy = ev->y - g_drag_y0;
+      if (dx < 0) {
+        dx = -dx;
+      }
+      if (dy < 0) {
+        dy = -dy;
+      }
+      if (dx > NWM_DBLCLICK_SLOP || dy > NWM_DBLCLICK_SLOP) {
+        /* The window travelled: this press was a move, so the next press on
+         * its band must not be read as the second half of a double click. */
+        caption_click_forget();
       }
       g_drag = -1;
       g_capture = -1;
