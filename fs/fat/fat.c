@@ -656,6 +656,7 @@ int fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   UINT8  *out = (UINT8 *)buf;
   UINT64  skip = off;
+  UINT64  pos = 0u; /* file offset where `clus` starts */
   UINT32  clus;
   UINT32  clus_bytes;
   UINT32  guard;
@@ -673,6 +674,18 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   }
   clus = fs->nodes[ino].first_cluster;
   clus_bytes = fs->sec_per_clus * 512u;
+  /* A reader that asks for one 4 KiB block at a time (every FS syscall does)
+   * would otherwise walk from the first cluster on every call, which is
+   * quadratic in the file size. Continue from the cluster the previous call
+   * stopped at when this request starts inside it; anything else (another
+   * file, a backwards seek) falls back to the walk from the head. The volume
+   * is read-only, so a cached cluster cannot go stale under the reader. */
+  if (fs->cur_ino == ino && fs->cur_off <= off &&
+      off - fs->cur_off < (UINT64)clus_bytes) {
+    clus = fs->cur_clus;
+    pos = fs->cur_off;
+    skip = off - fs->cur_off;
+  }
   /* Same bound as the directory walk: a chain cannot be longer than the
    * volume, so a cycle ends the read instead of repeating clusters. */
   guard = fs->cluster_count;
@@ -682,6 +695,7 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
     guard--;
     if (skip >= (UINT64)clus_bytes) {
       skip -= clus_bytes;
+      pos += clus_bytes;
       clus = fat_next(fs, clus);
       continue;
     }
@@ -695,7 +709,11 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
     }
     done += chunk;
     skip = 0;
+    pos += clus_bytes;
     clus = fat_next(fs, clus);
   }
+  fs->cur_ino = ino;
+  fs->cur_off = pos;
+  fs->cur_clus = clus;
   return (INT64)done;
 }

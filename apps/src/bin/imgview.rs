@@ -3,11 +3,19 @@
 
 use novus_apps::{fs, ipc, sys, ui, wm};
 
-const INPUT_CAP: usize = 512 * 1024;
+/* A phone camera writes 2-5 MiB for a 12 MP frame (a quality-92 frame with
+ * real detail lands at ~5 MB), so the smaller 512 KiB input bank rejected
+ * exactly the photos the decoder learned to shrink last round: the message
+ * said "between 1 byte and 512 KiB" and nothing anyone shot with a phone
+ * could be opened. 8 MiB covers every 12 MP JPEG in the fixture set with
+ * headroom; the bank and the 2 MiB scratch come out of one video-memory
+ * object (10 MiB, under the 16 MiB per-object cap), so the pixel surface
+ * moved past that span. */
+const INPUT_CAP: usize = 8 * 1024 * 1024;
 const WORK_CAP: usize = 2 * 1024 * 1024;
 const PIXEL_CAP: usize = 512 * 320;
-const INPUT_VA: u64 = 0x1000_0000;
-const PIXEL_VA: u64 = 0x1040_0000;
+const INPUT_VA: u64 = 0x1000_0000; /* input + scratch: 0x1000_0000-0x10A0_0000 */
+const PIXEL_VA: u64 = 0x1200_0000; /* first free page after that span */
 const IMAGE_TOP: i32 = 28;
 
 extern "C" {
@@ -27,7 +35,7 @@ fn read_jpeg(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
     let stat = fs::stat(path).filter(|s| s.mode == fs::MODE_FILE)
         .ok_or("Cannot open JPEG")?;
     if stat.size == 0 || stat.size > dst.len() as u64 {
-        return Err("JPEG must be between 1 byte and 512 KiB");
+        return Err("JPEG must be between 1 byte and 8 MiB");
     }
     let fd = fs::open(path, false).ok_or("Cannot open JPEG")?;
     let result = (|| {

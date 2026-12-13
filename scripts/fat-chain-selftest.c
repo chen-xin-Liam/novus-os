@@ -48,8 +48,14 @@ static UINT8  image[TOTAL_SECTORS * SECTOR];
 static fat_fs_t fs;
 static UINT32 checks;
 static UINT32 failures;
+/* A 32 KiB file read one sector at a time: with a reader that restarts the
+ * cluster walk from the file's first cluster on every call, the last chunk
+ * walks all 64 clusters; the cost is the sum, 2080 FAT reads. */
+#define CL_SEQ        100u
+#define SEQ_CLUSTERS  64u
 static UINT32 out_of_range;      /* reads the device had to refuse */
 static UINT32 data_reads;        /* reads of the data area, for the loop bound */
+static UINT32 fat_reads;         /* reads of the FAT area, for the sequential-read cost */
 static UINT64 fail_sector = ~0ULL; /* the one sector that fails, if any */
 
 #define CHECK(c) do { \
@@ -83,6 +89,8 @@ int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
   }
   if (sector >= DATA_START_SECTOR) {
     data_reads++;
+  } else if (sector >= FAT_SECTOR) {
+    fat_reads++;
   }
   memcpy(buf, image + sector * SECTOR, (size_t)count * SECTOR);
   return 0;
@@ -215,6 +223,19 @@ static void build_image(void) {
   s = entry(root, s, "SPIN", "TXT", 0x20, CL_SPIN, 3u * CLUSTER_BYTES);
   s = entry(root, s, "BADF", "TXT", 0x20, CL_BADF, 3u * CLUSTER_BYTES);
   s = entry(root, s, "RSVF", "TXT", 0x20, CL_RSVF, 2u * CLUSTER_BYTES);
+  /* A 64-cluster file whose every cluster carries its own number, so a read
+   * that lands on the wrong cluster is visible in the bytes. */
+  {
+    UINT32 i;
+
+    for (i = 0u; i < SEQ_CLUSTERS; i++) {
+      UINT32 c = CL_SEQ + i;
+
+      fat_set(c, (i + 1u < SEQ_CLUSTERS) ? c + 1u : 0xFFFFu);
+      memset(cluster(c), (int)(c & 0xFFu), CLUSTER_BYTES);
+    }
+  }
+  s = entry(root, s, "BIG", "DAT", 0x20, CL_SEQ, SEQ_CLUSTERS * CLUSTER_BYTES);
   (void)entry(root, s, "RETRYDIR", "", 0x10, CL_RETRY, 0u);
 
   /* An ordinary three-cluster directory: one file per cluster, the first two
@@ -456,11 +477,44 @@ int main(void) {
    *    and the root still reads normally. */
   CHECK(out_of_range == 0u);
   CHECK(listed(FAT_ROOT_INO, &ls) == 0);
-  CHECK(ls.n == 8u);
+  CHECK(ls.n == 9u);
 
-  /* 10. The node table was not exhausted by repeats: 8 root entries, 3 + 1 + 1
+  /* 10. The node table was not exhausted by repeats: 9 root entries, 3 + 1 + 1
    *     + 2 + 3 below them. */
-  CHECK(fs.used_nodes == 20u);
+  CHECK(fs.used_nodes == 21u);
+
+  /* 11. A 32 KiB file read one sector at a time costs one FAT read per
+   *     cluster. A reader that restarts the chain walk at the file's first
+   *     cluster on every call walks 1 + 2 + ... + 64 = 2080 FAT sectors for
+   *     the same bytes - and the FS syscall path asks for 4 KiB at a time,
+   *     so a 5 MiB photo turns into ~98 M cluster steps. */
+  {
+    UINT32 f = fat_lookup(&fs, FAT_ROOT_INO, "BIG.DAT");
+    UINT8 chunk[CLUSTER_BYTES];
+    UINT32 i;
+    UINT32 bad = 0u;
+
+    CHECK(f != 0u);
+    CHECK(fs.nodes[f].size == (UINT64)(SEQ_CLUSTERS * CLUSTER_BYTES));
+    fat_reads = 0u;
+    data_reads = 0u;
+    for (i = 0u; i < SEQ_CLUSTERS; i++) {
+      n = fat_read(&fs, f, (UINT64)i * CLUSTER_BYTES, chunk, CLUSTER_BYTES);
+      if (n != (INT64)CLUSTER_BYTES) {
+        bad++;
+        continue;
+      }
+      if (chunk[0] != (UINT8)((CL_SEQ + i) & 0xFFu) ||
+          chunk[CLUSTER_BYTES - 1u] != (UINT8)((CL_SEQ + i) & 0xFFu)) {
+        bad++;
+      }
+    }
+    CHECK(bad == 0u);
+    CHECK(data_reads == SEQ_CLUSTERS);
+    fprintf(stderr, "sequential read: %u clusters, %u FAT reads\n", SEQ_CLUSTERS,
+            fat_reads);
+    CHECK(fat_reads <= SEQ_CLUSTERS + SEQ_CLUSTERS / 2u);
+  }
 
   fat_unmount(&fs);
 

@@ -3,12 +3,14 @@
 #
 # The viewer decodes into a fixed 2 MiB scratch bank and draws into a
 # 512x320 pixel buffer. This suite compiles the shipped glue plus the real
-# graphics/nd_jpeg.c and runs three real encoder outputs through it: a
-# 4032x3024 landscape photo, the same picture in portrait, and a small
-# image that already fits. It pins the window geometry, the aspect ratio,
-# the colour layout after downsampling, and - as a checked fact rather than
-# a comment - that the previous "1/8 or refuse" decision rejects the 12 MP
-# photo. See scripts/imgview-fit-selftest.c.
+# graphics/nd_jpeg.c and runs four real encoder outputs through it: a
+# 4032x3024 landscape photo, the same picture in portrait, a small image
+# that already fits, and a 5 MB frame with real detail (a phone-sized file
+# the old 512 KiB input bank refused). It pins the window geometry, the
+# aspect ratio, the colour layout after downsampling, the input size the
+# app has to accept, and - as a checked fact rather than a comment - that
+# the previous "1/8 or refuse" decision rejects the 12 MP photo.
+# See scripts/imgview-fit-selftest.c.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
@@ -19,4 +21,5 @@ mkdir -p build/tests
 build/tests/imgview-fit-selftest \
     scripts/data/imgview-12mp.jpg \
     scripts/data/imgview-port.jpg \
-    scripts/data/imgview-small.jpg
+    scripts/data/imgview-small.jpg \
+    scripts/data/imgview-photo.jpg

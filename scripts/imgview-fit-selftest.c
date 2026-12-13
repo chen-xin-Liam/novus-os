@@ -13,7 +13,9 @@
  * The fixture is a real 4032x3024 JPEG (12.2 MP) so the byte stream, the
  * MCU walk and the chroma layout all come from a real encoder; the second
  * fixture is the same picture rotated, because a portrait photo is the
- * case that overflows the window even at 1/8.
+ * case that overflows the window even at 1/8. The fourth is a 5 MB frame
+ * with real detail - the size a phone actually writes, and the size the
+ * old 512 KiB input bank refused before the decoder saw a byte.
  *
  * The legacy decision is reproduced below verbatim and asserted to reject
  * the same bytes, so "this used to fail" is a checked fact, not a comment.
@@ -37,7 +39,8 @@ void jpeg_debug(const char *message);
  * scratch bank. */
 #include "../apps/imgview_jpeg.c"
 
-#define INPUT_CAP (512u * 1024u)
+#define INPUT_CAP (8u * 1024u * 1024u)
+#define OLD_INPUT_CAP (512u * 1024u)
 #define WORK_CAP (2u * 1024u * 1024u)
 #define PIXEL_CAP (512u * 320u)
 
@@ -138,16 +141,20 @@ int main(int argc, char **argv) {
   UINT32 port_len;
   UINT8 *small;
   UINT32 small_len;
+  UINT8 *photo;
+  UINT32 photo_len;
   UINT32 dims[2];
   int rc;
 
-  if (argc < 4) {
-    fprintf(stderr, "usage: %s <12mp.jpg> <portrait.jpg> <small.jpg>\n", argv[0]);
+  if (argc < 5) {
+    fprintf(stderr, "usage: %s <12mp.jpg> <portrait.jpg> <small.jpg> <photo.jpg>\n",
+            argv[0]);
     return 2;
   }
   big = read_file(argv[1], &big_len);
   port = read_file(argv[2], &port_len);
   small = read_file(argv[3], &small_len);
+  photo = read_file(argv[4], &photo_len);
   work = (UINT8 *)calloc(1, WORK_CAP);
   pixels = (UINT32 *)calloc(PIXEL_CAP, sizeof(UINT32));
   if (work == NULL || pixels == NULL) return 1;
@@ -212,6 +219,26 @@ int main(int argc, char **argv) {
     CHECK(channel(bottom, 16) >= 232 && channel(bottom, 8) >= 232 &&
           channel(bottom, 0) >= 232);
     checks++;
+  }
+
+  /* --- a 5 MB phone-sized frame: the input bank was the wall ---------- */
+  /* 4032x3024 at quality 92 with real detail is 5,025,270 bytes, which is
+   * what a phone actually writes. The old 512 KiB input bank refused it
+   * before a single byte reached the decoder, so the shrunken-decode work
+   * never applied to a real photo. */
+  CHECK(photo_len > OLD_INPUT_CAP);
+  CHECK(photo_len <= INPUT_CAP);
+  memset(pixels, 0, PIXEL_CAP * sizeof(UINT32));
+  rc = imgview_decode(photo, photo_len, work, WORK_CAP, pixels, PIXEL_CAP,
+                      dims);
+  CHECK(rc == 0);
+  if (rc == 0) {
+    CHECK(dims[0] <= 512u && dims[1] <= 320u);
+    CHECK(dims[1] == 320u);
+    CHECK(dims[0] >= 424u && dims[0] <= 428u);
+    check_grey_pair(pixel_at(pixels, dims[0], dims[0] / 4, dims[1] / 2),
+                    pixel_at(pixels, dims[0], dims[0] * 3 / 4, dims[1] / 2),
+                    __LINE__);
   }
 
   printf("imgview-fit: %d checks, %d failures\n", checks, failures);
