@@ -793,7 +793,14 @@ impl State {
             KEY_ENTER => self.filter_focus = false,
             KEY_BACK => {
                 if self.filter_len > 0 {
-                    self.filter_len -= 1;
+                    /* 退格删一个字符，不是一个字节：键盘送来的是 Unicode
+                     * 标量值，"中文"占三个字节，按字节删会在词尾留下半个
+                     * 字符——`filter_str()` 于是读出空串（框看着是空的），
+                     * 而 `filter_len>0` 还在拿那几个字节过滤，列表报「没有
+                     * 匹配项」。规则和地址栏共用 pathbar::drop_last。 */
+                    let d = pathbar::drop_last(&self.filter, self.filter_len);
+
+                    self.filter_len -= d;
                     self.rebuild_display();
                 }
             }
@@ -809,6 +816,10 @@ impl State {
                         .copy_from_slice(bytes);
                     self.filter_len += bytes.len();
                     self.rebuild_display();
+                } else {
+                    /* 以前这里什么都不说：搜索框装到 64 字节以后继续打字
+                     * 就静默丢掉，以为输入法坏了。 */
+                    self.status = "搜索词太长，最多 64 字节";
                 }
             }
         }
@@ -883,6 +894,19 @@ impl State {
             MODAL_RENAME => {
                 let from = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
                     .unwrap_or("");
+                /* rename(2) 是替换语义：目标名已经存在时内核会把它挪走，
+                 * 在图形界面里这等于「打错一个名字就删掉另一个文件」，而
+                 * 以前这里只说一句「已重命名」。名字被占用时退回模态框
+                 * 让用户改名；唯一放行的替换是「只改大小写」——大小写不
+                 * 敏感卷上 stat() 找到的就是同一个目录项，那是重命名本身
+                 * 而不是覆盖。 */
+                let leaf = from.rsplit('/').next().unwrap_or(from);
+                if cmp_name(name, leaf) != core::cmp::Ordering::Equal
+                    && fs::stat(target_s).is_some()
+                {
+                    self.status = "名称已存在，未做替换";
+                    return;
+                }
                 fs::rename(from, target_s)
             }
             MODAL_NEWFILE => {

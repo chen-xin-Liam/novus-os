@@ -14,7 +14,7 @@
 #[path = "../apps/src/pathbar.rs"]
 mod pathbar;
 
-use pathbar::{resolve, Bar, CAP};
+use pathbar::{drop_last, resolve, Bar, CAP};
 
 static mut CHECKS: u32 = 0;
 
@@ -34,6 +34,14 @@ fn main() {
     }
 
     fn eq_bool(name: &str, got: bool, want: bool, bad: &mut u32) {
+        tick();
+        if got != want {
+            *bad += 1;
+            println!("FAIL {}: got {}, want {}", name, got, want);
+        }
+    }
+
+    fn eq_usize(name: &str, got: usize, want: usize, bad: &mut u32) {
         tick();
         if got != want {
             *bad += 1;
@@ -229,6 +237,38 @@ fn main() {
     eq_bool("right.at-end", b.right(), false, &mut bad);
     b.clear();
     eq_bool("del.empty", b.del(), false, &mut bad);
+
+    /* ---- 退格删多少字节：地址栏和搜索框共用的那一条规则 ---------------- */
+
+    /* 一个字符就是 UTF-8 的一个完整序列：ASCII 1 字节、中文 3 字节、
+     * emoji 4 字节，删掉之后剩下的那段必须还能当成 UTF-8 读出来。 */
+    eq_usize("drop.ascii", drop_last(b"/ab", 3), 1, &mut bad);
+    eq_usize("drop.one", drop_last(b"/abc", 1), 1, &mut bad);
+    eq_usize("drop.empty", drop_last(b"", 0), 0, &mut bad);
+    eq_usize("drop.cjk.first", drop_last(b"/\xe4\xb8\xad", 4), 3, &mut bad);
+    eq_usize("drop.cjk.second", drop_last(b"/\xe4", 2), 1, &mut bad);
+    eq_usize("drop.emoji", drop_last(b"/a\xf0\x9f\x98\x80", 6), 4, &mut bad);
+    eq_usize("drop.past-end", drop_last(b"abc", 9), 0, &mut bad);
+    {
+        /* 搜索框的真实路径："/中文" 退格两次回到 "/"，中间每一步都是合法
+         * UTF-8。以前按字节退一次就得到 "/中" 的半个字节——`from_utf8`
+         * 失败，框看着是空的，列表却拿着这半个字符去匹配。 */
+        let mut f = "/中文".as_bytes().to_vec();
+        let steps = ["/中文", "/中", "/"];
+        for (i, want) in steps.iter().enumerate().skip(1) {
+            let d = drop_last(&f, f.len());
+            f.truncate(f.len() - d);
+            tick();
+            match core::str::from_utf8(&f) {
+                Ok(s) if s == *want => {}
+                other => {
+                    bad += 1;
+                    println!("FAIL drop.search.{}: got {:?}, want {:?}",
+                             i, other, want);
+                }
+            }
+        }
+    }
 
     /* ---- 解析成绝对路径 -------------------------------------------------- */
     res("abs", "/disk0", "/disk0", Some("/disk0"), &mut bad);

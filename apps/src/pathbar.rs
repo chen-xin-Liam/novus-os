@@ -114,11 +114,8 @@ impl Bar {
         if self.caret == 0 {
             return false;
         }
-        let mut n = self.caret - 1;
-        while n > 0 && self.buf[n] & 0xc0 == 0x80 {
-            n -= 1;
-        }
-        let d = self.caret - n;
+        let d = drop_last(&self.buf, self.caret);
+        let n = self.caret - d;
         let tail = self.len - self.caret;
         self.buf.copy_within(self.caret..self.caret + tail, n);
         self.len -= d;
@@ -204,6 +201,24 @@ impl Bar {
         self.caret = self.len;
         true
     }
+}
+
+/// `buf[..len]` 末尾那个字符占多少字节：1，加上它前面连续的续字节。
+///
+/// 退格一次删掉的应该是**一个字符**，不是一个字节。键盘送来的是 Unicode
+/// 标量值，中文、emoji 都占多个字节；按字节删会在中间留下半个字符，后面
+/// 的 `from_utf8` 失败，搜索框、地址栏都会出现「看着是空的、其实还剩几个
+/// 匹配不到任何东西的字节」的状态。这里把「删多少」收成一处，地址栏和
+/// 搜索框共用同一条规则。
+pub fn drop_last(buf: &[u8], len: usize) -> usize {
+    if len == 0 || len > buf.len() {
+        return 0;
+    }
+    let mut n = len - 1;
+    while n > 0 && buf[n] & 0xc0 == 0x80 {
+        n -= 1;
+    }
+    len - n
 }
 
 /// 把地址栏输入解析成一条绝对路径，写进 `out`，返回长度。
