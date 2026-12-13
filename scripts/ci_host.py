@@ -65,6 +65,7 @@ OPTIONAL_SHELL = (
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",
     "imgview-fit-selftest.sh",
+    "imgview-orient-selftest.sh",
     "openwith-selftest.sh",
 )
 REQUIRED_PYTHON = (
