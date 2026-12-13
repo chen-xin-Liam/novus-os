@@ -177,6 +177,10 @@ struct Page {
     status: &'static str,
     detail: [u8; 64],
     detail_len: usize,
+    /* 这一页的 `<base href>`（已按文档地址解析成绝对地址），0 表示没声明。
+     * 相对链接要按它解析，而不是一律按 `url`。 */
+    base: [u8; URL_MAX],
+    base_len: usize,
     nlines: usize,
     scroll: usize,
     ok: bool,
@@ -1242,6 +1246,9 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
+    /* Cleared before anything can fail: a page that dies on the way keeps no
+     * link base from the page before it. */
+    p.base_len = 0;
     /* ASCII whitespace around a typed address is not part of it: every browser
      * trims it, because the most common way to get one is a copy-paste that
      * brought a trailing space or newline along. The rule itself lives in
@@ -1590,6 +1597,28 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
                     draw(w, p);
                     load_inner(w, p);
                     return;
+                }
+            }
+        }
+    }
+    /* `<base href>`：页面用一行声明把所有相对链接的根挪到别处。不信这一行
+     * 的话，同一份模板发在两个深度上（首页在 `/b/`、文档在 `/deep/sub/`）时，
+     * `href="a.html"` 一律按页面自己那一级解析，链接整批指到不存在的文件。
+     * base 本身也可能是相对的，仍按文档地址解析；解析不出来或域名不能转成
+     * ASCII 就当没有声明——退回页面地址是旧行为，不会更糟。 */
+    p.base_len = 0;
+    {
+        let mut bh = [0u8; URL_MAX];
+        let bn = html_tag::base_href(body, &mut bh);
+
+        if bn > 0 {
+            if let Ok(link) = core::str::from_utf8(&bh[..bn]) {
+                let mut rbuf = [0u8; URL_MAX];
+                if let Some(off) = resolve_url(final_url, link, &mut rbuf) {
+                    if let Some(off) = ascii_url(&mut rbuf, off) {
+                        p.base[..off].copy_from_slice(&rbuf[..off]);
+                        p.base_len = off;
+                    }
                 }
             }
         }
@@ -1968,6 +1997,8 @@ pub extern "C" fn _start() -> ! {
         status: "",
         detail: [0; 64],
         detail_len: 0,
+        base: [0; URL_MAX],
+        base_len: 0,
         nlines: 0,
         scroll: 0,
         ok: true,
@@ -2083,8 +2114,15 @@ pub extern "C" fn _start() -> ! {
                                     /* Resolved against the page on screen:
                                      * "docs/x.html" belongs to the site that
                                      * served the page, and hrefs are mostly
-                                     * written that way. */
-                                    let base = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
+                                     * written that way. A page that declares
+                                     * `<base href>` moves that root, and every
+                                     * relative href on it means the declared
+                                     * base instead. */
+                                    let base = if p.base_len > 0 {
+                                        core::str::from_utf8(&p.base[..p.base_len]).unwrap_or("")
+                                    } else {
+                                        core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("")
+                                    };
                                     tlen = resolve_url(base, text, &mut target).unwrap_or(0);
                                     /* A link this browser cannot fetch
                                      * (mailto:, javascript:, ftp: ...) is not

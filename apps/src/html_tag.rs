@@ -364,3 +364,66 @@ pub fn anchor_name(tag: &[u8], attrs: &[u8], out: &mut [u8]) -> usize {
     }
     n
 }
+
+/// 页面在 `<base href>` 里声明的相对链接根，0 表示没有。
+///
+/// 站点把同一份模板发在不同深度的目录下（`/b/` 与 `/deep/sub/`），模板里的
+/// `<a href="a.html">` 只有配合 `<base href="/deep/sub/">` 才指向正确的文件；
+/// 不看 base 的浏览器会把它解析到页面自己那一级，链接整批落空。
+///
+/// 只认第一个带 `href` 的 `<base>`：规范里后面的 base 一律忽略，而
+/// `<base target="_blank">` 这种没有 href 的声明不能让后面的真声明失效。
+/// 注释与 `<script>`/`<style>` 里的文字不是标签，扫过去不算——否则一段
+/// 讲解 base 的示例代码就能改掉整页的链接根。
+pub fn base_href(html: &[u8], out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut i = 0usize;
+
+    while i < html.len() {
+        let Some(k) = html[i..].iter().position(|c| *c == b'<') else {
+            return 0;
+        };
+        let mut p = i + k + 1;
+
+        if html[p..].starts_with(b"!--") {
+            /* 注释直到 `-->`；没有收尾的注释吃掉后面全部字节。 */
+            let mut j = p + 3;
+            while j + 2 < html.len() && !(html[j] == b'-' && html[j + 1] == b'-' && html[j + 2] == b'>') {
+                j += 1;
+            }
+            i = if j + 2 < html.len() { j + 3 } else { html.len() };
+            continue;
+        }
+        let closing = html.get(p) == Some(&b'/');
+        if closing {
+            p += 1;
+        }
+        let ns = p;
+        while p < html.len() && (html[p].is_ascii_alphanumeric() || html[p] == b'-') {
+            p += 1;
+        }
+        let name = &html[ns..p];
+        let mut end = p;
+        while end < html.len() && html[end] != b'>' {
+            end += 1;
+        }
+        if !closing && eq_ci(name, b"base") {
+            if let Some(n) = attr(&html[p..end], b"href", out) {
+                return n;
+            }
+        }
+        if !closing && (eq_ci(name, b"script") || eq_ci(name, b"style")) {
+            let close: &[u8] = if eq_ci(name, b"script") { b"</script" } else { b"</style" };
+            let body_from = (end + 1).min(html.len());
+            i = match find_ci(&html[body_from..], close) {
+                Some(off) => body_from + off,
+                None => html.len(),
+            };
+        } else {
+            i = (end + 1).min(html.len());
+        }
+    }
+    0
+}

@@ -102,6 +102,22 @@ impl Runner {
             );
         }
     }
+
+    fn base(&mut self, what: &str, html: &[u8], want: Option<&[u8]>) {
+        let mut buf = [0u8; 512];
+        let n = html_tag::base_href(html, &mut buf);
+        self.checks += 1;
+        let got = if n > 0 { Some(&buf[..n]) } else { None };
+        if got != want {
+            self.fails += 1;
+            println!(
+                "FAIL {}: want {:?}, got {:?}",
+                what,
+                want.map(|w| core::str::from_utf8(w).unwrap_or("<bytes>")),
+                got.map(|g| core::str::from_utf8(g).unwrap_or("<bytes>"))
+            );
+        }
+    }
 }
 
 fn main() {
@@ -179,6 +195,38 @@ fn main() {
     r.anchor("forty bytes fit", b"div", format!(" id=\"{}\"", "a".repeat(40)).as_bytes(),
              Some("a".repeat(40).as_bytes()));
     r.anchor("forty-one refused", b"div", format!(" id=\"{}\"", "a".repeat(41)).as_bytes(), None);
+
+    /* ---- <base href>：相对链接的根 ------------------------------------- */
+    r.base("head base", b"<head><base href=\"/deep/sub/\"></head>", Some(b"/deep/sub/"));
+    r.base("absolute base", b"<BASE HREF=\"http://h/x/\">", Some(b"http://h/x/"));
+    r.base("single quotes", b"<base href='/s/'>", Some(b"/s/"));
+    r.base("attribute order", b"<base target=_blank href=\"/t/\">", Some(b"/t/"));
+    r.base("entity decoded", b"<base href=\"/a?x=1&amp;y=2\">", Some(b"/a?x=1&y=2"));
+    r.base("relative base kept", b"<base href=\"sub/\">", Some(b"sub/"));
+    r.base("basefont is not base", b"<basefont href=\"/no\">", None);
+    r.base("baseline is not base", b"<baseline href=\"/no\">", None);
+    r.base("no href means no base", b"<base target=_self>", None);
+    r.base("first base wins", b"<base href=\"/one/\"><base href=\"/two/\">", Some(b"/one/"));
+    r.base("targetless base skipped",
+           b"<base target=_blank><base href=\"/real/\">", Some(b"/real/"));
+    r.base("inside a comment", b"<!-- <base href=\"/fake/\"> --><base href=\"/ok/\">",
+           Some(b"/ok/"));
+    r.base("inside a script", b"<script>var s='<base href=\"/fake/\">';</script><base href=\"/ok2/\">",
+           Some(b"/ok2/"));
+    r.base("unclosed comment eats the rest",
+           b"<!-- <base href=\"/fake/\"> <base href=\"/also/\">", None);
+    r.base("no base at all", b"<html><body><a href=\"a.html\">x</a></body></html>", None);
+    r.base("base in body still counts", b"<body><base href=\"/b/\"><p>x</p>", Some(b"/b/"));
+    /* 缓冲装不下就不认：截断的相对根会把链接指到另一个目录。 */
+    {
+        let mut big = Vec::new();
+        big.extend_from_slice(b"<base href=\"/");
+        big.extend_from_slice("a".repeat(600).as_bytes());
+        big.extend_from_slice(b"\">");
+        let mut buf = [0u8; 64];
+        r.num("overlong base refused",
+              html_tag::base_href(&big, &mut buf) as usize, 0);
+    }
 
     println!(
         "browser-tag-selftest: {} checks, {} failures",
