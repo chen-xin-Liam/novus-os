@@ -273,6 +273,41 @@ pub fn numbered(name: &str, n: u32, out: &mut [u8]) -> Option<usize> {
     Some(cut + sn)
 }
 
+/// `child` 是否落在 `parent` 目录的里面（严格包含，不含它自己）。
+///
+/// 复制/移动文件夹到它自己的子孙路径时，目标路径就长这样。以前没有这道
+/// 检查：粘贴会把新目录先建在源目录里，再枚举源目录时把刚建的这个也算成
+/// 待拷项，于是一层套一层直到深度上限——一次粘贴在源目录里留下 8 层嵌套
+/// 目录和 8 份文件副本，只能靠删掉整棵子树才收得干净。`/Temp/AB` 不是
+/// `/Temp/A` 的子路径，所以前缀之后那一个字节必须是分隔符 `/`。
+pub fn inside(parent: &str, child: &str) -> bool {
+    let pb = parent.as_bytes();
+    let cb = child.as_bytes();
+    /* 两端的末尾斜杠都不算名字的一部分："/Temp/A/" 和 "/Temp/A" 是同一个
+     * 目录，一个不能算进另一个的里面。 */
+    let trimmed = |b: &[u8]| {
+        let mut n = b.len();
+        while n > 0 && b[n - 1] == b'/' {
+            n -= 1;
+        }
+        n
+    };
+    let pn = trimmed(pb);
+    let cn = trimmed(cb);
+
+    if parent.is_empty() {
+        return false; /* 没有父目录，谈不上「在里面」 */
+    }
+    if pn == 0 {
+        /* 根目录：任何以 '/' 开头、且不是根自己（"/" 或空串）的路径。 */
+        return cn > 1 && cb[0] == b'/';
+    }
+    if cn <= pn || &cb[..pn] != &pb[..pn] {
+        return false;
+    }
+    cb[pn] == b'/'
+}
+
 /// 把地址栏输入解析成一条绝对路径，写进 `out`，返回长度。
 ///
 /// `cur` 是当前目录（空的、或不是 `/` 开头时按根处理）。空输入、控制符、

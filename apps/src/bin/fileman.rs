@@ -667,6 +667,19 @@ impl State {
         };
         let src = core::str::from_utf8(&self.clip[..self.clip_len]).unwrap_or("");
         let out = core::str::from_utf8(&dst[..dst_len]).unwrap_or("");
+        /* A folder cannot be put inside itself. Without this, pasting a copied
+         * folder while standing inside it made copy_tree() create the new
+         * folder in the source, then read the source again and find that new
+         * folder as another item to copy: eight levels of nesting and eight
+         * copies of every file, from one paste. A cut/move into its own subtree
+         * is just as bad (the directory ends up with no path back). */
+        if let Some(st) = fs::stat(src) {
+            if st.mode == fs::MODE_DIR && pathbar::inside(src, out) {
+                self.status = "不能把文件夹放进它自己里面";
+                self.menu.close();
+                return;
+            }
+        }
         let ok = if self.clip_cut {
             fs::rename(src, out)
         } else {
@@ -1128,7 +1141,10 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
     if !fs::mkdir(dst) {
         return false;
     }
-    let Some(fd) = fs::opendir(src) else { return false };
+    let Some(fd) = fs::opendir(src) else {
+        let _ = delete_tree(dst, depth);
+        return false;
+    };
     let mut ok = true;
 
     loop {
@@ -1159,6 +1175,13 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
         }
     }
     fs::close(fd);
+    if !ok {
+        /* This level's directory was created by us and nothing else claims it
+         * yet: an abort halfway down used to leave a tree truncated at the
+         * first failure (a folder that looks copied until the missing half is
+         * noticed). Remove what was written and leave the source alone. */
+        let _ = delete_tree(dst, depth);
+    }
     ok
 }
 

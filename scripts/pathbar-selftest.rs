@@ -14,7 +14,7 @@
 #[path = "../apps/src/pathbar.rs"]
 mod pathbar;
 
-use pathbar::{drop_last, numbered, resolve, Bar, CAP};
+use pathbar::{drop_last, inside, numbered, resolve, Bar, CAP};
 
 static mut CHECKS: u32 = 0;
 
@@ -306,6 +306,32 @@ fn main() {
         want.push_str(" (2)");
         num("num.cjk-mid", &src, 2, 64, Some(&want), &mut bad);
     }
+
+    /* ---- 目标是否落在源目录里面（禁止把文件夹放进它自己） --------------- */
+
+    fn ins(name: &str, parent: &str, child: &str, want: bool, bad: &mut u32) {
+        tick();
+        let got = inside(parent, child);
+        if got != want {
+            *bad += 1;
+            println!("FAIL {}: inside({:?}, {:?}) = {}, want {}",
+                     name, parent, child, got, want);
+        }
+    }
+
+    ins("in.direct", "/Temp/A", "/Temp/A/B", true, &mut bad);
+    ins("in.deep", "/Temp/A", "/Temp/A/B/C", true, &mut bad);
+    ins("in.trailing-parent", "/Temp/A/", "/Temp/A/B", true, &mut bad);
+    ins("in.trailing-child", "/Temp/A", "/Temp/A/B/", true, &mut bad);
+    ins("in.root", "/", "/Temp", true, &mut bad);
+    ins("in.cjk", "/Temp/中文", "/Temp/中文/子", true, &mut bad);
+    ins("in.not-self", "/Temp/A", "/Temp/A", false, &mut bad);
+    ins("in.not-self-slash", "/Temp/A", "/Temp/A/", false, &mut bad);
+    ins("in.sibling-prefix", "/Temp/A", "/Temp/AB", false, &mut bad);
+    ins("in.parent", "/Temp/A/B", "/Temp/A", false, &mut bad);
+    ins("in.root-self", "/", "/", false, &mut bad);
+    ins("in.empty-parent", "", "/Temp", false, &mut bad);
+    ins("in.empty-child", "/Temp/A", "", false, &mut bad);
 
     /* ---- 解析成绝对路径 -------------------------------------------------- */
     res("abs", "/disk0", "/disk0", Some("/disk0"), &mut bad);
