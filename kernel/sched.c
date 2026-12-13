@@ -628,6 +628,35 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   kputs("\n");
 }
 
+/* ---- launch parent ---------------------------------------------------- */
+
+/* See sched.h: launches answered from the tick must record the request's
+ * sender, not the task the timer happened to interrupt. */
+static UINT64 g_launch_parent;
+
+void sched_set_launch_parent(UINT64 pid) { g_launch_parent = pid; }
+
+/* The parent for a task about to be built: the explicit requester while it is
+ * still alive, else the running task (a real spawn syscall runs in its
+ * caller's context, so g_current is the requester there). One-shot: the
+ * value is taken whatever the outcome, so a launch that fails part-way cannot
+ * leave the next unrelated task parented to a stale pid. */
+static UINT64 sched_parent_pid(void) {
+  UINT64 parent = g_launch_parent;
+  UINT32 i;
+
+  g_launch_parent = 0u;
+  if (parent != 0u) {
+    for (i = 0; i < SCHED_MAX_TASKS; i++) {
+      if (g_tasks[i].state != TASK_FREE && g_tasks[i].pid == parent) {
+        return parent;
+      }
+    }
+    return 0u;
+  }
+  return g_current != NULL ? g_current->pid : 0u;
+}
+
 task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
                              UINT64 entry, UINT64 user_rsp, UINT8 abi,
                              UINT32 uid) {
@@ -651,7 +680,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   memset(t, 0, sizeof(*t));
   t->id = (int)g_next_id++;
   t->pid = (UINT64)t->id;
-  t->ppid = g_current != NULL ? g_current->pid : 0u;
+  t->ppid = sched_parent_pid();
   /* READY only once cr3, rsp and the frame are valid: a timer between this
    * point and task_build_frame() would otherwise switch to a task with
    * cr3 == 0 and rsp == 0. */

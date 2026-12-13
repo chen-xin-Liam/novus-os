@@ -516,7 +516,12 @@ static void req_spawn(const ipc_msg_t *m) {
   if (m->hdr.len >= 1u) {
     which = m->payload[0];
   }
+  /* This service runs from the timer tick, so the task that will be built
+   * cannot read its parent from the current task: name the requester
+   * explicitly and clear it again however the launch ends. */
+  sched_set_launch_parent(m->hdr.sender);
   rc = apps_launch(which);
+  sched_set_launch_parent(0u);
   if (rc == 0 || rc == APPS_ERUNNING) {
     /* The result travels back so the caller can say "already running"
      * instead of pretending it started a second copy. */
@@ -596,7 +601,9 @@ static void req_spawn_name(const ipc_msg_t *m) {
   for (i = 0; i + 1u < sizeof(name) && i < m->hdr.len; i++) {
     name[i] = (char)m->payload[i];
   }
+  sched_set_launch_parent(m->hdr.sender);
   rc = apps_launch_name(name);
+  sched_set_launch_parent(0u);
   if (rc == 0 || rc == APPS_ERUNNING) {
     answer(m, SYSINFO_RSP_OK, &rc, sizeof(rc));
   } else {

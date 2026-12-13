@@ -9,6 +9,7 @@ const MAX_ROWS: usize = 64;
 const GRAPH_SAMPLES: usize = 60;
 const NAME_MAX: usize = 10;
 const CMD_MAX: usize = 16;
+const COLLAPSED_MAX: usize = 12;
 
 /* ---- design-space layout (client area 640x430) --------------------------- */
 fn nav_y(i: usize) -> i16 { ui::px(10) + (i as i16) * ui::px(42) }
@@ -73,6 +74,63 @@ fn sort_rows(rows: &mut [Row; MAX_ROWS], n: usize, mode: u8) {
                 rows.swap(i, i + 1);
             }
         }
+    }
+}
+
+/* ---- identity helpers ---------------------------------------------------- */
+
+fn find_pid(rows: &[Row], n: usize, pid: u32) -> Option<usize> {
+    (0..n).find(|&i| rows[i].pid == pid)
+}
+
+fn is_collapsed(list: &[u32; COLLAPSED_MAX], count: usize, pid: u32) -> bool {
+    (0..count).any(|i| list[i] == pid)
+}
+
+/* Remember the user's collapse. A long session that collapses more nodes than
+ * the table holds evicts the oldest one: the node it forgets simply comes back
+ * expanded, the newest collapse still sticks. */
+fn set_collapsed(list: &mut [u32; COLLAPSED_MAX], count: &mut usize, pid: u32, on: bool) {
+    match (0..*count).find(|&i| list[i] == pid) {
+        Some(p) if !on => {
+            for i in p..*count - 1 {
+                list[i] = list[i + 1];
+            }
+            *count -= 1;
+        }
+        Some(_) => {}
+        None if on => {
+            if *count >= COLLAPSED_MAX {
+                for i in 1..COLLAPSED_MAX {
+                    list[i - 1] = list[i];
+                }
+                *count = COLLAPSED_MAX - 1;
+            }
+            list[*count] = pid;
+            *count += 1;
+        }
+        None => {}
+    }
+}
+
+/* load() reports every task expanded. Replaying the collapses here is what
+ * keeps a tree the user closed from reopening on the next snapshot. */
+fn apply_collapsed(rows: &mut [Row; MAX_ROWS], n: usize, list: &[u32; COLLAPSED_MAX],
+                   count: usize) {
+    for i in 0..n {
+        rows[i].expanded = !is_collapsed(list, count, rows[i].pid);
+    }
+}
+
+/* Which sort a column header asks for: name, CPU, and anything else in the
+ * band falls back to PID order. */
+fn header_sort(x: i32) -> u8 {
+    if x < ui::px(280) as i32 {
+        0
+    } else if x < ui::px(395) as i32 {
+        2
+    } else {
+        1
     }
 }
 
@@ -202,46 +260,145 @@ fn load(port: u64, out: &mut [Row; MAX_ROWS]) -> (usize, u16) {
     (n, total)
 }
 
-fn kill_selected(
-    sys_port: u64,
-    rows: &mut [Row; MAX_ROWS],
-    n: &mut usize,
-    total: &mut u16,
-    selected: &mut usize,
-) {
-    if *selected >= *n || rows[*selected].pid as u64 == sys::getpid() {
-        return;
+/* ---- list state ----------------------------------------------------------- */
+
+/* The list survives a refresh by identity, not by index. Every reload rebuilds
+ * `rows` in kernel order and `sort_rows` reorders it again, so an index saved
+ * before either one addresses a different task afterwards: the highlight walked
+ * off the selected task after a sort and "结束任务" killed whatever inherited
+ * the number. Selection is therefore remembered as a PID - the one thing the
+ * kernel does not reuse for a live task - and resolved after every rebuild; a
+ * task that exited falls back to the clamped index. */
+struct List {
+    rows: [Row; MAX_ROWS],
+    n: usize,
+    vis: [Vis; MAX_ROWS],
+    vis_n: usize,
+    selected: usize,
+    sel_pid: Option<u32>,
+    scroll: usize,
+    sort: u8,
+    collapsed: [u32; COLLAPSED_MAX],
+    collapsed_n: usize,
+}
+
+impl List {
+    fn new() -> Self {
+        List {
+            rows: [Row {
+                pid: 0,
+                ppid: 0,
+                cpu_ticks: 0,
+                mem_pages: 0,
+                disk_kb: 0,
+                net_rx_kb: 0,
+                net_tx_kb: 0,
+                state: 0,
+                cpu_pct: 0,
+                expanded: true,
+                name: [0; NAME_MAX],
+            }; MAX_ROWS],
+            n: 0,
+            vis: [Vis { idx: 0, depth: 0, has_child: false }; MAX_ROWS],
+            vis_n: 0,
+            selected: 0,
+            sel_pid: None,
+            scroll: 0,
+            /* Kernel order (ascending PID) until the user picks a column. */
+            sort: 1,
+            collapsed: [0; COLLAPSED_MAX],
+            collapsed_n: 0,
+        }
     }
-    let _ = sinfo::kill(sys_port, rows[*selected].pid as u64);
-    let (a, b) = load(sys_port, rows);
-    *n = a;
-    *total = b;
-    if *selected >= *n && *n > 0 {
-        *selected = *n - 1;
+
+    /* Everything a rebuild must redo: collapse replay, sort order, selection
+     * identity, the visible tree, and the scroll bounds. */
+    fn settle(&mut self) {
+        apply_collapsed(&mut self.rows, self.n, &self.collapsed, self.collapsed_n);
+        sort_rows(&mut self.rows, self.n, self.sort);
+        if self.n == 0 {
+            self.selected = 0;
+        } else {
+            if let Some(pid) = self.sel_pid {
+                if let Some(i) = find_pid(&self.rows, self.n, pid) {
+                    self.selected = i;
+                }
+            }
+            if self.selected >= self.n {
+                self.selected = self.n - 1;
+            }
+        }
+        self.vis_n = build_visible(&self.rows, self.n, &mut self.vis);
+        /* The list scrolls over the visible tree, not over every task: a
+         * collapsed parent hides its children, and clamping to `n` let the view
+         * start past the last visible row - a blank list with no hint that the
+         * real bottom had already been reached. */
+        if self.scroll + visible_rows() > self.vis_n {
+            self.scroll = self.vis_n.saturating_sub(visible_rows());
+        }
+    }
+
+    fn reload(&mut self, port: u64) {
+        let (a, _total) = load(port, &mut self.rows);
+        self.n = a;
+        self.settle();
+    }
+
+    /* Sorting is a view mode, not a one-shot reorder: the next snapshot used to
+     * put the kernel's order back within ~1.5 s, silently undoing the sort. */
+    fn sort_by(&mut self, mode: u8) {
+        self.sort = mode;
+        self.settle();
+    }
+
+    fn select(&mut self, idx: usize) {
+        if idx < self.n {
+            self.selected = idx;
+            self.sel_pid = Some(self.rows[idx].pid);
+        }
+    }
+
+    fn toggle(&mut self, idx: usize) {
+        if idx >= self.n || !has_child(&self.rows, self.n, self.rows[idx].pid) {
+            return;
+        }
+        let pid = self.rows[idx].pid;
+        let open = self.rows[idx].expanded;
+        set_collapsed(&mut self.collapsed, &mut self.collapsed_n, pid, open);
+        self.settle();
+    }
+
+    fn kill(&mut self, port: u64) {
+        if self.selected >= self.n {
+            return;
+        }
+        let pid = self.rows[self.selected].pid;
+        if pid as u64 == sys::getpid() {
+            return;
+        }
+        let _ = sinfo::kill(port, pid as u64);
+        /* The task is gone, so its PID cannot be reselected: keep the slot and
+         * let the reload show the list as it is now. */
+        self.sel_pid = None;
+        self.reload(port);
     }
 }
 
 /* ---- drawing ------------------------------------------------------------- */
 
-fn draw_processes(
-    w: &mut wm::Win,
-    rows: &[Row],
-    _n: usize,
-    vis: &[Vis],
-    vis_n: usize,
-    selected: usize,
-    scroll: usize,
-    accent: u32,
-) {
+fn draw_processes(w: &mut wm::Win, list: &List, accent: u32) {
     /* Toolbar: run new task (ghost) + end task (primary), right aligned. */
     ui::ghost(w, ui::px(328), ui::px(16), ui::px(92), ui::px(26), ui::l("运行新任务", "Run new task"));
     ui::button(w, ui::px(428), ui::px(16), ui::px(92), ui::px(26), ui::l("结束任务", "End task"), accent);
 
-    /* Column headers. */
+    /* Column headers. The active sort carries a mark, so a click on the header
+       is visible in the result. */
     let hy = ui::px(44);
-    w.text(ui::px(122), hy, ui::dim(), "名称");
+    w.text(ui::px(122), hy, ui::dim(),
+           if list.sort == 0 { "名称 ▲" } else { "名称" });
     w.text(ui::px(280), hy, ui::dim(), "状态");
-    w.text(ui::px(350), hy, ui::dim(), "CPU");
+    w.text(ui::px(350), hy, ui::dim(),
+           if list.sort == 2 { "CPU ▲" } else { "CPU" });
     w.text(ui::px(395), hy, ui::dim(), "内存");
     w.text(ui::px(455), hy, ui::dim(), "磁盘");
     w.text(ui::px(528), hy, ui::dim(), "网络");
@@ -250,16 +407,16 @@ fn draw_processes(
     let rh = ui::ROW_H;
     /* Only rows inside the list's visible band are painted; rows scrolled
        past the bottom edge must not leave a clipped background block behind. */
-    let limit = vis_n.min(visible_rows());
+    let limit = list.vis_n.min(visible_rows());
     for v in 0..limit {
-        let row_slot = scroll + v;
-        if row_slot >= vis_n {
+        let row_slot = list.scroll + v;
+        if row_slot >= list.vis_n {
             break;
         }
-        let vis_row = vis[row_slot];
-        let r = &rows[vis_row.idx];
+        let vis_row = list.vis[row_slot];
+        let r = &list.rows[vis_row.idx];
         let y = top + (v as i16) * rh;
-        let sel = vis_row.idx == selected;
+        let sel = vis_row.idx == list.selected;
 
         w.fill(
             ui::px(6),
@@ -437,12 +594,7 @@ fn draw_dialog(w: &mut wm::Win, cmd: &[u8], cmd_len: usize) {
 #[allow(clippy::too_many_arguments)]
 fn render(
     win: &mut wm::Win,
-    rows: &[Row],
-    n: usize,
-    vis: &[Vis],
-    vis_n: usize,
-    selected: usize,
-    scroll: usize,
+    list: &List,
     tab: u8,
     history: &[u8; GRAPH_SAMPLES],
     history_count: usize,
@@ -465,7 +617,7 @@ fn render(
     ui::nav(win, ui::px(6), nav_y(1), ui::px(98), ui::l("性能", "Performance"), tab == 1);
 
     if tab == 0 {
-        draw_processes(win, rows, n, vis, vis_n, selected, scroll, accent);
+        draw_processes(win, list, accent);
     } else {
         draw_performance(win, history, history_count, history_head, cpu,
                          mem_used_kb, mem_total_kb, disk_kb, net_kb, accent);
@@ -495,23 +647,15 @@ fn encode_utf8(cp: u32, out: &mut [u8]) -> usize {
 
 /* ---- context menu --------------------------------------------------------- */
 
-fn taskman_menu(
-    menu: &mut ui::Menu,
-    x: i32,
-    y: i32,
-    rows: &[Row],
-    vis: &[Vis],
-    vis_n: usize,
-    scroll: usize,
-) -> usize {
+fn taskman_menu(menu: &mut ui::Menu, x: i32, y: i32, list: &List) -> usize {
     let self_pid = sys::getpid();
     let top = list_top() as i32;
     let on_row = y >= top && y < top + visible_rows() as i32 * ui::ROW_H as i32;
-    let slot = if on_row { scroll + scroll_row(y) } else { usize::MAX };
-    let hit = if slot < vis_n { vis[slot].idx } else { usize::MAX };
+    let slot = if on_row { list.scroll + scroll_row(y) } else { usize::MAX };
+    let hit = if slot < list.vis_n { list.vis[slot].idx } else { usize::MAX };
 
-    if on_row && hit < rows.len() {
-        let kill_flags = if rows[hit].pid as u64 == self_pid { ui::MENU_DISABLED } else { ui::MENU_DANGER };
+    if on_row && hit < list.n {
+        let kill_flags = if list.rows[hit].pid as u64 == self_pid { ui::MENU_DISABLED } else { ui::MENU_DANGER };
         menu.set(&[
             ui::MenuItem::new(ui::l("结束任务", "End task"), 1, kill_flags),
             ui::MenuItem::new(ui::l("属性", "Properties"), 6, 0),
@@ -564,21 +708,9 @@ pub extern "C" fn _start() -> ! {
     ui::init(sys_port);
     let accent = ui::accent();
 
-    let mut rows = [Row {
-        pid: 0,
-        ppid: 0,
-        cpu_ticks: 0,
-        mem_pages: 0,
-        disk_kb: 0,
-        net_rx_kb: 0,
-        net_tx_kb: 0,
-        state: 0,
-        cpu_pct: 0,
-        expanded: true,
-        name: [0; NAME_MAX],
-    }; MAX_ROWS];
-    let (mut n, mut total) = load(sys_port, &mut rows);
-    let mut previous = rows;
+    let mut list = List::new();
+    list.reload(sys_port);
+    let mut previous = list.rows;
     let mut previous_uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(0);
     let mut cpu = 0u32;
     let mut mem_used_kb = 0u32;
@@ -588,13 +720,8 @@ pub extern "C" fn _start() -> ! {
     let mut history = [0u8; GRAPH_SAMPLES];
     let mut history_count = 0usize;
     let mut history_head = 0usize;
-    let mut selected = 0usize;
-    let mut scroll = 0usize;
     let mut tab = 0u8;
     let mut menu = ui::Menu::new();
-
-    let mut vis: [Vis; MAX_ROWS] = [Vis { idx: 0, depth: 0, has_child: false }; MAX_ROWS];
-    let mut vis_n = build_visible(&rows, n, &mut vis);
 
     /* Run-new-task dialog state. */
     let mut dlg_open = false;
@@ -605,7 +732,7 @@ pub extern "C" fn _start() -> ! {
     let mut redraw = false;
 
     render(
-        &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
+        &mut win, &list, tab,
         &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
         disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
     );
@@ -627,9 +754,9 @@ pub extern "C" fn _start() -> ! {
                     if menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_RIGHT =>
                 {
-                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, &vis, vis_n, scroll);
-                    if hit < n {
-                        selected = hit;
+                    let hit = taskman_menu(&mut menu, m.x, m.y, &list);
+                    if hit < list.n {
+                        list.select(hit);
                     }
                     redraw = true;
                 }
@@ -639,10 +766,10 @@ pub extern "C" fn _start() -> ! {
                 {
                     if let Some(action) = menu.click(m.x, m.y) {
                         match action {
-                            1 => kill_selected(sys_port, &mut rows, &mut n, &mut total, &mut selected),
-                            3 => sort_rows(&mut rows, n, 0),
-                            4 => sort_rows(&mut rows, n, 1),
-                            5 => sort_rows(&mut rows, n, 2),
+                            1 => list.kill(sys_port),
+                            3 => list.sort_by(0),
+                            4 => list.sort_by(1),
+                            5 => list.sort_by(2),
                             6 => {}
                             7 => tab = 1,
                             _ => {}
@@ -656,9 +783,9 @@ pub extern "C" fn _start() -> ! {
                     if !menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_RIGHT =>
                 {
-                    let hit = taskman_menu(&mut menu, m.x, m.y, &rows, &vis, vis_n, scroll);
-                    if hit < n {
-                        selected = hit;
+                    let hit = taskman_menu(&mut menu, m.x, m.y, &list);
+                    if hit < list.n {
+                        list.select(hit);
                     }
                     redraw = true;
                 }
@@ -731,9 +858,9 @@ pub extern "C" fn _start() -> ! {
                     if !dlg_open && m.kind == wm::MOUSE_WHEEL && tab == 0 =>
                 {
                     if m.wheel > 0 {
-                        scroll = scroll.saturating_sub(1);
-                    } else if m.wheel < 0 && scroll + visible_rows() < vis_n {
-                        scroll += 1;
+                        list.scroll = list.scroll.saturating_sub(1);
+                    } else if m.wheel < 0 && list.scroll + visible_rows() < list.vis_n {
+                        list.scroll += 1;
                     }
                     redraw = true;
                 }
@@ -742,24 +869,32 @@ pub extern "C" fn _start() -> ! {
                     if !dlg_open && !menu.is_open() && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
-                    /* Rail tabs. */
-                    if m.x < ui::px(110) as i32 {
-                        if m.y >= nav_y(0) as i32 && m.y < nav_y(0) as i32 + ui::px(32) as i32 {
-                            tab = 0;
-                        } else if m.y >= nav_y(1) as i32 && m.y < nav_y(1) as i32 + ui::px(32) as i32 {
-                            tab = 1;
-                        }
+                    /* Rail tabs. Only the strip above the table belongs to
+                       the rail: the old test claimed every click with
+                       x < nav width, so the first 110 design px of a process
+                       row - the expand arrow included - never reached the
+                       list and the arrow could not collapse anything. */
+                    let on_rail = m.x < ui::px(110) as i32
+                        && m.y >= nav_y(0) as i32
+                        && m.y < list_top() as i32;
+                    if on_rail {
+                        tab = if m.y >= nav_y(1) as i32 { 1 } else { 0 };
+                        redraw = true;
+                    } else if tab == 0 && m.y >= ui::px(44) as i32 && m.y < list_top() as i32 {
+                        /* Column headers sort. The context menu was the only
+                           way in, and a header that names a column should
+                           behave like one. */
+                        list.sort_by(header_sort(m.x));
                         redraw = true;
                     } else if tab == 0 && m.y >= list_top() as i32 && m.y < list_top() as i32 + list_h() as i32 {
-                        let slot = scroll + scroll_row(m.y);
-                        if slot < vis_n {
-                            let vis_row = vis[slot];
+                        let slot = list.scroll + scroll_row(m.y);
+                        if slot < list.vis_n {
+                            let vis_row = list.vis[slot];
                             let arrow_x = ui::px(12) as i32;
                             if vis_row.has_child && m.x >= arrow_x && m.x < arrow_x + ui::px(16) as i32 {
-                                rows[vis_row.idx].expanded = !rows[vis_row.idx].expanded;
-                                vis_n = build_visible(&rows, n, &mut vis);
+                                list.toggle(vis_row.idx);
                             } else {
-                                selected = vis_row.idx;
+                                list.select(vis_row.idx);
                             }
                         }
                         redraw = true;
@@ -770,7 +905,7 @@ pub extern "C" fn _start() -> ! {
                             cmd_len = 0;
                             cmd = [0u8; CMD_MAX];
                         } else if m.x >= ui::px(428) as i32 && m.x < ui::px(520) as i32 {
-                            kill_selected(sys_port, &mut rows, &mut n, &mut total, &mut selected);
+                            list.kill(sys_port);
                         }
                         redraw = true;
                     }
@@ -790,27 +925,22 @@ pub extern "C" fn _start() -> ! {
                 .as_ref()
                 .map(|s| s.total_kb.saturating_sub(s.free_kb) as u32)
                 .unwrap_or(0);
-            let (a, b) = load(sys_port, &mut rows);
-            n = a;
-            total = b;
-            cpu = sample_cpu(&rows, n, &old, uptime.wrapping_sub(previous_uptime));
+            list.reload(sys_port);
+            cpu = sample_cpu(&list.rows, list.n, &old, uptime.wrapping_sub(previous_uptime));
             previous_uptime = uptime;
             let mut dk = 0u64;
             let mut nk = 0u64;
-            for i in 0..n {
-                rows[i].cpu_pct = cpu;
-                dk += rows[i].disk_kb as u64;
-                nk += (rows[i].net_rx_kb + rows[i].net_tx_kb) as u64;
+            for i in 0..list.n {
+                list.rows[i].cpu_pct = cpu;
+                dk += list.rows[i].disk_kb as u64;
+                nk += (list.rows[i].net_rx_kb + list.rows[i].net_tx_kb) as u64;
             }
             disk_kb = dk.min(u32::MAX as u64) as u32;
             net_kb = nk.min(u32::MAX as u64) as u32;
-            previous = rows;
+            previous = list.rows;
             history[history_head] = cpu.min(100) as u8;
             history_head = (history_head + 1) % GRAPH_SAMPLES;
             history_count = (history_count + 1).min(GRAPH_SAMPLES);
-            if n > 0 && selected >= n { selected = n - 1; }
-            if scroll + visible_rows() > n { scroll = n.saturating_sub(visible_rows()); }
-            vis_n = build_visible(&rows, n, &mut vis);
             redraw = true;
         }
         if ui::poll(sys_port) {
@@ -818,7 +948,7 @@ pub extern "C" fn _start() -> ! {
         }
         if redraw {
             render(
-                &mut win, &rows, n, &vis, vis_n, selected, scroll, tab,
+                &mut win, &list, tab,
                 &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
                 disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
             );
