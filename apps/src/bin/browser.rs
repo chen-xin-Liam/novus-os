@@ -279,6 +279,11 @@ struct Page {
     nlines: usize,
     scroll: usize,
     ok: bool,
+    /* Whether an empty body should still explain itself in the body area.
+     * A failed load puts the reason there, because the page is otherwise a
+     * blank rectangle. `about:blank` must stay blank: its status belongs in
+     * the strip at the bottom, not in the document. */
+    body_msg: bool,
     hcount: usize,
     hpos: usize,
 }
@@ -1940,6 +1945,10 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     /* Cleared before anything can fail: a page that dies on the way keeps no
      * link base from the page before it. */
     p.base_len = 0;
+    /* Same for the "explain the empty body" flag: only the document that
+     * asked for an empty body (`about:blank`) clears it, and the next load
+     * has to start from the default again. */
+    p.body_msg = true;
     /* ASCII whitespace around a typed address is not part of it: every browser
      * trims it, because the most common way to get one is a copy-paste that
      * brought a trailing space or newline along. The rule itself lives in
@@ -2023,6 +2032,15 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     }
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
 
+    /* The title names what is on screen. Until the document supplies its own
+     * <title>, show the address that is being opened: a load that dies here
+     * (unknown built-in page, unsupported scheme, DNS, TLS) leaves an empty
+     * page, and the window used to keep the title of the page before it - so
+     * after `about:key` the title still read `about:blank`. */
+    if !url.is_empty() {
+        w.set_title(url);
+    }
+
     p.scroll = 0;
     link_reset();
     css_reset();
@@ -2055,9 +2073,12 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             },
         );
         if which == ABOUT_PAGE_BLANK {
-            /* Nothing to strip and nothing to wrap: the document is empty. */
+            /* Nothing to strip and nothing to wrap: the document is empty.
+             * The body stays blank on purpose - the strip at the bottom is
+             * where the page says what it is. */
             p.nlines = 0;
             p.scroll = 0;
+            p.body_msg = false;
             w.set_title("about:blank");
             return;
         }
@@ -2980,6 +3001,17 @@ fn patch_addr(w: &mut wm::Win, p: &Page) {
     w.invalidate();
 }
 
+fn draw_status(w: &mut wm::Win, p: &Page) {
+    let by = status_y();
+    w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
+    let sw = ui::width(p.status).max(0);
+    w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
+    if p.detail_len > 0 {
+        w.text(body_x() + sw + ui::px(14), by, ui::dim(),
+               core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+    }
+}
+
 fn draw(w: &mut wm::Win, p: &Page) {
     w.clear();
     w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
@@ -3006,13 +3038,22 @@ fn draw(w: &mut wm::Win, p: &Page) {
     ui::button(w, gx, gy, gw, gh, ui::l("前往", "Go"), ui::accent());
 
     if p.nlines == 0 {
-        w.text(body_x(), body_y() + ui::px(8), ui::dim(),
-               if p.status.is_empty() { ui::l("输入地址后按回车", "Type an address and press Enter") }
-               else { p.status });
-        if p.detail_len > 0 {
-            w.text(body_x(), body_y() + ui::px(8) + line_h(), ui::dim(),
-                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+        /* A failed load explains itself in the body, because the body is
+         * empty otherwise. `about:blank` asked for an empty document and does
+         * not get a label written across it. Either way the strip below
+         * belongs to every page: it used to be skipped for empty documents,
+         * so the one place that says what happened vanished exactly when
+         * something had gone wrong. */
+        if p.body_msg {
+            w.text(body_x(), body_y() + ui::px(8), ui::dim(),
+                   if p.status.is_empty() { ui::l("输入地址后按回车", "Type an address and press Enter") }
+                   else { p.status });
+            if p.detail_len > 0 {
+                w.text(body_x(), body_y() + ui::px(8) + line_h(), ui::dim(),
+                       core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+            }
         }
+        draw_status(w, p);
         w.invalidate();
         return;
     }
@@ -3041,16 +3082,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
     }
     /* One status row along the bottom: what happened, then the response
      * facts. It used to sit at the top right, on top of the Go button. */
-    {
-        let by = status_y();
-        w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
-        let sw = ui::width(p.status).max(0);
-        w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
-        if p.detail_len > 0 {
-            w.text(body_x() + sw + ui::px(14), by, ui::dim(),
-                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
-        }
-    }
+    draw_status(w, p);
     w.invalidate();
 }
 
@@ -3170,6 +3202,7 @@ pub extern "C" fn _start() -> ! {
         nlines: 0,
         scroll: 0,
         ok: true,
+        body_msg: true,
         hcount: 0,
         hpos: 0,
     };
