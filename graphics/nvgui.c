@@ -800,6 +800,13 @@ static void draw_button(ng_widget_t *w) {
   if (w->u.button.icon != 0u) {
     UINT8 hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
     UINT8 pressed = (UINT8)((w->state & NG_ST_PRESSED) != 0u);
+    /* A tile the shell has filtered out must read as filtered out. The
+     * launcher dims every entry with ng_set_enabled() while the search box
+     * holds a query, and button_fire() refuses to launch a disabled one -
+     * but this tile path never consulted the flag, so an app that did not
+     * match the query kept full-contrast ink and, worse, the pointer wash:
+     * it looked live, and clicking it did nothing at all. */
+    UINT8 disabled = (UINT8)((w->flags & NG_WF_ENABLED) == 0u);
     /* One caption size for every tile: a CJK glyph is 32 px at 2x, so a
      * five-character name would need 160 px and still be clipped at 1280.
      * Small captions under a 24 px icon also keep the column uniform. */
@@ -821,6 +828,18 @@ static void draw_button(ng_widget_t *w) {
       ink = light ? ND_RGB(24, 32, 44) : ND_RGB(255, 255, 255);
       plate = light ? ND_ARGB(pressed ? 235u : 200u, 255, 255, 255)
                     : ND_ARGB(pressed ? 185u : 150u, 12, 20, 32);
+      if (disabled != 0u) {
+        /* Mid grey clears both wallpapers: the sampled ink is either near
+         * black or near white, and dimming towards the wrong end of that
+         * pair would either vanish into the photo or look untouched. */
+        ink = light ? ND_RGB(0x8C, 0x95, 0xA3) : ND_RGB(0x9A, 0xA4, 0xB4);
+      }
+    } else if (disabled != 0u) {
+      ink = t->text_dim;
+    }
+    if (disabled != 0u) {
+      hot = 0u;
+      pressed = 0u;
     }
 
     if (hot) {

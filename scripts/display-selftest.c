@@ -173,6 +173,79 @@ static void check_multibyte_insert(nd_surface_t *s) {
   ng_shutdown();
 }
 
+/* Darkest ink inside a widget's box, ignoring the background. */
+static UINT32 ink_min_luma(nd_surface_t *s, ng_widget_t *w, nd_color_t bg) {
+  INT32  x, y;
+  UINT32 best = 255u;
+
+  for (y = w->abs.y; y < w->abs.y + w->abs.h; y++) {
+    for (x = w->abs.x; x < w->abs.x + w->abs.w; x++) {
+      UINT32 c = nd_get_pixel(s, x, y);
+      UINT32 l;
+
+      if (c == bg) {
+        continue;
+      }
+      l = (ND_RED(c) + ND_GREEN(c) + ND_BLUE(c)) / 3u;
+      if (l < best) {
+        best = l;
+      }
+    }
+  }
+  return best;
+}
+
+/* The launcher dims every entry with ng_set_enabled() while the search box
+ * holds a query, and button_fire() refuses to launch a disabled one. The tile
+ * branch of draw_button() never consulted that flag: an app that did not
+ * match the query kept full-contrast ink and its pointer wash, so it looked
+ * live and clicking it did nothing. Both tile backgrounds are covered here -
+ * the panel tiles of the start menu, and the photo tiles that sample their
+ * own ink. */
+static void check_tile_disabled_ink(nd_surface_t *s) {
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *tile;
+  const nd_color_t bg = ND_RGB(255, 255, 255);
+  UINT32 on;
+  UINT32 off;
+
+  REQUIRE(ctx != NULL);
+  tile = ng_button_icon(ng_create(ctx->root, NG_BUTTON, 10, 10, 136, 100),
+                        "Files", NG_ICON_FILES, 0);
+  REQUIRE(tile != NULL);
+  ng_layout();
+  nd_clear(s, bg);
+  draw_button(tile);
+  on = ink_min_luma(s, tile, bg);
+  REQUIRE(on < 90u); /* enabled: the theme's text ink */
+  ng_set_enabled(tile, 0);
+  nd_clear(s, bg);
+  draw_button(tile);
+  off = ink_min_luma(s, tile, bg);
+  REQUIRE(off > on + 40u); /* disabled: text_dim, visibly lighter */
+  /* The light theme's dim ink is 0x5F6368 (luma 99), so the bar is "clearly
+   * above the enabled ink", not "above a made-up grey". */
+  REQUIRE(off >= 90u);
+
+  /* Same tile standing on the photo. Its ink is sampled from the wallpaper
+   * under it, so it is near black on a light one and near white on a dark
+   * one - either way, a disabled tile must leave that extreme for a mid grey
+   * that clears both. */
+  ng_set_enabled(tile, 1);
+  ng_set_paper_ink(tile, 1);
+  nd_clear(s, bg);
+  draw_button(tile);
+  on = ink_min_luma(s, tile, bg);
+  REQUIRE(on < 60u || on > 200u);
+  ng_set_enabled(tile, 0);
+  nd_clear(s, bg);
+  draw_button(tile);
+  off = ink_min_luma(s, tile, bg);
+  REQUIRE(off >= 130u && off <= 190u);
+  REQUIRE(on + 40u < off || off + 40u < on);
+  ng_shutdown();
+}
+
 static void check_repaints(nd_surface_t *s) {
   UINT32 *reference = malloc((size_t)s->w * s->h * 4);
   ng_ctx_t *ctx = ng_init(s);
@@ -362,6 +435,7 @@ int main(int argc, char **argv) {
   check_icons(&surface);
   check_placeholder_bounds(&surface);
   check_multibyte_insert(&surface);
+  check_tile_disabled_ink(&surface);
   check_repaints(&surface);
   check_wallpaper();
   nd_surface_destroy(&surface);
