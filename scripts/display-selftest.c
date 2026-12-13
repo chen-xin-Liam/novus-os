@@ -173,6 +173,55 @@ static void check_multibyte_insert(nd_surface_t *s) {
   ng_shutdown();
 }
 
+/* Enter on a text box runs the action it was given - that is how the start
+ * menu's search box launches the match it found - and a disabled box takes no
+ * keys at all: neither an edit nor an Enter action may slip through a control
+ * the user sees greyed out. */
+static int g_fire_count;
+
+static void count_action(ng_ctx_t *ctx, ng_widget_t *w) {
+  (void)ctx;
+  (void)w;
+  g_fire_count++;
+}
+
+static void check_textbox_enter_action(nd_surface_t *s) {
+  char        text[8] = "abc";
+  nd_event_t  ev;
+  ng_ctx_t   *ctx = ng_init(s);
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  g_fire_count = 0;
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 20, 20, 200, 34),
+                    text, sizeof(text), 0);
+  ng_textbox_action(edit, count_action);
+  ng_layout();
+  ng_focus_set(edit);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_KEY;
+  ev.key = ND_KEY_ENTER;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);
+
+  ng_set_enabled(edit, 0);
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);           /* disabled: Enter runs nothing */
+  /* A digit, not a letter: in pinyin mode a letter would start a composition
+   * and be consumed by the IME instead of reaching the box. */
+  ev.key = '1';
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.len == 3u);      /* disabled: no character lands */
+  REQUIRE(strcmp(text, "abc") == 0);
+
+  ng_set_enabled(edit, 1);
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.len == 4u);
+  REQUIRE(strcmp(text, "abc1") == 0);
+  ng_shutdown();
+}
+
 /* Darkest ink inside a widget's box, ignoring the background. */
 static UINT32 ink_min_luma(nd_surface_t *s, ng_widget_t *w, nd_color_t bg) {
   INT32  x, y;
@@ -435,6 +484,7 @@ int main(int argc, char **argv) {
   check_icons(&surface);
   check_placeholder_bounds(&surface);
   check_multibyte_insert(&surface);
+  check_textbox_enter_action(&surface);
   check_tile_disabled_ink(&surface);
   check_repaints(&surface);
   check_wallpaper();

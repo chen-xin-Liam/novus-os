@@ -665,6 +665,28 @@ void ng_set_enabled(ng_widget_t *w, int enabled) {
   ng_damage_widget(w);
 }
 
+int ng_fire(ng_widget_t *w) {
+  if (w == 0 || (w->flags & NG_WF_ENABLED) == 0u || w->on_action == 0) {
+    return 0;
+  }
+  w->on_action(&g_ctx, w);
+  return 1;
+}
+
+void ng_textbox_action(ng_widget_t *w, ng_action_fn fn) {
+  if (w != 0) {
+    w->on_action = fn;
+  }
+}
+
+void ng_set_label_text(ng_widget_t *w, const char *text) {
+  if (w == 0 || text == 0 || w->u.label.text == text) {
+    return;
+  }
+  w->u.label.text = text;
+  ng_damage_widget(w);
+}
+
 void ng_focus_set(ng_widget_t *w) {
   if (g_ctx.focus == w) {
     return;
@@ -1910,9 +1932,7 @@ static void slider_set_from_x(ng_widget_t *w, INT32 x) {
 }
 
 static void button_fire(ng_widget_t *w) {
-  if ((w->flags & NG_WF_ENABLED) != 0u && w->on_action != 0) {
-    w->on_action(&g_ctx, w);
-  }
+  (void)ng_fire(w);
 }
 
 static void checkbox_toggle(ng_widget_t *w) {
@@ -2161,6 +2181,11 @@ static void key_dispatch(const nd_event_t *ev) {
     }
     break;
   case NG_TEXTBOX:
+    /* A disabled box takes no keystrokes at all: it must not edit its text
+     * behind a greyed-out control, and Enter on it must not run an action. */
+    if ((w->flags & NG_WF_ENABLED) == 0u) {
+      return;
+    }
     /* Ctrl+Space toggles Chinese (pinyin) / Latin passthrough. The IME
      * hands a key back only when it is idle and the key is not a Latin
      * letter in Chinese mode, or when Latin mode is active. */
