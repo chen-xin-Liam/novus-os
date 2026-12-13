@@ -15,6 +15,7 @@
 
 use novus_apps::cookie::Jar;
 use novus_apps::html_entity;
+use novus_apps::html_redirect;
 use novus_apps::http_chunk::dechunk;
 use novus_apps::inflate;
 use novus_apps::url::{
@@ -349,6 +350,15 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
  * http URL to its https twin), but it must end: a server that points the page
  * at itself would otherwise keep the browser inside one call forever. */
 const MAX_REDIRECTS: usize = 4;
+
+/* `Refresh: 0; url=…` / `<meta http-equiv=refresh>` is the other way a page
+ * moves you, and the one PHP's `header('Refresh: …')` uses: the response is a
+ * plain 200 whose body says "正在跳转…" and carries no link at all, so a browser
+ * that ignores it parks the user on a dead stub. The chain is followed by
+ * re-entering the loader; the budget is per user navigation, so a page that
+ * refreshes to itself reports instead of spinning. */
+const MAX_REFRESH: u8 = 3;
+static mut AUTO_DEPTH: u8 = 0;
 
 fn trim_blanks(s: &[u8]) -> &[u8] {
     let mut a = 0;
@@ -1101,7 +1111,24 @@ fn bar_set(p: &mut Page, url: &[u8]) {
     }
 }
 
+/* A followed `Refresh:`/meta redirect lands the user on a new address the same
+ * way a 3xx does: the bar and the current history entry take the target (Back
+ * goes to the page before the chain, not to the stub), and the caret moves to
+ * the end so a later edit cannot insert inside the old URL. */
+fn set_nav_url(p: &mut Page, url: &[u8]) {
+    bar_set(p, url);
+    p.caret = p.url_len;
+}
+
+/* One user navigation: the refresh budget starts over here. Every internal
+ * re-entry (a followed refresh) goes through load_inner, so it spends from the
+ * same budget instead of resetting it and looping forever. */
 fn load(w: &mut wm::Win, p: &mut Page) {
+    unsafe { AUTO_DEPTH = 0; }
+    load_inner(w, p);
+}
+
+fn load_inner(w: &mut wm::Win, p: &mut Page) {
     /* The address is copied out of the page record first: the load then
      * mutates that record (status, detail, scroll) while the parsed host and
      * path borrow this stack copy. */
@@ -1395,6 +1422,54 @@ fn load(w: &mut wm::Win, p: &mut Page) {
                     p.status = ui::l("正文解压失败", "Could not decompress the page body");
                     set_detail(p, "");
                     p.nlines = 0;
+                    return;
+                }
+            }
+        }
+    }
+    /* PHP answers a redirect with 200 and puts the target in a `Refresh:`
+     * header or a `<meta http-equiv=refresh>` in the body; every "正在跳转…"
+     * stub from Discuz/phpBB is this shape, and it carries no link to click.
+     * Rendering the stub left the user parked on it forever. A delay of 0
+     * means "now"; a page that asks to wait is left on screen, because there
+     * is no timer here and jumping over a page the site meant to show for a
+     * few seconds is worse than staying on it. */
+    if code >= 200 && code < 300 {
+        let want = head_value(&buf[..got], b"refresh:")
+            .and_then(html_redirect::parse_refresh)
+            .filter(|v| v.0 == 0 && !v.1.is_empty())
+            .map(|v| v.1)
+            .or_else(|| html_redirect::meta_target(body));
+        if let Some(target) = want {
+            if let Ok(link) = core::str::from_utf8(target) {
+                let mut rbuf = [0u8; URL_MAX];
+                if let Some(off) = resolve_url(final_url, link, &mut rbuf) {
+                    let depth = unsafe { AUTO_DEPTH };
+                    if depth >= MAX_REFRESH {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "自动跳转次数过多",
+                            "Too many automatic redirects",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    }
+                    let Some(n) = ascii_url(&mut rbuf, off) else {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "跳转地址的域名无法转换为 ASCII",
+                            "Refresh target host is not encodable as ASCII",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    };
+                    unsafe { AUTO_DEPTH = depth + 1; }
+                    set_nav_url(p, &rbuf[..n]);
+                    p.status = ui::l("正在跳转…", "Following the page's redirect…");
+                    draw(w, p);
+                    load_inner(w, p);
                     return;
                 }
             }

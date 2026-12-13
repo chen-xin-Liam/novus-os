@@ -54,6 +54,7 @@ OPTIONAL_SHELL = (
     "browser-cookie-selftest.sh",
     "browser-html-selftest.sh",
     "browser-inflate-selftest.sh",
+    "browser-refresh-selftest.sh",
     "browser-url-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
