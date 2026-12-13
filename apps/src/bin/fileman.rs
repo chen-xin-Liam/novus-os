@@ -253,6 +253,46 @@ impl State {
         }
     }
 
+    /// Bring the selected row back into view. `clamp_selection()` only keeps
+    /// the *index* legal; it leaves the scroll offset where the previous list
+    /// happened to be, so a filter typed while scrolled down showed matches
+    /// starting from the middle and a re-sort left the selected file off the
+    /// screen entirely while the view stayed on some unrelated rows.
+    fn show_selected(&mut self) {
+        let shown = visible_rows(self).max(1);
+
+        self.free_scroll = false;
+        if self.dn == 0 {
+            self.sel = 0;
+            self.offset = 0;
+            return;
+        }
+        if self.sel >= self.dn {
+            self.sel = self.dn - 1;
+        }
+        if self.sel < self.offset {
+            self.offset = self.sel;
+        }
+        if self.sel >= self.offset + shown {
+            self.offset = self.sel + 1 - shown;
+        }
+        if self.offset + shown > self.dn {
+            self.offset = self.dn.saturating_sub(shown);
+        }
+    }
+
+    /// Index in the new display order of the row that carries `name`, if the
+    /// filter still shows it. Used to keep the selected file selected across
+    /// a sort: the index it had before is meaningless once the order changed.
+    fn find_row(&self, name: &str) -> Option<usize> {
+        for i in 0..self.dn {
+            if self.rows[self.disp[i] as usize].name() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// After a wheel scroll the selected row may be off screen. Pull the
     /// selection back onto what is visible first, so an arrow key moves on
     /// from the rows the user is looking at instead of scrolling the view
@@ -722,8 +762,27 @@ impl State {
     }
 
     fn sort_next(&mut self) {
+        /* The selected row is remembered by name: its display index means
+         * nothing once the order changes, and keeping the old index left the
+         * cursor on whatever file now happened to be at that position while
+         * the view stayed at the old scroll offset. */
+        let mut keep = [0u8; 57];
+        let mut keep_len = 0usize;
+
+        if let Some(r) = self.current() {
+            keep_len = r.name().len().min(keep.len());
+            keep[..keep_len].copy_from_slice(&r.name().as_bytes()[..keep_len]);
+        }
         self.sort = (self.sort + 1) % 3;
         self.rebuild_display();
+        if keep_len > 0 {
+            if let Ok(name) = core::str::from_utf8(&keep[..keep_len]) {
+                if let Some(i) = self.find_row(name) {
+                    self.sel = i;
+                }
+            }
+        }
+        self.show_selected();
         self.status = match self.sort {
             SORT_SIZE => "按大小排序",
             SORT_TYPE => "按类型排序",
@@ -822,6 +881,7 @@ impl State {
                 self.filter_len = 0;
                 self.filter_focus = false;
                 self.rebuild_display();
+                self.show_selected();
             }
             KEY_ENTER => self.filter_focus = false,
             KEY_BACK => {
@@ -835,6 +895,12 @@ impl State {
 
                     self.filter_len -= d;
                     self.rebuild_display();
+                    /* New needle, new first match: leaving the selection and
+                     * the scroll offset alone showed matches from wherever
+                     * the list happened to be scrolled to instead of the
+                     * first one. */
+                    self.sel = 0;
+                    self.show_selected();
                 }
             }
             _ => {
@@ -849,6 +915,8 @@ impl State {
                         .copy_from_slice(bytes);
                     self.filter_len += bytes.len();
                     self.rebuild_display();
+                    self.sel = 0;
+                    self.show_selected();
                 } else {
                     /* 以前这里什么都不说：搜索框装到 64 字节以后继续打字
                      * 就静默丢掉，以为输入法坏了。 */
