@@ -50,6 +50,7 @@ OPTIONAL_SHELL = (
     "vfs-dotleaf-selftest.sh",
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
+    "browser-charset-selftest.sh",
     "browser-chunk-selftest.sh",
     "browser-cookie-selftest.sh",
     "browser-html-selftest.sh",

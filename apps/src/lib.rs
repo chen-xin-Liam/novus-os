@@ -22,6 +22,7 @@ pub mod http_chunk;
 pub mod cookie;
 pub mod html_entity;
 pub mod html_redirect;
+pub mod charset;
 pub mod inflate;
 pub mod url;
 pub mod tzfmt;

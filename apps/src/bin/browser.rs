@@ -13,6 +13,7 @@
 #![no_main]
 #![no_std]
 
+use novus_apps::charset;
 use novus_apps::cookie::Jar;
 use novus_apps::html_entity;
 use novus_apps::html_redirect;
@@ -83,6 +84,13 @@ static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
  * inflate to far more than that; the plain text that survives strip_html is
  * what TEXT holds, so this buffer only has to hold one body, not two. */
 static mut PLAIN: [u8; BODY_CAP] = [0; BODY_CAP];
+/* GB2312/GBK body, transcoded to UTF-8. Chinese PHP pages (Discuz, phpBB, any
+ * `header('Content-Type: text/html; charset=gb2312')`) arrive as two-byte GB
+ * pairs, which are not UTF-8 at all: measured width was 0 and every glyph run
+ * failed `from_utf8`, so the whole body vanished and the Chinese <title> fell
+ * back to the host name. A GB pair is 2 bytes and its UTF-8 form is 3, so the
+ * buffer has to be wider than the body. */
+static mut DECODED: [u8; BODY_CAP * 2] = [0; BODY_CAP * 2];
 static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 
 /* Visited addresses, oldest first. `hpos` is the entry on screen, so a new
@@ -126,6 +134,15 @@ fn text() -> &'static mut [u8] {
 
 fn plain() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PLAIN) as *mut u8, BODY_CAP) }
+}
+
+fn decoded() -> &'static mut [u8] {
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(DECODED) as *mut u8,
+            BODY_CAP * 2,
+        )
+    }
 }
 
 fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
@@ -1426,6 +1443,18 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
                 }
             }
         }
+    }
+    /* A Chinese page that says it is GB2312/GBK is not UTF-8 and never was:
+     * the body is decoded before anything reads it (the refresh target, the
+     * <title>, the link table and the text all come from these bytes). A body
+     * that is valid UTF-8 despite the declaration is left alone - servers do
+     * put `charset=gb2312` on pages they encode as UTF-8, and mis-decoding
+     * those would break pages that render correctly today. */
+    if charset::declared(&buf[..got], body) && core::str::from_utf8(body).is_err() {
+        let scr = decoded();
+        let n = charset::to_utf8(body, scr);
+        body = &scr[..n];
+        body_len = n;
     }
     /* PHP answers a redirect with 200 and puts the target in a `Refresh:`
      * header or a `<meta http-equiv=refresh>` in the body; every "正在跳转…"
