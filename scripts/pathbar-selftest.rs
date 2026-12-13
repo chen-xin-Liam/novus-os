@@ -14,7 +14,7 @@
 #[path = "../apps/src/pathbar.rs"]
 mod pathbar;
 
-use pathbar::{drop_last, resolve, Bar, CAP};
+use pathbar::{drop_last, numbered, resolve, Bar, CAP};
 
 static mut CHECKS: u32 = 0;
 
@@ -268,6 +268,43 @@ fn main() {
                 }
             }
         }
+    }
+
+    /* ---- 复制粘贴的自动编号名 -------------------------------------------- */
+
+    fn num(name: &str, src: &str, n: u32, cap: usize, want: Option<&str>, bad: &mut u32) {
+        tick();
+        let mut out = [0u8; 96];
+        let got = numbered(src, n, &mut out[..cap])
+            .map(|m| core::str::from_utf8(&out[..m]).unwrap().to_string());
+        let want = want.map(|w| w.to_string());
+        if got != want {
+            *bad += 1;
+            println!("FAIL {}: got {:?}, want {:?}", name, got, want);
+        }
+    }
+
+    num("num.ascii", "anim.gif", 2, 64, Some("anim.gif (2)"), &mut bad);
+    num("num.hundred", "a.txt", 100, 64, Some("a.txt (100)"), &mut bad);
+    num("num.empty-name", "", 2, 16, Some(" (2)"), &mut bad);
+    num("num.zero", "a", 0, 64, None, &mut bad);
+    num("num.too-small", "a.txt", 2, 4, None, &mut bad);
+    num("num.exact", "ab", 2, 7, Some("ab (2)"), &mut bad);
+    {
+        /* 长中文名：前缀只在字符边界上截断，不能留下半个字符。 */
+        let src = "中".repeat(30);
+        let mut want = String::new();
+        want.push_str(&src[..60]); /* 20 个字符 = 60 字节，正好是边界 */
+        want.push_str(" (2)");
+        num("num.cjk", &src, 2, 64, Some(&want), &mut bad);
+    }
+    {
+        /* 63 字节处落在字符中间：必须退到前一个边界（'a' + 19 个中文字）。 */
+        let src = String::from("a") + &"中".repeat(30);
+        let mut want = String::new();
+        want.push_str(&src[..58]);
+        want.push_str(" (2)");
+        num("num.cjk-mid", &src, 2, 64, Some(&want), &mut bad);
     }
 
     /* ---- 解析成绝对路径 -------------------------------------------------- */

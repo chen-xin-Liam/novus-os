@@ -832,7 +832,13 @@ impl State {
                 KEY_ENTER => self.modal_confirm(port),
                 KEY_BACK => {
                     if self.modal_len > 0 {
-                        self.modal_len -= 1;
+                        /* 删一个字符，不是一个字节——和地址栏、搜索框同一条
+                         * 规则。中文名字退一格只掉最后一个字节时，词尾留下
+                         * 半个字符，确认时 `from_utf8` 读出空串，一个正常的
+                         * 改名被报成「名称不能为空」。 */
+                        let d = pathbar::drop_last(&self.modal_buf, self.modal_len);
+
+                        self.modal_len -= d;
                         self.modal_fresh = false;
                     }
                 }
@@ -851,6 +857,10 @@ impl State {
                         self.modal_buf[self.modal_len..self.modal_len + bytes.len()]
                             .copy_from_slice(bytes);
                         self.modal_len += bytes.len();
+                    } else {
+                        /* 和搜索框一样：装不下时说一声，不要让用户以为
+                         * 键盘输入丢了。 */
+                        self.status = "名称太长，最多 64 字节";
                     }
                 }
             },
@@ -1043,12 +1053,10 @@ fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize>
         return Some(len);
     }
     for n in 2u32..100u32 {
-        let mut b = ui::Buf::new();
-        b.s(name).s(" (").num(n).s(")");
-        let suffix = b.str();
         let mut name2 = [0u8; DIALOG_CAP];
-        let m = suffix.len().min(DIALOG_CAP);
-        name2[..m].copy_from_slice(&suffix.as_bytes()[..m]);
+        let Some(m) = pathbar::numbered(name, n, &mut name2) else {
+            continue;
+        };
         let nm = core::str::from_utf8(&name2[..m]).unwrap_or("");
         len = join(dir, nm, out)?;
         if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {

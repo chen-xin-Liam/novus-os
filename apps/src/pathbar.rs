@@ -221,6 +221,58 @@ pub fn drop_last(buf: &[u8], len: usize) -> usize {
     len - n
 }
 
+/// 生成「name (n)」这一编号名字写进 `out`，返回长度；装不下返回 None。
+///
+/// 复制粘贴到同名文件已经存在的地方时要自动编号（和桌面系统一样），以前
+/// 这段是 fileman 内联手写的，按**字节**把整个名字剪到 64 字节：名字里带
+/// 中文时剪口可能落在字符中间，`from_utf8` 于是读出空串，候选名变成空名、
+/// `join` 给出目录自己——`stat` 当然命中，于是 2..100 全被跳过，最后报
+/// 「目标名称过长」，一次复制都做不成。这里只用 `out` 的容量作上限，并
+/// 只在字符边界上截断，保证输出永远是合法 UTF-8。
+pub fn numbered(name: &str, n: u32, out: &mut [u8]) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let mut suffix = [0u8; 14];
+    let mut sn = 0usize;
+    suffix[sn] = b' ';
+    sn += 1;
+    suffix[sn] = b'(';
+    sn += 1;
+    let mut digits = [0u8; 10];
+    let mut dn = 0usize;
+    let mut v = n;
+
+    loop {
+        digits[dn] = b'0' + (v % 10) as u8;
+        dn += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while dn > 0 {
+        dn -= 1;
+        suffix[sn] = digits[dn];
+        sn += 1;
+    }
+    suffix[sn] = b')';
+    sn += 1;
+    if sn >= out.len() {
+        return None;
+    }
+    let room = out.len() - sn;
+    let nb = name.as_bytes();
+    let mut cut = nb.len().min(room);
+
+    while cut > 0 && cut < nb.len() && nb[cut] & 0xc0 == 0x80 {
+        cut -= 1;
+    }
+    out[..cut].copy_from_slice(&nb[..cut]);
+    out[cut..cut + sn].copy_from_slice(&suffix[..sn]);
+    Some(cut + sn)
+}
+
 /// 把地址栏输入解析成一条绝对路径，写进 `out`，返回长度。
 ///
 /// `cur` 是当前目录（空的、或不是 `/` 开头时按根处理）。空输入、控制符、
