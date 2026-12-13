@@ -70,6 +70,7 @@ OPTIONAL_SHELL = (
     "imgview-gif-selftest.sh",
     "openwith-selftest.sh",
     "pathbar-selftest.sh",
+    "listview-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

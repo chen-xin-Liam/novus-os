@@ -3603,12 +3603,7 @@ static void hid_decode_mouse(usb_t *u, UINT8 src) {
     }
     nd_input_feed_mouse_src(src, dx, dy, buttons, 0);
     if (wheel != 0) {
-      nd_event_t ev;
-
-      memset(&ev, 0, sizeof(ev));
-      ev.type = ND_EV_WHEEL;
-      ev.dy = (INT16)wheel;
-      nd_input_push(&ev);
+      nd_input_feed_wheel(src, wheel);
     }
     return;
   }

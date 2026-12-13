@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, launch, openwith, pathbar, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -137,6 +137,11 @@ struct State {
     total: u16,
     sel: usize,
     offset: usize,
+    /* The mouse wheel scrolls the view without dragging the selection along,
+     * the way Explorer does. While this is set, `draw` must not pull the view
+     * back to the selected row; the next key press or row click re-anchors
+     * the selection to what is actually on screen. */
+    free_scroll: bool,
     sort: u8,
     filter: [u8; DIALOG_CAP],
     filter_len: usize,
@@ -234,6 +239,7 @@ impl State {
     }
 
     fn clamp_selection(&mut self) {
+        self.free_scroll = false;
         if self.dn == 0 {
             self.sel = 0;
             self.offset = 0;
@@ -245,6 +251,20 @@ impl State {
         if self.offset >= self.dn {
             self.offset = 0;
         }
+    }
+
+    /// After a wheel scroll the selected row may be off screen. Pull the
+    /// selection back onto what is visible first, so an arrow key moves on
+    /// from the rows the user is looking at instead of scrolling the view
+    /// back to a row the wheel passed.
+    fn anchor_selection(&mut self) {
+        if !self.free_scroll {
+            return;
+        }
+        let shown = visible_rows(self).max(1);
+
+        self.sel = listview::anchored(self.sel, self.offset, shown, self.dn);
+        self.free_scroll = false;
     }
 
     fn row_at(&self, pos: usize) -> Option<Row> {
@@ -1654,11 +1674,13 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
                    ui::l("（空）", "(empty)")
                });
     } else {
-        if st.sel < st.offset {
-            st.offset = st.sel;
-        }
-        if st.sel >= st.offset + shown {
-            st.offset = st.sel + 1 - shown;
+        if !st.free_scroll {
+            if st.sel < st.offset {
+                st.offset = st.sel;
+            }
+            if st.sel >= st.offset + shown {
+                st.offset = st.sel + 1 - shown;
+            }
         }
         if st.offset + shown > st.dn {
             st.offset = st.dn.saturating_sub(shown);
@@ -1880,6 +1902,7 @@ pub extern "C" fn _start() -> ! {
         total: 0,
         sel: 0,
         offset: 0,
+        free_scroll: false,
         sort: SORT_NAME,
         filter: [0; DIALOG_CAP],
         filter_len: 0,
@@ -1930,6 +1953,7 @@ pub extern "C" fn _start() -> ! {
                     } else if st.pbar_focus {
                         st.path_key(k, sys_port);
                     } else {
+                        st.anchor_selection();
                         match k {
                             KEY_UP => {
                                 if st.sel > 0 {
@@ -2003,6 +2027,9 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
                 {
+                    /* The menu's actions use `sel`, which a wheel scroll may
+                     * have left off screen. */
+                    st.anchor_selection();
                     fileman_menu(&mut st, m.x, m.y);
                     draw(&mut win, &mut st, accent);
                 }
@@ -2030,12 +2057,36 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_WHEEL
+                        && !st.menu.is_open()
+                        && m.x >= list_x() as i32
+                        && m.y >= list_y() as i32 =>
+                {
+                    /* Wheel over the list scrolls it three rows a notch. The
+                     * selected row stays where it is (it may leave the
+                     * picture), which is why `draw` honours `free_scroll`. */
+                    let shown = visible_rows(&st).max(1);
+                    let next = listview::wheel_offset(st.offset, st.dn, shown, m.wheel as i32);
+
+                    if next != st.offset {
+                        st.offset = next;
+                        st.free_scroll = true;
+                    }
+                    draw(&mut win, &mut st, accent);
+                }
+                wm::Ev::Mouse(m)
                     if !st.menu.is_open()
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
                     let hit = hit_test(&st, m.x, m.y);
 
+                    /* A wheel scroll can leave the selected row off screen.
+                     * Commands act on `sel`, so clicking anything but a row
+                     * first pulls the selection onto what is visible. */
+                    if !matches!(hit, Hit::Row(_)) {
+                        st.anchor_selection();
+                    }
                     if !matches!(hit, Hit::Search) {
                         st.filter_focus = false;
                     }
@@ -2081,10 +2132,11 @@ pub extern "C" fn _start() -> ! {
                         }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {
-                            if i == st.sel {
+                            if i == st.sel && !st.free_scroll {
                                 st.open_selected(sys_port);
                             } else {
                                 st.sel = i;
+                                st.free_scroll = false;
                             }
                         }
                         Hit::None => {}

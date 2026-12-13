@@ -47,6 +47,7 @@ pub mod py;
 pub mod openwith;
 pub mod launch;
 pub mod pathbar;
+pub mod listview;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;

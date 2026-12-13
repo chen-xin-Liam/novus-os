@@ -564,6 +564,37 @@ void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons) {
   }
 }
 
+static void nd_flush_src_moves(UINT8 src);
+
+/* Every wheel producer used to build the event with memset(0) and fill in
+ * only the notch, so `ev.x`/`ev.y` were (0,0). The WM aims a notch by hit
+ * testing that position, which meant every notch in the system landed on the
+ * desktop's top-left corner: no client window ever saw one, and a list or a
+ * page could only be scrolled from the keyboard. Stamp the event with the
+ * cursor position instead, after committing any motion still buffered for the
+ * same source (the wheel packet usually arrives with its own dx/dy, and the
+ * notch must belong to the position that packet just produced).
+ *
+ * Negative notches are towards the user (down), matching ND_EV_WHEEL. */
+void nd_input_feed_wheel(UINT8 src, INT32 notches) {
+  nd_event_t ev;
+
+  if (notches == 0) {
+    return;
+  }
+  if (src >= ND_INPUT_SRC_COUNT) {
+    src = ND_INPUT_SRC_OTHER;
+  }
+  nd_flush_src_moves(src);
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_WHEEL;
+  ev.x = (INT16)g_mx;
+  ev.y = (INT16)g_my;
+  ev.dy = (INT16)((notches > 32767) ? 32767
+                : (notches < -32768) ? -32768 : notches);
+  nd_input_push(&ev);
+}
+
 /* ---- 8042 helpers ----------------------------------------------------- */
 
 /* "0xNN": the bring-up log prints raw controller bytes, and the 16-digit
@@ -2028,12 +2059,7 @@ static void mouse_byte(UINT8 b) {
         z -= 16;
       }
       if (z != 0) {
-        nd_event_t ev;
-
-        memset(&ev, 0, sizeof(ev));
-        ev.type = ND_EV_WHEEL;
-        ev.dy = (INT16)z;
-        nd_input_push(&ev);
+        nd_input_feed_wheel(ND_INPUT_SRC_PS2_MOUSE, z);
       }
     }
   }
@@ -2848,15 +2874,31 @@ void nd_input_poll(void) {
  * an IntelliMouse packet carries wheel notches in the low nibble of its
  * fourth byte. Feeds two synthetic packets straight into the decoder so the
  * handshake has a checked counterpart - QEMU's emulated mouse answers the
- * magic but its monitor cannot inject a wheel notch. */
+ * magic but its monitor cannot inject a wheel notch.
+ *
+ * The second half is the position the notch is aimed with. A wheel event used
+ * to be queued with a zeroed struct, so the WM hit tested (0,0) and delivered
+ * every notch to the desktop: no client could be scrolled. Move the cursor
+ * first, then require both notches to carry that position. */
 void nd_input_selftest_ps2(void) {
   nd_event_t ev;
   UINT8  saved_len = g_mouse_pkt_len;
   UINT8  saved_bytes = g_mouse_bytes;
   UINT8  saved_buttons = g_buttons;
   INT32  notches[4];
+  INT16  pos_x[4];
+  INT16  pos_y[4];
   UINT32 wheels = 0;
   UINT32 guard = 12u;
+  INT32  want_x = 0;
+  INT32  want_y = 0;
+  UINT32 i;
+
+  /* Put the pointer somewhere recognisable: a notch at (32,24) is a position
+   * the old zero stamping cannot fake. */
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 32, 24, g_buttons, 0);
+  nd_flush_src_moves(ND_INPUT_SRC_PS2_MOUSE);
+  nd_input_mouse(&want_x, &want_y, 0);
 
   g_mouse_pkt_len = 4u;
   g_mouse_bytes = 0u;
@@ -2865,7 +2907,10 @@ void nd_input_selftest_ps2(void) {
   mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x0Fu);
   while (guard-- != 0u && nd_input_pop(&ev) != 0) {
     if (ev.type == ND_EV_WHEEL && wheels < 4u) {
-      notches[wheels++] = (INT32)ev.dy;
+      notches[wheels] = (INT32)ev.dy;
+      pos_x[wheels] = ev.x;
+      pos_y[wheels] = ev.y;
+      wheels++;
     }
   }
   g_mouse_pkt_len = saved_len;
@@ -2874,10 +2919,36 @@ void nd_input_selftest_ps2(void) {
   while (nd_input_pop(&ev) != 0) { /* drop the synthetic clicks */ }
   kputs("[PS2] wheel selftest: ");
   if (wheels == 2u && notches[0] == 1 && notches[1] == -1) {
-    kputs("2 notches decoded (+1,-1)\n");
+    kputs("2 notches decoded (+1,-1)");
   } else {
     kputs("FAIL, decoded ");
     ps2_dec(wheels);
-    kputs(" notches\n");
+    kputs(" notches");
   }
+  /* Both notches must sit at the cursor, not at the origin. */
+  if (wheels == 0u || want_x == 0 || want_y == 0) {
+    kputs(" FAIL, cursor at (");
+    ps2_dec((UINT32)want_x);
+    kputs(",");
+    ps2_dec((UINT32)want_y);
+    kputs(")\n");
+    return;
+  }
+  for (i = 0; i < wheels; i++) {
+    if ((INT32)pos_x[i] != want_x || (INT32)pos_y[i] != want_y) {
+      kputs(" FAIL, notch ");
+      ps2_dec(i);
+      kputs(" aimed at (");
+      ps2_dec((UINT32)(UINT16)pos_x[i]);
+      kputs(",");
+      ps2_dec((UINT32)(UINT16)pos_y[i]);
+      kputs(")\n");
+      return;
+    }
+  }
+  kputs(" aimed at (");
+  ps2_dec((UINT32)want_x);
+  kputs(",");
+  ps2_dec((UINT32)want_y);
+  kputs(")\n");
 }
