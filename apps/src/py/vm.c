@@ -13,6 +13,11 @@
 
 #include "py.h"
 
+/* Same weak memcpy/memcmp arena.c provides; <string.h> does not exist in the
+ * freestanding kernel build (gcc host build accepts these declarations too). */
+extern void *memcpy(void *dst, const void *src, uint64_t n);
+extern int   memcmp(const void *a, const void *b, uint64_t n);
+
 /* -------------------------------------------------------------------------
  * Forward declarations for helpers used in more than one place
  * ------------------------------------------------------------------------- */
@@ -289,6 +294,55 @@ static void rs_str(ReprSink sink, void *ctx, PyStr *s) {
 
 /* Render one object. `nested` is true when the value sits inside a container
  * (or came from repr()), where strings must be quoted. */
+/* Name of a bound method id — used by repr only; dispatch goes by id. */
+static const char *bm_method_name(uint16_t meth) {
+    switch (meth) {
+    case PYBM_LIST_APPEND:     return "append";
+    case PYBM_LIST_EXTEND:     return "extend";
+    case PYBM_LIST_INSERT:     return "insert";
+    case PYBM_LIST_POP:        return "pop";
+    case PYBM_LIST_REMOVE:     return "remove";
+    case PYBM_LIST_CLEAR:      return "clear";
+    case PYBM_LIST_INDEX:      return "index";
+    case PYBM_LIST_COUNT:      return "count";
+    case PYBM_LIST_REVERSE:    return "reverse";
+    case PYBM_LIST_COPY:       return "copy";
+    case PYBM_LIST_SORT:       return "sort";
+    case PYBM_DICT_GET:        return "get";
+    case PYBM_DICT_KEYS:       return "keys";
+    case PYBM_DICT_VALUES:     return "values";
+    case PYBM_DICT_ITEMS:      return "items";
+    case PYBM_DICT_POP:        return "pop";
+    case PYBM_DICT_SETDEFAULT: return "setdefault";
+    case PYBM_DICT_UPDATE:     return "update";
+    case PYBM_DICT_CLEAR:      return "clear";
+    case PYBM_DICT_COPY:       return "copy";
+    case PYBM_STR_SPLIT:       return "split";
+    case PYBM_STR_STRIP:       return "strip";
+    case PYBM_STR_LSTRIP:      return "lstrip";
+    case PYBM_STR_RSTRIP:      return "rstrip";
+    case PYBM_STR_UPPER:       return "upper";
+    case PYBM_STR_LOWER:       return "lower";
+    case PYBM_STR_REPLACE:     return "replace";
+    case PYBM_STR_STARTSWITH:  return "startswith";
+    case PYBM_STR_ENDSWITH:    return "endswith";
+    case PYBM_STR_JOIN:        return "join";
+    case PYBM_STR_FIND:        return "find";
+    case PYBM_STR_COUNT:       return "count";
+    case PYBM_STR_ISDIGIT:     return "isdigit";
+    case PYBM_STR_ISALPHA:     return "isalpha";
+    case PYBM_STR_ISSPACE:     return "isspace";
+    case PYBM_STR_TITLE:       return "title";
+    case PYBM_SET_ADD:         return "add";
+    case PYBM_SET_DISCARD:     return "discard";
+    case PYBM_SET_REMOVE:      return "remove";
+    case PYBM_SET_CLEAR:       return "clear";
+    case PYBM_SET_COPY:        return "copy";
+    case PYBM_SET_UPDATE:      return "update";
+    default:                   return 0;
+    }
+}
+
 static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested) {
     if (!o) { rs_lit(sink, ctx, "None"); return; }
     if (depth > REPR_MAX_DEPTH) { rs_lit(sink, ctx, "..."); return; }
@@ -393,6 +447,14 @@ static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested)
         rs_name(sink, ctx, ((PyModule *)o)->name);
         rs_lit(sink, ctx, "'>");
         return;
+    case PY_BOUND_METHOD: {
+        PyBoundMethod *bm = (PyBoundMethod *)o;
+        const char *nm = bm_method_name(bm->meth);
+        rs_lit(sink, ctx, "<built-in method ");
+        if (nm) sink(ctx, nm, str_len(nm));
+        rs_lit(sink, ctx, ">");
+        return;
+    }
     }
     rs_lit(sink, ctx, "<object>");
 }
@@ -1004,8 +1066,604 @@ static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t na
     return ret;
 }
 
+/* -------------------------------------------------------------------------
+ * Builtin methods of list / dict / str / set
+ *
+ * `lst.append(x)`, `d.get(k)`, `s.split(',')` all used to compile, run and do
+ * nothing at all: py_get_attr() answered nothing for a container receiver, the
+ * call got a NULL function and py_call() turned that into None. A mutation that
+ * silently does not happen is worse than an error, so every method below either
+ * performs the operation or raises the exception CPython would.
+ * ------------------------------------------------------------------------- */
+
+/* Raise a builtin exception with no message. The VM has no traceback text yet,
+ * so the class alone is what a handler can decide on. */
+static PyObject *bm_error(const char *name, uint16_t len) {
+    PyObject *cls = py_dict_get((PyDict *)g_default_builtins,
+                                (PyObject *)py_str_new((const uint8_t *)name, len));
+    g_last_exception = cls ? py_exception_new((PyClass *)cls, py_tuple_new(0, 0)) : 0;
+    return 0;
+}
+
+/* Integer argument, accepting bool (which carries no PyInt payload). */
+static int bm_int(PyObject *o, int64_t *out) {
+    if (!o) return 0;
+    if (o->kind == PY_INT) { *out = ((PyInt *)o)->value; return 1; }
+    if (o->kind == PY_BOOL) { *out = (o == py_true()) ? 1 : 0; return 1; }
+    return 0;
+}
+
+static PyObject *bm_str_slice(const PyStr *s, uint32_t off, uint32_t len) {
+    if (off > s->len) { off = s->len; len = 0; }
+    if (off + len > (uint32_t)s->len) len = (uint32_t)s->len - off;
+    return py_str_new(s->data + off, (uint16_t)len);
+}
+
+static int bm_is_space(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static int bm_in_charset(const uint8_t *set, uint16_t setlen, uint8_t c) {
+    for (uint16_t i = 0; i < setlen; i++) {
+        if (set[i] == c) return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ list */
+
+static PyObject *bm_list_call(uint16_t meth, PyList *l, PyObject **args, uint16_t n) {
+    switch (meth) {
+    case PYBM_LIST_APPEND:
+        if (n != 1) return bm_error("TypeError", 9);
+        if (py_list_append(l, args[0]) < 0) return bm_error("MemoryError", 11);
+        return py_none();
+
+    case PYBM_LIST_EXTEND: {
+        if (n != 1) return bm_error("TypeError", 9);
+        PyObject *it = py_iter_new(args[0]);
+        if (!it) return bm_error("TypeError", 9);
+        PyObject *v;
+        while ((v = py_iter_next(it)) != 0) {
+            if (py_list_append(l, v) < 0) return bm_error("MemoryError", 11);
+        }
+        return py_none();
+    }
+
+    case PYBM_LIST_INSERT: {
+        int64_t idx;
+        if (n != 2) return bm_error("TypeError", 9);
+        if (!bm_int(args[0], &idx)) return bm_error("TypeError", 9);
+        int64_t len = (int64_t)l->len;
+        if (idx < 0) { idx += len; if (idx < 0) idx = 0; }
+        if (idx > len) idx = len;
+        if (py_list_append(l, py_none()) < 0) return bm_error("MemoryError", 11);
+        for (int64_t i = (int64_t)l->len - 1; i > idx; i--) l->items[i] = l->items[i - 1];
+        l->items[idx] = args[1];
+        return py_none();
+    }
+
+    case PYBM_LIST_POP: {
+        int64_t idx;
+        if (n > 1) return bm_error("TypeError", 9);
+        idx = (int64_t)l->len - 1;
+        if (n == 1) {
+            if (!bm_int(args[0], &idx)) return bm_error("TypeError", 9);
+            if (idx < 0) idx += (int64_t)l->len;
+        }
+        if (idx < 0 || idx >= (int64_t)l->len) return bm_error("IndexError", 10);
+        PyObject *v = l->items[idx];
+        for (uint16_t i = (uint16_t)idx; (uint32_t)i + 1 < l->len; i++) l->items[i] = l->items[i + 1];
+        l->len--;
+        return v;
+    }
+
+    case PYBM_LIST_REMOVE:
+        if (n != 1) return bm_error("TypeError", 9);
+        for (uint16_t i = 0; i < l->len; i++) {
+            if (py_eq(l->items[i], args[0])) {
+                for (uint16_t j = i; (uint32_t)j + 1 < l->len; j++) l->items[j] = l->items[j + 1];
+                l->len--;
+                return py_none();
+            }
+        }
+        return bm_error("ValueError", 10);
+
+    case PYBM_LIST_CLEAR:
+        if (n != 0) return bm_error("TypeError", 9);
+        l->len = 0;
+        return py_none();
+
+    case PYBM_LIST_INDEX:
+        if (n != 1) return bm_error("TypeError", 9);
+        for (uint16_t i = 0; i < l->len; i++) {
+            if (py_eq(l->items[i], args[0])) return py_int_new((int64_t)i);
+        }
+        return bm_error("ValueError", 10);
+
+    case PYBM_LIST_COUNT: {
+        if (n != 1) return bm_error("TypeError", 9);
+        int64_t c = 0;
+        for (uint16_t i = 0; i < l->len; i++) {
+            if (py_eq(l->items[i], args[0])) c++;
+        }
+        return py_int_new(c);
+    }
+
+    case PYBM_LIST_REVERSE:
+        if (n != 0) return bm_error("TypeError", 9);
+        for (uint16_t i = 0, j = (uint16_t)(l->len ? l->len - 1 : 0); i < j; i++, j--) {
+            PyObject *t = l->items[i];
+            l->items[i] = l->items[j];
+            l->items[j] = t;
+        }
+        return py_none();
+
+    case PYBM_LIST_COPY: {
+        if (n != 0) return bm_error("TypeError", 9);
+        PyObject *out = py_list_new();
+        for (uint16_t i = 0; i < l->len; i++) {
+            if (py_list_append((PyList *)out, l->items[i]) < 0) return bm_error("MemoryError", 11);
+        }
+        return out;
+    }
+    }
+    return bm_error("TypeError", 9);
+}
+
+/* list.sort() — insertion sort, so equal keys keep their relative order like
+ * CPython's stable sort. Elements are compared with py_cmp(). */
+static PyObject *bm_list_sort(PyList *l, int reverse) {
+    for (uint16_t i = 1; i < l->len; i++) {
+        PyObject *cur = l->items[i];
+        int32_t j = (int32_t)i - 1;
+        while (j >= 0) {
+            int c = py_cmp(l->items[j], cur);
+            if (reverse) c = -c;
+            if (c <= 0) break;
+            l->items[j + 1] = l->items[j];
+            j--;
+        }
+        l->items[j + 1] = cur;
+    }
+    return py_none();
+}
+
+/* ------------------------------------------------------------------ dict */
+
+static PyObject *bm_dict_call(uint16_t meth, PyDict *d, PyObject **args, uint16_t n) {
+    switch (meth) {
+    case PYBM_DICT_GET:
+        if (n < 1 || n > 2) return bm_error("TypeError", 9);
+        {
+            PyObject *v = py_dict_get(d, args[0]);
+            if (v) return v;
+            return (n == 2) ? args[1] : py_none();
+        }
+
+    case PYBM_DICT_KEYS:
+    case PYBM_DICT_VALUES:
+    case PYBM_DICT_ITEMS: {
+        if (n != 0) return bm_error("TypeError", 9);
+        PyObject *out = py_list_new();
+        uint16_t cnt = py_dict_len(d);
+        for (uint16_t i = 0; i < cnt; i++) {
+            PyObject *k = py_dict_key_at(d, i);
+            if (!k) continue;
+            PyObject *item = k;
+            if (meth != PYBM_DICT_KEYS) {
+                PyObject *v = py_dict_get(d, k);
+                if (meth == PYBM_DICT_VALUES) {
+                    item = v;
+                } else {
+                    PyObject *pair[2];
+                    pair[0] = k;
+                    pair[1] = v;
+                    item = py_tuple_new(pair, 2);
+                }
+            }
+            if (py_list_append((PyList *)out, item) < 0) return bm_error("MemoryError", 11);
+        }
+        return out;
+    }
+
+    case PYBM_DICT_POP:
+        if (n < 1 || n > 2) return bm_error("TypeError", 9);
+        {
+            PyObject *v = py_dict_get(d, args[0]);
+            if (!v) return (n == 2) ? args[1] : bm_error("KeyError", 8);
+            py_dict_del(d, args[0]);
+            return v;
+        }
+
+    case PYBM_DICT_SETDEFAULT:
+        if (n < 1 || n > 2) return bm_error("TypeError", 9);
+        {
+            PyObject *v = py_dict_get(d, args[0]);
+            if (v) return v;
+            PyObject *dv = (n == 2) ? args[1] : py_none();
+            if (py_dict_set(d, args[0], dv) < 0) return bm_error("MemoryError", 11);
+            return dv;
+        }
+
+    case PYBM_DICT_UPDATE: {
+        if (n != 1) return bm_error("TypeError", 9);
+        PyObject *src = args[0];
+        if (!src || src->kind != PY_DICT) return bm_error("TypeError", 9);
+        PyDict *s = (PyDict *)src;
+        uint16_t cnt = py_dict_len(s);
+        for (uint16_t i = 0; i < cnt; i++) {
+            PyObject *k = py_dict_key_at(s, i);
+            if (k) py_dict_set(d, k, py_dict_get(s, k));
+        }
+        return py_none();
+    }
+
+    case PYBM_DICT_CLEAR:
+        if (n != 0) return bm_error("TypeError", 9);
+        py_dict_clear(d);
+        return py_none();
+
+    case PYBM_DICT_COPY: {
+        if (n != 0) return bm_error("TypeError", 9);
+        PyObject *out = py_dict_new();
+        uint16_t cnt = py_dict_len(d);
+        for (uint16_t i = 0; i < cnt; i++) {
+            PyObject *k = py_dict_key_at(d, i);
+            if (k) py_dict_set((PyDict *)out, k, py_dict_get(d, k));
+        }
+        return out;
+    }
+    }
+    return bm_error("TypeError", 9);
+}
+
+/* ------------------------------------------------------------------- str */
+
+static PyObject *bm_str_split(const PyStr *s, PyObject *sep, int64_t maxsplit) {
+    PyObject *out = py_list_new();
+    if (!sep || sep->kind == PY_NONE) {
+        uint32_t i = 0;
+        int64_t splits = 0;
+        while (i < (uint32_t)s->len) {
+            while (i < (uint32_t)s->len && bm_is_space(s->data[i])) i++;
+            if (i >= (uint32_t)s->len) break;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                if (py_list_append((PyList *)out, bm_str_slice(s, i, (uint32_t)s->len - i)) < 0)
+                    return bm_error("MemoryError", 11);
+                return out;
+            }
+            uint32_t j = i;
+            while (j < (uint32_t)s->len && !bm_is_space(s->data[j])) j++;
+            if (py_list_append((PyList *)out, bm_str_slice(s, i, j - i)) < 0)
+                return bm_error("MemoryError", 11);
+            i = j;
+            splits++;
+        }
+        return out;
+    }
+    if (sep->kind != PY_STR) return bm_error("TypeError", 9);
+    {
+        PyStr *sp = (PyStr *)sep;
+        if (sp->len == 0) return bm_error("ValueError", 10);
+        uint32_t start = 0;
+        int64_t splits = 0;
+        while (1) {
+            if (maxsplit >= 0 && splits >= maxsplit) break;
+            int found = 0;
+            uint32_t p = 0;
+            for (uint32_t k = start; (uint32_t)k + sp->len <= (uint32_t)s->len; k++) {
+                if (memcmp(s->data + k, sp->data, sp->len) == 0) { p = k; found = 1; break; }
+            }
+            if (!found) break;
+            if (py_list_append((PyList *)out, bm_str_slice(s, start, p - start)) < 0)
+                return bm_error("MemoryError", 11);
+            start = p + sp->len;
+            splits++;
+        }
+        if (py_list_append((PyList *)out, bm_str_slice(s, start, (uint32_t)s->len - start)) < 0)
+            return bm_error("MemoryError", 11);
+        return out;
+    }
+}
+
+static PyObject *bm_str_strip(const PyStr *s, PyObject *chars, int left, int right) {
+    const uint8_t *set = 0;
+    uint16_t setlen = 0;
+    if (chars && chars->kind != PY_NONE) {
+        if (chars->kind != PY_STR) return bm_error("TypeError", 9);
+        set = ((PyStr *)chars)->data;
+        setlen = ((PyStr *)chars)->len;
+    }
+    uint32_t b = 0, e = (uint32_t)s->len;
+    if (left) {
+        while (b < e && (set ? bm_in_charset(set, setlen, s->data[b]) : bm_is_space(s->data[b]))) b++;
+    }
+    if (right) {
+        while (e > b && (set ? bm_in_charset(set, setlen, s->data[e - 1]) : bm_is_space(s->data[e - 1]))) e--;
+    }
+    return bm_str_slice(s, b, e - b);
+}
+
+/* mode 0 = lower, 1 = upper, 2 = title. The bytes are copied into a scratch
+ * buffer first: py_str_new() hashes what it is given, so editing the PyStr in
+ * place would leave a stale hash and break every dict keyed by the result. */
+static PyObject *bm_str_case(const PyStr *s, int mode) {
+    uint8_t *buf = (uint8_t *)py_arena_alloc((uint32_t)s->len + 1, 8);
+    if (!buf) return bm_error("MemoryError", 11);
+    memcpy(buf, s->data, s->len);
+    int prev_word = 0;
+    for (uint16_t i = 0; i < s->len; i++) {
+        uint8_t c = buf[i];
+        int alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (mode == 0) {
+            if (c >= 'A' && c <= 'Z') buf[i] = (uint8_t)(c + 32);
+        } else if (mode == 1) {
+            if (c >= 'a' && c <= 'z') buf[i] = (uint8_t)(c - 32);
+        } else if (alpha) {
+            if (!prev_word) { if (c >= 'a' && c <= 'z') buf[i] = (uint8_t)(c - 32); }
+            else            { if (c >= 'A' && c <= 'Z') buf[i] = (uint8_t)(c + 32); }
+        }
+        prev_word = alpha || (c >= '0' && c <= '9');
+    }
+    return py_str_new(buf, s->len);
+}
+
+static PyObject *bm_str_replace(const PyStr *s, PyObject *old, PyObject *nw, int64_t count) {
+    if (!old || old->kind != PY_STR || !nw || nw->kind != PY_STR) return bm_error("TypeError", 9);
+    PyStr *o = (PyStr *)old;
+    PyStr *n = (PyStr *)nw;
+    if (o->len == 0) return bm_error("ValueError", 10);
+    if (count == 0) return py_str_new(s->data, s->len);
+
+    uint32_t i = 0;
+    int64_t occ = 0;
+    while ((uint32_t)i + o->len <= (uint32_t)s->len) {
+        if (count >= 0 && occ >= count) break;
+        if (memcmp(s->data + i, o->data, o->len) == 0) { occ++; i += o->len; }
+        else i++;
+    }
+    int64_t total = (int64_t)s->len + occ * ((int64_t)n->len - (int64_t)o->len);
+    if (total < 0 || total > 65535) return bm_error("MemoryError", 11);
+    uint8_t *buf = (uint8_t *)py_arena_alloc((uint32_t)total + 1, 8);
+    if (!buf) return bm_error("MemoryError", 11);
+    uint32_t r = 0, w = 0;
+    int64_t done = 0;
+    while (r < (uint32_t)s->len) {
+        if (done < occ && (uint32_t)r + o->len <= (uint32_t)s->len &&
+            memcmp(s->data + r, o->data, o->len) == 0) {
+            memcpy(buf + w, n->data, n->len);
+            w += n->len;
+            r += o->len;
+            done++;
+        } else {
+            buf[w++] = s->data[r++];
+        }
+    }
+    return py_str_new(buf, (uint16_t)w);
+}
+
+static PyObject *bm_str_affix(const PyStr *s, PyObject *p, int at_end) {
+    if (!p || p->kind != PY_STR) return bm_error("TypeError", 9);
+    PyStr *t = (PyStr *)p;
+    if (t->len > s->len) return py_false();
+    uint32_t off = at_end ? (uint32_t)(s->len - t->len) : 0;
+    return py_bool_new(memcmp(s->data + off, t->data, t->len) == 0);
+}
+
+static PyObject *bm_str_join(const PyStr *sep, PyObject *src) {
+    PyObject *it = py_iter_new(src);
+    if (!it) return bm_error("TypeError", 9);
+    PyObject *parts = py_list_new();
+    uint32_t total = 0;
+    uint16_t cnt = 0;
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0) {
+        if (v->kind != PY_STR) return bm_error("TypeError", 9);
+        total += ((PyStr *)v)->len;
+        cnt++;
+        if (py_list_append((PyList *)parts, v) < 0) return bm_error("MemoryError", 11);
+    }
+    if (cnt > 1) total += (uint32_t)(cnt - 1) * sep->len;
+    if (total > 65535) return bm_error("MemoryError", 11);
+    uint8_t *buf = (uint8_t *)py_arena_alloc(total + 1, 8);
+    if (!buf) return bm_error("MemoryError", 11);
+    uint32_t w = 0;
+    for (uint16_t i = 0; i < cnt; i++) {
+        if (i) { memcpy(buf + w, sep->data, sep->len); w += sep->len; }
+        PyStr *p = (PyStr *)((PyList *)parts)->items[i];
+        memcpy(buf + w, p->data, p->len);
+        w += p->len;
+    }
+    return py_str_new(buf, (uint16_t)w);
+}
+
+static PyObject *bm_str_find(const PyStr *s, PyObject *sub, int64_t start) {
+    if (!sub || sub->kind != PY_STR) return bm_error("TypeError", 9);
+    PyStr *t = (PyStr *)sub;
+    if (start < 0) start += (int64_t)s->len;
+    if (start < 0) start = 0;
+    if (start > (int64_t)s->len) return py_int_new(-1);
+    if (t->len == 0) return py_int_new(start);
+    for (uint32_t i = (uint32_t)start; (uint32_t)i + t->len <= (uint32_t)s->len; i++) {
+        if (memcmp(s->data + i, t->data, t->len) == 0) return py_int_new((int64_t)i);
+    }
+    return py_int_new(-1);
+}
+
+static PyObject *bm_str_count(const PyStr *s, PyObject *sub) {
+    if (!sub || sub->kind != PY_STR) return bm_error("TypeError", 9);
+    PyStr *t = (PyStr *)sub;
+    if (t->len == 0) return py_int_new((int64_t)s->len + 1);
+    int64_t c = 0;
+    uint32_t i = 0;
+    while ((uint32_t)i + t->len <= (uint32_t)s->len) {
+        if (memcmp(s->data + i, t->data, t->len) == 0) { c++; i += t->len; }
+        else i++;
+    }
+    return py_int_new(c);
+}
+
+/* mode 0 = isdigit, 1 = isalpha, 2 = isspace. Empty string is False, like
+ * CPython. */
+static PyObject *bm_str_test(const PyStr *s, int mode) {
+    if (s->len == 0) return py_false();
+    for (uint16_t i = 0; i < s->len; i++) {
+        uint8_t c = s->data[i];
+        int ok = (mode == 0) ? (c >= '0' && c <= '9')
+               : (mode == 1) ? ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+                             : bm_is_space(c);
+        if (!ok) return py_false();
+    }
+    return py_true();
+}
+
+static PyObject *bm_str_call(uint16_t meth, PyStr *s, PyObject **args, uint16_t n) {
+    switch (meth) {
+    case PYBM_STR_SPLIT: {
+        if (n > 2) return bm_error("TypeError", 9);
+        PyObject *sep = (n >= 1) ? args[0] : 0;
+        int64_t maxsplit = -1;
+        if (n == 2 && !bm_int(args[1], &maxsplit)) return bm_error("TypeError", 9);
+        return bm_str_split(s, sep, maxsplit);
+    }
+    case PYBM_STR_STRIP:
+        if (n > 1) return bm_error("TypeError", 9);
+        return bm_str_strip(s, n ? args[0] : 0, 1, 1);
+    case PYBM_STR_LSTRIP:
+        if (n > 1) return bm_error("TypeError", 9);
+        return bm_str_strip(s, n ? args[0] : 0, 1, 0);
+    case PYBM_STR_RSTRIP:
+        if (n > 1) return bm_error("TypeError", 9);
+        return bm_str_strip(s, n ? args[0] : 0, 0, 1);
+    case PYBM_STR_UPPER:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_case(s, 1);
+    case PYBM_STR_LOWER:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_case(s, 0);
+    case PYBM_STR_TITLE:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_case(s, 2);
+    case PYBM_STR_REPLACE: {
+        if (n < 2 || n > 3) return bm_error("TypeError", 9);
+        int64_t cnt = -1;
+        if (n == 3 && !bm_int(args[2], &cnt)) return bm_error("TypeError", 9);
+        return bm_str_replace(s, args[0], args[1], cnt);
+    }
+    case PYBM_STR_STARTSWITH:
+        if (n != 1) return bm_error("TypeError", 9);
+        return bm_str_affix(s, args[0], 0);
+    case PYBM_STR_ENDSWITH:
+        if (n != 1) return bm_error("TypeError", 9);
+        return bm_str_affix(s, args[0], 1);
+    case PYBM_STR_JOIN:
+        if (n != 1) return bm_error("TypeError", 9);
+        return bm_str_join(s, args[0]);
+    case PYBM_STR_FIND: {
+        int64_t start = 0;
+        if (n < 1 || n > 2) return bm_error("TypeError", 9);
+        if (n == 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
+        return bm_str_find(s, args[0], start);
+    }
+    case PYBM_STR_COUNT:
+        if (n != 1) return bm_error("TypeError", 9);
+        return bm_str_count(s, args[0]);
+    case PYBM_STR_ISDIGIT:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_test(s, 0);
+    case PYBM_STR_ISALPHA:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_test(s, 1);
+    case PYBM_STR_ISSPACE:
+        if (n) return bm_error("TypeError", 9);
+        return bm_str_test(s, 2);
+    }
+    return bm_error("TypeError", 9);
+}
+
+/* ------------------------------------------------------------------- set */
+
+static PyObject *bm_set_call(uint16_t meth, PyDict *s, PyObject **args, uint16_t n) {
+    switch (meth) {
+    case PYBM_SET_ADD:
+        if (n != 1) return bm_error("TypeError", 9);
+        if (py_dict_set(s, args[0], 0) < 0) return bm_error("MemoryError", 11);
+        return py_none();
+    case PYBM_SET_DISCARD:
+        if (n != 1) return bm_error("TypeError", 9);
+        py_dict_del(s, args[0]);
+        return py_none();
+    case PYBM_SET_REMOVE:
+        if (n != 1) return bm_error("TypeError", 9);
+        if (py_dict_del(s, args[0]) < 0) return bm_error("KeyError", 8);
+        return py_none();
+    case PYBM_SET_CLEAR:
+        if (n != 0) return bm_error("TypeError", 9);
+        py_dict_clear(s);
+        return py_none();
+    case PYBM_SET_COPY: {
+        if (n != 0) return bm_error("TypeError", 9);
+        PyObject *out = py_set_new();
+        uint16_t cnt = py_dict_len(s);
+        for (uint16_t i = 0; i < cnt; i++) {
+            PyObject *k = py_dict_key_at(s, i);
+            if (k) py_dict_set((PyDict *)out, k, 0);
+        }
+        return out;
+    }
+    case PYBM_SET_UPDATE: {
+        if (n != 1) return bm_error("TypeError", 9);
+        PyObject *it = py_iter_new(args[0]);
+        if (!it) return bm_error("TypeError", 9);
+        PyObject *v;
+        while ((v = py_iter_next(it)) != 0) {
+            if (py_dict_set(s, v, 0) < 0) return bm_error("MemoryError", 11);
+        }
+        return py_none();
+    }
+    }
+    return bm_error("TypeError", 9);
+}
+
+/* Dispatch on the method id. The kind is re-checked here rather than trusted:
+ * the receiver is a plain PyObject* and a wrong id/kind pair would otherwise
+ * reinterpret a dict as a list. */
+static PyObject *bound_method_call(PyBoundMethod *bm, PyObject **args, uint16_t nargs,
+                                   int sort_reverse) {
+    if (!bm || !bm->self) return bm_error("TypeError", 9);
+    PyObject *self = bm->self;
+    uint16_t meth = bm->meth;
+
+    if (meth >= PYBM_LIST_APPEND && meth <= PYBM_LIST_SORT) {
+        if (self->kind != PY_LIST) return bm_error("TypeError", 9);
+        if (meth == PYBM_LIST_SORT) {
+            if (nargs != 0) return bm_error("TypeError", 9);
+            return bm_list_sort((PyList *)self, sort_reverse);
+        }
+        return bm_list_call(meth, (PyList *)self, args, nargs);
+    }
+    if (meth >= PYBM_DICT_GET && meth <= PYBM_DICT_COPY) {
+        if (self->kind != PY_DICT) return bm_error("TypeError", 9);
+        return bm_dict_call(meth, (PyDict *)self, args, nargs);
+    }
+    if (meth >= PYBM_STR_SPLIT && meth <= PYBM_STR_TITLE) {
+        if (self->kind != PY_STR) return bm_error("TypeError", 9);
+        return bm_str_call(meth, (PyStr *)self, args, nargs);
+    }
+    if (meth >= PYBM_SET_ADD && meth <= PYBM_SET_UPDATE) {
+        if (self->kind != PY_SET) return bm_error("TypeError", 9);
+        return bm_set_call(meth, (PyDict *)self, args, nargs);
+    }
+    return bm_error("TypeError", 9);
+}
+
 static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
     if (!func) return py_none();
+
+    if (func->kind == PY_BOUND_METHOD) {
+        return bound_method_call((PyBoundMethod *)func, args, nargs, 0);
+    }
 
     if (func->kind == PY_BUILTIN_FN) {
         PyBuiltin *b = (PyBuiltin *)func;
@@ -1050,6 +1708,17 @@ static PyObject *call_type_error(void) {
 static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
                             PyObject **names, PyObject **vals, uint16_t nkw) {
     if (!func) return py_none();
+
+    if (func->kind == PY_BOUND_METHOD) {
+        PyBoundMethod *bm = (PyBoundMethod *)func;
+        if (nkw == 0) return bound_method_call(bm, args, nargs, 0);
+        /* The only keyword any of these methods takes is list.sort(reverse=). */
+        if (bm->meth == PYBM_LIST_SORT && nkw == 1 && names && names[0] &&
+            py_eq(names[0], (PyObject *)py_str_new((const uint8_t *)"reverse", 7))) {
+            return bound_method_call(bm, args, nargs, py_is_truthy(vals[0]));
+        }
+        return bm_error("TypeError", 9);
+    }
 
     if (func->kind == PY_BUILTIN_FN) {
         PyBuiltin *b = (PyBuiltin *)func;

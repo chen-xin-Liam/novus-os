@@ -47,7 +47,30 @@ typedef enum {
     PY_CODE       = 14,
     PY_BUILTIN_FN = 15,
     PY_ITER       = 16,   /* iteration cursor over a list / tuple / str */
+    PY_BOUND_METHOD = 17, /* builtin method bound to a container / str receiver */
 } PyKind;
+
+/* Selector carried by a PyBoundMethod. The id is what the call site switches
+ * on, so a method dispatch costs one compare instead of a name lookup. */
+typedef enum {
+    PYBM_NONE = 0,
+    /* list */
+    PYBM_LIST_APPEND, PYBM_LIST_EXTEND, PYBM_LIST_INSERT, PYBM_LIST_POP,
+    PYBM_LIST_REMOVE, PYBM_LIST_CLEAR, PYBM_LIST_INDEX, PYBM_LIST_COUNT,
+    PYBM_LIST_REVERSE, PYBM_LIST_COPY, PYBM_LIST_SORT,
+    /* dict */
+    PYBM_DICT_GET, PYBM_DICT_KEYS, PYBM_DICT_VALUES, PYBM_DICT_ITEMS,
+    PYBM_DICT_POP, PYBM_DICT_SETDEFAULT, PYBM_DICT_UPDATE, PYBM_DICT_CLEAR,
+    PYBM_DICT_COPY,
+    /* str */
+    PYBM_STR_SPLIT, PYBM_STR_STRIP, PYBM_STR_LSTRIP, PYBM_STR_RSTRIP,
+    PYBM_STR_UPPER, PYBM_STR_LOWER, PYBM_STR_REPLACE, PYBM_STR_STARTSWITH,
+    PYBM_STR_ENDSWITH, PYBM_STR_JOIN, PYBM_STR_FIND, PYBM_STR_COUNT,
+    PYBM_STR_ISDIGIT, PYBM_STR_ISALPHA, PYBM_STR_ISSPACE, PYBM_STR_TITLE,
+    /* set */
+    PYBM_SET_ADD, PYBM_SET_DISCARD, PYBM_SET_REMOVE, PYBM_SET_CLEAR,
+    PYBM_SET_COPY, PYBM_SET_UPDATE,
+} PyBoundMethodId;
 
 /* -------------------------------------------------------------------------
  * Packed structures to avoid Rust/C alignment drift
@@ -207,6 +230,18 @@ typedef struct {
     uint16_t  idx;    /* next element index */
     uint16_t  _pad;
 } PyIter;
+
+/* A builtin method looked up on a container / str receiver: `lst.append` hands
+ * back one of these instead of nothing. Before this py_get_attr() returned 0
+ * for every non-class attribute, so `lst.append(1)` pushed a NULL, py_call()
+ * turned it into None and the call quietly did nothing — the element was never
+ * appended and no error was reported. */
+typedef struct {
+    PyObject  ob;
+    PyObject *self;   /* receiver, borrowed from the attribute lookup */
+    uint16_t  meth;   /* PyBoundMethodId */
+    uint16_t  _pad;
+} PyBoundMethod;
 
 #pragma pack(pop)
 
@@ -462,6 +497,7 @@ PyObject *py_instance_new(PyClass *cls);
 PyObject *py_module_new(PyStr *name);
 PyObject *py_exception_new(PyClass *cls, PyObject *args);
 PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn);
+PyObject *py_bound_method_new(PyObject *self, uint16_t meth);
 
 /* Exception matching for `except <cls>`: `cls` may be a class or a tuple of
  * classes; the raised object may be a PyException or a bare class (from
@@ -501,6 +537,9 @@ PyObject *py_dict_get(PyDict *dict, PyObject *key);
 int     py_dict_set(PyDict *dict, PyObject *key, PyObject *val);
 int     py_dict_has(PyDict *dict, PyObject *key);
 int     py_dict_del(PyDict *dict, PyObject *key);
+/* Drop every entry but keep the allocated table (list.clear / set.clear /
+ * dict.clear). Rebuilds in place so an existing dict keeps its identity. */
+void    py_dict_clear(PyDict *dict);
 uint16_t py_dict_len(PyDict *dict);
 /* The i-th live key in insertion order (0 when i is past the end). Iteration
  * for repr/json must use this rather than the bucket array: bucket order is a

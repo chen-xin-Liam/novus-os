@@ -775,6 +775,101 @@ const CASES: &[Case] = &[
         src: "def f(a, b):\n    print(a)\n    print(b)\nf(1, 2)\nf(a=1, b=2)\nf(1, b=2)",
         expect: "1\n2\n1\n2\n1\n2\n",
     },
+    /* Container / str methods. py_get_attr knew nothing about a list, dict, str
+     * or set receiver, so `a.append(1)` loaded NULL, py_call turned that into
+     * None and the statement quietly did nothing — the element was never
+     * appended and no error was raised. These cases pin the mutations (not just
+     * the return values) plus dict.get's two shapes. */
+    Case {
+        name: "method_list_append",
+        src: "a = []\na.append(1)\na.append(2)\nprint(a)\nprint(len(a))",
+        expect: "[1, 2]\n2\n",
+    },
+    Case {
+        name: "method_list_mutate",
+        src: "a = [1, 2, 3]\na.insert(0, 0)\nprint(a)\nprint(a.pop(0))\na.remove(2)\nprint(a)\nprint(a.index(3))\nprint(a.count(1))\na.reverse()\nprint(a)",
+        expect: "[0, 1, 2, 3]\n0\n[1, 3]\n1\n1\n[3, 1]\n",
+    },
+    Case {
+        name: "method_list_copy_sort",
+        src: "a = [3, 1, 2]\na.sort()\nprint(a)\nb = a.copy()\nb.append(4)\nprint(a)\nprint(b)\nc = [2, 1]\nc.sort(reverse=True)\nprint(c)\na.clear()\nprint(a)",
+        expect: "[1, 2, 3]\n[1, 2, 3]\n[1, 2, 3, 4]\n[2, 1]\n[]\n",
+    },
+    Case {
+        name: "method_list_extend",
+        src: "a = [1]\na.extend([2, 3])\na.extend('xy')\nprint(a)",
+        expect: "[1, 2, 3, 'x', 'y']\n",
+    },
+    Case {
+        name: "method_dict_get_keys",
+        src: "d = {'a': 1, 'b': 2}\nprint(d.get('a'))\nprint(d.get('z'))\nprint(d.get('z', 0))\nfor k in d.keys():\n    print(k)\nfor v in d.values():\n    print(v)",
+        expect: "1\nNone\n0\na\nb\n1\n2\n",
+    },
+    Case {
+        name: "method_dict_items",
+        src: "d = {'a': 1, 'b': 2}\nfor kv in d.items():\n    print(kv[0], kv[1])",
+        expect: "a 1\nb 2\n",
+    },
+    Case {
+        name: "method_dict_pop_setdefault",
+        src: "d = {'a': 1}\nprint(d.pop('a'))\nprint(d)\nprint(d.setdefault('c', 3))\nprint(d.setdefault('c', 9))\nprint(d)",
+        expect: "1\n{}\n3\n3\n{'c': 3}\n",
+    },
+    Case {
+        name: "method_dict_update_clear",
+        src: "d = {'a': 1}\nd.update({'b': 2})\nprint(d)\ne = d.copy()\ne.clear()\nprint(d)\nprint(e)",
+        expect: "{'a': 1, 'b': 2}\n{'a': 1, 'b': 2}\n{}\n",
+    },
+    Case {
+        name: "method_str_split",
+        src: "print('a,b,,c'.split(','))\nprint('  a  b '.split())\nprint('a-b-c'.split('-', 1))",
+        expect: "['a', 'b', '', 'c']\n['a', 'b']\n['a', 'b-c']\n",
+    },
+    Case {
+        name: "method_str_strip_case",
+        src: "print('  hi  '.strip())\nprint('**hi**'.strip('*'))\nprint('Hello'.upper())\nprint('Hello'.lower())",
+        expect: "hi\nhi\nHELLO\nhello\n",
+    },
+    Case {
+        name: "method_str_replace_join",
+        src: "print('abcabc'.replace('a', 'z', 1))\nprint('-'.join(['a', 'b', 'c']))",
+        expect: "zbcabc\na-b-c\n",
+    },
+    Case {
+        name: "method_str_find_test",
+        src: "print('hello world'.find('o'))\nprint('hello world'.find('z'))\nprint('123'.isdigit())\nprint('12a'.isdigit())",
+        expect: "4\n-1\nTrue\nFalse\n",
+    },
+    Case {
+        name: "method_set_ops",
+        src: "s = {1, 2}\ns.add(3)\ns.discard(1)\nprint(s)\nt = s.copy()\nt.add(4)\nprint(s)\nprint(t)",
+        expect: "{2, 3}\n{2, 3}\n{2, 3, 4}\n",
+    },
+    Case {
+        name: "method_on_call_result",
+        src: "print('a,b'.split(',').count('a'))",
+        expect: "1\n",
+    },
+    /* The same calls from inside a function. These failed even after the method
+     * table existed: a function body is compiled by its own Compiler that only
+     * collects varnames, so the attribute name was never interned and
+     * name_index() fell back to 0 — `lst.append` looked up names[0] (usually
+     * "out") and the call silently did nothing. */
+    Case {
+        name: "method_in_function",
+        src: "def build(*vals):\n    out = []\n    for v in vals:\n        out.append(v)\n    return out\nprint(build(1, 2, 3))\nprint(' '.join(build('a', 'b')))",
+        expect: "[1, 2, 3]\na b\n",
+    },
+    Case {
+        name: "method_dict_in_function",
+        src: "def count_chars(s):\n    d = {}\n    for c in s:\n        n = d.get(c, 0)\n        d[c] = n + 1\n    return d\nprint(count_chars('aba'))",
+        expect: "{'a': 2, 'b': 1}\n",
+    },
+    Case {
+        name: "method_str_in_function",
+        src: "def words(line):\n    parts = line.split(',')\n    out = []\n    for p in parts:\n        out.append(p.strip())\n    return out\nprint(words(' a , b ,c '))",
+        expect: "['a', 'b', 'c']\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

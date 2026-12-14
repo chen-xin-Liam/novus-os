@@ -43,7 +43,7 @@ static void gc_clear_roots(void) {
  * ------------------------------------------------------------------------- */
 
 static void gc_mark_obj(PyObject *o) {
-    if (!o || !(o->kind >= PY_NONE && o->kind <= PY_ITER)) return;
+    if (!o || !(o->kind >= PY_NONE && o->kind <= PY_BOUND_METHOD)) return;
     if (o->mark) return;
     o->mark = 1;
 
@@ -127,6 +127,11 @@ static void gc_mark_obj(PyObject *o) {
         gc_mark_obj(it->src);
         break;
     }
+    case PY_BOUND_METHOD: {
+        PyBoundMethod *bm = (PyBoundMethod *)o;
+        gc_mark_obj(bm->self);
+        break;
+    }
     default:
         break;
     }
@@ -156,7 +161,7 @@ void py_gc_collect(void) {
     for (uint32_t off = 0; off + sizeof(PyObject) <= used; off++) {
         PyObject *candidate = (PyObject *)(base + off);
         uint8_t kind = candidate->kind;
-        if (kind >= PY_NONE && kind <= PY_ITER) {
+        if (kind >= PY_NONE && kind <= PY_BOUND_METHOD) {
             candidate->mark = 0;
             /* Skip past this object — we can't walk its size generically,
              * so this is a "best effort" unmark. Objects at the wrong

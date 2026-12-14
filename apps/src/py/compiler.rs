@@ -1430,6 +1430,14 @@ impl<'a> Compiler<'a> {
             AstKind::Attribute => {
                 let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
+                /* Intern the attribute name before asking for its index. The
+                 * module pass fills the names table from collect_scopes(), but a
+                 * function body is compiled by its own Compiler that only runs
+                 * collect_decls/collect_locals — no name collection at all — so
+                 * name_index() missed and returned 0, and `obj.attr` inside a
+                 * function (including every `self.x`, and `lst.append`) read
+                 * whatever name happened to be entry 0. */
+                self.add_name((*a).attr, (*a).attr_len);
                 self.emit(OP_LOAD_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
@@ -1595,6 +1603,7 @@ impl<'a> Compiler<'a> {
                  * value then obj, so the two must be swapped. ROT_THREE used to
                  * sit here and popped one item too many. */
                 self.emit(OP_ROT_TWO, 0);
+                self.add_name((*a).attr, (*a).attr_len);
                 self.emit(OP_STORE_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
@@ -1632,6 +1641,7 @@ impl<'a> Compiler<'a> {
             AstKind::Attribute => {
                 let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
+                self.add_name((*a).attr, (*a).attr_len);
                 self.emit(OP_DELETE_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {

@@ -300,6 +300,16 @@ PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
     return (PyObject *)o;
 }
 
+PyObject *py_bound_method_new(PyObject *self, uint16_t meth) {
+    maybe_collect();
+    PyBoundMethod *o = (PyBoundMethod *)py_arena_alloc(sizeof(PyBoundMethod), 8);
+    o->ob.kind   = PY_BOUND_METHOD;
+    o->ob.refcnt = 1;
+    o->self      = self;
+    o->meth      = meth;
+    return (PyObject *)o;
+}
+
 /* -------------------------------------------------------------------------
  * Exception matching — `except <cls>` decides whether the handler runs.
  *
@@ -810,6 +820,18 @@ int py_dict_del(PyDict *dict, PyObject *key) {
     return 0;
 }
 
+void py_dict_clear(PyDict *dict) {
+    if (!dict) return;
+    if (dict->slots && dict->cap) {
+        for (uint32_t i = 0; i < (uint32_t)dict->cap * 2; i++) dict->slots[i] = 0;
+    }
+    if (dict->order && dict->cap) {
+        for (uint32_t i = 0; i < (uint32_t)dict->cap; i++) dict->order[i] = 0;
+    }
+    dict->len   = 0;
+    dict->tombs = 0;
+}
+
 uint16_t py_dict_len(PyDict *dict) {
     return dict ? dict->len : 0;
 }
@@ -837,6 +859,97 @@ PyObject *py_dict_key_at(PyDict *dict, uint16_t i) {
 /* -------------------------------------------------------------------------
  * Attribute access
  * ------------------------------------------------------------------------- */
+
+/* -------------------------------------------------------------------------
+ * Builtin methods of the container / str kinds
+ *
+ * The VM used to have no method table at all: py_get_attr() only knew about
+ * instances, classes, modules and functions, so `lst.append(x)` loaded NULL,
+ * py_call() saw NULL and evaluated to None. The statement looked like it ran
+ * and the mutation was silently dropped. The tables below are the names that
+ * resolve to a PyBoundMethod; anything else still returns nothing.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *name;
+    uint8_t     len;
+    uint16_t    id;
+} BoundMethodName;
+
+static const BoundMethodName list_methods[] = {
+    {"append",    6, PYBM_LIST_APPEND},
+    {"extend",    6, PYBM_LIST_EXTEND},
+    {"insert",    6, PYBM_LIST_INSERT},
+    {"pop",       3, PYBM_LIST_POP},
+    {"remove",    6, PYBM_LIST_REMOVE},
+    {"clear",     5, PYBM_LIST_CLEAR},
+    {"index",     5, PYBM_LIST_INDEX},
+    {"count",     5, PYBM_LIST_COUNT},
+    {"reverse",   7, PYBM_LIST_REVERSE},
+    {"copy",      4, PYBM_LIST_COPY},
+    {"sort",      4, PYBM_LIST_SORT},
+};
+
+static const BoundMethodName dict_methods[] = {
+    {"get",       3, PYBM_DICT_GET},
+    {"keys",      4, PYBM_DICT_KEYS},
+    {"values",    6, PYBM_DICT_VALUES},
+    {"items",     5, PYBM_DICT_ITEMS},
+    {"pop",       3, PYBM_DICT_POP},
+    {"setdefault",10, PYBM_DICT_SETDEFAULT},
+    {"update",    6, PYBM_DICT_UPDATE},
+    {"clear",     5, PYBM_DICT_CLEAR},
+    {"copy",      4, PYBM_DICT_COPY},
+};
+
+static const BoundMethodName str_methods[] = {
+    {"split",      5, PYBM_STR_SPLIT},
+    {"strip",      5, PYBM_STR_STRIP},
+    {"lstrip",     6, PYBM_STR_LSTRIP},
+    {"rstrip",     6, PYBM_STR_RSTRIP},
+    {"upper",      5, PYBM_STR_UPPER},
+    {"lower",      5, PYBM_STR_LOWER},
+    {"replace",    7, PYBM_STR_REPLACE},
+    {"startswith",10, PYBM_STR_STARTSWITH},
+    {"endswith",   8, PYBM_STR_ENDSWITH},
+    {"join",       4, PYBM_STR_JOIN},
+    {"find",       4, PYBM_STR_FIND},
+    {"count",      5, PYBM_STR_COUNT},
+    {"isdigit",    7, PYBM_STR_ISDIGIT},
+    {"isalpha",    7, PYBM_STR_ISALPHA},
+    {"isspace",    7, PYBM_STR_ISSPACE},
+    {"title",      5, PYBM_STR_TITLE},
+};
+
+static const BoundMethodName set_methods[] = {
+    {"add",        3, PYBM_SET_ADD},
+    {"discard",    7, PYBM_SET_DISCARD},
+    {"remove",     6, PYBM_SET_REMOVE},
+    {"clear",      5, PYBM_SET_CLEAR},
+    {"copy",       4, PYBM_SET_COPY},
+    {"update",     6, PYBM_SET_UPDATE},
+};
+
+#define BM_TABLE_LEN(t) ((uint16_t)(sizeof(t) / sizeof((t)[0])))
+
+static uint16_t bound_method_id(uint8_t kind, PyStr *name) {
+    const BoundMethodName *tab;
+    uint16_t n;
+    switch (kind) {
+    case PY_LIST: tab = list_methods; n = BM_TABLE_LEN(list_methods); break;
+    case PY_DICT: tab = dict_methods; n = BM_TABLE_LEN(dict_methods); break;
+    case PY_STR:  tab = str_methods;  n = BM_TABLE_LEN(str_methods);  break;
+    case PY_SET:  tab = set_methods;  n = BM_TABLE_LEN(set_methods);  break;
+    default: return 0;
+    }
+    for (uint16_t i = 0; i < n; i++) {
+        if (name->len == tab[i].len &&
+            memcmp(name->data, tab[i].name, tab[i].len) == 0) {
+            return tab[i].id;
+        }
+    }
+    return 0;
+}
 
 PyObject *py_get_attr(PyObject *obj, PyStr *name) {
     if (!obj || !name) return 0;
@@ -888,6 +1001,15 @@ PyObject *py_get_attr(PyObject *obj, PyStr *name) {
         if (name->len == 9 && memcmp(name->data, "__closure", 9) == 0) {
             return f->closure;
         }
+        return 0;
+    }
+
+    /* Container / str methods: `lst.append` is an attribute like any other and
+     * has to answer with something callable. */
+    if (obj->kind == PY_LIST || obj->kind == PY_DICT ||
+        obj->kind == PY_STR  || obj->kind == PY_SET) {
+        uint16_t meth = bound_method_id(obj->kind, name);
+        if (meth) return py_bound_method_new(obj, meth);
         return 0;
     }
 
