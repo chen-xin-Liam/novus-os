@@ -2184,6 +2184,19 @@ static void vm_push_arith(PyFrame *f, PyObject *a, PyObject *b, PyObject *r) {
 
 static int32_t py_vm_run_frame(PyFrame *f) {
     while (1) {
+        /* An allocation that could not be served leaves its NULL somewhere on
+         * the operand stack (py_add of two strings, BUILD_LIST, ...). Report it
+         * here, at the instruction boundary, so the program stops with
+         * MemoryError instead of computing on NULLs. Checked before the opcode
+         * is fetched so no instruction is skipped. */
+        if (py_arena_oom()) {
+            py_arena_clear_oom();
+            vm_raise_builtin(f, "MemoryError", 11);
+            if (f->exc) {
+                if (vm_unwind(f) < 0) return -1;
+                continue;
+            }
+        }
         uint8_t op = *f->ip++;
         uint16_t arg = (uint16_t)f->ip[0] | ((uint16_t)f->ip[1] << 8);
         f->ip += 2;
@@ -2933,6 +2946,7 @@ static PyFrame *g_main_frame;   /* currently executing (NULL if none) */
 
 void py_vm_init(void) {
     py_arena_init();
+    py_arena_clear_oom();
 
     /* Build default builtins dict */
     g_default_builtins = py_dict_new();
@@ -2952,7 +2966,7 @@ void py_vm_init(void) {
         "Exception", "BaseException", "RuntimeError", "ValueError", "TypeError",
         "IndexError", "KeyError", "NameError", "AttributeError",
         "ZeroDivisionError", "ArithmeticError", "OverflowError",
-        "AssertionError",
+        "AssertionError", "MemoryError",
         "StopIteration", "NotImplementedError", 0
     };
     PyStr *exc_mark = (PyStr *)py_str_new((const uint8_t *)"__exception__", 13);

@@ -3,7 +3,9 @@
  *
  * Provides constructors, identity, reference counting, string hashing,
  * list/dict/set ops, attribute/subscript access, number ops and iteration
- * helpers. All allocation goes through py_arena_alloc() with GC triggers.
+ * helpers. All allocation goes through py_arena_alloc(); the arena never
+ * reclaims, so every constructor returns NULL when it is full and the VM turns
+ * that into MemoryError.
  *
  * Compiles with -ffreestanding -fno-builtin -nostdlib.
  */
@@ -69,6 +71,7 @@ PyObject *py_none(void) {
     if (!PY_NONE_OBJ) {
         maybe_collect();
         PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        if (!p) return 0;
         p->kind   = PY_NONE;
         p->mark   = 0;
         p->refcnt = 1;
@@ -81,6 +84,7 @@ PyObject *py_true(void) {
     if (!PY_TRUE_OBJ) {
         maybe_collect();
         PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        if (!p) return 0;
         p->kind   = PY_BOOL;
         p->mark   = 0;
         p->refcnt = 1;
@@ -93,6 +97,7 @@ PyObject *py_false(void) {
     if (!PY_FALSE_OBJ) {
         maybe_collect();
         PyObject *p = (PyObject *)py_arena_alloc(sizeof(PyObject), 8);
+        if (!p) return 0;
         p->kind   = PY_BOOL;
         p->mark   = 0;
         p->refcnt = 1;
@@ -113,6 +118,7 @@ PyObject *py_bool_new(int b) {
 PyObject *py_int_new(int64_t n) {
     maybe_collect();
     PyInt *o = (PyInt *)py_arena_alloc(sizeof(PyInt), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_INT;
     o->ob.refcnt = 1;
     o->value     = n;
@@ -122,6 +128,7 @@ PyObject *py_int_new(int64_t n) {
 PyObject *py_float_new(double d) {
     maybe_collect();
     PyFloat *o = (PyFloat *)py_arena_alloc(sizeof(PyFloat), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_FLOAT;
     o->ob.refcnt = 1;
     o->value     = d;
@@ -132,6 +139,7 @@ PyObject *py_str_new(const uint8_t *buf, uint16_t len) {
     maybe_collect();
     uint32_t size = (uint32_t)sizeof(PyStr) + (uint32_t)len + 1;
     PyStr *o = (PyStr *)py_arena_alloc(size, 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_STR;
     o->ob.refcnt = 1;
     o->len       = len;
@@ -146,18 +154,21 @@ PyObject *py_str_new(const uint8_t *buf, uint16_t len) {
 PyObject *py_list_new(void) {
     maybe_collect();
     PyList *o = (PyList *)py_arena_alloc(sizeof(PyList), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_LIST;
     o->ob.refcnt = 1;
     o->len       = 0;
     o->cap       = PY_DICT_INIT_CAP;
     o->items     = (PyObject **)py_arena_alloc(
                        (uint32_t)PY_DICT_INIT_CAP * 8, 8);
+    if (!o->items) return 0;   /* arena exhausted */
     return (PyObject *)o;
 }
 
 PyObject *py_dict_new(void) {
     maybe_collect();
     PyDict *o = (PyDict *)py_arena_alloc((uint32_t)sizeof(PyDict), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_DICT;
     o->ob.refcnt = 1;
     o->len       = 0;
@@ -165,18 +176,22 @@ PyObject *py_dict_new(void) {
     o->tombs     = 0;
     o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
     o->order     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 8, 8);
-    if (!o->slots) { o->cap = 0; return (PyObject *)o; }
+    /* A dict that cannot even hold its first bucket must not come back as a
+     * usable object: entries stored into a cap-0 dict were silently dropped. */
+    if (!o->slots || !o->order) return 0;
     return (PyObject *)o;
 }
 
 PyObject *py_tuple_new(PyObject **items, uint16_t len) {
     maybe_collect();
     PyTuple *o = (PyTuple *)py_arena_alloc(sizeof(PyTuple), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_TUPLE;
     o->ob.refcnt = 1;
     o->len       = len;
     if (len && items) {
         o->items = (PyObject **)py_arena_alloc((uint32_t)len * 8, 8);
+        if (!o->items) return 0;   /* arena exhausted */
         memcpy(o->items, items, (uint64_t)len * 8);
     } else {
         o->items = 0;
@@ -189,6 +204,7 @@ PyObject *py_set_new(void) {
     /* A set is a dict with key-only use: it needs the same separate slot
      * array, otherwise rehashing would run past its allocation. */
     PyDict *o = (PyDict *)py_arena_alloc((uint32_t)sizeof(PyDict), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_SET;
     o->ob.refcnt = 1;
     o->len       = 0;
@@ -196,7 +212,7 @@ PyObject *py_set_new(void) {
     o->tombs     = 0;
     o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
     o->order     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 8, 8);
-    if (!o->slots) { o->cap = 0; }
+    if (!o->slots || !o->order) return 0;   /* arena exhausted */
     return (PyObject *)o;
 }
 
@@ -210,6 +226,7 @@ PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
                                 (uint32_t)nvarnames) * 8;
     uint32_t size = (uint32_t)sizeof(PyCode) + bc_len + ptr_arrays_size;
     PyCode *o = (PyCode *)py_arena_alloc(size, 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind     = PY_CODE;
     o->ob.refcnt   = 1;
     o->bc_len      = bc_len;
@@ -239,6 +256,7 @@ PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
 PyObject *py_function_new(PyCode *code, PyObject *globals) {
     maybe_collect();
     PyFunction *o = (PyFunction *)py_arena_alloc(sizeof(PyFunction), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_FUNCTION;
     o->ob.refcnt = 1;
     o->code      = (PyObject *)code;
@@ -252,10 +270,12 @@ PyObject *py_function_new(PyCode *code, PyObject *globals) {
 PyObject *py_class_new(PyStr *name, PyObject *base) {
     maybe_collect();
     PyClass *o = (PyClass *)py_arena_alloc(sizeof(PyClass), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_CLASS;
     o->ob.refcnt = 1;
     o->name      = name;
     o->attrs     = (PyDict *)py_dict_new();
+    if (!o->attrs) return 0;   /* arena exhausted */
     o->base      = base;
     return (PyObject *)o;
 }
@@ -263,26 +283,31 @@ PyObject *py_class_new(PyStr *name, PyObject *base) {
 PyObject *py_instance_new(PyClass *cls) {
     maybe_collect();
     PyInstance *o = (PyInstance *)py_arena_alloc(sizeof(PyInstance), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_INSTANCE;
     o->ob.refcnt = 1;
     o->cls       = cls;
     o->attrs     = (PyDict *)py_dict_new();
+    if (!o->attrs) return 0;   /* arena exhausted */
     return (PyObject *)o;
 }
 
 PyObject *py_module_new(PyStr *name) {
     maybe_collect();
     PyModule *o = (PyModule *)py_arena_alloc(sizeof(PyModule), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_MODULE;
     o->ob.refcnt = 1;
     o->name      = name;
     o->globals   = (PyDict *)py_dict_new();
+    if (!o->globals) return 0;   /* arena exhausted */
     return (PyObject *)o;
 }
 
 PyObject *py_exception_new(PyClass *cls, PyObject *args) {
     maybe_collect();
     PyException *o = (PyException *)py_arena_alloc(sizeof(PyException), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_EXCEPTION;
     o->ob.refcnt = 1;
     o->cls       = cls;
@@ -293,6 +318,7 @@ PyObject *py_exception_new(PyClass *cls, PyObject *args) {
 PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
     maybe_collect();
     PyBuiltin *o = (PyBuiltin *)py_arena_alloc(sizeof(PyBuiltin), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_BUILTIN_FN;
     o->ob.refcnt = 1;
     o->name      = name;
@@ -304,6 +330,7 @@ PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
 PyObject *py_bound_method_new(PyObject *self, uint16_t meth) {
     maybe_collect();
     PyBoundMethod *o = (PyBoundMethod *)py_arena_alloc(sizeof(PyBoundMethod), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_BOUND_METHOD;
     o->ob.refcnt = 1;
     o->self      = self;
@@ -315,6 +342,7 @@ PyObject *py_bound_method_new(PyObject *self, uint16_t meth) {
 PyObject *py_bound_method_new_fn(PyObject *self, PyObject *fn) {
     maybe_collect();
     PyBoundMethod *o = (PyBoundMethod *)py_arena_alloc(sizeof(PyBoundMethod), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_BOUND_METHOD;
     o->ob.refcnt = 1;
     o->self      = self;
@@ -399,6 +427,7 @@ PyObject *py_iter_new(PyObject *src) {
     }
     maybe_collect();
     PyIter *o = (PyIter *)py_arena_alloc(sizeof(PyIter), 8);
+    if (!o) return 0;   /* arena exhausted: caller raises MemoryError */
     o->ob.kind   = PY_ITER;
     o->ob.refcnt = 1;
     o->src       = src;
@@ -1277,12 +1306,14 @@ PyObject *py_add(PyObject *a, PyObject *b) {
     if (a->kind == PY_LIST && b->kind == PY_LIST) {
         PyList *la = (PyList *)a, *lb = (PyList *)b;
         PyObject *result = py_list_new();
+        if (!result) return 0;
         PyList *out = (PyList *)result;
         uint16_t total = la->len + lb->len;
         if (total > out->cap) {
             out->cap = total;
             out->items = (PyObject **)py_arena_alloc(
                 (uint32_t)total * 8, 8);
+            if (!out->items) return 0;
         }
         for (uint16_t i = 0; i < la->len; i++)
             out->items[out->len++] = la->items[i];
@@ -1295,6 +1326,10 @@ PyObject *py_add(PyObject *a, PyObject *b) {
         PyStr *sa = (PyStr *)a, *sb = (PyStr *)b;
         uint16_t total = sa->len + sb->len;
         uint8_t *buf = (uint8_t *)py_arena_alloc(total, 1);
+        /* Concat is the first thing that runs out of room in a loop that keeps
+         * growing a string; without this guard the memcpy below wrote through
+         * NULL once the arena was full. */
+        if (!buf) return 0;
         memcpy(buf, sa->data, sa->len);
         memcpy(buf + sa->len, sb->data, sb->len);
         return py_str_new(buf, total);
@@ -1331,6 +1366,7 @@ PyObject *py_mul(PyObject *a, PyObject *b) {
         int64_t n = (a->kind == PY_LIST) ? ((PyInt *)b)->value
                                         : ((PyInt *)a)->value;
         PyObject *result = py_list_new();
+        if (!result) return 0;
         PyList *out = (PyList *)result;
         int64_t total_len = (int64_t)src->len * n;
         if (total_len < 0) total_len = 0;
@@ -1338,6 +1374,7 @@ PyObject *py_mul(PyObject *a, PyObject *b) {
             out->cap = (uint16_t)total_len;
             out->items = (PyObject **)py_arena_alloc(
                 (uint32_t)out->cap * 8, 8);
+            if (!out->items) return 0;
         }
         for (int64_t i = 0; i < n; i++)
             for (uint16_t j = 0; j < src->len; j++)
@@ -1374,6 +1411,7 @@ PyObject *py_mul(PyObject *a, PyObject *b) {
         if (n <= 0) return py_str_new(0, 0);
         uint32_t total = (uint32_t)src->len * (uint32_t)n;
         uint8_t *buf = (uint8_t *)py_arena_alloc(total, 1);
+        if (!buf) return 0;   /* arena exhausted */
         for (int64_t i = 0; i < n; i++) {
             memcpy(buf + (uint32_t)i * src->len, src->data, src->len);
         }

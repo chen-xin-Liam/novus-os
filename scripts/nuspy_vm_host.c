@@ -26,6 +26,41 @@ int64_t py_out_write(const uint8_t *buf, uint64_t len) {
     return (int64_t)len;
 }
 
+/* Name of the class of an exception object (or of a class raised bare). */
+static void exc_class_name(PyObject *e, const char **out, uint32_t *len) {
+    *out = "?"; *len = 1;
+    if (!e) return;
+    PyClass *c = 0;
+    if (e->kind == PY_EXCEPTION) c = ((PyException *)e)->cls;
+    else if (e->kind == PY_CLASS) c = (PyClass *)e;
+    if (c && c->name && c->name->len) {
+        *out = (const char *)c->name->data;
+        *len = c->name->len;
+    }
+}
+
+/* A script that dies used to print nothing but "vm rc=-1", which made every
+ * uncaught-exception test look the same. Say which class escaped, and the
+ * message when it carries one. */
+static void report_exception(void) {
+    PyObject *e = py_vm_get_last_exception();
+    if (!e) { fprintf(stderr, "no exception recorded\n"); return; }
+    const char *nm; uint32_t nl;
+    exc_class_name(e, &nm, &nl);
+    fprintf(stderr, "uncaught %.*s", (int)nl, nm);
+    if (e->kind == PY_EXCEPTION) {
+        PyObject *args = ((PyException *)e)->args;
+        if (args && args->kind == PY_TUPLE && ((PyTuple *)args)->len >= 1) {
+            PyObject *first = ((PyTuple *)args)->items[0];
+            if (first && first->kind == PY_STR && ((PyStr *)first)->len) {
+                PyStr *s = (PyStr *)first;
+                fprintf(stderr, ": %.*s", (int)s->len, (const char *)s->data);
+            }
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <file.npy>\n", argv[0]);
@@ -53,6 +88,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     if (rc != 0) {
         fprintf(stderr, "vm rc=%d\n", (int)rc);
+        if (rc == -1) report_exception();
         return 1;
     }
     return 0;

@@ -16,6 +16,15 @@
  * Compile-time configuration
  * ------------------------------------------------------------------------- */
 
+/* Object arena. Bump-allocated, never compacted: PyObject carries no size
+ * field, so an object can be neither moved nor skipped by a copying/mark-sweep
+ * collector. Anything the arena drops while a program runs is therefore lost
+ * for good, so there is no reclaim step at all — when the arena is full the
+ * allocation fails and the VM raises MemoryError.
+ *
+ * The size stays at 256 KiB on purpose: this buffer is zero-filled static data
+ * in the boot image (out/NOVUS.EFI grew by exactly the delta when it was tried
+ * at 2 MiB), and that image has to fit the ESP / FAT16 install template. */
 #define PY_ARENA_BYTES   (256 * 1024)  /* 256 KiB object arena */
 #define PY_STACK_SIZE    64            /* per-frame operand stack */
 #define PY_LOCAL_SIZE    32            /* per-frame local variables */
@@ -495,6 +504,12 @@ void  *py_arena_alloc(uint32_t size, uint32_t align);
 void   py_arena_reset(void);
 uint32_t py_arena_used(void);
 uint32_t py_arena_cap(void);
+
+/* Set when an allocation could not be served (arena full). The VM turns it
+ * into MemoryError at the next instruction boundary, so a script that runs out
+ * of object memory stops with an exception instead of running on NULLs. */
+int    py_arena_oom(void);
+void   py_arena_clear_oom(void);
 
 /* -------------------------------------------------------------------------
  * Object model public API (obj.c)

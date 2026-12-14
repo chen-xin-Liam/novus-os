@@ -1142,6 +1142,25 @@ const CASES: &[Case] = &[
         src: "print((0,) * 3)\nprint(2 * (1, 2))",
         expect: "(0, 0, 0)\n(1, 2, 1, 2)\n",
     },
+    /* The arena used to "collect" by zeroing itself once 80% was in use, which
+     * deleted globals, functions and strings mid-program: this loop allocates
+     * string bodies until the arena is full and then reads a name that was
+     * bound before the loop. Before the fix the run died with rc = -1 and
+     * printed nothing; now the exhaustion is a catchable MemoryError and the
+     * names bound earlier are still there. Written against "run out of room",
+     * not a byte count, so it does not depend on the arena size. */
+    Case {
+        name: "arena_pressure_keeps_state",
+        src: "greeting = 'kept'\nn = 0\ns = ''\ntry:\n    while n < 100000:\n        s = s + '0123456789'\n        n = n + 1\n    print('no oom')\nexcept MemoryError:\n    print('oom')\nprint(greeting)\nprint(n > 100)",
+        expect: "oom\nkept\nTrue\n",
+    },
+    /* Same exhaustion, reached through a function call, and the frame that
+     * raised must come back as MemoryError too. */
+    Case {
+        name: "arena_oom_is_memory_error",
+        src: "def grow():\n    s = ''\n    n = 0\n    while n < 100000:\n        s = s + '0123456789'\n        n = n + 1\n    return n\ntry:\n    print(grow())\nexcept MemoryError:\n    print('oom in call')\nprint('alive')",
+        expect: "oom in call\nalive\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
