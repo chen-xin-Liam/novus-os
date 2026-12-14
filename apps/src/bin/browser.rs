@@ -390,7 +390,7 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
      * of the NUL so the kernel-side copy always finds a terminator. */
     {
         let jar = unsafe { &*core::ptr::addr_of!(JAR) };
-        let n = jar.header(host.as_bytes(), &mut req.cookie[..191]);
+        let n = jar.header(host.as_bytes(), path.as_bytes(), &mut req.cookie[..191]);
         req.cookie[n] = 0;
         if n > 0 {
             sys::write(b"[APP] http cookie\n");
@@ -1335,11 +1335,14 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
     *i += 1;
 }
 
-/* Absorb every Set-Cookie the response carried. Called before a redirect
- * hop is followed, so a login flow that answers 302 with a fresh session id
- * arrives at the next page already holding it - PHP's header("Location: …")
- * after session_start() is exactly this shape. */
-fn cookie_absorb(host: &str, raw: &[u8]) {
+/* Absorb every Set-Cookie the response carried. `path` is the request target
+ * this response answers: a cookie set while loading "/admin/index.php" without
+ * a Path attribute belongs to "/admin" (RFC 6265 5.1.4 default-path), and one
+ * that names Path=/admin must stay out of "/public" requests. Called before a
+ * redirect hop is followed, so a login flow that answers 302 with a fresh
+ * session id arrives at the next page already holding it - PHP's
+ * header("Location: …") after session_start() is exactly this shape. */
+fn cookie_absorb(host: &str, path: &str, raw: &[u8]) {
     /* Same head framing as the loader: a server answering with bare LF still
      * hands out its Set-Cookie, instead of the jar scanning the whole body for
      * lines that start with "set-cookie:". */
@@ -1352,7 +1355,7 @@ fn cookie_absorb(host: &str, raw: &[u8]) {
     for line in head.split(|c| *c == b'\n') {
         let line = trim_cr(line);
         if starts_ci(line, b"set-cookie:") {
-            jar.store(host.as_bytes(), trim_blanks(&line[11..]));
+            jar.store(host.as_bytes(), path.as_bytes(), trim_blanks(&line[11..]));
         }
     }
 }
@@ -2108,7 +2111,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             return;
         }
         got = rc as usize;
-        cookie_absorb(host, &buf[..got]);
+        cookie_absorb(host, path, &buf[..got]);
         let Some((c, b, ch)) = http_head::split(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
