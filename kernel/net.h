@@ -141,6 +141,11 @@ void   net_dns_set_server(UINT32 ip);
 UINT32 net_dns_server(void);
 /* 0 = query started, -1 = no link or no server configured. */
 int    net_dns_resolve(const char *name);
+/* Names that must not reach the resolver: an IPv4 literal (a fourth dot is the
+ * root suffix, RFC 3986 3.2.2) and "localhost"/"localhost." (RFC 6761 6.5, the
+ * loopback interface). 1 = `out` holds the address in kernel byte order, 0 = the
+ * name has to go through the resolver. */
+int    net_host_addr(const char *name, UINT32 *out);
 int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
 UINT32 net_dns_addr(void);
 /* A reply only counts when it comes from the server that was asked, from the

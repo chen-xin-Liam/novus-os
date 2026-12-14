@@ -1172,10 +1172,10 @@ static UINT8 g_https_buf[NET_HTTP_MAX];
 static void sys_https_call_body(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
-  UINT32 ip = 0, part = 0, dots = 0, i;
+  UINT32 ip = 0;
   UINT32 cap;
   UINT16 dport;
-  int ok = 1, rc, plain;
+  int rc, plain;
 
   kputs("[HTTP] enter\n");
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
@@ -1208,28 +1208,13 @@ static void sys_https_call_body(trap_frame_t *f) {
   if (cap > (UINT32)sizeof(g_https_buf)) {
     cap = (UINT32)sizeof(g_https_buf);
   }
-  for (i = 0; req.host[i] != 0 && i < 16u; i++) {
-    char c = req.host[i];
-    if (c >= '0' && c <= '9') {
-      part = part * 10u + (UINT32)(c - '0');
-      if (part > 255u) {
-        ok = 0;
-        break;
-      }
-    } else if (c == '.') {
-      ip |= part << (8u * dots);
-      part = 0;
-      dots++;
-    } else {
-      ok = 0;
-      break;
-    }
-  }
-  if (!ok || dots != 3u) {
+  /* An IPv4 literal and "localhost" are answered without a query (net_dns.c
+   * explains why: RFC 6761 6.5 for the name, RFC 3986 3.2.2 for the root dot). */
+  if (net_host_addr(req.host, &ip) == 0) {
     UINT64 give_up;
     if (net_dns_resolve(req.host) != 0) {
       kputs("[HTTP] dns submit failed\n");
-      f->rax = (UINT64)-1;
+      f->rax = (UINT64)-3; /* the name did not resolve, not "the link is down" */
       return;
     }
     /* Drive the network from here. The resolver is advanced by net_tick(), and
@@ -1259,19 +1244,17 @@ static void sys_https_call_body(trap_frame_t *f) {
         sched_yield();
         if (now > give_up) {
           kputs("[HTTP] dns timeout\n");
-          f->rax = (UINT64)-1;
+          f->rax = (UINT64)-3;
           return;
         }
       }
     }
     if (net_dns_status() != 2) {
       kputs("[HTTP] dns unresolved\n");
-      f->rax = (UINT64)-1;
+      f->rax = (UINT64)-3;
       return;
     }
     ip = net_dns_addr();
-  } else {
-    ip |= part << 24;
   }
   plain = (req.reserved & NOVU_HTTP_FLAG_PLAIN) != 0u;
   /* A plain request has no certificate to verify, so the cabundle gate that

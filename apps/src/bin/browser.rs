@@ -2182,6 +2182,15 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             p.ok = false;
             p.status = match rc {
                 -2 => ui::l("地址过长", "Address too long"),
+                /* The kernel resolves the name before it opens a socket, and a
+                 * name that does not resolve is not the same failure as a dead
+                 * link or a certificate the bundle cannot chain. It came back
+                 * as a bare -1 until now, so the bar blamed the network for a
+                 * typo in the host or a link that simply has no resolver. */
+                -3 => ui::l(
+                    "域名解析失败",
+                    "Host name did not resolve",
+                ),
                 _ => ui::l("连接失败：网络或证书链不可用", "Connection failed: network or CA bundle"),
             };
             p.nlines = 0;

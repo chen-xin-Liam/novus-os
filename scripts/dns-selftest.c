@@ -247,6 +247,56 @@ int main(void) {
     ok(g_out_count == 0u, "64-byte label sends nothing");
   }
 
+  /* 3b. Names that must never reach the resolver: an IPv4 literal (with or
+   *     without the root dot, RFC 3986 3.2.2) and "localhost" (RFC 6761 6.5,
+   *     the loopback interface). Both used to be sent as queries - the literal
+   *     parser sat inline in the SYS_HTTPS handler and only took exactly three
+   *     dots that were not the last byte - so "http://10.0.2.2.:8099/" and
+   *     "http://localhost:8099/" failed on a link whose resolver did not know
+   *     the name, and the browser could only say "connection failed".
+   *
+   *     Addresses come back in kernel byte order: first octet in the low byte. */
+  {
+    UINT32 a = 0u;
+
+    reset_link();
+    ok(net_host_addr("127.0.0.1", &a) == 1, "loopback literal answered");
+    ok(a == 0x0100007Fu, "127.0.0.1 in kernel byte order");
+    ok(net_host_addr("10.0.2.2", &a) == 1, "plain literal answered");
+    ok(a == 0x0202000Au, "10.0.2.2 in kernel byte order");
+    ok(net_host_addr("255.255.255.255", &a) == 1, "all-ones literal answered");
+    ok(a == 0xFFFFFFFFu, "255.255.255.255 in kernel byte order");
+    ok(net_host_addr("255.255.255.255.", &a) == 1, "16-byte root-terminated literal");
+    ok(a == 0xFFFFFFFFu, "root dot does not change the address");
+    ok(net_host_addr("10.0.2.2.", &a) == 1, "root dot accepted on a literal");
+    ok(a == 0x0202000Au, "root-terminated literal is the same address");
+    ok(net_host_addr("1.2.3.04", &a) == 1, "leading zero in a label accepted");
+    ok(a == 0x04030201u, "leading zero does not shift the value");
+
+    ok(net_host_addr("1.2.3", &a) == 0, "three labels are not a literal");
+    ok(net_host_addr("1.2.3.4.5", &a) == 0, "five labels are not a literal");
+    ok(net_host_addr("1..2.3.4", &a) == 0, "empty label refused");
+    ok(net_host_addr(".1.2.3.4", &a) == 0, "leading dot refused");
+    ok(net_host_addr("256.0.0.1", &a) == 0, "octet above 255 refused");
+    ok(net_host_addr("0001.2.3.4", &a) == 0, "four digits in a label refused");
+    ok(net_host_addr("1.2.3.4x", &a) == 0, "trailing letter refused");
+    ok(net_host_addr("1.2.3.4 ", &a) == 0, "trailing space refused");
+    ok(net_host_addr(" 1.2.3.4", &a) == 0, "leading space refused");
+    ok(net_host_addr("", &a) == 0, "empty name is not an address");
+    ok(net_host_addr("example.com", &a) == 0, "ordinary name needs the resolver");
+
+    ok(net_host_addr("localhost", &a) == 1, "localhost answered without a query");
+    ok(a == 0x0100007Fu, "localhost is 127.0.0.1");
+    ok(net_host_addr("LOCALHOST", &a) == 1, "localhost is case-folded");
+    ok(a == 0x0100007Fu, "folded localhost is 127.0.0.1");
+    ok(net_host_addr("LocalHost.", &a) == 1, "root-terminated localhost answered");
+    ok(a == 0x0100007Fu, "root-terminated localhost is 127.0.0.1");
+    ok(net_host_addr("localhost..", &a) == 0, "a second root dot is not a name");
+    ok(net_host_addr("localhostx", &a) == 0, "localhostx is a different name");
+    ok(net_host_addr("localhost.example", &a) == 0, "localhost.example goes to DNS");
+    ok(g_out_count == 0u, "no query went out for any of these");
+  }
+
   /* 4. A name the old buffer could not hold: 63+63+63+61 = 255 wire bytes. */
   {
     UINT32 lens[4] = {63u, 63u, 63u, 61u};
