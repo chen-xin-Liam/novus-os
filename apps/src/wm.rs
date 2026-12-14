@@ -114,8 +114,11 @@ struct Text {
     color: u32,
     text: [u8; TEXT_MAX],
     seq: u16,   /* assigned by the WM; the client always sends 0 */
-    pad3: u16,
+    flags: u16, /* NWM_TEXT_* */
 }
+
+/// Lean the glyphs of one run (no metric change, so layout is unaffected).
+pub const TEXT_ITALIC: u16 = 0x0001;
 
 /* v2 surface-redirection payloads (wm/novus-wm/nwm_proto.h). */
 #[repr(C)]
@@ -464,14 +467,19 @@ impl Win {
     }
 
     pub fn text(&mut self, x: i16, y: i16, color: u32, s: &str) {
-        self.text_at(x, y, 1, color, s);
+        self.text_at(x, y, 1, 0, color, s);
     }
 
     pub fn text_big(&mut self, x: i16, y: i16, color: u32, s: &str) {
-        self.text_at(x, y, 2, color, s);
+        self.text_at(x, y, 2, 0, color, s);
     }
 
-    fn text_at(&mut self, x: i16, y: i16, scale: u8, color: u32, s: &str) {
+    /// Same run, leaned: italic without a second face (see `TEXT_ITALIC`).
+    pub fn text_slant(&mut self, x: i16, y: i16, color: u32, s: &str) {
+        self.text_at(x, y, 1, TEXT_ITALIC, color, s);
+    }
+
+    fn text_at(&mut self, x: i16, y: i16, scale: u8, flags: u16, color: u32, s: &str) {
         let mut t = Text {
             win: self.id,
             x,
@@ -481,7 +489,7 @@ impl Win {
             color,
             text: [0u8; TEXT_MAX],
             seq: 0,
-            pad3: 0,
+            flags,
         };
         let src = fit_bytes(s, TEXT_MAX - 1);
         let n = src.len();

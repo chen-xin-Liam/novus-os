@@ -39,6 +39,7 @@ fn main() {
     const B: u8 = html_ua::BOLD;
     const U: u8 = html_ua::UNDERLINE;
     const S: u8 = html_ua::STRIKE;
+    const I: u8 = html_ua::ITALIC;
 
     /* 粗体：语义标签就该粗。 */
     r.one("b", B);
@@ -73,6 +74,17 @@ fn main() {
     r.one("DEL", S);
     r.one("S", S);
 
+    /* 斜体：`<i>` 与 `<em>` 是语义上的强调，`<cite>`（作品名）、`<var>`
+     * （变量）、`<dfn>`（术语）在缺省样式表里也是斜体。 */
+    r.one("i", I);
+    r.one("em", I);
+    r.one("cite", I);
+    r.one("var", I);
+    r.one("dfn", I);
+    r.one("I", I);
+    r.one("EM", I);
+    r.one("Cite", I);
+
     /* 邻居：差一个字符的都不是。 */
     r.one("h7", 0);
     r.one("h0", 0);
@@ -84,16 +96,18 @@ fn main() {
     r.one("del2", 0);
     r.one("s2", 0);
     r.one("strik", 0);
+    r.one("ii", 0);
+    r.one("emm", 0);
+    r.one("cites", 0);
+    r.one("vary", 0);
+    r.one("dfnx", 0);
 
-    /* 普通标签、空标签、以及「看着强调其实不是」的：`<i>`/`<em>` 要的是
-     * 斜体，而字体没有倾斜变体，所以这里宁可返回 0（当正文画），也不假装
-     * 斜了。 */
+    /* 普通标签、空标签、以及「看着强调其实不是」的。 */
     r.one("p", 0);
     r.one("div", 0);
     r.one("span", 0);
-    r.one("i", 0);
-    r.one("em", 0);
     r.one("", 0);
+    r.one("abbr", 0);
 
     println!(
         "html-ua: {} checks, {} failures",

@@ -107,6 +107,138 @@ static void check_metrics(void) {
   nd_surface_destroy(&s);
 }
 
+/* Oblique text (`nd_text_slant`). The face only has an upright design, so
+ * italic is a per-row x offset: the run must lean right at the top, keep its
+ * baseline and its advances, and lose no ink. The three properties are
+ * checked separately because each one alone can be satisfied by a wrong
+ * implementation: a shifted run keeps ink but moves the baseline, a
+ * doubled-width run keeps the lean but breaks wrap, and a clipped lean
+ * loses the top of the first letter. */
+static void row_ink(const nd_surface_t *s, INT32 y, INT32 x0, INT32 x1,
+                    INT32 *lo, INT32 *hi) {
+  INT32 x;
+  *lo = -1;
+  *hi = -1;
+  for (x = x0; x < x1; x++) {
+    if (nd_get_pixel(s, x, y) != ND_RGB(0, 0, 0)) {
+      if (*lo < 0) *lo = x;
+      *hi = x;
+    }
+  }
+}
+
+static UINT32 ink_count(const nd_surface_t *s, INT32 x0, INT32 y0, INT32 w,
+                        INT32 h) {
+  UINT32 n = 0;
+  INT32  x, y;
+  for (y = y0; y < y0 + h; y++)
+    for (x = x0; x < x0 + w; x++)
+      if (nd_get_pixel(s, x, y) != ND_RGB(0, 0, 0)) n++;
+  return n;
+}
+
+static void check_oblique_text(void) {
+  nd_surface_t s;
+  UINT32 upright[64 * 32];
+  UINT32 ink_u, ink_i;
+  INT32  fy, ly, lo_u, hi_u, lo_i, hi_i, y;
+  const INT32 ox = 4, oy = 4;
+
+  REQUIRE(nd_surface_create(&s, 64, 32) == 0);
+  /* 1. slant = 0 is exactly the upright drawing, byte for byte. A client
+   *    that sends the flag cleared must not see a different face. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1);
+  memcpy(upright, s.px, sizeof(upright));
+
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 0);
+  REQUIRE(memcmp(upright, s.px, sizeof(upright)) == 0);
+
+  /* Where the upright glyph starts: the cell has a margin above the cap
+   * height, so the first *inked* row is used rather than row 0. */
+  fy = -1;
+  for (y = oy; y < oy + 16 && fy < 0; y++) {
+    row_ink(&s, y, ox, ox + 32, &lo_u, &hi_u);
+    if (lo_u >= 0) fy = y;
+  }
+  REQUIRE(fy >= 0);
+  ink_u = ink_count(&s, ox, oy, 32, 16);
+
+  /* 2. The leaned run really leans: the same row moves right. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 1);
+  ink_i = ink_count(&s, ox, oy, 32, 16);
+  row_ink(&s, fy, ox, ox + 32, &lo_i, &hi_i);
+  REQUIRE(lo_i > lo_u);
+  REQUIRE(hi_i > hi_u);
+  /* ...and it leans far enough to be worth having: a one pixel offset reads
+   *    as the upright face in a screenshot, so require a real step. */
+  REQUIRE(lo_i >= lo_u + 2);
+
+  /* 3. The baseline stays put: "l" reaches the bottom of the cell, and the
+   *    last inked row must be the same row at the same place - a shift that
+   *    moved every row would have moved this one too. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text(&s, ox, oy, "l", ND_RGB(255, 255, 255), 1);
+  ly = -1;
+  for (y = oy + 15; y >= oy; y--) {
+    row_ink(&s, y, ox, ox + 32, &lo_u, &hi_u);
+    if (lo_u >= 0) {
+      ly = y;
+      break;
+    }
+  }
+  REQUIRE(ly >= 0);
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "l", ND_RGB(255, 255, 255), 1, 1);
+  row_ink(&s, ly, ox, ox + 32, &lo_i, &hi_i);
+  REQUIRE(lo_i == lo_u);
+  REQUIRE(hi_i == hi_u);
+
+  /* 4. Nothing is lost: a lean repaints the same coverage a pixel over, so
+   *    the ink count must stay within a sliver of the upright run. */
+  REQUIRE(ink_i + 8u >= ink_u);
+  REQUIRE(ink_i <= ink_u + 8u);
+
+  /* 5. The lean never runs past the overhang the WM books for it
+   *    (`height / ND_TEXT_SLANT_ROWS + 1`): at most (rows - 1) /
+   *    ND_TEXT_SLANT_ROWS pixels further right than the upright glyph
+   *    reaches, whatever face is loaded. A bigger shift gets clipped by the
+   *    damage rectangle on a partial repaint. */
+  {
+    INT32 hi_max = -1;
+
+    nd_clear(&s, ND_RGB(0, 0, 0));
+    nd_text(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1);
+    for (y = oy; y < oy + 16; y++) {
+      INT32 lo;
+      INT32 hi;
+      row_ink(&s, y, ox, ox + 40, &lo, &hi);
+      if (hi > hi_max) hi_max = hi;
+    }
+    REQUIRE(hi_max >= 0);
+    nd_clear(&s, ND_RGB(0, 0, 0));
+    nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 1);
+    hi_i = -1;
+    for (y = oy; y < oy + 16; y++) {
+      INT32 lo;
+      INT32 hi;
+      row_ink(&s, y, ox, ox + 40, &lo, &hi);
+      if (hi > hi_i) hi_i = hi;
+    }
+    REQUIRE(hi_i >= 0);
+    REQUIRE(hi_i <= hi_max + (INT32)(ND_CJK_H - 1u) / (INT32)ND_TEXT_SLANT_ROWS);
+  }
+
+  /* 6. Metrics are untouched: an italic page wraps exactly like an upright
+   *    one, or every already-rendered page would re-flow. */
+  REQUIRE(nd_text_width("italic", 1) == 6 * 6);
+  REQUIRE(nd_text_width("T", 1) == 6);
+
+  nd_surface_destroy(&s);
+}
+
 static void check_icons(nd_surface_t *s) {
   UINT32 kind;
   for (kind = NG_ICON_FILES; kind <= NG_ICON_VOLUME; kind++) {
@@ -539,6 +671,7 @@ int main(int argc, char **argv) {
   REQUIRE(ng_ctx_get() == NULL);
   REQUIRE(head == tail);
   check_metrics();
+  check_oblique_text();
   check_font_without_live_root();
   REQUIRE(nd_surface_create(&surface, 1024, 768) == 0);
   check_icons(&surface);

@@ -998,8 +998,13 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
       } else {
         const nwm_text_t *tx = &w->text[ti++];
 
-        nd_text(s, client.x + tx->x, client.y + tx->y, tx->text, tx->color,
-                (tx->scale != 0u) ? tx->scale : 1u);
+        if ((tx->flags & NWM_TEXT_ITALIC) != 0u) {
+          nd_text_slant(s, client.x + tx->x, client.y + tx->y, tx->text,
+                        tx->color, (tx->scale != 0u) ? tx->scale : 1u, 1u);
+        } else {
+          nd_text(s, client.x + tx->x, client.y + tx->y, tx->text, tx->color,
+                  (tx->scale != 0u) ? tx->scale : 1u);
+        }
       }
     }
   }
@@ -1606,8 +1611,15 @@ static void req_text(const ipc_msg_t *m) {
      * the antialiased edge. */
     {
       UINT32 sc = (t.scale != 0u) ? t.scale : 1u;
+      /* An oblique run leans right by up to a quarter of its cell height,
+       * so the damage rectangle has to carry that overhang or a partial
+       * repaint clips the top of the last letter in the run. */
+      UINT32 over = ((t.flags & NWM_TEXT_ITALIC) != 0u)
+                        ? (nd_text_height(t.text, sc) / ND_TEXT_SLANT_ROWS + 1u)
+                        : 0u;
       nd_rect_t b = nd_rect(t.x - 1, t.y - 1,
-                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2,
+                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2 +
+                                (INT32)over,
                             (INT32)nd_text_height(t.text, sc) + 2);
 
       w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;

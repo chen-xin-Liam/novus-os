@@ -9,9 +9,9 @@
 //!
 //! 这里只回答一个问题：这个标签给它的内容带上哪几个「强调位」。真正的绘制
 //! 仍由 browser 的 CssStyle 负责——粗体是同一串字再画一遍往右挪一个像素，
-//! 下划线与删除线是字形下面/腰部那一条一像素的线；斜体没有实现（字体没有
-//! 倾斜变体，硬拧会糊字），所以 `i` / `em` 在这里不置位，宁可当正文也不
-//! 假装斜了。
+//! 下划线与删除线是字形下面/腰部那一条一像素的线，斜体走 `nd_text_slant`
+//! （`graphics/nd_core.c`）：每一行字素按它离基线的距离往右错开，字宽与
+//! 折行宽度都不变，所以 `i` / `em` 只改画出来的样子，不改排版。
 //!
 //! 纯逻辑，宿主机用例 `scripts/browser-ua-selftest.rs` 编译的就是这份。
 
@@ -22,6 +22,8 @@ pub const UNDERLINE: u8 = 2;
 /// 删除线：字形腰部横穿一条一像素的线（`<del>` / `<s>` / `<strike>`）。
 /// 位置比下划线高，所以两者能同时出现（`<del><u>…`）。
 pub const STRIKE: u8 = 4;
+/// 斜体：`<i>` / `<em>` / `<cite>` / `<var>` / `<dfn>`。
+pub const ITALIC: u8 = 8;
 
 /// 一个标签的缺省强调位。未知标签、关闭标签（调用方只传名字）、
 /// `bogus` 之类一律返回 0。
@@ -30,7 +32,7 @@ pub fn flags(name: &[u8]) -> u8 {
     if name.len() == 2 && (name[0] | 0x20) == b'h' && (b'1'..=b'6').contains(&name[1]) {
         return BOLD;
     }
-    const TABLE: [(&[u8], u8); 9] = [
+    const TABLE: [(&[u8], u8); 14] = [
         (b"b", BOLD),
         (b"strong", BOLD),
         (b"th", BOLD),
@@ -44,6 +46,13 @@ pub fn flags(name: &[u8]) -> u8 {
         (b"del", STRIKE),
         (b"s", STRIKE),
         (b"strike", STRIKE),
+        /* 斜体：缺省样式表里 `<cite>`（作品名）、`<var>`（变量）、
+         * `<dfn>`（术语定义）与 `<i>` / `<em>` 同款。 */
+        (b"i", ITALIC),
+        (b"em", ITALIC),
+        (b"cite", ITALIC),
+        (b"var", ITALIC),
+        (b"dfn", ITALIC),
     ];
     for (t, bits) in TABLE {
         if eq_ci(name, t) {

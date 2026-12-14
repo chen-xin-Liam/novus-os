@@ -183,7 +183,11 @@ typedef struct {
 } nwm_shape_t;
 
 /* One text run. `scale` 1 is 5x7, 2 is double; coordinates are relative
- * to the client area, `len` is the number of bytes actually used. */
+ * to the client area, `len` is the number of bytes actually used.
+ *
+ * `flags` was padding until v1.4 and still reads as zero from any client
+ * that does not send it (the WM memsets the struct and copies what arrived),
+ * so an upright run needs no changes. */
 typedef struct {
   UINT32 win;
   INT16  x, y;
@@ -192,8 +196,12 @@ typedef struct {
   UINT32 color;
   char   text[NWM_TEXT_MAX];
   UINT16 seq;
-  UINT16 pad3;
+  UINT16 flags;
 } nwm_text_t;
+
+/* NWM_TEXT_ITALIC leans the glyphs (see nd_text_slant). Advances never
+ * change, so a client may mark any run without re-measuring its layout. */
+#define NWM_TEXT_ITALIC 0x0001u
 
 typedef struct {
   UINT32    win;

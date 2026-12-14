@@ -1133,6 +1133,9 @@ fn effective_style(apply: bool) -> u8 {
             if ua & html_ua::STRIKE != 0 {
                 st.strike = true;
             }
+            if ua & html_ua::ITALIC != 0 {
+                st.italic = true;
+            }
         }
         /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
          * 的标题和整页居中的站点全挤在左边。整条开元素栈都要看，因为它是
@@ -1444,11 +1447,13 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         } else {
             ui::text()
         };
-        x = paint(w, x, y, color, piece);
+        x = paint(w, x, y, color, piece, st.italic);
         if st.bold || li.is_some() {
             /* The face has no bold variant; a one-pixel second pass thickens
-             * the strokes without changing the wrap measurements. */
-            paint(w, x0 + 1, y, color, piece);
+             * the strokes without changing the wrap measurements. An italic
+             * run leans both passes by the same amount, so the thick stroke
+             * keeps the lean instead of turning into a smeared shadow. */
+            paint(w, x0 + 1, y, color, piece, st.italic);
         }
         if st.underline || li.is_some() {
             w.fill(x0, y + ui::px(13), wid.max(1), 1, color);
@@ -3338,8 +3343,10 @@ fn visible() -> usize {
  * painted in several ops, each cut on a character boundary. */
 const OP_BYTES: usize = 92;
 
-/* Paint `s` starting at (x, y) and return the x where the next run goes. */
-fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
+/* Paint `s` starting at (x, y) and return the x where the next run goes.
+ * `slant` leans the glyphs (italic); the advance it returns is the upright
+ * one, because the pitch of the face does not change when it leans. */
+fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
     let mut x = x;
     let mut rest = s;
 
@@ -3352,7 +3359,11 @@ fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
             break;
         }
         let part = &rest[..n];
-        w.text(x, y, color, part);
+        if slant {
+            w.text_slant(x, y, color, part);
+        } else {
+            w.text(x, y, color, part);
+        }
         x += ui::width(part).max(0);
         rest = &rest[n..];
     }
