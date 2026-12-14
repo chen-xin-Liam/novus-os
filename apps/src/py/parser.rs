@@ -635,7 +635,8 @@ impl<'a> Parser<'a> {
             self.error(b"expected 'in'");
             return core::ptr::null_mut();
         }
-        let iter = self.parse_expr();
+        /* `for k in a, b:` — the iterable is an expression list too. */
+        let iter = self.parse_expr_list();
         self.expect_punct(b':');
         self.expect_newline();
         let body = self.parse_suite();
@@ -778,7 +779,7 @@ impl<'a> Parser<'a> {
         if self.peek_kind() != TokenKind::Newline && self.peek_kind() != TokenKind::Dedent
            && self.peek_kind() != TokenKind::Eof
         {
-            val = self.parse_expr();
+            val = self.parse_expr_list();
         }
         let node = make::<ReturnNode>(self.arena, line);
         if node.is_null() { return core::ptr::null_mut(); }
@@ -1123,8 +1124,10 @@ impl<'a> Parser<'a> {
 
     fn parse_assign_or_expr(&mut self) -> *mut u8 {
         let line = self.cur().map(|t| t.line).unwrap_or(0);
-        /* Try parse_expr first */
-        let expr = self.parse_expr();
+        /* Try parse_expr_list first: on the left of `=` a comma list is an
+         * unpacking target (`a, b = ...`), and a bare `a, b` statement is a
+         * tuple. */
+        let expr = self.parse_expr_list();
         if expr.is_null() { return core::ptr::null_mut(); }
 
         /* Aug assign?  a += ...  */
@@ -1156,7 +1159,8 @@ impl<'a> Parser<'a> {
         /* Plain assignment?  target = ... */
         if self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {
             self.advance();
-            let mut rhs = self.parse_expr();
+            /* `x = 1, 2` is a tuple, not "x = 1 and the rest of the line". */
+            let mut rhs = self.parse_expr_list();
             if rhs.is_null() {
                 /* `x =` with nothing after the '=' used to build an Assign with
                  * a null value: the whole line was accepted. A missing
@@ -1177,7 +1181,7 @@ impl<'a> Parser<'a> {
             while self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {
                 if nt >= max_targets { return core::ptr::null_mut(); }
                 self.advance();
-                let next = self.parse_expr();
+                let next = self.parse_expr_list();
                 if next.is_null() { return core::ptr::null_mut(); }
                 unsafe { *targets.add(nt as usize) = rhs; }
                 nt += 1;
@@ -2043,6 +2047,46 @@ impl<'a> Parser<'a> {
         if node.is_null() { return core::ptr::null_mut(); }
         unsafe { (*node).value = v; }
         node as *mut u8
+    }
+
+    /// True at a point where a statement's expression list must stop: the end
+    /// of the line, or a `)`/`]`/`:`/`;` that belongs to the enclosing header.
+    fn at_expr_end(&self) -> bool {
+        let k = self.peek_kind();
+        if k == TokenKind::Newline || k == TokenKind::Dedent || k == TokenKind::Eof {
+            return true;
+        }
+        let t = self.peek_text();
+        t == b")" || t == b"]" || t == b"}" || t == b":" || t == b";"
+    }
+
+    /// Statement-level comma list: `return a, b`, `x = 1, 2`, `for k in a, b`,
+    /// and the target side of `a, b = ...`.
+    ///
+    /// parse_expr() stops at the comma, so the rest of the line stayed in the
+    /// token stream. `x = 1, 2` therefore bound x to 1 and the statement was
+    /// still accepted — half the line vanished without an error — and
+    /// `return a, b` truncated the module right there, which is why a function
+    /// returning a pair took the following statements with it.
+    fn parse_expr_list(&mut self) -> *mut u8 {
+        let line = self.cur().map(|t| t.line).unwrap_or(0);
+        let first = self.parse_expr();
+        if first.is_null() { return core::ptr::null_mut(); }
+        if !(self.peek_kind() == TokenKind::Operator && self.peek_text() == b",") {
+            return first;
+        }
+        let mut items = [core::ptr::null_mut::<u8>(); 16];
+        items[0] = first;
+        let mut n = 1usize;
+        while self.match_punct(b',') {
+            if self.at_expr_end() { break; }        /* trailing comma: `1,` */
+            let e = self.parse_expr();
+            if e.is_null() { return core::ptr::null_mut(); }
+            if n >= items.len() { return core::ptr::null_mut(); }
+            items[n] = e;
+            n += 1;
+        }
+        self.make_tuple(&items[..n], line)
     }
 
     fn make_tuple(&mut self, items: &[*mut u8], line: u16) -> *mut u8 {

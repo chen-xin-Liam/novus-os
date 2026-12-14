@@ -491,6 +491,16 @@ static inline PyObject **code_get_varnames(PyCode *code) {
     return code_get_names(code) + code->nnames;
 }
 
+/* co_cellvars then co_freevars: the locals of this code object that a nested
+ * function captured, and the names it takes from the frame that created it. */
+static inline PyObject **code_get_cellnames(PyCode *code) {
+    return code_get_varnames(code) + code->nvarnames;
+}
+
+static inline PyObject **code_get_freenames(PyCode *code) {
+    return code_get_cellnames(code) + code->ncellvars;
+}
+
 /* -------------------------------------------------------------------------
  * Frame stack (up to PY_FRAME_DEPTH nested calls) and global state
  * ------------------------------------------------------------------------- */
@@ -504,6 +514,8 @@ static PyObject *g_default_builtins;
 /* -------------------------------------------------------------------------
  * Frame creation, push / pop on the operand stack
  * ------------------------------------------------------------------------- */
+
+static int vm_frame_cells_init(PyFrame *f);
 
 static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtins) {
     if (g_frame_top >= PY_FRAME_DEPTH) {
@@ -532,6 +544,14 @@ static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtin
     f->jump_target = 0;
     f->jump_set = 0;
     f->ns       = 0;
+    f->closure  = 0;
+    for (int i = 0; i < PY_LOCAL_SIZE; i++) f->cells[i] = 0;
+    /* Locals that a nested def captures need a cell from the start. Done here
+     * so no caller can forget it; a code object without cells hits n == 0. */
+    if (vm_frame_cells_init(f) < 0) {
+        g_frame_top--;
+        return 0;
+    }
     return f;
 }
 
@@ -550,6 +570,115 @@ static void vm_push(PyFrame *f, PyObject *o) {
 static PyObject *vm_pop(PyFrame *f) {
     if (f->sp == 0) return 0;
     return f->stack[--f->sp];
+}
+
+/* -------------------------------------------------------------------------
+ * Cells and closures
+ *
+ * A local that a nested `def` / `class` reads must outlive the frame that binds
+ * it, so it cannot stay in locals[]. Those locals are *cells*: a one-slot list
+ * (`len == 0` means "not bound yet"). The defining frame keeps one per
+ * co_cellvars entry, the nested code object lists the name in co_freevars and
+ * reaches the very same list through the closure tuple it was created with.
+ * Before this the compiler emitted a stub for `nonlocal` and every nested
+ * function read an outer local as a global — NameError at run time.
+ * ------------------------------------------------------------------------- */
+
+static PyObject *cell_new(void) {
+    return py_list_new();
+}
+
+static PyObject *cell_get(PyObject *cell) {
+    PyList *l = (PyList *)cell;
+    if (!l || l->len == 0) return 0;
+    return l->items[0];
+}
+
+static void cell_set(PyObject *cell, PyObject *v) {
+    PyList *l = (PyList *)cell;
+    if (!l) return;
+    if (l->len == 0) py_list_append(l, v ? v : py_none());
+    else l->items[0] = v ? v : py_none();
+}
+
+static void cell_clear(PyObject *cell) {
+    PyList *l = (PyList *)cell;
+    if (l) l->len = 0;
+}
+
+/* Create the frame's own cells (co_cellvars). Values stay unbound until the
+ * caller has copied the arguments in — see vm_frame_cells_bind(). */
+static int vm_frame_cells_init(PyFrame *f) {
+    PyCode *c = f->code;
+    uint16_t n = c ? c->ncellvars : 0;
+    if (n > PY_LOCAL_SIZE) n = PY_LOCAL_SIZE;
+    for (uint16_t i = 0; i < n; i++) {
+        f->cells[i] = cell_new();
+        if (!f->cells[i]) return -1;
+    }
+    return 0;
+}
+
+/* A parameter that a nested function captured is bound by the caller into
+ * locals[i]; move that value into the cell so both views agree (all bytecode
+ * accesses to a captured local were rewritten to the DEREF opcodes). */
+static void vm_frame_cells_bind(PyFrame *f) {
+    PyCode *c = f->code;
+    uint16_t n = c ? c->ncellvars : 0;
+    if (n > PY_LOCAL_SIZE) n = PY_LOCAL_SIZE;
+    PyObject **cn = code_get_cellnames(c);
+    PyObject **vn = code_get_varnames(c);
+    for (uint16_t i = 0; i < n; i++) {
+        if (!f->cells[i] || !cn[i]) continue;
+        for (uint16_t j = 0; j < c->nvarnames && j < PY_LOCAL_SIZE; j++) {
+            if (vn[j] && py_eq(vn[j], cn[i])) {
+                if (f->locals[j]) cell_set(f->cells[i], f->locals[j]);
+                break;
+            }
+        }
+    }
+}
+
+/* Resolve a name to the cell behind it: this frame's own cell first, then the
+ * closure tuple the enclosing frame handed in. */
+static PyObject *vm_cell_by_name(PyFrame *f, PyStr *name) {
+    PyCode *c = f->code;
+    if (!c || !name) return 0;
+    PyObject **cn = code_get_cellnames(c);
+    uint16_t nc = c->ncellvars;
+    if (nc > PY_LOCAL_SIZE) nc = PY_LOCAL_SIZE;
+    for (uint16_t i = 0; i < nc; i++) {
+        if (cn[i] && py_eq(cn[i], (PyObject *)name)) return f->cells[i];
+    }
+    PyObject **fn = code_get_freenames(c);
+    for (uint16_t i = 0; i < c->nfreevars; i++) {
+        if (!fn[i] || !py_eq(fn[i], (PyObject *)name)) continue;
+        PyTuple *cl = (PyTuple *)f->closure;
+        if (!cl || i >= cl->len) return 0;
+        return cl->items[i];
+    }
+    return 0;
+}
+
+/* Build the closure tuple a nested code object needs, using the cells of the
+ * frame that is about to create it. Returns NULL on success-with-no-closure and
+ * also on failure; `missing` tells the two apart (it names the free variable
+ * that no enclosing frame had bound). */
+static PyObject *vm_build_closure(PyFrame *f, PyCode *child, PyStr **missing) {
+    if (missing) *missing = 0;
+    if (!child || child->nfreevars == 0) return 0;
+    uint16_t n = child->nfreevars;
+    if (n > PY_LOCAL_SIZE) n = PY_LOCAL_SIZE;
+    PyObject *items[PY_LOCAL_SIZE];
+    PyObject **fn = code_get_freenames(child);
+    for (uint16_t i = 0; i < n; i++) {
+        items[i] = vm_cell_by_name(f, (PyStr *)fn[i]);
+        if (!items[i]) {
+            if (missing) *missing = (PyStr *)fn[i];
+            return 0;
+        }
+    }
+    return py_tuple_new(items, n);
 }
 
 /* -------------------------------------------------------------------------
@@ -1083,6 +1212,7 @@ static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t na
 
     PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
     if (!f) return 0;
+    f->closure = fn->closure;   /* cells taken from the defining frame, if any */
     for (uint16_t i = 0; i < np; i++) f->locals[i] = args[i];
     for (uint16_t k = 0; k < nkw; k++) {
         for (uint16_t i = 0; i < np; i++) {
@@ -1107,6 +1237,9 @@ static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t na
         }
         f->locals[callee->kwarg] = (PyObject *)d;
     }
+    /* A parameter that a nested def captures was bound into locals[] above;
+     * move it into its cell before any bytecode runs. */
+    vm_frame_cells_bind(f);
     g_call_result = 0;
     (void)py_vm_run_frame(f);
     g_frame_top--;
@@ -1995,6 +2128,16 @@ static uint32_t msg_append_bytes(char *buf, uint32_t n, uint32_t cap,
     return n;
 }
 
+/* Decimal digits for a small unsigned value, appended into a message buffer. */
+static uint32_t msg_append_uint(char *buf, uint32_t n, uint32_t cap, uint32_t v) {
+    char tmp[12];
+    uint32_t k = 0;
+    if (v == 0) tmp[k++] = '0';
+    while (v > 0 && k < sizeof(tmp)) { tmp[k++] = (char)('0' + (v % 10)); v /= 10; }
+    while (k > 0 && n < cap) buf[n++] = tmp[--k];
+    return n;
+}
+
 static void vm_raise_attr_error(PyFrame *f, PyObject *o, PyStr *name) {
     char buf[192];
     uint32_t n = 0;
@@ -2091,6 +2234,83 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         case OP_STORE_FAST:   f->locals[arg] = vm_pop(f); break;
         case OP_DELETE_FAST:  f->locals[arg] = 0; break;
+
+        /* Closure access. The operand is a name index (see the compiler's
+         * rewrite_cells): the cell is looked up by name so a local that turns
+         * out to be captured after its first use still resolves. */
+        case OP_LOAD_DEREF: {
+            PyStr *name = (PyStr *)code_get_names(f->code)[arg];
+            PyObject *cell = vm_cell_by_name(f, name);
+            if (!cell) { vm_raise_name_error(f, name); break; }
+            PyObject *v = cell_get(cell);
+            if (!v) { vm_raise_name_error(f, name); break; }
+            vm_push(f, v);
+            break;
+        }
+        case OP_STORE_DEREF: {
+            PyStr *name = (PyStr *)code_get_names(f->code)[arg];
+            PyObject *cell = vm_cell_by_name(f, name);
+            PyObject *v = vm_pop(f);
+            if (!cell) { vm_raise_name_error(f, name); break; }
+            cell_set(cell, v);
+            break;
+        }
+        case OP_DELETE_DEREF: {
+            PyStr *name = (PyStr *)code_get_names(f->code)[arg];
+            PyObject *cell = vm_cell_by_name(f, name);
+            if (!cell || !cell_get(cell)) { vm_raise_name_error(f, name); break; }
+            cell_clear(cell);
+            break;
+        }
+        case OP_UNPACK_SEQUENCE: {
+            /* Target side of `a, b = ...` / `for k, v in ...`: pull `arg`
+             * elements out of the sequence on top of the stack and push them
+             * back in reverse, so the stores that follow (emitted left to
+             * right) pop the left-hand element first. */
+            PyObject *seq = vm_pop(f);
+            PyObject **items = 0;
+            uint16_t len = 0;
+            if (seq && seq->kind == PY_TUPLE) {
+                items = ((PyTuple *)seq)->items;
+                len = ((PyTuple *)seq)->len;
+            } else if (seq && seq->kind == PY_LIST) {
+                items = ((PyList *)seq)->items;
+                len = ((PyList *)seq)->len;
+            } else {
+                /* CPython: "cannot unpack non-iterable int object". */
+                char tbuf[96];
+                uint32_t tn_len = 0;
+                const char *tn = "NoneType";
+                uint32_t tlen = 8;
+                if (seq) py_type_name(seq, &tn, &tlen);
+                tn_len = msg_append(tbuf, tn_len, sizeof(tbuf), "cannot unpack non-iterable ", 27);
+                tn_len = msg_append_bytes(tbuf, tn_len, sizeof(tbuf), (const uint8_t *)tn, tlen, 40);
+                tn_len = msg_append(tbuf, tn_len, sizeof(tbuf), " object", 7);
+                vm_raise_msg(f, "TypeError", 9,
+                             (PyStr *)py_str_new((const uint8_t *)tbuf, (uint16_t)tn_len));
+                break;
+            }
+            if (len != arg) {
+                /* CPython wording: "not enough values to unpack (expected 3,
+                 * got 2)" — the shape matters when a program prints the
+                 * message. */
+                char buf[64];
+                uint16_t n = 0;
+                const char *head = len < arg ? "not enough values to unpack" : "too many values to unpack";
+                n = str_len(head);
+                for (uint16_t i = 0; i < n; i++) buf[i] = head[i];
+                n = (uint16_t)msg_append(buf, n, sizeof(buf), " (expected ", 11);
+                n = msg_append_uint(buf, n, sizeof(buf), arg);
+                n = (uint16_t)msg_append(buf, n, sizeof(buf), ", got ", 6);
+                n = msg_append_uint(buf, n, sizeof(buf), len);
+                n = (uint16_t)msg_append(buf, n, sizeof(buf), ")", 1);
+                vm_raise_msg(f, "ValueError", 10,
+                             (PyStr *)py_str_new((const uint8_t *)buf, n));
+                break;
+            }
+            for (int i = (int)arg - 1; i >= 0; i--) vm_push(f, items[i]);
+            break;
+        }
 
         case OP_LOAD_GLOBAL: {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
@@ -2533,6 +2753,13 @@ static int32_t py_vm_run_frame(PyFrame *f) {
                 break;
             }
             PyObject *func = py_function_new((PyCode *)code_obj, f->globals);
+            if (!func) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            /* Take the cells this body needs from the frame that defines it.
+             * Without this a nested def could not see an enclosing local. */
+            PyStr *missing = 0;
+            PyObject *closure = vm_build_closure(f, (PyCode *)code_obj, &missing);
+            if (missing) { vm_raise_name_error(f, missing); break; }
+            if (closure) ((PyFunction *)func)->closure = closure;
             vm_push(f, func);
             break;
         }
@@ -2565,6 +2792,12 @@ static int32_t py_vm_run_frame(PyFrame *f) {
 
             PyDict *ns = (PyDict *)py_dict_new();
             if (!ns) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            /* The body may read an enclosing function's locals
+             * (`def make(n): class L: tag = n`), so it needs a closure too. */
+            PyStr *cmissing = 0;
+            PyObject *cclosure = (body && body->kind == PY_CODE)
+                               ? vm_build_closure(f, (PyCode *)body, &cmissing) : 0;
+            if (cmissing) { vm_raise_name_error(f, cmissing); break; }
             if (body && body->kind == PY_CODE) {
                 PyFrame *bf = vm_make_frame((PyCode *)body, f->globals, f->builtins);
                 if (!bf) {                               /* frame stack exhausted */
@@ -2572,6 +2805,7 @@ static int32_t py_vm_run_frame(PyFrame *f) {
                     break;
                 }
                 bf->ns = (PyObject *)ns;
+                bf->closure = cclosure;
                 g_call_result = 0;
                 py_vm_run_frame(bf);
                 g_frame_top--;
@@ -2765,6 +2999,7 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
     code->nnames     = 0;
     code->nvarnames  = 0;
     code->ncellvars  = 0;
+    code->nfreevars  = 0;
     code->nargs      = 0;
     code->vararg     = 0xFFFF;
     code->kwarg      = 0xFFFF;
@@ -2794,10 +3029,14 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
  * Layout (little endian, same as compiler::build_code_obj):
  *   [bc_len u32][nconsts u16][nnames u16][nvarnames u16][nargs u16]
  *   [vararg u16][kwarg u16]   — local slots for `*args` / `**kwargs`, 0xFFFF = none
+ *   [ncellvars u16][nfreevars u16]   — closure: captured locals / names taken
+ *                                      from the enclosing frame
  *   [bytecode]
  *   [consts: tag u8 + payload]  tag 0=None 1=False 2=True 3=i64 4=f64 5=str(len u16 + bytes)
- *   [names: (data ptr u64, len u16)]  — pointers are arena addresses of the text
+ *   [names: (len u16 + bytes)]  — serialised text, not pointers
  *   [varnames: same]
+ *   [cellnames: same]
+ *   [freenames: same]
  *
  * py_vm_exec only copies raw bytecode, so every LOAD_CONST read consts[0] out
  * of zeroed arena memory and every LOAD_NAME/STORE_NAME cast a raw UTF-8
@@ -2860,7 +3099,7 @@ static uint32_t text_table_span(const uint8_t *p, const uint8_t *end, uint16_t c
  * nested blobs inside their parent's constant table (tag 6), so this is called
  * recursively — `depth` keeps a hostile/corrupt blob from recursing forever. */
 static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth) {
-    if (!blob || blob_len < 16 || depth > 8) return 0;
+    if (!blob || blob_len < 20 || depth > 8) return 0;
     uint32_t bc_len   = rd_u32(blob);
     uint16_t nconsts  = rd_u16(blob + 4);
     uint16_t nnames   = rd_u16(blob + 6);
@@ -2868,14 +3107,18 @@ static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth)
     uint16_t nargs    = rd_u16(blob + 10);
     uint16_t vararg   = rd_u16(blob + 12);
     uint16_t kwarg    = rd_u16(blob + 14);
+    uint16_t ncell    = rd_u16(blob + 16);
+    uint16_t nfree    = rd_u16(blob + 18);
 
     /* A signature's `*args` / `**kwargs` slot is the varname index the packer
      * writes; anything else would address a local this code cannot have. */
     if (vararg != 0xFFFF && vararg >= nvarnames) return 0;
     if (kwarg != 0xFFFF && kwarg >= nvarnames) return 0;
+    /* A frame only has PY_LOCAL_SIZE cells; a blob claiming more is corrupt. */
+    if (ncell > PY_LOCAL_SIZE) return 0;
 
     const uint8_t *end = blob + blob_len;
-    const uint8_t *const_tab = blob + 16 + bc_len;
+    const uint8_t *const_tab = blob + 20 + bc_len;
     if (const_tab > end) return 0;
     uint32_t consts_bytes = consts_span(const_tab, end, nconsts);
     if (nconsts && consts_bytes == 0) return 0;
@@ -2886,8 +3129,15 @@ static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth)
     uint32_t vars_bytes = text_table_span(var_tab, end, nvarnames);
     if (nvarnames && vars_bytes == 0) return 0;
     (void)vars_bytes;
+    const uint8_t *cell_tab = var_tab + vars_bytes;
+    uint32_t cell_bytes = text_table_span(cell_tab, end, ncell);
+    if (ncell && cell_bytes == 0) return 0;
+    const uint8_t *free_tab = cell_tab + cell_bytes;
+    uint32_t free_bytes = text_table_span(free_tab, end, nfree);
+    if (nfree && free_bytes == 0) return 0;
+    (void)free_bytes;
 
-    uint32_t slots = (uint32_t)nconsts + nnames + nvarnames;
+    uint32_t slots = (uint32_t)nconsts + nnames + nvarnames + ncell + nfree;
     PyCode *code = (PyCode *)py_arena_alloc(sizeof(PyCode) + bc_len + slots * sizeof(PyObject *), 8);
     if (!code) return 0;
     code->ob.kind   = PY_CODE;
@@ -2895,13 +3145,14 @@ static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth)
     code->nconsts   = nconsts;
     code->nnames    = nnames;
     code->nvarnames = nvarnames;
-    code->ncellvars = 0;
+    code->ncellvars = ncell;
+    code->nfreevars = nfree;
     code->nargs     = nargs;
     code->vararg    = vararg;
     code->kwarg     = kwarg;
 
     uint8_t *bc_dst = (uint8_t *)(code + 1);
-    for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[16 + i];
+    for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[20 + i];
 
     PyObject **cst = code_get_consts(code);
     const uint8_t *cur = const_tab;
@@ -2966,6 +3217,24 @@ static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth)
         vns[i] = py_str_new(cur, l);
         cur += l;
         if (!vns[i]) return 0;
+    }
+    PyObject **cns = code_get_cellnames(code);
+    cur = cell_tab;
+    for (uint16_t i = 0; i < ncell; i++) {
+        uint16_t l = rd_u16(cur);
+        cur += 2;
+        cns[i] = py_str_new(cur, l);
+        cur += l;
+        if (!cns[i]) return 0;
+    }
+    PyObject **fns = code_get_freenames(code);
+    cur = free_tab;
+    for (uint16_t i = 0; i < nfree; i++) {
+        uint16_t l = rd_u16(cur);
+        cur += 2;
+        fns[i] = py_str_new(cur, l);
+        cur += l;
+        if (!fns[i]) return 0;
     }
     return code;
 }

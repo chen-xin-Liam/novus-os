@@ -168,11 +168,13 @@ typedef struct {
     uint16_t   nconsts;      /* len of co_consts */
     uint16_t   nnames;       /* len of co_names */
     uint16_t   nvarnames;    /* len of co_varnames */
-    uint16_t   ncellvars;    /* len of co_cellvars (closure) */
+    uint16_t   ncellvars;    /* len of co_cellvars (locals captured by a nested def) */
+    uint16_t   nfreevars;    /* len of co_freevars (names taken from the enclosing frame) */
     uint16_t   nargs;        /* positional parameter count (0 for module code) */
     uint16_t   vararg;       /* local slot for `*args`, 0xFFFF = signature has none */
     uint16_t   kwarg;        /* local slot for `**kwargs`, 0xFFFF = signature has none */
-    /* Followed by: bytecode bytes, then consts[], names[], varnames[] ptrs */
+    /* Followed by: bytecode bytes, then consts[], names[], varnames[],
+     * cellnames[] and freenames[] pointer arrays (see code_get_* in vm.c). */
 } PyCode;
 
 /* Function object (user-defined) */
@@ -419,6 +421,13 @@ typedef enum {
      * keys, whereas a call argument may name a parameter twice only as an
      * error. Stack: [dict, mapping] → [dict]. */
     OP_DICT_UPDATE      = 0x54,
+    /* `del x` for a captured variable. A cell that is already empty stays
+     * empty (deleting twice is a NameError, like CPython). */
+    OP_DELETE_DEREF     = 0x55,
+    /* Unpacking store (`a, b = ...`, `for k, v in ...`): arg is the element
+     * count; pops one sequence and pushes its items in reverse so the stores
+     * that follow pop them left to right. Length mismatch is a ValueError. */
+    OP_UNPACK_SEQUENCE  = 0x56,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */
@@ -463,6 +472,14 @@ typedef struct {
      * RERAISE resumes the jump instead of returning or re-raising. */
     uint16_t    jump_target;
     uint8_t     jump_set;
+    /* Closure support. A local that a nested `def` / `class` reads cannot live
+     * in locals[]: the defining frame is gone by the time the inner function
+     * runs. Those locals are "cells" — one-slot lists shared by every frame
+     * that captured them (see vm.c). `cells[]` is indexed like co_cellvars,
+     * `closure` is the tuple handed in by the enclosing frame and is indexed
+     * like co_freevars. */
+    PyObject   *closure;
+    PyObject   *cells[PY_LOCAL_SIZE];
     /* Class body namespace. A `class` body is its own code object, and its
      * assignments must land in a fresh dict instead of the module globals —
      * LOAD_NAME / STORE_NAME / DELETE_NAME talk to this when it is set. */

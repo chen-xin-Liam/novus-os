@@ -135,6 +135,25 @@ pub struct Compiler<'a> {
     bc: [u8; MAX_CODE_BYTES],
     bc_len: usize,
 
+    /// Enclosing scope compiler (NULL at module level). A raw pointer for the
+    /// same reason as `arena`: a `def` body is compiled by a second compiler
+    /// while the enclosing one is still alive, and the inner one has to be able
+    /// to ask "is this name bound in some enclosing function?" and to tell it
+    /// "that local of yours is captured". Without this every nested function
+    /// read an outer local as a global, i.e. NameError at run time.
+    parent: *mut Compiler<'a>,
+    /// Names this code object takes from the enclosing frame (co_freevars).
+    free_names: [*const u8; MAX_VARNAMES],
+    free_lens: [u16; MAX_VARNAMES],
+    n_free: usize,
+    /// Locals of this code object that a nested `def` / `class` reads
+    /// (co_cellvars). Their bytecode is rewritten to the DEREF opcodes once
+    /// the whole body has been compiled — a nested `def` can appear after the
+    /// first use of the variable, so the set is only complete at the end.
+    cell_names: [*const u8; MAX_VARNAMES],
+    cell_lens: [u16; MAX_VARNAMES],
+    n_cells: usize,
+
     /* scope — collected from `global x` / `nonlocal x` / function def args */
     global_names: [*const u8; MAX_VARNAMES],
     global_lens: [u16; MAX_VARNAMES],
@@ -187,6 +206,13 @@ impl<'a> Compiler<'a> {
             _lt: core::marker::PhantomData,
             bc: [0u8; MAX_CODE_BYTES],
             bc_len: 0,
+            parent: core::ptr::null_mut(),
+            free_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            free_lens: [0u16; MAX_VARNAMES],
+            n_free: 0,
+            cell_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            cell_lens: [0u16; MAX_VARNAMES],
+            n_cells: 0,
             global_names: [core::ptr::null_mut(); MAX_VARNAMES],
             global_lens: [0u16; MAX_VARNAMES],
             n_globals: 0,
@@ -223,6 +249,13 @@ impl<'a> Compiler<'a> {
             _lt: core::marker::PhantomData,
             bc: [0u8; MAX_CODE_BYTES],
             bc_len: 0,
+            parent: core::ptr::null_mut(),
+            free_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            free_lens: [0u16; MAX_VARNAMES],
+            n_free: 0,
+            cell_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            cell_lens: [0u16; MAX_VARNAMES],
+            n_cells: 0,
             global_names: [core::ptr::null_mut(); MAX_VARNAMES],
             global_lens: [0u16; MAX_VARNAMES],
             n_globals: 0,
@@ -262,6 +295,8 @@ impl<'a> Compiler<'a> {
         self.n_consts = 0;
         self.n_jumps = 0;
         self.nblocks = 0;
+        self.n_free = 0;
+        self.n_cells = 0;
         self.vararg_idx = 0xFFFF;
         self.kwarg_idx = 0xFFFF;
     }
@@ -663,6 +698,8 @@ impl<'a> Compiler<'a> {
     unsafe fn compile_function_body(&mut self, fd: *const FunctionDefNode) -> ConstVal {
         let mut sub = unsafe { Compiler::new_nested(self.arena) };
         sub.in_function = true;
+        /* Enclosing scope for closure lookup; see Compiler::parent. */
+        sub.parent = self as *mut Compiler;
         sub.nargs = unsafe { (*fd).nargs };
         for i in 0..self.nargs_of(fd) {
             let name = unsafe { *(*fd).args_names.add(i) };
@@ -698,6 +735,9 @@ impl<'a> Compiler<'a> {
         sub.emit(OP_LOAD_CONST, none);
         sub.emit(OP_RETURN_VALUE, 0);
         sub.fixup_jumps();
+        /* Locals now known to be captured (their cells were requested while
+         * the nested defs above were compiled) have to go through DEREF. */
+        sub.rewrite_cells();
         let total = sub.blob_len() as u32;
         let code = sub.build_code_obj();
         if code.is_null() || sub.had_error {
@@ -716,6 +756,10 @@ impl<'a> Compiler<'a> {
     unsafe fn compile_class_body(&mut self, cd: *const ClassDefNode) -> ConstVal {
         let mut sub = unsafe { Compiler::new_nested(self.arena) };
         sub.in_function = false;
+        /* A class body is its own scope but not a function scope: it can still
+         * read the enclosing function's locals (`def make(n): class L: tag =
+         * n`), which is what co_freevars is for. */
+        sub.parent = self as *mut Compiler;
         /* Names must be interned before they are referenced: name_index() is a
          * pointer lookup that answers 0 for anything missing, i.e. names[0]. */
         for i in 0..unsafe { (*cd).nbody } as usize {
@@ -728,6 +772,7 @@ impl<'a> Compiler<'a> {
         sub.emit(OP_LOAD_CONST, none);
         sub.emit(OP_RETURN_VALUE, 0);
         sub.fixup_jumps();
+        sub.rewrite_cells();
         let total = sub.blob_len() as u32;
         let code = sub.build_code_obj();
         if code.is_null() || sub.had_error {
@@ -775,6 +820,105 @@ impl<'a> Compiler<'a> {
             if name_eq(self.nonlocal_names[i], self.nonlocal_lens[i], p, len) { return true; }
         }
         false
+    }
+
+    /* ================================================================
+     * Closures — cells (co_cellvars) and free variables (co_freevars)
+     *
+     * A local of a function is only allowed to live in `locals[]` when nothing
+     * nested reads it: that array dies with the frame. Every local that a
+     * nested `def` / `class` body reads becomes a *cell* — a one-slot list the
+     * nested function keeps a pointer to — and the nested code object lists the
+     * name in co_freevars. The frame then resolves it through its own cells or
+     * the closure tuple it was called with.
+     * ================================================================ */
+
+    fn has_free(&self, p: *const u8, len: u16) -> bool {
+        for i in 0..self.n_free {
+            if name_eq(self.free_names[i], self.free_lens[i], p, len) { return true; }
+        }
+        false
+    }
+
+    fn has_cell(&self, p: *const u8, len: u16) -> bool {
+        for i in 0..self.n_cells {
+            if name_eq(self.cell_names[i], self.cell_lens[i], p, len) { return true; }
+        }
+        false
+    }
+
+    /// Record a name this code object takes from an enclosing frame, and tell
+    /// the enclosing scopes about it so the name turns into a cell where it is
+    /// actually bound.
+    unsafe fn register_free(&mut self, p: *const u8, len: u16) {
+        if !self.has_free(p, len) && self.n_free < MAX_VARNAMES {
+            self.free_names[self.n_free] = p;
+            self.free_lens[self.n_free] = len;
+            self.n_free += 1;
+        }
+        if self.parent.is_null() { return; }
+        let par = &mut *self.parent;
+        if par.find_varname(p, len).is_some() {
+            /* Bound right here in the enclosing function: it has to live in a
+             * cell from now on. */
+            par.add_cell(p, len);
+        } else if par.has_free(p, len) {
+            /* Already propagated by an earlier nested def. */
+        } else if par.enclosing_has(p, len) {
+            /* Bound one more level up — pass the request along. */
+            par.register_free(p, len);
+        }
+        /* Otherwise it is a global / builtin: LOAD_GLOBAL handles it. */
+    }
+
+    fn add_cell(&mut self, p: *const u8, len: u16) {
+        if p.is_null() || self.has_cell(p, len) || self.n_cells >= MAX_VARNAMES { return; }
+        self.cell_names[self.n_cells] = p;
+        self.cell_lens[self.n_cells] = len;
+        self.n_cells += 1;
+    }
+
+    /// Is `name` bound by some enclosing *function* scope? Module scope is not
+    /// asked: a module binding is a global, i.e. LOAD_GLOBAL.
+    fn enclosing_has(&self, p: *const u8, len: u16) -> bool {
+        let mut sc: *const Compiler = self.parent;
+        while !sc.is_null() {
+            let c = unsafe { &*sc };
+            if c.find_varname(p, len).is_some() { return true; }
+            if c.has_free(p, len) { return true; }
+            sc = c.parent;
+        }
+        false
+    }
+
+    /// Rewrite FAST opcodes on captured locals into the DEREF ones. Runs after
+    /// the body is compiled because a `def` that captures a variable may come
+    /// after the statement that first used it. The DEREF operand is a *name*
+    /// index, not a slot: the runtime resolves cells by name, which keeps the
+    /// compiler from having to renumber every emitted instruction when a cell
+    /// is discovered late.
+    fn rewrite_cells(&mut self) {
+        if self.n_cells == 0 { return; }
+        let mut off = 0usize;
+        while off + 3 <= self.bc_len {
+            let op = self.bc[off];
+            if op == OP_LOAD_FAST || op == OP_STORE_FAST || op == OP_DELETE_FAST {
+                let arg = (self.bc[off + 1] as usize) | ((self.bc[off + 2] as usize) << 8);
+                if arg < self.n_varnames {
+                    let (p, len) = (self.varnames[arg], self.varname_lens[arg]);
+                    if self.has_cell(p, len) {
+                        self.add_name(p, len);
+                        let ni = self.name_index(p);
+                        self.bc[off] = if op == OP_LOAD_FAST { OP_LOAD_DEREF }
+                                       else if op == OP_STORE_FAST { OP_STORE_DEREF }
+                                       else { OP_DELETE_DEREF };
+                        self.bc[off + 1] = (ni & 0xFF) as u8;
+                        self.bc[off + 2] = ((ni >> 8) & 0xFF) as u8;
+                    }
+                }
+            }
+            off += 3;
+        }
     }
 
     /* ================================================================
@@ -1340,9 +1484,20 @@ impl<'a> Compiler<'a> {
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name, (*id).len) { self.emit(OP_LOAD_GLOBAL, self.name_index(name)); }
-                else if self.is_nonlocal(name, (*id).len) { self.emit(OP_LOAD_DEREF, 0); }
+                else if self.is_nonlocal(name, (*id).len) {
+                    /* `nonlocal x` — the binding lives in an enclosing function,
+                     * so it is a free variable by definition. */
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_LOAD_DEREF, self.name_index(name));
+                }
                 else if let Some(idx) = self.find_varname(name, (*id).len) {
                     self.emit(OP_LOAD_FAST, idx);
+                } else if self.enclosing_has(name, (*id).len) {
+                    /* Bound in an enclosing function → co_freevars. Before this
+                     * a nested `def` reading an outer local compiled to
+                     * LOAD_GLOBAL and raised NameError at run time. */
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_LOAD_DEREF, self.name_index(name));
                 } else if self.in_function {
                     /* Not bound in this function → globals dict, then builtins.
                      * LOAD_NAME would have been silently "correct" only as long
@@ -1628,9 +1783,18 @@ impl<'a> Compiler<'a> {
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name, (*id).len) { self.emit(OP_STORE_GLOBAL, self.name_index(name)); }
-                else if self.is_nonlocal(name, (*id).len) { self.emit(OP_STORE_DEREF, 0); }
+                else if self.is_nonlocal(name, (*id).len) {
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_STORE_DEREF, self.name_index(name));
+                }
                 else if let Some(idx) = self.find_varname(name, (*id).len) {
                     self.emit(OP_STORE_FAST, idx);
+                } else if self.enclosing_has(name, (*id).len) {
+                    /* Only reachable for a class body: a plain assignment in a
+                     * function body is a local (find_varname above). CPython
+                     * treats `class C: x = <outer local>` the same way. */
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_STORE_DEREF, self.name_index(name));
                 } else if self.in_function {
                     self.emit(OP_STORE_GLOBAL, self.name_index(name));
                 } else {
@@ -1658,6 +1822,32 @@ impl<'a> Compiler<'a> {
                 self.emit(OP_ROT_THREE, 0);
                 self.emit(OP_STORE_SUBSCR, 0);
             }
+            AstKind::TupleNode | AstKind::ListNode => {
+                /* Unpacking target: `a, b = ...` and `for k, v in ...`.
+                 * compile_store had no branch here at all, so the tuple target
+                 * was compiled as an expression and thrown away: `a, b = 1, 2`
+                 * left both names unbound and `for k, v in pairs:` walked the
+                 * loop with no k/v. UNPACK_SEQUENCE pushes the elements in
+                 * reverse so the stores below pop them left to right. */
+                let t = node as *const TupleNode;
+                let n = (*t).n;
+                let mut starred = false;
+                for i in 0..n as usize {
+                    let e = unsafe { *(*t).elts.add(i) };
+                    if !e.is_null() && unsafe { kind_of(e) } == AstKind::Starred { starred = true; }
+                }
+                if starred {
+                    /* `a, *rest = ...` needs a rest-list allocator the VM does
+                     * not have yet; refuse instead of binding wrong names. */
+                    self.had_error = true;
+                    return;
+                }
+                self.emit(OP_UNPACK_SEQUENCE, n);
+                for i in 0..n as usize {
+                    let e = unsafe { *(*t).elts.add(i) };
+                    self.compile_store(e);
+                }
+            }
             _ => {}
         }
     }
@@ -1671,8 +1861,15 @@ impl<'a> Compiler<'a> {
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
                 if self.is_global(name, (*id).len) { self.emit(OP_DELETE_GLOBAL, self.name_index(name)); }
+                else if self.is_nonlocal(name, (*id).len) {
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_DELETE_DEREF, self.name_index(name));
+                }
                 else if let Some(idx) = self.find_varname(name, (*id).len) {
                     self.emit(OP_DELETE_FAST, idx);
+                } else if self.enclosing_has(name, (*id).len) {
+                    self.register_free(name, (*id).len);
+                    self.emit(OP_DELETE_DEREF, self.name_index(name));
                 } else if self.in_function {
                     self.emit(OP_DELETE_GLOBAL, self.name_index(name));
                 } else {
@@ -1711,7 +1908,8 @@ impl<'a> Compiler<'a> {
     /* ---- flat code-object builder ---- */
 
     unsafe fn build_code_obj(&mut self) -> *mut u8 {
-        let header_size = 16usize;  /* bc_len u32 + nconsts/nnames/nvarnames/nargs u16 ×4 + vararg + kwarg u16 */
+        let header_size = 20usize;  /* bc_len u32 + nconsts/nnames/nvarnames/nargs u16 ×4
+                                 * + vararg/kwarg/ncellvars/nfreevars u16 ×4 */
         /* Names/varnames are written as (u16 length + bytes), so the budget has
          * to be the same sum the writer produces. This used to reserve
          * size_of::<pointer>() + 2 per entry — the layout from when they were
@@ -1724,8 +1922,11 @@ impl<'a> Compiler<'a> {
          * nothing and `raise` propagated a None. */
         let names_size = self.table_len(&self.name_lens[..self.n_names]);
         let varnames_size = self.table_len(&self.varname_lens[..self.n_varnames]);
+        let cellnames_size = self.table_len(&self.cell_lens[..self.n_cells]);
+        let freenames_size = self.table_len(&self.free_lens[..self.n_free]);
         let consts_size = self.consts_len();
-        let total = header_size + self.bc_len + consts_size + names_size + varnames_size;
+        let total = header_size + self.bc_len + consts_size + names_size
+                  + varnames_size + cellnames_size + freenames_size;
         let p = self.arena_mut().alloc(total, 8);
         if p.is_null() { return core::ptr::null_mut(); }
         unsafe {
@@ -1758,6 +1959,15 @@ impl<'a> Compiler<'a> {
             cur = cur.add(2);
             let ka = self.kwarg_idx;
             core::ptr::copy_nonoverlapping(&ka as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            /* Closure bookkeeping. Both counts are needed by the loader: the
+             * runtime has to know how many cells to create when the frame
+             * starts and how many names to take from the closure tuple. */
+            let ncv = self.n_cells as u16;
+            core::ptr::copy_nonoverlapping(&ncv as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            let nfv = self.n_free as u16;
+            core::ptr::copy_nonoverlapping(&nfv as *const u16 as *const u8, cur, 2);
             cur = cur.add(2);
             core::ptr::copy_nonoverlapping(self.bc.as_ptr(), cur, self.bc_len);
             cur = cur.add(self.bc_len);
@@ -1822,6 +2032,24 @@ impl<'a> Compiler<'a> {
                 }
                 cur = cur.add(len as usize);
             }
+            for i in 0..self.n_cells {
+                let len = self.cell_lens[i];
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, 2);
+                cur = cur.add(2);
+                if !self.cell_names[i].is_null() && len > 0 {
+                    core::ptr::copy_nonoverlapping(self.cell_names[i], cur, len as usize);
+                }
+                cur = cur.add(len as usize);
+            }
+            for i in 0..self.n_free {
+                let len = self.free_lens[i];
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, 2);
+                cur = cur.add(2);
+                if !self.free_names[i].is_null() && len > 0 {
+                    core::ptr::copy_nonoverlapping(self.free_names[i], cur, len as usize);
+                }
+                cur = cur.add(len as usize);
+            }
         }
         p
     }
@@ -1849,10 +2077,12 @@ impl<'a> Compiler<'a> {
     /// Total size of the flat blob produced by `compile_module`. The caller
     /// needs it to hand the whole thing to the C VM.
     pub fn blob_len(&self) -> usize {
-        16 + self.bc_len
+        20 + self.bc_len
             + self.consts_len()
             + self.table_len(&self.name_lens[..self.n_names])
             + self.table_len(&self.varname_lens[..self.n_varnames])
+            + self.table_len(&self.cell_lens[..self.n_cells])
+            + self.table_len(&self.free_lens[..self.n_free])
     }
 
     fn table_len(&self, lens: &[u16]) -> usize {

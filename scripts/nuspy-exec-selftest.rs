@@ -35,10 +35,11 @@ struct Case {
 }
 
 /* Flat code-object header: bc_len u32, then nconsts / nnames / nvarnames /
- * nargs / vararg / kwarg u16. Every shape assertion below walks the bytecode
- * from here, so the width lives in one place — it grew from 12 to 16 when
- * `*args` / `**kwargs` needed a slot index each. */
-const HDR: usize = 16;
+ * nargs / vararg / kwarg / ncellvars / nfreevars u16. Every shape assertion
+ * below walks the bytecode from here, so the width lives in one place — it grew
+ * from 12 to 16 when `*args` / `**kwargs` needed a slot index each, and to 20
+ * when closures needed a cell / free variable count each. */
+const HDR: usize = 20;
 
 const CASES: &[Case] = &[
     Case { name: "add", src: "print(1 + 2)", expect: "3\n" },
@@ -1021,6 +1022,125 @@ const CASES: &[Case] = &[
         name: "div_normal",
         src: "print(7 / 2)\nprint(7 // 2)\nprint(7 % 3)",
         expect: "3.5\n3\n1\n",
+    },
+    /* Closures. A local that a nested `def` / `class` reads lives in a cell, and
+     * the nested code object reaches it through the closure tuple. Before this
+     * the compiler had a stub for `nonlocal` and every nested function read an
+     * outer local as a global, i.e. NameError as soon as it was called. */
+    Case {
+        name: "closure_factory",
+        src: "def make_adder(n):\n    def add(x):\n        return x + n\n    return add\na = make_adder(5)\nb = make_adder(9)\nprint(a(1), b(1), a(10))",
+        expect: "6 10 15\n",
+    },
+    Case {
+        name: "closure_kwarg_bound",
+        src: "def make(n):\n    def add(x):\n        return x + n\n    return add\nprint(make(n=3)(4))",
+        expect: "7\n",
+    },
+    Case {
+        name: "closure_nonlocal",
+        src: "def counter():\n    c = 0\n    def bump():\n        nonlocal c\n        c = c + 1\n        return c\n    return bump\nb = counter()\nprint(b(), b(), b())",
+        expect: "1 2 3\n",
+    },
+    Case {
+        name: "closure_nonlocal_iadd",
+        src: "def counter():\n    c = 0\n    def bump():\n        nonlocal c\n        c += 2\n        return c\n    return bump\nb = counter()\nprint(b(), b())",
+        expect: "2 4\n",
+    },
+    Case {
+        name: "closure_shared_cell",
+        src: "def acc():\n    t = 0\n    def add(v):\n        nonlocal t\n        t = t + v\n    def get():\n        return t\n    add(4)\n    add(6)\n    return get()\nprint(acc())",
+        expect: "10\n",
+    },
+    Case {
+        name: "closure_three_levels",
+        src: "def outer(a):\n    def mid(b):\n        def inner(c):\n            return a + b + c\n        return inner\n    return mid\nprint(outer(1)(2)(3))",
+        expect: "6\n",
+    },
+    Case {
+        name: "closure_class_attr",
+        src: "def make(n):\n    class L:\n        tag = n\n    return L\nprint(make(42).tag)",
+        expect: "42\n",
+    },
+    Case {
+        name: "closure_method_reads_outer",
+        src: "def make(n):\n    class L:\n        def get(self):\n            return n\n    return L\nprint(make(7)().get())",
+        expect: "7\n",
+    },
+    Case {
+        name: "closure_loop_late_binding",
+        src: "def mk():\n    out = []\n    for i in [1, 2]:\n        def f():\n            return i\n        out.append(f)\n    return out\nfs = mk()\nprint(fs[0](), fs[1]())",
+        expect: "2 2\n",
+    },
+    Case {
+        name: "closure_param_shadow",
+        src: "def shadow(n):\n    def inner(n):\n        return n * 2\n    return inner(n) + n\nprint(shadow(7))",
+        expect: "21\n",
+    },
+    Case {
+        name: "closure_global_not_captured",
+        src: "g = 5\ndef f():\n    def h():\n        return g\n    return h()\nprint(f())",
+        expect: "5\n",
+    },
+    Case {
+        name: "tuple_return_bare",
+        src: "def pair():\n    return 1, 2\nprint(pair())\nprint(pair()[1])",
+        expect: "(1, 2)\n2\n",
+    },
+    Case {
+        name: "tuple_assign_bare",
+        src: "x = 1, 2\nprint(x)\nprint(len(x))",
+        expect: "(1, 2)\n2\n",
+    },
+    Case {
+        name: "tuple_unpack_assign",
+        src: "a, b = 3, 4\nprint(a, b)",
+        expect: "3 4\n",
+    },
+    Case {
+        name: "tuple_unpack_return",
+        src: "def pair():\n    return 5, 6\nm, n = pair()\nprint(m, n)",
+        expect: "5 6\n",
+    },
+    Case {
+        name: "tuple_unpack_list_source",
+        src: "c, d = [7, 8]\nprint(c, d)",
+        expect: "7 8\n",
+    },
+    Case {
+        name: "tuple_unpack_for",
+        src: "for k, v in [[1, 'a'], [2, 'b']]:\n    print(k, v)",
+        expect: "1 a\n2 b\n",
+    },
+    Case {
+        name: "tuple_swap",
+        src: "m = 9\nn = 10\nm, n = n, m\nprint(m, n)",
+        expect: "10 9\n",
+    },
+    Case {
+        name: "tuple_trailing_comma",
+        src: "t = 5,\nprint(t)\nprint(len(t))",
+        expect: "(5,)\n1\n",
+    },
+    Case {
+        name: "tuple_unpack_len_error",
+        src: "try:\n    a, b, c = 1, 2\nexcept ValueError as e:\n    print('VE', e)",
+        expect: "VE not enough values to unpack (expected 3, got 2)\n",
+    },
+    Case {
+        name: "tuple_unpack_type_error",
+        src: "try:\n    p, q = 5\nexcept TypeError as e:\n    print('TE', e)",
+        expect: "TE cannot unpack non-iterable int object\n",
+    },
+    Case {
+        name: "tuple_concat",
+        src: "print((1, 2) + (3,))\nprint(() + (4,))",
+        expect: "(1, 2, 3)\n(4,)\n",
+    },
+    Case {
+        name: "tuple_repeat",
+        src: "print((0,) * 3)\nprint(2 * (1, 2))",
+        expect: "(0, 0, 0)\n(1, 2, 1, 2)\n",
     },
 ];
 

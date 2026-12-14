@@ -217,6 +217,7 @@ PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
     o->nnames      = nnames;
     o->nvarnames   = nvarnames;
     o->ncellvars   = 0;
+    o->nfreevars   = 0;
     o->nargs       = 0;
     o->vararg      = 0xFFFF;   /* no `*args` — a zero here would point at locals[0] */
     o->kwarg       = 0xFFFF;
@@ -1299,6 +1300,19 @@ PyObject *py_add(PyObject *a, PyObject *b) {
         return py_str_new(buf, total);
     }
 
+    if (a->kind == PY_TUPLE && b->kind == PY_TUPLE) {
+        /* `(1, 2) + (3,)`. Without this branch num_add() returned NULL, the
+         * caller still pushed it, and the expression silently printed None. */
+        PyTuple *ta = (PyTuple *)a, *tb = (PyTuple *)b;
+        uint16_t total = (uint16_t)(ta->len + tb->len);
+        if (total == 0) return py_tuple_new(0, 0);
+        PyObject **items = (PyObject **)py_arena_alloc((uint32_t)total * 8, 8);
+        if (!items) return 0;
+        for (uint16_t i = 0; i < ta->len; i++) items[i] = ta->items[i];
+        for (uint16_t i = 0; i < tb->len; i++) items[ta->len + i] = tb->items[i];
+        return py_tuple_new(items, total);
+    }
+
     return num_add(a, b);
 }
 
@@ -1329,6 +1343,26 @@ PyObject *py_mul(PyObject *a, PyObject *b) {
             for (uint16_t j = 0; j < src->len; j++)
                 out->items[out->len++] = src->items[j];
         return result;
+    }
+
+    /* Tuple repetition, the tuple counterpart of the list branch above:
+     * `(0,) * 3` used to fall through to num_mul() and come back NULL, which
+     * printed as None. */
+    if ((a->kind == PY_TUPLE && b->kind == PY_INT) ||
+        (a->kind == PY_INT && b->kind == PY_TUPLE)) {
+        PyTuple *src = (a->kind == PY_TUPLE) ? (PyTuple *)a : (PyTuple *)b;
+        int64_t n = (a->kind == PY_TUPLE) ? ((PyInt *)b)->value
+                                         : ((PyInt *)a)->value;
+        if (n <= 0 || src->len == 0) return py_tuple_new(0, 0);
+        int64_t total = (int64_t)src->len * n;
+        if (total > 0xFFFF) total = 0xFFFF;
+        PyObject **items = (PyObject **)py_arena_alloc((uint32_t)total * 8, 8);
+        if (!items) return 0;
+        uint16_t w = 0;
+        for (int64_t i = 0; i < n && w < (uint16_t)total; i++)
+            for (uint16_t j = 0; j < src->len && w < (uint16_t)total; j++)
+                items[w++] = src->items[j];
+        return py_tuple_new(items, w);
     }
 
     /* Str * int */

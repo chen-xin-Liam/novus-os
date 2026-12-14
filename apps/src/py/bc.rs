@@ -120,6 +120,12 @@ pub const OP_LIST_TO_TUPLE: u8 = 0x53;
 /// `{**a, 'b': 1}` — merge a mapping into a dict literal (later key wins):
 /// `[dict, mapping] -> [dict]`.
 pub const OP_DICT_UPDATE: u8 = 0x54;
+/// `del x` on a captured variable: the cell behind `x` is emptied. The operand
+/// of every DEREF opcode is a *name* index, so the frame can resolve a cell
+/// that was only discovered after the surrounding code had been emitted.
+pub const OP_DELETE_DEREF: u8 = 0x55;
+/// Unpacking store target (`a, b = ...` / `for k, v in ...`).
+pub const OP_UNPACK_SEQUENCE: u8 = 0x56;
 
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
@@ -209,6 +215,8 @@ pub fn op_name(op: u8) -> &'static str {
         0x52 => "SET_EXTEND",
         0x53 => "LIST_TO_TUPLE",
         0x54 => "DICT_UPDATE",
+        0x55 => "DELETE_DEREF",
+        0x56 => "UNPACK_SEQUENCE",
         _ => "UNKNOWN",
     }
 }
