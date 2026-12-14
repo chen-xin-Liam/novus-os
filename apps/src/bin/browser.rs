@@ -1430,6 +1430,15 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
      * 没有这份状态时，<ul> 和 <ol> 都只是「块级换行」，一页列表看起来就是
      * 一串普通段落，第几条、哪层嵌套全部丢了（apps/src/html_list.rs）。 */
     let mut lists = html_list::Lists::new();
+    /* `<pre>` 的嵌套深度。里面的空白是内容的一部分：代码块靠缩进对齐，
+     * 折行位置是作者写死的，一句 `if (x) {` 被压成 `if (x) { …` 一行就
+     * 读不成代码了。以前这个分支对所有页面一视同仁地把 `\n`/`\t`/空格压成
+     * 单个空格，代码块于是和别人一样糊成一段。 */
+    let mut pre = 0usize;
+    /* `<pre>` 后面紧跟的那一个换行是排版噪音（`<pre>\n#include …` 是最常见的
+     * 写法），真浏览器也只丢这一个。记下开标签之后正文游标的位置，好让下面
+     * 的空白分支认出它。 */
+    let mut pre_open_at: usize = usize::MAX;
 
     link_reset();
     anchor_reset();
@@ -1471,6 +1480,15 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 let raw = &src[i..i + len + 1];
                 let sid = effective_style(apply);
                 lists.tag(name, is_close);
+                if tag_is(name, b"pre") {
+                    if is_close {
+                        if pre > 0 {
+                            pre -= 1;
+                        }
+                    } else {
+                        pre += 1;
+                    }
+                }
 
                 if tag_is(name, b"a") {
                     if is_close {
@@ -1618,11 +1636,16 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                         push_styled_nl(out, &mut n, sid);
                     }
                 }
-                /* 列表项自己的记号：`<ul>` 里是 `- `，`<ol>` 里是 `1. `。放在
-                 * 块级换行之后，记号才落在这一项的行首；换行已经由上面那一
-                 * 轮 `<li>` 是块级标签时推过，`push_nl` 不会重复。 */
+                /* 记下 `<pre>` 正文的起点：紧跟其后的第一个换行是排版噪音。 */
+                if !is_close && tag_is(name, b"pre") {
+                    pre_open_at = n;
+                }
+                /* 列表项自己的记号：`<ul>` 里是 `- `，`<ol>` 里是 `1. `，嵌套层
+                 * 还要带前导空格缩进。放在块级换行之后，记号才落在这一项的
+                 * 行首；换行已经由上面那一轮 `<li>` 是块级标签时推过，
+                 * `push_nl` 不会重复。 */
                 if !is_close && tag_is(name, b"li") {
-                    let mut mark = [0u8; 8];
+                    let mut mark = [0u8; 24];
                     let mn = lists.marker(&mut mark);
                     push_lit(out, &mut n, &mark[..mn]);
                 }
@@ -1659,8 +1682,26 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
             }
             b'\r' => i += 1,
             b'\n' | b'\t' | b' ' => {
-                if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
-                    push_styled(out, &mut n, b' ', effective_style(apply));
+                let sid = effective_style(apply);
+                if pre > 0 {
+                    /* 原样搬进去：空行是空行，缩进是缩进。`\t` 按 HTML 的
+                     * 「制表位」折成 4 个空格——字体是等宽的，4 格刚好是一级
+                     * 缩进，8 格会把 1024 宽的窗口里半个代码块推出去。 */
+                    match src[i] {
+                        b'\n' if n == pre_open_at => {
+                            /* 只丢紧跟开标签的那一个；第二个才是真空行。 */
+                            pre_open_at = usize::MAX;
+                        }
+                        b'\n' => push_styled(out, &mut n, b'\n', sid),
+                        b'\t' => {
+                            for _ in 0..4 {
+                                push_styled(out, &mut n, b' ', sid);
+                            }
+                        }
+                        _ => push_styled(out, &mut n, b' ', sid),
+                    }
+                } else if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
+                    push_styled(out, &mut n, b' ', sid);
                 }
                 i += 1;
             }
@@ -1701,7 +1742,21 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let mut pos = 0usize;
 
     while pos < src.len() && n < MAX_LINES {
-        while pos < src.len() && (src[pos] == b' ' || src[pos] == b'\n') {
+        /* 行首只跳过硬换行，不跳过空格：`strip_html` 已经把正文里的空白压成
+         * 单个空格、并且不会在换行后面再塞一个，所以行首的空格只可能来自
+         * 嵌套列表记号的缩进（html_list::marker）。以前这里连空格一起跳掉，
+         * 缩进在绘制前就被吃干净了，`<ul><ul><li>` 于是和外层一样顶格。 */
+        if pos < src.len() && src[pos] == b'\n' {
+            /* 恰好一个：这一个换行是上一行的结束符，已经算进上一行了。 */
+            pos += 1;
+        }
+        /* 再往后的连续换行才是空行。普通正文的 `strip_html` 不会写出两个相邻
+         * 的 '\n'（push_nl 自己就拒绝重复），所以这一支只有 `<pre>` 里的空行
+         * 会走到：代码块的空行是段落分隔，吃掉它整段代码就粘在一起了。
+         * 空行在 lines 表里是一条长度 0 的记录，draw 照常往下走一行。 */
+        while pos < src.len() && src[pos] == b'\n' && n < MAX_LINES {
+            table[n] = (pos as u16, 0);
+            n += 1;
             pos += 1;
         }
         if pos >= src.len() {

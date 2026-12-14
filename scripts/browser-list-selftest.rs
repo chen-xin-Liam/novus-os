@@ -4,7 +4,7 @@
 //! 浏览器没有 DOM：`<ul>` / `<ol>` 以前只是「块级换行」，`<li>` 于是和普通
 //! 段落一样，一页列表是一串没有记号的行，有序列表的 `1.` `2.` `3.` 从来没
 //! 画出来，嵌套列表被压平。这些断言把「记号是什么、每一层各数各的、关标签
-//! 关到同种层、超出栈深不编号」四件事钉住。
+//! 关到同种层、超出栈深不编号、每深一层多缩进两格」五件事钉住。
 //!
 //! 编译方式见 scripts/browser-list-selftest.sh。
 
@@ -31,7 +31,7 @@ impl Runner {
 
         for op in ops {
             if *op == "li" {
-                let mut buf = [0u8; 8];
+                let mut buf = [0u8; 24];
                 let n = l.marker(&mut buf);
                 got.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>"));
                 got.push('|');
@@ -64,16 +64,22 @@ fn main() {
     r.run("ul 两项", &["ul", "li", "li", "/ul"], "- |- |");
     r.run("ol 三项", &["ol", "li", "li", "li", "/ol"], "1. |2. |3. |");
 
-    /* 2. 每一层各数各的：嵌套的 <ol> 从 1 重新数，回到外层接着数。 */
+    /* 2. 每一层各数各的：嵌套的 <ol> 从 1 重新数，回到外层接着数。
+     *    记号按层缩进两格，所以里层比外层多两个前导空格。 */
     r.run(
         "嵌套 ol 里再开 ol",
         &["ol", "li", "ol", "li", "li", "/ol", "li", "/ol"],
-        "1. |1. |2. |2. |",
+        "1. |  1. |  2. |2. |",
     );
     r.run(
         "ul 里嵌 ol",
         &["ul", "li", "ol", "li", "/ol", "li", "/ul"],
-        "- |1. |- |",
+        "- |  1. |- |",
+    );
+    r.run(
+        "三层缩进",
+        &["ul", "li", "ol", "li", "ul", "li", "/ul", "/ol", "/ul"],
+        "- |  1. |    - |",
     );
 
     /* 3. 关标签关到同种层：交错的 `</ol>` 把上面的 `<ul>` 一起关掉。 */
@@ -95,14 +101,41 @@ fn main() {
     r.run("大写标签", &["UL", "li", "/UL"], "- |");
     r.run("混合大小写", &["Ol", "li", "/oL"], "1. |");
 
-    /* 7. 栈深上限：第 9 层不进栈，但已有的记号仍然对；关回去后回到 0。 */
+    /* 7. 缩进量就是 (层数-1)*INDENT_STEP 个空格，且不随项目编号的位数变化：
+     *    第 10 项的文字起点和第 1 项对齐，靠的是记号本身多出来的数字宽度
+     *    而不是缩进。 */
+    {
+        let mut l = Lists::new();
+        l.tag(b"ol", false);
+        let mut buf = [0u8; 24];
+        for _ in 0..9 {
+            l.marker(&mut buf);
+        }
+        let n = l.marker(&mut buf); /* 第 10 项 */
+        let got = core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>");
+        r.num("第 10 项无缩进", got.len() - got.trim_start_matches(' ').len(), 0);
+        r.num("第 10 项长 4 字节", n, 4);
+    }
+    {
+        let mut l = Lists::new();
+        l.tag(b"ul", false);
+        l.tag(b"ol", false);
+        l.tag(b"ul", false);
+        let mut buf = [0u8; 24];
+        let n = l.marker(&mut buf);
+        let got = core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>");
+        r.num("三层 ul 记号长 6", n, 6);
+        r.num("三层 ul 缩进 4 格", got.len() - got.trim_start_matches(' ').len(), 4);
+    }
+
+    /* 8. 栈深上限：第 9 层不进栈，但已有的记号仍然对；关回去后回到 0。 */
     {
         let mut l = Lists::new();
         for _ in 0..12 {
             l.tag(b"ul", false);
         }
-        let mut buf = [0u8; 8];
-        r.num("深栈记号", l.marker(&mut buf), 2);
+        let mut buf = [0u8; 24];
+        r.num("深栈记号长 16", l.marker(&mut buf), 16);
         r.num("深栈深度钳制", l.depth(), html_list::STACK_MAX);
         for _ in 0..12 {
             l.tag(b"ul", true);
@@ -111,8 +144,8 @@ fn main() {
         r.num("深栈关完后无记号", l.marker(&mut buf), 0);
     }
 
-    /* 8. 缓冲区装不下时不写出半个记号：宁可没有记号，也不能只留 `1.` 的
-     *    前几个字节（那会把编号读成正文的一部分）。 */
+    /* 9. 缓冲区装不下时不写出半个记号：宁可没有记号，也不能只留 `1.` 的
+     *    前几个字节（那会把编号读成正文的一部分），也不能只留缩进。 */
     {
         let mut l = Lists::new();
         l.tag(b"ul", false);
@@ -122,6 +155,14 @@ fn main() {
         l2.tag(b"ol", false);
         let mut buf2 = [0u8; 2];
         r.num("ol 短缓冲", l2.marker(&mut buf2), 0);
+        /* 嵌套层：缩进占满缓冲时也不写半个记号。 */
+        let mut l3 = Lists::new();
+        l3.tag(b"ul", false);
+        l3.tag(b"ul", false);
+        let mut buf3 = [0u8; 3];
+        r.num("嵌套短缓冲不写半个缩进", l3.marker(&mut buf3), 0);
+        let mut buf4 = [0u8; 4];
+        r.num("嵌套缓冲刚好", l3.marker(&mut buf4), 4);
     }
 
     println!("html-list: {} checks, {} failures", r.checks, r.fails);
