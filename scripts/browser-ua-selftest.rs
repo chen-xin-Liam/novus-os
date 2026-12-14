@@ -38,6 +38,7 @@ fn main() {
     let mut r = Runner::new();
     const B: u8 = html_ua::BOLD;
     const U: u8 = html_ua::UNDERLINE;
+    const S: u8 = html_ua::STRIKE;
 
     /* 粗体：语义标签就该粗。 */
     r.one("b", B);
@@ -64,6 +65,14 @@ fn main() {
     r.one("ins", U);
     r.one("U", U);
 
+    /* 删除线：`<del>` 语义上「删掉的内容」、`<s>`「不再正确」、`<strike>`
+     * 历史写法。三个都要穿过字腰，而不是画在字底下（那是下划线）。 */
+    r.one("del", S);
+    r.one("s", S);
+    r.one("strike", S);
+    r.one("DEL", S);
+    r.one("S", S);
+
     /* 邻居：差一个字符的都不是。 */
     r.one("h7", 0);
     r.one("h0", 0);
@@ -72,17 +81,18 @@ fn main() {
     r.one("u2", 0);
     r.one("thx", 0);
     r.one("ins2", 0);
+    r.one("del2", 0);
+    r.one("s2", 0);
+    r.one("strik", 0);
 
     /* 普通标签、空标签、以及「看着强调其实不是」的：`<i>`/`<em>` 要的是
      * 斜体，而字体没有倾斜变体，所以这里宁可返回 0（当正文画），也不假装
-     * 斜了；`<del>`/`<s>` 要的是删除线，那种笔画也没有。 */
+     * 斜了。 */
     r.one("p", 0);
     r.one("div", 0);
     r.one("span", 0);
     r.one("i", 0);
     r.one("em", 0);
-    r.one("del", 0);
-    r.one("s", 0);
     r.one("", 0);
 
     println!(

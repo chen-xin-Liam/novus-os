@@ -59,6 +59,7 @@ OPTIONAL_SHELL = (
     "browser-inflate-selftest.sh",
     "browser-list-selftest.sh",
     "browser-ua-selftest.sh",
+    "browser-rule-selftest.sh",
     "browser-refresh-selftest.sh",
     "browser-tag-selftest.sh",
     "browser-url-selftest.sh",

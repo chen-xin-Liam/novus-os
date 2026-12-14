@@ -18,6 +18,7 @@ use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_list;
 use novus_apps::html_ua;
+use novus_apps::html_rule;
 use novus_apps::html_redirect;
 use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
@@ -153,6 +154,9 @@ struct CssStyle {
     bg: u32,
     bold: bool,
     underline: bool,
+    /* 删除线单独一位：`text-decoration: line-through` 和 `<del>`/`<s>` 要的
+     * 是穿过字腰的线，和字形底下那条下划线不是同一个位置。 */
+    strike: bool,
     italic: bool,
 }
 
@@ -201,7 +205,7 @@ static mut PAGE_TLEN: usize = 0;
 
 impl CssStyle {
     const fn new() -> Self {
-        CssStyle { color: 0, bg: 0, bold: false, underline: false, italic: false }
+        CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false }
     }
 }
 
@@ -271,6 +275,15 @@ static mut LINE_IND: [u16; MAX_LINES] = [0; MAX_LINES];
 
 fn indents() -> &'static mut [u16; MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE_IND) }
+}
+
+/* 这一行是 `<hr>` 的分隔线，不是文字（判定见 apps/src/html_rule.rs）。
+ * 单独一张表：`lines()` 的长度字段为 0 也可能是空行（`<pre>` 里的空行），
+ * 两者画法完全不同，不能共用标记。 */
+static mut LINE_RULE: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn rules() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_RULE) }
 }
 
 struct Page {
@@ -699,7 +712,15 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     } else if eq_ci(prop, b"font-style") {
         st.italic = val.eq_ignore_ascii_case(b"italic") || val.eq_ignore_ascii_case(b"oblique");
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
-        st.underline = contains_ci(val, b"underline") || contains_ci(val, b"line-through");
+        /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
+         * `text-decoration: line-through` 于是画在字形底下，看起来像链接
+         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。 */
+        if contains_ci(val, b"underline") {
+            st.underline = true;
+        }
+        if contains_ci(val, b"line-through") {
+            st.strike = true;
+        }
     }
 }
 
@@ -1069,6 +1090,9 @@ fn effective_style(apply: bool) -> u8 {
             if ua & html_ua::UNDERLINE != 0 {
                 st.underline = true;
             }
+            if ua & html_ua::STRIKE != 0 {
+                st.strike = true;
+            }
         }
         if depth > 0 {
             let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
@@ -1082,6 +1106,7 @@ fn effective_style(apply: bool) -> u8 {
                 if inline.bg != 0 { st.bg = inline.bg; }
                 st.bold |= inline.bold;
                 st.underline |= inline.underline;
+                st.strike |= inline.strike;
                 st.italic |= inline.italic;
             }
         }
@@ -1357,6 +1382,11 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         }
         if st.underline || li.is_some() {
             w.fill(x0, y + ui::px(13), wid.max(1), 1, color);
+        }
+        if st.strike {
+            /* 删除线横穿字腰：字形 12 px 高，画在正中偏上一点（6 px），
+             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。 */
+            w.fill(x0, y + ui::px(6), wid.max(1), 1, color);
         }
     }
 }
@@ -1721,6 +1751,16 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                         push_lit(out, &mut n, &mark[..mn]);
                     }
                 }
+                /* `<hr>`：两个章节之间的一条横线。以前它只是 BLOCK_TAGS 里
+                 * 的一个「块级换行」，页面上除了多一个空行什么都没有——
+                 * 作者用它分隔的内容于是连成一片。横线以 html_rule::MARK
+                 * 单独占一行存进正文，wrap 认出这一行、draw 改画 1 px 的线；
+                 * 引用块里的缩进空格照常写在记号前面，线从缩进处起。 */
+                if !is_close && tag_is(name, b"hr") {
+                    bq_indent(out, &mut n, bq, sid);
+                    push_styled(out, &mut n, html_rule::MARK, sid);
+                    push_styled_nl(out, &mut n, sid);
+                }
                 /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
                  * 偏移。记在块级换行之后，锚点才落在标题自己那一行的行首，
                  * 而不是上一段的末尾。 */
@@ -1829,6 +1869,7 @@ fn hang_px(src: &[u8], start: usize) -> i16 {
 fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let table = lines();
     let ind = indents();
+    let rule = rules();
     let mut n = 0usize;
     let mut pos = 0usize;
     /* 这一轮是不是「新的一行」：上一行由硬换行结束时为 true，由宽度折断时
@@ -1853,6 +1894,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         while pos < src.len() && src[pos] == b'\n' && n < MAX_LINES {
             table[n] = (pos as u16, 0);
             ind[n] = 0;
+            rule[n] = 0;
             n += 1;
             pos += 1;
         }
@@ -1860,6 +1902,22 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             break;
         }
         let start = pos;
+        /* `<hr>` 的记号：整行只有缩进空格加一个 MARK。记成一条零长度、
+         * 带缩进的行，交给 draw 单独画线——不能落进下面的折行逻辑，否则
+         * measured() 会给这个控制字符算个宽度，行也被当成普通文字。 */
+        if let Some(k) = html_rule::rule_len(&src[start..]) {
+            table[n] = (start as u16, 0);
+            ind[n] = measured(&src[start..start + k]).max(0) as u16;
+            rule[n] = 1;
+            n += 1;
+            pos = start + k + 1;
+            /* 记号后面那一个换行属于这一行。 */
+            if pos < src.len() && src[pos] == b'\n' {
+                pos += 1;
+            }
+            fresh = true;
+            continue;
+        }
         if fresh {
             hang = hang_px(src, start);
         }
@@ -1925,6 +1983,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         let take = end - start;
         table[n] = (start as u16, take as u16);
         ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
+        rule[n] = 0;
         n += 1;
         pos = end;
         fresh = false;
@@ -3348,6 +3407,17 @@ fn draw(w: &mut wm::Win, p: &Page) {
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
         let (s, len) = table[i];
+        if rules()[i] != 0 {
+            /* `<hr>`：行高正中一条 1 px 的横线，从缩进（引用块）处拉到正文
+             * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */
+            let x0 = body_x() + indents()[i] as i16;
+            let x1 = body_x() + body_w() - ui::px(2);
+            if x1 > x0 {
+                w.fill(x0, y + line_h() / 2, x1 - x0, 1, ui::line());
+            }
+            y += line_h();
+            continue;
+        }
         /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列。 */
         paint_line(w, t, body_x() + indents()[i] as i16, y, s, len);
         y += line_h();
