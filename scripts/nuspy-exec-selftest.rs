@@ -456,6 +456,64 @@ const CASES: &[Case] = &[
         src: "d = {'k': 1,}\nprint(d['k'])\nprint(d)",
         expect: "1\n{'k': 1}\n",
     },
+    /* `del obj[k]` was compiled as "store NULL at obj[k]": the entry stayed,
+     * printed as None, and len() never moved. */
+    Case {
+        name: "dict_del_subscr",
+        src: "d = {'a': 1, 'b': 2}\ndel d['a']\nprint(len(d))\nprint('a' in d)\nprint(d['b'])",
+        expect: "1\nFalse\n2\n",
+    },
+    Case {
+        name: "list_del_subscr",
+        src: "l = [1, 2, 3, 4]\ndel l[1]\nprint(l)\ndel l[0]\nprint(l)\nprint(len(l))",
+        expect: "[1, 3, 4]\n[3, 4]\n2\n",
+    },
+    Case {
+        name: "list_del_negative_index",
+        src: "l = [1, 2, 3]\ndel l[-1]\nprint(l)",
+        expect: "[1, 2]\n",
+    },
+    /* Missing key / index must raise, not silently succeed. */
+    Case {
+        name: "dict_del_missing_key",
+        src: "d = {'a': 1}\ntry:\n    del d['zz']\nexcept KeyError:\n    print('KeyError')\nprint(len(d))",
+        expect: "KeyError\n1\n",
+    },
+    Case {
+        name: "list_del_out_of_range",
+        src: "l = [1]\ntry:\n    del l[5]\nexcept IndexError:\n    print('IndexError')\nprint(l)",
+        expect: "IndexError\n[1]\n",
+    },
+    /* Deleting in the middle of an open-addressing cluster used to clear the
+     * slot outright, which cut the probe chain and hid every key inserted after
+     * the deleted one. */
+    Case {
+        name: "dict_del_keeps_probe_chain",
+        src: "d = {}\ni = 0\nwhile i < 12:\n    d['k' + str(i)] = i\n    i = i + 1\ndel d['k0']\ndel d['k1']\ndel d['k5']\nprint(len(d))\nprint(d['k2'], d['k6'], d['k11'])\nd['k0'] = 100\nprint(d['k0'], len(d))",
+        expect: "9\n2 6 11\n100 10\n",
+    },
+    /* Dict literals recorded their pairs in reverse (OP_BUILD_DICT popped
+     * straight into the table), so repr() printed the source backwards. */
+    Case {
+        name: "dict_literal_insertion_order",
+        src: "print({'b': 1, 'a': 2, 'c': 3})",
+        expect: "{'b': 1, 'a': 2, 'c': 3}\n",
+    },
+    Case {
+        name: "dict_order_after_delete_and_reinsert",
+        src: "d = {'a': 1, 'b': 2, 'c': 3}\ndel d['b']\nd['b'] = 9\nprint(d)",
+        expect: "{'a': 1, 'c': 3, 'b': 9}\n",
+    },
+    Case {
+        name: "dict_order_survives_growth",
+        src: "d = {}\ni = 0\nwhile i < 8:\n    d['x' + str(i)] = i\n    i = i + 1\nprint(d)",
+        expect: "{'x0': 0, 'x1': 1, 'x2': 2, 'x3': 3, 'x4': 4, 'x5': 5, 'x6': 6, 'x7': 7}\n",
+    },
+    Case {
+        name: "set_len_after_literal",
+        src: "s = {'p', 'q'}\nprint(len(s))",
+        expect: "2\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

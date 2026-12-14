@@ -137,12 +137,12 @@ static void py_json_dumps_obj(JsonBuf *jb, PyObject *o, int depth) {
         case PY_DICT: {
             PyDict *pd = (PyDict *)o;
             jb_put(jb, '{');
-            PyObject **slots = PY_DICT_SLOTS(pd);
+            /* Insertion order, like CPython's json.dumps. */
             int first = 1;
-            for (uint16_t i = 0; i < pd->cap; i++) {
-                PyObject *key = slots[i * 2];
-                PyObject *val = slots[i * 2 + 1];
-                if (!key) continue;
+            for (uint16_t i = 0; i < pd->len; i++) {
+                PyObject *key = py_dict_key_at(pd, i);
+                if (!PY_DICT_KEY_LIVE(key)) continue;
+                PyObject *val = py_dict_get(pd, key);
                 if (!first) jb_put(jb, ',');
                 first = 0;
                 py_json_dumps_obj(jb, key, depth + 1);

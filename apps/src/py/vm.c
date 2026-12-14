@@ -327,15 +327,18 @@ static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested)
         PyDict *d = (PyDict *)o;
         if (o->kind == PY_SET && d->len == 0) { rs_lit(sink, ctx, "set()"); return; }
         rs_lit(sink, ctx, "{");
-        uint16_t shown = 0;
-        for (uint16_t i = 0; i < d->cap; i++) {
-            PyObject *k = d->slots[i * 2];
+        /* Walk the insertion-order array, not the bucket table: CPython has
+         * printed dicts in insertion order since 3.7, and bucket order made
+         * `{'q': 2, 'p': 1}` come out as `{'q': 2, 'p': 1}`-ish noise that did
+         * not match the source. */
+        for (uint16_t i = 0; i < d->len; i++) {
+            PyObject *k = py_dict_key_at(d, i);
             if (!k) continue;
-            if (shown++) rs_lit(sink, ctx, ", ");
+            if (i) rs_lit(sink, ctx, ", ");
             rs_obj(sink, ctx, k, depth + 1, 1);
             if (o->kind == PY_DICT) {
                 rs_lit(sink, ctx, ": ");
-                rs_obj(sink, ctx, d->slots[i * 2 + 1], depth + 1, 1);
+                rs_obj(sink, ctx, py_dict_get(d, k), depth + 1, 1);
             }
         }
         rs_lit(sink, ctx, "}");
@@ -1040,9 +1043,17 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
         case OP_DELETE_SUBSCR: {
+            /* `del obj[k]` used to be compiled as "store NULL into obj[k]", so
+             * the key stayed put and merely printed as None. py_del_subscr()
+             * really removes the entry and reports what CPython would raise. */
             PyObject *k = vm_pop(f);
             PyObject *o = vm_pop(f);
-            py_set_subscr(o, k, 0);
+            int rc = py_del_subscr(o, k);
+            if (rc == -2)      vm_raise_builtin(f, "TypeError", 9);
+            else if (rc < 0) {
+                if (o && o->kind == PY_LIST) vm_raise_builtin(f, "IndexError", 10);
+                else                         vm_raise_builtin(f, "KeyError", 8);
+            }
             break;
         }
 
@@ -1239,11 +1250,22 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
         case OP_BUILD_DICT: {
             PyDict *d = (PyDict *)py_dict_new();
-            /* arg = number of key/value pairs; pop in reverse order */
-            for (uint16_t i = 0; i < arg; i++) {
+            /* arg = number of key/value pairs. They sit on the stack
+             * left-to-right, so pop them back into an array and insert forward:
+             * popping straight into py_dict_set() recorded every literal in
+             * reverse order, and repr() then printed {'c': 3, 'a': 1, ...} for
+             * {'a': 1, ..., 'c': 3}. */
+            uint32_t n = (uint32_t)arg;
+            PyObject **kv = (PyObject **)py_arena_alloc(n * 2 * 8, 8);
+            for (int16_t i = (int16_t)(n - 1); i >= 0; i--) {
                 PyObject *v = vm_pop(f);
                 PyObject *k = vm_pop(f);
-                py_dict_set(d, k, v);
+                if (kv) { kv[i * 2] = k; kv[i * 2 + 1] = v; }
+                else    { py_dict_set(d, k, v); }
+            }
+            if (kv) {
+                for (uint32_t i = 0; i < n; i++)
+                    py_dict_set(d, kv[i * 2], kv[i * 2 + 1]);
             }
             vm_push(f, (PyObject *)d);
             break;
@@ -1297,10 +1319,11 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             /* Copy attrs from ns dict */
             if (ns && ns->kind == PY_DICT) {
                 PyDict *d = (PyDict *)ns;
-                PyObject **slots = PY_DICT_SLOTS(d);
-                for (uint32_t i = 0; i < (uint32_t)d->cap * 2; i += 2) {
-                    if (slots[i] && slots[i+1])
-                        py_set_attr((PyObject *)cls, (PyStr *)slots[i], slots[i+1]);
+                for (uint16_t i = 0; i < d->len; i++) {
+                    PyObject *k = py_dict_key_at(d, i);
+                    if (!k) continue;
+                    PyObject *v = py_dict_get(d, k);
+                    if (v) py_set_attr((PyObject *)cls, (PyStr *)k, v);
                 }
             }
             vm_push(f, (PyObject *)cls);

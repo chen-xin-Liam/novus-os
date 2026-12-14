@@ -162,7 +162,9 @@ PyObject *py_dict_new(void) {
     o->ob.refcnt = 1;
     o->len       = 0;
     o->cap       = PY_DICT_INIT_CAP;
+    o->tombs     = 0;
     o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
+    o->order     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 8, 8);
     if (!o->slots) { o->cap = 0; return (PyObject *)o; }
     return (PyObject *)o;
 }
@@ -191,7 +193,9 @@ PyObject *py_set_new(void) {
     o->ob.refcnt = 1;
     o->len       = 0;
     o->cap       = PY_DICT_INIT_CAP;
+    o->tombs     = 0;
     o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
+    o->order     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 8, 8);
     if (!o->slots) { o->cap = 0; }
     return (PyObject *)o;
 }
@@ -480,13 +484,13 @@ int py_eq(PyObject *a, PyObject *b) {
         if (ka == PY_SET) {
             PyObject **slots = PY_DICT_SLOTS(da);
             for (uint32_t i = 0; i < (uint32_t)da->cap * 2; i += 2) {
-                if (slots[i] && !py_dict_has(db, slots[i])) return 0;
+                if (PY_DICT_KEY_LIVE(slots[i]) && !py_dict_has(db, slots[i])) return 0;
             }
         } else {
             PyObject **slots = PY_DICT_SLOTS(da);
             for (uint32_t i = 0; i < (uint32_t)da->cap * 2; i += 2) {
                 PyObject *k = slots[i], *v = slots[i + 1];
-                if (k == 0) continue;
+                if (!PY_DICT_KEY_LIVE(k)) continue;
                 if (!py_eq(v, py_dict_get(db, k))) return 0;
             }
         }
@@ -635,6 +639,7 @@ static int32_t dict_find(PyDict *d, PyObject *key) {
     uint32_t cap = d->cap;
     uint32_t i;
 
+    if (!cap || !slots) return -1;
     if (key && key->kind == PY_STR) {
         i = ((PyStr *)key)->hash % cap;
     } else {
@@ -645,40 +650,62 @@ static int32_t dict_find(PyDict *d, PyObject *key) {
     for (uint32_t probe = 0; probe < cap; probe++) {
         uint32_t idx = (i + probe) % cap;
         PyObject *k = slots[idx * 2];
+        /* A tombstone must not end the walk: keys that were inserted after the
+         * deleted one can only be reached by probing past it. */
+        if (k == PY_DICT_TOMB) continue;
         if (!k) return -1;
         if (py_eq(k, key)) return (int32_t)idx;
     }
     return -1;
 }
 
+/* Store key/val into a slot that is known to be empty or a tombstone, and keep
+ * the insertion-order array in step. */
+static int dict_insert_at(PyDict *d, uint32_t idx, PyObject *key, PyObject *val) {
+    PyObject **slots = PY_DICT_SLOTS(d);
+    if (slots[idx * 2] == PY_DICT_TOMB) d->tombs--;
+    slots[idx * 2]     = key;
+    slots[idx * 2 + 1] = val;
+    if (d->order && d->len < d->cap) d->order[d->len] = key;
+    d->len++;
+    return 0;
+}
+
 static void dict_rehash(PyDict *d) {
     uint16_t old_cap = d->cap;
-    PyObject **old_slots = PY_DICT_SLOTS(d);
+    uint16_t live    = d->len;
 
     maybe_collect();
     uint16_t new_cap = old_cap ? (uint16_t)(old_cap * 2) : PY_DICT_INIT_CAP;
     PyObject **new_slots = (PyObject **)py_arena_alloc((uint32_t)new_cap * 2 * 8, 8);
     if (!new_slots) return;   /* keep the old table: insertion will report full */
+    PyObject **new_order = (PyObject **)py_arena_alloc((uint32_t)new_cap * 8, 8);
 
-    for (uint32_t i = 0; i < (uint32_t)old_cap; i++) {
-        PyObject *k = old_slots[i * 2];
-        PyObject *v = old_slots[i * 2 + 1];
-        if (!k) continue;
-        /* Insert into the fresh table by hand: py_dict_set() would look at
-         * d->slots, which still points at the old array here. */
-        uint32_t start = ((PyStr *)k)->hash % new_cap;
+    /* Rebuild from the insertion-order array rather than from the bucket array:
+     * it visits every live key exactly once and steps over the tombstones that
+     * deletes left behind, so a rehash also compacts them away. */
+    for (uint16_t n = 0; n < live && n < old_cap; n++) {
+        PyObject *k = d->order ? d->order[n] : 0;
+        if (!PY_DICT_KEY_LIVE(k)) continue;
+        PyObject *v = py_dict_get(d, k);
+        uint32_t start = (k->kind == PY_STR)
+                       ? (((PyStr *)k)->hash % new_cap)
+                       : (uint32_t)((uintptr_t)k & (new_cap - 1));
         for (uint32_t probe = 0; probe < new_cap; probe++) {
             uint32_t idx = (start + probe) % new_cap;
             if (!new_slots[idx * 2]) {
-                new_slots[idx * 2] = k;
+                new_slots[idx * 2]     = k;
                 new_slots[idx * 2 + 1] = v;
                 break;
             }
         }
+        if (new_order) new_order[n] = k;
     }
 
     d->slots = new_slots;
-    d->cap = new_cap;
+    d->cap   = new_cap;
+    if (new_order) d->order = new_order;
+    d->tombs = 0;
 }
 
 PyObject *py_dict_get(PyDict *dict, PyObject *key) {
@@ -689,9 +716,11 @@ PyObject *py_dict_get(PyDict *dict, PyObject *key) {
 }
 
 int py_dict_set(PyDict *dict, PyObject *key, PyObject *val) {
-    if (!dict) return -1;
+    if (!dict || !key) return -1;
 
-    if ((uint32_t)dict->len * 4 > (uint32_t)dict->cap * 3) {
+    /* Tombstones count toward occupancy: they keep probe chains alive, so the
+     * table only stays fast while live + deleted entries fit the load factor. */
+    if ((uint32_t)(dict->len + dict->tombs) * 4 > (uint32_t)dict->cap * 3) {
         dict_rehash(dict);
     }
 
@@ -699,26 +728,31 @@ int py_dict_set(PyDict *dict, PyObject *key, PyObject *val) {
     uint32_t cap = dict->cap;
     uint32_t i;
 
-    if (key && key->kind == PY_STR) {
+    if (!slots || !cap) return -1;
+    if (key->kind == PY_STR) {
         i = ((PyStr *)key)->hash % cap;
     } else {
-        uintptr_t h = (uintptr_t)key;
-        i = (uint32_t)(h & (cap - 1));
+        i = (uint32_t)((uintptr_t)key & (cap - 1));
     }
 
+    int32_t tomb = -1;
     for (uint32_t probe = 0; probe < cap; probe++) {
         uint32_t idx = (i + probe) % cap;
-        if (slots[idx * 2] == 0) {
-            slots[idx * 2]     = key;
-            slots[idx * 2 + 1] = val;
-            dict->len++;
-            return 0;
+        PyObject *k = slots[idx * 2];
+        if (k == PY_DICT_TOMB) {
+            if (tomb < 0) tomb = (int32_t)idx;
+            continue;
         }
-        if (py_eq(slots[idx * 2], key)) {
+        if (!k) {
+            return dict_insert_at(dict, (tomb >= 0) ? (uint32_t)tomb : idx, key, val);
+        }
+        if (py_eq(k, key)) {
             slots[idx * 2 + 1] = val;
             return 0;
         }
     }
+    /* Table has no empty slot left but may still have a reusable tombstone. */
+    if (tomb >= 0) return dict_insert_at(dict, (uint32_t)tomb, key, val);
     return -1;
 }
 
@@ -732,14 +766,56 @@ int py_dict_del(PyDict *dict, PyObject *key) {
     int32_t idx = dict_find(dict, key);
     if (idx < 0) return -1;
     PyObject **slots = PY_DICT_SLOTS(dict);
-    slots[idx * 2]     = 0;
+    uint16_t before = dict->len;
+
+    slots[idx * 2]     = PY_DICT_TOMB;
     slots[idx * 2 + 1] = 0;
     dict->len--;
+    dict->tombs++;
+
+    /* Keep the insertion-order array dense and ordered (a delete is O(n), and
+     * these dicts are small; iteration order is what repr and json need). */
+    if (dict->order) {
+        uint16_t w = 0;
+        int dropped = 0;
+        for (uint16_t r = 0; r < before && r < dict->cap; r++) {
+            PyObject *ok = dict->order[r];
+            if (!dropped && PY_DICT_KEY_LIVE(ok) && py_eq(ok, key)) {
+                dropped = 1;
+                continue;
+            }
+            dict->order[w++] = ok;
+        }
+    }
+
+    if ((uint32_t)(dict->len + dict->tombs) * 4 > (uint32_t)dict->cap * 3) {
+        dict_rehash(dict);
+    }
     return 0;
 }
 
 uint16_t py_dict_len(PyDict *dict) {
     return dict ? dict->len : 0;
+}
+
+PyObject *py_dict_key_at(PyDict *dict, uint16_t i) {
+    if (!dict) return 0;
+    if (dict->order) {
+        if (i >= dict->len || i >= dict->cap) return 0;
+        PyObject *k = dict->order[i];
+        return PY_DICT_KEY_LIVE(k) ? k : 0;
+    }
+    /* No order array (the arena was full when the dict was made): fall back to
+     * walking the bucket table so repr/json still see every entry. */
+    PyObject **slots = PY_DICT_SLOTS(dict);
+    uint16_t seen = 0;
+    for (uint32_t b = 0; b < (uint32_t)dict->cap; b++) {
+        PyObject *k = slots[b * 2];
+        if (!PY_DICT_KEY_LIVE(k)) continue;
+        if (seen == i) return k;
+        seen++;
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -863,6 +939,33 @@ int py_set_subscr(PyObject *obj, PyObject *key, PyObject *val) {
         return py_dict_set((PyDict *)obj, key, val);
     }
     return -1;
+}
+
+/* `del obj[key]`. This used to be spelled "store NULL at the subscript", so
+ * `del d['a']` left the key in place holding a None value and `del l[0]`
+ * produced [None, 2, 3] — nothing was ever removed, and len() never moved. */
+int py_del_subscr(PyObject *obj, PyObject *key) {
+    if (!obj || !key) return -1;
+
+    if (obj->kind == PY_DICT) {
+        return py_dict_del((PyDict *)obj, key);
+    }
+
+    if (obj->kind == PY_LIST) {
+        if (key->kind != PY_INT) return -2;
+        PyList *l = (PyList *)obj;
+        int64_t idx = ((PyInt *)key)->value;
+        int64_t n = (int64_t)l->len;
+        if (idx < 0) idx += n;
+        if (idx < 0 || idx >= n) return -1;
+        for (int64_t i = idx; i + 1 < n; i++) l->items[i] = l->items[i + 1];
+        l->len--;
+        l->items[l->len] = 0;
+        return 0;
+    }
+
+    /* str / tuple / set are either immutable or not subscriptable. */
+    return -2;
 }
 
 /* -------------------------------------------------------------------------

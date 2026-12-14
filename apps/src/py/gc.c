@@ -75,8 +75,8 @@ static void gc_mark_obj(PyObject *o) {
         PyObject **slots = PY_DICT_SLOTS(d);
         /* Each slot = [key, val], 2 * cap entries */
         for (uint32_t i = 0; i < (uint32_t)d->cap * 2; i += 2) {
-            if (slots[i])     gc_mark_obj(slots[i]);     /* key */
-            if (slots[i + 1]) gc_mark_obj(slots[i + 1]); /* val */
+            if (PY_DICT_KEY_LIVE(slots[i])) gc_mark_obj(slots[i]); /* key */
+            if (slots[i + 1])               gc_mark_obj(slots[i + 1]); /* val */
         }
         break;
     }

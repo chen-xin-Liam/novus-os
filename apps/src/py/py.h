@@ -115,10 +115,23 @@ typedef struct {
     uint16_t   len;
     uint16_t   cap;
     PyObject **slots;    /* cap * 2 entries, arena-allocated */
+    PyObject **order;    /* cap entries: live keys in insertion order */
+    uint16_t   tombs;    /* tombstone slots currently in `slots` */
+    uint16_t   _pad;
 } PyDict;
 
 /* Convenience macro: get pointer to dict's slot array */
 #define PY_DICT_SLOTS(d) ((d)->slots)
+
+/* Deleted-slot marker for the open-addressing table. Leaving a plain NULL
+ * behind would end a linear-probe chain and hide every key that had been
+ * inserted after the deleted one, so the lookup would report "missing" for a
+ * key that is still there. A tombstone keeps the chain walkable and tells
+ * insertion that it may reuse the slot. */
+#define PY_DICT_TOMB ((PyObject *)(uintptr_t)1)
+
+/* A slot key is "live" when it holds a real key (not empty, not a tombstone). */
+#define PY_DICT_KEY_LIVE(k) ((k) != 0 && (k) != PY_DICT_TOMB)
 
 /* Code object: compiled bytecode + metadata */
 typedef struct {
@@ -455,6 +468,10 @@ int     py_dict_set(PyDict *dict, PyObject *key, PyObject *val);
 int     py_dict_has(PyDict *dict, PyObject *key);
 int     py_dict_del(PyDict *dict, PyObject *key);
 uint16_t py_dict_len(PyDict *dict);
+/* The i-th live key in insertion order (0 when i is past the end). Iteration
+ * for repr/json must use this rather than the bucket array: bucket order is a
+ * hash artefact, and CPython has printed dicts in insertion order since 3.7. */
+PyObject *py_dict_key_at(PyDict *dict, uint16_t i);
 
 /* Attribute access */
 PyObject *py_get_attr(PyObject *obj, PyStr *name);
@@ -463,6 +480,9 @@ int     py_set_attr(PyObject *obj, PyStr *name, PyObject *val);
 /* Subscript */
 PyObject *py_get_subscr(PyObject *obj, PyObject *key);
 int     py_set_subscr(PyObject *obj, PyObject *key, PyObject *val);
+/* `del obj[key]`: removes the entry (dict) or the element (list). Returns 0 on
+ * success, -1 when the key/index is absent, -2 when the type has no deletion. */
+int     py_del_subscr(PyObject *obj, PyObject *key);
 
 /* Number ops */
 PyObject *py_add(PyObject *a, PyObject *b);
