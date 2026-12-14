@@ -870,6 +870,70 @@ const CASES: &[Case] = &[
         src: "def words(line):\n    parts = line.split(',')\n    out = []\n    for p in parts:\n        out.append(p.strip())\n    return out\nprint(words(' a , b ,c '))",
         expect: "['a', 'b', 'c']\n",
     },
+    /* "Missing is not None". A missing attribute or an unbound name used to push
+     * a NULL operand-stack slot that every later opcode read as None, so
+     * `obj.nope()` ran, printed nothing and exited 0. These cases assert the
+     * exception CPython raises, and for plain receivers the exact message. */
+    Case {
+        name: "missing_attr_raises",
+        src: "try:\n    print([1, 2].missing)\nexcept AttributeError:\n    print('attr caught')",
+        expect: "attr caught\n",
+    },
+    Case {
+        name: "missing_attr_message",
+        src: "try:\n    [1, 2].missing\nexcept AttributeError as e:\n    print(e)",
+        expect: "'list' object has no attribute 'missing'\n",
+    },
+    Case {
+        name: "missing_attr_on_str",
+        src: "try:\n    print('abc'.nope(1))\nexcept AttributeError as e:\n    print('call:', e)",
+        expect: "call: 'str' object has no attribute 'nope'\n",
+    },
+    Case {
+        name: "missing_name_raises",
+        src: "try:\n    print(nope_name)\nexcept NameError as e:\n    print('name:', e)",
+        expect: "name: name 'nope_name' is not defined\n",
+    },
+    Case {
+        name: "missing_name_in_function",
+        src: "def f():\n    return other_missing\ntry:\n    f()\nexcept NameError as e:\n    print('fn:', e)",
+        expect: "fn: name 'other_missing' is not defined\n",
+    },
+    Case {
+        name: "store_attr_on_int",
+        src: "try:\n    (5).x = 1\nexcept AttributeError:\n    print('int attr store refused')",
+        expect: "int attr store refused\n",
+    },
+    Case {
+        name: "store_attr_on_str",
+        src: "try:\n    'abc'.foo = 1\nexcept AttributeError:\n    print('str attr store refused')",
+        expect: "str attr store refused\n",
+    },
+    /* `del obj.name` used to store NULL into the dict instead of removing the
+     * key; the entry stayed and `obj.name` read back as "never set". */
+    Case {
+        name: "del_attr_instance",
+        src: "class C:\n    pass\nc = C()\nc.k = 3\nprint(c.k)\ndel c.k\ntry:\n    print(c.k)\nexcept AttributeError as e:\n    print('gone:', e)",
+        expect: "3\ngone: 'C' object has no attribute 'k'\n",
+    },
+    Case {
+        name: "del_attr_twice",
+        src: "class Zed:\n    pass\nz = Zed()\nz.k = 1\ndel z.k\ntry:\n    del z.k\nexcept AttributeError as e:\n    print('twice:', e)",
+        expect: "twice: 'Zed' object has no attribute 'k'\n",
+    },
+    /* Every class used to be named after constant #0 (the class-name operand was
+     * a hard-coded `LOAD_CONST 0`), and OP_BUILD_CLASS popped a namespace dict
+     * the compiler never emitted, so the name came from a random stack slot. */
+    Case {
+        name: "class_name_in_error",
+        src: "class Widget:\n    pass\nw = Widget()\ntry:\n    w.paint\nexcept AttributeError as e:\n    print(e)",
+        expect: "'Widget' object has no attribute 'paint'\n",
+    },
+    Case {
+        name: "inherited_class_name",
+        src: "class Base:\n    pass\nclass Derived(Base):\n    pass\nd = Derived()\ntry:\n    d.gone\nexcept AttributeError as e:\n    print(e)",
+        expect: "'Derived' object has no attribute 'gone'\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

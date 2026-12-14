@@ -1034,7 +1034,13 @@ impl<'a> Compiler<'a> {
             AstKind::ClassDef => {
                 let cd = node as *const ClassDefNode;
                 self.emit(OP_LOAD_BUILD_CLASS, 0);
-                self.emit(OP_LOAD_CONST, 0);  /* name placeholder */
+                /* The class name used to be `LOAD_CONST 0` — constant #0, i.e.
+                 * whatever literal happened to be first in the module. Every
+                 * class was named after the wrong string (usually None), which
+                 * showed up in AttributeError messages ("'object' object has no
+                 * attribute") and in exception naming. Intern the real one. */
+                let nidx = self.add_const(ConstVal::Str((*cd).name, (*cd).name_len));
+                self.emit(OP_LOAD_CONST, nidx);
                 for i in 0..(*cd).nbases as usize { self.compile_expr(unsafe { *(*cd).bases.add(i) }); }
                 self.emit(OP_BUILD_CLASS, (*cd).nbases as u16);
                 let target = self.mk_id_ptr((*cd).name, (*cd).name_len);

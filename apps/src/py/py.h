@@ -549,6 +549,11 @@ PyObject *py_dict_key_at(PyDict *dict, uint16_t i);
 /* Attribute access */
 PyObject *py_get_attr(PyObject *obj, PyStr *name);
 int     py_set_attr(PyObject *obj, PyStr *name, PyObject *val);
+/* `del obj.name`: removes the entry for real. The old call site stored a NULL
+ * value (py_set_attr(obj, name, 0)), which left the key occupying a slot and
+ * made a missing attribute indistinguishable from a deleted one. Returns 0 on
+ * success, -1 when the attribute is absent or the type has no writable attrs. */
+int     py_del_attr(PyObject *obj, PyStr *name);
 
 /* Subscript */
 PyObject *py_get_subscr(PyObject *obj, PyObject *key);

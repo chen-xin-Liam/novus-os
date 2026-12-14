@@ -1030,6 +1030,22 @@ int py_set_attr(PyObject *obj, PyStr *name, PyObject *val) {
     return -1;
 }
 
+/* `del obj.name` has to remove the key, not overwrite its value with NULL: a
+ * NULL-valued live slot still occupies the dict, breaks rehash accounting and
+ * leaves `obj.name` answering NULL — indistinguishable from "never set". Like
+ * CPython, only the object's own dict is searched (a class attribute cannot be
+ * deleted through an instance). */
+int py_del_attr(PyObject *obj, PyStr *name) {
+    if (!obj || !name) return -1;
+    PyDict *d = 0;
+    if (obj->kind == PY_INSTANCE)      d = ((PyInstance *)obj)->attrs;
+    else if (obj->kind == PY_CLASS)    d = ((PyClass *)obj)->attrs;
+    else if (obj->kind == PY_MODULE)   d = ((PyModule *)obj)->globals;
+    if (!d) return -1;
+    if (!py_dict_has(d, (PyObject *)name)) return -1;
+    return py_dict_del(d, (PyObject *)name);
+}
+
 /* -------------------------------------------------------------------------
  * Subscript
  * ------------------------------------------------------------------------- */

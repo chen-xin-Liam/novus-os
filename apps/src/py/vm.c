@@ -1838,6 +1838,110 @@ static void vm_raise_builtin(PyFrame *f, const char *name, uint16_t len) {
     f->exc = py_exception_new((PyClass *)cls, py_tuple_new(0, 0));
 }
 
+/* -------------------------------------------------------------------------
+ * "Missing is not None"
+ *
+ * Reading an attribute that does not exist, or a name that was never bound,
+ * used to push a NULL (arena zero) slot and the rest of the program then saw
+ * it as None: `obj.missing("x")` printed nothing and exited 0, `undefined_name`
+ * evaluated to None. None of that is Python — the failure vanished silently.
+ * The helpers below give these paths the exception CPython raises, with the
+ * message CPython prints.
+ * ------------------------------------------------------------------------- */
+
+/* Type name of `o` as CPython writes it in AttributeError. Instances and
+ * exceptions report their class name ('C' rather than 'object'), which is what
+ * a reader needs to know when the message says an attribute is missing. */
+static void py_type_name(PyObject *o, const char **out, uint32_t *len) {
+    if (!o) { *out = "NoneType"; *len = 8; return; }
+    if (o->kind == PY_INSTANCE) {
+        PyInstance *in = (PyInstance *)o;
+        if (in->cls && in->cls->name && in->cls->name->len) {
+            *out = (const char *)in->cls->name->data;
+            *len = in->cls->name->len;
+            return;
+        }
+    }
+    if (o->kind == PY_EXCEPTION) {
+        PyException *ex = (PyException *)o;
+        if (ex->cls && ex->cls->name && ex->cls->name->len) {
+            *out = (const char *)ex->cls->name->data;
+            *len = ex->cls->name->len;
+            return;
+        }
+    }
+    switch (o->kind) {
+    case PY_NONE:          *out = "NoneType"; *len = 8; return;
+    case PY_BOOL:          *out = "bool"; *len = 4; return;
+    case PY_INT:           *out = "int"; *len = 3; return;
+    case PY_FLOAT:         *out = "float"; *len = 5; return;
+    case PY_STR:           *out = "str"; *len = 3; return;
+    case PY_LIST:          *out = "list"; *len = 4; return;
+    case PY_TUPLE:         *out = "tuple"; *len = 5; return;
+    case PY_DICT:          *out = "dict"; *len = 4; return;
+    case PY_SET:           *out = "set"; *len = 3; return;
+    case PY_FUNCTION:      *out = "function"; *len = 8; return;
+    case PY_CLASS:         *out = "type"; *len = 4; return;
+    case PY_INSTANCE:      *out = "object"; *len = 6; return;
+    case PY_MODULE:        *out = "module"; *len = 6; return;
+    case PY_EXCEPTION:     *out = "Exception"; *len = 9; return;
+    case PY_CODE:          *out = "code"; *len = 4; return;
+    case PY_BUILTIN_FN:    *out = "builtin_function_or_method"; *len = 26; return;
+    case PY_ITER:          *out = "iterator"; *len = 8; return;
+    case PY_BOUND_METHOD:  *out = "builtin_function_or_method"; *len = 26; return;
+    default:               *out = "object"; *len = 6; return;
+    }
+}
+
+/* Raise `clsname` inside f with a single string argument, so `except X as e:
+ * print(e)` shows the same sentence CPython would. Long names are clipped: the
+ * message is cosmetic, the exception class is what the program reacts to. */
+static void vm_raise_msg(PyFrame *f, const char *clsname, uint16_t clslen, PyStr *msg) {
+    PyObject *cls = py_dict_get((PyDict *)f->builtins,
+                                (PyObject *)py_str_new((const uint8_t *)clsname, clslen));
+    if (!cls) cls = py_dict_get((PyDict *)f->builtins,
+                                (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12));
+    if (!cls) return;
+    PyObject *args[1];
+    args[0] = (PyObject *)msg;
+    f->exc = py_exception_new((PyClass *)cls, py_tuple_new(args, msg ? 1 : 0));
+}
+
+static uint32_t msg_append(char *buf, uint32_t n, uint32_t cap, const char *s, uint32_t max) {
+    uint32_t k = 0;
+    while (s[k] && k < max && n < cap) buf[n++] = s[k++];
+    return n;
+}
+
+static uint32_t msg_append_bytes(char *buf, uint32_t n, uint32_t cap,
+                                 const uint8_t *s, uint32_t lenes, uint32_t max) {
+    for (uint32_t k = 0; k < lenes && k < max && n < cap; k++) buf[n++] = (char)s[k];
+    return n;
+}
+
+static void vm_raise_attr_error(PyFrame *f, PyObject *o, PyStr *name) {
+    char buf[192];
+    uint32_t n = 0;
+    const char *tn;
+    uint32_t tnl;
+    py_type_name(o, &tn, &tnl);
+    n = msg_append(buf, n, sizeof(buf), "'", 1);
+    n = msg_append_bytes(buf, n, sizeof(buf), (const uint8_t *)tn, tnl, 40);
+    n = msg_append(buf, n, sizeof(buf), "' object has no attribute '", 28);
+    if (name) n = msg_append_bytes(buf, n, sizeof(buf), name->data, name->len, 64);
+    n = msg_append(buf, n, sizeof(buf), "'", 1);
+    vm_raise_msg(f, "AttributeError", 14, (PyStr *)py_str_new((const uint8_t *)buf, n));
+}
+
+static void vm_raise_name_error(PyFrame *f, PyStr *name) {
+    char buf[112];
+    uint32_t n = 0;
+    n = msg_append(buf, n, sizeof(buf), "name '", 6);
+    if (name) n = msg_append_bytes(buf, n, sizeof(buf), name->data, name->len, 64);
+    n = msg_append(buf, n, sizeof(buf), "' is not defined", 16);
+    vm_raise_msg(f, "NameError", 9, (PyStr *)py_str_new((const uint8_t *)buf, n));
+}
+
 static int32_t py_vm_run_frame(PyFrame *f) {
     while (1) {
         uint8_t op = *f->ip++;
@@ -1857,6 +1961,7 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
             PyObject *v = py_dict_get((PyDict *)f->globals, (PyObject *)name);
             if (!v) v = py_dict_get((PyDict *)f->builtins, (PyObject *)name);
+            if (!v) { vm_raise_name_error(f, name); break; }
             vm_push(f, v);
             break;
         }
@@ -1868,7 +1973,8 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
         case OP_DELETE_NAME: {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            py_dict_del((PyDict *)f->globals, (PyObject *)name);
+            if (py_dict_del((PyDict *)f->globals, (PyObject *)name) < 0)
+                vm_raise_name_error(f, name);
             break;
         }
 
@@ -1886,6 +1992,7 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
             PyObject *v = py_dict_get((PyDict *)f->builtins, (PyObject *)name);
             if (!v) v = py_dict_get((PyDict *)f->globals, (PyObject *)name);
+            if (!v) { vm_raise_name_error(f, name); break; }
             vm_push(f, v);
             break;
         }
@@ -1904,20 +2011,29 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_LOAD_ATTR: {
             PyObject *o = vm_pop(f);
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            vm_push(f, py_get_attr(o, name));
+            PyObject *v = py_get_attr(o, name);
+            /* A missing attribute used to push NULL, which every later op read
+             * as None: `obj.nope()` then "worked" and did nothing. */
+            if (!v) { vm_raise_attr_error(f, o, name); break; }
+            vm_push(f, v);
             break;
         }
         case OP_STORE_ATTR: {
             PyObject *v = vm_pop(f);
             PyObject *o = vm_pop(f);
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            py_set_attr(o, name, v);
+            /* ints/strs/lists have no writable attributes; storing into one was
+             * a silent no-op, so the assignment looked like it happened. */
+            if (py_set_attr(o, name, v) < 0) vm_raise_attr_error(f, o, name);
             break;
         }
         case OP_DELETE_ATTR: {
             PyObject *o = vm_pop(f);
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            py_set_attr(o, name, 0);
+            /* `del obj.name` used to store a NULL value: the key stayed in the
+             * dict and a later read looked like "never set". Delete the entry
+             * for real, and say so when there was nothing to delete. */
+            if (py_del_attr(o, name) < 0) vm_raise_attr_error(f, o, name);
             break;
         }
 
@@ -2317,32 +2433,29 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
         case OP_LOAD_BUILD_CLASS: {
-            /* push builtins.__build_class__ — simplified: push class_new_builtin */
-            vm_push(f, g_default_builtins);
+            /* Marker only. It used to push the builtins dict, and OP_BUILD_CLASS
+             * then popped it as the class namespace, so every class body left an
+             * extra value on the operand stack. */
             break;
         }
         case OP_BUILD_CLASS: {
-            /* stack: [ns] [bases] [name] → pop, call __build_class__ */
-            PyObject *ns    = vm_pop(f);
-            PyObject *bases = vm_pop(f);
-            PyObject *name  = vm_pop(f);
-            /* Simplified: create class with single base (or None) */
-            PyObject *base = py_none();
-            if (bases && bases->kind == PY_TUPLE && ((PyTuple *)bases)->len > 0)
-                base = ((PyTuple *)bases)->items[0];
-            if (bases && bases->kind == PY_LIST && ((PyList *)bases)->len > 0)
-                base = ((PyList *)bases)->items[0];
-            PyClass *cls = (PyClass *)py_class_new((PyStr *)name, base);
-            /* Copy attrs from ns dict */
-            if (ns && ns->kind == PY_DICT) {
-                PyDict *d = (PyDict *)ns;
-                for (uint16_t i = 0; i < d->len; i++) {
-                    PyObject *k = py_dict_key_at(d, i);
-                    if (!k) continue;
-                    PyObject *v = py_dict_get(d, k);
-                    if (v) py_set_attr((PyObject *)cls, (PyStr *)k, v);
-                }
-            }
+            /* Compiler stack: [name][base]… with arg = number of bases. The old
+             * code popped [ns][bases][name] — a namespace dict and a tuple the
+             * compiler never emits — so it read the class name out of an
+             * unrelated stack slot and `py_class_new` received a PyObject*
+             * reinterpreted as PyStr*: class names were garbage memory, and
+             * every AttributeError said "'object' object has no attribute". */
+            PyObject *bs[8];
+            uint16_t nb = arg;
+            if (nb > 8) nb = 8;
+            for (uint16_t i = 0; i < nb; i++) bs[i] = vm_pop(f);
+            for (uint16_t i = nb; i < arg; i++) (void)vm_pop(f);   /* discard extras */
+            PyObject *name = vm_pop(f);
+            PyObject *base = (nb > 0) ? bs[nb - 1] : py_none();    /* first written base */
+            PyStr *cname = (name && name->kind == PY_STR)
+                         ? (PyStr *)name
+                         : (PyStr *)py_str_new((const uint8_t *)"class", 5);
+            PyClass *cls = (PyClass *)py_class_new(cname, base);
             vm_push(f, (PyObject *)cls);
             break;
         }
