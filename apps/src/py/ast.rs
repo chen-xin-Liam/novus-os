@@ -406,7 +406,15 @@ pub struct FunctionDefNode {
     pub body: *mut *mut u8,
     pub nbody: u16,
     pub is_async: u8,
+    pub has_vararg: u8,   /* signature had `*name` */
+    pub has_kwarg: u8,    /* signature had `**name` */
     pub _pad3: u8,
+    pub vararg_name: *const u8,
+    pub vararg_len: u16,
+    pub _pad4: u16,
+    pub kwarg_name: *const u8,
+    pub kwarg_len: u16,
+    pub _pad5: u16,
 }
 
 #[repr(C)]

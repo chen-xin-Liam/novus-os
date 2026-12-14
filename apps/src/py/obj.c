@@ -218,6 +218,8 @@ PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
     o->nvarnames   = nvarnames;
     o->ncellvars   = 0;
     o->nargs       = 0;
+    o->vararg      = 0xFFFF;   /* no `*args` — a zero here would point at locals[0] */
+    o->kwarg       = 0xFFFF;
 
     uint8_t *p = (uint8_t *)(o + 1);
     if (bc_len && bc) {

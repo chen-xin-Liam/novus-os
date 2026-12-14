@@ -324,18 +324,72 @@ impl<'a> Parser<'a> {
                                        core::mem::align_of::<u16>())
             as *mut u16;
 
+        let mut has_vararg = false;
+        let mut has_kwarg = false;
+        let mut vararg_name: *const u8 = core::ptr::null();
+        let mut vararg_len: u16 = 0;
+        let mut kwarg_name: *const u8 = core::ptr::null();
+        let mut kwarg_len: u16 = 0;
+
         if !self.match_punct(b')') {
+            /* `*name` / `**name` are part of the signature, not expressions, so
+             * they are recognised by token text. Before this the loop only
+             * accepted a plain Name: the star fell through to
+             * error("expected argument name") + break, the signature was cut
+             * short, and `def f(*args)` was silently compiled as a zero-argument
+             * function — arguments then could never be passed to it at all. */
             loop {
-                let arg = match self.match_name() {
-                    Some(n) => n,
-                    None => { self.error(b"expected argument name"); break; }
-                };
-                if nargs < max_args {
-                    unsafe {
-                        *names_arr.add(nargs as usize) = arg.as_ptr();
-                        *lens_arr.add(nargs as usize) = arg.len() as u16;
+                let star = if self.peek_kind() == TokenKind::Operator { self.peek_text() } else { b"" };
+                if star == b"*" || star == b"**" {
+                    let is_kw = star == b"**";
+                    self.advance();
+                    let (nptr, nlen) = match self.match_name() {
+                        Some(n) => (n.as_ptr(), n.len() as u16),
+                        None => {
+                            /* A bare `*` marks the following parameters as
+                             * keyword-only, and keyword-only parameters have no
+                             * binding slot in this VM. Refuse the signature
+                             * instead of quietly dropping the restriction. */
+                            self.error(b"keyword-only parameter unsupported");
+                            while !self.is_eof() &&
+                                  !(self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b")") {
+                                self.advance();
+                            }
+                            break;
+                        }
+                    };
+                    if is_kw {
+                        if has_kwarg { self.error(b"duplicate **kwargs"); }
+                        kwarg_name = nptr;
+                        kwarg_len = nlen;
+                        has_kwarg = true;
+                    } else {
+                        if has_vararg { self.error(b"duplicate *args"); }
+                        vararg_name = nptr;
+                        vararg_len = nlen;
+                        has_vararg = true;
                     }
-                    nargs += 1;
+                } else {
+                    let arg = match self.match_name() {
+                        Some(n) => n,
+                        None => { self.error(b"expected argument name"); break; }
+                    };
+                    if has_vararg || has_kwarg {
+                        /* `def f(*a, b)` / `def f(**k, b)`: `b` is keyword-only. */
+                        self.error(b"keyword-only parameter unsupported");
+                        while !self.is_eof() &&
+                              !(self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b")") {
+                            self.advance();
+                        }
+                        break;
+                    }
+                    if nargs < max_args {
+                        unsafe {
+                            *names_arr.add(nargs as usize) = arg.as_ptr();
+                            *lens_arr.add(nargs as usize) = arg.len() as u16;
+                        }
+                        nargs += 1;
+                    }
                 }
                 if self.match_punct(b',') { continue; }
                 break;
@@ -373,6 +427,12 @@ impl<'a> Parser<'a> {
             (*node).body = body.0;
             (*node).nbody = body.1;
             (*node).is_async = 0;
+            (*node).has_vararg = if has_vararg { 1 } else { 0 };
+            (*node).has_kwarg = if has_kwarg { 1 } else { 0 };
+            (*node).vararg_name = vararg_name;
+            (*node).vararg_len = vararg_len;
+            (*node).kwarg_name = kwarg_name;
+            (*node).kwarg_len = kwarg_len;
         }
         node as *mut u8
     }

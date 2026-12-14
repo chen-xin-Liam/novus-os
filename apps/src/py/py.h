@@ -142,6 +142,8 @@ typedef struct {
     uint16_t   nvarnames;    /* len of co_varnames */
     uint16_t   ncellvars;    /* len of co_cellvars (closure) */
     uint16_t   nargs;        /* positional parameter count (0 for module code) */
+    uint16_t   vararg;       /* local slot for `*args`, 0xFFFF = signature has none */
+    uint16_t   kwarg;        /* local slot for `**kwargs`, 0xFFFF = signature has none */
     /* Followed by: bytecode bytes, then consts[], names[], varnames[] ptrs */
 } PyCode;
 

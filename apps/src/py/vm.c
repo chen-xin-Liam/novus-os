@@ -18,6 +18,11 @@
  * ------------------------------------------------------------------------- */
 
 static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs);
+
+/* Defined further down; used by the binder below once the frame helpers exist. */
+static PyObject *call_type_error(void);
+static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t nargs,
+                                    PyObject **names, PyObject **vals, uint16_t nkw);
 /* Same, with keyword arguments: `names[k]` is the spelled name of `vals[k]`.
  * Positional values are `args[0..nargs)`; keyword values live in `vals`, which
  * may point past the positional block of the same array. */
@@ -908,6 +913,97 @@ static int class_is_exception(PyClass *c) {
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Binding a call to a user function frame
+ *
+ * One place now decides how many values a signature accepts. Before this the
+ * only rule was `nargs != callee->nargs`, so a signature with `*args` or
+ * `**kwargs` could never be called with the extra values they exist to
+ * collect: `def f(*args): print(len(args))` was compiled with nargs = 0 and
+ * every `f(1, 2)` raised TypeError.
+ *   - params 0..nargs-1 take the positional values, in order
+ *   - the rest of the positionals are packed into a tuple when the signature
+ *     has `*args`, otherwise the call is a TypeError
+ *   - a keyword that names a parameter fills it (a second value for the same
+ *     parameter, or a value for one already filled positionally, is a
+ *     TypeError); every other keyword goes into the `**kwargs` dict, and
+ *     without `**kwargs` an unknown name is a TypeError
+ * ------------------------------------------------------------------------- */
+static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t nargs,
+                                    PyObject **names, PyObject **vals, uint16_t nkw) {
+    PyCode *callee = (PyCode *)fn->code;
+    if (!callee || callee->ob.kind != PY_CODE) { g_last_exception = 0; return py_none(); }
+    uint16_t np = callee->nargs;
+    int has_var = callee->vararg != 0xFFFF;
+    int has_kw  = callee->kwarg != 0xFFFF;
+    if (np > PY_LOCAL_SIZE) return call_type_error();
+    if (nargs > np && !has_var) return call_type_error();        /* too many */
+    if (has_var && callee->vararg >= PY_LOCAL_SIZE) return call_type_error();
+    if (has_kw  && callee->kwarg  >= PY_LOCAL_SIZE) return call_type_error();
+
+    PyObject **vn = code_get_varnames(callee);
+    /* Validate every keyword before a frame exists, so a bad call leaves no
+     * half-bound locals behind. */
+    uint32_t filled = 0;
+    for (uint16_t i = 0; i < nargs && i < np; i++) filled |= (uint32_t)1u << i;
+    for (uint16_t k = 0; k < nkw; k++) {
+        if (!names[k]) return call_type_error();
+        int slot = -1;
+        for (uint16_t i = 0; i < np; i++) {
+            if (vn[i] && py_eq(names[k], vn[i])) { slot = (int)i; break; }
+        }
+        if (slot < 0) {
+            /* No parameter by that name: it belongs to `**kwargs` if the
+             * signature has one, otherwise the call is wrong. */
+            if (!has_kw) return call_type_error();
+            continue;
+        }
+        if (filled & ((uint32_t)1u << (uint16_t)slot)) return call_type_error();
+        filled |= (uint32_t)1u << (uint16_t)slot;
+    }
+    /* Every parameter needs a value: `def f(a, b)` accepts `f(1, b=2)` and
+     * rejects `f(1)`. */
+    if (nargs < np) {
+        for (uint16_t i = 0; i < np; i++) {
+            if (!(filled & ((uint32_t)1u << i))) return call_type_error();
+        }
+    }
+
+    PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
+    if (!f) return 0;
+    for (uint16_t i = 0; i < np; i++) f->locals[i] = args[i];
+    for (uint16_t k = 0; k < nkw; k++) {
+        for (uint16_t i = 0; i < np; i++) {
+            if (vn[i] && py_eq(names[k], vn[i])) { f->locals[i] = vals[k]; break; }
+        }
+    }
+    if (has_var) {
+        uint16_t extra = (uint16_t)(nargs > np ? nargs - np : 0);
+        PyObject *t = py_tuple_new(extra ? args + np : 0, extra);
+        if (!t) { g_frame_top--; return call_type_error(); }
+        f->locals[callee->vararg] = t;
+    }
+    if (has_kw) {
+        PyDict *d = (PyDict *)py_dict_new();
+        if (!d) { g_frame_top--; return call_type_error(); }
+        for (uint16_t k = 0; k < nkw; k++) {
+            int known = 0;
+            for (uint16_t i = 0; i < np; i++) {
+                if (vn[i] && py_eq(names[k], vn[i])) { known = 1; break; }
+            }
+            if (!known) py_dict_set(d, names[k], vals[k]);
+        }
+        f->locals[callee->kwarg] = (PyObject *)d;
+    }
+    g_call_result = 0;
+    (void)py_vm_run_frame(f);
+    g_frame_top--;
+    if (f->exc) { g_last_exception = f->exc; g_call_result = 0; return 0; }
+    PyObject *ret = g_call_result ? g_call_result : py_none();
+    g_call_result = 0;
+    return ret;
+}
+
 static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
     if (!func) return py_none();
 
@@ -930,36 +1026,7 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
     }
 
     if (func->kind == PY_FUNCTION) {
-        PyFunction *fn = (PyFunction *)func;
-        PyCode *callee = (PyCode *)fn->code;
-        if (!callee || callee->ob.kind != PY_CODE) {
-            g_last_exception = 0;
-            return py_none();
-        }
-        /* Argument count is part of the contract: without this check a call
-         * with too few values left the missing locals NULL (read back as a
-         * NULL dereference) and extra ones were silently dropped. */
-        if (nargs != callee->nargs || nargs > PY_LOCAL_SIZE) {
-            PyObject *cls = py_dict_get((PyDict *)g_default_builtins,
-                                        (PyObject *)py_str_new((const uint8_t *)"TypeError", 9));
-            g_last_exception = cls ? py_exception_new((PyClass *)cls, py_tuple_new(0, 0)) : 0;
-            return 0;
-        }
-        PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
-        if (!f) return 0;
-        /* Copy args into locals (varnames[0..nargs-1] are the params) */
-        for (uint16_t i = 0; i < nargs && i < PY_LOCAL_SIZE; i++) {
-            f->locals[i] = args[i];
-        }
-        /* Execute until the frame finishes or throws */
-        g_call_result = 0;
-        (void)py_vm_run_frame(f);
-        /* Pop frame */
-        g_frame_top--;
-        if (f->exc) { g_last_exception = f->exc; g_call_result = 0; return 0; }
-        PyObject *ret = g_call_result ? g_call_result : py_none();
-        g_call_result = 0;
-        return ret;
+        return call_user_function((PyFunction *)func, args, nargs, 0, 0, 0);
     }
 
     /* Call an instance / class: __call__ attribute */
@@ -1002,45 +1069,7 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
     }
 
     if (func->kind == PY_FUNCTION) {
-        PyFunction *fn = (PyFunction *)func;
-        PyCode *callee = (PyCode *)fn->code;
-        if (!callee || callee->ob.kind != PY_CODE) { g_last_exception = 0; return py_none(); }
-        uint16_t np = callee->nargs;
-        if (nargs > np || np > PY_LOCAL_SIZE || nkw > PY_LOCAL_SIZE) return call_type_error();
-        PyObject **vn = code_get_varnames(callee);
-        /* Bind by name first so a bad keyword leaves no half-built frame behind:
-         * each keyword must name a parameter that the positional values did not
-         * already fill, and no parameter may be left empty. */
-        uint32_t bound = 0;      /* bit i set = parameter i has a value */
-        for (uint16_t i = 0; i < nargs; i++) bound |= (uint32_t)1u << i;
-        for (uint16_t k = 0; k < nkw; k++) {
-            if (!names[k]) return call_type_error();
-            int slot = -1;
-            for (uint16_t i = 0; i < np; i++) {
-                if (vn[i] && py_eq(names[k], vn[i])) { slot = (int)i; break; }
-            }
-            if (slot < 0) return call_type_error();          /* unknown name */
-            if (bound & ((uint32_t)1u << (uint16_t)slot)) return call_type_error(); /* dup */
-            bound |= (uint32_t)1u << (uint16_t)slot;
-        }
-        if (nargs < np && (bound & (((uint32_t)1u << np) - 1u)) != (((uint32_t)1u << np) - 1u))
-            return call_type_error();                        /* missing parameter */
-
-        PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
-        if (!f) return 0;
-        for (uint16_t i = 0; i < nargs && i < PY_LOCAL_SIZE; i++) f->locals[i] = args[i];
-        for (uint16_t k = 0; k < nkw; k++) {
-            for (uint16_t i = 0; i < np; i++) {
-                if (vn[i] && py_eq(names[k], vn[i])) { f->locals[i] = vals[k]; break; }
-            }
-        }
-        g_call_result = 0;
-        (void)py_vm_run_frame(f);
-        g_frame_top--;
-        if (f->exc) { g_last_exception = f->exc; g_call_result = 0; return 0; }
-        PyObject *ret = g_call_result ? g_call_result : py_none();
-        g_call_result = 0;
-        return ret;
+        return call_user_function((PyFunction *)func, args, nargs, names, vals, nkw);
     }
 
     /* Classes: positional only (exception args tuple / instance creation). The
@@ -1817,6 +1846,8 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
     code->nvarnames  = 0;
     code->ncellvars  = 0;
     code->nargs      = 0;
+    code->vararg     = 0xFFFF;
+    code->kwarg      = 0xFFFF;
     /* Copy bytecode */
     uint8_t *dst = (uint8_t *)(code + 1);
     for (uint32_t i = 0; i < bc_len; i++) dst[i] = bc[i];
@@ -1841,7 +1872,8 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
  * py_vm_exec_blob — run the flat code object the Rust compiler produces.
  *
  * Layout (little endian, same as compiler::build_code_obj):
- *   [bc_len u32][nconsts u16][nnames u16][nvarnames u16][pad u16]
+ *   [bc_len u32][nconsts u16][nnames u16][nvarnames u16][nargs u16]
+ *   [vararg u16][kwarg u16]   — local slots for `*args` / `**kwargs`, 0xFFFF = none
  *   [bytecode]
  *   [consts: tag u8 + payload]  tag 0=None 1=False 2=True 3=i64 4=f64 5=str(len u16 + bytes)
  *   [names: (data ptr u64, len u16)]  — pointers are arena addresses of the text
@@ -1908,15 +1940,22 @@ static uint32_t text_table_span(const uint8_t *p, const uint8_t *end, uint16_t c
  * nested blobs inside their parent's constant table (tag 6), so this is called
  * recursively — `depth` keeps a hostile/corrupt blob from recursing forever. */
 static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth) {
-    if (!blob || blob_len < 12 || depth > 8) return 0;
+    if (!blob || blob_len < 16 || depth > 8) return 0;
     uint32_t bc_len   = rd_u32(blob);
     uint16_t nconsts  = rd_u16(blob + 4);
     uint16_t nnames   = rd_u16(blob + 6);
     uint16_t nvarnames= rd_u16(blob + 8);
     uint16_t nargs    = rd_u16(blob + 10);
+    uint16_t vararg   = rd_u16(blob + 12);
+    uint16_t kwarg    = rd_u16(blob + 14);
+
+    /* A signature's `*args` / `**kwargs` slot is the varname index the packer
+     * writes; anything else would address a local this code cannot have. */
+    if (vararg != 0xFFFF && vararg >= nvarnames) return 0;
+    if (kwarg != 0xFFFF && kwarg >= nvarnames) return 0;
 
     const uint8_t *end = blob + blob_len;
-    const uint8_t *const_tab = blob + 12 + bc_len;
+    const uint8_t *const_tab = blob + 16 + bc_len;
     if (const_tab > end) return 0;
     uint32_t consts_bytes = consts_span(const_tab, end, nconsts);
     if (nconsts && consts_bytes == 0) return 0;
@@ -1938,9 +1977,11 @@ static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth)
     code->nvarnames = nvarnames;
     code->ncellvars = 0;
     code->nargs     = nargs;
+    code->vararg    = vararg;
+    code->kwarg     = kwarg;
 
     uint8_t *bc_dst = (uint8_t *)(code + 1);
-    for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[12 + i];
+    for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[16 + i];
 
     PyObject **cst = code_get_consts(code);
     const uint8_t *cur = const_tab;

@@ -126,6 +126,11 @@ pub struct Compiler<'a> {
     /// Positional parameter count of the code object being built; it goes into
     /// the blob header so `py_call` can check `f(1, 2)` against `def f(a)`.
     nargs: u16,
+    /// Local slot that receives `*args` (0xFFFF = the signature has none), and
+    /// the one that receives `**kwargs`. Both go into the blob header so the
+    /// callers can pack the extra values instead of rejecting the call.
+    vararg_idx: u16,
+    kwarg_idx: u16,
     _lt: core::marker::PhantomData<&'a mut Arena>,
     bc: [u8; MAX_CODE_BYTES],
     bc_len: usize,
@@ -177,6 +182,8 @@ impl<'a> Compiler<'a> {
             arena: p,
             in_function: false,
             nargs: 0,
+            vararg_idx: 0xFFFF,
+            kwarg_idx: 0xFFFF,
             _lt: core::marker::PhantomData,
             bc: [0u8; MAX_CODE_BYTES],
             bc_len: 0,
@@ -211,6 +218,8 @@ impl<'a> Compiler<'a> {
             arena,
             in_function: true,
             nargs: 0,
+            vararg_idx: 0xFFFF,
+            kwarg_idx: 0xFFFF,
             _lt: core::marker::PhantomData,
             bc: [0u8; MAX_CODE_BYTES],
             bc_len: 0,
@@ -253,6 +262,8 @@ impl<'a> Compiler<'a> {
         self.n_consts = 0;
         self.n_jumps = 0;
         self.nblocks = 0;
+        self.vararg_idx = 0xFFFF;
+        self.kwarg_idx = 0xFFFF;
     }
 
     /// Compile a module-level node (a `TupleNode` of statements).
@@ -657,6 +668,21 @@ impl<'a> Compiler<'a> {
             let name = unsafe { *(*fd).args_names.add(i) };
             let len = unsafe { *(*fd).args_lens.add(i) };
             sub.add_local(name, len);
+        }
+        /* `*args` / `**kwargs` own the locals right after the fixed parameters,
+         * so the caller can find them by index. `add_local` dedups by text, so
+         * the index is read back rather than assumed. */
+        if unsafe { (*fd).has_vararg } != 0 {
+            let name = unsafe { (*fd).vararg_name };
+            let len = unsafe { (*fd).vararg_len };
+            sub.add_local(name, len);
+            sub.vararg_idx = sub.find_varname(name, len).unwrap_or(0xFFFF);
+        }
+        if unsafe { (*fd).has_kwarg } != 0 {
+            let name = unsafe { (*fd).kwarg_name };
+            let len = unsafe { (*fd).kwarg_len };
+            sub.add_local(name, len);
+            sub.kwarg_idx = sub.find_varname(name, len).unwrap_or(0xFFFF);
         }
         for i in 0..unsafe { (*fd).nbody } as usize {
             sub.collect_decls(unsafe { *(*fd).body.add(i) });
@@ -1634,7 +1660,7 @@ impl<'a> Compiler<'a> {
     /* ---- flat code-object builder ---- */
 
     unsafe fn build_code_obj(&mut self) -> *mut u8 {
-        let header_size = 12usize;  /* bc_len u32 + nconsts u16 + nnames u16 + nvarnames u16 + pad u16 */
+        let header_size = 16usize;  /* bc_len u32 + nconsts/nnames/nvarnames/nargs u16 ×4 + vararg + kwarg u16 */
         /* Names/varnames are written as (u16 length + bytes), so the budget has
          * to be the same sum the writer produces. This used to reserve
          * size_of::<pointer>() + 2 per entry — the layout from when they were
@@ -1671,6 +1697,16 @@ impl<'a> Compiler<'a> {
              * value computed from a NULL. */
             let na = self.nargs;
             core::ptr::copy_nonoverlapping(&na as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            /* `*args` / `**kwargs`: local slot indices, 0xFFFF when the
+             * signature does not have one. Without these two the callee could
+             * not tell "the caller passed one argument too many" from "pack the
+             * rest", so every such call was a TypeError. */
+            let va = self.vararg_idx;
+            core::ptr::copy_nonoverlapping(&va as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
+            let ka = self.kwarg_idx;
+            core::ptr::copy_nonoverlapping(&ka as *const u16 as *const u8, cur, 2);
             cur = cur.add(2);
             core::ptr::copy_nonoverlapping(self.bc.as_ptr(), cur, self.bc_len);
             cur = cur.add(self.bc_len);
@@ -1762,7 +1798,7 @@ impl<'a> Compiler<'a> {
     /// Total size of the flat blob produced by `compile_module`. The caller
     /// needs it to hand the whole thing to the C VM.
     pub fn blob_len(&self) -> usize {
-        12 + self.bc_len
+        16 + self.bc_len
             + self.consts_len()
             + self.table_len(&self.name_lens[..self.n_names])
             + self.table_len(&self.varname_lens[..self.n_varnames])

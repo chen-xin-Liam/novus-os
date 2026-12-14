@@ -34,6 +34,12 @@ struct Case {
     expect: &'static str,
 }
 
+/* Flat code-object header: bc_len u32, then nconsts / nnames / nvarnames /
+ * nargs / vararg / kwarg u16. Every shape assertion below walks the bytecode
+ * from here, so the width lives in one place — it grew from 12 to 16 when
+ * `*args` / `**kwargs` needed a slot index each. */
+const HDR: usize = 16;
+
 const CASES: &[Case] = &[
     Case { name: "add", src: "print(1 + 2)", expect: "3\n" },
     Case { name: "str", src: "print('hello')", expect: "hello\n" },
@@ -694,6 +700,81 @@ const CASES: &[Case] = &[
         src: "print([*[1, [2, *[3]]], 4])",
         expect: "[1, [2, 3], 4]\n",
     },
+    /* `def f(*args)` / `def f(**kw)`. The signature loop only accepted a plain
+     * Name, so the star hit error("expected argument name") + break and the
+     * function was compiled with nargs = 0: every call with an argument was a
+     * TypeError, and `args` / `kw` never existed at all. */
+    Case {
+        name: "def_varargs_len",
+        src: "def f(*args):\n    print(len(args))\nf()\nf(1)\nf(1, 2, 3)",
+        expect: "0\n1\n3\n",
+    },
+    Case {
+        name: "def_varargs_repr",
+        src: "def f(*args):\n    print(args)\nf()\nf('a')\nf(1, 2, 3)",
+        expect: "()\n('a',)\n(1, 2, 3)\n",
+    },
+    Case {
+        name: "def_varargs_sum",
+        src: "def total(*vals):\n    s = 0\n    for v in vals:\n        s = s + v\n    return s\nprint(total())\nprint(total(5))\nprint(total(1, 2, 3))",
+        expect: "0\n5\n6\n",
+    },
+    Case {
+        name: "def_kwargs_len_repr",
+        src: "def h(**kw):\n    print(len(kw))\n    print(kw)\nh()\nh(x=1, y=2)",
+        expect: "0\n{}\n2\n{'x': 1, 'y': 2}\n",
+    },
+    Case {
+        name: "def_kwargs_lookup",
+        src: "def h(**kw):\n    print(kw['b'])\nh(a=1, b=2)",
+        expect: "2\n",
+    },
+    Case {
+        name: "def_fixed_plus_varargs",
+        src: "def g(a, *rest):\n    print(a)\n    print(rest)\ng(10)\ng(10, 20, 30)",
+        expect: "10\n()\n10\n(20, 30)\n",
+    },
+    Case {
+        name: "def_fixed_plus_kwargs",
+        src: "def k(a, **kw):\n    print(a)\n    print(kw)\nk(1)\nk(1, b=2, c=3)",
+        expect: "1\n{}\n1\n{'b': 2, 'c': 3}\n",
+    },
+    Case {
+        name: "def_varargs_and_kwargs",
+        src: "def m(a, *args, **kw):\n    print(a, args, kw)\nm(1)\nm(1, 2, 3)\nm(1, 2, 3, z=9)\nm(1, q=8)",
+        expect: "1 () {}\n1 (2, 3) {}\n1 (2, 3) {'z': 9}\n1 () {'q': 8}\n",
+    },
+    Case {
+        name: "def_varargs_unpacked_call",
+        src: "def g(*args):\n    print(args)\ng(*[4, 5])\ng(*[4], **{})",
+        expect: "(4, 5)\n(4,)\n",
+    },
+    Case {
+        name: "def_kwargs_unpacked_call",
+        src: "def h(x, **kw):\n    print(x)\n    print(kw)\nh(1, **{'k': 7})",
+        expect: "1\n{'k': 7}\n",
+    },
+    Case {
+        name: "def_varargs_loop_calls",
+        src: "def inner(n):\n    return n * 2\ndef outer(*vals):\n    total = 0\n    for v in vals:\n        total = total + inner(v)\n    return total\nprint(outer(1, 2, 3))",
+        expect: "12\n",
+    },
+    Case {
+        name: "def_kwargs_dict_ops",
+        src: "def f(**kw):\n    print(len(kw))\n    print('a' in kw)\nf(a=1, b=2)",
+        expect: "2\nTrue\n",
+    },
+    Case {
+        name: "def_kwargs_forwarded",
+        src: "def show(**kw):\n    print(kw)\ndef pass_through(**kw):\n    show(**kw)\nshow(a=1)\npass_through(b=2)",
+        expect: "{'a': 1}\n{'b': 2}\n",
+    },
+    /* 回归对照：普通 def 的参数绑参路径必须完全不变（旧版本也是这两条）。 */
+    Case {
+        name: "def_plain_params_still_bind",
+        src: "def f(a, b):\n    print(a)\n    print(b)\nf(1, 2)\nf(a=1, b=2)\nf(1, b=2)",
+        expect: "1\n2\n1\n2\n1\n2\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
@@ -762,8 +843,8 @@ fn main() {
     fn ops(blob: &[u8]) -> Vec<u8> {
         let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
         let mut v = Vec::new();
-        let mut i = 12;
-        while i + 2 < 12 + bc_len {
+        let mut i = HDR;
+        while i + 2 < HDR + bc_len {
             v.push(blob[i]);
             i += 3;
         }
@@ -825,13 +906,13 @@ fn main() {
             checks += 1;
             let mut load_next_arg: Option<u16> = None;
             let mut exit_pop_off: Option<usize> = None;
-            let mut off = 12usize;
-            while off + 3 <= 12 + bc_len {
+            let mut off = HDR;
+            while off + 3 <= HDR + bc_len {
                 let op = blob[off];
                 let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
                 if op == LOAD_NEXT { load_next_arg = Some(arg); }
                 /* 循环尾的 POP_TOP：LOAD_NEXT 之后、RETURN 之前的最后一个 POP_TOP */
-                if op == 0x38 { exit_pop_off = Some(off - 12); }
+                if op == 0x38 { exit_pop_off = Some(off - HDR); }
                 off += 3;
             }
             match (load_next_arg, exit_pop_off) {
@@ -851,8 +932,8 @@ fn main() {
             /* 收集 JUMP_ABSOLUTE 的操作数：break 的那个必须非 0 */
             let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
             let mut targets: Vec<u16> = Vec::new();
-            let mut off = 12usize;
-            while off + 3 <= 12 + bc_len {
+            let mut off = HDR;
+            while off + 3 <= HDR + bc_len {
                 if blob[off] == 0x2C {
                     targets.push(u16::from_le_bytes([blob[off + 1], blob[off + 2]]));
                 }
@@ -881,14 +962,14 @@ fn main() {
             let mut setup: Option<(usize, u16)> = None;
             let mut has_pop = false;
             let mut has_match = false;
-            let mut off = 12usize;
-            while off + 3 <= 12 + bc_len {
+            let mut off = HDR;
+            while off + 3 <= HDR + bc_len {
                 let op = blob[off];
                 let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
                 /* The except guard has its own opcode now, so a `return` can
                  * tell it apart from a finally guard. Either is a valid setup
                  * for a `try` that has no `finally` clause. */
-                if op == SETUP_FINALLY || op == SETUP_EXCEPT { setup = Some((off - 12, arg)); }
+                if op == SETUP_FINALLY || op == SETUP_EXCEPT { setup = Some((off - HDR, arg)); }
                 if op == POP_FINALLY { has_pop = true; }
                 if op == EXCEPT_MATCH { has_match = true; }
                 off += 3;
@@ -919,8 +1000,8 @@ fn main() {
             let mut has_fin_setup = false;
             let mut has_except_setup = false;
             let mut last_jump = 0u8;
-            let mut off = 12usize;
-            while off + 3 <= 12 + bc_len {
+            let mut off = HDR;
+            while off + 3 <= HDR + bc_len {
                 let op = blob[off];
                 if op == SETUP_FINALLY { has_fin_setup = true; }
                 if op == SETUP_EXCEPT { has_except_setup = true; }
@@ -947,7 +1028,7 @@ fn main() {
             checks += 1;
             let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
             let nconsts = u16::from_le_bytes([blob[4], blob[5]]) as usize;
-            let mut p = 12 + bc_len;
+            let mut p = HDR + bc_len;
             let mut code_tag_at: Option<usize> = None;
             for i in 0..nconsts {
                 let tag = blob[p];
@@ -974,13 +1055,13 @@ fn main() {
                 let l = u32::from_le_bytes([blob[at + 1], blob[at + 2], blob[at + 3], blob[at + 4]])
                     as usize;
                 let sub = &blob[at + 5..at + 5 + l];
-                l >= 12 && u16::from_le_bytes([sub[10], sub[11]]) == 1
+                l >= HDR && u16::from_le_bytes([sub[10], sub[11]]) == 1
             });
             let ok_call = {
                 let n = blob.len();
-                n >= 3 && blob[12 + bc_len - 9] == MAKE_FUNCTION || {
+                n >= 3 && blob[HDR + bc_len - 9] == MAKE_FUNCTION || {
                     /* the def is the first statement: LOAD_CONST, MAKE_FUNCTION, STORE */
-                    bc_len >= 9 && blob[12 + 3] == MAKE_FUNCTION
+                    bc_len >= 9 && blob[HDR + 3] == MAKE_FUNCTION
                 }
             };
             if !(ok_tag && ok_nargs && ok_call) {
@@ -1004,8 +1085,8 @@ fn main() {
         let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
         let mut abs: Vec<u16> = Vec::new();
         let mut unw: Vec<u16> = Vec::new();
-        let mut off = 12usize;
-        while off + 3 <= 12 + bc_len {
+        let mut off = HDR;
+        while off + 3 <= HDR + bc_len {
             let op = blob[off];
             let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
             if op == JUMP_ABSOLUTE { abs.push(arg); }
