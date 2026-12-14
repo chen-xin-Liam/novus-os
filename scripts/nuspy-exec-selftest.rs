@@ -219,6 +219,56 @@ const CASES: &[Case] = &[
         src: "def pair():\n    return [1, 2]\nl = pair()\nprint(l[0], l[1])",
         expect: "1 2\n",
     },
+    /* ---- return must go through `finally` (第 190 批) ---- */
+    Case {
+        name: "def_return_finally",
+        src: "def f():\n    try:\n        return 1\n    finally:\n        print('fin')\nprint(f())",
+        expect: "fin\n1\n",
+    },
+    Case {
+        name: "def_return_finally_nested",
+        src: "def f():\n    try:\n        try:\n            return 1\n        finally:\n            print('inner')\n    finally:\n        print('outer')\nprint(f())",
+        expect: "inner\nouter\n1\n",
+    },
+    Case {
+        name: "def_return_in_except_finally",
+        src: "def f():\n    try:\n        raise ValueError\n    except ValueError:\n        return 9\n    finally:\n        print('fin')\nprint(f())",
+        expect: "fin\n9\n",
+    },
+    Case {
+        name: "def_return_finally_raise",
+        src: "def f():\n    try:\n        return 1\n    finally:\n        raise ValueError('boom')\ntry:\n    print(f())\nexcept ValueError:\n    print('caught')",
+        expect: "caught\n",
+    },
+    Case {
+        name: "def_return_loop_finally",
+        src: "def f():\n    for i in range(5):\n        try:\n            if i == 2:\n                return i\n        finally:\n            print(i)\n    return -1\nprint(f())",
+        expect: "0\n1\n2\n2\n",
+    },
+    Case {
+        name: "def_finally_return_wins",
+        src: "def f():\n    try:\n        return 1\n    finally:\n        return 2\nprint(f())",
+        expect: "2\n",
+    },
+    Case {
+        name: "def_return_try_except_skips_handler",
+        src: "def f():\n    try:\n        return 5\n    except ValueError:\n        return 6\nprint(f())",
+        expect: "5\n",
+    },
+    Case {
+        name: "def_try_return_then_finally_flow",
+        src: "def f():\n    try:\n        try:\n            raise ValueError\n        except ValueError:\n            return 7\n    finally:\n        print('f')\nprint(f())",
+        expect: "f\n7\n",
+    },
+    /* Name table budget regression: names are stored as (u16 len + bytes), so a
+     * name longer than the 8-byte pointer slot used to overflow the code blob
+     * and come back truncated ("ValueErr"), which made the function's
+     * LOAD_GLOBAL resolve nothing. */
+    Case {
+        name: "def_long_name_error_cross_frame",
+        src: "def g():\n    raise ValueError('boom')\ntry:\n    g()\nexcept ValueError:\n    print('caught')",
+        expect: "caught\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
@@ -398,6 +448,8 @@ fn main() {
     const SETUP_FINALLY: u8 = 0x3E;
     const POP_FINALLY: u8 = 0x3F;
     const EXCEPT_MATCH: u8 = 0x4A;
+    const SETUP_EXCEPT: u8 = 0x4B;
+    const RERAISE: u8 = 0x4C;
     match compile("try:\n    raise ValueError\nexcept ValueError:\n    print('caught')") {
         Some((blob, _)) => {
             let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
@@ -408,7 +460,10 @@ fn main() {
             while off + 3 <= 12 + bc_len {
                 let op = blob[off];
                 let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
-                if op == SETUP_FINALLY { setup = Some((off - 12, arg)); }
+                /* The except guard has its own opcode now, so a `return` can
+                 * tell it apart from a finally guard. Either is a valid setup
+                 * for a `try` that has no `finally` clause. */
+                if op == SETUP_FINALLY || op == SETUP_EXCEPT { setup = Some((off - 12, arg)); }
                 if op == POP_FINALLY { has_pop = true; }
                 if op == EXCEPT_MATCH { has_match = true; }
                 off += 3;
@@ -426,6 +481,36 @@ fn main() {
             }
         }
         None => { checks += 1; fails += 1; std::println!("FAIL try shape: compile"); }
+    }
+
+    /* `try/finally` 形状：守卫必须是 SETUP_FINALLY（不是 except 用的
+     * SETUP_EXCEPT），handler 路径最后一条跳转必须是 RERAISE —— 只有它能在
+     * 「return 停在那儿」时把执行变回真正的返回，用户写在 finally 里的
+     * `raise` 则是普通 RAISE_VARARGS，两边不能混。 */
+    match compile("try:\n    x = 1\nfinally:\n    print('f')") {
+        Some((blob, _)) => {
+            checks += 1;
+            let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+            let mut has_fin_setup = false;
+            let mut has_except_setup = false;
+            let mut last_jump = 0u8;
+            let mut off = 12usize;
+            while off + 3 <= 12 + bc_len {
+                let op = blob[off];
+                if op == SETUP_FINALLY { has_fin_setup = true; }
+                if op == SETUP_EXCEPT { has_except_setup = true; }
+                if (0x2C..=0x2E).contains(&op) || op == RERAISE { last_jump = op; }
+                off += 3;
+            }
+            if !has_fin_setup || has_except_setup || last_jump != RERAISE {
+                fails += 1;
+                std::println!(
+                    "FAIL finally shape: fin_setup {} except_setup {} tail_op {:#04x}",
+                    has_fin_setup, has_except_setup, last_jump
+                );
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL finally shape: compile"); }
     }
 
     /* `def` 形状：模块常量表里必须有一个 tag 6（嵌套 code）常量，它的尾部

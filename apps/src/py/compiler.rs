@@ -1058,7 +1058,10 @@ impl<'a> Compiler<'a> {
 
         if nexcepts > 0 {
             self.nblocks += 1;
-            except_setup = Some(self.emit_placeholder_jump(OP_SETUP_FINALLY));
+            /* A distinct opcode from the finally guard above: the VM has to
+             * know that a `return` may drop this block instead of running it
+             * (see vm_return_unwind). */
+            except_setup = Some(self.emit_placeholder_jump(OP_SETUP_EXCEPT));
         }
         for j in 0..(*t).nbody as usize { self.compile_stmt(*(*t).body.add(j)); }
 
@@ -1121,7 +1124,7 @@ impl<'a> Compiler<'a> {
             let fin_label = self.pc();
             self.backpatch(fin_setup.unwrap(), fin_label);
             for j in 0..nfin { self.compile_stmt(*(*t).finally.add(j)); }
-            self.emit(OP_RAISE_VARARGS, 1);        /* re-raise after finally */
+            self.emit(OP_RERAISE, 0);              /* resume return / re-raise */
             let end = self.pc();
             self.backpatch(end_jump, end);
         }
@@ -1334,8 +1337,18 @@ impl<'a> Compiler<'a> {
 
     unsafe fn build_code_obj(&mut self) -> *mut u8 {
         let header_size = 12usize;  /* bc_len u32 + nconsts u16 + nnames u16 + nvarnames u16 + pad u16 */
-        let names_size = self.n_names * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
-        let varnames_size = self.n_varnames * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
+        /* Names/varnames are written as (u16 length + bytes), so the budget has
+         * to be the same sum the writer produces. This used to reserve
+         * size_of::<pointer>() + 2 per entry — the layout from when they were
+         * serialised as host pointers — which over-reserved 10 bytes for a 1
+         * character name and *under*-reserved for anything longer than 8
+         * bytes. The blob then overflowed its arena block by up to 2 bytes per
+         * name, and the last bytes of the name landed on whatever was
+         * allocated next: `def g(): raise ValueError('boom')` stored the name
+         * as "ValueErr" + 05 00, so the function's LOAD_GLOBAL resolved
+         * nothing and `raise` propagated a None. */
+        let names_size = self.table_len(&self.name_lens[..self.n_names]);
+        let varnames_size = self.table_len(&self.varname_lens[..self.n_varnames]);
         let consts_size = self.consts_len();
         let total = header_size + self.bc_len + consts_size + names_size + varnames_size;
         let p = self.arena_mut().alloc(total, 8);

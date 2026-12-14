@@ -251,6 +251,8 @@ static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtin
     f->nexti    = 0;
     f->exc      = 0;
     f->nblocks  = 0;
+    f->ret_pending = 0;
+    f->ret_set  = 0;
     return f;
 }
 
@@ -293,10 +295,33 @@ static int vm_unwind(PyFrame *f) {
     PyBlock b = f->blocks[--f->nblocks];
     PyObject *exc = f->exc;
     f->exc = 0;
+    /* An exception outranks a pending return: `try: return 1
+     * finally: raise X` has to propagate X, not return 1. */
+    f->ret_pending = 0;
+    f->ret_set = 0;
     f->sp = b.sp;
     f->ip = code_get_bc(f->code) + b.target;
     vm_push(f, exc);
     return 0;
+}
+
+/* Start unwinding a `return` through the frame's block stack.
+ * Except blocks are simply dropped (their handler must not run), a finally
+ * block is entered the same way an exception would enter it — the trailing
+ * `RAISE_VARARGS 1` of that body then turns back into the actual return
+ * because ret_set is still up. Returns 1 when no finally block is left, i.e.
+ * the caller may leave the frame with ret_pending. */
+static int vm_return_unwind(PyFrame *f) {
+    while (f->nblocks > 0) {
+        PyBlock b = f->blocks[--f->nblocks];
+        if (b.kind != PY_BLOCK_FINALLY) continue;
+        f->sp = b.sp;
+        f->ip = code_get_bc(f->code) + b.target;
+        /* The finally body ends with RAISE 1, which pops one value. */
+        vm_push(f, py_none());
+        return 0;
+    }
+    return 1;
 }
 
 /* -------------------------------------------------------------------------
@@ -940,10 +965,13 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
 
         /* --- exception handling -------------------------------------- */
-        case OP_SETUP_FINALLY: {
+        case OP_SETUP_FINALLY:
+        case OP_SETUP_EXCEPT: {
             /* Remember where to resume and how deep the operand stack was, so
              * a raise inside the protected region can cut back to that level
-             * before entering the handler. Arg = handler bytecode offset. */
+             * before entering the handler. Arg = handler bytecode offset.
+             * The kind decides what a `return` does with this block: except
+             * blocks are dropped, finally bodies are run first. */
             if (f->nblocks >= PY_BLOCK_DEPTH) {
                 f->exc = py_exception_new(
                     (PyClass *)py_dict_get(
@@ -955,6 +983,7 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             PyBlock *b = &f->blocks[f->nblocks++];
             b->sp = f->sp;
             b->target = arg;
+            b->kind = (op == OP_SETUP_FINALLY) ? PY_BLOCK_FINALLY : PY_BLOCK_EXCEPT;
             break;
         }
         case OP_POP_FINALLY: {
@@ -992,8 +1021,18 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_RETURN_VALUE: {
             /* Pop return value from inner frame's own stack and hand it back
              * to py_call via the g_call_result bridge. py_call then pushes
-             * the result onto the caller frame's stack itself. */
+             * the result onto the caller frame's stack itself.
+             * A live try/finally block gets its say first: park the value and
+             * jump into the handler, whose trailing RAISE turns back into this
+             * return (see vm_return_unwind). Before that the frame simply left,
+             * so `try: return 1 finally: print('fin')` printed 1 and never
+             * ran the finally body. */
             PyObject *ret = vm_pop(f);
+            f->ret_pending = ret ? ret : py_none();
+            f->ret_set = 1;
+            if (!vm_return_unwind(f)) break;
+            f->ret_set = 0;
+            f->ret_pending = 0;
             g_call_result = ret ? ret : py_none();
             g_last_exception = f->exc;
             /* exit frame loop */
@@ -1119,6 +1158,37 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             f->exc = exc;
             g_last_exception = exc;
             /* Give the frame's own handler blocks a chance before leaving. */
+            if (vm_unwind(f) < 0) return -1;
+            break;
+        }
+
+        case OP_RERAISE: {
+            /* Tail of a finally body. The handler path was entered either by an
+             * exception (a value was pushed for this slot) or by a `return`
+             * (a None placeholder was pushed). Whoever is parking a return
+             * decides which: with ret_set up this continues the return once no
+             * outer finally is left, otherwise it re-raises what was carried. */
+            PyObject *carried = vm_pop(f);
+            if (f->ret_set) {
+                if (!vm_return_unwind(f)) break;
+                PyObject *rv = f->ret_pending ? f->ret_pending : py_none();
+                f->ret_set = 0;
+                f->ret_pending = 0;
+                g_call_result = rv;
+                g_last_exception = 0;
+                return 0;
+            }
+            PyObject *exc = carried;
+            if (!exc) exc = g_last_exception;
+            if (!exc) {
+                exc = py_exception_new(
+                    (PyClass *)py_dict_get(
+                        (PyDict *)f->builtins,
+                        (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12)),
+                    py_tuple_new(0, 0));
+            }
+            f->exc = exc;
+            g_last_exception = exc;
             if (vm_unwind(f) < 0) return -1;
             break;
         }

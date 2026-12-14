@@ -51,6 +51,21 @@
 #     必然不同），函数参数对函数体不可见 —— 改为按内容比较，并补上
 #     in_function 语义：函数体内未绑定的名字走 LOAD_GLOBAL/STORE_GLOBAL。
 #
+# 第 190 批补上「离开 try 的第三条路」——`return`（此前只有正常走出和抛异常）：
+#   * OP_RETURN_VALUE 直接让帧退出，try/finally 挂在帧上的块被一起丢掉，
+#     `try: return 1 finally: print('fin')` 只打 1、finally 体一次都没跑；
+#   * except 与 finally 两种块原本都用 SETUP_FINALLY 压栈，VM 无从区分，
+#     现在 except 用新操作码 OP_SETUP_EXCEPT，块里记 kind；
+#   * return 时按块种类 unwind：except 块直接丢，finally 块跳进 handler（压
+#     一个 None 占位），finally 体末尾的收尾指令换成新的 OP_RERAISE ——
+#     ret_set 还挂着就继续返回（外层还有 finally 就再走一层），否则把带着的
+#     异常重新抛出；
+#   * 顺带修掉一个更底层的越界：build_code_obj 给 names/varnames 仍按旧的
+#     「指针 + u16」每项 10 字节预留，而实际写的是「u16 长度 + 字节」，名字
+#     超过 8 字节就写出界，把名字尾部换成相邻对象的字节（实测 "ValueErr"
+#     后面跟着 05 00），于是函数里的 LOAD_GLOBAL 查不到任何东西、
+#     `raise ValueError('boom')` 跨帧抛出去的是 None。
+#
 # The test builds one blob per source snippet, runs it on the host build of the
 # VM and compares the captured print() output with the expected text.
 set -euo pipefail

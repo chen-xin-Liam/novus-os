@@ -311,7 +311,24 @@ typedef enum {
      * class?" — without an opcode for it the compiler could only run every
      * handler unconditionally. Stack: [exc, cls] -> [exc, bool]. */
     OP_EXCEPT_MATCH     = 0x4A,
+    /* Both `try:` flavours used to be pushed as SETUP_FINALLY, so the VM could
+     * not tell "run this handler when an exception happens" (except) from
+     * "run this body on the way out, whatever the reason" (finally). A return
+     * inside the protected region therefore left the frame before the finally
+     * body ever ran. The except setup now has its own opcode and the block
+     * records what kind it is. */
+    OP_SETUP_EXCEPT     = 0x4B,
+    /* Trailing re-raise of a finally body. It has to be its own opcode: the
+     * same body is emitted twice (normal path and handler path), and on the
+     * handler path a parked `return` turns this instruction back into the real
+     * return. A user `raise` inside the finally body must never be confused
+     * with it — `try: return 1 finally: raise X` has to propagate X. */
+    OP_RERAISE          = 0x4C,
 } PyOpcode;
+
+/* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */
+#define PY_BLOCK_EXCEPT   0
+#define PY_BLOCK_FINALLY  1
 
 /* -------------------------------------------------------------------------
  * Frame — interpreter state
@@ -325,6 +342,7 @@ typedef enum {
 typedef struct {
     uint16_t sp;       /* operand stack level to restore */
     uint16_t target;   /* bytecode offset of the handler */
+    uint8_t  kind;     /* PY_BLOCK_EXCEPT / PY_BLOCK_FINALLY */
 } PyBlock;
 
 typedef struct {
@@ -339,6 +357,12 @@ typedef struct {
     PyObject   *exc;           /* current exception or NULL */
     PyBlock     blocks[PY_BLOCK_DEPTH];
     uint8_t     nblocks;       /* live entries in blocks[] */
+    /* A `return` inside a try/finally cannot leave the frame immediately: the
+     * finally body still has to run. OP_RETURN_VALUE parks the value here and
+     * jumps into the handler; the handler's trailing re-raise turns back into
+     * the actual return once no finally block is left (see vm.c). */
+    PyObject   *ret_pending;
+    uint8_t     ret_set;
 } PyFrame;
 
 /* -------------------------------------------------------------------------

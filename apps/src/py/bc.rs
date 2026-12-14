@@ -81,6 +81,8 @@ pub const OP_RAISE_VARARGS: u8 = 0x3D;
 
 // Extended opcodes not yet in py.h (will be added as we expand)
 pub const OP_SETUP_FINALLY: u8 = 0x3E;
+pub const OP_SETUP_EXCEPT: u8 = 0x4B;
+pub const OP_RERAISE: u8 = 0x4C;
 pub const OP_POP_FINALLY: u8 = 0x3F;
 pub const OP_POP_JUMP_IF_NONE: u8 = 0x40;
 pub const OP_POP_JUMP_IF_NOT_NONE: u8 = 0x41;
@@ -173,6 +175,8 @@ pub fn op_name(op: u8) -> &'static str {
         0x48 => "KW_NAMES",
         0x49 => "LOAD_NEXT",
         0x4A => "EXCEPT_MATCH",
+        0x4B => "SETUP_EXCEPT",
+        0x4C => "RERAISE",
         _ => "UNKNOWN",
     }
 }
