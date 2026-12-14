@@ -139,6 +139,9 @@ typedef struct {
   UINT32  irq;
   UINT8   irq_ok;
   UINT32  irq_count;
+  /* Slot numbers and deferred completions are local to one controller. */
+  usb_defer_tbl_t deferred;
+  UINT8 rescan[USB_MAX_PORTS + 1u];
 } xhci_t;
 
 /* One attached USB device: a disk, a keyboard, or a mouse. Each device owns
@@ -147,6 +150,9 @@ typedef struct {
  * the old single-device model could only keep the last-attached device. */
 typedef struct usb_dev {
   xhci_t *hc;
+  /* Secondary HID interfaces borrow the physical device's control pipe. */
+  struct usb_dev *owner;
+  UINT8 highest_dci;
   UINT32  slot;
   UINT32  port;
   UINT32  speed;
@@ -249,6 +255,10 @@ typedef struct usb_dev {
   UINT8   msc_dead;
 } usb_t;
 
+static usb_t *slot_owner(usb_t *u) {
+  return u->owner != NULL ? u->owner : u;
+}
+
 /* One registered USB disk may be a LUN on a multi-LUN device, or a device on a
  * distinct controller. The block layer keeps a context per disk (with its own
  * blkdev_t, since blkdev_register dedups by device pointer) so concurrent I/O
@@ -280,10 +290,6 @@ static UINTN  g_ndev;
 static usb_disk_t g_usb_disks_ctx[USB_MAX_DISKS];
 static UINTN g_usb_disks;
 
-/* Hotplug state. One counter per root port: a port that is connected but
- * refuses to enumerate (a dead cable, a hub the controller cannot address)
- * is retried a few times and then left alone until it reads as empty again,
- * so a broken socket cannot turn the input tick into an enumeration loop. */
 /* The slow USB work is scheduled off the scheduler's 100 Hz tick, not off
  * "how many times the caller called me". The callers run at rates that
  * differ by two orders of magnitude - the kernel idle loop wakes up to a
@@ -299,9 +305,6 @@ static UINTN g_usb_disks;
 #define USB_HK_ELAPSED(now, then, ms) \
   (((now) - (then)) * (UINT64)USB_HK_TICK_MS >= (UINT64)(ms))
 #define USB_PORT_OFF(p)     (0x400u + ((p) - 1u) * 0x10u)
-#define USB_HOTPLUG_RETRIES 3u
-
-static UINT8  g_port_fail[USB_MAX_CONTROLLERS][USB_MAX_PORTS + 1u];
 static UINT64 g_hk_last;                /* tick of the last pass */
 static UINT64 g_hk_hotplug;             /* tick of the last port scan */
 static UINT64 g_hk_child;               /* tick of the last child sweep */
@@ -371,30 +374,6 @@ static UINT8  g_att_step;
  * anything is the same experiment with the same outcome, and on this laptop
  * it cost thirty seconds of boot for five ports. */
 static UINT32 g_att_noev;
-/* B-22: set once a port on *this* controller has reported a transfer with no
- * completion event and no error code at all. That is not a device property -
- * a dead device answers with a completion code (babble, transaction error,
- * stall); silence belongs to the controller's event delivery. Every later port
- * on the same controller then gets a short budget instead of the full second,
- * because the full second buys nothing: measured on the EliteBook, five ports
- * spent 15 s in 1-second bring-ups that produced identical silence from each
- * of them. A controller that does generate events keeps the full budget. */
-static UINT32 g_ctrl_silent[USB_MAX_CONTROLLERS];
-/* B-29: how many ports on a controller have produced the "nothing came back
- * at all" verdict. A controller that never posts a transfer event does so for
- * every port it has, so after the second silent port the rest of the walk is
- * the same experiment repeated; one silent port alone is *not* enough to give
- * up on a controller, because a single dead port is a real thing. */
-static UINT32 g_ctrl_silent_hits[USB_MAX_CONTROLLERS];
-/* B-44: which ports have already produced that verdict. `..._hits` counts
- * *distinct ports*, not attempts: one port that retries its EP0 walk four
- * times used to add four hits, so a single flaky device (or the one port a
- * laptop's firmware leaves powered but mute) condemned the whole controller
- * after two attempts and its remaining ports were never walked. That is how
- * ccs=5 cn=5 with mi=0 can happen while the receiver sits on port 5. */
-static UINT32 g_ctrl_silent_mask[USB_MAX_CONTROLLERS];
-static UINT32 g_ctrl_skip_logged[USB_MAX_CONTROLLERS];
-#define USB_SILENT_BUDGET_MS 300u
 static UINT8  g_att_code;
 static UINT32 g_att_ev;
 static UINT32 g_att_sts;
@@ -520,13 +499,6 @@ static void hub_port_probe(xhci_t *hc, UINT32 port, UINT32 rep);
 static UINT8 g_hub_done;
 static void xhci_hotplug_scan(void);
 static void hub_child_step(void);
-
-/* Transfer events that arrived on an endpoint we were not actively waiting for
- * (e.g. a HID report delivered while a disk read was draining the event ring)
- * are parked here so the HID poll can pick them up instead of losing them. The
- * table itself is in usb_defer.h so the host selftest can drive the same code
- * without a controller. */
-static usb_defer_tbl_t g_defer;
 
 static inline void mfence(void) { __asm__ volatile("mfence" ::: "memory"); }
 
@@ -855,19 +827,17 @@ void usb_irq_start(void) {
 static UINT32 xhci_hc_reset(xhci_t *hc);
 static void   xhci_dev_release(usb_t *u);
 
-/* A port status change event is the controller telling software that some
- * PORTSC change bit it set has not been acknowledged. Leaving them set keeps
- * the controller generating events until the event ring is full, at which
- * point it drops the completions this driver is actually waiting for. They
- * are acknowledged by writing the change bits back as they were read. */
+/* Acknowledge non-connection changes without consuming a hotplug event. */
 static void xhci_port_changes(xhci_t *hc) {
   UINT32 p;
 
-  for (p = 1u; p <= hc->scan_ports && p <= 16u; p++) {
+  for (p = 1u; p <= hc->scan_ports && p <= USB_MAX_PORTS; p++) {
     UINT32 off = 0x400u + (p - 1u) * 0x10u;
     UINT32 sc = urd(hc->op, off);
 
-    if ((sc & 0x00FE0000u) != 0u) {
+    /* Only the hotplug scanner consumes CSC. A transfer on another port
+     * must not acknowledge an insertion before the scanner sees it. */
+    if ((sc & 0x00FC0000u) != 0u) {
       /* PW: PORTSC bit 9 is the port power switch and it is NOT write-one-
        * to-clear. Writing this register with PP=0 turns the port off, and
        * that is exactly what this line used to do: it wrote only the change
@@ -884,7 +854,7 @@ static void xhci_port_changes(xhci_t *hc) {
        * at 3 with `evs` counting port-status events and no transfer events.
        * QEMU reports PPC=0, where PP writes are ignored, which is why this
        * only ever failed on the hardware. */
-      uwr(hc->op, off, (sc & 0x00FE0000u) | (sc & (1u << 9)));
+      uwr(hc->op, off, (sc & 0x00FC0000u) | (sc & (1u << 9)));
     }
   }
 }
@@ -1085,7 +1055,7 @@ static int wait_cmd(usb_t *u, UINT32 *slot_out, const trb_t *cmd,
 
         g_ev_xfer++;
         if (epid != 0u) {
-          usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+          usb_defer_push(&u->hc->deferred, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                          (UINT8)(epid >> 1),
                          (UINT8)((ev.p[2] >> 24) & 0xFFu),
                          ev.p[2] & 0xFFFFFFu);
@@ -1177,14 +1147,6 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out,
   UINT32 epid = 0;
   UINT32 budget = (g_xfer_budget_ms != 0u) ? g_xfer_budget_ms : USB_WAIT_MS;
   UINT32 t0;
-  UINT32 ci = (UINT32)(u->hc - &g_hc[0]);
-
-  /* B-22: after the first total-silence transfer on this controller the full
-   * second is not worth spending per port, see g_ctrl_silent. */
-  if (ci < USB_MAX_CONTROLLERS && g_ctrl_silent[ci] != 0u &&
-      budget > USB_SILENT_BUDGET_MS) {
-    budget = USB_SILENT_BUDGET_MS;
-  }
   t0 = usb_ms_now();
 
   for (i = 0; ; i++) {
@@ -1198,7 +1160,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out,
      * only at the live ring turns a delivered completion into "no event at
      * all", which is the reading that sent nine rounds of this driver
      * hunting a controller fault that was not there. */
-    if (usb_defer_take(&g_defer, (UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
+    if (usb_defer_take(&u->hc->deferred, (UINT8)u->slot, (UINT8)((ep == 0u) ? 1u : ep),
                        (UINT8)((ep == 0u) ? 0u : (ep >> 1)),
                        &dcode, &dresid)) {
       if (code_out != NULL) {
@@ -1278,7 +1240,7 @@ static int wait_transfer(usb_t *u, UINT8 ep, UINT32 *code_out,
         /* dci keys the parked transfer (the event's endpoint id is the
          * doorbell target), while the stored epid is the USB endpoint number
          * usb_hid_poll validates against; dci = 2 * number + direction. */
-        usb_defer_push(&g_defer, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
+        usb_defer_push(&u->hc->deferred, (UINT8)((ev.p[3] >> 24) & 0xFFu), (UINT8)epid,
                        (UINT8)(epid >> 1),
                        (UINT8)((ev.p[2] >> 24) & 0xFFu),
                        ev.p[2] & 0xFFFFFFu);
@@ -1413,7 +1375,7 @@ static int ep0_wait_stopped(usb_t *u, UINT32 budget_ms) {
       if (epid != 1u || slot != (UINT32)u->slot) {
         /* Another endpoint, or another device on the same endpoint number.
          * Park it for its owner; it is not proof that this endpoint stopped. */
-        usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+        usb_defer_push(&u->hc->deferred, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                        (UINT8)code, ev.p[2] & 0xFFFFFFu);
         continue;
       }
@@ -1548,6 +1510,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
    * and "a completion sixteen milliseconds later" are the same silence on the
    * page otherwise, and only one of them is a device timing problem. */
   UINT32 t_pass_ms;
+  u = slot_owner(u); /* EP0 ring, producer index and cycle belong to the slot. */
 
   /* One retry, and only after the defined endpoint recovery: a control
    * transfer that produced no completion at all leaves the controller's
@@ -1582,7 +1545,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
   kputs("\n");
   /* A completion parked for EP0 by an earlier attempt is not the answer to
    * this request: drop it before the new TD becomes visible. */
-  usb_defer_drop(&g_defer, (UINT8)u->slot, 1u, 0u);
+  usb_defer_drop(&u->hc->deferred, (UINT8)u->slot, 1u, 0u);
   if (u->ep0_idx >= USB_RING_TRBS - 1u) {
     ring_link(u->ep0, u->ep0_phys, u->ep0_cycle);
     u->ep0_idx = 0;
@@ -1775,24 +1738,6 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
          * experiment again. The port-level retry does it properly instead,
          * with a fresh port reset behind it, so skip straight to that. */
         g_att_noev = 1u;
-        {
-          UINT32 ci = (UINT32)(u->hc - &g_hc[0]);
-
-          /* B-44: count a silent port once, not once per attempt. Only a
-           * device on a root port feeds the "give up on this controller"
-           * rule; a hub child that stays mute is that child's problem. */
-          if (ci < USB_MAX_CONTROLLERS && u->route == 0u && u->port < 32u) {
-            UINT32 bit = 1u << u->port;
-
-            g_ctrl_silent[ci] = 1u;
-            if ((g_ctrl_silent_mask[ci] & bit) == 0u) {
-              g_ctrl_silent_mask[ci] |= bit;
-              if (g_ctrl_silent_hits[ci] < 0xFFFFu) {
-                g_ctrl_silent_hits[ci]++;
-              }
-            }
-          }
-        }
       }
       return trc;
     }
@@ -2043,6 +1988,11 @@ static int parse_config_iface(usb_t *u, const UINT8 *cfg, UINT32 len,
   u->hid_in_dci = 0u;
   u->hid_kind = 0u;
   u->hid_subclass = 0u;
+  u->hid_boot = 0u;
+  u->hid_generic = 0u;
+  u->hid_last_len = 0u;
+  u->hid_pending = 0u;
+  memset(&u->hid_layout, 0, sizeof(u->hid_layout));
   u->iface = want;
   while (i + 2u <= len) {
     UINT8 dlen = cfg[i];
@@ -2052,7 +2002,7 @@ static int parse_config_iface(usb_t *u, const UINT8 *cfg, UINT32 len,
       break;
     }
     if (dtype == 4u && dlen >= 9u) {
-      in_iface = (cfg[i + 2u] == want);
+      in_iface = (cfg[i + 2u] == want && cfg[i + 3u] == 0u);
       if (in_iface && cfg[i + 5u] == 0x03u) {
         u->hid_subclass = cfg[i + 6u];
         if (cfg[i + 7u] == 0x01u) {
@@ -2099,7 +2049,8 @@ static int cfg_hid_iface(const UINT8 *cfg, UINT32 len, UINT32 n,
     if (dlen < 2u || i + dlen > len) {
       break;
     }
-    if (dtype == 4u && dlen >= 9u && cfg[i + 5u] == 0x03u) {
+    if (dtype == 4u && dlen >= 9u && cfg[i + 3u] == 0u &&
+        cfg[i + 5u] == 0x03u) {
       if (seen == n) {
         *iface_out = cfg[i + 2u];
       }
@@ -2852,7 +2803,6 @@ static UINT32 xhci_hc_reset(xhci_t *hc) {
       break;
     }
   }
-  uwr(hc->op, 0x04, urd(hc->op, 0x04) | 1u); /* HCH is write-one-to-clear */
   uwr(hc->op, 0x00, 2u);                     /* HCRST */
   for (i = 0; i < 200000u; i++) {
     usb_pace(i);
@@ -2866,6 +2816,16 @@ static UINT32 xhci_hc_reset(xhci_t *hc) {
       break;                                  /* xHCNR clear: reset done */
     }
   }
+  if ((urd(hc->op, 0x00) & 2u) != 0u ||
+      (urd(hc->op, 0x04) & ((1u << 11) | 1u)) != 1u) {
+    kputs("[USB] reset incomplete; leaving DMA rings untouched\n");
+    return 0u;
+  }
+  /* HCRST resets hardware cycle states, not the contents of DMA memory. */
+  memset(hc->cmd, 0, USB_RING_TRBS * sizeof(trb_t));
+  memset(hc->ev, 0, USB_RING_TRBS * sizeof(trb_t));
+  memset(hc->dcbaa + 1, 0, hc->max_slots * sizeof(UINT64));
+  memset(&hc->deferred, 0, sizeof(hc->deferred));
   controller_program(hc);
   /* The rings were rebuilt from scratch, so anything the software queue still
    * holds belongs to the old ring and its slot may not exist any more. The
@@ -2876,6 +2836,10 @@ static UINT32 xhci_hc_reset(xhci_t *hc) {
   }
   for (d = 0; d < g_ndev; d++) {
     if (g_dev[d].hc == hc && g_dev[d].gone == 0u) {
+      if (g_dev[d].port <= USB_MAX_PORTS) {
+        hc->rescan[g_dev[d].port] = 1u;
+      }
+      g_dev[d].slot = 0u; /* HCRST invalidated all slots; don't disable twice. */
       xhci_dev_release(&g_dev[d]);
       g_dev[d].gone = 1u;
       had++;
@@ -3361,6 +3325,9 @@ static int hid_configure(usb_t *u) {
    * report ever arrived. The A-flag bitmap and Context Entries field, on the
    * other hand, are numbered by DCI itself. */
   UINT32 in_idx = (UINT32)u->hid_in_dci;
+  usb_t *owner = slot_owner(u);
+  UINT32 entries = owner->highest_dci > in_idx ? owner->highest_dci : in_idx;
+  int rc;
   UINT32 ctx_idx = in_idx - 1u;
   UINT32 *ep = (UINT32 *)(u->hc->in_ctx + ep_off + ctx_idx * u->hc->ctx_size);
 
@@ -3378,7 +3345,7 @@ static int hid_configure(usb_t *u) {
   memset(u->hc->in_ctx, 0, 4096);
   icc[0] = 0u;
   icc[1] = 1u | (1u << in_idx);
-  slot[0] = (u->speed << 20) | (in_idx << 27) | (u->route & 0xFFFFFu);
+  slot[0] = (u->speed << 20) | (entries << 27) | (u->route & 0xFFFFFu);
   slot[1] = (u->port << 16);
   slot[2] = (UINT32)u->tt_slot | ((UINT32)u->tt_port << 8);
   ep[0] = xhci_interrupt_dw0(u->speed, u->hid_interval);
@@ -3392,8 +3359,12 @@ static int hid_configure(usb_t *u) {
   ep[3] = (UINT32)(u->hid_in_phys >> 32);
   /* One interrupt packet per service interval: Max ESIT Payload and ATL. */
   ep[4] = ((UINT32)u->hid_in_mps << 16) | u->hid_in_mps;
-  return cmd_submit(u, TRB_CONFIG_EP, (UINT32)u->hc->in_ctx_phys,
-                    (UINT32)(u->hc->in_ctx_phys >> 32), 0, u->slot, NULL);
+  rc = cmd_submit(u, TRB_CONFIG_EP, (UINT32)u->hc->in_ctx_phys,
+                  (UINT32)(u->hc->in_ctx_phys >> 32), 0, u->slot, NULL);
+  if (rc == 0) {
+    owner->highest_dci = (UINT8)entries;
+  }
+  return rc;
 }
 
 /* How many bytes to ask for on the interrupt endpoint. There are two possible
@@ -3620,7 +3591,7 @@ void usb_hid_poll(void) {
     /* hid_in_num is the USB endpoint number; hid_in_dci is the doorbell DCI
      * (= 2*ep + 1 for interrupt IN). Both are needed: dci keys the defer
      * buffer, epid validates that a deferred entry really belongs to us. */
-    if (usb_defer_take(&g_defer, (UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
+    if (usb_defer_take(&u->hc->deferred, (UINT8)u->slot, u->hid_in_dci, u->hid_in_num, &code,
                        &resid)) {
       got = 1;
     } else {
@@ -3641,7 +3612,7 @@ void usb_hid_poll(void) {
              * EP1 IN, so without the slot one device's report is handed to the
              * other (observed as a mouse_move arriving as an 8-byte "keyboard"
              * report while the cursor never moved). */
-            usb_defer_push(&g_defer, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
+            usb_defer_push(&u->hc->deferred, (UINT8)slot, (UINT8)epid, (UINT8)(epid >> 1),
                            (UINT8)((ev.p[2] >> 24) & 0xFFu),
                            ev.p[2] & 0xFFFFFFu);
           }
@@ -3758,13 +3729,12 @@ void usb_housekeeping(void) {
  * everything the controller owns goes away so a replug starts on a clean
  * slot instead of burning one of the 16 entries for every plug cycle. */
 static void xhci_dev_release(usb_t *u) {
-  if (u->hc != NULL && u->slot != 0u) {
+  if (u->owner == NULL && u->hc != NULL && u->slot != 0u) {
     /* Nothing will ever come back to collect a completion parked for this
      * slot, and the slot number is handed to the next device that enumerates.
      * Leaving the entries behind filled the deferral table for good after
      * enough plug cycles: later pushes found it full and returned silently,
      * and a live keyboard's reports were dropped on the floor. */
-    usb_defer_purge_slot(&g_defer, (UINT8)u->slot);
     if (cmd_submit(u, TRB_DISABLE_SLOT, 0u, 0u, 0u, u->slot, NULL) != 0) {
       /* The device is already off the bus; a slot that will not disable is
        * useless but not fatal, so report it once and carry on. */
@@ -3772,33 +3742,35 @@ static void xhci_dev_release(usb_t *u) {
       kputs_hex(u->slot);
       kputs(" failed\n");
     }
-    if (u->slot < 256u && u->hc->dcbaa != NULL) {
+    /* The command wait itself may have parked the last transfer. */
+    usb_defer_purge_slot(&u->hc->deferred, (UINT8)u->slot);
+    if (u->slot != 0u && u->slot < 256u && u->hc->dcbaa != NULL) {
       u->hc->dcbaa[u->slot] = 0u;
     }
-    u->slot = 0u;
   }
+  u->slot = 0u;
   if (u->dev_ctx != NULL) {
-    pmm_free_contig(u->dev_ctx, XHCI_DEV_CTX);
+    pmm_free_contig((void *)(UINTN)u->dev_ctx_phys, XHCI_DEV_CTX);
     u->dev_ctx = NULL;
   }
   if (u->ep0 != NULL) {
-    pmm_free_contig(u->ep0, XHCI_EP0_RING);
+    pmm_free_contig((void *)(UINTN)u->ep0_phys, XHCI_EP0_RING);
     u->ep0 = NULL;
   }
   if (u->ep_in != NULL) {
-    pmm_free_contig(u->ep_in, XHCI_BULK_RING);
+    pmm_free_contig((void *)(UINTN)u->ep_in_phys, XHCI_BULK_RING);
     u->ep_in = NULL;
   }
   if (u->ep_out != NULL) {
-    pmm_free_contig(u->ep_out, XHCI_BULK_RING);
+    pmm_free_contig((void *)(UINTN)u->ep_out_phys, XHCI_BULK_RING);
     u->ep_out = NULL;
   }
   if (u->hid_in != NULL) {
-    pmm_free_contig(u->hid_in, XHCI_BULK_RING);
+    pmm_free_contig((void *)(UINTN)u->hid_in_phys, XHCI_BULK_RING);
     u->hid_in = NULL;
   }
   if (u->hid_buf != NULL) {
-    pmm_free_contig(u->hid_buf, 1u);
+    pmm_free_contig((void *)(UINTN)u->hid_buf_phys, 1u);
     u->hid_buf = NULL;
   }
 }
@@ -3860,17 +3832,15 @@ static void xhci_hotplug_scan(void) {
          * is another attempt against a device that is not answering - the old
          * scan did exactly that on every pass, forever, next to the HID poll
          * reading reports from the same controller. */
-        if (!changed) {
+        if (!changed && !hc->rescan[port]) {
           continue;
         }
-        if (g_port_fail[c][port] >= USB_HOTPLUG_RETRIES) {
-          continue;
-        }
+        hc->rescan[port] = 0u;
         /* The same bring-up the boot pass uses, ladder and all: a device
          * plugged in after the boot pass is exactly as likely to need a
          * second reset as one that was there at boot, and this path used to
          * carry a one-shot copy of the old single attempt. */
-        hub_port_probe(hc, port, c);
+        hub_port_probe(hc, port, hc->rep);
         live = 0;
         for (d = 0; d < g_ndev; d++) {
           if (g_dev[d].hc == hc && g_dev[d].port == port &&
@@ -3879,7 +3849,6 @@ static void xhci_hotplug_scan(void) {
           }
         }
         if (live != 0) {
-          g_port_fail[c][port] = 0u;
           kputs("[USB] hotplug: device on port ");
           kputs_hex(port);
           kputs(" attached\n");
@@ -3900,8 +3869,6 @@ static void xhci_hotplug_scan(void) {
               usblog_flush(1);
             }
           }
-        } else {
-          g_port_fail[c][port]++;
         }
       } else if (!connected && live) {
         for (d = 0; d < g_ndev; d++) {
@@ -3911,7 +3878,6 @@ static void xhci_hotplug_scan(void) {
             g_dev[d].gone = 1u;
           }
         }
-        g_port_fail[c][port] = 0u;
         kputs("[USB] hotplug: port ");
         kputs_hex(port);
         kputs(" disconnected\n");
@@ -4563,29 +4529,37 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
           }
           for (idx = 0; idx < (UINT32)n_hid && idx < 4u; idx++) {
             usb_t *v = u;
+            UINT8 iface;
 
-            if (idx != 0u) {
-              UINT8 iface = 0u;
-
-              if (g_ndev >= USB_MAX_DEVICES) {
+            if (cfg_hid_iface(u->cfg, u->cfg_len, idx, &iface, NULL) < 0) {
+              break;
+            }
+            /* Until the first usable interface succeeds, reuse the original
+             * allocation. Otherwise the next free entry can be u itself. */
+            if (published) {
+              v = usb_entry_for_new_device();
+              if (v == NULL) {
                 break;
               }
-              if (cfg_hid_iface(u->cfg, u->cfg_len, idx, &iface, NULL) < 0) {
-                break;
-              }
-              v = &g_dev[g_ndev];
-              /* Same slot / DCBAA as u, but its own rings: EP0 is per-slot
-               * state the controller walks independently per transfer. */
-              memcpy(v, u, sizeof(*v));
-              v->ep0 = (trb_t *)dma_contig(XHCI_EP0_RING, &v->ep0_phys);
+              memset(v, 0, sizeof(*v));
+              v->owner = u;
+              kputs("[USB] composite HID: sharing EP0\n");
+              v->hc = u->hc;
+              v->slot = u->slot;
+              v->port = u->port;
+              v->speed = u->speed;
+              v->route = u->route;
+              v->level = u->level;
+              v->tt_slot = u->tt_slot;
+              v->tt_port = u->tt_port;
               v->hid_in = (trb_t *)dma_contig(XHCI_BULK_RING, &v->hid_in_phys);
               v->hid_buf = (UINT8 *)dma_contig(1, &v->hid_buf_phys);
-              if (v->ep0 == NULL || v->hid_in == NULL || v->hid_buf == NULL) {
+              if (v->hid_in == NULL || v->hid_buf == NULL) {
                 kputs("[USB] no DMA for second HID iface\n");
+                xhci_dev_release(v);
+                v->gone = 1u;
                 break;
               }
-              ep_ring_reset(v->ep0, v->ep0_phys, &v->ep0_idx, &v->ep0_cycle);
-              v->iface = iface;
             }
             g_att_step = 7u;
             /* A HID interface with an interrupt IN endpoint is a candidate;
@@ -4599,12 +4573,11 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
              * every such pointer: a QEMU tablet attached as usb-tablet never
              * even got its report descriptor read (the boot page showed that
              * port stalled at step 7 with no log line at all). */
-            if (parse_config_iface(v, u->cfg, u->cfg_len, v->iface) != 0) {
+            if (parse_config_iface(v, u->cfg, u->cfg_len, iface) != 0) {
               /* Not this interface: wrong class or no interrupt IN endpoint. */
               if (v != u) {
-                pmm_free_contig(v->ep0, XHCI_EP0_RING);
-                pmm_free_contig(v->hid_in, XHCI_BULK_RING);
-                pmm_free_contig(v->hid_buf, 1);
+                xhci_dev_release(v);
+                v->gone = 1u;
               }
               continue;
             }
@@ -4615,9 +4588,8 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
               g_att_step = 9u;
               published = 1;
             } else if (v != u) {
-              pmm_free_contig(v->ep0, XHCI_EP0_RING);
-              pmm_free_contig(v->hid_in, XHCI_BULK_RING);
-              pmm_free_contig(v->hid_buf, 1);
+              xhci_dev_release(v);
+              v->gone = 1u;
             }
           }
           if (!published) {
@@ -5130,11 +5102,6 @@ int usb_init(void) {
       g_bn_c03++;
     }
   }
-  memset(&g_defer, 0, sizeof(g_defer));
-  memset(g_ctrl_silent, 0, sizeof(g_ctrl_silent));
-  memset(g_ctrl_silent_hits, 0, sizeof(g_ctrl_silent_hits));
-  memset(g_ctrl_silent_mask, 0, sizeof(g_ctrl_silent_mask));
-  memset(g_ctrl_skip_logged, 0, sizeof(g_ctrl_skip_logged));
 
   for (i = 0; i < n; i++) {
     xhci_t *hc;
@@ -5638,23 +5605,8 @@ int usb_hub_step(UINT32 budget_ms) {
     }
     port = g_hub_port;
     g_hub_port++;
-    /* B-29/B-44: two *different* ports on this controller have answered "the
-     * ring was rung and nothing came back". That is the controller's event
-     * delivery, not the ports', and the page that reports the laptop shows
-     * five ports each spending the full budget to learn the same thing. Stop
-     * the walk for this controller and say so once. The counter behind this
-     * rule is per distinct port (B-44), so one mute device cannot end the
-     * walk before the port the receiver is plugged into is reached. */
-    if (g_ctrl_silent_hits[g_hub_ci] >= 2u) {
-      if (g_ctrl_skip_logged[g_hub_ci] == 0u) {
-        g_ctrl_skip_logged[g_hub_ci] = 1u;
-        kputs("[USB] controller ");
-        kputs_hex(g_hub_ci);
-        kputs(": two ports never got a completion, skipping the rest\n");
-      }
-      g_hub_port = hc->scan_ports + 1u;
-      continue;
-    }
+    /* A timeout on another port is not evidence about this device. The
+     * per-port wait and per-step budget still bound the work. */
     /* A freshly reset device is entitled to real time: Linux gives a control
      * request on an enumerated port up to 5 s while the device NAKs, and the
      * "150 ms because it is on the boot path" budget this driver used is far
