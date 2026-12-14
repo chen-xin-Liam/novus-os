@@ -17,6 +17,7 @@ use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_list;
+use novus_apps::html_ua;
 use novus_apps::html_redirect;
 use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
@@ -1050,6 +1051,25 @@ fn effective_style(apply: bool) -> u8 {
             }
         }
         let depth = *core::ptr::addr_of!(NOPEN);
+        /* HTML 标签自带的强调（`<b>` `<strong>` `<h1>`..`<h6>` `<th>` `<u>`
+         * …）。缺省样式表一条都没有，所以这些标签以前和正文长得一模一样：
+         * 标题分不出来、加粗的字没有变粗。整条开元素栈都要看，因为强调是
+         * 继承的——`<h1>标题 <span>后半段</span></h1>` 里最内层是 `span`，
+         * 只认栈顶就把标题的后半段丢了。 */
+        if depth > 0 {
+            let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
+            let mut ua = 0u8;
+            for k in 0..depth.min(16) {
+                let e = &*base.add(k);
+                ua |= html_ua::flags(&e.tag[..e.tag_len as usize]);
+            }
+            if ua & html_ua::BOLD != 0 {
+                st.bold = true;
+            }
+            if ua & html_ua::UNDERLINE != 0 {
+                st.underline = true;
+            }
+        }
         if depth > 0 {
             let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
             if e.tag_len > 0 || e.class_len > 0 || e.id_len > 0 {
