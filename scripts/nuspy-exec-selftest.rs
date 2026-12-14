@@ -934,6 +934,94 @@ const CASES: &[Case] = &[
         src: "class Base:\n    pass\nclass Derived(Base):\n    pass\nd = Derived()\ntry:\n    d.gone\nexcept AttributeError as e:\n    print(e)",
         expect: "'Derived' object has no attribute 'gone'\n",
     },
+    /* A `class` body was never compiled: the statement emitted a BUILD_CLASS
+     * and dropped the body entirely, so the class had no attributes, no
+     * methods, and `C(...)` built an empty instance without running
+     * `__init__`. The body is now a code object run in a fresh namespace, and
+     * an instance attribute lookup on a function returns a bound method. */
+    Case {
+        name: "class_attr_and_init",
+        src: "class P:\n    k = 5\n    def __init__(self, v):\n        self.v = v\np = P(7)\nprint(p.k, p.v)",
+        expect: "5 7\n",
+    },
+    Case {
+        name: "class_method_call",
+        src: "class P:\n    def __init__(self, a, b):\n        self.a = a\n        self.b = b\n    def total(self):\n        return self.a + self.b\nprint(P(2, 3).total())",
+        expect: "5\n",
+    },
+    Case {
+        name: "class_method_mutates",
+        src: "class Box:\n    def __init__(self):\n        self.n = 0\n    def add(self, k):\n        self.n = self.n + k\n        return self.n\nb = Box()\nprint(b.add(3), b.add(4))",
+        expect: "3 7\n",
+    },
+    Case {
+        name: "class_body_sees_earlier",
+        src: "class C:\n    a = 2\n    b = a * 3\nprint(C.a, C.b)",
+        expect: "2 6\n",
+    },
+    /* Class-level bindings belong to the class namespace, not the module: they
+     * used to be either dropped or (once the body compiled) leaked. */
+    Case {
+        name: "class_attr_not_global",
+        src: "class C:\n    hidden = 1\nprint(C.hidden)\ntry:\n    print(hidden)\nexcept NameError as e:\n    print(e)",
+        expect: "1\nname 'hidden' is not defined\n",
+    },
+    Case {
+        name: "subclass_inherits_method",
+        src: "class A:\n    def who(self):\n        return 'A'\nclass B(A):\n    def __init__(self, n):\n        self.n = n\n    def who(self):\n        return 'B'\nb = B(3)\nprint(b.who(), b.n)",
+        expect: "B 3\n",
+    },
+    Case {
+        name: "method_keywords",
+        src: "class P:\n    def __init__(self, x):\n        self.x = x\n    def plus(self, d):\n        return self.x + d\np = P(x=4)\nprint(p.plus(d=5))",
+        expect: "9\n",
+    },
+    /* `C.m(C(...))` — a class attribute keeps the plain function, so `self` is
+     * passed explicitly, exactly like CPython. */
+    Case {
+        name: "unbound_method_on_class",
+        src: "class P:\n    def __init__(self, x):\n        self.x = x\n    def twice(self):\n        return self.x * 2\nprint(P.twice(P(4)))",
+        expect: "8\n",
+    },
+    Case {
+        name: "class_missing_method",
+        src: "class P:\n    pass\np = P()\ntry:\n    p.total()\nexcept AttributeError as e:\n    print(e)",
+        expect: "'P' object has no attribute 'total'\n",
+    },
+    /* `/`, `//` and `%` by zero pushed NULL, which every later opcode read as
+     * None: `print(1 / 0)` printed "None" and `except ZeroDivisionError` never
+     * fired. The numeric helpers already refuse a zero divisor, so the VM now
+     * raises what CPython raises (TypeError for non-numeric operands). */
+    Case {
+        name: "div_zero_int",
+        src: "try:\n    print(1 / 0)\nexcept ZeroDivisionError:\n    print('div0')",
+        expect: "div0\n",
+    },
+    Case {
+        name: "floordiv_zero",
+        src: "try:\n    print(1 // 0)\nexcept ZeroDivisionError:\n    print('floordiv0')",
+        expect: "floordiv0\n",
+    },
+    Case {
+        name: "mod_zero",
+        src: "try:\n    print(1 % 0)\nexcept ZeroDivisionError:\n    print('mod0')",
+        expect: "mod0\n",
+    },
+    Case {
+        name: "float_div_zero",
+        src: "try:\n    print(1.0 / 0.0)\nexcept ZeroDivisionError:\n    print('fdiv0')",
+        expect: "fdiv0\n",
+    },
+    Case {
+        name: "div_type_error",
+        src: "try:\n    print('a' / 2)\nexcept TypeError:\n    print('type err')",
+        expect: "type err\n",
+    },
+    Case {
+        name: "div_normal",
+        src: "print(7 / 2)\nprint(7 // 2)\nprint(7 % 3)",
+        expect: "3.5\n3\n1\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

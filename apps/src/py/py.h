@@ -72,6 +72,11 @@ typedef enum {
     PYBM_SET_COPY, PYBM_SET_UPDATE,
 } PyBoundMethodId;
 
+/* Sentinel in PyBoundMethod.meth: the receiver's class supplied a Python
+ * function, so the call goes through call_user_function() with `self` as the
+ * first argument instead of one of the builtin method tables. */
+#define PYBM_USER 0xFFFFu
+
 /* -------------------------------------------------------------------------
  * Packed structures to avoid Rust/C alignment drift
  * ------------------------------------------------------------------------- */
@@ -239,7 +244,8 @@ typedef struct {
 typedef struct {
     PyObject  ob;
     PyObject *self;   /* receiver, borrowed from the attribute lookup */
-    uint16_t  meth;   /* PyBoundMethodId */
+    PyObject *fn;     /* PyFunction for a user method, NULL for a builtin one */
+    uint16_t  meth;   /* PyBoundMethodId, PYBM_USER for a user method */
     uint16_t  _pad;
 } PyBoundMethod;
 
@@ -457,6 +463,10 @@ typedef struct {
      * RERAISE resumes the jump instead of returning or re-raising. */
     uint16_t    jump_target;
     uint8_t     jump_set;
+    /* Class body namespace. A `class` body is its own code object, and its
+     * assignments must land in a fresh dict instead of the module globals —
+     * LOAD_NAME / STORE_NAME / DELETE_NAME talk to this when it is set. */
+    PyObject   *ns;
 } PyFrame;
 
 /* -------------------------------------------------------------------------
@@ -498,6 +508,9 @@ PyObject *py_module_new(PyStr *name);
 PyObject *py_exception_new(PyClass *cls, PyObject *args);
 PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn);
 PyObject *py_bound_method_new(PyObject *self, uint16_t meth);
+/* An instance method: `p.total` answers with this instead of the raw function,
+ * so the call site can supply `p` as the implicit first argument. */
+PyObject *py_bound_method_new_fn(PyObject *self, PyObject *fn);
 
 /* Exception matching for `except <cls>`: `cls` may be a class or a tuple of
  * classes; the raised object may be a PyException or a bare class (from

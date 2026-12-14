@@ -306,7 +306,19 @@ PyObject *py_bound_method_new(PyObject *self, uint16_t meth) {
     o->ob.kind   = PY_BOUND_METHOD;
     o->ob.refcnt = 1;
     o->self      = self;
+    o->fn        = 0;
     o->meth      = meth;
+    return (PyObject *)o;
+}
+
+PyObject *py_bound_method_new_fn(PyObject *self, PyObject *fn) {
+    maybe_collect();
+    PyBoundMethod *o = (PyBoundMethod *)py_arena_alloc(sizeof(PyBoundMethod), 8);
+    o->ob.kind   = PY_BOUND_METHOD;
+    o->ob.refcnt = 1;
+    o->self      = self;
+    o->fn        = fn;
+    o->meth      = PYBM_USER;
     return (PyObject *)o;
 }
 
@@ -960,12 +972,22 @@ PyObject *py_get_attr(PyObject *obj, PyStr *name) {
         if (v) return v;
         if (inst->cls) {
             v = py_dict_get(inst->cls->attrs, (PyObject *)name);
-            if (v) return v;
+            if (v) {
+                /* A function living in the class dict is an instance method:
+                 * hand back a binding so `p.total()` passes `p` as `self`.
+                 * Returning the bare function made the call one argument
+                 * short, and the method body read garbage as self. */
+                if (v->kind == PY_FUNCTION) return py_bound_method_new_fn(obj, v);
+                return v;
+            }
             PyObject *base = inst->cls->base;
             while (base && base->kind == PY_CLASS) {
                 PyClass *bc = (PyClass *)base;
                 v = py_dict_get(bc->attrs, (PyObject *)name);
-                if (v) return v;
+                if (v) {
+                    if (v->kind == PY_FUNCTION) return py_bound_method_new_fn(obj, v);
+                    return v;
+                }
                 base = bc->base;
             }
         }

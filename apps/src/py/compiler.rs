@@ -707,6 +707,36 @@ impl<'a> Compiler<'a> {
         ConstVal::Code(code as *const u8, total)
     }
 
+    /// Compile a `class` body into its own code object. The body runs against a
+    /// fresh namespace dict (see OP_BUILD_CLASS), so every binding is a
+    /// STORE_NAME and every read a LOAD_NAME — which is exactly what a
+    /// compiler with `in_function == false` already emits. Before this the
+    /// body was never compiled: `class Point: x = 1` produced a class with no
+    /// attributes, and methods simply did not exist.
+    unsafe fn compile_class_body(&mut self, cd: *const ClassDefNode) -> ConstVal {
+        let mut sub = unsafe { Compiler::new_nested(self.arena) };
+        sub.in_function = false;
+        /* Names must be interned before they are referenced: name_index() is a
+         * pointer lookup that answers 0 for anything missing, i.e. names[0]. */
+        for i in 0..unsafe { (*cd).nbody } as usize {
+            sub.collect_scopes(unsafe { *(*cd).body.add(i) });
+        }
+        for i in 0..unsafe { (*cd).nbody } as usize {
+            sub.compile_stmt(unsafe { *(*cd).body.add(i) });
+        }
+        let none = sub.add_const(ConstVal::None);
+        sub.emit(OP_LOAD_CONST, none);
+        sub.emit(OP_RETURN_VALUE, 0);
+        sub.fixup_jumps();
+        let total = sub.blob_len() as u32;
+        let code = sub.build_code_obj();
+        if code.is_null() || sub.had_error {
+            self.had_error = true;
+            return ConstVal::None;
+        }
+        ConstVal::Code(code as *const u8, total)
+    }
+
     fn nargs_of(&self, fd: *const FunctionDefNode) -> usize {
         unsafe { (*fd).nargs as usize }
     }
@@ -1033,7 +1063,12 @@ impl<'a> Compiler<'a> {
             }
             AstKind::ClassDef => {
                 let cd = node as *const ClassDefNode;
+                /* Body → nested code object, executed by OP_BUILD_CLASS in a
+                 * fresh namespace; its bindings become the class dict. */
+                let body = self.compile_class_body(cd);
+                let bidx = self.add_const(body);
                 self.emit(OP_LOAD_BUILD_CLASS, 0);
+                self.emit(OP_LOAD_CONST, bidx);
                 /* The class name used to be `LOAD_CONST 0` — constant #0, i.e.
                  * whatever literal happened to be first in the module. Every
                  * class was named after the wrong string (usually None), which

@@ -130,6 +130,7 @@ static void gc_mark_obj(PyObject *o) {
     case PY_BOUND_METHOD: {
         PyBoundMethod *bm = (PyBoundMethod *)o;
         gc_mark_obj(bm->self);
+        gc_mark_obj(bm->fn);
         break;
     }
     default:

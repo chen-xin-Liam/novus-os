@@ -449,6 +449,17 @@ static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested)
         return;
     case PY_BOUND_METHOD: {
         PyBoundMethod *bm = (PyBoundMethod *)o;
+        if (bm->meth == PYBM_USER) {
+            /* A Python method, not one of the builtin tables: printing it as
+             * "<built-in method>" would be a lie. */
+            rs_lit(sink, ctx, "<bound method of ");
+            if (bm->self && bm->self->kind == PY_INSTANCE) {
+                PyInstance *bi = (PyInstance *)bm->self;
+                if (bi->cls) rs_name(sink, ctx, bi->cls->name);
+            }
+            rs_lit(sink, ctx, ">");
+            return;
+        }
         const char *nm = bm_method_name(bm->meth);
         rs_lit(sink, ctx, "<built-in method ");
         if (nm) sink(ctx, nm, str_len(nm));
@@ -520,6 +531,7 @@ static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtin
     f->ret_set  = 0;
     f->jump_target = 0;
     f->jump_set = 0;
+    f->ns       = 0;
     return f;
 }
 
@@ -973,6 +985,44 @@ static int class_is_exception(PyClass *c) {
         p = pc->base;
     }
     return 0;
+}
+
+/* Look `name` up on a class and its bases. Methods are ordinary entries of the
+ * class dict — OP_BUILD_CLASS copies them out of the class body namespace. */
+static PyObject *class_lookup(PyClass *c, PyStr *name) {
+    PyObject *p = (PyObject *)c;
+    for (int guard = 0; guard < 32 && p; guard++) {
+        if (p->kind != PY_CLASS) break;
+        PyObject *v = py_dict_get(((PyClass *)p)->attrs, (PyObject *)name);
+        if (v) return v;
+        p = ((PyClass *)p)->base;
+    }
+    return 0;
+}
+
+/* `C(1, 2)` builds an instance and then runs `__init__` with that instance as
+ * `self`. Instantiating without it left every attribute unset: `p = Point(1, 2)`
+ * produced an empty object and `p.x` raised AttributeError. */
+static PyObject *class_instantiate(PyClass *c, PyObject **args, uint16_t nargs,
+                                   PyObject **names, PyObject **vals, uint16_t nkw) {
+    PyObject *inst = py_instance_new(c);
+    if (!inst) return 0;
+    PyStr *init_name = (PyStr *)py_str_new((const uint8_t *)"__init__", 8);
+    PyObject *init = class_lookup(c, init_name);
+    if (!init) {
+        if (nargs || nkw) return call_type_error();
+        return inst;
+    }
+    if (init->kind != PY_FUNCTION) return call_type_error();
+    PyObject **argv = (PyObject **)py_arena_alloc(
+        (uint32_t)((nargs + 1) * sizeof(PyObject *)), 8);
+    if (!argv) return call_type_error();
+    argv[0] = inst;
+    for (uint16_t i = 0; i < nargs; i++) argv[i + 1] = args[i];
+    PyObject *r = call_user_function((PyFunction *)init, argv, (uint16_t)(nargs + 1),
+                                     names, vals, nkw);
+    if (!r && g_last_exception) return 0;
+    return inst;
 }
 
 /* -------------------------------------------------------------------------
@@ -1635,6 +1685,18 @@ static PyObject *bound_method_call(PyBoundMethod *bm, PyObject **args, uint16_t 
     PyObject *self = bm->self;
     uint16_t meth = bm->meth;
 
+    /* Instance method: the raw function plus the receiver as `self`. */
+    if (meth == PYBM_USER) {
+        PyFunction *fn = (PyFunction *)bm->fn;
+        if (!fn || fn->ob.kind != PY_FUNCTION) return bm_error("TypeError", 9);
+        PyObject **argv = (PyObject **)py_arena_alloc(
+            (uint32_t)((nargs + 1) * sizeof(PyObject *)), 8);
+        if (!argv) return bm_error("MemoryError", 11);
+        argv[0] = self;
+        for (uint16_t i = 0; i < nargs; i++) argv[i + 1] = args[i];
+        return call_user_function(fn, argv, (uint16_t)(nargs + 1), 0, 0, 0);
+    }
+
     if (meth >= PYBM_LIST_APPEND && meth <= PYBM_LIST_SORT) {
         if (self->kind != PY_LIST) return bm_error("TypeError", 9);
         if (meth == PYBM_LIST_SORT) {
@@ -1680,7 +1742,7 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
         if (class_is_exception(c)) {
             return py_exception_new(c, py_tuple_new(args, nargs));
         }
-        return py_instance_new(c);
+        return class_instantiate(c, args, nargs, 0, 0, 0);
     }
 
     if (func->kind == PY_FUNCTION) {
@@ -1711,6 +1773,18 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
 
     if (func->kind == PY_BOUND_METHOD) {
         PyBoundMethod *bm = (PyBoundMethod *)func;
+        if (bm->meth == PYBM_USER) {
+            /* `p.method(x, k=1)`: prepend the receiver and let the ordinary
+             * keyword binder check the names against the signature. */
+            PyFunction *fn = (PyFunction *)bm->fn;
+            if (!fn || fn->ob.kind != PY_FUNCTION) return bm_error("TypeError", 9);
+            PyObject **argv = (PyObject **)py_arena_alloc(
+                (uint32_t)((nargs + 1) * sizeof(PyObject *)), 8);
+            if (!argv) return bm_error("MemoryError", 11);
+            argv[0] = bm->self;
+            for (uint16_t i = 0; i < nargs; i++) argv[i + 1] = args[i];
+            return call_user_function(fn, argv, (uint16_t)(nargs + 1), names, vals, nkw);
+        }
         if (nkw == 0) return bound_method_call(bm, args, nargs, 0);
         /* The only keyword any of these methods takes is list.sort(reverse=). */
         if (bm->meth == PYBM_LIST_SORT && nkw == 1 && names && names[0] &&
@@ -1747,7 +1821,9 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
     if (func->kind == PY_CLASS) {
         PyClass *c = (PyClass *)func;
         if (class_is_exception(c)) return py_exception_new(c, py_tuple_new(args, nargs));
-        return py_instance_new(c);
+        /* Keywords used to be dropped here; `Point(x=1, y=2)` built an empty
+         * instance. __init__ takes them like any other function. */
+        return class_instantiate(c, args, nargs, names, vals, nkw);
     }
 
     PyStr *call_name = (PyStr *)py_str_new((const uint8_t *)"__call__", 8);
@@ -1942,6 +2018,27 @@ static void vm_raise_name_error(PyFrame *f, PyStr *name) {
     vm_raise_msg(f, "NameError", 9, (PyStr *)py_str_new((const uint8_t *)buf, n));
 }
 
+/* Is this operand a numeric zero? Decides whether a failed `/`, `//` or `%`
+ * is a ZeroDivisionError or a plain TypeError (str / list operands). */
+static int vm_is_numeric_zero(PyObject *o) {
+    if (!o) return 0;
+    if (o->kind == PY_INT)   return ((PyInt *)o)->value == 0;
+    if (o->kind == PY_BOOL)  return o != py_true();
+    if (o->kind == PY_FLOAT) return ((PyFloat *)o)->value == 0.0;
+    return 0;
+}
+
+/* `/`, `//` and `%` used to push whatever the numeric helper returned — NULL
+ * for a zero divisor — and every later opcode read that as None. `print(1 / 0)`
+ * printed "None" and `except ZeroDivisionError:` never fired. The helpers
+ * already say "no result", so turn it into the exception CPython raises. */
+static void vm_push_arith(PyFrame *f, PyObject *a, PyObject *b, PyObject *r) {
+    (void)a;
+    if (r) { vm_push(f, r); return; }
+    if (vm_is_numeric_zero(b)) vm_raise_builtin(f, "ZeroDivisionError", 17);
+    else vm_raise_builtin(f, "TypeError", 9);
+}
+
 static int32_t py_vm_run_frame(PyFrame *f) {
     while (1) {
         uint8_t op = *f->ip++;
@@ -1957,9 +2054,11 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
         case OP_LOAD_NAME: {
-            /* locals → globals → builtins */
+            /* class body namespace → globals → builtins */
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            PyObject *v = py_dict_get((PyDict *)f->globals, (PyObject *)name);
+            PyObject *v = 0;
+            if (f->ns) v = py_dict_get((PyDict *)f->ns, (PyObject *)name);
+            if (!v) v = py_dict_get((PyDict *)f->globals, (PyObject *)name);
             if (!v) v = py_dict_get((PyDict *)f->builtins, (PyObject *)name);
             if (!v) { vm_raise_name_error(f, name); break; }
             vm_push(f, v);
@@ -1968,12 +2067,17 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_STORE_NAME: {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
             PyObject *v = vm_pop(f);
-            py_dict_set((PyDict *)f->globals, (PyObject *)name, v);
+            /* Inside a class body the binding belongs to the class namespace,
+             * not to the module: storing into globals leaked every class
+             * attribute into the enclosing scope. */
+            PyDict *d = f->ns ? (PyDict *)f->ns : (PyDict *)f->globals;
+            py_dict_set(d, (PyObject *)name, v);
             break;
         }
         case OP_DELETE_NAME: {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
-            if (py_dict_del((PyDict *)f->globals, (PyObject *)name) < 0)
+            PyDict *d = f->ns ? (PyDict *)f->ns : (PyDict *)f->globals;
+            if (py_dict_del(d, (PyObject *)name) < 0)
                 vm_raise_name_error(f, name);
             break;
         }
@@ -2069,9 +2173,9 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_BINARY_ADD:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_add(a,b)); break; }
         case OP_BINARY_SUB:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_sub(a,b)); break; }
         case OP_BINARY_MUL:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_mul(a,b)); break; }
-        case OP_BINARY_DIV:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_div(a,b)); break; }
-        case OP_BINARY_MOD:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_mod(a,b)); break; }
-        case OP_BINARY_FLOORDIV: { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_floordiv(a,b)); break; }
+        case OP_BINARY_DIV:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_div(a,b)); break; }
+        case OP_BINARY_MOD:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_mod(a,b)); break; }
+        case OP_BINARY_FLOORDIV: { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_floordiv(a,b)); break; }
         case OP_BINARY_POWER:    { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_pow(a,b)); break; }
         case OP_BINARY_AND:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_bool_new(py_is_truthy(a) && py_is_truthy(b))); break; }
         case OP_BINARY_OR:       { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_bool_new(py_is_truthy(a) || py_is_truthy(b))); break; }
@@ -2433,29 +2537,63 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
         case OP_LOAD_BUILD_CLASS: {
-            /* Marker only. It used to push the builtins dict, and OP_BUILD_CLASS
-             * then popped it as the class namespace, so every class body left an
-             * extra value on the operand stack. */
+            /* Marker only; the class body code object follows as LOAD_CONST.
+             * It used to push the builtins dict, and OP_BUILD_CLASS then popped
+             * it as the class namespace, so every class body left an extra
+             * value on the operand stack. */
             break;
         }
         case OP_BUILD_CLASS: {
-            /* Compiler stack: [name][base]… with arg = number of bases. The old
-             * code popped [ns][bases][name] — a namespace dict and a tuple the
-             * compiler never emits — so it read the class name out of an
-             * unrelated stack slot and `py_class_new` received a PyObject*
-             * reinterpreted as PyStr*: class names were garbage memory, and
-             * every AttributeError said "'object' object has no attribute". */
+            /* Compiler stack: [body code][name][base]… with arg = base count.
+             * The class body is a real code object now: it runs in a fresh
+             * namespace dict, and whatever it binds becomes the class dict.
+             * Before this the body was not compiled at all, so `class Point:
+             * x = 1` produced a class with no attributes and no methods. */
             PyObject *bs[8];
             uint16_t nb = arg;
             if (nb > 8) nb = 8;
             for (uint16_t i = 0; i < nb; i++) bs[i] = vm_pop(f);
             for (uint16_t i = nb; i < arg; i++) (void)vm_pop(f);   /* discard extras */
             PyObject *name = vm_pop(f);
+            PyObject *body = vm_pop(f);
             PyObject *base = (nb > 0) ? bs[nb - 1] : py_none();    /* first written base */
             PyStr *cname = (name && name->kind == PY_STR)
                          ? (PyStr *)name
                          : (PyStr *)py_str_new((const uint8_t *)"class", 5);
             PyClass *cls = (PyClass *)py_class_new(cname, base);
+            if (!cls) { vm_raise_builtin(f, "MemoryError", 11); break; }
+
+            PyDict *ns = (PyDict *)py_dict_new();
+            if (!ns) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            if (body && body->kind == PY_CODE) {
+                PyFrame *bf = vm_make_frame((PyCode *)body, f->globals, f->builtins);
+                if (!bf) {                               /* frame stack exhausted */
+                    if (g_last_exception) f->exc = g_last_exception;
+                    break;
+                }
+                bf->ns = (PyObject *)ns;
+                g_call_result = 0;
+                py_vm_run_frame(bf);
+                g_frame_top--;
+                if (bf->exc) {
+                    /* A failing class body aborts the `class` statement and the
+                     * exception belongs to the frame that executed it. */
+                    f->exc = bf->exc;
+                    g_last_exception = bf->exc;
+                    g_call_result = 0;
+                    break;
+                }
+                g_call_result = 0;
+            }
+            /* Copy the namespace into the class dict. `__classcell__` style
+             * bookkeeping does not exist here, so every binding is a plain
+             * attribute or method. */
+            uint32_t n = py_dict_len(ns);
+            for (uint32_t i = 0; i < n; i++) {
+                PyObject *k = py_dict_key_at(ns, i);
+                if (!k) continue;
+                py_dict_set((PyDict *)cls->attrs, k, py_dict_get(ns, k));
+            }
             vm_push(f, (PyObject *)cls);
             break;
         }
