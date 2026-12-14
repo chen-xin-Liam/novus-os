@@ -262,6 +262,16 @@ fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINES) }
 }
 
+/* 每条绘制行的左侧额外缩进（px），悬挂缩进用：列表项的正文折到第二行时，
+ * 续行要和第一行的文字对齐，而不是回到第 0 列（否则一段长项目文字看起来
+ * 像是列表外面另起的一段）。`<pre>` 里的长行同理，续行跟着块缩进走。
+ * 0 表示顶格，绝大多数行都是 0。 */
+static mut LINE_IND: [u16; MAX_LINES] = [0; MAX_LINES];
+
+fn indents() -> &'static mut [u16; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_IND) }
+}
+
 struct Page {
     url: [u8; URL_MAX],
     url_len: usize,
@@ -1180,11 +1190,11 @@ fn span_at(off: usize) -> Option<u8> {
 /* The link under a click at `x` inside line `(s, len)`. `x` walks the glyphs
  * the painter would draw, so the answer is the character the user actually
  * pointed at - and nothing at all for the space right of a short line. */
-fn link_at(x: i32, s: u16, len: u16) -> Option<u8> {
+fn link_at(x: i32, s: u16, len: u16, ind: i16) -> Option<u8> {
     let t = text();
     let lo = s as usize;
     let hi = lo + len as usize;
-    let mut cx = body_x() as i32;
+    let mut cx = body_x() as i32 + ind as i32;
     let mut i = lo;
     let mut hit = None;
     let mut at = 0usize;
@@ -1736,10 +1746,27 @@ fn utf8_next(src: &[u8], i: usize) -> usize {
     (i + utf8_len(src[i])).min(src.len())
 }
 
+/* 一行开头的「记号宽度」：前导空格 + `- ` 或 `12. `。折行后续行要跳过这么
+ * 宽，文字才和第一行的文字对齐（悬挂缩进）。前缀的字节数由
+ * html_list::hang_len 判定（纯字节逻辑，宿主机用例覆盖），这里只把它换成
+ * 像素。顶格行是 0。 */
+fn hang_px(src: &[u8], start: usize) -> i16 {
+    let k = html_list::hang_len(&src[start..]);
+    if k == 0 {
+        return 0;
+    }
+    measured(&src[start..start + k]).max(0)
+}
+
 fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let table = lines();
+    let ind = indents();
     let mut n = 0usize;
     let mut pos = 0usize;
+    /* 这一轮是不是「新的一行」：上一行由硬换行结束时为 true，由宽度折断时
+     * 为 false（续行）。只有新行才重算悬挂缩进。 */
+    let mut fresh = true;
+    let mut hang: i16 = 0;
 
     while pos < src.len() && n < MAX_LINES {
         /* 行首只跳过硬换行，不跳过空格：`strip_html` 已经把正文里的空白压成
@@ -1749,6 +1776,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         if pos < src.len() && src[pos] == b'\n' {
             /* 恰好一个：这一个换行是上一行的结束符，已经算进上一行了。 */
             pos += 1;
+            fresh = true;
         }
         /* 再往后的连续换行才是空行。普通正文的 `strip_html` 不会写出两个相邻
          * 的 '\n'（push_nl 自己就拒绝重复），所以这一支只有 `<pre>` 里的空行
@@ -1756,6 +1784,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
          * 空行在 lines 表里是一条长度 0 的记录，draw 照常往下走一行。 */
         while pos < src.len() && src[pos] == b'\n' && n < MAX_LINES {
             table[n] = (pos as u16, 0);
+            ind[n] = 0;
             n += 1;
             pos += 1;
         }
@@ -1763,6 +1792,11 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             break;
         }
         let start = pos;
+        if fresh {
+            hang = hang_px(src, start);
+        }
+        /* 续行可用宽度要减去悬挂缩进，否则长行会顶出右边界。 */
+        let limit = if fresh { width } else { (width - hang).max(12) };
         /* A hard line break ends the line; otherwise the column width does. */
         let mut ceiling = src.len();
         let mut nl = start;
@@ -1785,7 +1819,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             while p < ceiling && src[p] != b' ' && src[p] != b'\n' {
                 p += 1;
             }
-            if measured(&src[start..p]) <= width {
+            if measured(&src[start..p]) <= limit {
                 end = p;
                 continue;
             }
@@ -1795,7 +1829,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
                 let mut q = ws;
                 while q < p {
                     let next = utf8_next(src, q).min(p);
-                    if measured(&src[start..next]) > width && q > start {
+                    if measured(&src[start..next]) > limit && q > start {
                         break;
                     }
                     cut = next;
@@ -1822,8 +1856,10 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         }
         let take = end - start;
         table[n] = (start as u16, take as u16);
+        ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
         n += 1;
         pos = end;
+        fresh = false;
     }
     n
 }
@@ -3244,7 +3280,8 @@ fn draw(w: &mut wm::Win, p: &Page) {
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
         let (s, len) = table[i];
-        paint_line(w, t, body_x(), y, s, len);
+        /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列。 */
+        paint_line(w, t, body_x() + indents()[i] as i16, y, s, len);
         y += line_h();
     }
     /* Scroll position, right aligned in the status strip. */
@@ -3485,7 +3522,7 @@ pub extern "C" fn _start() -> ! {
                         let mut tlen = 0;
                         if idx < p.nlines {
                             let (s, len) = lines()[idx];
-                            if let Some(li) = link_at(m.x, s, len) {
+                            if let Some(li) = link_at(m.x, s, len, indents()[idx] as i16) {
                                 let u = link_url(li as usize);
                                 let href_text = core::str::from_utf8(u).unwrap_or("");
                                 if u.starts_with(b"javascript:") {

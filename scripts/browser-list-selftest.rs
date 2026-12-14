@@ -55,6 +55,11 @@ impl Runner {
             println!("FAIL {name}: want {}, got {}", want, got);
         }
     }
+
+    /// 悬挂缩进前缀的字节数（html_list::hang_len）。
+    fn hang(&mut self, name: &str, line: &str, want: usize) {
+        self.num(name, html_list::hang_len(line.as_bytes()), want);
+    }
 }
 
 fn main() {
@@ -164,6 +169,21 @@ fn main() {
         let mut buf4 = [0u8; 4];
         r.num("嵌套缓冲刚好", l3.marker(&mut buf4), 4);
     }
+
+    /* 10. 悬挂缩进前缀：折行续行要跳过「前导空格 + 记号」那么宽，文字才和
+     *     第一行对齐。前缀按字节算，由浏览器换算成像素。 */
+    r.hang("顶格正文", "hello", 0);
+    r.hang("无序记号", "- alpha", 2);
+    r.hang("有序记号", "3. three", 3);
+    r.hang("两位数记号", "12. twelve", 4);
+    r.hang("一层缩进的记号", "  - inner", 4);
+    r.hang("三层缩进的有序记号", "      7. seven", 9);
+    r.hang("只有前导空格（pre 缩进）", "    return 1", 4);
+    r.hang("横线但不是记号", "-alpha", 0);
+    r.hang("数字但不是编号", "2026 plan", 0);
+    r.hang("点号后没空格", "1.first", 0);
+    r.hang("空行", "", 0);
+    r.hang("只有空格", "    ", 4);
 
     println!("html-list: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {

@@ -149,3 +149,30 @@ fn name_is(name: &[u8], want: &[u8]) -> bool {
             .zip(want.iter())
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
 }
+
+/// 一行开头的「悬挂缩进前缀」有多少字节：前导空格加上 `- ` 或 `12. `。
+/// 折行后的续行要跳过这么宽，文字才和第一行的文字对齐，而不是回到第 0 列
+/// （否则一段长项目文字看起来像列表外面另起的一段）。
+///
+/// 没有记号时只算前导空格，所以 `<pre>` 里作者写的缩进也会遗传给续行；
+/// 顶格行返回 0。`-` 后面必须是空格、`12.` 后面也必须是空格，否则这行只是
+/// 正文里恰好以 `-` 开头的一段文字（比如命令行示例），不该当记号缩进。
+pub fn hang_len(line: &[u8]) -> usize {
+    let mut k = 0usize;
+
+    while k < line.len() && line[k] == b' ' {
+        k += 1;
+    }
+    let after_spaces = k;
+    if k + 1 < line.len() && line[k] == b'-' && line[k + 1] == b' ' {
+        return k + 2;
+    }
+    let digits = k;
+    while k < line.len() && line[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k > digits && k + 1 < line.len() && line[k] == b'.' && line[k + 1] == b' ' {
+        return k + 2;
+    }
+    after_spaces
+}
