@@ -103,16 +103,21 @@ typedef struct {
     PyObject **items;    /* points into arena */
 } PyTuple;
 
-/* Dict: open-addressing hash table with linear probing */
+/* Dict: open-addressing hash table with linear probing.
+ * The slot array is allocated separately: the arena is a bump allocator, so a
+ * growing dict cannot extend the block it was created in. The old "slots
+ * follow the struct" layout made dict_rehash copy a wider table over whatever
+ * had been allocated next (observed: a dict key lookup returning an unrelated
+ * int constant that had landed right after the dict). */
 typedef struct {
     PyObject   ob;
     uint16_t   len;
     uint16_t   cap;
-    /* slots follow: each slot = key (PyObject*) + value (PyObject*) */
+    PyObject **slots;    /* cap * 2 entries, arena-allocated */
 } PyDict;
 
 /* Convenience macro: get pointer to dict's slot array */
-#define PY_DICT_SLOTS(d) ((PyObject**)(((uint8_t*)(d)) + sizeof(PyDict)))
+#define PY_DICT_SLOTS(d) ((d)->slots)
 
 /* Code object: compiled bytecode + metadata */
 typedef struct {
@@ -399,6 +404,11 @@ int     py_gc_should_collect(void);  /* true when arena > 80% used */
 void      py_vm_init(void);
 void      py_vm_clear(void);
 int32_t   py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals);
+    /* Run the flat code object produced by the Rust compiler (bytecode plus
+     * its consts/names/varnames tables). */
+    int32_t   py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *globals);
+    /* Output sink used by print(); a host test may override it. */
+    int64_t   py_out_write(const uint8_t *buf, uint64_t len);
 int32_t   py_vm_eval(const uint8_t *bc, uint32_t bc_len);
 PyObject *py_vm_get_last_exception(void);
 

@@ -133,6 +133,67 @@ static int64_t nv_sys_console_write(const uint8_t *buf, uint64_t len) {
     return (int64_t)rax;
 }
 
+/* Output sink for bi_print. The kernel build uses the console syscall; a
+ * host test links its own strong definition of py_out_write and captures the
+ * text instead. */
+__attribute__((weak))
+int64_t py_out_write(const uint8_t *buf, uint64_t len) {
+    return nv_sys_console_write(buf, len);
+}
+
+static void out_bytes(const char *s, uint64_t len) {
+    if (s && len) py_out_write((const uint8_t *)s, len);
+}
+
+/* Decimal rendering for print(): the object model has no int→str helper, so
+ * bi_print used to emit "?" for every number. */
+static void out_int(int64_t v) {
+    char buf[24];
+    int n = 0;
+    uint64_t u;
+    if (v < 0) {
+        buf[n++] = '-';
+        u = (uint64_t)(-(v + 1)) + 1u;
+    } else {
+        u = (uint64_t)v;
+    }
+    char tmp[20];
+    int t = 0;
+    if (u == 0) {
+        tmp[t++] = '0';
+    } else {
+        while (u) { tmp[t++] = (char)('0' + (u % 10)); u /= 10; }
+    }
+    while (t > 0) buf[n++] = tmp[--t];
+    out_bytes(buf, (uint64_t)n);
+}
+
+/* Up to 6 decimals, trailing zeros trimmed: enough for print() and stable for
+ * the host test. */
+static void out_float(double d) {
+    if (d != d) { out_bytes("nan", 3); return; }
+    if (d > 1.0e308 * 10.0) { out_bytes("inf", 3); return; }
+    if (d < -1.0e308 * 10.0) { out_bytes("-inf", 4); return; }
+    int64_t ip = (int64_t)d;
+    if (d < 0 && ip == 0) out_bytes("-", 1);
+    out_int(ip);
+    double frac = d - (double)ip;
+    if (frac < 0) frac = -frac;
+    char buf[8];
+    int n = 0;
+    buf[n++] = '.';
+    for (int i = 0; i < 6; i++) {
+        frac *= 10.0;
+        int digit = (int)frac;
+        if (digit < 0) digit = 0;
+        if (digit > 9) digit = 9;
+        buf[n++] = (char)('0' + digit);
+        frac -= (double)digit;
+    }
+    while (n > 1 && buf[n - 1] == '0') n--;
+    if (n > 1) out_bytes(buf, (uint64_t)n);
+}
+
 /* -------------------------------------------------------------------------
  * PyCode layout helpers — PyCode is followed by bytecode, then consts[],
  * names[], varnames[] (all PyObject* arrays). See py.h.
@@ -216,24 +277,37 @@ static PyObject *vm_pop(PyFrame *f) {
 /* Forward declaration of PyBuiltinFn signature matching py.h */
 
 static PyObject *bi_print(PyObject *args, uint16_t nargs) {
-    (void)nargs;
     /* Concatenate all stringified args with single spaces */
     for (uint16_t i = 0; i < nargs; i++) {
-        if (i > 0) nv_sys_console_write((const uint8_t *)" ", 1);
+        if (i > 0) out_bytes(" ", 1);
         PyObject *a = ((PyObject **)args)[i];  /* args is actually array-of-PyObject*, see call site */
-        if (!a) continue;
-        if (a->kind == PY_STR) {
+        if (!a) { out_bytes("None", 4); continue; }
+        switch (a->kind) {
+        case PY_STR: {
             PyStr *s = (PyStr *)a;
-            nv_sys_console_write(s->data, s->len);
-        } else {
-            /* best-effort: print kind byte + "?" */
-            uint8_t buf[16];
-            buf[0] = '?';
-            buf[1] = 0;
-            nv_sys_console_write(buf, 1);
+            out_bytes((const char *)s->data, s->len);
+            break;
+        }
+        case PY_INT:
+            out_int(((PyInt *)a)->value);
+            break;
+        case PY_FLOAT:
+            out_float(((PyFloat *)a)->value);
+            break;
+        case PY_BOOL:
+            if (a == PY_TRUE_OBJ) out_bytes("True", 4);
+            else out_bytes("False", 5);
+            break;
+        case PY_NONE:
+            out_bytes("None", 4);
+            break;
+        default:
+            /* Containers are not rendered yet; say so instead of guessing. */
+            out_bytes("<object>", 8);
+            break;
         }
     }
-    nv_sys_console_write((const uint8_t *)"\n", 1);
+    out_bytes("\n", 1);
     return py_none();
 }
 
@@ -939,6 +1013,171 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
     /* Copy bytecode */
     uint8_t *dst = (uint8_t *)(code + 1);
     for (uint32_t i = 0; i < bc_len; i++) dst[i] = bc[i];
+
+    PyObject *g = globals ? globals : g_default_globals;
+    PyFrame *f = vm_make_frame(code, g, g_default_builtins);
+    if (!f) return -1;
+    g_main_frame = f;
+    g_last_exception = 0;
+
+    int32_t rc = py_vm_run_frame(f);
+    g_frame_top--;
+    g_main_frame = 0;
+    if (f->exc) {
+        g_last_exception = f->exc;
+        return rc ? rc : -1;
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * py_vm_exec_blob — run the flat code object the Rust compiler produces.
+ *
+ * Layout (little endian, same as compiler::build_code_obj):
+ *   [bc_len u32][nconsts u16][nnames u16][nvarnames u16][pad u16]
+ *   [bytecode]
+ *   [consts: tag u8 + payload]  tag 0=None 1=False 2=True 3=i64 4=f64 5=str(len u16 + bytes)
+ *   [names: (data ptr u64, len u16)]  — pointers are arena addresses of the text
+ *   [varnames: same]
+ *
+ * py_vm_exec only copies raw bytecode, so every LOAD_CONST read consts[0] out
+ * of zeroed arena memory and every LOAD_NAME/STORE_NAME cast a raw UTF-8
+ * pointer to PyStr*. This loader materialises both tables into real objects.
+ * ------------------------------------------------------------------------- */
+
+static uint32_t rd_u32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t rd_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+static uint64_t rd_u64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+/* Size of the const table starting at `p`, or 0 when it runs past `end`. */
+static uint32_t consts_span(const uint8_t *p, const uint8_t *end, uint16_t nconsts) {
+    const uint8_t *cur = p;
+    for (uint16_t i = 0; i < nconsts; i++) {
+        if (cur >= end) return 0;
+        uint8_t tag = *cur++;
+        switch (tag) {
+        case 0: case 1: case 2: break;
+        case 3: case 4: if (cur + 8 > end) return 0; cur += 8; break;
+        case 5: {
+            if (cur + 2 > end) return 0;
+            uint16_t l = rd_u16(cur);
+            cur += 2;
+            if (cur + l > end) return 0;
+            cur += l;
+            break;
+        }
+        default: return 0;
+        }
+    }
+    return (uint32_t)(cur - p);
+}
+
+/* Size of a (u16 len + bytes) table, or 0 when it runs past `end`. */
+static uint32_t text_table_span(const uint8_t *p, const uint8_t *end, uint16_t count) {
+    const uint8_t *cur = p;
+    for (uint16_t i = 0; i < count; i++) {
+        if (cur + 2 > end) return 0;
+        uint16_t l = rd_u16(cur);
+        cur += 2;
+        if (cur + l > end) return 0;
+        cur += l;
+    }
+    return (uint32_t)(cur - p);
+}
+
+int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *globals) {
+    if (!blob || blob_len < 12) return -1;
+    uint32_t bc_len   = rd_u32(blob);
+    uint16_t nconsts  = rd_u16(blob + 4);
+    uint16_t nnames   = rd_u16(blob + 6);
+    uint16_t nvarnames= rd_u16(blob + 8);
+
+    const uint8_t *end = blob + blob_len;
+    const uint8_t *const_tab = blob + 12 + bc_len;
+    if (const_tab > end) return -1;
+    uint32_t consts_bytes = consts_span(const_tab, end, nconsts);
+    if (nconsts && consts_bytes == 0) return -1;
+    const uint8_t *name_tab = const_tab + consts_bytes;
+    uint32_t names_bytes = text_table_span(name_tab, end, nnames);
+    if (nnames && names_bytes == 0) return -1;
+    const uint8_t *var_tab = name_tab + names_bytes;
+    uint32_t vars_bytes = text_table_span(var_tab, end, nvarnames);
+    if (nvarnames && vars_bytes == 0) return -1;
+    (void)vars_bytes;
+
+    uint32_t slots = (uint32_t)nconsts + nnames + nvarnames;
+    PyCode *code = (PyCode *)py_arena_alloc(sizeof(PyCode) + bc_len + slots * sizeof(PyObject *), 8);
+    if (!code) return -1;
+    code->ob.kind   = PY_CODE;
+    code->bc_len    = bc_len;
+    code->nconsts   = nconsts;
+    code->nnames    = nnames;
+    code->nvarnames = nvarnames;
+    code->ncellvars = 0;
+
+    uint8_t *bc_dst = (uint8_t *)(code + 1);
+    for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[12 + i];
+
+    PyObject **cst = code_get_consts(code);
+    const uint8_t *cur = const_tab;
+    for (uint16_t i = 0; i < nconsts; i++) {
+        uint8_t tag = *cur++;
+        PyObject *o = 0;
+        switch (tag) {
+        case 0: o = py_none(); break;
+        case 1: o = py_false(); break;
+        case 2: o = py_true(); break;
+        case 3: {
+            uint64_t raw = rd_u64(cur);
+            int64_t v;
+            for (int b = 0; b < 8; b++) ((uint8_t *)&v)[b] = (uint8_t)(raw >> (8 * b));
+            cur += 8;
+            o = py_int_new(v);
+            break;
+        }
+        case 4: {
+            uint64_t raw = rd_u64(cur);
+            double dv;
+            for (int b = 0; b < 8; b++) ((uint8_t *)&dv)[b] = (uint8_t)(raw >> (8 * b));
+            cur += 8;
+            o = py_float_new(dv);
+            break;
+        }
+        case 5: {
+            uint16_t l = rd_u16(cur);
+            cur += 2;
+            o = py_str_new(cur, l);
+            cur += l;
+            break;
+        }
+        default: return -1;
+        }
+        if (!o) return -1;
+        cst[i] = o;
+    }
+
+    PyObject **nms = code_get_names(code);
+    cur = name_tab;
+    for (uint16_t i = 0; i < nnames; i++) {
+        uint16_t l = rd_u16(cur);
+        cur += 2;
+        nms[i] = py_str_new(cur, l);
+        cur += l;
+        if (!nms[i]) return -1;
+    }
+    PyObject **vns = code_get_varnames(code);
+    cur = var_tab;
+    for (uint16_t i = 0; i < nvarnames; i++) {
+        uint16_t l = rd_u16(cur);
+        cur += 2;
+        vns[i] = py_str_new(cur, l);
+        cur += l;
+        if (!vns[i]) return -1;
+    }
 
     PyObject *g = globals ? globals : g_default_globals;
     PyFrame *f = vm_make_frame(code, g, g_default_builtins);

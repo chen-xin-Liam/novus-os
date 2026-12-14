@@ -24,8 +24,43 @@ use crate::py::bc::*;
 
 const MAX_CODE_BYTES: usize = 32_768;
 const MAX_NAMES: usize = 256;
+const MAX_CONSTS: usize = 256;
 const MAX_VARNAMES: usize = 256;
 const MAX_JUMPS: usize = 128;
+
+/// Constant-pool entry. `Str` points into the arena (the parser already owns
+/// the bytes), so a const never copies string payloads.
+#[derive(Clone, Copy)]
+enum ConstVal {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(*const u8, u16),
+}
+
+impl ConstVal {
+    fn same(&self, other: &ConstVal) -> bool {
+        match (self, other) {
+            (ConstVal::None, ConstVal::None) => true,
+            (ConstVal::Bool(a), ConstVal::Bool(b)) => a == b,
+            (ConstVal::Int(a), ConstVal::Int(b)) => a == b,
+            (ConstVal::Float(a), ConstVal::Float(b)) => a.to_bits() == b.to_bits(),
+            (ConstVal::Str(a, an), ConstVal::Str(b, bn)) => {
+                if an != bn { return false; }
+                let mut i = 0usize;
+                while i < *an as usize {
+                    let ca = unsafe { core::ptr::read((*a).add(i)) };
+                    let cb = unsafe { core::ptr::read((*b).add(i)) };
+                    if ca != cb { return false; }
+                    i += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 /// A jump placeholder: we record (bytecode-offset-of-arg, target-offset).
 #[repr(C)]
@@ -58,6 +93,10 @@ pub struct Compiler<'a> {
     name_lens: [u16; MAX_NAMES],
     n_names: usize,
 
+    /* constant pool */
+    consts: [ConstVal; MAX_CONSTS],
+    n_consts: usize,
+
     /* jump backpatch sites */
     jumps: [Jump; MAX_JUMPS],
     n_jumps: usize,
@@ -83,6 +122,8 @@ impl<'a> Compiler<'a> {
             names: [core::ptr::null_mut(); MAX_NAMES],
             name_lens: [0u16; MAX_NAMES],
             n_names: 0,
+            consts: [ConstVal::None; MAX_CONSTS],
+            n_consts: 0,
             jumps: [Jump { bc_off: 0, target: 0 }; MAX_JUMPS],
             n_jumps: 0,
             had_error: false,
@@ -95,6 +136,7 @@ impl<'a> Compiler<'a> {
         self.n_nonlocals = 0;
         self.n_varnames = 0;
         self.n_names = 0;
+        self.n_consts = 0;
         self.n_jumps = 0;
     }
 
@@ -273,6 +315,21 @@ impl<'a> Compiler<'a> {
         for i in 0..self.n_names { if self.names[i] == p { return i as u16; } }
         0
     }
+    /// Intern a constant, returning its pool index. Emitting a literal used to
+    /// always be `LOAD_CONST 0`, so every program pushed constant #0 whatever
+    /// it had written.
+    fn add_const(&mut self, c: ConstVal) -> u16 {
+        for i in 0..self.n_consts {
+            if self.consts[i].same(&c) { return i as u16; }
+        }
+        if self.n_consts >= MAX_CONSTS {
+            self.had_error = true;
+            return 0;
+        }
+        self.consts[self.n_consts] = c;
+        self.n_consts += 1;
+        (self.n_consts - 1) as u16
+    }
     fn varname_index(&self, p: *const u8) -> u16 {
         for i in 0..self.n_varnames { if self.varnames[i] == p { return i as u16; } }
         0
@@ -360,7 +417,13 @@ impl<'a> Compiler<'a> {
             AstKind::Assign => {
                 let a = node as *const AssignNode;
                 self.compile_expr((*a).value);
-                for i in (0..(*a).ntargets as usize).rev() {
+                /* `a = b = v` evaluates v once and stores it into every target.
+                 * The store opcodes pop their operand, so every target but the
+                 * last needs a duplicate first — without it the second
+                 * STORE_NAME popped an already-empty stack. */
+                let n = (*a).ntargets as usize;
+                for i in (0..n).rev() {
+                    if i > 0 { self.emit(OP_DUP_TOP, 0); }
                     self.compile_store(unsafe { *(*a).targets.add(i) });
                 }
             }
@@ -512,14 +575,30 @@ impl<'a> Compiler<'a> {
         if node.is_null() { self.emit(OP_LOAD_CONST, 0); return; }
         let kind = unsafe { kind_of(node) };
         match kind {
-            AstKind::Int => { self.emit(OP_LOAD_CONST, 0); }
-            AstKind::Float => { self.emit(OP_LOAD_CONST, 0); }
-            AstKind::Str => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::Int => {
+                let n = node as *const IntNode;
+                let idx = self.add_const(ConstVal::Int((*n).value));
+                self.emit(OP_LOAD_CONST, idx);
+            }
+            AstKind::Float => {
+                let n = node as *const FloatNode;
+                let idx = self.add_const(ConstVal::Float((*n).value));
+                self.emit(OP_LOAD_CONST, idx);
+            }
+            AstKind::Str => {
+                let n = node as *const StrNode;
+                let idx = self.add_const(ConstVal::Str((*n).data, (*n).len));
+                self.emit(OP_LOAD_CONST, idx);
+            }
             AstKind::Bool => {
                 let b = node as *const BoolNode;
-                self.emit(OP_LOAD_CONST, if (*b).value != 0 { 1 } else { 0 });
+                let idx = self.add_const(ConstVal::Bool((*b).value != 0));
+                self.emit(OP_LOAD_CONST, idx);
             }
-            AstKind::NoneVal => { self.emit(OP_LOAD_CONST, 0); }
+            AstKind::NoneVal => {
+                let idx = self.add_const(ConstVal::None);
+                self.emit(OP_LOAD_CONST, idx);
+            }
             AstKind::Identifier => {
                 let id = node as *const IdentifierNode;
                 let name = (*id).name;
@@ -627,13 +706,20 @@ impl<'a> Compiler<'a> {
             AstKind::Attribute => {
                 let a = node as *const AttributeNode;
                 self.compile_expr((*a).value);
-                self.emit(OP_ROT_THREE, 0);
+                /* Stack after the value + object: [value, obj]; STORE_ATTR pops
+                 * value then obj, so the two must be swapped. ROT_THREE used to
+                 * sit here and popped one item too many. */
+                self.emit(OP_ROT_TWO, 0);
                 self.emit(OP_STORE_ATTR, self.name_index((*a).attr));
             }
             AstKind::Subscript => {
                 let s = node as *const SubscriptNode;
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
+                /* [value, obj, key] → [obj, key, value]: STORE_SUBSCR pops
+                 * value, key, obj in that order. Two ROT_THREE rotations
+                 * ([x,y,z] → [z,x,y]) move the value to the top. */
+                self.emit(OP_ROT_THREE, 0);
                 self.emit(OP_ROT_THREE, 0);
                 self.emit(OP_STORE_SUBSCR, 0);
             }
@@ -690,17 +776,21 @@ impl<'a> Compiler<'a> {
     /* ---- flat code-object builder ---- */
 
     unsafe fn build_code_obj(&mut self) -> *mut u8 {
-        let header_size = 10usize;  /* bc_len u32 + nnames u16 + nvarnames u16 + pad u16 */
+        let header_size = 12usize;  /* bc_len u32 + nconsts u16 + nnames u16 + nvarnames u16 + pad u16 */
         let names_size = self.n_names * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
         let varnames_size = self.n_varnames * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
-        let total = header_size + self.bc_len + names_size + varnames_size;
-        let p = self.arena.alloc(total, 4);
+        let consts_size = self.consts_len();
+        let total = header_size + self.bc_len + consts_size + names_size + varnames_size;
+        let p = self.arena.alloc(total, 8);
         if p.is_null() { return core::ptr::null_mut(); }
         unsafe {
             let mut cur = p as *mut u8;
             let bc_len = self.bc_len as u32;
             core::ptr::copy_nonoverlapping(&bc_len as *const u32 as *const u8, cur, 4);
             cur = cur.add(4);
+            let nc = self.n_consts as u16;
+            core::ptr::copy_nonoverlapping(&nc as *const u16 as *const u8, cur, 2);
+            cur = cur.add(2);
             let nnames = self.n_names as u16;
             core::ptr::copy_nonoverlapping(&nnames as *const u16 as *const u8, cur, 2);
             cur = cur.add(2);
@@ -712,21 +802,56 @@ impl<'a> Compiler<'a> {
             cur = cur.add(2);
             core::ptr::copy_nonoverlapping(self.bc.as_ptr(), cur, self.bc_len);
             cur = cur.add(self.bc_len);
+            /* Constant table: one tag byte per entry, then its payload.
+             *   0 = None, 1 = False, 2 = True, 3 = i64, 4 = f64,
+             *   5 = str (u16 length + bytes) */
+            for i in 0..self.n_consts {
+                match self.consts[i] {
+                    ConstVal::None => { *cur = 0; cur = cur.add(1); }
+                    ConstVal::Bool(false) => { *cur = 1; cur = cur.add(1); }
+                    ConstVal::Bool(true) => { *cur = 2; cur = cur.add(1); }
+                    ConstVal::Int(v) => {
+                        *cur = 3; cur = cur.add(1);
+                        core::ptr::copy_nonoverlapping(&v as *const i64 as *const u8, cur, 8);
+                        cur = cur.add(8);
+                    }
+                    ConstVal::Float(v) => {
+                        *cur = 4; cur = cur.add(1);
+                        core::ptr::copy_nonoverlapping(&v as *const f64 as *const u8, cur, 8);
+                        cur = cur.add(8);
+                    }
+                    ConstVal::Str(data, len) => {
+                        *cur = 5; cur = cur.add(1);
+                        core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, 2);
+                        cur = cur.add(2);
+                        if !data.is_null() && len > 0 {
+                            core::ptr::copy_nonoverlapping(data, cur, len as usize);
+                        }
+                        cur = cur.add(len as usize);
+                    }
+                }
+            }
             for i in 0..self.n_names {
-                let ptr = self.names[i] as *const u8;
-                core::ptr::copy_nonoverlapping(&ptr as *const *const u8 as *const u8, cur, core::mem::size_of::<*const u8>());
-                cur = cur.add(core::mem::size_of::<*const u8>());
+                /* Names are serialised as length + bytes, not as arena
+                 * pointers: a blob that outlives the compiling process (or is
+                 * handed to another process, as the host test does) cannot
+                 * dereference the compiler's arena. */
                 let len = self.name_lens[i];
-                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, core::mem::size_of::<u16>());
-                cur = cur.add(core::mem::size_of::<u16>());
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, 2);
+                cur = cur.add(2);
+                if !self.names[i].is_null() && len > 0 {
+                    core::ptr::copy_nonoverlapping(self.names[i], cur, len as usize);
+                }
+                cur = cur.add(len as usize);
             }
             for i in 0..self.n_varnames {
-                let ptr = self.varnames[i] as *const u8;
-                core::ptr::copy_nonoverlapping(&ptr as *const *const u8 as *const u8, cur, core::mem::size_of::<*const u8>());
-                cur = cur.add(core::mem::size_of::<*const u8>());
                 let len = self.varname_lens[i];
-                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, core::mem::size_of::<u16>());
-                cur = cur.add(core::mem::size_of::<u16>());
+                core::ptr::copy_nonoverlapping(&len as *const u16 as *const u8, cur, 2);
+                cur = cur.add(2);
+                if !self.varnames[i].is_null() && len > 0 {
+                    core::ptr::copy_nonoverlapping(self.varnames[i], cur, len as usize);
+                }
+                cur = cur.add(len as usize);
             }
         }
         p
@@ -736,6 +861,35 @@ impl<'a> Compiler<'a> {
     pub fn bytecode_len(&self) -> usize { self.bc_len }
     pub fn names(&self) -> usize { self.n_names }
     pub fn varnames(&self) -> usize { self.n_varnames }
+    pub fn consts(&self) -> usize { self.n_consts }
+
+    /// Serialised size of the constant table (`build_code_obj` layout).
+    pub fn consts_len(&self) -> usize {
+        let mut n = 0usize;
+        for i in 0..self.n_consts {
+            n += match self.consts[i] {
+                ConstVal::None | ConstVal::Bool(_) => 1,
+                ConstVal::Int(_) | ConstVal::Float(_) => 9,
+                ConstVal::Str(_, len) => 3 + len as usize,
+            };
+        }
+        n
+    }
+
+    /// Total size of the flat blob produced by `compile_module`. The caller
+    /// needs it to hand the whole thing to the C VM.
+    pub fn blob_len(&self) -> usize {
+        12 + self.bc_len
+            + self.consts_len()
+            + self.table_len(&self.name_lens[..self.n_names])
+            + self.table_len(&self.varname_lens[..self.n_varnames])
+    }
+
+    fn table_len(&self, lens: &[u16]) -> usize {
+        let mut n = 0usize;
+        for l in lens { n += 2 + *l as usize; }
+        n
+    }
 }
 
 /* ---- operator mappings ---- */

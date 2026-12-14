@@ -157,13 +157,13 @@ PyObject *py_list_new(void) {
 
 PyObject *py_dict_new(void) {
     maybe_collect();
-    uint32_t size = (uint32_t)sizeof(PyDict) +
-                    (uint32_t)PY_DICT_INIT_CAP * 2 * 8;
-    PyDict *o = (PyDict *)py_arena_alloc(size, 8);
+    PyDict *o = (PyDict *)py_arena_alloc((uint32_t)sizeof(PyDict), 8);
     o->ob.kind   = PY_DICT;
     o->ob.refcnt = 1;
     o->len       = 0;
     o->cap       = PY_DICT_INIT_CAP;
+    o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
+    if (!o->slots) { o->cap = 0; return (PyObject *)o; }
     return (PyObject *)o;
 }
 
@@ -184,13 +184,15 @@ PyObject *py_tuple_new(PyObject **items, uint16_t len) {
 
 PyObject *py_set_new(void) {
     maybe_collect();
-    uint32_t size = (uint32_t)sizeof(PyDict) +
-                    (uint32_t)PY_DICT_INIT_CAP * 2 * 8;
-    PyDict *o = (PyDict *)py_arena_alloc(size, 8);
+    /* A set is a dict with key-only use: it needs the same separate slot
+     * array, otherwise rehashing would run past its allocation. */
+    PyDict *o = (PyDict *)py_arena_alloc((uint32_t)sizeof(PyDict), 8);
     o->ob.kind   = PY_SET;
     o->ob.refcnt = 1;
     o->len       = 0;
     o->cap       = PY_DICT_INIT_CAP;
+    o->slots     = (PyObject **)py_arena_alloc(PY_DICT_INIT_CAP * 2 * 8, 8);
+    if (!o->slots) { o->cap = 0; }
     return (PyObject *)o;
 }
 
@@ -546,28 +548,31 @@ static int32_t dict_find(PyDict *d, PyObject *key) {
 static void dict_rehash(PyDict *d) {
     uint16_t old_cap = d->cap;
     PyObject **old_slots = PY_DICT_SLOTS(d);
-    uint16_t old_kind = d->ob.kind;
 
     maybe_collect();
-    uint16_t new_cap = old_cap * 2;
-    uint32_t new_size = (uint32_t)sizeof(PyDict) +
-                        (uint32_t)new_cap * 2 * 8;
-    PyDict *new_d = (PyDict *)py_arena_alloc(new_size, 8);
-    new_d->ob.kind = old_kind;
-    new_d->ob.refcnt = 1;
-    new_d->len = 0;
-    new_d->cap = new_cap;
+    uint16_t new_cap = old_cap ? (uint16_t)(old_cap * 2) : PY_DICT_INIT_CAP;
+    PyObject **new_slots = (PyObject **)py_arena_alloc((uint32_t)new_cap * 2 * 8, 8);
+    if (!new_slots) return;   /* keep the old table: insertion will report full */
 
     for (uint32_t i = 0; i < (uint32_t)old_cap; i++) {
         PyObject *k = old_slots[i * 2];
         PyObject *v = old_slots[i * 2 + 1];
-        if (k) py_dict_set(new_d, k, v);
+        if (!k) continue;
+        /* Insert into the fresh table by hand: py_dict_set() would look at
+         * d->slots, which still points at the old array here. */
+        uint32_t start = ((PyStr *)k)->hash % new_cap;
+        for (uint32_t probe = 0; probe < new_cap; probe++) {
+            uint32_t idx = (start + probe) % new_cap;
+            if (!new_slots[idx * 2]) {
+                new_slots[idx * 2] = k;
+                new_slots[idx * 2 + 1] = v;
+                break;
+            }
+        }
     }
 
-    memcpy(d, new_d, (uint64_t)sizeof(PyDict));
-    PyObject **src_slots = PY_DICT_SLOTS(new_d);
-    PyObject **dst_slots = PY_DICT_SLOTS(d);
-    memcpy(dst_slots, src_slots, (uint64_t)new_cap * 2 * 8);
+    d->slots = new_slots;
+    d->cap = new_cap;
 }
 
 PyObject *py_dict_get(PyDict *dict, PyObject *key) {

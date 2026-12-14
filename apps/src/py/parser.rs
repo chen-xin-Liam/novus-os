@@ -385,13 +385,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_suite(&mut self) -> (*mut *mut u8, u16) {
-        /* either a one-liner after ':' (simple_stmt) or an indented block */
-        if self.peek_kind() == TokenKind::Newline {
+        /* Either a one-liner after ':' (`if x: y = 1`) or an indented block.
+         * The callers all do expect_newline() before calling us, and that
+         * helper already swallows the NEWLINE, so the first token here is
+         * normally the INDENT. The old code only consumed the INDENT when it
+         * also saw a NEWLINE first; without that the loop called parse_stmt()
+         * on the INDENT token, got null, ran resync() and threw the whole body
+         * away — every `if` / `while` / `for` / `def` body silently vanished. */
+        if self.peek_kind() == TokenKind::Newline { self.advance(); }
+        let mut indented = false;
+        if self.peek_kind() == TokenKind::Indent {
             self.advance();
-            /* expect Indent */
-            if self.peek_kind() == TokenKind::Indent {
-                self.advance();
-            }
+            indented = true;
         }
         let max = 64u16;
         let body = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
@@ -402,6 +407,13 @@ impl<'a> Parser<'a> {
             /* stop at Dedent, Eof, or when we can't parse */
             let k = self.peek_kind();
             if k == TokenKind::Dedent || k == TokenKind::Eof { break; }
+            /* In block form the statements are newline-separated; in the
+             * one-liner form the first NEWLINE ends the suite. */
+            if k == TokenKind::Newline {
+                if indented { self.advance(); continue; }
+                break;
+            }
+            if k == TokenKind::Indent { self.advance(); continue; }
             let stmt = self.parse_stmt();
             if stmt.is_null() {
                 self.resync();
@@ -410,7 +422,7 @@ impl<'a> Parser<'a> {
             unsafe { *body.add(n as usize) = stmt; }
             n += 1;
             if n >= max { break; }
-            self.skip_newlines();
+            if indented { self.skip_newlines(); }
         }
         /* consume Dedent */
         while self.peek_kind() == TokenKind::Dedent { self.advance(); }
@@ -1004,7 +1016,7 @@ impl<'a> Parser<'a> {
         /* Plain assignment?  target = ... */
         if self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {
             self.advance();
-            let rhs = self.parse_expr();
+            let mut rhs = self.parse_expr();
             if rhs.is_null() {
                 /* `x =` with nothing after the '=' used to build an Assign with
                  * a null value: the whole line was accepted. A missing
@@ -1017,12 +1029,19 @@ impl<'a> Parser<'a> {
                 as *mut *mut u8;
             let mut nt: u16;
             unsafe { *targets.add(0) = expr; nt = 1; }
-            /* chained: a = b = c = val */
+            /* chained: a = b = c = val. What parse_expr() returned for the
+             * right-hand side becomes a *target* as soon as another '=' turns
+             * up, and the real value is whatever follows that '='. The earlier
+             * version kept the first expression as the value, so `a = b = 5`
+             * compiled to `a = b` and dropped the 5 entirely. */
             while self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {
+                if nt >= max_targets { return core::ptr::null_mut(); }
                 self.advance();
-                let t = self.parse_expr();
-                unsafe { *targets.add(nt as usize) = t; }
+                let next = self.parse_expr();
+                if next.is_null() { return core::ptr::null_mut(); }
+                unsafe { *targets.add(nt as usize) = rhs; }
                 nt += 1;
+                rhs = next;
             }
             let node = make::<AssignNode>(self.arena, line);
             if node.is_null() { return core::ptr::null_mut(); }
@@ -1524,12 +1543,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_number_lit(&mut self, text: &[u8], line: u16) -> *mut u8 {
-        /* strip underscores */
-        let cleaned = self.strip_underscores(text);
+        /* strip underscores. The buffer is fixed-size, so the length has to
+         * come back with it: parsing the whole zero-padded array made
+         * `parse::<i64>()` fail and every integer literal became 0. */
+        let (buf, n) = self.strip_underscores(text);
+        let cleaned = &buf[..n];
         /* detect float by '.' / 'e' / 'E' */
         let has_dot_or_e = cleaned.iter().any(|&b| b == b'.' || b == b'e' || b == b'E');
         if has_dot_or_e {
-            let s = self.src_text(&cleaned);
+            let s = self.src_text(cleaned);
             match core::str::from_utf8(s) {
                 Ok(st) => {
                     if let Ok(f) = st.parse::<f64>() {
@@ -1543,7 +1565,7 @@ impl<'a> Parser<'a> {
                 Err(_) => {}
             }
         }
-        let s = self.src_text(&cleaned);
+        let s = self.src_text(cleaned);
         let st = match core::str::from_utf8(s) { Ok(x) => x, Err(_) => return self.make_int(0, line) };
         let num: i64 = if st.starts_with("0x") || st.starts_with("0X") {
             let s = &st[2..];
@@ -1560,7 +1582,7 @@ impl<'a> Parser<'a> {
         self.make_int(num, line)
     }
 
-    fn strip_underscores(&self, text: &[u8]) -> [u8; 64] {
+    fn strip_underscores(&self, text: &[u8]) -> ([u8; 64], usize) {
         let mut out = [0u8; 64];
         let mut i = 0;
         for &b in text {
@@ -1569,19 +1591,23 @@ impl<'a> Parser<'a> {
                 i += 1;
             }
         }
-        out
+        (out, i)
     }
 
     fn src_text<'b>(&self, buf: &'b [u8]) -> &'b [u8] { buf }
 
     fn parse_string_lit(&mut self, text: &[u8], line: u16) -> *mut u8 {
         /* strip prefix and quotes */
-        let (data, has_escape) = extract_string_bytes(text);
-        let decoded = if has_escape {
-            decode_escapes(&data)
+        let (buf, n, has_escape) = extract_string_bytes(text);
+        let data = &buf[..n];
+        let (dbuf, dn) = if has_escape {
+            decode_escapes(data)
         } else {
-            data
+            let mut same = [0u8; 256];
+            same[..n].copy_from_slice(data);
+            (same, n)
         };
+        let decoded = &dbuf[..dn];
         let node = make::<StrNode>(self.arena, line);
         if node.is_null() { return core::ptr::null_mut(); }
         /* copy into arena */
@@ -1779,8 +1805,10 @@ fn aug_op_from_text(t: &[u8]) -> AugOpKind {
 }
 
 /// Extract the raw byte content of a string literal token text.
-/// Returns (content bytes slice, has_escape_seq_bool).
-fn extract_string_bytes(text: &[u8]) -> ([u8; 256], bool) {
+/// Returns (content bytes, content length, has_escape_seq_bool). The length
+/// matters: the buffer is fixed-size zero-padded, and callers used to treat
+/// the whole 256-byte array as the literal, so `'hi'` became 256 bytes.
+fn extract_string_bytes(text: &[u8]) -> ([u8; 256], usize, bool) {
     let mut out = [0u8; 256];
     let mut i = 0;
     let mut has_escape = false;
@@ -1817,10 +1845,10 @@ fn extract_string_bytes(text: &[u8]) -> ([u8; 256], bool) {
         if b == b'\\' { has_escape = true; }
         if i < 255 { out[i] = b; i += 1; }
     }
-    (out, has_escape)
+    (out, i, has_escape)
 }
 
-fn decode_escapes(data: &[u8]) -> [u8; 256] {
+fn decode_escapes(data: &[u8]) -> ([u8; 256], usize) {
     let mut out = [0u8; 256];
     let mut i = 0;
     let mut j = 0;
@@ -1850,5 +1878,5 @@ fn decode_escapes(data: &[u8]) -> [u8; 256] {
         }
         i += 1;
     }
-    out
+    (out, j)
 }
