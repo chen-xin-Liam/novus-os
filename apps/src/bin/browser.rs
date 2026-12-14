@@ -16,6 +16,7 @@
 use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
+use novus_apps::html_list;
 use novus_apps::html_redirect;
 use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
@@ -1425,6 +1426,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
     /* The open <a> and the text offset it started at, so </a> can close the
      * span even when the anchor holds other tags. */
     let mut open_link: Option<(u8, u16)> = None;
+    /* `<ul>` / `<ol>` 的层级与计数：`<li>` 前面那一段 `- ` / `1. ` 由它算。
+     * 没有这份状态时，<ul> 和 <ol> 都只是「块级换行」，一页列表看起来就是
+     * 一串普通段落，第几条、哪层嵌套全部丢了（apps/src/html_list.rs）。 */
+    let mut lists = html_list::Lists::new();
 
     link_reset();
     anchor_reset();
@@ -1465,6 +1470,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
                 let raw = &src[i..i + len + 1];
                 let sid = effective_style(apply);
+                lists.tag(name, is_close);
 
                 if tag_is(name, b"a") {
                     if is_close {
@@ -1611,6 +1617,14 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     if tag_is(name, b) {
                         push_styled_nl(out, &mut n, sid);
                     }
+                }
+                /* 列表项自己的记号：`<ul>` 里是 `- `，`<ol>` 里是 `1. `。放在
+                 * 块级换行之后，记号才落在这一项的行首；换行已经由上面那一
+                 * 轮 `<li>` 是块级标签时推过，`push_nl` 不会重复。 */
+                if !is_close && tag_is(name, b"li") {
+                    let mut mark = [0u8; 8];
+                    let mn = lists.marker(&mut mark);
+                    push_lit(out, &mut n, &mark[..mn]);
                 }
                 /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
                  * 偏移。记在块级换行之后，锚点才落在标题自己那一行的行首，
