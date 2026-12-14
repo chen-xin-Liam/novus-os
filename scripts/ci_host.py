@@ -35,6 +35,11 @@ OPTIONAL_SHELL = (
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
     "novusfs-rename-dup-selftest.sh",
+    # These four were written early and then never registered, so they never
+    # ran: fullvol and rename had been failing on the "+2 blocks of slack" in
+    # write_has_room (see fs/novusfs/novusfs.c) for as long as it existed.
+    "novusfs-fullvol-selftest.sh", "novusfs-rename-selftest.sh",
+    "novusfs-dirscale-selftest.sh", "novusfs-mount-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
