@@ -118,6 +118,13 @@ impl<'a> Parser<'a> {
         self.cur().map(|t| t.text).unwrap_or(b"")
     }
 
+    /* Text of the token `n` positions ahead. Needed to tell `f(a=1)` (keyword
+     * argument) from `f(a == 1)` (a positional compare) without consuming the
+     * name first. */
+    fn peek_at(&self, n: usize) -> &[u8] {
+        self.tokens.get(self.pos + n).map(|t| t.text).unwrap_or(b"")
+    }
+
     /* Next token starts another *str* literal? Consecutive literals are
      * concatenated by parse_primary; a bytes literal cannot join a str, so it
      * does not count as a continuation. */
@@ -1480,14 +1487,48 @@ impl<'a> Parser<'a> {
         let args = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
                                    core::mem::align_of::<*mut u8>())
             as *mut *mut u8;
+        /* Keyword arguments: `f(x, sep='-')`. The name used to be left on the
+         * token stream — parse_call called parse_expr() on it, so `sep='-'`
+         * ended the expression at `sep` and the `=` plus everything after it
+         * was garbage. The statement then failed to parse and was thrown away
+         * by the statement resync, so `print(1, 2, sep='-')` and even
+         * `while ...: print(i, end=' ')` produced no output at all. The name
+         * is now recorded here, values live in args[nargs..nargs+nkw]. */
+        let kwnames = self.arena.alloc(max as usize * core::mem::size_of::<*const u8>(),
+                                       core::mem::align_of::<*const u8>())
+            as *mut *const u8;
+        let kwlens = self.arena.alloc(max as usize * core::mem::size_of::<u16>(),
+                                      core::mem::align_of::<u16>()) as *mut u16;
         let mut nargs: u16 = 0;
+        let mut nkw: u16 = 0;
         if !self.match_punct(b')') {
             loop {
                 if self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b")" as &[u8] { break; }
+                /* `name=` is a keyword argument only for a bare `=`: `f(a == 1)`
+                 * is still a positional compare. */
+                let mut kw_name: *const u8 = core::ptr::null();
+                let mut kw_len: u16 = 0;
+                let is_kw = self.peek_kind() == TokenKind::Name && self.peek_at(1) == b"=";
+                if is_kw {
+                    let t = self.peek_text();
+                    kw_name = t.as_ptr();
+                    kw_len = t.len() as u16;
+                    self.advance();
+                    self.match_op(b"=");
+                }
                 let e = self.parse_expr();
-                if !e.is_null() && nargs < max {
-                    unsafe { *args.add(nargs as usize) = e; }
-                    nargs += 1;
+                if !e.is_null() {
+                    if is_kw && nkw < max && (nargs + nkw) < max {
+                        unsafe {
+                            *args.add((nargs + nkw) as usize) = e;
+                            if !kwnames.is_null() { *kwnames.add(nkw as usize) = kw_name; }
+                            if !kwlens.is_null() { *kwlens.add(nkw as usize) = kw_len; }
+                        }
+                        nkw += 1;
+                    } else if !is_kw && nargs < max {
+                        unsafe { *args.add(nargs as usize) = e; }
+                        nargs += 1;
+                    }
                 }
                 if self.match_punct(b',') { continue; }
                 break;
@@ -1500,6 +1541,9 @@ impl<'a> Parser<'a> {
             (*node).func = func;
             (*node).args = args;
             (*node).nargs = nargs;
+            (*node).nkw = nkw;
+            (*node).kwnames = kwnames;
+            (*node).kwlens = kwlens;
         }
         node as *mut u8
     }

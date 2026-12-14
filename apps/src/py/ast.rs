@@ -218,7 +218,13 @@ pub struct CallNode {
     pub func: *mut u8,
     pub args: *mut *mut u8,
     pub nargs: u16,
-    pub _pad: u16,
+    /* Keyword arguments. `args[nargs..nargs+nkw]` holds their values and
+     * `kwnames[k]` / `kwlens[k]` the spelled name, in source order. Keeping
+     * them out of `nargs` is what lets the call still be a normal positional
+     * call when nkw == 0. */
+    pub nkw: u16,
+    pub kwnames: *mut *const u8,
+    pub kwlens: *mut u16,
 }
 
 #[repr(C)]

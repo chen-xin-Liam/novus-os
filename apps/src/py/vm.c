@@ -18,6 +18,11 @@
  * ------------------------------------------------------------------------- */
 
 static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs);
+/* Same, with keyword arguments: `names[k]` is the spelled name of `vals[k]`.
+ * Positional values are `args[0..nargs)`; keyword values live in `vals`, which
+ * may point past the positional block of the same array. */
+static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
+                            PyObject **names, PyObject **vals, uint16_t nkw);
 static int32_t   py_vm_run_frame(PyFrame *f);
 
 /* Return-value bridge between OP_RETURN_VALUE and py_call.
@@ -539,6 +544,41 @@ static PyObject *bi_print(PyObject *args, uint16_t nargs) {
     return py_none();
 }
 
+/* -------------------------------------------------------------------------
+ * Keyword arguments
+ * ------------------------------------------------------------------------- */
+
+/* Value of the keyword called `name`, or 0 when it was not passed. */
+static PyObject *kw_lookup(PyObject **names, PyObject **vals, uint16_t nkw,
+                           const char *name, uint16_t len) {
+    PyObject *want = py_str_new((const uint8_t *)name, len);
+    for (uint16_t i = 0; i < nkw; i++) {
+        if (names[i] && py_eq(names[i], want)) return vals[i];
+    }
+    return 0;
+}
+
+/* print(..., sep=, end=). Every other keyword (file, flush) is accepted and
+ * ignored, which is what the console printer can honour anyway. */
+static PyObject *bi_print_kw(PyObject **args, uint16_t nargs,
+                             PyObject **names, PyObject **vals, uint16_t nkw) {
+    PyObject *sep = kw_lookup(names, vals, nkw, "sep", 3);
+    PyObject *end = kw_lookup(names, vals, nkw, "end", 3);
+    /* sep=None / end=None mean "use the default", exactly like CPython. */
+    if (sep && sep->kind == PY_NONE) sep = 0;
+    if (end && end->kind == PY_NONE) end = 0;
+    for (uint16_t i = 0; i < nargs; i++) {
+        if (i > 0) {
+            if (sep) rs_obj(sink_out, 0, sep, 0, 0);
+            else out_bytes(" ", 1);
+        }
+        rs_obj(sink_out, 0, args[i], 0, 0);
+    }
+    if (end) rs_obj(sink_out, 0, end, 0, 0);
+    else out_bytes("\n", 1);
+    return py_none();
+}
+
 static PyObject *bi_len(PyObject *args, uint16_t nargs) {
     (void)nargs;
     PyObject *a = ((PyObject **)args)[0];
@@ -930,6 +970,95 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
     return py_none();
 }
 
+/* Raise TypeError in the caller's frame: returns NULL like a failed call, and
+ * leaves the exception in g_last_exception for OP_CALL_FUNCTION[_KW] to hand to
+ * the frame that made the call. */
+static PyObject *call_type_error(void) {
+    PyObject *cls = py_dict_get((PyDict *)g_default_builtins,
+                                (PyObject *)py_str_new((const uint8_t *)"TypeError", 9));
+    g_last_exception = cls ? py_exception_new((PyClass *)cls, py_tuple_new(0, 0)) : 0;
+    return 0;
+}
+
+static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
+                            PyObject **names, PyObject **vals, uint16_t nkw) {
+    if (!func) return py_none();
+
+    if (func->kind == PY_BUILTIN_FN) {
+        PyBuiltin *b = (PyBuiltin *)func;
+        if (b->fn == bi_print) return bi_print_kw(args, nargs, names, vals, nkw);
+        if (b->fn == bi_dict) {
+            /* dict(a=1, b=2): the keyword names ARE the keys. */
+            PyObject *d = py_dict_new();
+            for (uint16_t i = 0; i < nkw; i++) {
+                if (names[i]) py_dict_set((PyDict *)d, names[i], vals[i]);
+            }
+            return d;
+        }
+        if (nkw == 0) return b->fn ? b->fn((PyObject *)args, nargs) : py_none();
+        /* No other builtin has a keyword parameter list. Ignoring the values
+         * would be the old "silently drop it" behaviour, so say no. */
+        return call_type_error();
+    }
+
+    if (func->kind == PY_FUNCTION) {
+        PyFunction *fn = (PyFunction *)func;
+        PyCode *callee = (PyCode *)fn->code;
+        if (!callee || callee->ob.kind != PY_CODE) { g_last_exception = 0; return py_none(); }
+        uint16_t np = callee->nargs;
+        if (nargs > np || np > PY_LOCAL_SIZE || nkw > PY_LOCAL_SIZE) return call_type_error();
+        PyObject **vn = code_get_varnames(callee);
+        /* Bind by name first so a bad keyword leaves no half-built frame behind:
+         * each keyword must name a parameter that the positional values did not
+         * already fill, and no parameter may be left empty. */
+        uint32_t bound = 0;      /* bit i set = parameter i has a value */
+        for (uint16_t i = 0; i < nargs; i++) bound |= (uint32_t)1u << i;
+        for (uint16_t k = 0; k < nkw; k++) {
+            if (!names[k]) return call_type_error();
+            int slot = -1;
+            for (uint16_t i = 0; i < np; i++) {
+                if (vn[i] && py_eq(names[k], vn[i])) { slot = (int)i; break; }
+            }
+            if (slot < 0) return call_type_error();          /* unknown name */
+            if (bound & ((uint32_t)1u << (uint16_t)slot)) return call_type_error(); /* dup */
+            bound |= (uint32_t)1u << (uint16_t)slot;
+        }
+        if (nargs < np && (bound & (((uint32_t)1u << np) - 1u)) != (((uint32_t)1u << np) - 1u))
+            return call_type_error();                        /* missing parameter */
+
+        PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
+        if (!f) return 0;
+        for (uint16_t i = 0; i < nargs && i < PY_LOCAL_SIZE; i++) f->locals[i] = args[i];
+        for (uint16_t k = 0; k < nkw; k++) {
+            for (uint16_t i = 0; i < np; i++) {
+                if (vn[i] && py_eq(names[k], vn[i])) { f->locals[i] = vals[k]; break; }
+            }
+        }
+        g_call_result = 0;
+        (void)py_vm_run_frame(f);
+        g_frame_top--;
+        if (f->exc) { g_last_exception = f->exc; g_call_result = 0; return 0; }
+        PyObject *ret = g_call_result ? g_call_result : py_none();
+        g_call_result = 0;
+        return ret;
+    }
+
+    /* Classes: positional only (exception args tuple / instance creation). The
+     * keyword values are dropped, but the call itself still happens — before
+     * this the whole statement was lost at parse time. */
+    if (func->kind == PY_CLASS) {
+        PyClass *c = (PyClass *)func;
+        if (class_is_exception(c)) return py_exception_new(c, py_tuple_new(args, nargs));
+        return py_instance_new(c);
+    }
+
+    PyStr *call_name = (PyStr *)py_str_new((const uint8_t *)"__call__", 8);
+    PyObject *meth = py_get_attr(func, call_name);
+    if (meth) return py_call_kw(meth, args, nargs, names, vals, nkw);
+
+    return py_none();
+}
+
 /* -------------------------------------------------------------------------
  * Main interpreter loop — operates on a single PyFrame
  * ------------------------------------------------------------------------- */
@@ -1199,6 +1328,25 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             /* py_call returns NULL when the callee frame died on an exception;
              * hand it to this frame so a surrounding `try:` can catch what the
              * function raised instead of silently pushing None. */
+            if (!result && g_last_exception) f->exc = g_last_exception;
+            vm_push(f, result ? result : py_none());
+            break;
+        }
+
+        case OP_CALL_FUNCTION_KW: {
+            uint16_t npos = (uint16_t)(arg & 0xFF);
+            uint16_t nkw  = (uint16_t)((arg >> 8) & 0xFF);
+            uint16_t total = (uint16_t)(npos + nkw);
+            PyObject **vals = (PyObject **)py_arena_alloc(
+                (uint32_t)(total * sizeof(PyObject *)), 8);
+            PyObject **names = nkw ? (PyObject **)py_arena_alloc(
+                (uint32_t)(nkw * sizeof(PyObject *)), 8) : 0;
+            if (!vals || (nkw && !names)) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            /* pushed order: func, pos..., kw values..., kw names... */
+            for (uint16_t i = nkw; i > 0; i--) names[i - 1] = vm_pop(f);
+            for (uint16_t i = total; i > 0; i--) vals[i - 1] = vm_pop(f);
+            PyObject *func = vm_pop(f);
+            PyObject *result = py_call_kw(func, vals, npos, names, vals + npos, nkw);
             if (!result && g_last_exception) f->exc = g_last_exception;
             vm_push(f, result ? result : py_none());
             break;

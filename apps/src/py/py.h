@@ -344,6 +344,12 @@ typedef enum {
      * walks the blocks exactly like a return does; the finally body's trailing
      * RERAISE then turns back into the jump once no finally block is left. */
     OP_JUMP_UNWIND      = 0x4D,
+    /* Call with keyword arguments (`print(x, end='')`, `f(b=2)`). The parser
+     * used to leave `name=` on the token stream, so the statement failed to
+     * parse and the whole line disappeared. Operand packs `npos | nkw << 8`;
+     * the stack holds func, the positional values, the keyword values, then one
+     * name string per keyword. */
+    OP_CALL_FUNCTION_KW = 0x4E,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */

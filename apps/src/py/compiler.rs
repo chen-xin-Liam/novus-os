@@ -382,7 +382,7 @@ impl<'a> Compiler<'a> {
             AstKind::UnaryOp => { let u = node as *const UnaryOpNode; self.collect_scopes((*u).operand); }
             AstKind::Compare => { let c = node as *const CompareNode; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
             AstKind::BoolOp => { let b = node as *const BoolOpNode; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
-            AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
+            AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..((*c).nargs as usize + (*c).nkw as usize) { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
             AstKind::Subscript => { let s = node as *const SubscriptNode; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
             AstKind::ListNode | AstKind::SetNode => { let t = node as *const TupleNode; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
             AstKind::DictNode => { let d = node as *const DictNode; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
@@ -1310,8 +1310,23 @@ impl<'a> Compiler<'a> {
             AstKind::Call => {
                 let c = node as *const CallNode;
                 self.compile_expr((*c).func);
-                for i in 0..(*c).nargs as usize { self.compile_expr(unsafe { *(*c).args.add(i) }); }
-                self.emit(OP_CALL_FUNCTION, (*c).nargs);
+                let npos = (*c).nargs;
+                let nkw = (*c).nkw;
+                /* positional values first, then the keyword values */
+                for i in 0..(npos as usize + nkw as usize) { self.compile_expr(unsafe { *(*c).args.add(i) }); }
+                if nkw == 0 {
+                    self.emit(OP_CALL_FUNCTION, npos);
+                } else {
+                    /* one name string per keyword, on top of the values; the
+                     * VM pops them before it pops the values */
+                    for k in 0..nkw as usize {
+                        let np = unsafe { *(*c).kwnames.add(k) };
+                        let nl = unsafe { *(*c).kwlens.add(k) };
+                        let idx = self.add_const(ConstVal::Str(np, nl));
+                        self.emit(OP_LOAD_CONST, idx);
+                    }
+                    self.emit(OP_CALL_FUNCTION_KW, (npos & 0xFF) | ((nkw & 0xFF) << 8));
+                }
             }
             AstKind::Attribute => {
                 let a = node as *const AttributeNode;

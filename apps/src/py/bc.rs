@@ -101,6 +101,12 @@ pub const OP_LOAD_NEXT: u8 = 0x49;
 /// `except <cls>` type test. Stack: [exc, cls] -> [exc, bool].
 pub const OP_EXCEPT_MATCH: u8 = 0x4A;
 
+/// Call with keyword arguments. Operand packs `npos | (nkw << 8)`.
+/// Stack layout (bottom → top): func, the positional values, then the keyword
+/// values, then one name string per keyword. The names ride as string constants
+/// (`LOAD_CONST`), so no extra opcode is needed to push them.
+pub const OP_CALL_FUNCTION_KW: u8 = 0x4E;
+
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
     match op {
@@ -182,6 +188,7 @@ pub fn op_name(op: u8) -> &'static str {
         0x4B => "SETUP_EXCEPT",
         0x4C => "RERAISE",
         0x4D => "JUMP_UNWIND",
+        0x4E => "CALL_FUNCTION_KW",
         _ => "UNKNOWN",
     }
 }

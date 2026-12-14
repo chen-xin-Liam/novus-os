@@ -514,6 +514,60 @@ const CASES: &[Case] = &[
         src: "s = {'p', 'q'}\nprint(len(s))",
         expect: "2\n",
     },
+    /* Keyword arguments. parse_call called parse_expr() on `end=''`, so the
+     * `=` stayed on the token stream, the statement failed to parse and the
+     * resync threw the whole line away — `print(i, end=' ')` in a loop printed
+     * nothing at all. These cases pin both the output and the error paths. */
+    Case {
+        name: "print_kw_end",
+        src: "print('a', end='')\nprint('b')",
+        expect: "ab\n",
+    },
+    Case {
+        name: "print_kw_sep",
+        src: "print(1, 2, sep='-')\nprint(3)",
+        expect: "1-2\n3\n",
+    },
+    Case {
+        name: "print_kw_sep_end",
+        src: "print(1, 2, sep='|', end='!')\nprint('z')",
+        expect: "1|2!z\n",
+    },
+    Case {
+        name: "print_kw_sep_none",
+        src: "print('a', 'b', sep=None)",
+        expect: "a b\n",
+    },
+    Case {
+        name: "print_kw_in_loop",
+        src: "i = 0\nwhile i < 3:\n    print(i, end=' ')\n    i = i + 1\nprint()\nprint('done')",
+        expect: "0 1 2 \ndone\n",
+    },
+    Case {
+        name: "call_kw_binds_by_name",
+        src: "def f(a, b):\n    return a * 10 + b\nprint(f(b=2, a=3))",
+        expect: "32\n",
+    },
+    Case {
+        name: "call_kw_mixed_positional",
+        src: "def f(a, b):\n    return a * 100 + b\nprint(f(4, b=7))",
+        expect: "407\n",
+    },
+    Case {
+        name: "call_kw_duplicate_raises",
+        src: "def f(a, b):\n    return a\nx = 0\ntry:\n    f(1, a=2)\nexcept TypeError:\n    x = 1\nprint(x)",
+        expect: "1\n",
+    },
+    Case {
+        name: "call_kw_unknown_raises",
+        src: "def f(a, b):\n    return a\nx = 0\ntry:\n    f(1, c=2)\nexcept TypeError:\n    x = 1\nprint(x)",
+        expect: "1\n",
+    },
+    Case {
+        name: "dict_from_kwargs",
+        src: "d = dict(a=1, b=2)\nprint(d)",
+        expect: "{'a': 1, 'b': 2}\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
