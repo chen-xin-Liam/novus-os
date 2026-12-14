@@ -67,6 +67,9 @@ pub enum AstKind {
     If,
     Try,
     With,
+    /* `assert test [, msg]` — kept last so the earlier discriminants (which
+     * are baked into node heads built by the parser) keep their values. */
+    Assert,
 }
 
 /* -------------------------------------------------------------------------
@@ -314,6 +317,13 @@ pub struct RaiseNode {
 }
 
 #[repr(C)]
+pub struct AssertNode {
+    pub head: NodeHead,
+    pub test: *mut u8,
+    pub msg: *mut u8,  /* null when the assert carries no message */
+}
+
+#[repr(C)]
 pub struct ExprStmtNode {
     pub head: NodeHead,
     pub expr: *mut u8,
@@ -542,6 +552,7 @@ impl_node_kind!(WithNode, AstKind::With);
 impl_node_kind!(YieldNode, AstKind::Yield);
 impl_node_kind!(GlobalNode, AstKind::Global);
 impl_node_kind!(NonlocalNode, AstKind::Nonlocal);
+impl_node_kind!(AssertNode, AstKind::Assert);
 
 /// Allocate a fresh node of type T from the arena with kind + lineno set.
 /// Returns null on OOM.

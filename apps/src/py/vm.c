@@ -1427,6 +1427,7 @@ void py_vm_init(void) {
         "Exception", "BaseException", "RuntimeError", "ValueError", "TypeError",
         "IndexError", "KeyError", "NameError", "AttributeError",
         "ZeroDivisionError", "ArithmeticError", "OverflowError",
+        "AssertionError",
         "StopIteration", "NotImplementedError", 0
     };
     PyStr *exc_mark = (PyStr *)py_str_new((const uint8_t *)"__exception__", 13);

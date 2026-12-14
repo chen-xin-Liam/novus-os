@@ -386,6 +386,76 @@ const CASES: &[Case] = &[
         src: "try:\n    raise ValueError('bad thing')\nexcept ValueError as e:\n    print(repr(e))",
         expect: "ValueError('bad thing')\n",
     },
+    /* `assert` used to be dropped by the parser (it hit the catch-all arm and
+     * reported "'match' not supported"), so `assert 1 == 2` never raised.
+     * Expectations are CPython 3 output. */
+    Case {
+        name: "assert_passes",
+        src: "assert True\nprint('ok')",
+        expect: "ok\n",
+    },
+    Case {
+        name: "assert_caught",
+        src: "try:\n    assert 1 == 2, 'nope'\nexcept AssertionError as e:\n    print('caught', e)",
+        expect: "caught nope\n",
+    },
+    Case {
+        name: "assert_message_is_lazy",
+        src: "def se():\n    print('side')\n    return 'm'\nassert True, se()\nprint('done')",
+        expect: "done\n",
+    },
+    Case {
+        name: "assert_in_function",
+        src: "def f(n):\n    assert n > 0, 'must'\n    return n * 2\ntry:\n    f(0)\nexcept AssertionError as e:\n    print('bad', e)\nprint(f(2))",
+        expect: "bad must\n4\n",
+    },
+    Case {
+        name: "assert_without_message",
+        src: "try:\n    assert False\nexcept AssertionError as e:\n    print(repr(str(e)))",
+        expect: "''\n",
+    },
+    /* ';' separates statements on one line. It used to reach parse_stmt() as
+     * an operator token, produce null and throw the rest of the line away. */
+    Case {
+        name: "semicolon_statements",
+        src: "x = 1; y = 2\nprint(x + y)",
+        expect: "3\n",
+    },
+    Case {
+        name: "semicolon_in_oneliner",
+        src: "if True: print('a'); print('b')\nprint('c')",
+        expect: "a\nb\nc\n",
+    },
+    /* Adjacent string literals concatenate; the parser used to keep only the
+     * first one and silently drop the rest. */
+    Case {
+        name: "implicit_str_concat",
+        src: "print('ab' 'cd')\nprint('py' 'th' 'on')",
+        expect: "abcd\npython\n",
+    },
+    Case {
+        name: "implicit_concat_in_container",
+        src: "print(['x' 'y'])\nprint(('p' 'q',))",
+        expect: "['xy']\n('pq',)\n",
+    },
+    /* Newlines inside ( [ { are not logical line ends: before the lexer tracked
+     * bracket depth, the continuation line was parsed as a new statement. */
+    Case {
+        name: "implicit_concat_multiline",
+        src: "print('a'\n      'b')",
+        expect: "ab\n",
+    },
+    Case {
+        name: "multiline_list_for",
+        src: "for i in [\n    1, 2,\n    3,\n]:\n    print(i)",
+        expect: "1\n2\n3\n",
+    },
+    /* A trailing comma used to flip `{'k': 1,}` into a *set* of keys. */
+    Case {
+        name: "dict_trailing_comma",
+        src: "d = {'k': 1,}\nprint(d['k'])\nprint(d)",
+        expect: "1\n{'k': 1}\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

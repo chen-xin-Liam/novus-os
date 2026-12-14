@@ -363,6 +363,11 @@ impl<'a> Compiler<'a> {
             AstKind::Return => { let r = node as *const ReturnNode; if !(*r).value.is_null() { self.collect_scopes((*r).value); } }
             AstKind::Yield => { let y = node as *const YieldNode; if !(*y).value.is_null() { self.collect_scopes((*y).value); } }
             AstKind::Raise => { let r = node as *const RaiseNode; if !(*r).exc.is_null() { self.collect_scopes((*r).exc); } if !(*r).cause.is_null() { self.collect_scopes((*r).cause); } }
+            AstKind::Assert => {
+                let an = node as *const AssertNode;
+                self.collect_scopes((*an).test);
+                if !(*an).msg.is_null() { self.collect_scopes((*an).msg); }
+            }
             AstKind::Import | AstKind::ImportFrom => {}
             AstKind::Assign => {
                 let a = node as *const AssignNode;
@@ -941,6 +946,30 @@ impl<'a> Compiler<'a> {
                 let r = node as *const RaiseNode;
                 if (*r).exc.is_null() { self.emit(OP_RAISE_VARARGS, 0); }
                 else { self.compile_expr((*r).exc); self.emit(OP_RAISE_VARARGS, 1); }
+            }
+            AstKind::Assert => {
+                let an = node as *const AssertNode;
+                self.compile_expr((*an).test);
+                /* Only a failed check builds and raises AssertionError. The
+                 * message expression must therefore live *after* the jump:
+                 * in CPython `assert x, side_effect()` does not run
+                 * side_effect() when x is true, and the interpreter has to
+                 * match that or the message would be evaluated on every pass. */
+                let jump_ok = self.emit_placeholder_jump(OP_POP_JUMP_IF_TRUE);
+                let nm: &[u8] = b"AssertionError";
+                self.add_name(nm.as_ptr(), nm.len() as u16);
+                let idx = self.name_index(nm.as_ptr());
+                if self.in_function { self.emit(OP_LOAD_GLOBAL, idx); }
+                else { self.emit(OP_LOAD_NAME, idx); }
+                if !(*an).msg.is_null() {
+                    self.compile_expr((*an).msg);
+                    self.emit(OP_CALL_FUNCTION, 1);
+                } else {
+                    self.emit(OP_CALL_FUNCTION, 0);
+                }
+                self.emit(OP_RAISE_VARARGS, 1);
+                let end = self.pc();
+                self.backpatch(jump_ok, end);
             }
             AstKind::Pass => {}
             AstKind::Break => { self.emit_break(); }

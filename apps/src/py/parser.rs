@@ -69,7 +69,19 @@ impl<'a> Parser<'a> {
             }
             nstmts += 1;
             if nstmts >= 255 { break; }
-            self.skip_newlines();
+            /* `a = 1; b = 2` — ';' separates statements on one line. Without
+             * this the ';' token itself reached parse_stmt(), produced null,
+             * resync() threw the rest of the line away and every statement
+             * after the semicolon vanished (measured: `x = 1; y = 2` then
+             * `print(x + y)` printed "None" because y was never bound). */
+            loop {
+                self.skip_newlines();
+                if self.peek_kind() == TokenKind::Operator && self.peek_text() == b";" {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
         }
 
         /* Package into a synthetic TupleNode */
@@ -104,6 +116,13 @@ impl<'a> Parser<'a> {
 
     fn peek_text(&self) -> &[u8] {
         self.cur().map(|t| t.text).unwrap_or(b"")
+    }
+
+    /* Next token starts another *str* literal? Consecutive literals are
+     * concatenated by parse_primary; a bytes literal cannot join a str, so it
+     * does not count as a continuation. */
+    fn next_is_str_lit(&self) -> bool {
+        self.peek_kind() == TokenKind::String && !is_bytes_lit(self.peek_text())
     }
 
     fn advance(&mut self) -> Option<Token<'a>> {
@@ -214,6 +233,7 @@ impl<'a> Parser<'a> {
                 b"try" => return self.parse_try(),
                 b"with" => return self.parse_with(),
                 b"raise" => return self.parse_raise(),
+                b"assert" => return self.parse_assert(),
                 b"return" => return self.parse_return(),
                 b"yield" => return self.parse_yield_stmt(),
                 b"pass" => { self.advance(); return self.make_leaf(AstKind::Pass); }
@@ -420,6 +440,12 @@ impl<'a> Parser<'a> {
             /* stop at Dedent, Eof, or when we can't parse */
             let k = self.peek_kind();
             if k == TokenKind::Dedent || k == TokenKind::Eof { break; }
+            /* `if x: a = 1; b = 2` — a ';' only ends the current statement,
+             * the suite continues on the same line. */
+            if k == TokenKind::Operator && self.peek_text() == b";" {
+                self.advance();
+                continue;
+            }
             /* In block form the statements are newline-separated; in the
              * one-liner form the first NEWLINE ends the suite. */
             if k == TokenKind::Newline {
@@ -711,6 +737,36 @@ impl<'a> Parser<'a> {
         unsafe {
             (*node).exc = exc;
             (*node).cause = cause;
+        }
+        node as *mut u8
+    }
+
+    /* `assert test` / `assert test, msg`.
+     *
+     * The keyword used to fall through to the catch-all arm in parse_stmt(),
+     * which reported "'match' not supported" and returned null — the statement
+     * was dropped from the module and the program kept running as if the check
+     * had passed. Consequence, measured before this: `assert 1 == 2, 'nope'`
+     * did not raise, and `try: assert ... except AssertionError:` printed
+     * "caught None" without any exception ever being thrown. */
+    fn parse_assert(&mut self) -> *mut u8 {
+        if !self.match_keyword(b"assert") { return core::ptr::null_mut(); }
+        let line = self.cur().map(|t| t.line).unwrap_or(0);
+        let test = self.parse_expr();
+        if test.is_null() { return core::ptr::null_mut(); }
+        let mut msg: *mut u8 = core::ptr::null_mut();
+        /* The comma separating test from message is a *statement* separator
+         * here, not a tuple constructor: parse_expr() does not consume it, so
+         * `assert x, 'boom'` arrives with ',' still on the stream. */
+        if self.match_punct(b',') {
+            msg = self.parse_expr();
+            if msg.is_null() { return core::ptr::null_mut(); }
+        }
+        let node = make::<AssertNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*node).test = test;
+            (*node).msg = msg;
         }
         node as *mut u8
     }
@@ -1472,7 +1528,48 @@ impl<'a> Parser<'a> {
             }
             TokenKind::String => {
                 let t = self.advance().unwrap();
-                self.parse_string_lit(t.text, line)
+                let first = self.parse_string_lit(t.text, line);
+                if first.is_null() { return first; }
+                /* Adjacent string literals concatenate at compile time:
+                 * `'ab' 'cd'` is the single string "abcd". This branch used to
+                 * return the first literal and leave the rest on the stream, so
+                 * `print('ab' 'cd')` printed "ab" and the second literal was
+                 * silently dropped. Bytes literals are not merged (there is no
+                 * separate bytes type to merge them into). */
+                if is_bytes_lit(t.text) || !self.next_is_str_lit() { return first; }
+                let mut parts = [core::ptr::null_mut::<u8>(); 16];
+                let mut n = 1usize;
+                let mut total = unsafe { (*(first as *const StrNode)).len } as usize;
+                while n < parts.len() && self.next_is_str_lit() {
+                    let t2 = self.advance().unwrap();
+                    let s = self.parse_string_lit(t2.text, line);
+                    if s.is_null() { break; }
+                    parts[n] = s;
+                    n += 1;
+                    total += unsafe { (*(s as *const StrNode)).len } as usize;
+                }
+                if n == 1 || total == 0 { return first; }
+                if total > u16::MAX as usize { total = u16::MAX as usize; }
+                let buf = self.arena.alloc(total, 1);
+                if buf.is_null() { return first; }
+                let mut off = 0usize;
+                for i in 0..n {
+                    let src = if i == 0 { first } else { parts[i] };
+                    unsafe {
+                        let s = src as *const StrNode;
+                        let take = core::cmp::min((*s).len as usize, total - off);
+                        if off < total && take > 0 {
+                            core::ptr::copy_nonoverlapping((*s).data, buf.add(off), take);
+                        }
+                        off += take;
+                    }
+                }
+                unsafe {
+                    let m = first as *mut StrNode;
+                    (*m).data = buf;
+                    (*m).len = off as u16;
+                }
+                first
             }
             TokenKind::Name => {
                 let t = self.advance().unwrap();
@@ -1710,7 +1807,17 @@ impl<'a> Parser<'a> {
                     n += 1;
                 }
             }
-            if self.match_punct(b',') { continue; }
+            if self.match_punct(b',') {
+                /* Trailing comma: `{'k': 1,}` is still a dict and `{'a',}` a
+                 * set. The loop used to go round one more time, parse_expr()
+                 * ran into '}' and returned null, and that null was recorded
+                 * as a *set element* — which flipped the whole literal to a
+                 * set. Measured: `d = {'k': 1,}` then `d['k']` printed None. */
+                if self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b"}" {
+                    break;
+                }
+                continue;
+            }
             break;
         }
         self.expect_punct(b'}');
@@ -1825,6 +1932,16 @@ fn aug_op_from_text(t: &[u8]) -> AugOpKind {
 /// Returns (content bytes, content length, has_escape_seq_bool). The length
 /// matters: the buffer is fixed-size zero-padded, and callers used to treat
 /// the whole 256-byte array as the literal, so `'hi'` became 256 bytes.
+/* True when the token text begins a bytes literal (`b'..'`, `B".."`, `rb".."`).
+ * Only the prefix before the opening quote is inspected. */
+fn is_bytes_lit(text: &[u8]) -> bool {
+    for &c in text.iter() {
+        if c == b'\'' || c == b'"' { return false; }
+        if c == b'b' || c == b'B' { return true; }
+    }
+    false
+}
+
 fn extract_string_bytes(text: &[u8]) -> ([u8; 256], usize, bool) {
     let mut out = [0u8; 256];
     let mut i = 0;
