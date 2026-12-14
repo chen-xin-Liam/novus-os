@@ -14,7 +14,7 @@
 #![no_std]
 
 use novus_apps::charset;
-use novus_apps::cookie::Jar;
+use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_redirect;
 use novus_apps::html_tag;
@@ -373,6 +373,27 @@ fn needs_pct(b: u8) -> bool {
         )
 }
 
+/* 罐子的过期判定要一个绝对时刻（Unix 秒）。内核 `localtime` 给的是已经按
+ * `tz_hours` 平移过的钟面，减掉偏移就是 UTC；时区偏移在 kernel/rtc.c 里本来
+ * 就是整小时（RTC_TZ_MAX），所以不需要分钟。取不到钟就返回 0——罐子把 0 当
+ * "这一层没有钟"，只执行 `Max-Age<=0` 这种不需要钟的删除，不会因为读不到
+ * RTC 就把用户的会话当成过期全部清掉。 */
+fn clock_epoch() -> i64 {
+    match sys::localtime() {
+        Some(t) => epoch_from_local(
+            t.year as i64,
+            t.month as i64,
+            t.day as i64,
+            t.hour as i64,
+            t.minute as i64,
+            t.second as i64,
+            sys::tz_hours(),
+        )
+        .unwrap_or(0),
+        None => 0,
+    }
+}
+
 fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     let mut req = HttpsReq {
         host: [0; 128],
@@ -387,9 +408,14 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     };
 
     /* Cookies for this host, if a previous page set any. 191 bytes kept free
-     * of the NUL so the kernel-side copy always finds a terminator. */
+     * of the NUL so the kernel-side copy always finds a terminator. The jar
+     * needs "now" to decide which of them have expired (a logout answers with
+     * `Max-Age=0`, a session ticket carries an `Expires`), and pruning first
+     * keeps 8 slots from staying occupied by dead entries. */
     {
-        let jar = unsafe { &*core::ptr::addr_of!(JAR) };
+        let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
+        jar.now = clock_epoch();
+        jar.prune();
         let n = jar.header(host.as_bytes(), path.as_bytes(), &mut req.cookie[..191]);
         req.cookie[n] = 0;
         if n > 0 {
@@ -1351,6 +1377,10 @@ fn cookie_absorb(host: &str, path: &str, raw: &[u8]) {
         .unwrap_or(raw.len());
     let head = &raw[..end];
     let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
+    /* One clock read for the whole response: `Expires`/`Max-Age` are compared
+     * against it, and a logout line (`Max-Age=0`) has to delete the session
+     * that the earlier lines of the same response may have just refreshed. */
+    jar.now = clock_epoch();
 
     for line in head.split(|c| *c == b'\n') {
         let line = trim_cr(line);

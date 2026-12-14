@@ -3,9 +3,12 @@
 //! HEAD 版本没有 Cookie 罐（`Set-Cookie` 一概丢弃、请求里也从不带 `Cookie`），
 //! 所以这些断言在旧代码上整篇不成立；在当前代码上它们锁住的是动态页能连起来
 //! 的几个必要条件：同名覆盖、跨主机隔离、空值即删除、属性段不进值、
-//! 罐满轮转不越界、输出缓冲不够时不写半条，以及 RFC 6265 的 Domain/Path
+//! 罐满轮转不越界、输出缓冲不够时不写半条、RFC 6265 的 Domain/Path
 //! 作用域（`Domain=.example.com` 要让 `www` 与 `login` 共用会话，
-//! `Path=/admin` 不能跟着去 `/public`，`/admin` 也不能命中 `/administrator`）。
+//! `Path=/admin` 不能跟着去 `/public`，`/admin` 也不能命中 `/administrator`），
+//! 以及 Expires / Max-Age 的过期判定（退出登录发的 `Max-Age=0` 必须真的删掉
+//! 会话，正的秒数与绝对日期到点失效，过期槽位要能回收，没有时钟时不许把
+//! 过去的 Date 当过期把会话全清掉）。
 //!
 //! 编译方式见 scripts/browser-cookie-selftest.sh。
 
@@ -233,6 +236,155 @@ fn main() {
     dj.store(b"login.example.com", b"/auth", b"sid=; Domain=example.com; Path=/");
     r.header_is(&dj, b"www.example.com", b"");
     r.header_is_at(&dj, b"login.example.com", b"/auth", b"");
+
+    /* 23. Expires / Max-Age（RFC 6265 5.2.2 / 5.3）。退出登录发的是
+     * `sid=deleted; Max-Age=0`——值不是空的，只有属性说"立刻过期"。旧实现
+     * 只把"空值"当删除，于是这条被当普通 Cookie 存下来，浏览器退出之后每个
+     * 页面还带着它去服务端，退出看起来没生效，槽位也被死条目占着。
+     * 正值的 Max-Age 与绝对 Expires 要真的到点失效并回收槽位；没有时钟
+     * （`now == 0`）时不许把 Expires 当过期，否则读不到 RTC 的机器一开机就
+     * 把所有会话清掉。 */
+    const T: i64 = 1_797_206_400; /* 2026-12-14T00:00:00Z */
+
+    r.ok(
+        "epoch 1970-01-01T00:00:01",
+        cookie::epoch_from_civil(1970, 1, 1, 0, 0, 1) == Some(1),
+        b"1",
+    );
+    r.ok(
+        "epoch 2000-01-01",
+        cookie::epoch_from_civil(2000, 1, 1, 0, 0, 0) == Some(946_684_800),
+        b"946684800",
+    );
+    r.ok(
+        "epoch 2026-12-14",
+        cookie::epoch_from_civil(2026, 12, 14, 0, 0, 0) == Some(T),
+        b"1797206400",
+    );
+    r.ok(
+        "epoch 2024-02-29 accepted",
+        cookie::epoch_from_civil(2024, 2, 29, 0, 0, 0).is_some(),
+        b"2024-02-29",
+    );
+    r.ok(
+        "epoch 2026-02-31 rejected",
+        cookie::epoch_from_civil(2026, 2, 31, 0, 0, 0).is_none(),
+        b"2026-02-31",
+    );
+    r.ok(
+        "epoch 1900-02-29 rejected (not leap)",
+        cookie::epoch_from_civil(1900, 2, 29, 0, 0, 0).is_none(),
+        b"1900-02-29",
+    );
+    r.ok(
+        "epoch local +08 → UTC",
+        cookie::epoch_from_local(2026, 12, 14, 8, 0, 0, 8) == Some(T),
+        b"1797206400",
+    );
+
+    let mut ej = Jar::new();
+    ej.now = T;
+    ej.store(b"h.test", b"/", b"sid=live; Path=/");
+    r.header_is(&ej, b"h.test", b"sid=live");
+    /* 退出登录：值非空，只是 Max-Age=0。 */
+    let changed = ej.store(b"h.test", b"/", b"sid=deleted; Path=/; Max-Age=0");
+    r.ok("Max-Age=0 deletes", changed, b"sid=deleted");
+    r.header_is(&ej, b"h.test", b"");
+    r.ok("Max-Age=0 leaves nothing behind", ej.prune() == 0, b"");
+    /* 负数同样立刻过期；罐子里没有这条时不算改动了罐子。 */
+    r.ok(
+        "Max-Age=-1 is an expiry too",
+        !ej.store(b"h.test", b"/", b"s2=a; Max-Age=-1"),
+        b"s2=a",
+    );
+    /* 已经过去的 Expires，值非空，同样不存。 */
+    r.ok(
+        "past Expires not stored",
+        !ej.store(
+            b"h.test",
+            b"/",
+            b"sid=ghost; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT"
+        ),
+        b"sid=ghost",
+    );
+    r.header_is(&ej, b"h.test", b"");
+
+    /* 正的 Max-Age：T + 3600 秒那一刻就失效（RFC 的 <= 比较）。 */
+    ej.store(b"h.test", b"/", b"tick=1; Max-Age=3600");
+    r.header_is(&ej, b"h.test", b"tick=1");
+    ej.now = T + 3600;
+    r.header_is(&ej, b"h.test", b"");
+
+    /* 绝对 Expires（IMF-fixdate），默认大小写与两位日都不影响。 */
+    let mut xj = Jar::new();
+    xj.now = T;
+    xj.store(
+        b"h.test",
+        b"/",
+        b"exp=1; Expires=Mon, 14 Dec 2026 01:00:00 GMT",
+    );
+    r.header_is(&xj, b"h.test", b"exp=1");
+    xj.now = T + 3600;
+    r.header_is(&xj, b"h.test", b"");
+
+    /* RFC 850 形状（`14-Dec-2026`，老站点还在发）也认。 */
+    let mut rj = Jar::new();
+    rj.now = T;
+    rj.store(
+        b"h.test",
+        b"/",
+        b"old=1; Expires=Monday, 14-Dec-2026 01:00:00 GMT",
+    );
+    r.header_is(&rj, b"h.test", b"old=1");
+    rj.now = T + 3600;
+    r.header_is(&rj, b"h.test", b"");
+
+    /* Max-Age 优先于 Expires（5.3 第 3 步）：过去日期 + 正秒数仍是活的。 */
+    let mut mj = Jar::new();
+    mj.now = T;
+    mj.store(
+        b"h.test",
+        b"/",
+        b"combo=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=60",
+    );
+    r.header_is(&mj, b"h.test", b"combo=1");
+
+    /* 坏日期不许变成"某个时刻"（31 Feb 会被钳成 3 月 3 日）：整条当没写，
+     * Cookie 退化成会话级，仍在发送。 */
+    mj.store(b"h.test", b"/", b"keep=1; Expires=31 Feb 2026 00:00:00 GMT");
+    r.header_is(&mj, b"h.test", b"combo=1; keep=1");
+    mj.store(b"h.test", b"/", b"keep2=1; Expires=not a date");
+    r.header_is(&mj, b"h.test", b"combo=1; keep=1; keep2=1");
+
+    /* 没有钟（now == 0）：过去的 Expires 不判过期（读不到 RTC 不能清会话），
+     * 但 Max-Age<=0 这种不需要钟的删除照做。 */
+    let mut nj = Jar::new();
+    nj.store(
+        b"h.test",
+        b"/",
+        b"sid=x; Expires=Thu, 01 Jan 1970 00:00:01 GMT",
+    );
+    r.header_is(&nj, b"h.test", b"sid=x");
+    nj.store(b"h.test", b"/", b"sid=y; Max-Age=0");
+    r.header_is(&nj, b"h.test", b"");
+
+    /* 过期槽位要能回收：7 条到期 + 1 条活着，prune 只清那 7 条，活着的不动。 */
+    let mut qj = Jar::new();
+    qj.now = T;
+    for i in 0..(JAR_SLOTS - 1) {
+        let mut s = pair(i);
+        s.extend_from_slice(b"; Max-Age=60");
+        qj.store(&host(i), b"/", &s);
+    }
+    qj.store(b"live.test", b"/", b"live=1");
+    qj.now = T + 120;
+    let dropped = qj.prune();
+    r.ok(
+        "prune drops expired slots only",
+        dropped == JAR_SLOTS - 1,
+        format!("{dropped}").as_bytes(),
+    );
+    r.header_is(&qj, b"live.test", b"live=1");
 
     println!("cookie: {} checks, {} failures", r.checks, r.fails);
 

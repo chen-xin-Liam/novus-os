@@ -21,11 +21,23 @@
 //! 前导点舍去），不是就整条忽略——服务器不能替别的站点种 Cookie；Path 以 '/'
 //! 开头才认，否则用 default-path（请求路径里最后一个 '/' 之前的部分）。发送时
 //! 主机按 host-only / 后缀两条规则匹配，路径按 5.1.4 的前缀+边界规则匹配，
-//! 长的路径先写（5.4）。Expires / Max-Age / Secure / HttpOnly 仍不实现：
-//! 罐子是会话级、内存里、无分配器，过期与 https-only 需要时钟和 scheme，
-//! 这一层拿不到。容量固定，被截断或装不下时宁可少带一个 Cookie，也不越界
-//! 或伪造。纯字节逻辑，宿主机用例 (scripts/browser-cookie-selftest.rs) 编译
-//! 的就是这份代码。
+//! 长的路径先写（5.4）。
+//!
+//! Expires / Max-Age 也收了（5.2.2 / 5.3）：`Max-Age=0` 或负数是"立刻删除"，
+//! 这正是 PHP `session_destroy()` 与各家"退出登录"发的形状
+//! （`Set-Cookie: sid=deleted; Max-Age=0`）。以前只把"空值"当删除，于是退出
+//! 之后浏览器继续带着 `sid=deleted` 去每个页面——服务端每次都要新建会话，
+//! 退出看起来没生效，槽位还被这条死 Cookie 占着。正的 Max-Age 与 `Expires`
+//! 换算成绝对秒数（Unix epoch）存在槽位里，到点就不再发送并回收槽位；
+//! Max-Age 优先于 Expires（5.3 第 3 步），两个都没有就是会话级（本进程内
+//! 一直有效）。时钟由调用方通过 `now` 字段给出：`0` 表示"这一层没有钟"，
+//! 此时绝对时间无从判断，只执行 `Max-Age<=0` 这种不需要钟的删除，其余按
+//! 会话级保留——把没有时钟当成"全都过期"会当场清空所有会话。
+//!
+//! `Secure` / `HttpOnly` 仍不实现：这一层没有 scheme，而账号会话是否该在
+//! 明文 http 上发送，得由请求方（浏览器）决定。容量固定，被截断或装不下时
+//! 宁可少带一个 Cookie，也不越界或伪造。纯字节逻辑（日期换算也是纯整数），
+//! 宿主机用例 (scripts/browser-cookie-selftest.rs) 编译的就是这份代码。
 
 pub const JAR_SLOTS: usize = 8;
 pub const HOST_MAX: usize = 64;
@@ -146,6 +158,153 @@ fn path_matches(cookie: &[u8], req: &[u8]) -> bool {
     }
 }
 
+fn is_leap(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// 公历日期到 1970-01-01 的天数（Howard Hinnant 的 days_from_civil）。不能
+/// 用"每四年一闰"的近似式：1900、2100 不是闰年，误差会在 Cookie 的过期日
+/// 上直接变成差一天。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+    era * 146097 + doe - 719468
+}
+
+/// 一个 UTC 时刻的 Unix 秒数。字段越界（2 月 30 日、25 点）返回 None——
+/// 坏日期不能变成一个"某个时刻"，否则 `Expires=31 Feb` 会删掉会话。
+pub fn epoch_from_civil(y: i64, m: i64, d: i64, hh: i64, mi: i64, ss: i64) -> Option<i64> {
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) || hh < 0 || hh > 23 || mi < 0
+        || mi > 59 || ss < 0 || ss > 59
+    {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86400 + hh * 3600 + mi * 60 + ss)
+}
+
+/// 本地时刻（内核 `localtime` 给的是已经按 `tz_hours` 平移过的钟面）换回
+/// UTC 秒。浏览器拿它填 `Jar::now`，这样过期的会话不必等用户改时区。
+pub fn epoch_from_local(
+    y: i64,
+    m: i64,
+    d: i64,
+    hh: i64,
+    mi: i64,
+    ss: i64,
+    tz_hours: i64,
+) -> Option<i64> {
+    epoch_from_civil(y, m, d, hh, mi, ss).map(|e| e - tz_hours * 3600)
+}
+
+fn month_of(b: &[u8]) -> Option<i64> {
+    const NAMES: [&[u8; 3]; 12] = [
+        b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov",
+        b"dec",
+    ];
+
+    if b.len() != 3 {
+        return None;
+    }
+    let mut i = 0;
+
+    while i < NAMES.len() {
+        if b.eq_ignore_ascii_case(NAMES[i]) {
+            return Some(i as i64 + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn digits(b: &[u8], min: usize, max: usize) -> Option<i64> {
+    if b.len() < min || b.len() > max || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i64 = 0;
+
+    for &c in b {
+        v = v * 10 + (c - b'0') as i64;
+    }
+    Some(v)
+}
+
+/// RFC 6265 5.2.2 的 `Expires`：`Wdy, DD Mon YYYY HH:MM:SS GMT`（RFC 2616 的
+/// 全日期），也认老的 `Wdy, DD-Mon-YYYY HH:MM:SS GMT`（RFC 850）——十年以上
+/// 的老站点还在发。星期几只当分隔符丢掉，日期各段之间用空格或 '-' 都一样，
+/// 后面的 GMT/UTC 可省略。末尾多出来的令牌直接判坏，不猜。
+fn parse_http_date(v: &[u8]) -> Option<i64> {
+    let s = trim(v);
+    let s = match s.iter().position(|c| *c == b',') {
+        Some(i) => trim(&s[i + 1..]),
+        None => s,
+    };
+    let mut it = s.split(|c| *c == b' ' || *c == b'-').filter(|t| !t.is_empty());
+    let d = digits(it.next()?, 1, 2)?;
+    let m = month_of(it.next()?)?;
+    let y = digits(it.next()?, 4, 4)?;
+    let t = it.next()?;
+
+    if t.len() < 5 {
+        return None;
+    }
+    let mut tp = t.split(|c| *c == b':');
+    let hh = digits(tp.next()?, 1, 2)?;
+    let mi = digits(tp.next()?, 1, 2)?;
+    let ss = digits(tp.next()?, 1, 2)?;
+    if tp.next().is_some() {
+        return None;
+    }
+    if let Some(zone) = it.next() {
+        if !zone.eq_ignore_ascii_case(b"gmt") && !zone.eq_ignore_ascii_case(b"utc") {
+            return None;
+        }
+    }
+    if it.next().is_some() {
+        return None;
+    }
+    epoch_from_civil(y, m, d, hh, mi, ss)
+}
+
+/// RFC 6265 5.2.2 的 `Max-Age`：可选的 '-' 加十进制秒数。'+' 不在语法里，
+/// 有 '+' 的整条当坏（让 `Expires` 去决定），不猜用户是不是想加。值过大时
+/// 饱和到 i64 上限，避免乘法溢出变成负数被当成"立刻过期"。
+fn parse_max_age(v: &[u8]) -> Option<i64> {
+    let s = trim(v);
+    let (neg, s) = match s.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        _ => (false, s),
+    };
+    if s.is_empty() || s.len() > 18 || !s.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i64 = 0;
+
+    for &c in s {
+        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+    }
+    Some(if neg { -v } else { v })
+}
+
 pub struct Jar {
     host: [[u8; HOST_MAX]; JAR_SLOTS],
     host_len: [u8; JAR_SLOTS],
@@ -156,6 +315,12 @@ pub struct Jar {
     path_len: [u8; JAR_SLOTS],
     pair: [[u8; PAIR_MAX]; JAR_SLOTS],
     pair_len: [u8; JAR_SLOTS],
+    /// 绝对过期时刻（Unix 秒）；`0` 表示会话级（没有 Expires/Max-Age）。
+    expires: [i64; JAR_SLOTS],
+    /// 调用方给的"现在"（Unix 秒）。`0` 表示这一层没有时钟：只做
+    /// `Max-Age<=0` 的删除，不用绝对时间判过期。浏览器每次请求前都会刷新
+    /// 它（`sys::localtime` + `sys::tz_hours`），宿主机用例直接赋定值。
+    pub now: i64,
     used: [bool; JAR_SLOTS],
     next: usize,
 }
@@ -170,6 +335,8 @@ impl Jar {
             path_len: [0u8; JAR_SLOTS],
             pair: [[0u8; PAIR_MAX]; JAR_SLOTS],
             pair_len: [0u8; JAR_SLOTS],
+            expires: [0i64; JAR_SLOTS],
+            now: 0,
             used: [false; JAR_SLOTS],
             next: 0,
         }
@@ -202,15 +369,16 @@ impl Jar {
         self.host_len[i] = 0;
         self.path_len[i] = 0;
         self.pair_len[i] = 0;
+        self.expires[i] = 0;
     }
 
     /// 吸收一条 `Set-Cookie` 的头值。`req_path` 是这次响应对应的请求目标
     /// （`/admin/index?p=1` 或 `?q=1` 这种空路径都行）。返回是否改动了罐子。
     ///
-    /// 只取第一段 `name=value`，属性里只看 `Domain=` 与 `Path=`（见文件头的
-    /// 说明）。空值等于删除（服务端退出会话就是这么发的）。名字里带空格或
-    /// 控制字节、没有 `=` 的一律丢弃——宁可少存一条，也不把坏字节塞进后面的
-    /// 请求行。
+    /// 只取第一段 `name=value`，属性里看 `Domain=` / `Path=` / `Max-Age=` /
+    /// `Expires=`（见文件头的说明）。空值、`Max-Age<=0`、已经过去的 `Expires`
+    /// 都是删除（服务端退出会话就是这么发的）。名字里带空格或控制字节、没有
+    /// `=` 的一律丢弃——宁可少存一条，也不把坏字节塞进后面的请求行。
     pub fn store(&mut self, host: &[u8], req_path: &[u8], set_cookie: &[u8]) -> bool {
         let mut pair = trim(set_cookie);
         let attrs: &[u8] = match pair.iter().position(|c| *c == b';') {
@@ -287,7 +455,37 @@ impl Jar {
             }
         }
 
-        if value.is_empty() {
+        /* 过期（RFC 6265 5.2.2 + 5.3）：`Max-Age` 优先于 `Expires`，`Max-Age`
+         * 是相对秒数、`Expires` 是绝对日期。`Max-Age=0` / 负数与"已经过去的
+         * Expires"都是删除——退出登录发的就是这种形状。没有 `self.now`
+         * 就判不了绝对时间：此时只执行不需要钟的 `Max-Age<=0`，正的
+         * Max-Age 与 Expires 退化成会话级，宁可在本进程里多留一会，也不能
+         * 因为"不知道现在几点"把用户的会话全清掉。 */
+        let mut expires_at: i64 = 0;
+        let mut delete = value.is_empty();
+
+        match attr(attrs, b"max-age") {
+            Some(ma) => match parse_max_age(ma) {
+                Some(d) if d <= 0 => delete = true, /* 立刻过期 */
+                Some(d) => {
+                    if self.now > 0 {
+                        expires_at = self.now.saturating_add(d);
+                    }
+                }
+                None => { /* 坏属性整段忽略，不猜 */ }
+            },
+            None => {
+                if let Some(t) = attr(attrs, b"expires").and_then(parse_http_date) {
+                    if self.now > 0 && t <= self.now {
+                        delete = true;
+                    } else {
+                        expires_at = t;
+                    }
+                }
+            }
+        }
+
+        if delete {
             if let Some(i) = slot {
                 self.drop_slot(i);
                 return true;
@@ -345,6 +543,7 @@ impl Jar {
         self.path_len[i] = path.len() as u8;
         self.pair[i][..n].copy_from_slice(&buf[..n]);
         self.pair_len[i] = n as u8;
+        self.expires[i] = expires_at;
         true
     }
 
@@ -360,6 +559,11 @@ impl Jar {
 
         for i in 0..JAR_SLOTS {
             if !self.used[i] {
+                continue;
+            }
+            /* 到点的 Cookie 不再发送（RFC 6265 5.4 第 1 步的过期判定）。
+             * 没有时钟时 `expires` 只能是会话级或绝对值待判，一律照发。 */
+            if self.expires[i] != 0 && self.now > 0 && self.expires[i] <= self.now {
                 continue;
             }
             let hl = self.host_len[i] as usize;
@@ -409,5 +613,23 @@ impl Jar {
             any = true;
         }
         n
+    }
+
+    /// 回收已经过期的槽位，返回清掉几条。罐子只有 8 个槽位，不回收的话
+    /// 过期条目会一直占着位置，第 9 个站点靠轮转淘汰时丢掉的可能是别的
+    /// 站点**还活着**的会话。浏览器在每个请求前调用一次（`now` 由它刷新）。
+    pub fn prune(&mut self) -> usize {
+        if self.now <= 0 {
+            return 0; /* 没有钟，判不了绝对时间 */
+        }
+        let mut dropped = 0usize;
+
+        for i in 0..JAR_SLOTS {
+            if self.used[i] && self.expires[i] != 0 && self.expires[i] <= self.now {
+                self.drop_slot(i);
+                dropped += 1;
+            }
+        }
+        dropped
     }
 }
