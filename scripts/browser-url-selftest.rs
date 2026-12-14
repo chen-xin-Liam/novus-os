@@ -750,6 +750,44 @@ fn main() {
     r.yes("about:blanket is refused",
           url::about_page("blanket") == url::ABOUT_PAGE_NONE);
 
+    /* ---- 反斜杠：special scheme 里它就是 '/' ------------------------------
+     *
+     * `http:`/`https:` 属 WHATWG 的 special scheme，反斜杠是路径分隔符。旧实现
+     * 把第一个 '/' 之前的一切都当 authority：地址栏里的
+     * `http://host\index.html` 变成去查一台叫 `host\index.html` 的机器，
+     * `href="\x.html"` 变成 `http://host/dir/\x.html`（请求行里再转 %5C）。
+     */
+    r.scheme("typed address, backslash after the host",
+             "http://host\\index.html",
+             ("http://host/index.html", SCHEME_AS_IS));
+    r.scheme("typed bare host with backslashes",
+             "host\\dir\\x.html",
+             ("http://host/dir/x.html", SCHEME_ADDED));
+    r.scheme("backslash inside the query is data, not a separator",
+             "http://host\\a?q=1\\2",
+             ("http://host/a?q=1\\2", SCHEME_AS_IS));
+    /* split_url() 拿到的是**已经规范过**的地址，所以这里只钉住"反斜杠不会被
+     * 当成主机名的一部分"这条：authority 在 '\\' 处就结束。路径本身保持原样，
+     * 由请求编码那一步（browser.rs fetch）把 '\\' 写成 '/'。 */
+    r.split("http://host\\index.html",
+            Some(("host", "\\index.html", 80, false)));
+    r.split("https://host\\a\\b?q=1",
+            Some(("host", "\\a\\b?q=1", 443, true)));
+    r.res("relative link written with a backslash",
+          "http://host/dir/page.html", "sub\\x.html",
+          Some("http://host/dir/sub/x.html"));
+    r.res("site-root link written with one backslash",
+          "http://host/dir/page.html", "\\x.html",
+          Some("http://host/x.html"));
+    r.res("parent link written with backslashes",
+          "http://host/dir/sub/page.html", "..\\x.html",
+          Some("http://host/dir/x.html"));
+    r.res("base itself carries backslashes",
+          "http://host\\dir\\page.html", "x.html",
+          Some("http://host/dir/x.html"));
+    r.href("href value with a backslash", "sub\\x.html", Some("sub/x.html"));
+    r.href("an already escaped %5C stays escaped", "a%5Cb", Some("a%5Cb"));
+
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;
     if old_ensure_scheme("//host/x").as_deref() != Some("http:////host/x") {

@@ -496,7 +496,17 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
      * becomes bytes on the wire; a literal '%' is left alone so an address that
      * is already encoded is not encoded twice. */
     for &b in path.as_bytes() {
-        if needs_pct(b) {
+        /* A backslash in the path is a separator for http(s) (WHATWG special
+         * scheme), and url.rs already rewrote the ones it could see; anything
+         * that reached here still has one (a target built outside the parser)
+         * goes out as the same request the user meant, not as %5C. */
+        if b == b'\\' {
+            if o + 1 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b'/';
+            o += 1;
+        } else if needs_pct(b) {
             if o + 3 >= enc.len() {
                 return -2;
             }

@@ -84,7 +84,47 @@ fn shift_in(buf: &mut [u8; URL_MAX], n: usize, at: usize, p: &[u8]) -> (usize, u
 /// A scheme this browser cannot fetch (ftp:, file:, mailto:, data:, ...) is
 /// reported, never quietly turned into http: - swapping the transport changes
 /// what the user asked for.
+/* ---- 反斜杠是分隔符（WHATWG 的 special scheme 规则） --------------------
+ *
+ * `http:` 和 `https:` 在 WHATWG URL 里属于 special scheme：这类地址里的反斜杠
+ * 是**路径分隔符**，不是数据。Windows 上写出来的页面、从资源管理器复制出来的
+ * 路径都用反斜杠（`http://host\index.html`、`href="..\x.html"`），旧实现把
+ * 第一个 '/' 之前的一切都当成 authority，于是
+ *   - `http://host\index.html` 让解析器去问一台叫 `host\index.html` 的机器
+ *     （NXDOMAIN，界面报「无法连接」，而同一个地址在别的浏览器里是好的）；
+ *   - `href="\x.html"` 被拼成 `http://host/dir/\x.html`，请求行里再被转成
+ *     `%5C`，服务器上没有这个路径，点链接得到 404。
+ *
+ * 规则只在第一个 '?' 或 '#' 之前生效：查询串里的裸反斜杠是数据，不改。
+ */
+fn slashes_in_place(buf: &mut [u8; URL_MAX], n: usize) -> usize {
+    let mut i = 0usize;
+    while i < n {
+        match buf[i] {
+            b'?' | b'#' => break,
+            b'\\' => buf[i] = b'/',
+            _ => {}
+        }
+        i += 1;
+    }
+    n
+}
+
 pub fn ensure_scheme(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
+    let (n, kind) = ensure_scheme_inner(buf, n);
+    /* Only http(s) addresses carry the rule, and only a scheme this browser
+     * can fetch has a path at all; `about:` and an unknown scheme stay byte
+     * for byte as typed. */
+    if kind == SCHEME_ADDED || kind == SCHEME_AS_IS {
+        let http = starts_ci(&buf[..n], b"http:") || starts_ci(&buf[..n], b"https:");
+        if http {
+            slashes_in_place(buf, n);
+        }
+    }
+    (n, kind)
+}
+
+fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     let b = &buf[..n];
 
     if n == 0 {
@@ -387,7 +427,9 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
      * DNS for a machine called "host?q=1", and a port that followed the host
      * ("http://h:80?q=1") only failed the digit check, so a perfectly legal
      * address never left the machine. */
-    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#' || c == '\\')
+        .unwrap_or(rest.len());
     let auth = &rest[..end];
     let path = if end < rest.len() { &rest[end..] } else { "/" };
     /* A fragment is client-side state, not part of the request target: a
@@ -1063,7 +1105,10 @@ pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
         n -= 1;
     }
     out[n] = 0;
-    Some(n)
+    /* The separator rule applies to href values too: a Windows-authored site
+     * writes `href="sub\x.html"` (and `href="\x.html"` for the site root), and
+     * both used to travel as %5C paths no server has. */
+    Some(slashes_in_place(out, n))
 }
 
 /* Append up to three strings into a URL buffer, refusing anything that would
@@ -1100,6 +1145,35 @@ pub fn resolve_url(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usiz
 }
 
 pub fn resolve_raw(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    let n = resolve_raw_inner(cur, loc, out)?;
+    /* Backslashes in either operand are separators for http(s) (see
+     * slashes_in_place). Doing it here rather than at each branch keeps the
+     * "..\\" and "\\x.html" forms consistent, and a base address that came
+     * from a page with backslashes stops producing "host\dir/page.html/x". */
+    Some(slashes_in_place(out, n))
+}
+
+fn resolve_raw_inner(cur: &str, loc: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
+    /* 反斜杠必须在**分支判断之前**统一：下面找 authority 的结尾、判断
+     * `loc.starts_with('/')`、找页面的目录都只认 '/'。只在最后把结果改一遍
+     * 是不够的 —— `http://host/dir/page.html` + `\x.html` 会先被当成相对
+     * 链接拼成 `/dir/` + `\x.html`（结果 `/dir//x.html`），而从带反斜杠的
+     * 基地址出发的链接会拼成 `http://host\dir\page.html/x.html`。两个操作数
+     * 各抄一份改好再拼，分支看到的就都是规范形式。`\` 只出现在 ASCII 里，
+     * 改写不会破坏 UTF-8。 */
+    let mut curbuf = [0u8; URL_MAX];
+    let mut locbuf = [0u8; URL_MAX];
+    let cb = cur.as_bytes();
+    let lb = loc.as_bytes();
+    if cb.len() >= URL_MAX || lb.len() >= URL_MAX {
+        return None;
+    }
+    curbuf[..cb.len()].copy_from_slice(cb);
+    locbuf[..lb.len()].copy_from_slice(lb);
+    let cn = slashes_in_place(&mut curbuf, cb.len());
+    let ln = slashes_in_place(&mut locbuf, lb.len());
+    let cur = core::str::from_utf8(&curbuf[..cn]).ok()?;
+    let loc = core::str::from_utf8(&locbuf[..ln]).ok()?;
     /* A fragment never crosses the wire, and it must not take part in
      * resolution either: the relative branch used to read "#top" as a file
      * name and build "http://?top" - not even an address - so every in-page
