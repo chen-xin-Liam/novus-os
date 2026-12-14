@@ -357,7 +357,29 @@ pub fn scheme_of(s: &str) -> Option<&str> {
     None
 }
 
-/// Split "http://host[:port]/path" into (host, path, port, tls).
+/// The port after a ':' - one to five digits, 1..=65535. An empty field,
+/// "80x", "00000" and "65536" are not ports; the address that carried one is
+/// refused instead of being read as a host with a port-shaped suffix.
+fn parse_port(p: &str) -> Option<u16> {
+    if p.is_empty() || p.len() > 5 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for b in p.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u16)?;
+    }
+    if v == 0 {
+        return None; /* port 0 is not a connectable port */
+    }
+    Some(v)
+}
+
+/// Split "http://host[:port]/path" into (host, path, port, tls). The host is
+/// whatever goes into the Host header and the resolver: a name as typed, or
+/// the bracketed form "[::1]" of an IPv6 literal.
 pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
     let (rest, tls, dport) = strip_scheme(url)?;
     /* The authority ends at the first '/', '?' or '#' (RFC 3986 3.2). Splitting
@@ -392,26 +414,59 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
         }
         None => auth,
     };
-    let (host, port) = match auth.rfind(':') {
-        Some(c) => {
-            let h = &auth[..c];
-            let p = &auth[c + 1..];
-            if h.is_empty() || p.is_empty() || p.len() > 5 {
-                return None;
+    /* RFC 3986 3.2.2: an IPv6 literal is bracketed, and the brackets belong to
+     * the host - the Host header and the resolver both take "[::1]", never
+     * "::1". The colons inside are address syntax, not a port separator, so
+     * the plain rfind(':') below read "http://[::1]/" as host "[" with port
+     * ":1]", failed the digit check, and refused a perfectly legal address;
+     * an unterminated "http://[::1" was worse - it was accepted as host "[:"
+     * on port 1. The first ']' ends the literal, and only a ":digits" tail
+     * after it can be a port. */
+    let (host, port) = if let Some(rest) = auth.strip_prefix('[') {
+        let close = match rest.find(']') {
+            Some(i) => i,
+            None => return None, /* "http://[::1": the literal never closes */
+        };
+        let inner = &rest[..close];
+        let after = &rest[close + 1..];
+        /* "[]" and "[abc]" are not literals: one needs a ':' in it and may
+         * only carry address-alphabet bytes. (A scope id, "[fe80::1%eth0]",
+         * is refused with it: this stack addresses IPv4 only.) */
+        if !inner.contains(':')
+            || !inner
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() || c == b':' || c == b'.')
+        {
+            return None;
+        }
+        let host = &auth[..close + 2];
+        let port = if after.is_empty() {
+            dport
+        } else {
+            match after.strip_prefix(':') {
+                Some(p) => match parse_port(p) {
+                    Some(v) => v,
+                    None => return None,
+                },
+                None => return None, /* "[::1]x": not an address at all */
             }
-            let mut v: u16 = 0;
-            for b in p.as_bytes() {
-                if !b.is_ascii_digit() {
+        };
+        (host, port)
+    } else {
+        match auth.rfind(':') {
+            Some(c) => {
+                let h = &auth[..c];
+                let p = &auth[c + 1..];
+                if h.is_empty() {
                     return None;
                 }
-                v = v.checked_mul(10)?.checked_add((b - b'0') as u16)?;
+                match parse_port(p) {
+                    Some(v) => (h, v),
+                    None => return None,
+                }
             }
-            if v == 0 {
-                return None; /* port 0 is not a connectable port */
-            }
-            (h, v)
+            None => (auth, dport),
         }
-        None => (auth, dport),
     };
     Some((host, path, port, tls))
 }
