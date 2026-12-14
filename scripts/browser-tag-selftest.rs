@@ -120,6 +120,61 @@ impl Runner {
     }
 }
 
+fn comment_case(r: &mut Runner, what: &str, src: &[u8], want: Option<&[u8]>) {
+    let got = html_tag::comment_end(src, 0);
+    r.checks += 1;
+    match (got, want) {
+        (None, None) => {}
+        (Some(n), Some(w)) => {
+            if &src[..n] != w {
+                r.fails += 1;
+                println!(
+                    "FAIL {}: want {:?}, got {:?}",
+                    what,
+                    core::str::from_utf8(w).unwrap_or("<bytes>"),
+                    core::str::from_utf8(&src[..n]).unwrap_or("<bytes>")
+                );
+            }
+        }
+        (got, want) => {
+            r.fails += 1;
+            println!("FAIL {}: want {:?}, got {:?}", what, want, got);
+        }
+    }
+}
+
+fn raw_case(
+    r: &mut Runner,
+    what: &str,
+    src: &[u8],
+    from: usize,
+    name: &[u8],
+    want: Option<(&[u8], &[u8])>,
+) {
+    let got = html_tag::raw_text_end(src, from, name);
+    r.checks += 1;
+    let ok = match (got, want) {
+        (None, None) => true,
+        (Some((be, nx)), Some((wb, wt))) => &src[from..be] == wb && &src[nx..] == wt,
+        _ => false,
+    };
+    if !ok {
+        r.fails += 1;
+        println!(
+            "FAIL {}: want {:?}, got {:?}",
+            what,
+            want.map(|(b, t)| (
+                core::str::from_utf8(b).unwrap_or("<bytes>").to_owned(),
+                core::str::from_utf8(t).unwrap_or("<bytes>").to_owned()
+            )),
+            got.map(|(be, nx)| (
+                core::str::from_utf8(&src[from..be]).unwrap_or("<bytes>").to_owned(),
+                core::str::from_utf8(&src[nx..]).unwrap_or("<bytes>").to_owned()
+            ))
+        );
+    }
+}
+
 fn main() {
     let mut r = Runner::new();
 
@@ -227,6 +282,49 @@ fn main() {
         r.num("overlong base refused",
               html_tag::base_href(&big, &mut buf) as usize, 0);
     }
+
+    /* 注释：里面的标签和文字都不属于页面。只找最近的 '>' 的扫描器会在
+     * `<!-- <p>旧</p> -->` 的第一个标签处把注释切断，被注释掉的内容就成了
+     * 可见正文；`base_href` 早就跳过注释，绘制这一路没有。 */
+    comment_case(&mut r, "plain comment", b"<!-- plain --><p>x", Some(b"<!-- plain -->"));
+    comment_case(&mut r, "comment with markup",
+                 b"<!-- <p>hidden</p> --><p>x", Some(b"<!-- <p>hidden</p> -->"));
+    comment_case(&mut r, "comment with '>' inside",
+                 b"<!-- a > b --><p>x", Some(b"<!-- a > b -->"));
+    comment_case(&mut r, "empty comment abbreviation", b"<!--><p>x", Some(b"<!-->"));
+    comment_case(&mut r, "dash comment abbreviation", b"<!---><p>x", Some(b"<!--->"));
+    comment_case(&mut r, "unclosed comment", b"<!-- <p>x", None);
+    comment_case(&mut r, "bare opener", b"<!--", None);
+    comment_case(&mut r, "not a comment", b"<!- x --><p>x", None);
+    comment_case(&mut r, "at is past end", b"<p>", None);
+
+    /* script/style/title 的收尾必须是同一个元素名：以前三个名字谁都算，
+     * `<script>` 里出现 "</style>" 就把脚本切一半、剩下的代码当正文画出来。 */
+    raw_case(&mut r, "script body and tail",
+             b"<script>var a=1;</script><p>x</p>", 8, b"script",
+             Some((b"var a=1;", b"<p>x</p>")));
+    raw_case(&mut r, "style close inside script is text",
+             b"<script>var s=\"</style>\";</script><p>x", 8, b"script",
+             Some((b"var s=\"</style>\";", b"<p>x")));
+    raw_case(&mut r, "script close inside style is text",
+             b"<style>a{content:\"</script>\"}</style><p>x", 7, b"style",
+             Some((b"a{content:\"</script>\"}", b"<p>x")));
+    raw_case(&mut r, "longer name is not a close",
+             b"<script>x</scriptx>y</script><p>z", 8, b"script",
+             Some((b"x</scriptx>y", b"<p>z")));
+    raw_case(&mut r, "close tag with space before >",
+             b"<script>x</SCRIPT ><p>y", 8, b"script",
+             Some((b"x", b"<p>y")));
+    raw_case(&mut r, "no close tag",
+             b"<script>var a=1;", 8, b"script", None);
+    raw_case(&mut r, "close without > ends the document",
+             b"<script>x</script", 8, b"script", Some((b"x", b"")));
+    raw_case(&mut r, "empty body",
+             b"<script></script><p>x", 8, b"script", Some((b"", b"<p>x")));
+    raw_case(&mut r, "title uses its own close",
+             b"<title>A</title><p>x", 7, b"title",
+             Some((b"A", b"<p>x")));
+    raw_case(&mut r, "from past end", b"<script></script>", 17, b"script", None);
 
     println!(
         "browser-tag-selftest: {} checks, {} failures",

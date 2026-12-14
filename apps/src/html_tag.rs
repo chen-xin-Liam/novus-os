@@ -415,10 +415,9 @@ pub fn base_href(html: &[u8], out: &mut [u8]) -> usize {
             }
         }
         if !closing && (eq_ci(name, b"script") || eq_ci(name, b"style")) {
-            let close: &[u8] = if eq_ci(name, b"script") { b"</script" } else { b"</style" };
             let body_from = (end + 1).min(html.len());
-            i = match find_ci(&html[body_from..], close) {
-                Some(off) => body_from + off,
+            i = match raw_text_end(html, body_from, name) {
+                Some((_, next)) => next,
                 None => html.len(),
             };
         } else {
@@ -426,4 +425,89 @@ pub fn base_href(html: &[u8], out: &mut [u8]) -> usize {
         }
     }
     0
+}
+
+/// 一段注释在哪里结束：`at` 指向 `<!--`，返回 `-->` 之后第一个字节的下标；
+/// 注释没有收尾（文档在注释中间被截断）时返回 `None`。
+///
+/// 标签扫描器只找最近的 `'>'`，所以 `<!-- <p>旧段落</p> -->` 会在 `<p>` 的
+/// `'>'` 处被当成一个标签结束，注释里的字随后被当正文画出来——真实页面上
+/// 「被注释掉的旧内容」就这样出现在读者面前。`base_href` 早就会跳过注释，
+/// 负责绘制正文的扫描器却不会，同一份 HTML 两处给出两种结果。
+///
+/// 规范里 `<!-->` 与 `<!--->` 是空注释的两种简写，它们也算收尾（不带 `-->`），
+/// 否则一个手误的空注释会吃掉它后面的整页。
+pub fn comment_end(src: &[u8], at: usize) -> Option<usize> {
+    if src.len() < at + 4 || &src[at..at + 4] != b"<!--" {
+        return None;
+    }
+    let p = at + 4;
+    if src.get(p) == Some(&b'>') {
+        return Some(p + 1);
+    }
+    if src.get(p) == Some(&b'-') && src.get(p + 1) == Some(&b'>') {
+        return Some(p + 2);
+    }
+    let mut j = p;
+    while j + 2 < src.len() {
+        if src[j] == b'-' && src[j + 1] == b'-' && src[j + 2] == b'>' {
+            return Some(j + 3);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `<script>` / `<style>` / `<title>` 这类「里面的字节不是正文」的元素在哪里
+/// 收尾：`from` 是开标签 `'>'` 之后，`name` 是元素名。返回
+/// `(正文结束, 收尾标签之后的下标)`；没有收尾标签时 `None`（文档到此为止）。
+///
+/// 这段以前按「最近出现的 `</script` 或 `</style` 或 `</title`」找收尾，三个
+/// 名字**谁都算**：`<script>` 里出现 `"</style>"`（拼 CSS 的 JS 很常见，
+/// `var s = "<style>…</style>"` 也是）会把脚本切在中间，剩下的代码当页面文字
+/// 渲染；反过来 `<style>` 里的 `</script>` 同理。收尾必须是**同一个**元素名，
+/// 且名字后面紧跟 `>` 或空白——`</scriptx>` 是一个不同的名字，不是收尾。
+pub fn raw_text_end(src: &[u8], from: usize, name: &[u8]) -> Option<(usize, usize)> {
+    if name.is_empty() || from >= src.len() {
+        return None;
+    }
+    let close_name = name; /* 收尾标签的元素名与开标签相同（大小写不敏感） */
+    let mut j = from;
+
+    while j < src.len() {
+        if src[j] != b'<' {
+            j += 1;
+            continue;
+        }
+        let after = j + 2; /* skip "</" */
+        if src.get(j + 1) != Some(&b'/') || after >= src.len() {
+            j += 1;
+            continue;
+        }
+        if after + close_name.len() > src.len()
+            || !src[after..after + close_name.len()].iter().zip(close_name.iter())
+                .all(|(a, b)| lower(*a) == lower(*b))
+        {
+            j += 1;
+            continue;
+        }
+        let boundary = after + close_name.len();
+        let ends = match src.get(boundary) {
+            Some(&c) => c == b'>' || is_space(c),
+            None => true, /* 文档正好收在名字后面：也算收尾 */
+        };
+        if !ends {
+            j += 1;
+            continue;
+        }
+        let mut k = boundary;
+        while k < src.len() && src[k] != b'>' {
+            k += 1;
+        }
+        if k >= src.len() {
+            return Some((j, src.len())); /* 收尾标签的 '>' 没到：正文到此为止 */
+        }
+        return Some((j, k + 1));
+    }
+    None
 }

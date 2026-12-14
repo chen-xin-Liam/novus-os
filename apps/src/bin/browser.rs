@@ -1432,6 +1432,20 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
     while i < src.len() {
         match src[i] {
             b'<' => {
+                /* `<!-- … -->` 不是标签：里面的 '<'、'>' 和文字都不属于页面。
+                 * 下面只找最近的 '>', 注释里的第一个标签会把注释切断，被注释
+                 * 掉的旧段落于是被当正文画出来（`base_href` 早就跳过注释，
+                 * 绘制这一路没有）。没有收尾的注释吃掉后面全部字节，与规范
+                 * 一致——半段注释里的文字不是页面内容。 */
+                if src[i..].starts_with(b"<!--") {
+                    match html_tag::comment_end(src, i) {
+                        Some(next) => {
+                            i = next;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
                 let close = src[i..].iter().position(|c| *c == b'>');
                 let Some(len) = close else { break };
                 let mut name_start = i + 1;
@@ -1512,29 +1526,20 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                      * its text is not body content. Leaving it in made every
                      * page with a <title> start with the title as a duplicate
                      * first line, which reads as a rendering fault rather than
-                     * the page saying the same thing twice. */
+                     * the page saying the same thing twice.
+                     *
+                     * The close tag must name *this* element: the search used
+                     * to accept any of `</script`, `</style`, `</title`, so a
+                     * script that builds a CSS string (`var s="</style>"`)
+                     * was cut in half and the rest of its code painted as page
+                     * text. html_tag::raw_text_end also requires the name to
+                     * end at '>' or whitespace, so `</scriptx>` is not a close. */
                     let body_start = i + len + 1;
-                    let mut j = body_start;
-                    let mut body_end = src.len();
-                    let mut found = false;
-                    while j + 8 <= src.len() {
-                        if src[j] == b'<'
-                            && (starts_ci(&src[j..], b"</script")
-                                || starts_ci(&src[j..], b"</style")
-                                || starts_ci(&src[j..], b"</title"))
-                        {
-                            body_end = j;
-                            found = true;
-                            if let Some(k) = src[j..].iter().position(|c| *c == b'>') {
-                                i = j + k + 1;
-                            } else {
-                                i = src.len();
-                            }
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if !found { i = src.len(); }
+                    let (body_end, next) = match html_tag::raw_text_end(src, body_start, name) {
+                        Some((end, next)) => (end, next),
+                        None => (src.len(), src.len()),
+                    };
+                    i = next;
                     if !apply && body_end > body_start {
                         if tag_is(name, b"style") {
                             css_append(&src[body_start..body_end]);
