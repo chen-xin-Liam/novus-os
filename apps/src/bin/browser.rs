@@ -16,6 +16,7 @@
 use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
+use novus_apps::html_align;
 use novus_apps::html_list;
 use novus_apps::html_ua;
 use novus_apps::html_rule;
@@ -158,6 +159,10 @@ struct CssStyle {
      * 是穿过字腰的线，和字形底下那条下划线不是同一个位置。 */
     strike: bool,
     italic: bool,
+    /* 水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT）。对齐是块级属性，但
+     * 这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
+     * `wrap` 把它抄到行上，`draw` 换成像素偏移。 */
+    align: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -205,7 +210,8 @@ static mut PAGE_TLEN: usize = 0;
 
 impl CssStyle {
     const fn new() -> Self {
-        CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false }
+        CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
+                   align: html_align::UNSET }
     }
 }
 
@@ -284,6 +290,15 @@ static mut LINE_RULE: [u8; MAX_LINES] = [0; MAX_LINES];
 
 fn rules() -> &'static mut [u8; MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE_RULE) }
+}
+
+/* 这一行的水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT），`wrap` 从行内
+ * 第一个非空格的字节样式号抄下来，`draw` 换成像素偏移。0 表示左对齐，也
+ * 就是绝大多数行。 */
+static mut LINE_ALIGN: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn aligns() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_ALIGN) }
 }
 
 struct Page {
@@ -721,6 +736,11 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
         if contains_ci(val, b"line-through") {
             st.strike = true;
         }
+    } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
+        /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
+         * `justify` 与不认识的词归 UNSET（保持外层判定），不硬当左对齐，
+         * 否则内层的 center 会被外层一个拼错的值盖掉。 */
+        st.align = html_align::over(st.align, html_align::of_value(val));
     }
 }
 
@@ -966,11 +986,11 @@ fn selector_match(sel: &[u8]) -> bool {
 
 /* ---- HTML to text ------------------------------------------------------ */
 
-const BLOCK_TAGS: [&[u8]; 26] = [
+const BLOCK_TAGS: [&[u8]; 27] = [
     b"p", b"br", b"div", b"li", b"ul", b"ol", b"tr", b"table", b"section",
     b"article", b"header", b"footer", b"nav", b"h1", b"h2", b"h3", b"h4",
     b"h5", b"h6", b"blockquote", b"pre", b"hr", b"form", b"dd", b"dt",
-    b"figure",
+    b"figure", b"center",
 ];
 
 fn tag_is(name: &[u8], want: &[u8]) -> bool {
@@ -1007,6 +1027,24 @@ fn attr_value(tag: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
             out[..n].copy_from_slice(&tag[start..start + n]);
             out[n] = 0;
             return Some(n);
+        }
+        i += 1;
+    }
+    None
+}
+
+/* 属性名必须自成一段。`attr_value` 只按子串找名字，`<td valign="middle">`
+ * 里的 `align` 也会命中——那是垂直对齐，不是文字对齐，居中一整个表格单元
+ * 就是错的。这里要求名字前面是空白或标签开头。 */
+fn word_attr(raw: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+
+    while i + name.len() <= raw.len() {
+        if eq_ci(&raw[i..i + name.len()], name) {
+            let sep = i == 0 || raw[i - 1].is_ascii_whitespace() || raw[i - 1] == b'<';
+            if sep {
+                return attr_value(&raw[i..], name, out);
+            }
         }
         i += 1;
     }
@@ -1068,7 +1106,9 @@ fn effective_style(apply: bool) -> u8 {
                 if r.style.bg != 0 { st.bg = r.style.bg; }
                 st.bold |= r.style.bold;
                 st.underline |= r.style.underline;
-                st.italic |= r.style.italic;
+                if r.style.strike { st.strike = true; }
+                if r.style.italic { st.italic = true; }
+                st.align = html_align::over(st.align, r.style.align);
             }
         }
         let depth = *core::ptr::addr_of!(NOPEN);
@@ -1094,6 +1134,35 @@ fn effective_style(apply: bool) -> u8 {
                 st.strike = true;
             }
         }
+        /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
+         * 的标题和整页居中的站点全挤在左边。整条开元素栈都要看，因为它是
+         * 继承的——`<div align=center><p>正文</p></div>` 里最内层是 `p`。
+         * 由外向内扫，内层盖外层；`img`/`input` 的 `align=` 是浮动方向，
+         * 不是文字对齐，跳过。 */
+        if depth > 0 {
+            let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
+            let mut al = html_align::UNSET;
+
+            for k in 0..depth.min(16) {
+                let e = &*base.add(k);
+                let tag = &e.tag[..e.tag_len as usize];
+
+                if tag_is(tag, b"center") {
+                    al = html_align::CENTER;
+                    continue;
+                }
+                if tag_is(tag, b"img") || tag_is(tag, b"input") {
+                    continue;
+                }
+                let mut av = [0u8; 24];
+                if let Some(n) = word_attr(&e.raw[..e.raw_len as usize], b"align", &mut av) {
+                    al = html_align::over(al, html_align::of_value(&av[..n]));
+                }
+            }
+            /* 样式表里的 `text-align` 比标签的 `align=` 更具体，已经写在
+             * `st.align` 里，不能反过来被标签盖掉。 */
+            st.align = html_align::over(al, st.align);
+        }
         if depth > 0 {
             let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
             if e.tag_len > 0 || e.class_len > 0 || e.id_len > 0 {
@@ -1108,6 +1177,7 @@ fn effective_style(apply: bool) -> u8 {
                 st.underline |= inline.underline;
                 st.strike |= inline.strike;
                 st.italic |= inline.italic;
+                st.align = html_align::over(st.align, inline.align);
             }
         }
         intern_style(st)
@@ -1866,10 +1936,26 @@ fn hang_px(src: &[u8], start: usize) -> i16 {
     measured(&src[start..start + k]).max(0)
 }
 
+/* 这一行的对齐度：行内第一个非空格字节的样式号。行首空格是缩进（引用块
+ * 与 `<pre>` 的行首空白），不参与判定——否则缩进的一行会被当成左对齐。
+ * 整行只有空格时返回 UNSET。 */
+fn line_align(src: &[u8], start: usize, end: usize) -> u8 {
+    let mut i = start;
+
+    while i < end && src[i] == b' ' {
+        i += 1;
+    }
+    if i >= end {
+        return html_align::UNSET;
+    }
+    style_of(style_at(i)).align
+}
+
 fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let table = lines();
     let ind = indents();
     let rule = rules();
+    let align = aligns();
     let mut n = 0usize;
     let mut pos = 0usize;
     /* 这一轮是不是「新的一行」：上一行由硬换行结束时为 true，由宽度折断时
@@ -1895,6 +1981,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             table[n] = (pos as u16, 0);
             ind[n] = 0;
             rule[n] = 0;
+            align[n] = html_align::UNSET;
             n += 1;
             pos += 1;
         }
@@ -1909,6 +1996,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             table[n] = (start as u16, 0);
             ind[n] = measured(&src[start..start + k]).max(0) as u16;
             rule[n] = 1;
+            align[n] = html_align::UNSET;
             n += 1;
             pos = start + k + 1;
             /* 记号后面那一个换行属于这一行。 */
@@ -1984,6 +2072,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         table[n] = (start as u16, take as u16);
         ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
         rule[n] = 0;
+        align[n] = line_align(src, start, end);
         n += 1;
         pos = end;
         fresh = false;
@@ -3419,7 +3508,28 @@ fn draw(w: &mut wm::Win, p: &Page) {
             continue;
         }
         /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列。 */
-        paint_line(w, t, body_x() + indents()[i] as i16, y, s, len);
+        let al = aligns()[i];
+
+        if al >= html_align::CENTER {
+            /* 居中/右对齐：行首的空格是缩进（引用块、`<pre>` 的行首空白），
+             * 换成像素并进缩进，宽度只算真正有字的那一段，留白左右均分。
+             * 左对齐仍走下面那条老路，逐像素行为不变。 */
+            let base = s as usize;
+            let mut lead = 0usize;
+            while lead < len as usize && t[base + lead] == b' ' {
+                lead += 1;
+            }
+            let take = len as usize - lead;
+            let ind = indents()[i] as i16 + measured(&t[base..base + lead]).max(0);
+            let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
+            let x = body_x() + html_align::offset(al, ind, lw, body_w());
+
+            if take > 0 {
+                paint_line(w, t, x, y, (base + lead) as u16, take as u16);
+            }
+        } else {
+            paint_line(w, t, body_x() + indents()[i] as i16, y, s, len);
+        }
         y += line_h();
     }
     /* Scroll position, right aligned in the status strip. */
