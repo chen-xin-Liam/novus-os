@@ -14,6 +14,7 @@
 
 #include "usb.h"
 #include "usb_defer.h"
+#include "xhci_fields.h"
 #include "hid_boot.h"
 #include "uhci.h"
 #include "usblog.h"
@@ -61,13 +62,13 @@
 #define TRB_DISABLE_SLOT 10u
 #define TRB_ADDRESS_DEV 11u
 #define TRB_CONFIG_EP   12u
+#define TRB_EVALUATE_CTX 13u
 #define TRB_RESET_EP    14u
 #define TRB_STOP_EP     15u
 #define TRB_SET_DEQ     16u
 #define TRB_CMD_COMPLETE 33u
 #define TRB_TRANSFER     32u
 #define TRB_PORT_STATUS  34u
-#define TRB_NOOP         23u
 
 #define USB_CC_SUCCESS 1u
 #define USB_CC_SHORT   13u
@@ -103,10 +104,7 @@ typedef struct {
    * has returned, so it needs the slot recorded here. */
   UINT32 rep;
   UINT32 ctx_size;
-  /* HCSPARAMS2 scratchpad count. When non-zero the controller refuses to use
-   * devices until software publishes that many page addresses in DCBAA
-   * entries [max_slots ..], which is the one capability this driver used to
-   * ignore outright. */
+  /* DCBAA[0] points to the scratchpad page address array. */
   UINT32 scratch_cnt;
   UINT64 *scratch_arr;
   UINT64  scratch_arr_phys;
@@ -221,6 +219,7 @@ typedef struct usb_dev {
   UINT8   hid_in_num;
   UINT8   hid_in_dci;
   UINT16  hid_in_mps;
+  UINT8   hid_interval;
   UINT8  *hid_buf;     /* dedicated DMA staging buffer (not hc->data) */
   UINT64  hid_buf_phys;
   UINT8   hid_report[64]; /* a five-contact Precision Touchpad report is ~46 */
@@ -338,7 +337,7 @@ static UINT32 g_rep_hcs2[USB_MAX_CONTROLLERS];
  * controller's fetch of it is the DMA fault behind USBSTS.HSE. Printed so a
  * photograph can tell "never allocated" from "allocated at zero". */
 static UINT32 g_rep_spad[USB_MAX_CONTROLLERS];
-static UINT32 g_rep_spn[USB_MAX_CONTROLLERS];
+static UINT32 g_rep_scratch_count[USB_MAX_CONTROLLERS];
 /* Supported-protocol ranges: "which ports exist and which speed family they
  * serve", per xHCI extended capability ID 2. At most four entries are kept,
  * which covers the USB2 / USB3 / USB3.2 pairs real controllers publish. */
@@ -1541,12 +1540,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
               ((UINT32)setup[2] << 16) | ((UINT32)setup[3] << 24);
   UINT32 p1 = (UINT32)setup[4] | ((UINT32)setup[5] << 8) |
               ((UINT32)setup[6] << 16) | ((UINT32)setup[7] << 24);
-  /* TRT tells the controller what the data stage will do; the chain bit says
-   * the three TRBs form one transfer descriptor. Both were missing, and a
-   * real controller treats a setup TRB with TRT=0 that is followed by a data
-   * TRB as a malformed TD - QEMU quietly accepted it, which is why the same
-   * code enumerated fine there and failed on the laptop. TRT: 0 no data
-   * stage, 2 OUT, 3 IN. */
+  /* Setup TRT: 0 no data stage, 2 OUT, 3 IN. */
   UINT32 trt = (len == 0u) ? 0u : (dir_in != 0 ? 3u : 2u);
   UINT32 start_cycle;
   UINT32 pass;
@@ -1599,17 +1593,17 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
   /* The cycle bit is the TD's ownership bit and the controller may prefetch
    * TRBs, so the first TRB must not be marked owned while the data and status
    * TRBs behind it are still unowned: a controller that reads it early sees a
-   * chained setup TRB whose successor does not exist yet, waits forever for
+   * setup TRB whose successor does not exist yet, waits forever for
    * the rest of the TD, and emits no event at all - the exact shape of this
    * laptop's failure. Linux publishes the first TRB's cycle last for this
    * reason (xhci-ring.c writes the start cycle in giveback_first_trb, after
    * every other TRB and right before the doorbell). Write it here with the
    * opposite cycle bit and claim it once the rest of the TD is on the bus.
    * IDT=1: the eight setup bytes live in parameter words 0/1; transfer length
-   * is 8. CH=1: the data/status TRBs belong to this TD. */
+   * is 8. Bit 4 is reserved on a Setup Stage TRB. */
   start_cycle = u->ep0_cycle;
   trb_write(t, p0, p1, 8u,
-            (TRB_SETUP << 10) | (trt << 16) | (1u << 6) | (1u << 4) |
+            (TRB_SETUP << 10) | (trt << 16) | (1u << 6) |
             (UINT32)(start_cycle ^ 1u));
   u->ep0_idx++;
 
@@ -1626,12 +1620,10 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
     }
     t = &u->ep0[u->ep0_idx];
     td[td_count++] = t;
-    /* DIR=1 is device-to-host. TD Size is 0: nothing follows this packet
-     * inside the TD, and the status stage ends it (CH=1). */
+    /* Single-TRB data stage; status is a separate TD with IOC. */
     trb_write(t, (UINT32)addr, (UINT32)(addr >> 32),
               len, (TRB_DATA << 10) | (dir_in ? (1u << 16) : 0u) |
-                   (dir_in ? (1u << 2) : 0u) | /* ISP, as Linux sets it */
-                   (1u << 4) | (UINT32)u->ep0_cycle);
+                   (UINT32)u->ep0_cycle);
     u->ep0_idx++;
   }
 
@@ -2006,6 +1998,7 @@ static int parse_config(usb_t *u, const UINT8 *cfg, UINT32 len) {
         /* interrupt IN endpoint: the HID report source. */
         u->hid_in_num = (UINT8)(addr & 0x0Fu);
         u->hid_in_mps = (UINT16)(mps & 0x7FFu);
+        u->hid_interval = cfg[i + 6u];
         u->hid_in_dci = (UINT8)(u->hid_in_num * 2u + 1u);
       }
     }
@@ -2078,6 +2071,7 @@ static int parse_config_iface(usb_t *u, const UINT8 *cfg, UINT32 len,
       if ((attr & 0x3u) == 0x3u && (addr & 0x80u) != 0u) {
         u->hid_in_num = (UINT8)(addr & 0x0Fu);
         u->hid_in_mps = (UINT16)(cfg[i + 4u] | (cfg[i + 5u] << 8)) & 0x7FFu;
+        u->hid_interval = cfg[i + 6u];
         u->hid_in_dci = (UINT8)(u->hid_in_num * 2u + 1u);
       }
     }
@@ -2191,9 +2185,7 @@ static UINT32 xhci_slot_speed(UINT32 psiv) {
 
 static int address_device(usb_t *u, UINT32 port, UINT32 speed, UINT32 ep0_mps,
                           UINT32 bsr) {
-  /* Input Context: a fixed 32-byte control context, then the slot and
-   * endpoint contexts at CSZ-sized strides. */
-  UINT32 slot_off = 0x20u;
+  UINT32 slot_off = xhci_input_offset(u->hc->ctx_size, 0u);
   UINT32 ep_off = slot_off + u->hc->ctx_size;
   UINT32 *icc = (UINT32 *)u->hc->in_ctx;
   UINT32 *slot = (UINT32 *)(u->hc->in_ctx + slot_off);
@@ -2251,14 +2243,14 @@ static int address_device(usb_t *u, UINT32 port, UINT32 speed, UINT32 ep0_mps,
 }
 
 static int configure_endpoints(usb_t *u) {
-  UINT32 slot_off = 0x20u;
+  UINT32 slot_off = xhci_input_offset(u->hc->ctx_size, 0u);
   UINT32 ep_off = slot_off + u->hc->ctx_size;
   UINT32 *icc = (UINT32 *)u->hc->in_ctx;
   UINT32 *slot = (UINT32 *)(u->hc->in_ctx + slot_off);
   /* Context index = DCI - 1: EP1 OUT is 1, EP1 IN is 2, EP2 OUT is 3... */
   UINT32 out_idx = (UINT32)u->ep_out_num * 2u - 1u;
   UINT32 in_idx = (UINT32)u->ep_in_num * 2u;
-  UINT32 entries = (in_idx > out_idx) ? in_idx : out_idx;
+  UINT32 entries = 1u + ((in_idx > out_idx) ? in_idx : out_idx);
   UINT32 *ep_in = (UINT32 *)(u->hc->in_ctx + ep_off + in_idx * u->hc->ctx_size);
   UINT32 *ep_out = (UINT32 *)(u->hc->in_ctx + ep_off + out_idx * u->hc->ctx_size);
 
@@ -2798,14 +2790,8 @@ static void xhci_caps_report(xhci_t *hc) {
 static void controller_program(xhci_t *hc) {
   UINT32 i;
 
-  uwr(hc->op, 0x08, 1u);          /* 4 KiB page size */
-  /* CONFIG.MaxSlotsEn is "highest slot index the controller may hand out",
-   * i.e. HCSPARAMS1.MaxSlots - 1, and Linux writes exactly that
-   * (xhci_write_32(config_reg, num_slots - 1)). Writing the raw count instead
-   * asks for one slot more than the controller has; hardware clamps or
-   * rejects it, QEMU does not care, so it is one of those differences that
-   * only shows on metal. */
-  uwr(hc->op, 0x38, (hc->max_slots > 0u) ? (hc->max_slots - 1u) : 0u);
+  /* PAGESIZE is read-only. Slot IDs run from 1 through MaxSlotsEn. */
+  uwr(hc->op, 0x38, hc->max_slots);
   uwr(hc->op, 0x30, (UINT32)hc->dcbaa_phys);
   uwr(hc->op, 0x34, (UINT32)(hc->dcbaa_phys >> 32));
   hc->cmd_idx = 0;
@@ -3363,7 +3349,7 @@ static int hid_read_descriptor(usb_t *u) {
 
 /* Configure the HID interrupt IN endpoint context and reset its ring. */
 static int hid_configure(usb_t *u) {
-  UINT32 slot_off = 0x20u;
+  UINT32 slot_off = xhci_input_offset(u->hc->ctx_size, 0u);
   UINT32 ep_off = slot_off + u->hc->ctx_size;
   UINT32 *icc = (UINT32 *)u->hc->in_ctx;
   UINT32 *slot = (UINT32 *)(u->hc->in_ctx + slot_off);
@@ -3392,16 +3378,10 @@ static int hid_configure(usb_t *u) {
   memset(u->hc->in_ctx, 0, 4096);
   icc[0] = 0u;
   icc[1] = 1u | (1u << in_idx);
-  slot[0] = (u->speed << 20) | (in_idx << 27);
+  slot[0] = (u->speed << 20) | (in_idx << 27) | (u->route & 0xFFFFFu);
   slot[1] = (u->port << 16);
-  /* EP type 7 = Interrupt IN (3 is Interrupt OUT). Interval 4 gives a
-   * 16 microframe (2 ms) service period; write it in both byte positions
-   * because QEMU decodes bits 23:16 while the xHCI spec uses bits 15:8. */
-  /* Interval lives in DW0 bits 7:0 and is an exponent for high speed:
-   * 2^(n-1) microframes, so 4 asks for 8 microframes (1 ms), a normal boot
-   * keyboard polling period. It must not be zero - that is a reserved value
-   * and the controller will not schedule the endpoint at all. */
-  ep[0] = 4u;
+  slot[2] = (UINT32)u->tt_slot | ((UINT32)u->tt_port << 8);
+  ep[0] = xhci_interrupt_dw0(u->speed, u->hid_interval);
   /* EP Type lives in bits 5:3 (7 = Interrupt IN, 3 would be Interrupt OUT)
    * and CErr in bits 2:1; bits 31:16 carry the max packet size. Writing type
    * and CErr the other way round declared this endpoint as Interrupt OUT,
@@ -3410,7 +3390,8 @@ static int hid_configure(usb_t *u) {
   ep[1] = (7u << 3) | (3u << 1) | ((UINT32)u->hid_in_mps << 16);
   ep[2] = (UINT32)(u->hid_in_phys | 1u);
   ep[3] = (UINT32)(u->hid_in_phys >> 32);
-  ep[4] = 8u;
+  /* One interrupt packet per service interval: Max ESIT Payload and ATL. */
+  ep[4] = ((UINT32)u->hid_in_mps << 16) | u->hid_in_mps;
   return cmd_submit(u, TRB_CONFIG_EP, (UINT32)u->hc->in_ctx_phys,
                     (UINT32)(u->hc->in_ctx_phys >> 32), 0, u->slot, NULL);
 }
@@ -3462,7 +3443,7 @@ static int hid_intr_submit(usb_t *u) {
     *cycle ^= 1u;
   }
   trb_write(&ring[*idx], (UINT32)addr, (UINT32)(addr >> 32), len,
-            (TRB_NORMAL << 10) | (1u << 5) | (1u << 16) | (UINT32)*cycle);
+            (TRB_NORMAL << 10) | (1u << 5) | (1u << 2) | (UINT32)*cycle);
   (*idx)++;
   mfence();
   u->hc->db[u->slot] = u->hid_in_dci;
@@ -4018,19 +3999,9 @@ static int att_fail(usb_t *u, int rc) {
   return -1;
 }
 
-/* Default EP0 packet size before the device has been asked. Linux spells the
- * whole table out in xhci-mem.c (xhci_setup_addressable_virt_dev): super/super+
- * 512, high speed 64, **full speed 64** ("USB core guesses at a 64-byte max
- * packet first for FS devices") and low speed 8. Full speed is the one entry
- * that matters here: a device whose real bMaxPacketSize0 is 16/32/64 is framed
- * by the controller at whatever this function returns, and an 8-byte framing
- * against a 64-byte endpoint is the pair that produces lost transactions on
- * metal while QEMU, which does not enforce the packet size at all, is happy
- * either way. The value is a guess only for the first 8-byte header read; the
- * byte that read returns is what every later request uses (attach_base
- * re-addresses when they disagree). */
+/* Read just the first eight bytes before learning the full-speed EP0 MPS. */
 static UINT32 ep0_default_mps(UINT32 speed) {
-  return (speed == 4u) ? 512u : (speed == 2u ? 8u : 64u);
+  return speed >= 4u ? 512u : (speed == 3u ? 64u : 8u);
 }
 
 /* ENABLE_SLOT, with the DCBAA entry pointed at this device's context. */
@@ -4118,53 +4089,22 @@ static void addr0_probe(usb_t *u, UINT32 port, UINT32 speed) {
   (void)disable_slot(u);
 }
 
-/* U-63: a probe that separates "the ring never reaches the controller" from
- * "the device never answers". A No Op TRB (type 23) is a transfer-ring entry
- * that costs no USB traffic: a completion proves the doorbell, the ring base
- * and the slot's EP0 context are all being read, so silence on a real TD can
- * only mean the device did not answer. No completion is weaker evidence - it
- * can also mean the controller does not implement type 23 (QEMU's model
- * ignores it outright) - so it is reported as two possibilities, not one
- * conclusion. Runs once per boot on the first device that got a slot; the
- * endpoint and ring are reset afterwards so the probe cannot poison the
- * enumeration behind it. */
-static UINT32 g_noop_done;
 static UINT32 g_slow_once;
 
-static void ep0_noop_probe(usb_t *u) {
-  trb_t *t;
-  UINT32 code = 0xFFFFFFFFu;
-  int    rc;
+/* Disable Slot does not reset the device to address zero. Update EP0 in
+ * place so both the assigned USB address and the ring dequeue survive. */
+static int ep0_update_mps(usb_t *u, UINT32 mps) {
+  xhci_t *hc = u->hc;
+  UINT32 *icc = (UINT32 *)hc->in_ctx;
+  UINT32 *ep = (UINT32 *)(hc->in_ctx + xhci_input_offset(hc->ctx_size, 1u));
 
-  if (g_noop_done != 0u || u->ep0 == NULL) {
-    return;
-  }
-  g_noop_done = 1u;
-  if (u->ep0_idx >= USB_RING_TRBS - 1u) {
-    ring_link(u->ep0, u->ep0_phys, u->ep0_cycle);
-    u->ep0_idx = 0;
-    u->ep0_cycle ^= 1u;
-  }
-  t = &u->ep0[u->ep0_idx];
-  trb_write(t, 0u, 0u, 0u, (TRB_NOOP << 10) | (UINT32)u->ep0_cycle);
-  u->ep0_idx++;
-  mfence();
-  u->hc->db[u->slot] = 1u;
-  rc = wait_transfer(u, 0u, &code, NULL);
-  kputs("[USB] noop probe slot=");
-  kputs_hex(u->slot);
-  kputs(" port=");
-  kputs_hex(u->port);
-  kputs(" rc=");
-  kputs_hex((UINT64)(INT64)rc);
-  kputs(" code=");
-  kputs_hex(code);
-  kputs(rc == 0 ? " (ring fetched, TD completed)\n"
-                : " (no completion: ring not read, or No Op not implemented)\n");
-  /* Either way the endpoint is in an unknown state; give it back a defined
-   * one so the enumeration behind the probe starts clean. */
-  (void)ep0_recover(u);
-  ep_ring_reset(u->ep0, u->ep0_phys, &u->ep0_idx, &u->ep0_cycle);
+  memset(hc->in_ctx, 0, 4096);
+  icc[1] = 2u;
+  memcpy(ep, u->dev_ctx + hc->ctx_size, hc->ctx_size);
+  ep[0] &= ~7u; /* EP State is output-only. */
+  ep[1] = (ep[1] & 0xFFFFu) | (mps << 16);
+  return cmd_submit(u, TRB_EVALUATE_CTX, (UINT32)hc->in_ctx_phys,
+                    (UINT32)(hc->in_ctx_phys >> 32), 0, u->slot, NULL);
 }
 
 static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
@@ -4198,7 +4138,7 @@ static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
    * controller even accepted the ring we handed it. */
   if (g_dc0[0] == 0xFFFFFFFFu && u->dev_ctx != NULL) {
     UINT32 *dc = (UINT32 *)u->dev_ctx;
-    UINT32 ep0_off = 0x20u / 4u; /* slot context is the first 32 bytes */
+    UINT32 ep0_off = u->hc->ctx_size / 4u;
 
     g_dc0[0] = dc[0];              /* slot DW0: state bits 31:27 */
     g_dc0[1] = dc[ep0_off + 0u];   /* EP0 DW0: endpoint state bits 2:0 */
@@ -4209,18 +4149,7 @@ static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
     g_ep0_lo = (UINT32)u->ep0_phys;
     g_slot0 = u->slot;
   }
-  /* U-63: before the first real request, ask the controller to complete an
-   * entry that needs no USB traffic. Its answer decides which half of this
-   * failure is in front of us. */
-  ep0_noop_probe(u);
-
-  /* Address Device with the default packet size is only the first half of
-   * what the spec asks for. Every device is asked for its device descriptor
-   * header next: it validates the control path with the smallest possible
-   * transfer, and its byte 7 is bMaxPacketSize0 - the size every later
-   * descriptor read is sized by. A full- or low-speed device may legitimately
-   * have chosen 16/32/64 instead of 8, in which case the slot is dropped and
-   * the device addressed again with the size it actually uses. */
+  /* Use the descriptor request itself as the first EP0 transfer. */
   g_att_step = 3u;
   memset(setup, 0, sizeof(setup));
   setup[0] = 0x80;   /* device-to-host, standard, device */
@@ -4243,62 +4172,13 @@ static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
     rc = control_xfer(u, setup, buf, 8, 1);
     g_xfer_budget_ms = saved_budget;
   }
-  if (rc != 0 && speed == 1u) {
-    /* Linux's "assume 8" fallback (hub_port_init: if the first read fails,
-     * retry with the smallest packet every full-speed device must accept).
-     * The guess above is 64; a device that really has 8 cannot answer a
-     * 64-byte framing, so without this the guess is a hard failure. */
-    kputs("[USB] ep0 mps=64 failed, retrying with 8\n");
-    (void)disable_slot(u);
-    usb_delay_ms(20u);
-    g_att_step = 1u;
-    if (enable_slot(u) != 0) {
-      return att_fail(u, -1);
-    }
-    g_att_step = 2u;
-    ep_ring_reset(u->ep0, u->ep0_phys, &u->ep0_idx, &u->ep0_cycle);
-    rc = address_device(u, port, speed, 8u, 0u);
-    if (rc != 0) {
-      return att_fail(u, rc);
-    }
-    usb_delay_ms(10u);
-    g_att_step = 3u;
-    rc = control_xfer(u, setup, buf, 8, 1);
-  }
   if (rc != 0) {
     return att_fail(u, rc);
   }
-  if (speed == 1u || speed == 2u) {
+  if (speed == 1u) {
     UINT32 mps = buf[7];
-    UINT32 want = ep0_default_mps(speed);
-
-    /* The header is the authoritative statement of EP0's packet size; when
-     * it disagrees with what the slot was addressed with, the slot is
-     * rebuilt around the real value (Linux does the same through
-     * xhci_check_maxpacket / the re-address in hub_port_init). */
-    if (mps != want && (mps == 8u || mps == 16u || mps == 32u ||
-                        mps == 64u)) {
-      kputs("[USB] ep0 mps=");
-      kputs_hex(mps);
-      kputs(" (device disagreed with ");
-      kputs_hex(want);
-      kputs(")\n");
-      (void)disable_slot(u);
-      g_att_step = 1u;
-      if (enable_slot(u) != 0) {
-        return att_fail(u, -1);
-      }
-      g_att_step = 2u;
-      ep_ring_reset(u->ep0, u->ep0_phys, &u->ep0_idx, &u->ep0_cycle);
-      rc = address_device(u, port, speed, mps, 0u);
-      if (rc != 0) {
-        return att_fail(u, rc);
-      }
-      usb_delay_ms(10u);
-      g_att_step = 3u;
-      /* The header has to be read again: the first read used the old packet
-       * size and may have been answered short. */
-      rc = control_xfer(u, setup, buf, 8, 1);
+    if (mps == 16u || mps == 32u || mps == 64u) {
+      rc = ep0_update_mps(u, mps);
       if (rc != 0) {
         return att_fail(u, rc);
       }
@@ -4342,7 +4222,7 @@ static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
   memset(setup, 0, sizeof(setup));
   setup[0] = 0x00;
   setup[1] = 0x09; /* SET_CONFIGURATION */
-  setup[2] = 0x01;
+  setup[2] = buf[5]; /* bConfigurationValue, not the descriptor index */
   rc = control_xfer(u, setup, NULL, 0, 0);
   if (rc != 0) {
     return att_fail(u, rc);
@@ -5206,6 +5086,24 @@ static UINT32 xhci_protocols(volatile UINT32 *cap, UINT32 *out_off,
   return n;
 }
 
+/* Only for an incomplete allocation, before the controller owns any DMA. */
+static void xhci_discard_allocations(xhci_t *hc) {
+  if (hc->dcbaa) pmm_free_contig((void *)(UINTN)hc->dcbaa_phys, 1u);
+  if (hc->cmd) pmm_free_contig((void *)(UINTN)hc->cmd_phys, XHCI_CMD_RING);
+  if (hc->ev) pmm_free_contig((void *)(UINTN)hc->ev_phys, XHCI_EVT_RING);
+  if (hc->erst) pmm_free_contig((void *)(UINTN)hc->erst_phys, 1u);
+  if (hc->in_ctx) pmm_free_contig((void *)(UINTN)hc->in_ctx_phys, XHCI_IN_CTX);
+  if (hc->aux) pmm_free_contig((void *)(UINTN)hc->aux_phys, XHCI_AUX);
+  if (hc->data) pmm_free_contig((void *)(UINTN)hc->data_phys, XHCI_DATA_PAGES);
+  if (hc->scratch_arr) {
+    pmm_free_contig((void *)(UINTN)hc->scratch_arr_phys, (hc->scratch_cnt + 511u) / 512u);
+  }
+  if (hc->scratch_pages) {
+    pmm_free_contig((void *)(UINTN)hc->scratch_pages_phys, hc->scratch_cnt);
+  }
+  memset(hc, 0, sizeof(*hc));
+}
+
 int usb_init(void) {
   /* Static, not stacked: the laptop's PCI tree has far more than the shared
    * PCI_MAX_DEVICES entries (graphics, xHCI, Thunderbolt, NVMe, SATA, SMBus,
@@ -5477,6 +5375,8 @@ int usb_init(void) {
         hc->erst == NULL || hc->in_ctx == NULL || hc->aux == NULL ||
         hc->data == NULL) {
       kputs("[USB] no DMA memory for xHCI\n");
+      xhci_discard_allocations(hc);
+      ci--;
       continue;
     }
 
@@ -5497,12 +5397,10 @@ int usb_init(void) {
      * so the controller fetches its scratchpad array from physical 0 and
      * reports a host system error (USBSTS.HSE) instead of servicing transfers.
      * This laptop does report HSE, so the two are the same failure. */
-    hc->scratch_cnt = ((((hcs2 >> 21) & 0x1Fu) << 5) | ((hcs2 >> 4) & 0x1Fu));
+    hc->scratch_cnt = xhci_scratch_count(hcs2);
     if (hc->scratch_cnt > 0u) {
-      if (hc->scratch_cnt > 512u) {
-        hc->scratch_cnt = 512u; /* the array must fit one 4 KiB page */
-      }
-      hc->scratch_arr = (UINT64 *)dma_contig(1, &hc->scratch_arr_phys);
+      UINT32 pages = (hc->scratch_cnt + 511u) / 512u;
+      hc->scratch_arr = (UINT64 *)dma_contig(pages, &hc->scratch_arr_phys);
       hc->scratch_pages = (UINT8 *)dma_contig(hc->scratch_cnt,
                                               &hc->scratch_pages_phys);
       if (hc->scratch_arr != NULL && hc->scratch_pages != NULL &&
@@ -5523,14 +5421,16 @@ int usb_init(void) {
         kputs_hex(hc->scratch_pages_phys);
         kputs("\n");
       } else {
-        hc->scratch_cnt = 0u;
         kputs("[USB] scratchpad allocation failed\n");
+        xhci_discard_allocations(hc);
+        ci--;
+        continue;
       }
     }
 
     if (g_rep_n < USB_MAX_CONTROLLERS) {
       g_rep_spad[g_rep_n] = (UINT32)hc->scratch_arr_phys;
-      g_rep_spn[g_rep_n] = hc->scratch_cnt;
+      g_rep_scratch_count[g_rep_n] = hc->scratch_cnt;
     }
 
     xhci_legacy_handoff(hc->cap, hcc1);
@@ -5976,7 +5876,7 @@ void usb_port_dump(char *out, UINT32 cap) {
     at = bn_txt(out, at, cap, " spa=");
     at = rp_hex(out, at, cap, g_rep_spad[c], 8u);
     at = bn_txt(out, at, cap, " n=");
-    at = rp_hex(out, at, cap, g_rep_spn[c], 2u);
+    at = rp_hex(out, at, cap, g_rep_scratch_count[c], 3u);
     at = bn_txt(out, at, cap, "\n psc=");
     /* Read the registers now instead of replaying a snapshot taken during
      * init: the controller is still live, and the snapshot array did not
@@ -6070,7 +5970,7 @@ void usb_port_dump(char *out, UINT32 cap) {
         chk |= 4u;
       }
       if ((urd(hc->op, 0x38) & 0xFFu) ==
-          ((hc->max_slots > 0u) ? ((hc->max_slots - 1u) & 0xFFu) : 0u)) {
+          hc->max_slots) {
         chk |= 8u;
       }
       at = bn_txt(out, at, cap, "\n chk=");
