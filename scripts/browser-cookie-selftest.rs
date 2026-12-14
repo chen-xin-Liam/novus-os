@@ -127,7 +127,30 @@ fn main() {
         &tight[..],
     );
 
+    /* 12. 主机名大小写不敏感（RFC 6265 5.1.3 / RFC 4343）：用户在地址栏大写
+     * 敲一遍、页面里把链接写成 `Example.com`，指的仍是同一台机器，会话必须
+     * 跟着走。旧实现按字节比主机名，这四条里前两条都拿不到 Cookie。 */
+    let mut cj = Jar::new();
+    cj.store(b"Example.COM", b"sid=abc");
+    r.header_is(&cj, b"example.com", b"sid=abc");
+    r.header_is(&cj, b"EXAMPLE.com", b"sid=abc");
+    r.header_is(&cj, b"other.com", b"");
+
+    /* 13. 换个大小写再发同一条 `Set-Cookie` 是覆盖同一个槽位，不是新占一个：
+     * 否则同一个名字会在 `Cookie:` 头里出现两次，服务端读到的是旧值。 */
+    cj.store(b"example.COM", b"sid=def");
+    r.header_is(&cj, b"example.com", b"sid=def");
+
+    /* 14. 大小写折叠只动字母：数字、点、连字符、下划线原样保留，IPv6 方括号
+     * 也在（主机名不是 UTF-8）。 */
+    let mut nj = Jar::new();
+    nj.store(b"10.0.2.2", b"probe=1");
+    r.header_is(&nj, b"10.0.2.2", b"probe=1");
+    nj.store(b"my_host-A.test", b"k=v");
+    r.header_is(&nj, b"MY_HOST-a.TEST", b"k=v");
+
     println!("cookie: {} checks, {} failures", r.checks, r.fails);
+
     if r.fails != 0 {
         std::process::exit(1);
     }

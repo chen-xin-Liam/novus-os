@@ -16,6 +16,22 @@ pub const JAR_SLOTS: usize = 8;
 pub const HOST_MAX: usize = 64;
 pub const PAIR_MAX: usize = 96;
 
+/// 主机名的比较形式（RFC 6265 5.1.3 / RFC 4343：主机名大小写不敏感）。
+///
+/// 罐子以前按字节比主机名，于是 `Set-Cookie` 落在 `Example.COM` 上的会话
+/// 在 `example.com` 的请求里一条都带不回去——用户把地址大写敲一遍，或者
+/// 页面自己把链接写成 `Example.com`，登录就当场掉线；两种拼写还会各占
+/// 一个槽位，同一个名字在 `Cookie:` 头里出现两次。ASCII 字母在这里折成
+/// 小写（主机名只允许 ASCII，IDN 早在 ascii_host 里就成了 punycode）。
+fn canon_host(host: &[u8], out: &mut [u8]) -> usize {
+    let n = host.len().min(HOST_MAX - 1).min(out.len());
+
+    for k in 0..n {
+        out[k] = host[k].to_ascii_lowercase();
+    }
+    n
+}
+
 pub struct Jar {
     host: [[u8; HOST_MAX]; JAR_SLOTS],
     host_len: [u8; JAR_SLOTS],
@@ -97,7 +113,9 @@ impl Jar {
             return false;
         }
 
-        let host = &host[..host.len().min(HOST_MAX - 1)];
+        let mut canon = [0u8; HOST_MAX];
+        let hn = canon_host(host, &mut canon);
+        let host = &canon[..hn];
         /* 同一个名字先找原槽位：更新值就是覆盖，不新增一条。 */
         let mut slot: Option<usize> = None;
         for i in 0..JAR_SLOTS {
@@ -168,7 +186,9 @@ impl Jar {
     /// 给 `host` 拼 `Cookie:` 头的值（不含头名），返回长度。装不下时只写
     /// 完整的条目，绝不写半条。
     pub fn header(&self, host: &[u8], out: &mut [u8]) -> usize {
-        let host = &host[..host.len().min(HOST_MAX - 1)];
+        let mut canon = [0u8; HOST_MAX];
+        let hn = canon_host(host, &mut canon);
+        let host = &canon[..hn];
         let mut n = 0usize;
         let mut any = false;
 
