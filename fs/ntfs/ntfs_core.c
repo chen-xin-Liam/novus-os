@@ -1932,6 +1932,16 @@ int ntfs_sync(ntfs_fs_t *fs) {
   if (fs == NULL || fs->mounted == 0u) {
     return -1;
   }
+  /* No log: every record, index and $Bitmap change of this volume is a plain
+   * write that the drive has only acknowledged into its write-back cache.
+   * Dropping `dirty` here without flushing told vfs_write_file the save was
+   * durable when a power cut still took the record, the index entry and the
+   * bitmap bit away - the file came back missing or with its blocks free for
+   * the next allocation. The flag stays set when the flush fails so a caller
+   * can see the volume as still unwritten. */
+  if (blkdev_flush(fs->dev) != 0) {
+    return -1;
+  }
   fs->dirty = 0u;
   return 0;
 }

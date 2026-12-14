@@ -28,6 +28,10 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # sync() on a real disk is only durable after a cache flush. These two run
+    # the save path against a volatile write-back cache and cut power, which is
+    # the one thing a memory image cannot model.
+    "ext4-durable-selftest.sh", "ntfs-durable-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
     "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
