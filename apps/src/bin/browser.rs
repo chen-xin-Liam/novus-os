@@ -159,9 +159,10 @@ struct CssStyle {
      * 是穿过字腰的线，和字形底下那条下划线不是同一个位置。 */
     strike: bool,
     italic: bool,
-    /* 水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT）。对齐是块级属性，但
-     * 这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
-     * `wrap` 把它抄到行上，`draw` 换成像素偏移。 */
+    /* 水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT/JUSTIFY）。对齐是块级属性，
+     * 但这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
+     * `wrap` 把它抄到行上，`draw` 换成像素偏移（`justify` 还摊到词间空格上，
+     * 见 `line_just`）。 */
     align: u8,
     /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
      * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
@@ -296,9 +297,9 @@ fn rules() -> &'static mut [u8; MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE_RULE) }
 }
 
-/* 这一行的水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT），`wrap` 从行内
- * 第一个非空格的字节样式号抄下来，`draw` 换成像素偏移。0 表示左对齐，也
- * 就是绝大多数行。 */
+/* 这一行的水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT/JUSTIFY），`wrap`
+ * 从行内第一个非空格的字节样式号抄下来，`draw` 换成像素偏移（`justify` 另
+ * 外按 `line_just` 摊词间空白）。0 表示左对齐，也就是绝大多数行。 */
 static mut LINE_ALIGN: [u8; MAX_LINES] = [0; MAX_LINES];
 
 fn aligns() -> &'static mut [u8; MAX_LINES] {
@@ -742,8 +743,9 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
         }
     } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
         /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
-         * `justify` 与不认识的词归 UNSET（保持外层判定），不硬当左对齐，
-         * 否则内层的 center 会被外层一个拼错的值盖掉。 */
+         * 两端对齐（`justify`）现在有了：多出来的空白由 `line_just` 摊到词间
+         * 空格上。不认识的词仍归 UNSET（保持外层判定），否则内层的 center
+         * 会被外层一个拼错的值盖掉。 */
         st.align = html_align::over(st.align, html_align::of_value(val));
     }
 }
@@ -1352,7 +1354,7 @@ fn span_at(off: usize) -> Option<u8> {
  * a centred or right-aligned line does not start at the indent, and hit
  * testing from the indent put every link on such a line half a screen away
  * from where it was drawn. */
-fn link_at(x: i32, s: u16, len: u16, x0: i16) -> Option<u8> {
+fn link_at(x: i32, s: u16, len: u16, x0: i16, just: i16) -> Option<u8> {
     let t = text();
     let lo = s as usize;
     let hi = lo + len as usize;
@@ -1372,6 +1374,11 @@ fn link_at(x: i32, s: u16, len: u16, x0: i16) -> Option<u8> {
                 break;
             }
             cx += w;
+            /* 两端对齐的行把行尾剩下的空白摊在词间空格上，命中测试也得走
+             * 同样的路，否则撑满之后靠右的链接整条都点不着。 */
+            if just > 0 && c == " " {
+                cx += just as i32;
+            }
             i = nx;
         }
     }
@@ -1458,11 +1465,41 @@ fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
     }
 }
 
+/* 一条撑满的行：逐词落笔，每个词间空隙比自然宽度多 `just` 像素。
+ * 空格本身没有字形，所以这里既要补回它自己的宽度，也要加上摊出来的那份。
+ * 返回这一行画完之后的下一个 x。 */
+fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
+                slant: bool, thick: bool, just: i16) -> i16 {
+    let space = ui::width(" ").max(0) + just;
+    let mut x = x;
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        let (word, tail) = match rest.find(' ') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        if !word.is_empty() {
+            let wx = x;
+            x = paint(w, x, y, color, word, slant);
+            if thick {
+                paint(w, wx + 1, y, color, word, slant);
+            }
+        }
+        if word.len() != rest.len() {
+            /* 这一段里跟着一个空格：把它（加上摊出来的部分）走出来。 */
+            x += space;
+        }
+        rest = tail;
+    }
+    x
+}
+
 /* One body line, split where its links or CSS styles change. Only the runs
  * that carry a rule take its colour/background, and only links take the
  * accent underline, so a paragraph with several links still keeps each one
  * distinct. */
-fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
+fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16) {
     let hi = s as usize + len as usize;
     let mut x = x;
     let mut i = s as usize;
@@ -1483,7 +1520,18 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         /* 上下标：这一段字的绘制基线整体上下挪，字宽与 x 前进量照旧，所以
          * 抬起/压低的字仍然和前后文排在同一行里。 */
         let by = y + dy_px(st.dy);
-        let wid = ui::width(piece).max(0);
+        /* 两端对齐的行里，这一段如果有空格，画出来会比自然宽度宽：底色、
+         * 下划线和删除线都要按摊开之后的宽度铺，否则一条撑满的链接只有
+         * 前半段带下划线。 */
+        let mut gaps = 0i16;
+        if just > 0 {
+            for b in piece.as_bytes() {
+                if *b == b' ' {
+                    gaps += 1;
+                }
+            }
+        }
+        let wid = ui::width(piece).max(0) + just * gaps;
         if st.bg != 0 {
             w.fill(x0, y, wid, ui::px(15), st.bg);
         }
@@ -1494,13 +1542,18 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         } else {
             ui::text()
         };
-        x = paint(w, x, by, color, piece, st.italic);
-        if st.bold || li.is_some() {
-            /* The face has no bold variant; a one-pixel second pass thickens
-             * the strokes without changing the wrap measurements. An italic
-             * run leans both passes by the same amount, so the thick stroke
-             * keeps the lean instead of turning into a smeared shadow. */
-            paint(w, x0 + 1, by, color, piece, st.italic);
+        if gaps > 0 {
+            x = paint_spread(w, x, by, color, piece, st.italic,
+                             st.bold || li.is_some(), just);
+        } else {
+            x = paint(w, x, by, color, piece, st.italic);
+            if st.bold || li.is_some() {
+                /* The face has no bold variant; a one-pixel second pass thickens
+                 * the strokes without changing the wrap measurements. An italic
+                 * run leans both passes by the same amount, so the thick stroke
+                 * keeps the lean instead of turning into a smeared shadow. */
+                paint(w, x0 + 1, by, color, piece, st.italic);
+            }
         }
         if st.underline || li.is_some() {
             w.fill(x0, by + ui::px(13), wid.max(1), 1, color);
@@ -3388,6 +3441,50 @@ fn line_origin(i: usize) -> (u16, u16, i16) {
      body_x() + html_align::offset(al, ind, lw, body_w()))
 }
 
+/* 两端对齐的一行要摊多少：每个词间空隙多几像素，`0` 表示这行不撑。
+ *
+ * 撑满不需要动折行——折行只看宽度，剩下的空白只是落笔位置的问题。真正需
+ * 要判断的只有一件事：这一行是不是段落的最后一行。硬换行结束的行，以及正
+ * 文的最后一行，都是段末；浏览器不撑段末行，把一段的末行拉成整行宽比右边
+ * 不齐更难看。
+ *
+ * 中文整行没有空格可摊（这个浏览器不做字间距），于是 `justify` 的中文段落
+ * 退回左对齐，只把有英文/数字行的那几行撑开。 */
+fn line_just(i: usize) -> i16 {
+    let (s, len) = lines()[i];
+
+    if aligns()[i] != html_align::JUSTIFY || len == 0 || rules()[i] != 0 {
+        return 0;
+    }
+    let t = text();
+    let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
+    let base = s as usize;
+    let hi = base + len as usize;
+
+    if hi >= tl || t[hi] == b'\n' {
+        return 0;
+    }
+    /* 行首空白是缩进（引用块、`<pre>`），和 `line_origin` 里算进 `ind` 的
+     * 是同一段，不能当成词间空隙再摊一次。 */
+    let mut a = base;
+    while a < hi && t[a] == b' ' {
+        a += 1;
+    }
+    let mut gaps = 0i16;
+    let mut k = a;
+    while k < hi {
+        if t[k] == b' ' {
+            gaps += 1;
+        }
+        k += 1;
+    }
+    if gaps == 0 {
+        return 0;
+    }
+    let ind = indents()[i] as i16 + measured(&t[base..a]).max(0);
+    html_align::gap(html_align::JUSTIFY, ind, measured(&t[a..hi]), body_w(), gaps)
+}
+
 /* Bottom strip for the response line. Nothing used to reserve it: the last
  * body line ran underneath and the status text - the only place a failure
  * explains itself - was drawn at `ch - 14`, half of it below the client area. */
@@ -3599,7 +3696,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
         let (bs, blen, bx) = line_origin(i);
 
         if blen > 0 {
-            paint_line(w, t, bx, y, bs, blen);
+            paint_line(w, t, bx, y, bs, blen, line_just(i));
         }
         y += line_h();
     }
@@ -3841,7 +3938,7 @@ pub extern "C" fn _start() -> ! {
                         let mut tlen = 0;
                         if idx < p.nlines {
                             let (bs, blen, bx) = line_origin(idx);
-                            if let Some(li) = link_at(m.x, bs, blen, bx) {
+                            if let Some(li) = link_at(m.x, bs, blen, bx, line_just(idx)) {
                                 let u = link_url(li as usize);
                                 let href_text = core::str::from_utf8(u).unwrap_or("");
                                 if u.starts_with(b"javascript:") {
