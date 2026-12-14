@@ -19,6 +19,7 @@ use novus_apps::html_entity;
 use novus_apps::html_redirect;
 use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
+use novus_apps::http_head;
 use novus_apps::inflate;
 use novus_apps::url::{
     about_page, ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address,
@@ -510,41 +511,13 @@ fn trim_blanks(s: &[u8]) -> &[u8] {
     &s[a..b]
 }
 
-/* One header value out of a response, matched case-insensitively on the field
- * name and trimmed like a client is expected to (RFC 7230 3.2.4). */
-fn head_value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let end = find(raw, b"\r\n\r\n").unwrap_or(raw.len());
-    let head = &raw[..end];
-    let mut lines = head.split(|c| *c == b'\n');
-
-    let _ = lines.next(); /* status line */
-    for line in lines {
-        let line = trim_cr(line);
-        /* `name` already carries its colon ("location:"), so the match is the
-         * whole prefix: comparing line[name.len()] against ':' instead - the
-         * first version - looked one byte past the field name and found the
-         * space before the value, so every Location header read as absent. */
-        if starts_ci(line, name) {
-            return Some(trim_blanks(&line[name.len()..]));
-        }
-    }
-    None
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    let mut i = 0;
-
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
+/* Head framing and header lookup live in novus_apps::http_head so the host
+ * regression test can drive the exact same code. Three places used to search
+ * for `\r\n\r\n` on their own (status/body offset, header values, Set-Cookie),
+ * and none of them had a host test - the `Location:` colon bug was found by
+ * browsing. The module also accepts a head terminated by bare LF, which RFC
+ * 9112 §2.2 allows a recipient to do: one server that sends `\n` used to make
+ * every page answer "响应不是 HTTP". */
 
 fn lower(c: u8) -> u8 {
     if c.is_ascii_uppercase() { c + 32 } else { c }
@@ -553,33 +526,6 @@ fn lower(c: u8) -> u8 {
 fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len()
         && hay.iter().zip(needle.iter()).all(|(a, b)| lower(*a) == lower(*b))
-}
-
-/* Status line plus a header scan: the body starts after the blank line, and
- * "transfer-encoding: chunked" has to be decoded before the body is markup. */
-fn parse_head(raw: &[u8]) -> Option<(i32, usize, bool)> {
-    let end = find(raw, b"\r\n\r\n")?;
-    let head = &raw[..end];
-    let mut code = 0i32;
-    let mut i = 0;
-
-    if !starts_ci(head, b"HTTP/") {
-        return None;
-    }
-    while i < head.len() && head[i] != b' ' {
-        i += 1;
-    }
-    while i < head.len() && head[i] == b' ' {
-        i += 1;
-    }
-    while i < head.len() && head[i].is_ascii_digit() {
-        code = code * 10 + (head[i] - b'0') as i32;
-        i += 1;
-    }
-    let chunked = head
-        .split(|c| *c == b'\n')
-        .any(|l| starts_ci(trim_cr(l), b"transfer-encoding:") && contains_ci(l, b"chunked"));
-    Some((code, end + 4, chunked))
 }
 
 fn trim_cr(l: &[u8]) -> &[u8] {
@@ -1394,7 +1340,12 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
  * arrives at the next page already holding it - PHP's header("Location: …")
  * after session_start() is exactly this shape. */
 fn cookie_absorb(host: &str, raw: &[u8]) {
-    let end = find(raw, b"\r\n\r\n").unwrap_or(raw.len());
+    /* Same head framing as the loader: a server answering with bare LF still
+     * hands out its Set-Cookie, instead of the jar scanning the whole body for
+     * lines that start with "set-cookie:". */
+    let end = http_head::head_end(raw)
+        .map(|(head_end, _)| head_end)
+        .unwrap_or(raw.len());
     let head = &raw[..end];
     let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
 
@@ -1916,7 +1867,7 @@ fn load_resources(base: &str) {
             let rc = fetch(host, path, port, tls, buf);
             if rc < 0 { continue; }
             let got = rc as usize;
-            let Some((_, body_at, chunked)) = parse_head(&buf[..got]) else { continue };
+            let Some((_, body_at, chunked)) = http_head::split(&buf[..got]) else { continue };
             let body_len = if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
             if body_at + body_len > got { continue; }
             let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
@@ -2158,7 +2109,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
         }
         got = rc as usize;
         cookie_absorb(host, &buf[..got]);
-        let Some((c, b, ch)) = parse_head(&buf[..got]) else {
+        let Some((c, b, ch)) = http_head::split(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
             p.nlines = 0;
@@ -2172,7 +2123,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             let mut next: Option<usize> = None;
             let mut bad_host = false;
 
-            if let Some(loc) = head_value(&buf[..got], b"location:") {
+            if let Some(loc) = http_head::value(&buf[..got], b"location:") {
                 if let Ok(l) = core::str::from_utf8(loc) {
                     next = resolve_url(url, l, &mut nbuf);
                     /* A Location can name a host in its own script as well, so
@@ -2261,7 +2212,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * screen. A body that claims to be compressed and then fails to decode is
      * an error to report, not binary to render. */
     let mut body: &[u8] = &buf[body_at..body_at + body_len];
-    if let Some(enc) = head_value(&buf[..got], b"content-encoding:") {
+    if let Some(enc) = http_head::value(&buf[..got], b"content-encoding:") {
         if inflate::is_encoded(enc) {
             let scr = plain();
             /* Truncating at the 16 KB page buffer is the normal case for a
@@ -2290,8 +2241,19 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * <title>, the link table and the text all come from these bytes). A body
      * that is valid UTF-8 despite the declaration is left alone - servers do
      * put `charset=gb2312` on pages they encode as UTF-8, and mis-decoding
-     * those would break pages that render correctly today. */
-    if charset::declared(&buf[..got], body) && core::str::from_utf8(body).is_err() {
+     * those would break pages that render correctly today.
+     *
+     * Only the head is handed over for the header half of the decision: the
+     * whole response used to go in, so a GB2312 page whose own prose mentioned
+     * "charset=utf-8" (an encoding tutorial, a JS string, a help comment) was
+     * read as UTF-8 and skipped the transcode - the header scan found the word
+     * in the body first. A `Content-Type` that really names a charset still
+     * wins, because the head is where it lives. */
+    let head_for_charset: &[u8] = match http_head::head_end(&buf[..got]) {
+        Some((head_end, _)) => &buf[..head_end],
+        None => &buf[..got],
+    };
+    if charset::declared(head_for_charset, body) && core::str::from_utf8(body).is_err() {
         let scr = decoded();
         let n = charset::to_utf8(body, scr);
         body = &scr[..n];
@@ -2305,7 +2267,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * is no timer here and jumping over a page the site meant to show for a
      * few seconds is worse than staying on it. */
     if code >= 200 && code < 300 {
-        let want = head_value(&buf[..got], b"refresh:")
+        let want = http_head::value(&buf[..got], b"refresh:")
             .and_then(html_redirect::parse_refresh)
             .filter(|v| v.0 == 0 && !v.1.is_empty())
             .map(|v| v.1)

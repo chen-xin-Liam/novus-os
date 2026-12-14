@@ -18,6 +18,7 @@
 #![no_std]
 
 pub mod ipc;
+pub mod http_head;
 pub mod http_chunk;
 pub mod cookie;
 pub mod html_entity;

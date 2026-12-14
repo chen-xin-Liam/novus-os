@@ -54,6 +54,7 @@ OPTIONAL_SHELL = (
     "browser-charset-selftest.sh",
     "browser-chunk-selftest.sh",
     "browser-cookie-selftest.sh",
+    "browser-head-selftest.sh",
     "browser-html-selftest.sh",
     "browser-inflate-selftest.sh",
     "browser-refresh-selftest.sh",
