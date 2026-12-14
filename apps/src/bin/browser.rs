@@ -1892,35 +1892,69 @@ fn set_nav_url(p: &mut Page, url: &[u8]) {
  * re-entry (a followed refresh) goes through load_inner, so it spends from the
  * same budget instead of resetting it and looping forever. */
 /* Fetch the stylesheets and scripts the first pass found. Each resource gets
- * one bounded request; a missing asset simply leaves the page unstyled rather
- * than hiding the document itself. */
+ * one bounded request chain; a missing asset simply leaves the page unstyled
+ * rather than hiding the document itself.
+ *
+ * A stylesheet or script is often *not* at the address the page names: CDNs
+ * and http->https front ends answer `302` with the real asset in `Location`,
+ * and short-lived signed URLs do the same. The document loader has followed
+ * those since the redirect work, but this path used to stop at the first
+ * non-200: it handed the redirect stub (`Moved Permanently`, three bytes of
+ * text) to `parse_css()`, so the page rendered unstyled and the address
+ * looked fine - the failure was invisible unless the site was known to be
+ * styled. Follow the same `Location` chain here, bounded by MAX_REDIRECTS,
+ * and keep absorbing cookies on every hop (each hop is a response of its
+ * own, RFC 6265 5.3). */
 fn load_resources(base: &str) {
     unsafe {
         let count = *core::ptr::addr_of!(NRES);
         for i in 0..count {
             let rl = *core::ptr::addr_of!(RES_LEN).cast::<u16>().add(i) as usize;
             let url = core::str::from_utf8(&RES_URL[i][..rl]).unwrap_or("");
-            let mut resolved = [0u8; URL_MAX];
-            let Some(gl) = resolve_url(base, url, &mut resolved) else { continue };
-            let full = core::str::from_utf8(&resolved[..gl]).unwrap_or("");
-            let Some((host, path, port, tls)) = split_url(full) else { continue };
-            let buf = sub();
-            let rc = fetch(host, path, port, tls, buf);
-            if rc < 0 { continue; }
-            let got = rc as usize;
-            /* Any response may set cookies, stylesheets and scripts included
-             * (RFC 6265 5.3 looks at the response, not at the document). A
-             * site that rotates its session id on a subresource used to keep
-             * the stale value until the next navigation. */
-            cookie_absorb(host, path, tls, &buf[..got]);
-            let Some((_, body_at, chunked)) = http_head::split(&buf[..got]) else { continue };
-            let body_len = if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
-            if body_at + body_len > got { continue; }
-            let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
-            if kind == 1 {
-                parse_css(&buf[body_at..body_at + body_len]);
-            } else if kind == 2 {
-                js_append(&buf[body_at..body_at + body_len]);
+            let mut cur = [0u8; URL_MAX];
+            let Some(mut cur_len) = resolve_url(base, url, &mut cur) else { continue };
+            let mut hops = 0usize;
+            loop {
+                let full = core::str::from_utf8(&cur[..cur_len]).unwrap_or("");
+                let Some((host, path, port, tls)) = split_url(full) else { break };
+                let buf = sub();
+                let rc = fetch(host, path, port, tls, buf);
+                if rc < 0 { break; }
+                let got = rc as usize;
+                /* Any response may set cookies, stylesheets and scripts included
+                 * (RFC 6265 5.3 looks at the response, not at the document). A
+                 * site that rotates its session id on a subresource used to keep
+                 * the stale value until the next navigation. */
+                cookie_absorb(host, path, tls, &buf[..got]);
+                /* A redirect answers *where* the asset is, not what it is. The
+                 * target is resolved against the URL that was just fetched, so
+                 * a relative `Location: real.css` on a CDN hop lands next to
+                 * that hop's directory. Bounded: a chain that never ends must
+                 * not hold the page hostage. */
+                if let Some((_, loc)) = http_head::redirect(&buf[..got]) {
+                    if hops >= MAX_REDIRECTS { break; }
+                    hops += 1;
+                    let Ok(l) = core::str::from_utf8(loc) else { break };
+                    let mut nxt = [0u8; URL_MAX];
+                    let Some(n) = resolve_url(full, l, &mut nxt) else { break };
+                    /* A Location may name a host with non-ASCII letters; the
+                     * request line needs its ASCII form, same as documents. */
+                    let Some(n) = ascii_url(&mut nxt, n) else { break };
+                    cur = nxt;
+                    cur_len = n;
+                    continue;
+                }
+                let Some((_, body_at, chunked)) = http_head::split(&buf[..got]) else { break };
+                let body_len =
+                    if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
+                if body_at + body_len > got { break; }
+                let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
+                if kind == 1 {
+                    parse_css(&buf[body_at..body_at + body_len]);
+                } else if kind == 2 {
+                    js_append(&buf[body_at..body_at + body_len]);
+                }
+                break;
             }
         }
     }

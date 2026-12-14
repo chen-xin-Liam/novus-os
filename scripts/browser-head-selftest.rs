@@ -19,7 +19,7 @@ mod http_head;
 #[path = "../apps/src/charset.rs"]
 mod charset;
 
-use http_head::{head_end, split, value};
+use http_head::{head_end, redirect, split, value};
 
 struct Runner {
     checks: u32,
@@ -56,8 +56,7 @@ impl Runner {
         self.ok(name, match_ok, &detail);
     }
 
-    fn value(&mut self, name: &str, raw: &[u8], field: &str, want: Option<&str>) {
-        let got = value(raw, field.as_bytes());
+    fn value(&mut self, name: &str, raw: &[u8], field: &str, want: Option<&str>) {        let got = value(raw, field.as_bytes());
         let match_ok = match (got, want) {
             (Some(g), Some(w)) => g == w.as_bytes(),
             (None, None) => true,
@@ -68,6 +67,21 @@ impl Runner {
             String::from_utf8_lossy(raw).into_owned(),
             field,
             got.map(|g| String::from_utf8_lossy(g).into_owned())
+        );
+        self.ok(name, match_ok, &detail);
+    }
+
+    fn redirect(&mut self, name: &str, raw: &[u8], want: Option<(i32, &str)>) {
+        let got = redirect(raw);
+        let match_ok = match (got, want) {
+            (Some((c, l)), Some((wc, wl))) => c == wc && l == wl.as_bytes(),
+            (None, None) => true,
+            _ => false,
+        };
+        let detail = format!(
+            "{} 得到 {:?}",
+            String::from_utf8_lossy(raw).into_owned(),
+            got.map(|(c, l)| (c, String::from_utf8_lossy(l).into_owned()))
         );
         self.ok(name, match_ok, &detail);
     }
@@ -244,6 +258,63 @@ fn main() {
         "头里写明 utf-8 时 meta 不能推翻它",
         !charset::declared(&whole2[..hw2], &utf8_body),
         "Content-Type 的 charset 优先于正文 meta",
+    );
+
+    /* 10. 子资源（样式表 / 脚本）的 3xx：文档加载器一直跟着 Location 走，
+     *     但样式表加载器在第一个非 200 上就放弃了——跳转残页
+     *     （"Moved Permanently"）被当 CSS 解析，于是经 CDN 或 http→https
+     *     前置转发的站点整页没有样式，状态栏还写着加载成功。`redirect()` 是
+     *     「这条响应能不能跟着 Location 走」的唯一判定，两个加载器共用。 */
+    r.redirect(
+        "302 + Location",
+        b"HTTP/1.1 302 Found\r\nLocation: /real.css\r\n\r\n",
+        Some((302, "/real.css")),
+    );
+    r.redirect(
+        "301 字段名小写 + 相对目标",
+        b"HTTP/1.1 301 Moved\r\nlocation: real.css\r\n\r\n",
+        Some((301, "real.css")),
+    );
+    r.redirect(
+        "303 See Other",
+        b"HTTP/1.1 303 See Other\r\nLocation: /x\r\n\r\n",
+        Some((303, "/x")),
+    );
+    r.redirect(
+        "307 跳到别的站",
+        b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://cdn.example/s.css\r\n\r\n",
+        Some((307, "https://cdn.example/s.css")),
+    );
+    r.redirect(
+        "308 Permanent Redirect",
+        b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /p.css\r\n\r\n",
+        Some((308, "/p.css")),
+    );
+    r.redirect(
+        "只发 LF 的 302",
+        b"HTTP/1.0 302 Found\nLocation: /a.css\n\n",
+        Some((302, "/a.css")),
+    );
+    r.redirect(
+        "Location 值两侧空白被裁",
+        b"HTTP/1.1 302 Found\r\nLocation:   /spaced.css  \r\n\r\n",
+        Some((302, "/spaced.css")),
+    );
+    /* 不能跟着走的：200 是正文本身；304 没有正文也没有目标；300 让客户端
+     * 自己从正文里挑；302 没写 Location 就是没有目标。跟着它们只会把同一个
+     * 地址再请求一遍，或者抓到服务器没指名的东西。 */
+    r.redirect("200 不是重定向", CRLF_OK, None);
+    r.redirect("304 无目标", b"HTTP/1.1 304 Not Modified\r\n\r\n", None);
+    r.redirect(
+        "300 多目标不跟",
+        b"HTTP/1.1 300 Multiple Choices\r\nLocation: /a\r\n\r\n",
+        None,
+    );
+    r.redirect("302 没有 Location", b"HTTP/1.1 302 Found\r\n\r\n", None);
+    r.redirect(
+        "302 空 Location",
+        b"HTTP/1.1 302 Found\r\nLocation: \r\n\r\n",
+        None,
     );
 
     println!("http-head: {} checks, {} failures", r.checks, r.fails);

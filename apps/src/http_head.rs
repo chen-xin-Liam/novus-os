@@ -155,3 +155,33 @@ pub fn value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     }
     None
 }
+
+/// A response whose whole content is "the bytes you want are over there":
+/// `(code, Location)` for the followable redirect statuses, `None` otherwise.
+///
+/// The document loader already followed redirects, but the stylesheet/script
+/// loader stopped at the first non-200 and parsed the redirect stub as CSS -
+/// sites that serve their assets through a CDN or an http->https front end
+/// rendered unstyled, with nothing in the status bar to say so. The decision
+/// "is this a redirect?" belongs here so both loaders and the host test read
+/// it the same way.
+///
+/// `301`, `302`, `303`, `307` and `308` are the codes a client may follow
+/// without inventing semantics. `300` offers a choice in its body instead of a
+/// single target, `304` carries no body and no target (it is a cache
+/// revalidation answer), `305` is deprecated and `306` is unused: following any
+/// of them would fetch something the server did not name. A redirect without a
+/// usable `Location` is not followable either - the caller stops rather than
+/// requesting the same address again.
+pub fn redirect(raw: &[u8]) -> Option<(i32, &[u8])> {
+    let (code, _, _) = split(raw)?;
+
+    if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let loc = value(raw, b"location:")?;
+    if loc.is_empty() {
+        return None;
+    }
+    Some((code, loc))
+}
