@@ -30,7 +30,7 @@ OPTIONAL_SHELL = (
     "ext4-clamp-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
-    "xhci-fields-selftest.sh",
+    "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
     "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
