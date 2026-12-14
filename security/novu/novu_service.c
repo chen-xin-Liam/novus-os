@@ -3,6 +3,7 @@
  */
 #include "novu_service.h"
 #include "novu_index.h"
+#include "novu_queue.h"
 #include "novu_verify.h"
 #include "heap.h"
 #include "kernel.h"
@@ -247,7 +248,18 @@ static int svc_add_package(const char *path) {
         for (i = 0; i < sizeof(rec.name) - 1u && path[name_at + i] != 0; i++) {
             rec.name[i] = path[name_at + i];
         }
-        if (novu_index_add(&rec) >= 0) rc = 0;
+        if (novu_index_add(&rec) >= 0) {
+            /* The priority queue is what "defer" and "ignore" address: both
+             * syscalls (trap.c) look the package up by uuid and return without
+             * a word when it is absent. Nothing ever added to it, so on a real
+             * machine every "later" and every "skip this one" was a no-op that
+             * the panel still reported as accepted. Adding the verified package
+             * here is what gives those two operations an entry to act on; the
+             * call de-duplicates by uuid, so a repeated CHECK does not grow the
+             * table. */
+            (void)novu_queue_add(&h, path, rec.name);
+            rc = 0;
+        }
     }
     kfree(pkg);
     return rc;

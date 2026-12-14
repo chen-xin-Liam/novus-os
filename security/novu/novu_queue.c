@@ -48,6 +48,7 @@ INT32 novu_queue_rank(const novus_update_header_t *h) {
 INT32 novu_queue_add(const novus_update_header_t *h, const char *src,
                      const char *name) {
     UINT32 i;
+    UINT32 j;
     INT32 rank = novu_queue_rank(h);
 
     if (g_count >= NOVU_QUEUE_MAX) {
@@ -59,9 +60,16 @@ INT32 novu_queue_add(const novus_update_header_t *h, const char *src,
             return (INT32)i;
         }
     }
-    /* insert keeping descending rank, FIFO within a rank */
+    /* insert keeping descending rank, FIFO within a rank.
+     *
+     * `j` is where the entry lands, and it is what the caller gets back: the
+     * queue is a priority list, so a hot patch arriving after an optional one
+     * is inserted at the front, not appended. Returning `g_count - 1` told
+     * every such caller the new entry was at the tail, so reading or mutating
+     * "the entry I just added" hit whatever happened to be last - the optional
+     * update it had just outranked. */
     {
-        UINT32 j = g_count;
+        j = g_count;
         while (j > 0) {
             novus_update_header_t hj;
             __builtin_memset(&hj, 0, sizeof(hj));
@@ -99,7 +107,7 @@ INT32 novu_queue_add(const novus_update_header_t *h, const char *src,
         }
         g_count++;
     }
-    return (INT32)g_count - 1;
+    return (INT32)j;
 }
 
 INT32 novu_queue_next(UINT8 *uuid_out) {
