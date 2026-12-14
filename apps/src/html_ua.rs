@@ -11,7 +11,8 @@
 //! 仍由 browser 的 CssStyle 负责——粗体是同一串字再画一遍往右挪一个像素，
 //! 下划线与删除线是字形下面/腰部那一条一像素的线，斜体走 `nd_text_slant`
 //! （`graphics/nd_core.c`）：每一行字素按它离基线的距离往右错开，字宽与
-//! 折行宽度都不变，所以 `i` / `em` 只改画出来的样子，不改排版。
+//! 折行宽度都不变，所以 `i` / `em` 只改画出来的样子，不改排版。上下标
+//! （`sup` / `sub`）同理只挪绘制基线，`mark` 只加一层底色。
 //!
 //! 纯逻辑，宿主机用例 `scripts/browser-ua-selftest.rs` 编译的就是这份。
 
@@ -24,6 +25,13 @@ pub const UNDERLINE: u8 = 2;
 pub const STRIKE: u8 = 4;
 /// 斜体：`<i>` / `<em>` / `<cite>` / `<var>` / `<dfn>`。
 pub const ITALIC: u8 = 8;
+/// 上标：`<sup>`。字形整体抬到基线上方，字宽与折行宽度都不变
+/// （`x<sup>2</sup>` 里的 2 只是「抬起来」，不占更多格子）。
+pub const SUP: u8 = 16;
+/// 下标：`<sub>`。`H<sub>2</sub>O` 里的 2 落到基线下方。
+pub const SUB: u8 = 32;
+/// 荧光笔：`<mark>`。缺省样式给一段底色，让「这词被标出来了」一眼可见。
+pub const MARK: u8 = 64;
 
 /// 一个标签的缺省强调位。未知标签、关闭标签（调用方只传名字）、
 /// `bogus` 之类一律返回 0。
@@ -32,7 +40,7 @@ pub fn flags(name: &[u8]) -> u8 {
     if name.len() == 2 && (name[0] | 0x20) == b'h' && (b'1'..=b'6').contains(&name[1]) {
         return BOLD;
     }
-    const TABLE: [(&[u8], u8); 14] = [
+    const TABLE: [(&[u8], u8); 17] = [
         (b"b", BOLD),
         (b"strong", BOLD),
         (b"th", BOLD),
@@ -53,6 +61,13 @@ pub fn flags(name: &[u8]) -> u8 {
         (b"cite", ITALIC),
         (b"var", ITALIC),
         (b"dfn", ITALIC),
+        /* 上下标：脚注编号、幂次、化学式。以前 `<sup>`/`<sub>` 和正文同一
+         * 基线，`x²` 写成 `x2`、`H₂O` 写成 `H2O`，含义就变了。 */
+        (b"sup", SUP),
+        (b"sub", SUB),
+        /* `<mark>`：缺省样式是黄底黑字（「搜索命中」「重点」），由 browser
+         * 在画这一段时铺一层底色。 */
+        (b"mark", MARK),
     ];
     for (t, bits) in TABLE {
         if eq_ci(name, t) {

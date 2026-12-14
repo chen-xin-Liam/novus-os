@@ -163,6 +163,10 @@ struct CssStyle {
      * 这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
      * `wrap` 把它抄到行上，`draw` 换成像素偏移。 */
     align: u8,
+    /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
+     * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
+     * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
+    dy: i8,
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +215,7 @@ static mut PAGE_TLEN: usize = 0;
 impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   align: html_align::UNSET }
+                   align: html_align::UNSET, dy: 0 }
     }
 }
 
@@ -1092,6 +1096,27 @@ fn void_tag(name: &[u8]) -> bool {
         .iter().any(|t| tag_is(name, t))
 }
 
+/* 上下标只挪绘制基线。字形 12 px 高、行带 18 px：抬 4 px 后上沿还在上一行
+ * 字形下方，落 3 px 后下沿也没出自己这一行，相邻两行不会撞在一起。再大就
+ * 会看到上一行的下伸部压到这一行的上标上，再小则和正文基线看不出区别。 */
+const SUP_DY: i8 = -4;
+const SUB_DY: i8 = 3;
+/* `<mark>` 的缺省底色（浏览器那支荧光黄）。注意 0 在这个绘制层表示「没有
+ * 底色」，所以不能拿纯黑当底色——这条限制本来就在。 */
+const MARK_BG: u32 = 0xFFEB3B;
+
+/* `ui::px()` 的取整是 `(v*scale + 500) / 1000` 向零截断：`px(-4)` 在 100%
+ * 缩放下算成 `-3500/1000 = -3`，于是上标只抬 3 像素、和下标的下压正好抵消，
+ * 「抬 4 看」变成「抬 3」。这里先取绝对值算像素再取负，抬多少就真的是多少。 */
+fn dy_px(dy: i8) -> i16 {
+    let v = dy as i16;
+    if v < 0 {
+        -ui::px(-v)
+    } else {
+        ui::px(v)
+    }
+}
+
 fn effective_style(apply: bool) -> u8 {
     if !apply { return 0; }
     unsafe {
@@ -1135,6 +1160,19 @@ fn effective_style(apply: bool) -> u8 {
             }
             if ua & html_ua::ITALIC != 0 {
                 st.italic = true;
+            }
+            /* 上下标与荧光笔：`H<sub>2</sub>O`、`x<sup>2</sup>`、`<mark>` 命中词
+             * 以前和正文一模一样，化学式和幂次直接读错。上下标同时出现时以
+             * 抬升为准（正常页面不会把一个 sup 套进另一个 sub 里）。 */
+            if ua & html_ua::SUP != 0 {
+                st.dy = SUP_DY;
+            } else if ua & html_ua::SUB != 0 {
+                st.dy = SUB_DY;
+            }
+            /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
+             * 这里只在没人指定时补上 mark 的缺省黄。 */
+            if ua & html_ua::MARK != 0 && st.bg == 0 {
+                st.bg = MARK_BG;
             }
         }
         /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
@@ -1436,6 +1474,9 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         let piece = core::str::from_utf8(&t[run..i]).unwrap_or("");
         let st = style_of(sid);
         let x0 = x;
+        /* 上下标：这一段字的绘制基线整体上下挪，字宽与 x 前进量照旧，所以
+         * 抬起/压低的字仍然和前后文排在同一行里。 */
+        let by = y + dy_px(st.dy);
         let wid = ui::width(piece).max(0);
         if st.bg != 0 {
             w.fill(x0, y, wid, ui::px(15), st.bg);
@@ -1447,21 +1488,21 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         } else {
             ui::text()
         };
-        x = paint(w, x, y, color, piece, st.italic);
+        x = paint(w, x, by, color, piece, st.italic);
         if st.bold || li.is_some() {
             /* The face has no bold variant; a one-pixel second pass thickens
              * the strokes without changing the wrap measurements. An italic
              * run leans both passes by the same amount, so the thick stroke
              * keeps the lean instead of turning into a smeared shadow. */
-            paint(w, x0 + 1, y, color, piece, st.italic);
+            paint(w, x0 + 1, by, color, piece, st.italic);
         }
         if st.underline || li.is_some() {
-            w.fill(x0, y + ui::px(13), wid.max(1), 1, color);
+            w.fill(x0, by + ui::px(13), wid.max(1), 1, color);
         }
         if st.strike {
             /* 删除线横穿字腰：字形 12 px 高，画在正中偏上一点（6 px），
              * 和下划线（13 px）拉开，两个同时出现时看得出是两条。 */
-            w.fill(x0, y + ui::px(6), wid.max(1), 1, color);
+            w.fill(x0, by + ui::px(6), wid.max(1), 1, color);
         }
     }
 }

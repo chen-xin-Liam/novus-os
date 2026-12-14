@@ -40,6 +40,9 @@ fn main() {
     const U: u8 = html_ua::UNDERLINE;
     const S: u8 = html_ua::STRIKE;
     const I: u8 = html_ua::ITALIC;
+    const P: u8 = html_ua::SUP;
+    const S2: u8 = html_ua::SUB;
+    const M: u8 = html_ua::MARK;
 
     /* 粗体：语义标签就该粗。 */
     r.one("b", B);
@@ -85,6 +88,17 @@ fn main() {
     r.one("EM", I);
     r.one("Cite", I);
 
+    /* 上下标：脚注编号、幂次、化学式。`<sup>` 抬基线、`<sub>` 压基线，
+     * 两者不能混成一个位，否则 `H2O` 的 2 会往上跑。 */
+    r.one("sup", P);
+    r.one("sub", S2);
+    r.one("SUP", P);
+    r.one("Sub", S2);
+
+    /* 荧光笔：`<mark>` 要一段底色，否则「命中词」和正文没有区别。 */
+    r.one("mark", M);
+    r.one("MARK", M);
+
     /* 邻居：差一个字符的都不是。 */
     r.one("h7", 0);
     r.one("h0", 0);
@@ -101,6 +115,15 @@ fn main() {
     r.one("cites", 0);
     r.one("vary", 0);
     r.one("dfnx", 0);
+
+    /* 上下标的近邻：`supper`/`subs` 是别的词，`marquee` 是滚动字幕，
+     * `<mark>` 的底色不该糊到它上面。 */
+    r.one("supper", 0);
+    r.one("subs", 0);
+    r.one("su", 0);
+    r.one("sb", 0);
+    r.one("marker", 0);
+    r.one("marquee", 0);
 
     /* 普通标签、空标签、以及「看着强调其实不是」的。 */
     r.one("p", 0);
