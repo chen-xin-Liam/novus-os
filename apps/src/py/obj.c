@@ -213,6 +213,7 @@ PyObject *py_code_new(const uint8_t *bc, uint32_t bc_len,
     o->nnames      = nnames;
     o->nvarnames   = nvarnames;
     o->ncellvars   = 0;
+    o->nargs       = 0;
 
     uint8_t *p = (uint8_t *)(o + 1);
     if (bc_len && bc) {

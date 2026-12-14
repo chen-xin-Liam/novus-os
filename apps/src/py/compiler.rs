@@ -57,6 +57,10 @@ enum ConstVal {
     Int(i64),
     Float(f64),
     Str(*const u8, u16),
+    /// A nested code object: `def` bodies. Points into the arena at a blob in
+    /// the same layout as the module code object, so the VM can load it with
+    /// the same parser (recursively) and hand it to MAKE_FUNCTION.
+    Code(*const u8, u32),
 }
 
 impl ConstVal {
@@ -77,6 +81,7 @@ impl ConstVal {
                 }
                 true
             }
+            (ConstVal::Code(a, an), ConstVal::Code(b, bn)) => a == b && an == bn,
             _ => false,
         }
     }
@@ -90,8 +95,34 @@ struct Jump {
     target: u16,      /* absolute bytecode offset to jump to */
 }
 
+/// Byte-for-byte name comparison. Every identifier occurrence in the source is
+    /// its own slice of the input buffer, so two mentions of the same name never
+    /// share an address; pointer equality would treat them as different names.
+    fn name_eq(a: *const u8, alen: u16, b: *const u8, blen: u16) -> bool {
+        if a.is_null() || b.is_null() || alen != blen { return false; }
+        let mut i = 0usize;
+        while i < alen as usize {
+            if unsafe { core::ptr::read(a.add(i)) } != unsafe { core::ptr::read(b.add(i)) } {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
 pub struct Compiler<'a> {
-    arena: &'a mut Arena,
+    /// Raw pointer instead of `&'a mut Arena`: compiling the body of a `def`
+    /// needs a second compiler over the same arena while `self` is still
+    /// alive, which two mutable borrows cannot express.
+    arena: *mut Arena,
+    /// True while compiling a function body. Bound names then live in the
+    /// frame's `locals[]` (STORE_FAST) and every other name is a global, which
+    /// is CPython's rule — module scope keeps talking to the globals dict.
+    in_function: bool,
+    /// Positional parameter count of the code object being built; it goes into
+    /// the blob header so `py_call` can check `f(1, 2)` against `def f(a)`.
+    nargs: u16,
+    _lt: core::marker::PhantomData<&'a mut Arena>,
     bc: [u8; MAX_CODE_BYTES],
     bc_len: usize,
 
@@ -133,8 +164,12 @@ pub struct Compiler<'a> {
 
 impl<'a> Compiler<'a> {
     pub fn new(arena: &'a mut Arena) -> Compiler<'a> {
+        let p = arena as *mut Arena;
         Compiler {
-            arena,
+            arena: p,
+            in_function: false,
+            nargs: 0,
+            _lt: core::marker::PhantomData,
             bc: [0u8; MAX_CODE_BYTES],
             bc_len: 0,
             global_names: [core::ptr::null_mut(); MAX_VARNAMES],
@@ -158,6 +193,45 @@ impl<'a> Compiler<'a> {
             nblocks: 0,
             had_error: false,
         }
+    }
+
+    /// Second compiler over an arena that `self` already borrows. Used for the
+    /// body of a `def`, which needs its own bytecode, names and varnames.
+    unsafe fn new_nested(arena: *mut Arena) -> Compiler<'a> {
+        let mut c = Compiler {
+            arena,
+            in_function: true,
+            nargs: 0,
+            _lt: core::marker::PhantomData,
+            bc: [0u8; MAX_CODE_BYTES],
+            bc_len: 0,
+            global_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            global_lens: [0u16; MAX_VARNAMES],
+            n_globals: 0,
+            nonlocal_names: [core::ptr::null_mut(); MAX_VARNAMES],
+            nonlocal_lens: [0u16; MAX_VARNAMES],
+            n_nonlocals: 0,
+            varnames: [core::ptr::null_mut(); MAX_VARNAMES],
+            varname_lens: [0u16; MAX_VARNAMES],
+            n_varnames: 0,
+            names: [core::ptr::null_mut(); MAX_NAMES],
+            name_lens: [0u16; MAX_NAMES],
+            n_names: 0,
+            consts: [ConstVal::None; MAX_CONSTS],
+            n_consts: 0,
+            jumps: [Jump { bc_off: 0, target: 0 }; MAX_JUMPS],
+            n_jumps: 0,
+            loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0, blocks: 0 }; MAX_LOOPS],
+            n_loops: 0,
+            nblocks: 0,
+            had_error: false,
+        };
+        c.nblocks = 0;
+        c
+    }
+
+    fn arena_mut(&mut self) -> &mut Arena {
+        unsafe { &mut *self.arena }
     }
 
     pub fn reset(&mut self) {
@@ -199,16 +273,13 @@ impl<'a> Compiler<'a> {
                 self.add_name((*id).name, (*id).len);
             }
             AstKind::FunctionDef => {
+                /* The body is compiled by its own compiler (see
+                 * `compile_function_body`), so only the binding of the name is
+                 * visible here. Before this the enclosing scope also pulled in
+                 * the parameters as *its own* varnames and scanned the body for
+                 * names — one flat variable table shared by every function. */
                 let fd = node as *const FunctionDefNode;
                 self.add_name((*fd).name, (*fd).name_len);
-                for i in 0..(*fd).nargs as usize {
-                    let name = unsafe { *(*fd).args_names.add(i) };
-                    let len = unsafe { *(*fd).args_lens.add(i) };
-                    self.add_varname(name, len);
-                }
-                for i in 0..(*fd).nbody as usize {
-                    self.collect_scopes(unsafe { *(*fd).body.add(i) });
-                }
             }
             AstKind::ClassDef => {
                 let cd = node as *const ClassDefNode;
@@ -317,7 +388,9 @@ impl<'a> Compiler<'a> {
     }
     fn add_global(&mut self, p: *const u8, len: u16) {
         if p.is_null() { return; }
-        for i in 0..self.n_globals { if self.global_names[i] == p { return; } }
+        for i in 0..self.n_globals {
+            if name_eq(self.global_names[i], self.global_lens[i], p, len) { return; }
+        }
         if self.n_globals < MAX_VARNAMES {
             self.global_names[self.n_globals] = p;
             self.global_lens[self.n_globals] = len;
@@ -326,7 +399,9 @@ impl<'a> Compiler<'a> {
     }
     fn add_nonlocal(&mut self, p: *const u8, len: u16) {
         if p.is_null() { return; }
-        for i in 0..self.n_nonlocals { if self.nonlocal_names[i] == p { return; } }
+        for i in 0..self.n_nonlocals {
+            if name_eq(self.nonlocal_names[i], self.nonlocal_lens[i], p, len) { return; }
+        }
         if self.n_nonlocals < MAX_VARNAMES {
             self.nonlocal_names[self.n_nonlocals] = p;
             self.nonlocal_lens[self.n_nonlocals] = len;
@@ -335,13 +410,258 @@ impl<'a> Compiler<'a> {
     }
     fn add_varname(&mut self, p: *const u8, len: u16) {
         if p.is_null() { return; }
-        for i in 0..self.n_varnames { if self.varnames[i] == p { return; } }
+        for i in 0..self.n_varnames {
+            if name_eq(self.varnames[i], self.varname_lens[i], p, len) { return; }
+        }
         if self.n_varnames < MAX_VARNAMES {
             self.varnames[self.n_varnames] = p;
             self.varname_lens[self.n_varnames] = len;
             self.n_varnames += 1;
         }
     }
+    /* ================================================================
+     * Function scope (second pass — only for `def` bodies)
+     * ================================================================ */
+
+    /// Exact varname lookup. Names are compared by bytes, not by pointer: every
+    /// occurrence of an identifier in the source is its own `&src[a..b]` slice,
+    /// so the parameter `a` in `def f(a)` and the use of `a` inside the body are
+    /// different addresses holding the same text. Comparing pointers made every
+    /// parameter invisible to the body (it compiled to LOAD_GLOBAL and read the
+    /// module variable instead).
+    fn find_varname(&self, p: *const u8, len: u16) -> Option<u16> {
+        for i in 0..self.n_varnames {
+            if name_eq(self.varnames[i], self.varname_lens[i], p, len) { return Some(i as u16); }
+        }
+        None
+    }
+
+    /// Bind a name in the current function scope. `global x` wins, and a name
+    /// declared `nonlocal` also stays out of `locals[]`.
+    fn add_local(&mut self, p: *const u8, len: u16) {
+        if p.is_null() || self.is_global(p, len) || self.is_nonlocal(p, len) { return; }
+        self.add_varname(p, len);
+    }
+
+    /// Walk statements collecting `global` / `nonlocal` first, so a name is
+    /// never classified as a local just because the assignment came first.
+    unsafe fn collect_decls(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::TupleNode => {
+                let t = node as *const TupleNode;
+                for i in 0..unsafe { (*t).n } as usize {
+                    self.collect_decls(unsafe { *(*t).elts.add(i) });
+                }
+            }
+            AstKind::Global => {
+                let gn = node as *const GlobalNode;
+                for i in 0..(*gn).n as usize {
+                    self.add_global(unsafe { *(*gn).names.add(i) }, unsafe { *(*gn).lens.add(i) });
+                }
+            }
+            AstKind::Nonlocal => {
+                let nn = node as *const NonlocalNode;
+                for i in 0..(*nn).n as usize {
+                    self.add_nonlocal(unsafe { *(*nn).names.add(i) }, unsafe { *(*nn).lens.add(i) });
+                }
+            }
+            AstKind::FunctionDef => {}
+            AstKind::ClassDef => {}
+            AstKind::For => {
+                let f = node as *const ForNode;
+                for i in 0..(*f).nbody as usize { self.collect_decls(unsafe { *(*f).body.add(i) }); }
+                for i in 0..(*f).nor as usize { self.collect_decls(unsafe { *(*f).orelse.add(i) }); }
+            }
+            AstKind::While => {
+                let w = node as *const WhileNode;
+                for i in 0..(*w).nbody as usize { self.collect_decls(unsafe { *(*w).body.add(i) }); }
+                for i in 0..(*w).nor as usize { self.collect_decls(unsafe { *(*w).orelse.add(i) }); }
+            }
+            AstKind::If => {
+                let i2 = node as *const IfNode;
+                for i in 0..(*i2).nbody as usize { self.collect_decls(unsafe { *(*i2).body.add(i) }); }
+                for i in 0..(*i2).nor as usize { self.collect_decls(unsafe { *(*i2).orelse.add(i) }); }
+            }
+            AstKind::Try => {
+                let t = node as *const TryNode;
+                for i in 0..(*t).nbody as usize { self.collect_decls(unsafe { *(*t).body.add(i) }); }
+                for i in 0..(*t).orelse as usize { self.collect_decls(unsafe { *(*t).orelse.add(i) }); }
+                for i in 0..(*t).nfin as usize { self.collect_decls(unsafe { *(*t).finally.add(i) }); }
+                for i in 0..(*t).nexcepts as usize {
+                    let ec = unsafe { (*t).excepts.add(i) };
+                    for j in 0..unsafe { (*ec).nbody } as usize {
+                        self.collect_decls(unsafe { *(*ec).body.add(j) });
+                    }
+                }
+            }
+            AstKind::With => {
+                let w = node as *const WithNode;
+                for i in 0..(*w).nbody as usize { self.collect_decls(unsafe { *(*w).body.add(i) }); }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collect every name *bound* in this function body: assignments, loop and
+    /// with targets, `except ... as e`, nested `def`/`class`, imports. These
+    /// become `locals[]` slots; everything else stays a global reference.
+    unsafe fn collect_locals(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::TupleNode => {
+                let t = node as *const TupleNode;
+                for i in 0..unsafe { (*t).n } as usize {
+                    self.collect_locals(unsafe { *(*t).elts.add(i) });
+                }
+            }
+            AstKind::Assign => {
+                let a = node as *const AssignNode;
+                for i in 0..(*a).ntargets as usize {
+                    self.collect_bind_target(unsafe { *(*a).targets.add(i) });
+                }
+            }
+            AstKind::AugAssign => {
+                let a = node as *const AugAssignNode;
+                self.collect_bind_target((*a).target);
+            }
+            AstKind::Delete => {
+                let d = node as *const DeleteNode;
+                for i in 0..(*d).n as usize {
+                    self.collect_bind_target(unsafe { *(*d).targets.add(i) });
+                }
+            }
+            AstKind::For => {
+                let f = node as *const ForNode;
+                self.collect_bind_target((*f).target);
+                for i in 0..(*f).nbody as usize { self.collect_locals(unsafe { *(*f).body.add(i) }); }
+                for i in 0..(*f).nor as usize { self.collect_locals(unsafe { *(*f).orelse.add(i) }); }
+            }
+            AstKind::While => {
+                let w = node as *const WhileNode;
+                for i in 0..(*w).nbody as usize { self.collect_locals(unsafe { *(*w).body.add(i) }); }
+                for i in 0..(*w).nor as usize { self.collect_locals(unsafe { *(*w).orelse.add(i) }); }
+            }
+            AstKind::If => {
+                let i2 = node as *const IfNode;
+                for i in 0..(*i2).nbody as usize { self.collect_locals(unsafe { *(*i2).body.add(i) }); }
+                for i in 0..(*i2).nor as usize { self.collect_locals(unsafe { *(*i2).orelse.add(i) }); }
+            }
+            AstKind::Try => {
+                let t = node as *const TryNode;
+                for i in 0..(*t).nbody as usize { self.collect_locals(unsafe { *(*t).body.add(i) }); }
+                for i in 0..(*t).orelse as usize { self.collect_locals(unsafe { *(*t).orelse.add(i) }); }
+                for i in 0..(*t).nfin as usize { self.collect_locals(unsafe { *(*t).finally.add(i) }); }
+                for i in 0..(*t).nexcepts as usize {
+                    let ec = unsafe { (*t).excepts.add(i) };
+                    /* `except E as e:` binds e for the handler, and CPython
+                     * keeps that binding for the whole function. */
+                    if !unsafe { (*ec).as_name }.is_null() {
+                        self.add_local(unsafe { (*ec).as_name }, unsafe { (*ec).as_len });
+                    }
+                    for j in 0..unsafe { (*ec).nbody } as usize {
+                        self.collect_locals(unsafe { *(*ec).body.add(j) });
+                    }
+                }
+            }
+            AstKind::With => {
+                let w = node as *const WithNode;
+                for i in 0..(*w).nitems as usize {
+                    let it = unsafe { (*w).items.add(i) };
+                    let var = unsafe { (*it).var };
+                    if !var.is_null() { self.collect_bind_target(var); }
+                }
+                for i in 0..(*w).nbody as usize { self.collect_locals(unsafe { *(*w).body.add(i) }); }
+            }
+            AstKind::FunctionDef => {
+                let fd = node as *const FunctionDefNode;
+                self.add_local((*fd).name, (*fd).name_len);
+            }
+            AstKind::ClassDef => {
+                let cd = node as *const ClassDefNode;
+                self.add_local((*cd).name, (*cd).name_len);
+            }
+            AstKind::Import => {
+                let im = node as *const ImportNode;
+                for i in 0..(*im).n as usize {
+                    let as_name = unsafe { *(*im).as_names.add(i) };
+                    if !as_name.is_null() {
+                        self.add_local(as_name, unsafe { *(*im).as_lens.add(i) });
+                    }
+                }
+            }
+            AstKind::ImportFrom => {
+                let im = node as *const ImportFromNode;
+                for i in 0..(*im).n as usize {
+                    let name = unsafe { *(*im).names.add(i) };
+                    let len = unsafe { *(*im).name_lens.add(i) };
+                    self.add_local(name, len);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Store/delete target → the names it binds (`a`, `(a, b)`, `[a, *b]`).
+    unsafe fn collect_bind_target(&mut self, node: *mut u8) {
+        if node.is_null() { return; }
+        let kind = unsafe { kind_of(node) };
+        match kind {
+            AstKind::Identifier => {
+                let id = node as *const IdentifierNode;
+                self.add_local((*id).name, (*id).len);
+            }
+            AstKind::TupleNode | AstKind::ListNode => {
+                let t = node as *const TupleNode;
+                for i in 0..unsafe { (*t).n } as usize {
+                    self.collect_bind_target(unsafe { *(*t).elts.add(i) });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Compile a `def` body into its own code object and return it as a
+    /// constant. The parameters occupy `locals[0..n]` in source order, which is
+    /// exactly where `py_call` copies the argument values.
+    unsafe fn compile_function_body(&mut self, fd: *const FunctionDefNode) -> ConstVal {
+        let mut sub = unsafe { Compiler::new_nested(self.arena) };
+        sub.in_function = true;
+        sub.nargs = unsafe { (*fd).nargs };
+        for i in 0..self.nargs_of(fd) {
+            let name = unsafe { *(*fd).args_names.add(i) };
+            let len = unsafe { *(*fd).args_lens.add(i) };
+            sub.add_local(name, len);
+        }
+        for i in 0..unsafe { (*fd).nbody } as usize {
+            sub.collect_decls(unsafe { *(*fd).body.add(i) });
+        }
+        for i in 0..unsafe { (*fd).nbody } as usize {
+            sub.collect_locals(unsafe { *(*fd).body.add(i) });
+        }
+        for i in 0..unsafe { (*fd).nbody } as usize {
+            sub.compile_stmt(unsafe { *(*fd).body.add(i) });
+        }
+        /* Falling off the end of a function returns None. */
+        let none = sub.add_const(ConstVal::None);
+        sub.emit(OP_LOAD_CONST, none);
+        sub.emit(OP_RETURN_VALUE, 0);
+        sub.fixup_jumps();
+        let total = sub.blob_len() as u32;
+        let code = sub.build_code_obj();
+        if code.is_null() || sub.had_error {
+            self.had_error = true;
+            return ConstVal::None;
+        }
+        ConstVal::Code(code as *const u8, total)
+    }
+
+    fn nargs_of(&self, fd: *const FunctionDefNode) -> usize {
+        unsafe { (*fd).nargs as usize }
+    }
+
     fn name_index(&self, p: *const u8) -> u16 {
         for i in 0..self.n_names { if self.names[i] == p { return i as u16; } }
         0
@@ -365,12 +685,16 @@ impl<'a> Compiler<'a> {
         for i in 0..self.n_varnames { if self.varnames[i] == p { return i as u16; } }
         0
     }
-    fn is_global(&self, p: *const u8) -> bool {
-        for i in 0..self.n_globals { if self.global_names[i] == p { return true; } }
+    fn is_global(&self, p: *const u8, len: u16) -> bool {
+        for i in 0..self.n_globals {
+            if name_eq(self.global_names[i], self.global_lens[i], p, len) { return true; }
+        }
         false
     }
-    fn is_nonlocal(&self, p: *const u8) -> bool {
-        for i in 0..self.n_nonlocals { if self.nonlocal_names[i] == p { return true; } }
+    fn is_nonlocal(&self, p: *const u8, len: u16) -> bool {
+        for i in 0..self.n_nonlocals {
+            if name_eq(self.nonlocal_names[i], self.nonlocal_lens[i], p, len) { return true; }
+        }
         false
     }
 
@@ -558,9 +882,20 @@ impl<'a> Compiler<'a> {
             }
             AstKind::FunctionDef => {
                 let fd = node as *const FunctionDefNode;
-                self.emit(OP_LOAD_CONST, 0);  /* placeholder */
+                /* `def` used to emit `LOAD_CONST 0` (None) + MAKE_FUNCTION, so
+                 * the "function" carried no code at all and calling it fell
+                 * into a frame with a NULL code pointer. The body is compiled
+                 * into a nested code object and shipped as a constant. */
+                if unsafe { (*fd).is_async } != 0 {
+                    /* async def needs a coroutine object; refuse loudly instead
+                     * of making a plain function that ignores `await`. */
+                    self.had_error = true;
+                }
+                let konst = self.compile_function_body(fd);
+                let idx = self.add_const(konst);
+                self.emit(OP_LOAD_CONST, idx);
                 self.emit(OP_MAKE_FUNCTION, 0);
-                let target = self.mk_id_ptr((*fd).name, (*fd).name_len);
+                let target = self.mk_id_ptr(unsafe { (*fd).name }, unsafe { (*fd).name_len });
                 self.compile_store(target);
             }
             AstKind::ClassDef => {
@@ -825,15 +1160,17 @@ impl<'a> Compiler<'a> {
                 let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
-                if self.is_global(name) { self.emit(OP_LOAD_GLOBAL, self.name_index(name)); }
-                else if self.is_nonlocal(name) { self.emit(OP_LOAD_DEREF, 0); }
-                else {
-                    let idx = self.varname_index(name);
-                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
-                        self.emit(OP_LOAD_FAST, idx);
-                    } else {
-                        self.emit(OP_LOAD_NAME, self.name_index(name));
-                    }
+                if self.is_global(name, (*id).len) { self.emit(OP_LOAD_GLOBAL, self.name_index(name)); }
+                else if self.is_nonlocal(name, (*id).len) { self.emit(OP_LOAD_DEREF, 0); }
+                else if let Some(idx) = self.find_varname(name, (*id).len) {
+                    self.emit(OP_LOAD_FAST, idx);
+                } else if self.in_function {
+                    /* Not bound in this function → globals dict, then builtins.
+                     * LOAD_NAME would have been silently "correct" only as long
+                     * as locals were never consulted by name. */
+                    self.emit(OP_LOAD_GLOBAL, self.name_index(name));
+                } else {
+                    self.emit(OP_LOAD_NAME, self.name_index(name));
                 }
             }
             AstKind::BinOp => {
@@ -914,15 +1251,14 @@ impl<'a> Compiler<'a> {
                 let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
-                if self.is_global(name) { self.emit(OP_STORE_GLOBAL, self.name_index(name)); }
-                else if self.is_nonlocal(name) { self.emit(OP_STORE_DEREF, 0); }
-                else {
-                    let idx = self.varname_index(name);
-                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
-                        self.emit(OP_STORE_FAST, idx);
-                    } else {
-                        self.emit(OP_STORE_NAME, self.name_index(name));
-                    }
+                if self.is_global(name, (*id).len) { self.emit(OP_STORE_GLOBAL, self.name_index(name)); }
+                else if self.is_nonlocal(name, (*id).len) { self.emit(OP_STORE_DEREF, 0); }
+                else if let Some(idx) = self.find_varname(name, (*id).len) {
+                    self.emit(OP_STORE_FAST, idx);
+                } else if self.in_function {
+                    self.emit(OP_STORE_GLOBAL, self.name_index(name));
+                } else {
+                    self.emit(OP_STORE_NAME, self.name_index(name));
                 }
             }
             AstKind::Attribute => {
@@ -957,14 +1293,13 @@ impl<'a> Compiler<'a> {
                 let id = node as *const IdentifierNode;
                 let name = (*id).name;
                 self.add_name(name, (*id).len);
-                if self.is_global(name) { self.emit(OP_DELETE_GLOBAL, self.name_index(name)); }
-                else {
-                    let idx = self.varname_index(name);
-                    if self.n_varnames > 0 && (idx > 0 || self.varnames[0] == name) {
-                        self.emit(OP_DELETE_FAST, idx);
-                    } else {
-                        self.emit(OP_DELETE_NAME, self.name_index(name));
-                    }
+                if self.is_global(name, (*id).len) { self.emit(OP_DELETE_GLOBAL, self.name_index(name)); }
+                else if let Some(idx) = self.find_varname(name, (*id).len) {
+                    self.emit(OP_DELETE_FAST, idx);
+                } else if self.in_function {
+                    self.emit(OP_DELETE_GLOBAL, self.name_index(name));
+                } else {
+                    self.emit(OP_DELETE_NAME, self.name_index(name));
                 }
             }
             AstKind::Attribute => {
@@ -985,7 +1320,7 @@ impl<'a> Compiler<'a> {
     /* ---- synthetic AST construction helpers (used during compile) ---- */
 
     unsafe fn mk_id_ptr(&mut self, name: *const u8, len: u16) -> *mut u8 {
-        let p = self.arena.alloc_t::<IdentifierNode>();
+        let p = self.arena_mut().alloc_t::<IdentifierNode>();
         if p.is_null() { return core::ptr::null_mut(); }
         unsafe {
             (*p).head.kind = AstKind::Identifier;
@@ -1003,7 +1338,7 @@ impl<'a> Compiler<'a> {
         let varnames_size = self.n_varnames * (core::mem::size_of::<*const u8>() + core::mem::size_of::<u16>());
         let consts_size = self.consts_len();
         let total = header_size + self.bc_len + consts_size + names_size + varnames_size;
-        let p = self.arena.alloc(total, 8);
+        let p = self.arena_mut().alloc(total, 8);
         if p.is_null() { return core::ptr::null_mut(); }
         unsafe {
             let mut cur = p as *mut u8;
@@ -1019,14 +1354,19 @@ impl<'a> Compiler<'a> {
             let nv = self.n_varnames as u16;
             core::ptr::copy_nonoverlapping(&nv as *const u16 as *const u8, cur, 2);
             cur = cur.add(2);
-            let zero: u16 = 0;
-            core::ptr::copy_nonoverlapping(&zero as *const u16 as *const u8, cur, 2);
+            /* Header slot 5 used to be padding. It is now the positional
+             * parameter count, so `py_call` can reject `f(1, 2)` for
+             * `def f(a)` instead of quietly binding one local and returning a
+             * value computed from a NULL. */
+            let na = self.nargs;
+            core::ptr::copy_nonoverlapping(&na as *const u16 as *const u8, cur, 2);
             cur = cur.add(2);
             core::ptr::copy_nonoverlapping(self.bc.as_ptr(), cur, self.bc_len);
             cur = cur.add(self.bc_len);
             /* Constant table: one tag byte per entry, then its payload.
              *   0 = None, 1 = False, 2 = True, 3 = i64, 4 = f64,
-             *   5 = str (u16 length + bytes) */
+             *   5 = str (u16 length + bytes),
+             *   6 = nested code object (u32 blob length + the same layout) */
             for i in 0..self.n_consts {
                 match self.consts[i] {
                     ConstVal::None => { *cur = 0; cur = cur.add(1); }
@@ -1048,6 +1388,15 @@ impl<'a> Compiler<'a> {
                         cur = cur.add(2);
                         if !data.is_null() && len > 0 {
                             core::ptr::copy_nonoverlapping(data, cur, len as usize);
+                        }
+                        cur = cur.add(len as usize);
+                    }
+                    ConstVal::Code(code, len) => {
+                        *cur = 6; cur = cur.add(1);
+                        core::ptr::copy_nonoverlapping(&len as *const u32 as *const u8, cur, 4);
+                        cur = cur.add(4);
+                        if !code.is_null() && len > 0 {
+                            core::ptr::copy_nonoverlapping(code, cur, len as usize);
                         }
                         cur = cur.add(len as usize);
                     }
@@ -1093,6 +1442,7 @@ impl<'a> Compiler<'a> {
                 ConstVal::None | ConstVal::Bool(_) => 1,
                 ConstVal::Int(_) | ConstVal::Float(_) => 9,
                 ConstVal::Str(_, len) => 3 + len as usize,
+                ConstVal::Code(_, len) => 5 + len as usize,
             };
         }
         n

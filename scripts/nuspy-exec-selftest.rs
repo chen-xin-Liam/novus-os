@@ -134,6 +134,91 @@ const CASES: &[Case] = &[
         src: "i = 0\nwhile 1:\n    i += 1\n    try:\n        if i > 2:\n            break\n        print(i)\n    except:\n        print('x')\nprint(i)",
         expect: "1\n2\n3\n",
     },
+    /* `def` 以前只是个占位：编译成 `LOAD_CONST 0`（None）+ MAKE_FUNCTION，
+     * 函数对象里根本没有 code，调用它等于让 VM 带着 NULL code 建帧。 */
+    Case {
+        name: "def_return",
+        src: "def add(a, b):\n    return a + b\nprint(add(2, 3))",
+        expect: "5\n",
+    },
+    Case {
+        name: "def_no_args",
+        src: "def greet():\n    print('hi')\ngreet()",
+        expect: "hi\n",
+    },
+    Case {
+        name: "def_implicit_none",
+        src: "def f():\n    pass\nprint(f())",
+        expect: "None\n",
+    },
+    /* Locals must not leak into the module namespace: `x` inside the function
+     * is a different variable from the module-level `x`. */
+    Case {
+        name: "def_local_shadow",
+        src: "x = 1\ndef f():\n    x = 2\n    return x\nprint(f(), x)",
+        expect: "2 1\n",
+    },
+    Case {
+        name: "def_param_shadow",
+        src: "def f(x):\n    x = x + 1\n    return x\nprint(f(1))",
+        expect: "2\n",
+    },
+    Case {
+        name: "def_recursion",
+        src: "def fact(n):\n    if n <= 1:\n        return 1\n    return n * fact(n - 1)\nprint(fact(5))",
+        expect: "120\n",
+    },
+    Case {
+        name: "def_loop_local",
+        src: "def total(n):\n    s = 0\n    for i in range(1, n + 1):\n        s += i\n    return s\nprint(total(4))",
+        expect: "10\n",
+    },
+    Case {
+        name: "def_early_return",
+        src: "def first_even(l):\n    for v in l:\n        if v % 2 == 0:\n            return v\n    return -1\nprint(first_even([1, 3, 4, 6]))",
+        expect: "4\n",
+    },
+    Case {
+        name: "def_global_decl",
+        src: "g = 0\ndef bump():\n    global g\n    g += 1\nbump()\nbump()\nprint(g)",
+        expect: "2\n",
+    },
+    Case {
+        name: "def_calls_def",
+        src: "def sq(x):\n    return x * x\ndef sum_sq(a, b):\n    return sq(a) + sq(b)\nprint(sum_sq(3, 4))",
+        expect: "25\n",
+    },
+    Case {
+        name: "def_nested",
+        src: "def outer():\n    def inner(x):\n        return x + 1\n    return inner(2)\nprint(outer())",
+        expect: "3\n",
+    },
+    Case {
+        name: "def_while_break",
+        src: "def first_above(limit):\n    i = 0\n    while 1:\n        i += 1\n        if i * i > limit:\n            break\n    return i\nprint(first_above(10))",
+        expect: "4\n",
+    },
+    Case {
+        name: "def_return_in_try",
+        src: "def f():\n    try:\n        raise ValueError('bad')\n    except ValueError:\n        return 'caught'\nprint(f())",
+        expect: "caught\n",
+    },
+    Case {
+        name: "def_print_then_return",
+        src: "def show(a, b):\n    print(a, b)\n    return a + b\nr = show(1, 2)\nprint(r)",
+        expect: "1 2\n3\n",
+    },
+    /* 参数个数不匹配必须报 TypeError，而不是把多的参数丢掉、少的留成 NULL。 */
+    Case {
+        name: "def_arity_error",
+        src: "def f(a):\n    return a\ntry:\n    print(f(1, 2))\nexcept TypeError:\n    print('arity')",
+        expect: "arity\n",
+    },
+    Case {
+        name: "def_return_list",
+        src: "def pair():\n    return [1, 2]\nl = pair()\nprint(l[0], l[1])",
+        expect: "1 2\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
@@ -341,6 +426,62 @@ fn main() {
             }
         }
         None => { checks += 1; fails += 1; std::println!("FAIL try shape: compile"); }
+    }
+
+    /* `def` 形状：模块常量表里必须有一个 tag 6（嵌套 code）常量，它的尾部
+     * 三个字节必须是 LOAD_CONST / MAKE_FUNCTION / STORE，而且嵌套 blob 的头部
+     * 必须把参数个数写进第 5 个 u16（py_call 靠它校验实参数量）。 */
+    const MAKE_FUNCTION: u8 = 0x35;
+    match compile("def f(a):\n    return a\nprint(f(1))") {
+        Some((blob, _)) => {
+            checks += 1;
+            let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+            let nconsts = u16::from_le_bytes([blob[4], blob[5]]) as usize;
+            let mut p = 12 + bc_len;
+            let mut code_tag_at: Option<usize> = None;
+            for i in 0..nconsts {
+                let tag = blob[p];
+                match tag {
+                    0 | 1 | 2 => p += 1,
+                    3 | 4 => p += 9,
+                    5 => {
+                        let l = u16::from_le_bytes([blob[p + 1], blob[p + 2]]) as usize;
+                        p += 3 + l;
+                    }
+                    6 => {
+                        code_tag_at = Some(p);
+                        let l =
+                            u32::from_le_bytes([blob[p + 1], blob[p + 2], blob[p + 3], blob[p + 4]])
+                                as usize;
+                        p += 5 + l;
+                    }
+                    _ => { p = 0; break; }
+                }
+                let _ = i;
+            }
+            let ok_tag = p != 0 && code_tag_at.is_some();
+            let ok_nargs = code_tag_at.map_or(false, |at| {
+                let l = u32::from_le_bytes([blob[at + 1], blob[at + 2], blob[at + 3], blob[at + 4]])
+                    as usize;
+                let sub = &blob[at + 5..at + 5 + l];
+                l >= 12 && u16::from_le_bytes([sub[10], sub[11]]) == 1
+            });
+            let ok_call = {
+                let n = blob.len();
+                n >= 3 && blob[12 + bc_len - 9] == MAKE_FUNCTION || {
+                    /* the def is the first statement: LOAD_CONST, MAKE_FUNCTION, STORE */
+                    bc_len >= 9 && blob[12 + 3] == MAKE_FUNCTION
+                }
+            };
+            if !(ok_tag && ok_nargs && ok_call) {
+                fails += 1;
+                std::println!(
+                    "FAIL def shape: tag_at {:?} nargs {} call {}",
+                    code_tag_at, ok_nargs, ok_call
+                );
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL def shape: compile"); }
     }
 
     std::println!("{} cases generated, {} checks, {} failures", CASES.len(), checks, fails);

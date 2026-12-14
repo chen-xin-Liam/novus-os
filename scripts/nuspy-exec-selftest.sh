@@ -37,6 +37,20 @@
 #   按类名/基类链匹配（支持 tuple），py_call 对异常类构造 PyException，
 #   break/continue 离开 try 时补 POP_FINALLY（否则下游异常跳回旧 handler）。
 #
+# 第 189 批补上函数这一层（此前 `def` 只是个「看起来能跑」的空壳）：
+#   * parse_function_def_raw() / parse_class_def() 从不消费签名后的 ':'，裸
+#     `def f(): pass` 靠 resync() 吃掉头行才对上 INDENT，suite 的 indented
+#     标志为假 → 收尾的 DEDENT 没人消费 → 模块循环撞 DEDENT → resync() 把
+#     后面整个文件扔掉（实测 def 之后那行 print 完全消失）；
+#   * compile_stmt 的 FunctionDef 分支发的是 LOAD_CONST None + MAKE_FUNCTION，
+#     函数对象的 code 是 NULL，一调用就拿 NULL code 建帧；
+#   * 所以常量表新增 tag 6 = 嵌套 code（u32 长度 + 同布局子 blob），头里第 5
+#     个 u16（原 padding）改写成参数个数 nargs，供 py_call 校验实参个数；
+#   * VM 端把 py_vm_exec_blob 拆出递归 code_from_blob()（深度上限 8）；
+#   * 名字查找原本全是指针比较（源码里同一个名字每次出现都是独立切片，地址
+#     必然不同），函数参数对函数体不可见 —— 改为按内容比较，并补上
+#     in_function 语义：函数体内未绑定的名字走 LOAD_GLOBAL/STORE_GLOBAL。
+#
 # The test builds one blob per source snippet, runs it on the host build of the
 # VM and compares the captured print() output with the expected text.
 set -euo pipefail

@@ -322,6 +322,16 @@ impl<'a> Parser<'a> {
             let _ = self.parse_expr();
         }
 
+        /* The ':' after the signature was never consumed. It did not show up in
+         * a bare `def f(): pass` because parse_suite() then saw ':' instead of
+         * the NEWLINE/INDENT pair, mis-parsed it, and resync() happened to skip
+         * the rest of the header line and swallow the INDENT, so the body still
+         * came out. The collateral damage was everything after the `def`: the
+         * suite never saw a real INDENT (so `indented` stayed false and the
+         * closing DEDENT was left in the stream), the module loop then hit that
+         * DEDENT, failed to parse a statement and resync() threw away the rest
+         * of the file — `def f(): ...` followed by `print(f())` printed nothing. */
+        self.expect_punct(b':');
         self.expect_newline();
         let body = self.parse_suite();
 
@@ -368,6 +378,9 @@ impl<'a> Parser<'a> {
             }
         }
 
+        /* Same missing ':' as `def` — the class body only parsed by resync luck and
+         * the statement after the class was dropped. */
+        self.expect_punct(b':');
         self.expect_newline();
         let body = self.parse_suite();
 

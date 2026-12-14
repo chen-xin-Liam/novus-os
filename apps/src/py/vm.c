@@ -701,7 +701,21 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
 
     if (func->kind == PY_FUNCTION) {
         PyFunction *fn = (PyFunction *)func;
-        PyFrame *f = vm_make_frame((PyCode *)fn->code, fn->globals, g_default_builtins);
+        PyCode *callee = (PyCode *)fn->code;
+        if (!callee || callee->ob.kind != PY_CODE) {
+            g_last_exception = 0;
+            return py_none();
+        }
+        /* Argument count is part of the contract: without this check a call
+         * with too few values left the missing locals NULL (read back as a
+         * NULL dereference) and extra ones were silently dropped. */
+        if (nargs != callee->nargs || nargs > PY_LOCAL_SIZE) {
+            PyObject *cls = py_dict_get((PyDict *)g_default_builtins,
+                                        (PyObject *)py_str_new((const uint8_t *)"TypeError", 9));
+            g_last_exception = cls ? py_exception_new((PyClass *)cls, py_tuple_new(0, 0)) : 0;
+            return 0;
+        }
+        PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
         if (!f) return 0;
         /* Copy args into locals (varnames[0..nargs-1] are the params) */
         for (uint16_t i = 0; i < nargs && i < PY_LOCAL_SIZE; i++) {
@@ -729,6 +743,18 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
 /* -------------------------------------------------------------------------
  * Main interpreter loop — operates on a single PyFrame
  * ------------------------------------------------------------------------- */
+
+/* Raise a builtin exception by name in the current frame. Used by the paths
+ * that used to either push a NULL onto the operand stack (and take the next
+ * operation down with a wild pointer) or silently return None. */
+static void vm_raise_builtin(PyFrame *f, const char *name, uint16_t len) {
+    PyObject *cls = py_dict_get((PyDict *)f->builtins,
+                                (PyObject *)py_str_new((const uint8_t *)name, len));
+    if (!cls) cls = py_dict_get((PyDict *)f->builtins,
+                                (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12));
+    if (!cls) return;
+    f->exc = py_exception_new((PyClass *)cls, py_tuple_new(0, 0));
+}
 
 static int32_t py_vm_run_frame(PyFrame *f) {
     while (1) {
@@ -764,7 +790,13 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
 
-        case OP_LOAD_FAST:    vm_push(f, f->locals[arg]); break;
+        /* Reading an unassigned local used to push NULL (arena zero) and the next
+ * opcode dereferenced it. CPython raises UnboundLocalError; a bare NameError
+ * carries the same meaning here. */
+        case OP_LOAD_FAST:
+            if (!f->locals[arg]) { vm_raise_builtin(f, "NameError", 9); break; }
+            vm_push(f, f->locals[arg]);
+            break;
         case OP_STORE_FAST:   f->locals[arg] = vm_pop(f); break;
         case OP_DELETE_FAST:  f->locals[arg] = 0; break;
 
@@ -1013,10 +1045,14 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
 
         case OP_MAKE_FUNCTION: {
-            /* stack: [code] [globals] ...? Actually CPython pushes the
-             * function code, MAKE_FUNCTION creates the function object and
-             * discards code, keeping globals from the frame. */
+            /* stack: [code] → [function]. Used to be handed whatever
+             * LOAD_CONST produced — for a `def` that was None, so every
+             * function object carried a NULL code pointer. */
             PyObject *code_obj = vm_pop(f);
+            if (!code_obj || code_obj->kind != PY_CODE) {
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
             PyObject *func = py_function_new((PyCode *)code_obj, f->globals);
             vm_push(f, func);
             break;
@@ -1174,6 +1210,7 @@ int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {
     code->nnames     = 0;
     code->nvarnames  = 0;
     code->ncellvars  = 0;
+    code->nargs      = 0;
     /* Copy bytecode */
     uint8_t *dst = (uint8_t *)(code + 1);
     for (uint32_t i = 0; i < bc_len; i++) dst[i] = bc[i];
@@ -1234,6 +1271,14 @@ static uint32_t consts_span(const uint8_t *p, const uint8_t *end, uint16_t ncons
             cur += l;
             break;
         }
+        case 6: {   /* nested code object: u32 byte length + the same layout */
+            if (cur + 4 > end) return 0;
+            uint32_t l = rd_u32(cur);
+            cur += 4;
+            if (cur + l > end) return 0;
+            cur += l;
+            break;
+        }
         default: return 0;
         }
     }
@@ -1253,35 +1298,40 @@ static uint32_t text_table_span(const uint8_t *p, const uint8_t *end, uint16_t c
     return (uint32_t)(cur - p);
 }
 
-int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *globals) {
-    if (!blob || blob_len < 12) return -1;
+/* Build a PyCode from one serialised code object. `def` bodies are shipped as
+ * nested blobs inside their parent's constant table (tag 6), so this is called
+ * recursively — `depth` keeps a hostile/corrupt blob from recursing forever. */
+static PyCode *code_from_blob(const uint8_t *blob, uint32_t blob_len, int depth) {
+    if (!blob || blob_len < 12 || depth > 8) return 0;
     uint32_t bc_len   = rd_u32(blob);
     uint16_t nconsts  = rd_u16(blob + 4);
     uint16_t nnames   = rd_u16(blob + 6);
     uint16_t nvarnames= rd_u16(blob + 8);
+    uint16_t nargs    = rd_u16(blob + 10);
 
     const uint8_t *end = blob + blob_len;
     const uint8_t *const_tab = blob + 12 + bc_len;
-    if (const_tab > end) return -1;
+    if (const_tab > end) return 0;
     uint32_t consts_bytes = consts_span(const_tab, end, nconsts);
-    if (nconsts && consts_bytes == 0) return -1;
+    if (nconsts && consts_bytes == 0) return 0;
     const uint8_t *name_tab = const_tab + consts_bytes;
     uint32_t names_bytes = text_table_span(name_tab, end, nnames);
-    if (nnames && names_bytes == 0) return -1;
+    if (nnames && names_bytes == 0) return 0;
     const uint8_t *var_tab = name_tab + names_bytes;
     uint32_t vars_bytes = text_table_span(var_tab, end, nvarnames);
-    if (nvarnames && vars_bytes == 0) return -1;
+    if (nvarnames && vars_bytes == 0) return 0;
     (void)vars_bytes;
 
     uint32_t slots = (uint32_t)nconsts + nnames + nvarnames;
     PyCode *code = (PyCode *)py_arena_alloc(sizeof(PyCode) + bc_len + slots * sizeof(PyObject *), 8);
-    if (!code) return -1;
+    if (!code) return 0;
     code->ob.kind   = PY_CODE;
     code->bc_len    = bc_len;
     code->nconsts   = nconsts;
     code->nnames    = nnames;
     code->nvarnames = nvarnames;
     code->ncellvars = 0;
+    code->nargs     = nargs;
 
     uint8_t *bc_dst = (uint8_t *)(code + 1);
     for (uint32_t i = 0; i < bc_len; i++) bc_dst[i] = blob[12 + i];
@@ -1318,9 +1368,17 @@ int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *global
             cur += l;
             break;
         }
-        default: return -1;
+        case 6: {
+            uint32_t l = rd_u32(cur);
+            cur += 4;
+            PyCode *sub = code_from_blob(cur, l, depth + 1);
+            cur += l;
+            o = (PyObject *)sub;
+            break;
         }
-        if (!o) return -1;
+        default: return 0;
+        }
+        if (!o) return 0;
         cst[i] = o;
     }
 
@@ -1331,7 +1389,7 @@ int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *global
         cur += 2;
         nms[i] = py_str_new(cur, l);
         cur += l;
-        if (!nms[i]) return -1;
+        if (!nms[i]) return 0;
     }
     PyObject **vns = code_get_varnames(code);
     cur = var_tab;
@@ -1340,8 +1398,14 @@ int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *global
         cur += 2;
         vns[i] = py_str_new(cur, l);
         cur += l;
-        if (!vns[i]) return -1;
+        if (!vns[i]) return 0;
     }
+    return code;
+}
+
+int32_t py_vm_exec_blob(const uint8_t *blob, uint32_t blob_len, PyObject *globals) {
+    PyCode *code = code_from_blob(blob, blob_len, 0);
+    if (!code) return -1;
 
     PyObject *g = globals ? globals : g_default_globals;
     PyFrame *f = vm_make_frame(code, g, g_default_builtins);
