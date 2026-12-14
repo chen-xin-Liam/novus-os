@@ -15,6 +15,15 @@
 #     (it never consumed INDENT), so a branch never ran its statements;
 #   * `a = b = 5` kept the value of `b` as the value (the 5 was thrown away).
 #
+# 第 187 批补上循环这一层（此前一个 `for` 就能让整个程序停下）：
+#   * 编译器从一开始就发 LOAD_NEXT / POP_JUMP_IF_NONE，但 py.h 里没有这些
+#     操作码、C VM 也没有 case —— 任何 `for` 都落到 "unknown opcode" 直接 -2；
+#   * `break` / `continue` 一律发 `JUMP_ABSOLUTE 0`，等于把模块从头再跑一遍；
+#   * LOAD_NEXT 现在自带退出目标（CPython FOR_ITER 语义），迭代游标占一个栈槽；
+#   * BUILD_LIST 逐个 vm_pop 直接 append，列表字面量是反序的（[7, 8] → 8, 7）；
+#   * parse_suite() 把连续 Dedent 全排空，内层块吃掉外层的 Dedent，嵌套块后面
+#     那条语句被上级 suite 吞掉（`while ...: if ...: break` 之后的语句消失）。
+#
 # The test builds one blob per source snippet, runs it on the host build of the
 # VM and compares the captured print() output with the expected text.
 set -euo pipefail

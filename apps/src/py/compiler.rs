@@ -27,6 +27,23 @@ const MAX_NAMES: usize = 256;
 const MAX_CONSTS: usize = 256;
 const MAX_VARNAMES: usize = 256;
 const MAX_JUMPS: usize = 128;
+const MAX_LOOPS: usize = 16;
+const MAX_LOOP_JUMPS: usize = 32;
+
+/// One active loop, so `break` / `continue` have somewhere to go. Before this
+/// existed both statements emitted `JUMP_ABSOLUTE 0` — i.e. they restarted the
+/// module from bytecode offset 0 (`break` inside a `for` looked like an
+/// infinite loop and the loop body re-ran from the top of the program).
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    /// Where `continue` jumps: the condition (while) or LOAD_NEXT (for).
+    cont_target: u16,
+    /// A `for` loop keeps its iterator in a stack slot; `break` must drop it.
+    has_iter: bool,
+    /// Arg offsets of `break` jumps, patched once the loop end is known.
+    break_offs: [u16; MAX_LOOP_JUMPS],
+    n_break: usize,
+}
 
 /// Constant-pool entry. `Str` points into the arena (the parser already owns
 /// the bytes), so a const never copies string payloads.
@@ -101,6 +118,10 @@ pub struct Compiler<'a> {
     jumps: [Jump; MAX_JUMPS],
     n_jumps: usize,
 
+    /* enclosing loops (innermost last) */
+    loops: [LoopCtx; MAX_LOOPS],
+    n_loops: usize,
+
     pub had_error: bool,
 }
 
@@ -126,6 +147,8 @@ impl<'a> Compiler<'a> {
             n_consts: 0,
             jumps: [Jump { bc_off: 0, target: 0 }; MAX_JUMPS],
             n_jumps: 0,
+            loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0 }; MAX_LOOPS],
+            n_loops: 0,
             had_error: false,
         }
     }
@@ -376,6 +399,63 @@ impl<'a> Compiler<'a> {
 
     fn pc(&self) -> u16 { self.bc_len as u16 }
 
+    /* ---- loops ------------------------------------------------------- */
+
+    fn push_loop(&mut self, cont_target: u16, has_iter: bool) -> usize {
+        if self.n_loops >= MAX_LOOPS { self.had_error = true; return usize::MAX; }
+        let i = self.n_loops;
+        self.loops[i].cont_target = cont_target;
+        self.loops[i].has_iter = has_iter;
+        self.loops[i].n_break = 0;
+        self.n_loops += 1;
+        i
+    }
+
+    /// Close a loop whose `break` sites must land on the *current* pc (after the
+    /// `else` clause, which a `break` skips).
+    fn end_loop(&mut self, idx: usize) {
+        if idx == usize::MAX { if self.n_loops > 0 { self.n_loops -= 1; } return; }
+        let end = self.pc();
+        let n = self.loops[idx].n_break;
+        for k in 0..n {
+            let off = self.loops[idx].break_offs[k];
+            self.backpatch(off, end);
+        }
+        self.loops[idx].n_break = 0;
+        if self.n_loops > 0 { self.n_loops -= 1; }
+    }
+
+    fn emit_break(&mut self) {
+        if self.n_loops == 0 {
+            /* `break` outside a loop: report it instead of jumping to pc 0,
+             * which restarted the whole module. */
+            self.had_error = true;
+            self.emit(OP_LOAD_CONST, 0);
+            return;
+        }
+        let li = self.n_loops - 1;
+        /* A `for` keeps its iterator in a stack slot; leave the loop balanced. */
+        if self.loops[li].has_iter { self.emit(OP_POP_TOP, 0); }
+        let off = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+        if self.loops[li].n_break < MAX_LOOP_JUMPS {
+            let k = self.loops[li].n_break;
+            self.loops[li].break_offs[k] = off;
+            self.loops[li].n_break = k + 1;
+        } else {
+            self.had_error = true;
+        }
+    }
+
+    fn emit_continue(&mut self) {
+        if self.n_loops == 0 {
+            self.had_error = true;
+            self.emit(OP_LOAD_CONST, 0);
+            return;
+        }
+        let target = self.loops[self.n_loops - 1].cont_target;
+        self.emit(OP_JUMP_ABSOLUTE, target);
+    }
+
     fn fixup_jumps(&mut self) {
         for j in 0..self.n_jumps {
             let off = self.jumps[j].bc_off as usize;
@@ -446,8 +526,8 @@ impl<'a> Compiler<'a> {
                 else { self.compile_expr((*r).exc); self.emit(OP_RAISE_VARARGS, 1); }
             }
             AstKind::Pass => {}
-            AstKind::Break => { self.emit(OP_JUMP_ABSOLUTE, 0); }
-            AstKind::Continue => { self.emit(OP_JUMP_ABSOLUTE, 0); }
+            AstKind::Break => { self.emit_break(); }
+            AstKind::Continue => { self.emit_continue(); }
             AstKind::Global | AstKind::Nonlocal => {}
             AstKind::Delete => {
                 let d = node as *const DeleteNode;
@@ -517,6 +597,7 @@ impl<'a> Compiler<'a> {
             AstKind::While => {
                 let w = node as *const WhileNode;
                 let loop_start = self.pc();
+                let li = self.push_loop(loop_start, false);
                 self.compile_expr((*w).cond);
                 let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
                 for j in 0..(*w).nbody as usize { self.compile_stmt(unsafe { *(*w).body.add(j) }); }
@@ -524,19 +605,30 @@ impl<'a> Compiler<'a> {
                 let end = self.pc();
                 self.backpatch(jump_false, end);
                 for j in 0..(*w).nor as usize { self.compile_stmt(unsafe { *(*w).orelse.add(j) }); }
+                /* `break` leaves the loop *and* skips the else clause. */
+                self.end_loop(li);
             }
             AstKind::For => {
                 let f = node as *const ForNode;
                 self.compile_expr((*f).iter);
                 let loop_start = self.pc();
-                self.emit(OP_LOAD_NEXT, 0);
-                let jump_no_next = self.emit_placeholder_jump(OP_POP_JUMP_IF_NONE);
+                let li = self.push_loop(loop_start, true);
+                /* LOAD_NEXT advances the cursor on top of the stack and jumps
+                 * straight to the exit label when the sequence is exhausted —
+                 * its argument *is* the jump target (CPython's FOR_ITER).
+                 * A separate POP_JUMP_IF_NONE could not work here: that opcode
+                 * pops its operand, so the value it tested was gone by the time
+                 * STORE ran and the loop variable ended up holding the cursor. */
+                let jump_no_next = self.emit_placeholder_jump(OP_LOAD_NEXT);
                 self.compile_store((*f).target);
                 for j in 0..(*f).nbody as usize { self.compile_stmt(unsafe { *(*f).body.add(j) }); }
                 self.emit(OP_JUMP_ABSOLUTE, loop_start);
                 let end = self.pc();
                 self.backpatch(jump_no_next, end);
+                /* Exhausted: drop the iterator cursor, then run the else clause. */
                 self.emit(OP_POP_TOP, 0);
+                for j in 0..(*f).nor as usize { self.compile_stmt(unsafe { *(*f).orelse.add(j) }); }
+                self.end_loop(li);
             }
             AstKind::Try => {
                 let t = node as *const TryNode;

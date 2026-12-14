@@ -424,8 +424,12 @@ impl<'a> Parser<'a> {
             if n >= max { break; }
             if indented { self.skip_newlines(); }
         }
-        /* consume Dedent */
-        while self.peek_kind() == TokenKind::Dedent { self.advance(); }
+        /* Consume exactly the Dedent that closes *this* suite. The old code drained
+         * every consecutive Dedent ("while peek == Dedent") — so an inner block
+         * (`if` inside `while`) swallowed the outer block's Dedent too, and the
+         * outer suite kept absorbing statements from the enclosing level: the
+         * last statement after a nested block was dropped or re-parented. */
+        if indented && self.peek_kind() == TokenKind::Dedent { self.advance(); }
         (body, n)
     }
 

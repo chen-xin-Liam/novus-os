@@ -237,6 +237,16 @@ fn main() {
         let p = r.stmt_ptr("if 1:\n    a = 1\nelse:\n    b = 1\n    c = 2", 0);
         let nor = if p.is_null() { 0 } else { unsafe { (*(p as *const IfNode)).nor } };
         r.ok(nor == 2, &std::format!("else body keeps two statements, got {}", nor));
+
+        /* 嵌套块只能吃掉自己的 Dedent。以前 parse_suite() 用
+         * `while peek == Dedent { advance() }` 把连续 Dedent 全部排空，
+         * 内层块顺手吃掉了外层的 Dedent，于是外层 suite 继续把下一层
+         * 缩进级别的语句吞进自己体内——循环后面那条语句整个消失。 */
+        let b8 = body_of(&mut r, "while 1:\n    if 1:\n        break\n    print(2)");
+        r.ok(b8 == 2, &std::format!("while keeps the statement after a nested if, got {}", b8));
+        let after = r.build("while 1:\n    if 1:\n        break\nprint(3)");
+        r.ok(after.ok && after.stmts == 2,
+                &std::format!("statement after a nested block stays at module level, got {}", after.stmts));
     }
 
     /* 链式赋值：`a = b = 5` 以前把「右值」当成第二个目标，真正的 5 被丢掉，

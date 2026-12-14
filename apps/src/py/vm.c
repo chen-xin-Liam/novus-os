@@ -821,6 +821,35 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             if (py_is_truthy(v)) f->ip = code_get_bc(f->code) + arg;
             break;
         }
+        case OP_POP_JUMP_IF_NONE: {
+            PyObject *v = vm_pop(f);
+            if (!v || v->kind == PY_NONE) f->ip = code_get_bc(f->code) + arg;
+            break;
+        }
+        case OP_POP_JUMP_IF_NOT_NONE: {
+            PyObject *v = vm_pop(f);
+            if (v && v->kind != PY_NONE) f->ip = code_get_bc(f->code) + arg;
+            break;
+        }
+        case OP_LOAD_NEXT: {
+            /* `for` loops (CPython FOR_ITER): the sequence lives in one operand
+             * stack slot. On the first visit we wrap it in a PyIter in place;
+             * each visit yields the next element, and when the sequence is
+             * exhausted we jump to `arg` without pushing anything. `arg` is the
+             * loop's exit label, which pops the cursor. */
+            if (f->sp == 0) { f->ip = code_get_bc(f->code) + arg; break; }
+            PyObject *top = f->stack[f->sp - 1];
+            if (!top || top->kind != PY_ITER) {
+                PyObject *it = py_iter_new(top);
+                if (!it) { f->ip = code_get_bc(f->code) + arg; break; }
+                f->stack[f->sp - 1] = it;
+                top = it;
+            }
+            PyObject *val = py_iter_next(top);
+            if (!val) { f->ip = code_get_bc(f->code) + arg; break; }
+            vm_push(f, val);
+            break;
+        }
 
         case OP_CALL_FUNCTION: {
             uint16_t nargs = arg;
@@ -847,8 +876,16 @@ static int32_t py_vm_run_frame(PyFrame *f) {
 
         case OP_BUILD_LIST: {
             PyList *l = (PyList *)py_list_new();
+            /* The items sit on the stack left-to-right, so pop back into the
+             * array by index — appending straight from vm_pop() reversed every
+             * list literal (`[7, 8]` iterated as 8, 7). */
+            PyObject **items = (PyObject **)py_arena_alloc(
+                (uint32_t)(arg * sizeof(PyObject *)), 8);
+            if (!items) { vm_push(f, (PyObject *)l); break; }
+            for (int16_t i = (int16_t)(arg - 1); i >= 0; i--)
+                items[i] = vm_pop(f);
             for (uint16_t i = 0; i < arg; i++)
-                py_list_append(l, vm_pop(f));
+                py_list_append(l, items[i]);
             vm_push(f, (PyObject *)l);
             break;
         }

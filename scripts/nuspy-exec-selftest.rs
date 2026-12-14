@@ -51,6 +51,23 @@ const CASES: &[Case] = &[
     Case { name: "dict_store", src: "d = {'a': 1}\nd['b'] = 2\nprint(d['b'])", expect: "2\n" },
     Case { name: "len_builtin", src: "print(len('abcd'))", expect: "4\n" },
     Case { name: "const_dedup", src: "print(1)\nprint(1)\nprint(2)", expect: "1\n1\n2\n" },
+    /* `for` used to be a dead statement: the compiler emitted LOAD_NEXT /
+     * POP_JUMP_IF_NONE, which the C VM had no case for, so the whole run
+     * aborted with "unknown opcode". `break` / `continue` emitted
+     * `JUMP_ABSOLUTE 0`, i.e. restarted the module from the top. */
+    Case { name: "for_range", src: "for i in range(3):\n    print(i)", expect: "0\n1\n2\n" },
+    Case { name: "for_str", src: "for c in 'ab':\n    print(c)", expect: "a\nb\n" },
+    Case { name: "for_list", src: "for v in [7, 8]:\n    print(v)", expect: "7\n8\n" },
+    Case { name: "for_break", src: "for i in range(5):\n    if i == 2:\n        break\n    print(i)\nprint('done')", expect: "0\n1\ndone\n" },
+    Case { name: "for_continue", src: "for i in range(4):\n    if i == 2:\n        continue\n    print(i)", expect: "0\n1\n3\n" },
+    Case { name: "for_nested", src: "for i in range(2):\n    for j in range(2):\n        print(i, j)", expect: "0 0\n0 1\n1 0\n1 1\n" },
+    Case { name: "for_else", src: "for i in range(2):\n    print(i)\nelse:\n    print('end')", expect: "0\n1\nend\n" },
+    Case { name: "while_break", src: "i = 0\nwhile 1:\n    i += 1\n    if i > 2:\n        break\nprint(i)", expect: "3\n" },
+    Case { name: "while_continue", src: "i = 0\nwhile i < 4:\n    i += 1\n    if i == 2:\n        continue\n    print(i)", expect: "1\n3\n4\n" },
+    Case { name: "for_accumulate", src: "total = 0\nfor i in range(1, 5):\n    total += i\nprint(total)", expect: "10\n" },
+    /* 列表字面量曾按反序建表（BUILD_LIST 逐个 vm_pop 直接 append）。 */
+    Case { name: "list_order", src: "l = [1, 2, 3]\nprint(l[0], l[2])", expect: "1 3\n" },
+    Case { name: "list_iter_order", src: "for v in [1, 2, 3]:\n    print(v)", expect: "1\n2\n3\n" },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
@@ -171,6 +188,56 @@ fn main() {
             }
         }
         None => { checks += 1; fails += 1; std::println!("FAIL chained assign: compile"); }
+    }
+
+    /* 循环形状：`for` 必须是「LOAD_NEXT 带退出目标」，退出目标要正好落在
+     * 循环尾那个 POP_TOP（丢掉迭代游标）上；`break` 的 JUMP 目标不能是 0。 */
+    const LOAD_NEXT: u8 = 0x49;
+    match compile("for i in range(3):\n    print(i)") {
+        Some((blob, _)) => {
+            let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+            checks += 1;
+            let mut load_next_arg: Option<u16> = None;
+            let mut exit_pop_off: Option<usize> = None;
+            let mut off = 12usize;
+            while off + 3 <= 12 + bc_len {
+                let op = blob[off];
+                let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
+                if op == LOAD_NEXT { load_next_arg = Some(arg); }
+                /* 循环尾的 POP_TOP：LOAD_NEXT 之后、RETURN 之前的最后一个 POP_TOP */
+                if op == 0x38 { exit_pop_off = Some(off - 12); }
+                off += 3;
+            }
+            match (load_next_arg, exit_pop_off) {
+                (Some(t), Some(exit)) if t as usize == exit && t != 0 => {}
+                other => {
+                    fails += 1;
+                    std::println!("FAIL for-loop shape: LOAD_NEXT target {:?} (exit {:?})", other.0, other.1);
+                }
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL for-loop shape: compile"); }
+    }
+    match compile("for i in range(3):\n    if i == 1:\n        break") {
+        Some((blob, _)) => {
+            let v = ops(&blob);
+            checks += 1;
+            /* 收集 JUMP_ABSOLUTE 的操作数：break 的那个必须非 0 */
+            let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+            let mut targets: Vec<u16> = Vec::new();
+            let mut off = 12usize;
+            while off + 3 <= 12 + bc_len {
+                if blob[off] == 0x2C {
+                    targets.push(u16::from_le_bytes([blob[off + 1], blob[off + 2]]));
+                }
+                off += 3;
+            }
+            if targets.is_empty() || targets.iter().any(|&t| t == 0) {
+                fails += 1;
+                std::println!("FAIL break target: {:?}", targets);
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL break target: compile"); }
     }
 
     std::println!("{} cases generated, {} checks, {} failures", CASES.len(), checks, fails);

@@ -294,6 +294,64 @@ PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
 }
 
 /* -------------------------------------------------------------------------
+ * Iteration — a cursor over a list / tuple / str.
+ *
+ * The compiler lowers `for x in <expr>` to
+ *     <expr>; LOAD_NEXT; POP_JUMP_IF_NONE end; STORE x; body; JUMP back
+ * so the VM owns exactly one stack slot for the loop. OP_LOAD_NEXT turns the
+ * iterable it finds on top of the frame stack into a PyIter in place and then
+ * advances it (see vm.c); that keeps the operand stack balanced for nested
+ * loops without a separate GET_ITER opcode.
+ * ------------------------------------------------------------------------- */
+
+PyObject *py_iter_new(PyObject *src) {
+    if (!src) return 0;
+    switch (src->kind) {
+    case PY_LIST:
+    case PY_TUPLE:
+    case PY_STR:
+        break;
+    default:
+        return 0;   /* not a sequence: caller treats the loop as empty */
+    }
+    maybe_collect();
+    PyIter *o = (PyIter *)py_arena_alloc(sizeof(PyIter), 8);
+    o->ob.kind   = PY_ITER;
+    o->ob.refcnt = 1;
+    o->src       = src;
+    o->idx       = 0;
+    return (PyObject *)o;
+}
+
+PyObject *py_iter_next(PyObject *iter) {
+    if (!iter || iter->kind != PY_ITER) return 0;
+    PyIter *it = (PyIter *)iter;
+    PyObject *src = it->src;
+    if (!src) return 0;
+    switch (src->kind) {
+    case PY_LIST: {
+        PyList *l = (PyList *)src;
+        if (it->idx >= l->len) return 0;
+        return l->items ? l->items[it->idx++] : 0;
+    }
+    case PY_TUPLE: {
+        PyTuple *t = (PyTuple *)src;
+        if (it->idx >= t->len) return 0;
+        return t->items ? t->items[it->idx++] : 0;
+    }
+    case PY_STR: {
+        PyStr *s = (PyStr *)src;
+        if (it->idx >= s->len) return 0;
+        /* Byte-wise, like CPython over a str with one-byte characters:
+         * iterating yields fresh 1-byte strings, not ints. */
+        return py_str_new(&s->data[it->idx++], 1);
+    }
+    default:
+        return 0;
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Identity & truthiness
  * ------------------------------------------------------------------------- */
 

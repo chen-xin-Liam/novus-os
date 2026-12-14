@@ -46,6 +46,7 @@ typedef enum {
     PY_EXCEPTION  = 13,
     PY_CODE       = 14,
     PY_BUILTIN_FN = 15,
+    PY_ITER       = 16,   /* iteration cursor over a list / tuple / str */
 } PyKind;
 
 /* -------------------------------------------------------------------------
@@ -181,6 +182,16 @@ typedef struct {
     uint16_t     _pad;
 } PyBuiltin;
 
+/* Iterator cursor. Kept as its own kind so a `for` loop needs a single operand
+ * stack slot: OP_LOAD_NEXT replaces the iterable it is first handed with this
+ * cursor and advances it in place (see vm.c). */
+typedef struct {
+    PyObject  ob;
+    PyObject *src;    /* list / tuple / str being walked */
+    uint16_t  idx;    /* next element index */
+    uint16_t  _pad;
+} PyIter;
+
 #pragma pack(pop)
 
 /* -------------------------------------------------------------------------
@@ -279,6 +290,22 @@ typedef enum {
 
     /* Exception handling */
     OP_RAISE_VARARGS    = 0x3D,
+
+    /* Extended opcodes — the Rust compiler has emitted these from the start
+     * (see apps/src/py/bc.rs) but the C VM had no case for them, so any
+     * `for` loop hit the "unknown opcode" path and killed the whole run. */
+    OP_SETUP_FINALLY    = 0x3E,
+    OP_POP_FINALLY      = 0x3F,
+    OP_POP_JUMP_IF_NONE = 0x40,
+    OP_POP_JUMP_IF_NOT_NONE = 0x41,
+    OP_JUMP_IF_FALSE_OR_POP = 0x42,
+    OP_JUMP_IF_TRUE_OR_POP  = 0x43,
+    OP_JUMP_IF_NOT_NONE_OR_POP = 0x44,
+    OP_JUMP_IF_NONE_OR_POP     = 0x45,
+    OP_PRECALL          = 0x46,
+    OP_CALL_METHOD      = 0x47,
+    OP_KW_NAMES         = 0x48,
+    OP_LOAD_NEXT        = 0x49,
 } PyOpcode;
 
 /* -------------------------------------------------------------------------
@@ -335,6 +362,11 @@ PyObject *py_instance_new(PyClass *cls);
 PyObject *py_module_new(PyStr *name);
 PyObject *py_exception_new(PyClass *cls, PyObject *args);
 PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn);
+
+/* Iteration (list / tuple / str). py_iter_new returns NULL for a kind that
+ * cannot be walked; py_iter_next returns NULL once the sequence is exhausted. */
+PyObject *py_iter_new(PyObject *src);
+PyObject *py_iter_next(PyObject *iter);
 
 /* Object identity */
 uint8_t py_kind(PyObject *o);
