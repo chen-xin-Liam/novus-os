@@ -415,6 +415,10 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     {
         let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
         jar.now = clock_epoch();
+        /* Secure cookies live on this hop's scheme: over plain http they are
+         * neither stored (store() refuses) nor sent (header() skips them), so
+         * an https session never leaks into a plaintext request. */
+        jar.over_tls = tls;
         jar.prune();
         let n = jar.header(host.as_bytes(), path.as_bytes(), &mut req.cookie[..191]);
         req.cookie[n] = 0;
@@ -1368,7 +1372,7 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
  * redirect hop is followed, so a login flow that answers 302 with a fresh
  * session id arrives at the next page already holding it - PHP's
  * header("Location: …") after session_start() is exactly this shape. */
-fn cookie_absorb(host: &str, path: &str, raw: &[u8]) {
+fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
     /* Same head framing as the loader: a server answering with bare LF still
      * hands out its Set-Cookie, instead of the jar scanning the whole body for
      * lines that start with "set-cookie:". */
@@ -1381,6 +1385,10 @@ fn cookie_absorb(host: &str, path: &str, raw: &[u8]) {
      * against it, and a logout line (`Max-Age=0`) has to delete the session
      * that the earlier lines of the same response may have just refreshed. */
     jar.now = clock_epoch();
+    /* Whether this response came over TLS decides what a `Secure` attribute
+     * means here: a plaintext response may not install, refresh or delete a
+     * secure cookie at all (RFC 6265 5.3 step 10). */
+    jar.over_tls = tls;
 
     for line in head.split(|c| *c == b'\n') {
         let line = trim_cr(line);
@@ -1900,6 +1908,11 @@ fn load_resources(base: &str) {
             let rc = fetch(host, path, port, tls, buf);
             if rc < 0 { continue; }
             let got = rc as usize;
+            /* Any response may set cookies, stylesheets and scripts included
+             * (RFC 6265 5.3 looks at the response, not at the document). A
+             * site that rotates its session id on a subresource used to keep
+             * the stale value until the next navigation. */
+            cookie_absorb(host, path, tls, &buf[..got]);
             let Some((_, body_at, chunked)) = http_head::split(&buf[..got]) else { continue };
             let body_len = if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
             if body_at + body_len > got { continue; }
@@ -2141,7 +2154,7 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             return;
         }
         got = rc as usize;
-        cookie_absorb(host, path, &buf[..got]);
+        cookie_absorb(host, path, tls, &buf[..got]);
         let Some((c, b, ch)) = http_head::split(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");

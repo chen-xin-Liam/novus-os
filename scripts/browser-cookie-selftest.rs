@@ -8,7 +8,8 @@
 //! `Path=/admin` 不能跟着去 `/public`，`/admin` 也不能命中 `/administrator`），
 //! 以及 Expires / Max-Age 的过期判定（退出登录发的 `Max-Age=0` 必须真的删掉
 //! 会话，正的秒数与绝对日期到点失效，过期槽位要能回收，没有时钟时不许把
-//! 过去的 Date 当过期把会话全清掉）。
+//! 过去的 Date 当过期把会话全清掉），还有 `Secure` 的通道约束（安全 Cookie
+//! 只在 TLS 上收/发，明文响应既不能种、也不能改写或删除已有的安全 Cookie）。
 //!
 //! 编译方式见 scripts/browser-cookie-selftest.sh。
 
@@ -385,6 +386,63 @@ fn main() {
         format!("{dropped}").as_bytes(),
     );
     r.header_is(&qj, b"live.test", b"live=1");
+
+    /* 24. Secure（RFC 6265 5.2.2 / 5.3 第 10 步）。https 上种下的登录会话不能
+     * 出现在同一站点的 http 请求里——站点只有一两个页面还走明文，会话就在那
+     * 里原样露出去。反方向也要挡：明文响应既不能种新的安全 Cookie，也不能
+     * 改写/删除已有的——否则 http 页面（或被注入的内容）就能把会话换成它选
+     * 的值，Secure 形同虚设。`Secure=false` 仍是"带了这个属性"（5.3 第 9 步
+     * 只看属性名），不能当成明文可用。 */
+    let mut sj = Jar::new();
+    sj.over_tls = true;
+    r.ok(
+        "Secure stored over TLS",
+        sj.store(b"h.test", b"/", b"sid=live; Path=/; Secure"),
+        b"sid=live; Secure",
+    );
+    sj.store(b"h.test", b"/", b"theme=dark; Path=/");
+    r.header_is(&sj, b"h.test", b"sid=live; theme=dark");
+    sj.over_tls = false;
+    r.header_is(&sj, b"h.test", b"theme=dark");
+    r.ok(
+        "Secure cookie refused from plaintext",
+        !sj.store(b"h.test", b"/", b"plain=1; Secure"),
+        b"plain=1; Secure",
+    );
+    r.ok(
+        "plaintext cannot overwrite secure cookie",
+        !sj.store(b"h.test", b"/", b"sid=evil; Path=/"),
+        b"sid=evil",
+    );
+    r.ok(
+        "plaintext cannot delete secure cookie",
+        !sj.store(b"h.test", b"/", b"sid=; Path=/; Max-Age=0"),
+        b"sid=deleted",
+    );
+    sj.over_tls = true;
+    r.header_is(&sj, b"h.test", b"sid=live; theme=dark");
+    r.ok(
+        "Secure=false still marks it",
+        sj.store(b"h.test", b"/", b"k=1; Secure=false"),
+        b"k=1; Secure=false",
+    );
+    sj.over_tls = false;
+    r.header_is(&sj, b"h.test", b"theme=dark");
+    /* TLS 上的删除照常生效，槽位回收后同名普通 Cookie 可以在明文里重新种。 */
+    sj.over_tls = true;
+    r.ok(
+        "Max-Age=0 deletes secure cookie over TLS",
+        sj.store(b"h.test", b"/", b"sid=; Path=/; Max-Age=0"),
+        b"sid=",
+    );
+    r.header_is(&sj, b"h.test", b"theme=dark; k=1");
+    sj.over_tls = false;
+    r.ok(
+        "slot reuse drops the secure flag",
+        sj.store(b"h.test", b"/", b"sid=again; Path=/"),
+        b"sid=again",
+    );
+    r.header_is(&sj, b"h.test", b"sid=again; theme=dark");
 
     println!("cookie: {} checks, {} failures", r.checks, r.fails);
 

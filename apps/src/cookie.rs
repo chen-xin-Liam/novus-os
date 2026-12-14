@@ -34,10 +34,19 @@
 //! 此时绝对时间无从判断，只执行 `Max-Age<=0` 这种不需要钟的删除，其余按
 //! 会话级保留——把没有时钟当成"全都过期"会当场清空所有会话。
 //!
-//! `Secure` / `HttpOnly` 仍不实现：这一层没有 scheme，而账号会话是否该在
-//! 明文 http 上发送，得由请求方（浏览器）决定。容量固定，被截断或装不下时
-//! 宁可少带一个 Cookie，也不越界或伪造。纯字节逻辑（日期换算也是纯整数），
-//! 宿主机用例 (scripts/browser-cookie-selftest.rs) 编译的就是这份代码。
+//! `Secure` 也收了（5.2.2 / 5.3 第 10 步）：带 `Secure` 的 Cookie 只从 TLS
+//! 响应里接收，明文响应里整条忽略——连"删除"也忽略，服务端不能借明文通道动
+//! 别人的安全会话。发送时同样只走 TLS：明文请求里一条都不带，否则 https 页
+//! 种下的登录会话会在站点任意一个 http 页面上原样露出去。反方向的覆盖也挡住
+//! （6265bis 的同一条保护）：明文响应不能改写已存在的安全 Cookie，否则同一
+//! 站点 http 下的页面（或被注入的内容）就能把 https 的会话换成它选的值。
+//! scheme 不在这一层的参数里，由调用方把当前这一跳的情况写进 `over_tls`
+//! 字段——请求和响应各自按自己那一跳设置，重定向跨 scheme 时才不会串。
+//!
+//! `HttpOnly` 只收不执行：这个浏览器没有页内脚本引擎，也就没有能被它挡住的
+//! 读接口。容量固定，被截断或装不下时宁可少带一个 Cookie，也不越界或伪造。
+//! 纯字节逻辑（日期换算也是纯整数），宿主机用例 (scripts/browser-cookie-selftest.rs)
+//! 编译的就是这份代码。
 
 pub const JAR_SLOTS: usize = 8;
 pub const HOST_MAX: usize = 64;
@@ -76,7 +85,7 @@ fn trim(s: &[u8]) -> &[u8] {
 /// `; name=value` 属性段里 `name` 的值（名字大小写不敏感，两侧空白裁掉）。
 ///
 /// `attrs` 是第一条 `;` 起的原文，含分号本身。属性名没有 `=` 的直接跳过：
-/// `HttpOnly`、`Secure` 这种开关在这里本来就不看。
+/// `HttpOnly`、`Secure` 这种开关由 `flag()` 单独判定。
 fn attr<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let mut rest = attrs;
 
@@ -95,6 +104,28 @@ fn attr<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         }
     }
     None
+}
+
+/// 开关型属性（`Secure`）在不在。RFC 6265 5.3 第 9 步只认属性名，不认值：
+/// `Secure`、`Secure=`、`Secure=false` 都算带了这个属性（浏览器也不会把
+/// `Secure=false` 当成"不要求安全通道"）。属性名大小写不敏感。
+fn flag(attrs: &[u8], name: &[u8]) -> bool {
+    let mut rest = attrs;
+
+    while !rest.is_empty() {
+        let end = rest.iter().position(|c| *c == b';').unwrap_or(rest.len());
+        let seg = trim(&rest[..end]);
+        rest = if end < rest.len() { &rest[end + 1..] } else { &[] };
+
+        let k = match seg.iter().position(|c| *c == b'=') {
+            Some(eq) => trim(&seg[..eq]),
+            None => seg,
+        };
+        if k.len() == name.len() && k.eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `host` 是否就是 `req`，或者是从 `req` 末尾按标签边界切下来的后缀（两者
@@ -317,10 +348,16 @@ pub struct Jar {
     pair_len: [u8; JAR_SLOTS],
     /// 绝对过期时刻（Unix 秒）；`0` 表示会话级（没有 Expires/Max-Age）。
     expires: [i64; JAR_SLOTS],
+    /// 这条带了 `Secure`：只在 TLS 上发送，也只从 TLS 响应里接收/改写。
+    secure: [bool; JAR_SLOTS],
     /// 调用方给的"现在"（Unix 秒）。`0` 表示这一层没有时钟：只做
     /// `Max-Age<=0` 的删除，不用绝对时间判过期。浏览器每次请求前都会刷新
     /// 它（`sys::localtime` + `sys::tz_hours`），宿主机用例直接赋定值。
     pub now: i64,
+    /// 当前这一跳是否走 TLS。`Secure` 的收/发/改写都按它判定；浏览器在
+    /// `fetch()` 前按请求的 `tls`、在 `cookie_absorb()` 里按响应的 `tls`
+    /// 写入，所以跨 scheme 重定向时不会把上一跳的结论带到下一跳。
+    pub over_tls: bool,
     used: [bool; JAR_SLOTS],
     next: usize,
 }
@@ -336,7 +373,9 @@ impl Jar {
             pair: [[0u8; PAIR_MAX]; JAR_SLOTS],
             pair_len: [0u8; JAR_SLOTS],
             expires: [0i64; JAR_SLOTS],
+            secure: [false; JAR_SLOTS],
             now: 0,
+            over_tls: false,
             used: [false; JAR_SLOTS],
             next: 0,
         }
@@ -370,15 +409,17 @@ impl Jar {
         self.path_len[i] = 0;
         self.pair_len[i] = 0;
         self.expires[i] = 0;
+        self.secure[i] = false;
     }
 
     /// 吸收一条 `Set-Cookie` 的头值。`req_path` 是这次响应对应的请求目标
     /// （`/admin/index?p=1` 或 `?q=1` 这种空路径都行）。返回是否改动了罐子。
+    /// 这条响应走没走 TLS 由 `over_tls` 给出，`Secure` 的接收/改写都按它判。
     ///
     /// 只取第一段 `name=value`，属性里看 `Domain=` / `Path=` / `Max-Age=` /
-    /// `Expires=`（见文件头的说明）。空值、`Max-Age<=0`、已经过去的 `Expires`
-    /// 都是删除（服务端退出会话就是这么发的）。名字里带空格或控制字节、没有
-    /// `=` 的一律丢弃——宁可少存一条，也不把坏字节塞进后面的请求行。
+    /// `Expires=` / `Secure`（见文件头的说明）。空值、`Max-Age<=0`、已经过去的
+    /// `Expires` 都是删除（服务端退出会话就是这么发的）。名字里带空格或控制
+    /// 字节、没有 `=` 的一律丢弃——宁可少存一条，也不把坏字节塞进后面的请求行。
     pub fn store(&mut self, host: &[u8], req_path: &[u8], set_cookie: &[u8]) -> bool {
         let mut pair = trim(set_cookie);
         let attrs: &[u8] = match pair.iter().position(|c| *c == b';') {
@@ -399,6 +440,14 @@ impl Jar {
             || name.iter().any(|c| *c <= b' ' || *c == b';' || *c == b'=')
             || value.iter().any(|c| *c < b' ' || *c == 0x7f || *c == b';')
         {
+            return false;
+        }
+
+        /* RFC 6265 5.3 第 10 步：带 Secure 的 Cookie 只从安全通道上接收。
+         * 明文响应里整条忽略，连删除也不执行——否则明文通道上的任何一方都能
+         * 替站点把安全会话"删掉"。 */
+        let secure = flag(attrs, b"secure");
+        if secure && !self.over_tls {
             return false;
         }
 
@@ -452,6 +501,17 @@ impl Jar {
             {
                 slot = Some(i);
                 break;
+            }
+        }
+
+        /* 明文响应不能改写已有的安全 Cookie（6265bis 的保护，RFC 6265 本身
+         * 没有这一条）：否则同一站点在 http 下的页面（或被注入的内容）就能
+         * 把 https 种下的会话换成它选的值，Secure 等于白设。删除一起挡住。 */
+        if !self.over_tls {
+            if let Some(i) = slot {
+                if self.secure[i] {
+                    return false;
+                }
             }
         }
 
@@ -544,11 +604,13 @@ impl Jar {
         self.pair[i][..n].copy_from_slice(&buf[..n]);
         self.pair_len[i] = n as u8;
         self.expires[i] = expires_at;
+        self.secure[i] = secure;
         true
     }
 
     /// 给主机 `host` 上 `req_path` 这条请求拼 `Cookie:` 头的值（不含头名），
-    /// 返回长度。装不下时只写完整的条目，绝不写半条。
+    /// 返回长度。装不下时只写完整的条目，绝不写半条。安全 Cookie 只在
+    /// `over_tls` 为真时有资格出场（RFC 6265 5.4 第 1 步）。
     pub fn header(&self, host: &[u8], req_path: &[u8], out: &mut [u8]) -> usize {
         let mut canon = [0u8; HOST_MAX];
         let hn = canon_host(host, &mut canon);
@@ -564,6 +626,11 @@ impl Jar {
             /* 到点的 Cookie 不再发送（RFC 6265 5.4 第 1 步的过期判定）。
              * 没有时钟时 `expires` 只能是会话级或绝对值待判，一律照发。 */
             if self.expires[i] != 0 && self.now > 0 && self.expires[i] <= self.now {
+                continue;
+            }
+            /* 安全 Cookie 不走明文：https 页种下的登录会话不能出现在同一站点
+             * 的任何一个 http 请求里，那里谁都读得到。 */
+            if self.secure[i] && !self.over_tls {
                 continue;
             }
             let hl = self.host_len[i] as usize;
