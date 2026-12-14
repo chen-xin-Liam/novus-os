@@ -363,6 +363,19 @@ typedef enum {
     /* The unpacking call itself. Stack: [func, args-list, kwargs-dict-or-None]
      * → [result]. */
     OP_CALL_FUNCTION_EX = 0x51,
+    /* `*expr` inside a set literal `{*a, 1}`. A set has no insertion order to
+     * preserve, so this only needs the elements: [set, iterable] → [set]. */
+    OP_SET_EXTEND       = 0x52,
+    /* `(*a, 1)` — the star forces the literal to be built as a list (its
+     * element count is a run-time value), and this turns that list into the
+     * tuple the source asked for. Stack: [list] → [tuple]. */
+    OP_LIST_TO_TUPLE    = 0x53,
+    /* `{**a, 'b': 1}` merges a mapping into a dict *literal*. Different rules
+     * from OP_DICT_MERGE on purpose: CPython lets a literal override an
+     * earlier key (`{**{'a':1}, 'a':2}` is {'a': 2}) and allows non-string
+     * keys, whereas a call argument may name a parameter twice only as an
+     * error. Stack: [dict, mapping] → [dict]. */
+    OP_DICT_UPDATE      = 0x54,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */

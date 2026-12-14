@@ -380,6 +380,10 @@ impl<'a> Compiler<'a> {
             AstKind::Attribute => { let a = node as *const AttributeNode; self.collect_scopes((*a).value); self.add_name((*a).attr, (*a).attr_len); }
             AstKind::BinOp => { let b = node as *const BinOpNode; self.collect_scopes((*b).left); self.collect_scopes((*b).right); }
             AstKind::UnaryOp => { let u = node as *const UnaryOpNode; self.collect_scopes((*u).operand); }
+            /* `*a` / `**a` inside a literal: the operand still has to be
+             * walked, otherwise a name that only appears there never reaches
+             * the names table and compiles to a null load. */
+            AstKind::Starred => { let s = node as *const StarredNode; self.collect_scopes((*s).operand); }
             AstKind::Compare => { let c = node as *const CompareNode; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
             AstKind::BoolOp => { let b = node as *const BoolOpNode; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
             AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } for k in 0..(*c).nkw as usize { self.collect_scopes(unsafe { *(*c).kwvals.add(k) }); } }
@@ -633,6 +637,10 @@ impl<'a> Compiler<'a> {
                 for i in 0..unsafe { (*t).n } as usize {
                     self.collect_bind_target(unsafe { *(*t).elts.add(i) });
                 }
+            }
+            AstKind::Starred => {
+                let s = node as *const StarredNode;
+                self.collect_bind_target(unsafe { (*s).operand });
             }
             _ => {}
         }
@@ -1404,24 +1412,133 @@ impl<'a> Compiler<'a> {
                 self.compile_expr((*s).slice);
                 self.emit(OP_LOAD_SUBSCR, 0);
             }
-            AstKind::ListNode | AstKind::TupleNode => {
+            AstKind::TupleNode | AstKind::ListNode => {
                 let t = node as *const TupleNode;
-                for i in 0..(*t).n as usize { self.compile_expr(unsafe { *(*t).elts.add(i) }); }
-                let build = if kind == AstKind::ListNode { OP_BUILD_LIST } else { OP_BUILD_TUPLE };
-                self.emit(build, (*t).n);
+                let n = (*t).n as usize;
+                let mut has_star = false;
+                for i in 0..n {
+                    let e = unsafe { *(*t).elts.add(i) };
+                    if !e.is_null() && unsafe { kind_of(e) } == AstKind::Starred { has_star = true; break; }
+                }
+                if !has_star {
+                    for i in 0..n { self.compile_expr(unsafe { *(*t).elts.add(i) }); }
+                    let build = if kind == AstKind::ListNode { OP_BUILD_LIST } else { OP_BUILD_TUPLE };
+                    self.emit(build, (*t).n);
+                } else {
+                    /* `[*a, 1]` / `(*a, 1)`: how many elements the star
+                     * contributes is only known at run time, so build an empty
+                     * list and extend it — the same two-step the call site uses.
+                     * Before this the star produced no element at all and the
+                     * literal silently came out short. */
+                    self.emit(OP_BUILD_LIST, 0);
+                    let mut i = 0usize;
+                    while i < n {
+                        let e = unsafe { *(*t).elts.add(i) };
+                        if !e.is_null() && unsafe { kind_of(e) } == AstKind::Starred {
+                            let s = e as *const StarredNode;
+                            self.compile_expr(unsafe { (*s).operand });
+                            self.emit(OP_LIST_EXTEND, 0);
+                            i += 1;
+                        } else {
+                            let start = i;
+                            while i < n {
+                                let x = unsafe { *(*t).elts.add(i) };
+                                if x.is_null() || unsafe { kind_of(x) } == AstKind::Starred { break; }
+                                i += 1;
+                            }
+                            for j in start..i { self.compile_expr(unsafe { *(*t).elts.add(j) }); }
+                            self.emit(OP_BUILD_LIST, (i - start) as u16);
+                            self.emit(OP_LIST_EXTEND, 0);
+                        }
+                    }
+                    if kind == AstKind::TupleNode { self.emit(OP_LIST_TO_TUPLE, 0); }
+                }
             }
             AstKind::DictNode => {
                 let d = node as *const DictNode;
-                for i in 0..(*d).n as usize {
-                    self.compile_expr(unsafe { *(*d).keys.add(i) });
-                    self.compile_expr(unsafe { *(*d).values.add(i) });
+                let n = (*d).n as usize;
+                let mut has_star = false;
+                for i in 0..n {
+                    let k = unsafe { *(*d).keys.add(i) };
+                    if !k.is_null() && unsafe { kind_of(k) } == AstKind::Starred { has_star = true; break; }
                 }
-                self.emit(OP_BUILD_DICT, (*d).n);
+                if !has_star {
+                    for i in 0..n {
+                        self.compile_expr(unsafe { *(*d).keys.add(i) });
+                        self.compile_expr(unsafe { *(*d).values.add(i) });
+                    }
+                    self.emit(OP_BUILD_DICT, (*d).n);
+                } else {
+                    /* `{**a, 'b': 1}`: merge each mapping into the dict being
+                     * built. The key of a `**` entry is the Starred wrapper and
+                     * its value slot is null. */
+                    self.emit(OP_BUILD_DICT, 0);
+                    let mut i = 0usize;
+                    while i < n {
+                        let k = unsafe { *(*d).keys.add(i) };
+                        if !k.is_null() && unsafe { kind_of(k) } == AstKind::Starred {
+                            let s = k as *const StarredNode;
+                            self.compile_expr(unsafe { (*s).operand });
+                            self.emit(OP_DICT_UPDATE, 0);
+                            i += 1;
+                        } else {
+                            let start = i;
+                            while i < n {
+                                let x = unsafe { *(*d).keys.add(i) };
+                                if x.is_null() || unsafe { kind_of(x) } == AstKind::Starred { break; }
+                                i += 1;
+                            }
+                            for j in start..i {
+                                self.compile_expr(unsafe { *(*d).keys.add(j) });
+                                self.compile_expr(unsafe { *(*d).values.add(j) });
+                            }
+                            self.emit(OP_BUILD_DICT, (i - start) as u16);
+                            self.emit(OP_DICT_UPDATE, 0);
+                        }
+                    }
+                }
             }
             AstKind::SetNode => {
                 let s = node as *const SetNode;
-                for i in 0..(*s).n as usize { self.compile_expr(unsafe { *(*s).elts.add(i) }); }
-                self.emit(OP_BUILD_SET, (*s).n);
+                let n = (*s).n as usize;
+                let mut has_star = false;
+                for i in 0..n {
+                    let e = unsafe { *(*s).elts.add(i) };
+                    if !e.is_null() && unsafe { kind_of(e) } == AstKind::Starred { has_star = true; break; }
+                }
+                if !has_star {
+                    for i in 0..n { self.compile_expr(unsafe { *(*s).elts.add(i) }); }
+                    self.emit(OP_BUILD_SET, (*s).n);
+                } else {
+                    self.emit(OP_BUILD_SET, 0);
+                    let mut i = 0usize;
+                    while i < n {
+                        let e = unsafe { *(*s).elts.add(i) };
+                        if !e.is_null() && unsafe { kind_of(e) } == AstKind::Starred {
+                            let st = e as *const StarredNode;
+                            self.compile_expr(unsafe { (*st).operand });
+                            self.emit(OP_SET_EXTEND, 0);
+                            i += 1;
+                        } else {
+                            let start = i;
+                            while i < n {
+                                let x = unsafe { *(*s).elts.add(i) };
+                                if x.is_null() || unsafe { kind_of(x) } == AstKind::Starred { break; }
+                                i += 1;
+                            }
+                            for j in start..i { self.compile_expr(unsafe { *(*s).elts.add(j) }); }
+                            self.emit(OP_BUILD_SET, (i - start) as u16);
+                            self.emit(OP_SET_EXTEND, 0);
+                        }
+                    }
+                }
+            }
+            /* A Starred node is only ever produced inside a literal or a call
+             * argument list; both unwrap it. Reaching here means a bare `*x`
+             * expression — compile the operand so it does not vanish. */
+            AstKind::Starred => {
+                let s = node as *const StarredNode;
+                self.compile_expr(unsafe { (*s).operand });
             }
             _ => {}
         }

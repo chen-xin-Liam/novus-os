@@ -1094,6 +1094,36 @@ static int dict_merge_from(PyDict *d, PyObject *src) {
     return 1;
 }
 
+/* Merge a mapping into a dict *literal*. Unlike dict_merge_from() a repeated
+ * key is not an error — CPython's literal rule is "the later one wins"
+ * (`{**{'a': 1}, 'a': 2}` == {'a': 2}) — and the keys may be of any type,
+ * because no parameter name is involved. */
+static int dict_update_from(PyDict *d, PyObject *src) {
+    if (!d || !src || src->kind != PY_DICT) return 0;
+    PyDict *s = (PyDict *)src;
+    uint16_t n = py_dict_len(s);
+    for (uint16_t i = 0; i < n; i++) {
+        PyObject *k = py_dict_key_at(s, i);
+        if (!k) continue;
+        py_dict_set(d, k, py_dict_get(s, k));
+    }
+    return 1;
+}
+
+/* Add every element of `src` to `set`. Used by OP_SET_EXTEND for `{*a, 1}`.
+ * A set is the dict table with null values, so insertion goes through
+ * py_dict_set; duplicates are simply overwritten, which is what a set wants. */
+static int set_extend_from(PyObject *set, PyObject *src) {
+    if (!set || set->kind != PY_SET || !src) return 0;
+    PyObject *it = py_iter_new(src);
+    if (!it) return 0;
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0) {
+        if (py_dict_set((PyDict *)set, v, 0) < 0) return 0;
+    }
+    return 1;
+}
+
 /* -------------------------------------------------------------------------
  * Main interpreter loop — operates on a single PyFrame
  * ------------------------------------------------------------------------- */
@@ -1444,6 +1474,52 @@ static int32_t py_vm_run_frame(PyFrame *f) {
                 : py_call(func, vals, npos);
             if (!result && g_last_exception) f->exc = g_last_exception;
             vm_push(f, result ? result : py_none());
+            break;
+        }
+
+        case OP_DICT_UPDATE: {
+            /* `{**a, 'b': 1}` — the literal rule: a later key overrides an
+             * earlier one instead of raising. */
+            PyObject *src = vm_pop(f);
+            PyObject *d = vm_pop(f);
+            if (!d || d->kind != PY_DICT || !dict_update_from((PyDict *)d, src)) {
+                vm_push(f, py_none());
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
+            vm_push(f, d);
+            break;
+        }
+
+        case OP_SET_EXTEND: {
+            /* `{*a, 1}` — add what the iterable yields to the set being built. */
+            PyObject *src = vm_pop(f);
+            PyObject *set = vm_pop(f);
+            if (!set_extend_from(set, src)) {
+                vm_push(f, py_none());
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
+            vm_push(f, set);
+            break;
+        }
+
+        case OP_LIST_TO_TUPLE: {
+            /* `(*a, 1)`: the literal was built as a list because the star's
+             * element count is a run-time value; this is the tuple the source
+             * actually asked for. */
+            PyObject *lst = vm_pop(f);
+            if (!lst || lst->kind != PY_LIST) {
+                vm_push(f, py_none());
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
+            PyList *l = (PyList *)lst;
+            PyObject **items = l->len
+                ? (PyObject **)py_arena_alloc((uint32_t)(l->len * sizeof(PyObject *)), 8) : 0;
+            if (l->len && !items) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            for (uint16_t i = 0; i < l->len; i++) items[i] = l->items[i];
+            vm_push(f, py_tuple_new(items, l->len));
             break;
         }
 

@@ -1689,7 +1689,7 @@ impl<'a> Parser<'a> {
                     if self.match_punct(b')') {
                         return self.make_tuple(&[], line);
                     }
-                    let first = self.parse_expr();
+                    let first = self.parse_container_elt(line);
                     if first.is_null() {
                         return core::ptr::null_mut();
                     }
@@ -1706,7 +1706,7 @@ impl<'a> Parser<'a> {
                         if self.match_punct(b')') {
                             break;
                         }
-                        let e = self.parse_expr();
+                        let e = self.parse_container_elt(line);
                         if e.is_null() {
                             return core::ptr::null_mut();
                         }
@@ -1821,6 +1821,32 @@ impl<'a> Parser<'a> {
         node as *mut u8
     }
 
+    /* `*expr` inside a list / tuple / set literal, and a leading `*` in a
+     * destructuring target. `*` is an Operator token (not a Punctuator), which
+     * is why an earlier attempt that matched on TokenKind::Punctuator never
+     * fired. Without this the star stayed in the stream, parse_expr() handed
+     * back whatever the prefix path produced, and `[*a, 1]` came out as `[1]`
+     * while `{**a, 'b': 1}` was turned into the set {'b'}. */
+    fn make_starred(&mut self, inner: *mut u8, line: u16) -> *mut u8 {
+        if inner.is_null() { return core::ptr::null_mut(); }
+        let node = make::<StarredNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*node).op = UnaryOpKind::Pos;
+            (*node).operand = inner;
+        }
+        node as *mut u8
+    }
+
+    fn parse_container_elt(&mut self, line: u16) -> *mut u8 {
+        if self.peek_kind() == TokenKind::Operator && self.peek_text() == b"*" {
+            self.advance();
+            let inner = self.parse_expr();
+            return self.make_starred(inner, line);
+        }
+        self.parse_expr()
+    }
+
     fn parse_list(&mut self, line: u16) -> *mut u8 {
         let max = 32u16;
         let elts = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
@@ -1829,7 +1855,7 @@ impl<'a> Parser<'a> {
         let mut n: u16 = 0;
         if !self.match_punct(b']') {
             loop {
-                let e = self.parse_expr();
+                let e = self.parse_container_elt(line);
                 if !e.is_null() && n < max {
                     unsafe { *elts.add(n as usize) = e; }
                     n += 1;
@@ -1872,7 +1898,29 @@ impl<'a> Parser<'a> {
         let mut is_set = false;
 
         loop {
-            let k = self.parse_expr();
+            /* `{**a, 'b': 1}` — a mapping-unpack entry. The value slot stays
+             * null and the star marks the key so the compiler emits a
+             * DICT_MERGE instead of a key/value pair. Left unhandled, `**`
+             * parsed to null, no ':' followed, and the whole literal fell into
+             * the set branch: `{**a, 'b': 1}` printed {'b'}, a set. */
+            if self.peek_kind() == TokenKind::Operator && self.peek_text() == b"**" {
+                self.advance();
+                let v = self.parse_expr();
+                let star = self.make_starred(v, line);
+                if !star.is_null() && n < max {
+                    unsafe {
+                        *keys_arr.add(n as usize) = star;
+                        *values_arr.add(n as usize) = core::ptr::null_mut();
+                    }
+                    n += 1;
+                }
+                if self.match_punct(b',') {
+                    if self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b"}" { break; }
+                    continue;
+                }
+                break;
+            }
+            let k = self.parse_container_elt(line);
             if self.peek_kind() == TokenKind::Operator && self.peek_text() == b":" {
                 /* dict entry */
                 self.advance();

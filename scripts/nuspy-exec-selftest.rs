@@ -631,6 +631,69 @@ const CASES: &[Case] = &[
         src: "def f(a, b):\n    return a\nx = 0\ntry:\n    f(*5)\nexcept TypeError:\n    x = 1\nprint(x)",
         expect: "1\n",
     },
+    /* `*` / `**` inside a literal. The parser used to hand the star to
+     * parse_expr(), which produced a null/None element: `[*a, 9]` came out as
+     * `[]` and `{**d, 'b': 2}` fell into the set branch (printed `set()`). */
+    Case {
+        name: "list_star_in_literal",
+        src: "l = [0, *[1, 2], 3]\nprint(l)",
+        expect: "[0, 1, 2, 3]\n",
+    },
+    Case {
+        name: "list_star_ident",
+        src: "a = [7, 8]\nprint([*a, 9])",
+        expect: "[7, 8, 9]\n",
+    },
+    Case {
+        name: "list_star_empty",
+        src: "print([*[], 1])",
+        expect: "[1]\n",
+    },
+    Case {
+        name: "list_star_str",
+        src: "print([*'ab'])",
+        expect: "['a', 'b']\n",
+    },
+    Case {
+        name: "list_two_stars",
+        src: "a = [1]\nb = [2, 3]\nprint([*a, 0, *b])",
+        expect: "[1, 0, 2, 3]\n",
+    },
+    Case {
+        name: "tuple_star_middle",
+        src: "a = [1, 2]\nprint((*a, 3))",
+        expect: "(1, 2, 3)\n",
+    },
+    Case {
+        name: "tuple_star_only",
+        src: "print((*[10],))",
+        expect: "(10,)\n",
+    },
+    Case {
+        name: "dict_star_literal",
+        src: "d = {'a': 1}\nprint({**d, 'b': 2})",
+        expect: "{'a': 1, 'b': 2}\n",
+    },
+    Case {
+        name: "dict_star_override",
+        src: "print({**{'a': 1}, 'a': 2})",
+        expect: "{'a': 2}\n",
+    },
+    Case {
+        name: "dict_star_int_keys",
+        src: "print({**{1: 'a'}, 2: 'b'})",
+        expect: "{1: 'a', 2: 'b'}\n",
+    },
+    Case {
+        name: "set_star_literal",
+        src: "s = {*[1, 2], 3}\nprint(len(s))\nprint(1 in s)",
+        expect: "3\nTrue\n",
+    },
+    Case {
+        name: "nested_star_literal",
+        src: "print([*[1, [2, *[3]]], 4])",
+        expect: "[1, [2, 3], 4]\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

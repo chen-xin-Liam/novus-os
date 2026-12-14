@@ -113,6 +113,13 @@ pub const OP_LIST_EXTEND: u8 = 0x4F;
 pub const OP_DICT_MERGE: u8 = 0x50;
 /// Call with runtime-built arguments: `[func, args-list, kwargs-dict|None] -> [result]`.
 pub const OP_CALL_FUNCTION_EX: u8 = 0x51;
+/// `*expr` inside a set literal: `[set, iterable] -> [set]`.
+pub const OP_SET_EXTEND: u8 = 0x52;
+/// `(*a, 1)` — the list built for the star is turned into a tuple: `[list] -> [tuple]`.
+pub const OP_LIST_TO_TUPLE: u8 = 0x53;
+/// `{**a, 'b': 1}` — merge a mapping into a dict literal (later key wins):
+/// `[dict, mapping] -> [dict]`.
+pub const OP_DICT_UPDATE: u8 = 0x54;
 
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
@@ -199,6 +206,9 @@ pub fn op_name(op: u8) -> &'static str {
         0x4F => "LIST_EXTEND",
         0x50 => "DICT_MERGE",
         0x51 => "CALL_FUNCTION_EX",
+        0x52 => "SET_EXTEND",
+        0x53 => "LIST_TO_TUPLE",
+        0x54 => "DICT_UPDATE",
         _ => "UNKNOWN",
     }
 }

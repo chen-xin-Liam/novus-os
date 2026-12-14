@@ -70,6 +70,10 @@ pub enum AstKind {
     /* `assert test [, msg]` — kept last so the earlier discriminants (which
      * are baked into node heads built by the parser) keep their values. */
     Assert,
+    /* `*expr` inside a list / tuple / set literal and `**expr` inside a dict
+     * literal. Appended after Assert so every earlier discriminant keeps the
+     * value the parser already bakes into node heads. */
+    Starred,
 }
 
 /* -------------------------------------------------------------------------
@@ -183,6 +187,15 @@ pub struct BinOpNode {
 
 #[repr(C)]
 pub struct UnaryOpNode {
+    pub head: NodeHead,
+    pub op: UnaryOpKind,
+    pub _pad: u16,
+    pub operand: *mut u8,
+}
+
+/* Same layout as UnaryOpNode so the cast helpers keep working; `op` is unused. */
+#[repr(C)]
+pub struct StarredNode {
     pub head: NodeHead,
     pub op: UnaryOpKind,
     pub _pad: u16,
@@ -574,6 +587,7 @@ impl_node_kind!(YieldNode, AstKind::Yield);
 impl_node_kind!(GlobalNode, AstKind::Global);
 impl_node_kind!(NonlocalNode, AstKind::Nonlocal);
 impl_node_kind!(AssertNode, AstKind::Assert);
+impl_node_kind!(StarredNode, AstKind::Starred);
 
 /// Allocate a fresh node of type T from the arena with kind + lineno set.
 /// Returns null on OOM.
