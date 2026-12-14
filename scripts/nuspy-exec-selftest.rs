@@ -68,6 +68,72 @@ const CASES: &[Case] = &[
     /* 列表字面量曾按反序建表（BUILD_LIST 逐个 vm_pop 直接 append）。 */
     Case { name: "list_order", src: "l = [1, 2, 3]\nprint(l[0], l[2])", expect: "1 3\n" },
     Case { name: "list_iter_order", src: "for v in [1, 2, 3]:\n    print(v)", expect: "1\n2\n3\n" },
+    /* `try` had no working form: SETUP_FINALLY / POP_FINALLY existed only in
+     * the compiler's output, so the VM stopped with "unknown opcode" (rc=-2),
+     * and every `except` body was emitted inline — a working no-op would have
+     * run all clauses unconditionally, whether or not anything was raised. */
+    Case {
+        name: "try_except",
+        src: "try:\n    raise RuntimeError\nexcept RuntimeError:\n    print('caught')\nprint('after')",
+        expect: "caught\nafter\n",
+    },
+    Case {
+        name: "try_except_as",
+        src: "try:\n    raise ValueError('x')\nexcept ValueError:\n    print('v')",
+        expect: "v\n",
+    },
+    Case {
+        name: "try_except_type_miss",
+        src: "try:\n    raise ValueError\nexcept TypeError:\n    print('wrong')\nexcept ValueError:\n    print('right')",
+        expect: "right\n",
+    },
+    Case {
+        name: "try_except_tuple",
+        src: "try:\n    raise RuntimeError\nexcept (ValueError, RuntimeError):\n    print('tuple')",
+        expect: "tuple\n",
+    },
+    Case {
+        name: "try_else",
+        src: "try:\n    print('body')\nexcept:\n    print('no')\nelse:\n    print('else')",
+        expect: "body\nelse\n",
+    },
+    Case {
+        name: "try_finally",
+        src: "try:\n    print('a')\nfinally:\n    print('fin')",
+        expect: "a\nfin\n",
+    },
+    Case {
+        name: "try_except_finally",
+        src: "try:\n    raise RuntimeError\nexcept RuntimeError:\n    print('h')\nfinally:\n    print('fin')",
+        expect: "h\nfin\n",
+    },
+    Case {
+        name: "try_nested_outer_catches",
+        src: "try:\n    try:\n        raise RuntimeError\n    except ValueError:\n        print('inner')\nexcept RuntimeError:\n    print('outer')",
+        expect: "outer\n",
+    },
+    Case {
+        name: "try_loop_catch_accum",
+        src: "x = 0\nfor i in range(3):\n    try:\n        raise ValueError\n    except ValueError:\n        x += 1\nprint(x)",
+        expect: "3\n",
+    },
+    Case {
+        name: "try_loop_finally_accum",
+        src: "x = 0\nfor i in range(3):\n    try:\n        x += 1\n    finally:\n        x += 10\nprint(x)",
+        expect: "33\n",
+    },
+    /* `break` / `continue` out of a `try:` must drop the handler block, or the
+     * next exception jumps into a handler the program already left. */
+    Case {
+        name: "try_loop_continue_finally",
+        src: "for i in range(4):\n    try:\n        if i == 2:\n            continue\n        print(i)\n    finally:\n        print('f')",
+        expect: "0\nf\n1\nf\n3\nf\n",
+    },
+    Case {
+        name: "try_loop_break",
+        src: "i = 0\nwhile 1:\n    i += 1\n    try:\n        if i > 2:\n            break\n        print(i)\n    except:\n        print('x')\nprint(i)",
+        expect: "1\n2\n3\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {
@@ -238,6 +304,43 @@ fn main() {
             }
         }
         None => { checks += 1; fails += 1; std::println!("FAIL break target: compile"); }
+    }
+
+    /* `try` 形状：SETUP_FINALLY 的目标必须前向指到 handler（而不是指回自己
+     * 或 0），handler 里必须有 EXCEPT_MATCH，正常路径必须用 POP_FINALLY 收尾。
+     * 旧编译器把 SETUP 的目标补到紧跟 body 的 POP_FINALLY 上，并且把所有
+     * except 体直接内联在正常路径里 —— 那时任何 try 都跑不了。 */
+    const SETUP_FINALLY: u8 = 0x3E;
+    const POP_FINALLY: u8 = 0x3F;
+    const EXCEPT_MATCH: u8 = 0x4A;
+    match compile("try:\n    raise ValueError\nexcept ValueError:\n    print('caught')") {
+        Some((blob, _)) => {
+            let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+            let mut setup: Option<(usize, u16)> = None;
+            let mut has_pop = false;
+            let mut has_match = false;
+            let mut off = 12usize;
+            while off + 3 <= 12 + bc_len {
+                let op = blob[off];
+                let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
+                if op == SETUP_FINALLY { setup = Some((off - 12, arg)); }
+                if op == POP_FINALLY { has_pop = true; }
+                if op == EXCEPT_MATCH { has_match = true; }
+                off += 3;
+            }
+            checks += 1;
+            match setup {
+                Some((at, target)) if target as usize > at && target != 0 && has_pop && has_match => {}
+                other => {
+                    fails += 1;
+                    std::println!(
+                        "FAIL try shape: setup {:?} pop {} match {}",
+                        other, has_pop, has_match
+                    );
+                }
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL try shape: compile"); }
     }
 
     std::println!("{} cases generated, {} checks, {} failures", CASES.len(), checks, fails);

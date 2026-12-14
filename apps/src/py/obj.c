@@ -294,6 +294,53 @@ PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn) {
 }
 
 /* -------------------------------------------------------------------------
+ * Exception matching — `except <cls>` decides whether the handler runs.
+ *
+ * The raised object is normally a PyException, but `raise SomeClass` leaves the
+ * class itself on the stack, so both shapes are accepted. `cls` may also be a
+ * tuple of classes (`except (ValueError, TypeError):`).
+ * ------------------------------------------------------------------------- */
+
+static int class_chain_has(PyClass *have, PyClass *want) {
+    PyObject *p = (PyObject *)have;
+    for (int guard = 0; guard < 32 && p; guard++) {
+        if (p == (PyObject *)want) return 1;
+        if (p->kind != PY_CLASS) break;
+        p = ((PyClass *)p)->base;
+    }
+    return 0;
+}
+
+static int exc_type_matches(PyObject *type, PyObject *cls) {
+    if (!type || !cls) return 0;
+    if (cls->kind == PY_TUPLE) {
+        PyTuple *t = (PyTuple *)cls;
+        for (uint16_t i = 0; i < t->len; i++)
+            if (exc_type_matches(type, t->items[i])) return 1;
+        return 0;
+    }
+    if (cls->kind != PY_CLASS) return 0;
+    if (type->kind == PY_CLASS) {
+        if (class_chain_has((PyClass *)type, (PyClass *)cls)) return 1;
+        /* Two classes created independently (a user-defined `class MyError`
+         * built by BUILD_CLASS vs. the builtin) still describe the same type
+         * when their names agree. */
+        PyStr *a = ((PyClass *)type)->name;
+        PyStr *b = ((PyClass *)cls)->name;
+        if (a && b && a->len == b->len && a->len > 0 &&
+            memcmp(a->data, b->data, a->len) == 0) return 1;
+    }
+    return 0;
+}
+
+int py_exception_matches(PyObject *exc, PyObject *cls) {
+    if (!exc || !cls) return 0;
+    if (exc->kind == PY_EXCEPTION) return exc_type_matches((PyObject *)((PyException *)exc)->cls, cls);
+    if (exc->kind == PY_CLASS)     return exc_type_matches(exc, cls);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
  * Iteration — a cursor over a list / tuple / str.
  *
  * The compiler lowers `for x in <expr>` to

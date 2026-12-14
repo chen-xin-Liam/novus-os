@@ -24,6 +24,19 @@
 #   * parse_suite() 把连续 Dedent 全排空，内层块吃掉外层的 Dedent，嵌套块后面
 #     那条语句被上级 suite 吞掉（`while ...: if ...: break` 之后的语句消失）。
 #
+# 第 188 批补上异常这一层（此前任何 `try:` 都让整个程序停下）：
+#   * 编译器从一开始就发 SETUP_FINALLY / POP_FINALLY，但 C VM 没有这两个
+#     操作码的 case —— 第一个 try 就落到 "unknown opcode"，rc = -2；
+#   * 而且 SETUP_FINALLY 的目标被补到紧跟 body 的 POP_FINALLY 上、所有
+#     except 体直接内联在正常路径里：就算把 setup 当 no-op，也会无条件跑遍
+#     每个 clause（不管有没有异常）；
+#   * `raise ValueError('x')` 里的类调用落到 __call__ 查找后返回 None，抛出去
+#     的其实是个 None，任何 except 都匹配不上；
+#   * py.h 只登记了 RuntimeError 一个异常类，其余 `except X` 求值到未定义名。
+#   落地：PyFrame 增加 handler 块栈（SETUP/POP/unwind），新增 EXCEPT_MATCH
+#   按类名/基类链匹配（支持 tuple），py_call 对异常类构造 PyException，
+#   break/continue 离开 try 时补 POP_FINALLY（否则下游异常跳回旧 handler）。
+#
 # The test builds one blob per source snippet, runs it on the host build of the
 # VM and compares the captured print() output with the expected text.
 set -euo pipefail

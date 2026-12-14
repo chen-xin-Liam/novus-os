@@ -250,6 +250,7 @@ static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtin
     f->sp       = 0;
     f->nexti    = 0;
     f->exc      = 0;
+    f->nblocks  = 0;
     return f;
 }
 
@@ -268,6 +269,34 @@ static void vm_push(PyFrame *f, PyObject *o) {
 static PyObject *vm_pop(PyFrame *f) {
     if (f->sp == 0) return 0;
     return f->stack[--f->sp];
+}
+
+/* -------------------------------------------------------------------------
+ * Exception unwinding
+ *
+ * `try` compiles to SETUP_FINALLY <handler> … POP_FINALLY, so the frame keeps
+ * a small block stack. When an exception is live (f->exc) the innermost block
+ * wins: cut the operand stack back to where SETUP_FINALLY recorded it, push
+ * the exception object as the handler's working value and resume there. With
+ * no block left the exception leaves the frame, which is what py_call turns
+ * into a NULL return for the caller.
+ *
+ * Before this existed the compiler emitted SETUP_FINALLY/POP_FINALLY but the
+ * VM had no case for them, so the first `try:` in any program died with
+ * "unknown opcode" (rc=-2) — and the handler bodies were emitted inline,
+ * meaning a working no-op would still have run every clause unconditionally.
+ * ------------------------------------------------------------------------- */
+
+static int vm_unwind(PyFrame *f) {
+    if (!f->exc) return 0;
+    if (f->nblocks == 0) return -1;
+    PyBlock b = f->blocks[--f->nblocks];
+    PyObject *exc = f->exc;
+    f->exc = 0;
+    f->sp = b.sp;
+    f->ip = code_get_bc(f->code) + b.target;
+    vm_push(f, exc);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -634,6 +663,21 @@ static BuiltinEntry builtin_table[] = {
  * py_call — dispatch to PyBuiltin (C function) or PyFunction (new frame)
  * ------------------------------------------------------------------------- */
 
+/* Is this class (or one of its bases) an exception type? Builtin exception
+ * classes carry a `__exception__` marker attribute; user classes inherit it
+ * through the base chain, so `class MyError(Exception)` behaves the same. */
+static int class_is_exception(PyClass *c) {
+    PyObject *p = (PyObject *)c;
+    PyStr *mark = (PyStr *)py_str_new((const uint8_t *)"__exception__", 13);
+    for (int guard = 0; guard < 32 && p; guard++) {
+        if (p->kind != PY_CLASS) break;
+        PyClass *pc = (PyClass *)p;
+        if (py_dict_get(pc->attrs, (PyObject *)mark)) return 1;
+        p = pc->base;
+    }
+    return 0;
+}
+
 static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
     if (!func) return py_none();
 
@@ -641,6 +685,18 @@ static PyObject *py_call(PyObject *func, PyObject **args, uint16_t nargs) {
         PyBuiltin *b = (PyBuiltin *)func;
         if (b->fn) return b->fn((PyObject *)args, nargs);
         return py_none();
+    }
+
+    if (func->kind == PY_CLASS) {
+        /* Calling a class builds an object. Before this, `ValueError("x")`
+         * fell through to the __call__ lookup, found nothing and returned
+         * None — so `raise ValueError("x")` raised a *None*, which no
+         * `except` clause could ever match. */
+        PyClass *c = (PyClass *)func;
+        if (class_is_exception(c)) {
+            return py_exception_new(c, py_tuple_new(args, nargs));
+        }
+        return py_instance_new(c);
     }
 
     if (func->kind == PY_FUNCTION) {
@@ -851,6 +907,40 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
 
+        /* --- exception handling -------------------------------------- */
+        case OP_SETUP_FINALLY: {
+            /* Remember where to resume and how deep the operand stack was, so
+             * a raise inside the protected region can cut back to that level
+             * before entering the handler. Arg = handler bytecode offset. */
+            if (f->nblocks >= PY_BLOCK_DEPTH) {
+                f->exc = py_exception_new(
+                    (PyClass *)py_dict_get(
+                        (PyDict *)f->builtins,
+                        (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12)),
+                    py_tuple_new(0, 0));
+                break;
+            }
+            PyBlock *b = &f->blocks[f->nblocks++];
+            b->sp = f->sp;
+            b->target = arg;
+            break;
+        }
+        case OP_POP_FINALLY: {
+            /* Normal completion of the protected region: drop the block so the
+             * handlers below are not reachable by a later exception. */
+            if (f->nblocks > 0) f->nblocks--;
+            break;
+        }
+        case OP_EXCEPT_MATCH: {
+            /* Stack: [exc, cls] -> [exc, bool]. The exception stays put so the
+             * next clause can be tested against it. */
+            PyObject *cls = vm_pop(f);
+            PyObject *exc = (f->sp > 0) ? f->stack[f->sp - 1] : 0;
+            int hit = py_exception_matches(exc, cls);
+            vm_push(f, hit ? py_true() : py_false());
+            break;
+        }
+
         case OP_CALL_FUNCTION: {
             uint16_t nargs = arg;
             /* Pop args right-to-left: TOS = arg[n-1] first */
@@ -859,6 +949,10 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             for (uint16_t i = nargs; i > 0; i--) args[i - 1] = vm_pop(f);
             PyObject *func = vm_pop(f);
             PyObject *result = py_call(func, args, nargs);
+            /* py_call returns NULL when the callee frame died on an exception;
+             * hand it to this frame so a surrounding `try:` can catch what the
+             * function raised instead of silently pushing None. */
+            if (!result && g_last_exception) f->exc = g_last_exception;
             vm_push(f, result ? result : py_none());
             break;
         }
@@ -972,14 +1066,25 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
 
         case OP_RAISE_VARARGS: {
-            /* arg = number of args to the raise (0 = re-raise, 1 = exc) */
+            /* arg = number of values on the stack: 0 = bare `raise`, 1 = exc.
+             * A bare `raise` re-raises whatever is already live, which is what
+             * the `finally`/re-raise path relies on; with nothing live it is a
+             * RuntimeError as in CPython. */
             PyObject *exc = 0;
             if (arg >= 1) exc = vm_pop(f);
-            /* For now just record the exception */
-            f->exc = exc ? exc : py_none();
-            g_last_exception = f->exc;
-            /* break frame loop — caller unwinds */
-            return -1;
+            if (!exc) exc = g_last_exception;
+            if (!exc) {
+                exc = py_exception_new(
+                    (PyClass *)py_dict_get(
+                        (PyDict *)f->builtins,
+                        (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12)),
+                    py_tuple_new(0, 0));
+            }
+            f->exc = exc;
+            g_last_exception = exc;
+            /* Give the frame's own handler blocks a chance before leaving. */
+            if (vm_unwind(f) < 0) return -1;
+            break;
         }
 
         default:
@@ -988,8 +1093,11 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             return -2;
         }
 
-        /* Stop on explicit exception raised during dispatch */
-        if (f->exc) return -1;
+        /* An exception raised during dispatch unwinds to the innermost
+         * `try:` block; only when the frame has none left does it escape. */
+        if (f->exc) {
+            if (vm_unwind(f) < 0) return -1;
+        }
     }
 }
 
@@ -1011,9 +1119,28 @@ void py_vm_init(void) {
     py_dict_set(bd, (PyObject *)py_str_new((const uint8_t *)"False", 5), py_false());
     py_dict_set(bd, (PyObject *)py_str_new((const uint8_t *)"None", 4),  py_none());
 
-    /* RuntimeError as exception class stub (name-only) */
-    PyStr *err_name = (PyStr *)py_str_new((const uint8_t *)"RuntimeError", 12);
-    py_dict_set(bd, (PyObject *)err_name, (PyObject *)py_class_new(err_name, 0));
+    /* Exception classes. `raise X` / `except X` need X to actually exist in
+     * builtins; before this only RuntimeError was registered, so every other
+     * `except` clause evaluated an undefined name (None) and matched nothing.
+     * All of them derive from Exception and carry a `__exception__` marker so
+     * calling the class builds a real exception object (see py_call). */
+    static const char *exc_names[] = {
+        "Exception", "BaseException", "RuntimeError", "ValueError", "TypeError",
+        "IndexError", "KeyError", "NameError", "AttributeError",
+        "ZeroDivisionError", "ArithmeticError", "OverflowError",
+        "StopIteration", "NotImplementedError", 0
+    };
+    PyStr *exc_mark = (PyStr *)py_str_new((const uint8_t *)"__exception__", 13);
+    PyObject *exc_base = 0;
+    for (uint16_t i = 0; exc_names[i]; i++) {
+        const char *p = exc_names[i];
+        PyStr *n = (PyStr *)py_str_new((const uint8_t *)p, str_len(p));
+        PyObject *base = (i == 0) ? 0 : exc_base;
+        PyObject *cls = py_class_new(n, base);
+        py_set_attr(cls, exc_mark, py_true());
+        py_dict_set(bd, (PyObject *)n, cls);
+        if (!exc_base) exc_base = cls;
+    }
 
     /* Install each builtin function */
     for (uint16_t i = 0; builtin_table[i].name; i++) {

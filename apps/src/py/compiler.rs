@@ -43,6 +43,9 @@ struct LoopCtx {
     /// Arg offsets of `break` jumps, patched once the loop end is known.
     break_offs: [u16; MAX_LOOP_JUMPS],
     n_break: usize,
+    /// `try` blocks open at loop entry. `break` / `continue` leave those
+    /// frames' handler blocks behind unless they pop them explicitly.
+    blocks: u16,
 }
 
 /// Constant-pool entry. `Str` points into the arena (the parser already owns
@@ -122,6 +125,9 @@ pub struct Compiler<'a> {
     loops: [LoopCtx; MAX_LOOPS],
     n_loops: usize,
 
+    /* live `try` handler blocks; break/continue must pop the ones they cross */
+    nblocks: u16,
+
     pub had_error: bool,
 }
 
@@ -147,8 +153,9 @@ impl<'a> Compiler<'a> {
             n_consts: 0,
             jumps: [Jump { bc_off: 0, target: 0 }; MAX_JUMPS],
             n_jumps: 0,
-            loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0 }; MAX_LOOPS],
+            loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0, blocks: 0 }; MAX_LOOPS],
             n_loops: 0,
+            nblocks: 0,
             had_error: false,
         }
     }
@@ -161,6 +168,7 @@ impl<'a> Compiler<'a> {
         self.n_names = 0;
         self.n_consts = 0;
         self.n_jumps = 0;
+        self.nblocks = 0;
     }
 
     /// Compile a module-level node (a `TupleNode` of statements).
@@ -407,6 +415,7 @@ impl<'a> Compiler<'a> {
         self.loops[i].cont_target = cont_target;
         self.loops[i].has_iter = has_iter;
         self.loops[i].n_break = 0;
+        self.loops[i].blocks = self.nblocks;
         self.n_loops += 1;
         i
     }
@@ -434,6 +443,10 @@ impl<'a> Compiler<'a> {
             return;
         }
         let li = self.n_loops - 1;
+        /* Leave any `try:` frames between here and the loop header — a stale
+         * handler block would make a *later* exception jump into a handler the
+         * program already left (and leak one block per iteration). */
+        self.pop_blocks_to(self.loops[li].blocks);
         /* A `for` keeps its iterator in a stack slot; leave the loop balanced. */
         if self.loops[li].has_iter { self.emit(OP_POP_TOP, 0); }
         let off = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
@@ -452,8 +465,18 @@ impl<'a> Compiler<'a> {
             self.emit(OP_LOAD_CONST, 0);
             return;
         }
-        let target = self.loops[self.n_loops - 1].cont_target;
+        let li = self.n_loops - 1;
+        self.pop_blocks_to(self.loops[li].blocks);
+        let target = self.loops[li].cont_target;
         self.emit(OP_JUMP_ABSOLUTE, target);
+    }
+
+    /// Emit one POP_FINALLY per `try` block opened after `target` depth.
+    fn pop_blocks_to(&mut self, target: u16) {
+        while self.nblocks > target {
+            self.emit(OP_POP_FINALLY, 0);
+            self.nblocks -= 1;
+        }
     }
 
     fn fixup_jumps(&mut self) {
@@ -630,23 +653,7 @@ impl<'a> Compiler<'a> {
                 for j in 0..(*f).nor as usize { self.compile_stmt(unsafe { *(*f).orelse.add(j) }); }
                 self.end_loop(li);
             }
-            AstKind::Try => {
-                let t = node as *const TryNode;
-                let setup_off = self.emit_placeholder_jump(OP_SETUP_FINALLY);
-                let _body_start = self.pc();
-                for j in 0..(*t).nbody as usize { self.compile_stmt(unsafe { *(*t).body.add(j) }); }
-                let body_end = self.pc();
-                self.emit(OP_POP_FINALLY, 0);
-                self.backpatch(setup_off, body_end);
-                for j in 0..(*t).nexcepts as usize {
-                    let c_ptr = unsafe { (*t).excepts.add(j) };
-                    for k in 0..unsafe { (*c_ptr).nbody } as usize {
-                        self.compile_stmt(unsafe { *(*c_ptr).body.add(k) });
-                    }
-                }
-                for j in 0..(*t).nor as usize { self.compile_stmt(unsafe { *(*t).orelse.add(j) }); }
-                for j in 0..(*t).nfin as usize { self.compile_stmt(unsafe { *(*t).finally.add(j) }); }
-            }
+            AstKind::Try => { self.compile_try(node); }
             AstKind::With => {
                 let w = node as *const WithNode;
                 for i in 0..(*w).nitems as usize {
@@ -661,6 +668,129 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
+    }
+
+    /// `try / except [as e] / else / finally`.
+    ///
+    /// This statement had no working form at all. The old arm emitted
+    /// `SETUP_FINALLY` backpatched to the `POP_FINALLY` that followed the body
+    /// (i.e. "the handler is here"), then emitted every `except` body inline,
+    /// so even a VM that treated the setup as a no-op would have run all
+    /// clauses unconditionally. The VM in fact had no case for either opcode,
+    /// so the first `try:` in any program died with rc = -2 ("unknown opcode").
+    ///
+    /// Emitted shape (`E` = except table, `F` = finally handler):
+    ///
+    /// ```text
+    ///     SETUP_FINALLY F          ; outer guard, only with `finally:`
+    ///     SETUP_FINALLY E          ; only with `except:` / `else:`
+    ///     <body>
+    ///     POP_FINALLY              ; normal: forget the handler
+    ///     JUMP else
+    /// E:  DUP_TOP <type> EXCEPT_MATCH POP_JUMP_IF_FALSE next
+    ///     STORE e | POP_TOP
+    ///     <handler body>
+    ///     JUMP after
+    ///     ...                      ; next clause
+    ///     RAISE_VARARGS 1          ; nothing matched -> re-raise
+    /// else: <orelse>
+    /// after:
+    ///     POP_FINALLY              ; outer guard, normal path
+    ///     <finally> JUMP end
+    /// F:  <finally> RAISE_VARARGS 1
+    /// end:
+    /// ```
+    ///
+    /// The finally body is emitted twice (normal path and handler path) rather
+    /// than remembered in a second block kind; `return` inside a `try` still
+    /// skips `finally` — that needs a return-unwind path the VM does not have.
+    unsafe fn compile_try(&mut self, node: *mut u8) {
+        let t = node as *const TryNode;
+        let nexcepts = (*t).nexcepts as usize;
+        let nfin = (*t).nfin as usize;
+        let base = self.nblocks;
+
+        if nexcepts > 16 { self.had_error = true; }
+
+        let fin_setup = if nfin > 0 {
+            self.nblocks += 1;
+            Some(self.emit_placeholder_jump(OP_SETUP_FINALLY))
+        } else { None };
+        let mut except_setup: Option<u16> = None;
+        let mut else_jump: Option<u16> = None;
+        let mut handled = [0u16; 16];
+        let mut n_handled = 0usize;
+
+        if nexcepts > 0 {
+            self.nblocks += 1;
+            except_setup = Some(self.emit_placeholder_jump(OP_SETUP_FINALLY));
+        }
+        for j in 0..(*t).nbody as usize { self.compile_stmt(*(*t).body.add(j)); }
+
+        if nexcepts > 0 {
+            self.emit(OP_POP_FINALLY, 0);
+            self.nblocks -= 1;
+            else_jump = Some(self.emit_placeholder_jump(OP_JUMP_ABSOLUTE));
+            let handler = self.pc();
+            self.backpatch(except_setup.unwrap(), handler);
+            /* Handler entry: the VM pushed the exception object. */
+            for j in 0..nexcepts {
+                let c = (*t).excepts.add(j);
+                let type_ptr = (*c).exc_type;
+                if !type_ptr.is_null() {
+                    /* EXCEPT_MATCH only consumes the class, so the exception
+                     * stays on the stack for the *next* clause to test. */
+                    self.compile_expr(type_ptr);
+                    self.emit(OP_EXCEPT_MATCH, 0);
+                    let miss = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
+                    let as_name = (*c).as_name;
+                    if as_name.is_null() {
+                        self.emit(OP_POP_TOP, 0);
+                    } else {
+                        let target = self.mk_id_ptr(as_name, (*c).as_len);
+                        self.compile_store(target);
+                    }
+                    for k in 0..(*c).nbody as usize { self.compile_stmt(*(*c).body.add(k)); }
+                    if n_handled < handled.len() {
+                        handled[n_handled] = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+                        n_handled += 1;
+                    }
+                    let next = self.pc();
+                    self.backpatch(miss, next);
+                } else {
+                    /* Bare `except:` — matches anything, so later clauses are
+                     * dead code exactly as in CPython. */
+                    self.emit(OP_POP_TOP, 0);
+                    for k in 0..(*c).nbody as usize { self.compile_stmt(*(*c).body.add(k)); }
+                    if n_handled < handled.len() {
+                        handled[n_handled] = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+                        n_handled += 1;
+                    }
+                }
+            }
+            /* Fell through every clause: the exception is still on the stack. */
+            self.emit(OP_RAISE_VARARGS, 1);
+        }
+
+        let else_label = self.pc();
+        if let Some(j) = else_jump { self.backpatch(j, else_label); }
+        for j in 0..(*t).nor as usize { self.compile_stmt(*(*t).orelse.add(j)); }
+        let after = self.pc();
+        for i in 0..n_handled { self.backpatch(handled[i], after); }
+
+        if nfin > 0 {
+            self.emit(OP_POP_FINALLY, 0);          /* outer guard, normal path */
+            self.nblocks -= 1;
+            for j in 0..nfin { self.compile_stmt(*(*t).finally.add(j)); }
+            let end_jump = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+            let fin_label = self.pc();
+            self.backpatch(fin_setup.unwrap(), fin_label);
+            for j in 0..nfin { self.compile_stmt(*(*t).finally.add(j)); }
+            self.emit(OP_RAISE_VARARGS, 1);        /* re-raise after finally */
+            let end = self.pc();
+            self.backpatch(end_jump, end);
+        }
+        self.nblocks = base;
     }
 
     unsafe fn compile_expr(&mut self, node: *mut u8) {

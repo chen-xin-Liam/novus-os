@@ -92,6 +92,8 @@ pub const OP_PRECALL: u8 = 0x46;
 pub const OP_CALL_METHOD: u8 = 0x47;
 pub const OP_KW_NAMES: u8 = 0x48;
 pub const OP_LOAD_NEXT: u8 = 0x49;
+/// `except <cls>` type test. Stack: [exc, cls] -> [exc, bool].
+pub const OP_EXCEPT_MATCH: u8 = 0x4A;
 
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
@@ -170,6 +172,7 @@ pub fn op_name(op: u8) -> &'static str {
         0x47 => "CALL_METHOD",
         0x48 => "KW_NAMES",
         0x49 => "LOAD_NEXT",
+        0x4A => "EXCEPT_MATCH",
         _ => "UNKNOWN",
     }
 }

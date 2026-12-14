@@ -306,11 +306,25 @@ typedef enum {
     OP_CALL_METHOD      = 0x47,
     OP_KW_NAMES         = 0x48,
     OP_LOAD_NEXT        = 0x49,
+    /* `except ValueError as e:` has to ask "does this exception match that
+     * class?" — without an opcode for it the compiler could only run every
+     * handler unconditionally. Stack: [exc, cls] -> [exc, bool]. */
+    OP_EXCEPT_MATCH     = 0x4A,
 } PyOpcode;
 
 /* -------------------------------------------------------------------------
  * Frame — interpreter state
  * ------------------------------------------------------------------------- */
+
+#define PY_BLOCK_DEPTH   8             /* nested try/except/finally per frame */
+
+/* One entry of the frame's block stack: where to resume when an exception is
+ * raised, and how far to cut the operand stack back (CPython's excepthandler
+ * block). SETUP_FINALLY pushes one, POP_FINALLY pops one. */
+typedef struct {
+    uint16_t sp;       /* operand stack level to restore */
+    uint16_t target;   /* bytecode offset of the handler */
+} PyBlock;
 
 typedef struct {
     PyObject   *locals[PY_LOCAL_SIZE];
@@ -322,6 +336,8 @@ typedef struct {
     uint16_t    sp;            /* stack pointer (index into stack[]) */
     uint16_t    nexti;         /* next instruction index */
     PyObject   *exc;           /* current exception or NULL */
+    PyBlock     blocks[PY_BLOCK_DEPTH];
+    uint8_t     nblocks;       /* live entries in blocks[] */
 } PyFrame;
 
 /* -------------------------------------------------------------------------
@@ -362,6 +378,12 @@ PyObject *py_instance_new(PyClass *cls);
 PyObject *py_module_new(PyStr *name);
 PyObject *py_exception_new(PyClass *cls, PyObject *args);
 PyObject *py_builtin_new(PyStr *name, PyBuiltinFn fn);
+
+/* Exception matching for `except <cls>`: `cls` may be a class or a tuple of
+ * classes; the raised object may be a PyException or a bare class (from
+ * `raise SomeClass`). Base chains are walked, then names are compared so two
+ * independently created classes with the same name still match. */
+int py_exception_matches(PyObject *exc, PyObject *cls);
 
 /* Iteration (list / tuple / str). py_iter_new returns NULL for a kind that
  * cannot be walked; py_iter_next returns NULL once the sequence is exhausted. */
