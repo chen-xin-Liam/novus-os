@@ -1375,6 +1375,29 @@ fn push_byte(out: &mut [u8], n: &mut usize, c: u8) {
     }
 }
 
+/* `<blockquote>` 一层缩进四格。字体一格 6 px，所以一层 24 px，和两层嵌套
+ * 列表（2*2 格）对齐；再窄就看不出是引用，再宽一行就放不下多少字。
+ * 最深四层：八格十六格之后，1024 宽的窗口里只剩半行正文。 */
+const BQ_STEP: usize = 4;
+const BQ_MAX: usize = 4;
+
+/* 引用块的缩进写在正文里，和列表记号同路（排版层 `wrap` 保留行首空格，
+ * 悬挂缩进 `hang_len` 也会把这段空白算进续行）。只在「这一行还没有字」时
+ * 写一次：每次块级换行后由第一个真正落字的字节触发，所以
+ * `<div><p><p>` 这种连续块标签不会在空行里留下几列看不见的空格。
+ * 写的时候用当前样式，缩进和正文同色。 */
+fn bq_indent(out: &mut [u8], n: &mut usize, bq: usize, sid: u8) {
+    if bq == 0 {
+        return;
+    }
+    if *n > 0 && out[*n - 1] != b'\n' {
+        return;
+    }
+    for _ in 0..(bq * BQ_STEP).min(16) {
+        push_styled(out, n, b' ', sid);
+    }
+}
+
 fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
     /* Entities are short; a miss copies the '&' and lets the text through.
      * The names themselves live in apps/src/html_entity.rs so the host test
@@ -1469,6 +1492,9 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
      * 写法），真浏览器也只丢这一个。记下开标签之后正文游标的位置，好让下面
      * 的空白分支认出它。 */
     let mut pre_open_at: usize = usize::MAX;
+    /* `<blockquote>` 的嵌套层数：引用块里的正文、列表记号都要整体右移，
+     * 否则引用和它下面的正文长得一模一样，读不出哪几句是别人说的。 */
+    let mut bq = 0usize;
 
     link_reset();
     anchor_reset();
@@ -1509,7 +1535,18 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
                 let raw = &src[i..i + len + 1];
                 let sid = effective_style(apply);
-                lists.tag(name, is_close);
+                lists.tag_attrs(name, is_close, attrs);
+                if tag_is(name, b"blockquote") {
+                    /* 引用块：先加减层数再走块级换行，`</blockquote>` 之后
+                     * 的正文因此回到外层的缩进，而不是留在引用块里。 */
+                    if is_close {
+                        if bq > 0 {
+                            bq -= 1;
+                        }
+                    } else if bq < BQ_MAX {
+                        bq += 1;
+                    }
+                }
                 if tag_is(name, b"pre") {
                     if is_close {
                         if pre > 0 {
@@ -1675,9 +1712,14 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                  * 行首；换行已经由上面那一轮 `<li>` 是块级标签时推过，
                  * `push_nl` 不会重复。 */
                 if !is_close && tag_is(name, b"li") {
+                    /* `<li value="7">` 先把这一项的编号改掉，再取记号。 */
+                    lists.item(attrs);
                     let mut mark = [0u8; 24];
                     let mn = lists.marker(&mut mark);
-                    push_lit(out, &mut n, &mark[..mn]);
+                    if mn > 0 {
+                        bq_indent(out, &mut n, bq, sid);
+                        push_lit(out, &mut n, &mark[..mn]);
+                    }
                 }
                 /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
                  * 偏移。记在块级换行之后，锚点才落在标题自己那一行的行首，
@@ -1697,7 +1739,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 if !is_close {
                     let mut ph = [0u8; 64];
                     let pn = html_tag::placeholder(name, attrs, &mut ph);
-                    push_lit(out, &mut n, &ph[..pn]);
+                    if pn > 0 {
+                        bq_indent(out, &mut n, bq, sid);
+                        push_lit(out, &mut n, &ph[..pn]);
+                    }
                 }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
                     push_styled(out, &mut n, b' ', sid);
@@ -1705,9 +1750,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 i += len + 1;
             }
             b'&' => {
+                let sid = effective_style(apply);
+                bq_indent(out, &mut n, bq, sid);
                 let before = n;
                 decode_entity(src, &mut i, out, &mut n);
-                let sid = effective_style(apply);
                 unsafe { for k in before..n { STYLE[k] = sid; } }
             }
             b'\r' => i += 1,
@@ -1737,7 +1783,9 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
             }
             c if c < 0x20 => i += 1,
             c => {
-                push_styled(out, &mut n, c, effective_style(apply));
+                let sid = effective_style(apply);
+                bq_indent(out, &mut n, bq, sid);
+                push_styled(out, &mut n, c, sid);
                 i += 1;
             }
         }

@@ -31,15 +31,21 @@ pub const STACK_MAX: usize = 8;
 /// 在浏览器正文的列宽里还能容下字，也比 `1.` 的 3 字节记号更看得出来。
 pub const INDENT_STEP: usize = 2;
 
+/// `<ol start="N">` / `<li value="N">` 的编号上限。记号最多写 5 位数
+/// （`65535. `），再大就钳到这里：编号比正文还宽会把整项挤出右边界。
+const NUM_MAX: u16 = 65535;
+
 #[derive(Clone, Copy)]
 struct Level {
     kind: u8,
-    count: u16,
+    /// 这一层下一个项目该用的编号。`<ol>` 打开时是 `start`（缺省 1），
+    /// 每画一个记号就 +1；`<li value="7">` 会把它改成 7。
+    next: u16,
 }
 
 impl Level {
     const fn none() -> Level {
-        Level { kind: 0, count: 0 }
+        Level { kind: 0, next: 1 }
     }
 }
 
@@ -59,9 +65,17 @@ impl Lists {
         self.depth
     }
 
-    /// 每个标签到达时调用一次。只有 `ul` / `ol` 改变状态：开标签进栈，
-    /// 关标签退到最近的同种层（连同它上面误嵌套的层一起关掉）。
+    /// 每个标签到达时调用一次（不带属性的旧入口，等价于 `tag_attrs` 收到
+    /// 空属性：`<ol>` 从 1 开始数）。
     pub fn tag(&mut self, name: &[u8], is_close: bool) {
+        self.tag_attrs(name, is_close, &[]);
+    }
+
+    /// 同上，但带上标签自己的属性。目前只有 `<ol start="N">` 有用：文档里
+    /// 被拆成两段的有序列表（`…见 5. 之后` 然后 `<ol start="5">`）应当接着
+    /// 数下去，以前一律从 1 重来，两段拼起来就是 1、2、3、4、1、2。
+    /// `start` 不是十进制数字时按规范当非法值丢掉，回到 1。
+    pub fn tag_attrs(&mut self, name: &[u8], is_close: bool, attrs: &[u8]) {
         let kind = if name_is(name, b"ul") {
             KIND_UL
         } else if name_is(name, b"ol") {
@@ -82,8 +96,29 @@ impl Lists {
             return; /* 没有同种开标签：单个 `</ul>` 不改状态 */
         }
         if self.depth < STACK_MAX {
-            self.level[self.depth] = Level { kind, count: 0 };
+            let start = if kind == KIND_OL {
+                attr_num(attrs, b"start").unwrap_or(1)
+            } else {
+                1
+            };
+            self.level[self.depth] = Level { kind, next: start };
             self.depth += 1;
+        }
+    }
+
+    /// `<li>` 开始时调用，先把 `value` 属性作用到当前层（`<li value="7">`
+    /// 让这一项显示 7，后面的项接着 8、9）。不在列表里、或者属性缺失/非法时
+    /// 什么也不做——不推进计数，真正的推进在 `marker()` 里。
+    pub fn item(&mut self, attrs: &[u8]) {
+        if self.depth == 0 {
+            return;
+        }
+        let level = self.depth - 1;
+        if self.level[level].kind != KIND_OL {
+            return;
+        }
+        if let Some(v) = attr_num(attrs, b"value") {
+            self.level[level].next = v;
         }
     }
 
@@ -114,15 +149,20 @@ impl Lists {
                 2
             }
             KIND_OL => {
-                let c = self.level[level].count.saturating_add(1);
-                self.level[level].count = c;
+                let c = self.level[level].next;
+                self.level[level].next = c.saturating_add(1);
                 let mut d = [0u8; 5];
                 let mut k = 0usize;
                 let mut v = c;
-                while v > 0 && k < d.len() {
+                /* 至少写一位：`<ol start="0">` 的第一项是 `0.`，不是光秃秃
+                 * 一个 `.`（真的按 `<ol>` 的语义画出来）。 */
+                while k < d.len() {
                     d[k] = b'0' + (v % 10) as u8;
                     v /= 10;
                     k += 1;
+                    if v == 0 {
+                        break;
+                    }
                 }
                 for i in 0..k {
                     tmp[indent + i] = d[k - 1 - i];
@@ -148,6 +188,65 @@ fn name_is(name: &[u8], want: &[u8]) -> bool {
             .iter()
             .zip(want.iter())
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+/// 从标签的属性区（标签名之后、`>` 之前那一段）里取出一个十进制数字属性。
+///
+/// 只认完整属性名：前面必须是空白（或者属性区开头），所以 `data-start`、
+/// `lastart` 这种长名字不会被当成 `start`；值带不带引号都行。不是纯十进制
+/// 数字（空、`5x`、`-3`、`1e3`）就返回 `None`，由调用方回落到缺省值——半信
+/// 半疑地解析出个位数比按缺省值更糟（编号会跳错一整段）。
+fn attr_num(attrs: &[u8], name: &[u8]) -> Option<u16> {
+    let mut i = 0usize;
+    while i + name.len() <= attrs.len() {
+        let boundary = i == 0 || attrs[i - 1].is_ascii_whitespace();
+        if boundary && name_is(&attrs[i..i + name.len()], name) {
+            let mut p = i + name.len();
+            while p < attrs.len() && attrs[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= attrs.len() || attrs[p] != b'=' {
+                return None;
+            }
+            p += 1;
+            while p < attrs.len() && attrs[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let quote = if p < attrs.len() && (attrs[p] == b'"' || attrs[p] == b'\'') {
+                let q = attrs[p];
+                p += 1;
+                Some(q)
+            } else {
+                None
+            };
+            let start = p;
+            while p < attrs.len() {
+                let c = attrs[p];
+                let done = match quote {
+                    Some(q) => c == q,
+                    None => c.is_ascii_whitespace() || c == b'>' || c == b'/',
+                };
+                if done {
+                    break;
+                }
+                p += 1;
+            }
+            let val = &attrs[start..p];
+            if val.is_empty() {
+                return None;
+            }
+            let mut v: u32 = 0;
+            for c in val {
+                if !c.is_ascii_digit() {
+                    return None;
+                }
+                v = (v * 10 + (*c - b'0') as u32).min(NUM_MAX as u32);
+            }
+            return Some(v as u16);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// 一行开头的「悬挂缩进前缀」有多少字节：前导空格加上 `- ` 或 `12. `。

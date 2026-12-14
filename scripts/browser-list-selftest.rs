@@ -56,6 +56,39 @@ impl Runner {
         }
     }
 
+    /// 带属性的标签序列：`"ol start=\"5\""` 是开标签带属性，`"/ol"` 是关
+    /// 标签，`"li"` 取一个记号，`"li value=\"7\""` 先作用 `value` 再取记号。
+    fn run_attrs(&mut self, name: &str, ops: &[&str], want: &str) {
+        let mut l = Lists::new();
+        let mut got = String::new();
+
+        for op in ops {
+            if *op == "li" {
+                let mut buf = [0u8; 24];
+                let n = l.marker(&mut buf);
+                got.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>"));
+                got.push('|');
+            } else if let Some(rest) = op.strip_prefix("li ") {
+                l.item(rest.as_bytes());
+                let mut buf = [0u8; 24];
+                let n = l.marker(&mut buf);
+                got.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("<bytes>"));
+                got.push('|');
+            } else if let Some(tag) = op.strip_prefix('/') {
+                l.tag_attrs(tag.as_bytes(), true, &[]);
+            } else if let Some((tag, attrs)) = op.split_once(' ') {
+                l.tag_attrs(tag.as_bytes(), false, attrs.as_bytes());
+            } else {
+                l.tag_attrs(op.as_bytes(), false, &[]);
+            }
+        }
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {name}: want {:?}, got {:?}", want, got);
+        }
+    }
+
     /// 悬挂缩进前缀的字节数（html_list::hang_len）。
     fn hang(&mut self, name: &str, line: &str, want: usize) {
         self.num(name, html_list::hang_len(line.as_bytes()), want);
@@ -184,6 +217,51 @@ fn main() {
     r.hang("点号后没空格", "1.first", 0);
     r.hang("空行", "", 0);
     r.hang("只有空格", "    ", 4);
+
+    /* 11. `<ol start="N">`：被拆成两段的有序列表要接着数，不是每段从 1
+     *     重来（以前 `start` 属性根本没被读，1、2、3 后面接 1、2）。 */
+    r.run_attrs("ol start=5", &["ol start=\"5\"", "li", "li", "li", "/ol"],
+                "5. |6. |7. |");
+    r.run_attrs("ol start 不带引号", &["ol start=7", "li"], "7. |");
+    r.run_attrs("ol start 两侧空白", &["ol  start = \"4\" ", "li"], "4. |");
+    r.run_attrs("ol start=0", &["ol start=\"0\"", "li", "li"], "0. |1. |");
+
+    /* 12. `start` 非法时不半信半疑：空值、带字母、负数、缺等号，一律当没有
+     *     这个属性，编号从 1 开始。 */
+    r.run_attrs("start 非数字", &["ol start=\"abc\"", "li"], "1. |");
+    r.run_attrs("start 负数", &["ol start=\"-3\"", "li"], "1. |");
+    r.run_attrs("start 空值", &["ol start=\"\"", "li"], "1. |");
+    r.run_attrs("start 缺等号", &["ol start", "li"], "1. |");
+    r.run_attrs("start 数字后缀", &["ol start=\"5x\"", "li"], "1. |");
+
+    /* 13. 属性名要完整：`data-start` / `lastart` 不能被当成 `start`。 */
+    r.run_attrs("data-start 不算", &["ol data-start=\"9\"", "li"], "1. |");
+    r.run_attrs("lastart 不算", &["ol lastart=\"9\"", "li"], "1. |");
+
+    /* 14. 编号上限：65535 之后不再增长（5 位数记号已经是极限，再宽就把
+     *     正文挤出右边界）。 */
+    r.run_attrs("start 超上限", &["ol start=\"999999\"", "li", "li"],
+                "65535. |65535. |");
+
+    /* 15. `<li value="N">`：单项改号，后面的项接着数；`value` 不是数字就当
+     *     没写；不在有序列表里（`<ul>`）也没有任何作用。 */
+    r.run_attrs("li value 改号", &["ol", "li", "li value=\"7\"", "li"],
+                "1. |7. |8. |");
+    r.run_attrs("li value 非法", &["ol", "li", "li value=\"x\"", "li"],
+                "1. |2. |3. |");
+    r.run_attrs("li value 在 ul 里无效", &["ul", "li value=\"4\"", "li"],
+                "- |- |");
+    r.run_attrs("嵌套层里的 value", &["ol", "ol", "li value=\"9\""],
+                "  9. |");
+    r.run_attrs("ul 里嵌 ol start", &["ul", "ol start=\"3\"", "li", "/ol"],
+                "  3. |");
+
+    /* 16. 关掉再开一段：`start` 只作用于它自己那一层，外层计数不受影响。 */
+    r.run_attrs(
+        "两段 ol 各自计数",
+        &["ol", "li", "li", "/ol", "ol start=\"10\"", "li", "li", "/ol"],
+        "1. |2. |10. |11. |",
+    );
 
     println!("html-list: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
