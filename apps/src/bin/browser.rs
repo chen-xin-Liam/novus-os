@@ -2211,13 +2211,26 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
         };
         /* 301/302/303/307/308 carry no page: the body is at best a short
          * "moved here" stub, so rendering it left the window blank under a
-         * "Done" status. Follow the Location instead, up to a bounded chain. */
-        if c >= 300 && c < 400 && hops < MAX_REDIRECTS {
-            let mut nbuf = [0u8; URL_MAX];
-            let mut next: Option<usize> = None;
-            let mut bad_host = false;
+         * "Done" status. Follow the Location instead, up to a bounded chain.
+         *
+         * *Which* 3xx may be followed is `http_head::redirect()`'s job, not a
+         * second copy of `300 <= c < 400` here. That range test also caught
+         * 300 (Multiple Choices names several targets; the body chooses, not
+         * us), 304 (a cache revalidation answer with no body and no target)
+         * and the deprecated 305 / unused 306, and any non-standard 309..399 -
+         * a single Location header was enough to send the browser to an
+         * address the server never named as the successor. The asset loader
+         * already used the shared rule, so the same response meant two
+         * different things depending on who asked for it. */
+        if let Some((_, loc)) = http_head::redirect(&buf[..got]) {
+            /* The chain bound is the only reason to ignore a followable code;
+             * the status line below names that case instead of following
+             * forever. */
+            if hops < MAX_REDIRECTS {
+                let mut nbuf = [0u8; URL_MAX];
+                let mut next: Option<usize> = None;
+                let mut bad_host = false;
 
-            if let Some(loc) = http_head::value(&buf[..got], b"location:") {
                 if let Ok(l) = core::str::from_utf8(loc) {
                     next = resolve_url(url, l, &mut nbuf);
                     /* A Location can name a host in its own script as well, so
@@ -2257,15 +2270,15 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
                         return;
                     }
                 }
-            }
-            if let Some(n) = next {
-                ubuf[..n].copy_from_slice(&nbuf[..n]);
-                un = n;
-                hops += 1;
-                p.status = ui::l("正在跟随重定向…", "Following a redirect…");
-                set_detail(p, "");
-                draw(w, p);
-                continue;
+                if let Some(n) = next {
+                    ubuf[..n].copy_from_slice(&nbuf[..n]);
+                    un = n;
+                    hops += 1;
+                    p.status = ui::l("正在跟随重定向…", "Following a redirect…");
+                    set_detail(p, "");
+                    draw(w, p);
+                    continue;
+                }
             }
         }
         code = c;
@@ -2473,10 +2486,28 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     p.status = if p.ok {
         ui::l("已完成", "Done")
     } else if code >= 300 && code < 400 {
-        if hops >= MAX_REDIRECTS {
+        /* A 3xx that reached the painter was not followed, and "Redirect
+         * without a Location" was the only thing we used to say. Three
+         * different answers share this path: 304 is a revalidation reply and
+         * this browser keeps no cache to revalidate, 300/305/306 and the
+         * non-standard 3xx are statuses the shared rule refuses on purpose,
+         * and a followable code may simply have run out of hops. */
+        if code == 304 {
+            ui::l("页面未修改，本地没有缓存", "Not modified, and nothing is cached")
+        } else if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+            ui::l(
+                "服务器返回的重定向不能自动跟随",
+                "This redirect status cannot be followed",
+            )
+        } else if hops >= MAX_REDIRECTS {
             ui::l("重定向次数过多", "Too many redirects")
-        } else {
+        } else if http_head::value(&buf[..got], b"location:")
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+        {
             ui::l("重定向缺少 Location", "Redirect without a Location")
+        } else {
+            ui::l("重定向地址无法解析", "Redirect address could not be parsed")
         }
     } else {
         ui::l("服务器返回错误", "The server returned an error")

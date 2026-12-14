@@ -316,6 +316,30 @@ fn main() {
         b"HTTP/1.1 302 Found\r\nLocation: \r\n\r\n",
         None,
     );
+    /* 文档加载器过去不看这张表，自己再判一次 `300 <= c < 400`：于是带
+     * `Location` 的 304（缓存重新验证，浏览器没有缓存可复用）、305（已废弃的
+     * Use Proxy）和任何非标准 3xx 都被当成「去这儿取正文」，把用户送到服务器
+     * 从未指名的地址。表里这几种不跟，文档路径跟着表走。 */
+    r.redirect(
+        "304 带 Location 也不跟",
+        b"HTTP/1.1 304 Not Modified\r\nLocation: /cached.html\r\n\r\n",
+        None,
+    );
+    r.redirect(
+        "305 Use Proxy 不跟",
+        b"HTTP/1.1 305 Use Proxy\r\nLocation: http://proxy.example/\r\n\r\n",
+        None,
+    );
+    r.redirect(
+        "非标准 309 不跟",
+        b"HTTP/1.1 309 Nope\r\nLocation: /x\r\n\r\n",
+        None,
+    );
+    r.redirect(
+        "301 空 Location 不跟",
+        b"HTTP/1.1 301 Moved\r\nLocation:\r\n\r\n",
+        None,
+    );
 
     println!("http-head: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
