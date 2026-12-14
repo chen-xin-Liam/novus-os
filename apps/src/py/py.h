@@ -350,6 +350,19 @@ typedef enum {
      * the stack holds func, the positional values, the keyword values, then one
      * name string per keyword. */
     OP_CALL_FUNCTION_KW = 0x4E,
+    /* `*expr` / `**expr` unpacking in a call. The compiler builds the argument
+     * list and the keyword dict on the stack instead of counting them at
+     * compile time, because how many values a star contributes is only known
+     * at run time. Stack: [list, iterable] → [list] extends the list in place
+     * with every element of the iterable. */
+    OP_LIST_EXTEND      = 0x4F,
+    /* [dict, mapping] → [dict] merges the mapping in place, keeping insertion
+     * order; a duplicated key is a TypeError like CPython's "got multiple
+     * values for keyword argument". */
+    OP_DICT_MERGE       = 0x50,
+    /* The unpacking call itself. Stack: [func, args-list, kwargs-dict-or-None]
+     * → [result]. */
+    OP_CALL_FUNCTION_EX = 0x51,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */

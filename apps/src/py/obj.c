@@ -362,6 +362,12 @@ PyObject *py_iter_new(PyObject *src) {
     case PY_LIST:
     case PY_TUPLE:
     case PY_STR:
+    /* A dict and a set iterate over their keys / elements in insertion order.
+     * They used to be rejected here, so `for k in d:` ran zero times and
+     * `f(*d)` had nothing to unpack — an empty loop that looked like a bug in
+     * the body. Both share the PyDict layout, so key_at() already serves them. */
+    case PY_DICT:
+    case PY_SET:
         break;
     default:
         return 0;   /* not a sequence: caller treats the loop as empty */
@@ -397,6 +403,14 @@ PyObject *py_iter_next(PyObject *iter) {
         /* Byte-wise, like CPython over a str with one-byte characters:
          * iterating yields fresh 1-byte strings, not ints. */
         return py_str_new(&s->data[it->idx++], 1);
+    }
+    case PY_DICT:
+    case PY_SET: {
+        /* Keys in insertion order. key_at() skips tombstones, so deleted
+         * entries cost an index but never come back. */
+        PyDict *d = (PyDict *)src;
+        if (it->idx >= d->len) return 0;
+        return py_dict_key_at(d, it->idx++);
     }
     default:
         return 0;

@@ -1483,7 +1483,7 @@ impl<'a> Parser<'a> {
     fn parse_call(&mut self, func: *mut u8) -> *mut u8 {
         self.expect_punct(b'(');
         let line = self.cur().map(|t| t.line).unwrap_or(0);
-        let max = 16u16;
+        let max = crate::py::ast::CALL_ARG_MAX;
         let args = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
                                    core::mem::align_of::<*mut u8>())
             as *mut *mut u8;
@@ -1499,37 +1499,78 @@ impl<'a> Parser<'a> {
             as *mut *const u8;
         let kwlens = self.arena.alloc(max as usize * core::mem::size_of::<u16>(),
                                       core::mem::align_of::<u16>()) as *mut u16;
+        let kwvals = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
+                                      core::mem::align_of::<*mut u8>()) as *mut *mut u8;
+        /* One kind byte per argument slot (positional block first, then the
+         * keyword block): 0 plain, 1 `*expr`, 2 `name=expr`, 3 `**expr`. */
+        let kinds = self.arena.alloc(max as usize * 2, 1) as *mut u8;
         let mut nargs: u16 = 0;
         let mut nkw: u16 = 0;
         if !self.match_punct(b')') {
             loop {
                 if self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b")" as &[u8] { break; }
+                /* `*expr` / `**expr` unpacking. Before this the star was left
+                 * on the token stream and parse_expr() turned it into a bogus
+                 * value: `print(*[1, 2])` printed "None 2" and `f(**d)` failed
+                 * to parse at all. */
+                /* `*` / `**` are Operator tokens here, not Punctuator, so the check is on
+                 * the text alone. */
+                let mut star: u8 = 0;
+                if self.peek_text() == b"**" as &[u8] {
+                    star = 3;
+                    self.advance();
+                } else if self.peek_text() == b"*" as &[u8] {
+                    star = 1;
+                    self.advance();
+                }
                 /* `name=` is a keyword argument only for a bare `=`: `f(a == 1)`
                  * is still a positional compare. */
                 let mut kw_name: *const u8 = core::ptr::null();
                 let mut kw_len: u16 = 0;
-                let is_kw = self.peek_kind() == TokenKind::Name && self.peek_at(1) == b"=";
-                if is_kw {
-                    let t = self.peek_text();
-                    kw_name = t.as_ptr();
-                    kw_len = t.len() as u16;
-                    self.advance();
-                    self.match_op(b"=");
+                let mut is_kw = false;
+                if star == 0 {
+                    is_kw = self.peek_kind() == TokenKind::Name && self.peek_at(1) == b"=";
+                    if is_kw {
+                        let t = self.peek_text();
+                        kw_name = t.as_ptr();
+                        kw_len = t.len() as u16;
+                        self.advance();
+                        self.match_op(b"=");
+                    }
                 }
                 let e = self.parse_expr();
                 if !e.is_null() {
-                    if is_kw && nkw < max && (nargs + nkw) < max {
-                        unsafe {
-                            *args.add((nargs + nkw) as usize) = e;
-                            if !kwnames.is_null() { *kwnames.add(nkw as usize) = kw_name; }
-                            if !kwlens.is_null() { *kwlens.add(nkw as usize) = kw_len; }
-                        }
+                    if star == 1 {
+                        if nargs < max { unsafe {
+                            *args.add(nargs as usize) = e;
+                            *kinds.add(nargs as usize) = 1;
+                        } }
+                        nargs += 1;
+                    } else if star == 3 {
+                        if nkw < max { unsafe {
+                            *kwvals.add(nkw as usize) = e;
+                            *kinds.add((max + nkw) as usize) = 3;
+                            *kwnames.add(nkw as usize) = core::ptr::null();
+                            *kwlens.add(nkw as usize) = 0;
+                        } }
                         nkw += 1;
-                    } else if !is_kw && nargs < max {
-                        unsafe { *args.add(nargs as usize) = e; }
+                    } else if is_kw {
+                        if nkw < max { unsafe {
+                            *kwvals.add(nkw as usize) = e;
+                            *kinds.add((max + nkw) as usize) = 2;
+                            *kwnames.add(nkw as usize) = kw_name;
+                            *kwlens.add(nkw as usize) = kw_len;
+                        } }
+                        nkw += 1;
+                    } else {
+                        if nargs < max { unsafe {
+                            *args.add(nargs as usize) = e;
+                            *kinds.add(nargs as usize) = 0;
+                        } }
                         nargs += 1;
                     }
                 }
+                if nargs >= max && nkw >= max { break; }
                 if self.match_punct(b',') { continue; }
                 break;
             }
@@ -1542,8 +1583,10 @@ impl<'a> Parser<'a> {
             (*node).args = args;
             (*node).nargs = nargs;
             (*node).nkw = nkw;
+            (*node).kwvals = kwvals;
             (*node).kwnames = kwnames;
             (*node).kwlens = kwlens;
+            (*node).kinds = kinds;
         }
         node as *mut u8
     }

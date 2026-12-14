@@ -568,6 +568,69 @@ const CASES: &[Case] = &[
         src: "d = dict(a=1, b=2)\nprint(d)",
         expect: "{'a': 1, 'b': 2}\n",
     },
+    /* `*` / `**` unpacking. The star used to stay on the token stream, so
+     * `print(*[1, 2])` printed "None 2" and `f(**d)` did not parse at all
+     * (the whole statement vanished, or the call died with rc=-1). */
+    Case {
+        name: "star_positional_list",
+        src: "print(*[1, 2])",
+        expect: "1 2\n",
+    },
+    Case {
+        name: "star_with_sep",
+        src: "print(*[1, 2], sep='-')",
+        expect: "1-2\n",
+    },
+    Case {
+        name: "star_between_plain_args",
+        src: "print(0, *[1, 2], 3)",
+        expect: "0 1 2 3\n",
+    },
+    Case {
+        name: "star_string",
+        src: "print(*'ab')",
+        expect: "a b\n",
+    },
+    Case {
+        name: "star_empty_list",
+        src: "print('a', *[], 'b')",
+        expect: "a b\n",
+    },
+    Case {
+        name: "star_twice",
+        src: "print(*[1, 2], *[3, 4])",
+        expect: "1 2 3 4\n",
+    },
+    Case {
+        name: "starstar_dict",
+        src: "def f(a, b):\n    return a * 10 + b\nprint(f(**{'a': 5, 'b': 6}))",
+        expect: "56\n",
+    },
+    Case {
+        name: "starstar_plus_keyword",
+        src: "def f(a, b):\n    return a * 10 + b\nprint(f(**{'a': 5}, b=7))",
+        expect: "57\n",
+    },
+    Case {
+        name: "starstar_with_positional",
+        src: "def f(a, b):\n    return a * 10 + b\nd = {'b': 6}\nprint(f(2, **d))",
+        expect: "26\n",
+    },
+    Case {
+        name: "dict_iterates_keys",
+        src: "d = {'x': 1, 'y': 2}\nfor k in d:\n    print(k)",
+        expect: "x\ny\n",
+    },
+    Case {
+        name: "starstar_unknown_raises",
+        src: "def f(a, b):\n    return a\nx = 0\ntry:\n    f(**{'x': 1})\nexcept TypeError:\n    x = 1\nprint(x)",
+        expect: "1\n",
+    },
+    Case {
+        name: "star_not_iterable_raises",
+        src: "def f(a, b):\n    return a\nx = 0\ntry:\n    f(*5)\nexcept TypeError:\n    x = 1\nprint(x)",
+        expect: "1\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

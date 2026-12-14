@@ -107,6 +107,13 @@ pub const OP_EXCEPT_MATCH: u8 = 0x4A;
 /// (`LOAD_CONST`), so no extra opcode is needed to push them.
 pub const OP_CALL_FUNCTION_KW: u8 = 0x4E;
 
+/// `*expr` unpacking into the argument list being built: `[list, iterable] -> [list]`.
+pub const OP_LIST_EXTEND: u8 = 0x4F;
+/// `**expr` merging into the keyword dict being built: `[dict, mapping] -> [dict]`.
+pub const OP_DICT_MERGE: u8 = 0x50;
+/// Call with runtime-built arguments: `[func, args-list, kwargs-dict|None] -> [result]`.
+pub const OP_CALL_FUNCTION_EX: u8 = 0x51;
+
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
     match op {
@@ -189,6 +196,9 @@ pub fn op_name(op: u8) -> &'static str {
         0x4C => "RERAISE",
         0x4D => "JUMP_UNWIND",
         0x4E => "CALL_FUNCTION_KW",
+        0x4F => "LIST_EXTEND",
+        0x50 => "DICT_MERGE",
+        0x51 => "CALL_FUNCTION_EX",
         _ => "UNKNOWN",
     }
 }

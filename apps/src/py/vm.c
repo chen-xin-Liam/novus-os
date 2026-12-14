@@ -1060,6 +1060,41 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
 }
 
 /* -------------------------------------------------------------------------
+ * `*expr` / `**expr` in a call
+ * ------------------------------------------------------------------------- */
+
+/* Append every element of `src` to `l`. Used by OP_LIST_EXTEND. Returns 0 when
+ * src is not iterable, so the caller raises TypeError instead of quietly
+ * calling with fewer arguments than the source asked for. */
+static int list_extend_from(PyList *l, PyObject *src) {
+    if (!l || !src) return 0;
+    PyObject *it = py_iter_new(src);
+    if (!it) return 0;
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0) {
+        if (py_list_append(l, v) < 0) return 0;
+    }
+    return 1;
+}
+
+/* Merge `src` (a dict) into `d`. Duplicate keys are a TypeError, like CPython's
+ * "got multiple values for keyword argument 'x'" — silently overwriting would
+ * hide a call that names the same parameter twice. */
+static int dict_merge_from(PyDict *d, PyObject *src) {
+    if (!d || !src || src->kind != PY_DICT) return 0;
+    PyDict *s = (PyDict *)src;
+    uint16_t n = py_dict_len(s);
+    for (uint16_t i = 0; i < n; i++) {
+        PyObject *k = py_dict_key_at(s, i);
+        if (!k) continue;
+        if (k->kind != PY_STR) return 0;
+        if (py_dict_has(d, k)) return 0;
+        py_dict_set(d, k, py_dict_get(s, k));
+    }
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
  * Main interpreter loop — operates on a single PyFrame
  * ------------------------------------------------------------------------- */
 
@@ -1347,6 +1382,66 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             for (uint16_t i = total; i > 0; i--) vals[i - 1] = vm_pop(f);
             PyObject *func = vm_pop(f);
             PyObject *result = py_call_kw(func, vals, npos, names, vals + npos, nkw);
+            if (!result && g_last_exception) f->exc = g_last_exception;
+            vm_push(f, result ? result : py_none());
+            break;
+        }
+
+        case OP_LIST_EXTEND: {
+            /* `*expr` in a call: append what the iterable yields to the
+             * argument list being built. Before this the star stayed in the
+             * token stream, parse_expr() turned it into a value and
+             * `print(*[1, 2])` printed "None 2". */
+            PyObject *src = vm_pop(f);
+            PyObject *lst = vm_pop(f);
+            if (!lst || lst->kind != PY_LIST || !list_extend_from((PyList *)lst, src)) {
+                vm_push(f, py_none());
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
+            vm_push(f, lst);
+            break;
+        }
+
+        case OP_DICT_MERGE: {
+            /* `**expr` in a call: merge the mapping into the keyword dict. */
+            PyObject *src = vm_pop(f);
+            PyObject *d = vm_pop(f);
+            if (!d || d->kind != PY_DICT || !dict_merge_from((PyDict *)d, src)) {
+                vm_push(f, py_none());
+                vm_raise_builtin(f, "TypeError", 9);
+                break;
+            }
+            vm_push(f, d);
+            break;
+        }
+
+        case OP_CALL_FUNCTION_EX: {
+            /* Stack: func, args list, kwargs dict (or None). The counts are only
+             * known now, so the list and dict are unpacked here and handed to
+             * the same dispatchers the counted call opcodes use. */
+            PyObject *kwd = vm_pop(f);
+            PyObject *argl = vm_pop(f);
+            PyObject *func = vm_pop(f);
+            if (!argl || argl->kind != PY_LIST) { vm_raise_builtin(f, "TypeError", 9); break; }
+            PyList *l = (PyList *)argl;
+            uint16_t npos = l->len;
+            int use_kw = kwd && kwd->kind == PY_DICT && py_dict_len((PyDict *)kwd) > 0;
+            uint16_t nkw = use_kw ? py_dict_len((PyDict *)kwd) : 0;
+            uint16_t total = (uint16_t)(npos + nkw);
+            PyObject **vals = (PyObject **)py_arena_alloc(
+                (uint32_t)((total + 1) * sizeof(PyObject *)), 8);
+            PyObject **names = nkw ? (PyObject **)py_arena_alloc(
+                (uint32_t)(nkw * sizeof(PyObject *)), 8) : 0;
+            if (!vals || (nkw && !names)) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            for (uint16_t i = 0; i < npos; i++) vals[i] = l->items ? l->items[i] : 0;
+            for (uint16_t k = 0; k < nkw; k++) {
+                names[k] = py_dict_key_at((PyDict *)kwd, k);
+                vals[npos + k] = names[k] ? py_dict_get((PyDict *)kwd, names[k]) : 0;
+            }
+            PyObject *result = use_kw
+                ? py_call_kw(func, vals, npos, names, vals + npos, nkw)
+                : py_call(func, vals, npos);
             if (!result && g_last_exception) f->exc = g_last_exception;
             vm_push(f, result ? result : py_none());
             break;

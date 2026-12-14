@@ -212,19 +212,34 @@ pub struct BoolOpNode {
  * Call / Attribute / Subscript
  * ------------------------------------------------------------------------- */
 
+/// Upper bound on arguments per call (positional block and keyword block each).
+/// It is also the stride between the positional and the keyword kind bytes in
+/// `CallNode::kinds`, so the compiler finds `kinds[CALL_ARG_MAX + k]` without
+/// having to know how many positional arguments there turned out to be.
+pub const CALL_ARG_MAX: u16 = 16;
+
 #[repr(C)]
 pub struct CallNode {
     pub head: NodeHead,
     pub func: *mut u8,
     pub args: *mut *mut u8,
     pub nargs: u16,
-    /* Keyword arguments. `args[nargs..nargs+nkw]` holds their values and
-     * `kwnames[k]` / `kwlens[k]` the spelled name, in source order. Keeping
-     * them out of `nargs` is what lets the call still be a normal positional
-     * call when nkw == 0. */
+    /* Keyword arguments, in source order: `args[nargs..]` would be the natural
+     * home, but a later `*expr` grows nargs and would then overwrite an
+     * already-stored keyword, so they live in their own array. `kwnames[k]` /
+     * `kwlens[k]` hold the spelled name (null for `**expr`). Keeping them out
+     * of `nargs` is what lets the call still be a normal positional call when
+     * nkw == 0. */
     pub nkw: u16,
+    pub kwvals: *mut *mut u8,
     pub kwnames: *mut *const u8,
     pub kwlens: *mut u16,
+    /* Argument kinds: kinds[0..nargs] for the positional block, kinds[nargs+k]
+     * for keyword k. 0 = plain positional, 1 = `*expr`, 2 = `name=expr`,
+     * 3 = `**expr`. Before this the `*` of `print(*[1, 2])` was left on the
+     * token stream, parse_expr() turned it into a bogus value and the call
+     * printed "None 2"; `f(**d)` did not even parse. */
+    pub kinds: *mut u8,
 }
 
 #[repr(C)]

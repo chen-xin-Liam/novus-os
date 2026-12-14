@@ -382,7 +382,7 @@ impl<'a> Compiler<'a> {
             AstKind::UnaryOp => { let u = node as *const UnaryOpNode; self.collect_scopes((*u).operand); }
             AstKind::Compare => { let c = node as *const CompareNode; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
             AstKind::BoolOp => { let b = node as *const BoolOpNode; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
-            AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..((*c).nargs as usize + (*c).nkw as usize) { self.collect_scopes(unsafe { *(*c).args.add(i) }); } }
+            AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } for k in 0..(*c).nkw as usize { self.collect_scopes(unsafe { *(*c).kwvals.add(k) }); } }
             AstKind::Subscript => { let s = node as *const SubscriptNode; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
             AstKind::ListNode | AstKind::SetNode => { let t = node as *const TupleNode; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
             AstKind::DictNode => { let d = node as *const DictNode; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
@@ -1312,20 +1312,85 @@ impl<'a> Compiler<'a> {
                 self.compile_expr((*c).func);
                 let npos = (*c).nargs;
                 let nkw = (*c).nkw;
-                /* positional values first, then the keyword values */
-                for i in 0..(npos as usize + nkw as usize) { self.compile_expr(unsafe { *(*c).args.add(i) }); }
-                if nkw == 0 {
-                    self.emit(OP_CALL_FUNCTION, npos);
-                } else {
-                    /* one name string per keyword, on top of the values; the
-                     * VM pops them before it pops the values */
-                    for k in 0..nkw as usize {
-                        let np = unsafe { *(*c).kwnames.add(k) };
-                        let nl = unsafe { *(*c).kwlens.add(k) };
-                        let idx = self.add_const(ConstVal::Str(np, nl));
-                        self.emit(OP_LOAD_CONST, idx);
+                let kinds = (*c).kinds;
+                /* Does any argument need run-time expansion? `*` / `**` make the
+                 * argument count unknown at compile time, so those calls build a
+                 * list and a dict on the stack and go through CALL_FUNCTION_EX
+                 * instead of the counted opcodes. */
+                let mut has_star = false;
+                for i in 0..npos as usize {
+                    if !kinds.is_null() && unsafe { *kinds.add(i) } != 0 { has_star = true; }
+                }
+                for k in 0..nkw as usize {
+                    if !kinds.is_null() && unsafe { *kinds.add(CALL_ARG_MAX as usize + k) } == 3 { has_star = true; }
+                }
+                if has_star {
+                    /* Positional side: start from an empty list, then extend it
+                     * with each plain run (BUILD_LIST n) or with each `*expr`. */
+                    self.emit(OP_BUILD_LIST, 0);
+                    let mut i = 0usize;
+                    while i < npos as usize {
+                        if unsafe { *kinds.add(i) } == 1 {
+                            self.compile_expr(unsafe { *(*c).args.add(i) });
+                            self.emit(OP_LIST_EXTEND, 0);
+                            i += 1;
+                        } else {
+                            let start = i;
+                            while i < npos as usize && unsafe { *kinds.add(i) } == 0 {
+                                self.compile_expr(unsafe { *(*c).args.add(i) });
+                                i += 1;
+                            }
+                            self.emit(OP_BUILD_LIST, (i - start) as u16);
+                            self.emit(OP_LIST_EXTEND, 0);
+                        }
                     }
-                    self.emit(OP_CALL_FUNCTION_KW, (npos & 0xFF) | ((nkw & 0xFF) << 8));
+                    /* Keyword side: the same shape with dicts. A run of
+                     * `name=value` pairs becomes one BUILD_DICT that is then
+                     * merged, so insertion order matches the source. */
+                    if nkw == 0 {
+                        let idx = self.add_const(ConstVal::None);
+                        self.emit(OP_LOAD_CONST, idx);
+                    } else {
+                        self.emit(OP_BUILD_DICT, 0);
+                        let mut k = 0usize;
+                        while k < nkw as usize {
+                            if unsafe { *kinds.add(CALL_ARG_MAX as usize + k) } == 3 {
+                                self.compile_expr(unsafe { *(*c).kwvals.add(k) });
+                                self.emit(OP_DICT_MERGE, 0);
+                                k += 1;
+                            } else {
+                                let start = k;
+                                while k < nkw as usize && unsafe { *kinds.add(CALL_ARG_MAX as usize + k) } == 2 {
+                                    let np = unsafe { *(*c).kwnames.add(k) };
+                                    let nl = unsafe { *(*c).kwlens.add(k) };
+                                    let idx = self.add_const(ConstVal::Str(np, nl));
+                                    self.emit(OP_LOAD_CONST, idx);
+                                    self.compile_expr(unsafe { *(*c).kwvals.add(k) });
+                                    k += 1;
+                                }
+                                self.emit(OP_BUILD_DICT, (k - start) as u16);
+                                self.emit(OP_DICT_MERGE, 0);
+                            }
+                        }
+                    }
+                    self.emit(OP_CALL_FUNCTION_EX, 0);
+                } else {
+                    /* positional values first, then the keyword values */
+                    for i in 0..npos as usize { self.compile_expr(unsafe { *(*c).args.add(i) }); }
+                    for k in 0..nkw as usize { self.compile_expr(unsafe { *(*c).kwvals.add(k) }); }
+                    if nkw == 0 {
+                        self.emit(OP_CALL_FUNCTION, npos);
+                    } else {
+                        /* one name string per keyword, on top of the values; the
+                         * VM pops them before it pops the values */
+                        for k in 0..nkw as usize {
+                            let np = unsafe { *(*c).kwnames.add(k) };
+                            let nl = unsafe { *(*c).kwlens.add(k) };
+                            let idx = self.add_const(ConstVal::Str(np, nl));
+                            self.emit(OP_LOAD_CONST, idx);
+                        }
+                        self.emit(OP_CALL_FUNCTION_KW, (npos & 0xFF) | ((nkw & 0xFF) << 8));
+                    }
                 }
             }
             AstKind::Attribute => {
