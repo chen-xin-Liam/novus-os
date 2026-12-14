@@ -324,6 +324,68 @@ const CASES: &[Case] = &[
         src: "def g():\n    raise ValueError('boom')\ntry:\n    g()\nexcept ValueError:\n    print('caught')",
         expect: "caught\n",
     },
+    /* print() / str() / repr() used to answer "<object>" for every container.
+     * Expectations below are CPython 3 output. */
+    Case {
+        name: "print_list_repr",
+        src: "l = [1, 2, 3]\nprint(l)\nprint([])\nprint(['a', 'b'])",
+        expect: "[1, 2, 3]\n[]\n['a', 'b']\n",
+    },
+    Case {
+        name: "print_nested_list",
+        src: "print([[1, 2], [3]])\nprint([None, True, False])",
+        expect: "[[1, 2], [3]]\n[None, True, False]\n",
+    },
+    Case {
+        name: "print_tuple_repr",
+        src: "print((1, 2))\nprint((1,))\nprint(())",
+        expect: "(1, 2)\n(1,)\n()\n",
+    },
+    Case {
+        name: "print_dict_repr",
+        src: "print({'k': 1})\nprint({})\nprint({'k': [1]})",
+        expect: "{'k': 1}\n{}\n{'k': [1]}\n",
+    },
+    Case {
+        name: "print_set_literal",
+        src: "print({'x'})\nprint(set())",
+        expect: "{'x'}\nset()\n",
+    },
+    Case {
+        name: "set_literal_len",
+        src: "s = {'a', 'b'}\nprint(len(s))\nprint('a' in s)",
+        expect: "2\nTrue\n",
+    },
+    Case {
+        name: "repr_quotes",
+        src: "print(repr('hi'))\nprint(repr(\"it's\"))\nprint(repr('a\"b'))",
+        expect: "'hi'\n\"it's\"\n'a\"b'\n",
+    },
+    Case {
+        name: "list_str_escapes",
+        src: "print(['a\\nb', 'tab\\there', 'q\\\\z'])",
+        expect: "['a\\nb', 'tab\\there', 'q\\\\z']\n",
+    },
+    Case {
+        name: "float_keeps_point",
+        src: "print(1.0)\nprint(3.5)\nprint(str(2.0))",
+        expect: "1.0\n3.5\n2.0\n",
+    },
+    Case {
+        name: "str_of_list",
+        src: "print(str([1, 2]))\nprint('x' + str([1]))",
+        expect: "[1, 2]\nx[1]\n",
+    },
+    Case {
+        name: "exc_message_str",
+        src: "try:\n    raise ValueError('bad thing')\nexcept ValueError as e:\n    print(e)",
+        expect: "bad thing\n",
+    },
+    Case {
+        name: "exc_message_repr",
+        src: "try:\n    raise ValueError('bad thing')\nexcept ValueError as e:\n    print(repr(e))",
+        expect: "ValueError('bad thing')\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

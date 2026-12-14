@@ -145,10 +145,10 @@ static void out_bytes(const char *s, uint64_t len) {
     if (s && len) py_out_write((const uint8_t *)s, len);
 }
 
-/* Decimal rendering for print(): the object model has no int→str helper, so
- * bi_print used to emit "?" for every number. */
-static void out_int(int64_t v) {
-    char buf[24];
+/* Decimal rendering shared by print(), str() and repr(). The object model has
+ * no int→str helper, so the digits are formatted here and the caller decides
+ * where the bytes land (console or a Python string). */
+static int fmt_int(char *buf, int64_t v) {
     int n = 0;
     uint64_t u;
     if (v < 0) {
@@ -165,33 +165,223 @@ static void out_int(int64_t v) {
         while (u) { tmp[t++] = (char)('0' + (u % 10)); u /= 10; }
     }
     while (t > 0) buf[n++] = tmp[--t];
-    out_bytes(buf, (uint64_t)n);
+    return n;
 }
 
-/* Up to 6 decimals, trailing zeros trimmed: enough for print() and stable for
- * the host test. */
-static void out_float(double d) {
-    if (d != d) { out_bytes("nan", 3); return; }
-    if (d > 1.0e308 * 10.0) { out_bytes("inf", 3); return; }
-    if (d < -1.0e308 * 10.0) { out_bytes("-inf", 4); return; }
+/* Up to 6 decimals, trailing zeros trimmed, but a float always keeps a
+ * fractional part: print(1.0) used to say "1", which is the int's spelling. */
+static int fmt_float(char *buf, double d) {
+    int n = 0;
+    if (d != d) { buf[0] = 'n'; buf[1] = 'a'; buf[2] = 'n'; return 3; }
+    if (d > 1.0e308 * 10.0) { buf[0] = 'i'; buf[1] = 'n'; buf[2] = 'f'; return 3; }
+    if (d < -1.0e308 * 10.0) {
+        buf[0] = '-'; buf[1] = 'i'; buf[2] = 'n'; buf[3] = 'f'; return 4;
+    }
     int64_t ip = (int64_t)d;
-    if (d < 0 && ip == 0) out_bytes("-", 1);
-    out_int(ip);
+    if (d < 0 && ip == 0) buf[n++] = '-';
+    n += fmt_int(buf + n, ip);
     double frac = d - (double)ip;
     if (frac < 0) frac = -frac;
-    char buf[8];
-    int n = 0;
-    buf[n++] = '.';
+    char fb[8];
+    int fn = 0;
+    fb[fn++] = '.';
     for (int i = 0; i < 6; i++) {
         frac *= 10.0;
         int digit = (int)frac;
         if (digit < 0) digit = 0;
         if (digit > 9) digit = 9;
-        buf[n++] = (char)('0' + digit);
+        fb[fn++] = (char)('0' + digit);
         frac -= (double)digit;
     }
-    while (n > 1 && buf[n - 1] == '0') n--;
-    if (n > 1) out_bytes(buf, (uint64_t)n);
+    while (fn > 1 && fb[fn - 1] == '0') fn--;
+    if (fn == 1) fb[fn++] = '0';
+    for (int i = 0; i < fn; i++) buf[n++] = fb[i];
+    return n;
+}
+
+/* -------------------------------------------------------------------------
+ * Text of an object: print(), str() and repr() share one renderer.
+ *
+ * print() answered "<object>" for every list / tuple / dict / set, str()
+ * answered "?" for the same objects, and `print(e)` on a caught exception said
+ * "<object>" instead of its message — a program could build a list and never
+ * display it. The renderer below walks the object graph; a sink decides where
+ * the bytes go (console for print(), a byte buffer for the builtins that must
+ * return a string).
+ * ------------------------------------------------------------------------- */
+
+typedef void (*ReprSink)(void *ctx, const char *s, uint32_t n);
+
+typedef struct {
+    uint8_t *buf;
+    uint32_t cap;
+    uint32_t len;
+} ReprBuf;
+
+/* Deep enough for real programs, shallow enough that a self-referencing
+ * container cannot loop forever. */
+#define REPR_MAX_DEPTH 5
+
+static void sink_out(void *ctx, const char *s, uint32_t n) {
+    (void)ctx;
+    out_bytes(s, (uint64_t)n);
+}
+
+static void sink_buf(void *ctx, const char *s, uint32_t n) {
+    ReprBuf *b = (ReprBuf *)ctx;
+    for (uint32_t i = 0; i < n; i++) {
+        if (b->len >= b->cap) return;
+        b->buf[b->len++] = (uint8_t)s[i];
+    }
+}
+
+static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested);
+
+static void rs_lit(ReprSink sink, void *ctx, const char *s) {
+    uint32_t n = 0;
+    while (s[n]) n++;
+    sink(ctx, s, n);
+}
+
+static void rs_name(ReprSink sink, void *ctx, PyStr *s) {
+    if (s) sink(ctx, (const char *)s->data, s->len);
+}
+
+/* Quoted string, Python style: single quotes unless the text contains a single
+ * quote and no double quote, with CPython's escapes for control bytes. */
+static void rs_str(ReprSink sink, void *ctx, PyStr *s) {
+    uint8_t has_s = 0, has_d = 0;
+    for (uint16_t i = 0; i < s->len; i++) {
+        if (s->data[i] == '\'') has_s = 1;
+        else if (s->data[i] == '"') has_d = 1;
+    }
+    char q = (has_s && !has_d) ? '"' : '\'';
+    sink(ctx, &q, 1);
+    for (uint16_t i = 0; i < s->len; i++) {
+        uint8_t c = s->data[i];
+        char esc[4];
+        if (c == '\\') { esc[0] = '\\'; esc[1] = '\\'; sink(ctx, esc, 2); }
+        else if (c == (uint8_t)q) { esc[0] = '\\'; esc[1] = q; sink(ctx, esc, 2); }
+        else if (c == '\n') { esc[0] = '\\'; esc[1] = 'n'; sink(ctx, esc, 2); }
+        else if (c == '\r') { esc[0] = '\\'; esc[1] = 'r'; sink(ctx, esc, 2); }
+        else if (c == '\t') { esc[0] = '\\'; esc[1] = 't'; sink(ctx, esc, 2); }
+        else if (c < 0x20 || c == 0x7f) {
+            const char *hex = "0123456789abcdef";
+            esc[0] = '\\'; esc[1] = 'x';
+            esc[2] = hex[c >> 4]; esc[3] = hex[c & 15];
+            sink(ctx, esc, 4);
+        } else {
+            sink(ctx, (const char *)&c, 1);
+        }
+    }
+    sink(ctx, &q, 1);
+}
+
+/* Render one object. `nested` is true when the value sits inside a container
+ * (or came from repr()), where strings must be quoted. */
+static void rs_obj(ReprSink sink, void *ctx, PyObject *o, int depth, int nested) {
+    if (!o) { rs_lit(sink, ctx, "None"); return; }
+    if (depth > REPR_MAX_DEPTH) { rs_lit(sink, ctx, "..."); return; }
+    char nb[24];
+    switch (o->kind) {
+    case PY_NONE: rs_lit(sink, ctx, "None"); return;
+    case PY_BOOL: rs_lit(sink, ctx, o == PY_TRUE_OBJ ? "True" : "False"); return;
+    case PY_INT: {
+        int n = fmt_int(nb, ((PyInt *)o)->value);
+        sink(ctx, nb, (uint32_t)n);
+        return;
+    }
+    case PY_FLOAT: {
+        int n = fmt_float(nb, ((PyFloat *)o)->value);
+        sink(ctx, nb, (uint32_t)n);
+        return;
+    }
+    case PY_STR:
+        if (nested) rs_str(sink, ctx, (PyStr *)o);
+        else { PyStr *s = (PyStr *)o; sink(ctx, (const char *)s->data, s->len); }
+        return;
+    case PY_LIST: {
+        PyList *l = (PyList *)o;
+        rs_lit(sink, ctx, "[");
+        for (uint16_t i = 0; i < l->len; i++) {
+            if (i) rs_lit(sink, ctx, ", ");
+            rs_obj(sink, ctx, l->items[i], depth + 1, 1);
+        }
+        rs_lit(sink, ctx, "]");
+        return;
+    }
+    case PY_TUPLE: {
+        PyTuple *t = (PyTuple *)o;
+        rs_lit(sink, ctx, "(");
+        for (uint16_t i = 0; i < t->len; i++) {
+            if (i) rs_lit(sink, ctx, ", ");
+            rs_obj(sink, ctx, t->items[i], depth + 1, 1);
+        }
+        /* `(1,)` — a one-element tuple needs the comma or it reads as a group. */
+        if (t->len == 1) rs_lit(sink, ctx, ",");
+        rs_lit(sink, ctx, ")");
+        return;
+    }
+    case PY_SET:
+    case PY_DICT: {
+        PyDict *d = (PyDict *)o;
+        if (o->kind == PY_SET && d->len == 0) { rs_lit(sink, ctx, "set()"); return; }
+        rs_lit(sink, ctx, "{");
+        uint16_t shown = 0;
+        for (uint16_t i = 0; i < d->cap; i++) {
+            PyObject *k = d->slots[i * 2];
+            if (!k) continue;
+            if (shown++) rs_lit(sink, ctx, ", ");
+            rs_obj(sink, ctx, k, depth + 1, 1);
+            if (o->kind == PY_DICT) {
+                rs_lit(sink, ctx, ": ");
+                rs_obj(sink, ctx, d->slots[i * 2 + 1], depth + 1, 1);
+            }
+        }
+        rs_lit(sink, ctx, "}");
+        return;
+    }
+    case PY_EXCEPTION: {
+        PyException *e = (PyException *)o;
+        PyObject *args = e->args;
+        uint16_t n = 0;
+        if (args && args->kind == PY_TUPLE) n = ((PyTuple *)args)->len;
+        if (!nested) {
+            /* str(exc): the message itself. No args -> nothing, one arg -> str
+             * of it, several -> the args tuple. */
+            if (n == 0) return;
+            if (n == 1) { rs_obj(sink, ctx, ((PyTuple *)args)->items[0], depth + 1, 0); return; }
+            rs_obj(sink, ctx, args, depth + 1, 1);
+            return;
+        }
+        rs_name(sink, ctx, e->cls ? e->cls->name : 0);
+        rs_lit(sink, ctx, "(");
+        for (uint16_t i = 0; i < n; i++) {
+            if (i) rs_lit(sink, ctx, ", ");
+            rs_obj(sink, ctx, ((PyTuple *)args)->items[i], depth + 1, 1);
+        }
+        rs_lit(sink, ctx, ")");
+        return;
+    }
+    case PY_CLASS:
+        rs_lit(sink, ctx, "<class '");
+        rs_name(sink, ctx, ((PyClass *)o)->name);
+        rs_lit(sink, ctx, "'>");
+        return;
+    case PY_INSTANCE: {
+        PyInstance *inst = (PyInstance *)o;
+        rs_lit(sink, ctx, "<");
+        if (inst->cls) rs_name(sink, ctx, inst->cls->name);
+        rs_lit(sink, ctx, " object>");
+        return;
+    }
+    case PY_MODULE:
+        rs_lit(sink, ctx, "<module '");
+        rs_name(sink, ctx, ((PyModule *)o)->name);
+        rs_lit(sink, ctx, "'>");
+        return;
+    }
+    rs_lit(sink, ctx, "<object>");
 }
 
 /* -------------------------------------------------------------------------
@@ -337,35 +527,10 @@ static int vm_run_finally(PyFrame *f) {
 /* Forward declaration of PyBuiltinFn signature matching py.h */
 
 static PyObject *bi_print(PyObject *args, uint16_t nargs) {
-    /* Concatenate all stringified args with single spaces */
+    /* str() of every argument, single spaces between them */
     for (uint16_t i = 0; i < nargs; i++) {
         if (i > 0) out_bytes(" ", 1);
-        PyObject *a = ((PyObject **)args)[i];  /* args is actually array-of-PyObject*, see call site */
-        if (!a) { out_bytes("None", 4); continue; }
-        switch (a->kind) {
-        case PY_STR: {
-            PyStr *s = (PyStr *)a;
-            out_bytes((const char *)s->data, s->len);
-            break;
-        }
-        case PY_INT:
-            out_int(((PyInt *)a)->value);
-            break;
-        case PY_FLOAT:
-            out_float(((PyFloat *)a)->value);
-            break;
-        case PY_BOOL:
-            if (a == PY_TRUE_OBJ) out_bytes("True", 4);
-            else out_bytes("False", 5);
-            break;
-        case PY_NONE:
-            out_bytes("None", 4);
-            break;
-        default:
-            /* Containers are not rendered yet; say so instead of guessing. */
-            out_bytes("<object>", 8);
-            break;
-        }
+        rs_obj(sink_out, 0, ((PyObject **)args)[i], 0, 0);
     }
     out_bytes("\n", 1);
     return py_none();
@@ -421,26 +586,11 @@ static PyObject *bi_str(PyObject *args, uint16_t nargs) {
     (void)nargs;
     PyObject *a = ((PyObject **)args)[0];
     if (!a) return py_str_new((const uint8_t *)"None", 4);
-    if (a->kind == PY_STR) return a;
-    if (a->kind == PY_BOOL) {
-        if (a == PY_TRUE_OBJ)  return py_str_new((const uint8_t *)"True", 4);
-        if (a == PY_FALSE_OBJ) return py_str_new((const uint8_t *)"False", 5);
-    }
-    if (a->kind == PY_INT) {
-        char tmp[24];
-        int64_t v = ((PyInt *)a)->value;
-        int n = 0; int neg = 0;
-        if (v < 0) { neg = 1; v = -v; }
-        if (v == 0) { tmp[n++] = '0'; }
-        while (v > 0) { tmp[n++] = '0' + (int)(v % 10); v /= 10; }
-        if (neg) tmp[n++] = '-';
-        /* reverse */
-        for (int i = 0, j = n - 1; i < j; i++, j--) {
-            char t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t;
-        }
-        return py_str_new((const uint8_t *)tmp, (uint16_t)n);
-    }
-    return py_str_new((const uint8_t *)"?", 1);
+    uint8_t buf[384];
+    ReprBuf b;
+    b.buf = buf; b.cap = sizeof(buf); b.len = 0;
+    rs_obj(sink_buf, &b, a, 0, 0);
+    return py_str_new(buf, (uint16_t)b.len);
 }
 
 static PyObject *bi_list(PyObject *args, uint16_t nargs) {
@@ -648,7 +798,13 @@ static PyObject *bi_chr(PyObject *args, uint16_t nargs) {
 
 static PyObject *bi_repr(PyObject *args, uint16_t nargs) {
     (void)nargs;
-    return bi_str(args, 1); /* same as str() for now */
+    PyObject *a = ((PyObject **)args)[0];
+    if (!a) return py_str_new((const uint8_t *)"None", 4);
+    uint8_t buf[384];
+    ReprBuf b;
+    b.buf = buf; b.cap = sizeof(buf); b.len = 0;
+    rs_obj(sink_buf, &b, a, 0, 1);
+    return py_str_new(buf, (uint16_t)b.len);
 }
 
 static PyObject *bi_input(PyObject *args, uint16_t nargs) {
@@ -1093,12 +1249,18 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
         case OP_BUILD_SET: {
-            /* We treat PY_SET as int-backed for now; collect into tuple */
+            /* `{a, b}` used to collect the items into a scratch array and then
+             * push a *fresh empty* set, so every set literal came out empty
+             * (print({'x'}) said "set()"). A set is the dict table without
+             * values, so the items go straight into it. */
             PyObject **items = (PyObject **)py_arena_alloc(
                 (uint32_t)(arg * sizeof(PyObject *)), 8);
             for (int16_t i = (int16_t)(arg - 1); i >= 0; i--)
                 items[i] = vm_pop(f);
-            vm_push(f, py_set_new());
+            PyObject *set = py_set_new();
+            for (uint16_t i = 0; i < arg; i++)
+                py_dict_set((PyDict *)set, items[i], 0);
+            vm_push(f, set);
             break;
         }
 
