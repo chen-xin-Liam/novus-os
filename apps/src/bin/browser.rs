@@ -1343,14 +1343,20 @@ fn span_at(off: usize) -> Option<u8> {
     None
 }
 
-/* The link under a click at `x` inside line `(s, len)`. `x` walks the glyphs
- * the painter would draw, so the answer is the character the user actually
- * pointed at - and nothing at all for the space right of a short line. */
-fn link_at(x: i32, s: u16, len: u16, ind: i16) -> Option<u8> {
+/* The link under a click at `x` inside line `(s, len)`, whose first glyph the
+ * painter put at `x0`. `x` walks the glyphs the painter would draw, so the
+ * answer is the character the user actually pointed at - and nothing at all
+ * for the space right of a short line.
+ *
+ * `x0` is the painter's own origin (see `line_origin`), not `body_x() + indent`:
+ * a centred or right-aligned line does not start at the indent, and hit
+ * testing from the indent put every link on such a line half a screen away
+ * from where it was drawn. */
+fn link_at(x: i32, s: u16, len: u16, x0: i16) -> Option<u8> {
     let t = text();
     let lo = s as usize;
     let hi = lo + len as usize;
-    let mut cx = body_x() as i32 + ind as i32;
+    let mut cx = x0 as i32;
     let mut i = lo;
     let mut hit = None;
     let mut at = 0usize;
@@ -3353,6 +3359,35 @@ fn body_y() -> i16 {
     bar_h() + ui::px(6)
 }
 
+/* 一行真正开始画的字节与左缘：`(起点字节, 字节数, 横坐标)`。
+ *
+ * 居中/右对齐的行先跳过行首空白（引用块、`<pre>` 的行首空格都算缩进），
+ * 再按对齐度右移；左对齐的行原样从缩进处开始。绘制和点击命中都调这一个
+ * 函数——以前点击只按「正文左缘 + 缩进」算，画的时候却还加了行首空白的
+ * 像素和居中的偏移，于是居中/右对齐行上的链接，字画在哪儿点不着，反而
+ * 点到左边的空白里去。 */
+fn line_origin(i: usize) -> (u16, u16, i16) {
+    let (s, len) = lines()[i];
+    let al = aligns()[i];
+    let ind = indents()[i] as i16;
+
+    if al < html_align::CENTER {
+        return (s, len, body_x() + ind);
+    }
+    let t = text();
+    let base = s as usize;
+    let mut lead = 0usize;
+
+    while lead < len as usize && t[base + lead] == b' ' {
+        lead += 1;
+    }
+    let take = len as usize - lead;
+    let ind = ind + measured(&t[base..base + lead]).max(0);
+    let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
+    (s + lead as u16, take as u16,
+     body_x() + html_align::offset(al, ind, lw, body_w()))
+}
+
 /* Bottom strip for the response line. Nothing used to reserve it: the last
  * body line ran underneath and the status text - the only place a failure
  * explains itself - was drawn at `ch - 14`, half of it below the client area. */
@@ -3559,28 +3594,12 @@ fn draw(w: &mut wm::Win, p: &Page) {
             y += line_h();
             continue;
         }
-        /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列。 */
-        let al = aligns()[i];
+        /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列；
+         * 居中/右对齐的起点也是同一个函数算出来的，见 `line_origin`。 */
+        let (bs, blen, bx) = line_origin(i);
 
-        if al >= html_align::CENTER {
-            /* 居中/右对齐：行首的空格是缩进（引用块、`<pre>` 的行首空白），
-             * 换成像素并进缩进，宽度只算真正有字的那一段，留白左右均分。
-             * 左对齐仍走下面那条老路，逐像素行为不变。 */
-            let base = s as usize;
-            let mut lead = 0usize;
-            while lead < len as usize && t[base + lead] == b' ' {
-                lead += 1;
-            }
-            let take = len as usize - lead;
-            let ind = indents()[i] as i16 + measured(&t[base..base + lead]).max(0);
-            let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
-            let x = body_x() + html_align::offset(al, ind, lw, body_w());
-
-            if take > 0 {
-                paint_line(w, t, x, y, (base + lead) as u16, take as u16);
-            }
-        } else {
-            paint_line(w, t, body_x() + indents()[i] as i16, y, s, len);
+        if blen > 0 {
+            paint_line(w, t, bx, y, bs, blen);
         }
         y += line_h();
     }
@@ -3821,8 +3840,8 @@ pub extern "C" fn _start() -> ! {
                         let mut target = [0u8; URL_MAX];
                         let mut tlen = 0;
                         if idx < p.nlines {
-                            let (s, len) = lines()[idx];
-                            if let Some(li) = link_at(m.x, s, len, indents()[idx] as i16) {
+                            let (bs, blen, bx) = line_origin(idx);
+                            if let Some(li) = link_at(m.x, bs, blen, bx) {
                                 let u = link_url(li as usize);
                                 let href_text = core::str::from_utf8(u).unwrap_or("");
                                 if u.starts_with(b"javascript:") {
