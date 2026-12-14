@@ -22,11 +22,24 @@ pub struct Parser<'a> {
     arena: &'a mut Arena,
     depth: u16,
     had_error: bool,
+    /* A top-level statement the parser could not build at all. `had_error`
+     * alone is not enough: expression parsing deliberately tries alternatives
+     * and records an error on each dead end, so valid code sets it routinely. */
+    fatal: bool,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token<'a>], arena: &'a mut Arena) -> Parser<'a> {
-        Parser { tokens, pos: 0, arena, depth: 0, had_error: false }
+        Parser { tokens, pos: 0, arena, depth: 0, had_error: false, fatal: false }
+    }
+
+    /// True once any production has given up and called [`Parser::error`].
+    ///
+    /// `parse_module()` turns this into a null return, so an app that only
+    /// looks at the pointer already gets "syntax error"; this accessor is for
+    /// callers that want to say *why* nothing was produced.
+    pub fn had_error(&self) -> bool {
+        self.fatal
     }
 
     /// Parse a complete module: one flat list of top-level statements.
@@ -38,6 +51,9 @@ impl<'a> Parser<'a> {
         while !self.is_eof() {
             let stmt = self.parse_stmt();
             if stmt.is_null() {
+                /* A statement the parser could not build at all: the one
+                 * signal that means "syntax error", see the end of this fn. */
+                self.fatal = true;
                 /* skip tokens until next Newline + indent=0 to resync */
                 self.resync();
                 if self.is_eof() { break; }
@@ -62,6 +78,16 @@ impl<'a> Parser<'a> {
         unsafe {
             (*node).elts = body_alloc;
             (*node).n = nstmts;
+        }
+
+        /* Nothing parsed at all, and at least one statement was dropped: the
+         * script is a syntax error. Reporting it matters because the app's only
+         * signal is this pointer - it printed "ran" for a module with zero
+         * statements, so `x = ` (no right-hand side) or `match x:` ran as an
+         * empty program and looked like success. A script where *some* lines
+         * parsed keeps running as before; that path is unchanged on purpose. */
+        if nstmts == 0 && self.fatal {
+            return core::ptr::null_mut();
         }
         node as *mut u8
     }
@@ -97,10 +123,14 @@ impl<'a> Parser<'a> {
     }
 
     fn match_keyword(&mut self, kw: &[u8]) -> bool {
-        if self.peek_kind() == TokenKind::Keyword && self.peek_text() == kw {
-            self.advance();
-            true
-        } else { false }
+        /* `in`, `is` and `not` are word operators, so the lexer files them as
+         * `Operator` rather than `Keyword`; matching only the keyword bucket is
+         * why `for i in range(3):` failed with "expected 'in'". */
+        let k = self.peek_kind();
+        let ok = (k == TokenKind::Keyword || k == TokenKind::Operator) &&
+                 self.peek_text() == kw;
+        if ok { self.advance(); }
+        ok
     }
 
     fn match_name(&mut self) -> Option<&[u8]> {
@@ -110,16 +140,29 @@ impl<'a> Parser<'a> {
         } else { None }
     }
 
+    /* The lexer puts `()` `[]` `{}` in `Punctuator` and everything else that is
+     * not a name/number/string - including `,` `:` `;` `.` and the word
+     * operators `in` / `is` / `not` - in `Operator` or `Keyword`. The two
+     * matchers below therefore look at the *text*, not the class, so a
+     * production cannot silently stop matching because the character it wants
+     * happened to be lexed into the other bucket. That mismatch is what made
+     * `print(1, 2)` drop its second argument, `[1, 2, 3]` keep only the first
+     * element, and every `if`/`for`/`try` header lose its colon. */
     fn match_punct(&mut self, p: u8) -> bool {
-        if self.peek_kind() == TokenKind::Punctuator && self.peek_text().len() == 1 && self.peek_text()[0] == p {
-            self.advance(); true
-        } else { false }
+        let t = self.peek_text();
+        let ok = t.len() == 1 && t[0] == p &&
+                 (self.peek_kind() == TokenKind::Punctuator ||
+                  self.peek_kind() == TokenKind::Operator);
+        if ok { self.advance(); }
+        ok
     }
 
     fn match_op(&mut self, op: &[u8]) -> bool {
-        if self.peek_kind() == TokenKind::Operator && self.peek_text() == op {
-            self.advance(); true
-        } else { false }
+        let t = self.peek_text();
+        let ok = t == op && (self.peek_kind() == TokenKind::Operator ||
+                             self.peek_kind() == TokenKind::Punctuator);
+        if ok { self.advance(); }
+        ok
     }
 
     fn expect_punct(&mut self, p: u8) -> bool {
@@ -441,7 +484,31 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self) -> *mut u8 {
         if !self.match_keyword(b"for") { return core::ptr::null_mut(); }
         let line = self.cur().map(|t| t.line).unwrap_or(0);
-        let target = self.parse_expr();
+        /* The target is a target list, not an expression: parsing it with
+         * parse_expr() ate the `in` (comparison operator) and then the header
+         * failed with "expected 'in'", so every `for` loop was dropped from the
+         * program. Stop at the first `in` instead. */
+        let first = self.parse_bitwise_or();
+        if first.is_null() {
+            return core::ptr::null_mut();
+        }
+        let mut targets = [core::ptr::null_mut::<u8>(); 16];
+        targets[0] = first;
+        let mut nt = 1usize;
+        while self.match_punct(b',') {
+            let t = self.parse_bitwise_or();
+            if t.is_null() {
+                return core::ptr::null_mut();
+            }
+            if nt < targets.len() {
+                targets[nt] = t;
+                nt += 1;
+            }
+        }
+        let target = if nt == 1 { first } else { self.make_tuple(&targets[..nt], line) };
+        if target.is_null() {
+            return core::ptr::null_mut();
+        }
         if !self.match_keyword(b"in") {
             self.error(b"expected 'in'");
             return core::ptr::null_mut();
@@ -917,6 +984,11 @@ impl<'a> Parser<'a> {
             if self.peek_kind() == TokenKind::Operator && self.peek_text() == *op {
                 self.advance();
                 let val = self.parse_expr();
+                if val.is_null() {
+                    /* `x +=` with nothing after it: an augmented assign with a
+                     * null value would compile into nonsense. */
+                    return core::ptr::null_mut();
+                }
                 let node = make::<AugAssignNode>(self.arena, line);
                 if node.is_null() { return core::ptr::null_mut(); }
                 let aop = aug_op_from_text(op);
@@ -933,6 +1005,12 @@ impl<'a> Parser<'a> {
         if self.peek_kind() == TokenKind::Operator && self.peek_text() == b"=" {
             self.advance();
             let rhs = self.parse_expr();
+            if rhs.is_null() {
+                /* `x =` with nothing after the '=' used to build an Assign with
+                 * a null value: the whole line was accepted. A missing
+                 * right-hand side is a syntax error, not a value. */
+                return core::ptr::null_mut();
+            }
             let max_targets = 8u16;
             let targets = self.arena.alloc(max_targets as usize * core::mem::size_of::<*mut u8>(),
                                            core::mem::align_of::<*mut u8>())
@@ -1383,10 +1461,48 @@ impl<'a> Parser<'a> {
                 let t = self.peek_text();
                 if t == b"(" {
                     self.advance();
-                    let e = self.parse_expr();
-                    self.expect_punct(b')');
-                    /* single expr in parens → bare expr */
-                    e
+                    /* `()` is the empty tuple, `(a, b)` a tuple literal, and
+                     * `(a)` just a group. Only the group case existed: the
+                     * comma was left in the stream, `expect_punct(')')` failed
+                     * and the value became its first element, so `t = (1, 2)`
+                     * silently assigned 1. */
+                    if self.match_punct(b')') {
+                        return self.make_tuple(&[], line);
+                    }
+                    let first = self.parse_expr();
+                    if first.is_null() {
+                        return core::ptr::null_mut();
+                    }
+                    if !self.match_punct(b',') {
+                        if !self.expect_punct(b')') {
+                            return core::ptr::null_mut();
+                        }
+                        return first;
+                    }
+                    let mut items = [core::ptr::null_mut::<u8>(); 32];
+                    items[0] = first;
+                    let mut n = 1usize;
+                    loop {
+                        if self.match_punct(b')') {
+                            break;
+                        }
+                        let e = self.parse_expr();
+                        if e.is_null() {
+                            return core::ptr::null_mut();
+                        }
+                        if n < items.len() {
+                            items[n] = e;
+                            n += 1;
+                        }
+                        if self.match_punct(b',') {
+                            continue;
+                        }
+                        if !self.expect_punct(b')') {
+                            return core::ptr::null_mut();
+                        }
+                        break;
+                    }
+                    self.make_tuple(&items[..n], line)
                 } else if t == b"[" {
                     self.advance();
                     self.parse_list(line)
@@ -1581,6 +1697,28 @@ impl<'a> Parser<'a> {
         let node = make::<IntNode>(self.arena, line);
         if node.is_null() { return core::ptr::null_mut(); }
         unsafe { (*node).value = v; }
+        node as *mut u8
+    }
+
+    fn make_tuple(&mut self, items: &[*mut u8], line: u16) -> *mut u8 {
+        let node = make::<TupleNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        let elts = if items.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            self.arena.alloc(items.len() * core::mem::size_of::<*mut u8>(),
+                             core::mem::align_of::<*mut u8>()) as *mut *mut u8
+        };
+        if !items.is_empty() && elts.is_null() {
+            return core::ptr::null_mut();
+        }
+        unsafe {
+            for (i, it) in items.iter().enumerate() {
+                *elts.add(i) = *it;
+            }
+            (*node).elts = elts;
+            (*node).n = items.len() as u16;
+        }
         node as *mut u8
     }
 

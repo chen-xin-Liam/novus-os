@@ -74,6 +74,7 @@ OPTIONAL_SHELL = (
     "browser-align-selftest.sh",
     "browser-refresh-selftest.sh",
     "browser-tag-selftest.sh",
+    "nuspy-parse-selftest.sh",
     "browser-url-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
