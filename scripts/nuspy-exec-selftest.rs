@@ -123,16 +123,71 @@ const CASES: &[Case] = &[
         expect: "33\n",
     },
     /* `break` / `continue` out of a `try:` must drop the handler block, or the
-     * next exception jumps into a handler the program already left. */
+     * next exception jumps into a handler the program already left.
+     *
+     * 第 191 批：这条用例原来写的是「跳过 finally」的期望值（0 f 1 f 3 f），
+     * 也就是把 bug 的产物当成了标准。CPython 在 continue 生效之前先跑
+     * finally，i == 2 那次也必须打一个 f，所以是四个 f。 */
     Case {
         name: "try_loop_continue_finally",
         src: "for i in range(4):\n    try:\n        if i == 2:\n            continue\n        print(i)\n    finally:\n        print('f')",
-        expect: "0\nf\n1\nf\n3\nf\n",
+        expect: "0\nf\n1\nf\nf\n3\nf\n",
     },
     Case {
         name: "try_loop_break",
         src: "i = 0\nwhile 1:\n    i += 1\n    try:\n        if i > 2:\n            break\n        print(i)\n    except:\n        print('x')\nprint(i)",
         expect: "1\n2\n3\n",
+    },
+    /* 第 191 批：`break` / `continue` 穿过 `try/finally` 时，编译器只发了一条
+     * POP_FINALLY 就把块丢了，finally 体一次都没跑 —— `for ...: try: break
+     * finally: print('fin')` 只打一次 fin（第一轮正常走到 finally），break
+     * 那一轮的 fin 完全消失。下面几条把三条出口（正常走完 / break / continue）
+     * 都钉住。 */
+    Case {
+        name: "for_break_finally",
+        src: "for i in range(3):\n    try:\n        if i == 1:\n            break\n    finally:\n        print('fin')\nprint('after', i)",
+        expect: "fin\nfin\nafter 1\n",
+    },
+    Case {
+        name: "while_break_finally",
+        src: "i = 0\nwhile i < 5:\n    i += 1\n    try:\n        if i == 2:\n            break\n        print(i)\n    finally:\n        print('w')\nprint('done', i)",
+        expect: "1\nw\nw\ndone 2\n",
+    },
+    Case {
+        name: "while_continue_finally",
+        src: "x = 0\nwhile x < 3:\n    x += 1\n    try:\n        if x == 2:\n            continue\n        print('body', x)\n    finally:\n        print('fin', x)\nprint('end', x)",
+        expect: "body 1\nfin 1\nfin 2\nbody 3\nfin 3\nend 3\n",
+    },
+    Case {
+        name: "for_break_nested_finally",
+        src: "for i in range(3):\n    try:\n        try:\n            if i == 1:\n                break\n        finally:\n            print('in')\n    finally:\n        print('out')\nprint('end')",
+        expect: "in\nout\nin\nout\nend\n",
+    },
+    Case {
+        name: "for_break_finally_except",
+        src: "for i in range(4):\n    try:\n        if i == 1:\n            raise ValueError\n        if i == 3:\n            break\n        print('body', i)\n    except ValueError:\n        print('caught')\n    finally:\n        print('fin')\nprint('done')",
+        expect: "body 0\nfin\ncaught\nfin\nbody 2\nfin\nfin\ndone\n",
+    },
+    Case {
+        name: "for_continue_finally_accum",
+        src: "n = 0\nfor i in range(5):\n    try:\n        if i % 2 == 0:\n            continue\n        n += i\n    finally:\n        n += 1\nprint(n)",
+        expect: "9\n",
+    },
+    /* `return` 写在 finally 里时压过还没执行的 break（CPython 同款）。 */
+    Case {
+        name: "def_break_finally_return_wins",
+        src: "def f():\n    for i in range(3):\n        try:\n            break\n        finally:\n            return 9\n    return 0\nprint(f())",
+        expect: "9\n",
+    },
+    Case {
+        name: "def_break_finally_deep",
+        src: "def f(n):\n    t = 0\n    for i in range(n):\n        try:\n            try:\n                try:\n                    if i == 2:\n                        break\n                finally:\n                    t += 1\n            finally:\n                t += 10\n        finally:\n            t += 100\n    return t\nprint(f(5))",
+        expect: "333\n",
+    },
+    Case {
+        name: "for_break_finally_many_iter",
+        src: "s = 0\nfor i in range(50):\n    try:\n        if i == 25:\n            break\n    finally:\n        s += 1\nprint(s)",
+        expect: "26\n",
     },
     /* `def` 以前只是个占位：编译成 `LOAD_CONST 0`（None）+ MAKE_FUNCTION，
      * 函数对象里根本没有 code，调用它等于让 VM 带着 NULL code 建帧。 */
@@ -567,6 +622,51 @@ fn main() {
             }
         }
         None => { checks += 1; fails += 1; std::println!("FAIL def shape: compile"); }
+    }
+
+    /* 第 191 批：`break` 的跳法分两种，必须由编译器按「中间有没有 finally」
+     * 选对：普通 break 还是 JUMP_ABSOLUTE，穿过 finally 的那条必须是
+     * JUMP_UNWIND（0x4D，目标非 0），否则 finally 体在运行期根本不会跑。
+     * 这条断言钉的是「选对了没有」，用例管的是「跑对了吗」。 */
+    const JUMP_ABSOLUTE: u8 = 0x2C;
+    const JUMP_UNWIND: u8 = 0x4D;
+    fn jump_ops(blob: &[u8]) -> (Vec<u16>, Vec<u16>) {
+        let bc_len = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+        let mut abs: Vec<u16> = Vec::new();
+        let mut unw: Vec<u16> = Vec::new();
+        let mut off = 12usize;
+        while off + 3 <= 12 + bc_len {
+            let op = blob[off];
+            let arg = u16::from_le_bytes([blob[off + 1], blob[off + 2]]);
+            if op == JUMP_ABSOLUTE { abs.push(arg); }
+            if op == JUMP_UNWIND { unw.push(arg); }
+            off += 3;
+        }
+        (abs, unw)
+    }
+    match compile("for i in range(3):\n    try:\n        break\n    finally:\n        print('f')") {
+        Some((blob, _)) => {
+            checks += 1;
+            let (_abs, unw) = jump_ops(&blob);
+            if unw.is_empty() || unw.iter().any(|&t| t == 0) {
+                fails += 1;
+                std::println!("FAIL break-unwind shape: no JUMP_UNWIND target {:?}", unw);
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL break-unwind shape: compile"); }
+    }
+    /* 反证的另一半：不跨 finally 的 break 不该发 JUMP_UNWIND —— 多了它只是
+     * 白走一趟块栈，还会把「有 finally 才需要 unwind」这件事藏起来。 */
+    match compile("for i in range(3):\n    break") {
+        Some((blob, _)) => {
+            checks += 1;
+            let (_abs, unw) = jump_ops(&blob);
+            if !unw.is_empty() {
+                fails += 1;
+                std::println!("FAIL plain-break shape: unexpected JUMP_UNWIND {:?}", unw);
+            }
+        }
+        None => { checks += 1; fails += 1; std::println!("FAIL plain-break shape: compile"); }
     }
 
     std::println!("{} cases generated, {} checks, {} failures", CASES.len(), checks, fails);

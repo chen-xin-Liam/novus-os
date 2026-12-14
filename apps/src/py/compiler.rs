@@ -29,6 +29,10 @@ const MAX_VARNAMES: usize = 256;
 const MAX_JUMPS: usize = 128;
 const MAX_LOOPS: usize = 16;
 const MAX_LOOP_JUMPS: usize = 32;
+/// Must match PY_BLOCK_DEPTH in py.h: one entry per live `try` block.
+const MAX_BLOCKS: usize = 8;
+const BLOCK_EXCEPT: u8 = 0;
+const BLOCK_FINALLY: u8 = 1;
 
 /// One active loop, so `break` / `continue` have somewhere to go. Before this
 /// existed both statements emitted `JUMP_ABSOLUTE 0` — i.e. they restarted the
@@ -158,6 +162,10 @@ pub struct Compiler<'a> {
 
     /* live `try` handler blocks; break/continue must pop the ones they cross */
     nblocks: u16,
+    /// Kind of each live block (0 = except, 1 = finally), so `break` /
+    /// `continue` can tell "just drop this block" from "this block's finally
+    /// body has to run on the way out". Kept in step with `nblocks`.
+    block_kinds: [u8; MAX_BLOCKS],
 
     pub had_error: bool,
 }
@@ -191,6 +199,7 @@ impl<'a> Compiler<'a> {
             loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0, blocks: 0 }; MAX_LOOPS],
             n_loops: 0,
             nblocks: 0,
+            block_kinds: [BLOCK_EXCEPT; MAX_BLOCKS],
             had_error: false,
         }
     }
@@ -224,6 +233,7 @@ impl<'a> Compiler<'a> {
             loops: [LoopCtx { cont_target: 0, has_iter: false, break_offs: [0; MAX_LOOP_JUMPS], n_break: 0, blocks: 0 }; MAX_LOOPS],
             n_loops: 0,
             nblocks: 0,
+            block_kinds: [BLOCK_EXCEPT; MAX_BLOCKS],
             had_error: false,
         };
         c.nblocks = 0;
@@ -770,6 +780,10 @@ impl<'a> Compiler<'a> {
         /* Leave any `try:` frames between here and the loop header — a stale
          * handler block would make a *later* exception jump into a handler the
          * program already left (and leak one block per iteration). */
+        if self.crosses_finally(self.loops[li].blocks) {
+            self.emit_break_through_finally(li);
+            return;
+        }
         self.pop_blocks_to(self.loops[li].blocks);
         /* A `for` keeps its iterator in a stack slot; leave the loop balanced. */
         if self.loops[li].has_iter { self.emit(OP_POP_TOP, 0); }
@@ -783,6 +797,43 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// `break` that has to run at least one `finally` body first.
+    ///
+    /// The block stack is *not* popped here: OP_JUMP_UNWIND does it at run time
+    /// — dropping the except blocks it crosses and entering each finally body,
+    /// exactly like a `return` does. The landing offset is parked in the frame,
+    /// so the finally body's trailing RERAISE resumes the jump afterwards.
+    ///
+    /// A `for` loop still has to drop its iterator cursor after the finally body
+    /// has seen the stack. That can't happen between the jump and its landing
+    /// point, so the jump lands on a two-instruction trampoline emitted right
+    /// after it (unreachable by fall-through, the break always jumps away).
+    fn emit_break_through_finally(&mut self, li: usize) {
+        self.nblocks = self.loops[li].blocks;
+        if self.loops[li].has_iter {
+            let tramp = self.pc() + 3;      /* just past the JUMP_UNWIND */
+            self.emit(OP_JUMP_UNWIND, tramp);
+            self.emit(OP_POP_TOP, 0);
+            let off = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+            if self.loops[li].n_break < MAX_LOOP_JUMPS {
+                let k = self.loops[li].n_break;
+                self.loops[li].break_offs[k] = off;
+                self.loops[li].n_break = k + 1;
+            } else {
+                self.had_error = true;
+            }
+        } else {
+            let off = self.emit_placeholder_jump(OP_JUMP_UNWIND);
+            if self.loops[li].n_break < MAX_LOOP_JUMPS {
+                let k = self.loops[li].n_break;
+                self.loops[li].break_offs[k] = off;
+                self.loops[li].n_break = k + 1;
+            } else {
+                self.had_error = true;
+            }
+        }
+    }
+
     fn emit_continue(&mut self) {
         if self.n_loops == 0 {
             self.had_error = true;
@@ -790,9 +841,28 @@ impl<'a> Compiler<'a> {
             return;
         }
         let li = self.n_loops - 1;
-        self.pop_blocks_to(self.loops[li].blocks);
         let target = self.loops[li].cont_target;
+        if self.crosses_finally(self.loops[li].blocks) {
+            /* Same reasoning as emit_break_through_finally. A `continue` needs
+             * no trampoline: a `for` header expects the iterator on top of the
+             * stack, and the finally body's stack reset puts it back there. */
+            self.nblocks = self.loops[li].blocks;
+            self.emit(OP_JUMP_UNWIND, target);
+            return;
+        }
+        self.pop_blocks_to(self.loops[li].blocks);
         self.emit(OP_JUMP_ABSOLUTE, target);
+    }
+
+    /// True when at least one block between `from` and the innermost one is a
+    /// `finally` — those bodies must run before `break` / `continue` may leave.
+    fn crosses_finally(&self, from: u16) -> bool {
+        let mut i = from;
+        while i < self.nblocks {
+            if self.block_kinds[i as usize] == BLOCK_FINALLY { return true; }
+            i += 1;
+        }
+        false
     }
 
     /// Emit one POP_FINALLY per `try` block opened after `target` depth.
@@ -1048,6 +1118,7 @@ impl<'a> Compiler<'a> {
         if nexcepts > 16 { self.had_error = true; }
 
         let fin_setup = if nfin > 0 {
+            if self.nblocks < MAX_BLOCKS as u16 { self.block_kinds[self.nblocks as usize] = BLOCK_FINALLY; }
             self.nblocks += 1;
             Some(self.emit_placeholder_jump(OP_SETUP_FINALLY))
         } else { None };
@@ -1057,6 +1128,7 @@ impl<'a> Compiler<'a> {
         let mut n_handled = 0usize;
 
         if nexcepts > 0 {
+            if self.nblocks < MAX_BLOCKS as u16 { self.block_kinds[self.nblocks as usize] = BLOCK_EXCEPT; }
             self.nblocks += 1;
             /* A distinct opcode from the finally guard above: the VM has to
              * know that a `return` may drop this block instead of running it

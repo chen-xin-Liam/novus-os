@@ -253,6 +253,8 @@ static PyFrame *vm_make_frame(PyCode *code, PyObject *globals, PyObject *builtin
     f->nblocks  = 0;
     f->ret_pending = 0;
     f->ret_set  = 0;
+    f->jump_target = 0;
+    f->jump_set = 0;
     return f;
 }
 
@@ -295,23 +297,27 @@ static int vm_unwind(PyFrame *f) {
     PyBlock b = f->blocks[--f->nblocks];
     PyObject *exc = f->exc;
     f->exc = 0;
-    /* An exception outranks a pending return: `try: return 1
-     * finally: raise X` has to propagate X, not return 1. */
+    /* An exception outranks a pending return or jump: `try: return 1
+     * finally: raise X` has to propagate X, not return 1, and a `break` whose
+     * finally body raises never gets to break at all. */
     f->ret_pending = 0;
     f->ret_set = 0;
+    f->jump_set = 0;
     f->sp = b.sp;
     f->ip = code_get_bc(f->code) + b.target;
     vm_push(f, exc);
     return 0;
 }
 
-/* Start unwinding a `return` through the frame's block stack.
+/* Start unwinding a `return` or a `break` / `continue` (OP_JUMP_UNWIND)
+ * through the frame's block stack.
  * Except blocks are simply dropped (their handler must not run), a finally
  * block is entered the same way an exception would enter it — the trailing
- * `RAISE_VARARGS 1` of that body then turns back into the actual return
- * because ret_set is still up. Returns 1 when no finally block is left, i.e.
- * the caller may leave the frame with ret_pending. */
-static int vm_return_unwind(PyFrame *f) {
+ * `RAISE_VARARGS 1` of that body then turns back into whatever was pending
+ * (ret_set -> return, jump_set -> jump) because both flags are still up.
+ * Returns 1 when no finally block is left, i.e. the caller may act on the
+ * pending return / jump. */
+static int vm_run_finally(PyFrame *f) {
     while (f->nblocks > 0) {
         PyBlock b = f->blocks[--f->nblocks];
         if (b.kind != PY_BLOCK_FINALLY) continue;
@@ -992,6 +998,19 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             if (f->nblocks > 0) f->nblocks--;
             break;
         }
+        case OP_JUMP_UNWIND: {
+            /* `break` / `continue` that leaves a `try:` on the way out. The old
+             * encoding was POP_FINALLY + JUMP_ABSOLUTE, which threw the block
+             * away and skipped the finally body entirely. Park the landing
+             * offset and walk the blocks like a return does; the finally body's
+             * trailing RERAISE resumes the jump (see OP_RERAISE). */
+            f->jump_target = arg;
+            f->jump_set = 1;
+            if (!vm_run_finally(f)) break;
+            f->jump_set = 0;
+            f->ip = code_get_bc(f->code) + arg;
+            break;
+        }
         case OP_EXCEPT_MATCH: {
             /* Stack: [exc, cls] -> [exc, bool]. The exception stays put so the
              * next clause can be tested against it. */
@@ -1024,13 +1043,13 @@ static int32_t py_vm_run_frame(PyFrame *f) {
              * the result onto the caller frame's stack itself.
              * A live try/finally block gets its say first: park the value and
              * jump into the handler, whose trailing RAISE turns back into this
-             * return (see vm_return_unwind). Before that the frame simply left,
+             * return (see vm_run_finally). Before that the frame simply left,
              * so `try: return 1 finally: print('fin')` printed 1 and never
              * ran the finally body. */
             PyObject *ret = vm_pop(f);
             f->ret_pending = ret ? ret : py_none();
             f->ret_set = 1;
-            if (!vm_return_unwind(f)) break;
+            if (!vm_run_finally(f)) break;
             f->ret_set = 0;
             f->ret_pending = 0;
             g_call_result = ret ? ret : py_none();
@@ -1170,13 +1189,25 @@ static int32_t py_vm_run_frame(PyFrame *f) {
              * outer finally is left, otherwise it re-raises what was carried. */
             PyObject *carried = vm_pop(f);
             if (f->ret_set) {
-                if (!vm_return_unwind(f)) break;
+                if (!vm_run_finally(f)) break;
                 PyObject *rv = f->ret_pending ? f->ret_pending : py_none();
                 f->ret_set = 0;
                 f->ret_pending = 0;
                 g_call_result = rv;
                 g_last_exception = 0;
                 return 0;
+            }
+            /* A pending `break` / `continue`: the finally body has run, so
+             * either enter the next outer finally or land on the parked
+             * offset. A `return` inside that finally body wins over the jump —
+             * ret_set is tested first, which is CPython's rule too. */
+            if (f->jump_set) {
+                if (!vm_run_finally(f)) break;
+                uint16_t tgt = f->jump_target;
+                f->jump_set = 0;
+                f->jump_target = 0;
+                f->ip = code_get_bc(f->code) + tgt;
+                break;
             }
             PyObject *exc = carried;
             if (!exc) exc = g_last_exception;

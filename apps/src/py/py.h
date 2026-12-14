@@ -324,6 +324,13 @@ typedef enum {
      * return. A user `raise` inside the finally body must never be confused
      * with it — `try: return 1 finally: raise X` has to propagate X. */
     OP_RERAISE          = 0x4C,
+    /* `break` / `continue` that has to leave a `try:` on the way out. A plain
+     * JUMP_ABSOLUTE would drop the block stack, so the finally body between the
+     * statement and the loop never ran (`for ...: try: break finally: print`
+     * printed nothing). This opcode parks the landing offset in the frame and
+     * walks the blocks exactly like a return does; the finally body's trailing
+     * RERAISE then turns back into the jump once no finally block is left. */
+    OP_JUMP_UNWIND      = 0x4D,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */
@@ -363,6 +370,11 @@ typedef struct {
      * the actual return once no finally block is left (see vm.c). */
     PyObject   *ret_pending;
     uint8_t     ret_set;
+    /* Same idea for `break` / `continue` leaving a `try:`: OP_JUMP_UNWIND parks
+     * the landing offset here, runs the finally bodies in between, and the last
+     * RERAISE resumes the jump instead of returning or re-raising. */
+    uint16_t    jump_target;
+    uint8_t     jump_set;
 } PyFrame;
 
 /* -------------------------------------------------------------------------

@@ -66,6 +66,22 @@
 #     后面跟着 05 00），于是函数里的 LOAD_GLOBAL 查不到任何东西、
 #     `raise ValueError('boom')` 跨帧抛出去的是 None。
 #
+# 第 191 批补上离开 try 的另外两条路 —— `break` / `continue`：
+#   * 编译器在 emit_break / emit_continue 里只发一条 POP_FINALLY 就把 handler
+#     块丢掉，然后直接 JUMP —— finally 体在运行期根本不经过，`for ...:
+#     try: break finally: print('fin')` 里 break 那一轮一个 fin 都没有；
+#   * 而且块栈上原来看不出「这是 except 还是 finally」，编译器无从判断该丢
+#     还是该跑，现在 Compiler 多一张 block_kinds 与 nblocks 同步；
+#   * 跨 finally 的 break/continue 改发新操作码 OP_JUMP_UNWIND：落地偏移存进
+#     帧里（jump_target/jump_set），先按块种类走一遍（except 丢、finally 进
+#     handler 压 None 占位），finally 体末尾的 OP_RERAISE 再把它变回跳转；
+#     异常仍然优先（vm_unwind 清 jump_set），finally 里写 return 也压过 break；
+#   * `for` 的迭代游标必须等 finally 跑完才能丢，所以 break 的落地地址先落到
+#     紧跟 JUMP_UNWIND 的两条指令（POP_TOP + JUMP）上 —— 正常流走不到那儿，
+#     break 一定是跳过去的。
+#   顺带改正一条把 bug 当标准的旧用例：try_loop_continue_finally 原来期望
+#   三个 f（把 continue 那次跳过 finally 的结果写成了预期），CPython 是四个。
+#
 # The test builds one blob per source snippet, runs it on the host build of the
 # VM and compares the captured print() output with the expected text.
 set -euo pipefail

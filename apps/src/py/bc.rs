@@ -83,6 +83,10 @@ pub const OP_RAISE_VARARGS: u8 = 0x3D;
 pub const OP_SETUP_FINALLY: u8 = 0x3E;
 pub const OP_SETUP_EXCEPT: u8 = 0x4B;
 pub const OP_RERAISE: u8 = 0x4C;
+/// `break` / `continue` that has to leave a `try:` first. Arg = the offset to
+/// land on *after* the finally bodies in between have run; the VM parks it in
+/// the frame and replays it from the finally body's trailing RERAISE.
+pub const OP_JUMP_UNWIND: u8 = 0x4D;
 pub const OP_POP_FINALLY: u8 = 0x3F;
 pub const OP_POP_JUMP_IF_NONE: u8 = 0x40;
 pub const OP_POP_JUMP_IF_NOT_NONE: u8 = 0x41;
@@ -177,6 +181,7 @@ pub fn op_name(op: u8) -> &'static str {
         0x4A => "EXCEPT_MATCH",
         0x4B => "SETUP_EXCEPT",
         0x4C => "RERAISE",
+        0x4D => "JUMP_UNWIND",
         _ => "UNKNOWN",
     }
 }
