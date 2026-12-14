@@ -139,7 +139,67 @@ fn main() {
     );
     r.declare("big5 不认", "", "<meta charset=big5>", false);
     r.declare("没有声明", "", "<html><body>中文</body></html>", false);
-    /* 正文散文里出现 charset= 不算声明：它不在标签里。 */
+
+    /* 6. 只有真的 <meta> 标签才声明编码：别的属性名、注释、脚本里的字符串
+     * 都不是声明。这些以前都被当成 gb2312，把 UTF-8 页整页解码成乱码。 */
+    r.declare(
+        "accept-charset 不是页面编码",
+        "",
+        "<html><body><form accept-charset=\"gbk\"></form></body></html>",
+        false,
+    );
+    r.declare(
+        "头写 utf-8 时 accept-charset 也不改变判定",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<form accept-charset=gbk>",
+        false,
+    );
+    r.declare(
+        "data-charset 属性不算",
+        "",
+        "<html><body><div data-charset=gbk>x</div></body></html>",
+        false,
+    );
+    r.declare("注释里的 charset", "", "<!-- charset=gbk --><p>hi</p>", false);
+    r.declare(
+        "被注释掉的 meta",
+        "",
+        "<head><!-- <meta charset=gbk> --><meta charset=utf-8></head>",
+        false,
+    );
+    r.declare(
+        "script 里的 meta 字符串",
+        "",
+        "<head><script>var s=\"<meta charset=gbk>\";</script></head>",
+        false,
+    );
+    r.declare(
+        "style 里的 meta 字符串",
+        "",
+        "<head><style>/* <meta charset=gbk> */</style></head>",
+        false,
+    );
+    r.declare(
+        "textarea 里的 meta 文本",
+        "",
+        "<head><textarea><meta charset=gbk></textarea></head>",
+        false,
+    );
+    /* 脚本过后仍要能认出紧跟着的真 meta。 */
+    r.declare(
+        "script 之后真 meta",
+        "",
+        "<head><script>x()</script><meta charset=gbk></head>",
+        true,
+    );
+    /* 头里的声明仍然压过正文里的一切（包括注释）。 */
+    r.declare(
+        "头 gb2312 压过正文注释",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=gb2312\r\n\r\n",
+        "<!-- charset=utf-8 --><p>x</p>",
+        true,
+    );
+    /* 404 字节之外才出现的 meta 不参与（只扫开头）。 */
     r.declare("散文里的 charset", "", "<p>charset=gbk 是什么意思</p>", false);
     /* 404 字节之外才出现的 meta 不参与（只扫开头）。 */
     let mut far = vec![b' '; 5000];

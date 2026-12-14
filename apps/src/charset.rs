@@ -92,6 +92,17 @@ fn charset_value(seg: &[u8]) -> Option<&[u8]> {
             i += 1;
             continue;
         }
+        /* `accept-charset`, `data-charset`, `xcharset` are other names: the
+         * word only declares an encoding when it stands alone. `<form
+         * accept-charset="gbk">` on a UTF-8 page is about form submission, and
+         * taking it as a page declaration turned every such page into mojibake. */
+        if i > 0 {
+            let p = seg[i - 1];
+            if p.is_ascii_alphanumeric() || p == b'-' || p == b'_' {
+                i += 7;
+                continue;
+            }
+        }
         /* "charset" is only a parameter when an '=' follows it. Without one
          * ("charsets" in prose) the word is not a declaration at all. */
         let mut j = i + 7;
@@ -133,31 +144,106 @@ fn charset_value(seg: &[u8]) -> Option<&[u8]> {
     None
 }
 
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| lower(*x) == lower(*y))
+}
+
+/// First position of `needle` in `hay` at or after `from`, ASCII case-insensitive.
+fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    let mut i = from;
+    while i <= last {
+        if eq_ci(&hay[i..i + needle.len()], needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Element name of `tag` (which starts at `<` and ends before `>`), and whether
+/// it is an end tag.
+fn tag_name(tag: &[u8]) -> (&[u8], bool) {
+    let mut j = 1usize;
+    let mut close = false;
+    if j < tag.len() && tag[j] == b'/' {
+        close = true;
+        j += 1;
+    }
+    let s = j;
+    while j < tag.len() && (tag[j].is_ascii_alphanumeric() || tag[j] == b'-' || tag[j] == b':') {
+        j += 1;
+    }
+    (&tag[s..j], close)
+}
+
 /// Does this response say it is GB2312/GBK?
 ///
 /// The `Content-Type` header wins when it names a charset at all: a server that
 /// says `charset=utf-8` and then sends GBK bytes is a server bug, and guessing
 /// past the declaration would mis-read every UTF-8 page that merely *mentions*
 /// a charset in its body. Only when the header is silent is the body's own
-/// `<meta>` consulted, and only inside a tag: scanning the whole prefix would
-/// pick up "charset" in the visible prose.
+/// `<meta>` consulted.
+///
+/// Inside the body only a real `<meta …>` start tag counts, and the scan skips
+/// comments and the raw text of `<script>`/`<style>`/`<textarea>`/`<title>`.
+/// Anything looser reads attributes and source text as declarations: a UTF-8
+/// page carrying `<form accept-charset="gbk">`, `<div data-charset=gbk>`,
+/// `<!-- … charset=gbk -->` or a `"<meta charset=gbk>"` string in a script was
+/// decoded as GBK, which turns the whole page into mojibake.
 pub fn declared(head: &[u8], body: &[u8]) -> bool {
     if let Some(v) = charset_value(head) {
         return is_gb_name(v);
     }
 
     let end = body.len().min(4096);
+    let body = &body[..end];
     let mut i = 0usize;
     while i < end {
         if body[i] != b'<' {
             i += 1;
             continue;
         }
-        let Some(len) = body[i..end].iter().position(|c| *c == b'>') else {
+        /* Comment: prose until `-->`, even if it is shaped like a tag. */
+        if body[i..].starts_with(b"<!--") {
+            match find_ci(body, b"-->", i + 4) {
+                Some(p) => {
+                    i = p + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(len) = body[i..].iter().position(|c| *c == b'>') else {
             break;
         };
-        if let Some(v) = charset_value(&body[i..i + len]) {
-            return is_gb_name(v);
+        let tag = &body[i..i + len];
+        let (name, close) = tag_name(tag);
+        /* Raw text elements: their content is text, not markup. */
+        if !close
+            && (eq_ci(name, b"script")
+                || eq_ci(name, b"style")
+                || eq_ci(name, b"textarea")
+                || eq_ci(name, b"title"))
+        {
+            let closing = [
+                b'<', b'/', name[0] | 0x20, name[1] | 0x20, name[2] | 0x20, name[3] | 0x20,
+            ];
+            match find_ci(body, &closing, i + len + 1) {
+                Some(p) => {
+                    i = p + closing.len();
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if !close && eq_ci(name, b"meta") {
+            if let Some(v) = charset_value(tag) {
+                return is_gb_name(v);
+            }
         }
         i += len + 1;
     }
