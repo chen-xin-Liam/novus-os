@@ -7,6 +7,8 @@
 //!
 //! 编译方式见 scripts/browser-refresh-selftest.sh。
 
+#[path = "../apps/src/html_entity.rs"]
+mod html_entity;
 #[path = "../apps/src/html_redirect.rs"]
 mod html_redirect;
 
@@ -46,7 +48,8 @@ impl Runner {
     }
 
     fn meta(&mut self, name: &str, html: &str, want: Option<&str>) {
-        let got = meta_target(html.as_bytes());
+        let mut buf = [0u8; 256];
+        let got = meta_target(html.as_bytes(), &mut buf).map(|n| &buf[..n]);
         let match_ok = match (got, want) {
             (Some(g), Some(w)) => g == w.as_bytes(),
             (None, None) => true,
@@ -122,6 +125,41 @@ fn main() {
     );
     r.meta("没有 meta", "<html><body>plain</body></html>", None);
     r.meta("截断的标签", "<meta http-equiv=refresh content=\"0; url=/cut\"", None);
+
+    /* 6. 属性值里的字符引用：`&amp;` 是 HTML 的转义，不是地址的一部分。
+     *    PHP 的跳转页把带查询串的地址写进 content 时只能这么写，原样拿去
+     *    请求就会多一个名叫 "amp;lang" 的参数（以前就是这样）。 */
+    r.meta(
+        "amp 解引用",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/p.php?id=3&amp;lang=zh\">",
+        Some("/p.php?id=3&lang=zh"),
+    );
+    r.meta(
+        "数字引用",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/s?next=1&#38;from=2\">",
+        Some("/s?next=1&from=2"),
+    );
+    r.meta(
+        "十六进制引用",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/s?a=1&#x26;b=2\">",
+        Some("/s?a=1&b=2"),
+    );
+    r.meta(
+        "单个 & 不猜",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/s?a=1&b=2\">",
+        Some("/s?a=1&b=2"),
+    );
+    r.meta(
+        "不是引用也不丢字符",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/s?x=AT&T\">",
+        Some("/s?x=AT&T"),
+    );
+    /* 地址中间的折行是排版，不是地址的一部分。 */
+    r.meta(
+        "折行丢掉",
+        "<meta http-equiv=\"refresh\" content=\"0; url=/long/\npath\u{9}x\">",
+        Some("/long/pathx"),
+    );
 
     println!("refresh: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {

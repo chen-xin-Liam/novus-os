@@ -88,6 +88,14 @@ pub fn attr(tag: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
         if i >= tag.len() {
             break;
         }
+        /* `>` 结束标签：属性串到这里就没有了。以前这个字节没有出口——
+         * 名字扫描见到 '>' 立刻停（名字为空、`is_attr_name` 为假），又不等于
+         * '='，于是外层循环原地重来，永远走不到 `i < tag.len()` 的出口。调用方
+         * 只要把带 '>' 的切片交进来（现在的调用方都在 '>' 之前截断，但这是
+         * 契约之外的巧合），浏览器就会在解析一个标签时卡死，桌面再也没响应。 */
+        if tag[i] == b'>' {
+            break;
+        }
         let ns = i;
         while i < tag.len() && !is_space(tag[i]) && tag[i] != b'=' && tag[i] != b'/' && tag[i] != b'>' {
             i += 1;

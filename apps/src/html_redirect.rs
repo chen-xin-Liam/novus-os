@@ -10,6 +10,8 @@
 //!
 //! 纯字节逻辑，宿主机用例 scripts/browser-refresh-selftest.rs 编译的就是这份。
 
+use crate::html_entity;
+
 fn lower(c: u8) -> u8 {
     if c.is_ascii_uppercase() {
         c + 32
@@ -184,7 +186,7 @@ fn attr<'a>(tag: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
             }
         } else {
             let vs = i;
-            while i < tag.len() && !is_ws(tag[i]) {
+            while i < tag.len() && !is_ws(tag[i]) && tag[i] != b'>' {
                 i += 1;
             }
             val = &tag[vs..i];
@@ -196,10 +198,20 @@ fn attr<'a>(tag: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
-/// 在正文里找第一个 `<meta http-equiv="refresh" content="0; url=…">`，
-/// 返回目标。延迟不是 0 的 meta（"3; url=…"）不返回——那要真的等 3 秒，
-/// 本浏览器没有定时器，立刻跳反而把用户没读完的页顶掉。
-pub fn meta_target(html: &[u8]) -> Option<&[u8]> {
+/// 在正文里找第一个 `<meta http-equiv="refresh" content="0; url=…">`，把目标
+/// 解码后写进 `out`，返回字节数。
+///
+/// 延迟不是 0 的 meta（"3; url=…"）不返回——那要真的等 3 秒，本浏览器没有
+/// 定时器，立刻跳反而把用户没读完的页顶掉。
+///
+/// 属性值里的字符引用必须在这里解掉。属性值里的 `&` 按 HTML 只能写成
+/// `&amp;`（`&#38;` 也行），所以带查询串的跳转页几乎一定是
+/// `content="0; url=/p.php?id=3&amp;lang=zh"`。以前整段原样当地址用，
+/// 请求行里带走的是 `id=3&amp;lang=zh`：服务器看到一个名叫 `amp;lang` 的参数，
+/// 真正的 `lang` 丢了，跳转"成功"了但目标页内容不对（分页、语言、单点登录
+/// 的 state 都靠这类参数）。`<a href>` 走的是 url::href_attr，早就解引用；
+/// 只有 meta 这一路忘了，同一个页面里两条通道对同一串字节给出两种地址。
+pub fn meta_target(html: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut from = 0usize;
     loop {
         let p = find_ci(html, b"<meta", from)?;
@@ -215,7 +227,7 @@ pub fn meta_target(html: &[u8]) -> Option<&[u8]> {
             if ci_eq(trim(eq), b"refresh") {
                 if let Some((0, url)) = parse_refresh(content) {
                     if !url.is_empty() {
-                        return Some(url);
+                        return decode_refs(url, out);
                     }
                 }
             }
@@ -225,4 +237,55 @@ pub fn meta_target(html: &[u8]) -> Option<&[u8]> {
         }
         from = end + 1;
     }
+}
+
+/// 属性值里的 `&amp;` / `&#38;` / `&#x26;`：解成字节写进 `out`。
+///
+/// 换行与制表符按属性值的规矩丢掉（和 html_tag 的 href 那条路一致）：地址
+/// 中间的一个折行是排版，不是地址的一部分。`out` 装不下时返回 `None`——
+/// 截断的地址会指向另一个资源，不如当作没有跳转目标。
+fn decode_refs(value: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+
+    while i < value.len() {
+        let b = value[i];
+        if b == b'\t' || b == b'\r' || b == b'\n' {
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if let Some((c, used)) = entity_at(&value[i..]) {
+                let mut enc = [0u8; 4];
+                let bytes = c.encode_utf8(&mut enc).as_bytes();
+                if n + bytes.len() > out.len() {
+                    return None;
+                }
+                out[n..n + bytes.len()].copy_from_slice(bytes);
+                n += bytes.len();
+                i += used;
+                continue;
+            }
+        }
+        if n + 1 > out.len() {
+            return None;
+        }
+        out[n] = b;
+        n += 1;
+        i += 1;
+    }
+    Some(n)
+}
+
+/// `&…;` 在属性值里的那一小段。名字超过 10 字节的引用不存在（见
+/// html_entity::decode 的上限），扫描窗口只开 12 字节。
+fn entity_at(src: &[u8]) -> Option<(char, usize)> {
+    if src.first() != Some(&b'&') {
+        return None;
+    }
+    let semi = src.iter().take(12).position(|c| *c == b';')?;
+    if semi < 2 {
+        return None;
+    }
+    html_entity::decode(&src[1..semi]).map(|c| (c, semi + 1))
 }

@@ -2810,11 +2810,16 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * is no timer here and jumping over a page the site meant to show for a
      * few seconds is worse than staying on it. */
     if code >= 200 && code < 300 {
+        /* meta 那条通道要把属性值里的字符引用解掉（`&amp;` 不是地址的一部分），
+         * 所以目标写在一块调用方的缓冲里；头那条通道的值本来就是裸地址。 */
+        let mut meta = [0u8; URL_MAX];
         let want = http_head::value(&buf[..got], b"refresh:")
             .and_then(html_redirect::parse_refresh)
             .filter(|v| v.0 == 0 && !v.1.is_empty())
             .map(|v| v.1)
-            .or_else(|| html_redirect::meta_target(body));
+            .or_else(|| {
+                html_redirect::meta_target(body, &mut meta).map(|n| &meta[..n])
+            });
         if let Some(target) = want {
             if let Ok(link) = core::str::from_utf8(target) {
                 let mut rbuf = [0u8; URL_MAX];

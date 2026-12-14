@@ -192,6 +192,12 @@ fn main() {
     r.attr("prefix is not a match", b" altx=\"no\"", b"alt", None);
     r.attr("attr without value", b" alt", b"alt", Some(b""));
     r.attr("unknown entity kept", b" alt=\"a&nope;b\"", b"alt", Some(b"a&nope;b"));
+    /* 大于号就是标签结束：切片里带 '>' 时必须在它那里停，而不是原地打转。
+     * 这里的三条以前会让进程一直转下去（用例挂死，不是失败）——属性名扫描
+     * 见到 '>' 得空名字、又不是 '='，外层循环原地重来。 */
+    r.attr("'>' ends the tag", b"> href=\"/a\"", b"href", None);
+    r.attr("'>' after a value", b"a=1>href=\"/b\"", b"href", None);
+    r.attr("attr before '>' still found", b" href=\"/c\">junk", b"href", Some(b"/c"));
     /* 值超长：宁可不认，也不把截断的地址/文案交给页面。 */
     {
         let mut big = [b'x'; 200];
