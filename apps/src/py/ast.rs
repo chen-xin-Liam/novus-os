@@ -74,6 +74,9 @@ pub enum AstKind {
      * literal. Appended after Assert so every earlier discriminant keeps the
      * value the parser already bakes into node heads. */
     Starred,
+    /* `[elt for ...]` / `{elt for ...}` / `{k: v for ...}`. Appended after
+     * Starred for the same reason. */
+    Comp,
 }
 
 /* -------------------------------------------------------------------------
@@ -559,6 +562,34 @@ pub struct YieldNode {
 }
 
 /* -------------------------------------------------------------------------
+ * Comprehensions — `[e for t in it if c ...]`, `{e for ...}`, `{k: v for ...}`
+ * ------------------------------------------------------------------------- */
+
+/// Clause count and per-clause `if` count bounds. Both are small on purpose:
+/// each nested clause is another open iterator on the operand stack.
+pub const COMP_MAX_CLAUSES: u16 = 8;
+pub const COMP_MAX_IFS: u16 = 8;
+
+#[repr(C)]
+pub struct CompNode {
+    pub head: NodeHead,
+    /// 0 = list, 1 = set, 2 = dict (`key` holds the key expression then).
+    pub form: u8,
+    pub _pad: u8,
+    pub nclauses: u16,
+    /// One entry per clause, in source order.
+    pub targets: *mut *mut u8,
+    pub iters: *mut *mut u8,
+    /// `ifs[i]` holds `nifs[i]` condition expressions for clause i.
+    pub ifs: *mut *mut *mut u8,
+    pub nifs: *mut u16,
+    /// List/set element, or the dict value.
+    pub elt: *mut u8,
+    /// Dict key (null for list/set comprehensions).
+    pub key: *mut u8,
+}
+
+/* -------------------------------------------------------------------------
  * Allocator helpers — call `arena.alloc_t::<T>()` to create a node with
  * its `kind` byte already set from the const generic below.
  * ------------------------------------------------------------------------- */
@@ -607,6 +638,7 @@ impl_node_kind!(GlobalNode, AstKind::Global);
 impl_node_kind!(NonlocalNode, AstKind::Nonlocal);
 impl_node_kind!(AssertNode, AstKind::Assert);
 impl_node_kind!(StarredNode, AstKind::Starred);
+impl_node_kind!(CompNode, AstKind::Comp);
 
 /// Allocate a fresh node of type T from the arena with kind + lineno set.
 /// Returns null on OOM.

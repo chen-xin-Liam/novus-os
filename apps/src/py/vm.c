@@ -2612,6 +2612,42 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             break;
         }
 
+        /* --- comprehensions ------------------------------------------- */
+        /* One slot per open clause sits between the accumulator and the value
+         * being added, so `arg` (the clause count) is exactly the distance from
+         * the top of the stack down to the container. That is what lets a
+         * nested comprehension — `[[y for y in r] for r in m]` — reuse the same
+         * opcode: its own accumulator is reached with its own (smaller) count. */
+        case OP_LIST_COMP_APPEND:
+        case OP_SET_COMP_ADD: {
+            PyObject *v = vm_pop(f);
+            if (f->sp <= arg) { vm_raise_builtin(f, "RuntimeError", 12); break; }
+            PyObject *acc = f->stack[f->sp - 1 - arg];
+            int ok;
+            if (op == OP_LIST_COMP_APPEND) {
+                if (!acc || acc->kind != PY_LIST) { vm_raise_builtin(f, "TypeError", 9); break; }
+                ok = py_list_append((PyList *)acc, v ? v : py_none()) >= 0;
+            } else {
+                if (!acc || acc->kind != PY_SET) { vm_raise_builtin(f, "TypeError", 9); break; }
+                ok = py_dict_set((PyDict *)acc, v ? v : py_none(), 0) >= 0;
+            }
+            if (!ok) vm_raise_builtin(f, "MemoryError", 11);
+            break;
+        }
+        case OP_DICT_COMP_SET: {
+            PyObject *val = vm_pop(f);
+            PyObject *key = vm_pop(f);
+            /* Both the key and the value are popped, so the stack is back to
+             * [acc, cursor x arg] and the dict sits arg+1 slots down — the same
+             * arithmetic the list/set forms use. */
+            if (f->sp < arg + 1) { vm_raise_builtin(f, "RuntimeError", 12); break; }
+            PyObject *acc = f->stack[f->sp - 1 - arg];
+            if (!acc || acc->kind != PY_DICT) { vm_raise_builtin(f, "TypeError", 9); break; }
+            if (py_dict_set((PyDict *)acc, key ? key : py_none(), val ? val : py_none()) < 0)
+                vm_raise_builtin(f, "MemoryError", 11);
+            break;
+        }
+
         case OP_LOAD_GLOBAL: {
             PyStr *name = (PyStr *)code_get_names(f->code)[arg];
             PyObject *v = py_dict_get((PyDict *)f->builtins, (PyObject *)name);

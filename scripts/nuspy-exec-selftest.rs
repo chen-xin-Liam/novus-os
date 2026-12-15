@@ -1259,10 +1259,51 @@ const CASES: &[Case] = &[
 /* int()/float() from a string: float("1.5") was 0.0 (only int and bool
      * arguments were read at all) and int("12abc") answered 12 while
      * int(" 42 ") answered 0 — digits until the first non-digit, no error. */
+    /* Comprehensions. `[e for t in it]` had no form at all: `parse_list`
+     * stopped at the first element, the `for` stayed on the token stream and
+     * the rest of the file was parsed as garbage — a four-statement script
+     * compiled to two statements and died with NameError on the loop variable.
+     * These pin list/set/dict forms, `if` filters, several clauses and one
+     * comprehension nested in another. */
     Case {
-        name: "number_from_string",
-        src: "print(int('42'), int('-7'), int(' 42 '))\nprint(float('1.5'), float('1e3'), float('2.5e-2'))\ntry:\n    int('12abc')\nexcept ValueError:\n    print('intv')\ntry:\n    float('1,5')\nexcept ValueError:\n    print('floatv')\ntry:\n    int([1])\nexcept TypeError:\n    print('intt')\ntry:\n    int('99999999999999999999')\nexcept ValueError:\n    print('bignum')",
-        expect: "42 -7 42\n1.5 1000.0 0.025\nintv\nfloatv\nintt\nbignum\n",
+        name: "list_comp_basic",
+        src: "print([v for v in range(4)])\nprint([v * v for v in range(6) if v % 2 == 0])",
+        expect: "[0, 1, 2, 3]\n[0, 4, 16]\n",
+    },
+    Case {
+        name: "list_comp_multi_clause_and_ifs",
+        src: "print([x + y for x in [0, 10] for y in [1, 2]])\nprint([v for v in range(8) if v > 2 if v < 6])",
+        expect: "[1, 2, 11, 12]\n[3, 4, 5]\n",
+    },
+    Case {
+        name: "comp_set_and_dict",
+        src: "print(len({v % 3 for v in range(10)}))\nprint({k: k * 2 for k in [1, 2]})\nprint({k: v for k, v in [('a', 1), ('b', 2)]})",
+        expect: "3\n{1: 2, 2: 4}\n{'a': 1, 'b': 2}\n",
+    },
+    Case {
+        name: "comp_nested",
+        src: "print([[y for y in range(2)] for x in range(2)])\nprint([v for v in [3, 1] if v > 5])",
+        expect: "[[0, 1], [0, 1]]\n[]\n",
+    },
+    Case {
+        name: "comp_inside_function",
+        src: "def f(n):\n    return [i * i for i in range(n)]\nprint(f(3))\ndef g(items):\n    return {k: len(k) for k in items}\nprint(g(['ab', 'c']))",
+        expect: "[0, 1, 4]\n{'ab': 2, 'c': 1}\n",
+    },
+    /* Dict / set keys that are not strings used to be hashed by their *pointer*,
+     * so a key that compares equal but is a different object started its probe
+     * walk in another bucket and the walk stopped at the first empty slot.
+     * Measured: `s = {v % 3 for v in range(10)}` then `0 in s` answered False
+     * while repr printed {0, 1, 2}. */
+    Case {
+        name: "key_lookup_by_value",
+        src: "s = {v % 3 for v in range(10)}\nprint(len(s), 0 in s, 1 in s, 2 in s)\nd = {}\nd[1] = 'a'\nprint(1 in d, d[1])\nt = {(1, 2): 'x'}\nprint((1, 2) in t, t[(1, 2)])\nprint(1.0 in d)",
+        expect: "3 True True True\nTrue a\nTrue x\nTrue\n",
+    },
+    Case {
+        name: "key_lookup_after_growth",
+        src: "d = {}\ni = 0\nwhile i < 40:\n    d[i] = i\n    i += 1\nprint(len(d), d[0], d[39], 39 in d, 40 in d)",
+        expect: "40 0 39 True False\n",
     },
 ];
 

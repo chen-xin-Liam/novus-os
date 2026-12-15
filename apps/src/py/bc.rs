@@ -127,6 +127,15 @@ pub const OP_DELETE_DEREF: u8 = 0x55;
 /// Unpacking store target (`a, b = ...` / `for k, v in ...`).
 pub const OP_UNPACK_SEQUENCE: u8 = 0x56;
 
+/// `[... for ...]`: append the value on top of the stack to the accumulator
+/// comprehension list. Operand = number of live cursors between the two, i.e.
+/// the clause count: after the value is popped the list is `arg` slots down.
+pub const OP_LIST_COMP_APPEND: u8 = 0x57;
+/// `{... for ...}`: same, into the accumulator set.
+pub const OP_SET_COMP_ADD: u8 = 0x58;
+/// `{k: v for ...}`: stack `[..., acc, cursors..., key, val]` -> `acc[key] = val`.
+pub const OP_DICT_COMP_SET: u8 = 0x59;
+
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
     match op {
@@ -217,6 +226,9 @@ pub fn op_name(op: u8) -> &'static str {
         0x54 => "DICT_UPDATE",
         0x55 => "DELETE_DEREF",
         0x56 => "UNPACK_SEQUENCE",
+        0x57 => "LIST_COMP_APPEND",
+        0x58 => "SET_COMP_ADD",
+        0x59 => "DICT_COMP_SET",
         _ => "UNKNOWN",
     }
 }

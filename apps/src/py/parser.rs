@@ -1945,6 +1945,103 @@ impl<'a> Parser<'a> {
         self.parse_expr()
     }
 
+    /// True when the token stream is sitting on the `for` that opens a
+    /// comprehension clause (`[e for t in it]`, `{e for ...}`, `{k: v for ...}`).
+    fn at_comp_for(&self) -> bool {
+        self.peek_kind() == TokenKind::Keyword && self.peek_text() == b"for"
+    }
+
+    /// Target list of a comprehension clause: `for x in ...` / `for k, v in ...`.
+    /// Same shape `parse_for` uses — stop at `in` instead of letting
+    /// `parse_expr` swallow it as the membership operator.
+    fn parse_comp_target(&mut self, line: u16) -> *mut u8 {
+        let first = self.parse_bitwise_or();
+        if first.is_null() { return core::ptr::null_mut(); }
+        let mut targets = [core::ptr::null_mut::<u8>(); 16];
+        targets[0] = first;
+        let mut nt = 1usize;
+        while self.match_punct(b',') {
+            let t = self.parse_bitwise_or();
+            if t.is_null() { return core::ptr::null_mut(); }
+            if nt < targets.len() {
+                targets[nt] = t;
+                nt += 1;
+            }
+        }
+        if nt == 1 { first } else { self.make_tuple(&targets[..nt], line) }
+    }
+
+    /// `for t in it [if c]*` repeated, one clause at a time, starting on the
+    /// first `for`. `form` is 0 = list, 1 = set, 2 = dict.
+    fn parse_comp_clauses(&mut self, form: u8, elt: *mut u8, key: *mut u8, line: u16) -> *mut u8 {
+        let nc_max = COMP_MAX_CLAUSES as usize;
+        let psz = core::mem::size_of::<*mut u8>();
+        let pal = core::mem::align_of::<*mut u8>();
+        let targets = self.arena.alloc(nc_max * psz, pal) as *mut *mut u8;
+        let iters = self.arena.alloc(nc_max * psz, pal) as *mut *mut u8;
+        let ifs = self.arena.alloc(nc_max * psz, pal) as *mut *mut *mut u8;
+        let nifs = self.arena.alloc(nc_max * core::mem::size_of::<u16>(),
+                                    core::mem::align_of::<u16>()) as *mut u16;
+        if targets.is_null() || iters.is_null() || ifs.is_null() || nifs.is_null() {
+            self.error(b"out of memory");
+            return core::ptr::null_mut();
+        }
+        let mut nc = 0usize;
+        while self.at_comp_for() && nc < nc_max {
+            self.advance();
+            let t = self.parse_comp_target(line);
+            if t.is_null() { return core::ptr::null_mut(); }
+            if !self.match_keyword(b"in") {
+                self.error(b"expected 'in'");
+                return core::ptr::null_mut();
+            }
+            /* `or_test`, not `parse_expr`: the iterable of `[x for x in a if c]`
+             * must stop at the `if`, and `parse_conditional_expr` would try to
+             * read it as `a if c else b`. */
+            let it = self.parse_or_expr();
+            if it.is_null() { return core::ptr::null_mut(); }
+            let if_max = COMP_MAX_IFS as usize;
+            let arr = self.arena.alloc(if_max * psz, pal) as *mut *mut u8;
+            if arr.is_null() {
+                self.error(b"out of memory");
+                return core::ptr::null_mut();
+            }
+            let mut ni = 0usize;
+            while self.peek_kind() == TokenKind::Keyword && self.peek_text() == b"if"
+                  && ni < if_max {
+                self.advance();
+                let c = self.parse_or_expr();
+                if c.is_null() { return core::ptr::null_mut(); }
+                unsafe { *arr.add(ni) = c; }
+                ni += 1;
+            }
+            unsafe {
+                *targets.add(nc) = t;
+                *iters.add(nc) = it;
+                *ifs.add(nc) = arr;
+                *nifs.add(nc) = ni as u16;
+            }
+            nc += 1;
+        }
+        if nc == 0 {
+            self.error(b"expected 'for'");
+            return core::ptr::null_mut();
+        }
+        let node = make::<CompNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*node).form = form;
+            (*node).nclauses = nc as u16;
+            (*node).targets = targets;
+            (*node).iters = iters;
+            (*node).ifs = ifs;
+            (*node).nifs = nifs;
+            (*node).elt = elt;
+            (*node).key = key;
+        }
+        node as *mut u8
+    }
+
     fn parse_list(&mut self, line: u16) -> *mut u8 {
         let max = 32u16;
         let elts = self.arena.alloc(max as usize * core::mem::size_of::<*mut u8>(),
@@ -1952,14 +2049,33 @@ impl<'a> Parser<'a> {
             as *mut *mut u8;
         let mut n: u16 = 0;
         if !self.match_punct(b']') {
+            /* `[e for ...]` — had no form at all before: the `for` was left in
+             * the stream, `[e` became a one-element list and everything that
+             * followed was parsed as garbage (four statements compiled to two
+             * and the script died with NameError on the loop variable). */
+            let first = self.parse_container_elt(line);
+            if !first.is_null() && self.at_comp_for() {
+                let c = self.parse_comp_clauses(0, first, core::ptr::null_mut(), line);
+                if c.is_null() { return core::ptr::null_mut(); }
+                self.expect_punct(b']');
+                return c;
+            }
+            if !first.is_null() && n < max {
+                unsafe { *elts.add(0) = first; }
+                n = 1;
+            }
             loop {
+                if !self.match_punct(b',') { break; }
+                /* Trailing comma: `[1,]` is still a one-element list. Reading
+                 * one more element ran into `]` and recorded a parse error. */
+                if self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b"]" {
+                    break;
+                }
                 let e = self.parse_container_elt(line);
                 if !e.is_null() && n < max {
                     unsafe { *elts.add(n as usize) = e; }
                     n += 1;
                 }
-                if self.match_punct(b',') { continue; }
-                break;
             }
             self.expect_punct(b']');
         }
@@ -2023,6 +2139,13 @@ impl<'a> Parser<'a> {
                 /* dict entry */
                 self.advance();
                 let v = self.parse_expr();
+                /* `{k: v for t in it}` */
+                if !k.is_null() && !v.is_null() && self.at_comp_for() {
+                    let c = self.parse_comp_clauses(2, v, k, line);
+                    if c.is_null() { return core::ptr::null_mut(); }
+                    self.expect_punct(b'}');
+                    return c;
+                }
                 if !k.is_null() && !v.is_null() && n < max {
                     unsafe {
                         *keys_arr.add(n as usize) = k;
@@ -2030,6 +2153,12 @@ impl<'a> Parser<'a> {
                     }
                     n += 1;
                 }
+            } else if !k.is_null() && self.at_comp_for() {
+                /* `{e for t in it}` — a set comprehension. */
+                let c = self.parse_comp_clauses(1, k, core::ptr::null_mut(), line);
+                if c.is_null() { return core::ptr::null_mut(); }
+                self.expect_punct(b'}');
+                return c;
             } else {
                 /* set element */
                 is_set = true;

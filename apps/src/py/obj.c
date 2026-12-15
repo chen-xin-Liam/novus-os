@@ -797,18 +797,68 @@ PyObject *py_list_len(PyList *list) {
  * Dict ops (open-addressing, linear probing)
  * ------------------------------------------------------------------------- */
 
+/* Stable bucket hash for a dict / set key.
+ *
+ * Everything except a string used to be hashed by its *pointer*, so two keys
+ * that compare equal but are different objects — the same integer written
+ * twice, a tuple rebuilt from parts, a float equal to an int — started their
+ * probe walk in different buckets. The walk stops at the first empty slot, so
+ * the lookup missed even though the key was in the table. Measured:
+ * `s = {v % 3 for v in range(10)}` then `0 in s` answered False (len(s) was 3,
+ * and `repr` printed {0, 1, 2}); the same test against a three-element literal
+ * passed only because the small table had no gap between the two probes. */
+static uint64_t dict_mix64(uint64_t v) {
+    v ^= v >> 33;
+    v *= 0xff51afd7ed558ccdULL;
+    v ^= v >> 33;
+    v *= 0xc4ceb9fe1a85ec53ULL;
+    v ^= v >> 33;
+    return v;
+}
+
+static uint32_t dict_hash_of(PyObject *key) {
+    if (!key) return 0;
+    switch (key->kind) {
+    case PY_STR:
+        return ((PyStr *)key)->hash;
+    case PY_INT:
+        return (uint32_t)dict_mix64((uint64_t)((PyInt *)key)->value);
+    case PY_FLOAT: {
+        double d = ((PyFloat *)key)->value;
+        /* py_eq treats 1 == 1.0 as equal, so they have to land on the same
+         * bucket: an integral float hashes exactly like its integer. */
+        int64_t as_i = (int64_t)d;
+        if ((double)as_i == d && d < 9.2e18 && d > -9.2e18)
+            return (uint32_t)dict_mix64((uint64_t)as_i);
+        uint64_t bits = 0;
+        memcpy(&bits, &d, sizeof(bits));
+        return (uint32_t)dict_mix64(bits);
+    }
+    case PY_BOOL:
+        return (key == PY_TRUE_OBJ) ? 0x9e3779b9u : 0x1b873593u;
+    case PY_NONE:
+        return 0x5bd1e995u;
+    case PY_TUPLE: {
+        PyTuple *t = (PyTuple *)key;
+        uint32_t h = 2166136261u;
+        for (uint16_t i = 0; i < t->len; i++)
+            h = (h ^ dict_hash_of(t->items[i])) * 16777619u;
+        return h;
+    }
+    default:
+        /* Objects without a value identity keep pointer hashing: they still
+         * compare by identity, so this is consistent with py_eq. */
+        return (uint32_t)dict_mix64((uint64_t)(uintptr_t)key);
+    }
+}
+
 static int32_t dict_find(PyDict *d, PyObject *key) {
     PyObject **slots = PY_DICT_SLOTS(d);
     uint32_t cap = d->cap;
     uint32_t i;
 
     if (!cap || !slots) return -1;
-    if (key && key->kind == PY_STR) {
-        i = ((PyStr *)key)->hash % cap;
-    } else {
-        uintptr_t h = (uintptr_t)key;
-        i = (uint32_t)(h & (cap - 1));
-    }
+    i = dict_hash_of(key) % cap;
 
     for (uint32_t probe = 0; probe < cap; probe++) {
         uint32_t idx = (i + probe) % cap;
@@ -851,9 +901,7 @@ static void dict_rehash(PyDict *d) {
         PyObject *k = d->order ? d->order[n] : 0;
         if (!PY_DICT_KEY_LIVE(k)) continue;
         PyObject *v = py_dict_get(d, k);
-        uint32_t start = (k->kind == PY_STR)
-                       ? (((PyStr *)k)->hash % new_cap)
-                       : (uint32_t)((uintptr_t)k & (new_cap - 1));
+        uint32_t start = dict_hash_of(k) % new_cap;
         for (uint32_t probe = 0; probe < new_cap; probe++) {
             uint32_t idx = (start + probe) % new_cap;
             if (!new_slots[idx * 2]) {
@@ -892,11 +940,7 @@ int py_dict_set(PyDict *dict, PyObject *key, PyObject *val) {
     uint32_t i;
 
     if (!slots || !cap) return -1;
-    if (key->kind == PY_STR) {
-        i = ((PyStr *)key)->hash % cap;
-    } else {
-        i = (uint32_t)((uintptr_t)key & (cap - 1));
-    }
+    i = dict_hash_of(key) % cap;
 
     int32_t tomb = -1;
     for (uint32_t probe = 0; probe < cap; probe++) {

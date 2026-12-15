@@ -449,6 +449,20 @@ impl<'a> Compiler<'a> {
             AstKind::Subscript => { let s = node as *const SubscriptNode; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
             AstKind::ListNode | AstKind::SetNode => { let t = node as *const TupleNode; for i in 0..(*t).n as usize { self.collect_scopes(unsafe { *(*t).elts.add(i) }); } }
             AstKind::DictNode => { let d = node as *const DictNode; for i in 0..(*d).n as usize { self.collect_scopes(unsafe { *(*d).keys.add(i) }); self.collect_scopes(unsafe { *(*d).values.add(i) }); } }
+            /* Every expression inside a comprehension still has to be walked:
+             * a name that only appears there (`[f(x) for x in y]`) would
+             * otherwise never reach the names table. */
+            AstKind::Comp => {
+                let c = node as *const CompNode;
+                if !(*c).elt.is_null() { self.collect_scopes((*c).elt); }
+                if !(*c).key.is_null() { self.collect_scopes((*c).key); }
+                for i in 0..(*c).nclauses as usize {
+                    self.collect_scopes(unsafe { *(*c).iters.add(i) });
+                    let ni = *(*c).nifs.add(i) as usize;
+                    let base = *(*c).ifs.add(i);
+                    for k in 0..ni { self.collect_scopes(unsafe { *base.add(k) }); }
+                }
+            }
             _ => {}
         }
     }
@@ -1825,8 +1839,74 @@ impl<'a> Compiler<'a> {
                 let s = node as *const StarredNode;
                 self.compile_expr(unsafe { (*s).operand });
             }
+            AstKind::Comp => { self.compile_comp(node); }
             _ => {}
         }
+    }
+
+    /// `[e for t in it if c ...]` plus its set / dict spellings.
+    ///
+    /// Emitted shape (one clause, list form):
+    ///
+    /// ```text
+    ///     BUILD_LIST 0            ; acc
+    ///     <iter>                  ; cursor
+    /// L:  LOAD_NEXT E
+    ///     <store target>
+    ///     <cond> POP_JUMP_IF_FALSE L
+    ///     <elt> LIST_COMP_APPEND n
+    ///     JUMP_ABSOLUTE L
+    /// E:  POP_TOP                 ; drop the exhausted cursor
+    /// ```
+    ///
+    /// The append operand is the clause count: once the element is popped the
+    /// accumulator sits exactly that many slots below the top (one live cursor
+    /// per clause), which is also what makes a comprehension nested inside
+    /// another one — or inside a second clause — work without a second opcode.
+    unsafe fn compile_comp(&mut self, node: *mut u8) {
+        let c = node as *const CompNode;
+        let build = match (*c).form {
+            1 => OP_BUILD_SET,
+            2 => OP_BUILD_DICT,
+            _ => OP_BUILD_LIST,
+        };
+        self.emit(build, 0);
+        self.compile_comp_clause(c, 0);
+    }
+
+    unsafe fn compile_comp_clause(&mut self, c: *const CompNode, i: usize) {
+        let nc = (*c).nclauses as usize;
+        if i >= nc { self.had_error = true; return; }
+        self.compile_expr(unsafe { *(*c).iters.add(i) });
+        let loop_start = self.pc();
+        /* LOAD_NEXT's operand is the exit label: it jumps there (pushing
+         * nothing) once the cursor is exhausted. */
+        let jump_end = self.emit_placeholder_jump(OP_LOAD_NEXT);
+        self.compile_store(unsafe { *(*c).targets.add(i) });
+        let ni = unsafe { *(*c).nifs.add(i) } as usize;
+        let base = unsafe { *(*c).ifs.add(i) };
+        for k in 0..ni {
+            self.compile_expr(unsafe { *base.add(k) });
+            /* A false condition only skips this element: jump back to the
+             * LOAD_NEXT, which still has the cursor on top of the stack. */
+            let skip = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
+            self.backpatch(skip, loop_start);
+        }
+        if i + 1 < nc {
+            self.compile_comp_clause(c, i + 1);
+        } else if (*c).form == 2 {
+            self.compile_expr(unsafe { (*c).key });
+            self.compile_expr(unsafe { (*c).elt });
+            self.emit(OP_DICT_COMP_SET, nc as u16);
+        } else {
+            self.compile_expr(unsafe { (*c).elt });
+            let op = if (*c).form == 1 { OP_SET_COMP_ADD } else { OP_LIST_COMP_APPEND };
+            self.emit(op, nc as u16);
+        }
+        self.emit(OP_JUMP_ABSOLUTE, loop_start);
+        let end = self.pc();
+        self.backpatch(jump_end, end);
+        self.emit(OP_POP_TOP, 0);
     }
 
     unsafe fn compile_store(&mut self, node: *mut u8) {

@@ -442,6 +442,18 @@ typedef enum {
      * count; pops one sequence and pushes its items in reverse so the stores
      * that follow pop them left to right. Length mismatch is a ValueError. */
     OP_UNPACK_SEQUENCE  = 0x56,
+    /* `[e for ...]`. The accumulator list is already on the stack, every open
+     * comprehension clause contributes one iterator cursor above it, and this
+     * appends the value on top to that list. Arg = the number of cursors, i.e.
+     * how many slots below the top the list sits once the value is popped —
+     * which is also why a nested comprehension needs no separate opcode.
+     * Stack: [acc, cursor x arg, value] -> [acc, cursor x arg]. */
+    OP_LIST_COMP_APPEND = 0x57,
+    /* Same for `{e for ...}`: adds the value to the accumulator set. */
+    OP_SET_COMP_ADD     = 0x58,
+    /* `{k: v for ...}`: assigns key -> value in the accumulator dict.
+     * Stack: [acc, cursor x arg, key, value] -> [acc, cursor x arg]. */
+    OP_DICT_COMP_SET    = 0x59,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */
