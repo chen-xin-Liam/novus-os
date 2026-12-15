@@ -39,6 +39,7 @@
 #include "blkdev.h"
 #include "ext4.h"
 #include "ext4_int.h"
+#include "ext4-csum-fixture.h"
 
 #define VOL_BYTES (8u * 1024u * 1024u)
 #define ROOT_INO  2u
@@ -192,19 +193,14 @@ int main(int argc, char **argv) {
      * formatter lays down a v2 volume, so the feature bit goes into the
      * superblock on the medium (s_feature_ro_compat at 0x64, superblock at
      * 1024). From the next mount on, the driver re-checksums every piece of
-     * metadata it writes and stamps a tail on every directory block. */
-    UINT32 ro;
-
+     * metadata it writes and stamps a tail on every directory block.
+     *
+     * Flipping the bit invalidates the superblock's own crc32c (it covers
+     * ro_compat) and leaves the group descriptors unstamped, which the mount
+     * path now refuses - so the fixture stamps both, exactly as mkfs.ext4
+     * does at the end of a format. */
     ext4_unmount(&fs);
-    ro = (UINT32)g_medium[1024 + 0x64] |
-         ((UINT32)g_medium[1024 + 0x65] << 8) |
-         ((UINT32)g_medium[1024 + 0x66] << 16) |
-         ((UINT32)g_medium[1024 + 0x67] << 24);
-    ro |= EXT4_RO_COMPAT_METADATA_CSUM;
-    g_medium[1024 + 0x64] = (UINT8)(ro & 0xFFu);
-    g_medium[1024 + 0x65] = (UINT8)((ro >> 8) & 0xFFu);
-    g_medium[1024 + 0x66] = (UINT8)((ro >> 16) & 0xFFu);
-    g_medium[1024 + 0x67] = (UINT8)((ro >> 24) & 0xFFu);
+    CHECK(fixture_stamp_volume(g_medium) == 0);
     memset(&fs, 0, sizeof(fs));
     CHECK(ext4_mount(&fs, &g_dev) == 0);
   }

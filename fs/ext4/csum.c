@@ -79,6 +79,29 @@ void ext4_csum_super(ext4_fs_t *fs, UINT8 *sb) {
   ext4_wr32(sb + 0x3FC, ext4_crc32c(0xFFFFFFFFu, sb, 0x3FCu));
 }
 
+/**
+ * Check the superblock checksum a metadata_csum volume carries at 0x3FC.
+ *
+ * The superblock is 1024 bytes at offset 1024, so it is two sectors: a write
+ * that is cut between them, or a sector that comes back stale after a power
+ * loss, leaves a mixture of two superblocks in the same buffer. The mixture
+ * is not obviously wrong - the magic still reads 0xEF53, the block size is
+ * still a power of two - and s_first_data_block / s_log_block_size /
+ * s_desc_size are all read out of it to decide where the group descriptors
+ * are and how wide they are. Getting those wrong turns the next allocation
+ * into a write into a random block.
+ *
+ * Returns 1 when the checksum matches, 0 when it does not. A volume without
+ * the feature has no checksum to check and answers 1: this is a verification
+ * of a claim the volume made, not a new requirement.
+ */
+int ext4_csum_super_ok(const ext4_fs_t *fs, const UINT8 *sb) {
+  if (fs == NULL || sb == NULL || fs->metadata_csum == 0u) {
+    return 1;
+  }
+  return (ext4_rd32(sb + 0x3FC) == ext4_crc32c(0xFFFFFFFFu, sb, 0x3FCu)) ? 1 : 0;
+}
+
 void ext4_csum_group_desc(ext4_fs_t *fs, UINT32 g, UINT8 *desc) {
   UINT32 c;
   UINT8  grp[4];
@@ -94,6 +117,47 @@ void ext4_csum_group_desc(ext4_fs_t *fs, UINT32 g, UINT8 *desc) {
   c = ext4_crc32c(fs->csum_seed, grp, 4u);
   c = ext4_crc32c(c, desc, fs->desc_size);
   ext4_wr16(desc + 0x1EU, (UINT16)(c & 0xFFFFu));
+}
+
+/**
+ * Check one group descriptor's checksum: crc32c(csum_seed, le32(group),
+ * desc[0..desc_size)) with bg_checksum itself reading zero, which is exactly
+ * what ext4_csum_group_desc() stamps.
+ *
+ * A descriptor is where the driver learns which block holds the block
+ * bitmap, which holds the inode bitmap and where the inode table starts. All
+ * three are 64-bit fields spanning a descriptor that a torn write can cut in
+ * half, and a descriptor half old and half new still parses: the reader gets
+ * one field from each version. Allocating through such a descriptor marks
+ * bits in a bitmap that belongs to a different group, and the blocks that
+ * bitmap already described get handed out a second time. The checksum makes
+ * that state visible instead of plausible.
+ *
+ * Returns 1 when the checksum matches, 0 when it does not. Volumes without
+ * the feature answer 1 (no checksum was ever written).
+ */
+int ext4_csum_group_desc_ok(const ext4_fs_t *fs, UINT32 g, const UINT8 *desc) {
+  UINT8  tmp[64];
+  UINT32 c;
+  UINT8  grp[4];
+  UINT32 dsz;
+
+  if (fs == NULL || desc == NULL || fs->metadata_csum == 0u) {
+    return 1;
+  }
+  dsz = fs->desc_size;
+  if (dsz == 0u || dsz > (UINT32)sizeof(tmp)) {
+    return 0;
+  }
+  memcpy(tmp, desc, dsz);
+  /* The field is part of what is hashed, so it has to read as zero while the
+   * hash is taken - the same rule the writer follows. */
+  tmp[0x1EU] = 0u;
+  tmp[0x1FU] = 0u;
+  ext4_wr32(grp, g);
+  c = ext4_crc32c(fs->csum_seed, grp, 4u);
+  c = ext4_crc32c(c, tmp, dsz);
+  return (ext4_rd16(desc + 0x1EU) == (UINT16)(c & 0xFFFFu)) ? 1 : 0;
 }
 
 void ext4_csum_inode(ext4_fs_t *fs, UINT32 ino, UINT8 *inode) {

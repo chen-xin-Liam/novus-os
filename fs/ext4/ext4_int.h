@@ -72,6 +72,11 @@ void   ext4_csum_extent_block(ext4_fs_t *fs, UINT32 ino, UINT32 gen,
                               UINT8 *blk);
 void   ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
                               const UINT8 *bitmap);
+/* Read-side checks: 1 when the metadata still matches its checksum, 0 when it
+ * does not. A volume without metadata_csum has nothing to check and always
+ * answers 1, so a caller can refuse on 0 without asking first. */
+int    ext4_csum_super_ok(const ext4_fs_t *fs, const UINT8 *sb);
+int    ext4_csum_group_desc_ok(const ext4_fs_t *fs, UINT32 g, const UINT8 *desc);
 
 /* The group whose descriptor holds the block/inode bitmap of group `g`: in a
  * flex group that is its first member. */

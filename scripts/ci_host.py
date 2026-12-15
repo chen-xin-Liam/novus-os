@@ -31,6 +31,10 @@ OPTIONAL_SHELL = (
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
+    # The superblock and each group descriptor carry a crc32c on a
+    # metadata_csum volume; this is the mount path checking them instead of
+    # letting a half-written descriptor point the allocator at another group.
+    "ext4-meta-csum-selftest.sh",
     # sync() on a real disk is only durable after a cache flush. These two run
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.
