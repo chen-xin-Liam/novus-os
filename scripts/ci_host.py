@@ -36,6 +36,11 @@ OPTIONAL_SHELL = (
     # in the listing. The split has to stop at room and fall through to a new
     # block instead.
     "ext4-dir-tail-selftest.sh",
+    # A deleted record keeps its own rec_len, so without a fold into the record
+    # in front of it the hole it leaves only takes a name of the same size and
+    # every rewrite appends a block. Six 40-byte holes have to become one slot
+    # that holds two 100-byte names.
+    "ext4-dir-reuse-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

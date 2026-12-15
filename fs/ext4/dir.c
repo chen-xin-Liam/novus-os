@@ -904,6 +904,68 @@ static int dir_find_entry(ext4_fs_t *fs, UINT32 dir_ino,
   return -1;
 }
 
+/* Mark one record dead and hand its space to the record in front of it. ext4
+ * does the same thing on delete (ext4_generic_delete_entry() folds the dead
+ * record into its predecessor). A deleted name keeps its own rec_len, so the
+ * hole it leaves only takes a name that fits in exactly that much room: after
+ * one create/delete round of 40-byte records, a name that needs 100 bytes found
+ * nothing in six adjacent 40-byte holes and appended a fresh block, and every
+ * later rewrite of the directory did the same. Folding one record into the
+ * previous one is what lets a run of deleted names coalesce into a slot the new
+ * name can use, and it is the difference between a directory that reuses its
+ * blocks and one that only grows.
+ *
+ * The fold stops at dir_room(): the twelve bytes of the checksum tail are not
+ * entry space, and a chain written before metadata_csum was enabled still ends
+ * at block_size, so the sum of two rec_len values can reach past room.
+ * dir_write() stamps the tail after this call, which would then cut the record
+ * it just wrote and leave a chain the next read refuses. */
+static int dir_drop_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
+                          UINT32 dir_ino, UINT64 phys, UINT32 off) {
+  UINT32 room = dir_room(fs);
+  UINT32 cur = 0u;
+  UINT32 prev = 0u;
+  int    have_prev = 0;
+
+  if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return -1;
+  }
+  /* Refuse a torn block the same way lookup and create do: folding a name read
+   * out of a mixture into a record that is then stamped would make the damage
+   * permanent. */
+  if (!dir_block_whole(fs, dir_ino, dir->gen, g_dirblk)) {
+    kputs("[EXT4] directory block checksum mismatch; unlink refused\n");
+    return -1;
+  }
+  while (cur + 8u <= room) {
+    UINT32 rec = ext4_rd16(g_dirblk + cur + 4);
+
+    if (rec < 8u || (rec & 3u) != 0u || cur + rec > fs->block_size) {
+      kputs("[EXT4] directory record chain is broken; unlink refused\n");
+      return -1;
+    }
+    if (cur + rec == off) {
+      prev = cur;
+      have_prev = 1;
+      break;
+    }
+    cur += rec;
+  }
+  ext4_wr32(g_dirblk + off, 0u); /* mark deleted */
+  if (have_prev != 0 && off > prev) {
+    UINT32 recl = ext4_rd16(g_dirblk + off + 4);
+    UINT32 end = off + recl;
+
+    if (end > room) {
+      end = room;
+    }
+    if (end >= prev + 12u) {
+      ext4_wr16(g_dirblk + prev + 4, (UINT16)(end - prev));
+    }
+  }
+  return dir_write(fs, dir, dir_ino, phys, g_dirblk);
+}
+
 int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   ext4_inode_t dir;
   UINT32       found_ino = 0;
@@ -955,16 +1017,13 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
      * the record below would be marked deleted in a copy of the *child's*
      * block and that copy written over the parent's - every other name in the
      * parent's block went with it, which is how deleting a subdirectory made its
-     * siblings disappear. Read the parent's block back before touching it. */
-    if (ext4_blk_read(fs, found_phys, g_dirblk) != 0) {
-      return -1;
-    }
+     * siblings disappear. dir_drop_entry() reads the parent's block back by its
+     * own address before touching it. */
     /* Another name still points at this inode: drop one link and keep the
      * data. Truncating here made every other hard link a dangling name. That
      * is a file rule: a directory's count is not a count of its names. */
     if (target.links > 1u && (target.mode & 0xF000u) != 0x4000u) {
-      ext4_wr32(g_dirblk + found_off, 0); /* mark deleted */
-      if (dir_write(fs, &dir, dir_ino, found_phys, g_dirblk) != 0) {
+      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
         return -1;
       }
       target.links--;
@@ -977,8 +1036,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       kputs("[EXT4] inode extent tree cannot be freed; unlink refused\n");
       return -1;
     }
-    ext4_wr32(g_dirblk + found_off, 0); /* mark deleted */
-    if (dir_write(fs, &dir, dir_ino, found_phys, g_dirblk) != 0) {
+    if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
       return -1;
     }
     /* A directory takes one link away from its parent (the ".." entry), and
@@ -1184,11 +1242,7 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
                      &src_off) != 0) {
     return -1;
   }
-  if (ext4_blk_read(fs, src_phys, g_dirblk) != 0) {
-    return -1;
-  }
-  ext4_wr32(g_dirblk + src_off, 0); /* mark deleted */
-  if (dir_write(fs, &srcdir, olddir, src_phys, g_dirblk) != 0) {
+  if (dir_drop_entry(fs, &srcdir, olddir, src_phys, src_off) != 0) {
     return -1;
   }
 

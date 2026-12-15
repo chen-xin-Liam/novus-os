@@ -376,27 +376,32 @@ int main(void) {
   CHECK((inode_field32(DIR_INO, 0x20) & 0x1000u) == 0u);
 
   /* ---- a freed record is reused -------------------------------------- */
-  /* A full linear block: 15 records of 264 bytes, then a 112-byte tail, so
-   * nothing fits anywhere except a slot that was just freed. Before the fix
-   * the deleted record was still charged for its old name and "zulu" had to
-   * grow the directory. */
+  /* A full linear block: 15 records of 264 bytes, "alpha" in a 16-byte record
+   * and a 96-byte tail, so nothing fits anywhere except the space "alpha"
+   * gives back. The delete folds that record into "f009" in front of it - the
+   * block is left with no record whose inode is zero and one record that is 16
+   * bytes longer - and the create has to land in exactly those bytes. */
   build_full_linear_dir();
   {
-    UINT32 slot;
+    const UINT32 hole = 24u + 15u * 264u; /* where "alpha" was: 3984 */
 
     rc = ext4_unlink(&fs, DIR_INO, "alpha");
     CHECK(rc == 0);
-    slot = find_deleted_slot(100);
-    CHECK(slot != 0xFFFFFFFFu);
-    CHECK(rd16(medium[100] + slot + 4) == 16u);
+    CHECK(find_deleted_slot(100) == 0xFFFFFFFFu);
+    CHECK(rd16(medium[100] + hole - 264u + 4) == 280u);
 
     ino = ext4_creat(&fs, DIR_INO, "zulu");
     CHECK(ino == NEW_INO);
     CHECK(allocs == 0);
-    CHECK(rd32(medium[100] + slot) == NEW_INO);
-    CHECK(rd16(medium[100] + slot + 4) == 16u);
-    CHECK(medium[100][slot + 6] == 4u);
-    CHECK(memcmp(medium[100] + slot + 8, "zulu", 4) == 0);
+    CHECK(rd32(medium[100] + hole) == NEW_INO);
+    CHECK(rd16(medium[100] + hole + 4) == 16u);
+    CHECK(medium[100][hole + 6] == 4u);
+    CHECK(memcmp(medium[100] + hole + 8, "zulu", 4) == 0);
+    /* The split gave "f009" its own record length back and left the tail
+     * record at 4000 exactly as it was. */
+    CHECK(rd16(medium[100] + hole - 264u + 4) == 264u);
+    CHECK(rd32(medium[100] + hole + 16u) == 40u);
+    CHECK(rd16(medium[100] + hole + 16u + 4) == 96u);
     CHECK(ext4_lookup(&fs, DIR_INO, "zulu") == NEW_INO);
     CHECK(ext4_lookup(&fs, DIR_INO, "alpha") == 0u);
   }
