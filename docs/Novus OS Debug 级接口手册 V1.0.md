@@ -889,14 +889,27 @@ V1.0 冻结规格按"理想接口"描述了 `log_print(level, fmt, ...)` 与 `pa
 
 | 日志文本 | 位置 | 触发条件 | 含义与应对 |
 |---|---|---|---|
-| `[EXT4] volume too small` | `format.c:103` | `blocks < 64` | — |
-| `[EXT4] formatted: {hex} blocks, {hex} inodes, {hex} groups` | `format.c:254–260` | 格式化成功 | — |
-| `[EXT4] too many block groups` / `group descriptor read failed` | `mount.c:46/51` | 挂载失败 | — |
-| `[EXT4] mounted: {hex} blocks, {hex} inodes, {hex} byte blocks, {hex} groups` | `mount.c:56–64` | 挂载成功 | — |
-| `[EXT4] metadata checksums present, not verified yet` | `mount.c:66` | 特性位 | **校验未实现的提示** |
-| `[EXT4] volume has a journal, not replayed yet` | `mount.c:69` | 特性位 | **journal 未重放提示** |
-| `[EXT4] selftest FAIL (ramdisk\|format\|mount\|creat persist\|write persist\|mkdir\|creat temp\|write temp\|readdir\|lookup\|unlink\|sync\|remount\|persist lost\|dir lost\|unlink not persisted\|data not persisted)` | `mount.c:147–257` | 对应检查失败 | 按括号项定位 |
-| `[EXT4] selftest: PASS` | `mount.c:265` | selftest 通过 | — |
+| `[EXT4] volume too small` / `volume too large for the group table` / `group too small for its metadata` | `format.c:191/202/234` | 格式化参数不可行 | 按项定位 |
+| `[EXT4] formatted: {hex} blocks, {hex} inodes, {hex} groups` | `format.c:417–423` | 格式化成功 | — |
+| `[EXT4] unknown incompat feature; refusing to mount` | `mount.c:74` | 不认识的 incompat 位 | 挂载拒绝 |
+| `[EXT4] too many block groups` / `group descriptor read failed` | `mount.c:88/93` | 挂载失败 | — |
+| `[EXT4] volume claims {hex} blocks, device has {hex} blocks; using the device size` | `mount.c:54–58` | 介质小于卷声明 | 按介质钳制，随后重数空闲 |
+| `[EXT4] free blocks recounted over the device: {hex} free` / `free counts left as recorded (bitmap unreadable)` | `mount.c:102/106` | 钳制后重数 | 后者表示位图读失败或校验不符 |
+| `[EXT4] mounted: {hex} blocks, {hex} inodes, {hex} byte blocks, {hex} groups` | `mount.c:117–124` | 挂载成功 | — |
+| `[EXT4] metadata checksums present; verified on every metadata read` | `mount.c:127` | 特性位 | 说明：超级块/描述符/目录块/inode/extent 节点/位图全部读侧校验 |
+| `[EXT4] volume has a journal, not replayed yet` | `mount.c:130` | 特性位 | **journal 未重放提示** |
+| `[EXT4] journal needs replay: mounted read-only, writes refused` | `mount.c:133` | `INCOMPAT_RECOVER` | 只读挂载，所有写拒绝 |
+| `[EXT4] superblock checksum mismatch; refusing to mount` | `volume.c:106` | 超级块 crc32c 不符 | 挂载拒绝 |
+| `[EXT4] group descriptor checksum mismatch in group {dec}; refusing to mount` | `volume.c:156–160` | 描述符 crc32c 不符 | 挂载拒绝 |
+| `[EXT4] directory block checksum mismatch; listing refused` / `create refused` / `lookup refused` | `dir.c:281/298/484/771` | 目录块尾部 crc32c 不符 | 该目录块不交付条目/拒绝建名 |
+| `[EXT4] inode checksum mismatch; read refused` | `inode.c:51` | inode crc32c 不符 | 该 inode 不可读 |
+| `[EXT4] extent block checksum mismatch; read refused` / `write refused` | `inode.c:207/359` | extent 节点尾 crc32c 不符 | 映射/插入拒绝 |
+| `[EXT4] block bitmap checksum mismatch in group {dec}; refusing to allocate` / `freeing refused` / `recount refused` | `alloc.c:56–62` | 块位图 crc32c 不符 | 跳过该 flex 组/释放拒绝/重数放弃 |
+| `[EXT4] inode bitmap checksum mismatch in group {dec}; refusing to allocate` / `freeing refused` | `alloc.c:56–62` | inode 位图 crc32c 不符 | 同上 |
+| `[EXT4] dir {…}` / `unlink: directory link count is {dec}` / `unlink: directory is not empty` / `inode extent tree cannot be freed; unlink refused` | `dir.c:420/839/845/872` | 目录操作被拒 | 按项定位 |
+| `[EXT4] rename: refusing to move . or ..` / `directory into its own subtree` / `destination is a directory` / `a directory cannot replace a file` | `dir.c:983/1019/1047/1051` | rename 被拒 | 按项定位 |
+| `[EXT4] selftest FAIL (ramdisk\|format\|mount\|creat persist\|write persist\|mkdir\|creat temp\|write temp\|readdir\|lookup\|unlink\|sync\|remount\|persist lost\|dir lost\|unlink not persisted\|data not persisted)` | `mount.c:228–338` | 对应检查失败 | 按括号项定位 |
+| `[EXT4] selftest: PASS` | `mount.c:346` | selftest 通过 | — |
 
 > `fs/fat/*`、`fs/iso9660/*` 全文**无任何日志**。
 

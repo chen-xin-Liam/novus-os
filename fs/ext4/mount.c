@@ -124,7 +124,7 @@ int ext4_mount(ext4_fs_t *fs, blkdev_t *dev) {
   kputs_hex(fs->group_count);
   kputs(" groups\n");
   if ((fs->feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0u) {
-    kputs("[EXT4] metadata checksums present, not verified yet\n");
+    kputs("[EXT4] metadata checksums present; verified on every metadata read\n");
   }
   if ((fs->feature_compat & EXT4_COMPAT_HAS_JOURNAL) != 0u) {
     kputs("[EXT4] volume has a journal, not replayed yet\n");

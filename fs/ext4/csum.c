@@ -369,3 +369,70 @@ void ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
     fs->groups[leader].block_bitmap_csum = c;
   }
 }
+
+/**
+ * Check a block or inode bitmap against the crc32c its group descriptor
+ * carries: bg_block_bitmap_csum_lo/hi at 0x18/0x38 and
+ * bg_inode_bitmap_csum_lo/hi at 0x1A/0x3A. The covered range is the same one
+ * ext4_csum_bitmap_store() hashes - blocks_per_group / 8 (or
+ * inodes_per_group / 8) bytes from the start of the bitmap block.
+ *
+ * The bitmaps are the authority for what is free: the allocator hands out the
+ * first clear bit it meets, and the free counters are just a cache of what
+ * those bits say. A bitmap block is written whole, so a write cut in half
+ * leaves some bytes from the old version beside some from the new, and the
+ * mixture reads as a perfectly ordinary bitmap - every bit is 0 or 1. The
+ * allocator then hands out a block the mixture says is free while the real
+ * version had already given it to a file, and two owners write to one block.
+ * The same mixture in the other direction makes the allocator skip blocks that
+ * are free, or, worse, makes ext4_free_block() clear a bit that the newer
+ * version had set for another file.
+ *
+ * The value lives in the descriptor, so this is also the check that ties a
+ * descriptor's claim to the block it points at: a torn descriptor that
+ * survives its own crc32c (it can: the same write that retargets the bitmap
+ * block also restamps the descriptor) still cannot match a bitmap that was
+ * never checksummed against it.
+ *
+ * A descriptor whose checksum field is zero has never been stamped - the
+ * fixtures switch the feature on in place, and e2fsck-created volumes with
+ * uninitialised bitmap blocks can carry one - so there is no claim to check
+ * and the bitmap is accepted, the same rule the inode and extent readers
+ * follow.
+ *
+ * Returns 1 when the bitmap matches, 0 when it does not. Volumes without the
+ * feature answer 1.
+ */
+int ext4_csum_bitmap_ok(const ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
+                        const UINT8 *bitmap) {
+  UINT32 c;
+  UINT32 len;
+  UINT32 stored;
+
+  if (fs == NULL || bitmap == NULL || fs->metadata_csum == 0u) {
+    return 1;
+  }
+  if (leader >= fs->group_count) {
+    return 0;
+  }
+  /* Same length the writer hashed, including the bytes past the last block or
+   * inode of a partial group. */
+  len = (inode_bitmap != 0) ? (fs->inodes_per_group / 8u)
+                            : (fs->blocks_per_group / 8u);
+  if (len > fs->block_size) {
+    len = fs->block_size;
+  }
+  stored = (inode_bitmap != 0) ? fs->groups[leader].inode_bitmap_csum
+                               : fs->groups[leader].block_bitmap_csum;
+  if (stored == 0u) {
+    return 1; /* never stamped: nothing to compare against */
+  }
+  c = ext4_crc32c(fs->csum_seed, bitmap, len);
+  /* A 32-byte descriptor has room for the low half only; the writer stored
+   * exactly that, so a single group descriptor must not pretend to know the
+   * high half either. */
+  if (fs->desc_size != 64u) {
+    return (((stored ^ c) & 0xFFFFu) == 0u) ? 1 : 0;
+  }
+  return (stored == c) ? 1 : 0;
+}

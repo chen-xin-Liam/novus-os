@@ -38,6 +38,11 @@ OPTIONAL_SHELL = (
     # The same read-side rule for the two records the block map runs on: the
     # inode (size + extent root) and every extent tree node.
     "ext4-inode-csum-selftest.sh",
+    # The last of the four metadata checksums: the block and inode bitmaps,
+    # whose values live in the group descriptor. The bits are what the
+    # allocator trusts, so a mixture of two versions hands out a block that
+    # already has an owner.
+    "ext4-bitmap-csum-selftest.sh",
     # sync() on a real disk is only durable after a cache flush. These two run
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.

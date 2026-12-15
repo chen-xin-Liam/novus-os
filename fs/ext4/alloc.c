@@ -46,6 +46,18 @@ static UINT32 flex_block_bits(const ext4_fs_t *fs, UINT32 flex, UINT32 *span) {
   return (UINT32)bits;
 }
 
+/* One line naming the bitmap the caller refused, so a serial log says which
+ * half of which group disagreed with its descriptor. */
+static void bitmap_refused(UINT32 leader, int inode_bitmap, const char *verb) {
+  kputs("[EXT4] ");
+  kputs((inode_bitmap != 0) ? "inode" : "block");
+  kputs(" bitmap checksum mismatch in group ");
+  kputs_dec(leader);
+  kputs("; ");
+  kputs(verb);
+  kputs("\n");
+}
+
 int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
   UINT8 *bitmap = ext4_bitmap_buffer();
   UINT32 g;
@@ -70,6 +82,14 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
     base = flex_first_block(fs, g);
     bitmap_blk = fs->groups[flex].block_bitmap;
     if (ext4_blk_read(fs, bitmap_blk, bitmap) != 0) {
+      continue;
+    }
+    /* The bits are about to be trusted: a torn bitmap reads as an ordinary
+     * one and the first clear bit it shows may already belong to a file. Skip
+     * this flex group instead of refusing the volume - the next group's
+     * bitmap is a different block with its own checksum. */
+    if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
+      bitmap_refused(flex, 0, "refusing to allocate");
       continue;
     }
     for (i = 0; i < bits; i++) {
@@ -148,6 +168,13 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
     return -1;
   }
+  /* Clearing a bit in a rectangle of two versions, and then stamping a
+   * checksum over the result, makes the mixture permanent: the "freed" block
+   * is still referenced by whatever held the newer version of that byte. */
+  if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
+    bitmap_refused(flex, 0, "freeing refused");
+    return -1;
+  }
   /* A block that is already free is not this caller's to release: paying the
    * free counters a second time lets the allocator hand the same block to two
    * owners, which is the cross-linked shape e2fsck reports as multiply-claimed
@@ -214,6 +241,13 @@ int ext4_recount_free(ext4_fs_t *fs) {
     if (ext4_blk_read(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
       return -1;
     }
+    /* The recount answers "how many blocks are free" out of these bits, and
+     * the mount path uses the answer to decide how much room the volume has.
+     * A torn bitmap would produce a count that is neither version's. */
+    if (ext4_csum_bitmap_ok(fs, flex, 0, bitmap) == 0) {
+      bitmap_refused(flex, 0, "recount refused");
+      return -1;
+    }
     for (j = 0; j < span; j++) {
       UINT32 owner = flex + j;
       UINT64 from = (UINT64)j * fs->blocks_per_group;
@@ -278,6 +312,13 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       bits = (UINT64)groups * fs->inodes_per_group;
     }
     if (ext4_blk_read(fs, bitmap_blk, bitmap) != 0) {
+      continue;
+    }
+    /* Same rule as the block bitmap: a mixture of two versions reads as an
+     * ordinary bitmap and the first clear bit may name an inode that is in
+     * use - handing it to a new file overwrites that file's record. */
+    if (ext4_csum_bitmap_ok(fs, flex, 1, bitmap) == 0) {
+      bitmap_refused(flex, 1, "refusing to allocate");
       continue;
     }
     for (i = 0; i < (UINT32)bits; i++) {
@@ -357,6 +398,10 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
     return -1;
   }
   if (ext4_blk_read(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+    return -1;
+  }
+  if (ext4_csum_bitmap_ok(fs, flex, 1, bitmap) == 0) {
+    bitmap_refused(flex, 1, "freeing refused");
     return -1;
   }
   /* Same rule as ext4_free_block(): an inode bit that is already clear is not
