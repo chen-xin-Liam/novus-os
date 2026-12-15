@@ -77,6 +77,16 @@ pub enum AstKind {
     /* `[elt for ...]` / `{elt for ...}` / `{k: v for ...}`. Appended after
      * Starred for the same reason. */
     Comp,
+    /* `a < b < c`: a chain of comparisons. It cannot be a binary Compare node:
+     * the parser used to fold the chain left, so `1 < 3 < 2` was
+     * `(1 < 3) < 2` — and `True < 2` is true, so the answer was the opposite
+     * of Python's. Appended after Comp so every earlier discriminant keeps
+     * the value the parser bakes into node heads. */
+    CompareChain,
+    /* `x[a:b]` / `x[a:b:c]`. Every part is optional; before this there was no
+     * slice node at all, and parse_subscript() stopped at the ':' — so
+     * `s[:5]` silently delivered `s[None]`… and `l[1:3]` delivered `l[1]`. */
+    Slice,
 }
 
 /* -------------------------------------------------------------------------
@@ -213,6 +223,41 @@ pub struct CompareNode {
     pub left: *mut u8,
     pub right: *mut u8,
 }
+
+/// `a < b < c ...` — `n` comparisons over `n + 1` operands.
+///
+/// Every operand is evaluated exactly once, in source order, and the chain
+/// stops at the first false comparison, which is Python's contract for
+/// `a < b < c` (it is *not* `(a < b) < c`). `ops[i]` is a `CmpOpKind` byte,
+/// `operands[i]` is the i-th operand (`operands[0]` is the leftmost).
+#[repr(C)]
+pub struct CompareChainNode {
+    pub head: NodeHead,
+    pub n: u16,
+    pub _pad: u16,
+    pub ops: *mut u8,
+    pub operands: *mut *mut u8,
+}
+
+/// `x[lower:upper:step]`. `mask` bit 0/1/2 says which parts were spelled
+/// (a part that was omitted keeps a null pointer). `value` is the object
+/// being sliced: a slice is its own node rather than a Subscript with a
+/// special key, because the parser returns it from parse_subscript() and no
+/// enclosing node would push the object on the stack.
+#[repr(C)]
+pub struct SliceNode {
+    pub head: NodeHead,
+    pub mask: u16,
+    pub _pad: u16,
+    pub value: *mut u8,
+    pub lower: *mut u8,
+    pub upper: *mut u8,
+    pub step: *mut u8,
+}
+
+pub const SLICE_LOWER: u16 = 1;
+pub const SLICE_UPPER: u16 = 2;
+pub const SLICE_STEP: u16 = 4;
 
 #[repr(C)]
 pub struct BoolOpNode {
@@ -610,6 +655,8 @@ impl_node_kind!(IdentifierNode, AstKind::Identifier);
 impl_node_kind!(BinOpNode, AstKind::BinOp);
 impl_node_kind!(UnaryOpNode, AstKind::UnaryOp);
 impl_node_kind!(CompareNode, AstKind::Compare);
+impl_node_kind!(CompareChainNode, AstKind::CompareChain);
+impl_node_kind!(SliceNode, AstKind::Slice);
 impl_node_kind!(BoolOpNode, AstKind::BoolOp);
 impl_node_kind!(CallNode, AstKind::Call);
 impl_node_kind!(AttributeNode, AstKind::Attribute);

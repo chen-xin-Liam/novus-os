@@ -1078,31 +1078,126 @@ static PyObject *bi_abs(PyObject *args, uint16_t nargs) {
     return a;
 }
 
+/* pow(base, exp[, mod]) and divmod(a, b).
+ *
+ * Both were missing from builtin_table even though the Rust name table lists
+ * them, so `pow(2, 10)` and `divmod(7, 2)` died with
+ *     uncaught NameError: name 'pow' is not defined
+ * The operators behind them existed the whole time (py_pow_err, py_floordiv,
+ * py_mod), so these are thin wrappers that turn the operator results into the
+ * values and errors CPython reports — including the three-argument modular form
+ * that has no operator at all. */
+static PyObject *bi_divmod(PyObject *args, uint16_t nargs) {
+    PyObject **a = (PyObject **)args;
+    PyObject *q, *r, *items[2];
+
+    if (nargs != 2) return call_type_error();
+    q = py_floordiv(a[0], a[1]);
+    if (!q) {
+        /* The operator cannot say why it failed; a zero divisor is the one
+         * case with its own exception. */
+        if (!py_is_truthy(a[1])) return bm_error("ZeroDivisionError", 17);
+        return bm_error("TypeError", 9);
+    }
+    r = py_mod(a[0], a[1]);
+    if (!r) return bm_error("TypeError", 9);
+    items[0] = q;
+    items[1] = r;
+    return py_tuple_new(items, 2);
+}
+
+static PyObject *bi_pow(PyObject *args, uint16_t nargs) {
+    PyObject **a = (PyObject **)args;
+
+    if (nargs == 2) {
+        int err = PY_NUM_OK;
+        PyObject *r = py_pow_err(a[0], a[1], &err);
+        if (r) return r;
+        if (err == PY_NUM_ZDIV)     return bm_error("ZeroDivisionError", 17);
+        if (err == PY_NUM_OVERFLOW) return bm_error("OverflowError", 13);
+        if (err == PY_NUM_VALUE)    return bm_error("ValueError", 10);
+        return bm_error("TypeError", 9);
+    }
+    if (nargs == 3) {
+        /* Modular exponentiation. CPython only accepts integers here, refuses
+         * a zero modulus with ValueError, and a negative exponent needs a
+         * modular inverse this VM does not have. */
+        int64_t base, exp, mod;
+        unsigned __int128 acc = 1, b, m;
+        uint64_t e;
+
+        if (!bm_int(a[0], &base) || !bm_int(a[1], &exp) || !bm_int(a[2], &mod)) {
+            return bm_error("TypeError", 9);
+        }
+        if (mod == 0) return bm_error("ValueError", 10);
+        if (exp < 0) return bm_error("ValueError", 10);
+        m = (unsigned __int128)(mod < 0 ? -mod : mod);
+        b = (unsigned __int128)((base % mod + mod) % mod);
+        e = (uint64_t)exp;
+        while (e != 0u) {
+            if (e & 1u) acc = (acc * b) % m;
+            b = (b * b) % m;
+            e >>= 1;
+        }
+        /* CPython's result carries the sign of the modulus. */
+        if (mod < 0 && acc != 0) acc = m - acc;
+        return py_int_new((int64_t)acc);
+    }
+    return call_type_error();
+}
+
 /* max()/min(): with two or more arguments the answer is one of the arguments,
  * with exactly one argument that argument is an iterable to walk. The old
  * code always compared the arguments, so `max(nums)` returned the list itself
  * (`16 [2, 5, 9] [2, 5, 9]` for sum/max/min) instead of its largest element. */
-static PyObject *bi_extreme(PyObject *args, uint16_t nargs, int want_max) {
-    if (!args || nargs == 0) return bm_error("TypeError", 9);
-    PyObject **argv = (PyObject **)args;
+static PyObject *bi_extreme_key(PyObject **argv, uint16_t nargs, int want_max,
+                                PyObject *keyfn) {
+    /* `key=` compares the images instead of the elements, like sorted() does.
+     * Without it `min(['bb', 'a'], key=len)` raised TypeError even though
+     * `min(['bb', 'a'])` worked: the keyword had nowhere to go. */
+    if (!argv || nargs == 0) return bm_error("TypeError", 9);
     if (nargs == 1) {
         PyObject *it = py_iter_new(argv[0]);
         if (!it) return bm_error("TypeError", 9);   /* not iterable */
-        PyObject *best = 0, *v;
+        PyObject *best = 0, *best_key = 0, *v;
         while ((v = py_iter_next(it)) != 0) {
-            if (!best) { best = v; continue; }
-            int c = py_cmp(v, best);
-            if (want_max ? (c > 0) : (c < 0)) best = v;
+            PyObject *k = v;
+            if (keyfn) {
+                PyObject *kargv[1];
+                kargv[0] = v;
+                k = py_call(keyfn, kargv, 1);
+                if (!k) return 0;               /* exception already pending */
+            }
+            if (!best) { best = v; best_key = k; continue; }
+            int c = py_cmp(k, best_key);
+            if (want_max ? (c > 0) : (c < 0)) { best = v; best_key = k; }
         }
         if (!best) return bm_error("ValueError", 10);   /* empty sequence */
         return best;
     }
-    PyObject *best = argv[0];
+    PyObject *best = argv[0], *best_key = argv[0];
+    if (keyfn) {
+        PyObject *kargv[1];
+        kargv[0] = argv[0];
+        best_key = py_call(keyfn, kargv, 1);
+        if (!best_key) return 0;
+    }
     for (uint16_t i = 1; i < nargs; i++) {
-        int c = py_cmp(argv[i], best);
-        if (want_max ? (c > 0) : (c < 0)) best = argv[i];
+        PyObject *k = argv[i];
+        if (keyfn) {
+            PyObject *kargv[1];
+            kargv[0] = argv[i];
+            k = py_call(keyfn, kargv, 1);
+            if (!k) return 0;
+        }
+        int c = py_cmp(k, best_key);
+        if (want_max ? (c > 0) : (c < 0)) { best = argv[i]; best_key = k; }
     }
     return best;
+}
+
+static PyObject *bi_extreme(PyObject *args, uint16_t nargs, int want_max) {
+    return bi_extreme_key((PyObject **)args, nargs, want_max, 0);
 }
 
 static PyObject *bi_max(PyObject *args, uint16_t nargs) {
@@ -1613,6 +1708,8 @@ static BuiltinEntry builtin_table[] = {
     {"all",       bi_all},
     {"any",       bi_any},
     {"callable",  bi_callable},
+    {"pow",       bi_pow},
+    {"divmod",    bi_divmod},
     {0, 0}
 };
 
@@ -1819,6 +1916,116 @@ static int bm_is_space(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
+/* ------------------------------------------------------------------ slice
+ *
+ * CPython's `slice.indices(len)`, kept in one place because three container
+ * kinds share it. Every bound is clamped the way Python clamps it: a negative
+ * bound counts from the end, an out-of-range positive one saturates, and a
+ * negative step reverses the roles (the default start is the last element and
+ * the default stop is "before the first"). A step of zero is ValueError, not
+ * an infinite loop. Returns -1 for that case, 0 otherwise. */
+static int vm_slice_bounds(int64_t n, int has_lo, int64_t lo,
+                           int has_hi, int64_t hi,
+                           int has_st, int64_t st,
+                           int64_t *start, int64_t *stop, int64_t *stride) {
+    if (!has_st) st = 1;
+    if (st == 0) return -1;
+    if (st > 0) {
+        int64_t a = has_lo ? (lo < 0 ? lo + n : lo) : 0;
+        int64_t b = has_hi ? (hi < 0 ? hi + n : hi) : n;
+        if (a < 0) a = 0;
+        if (a > n) a = n;
+        if (b < 0) b = 0;
+        if (b > n) b = n;
+        *start = a;
+        *stop = b;
+    } else {
+        int64_t a = has_lo ? (lo < 0 ? lo + n : lo) : n - 1;
+        int64_t b = has_hi ? (hi < 0 ? hi + n : hi) : -1;
+        if (a < -1) a = -1;
+        if (a > n - 1) a = n - 1;
+        if (b < -1) b = -1;
+        if (b > n - 1) b = n - 1;
+        *start = a;
+        *stop = b;
+    }
+    *stride = st;
+    return 0;
+}
+
+/* How many elements a bounds triple selects (0 when the direction is empty). */
+static int64_t vm_slice_count(int64_t start, int64_t stop, int64_t step) {
+    if (step > 0) {
+        if (start >= stop) return 0;
+        return (stop - start + step - 1) / step;
+    }
+    if (start <= stop) return 0;
+    return (start - stop + (-step) - 1) / (-step);
+}
+
+/* `x[a:b:c]` over a str / list / tuple. `mask` says which of the three parts
+ * the compiler pushed (bit 0 lower, bit 1 upper, bit 2 step); the others keep
+ * Python's default for the step's direction. Anything else is TypeError, and
+ * a step of zero is ValueError — the two errors CPython raises here. */
+static PyObject *vm_slice_apply(PyObject *obj, uint16_t mask, PyObject **parts) {
+    int64_t lo = 0, hi = 0, st = 0;
+    int has_lo = (mask & 1u) != 0, has_hi = (mask & 2u) != 0, has_st = (mask & 4u) != 0;
+    int64_t n;
+    int64_t start, stop, stride, count, idx, k;
+    uint16_t p = 0;
+
+    if (!obj) return 0;
+    if (obj->kind != PY_STR && obj->kind != PY_LIST && obj->kind != PY_TUPLE) {
+        return bm_error("TypeError", 9);
+    }
+    if (has_lo && !bm_int(parts[p++], &lo)) return bm_error("TypeError", 9);
+    if (has_hi && !bm_int(parts[p++], &hi)) return bm_error("TypeError", 9);
+    if (has_st && !bm_int(parts[p++], &st)) return bm_error("TypeError", 9);
+
+    if (obj->kind == PY_STR)            n = ((PyStr *)obj)->len;
+    else if (obj->kind == PY_LIST)      n = ((PyList *)obj)->len;
+    else                                n = ((PyTuple *)obj)->len;
+
+    if (vm_slice_bounds(n, has_lo, lo, has_hi, hi, has_st, st,
+                        &start, &stop, &stride) != 0) {
+        return bm_error("ValueError", 10);
+    }
+    count = vm_slice_count(start, stop, stride);
+
+    if (obj->kind == PY_STR) {
+        PyStr *s = (PyStr *)obj;
+        uint8_t *buf = (uint8_t *)py_arena_alloc((uint32_t)count + 1u, 1);
+        if (!buf) return 0;
+        idx = start;
+        for (k = 0; k < count; k++, idx += stride) {
+            buf[k] = s->data[idx];
+        }
+        return py_str_new(buf, (uint16_t)count);
+    }
+    if (obj->kind == PY_LIST) {
+        PyList *src = (PyList *)obj;
+        PyList *out = (PyList *)py_list_new();
+        if (!out) return 0;
+        idx = start;
+        for (k = 0; k < count; k++, idx += stride) {
+            if (py_list_append(out, src->items[idx]) < 0) return 0;
+        }
+        return (PyObject *)out;
+    }
+    {
+        PyTuple *src = (PyTuple *)obj;
+        PyObject **items = (PyObject **)py_arena_alloc(
+            (uint32_t)(count > 0 ? count : 1) * (uint32_t)sizeof(PyObject *),
+            (uint32_t)sizeof(void *));
+        if (!items) return 0;
+        idx = start;
+        for (k = 0; k < count; k++, idx += stride) {
+            items[k] = src->items[idx];
+        }
+        return py_tuple_new(items, (uint16_t)count);
+    }
+}
+
 static int bm_in_charset(const uint8_t *set, uint16_t setlen, uint8_t c) {
     for (uint16_t i = 0; i < setlen; i++) {
         if (set[i] == c) return 1;
@@ -1928,9 +2135,38 @@ static PyObject *bm_list_call(uint16_t meth, PyList *l, PyObject **args, uint16_
 }
 
 /* list.sort() — insertion sort, so equal keys keep their relative order like
- * CPython's stable sort. Elements are compared with py_cmp(). */
-static PyObject *bm_list_sort(PyList *l, int reverse) {
-    for (uint16_t i = 1; i < l->len; i++) {
+ * CPython's stable sort. Elements are compared with py_cmp(). With `key=` the
+ * images are computed once up front and the element array rides along, so
+ * `l.sort(key=len)` orders by length but leaves the elements themselves. */
+static PyObject *bm_list_sort_key(PyList *l, PyObject *keyfn, int reverse) {
+    uint16_t n = l->len;
+    if (keyfn && n > 1) {
+        PyObject **keys = (PyObject **)py_arena_alloc((uint32_t)n * 8, 8);
+        if (!keys) return bm_error("MemoryError", 11);
+        for (uint16_t i = 0; i < n; i++) {
+            PyObject *kargv[1];
+            kargv[0] = l->items[i];
+            keys[i] = py_call(keyfn, kargv, 1);
+            if (!keys[i]) return 0;         /* exception already pending */
+        }
+        for (uint16_t i = 1; i < n; i++) {
+            PyObject *cur = l->items[i];
+            PyObject *ck = keys[i];
+            int32_t j = (int32_t)i - 1;
+            while (j >= 0) {
+                int c = py_cmp(keys[j], ck);
+                if (reverse) c = -c;
+                if (c <= 0) break;
+                l->items[j + 1] = l->items[j];
+                keys[j + 1] = keys[j];
+                j--;
+            }
+            l->items[j + 1] = cur;
+            keys[j + 1] = ck;
+        }
+        return py_none();
+    }
+    for (uint16_t i = 1; i < n; i++) {
         PyObject *cur = l->items[i];
         int32_t j = (int32_t)i - 1;
         while (j >= 0) {
@@ -1943,6 +2179,10 @@ static PyObject *bm_list_sort(PyList *l, int reverse) {
         l->items[j + 1] = cur;
     }
     return py_none();
+}
+
+static PyObject *bm_list_sort(PyList *l, int reverse) {
+    return bm_list_sort_key(l, 0, reverse);
 }
 
 /* ------------------------------------------------------------------ dict */
@@ -2129,7 +2369,28 @@ static PyObject *bm_str_replace(const PyStr *s, PyObject *old, PyObject *nw, int
     if (!old || old->kind != PY_STR || !nw || nw->kind != PY_STR) return bm_error("TypeError", 9);
     PyStr *o = (PyStr *)old;
     PyStr *n = (PyStr *)nw;
-    if (o->len == 0) return bm_error("ValueError", 10);
+    if (o->len == 0) {
+        /* An empty needle matches between every pair of characters *and* at
+         * both ends: 'ab'.replace('', '-') is '-a-b-'. This used to be a
+         * ValueError, so the common "space out a string" idiom aborted. */
+        int64_t occ = (int64_t)s->len + 1;
+        if (count >= 0 && count < occ) occ = count;
+        int64_t total = (int64_t)s->len + occ * (int64_t)n->len;
+        if (total < 0 || total > 65535) return bm_error("MemoryError", 11);
+        uint8_t *buf = (uint8_t *)py_arena_alloc((uint32_t)total + 1, 8);
+        if (!buf) return bm_error("MemoryError", 11);
+        uint32_t w = 0;
+        int64_t done = 0;
+        for (uint32_t r = 0; r <= (uint32_t)s->len; r++) {
+            if (done < occ) {
+                memcpy(buf + w, n->data, n->len);
+                w += n->len;
+                done++;
+            }
+            if (r < (uint32_t)s->len) buf[w++] = s->data[r];
+        }
+        return py_str_new(buf, (uint16_t)w);
+    }
     if (count == 0) return py_str_new(s->data, s->len);
 
     uint32_t i = 0;
@@ -2157,6 +2418,191 @@ static PyObject *bm_str_replace(const PyStr *s, PyObject *old, PyObject *nw, int
         }
     }
     return py_str_new(buf, (uint16_t)w);
+}
+
+/* -------------------------------------------------------------------------
+ * `fmt % args` — printf-style string formatting.
+ *
+ * The `%` operator used to be numeric only: `'%d-%s' % (3, 'x')` raised
+ * TypeError, so every printf idiom in a script aborted. The forms below cover
+ * what the language actually uses: %% and %s %r %d %i %u %x %X %o %c %f, with
+ * the -/0 flags, a width and a .precision. Anything else is a ValueError, the
+ * same way CPython refuses an unknown conversion character.
+ * ------------------------------------------------------------------------- */
+
+static void rb_put(ReprBuf *b, const char *s, uint32_t n) {
+    sink_buf(b, s, n);
+}
+
+static void rb_fill(ReprBuf *b, char ch, uint32_t n) {
+    while (n--) rb_put(b, &ch, 1);
+}
+
+/* Fixed-point rendering with an explicit number of decimals: `%f` always keeps
+ * six, `%.2f` keeps two, and the value is rounded (not truncated) like CPython. */
+static int fmt_float_prec(char *buf, double d, int prec) {
+    int n = 0;
+    if (prec < 0) prec = 6;
+    if (prec > 12) prec = 12;
+    if (d != d) { buf[0] = 'n'; buf[1] = 'a'; buf[2] = 'n'; return 3; }
+    if (d > 1.0e308 * 10.0) { buf[0] = 'i'; buf[1] = 'n'; buf[2] = 'f'; return 3; }
+    if (d < -1.0e308 * 10.0) {
+        buf[0] = '-'; buf[1] = 'i'; buf[2] = 'n'; buf[3] = 'f'; return 4;
+    }
+    int neg = d < 0;
+    double v = neg ? -d : d;
+    int64_t ip = (int64_t)v;
+    double frac = v - (double)ip;
+    uint64_t scale = 1;
+    for (int i = 0; i < prec; i++) scale *= 10u;
+    uint64_t f = (uint64_t)(frac * (double)scale + 0.5);
+    if (f >= scale) { ip++; f -= scale; }
+    if (neg) buf[n++] = '-';
+    n += fmt_int(buf + n, ip);
+    if (prec > 0) {
+        buf[n++] = '.';
+        char digits[13];
+        for (int i = prec - 1; i >= 0; i--) { digits[i] = (char)('0' + (f % 10u)); f /= 10u; }
+        for (int i = 0; i < prec; i++) buf[n++] = digits[i];
+    }
+    return n;
+}
+
+static PyObject *vm_str_format(PyStr *fmt, PyObject *arg) {
+    PyObject *single[1];
+    PyObject **vals;
+    uint16_t nvals;
+
+    if (arg && arg->kind == PY_TUPLE) {
+        vals = ((PyTuple *)arg)->items;
+        nvals = ((PyTuple *)arg)->len;
+    } else {
+        single[0] = arg;
+        vals = single;
+        nvals = 1;
+    }
+
+    ReprBuf out;
+    out.cap = 65535;
+    out.len = 0;
+    out.buf = (uint8_t *)py_arena_alloc(out.cap, 8);
+    if (!out.buf) return bm_error("MemoryError", 11);
+
+    uint16_t vi = 0;
+    for (uint32_t i = 0; i < fmt->len; i++) {
+        uint8_t c = fmt->data[i];
+        if (c != '%') { rb_put(&out, (const char *)&c, 1); continue; }
+        i++;
+        if (i >= fmt->len) return bm_error("ValueError", 10);
+
+        int left = 0, zero = 0, plus = 0;
+        uint32_t width = 0;
+        int prec = -1;
+        while (i < fmt->len) {
+            uint8_t f = fmt->data[i];
+            if (f == '-') left = 1;
+            else if (f == '0') zero = 1;
+            else if (f == '+') plus = 1;
+            else if (f == ' ') { /* space flag: behave like no flag */ }
+            else break;
+            i++;
+        }
+        while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9') {
+            width = width * 10u + (uint32_t)(fmt->data[i] - '0');
+            if (width > 512u) width = 512u;
+            i++;
+        }
+        if (i < fmt->len && fmt->data[i] == '.') {
+            i++;
+            prec = 0;
+            while (i < fmt->len && fmt->data[i] >= '0' && fmt->data[i] <= '9') {
+                prec = prec * 10 + (fmt->data[i] - '0');
+                if (prec > 512) prec = 512;
+                i++;
+            }
+        }
+        if (i >= fmt->len) return bm_error("ValueError", 10);
+        uint8_t conv = fmt->data[i];
+        if (conv == '%') { rb_put(&out, "%", 1); continue; }
+
+        if (vi >= nvals) return bm_error("TypeError", 9);
+        PyObject *v = vals[vi++];
+
+        ReprBuf piece;
+        piece.cap = 4096;
+        piece.len = 0;
+        piece.buf = (uint8_t *)py_arena_alloc(piece.cap, 8);
+        if (!piece.buf) return bm_error("MemoryError", 11);
+
+        if (conv == 's' || conv == 'r') {
+            if (!v) return bm_error("TypeError", 9);
+            rs_obj(sink_buf, &piece, v, 0, conv == 'r');
+            if (prec >= 0 && piece.len > (uint32_t)prec) piece.len = (uint32_t)prec;
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' ||
+                   conv == 'X' || conv == 'o') {
+            if (!v || v->kind != PY_INT) return bm_error("TypeError", 9);
+            int64_t iv = ((PyInt *)v)->value;
+            char tmp[24];
+            int tn = 0;
+            if (conv == 'd' || conv == 'i' || conv == 'u') {
+                tn = fmt_int(tmp, iv);
+            } else {
+                char digits[24];
+                int dn = 0;
+                uint64_t uv = (uint64_t)iv;
+                const char *set = (conv == 'o') ? "01234567"
+                                               : "0123456789abcdef";
+                if (conv == 'X') set = "0123456789ABCDEF";
+                if (uv == 0) digits[dn++] = '0';
+                while (uv) { digits[dn++] = set[uv & 15u]; uv = (conv == 'o') ? (uv >> 3) : (uv >> 4); }
+                while (dn > 0) tmp[tn++] = digits[--dn];
+            }
+            if (plus && iv >= 0) rb_put(&piece, "+", 1);
+            rb_put(&piece, tmp, (uint32_t)tn);
+        } else if (conv == 'c') {
+            char ch;
+            if (v && v->kind == PY_INT) ch = (char)((PyInt *)v)->value;
+            else if (v && v->kind == PY_STR && ((PyStr *)v)->len == 1) ch = (char)((PyStr *)v)->data[0];
+            else return bm_error("TypeError", 9);
+            rb_put(&piece, &ch, 1);
+        } else if (conv == 'f' || conv == 'F') {
+            double dv;
+            if (v && v->kind == PY_INT) dv = (double)((PyInt *)v)->value;
+            else if (v && v->kind == PY_FLOAT) dv = ((PyFloat *)v)->value;
+            else return bm_error("TypeError", 9);
+            char tmp[64];
+            int tn = fmt_float_prec(tmp, dv, prec < 0 ? 6 : prec);
+            if (plus && tmp[0] != '-') rb_put(&piece, "+", 1);
+            rb_put(&piece, tmp, (uint32_t)tn);
+        } else {
+            return bm_error("ValueError", 10);   /* unsupported conversion */
+        }
+
+        if (width > piece.len) {
+            uint32_t pad = width - piece.len;
+            if (left) {
+                rb_put(&out, (const char *)piece.buf, piece.len);
+                rb_fill(&out, ' ', pad);
+            } else if (zero) {
+                /* zero padding goes after the sign, like "%05d" -> "-0007" */
+                uint32_t k = 0;
+                if (piece.len && (piece.buf[0] == '-' || piece.buf[0] == '+' || piece.buf[0] == ' ')) {
+                    rb_put(&out, (const char *)piece.buf, 1);
+                    k = 1;
+                }
+                rb_fill(&out, '0', pad);
+                rb_put(&out, (const char *)piece.buf + k, piece.len - k);
+            } else {
+                rb_fill(&out, ' ', pad);
+                rb_put(&out, (const char *)piece.buf, piece.len);
+            }
+        } else {
+            rb_put(&out, (const char *)piece.buf, piece.len);
+        }
+    }
+
+    if (vi != nvals) return bm_error("TypeError", 9);   /* unused arguments */
+    return py_str_new(out.buf, (uint16_t)out.len);
 }
 
 /* CPython's (start, end) slice bounds, clamped onto [0, len]. Negative values
@@ -2294,6 +2740,23 @@ static PyObject *bm_str_call(uint16_t meth, PyStr *s, PyObject **args, uint16_t 
         int64_t start = 0, end = (int64_t)s->len;
         if (n >= 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
         if (n >= 3 && !bm_int(args[2], &end)) return bm_error("TypeError", 9);
+        /* A tuple (or list) of prefixes is legal in CPython and is how callers
+         * test several possible extensions at once:
+         *     'hello'.startswith(('x', 'he'))    -> True
+         * It used to be a TypeError, which aborted the whole script. */
+        if (args[0] && (args[0]->kind == PY_TUPLE || args[0]->kind == PY_LIST)) {
+            uint16_t k = (args[0]->kind == PY_TUPLE) ? ((PyTuple *)args[0])->len
+                                                     : ((PyList *)args[0])->len;
+            PyObject **items = (args[0]->kind == PY_TUPLE) ? ((PyTuple *)args[0])->items
+                                                           : ((PyList *)args[0])->items;
+            for (uint16_t i = 0; i < k; i++) {
+                PyObject *r = bm_str_affix(s, items[i], meth == PYBM_STR_ENDSWITH,
+                                           start, end);
+                if (!r) return 0;               /* non-str member: TypeError */
+                if (py_is_truthy(r)) return r;
+            }
+            return py_bool_new(0);
+        }
         return bm_str_affix(s, args[0], meth == PYBM_STR_ENDSWITH, start, end);
     }
     case PYBM_STR_JOIN:
@@ -2493,10 +2956,27 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
             return call_user_function(fn, argv, (uint16_t)(nargs + 1), names, vals, nkw);
         }
         if (nkw == 0) return bound_method_call(bm, args, nargs, 0);
-        /* The only keyword any of these methods takes is list.sort(reverse=). */
-        if (bm->meth == PYBM_LIST_SORT && nkw == 1 && names && names[0] &&
-            py_eq(names[0], (PyObject *)py_str_new((const uint8_t *)"reverse", 7))) {
-            return bound_method_call(bm, args, nargs, py_is_truthy(vals[0]));
+        /* list.sort takes `key=` and `reverse=`, in either spelling order.
+         * Only `reverse=` used to be recognised; `l.sort(key=len)` died with
+         * TypeError while `sorted(l, key=len)` worked. */
+        if (bm->meth == PYBM_LIST_SORT) {
+            PyObject *keyfn = 0;
+            int reverse = 0;
+            for (uint16_t i = 0; i < nkw; i++) {
+                if (!names[i] || names[i]->kind != PY_STR) return call_type_error();
+                PyStr *nm = (PyStr *)names[i];
+                if (nm->len == 3 && !memcmp(nm->data, "key", 3)) {
+                    keyfn = vals[i];
+                    if (keyfn && keyfn->kind == PY_NONE) keyfn = 0;
+                } else if (nm->len == 7 && !memcmp(nm->data, "reverse", 7)) {
+                    if (!vals[i]) return call_type_error();
+                    reverse = py_is_truthy(vals[i]);
+                } else {
+                    return call_type_error();   /* unknown keyword */
+                }
+            }
+            if (nargs != 0) return call_type_error();
+            return bm_list_sort_key((PyList *)bm->self, keyfn, reverse);
         }
         return bm_error("TypeError", 9);
     }
@@ -2505,6 +2985,22 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
         PyBuiltin *b = (PyBuiltin *)func;
         if (b->fn == bi_print) return bi_print_kw(args, nargs, names, vals, nkw);
         if (b->fn == bi_sorted) return bi_sorted_impl(args, nargs, names, vals, nkw);
+        if (b->fn == bi_max || b->fn == bi_min) {
+            /* max/min(item, ..., key=f): `key` was the one keyword CPython
+             * allows here and it used to be a hard TypeError. */
+            PyObject *keyfn = 0;
+            for (uint16_t i = 0; i < nkw; i++) {
+                if (!names[i] || names[i]->kind != PY_STR) return call_type_error();
+                PyStr *nm = (PyStr *)names[i];
+                if (nm->len == 3 && !memcmp(nm->data, "key", 3)) {
+                    keyfn = vals[i];
+                    if (keyfn && keyfn->kind == PY_NONE) keyfn = 0;
+                } else {
+                    return call_type_error();
+                }
+            }
+            return bi_extreme_key(args, nargs, b->fn == bi_max, keyfn);
+        }
         if (b->fn == bi_enumerate && nkw == 1 && names[0] &&
             ((PyStr *)names[0])->ob.kind == PY_STR &&
             ((PyStr *)names[0])->len == 5 &&
@@ -3066,6 +3562,32 @@ static int32_t py_vm_run_frame(PyFrame *f) {
             vm_push(f, py_get_subscr(o, k));
             break;
         }
+        case OP_LOAD_SLICE: {
+            /* `x[a:b:c]`: the object, then the parts that were spelled, in
+             * the order lower / upper / step. `arg` bit 0/1/2 says which of
+             * them are on the stack; a missing part keeps Python's default
+             * for the step's direction (see vm_slice_bounds). */
+            PyObject *parts[3];
+            PyObject *o, *r;
+            int i, have = 0;
+            /* The parts must land contiguously from index 0 in the order lower,
+             * upper, step — vm_slice_apply() walks them in that order. Popping
+             * straight into parts[2]/[1]/[0] left parts[0] uninitialised
+             * whenever `lower` was omitted (`s[:-1]` then sliced on whatever
+             * happened to be on the stack). */
+            if (arg & 1u) have++;
+            if (arg & 2u) have++;
+            if (arg & 4u) have++;
+            i = have - 1;
+            if (arg & 4u) parts[i--] = vm_pop(f);
+            if (arg & 2u) parts[i--] = vm_pop(f);
+            if (arg & 1u) parts[i--] = vm_pop(f);
+            o = vm_pop(f);
+            r = vm_slice_apply(o, arg, parts);
+            if (r) { vm_push(f, r); break; }
+            if (g_last_exception) f->exc = g_last_exception;
+            break;
+        }
         case OP_STORE_SUBSCR: {
             PyObject *v = vm_pop(f);
             PyObject *k = vm_pop(f);
@@ -3093,7 +3615,17 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_BINARY_SUB:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_sub(a,b)); break; }
         case OP_BINARY_MUL:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_mul(a,b)); break; }
         case OP_BINARY_DIV:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_div(a,b)); break; }
-        case OP_BINARY_MOD:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_mod(a,b)); break; }
+        case OP_BINARY_MOD:      { PyObject *b=vm_pop(f), *a=vm_pop(f);
+                                   /* An str on the left of `%` is printf-style
+                                    * formatting, not a remainder; only the
+                                    * numeric case goes to py_mod(). */
+                                   if (a && a->kind == PY_STR) {
+                                       PyObject *r = vm_str_format((PyStr *)a, b);
+                                       if (r) vm_push(f, r);
+                                       else if (g_last_exception) f->exc = g_last_exception;
+                                       break;
+                                   }
+                                   vm_push_arith(f, a, b, py_mod(a,b)); break; }
         case OP_BINARY_FLOORDIV: { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_floordiv(a,b)); break; }
         case OP_BINARY_POWER:    { PyObject *b=vm_pop(f), *a=vm_pop(f);
                                     int err = PY_NUM_OK;
@@ -3152,6 +3684,24 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_POP_JUMP_IF_NOT_NONE: {
             PyObject *v = vm_pop(f);
             if (v && v->kind != PY_NONE) f->ip = code_get_bc(f->code) + arg;
+            break;
+        }
+        /* Peek-and-maybe-pop, the CPython form a comparison chain needs: when
+         * the value is false it stays on the stack (it *is* the chain's
+         * answer) and we jump; when it is true it is dropped and the next
+         * comparison runs. The compiler emitted this opcode from the start but
+         * the VM had no case for it, so any chain would have hit "unknown
+         * opcode". */
+        case OP_JUMP_IF_FALSE_OR_POP: {
+            PyObject *v = (f->sp > 0) ? f->stack[f->sp - 1] : 0;
+            if (!py_is_truthy(v)) f->ip = code_get_bc(f->code) + arg;
+            else (void)vm_pop(f);
+            break;
+        }
+        case OP_JUMP_IF_TRUE_OR_POP: {
+            PyObject *v = (f->sp > 0) ? f->stack[f->sp - 1] : 0;
+            if (py_is_truthy(v)) f->ip = code_get_bc(f->code) + arg;
+            else (void)vm_pop(f);
             break;
         }
         case OP_LOAD_NEXT: {

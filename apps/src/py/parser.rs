@@ -1347,12 +1347,37 @@ impl<'a> Parser<'a> {
 
     /* comparison chain: a < b < c */
     fn parse_comparison(&mut self) -> *mut u8 {
-        let mut left = self.parse_bitwise_or();
+        /* A chain is `n` comparisons over `n + 1` operands, and Python's
+         * meaning is "a < b and b < c" with b evaluated once — not
+         * "(a < b) < c". The old loop folded left, so `1 < 3 < 2` compared
+         * `True` against `2` and answered True: the opposite of Python's
+         * answer, with no error anywhere. The operands are collected here and
+         * the compiler emits the chain (see AstKind::CompareChain). */
+        const MAXCHAIN: usize = 8;
+        let line = self.cur().map(|t| t.line).unwrap_or(0);
+        let first = self.parse_bitwise_or();
+        let ops = self.arena.alloc(MAXCHAIN, 1) as *mut u8;
+        let operands = self.arena.alloc(
+            (MAXCHAIN + 1) * core::mem::size_of::<*mut u8>(),
+            core::mem::align_of::<*mut u8>(),
+        ) as *mut *mut u8;
+        let mut n = 0usize;
+        let mut only_op = CmpOpKind::Eq;
+
+        if n < MAXCHAIN {
+            unsafe { *operands.add(0) = first; }
+        }
         loop {
-            let line = self.cur().map(|t| t.line).unwrap_or(0);
             let op = self.peek_kind();
             if op != TokenKind::Operator && op != TokenKind::Keyword { break; }
 
+            /* Two-word operators are two tokens: `peek_text()` is the current
+             * token only, so `is not` and `not in` never matched their arms
+             * and the expression simply stopped at the left operand —
+             * `'z' not in 'hello'` evaluated to `'z'` and printed it, and the
+             * rest of the line was swallowed by resync() with no diagnostic. */
+            let not_follows = self.peek_at(1) == b"not";
+            let in_follows = self.peek_at(1) == b"in";
             let ckop = match self.peek_text() {
                 b"==" => { self.advance(); CmpOpKind::Eq }
                 b"!=" => { self.advance(); CmpOpKind::Ne }
@@ -1360,23 +1385,48 @@ impl<'a> Parser<'a> {
                 b">=" => { self.advance(); CmpOpKind::Ge }
                 b"<"  => { self.advance(); CmpOpKind::Lt }
                 b">"  => { self.advance(); CmpOpKind::Gt }
+                b"is" if not_follows => { self.advance(); self.advance(); CmpOpKind::IsNot }
                 b"is" => { self.advance(); CmpOpKind::Is }
-                b"is not" => { self.advance(); self.advance(); CmpOpKind::IsNot }
+                b"not" if in_follows => { self.advance(); self.advance(); CmpOpKind::NotIn }
                 b"in" => { self.advance(); CmpOpKind::In }
-                b"not in" => { self.advance(); self.advance(); CmpOpKind::NotIn }
                 _ => break,
             };
             let right = self.parse_bitwise_or();
+            only_op = ckop;
+            if n < MAXCHAIN {
+                unsafe {
+                    *ops.add(n) = ckop as u8;
+                    *operands.add(n + 1) = right;
+                }
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return first;
+        }
+        if n == 1 {
             let node = make::<CompareNode>(self.arena, line);
             if node.is_null() { return core::ptr::null_mut(); }
             unsafe {
-                (*node).op = ckop;
-                (*node).left = left;
-                (*node).right = right;
+                (*node).op = only_op;
+                (*node).left = first;
+                (*node).right = *operands.add(1);
             }
-            left = node as *mut u8;
+            return node as *mut u8;
         }
-        left
+        if n > MAXCHAIN {
+            /* Deeper than the fixed arena arrays below hold: keep what fits so
+             * the expression still runs rather than vanishing. */
+            n = MAXCHAIN;
+        }
+        let node = make::<CompareChainNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*node).n = n as u16;
+            (*node).ops = ops;
+            (*node).operands = operands;
+        }
+        node as *mut u8
     }
 
     /* bitwise or */
@@ -1692,7 +1742,49 @@ impl<'a> Parser<'a> {
     fn parse_subscript(&mut self, val: *mut u8) -> *mut u8 {
         self.expect_punct(b'[');
         let line = self.cur().map(|t| t.line).unwrap_or(0);
-        let slice = self.parse_expr();
+        /* `[a:b]` / `[a:b:c]` / `[:b]` / `[::c]`. There was no slice form at
+         * all: parse_expr() stopped at the ':' and expect_punct(']') then
+         * re-synced past it, so `l[1:3]` compiled to `l[1]` and `s[:5]` to
+         * `s[None]` — every slice silently returned the wrong value. A plain
+         * index still goes through OP_LOAD_SUBSCR; a slice compiles the parts
+         * that were spelled and then one OP_LOAD_SLICE. */
+        let mut lower: *mut u8 = core::ptr::null_mut();
+        let mut has_lower = false;
+        if self.peek_text() != b":" as &[u8] && self.peek_kind() != TokenKind::Eof {
+            lower = self.parse_expr();
+            has_lower = !lower.is_null();
+        }
+        if self.peek_text() == b":" as &[u8] {
+            let mut upper: *mut u8 = core::ptr::null_mut();
+            let mut step: *mut u8 = core::ptr::null_mut();
+            let mut mask: u16 = 0;
+            self.advance(); /* the first ':' */
+            if self.peek_text() != b":" as &[u8] && self.peek_text() != b"]" as &[u8] &&
+                self.peek_kind() != TokenKind::Eof {
+                upper = self.parse_expr();
+                if !upper.is_null() { mask |= SLICE_UPPER; }
+            }
+            if self.peek_text() == b":" as &[u8] {
+                self.advance(); /* the second ':' */
+                if self.peek_text() != b"]" as &[u8] && self.peek_kind() != TokenKind::Eof {
+                    step = self.parse_expr();
+                    if !step.is_null() { mask |= SLICE_STEP; }
+                }
+            }
+            if has_lower { mask |= SLICE_LOWER; }
+            self.expect_punct(b']');
+            let node = make::<SliceNode>(self.arena, line);
+            if node.is_null() { return core::ptr::null_mut(); }
+            unsafe {
+                (*node).mask = mask;
+                (*node).value = val;
+                (*node).lower = lower;
+                (*node).upper = upper;
+                (*node).step = step;
+            }
+            return node as *mut u8;
+        }
+        let slice = lower;
         self.expect_punct(b']');
         let node = make::<SubscriptNode>(self.arena, line);
         if node.is_null() { return core::ptr::null_mut(); }

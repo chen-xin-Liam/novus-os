@@ -444,6 +444,15 @@ impl<'a> Compiler<'a> {
              * the names table and compiles to a null load. */
             AstKind::Starred => { let s = node as *const StarredNode; self.collect_scopes((*s).operand); }
             AstKind::Compare => { let c = node as *const CompareNode; self.collect_scopes((*c).left); self.collect_scopes((*c).right); }
+            AstKind::CompareChain => { let c = node as *const CompareChainNode; for i in 0..=(*c).n as usize { self.collect_scopes(unsafe { *(*c).operands.add(i) }); } }
+            AstKind::Slice => {
+                let s = node as *const SliceNode;
+                let m = (*s).mask;
+                self.collect_scopes((*s).value);
+                if m & SLICE_LOWER != 0 { self.collect_scopes((*s).lower); }
+                if m & SLICE_UPPER != 0 { self.collect_scopes((*s).upper); }
+                if m & SLICE_STEP != 0 { self.collect_scopes((*s).step); }
+            }
             AstKind::BoolOp => { let b = node as *const BoolOpNode; for i in 0..(*b).n as usize { self.collect_scopes(unsafe { *(*b).values.add(i) }); } }
             AstKind::Call => { let c = node as *const CallNode; self.collect_scopes((*c).func); for i in 0..(*c).nargs as usize { self.collect_scopes(unsafe { *(*c).args.add(i) }); } for k in 0..(*c).nkw as usize { self.collect_scopes(unsafe { *(*c).kwvals.add(k) }); } }
             AstKind::Subscript => { let s = node as *const SubscriptNode; self.collect_scopes((*s).value); self.collect_scopes((*s).slice); }
@@ -1565,6 +1574,64 @@ impl<'a> Compiler<'a> {
                 self.compile_expr((*c).right);
                 self.emit(cmp_bc_op((*c).op), 0);
             }
+            /* `a < b < c` is `a < b and b < c`, with `b` evaluated once.
+             *
+             * Stack shape, for every comparison but the last:
+             *   [left]  compile right          -> [left, right]
+             *           DUP_TOP, ROT_THREE      -> [right, left, right]
+             *           COMPARE                 -> [right, result]
+             *           JUMP_IF_FALSE_OR_POP    -> (false) [right, False] to the pad
+             *                                   -> (true)  [right] = the next left
+             * The last comparison leaves one extra operand behind, which is
+             * popped on the all-true path. A false exit lands on a shared pad
+             * that drops the leftover operand (`ROT_TWO`, `POP_TOP`), so every
+             * exit leaves exactly one value — the chain's result. */
+            AstKind::CompareChain => {
+                let c = node as *const CompareChainNode;
+                let n = (*c).n as usize;
+                let ops = (*c).ops;
+                let operands = (*c).operands;
+                self.compile_expr(unsafe { *operands });
+                let mut false_jumps = [0u16; 8];
+                for i in 0..n {
+                    self.compile_expr(unsafe { *operands.add(i + 1) });
+                    self.emit(OP_DUP_TOP, 0);
+                    self.emit(OP_ROT_THREE, 0);
+                    let op = unsafe { *ops.add(i) };
+                    self.emit(cmp_bc_op(op_from_u8(op)), 0);
+                    false_jumps[i] = self.emit_placeholder_jump(OP_JUMP_IF_FALSE_OR_POP);
+                }
+                self.emit(OP_POP_TOP, 0); /* the last right operand */
+                let t = self.add_const(ConstVal::Bool(true));
+                self.emit(OP_LOAD_CONST, t);
+                let end_jump = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+                let pad = self.pc();
+                for i in 0..n {
+                    self.backpatch(false_jumps[i], pad);
+                }
+                self.emit(OP_ROT_TWO, 0);
+                self.emit(OP_POP_TOP, 0);
+                let end = self.pc();
+                self.backpatch(end_jump, end);
+            }
+            /* `x[a:b]` / `x[a:b:c]`: push the object, then the parts that were
+             * spelled, then OP_LOAD_SLICE (arg = which ones they are).
+             *
+             * This arm pushes the parts *and* the result, because a Slice node
+             * is always the `slice` child of a Subscript and is compiled right
+             * on top of the object. The enclosing Subscript arm then decides
+             * between OP_LOAD_SLICE (load) and the store / delete opcodes,
+             * which keep their old shape here — slice *assignment* is still not
+             * supported, and that is a separate gap from reading slices. */
+            AstKind::Slice => {
+                let s = node as *const SliceNode;
+                let mask = (*s).mask;
+                self.compile_expr((*s).value);
+                if mask & SLICE_LOWER != 0 { self.compile_expr((*s).lower); }
+                if mask & SLICE_UPPER != 0 { self.compile_expr((*s).upper); }
+                if mask & SLICE_STEP != 0 { self.compile_expr((*s).step); }
+                self.emit(OP_LOAD_SLICE, mask);
+            }
             AstKind::BoolOp => {
                 let b = node as *const BoolOpNode;
                 let op = (*b).op;
@@ -1709,7 +1776,21 @@ impl<'a> Compiler<'a> {
                 let s = node as *const SubscriptNode;
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
-                self.emit(OP_LOAD_SUBSCR, 0);
+                /* A slice child already turned itself into OP_LOAD_SLICE; a
+                 * plain index still needs the subscript opcode. Emitting both
+                 * would take the freshly sliced list/str as the *key* of the
+                 * enclosing object — `l[1:3]` then raised TypeError instead of
+                 * returning a list. */
+                if kind_of((*s).slice) == AstKind::Slice {
+                    /* The slice child already emitted its OP_LOAD_SLICE, which
+                     * consumes the object and the parts and leaves the result:
+                     * emit nothing more. Emitting LOAD_SUBSCR as well would
+                     * take the freshly sliced value as the key of the enclosing
+                     * object — `l[1:3]` raised TypeError instead of returning
+                     * a list. */
+                } else {
+                    self.emit(OP_LOAD_SUBSCR, 0);
+                }
             }
             AstKind::TupleNode | AstKind::ListNode => {
                 let t = node as *const TupleNode;
@@ -1957,6 +2038,14 @@ impl<'a> Compiler<'a> {
                 self.emit(OP_ROT_THREE, 0);
                 self.emit(OP_STORE_SUBSCR, 0);
             }
+            /* `l[1:3] = ...` would have to replace a run of elements; the VM
+             * has no opcode for it. Refusing the statement is honest — the old
+             * code parsed `l[1:3] = x` as `l[1] = x` and wrote the wrong slot
+             * while reporting success. */
+            AstKind::Slice => {
+                self.had_error = true;
+                return;
+            }
             AstKind::TupleNode | AstKind::ListNode => {
                 /* Unpacking target: `a, b = ...` and `for k, v in ...`.
                  * compile_store had no branch here at all, so the tuple target
@@ -2022,6 +2111,12 @@ impl<'a> Compiler<'a> {
                 self.compile_expr((*s).value);
                 self.compile_expr((*s).slice);
                 self.emit(OP_DELETE_SUBSCR, 0);
+            }
+            /* `del l[1:3]` has no opcode either; refuse rather than delete the
+             * single element the old `[1:3]`-as-`[1]` parse pointed at. */
+            AstKind::Slice => {
+                self.had_error = true;
+                return;
             }
             _ => {}
         }
@@ -2265,6 +2360,24 @@ fn unary_bc_op(op: UnaryOpKind) -> u8 {
         UnaryOpKind::Pos => OP_UNARY_POS,
         UnaryOpKind::Invert => OP_UNARY_INVERT,
         UnaryOpKind::Not => OP_UNARY_NOT,
+    }
+}
+/* A chain node stores its operators as the raw `CmpOpKind as u8` bytes, so the
+ * compiler needs the way back. An out-of-range byte can only come from a
+ * corrupted blob; answering `Eq` keeps the run alive instead of reading an
+ * invalid enum value. */
+fn op_from_u8(op: u8) -> CmpOpKind {
+    match op {
+        1 => CmpOpKind::Ne,
+        2 => CmpOpKind::Lt,
+        3 => CmpOpKind::Le,
+        4 => CmpOpKind::Gt,
+        5 => CmpOpKind::Ge,
+        6 => CmpOpKind::Is,
+        7 => CmpOpKind::IsNot,
+        8 => CmpOpKind::In,
+        9 => CmpOpKind::NotIn,
+        _ => CmpOpKind::Eq,
     }
 }
 fn cmp_bc_op(op: CmpOpKind) -> u8 {

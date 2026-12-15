@@ -454,6 +454,13 @@ typedef enum {
     /* `{k: v for ...}`: assigns key -> value in the accumulator dict.
      * Stack: [acc, cursor x arg, key, value] -> [acc, cursor x arg]. */
     OP_DICT_COMP_SET    = 0x59,
+    /* `x[a:b:c]`. There was no slice form at all: the parser stopped at the
+     * ':' and re-synced past it, so `l[1:3]` compiled to `l[1]` and `s[:5]`
+     * asked for `s[None]` — every slice silently returned a wrong value. The
+     * compiler pushes the object and then the parts that were actually
+     * spelled; the operand's low three bits say which of lower / upper / step
+     * are on the stack, in that order. */
+    OP_LOAD_SLICE       = 0x5A,
 } PyOpcode;
 
 /* Kinds of block pushed by OP_SETUP_FINALLY / OP_SETUP_EXCEPT. */

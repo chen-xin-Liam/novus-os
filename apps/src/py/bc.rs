@@ -135,6 +135,12 @@ pub const OP_LIST_COMP_APPEND: u8 = 0x57;
 pub const OP_SET_COMP_ADD: u8 = 0x58;
 /// `{k: v for ...}`: stack `[..., acc, cursors..., key, val]` -> `acc[key] = val`.
 pub const OP_DICT_COMP_SET: u8 = 0x59;
+/// `x[a:b:c]`: the object and the parts that were spelled are already on the
+/// stack (lower, upper, step — in that order, only the ones named by the
+/// operand's bits). Result replaces all of them. Before this opcode there was
+/// no slice form at all: `l[1:3]` compiled to `l[1]`, because the parser
+/// stopped at the ':' and re-synced past it.
+pub const OP_LOAD_SLICE: u8 = 0x5A;
 
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
@@ -229,6 +235,7 @@ pub fn op_name(op: u8) -> &'static str {
         0x57 => "LIST_COMP_APPEND",
         0x58 => "SET_COMP_ADD",
         0x59 => "DICT_COMP_SET",
+        0x5A => "LOAD_SLICE",
         _ => "UNKNOWN",
     }
 }
