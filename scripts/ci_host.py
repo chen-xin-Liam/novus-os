@@ -41,6 +41,11 @@ OPTIONAL_SHELL = (
     # every rewrite appends a block. Six 40-byte holes have to become one slot
     # that holds two 100-byte names.
     "ext4-dir-reuse-selftest.sh",
+    # A three-block write whose second block never reaches the medium: the
+    # block that did land is reported (short count) and owned by the inode,
+    # where the extent branch used to return -1 and leave the allocation in
+    # the bitmap with nothing pointing at it.
+    "ext4-write-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

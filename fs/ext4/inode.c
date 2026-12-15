@@ -528,9 +528,9 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   const UINT8    *src = (const UINT8 *)buf;
   UINT32          done = 0;
   UINT32          fresh_blocks = 0;
-  UINT32          blocks_before;
   int             blockmap;
   int             changed = 0;
+  int             mapped_any = 0;
 
   if (fs == NULL || buf == NULL) {
     return -1;
@@ -541,7 +541,6 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   if (ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
-  blocks_before = in.blocks;
   /* A block map has no room for an extent header, so an extent may never be
    * hung off it: ext4_add_extent() would overwrite the direct pointers with an
    * extent tree and turn the inode into something no driver understands. It
@@ -567,42 +566,49 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     UINT32 n = fs->block_size - within;
     UINT64 phys = 0;
     int    rc;
+    int    fresh_here = 0;
 
     if (n > len - done) {
       n = len - done;
     }
     rc = ext4_map_block(fs, ino, &in, lblk, &phys);
     if (rc < 0) {
-      return -1;
+      goto partial;
     }
     if (rc == 0) {
       if (blockmap != 0) {
         if (blockmap_add(fs, &in, lblk, &phys) != 0) {
           /* Blocks earlier in this write are already in the map: store the
            * inode so they are not leaked, then report the failure. */
-          if (changed != 0 || in.blocks != blocks_before) {
-            (void)ext4_inode_write(fs, ino, &in);
-          }
-          return -1;
+          goto partial;
         }
+        mapped_any = 1;
       } else {
-        /* The block has no space yet: give it one and remember it. */
+        /* The block has no space yet: give it one. It is written below and
+         * only enters the inode's map once its data is on the medium, so a
+         * failed block cannot leave a mapping to garbage behind. */
         if (ext4_alloc_block(fs, &phys) != 0) {
-          return -1;
+          goto partial;
         }
-        if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
-          (void)ext4_free_block(fs, phys);
-          return -1;
-        }
-        fresh_blocks++;
+        fresh_here = 1;
       }
       memset(g_blk, 0, fs->block_size);
     } else if (ext4_blk_read(fs, phys, g_blk) != 0) {
-      return -1;
+      goto partial;
     }
     memcpy(g_blk + within, src + done, n);
     if (ext4_blk_write(fs, phys, g_blk) != 0) {
-      return -1;
+      if (fresh_here != 0) {
+        (void)ext4_free_block(fs, phys);
+      }
+      goto partial;
+    }
+    if (fresh_here != 0) {
+      if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
+        (void)ext4_free_block(fs, phys);
+        goto partial;
+      }
+      fresh_blocks++;
     }
     done += n;
     changed = 1;
@@ -620,6 +626,35 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     }
   }
   return (INT64)done;
+
+partial:
+  /* A write that stopped part way has three things to answer for, and this
+   * path used to get all of them wrong. The blocks it had already given the
+   * file were dropped with the in-memory inode (the extent branch returned
+   * without storing it, unlike the blockmap branch above), so the bitmap kept
+   * them allocated with nothing pointing at them - on an 8 MiB system volume a
+   * few failed writes are the whole free space, and no later truncate or
+   * unlink can get them back. The size was not moved over the blocks that did
+   * land, so the file's map and its length disagreed. And the caller was told
+   * -1, as if nothing had been written, when whole blocks of its data were
+   * already on the medium.
+   *
+   * What is left to answer for is only the blocks that made it into the map:
+   * the extent branch now writes a fresh block first and publishes the extent
+   * after the data is on the medium, and frees the block when either step
+   * fails, so a failure on the very first block leaves the volume exactly as
+   * it was and -1 is literally true. What it cannot take back is a block the
+   * blockmap grew earlier in this same call; those are recorded below. */
+  if (done != 0u && off + done > in.size) {
+    in.size = off + done;
+  }
+  if (fresh_blocks != 0u) {
+    in.blocks += fresh_blocks * (fs->block_size / 512u);
+  }
+  if (done != 0u || mapped_any != 0) {
+    (void)ext4_inode_write(fs, ino, &in);
+  }
+  return done > 0u ? (INT64)done : -1;
 }
 
 /* ---- releasing an extent tree ------------------------------------------
