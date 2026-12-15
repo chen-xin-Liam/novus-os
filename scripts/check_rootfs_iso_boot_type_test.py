@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 
 class IsoBootFileTypeTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         scripts = root / 'scripts'

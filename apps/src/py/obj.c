@@ -669,6 +669,24 @@ int py_cmp(PyObject *a, PyObject *b) {
     if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
     if (a == b) return 0;
 
+    /* True / False are bare singletons (PY_BOOL carries no value field), so
+     * identity against PY_TRUE_OBJ is the value. Neither the bool/bool nor the
+     * bool/number pair was handled here, so both fell through to the -1 at the
+     * bottom of this function — which reads as "a < b", and made
+     * sorted([True, False]) come back as [True, False]. */
+    if (a->kind == PY_BOOL || b->kind == PY_BOOL) {
+        if (a->kind == PY_BOOL && b->kind == PY_BOOL)
+            return (a == b) ? 0 : ((a == PY_TRUE_OBJ) ? 1 : -1);
+        PyObject *num = (a->kind == PY_BOOL) ? b : a;
+        if (num->kind != PY_INT && num->kind != PY_FLOAT) return -1;
+        double dv = (num->kind == PY_INT) ? (double)((PyInt *)num)->value
+                                          : ((PyFloat *)num)->value;
+        PyObject *bl = (a->kind == PY_BOOL) ? a : b;
+        double bv = (bl == PY_TRUE_OBJ) ? 1.0 : 0.0;
+        int r = (bv < dv) ? -1 : (bv > dv ? 1 : 0);
+        return (a->kind == PY_BOOL) ? r : -r;
+    }
+
     if (a->kind == PY_INT && b->kind == PY_INT) {
         int64_t va = ((PyInt *)a)->value;
         int64_t vb = ((PyInt *)b)->value;
@@ -689,14 +707,28 @@ int py_cmp(PyObject *a, PyObject *b) {
         if (r) return (r < 0) ? -1 : 1;
         return (sa->len < sb->len) ? -1 : (sa->len > sb->len ? 1 : 0);
     }
-    if (a->kind == PY_LIST && b->kind == PY_LIST) {
-        PyList *la = (PyList *)a, *lb = (PyList *)b;
-        uint16_t m = la->len < lb->len ? la->len : lb->len;
+    /* Lists and tuples order the same way — element by element, then by length
+     * (py_eq() above already treats tuples as comparable). Only the list case
+     * was handled here, so `sorted([(2, "b"), (1, "a")])` compared two tuples,
+     * fell through to the -1 at the bottom of this function and stayed in its
+     * input order. */
+    if ((a->kind == PY_LIST && b->kind == PY_LIST) ||
+        (a->kind == PY_TUPLE && b->kind == PY_TUPLE)) {
+        uint16_t alen, blen;
+        PyObject **ai, **bi;
+        if (a->kind == PY_LIST) {
+            alen = ((PyList *)a)->len; ai = ((PyList *)a)->items;
+            blen = ((PyList *)b)->len; bi = ((PyList *)b)->items;
+        } else {
+            alen = ((PyTuple *)a)->len; ai = ((PyTuple *)a)->items;
+            blen = ((PyTuple *)b)->len; bi = ((PyTuple *)b)->items;
+        }
+        uint16_t m = alen < blen ? alen : blen;
         for (uint16_t i = 0; i < m; i++) {
-            int r = py_cmp(la->items[i], lb->items[i]);
+            int r = py_cmp(ai[i], bi[i]);
             if (r) return r;
         }
-        return (la->len < lb->len) ? -1 : (la->len > lb->len ? 1 : 0);
+        return (alen < blen) ? -1 : (alen > blen ? 1 : 0);
     }
     return -1;
 }

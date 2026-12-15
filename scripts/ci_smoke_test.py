@@ -17,7 +17,7 @@ READY = DESKTOP + b"[HALT] entering the scheduler (the A core stays parked)\n"
 
 class SmokeTests(unittest.TestCase):
     def run_smoke(self, log, *, exit_code=None, timeout=10, settle=1):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             image = root / "image.iso"
             firmware = root / "firmware.fd"

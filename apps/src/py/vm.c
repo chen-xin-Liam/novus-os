@@ -1280,6 +1280,299 @@ static PyObject *bi_input(PyObject *args, uint16_t nargs) {
     return py_str_new((const uint8_t *)"", 0); /* no input support */
 }
 
+/* -------------------------------------------------------------------------
+ * sorted / enumerate / zip / map / filter / reversed / all / any / callable
+ *
+ * stdlib/builtins.rs has listed every one of these names since the first
+ * commit, but builtin_table below never registered them, so any script that
+ * used one died on the first call:
+ *
+ *     uncaught NameError: name 'sorted' is not defined
+ *
+ * The Rust name table and the C implementation had simply drifted apart.
+ *
+ * The VM has no lazy iterator object (range() is already a tuple for the same
+ * reason), so these hand back a list. That keeps every form the scripts use
+ * working: `list(enumerate(x))`, `for i, v in enumerate(x)`,
+ * `dict(zip(keys, vals))`, `"".join(sorted(words))`.
+ * ------------------------------------------------------------------------- */
+
+/* Ordering family of an object, or -1 when this VM has no ordering for it.
+ * py_cmp() answers -1 for every pair it does not understand, i.e. it claims
+ * "a < b"; a sort that trusted it would hand the input back in its original
+ * order with nothing to show for it. So sorted() checks the family first and
+ * refuses a mixed list loudly. */
+static int bi_sort_family(PyObject *o) {
+    if (!o) return -1;
+    if (o->kind == PY_INT || o->kind == PY_FLOAT || o->kind == PY_BOOL) return 0;
+    if (o->kind == PY_STR)   return 1;
+    if (o->kind == PY_TUPLE) return 2;
+    if (o->kind == PY_LIST)  return 3;
+    return -1;
+}
+
+/* Stable insertion sort over `n` pointers. CPython's sorted() is stable, so
+ * two equal elements must keep their input order. The arena caps a list at a
+ * few thousand entries, where the O(n^2) worst case is still trivial, and
+ * insertion sort keeps the value array and the precomputed key array in step
+ * without a second scratch buffer. */
+static void bi_sort_stable(PyObject **v, PyObject **keys, uint16_t n, int reverse) {
+    for (uint16_t i = 1; i < n; i++) {
+        PyObject *vi = v[i];
+        PyObject *ki = keys ? keys[i] : 0;
+        uint16_t j = i;
+        while (j > 0) {
+            PyObject *left = keys ? keys[j - 1] : v[j - 1];
+            int c = py_cmp(left, keys ? ki : vi);
+            /* reverse flips only the direction of the move, so equal elements
+             * are still never shuffled past one another. */
+            if (reverse ? (c >= 0) : (c <= 0)) break;
+            v[j] = v[j - 1];
+            if (keys) keys[j] = keys[j - 1];
+            j--;
+        }
+        v[j] = vi;
+        if (keys) keys[j] = ki;
+    }
+}
+
+/* sorted(iterable, *, key=None, reverse=False). Split out of bi_sorted so the
+ * keyword path in py_call_kw can hand it the names/values it needs. */
+static PyObject *bi_sorted_impl(PyObject **args, uint16_t nargs,
+                                PyObject **names, PyObject **vals, uint16_t nkw) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *keyfn = 0;
+    int reverse = 0;
+    for (uint16_t i = 0; i < nkw; i++) {
+        PyStr *nm = names ? (PyStr *)names[i] : 0;
+        if (!nm || nm->ob.kind != PY_STR) return bm_error("TypeError", 9);
+        if (nm->len == 3 && !memcmp(nm->data, "key", 3)) {
+            keyfn = vals[i];
+            if (keyfn && keyfn->kind == PY_NONE) keyfn = 0;
+        } else if (nm->len == 7 && !memcmp(nm->data, "reverse", 7)) {
+            /* A non-bool reverse is a truthiness test, like CPython. */
+            if (!vals[i]) return bm_error("TypeError", 9);
+            reverse = py_is_truthy(vals[i]);
+        } else {
+            return bm_error("TypeError", 9);   /* unknown keyword */
+        }
+    }
+
+    PyList *src = bi_materialize(args[0]);
+    if (!src) return bm_error("TypeError", 9);
+    uint16_t n = src->len;
+    PyObject **v = 0;
+    PyObject **keys = 0;
+    if (n) {
+        v = (PyObject **)py_arena_alloc((uint32_t)n * 8, 8);
+        if (!v) return bm_error("MemoryError", 11);
+        for (uint16_t i = 0; i < n; i++) v[i] = src->items[i];
+        if (keyfn) {
+            /* The key is computed once per element, like CPython; a key that
+             * is recomputed during comparisons would call user code a
+             * different number of times than the reference implementation. */
+            keys = (PyObject **)py_arena_alloc((uint32_t)n * 8, 8);
+            if (!keys) return bm_error("MemoryError", 11);
+            for (uint16_t i = 0; i < n; i++) {
+                PyObject *argv[1];
+                argv[0] = v[i];
+                PyObject *k = py_call(keyfn, argv, 1);
+                if (!k) return 0;                /* exception already pending */
+                keys[i] = k;
+            }
+        }
+    }
+    if (n > 1) {
+        PyObject **probe = keys ? keys : v;
+        int fam = bi_sort_family(probe[0]);
+        if (fam < 0) return bm_error("TypeError", 9);
+        for (uint16_t i = 1; i < n; i++)
+            if (bi_sort_family(probe[i]) != fam) return bm_error("TypeError", 9);
+    }
+    bi_sort_stable(v, keys, n, reverse);
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    for (uint16_t i = 0; i < n; i++)
+        if (py_list_append((PyList *)out, v[i]) < 0) return bm_error("MemoryError", 11);
+    return out;
+}
+
+static PyObject *bi_sorted(PyObject *args, uint16_t nargs) {
+    return bi_sorted_impl((PyObject **)args, nargs, 0, 0, 0);
+}
+
+/* enumerate(iterable, start=0) -> [(start, v0), (start+1, v1), ...] */
+static PyObject *bi_enumerate(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyList *src = bi_materialize(((PyObject **)args)[0]);
+    if (!src) return bm_error("TypeError", 9);
+    int64_t start = 0;
+    if (nargs >= 2 && !bm_int(((PyObject **)args)[1], &start)) return bm_error("TypeError", 9);
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    for (uint16_t i = 0; i < src->len; i++) {
+        PyObject *pair[2];
+        pair[0] = py_int_new(start + (int64_t)i);
+        pair[1] = src->items[i];
+        if (!pair[0]) return bm_error("MemoryError", 11);
+        PyObject *t = py_tuple_new(pair, 2);
+        if (!t) return bm_error("MemoryError", 11);
+        if (py_list_append((PyList *)out, t) < 0) return bm_error("MemoryError", 11);
+    }
+    return out;
+}
+
+/* zip(*iterables) -> [(a0, b0, ...), ...], truncated to the shortest input.
+ * Reads every argument once into a list so the tuple rows can be built from a
+ * single scratch array that py_tuple_new() copies out of. */
+static PyObject *bi_zip(PyObject *args, uint16_t nargs) {
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    if (nargs == 0) return out;                 /* zip() is empty, like CPython */
+    PyList **cols = (PyList **)py_arena_alloc((uint32_t)nargs * sizeof(PyList *), 8);
+    if (!cols) return bm_error("MemoryError", 11);
+    uint16_t shortest = 0xFFFF;
+    for (uint16_t i = 0; i < nargs; i++) {
+        cols[i] = bi_materialize(((PyObject **)args)[i]);
+        if (!cols[i]) return bm_error("TypeError", 9);
+        if (cols[i]->len < shortest) shortest = cols[i]->len;
+    }
+    PyObject **row = (PyObject **)py_arena_alloc((uint32_t)nargs * 8, 8);
+    if (!row) return bm_error("MemoryError", 11);
+    for (uint16_t r = 0; r < shortest; r++) {
+        for (uint16_t i = 0; i < nargs; i++) row[i] = cols[i]->items[r];
+        PyObject *t = py_tuple_new(row, nargs);
+        if (!t) return bm_error("MemoryError", 11);
+        if (py_list_append((PyList *)out, t) < 0) return bm_error("MemoryError", 11);
+    }
+    return out;
+}
+
+/* for i in range(n) over two parallel column arrays: how many rows a
+ * map()/filter() walk has, and how many columns it must read per row. */
+static PyList **bi_columns(PyObject **args, uint16_t nargs, uint16_t first,
+                           uint16_t *ncols_out, uint16_t *nrows_out) {
+    uint16_t ncols = (uint16_t)(nargs - first);
+    PyList **cols = (PyList **)py_arena_alloc((uint32_t)(ncols ? ncols : 1) * sizeof(PyList *), 8);
+    if (!cols) return 0;
+    uint16_t shortest = 0xFFFF;
+    for (uint16_t i = 0; i < ncols; i++) {
+        cols[i] = bi_materialize(args[first + i]);
+        if (!cols[i]) return 0;
+        if (cols[i]->len < shortest) shortest = cols[i]->len;
+    }
+    *ncols_out = ncols;
+    *nrows_out = ncols ? shortest : 0;
+    return cols;
+}
+
+/* map(fn, *iterables) -> [fn(a0, b0, ...), ...], truncated to the shortest */
+static PyObject *bi_map(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *fn = ((PyObject **)args)[0];
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    if (nargs == 1) return out;                 /* map(fn) yields nothing */
+    uint16_t ncols = 0, nrows = 0;
+    PyList **cols = bi_columns((PyObject **)args, nargs, 1, &ncols, &nrows);
+    if (!cols) return bm_error("TypeError", 9);
+    PyObject **argv = (PyObject **)py_arena_alloc((uint32_t)ncols * 8, 8);
+    if (!argv) return bm_error("MemoryError", 11);
+    for (uint16_t r = 0; r < nrows; r++) {
+        for (uint16_t i = 0; i < ncols; i++) argv[i] = cols[i]->items[r];
+        PyObject *v = py_call(fn, argv, ncols);
+        if (!v) return 0;                       /* exception already pending */
+        if (py_list_append((PyList *)out, v) < 0) return bm_error("MemoryError", 11);
+    }
+    return out;
+}
+
+/* filter(fn, iterable) -> the elements fn(e) is truthy for. fn may be None,
+ * which keeps the truthy elements themselves (CPython's `filter(None, x)`). */
+static PyObject *bi_filter(PyObject *args, uint16_t nargs) {
+    if (nargs < 2) return bm_error("TypeError", 9);
+    PyObject *fn = ((PyObject **)args)[0];
+    if (fn && fn->kind == PY_NONE) fn = 0;
+    PyList *src = bi_materialize(((PyObject **)args)[1]);
+    if (!src) return bm_error("TypeError", 9);
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    for (uint16_t i = 0; i < src->len; i++) {
+        int keep;
+        if (!fn) {
+            keep = py_is_truthy(src->items[i]);
+        } else {
+            PyObject *argv[1];
+            argv[0] = src->items[i];
+            PyObject *v = py_call(fn, argv, 1);
+            if (!v) return 0;                   /* exception already pending */
+            keep = py_is_truthy(v);
+        }
+        if (keep && py_list_append((PyList *)out, src->items[i]) < 0)
+            return bm_error("MemoryError", 11);
+    }
+    return out;
+}
+
+/* reversed(seq) -> the elements back to front. There is no __reversed__ and no
+ * reversed iterator here, so only the sequence types qualify; a set or a dict
+ * has no order to reverse and CPython refuses too, rather than inventing one. */
+static PyObject *bi_reversed(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *a = ((PyObject **)args)[0];
+    if (!a) return bm_error("TypeError", 9);
+    if (a->kind == PY_SET || a->kind == PY_DICT) return bm_error("TypeError", 9);
+    PyList *src = bi_materialize(a);
+    if (!src) return bm_error("TypeError", 9);
+    PyObject *out = py_list_new();
+    if (!out) return bm_error("MemoryError", 11);
+    for (uint16_t i = src->len; i > 0; i--)
+        if (py_list_append((PyList *)out, src->items[i - 1]) < 0)
+            return bm_error("MemoryError", 11);
+    return out;
+}
+
+static PyObject *bi_all(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *it = py_iter_new(((PyObject **)args)[0]);
+    if (!it) return bm_error("TypeError", 9);
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0)
+        if (!py_is_truthy(v)) return py_false();
+    return py_true();
+}
+
+static PyObject *bi_any(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *it = py_iter_new(((PyObject **)args)[0]);
+    if (!it) return bm_error("TypeError", 9);
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0)
+        if (py_is_truthy(v)) return py_true();
+    return py_false();
+}
+
+/* callable(obj): functions, builtins, classes, bound methods, and instances
+ * whose class defines __call__. */
+static PyObject *bi_callable(PyObject *args, uint16_t nargs) {
+    if (nargs < 1) return bm_error("TypeError", 9);
+    PyObject *o = ((PyObject **)args)[0];
+    if (!o) return py_false();
+    switch (o->kind) {
+    case PY_FUNCTION:
+    case PY_BUILTIN_FN:
+    case PY_CLASS:
+    case PY_BOUND_METHOD:
+        return py_true();
+    case PY_INSTANCE: {
+        PyStr *name = (PyStr *)py_str_new((const uint8_t *)"__call__", 8);
+        return py_bool_new(py_get_attr(o, name) != 0);
+    }
+    default:
+        return py_false();
+    }
+}
+
 /* Sentinel table used by py_call to resolve builtins by name */
 typedef struct {
     const char *name;
@@ -1311,6 +1604,15 @@ static BuiltinEntry builtin_table[] = {
     {"chr",       bi_chr},
     {"repr",      bi_repr},
     {"input",     bi_input},
+    {"sorted",    bi_sorted},
+    {"enumerate", bi_enumerate},
+    {"zip",       bi_zip},
+    {"map",       bi_map},
+    {"filter",    bi_filter},
+    {"reversed",  bi_reversed},
+    {"all",       bi_all},
+    {"any",       bi_any},
+    {"callable",  bi_callable},
     {0, 0}
 };
 
@@ -2202,6 +2504,20 @@ static PyObject *py_call_kw(PyObject *func, PyObject **args, uint16_t nargs,
     if (func->kind == PY_BUILTIN_FN) {
         PyBuiltin *b = (PyBuiltin *)func;
         if (b->fn == bi_print) return bi_print_kw(args, nargs, names, vals, nkw);
+        if (b->fn == bi_sorted) return bi_sorted_impl(args, nargs, names, vals, nkw);
+        if (b->fn == bi_enumerate && nkw == 1 && names[0] &&
+            ((PyStr *)names[0])->ob.kind == PY_STR &&
+            ((PyStr *)names[0])->len == 5 &&
+            !memcmp(((PyStr *)names[0])->data, "start", 5)) {
+            /* enumerate(x, start=n) — start is the one keyword CPython lets
+             * this builtin take, and `enumerate("abc", start=1)` is the common
+             * spelling. Everything else about it stays positional. */
+            PyObject *argv[2];
+            if (nargs != 1) return call_type_error();
+            argv[0] = args[0];
+            argv[1] = vals[0];
+            return bi_enumerate((PyObject *)argv, 2);
+        }
         if (b->fn == bi_dict) {
             /* dict(a=1, b=2): the keyword names ARE the keys. */
             PyObject *d = py_dict_new();
@@ -2307,16 +2623,63 @@ static int set_extend_from(PyObject *set, PyObject *src) {
  * Main interpreter loop — operates on a single PyFrame
  * ------------------------------------------------------------------------- */
 
+/* Exception names are demanded at exactly the moment the arena may already be
+ * exhausted — MemoryError itself. Raising it used to allocate three times
+ * (name string, args tuple, exception object) into a full arena, so
+ * vm_raise_builtin() returned with f->exc still NULL; the interpreter then ran
+ * the next instruction, tripped the OOM flag again and looped forever inside a
+ * `while` whose body allocates. That is why
+ * nuspy-exec-selftest:arena_pressure_keeps_state (a 100000-iteration string
+ * concat) never finished: the arena had room for a few more bytes in the old
+ * build, not in this one. Keep the names as PyStr built once at install time,
+ * and keep one preallocated MemoryError to hand out when nothing can be
+ * allocated. */
+typedef struct { const char *name; uint16_t len; PyStr *key; } ExcNameEntry;
+static ExcNameEntry g_exc_names[] = {
+    {"MemoryError",        11, 0},
+    {"RuntimeError",       12, 0},
+    {"TypeError",           9, 0},
+    {"NameError",           9, 0},
+    {"ValueError",         10, 0},
+    {"IndexError",         10, 0},
+    {"KeyError",            8, 0},
+    {"AttributeError",     14, 0},
+    {"ZeroDivisionError",  17, 0},
+    {"OverflowError",      13, 0},
+    {"StopIteration",      13, 0},
+    {"ImportError",        11, 0},
+};
+static PyObject *g_oom_exc;   /* preallocated MemoryError instance */
+
+static PyStr *exc_name_key(const char *name, uint16_t len) {
+    for (unsigned i = 0; i < sizeof(g_exc_names) / sizeof(g_exc_names[0]); i++) {
+        if (g_exc_names[i].key && g_exc_names[i].len == len &&
+            memcmp(g_exc_names[i].name, name, len) == 0)
+            return g_exc_names[i].key;
+    }
+    return (PyStr *)py_str_new((const uint8_t *)name, len);
+}
+
 /* Raise a builtin exception by name in the current frame. Used by the paths
  * that used to either push a NULL onto the operand stack (and take the next
  * operation down with a wild pointer) or silently return None. */
 static void vm_raise_builtin(PyFrame *f, const char *name, uint16_t len) {
-    PyObject *cls = py_dict_get((PyDict *)f->builtins,
-                                (PyObject *)py_str_new((const uint8_t *)name, len));
-    if (!cls) cls = py_dict_get((PyDict *)f->builtins,
-                                (PyObject *)py_str_new((const uint8_t *)"RuntimeError", 12));
-    if (!cls) return;
-    f->exc = py_exception_new((PyClass *)cls, py_tuple_new(0, 0));
+    PyStr *key = exc_name_key(name, len);
+    PyObject *cls = key ? py_dict_get((PyDict *)f->builtins, (PyObject *)key) : 0;
+    if (!cls) {
+        key = exc_name_key("RuntimeError", 12);
+        cls = key ? py_dict_get((PyDict *)f->builtins, (PyObject *)key) : 0;
+    }
+    /* Arena full: nothing below can allocate, so reuse the preallocated
+     * instance rather than dropping the exception on the floor. */
+    if (py_arena_oom() || !cls) {
+        if (g_oom_exc) f->exc = g_oom_exc;
+        return;
+    }
+    PyObject *args = py_tuple_new(0, 0);
+    PyObject *ex = args ? py_exception_new((PyClass *)cls, args) : 0;
+    if (ex) f->exc = ex;
+    else if (g_oom_exc) f->exc = g_oom_exc;
 }
 
 /* -------------------------------------------------------------------------
@@ -3335,6 +3698,19 @@ void py_vm_init(void) {
         py_dict_set(bd, (PyObject *)n, bn);
     }
 
+    /* Reserve the OOM fallback now, while the arena is still empty: raising
+     * MemoryError must never depend on a successful allocation. The names are
+     * cached here as well, so vm_raise_builtin() does not build one either. */
+    for (unsigned i = 0; i < sizeof(g_exc_names) / sizeof(g_exc_names[0]); i++)
+        g_exc_names[i].key = (PyStr *)py_str_new((const uint8_t *)g_exc_names[i].name,
+                                                 g_exc_names[i].len);
+    {
+        PyStr *mk = exc_name_key("MemoryError", 11);
+        PyObject *mcls = mk ? py_dict_get((PyDict *)g_default_builtins, (PyObject *)mk) : 0;
+        PyObject *margs = py_tuple_new(0, 0);
+        if (mcls && margs) g_oom_exc = py_exception_new((PyClass *)mcls, margs);
+    }
+
     /* Default globals dict (empty) */
     g_default_globals = py_dict_new();
     g_last_exception = 0;
@@ -3347,6 +3723,11 @@ void py_vm_clear(void) {
     g_last_exception = 0;
     g_frame_top = 0;
     g_main_frame = 0;
+    /* Everything above lived on the arena that was just reset; vm_install()
+     * rebuilds both the name cache and the OOM fallback. */
+    g_oom_exc = 0;
+    for (unsigned i = 0; i < sizeof(g_exc_names) / sizeof(g_exc_names[0]); i++)
+        g_exc_names[i].key = 0;
 }
 
 int32_t py_vm_exec(const uint8_t *bc, uint32_t bc_len, PyObject *globals) {

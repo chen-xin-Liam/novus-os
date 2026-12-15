@@ -44,7 +44,7 @@ class SmokeTests(unittest.TestCase):
 
     def test_png_round_trip_and_corruption(self):
         rgb = bytes(range(18))
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
             image = Path(work) / "frame.png"
             write_png(image, 3, 2, rgb)
             self.assertEqual(read_png(image), (3, 2, rgb))
@@ -92,12 +92,12 @@ class SmokeTests(unittest.TestCase):
             guest.frames(1)
 
     def test_explicit_missing_firmware_does_not_fall_back(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
             with self.assertRaises(FileNotFoundError):
                 firmware("code", str(Path(work) / "missing.fd"), "qemu")
 
     def test_repeated_run_discards_stale_boot_log_and_pass_result(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
             root = Path(work)
             (root / "out").mkdir()
             (root / "out" / "NOVUS.EFI").write_bytes(b"test")

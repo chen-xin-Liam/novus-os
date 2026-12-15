@@ -1300,6 +1300,42 @@ const CASES: &[Case] = &[
         src: "s = {v % 3 for v in range(10)}\nprint(len(s), 0 in s, 1 in s, 2 in s)\nd = {}\nd[1] = 'a'\nprint(1 in d, d[1])\nt = {(1, 2): 'x'}\nprint((1, 2) in t, t[(1, 2)])\nprint(1.0 in d)",
         expect: "3 True True True\nTrue a\nTrue x\nTrue\n",
     },
+    /* Builtin functions that stdlib/builtins.rs has advertised since the first
+     * commit while builtin_table in vm.c never registered them: every call died
+     * with "uncaught NameError: name 'sorted' is not defined". Also pins the two
+     * comparison gaps they exposed — py_cmp() had no tuple case (two tuples
+     * compared as "a < b", so sorted() returned its input order) and no bool
+     * case (same fallback, sorted([True, False]) came back [True, False]). */
+    Case {
+        name: "builtin_sorted",
+        src: "def neg(x):\n    return -x\nprint(sorted([3, 1, 2]))\nprint(sorted([3, 1, 2], reverse=True))\nprint(sorted([3, 1, 2], key=neg))\nprint(sorted(['pear', 'apple']))",
+        expect: "[1, 2, 3]\n[3, 2, 1]\n[3, 2, 1]\n['apple', 'pear']\n",
+    },
+    Case {
+        name: "builtin_enumerate_zip",
+        src: "print(list(enumerate('ab', start=1)))\nprint(list(zip([1, 2], 'xy')))\nprint(dict(zip(['k'], [9])))\nprint(list(zip([1, 2, 3], [4])))",
+        expect: "[(1, 'a'), (2, 'b')]\n[(1, 'x'), (2, 'y')]\n{'k': 9}\n[(1, 4)]\n",
+    },
+    Case {
+        name: "builtin_map_filter",
+        src: "def neg(x):\n    return -x\ndef is_even(x):\n    return x % 2 == 0\nprint(list(map(neg, [1, 2])))\nprint(list(filter(is_even, [1, 2, 3, 4])))\nprint(list(filter(None, [0, 1, '', 'a'])))",
+        expect: "[-1, -2]\n[2, 4]\n[1, 'a']\n",
+    },
+    Case {
+        name: "builtin_all_any_reversed",
+        src: "print(all([1, 2]), all([1, 0]), any([0, 3]), any([]))\nprint(list(reversed([1, 2, 3])), list(reversed('abc')))",
+        expect: "True False True False\n[3, 2, 1] ['c', 'b', 'a']\n",
+    },
+    Case {
+        name: "builtin_callable",
+        src: "def f():\n    return 1\nclass Box:\n    def __init__(self):\n        self.v = 1\nprint(callable(f), callable(len), callable(Box), callable(3), callable(Box()))",
+        expect: "True True True False False\n",
+    },
+    Case {
+        name: "cmp_tuple_and_bool",
+        src: "print(sorted([(2, 'b'), (1, 'a'), (2, 'a')]))\nprint(sorted([True, False]))\nprint(sorted([1, 2.5, 0.5]))",
+        expect: "[(1, 'a'), (2, 'a'), (2, 'b')]\n[False, True]\n[0.5, 1, 2.5]\n",
+    },
     Case {
         name: "key_lookup_after_growth",
         src: "d = {}\ni = 0\nwhile i < 40:\n    d[i] = i\n    i += 1\nprint(len(d), d[0], d[39], 39 in d, 40 in d)",
