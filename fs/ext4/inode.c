@@ -545,13 +545,22 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
         /* j < pos: the old entry already sits at its slot. */
       }
       ext4_wr16(g_blk + 2, (UINT16)keep);
-      ext4_csum_extent_block(fs, ino, in->gen, g_blk);
-      if (ext4_blk_write(fs, leaf_block, g_blk) != 0) {
+      /* The new leaf goes to the medium *before* the old one is trimmed.
+       * Writing the trimmed old leaf first and then losing the write of the
+       * fresh leaf (the allocator's block never made it) freed the fresh block
+       * and returned -1, but the old leaf on disk had already dropped every
+       * run that was meant to move: those extents were gone from the tree and
+       * their data blocks stayed allocated with nothing naming them. Publishing
+       * the fresh leaf first leaves the old leaf whole on any failure, and the
+       * fresh block - still unreferenced because the inode root is (also) only
+       * written after both - simply goes back to the bitmap. */
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk2);
+      if (ext4_blk_write(fs, fresh, g_blk2) != 0) {
         (void)ext4_free_block(fs, fresh);
         return -1;
       }
-      ext4_csum_extent_block(fs, ino, in->gen, g_blk2);
-      if (ext4_blk_write(fs, fresh, g_blk2) != 0) {
+      ext4_csum_extent_block(fs, ino, in->gen, g_blk);
+      if (ext4_blk_write(fs, leaf_block, g_blk) != 0) {
         (void)ext4_free_block(fs, fresh);
         return -1;
       }

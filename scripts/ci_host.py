@@ -63,6 +63,13 @@ OPTIONAL_SHELL = (
     # success. The write path now descends to the leaf, updates it in place
     # when it has room, and refuses a full leaf or depth > 2 untouched.
     "ext4-extent-d2-selftest.sh",
+    # Splitting a full depth-1 extent leaf used to write the trimmed old leaf
+    # first and the fresh leaf second: a lost write of the fresh leaf freed it
+    # and returned -1, but the old leaf had already dropped the extents meant
+    # to move, so half the file read as holes with its blocks still allocated.
+    # The fresh leaf is now published before the old one is trimmed, so any
+    # failure leaves the tree whole and returns the fresh block to the bitmap.
+    "ext4-extent-split-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
