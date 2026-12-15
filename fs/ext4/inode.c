@@ -1311,6 +1311,7 @@ int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
 /* Free every data block of an inode and reset its extent tree. */
 int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   ext4_inode_t in;
+  ext4_inode_t old;
   UINT8       node[60];
 
   if (fs == NULL || ext4_inode_read(fs, ino, &in) != 0) {
@@ -1320,34 +1321,62 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
     UINT32 freed;
 
-    /* Zeroing i_block here without releasing anything returned success to the
-     * unlink that called it, and the file's blocks (and every indirect block
-     * above them) stayed marked used for good. Release the map instead: data
-     * blocks first, then each indirect block as its pointer list drains. */
     if (!inode_has_block_map(&in)) {
       in.size = 0;
       memset(in.i_block, 0, sizeof(in.i_block));
       return ext4_inode_write(fs, ino, &in);
     }
-    if (blockmap_walk(fs, &in, 1, &freed) != 0 ||
-        blockmap_walk(fs, &in, 0, &freed) != 0) {
+    /* A block map is walked level by level, so the same dry run the extent
+     * code uses decides whether the whole thing is releasable. */
+    if (blockmap_walk(fs, &in, 1, &freed) != 0) {
       kputs("[EXT4] inode ");
       kputs_dec(ino);
       kputs(" has a block map this driver cannot release\n");
       return -1;
     }
+    /* Stop pointing at the blocks before putting them back in the bitmap. The
+     * other order (free first, then clear the inode) left a failed inode-table
+     * write - a lost sector or a medium that refused it - with the blocks free
+     * for reuse while the on-disk inode still named them and kept its old
+     * size: the next file allocated one of them and overwrote this file's
+     * data, and a retry freed them a second time. Clearing the inode first
+     * makes the commit point the inode write: if it fails nothing was freed
+     * and the file is untouched; once it lands the blocks are unreferenced and
+     * may be released. A failure during the release can then only leak a
+     * block, never hand an in-use block to another file. */
+    old = in;
     in.size = 0;
     in.blocks = 0;
     memset(in.i_block, 0, sizeof(in.i_block));
-    return ext4_inode_write(fs, ino, &in);
+    if (ext4_inode_write(fs, ino, &in) != 0) {
+      return -1;
+    }
+    if (blockmap_walk(fs, &old, 0, &freed) != 0) {
+      kputs("[EXT4] inode ");
+      kputs_dec(ino);
+      kputs(" block map release failed after inode clear\n");
+      return -1;
+    }
+    return 0;
   }
   /* Validate the whole tree first: refusing halfway would leave the inode
    * pointing at blocks that are already back in the bitmap. */
-  if (extent_walk(fs, node, 1) != 0 || extent_walk(fs, node, 0) != 0) {
+  if (extent_walk(fs, node, 1) != 0) {
     return -1;
   }
+  /* Commit the cleared inode before freeing anything; see the block-map
+   * branch above for why the bitmap must not run ahead of the inode. */
   in.size = 0;
   in.blocks = 0;
   memset(in.i_block, 0, sizeof(in.i_block));
-  return ext4_inode_write(fs, ino, &in);
+  if (ext4_inode_write(fs, ino, &in) != 0) {
+    return -1;
+  }
+  if (extent_walk(fs, node, 0) != 0) {
+    kputs("[EXT4] inode ");
+    kputs_dec(ino);
+    kputs(" extent tree release failed after inode clear\n");
+    return -1;
+  }
+  return 0;
 }

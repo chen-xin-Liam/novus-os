@@ -70,6 +70,13 @@ OPTIONAL_SHELL = (
     # The fresh leaf is now published before the old one is trimmed, so any
     # failure leaves the tree whole and returns the fresh block to the bitmap.
     "ext4-extent-split-fail-selftest.sh",
+    # ext4_inode_truncate() released all data and tree blocks into the bitmap
+    # before writing the cleared inode. A failed inode-table write therefore
+    # left those blocks free for reuse while the on-disk inode still pointed
+    # at them (the next file overwrote its data, a retry double-freed them).
+    # The inode write is now the commit point: on failure nothing is released
+    # and the file is intact, checked for depth-0 and depth-1 extent trees.
+    "ext4-trunc-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
