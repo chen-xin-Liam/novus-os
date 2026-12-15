@@ -33,6 +33,10 @@
  * clobber each other. */
 static UINT8 g_dirblk[EXT4_BLOCK_MAX];
 
+/* Snapshot of the leaf block an extent insertion into a depth-1/2 directory
+ * tree is about to rewrite (see dir_grow_undo_extent()). */
+static UINT8 g_dir_snap[EXT4_BLOCK_MAX];
+
 /* The inode flag that says a directory is indexed (htree). */
 #define EXT4_INDEX_FL 0x1000u
 
@@ -510,6 +514,131 @@ static int dir_make_writable(ext4_fs_t *fs, ext4_inode_t *dir,
   return dir_deindex(fs, dir, dir_ino);
 }
 
+/* ---- rolling back a directory growth whose inode write fails ------------
+ * dir_add_entry() appends a fresh block to a directory and only then writes
+ * the inode that grows i_size and i_blocks over it. Along the way the block
+ * is already named by the map on the medium: ext4_add_extent() inserts it
+ * into a leaf block rewritten in place (or promotes/splits into a fresh leaf
+ * block), and blockmap_link() fills in pointer blocks. When the inode write is
+ * the one that fails the caller gets -1 while the bitmap still has the new
+ * block (and any fresh leaf) charged and the tree on the medium names it - on
+ * an 8 MiB system volume those blocks are gone for good. */
+static UINT64 dir_idx_block(const UINT8 *e) {
+  return ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
+}
+
+/* The leaf block ext4_add_extent() will rewrite in place for `lblk`, when the
+ * inode's tree is depth 1 or 2. Uses g_dirblk as scratch for the middle index
+ * node, so call only once its contents are no longer needed. Returns 0 and
+ * fills *leaf, or -1 when no leaf block is touched (depth 0 in the inode, a
+ * block map, a depth ext4_add_extent() refuses). */
+static int dir_extent_leaf_block(ext4_fs_t *fs, const ext4_inode_t *in,
+                                 UINT32 lblk, UINT64 *leaf) {
+  const UINT8 *node = in->i_block;
+  UINT32 depth, entries, i, chosen = 0u;
+  int    found = 0;
+  UINT64 child;
+
+  if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
+    return -1;
+  }
+  depth = ext4_rd16(node + 6);
+  if (depth == 0u || depth > 2u) {
+    return -1;
+  }
+  entries = ext4_rd16(node + 2);
+  for (i = 0u; i < entries; i++) {
+    if (ext4_rd32(node + 12u + i * 12u) <= lblk) {
+      chosen = i;
+      found = 1;
+    }
+  }
+  if (found == 0) {
+    return -1;
+  }
+  child = dir_idx_block(node + 12u + chosen * 12u);
+  if (depth == 1u) {
+    *leaf = child;
+    return 0;
+  }
+  if (ext4_blk_read(fs, child, g_dirblk) != 0) {
+    return -1;
+  }
+  if (ext4_rd16(g_dirblk) != EXT4_EXTENT_MAGIC ||
+      ext4_rd16(g_dirblk + 6) != 1u) {
+    return -1;
+  }
+  entries = ext4_rd16(g_dirblk + 2);
+  found = 0;
+  for (i = 0u; i < entries; i++) {
+    if (ext4_rd32(g_dirblk + 12u + i * 12u) <= lblk) {
+      chosen = i;
+      found = 1;
+    }
+  }
+  if (found == 0 || chosen >= entries) {
+    return -1;
+  }
+  *leaf = dir_idx_block(g_dirblk + 12u + chosen * 12u);
+  return 0;
+}
+
+/* Undo the extent-tree half of a directory growth whose inode write failed.
+ * `old` is the inode as the medium still holds it, `now` the in-memory copy
+ * ext4_add_extent() filled in. A leaf rewritten in place goes back to the
+ * snapshot; a fresh leaf (depth-0 promotion, or a split) hangs only off the
+ * unwritten inode root and goes back to the bitmap, followed by `newblk` once
+ * the medium no longer names it. */
+static void dir_grow_undo_extent(ext4_fs_t *fs, const ext4_inode_t *old,
+                                 const ext4_inode_t *now, UINT64 newblk,
+                                 int snap_ok, UINT64 snap_leaf) {
+  UINT32 old_depth = ext4_rd16(old->i_block + 6);
+  UINT32 now_depth = ext4_rd16(now->i_block + 6);
+  int    restored = 1;
+  int    have_extra = 0;
+  UINT64 extra = 0;
+
+  if (old_depth >= 1u) {
+    if (snap_ok == 0 || ext4_blk_write(fs, snap_leaf, g_dir_snap) != 0) {
+      kputs("[EXT4] dir grow rollback: extent leaf restore failed\n");
+      restored = 0;
+    }
+    if (old_depth == 1u && now_depth == 1u) {
+      UINT32 oe = ext4_rd16(old->i_block + 2);
+      UINT32 ne = ext4_rd16(now->i_block + 2);
+      UINT32 i, j;
+
+      for (i = 0u; i < ne && have_extra == 0; i++) {
+        UINT64 c = dir_idx_block(now->i_block + 12u + i * 12u);
+        int    seen = 0;
+
+        if (c == 0u || c == newblk) {
+          continue;
+        }
+        for (j = 0u; j < oe; j++) {
+          if (c == dir_idx_block(old->i_block + 12u + j * 12u)) {
+            seen = 1;
+            break;
+          }
+        }
+        if (seen == 0) {
+          extra = c;
+          have_extra = 1;
+        }
+      }
+    }
+  } else if (now_depth == 1u) {
+    extra = dir_idx_block(now->i_block + 12u);
+    have_extra = 1;
+  }
+  if (have_extra != 0 && extra != 0u && extra != newblk) {
+    (void)ext4_free_block(fs, extra);
+  }
+  if (restored != 0) {
+    (void)ext4_free_block(fs, newblk);
+  }
+}
+
 /* Add name->ino (file type `type`) to directory `dir_ino`. Allocates a new
  * directory block when the existing ones are full. */
 static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
@@ -627,6 +756,10 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     UINT32 rec = dir_room(fs);
     UINT32 used = needed;
     UINT32 noff = 0;
+    ext4_inode_t old_dir;
+    int    is_extent;
+    int    snap_ok = 0;
+    UINT64 snap_leaf = 0;
 
     if (ext4_alloc_block(fs, &newblk) != 0) {
       return -1;
@@ -643,7 +776,16 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
       (void)ext4_free_block(fs, newblk);
       return -1;
     }
-    if (ext4_rd16(dir.i_block) == EXT4_EXTENT_MAGIC) {
+    old_dir = dir;
+    is_extent = (ext4_rd16(dir.i_block) == EXT4_EXTENT_MAGIC) ? 1 : 0;
+    if (is_extent != 0) {
+      /* Snapshot the leaf block ext4_add_extent() is about to rewrite, so a
+       * failed inode write below can put the tree back the way the inode on
+       * the medium still describes it. */
+      if (dir_extent_leaf_block(fs, &dir, nblocks, &snap_leaf) == 0 &&
+          ext4_blk_read(fs, snap_leaf, g_dir_snap) == 0) {
+        snap_ok = 1;
+      }
       if (ext4_add_extent(fs, dir_ino, &dir, nblocks, 1, newblk) != 0) {
         (void)ext4_free_block(fs, newblk);
         return -1;
@@ -659,6 +801,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
        * ext4_add_extent() on it wrote an extent header over those slots, and
        * every entry the directory already held - "." and ".." included - went
        * with them. blockmap_link() counts the block itself. */
+      (void)ext4_blockmap_link_snap(fs, &dir, nblocks);
       if (blockmap_link(fs, &dir, nblocks, newblk) != 0) {
         (void)ext4_free_block(fs, newblk);
         return -1;
@@ -666,6 +809,16 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     }
     dir.size = (UINT64)(nblocks + 1u) * fs->block_size;
     if (ext4_inode_write(fs, dir_ino, &dir) != 0) {
+      /* The map on the medium already names newblk (a leaf rewritten in place,
+       * a promoted/split leaf, or pointer blocks blockmap_link() filled in),
+       * while the inode that publishes i_size and i_blocks never landed.
+       * Put the map back and hand the block(s) back; returning -1 with the
+       * bitmap charges left in place leaked a block per failed growth. */
+      if (is_extent != 0) {
+        dir_grow_undo_extent(fs, &old_dir, &dir, newblk, snap_ok, snap_leaf);
+      } else {
+        (void)ext4_blockmap_link_undo(fs, &dir, nblocks, newblk);
+      }
       return -1;
     }
     return 0;

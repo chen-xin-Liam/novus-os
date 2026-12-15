@@ -126,6 +126,8 @@ static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
                            UINT64 *phys);
 int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
 int ext4_extents_on(ext4_fs_t *fs);
+static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
+                              int dry_run, UINT32 *freed);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -1235,6 +1237,169 @@ static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
   }
   (*freed)++;
   return 0;
+}
+
+/* ---- rolling back a block-map link --------------------------------------
+ * A directory that grows through its classic block map writes the new pointer
+ * (and any indirect block it needs) straight onto the medium; the inode that
+ * publishes i_size and i_blocks follows. When that last write fails the map
+ * already names the new block, so the caller gets -1 with a block - and on a
+ * fresh indirect chain, several blocks - gone from the bitmap that the inode
+ * still on the medium does not describe. The two helpers below take a
+ * snapshot of the pointer blocks blockmap_link() is about to rewrite and put
+ * the medium back afterwards. A chain blockmap_link() built from nothing hangs
+ * only off the in-memory copy of the inode: restoring the snapshots leaves it
+ * unreferenced on the medium, so it goes back to the bitmap whole. */
+static UINT64 g_bms_blk[3];
+static UINT8  g_bms_buf[3][EXT4_BLOCK_MAX];
+static UINT32 g_bms_n;
+
+/* Fill *depth_out and slot[0..depth-1] for `lblk`, or return 0 when the block
+ * needs no indirect block (a direct slot) or is past the triple indirect
+ * tree. Mirrors the index arithmetic in blockmap_hook(). */
+static UINT32 blockmap_lblk_path(const ext4_fs_t *fs, UINT32 lblk,
+                                 UINT32 *depth_out, UINT32 slot_out[3]) {
+  UINT32 n = blockmap_ptrs(fs);
+  UINT32 idx, depth, span, d, k, rem;
+
+  if (lblk < 12u) {
+    return 0u;
+  }
+  idx = lblk - 12u;
+  depth = 1u;
+  span = n;
+  while (depth < 3u && idx >= span) {
+    idx -= span;
+    span *= n;
+    depth++;
+  }
+  if (idx >= span) {
+    return 0u;
+  }
+  rem = idx;
+  for (d = depth; d >= 1u; d--) {
+    UINT32 stride = 1u;
+
+    for (k = 0u; k + 1u < d; k++) {
+      stride *= n;
+    }
+    slot_out[d - 1u] = rem / stride;
+    rem %= stride;
+  }
+  *depth_out = depth;
+  return depth;
+}
+
+/* Snapshot the existing pointer blocks blockmap_link() will rewrite for
+ * `lblk`. Returns the number of blocks kept (0 for a direct slot). */
+int ext4_blockmap_link_snap(ext4_fs_t *fs, const ext4_inode_t *in,
+                            UINT32 lblk) {
+  UINT32 depth = 0u;
+  UINT32 slots[3];
+  UINT32 d;
+  UINT64 cur;
+
+  g_bms_n = 0u;
+  if (blockmap_lblk_path(fs, lblk, &depth, slots) == 0u) {
+    return 0;
+  }
+  cur = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+  for (d = depth; d >= 1u; d--) {
+    if (cur == 0u) {
+      break;
+    }
+    if (g_bms_n >= 3u || !extent_run_ok(fs, cur, 1)) {
+      g_bms_n = 0u;
+      return -1;
+    }
+    if (ext4_blk_read(fs, cur, g_bms_buf[g_bms_n]) != 0) {
+      g_bms_n = 0u;
+      return -1;
+    }
+    g_bms_blk[g_bms_n] = cur;
+    g_bms_n++;
+    if (d > 1u) {
+      cur = ext4_rd32(g_bms_buf[g_bms_n - 1u] + slots[d - 1u] * 4u);
+    }
+  }
+  return (int)g_bms_n;
+}
+
+/* Put the medium back after blockmap_link() ran for `lblk` (resulting in the
+ * in-memory map `now`) but the caller's inode write failed. Returns 1 when
+ * `newblk` is back in the bitmap and the tree on the medium is what it was,
+ * 0 when a restore write failed and nothing could safely be released. */
+int ext4_blockmap_link_undo(ext4_fs_t *fs, const ext4_inode_t *now,
+                            UINT32 lblk, UINT64 newblk) {
+  UINT32 depth = 0u;
+  UINT32 slots[3];
+  UINT64 old_path[3];
+  UINT64 now_path[3];
+  UINT64 cur;
+  UINT32 d, i, k;
+  UINT32 freed = 0u;
+  int    restored = 1;
+  int    fresh_at = -1;
+
+  if (lblk < 12u) {
+    /* A direct slot lives in the inode, so nothing on the medium changed. */
+    return ext4_free_block(fs, newblk) == 0 ? 1 : 0;
+  }
+  if (blockmap_lblk_path(fs, lblk, &depth, slots) == 0u) {
+    return 0; /* blockmap_link() refuses this block, so it never ran */
+  }
+  for (d = 0u; d < 3u; d++) {
+    old_path[d] = 0u;
+    now_path[d] = 0u;
+  }
+  /* `now` is walked over the medium while it still holds the new pointer
+   * blocks; restore happens only after the shape is known. */
+  cur = ext4_rd32(now->i_block + (12u + depth - 1u) * 4u);
+  for (d = depth; d >= 1u; d--) {
+    now_path[d - 1u] = cur;
+    if (cur == 0u) {
+      break;
+    }
+    if (d > 1u) {
+      if (ext4_blk_read(fs, cur, g_blk) != 0) {
+        restored = 0;
+        break;
+      }
+      cur = ext4_rd32(g_blk + slots[d - 1u] * 4u);
+    }
+  }
+  for (i = 0u; i < g_bms_n && i < depth; i++) {
+    old_path[depth - 1u - i] = g_bms_blk[i];
+  }
+  if (restored != 0) {
+    /* The shallowest block that differs from the snapshot is the root of the
+     * chain blockmap_link() created. */
+    for (k = depth; k >= 1u; k--) {
+      if (now_path[k - 1u] != 0u && now_path[k - 1u] != old_path[k - 1u]) {
+        fresh_at = (int)(k - 1u);
+        break;
+      }
+    }
+    for (i = 0u; i < g_bms_n; i++) {
+      if (ext4_blk_write(fs, g_bms_blk[i], g_bms_buf[i]) != 0) {
+        restored = 0;
+      }
+    }
+  }
+  if (restored == 0) {
+    g_bms_n = 0u;
+    return 0;
+  }
+  if (fresh_at >= 0) {
+    /* The fresh chain owns the new pointers all the way down to and including
+     * the caller's data block. */
+    (void)blockmap_free_tree(fs, now_path[fresh_at], (UINT32)fresh_at + 1u, 0,
+                             &freed);
+  } else {
+    (void)ext4_free_block(fs, newblk);
+  }
+  g_bms_n = 0u;
+  return 1;
 }
 
 /* Walk the twelve direct pointers and the single/double/triple indirect trees

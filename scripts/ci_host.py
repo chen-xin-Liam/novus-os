@@ -101,6 +101,14 @@ OPTIONAL_SHELL = (
     # torn) and the free counters ahead. The write is checked now, the bit,
     # descriptors and counters are rolled back, and the call returns -1.
     "ext4-alloc-rollback-selftest.sh",
+    # Directory growth appended a fresh block, published it in the extent
+    # tree (leaf rewritten in place, promoted/split leaf) or block-map pointer
+    # blocks, and only then wrote the inode with the new i_size / i_blocks.
+    # When that inode write failed the call returned -1 with the new block
+    # (and any fresh leaf or indirect block) still charged in the bitmap and
+    # nothing on the medium describing it. The leaf/pointer blocks are now
+    # snapshotted and restored and the blocks handed back.
+    "ext4-dir-grow-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

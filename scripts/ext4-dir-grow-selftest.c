@@ -149,6 +149,24 @@ int blockmap_link(ext4_fs_t *f, ext4_inode_t *in, UINT32 lblk, UINT64 blk) {
   return -1;
 }
 
+/* The rollback pair dir.c links against for its block-map branch; this
+ * fixture never takes that branch (its inode carries an extent tree). */
+int ext4_blockmap_link_snap(ext4_fs_t *f, const ext4_inode_t *in, UINT32 lblk) {
+  (void)f;
+  (void)in;
+  (void)lblk;
+  return 0;
+}
+
+int ext4_blockmap_link_undo(ext4_fs_t *f, const ext4_inode_t *now, UINT32 lblk,
+                            UINT64 newblk) {
+  (void)f;
+  (void)now;
+  (void)lblk;
+  (void)newblk;
+  return 0;
+}
+
 int ext4_inode_read(ext4_fs_t *f, UINT32 ino, ext4_inode_t *out) {
   (void)f;
   if (ino != DIR_INO) {
