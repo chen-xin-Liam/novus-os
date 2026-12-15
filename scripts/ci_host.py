@@ -28,6 +28,9 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # A directory block caught mid-write: the tail metadata_csum stamps on it
+    # is the only thing that tells a mixture of two versions from one of them.
+    "ext4-dir-torn-selftest.sh",
     # sync() on a real disk is only durable after a cache flush. These two run
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.
