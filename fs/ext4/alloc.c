@@ -58,6 +58,44 @@ static void bitmap_refused(UINT32 leader, int inode_bitmap, const char *verb) {
   kputs("\n");
 }
 
+/* Undo a bitmap edit whose descriptor or superblock write failed.
+ *
+ * The bitmap block is written first so the bit exists before the descriptor
+ * names it, and the descriptor follows carrying the bitmap's new checksum and
+ * the free count. A failure on that second write leaves the on-disk bitmap
+ * carrying a bit its descriptor never checksummed: on a metadata_csum volume
+ * every later alloc or free in the group refuses it as a torn bitmap, so one
+ * lost descriptor write turned the whole group unusable. The old counters and
+ * the old descriptor checksum only exist in memory, so put the bit back to
+ * `old_bit`, restore the copied group descriptors and write the old version of
+ * both back. If one of these writes fails too the medium is beyond saving, but
+ * the first fault is answered with the state the volume had before it. */
+static void undo_bitmap_edit(ext4_fs_t *fs, int inode, UINT32 owner,
+                             UINT32 flex, const ext4_group_t *old_owner,
+                             const ext4_group_t *old_flex, UINT32 old_free,
+                             UINT64 bitmap_blk, UINT8 *bitmap, UINT32 i,
+                             int old_bit) {
+  if (old_bit != 0) {
+    bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
+  } else {
+    bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
+  }
+  if (inode != 0) {
+    fs->free_inodes = old_free;
+  } else {
+    fs->free_blocks = old_free;
+  }
+  fs->groups[owner] = *old_owner;
+  if (flex != owner) {
+    fs->groups[flex] = *old_flex;
+  }
+  (void)ext4_blk_write(fs, bitmap_blk, bitmap);
+  (void)ext4_group_update(fs, owner);
+  if (flex != owner) {
+    (void)ext4_group_update(fs, flex);
+  }
+}
+
 int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
   UINT8 *bitmap = ext4_bitmap_buffer();
   UINT32 g;
@@ -95,6 +133,9 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
     for (i = 0; i < bits; i++) {
       UINT64 blk;
       UINT32 owner;
+      ext4_group_t old_owner;
+      ext4_group_t old_flex;
+      UINT32 old_free;
 
       if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) != 0u) {
         continue; /* already used */
@@ -112,8 +153,12 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
       if (fs->groups[owner].free_blocks == 0u) {
         continue; /* that group is full even though the flex is not */
       }
+      old_owner = fs->groups[owner];
+      old_flex = fs->groups[flex];
+      old_free = fs->free_blocks;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
+        bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
         return -1;
       }
       /* The bitmap belongs to the flex leader's descriptor, so its crc32c
@@ -124,11 +169,13 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
       if (fs->free_blocks > 0u) {
         fs->free_blocks--;
       }
-      (void)ext4_group_update(fs, owner);
-      if (flex != owner) {
-        (void)ext4_group_update(fs, flex);
+      if (ext4_group_update(fs, owner) != 0 ||
+          (flex != owner && ext4_group_update(fs, flex) != 0) ||
+          ext4_sb_store(fs) != 0) {
+        undo_bitmap_edit(fs, 0, owner, flex, &old_owner, &old_flex, old_free,
+                         bitmap_blk, bitmap, i, 0);
+        return -1;
       }
-      (void)ext4_sb_store(fs);
       *out = blk;
       return 0;
     }
@@ -182,18 +229,27 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) == 0u) {
     return -1;
   }
-  bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
-  if (ext4_blk_write(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
-    return -1;
+  {
+    ext4_group_t old_owner = fs->groups[g];
+    ext4_group_t old_flex = fs->groups[flex];
+    UINT32       old_free = fs->free_blocks;
+
+    bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
+    if (ext4_blk_write(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+      bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
+      return -1;
+    }
+    ext4_csum_bitmap_store(fs, flex, 0, bitmap);
+    fs->groups[g].free_blocks++;
+    fs->free_blocks++;
+    if (ext4_group_update(fs, g) != 0 ||
+        (flex != g && ext4_group_update(fs, flex) != 0) ||
+        ext4_sb_store(fs) != 0) {
+      undo_bitmap_edit(fs, 0, g, flex, &old_owner, &old_flex, old_free,
+                       fs->groups[flex].block_bitmap, bitmap, i, 1);
+      return -1;
+    }
   }
-  ext4_csum_bitmap_store(fs, flex, 0, bitmap);
-  fs->groups[g].free_blocks++;
-  fs->free_blocks++;
-  (void)ext4_group_update(fs, g);
-  if (flex != g) {
-    (void)ext4_group_update(fs, flex);
-  }
-  (void)ext4_sb_store(fs);
   return 0;
 }
 
@@ -324,6 +380,9 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
     for (i = 0; i < (UINT32)bits; i++) {
       UINT32 ino;
       UINT32 owner;
+      ext4_group_t old_owner;
+      ext4_group_t old_flex;
+      UINT32 old_free;
 
       if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) != 0u) {
         continue;
@@ -339,8 +398,12 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       if (fs->groups[owner].free_inodes == 0u) {
         continue;
       }
+      old_owner = fs->groups[owner];
+      old_flex = fs->groups[flex];
+      old_free = fs->free_inodes;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
+        bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
         return -1;
       }
       ext4_csum_bitmap_store(fs, flex, 1, bitmap);
@@ -356,11 +419,13 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       if (fs->free_inodes > 0u) {
         fs->free_inodes--;
       }
-      (void)ext4_group_update(fs, owner);
-      if (flex != owner) {
-        (void)ext4_group_update(fs, flex);
+      if (ext4_group_update(fs, owner) != 0 ||
+          (flex != owner && ext4_group_update(fs, flex) != 0) ||
+          ext4_sb_store(fs) != 0) {
+        undo_bitmap_edit(fs, 1, owner, flex, &old_owner, &old_flex, old_free,
+                         bitmap_blk, bitmap, i, 0);
+        return -1;
       }
-      (void)ext4_sb_store(fs);
       *out = ino;
       return 0;
     }
@@ -409,17 +474,26 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   if ((bitmap[i / 8u] & (UINT8)(1u << (i % 8u))) == 0u) {
     return -1;
   }
-  bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
-  if (ext4_blk_write(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
-    return -1;
+  {
+    ext4_group_t old_owner = fs->groups[g];
+    ext4_group_t old_flex = fs->groups[flex];
+    UINT32       old_free = fs->free_inodes;
+
+    bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
+    if (ext4_blk_write(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+      bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
+      return -1;
+    }
+    ext4_csum_bitmap_store(fs, flex, 1, bitmap);
+    fs->groups[g].free_inodes++;
+    fs->free_inodes++;
+    if (ext4_group_update(fs, g) != 0 ||
+        (flex != g && ext4_group_update(fs, flex) != 0) ||
+        ext4_sb_store(fs) != 0) {
+      undo_bitmap_edit(fs, 1, g, flex, &old_owner, &old_flex, old_free,
+                       fs->groups[flex].inode_bitmap, bitmap, i, 1);
+      return -1;
+    }
   }
-  ext4_csum_bitmap_store(fs, flex, 1, bitmap);
-  fs->groups[g].free_inodes++;
-  fs->free_inodes++;
-  (void)ext4_group_update(fs, g);
-  if (flex != g) {
-    (void)ext4_group_update(fs, flex);
-  }
-  (void)ext4_sb_store(fs);
   return 0;
 }

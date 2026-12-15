@@ -95,6 +95,12 @@ OPTIONAL_SHELL = (
     # ".." rewrite and both counts are now written before the names move and
     # rolled back on failure.
     "ext4-rename-dir-fail-selftest.sh",
+    # A failed group descriptor or superblock write during block/inode alloc
+    # and free was cast to void and reported success, leaving the on-disk
+    # bitmap bit disagreeing with its descriptor checksum (group refused as
+    # torn) and the free counters ahead. The write is checked now, the bit,
+    # descriptors and counters are rolled back, and the call returns -1.
+    "ext4-alloc-rollback-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
