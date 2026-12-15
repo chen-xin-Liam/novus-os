@@ -1161,6 +1161,28 @@ const CASES: &[Case] = &[
         src: "def grow():\n    s = ''\n    n = 0\n    while n < 100000:\n        s = s + '0123456789'\n        n = n + 1\n    return n\ntry:\n    print(grow())\nexcept MemoryError:\n    print('oom in call')\nprint('alive')",
         expect: "oom in call\nalive\n",
     },
+
+    /* 第 204 批：默认参数。`def greet(name, punct="!", times=2)` 以前被
+     * parse_function_def_raw() 的签名循环截断 —— 见到 '=' 就 break，随后
+     * expect_punct(')') 失败、名字右移，`times` 变成一个从未绑定的自由名，
+     * 调用时只得到 NameError，而 '=' 之后的字面量根本没人编译。
+     * 现在默认值表达式作为 AST 挂在 FunctionDefNode.defaults 上，由定义处的
+     * 帧求值一次（CPython 语义），PyFunction.defaults 装 tuple，绑定时补缺。 */
+    Case {
+        name: "default_args_basic",
+        src: "def greet(name, punct='!', times=2):\n    out = ''\n    n = 0\n    while n < times:\n        out = out + 'hi ' + name + punct + ' '\n        n = n + 1\n    return out\nprint(greet('ann'))\nprint(greet('cy', '?', 1))\ndef total(a, b=10, c=100):\n    return a + b + c\nprint(total(1))\nprint(total(1, c=5))\nclass Greeter:\n    def __init__(self, who, tail='.'):\n        self.who = who\n        self.tail = tail\n    def say(self, extra='ok'):\n        return self.who + self.tail + extra\nprint(Greeter('dee').say())\nprint(Greeter('eve', '?').say('fine'))",
+        expect: "hi ann! hi ann! \nhi cy? \n111\n16\ndee.ok\neve?fine\n",
+    },
+    Case {
+        name: "default_args_bind_at_def_time",
+        src: "x = 1\ndef f(a=x):\n    return a\nx = 2\nprint(f())\ndef g(v, acc=[]):\n    acc.append(v)\n    return len(acc)\nprint(g(1))\nprint(g(2))\ndef outer(n):\n    def inner(m=n, k=3):\n        return m * k\n    n = 100\n    return inner()\nprint(outer(2))",
+        expect: "1\n1\n2\n6\n",
+    },
+    Case {
+        name: "default_args_missing_required",
+        src: "def f(a, b=2):\n    return a + b\ntry:\n    print(f())\nexcept TypeError:\n    print('missing')\nprint(f(1))",
+        expect: "missing\n3\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

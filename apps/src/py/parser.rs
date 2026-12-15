@@ -324,6 +324,17 @@ impl<'a> Parser<'a> {
                                        core::mem::align_of::<u16>())
             as *mut u16;
 
+        /* `def f(a, b=1)`: one expression per defaulted parameter, all of them
+         * trailing. The expressions are evaluated by the *caller's* frame when
+         * the `def` runs (CPython binds the default once, at definition time),
+         * so they are kept as AST nodes here, not values. */
+        let defaults_arr = self.arena.alloc(max_args as usize * core::mem::size_of::<*mut u8>(),
+                                           core::mem::align_of::<*mut u8>())
+            as *mut *mut u8;
+        let mut ndefaults: u16 = 0;
+        let mut seen_default = false;
+        let mut sig_error = false;
+
         let mut has_vararg = false;
         let mut has_kwarg = false;
         let mut vararg_name: *const u8 = core::ptr::null();
@@ -388,6 +399,26 @@ impl<'a> Parser<'a> {
                             *names_arr.add(nargs as usize) = arg.as_ptr();
                             *lens_arr.add(nargs as usize) = arg.len() as u16;
                         }
+                        /* A default value, if any. `=` is the only operator that
+                         * may follow a parameter name, and match_op compares the
+                         * whole token, so `==` cannot be mistaken for it. */
+                        if self.match_op(b"=") {
+                            let dv = self.parse_expr();
+                            if dv.is_null() {
+                                /* parse_expr already reported the reason; keep
+                                 * the signature usable so the body still
+                                 * compiles and the error is the parse one. */
+                                self.error(b"bad default value");
+                            } else if ndefaults < max_args {
+                                unsafe { *defaults_arr.add(ndefaults as usize) = dv; }
+                                ndefaults += 1;
+                                seen_default = true;
+                            }
+                        } else if seen_default {
+                            /* `def f(a=1, b)` — SyntaxError in CPython too. */
+                            self.error(b"non-default argument follows default argument");
+                            sig_error = true;
+                        }
                         nargs += 1;
                     }
                 }
@@ -433,6 +464,9 @@ impl<'a> Parser<'a> {
             (*node).vararg_len = vararg_len;
             (*node).kwarg_name = kwarg_name;
             (*node).kwarg_len = kwarg_len;
+            (*node).defaults = defaults_arr;
+            (*node).ndefaults = ndefaults;
+            (*node).sig_error = if sig_error { 1 } else { 0 };
         }
         node as *mut u8
     }

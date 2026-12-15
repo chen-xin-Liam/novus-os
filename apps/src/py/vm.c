@@ -1202,22 +1202,36 @@ static PyObject *call_user_function(PyFunction *fn, PyObject **args, uint16_t na
         if (filled & ((uint32_t)1u << (uint16_t)slot)) return call_type_error();
         filled |= (uint32_t)1u << (uint16_t)slot;
     }
-    /* Every parameter needs a value: `def f(a, b)` accepts `f(1, b=2)` and
-     * rejects `f(1)`. */
-    if (nargs < np) {
-        for (uint16_t i = 0; i < np; i++) {
-            if (!(filled & ((uint32_t)1u << i))) return call_type_error();
-        }
+    /* Default values belong to the trailing parameters: entry i of
+     * fn->defaults is the default of parameter (np - ndef) + i. A parameter
+     * before that boundary has no default and must be supplied. */
+    uint16_t ndef = 0;
+    PyObject **dflt = 0;
+    if (fn->defaults && fn->defaults->kind == PY_TUPLE) {
+        ndef = ((PyTuple *)fn->defaults)->len;
+        dflt = ((PyTuple *)fn->defaults)->items;
+        if (ndef > np) ndef = np;
+    }
+    uint16_t first_default = (uint16_t)(np - ndef);
+    /* Every parameter needs a value, either from the call or from its default:
+     * `def f(a, b=2)` accepts `f(1)` and rejects `f()`. */
+    for (uint16_t i = 0; i < np; i++) {
+        if (!(filled & ((uint32_t)1u << i)) && i < first_default) return call_type_error();
     }
 
     PyFrame *f = vm_make_frame(callee, fn->globals, g_default_builtins);
     if (!f) return 0;
     f->closure = fn->closure;   /* cells taken from the defining frame, if any */
-    for (uint16_t i = 0; i < np; i++) f->locals[i] = args[i];
     for (uint16_t k = 0; k < nkw; k++) {
         for (uint16_t i = 0; i < np; i++) {
             if (vn[i] && py_eq(names[k], vn[i])) { f->locals[i] = vals[k]; break; }
         }
+    }
+    /* Positional values after the keywords so a duplicate would be caught by
+     * the `filled` check above rather than silently overwriting. */
+    for (uint16_t i = 0; i < nargs && i < np; i++) f->locals[i] = args[i];
+    for (uint16_t i = 0; i < np; i++) {
+        if (!(filled & ((uint32_t)1u << i))) f->locals[i] = dflt[i - first_default];
     }
     if (has_var) {
         uint16_t extra = (uint16_t)(nargs > np ? nargs - np : 0);
@@ -2757,16 +2771,32 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         }
 
         case OP_MAKE_FUNCTION: {
-            /* stack: [code] → [function]. Used to be handed whatever
+            /* stack: [d0 .. dn-1, code] → [function]. Used to be handed whatever
              * LOAD_CONST produced — for a `def` that was None, so every
-             * function object carried a NULL code pointer. */
+             * function object carried a NULL code pointer. `arg` is the number of
+             * default values pushed under the code object for `def f(a, b=1)`;
+             * they are packed into a tuple so binding can fill a parameter the
+             * call left out. */
             PyObject *code_obj = vm_pop(f);
             if (!code_obj || code_obj->kind != PY_CODE) {
                 vm_raise_builtin(f, "TypeError", 9);
                 break;
             }
+            /* The code object sits on top; the defaults are under it, in
+             * declaration order, so they are popped back-to-front. */
+            PyObject *defaults = 0;
+            if (arg) {
+                PyObject **dv = (PyObject **)py_arena_alloc((uint32_t)arg * 8, 8);
+                if (!dv) { vm_raise_builtin(f, "MemoryError", 11); break; }
+                for (uint16_t i = 0; i < arg; i++) {
+                    dv[(uint16_t)(arg - 1 - i)] = vm_pop(f);
+                }
+                defaults = py_tuple_new(dv, arg);
+                if (!defaults) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            }
             PyObject *func = py_function_new((PyCode *)code_obj, f->globals);
             if (!func) { vm_raise_builtin(f, "MemoryError", 11); break; }
+            ((PyFunction *)func)->defaults = defaults;
             /* Take the cells this body needs from the frame that defines it.
              * Without this a nested def could not see an enclosing local. */
             PyStr *missing = 0;

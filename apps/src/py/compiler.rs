@@ -192,6 +192,12 @@ pub struct Compiler<'a> {
     block_kinds: [u8; MAX_BLOCKS],
 
     pub had_error: bool,
+
+    /// 1 = a `def` in this module has a signature Python would reject as a
+    /// SyntaxError (`def f(a=1, b)`). `compile_module()` then answers NULL so
+    /// the caller reports a compile error; compiling it anyway would bind `b`
+    /// to `a`'s default and run the program with the wrong meaning.
+    bad_signature: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -234,6 +240,7 @@ impl<'a> Compiler<'a> {
             nblocks: 0,
             block_kinds: [BLOCK_EXCEPT; MAX_BLOCKS],
             had_error: false,
+            bad_signature: false,
         }
     }
 
@@ -277,6 +284,7 @@ impl<'a> Compiler<'a> {
             nblocks: 0,
             block_kinds: [BLOCK_EXCEPT; MAX_BLOCKS],
             had_error: false,
+            bad_signature: false,
         };
         c.nblocks = 0;
         c
@@ -307,6 +315,11 @@ impl<'a> Compiler<'a> {
         self.compile_stmts(node);
         self.emit(OP_RETURN_VALUE, 0);
         self.fixup_jumps();
+        if self.bad_signature {
+            /* A `def` whose signature Python rejects (`def f(a=1, b)`). Running
+             * the module anyway would hand `b` the default meant for `a`. */
+            return core::ptr::null_mut();
+        }
         self.build_code_obj()
     }
 
@@ -744,6 +757,7 @@ impl<'a> Compiler<'a> {
             self.had_error = true;
             return ConstVal::None;
         }
+        if sub.bad_signature { self.bad_signature = true; }
         ConstVal::Code(code as *const u8, total)
     }
 
@@ -779,6 +793,7 @@ impl<'a> Compiler<'a> {
             self.had_error = true;
             return ConstVal::None;
         }
+        if sub.bad_signature { self.bad_signature = true; }
         ConstVal::Code(code as *const u8, total)
     }
 
@@ -1198,10 +1213,22 @@ impl<'a> Compiler<'a> {
                      * of making a plain function that ignores `await`. */
                     self.had_error = true;
                 }
+                /* Default parameter values are evaluated here, in the frame that runs
+                 * the `def` — once per definition, exactly as CPython does. They
+                 * are pushed before the code object so MAKE_FUNCTION finds them
+                 * under it (stack: [d0 .. dn-1, code]); its argument says how
+                 * many there are. */
+                let ndef = unsafe { (*fd).ndefaults } as usize;
+                if unsafe { (*fd).sig_error } != 0 { self.bad_signature = true; }
+                for i in 0..ndef {
+                    let de = unsafe { *(*fd).defaults.add(i) };
+                    if de.is_null() { self.had_error = true; continue; }
+                    self.compile_expr(de);
+                }
                 let konst = self.compile_function_body(fd);
                 let idx = self.add_const(konst);
                 self.emit(OP_LOAD_CONST, idx);
-                self.emit(OP_MAKE_FUNCTION, 0);
+                self.emit(OP_MAKE_FUNCTION, ndef as u16);
                 let target = self.mk_id_ptr(unsafe { (*fd).name }, unsafe { (*fd).name_len });
                 self.compile_store(target);
             }

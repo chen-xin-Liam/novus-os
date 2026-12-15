@@ -415,6 +415,17 @@ pub struct FunctionDefNode {
     pub kwarg_name: *const u8,
     pub kwarg_len: u16,
     pub _pad5: u16,
+    /* Default values for trailing parameters: `def f(a, b=1, c=2)` stores two
+     * expressions here and evaluates them in the *defining* frame, which is
+     * what Python does (the default is bound once, at `def` time). Entry i
+     * belongs to parameter nargs - ndefaults + i. */
+    pub defaults: *mut *mut u8,
+    pub ndefaults: u16,
+    /* 1 = the signature is not a legal one (`def f(a=1, b)`). The parser cannot
+     * report it to the user by itself, so the compiler refuses to produce a
+     * code object for the module instead of binding `b` to `a`'s default. */
+    pub sig_error: u8,
+    pub _pad6: u8,
 }
 
 #[repr(C)]

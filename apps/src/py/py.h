@@ -193,6 +193,10 @@ typedef struct {
     PyObject  *globals;      /* PyDict */
     PyObject  *closure;      /* tuple of cell vars, or NULL */
     PyObject  *module;       /* module namespace, or NULL */
+    PyObject  *defaults;     /* PyTuple of default values, or NULL when the
+                              * signature has none. Entry i belongs to
+                              * parameter (nargs - len) + i, i.e. the trailing
+                              * parameters declared as `name=value`. */
     uint16_t   flags;        /* e.g. generator, async */
     uint16_t   _pad;
 } PyFunction;

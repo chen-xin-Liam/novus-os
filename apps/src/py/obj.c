@@ -263,6 +263,7 @@ PyObject *py_function_new(PyCode *code, PyObject *globals) {
     o->globals   = globals;
     o->closure   = 0;
     o->module    = 0;
+    o->defaults  = 0;
     o->flags     = 0;
     return (PyObject *)o;
 }
