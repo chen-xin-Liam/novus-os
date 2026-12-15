@@ -489,6 +489,21 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   if (off >= in.size) {
     return 0;
   }
+  /* A block number is 32 bits in both on-disk layouts and in every helper this
+   * loop calls, so an i_size past block 2^32-1 (a damaged inode, or one the
+   * write path should never have let grow that far) must read as end of file
+   * instead of wrapping onto block 0 and handing the file's first bytes back
+   * at an address they never lived at. */
+  {
+    UINT64 span = (UINT64)0x100000000ull * fs->block_size;
+
+    if (off >= span) {
+      return 0;
+    }
+    if ((UINT64)len > span - off) {
+      len = (UINT32)(span - off);
+    }
+  }
   if (off + len > in.size) {
     len = (UINT32)(in.size - off);
   }
@@ -542,17 +557,33 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   /* A block map has no room for an extent header, so an extent may never be
    * hung off it: ext4_add_extent() would overwrite the direct pointers with an
    * extent tree and turn the inode into something no driver understands. It
-   * does have room for more pointers, and blockmap_add() below grows the map
+   * does have room for more pointers, and blockmap_link() below grows the map
    * through them. What it cannot name is anything past the triple indirect
    * tree, and a write that starts there must fail whole - a partial write that
-   * stopped at the first unnameable block would leave the file half updated. */
+   * stopped at the first unnameable block would leave the file half updated.
+   *
+   * Neither layout can name a block number past 2^32-1: lblk is a UINT32 all
+   * the way down (ext4_map_block, blockmap_link, ext4_add_extent) and so are
+   * ee_block and the extent index entries on disk. Without the shared cap an
+   * extents inode accepted an offset of ((UINT64)1 << 32) * block_size: the
+   * block number wrapped to 0, the payload overwrote the file's first block
+   * and i_size grew to 16 TiB (and the matching read handed block 0 back).
+   * Refuse the whole write when its last block does not fit, so a write that
+   * crosses the cap rejects instead of landing half of itself. */
   blockmap = (ext4_rd16(in.i_block) != EXT4_EXTENT_MAGIC &&
               (ext4_extents_on(fs) == 0 || inode_has_block_map(&in))) ? 1 : 0;
-  if (blockmap != 0 && len != 0u) {
+  if (len != 0u) {
     UINT64 ptrs = fs->block_size / 4u;
     UINT64 limit = 12u + ptrs + ptrs * ptrs + ptrs * ptrs * ptrs;
-    UINT64 last = (off + (UINT64)len - 1u) / fs->block_size;
+    UINT64 last;
 
+    if (off > ~(UINT64)0u - (UINT64)len) {
+      return -1; /* off + len would wrap the 64-bit size */
+    }
+    if (limit > 0x100000000ull) {
+      limit = 0x100000000ull;
+    }
+    last = (off + (UINT64)len - 1u) / fs->block_size;
     if (last >= limit) {
       return -1;
     }

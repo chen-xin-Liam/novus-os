@@ -51,6 +51,12 @@ OPTIONAL_SHELL = (
     # data write left the map naming a block that still held the deleted
     # file's bytes - a short retry then read those bytes back.
     "ext4-blockmap-fail-selftest.sh",
+    # A 64-bit file offset turned into a 32-bit logical block: on an extents
+    # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
+    # file's first block and grew i_size to 16 TiB (and the read side handed
+    # block 0 back at that offset). Writes past block 2^32-1 are refused whole
+    # and reads there are end of file.
+    "ext4-hugeoff-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
