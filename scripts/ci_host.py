@@ -57,6 +57,12 @@ OPTIONAL_SHELL = (
     # block 0 back at that offset). Writes past block 2^32-1 are refused whole
     # and reads there are end of file.
     "ext4-hugeoff-selftest.sh",
+    # Adding an extent to a depth-2 extent tree (inode root -> index node ->
+    # leaf) used to fall into the depth-1 branch and insert an extent record
+    # into the *index* node, overwriting its child pointer while reporting
+    # success. The write path now descends to the leaf, updates it in place
+    # when it has room, and refuses a full leaf or depth > 2 untouched.
+    "ext4-extent-d2-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

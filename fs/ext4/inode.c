@@ -246,6 +246,95 @@ static int ext4_leaf_insert(UINT8 *leaf, UINT32 lblk, UINT32 len,
   return 0;
 }
 
+/* Insert one extent into a depth-2 tree (root in the inode -> index node ->
+ * leaf). The read path has always walked all three levels; the write path
+ * assumed that anything deeper than the inode's own node was a depth-1 tree,
+ * so on a depth-2 inode it read the *index* node into the leaf buffer and
+ * inserted an extent record over its child pointer: the leaf's block number
+ * lost its low bytes (they became ee_len/ee_start_hi), the tree stopped
+ * mapping the file's existing data, and the call still reported success.
+ *
+ * A leaf with room is updated in place, which covers every write until the
+ * leaf fills. Splitting a full leaf would have to insert an index entry into
+ * the middle node (and split that node when it is full too), so that case is
+ * refused with nothing modified; the caller hands its fresh block back. */
+static int extent_insert_depth2(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
+                                const UINT8 *root, UINT32 entries, UINT32 lblk,
+                                UINT32 len, UINT64 phys) {
+  UINT32 leaf_max = (fs->block_size - 12u) / 12u;
+  UINT32 chosen = 0u;
+  UINT32 found = 0u;
+  UINT32 mid_entries;
+  UINT32 i;
+  UINT64 mid_block;
+  UINT64 leaf_block;
+  const UINT8 *e;
+
+  for (i = 0u; i < entries; i++) {
+    e = root + 12u + i * 12u;
+    if (ext4_rd32(e) <= lblk) {
+      chosen = i;
+      found = 1u;
+    }
+  }
+  if (found == 0u) {
+    return -1; /* no root entry covers this logical block */
+  }
+  e = root + 12u + chosen * 12u;
+  mid_block = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
+  if (ext4_blk_read(fs, mid_block, g_blk) != 0) {
+    return -1;
+  }
+  if (ext4_rd16(g_blk) != EXT4_EXTENT_MAGIC || ext4_rd16(g_blk + 6) != 1u) {
+    kputs("[EXT4] extent index node is not depth 1; write refused\n");
+    return -1;
+  }
+  mid_entries = ext4_rd16(g_blk + 2);
+  if (mid_entries == 0u || mid_entries > leaf_max) {
+    return -1;
+  }
+  if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk)) {
+    kputs("[EXT4] extent block checksum mismatch; write refused\n");
+    return -1;
+  }
+  found = 0u;
+  for (i = 0u; i < mid_entries; i++) {
+    e = g_blk + 12u + i * 12u;
+    if (ext4_rd32(e) <= lblk) {
+      chosen = i;
+      found = 1u;
+    }
+  }
+  if (found == 0u) {
+    return -1; /* no index entry covers this logical block */
+  }
+  e = g_blk + 12u + chosen * 12u;
+  leaf_block = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
+  if (ext4_blk_read(fs, leaf_block, g_blk2) != 0) {
+    return -1;
+  }
+  if (ext4_rd16(g_blk2) != EXT4_EXTENT_MAGIC || ext4_rd16(g_blk2 + 6) != 0u ||
+      ext4_rd16(g_blk2 + 2) > leaf_max) {
+    kputs("[EXT4] extent leaf is not depth 0; write refused\n");
+    return -1;
+  }
+  if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk2)) {
+    kputs("[EXT4] extent block checksum mismatch; write refused\n");
+    return -1;
+  }
+  if (ext4_leaf_insert(g_blk2, lblk, len, phys, leaf_max) != 0) {
+    /* Full leaf: nothing has been written, so the caller's block goes back to
+     * the bitmap and the tree stays exactly as it was. */
+    kputs("[EXT4] depth-2 extent leaf is full; write refused\n");
+    return -1;
+  }
+  ext4_csum_extent_block(fs, ino, in->gen, g_blk2);
+  if (ext4_blk_write(fs, leaf_block, g_blk2) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
 /* Add one extent to an inode, growing the tree when the inode's own
  * node runs out of room. */
 int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
@@ -323,6 +412,17 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       memcpy(in->i_block, root, sizeof(root));
       return 0;
     }
+  }
+
+  /* Anything deeper than depth 1 is not a tree this writer grows by splitting:
+   * handle the one case that needs no split (a depth-2 leaf with room), and
+   * refuse the rest before their index nodes can be mistaken for leaves. */
+  if (depth > 2u) {
+    kputs("[EXT4] extent tree deeper than depth 2; write refused\n");
+    return -1;
+  }
+  if (depth == 2u) {
+    return extent_insert_depth2(fs, ino, in, root, entries, lblk, len, phys);
   }
 
   /* Depth 1: the inode holds index entries, each pointing at a leaf. */
