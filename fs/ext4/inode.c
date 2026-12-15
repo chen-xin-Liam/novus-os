@@ -124,8 +124,6 @@ int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
 static int inode_has_block_map(const ext4_inode_t *in);
 static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
                            UINT64 *phys);
-static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
-                        UINT64 *phys);
 int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
 int ext4_extents_on(ext4_fs_t *fs);
 
@@ -576,22 +574,17 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
       goto partial;
     }
     if (rc == 0) {
-      if (blockmap != 0) {
-        if (blockmap_add(fs, &in, lblk, &phys) != 0) {
-          /* Blocks earlier in this write are already in the map: store the
-           * inode so they are not leaked, then report the failure. */
-          goto partial;
-        }
-        mapped_any = 1;
-      } else {
-        /* The block has no space yet: give it one. It is written below and
-         * only enters the inode's map once its data is on the medium, so a
-         * failed block cannot leave a mapping to garbage behind. */
-        if (ext4_alloc_block(fs, &phys) != 0) {
-          goto partial;
-        }
-        fresh_here = 1;
+      /* The block has no space yet: give it one. Whichever layout the inode
+       * uses, the number is taken first and the payload is written straight
+       * into that block, but the block must not enter the file's map until
+       * its data is on the medium. A mapping published ahead of its data
+       * names a block that still holds whatever its previous owner left
+       * there, and a read of the file hands those bytes back as if the
+       * caller had written them. */
+      if (ext4_alloc_block(fs, &phys) != 0) {
+        goto partial;
       }
+      fresh_here = 1;
       memset(g_blk, 0, fs->block_size);
     } else if (ext4_blk_read(fs, phys, g_blk) != 0) {
       goto partial;
@@ -604,11 +597,23 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
       goto partial;
     }
     if (fresh_here != 0) {
-      if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
-        (void)ext4_free_block(fs, phys);
-        goto partial;
+      if (blockmap != 0) {
+        /* A classic map names the block through a direct slot or an indirect
+         * tree, and the tree parts are allocated here. A failure leaves the
+         * pointers this call wrote cleared and the block itself still ours,
+         * so it goes back to the bitmap with the write that failed. */
+        if (blockmap_link(fs, &in, lblk, phys) != 0) {
+          (void)ext4_free_block(fs, phys);
+          goto partial;
+        }
+        mapped_any = 1;
+      } else {
+        if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
+          (void)ext4_free_block(fs, phys);
+          goto partial;
+        }
+        fresh_blocks++;
       }
-      fresh_blocks++;
     }
     done += n;
     changed = 1;
@@ -640,11 +645,12 @@ partial:
    * already on the medium.
    *
    * What is left to answer for is only the blocks that made it into the map:
-   * the extent branch now writes a fresh block first and publishes the extent
-   * after the data is on the medium, and frees the block when either step
-   * fails, so a failure on the very first block leaves the volume exactly as
-   * it was and -1 is literally true. What it cannot take back is a block the
-   * blockmap grew earlier in this same call; those are recorded below. */
+   * both branches now write a fresh block first and publish it - as an extent
+   * or through the classic map - only after the data is on the medium, and
+   * free the block when either step fails, so a failure on the very first
+   * block leaves the volume exactly as it was and -1 is literally true. What
+   * it cannot take back is a block published earlier in this same call; those
+   * are recorded below. */
   if (done != 0u && off + done > in.size) {
     in.size = off + done;
   }
@@ -1035,14 +1041,9 @@ fail:
   return -1;
 }
 
-/* Give `lblk` a fresh block and name it in the map. */
-static int blockmap_add(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
-                        UINT64 *phys) {
-  return blockmap_hook(fs, in, lblk, 0u, phys);
-}
-
 /* Name a block the caller already allocated and filled, which is how a
- * directory block joins the map. */
+ * directory block joins the map - and how a file write publishes a data block
+ * only once its payload is on the medium. */
 int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk) {
   UINT64 ignored = 0;
 

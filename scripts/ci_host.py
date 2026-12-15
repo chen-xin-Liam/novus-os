@@ -46,6 +46,11 @@ OPTIONAL_SHELL = (
     # where the extent branch used to return -1 and leave the allocation in
     # the bitmap with nothing pointing at it.
     "ext4-write-fail-selftest.sh",
+    # The same failure, on a volume without the extents feature: the classic
+    # block map used to publish the pointer before the data arrived, so a lost
+    # data write left the map naming a block that still held the deleted
+    # file's bytes - a short retry then read those bytes back.
+    "ext4-blockmap-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
