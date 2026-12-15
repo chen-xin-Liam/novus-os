@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+from tempdir_util import CleanTempDir, make_absent
 import time
 import zlib
 
@@ -380,7 +381,7 @@ def main() -> None:
     # Fail before starting a guest rather than attach to someone else's VNC.
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 5900 + args.vnc_display))
-    with tempfile.TemporaryDirectory(prefix="novus-smoke-") as work:
+    with CleanTempDir(prefix="novus-smoke-") as work:
         workdir = Path(work)
         varcopy = workdir / "vars.fd"
         shutil.copyfile(variables, varcopy)
@@ -410,7 +411,12 @@ def main() -> None:
         environment = dict(os.environ, TMPDIR=str(workdir), TEMP=str(workdir), TMP=str(workdir))
         serial = args.output / "serial.log"
         serial.write_text("", encoding="ascii")
-        (args.output / "result.json").unlink(missing_ok=True)
+        # A stale result.json that survives the "delete" would be read back as
+        # this run's verdict, so treat the removal as failed unless the name is
+        # really gone (make_absent renames it away when the platform won't).
+        if not make_absent(args.output / "result.json"):
+            print("cannot clear stale result.json", file=sys.stderr)
+            return 1
         with (args.output / "stderr.log").open("w") as stderr:
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr,
                                        env=environment)

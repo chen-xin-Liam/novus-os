@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from tempdir_util import CleanTempDir
 import unittest
 
 
@@ -17,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 
 class IsoSystemImageTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp = CleanTempDir()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         scripts = root / 'scripts'

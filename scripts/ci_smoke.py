@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from tempdir_util import CleanTempDir
 import time
 from pathlib import Path
 
@@ -168,7 +169,7 @@ def main() -> int:
     qemu_rc: int | None = None
     started = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="novus-ci-smoke-") as work:
+    with CleanTempDir(prefix="novus-ci-smoke-") as work:
         varcopy = Path(work) / "vars.fd"
         shutil.copyfile(variables, varcopy)
         command = [

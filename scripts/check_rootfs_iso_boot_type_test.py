@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from tempdir_util import CleanTempDir
 import unittest
 
 
@@ -13,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 
 class IsoBootFileTypeTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.temp = CleanTempDir()
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         scripts = root / 'scripts'
