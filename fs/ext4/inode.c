@@ -880,9 +880,22 @@ static int extent_node_ok(const ext4_fs_t *fs, const UINT8 *node,
          ext4_rd16(node + 2) <= max_entries;
 }
 
+/* A refused release (a failed bitmap write, or a bit the allocator already
+ * found clear) is remembered in *free_failed. The walk keeps going so the
+ * remaining runs and tree blocks are still handed back, and the caller turns
+ * the flag into a -1: the old code dropped ext4_free_block()'s answer on the
+ * floor, so truncate reported success with a block nobody owned and nobody
+ * could get back. */
+static void extent_free_failed(int *free_failed) {
+  if (free_failed != NULL) {
+    *free_failed = 1;
+  }
+}
+
 /* Free every data block a leaf node describes. With dry_run the runs are only
  * validated, which is what lets a refusal happen before anything is freed. */
-static int extent_free_leaf(ext4_fs_t *fs, const UINT8 *leaf, int dry_run) {
+static int extent_free_leaf(ext4_fs_t *fs, const UINT8 *leaf, int dry_run,
+                            int *free_failed) {
   UINT32 entries = ext4_rd16(leaf + 2);
   UINT32 i;
 
@@ -902,13 +915,16 @@ static int extent_free_leaf(ext4_fs_t *fs, const UINT8 *leaf, int dry_run) {
       continue;
     }
     for (j = 0; j < len; j++) {
-      (void)ext4_free_block(fs, start + j);
+      if (ext4_free_block(fs, start + j) != 0) {
+        extent_free_failed(free_failed);
+      }
     }
   }
   return 0;
 }
 
-static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
+static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run,
+                       int *free_failed) {
   UINT32 depth = ext4_rd16(root + 6);
   UINT32 entries = ext4_rd16(root + 2);
   UINT32 max_entries = (fs->block_size - 12u) / 12u;
@@ -919,7 +935,7 @@ static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
     return -1;
   }
   if (depth == 0u) {
-    return extent_free_leaf(fs, root, dry_run);
+    return extent_free_leaf(fs, root, dry_run, free_failed);
   }
   for (i = 0; i < entries; i++) {
     const UINT8 *e = root + 12u + i * 12u;
@@ -930,11 +946,13 @@ static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
     }
     if (depth == 1u) {
       if (!extent_node_ok(fs, g_blk, 0u, max_entries) ||
-          extent_free_leaf(fs, g_blk, dry_run) != 0) {
+          extent_free_leaf(fs, g_blk, dry_run, free_failed) != 0) {
         return -1;
       }
       if (!dry_run) {
-        (void)ext4_free_block(fs, child);
+        if (ext4_free_block(fs, child) != 0) {
+          extent_free_failed(free_failed);
+        }
       }
       continue;
     }
@@ -951,15 +969,19 @@ static int extent_walk(ext4_fs_t *fs, const UINT8 *root, int dry_run) {
 
         if (ext4_blk_read(fs, leaf, g_blk2) != 0 ||
             !extent_node_ok(fs, g_blk2, 0u, max_entries) ||
-            extent_free_leaf(fs, g_blk2, dry_run) != 0) {
+            extent_free_leaf(fs, g_blk2, dry_run, free_failed) != 0) {
           return -1;
         }
         if (!dry_run) {
-          (void)ext4_free_block(fs, leaf);
+          if (ext4_free_block(fs, leaf) != 0) {
+            extent_free_failed(free_failed);
+          }
         }
       }
       if (!dry_run) {
-        (void)ext4_free_block(fs, child);
+        if (ext4_free_block(fs, child) != 0) {
+          extent_free_failed(free_failed);
+        }
       }
     }
   }
@@ -1513,7 +1535,11 @@ int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
      * code uses decides whether the whole thing is releasable. */
     return blockmap_walk(fs, &in, 1, &freed) == 0;
   }
-  return extent_walk(fs, root, 1) == 0;
+  {
+    int ignored = 0;
+
+    return extent_walk(fs, root, 1, &ignored) == 0;
+  }
 }
 
 /* Free every data block of an inode and reset its extent tree. */
@@ -1569,22 +1595,37 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   }
   /* Validate the whole tree first: refusing halfway would leave the inode
    * pointing at blocks that are already back in the bitmap. */
-  if (extent_walk(fs, node, 1) != 0) {
-    return -1;
+  {
+    int free_failed = 0;
+
+    if (extent_walk(fs, node, 1, &free_failed) != 0) {
+      return -1;
+    }
+    /* Commit the cleared inode before freeing anything; see the block-map
+     * branch above for why the bitmap must not run ahead of the inode. */
+    in.size = 0;
+    in.blocks = 0;
+    memset(in.i_block, 0, sizeof(in.i_block));
+    if (ext4_inode_write(fs, ino, &in) != 0) {
+      return -1;
+    }
+    free_failed = 0;
+    if (extent_walk(fs, node, 0, &free_failed) != 0) {
+      kputs("[EXT4] inode ");
+      kputs_dec(ino);
+      kputs(" extent tree release failed after inode clear\n");
+      return -1;
+    }
+    if (free_failed != 0) {
+      /* The inode no longer names these blocks, but the allocator refused at
+       * least one of them (a failed bitmap write, or a bit already clear), so
+       * those blocks are stranded until an fsck. Saying -1 is the only way the
+       * caller learns the release was incomplete. */
+      kputs("[EXT4] inode ");
+      kputs_dec(ino);
+      kputs(" extent release: allocator refused a block\n");
+      return -1;
+    }
+    return 0;
   }
-  /* Commit the cleared inode before freeing anything; see the block-map
-   * branch above for why the bitmap must not run ahead of the inode. */
-  in.size = 0;
-  in.blocks = 0;
-  memset(in.i_block, 0, sizeof(in.i_block));
-  if (ext4_inode_write(fs, ino, &in) != 0) {
-    return -1;
-  }
-  if (extent_walk(fs, node, 0) != 0) {
-    kputs("[EXT4] inode ");
-    kputs_dec(ino);
-    kputs(" extent tree release failed after inode clear\n");
-    return -1;
-  }
-  return 0;
 }

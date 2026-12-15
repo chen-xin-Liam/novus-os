@@ -82,6 +82,12 @@ OPTIONAL_SHELL = (
     # The inode write is now the commit point: on failure nothing is released
     # and the file is intact, checked for depth-0 and depth-1 extent trees.
     "ext4-trunc-fail-selftest.sh",
+    # ext4_inode_truncate() dropped ext4_free_block()'s answer while walking the
+    # extent tree: a refused release (failed bitmap write) leaked the block and
+    # still returned 0. A refusal is now recorded while the walk keeps freeing
+    # the rest, and truncate returns -1, for depth-0 data, a depth-1 leaf and
+    # data blocks inside a depth-1 tree.
+    "ext4-trunc-free-fail-selftest.sh",
     # mkdir/unlink cast the parent's link-count write and the group's
     # used_dirs write to void: a failed inode-table write still returned a live
     # subdirectory with the parent under-linked, or removed a name while the
