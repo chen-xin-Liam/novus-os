@@ -1564,6 +1564,34 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            /* `a if cond else b`. The parser encodes it as an IfNode whose
+             * body/orelse slots hold *expressions*, so this arm must leave
+             * exactly one value on the stack. It used to fall into the `_ => {}`
+             * catch-all and emit nothing at all: `print(x if c else y)` printed
+             * nothing and `z = a if c else b` left z unbound, with no error to
+             * point at the statement. */
+            AstKind::If => {
+                let i = node as *const IfNode;
+                self.compile_expr((*i).cond);
+                let jump_false = self.emit_placeholder_jump(OP_POP_JUMP_IF_FALSE);
+                if (*i).nbody > 0 {
+                    self.compile_expr(unsafe { *(*i).body });
+                } else {
+                    let idx = self.add_const(ConstVal::None);
+                    self.emit(OP_LOAD_CONST, idx);
+                }
+                let jump_end = self.emit_placeholder_jump(OP_JUMP_ABSOLUTE);
+                let false_at = self.pc();
+                self.backpatch(jump_false, false_at);
+                if (*i).nor > 0 {
+                    self.compile_expr(unsafe { *(*i).orelse });
+                } else {
+                    let idx = self.add_const(ConstVal::None);
+                    self.emit(OP_LOAD_CONST, idx);
+                }
+                let end = self.pc();
+                self.backpatch(jump_end, end);
+            }
             AstKind::Call => {
                 let c = node as *const CallNode;
                 self.compile_expr((*c).func);

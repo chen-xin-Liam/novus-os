@@ -193,14 +193,14 @@ static int fmt_float(char *buf, double d) {
         buf[0] = '-'; buf[1] = 'i'; buf[2] = 'n'; buf[3] = 'f'; return 4;
     }
     int64_t ip = (int64_t)d;
-    if (d < 0 && ip == 0) buf[n++] = '-';
-    n += fmt_int(buf + n, ip);
     double frac = d - (double)ip;
     if (frac < 0) frac = -frac;
-    char fb[8];
+    char fb[10];
     int fn = 0;
-    fb[fn++] = '.';
-    for (int i = 0; i < 6; i++) {
+    /* Seven digits, then the seventh rounds into the sixth. Truncating instead
+     * printed round(2.567, 2) as "2.569999" (the stored double is
+     * 2.56999999999999984) — the value was right, the text looked broken. */
+    for (int i = 0; i < 7; i++) {
         frac *= 10.0;
         int digit = (int)frac;
         if (digit < 0) digit = 0;
@@ -208,8 +208,17 @@ static int fmt_float(char *buf, double d) {
         fb[fn++] = (char)('0' + digit);
         frac -= (double)digit;
     }
-    while (fn > 1 && fb[fn - 1] == '0') fn--;
-    if (fn == 1) fb[fn++] = '0';
+    if (fb[6] >= '5') {
+        int i = 5;
+        while (i >= 0 && fb[i] == '9') { fb[i] = '0'; i--; }
+        if (i >= 0) fb[i]++;
+        else ip += (ip < 0 ? -1 : 1);          /* carry into the integer part */
+    }
+    if (d < 0 && ip == 0) buf[n++] = '-';
+    n += fmt_int(buf + n, ip);
+    fn = 6;                                     /* 6 decimals kept */
+    while (fn > 1 && fb[fn - 1] == '0') fn--;   /* trim, but keep one digit */
+    buf[n++] = '.';
     for (int i = 0; i < fn; i++) buf[n++] = fb[i];
     return n;
 }
@@ -328,6 +337,7 @@ static const char *bm_method_name(uint16_t meth) {
     case PYBM_STR_ENDSWITH:    return "endswith";
     case PYBM_STR_JOIN:        return "join";
     case PYBM_STR_FIND:        return "find";
+    case PYBM_STR_INDEX:       return "index";
     case PYBM_STR_COUNT:       return "count";
     case PYBM_STR_ISDIGIT:     return "isdigit";
     case PYBM_STR_ISALPHA:     return "isalpha";
@@ -787,12 +797,98 @@ static PyObject *bi_print_kw(PyObject **args, uint16_t nargs,
     return py_none();
 }
 
+/* bm_error/bm_int/bm_is_space are defined further down; the builtins above
+ * them need to report real errors instead of answering 0. */
+static PyObject *bm_error(const char *name, uint16_t len);
+static int bm_int(PyObject *o, int64_t *out);
+static int bm_is_space(uint8_t c);
+
 static PyObject *bi_len(PyObject *args, uint16_t nargs) {
     (void)nargs;
     PyObject *a = ((PyObject **)args)[0];
     int64_t out = 0;
     if (a && py_len(a, &out) == 0) return py_int_new(out);
     return py_int_new(0);
+}
+
+static int bm_is_space(uint8_t c);
+
+/* Parse a decimal integer out of a str. Returns 0 and fills *out on success,
+ * -1 when the text is not a number. The old code read digits until the first
+ * non-digit and ignored everything else, so int("abc") was 0, int("12abc")
+ * was 12 and int(" 42 ") was 0 — three wrong answers with no error. */
+static int parse_int_str(const uint8_t *p, uint16_t len, int64_t *out) {
+    uint16_t i = 0;
+    while (i < len && bm_is_space(p[i])) i++;
+    int neg = 0;
+    if (i < len && (p[i] == '+' || p[i] == '-')) { neg = (p[i] == '-'); i++; }
+    if (i >= len) return -1;
+    int64_t v = 0;
+    int any = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9') {
+        int d = p[i] - '0';
+        if (v > (INT64_MAX - d) / 10) return -1;      /* does not fit int64 */
+        v = v * 10 + d;
+        any = 1;
+        i++;
+    }
+    if (!any) return -1;
+    while (i < len && bm_is_space(p[i])) i++;
+    if (i != len) return -1;                          /* trailing junk */
+    *out = neg ? -v : v;
+    return 0;
+}
+
+static double parse_pow10(int e) {
+    double r = 1.0;
+    while (e > 0) { r *= 10.0; e--; }
+    while (e < 0) { r /= 10.0; e++; }
+    return r;
+}
+
+/* Parse a decimal float out of a str: [+-]digits[.digits][e[+-]digits], with
+ * surrounding blanks allowed. float("1.5") used to be 0.0 because only int and
+ * bool arguments were looked at. */
+static int parse_float_str(const uint8_t *p, uint16_t len, double *out) {
+    uint16_t i = 0;
+    while (i < len && bm_is_space(p[i])) i++;
+    int neg = 0;
+    if (i < len && (p[i] == '+' || p[i] == '-')) { neg = (p[i] == '-'); i++; }
+    double v = 0.0;
+    int any = 0, fracdigits = 0;
+    while (i < len && p[i] >= '0' && p[i] <= '9') { v = v * 10.0 + (p[i] - '0'); any = 1; i++; }
+    if (i < len && p[i] == '.') {
+        i++;
+        while (i < len && p[i] >= '0' && p[i] <= '9') {
+            v = v * 10.0 + (p[i] - '0');
+            fracdigits++;
+            any = 1;
+            i++;
+        }
+    }
+    if (!any) return -1;
+    int expn = 0;
+    if (i < len && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        int esign = 1;
+        if (i < len && (p[i] == '+' || p[i] == '-')) { esign = (p[i] == '-') ? -1 : 1; i++; }
+        int ev = 0, ed = 0;
+        while (i < len && p[i] >= '0' && p[i] <= '9') {
+            if (ev < 100000) ev = ev * 10 + (p[i] - '0');
+            ed = 1;
+            i++;
+        }
+        if (!ed) return -1;
+        expn = esign * ev;
+    }
+    while (i < len && bm_is_space(p[i])) i++;
+    if (i != len) return -1;
+    expn -= fracdigits;
+    if (expn > 400) expn = 400;
+    else if (expn < -400) expn = -400;
+    v *= parse_pow10(expn);
+    *out = neg ? -v : v;
+    return 0;
 }
 
 static PyObject *bi_int(PyObject *args, uint16_t nargs) {
@@ -803,28 +899,28 @@ static PyObject *bi_int(PyObject *args, uint16_t nargs) {
     if (a->kind == PY_FLOAT) return py_int_new((int64_t)((PyFloat *)a)->value);
     if (a->kind == PY_BOOL)  return py_int_new(a == PY_TRUE_OBJ ? 1 : 0);
     if (a->kind == PY_STR) {
-        /* very lenient parse */
         PyStr *s = (PyStr *)a;
-        int64_t v = 0; int neg = 0;
-        uint16_t i = 0;
-        if (s->data[0] == '-') { neg = 1; i++; }
-        for (; i < s->len; i++) {
-            if (s->data[i] >= '0' && s->data[i] <= '9')
-                v = v * 10 + (s->data[i] - '0');
-            else break;
-        }
-        return py_int_new(neg ? -v : v);
+        int64_t v = 0;
+        if (parse_int_str(s->data, s->len, &v) < 0) return bm_error("ValueError", 10);
+        return py_int_new(v);
     }
-    return py_int_new(0);
+    return bm_error("TypeError", 9);
 }
 
 static PyObject *bi_float(PyObject *args, uint16_t nargs) {
     (void)nargs;
     PyObject *a = ((PyObject **)args)[0];
     if (!a) return py_float_new(0.0);
+    if (a->kind == PY_FLOAT) return a;
     if (a->kind == PY_INT)  return py_float_new((double)((PyInt *)a)->value);
     if (a->kind == PY_BOOL) return py_float_new(a == PY_TRUE_OBJ ? 1.0 : 0.0);
-    return py_float_new(0.0);
+    if (a->kind == PY_STR) {
+        PyStr *s = (PyStr *)a;
+        double v = 0.0;
+        if (parse_float_str(s->data, s->len, &v) < 0) return bm_error("ValueError", 10);
+        return py_float_new(v);
+    }
+    return bm_error("TypeError", 9);
 }
 
 static PyObject *bi_bool(PyObject *args, uint16_t nargs) {
@@ -844,43 +940,91 @@ static PyObject *bi_str(PyObject *args, uint16_t nargs) {
     return py_str_new(buf, (uint16_t)b.len);
 }
 
-static PyObject *bi_list(PyObject *args, uint16_t nargs) {
-    PyList *l = (PyList *)py_list_new();
-    if (nargs > 0 && args) {
-        PyObject *a = ((PyObject **)args)[0];
-        if (a && a->kind == PY_LIST) {
-            PyList *src = (PyList *)a;
-            for (uint16_t i = 0; i < src->len; i++)
-                py_list_append(l, src->items[i]);
-        } else if (a && a->kind == PY_TUPLE) {
-            PyTuple *src = (PyTuple *)a;
-            for (uint16_t i = 0; i < src->len; i++)
-                py_list_append(l, src->items[i]);
-        }
+/* Every element of any iterable, in iteration order. Returns NULL when the
+ * argument is not iterable at all, which the callers turn into TypeError.
+ *
+ * list()/tuple() used to unpack only list and tuple, so `list("abc")` and
+ * `list({1: 2})` came back empty instead of iterating — an empty result that
+ * looked like an empty input. */
+static PyList *bi_materialize(PyObject *a) {
+    PyObject *it = a ? py_iter_new(a) : 0;
+    if (!it) return 0;
+    PyList *out = (PyList *)py_list_new();
+    if (!out) return 0;
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0) {
+        if (py_list_append(out, v) < 0) return 0;
     }
+    return out;
+}
+
+static PyObject *bi_list(PyObject *args, uint16_t nargs) {
+    if (!args || nargs == 0) return py_list_new();
+    PyList *l = bi_materialize(((PyObject **)args)[0]);
+    if (!l) return bm_error("TypeError", 9);
     return (PyObject *)l;
 }
 
 static PyObject *bi_tuple(PyObject *args, uint16_t nargs) {
-    if (nargs > 0 && args) {
-        PyObject *a = ((PyObject **)args)[0];
-        if (a && a->kind == PY_LIST) {
-            PyList *src = (PyList *)a;
-            return py_tuple_new(src->items, src->len);
-        }
-        if (a && a->kind == PY_TUPLE) return a;
-    }
-    return py_tuple_new(NULL, 0);
+    if (!args || nargs == 0) return py_tuple_new(NULL, 0);
+    PyObject *a = ((PyObject **)args)[0];
+    if (a && a->kind == PY_TUPLE) return a;   /* CPython returns the same object */
+    PyList *l = bi_materialize(a);
+    if (!l) return bm_error("TypeError", 9);
+    if (l->len == 0) return py_tuple_new(NULL, 0);
+    PyObject **items = (PyObject **)py_arena_alloc((uint32_t)l->len * 8, 8);
+    if (!items) return bm_error("MemoryError", 11);
+    for (uint16_t i = 0; i < l->len; i++) items[i] = l->items[i];
+    return py_tuple_new(items, l->len);
 }
 
 static PyObject *bi_dict(PyObject *args, uint16_t nargs) {
-    (void)nargs;
-    return py_dict_new();
+    PyObject *d = py_dict_new();
+    if (!d) return bm_error("MemoryError", 11);
+    if (!args || nargs == 0) return d;
+    PyObject *a = ((PyObject **)args)[0];
+    /* dict(other) copies a mapping; any other iterable is read as (key, value)
+     * pairs, like CPython. */
+    if (a && a->kind == PY_DICT) {
+        PyDict *src = (PyDict *)a;
+        uint16_t cnt = py_dict_len(src);
+        for (uint16_t i = 0; i < cnt; i++) {
+            PyObject *k = py_dict_key_at(src, i);
+            if (!k) continue;
+            if (py_dict_set((PyDict *)d, k, py_dict_get(src, k)) < 0)
+                return bm_error("MemoryError", 11);
+        }
+        return d;
+    }
+    PyList *l = bi_materialize(a);
+    if (!l) return bm_error("TypeError", 9);
+    for (uint16_t i = 0; i < l->len; i++) {
+        PyObject *pair = l->items[i];
+        PyObject *k = 0, *v = 0;
+        if (pair && pair->kind == PY_LIST && ((PyList *)pair)->len == 2) {
+            k = ((PyList *)pair)->items[0]; v = ((PyList *)pair)->items[1];
+        } else if (pair && pair->kind == PY_TUPLE && ((PyTuple *)pair)->len == 2) {
+            k = ((PyTuple *)pair)->items[0]; v = ((PyTuple *)pair)->items[1];
+        } else {
+            return bm_error("ValueError", 10);
+        }
+        if (py_dict_set((PyDict *)d, k, v) < 0) return bm_error("MemoryError", 11);
+    }
+    return d;
 }
 
 static PyObject *bi_set(PyObject *args, uint16_t nargs) {
-    (void)nargs;
-    return py_set_new();
+    PyObject *s = py_set_new();
+    if (!s) return bm_error("MemoryError", 11);
+    if (!args || nargs == 0) return s;
+    /* set([1, 2, 2]) was an empty set: the argument was dropped entirely. */
+    PyList *l = bi_materialize(((PyObject **)args)[0]);
+    if (!l) return bm_error("TypeError", 9);
+    for (uint16_t i = 0; i < l->len; i++) {
+        if (py_dict_set((PyDict *)s, l->items[i], 0) < 0)
+            return bm_error("MemoryError", 11);
+    }
+    return s;
 }
 
 static PyObject *bi_range(PyObject *args, uint16_t nargs) {
@@ -908,8 +1052,12 @@ static PyObject *bi_range(PyObject *args, uint16_t nargs) {
     } else {
         if (stop < start) count = (start - stop - 1) / (-step) + 1;
     }
-    if (count > 4096) count = 4096; /* safety */
+    /* `range(5000)` used to be cut down to 4096 elements silently, so len()
+     * and every loop bound came out short with nothing to show for it. The
+     * arena cannot hold an unbounded range, so refuse loudly instead. */
+    if (count > 4096) return bm_error("MemoryError", 11);
     PyObject **items = (PyObject **)py_arena_alloc((uint32_t)(count * sizeof(PyObject *)), 8);
+    if (count > 0 && !items) return bm_error("MemoryError", 11);
     for (int64_t i = 0; i < count; i++) {
         items[i] = py_int_new(start + i * step);
     }
@@ -930,56 +1078,125 @@ static PyObject *bi_abs(PyObject *args, uint16_t nargs) {
     return a;
 }
 
-static PyObject *bi_max(PyObject *args, uint16_t nargs) {
-    if (nargs == 0) return py_none();
-    PyObject *best = ((PyObject **)args)[0];
+/* max()/min(): with two or more arguments the answer is one of the arguments,
+ * with exactly one argument that argument is an iterable to walk. The old
+ * code always compared the arguments, so `max(nums)` returned the list itself
+ * (`16 [2, 5, 9] [2, 5, 9]` for sum/max/min) instead of its largest element. */
+static PyObject *bi_extreme(PyObject *args, uint16_t nargs, int want_max) {
+    if (!args || nargs == 0) return bm_error("TypeError", 9);
+    PyObject **argv = (PyObject **)args;
+    if (nargs == 1) {
+        PyObject *it = py_iter_new(argv[0]);
+        if (!it) return bm_error("TypeError", 9);   /* not iterable */
+        PyObject *best = 0, *v;
+        while ((v = py_iter_next(it)) != 0) {
+            if (!best) { best = v; continue; }
+            int c = py_cmp(v, best);
+            if (want_max ? (c > 0) : (c < 0)) best = v;
+        }
+        if (!best) return bm_error("ValueError", 10);   /* empty sequence */
+        return best;
+    }
+    PyObject *best = argv[0];
     for (uint16_t i = 1; i < nargs; i++) {
-        PyObject *cand = ((PyObject **)args)[i];
-        if (py_cmp(best, cand) < 0) best = cand;
+        int c = py_cmp(argv[i], best);
+        if (want_max ? (c > 0) : (c < 0)) best = argv[i];
     }
     return best;
+}
+
+static PyObject *bi_max(PyObject *args, uint16_t nargs) {
+    return bi_extreme(args, nargs, 1);
 }
 
 static PyObject *bi_min(PyObject *args, uint16_t nargs) {
-    if (nargs == 0) return py_none();
-    PyObject *best = ((PyObject **)args)[0];
-    for (uint16_t i = 1; i < nargs; i++) {
-        PyObject *cand = ((PyObject **)args)[i];
-        if (py_cmp(best, cand) > 0) best = cand;
-    }
-    return best;
+    return bi_extreme(args, nargs, 0);
 }
 
+/* sum(iterable[, start]). The old loop only added PY_INT elements and dropped
+ * everything else, so `sum([1.5, 2.5])` was 2 and `sum(["a"])` was 0 without
+ * a word. Non-numbers are a TypeError, like CPython; floats accumulate as
+ * floats and the start value is honoured. */
 static PyObject *bi_sum(PyObject *args, uint16_t nargs) {
-    (void)nargs;
-    PyObject *iter = ((PyObject **)args)[0];
-    if (!iter) return py_int_new(0);
-    int64_t s = 0;
-    if (iter->kind == PY_LIST) {
-        PyList *l = (PyList *)iter;
-        for (uint16_t i = 0; i < l->len; i++) {
-            if (l->items[i] && l->items[i]->kind == PY_INT)
-                s += ((PyInt *)l->items[i])->value;
-        }
-    } else if (iter->kind == PY_TUPLE) {
-        PyTuple *t = (PyTuple *)iter;
-        for (uint16_t i = 0; i < t->len; i++) {
-            if (t->items[i] && t->items[i]->kind == PY_INT)
-                s += ((PyInt *)t->items[i])->value;
-        }
+    if (!args || nargs < 1) return bm_error("TypeError", 9);
+    PyObject *it = py_iter_new(((PyObject **)args)[0]);
+    if (!it) return bm_error("TypeError", 9);
+    PyObject *acc = (nargs >= 2) ? ((PyObject **)args)[1] : py_int_new(0);
+    if (!acc) return bm_error("TypeError", 9);
+    /* CPython explicitly refuses str here: sum() is not a join. */
+    if (acc->kind == PY_STR || acc->kind == PY_LIST || acc->kind == PY_TUPLE)
+        return bm_error("TypeError", 9);
+    PyObject *v;
+    while ((v = py_iter_next(it)) != 0) {
+        if (!v) return bm_error("TypeError", 9);
+        if (v->kind == PY_BOOL)
+            v = py_int_new(v == PY_TRUE_OBJ ? 1 : 0);
+        if (v->kind != PY_INT && v->kind != PY_FLOAT) return bm_error("TypeError", 9);
+        PyObject *n = py_add(acc, v);
+        if (!n) return bm_error("MemoryError", 11);
+        acc = n;
     }
-    return py_int_new(s);
+    return acc;
+}
+
+/* Round half to even, like CPython's round(). There is no libm on this target,
+ * so the fraction comes out of the int64 conversion instead of floor()/rint().
+ * The old code rounded halves away from zero and ignored ndigits entirely:
+ * round(2.5) was 3 (CPython 2) and round(2.567, 2) was 3 (CPython 2.57). */
+static double bi_round_half_even(double v) {
+    if (v != v) return v;                          /* NaN passes through */
+    double mag = v < 0 ? -v : v;
+    if (mag >= 4503599627370496.0) return v;       /* 2^52: already integral */
+    int64_t i = (int64_t)mag;                      /* truncates toward zero */
+    double frac = mag - (double)i;
+    int64_t r;
+    if (frac > 0.5) r = i + 1;
+    else if (frac < 0.5) r = i;
+    else r = (i & 1) ? i + 1 : i;                  /* tie -> nearest even */
+    return v < 0 ? -(double)r : (double)r;
 }
 
 static PyObject *bi_round(PyObject *args, uint16_t nargs) {
-    (void)nargs;
+    if (!args || nargs < 1) return bm_error("TypeError", 9);
     PyObject *a = ((PyObject **)args)[0];
-    if (a && a->kind == PY_FLOAT) {
-        double v = ((PyFloat *)a)->value;
-        int64_t r = (int64_t)(v < 0 ? v - 0.5 : v + 0.5);
-        return py_int_new(r);
+    if (!a) return bm_error("TypeError", 9);
+    int have_nd = 0;
+    int64_t nd = 0;
+    if (nargs >= 2) {
+        if (!bm_int(((PyObject **)args)[1], &nd)) return bm_error("TypeError", 9);
+        have_nd = 1;
     }
-    return a;
+    if (a->kind == PY_BOOL) return py_int_new(a == PY_TRUE_OBJ ? 1 : 0);
+    if (a->kind == PY_INT) {
+        int64_t v = ((PyInt *)a)->value;
+        if (!have_nd || nd >= 0) return py_int_new(v);   /* already integral */
+        if (nd <= -19) return py_int_new(0);             /* coarser than int64 */
+        int64_t p = 1;
+        for (int64_t k = 0; k < -nd; k++) p *= 10;
+        int64_t q = v / p, r = v % p;
+        int64_t ar = r < 0 ? -r : r;
+        int64_t aq = q < 0 ? -q : q;
+        int64_t half = p / 2;
+        /* Ties go to the even quotient: round(150, -2) == 200, round(250, -2) == 200. */
+        if (ar > half || (ar == half && (aq & 1))) q += (v < 0 ? -1 : 1);
+        return py_int_new(q * p);
+    }
+    if (a->kind == PY_FLOAT) {
+        double v = ((PyFloat *)a)->value;
+        if (!have_nd) {
+            double mag = v < 0 ? -v : v;
+            if (mag >= 9223372036854775808.0) return bm_error("OverflowError", 13);
+            return py_int_new((int64_t)bi_round_half_even(v));
+        }
+        int64_t k = nd < 0 ? -nd : nd;
+        if (k > 22) k = 22;                 /* past double precision: no-op */
+        double scale = 1.0;
+        for (int64_t j = 0; j < k; j++) scale *= 10.0;
+        double s = (nd < 0) ? v / scale : v * scale;
+        s = bi_round_half_even(s);
+        return py_float_new((nd < 0) ? s * scale : s / scale);
+    }
+    return bm_error("TypeError", 9);
 }
 
 static PyObject *bi_type(PyObject *args, uint16_t nargs) {
@@ -1640,11 +1857,26 @@ static PyObject *bm_str_replace(const PyStr *s, PyObject *old, PyObject *nw, int
     return py_str_new(buf, (uint16_t)w);
 }
 
-static PyObject *bm_str_affix(const PyStr *s, PyObject *p, int at_end) {
+/* CPython's (start, end) slice bounds, clamped onto [0, len]. Negative values
+ * count from the end, exactly like a slice. */
+static void bm_bounds(int64_t len, int64_t *start, int64_t *end) {
+    int64_t s = *start, e = *end;
+    if (s < 0) { s += len; if (s < 0) s = 0; }
+    if (s > len) s = len;
+    if (e < 0) { e += len; if (e < 0) e = 0; }
+    if (e > len) e = len;
+    *start = s; *end = e;
+}
+
+static PyObject *bm_str_affix(const PyStr *s, PyObject *p, int at_end,
+                              int64_t start, int64_t end) {
     if (!p || p->kind != PY_STR) return bm_error("TypeError", 9);
     PyStr *t = (PyStr *)p;
-    if (t->len > s->len) return py_false();
-    uint32_t off = at_end ? (uint32_t)(s->len - t->len) : 0;
+    bm_bounds((int64_t)s->len, &start, &end);
+    if (end < start) end = start;              /* empty slice */
+    uint32_t span = (uint32_t)(end - start);
+    if (t->len > span) return py_false();
+    uint32_t off = at_end ? (uint32_t)(end - t->len) : (uint32_t)start;
     return py_bool_new(memcmp(s->data + off, t->data, t->len) == 0);
 }
 
@@ -1675,26 +1907,30 @@ static PyObject *bm_str_join(const PyStr *sep, PyObject *src) {
     return py_str_new(buf, (uint16_t)w);
 }
 
-static PyObject *bm_str_find(const PyStr *s, PyObject *sub, int64_t start) {
+static PyObject *bm_str_find(const PyStr *s, PyObject *sub, int64_t start, int64_t end) {
     if (!sub || sub->kind != PY_STR) return bm_error("TypeError", 9);
     PyStr *t = (PyStr *)sub;
-    if (start < 0) start += (int64_t)s->len;
-    if (start < 0) start = 0;
+    /* A start past the end is "not found" even for an empty needle, which is
+     * what CPython does: "abc".find("", 9) == -1, "abc".find("", 3) == 3. */
     if (start > (int64_t)s->len) return py_int_new(-1);
+    bm_bounds((int64_t)s->len, &start, &end);
+    if (end < start) return py_int_new(-1);
     if (t->len == 0) return py_int_new(start);
-    for (uint32_t i = (uint32_t)start; (uint32_t)i + t->len <= (uint32_t)s->len; i++) {
-        if (memcmp(s->data + i, t->data, t->len) == 0) return py_int_new((int64_t)i);
+    for (int64_t i = start; i + (int64_t)t->len <= end; i++) {
+        if (memcmp(s->data + i, t->data, t->len) == 0) return py_int_new(i);
     }
     return py_int_new(-1);
 }
 
-static PyObject *bm_str_count(const PyStr *s, PyObject *sub) {
+static PyObject *bm_str_count(const PyStr *s, PyObject *sub, int64_t start, int64_t end) {
     if (!sub || sub->kind != PY_STR) return bm_error("TypeError", 9);
     PyStr *t = (PyStr *)sub;
-    if (t->len == 0) return py_int_new((int64_t)s->len + 1);
+    bm_bounds((int64_t)s->len, &start, &end);
+    if (end < start) return py_int_new(0);
+    if (t->len == 0) return py_int_new(end - start + 1);
     int64_t c = 0;
-    uint32_t i = 0;
-    while ((uint32_t)i + t->len <= (uint32_t)s->len) {
+    int64_t i = start;
+    while (i + (int64_t)t->len <= end) {
         if (memcmp(s->data + i, t->data, t->len) == 0) { c++; i += t->len; }
         else i++;
     }
@@ -1749,23 +1985,45 @@ static PyObject *bm_str_call(uint16_t meth, PyStr *s, PyObject **args, uint16_t 
         return bm_str_replace(s, args[0], args[1], cnt);
     }
     case PYBM_STR_STARTSWITH:
-        if (n != 1) return bm_error("TypeError", 9);
-        return bm_str_affix(s, args[0], 0);
-    case PYBM_STR_ENDSWITH:
-        if (n != 1) return bm_error("TypeError", 9);
-        return bm_str_affix(s, args[0], 1);
+    case PYBM_STR_ENDSWITH: {
+        /* startswith(prefix[, start[, end]]) — the end argument used to be a
+         * TypeError, so any code that bounded the search aborted the script. */
+        if (n < 1 || n > 3) return bm_error("TypeError", 9);
+        int64_t start = 0, end = (int64_t)s->len;
+        if (n >= 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
+        if (n >= 3 && !bm_int(args[2], &end)) return bm_error("TypeError", 9);
+        return bm_str_affix(s, args[0], meth == PYBM_STR_ENDSWITH, start, end);
+    }
     case PYBM_STR_JOIN:
         if (n != 1) return bm_error("TypeError", 9);
         return bm_str_join(s, args[0]);
     case PYBM_STR_FIND: {
-        int64_t start = 0;
-        if (n < 1 || n > 2) return bm_error("TypeError", 9);
-        if (n == 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
-        return bm_str_find(s, args[0], start);
+        if (n < 1 || n > 3) return bm_error("TypeError", 9);
+        int64_t start = 0, end = (int64_t)s->len;
+        if (n >= 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
+        if (n >= 3 && !bm_int(args[2], &end)) return bm_error("TypeError", 9);
+        return bm_str_find(s, args[0], start, end);
     }
-    case PYBM_STR_COUNT:
-        if (n != 1) return bm_error("TypeError", 9);
-        return bm_str_count(s, args[0]);
+    case PYBM_STR_COUNT: {
+        if (n < 1 || n > 3) return bm_error("TypeError", 9);
+        int64_t start = 0, end = (int64_t)s->len;
+        if (n >= 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
+        if (n >= 3 && !bm_int(args[2], &end)) return bm_error("TypeError", 9);
+        return bm_str_count(s, args[0], start, end);
+    }
+    case PYBM_STR_INDEX: {
+        /* Same search as find(), but a miss is ValueError — `s.index(x)` used
+         * to be an AttributeError, so scripts that catch ValueError never got
+         * the chance. */
+        if (n < 1 || n > 3) return bm_error("TypeError", 9);
+        int64_t start = 0, end = (int64_t)s->len;
+        if (n >= 2 && !bm_int(args[1], &start)) return bm_error("TypeError", 9);
+        if (n >= 3 && !bm_int(args[2], &end)) return bm_error("TypeError", 9);
+        PyObject *r = bm_str_find(s, args[0], start, end);
+        if (r && r->kind == PY_INT && ((PyInt *)r)->value < 0)
+            return bm_error("ValueError", 10);
+        return r;
+    }
     case PYBM_STR_ISDIGIT:
         if (n) return bm_error("TypeError", 9);
         return bm_str_test(s, 0);

@@ -1199,7 +1199,10 @@ const CASES: &[Case] = &[
     Case {
         name: "pow_fractional_exponent",
         src: "print(2 ** 0.5)\nprint(abs(2 ** 0.5 - 1.4142135623730951) < 1e-12)\nprint(1.5 ** 2.5)",
-        expect: "1.414213\nTrue\n2.755675\n",
+        /* 6-decimal float printing now rounds instead of truncating, so these
+         * two lines carry the correctly rounded value (2^0.5 = 1.41421356…,
+         * 1.5^2.5 = 2.75567596…). */
+        expect: "1.414214\nTrue\n2.755676\n",
     },
     /* Shift counts were used raw: 1 << -1 masked to 1 << 63 (INT64_MIN) and
      * 1 << 64 wrapped to 1, both undefined behaviour in C. */
@@ -1207,6 +1210,59 @@ const CASES: &[Case] = &[
         name: "shift_invalid_counts",
         src: "print(1 << 10)\nprint(-8 >> 1)\ntry:\n    print(1 << -1)\nexcept ValueError:\n    print('value')\ntry:\n    print(1 << 64)\nexcept OverflowError:\n    print('overflow')\ntry:\n    print('a' << 1)\nexcept TypeError:\n    print('type')",
         expect: "1024\n-4\nvalue\noverflow\ntype\n",
+    },
+/* `a if cond else b` is parsed as an IfNode with expressions in its body /
+     * orelse slots. compile_expr had no arm for it, so the whole expression
+     * emitted nothing: `print(x if c else y)` printed nothing at all and
+     * `z = a if c else b` left z unbound, silently. */
+    Case {
+        name: "cond_expr_value",
+        src: "x = 5\nprint('big' if x > 3 else 'small')\ny = 'yes' if x == 5 else 'no'\nprint(y)\nprint(1 if x > 9 else (2 if x > 4 else 3))\nprint(len([1, 2]) if True else 0)",
+        expect: "big\nyes\n2\n2\n",
+    },
+    /* max()/min() with one argument walk that argument; they used to compare
+     * the arguments and hand back the container itself. round() ignored its
+     * ndigits argument and rounded halves away from zero. */
+    Case {
+        name: "builtin_max_min_iterable",
+        src: "print(max([2, 9, 4]), min([2, 9, 4]))\nprint(max('abc'), min('abc'))\nprint(max(3, 7, 1), min(3, 7, 1))\nnums = [4, 8, 1]\nprint(max(nums) + min(nums))\ntry:\n    max([])\nexcept ValueError:\n    print('empty')",
+        expect: "9 2\nc a\n7 1\n9\nempty\n",
+    },
+    Case {
+        name: "builtin_round_ndigits",
+        src: "print(round(2.5), round(3.5), round(-2.5), round(0.5))\nprint(round(2.567, 2))\nprint(round(1234, -2), round(1250, -2), round(1350, -2))\nprint(round(5, 2), round(7))",
+        expect: "2 4 -2 0\n2.57\n1200 1200 1400\n5 7\n",
+    },
+    /* count/find/index/startswith/endswith take the optional (start[, end])
+     * slice bounds; the extra argument used to be a TypeError that aborted
+     * the whole script. */
+    Case {
+        name: "str_bounds_arguments",
+        src: "s = 'Hello, World'\nprint(s.count('o', 5))\nprint(s.count('l', 0, 4))\nprint(s.find('o', 5))\nprint(s.find('o', 5, 6))\nprint(s.find('World', -5))\nprint(s.index('W'))\nprint(s.startswith('llo', 2, 5))\nprint(s.endswith('Hell', 0, 4))\nprint(s.find('o', 0, -1))\ntry:\n    s.index('zzz')\nexcept ValueError:\n    print('idx')",
+        expect: "1\n2\n8\n-1\n7\n7\nTrue\nTrue\n4\nidx\n",
+    },
+    /* list()/tuple()/set()/dict() consume any iterable — list("abc") used to
+     * come back empty and set([1, 2, 2]) built nothing. sum() skipped every
+     * non-int element and ignored its start argument. */
+    Case {
+        name: "container_from_iterable",
+        src: "print(list('abc'))\nprint(tuple('ab'))\nprint(list({'a': 1}))\nprint(len(set([1, 2, 2, 3])))\nprint(sum([1.5, 2.5]))\nprint(sum([1, 2, 3], 10))\nd = dict([('a', 1), ('b', 2)])\nprint(d['a'], d['b'])\ntry:\n    sum(['a'])\nexcept TypeError:\n    print('sumtype')",
+        expect: "['a', 'b', 'c']\n('a', 'b')\n['a']\n3\n4.0\n16\n1 2\nsumtype\n",
+    },
+    /* range() used to clamp at 4096 elements and report the short count as if
+     * it were the answer. The arena cannot hold a larger range, so it says so. */
+    Case {
+        name: "range_too_large_refused",
+        src: "print(len(range(10)), len(range(0, 6, 2)))\ntry:\n    print(range(5000))\nexcept MemoryError:\n    print('range')",
+        expect: "10 3\nrange\n",
+    },
+/* int()/float() from a string: float("1.5") was 0.0 (only int and bool
+     * arguments were read at all) and int("12abc") answered 12 while
+     * int(" 42 ") answered 0 — digits until the first non-digit, no error. */
+    Case {
+        name: "number_from_string",
+        src: "print(int('42'), int('-7'), int(' 42 '))\nprint(float('1.5'), float('1e3'), float('2.5e-2'))\ntry:\n    int('12abc')\nexcept ValueError:\n    print('intv')\ntry:\n    float('1,5')\nexcept ValueError:\n    print('floatv')\ntry:\n    int([1])\nexcept TypeError:\n    print('intt')\ntry:\n    int('99999999999999999999')\nexcept ValueError:\n    print('bignum')",
+        expect: "42 -7 42\n1.5 1000.0 0.025\nintv\nfloatv\nintt\nbignum\n",
     },
 ];
 

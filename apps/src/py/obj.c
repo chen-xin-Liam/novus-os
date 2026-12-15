@@ -1051,6 +1051,7 @@ static const BoundMethodName str_methods[] = {
     {"endswith",   8, PYBM_STR_ENDSWITH},
     {"join",       4, PYBM_STR_JOIN},
     {"find",       4, PYBM_STR_FIND},
+    {"index",      5, PYBM_STR_INDEX},
     {"count",      5, PYBM_STR_COUNT},
     {"isdigit",    7, PYBM_STR_ISDIGIT},
     {"isalpha",    7, PYBM_STR_ISALPHA},
