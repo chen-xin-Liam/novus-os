@@ -88,6 +88,13 @@ OPTIONAL_SHELL = (
     # on-disk count still paid for it. The accounting writes are now checked
     # and claimed before the name moves, and rolled back on failure.
     "ext4-linkcount-fail-selftest.sh",
+    # A directory renamed to another parent moved both names first, then
+    # repointed its ".." and adjusted the two parents' link counts. A failed
+    # write in that second half returned -1 with the directory already under
+    # its new name and ".." still on the old parent (or the counts stale). The
+    # ".." rewrite and both counts are now written before the names move and
+    # rolled back on failure.
+    "ext4-rename-dir-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

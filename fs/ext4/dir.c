@@ -1219,6 +1219,24 @@ static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
   return -1; /* not a directory block: leave the name where it is */
 }
 
+/* Remove one name from a directory without touching the inode it points at.
+ * Used to undo the new name a failed rename had already inserted. */
+static int dir_drop_named(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
+  ext4_inode_t d;
+  UINT32       ino = 0;
+  UINT64       phys = 0;
+  UINT32       off = 0;
+
+  if (ext4_inode_read(fs, dir_ino, &d) != 0) {
+    return -1;
+  }
+  if (dir_find_entry(fs, dir_ino, &d, name, &ino, &phys, &off) != 0) {
+    return -1;
+  }
+  (void)ino;
+  return dir_drop_entry(fs, &d, dir_ino, phys, off);
+}
+
 /* Rename one entry: `oldname` in `olddir` becomes `newname` in `newdir`.
  *
  * The back end had no rename at all, so the dispatch layer's rename hook was
@@ -1252,6 +1270,10 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
   UINT32       dst_ino;
   UINT8        ftype;
   int          is_dir;
+  int          repointed = 0;
+  int          old_dec = 0;
+  int          new_inc = 0;
+  int          added = 0;
 
   if (fs == NULL || oldname == NULL || newname == NULL) {
     return -1;
@@ -1355,48 +1377,87 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
     }
   }
 
-  /* New name first: if the entry cannot be inserted, the old name is still
-   * there and nothing has been lost. */
-  ftype = (UINT8)((is_dir != 0) ? EXT4_FT_DIR : EXT4_FT_REG_FILE);
-  if (dir_add_entry(fs, newdir, newname, src_ino, ftype) != 0) {
-    return -1;
-  }
-
-  /* Re-find instead of reusing the offsets from above: dir_add_entry() may
-   * have split the record the old name sits in, and a same-parent insert can
-   * have appended a block. */
-  if (ext4_inode_read(fs, olddir, &srcdir) != 0) {
-    return -1;
-  }
-  if (dir_find_entry(fs, olddir, &srcdir, oldname, &seen, &src_phys,
-                     &src_off) != 0) {
-    return -1;
-  }
-  if (dir_drop_entry(fs, &srcdir, olddir, src_phys, src_off) != 0) {
-    return -1;
-  }
-
+  /* A directory moving to a new parent hands its ".." over first. The old
+   * order moved both names before repointing ".." and adjusting the two
+   * parents' link counts, so a failed write there returned -1 with the
+   * directory already under its new name, ".." still pointing at the old
+   * parent and neither count having followed. The block holding ".." was
+   * checked whole up front (dir_dotdot_ok), so this write either succeeds or
+   * nothing has moved yet; every later step is undone by the rollback below. */
   if (is_dir != 0 && newdir != olddir) {
     ext4_inode_t parent;
 
     if (dir_repoint_dotdot(fs, src_ino, newdir) != 0) {
       return -1;
     }
-    /* The ".." that arrived adds one link to the new parent and the one that
-     * left takes one from the old parent. The directory's own count is
-     * "itself plus one per subdirectory", so it does not change. */
-    if (ext4_inode_read(fs, olddir, &parent) == 0 && parent.links > 0u) {
+    repointed = 1;
+    if (ext4_inode_read(fs, olddir, &parent) != 0) {
+      goto rollback;
+    }
+    if (parent.links > 0u) {
       parent.links--;
       if (ext4_inode_write(fs, olddir, &parent) != 0) {
-        return -1;
+        goto rollback;
       }
+      old_dec = 1;
     }
-    if (ext4_inode_read(fs, newdir, &parent) == 0) {
-      parent.links++;
-      if (ext4_inode_write(fs, newdir, &parent) != 0) {
-        return -1;
-      }
+    if (ext4_inode_read(fs, newdir, &parent) != 0 ||
+        parent.links == 0xFFFFu) {
+      kputs("[EXT4] rename: cannot claim the new parent link count\n");
+      goto rollback;
     }
+    parent.links++;
+    if (ext4_inode_write(fs, newdir, &parent) != 0) {
+      goto rollback;
+    }
+    new_inc = 1;
+  }
+
+  /* New name first: if the entry cannot be inserted, the old name is still
+   * there and nothing has been lost. */
+  ftype = (UINT8)((is_dir != 0) ? EXT4_FT_DIR : EXT4_FT_REG_FILE);
+  if (dir_add_entry(fs, newdir, newname, src_ino, ftype) != 0) {
+    goto rollback;
+  }
+  added = 1;
+
+  /* Re-find instead of reusing the offsets from above: dir_add_entry() may
+   * have split the record the old name sits in, and a same-parent insert can
+   * have appended a block. */
+  if (ext4_inode_read(fs, olddir, &srcdir) != 0 ||
+      dir_find_entry(fs, olddir, &srcdir, oldname, &seen, &src_phys,
+                     &src_off) != 0 ||
+      dir_drop_entry(fs, &srcdir, olddir, src_phys, src_off) != 0) {
+    goto rollback;
   }
   return 0;
+
+rollback:
+  /* Undo in reverse: the new name, then the two link counts, then "..". These
+   * are best-effort writes, but a failure injected at one block leaves the
+   * others healthy, and the volume comes back with the old name still the
+   * only one and all accounting where it was. */
+  if (added != 0) {
+    (void)dir_drop_named(fs, newdir, newname);
+  }
+  if (new_inc != 0) {
+    ext4_inode_t parent;
+
+    if (ext4_inode_read(fs, newdir, &parent) == 0 && parent.links > 0u) {
+      parent.links--;
+      (void)ext4_inode_write(fs, newdir, &parent);
+    }
+  }
+  if (old_dec != 0) {
+    ext4_inode_t parent;
+
+    if (ext4_inode_read(fs, olddir, &parent) == 0) {
+      parent.links++;
+      (void)ext4_inode_write(fs, olddir, &parent);
+    }
+  }
+  if (repointed != 0) {
+    (void)dir_repoint_dotdot(fs, src_ino, olddir);
+  }
+  return -1;
 }
