@@ -90,6 +90,37 @@ static int dir_write(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 dir_ino,
     UINT32 c;
     UINT8  io[4];
     UINT8  gen[4];
+    UINT32 off = 0u;
+
+    /* A chain that ends at block_size predates the feature (or came from a
+     * foreign writer): the tail is about to be stamped over its last twelve
+     * bytes. Clamp that last record to room when its own name still fits there,
+     * which is the format's way of making room for the tail; when the name
+     * itself would be cut, refuse the write instead - a directory that loses a
+     * name silently is worse than a failed call. */
+    while (off + 8u <= room) {
+      UINT32 rec = ext4_rd16(buf + off + 4);
+      UINT32 nlen = buf[off + 6];
+      UINT32 used;
+
+      if (rec < 8u || (rec & 3u) != 0u ||
+          (UINT64)off + rec > (UINT64)fs->block_size) {
+        return -1;
+      }
+      if ((UINT64)off + rec <= (UINT64)room) {
+        off += rec;
+        continue;
+      }
+      used = (ext4_rd32(buf + off) == 0u) ? 0u : dir_rec_len(nlen);
+      if ((UINT64)off + used > (UINT64)room) {
+        kputs("[EXT4] directory entry runs into the checksum tail; "
+              "write refused\n");
+        return -1;
+      }
+      ext4_wr16(buf + off + 4, (UINT16)(room - off));
+      off = room;
+      break;
+    }
 
     memset(buf + room, 0, EXT4_DIR_TAIL_SIZE);
     ext4_wr16(buf + room + 4u, (UINT16)EXT4_DIR_TAIL_SIZE);
@@ -549,17 +580,41 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
       slack = rec - used;
       if (slack >= needed) {
         UINT32 noff = off + used;
+        UINT32 end = off + rec;
+        UINT32 room = dir_room(fs);
 
-        ext4_wr16(g_dirblk + off + 4, (UINT16)used);
-        ext4_wr32(g_dirblk + noff + 0, ino);
-        ext4_wr16(g_dirblk + noff + 4, (UINT16)(rec - used));
-        g_dirblk[noff + 6] = (UINT8)namelen;
-        g_dirblk[noff + 7] = type;
-        memcpy(g_dirblk + noff + 8u, name, namelen);
-        if (dir_write(fs, &dir, dir_ino, phys, g_dirblk) != 0) {
-          return -1;
+        /* The checksum tail owns the last twelve bytes, so an entry may not
+         * reach into them. A record chain written before metadata_csum was
+         * turned on (what `tune2fs -O metadata_csum` leaves behind) still ends
+         * at block_size, and its last record's slack then covers the tail
+         * region. Handing that slack to the new entry is how a create used to
+         * succeed and still lose the file: the entry's rec_len said the block's
+         * end, dir_write() stamped the tail over the bytes, and a name laid out
+         * across block_size - 12 came back cut in half - not listed, no error.
+         * The split therefore stops at room, and when the new entry does not fit
+         * in what is left the loop falls through to a fresh block. */
+        if (end > room) {
+          end = room;
         }
-        return 0;
+        if (end >= noff + needed) {
+          UINT32 span = end - noff;
+
+          ext4_wr16(g_dirblk + off + 4, (UINT16)used);
+          ext4_wr32(g_dirblk + noff + 0, ino);
+          ext4_wr16(g_dirblk + noff + 4, (UINT16)span);
+          g_dirblk[noff + 6] = (UINT8)namelen;
+          g_dirblk[noff + 7] = type;
+          memcpy(g_dirblk + noff + 8u, name, namelen);
+          /* The record's own slack may hold bytes of whatever was there
+           * before; clearing it keeps stale names out of the listing. */
+          if (span > needed) {
+            memset(g_dirblk + noff + needed, 0, span - needed);
+          }
+          if (dir_write(fs, &dir, dir_ino, phys, g_dirblk) != 0) {
+            return -1;
+          }
+          return 0;
+        }
       }
       off += rec;
     }
