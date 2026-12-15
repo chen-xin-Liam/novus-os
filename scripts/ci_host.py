@@ -109,6 +109,13 @@ OPTIONAL_SHELL = (
     # nothing on the medium describing it. The leaf/pointer blocks are now
     # snapshotted and restored and the blocks handed back.
     "ext4-dir-grow-fail-selftest.sh",
+    # The read/write extent walkers trusted a node's entry count and depth as
+    # read: a torn leaf claiming entries=600 was scanned past the block buffer
+    # (into the neighbouring static) and read as a clean hole, and a child
+    # pointing back up the tree had no depth check to stop it. Entry count,
+    # depth (<=2, one less than the parent) and leaf geometry are now checked
+    # before a slot is read, on the map, read and write paths alike.
+    "ext4-extent-geom-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

@@ -26,6 +26,9 @@ static UINT8 g_blk[EXT4_BLOCK_MAX];
  * in the same step, and the two must not share bytes. */
 static UINT8 g_blk2[EXT4_BLOCK_MAX];
 
+/* Deepest extent tree this driver walks: inode root -> index block -> leaf. */
+#define EXT4_EXTENT_DEPTH_MAX 2u
+
 /* ---- inode ------------------------------------------------------------- */
 
 int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
@@ -142,6 +145,9 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
   UINT32       depth;
   UINT32       entries;
   UINT32       i;
+  UINT32       node_max = EXT4_EXTENTS_PER_LEAF;
+  UINT32       blk_max = (fs->block_size - 12u) / 12u;
+  UINT32       want_depth = 0xFFFFFFFFu; /* the root states its own depth */
 
   *phys = 0;
   /* An inode that owns blocks but carries no extent header is a classic block
@@ -152,13 +158,32 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
       (ext4_extents_on(fs) == 0 || inode_has_block_map(in))) {
     return blockmap_lookup(fs, in, lblk, phys);
   }
-  depth = 0;
   for (;;) {
     if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
       return -1;
     }
     entries = ext4_rd16(node + 2);
     depth = ext4_rd16(node + 6);
+    /* Geometry before walking. A node is either the inode's own 60-byte root
+     * (4 slots) or one whole block (blk_max slots), a tree this driver walks
+     * has at most two index levels, and a child sits exactly one level below
+     * its parent. The header fields were trusted as read: an entry count
+     * larger than the buffer made the scan read past the node (a torn leaf
+     * with entries=600 read 3 KiB of the neighbouring static buffer as
+     * extents), and a child pointing back up the tree made the loop spin for
+     * ever. Refuse such a node instead. */
+    if (depth > EXT4_EXTENT_DEPTH_MAX) {
+      kputs("[EXT4] extent tree deeper than depth 2; read refused\n");
+      return -1;
+    }
+    if (want_depth != 0xFFFFFFFFu && depth != want_depth) {
+      kputs("[EXT4] extent node depth disagrees with its parent; read refused\n");
+      return -1;
+    }
+    if (entries > node_max) {
+      kputs("[EXT4] extent node entry count out of range; read refused\n");
+      return -1;
+    }
     if (depth == 0u) {
       for (i = 0; i < entries; i++) {
         const UINT8 *e = node + 12u + i * 12u;
@@ -208,6 +233,8 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
           return -1;
         }
         node = g_blk;
+        node_max = blk_max;
+        want_depth = depth - 1u;
       }
     }
   }
@@ -356,6 +383,14 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
   }
   depth = ext4_rd16(root + 6);
   entries = ext4_rd16(root + 2);
+  /* The inode's own root has room for four slots. A header claiming more is
+   * torn or foreign, and every loop below walks root[12..60] by that count -
+   * an overflow read that can also turn into an extent index chosen from
+   * stack bytes and written back to the medium. */
+  if (entries > EXT4_EXTENTS_PER_LEAF) {
+    kputs("[EXT4] extent root entry count out of range; write refused\n");
+    return -1;
+  }
 
   if (depth == 0u) {
     if (entries < EXT4_EXTENTS_PER_LEAF) {
@@ -451,6 +486,16 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       leaf_block = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
     }
     if (ext4_blk_read(fs, leaf_block, g_blk) != 0) {
+      return -1;
+    }
+    /* The index entry promised a depth-0 leaf with an entry count that fits
+     * the block. Without this check a torn header with entries=600 fell past
+     * ext4_leaf_insert()'s "full" refusal into the split code, which walked
+     * and copied that many slots out of g_blk (into g_blk2, the destination
+     * of the split) and stamped the result as a valid leaf. */
+    if (ext4_rd16(g_blk) != EXT4_EXTENT_MAGIC || ext4_rd16(g_blk + 6) != 0u ||
+        ext4_rd16(g_blk + 2) > (fs->block_size - 12u) / 12u) {
+      kputs("[EXT4] extent leaf geometry invalid; write refused\n");
       return -1;
     }
     /* Inserting into a torn leaf and stamping it would make its garbage runs
@@ -817,8 +862,6 @@ partial:
  *
  * Depth 0 lives in the inode, depth 1 in leaf blocks, depth 2 in index blocks
  * whose children are leaves. */
-#define EXT4_EXTENT_DEPTH_MAX 2u
-
 static int extent_run_ok(const ext4_fs_t *fs, UINT64 start, UINT32 len) {
   if (len == 0u || start < fs->first_data_block ||
       start >= fs->blocks_count || len > fs->blocks_count - start) {
