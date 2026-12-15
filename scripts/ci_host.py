@@ -82,6 +82,12 @@ OPTIONAL_SHELL = (
     # The inode write is now the commit point: on failure nothing is released
     # and the file is intact, checked for depth-0 and depth-1 extent trees.
     "ext4-trunc-fail-selftest.sh",
+    # mkdir/unlink cast the parent's link-count write and the group's
+    # used_dirs write to void: a failed inode-table write still returned a live
+    # subdirectory with the parent under-linked, or removed a name while the
+    # on-disk count still paid for it. The accounting writes are now checked
+    # and claimed before the name moves, and rolled back on failure.
+    "ext4-linkcount-fail-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.

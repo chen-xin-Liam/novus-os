@@ -788,25 +788,60 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     (void)ext4_free_inode(fs, ino);
     return 0;
   }
-  if (dir_add_entry(fs, dir_ino, name, ino, EXT4_FT_DIR) != 0) {
-    (void)ext4_free_block(fs, blk);
-    (void)ext4_free_inode(fs, ino);
-    return 0;
-  }
   /* A subdirectory is one more name for the parent: the link count on the
    * parent inode and the group's directory counter both have to follow, or
-   * every fsck reports the parent as over-linked. */
+   * every fsck reports the parent as over-linked. Claim both *before* the name
+   * is published, and undo them when a later step fails: the write results
+   * used to be cast to void and mkdir still returned a live directory whose
+   * parent claimed two links, so e2fsck saw a ".." that no link count paid for.
+   * Putting the name last also means a failed write leaves no name in the
+   * parent pointing at an inode that is about to be freed. */
   {
     ext4_inode_t parent;
     UINT32       g = (ino - 1u) / fs->inodes_per_group;
+    int          bumped_link = 0;
+    int          bumped_group = 0;
 
-    if (ext4_inode_read(fs, dir_ino, &parent) == 0) {
-      parent.links++;
-      (void)ext4_inode_write(fs, dir_ino, &parent);
+    if (ext4_inode_read(fs, dir_ino, &parent) != 0 ||
+        parent.links == 0xFFFFu) {
+      kputs("[EXT4] mkdir: cannot claim the parent link count\n");
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return 0;
     }
+    parent.links++;
+    if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
+      kputs("[EXT4] mkdir: parent link count update failed\n");
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return 0;
+    }
+    bumped_link = 1;
     if (g < fs->group_count) {
       fs->groups[g].used_dirs++;
-      (void)ext4_group_update(fs, g);
+      if (ext4_group_update(fs, g) != 0) {
+        fs->groups[g].used_dirs--;
+        kputs("[EXT4] mkdir: group directory count update failed\n");
+        parent.links--;
+        (void)ext4_inode_write(fs, dir_ino, &parent);
+        (void)ext4_free_block(fs, blk);
+        (void)ext4_free_inode(fs, ino);
+        return 0;
+      }
+      bumped_group = 1;
+    }
+    if (dir_add_entry(fs, dir_ino, name, ino, EXT4_FT_DIR) != 0) {
+      if (bumped_group != 0) {
+        fs->groups[g].used_dirs--;
+        (void)ext4_group_update(fs, g);
+      }
+      if (bumped_link != 0) {
+        parent.links--;
+        (void)ext4_inode_write(fs, dir_ino, &parent);
+      }
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return 0;
     }
   }
   return ino;
@@ -990,11 +1025,13 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   {
     ext4_inode_t target;
+    int          is_dir;
 
     if (ext4_inode_read(fs, found_ino, &target) != 0) {
       return -1;
     }
-    if ((target.mode & 0xF000u) == 0x4000u) {
+    is_dir = ((target.mode & 0xF000u) == 0x4000u) ? 1 : 0;
+    if (is_dir != 0) {
       UINT32 entries = 0u;
 
       /* A directory's link count is "itself plus one per subdirectory": two
@@ -1021,13 +1058,24 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
      * own address before touching it. */
     /* Another name still points at this inode: drop one link and keep the
      * data. Truncating here made every other hard link a dangling name. That
-     * is a file rule: a directory's count is not a count of its names. */
-    if (target.links > 1u && (target.mode & 0xF000u) != 0x4000u) {
-      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
+     * is a file rule: a directory's count is not a count of its names.
+     *
+     * The link count is committed *before* the name is removed: the old order
+     * removed the name first and returned whatever the inode write said, so a
+     * failed write left the name gone while the on-disk count still paid for
+     * it. If the count cannot be written nothing has changed; if the name
+     * cannot be removed the count is put back. */
+    if (target.links > 1u && is_dir == 0) {
+      target.links--;
+      if (ext4_inode_write(fs, found_ino, &target) != 0) {
         return -1;
       }
-      target.links--;
-      return ext4_inode_write(fs, found_ino, &target);
+      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
+        target.links++;
+        (void)ext4_inode_write(fs, found_ino, &target);
+        return -1;
+      }
+      return 0;
     }
     /* The last name is about to go, so the blocks have to be freeable. Asking
      * first keeps a tree this driver cannot walk from being half-released
@@ -1036,23 +1084,53 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       kputs("[EXT4] inode extent tree cannot be freed; unlink refused\n");
       return -1;
     }
-    if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
-      return -1;
-    }
     /* A directory takes one link away from its parent (the ".." entry), and
-     * the group it lived in has one directory less. */
-    if ((target.mode & 0xF000u) == 0x4000u) {
+     * the group it lived in has one directory less. Claim both before the name
+     * is dropped and roll them back if any step fails: these writes used to be
+     * cast to void, so a failed inode-table write during rmdir still returned
+     * 0 with the parent over-linked for good. */
+    {
       ext4_inode_t parent;
       UINT32       g = (found_ino - 1u) / fs->inodes_per_group;
+      int          dec_link = 0;
+      int          dec_group = 0;
 
-      if (ext4_inode_read(fs, dir_ino, &parent) == 0 &&
-          parent.links > 0u) {
-        parent.links--;
-        (void)ext4_inode_write(fs, dir_ino, &parent);
+      if (is_dir != 0) {
+        if (ext4_inode_read(fs, dir_ino, &parent) != 0) {
+          return -1;
+        }
+        if (parent.links > 0u) {
+          parent.links--;
+          if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
+            kputs("[EXT4] unlink: parent link count update failed\n");
+            return -1;
+          }
+          dec_link = 1;
+        }
+        if (g < fs->group_count && fs->groups[g].used_dirs > 0u) {
+          fs->groups[g].used_dirs--;
+          if (ext4_group_update(fs, g) != 0) {
+            fs->groups[g].used_dirs++;
+            kputs("[EXT4] unlink: group directory count update failed\n");
+            if (dec_link != 0) {
+              parent.links++;
+              (void)ext4_inode_write(fs, dir_ino, &parent);
+            }
+            return -1;
+          }
+          dec_group = 1;
+        }
       }
-      if (g < fs->group_count && fs->groups[g].used_dirs > 0u) {
-        fs->groups[g].used_dirs--;
-        (void)ext4_group_update(fs, g);
+      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
+        if (dec_group != 0) {
+          fs->groups[g].used_dirs++;
+          (void)ext4_group_update(fs, g);
+        }
+        if (dec_link != 0) {
+          parent.links++;
+          (void)ext4_inode_write(fs, dir_ino, &parent);
+        }
+        return -1;
       }
     }
   }
