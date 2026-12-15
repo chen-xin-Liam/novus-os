@@ -1063,6 +1063,43 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   return 0;
 }
 
+/* Can the child's ".." record be rewritten? Checked before a rename changes
+ * any name: on a metadata_csum volume a torn first block would be given a
+ * fresh checksum by the rewrite below, making its broken chain look valid for
+ * good. The check reads the same shape dir_repoint_dotdot() is about to edit. */
+static int dir_dotdot_ok(ext4_fs_t *fs, UINT32 child_ino) {
+  ext4_inode_t child;
+  UINT64       phys = 0;
+  UINT32       off = 0;
+
+  if (ext4_inode_read(fs, child_ino, &child) != 0) {
+    return 0;
+  }
+  if (ext4_map_block(fs, child_ino, &child, 0, &phys) != 1) {
+    return 0;
+  }
+  if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return 0;
+  }
+  if (!dir_block_whole(fs, child_ino, child.gen, g_dirblk)) {
+    kputs("[EXT4] rename: directory block checksum mismatch; rename refused\n");
+    return 0;
+  }
+  while (off + 8u <= dir_room(fs)) {
+    UINT32 rec = ext4_rd16(g_dirblk + off + 4);
+
+    if (!dir_rec_ok(off, rec, g_dirblk[off + 6], fs->block_size)) {
+      return 0;
+    }
+    if (ext4_rd32(g_dirblk + off) != 0u && g_dirblk[off + 6] == 2u &&
+        g_dirblk[off + 8u] == '.' && g_dirblk[off + 9u] == '.') {
+      return 1;
+    }
+    off += rec;
+  }
+  return 0;
+}
+
 /* Point a directory's own ".." record at `parent`. A directory that changed
  * parents without this kept pointing at the old one, so `cd ..` from it landed
  * in the wrong place and `..` disagreed with the link counts. */
@@ -1079,6 +1116,13 @@ static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
     return -1;
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return -1;
+  }
+  /* Never re-stamp a block that two writes may have left half old and half
+   * new: the caller checked this before moving any name, and the check is
+   * repeated here so the write itself can never bless a torn chain. */
+  if (!dir_block_whole(fs, child_ino, child.gen, g_dirblk)) {
+    kputs("[EXT4] rename: directory block checksum mismatch; rename refused\n");
     return -1;
   }
   while (off + 8u <= dir_room(fs)) {
@@ -1169,6 +1213,14 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
     return -1;
   }
   is_dir = ((src.mode & 0xF000u) == 0x4000u) ? 1 : 0;
+
+  /* A directory moved to another parent has its ".." record rewritten later.
+   * Verify that block is whole now, before the destination is unlinked or the
+   * new name inserted: otherwise the failure lands after both names moved and
+   * a torn block could be stamped as valid. */
+  if (is_dir != 0 && newdir != olddir && !dir_dotdot_ok(fs, src_ino)) {
+    return -1;
+  }
 
   /* Walking the parents is the only parent pointer ext4 has, and it is also
    * what catches "rename a into a/b": the walk from the new parent reaches

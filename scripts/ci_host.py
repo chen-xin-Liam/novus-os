@@ -31,6 +31,11 @@ OPTIONAL_SHELL = (
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
+    # Moving a directory to another parent rewrites its ".." record in block 0.
+    # The rewrite used to skip the checksum check and stamp a fresh tail onto a
+    # torn block, making its broken chain look valid and reporting success. The
+    # rename must preflight that block before moving either name.
+    "ext4-dir-repoint-torn-selftest.sh",
     # A name laid out across block_size - 12 is cut by the checksum tail while
     # the create still reports a valid inode: the file exists but never shows up
     # in the listing. The split has to stop at room and fall through to a new
