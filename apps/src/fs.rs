@@ -57,15 +57,25 @@ pub fn open(path: &str, create: bool) -> Option<u64> {
 }
 
 /// Bit 0 is not O_CREAT's POSIX value: the kernel's open() takes "create when
-/// missing" in the lowest bit and O_TRUNC at 0x200 (see FS_OPEN_CREATE in
-/// kernel/trap.c). Keeping the two numbers named here stops a caller from
-/// passing O_CREAT (0x40) and silently getting a read-only open.
+/// missing" in the lowest bit, O_TRUNC at 0x200 and O_APPEND at 0x400 (see
+/// FS_OPEN_CREATE / FS_OPEN_TRUNC / FS_OPEN_APPEND in kernel/trap.c). Keeping
+/// the numbers named here stops a caller from passing O_CREAT (0x40) and
+/// silently getting a read-only open.
 pub const CREATE: u32 = 1;
 pub const TRUNC: u32 = 0x200;
+
+/// Every write on this descriptor lands at the file's end, resolved by the
+/// kernel on each call rather than cached in the descriptor. That difference
+/// matters: a caller that seeked to the end itself and then wrote would keep
+/// writing at the remembered offset, and if anything else grew or emptied the
+/// file in between, the bytes would land in the middle of it (or at 0).
+/// `>>` uses this instead of its own seek.
+pub const APPEND: u32 = 0x400;
 
 /// Open `path` with explicit flags. `CREATE | TRUNC` is what a rewrite wants:
 /// the file is emptied in place, so a shorter document does not keep the tail
 /// of the longer one, and the entry survives if the open then fails.
+/// `CREATE | APPEND` is what "add a line to the end" wants.
 pub fn open_flags(path: &str, flags: u32) -> Option<u64> {
     let bytes = path_arg(path)?;
     let fd = sys::call(8, bytes.as_ptr() as u64, flags as u64, 0, 0);

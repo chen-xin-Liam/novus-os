@@ -88,6 +88,7 @@ OPTIONAL_SHELL = (
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
     "vfs-trunc-selftest.sh",
     "vfs-space-selftest.sh",
+    "vfs-append-selftest.sh",
     "vfs-longpath-selftest.sh",
     "vfs-dotleaf-selftest.sh",
     "ntfs-trunc-selftest.sh",

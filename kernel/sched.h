@@ -107,7 +107,8 @@ typedef struct task {
     struct vfs_fs *fs;
     UINT8  used;
     UINT8  is_dir;
-    UINT8  pad[6];
+    UINT8  append;   /* opened with O_APPEND: every write resolves the end */
+    UINT8  pad[5];
   } fd[TASK_FD_MAX];
   struct task *next;
 } task_t;

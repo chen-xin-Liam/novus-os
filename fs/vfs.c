@@ -489,6 +489,55 @@ int vfs_truncate(vfs_fs_t *fs, UINT32 ino) {
   return 0;
 }
 
+/* Write at the current end of `ino`, whatever cursor the caller holds. This is
+ * the whole of O_APPEND, and it lives here rather than in the syscall layer so
+ * the append point is decided from the back end's own size on every write.
+ *
+ * O_APPEND was defined in apps/src/sys.rs and honoured nowhere: SYS_OPEN took
+ * the flag, acted on bit 0 (create) and 0x200 (truncate), and dropped the rest,
+ * so a program that appended to a log wrote at offset 0 and rewrote the first
+ * record of the file on every run instead of adding one. The shell's `>>` only
+ * looked right because it seeked to the end itself before writing; any other
+ * caller of open(O_APPEND) got a file whose length never grew.
+ *
+ * Returning the count rather than 0 keeps the syscall layer able to hand a
+ * short write back the way read()/write() do. A negative answer means nothing
+ * was appended: -1 for a missing inode, a non-file, a read-only volume or a
+ * failed back-end write, -5 when the back end has no stat (so the end is
+ * unknown - appending to offset 0 from there is the bug this replaces). `end`,
+ * when not NULL, receives the new size so the caller can leave its descriptor
+ * at the append point instead of guessing. */
+INT64 vfs_append_write(vfs_fs_t *fs, UINT32 ino, const void *buf, UINT32 len,
+                       UINT64 *end) {
+  UINT64 size = 0;
+  UINT16 mode = 0;
+  INT64  w;
+
+  if (end != NULL) {
+    *end = 0u;
+  }
+  if (fs == NULL || ino == 0u || buf == NULL) {
+    return -1;
+  }
+  if (fs->readonly != 0u || fs->write == NULL || fs->stat == NULL) {
+    kputs("[VFS] append: read-only volume or no back-end write\n");
+    return fs->stat == NULL ? -5 : -1;
+  }
+  if (fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_FILE) {
+    kputs("[VFS] append: not a file\n");
+    return -1;
+  }
+  w = fs->write(fs, ino, size, buf, len);
+  if (w < 0) {
+    kputs("[VFS] append: back-end write failed\n");
+    return -1;
+  }
+  if (end != NULL) {
+    *end = size + (UINT64)w;
+  }
+  return w;
+}
+
 /* Length of a NUL-terminated string, never reading past `cap` bytes. The
  * caller uses it to make sure a name fits the file system. */
 static UINTN vfs_strlen(const char *s, UINTN cap) {
@@ -784,6 +833,36 @@ int vfs_selftest(void) {
         kputs("[VFS] selftest FAIL (truncate+write)\n");
         ok = 0;
       }
+    }
+  }
+  /* O_APPEND is a promise about *where*: the bytes go after what the file
+   * holds, not over it. This check runs on the real root at boot, so a syscall
+   * layer that accepted 0x400 and did nothing with it shows up as a FAIL here
+   * instead of as a log whose first line is rewritten every run and which
+   * never grows. */
+  {
+    UINT32 ino = vfs_lookup_path(fs, VFS_TEST_FILE);
+    UINT8  tail[8];
+    UINT8  whole[sizeof(pattern) + 8u];
+    UINT64 end = 0;
+    UINT32 k;
+
+    for (k = 0; k < sizeof(tail); k++) {
+      tail[k] = (UINT8)(0xF0u + k);
+    }
+    if (ino == 0u ||
+        vfs_append_write(fs, ino, tail, sizeof(tail), &end) !=
+            (INT64)sizeof(tail) ||
+        end != (UINT64)sizeof(pattern) + (UINT64)sizeof(tail)) {
+      kputs("[VFS] selftest FAIL (append)\n");
+      ok = 0;
+    } else if (vfs_read_file(fs, VFS_TEST_FILE, whole, sizeof(whole)) != 0 ||
+               memcmp(whole, pattern, sizeof(pattern)) != 0 ||
+               memcmp(whole + sizeof(pattern), tail, sizeof(tail)) != 0) {
+      kputs("[VFS] selftest FAIL (append content)\n");
+      ok = 0;
+    } else {
+      kputs("[VFS] selftest: O_APPEND extends the file, head untouched\n");
     }
   }
   /* A path that does not fit must be refused, not shortened. The copy that

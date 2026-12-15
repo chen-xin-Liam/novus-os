@@ -333,16 +333,26 @@ static UINT64 fs_fail(task_t *t) {
   return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
 }
 
-/* The two open() flags the kernel acts on. SYS_OPEN takes the path in rdi
+/* The three open() flags the kernel acts on. SYS_OPEN takes the path in rdi
  * (NUL-terminated), the flags in rsi; bit 0 means "create when missing" - the
- * value the desktop has always passed - and 0x200 is O_TRUNC, the POSIX bit
- * applications already define in apps/src/sys.rs. O_TRUNC used to be accepted
- * and ignored: a program that opened a file for rewrite kept every byte past
- * what it wrote, so `echo short > f` over a longer f stayed long. The shell
- * and the file manager worked around it by unlinking the target first, which
- * loses the file outright if the create that follows fails. */
+ * value the desktop has always passed - 0x200 is O_TRUNC and 0x400 is
+ * O_APPEND, the POSIX bits applications already define in apps/src/sys.rs.
+ * O_TRUNC used to be accepted and ignored: a program that opened a file for
+ * rewrite kept every byte past what it wrote, so `echo short > f` over a
+ * longer f stayed long. The shell and the file manager worked around it by
+ * unlinking the target first, which loses the file outright if the create
+ * that follows fails.
+ *
+ * O_APPEND was ignored the same way, and the damage is the mirror image: every
+ * write landed at offset 0, so a caller that appended to a file rewrote its
+ * first bytes and the file never grew. The shell's `>>` only looked right
+ * because it seeked to the end itself first. The flag is carried on the
+ * descriptor now and the write path resolves the end through
+ * vfs_append_write() on every call, so a second writer that grew the file
+ * between two writes cannot make these bytes land in the middle of it. */
 #define FS_OPEN_CREATE 1u
 #define FS_OPEN_TRUNC  0x200u
+#define FS_OPEN_APPEND 0x400u
 
 static void sys_fs_open(trap_frame_t *f) {
   task_t *t = sched_current();
@@ -390,8 +400,19 @@ static void sys_fs_open(trap_frame_t *f) {
   if (ino == 0 || fs == NULL) { f->rax = fs_fail(t); return; }
   for (i = 0; i < TASK_FD_MAX; i++) {
     if (!t->fd[i].used) {
+      UINT64 size = 0;
+      UINT16 mode = 0;
+      /* O_APPEND leaves the descriptor at the end of the file, so a read
+       * before the first write sees what the file already holds rather than
+       * its head. The write path re-resolves the end anyway; this is only the
+       * starting cursor. */
+      t->fd[i].append = (f->rsi & FS_OPEN_APPEND) != 0u ? 1u : 0u;
       t->fd[i].ino = ino;
       t->fd[i].offset = 0;
+      if (t->fd[i].append != 0u && fs->stat != NULL &&
+          fs->stat(fs, ino, &size, &mode) == 0 && mode == VFS_MODE_FILE) {
+        t->fd[i].offset = size;
+      }
       t->fd[i].dir_index = 0;
       t->fd[i].is_dir = 0;
       t->fd[i].fs = fs;
@@ -432,9 +453,19 @@ static void sys_fs_write(trap_frame_t *f) {
       t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = fs_fail(t); return; }
   fs = fd_fs(t, index);
   if (fs == NULL || fs->readonly != 0u) { f->rax = fs_fail(t); return; }
-  n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0) { f->rax = fs_fail(t); return; }
-  t->fd[index].offset += (UINT64)n;
+  if (t->fd[index].append != 0u) {
+    UINT64 end = 0;
+    /* Appending resolves the end on every call, not from the cached offset:
+     * between two writes another descriptor may have grown the file, and
+     * writing at the remembered offset would overwrite its bytes. */
+    n = vfs_append_write(fs, t->fd[index].ino, buf, len, &end);
+    if (n < 0) { f->rax = fs_fail(t); return; }
+    t->fd[index].offset = end;
+  } else {
+    n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
+    if (n < 0) { f->rax = fs_fail(t); return; }
+    t->fd[index].offset += (UINT64)n;
+  }
   t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
 }

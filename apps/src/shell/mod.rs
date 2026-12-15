@@ -747,8 +747,13 @@ impl Shell {
                 /* `>` empties the target through O_TRUNC inside open(). It
                  * used to unlink first and create afterwards, so a full disk
                  * (or a failure in between) left the user with no file at all
-                 * where a shell with truncate leaves an empty one. */
-                let flags = if cmd.append { fs::CREATE } else { fs::CREATE | fs::TRUNC };
+                 * where a shell with truncate leaves an empty one.
+                 *
+                 * `>>` asks for O_APPEND rather than seeking to the end and
+                 * then writing: the kernel re-resolves the end on every write,
+                 * so a stage that grows the file as it goes (or any other
+                 * writer) cannot end up with these bytes written over it. */
+                let flags = if cmd.append { fs::CREATE | fs::APPEND } else { fs::CREATE | fs::TRUNC };
                 match fs::open_flags(ap, flags) {
                     None => {
                         out.write(b"nsh: redirect: cannot open ");
@@ -757,13 +762,6 @@ impl Shell {
                         return 1;
                     }
                     Some(fd) => {
-                        if cmd.append && fs::lseek(fd, 0, fs::SEEK_END) < 0 {
-                            fs::close(fd);
-                            out.write(b"nsh: redirect: cannot seek ");
-                            out.write(ap.as_bytes());
-                            out.write(b"\n");
-                            return 1;
-                        }
                         let mut fsink = FileSink::new(fd);
                         status = cmds::run(self, &cmd, &mut stdin, &mut fsink);
                         fs::close(fd);
