@@ -1183,6 +1183,31 @@ const CASES: &[Case] = &[
         src: "def f(a, b=2):\n    return a + b\ntry:\n    print(f())\nexcept TypeError:\n    print('missing')\nprint(f(1))",
         expect: "missing\n3\n",
     },
+    /* `**` used to be a double computation cast back to int: 3 ** 34 lost the
+     * last digit, 2 ** 100 came out as INT64_MIN, 2 ** -1 as 0 and 0 ** -1 also
+     * as INT64_MIN instead of ZeroDivisionError. */
+    Case {
+        name: "pow_int_exact_and_overflow",
+        src: "print(3 ** 34)\nprint((-2) ** 63)\nprint(2 ** 62)\ntry:\n    print(2 ** 64)\nexcept OverflowError:\n    print('overflow')",
+        expect: "16677181699666569\n-9223372036854775808\n4611686018427387904\noverflow\n",
+    },
+    Case {
+        name: "pow_negative_exponent_is_float",
+        src: "print(2 ** -1)\nprint(4 ** -2)\nprint((-2) ** -1)\ntry:\n    print(0 ** -1)\nexcept ZeroDivisionError:\n    print('zdiv')",
+        expect: "0.5\n0.0625\n-0.5\nzdiv\n",
+    },
+    Case {
+        name: "pow_fractional_exponent",
+        src: "print(2 ** 0.5)\nprint(abs(2 ** 0.5 - 1.4142135623730951) < 1e-12)\nprint(1.5 ** 2.5)",
+        expect: "1.414213\nTrue\n2.755675\n",
+    },
+    /* Shift counts were used raw: 1 << -1 masked to 1 << 63 (INT64_MIN) and
+     * 1 << 64 wrapped to 1, both undefined behaviour in C. */
+    Case {
+        name: "shift_invalid_counts",
+        src: "print(1 << 10)\nprint(-8 >> 1)\ntry:\n    print(1 << -1)\nexcept ValueError:\n    print('value')\ntry:\n    print(1 << 64)\nexcept OverflowError:\n    print('overflow')\ntry:\n    print('a' << 1)\nexcept TypeError:\n    print('type')",
+        expect: "1024\n-4\nvalue\noverflow\ntype\n",
+    },
 ];
 
 fn compile(src: &str) -> Option<(Vec<u8>, usize)> {

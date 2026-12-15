@@ -2196,6 +2196,21 @@ static void vm_push_arith(PyFrame *f, PyObject *a, PyObject *b, PyObject *r) {
     else vm_raise_builtin(f, "TypeError", 9);
 }
 
+/* `**`, `<<` and `>>` report why they failed instead of only returning NULL, so
+ * `0 ** -1`, `2 ** 100` and `1 << -1` raise what CPython raises instead of
+ * yielding NULL (printed as None) or a masked/overflowed number. */
+static void vm_push_num_err(PyFrame *f, int err) {
+    switch (err) {
+    case PY_NUM_ZDIV:     vm_raise_builtin(f, "ZeroDivisionError", 17); break;
+    case PY_NUM_OVERFLOW: vm_raise_builtin(f, "OverflowError", 13); break;
+    case PY_NUM_VALUE:    vm_raise_builtin(f, "ValueError", 10); break;
+    /* negative base with a fractional exponent is a complex number there,
+     * and this VM has no complex type */
+    case PY_NUM_COMPLEX:
+    default:              vm_raise_builtin(f, "TypeError", 9); break;
+    }
+}
+
 static int32_t py_vm_run_frame(PyFrame *f) {
     while (1) {
         /* An allocation that could not be served leaves its NULL somewhere on
@@ -2423,18 +2438,24 @@ static int32_t py_vm_run_frame(PyFrame *f) {
         case OP_BINARY_DIV:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_div(a,b)); break; }
         case OP_BINARY_MOD:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_mod(a,b)); break; }
         case OP_BINARY_FLOORDIV: { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push_arith(f, a, b, py_floordiv(a,b)); break; }
-        case OP_BINARY_POWER:    { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_pow(a,b)); break; }
+        case OP_BINARY_POWER:    { PyObject *b=vm_pop(f), *a=vm_pop(f);
+                                    int err = PY_NUM_OK;
+                                    PyObject *r = py_pow_err(a, b, &err);
+                                    if (r) vm_push(f, r); else vm_push_num_err(f, err);
+                                    break; }
         case OP_BINARY_AND:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_bool_new(py_is_truthy(a) && py_is_truthy(b))); break; }
         case OP_BINARY_OR:       { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_bool_new(py_is_truthy(a) || py_is_truthy(b))); break; }
         case OP_BINARY_XOR:      { PyObject *b=vm_pop(f), *a=vm_pop(f); vm_push(f, py_bool_new((py_is_truthy(a) != py_is_truthy(b)))); break; }
         case OP_BINARY_LSHIFT:   { PyObject *b=vm_pop(f), *a=vm_pop(f);
-                                    if (a && a->kind==PY_INT && b && b->kind==PY_INT)
-                                        vm_push(f, py_int_new(((PyInt*)a)->value << ((PyInt*)b)->value));
-                                    else vm_push(f, py_int_new(0)); break; }
+                                    int err = PY_NUM_OK;
+                                    PyObject *r = py_shift(a, b, 1, &err);
+                                    if (r) vm_push(f, r); else vm_push_num_err(f, err);
+                                    break; }
         case OP_BINARY_RSHIFT:   { PyObject *b=vm_pop(f), *a=vm_pop(f);
-                                    if (a && a->kind==PY_INT && b && b->kind==PY_INT)
-                                        vm_push(f, py_int_new(((PyInt*)a)->value >> ((PyInt*)b)->value));
-                                    else vm_push(f, py_int_new(0)); break; }
+                                    int err = PY_NUM_OK;
+                                    PyObject *r = py_shift(a, b, 0, &err);
+                                    if (r) vm_push(f, r); else vm_push_num_err(f, err);
+                                    break; }
 
         case OP_UNARY_NEG:    { PyObject *a=vm_pop(f); vm_push(f, py_neg(a)); break; }
         case OP_UNARY_POS:    { PyObject *a=vm_pop(f); vm_push(f, py_pos(a)); break; }

@@ -620,6 +620,24 @@ PyObject *py_mod(PyObject *a, PyObject *b);
 PyObject *py_floordiv(PyObject *a, PyObject *b);
 PyObject *py_pow(PyObject *a, PyObject *b);
 PyObject *py_neg(PyObject *a);
+
+/* Numeric error reporting for the fallible operators.
+ *
+ * `**` and `<<`/`>>` can fail for reasons that are not "wrong operand type":
+ * 0 ** -1 divides by zero, 2 ** 100 does not fit int64, 1 << -1 is an invalid
+ * shift count. Returning NULL alone cannot tell those apart (the caller would
+ * have said TypeError), and computing them anyway was undefined behaviour:
+ * 0 ** -1 came back as INT64_MIN and 1 << -1 as INT64_MIN too. These helpers
+ * hand back a code instead, and the VM raises the matching exception. */
+#define PY_NUM_OK       0
+#define PY_NUM_ZDIV     1   /* ZeroDivisionError */
+#define PY_NUM_OVERFLOW 2   /* OverflowError (no bignum: result > int64) */
+#define PY_NUM_TYPE     3   /* TypeError */
+#define PY_NUM_COMPLEX  4   /* negative base, non-integer exponent */
+#define PY_NUM_VALUE    5   /* ValueError (negative shift count) */
+
+PyObject *py_pow_err(PyObject *a, PyObject *b, int *err);
+PyObject *py_shift(PyObject *a, PyObject *b, int left, int *err);
 PyObject *py_pos(PyObject *a);
 PyObject *py_invert(PyObject *a);
 

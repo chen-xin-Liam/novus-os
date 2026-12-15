@@ -59,6 +59,100 @@ static inline double ipow_impl(double base, int64_t exp) {
     return r;
 }
 
+/* No libm here, so ln/exp are hand-rolled; py_pow_double() feeds them into
+ * `exp(y * ln(x))`. Accuracy is a few ulp over the ranges the tests use
+ * (|error| < 1e-12 relative), which is far below the 6 decimals print() shows. */
+static double py_log(double x) {
+    union { double d; uint64_t u; } bits;
+    bits.d = x;
+    int e = (int)((bits.u >> 52) & 0x7FF) - 1023;
+    /* keep the mantissa in [1, 2) by restoring the implicit leading one */
+    bits.u = (bits.u & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+    double m = bits.d;
+    if (m > 1.4142135623730951) { m *= 0.5; e += 1; }  /* |z| <= 1/3 */
+    double z = (m - 1.0) / (m + 1.0);
+    double z2 = z * z;
+    double sum = 0.0, term = z;
+    /* ln(m) = 2 * atanh(z) = 2 * (z + z^3/3 + z^5/5 + ...) */
+    for (int k = 1; k <= 23; k += 2) {
+        sum += term / (double)k;
+        term *= z2;
+    }
+    return 2.0 * sum + (double)e * 0.693147180559945309417;
+}
+
+static double py_exp(double y) {
+    const double LN2 = 0.693147180559945309417;
+    if (y > 709.0) return 1.0e308 * 10.0;   /* inf; caller turns this into
+                                             * OverflowError when it matters */
+    if (y < -708.0) return 0.0;
+    double k = py_floor(y / LN2 + 0.5);
+    double r = y - k * LN2;                 /* |r| <= ln2 / 2 */
+    double sum = 1.0, term = 1.0;
+    for (int i = 1; i <= 14; i++) {
+        term *= r / (double)i;
+        sum += term;
+    }
+    int ki = (int)k;
+    if (ki < -1022) return 0.0;             /* below the smallest normal */
+    union { double d; uint64_t u; } scale;
+    scale.u = (uint64_t)(ki + 1023) << 52;  /* 2^k */
+    return sum * scale.d;
+}
+
+/* x ** y in double. `*err` becomes non-zero where CPython raises or returns a
+ * complex, so the caller never has to guess from a NULL result. */
+static double py_pow_double(double base, double e, int *err) {
+    if (e == 0.0) return 1.0;               /* 0.0 ** 0 == 1.0 */
+    if (base == 0.0) {
+        if (e < 0.0) { *err = PY_NUM_ZDIV; return 0.0; }
+        return 0.0;
+    }
+    double fl = py_floor(e);
+    if (fl == e && fl > -9.2e18 && fl < 9.2e18) {
+        return ipow_impl(base, (int64_t)e); /* integral exponent: exact-ish */
+    }
+    if (base < 0.0) { *err = PY_NUM_COMPLEX; return 0.0; }
+    double r = py_exp(e * py_log(base));
+    if (r > 1.0e308 * 10.0) *err = PY_NUM_OVERFLOW;
+    return r;
+}
+
+/* Signed 64-bit multiply that reports overflow instead of wrapping (C says a
+ * signed overflow is UB, so the check is done in unsigned arithmetic). */
+static int mul_i64(int64_t x, int64_t y, int64_t *out) {
+    int neg = (x < 0) != (y < 0);
+    uint64_t ux = (x < 0) ? (~(uint64_t)x + 1u) : (uint64_t)x;
+    uint64_t uy = (y < 0) ? (~(uint64_t)y + 1u) : (uint64_t)y;
+    uint64_t p;
+    if (ux != 0 && uy > 0xFFFFFFFFFFFFFFFFull / ux) return 0;
+    p = ux * uy;
+    if (neg) {
+        if (p > 0x8000000000000000ull) return 0;
+        *out = (int64_t)(~p + 1u);
+    } else {
+        if (p > 0x7FFFFFFFFFFFFFFFull) return 0;
+        *out = (int64_t)p;
+    }
+    return 1;
+}
+
+/* Exact int64 power. Returns 0 when the result does not fit, so `2 ** 100`
+ * reports OverflowError instead of being cast from a double (which used to
+ * yield INT64_MIN). */
+static int ipow_i64(int64_t base, int64_t e, int64_t *out) {
+    int64_t r = 1;
+    while (e > 0) {
+        if (e & 1) {
+            if (!mul_i64(r, base, &r)) return 0;
+        }
+        e >>= 1;
+        if (e && !mul_i64(base, base, &base)) return 0;
+    }
+    *out = r;
+    return 1;
+}
+
 /* -------------------------------------------------------------------------
  * Singletons
  * ------------------------------------------------------------------------- */
@@ -1285,19 +1379,50 @@ static inline PyObject *num_floordiv(PyObject *a, PyObject *b) {
     return 0;
 }
 
-static inline PyObject *num_pow(PyObject *a, PyObject *b) {
+/* `**` used to run every combination through ipow_impl() (a double), which
+ * lost the low digits of big exact powers (3 ** 34 printed ...568), truncated a
+ * fractional exponent to an integer (2 ** 0.5 == 1.0), returned 0 for a
+ * negative integer exponent (2 ** -1) and produced INT64_MIN for 0 ** -1 (a
+ * ZeroDivisionError in CPython) and for anything above int64 (2 ** 100).
+ * Integer ** integer now stays in integer arithmetic, negative exponents
+ * produce a float like CPython, and the failure cases report a code. */
+PyObject *py_pow_err(PyObject *a, PyObject *b, int *err) {
+    if (err) *err = PY_NUM_OK;
+    if (!a || !b) { if (err) *err = PY_NUM_TYPE; return 0; }
+
     if (a->kind == PY_INT && b->kind == PY_INT) {
-        return py_int_new((int64_t)ipow_impl((double)((PyInt *)a)->value,
-                                              ((PyInt *)b)->value));
+        int64_t base = ((PyInt *)a)->value;
+        int64_t e = ((PyInt *)b)->value;
+        if (e >= 0) {
+            int64_t r;
+            if (!ipow_i64(base, e, &r)) {
+                if (err) *err = PY_NUM_OVERFLOW;
+                return 0;
+            }
+            return py_int_new(r);
+        }
+        /* Negative exponent: CPython returns a float, so 2 ** -1 is 0.5. */
+        if (base == 0) {
+            if (err) *err = PY_NUM_ZDIV;
+            return 0;
+        }
+        if (base == 1) return py_float_new(1.0);
+        if (base == -1) return py_float_new((e & 1) ? -1.0 : 1.0);
+        return py_float_new(py_pow_double((double)base, (double)e, err));
     }
+
     if ((a->kind == PY_INT || a->kind == PY_FLOAT) &&
         (b->kind == PY_INT || b->kind == PY_FLOAT)) {
         double da = (a->kind == PY_INT) ? (double)((PyInt *)a)->value
                                         : ((PyFloat *)a)->value;
         double db = (b->kind == PY_INT) ? (double)((PyInt *)b)->value
                                         : ((PyFloat *)b)->value;
-        return py_float_new(ipow_impl(da, (int64_t)db));
+        double r = py_pow_double(da, db, err);
+        if (err && *err) return 0;
+        return py_float_new(r);
     }
+
+    if (err) *err = PY_NUM_TYPE;
     return 0;
 }
 
@@ -1438,8 +1563,47 @@ PyObject *py_floordiv(PyObject *a, PyObject *b) {
 }
 
 PyObject *py_pow(PyObject *a, PyObject *b) {
-    if (!a || !b) return 0;
-    return num_pow(a, b);
+    int err = PY_NUM_OK;
+    return py_pow_err(a, b, &err);
+}
+
+/* `<<` and `>>`. The VM used to shift the raw int64 (`(int64_t)a << b`), which
+ * is undefined behaviour for a negative or >= 64 count: on x86-64 the count is
+ * masked, so `1 << -1` silently produced INT64_MIN and `1 << 64` produced 1.
+ * Non-integer operands fell into a `else vm_push(py_int_new(0))` and printed 0.
+ * CPython says ValueError / (a big int, i.e. OverflowError here, no bignum) /
+ * TypeError respectively. */
+PyObject *py_shift(PyObject *a, PyObject *b, int left, int *err) {
+    if (err) *err = PY_NUM_OK;
+    if (!a || !b || a->kind != PY_INT || b->kind != PY_INT) {
+        if (err) *err = PY_NUM_TYPE;
+        return 0;
+    }
+    int64_t v = ((PyInt *)a)->value;
+    int64_t n = ((PyInt *)b)->value;
+    if (n < 0) {                       /* ValueError: negative shift count */
+        if (err) *err = PY_NUM_VALUE;
+        return 0;
+    }
+    if (n >= 64) {                     /* would need a bignum */
+        if (left) {
+            if (v != 0) {
+                if (err) *err = PY_NUM_OVERFLOW;
+                return 0;
+            }
+            return py_int_new(0);      /* 0 << n is still 0 */
+        }
+        return py_int_new(v < 0 ? -1 : 0);   /* a right shift fills with sign */
+    }
+    if (left) {
+        int64_t r;
+        if (!mul_i64(v, (int64_t)1 << n, &r)) {
+            if (err) *err = PY_NUM_OVERFLOW;
+            return 0;
+        }
+        return py_int_new(r);
+    }
+    return py_int_new(v >> n);
 }
 
 PyObject *py_neg(PyObject *a) {
