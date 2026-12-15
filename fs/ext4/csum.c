@@ -221,6 +221,131 @@ void ext4_csum_extent_block(ext4_fs_t *fs, UINT32 ino, UINT32 gen,
   ext4_wr32(blk + tail, c);
 }
 
+/**
+ * Check an inode against the checksum ext4_csum_inode() stamped at 0x7C (low
+ * half) and 0x82 (high half, only when i_extra_isize reaches it).
+ *
+ * The inode is 256 bytes inside a table block that is written whole, so a
+ * torn write can leave one half of the record from the old version and the
+ * other from the new: i_size from before the write, i_block from after it.
+ * The mixture parses - every number is a plausible one - and the reader then
+ * maps blocks the file no longer owns, or reports a size the blocks do not
+ * cover. The checksum is what makes the two-version record visible.
+ *
+ * A slot whose checksum field is zero has never been stamped, so there is no
+ * claim to check: mkfs leaves free inodes in a lazily initialised table with
+ * the field at zero, and so does this driver for the inodes it created before
+ * a volume was switched to metadata_csum. Those slots are accepted, the same
+ * rule a directory block with a zero tail follows.
+ *
+ * Returns 1 when the inode matches, 0 when it does not. Volumes without the
+ * feature answer 1.
+ */
+int ext4_csum_inode_ok(const ext4_fs_t *fs, UINT32 ino, const UINT8 *inode) {
+  UINT32 c;
+  UINT32 pos;
+  UINT8  io[4];
+  UINT8  zero[2];
+  UINT16 low;
+  UINT16 hi;
+  UINT16 extra;
+  int    has_hi;
+
+  if (fs == NULL || inode == NULL || fs->metadata_csum == 0u) {
+    return 1;
+  }
+  if (fs->inode_size < 0x80u) {
+    return 0;
+  }
+  extra = (fs->inode_size > 0x80u) ? ext4_rd16(inode + 0x80) : 0u;
+  has_hi = (fs->inode_size > 0x82u) && (extra >= 4u);
+  low = ext4_rd16(inode + 0x7Cu);
+  hi = (has_hi != 0) ? ext4_rd16(inode + 0x82u) : 0u;
+  if (low == 0u && hi == 0u) {
+    return 1; /* never stamped: nothing to compare against */
+  }
+
+  zero[0] = 0u;
+  zero[1] = 0u;
+  ext4_wr32(io, ino);
+  /* Same three-part hash the writer takes: inode number, generation, then the
+   * record with both checksum halves reading as zero. */
+  c = ext4_crc32c(fs->csum_seed, io, 4u);
+  c = ext4_crc32c(c, inode + 0x64, 4u);
+  c = ext4_crc32c(c, inode, 0x7Cu);
+  c = ext4_crc32c(c, zero, 2u);
+  pos = 0x7Eu;
+  if (pos < fs->inode_size) {
+    UINT32 end = (fs->inode_size < 0x82u) ? fs->inode_size : 0x82u;
+
+    if (pos < end) {
+      c = ext4_crc32c(c, inode + pos, end - pos);
+    }
+  }
+  if (has_hi != 0) {
+    c = ext4_crc32c(c, zero, 2u);
+    pos = 0x84u;
+  } else {
+    pos = 0x82u;
+  }
+  if (pos < fs->inode_size) {
+    c = ext4_crc32c(c, inode + pos, fs->inode_size - pos);
+  }
+  if (low != (UINT16)(c & 0xFFFFu)) {
+    return 0;
+  }
+  if (has_hi != 0 && hi != (UINT16)((c >> 16) & 0xFFFFu)) {
+    return 0;
+  }
+  return 1;
+}
+
+/**
+ * Check one extent tree node against the crc32c ext4_csum_extent_block()
+ * stamped four bytes past its declared capacity (12 + eh_max * 12).
+ *
+ * A leaf block holds several extents and a split rewrites it in place, so a
+ * write cut in half leaves some runs from the old leaf and some from the new
+ * one, with eh_entries counting a mixture. Reading that maps logical blocks to
+ * physical blocks the file never owned; the reader has no other way to tell,
+ * because every run looks well formed. The tail the writer stamps is the only
+ * witness that the node is one version and not two.
+ *
+ * A node whose tail is zero was never stamped (no checksum was ever written
+ * there) and is accepted, mirroring the writer's no-op.
+ *
+ * Returns 1 when the node matches, 0 when it does not. Volumes without the
+ * feature answer 1.
+ */
+int ext4_csum_extent_block_ok(const ext4_fs_t *fs, UINT32 ino, UINT32 gen,
+                              const UINT8 *blk) {
+  UINT32 max;
+  UINT32 tail;
+  UINT32 c;
+  UINT8  io[4];
+  UINT8  g[4];
+
+  if (fs == NULL || blk == NULL || fs->metadata_csum == 0u) {
+    return 1;
+  }
+  max = ext4_rd16(blk + 4u);
+  tail = 12u + max * 12u;
+  if (tail + 4u > fs->block_size) {
+    /* A capacity that points outside the block is not something a stamped
+     * node can say: there is no tail to compare against. */
+    return 0;
+  }
+  if (ext4_rd32(blk + tail) == 0u) {
+    return 1;
+  }
+  ext4_wr32(io, ino);
+  ext4_wr32(g, gen);
+  c = ext4_crc32c(fs->csum_seed, io, 4u);
+  c = ext4_crc32c(c, g, 4u);
+  c = ext4_crc32c(c, blk, tail);
+  return (ext4_rd32(blk + tail) == c) ? 1 : 0;
+}
+
 void ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
                             const UINT8 *bitmap) {
   UINT32 c;

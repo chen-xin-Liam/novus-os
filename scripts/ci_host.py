@@ -35,6 +35,9 @@ OPTIONAL_SHELL = (
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
     "ext4-meta-csum-selftest.sh",
+    # The same read-side rule for the two records the block map runs on: the
+    # inode (size + extent root) and every extent tree node.
+    "ext4-inode-csum-selftest.sh",
     # sync() on a real disk is only durable after a cache flush. These two run
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.

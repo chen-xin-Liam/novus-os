@@ -207,7 +207,7 @@ static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 dir_ino,
   if (*stop) {
     return;
   }
-  if (ext4_map_block(fs, dir, lblk, &phys) != 1) {
+  if (ext4_map_block(fs, dir_ino, dir, lblk, &phys) != 1) {
     return; /* hole or error: skip */
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -268,7 +268,7 @@ static int dir_each_entry(ext4_fs_t *fs, UINT32 dir_ino, ext4_dirent_fn cb,
     UINT64 phys = 0;
     UINT8  levels;
 
-    if (ext4_map_block(fs, &dir, 0, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, 0, &phys) != 1) {
       return -1;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -286,7 +286,7 @@ static int dir_each_entry(ext4_fs_t *fs, UINT32 dir_ino, ext4_dirent_fn cb,
   for (lblk = 0; lblk < nblocks && !stop; lblk++) {
     UINT64 phys = 0;
 
-    if (ext4_map_block(fs, &dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -392,7 +392,7 @@ static int dir_deindex(ext4_fs_t *fs, ext4_inode_t *dir, UINT32 dir_ino) {
   if (dir->size < (UINT64)bs * 2u) {
     return -1; /* only the root block: nothing to linearise */
   }
-  if (ext4_map_block(fs, dir, 0, &phys) != 1) {
+  if (ext4_map_block(fs, dir_ino, dir, 0, &phys) != 1) {
     return -1;
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -471,7 +471,7 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     UINT64 phys = 0;
     UINT32 off = 0;
 
-    if (ext4_map_block(fs, &dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -758,7 +758,7 @@ static int dir_find_entry(ext4_fs_t *fs, UINT32 dir_ino,
     UINT64 phys = 0;
     UINT32 off = 0;
 
-    if (ext4_map_block(fs, dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -912,7 +912,7 @@ static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
   if (ext4_inode_read(fs, child_ino, &child) != 0) {
     return -1;
   }
-  if (ext4_map_block(fs, &child, 0, &phys) != 1) {
+  if (ext4_map_block(fs, child_ino, &child, 0, &phys) != 1) {
     return -1;
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {

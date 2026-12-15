@@ -30,8 +30,8 @@ UINT64 ext4_inode_block(const ext4_fs_t *fs, UINT32 ino);
 
 /* Map one logical block of `in` to a physical one. Returns 1 when the block
  * is mapped, 0 when it is a hole and -1 on error. */
-int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
-                   UINT64 *phys);
+int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                   UINT32 lblk, UINT64 *phys);
 
 /* Insert one extent into an inode's extent tree, growing the tree when the
  * inode's own node runs out of room. `in` is updated in place; the caller
@@ -77,6 +77,13 @@ void   ext4_csum_bitmap_store(ext4_fs_t *fs, UINT32 leader, int inode_bitmap,
  * answers 1, so a caller can refuse on 0 without asking first. */
 int    ext4_csum_super_ok(const ext4_fs_t *fs, const UINT8 *sb);
 int    ext4_csum_group_desc_ok(const ext4_fs_t *fs, UINT32 g, const UINT8 *desc);
+/* The same read for the two records the block map runs on: the inode itself
+ * and every extent tree node. A slot that is all zero (a free inode in a
+ * lazily initialised table) and a node whose tail is zero (never stamped) are
+ * accepted, so a volume that was never checksummed in one place still works. */
+int    ext4_csum_inode_ok(const ext4_fs_t *fs, UINT32 ino, const UINT8 *inode);
+int    ext4_csum_extent_block_ok(const ext4_fs_t *fs, UINT32 ino, UINT32 gen,
+                                 const UINT8 *blk);
 
 /* The group whose descriptor holds the block/inode bitmap of group `g`: in a
  * flex group that is its first member. */
