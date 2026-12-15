@@ -157,6 +157,7 @@ OPTIONAL_SHELL = (
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
+    "ntfs-mkdir-dot-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",

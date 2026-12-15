@@ -1518,10 +1518,28 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
     (void)ntfs_record_free(fs, rec);
     return 0u;
   }
-  /* A new directory needs its own "." and ".." entries. */
+  /* A new directory needs its own "." and ".." entries. Their return values
+   * used to be discarded: a write of either entry that did not land still
+   * returned this record, so mkdir reported success for a directory that is
+   * listed by its parent but has no "." or ".." at all. Undo the entries and
+   * the parent's name before giving the record back when either write fails. */
   if (is_dir) {
-    (void)ntf_index_add(fs, rec, rec, ".", 1u, 0u);
-    (void)ntf_index_add(fs, rec, dir, "..", 1u, 0u);
+    if (ntf_index_add(fs, rec, rec, ".", 1u, 0u) != 0) {
+      goto undo;
+    }
+    if (ntf_index_add(fs, rec, dir, "..", 1u, 0u) != 0) {
+      (void)ntf_index_remove(fs, rec, ".");
+      goto undo;
+    }
+    return rec;
+  undo:
+    /* Remove the parent's name before releasing the record: if that write
+     * fails the record is still referenced, so it must not be freed. */
+    if (ntf_index_remove(fs, dir, name) != 0) {
+      return rec;
+    }
+    (void)ntfs_record_free(fs, rec);
+    return 0u;
   }
   return rec;
 }
