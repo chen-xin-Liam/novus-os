@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, sinfo, sys, ui, wm};
+use novus_apps::{fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -78,6 +78,8 @@ const SORT_TYPE: u8 = 2;
 
 const KEY_UP: u32 = wm::KEY_UP;
 const KEY_DOWN: u32 = wm::KEY_DOWN;
+const KEY_LEFT: u32 = wm::KEY_LEFT;
+const KEY_RIGHT: u32 = wm::KEY_RIGHT;
 const KEY_HOME: u32 = wm::KEY_HOME;
 const KEY_END: u32 = wm::KEY_END;
 const KEY_PGUP: u32 = wm::KEY_PGUP;
@@ -135,6 +137,11 @@ struct State {
     total: u16,
     sel: usize,
     offset: usize,
+    /* The mouse wheel scrolls the view without dragging the selection along,
+     * the way Explorer does. While this is set, `draw` must not pull the view
+     * back to the selected row; the next key press or row click re-anchors
+     * the selection to what is actually on screen. */
+    free_scroll: bool,
     sort: u8,
     filter: [u8; DIALOG_CAP],
     filter_len: usize,
@@ -164,6 +171,13 @@ struct State {
      * live root and the session come up around the desktop start; a file
      * manager opened in that window must not stay stuck on an error. */
     retry_ticks: u16,
+    /* The address bar is an input field, not a label: clicking it starts an
+     * edit seeded with the current path and select-all (typing replaces it),
+     * Backspace deletes a character instead of going Up, Enter navigates to
+     * whatever was typed. The rules live in `pathbar` so the host tests can
+     * compile them. */
+    pbar: pathbar::Bar,
+    pbar_focus: bool,
 }
 
 impl State {
@@ -225,6 +239,7 @@ impl State {
     }
 
     fn clamp_selection(&mut self) {
+        self.free_scroll = false;
         if self.dn == 0 {
             self.sel = 0;
             self.offset = 0;
@@ -236,6 +251,60 @@ impl State {
         if self.offset >= self.dn {
             self.offset = 0;
         }
+    }
+
+    /// Bring the selected row back into view. `clamp_selection()` only keeps
+    /// the *index* legal; it leaves the scroll offset where the previous list
+    /// happened to be, so a filter typed while scrolled down showed matches
+    /// starting from the middle and a re-sort left the selected file off the
+    /// screen entirely while the view stayed on some unrelated rows.
+    fn show_selected(&mut self) {
+        let shown = visible_rows(self).max(1);
+
+        self.free_scroll = false;
+        if self.dn == 0 {
+            self.sel = 0;
+            self.offset = 0;
+            return;
+        }
+        if self.sel >= self.dn {
+            self.sel = self.dn - 1;
+        }
+        if self.sel < self.offset {
+            self.offset = self.sel;
+        }
+        if self.sel >= self.offset + shown {
+            self.offset = self.sel + 1 - shown;
+        }
+        if self.offset + shown > self.dn {
+            self.offset = self.dn.saturating_sub(shown);
+        }
+    }
+
+    /// Index in the new display order of the row that carries `name`, if the
+    /// filter still shows it. Used to keep the selected file selected across
+    /// a sort: the index it had before is meaningless once the order changed.
+    fn find_row(&self, name: &str) -> Option<usize> {
+        for i in 0..self.dn {
+            if self.rows[self.disp[i] as usize].name() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// After a wheel scroll the selected row may be off screen. Pull the
+    /// selection back onto what is visible first, so an arrow key moves on
+    /// from the rows the user is looking at instead of scrolling the view
+    /// back to a row the wheel passed.
+    fn anchor_selection(&mut self) {
+        if !self.free_scroll {
+            return;
+        }
+        let shown = visible_rows(self).max(1);
+
+        self.sel = listview::anchored(self.sel, self.offset, shown, self.dn);
+        self.free_scroll = false;
     }
 
     fn row_at(&self, pos: usize) -> Option<Row> {
@@ -341,6 +410,8 @@ impl State {
     fn apply(&mut self, v: View, port: u64) {
         self.filter_len = 0;
         self.filter_focus = false;
+        self.pbar_focus = false;
+        self.pbar.clear();
         self.disk = v.disk;
         self.dir = v.dir;
         if v.disk {
@@ -481,7 +552,10 @@ impl State {
                 self.go(View::disk_path(path, len), port);
                 return;
             }
-            if text.ends_with(".exe") {
+            /* `.EXE` as well as `.exe`: a FAT stick from Windows lists
+             * SETUP.EXE upper-case, and the bare ends_with(".exe") sent it to
+             * "no program for this file". */
+            if openwith::is_exe(row.name()) {
                 self.status = if fs::pe32_exec(text) {
                     "已交给 WOW32 执行"
                 } else {
@@ -489,7 +563,23 @@ impl State {
                 };
                 return;
             }
-            self.status = "文件：无法确定用什么程序打开";
+            /* A photo gets the viewer. The path rides in a launch slot because
+             * spawn_name() carries only the app's name; if the viewer is
+             * already up it drains the slot on its next idle poll and swaps the
+             * picture, so the second double-click is not a no-op. */
+            if let Some(app) = openwith::app_for(row.name()) {
+                self.status = if !launch::put(app, text.as_bytes()) {
+                    "无法把路径交给看图"
+                } else {
+                    match sinfo::spawn_name(port, app) {
+                        Some(0) => "已用看图打开",
+                        Some(-100) => "看图已在运行，正在换图",
+                        _ => "无法启动看图",
+                    }
+                };
+                return;
+            }
+            self.status = "文件：没有能打开这类文件的应用";
         } else {
             match row.kind {
                 sinfo::KIND_APP | sinfo::KIND_EXE => {
@@ -637,6 +727,19 @@ impl State {
         };
         let src = core::str::from_utf8(&self.clip[..self.clip_len]).unwrap_or("");
         let out = core::str::from_utf8(&dst[..dst_len]).unwrap_or("");
+        /* A folder cannot be put inside itself. Without this, pasting a copied
+         * folder while standing inside it made copy_tree() create the new
+         * folder in the source, then read the source again and find that new
+         * folder as another item to copy: eight levels of nesting and eight
+         * copies of every file, from one paste. A cut/move into its own subtree
+         * is just as bad (the directory ends up with no path back). */
+        if let Some(st) = fs::stat(src) {
+            if st.mode == fs::MODE_DIR && pathbar::inside(src, out) {
+                self.status = "不能把文件夹放进它自己里面";
+                self.menu.close();
+                return;
+            }
+        }
         let ok = if self.clip_cut {
             fs::rename(src, out)
         } else {
@@ -659,13 +762,117 @@ impl State {
     }
 
     fn sort_next(&mut self) {
+        /* The selected row is remembered by name: its display index means
+         * nothing once the order changes, and keeping the old index left the
+         * cursor on whatever file now happened to be at that position while
+         * the view stayed at the old scroll offset. */
+        let mut keep = [0u8; 57];
+        let mut keep_len = 0usize;
+
+        if let Some(r) = self.current() {
+            keep_len = r.name().len().min(keep.len());
+            keep[..keep_len].copy_from_slice(&r.name().as_bytes()[..keep_len]);
+        }
         self.sort = (self.sort + 1) % 3;
         self.rebuild_display();
+        if keep_len > 0 {
+            if let Ok(name) = core::str::from_utf8(&keep[..keep_len]) {
+                if let Some(i) = self.find_row(name) {
+                    self.sel = i;
+                }
+            }
+        }
+        self.show_selected();
         self.status = match self.sort {
             SORT_SIZE => "按大小排序",
             SORT_TYPE => "按类型排序",
             _ => "按名称排序",
         };
+    }
+
+    /// The address bar has focus. Backspace edits (it must NOT run `up()`:
+    /// that is what made it feel like a label with a trap in it), Enter
+    /// navigates, Esc puts the field back as it was.
+    fn path_key(&mut self, key: u32, port: u64) {
+        match key {
+            KEY_ESC => {
+                self.pbar.clear();
+                self.pbar_focus = false;
+                self.status = "已放弃输入路径";
+            }
+            KEY_ENTER => self.path_commit(port),
+            KEY_LEFT => {
+                if self.pbar.left() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_RIGHT => {
+                if self.pbar.right() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_HOME => {
+                if self.pbar.home() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_END => {
+                if self.pbar.end() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_BACK => {
+                if self.pbar.back() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            KEY_DELETE => {
+                if self.pbar.del() {
+                    self.status = "输入路径后按 Enter";
+                }
+            }
+            _ => {
+                let Some(c) = char::from_u32(key) else { return };
+                if c.is_control() {
+                    return;
+                }
+                let mut enc = [0u8; 4];
+                let bytes = c.encode_utf8(&mut enc);
+
+                if !self.pbar.insert(bytes) {
+                    self.status = "路径太长，最多 127 字节";
+                }
+            }
+        }
+    }
+
+    /// Take what was typed into the address bar to the file system. The
+    /// target has to exist and be a directory: a typo must say so instead of
+    /// showing an empty list as if the directory existed.
+    fn path_commit(&mut self, port: u64) {
+        let cur = if self.disk { self.path() } else { "/" };
+        let mut p = [0u8; PATH_CAP];
+        let Some(n) = pathbar::resolve(cur, self.pbar.text(), &mut p) else {
+            self.status = "路径为空或含非法字符";
+            return;
+        };
+        let Ok(target) = core::str::from_utf8(&p[..n]) else {
+            self.status = "路径不是有效的 UTF-8";
+            return;
+        };
+        match fs::stat(target) {
+            Some(st) if st.mode == fs::MODE_DIR => {
+                self.pbar_focus = false;
+                self.pbar.clear();
+                self.go(View::disk_path(p, n), port);
+            }
+            Some(_) => {
+                /* A file, not a folder: say which, the user may have opened
+                 * by habit and only the last segment is wrong. */
+                self.status = "这是一个文件，不是文件夹";
+            }
+            None => self.status = "没有这个目录",
+        }
     }
 
     fn search_key(&mut self, key: u32) {
@@ -674,12 +881,26 @@ impl State {
                 self.filter_len = 0;
                 self.filter_focus = false;
                 self.rebuild_display();
+                self.show_selected();
             }
             KEY_ENTER => self.filter_focus = false,
             KEY_BACK => {
                 if self.filter_len > 0 {
-                    self.filter_len -= 1;
+                    /* 退格删一个字符，不是一个字节：键盘送来的是 Unicode
+                     * 标量值，"中文"占三个字节，按字节删会在词尾留下半个
+                     * 字符——`filter_str()` 于是读出空串（框看着是空的），
+                     * 而 `filter_len>0` 还在拿那几个字节过滤，列表报「没有
+                     * 匹配项」。规则和地址栏共用 pathbar::drop_last。 */
+                    let d = pathbar::drop_last(&self.filter, self.filter_len);
+
+                    self.filter_len -= d;
                     self.rebuild_display();
+                    /* New needle, new first match: leaving the selection and
+                     * the scroll offset alone showed matches from wherever
+                     * the list happened to be scrolled to instead of the
+                     * first one. */
+                    self.sel = 0;
+                    self.show_selected();
                 }
             }
             _ => {
@@ -694,6 +915,12 @@ impl State {
                         .copy_from_slice(bytes);
                     self.filter_len += bytes.len();
                     self.rebuild_display();
+                    self.sel = 0;
+                    self.show_selected();
+                } else {
+                    /* 以前这里什么都不说：搜索框装到 64 字节以后继续打字
+                     * 就静默丢掉，以为输入法坏了。 */
+                    self.status = "搜索词太长，最多 64 字节";
                 }
             }
         }
@@ -706,7 +933,13 @@ impl State {
                 KEY_ENTER => self.modal_confirm(port),
                 KEY_BACK => {
                     if self.modal_len > 0 {
-                        self.modal_len -= 1;
+                        /* 删一个字符，不是一个字节——和地址栏、搜索框同一条
+                         * 规则。中文名字退一格只掉最后一个字节时，词尾留下
+                         * 半个字符，确认时 `from_utf8` 读出空串，一个正常的
+                         * 改名被报成「名称不能为空」。 */
+                        let d = pathbar::drop_last(&self.modal_buf, self.modal_len);
+
+                        self.modal_len -= d;
                         self.modal_fresh = false;
                     }
                 }
@@ -725,6 +958,10 @@ impl State {
                         self.modal_buf[self.modal_len..self.modal_len + bytes.len()]
                             .copy_from_slice(bytes);
                         self.modal_len += bytes.len();
+                    } else {
+                        /* 和搜索框一样：装不下时说一声，不要让用户以为
+                         * 键盘输入丢了。 */
+                        self.status = "名称太长，最多 64 字节";
                     }
                 }
             },
@@ -768,6 +1005,19 @@ impl State {
             MODAL_RENAME => {
                 let from = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
                     .unwrap_or("");
+                /* rename(2) 是替换语义：目标名已经存在时内核会把它挪走，
+                 * 在图形界面里这等于「打错一个名字就删掉另一个文件」，而
+                 * 以前这里只说一句「已重命名」。名字被占用时退回模态框
+                 * 让用户改名；唯一放行的替换是「只改大小写」——大小写不
+                 * 敏感卷上 stat() 找到的就是同一个目录项，那是重命名本身
+                 * 而不是覆盖。 */
+                let leaf = from.rsplit('/').next().unwrap_or(from);
+                if cmp_name(name, leaf) != core::cmp::Ordering::Equal
+                    && fs::stat(target_s).is_some()
+                {
+                    self.status = "名称已存在，未做替换";
+                    return;
+                }
                 fs::rename(from, target_s)
             }
             MODAL_NEWFILE => {
@@ -904,12 +1154,10 @@ fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize>
         return Some(len);
     }
     for n in 2u32..100u32 {
-        let mut b = ui::Buf::new();
-        b.s(name).s(" (").num(n).s(")");
-        let suffix = b.str();
         let mut name2 = [0u8; DIALOG_CAP];
-        let m = suffix.len().min(DIALOG_CAP);
-        name2[..m].copy_from_slice(&suffix.as_bytes()[..m]);
+        let Some(m) = pathbar::numbered(name, n, &mut name2) else {
+            continue;
+        };
         let nm = core::str::from_utf8(&name2[..m]).unwrap_or("");
         len = join(dir, nm, out)?;
         if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
@@ -981,7 +1229,10 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
     if !fs::mkdir(dst) {
         return false;
     }
-    let Some(fd) = fs::opendir(src) else { return false };
+    let Some(fd) = fs::opendir(src) else {
+        let _ = delete_tree(dst, depth);
+        return false;
+    };
     let mut ok = true;
 
     loop {
@@ -1012,6 +1263,13 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
         }
     }
     fs::close(fd);
+    if !ok {
+        /* This level's directory was created by us and nothing else claims it
+         * yet: an abort halfway down used to leave a tree truncated at the
+         * first failure (a folder that looks copied until the missing half is
+         * noticed). Remove what was written and leave the source alone. */
+        let _ = delete_tree(dst, depth);
+    }
     ok
 }
 
@@ -1277,6 +1535,7 @@ enum Hit {
     Btn(u8),
     Cmd(usize),
     Search,
+    Addr,
     Row(usize),
     Nav(usize),
 }
@@ -1294,6 +1553,11 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
     }
     if inside(search_rect(), x, y) {
         return Hit::Search;
+    }
+    /* The address field. It is painted like an input box, so it has to be
+     * one: clicking here starts an edit of the current path. */
+    if inside((addr_x(), ui::px(8), addr_w(), ui::px(BTN_H)), x, y) {
+        return Hit::Addr;
     }
     for i in 0..NAV_COUNT {
         if inside(nav_rect(i), x, y) {
@@ -1348,12 +1612,28 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
                labels[i as usize]);
     }
 
-    /* Address bar: the full path, with the current segment in accent. */
+    /* Address bar: the full path, with the current segment in accent. While
+     * it is being edited it shows what was typed and a caret, and the frame
+     * takes the accent colour the same way the search field does. */
     w.round_fill(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
                  ui::px(6) as u8, ui::bg());
     w.round_frame(addr_x(), ui::px(8), addr_w(), ui::px(BTN_H),
-                  ui::px(6) as u8, ui::line());
-    {
+                  ui::px(6) as u8,
+                  if st.pbar_focus { accent } else { ui::line() });
+    if st.pbar_focus {
+        let t = st.pbar.text();
+        let tx = addr_x() + ui::px(8);
+
+        w.text(tx, ui::px(13), ui::text(), ui::fit(t, addr_w() - ui::px(16)));
+        if !st.pbar.select_all() {
+            let cx = tx + ui::width(st.pbar.head());
+            let cw = ui::char_adv('M');
+
+            if cx + cw < addr_x() + addr_w() - ui::px(6) {
+                w.fill(cx, ui::px(13), cw, 13, accent);
+            }
+        }
+    } else {
         let mut ab = ui::Buf::new();
 
         if st.disk {
@@ -1462,11 +1742,13 @@ fn draw(w: &mut wm::Win, st: &mut State, accent: u32) {
                    ui::l("（空）", "(empty)")
                });
     } else {
-        if st.sel < st.offset {
-            st.offset = st.sel;
-        }
-        if st.sel >= st.offset + shown {
-            st.offset = st.sel + 1 - shown;
+        if !st.free_scroll {
+            if st.sel < st.offset {
+                st.offset = st.sel;
+            }
+            if st.sel >= st.offset + shown {
+                st.offset = st.sel + 1 - shown;
+            }
         }
         if st.offset + shown > st.dn {
             st.offset = st.dn.saturating_sub(shown);
@@ -1688,6 +1970,7 @@ pub extern "C" fn _start() -> ! {
         total: 0,
         sel: 0,
         offset: 0,
+        free_scroll: false,
         sort: SORT_NAME,
         filter: [0; DIALOG_CAP],
         filter_len: 0,
@@ -1714,6 +1997,8 @@ pub extern "C" fn _start() -> ! {
         modal_name: [0; 57],
         modal_name_len: 0,
         retry_ticks: 0,
+        pbar: pathbar::Bar::new(),
+        pbar_focus: false,
     };
 
     if !st.reload(sys_port) {
@@ -1733,7 +2018,10 @@ pub extern "C" fn _start() -> ! {
                         st.modal_key(k, sys_port);
                     } else if st.filter_focus {
                         st.search_key(k);
+                    } else if st.pbar_focus {
+                        st.path_key(k, sys_port);
                     } else {
+                        st.anchor_selection();
                         match k {
                             KEY_UP => {
                                 if st.sel > 0 {
@@ -1807,6 +2095,9 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
                 {
+                    /* The menu's actions use `sel`, which a wheel scroll may
+                     * have left off screen. */
+                    st.anchor_selection();
                     fileman_menu(&mut st, m.x, m.y);
                     draw(&mut win, &mut st, accent);
                 }
@@ -1818,6 +2109,7 @@ pub extern "C" fn _start() -> ! {
                         Hit::Nav(i) => (-1, i as i8, -1, -1),
                         Hit::Row(i) => (-1, -1, i as i8, -1),
                         Hit::None => (-1, -1, -1, -1),
+                        Hit::Addr => (-1, -1, -1, -1),
                     };
 
                     if hb != st.hover_btn
@@ -1833,14 +2125,41 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_WHEEL
+                        && !st.menu.is_open()
+                        && m.x >= list_x() as i32
+                        && m.y >= list_y() as i32 =>
+                {
+                    /* Wheel over the list scrolls it three rows a notch. The
+                     * selected row stays where it is (it may leave the
+                     * picture), which is why `draw` honours `free_scroll`. */
+                    let shown = visible_rows(&st).max(1);
+                    let next = listview::wheel_offset(st.offset, st.dn, shown, m.wheel as i32);
+
+                    if next != st.offset {
+                        st.offset = next;
+                        st.free_scroll = true;
+                    }
+                    draw(&mut win, &mut st, accent);
+                }
+                wm::Ev::Mouse(m)
                     if !st.menu.is_open()
                         && m.kind == wm::MOUSE_DOWN
                         && m.button == wm::BUTTON_LEFT =>
                 {
                     let hit = hit_test(&st, m.x, m.y);
 
+                    /* A wheel scroll can leave the selected row off screen.
+                     * Commands act on `sel`, so clicking anything but a row
+                     * first pulls the selection onto what is visible. */
+                    if !matches!(hit, Hit::Row(_)) {
+                        st.anchor_selection();
+                    }
                     if !matches!(hit, Hit::Search) {
                         st.filter_focus = false;
+                    }
+                    if !matches!(hit, Hit::Addr) {
+                        st.pbar_focus = false;
                     }
                     match hit {
                         Hit::Btn(i) => match i {
@@ -1862,17 +2181,46 @@ pub extern "C" fn _start() -> ! {
                         Hit::Search => {
                             st.filter_focus = true;
                         }
+                        Hit::Addr => {
+                            /* Copy first: `st.path()` borrows the state that
+                             * `st.pbar.start()` has to mutate. */
+                            let mut cur = [0u8; PATH_CAP];
+                            let n = if st.disk { st.path_len.min(PATH_CAP - 1) } else { 0 };
+
+                            if n > 0 {
+                                cur[..n].copy_from_slice(&st.path[..n]);
+                            } else {
+                                cur[0] = b'/';
+                            }
+                            let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
+
+                            st.pbar.start(cur);
+                            st.pbar_focus = true;
+                            st.status = "输入路径后按 Enter";
+                        }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {
-                            if i == st.sel {
+                            if i == st.sel && !st.free_scroll {
                                 st.open_selected(sys_port);
                             } else {
                                 st.sel = i;
+                                st.free_scroll = false;
                             }
                         }
                         Hit::None => {}
                     }
                     draw(&mut win, &mut st, accent);
+                }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        /* More rows fit in a taller client area; the scroll
+                         * offset that was legal before may now be past the
+                         * end of the listing. Wheel with zero notches is the
+                         * clamp. */
+                        let shown = visible_rows(&st).max(1);
+                        st.offset = listview::wheel_offset(st.offset, st.dn, shown, 0);
+                        draw(&mut win, &mut st, accent);
+                    }
                 }
                 _ => {}
             }

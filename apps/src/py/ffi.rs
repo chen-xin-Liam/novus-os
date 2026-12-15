@@ -35,6 +35,7 @@ extern "C" {
     pub fn py_vm_init();
     pub fn py_vm_clear();
     pub fn py_vm_exec(bc: *const u8, bc_len: u32, globals: *mut c_void) -> i32;
+    pub fn py_vm_exec_blob(blob: *const u8, blob_len: u32, globals: *mut c_void) -> i32;
     pub fn py_vm_eval(bc: *const u8, bc_len: u32) -> i32;
     pub fn py_vm_get_last_exception() -> *mut c_void;
 }

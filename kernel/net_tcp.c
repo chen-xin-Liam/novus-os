@@ -34,13 +34,15 @@ static UINT32 g_deadline;
 static UINT8  g_tries;
 static UINT8  g_sent;    /* the request segment has been pushed once */
 static UINT32 g_txlen;
+static UINT32 g_tx_seq;  /* sequence number of g_tx[0]; lets a retransmit skip
+                          * the part the peer already acknowledged */
 static UINT32 g_rxlen;
 static UINT8  g_tx[NET_TCP_TX_CAP];
 static UINT8  g_rx[NET_TCP_RX_CAP];
-/* Each open gets a fresh 4-tuple. Reusing the port and ISN after a TLS
- * fallback made the second SYN collide with the just-closed connection's
- * TIME_WAIT entry, so the handshake sat in WAIT until the caller timed out. */
-static UINT32 g_conn_nonce;
+/* Each open gets a fresh 4-tuple (see tcp_ident below). Reusing the port and ISN
+ * after a TLS fallback made the second SYN collide with the just-closed
+ * connection's TIME_WAIT entry, so the handshake sat in WAIT until the caller
+ * timed out. */
 
 int          net_tcp_phase(void) { return (int)g_phase; }
 UINT32       net_tcp_rx_len(void) { return g_rxlen; }
@@ -173,6 +175,38 @@ static int tcp_emit(UINT32 seq, UINT8 flags, const UINT8 *data, UINT32 len) {
 }
 
 /*
+ * Connection identity: source port and initial sequence number.
+ *
+ * Both used to be derived from sched_ticks() alone, and a service call runs
+ * with the timer tick stopped - so the second of two back-to-back connections
+ * reopened the *same* 4-tuple with the *same* ISN, a few milliseconds after the
+ * first one closed. The TLS 1.3 -> 1.2 fallback in kernel/net_http.c does
+ * exactly that by design, and so does a redirect chain and an F5 retry. A peer
+ * that still holds the previous connection in TIME_WAIT reads the new SYN as a
+ * retransmission of the old one and ignores it (or answers RST): the fallback
+ * never saw a SYN-ACK, printed "tls12 connect timeout txrc=0" after five
+ * seconds of identical SYN retransmits, and the whole fetch looked like a TLS
+ * handshake failure that never even started.
+ *
+ * A per-connection counter mixed with the real clock (which keeps running in a
+ * service call) gives every connection its own port and ISN. The counter alone
+ * would be enough for correctness; the clock keeps two boots from marching in
+ * lockstep.
+ */
+static UINT32 g_conn_no;
+
+static void tcp_ident(void) {
+  UINT32 mix;
+
+  g_conn_no++;
+  mix = (g_conn_no * 2654435761u) ^ (UINT32)cpu_uptime_us()
+      ^ (UINT32)(sched_ticks() << 9);
+  /* IANA dynamic range for a client socket. */
+  g_sport = (UINT16)(41000u + (mix % 20000u));
+  g_iss = mix | 1u;
+}
+
+/*
  * The sequence space is tracked explicitly: SYN and FIN consume one number,
  * payload consumes its length, and only the ACK from the peer advances the
  * unacknowledged edge. The request is a single segment; there is no
@@ -191,15 +225,10 @@ int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
   g_txlen = txlen;
   g_dst = ip;
   g_dport = port;
-  g_conn_nonce++;
-  {
-    UINT64 wall = cpu_uptime_us();
-    UINT32 mix = g_conn_nonce * 0x9E3779B9u + (UINT32)(wall >> 10);
-    g_sport = (UINT16)(40000u + (mix % 20000u));
-    g_iss = 0x10000u + (UINT32)(wall >> 4) + g_conn_nonce * 0x10000u;
-  }
+  tcp_ident();
   g_snd = g_iss + 1u;
   g_snd_una = g_iss + 1u;
+  g_tx_seq = g_snd; /* first byte of g_tx sits here, after the SYN */
   g_rcv = 0;
   g_rxlen = 0;
   g_sent = 0;
@@ -277,25 +306,56 @@ void net_tcp_tick(void) {
   if (now < g_deadline) {
     return;
   }
-  if (++g_tries > 3u) {
-    g_phase = NET_TCP_FAIL;
-    kputs("[NET] tcp timeout\n");
+  if (g_phase == NET_TCP_WAIT) {
+    if (++g_tries > 3u) {
+      g_phase = NET_TCP_FAIL;
+      kputs("[NET] tcp timeout\n");
+      return;
+    }
+    g_deadline = now + 100u;
+    (void)tcp_emit(g_iss, TF_SYN, 0, 0);
     return;
   }
-  g_deadline = now + 100u;
-  if (g_phase == NET_TCP_WAIT) {
-    (void)tcp_emit(g_iss, TF_SYN, 0, 0);
-  } else if (!g_sent) {
+  if (!g_sent) {
+    g_deadline = now + 100u;
     if (g_txlen != 0u) {
       (void)tcp_emit(g_snd, TF_ACK | TF_PSH, g_tx, g_txlen);
     } else {
       (void)tcp_emit(g_snd, TF_ACK, 0, 0);
     }
-  } else if (g_snd_una != g_snd) {
-    (void)tcp_emit(g_snd_una, TF_ACK | TF_PSH, g_tx, g_txlen);
+    return;
   }
-  /* Otherwise the request is acknowledged and we are only waiting for the
-   * reply, which may legitimately take longer than one retransmit period. */
+  if (g_snd_una == g_snd) {
+    /* The request is acknowledged and the client is only waiting for the
+     * reply. Counting these empty periods as failed retries tore down a
+     * connection whose reply simply took longer than the retransmit period;
+     * the caller's own clock owns that timeout. */
+    g_deadline = now + 100u;
+    g_tries = 0;
+    return;
+  }
+  {
+    /* Only the request bytes left in g_tx can be resent. The old code pushed
+     * g_tx from byte zero at g_snd_una, so after a partial ACK the peer saw the
+     * head of the request again in place of the tail it was missing, and bytes
+     * handed to net_tcp_send() (TLS records) were replaced by stale ones. */
+    UINT32 off = g_snd_una - g_tx_seq;
+
+    if (++g_tries > 3u) {
+      g_phase = NET_TCP_FAIL;
+      kputs("[NET] tcp timeout\n");
+      return;
+    }
+    g_deadline = now + 100u;
+    if (off < g_txlen) {
+      (void)tcp_emit(g_snd_una, TF_ACK | TF_PSH, g_tx + off, g_txlen - off);
+    } else {
+      /* Outstanding bytes came from net_tcp_send(): the buffer is gone, so
+       * there is nothing to resend. A bare ACK at the edge still prods the
+       * peer's retransmit timer instead of injecting unrelated payload. */
+      (void)tcp_emit(g_snd_una, TF_ACK, 0, 0);
+    }
+  }
 }
 
 /*

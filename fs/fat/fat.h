@@ -51,6 +51,14 @@ typedef struct fat_fs {
   UINT32    cluster_count;   /* data clusters on the volume */
   UINT32    max_cluster;     /* highest cluster number that exists (count+1) */
   UINT32    used_nodes;
+  /* Sequential-read cursor. fat_read() walks a cluster chain from the file's
+   * first cluster, so restarting that walk on every call made one 4 KiB chunk
+   * of a 5 MiB file cost thousands of FAT sector reads (quadratic in the file
+   * size - the viewer read such a photo for minutes). These three fields
+   * remember the cluster the previous call stopped at, for that file only. */
+  UINT32    cur_ino;        /* 0 = no cursor */
+  UINT64    cur_off;        /* file offset where cur_clus starts */
+  UINT32    cur_clus;
   UINT8     fat_type;        /* 12, 16 or 32 */
   UINT8     mounted;
   /* Long-name state for the directory walk in progress. The 0x0F fragments

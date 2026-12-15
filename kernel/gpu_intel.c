@@ -82,8 +82,27 @@ typedef struct {
 /* Common i5/UHD/Iris parts. An unknown Intel id still gets a family name
  * and generation 0: the resources are usable even when the name is not. */
 static const intel_id_t g_ids[] = {
-  {0x0412u, INTEL_GEN7,  "Intel HD Graphics 4000"},
-  {0x041Eu, INTEL_GEN7,  "Intel HD Graphics 4600"},
+  /* Sandy Bridge (Gen6). The L430 was sold with i3-2370M / i5-2520M too, whose
+   * HD 3000 is 0x0102 / 0x0116 / 0x0126. Unknown ids left g_gen at 0, which
+   * reads as a failed probe; nothing here enables a command stream, because
+   * both the ring and the GGTT require Gen8/Gen9. */
+  {0x0102u, INTEL_GEN6,  "Intel HD Graphics 3000 (Sandy Bridge)"},
+  {0x0116u, INTEL_GEN6,  "Intel HD Graphics 3000 (Sandy Bridge)"},
+  {0x0126u, INTEL_GEN6,  "Intel HD Graphics 3000 (Sandy Bridge)"},
+  /* Ivy Bridge (Gen7). 0x0166 is the mobile GT2 part, the HD 4000 in a 2012
+   * ThinkPad L430; without it the generation stayed 0 and the log said
+   * "gen=0", which reads like a broken probe rather than "recognised, and the
+   * render ring is intentionally not driven on this generation". Both the
+   * ring and the GGTT paths require Gen8/Gen9, so listing the part here only
+   * fixes the name and the reported generation. */
+  {0x0162u, INTEL_GEN7,  "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x0166u, INTEL_GEN7,  "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x016Au, INTEL_GEN7,  "Intel HD Graphics (Ivy Bridge GT1)"},
+  /* Haswell is Gen7.5; the table has always called it GEN7. 0x0412 is the
+   * desktop GT2 part, so it is a 4600, not the Ivy Bridge 4000 the old label
+   * claimed - two different chips were sharing one name. */
+  {0x0412u, INTEL_GEN7,  "Intel HD Graphics 4600 (Haswell)"},
+  {0x041Eu, INTEL_GEN7,  "Intel HD Graphics 4600 (Haswell)"},
   {0x1612u, INTEL_GEN8,  "Intel HD Graphics 5600"},
   {0x161Eu, INTEL_GEN8,  "Intel HD Graphics 6200"},
   {0x1622u, INTEL_GEN8,  "Intel Iris Pro Graphics 6200"},

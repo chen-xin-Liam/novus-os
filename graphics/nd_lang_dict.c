@@ -164,6 +164,7 @@ static const nd_lang_pair_t g_pairs[] = {
   {"已启用 NX 保护", "NX protection enabled"},
   {"已固定", "Pinned"},
   {"已在运行", "Already running"},
+  {"已切换到该应用", "Switched to the running app"},
   {"已应用强调色", "Accent applied"},
   {"已应用设置", "Settings applied"},
   {"已更换桌面背景", "Wallpaper changed"},

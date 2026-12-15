@@ -1277,6 +1277,29 @@ void nd_blit_alpha(nd_surface_t *dst, INT32 x, INT32 y,
 
 /* ---- text ------------------------------------------------------------- */
 
+/* Oblique text, the only slant this face can offer: the coverage bitmaps are
+ * upright, and there is no second face to load. Every glyph is drawn one row
+ * at a time, so leaning the text is a per-row x offset - the top row moves
+ * right and the baseline stays put. One pixel every ND_TEXT_SLANT_ROWS rows
+ * is a ~18 degree lean at 12 px: enough that a run of lower-case text reads
+ * as italic in a screenshot at 1x (the first lean tried, one pixel in four
+ * rows, came out as a single pixel and looked upright), and still narrow
+ * enough that thin strokes stay apart. The offset is taken from the *bottom*
+ * row so ascenders travel furthest and the baseline of a run stays aligned
+ * with the upright text beside it.
+ *
+ * It is a drawing attribute only: advances and wrap widths stay upright, so
+ * a slanted word occupies exactly the cell it did before and lines never
+ * re-wrap when a page marks text italic. */
+static UINT32 g_text_slant;
+
+static INT32 slant_dx(UINT32 rows, UINT32 gy) {
+  if (g_text_slant == 0u || rows == 0u || gy >= rows) {
+    return 0;
+  }
+  return (INT32)((rows - 1u - gy) / ND_TEXT_SLANT_ROWS) * (INT32)g_text_slant;
+}
+
 /* Draw one ASCII glyph from the 5x7 table at (x,y), scaled. */
 static void draw_ascii(nd_surface_t *s, INT32 x, INT32 y, UINT8 ch,
                        nd_color_t c, UINT32 scale) {
@@ -1286,6 +1309,7 @@ static void draw_ascii(nd_surface_t *s, INT32 x, INT32 y, UINT8 ch,
   for (gy = 0; gy < ND_GLYPH_H; gy++) {
     UINT8  bits = rows[gy];
     UINT32 gx = 0;
+    INT32  sx = x + slant_dx(ND_GLYPH_H, gy);
 
     /* One fill per run of set bits, not one per pixel: a glyph row is
      * usually a single run, so a line of text costs tens of fills. */
@@ -1300,7 +1324,7 @@ static void draw_ascii(nd_surface_t *s, INT32 x, INT32 y, UINT8 ch,
         gx++;
       }
       if (gx > start) {
-        nd_fill_rect(s, nd_rect(x + (INT32)start * (INT32)scale,
+        nd_fill_rect(s, nd_rect(sx + (INT32)start * (INT32)scale,
                                 y + (INT32)gy * (INT32)scale,
                                 (INT32)(gx - start) * (INT32)scale,
                                 (INT32)scale),
@@ -1327,6 +1351,7 @@ static void draw_uni_bits(nd_surface_t *s, INT32 x, INT32 y,
   for (gy = 0; gy < ND_CJK_H; gy++) {
     UINT16 bits = (UINT16)(((UINT16)rows[gy * 2u] << 8) | rows[gy * 2u + 1u]);
     UINT32 gx = 0;
+    INT32  sx = x + slant_dx(ND_CJK_H, gy);
 
     while (gx < wide) {
       UINT32 start;
@@ -1339,7 +1364,7 @@ static void draw_uni_bits(nd_surface_t *s, INT32 x, INT32 y,
         gx++;
       }
       if (gx > start) {
-        nd_fill_rect(s, nd_rect(x + (INT32)start * (INT32)scale,
+        nd_fill_rect(s, nd_rect(sx + (INT32)start * (INT32)scale,
                                 y + (INT32)gy * (INT32)scale,
                                 (INT32)(gx - start) * (INT32)scale,
                                 (INT32)scale),
@@ -1372,6 +1397,7 @@ static void draw_uni_gray(nd_surface_t *s, INT32 x, INT32 y,
   for (gy = 0; gy < px; gy++) {
     const UINT8 *row = &gray[gy * stride];
     UINT32       gx;
+    INT32        sx = x + slant_dx(px, gy);
 
     for (gx = 0; gx < px; gx++) {
       UINT8 a = row[gx];
@@ -1380,11 +1406,11 @@ static void draw_uni_gray(nd_surface_t *s, INT32 x, INT32 y,
         continue;
       }
       if (blk == 1u) {
-        if (nd_visible(s, x + (INT32)gx, y + (INT32)gy)) {
-          nd_span_blend_raw(s, x + (INT32)gx, y + (INT32)gy, 1, c, a);
+        if (nd_visible(s, sx + (INT32)gx, y + (INT32)gy)) {
+          nd_span_blend_raw(s, sx + (INT32)gx, y + (INT32)gy, 1, c, a);
         }
       } else {
-        nd_blend_rect(s, nd_rect(x + (INT32)gx * (INT32)blk,
+        nd_blend_rect(s, nd_rect(sx + (INT32)gx * (INT32)blk,
                                  y + (INT32)gy * (INT32)blk, (INT32)blk,
                                  (INT32)blk),
                       c, a);
@@ -1480,4 +1506,16 @@ void nd_text_limit(nd_surface_t *s, INT32 x, INT32 y, const char *text,
 void nd_text(nd_surface_t *s, INT32 x, INT32 y, const char *text, nd_color_t c,
              UINT32 scale) {
   nd_text_limit(s, x, y, text, 0, c, scale);
+}
+
+/* Oblique run: same metrics, same advances, leaning glyphs. `slant` is a
+ * flag (0 upright, 1 oblique) rather than a free slope because the faces
+ * this renderer can load have a single upright design; anything stronger
+ * than one pixel per four rows breaks the 1-pixel strokes of the 12 px
+ * face into a staircase. */
+void nd_text_slant(nd_surface_t *s, INT32 x, INT32 y, const char *text,
+                   nd_color_t c, UINT32 scale, UINT32 slant) {
+  g_text_slant = (slant != 0u) ? 1u : 0u;
+  nd_text_limit(s, x, y, text, 0, c, scale);
+  g_text_slant = 0u;
 }

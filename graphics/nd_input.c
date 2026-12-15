@@ -57,6 +57,16 @@
  * comment was trying to prevent. */
 #define PS2_DEV_SCALE_1_1 0xE6
 #define PS2_DEV_ENABLE    0xF4
+/* Lock lamps: 0xED takes one parameter byte, low three bits, and the keyboard
+ * answers both bytes with 0xFA. */
+#define PS2_DEV_SET_LEDS  0xED
+#define PS2_LED_SCROLL    0x01u
+#define PS2_LED_NUM       0x02u
+#define PS2_LED_CAPS      0x04u
+/* "no mask commanded yet": a real mask never has bit 7, so the first compare
+ * below always differs and the boot state is sent once. */
+#define PS2_LED_UNKNOWN   0xFFu
+#define ND_LED_TRIES_MAX  3u
 
 /* What the AUX port turned out to be. The packet width is the part that
  * matters downstream: an IntelliMouse-class device sends a fourth byte with
@@ -423,6 +433,26 @@ static UINT8 g_extended;
 
 static int g_shift;
 static int g_caps;
+/* NumLock. The 8042 cannot be asked for this bit - the lock lives in the
+ * keyboard, not the controller - so the driver owns it and starts from the
+ * state firmware leaves on almost every PC: lighting the pad as digits. 0x45
+ * flips it from then on. Without it the numeric pad had no meaning at all:
+ * set 1 sends 0x47..0x53 for the pad without the 0xE0 prefix the arrow
+ * cluster uses, and g_keymap has no entry there, so every key on a desk
+ * keyboard's pad was silently dropped. */
+static int g_num;
+/* What the keyboard's lamps say, and whether a lock changed since the last
+ * successful 0xED. The lamps are the only externally visible trace of the two
+ * locks: nothing in the 8042 can be read back, so a mask that is never written
+ * leaves the keyboard showing whatever firmware chose while the decoder
+ * uppercases (or types digits) from a different state - on a machine whose
+ * firmware boots with NumLock off, the pad types digits under a dark lamp and
+ * the first CapsLock press lights a lamp that does not match the next letter. */
+static UINT8  g_led_mask = PS2_LED_UNKNOWN;
+static UINT8  g_led_pending;
+static UINT32 g_led_sets;   /* 0xED pairs the keyboard acknowledged */
+static UINT32 g_led_fails;  /* pairs that never landed */
+static UINT8  g_led_gaveup; /* the keyboard does not take 0xED; stop asking */
 static int g_ctrl;
 static int g_alt;
 
@@ -532,6 +562,37 @@ void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons) {
   if (buttons != 0) {
     *buttons = g_buttons;
   }
+}
+
+static void nd_flush_src_moves(UINT8 src);
+
+/* Every wheel producer used to build the event with memset(0) and fill in
+ * only the notch, so `ev.x`/`ev.y` were (0,0). The WM aims a notch by hit
+ * testing that position, which meant every notch in the system landed on the
+ * desktop's top-left corner: no client window ever saw one, and a list or a
+ * page could only be scrolled from the keyboard. Stamp the event with the
+ * cursor position instead, after committing any motion still buffered for the
+ * same source (the wheel packet usually arrives with its own dx/dy, and the
+ * notch must belong to the position that packet just produced).
+ *
+ * Negative notches are towards the user (down), matching ND_EV_WHEEL. */
+void nd_input_feed_wheel(UINT8 src, INT32 notches) {
+  nd_event_t ev;
+
+  if (notches == 0) {
+    return;
+  }
+  if (src >= ND_INPUT_SRC_COUNT) {
+    src = ND_INPUT_SRC_OTHER;
+  }
+  nd_flush_src_moves(src);
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_WHEEL;
+  ev.x = (INT16)g_mx;
+  ev.y = (INT16)g_my;
+  ev.dy = (INT16)((notches > 32767) ? 32767
+                : (notches < -32768) ? -32768 : notches);
+  nd_input_push(&ev);
 }
 
 /* ---- 8042 helpers ----------------------------------------------------- */
@@ -849,6 +910,146 @@ static int ps2_kbd_arm(const char *why) {
     }
   }
   return 0;
+}
+
+/* Read one *device reply* from the keyboard side, keeping keystrokes.
+ *
+ * ps2_read_kbd() hands back whatever arrived first, which is right for the
+ * probes that only want to know whether the device spoke. A command that has
+ * a parameter byte and two answers cannot afford that: a make code that
+ * happened to be in front of the 0xFA would be taken for the answer, the
+ * command would be given up on, and the keystroke would be gone. Every device
+ * reply has bit 7 set, while 0xE0/0xE1 are keystroke prefixes with the same
+ * bit, so those two go back into the raw ring along with every make and break
+ * code. */
+static int ps2_kbd_reply(UINT8 *out, UINT32 spins) {
+  UINT32 i;
+
+  for (i = 0; i < spins; i++) {
+    UINT8 status = io_in8(PS2_STATUS);
+    UINT8 b;
+
+    if ((status & PS2_ST_OUT_FULL) == 0u) {
+      io_wait();
+      continue;
+    }
+    if ((status & PS2_ST_ERR) != 0u) {
+      (void)io_in8(PS2_DATA);
+      continue;
+    }
+    if ((status & PS2_ST_AUX) != 0u) {
+      ps2_ring_store(io_in8(PS2_DATA), PS2_ST_AUX);
+      continue;
+    }
+    b = io_in8(PS2_DATA);
+    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
+      *out = b;
+      return 1;
+    }
+    ps2_ring_store(b, 0u); /* a keystroke ahead of the answer */
+  }
+  return 0;
+}
+
+/* The mask the decoder's two locks add up to. */
+static UINT8 nd_led_mask(void) {
+  return (UINT8)((g_caps != 0 ? PS2_LED_CAPS : 0u) |
+                 (g_num != 0 ? PS2_LED_NUM : 0u));
+}
+
+/* Set the lock lamps: 0xED, then the mask, each answered with 0xFA.
+ *
+ * open_port == 0 skips the 0xAE, for the call right behind ps2_kbd_arm() that
+ * has just opened the port; everywhere else the port is opened first because a
+ * device byte written through a closed port wedges the controller (see
+ * ps2_kbd_open). */
+static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
+  UINT32 attempt;
+  UINT8  reply = 0u;
+
+  for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    if (open_port != 0 && !ps2_kbd_open()) {
+      ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_write(PS2_DEV_SET_LEDS)) {
+      ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+      ps2_log(why, "no ack to 0xED", 0u, 0);
+      continue;
+    }
+    if (reply == PS2_RESEND) {
+      continue;
+    }
+    if (reply != PS2_ACK) {
+      ps2_log(why, "0xED refused", reply, 1);
+      g_led_fails++;
+      return 0;
+    }
+    if (!ps2_write(mask)) {
+      ps2_log(why, "led byte dropped (input buffer busy)", 0u, 0);
+      continue;
+    }
+    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+      ps2_log(why, "no ack to the led byte", 0u, 0);
+      continue;
+    }
+    if (reply == PS2_RESEND) {
+      continue;
+    }
+    if (reply != PS2_ACK) {
+      ps2_log(why, "led byte refused", reply, 1);
+      g_led_fails++;
+      return 0;
+    }
+    g_led_mask = mask;
+    g_led_sets++;
+    ps2_log(why, "lamps set", mask, 1);
+    return 1;
+  }
+  g_led_fails++;
+  return 0;
+}
+
+/* Push a pending lamp change. Called from the poll pass rather than from
+ * key_down(): that runs inside the IRQ1 handler, and the two 0xFA answers have
+ * to be read out of the same one-byte output buffer the handler is draining.
+ * A keyboard that never took 0xED is asked ND_LED_TRIES_MAX times and then
+ * left alone, so one refusal cannot turn every poll pass into a timeout. */
+static void kbd_led_flush(void) {
+  UINT8 mask;
+  UINT64 flags;
+
+  if (g_led_pending == 0u || g_led_gaveup != 0u) {
+    return;
+  }
+  /* Nothing is listening on the device side until 0xF4 was acknowledged; the
+   * byte would sit in the controller's input buffer and wedge every later
+   * command. The request stays pending across a re-arm. */
+  if (g_ps2_kbd_enable != 1u) {
+    return;
+  }
+  mask = nd_led_mask();
+  if (mask == g_led_mask) {
+    g_led_pending = 0u;
+    return;
+  }
+  flags = irq_save();
+  (void)ps2_kbd_leds(mask, "keyboard leds", 1);
+  irq_restore(flags);
+  if (g_led_mask == mask) {
+    g_led_pending = 0u;
+    return;
+  }
+  if (g_led_fails >= ND_LED_TRIES_MAX) {
+    g_led_pending = 0u;
+    g_led_gaveup = 1u;
+    kputs("[PS2] keyboard leds: giving up after ");
+    ps2_dec(g_led_fails);
+    kputs(" failed sets\n");
+  }
 }
 
 /* B-45 echo probe: a keyboard that answers 0xEE is alive and simply has
@@ -1177,6 +1378,18 @@ void nd_input_init(void) {
   g_extended = 0;
   g_shift = 0;
   g_caps = 0;
+  /* Firmware lights NumLock on a typical PC and there is no register that says
+   * which way it left the lock, so the pad starts out typing digits. Pressing
+   * NumLock (0x45) moves it to the navigation labels and back. */
+  g_num = 1;
+  /* The lamps start out unknown: the mask below is sent once the keyboard has
+   * taken 0xF4, so the hardware matches the state above instead of keeping
+   * whatever the firmware left lit. */
+  g_led_mask = PS2_LED_UNKNOWN;
+  g_led_pending = 0u;
+  g_led_sets = 0u;
+  g_led_fails = 0u;
+  g_led_gaveup = 0u;
   g_ctrl = 0;
   g_buttons = 0;
   {
@@ -1395,6 +1608,19 @@ void nd_input_init(void) {
                                    : 2u);
     ps2_flush(); /* drop reports queued while the interrupt lines were off */
 
+    /* Line the lamps up with the decoder's locks before the first key: the
+     * firmware's NumLock state cannot be read back anywhere, so the state
+     * assumed in nd_input_init() is written out rather than guessed at. The
+     * port is open from the arm above, so this needs no 0xAE. A refusal is
+     * retried from the poll path, which spends the budget and then stops. */
+    if (g_ps2_kbd_enable == 1u) {
+      if (ps2_kbd_leds(nd_led_mask(), "keyboard leds", 0) != 0) {
+        g_led_pending = 0u;
+      } else {
+        g_led_pending = 1u;
+      }
+    }
+
     /* One IRQ line failing must not take the other with it: on boards whose
      * ACPI marks IRQ12 level-triggered the aux registration is refused, and
      * the old code then unregistered the keyboard's IRQ1 as well, killing a
@@ -1454,7 +1680,7 @@ static const char g_keymap[128] = {
     [0x24] = 'j', [0x25] = 'k', [0x26] = 'l', [0x27] = ';', [0x28] = '\'',
     [0x29] = '`', [0x2B] = '\\', [0x2C] = 'z', [0x2D] = 'x', [0x2E] = 'c',
     [0x2F] = 'v', [0x30] = 'b', [0x31] = 'n', [0x32] = 'm', [0x33] = ',',
-    [0x34] = '.', [0x35] = '/', [0x39] = ' ',
+    [0x34] = '.', [0x35] = '/', [0x37] = '*', [0x39] = ' ',
 };
 
 static const char g_keymap_shift[128] = {
@@ -1467,7 +1693,7 @@ static const char g_keymap_shift[128] = {
     [0x24] = 'J', [0x25] = 'K', [0x26] = 'L', [0x27] = ':', [0x28] = '"',
     [0x29] = '~', [0x2B] = '|', [0x2C] = 'Z', [0x2D] = 'X', [0x2E] = 'C',
     [0x2F] = 'V', [0x30] = 'B', [0x31] = 'N', [0x32] = 'M', [0x33] = '<',
-    [0x34] = '>', [0x35] = '?', [0x39] = ' ',
+    [0x34] = '>', [0x35] = '?', [0x37] = '*', [0x39] = ' ',
 };
 
 /* Keys the decoder has produced, and swallowed bytes it has already
@@ -1558,6 +1784,19 @@ static void key_down(UINT8 code) {
     return;
   case 0x3A:
     g_caps = !g_caps;
+    /* The lamp follows the lock, and only a command can move it: the 8042
+     * exposes no LED register, the keyboard owns its own lamps. Deferred to
+     * the poll pass, see kbd_led_flush(). */
+    g_led_pending = 1u;
+    return;
+  case 0x45:
+    g_num = !g_num;
+    g_led_pending = 1u;
+    return;
+  case 0x46:
+    /* Scroll Lock: nothing in this system scrolls to a lock, but the make
+     * code must not fall through to a keymap lookup that finds nothing and
+     * then logs the byte as swallowed. */
     return;
   case 0x01:
     push_key(ND_KEY_ESC);
@@ -1611,6 +1850,40 @@ static void key_down(UINT8 code) {
       push_key(ND_KEY_ENTER);
       break;
     default:
+      break;
+    }
+    return;
+  }
+
+  /* Numeric keypad. Set 1 sends 0x47..0x53 for the pad *without* the 0xE0
+   * prefix, which is what makes it distinguishable from the arrow cluster that
+   * reuses the same bytes extended. Every one of these codes used to reach the
+   * g_keymap lookup below, find nothing there, and be dropped: a desk keyboard
+   * with NumLock lit typed no digits at all from the pad, and with it unlit the
+   * labelled Home/End/PgUp/PgDn/arrows were dead too. NumLock picks which set
+   * of labels is in force, the way the key says. */
+  if (code >= 0x47u && code <= 0x53u) {
+    static const char pad_digits[13] = {
+        '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.',
+    };
+
+    if (g_num != 0) {
+      push_key((UINT32)(UINT8)pad_digits[code - 0x47u]);
+      return;
+    }
+    switch (code) {
+    case 0x47: push_key(ND_KEY_HOME);   break; /* KP7 */
+    case 0x48: push_key(ND_KEY_UP);     break; /* KP8 */
+    case 0x49: push_key(ND_KEY_PGUP);   break; /* KP9 */
+    case 0x4B: push_key(ND_KEY_LEFT);   break; /* KP4 */
+    case 0x4D: push_key(ND_KEY_RIGHT);  break; /* KP6 */
+    case 0x4F: push_key(ND_KEY_END);    break; /* KP1 */
+    case 0x50: push_key(ND_KEY_DOWN);   break; /* KP2 */
+    case 0x51: push_key(ND_KEY_PGDN);   break; /* KP3 */
+    case 0x53: push_key(ND_KEY_DELETE); break; /* KP. */
+    default:
+      /* KP5, KP- and KP+ have no second label; the one Insert would need is
+       * not a key this system has. */
       break;
     }
     return;
@@ -1786,12 +2059,7 @@ static void mouse_byte(UINT8 b) {
         z -= 16;
       }
       if (z != 0) {
-        nd_event_t ev;
-
-        memset(&ev, 0, sizeof(ev));
-        ev.type = ND_EV_WHEEL;
-        ev.dy = (INT16)z;
-        nd_input_push(&ev);
+        nd_input_feed_wheel(ND_INPUT_SRC_PS2_MOUSE, z);
       }
     }
   }
@@ -1900,6 +2168,28 @@ static void nd_commit_move(INT32 dx, INT32 dy) {
   }
 }
 
+/* Fold every movement sample queued for one source into a single commit. A
+ * button edge that arrives in the same packet (or later in the same frame)
+ * needs the pointer to be at the position that packet produced before the edge
+ * is stamped, otherwise the click is delivered where the arrow was one packet
+ * ago. Called only by the edge path below; the plain path still lets the
+ * arbiter decide at frame end. */
+static void nd_flush_src_moves(UINT8 src) {
+  nd_src_moves_t *s = &g_src_moves[src];
+  UINT32 i;
+  INT32  dx = 0;
+  INT32  dy = 0;
+
+  for (i = 0; i < s->count; i++) {
+    dx += s->move[i].dx;
+    dy += s->move[i].dy;
+  }
+  s->count = 0u;
+  if (dx != 0 || dy != 0) {
+    nd_commit_move(dx, dy);
+  }
+}
+
 /* Button edges stay immediate: g_buttons is shared by every source, so a
  * second source reporting the same buttons adds no second edge. */
 static void nd_commit_buttons(UINT8 buttons) {
@@ -1938,9 +2228,28 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
   nd_src_moves_t *s;
   nd_move_sample_t *mv;
 
-  nd_commit_buttons(buttons);
   if (src >= ND_INPUT_SRC_COUNT) {
     src = ND_INPUT_SRC_OTHER;
+  }
+  /* A button edge is an event with a position, and that position must be the
+   * one this packet (and the packets before it in this frame) produced. It
+   * used to be stamped before the movement was applied, so a press that came
+   * with motion carried the coordinates the arrow had one packet ago - up to
+   * 127 px on a fast PS/2 device, which is enough to miss the button the user
+   * pointed at, and on a drag it put the press on the previous window. Motion
+   * is committed here instead of at frame end for exactly this case; the
+   * plain path below is unchanged. */
+  if ((buttons ^ g_buttons) != 0u) {
+    nd_flush_src_moves(src);
+    if (dx != 0 || dy != 0) {
+      if (absolute != 0) {
+        g_absolute_frame = 1;
+        g_absolute_src = src;
+      }
+      nd_commit_move(dx, dy);
+    }
+    nd_commit_buttons(buttons);
+    return;
   }
   s = &g_src_moves[src];
   if (dx == 0 && dy == 0) {
@@ -2483,6 +2792,10 @@ void nd_input_poll(void) {
       kbd_byte(data);
     }
   }
+  /* A lock key pressed in the IRQ handler only left a flag: the lamps are set
+   * here, outside interrupt context, because the command's two answers share
+   * the output buffer with the keystroke stream. */
+  kbd_led_flush();
   /* A packet with no progress across two passes lost bytes before the rest
    * of it could arrive: the bytes of one packet are sent back to back, so
    * they would have been in the ring by the next pass. Drop the partial
@@ -2561,15 +2874,31 @@ void nd_input_poll(void) {
  * an IntelliMouse packet carries wheel notches in the low nibble of its
  * fourth byte. Feeds two synthetic packets straight into the decoder so the
  * handshake has a checked counterpart - QEMU's emulated mouse answers the
- * magic but its monitor cannot inject a wheel notch. */
+ * magic but its monitor cannot inject a wheel notch.
+ *
+ * The second half is the position the notch is aimed with. A wheel event used
+ * to be queued with a zeroed struct, so the WM hit tested (0,0) and delivered
+ * every notch to the desktop: no client could be scrolled. Move the cursor
+ * first, then require both notches to carry that position. */
 void nd_input_selftest_ps2(void) {
   nd_event_t ev;
   UINT8  saved_len = g_mouse_pkt_len;
   UINT8  saved_bytes = g_mouse_bytes;
   UINT8  saved_buttons = g_buttons;
   INT32  notches[4];
+  INT16  pos_x[4];
+  INT16  pos_y[4];
   UINT32 wheels = 0;
   UINT32 guard = 12u;
+  INT32  want_x = 0;
+  INT32  want_y = 0;
+  UINT32 i;
+
+  /* Put the pointer somewhere recognisable: a notch at (32,24) is a position
+   * the old zero stamping cannot fake. */
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 32, 24, g_buttons, 0);
+  nd_flush_src_moves(ND_INPUT_SRC_PS2_MOUSE);
+  nd_input_mouse(&want_x, &want_y, 0);
 
   g_mouse_pkt_len = 4u;
   g_mouse_bytes = 0u;
@@ -2578,7 +2907,10 @@ void nd_input_selftest_ps2(void) {
   mouse_byte(0x09u); mouse_byte(0x00u); mouse_byte(0x00u); mouse_byte(0x0Fu);
   while (guard-- != 0u && nd_input_pop(&ev) != 0) {
     if (ev.type == ND_EV_WHEEL && wheels < 4u) {
-      notches[wheels++] = (INT32)ev.dy;
+      notches[wheels] = (INT32)ev.dy;
+      pos_x[wheels] = ev.x;
+      pos_y[wheels] = ev.y;
+      wheels++;
     }
   }
   g_mouse_pkt_len = saved_len;
@@ -2587,10 +2919,36 @@ void nd_input_selftest_ps2(void) {
   while (nd_input_pop(&ev) != 0) { /* drop the synthetic clicks */ }
   kputs("[PS2] wheel selftest: ");
   if (wheels == 2u && notches[0] == 1 && notches[1] == -1) {
-    kputs("2 notches decoded (+1,-1)\n");
+    kputs("2 notches decoded (+1,-1)");
   } else {
     kputs("FAIL, decoded ");
     ps2_dec(wheels);
-    kputs(" notches\n");
+    kputs(" notches");
   }
+  /* Both notches must sit at the cursor, not at the origin. */
+  if (wheels == 0u || want_x == 0 || want_y == 0) {
+    kputs(" FAIL, cursor at (");
+    ps2_dec((UINT32)want_x);
+    kputs(",");
+    ps2_dec((UINT32)want_y);
+    kputs(")\n");
+    return;
+  }
+  for (i = 0; i < wheels; i++) {
+    if ((INT32)pos_x[i] != want_x || (INT32)pos_y[i] != want_y) {
+      kputs(" FAIL, notch ");
+      ps2_dec(i);
+      kputs(" aimed at (");
+      ps2_dec((UINT32)(UINT16)pos_x[i]);
+      kputs(",");
+      ps2_dec((UINT32)(UINT16)pos_y[i]);
+      kputs(")\n");
+      return;
+    }
+  }
+  kputs(" aimed at (");
+  ps2_dec((UINT32)want_x);
+  kputs(",");
+  ps2_dec((UINT32)want_y);
+  kputs(")\n");
 }

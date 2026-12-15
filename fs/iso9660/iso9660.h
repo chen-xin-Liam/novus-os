@@ -1,9 +1,12 @@
 /**
- * Novus OS - read-only ISO 9660 / Joliet volume reader.
+ * Novus OS - read-only ISO 9660 / Joliet / Rock Ridge volume reader.
  *
  * Joliet is preferred when present: it carries the original file names
- * (spaces, dots, case) that the disc builder publishes. Directory entries
- * are materialised into a fixed node table on first lookup.
+ * (spaces, dots, case) that the disc builder publishes. Without Joliet, a
+ * disc built with Rock Ridge (`genisoimage -R`, `mkisofs -R`, xorriso's
+ * default on Linux) carries the same names in SUSP "NM" entries; reading
+ * only the ISO identifiers showed those names folded to 8.3 upper case.
+ * Directory entries are materialised into a fixed node table on first lookup.
  */
 #ifndef NOVUS_ISO9660_H
 #define NOVUS_ISO9660_H
@@ -41,6 +44,7 @@ typedef struct iso9660_fs {
   UINT32    root_lba;
   UINT32    root_size;
   UINT8     joliet;
+  UINT8     rr;      /* SUSP/Rock Ridge "SP" seen: read names from "NM" */
   UINT8     mounted;
   UINT32    used_nodes;
   iso9660_node_t nodes[ISO9660_MAX_NODES];

@@ -103,9 +103,11 @@ int ext4_group_update(ext4_fs_t *f, UINT32 g) {
 
 /* One extent: logical block 0..n of the directory lives at DIR_BLK. The
  * append path only ever asks for block 0. */
-int ext4_map_block(ext4_fs_t *f, const ext4_inode_t *in, UINT32 lblk,
-                   UINT64 *phys) {
+int ext4_map_block(ext4_fs_t *f, UINT32 ino, const ext4_inode_t *in,
+                   UINT32 lblk, UINT64 *phys) {
   UINT32 n = (UINT32)(in->size / f->block_size);
+
+  (void)ino;
 
   if (in->size == 0u) {
     n = 1u;

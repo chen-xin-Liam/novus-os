@@ -288,6 +288,11 @@ pub extern "C" fn _start() -> ! {
                     }
                     draw(&mut win, &username, user_len, pass_len, focus, setup, logged, note, &menu);
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        draw(&mut win, &username, user_len, pass_len, focus, setup, logged, note, &menu);
+                    }
+                }
                 _ => {}
             }
         }

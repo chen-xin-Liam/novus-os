@@ -18,7 +18,18 @@
 #![no_std]
 
 pub mod ipc;
+pub mod http_head;
 pub mod http_chunk;
+pub mod cookie;
+pub mod html_entity;
+pub mod html_tag;
+pub mod html_list;
+pub mod html_ua;
+pub mod html_rule;
+pub mod html_align;
+pub mod html_redirect;
+pub mod charset;
+pub mod inflate;
 pub mod url;
 pub mod tzfmt;
 pub mod svc;
@@ -38,6 +49,10 @@ pub mod devmgr;
 pub mod novusd_proto;
 pub mod dwm;
 pub mod py;
+pub mod openwith;
+pub mod launch;
+pub mod pathbar;
+pub mod listview;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;

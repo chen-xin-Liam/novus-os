@@ -41,12 +41,16 @@
 static UINT8 img_a[IMG_SECTORS * SECTOR]; /* primary volume            */
 static UINT8 img_b[IMG_SECTORS * SECTOR]; /* primary, one record corrupt */
 static UINT8 img_j[IMG_SECTORS * SECTOR]; /* primary + Joliet          */
+static UINT8 img_r[IMG_SECTORS * SECTOR]; /* primary + Rock Ridge      */
+static UINT8 img_n[IMG_SECTORS * SECTOR]; /* "NM" entries, no "SP"     */
 static UINT8 *cur_img = img_a;
 static UINT32 fail_lba = 0xFFFFFFFFu;
 
 static iso9660_fs_t fs_primary;
 static iso9660_fs_t fs_corrupt;
 static iso9660_fs_t fs_joliet;
+static iso9660_fs_t fs_rr;
+static iso9660_fs_t fs_nosp;
 
 static UINT32 checks, failures;
 
@@ -394,8 +398,140 @@ static void build_joliet(UINT8 *img) {
   memcpy(sector_ptr(img, 50), "JOLIET-12345", 12);
 }
 
-/* ---- listing helper --------------------------------------------------- */
+/* ---- Rock Ridge (SUSP) fixtures --------------------------------------- */
 
+/* "NM" with a flags byte in front of the name text. */
+static UINT32 rr_nm(UINT8 *dst, UINT8 flags, const char *text) {
+  UINT32 n = (UINT32)strlen(text);
+
+  dst[0] = (UINT8)(5u + n);
+  dst[1] = 1;
+  dst[2] = 'N';
+  dst[3] = 'M';
+  dst[4] = flags;
+  memcpy(dst + 5, text, n);
+  return 5u + n;
+}
+
+/* A directory record with a System Use Area appended (the record may now be
+ * longer than the bare 33 + name form, which is what the reader has to skip
+ * past to find the entries). */
+static UINT32 rec_sua(UINT8 *dst, UINT32 lba, UINT32 size, UINT8 flags,
+                      const UINT8 *name, UINT32 nlen, const UINT8 *sua,
+                      UINT32 sualen) {
+  UINT32 len = rec_build(dst, lba, size, flags, name, nlen);
+
+  memcpy(dst + len, sua, sualen);
+  len += sualen;
+  dst[0] = (UINT8)len;
+  return len;
+}
+
+static UINT32 rec_ascii_sua(UINT8 *dst, const char *name, UINT32 lba,
+                            UINT32 size, UINT8 flags, const UINT8 *sua,
+                            UINT32 sualen) {
+  return rec_sua(dst, lba, size, flags, (const UINT8 *)name,
+                 (UINT32)strlen(name), sua, sualen);
+}
+
+/* Primary descriptor whose root record carries the SUSP "SP" entry. */
+static void vol_descriptor_rr(UINT8 *img, UINT32 lba, UINT32 root_lba,
+                              UINT32 root_size, int declare) {
+  UINT8 *s = sector_ptr(img, lba);
+  UINT8  name = 0x00u;
+  UINT8  sp[8];
+  UINT32 n = 0;
+
+  memset(s, 0, 2048);
+  s[0] = 1;
+  memcpy(s + 1, "CD001", 5);
+  s[6] = 1;
+  memset(s + 8, ' ', 32);
+  memset(s + 40, ' ', 32);
+  memset(s + 80, ' ', 128);
+  memset(s + 190, ' ', 128);
+  if (declare) {
+    sp[0] = 7;
+    sp[1] = 1;
+    sp[2] = 'S';
+    sp[3] = 'P';
+    sp[4] = 0xBE;
+    sp[5] = 0xEF;
+    sp[6] = 0;
+    n = 7;
+  }
+  rec_sua(s + 156, root_lba, root_size, 0x02u, &name, 1, sp, n);
+}
+
+/* The Rock Ridge volume: names the ISO identifiers cannot carry, a directory,
+ * a name in two "NM" pieces, a plain record, a damaged System Use Area, and an
+ * "NM" that says "continued" with no continuation. When `declare` is 0 the
+ * same records are written without the "SP" entry. */
+static void build_rr(UINT8 *img, int declare) {
+  UINT8  tmp[280];
+  UINT8  sua[256];
+  UINT32 off;
+  UINT32 len;
+  UINT8 *s;
+
+  memset(img, 0, (size_t)IMG_SECTORS * SECTOR);
+  vol_descriptor_rr(img, 16, 20, 2048, declare);
+  vol_descriptor(img, 17, 255, 0, 0, NULL);
+
+  s = sector_ptr(img, 20);
+  off = 0;
+  off += rec_build(s + off, 20, 2048, 0x02u, (const UINT8 *)"\x00", 1);
+  off += rec_build(s + off, 20, 2048, 0x02u, (const UINT8 *)"\x01", 1);
+
+  len = rr_nm(tmp, 0x00, "Read Me.txt");
+  off += rec_ascii_sua(s + off, "READ_ME.TXT;1", 30, 10, 0x00, tmp, len);
+
+  len = 0;
+  len += rr_nm(tmp + len, 0x01, "Long ");
+  len += rr_nm(tmp + len, 0x00, "Name With Spaces.txt");
+  off += rec_ascii_sua(s + off, "LONG.TXT;1", 32, 6, 0x00, tmp, len);
+
+  len = rr_nm(tmp, 0x00, "src");
+  off += rec_ascii_sua(s + off, "SUB;1", 24, 2048, 0x02, tmp, len);
+
+  len = rr_nm(tmp, 0x00, "Makefile");
+  off += rec_ascii_sua(s + off, "NOEXT;1", 34, 3, 0x00, tmp, len);
+
+  /* A System Use Area whose first entry length is 2: not an entry, and
+   * nothing after it can be trusted. The record must still list by its ISO
+   * identifier, not take the whole directory down. */
+  memset(sua, 0, sizeof(sua));
+  sua[0] = 2u;
+  sua[2] = 'N';
+  sua[3] = 'M';
+  off += rec_ascii_sua(s + off, "BROKEN.TXT;1", 0, 0, 0x00, sua, 8u);
+
+  /* "continued" with nothing following: the name is a prefix, not a name. */
+  len = rr_nm(sua, 0x01, "Half");
+  off += rec_ascii_sua(s + off, "HALF.TXT;1", 0, 0, 0x00, sua, len);
+
+  /* No System Use Area at all: the ISO identifier stays, version removed. */
+  off += rec_ascii(s + off, "PLAIN.TXT;1", 0, 0, 0x00);
+
+  /* "NM" that names its record "." would shadow the directory on lookup. */
+  len = rr_nm(tmp, 0x00, ".");
+  off += rec_ascii_sua(s + off, "DOT.TXT;1", 0, 0, 0x00, tmp, len);
+
+  /* SUB/src: one file with a Rock Ridge name */
+  s = sector_ptr(img, 24);
+  off = 0;
+  off += rec_build(s + off, 24, 2048, 0x02u, (const UINT8 *)"\x00", 1);
+  off += rec_build(s + off, 24, 2048, 0x02u, (const UINT8 *)"\x01", 1);
+  len = rr_nm(tmp, 0x00, "main.c");
+  off += rec_ascii_sua(s + off, "MAIN.C;1", 26, 7, 0x00, tmp, len);
+
+  memcpy(sector_ptr(img, 30), "RR-README\n", 10);
+  memcpy(sector_ptr(img, 32), "LONGER", 6);
+  memcpy(sector_ptr(img, 34), "MK\n", 3);
+  memcpy(sector_ptr(img, 26), "#include", 7);
+}
+
+/* ---- listing helper --------------------------------------------------- */
 typedef struct {
   char   name[16][64];
   UINT32 n;
@@ -441,6 +577,8 @@ int main(void) {
 
   build_primary(img_a, 0);
   build_joliet(img_j);
+  build_rr(img_r, 1);
+  build_rr(img_n, 0);
   memcpy(img_b, img_a, sizeof(img_b));
 
   memset(&dev, 0, sizeof(dev));
@@ -744,6 +882,76 @@ int main(void) {
     }
     CHECK(found == 1u);
   }
+
+  /* ---- Rock Ridge names (SUSP "NM") ---------------------------------- */
+  cur_img = img_r;
+  CHECK(iso9660_mount(&fs_rr, &dev) == 0);
+  CHECK(fs_rr.joliet == 0u);
+  CHECK(fs_rr.rr == 1u); /* root record declares "SP" */
+  CHECK(list_dir(&fs_rr, ISO9660_ROOT_INO, &ls) == 0);
+  CHECK(ls.total == 8u);
+  CHECK(has_name(&ls, "Read Me.txt"));
+  CHECK(!has_name(&ls, "READ_ME.TXT"));
+  /* two "NM" entries, the first flagged "continued" */
+  CHECK(has_name(&ls, "Long Name With Spaces.txt"));
+  CHECK(has_name(&ls, "src"));
+  CHECK(has_name(&ls, "Makefile"));
+  /* no System Use Area: the ISO identifier, version suffix removed */
+  CHECK(has_name(&ls, "PLAIN.TXT"));
+  /* a damaged entry must cost that one name, not the directory */
+  CHECK(has_name(&ls, "BROKEN.TXT"));
+  /* "continued" with nothing after it is a prefix, not a name */
+  CHECK(has_name(&ls, "HALF.TXT"));
+  CHECK(!has_name(&ls, "Half"));
+  /* a record whose "NM" is "." keeps its identifier instead */
+  CHECK(has_name(&ls, "DOT.TXT"));
+  {
+    UINT32 ino_r = iso9660_lookup(&fs_rr, ISO9660_ROOT_INO, "Read Me.txt");
+
+    CHECK(ino_r != 0u);
+    memset(buf, 0, sizeof(buf));
+    CHECK(iso9660_read(&fs_rr, ino_r, 0, buf, 64) == 10);
+    CHECK(memcmp(buf, "RR-README\n", 10) == 0);
+    /* the 8.3 identifier is not the file's name any more */
+    CHECK(iso9660_lookup(&fs_rr, ISO9660_ROOT_INO, "READ_ME.TXT") == 0u);
+  }
+  {
+    UINT32 ino_s = iso9660_lookup(&fs_rr, ISO9660_ROOT_INO, "src");
+
+    CHECK(ino_s != 0u);
+    CHECK(iso9660_stat(&fs_rr, ino_s, &size, &mode) == 0);
+    CHECK(mode == VFS_MODE_DIR);
+    CHECK(list_dir(&fs_rr, ino_s, &ls) == 0);
+    CHECK(ls.total == 1u);
+    CHECK(has_name(&ls, "main.c"));
+    {
+      UINT32 ino_m = iso9660_lookup(&fs_rr, ino_s, "main.c");
+
+      CHECK(ino_m != 0u);
+      memset(buf, 0, sizeof(buf));
+      CHECK(iso9660_read(&fs_rr, ino_m, 0, buf, 16) == 7);
+      CHECK(memcmp(buf, "#include", 7) == 0);
+    }
+  }
+  {
+    UINT32 ino_n = iso9660_lookup(&fs_rr, ISO9660_ROOT_INO, "Makefile");
+
+    CHECK(ino_n != 0u);
+    memset(buf, 0, sizeof(buf));
+    CHECK(iso9660_read(&fs_rr, ino_n, 0, buf, 8) == 3);
+    CHECK(memcmp(buf, "MK\n", 3) == 0);
+  }
+  /* The same records without "SP": an "NM" in the area is then just bytes,
+   * and the ISO identifiers are what the volume lists. */
+  cur_img = img_n;
+  CHECK(iso9660_mount(&fs_nosp, &dev) == 0);
+  CHECK(fs_nosp.rr == 0u);
+  CHECK(list_dir(&fs_nosp, ISO9660_ROOT_INO, &ls) == 0);
+  CHECK(ls.total == 8u);
+  CHECK(has_name(&ls, "READ_ME.TXT"));
+  CHECK(!has_name(&ls, "Read Me.txt"));
+  CHECK(iso9660_lookup(&fs_nosp, ISO9660_ROOT_INO, "READ_ME.TXT") != 0u);
+  CHECK(iso9660_lookup(&fs_nosp, ISO9660_ROOT_INO, "Read Me.txt") == 0u);
 
   /* ---- a device whose block is not a power of two ------------------- */
   {

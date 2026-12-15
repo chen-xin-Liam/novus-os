@@ -57,6 +57,14 @@ void nd_ime_draw_at(nd_surface_t *s, INT32 x, INT32 y);
 int  nd_ime_active(void);
 void nd_ime_bounds(INT32 *x, INT32 *y, INT32 *w, INT32 *h);
 
+/* End an open composition and repaint the pixels the popup occupies, even
+ * when the widget that owned the caret is about to disappear. ng_show()
+ * hiding a card and a focus move both call this: the popup is painted
+ * outside its widget, and nd_ime_draw() bails out once the caret is gone,
+ * so without this the candidate window stayed on screen after the card
+ * closed. */
+void nd_ime_cancel(void);
+
 /* Chinese/Latin input mode. With the IME in Latin mode (en=1) every
  * printable key is passed straight to the text box, so typing English
  * does not start a pinyin composition. Default is Chinese (en=0). */

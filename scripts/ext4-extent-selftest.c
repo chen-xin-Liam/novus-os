@@ -173,7 +173,7 @@ int main(void) {
   /* The reader walks the index and finds all five runs; block 5 is a hole. */
   for (i = 0; i < 5; i++) {
     UINT64 phys = 0;
-    int    mrc = ext4_map_block(&fs, &in, i, &phys);
+    int    mrc = ext4_map_block(&fs, 1u, &in, i, &phys);
 
     if (mrc != 1 || phys != 100u + i) {
       fprintf(stderr, "map lblk=%u rc=%d phys=%llu\n", i, mrc,
@@ -185,7 +185,7 @@ int main(void) {
   {
     UINT64 phys = 0;
 
-    CHECK(ext4_map_block(&fs, &in, 5, &phys) == 0);
+    CHECK(ext4_map_block(&fs, 1u, &in, 5, &phys) == 0);
   }
 
   /* A sixth run goes into the existing leaf: no second block is allocated. */
@@ -196,7 +196,7 @@ int main(void) {
   {
     UINT64 phys = 0;
 
-    CHECK(ext4_map_block(&fs, &in, 5, &phys) == 1);
+    CHECK(ext4_map_block(&fs, 1u, &in, 5, &phys) == 1);
     CHECK(phys == 105u);
   }
 
@@ -239,7 +239,7 @@ int main(void) {
     {
       UINT64 phys = 0;
 
-      CHECK(ext4_map_block(&fs, &in2, leaf_max, &phys) == 1);
+      CHECK(ext4_map_block(&fs, 1u, &in2, leaf_max, &phys) == 1);
       CHECK(phys == 5000u);
     }
   }
@@ -313,12 +313,12 @@ int main(void) {
     CHECK(rd32(medium[202] + 12u + 170u * 12u) == 345u);
     /* The reader finds the new run, both halves of the old leaf and the
      * untouched second leaf; 399 is still a hole. */
-    CHECK(ext4_map_block(&fs, &in3, 5, &phys) == 1 && phys == 6000u);
-    CHECK(ext4_map_block(&fs, &in3, 100, &phys) == 1 && phys == 2094u);
-    CHECK(ext4_map_block(&fs, &in3, 170, &phys) == 1 && phys == 2164u);
-    CHECK(ext4_map_block(&fs, &in3, 345, &phys) == 1 && phys == 2339u);
-    CHECK(ext4_map_block(&fs, &in3, 400, &phys) == 1 && phys == 4000u);
-    CHECK(ext4_map_block(&fs, &in3, 399, &phys) == 0);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 5, &phys) == 1 && phys == 6000u);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 100, &phys) == 1 && phys == 2094u);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 170, &phys) == 1 && phys == 2164u);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 345, &phys) == 1 && phys == 2339u);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 400, &phys) == 1 && phys == 4000u);
+    CHECK(ext4_map_block(&fs, 1u, &in3, 399, &phys) == 0);
   }
 
   /* Put the inode where the reader looks for it - block 10, offset 0, laid
@@ -394,8 +394,8 @@ int main(void) {
     put_extent(medium[501], 1, 7, 3, 400u); /* blocks 400..402 */
 
     /* The reader already walks any depth; it has to see both runs. */
-    CHECK(ext4_map_block(&fs, &in4, 1, &phys) == 1 && phys == 301u);
-    CHECK(ext4_map_block(&fs, &in4, 8, &phys) == 1 && phys == 401u);
+    CHECK(ext4_map_block(&fs, 1u, &in4, 1, &phys) == 1 && phys == 301u);
+    CHECK(ext4_map_block(&fs, 1u, &in4, 8, &phys) == 1 && phys == 401u);
 
     memset(raw, 0, fs.block_size);
     wr16(raw + 0x00, 0100644);

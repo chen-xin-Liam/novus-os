@@ -81,6 +81,12 @@ pub const OP_RAISE_VARARGS: u8 = 0x3D;
 
 // Extended opcodes not yet in py.h (will be added as we expand)
 pub const OP_SETUP_FINALLY: u8 = 0x3E;
+pub const OP_SETUP_EXCEPT: u8 = 0x4B;
+pub const OP_RERAISE: u8 = 0x4C;
+/// `break` / `continue` that has to leave a `try:` first. Arg = the offset to
+/// land on *after* the finally bodies in between have run; the VM parks it in
+/// the frame and replays it from the finally body's trailing RERAISE.
+pub const OP_JUMP_UNWIND: u8 = 0x4D;
 pub const OP_POP_FINALLY: u8 = 0x3F;
 pub const OP_POP_JUMP_IF_NONE: u8 = 0x40;
 pub const OP_POP_JUMP_IF_NOT_NONE: u8 = 0x41;
@@ -92,6 +98,49 @@ pub const OP_PRECALL: u8 = 0x46;
 pub const OP_CALL_METHOD: u8 = 0x47;
 pub const OP_KW_NAMES: u8 = 0x48;
 pub const OP_LOAD_NEXT: u8 = 0x49;
+/// `except <cls>` type test. Stack: [exc, cls] -> [exc, bool].
+pub const OP_EXCEPT_MATCH: u8 = 0x4A;
+
+/// Call with keyword arguments. Operand packs `npos | (nkw << 8)`.
+/// Stack layout (bottom → top): func, the positional values, then the keyword
+/// values, then one name string per keyword. The names ride as string constants
+/// (`LOAD_CONST`), so no extra opcode is needed to push them.
+pub const OP_CALL_FUNCTION_KW: u8 = 0x4E;
+
+/// `*expr` unpacking into the argument list being built: `[list, iterable] -> [list]`.
+pub const OP_LIST_EXTEND: u8 = 0x4F;
+/// `**expr` merging into the keyword dict being built: `[dict, mapping] -> [dict]`.
+pub const OP_DICT_MERGE: u8 = 0x50;
+/// Call with runtime-built arguments: `[func, args-list, kwargs-dict|None] -> [result]`.
+pub const OP_CALL_FUNCTION_EX: u8 = 0x51;
+/// `*expr` inside a set literal: `[set, iterable] -> [set]`.
+pub const OP_SET_EXTEND: u8 = 0x52;
+/// `(*a, 1)` — the list built for the star is turned into a tuple: `[list] -> [tuple]`.
+pub const OP_LIST_TO_TUPLE: u8 = 0x53;
+/// `{**a, 'b': 1}` — merge a mapping into a dict literal (later key wins):
+/// `[dict, mapping] -> [dict]`.
+pub const OP_DICT_UPDATE: u8 = 0x54;
+/// `del x` on a captured variable: the cell behind `x` is emptied. The operand
+/// of every DEREF opcode is a *name* index, so the frame can resolve a cell
+/// that was only discovered after the surrounding code had been emitted.
+pub const OP_DELETE_DEREF: u8 = 0x55;
+/// Unpacking store target (`a, b = ...` / `for k, v in ...`).
+pub const OP_UNPACK_SEQUENCE: u8 = 0x56;
+
+/// `[... for ...]`: append the value on top of the stack to the accumulator
+/// comprehension list. Operand = number of live cursors between the two, i.e.
+/// the clause count: after the value is popped the list is `arg` slots down.
+pub const OP_LIST_COMP_APPEND: u8 = 0x57;
+/// `{... for ...}`: same, into the accumulator set.
+pub const OP_SET_COMP_ADD: u8 = 0x58;
+/// `{k: v for ...}`: stack `[..., acc, cursors..., key, val]` -> `acc[key] = val`.
+pub const OP_DICT_COMP_SET: u8 = 0x59;
+/// `x[a:b:c]`: the object and the parts that were spelled are already on the
+/// stack (lower, upper, step — in that order, only the ones named by the
+/// operand's bits). Result replaces all of them. Before this opcode there was
+/// no slice form at all: `l[1:3]` compiled to `l[1]`, because the parser
+/// stopped at the ':' and re-synced past it.
+pub const OP_LOAD_SLICE: u8 = 0x5A;
 
 /// Short opcode name for debug printing (used by disassembler).
 pub fn op_name(op: u8) -> &'static str {
@@ -170,6 +219,23 @@ pub fn op_name(op: u8) -> &'static str {
         0x47 => "CALL_METHOD",
         0x48 => "KW_NAMES",
         0x49 => "LOAD_NEXT",
+        0x4A => "EXCEPT_MATCH",
+        0x4B => "SETUP_EXCEPT",
+        0x4C => "RERAISE",
+        0x4D => "JUMP_UNWIND",
+        0x4E => "CALL_FUNCTION_KW",
+        0x4F => "LIST_EXTEND",
+        0x50 => "DICT_MERGE",
+        0x51 => "CALL_FUNCTION_EX",
+        0x52 => "SET_EXTEND",
+        0x53 => "LIST_TO_TUPLE",
+        0x54 => "DICT_UPDATE",
+        0x55 => "DELETE_DEREF",
+        0x56 => "UNPACK_SEQUENCE",
+        0x57 => "LIST_COMP_APPEND",
+        0x58 => "SET_COMP_ADD",
+        0x59 => "DICT_COMP_SET",
+        0x5A => "LOAD_SLICE",
         _ => "UNKNOWN",
     }
 }

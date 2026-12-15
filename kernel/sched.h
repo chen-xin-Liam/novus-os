@@ -129,6 +129,18 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
                              UINT64 entry, UINT64 user_rsp, UINT8 abi,
                              UINT32 uid);
 
+/* Creator to record for the next task sched_create_user_ex() builds.
+ *
+ * A launch serviced from the timer tick (the sysinfo spawn requests are
+ * answered there) runs with g_current set to whichever task the interrupt
+ * landed on, so the child used to inherit that bystander - often the idle
+ * task, PID 0 - as its parent. The result was a process list where every
+ * spawned application looked like a boot task and the task tree never
+ * nested. The service sets this to the IPC sender before it launches and
+ * clears it afterwards; the value is one-shot and ignored if the task has
+ * already gone away. */
+void sched_set_launch_parent(UINT64 pid);
+
 /* Load the first task and drop into ring 3. Never returns. */
 void sched_start(void) __attribute__((noreturn));
 

@@ -516,7 +516,12 @@ static void req_spawn(const ipc_msg_t *m) {
   if (m->hdr.len >= 1u) {
     which = m->payload[0];
   }
+  /* This service runs from the timer tick, so the task that will be built
+   * cannot read its parent from the current task: name the requester
+   * explicitly and clear it again however the launch ends. */
+  sched_set_launch_parent(m->hdr.sender);
   rc = apps_launch(which);
+  sched_set_launch_parent(0u);
   if (rc == 0 || rc == APPS_ERUNNING) {
     /* The result travels back so the caller can say "already running"
      * instead of pretending it started a second copy. */
@@ -596,7 +601,27 @@ static void req_spawn_name(const ipc_msg_t *m) {
   for (i = 0; i + 1u < sizeof(name) && i < m->hdr.len; i++) {
     name[i] = (char)m->payload[i];
   }
+  sched_set_launch_parent(m->hdr.sender);
   rc = apps_launch_name(name);
+  sched_set_launch_parent(0u);
+  /* "Already running" is not a failure, it is the normal second click. The
+   * dock has always turned it into "bring the window forward" (the deferred
+   * launch path in apps.c), but this request - the one settings' 可启动 row,
+   * the shell's `run` and every "open with" use - only answered -100 and
+   * stopped there. Asking to start an app that was already up therefore did
+   * nothing at all, which reads as a dead button; the window stayed buried
+   * behind whatever covered it. Raise and focus the existing window here so
+   * every launcher behaves like the dock. */
+  if (rc == APPS_ERUNNING) {
+    task_t *t = sched_find_name(name);
+
+    if (t != 0) {
+      kputs("[SYS] spawn name: already running, raised: ");
+      kputs(name);
+      kputs("\n");
+      (void)nwm_activate_owner(t->pid);
+    }
+  }
   if (rc == 0 || rc == APPS_ERUNNING) {
     answer(m, SYSINFO_RSP_OK, &rc, sizeof(rc));
   } else {

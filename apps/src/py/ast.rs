@@ -67,6 +67,26 @@ pub enum AstKind {
     If,
     Try,
     With,
+    /* `assert test [, msg]` — kept last so the earlier discriminants (which
+     * are baked into node heads built by the parser) keep their values. */
+    Assert,
+    /* `*expr` inside a list / tuple / set literal and `**expr` inside a dict
+     * literal. Appended after Assert so every earlier discriminant keeps the
+     * value the parser already bakes into node heads. */
+    Starred,
+    /* `[elt for ...]` / `{elt for ...}` / `{k: v for ...}`. Appended after
+     * Starred for the same reason. */
+    Comp,
+    /* `a < b < c`: a chain of comparisons. It cannot be a binary Compare node:
+     * the parser used to fold the chain left, so `1 < 3 < 2` was
+     * `(1 < 3) < 2` — and `True < 2` is true, so the answer was the opposite
+     * of Python's. Appended after Comp so every earlier discriminant keeps
+     * the value the parser bakes into node heads. */
+    CompareChain,
+    /* `x[a:b]` / `x[a:b:c]`. Every part is optional; before this there was no
+     * slice node at all, and parse_subscript() stopped at the ':' — so
+     * `s[:5]` silently delivered `s[None]`… and `l[1:3]` delivered `l[1]`. */
+    Slice,
 }
 
 /* -------------------------------------------------------------------------
@@ -186,6 +206,15 @@ pub struct UnaryOpNode {
     pub operand: *mut u8,
 }
 
+/* Same layout as UnaryOpNode so the cast helpers keep working; `op` is unused. */
+#[repr(C)]
+pub struct StarredNode {
+    pub head: NodeHead,
+    pub op: UnaryOpKind,
+    pub _pad: u16,
+    pub operand: *mut u8,
+}
+
 #[repr(C)]
 pub struct CompareNode {
     pub head: NodeHead,
@@ -194,6 +223,41 @@ pub struct CompareNode {
     pub left: *mut u8,
     pub right: *mut u8,
 }
+
+/// `a < b < c ...` — `n` comparisons over `n + 1` operands.
+///
+/// Every operand is evaluated exactly once, in source order, and the chain
+/// stops at the first false comparison, which is Python's contract for
+/// `a < b < c` (it is *not* `(a < b) < c`). `ops[i]` is a `CmpOpKind` byte,
+/// `operands[i]` is the i-th operand (`operands[0]` is the leftmost).
+#[repr(C)]
+pub struct CompareChainNode {
+    pub head: NodeHead,
+    pub n: u16,
+    pub _pad: u16,
+    pub ops: *mut u8,
+    pub operands: *mut *mut u8,
+}
+
+/// `x[lower:upper:step]`. `mask` bit 0/1/2 says which parts were spelled
+/// (a part that was omitted keeps a null pointer). `value` is the object
+/// being sliced: a slice is its own node rather than a Subscript with a
+/// special key, because the parser returns it from parse_subscript() and no
+/// enclosing node would push the object on the stack.
+#[repr(C)]
+pub struct SliceNode {
+    pub head: NodeHead,
+    pub mask: u16,
+    pub _pad: u16,
+    pub value: *mut u8,
+    pub lower: *mut u8,
+    pub upper: *mut u8,
+    pub step: *mut u8,
+}
+
+pub const SLICE_LOWER: u16 = 1;
+pub const SLICE_UPPER: u16 = 2;
+pub const SLICE_STEP: u16 = 4;
 
 #[repr(C)]
 pub struct BoolOpNode {
@@ -209,13 +273,34 @@ pub struct BoolOpNode {
  * Call / Attribute / Subscript
  * ------------------------------------------------------------------------- */
 
+/// Upper bound on arguments per call (positional block and keyword block each).
+/// It is also the stride between the positional and the keyword kind bytes in
+/// `CallNode::kinds`, so the compiler finds `kinds[CALL_ARG_MAX + k]` without
+/// having to know how many positional arguments there turned out to be.
+pub const CALL_ARG_MAX: u16 = 16;
+
 #[repr(C)]
 pub struct CallNode {
     pub head: NodeHead,
     pub func: *mut u8,
     pub args: *mut *mut u8,
     pub nargs: u16,
-    pub _pad: u16,
+    /* Keyword arguments, in source order: `args[nargs..]` would be the natural
+     * home, but a later `*expr` grows nargs and would then overwrite an
+     * already-stored keyword, so they live in their own array. `kwnames[k]` /
+     * `kwlens[k]` hold the spelled name (null for `**expr`). Keeping them out
+     * of `nargs` is what lets the call still be a normal positional call when
+     * nkw == 0. */
+    pub nkw: u16,
+    pub kwvals: *mut *mut u8,
+    pub kwnames: *mut *const u8,
+    pub kwlens: *mut u16,
+    /* Argument kinds: kinds[0..nargs] for the positional block, kinds[nargs+k]
+     * for keyword k. 0 = plain positional, 1 = `*expr`, 2 = `name=expr`,
+     * 3 = `**expr`. Before this the `*` of `print(*[1, 2])` was left on the
+     * token stream, parse_expr() turned it into a bogus value and the call
+     * printed "None 2"; `f(**d)` did not even parse. */
+    pub kinds: *mut u8,
 }
 
 #[repr(C)]
@@ -314,6 +399,13 @@ pub struct RaiseNode {
 }
 
 #[repr(C)]
+pub struct AssertNode {
+    pub head: NodeHead,
+    pub test: *mut u8,
+    pub msg: *mut u8,  /* null when the assert carries no message */
+}
+
+#[repr(C)]
 pub struct ExprStmtNode {
     pub head: NodeHead,
     pub expr: *mut u8,
@@ -362,7 +454,26 @@ pub struct FunctionDefNode {
     pub body: *mut *mut u8,
     pub nbody: u16,
     pub is_async: u8,
+    pub has_vararg: u8,   /* signature had `*name` */
+    pub has_kwarg: u8,    /* signature had `**name` */
     pub _pad3: u8,
+    pub vararg_name: *const u8,
+    pub vararg_len: u16,
+    pub _pad4: u16,
+    pub kwarg_name: *const u8,
+    pub kwarg_len: u16,
+    pub _pad5: u16,
+    /* Default values for trailing parameters: `def f(a, b=1, c=2)` stores two
+     * expressions here and evaluates them in the *defining* frame, which is
+     * what Python does (the default is bound once, at `def` time). Entry i
+     * belongs to parameter nargs - ndefaults + i. */
+    pub defaults: *mut *mut u8,
+    pub ndefaults: u16,
+    /* 1 = the signature is not a legal one (`def f(a=1, b)`). The parser cannot
+     * report it to the user by itself, so the compiler refuses to produce a
+     * code object for the module instead of binding `b` to `a`'s default. */
+    pub sig_error: u8,
+    pub _pad6: u8,
 }
 
 #[repr(C)]
@@ -496,6 +607,34 @@ pub struct YieldNode {
 }
 
 /* -------------------------------------------------------------------------
+ * Comprehensions — `[e for t in it if c ...]`, `{e for ...}`, `{k: v for ...}`
+ * ------------------------------------------------------------------------- */
+
+/// Clause count and per-clause `if` count bounds. Both are small on purpose:
+/// each nested clause is another open iterator on the operand stack.
+pub const COMP_MAX_CLAUSES: u16 = 8;
+pub const COMP_MAX_IFS: u16 = 8;
+
+#[repr(C)]
+pub struct CompNode {
+    pub head: NodeHead,
+    /// 0 = list, 1 = set, 2 = dict (`key` holds the key expression then).
+    pub form: u8,
+    pub _pad: u8,
+    pub nclauses: u16,
+    /// One entry per clause, in source order.
+    pub targets: *mut *mut u8,
+    pub iters: *mut *mut u8,
+    /// `ifs[i]` holds `nifs[i]` condition expressions for clause i.
+    pub ifs: *mut *mut *mut u8,
+    pub nifs: *mut u16,
+    /// List/set element, or the dict value.
+    pub elt: *mut u8,
+    /// Dict key (null for list/set comprehensions).
+    pub key: *mut u8,
+}
+
+/* -------------------------------------------------------------------------
  * Allocator helpers — call `arena.alloc_t::<T>()` to create a node with
  * its `kind` byte already set from the const generic below.
  * ------------------------------------------------------------------------- */
@@ -516,6 +655,8 @@ impl_node_kind!(IdentifierNode, AstKind::Identifier);
 impl_node_kind!(BinOpNode, AstKind::BinOp);
 impl_node_kind!(UnaryOpNode, AstKind::UnaryOp);
 impl_node_kind!(CompareNode, AstKind::Compare);
+impl_node_kind!(CompareChainNode, AstKind::CompareChain);
+impl_node_kind!(SliceNode, AstKind::Slice);
 impl_node_kind!(BoolOpNode, AstKind::BoolOp);
 impl_node_kind!(CallNode, AstKind::Call);
 impl_node_kind!(AttributeNode, AstKind::Attribute);
@@ -542,6 +683,9 @@ impl_node_kind!(WithNode, AstKind::With);
 impl_node_kind!(YieldNode, AstKind::Yield);
 impl_node_kind!(GlobalNode, AstKind::Global);
 impl_node_kind!(NonlocalNode, AstKind::Nonlocal);
+impl_node_kind!(AssertNode, AstKind::Assert);
+impl_node_kind!(StarredNode, AstKind::Starred);
+impl_node_kind!(CompNode, AstKind::Comp);
 
 /// Allocate a fresh node of type T from the arena with kind + lineno set.
 /// Returns null on OOM.

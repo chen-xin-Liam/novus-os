@@ -148,6 +148,7 @@ static PAIRS: &[(&str, &str)] = &[
     ("已切换到中文", "Switched to Chinese"),
     ("已切换到浅色主题", "Switched to the light theme"),
     ("已切换到深色主题", "Switched to the dark theme"),
+    ("已切换到该应用", "Switched to the running app"),
     ("已发出 ping", "Ping sent"),
     ("已取消", "Cancelled"),
     ("已启动", "Started"),

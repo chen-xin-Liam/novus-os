@@ -332,6 +332,11 @@ pub extern "C" fn _start() -> ! {
                     n = sinfo::net(sys_port).unwrap_or(n);
                     draw(&mut win, &n, note, &menu);
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        draw(&mut win, &n, note, &menu);
+                    }
+                }
                 _ => {}
             }
         }

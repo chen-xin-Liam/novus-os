@@ -906,6 +906,62 @@ static void write_rollback(novusfs_fs_t *fs, novusfs_inode_t *in,
  * transaction that would have named them is aborted, and on a volume that is
  * already tight every retry ate another chunk of it. Walking the mapping with
  * alloc=0 costs one lookup per block of the request and changes nothing. */
+/* Mapping blocks a request [first,last) has to allocate on top of its data
+ * blocks: the single-indirect block, the double-indirect block, and the L1
+ * blocks that are still empty inside an existing double-indirect block.
+ *
+ * This used to be a flat "+2 blocks of slack". On a volume that is nearly
+ * full that slack is a lie: the last two free blocks were never usable (a
+ * one-block append needs three), so `free=2` could never become `free=0` and
+ * two separate host tests that fill a volume on purpose could not reach the
+ * state they wanted to test. Charging exactly the levels the request really
+ * allocates lets the volume fill to the last block, and still refuses the
+ * request that would grow the mapping.
+ *
+ * A file that already has both levels pays nothing, which is the common case
+ * for the append-heavy writes this is on the path of. */
+static UINT64 write_new_levels(novusfs_fs_t *fs, novusfs_inode_t *in,
+                               UINT64 first, UINT64 last) {
+  UINT64 lv = 0;
+  UINT64 dib_first = NOVUSFS_NDIR + NOVUSFS_INDIRECT_CNT;
+  UINT64 g0, g1, g;
+
+  if (last <= NOVUSFS_NDIR) {
+    return 0; /* direct pointers only */
+  }
+  if (in->iblk == 0u) {
+    lv++; /* the single-indirect block, the first time the file passes 7 */
+  }
+  if (last <= dib_first) {
+    return lv;
+  }
+  if (in->diblk == 0u) {
+    /* Nothing below the double-indirect pointer exists yet: the block itself
+     * plus one L1 for every 512-block group the request lands in. */
+    lv++;
+    lv += (last - dib_first + NOVUSFS_INDIRECT_CNT - 1u) / NOVUSFS_INDIRECT_CNT;
+    return lv;
+  }
+  /* The L1 pointers live in the double-indirect block. Read it and count the
+   * empty ones the request lands in; a read failure charges every group it
+   * touches, so the request is refused instead of failing halfway. */
+  g0 = ((first > dib_first ? first : dib_first) - dib_first) /
+       NOVUSFS_INDIRECT_CNT;
+  g1 = ((last - 1u) - dib_first) / NOVUSFS_INDIRECT_CNT;
+  if (novusfs_read_block(fs, in->diblk, fs->blkbuf) != 0) {
+    return lv + (g1 - g0 + 1u);
+  }
+  for (g = g0; g <= g1 && g < NOVUSFS_INDIRECT_CNT; g++) {
+    UINT64 v = 0;
+
+    memcpy(&v, fs->blkbuf + g * sizeof(UINT64), sizeof(v));
+    if (v == 0u) {
+      lv++;
+    }
+  }
+  return lv;
+}
+
 static int write_has_room(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 off,
                           UINT64 len) {
   UINT64 first = off / NOVUSFS_BLOCK_SIZE;
@@ -927,11 +983,9 @@ static int write_has_room(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 off,
   if (need == 0u) {
     return 0;
   }
-  /* A request that grows past the direct pointers also needs the indirect
-   * levels that map it (one single-indirect, and one L1 block per 512 blocks
-   * beyond that). Two blocks of slack covers every file this driver formats;
-   * the trim rollback below still guards the rest. */
-  need += 2u;
+  /* Plus the mapping blocks this request grows, and only those: a blanket
+   * reserve kept the last blocks of a full volume unusable (see above). */
+  need += write_new_levels(fs, in, first, last);
   free_blocks = novusfs_balloc_free_count(fs);
   if (need > free_blocks) {
     kputs("[NOVS] write: ");

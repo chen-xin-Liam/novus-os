@@ -92,6 +92,11 @@ pub struct Lexer<'a> {
     count: usize,
     at_line_start: bool,
     had_indent_token: bool,  /* Indent/Dedent emitted on this logical line */
+    /* Nesting depth of ( [ { . Newlines inside brackets are not logical line
+     * ends in Python, so neither a Newline token nor an indent change may be
+     * produced there. Without this, `print('a'\n      'b')` ended the call at
+     * the newline and the continuation was parsed as a new statement. */
+    bracket_depth: u16,
 }
 
 impl<'a> Lexer<'a> {
@@ -108,6 +113,7 @@ impl<'a> Lexer<'a> {
             count: 0,
             at_line_start: true,
             had_indent_token: false,
+            bracket_depth: 0,
         }
     }
 
@@ -131,22 +137,32 @@ impl<'a> Lexer<'a> {
             }
             let c = self.src[self.pos];
             if c == b'\n' {
+                if self.bracket_depth > 0 {
+                    /* physical newline inside ( [ { — not a logical line end */
+                    self.advance();
+                    continue;
+                }
                 self.handle_newline();
                 continue;
             }
             if self.at_line_start {
-                self.handle_indent();
-                /* If we hit EOF at indent time, stop */
-                if self.pos >= self.src.len() {
-                    break;
-                }
-                if self.count >= MAX_TOKENS {
-                    self.emit(TokenKind::Error, self.line, self.pos, 0);
-                    break;
-                }
-                if self.src[self.pos] == b'\n' {
-                    /* blank line: skip */
-                    continue;
+                if self.bracket_depth > 0 {
+                    /* continuation line: indentation is plain whitespace */
+                    self.at_line_start = false;
+                } else {
+                    self.handle_indent();
+                    /* If we hit EOF at indent time, stop */
+                    if self.pos >= self.src.len() {
+                        break;
+                    }
+                    if self.count >= MAX_TOKENS {
+                        self.emit(TokenKind::Error, self.line, self.pos, 0);
+                        break;
+                    }
+                    if self.src[self.pos] == b'\n' {
+                        /* blank line: skip */
+                        continue;
+                    }
                 }
             }
             self.next_token();
@@ -335,6 +351,18 @@ impl<'a> Lexer<'a> {
         /* punctuator */
         if PUNCTS.contains(&c) {
             self.advance();
+            /* Track bracket nesting: newlines inside ( [ { are not logical
+             * line ends, so the lexer must not emit Newline/Indent/Dedent
+             * while a bracket is open. */
+            match c {
+                b'(' | b'[' | b'{' => {
+                    if self.bracket_depth < u16::MAX { self.bracket_depth += 1; }
+                }
+                b')' | b']' | b'}' => {
+                    if self.bracket_depth > 0 { self.bracket_depth -= 1; }
+                }
+                _ => {}
+            }
             self.emit(TokenKind::Punctuator, line, start, 1);
             return;
         }

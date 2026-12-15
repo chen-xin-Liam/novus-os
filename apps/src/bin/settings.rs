@@ -883,6 +883,11 @@ pub extern "C" fn _start() -> ! {
                         draw(&mut win, &s, &menu);
                     }
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        draw(&mut win, &s, &menu);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1101,15 +1106,18 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             /* Launch buttons (layout must match page_apps: 118 px wide, 8 px gap). */
             for i in 0..APPS.len() {
                 let bx = ui::content_x() + 14 + i as i16 * ui::px(126);
-                let running = running_for(s, i).is_some();
 
+                /* A running app is not a dead button: the kernel turns this
+                 * request into "raise and focus the window that is already
+                 * up", the same answer the dock gives. The click used to be
+                 * dropped here (`&& !running`), so the row did nothing at all
+                 * while the app sat buried behind this window. */
                 if x >= bx as i32 && x < (bx + ui::px(118)) as i32
                     && y >= ui::px(318) as i32 && y < (ui::px(318) + ui::px(28)) as i32
-                    && !running
                 {
                     s.note = match sinfo::spawn_name(sys_port, APPS[i]) {
                         Some(0) => "已启动应用",
-                        Some(-100) => "该应用已在运行",
+                        Some(-100) => "已切换到该应用",
                         _ => "无法启动该应用",
                     };
                     return;

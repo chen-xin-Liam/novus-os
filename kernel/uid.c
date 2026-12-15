@@ -76,6 +76,16 @@ UINT32 uid_caps_for(const char *name) {
   if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
     return caps | UID_CAP_GPU | UID_CAP_DIAG;
   }
+  /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
+   * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and
+   * svc.c serves those only to a UID holding the graphics capability (see
+   * svc_cap_for_op). Without this branch the window opened and then every
+   * allocation was refused with -1, so the viewer showed "Image memory
+   * unavailable" for every file and could never display a picture at all. */
+  if (name[0] == 'i' && name[1] == 'm' && name[2] == 'g' && name[3] == 'v' &&
+      name[4] == 'i' && name[5] == 'e' && name[6] == 'w' && name[7] == '\0') {
+    return caps | UID_CAP_GPU;
+  }
   /* The update daemon talks to the network. */
   if (name[0] == 'n' && name[1] == 'o' && name[2] == 'v' && name[3] == 'u' &&
       name[4] == 's' && name[5] == 'd' && name[6] == '\0') {

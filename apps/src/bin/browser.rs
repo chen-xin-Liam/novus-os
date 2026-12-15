@@ -13,10 +13,23 @@
 #![no_main]
 #![no_std]
 
+use novus_apps::charset;
+use novus_apps::cookie::{epoch_from_local, Jar};
+use novus_apps::html_entity;
+use novus_apps::html_align;
+use novus_apps::html_list;
+use novus_apps::html_ua;
+use novus_apps::html_rule;
+use novus_apps::html_redirect;
+use novus_apps::html_tag;
 use novus_apps::http_chunk::dechunk;
+use novus_apps::http_head;
+use novus_apps::inflate;
 use novus_apps::url::{
-    ensure_scheme, find_href, norm_url, resolve_url, scheme_of, split_url, strip_prefix_ci,
-    strip_scheme, trim_url_space, URL_MAX, SCHEME_NOROOM, SCHEME_UNKNOWN,
+    about_page, ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address,
+    norm_url, resolve_url, same_document, scheme_of, search_url, split_url, strip_prefix_ci,
+    strip_scheme, trim_url_space, ABOUT_PAGE_BLANK, ABOUT_PAGE_KEYS, ABOUT_PAGE_NONE, URL_MAX,
+    SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
@@ -42,9 +55,9 @@ const BODY_CAP: usize = 65536;
 const TEXT_CAP: usize = 48000;
 const MAX_LINES: usize = 2000;
 
-/* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 340 bytes,
- * the host and path NUL-terminated inside their arrays. `reserved` carries
- * NOVU_HTTP_FLAG_PLAIN for an http:// target. */
+/* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 532 bytes,
+ * the host, path and cookie NUL-terminated inside their arrays. `reserved`
+ * carries NOVU_HTTP_FLAG_PLAIN for an http:// target. */
 #[repr(C, packed)]
 struct HttpsReq {
     host: [u8; 128],
@@ -55,6 +68,11 @@ struct HttpsReq {
     range_start: u64,
     range_len: u32,
     response_cap: u32,
+    /* `Cookie:` header value from the jar, "" when the host has no live
+     * session. Dynamic pages (PHP's session_start(), any login) hand back a
+     * session id in Set-Cookie and expect it on every later request; a client
+     * that drops it is a new visitor on every page. */
+    cookie: [u8; 192],
 }
 
 /* NOVU_HTTP_FLAG_PLAIN: bare TCP, no TLS, no trust anchor. */
@@ -63,7 +81,23 @@ const HTTP_FLAG_PLAIN: u8 = 0x01;
 /* The app has one page open; keeping the buffers static keeps a 16 KB
  * response off the small user stack. */
 static mut RAW: [u8; BODY_CAP] = [0; BODY_CAP];
+/* Session cookies for the sites visited in this run of the app: the whole
+ * jar is ~1 KB of BSS and survives navigations, which is the entire point -
+ * a PHP session id handed out on the first page has to come back on the
+ * second one. */
+static mut JAR: Jar = Jar::new();
 static mut TEXT: [u8; TEXT_CAP] = [0; TEXT_CAP];
+/* Decompressed body. The wire body is at most BODY_CAP bytes, but a page can
+ * inflate to far more than that; the plain text that survives strip_html is
+ * what TEXT holds, so this buffer only has to hold one body, not two. */
+static mut PLAIN: [u8; BODY_CAP] = [0; BODY_CAP];
+/* GB2312/GBK body, transcoded to UTF-8. Chinese PHP pages (Discuz, phpBB, any
+ * `header('Content-Type: text/html; charset=gb2312')`) arrive as two-byte GB
+ * pairs, which are not UTF-8 at all: measured width was 0 and every glyph run
+ * failed `from_utf8`, so the whole body vanished and the Chinese <title> fell
+ * back to the host name. A GB pair is 2 bytes and its UTF-8 form is 3, so the
+ * buffer has to be wider than the body. */
+static mut DECODED: [u8; BODY_CAP * 2] = [0; BODY_CAP * 2];
 static mut LINES: [(u16, u16); MAX_LINES] = [(0, 0); MAX_LINES];
 
 /* Visited addresses, oldest first. `hpos` is the entry on screen, so a new
@@ -85,6 +119,20 @@ static mut SPANS: [(u16, u16, u8); SPAN_MAX] = [(0, 0, 0); SPAN_MAX];
 static mut NLINK: u16 = 0;
 static mut NSPAN: u16 = 0;
 
+/* In-page anchors (`id=` on any element, `<a name=…>`), each with the body
+ * byte offset it sits at. This is what a fragment link scrolls to; before the
+ * table existed the browser resolved "#toc" to the same document without the
+ * fragment, so every table of contents re-downloaded the whole page and left
+ * the reader at the top. Names are compared byte for byte against the
+ * percent-decoded fragment (url::frag_matches); the first declaration of a
+ * name wins, as HTML says. */
+const ANCHOR_MAX: usize = 24;
+const ANCHOR_NAME: usize = 40;
+static mut ANCHOR_NAME_BUF: [[u8; ANCHOR_NAME]; ANCHOR_MAX] =
+    [[0; ANCHOR_NAME]; ANCHOR_MAX];
+static mut ANCHOR_OFF: [u16; ANCHOR_MAX] = [0; ANCHOR_MAX];
+static mut ANCHOR_NLEN: [u8; ANCHOR_MAX] = [0; ANCHOR_MAX];
+static mut NANCHOR: u8 = 0;
 /* ---- styling / scripting state ----------------------------------------- *
  * There is no DOM tree here: the page is a flat byte buffer. Keeping one
  * style byte per text byte is enough to paint inline <style>, <link rel=
@@ -107,7 +155,19 @@ struct CssStyle {
     bg: u32,
     bold: bool,
     underline: bool,
+    /* 删除线单独一位：`text-decoration: line-through` 和 `<del>`/`<s>` 要的
+     * 是穿过字腰的线，和字形底下那条下划线不是同一个位置。 */
+    strike: bool,
     italic: bool,
+    /* 水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT/JUSTIFY）。对齐是块级属性，
+     * 但这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
+     * `wrap` 把它抄到行上，`draw` 换成像素偏移（`justify` 还摊到词间空格上，
+     * 见 `line_just`）。 */
+    align: u8,
+    /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
+     * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
+     * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
+    dy: i8,
 }
 
 #[derive(Clone, Copy)]
@@ -155,7 +215,8 @@ static mut PAGE_TLEN: usize = 0;
 
 impl CssStyle {
     const fn new() -> Self {
-        CssStyle { color: 0, bg: 0, bold: false, underline: false, italic: false }
+        CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
+                   align: html_align::UNSET, dy: 0 }
     }
 }
 
@@ -176,7 +237,6 @@ impl JsVar {
         JsVar { name: [0; 16], name_len: 0, val: [0; JS_VAL_MAX], val_len: 0 }
     }
 }
-
 fn hist_url(i: usize) -> &'static mut [u8; URL_MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(HIST_URL).cast::<[u8; URL_MAX]>().add(i) }
 }
@@ -201,8 +261,49 @@ fn text() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TEXT) as *mut u8, TEXT_CAP) }
 }
 
+fn plain() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PLAIN) as *mut u8, BODY_CAP) }
+}
+
+fn decoded() -> &'static mut [u8] {
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(DECODED) as *mut u8,
+            BODY_CAP * 2,
+        )
+    }
+}
+
 fn lines() -> &'static mut [(u16, u16); MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINES) }
+}
+
+/* 每条绘制行的左侧额外缩进（px），悬挂缩进用：列表项的正文折到第二行时，
+ * 续行要和第一行的文字对齐，而不是回到第 0 列（否则一段长项目文字看起来
+ * 像是列表外面另起的一段）。`<pre>` 里的长行同理，续行跟着块缩进走。
+ * 0 表示顶格，绝大多数行都是 0。 */
+static mut LINE_IND: [u16; MAX_LINES] = [0; MAX_LINES];
+
+fn indents() -> &'static mut [u16; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_IND) }
+}
+
+/* 这一行是 `<hr>` 的分隔线，不是文字（判定见 apps/src/html_rule.rs）。
+ * 单独一张表：`lines()` 的长度字段为 0 也可能是空行（`<pre>` 里的空行），
+ * 两者画法完全不同，不能共用标记。 */
+static mut LINE_RULE: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn rules() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_RULE) }
+}
+
+/* 这一行的水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT/JUSTIFY），`wrap`
+ * 从行内第一个非空格的字节样式号抄下来，`draw` 换成像素偏移（`justify` 另
+ * 外按 `line_just` 摊词间空白）。0 表示左对齐，也就是绝大多数行。 */
+static mut LINE_ALIGN: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn aligns() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_ALIGN) }
 }
 
 struct Page {
@@ -217,9 +318,18 @@ struct Page {
     status: &'static str,
     detail: [u8; 64],
     detail_len: usize,
+    /* 这一页的 `<base href>`（已按文档地址解析成绝对地址），0 表示没声明。
+     * 相对链接要按它解析，而不是一律按 `url`。 */
+    base: [u8; URL_MAX],
+    base_len: usize,
     nlines: usize,
     scroll: usize,
     ok: bool,
+    /* Whether an empty body should still explain itself in the body area.
+     * A failed load puts the reason there, because the page is otherwise a
+     * blank rectangle. `about:blank` must stay blank: its status belongs in
+     * the strip at the bottom, not in the document. */
+    body_msg: bool,
     hcount: usize,
     hpos: usize,
 }
@@ -308,6 +418,27 @@ fn needs_pct(b: u8) -> bool {
         )
 }
 
+/* 罐子的过期判定要一个绝对时刻（Unix 秒）。内核 `localtime` 给的是已经按
+ * `tz_hours` 平移过的钟面，减掉偏移就是 UTC；时区偏移在 kernel/rtc.c 里本来
+ * 就是整小时（RTC_TZ_MAX），所以不需要分钟。取不到钟就返回 0——罐子把 0 当
+ * "这一层没有钟"，只执行 `Max-Age<=0` 这种不需要钟的删除，不会因为读不到
+ * RTC 就把用户的会话当成过期全部清掉。 */
+fn clock_epoch() -> i64 {
+    match sys::localtime() {
+        Some(t) => epoch_from_local(
+            t.year as i64,
+            t.month as i64,
+            t.day as i64,
+            t.hour as i64,
+            t.minute as i64,
+            t.second as i64,
+            sys::tz_hours(),
+        )
+        .unwrap_or(0),
+        None => 0,
+    }
+}
+
 fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
     let mut req = HttpsReq {
         host: [0; 128],
@@ -318,7 +449,28 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
         range_start: 0,
         range_len: 0,
         response_cap: out.len() as u32,
+        cookie: [0; 192],
     };
+
+    /* Cookies for this host, if a previous page set any. 191 bytes kept free
+     * of the NUL so the kernel-side copy always finds a terminator. The jar
+     * needs "now" to decide which of them have expired (a logout answers with
+     * `Max-Age=0`, a session ticket carries an `Expires`), and pruning first
+     * keeps 8 slots from staying occupied by dead entries. */
+    {
+        let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
+        jar.now = clock_epoch();
+        /* Secure cookies live on this hop's scheme: over plain http they are
+         * neither stored (store() refuses) nor sent (header() skips them), so
+         * an https session never leaks into a plaintext request. */
+        jar.over_tls = tls;
+        jar.prune();
+        let n = jar.header(host.as_bytes(), path.as_bytes(), &mut req.cookie[..191]);
+        req.cookie[n] = 0;
+        if n > 0 {
+            sys::write(b"[APP] http cookie\n");
+        }
+    }
 
     /* RFC 3986 3.3: the path may be empty and the query is the part that starts
      * with '?'. "http://host?q=1" therefore has an empty path and a query, and
@@ -344,7 +496,17 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
      * becomes bytes on the wire; a literal '%' is left alone so an address that
      * is already encoded is not encoded twice. */
     for &b in path.as_bytes() {
-        if needs_pct(b) {
+        /* A backslash in the path is a separator for http(s) (WHATWG special
+         * scheme), and url.rs already rewrote the ones it could see; anything
+         * that reached here still has one (a target built outside the parser)
+         * goes out as the same request the user meant, not as %5C. */
+        if b == b'\\' {
+            if o + 1 >= enc.len() {
+                return -2;
+            }
+            enc[o] = b'/';
+            o += 1;
+        } else if needs_pct(b) {
             if o + 3 >= enc.len() {
                 return -2;
             }
@@ -412,6 +574,15 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
  * at itself would otherwise keep the browser inside one call forever. */
 const MAX_REDIRECTS: usize = 4;
 
+/* `Refresh: 0; url=…` / `<meta http-equiv=refresh>` is the other way a page
+ * moves you, and the one PHP's `header('Refresh: …')` uses: the response is a
+ * plain 200 whose body says "正在跳转…" and carries no link at all, so a browser
+ * that ignores it parks the user on a dead stub. The chain is followed by
+ * re-entering the loader; the budget is per user navigation, so a page that
+ * refreshes to itself reports instead of spinning. */
+const MAX_REFRESH: u8 = 3;
+static mut AUTO_DEPTH: u8 = 0;
+
 fn trim_blanks(s: &[u8]) -> &[u8] {
     let mut a = 0;
     let mut b = s.len();
@@ -425,41 +596,13 @@ fn trim_blanks(s: &[u8]) -> &[u8] {
     &s[a..b]
 }
 
-/* One header value out of a response, matched case-insensitively on the field
- * name and trimmed like a client is expected to (RFC 7230 3.2.4). */
-fn head_value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let end = find(raw, b"\r\n\r\n").unwrap_or(raw.len());
-    let head = &raw[..end];
-    let mut lines = head.split(|c| *c == b'\n');
-
-    let _ = lines.next(); /* status line */
-    for line in lines {
-        let line = trim_cr(line);
-        /* `name` already carries its colon ("location:"), so the match is the
-         * whole prefix: comparing line[name.len()] against ':' instead - the
-         * first version - looked one byte past the field name and found the
-         * space before the value, so every Location header read as absent. */
-        if starts_ci(line, name) {
-            return Some(trim_blanks(&line[name.len()..]));
-        }
-    }
-    None
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    let mut i = 0;
-
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
+/* Head framing and header lookup live in novus_apps::http_head so the host
+ * regression test can drive the exact same code. Three places used to search
+ * for `\r\n\r\n` on their own (status/body offset, header values, Set-Cookie),
+ * and none of them had a host test - the `Location:` colon bug was found by
+ * browsing. The module also accepts a head terminated by bare LF, which RFC
+ * 9112 §2.2 allows a recipient to do: one server that sends `\n` used to make
+ * every page answer "响应不是 HTTP". */
 
 fn lower(c: u8) -> u8 {
     if c.is_ascii_uppercase() { c + 32 } else { c }
@@ -468,33 +611,6 @@ fn lower(c: u8) -> u8 {
 fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len()
         && hay.iter().zip(needle.iter()).all(|(a, b)| lower(*a) == lower(*b))
-}
-
-/* Status line plus a header scan: the body starts after the blank line, and
- * "transfer-encoding: chunked" has to be decoded before the body is markup. */
-fn parse_head(raw: &[u8]) -> Option<(i32, usize, bool)> {
-    let end = find(raw, b"\r\n\r\n")?;
-    let head = &raw[..end];
-    let mut code = 0i32;
-    let mut i = 0;
-
-    if !starts_ci(head, b"HTTP/") {
-        return None;
-    }
-    while i < head.len() && head[i] != b' ' {
-        i += 1;
-    }
-    while i < head.len() && head[i] == b' ' {
-        i += 1;
-    }
-    while i < head.len() && head[i].is_ascii_digit() {
-        code = code * 10 + (head[i] - b'0') as i32;
-        i += 1;
-    }
-    let chunked = head
-        .split(|c| *c == b'\n')
-        .any(|l| starts_ci(trim_cr(l), b"transfer-encoding:") && contains_ci(l, b"chunked"));
-    Some((code, end + 4, chunked))
 }
 
 fn trim_cr(l: &[u8]) -> &[u8] {
@@ -626,7 +742,21 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     } else if eq_ci(prop, b"font-style") {
         st.italic = val.eq_ignore_ascii_case(b"italic") || val.eq_ignore_ascii_case(b"oblique");
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
-        st.underline = contains_ci(val, b"underline") || contains_ci(val, b"line-through");
+        /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
+         * `text-decoration: line-through` 于是画在字形底下，看起来像链接
+         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。 */
+        if contains_ci(val, b"underline") {
+            st.underline = true;
+        }
+        if contains_ci(val, b"line-through") {
+            st.strike = true;
+        }
+    } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
+        /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
+         * 两端对齐（`justify`）现在有了：多出来的空白由 `line_just` 摊到词间
+         * 空格上。不认识的词仍归 UNSET（保持外层判定），否则内层的 center
+         * 会被外层一个拼错的值盖掉。 */
+        st.align = html_align::over(st.align, html_align::of_value(val));
     }
 }
 
@@ -872,11 +1002,11 @@ fn selector_match(sel: &[u8]) -> bool {
 
 /* ---- HTML to text ------------------------------------------------------ */
 
-const BLOCK_TAGS: [&[u8]; 26] = [
+const BLOCK_TAGS: [&[u8]; 27] = [
     b"p", b"br", b"div", b"li", b"ul", b"ol", b"tr", b"table", b"section",
     b"article", b"header", b"footer", b"nav", b"h1", b"h2", b"h3", b"h4",
     b"h5", b"h6", b"blockquote", b"pre", b"hr", b"form", b"dd", b"dt",
-    b"figure",
+    b"figure", b"center",
 ];
 
 fn tag_is(name: &[u8], want: &[u8]) -> bool {
@@ -913,6 +1043,24 @@ fn attr_value(tag: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
             out[..n].copy_from_slice(&tag[start..start + n]);
             out[n] = 0;
             return Some(n);
+        }
+        i += 1;
+    }
+    None
+}
+
+/* 属性名必须自成一段。`attr_value` 只按子串找名字，`<td valign="middle">`
+ * 里的 `align` 也会命中——那是垂直对齐，不是文字对齐，居中一整个表格单元
+ * 就是错的。这里要求名字前面是空白或标签开头。 */
+fn word_attr(raw: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+
+    while i + name.len() <= raw.len() {
+        if eq_ci(&raw[i..i + name.len()], name) {
+            let sep = i == 0 || raw[i - 1].is_ascii_whitespace() || raw[i - 1] == b'<';
+            if sep {
+                return attr_value(&raw[i..], name, out);
+            }
         }
         i += 1;
     }
@@ -960,6 +1108,27 @@ fn void_tag(name: &[u8]) -> bool {
         .iter().any(|t| tag_is(name, t))
 }
 
+/* 上下标只挪绘制基线。字形 12 px 高、行带 18 px：抬 4 px 后上沿还在上一行
+ * 字形下方，落 3 px 后下沿也没出自己这一行，相邻两行不会撞在一起。再大就
+ * 会看到上一行的下伸部压到这一行的上标上，再小则和正文基线看不出区别。 */
+const SUP_DY: i8 = -4;
+const SUB_DY: i8 = 3;
+/* `<mark>` 的缺省底色（浏览器那支荧光黄）。注意 0 在这个绘制层表示「没有
+ * 底色」，所以不能拿纯黑当底色——这条限制本来就在。 */
+const MARK_BG: u32 = 0xFFEB3B;
+
+/* `ui::px()` 的取整是 `(v*scale + 500) / 1000` 向零截断：`px(-4)` 在 100%
+ * 缩放下算成 `-3500/1000 = -3`，于是上标只抬 3 像素、和下标的下压正好抵消，
+ * 「抬 4 看」变成「抬 3」。这里先取绝对值算像素再取负，抬多少就真的是多少。 */
+fn dy_px(dy: i8) -> i16 {
+    let v = dy as i16;
+    if v < 0 {
+        -ui::px(-v)
+    } else {
+        ui::px(v)
+    }
+}
+
 fn effective_style(apply: bool) -> u8 {
     if !apply { return 0; }
     unsafe {
@@ -974,10 +1143,79 @@ fn effective_style(apply: bool) -> u8 {
                 if r.style.bg != 0 { st.bg = r.style.bg; }
                 st.bold |= r.style.bold;
                 st.underline |= r.style.underline;
-                st.italic |= r.style.italic;
+                if r.style.strike { st.strike = true; }
+                if r.style.italic { st.italic = true; }
+                st.align = html_align::over(st.align, r.style.align);
             }
         }
         let depth = *core::ptr::addr_of!(NOPEN);
+        /* HTML 标签自带的强调（`<b>` `<strong>` `<h1>`..`<h6>` `<th>` `<u>`
+         * …）。缺省样式表一条都没有，所以这些标签以前和正文长得一模一样：
+         * 标题分不出来、加粗的字没有变粗。整条开元素栈都要看，因为强调是
+         * 继承的——`<h1>标题 <span>后半段</span></h1>` 里最内层是 `span`，
+         * 只认栈顶就把标题的后半段丢了。 */
+        if depth > 0 {
+            let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
+            let mut ua = 0u8;
+            for k in 0..depth.min(16) {
+                let e = &*base.add(k);
+                ua |= html_ua::flags(&e.tag[..e.tag_len as usize]);
+            }
+            if ua & html_ua::BOLD != 0 {
+                st.bold = true;
+            }
+            if ua & html_ua::UNDERLINE != 0 {
+                st.underline = true;
+            }
+            if ua & html_ua::STRIKE != 0 {
+                st.strike = true;
+            }
+            if ua & html_ua::ITALIC != 0 {
+                st.italic = true;
+            }
+            /* 上下标与荧光笔：`H<sub>2</sub>O`、`x<sup>2</sup>`、`<mark>` 命中词
+             * 以前和正文一模一样，化学式和幂次直接读错。上下标同时出现时以
+             * 抬升为准（正常页面不会把一个 sup 套进另一个 sub 里）。 */
+            if ua & html_ua::SUP != 0 {
+                st.dy = SUP_DY;
+            } else if ua & html_ua::SUB != 0 {
+                st.dy = SUB_DY;
+            }
+            /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
+             * 这里只在没人指定时补上 mark 的缺省黄。 */
+            if ua & html_ua::MARK != 0 && st.bg == 0 {
+                st.bg = MARK_BG;
+            }
+        }
+        /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
+         * 的标题和整页居中的站点全挤在左边。整条开元素栈都要看，因为它是
+         * 继承的——`<div align=center><p>正文</p></div>` 里最内层是 `p`。
+         * 由外向内扫，内层盖外层；`img`/`input` 的 `align=` 是浮动方向，
+         * 不是文字对齐，跳过。 */
+        if depth > 0 {
+            let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
+            let mut al = html_align::UNSET;
+
+            for k in 0..depth.min(16) {
+                let e = &*base.add(k);
+                let tag = &e.tag[..e.tag_len as usize];
+
+                if tag_is(tag, b"center") {
+                    al = html_align::CENTER;
+                    continue;
+                }
+                if tag_is(tag, b"img") || tag_is(tag, b"input") {
+                    continue;
+                }
+                let mut av = [0u8; 24];
+                if let Some(n) = word_attr(&e.raw[..e.raw_len as usize], b"align", &mut av) {
+                    al = html_align::over(al, html_align::of_value(&av[..n]));
+                }
+            }
+            /* 样式表里的 `text-align` 比标签的 `align=` 更具体，已经写在
+             * `st.align` 里，不能反过来被标签盖掉。 */
+            st.align = html_align::over(al, st.align);
+        }
         if depth > 0 {
             let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
             if e.tag_len > 0 || e.class_len > 0 || e.id_len > 0 {
@@ -990,7 +1228,9 @@ fn effective_style(apply: bool) -> u8 {
                 if inline.bg != 0 { st.bg = inline.bg; }
                 st.bold |= inline.bold;
                 st.underline |= inline.underline;
+                st.strike |= inline.strike;
                 st.italic |= inline.italic;
+                st.align = html_align::over(st.align, inline.align);
             }
         }
         intern_style(st)
@@ -1018,6 +1258,87 @@ fn link_reset() {
     }
 }
 
+/* ---- in-page anchors ---------------------------------------------------- */
+
+fn anchor_reset() {
+    unsafe { *core::ptr::addr_of_mut!(NANCHOR) = 0 };
+}
+
+fn anchor_count() -> usize {
+    (unsafe { *core::ptr::addr_of!(NANCHOR) }) as usize
+}
+
+fn anchor_name_at(i: usize) -> &'static [u8] {
+    let n = unsafe { *core::ptr::addr_of!(ANCHOR_NLEN).cast::<u8>().add(i) } as usize;
+
+    unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(ANCHOR_NAME_BUF).cast::<u8>().add(i * ANCHOR_NAME),
+            n,
+        )
+    }
+}
+
+fn anchor_add(name: &[u8], off: usize) {
+    let n = anchor_count();
+
+    if name.is_empty() || name.len() > ANCHOR_NAME || n >= ANCHOR_MAX || off > u16::MAX as usize {
+        return;
+    }
+    /* First declaration wins: a page that repeats an id is broken, and the
+     * browser everyone compares against jumps to the first one. */
+    for i in 0..n {
+        if anchor_name_at(i) == name {
+            return;
+        }
+    }
+    unsafe {
+        let dst = core::ptr::addr_of_mut!(ANCHOR_NAME_BUF).cast::<u8>().add(n * ANCHOR_NAME);
+        core::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+        *core::ptr::addr_of_mut!(ANCHOR_OFF).cast::<u16>().add(n) = off as u16;
+        *core::ptr::addr_of_mut!(ANCHOR_NLEN).cast::<u8>().add(n) = name.len() as u8;
+        *core::ptr::addr_of_mut!(NANCHOR) = (n + 1) as u8;
+    }
+}
+
+/* The line a body byte offset falls on: the first line whose range reaches
+ * past it. Offsets outside the table clamp to the last line. */
+fn line_of(nlines: usize, off: usize) -> usize {
+    let table = lines();
+
+    for i in 0..nlines {
+        let (s, len) = table[i];
+        if (s as usize) + (len as usize) > off {
+            return i;
+        }
+    }
+    nlines.saturating_sub(1)
+}
+
+/* Scroll to the fragment in `url` against the page already parsed (the anchor
+ * table belongs to it). Returns false when the address has no fragment or no
+ * such anchor; an empty fragment, as in a bare "#", means the top of the page,
+ * which is what every browser does with it. */
+fn scroll_to_frag(p: &mut Page, url: &[u8]) -> bool {
+    let s = core::str::from_utf8(url).unwrap_or("");
+    let Some(frag) = fragment(s) else { return false };
+    let last = p.nlines.saturating_sub(visible());
+
+    if frag.is_empty() {
+        p.scroll = 0;
+        return true;
+    }
+    for i in 0..anchor_count() {
+        let name = core::str::from_utf8(anchor_name_at(i)).unwrap_or("");
+        if frag_matches(name, frag) {
+            let off = unsafe { *core::ptr::addr_of!(ANCHOR_OFF).cast::<u16>().add(i) } as usize;
+            p.scroll = line_of(p.nlines, off).min(last);
+            return true;
+        }
+    }
+    false
+}
+
 /* The link that owns text byte `off`, if any. A line can hold several links,
  * so every link question is asked per byte instead of per line: the old
  * row-only hit test sent a click on the second of two links to the first, and
@@ -1034,14 +1355,20 @@ fn span_at(off: usize) -> Option<u8> {
     None
 }
 
-/* The link under a click at `x` inside line `(s, len)`. `x` walks the glyphs
- * the painter would draw, so the answer is the character the user actually
- * pointed at - and nothing at all for the space right of a short line. */
-fn link_at(x: i32, s: u16, len: u16) -> Option<u8> {
+/* The link under a click at `x` inside line `(s, len)`, whose first glyph the
+ * painter put at `x0`. `x` walks the glyphs the painter would draw, so the
+ * answer is the character the user actually pointed at - and nothing at all
+ * for the space right of a short line.
+ *
+ * `x0` is the painter's own origin (see `line_origin`), not `body_x() + indent`:
+ * a centred or right-aligned line does not start at the indent, and hit
+ * testing from the indent put every link on such a line half a screen away
+ * from where it was drawn. */
+fn link_at(x: i32, s: u16, len: u16, x0: i16, just: i16) -> Option<u8> {
     let t = text();
     let lo = s as usize;
     let hi = lo + len as usize;
-    let mut cx = body_x() as i32;
+    let mut cx = x0 as i32;
     let mut i = lo;
     let mut hit = None;
     let mut at = 0usize;
@@ -1057,6 +1384,11 @@ fn link_at(x: i32, s: u16, len: u16) -> Option<u8> {
                 break;
             }
             cx += w;
+            /* 两端对齐的行把行尾剩下的空白摊在词间空格上，命中测试也得走
+             * 同样的路，否则撑满之后靠右的链接整条都点不着。 */
+            if just > 0 && c == " " {
+                cx += just as i32;
+            }
             i = nx;
         }
     }
@@ -1143,11 +1475,41 @@ fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
     }
 }
 
+/* 一条撑满的行：逐词落笔，每个词间空隙比自然宽度多 `just` 像素。
+ * 空格本身没有字形，所以这里既要补回它自己的宽度，也要加上摊出来的那份。
+ * 返回这一行画完之后的下一个 x。 */
+fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
+                slant: bool, thick: bool, just: i16) -> i16 {
+    let space = ui::width(" ").max(0) + just;
+    let mut x = x;
+    let mut rest = s;
+
+    while !rest.is_empty() {
+        let (word, tail) = match rest.find(' ') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        if !word.is_empty() {
+            let wx = x;
+            x = paint(w, x, y, color, word, slant);
+            if thick {
+                paint(w, wx + 1, y, color, word, slant);
+            }
+        }
+        if word.len() != rest.len() {
+            /* 这一段里跟着一个空格：把它（加上摊出来的部分）走出来。 */
+            x += space;
+        }
+        rest = tail;
+    }
+    x
+}
+
 /* One body line, split where its links or CSS styles change. Only the runs
  * that carry a rule take its colour/background, and only links take the
  * accent underline, so a paragraph with several links still keeps each one
  * distinct. */
-fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
+fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16) {
     let hi = s as usize + len as usize;
     let mut x = x;
     let mut i = s as usize;
@@ -1165,7 +1527,21 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         let piece = core::str::from_utf8(&t[run..i]).unwrap_or("");
         let st = style_of(sid);
         let x0 = x;
-        let wid = ui::width(piece).max(0);
+        /* 上下标：这一段字的绘制基线整体上下挪，字宽与 x 前进量照旧，所以
+         * 抬起/压低的字仍然和前后文排在同一行里。 */
+        let by = y + dy_px(st.dy);
+        /* 两端对齐的行里，这一段如果有空格，画出来会比自然宽度宽：底色、
+         * 下划线和删除线都要按摊开之后的宽度铺，否则一条撑满的链接只有
+         * 前半段带下划线。 */
+        let mut gaps = 0i16;
+        if just > 0 {
+            for b in piece.as_bytes() {
+                if *b == b' ' {
+                    gaps += 1;
+                }
+            }
+        }
+        let wid = ui::width(piece).max(0) + just * gaps;
         if st.bg != 0 {
             w.fill(x0, y, wid, ui::px(15), st.bg);
         }
@@ -1176,14 +1552,26 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16) {
         } else {
             ui::text()
         };
-        x = paint(w, x, y, color, piece);
-        if st.bold || li.is_some() {
-            /* The face has no bold variant; a one-pixel second pass thickens
-             * the strokes without changing the wrap measurements. */
-            paint(w, x0 + 1, y, color, piece);
+        if gaps > 0 {
+            x = paint_spread(w, x, by, color, piece, st.italic,
+                             st.bold || li.is_some(), just);
+        } else {
+            x = paint(w, x, by, color, piece, st.italic);
+            if st.bold || li.is_some() {
+                /* The face has no bold variant; a one-pixel second pass thickens
+                 * the strokes without changing the wrap measurements. An italic
+                 * run leans both passes by the same amount, so the thick stroke
+                 * keeps the lean instead of turning into a smeared shadow. */
+                paint(w, x0 + 1, by, color, piece, st.italic);
+            }
         }
         if st.underline || li.is_some() {
-            w.fill(x0, y + ui::px(13), wid.max(1), 1, color);
+            w.fill(x0, by + ui::px(13), wid.max(1), 1, color);
+        }
+        if st.strike {
+            /* 删除线横穿字腰：字形 12 px 高，画在正中偏上一点（6 px），
+             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。 */
+            w.fill(x0, by + ui::px(6), wid.max(1), 1, color);
         }
     }
 }
@@ -1202,43 +1590,38 @@ fn push_byte(out: &mut [u8], n: &mut usize, c: u8) {
     }
 }
 
+/* `<blockquote>` 一层缩进四格。字体一格 6 px，所以一层 24 px，和两层嵌套
+ * 列表（2*2 格）对齐；再窄就看不出是引用，再宽一行就放不下多少字。
+ * 最深四层：八格十六格之后，1024 宽的窗口里只剩半行正文。 */
+const BQ_STEP: usize = 4;
+const BQ_MAX: usize = 4;
+
+/* 引用块的缩进写在正文里，和列表记号同路（排版层 `wrap` 保留行首空格，
+ * 悬挂缩进 `hang_len` 也会把这段空白算进续行）。只在「这一行还没有字」时
+ * 写一次：每次块级换行后由第一个真正落字的字节触发，所以
+ * `<div><p><p>` 这种连续块标签不会在空行里留下几列看不见的空格。
+ * 写的时候用当前样式，缩进和正文同色。 */
+fn bq_indent(out: &mut [u8], n: &mut usize, bq: usize, sid: u8) {
+    if bq == 0 {
+        return;
+    }
+    if *n > 0 && out[*n - 1] != b'\n' {
+        return;
+    }
+    for _ in 0..(bq * BQ_STEP).min(16) {
+        push_styled(out, n, b' ', sid);
+    }
+}
+
 fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
-    /* Entities are short; a miss copies the '&' and lets the text through. */
+    /* Entities are short; a miss copies the '&' and lets the text through.
+     * The names themselves live in apps/src/html_entity.rs so the host test
+     * drives the same table the browser uses. */
     let rest = &src[*i..];
     let semi = rest.iter().take(12).position(|c| *c == b';');
 
     if let Some(s) = semi {
-        let name = &rest[1..s];
-        let ch: Option<char> = if let Some(num) = name.strip_prefix(b"#") {
-            if let Some(hex) = num.strip_prefix(b"x").or_else(|| num.strip_prefix(b"X")) {
-                core::str::from_utf8(hex).ok().and_then(|t| u32::from_str_radix(t, 16).ok())
-                    .and_then(char::from_u32)
-            } else {
-                core::str::from_utf8(num).ok().and_then(|t| t.parse::<u32>().ok())
-                    .and_then(char::from_u32)
-            }
-        } else if tag_is(name, b"amp") {
-            Some('&')
-        } else if tag_is(name, b"lt") {
-            Some('<')
-        } else if tag_is(name, b"gt") {
-            Some('>')
-        } else if tag_is(name, b"quot") {
-            Some('"')
-        } else if tag_is(name, b"apos") {
-            Some('\'')
-        } else if tag_is(name, b"nbsp") {
-            Some(' ')
-        } else if tag_is(name, b"mdash") {
-            Some('-')
-        } else if tag_is(name, b"ndash") {
-            Some('-')
-        } else if tag_is(name, b"hellip") {
-            Some('.')
-        } else {
-            None
-        };
-        if let Some(c) = ch {
+        if let Some(c) = html_entity::decode(&rest[1..s]) {
             let mut enc = [0u8; 4];
             for b in c.encode_utf8(&mut enc).as_bytes() {
                 push_byte(out, n, *b);
@@ -1249,6 +1632,39 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
     }
     push_byte(out, n, b'&');
     *i += 1;
+}
+
+/* Absorb every Set-Cookie the response carried. `path` is the request target
+ * this response answers: a cookie set while loading "/admin/index.php" without
+ * a Path attribute belongs to "/admin" (RFC 6265 5.1.4 default-path), and one
+ * that names Path=/admin must stay out of "/public" requests. Called before a
+ * redirect hop is followed, so a login flow that answers 302 with a fresh
+ * session id arrives at the next page already holding it - PHP's
+ * header("Location: …") after session_start() is exactly this shape. */
+fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
+    /* Same head framing as the loader: a server answering with bare LF still
+     * hands out its Set-Cookie, instead of the jar scanning the whole body for
+     * lines that start with "set-cookie:". */
+    let end = http_head::head_end(raw)
+        .map(|(head_end, _)| head_end)
+        .unwrap_or(raw.len());
+    let head = &raw[..end];
+    let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
+    /* One clock read for the whole response: `Expires`/`Max-Age` are compared
+     * against it, and a logout line (`Max-Age=0`) has to delete the session
+     * that the earlier lines of the same response may have just refreshed. */
+    jar.now = clock_epoch();
+    /* Whether this response came over TLS decides what a `Secure` attribute
+     * means here: a plaintext response may not install, refresh or delete a
+     * secure cookie at all (RFC 6265 5.3 step 10). */
+    jar.over_tls = tls;
+
+    for line in head.split(|c| *c == b'\n') {
+        let line = trim_cr(line);
+        if starts_ci(line, b"set-cookie:") {
+            jar.store(host.as_bytes(), path.as_bytes(), trim_blanks(&line[11..]));
+        }
+    }
 }
 
 /* A deliberately small reader: skip script/style bodies, drop every tag, keep
@@ -1278,13 +1694,43 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
     /* The open <a> and the text offset it started at, so </a> can close the
      * span even when the anchor holds other tags. */
     let mut open_link: Option<(u8, u16)> = None;
+    /* `<ul>` / `<ol>` 的层级与计数：`<li>` 前面那一段 `- ` / `1. ` 由它算。
+     * 没有这份状态时，<ul> 和 <ol> 都只是「块级换行」，一页列表看起来就是
+     * 一串普通段落，第几条、哪层嵌套全部丢了（apps/src/html_list.rs）。 */
+    let mut lists = html_list::Lists::new();
+    /* `<pre>` 的嵌套深度。里面的空白是内容的一部分：代码块靠缩进对齐，
+     * 折行位置是作者写死的，一句 `if (x) {` 被压成 `if (x) { …` 一行就
+     * 读不成代码了。以前这个分支对所有页面一视同仁地把 `\n`/`\t`/空格压成
+     * 单个空格，代码块于是和别人一样糊成一段。 */
+    let mut pre = 0usize;
+    /* `<pre>` 后面紧跟的那一个换行是排版噪音（`<pre>\n#include …` 是最常见的
+     * 写法），真浏览器也只丢这一个。记下开标签之后正文游标的位置，好让下面
+     * 的空白分支认出它。 */
+    let mut pre_open_at: usize = usize::MAX;
+    /* `<blockquote>` 的嵌套层数：引用块里的正文、列表记号都要整体右移，
+     * 否则引用和它下面的正文长得一模一样，读不出哪几句是别人说的。 */
+    let mut bq = 0usize;
 
     link_reset();
+    anchor_reset();
     unsafe { *core::ptr::addr_of_mut!(NOPEN) = 0; }
-
     while i < src.len() {
         match src[i] {
             b'<' => {
+                /* `<!-- … -->` 不是标签：里面的 '<'、'>' 和文字都不属于页面。
+                 * 下面只找最近的 '>', 注释里的第一个标签会把注释切断，被注释
+                 * 掉的旧段落于是被当正文画出来（`base_href` 早就跳过注释，
+                 * 绘制这一路没有）。没有收尾的注释吃掉后面全部字节，与规范
+                 * 一致——半段注释里的文字不是页面内容。 */
+                if src[i..].starts_with(b"<!--") {
+                    match html_tag::comment_end(src, i) {
+                        Some(next) => {
+                            i = next;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
                 let close = src[i..].iter().position(|c| *c == b'>');
                 let Some(len) = close else { break };
                 let mut name_start = i + 1;
@@ -1298,9 +1744,33 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     name_end += 1;
                 }
                 let name = &src[name_start..name_end];
+                /* Everything between the element name and '>', which is what
+                 * the attribute readers want (html_tag::attr, find_href). */
+                let attrs = &src[name_end..i + len];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
                 let raw = &src[i..i + len + 1];
                 let sid = effective_style(apply);
+                lists.tag_attrs(name, is_close, attrs);
+                if tag_is(name, b"blockquote") {
+                    /* 引用块：先加减层数再走块级换行，`</blockquote>` 之后
+                     * 的正文因此回到外层的缩进，而不是留在引用块里。 */
+                    if is_close {
+                        if bq > 0 {
+                            bq -= 1;
+                        }
+                    } else if bq < BQ_MAX {
+                        bq += 1;
+                    }
+                }
+                if tag_is(name, b"pre") {
+                    if is_close {
+                        if pre > 0 {
+                            pre -= 1;
+                        }
+                    } else {
+                        pre += 1;
+                    }
+                }
 
                 if tag_is(name, b"a") {
                     if is_close {
@@ -1318,8 +1788,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     } else if open_link.is_none() {
                         let nl = unsafe { *core::ptr::addr_of!(NLINK) } as usize;
                         let mut buf = [0u8; URL_MAX];
-                        if nl < LINK_MAX && find_href(raw, &mut buf).is_some() {
-                            let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
+                        if nl < LINK_MAX && find_href(attrs, &mut buf).is_some() {                            let hl = buf.iter().position(|c| *c == 0).unwrap_or(0);
                             unsafe {
                                 let dst = core::ptr::addr_of_mut!(LINK_URL).cast::<u8>()
                                     .add(nl * URL_MAX);
@@ -1349,34 +1818,40 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     }
                 }
 
-                if !is_close && (tag_is(name, b"script") || tag_is(name, b"style")) {
+                if !is_close
+                    && (tag_is(name, b"script")
+                        || tag_is(name, b"style")
+                        || tag_is(name, b"title"))
+                {
                     /* Skip to the matching close tag; a page without one ends
                      * the document rather than dumping code as text. In the
                      * first pass the body is exactly what we need: inline CSS
-                     * and inline JavaScript. */
+                     * and inline JavaScript.
+                     *
+                     * `title` belongs here for the same reason `script` does:
+                     * its text is not body content. Leaving it in made every
+                     * page with a <title> start with the title as a duplicate
+                     * first line, which reads as a rendering fault rather than
+                     * the page saying the same thing twice.
+                     *
+                     * The close tag must name *this* element: the search used
+                     * to accept any of `</script`, `</style`, `</title`, so a
+                     * script that builds a CSS string (`var s="</style>"`)
+                     * was cut in half and the rest of its code painted as page
+                     * text. html_tag::raw_text_end also requires the name to
+                     * end at '>' or whitespace, so `</scriptx>` is not a close. */
                     let body_start = i + len + 1;
-                    let mut j = body_start;
-                    let mut body_end = src.len();
-                    let mut found = false;
-                    while j + 8 <= src.len() {
-                        if src[j] == b'<'
-                            && (starts_ci(&src[j..], b"</script") || starts_ci(&src[j..], b"</style"))
-                        {
-                            body_end = j;
-                            found = true;
-                            if let Some(k) = src[j..].iter().position(|c| *c == b'>') {
-                                i = j + k + 1;
-                            } else {
-                                i = src.len();
-                            }
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if !found { i = src.len(); }
+                    let (body_end, next) = match html_tag::raw_text_end(src, body_start, name) {
+                        Some((end, next)) => (end, next),
+                        None => (src.len(), src.len()),
+                    };
+                    i = next;
                     if !apply && body_end > body_start {
-                        if tag_is(name, b"style") { css_append(&src[body_start..body_end]); }
-                        else { js_append(&src[body_start..body_end]); }
+                        if tag_is(name, b"style") {
+                            css_append(&src[body_start..body_end]);
+                        } else if tag_is(name, b"script") {
+                            js_append(&src[body_start..body_end]);
+                        }
                     }
                     push_styled_nl(out, &mut n, sid);
                     continue;
@@ -1443,27 +1918,99 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                         push_styled_nl(out, &mut n, sid);
                     }
                 }
+                /* 记下 `<pre>` 正文的起点：紧跟其后的第一个换行是排版噪音。 */
+                if !is_close && tag_is(name, b"pre") {
+                    pre_open_at = n;
+                }
+                /* 列表项自己的记号：`<ul>` 里是 `- `，`<ol>` 里是 `1. `，嵌套层
+                 * 还要带前导空格缩进。放在块级换行之后，记号才落在这一项的
+                 * 行首；换行已经由上面那一轮 `<li>` 是块级标签时推过，
+                 * `push_nl` 不会重复。 */
+                if !is_close && tag_is(name, b"li") {
+                    /* `<li value="7">` 先把这一项的编号改掉，再取记号。 */
+                    lists.item(attrs);
+                    let mut mark = [0u8; 24];
+                    let mn = lists.marker(&mut mark);
+                    if mn > 0 {
+                        bq_indent(out, &mut n, bq, sid);
+                        push_lit(out, &mut n, &mark[..mn]);
+                    }
+                }
+                /* `<hr>`：两个章节之间的一条横线。以前它只是 BLOCK_TAGS 里
+                 * 的一个「块级换行」，页面上除了多一个空行什么都没有——
+                 * 作者用它分隔的内容于是连成一片。横线以 html_rule::MARK
+                 * 单独占一行存进正文，wrap 认出这一行、draw 改画 1 px 的线；
+                 * 引用块里的缩进空格照常写在记号前面，线从缩进处起。 */
+                if !is_close && tag_is(name, b"hr") {
+                    bq_indent(out, &mut n, bq, sid);
+                    push_styled(out, &mut n, html_rule::MARK, sid);
+                    push_styled_nl(out, &mut n, sid);
+                }
+                /* 页内锚点：任意元素的 id、<a name> 都记下名字和它所在的正文
+                 * 偏移。记在块级换行之后，锚点才落在标题自己那一行的行首，
+                 * 而不是上一段的末尾。 */
+                if !is_close {
+                    let mut anb = [0u8; ANCHOR_NAME];
+                    let an = html_tag::anchor_name(name, attrs, &mut anb);
+                    if an > 0 {
+                        anchor_add(&anb[..an], n);
+                    }
+                }
+                /* 不画出来的元素也要留个记号（html_tag::placeholder）：以前
+                 * <img> 和 <input> 整段消失，图片站是一页空白，登录页只剩
+                 * "用户名 密码 登录"，看不出哪里能输入。占位是正文的一部分，
+                 * 所以放在锚点的 span 里——<a href="/big.png"><img …></a>
+                 * 这种只有图的链接因此也点得动了。 */
+                if !is_close {
+                    let mut ph = [0u8; 64];
+                    let pn = html_tag::placeholder(name, attrs, &mut ph);
+                    if pn > 0 {
+                        bq_indent(out, &mut n, bq, sid);
+                        push_lit(out, &mut n, &ph[..pn]);
+                    }
+                }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
                     push_styled(out, &mut n, b' ', sid);
                 }
                 i += len + 1;
             }
             b'&' => {
+                let sid = effective_style(apply);
+                bq_indent(out, &mut n, bq, sid);
                 let before = n;
                 decode_entity(src, &mut i, out, &mut n);
-                let sid = effective_style(apply);
                 unsafe { for k in before..n { STYLE[k] = sid; } }
             }
             b'\r' => i += 1,
             b'\n' | b'\t' | b' ' => {
-                if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
-                    push_styled(out, &mut n, b' ', effective_style(apply));
+                let sid = effective_style(apply);
+                if pre > 0 {
+                    /* 原样搬进去：空行是空行，缩进是缩进。`\t` 按 HTML 的
+                     * 「制表位」折成 4 个空格——字体是等宽的，4 格刚好是一级
+                     * 缩进，8 格会把 1024 宽的窗口里半个代码块推出去。 */
+                    match src[i] {
+                        b'\n' if n == pre_open_at => {
+                            /* 只丢紧跟开标签的那一个；第二个才是真空行。 */
+                            pre_open_at = usize::MAX;
+                        }
+                        b'\n' => push_styled(out, &mut n, b'\n', sid),
+                        b'\t' => {
+                            for _ in 0..4 {
+                                push_styled(out, &mut n, b' ', sid);
+                            }
+                        }
+                        _ => push_styled(out, &mut n, b' ', sid),
+                    }
+                } else if n > 0 && out[n - 1] != b' ' && out[n - 1] != b'\n' {
+                    push_styled(out, &mut n, b' ', sid);
                 }
                 i += 1;
             }
             c if c < 0x20 => i += 1,
             c => {
-                push_styled(out, &mut n, c, effective_style(apply));
+                let sid = effective_style(apply);
+                bq_indent(out, &mut n, bq, sid);
+                push_styled(out, &mut n, c, sid);
                 i += 1;
             }
         }
@@ -1492,19 +2039,93 @@ fn utf8_next(src: &[u8], i: usize) -> usize {
     (i + utf8_len(src[i])).min(src.len())
 }
 
+/* 一行开头的「记号宽度」：前导空格 + `- ` 或 `12. `。折行后续行要跳过这么
+ * 宽，文字才和第一行的文字对齐（悬挂缩进）。前缀的字节数由
+ * html_list::hang_len 判定（纯字节逻辑，宿主机用例覆盖），这里只把它换成
+ * 像素。顶格行是 0。 */
+fn hang_px(src: &[u8], start: usize) -> i16 {
+    let k = html_list::hang_len(&src[start..]);
+    if k == 0 {
+        return 0;
+    }
+    measured(&src[start..start + k]).max(0)
+}
+
+/* 这一行的对齐度：行内第一个非空格字节的样式号。行首空格是缩进（引用块
+ * 与 `<pre>` 的行首空白），不参与判定——否则缩进的一行会被当成左对齐。
+ * 整行只有空格时返回 UNSET。 */
+fn line_align(src: &[u8], start: usize, end: usize) -> u8 {
+    let mut i = start;
+
+    while i < end && src[i] == b' ' {
+        i += 1;
+    }
+    if i >= end {
+        return html_align::UNSET;
+    }
+    style_of(style_at(i)).align
+}
+
 fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
     let table = lines();
+    let ind = indents();
+    let rule = rules();
+    let align = aligns();
     let mut n = 0usize;
     let mut pos = 0usize;
+    /* 这一轮是不是「新的一行」：上一行由硬换行结束时为 true，由宽度折断时
+     * 为 false（续行）。只有新行才重算悬挂缩进。 */
+    let mut fresh = true;
+    let mut hang: i16 = 0;
 
     while pos < src.len() && n < MAX_LINES {
-        while pos < src.len() && (src[pos] == b' ' || src[pos] == b'\n') {
+        /* 行首只跳过硬换行，不跳过空格：`strip_html` 已经把正文里的空白压成
+         * 单个空格、并且不会在换行后面再塞一个，所以行首的空格只可能来自
+         * 嵌套列表记号的缩进（html_list::marker）。以前这里连空格一起跳掉，
+         * 缩进在绘制前就被吃干净了，`<ul><ul><li>` 于是和外层一样顶格。 */
+        if pos < src.len() && src[pos] == b'\n' {
+            /* 恰好一个：这一个换行是上一行的结束符，已经算进上一行了。 */
+            pos += 1;
+            fresh = true;
+        }
+        /* 再往后的连续换行才是空行。普通正文的 `strip_html` 不会写出两个相邻
+         * 的 '\n'（push_nl 自己就拒绝重复），所以这一支只有 `<pre>` 里的空行
+         * 会走到：代码块的空行是段落分隔，吃掉它整段代码就粘在一起了。
+         * 空行在 lines 表里是一条长度 0 的记录，draw 照常往下走一行。 */
+        while pos < src.len() && src[pos] == b'\n' && n < MAX_LINES {
+            table[n] = (pos as u16, 0);
+            ind[n] = 0;
+            rule[n] = 0;
+            align[n] = html_align::UNSET;
+            n += 1;
             pos += 1;
         }
         if pos >= src.len() {
             break;
         }
         let start = pos;
+        /* `<hr>` 的记号：整行只有缩进空格加一个 MARK。记成一条零长度、
+         * 带缩进的行，交给 draw 单独画线——不能落进下面的折行逻辑，否则
+         * measured() 会给这个控制字符算个宽度，行也被当成普通文字。 */
+        if let Some(k) = html_rule::rule_len(&src[start..]) {
+            table[n] = (start as u16, 0);
+            ind[n] = measured(&src[start..start + k]).max(0) as u16;
+            rule[n] = 1;
+            align[n] = html_align::UNSET;
+            n += 1;
+            pos = start + k + 1;
+            /* 记号后面那一个换行属于这一行。 */
+            if pos < src.len() && src[pos] == b'\n' {
+                pos += 1;
+            }
+            fresh = true;
+            continue;
+        }
+        if fresh {
+            hang = hang_px(src, start);
+        }
+        /* 续行可用宽度要减去悬挂缩进，否则长行会顶出右边界。 */
+        let limit = if fresh { width } else { (width - hang).max(12) };
         /* A hard line break ends the line; otherwise the column width does. */
         let mut ceiling = src.len();
         let mut nl = start;
@@ -1527,7 +2148,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             while p < ceiling && src[p] != b' ' && src[p] != b'\n' {
                 p += 1;
             }
-            if measured(&src[start..p]) <= width {
+            if measured(&src[start..p]) <= limit {
                 end = p;
                 continue;
             }
@@ -1537,7 +2158,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
                 let mut q = ws;
                 while q < p {
                     let next = utf8_next(src, q).min(p);
-                    if measured(&src[start..next]) > width && q > start {
+                    if measured(&src[start..next]) > limit && q > start {
                         break;
                     }
                     cut = next;
@@ -1564,8 +2185,12 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         }
         let take = end - start;
         table[n] = (start as u16, take as u16);
+        ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
+        rule[n] = 0;
+        align[n] = line_align(src, start, end);
         n += 1;
         pos = end;
+        fresh = false;
     }
     n
 }
@@ -1617,72 +2242,16 @@ fn digits(mut v: u64, out: &mut [u8]) -> usize {
     n
 }
 
-/* Case-insensitive byte search; the HTML tag names this needs are ASCII. */
-fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /* The window title follows the page's <title>, the way a desktop browser names
  * its window; the WM cuts the text on a character boundary and to 24 bytes.
- * Tags inside the title are dropped and runs of whitespace collapse to one
- * space, so a pretty-printed title does not leave a gap. Missing title, or one
- * that is only whitespace, yields 0 and the caller keeps its own fallback. */
+ * Tags inside the title are dropped, runs of whitespace collapse to one space
+ * and character references are decoded (html_tag::title): `<title>A&amp;B</title>`
+ * used to reach the title bar as the literal "A&amp;B", which is the same page
+ * telling two different stories about the same bytes - the body decoded the
+ * reference and the title did not. Missing title, or one that is only
+ * whitespace, yields 0 and the caller keeps its own fallback. */
 fn page_title(html: &[u8], out: &mut [u8]) -> usize {
-    let Some(at) = find_ci(html, b"<title") else { return 0 };
-    let mut i = at + 6;
-    while i < html.len() && html[i] != b'>' {
-        i += 1;
-    }
-    if i >= html.len() {
-        return 0;
-    }
-    i += 1;
-    let end = find_ci(&html[i..], b"</title").map(|e| i + e).unwrap_or(html.len());
-    let mut n = 0;
-    let mut in_tag = false;
-
-    for &b in &html[i..end] {
-        if b == b'<' {
-            in_tag = true;
-            continue;
-        }
-        if b == b'>' {
-            in_tag = false;
-            continue;
-        }
-        if in_tag {
-            continue;
-        }
-        let b = if b == b'\n' || b == b'\r' || b == b'\t' { b' ' } else { b };
-        if b == b' ' && (n == 0 || out[n - 1] == b' ') {
-            continue;
-        }
-        if n + 1 >= out.len() {
-            break;
-        }
-        out[n] = b;
-        n += 1;
-    }
-    while n > 0 && out[n - 1] == b' ' {
-        n -= 1;
-    }
-    /* The buffer is 32 bytes and a Chinese title is three bytes a character,
-     * so the copy usually stops inside a sequence. Back off to the last
-     * boundary: the caller only ever sees text it can display. */
-    for k in (1..=n).rev() {
-        if core::str::from_utf8(&out[..k]).is_ok() {
-            return k;
-        }
-    }
-    0
+    html_tag::title(html, out)
 }
 
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
@@ -1732,44 +2301,126 @@ fn insert_root_path(buf: &mut [u8; URL_MAX], n: usize) -> usize {
     n + 1
 }
 
+/* The bar and the current history entry name the address that is actually being
+ * requested. Used once, right before a search URL replaces what was typed: on a
+ * page that never loads the bar still shows the search that was asked for,
+ * which is also what F5 re-runs. (The load path rewrites the same two fields for
+ * redirects; see the block before `final_url`.) */
+fn bar_set(p: &mut Page, url: &[u8]) {
+    let n = url.len();
+
+    p.url_len = n;
+    p.url[..n].copy_from_slice(url);
+    p.url[n] = 0;
+    if p.hcount > 0 {
+        let dst = hist_url(p.hpos);
+        dst[..n].copy_from_slice(url);
+        dst[n] = 0;
+        hist_set_len(p.hpos, n as u16);
+    }
+}
+
+/* A followed `Refresh:`/meta redirect lands the user on a new address the same
+ * way a 3xx does: the bar and the current history entry take the target (Back
+ * goes to the page before the chain, not to the stub), and the caret moves to
+ * the end so a later edit cannot insert inside the old URL. */
+fn set_nav_url(p: &mut Page, url: &[u8]) {
+    bar_set(p, url);
+    p.caret = p.url_len;
+}
+
+/* One user navigation: the refresh budget starts over here. Every internal
+ * re-entry (a followed refresh) goes through load_inner, so it spends from the
+ * same budget instead of resetting it and looping forever. */
 /* Fetch the stylesheets and scripts the first pass found. Each resource gets
- * one bounded request; a missing asset simply leaves the page unstyled rather
- * than hiding the document itself. */
+ * one bounded request chain; a missing asset simply leaves the page unstyled
+ * rather than hiding the document itself.
+ *
+ * A stylesheet or script is often *not* at the address the page names: CDNs
+ * and http->https front ends answer `302` with the real asset in `Location`,
+ * and short-lived signed URLs do the same. The document loader has followed
+ * those since the redirect work, but this path used to stop at the first
+ * non-200: it handed the redirect stub (`Moved Permanently`, three bytes of
+ * text) to `parse_css()`, so the page rendered unstyled and the address
+ * looked fine - the failure was invisible unless the site was known to be
+ * styled. Follow the same `Location` chain here, bounded by MAX_REDIRECTS,
+ * and keep absorbing cookies on every hop (each hop is a response of its
+ * own, RFC 6265 5.3). */
 fn load_resources(base: &str) {
     unsafe {
         let count = *core::ptr::addr_of!(NRES);
         for i in 0..count {
             let rl = *core::ptr::addr_of!(RES_LEN).cast::<u16>().add(i) as usize;
             let url = core::str::from_utf8(&RES_URL[i][..rl]).unwrap_or("");
-            let mut resolved = [0u8; URL_MAX];
-            let Some(gl) = resolve_url(base, url, &mut resolved) else { continue };
-            let full = core::str::from_utf8(&resolved[..gl]).unwrap_or("");
-            let Some((host, path, port, tls)) = split_url(full) else { continue };
-            let buf = sub();
-            let rc = fetch(host, path, port, tls, buf);
-            if rc < 0 { continue; }
-            let got = rc as usize;
-            let Some((_, body_at, chunked)) = parse_head(&buf[..got]) else { continue };
-            let body_len = if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
-            if body_at + body_len > got { continue; }
-            let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
-            if kind == 1 {
-                parse_css(&buf[body_at..body_at + body_len]);
-            } else if kind == 2 {
-                js_append(&buf[body_at..body_at + body_len]);
+            let mut cur = [0u8; URL_MAX];
+            let Some(mut cur_len) = resolve_url(base, url, &mut cur) else { continue };
+            let mut hops = 0usize;
+            loop {
+                let full = core::str::from_utf8(&cur[..cur_len]).unwrap_or("");
+                let Some((host, path, port, tls)) = split_url(full) else { break };
+                let buf = sub();
+                let rc = fetch(host, path, port, tls, buf);
+                if rc < 0 { break; }
+                let got = rc as usize;
+                /* Any response may set cookies, stylesheets and scripts included
+                 * (RFC 6265 5.3 looks at the response, not at the document). A
+                 * site that rotates its session id on a subresource used to keep
+                 * the stale value until the next navigation. */
+                cookie_absorb(host, path, tls, &buf[..got]);
+                /* A redirect answers *where* the asset is, not what it is. The
+                 * target is resolved against the URL that was just fetched, so
+                 * a relative `Location: real.css` on a CDN hop lands next to
+                 * that hop's directory. Bounded: a chain that never ends must
+                 * not hold the page hostage. */
+                if let Some((_, loc)) = http_head::redirect(&buf[..got]) {
+                    if hops >= MAX_REDIRECTS { break; }
+                    hops += 1;
+                    let Ok(l) = core::str::from_utf8(loc) else { break };
+                    let mut nxt = [0u8; URL_MAX];
+                    let Some(n) = resolve_url(full, l, &mut nxt) else { break };
+                    /* A Location may name a host with non-ASCII letters; the
+                     * request line needs its ASCII form, same as documents. */
+                    let Some(n) = ascii_url(&mut nxt, n) else { break };
+                    cur = nxt;
+                    cur_len = n;
+                    continue;
+                }
+                let Some((_, body_at, chunked)) = http_head::split(&buf[..got]) else { break };
+                let body_len =
+                    if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
+                if body_at + body_len > got { break; }
+                let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
+                if kind == 1 {
+                    parse_css(&buf[body_at..body_at + body_len]);
+                } else if kind == 2 {
+                    js_append(&buf[body_at..body_at + body_len]);
+                }
+                break;
             }
         }
     }
 }
-
 fn load(w: &mut wm::Win, p: &mut Page) {
+    unsafe { AUTO_DEPTH = 0; }
+    load_inner(w, p);
+}
+
+fn load_inner(w: &mut wm::Win, p: &mut Page) {
     /* The address is copied out of the page record first: the load then
      * mutates that record (status, detail, scroll) while the parsed host and
      * path borrow this stack copy. */
     let mut ubuf = [0u8; URL_MAX];
+    let mut sbuf = [0u8; URL_MAX];
     let mut un = p.url_len.min(URL_MAX);
 
     ubuf[..un].copy_from_slice(&p.url[..un]);
+    /* Cleared before anything can fail: a page that dies on the way keeps no
+     * link base from the page before it. */
+    p.base_len = 0;
+    /* Same for the "explain the empty body" flag: only the document that
+     * asked for an empty body (`about:blank`) clears it, and the next load
+     * has to start from the default again. */
+    p.body_msg = true;
     /* ASCII whitespace around a typed address is not part of it: every browser
      * trims it, because the most common way to get one is a copy-paste that
      * brought a trailing space or newline along. The rule itself lives in
@@ -1786,6 +2437,32 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             dst[..un].copy_from_slice(&ubuf[..un]);
             dst[un] = 0;
             hist_set_len(p.hpos, un as u16);
+        }
+    }
+    /* Address bar, then search box: a word or a phrase that is not an address
+     * goes to the default engine (url::SEARCH_BASE, Bing). This is decided
+     * before ensure_scheme() because that one answers "http://bing", which then
+     * dies in DNS - the browser used to accept text in its bar and report
+     * "cannot parse that address", blaming the user for the only thing the bar
+     * could not do. A scheme the user did type (ftp:, mailto:, about:) is left
+     * to the branches below, which say precisely what is unsupported. */
+    if un > 0 {
+        let typed = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+        let address = strip_prefix_ci(typed, b"about:").is_some()
+            || scheme_of(typed).is_some()
+            || looks_like_address(&ubuf[..un]);
+
+        if !address {
+            let Some(n) = search_url(&ubuf[..un], &mut sbuf) else {
+                p.ok = false;
+                p.status = ui::l("搜索词过长", "Search phrase too long");
+                set_detail(p, "");
+                p.nlines = 0;
+                return;
+            };
+            ubuf[..n].copy_from_slice(&sbuf[..n]);
+            un = n;
+            bar_set(p, &ubuf[..un]);
         }
     }
     let (un2, sfix) = ensure_scheme(&mut ubuf, un);
@@ -1808,20 +2485,82 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     /* A typed address can carry dot segments too ("http://h/a/../b"), and the
      * address bar must end up showing what was fetched. */
     un = norm_url(&mut ubuf, un);
+    /* A host name typed the way it is written ("中文.example") cannot go on the
+     * wire as UTF-8: DNS and the Host header carry ASCII, so it becomes its
+     * punycode form here, after the address is final and before any request is
+     * built. The bar keeps what the user typed; only the request changes. */
+    match ascii_url(&mut ubuf, un) {
+        Some(k) => un = k,
+        None => {
+            p.ok = false;
+            p.status = ui::l(
+                "域名无法转换为 ASCII",
+                "Host name is not encodable as ASCII",
+            );
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
+        }
+    }
     let url = core::str::from_utf8(&ubuf[..un]).unwrap_or("");
+
+    /* The title names what is on screen. Until the document supplies its own
+     * <title>, show the address that is being opened: a load that dies here
+     * (unknown built-in page, unsupported scheme, DNS, TLS) leaves an empty
+     * page, and the window used to keep the title of the page before it - so
+     * after `about:key` the title still read `about:blank`. */
+    if !url.is_empty() {
+        w.set_title(url);
+    }
 
     p.scroll = 0;
     link_reset();
     css_reset();
     if let Some(rest) = strip_prefix_ci(url, b"about:") {
-        let page = if rest == "keys" { ABOUT_KEYS } else { ABOUT };
+        /* Which built-in page this address names. The old code had exactly
+         * two answers - keys or everything else - so `about:blank` rendered
+         * the welcome page under the label `about:novus`, and any typo
+         * ("about:key") did the same: a page that loaded and a name that does
+         * not exist looked identical. `about:blank` is the empty document a
+         * browser has to have (it is what tools and tests point at), so it is
+         * a real page here, and a name that is not in the table is refused. */
+        let which = about_page(rest);
+        if which == ABOUT_PAGE_NONE {
+            p.ok = false;
+            p.status = ui::l("没有这个内置页面", "No such built-in page");
+            set_detail(p, "");
+            p.nlines = 0;
+            return;
+        }
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
-        set_detail(p, if rest == "keys" { "about:keys" } else { "about:novus" });
+        set_detail(
+            p,
+            if which == ABOUT_PAGE_KEYS {
+                "about:keys"
+            } else if which == ABOUT_PAGE_BLANK {
+                "about:blank"
+            } else {
+                "about:novus"
+            },
+        );
+        if which == ABOUT_PAGE_BLANK {
+            /* Nothing to strip and nothing to wrap: the document is empty.
+             * The body stays blank on purpose - the strip at the bottom is
+             * where the page says what it is. */
+            p.nlines = 0;
+            p.scroll = 0;
+            p.body_msg = false;
+            w.set_title("about:blank");
+            return;
+        }
         w.set_title(ui::l("Novus 浏览器", "Novus Web"));
+        let page = if which == ABOUT_PAGE_KEYS { ABOUT_KEYS } else { ABOUT };
         let mut t = text();
         let tl = strip_html(page, &mut t, false);
         p.nlines = wrap(w, &t[..tl], body_w());
+        p.scroll = 0;
+        scroll_to_frag(p, &ubuf[..un]);
         return;
     }
     if strip_scheme(url).is_none() {
@@ -1870,6 +2609,11 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         };
 
         if hops == 0 {
+            /* While loading, and on every failure path below, the title bar
+             * names the host being fetched. Without this a failed load left the
+             * previous page's title over an empty body, which reads as "that
+             * page is still here". A rendered page replaces it with <title>. */
+            w.set_title(host);
             set_detail(p, host);
             draw(w, p);
         }
@@ -1879,13 +2623,23 @@ fn load(w: &mut wm::Win, p: &mut Page) {
             p.ok = false;
             p.status = match rc {
                 -2 => ui::l("地址过长", "Address too long"),
+                /* The kernel resolves the name before it opens a socket, and a
+                 * name that does not resolve is not the same failure as a dead
+                 * link or a certificate the bundle cannot chain. It came back
+                 * as a bare -1 until now, so the bar blamed the network for a
+                 * typo in the host or a link that simply has no resolver. */
+                -3 => ui::l(
+                    "域名解析失败",
+                    "Host name did not resolve",
+                ),
                 _ => ui::l("连接失败：网络或证书链不可用", "Connection failed: network or CA bundle"),
             };
             p.nlines = 0;
             return;
         }
         got = rc as usize;
-        let Some((c, b, ch)) = parse_head(&buf[..got]) else {
+        cookie_absorb(host, path, tls, &buf[..got]);
+        let Some((c, b, ch)) = http_head::split(&buf[..got]) else {
             p.ok = false;
             p.status = ui::l("响应不是 HTTP", "Response is not HTTP");
             p.nlines = 0;
@@ -1893,14 +2647,50 @@ fn load(w: &mut wm::Win, p: &mut Page) {
         };
         /* 301/302/303/307/308 carry no page: the body is at best a short
          * "moved here" stub, so rendering it left the window blank under a
-         * "Done" status. Follow the Location instead, up to a bounded chain. */
-        if c >= 300 && c < 400 && hops < MAX_REDIRECTS {
-            let mut nbuf = [0u8; URL_MAX];
-            let mut next: Option<usize> = None;
+         * "Done" status. Follow the Location instead, up to a bounded chain.
+         *
+         * *Which* 3xx may be followed is `http_head::redirect()`'s job, not a
+         * second copy of `300 <= c < 400` here. That range test also caught
+         * 300 (Multiple Choices names several targets; the body chooses, not
+         * us), 304 (a cache revalidation answer with no body and no target)
+         * and the deprecated 305 / unused 306, and any non-standard 309..399 -
+         * a single Location header was enough to send the browser to an
+         * address the server never named as the successor. The asset loader
+         * already used the shared rule, so the same response meant two
+         * different things depending on who asked for it. */
+        if let Some((_, loc)) = http_head::redirect(&buf[..got]) {
+            /* The chain bound is the only reason to ignore a followable code;
+             * the status line below names that case instead of following
+             * forever. */
+            if hops < MAX_REDIRECTS {
+                let mut nbuf = [0u8; URL_MAX];
+                let mut next: Option<usize> = None;
+                let mut bad_host = false;
 
-            if let Some(loc) = head_value(&buf[..got], b"location:") {
                 if let Ok(l) = core::str::from_utf8(loc) {
                     next = resolve_url(url, l, &mut nbuf);
+                    /* A Location can name a host in its own script as well, so
+                     * the same mapping runs here: otherwise one redirect takes
+                     * the request back to a UTF-8 host name. */
+                    if let Some(n) = next {
+                        match ascii_url(&mut nbuf, n) {
+                            Some(k) => next = Some(k),
+                            None => {
+                                next = None;
+                                bad_host = true;
+                            }
+                        }
+                    }
+                    if bad_host {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "重定向到的域名无法转换为 ASCII",
+                            "Redirect host is not encodable as ASCII",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    }
                     /* A redirect to a scheme this browser cannot fetch is a
                      * definite stop, not a page to render: the stub body of a
                      * 302 says nothing, and rendering it put the user on a
@@ -1916,15 +2706,15 @@ fn load(w: &mut wm::Win, p: &mut Page) {
                         return;
                     }
                 }
-            }
-            if let Some(n) = next {
-                ubuf[..n].copy_from_slice(&nbuf[..n]);
-                un = n;
-                hops += 1;
-                p.status = ui::l("正在跟随重定向…", "Following a redirect…");
-                set_detail(p, "");
-                draw(w, p);
-                continue;
+                if let Some(n) = next {
+                    ubuf[..n].copy_from_slice(&nbuf[..n]);
+                    un = n;
+                    hops += 1;
+                    p.status = ui::l("正在跟随重定向…", "Following a redirect…");
+                    set_detail(p, "");
+                    draw(w, p);
+                    continue;
+                }
             }
         }
         code = c;
@@ -1953,15 +2743,144 @@ fn load(w: &mut wm::Win, p: &mut Page) {
      * of the old URL. */
     p.caret = p.url_len;
     let host = split_url(final_url).map(|(h, _, _, _)| h).unwrap_or("");
-    let body_len = if chunked {
+    let mut body_len = if chunked {
         dechunk(buf, body_at, got - body_at)
     } else {
         got - body_at
     };
+    /* A server answering our Accept-Encoding (or one that compresses without
+     * waiting to be asked) sends deflate/gzip. Painting those bytes as text is
+     * a wall of mojibake with no title and no links; decoding here is also what
+     * lets the 16 KB response buffer carry a whole page rather than one
+     * screen. A body that claims to be compressed and then fails to decode is
+     * an error to report, not binary to render. */
+    let mut body: &[u8] = &buf[body_at..body_at + body_len];
+    if let Some(enc) = http_head::value(&buf[..got], b"content-encoding:") {
+        if inflate::is_encoded(enc) {
+            let scr = plain();
+            /* Truncating at the 16 KB page buffer is the normal case for a
+             * compressed page, not an error: what is left is exactly what the
+             * window can show. */
+            match inflate::decode_body_fill(enc, body, scr) {
+                Some((n, cut)) => {
+                    body = &scr[..n];
+                    body_len = n;
+                    if cut {
+                        sys::write(b"[APP] http body truncated at cap\n");
+                    }
+                }
+                None => {
+                    p.ok = false;
+                    p.status = ui::l("正文解压失败", "Could not decompress the page body");
+                    set_detail(p, "");
+                    p.nlines = 0;
+                    return;
+                }
+            }
+        }
+    }
+    /* A Chinese page that says it is GB2312/GBK is not UTF-8 and never was:
+     * the body is decoded before anything reads it (the refresh target, the
+     * <title>, the link table and the text all come from these bytes). A body
+     * that is valid UTF-8 despite the declaration is left alone - servers do
+     * put `charset=gb2312` on pages they encode as UTF-8, and mis-decoding
+     * those would break pages that render correctly today.
+     *
+     * Only the head is handed over for the header half of the decision: the
+     * whole response used to go in, so a GB2312 page whose own prose mentioned
+     * "charset=utf-8" (an encoding tutorial, a JS string, a help comment) was
+     * read as UTF-8 and skipped the transcode - the header scan found the word
+     * in the body first. A `Content-Type` that really names a charset still
+     * wins, because the head is where it lives. */
+    let head_for_charset: &[u8] = match http_head::head_end(&buf[..got]) {
+        Some((head_end, _)) => &buf[..head_end],
+        None => &buf[..got],
+    };
+    if charset::declared(head_for_charset, body) && core::str::from_utf8(body).is_err() {
+        let scr = decoded();
+        let n = charset::to_utf8(body, scr);
+        body = &scr[..n];
+        body_len = n;
+    }
+    /* PHP answers a redirect with 200 and puts the target in a `Refresh:`
+     * header or a `<meta http-equiv=refresh>` in the body; every "正在跳转…"
+     * stub from Discuz/phpBB is this shape, and it carries no link to click.
+     * Rendering the stub left the user parked on it forever. A delay of 0
+     * means "now"; a page that asks to wait is left on screen, because there
+     * is no timer here and jumping over a page the site meant to show for a
+     * few seconds is worse than staying on it. */
+    if code >= 200 && code < 300 {
+        /* meta 那条通道要把属性值里的字符引用解掉（`&amp;` 不是地址的一部分），
+         * 所以目标写在一块调用方的缓冲里；头那条通道的值本来就是裸地址。 */
+        let mut meta = [0u8; URL_MAX];
+        let want = http_head::value(&buf[..got], b"refresh:")
+            .and_then(html_redirect::parse_refresh)
+            .filter(|v| v.0 == 0 && !v.1.is_empty())
+            .map(|v| v.1)
+            .or_else(|| {
+                html_redirect::meta_target(body, &mut meta).map(|n| &meta[..n])
+            });
+        if let Some(target) = want {
+            if let Ok(link) = core::str::from_utf8(target) {
+                let mut rbuf = [0u8; URL_MAX];
+                if let Some(off) = resolve_url(final_url, link, &mut rbuf) {
+                    let depth = unsafe { AUTO_DEPTH };
+                    if depth >= MAX_REFRESH {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "自动跳转次数过多",
+                            "Too many automatic redirects",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    }
+                    let Some(n) = ascii_url(&mut rbuf, off) else {
+                        p.ok = false;
+                        p.status = ui::l(
+                            "跳转地址的域名无法转换为 ASCII",
+                            "Refresh target host is not encodable as ASCII",
+                        );
+                        set_detail(p, "");
+                        p.nlines = 0;
+                        return;
+                    };
+                    unsafe { AUTO_DEPTH = depth + 1; }
+                    set_nav_url(p, &rbuf[..n]);
+                    p.status = ui::l("正在跳转…", "Following the page's redirect…");
+                    draw(w, p);
+                    load_inner(w, p);
+                    return;
+                }
+            }
+        }
+    }
+    /* `<base href>`：页面用一行声明把所有相对链接的根挪到别处。不信这一行
+     * 的话，同一份模板发在两个深度上（首页在 `/b/`、文档在 `/deep/sub/`）时，
+     * `href="a.html"` 一律按页面自己那一级解析，链接整批指到不存在的文件。
+     * base 本身也可能是相对的，仍按文档地址解析；解析不出来或域名不能转成
+     * ASCII 就当没有声明——退回页面地址是旧行为，不会更糟。 */
+    p.base_len = 0;
+    {
+        let mut bh = [0u8; URL_MAX];
+        let bn = html_tag::base_href(body, &mut bh);
+
+        if bn > 0 {
+            if let Ok(link) = core::str::from_utf8(&bh[..bn]) {
+                let mut rbuf = [0u8; URL_MAX];
+                if let Some(off) = resolve_url(final_url, link, &mut rbuf) {
+                    if let Some(off) = ascii_url(&mut rbuf, off) {
+                        p.base[..off].copy_from_slice(&rbuf[..off]);
+                        p.base_len = off;
+                    }
+                }
+            }
+        }
+    }
     /* The title bar names the page; a page without a usable title is named by
      * its host, which is what the address already shows. */
     let mut tb = [0u8; 32];
-    let tn = page_title(&buf[body_at..body_at + body_len], &mut tb);
+    let tn = page_title(body, &mut tb);
     let title = if tn > 0 {
         core::str::from_utf8(&tb[..tn]).unwrap_or(host)
     } else {
@@ -1981,9 +2900,13 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     let tl = strip_html(body, &mut t, true);
     unsafe { *core::ptr::addr_of_mut!(PAGE_TLEN) = tl; }
     run_js(w, p);
-    let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
-    p.nlines = wrap(w, &t[..tl], body_w());
+    let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };    p.nlines = wrap(w, &t[..tl], body_w());
     p.ok = code >= 200 && code < 300;
+    /* A typed or linked "page.html#part2" opens on the anchor, not on the
+     * first line: the anchor table was just filled by strip_html(). */
+    if !scroll_to_frag(p, &ubuf[..un]) {
+        p.scroll = 0;
+    }
 
     let mut d = [0u8; 64];
     let mut n = 0;
@@ -2004,10 +2927,28 @@ fn load(w: &mut wm::Win, p: &mut Page) {
     p.status = if p.ok {
         ui::l("已完成", "Done")
     } else if code >= 300 && code < 400 {
-        if hops >= MAX_REDIRECTS {
+        /* A 3xx that reached the painter was not followed, and "Redirect
+         * without a Location" was the only thing we used to say. Three
+         * different answers share this path: 304 is a revalidation reply and
+         * this browser keeps no cache to revalidate, 300/305/306 and the
+         * non-standard 3xx are statuses the shared rule refuses on purpose,
+         * and a followable code may simply have run out of hops. */
+        if code == 304 {
+            ui::l("页面未修改，本地没有缓存", "Not modified, and nothing is cached")
+        } else if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+            ui::l(
+                "服务器返回的重定向不能自动跟随",
+                "This redirect status cannot be followed",
+            )
+        } else if hops >= MAX_REDIRECTS {
             ui::l("重定向次数过多", "Too many redirects")
-        } else {
+        } else if http_head::value(&buf[..got], b"location:")
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+        {
             ui::l("重定向缺少 Location", "Redirect without a Location")
+        } else {
+            ui::l("重定向地址无法解析", "Redirect address could not be parsed")
         }
     } else {
         ui::l("服务器返回错误", "The server returned an error")
@@ -2486,6 +3427,79 @@ fn body_y() -> i16 {
     bar_h() + ui::px(6)
 }
 
+/* 一行真正开始画的字节与左缘：`(起点字节, 字节数, 横坐标)`。
+ *
+ * 居中/右对齐的行先跳过行首空白（引用块、`<pre>` 的行首空格都算缩进），
+ * 再按对齐度右移；左对齐的行原样从缩进处开始。绘制和点击命中都调这一个
+ * 函数——以前点击只按「正文左缘 + 缩进」算，画的时候却还加了行首空白的
+ * 像素和居中的偏移，于是居中/右对齐行上的链接，字画在哪儿点不着，反而
+ * 点到左边的空白里去。 */
+fn line_origin(i: usize) -> (u16, u16, i16) {
+    let (s, len) = lines()[i];
+    let al = aligns()[i];
+    let ind = indents()[i] as i16;
+
+    if al < html_align::CENTER {
+        return (s, len, body_x() + ind);
+    }
+    let t = text();
+    let base = s as usize;
+    let mut lead = 0usize;
+
+    while lead < len as usize && t[base + lead] == b' ' {
+        lead += 1;
+    }
+    let take = len as usize - lead;
+    let ind = ind + measured(&t[base..base + lead]).max(0);
+    let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
+    (s + lead as u16, take as u16,
+     body_x() + html_align::offset(al, ind, lw, body_w()))
+}
+
+/* 两端对齐的一行要摊多少：每个词间空隙多几像素，`0` 表示这行不撑。
+ *
+ * 撑满不需要动折行——折行只看宽度，剩下的空白只是落笔位置的问题。真正需
+ * 要判断的只有一件事：这一行是不是段落的最后一行。硬换行结束的行，以及正
+ * 文的最后一行，都是段末；浏览器不撑段末行，把一段的末行拉成整行宽比右边
+ * 不齐更难看。
+ *
+ * 中文整行没有空格可摊（这个浏览器不做字间距），于是 `justify` 的中文段落
+ * 退回左对齐，只把有英文/数字行的那几行撑开。 */
+fn line_just(i: usize) -> i16 {
+    let (s, len) = lines()[i];
+
+    if aligns()[i] != html_align::JUSTIFY || len == 0 || rules()[i] != 0 {
+        return 0;
+    }
+    let t = text();
+    let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
+    let base = s as usize;
+    let hi = base + len as usize;
+
+    if hi >= tl || t[hi] == b'\n' {
+        return 0;
+    }
+    /* 行首空白是缩进（引用块、`<pre>`），和 `line_origin` 里算进 `ind` 的
+     * 是同一段，不能当成词间空隙再摊一次。 */
+    let mut a = base;
+    while a < hi && t[a] == b' ' {
+        a += 1;
+    }
+    let mut gaps = 0i16;
+    let mut k = a;
+    while k < hi {
+        if t[k] == b' ' {
+            gaps += 1;
+        }
+        k += 1;
+    }
+    if gaps == 0 {
+        return 0;
+    }
+    let ind = indents()[i] as i16 + measured(&t[base..a]).max(0);
+    html_align::gap(html_align::JUSTIFY, ind, measured(&t[a..hi]), body_w(), gaps)
+}
+
 /* Bottom strip for the response line. Nothing used to reserve it: the last
  * body line ran underneath and the status text - the only place a failure
  * explains itself - was drawn at `ch - 14`, half of it below the client area. */
@@ -2517,8 +3531,10 @@ fn visible() -> usize {
  * painted in several ops, each cut on a character boundary. */
 const OP_BYTES: usize = 92;
 
-/* Paint `s` starting at (x, y) and return the x where the next run goes. */
-fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
+/* Paint `s` starting at (x, y) and return the x where the next run goes.
+ * `slant` leans the glyphs (italic); the advance it returns is the upright
+ * one, because the pitch of the face does not change when it leans. */
+fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
     let mut x = x;
     let mut rest = s;
 
@@ -2531,7 +3547,11 @@ fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str) -> i16 {
             break;
         }
         let part = &rest[..n];
-        w.text(x, y, color, part);
+        if slant {
+            w.text_slant(x, y, color, part);
+        } else {
+            w.text(x, y, color, part);
+        }
         x += ui::width(part).max(0);
         rest = &rest[n..];
     }
@@ -2547,33 +3567,56 @@ fn draw_addr(w: &mut wm::Win, p: &Page) {
     w.fill(ax, ay, aw, ah, ui::bg());
     w.frame(ax, ay, aw, ah, if p.focused { ui::accent() } else { ui::line() });
     let url = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
-    /* The address shows its tail: drop characters from the front until it
-     * fits the box and stays inside one text op (the WM carries 96 bytes). */
+    let avail = (aw - ui::px(16)).max(0);
+    /* The address shows its tail: drop characters from the front until what
+     * is left fits the box and stays inside one text op (the WM carries 96
+     * bytes). That is the right window for a caret at the end, which is where
+     * the field starts and where most typing happens. It was the wrong window
+     * for every other caret position: Home, or a click that left the caret in
+     * the head of a long address, drew the caret on the left edge while the
+     * bar went on showing the far end of the string, so the characters being
+     * edited were not on screen at all. When the caret sits left of the tail
+     * window, the window starts at the caret and is cut at the right edge
+     * instead, the way the caret-visible scrolling in a desktop browser works. */
     let mut shown = url;
     let mut skip = 0usize;
     while !shown.is_empty()
-        && (ui::width(shown) > aw - ui::px(16) || shown.len() > OP_BYTES)
+        && (ui::width(shown) > avail || shown.len() > OP_BYTES)
     {
         let step = utf8_next(shown.as_bytes(), 0);
         skip += step;
         shown = &shown[step..];
     }
+    if p.focused && !p.sel {
+        let c = p.caret.min(p.url_len);
+        if c < skip {
+            skip = c;
+            shown = ui::fit(&url[skip..], avail);
+            if shown.len() > OP_BYTES {
+                let mut n = OP_BYTES;
+                while n > 0 && !shown.is_char_boundary(n) {
+                    n -= 1;
+                }
+                shown = &shown[..n];
+            }
+        }
+    }
     /* A click on the field selects the whole address, the way a desktop
      * browser does, so the next keystroke starts a new address instead of
      * appending to the one already there. */
     if p.sel && !shown.is_empty() {
-        let ink = ui::width(shown).min(aw - ui::px(16)).max(0);
+        let ink = ui::width(shown).min(avail).max(0);
         w.fill(ax + ui::px(8), ay + ui::px(5), ink, ah - ui::px(10), ui::accent());
     }
     w.text(ax + ui::px(8), ay + ui::px(7),
            if p.sel { ui::bg() } else { ui::text() }, shown);
     if p.focused && !p.sel {
-        /* The bar shows the tail of a long address, so the caret is measured
-         * from the first visible character, not from the start of the string.
-         * A caret scrolled out of view parks on the left edge instead of
-         * drawing outside the field. */
+        /* The bar shows a window into a long address, so the caret is
+         * measured from the first visible character, not from the start of
+         * the string, and stays inside the field even when it sits past the
+         * last visible one. */
         let c = p.caret.min(p.url_len).max(skip);
-        let ink = ui::width(&url[skip..c]).max(0);
+        let ink = ui::width(&url[skip..c]).min(avail).max(0);
         w.fill(ax + ui::px(8) + ink, ay + ui::px(5), ui::px(2), ah - ui::px(10), ui::accent());
     }
 }
@@ -2586,6 +3629,17 @@ fn draw_addr(w: &mut wm::Win, p: &Page) {
 fn patch_addr(w: &mut wm::Win, p: &Page) {
     draw_addr(w, p);
     w.invalidate();
+}
+
+fn draw_status(w: &mut wm::Win, p: &Page) {
+    let by = status_y();
+    w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
+    let sw = ui::width(p.status).max(0);
+    w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
+    if p.detail_len > 0 {
+        w.text(body_x() + sw + ui::px(14), by, ui::dim(),
+               core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+    }
 }
 
 fn draw(w: &mut wm::Win, p: &Page) {
@@ -2614,13 +3668,22 @@ fn draw(w: &mut wm::Win, p: &Page) {
     ui::button(w, gx, gy, gw, gh, ui::l("前往", "Go"), ui::accent());
 
     if p.nlines == 0 {
-        w.text(body_x(), body_y() + ui::px(8), ui::dim(),
-               if p.status.is_empty() { ui::l("输入地址后按回车", "Type an address and press Enter") }
-               else { p.status });
-        if p.detail_len > 0 {
-            w.text(body_x(), body_y() + ui::px(8) + line_h(), ui::dim(),
-                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+        /* A failed load explains itself in the body, because the body is
+         * empty otherwise. `about:blank` asked for an empty document and does
+         * not get a label written across it. Either way the strip below
+         * belongs to every page: it used to be skipped for empty documents,
+         * so the one place that says what happened vanished exactly when
+         * something had gone wrong. */
+        if p.body_msg {
+            w.text(body_x(), body_y() + ui::px(8), ui::dim(),
+                   if p.status.is_empty() { ui::l("输入地址后按回车", "Type an address and press Enter") }
+                   else { p.status });
+            if p.detail_len > 0 {
+                w.text(body_x(), body_y() + ui::px(8) + line_h(), ui::dim(),
+                       core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
+            }
         }
+        draw_status(w, p);
         w.invalidate();
         return;
     }
@@ -2632,7 +3695,24 @@ fn draw(w: &mut wm::Win, p: &Page) {
 
     for i in p.scroll..p.nlines.min(p.scroll + per) {
         let (s, len) = table[i];
-        paint_line(w, t, body_x(), y, s, len);
+        if rules()[i] != 0 {
+            /* `<hr>`：行高正中一条 1 px 的横线，从缩进（引用块）处拉到正文
+             * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */
+            let x0 = body_x() + indents()[i] as i16;
+            let x1 = body_x() + body_w() - ui::px(2);
+            if x1 > x0 {
+                w.fill(x0, y + line_h() / 2, x1 - x0, 1, ui::line());
+            }
+            y += line_h();
+            continue;
+        }
+        /* 悬挂缩进：续行从上一行文字的左缘开始，而不是回到第 0 列；
+         * 居中/右对齐的起点也是同一个函数算出来的，见 `line_origin`。 */
+        let (bs, blen, bx) = line_origin(i);
+
+        if blen > 0 {
+            paint_line(w, t, bx, y, bs, blen, line_just(i));
+        }
         y += line_h();
     }
     /* Scroll position, right aligned in the status strip. */
@@ -2649,16 +3729,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
     }
     /* One status row along the bottom: what happened, then the response
      * facts. It used to sit at the top right, on top of the Go button. */
-    {
-        let by = status_y();
-        w.fill(0, ui::ch() - ui::px(STATUS_H), ui::cw(), 1, ui::line());
-        let sw = ui::width(p.status).max(0);
-        w.text(body_x(), by, if p.ok { ui::dim() } else { ui::warn() }, p.status);
-        if p.detail_len > 0 {
-            w.text(body_x() + sw + ui::px(14), by, ui::dim(),
-                   core::str::from_utf8(&p.detail[..p.detail_len]).unwrap_or(""));
-        }
-    }
+    draw_status(w, p);
     w.invalidate();
 }
 
@@ -2773,9 +3844,12 @@ pub extern "C" fn _start() -> ! {
         status: "",
         detail: [0; 64],
         detail_len: 0,
+        base: [0; URL_MAX],
+        base_len: 0,
         nlines: 0,
         scroll: 0,
         ok: true,
+        body_msg: true,
         hcount: 0,
         hpos: 0,
     };
@@ -2878,8 +3952,8 @@ pub extern "C" fn _start() -> ! {
                         let mut target = [0u8; URL_MAX];
                         let mut tlen = 0;
                         if idx < p.nlines {
-                            let (s, len) = lines()[idx];
-                            if let Some(li) = link_at(m.x, s, len) {
+                            let (bs, blen, bx) = line_origin(idx);
+                            if let Some(li) = link_at(m.x, bs, blen, bx, line_just(idx)) {
                                 let u = link_url(li as usize);
                                 let href_text = core::str::from_utf8(u).unwrap_or("");
                                 if u.starts_with(b"javascript:") {
@@ -2898,10 +3972,16 @@ pub extern "C" fn _start() -> ! {
                                     /* Resolved against the page on screen:
                                      * "docs/x.html" belongs to the site that
                                      * served the page, and hrefs are mostly
-                                     * written that way. */
-                                    let base = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
-                                    tlen = resolve_url(base, href_text, &mut target).unwrap_or(0);
-                                    /* A link this browser cannot fetch
+                                     * written that way. A page that declares
+                                     * `<base href>` moves that root, and every
+                                     * relative href on it means the declared
+                                     * base instead. */
+                                    let base = if p.base_len > 0 {
+                                        core::str::from_utf8(&p.base[..p.base_len]).unwrap_or("")
+                                    } else {
+                                        core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("")
+                                    };
+                                    tlen = resolve_url(base, href_text, &mut target).unwrap_or(0);                                    /* A link this browser cannot fetch
                                      * (mailto:, ftp: ...) is not a dead link:
                                      * say why nothing happened instead of
                                      * leaving the row looking broken. */
@@ -2915,13 +3995,27 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         if tlen > 0 {
+                            let target_s = core::str::from_utf8(&target[..tlen]).unwrap_or("");
+                            let cur_s = core::str::from_utf8(&p.url[..p.url_len]).unwrap_or("");
+                            /* 页内目录（<a href="#part2">）的目标就是眼前这份
+                             * 文档：重新请求一遍等于把整页从网上下第二遍，
+                             * 而且停在顶部——目录点下去像没反应。这里只改
+                             * 地址并把滚动位置移到锚点。 */
+                            let hash_here = target_s.contains('#')
+                                && same_document(target_s, cur_s)
+                                && p.nlines > 0;
+
                             p.url[..tlen].copy_from_slice(&target[..tlen]);
                             p.url[tlen] = 0;
                             p.url_len = tlen;
                             p.focused = false;
                             p.sel = false;
                             remember(&mut p);
-                            load(&mut win, &mut p);
+                            if hash_here {
+                                scroll_to_frag(&mut p, &target[..tlen]);
+                            } else {
+                                load(&mut win, &mut p);
+                            }
                         } else {
                             p.focused = false;
                             p.sel = false;
@@ -3086,6 +4180,23 @@ pub extern "C" fn _start() -> ! {
                     }
                     if key_repaint > repaint {
                         repaint = key_repaint;
+                    }
+                }
+                /* Maximized / restored: the column width and the number of
+                   visible rows both follow the new client area, so the page
+                   has to be rewrapped or a window that grew keeps its old
+                   break points and its old scroll range. */
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        if p.nlines > 0 {
+                            let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
+                            p.nlines = wrap(&win, &text()[..tl], body_w());
+                            let last = p.nlines.saturating_sub(visible());
+                            if p.scroll > last {
+                                p.scroll = last;
+                            }
+                        }
+                        repaint = 2;
                     }
                 }
                 _ => {}

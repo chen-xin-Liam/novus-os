@@ -17,6 +17,7 @@
 
 /* Generation numbers follow Intel's numbering, not PCI revision ids. */
 #define INTEL_GEN_UNKNOWN 0u
+#define INTEL_GEN6        6u
 #define INTEL_GEN7        7u
 #define INTEL_GEN8        8u
 #define INTEL_GEN9        9u

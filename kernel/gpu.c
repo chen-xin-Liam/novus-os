@@ -17,6 +17,19 @@ typedef struct {
 } gpu_name_t;
 
 static const gpu_name_t g_intel_names[] = {
+  /* Sandy Bridge (Gen6): the L430 shipped with i3-2370M/i5-2520M as well as
+   * the Ivy Bridge SKUs, and those carry HD 3000 (8086:0126 mobile, 0102
+   * desktop). Same story as the Ivy Bridge ids below - a name, no driver. */
+  {0x0102u, "Intel HD Graphics 3000 (Sandy Bridge)"},
+  {0x0116u, "Intel HD Graphics 3000 (Sandy Bridge)"},
+  {0x0126u, "Intel HD Graphics 3000 (Sandy Bridge)"},
+  /* Ivy Bridge (Gen7). The HD 4000 in a 2012 ThinkPad L430 (and the rest of
+   * that generation) has no entry here, so the one machine someone boots this
+   * on named it "Intel 显示控制器" and left the owner guessing whether the chip
+   * had been seen at all. */
+  {0x0162u, "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x0166u, "Intel HD Graphics 4000 (Ivy Bridge)"},
+  {0x016Au, "Intel HD Graphics (Ivy Bridge GT1)"},
   {0x7D67u, "Intel Graphics (Meteor/Arrow Lake)"},
   {0x7D55u, "Intel Arc Graphics (Meteor Lake)"},
   {0x3E9Bu, "Intel UHD Graphics 630"},
@@ -53,6 +66,10 @@ static const gpu_name_t g_intel_names[] = {
  * rest of the kernel how much of it is even reachable. Names are given only
  * where the id is known, because a wrong name is worse than a family name. */
 static const gpu_name_t g_nvidia_names[] = {
+  /* Optimus-era ThinkPads: the L430's discrete option is an NVS 5400M
+   * (GF108GLM, 10de:0def). The panel hangs off the Intel iGPU, so this chip
+   * is named for the device list and never claimed as the display driver. */
+  {0x0DEFu, "NVS 5400M (Optimus dGPU)"},
   {0x2F04u, "GeForce RTX 5070 (GB205)"},
   {0x2684u, "GeForce RTX 4090 (AD102)"},
   {0x2484u, "GeForce RTX 3070 (GA104)"},

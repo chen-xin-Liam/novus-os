@@ -35,6 +35,7 @@ pub const RSP_ERR: u16 = 0x0002;
 pub const EV_MOUSE: u16 = 0x0202;
 pub const EV_KEY: u16 = 0x0203;
 pub const EV_FOCUS: u16 = 0x0204;
+pub const EV_RESIZE: u16 = 0x0205;
 pub const EV_CLOSE: u16 = 0x0206;
 
 pub const OP_FILL: u8 = 1;
@@ -113,8 +114,11 @@ struct Text {
     color: u32,
     text: [u8; TEXT_MAX],
     seq: u16,   /* assigned by the WM; the client always sends 0 */
-    pad3: u16,
+    flags: u16, /* NWM_TEXT_* */
 }
+
+/// Lean the glyphs of one run (no metric change, so layout is unaffected).
+pub const TEXT_ITALIC: u16 = 0x0001;
 
 /* v2 surface-redirection payloads (wm/novus-wm/nwm_proto.h). */
 #[repr(C)]
@@ -181,8 +185,17 @@ struct KeyEvent {
     pad: [u8; 3],
 }
 
-pub const MOUSE_MOVE: u8 = 1;
-pub const MOUSE_DOWN: u8 = 2;
+/// The client area the window has now, sent after maximize, restore or
+/// un-minimizing a maximized window.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResizeEvent {
+    win: u32,
+    w: i32,
+    h: i32,
+}
+
+pub const MOUSE_MOVE: u8 = 1;pub const MOUSE_DOWN: u8 = 2;
 pub const MOUSE_UP: u8 = 3;
 /// A wheel notch delivered to the window under the pointer; the amount and
 /// the sign are in `MouseEvent.wheel`.
@@ -215,6 +228,8 @@ pub enum Ev {
     Mouse(MouseEvent),
     Key(u32, u8),
     Focus(u32),
+    /// New client area width and height (see `ui::adopt_client_size`).
+    Resize(i32, i32),
     Close,
     Other(u16),
 }
@@ -297,6 +312,11 @@ fn decode_any(m: ipc::Msg) -> Option<(u32, Ev)> {
             let w = ipc::read::<u32>(m.payload()).unwrap_or(0);
             return Some((w, Ev::Focus(w)));
         }
+        EV_RESIZE => {
+            if let Some(e) = m.read::<ResizeEvent>() {
+                return Some((e.win, Ev::Resize(e.w, e.h)));
+            }
+        }
         other => return Some((0, Ev::Other(other))),
     }
     None
@@ -324,6 +344,13 @@ fn decode_for(m: ipc::Msg, id: u32) -> Option<Ev> {
             }
         }
         EV_FOCUS => return Some(Ev::Focus(id)),
+        EV_RESIZE => {
+            if let Some(e) = m.read::<ResizeEvent>() {
+                if e.win == id {
+                    return Some(Ev::Resize(e.w, e.h));
+                }
+            }
+        }
         other => return Some(Ev::Other(other)),
     }
     None
@@ -440,14 +467,19 @@ impl Win {
     }
 
     pub fn text(&mut self, x: i16, y: i16, color: u32, s: &str) {
-        self.text_at(x, y, 1, color, s);
+        self.text_at(x, y, 1, 0, color, s);
     }
 
     pub fn text_big(&mut self, x: i16, y: i16, color: u32, s: &str) {
-        self.text_at(x, y, 2, color, s);
+        self.text_at(x, y, 2, 0, color, s);
     }
 
-    fn text_at(&mut self, x: i16, y: i16, scale: u8, color: u32, s: &str) {
+    /// Same run, leaned: italic without a second face (see `TEXT_ITALIC`).
+    pub fn text_slant(&mut self, x: i16, y: i16, color: u32, s: &str) {
+        self.text_at(x, y, 1, TEXT_ITALIC, color, s);
+    }
+
+    fn text_at(&mut self, x: i16, y: i16, scale: u8, flags: u16, color: u32, s: &str) {
         let mut t = Text {
             win: self.id,
             x,
@@ -457,7 +489,7 @@ impl Win {
             color,
             text: [0u8; TEXT_MAX],
             seq: 0,
-            pad3: 0,
+            flags,
         };
         let src = fit_bytes(s, TEXT_MAX - 1);
         let n = src.len();

@@ -169,6 +169,32 @@ flowchart TB
 
 ---
 
+### 3.6 ThinkPad L430（Sandy/Ivy Bridge，2012）逐项状态
+
+L430 是当前在跟的一台真机目标，且是**独显版**：HM76/QM77、核显 HD 4000（Ivy）或 HD 3000（Sandy）、独显 NVIDIA NVS 5400M（`10de:0def`，GF108GLM，Optimus 无切换开关）、82579LM 千兆、Centrino Wireless-N 2200/2230、3×USB 2.0 + 1×USB 3.0、Realtek ALC3202 HDA、PS/2 键盘 + 指点杆 + 触控板、4 合 1 读卡器、蓝牙 4.0、可选指纹、ThinkLight。
+
+下表的“现状”只写代码里能核对的事实，不写预期。
+
+| 部件 | 现状 | 依据 / 说明 |
+|---|---|---|
+| 引导 | 可用 | 仅 UEFI（`Makefile` 产出 PE32+ `NOVUS.EFI`，El Torito no-emulation）；需要在 BIOS 关掉 CSM/Legacy 才能启动 |
+| 显示 | 可用（软件绘制） | 面板挂在核显上，GOP 帧缓冲直接沿用；HD 4000（`0166`，gen7）与 HD 3000（`0102/0116/0126`，gen6）已进识别表；ring/GGTT 只对 Gen8/Gen9 开门，不会向这两代提交命令流 |
+| 独显 NVS 5400M | 仅识别，不驱动 | `gpu.c` 命名表加了 `10de:0def`；没有 NVIDIA 驱动，也不会去写它的 BAR/命令流。Optimus 机器上扫描输出在核显，选中的是核显，dGPU 只出现在设备列表里；它常驻供电带来的耗电/发热没有 ACPI `_DSM`/PR3 处理 |
+| 硬盘 | 可用 | HM76/QM77 走 AHCI（`kernel/ahci.c`）；NCQ、多 command slot、IRQ 完成未实现，顺序轮询 |
+| 有线网 | 可用 | 82579LM = `8086:1502`，已在 `kernel/net_ids.c` 的 e1000 家族；DHCP/DNS/NCSI 可用 |
+| 无线 | 不可用 | 2200（`0890/0891`）、2230（`0887/0888`）、1000（`0083/0084`）已进识别表，但内核没有 802.11 关联/WPA2/固件加载，只枚举成 `wlanN` + NODRV |
+| 音频（ALC3202） | 部分 | `kernel/hda.c` 按 codec 无关的方式枚举 widget、找第一个输出 converter + pin，能出提示音；没有混音器、没有应用层 PCM 流 |
+| 键盘 / 指点杆 / 触控板 / ThinkLight | 键鼠可用，灯不可控 | PS/2 路径（`graphics/nd_input.c`，IRQ1/IRQ12，含 Synaptics/ALPS 识别与 4 字节包）；ThinkLight 由 EC 控制，没有对应通路 |
+| USB 3.0（1 口） | 可用 | xHCI（`kernel/usb.c`，1.1 命令/事件环 + BOT + HID） |
+| USB 2.0（3 口） | 不可用 | 没有 EHCI 驱动（`kernel/uhci.c` 开头明确写 EHCI 0C/03/20 被忽略）；L430 的 USB2 口后挂 Rate Matching Hub，需要 EHCI + hub + split 事务 |
+| 内置蓝牙 / 摄像头 / 指纹 | 不可用 | 三者都挂在那三个 USB2 口后面，先卡在 EHCI；即使通了也还分别缺 HCI/UVC/指纹协议 |
+| 读卡器 / ExpressCard / TPM | 不可用 | 无 SDHCI、无 PCIe 热插拔枚举、无 TPM 栈 |
+| 亮度 / Fn 热键 | 未验证 | 没有走 ACPI EC 的背光通路，`kernel/acpi.c` 未处理 `_BCM` |
+
+**结论**：这台独显版 L430 现在可以装、可以进桌面、可以用有线网、键盘/指点杆/触控板、USB3 口；**但“全部兼容”还差无线、USB2（连带蓝牙/摄像头/指纹）、读卡器、背光四块驱动**，其中 USB2 是唯一卡住多个设备的那一环。独显在这台机器上只做识别，不参与绘制，也不会被错误地当成主显卡。
+
+---
+
 ## 4. 介质与镜像兼容性
 
 | 介质/格式 | 状态 | 约束 |

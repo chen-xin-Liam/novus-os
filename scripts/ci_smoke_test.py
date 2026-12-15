@@ -3,6 +3,7 @@ import io
 import json
 import sys
 import tempfile
+from tempdir_util import CleanTempDir
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,7 +18,7 @@ READY = DESKTOP + b"[HALT] entering the scheduler (the A core stays parked)\n"
 
 class SmokeTests(unittest.TestCase):
     def run_smoke(self, log, *, exit_code=None, timeout=10, settle=1):
-        with tempfile.TemporaryDirectory() as tmp:
+        with CleanTempDir() as tmp:
             root = Path(tmp)
             image = root / "image.iso"
             firmware = root / "firmware.fd"

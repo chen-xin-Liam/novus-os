@@ -61,6 +61,14 @@
  * never submit a frame after a keystroke (blank content) at least show that
  * the key reached the window, which is what the keyboard smoke test checks. */
 #define NWM_KEY_FLASH_FRAMES 96u
+/* Double-click on a caption toggles maximize, the way every desktop does.
+ * nd_event_t carries no timestamp, so the pair is judged on the scheduler
+ * tick - 100 Hz, which makes 50 ticks the usual half-second window. The
+ * two presses also have to stay within a few pixels of each other: a shaky
+ * hand drifts a pixel or two, a deliberate second click somewhere else on
+ * the band does not. */
+#define NWM_DBLCLICK_TICKS 50u
+#define NWM_DBLCLICK_SLOP  4
 
 typedef struct {
   UINT8     used;
@@ -131,6 +139,9 @@ static INT32     g_mouse_y;
 static UINT32    g_next_id;
 static int       g_ready;
 static int       g_focus;   /* index, -1 = the shell */
+/* The window the shell's text field took the keyboard away from, so the tick
+ * can hand it back once the shell is done with it (nwm_shell_release). */
+static int       g_focus_stash = -1;
 static int       g_drag;    /* index being dragged by its title bar */
 static int       g_capture; /* index that received the press */
 /* A press on a caption button (close / maximize / minimize) is fully
@@ -140,6 +151,20 @@ static int       g_capture; /* index that received the press */
  * desktop, where it counts as a click on whatever icon sits underneath:
  * closing a window also launched the app behind the X. */
 static UINT8     g_swallow_up;
+
+/* Last press that landed on a title band whose caption button it missed:
+ * window index (-1 none), the tick it arrived on and the point. Only kept
+ * for the double click, and forgotten by any press that goes elsewhere. */
+static int       g_click_win = -1;
+static UINT32    g_click_tick;
+static INT32     g_click_x;
+static INT32     g_click_y;
+/* Where the current caption drag started. A press that barely moves is a
+ * click, not a move, so the double-click pair survives a shaky hand; a drag
+ * that travelled is a move, and the next press on the band is a fresh first
+ * half. */
+static INT32     g_drag_x0;
+static INT32     g_drag_y0;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
@@ -515,6 +540,11 @@ static void focus_set(int idx) {
                    g_wins[old].rect.w, NWM_TITLE_H));
   }
   g_focus = idx;
+  /* A real focus move retires the stash: the window the shell took the
+   * keyboard from is no longer the one that should get it back. */
+  if (idx >= 0) {
+    g_focus_stash = -1;
+  }
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
                                  ? g_wins[idx].owner : SCHED_FOREGROUND_NONE);
   if (idx >= 0) {
@@ -568,6 +598,7 @@ static void clamp_rect(nd_rect_t *r) {
 }
 
 static void win_unminimize(nwm_window_t *w);
+static void notify_client_size(nwm_window_t *w);
 
 int nwm_activate_owner(UINT64 owner) {
   INT32 z;
@@ -575,12 +606,17 @@ int nwm_activate_owner(UINT64 owner) {
     UINT32 i = g_z[z];
     nwm_window_t *w = &g_wins[i];
     if (w->used && w->owner == owner) {
+      INT32 ow = client_rect(w).w;
+      INT32 oh = client_rect(w).h;
       /* A minimized window keeps its pre-minimize geometry: do not stamp
        * state 0 over a maximized one, and do not lose the restore rect. */
       win_unminimize(w);
       z_raise((int)i);
       focus_set((int)i);
       damage_frame(w->rect);
+      if (client_rect(w).w != ow || client_rect(w).h != oh) {
+        notify_client_size(w);
+      }
       return 1;
     }
   }
@@ -962,8 +998,13 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
       } else {
         const nwm_text_t *tx = &w->text[ti++];
 
-        nd_text(s, client.x + tx->x, client.y + tx->y, tx->text, tx->color,
-                (tx->scale != 0u) ? tx->scale : 1u);
+        if ((tx->flags & NWM_TEXT_ITALIC) != 0u) {
+          nd_text_slant(s, client.x + tx->x, client.y + tx->y, tx->text,
+                        tx->color, (tx->scale != 0u) ? tx->scale : 1u, 1u);
+        } else {
+          nd_text(s, client.x + tx->x, client.y + tx->y, tx->text, tx->color,
+                  (tx->scale != 0u) ? tx->scale : 1u);
+        }
       }
     }
   }
@@ -1143,6 +1184,9 @@ static void req_destroy(const ipc_msg_t *m) {
   if (g_focus == (int)(w - g_wins)) {
     focus_set(-1);
   }
+  if (g_focus_stash == (int)(w - g_wins)) {
+    g_focus_stash = -1; /* nothing left to hand the keyboard back to */
+  }
   if (g_drag == (int)(w - g_wins)) {
     g_drag = -1;
   }
@@ -1235,6 +1279,22 @@ static void req_raise(const ipc_msg_t *m) {
   ack(m, id, NWM_OK);
 }
 
+/* Tell the client what its client area is now. Every application draws in
+ * client coordinates and sizes its layout from the area it was given, but
+ * maximizing only used to change the frame: the client kept painting at the
+ * size it was created with, so a maximized window showed its contents in a
+ * corner and a blank field everywhere else. The event is only sent when the
+ * area really changed, so a minimize (which keeps the rectangle) stays quiet. */
+static void notify_client_size(nwm_window_t *w) {
+  nwm_ev_resize_t ev;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.win = w->id;
+  ev.w = client_rect(w).w;
+  ev.h = client_rect(w).h;
+  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+}
+
 /* The geometry a maximized window takes: the screen without the dock band.
  * Both the title-bar path and the context menu use it. */
 static nd_rect_t win_max_rect(void) {
@@ -1296,6 +1356,7 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
   UINT32     id = 0;
   nwm_window_t *w;
   int        st = NWM_OK;
+  INT32      ow, oh;
 
   if (m->hdr.len < 4u) {
     ack(m, 0, NWM_EBADPAY);
@@ -1308,6 +1369,8 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
     return;
   }
   damage_frame(w->rect);
+  ow = client_rect(w).w;
+  oh = client_rect(w).h;
   if (mode == 1u) {
     if (w->state == 1u) {
       win_unminimize(w);
@@ -1334,6 +1397,9 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
     }
   }
   damage_frame(w->rect);
+  if (client_rect(w).w != ow || client_rect(w).h != oh) {
+    notify_client_size(w);
+  }
   ack(m, id, NWM_OK);
 }
 
@@ -1545,8 +1611,15 @@ static void req_text(const ipc_msg_t *m) {
      * the antialiased edge. */
     {
       UINT32 sc = (t.scale != 0u) ? t.scale : 1u;
+      /* An oblique run leans right by up to a quarter of its cell height,
+       * so the damage rectangle has to carry that overhang or a partial
+       * repaint clips the top of the last letter in the run. */
+      UINT32 over = ((t.flags & NWM_TEXT_ITALIC) != 0u)
+                        ? (nd_text_height(t.text, sc) / ND_TEXT_SLANT_ROWS + 1u)
+                        : 0u;
       nd_rect_t b = nd_rect(t.x - 1, t.y - 1,
-                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2,
+                            (INT32)nd_text_width_n(t.text, t.len, sc) + 2 +
+                                (INT32)over,
                             (INT32)nd_text_height(t.text, sc) + 2);
 
       w->patch = w->patch_used ? nd_rect_union(w->patch, b) : b;
@@ -2040,10 +2113,13 @@ static void handle_request(const ipc_msg_t *m) {
  * rectangles; the compositor paints them on the same tick. */
 void nwm_window_command(UINT32 id, UINT32 op) {
   nwm_window_t *w = win_get(id);
+  INT32         ow, oh;
 
   if (w == 0 || w->used == 0u) {
     return;
   }
+  ow = client_rect(w).w;
+  oh = client_rect(w).h;
   damage_frame(w->rect);
   switch (op) {
   case 0u: /* restore */
@@ -2085,6 +2161,9 @@ void nwm_window_command(UINT32 id, UINT32 op) {
     break;
   }
   damage_frame(w->rect);
+  if (client_rect(w).w != ow || client_rect(w).h != oh) {
+    notify_client_size(w);
+  }
 }
 
 /* ---- input routing ---------------------------------------------------- */
@@ -2207,6 +2286,83 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* Any press that is not half of a caption pair forgets the sequence, so a
+ * click on the desk (or on a client area, or on a caption button) followed
+ * by a press on the title is never read as a double click. */
+static void caption_click_forget(void) {
+  g_click_win = -1;
+  g_click_tick = 0u;
+}
+
+/* Returns 1 when this press on the title band is the second half of a
+ * double click. The band's caption buttons are excluded by the caller;
+ * here only the window, the tick and the point are compared. A third press
+ * a couple of ticks later starts a fresh pair instead of toggling again. */
+static INT32 caption_double_click(int idx, INT32 x, INT32 y) {
+  UINT32 now = (UINT32)sched_ticks();
+  INT32  dx, dy;
+
+  if (g_click_win != idx || g_click_tick == 0u ||
+      now - g_click_tick > NWM_DBLCLICK_TICKS) {
+    g_click_win = idx;
+    g_click_tick = now;
+    g_click_x = x;
+    g_click_y = y;
+    return 0;
+  }
+  dx = x - g_click_x;
+  dy = y - g_click_y;
+  if (dx < 0) {
+    dx = -dx;
+  }
+  if (dy < 0) {
+    dy = -dy;
+  }
+  if (dx > NWM_DBLCLICK_SLOP || dy > NWM_DBLCLICK_SLOP) {
+    /* Same window, pointer in a different place: a second click on the
+     * band, not a double click. This press becomes the new first half. */
+    g_click_x = x;
+    g_click_y = y;
+    g_click_tick = now;
+    return 0;
+  }
+  caption_click_forget();
+  return 1;
+}
+
+/* The shell has taken the keyboard for one of its own text fields. Remember
+ * which window lost it: the field is the shell's, so closing the card that
+ * owns it must not leave the keyboard with a dead dispatch. */
+static void nwm_shell_grab(void) {
+  if (g_focus >= 0 && g_wins[g_focus].used) {
+    g_focus_stash = g_focus;
+  }
+  focus_set(-1);
+}
+
+/* Give the keyboard back to the window the shell took it from. Called once
+ * per tick while the shell no longer holds a text field; before this existed
+ * nothing ever restored it, so g_focus stayed at -1 once a search box had
+ * been used: every keystroke went to the shell's dispatch - which had nothing
+ * to do with it - and the window kept looking dead until it was clicked
+ * again. */
+static void nwm_shell_release(void) {
+  nwm_window_t *w;
+
+  if (g_focus >= 0 || g_focus_stash < 0) {
+    return;
+  }
+  w = &g_wins[g_focus_stash];
+  if (w->used == 0u || w->state == 1u) {
+    g_focus_stash = -1; /* the window it was taken from is gone */
+    return;
+  }
+  focus_set(g_focus_stash); /* a real move retires the stash */
+  kputs("[NWM] keyboard returned to win=");
+  kputs_hex(w->id);
+  kputs("\n");
+}
+
 /* Hand a pointer event to the shell and follow the keyboard if the shell has
  * just taken a text field. Keystrokes follow focus, and focus only ever moved
  * when another window was clicked: with a terminal open, a click in the start
@@ -2215,7 +2371,7 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
 static void shell_input(const nd_event_t *ev) {
   nd_demo_dispatch(ev);
   if (nd_demo_wants_keys()) {
-    focus_set(-1);
+    nwm_shell_grab();
   }
 }
 
@@ -2253,6 +2409,7 @@ static void route(const nd_event_t *ev) {
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
       ng_overlay_hit(ev->x, ev->y)) {
     if (ev->type == ND_EV_MOUSE_DOWN) {
+      caption_click_forget();
       shell_input(ev);
     } else {
       nd_demo_dispatch(ev);
@@ -2327,6 +2484,7 @@ static void route(const nd_event_t *ev) {
 
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
+      caption_click_forget();
       if (modal < 0) {
         /* The shell owns this click (dock/start/quick/desktop). The window is
          * not unfocused first: doing so sent FOCUS 0 then FOCUS 1 to the same
@@ -2349,6 +2507,7 @@ static void route(const nd_event_t *ev) {
        * press opens the window's context menu instead (drawing by the
        * shell's overlay so it matches the desktop and dock menus). */
       if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
+        caption_click_forget();
         nd_shell_window_menu(ev->x, ev->y, g_wins[idx].id,
                              (UINT8)g_wins[idx].state);
         break;
@@ -2363,6 +2522,31 @@ static void route(const nd_event_t *ev) {
          * release arrives, so no capture is kept for it. */
         g_capture = -1;
         g_swallow_up = 1u;
+        caption_click_forget();
+      }
+
+      /* A second press on the band, away from the caption buttons, is the
+       * double click every desktop uses for maximize / restore. It must not
+       * become a drag - the window is about to change size, and a drag from
+       * that press would fight the new geometry - and its release is
+       * swallowed like a caption button's, because the client never saw a
+       * press to pair it with. */
+      if (b == 0u && caption_double_click(idx, ev->x, ev->y) != 0) {
+        ipc_msg_t self;
+        UINT8     was_max = (g_wins[idx].state == 2u) ? 1u : 0u;
+
+        memset(&self, 0, sizeof(self));
+        self.hdr.type = NWM_REQ_MAXIMIZE;
+        self.hdr.len = 4;
+        self.hdr.sender = NWM_PID_SHELL;
+        memcpy(self.payload, &g_wins[idx].id, 4);
+        handle_request(&self);
+        g_capture = -1;
+        g_swallow_up = 1u;
+        kputs("[NWM] caption double-click win=");
+        kputs_hex(g_wins[idx].id);
+        kputs(was_max != 0u ? " -> restore\n" : " -> maximize\n");
+        break;
       }
 
       if (b == 1u) {
@@ -2398,10 +2582,13 @@ static void route(const nd_event_t *ev) {
         handle_request(&self);
       } else {
         g_drag = idx;
+        g_drag_x0 = ev->x;
+        g_drag_y0 = ev->y;
         g_drag_dx = ev->x - g_wins[idx].rect.x;
         g_drag_dy = ev->y - g_wins[idx].rect.y;
       }
     } else {
+      caption_click_forget();
       g_capture = idx;
       deliver_mouse(&g_wins[idx], ev);
     }
@@ -2416,8 +2603,23 @@ static void route(const nd_event_t *ev) {
       break;
     }
     if (g_drag >= 0) {
+      INT32 dx, dy;
+
       if (g_wins[g_drag].used) {
         damage_frame(g_wins[g_drag].rect);
+      }
+      dx = ev->x - g_drag_x0;
+      dy = ev->y - g_drag_y0;
+      if (dx < 0) {
+        dx = -dx;
+      }
+      if (dy < 0) {
+        dy = -dy;
+      }
+      if (dx > NWM_DBLCLICK_SLOP || dy > NWM_DBLCLICK_SLOP) {
+        /* The window travelled: this press was a move, so the next press on
+         * its band must not be read as the second half of a double click. */
+        caption_click_forget();
       }
       g_drag = -1;
       g_capture = -1;
@@ -2824,6 +3026,14 @@ void nwm_tick(void) {
   while (nd_input_pop(&ev) != 0) {
     route(&ev);
   }
+  /* The shell's search box may have closed with the window it borrowed the
+   * keyboard from still open: hand it back here, once per tick, instead of
+   * waiting for the user to click that window again. A sheet keeps the
+   * keyboard to itself, and so does a field the shell still owns. */
+  if (g_focus < 0 && g_focus_stash >= 0 && modal_index() < 0 &&
+      !nd_demo_wants_keys()) {
+    nwm_shell_release();
+  }
   {
     /* The live pointer state, once a second at 60 Hz. A frozen pointer or a
      * button that never lifts is invisible in the picture - the arrow is just
@@ -3100,6 +3310,7 @@ static void shutdown_advance(void) {
     }
     g_zcount = 0;
     g_focus = -1;
+    g_focus_stash = -1;
     g_drag = -1;
     g_capture = -1;
     compose_shutdown_frame(0u);
@@ -3145,6 +3356,7 @@ void nwm_init(void) {
   g_zcount = 0;
   g_next_id = 1;
   g_focus = -1;
+  g_focus_stash = -1;
   g_drag = -1;
   g_capture = -1;
   nd_damage_reset(&g_damage);
@@ -3371,6 +3583,21 @@ int nwm_selftest(void) {
     pass &= expect(nwm_activate_owner(0xF001ull) && window->state == 0 &&
                        g_focus == win_index(a) && g_z[g_zcount - 1] == win_index(a),
                    "launcher restores and focuses existing window");
+  }
+
+  /* The keyboard the shell borrowed for its search box comes back by itself.
+   * nwm_shell_grab() is what the start menu does when its box is clicked, and
+   * nothing used to undo it: after the card closed the window behind still
+   * had g_focus == -1 and swallowed every keystroke until it was clicked. */
+  {
+    int ai = win_index(a);
+
+    nwm_shell_grab();
+    pass &= expect(g_focus == -1 && g_focus_stash == ai,
+                   "shell's text field takes the keyboard");
+    nwm_shell_release();
+    pass &= expect(g_focus == ai && g_focus_stash == -1,
+                   "keyboard returns to the window without a click");
   }
 
   memset(&ef, 0, sizeof(ef));

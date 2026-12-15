@@ -43,6 +43,43 @@ static UINT32 dir_room(const ext4_fs_t *fs) {
   return fs->block_size - (fs->metadata_csum != 0u ? EXT4_DIR_TAIL_SIZE : 0u);
 }
 
+/* Round a record length up to the 4-byte boundary ext4 requires. */
+static UINT32 dir_rec_len(UINT32 name_len) {
+  return (8u + name_len + 3u) & ~(UINT32)3u;
+}
+
+/* Is one record a believable link in the chain?
+ *
+ * Every scan below walks a block by hopping rec_len bytes at a time and then
+ * reads the name that sits behind the 8-byte header. Neither number was ever
+ * checked against the other, and that is all a block that is not a record chain
+ * needs in order to be walked as one:
+ *
+ *   - a record whose rec_len cannot hold its own name makes the name read run
+ *     past the record into its neighbour, and at the end of the block past
+ *     g_dirblk itself. A name_len of 255 asks for 255 bytes after the header;
+ *     the last record of a 4 KiB block has twelve.
+ *   - dir_add_entry() charges a record dir_rec_len(name_len) bytes and hands the
+ *     remainder over as slack. When the name it read is longer than the record,
+ *     that subtraction wraps around, the "slack" comes out huge, and the new
+ *     entry is written at an offset past the end of the block - a write outside
+ *     the buffer, not merely a wrong reading of it.
+ *
+ * metadata_csum is not the safety net for this: an ext2/ext3 volume, or a block
+ * whose all-zero tail twelve mean "never stamped", has no checksum at all, and a
+ * block that a crash or a foreign writer left half-rewritten is exactly the case
+ * this catches. The rules are the format's own - a record is at least 8 bytes,
+ * is 4-byte aligned, can hold dir_rec_len(name_len) bytes, and ends inside the
+ * block. `limit` is the block size rather than dir_room(): a legal record may
+ * run into the checksum tail (nothing forbids it), and only the buffer bound
+ * matters for safety. */
+static int dir_rec_ok(UINT32 off, UINT32 rec, UINT32 nlen, UINT32 limit) {
+  if (rec < 8u || (rec & 3u) != 0u || dir_rec_len(nlen) > rec) {
+    return 0;
+  }
+  return (off + rec <= limit) ? 1 : 0;
+}
+
 /* Write one directory block, refreshing its checksum tail first. Every write
  * of a directory block goes through here: a block whose tail is stale makes
  * fsck throw the whole directory away. */
@@ -65,6 +102,61 @@ static int dir_write(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 dir_ino,
     ext4_wr32(buf + room + 8u, c);
   }
   return ext4_blk_write(fs, phys, buf);
+}
+
+/* ---- metadata_csum: is this directory block whole? ---------------------
+ *
+ * dir_write() stamps every directory block with a 12-byte tail: the crc32c of
+ * the inode number, the generation and the block's own bytes. The tail is
+ * there for a failure a memory image can never show. A power cut in the middle
+ * of a multi-sector write leaves the first sectors new and the last ones old,
+ * and the record chain laid over that mixture is whatever the two halves
+ * happen to say - a name whose bytes stop halfway into the previous name, a
+ * rec_len that has nothing to do with its neighbours. The reader trusted all
+ * of it, so the half name came back as a real file and a name that was really
+ * there could fall out of the listing.
+ *
+ * A block whose tail does not verify is not read as an entry list. The caller
+ * reports the directory as damaged: the names in that block are unknown, and
+ * claiming they are absent is as wrong as inventing them.
+ */
+static int dir_block_whole(const ext4_fs_t *fs, UINT32 dir_ino, UINT32 gen,
+                           const UINT8 *buf) {
+  UINT32 room;
+  UINT32 c;
+  UINT32 i;
+  UINT8  io[4];
+  UINT8  g[4];
+
+  if (fs->metadata_csum == 0u) {
+    return 1; /* an ext2/ext3 volume carries no tails to check */
+  }
+  room = dir_room(fs);
+  /* A tail of twelve zero bytes is not a tail: the block has never been
+   * written since the feature was turned on (a volume formatted before the
+   * bit was set, or a block mkfs left empty). There is nothing to verify, and
+   * refusing would make such a volume unreadable; the next dir_write() stamps
+   * it. What this check is for - a block whose front half is new and whose
+   * tail is the previous version - always leaves the old tail's 0xDE type
+   * byte in place. */
+  for (i = 0u; i < EXT4_DIR_TAIL_SIZE; i++) {
+    if (buf[room + i] != 0u) {
+      break;
+    }
+  }
+  if (i == EXT4_DIR_TAIL_SIZE) {
+    return 1;
+  }
+  if (buf[room + 7u] != 0xDEu ||
+      ext4_rd16(buf + room + 4u) != (UINT16)EXT4_DIR_TAIL_SIZE) {
+    return 0;
+  }
+  ext4_wr32(io, dir_ino);
+  ext4_wr32(g, gen);
+  c = ext4_crc32c(fs->csum_seed, io, 4u);
+  c = ext4_crc32c(c, g, 4u);
+  c = ext4_crc32c(c, buf, room);
+  return c == ext4_rd32(buf + room + 8u);
 }
 
 /* Per-entry callback. Returns 1 to stop the walk early. */
@@ -102,11 +194,16 @@ static int dir_name_eq(const char *a, const char *b) {
 
 /* ---- reading one directory block -------------------------------------- */
 
-static void dir_block_entries(ext4_fs_t *fs, const UINT8 *buf,
-                              ext4_dirent_fn cb, void *arg, int *stop) {
+static void dir_block_entries(ext4_fs_t *fs, UINT32 dir_ino, UINT32 gen,
+                              const UINT8 *buf, ext4_dirent_fn cb, void *arg,
+                              int *stop, int *bad) {
   UINT32 off = 0;
   UINT32 bs = fs->block_size;
 
+  if (!dir_block_whole(fs, dir_ino, gen, buf)) {
+    *bad = 1;
+    return;
+  }
   while (off + 8u <= bs && !*stop) {
     UINT32 inode = ext4_rd32(buf + off + 0);
     UINT32 rec_len = ext4_rd16(buf + off + 4);
@@ -115,8 +212,13 @@ static void dir_block_entries(ext4_fs_t *fs, const UINT8 *buf,
     char   name[EXT4_NAME_MAX + 1u];
     UINT32 i;
 
-    if (rec_len < 8u) {
-      break; /* corrupt: stop rather than loop forever */
+    if (!dir_rec_ok(off, rec_len, name_len, bs)) {
+      /* The block is not a record chain: its rec_len and its name lengths
+       * disagree. Every name after this point is unknown, and inventing the
+       * ones the bytes happen to spell is exactly what the checksum check
+       * refuses to do for a torn block. */
+      *bad = 2;
+      return;
     }
     if (inode != 0u) {
       for (i = 0; i < name_len && i < EXT4_NAME_MAX; i++) {
@@ -135,9 +237,9 @@ static void dir_block_entries(ext4_fs_t *fs, const UINT8 *buf,
 
 /* Walk the dx index whose root is `lblk`, descending `levels` more index
  * levels. Leaf blocks are handed to dir_block_entries. */
-static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 lblk,
-                        UINT8 levels, ext4_dirent_fn cb, void *arg,
-                        int *stop) {
+static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 dir_ino,
+                        UINT32 lblk, UINT8 levels, ext4_dirent_fn cb,
+                        void *arg, int *stop, int *bad) {
   UINT64 phys = 0;
   UINT32 h;
   UINT32 count;
@@ -147,14 +249,14 @@ static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 lblk,
   if (*stop) {
     return;
   }
-  if (ext4_map_block(fs, dir, lblk, &phys) != 1) {
+  if (ext4_map_block(fs, dir_ino, dir, lblk, &phys) != 1) {
     return; /* hole or error: skip */
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
     return;
   }
   if (levels == 0u) {
-    dir_block_entries(fs, g_dirblk, cb, arg, stop);
+    dir_block_entries(fs, dir_ino, dir->gen, g_dirblk, cb, arg, stop, bad);
     return;
   }
   /* An index node: the countlimit overlays the first dx_entry. The root
@@ -181,7 +283,8 @@ static void dir_dx_walk(ext4_fs_t *fs, const ext4_inode_t *dir, UINT32 lblk,
     if (child == 0u) {
       continue;
     }
-    dir_dx_walk(fs, dir, child, (UINT8)(levels - 1u), cb, arg, stop);
+    dir_dx_walk(fs, dir, dir_ino, child, (UINT8)(levels - 1u), cb, arg, stop,
+                bad);
   }
 }
 
@@ -190,6 +293,7 @@ static int dir_each_entry(ext4_fs_t *fs, UINT32 dir_ino, ext4_dirent_fn cb,
                           void *arg) {
   ext4_inode_t dir;
   int          stop = 0;
+  int          bad = 0;
   UINT64       size;
   UINT32       nblocks;
   UINT32       lblk;
@@ -206,26 +310,39 @@ static int dir_each_entry(ext4_fs_t *fs, UINT32 dir_ino, ext4_dirent_fn cb,
     UINT64 phys = 0;
     UINT8  levels;
 
-    if (ext4_map_block(fs, &dir, 0, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, 0, &phys) != 1) {
       return -1;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
       return -1;
     }
     levels = g_dirblk[30]; /* dx_root_info.indirect_levels at offset 30 */
-    dir_dx_walk(fs, &dir, 0, (UINT8)(levels + 1u), cb, arg, &stop);
+    dir_dx_walk(fs, &dir, dir_ino, 0, (UINT8)(levels + 1u), cb, arg, &stop,
+                &bad);
+    if (bad != 0) {
+      kputs(bad == 2
+                ? "[EXT4] directory record chain is broken; listing refused\n"
+                : "[EXT4] directory block checksum mismatch; listing refused\n");
+      return -1;
+    }
     return 0;
   }
   for (lblk = 0; lblk < nblocks && !stop; lblk++) {
     UINT64 phys = 0;
 
-    if (ext4_map_block(fs, &dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
       return -1;
     }
-    dir_block_entries(fs, g_dirblk, cb, arg, &stop);
+    dir_block_entries(fs, dir_ino, dir.gen, g_dirblk, cb, arg, &stop, &bad);
+  }
+  if (bad != 0) {
+    kputs(bad == 2
+              ? "[EXT4] directory record chain is broken; listing refused\n"
+              : "[EXT4] directory block checksum mismatch; listing refused\n");
+    return -1;
   }
   return 0;
 }
@@ -321,7 +438,7 @@ static int dir_deindex(ext4_fs_t *fs, ext4_inode_t *dir, UINT32 dir_ino) {
   if (dir->size < (UINT64)bs * 2u) {
     return -1; /* only the root block: nothing to linearise */
   }
-  if (ext4_map_block(fs, dir, 0, &phys) != 1) {
+  if (ext4_map_block(fs, dir_ino, dir, 0, &phys) != 1) {
     return -1;
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -362,11 +479,6 @@ static int dir_make_writable(ext4_fs_t *fs, ext4_inode_t *dir,
   return dir_deindex(fs, dir, dir_ino);
 }
 
-/* Round a record length up to the 4-byte boundary ext4 requires. */
-static UINT32 dir_rec_len(UINT32 name_len) {
-  return (8u + name_len + 3u) & ~(UINT32)3u;
-}
-
 /* Add name->ino (file type `type`) to directory `dir_ino`. Allocates a new
  * directory block when the existing ones are full. */
 static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
@@ -400,26 +512,41 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
     UINT64 phys = 0;
     UINT32 off = 0;
 
-    if (ext4_map_block(fs, &dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, &dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+      return -1;
+    }
+    /* The block is about to be edited and re-stamped. Doing that on top of a
+     * torn block would make its garbage entries permanent by giving them a
+     * checksum that says they are fine. */
+    if (!dir_block_whole(fs, dir_ino, dir.gen, g_dirblk)) {
+      kputs("[EXT4] directory block checksum mismatch; create refused\n");
       return -1;
     }
     while (off + 8u <= dir_room(fs)) {
       UINT32 rec = ext4_rd16(g_dirblk + off + 4);
       UINT32 inode_hdr = ext4_rd32(g_dirblk + off);
       UINT8  nlen = g_dirblk[off + 6];
+      UINT32 used;
+      UINT32 slack;
+
+      /* Geometry before arithmetic: `used` is derived from nlen and then
+       * subtracted from rec, so a name longer than the record it sits in turns
+       * the slack into a huge number and the insert lands outside g_dirblk.
+       * See dir_rec_ok(). A chain that does not add up is refused whole: the
+       * entry the new name would be written next to is unknown. */
+      if (!dir_rec_ok(off, rec, nlen, fs->block_size)) {
+        kputs("[EXT4] directory record chain is broken; create refused\n");
+        return -1;
+      }
       /* A deleted record (inode 0) owns its whole rec_len: the name length it
        * still carries is stale, and charging the record for the old name left
        * the slot unusable. Directories therefore grew a block every time a
        * deleted name was re-created under a longer one. */
-      UINT32 used = (inode_hdr == 0u) ? 0u : dir_rec_len((UINT32)nlen);
-      UINT32 slack = rec - used;
-
-      if (rec < 8u) {
-        break;
-      }
+      used = (inode_hdr == 0u) ? 0u : dir_rec_len((UINT32)nlen);
+      slack = rec - used;
       if (slack >= needed) {
         UINT32 noff = off + used;
 
@@ -669,9 +796,9 @@ static int dir_is_empty(ext4_fs_t *fs, UINT32 dir_ino, UINT32 *count) {
  * the name is there. Rename needs the location twice (before and after the new
  * name is inserted, because the insert may split the very record it sits in),
  * and unlink needs it once, so it lives here rather than in either caller. */
-static int dir_find_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
-                          const char *name, UINT32 *ino_out,
-                          UINT64 *phys_out, UINT32 *off_out) {
+static int dir_find_entry(ext4_fs_t *fs, UINT32 dir_ino,
+                          const ext4_inode_t *dir, const char *name,
+                          UINT32 *ino_out, UINT64 *phys_out, UINT32 *off_out) {
   UINT32 size = (UINT32)dir->size;
   UINT32 nblocks = (size + fs->block_size - 1u) / fs->block_size;
   UINT32 lblk;
@@ -680,10 +807,17 @@ static int dir_find_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
     UINT64 phys = 0;
     UINT32 off = 0;
 
-    if (ext4_map_block(fs, dir, lblk, &phys) != 1) {
+    if (ext4_map_block(fs, dir_ino, dir, lblk, &phys) != 1) {
       continue;
     }
     if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+      return -1;
+    }
+    /* A record found in a torn block names an entry the medium does not
+     * really hold, and unlinking it would free an inode number read out of
+     * the mixture. Refuse the block the same way the listing does. */
+    if (!dir_block_whole(fs, dir_ino, dir->gen, g_dirblk)) {
+      kputs("[EXT4] directory block checksum mismatch; lookup refused\n");
       return -1;
     }
     while (off + 8u <= dir_room(fs)) {
@@ -693,8 +827,9 @@ static int dir_find_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
       char   ename[EXT4_NAME_MAX + 1u];
       UINT32 i;
 
-      if (rec < 8u) {
-        break;
+      if (!dir_rec_ok(off, rec, nlen, fs->block_size)) {
+        kputs("[EXT4] directory record chain is broken; lookup refused\n");
+        return -1;
       }
       if (inode != 0u) {
         for (i = 0; i < nlen && i < EXT4_NAME_MAX; i++) {
@@ -732,7 +867,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (dir_make_writable(fs, &dir, dir_ino) != 0) {
     return -1;
   }
-  if (dir_find_entry(fs, &dir, name, &found_ino, &found_phys,
+  if (dir_find_entry(fs, dir_ino, &dir, name, &found_ino, &found_phys,
                      &found_off) != 0) {
     return -1;
   }
@@ -827,7 +962,7 @@ static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
   if (ext4_inode_read(fs, child_ino, &child) != 0) {
     return -1;
   }
-  if (ext4_map_block(fs, &child, 0, &phys) != 1) {
+  if (ext4_map_block(fs, child_ino, &child, 0, &phys) != 1) {
     return -1;
   }
   if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
@@ -836,8 +971,8 @@ static int dir_repoint_dotdot(ext4_fs_t *fs, UINT32 child_ino,
   while (off + 8u <= dir_room(fs)) {
     UINT32 rec = ext4_rd16(g_dirblk + off + 4);
 
-    if (rec < 8u) {
-      break;
+    if (!dir_rec_ok(off, rec, g_dirblk[off + 6], fs->block_size)) {
+      return -1; /* not a record chain: the ".." record cannot be identified */
     }
     if (ext4_rd32(g_dirblk + off) != 0u && g_dirblk[off + 6] == 2u &&
         g_dirblk[off + 8u] == '.' && g_dirblk[off + 9u] == '.') {
@@ -910,7 +1045,7 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
       dir_make_writable(fs, &dstdir, newdir) != 0) {
     return -1;
   }
-  if (dir_find_entry(fs, &srcdir, oldname, &src_ino, &src_phys,
+  if (dir_find_entry(fs, olddir, &srcdir, oldname, &src_ino, &src_phys,
                      &src_off) != 0) {
     return -1;
   }
@@ -990,7 +1125,7 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
   if (ext4_inode_read(fs, olddir, &srcdir) != 0) {
     return -1;
   }
-  if (dir_find_entry(fs, &srcdir, oldname, &seen, &src_phys,
+  if (dir_find_entry(fs, olddir, &srcdir, oldname, &seen, &src_phys,
                      &src_off) != 0) {
     return -1;
   }

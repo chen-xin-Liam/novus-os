@@ -39,6 +39,11 @@
 #define AHCI_TFD_DRQ 0x00000008u
 #define AHCI_TFD_ERR 0x00000001u
 #define AHCI_IS_TFES 0x40000000u
+/* PxSERR.DIAG bits that are normal events, not a broken link: X ("device
+ * saw a COMINIT from the host", set by every reset we issue) and P ("the
+ * device became ready", set on hotplug and after a reset). */
+#define AHCI_SERR_DIAG_X 0x04000000u
+#define AHCI_SERR_DIAG_P 0x00000001u
 #define AHCI_SSTS_DET_MASK 0x0000000Fu
 #define AHCI_SSTS_IPM_MASK 0x00000F00u
 #define AHCI_SSTS_ACTIVE 0x00000103u
@@ -204,6 +209,66 @@ static void ahci_start_engine(volatile UINT32 *regs) {
              ahci_read(regs, AHCI_PXCMD) | AHCI_CMD_ST);
 }
 
+/* Put a port back in service after a command wedged it.
+ *
+ * A drive that stops answering leaves PxTFD.BSY set and PxCI bit 0 still
+ * marked in flight. Every later ahci_issue() then waits for BSY to drop
+ * before it even builds its command, so the port times out for the rest of
+ * the session: the log shows one "cmd ... failed" and the disk is simply
+ * gone, which is what a real laptop does after a spin-up hiccup or a dock
+ * being pulled. Nothing in the driver ever told the HBA to reset the link,
+ * so the only way out was a reboot.
+ *
+ * AHCI 1.3 10.4.2: stop the command engine, hold the link in reset
+ * (PxSCTL.DET = 1), release it, wait for DET = 3, clear the latched status,
+ * start the engine again. The buffers (command list, FIS area, command
+ * table) stay where they are; the next command re-issues IDENTIFY if the
+ * caller wants the geometry again.
+ *
+ * Returns 0 only when the link came back and the engine is running. */
+#define AHCI_RESET_SPIN (AHCI_TIMEOUT / 1000u)
+
+static int ahci_port_recover(ahci_port_t *p) {
+  volatile UINT32 *regs = p->regs;
+  UINT32 i;
+  UINT32 ssts = 0;
+
+  if (ahci_stop_engine(regs) != 0) {
+    return -1; /* the HBA itself is not answering: no sequence can help */
+  }
+  /* Drop the error state left by the failed command before the reset, or the
+   * D2H FIS that arrives after it inherits bits that are not its own. */
+  ahci_write(regs, AHCI_PXIS, 0xFFFFFFFFu);
+  ahci_write(regs, AHCI_PXSERR, 0xFFFFFFFFu);
+
+  /* DET = 1 holds the link in reset. The spec asks for at least 1 ms; the
+   * MMIO read loop is the only clock this driver has inside a syscall. */
+  ahci_write(regs, AHCI_PXSCTL, (ahci_read(regs, AHCI_PXSCTL) & ~0xFu) | 1u);
+  for (i = 0; i < AHCI_RESET_SPIN; i++) {
+    if ((ahci_read(regs, AHCI_PXSSTS) & AHCI_SSTS_DET_MASK) == 1u) {
+      break;
+    }
+  }
+  ahci_write(regs, AHCI_PXSCTL, ahci_read(regs, AHCI_PXSCTL) & ~0xFu);
+
+  for (i = 0; i < AHCI_RESET_SPIN; i++) {
+    ssts = ahci_read(regs, AHCI_PXSSTS);
+    if ((ssts & AHCI_SSTS_DET_MASK) == 3u &&
+        (ssts & AHCI_SSTS_IPM_MASK) == 0x100u) {
+      break;
+    }
+  }
+  /* The reset itself latches status bits; clear them before reporting. */
+  ahci_write(regs, AHCI_PXIS, 0xFFFFFFFFu);
+  ahci_write(regs, AHCI_PXSERR, 0xFFFFFFFFu);
+  if ((ssts & AHCI_SSTS_DET_MASK) != 3u ||
+      (ssts & AHCI_SSTS_IPM_MASK) != 0x100u) {
+    return -1; /* nothing trained: leave the engine stopped, caller sees -1 */
+  }
+  ahci_start_engine(regs);
+  return 0;
+}
+
 /* Fill the 16-byte command FIS of a command.
  *
  * The LBA moves through two different layouts depending on whether the
@@ -257,7 +322,12 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
     }
   }
   if (i == AHCI_TIMEOUT) {
-    return -1;
+    /* BSY never dropped before this command was even built, so the port is
+     * wedged rather than busy. Reset the link and give the command one try:
+     * the alternative was that every later request failed forever. */
+    if (ahci_port_recover(p) != 0) {
+      return -1;
+    }
   }
 
   memset(p->table, 0, sizeof(*p->table));
@@ -313,6 +383,22 @@ fail:
     kputs(" serr ");
     kputs_hex((UINT64)ahci_read(p->regs, AHCI_PXSERR));
     kputs("\n");
+  }
+  /* A drive that answers with ABRT clears PxCI and sets no link error: that
+   * port is fine and must not be reset, or probing an ATAPI/odd port would
+   * cost a COMRESET per command. Reset only when the port itself is stuck -
+   * the command slot still marked in flight, BSY still set, or a link-level
+   * error SERR keeps latched (DIAG.P/X are normal "the drive appeared"
+   * bits and do not mean the link is broken). */
+  {
+    UINT32 serr = ahci_read(p->regs, AHCI_PXSERR);
+    UINT32 ci = ahci_read(p->regs, AHCI_PXCI) & 1u;
+    UINT32 bsy = ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_BSY;
+
+    if (ci != 0u || bsy != 0u ||
+        (serr & ~(AHCI_SERR_DIAG_P | AHCI_SERR_DIAG_X)) != 0u) {
+      (void)ahci_port_recover(p);
+    }
   }
   return -1;
 }

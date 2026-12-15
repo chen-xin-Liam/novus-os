@@ -57,6 +57,11 @@ static UINT32 m_ff;           /* 0xFF writes that reached the device side */
 static UINT32 m_aux_period;   /* one aux byte every N status reads: a moving mouse */
 static UINT32 m_aux_reads;
 static UINT8  m_cfg_stray;    /* device byte queued ahead of the 0x20 answer */
+/* Lock lamps: 0xED takes one parameter byte. The model latches it so a case can
+ * assert what the driver told the keyboard, not just that bytes went out. */
+static UINT8  m_led;          /* last mask the device latched */
+static int    m_ed_pending;   /* the next device byte is the 0xED parameter */
+static UINT32 m_ed;           /* 0xED commands that reached the device */
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -74,6 +79,9 @@ static void mock_reset(void) {
   m_aux_period = 0;
   m_aux_reads = 0;
   m_cfg_stray = 0;
+  m_led = 0xFFu;
+  m_ed_pending = 0;
+  m_ed = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -211,6 +219,18 @@ static void io_out8(UINT16 port, UINT8 value) {
   if (m_kbd_dead) {
     return; /* scanning off, or the port is closed under the device */
   }
+  if (m_ed_pending) {
+    m_ed_pending = 0;
+    m_led = value;           /* the parameter byte: lights the three lamps */
+    mock_reply(0xFAu, 0);
+    return;
+  }
+  if (value == 0xEDu) {
+    m_ed++;
+    m_ed_pending = 1;
+    mock_reply(0xFAu, 0);    /* and one more ACK for the parameter */
+    return;
+  }
   if (value == 0xF4u || value == 0xEEu) {
     if (m_drop_kbd_ack > 0) {
       m_drop_kbd_ack--;
@@ -235,6 +255,7 @@ void lapic_write(UINT64 base, UINT32 reg, UINT32 value) {
 }
 void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("%llx", (unsigned long long)value); }
+void kputs_dec(UINT64 value) { printf("%llu", (unsigned long long)value); }
 const nd_display_t *nd_display(void) { return &display; }
 /* nd_input.c schedules its keyboard ladder on sched_ticks(), which lives in
  * kernel/sched.c and is not part of this suite. Without this stub the file no
@@ -423,6 +444,46 @@ static void test_ps2(void) {
     nd_input_push(&event);
   }
   CHECK((g_head + 1u) % ND_EVENT_QUEUE == g_tail);
+
+  /* Numeric keypad. Set 1 sends 0x47..0x53 without the 0xE0 prefix, so these
+   * bytes are only ever the pad; the decoder used to look them up in the
+   * printable map, find nothing there and drop them. NumLock (0x45) picks
+   * between the digits and the navigation labels printed on the same keys. */
+  while (nd_input_pop(&event)) {
+    /* the queue was filled to the brim above */
+  }
+  g_num = 1;
+  g_extended = 0;
+  key_down(0x48u); /* KP8 */
+  key_down(0x52u); /* KP0 */
+  key_down(0x53u); /* KP. */
+  key_down(0x4Au); /* KP- */
+  key_down(0x4Eu); /* KP+ */
+  key_down(0x37u); /* KP* */
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '8');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '0');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '.');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '-');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '+');
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == '*');
+  CHECK(!nd_input_pop(&event));
+  key_down(0x45u); /* NumLock off: the pad becomes the navigation cluster */
+  key_down(0x47u); /* KP7 -> Home */
+  key_down(0x48u); /* KP8 -> Up */
+  key_down(0x4Bu); /* KP4 -> Left */
+  key_down(0x51u); /* KP3 -> PgDn */
+  key_down(0x53u); /* KP. -> Delete */
+  key_down(0x4Cu); /* KP5: nothing, and nothing logged as swallowed */
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == ND_KEY_HOME);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_UP);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_LEFT);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_PGDN);
+  CHECK(nd_input_pop(&event) && event.key == ND_KEY_DELETE);
+  CHECK(!nd_input_pop(&event));
+  key_down(0x45u); /* back to digits */
+  key_down(0x47u);
+  CHECK(nd_input_pop(&event) && event.key == '7');
+  CHECK(!nd_input_pop(&event));
 }
 
 /* irq_unregister() only masks a line; it keeps the vector and the flags, so a
@@ -469,6 +530,12 @@ static void test_ps2_bringup(void) {
   nd_input_init();
   CHECK(g_ps2_kbd_enable == 1u);
   CHECK(m_ae == 1u && m_f4 == 1u);
+  /* The lamps are written once the keyboard takes 0xF4: 0xED plus the mask the
+   * decoder starts from (NumLock lit, CapsLock off). Nothing in the 8042 can
+   * report the firmware's lock state, so the driver states its own instead of
+   * leaving the lamps showing a state that contradicts the next keystroke. */
+  CHECK(m_led == 0x02u && m_ed == 1u && g_led_sets == 1u);
+  CHECK(g_led_pending == 0u && g_led_mask == 0x02u);
   CHECK(m_cfg_writes >= 1u);
   CHECK(g_ps2_irq == 1u);
   CHECK(irq_query(1u, &info) == 0 && info.handlers >= 1u);
@@ -695,6 +762,67 @@ static void test_ps2_bringup(void) {
   CHECK(g_raw_head == g_raw_tail);
 }
 
+/* Lock lamps follow the keys. Nothing in the 8042 can be asked which lock is
+ * lit - the lamps belong to the keyboard - so the two states can only agree if
+ * the driver writes the mask on every change and once at bring-up. Before
+ * this the lamps kept the firmware's boot state while the decoder uppercased
+ * from its own, and a machine whose firmware boots with NumLock off showed a
+ * dark lamp over a pad that typed digits. */
+static void test_ps2_leds(void) {
+  nd_event_t event;
+
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK(m_led == 0x02u && g_led_pending == 0u); /* bring-up synced them */
+
+  /* NumLock off: the lamp goes with it. key_down() runs in the IRQ handler and
+   * only leaves a flag; the command goes out from the poll pass. */
+  key_down(0x45u);
+  CHECK(g_led_pending == 1u);
+  CHECK(m_ed == 1u);              /* nothing new from interrupt context */
+  nd_input_poll();
+  CHECK(m_led == 0x00u && g_led_mask == 0x00u && g_led_pending == 0u);
+
+  /* CapsLock: lamp on, and the next letter really is uppercase. */
+  key_down(0x3Au);
+  nd_input_poll();
+  CHECK(m_led == 0x04u && g_led_mask == 0x04u);
+  key_down(0x1Eu); /* 'a' */
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'A');
+
+  /* In sync already: no conversation, which on a real keyboard is two round
+   * trips that would otherwise be paid on every poll pass. */
+  {
+    UINT32 ed = m_ed;
+
+    nd_input_poll();
+    CHECK(m_ed == ed);
+  }
+
+  /* A keyboard that does not take 0xED is asked three times and then left
+   * alone: one refusal per poll pass would cost the rest of the session a
+   * timeout after a timeout. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();                /* the bring-up set went out and was taken */
+  m_kbd_dead = 1;
+  g_led_pending = 1u;
+  g_num = 0;                      /* differs from the lit 0x02 */
+  nd_input_poll();
+  CHECK(g_led_fails == 1u && g_led_pending == 1u && g_led_gaveup == 0u);
+  nd_input_poll();
+  nd_input_poll();
+  CHECK(g_led_fails == 3u && g_led_pending == 0u && g_led_gaveup == 1u);
+  m_kbd_dead = 0;
+  /* Giving up on the lamps must not take the key path with it. */
+  mock_reply(0x1Eu, 0);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  g_caps = 0;
+  g_num = 1;
+}
+
 static void test_input_arbitration(void) {
   nd_event_t event;
   UINT32 moves;
@@ -763,6 +891,37 @@ static void test_input_arbitration(void) {
   CHECK(!nd_input_pop(&event));
   nd_input_arbitration_stats(&moves, &keys);
   CHECK(keys == base_keys + 1u);
+
+  /* A press that arrives together with motion has to be stamped with the
+   * position that motion produced. The edge used to be committed before the
+   * sample, so the click carried the coordinates of one packet ago - on a
+   * 127 px packet that is a click on the next window. */
+  g_mx = 200;
+  g_my = 150;
+  g_buttons = 0;
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 6, 4, 1, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 206 && event.y == 154);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_DOWN &&
+        event.x == 206 && event.y == 154);
+  CHECK(!nd_input_pop(&event));
+  /* The same for a release, and with a movement sample already queued for
+   * this frame: the queued one is folded into the edge's position instead of
+   * being applied a second time afterwards. */
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -1, 1, 1, 0);
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, -2, 1, 0, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 205 && event.y == 155);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.x == 203 && event.y == 156);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_UP &&
+        event.x == 203 && event.y == 156);
+  CHECK(!nd_input_pop(&event));
+  CHECK(g_buttons == 0u);
 }
 
 static void test_serial(void) {
@@ -853,6 +1012,7 @@ int main(void) {
   test_irq();
   test_ps2();
   test_ps2_bringup();
+  test_ps2_leds();
   test_input_arbitration();
   test_serial();
   test_e1000();

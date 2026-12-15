@@ -23,4 +23,11 @@ void tls_p256_public(const UINT8 priv[32], UINT8 out[65]);
 INT32 tls_p256_shared(const UINT8 priv[32], const UINT8 peer[65],
                       UINT8 out[32]);
 
+/* Split-coordinate view of the same ECDHE primitives (RFC 8422
+ * named_curve secp256r1); callers that already hold X and Y separately use
+ * these. Returns 0 or -1. */
+INT32 tls_p256_pubkey(const UINT8 priv[32], UINT8 qx[32], UINT8 qy[32]);
+INT32 tls_p256_ecdh(const UINT8 priv[32], const UINT8 peer_x[32],
+                    const UINT8 peer_y[32], UINT8 out_x[32]);
+
 #endif /* NOVUS_TLS_P256_H */

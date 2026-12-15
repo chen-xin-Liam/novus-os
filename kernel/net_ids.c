@@ -148,6 +148,20 @@ static const net_id_t g_ids[] = {
     /* ---- Intel wireless ---- */
     {0x8086u, 0x0082u, NET_FAMILY_WIFI, "Intel Centrino Advanced-N 6205"},
     {0x8086u, 0x0085u, NET_FAMILY_WIFI, "Intel Centrino Advanced-N 6205"},
+    /* 2012 Ivy Bridge laptops ship one of these three: the ThinkPad L430's
+     * 2200 (0x0890/0x0891) and 2230 (0x0887/0x0888), and the 1000 that the
+     * low-end SKUs use. Unknown ids were reported as a bare vendor name, which
+     * made "no Wi-Fi" indistinguishable from "the card was never seen". The
+     * driver still has no 802.11 stack, so they enumerate as NODRV. */
+    {0x8086u, 0x0083u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 1000"},
+    {0x8086u, 0x0084u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 1000"},
+    {0x8086u, 0x0887u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 2230"},
+    {0x8086u, 0x0888u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 2230"},
+    {0x8086u, 0x088Fu, NET_FAMILY_WIFI, "Intel Centrino Advanced-N 6235"},
+    {0x8086u, 0x0890u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 2200"},
+    {0x8086u, 0x0891u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 2200"},
+    {0x8086u, 0x0892u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 135"},
+    {0x8086u, 0x0893u, NET_FAMILY_WIFI, "Intel Centrino Wireless-N 135"},
     {0x8086u, 0x08B1u, NET_FAMILY_WIFI, "Intel Wireless 7260"},
     {0x8086u, 0x08B2u, NET_FAMILY_WIFI, "Intel Wireless 7260"},
     {0x8086u, 0x095Au, NET_FAMILY_WIFI, "Intel Wireless 7265"},

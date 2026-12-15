@@ -240,6 +240,78 @@ int main(void) {
    * ATA disk either: the whole word is compared, not a masked subset. */
   CHECK(ahci_sig_kind(AHCI_SIG_ATA & ~1u) == AHCI_SIGK_ODD);
 
+  /* --- port recovery after a command wedged the link ------------------- */
+
+  /* A failed command used to be permanent: ahci_issue() returned -1 and every
+   * later call spun on the same stuck BSY bit until the machine rebooted. The
+   * fake register window below lets the recovery sequence be checked without
+   * an emulated HBA. */
+  {
+    UINT32 regs[AHCI_PORT_STRIDE / 4u];
+    ahci_port_t port;
+    UINT32 i;
+
+    memset(&port, 0, sizeof(port));
+    for (i = 0; i < AHCI_PORT_STRIDE / 4u; i++) {
+      regs[i] = 0;
+    }
+    /* Link trained, engine running, no CR/FR latched: the stop in the
+     * sequence completes at once instead of spinning the full timeout. */
+    regs[AHCI_PXSSTS / 4u] = 0x00000103u; /* DET=3, IPM=1 */
+    regs[AHCI_PXCMD / 4u] = AHCI_CMD_ST | AHCI_CMD_FRE;
+    port.regs = regs;
+
+    CHECK(ahci_port_recover(&port) == 0);
+    /* Engine back on, and the reset was released rather than left held. */
+    CHECK((regs[AHCI_PXCMD / 4u] & AHCI_CMD_ST) != 0u);
+    CHECK((regs[AHCI_PXCMD / 4u] & AHCI_CMD_FRE) != 0u);
+    CHECK((regs[AHCI_PXSCTL / 4u] & AHCI_SSTS_DET_MASK) == 0u);
+    /* Status latched by the failed command and by the reset is cleared. */
+    CHECK(regs[AHCI_PXIS / 4u] == 0xFFFFFFFFu);
+    CHECK(regs[AHCI_PXSERR / 4u] == 0xFFFFFFFFu);
+
+    /* Nothing trained on the link: recovery must say so and leave the engine
+     * stopped, or the next command would be handed to a dead port. */
+    memset(&port, 0, sizeof(port));
+    for (i = 0; i < AHCI_PORT_STRIDE / 4u; i++) {
+      regs[i] = 0;
+    }
+    regs[AHCI_PXCMD / 4u] = AHCI_CMD_ST | AHCI_CMD_FRE;
+    port.regs = regs;
+    CHECK(ahci_port_recover(&port) == -1);
+    CHECK((regs[AHCI_PXCMD / 4u] & AHCI_CMD_ST) == 0u);
+  }
+
+  /* End to end through ahci_issue(): BSY never drops, so the command fails -
+   * but the port must be running again when it returns, which is the whole
+   * point of the fix. */
+  {
+    UINT32 regs[AHCI_PORT_STRIDE / 4u];
+    ahci_cmd_header_t headers[32];
+    ahci_cmd_table_t table;
+    UINT8 data[512];
+    ahci_port_t *port = &ahci_ports[0];
+    UINT32 i;
+
+    memset(port, 0, sizeof(*port));
+    for (i = 0; i < AHCI_PORT_STRIDE / 4u; i++) {
+      regs[i] = 0;
+    }
+    regs[AHCI_PXSSTS / 4u] = 0x00000103u;
+    regs[AHCI_PXCMD / 4u] = AHCI_CMD_ST | AHCI_CMD_FRE;
+    regs[AHCI_PXTFD / 4u] = AHCI_TFD_BSY;
+    port->regs = regs;
+    port->headers = headers;
+    port->table = &table;
+    port->data = data;
+    port->table_phys = 0x12345000u;
+    port->data_phys = 0x23456000u;
+
+    CHECK(ahci_issue(port, AHCI_CMD_READ_DMA_EXT, 0, 1, 512, 0, 1) == -1);
+    CHECK((regs[AHCI_PXCMD / 4u] & AHCI_CMD_ST) != 0u);
+    memset(port, 0, sizeof(*port));
+  }
+
   printf("[AHCI-TEST] %u checks passed\n", (unsigned)checks);
   return 0;
 }

@@ -339,6 +339,19 @@ ng_widget_t *ng_swatch(ng_widget_t *w, nd_color_t color, int selected,
 void ng_show(ng_widget_t *w, int visible);
 void ng_set_enabled(ng_widget_t *w, int enabled);
 
+/* Fire a widget's action the way a click or Enter would, honouring the
+ * enabled flag: a disabled control never runs its action. Returns 1 when it
+ * ran. Used by the shell to launch the start menu's search match on Enter. */
+int  ng_fire(ng_widget_t *w);
+
+/* Give a text box an Enter action (what a click on a button would have
+ * fired). Enter in a box without one stays a no-op. */
+void ng_textbox_action(ng_widget_t *w, ng_action_fn fn);
+
+/* Replace a label's caption (the pointer must stay valid, like every other
+ * label string) and repaint it. */
+void ng_set_label_text(ng_widget_t *w, const char *text);
+
 /* Compute absolute rectangles from the relative layout. Call after moving
  * or resizing anything. */
 void ng_layout(void);

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from tempdir_util import CleanTempDir, make_absent
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ import ci_host
 
 class HostSuiteTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = CleanTempDir()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.scripts = self.root / "scripts"
@@ -48,7 +49,7 @@ class HostSuiteTest(unittest.TestCase):
         self.assertIn("broken", (self.out / data["results"][0]["log"]).read_text())
 
     def test_missing_required_test(self):
-        (self.scripts / ci_host.REQUIRED_PYTHON[0]).unlink()
+        self.assertTrue(make_absent(self.scripts / ci_host.REQUIRED_PYTHON[0]))
         code, data = self.run_main()
         self.assertEqual(code, 1)
         self.assertIn(ci_host.REQUIRED_PYTHON[0], data["error"])

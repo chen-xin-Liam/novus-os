@@ -592,7 +592,8 @@ APPS_BLOB_H := build/apps_blobs.h
 APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null | sort) \
                $(APPS_DIR)/Cargo.toml $(APPS_DIR)/link.ld \
                $(APPS_DIR)/.cargo/config.toml $(APPS_DIR)/build.rs \
-               $(APPS_DIR)/imgview_jpeg.c graphics/nd_jpeg.c graphics/nd_jpeg.h \
+               $(APPS_DIR)/imgview_jpeg.c $(APPS_DIR)/imgview_gif.c \
+               graphics/nd_jpeg.c graphics/nd_jpeg.h \
                graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 
 # NovusDefender is a separate no_std workspace so its host tests and C core

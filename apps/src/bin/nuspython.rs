@@ -132,14 +132,14 @@ fn run_smoke(buf: &mut [u8; 512], len: &mut u16) {
         return;
     }
 
-    /* 执行 — py_vm_exec 接受裸 bytecode buffer。
-     * compiler 输出的是一个 flat blob：[header][bc][names][varnames]
-     * header 是 bc_len(u32) + nnames(u16) + nvarnames(u16) + pad(u16) = 10 字节 */
+    /* 执行 — py_vm_exec_blob 接受整个 flat blob。
+     * compiler 输出：[header][bc][consts][names][varnames][cellnames][freenames]
+     * header 20 字节：bc_len(u32) + nconsts/nnames/nvarnames/nargs/vararg/kwarg/
+     * ncellvars/nfreevars (u16 ×8)。后两项是闭包用到的 cell / free 名字数。
+     * 以前只把裸 bc 交给 py_vm_exec，常量/名字两张表根本没进 VM。 */
     unsafe {
         let blob_ptr = code_obj as *const u8;
-        let bc_len = core::ptr::read_unaligned(blob_ptr as *const u32) as u32;
-        let bc_start = blob_ptr.add(10);
-        let rc = ffi::py_vm_exec(bc_start, bc_len, core::ptr::null_mut());
+        let rc = ffi::py_vm_exec_blob(blob_ptr, compiler.blob_len() as u32, core::ptr::null_mut());
         if rc != 0 {
             write_out(buf, len, b"[vm exec error]\n");
             return;

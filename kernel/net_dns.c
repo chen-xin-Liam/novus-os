@@ -121,6 +121,107 @@ static void dns_send(void) {
   (void)net_udp_send(g_server, NET_DNS_LOCAL_PORT, 53u, g_query, g_qlen);
 }
 
+/*
+ * Names that need no query.
+ *
+ * RFC 6761 6.5: "localhost" names the loopback interface and must be answered
+ * locally - a query for it is a round trip no DNS server is required to answer. RFC
+ * 3986 3.2.2 lets a host name end in a dot ("example.com." and "example.com"
+ * are the same host), so a dotted quad written that way is the same literal.
+ *
+ * The literal parser used to live inline in the SYS_HTTPS handler and accepted
+ * only exactly three dots that were not the last byte. "http://localhost:8099/"
+ * and "http://10.0.2.2.:8099/" therefore both went to the resolver, which on a
+ * link without a server - or with one that does not know the name - failed the
+ * request. The browser had one message for every cause ("connection failed"),
+ * so a perfectly valid address read as a broken site.
+ *
+ * `out` receives the address in the kernel's own form: bytes in memory order,
+ * first octet in the low byte (see ip_from_wire/ip_to_wire in net.c).
+ */
+int net_host_addr(const char *name, UINT32 *out) {
+  static const char loop[] = "localhost";
+  UINT32 ip = 0u, part = 0u, digits = 0u, dots = 0u, i, len;
+  int literal = 1;
+
+  if (name == (const char *)0 || out == (UINT32 *)0) {
+    return 0;
+  }
+  /* "255.255.255.255." is the longest legal spelling: 16 bytes. A byte past
+   * the NUL is never read: the loop stops at the terminator first. */
+  for (i = 0u; i < 17u; i++) {
+    char c = name[i];
+
+    if (c == '\0') {
+      break;
+    }
+    if (i == 16u) {
+      literal = 0;
+      break;
+    }
+    if (c >= '0' && c <= '9') {
+      part = part * 10u + (UINT32)(c - '0');
+      digits++;
+      if (part > 255u || digits > 3u) {
+        literal = 0;
+        break;
+      }
+    } else if (c == '.') {
+      if (digits == 0u) {
+        literal = 0; /* "1..2", or a leading dot */
+        break;
+      }
+      if (dots == 3u) {
+        /* A fourth dot is the root suffix of an already complete literal, and
+         * only the last byte may be one: "1.2.3.4." is the same host,
+         * "1.2.3.4.5" is not a literal at all. */
+        if (name[i + 1u] != '\0') {
+          literal = 0;
+        }
+        break;
+      }
+      ip |= part << (8u * dots);
+      part = 0u;
+      digits = 0u;
+      dots++;
+    } else {
+      literal = 0;
+      break;
+    }
+  }
+  if (literal && dots == 3u && digits != 0u) {
+    ip |= part << 24;
+    *out = ip;
+    return 1;
+  }
+  /* Not a literal: the other name answered without a query is "localhost",
+   * optionally root-terminated ("localhost."). Case folding is ASCII only,
+   * which is the alphabet DNS names use. */
+  len = 0u;
+  while (name[len] != '\0' && len < 32u) {
+    len++;
+  }
+  if (len == 9u || len == 10u) {
+    int same = 1;
+
+    for (i = 0u; i < 9u; i++) {
+      char c = name[i];
+
+      if (c >= 'A' && c <= 'Z') {
+        c = (char)(c + 32);
+      }
+      if (c != loop[i]) {
+        same = 0;
+      }
+    }
+    if (same && (len == 9u || name[9] == '.')) {
+      *out = 0x0100007Fu; /* 127.0.0.1 */
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int net_dns_resolve(const char *name) {
   UINT32 n;
 
@@ -457,6 +558,7 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
 void   net_dns_set_server(UINT32 ip) { (void)ip; }
 UINT32 net_dns_server(void) { return 0; }
 int    net_dns_resolve(const char *name) { (void)name; return -1; }
+int    net_host_addr(const char *name, UINT32 *out) { (void)name; (void)out; return 0; }
 int    net_dns_status(void) { return 0; }
 UINT32 net_dns_addr(void) { return 0; }
 void   net_dns_input(const UINT8 *p, UINT32 l, UINT32 s, UINT16 sp) {

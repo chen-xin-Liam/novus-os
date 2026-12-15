@@ -1,8 +1,16 @@
 /**
  * nus-python - Arena allocator (C version).
  *
- * 256 KiB static bump arena. All Py* objects live here; no malloc, no free.
- * GC reclaims by resetting the arena when safe (globals preserved).
+ * One big bump arena. All Py* objects live here; no malloc, no free.
+ *
+ * There is deliberately no "collect" path: PyObject has no size field, so a
+ * collector can neither move a live object nor know where the next one starts,
+ * which leaves "reset the whole arena" as the only thing a sweep could do —
+ * and that destroys every live object (globals, functions, strings) at once.
+ * The arena used to do exactly that at 80% and on exhaustion, and any script
+ * that allocated ~200 KiB lost the rest of its state. Now allocation either
+ * succeeds or reports failure through py_arena_oom(); the VM turns that into
+ * MemoryError. py_arena_reset() stays for a full interpreter restart only.
  *
  * Uses freestanding memcpy/memset from kernel.h.
  */
@@ -39,13 +47,19 @@ static int py_memcmp(const void *a, const void *b, uint64_t n) {
 
 /* ------------------------------------------------------------------------- */
 
-/* 256 KiB static arena — lives in .bss on EFI targets */
+/* 256 KiB static arena — lives in .bss on EFI targets, so it is part of the
+ * boot image; see PY_ARENA_BYTES for why it stays that size. */
 static uint8_t  py_arena_buf[PY_ARENA_BYTES];
 static uint32_t py_arena_used_sz;
 
 /* GC safety: these roots are preserved across a reset */
 static PyObject *arena_globals_root;
 static PyObject *arena_builtins_root;
+
+/* Set when an allocation could not be served. Sticky until the VM reports it
+ * (py_arena_clear_oom) so an allocation failure cannot be lost between the
+ * allocator and the next instruction boundary. */
+static int py_arena_oom_flag;
 
 /* Sentinel mark so we can tell whether init has run */
 static int py_arena_inited;
@@ -57,16 +71,17 @@ void py_arena_init(void) {
     py_arena_used_sz = 0;
     arena_globals_root = 0;
     arena_builtins_root = 0;
+    py_arena_oom_flag = 0;
     py_arena_inited = 1;
 }
 
 void py_arena_reset(void) {
-    /* Preserve roots (globals dict, builtins dict) if set.
-     * Simple strategy: if roots exist, we just mark used = 0 and zero
-     * everything — caller must have extracted globals/builtins and will
-     * re-place them after reset. If no roots, full clear is fine. */
+    /* Full interpreter restart only: every object in the arena is dropped and
+     * every pointer handed out before this call becomes stale. Nothing in the
+     * running-VM path may call this — see the file comment. */
     py_memset(py_arena_buf, 0, PY_ARENA_BYTES);
     py_arena_used_sz = 0;
+    py_arena_oom_flag = 0;
 }
 
 void *py_arena_alloc(uint32_t size, uint32_t align) {
@@ -79,13 +94,11 @@ void *py_arena_alloc(uint32_t size, uint32_t align) {
     uint32_t aligned = (py_arena_used_sz + mask) & ~mask;
 
     if (aligned + size > PY_ARENA_BYTES) {
-        /* Out of memory — trigger GC if possible, then return NULL */
-        py_gc_collect();
-        /* After GC, try again once; if still fails, return NULL */
-        aligned = (py_arena_used_sz + mask) & ~mask;
-        if (aligned + size > PY_ARENA_BYTES) {
-            return 0;
-        }
+        /* Out of memory. Nothing in the arena can be reclaimed safely (see the
+         * file comment), so report it and hand back NULL; callers upstream turn
+         * the sticky flag into MemoryError. */
+        py_arena_oom_flag = 1;
+        return 0;
     }
 
     void *p = py_arena_buf + aligned;
@@ -98,6 +111,9 @@ void *py_arena_alloc(uint32_t size, uint32_t align) {
 
 uint32_t py_arena_used(void) { return py_arena_used_sz; }
 uint32_t py_arena_cap(void) { return PY_ARENA_BYTES; }
+
+int py_arena_oom(void) { return py_arena_oom_flag; }
+void py_arena_clear_oom(void) { py_arena_oom_flag = 0; }
 
 /* -------------------------------------------------------------------------
  * Internal helpers used by obj.c

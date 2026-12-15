@@ -107,6 +107,138 @@ static void check_metrics(void) {
   nd_surface_destroy(&s);
 }
 
+/* Oblique text (`nd_text_slant`). The face only has an upright design, so
+ * italic is a per-row x offset: the run must lean right at the top, keep its
+ * baseline and its advances, and lose no ink. The three properties are
+ * checked separately because each one alone can be satisfied by a wrong
+ * implementation: a shifted run keeps ink but moves the baseline, a
+ * doubled-width run keeps the lean but breaks wrap, and a clipped lean
+ * loses the top of the first letter. */
+static void row_ink(const nd_surface_t *s, INT32 y, INT32 x0, INT32 x1,
+                    INT32 *lo, INT32 *hi) {
+  INT32 x;
+  *lo = -1;
+  *hi = -1;
+  for (x = x0; x < x1; x++) {
+    if (nd_get_pixel(s, x, y) != ND_RGB(0, 0, 0)) {
+      if (*lo < 0) *lo = x;
+      *hi = x;
+    }
+  }
+}
+
+static UINT32 ink_count(const nd_surface_t *s, INT32 x0, INT32 y0, INT32 w,
+                        INT32 h) {
+  UINT32 n = 0;
+  INT32  x, y;
+  for (y = y0; y < y0 + h; y++)
+    for (x = x0; x < x0 + w; x++)
+      if (nd_get_pixel(s, x, y) != ND_RGB(0, 0, 0)) n++;
+  return n;
+}
+
+static void check_oblique_text(void) {
+  nd_surface_t s;
+  UINT32 upright[64 * 32];
+  UINT32 ink_u, ink_i;
+  INT32  fy, ly, lo_u, hi_u, lo_i, hi_i, y;
+  const INT32 ox = 4, oy = 4;
+
+  REQUIRE(nd_surface_create(&s, 64, 32) == 0);
+  /* 1. slant = 0 is exactly the upright drawing, byte for byte. A client
+   *    that sends the flag cleared must not see a different face. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1);
+  memcpy(upright, s.px, sizeof(upright));
+
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 0);
+  REQUIRE(memcmp(upright, s.px, sizeof(upright)) == 0);
+
+  /* Where the upright glyph starts: the cell has a margin above the cap
+   * height, so the first *inked* row is used rather than row 0. */
+  fy = -1;
+  for (y = oy; y < oy + 16 && fy < 0; y++) {
+    row_ink(&s, y, ox, ox + 32, &lo_u, &hi_u);
+    if (lo_u >= 0) fy = y;
+  }
+  REQUIRE(fy >= 0);
+  ink_u = ink_count(&s, ox, oy, 32, 16);
+
+  /* 2. The leaned run really leans: the same row moves right. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 1);
+  ink_i = ink_count(&s, ox, oy, 32, 16);
+  row_ink(&s, fy, ox, ox + 32, &lo_i, &hi_i);
+  REQUIRE(lo_i > lo_u);
+  REQUIRE(hi_i > hi_u);
+  /* ...and it leans far enough to be worth having: a one pixel offset reads
+   *    as the upright face in a screenshot, so require a real step. */
+  REQUIRE(lo_i >= lo_u + 2);
+
+  /* 3. The baseline stays put: "l" reaches the bottom of the cell, and the
+   *    last inked row must be the same row at the same place - a shift that
+   *    moved every row would have moved this one too. */
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text(&s, ox, oy, "l", ND_RGB(255, 255, 255), 1);
+  ly = -1;
+  for (y = oy + 15; y >= oy; y--) {
+    row_ink(&s, y, ox, ox + 32, &lo_u, &hi_u);
+    if (lo_u >= 0) {
+      ly = y;
+      break;
+    }
+  }
+  REQUIRE(ly >= 0);
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text_slant(&s, ox, oy, "l", ND_RGB(255, 255, 255), 1, 1);
+  row_ink(&s, ly, ox, ox + 32, &lo_i, &hi_i);
+  REQUIRE(lo_i == lo_u);
+  REQUIRE(hi_i == hi_u);
+
+  /* 4. Nothing is lost: a lean repaints the same coverage a pixel over, so
+   *    the ink count must stay within a sliver of the upright run. */
+  REQUIRE(ink_i + 8u >= ink_u);
+  REQUIRE(ink_i <= ink_u + 8u);
+
+  /* 5. The lean never runs past the overhang the WM books for it
+   *    (`height / ND_TEXT_SLANT_ROWS + 1`): at most (rows - 1) /
+   *    ND_TEXT_SLANT_ROWS pixels further right than the upright glyph
+   *    reaches, whatever face is loaded. A bigger shift gets clipped by the
+   *    damage rectangle on a partial repaint. */
+  {
+    INT32 hi_max = -1;
+
+    nd_clear(&s, ND_RGB(0, 0, 0));
+    nd_text(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1);
+    for (y = oy; y < oy + 16; y++) {
+      INT32 lo;
+      INT32 hi;
+      row_ink(&s, y, ox, ox + 40, &lo, &hi);
+      if (hi > hi_max) hi_max = hi;
+    }
+    REQUIRE(hi_max >= 0);
+    nd_clear(&s, ND_RGB(0, 0, 0));
+    nd_text_slant(&s, ox, oy, "T", ND_RGB(255, 255, 255), 1, 1);
+    hi_i = -1;
+    for (y = oy; y < oy + 16; y++) {
+      INT32 lo;
+      INT32 hi;
+      row_ink(&s, y, ox, ox + 40, &lo, &hi);
+      if (hi > hi_i) hi_i = hi;
+    }
+    REQUIRE(hi_i >= 0);
+    REQUIRE(hi_i <= hi_max + (INT32)(ND_CJK_H - 1u) / (INT32)ND_TEXT_SLANT_ROWS);
+  }
+
+  /* 6. Metrics are untouched: an italic page wraps exactly like an upright
+   *    one, or every already-rendered page would re-flow. */
+  REQUIRE(nd_text_width("italic", 1) == 6 * 6);
+  REQUIRE(nd_text_width("T", 1) == 6);
+
+  nd_surface_destroy(&s);
+}
+
 static void check_icons(nd_surface_t *s) {
   UINT32 kind;
   for (kind = NG_ICON_FILES; kind <= NG_ICON_VOLUME; kind++) {
@@ -139,6 +271,219 @@ static void check_placeholder_bounds(nd_surface_t *s) {
   for (y = 54; y < 68; y++)
     for (x = 20; x < 220; x++)
       REQUIRE(nd_get_pixel(s, x, y) == background);
+  ng_shutdown();
+}
+
+/* A committed pinyin character is a multi-byte codepoint inserted at the
+ * caret, and the caret is often at offset 0 (an empty search box). The old
+ * shift loop read `buf[i - len]` while `i > off`, so for off < len the
+ * unsigned source index wrapped to 0xFFFFFFFF and the read landed four
+ * gigabytes above the buffer: the kernel took a #PF the first time a user
+ * pressed Enter on a composition. */
+static void check_multibyte_insert(nd_surface_t *s) {
+  char text[8] = "";
+  ng_ctx_t *ctx = ng_init(s);
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 20, 20, 200, 34),
+                    text, sizeof(text), 0);
+  ng_layout();
+  REQUIRE(edit->u.edit.len == 0u);
+  REQUIRE(ng_edit_insert_cp(edit, 0x6587u) == 1); /* 文 */
+  REQUIRE(edit->u.edit.len == 3u);
+  REQUIRE(strcmp(text, "\xE6\x96\x87") == 0);
+  /* Same codepoint again, but at the head of the buffer. */
+  edit->u.edit.cursor = 0;
+  REQUIRE(ng_edit_insert_cp(edit, 0x4E2Du) == 1); /* 中 */
+  REQUIRE(edit->u.edit.len == 6u);
+  REQUIRE(edit->u.edit.cursor == 3u);
+  REQUIRE(strcmp(text, "\xE4\xB8\xAD\xE6\x96\x87") == 0);
+  /* Capacity guard still refuses the third character (6 + 3 + 1 > 8). */
+  REQUIRE(ng_edit_insert_cp(edit, 0x4E2Du) == 0);
+  REQUIRE(edit->u.edit.len == 6u);
+  ng_shutdown();
+}
+
+/* Enter on a text box runs the action it was given - that is how the start
+ * menu's search box launches the match it found - and a disabled box takes no
+ * keys at all: neither an edit nor an Enter action may slip through a control
+ * the user sees greyed out. */
+static int g_fire_count;
+
+static void count_action(ng_ctx_t *ctx, ng_widget_t *w) {
+  (void)ctx;
+  (void)w;
+  g_fire_count++;
+}
+
+static void check_textbox_enter_action(nd_surface_t *s) {
+  char        text[8] = "abc";
+  nd_event_t  ev;
+  ng_ctx_t   *ctx = ng_init(s);
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  g_fire_count = 0;
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 20, 20, 200, 34),
+                    text, sizeof(text), 0);
+  ng_textbox_action(edit, count_action);
+  ng_layout();
+  ng_focus_set(edit);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_KEY;
+  ev.key = ND_KEY_ENTER;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);
+
+  ng_set_enabled(edit, 0);
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);           /* disabled: Enter runs nothing */
+  /* A digit, not a letter: in pinyin mode a letter would start a composition
+   * and be consumed by the IME instead of reaching the box. */
+  ev.key = '1';
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.len == 3u);      /* disabled: no character lands */
+  REQUIRE(strcmp(text, "abc") == 0);
+
+  ng_set_enabled(edit, 1);
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.len == 4u);
+  REQUIRE(strcmp(text, "abc1") == 0);
+  ng_shutdown();
+}
+
+/* The middle button is not the left button.
+ *
+ * Every press used to land in the left-button path: the widget under the
+ * pointer was pressed, a text box moved its caret to the click point, and the
+ * matching release fired the action. A middle click on a dock icon therefore
+ * launched the app, exactly like a left click, and on a launcher tile it
+ * launched one too. Windows leaves the middle button alone on a control; this
+ * asserts the shell does the same and that the left button still works. */
+static void check_middle_button_inert(nd_surface_t *s) {
+  static char  text[8] = "abc";
+  nd_event_t   ev;
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *btn;
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  g_fire_count = 0;
+  btn = ng_button(ng_create(ctx->root, NG_BUTTON, 40, 40, 160, 36), "OK",
+                  count_action);
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 40, 120, 200, 34),
+                    text, sizeof(text), 0);
+  REQUIRE(btn != NULL && edit != NULL);
+  ng_layout();
+
+  memset(&ev, 0, sizeof(ev));
+  ev.button = ND_BUTTON_MIDDLE;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_PRESSED) == 0u); /* never pressed */
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 0);                  /* and never fired */
+
+  /* A middle click at the right end of a text box must not drag the caret
+   * there: that is what made a middle click look like a left one. The caret
+   * starts at the head, so any move to the end is the bug. */
+  edit->u.edit.cursor = 0;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ev.x = edit->abs.x + edit->abs.w - 4;
+  ev.y = edit->abs.y + edit->abs.h / 2;
+  ng_dispatch(&ev);
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(edit->u.edit.cursor == 0u);
+
+  /* The left button still presses and fires. */
+  ev.button = ND_BUTTON_LEFT;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ev.type = ND_EV_MOUSE_DOWN;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_PRESSED) != 0u);
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+  REQUIRE(g_fire_count == 1);
+  ng_shutdown();
+}
+
+/* Darkest ink inside a widget's box, ignoring the background. */
+static UINT32 ink_min_luma(nd_surface_t *s, ng_widget_t *w, nd_color_t bg) {
+  INT32  x, y;
+  UINT32 best = 255u;
+
+  for (y = w->abs.y; y < w->abs.y + w->abs.h; y++) {
+    for (x = w->abs.x; x < w->abs.x + w->abs.w; x++) {
+      UINT32 c = nd_get_pixel(s, x, y);
+      UINT32 l;
+
+      if (c == bg) {
+        continue;
+      }
+      l = (ND_RED(c) + ND_GREEN(c) + ND_BLUE(c)) / 3u;
+      if (l < best) {
+        best = l;
+      }
+    }
+  }
+  return best;
+}
+
+/* The launcher dims every entry with ng_set_enabled() while the search box
+ * holds a query, and button_fire() refuses to launch a disabled one. The tile
+ * branch of draw_button() never consulted that flag: an app that did not
+ * match the query kept full-contrast ink and its pointer wash, so it looked
+ * live and clicking it did nothing. Both tile backgrounds are covered here -
+ * the panel tiles of the start menu, and the photo tiles that sample their
+ * own ink. */
+static void check_tile_disabled_ink(nd_surface_t *s) {
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *tile;
+  const nd_color_t bg = ND_RGB(255, 255, 255);
+  UINT32 on;
+  UINT32 off;
+
+  REQUIRE(ctx != NULL);
+  tile = ng_button_icon(ng_create(ctx->root, NG_BUTTON, 10, 10, 136, 100),
+                        "Files", NG_ICON_FILES, 0);
+  REQUIRE(tile != NULL);
+  ng_layout();
+  nd_clear(s, bg);
+  draw_button(tile);
+  on = ink_min_luma(s, tile, bg);
+  REQUIRE(on < 90u); /* enabled: the theme's text ink */
+  ng_set_enabled(tile, 0);
+  nd_clear(s, bg);
+  draw_button(tile);
+  off = ink_min_luma(s, tile, bg);
+  REQUIRE(off > on + 40u); /* disabled: text_dim, visibly lighter */
+  /* The light theme's dim ink is 0x5F6368 (luma 99), so the bar is "clearly
+   * above the enabled ink", not "above a made-up grey". */
+  REQUIRE(off >= 90u);
+
+  /* Same tile standing on the photo. Its ink is sampled from the wallpaper
+   * under it, so it is near black on a light one and near white on a dark
+   * one - either way, a disabled tile must leave that extreme for a mid grey
+   * that clears both. */
+  ng_set_enabled(tile, 1);
+  ng_set_paper_ink(tile, 1);
+  nd_clear(s, bg);
+  draw_button(tile);
+  on = ink_min_luma(s, tile, bg);
+  REQUIRE(on < 60u || on > 200u);
+  ng_set_enabled(tile, 0);
+  nd_clear(s, bg);
+  draw_button(tile);
+  off = ink_min_luma(s, tile, bg);
+  REQUIRE(off >= 130u && off <= 190u);
+  REQUIRE(on + 40u < off || off + 40u < on);
   ng_shutdown();
 }
 
@@ -326,10 +671,15 @@ int main(int argc, char **argv) {
   REQUIRE(ng_ctx_get() == NULL);
   REQUIRE(head == tail);
   check_metrics();
+  check_oblique_text();
   check_font_without_live_root();
   REQUIRE(nd_surface_create(&surface, 1024, 768) == 0);
   check_icons(&surface);
   check_placeholder_bounds(&surface);
+  check_multibyte_insert(&surface);
+  check_textbox_enter_action(&surface);
+  check_middle_button_inert(&surface);
+  check_tile_disabled_ink(&surface);
   check_repaints(&surface);
   check_wallpaper();
   nd_surface_destroy(&surface);

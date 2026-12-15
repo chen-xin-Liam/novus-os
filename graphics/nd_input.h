@@ -114,6 +114,12 @@ void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons);
 void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
                              int absolute);
 
+/* Queue a wheel notch aimed at the cursor (negative = towards the user).
+ * The event carries the cursor position, because the WM delivers a notch to
+ * the window under the pointer; the old producers queued a zeroed event and
+ * every notch went to the desktop at (0,0). */
+void nd_input_feed_wheel(UINT8 src, INT32 notches);
+
 /* Source-aware key feed. Two sources reporting the same key in one frame
  * produce one event; one source repeating a key keeps its old behaviour. */
 void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods);

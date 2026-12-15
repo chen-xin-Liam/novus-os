@@ -36,6 +36,8 @@ task_t *prog_spawn_user(const char *name, const vm_space_t *space,
   kputs_hex((UINT64)uid);
   kputs(" pid=");
   kputs_hex(t->pid);
+  kputs(" ppid=");
+  kputs_hex(t->ppid);
   kputs("\n");
   return t;
 }

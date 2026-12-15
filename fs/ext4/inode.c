@@ -42,6 +42,15 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
     return -1;
   }
   p = g_blk + within;
+  /* metadata_csum: a record whose two halves come from different versions
+   * still parses - i_size from before a write, i_block from after it - and
+   * the caller would then map blocks the file does not own. The checksum is
+   * the only thing that can tell; a virgin slot is let through (see
+   * ext4_csum_inode_ok()). */
+  if (!ext4_csum_inode_ok(fs, ino, p)) {
+    kputs("[EXT4] inode checksum mismatch; read refused\n");
+    return -1;
+  }
   memset(out, 0, sizeof(*out));
   out->mode = ext4_rd16(p + 0x00);
   out->gen = ext4_rd32(p + 0x64);
@@ -123,8 +132,8 @@ int ext4_extents_on(ext4_fs_t *fs);
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
  * error. */
-int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
-                    UINT64 *phys) {
+int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                    UINT32 lblk, UINT64 *phys) {
   /* The walk starts in the inode's own 60 bytes and continues in a whole
    * block for every index step. Copying a child into a 60-byte buffer used to
    * truncate a leaf to its first four extents, so the fifth run of a promoted
@@ -192,6 +201,12 @@ int ext4_map_block(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
         if (ext4_blk_read(fs, child, g_blk) != 0) {
           return -1;
         }
+        /* An index node is a file block like any other: a torn one points at
+         * extents the file never had. */
+        if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk)) {
+          kputs("[EXT4] extent block checksum mismatch; read refused\n");
+          return -1;
+        }
         node = g_blk;
       }
     }
@@ -240,8 +255,6 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
   UINT8 root[60];
   UINT32 depth;
   UINT32 entries;
-
-  (void)ino;
 
   memcpy(root, in->i_block, sizeof(root));
   if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
@@ -338,6 +351,12 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
       leaf_block = ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
     }
     if (ext4_blk_read(fs, leaf_block, g_blk) != 0) {
+      return -1;
+    }
+    /* Inserting into a torn leaf and stamping it would make its garbage runs
+     * permanent, which is the same rule the directory create path follows. */
+    if (!ext4_csum_extent_block_ok(fs, ino, in->gen, g_blk)) {
+      kputs("[EXT4] extent block checksum mismatch; write refused\n");
       return -1;
     }
     if (ext4_leaf_insert(g_blk, lblk, len, phys,
@@ -486,7 +505,7 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, &in, lblk, &phys);
+    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
     if (rc < 0) {
       return -1;
     }
@@ -552,7 +571,7 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, &in, lblk, &phys);
+    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
     if (rc < 0) {
       return -1;
     }

@@ -35,6 +35,8 @@ typedef struct {
     UINT8 client_random[32];
     UINT8 server_random[32];
     UINT8 priv[32], pub[32];      /* X25519 key pair */
+    UINT8 priv256[32];            /* P-256 ECDHE scalar (secp256r1) */
+    UINT8 pub256[65];             /* 0x04 || X || Y, sent when the peer picks P-256 */
     UINT16 suite;
     UINT32 key_len;              /* 16 (AES-128) or 32 (ChaCha20) */
     UINT32 iv_len;               /* 4 (GCM) or 12 (ChaCha20, RFC 7905) */

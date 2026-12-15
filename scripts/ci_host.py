@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,12 +28,43 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # A directory block caught mid-write: the tail metadata_csum stamps on it
+    # is the only thing that tells a mixture of two versions from one of them.
+    "ext4-dir-torn-selftest.sh",
+    # The superblock and each group descriptor carry a crc32c on a
+    # metadata_csum volume; this is the mount path checking them instead of
+    # letting a half-written descriptor point the allocator at another group.
+    "ext4-meta-csum-selftest.sh",
+    # The same read-side rule for the two records the block map runs on: the
+    # inode (size + extent root) and every extent tree node.
+    "ext4-inode-csum-selftest.sh",
+    # The last of the four metadata checksums: the block and inode bitmaps,
+    # whose values live in the group descriptor. The bits are what the
+    # allocator trusts, so a mixture of two versions hands out a block that
+    # already has an owner.
+    "ext4-bitmap-csum-selftest.sh",
+    # The record chain itself: rec_len against name_len, on volumes that have
+    # no checksum tail to lean on. An over-long name in a short record reads
+    # past the block and makes the insert path subtract a bigger number from a
+    # smaller one, i.e. write outside the block.
+    "ext4-dirent-geom-selftest.sh",
+    # sync() on a real disk is only durable after a cache flush. These two run
+    # the save path against a volatile write-back cache and cut power, which is
+    # the one thing a memory image cannot model.
+    "ext4-durable-selftest.sh", "ntfs-durable-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
-    "novu-bank-selftest.sh", "novusfs-sparse-selftest.sh",
+    "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
+    "novu-bank-selftest.sh", "novu-queue-selftest.sh",
+    "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
     "novusfs-rename-dup-selftest.sh",
+    # These four were written early and then never registered, so they never
+    # ran: fullvol and rename had been failing on the "+2 blocks of slack" in
+    # write_has_room (see fs/novusfs/novusfs.c) for as long as it existed.
+    "novusfs-fullvol-selftest.sh", "novusfs-rename-selftest.sh",
+    "novusfs-dirscale-selftest.sh", "novusfs-mount-selftest.sh",
     "fat-name-selftest.sh", "fat-lfn-selftest.sh", "ntfs-name-selftest.sh",
     "ntfs-index-selftest.sh", "ntfs-free-selftest.sh",
     "ntfs-rename-selftest.sh", "ntfs-io-selftest.sh",
@@ -50,17 +82,50 @@ OPTIONAL_SHELL = (
     "vfs-dotleaf-selftest.sh",
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
+    "browser-charset-selftest.sh",
     "browser-chunk-selftest.sh",
+    "browser-cookie-selftest.sh",
+    "browser-head-selftest.sh",
+    "browser-html-selftest.sh",
+    "browser-inflate-selftest.sh",
+    "browser-list-selftest.sh",
+    "browser-ua-selftest.sh",
+    "browser-rule-selftest.sh",
+    "browser-align-selftest.sh",
+    "browser-refresh-selftest.sh",
+    "browser-tag-selftest.sh",
+    "nuspy-parse-selftest.sh",
+    "nuspy-exec-selftest.sh",
     "browser-url-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
+    "p256-ecdh-selftest.sh",
+    "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",
+    "imgview-fit-selftest.sh",
+    "imgview-orient-selftest.sh",
+    "imgview-gif-selftest.sh",
+    "openwith-selftest.sh",
+    "pathbar-selftest.sh",
+    "listview-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
     "check_rootfs_iso_system_test.py", "check_rootfs_iso_boot_type_test.py",
 )
+
+
+def host_bash() -> str:
+    """The bash the shell cases are run with.
+
+    A bare "bash" is not enough on Windows: the name is also an App Execution
+    alias that starts WSL, and a machine without a distro gets a stub that
+    exits 1 before it runs anything. Resolving the real interpreter from PATH
+    (MSYS bash here) keeps every case from "failing" for the launcher's sake.
+    """
+    found = shutil.which("bash")
+    return found if found else "bash"
 
 
 def suite(root: Path) -> list[tuple[str, list[str]]]:
@@ -71,7 +136,8 @@ def suite(root: Path) -> list[tuple[str, list[str]]]:
         raise RuntimeError("missing required host tests: " + ", ".join(missing))
     names = REQUIRED_SHELL + tuple(name for name in OPTIONAL_SHELL
                                    if (scripts / name).is_file())
-    return [(name, ["bash", f"scripts/{name}"]) for name in names] + [
+    bash = host_bash()
+    return [(name, [bash, f"scripts/{name}"]) for name in names] + [
         ("python-unittest", [sys.executable, "-m", "unittest", "discover",
                              "-s", "scripts", "-p", "*_test.py"]),
     ]

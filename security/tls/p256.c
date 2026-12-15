@@ -372,6 +372,18 @@ INT32 tls_p256_ecdsa_verify(const UINT8 qx_be[32], const UINT8 qy_be[32],
     return cmp4(rx.v, r) == 0 ? 0 : -1;
 }
 
+/* ---- ECDHE (RFC 8422) ----------------------------------------------------
+ *
+ * The ClientHello offered x25519 and nothing else. A peer whose TLS stack
+ * predates X25519 - an OpenSSL 1.0.x edge, which is exactly the kind that also
+ * refuses TLS 1.3 with a protocol_version alert - then had no group in common
+ * and answered with a handshake_failure alert before sending any ServerHello.
+ * tls_p256_public/shared implement P-256 key generation and the ECDH shared
+ * secret (the x coordinate of d*Q, which is what RFC 8422 puts in the
+ * pre-master secret). tls_p256_pubkey/ecdh are the split-coordinate wrappers
+ * the TLS 1.2 client and the host test vectors already call.
+ */
+
 void tls_p256_public(const UINT8 priv[32], UINT8 out[65]) {
     UINT64 k[4];
     fe_t gx, gy, ax, ay;
@@ -430,4 +442,34 @@ INT32 tls_p256_shared(const UINT8 priv[32], const UINT8 peer[65],
     if (inf) return -1;
     to_be4(ax.v, out);
     return 0;
+}
+
+INT32 tls_p256_pubkey(const UINT8 priv_be[32], UINT8 qx_be[32], UINT8 qy_be[32]) {
+    UINT64 k[4];
+    UINT8 pt[65];
+    int i, zero = 1;
+
+    /* The split view refuses the scalars a caller could hand it by mistake;
+     * tls_p256_public folds them for its own random-scalar use. */
+    load_consts();
+    be4(priv_be, k);
+    if ((k[0] | k[1] | k[2] | k[3]) == 0u) return -1;
+    if (cmp4(k, NG) >= 0) return -1;
+    tls_p256_public(priv_be, pt);
+    for (i = 1; i < 65; i++) if (pt[i] != 0u) { zero = 0; break; }
+    if (zero) return -1;
+    for (i = 0; i < 32; i++) qx_be[i] = pt[1 + i];
+    for (i = 0; i < 32; i++) qy_be[i] = pt[33 + i];
+    return 0;
+}
+
+INT32 tls_p256_ecdh(const UINT8 priv_be[32], const UINT8 peer_x_be[32],
+                    const UINT8 peer_y_be[32], UINT8 out_x_be[32]) {
+    UINT8 pt[65];
+    int i;
+
+    pt[0] = 0x04u;
+    for (i = 0; i < 32; i++) pt[1 + i] = peer_x_be[i];
+    for (i = 0; i < 32; i++) pt[33 + i] = peer_y_be[i];
+    return tls_p256_shared(priv_be, pt, out_x_be);
 }

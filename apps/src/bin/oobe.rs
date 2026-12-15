@@ -621,6 +621,11 @@ pub extern "C" fn _start() -> ! {
                     }
                     draw(&mut win, &st);
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        draw(&mut win, &st);
+                    }
+                }
                 _ => {}
             }
         }

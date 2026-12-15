@@ -196,8 +196,13 @@ typedef struct __attribute__((packed)) {
     UINT64 range_start;
     UINT32 range_len;
     UINT32 response_cap;
+    /* Value for a `Cookie:` request header, "" for none. Dynamic pages hand
+     * out a session id in Set-Cookie and expect it back on every later
+     * request; without this field the client is a new visitor on every page
+     * (PHP session_start(), any login form). */
+    char   cookie[192];
 } user_https_req_t;
-_Static_assert(sizeof(user_https_req_t) == 340u, "https req ABI drift");
+_Static_assert(sizeof(user_https_req_t) == 532u, "https req ABI drift");
 
 /* ---- service state (returned by NOVU_OP_STATUS) ---- */
 #define NOVU_SVC_IDLE      0u

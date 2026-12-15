@@ -613,6 +613,11 @@ void ng_show(ng_widget_t *w, int visible) {
   } else {
     w->flags &= ~NG_WF_VISIBLE;
     if (widget_contains(w, g_ctx.focus)) {
+      /* The caret is about to disappear: the candidate window is painted
+       * outside this widget, so nothing would ever repaint those pixels -
+       * closing the start menu with pinyin still composing left the popup
+       * floating over the desktop. */
+      nd_ime_cancel();
       g_ctx.focus = 0;
     }
     if (widget_contains(w, g_ctx.hover)) {
@@ -665,11 +670,39 @@ void ng_set_enabled(ng_widget_t *w, int enabled) {
   ng_damage_widget(w);
 }
 
+int ng_fire(ng_widget_t *w) {
+  if (w == 0 || (w->flags & NG_WF_ENABLED) == 0u || w->on_action == 0) {
+    return 0;
+  }
+  w->on_action(&g_ctx, w);
+  return 1;
+}
+
+void ng_textbox_action(ng_widget_t *w, ng_action_fn fn) {
+  if (w != 0) {
+    w->on_action = fn;
+  }
+}
+
+void ng_set_label_text(ng_widget_t *w, const char *text) {
+  if (w == 0 || text == 0 || w->u.label.text == text) {
+    return;
+  }
+  w->u.label.text = text;
+  ng_damage_widget(w);
+}
+
 void ng_focus_set(ng_widget_t *w) {
   if (g_ctx.focus == w) {
     return;
   }
   if (g_ctx.focus != 0) {
+    /* Moving the keyboard off a text box ends its composition, and the popup
+     * it drew has to go with it - a click on another control used to leave
+     * the candidate window on screen with nothing left to redraw. */
+    if (g_ctx.focus->type == NG_TEXTBOX) {
+      nd_ime_cancel();
+    }
     g_ctx.focus->state &= ~NG_ST_FOCUS;
     ng_damage_widget(g_ctx.focus);
   }
@@ -800,6 +833,13 @@ static void draw_button(ng_widget_t *w) {
   if (w->u.button.icon != 0u) {
     UINT8 hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
     UINT8 pressed = (UINT8)((w->state & NG_ST_PRESSED) != 0u);
+    /* A tile the shell has filtered out must read as filtered out. The
+     * launcher dims every entry with ng_set_enabled() while the search box
+     * holds a query, and button_fire() refuses to launch a disabled one -
+     * but this tile path never consulted the flag, so an app that did not
+     * match the query kept full-contrast ink and, worse, the pointer wash:
+     * it looked live, and clicking it did nothing at all. */
+    UINT8 disabled = (UINT8)((w->flags & NG_WF_ENABLED) == 0u);
     /* One caption size for every tile: a CJK glyph is 32 px at 2x, so a
      * five-character name would need 160 px and still be clipped at 1280.
      * Small captions under a 24 px icon also keep the column uniform. */
@@ -821,6 +861,18 @@ static void draw_button(ng_widget_t *w) {
       ink = light ? ND_RGB(24, 32, 44) : ND_RGB(255, 255, 255);
       plate = light ? ND_ARGB(pressed ? 235u : 200u, 255, 255, 255)
                     : ND_ARGB(pressed ? 185u : 150u, 12, 20, 32);
+      if (disabled != 0u) {
+        /* Mid grey clears both wallpapers: the sampled ink is either near
+         * black or near white, and dimming towards the wrong end of that
+         * pair would either vanish into the photo or look untouched. */
+        ink = light ? ND_RGB(0x8C, 0x95, 0xA3) : ND_RGB(0x9A, 0xA4, 0xB4);
+      }
+    } else if (disabled != 0u) {
+      ink = t->text_dim;
+    }
+    if (disabled != 0u) {
+      hot = 0u;
+      pressed = 0u;
     }
 
     if (hot) {
@@ -980,8 +1032,15 @@ int ng_edit_insert_cp(ng_widget_t *w, UINT32 cp) {
     return 0;
   }
   off = w->u.edit.cursor;
-  for (i = w->u.edit.len + len; i > off; i--) {
-    w->u.edit.buf[i] = w->u.edit.buf[i - len];
+  /* Shift the tail [off, len) right by `len`. Walking the *source* down keeps
+   * the index a plain byte offset; the earlier form read `buf[i - len]` while
+   * `i > off`, so inserting a multi-byte codepoint at the start (off < len)
+   * walked `i` below `len`, the unsigned subtraction wrapped to 0xFFFFFFFF
+   * and the read landed four gigabytes above the buffer - a kernel #PF on
+   * the first committed pinyin character. */
+  for (i = w->u.edit.len; i > off; ) {
+    i--;
+    w->u.edit.buf[i + len] = w->u.edit.buf[i];
   }
   for (i = 0; i < len; i++) {
     w->u.edit.buf[off + i] = (char)enc[i];
@@ -1046,6 +1105,20 @@ static void draw_textbox(ng_widget_t *w) {
   if (w->u.edit.len == 0u && w->u.edit.placeholder != 0) {
     nd_text_limit(s, tx, ty, w->u.edit.placeholder, max_px, t->text_dim,
                   NG_TEXT_SCALE);
+    /* An empty box still has a caret, at the text start, and the composing
+     * window is anchored to it. Returning here without recording the caret
+     * left ng_focus_caret() false, so nd_ime_draw() bailed out and pinyin
+     * typed into a freshly clicked box showed neither the letters nor the
+     * candidates until something had already been committed. */
+    if ((w->state & NG_ST_FOCUS) != 0u) {
+      INT32 cx = tx + 3;
+
+      nd_fill_rect(s, nd_rect(cx, ty - 1, 2, (INT32)cell + 2), t->accent);
+      g_caret = nd_rect(cx, ty, 2, (INT32)cell);
+      g_caret_ok = 1;
+    } else if (g_ctx.focus == w) {
+      g_caret_ok = 0;
+    }
     return;
   }
 
@@ -1870,9 +1943,7 @@ static void slider_set_from_x(ng_widget_t *w, INT32 x) {
 }
 
 static void button_fire(ng_widget_t *w) {
-  if ((w->flags & NG_WF_ENABLED) != 0u && w->on_action != 0) {
-    w->on_action(&g_ctx, w);
-  }
+  (void)ng_fire(w);
 }
 
 static void checkbox_toggle(ng_widget_t *w) {
@@ -2121,6 +2192,11 @@ static void key_dispatch(const nd_event_t *ev) {
     }
     break;
   case NG_TEXTBOX:
+    /* A disabled box takes no keystrokes at all: it must not edit its text
+     * behind a greyed-out control, and Enter on it must not run an action. */
+    if ((w->flags & NG_WF_ENABLED) == 0u) {
+      return;
+    }
     /* Ctrl+Space toggles Chinese (pinyin) / Latin passthrough. The IME
      * hands a key back only when it is idle and the key is not a Latin
      * letter in Chinese mode, or when Latin mode is active. */
@@ -2346,6 +2422,16 @@ void ng_dispatch(const nd_event_t *ev) {
       g_ctx.buttons |= ev->button;
       return;
     }
+    /* Only the left button operates a widget. This used to fall straight
+     * through into the left path, so the middle button pressed whatever sat
+     * under the pointer - dock icon, launcher tile, checkbox, text box - and
+     * the matching release fired it, with a middle click on a text box
+     * moving its caret to the click point. Windows leaves the middle button
+     * alone on a control, and the shell has nothing to do with it either. */
+    if ((ev->button & ND_BUTTON_LEFT) == 0u) {
+      g_ctx.buttons |= ev->button;
+      return;
+    }
     w = hit_test(ev->x, ev->y);
     /* A press that follows a lost release must not be judged against the
      * previous widget. The old capture was cleared on the release, so a
@@ -2457,7 +2543,11 @@ void ng_dispatch(const nd_event_t *ev) {
     if (menu_dispatch(ev)) {
       return;
     }
-    if ((ev->button & ND_BUTTON_RIGHT) != 0u) {
+    if ((ev->button & ND_BUTTON_LEFT) == 0u) {
+      /* The right button opens the shell's context menu and the middle
+       * button is inert: neither owns the press-capture the left path
+       * clears, and a middle release must not fire the button a left press
+       * left behind. */
       g_ctx.buttons &= (UINT8)~ev->button;
       return;
     }

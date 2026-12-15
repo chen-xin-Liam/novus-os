@@ -876,6 +876,12 @@ typedef struct {
 static menu_entry_t g_menu_entries[MENU_SEARCH_MAX];
 static UINT32       g_menu_entry_n;
 static char         g_menu_query_seen[48];
+/* The box and the "已固定" caption: Enter in the box launches the first
+ * match, and the caption says so when the query matches nothing - the grid
+ * stays in place (greyed) either way, so without that line an all-grey card
+ * reads as "the launcher lost my apps" rather than "nothing matched". */
+static ng_widget_t *g_search_box;
+static ng_widget_t *g_menu_section;
 
 static void menu_entry_add(ng_widget_t *w, const char *name,
                            const char *name_en) {
@@ -925,8 +931,43 @@ static int text_has(const char *hay, const char *needle) {
 /* Apply the box's text to the entries, but only when it actually changed: this
  * runs from the idle hook, and ng_set_enabled() damages a widget on every
  * call. */
+static void menu_section_refresh(UINT32 matches) {
+  if (g_menu_section == 0) {
+    return;
+  }
+  if (g_search[0] != '\0' && matches == 0u) {
+    ng_set_label_text(g_menu_section, ND_L("没有匹配的应用", "No matching apps"));
+  } else {
+    ng_set_label_text(g_menu_section, ND_L("已固定", "Pinned"));
+  }
+}
+
+/* Enter in the search box launches what the query matched - the click a user
+ * would have made on that tile, without moving the pointer. The tile's own
+ * action closes the card through launch(). */
+static void on_menu_search_enter(ng_ctx_t *ctx, ng_widget_t *w) {
+  UINT32 i;
+
+  (void)ctx;
+  (void)w;
+  if (g_search[0] == '\0') {
+    return;
+  }
+  for (i = 0; i < g_menu_entry_n; i++) {
+    if ((g_menu_entries[i].w->flags & NG_WF_ENABLED) == 0u) {
+      continue;
+    }
+    if (text_has(g_menu_entries[i].name, g_search) ||
+        text_has(g_menu_entries[i].name_en, g_search)) {
+      (void)ng_fire(g_menu_entries[i].w);
+      return;
+    }
+  }
+}
+
 static void menu_search_apply(void) {
   UINT32 i;
+  UINT32 matches = 0u;
 
   /* A query belongs to the visit, not to the box. The card closed with the
    * text still in it and reopened filtered: three apps greyed out and a
@@ -941,6 +982,7 @@ static void menu_search_apply(void) {
       for (i = 0; i < g_menu_entry_n; i++) {
         ng_set_enabled(g_menu_entries[i].w, 1);
       }
+      menu_section_refresh(0u);
     }
     return;
   }
@@ -949,10 +991,15 @@ static void menu_search_apply(void) {
   }
   copy_name(g_menu_query_seen, sizeof(g_menu_query_seen), g_search);
   for (i = 0; i < g_menu_entry_n; i++) {
-    ng_set_enabled(g_menu_entries[i].w,
-                   text_has(g_menu_entries[i].name, g_search) ||
-                   text_has(g_menu_entries[i].name_en, g_search));
+    int hit = text_has(g_menu_entries[i].name, g_search) ||
+              text_has(g_menu_entries[i].name_en, g_search);
+
+    ng_set_enabled(g_menu_entries[i].w, hit);
+    if (hit) {
+      matches++;
+    }
   }
+  menu_section_refresh(matches);
 }
 
 /* The quick-settings card states the same two facts the icons do, so the
@@ -1677,10 +1724,12 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                           ctx->theme.win_bg);
   ng_panel_frame(g_start_menu, 1);
   ng_set_overlay(g_start_menu, 1);
-  ng_textbox(ng_create(g_start_menu, NG_TEXTBOX, 20, 18, 440, 34), g_search,
-             sizeof(g_search), "搜索应用、设置与文件");
-  ng_label(ng_create(g_start_menu, NG_LABEL, 20, 64, 200, 20), "已固定",
-           ctx->theme.text, 1);
+  g_search_box = ng_textbox(ng_create(g_start_menu, NG_TEXTBOX, 20, 18, 440, 34),
+                            g_search, sizeof(g_search),
+                            "搜索应用、设置与文件");
+  ng_textbox_action(g_search_box, on_menu_search_enter);
+  g_menu_section = ng_label(ng_create(g_start_menu, NG_LABEL, 20, 64, 300, 20),
+                            ND_L("已固定", "Pinned"), ctx->theme.text, 1);
   {
     /* Every entry below is one the search box can match, by its Chinese name
      * or by the English one the card is translated to. */

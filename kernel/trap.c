@@ -1172,10 +1172,10 @@ static UINT8 g_https_buf[NET_HTTP_MAX];
 static void sys_https_call_body(trap_frame_t *f) {
   task_t *t = sched_current();
   user_https_req_t req;
-  UINT32 ip = 0, part = 0, dots = 0, i;
+  UINT32 ip = 0;
   UINT32 cap;
   UINT16 dport;
-  int ok = 1, rc, plain;
+  int rc, plain;
 
   kputs("[HTTP] enter\n");
   if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
@@ -1187,8 +1187,9 @@ static void sys_https_call_body(trap_frame_t *f) {
    * terminator inside it, so accepting it means reading past the struct -
    * and `https_get` would then send those bytes as the SNI name. */
   if (bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host) ||
-      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path)) {
-    kputs("[HTTP] unterminated host/path\n");
+      bounded_strlen(req.path, sizeof(req.path)) >= sizeof(req.path) ||
+      bounded_strlen(req.cookie, sizeof(req.cookie)) >= sizeof(req.cookie)) {
+    kputs("[HTTP] unterminated host/path/cookie\n");
     f->rax = (UINT64)-1;
     return;
   }
@@ -1207,28 +1208,13 @@ static void sys_https_call_body(trap_frame_t *f) {
   if (cap > (UINT32)sizeof(g_https_buf)) {
     cap = (UINT32)sizeof(g_https_buf);
   }
-  for (i = 0; req.host[i] != 0 && i < 16u; i++) {
-    char c = req.host[i];
-    if (c >= '0' && c <= '9') {
-      part = part * 10u + (UINT32)(c - '0');
-      if (part > 255u) {
-        ok = 0;
-        break;
-      }
-    } else if (c == '.') {
-      ip |= part << (8u * dots);
-      part = 0;
-      dots++;
-    } else {
-      ok = 0;
-      break;
-    }
-  }
-  if (!ok || dots != 3u) {
+  /* An IPv4 literal and "localhost" are answered without a query (net_dns.c
+   * explains why: RFC 6761 6.5 for the name, RFC 3986 3.2.2 for the root dot). */
+  if (net_host_addr(req.host, &ip) == 0) {
     UINT64 give_up;
     if (net_dns_resolve(req.host) != 0) {
       kputs("[HTTP] dns submit failed\n");
-      f->rax = (UINT64)-1;
+      f->rax = (UINT64)-3; /* the name did not resolve, not "the link is down" */
       return;
     }
     /* Drive the network from here. The resolver is advanced by net_tick(), and
@@ -1258,19 +1244,17 @@ static void sys_https_call_body(trap_frame_t *f) {
         sched_yield();
         if (now > give_up) {
           kputs("[HTTP] dns timeout\n");
-          f->rax = (UINT64)-1;
+          f->rax = (UINT64)-3;
           return;
         }
       }
     }
     if (net_dns_status() != 2) {
       kputs("[HTTP] dns unresolved\n");
-      f->rax = (UINT64)-1;
+      f->rax = (UINT64)-3;
       return;
     }
     ip = net_dns_addr();
-  } else {
-    ip |= part << 24;
   }
   plain = (req.reserved & NOVU_HTTP_FLAG_PLAIN) != 0u;
   /* A plain request has no certificate to verify, so the cabundle gate that
@@ -1288,11 +1272,15 @@ static void sys_https_call_body(trap_frame_t *f) {
    * which half broke - scheme, host, port, or the exchange itself. */
   kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
   kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
-  kputs(" ip="); kputs_hex(ip); kputs("\n");
+  kputs(" ip="); kputs_hex(ip);
+  if (req.cookie[0] != 0) {
+    kputs(" cookie="); kputs_dec(bounded_strlen(req.cookie, sizeof(req.cookie)));
+  }
+  kputs("\n");
   if (plain) {
-    rc = http_get(ip, dport, req.host, req.path, g_https_buf, cap);
+    rc = http_get_ex(ip, dport, req.host, req.path, req.cookie, g_https_buf, cap);
   } else {
-    rc = https_get(ip, dport, req.host, req.path, 0u, g_https_buf, cap);
+    rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u, g_https_buf, cap);
   }
   /* Signed print: kputs_dec takes an unsigned value, so a failed fetch used to
    * read "rc=18446744073709551615" instead of "-1" - the one log line a reader

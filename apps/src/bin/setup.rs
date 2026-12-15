@@ -1235,6 +1235,11 @@ pub extern "C" fn _start() -> ! {
                     /* The installer is the session's only window: closing it
                      * would leave a live desktop with no way to install. */
                 }
+                wm::Ev::Resize(w, h) => {
+                    if ui::adopt_client_size(w as i16, h as i16) {
+                        draw(&mut app);
+                    }
+                }
                 _ => {}
             }
         }

@@ -563,6 +563,17 @@ void nd_text(nd_surface_t *s, INT32 x, INT32 y, const char *text, nd_color_t c,
  * character boundary, never mid-glyph. */
 void nd_text_limit(nd_surface_t *s, INT32 x, INT32 y, const char *text,
                    UINT32 max_px, nd_color_t c, UINT32 scale);
+/* How far a leaned run travels: one pixel of x offset per this many rows of
+ * glyph height, counted up from the bottom row. Every pixel of that travel
+ * sticks out to the right of the cell, so the WM books the same number as
+ * the overhang of a patch that carries NWM_TEXT_ITALIC - both sides read the
+ * slope from here rather than repeating a constant. */
+#define ND_TEXT_SLANT_ROWS 3u
+
+/* Oblique variant of nd_text: `slant` non-zero leans the glyphs without
+ * touching advances, so layout and wrap widths stay exactly as upright. */
+void nd_text_slant(nd_surface_t *s, INT32 x, INT32 y, const char *text,
+                   nd_color_t c, UINT32 scale, UINT32 slant);
 
 /* ---- M5 demo and self test ------------------------------------------- */
 

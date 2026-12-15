@@ -606,6 +606,13 @@ static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
                                  const usb_hid_iface_t *hif) {
   uhci_dev_t *d = NULL;
   UINTN k;
+  /* The pool slot this device already owns (the slot table keeps them across
+   * a replug; see uhci_slot_release), so the memset below does not lose the
+   * QH/TD pair and a long-lived machine cannot exhaust the 4 KiB pool. */
+  uhci_qh_t *keep_qh;
+  uhci_td_t *keep_td;
+  UINT64     keep_qh_phys;
+  UINT64     keep_td_phys;
 
   for (k = 0; k < UHCI_MAX_DEV; k++) {
     if (!g_dev[k].used) {
@@ -614,9 +621,23 @@ static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
     }
   }
   if (d == NULL) {
+    /* UHCI_MAX_DEV slots and every one of them holds a device: refusing is
+     * the only honest answer, but say so - a silent attach failure looks
+     * exactly like a dead port. */
+    kputs("[USB] uhci device table full, port ");
+    kputs_dec(port);
+    kputs(" not taken\n");
     return -1;
   }
+  keep_qh = d->intr_qh;
+  keep_td = d->intr_td;
+  keep_qh_phys = d->intr_qh_phys;
+  keep_td_phys = d->intr_td_phys;
   memset(d, 0, sizeof(*d));
+  d->intr_qh = keep_qh;
+  d->intr_td = keep_td;
+  d->intr_qh_phys = keep_qh_phys;
+  d->intr_td_phys = keep_td_phys;
   d->hc = hc;
   d->port = port;
   d->low = low;
@@ -633,8 +654,12 @@ static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
 
   {
     uhci_bind_ctl(hc, d);
-    d->intr_qh = (uhci_qh_t *)pool_alloc(hc, &d->intr_qh_phys);
-    d->intr_td = (uhci_td_t *)pool_alloc(hc, &d->intr_td_phys);
+    if (d->intr_qh == NULL) {
+      d->intr_qh = (uhci_qh_t *)pool_alloc(hc, &d->intr_qh_phys);
+    }
+    if (d->intr_td == NULL) {
+      d->intr_td = (uhci_td_t *)pool_alloc(hc, &d->intr_td_phys);
+    }
   }
   if (d->intr_qh == NULL || d->intr_td == NULL) {
     kputs("[USB] uhci no room for QH/TD\n");
@@ -674,7 +699,17 @@ static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
   d->src = (UINT8)(ND_INPUT_SRC_USB + g_ndev);
   hc->used = 1u;
   hc->ndev++;
-  hc->dev_index[port - 1u] = (UINT8)k;
+  /* `port` is a root port for a directly attached device but a *hub* port for
+   * a child, and a hub may report up to eight downstream ports on a hub that
+   * has more of them than this controller has root ports. Writing
+   * dev_index[port - 1] unconditionally therefore walked off the two-entry
+   * array and into the controller's frame-list pointer on any machine with a
+   * multi-port hub - which is exactly what a docking station and several
+   * laptop internal hubs are. The table is only meaningful for root ports,
+   * so only a root port is recorded. */
+  if (port >= 1u && port <= UHCI_PORTS) {
+    hc->dev_index[port - 1u] = (UINT8)k;
+  }
   g_ndev++;
 
   kputs("[USB] uhci HID addr=");
@@ -932,6 +967,13 @@ int uhci_init(void) {
       kputs("[USB] uhci did not start\n");
       continue;
     }
+    /* `used` means "this controller is running and worth polling", not "a
+     * device was found on it". It used to be set only by a successful attach,
+     * so a controller whose ports were all empty at boot never entered the
+     * hot-plug scan at all - which is the common case on a laptop: plug a
+     * mouse into the UHCI port that had nothing in it at power-on and the
+     * machine stayed blind to it until the next reboot. */
+    hc->used = 1u;
     for (k = 0; k < UHCI_PORTS; k++) {
       uhci_enumerate_port(hc, (UINT8)(k + 1u));
     }
@@ -940,6 +982,67 @@ int uhci_init(void) {
 }
 
 /* ---- shared poll / LED / device-manager entry points ------------------ */
+
+/* Unlink one QH from the frame chain that starts at hc->ctl_qh. A QH left in
+ * the chain after its device was unplugged keeps its element link pointing at
+ * a TD whose buffer nobody refreshes, and the controller then re-fetches that
+ * stale TD on every single frame for the rest of uptime. */
+static void uhci_unlink_qh(uhci_hc_t *hc, uhci_qh_t *victim) {
+  uhci_qh_t *q;
+  UINTN guard = 0;
+
+  if (hc == NULL || victim == NULL || hc->ctl_qh == NULL) {
+    return;
+  }
+  q = hc->ctl_qh;
+  while (q != NULL && q != victim && guard++ < UHCI_POOL_SLOTS) {
+    UINT32 link = q->link;
+    UINT64 nphys;
+
+    if ((link & U_PTR_TERM) != 0u || (link & 0x3u) != U_PTR_QH) {
+      return;  /* nothing of ours is chained past this QH */
+    }
+    nphys = (UINT64)(link & 0xFFFFFFE0u);
+    if (nphys == 0u || nphys >= mm_ram_top()) {
+      return;
+    }
+    if ((uhci_qh_t *)phys_to_virt(nphys) == victim) {
+      q->link = victim->link;
+      if (hc->qh_tail == victim) {
+        hc->qh_tail = q;
+      }
+      return;
+    }
+    q = (uhci_qh_t *)phys_to_virt(nphys);
+  }
+}
+
+/* Give a device slot back. `used` clears so the next plug reuses the slot
+ * (and, through uhci_attach_interface, the QH/TD pair it already owns): before
+ * this, every unplug consumed one of the eight slots forever, so the ninth
+ * replug on a running machine found the table full and the device was never
+ * enumerated again - a keyboard that "stops working" until reboot. */
+static void uhci_slot_release(uhci_dev_t *d) {
+  uhci_hc_t *hc = d->hc;
+
+  if (d->intr_qh != NULL) {
+    if (hc != NULL) {
+      uhci_unlink_qh(hc, d->intr_qh);
+      if (hc->ndev > 0u) {
+        hc->ndev--;
+      }
+    }
+    d->intr_qh->element = U_PTR_TERM;
+    d->intr_qh->link = U_PTR_TERM;
+  }
+  if (d->intr_td != NULL) {
+    d->intr_td->status = 0u;
+  }
+  d->used = 0u;
+  d->gone = 1u;
+  d->src = 0u;
+  d->first_report = 0u;
+}
 
 /* ---- hotplug ----------------------------------------------------------- */
 
@@ -998,7 +1101,7 @@ static void uhci_hotplug_scan(void) {
           uhci_dev_t *d = &g_dev[k];
 
           if (d->used && d->gone == 0u && d->hc == hc && d->port == port) {
-            d->gone = 1u;
+            uhci_slot_release(d);
           }
         }
         g_uhci_port_dev[c][port] = 0u;
@@ -1009,7 +1112,9 @@ static void uhci_hotplug_scan(void) {
       }
     }
   }
-}void uhci_hid_poll(void) {
+}
+
+void uhci_hid_poll(void) {
   UINTN k;
 
   for (k = 0; k < UHCI_MAX_DEV; k++) {

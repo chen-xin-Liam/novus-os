@@ -45,6 +45,15 @@ impl Runner {
         }
     }
 
+    /// 一条布尔断言：名字 + 条件，失败时只打名字。
+    fn yes(&mut self, name: &str, ok: bool) {
+        self.checks += 1;
+        if !ok {
+            self.fails += 1;
+            println!("FAIL {}", name);
+        }
+    }
+
     /// 地址栏首尾空白裁剪：喂进去的就是粘贴进来的原始字节。
     fn trim(&mut self, name: &str, raw: &str, want: &str) {
         let mut buf = [0u8; URL_MAX];
@@ -110,12 +119,64 @@ impl Runner {
         }
     }
 
+    /// 地址栏里敲的是地址还是搜索词：比对判定结果本身。
+    fn addr(&mut self, name: &str, typed: &str, want: bool) {
+        let got = url::looks_like_address(typed.as_bytes());
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: looks_like_address({:?}) = {}, want {}", name, typed, got, want);
+        }
+    }
+
+    /// 搜索词 → 默认引擎地址（Bing），比对百分号编码后的完整 URL。
+    fn query(&mut self, name: &str, typed: &str, want: &str) {
+        let mut buf = [0u8; URL_MAX];
+        let got = url::search_url(typed.as_bytes(), &mut buf)
+            .map(|n| String::from_utf8(buf[..n].to_vec()).unwrap_or_else(|_| "<non-utf8>".into()));
+        self.checks += 1;
+        if got.as_deref() != Some(want) {
+            self.fails += 1;
+            println!("FAIL {}: search_url({:?}) = {:?}, want {:?}", name, typed, got, want);
+        }
+    }
+
     fn split(&mut self, url: &str, want: Option<(&str, &str, u16, bool)>) {
         self.checks += 1;
         let got = split_url(url);
         if got != want {
             self.fails += 1;
             println!("FAIL split_url({:?}) = {:?}, want {:?}", url, got, want);
+        }
+    }
+
+    /// 两条地址是否同一份文档（片段不算）。
+    fn same(&mut self, name: &str, a: &str, b: &str, want: bool) {
+        let got = url::same_document(a, b);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: same_document({:?}, {:?}) = {}, want {}", name, a, b, got, want);
+        }
+    }
+
+    /// 片段与页面上的 `id` 是否指同一个锚点。
+    fn anchor(&mut self, name: &str, id: &str, frag: &str, want: bool) {
+        let got = url::frag_matches(id, frag);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: frag_matches({:?}, {:?}) = {}, want {}", name, id, frag, got, want);
+        }
+    }
+
+    /// 地址里的片段部分。
+    fn frag(&mut self, name: &str, url: &str, want: Option<&str>) {
+        let got = url::fragment(url);
+        self.checks += 1;
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: fragment({:?}) = {:?}, want {:?}", name, url, got, want);
         }
     }
 
@@ -133,6 +194,23 @@ impl Runner {
                 "FAIL {}: ensure_scheme({:?}) = ({:?}, {}), want ({:?}, {})",
                 name, raw, got, code, want.0, want.1
             );
+        }
+    }
+
+    /// 主机名 ASCII 化（IDN）：整条地址进，整条地址出，None = 这个主机名
+    /// 写不成 ASCII（或转换后放不进 URL_MAX）。
+    fn idn(&mut self, name: &str, raw: &str, want: Option<&str>) {
+        let mut buf = [0u8; URL_MAX];
+        let b = raw.as_bytes();
+        assert!(b.len() <= URL_MAX, "test url does not fit URL_MAX");
+        buf[..b.len()].copy_from_slice(b);
+        let got = url::ascii_url(&mut buf, b.len())
+            .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned());
+        self.checks += 1;
+        let want = want.map(|s| s.to_string());
+        if got != want {
+            self.fails += 1;
+            println!("FAIL {}: ascii_url({:?}) = {:?}, want {:?}", name, raw, got, want);
         }
     }
 }
@@ -203,7 +281,7 @@ fn main() {
     r.res("query page + relative", "http://host?q=1", "page.html",
           Some("http://host/page.html"));
     r.res("query page + nested relative", "http://host?v=2", "a/b.html?x=1#f",
-          Some("http://host/a/b.html?x=1"));
+          Some("http://host/a/b.html?x=1#f"));
     r.res("query page + root absolute", "http://host?q=1", "/root",
           Some("http://host/root"));
     r.res("query page + query only", "http://host?q=1", "?p=2",
@@ -238,15 +316,94 @@ fn main() {
     /* 形如 host:port 的不是 scheme：冒号后全是数字，仍按相对路径解析。 */
     r.res("host:port is relative", "http://h/dir/page", "example.com:8080/x",
           Some("http://h/dir/example.com:8080/x"));
-    /* 纯片段仍然解析成同一文档（不能被 scheme 检查误伤）。 */
-    r.res("fragment still same doc", "http://h/a#x", "#sec", Some("http://h/a"));
+    /* 纯片段仍然解析成同一文档，并且片段留在地址里（见下面的锚点组）。 */
+    r.res("fragment still same doc", "http://h/a#x", "#sec", Some("http://h/a#sec"));
     r.res("absolute href wins", "http://h/a", "https://other/z", Some("https://other/z"));
     r.res("absolute href case", "http://h/a", "HTTP://H/x", Some("HTTP://H/x"));
-    r.res("pure fragment", "http://h/a", "#sec", Some("http://h/a"));
+    r.res("pure fragment", "http://h/a", "#sec", Some("http://h/a#sec"));
     r.res("port kept", "http://h:8080/a", "b", Some("http://h:8080/b"));
     r.res("userinfo kept in base", "http://u:p@h/a", "b", Some("http://u:p@h/b"));
     r.res("empty href", "http://h/a", "", Some("http://h/a"));
     r.res("no scheme in base", "host/a", "b", None);
+
+    /* ---- RFC 3986 5.4：参考实现给的标准向量 ----------------------------
+     * 这些不是随手编的地址，而是 RFC 5.4.1/5.4.2 里逐条列出的 base + 引用 →
+     * 目标。片段不参与解析（它不是路径的一部分），但属于地址：以前它被整个
+     * 丢掉，"#s" 和 "g#s" 的期望值都不带片段；现在接回去了，见每条的期望值。 */
+    let base = "http://a/b/c/d;p?q";
+    let rfc: &[(&str, &str)] = &[
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"),
+        ("g#s", "http://a/b/c/g#s"),
+        ("g?y#s", "http://a/b/c/g?y#s"),
+        (";x", "http://a/b/c/;x"),
+        ("g;x", "http://a/b/c/g;x"),
+        ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../", "http://a/"),
+        ("../../g", "http://a/g"),
+        /* 5.4.2 越界点段：折到根为止，不能上到 authority 之外。 */
+        ("../../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        (".g", "http://a/b/c/.g"),
+        ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        /* 查询串里的点段不是路径：原样保留。 */
+        ("g?y/./x", "http://a/b/c/g?y/./x"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/./x", "http://a/b/c/g#s/./x"),
+        ("g#s/../x", "http://a/b/c/g#s/../x"),
+        /* 5.4.2 的 "http:g"（浏览器读法，不是 RFC 的严格读法）。 */
+        ("http:g", "http://a/b/c/g"),
+    ];
+    for (loc, want) in rfc {
+        r.res(loc, base, loc, Some(want));
+    }
+
+    /* ---- 页面自己的 scheme 写在 href 里：是本页协议，不是"别的协议" -----
+     * <a href="http:page.html"> 是朴素生成器常见的写法。旧实现把它当不支持
+     * 的协议丢掉，点上去只显示"此链接的协议不受支持"——而那是 http。 */
+    r.res("same scheme relative", base, "http:g", Some("http://a/b/c/g"));
+    r.res("same scheme root path", base, "http:/g", Some("http://a/g"));
+    r.res("same scheme bare name", base, "http:other/x",
+          Some("http://a/b/c/other/x"));
+    r.res("same scheme nothing after colon", base, "http:",
+          Some("http://a/b/c/d;p?q"));
+    r.res("same scheme case-insensitive", "https://h/a/b", "HTTPS:c",
+          Some("https://h/a/c"));
+    /* 反方向：页面是 https，href 写 http: 是一次降级，仍然拒绝而不是悄悄换
+     * 传输层。这是原有判定，本用例把它固定住。 */
+    r.res("downgrade still refused", "https://h/a/b", "http:g", None);
+
+    /* ---- 空 href：RFC 3986 5.4 的引用就是"本文档" ----------------------
+     * 上面 href 一节已把空值与纯空白固定为长度 0 的地址；这里补标签层：
+     * 无引号的空值同样是空引用，而 hreflang / data-href 不能被误认成 href
+     * 而把一条空引用塞进链接表。 */
+    r.tag("anchor with bare empty href", " href=", Some(""));
+    /* 同一批用例的反证：hreflang / data-href 不是 href，不能被当成空值命中。 */
+    r.tag("hreflang is not href", " hreflang=\"en\"", None);
+    r.tag("data-href is not href", " data-href=\"/x\"", None);
 
     /* ---- 拆分：authority 在 '/', '?', '#' 处结束 ------------------------ */
     r.split("http://h/x", Some(("h", "/x", 80, false)));
@@ -260,6 +417,26 @@ fn main() {
     r.split("http://h:0/x", None);
     r.split("ftp://h/x", None);
     r.split("http:///x", None);
+
+    /* ---- IPv6 字面量：方括号是主机的一部分 ------------------------------ */
+    /* RFC 3986 3.2.2 的 IPv6 地址写成 "[::1]"，方括号属于主机名（Host 头和
+     * 解析器都按带方括号的形式收）。旧实现无条件用 rfind(':') 找端口，于是
+     * "http://[::1]/" 里方括号内的冒号被当成分隔符：主机 "["、端口 ":1]"，
+     * 端口校验不过，一条完全合法的地址被整个拒掉；而没闭合的
+     * "http://[::1" 反倒被收下，主机 "[:"、端口 1。 */
+    r.split("http://[::1]/x", Some(("[::1]", "/x", 80, false)));
+    r.split("http://[::1]", Some(("[::1]", "/", 80, false)));
+    r.split("https://[::1]/", Some(("[::1]", "/", 443, true)));
+    r.split("http://[fe80::1]:8080/x", Some(("[fe80::1]", "/x", 8080, false)));
+    r.split("http://[::1]:80?q=1", Some(("[::1]", "?q=1", 80, false)));
+    r.split("http://u:p@[::1]/x", Some(("[::1]", "/x", 80, false)));
+    /* 反证：没闭合 / 方括号后面还有别的东西 / 方括号里不是地址。 */
+    r.split("http://[::1", None);
+    r.split("http://[::1]x/y", None);
+    r.split("http://[]/x", None);
+    r.split("http://[abc]/x", None);
+    r.split("http://[::1]:/x", None);
+    r.split("http://[::1]:65536/x", None);
 
     /* ---- 点段折叠不得读越本条 URL 的长度 -------------------------------- */
     /* 地址栏/解析缓冲是复用的：上一条更长的地址会在 `n` 之后留字节。旧实现
@@ -322,6 +499,78 @@ fn main() {
     }
     r.scheme("empty stays empty", "", ("", SCHEME_AS_IS));
 
+    /* ---- 地址栏：这一串是地址还是搜索词 ------------------------------------
+     * 旧实现给任何输入都补 "http://"，于是 "bing" 变成去解析主机 "bing"，
+     * 浏览器回一句"地址无法解析" —— 地址栏收了文字，却只为它做不了的那件事
+     * 怪用户。这一批把界线钉住：能放进 authority 的正常写法仍是地址，
+     * 单词/短语/小数/带空格的都走搜索引擎。 */
+    r.addr("domain", "baidu.com", true);
+    r.addr("domain with path", "www.bing.com/search?q=x", true);
+    r.addr("dotted quad", "10.0.2.2", true);
+    r.addr("dotted quad with port", "10.0.2.2:8000/", true);
+    r.addr("localhost", "localhost", true);
+    r.addr("localhost port upper", "LOCALHOST:1234", true);
+    r.addr("two letter tld", "example.co.uk/x", true);
+    r.addr("trailing root dot", "example.com.", true);
+    r.addr("scheme relative", "//host/x", true);
+    r.addr("absolute path", "/a/b", true);
+    r.addr("userinfo", "user@host", true);
+    r.addr("ipv6 literal", "[::1]:80", true);
+    r.addr("bare word", "bing", false);
+    r.addr("phrase", "novus os", false);
+    r.addr("chinese phrase", "怎样修电脑", false);
+    r.addr("decimal", "3.14", false);
+    r.addr("numeric tail", "1.2.3.4.5", false);
+    r.addr("hyphen word", "rust-lang", false);
+    r.addr("empty label", "a..b", false);
+    r.addr("single label with port-less colon tail", "a:b", true);
+    r.addr("empty", "", true);
+
+    /* ---- 搜索词 → 默认引擎：Bing ------------------------------------------
+     * 编码用 RFC 3986 的 unreserved 集合，其余全部百分号转义：请求行里的空格
+     * 会提前结束请求行，`&`/`=` 会凭空多出参数，非 ASCII（中文）必须走 UTF-8
+     * 转义，`%` 自身也要转义（否则 "100%" 会变成半个转义序列）。 */
+    const B: &str = "https://www.bing.com/search?q=";
+    r.query("word", "bing", &format!("{}bing", B));
+    r.query("space", "novus os", &format!("{}novus%20os", B));
+    r.query("chinese", "怎样修电脑",
+            &format!("{}{}", B,
+                     "%E6%80%8E%E6%A0%B7%E4%BF%AE%E7%94%B5%E8%84%91"));
+    r.query("ampersand", "a&b=c", &format!("{}a%26b%3Dc", B));
+    r.query("plus", "C++", &format!("{}C%2B%2B", B));
+    r.query("percent", "100%", &format!("{}100%25", B));
+    r.query("slash stays encoded", "a/b", &format!("{}a%2Fb", B));
+    r.query("unreserved kept", "a-b_c.d~e", &format!("{}a-b_c.d~e", B));
+    /* 放不下就整体拒绝，绝不截断成另一个搜索词。 */
+    {
+        let long = "a".repeat(URL_MAX);
+        let mut buf = [0u8; URL_MAX];
+        r.checks += 1;
+        if url::search_url(long.as_bytes(), &mut buf).is_some() {
+            r.fails += 1;
+            println!("FAIL too long query was accepted");
+        }
+    }
+    /* 搜索串里带点段/查询符号，规范化不能碰它：整条地址原样进入请求。 */
+    {
+        let mut buf = [0u8; URL_MAX];
+        let n = url::search_url("a/../b?c#d".as_bytes(), &mut buf).unwrap();
+        let before = String::from_utf8(buf[..n].to_vec()).unwrap();
+        let n2 = url::norm_url(&mut buf, n);
+        let after = String::from_utf8(buf[..n2].to_vec()).unwrap();
+        r.checks += 1;
+        if before != after || !after.starts_with(B) {
+            r.fails += 1;
+            println!("FAIL norm mangled a search url: {:?} -> {:?}", before, after);
+        }
+        r.checks += 1;
+        let (h, p, port, tls) = split_url(&after).unwrap();
+        if h != "www.bing.com" || p != "/search?q=a%2F..%2Fb%3Fc%23d" || port != 443 || !tls {
+            r.fails += 1;
+            println!("FAIL search url splits to ({:?},{:?},{},{})", h, p, port, tls);
+        }
+    }
+
     /* ---- href 属性值：字符引用与换行 ------------------------------------
      * 属性不是 URL。页面里 `?p=2&amp;q=x` 过去被原样塞进链接表，服务器收到
      * 的第二个参数叫 "amp;q"；`href="/a\n/b"` 把裸换行写进请求行，请求行
@@ -345,8 +594,11 @@ fn main() {
     r.href("padded", "  /a/b  ", Some("/a/b"));
     r.href("inner space kept", "/a b", Some("/a b"));
     r.href("utf8 numeric", "&#20013;.html", Some("中.html"));
-    r.href("empty", "", None);
-    r.href("only space", "   ", None);
+    /* RFC 3986 5.4 的空引用是"本文档"，不是"没有地址"：长度 0 写进链接表，
+     * resolve_raw() 再解析回当前页。旧实现在这里返回 None，锚点连链接表都
+     * 进不去，点上去毫无反应。 */
+    r.href("empty", "", Some(""));
+    r.href("only space", "   ", Some(""));
     r.href("nul ref replaced", "/a&#0;b", Some("/a\u{FFFD}b"));
 
     /* 端到端：属性 → 解析出的完整地址。 */
@@ -390,9 +642,151 @@ fn main() {
     r.tag("space around =", " href = \"/x\" ", Some("/x"));
     r.tag("missing equals", " hreffoo=\"/x\"", None);
     r.tag("no href", " id=\"main\"", None);
-    r.tag("empty value", " href=\"\"", None);
+    r.tag("empty value", " href=\"\"", Some(""));
     r.tag("wrapped value", " href=\"/a\n/b\"", Some("/a/b"));
     r.tag("followed by attr", " href=/a/b class=x", Some("/a/b"));
+
+    /* ---- IDN：主机名按书写形式输入，上线路的必须是 ASCII ------------------
+     * DNS 和 Host 头只认 ASCII。以前 "http://中文.example/" 被原样当主机名
+     * 交给解析器：查的是一个 UTF-8 字节串，结果 NXDOMAIN，界面上写"连接失败"，
+     * 而地址本身在别的浏览器里是好的。punycode 向量取自 RFC 3492 第 7.1 节和
+     * Python 的 punycode 编解码器（同一算法的独立实现）。 */
+    r.idn("chinese label", "http://中文.example/", Some("http://xn--fiq228c.example/"));
+    r.idn("german label", "http://bücher.example/", Some("http://xn--bcher-kva.example/"));
+    /* RFC 3492 7.1 (B): 他们为什么不说中文 */
+    r.idn("rfc3492 sample B", "http://他们为什么不说中文.example/",
+          Some("http://xn--ihqwcrb4cv8a8dqg056pqjye.example/"));
+    r.idn("two non-ascii labels", "http://例え.テスト/",
+          Some("http://xn--r8jz45g.xn--zckzah/"));
+    r.idn("umlaut", "http://münchen.example/", Some("http://xn--mnchen-3ya.example/"));
+    /* RFC 3492 7.1 (J)。RFC 的原文保留基础码点的大小写（"Tisaoh...Vit-"），
+     * 而 IDNA 的 ToASCII 先折叠成小写，所以这里跟 Python 的 idna 编解码器对：
+     * xn--tisaohkhngthchnitingvit-kjcr8268qyxafd2f1b9g。 */
+    r.idn("rfc3492 sample J", "http://TạisaohọkhôngthểchỉnóitiếngViệt.example/",
+          Some("http://xn--tisaohkhngthchnitingvit-kjcr8268qyxafd2f1b9g.example/"));
+    r.idn("mixed case basic", "http://Bücher.example/", Some("http://xn--bcher-kva.example/"));
+    r.idn("ascii and non-ascii", "http://Ab中文.example/", Some("http://xn--ab-ry2cs33g.example/"));
+    /* 中文键盘打出来的句号也是分隔符（IDNA 的三个点号），否则整条会被当成一个
+     * 标签，编码出来的名字没人注册。 */
+    r.idn("ideographic full stop", "http://中文。example/", Some("http://xn--fiq228c.example/"));
+    r.idn("fullwidth full stop", "http://中文．example/", Some("http://xn--fiq228c.example/"));
+    r.idn("halfwidth ideographic full stop", "http://中文｡example/",
+          Some("http://xn--fiq228c.example/"));
+    /* 根点保留，它指向根而不是一个空标签。 */
+    r.idn("trailing root dot", "http://中文.example./", Some("http://xn--fiq228c.example./"));
+    /* ASCII 主机一律小写（DNS 大小写不敏感，Host 也该是规范形式），路径和查询
+     * 一个字节都不动。 */
+    r.idn("ascii host lowercased", "HTTP://WWW.Example.COM/Path?Q=1",
+          Some("HTTP://www.example.com/Path?Q=1"));
+    r.idn("port kept", "http://中文.example:8080/a?b=1",
+          Some("http://xn--fiq228c.example:8080/a?b=1"));
+    r.idn("userinfo kept", "http://user:pw@中文.example/x",
+          Some("http://user:pw@xn--fiq228c.example/x"));
+    /* 已经是 ASCII（含已经写好的 punycode）就一个字节不改。 */
+    r.idn("punycode already", "http://xn--fiq228c.example/", Some("http://xn--fiq228c.example/"));
+    r.idn("ipv6 literal", "http://[::1]:80/x", Some("http://[::1]:80/x"));
+    r.idn("about page", "about:novus", Some("about:novus"));
+    /* 写不成主机名的名字明确拒绝，不猜一个相近的：空格、超长标签、破折号在
+     * 两端、中间的空标签、编码后超过 63 字节的标签。 */
+    r.idn("space in host", "http://中文 example/", None);
+    r.idn("label of 64 ascii", &format!("http://{}.example/", "a".repeat(64)), None);
+    r.idn("leading hyphen", "http://-a.example/", None);
+    r.idn("trailing hyphen", "http://a-.example/", None);
+    r.idn("empty middle label", "http://a..b/", None);
+    r.idn("punycode longer than 63", &format!("http://{}.example/", "日".repeat(60)), None);
+
+    /* ---- 片段：属于地址、不参与解析、决定滚动 ---------------------------- */
+    r.res("typed page with fragment", "http://h/", "http://h/doc#part2",
+          Some("http://h/doc#part2"));
+    r.res("relative with fragment", "http://h/a/page", "x.html#p1",
+          Some("http://h/a/x.html#p1"));
+    r.res("root path with fragment", "http://h/a/page", "/b#p1", Some("http://h/b#p1"));
+    r.res("query with fragment", "http://h/a", "?q=1#p1", Some("http://h/a?q=1#p1"));
+    r.res("bare hash", "http://h/a", "#", Some("http://h/a#"));
+    r.res("empty href has no fragment", "http://h/a#x", "", Some("http://h/a"));
+    r.res("fragment keeps dots out of the path", "http://h/a/b", "c#x/./y",
+          Some("http://h/a/c#x/./y"));
+    r.frag("fragment of a page", "http://h/a#part2", Some("part2"));
+    r.frag("no fragment", "http://h/a", None);
+    r.frag("empty fragment", "http://h/a#", Some(""));
+    /* 页内目录靠这个判断「滚动」还是「重新请求」：host、path、query 都得一样，
+     * 只差片段；http/https 与查询串不同都算另一份文档。 */
+    r.same("hash nav is same doc", "http://h/a#x", "http://h/a", true);
+    r.same("two fragments same doc", "http://h/a#x", "http://h/a#y", true);
+    r.same("query differs", "http://h/a", "http://h/a?q=1", false);
+    r.same("host differs", "http://h/a", "http://g/a", false);
+    r.same("scheme differs", "https://h/a", "http://h/a", false);
+    r.same("path differs", "http://h/a/x", "http://h/a/y", false);
+    /* 锚点匹配：原样优先，其次百分号解码，最后 ASCII 大小写不敏感。 */
+    r.anchor("exact", "part2", "part2", true);
+    r.anchor("case-insensitive", "part2", "Part2", true);
+    r.anchor("percent decoded", "第 1 节", "%E7%AC%AC%201%20%E8%8A%82", true);
+    r.anchor("wrong anchor", "part2", "part3", false);
+    r.anchor("not decoded twice", "a%20b", "a%2520b", true);
+    r.anchor("bad escape stays literal", "a%zzb", "a%25zzb", true);
+    r.anchor("truncated escape", "a%2", "a%252", true);
+    r.anchor("empty id never matches", "", "x", false);
+
+    /* ---- about: 内置页面：空白页要真空白，写错名字要拒绝 -----------------
+     * 旧实现只有两个答案：`about:keys` 或"其它"，于是 `about:blank` 渲染成
+     * 欢迎页并且状态栏还写 `about:novus`，`about:key` 这种拼错的名字同样
+     * "加载成功"——存在与不存在的名字在屏幕上一模一样。 */
+    r.yes("about:keys",
+          url::about_page("keys") == url::ABOUT_PAGE_KEYS);
+    r.yes("about:KEYS is case-insensitive",
+          url::about_page("KEYS") == url::ABOUT_PAGE_KEYS);
+    r.yes("about:blank",
+          url::about_page("blank") == url::ABOUT_PAGE_BLANK);
+    r.yes("about:Blank is case-insensitive",
+          url::about_page("Blank") == url::ABOUT_PAGE_BLANK);
+    r.yes("about:novus",
+          url::about_page("novus") == url::ABOUT_PAGE_HOME);
+    r.yes("about:home is the same document",
+          url::about_page("home") == url::ABOUT_PAGE_HOME);
+    r.yes("about: with nothing after the colon",
+          url::about_page("") == url::ABOUT_PAGE_HOME);
+    r.yes("about:key is refused",
+          url::about_page("key") == url::ABOUT_PAGE_NONE);
+    r.yes("about:blanket is refused",
+          url::about_page("blanket") == url::ABOUT_PAGE_NONE);
+
+    /* ---- 反斜杠：special scheme 里它就是 '/' ------------------------------
+     *
+     * `http:`/`https:` 属 WHATWG 的 special scheme，反斜杠是路径分隔符。旧实现
+     * 把第一个 '/' 之前的一切都当 authority：地址栏里的
+     * `http://host\index.html` 变成去查一台叫 `host\index.html` 的机器，
+     * `href="\x.html"` 变成 `http://host/dir/\x.html`（请求行里再转 %5C）。
+     */
+    r.scheme("typed address, backslash after the host",
+             "http://host\\index.html",
+             ("http://host/index.html", SCHEME_AS_IS));
+    r.scheme("typed bare host with backslashes",
+             "host\\dir\\x.html",
+             ("http://host/dir/x.html", SCHEME_ADDED));
+    r.scheme("backslash inside the query is data, not a separator",
+             "http://host\\a?q=1\\2",
+             ("http://host/a?q=1\\2", SCHEME_AS_IS));
+    /* split_url() 拿到的是**已经规范过**的地址，所以这里只钉住"反斜杠不会被
+     * 当成主机名的一部分"这条：authority 在 '\\' 处就结束。路径本身保持原样，
+     * 由请求编码那一步（browser.rs fetch）把 '\\' 写成 '/'。 */
+    r.split("http://host\\index.html",
+            Some(("host", "\\index.html", 80, false)));
+    r.split("https://host\\a\\b?q=1",
+            Some(("host", "\\a\\b?q=1", 443, true)));
+    r.res("relative link written with a backslash",
+          "http://host/dir/page.html", "sub\\x.html",
+          Some("http://host/dir/sub/x.html"));
+    r.res("site-root link written with one backslash",
+          "http://host/dir/page.html", "\\x.html",
+          Some("http://host/x.html"));
+    r.res("parent link written with backslashes",
+          "http://host/dir/sub/page.html", "..\\x.html",
+          Some("http://host/dir/x.html"));
+    r.res("base itself carries backslashes",
+          "http://host\\dir\\page.html", "x.html",
+          Some("http://host/dir/x.html"));
+    r.href("href value with a backslash", "sub\\x.html", Some("sub/x.html"));
+    r.href("an already escaped %5C stays escaped", "a%5Cb", Some("a%5Cb"));
 
     /* ---- 反证：旧实现在同样输入上会给出什么 ----------------------------- */
     r.checks += 1;
@@ -409,6 +803,13 @@ fn main() {
     if old_ensure_scheme("http:host/x").is_some() {
         r.fails += 1;
         println!("FAIL counter-evidence: old http:host/x was accepted");
+    }
+    /* 旧地址栏把单词当主机：补成 "http://bing"，DNS 里查 "bing"，用户看到的是
+     * "连接失败" 或 "地址无法解析" —— 也就是搜索这件事以前根本不存在。 */
+    r.checks += 1;
+    if old_ensure_scheme("bing").as_deref() != Some("http://bing") {
+        r.fails += 1;
+        println!("FAIL counter-evidence: old bar no longer turned a word into a host");
     }
 
 
