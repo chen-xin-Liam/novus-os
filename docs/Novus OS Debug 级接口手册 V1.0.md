@@ -901,7 +901,8 @@ V1.0 冻结规格按"理想接口"描述了 `log_print(level, fmt, ...)` 与 `pa
 | `[EXT4] journal needs replay: mounted read-only, writes refused` | `mount.c:133` | `INCOMPAT_RECOVER` | 只读挂载，所有写拒绝 |
 | `[EXT4] superblock checksum mismatch; refusing to mount` | `volume.c:106` | 超级块 crc32c 不符 | 挂载拒绝 |
 | `[EXT4] group descriptor checksum mismatch in group {dec}; refusing to mount` | `volume.c:156–160` | 描述符 crc32c 不符 | 挂载拒绝 |
-| `[EXT4] directory block checksum mismatch; listing refused` / `create refused` / `lookup refused` | `dir.c:281/298/484/771` | 目录块尾部 crc32c 不符 | 该目录块不交付条目/拒绝建名 |
+| `[EXT4] directory block checksum mismatch; listing refused` / `create refused` / `lookup refused` | `dir.c:325/344/525/820` | 目录块尾部 crc32c 不符 | 该目录块不交付条目/拒绝建名 |
+| `[EXT4] directory record chain is broken; listing refused` / `create refused` / `lookup refused` | `dir.c:324/343/541/831` | 目录项的 `rec_len` 容纳不下自己的 `name_len`（或未按 4 字节对齐、越出块） | 整条记录链不成立：不列目录/不建名/不查找；`dir_repoint_dotdot` 静默返回 -1 |
 | `[EXT4] inode checksum mismatch; read refused` | `inode.c:51` | inode crc32c 不符 | 该 inode 不可读 |
 | `[EXT4] extent block checksum mismatch; read refused` / `write refused` | `inode.c:207/359` | extent 节点尾 crc32c 不符 | 映射/插入拒绝 |
 | `[EXT4] block bitmap checksum mismatch in group {dec}; refusing to allocate` / `freeing refused` / `recount refused` | `alloc.c:56–62` | 块位图 crc32c 不符 | 跳过该 flex 组/释放拒绝/重数放弃 |

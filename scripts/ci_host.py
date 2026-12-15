@@ -43,6 +43,11 @@ OPTIONAL_SHELL = (
     # allocator trusts, so a mixture of two versions hands out a block that
     # already has an owner.
     "ext4-bitmap-csum-selftest.sh",
+    # The record chain itself: rec_len against name_len, on volumes that have
+    # no checksum tail to lean on. An over-long name in a short record reads
+    # past the block and makes the insert path subtract a bigger number from a
+    # smaller one, i.e. write outside the block.
+    "ext4-dirent-geom-selftest.sh",
     # sync() on a real disk is only durable after a cache flush. These two run
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.
