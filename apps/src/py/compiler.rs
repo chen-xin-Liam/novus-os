@@ -824,6 +824,42 @@ impl<'a> Compiler<'a> {
         unsafe { (*fd).nargs as usize }
     }
 
+    /// `lambda a, b=1: a + b` — the body is one expression, so the nested code
+    /// object is "evaluate it, return it" instead of the statement suite a
+    /// `def` compiles. Parameters land in `locals[0..n]` exactly as py_call
+    /// fills them.
+    unsafe fn compile_lambda_body(&mut self, lm: *const LambdaNode) -> ConstVal {
+        let mut sub = unsafe { Compiler::new_nested(self.arena) };
+        sub.in_function = true;
+        sub.parent = self as *mut Compiler;
+        sub.nargs = unsafe { (*lm).nargs };
+        for i in 0..unsafe { (*lm).nargs } as usize {
+            let name = unsafe { *(*lm).args_names.add(i) };
+            let len = unsafe { *(*lm).args_lens.add(i) };
+            sub.add_local(name, len);
+        }
+        let body = unsafe { (*lm).body };
+        if body.is_null() {
+            self.had_error = true;
+            return ConstVal::None;
+        }
+        /* A nested lambda / comprehension inside the body still has to be able
+         * to see this scope's parameters as cells. */
+        sub.collect_scopes(body);
+        sub.compile_expr(body);
+        sub.emit(OP_RETURN_VALUE, 0);
+        sub.fixup_jumps();
+        sub.rewrite_cells();
+        let total = sub.blob_len() as u32;
+        let code = sub.build_code_obj();
+        if code.is_null() || sub.had_error {
+            self.had_error = true;
+            return ConstVal::None;
+        }
+        if sub.bad_signature { self.bad_signature = true; }
+        ConstVal::Code(code as *const u8, total)
+    }
+
     fn name_index(&self, p: *const u8) -> u16 {
         for i in 0..self.n_names { if self.names[i] == p { return i as u16; } }
         0
@@ -1921,6 +1957,25 @@ impl<'a> Compiler<'a> {
                 self.compile_expr(unsafe { (*s).operand });
             }
             AstKind::Comp => { self.compile_comp(node); }
+            /* `lambda a, b=1: a + b` is an expression: it leaves the function
+             * object on the stack, so `f = lambda ...` / `sorted(key=lambda ...)`
+             * both work. Defaults are evaluated here, in the defining frame, and
+             * shipped under the code object for MAKE_FUNCTION — exactly the
+             * shape the `def` branch uses. */
+            AstKind::Lambda => {
+                let lm = node as *const LambdaNode;
+                let ndef = unsafe { (*lm).ndefaults } as usize;
+                if unsafe { (*lm).sig_error } != 0 { self.bad_signature = true; }
+                for i in 0..ndef {
+                    let de = unsafe { *(*lm).defaults.add(i) };
+                    if de.is_null() { self.had_error = true; continue; }
+                    self.compile_expr(de);
+                }
+                let konst = self.compile_lambda_body(lm);
+                let idx = self.add_const(konst);
+                self.emit(OP_LOAD_CONST, idx);
+                self.emit(OP_MAKE_FUNCTION, ndef as u16);
+            }
             _ => {}
         }
     }

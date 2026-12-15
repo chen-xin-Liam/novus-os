@@ -1864,6 +1864,14 @@ impl<'a> Parser<'a> {
                     b"True" => { self.advance(); self.make_bool(true, line) }
                     b"False" => { self.advance(); self.make_bool(false, line) }
                     b"None" => { self.advance(); self.make_leaf(AstKind::NoneVal) }
+                    /* `lambda` was not handled at all: the keyword branch
+                     * answered error("unexpected keyword"), the caller's
+                     * parse_expr came back null, and resync() threw the whole
+                     * statement away — so `f = lambda x: x + 1` left `f`
+                     * undefined (NameError on the next line) and
+                     * `sorted(..., key=lambda t: t[1])` silently dropped the
+                     * key and sorted by the elements themselves. */
+                    b"lambda" => self.parse_lambda(line),
                     _ => { self.error(b"unexpected keyword"); return core::ptr::null_mut(); }
                 }
             }
@@ -1931,6 +1939,83 @@ impl<'a> Parser<'a> {
                 core::ptr::null_mut()
             }
         }
+    }
+
+    /* `lambda a, b=1: a + b`: a signature like `def` (names, optional trailing
+     * defaults) followed by a single expression instead of a suite. */
+    fn parse_lambda(&mut self, line: u16) -> *mut u8 {
+        self.advance();                                  /* the `lambda` keyword */
+        let max_args: u16 = 32;
+        let names_arr = self.arena.alloc(max_args as usize * core::mem::size_of::<*const u8>(),
+                                         core::mem::align_of::<*const u8>()) as *mut *const u8;
+        let lens_arr = self.arena.alloc(max_args as usize * core::mem::size_of::<u16>(),
+                                        core::mem::align_of::<u16>()) as *mut u16;
+        let defaults_arr = self.arena.alloc(max_args as usize * core::mem::size_of::<*mut u8>(),
+                                            core::mem::align_of::<*mut u8>()) as *mut *mut u8;
+        let mut nargs: u16 = 0;
+        let mut ndefaults: u16 = 0;
+        let mut seen_default = false;
+        let mut sig_error = false;
+
+        let at_colon = self.peek_kind() == TokenKind::Punctuator && self.peek_text() == b":";
+        if !at_colon {
+            loop {
+                /* `lambda *a: ...` has no vararg slot in this VM; refuse the
+                 * signature instead of dropping arguments silently. */
+                if self.peek_kind() == TokenKind::Operator &&
+                   (self.peek_text() == b"*" || self.peek_text() == b"**") {
+                    self.error(b"lambda varargs unsupported");
+                    sig_error = true;
+                    while !self.is_eof() && !(self.peek_kind() == TokenKind::Punctuator &&
+                                               self.peek_text() == b":") {
+                        self.advance();
+                    }
+                    break;
+                }
+                let arg = match self.match_name() {
+                    Some(n) => n,
+                    None => { self.error(b"expected argument name"); break; }
+                };
+                if nargs < max_args {
+                    unsafe {
+                        *names_arr.add(nargs as usize) = arg.as_ptr();
+                        *lens_arr.add(nargs as usize) = arg.len() as u16;
+                    }
+                    if self.match_op(b"=") {
+                        let dv = self.parse_expr();
+                        if dv.is_null() {
+                            self.error(b"bad default value");
+                        } else if ndefaults < max_args {
+                            unsafe { *defaults_arr.add(ndefaults as usize) = dv; }
+                            ndefaults += 1;
+                            seen_default = true;
+                        }
+                    } else if seen_default {
+                        self.error(b"non-default argument follows default argument");
+                        sig_error = true;
+                    }
+                    nargs += 1;
+                }
+                if self.match_punct(b',') { continue; }
+                break;
+            }
+        }
+        self.expect_punct(b':');
+        let body = self.parse_expr();
+        if body.is_null() { return core::ptr::null_mut(); }
+
+        let node = make::<LambdaNode>(self.arena, line);
+        if node.is_null() { return core::ptr::null_mut(); }
+        unsafe {
+            (*node).args_names = names_arr;
+            (*node).args_lens = lens_arr;
+            (*node).nargs = nargs;
+            (*node).body = body;
+            (*node).defaults = defaults_arr;
+            (*node).ndefaults = ndefaults;
+            (*node).sig_error = if sig_error { 1 } else { 0 };
+        }
+        node as *mut u8
     }
 
     fn parse_number_lit(&mut self, text: &[u8], line: u16) -> *mut u8 {

@@ -603,6 +603,20 @@ int py_eq(PyObject *a, PyObject *b) {
     uint8_t ka = a->kind;
     uint8_t kb = b->kind;
 
+    /* A bool is the int 0 / 1, so `0 == False` and `True == 1` are true in
+     * Python. Neither side of that pair was handled below (only int/int,
+     * int/float, float/float were), so both compared unequal. */
+    if (ka == PY_BOOL || kb == PY_BOOL) {
+        if (ka == PY_BOOL && kb == PY_BOOL) return a == b;
+        PyObject *num = (ka == PY_BOOL) ? b : a;
+        double nv;
+        if (num->kind == PY_INT)        nv = (double)((PyInt *)num)->value;
+        else if (num->kind == PY_FLOAT) nv = ((PyFloat *)num)->value;
+        else return 0;                        /* bool vs str/list/... */
+        PyObject *bl = (ka == PY_BOOL) ? a : b;
+        return nv == ((bl == PY_TRUE_OBJ) ? 1.0 : 0.0);
+    }
+
     /* Numeric cross-compat: int can compare with float */
     if (ka == PY_INT && kb == PY_INT) {
         return ((PyInt *)a)->value == ((PyInt *)b)->value;
@@ -867,7 +881,10 @@ static uint32_t dict_hash_of(PyObject *key) {
         return (uint32_t)dict_mix64(bits);
     }
     case PY_BOOL:
-        return (key == PY_TRUE_OBJ) ? 0x9e3779b9u : 0x1b873593u;
+        /* py_eq() says True == 1 and False == 0, so the bucket has to agree:
+         * `{True: 'yes', 1: 'one'}` is one entry in Python, and hashing a bool
+         * to its own constant put it in a different bucket from the int. */
+        return (uint32_t)dict_mix64((uint64_t)(key == PY_TRUE_OBJ ? 1 : 0));
     case PY_NONE:
         return 0x5bd1e995u;
     case PY_TUPLE: {
@@ -1350,7 +1367,20 @@ int py_del_subscr(PyObject *obj, PyObject *key) {
  * Number ops
  * ------------------------------------------------------------------------- */
 
+/* True / False are bare singletons (PY_BOOL carries no value field), and every
+ * arithmetic path below only knew PY_INT / PY_FLOAT. So `True + True` fell
+ * through to the NULL at the bottom of num_add() and printed as None,
+ * `False * 5` was None, `True == 1` was False and `-True` was None. Python
+ * treats a bool as the int it stands for, so coerce the operand once here. */
+static inline PyObject *num_coerce(PyObject *o) {
+    if (o && o->kind == PY_BOOL) return py_int_new(o == PY_TRUE_OBJ ? 1 : 0);
+    return o;
+}
+
 static inline PyObject *num_add(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         return py_int_new(((PyInt *)a)->value + ((PyInt *)b)->value);
     }
@@ -1366,6 +1396,9 @@ static inline PyObject *num_add(PyObject *a, PyObject *b) {
 }
 
 static inline PyObject *num_sub(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         return py_int_new(((PyInt *)a)->value - ((PyInt *)b)->value);
     }
@@ -1381,6 +1414,9 @@ static inline PyObject *num_sub(PyObject *a, PyObject *b) {
 }
 
 static inline PyObject *num_mul(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         return py_int_new(((PyInt *)a)->value * ((PyInt *)b)->value);
     }
@@ -1396,6 +1432,9 @@ static inline PyObject *num_mul(PyObject *a, PyObject *b) {
 }
 
 static inline PyObject *num_div(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         if (((PyInt *)b)->value == 0) return 0;
         return py_float_new((double)((PyInt *)a)->value /
@@ -1414,6 +1453,9 @@ static inline PyObject *num_div(PyObject *a, PyObject *b) {
 }
 
 static inline PyObject *num_mod(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         int64_t vb = ((PyInt *)b)->value;
         if (vb == 0) return 0;
@@ -1434,6 +1476,9 @@ static inline PyObject *num_mod(PyObject *a, PyObject *b) {
 }
 
 static inline PyObject *num_floordiv(PyObject *a, PyObject *b) {
+    a = num_coerce(a);
+    b = num_coerce(b);
+    if (!a || !b) return 0;
     if (a->kind == PY_INT && b->kind == PY_INT) {
         int64_t vb = ((PyInt *)b)->value;
         if (vb == 0) return 0;
@@ -1465,6 +1510,9 @@ static inline PyObject *num_floordiv(PyObject *a, PyObject *b) {
  * produce a float like CPython, and the failure cases report a code. */
 PyObject *py_pow_err(PyObject *a, PyObject *b, int *err) {
     if (err) *err = PY_NUM_OK;
+    if (!a || !b) { if (err) *err = PY_NUM_TYPE; return 0; }
+    a = num_coerce(a);
+    b = num_coerce(b);
     if (!a || !b) { if (err) *err = PY_NUM_TYPE; return 0; }
 
     if (a->kind == PY_INT && b->kind == PY_INT) {
@@ -1652,6 +1700,8 @@ PyObject *py_pow(PyObject *a, PyObject *b) {
  * TypeError respectively. */
 PyObject *py_shift(PyObject *a, PyObject *b, int left, int *err) {
     if (err) *err = PY_NUM_OK;
+    a = num_coerce(a);
+    b = num_coerce(b);
     if (!a || !b || a->kind != PY_INT || b->kind != PY_INT) {
         if (err) *err = PY_NUM_TYPE;
         return 0;
@@ -1685,6 +1735,8 @@ PyObject *py_shift(PyObject *a, PyObject *b, int left, int *err) {
 
 PyObject *py_neg(PyObject *a) {
     if (!a) return 0;
+    a = num_coerce(a);
+    if (!a) return 0;
     if (a->kind == PY_INT)  return py_int_new(-((PyInt *)a)->value);
     if (a->kind == PY_FLOAT) return py_float_new(-((PyFloat *)a)->value);
     return 0;
@@ -1692,12 +1744,16 @@ PyObject *py_neg(PyObject *a) {
 
 PyObject *py_pos(PyObject *a) {
     if (!a) return 0;
+    a = num_coerce(a);
+    if (!a) return 0;
     if (a->kind == PY_INT)  return py_int_new(((PyInt *)a)->value);
     if (a->kind == PY_FLOAT) return py_float_new(((PyFloat *)a)->value);
     return 0;
 }
 
 PyObject *py_invert(PyObject *a) {
+    if (!a) return 0;
+    a = num_coerce(a);
     if (!a) return 0;
     if (a->kind == PY_INT)  return py_int_new(~((PyInt *)a)->value);
     return 0;

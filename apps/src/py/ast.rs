@@ -87,6 +87,13 @@ pub enum AstKind {
      * slice node at all, and parse_subscript() stopped at the ':' — so
      * `s[:5]` silently delivered `s[None]`… and `l[1:3]` delivered `l[1]`. */
     Slice,
+    /* `lambda a, b=1: a + b`. There was no lambda at all: the parser had no
+     * branch for the keyword, so the whole statement the lambda appeared in
+     * was thrown away by resync() — `f = lambda x: x` left `f` undefined
+     * (NameError) and `sorted(..., key=lambda t: t[1])` silently dropped the
+     * key. Appended after Slice so every earlier discriminant keeps the value
+     * the parser bakes into node heads. */
+    Lambda,
 }
 
 /* -------------------------------------------------------------------------
@@ -476,6 +483,22 @@ pub struct FunctionDefNode {
     pub _pad6: u8,
 }
 
+/* `lambda a, b=1: a + b`: parameters exactly like a `def` signature, and a
+ * single expression (not a suite) as the body. */
+#[repr(C)]
+pub struct LambdaNode {
+    pub head: NodeHead,
+    pub args_names: *const *const u8,
+    pub args_lens: *const u16,
+    pub nargs: u16,
+    pub _pad: u16,
+    pub body: *mut u8,
+    pub defaults: *mut *mut u8,
+    pub ndefaults: u16,
+    pub sig_error: u8,
+    pub _pad2: u8,
+}
+
 #[repr(C)]
 pub struct ClassDefNode {
     pub head: NodeHead,
@@ -672,6 +695,7 @@ impl_node_kind!(RaiseNode, AstKind::Raise);
 impl_node_kind!(ExprStmtNode, AstKind::ExprStmt);
 impl_node_kind!(DeleteNode, AstKind::Delete);
 impl_node_kind!(FunctionDefNode, AstKind::FunctionDef);
+impl_node_kind!(LambdaNode, AstKind::Lambda);
 impl_node_kind!(ClassDefNode, AstKind::ClassDef);
 impl_node_kind!(ImportNode, AstKind::Import);
 impl_node_kind!(ImportFromNode, AstKind::ImportFrom);
