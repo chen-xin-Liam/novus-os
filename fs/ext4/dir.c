@@ -1410,6 +1410,84 @@ static int dir_drop_named(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   return dir_drop_entry(fs, &d, dir_ino, phys, off);
 }
 
+/* Point an existing record at `new_ino` without moving it: the name, its
+ * length and the record's rec_len stay exactly where they are, only the inode
+ * number and the file-type byte change. Used when rename replaces an existing
+ * destination name: the record already carries the right name, so handing it
+ * to the source inode is one block write instead of a delete followed by an
+ * insert - and a failed write leaves the destination entry exactly as it was.
+ * `expect_ino` is the inode the record must currently name; the old type byte
+ * is handed back through `old_type_out` so a later rollback can restore it. */
+static int dir_repoint_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
+                             UINT32 dir_ino, UINT64 phys, UINT32 off,
+                             UINT32 expect_ino, UINT32 new_ino, UINT8 new_type,
+                             UINT8 *old_type_out) {
+  UINT32 room = dir_room(fs);
+  UINT32 cur = 0u;
+  int    found = 0;
+
+  if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+    return -1;
+  }
+  if (!dir_block_whole(fs, dir_ino, dir->gen, g_dirblk)) {
+    kputs("[EXT4] directory block checksum mismatch; rename refused\n");
+    return -1;
+  }
+  while (cur + 8u <= room) {
+    UINT32 rec = ext4_rd16(g_dirblk + cur + 4);
+
+    if (!dir_rec_ok(cur, rec, g_dirblk[cur + 6], fs->block_size)) {
+      kputs("[EXT4] directory record chain is broken; rename refused\n");
+      return -1;
+    }
+    if (cur == off) {
+      found = 1;
+      break;
+    }
+    cur += rec;
+  }
+  if (found == 0 || ext4_rd32(g_dirblk + off) != expect_ino) {
+    return -1;
+  }
+  if (old_type_out != NULL) {
+    *old_type_out = g_dirblk[off + 7];
+  }
+  ext4_wr32(g_dirblk + off, new_ino);
+  g_dirblk[off + 7] = new_type;
+  return dir_write(fs, dir, dir_ino, phys, g_dirblk);
+}
+
+/* The destination inode of a rename-overwrite has lost its name: drop the
+ * link count, or release the blocks and the inode itself when that was its
+ * last name. Mirrors the tail of ext4_unlink(); the replacement record is
+ * already published by the time this runs, so a failure here can only leave
+ * the old inode (or its blocks) behind - never a name pointing at nothing. */
+static int dir_release_replaced(ext4_fs_t *fs, UINT32 ino) {
+  ext4_inode_t dst;
+
+  if (ext4_inode_read(fs, ino, &dst) != 0) {
+    kputs("[EXT4] rename: replaced inode read failed\n");
+    return -1;
+  }
+  if (dst.links > 1u) {
+    dst.links--;
+    if (ext4_inode_write(fs, ino, &dst) != 0) {
+      kputs("[EXT4] rename: replaced file link count update failed\n");
+      return -1;
+    }
+    return 0;
+  }
+  if (ext4_inode_truncate(fs, ino) != 0) {
+    kputs("[EXT4] rename: replaced file truncate failed\n");
+    return -1;
+  }
+  if (ext4_free_inode(fs, ino) != 0) {
+    kputs("[EXT4] rename: replaced inode release failed\n");
+    return -1;
+  }
+  return 0;
+}
+
 /* Rename one entry: `oldname` in `olddir` becomes `newname` in `newdir`.
  *
  * The back end had no rename at all, so the dispatch layer's rename hook was
@@ -1423,12 +1501,16 @@ static int dir_drop_named(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
  *   1. resolve the old entry; refuse "." and ".." - they are structure.
  *   2. refuse to move a directory into its own subtree, by walking ".." up
  *      from the new parent until the root or the victim.
- *   3. drop an existing destination name first (a file may replace a file;
- *      replacing a directory is refused, since that would have to empty it).
- *   4. insert the new name, pointing at the same inode.
- *   5. re-find the old record and mark it deleted: step 4 may have split the
- *      block the record sits in, or grown a same-parent directory.
- *   6. for a directory that changed parent, repoint its ".." and move one link
+ *   3. if the destination name exists (a file may replace a file; replacing a
+ *      directory is refused), repoint that record at the source inode in one
+ *      write; the destination inode itself is only released after the old
+ *      name is gone. Dropping the old destination first, as the previous order
+ *      did, lost the destination file whenever the insert that followed
+ *      failed.
+ *   4. otherwise insert the new name, pointing at the same inode, and re-find
+ *      the old record and mark it deleted: the insert may have split the block
+ *      the record sits in, or grown a same-parent directory.
+ *   5. for a directory that changed parent, repoint its ".." and move one link
  *      count from the old parent to the new one.
  */
 int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
@@ -1447,6 +1529,10 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
   int          old_dec = 0;
   int          new_inc = 0;
   int          added = 0;
+  int          replaced = 0;
+  UINT64       dst_phys = 0;
+  UINT32       dst_off = 0;
+  UINT8        dst_type = 0;
 
   if (fs == NULL || oldname == NULL || newname == NULL) {
     return -1;
@@ -1521,6 +1607,7 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
     }
   }
 
+  ftype = (UINT8)((is_dir != 0) ? EXT4_FT_DIR : EXT4_FT_REG_FILE);
   dst_ino = ext4_lookup(fs, newdir, newname);
   if (dst_ino == src_ino) {
     return 0; /* a hard link renamed onto another of its own names */
@@ -1539,15 +1626,27 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
       kputs("[EXT4] rename: a directory cannot replace a file\n");
       return -1;
     }
-    if (ext4_unlink(fs, newdir, newname) != 0) {
+    /* The old destination's last name is about to disappear: make sure its
+     * blocks can be released before the name is handed to the source, so the
+     * swap never puts a name over an inode this driver would refuse to free. */
+    if (dst.links <= 1u && !ext4_inode_can_free(fs, dst_ino)) {
+      kputs("[EXT4] rename: destination inode cannot be freed; refused\n");
       return -1;
     }
-    /* Dropping the destination freed its blocks and rewrote directory
-     * records; the two cached parents are no longer what is on the volume. */
-    if (ext4_inode_read(fs, olddir, &srcdir) != 0 ||
-        ext4_inode_read(fs, newdir, &dstdir) != 0) {
+    if (dir_find_entry(fs, newdir, &dstdir, newname, &seen, &dst_phys,
+                       &dst_off) != 0) {
       return -1;
     }
+    /* The destination record already carries the final name: hand it to the
+     * source inode in place. The previous order unlinked the destination
+     * first - freeing its blocks and inode - and only then inserted the new
+     * name, so an insert that failed (a directory whose block write was lost,
+     * a torn record) returned -1 with the destination file gone for good. */
+    if (dir_repoint_entry(fs, &dstdir, newdir, dst_phys, dst_off, dst_ino,
+                          src_ino, ftype, &dst_type) != 0) {
+      return -1;
+    }
+    replaced = 1;
   }
 
   /* A directory moving to a new parent hands its ".." over first. The old
@@ -1586,13 +1685,14 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
     new_inc = 1;
   }
 
-  /* New name first: if the entry cannot be inserted, the old name is still
-   * there and nothing has been lost. */
-  ftype = (UINT8)((is_dir != 0) ? EXT4_FT_DIR : EXT4_FT_REG_FILE);
-  if (dir_add_entry(fs, newdir, newname, src_ino, ftype) != 0) {
-    goto rollback;
+  if (replaced == 0) {
+    /* New name first: if the entry cannot be inserted, the old name is still
+     * there and nothing has been lost. */
+    if (dir_add_entry(fs, newdir, newname, src_ino, ftype) != 0) {
+      goto rollback;
+    }
+    added = 1;
   }
-  added = 1;
 
   /* Re-find instead of reusing the offsets from above: dir_add_entry() may
    * have split the record the old name sits in, and a same-parent insert can
@@ -1603,15 +1703,31 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
       dir_drop_entry(fs, &srcdir, olddir, src_phys, src_off) != 0) {
     goto rollback;
   }
+  if (replaced != 0) {
+    /* The name now belongs to the source; only now is it safe to let the old
+     * destination inode go. A failure here leaves an orphaned inode (or its
+     * blocks) behind an already-completed rename, never a missing name. */
+    if (dir_release_replaced(fs, dst_ino) != 0) {
+      return -1;
+    }
+  }
   return 0;
 
 rollback:
-  /* Undo in reverse: the new name, then the two link counts, then "..". These
-   * are best-effort writes, but a failure injected at one block leaves the
-   * others healthy, and the volume comes back with the old name still the
-   * only one and all accounting where it was. */
+  /* Undo in reverse: the new name, the destination repoint, then the two link
+   * counts, then "..". These are best-effort writes, but a failure injected at
+   * one block leaves the others healthy, and the volume comes back with the
+   * old name still the only one and all accounting where it was. */
   if (added != 0) {
     (void)dir_drop_named(fs, newdir, newname);
+  }
+  if (replaced != 0) {
+    UINT8 restored_type = 0;
+
+    if (dir_repoint_entry(fs, &dstdir, newdir, dst_phys, dst_off, src_ino,
+                          dst_ino, dst_type, &restored_type) != 0) {
+      kputs("[EXT4] rename rollback: destination entry restore failed\n");
+    }
   }
   if (new_inc != 0) {
     ext4_inode_t parent;

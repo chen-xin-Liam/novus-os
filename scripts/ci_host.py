@@ -64,6 +64,14 @@ OPTIONAL_SHELL = (
     # now stay allocated (leaked), and blockmap_link() returns -2 so the caller
     # does not free its block either.
     "ext4-blockmap-clear-fail-selftest.sh",
+    # rename("a", "b") over an existing file used to unlink b first (dropping
+    # its name, freeing its blocks and inode) and only then insert the new
+    # name: a failed insert returned -1 with "a" still the source name and "b"
+    # gone for good. The destination record is now repointed at the source
+    # inode in place and the old inode is released only after the old name is
+    # dropped; fault injection over every write of the rename must never see
+    # the old name survive while the destination name vanished.
+    "ext4-rename-overwrite-fail-selftest.sh",
     # A 64-bit file offset turned into a 32-bit logical block: on an extents
     # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
     # file's first block and grew i_size to 16 TiB (and the read side handed
