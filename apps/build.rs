@@ -1,6 +1,35 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    // The root VERSION file is the only version source. Cargo needs an
+    // explicit rerun rule so a version bump rebuilds every app that reads
+    // env!("NOVUS_VERSION") / env!("NOVUS_VERSION_NAME").
+    let version_file = std::fs::read_to_string("../VERSION")
+        .expect("cannot read ../VERSION");
+    let mut version = None;
+    let mut version_name = None;
+    for line in version_file.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "NOVUS_VERSION" => version = Some(value.trim().trim_matches('"')),
+                "NOVUS_VERSION_NAME" => version_name = Some(value.trim().trim_matches('"')),
+                _ => {}
+            }
+        }
+    }
+    println!("cargo:rerun-if-changed=../VERSION");
+    println!(
+        "cargo:rustc-env=NOVUS_VERSION={}",
+        version.expect("VERSION: missing NOVUS_VERSION")
+    );
+    println!(
+        "cargo:rustc-env=NOVUS_VERSION_NAME={}",
+        version_name.expect("VERSION: missing NOVUS_VERSION_NAME")
+    );
     for input in [
         "imgview_jpeg.c",
         "../graphics/nd_jpeg.c",

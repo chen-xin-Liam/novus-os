@@ -6,6 +6,7 @@
 #define NOVUS_KERNEL_H
 
 #include "uefi.h"
+#include "version.h" /* generated from the root VERSION file */
 
 /* BSP kernel entry, called by the UEFI boot stage right after
  * ExitBootServices. The arguments describe the final EFI memory map
@@ -49,10 +50,9 @@ UINT64 cpu_uptime_us(void);
  * hardware counter on 32-bit implementations. */
 UINT64 hpet_us(void);
 
-/* Kernel version, as NKM module headers state it (spec 3.2: a module is
- * refused when its min_kernel_ver is higher than this). Major in the
- * high 32 bits, minor in the low 32 bits: 1.0. */
-#define NOVUS_KERNEL_VERSION 0x0000000100000000ULL
+/* Kernel version for NKM module headers (spec 3.2): a module is refused
+ * when its min_kernel_ver is higher than this. Major in the high 32 bits,
+ * minor in the low 32 bits. Defined in the generated version.h above. */
 
 /* Freestanding memory helpers; the compiler may emit calls to these. */
 #if CONFIG_BIOS_BOOT
