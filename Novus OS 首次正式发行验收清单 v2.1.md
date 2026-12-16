@@ -34,9 +34,11 @@
 
 > **本轮确认（2026-12-16）**：1.4 版本一致性 4 项已收口，证据 EV-20261216-01～04。版本唯一真源为根目录 `VERSION`（`NOVUS_VERSION=1.6.0`、`NOVUS_VERSION_NAME=V1.6-FinalSpec`）；`make check-version` 17/17 通过，`make iso` / `make disk-img` 产出带版本号镜像，镜像内 `/etc/os-release` 可读，构建时间/主机/提交写入 `out/RELEASE`。
 
+> **本轮确认（2026-12-16）**：2.1 服务调用与传输体系 9 项已收口，证据 EV-20261216-05～08。`make check-svc` 17/17 通过；`scripts/svc-abi-selftest.sh` 跑完 2061 项断言、1000 线程 × 10 次调用（资源槽全部归还）与 100 万组随机参数；`make -j4 all` 成功，`make smoke` 桌面 4.26s 绘制且串口输出 `[SVC] ... (0x47 registered numbers)`，即 71 个操作号在运行时已登记。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 9 项（2026-12-07 五项 + 2026-12-16 版本一致性四项），其余条目的完成状态不变。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 18 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项），其余条目的完成状态不变。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -164,23 +166,23 @@
 
 ## 2\.1 服务调用与传输体系
 
-* [ ] 0032｜服务操作号与传输调用号统一登记在 kernel/svc.h，编号唯一、无重复、无空洞、无越界
+* [x] 0032｜服务操作号与传输调用号统一登记在 kernel/svc.h，编号唯一、无重复、无空洞、无越界（证据 EV-20261216-05（out/ci/svc-abi.json：54 个 SYS_* 编号唯一且落在 1..71；g_svc_ops 按编号索引 0..71 共 72 行，39 与 44–59 显式保留，无空洞/重复/越界））
 
-* [ ] 0033｜g_syscalls[] 注册完整；新增操作号必须同时更新 svc.h、svc.c 分派与应用侧 sys::is_transport()
+* [x] 0033｜g_syscalls[] 注册完整；新增操作号必须同时更新 svc.h、svc.c 分派与应用侧 sys::is_transport()（证据 EV-20261216-05（out/ci/svc-abi.json：0033-g-syscalls-complete 54/54、transport-parity 12/12、app-calls-registered 全通过，漂移即令 make check-svc 失败））
 
-* [ ] 0034｜用户态指针校验（地址范围、可读可写属性）全覆盖
+* [x] 0034｜用户态指针校验（地址范围、可读可写属性）全覆盖（证据 EV-20261216-05（out/ci/svc-abi.json：54 个可调用操作均声明 SVC_A_* 校验形状）+ EV-20261216-06（out/ci/svc-abi-selftest.log：只读页写入、内核地址、跨页缝隙均被拒绝））
 
-* [ ] 0035｜长度参数上限校验，防整数溢出（len \* size 溢出）
+* [x] 0035｜长度参数上限校验，防整数溢出（len \* size 溢出）（证据 EV-20261216-06（out/ci/svc-abi-selftest.log：mul-overflow / mul-hardmax / len-cap 通过，100 万组随机参数无溢出接受））
 
-* [ ] 0036｜空指针、非法句柄、越权访问均返回明确错误码
+* [x] 0036｜空指针、非法句柄、越权访问均返回明确错误码（证据 EV-20261216-05（out/ci/svc-abi.json：0036-specific-refusals 通过，SVC_EFAULT/EINVAL/EACCES/EPERM/ENOSYS/ENOMEM 分类返回））
 
-* [ ] 0037｜错误码统一规范，用户态可正确区分失败原因
+* [x] 0037｜错误码统一规范，用户态可正确区分失败原因（证据 EV-20261216-05（out/ci/svc-abi.json：0037-errno-parity 通过，kernel/errno.h 与 apps/src/sys.rs 各 21 个 SVC_E* 值一致））
 
-* [ ] 0038｜所有申请资源（内存、句柄、锁、设备引用）100% 回收
+* [x] 0038｜所有申请资源（内存、句柄、锁、设备引用）100% 回收（证据 EV-20261216-06（out/ci/svc-abi-selftest.log：1000 线程 × 10 次调用后 32 个资源槽全部释放）+ EV-20261216-07（out/ci/smoke/serial.log 无 SVC 拒绝/崩溃））
 
-* [ ] 0039｜单调用并发 1000 次压测无泄漏
+* [x] 0039｜单调用并发 1000 次压测无泄漏（证据 EV-20261216-06（out/ci/svc-abi-selftest.log：1000 线程并发、10000 次调用、零失败、槽位全部归还））
 
-* [ ] 0040｜非法参数模糊测试（fuzzing）不触发内核崩溃
+* [x] 0040｜非法参数模糊测试（fuzzing）不触发内核崩溃（证据 EV-20261216-06（out/ci/svc-abi-selftest.log：100 万组随机参数、93758 接受/906242 拒绝、零崩溃零误接受）+ EV-20261216-08（out/ci/svc-smoke.log：make smoke PASS，桌面 4.26s，无致命标记））
 
 ## 2\.2 内存管理
 

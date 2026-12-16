@@ -28,6 +28,20 @@
 #define NOVUS_SVC_H
 
 #include "uefi.h"
+#include "errno.h"
+#include "svc_validate.h"
+
+/* One dense row per operation number lives in svc.c. The numbers below are
+ * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
+ * is not an operation has an explicit reserved row rather than being a hole
+ * the dispatcher might mistake for a valid one. */
+#define SVC_OP_MAX 71u
+
+/* Argument ceilings shared by the FS handlers and the service validator.
+ * They used to be private #defines in trap.c; keeping them here makes the
+ * registry's max_len fields and the handlers read the same source. */
+#define FS_PATH_MAX 256u
+#define FS_IO_MAX   4096u
 
 /* Service operation numbers. These are the numbers the applications used
  * as syscall numbers; the transport they travel on changed, the numbers
@@ -129,5 +143,24 @@ int svc_is_transport(UINT32 op);
 /* How many requests the service port served, and how many it refused. */
 UINT32 svc_call_count(void);
 UINT32 svc_refused_count(void);
+
+/* The registry is indexed directly by operation number: row 0 is the
+ * sentinel for "not an operation", and rows 1..SVC_OP_MAX are the closed
+ * set of numbers the ABI knows about. `args == SVC_A_RESERVED` marks a
+ * slot that is intentionally unassigned. */
+typedef struct {
+  UINT32      num;
+  const char *name;
+  UINT32      cap;
+  UINT8       transport;
+  UINT8       args;
+  UINT32      max_len;
+} svc_op_desc_t;
+
+extern const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u];
+
+/* Lookups used by the service layer and the trap dispatcher. */
+int svc_op_valid(UINT32 op);
+const svc_op_desc_t *svc_op_desc(UINT32 op);
 
 #endif /* NOVUS_SVC_H */

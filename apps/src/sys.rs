@@ -13,6 +13,62 @@
 
 use core::arch::asm;
 
+/* ---- svc ABI error codes (mirror of kernel/errno.h) -------------------
+ * A refused request carries one of these instead of a bare -1, so a caller
+ * can distinguish a bad pointer from a missing capability. All codes are
+ * negative, so the usual `result < 0` test still works. `make check-svc`
+ * verifies this table against the C header.
+ */
+pub const SVC_OK: i64 = 0;
+pub const SVC_EGENERIC: i64 = -1;
+pub const SVC_EINVAL: i64 = -2;
+pub const SVC_EFAULT: i64 = -3;
+pub const SVC_EBADF: i64 = -4;
+pub const SVC_EACCES: i64 = -5;
+pub const SVC_EPERM: i64 = -6;
+pub const SVC_ENOMEM: i64 = -7;
+pub const SVC_ENOSPC: i64 = -8;
+pub const SVC_EBUSY: i64 = -9;
+pub const SVC_ENOSYS: i64 = -10;
+pub const SVC_ERANGE: i64 = -11;
+pub const SVC_EEXIST: i64 = -12;
+pub const SVC_ENOENT: i64 = -13;
+pub const SVC_EINTR: i64 = -14;
+pub const SVC_EAGAIN: i64 = -15;
+pub const SVC_EFBIG: i64 = -16;
+pub const SVC_ESPIPE: i64 = -17;
+pub const SVC_ENOTSUP: i64 = -18;
+pub const SVC_EOVERFLOW: i64 = -19;
+pub const SVC_ETIMEDOUT: i64 = -20;
+
+/// Human-readable name for an svc result, for diagnostics and the shell.
+pub fn svc_error_name(code: i64) -> &'static str {
+    match code {
+        SVC_OK => "ok",
+        SVC_EGENERIC => "failed",
+        SVC_EINVAL => "invalid argument",
+        SVC_EFAULT => "bad user pointer",
+        SVC_EBADF => "bad handle",
+        SVC_EACCES => "denied by ABI",
+        SVC_EPERM => "missing capability",
+        SVC_ENOMEM => "out of memory",
+        SVC_ENOSPC => "no space",
+        SVC_EBUSY => "busy",
+        SVC_ENOSYS => "unknown operation",
+        SVC_ERANGE => "length out of range",
+        SVC_EEXIST => "already exists",
+        SVC_ENOENT => "not found",
+        SVC_EINTR => "interrupted",
+        SVC_EAGAIN => "try again",
+        SVC_EFBIG => "file too large",
+        SVC_ESPIPE => "not seekable",
+        SVC_ENOTSUP => "not supported",
+        SVC_EOVERFLOW => "integer overflow",
+        SVC_ETIMEDOUT => "timed out",
+        _ => "unknown error",
+    }
+}
+
 /// Issue one operation. Argument order matches the kernel's convention:
 /// rax = number, rdi/rsi/rdx/r10 = arguments, rax = result.
 #[inline]
@@ -28,8 +84,10 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     ret
 }
 
-/// The operations that travel over the trap. The list mirrors the kernel's
-/// svc_is_transport(); a number that is not here is a service.
+/// The operations that travel over the trap. This set mirrors the kernel's
+/// svc_is_transport(); a number that is not here is a service. `make
+/// check-svc` fails if it drifts from the kernel registry or svc.c, so
+/// adding an operation updates all three.
 #[inline]
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60 | 66 | 67)
