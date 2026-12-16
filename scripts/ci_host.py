@@ -56,6 +56,14 @@ OPTIONAL_SHELL = (
     # data write left the map naming a block that still held the deleted
     # file's bytes - a short retry then read those bytes back.
     "ext4-blockmap-fail-selftest.sh",
+    # A classic block map growing into its depth-2 tree rewrites the existing
+    # leaf and then the existing root. When the root write failed and the clear
+    # write of the leaf slot after it failed too, the old fail path still freed
+    # the data block: the live leaf on the medium kept pointing at a block the
+    # bitmap handed out again. Blocks still reachable from an uncleared slot
+    # now stay allocated (leaked), and blockmap_link() returns -2 so the caller
+    # does not free its block either.
+    "ext4-blockmap-clear-fail-selftest.sh",
     # A 64-bit file offset turned into a 32-bit logical block: on an extents
     # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
     # file's first block and grew i_size to 16 TiB (and the read side handed

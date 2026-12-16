@@ -802,9 +802,20 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
        * every entry the directory already held - "." and ".." included - went
        * with them. blockmap_link() counts the block itself. */
       (void)ext4_blockmap_link_snap(fs, &dir, nblocks);
-      if (blockmap_link(fs, &dir, nblocks, newblk) != 0) {
-        (void)ext4_free_block(fs, newblk);
-        return -1;
+      {
+        int lrc = blockmap_link(fs, &dir, nblocks, newblk);
+
+        if (lrc != 0) {
+          /* -2: a pointer slot still names newblk (its clear write failed),
+           * so releasing the block would leave the live map pointing at a
+           * free block; keep it allocated and report the failure. */
+          if (lrc == -2) {
+            kputs("[EXT4] dir grow: pointer slot rollback incomplete; block kept\n");
+          } else {
+            (void)ext4_free_block(fs, newblk);
+          }
+          return -1;
+        }
       }
     }
     dir.size = (UINT64)(nblocks + 1u) * fs->block_size;

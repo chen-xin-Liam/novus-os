@@ -788,9 +788,17 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
         /* A classic map names the block through a direct slot or an indirect
          * tree, and the tree parts are allocated here. A failure leaves the
          * pointers this call wrote cleared and the block itself still ours,
-         * so it goes back to the bitmap with the write that failed. */
-        if (blockmap_link(fs, &in, lblk, phys) != 0) {
-          (void)ext4_free_block(fs, phys);
+         * so it goes back to the bitmap with the write that failed. The one
+         * exception is -2: a pointer slot could not be cleared and still
+         * names this block, so releasing it would hand out a block the map
+         * on the medium refers to - it stays allocated (leaked) instead. */
+        rc = blockmap_link(fs, &in, lblk, phys);
+        if (rc != 0) {
+          if (rc == -2) {
+            kputs("[EXT4] write: pointer slot rollback incomplete; block kept\n");
+          } else {
+            (void)ext4_free_block(fs, phys);
+          }
           goto partial;
         }
         mapped_any = 1;
@@ -1234,17 +1242,71 @@ static int blockmap_hook(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk,
 
 fail:
   /* Clear the slots first: a pointer that survives would name a block the
-   * bitmap is about to hand to someone else. */
-  for (k = nw; k > 0u; k--) {
-    if (ext4_blk_read(fs, wblk[k - 1u], g_blk3) == 0) {
-      ext4_wr32(g_blk3 + wslot[k - 1u] * 4u, 0);
-      (void)ext4_blk_write(fs, wblk[k - 1u], g_blk3);
+   * bitmap is about to hand to someone else. A clear write that itself fails
+   * must not be followed by freeing the child: the slot on the medium still
+   * names it, so releasing it would leave a live pointer block pointing at a
+   * free block (the next allocation reuses it and two files share a block).
+   * Work out which blocks are still reachable from such a slot and keep them
+   * out of the bitmap - a leak is the safe failure here. When the caller's
+   * own block is one of them, -2 tells the caller not to release it either. */
+  {
+    int clear_ok[3];
+    int referenced[3];
+    int any_failed = 0;
+    int data_kept = 0;
+
+    for (k = 0; k < nw; k++) {
+      clear_ok[k] = 0;
+      referenced[k] = 0;
+      if (ext4_blk_read(fs, wblk[k], g_blk3) == 0) {
+        ext4_wr32(g_blk3 + wslot[k] * 4u, 0);
+        if (ext4_blk_write(fs, wblk[k], g_blk3) == 0) {
+          clear_ok[k] = 1;
+        }
+      }
+      if (clear_ok[k] == 0) {
+        any_failed = 1;
+      }
+    }
+    if (any_failed != 0) {
+      /* wblk[k] sits at pointer level k+1. The top one rewritten is on the
+       * medium's live tree only when it existed before this call; anything
+       * this call allocated hangs off a slot whose write failed or off the
+       * inode slot, which is not updated until the end. */
+      referenced[nw - 1u] = (fresh[nw - 1u] == 0) ? 1 : 0;
+      for (k = nw; k > 1u; k--) {
+        if (referenced[k - 1u] != 0 && clear_ok[k - 1u] == 0) {
+          referenced[k - 2u] = 1;
+        }
+      }
+      if (referenced[0] != 0 && clear_ok[0] == 0) {
+        data_kept = 1;
+      }
+    }
+    for (k = 0; k < nmade; k++) {
+      int keep = 0;
+
+      if (own != 0 && data_kept != 0 && made[k] == data) {
+        keep = 1;
+      }
+      if (any_failed != 0) {
+        UINT32 j;
+
+        for (j = 0; j < nw; j++) {
+          if (fresh[j] != 0 && path[j] == made[k] && referenced[j] != 0) {
+            keep = 1;
+          }
+        }
+      }
+      if (keep == 0) {
+        (void)ext4_free_block(fs, made[k]);
+      }
+    }
+    in->blocks = blocks_before;
+    if (own == 0 && data_kept != 0) {
+      return -2;
     }
   }
-  for (k = 0; k < nmade; k++) {
-    (void)ext4_free_block(fs, made[k]);
-  }
-  in->blocks = blocks_before;
   return -1;
 }
 
