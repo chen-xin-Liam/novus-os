@@ -297,6 +297,8 @@ fn sidebar(w: &mut wm::Win, page: Page) {
 
     w.text(24, ui::ch() - 42, ui::dim(), ui::l("内核安装服务", "Kernel install service"));
     w.text(24, ui::ch() - 24, ui::dim(), ui::l("写入前会再次确认", "You will confirm again before writing"));
+    let v = env!("NOVUS_VERSION");
+    w.text(ui::nav_w() - 14 - ui::width(v), ui::ch() - 24, ui::dim(), v);
 }
 
 fn header(w: &mut wm::Win, title: &str, subtitle: &str) {

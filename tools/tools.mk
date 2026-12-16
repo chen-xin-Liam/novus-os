@@ -98,6 +98,13 @@ ESP_TPL   := out/esp-tpl.img
 ESP_IMG   := out/esp.img
 NOVUS_IMG := out/novus.img
 ISO_IMG   := out/novus-live.iso
+# Release metadata and distributive image names derive from the root VERSION
+# file. The versioned name is what ships; the fixed name stays as the stable
+# input for scripts and CI targets.
+NOVUS_VERSION   := $(shell python3 scripts/gen_version.py --print NOVUS_VERSION)
+RELEASE_ISO     := out/novus-live-$(NOVUS_VERSION).iso
+RELEASE_DISK    := out/novus-desktop-$(NOVUS_VERSION).img
+RELEASE_META    := out/.release-meta
 INSTALL_ESP_IMG  := out/esp-install.img
 INSTALL_ISO_IMG  := out/novus-install.iso
 INSTALL_MARKER   := out/INSTALL.YES
@@ -422,8 +429,18 @@ FONT_PUT :=
 # system partition instead of being linked into NOVUS.EFI: the volume is a
 # fixed 8 MiB, so the EFI shrinks while the FAT images do not grow. The
 # kernel reads /font.bin during the boot-stage mount window and caches it.
-$(NOVUS_IMG): $(MKFSNOVUS) graphics/nd_font_data.bin $(FONT_SRC) | out
-	MSYS2_ARG_CONV_EXCL='*' $(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin $(FONT_PUT)
+# Build-time metadata: os-release is deterministic (VERSION only), while
+# RELEASE records the build timestamp, host and git commit of this build.
+$(RELEASE_META): VERSION scripts/gen_version.py | out
+	python3 scripts/gen_version.py --release out
+	@touch $@
+
+.PHONY: release-meta
+release-meta: | out
+	python3 scripts/gen_version.py --release out
+
+$(NOVUS_IMG): $(MKFSNOVUS) graphics/nd_font_data.bin $(FONT_SRC) $(RELEASE_META) | out
+	MSYS2_ARG_CONV_EXCL='*' $(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin --put out/os-release /etc/os-release $(FONT_PUT)
 
 esp: $(ESP_IMG)
 
@@ -495,8 +512,12 @@ $(NKM_TEST_H) $(NKM_MOD): $(RUST_DEPS)
 # 'iso' is phony, so this recipe always runs and naming the artifact is
 # what keeps an up-to-date tree from looking like nothing happened. Only
 # the rule below rebuilds, and only when a real input changed.
-iso: $(ISO_IMG)
+iso: $(ISO_IMG) $(RELEASE_ISO)
 	@echo "iso: $(ISO_IMG) ($(shell wc -c < $(ISO_IMG) 2>/dev/null || echo 0) bytes)"
+	@echo "iso: $(RELEASE_ISO) ($(shell wc -c < $(RELEASE_ISO) 2>/dev/null || echo 0) bytes)"
+
+$(RELEASE_ISO): $(ISO_IMG)
+	cp $< $@
 
 # The ISO holds the ESP twice, for two readers: embedded as the El Torito
 # boot image, which is what boots it, and published as a directory tree,
@@ -602,7 +623,10 @@ run-install: iso-install $(INSTALL_TARGET)
 # A complete bootable disk: GPT, ESP and the NovusFS system partition,
 # the same layout the live installer writes. Built here so a device or an
 # image file can be seeded without a running Novus.
-disk-img: $(DISK_DESKTOP) $(DISK_SHELL)
+disk-img: $(DISK_DESKTOP) $(DISK_SHELL) $(RELEASE_DISK)
+
+$(RELEASE_DISK): $(DISK_DESKTOP)
+	cp $< $@
 
 $(DISK_IMG): $(MKDISK) $(ESP_TPL) $(NOVUS_IMG) | out
 	$(MKDISK) $@ $(DISK_SIZE_MB) $(ESP_TPL) $(NOVUS_IMG)
