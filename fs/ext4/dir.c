@@ -1290,7 +1290,16 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (ext4_inode_truncate(fs, found_ino) != 0) {
     return -1;
   }
-  (void)ext4_free_inode(fs, found_ino);
+  /* The blocks are back and the inode record is cleared, but until its bit in
+   * the inode bitmap is cleared the inode number stays owned by a name that no
+   * longer exists: the old call cast the result to void and returned 0, so a
+   * failed bitmap write (or a group/superblock update on the way out) leaked
+   * the inode silently. Report the refusal like truncate does above; the name
+   * is already gone, so there is nothing left to roll back. */
+  if (ext4_free_inode(fs, found_ino) != 0) {
+    kputs("[EXT4] unlink: inode release failed\n");
+    return -1;
+  }
   return 0;
 }
 

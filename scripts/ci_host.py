@@ -93,6 +93,12 @@ OPTIONAL_SHELL = (
     # Refusals are recorded while the rest of the direct/indirect map is still
     # released, and truncate returns -1.
     "ext4-trunc-blockmap-free-fail-selftest.sh",
+    # unlink cast the final ext4_free_inode() to void: when the inode-bitmap
+    # write or its group/superblock update failed, the name was gone and the
+    # blocks were back, but the inode bit stayed set (the inode number leaked)
+    # while unlink returned 0. A refused inode release now logs and returns -1
+    # for both a last-link file and an empty directory.
+    "ext4-unlink-free-fail-selftest.sh",
     # mkdir/unlink cast the parent's link-count write and the group's
     # used_dirs write to void: a failed inode-table write still returned a live
     # subdirectory with the parent under-linked, or removed a name while the
