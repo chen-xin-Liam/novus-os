@@ -134,6 +134,12 @@ OPTIONAL_SHELL = (
     # while unlink returned 0. A refused inode release now logs and returns -1
     # for both a last-link file and an empty directory.
     "ext4-unlink-free-fail-selftest.sh",
+    # unlink/rmdir dropped the name first, then called ext4_inode_truncate().
+    # A refused inode-table clear left the name gone, the blocks and inode bit
+    # still charged and (for rmdir) the parent under-linked: an unreachable
+    # orphan. The parent block is now snapshotted before the drop and put back
+    # with the parent accounting when truncate refuses.
+    "ext4-unlink-trunc-fail-selftest.sh",
     # mkdir/unlink cast the parent's link-count write and the group's
     # used_dirs write to void: a failed inode-table write still returned a live
     # subdirectory with the parent under-linked, or removed a name while the

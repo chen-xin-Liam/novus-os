@@ -37,6 +37,10 @@ static UINT8 g_dirblk[EXT4_BLOCK_MAX];
  * tree is about to rewrite (see dir_grow_undo_extent()). */
 static UINT8 g_dir_snap[EXT4_BLOCK_MAX];
 
+/* Copy of the parent's directory block taken by ext4_unlink() before the
+ * removed name is dropped (see the truncate-failure rollback there). */
+static UINT8 g_unlink_snap[EXT4_BLOCK_MAX];
+
 /* The inode flag that says a directory is indexed (htree). */
 #define EXT4_INDEX_FL 0x1000u
 
@@ -1167,10 +1171,15 @@ static int dir_drop_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
 
 int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   ext4_inode_t dir;
+  ext4_inode_t parent;
   UINT32       found_ino = 0;
   UINT64       found_phys = 0;
   UINT32       found_off = 0;
+  UINT32       g = 0;
+  int          dec_link = 0;
+  int          dec_group = 0;
 
+  memset(&parent, 0, sizeof(parent));
   if (fs == NULL || name == NULL) {
     return -1;
   }
@@ -1254,11 +1263,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
      * cast to void, so a failed inode-table write during rmdir still returned
      * 0 with the parent over-linked for good. */
     {
-      ext4_inode_t parent;
-      UINT32       g = (found_ino - 1u) / fs->inodes_per_group;
-      int          dec_link = 0;
-      int          dec_group = 0;
-
+      g = (found_ino - 1u) / fs->inodes_per_group;
       if (is_dir != 0) {
         if (ext4_inode_read(fs, dir_ino, &parent) != 0) {
           return -1;
@@ -1279,26 +1284,69 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
             if (dec_link != 0) {
               parent.links++;
               (void)ext4_inode_write(fs, dir_ino, &parent);
+              dec_link = 0;
             }
             return -1;
           }
           dec_group = 1;
         }
       }
-      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
+      /* Keep the parent's block before the name is dropped: if the truncate
+       * below refuses, the name (and the parent accounting above) has to come
+       * back, or the file survives on disk with no name pointing at it and its
+       * blocks and inode bit stay charged for good. */
+      if (ext4_blk_read(fs, found_phys, g_unlink_snap) != 0) {
         if (dec_group != 0) {
           fs->groups[g].used_dirs++;
           (void)ext4_group_update(fs, g);
+          dec_group = 0;
         }
         if (dec_link != 0) {
           parent.links++;
           (void)ext4_inode_write(fs, dir_ino, &parent);
+          dec_link = 0;
+        }
+        return -1;
+      }
+      if (dir_drop_entry(fs, &dir, dir_ino, found_phys, found_off) != 0) {
+        if (dec_group != 0) {
+          fs->groups[g].used_dirs++;
+          (void)ext4_group_update(fs, g);
+          dec_group = 0;
+        }
+        if (dec_link != 0) {
+          parent.links++;
+          (void)ext4_inode_write(fs, dir_ino, &parent);
+          dec_link = 0;
         }
         return -1;
       }
     }
   }
   if (ext4_inode_truncate(fs, found_ino) != 0) {
+    /* The inode clear was refused (typically its inode-table write) after the
+     * name had already been removed. Put the parent block back byte for byte
+     * from the snapshot - the name returns pointing at the inode, which the
+     * refused truncate left intact - then give the parent its link and
+     * directory count back. If the block write itself fails the name stays
+     * gone, so the counters are left as they are to match that state. */
+    kputs("[EXT4] unlink: truncate failed; restoring name\n");
+    if (ext4_blk_write(fs, found_phys, g_unlink_snap) == 0) {
+      if (dec_group != 0) {
+        fs->groups[g].used_dirs++;
+        if (ext4_group_update(fs, g) != 0) {
+          kputs("[EXT4] unlink: rollback used_dirs failed\n");
+        }
+      }
+      if (dec_link != 0) {
+        parent.links++;
+        if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
+          kputs("[EXT4] unlink: rollback parent link failed\n");
+        }
+      }
+    } else {
+      kputs("[EXT4] unlink: directory block rollback failed\n");
+    }
     return -1;
   }
   /* The blocks are back and the inode record is cleared, but until its bit in
