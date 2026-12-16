@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -58,6 +58,9 @@ check-host: | $(CI_DIR)
 
 check: | $(CI_DIR)
 	$(PYTHON) scripts/ci_check.py
+
+check-version: | $(CI_DIR)
+	$(PYTHON) scripts/check_version_consistency.py
 
 check-lint: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py
