@@ -18,6 +18,7 @@ from ci_common import (
     BASELINE, ROOT, cargo_env, dump_json, ensure_out,
     generated_drift, report, run,
 )
+from check_version_consistency import run_checks as check_version
 
 SKIP_DIRS = {".git", "build", "out", "esp", "target", ".codebuddy", ".vscode", ".trae"}
 MAX_TRACKED_BYTES = 10 * 1024 * 1024
@@ -297,6 +298,7 @@ def main() -> int:
         ("commented-code", lambda: check_commented_code(files)),
         ("include-graph", lambda: check_include_cycles(files)),
         ("toolchain", lambda: check_toolchain(files)),
+        ("version-consistency", check_version),
         ("rust-check", check_rust),
     ):
         try:
