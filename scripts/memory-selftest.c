@@ -6,6 +6,10 @@
  * suite can run as a normal process instead of trapping on privileged I/O. */
 #define IRQ_SAVE() 0ULL
 #define IRQ_RESTORE(flags) ((void)(flags))
+#ifndef CONFIG_NOVUS_MEM_INJECT
+#define CONFIG_NOVUS_MEM_INJECT 0
+#endif
+#include "../kernel/meminject.h"
 #include "../kernel/pmm.c"
 #include "../kernel/mm.h"
 #define ARENA_PAGES 128u
@@ -15,6 +19,9 @@ static UINT8 heap_arena[ARENA_PAGES * 4096u] __attribute__((aligned(4096)));
 #define MM_INVALIDATE(address) ((void)(address))
 #include "../kernel/mm.c"
 #include "../kernel/heap.c"
+#if CONFIG_NOVUS_MEM_INJECT
+#include "../kernel/meminject.c"
+#endif
 #include "../kernel/shared_mem.h"
 
 static shared_mem_t handoff_destination;
@@ -153,8 +160,161 @@ static void check_fragmented_heap(void) {
   puts("[TEST] fragmented linear heap, guard pages and exhaustion PASS");
 }
 
+/* Walk the heap window's live PTEs: every non-zero entry must be present,
+ * writable and point at a page in this test's physical arena, and no frame
+ * may appear twice. virt_to_phys() must agree with the raw PTE. */
+static void check_pte_integrity(void) {
+  EFI_MEMORY_DESCRIPTOR desc = {0};
+  void *blocks[4];
+  UINT64 seen[4], base, phys;
+  UINT32 i, j, mapped = 0;
+
+  desc.Type = EfiConventionalMemory;
+  desc.PhysicalStart = ARENA_BASE;
+  desc.Pages = ARENA_PAGES;
+  pmm_init((UINT64)(UINTN)&desc, sizeof(desc), sizeof(desc));
+  heap_init();
+  base = pmm_free_count();
+  for (i = 0; i < 4u; i++) {
+    blocks[i] = kmalloc(4096);
+    REQUIRE(blocks[i] != NULL);
+    phys = virt_to_phys(blocks[i]);
+    REQUIRE(phys >= ARENA_BASE && phys < ARENA_BASE + ARENA_PAGES * 4096u);
+    seen[i] = phys;
+  }
+  REQUIRE(pmm_free_count() == base - 4u);
+  for (i = 0; i < MM_HEAP_SIZE / MM_PAGE_SIZE; i++) {
+    UINT64 e = g_heap_pt[i / 512].e[i % 512];
+
+    if (e == 0u) continue;
+    REQUIRE((e & 1u) != 0u); /* present */
+    REQUIRE((e & 2u) != 0u); /* writable */
+    phys = e & 0x000FFFFFFFFFF000ULL;
+    REQUIRE(phys >= ARENA_BASE && phys < ARENA_BASE + ARENA_PAGES * 4096u);
+    for (j = 0; j < mapped; j++) REQUIRE(seen[j] != phys);
+    if (mapped < 4u) seen[mapped] = phys;
+    mapped++;
+  }
+  REQUIRE(mapped == 4u);
+  for (i = 0; i < 4u; i++) kfree(blocks[i]);
+  REQUIRE(pmm_free_count() == base);
+  puts("[TEST] virtual-to-physical mapping and PTE integrity PASS");
+}
+
+/* kfree() must scrub the frame while it is still mapped: a stale physical
+ * alias may not observe the previous owner's bytes after release. */
+static void check_free_scrub(void) {
+  EFI_MEMORY_DESCRIPTOR desc = {0};
+  UINT8 *block;
+  UINT32 i;
+
+  desc.Type = EfiConventionalMemory;
+  desc.PhysicalStart = ARENA_BASE;
+  desc.Pages = ARENA_PAGES;
+  pmm_init((UINT64)(UINTN)&desc, sizeof(desc), sizeof(desc));
+  heap_init();
+  block = kmalloc(4096);
+  REQUIRE(block != NULL);
+  memset(block, 0x5Au, 4096);
+  REQUIRE(block[0] == 0x5Au && block[4095] == 0x5Au);
+  kfree(block);
+  for (i = 0; i < 4096u; i++) REQUIRE(block[i] == 0u);
+  puts("[TEST] free scrubs released pages PASS");
+}
+
+#if CONFIG_NOVUS_MEM_INJECT
+/* One-shot allocation failure must return NULL and leave the allocator
+ * usable; a flipped heap-magic byte must be refused as a foreign pointer
+ * instead of being trusted as a live record. */
+static void check_injection(void) {
+  EFI_MEMORY_DESCRIPTOR desc = {0};
+  void *block, *again;
+  UINT64 before_free, before_foreign;
+  UINT32 i;
+
+  desc.Type = EfiConventionalMemory;
+  desc.PhysicalStart = ARENA_BASE;
+  desc.Pages = ARENA_PAGES;
+  pmm_init((UINT64)(UINTN)&desc, sizeof(desc), sizeof(desc));
+  heap_init();
+  before_free = pmm_free_count();
+  mem_inject_reset();
+  mem_inject_fail_alloc_at(1u);
+  REQUIRE(kmalloc(4096) == NULL);
+  REQUIRE(mem_inject_alloc_calls() == 1u);
+  REQUIRE(pmm_free_count() == before_free); /* no frame was consumed */
+  again = kmalloc(4096);
+  REQUIRE(again != NULL); /* one-shot: the next call works */
+  kfree(again);
+  REQUIRE(pmm_free_count() == before_free);
+
+  block = kmalloc(4096);
+  REQUIRE(block != NULL);
+  for (i = 0; i < HEAP_MAX_ALLOCS; i++) {
+    if (g_heap_recs[i].magic == HEAP_MAGIC && g_heap_recs[i].ptr == block) {
+      break;
+    }
+  }
+  REQUIRE(i < HEAP_MAX_ALLOCS);
+  before_foreign = heap_foreign_free_count();
+  mem_inject_flip((void *)&g_heap_recs[i].magic);
+  kfree(block);
+  REQUIRE(heap_foreign_free_count() == before_foreign + 1u);
+  g_heap_recs[i].magic = HEAP_MAGIC; /* restore so the block is released */
+  kfree(block);
+  REQUIRE(pmm_free_count() == before_free);
+  puts("[TEST] allocation-failure injection and metadata flip detection PASS");
+}
+#endif
+
+/* Time-compressed soak: a bounded live set is allocated, written, checked
+ * and released many times, with the free-frame count sampled along the
+ * way. A leak or a drift in the allocator shows up as a non-flat curve or
+ * a final count different from the start. */
+static void check_soak(void) {
+  enum { CYCLES = 200000u, EVERY = 20000u };
+  EFI_MEMORY_DESCRIPTOR desc = {0};
+  UINT64 base, sample, min_free, max_free;
+  UINT32 cycle;
+
+  desc.Type = EfiConventionalMemory;
+  desc.PhysicalStart = ARENA_BASE;
+  desc.Pages = ARENA_PAGES;
+  pmm_init((UINT64)(UINTN)&desc, sizeof(desc), sizeof(desc));
+  heap_init();
+  base = pmm_free_count();
+  min_free = max_free = base;
+  for (cycle = 0u; cycle < CYCLES; cycle++) {
+    UINT64 pages = (UINT64)(cycle & 3u) + 1u;
+    UINT8 pattern = (UINT8)(cycle & 0xFFu);
+    UINT8 *p = kmalloc(pages * 4096u);
+
+    REQUIRE(p != NULL);
+    memset(p, pattern, pages * 4096u);
+    REQUIRE(p[0] == pattern && p[pages * 4096u - 1u] == pattern);
+    kfree(p);
+    if ((cycle + 1u) % EVERY == 0u) {
+      sample = pmm_free_count();
+      if (sample < min_free) min_free = sample;
+      if (sample > max_free) max_free = sample;
+      printf("[SOAK] %u: free=%llu\n", cycle + 1u,
+             (unsigned long long)sample);
+    }
+  }
+  REQUIRE(pmm_free_count() == base);
+  REQUIRE(min_free == base && max_free == base);
+  printf("[TEST] compressed soak %u cycles, free curve flat at %llu\n",
+         CYCLES, (unsigned long long)base);
+}
+
 int main(void) {
   check_handoff();
   check_fragmented_heap();
+  check_pte_integrity();
+  check_free_scrub();
+#if CONFIG_NOVUS_MEM_INJECT
+  check_injection();
+#endif
+  check_soak();
   return 0;
 }

@@ -126,6 +126,8 @@ SRC := arch/x86_64/boot/main.c \
        kernel/mm.c \
        kernel/vmm.c \
        kernel/heap.c \
+       kernel/meminject.c \
+       kernel/stackcanary.c \
        kernel/uid.c \
        kernel/prog.c \
        kernel/svc.c \
@@ -289,12 +291,20 @@ INC := -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs
        -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
        -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
 
-# Freestanding UEFI environment: no libc, no host runtime, no stack
-# protector, no PIC, no Red Zone (interrupts may clobber it), small code
-# model, 16-bit wchar_t to match EFI CHAR16.
-CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+# Freestanding UEFI environment: no libc, no host runtime, no PIC, no Red
+# Zone (interrupts may clobber it), small code model, 16-bit wchar_t to
+# match EFI CHAR16. Stack protection is chosen below from the Kconfig
+# switch: with CONFIG_NOVUS_STACK_CANARY=y the kernel gets real compiler
+# instrumentation plus the runtime in kernel/stackcanary.c.
+CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-pic \
           -fshort-wchar -mno-red-zone -mcmodel=small -O2 -g -Wall -Wextra \
           -MMD -MP
+
+ifeq ($(CONFIG_NOVUS_STACK_CANARY),y)
+CFLAGS += -fstack-protector-strong -mstack-protector-guard=global
+else
+CFLAGS += -fno-stack-protector
+endif
 
 # Kconfig-derived preprocessor switches: config 'y' becomes 1, 'n'/unset
 # becomes 0, so sources can test them with #if CONFIG_NOVUS_XXX.
@@ -322,6 +332,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_SMEP_SMAP=$(if $(filter y,$(CONFIG_NOVUS_SMEP_SMAP)),1,0) \
           -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
           -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
+          -DCONFIG_NOVUS_MEM_INJECT=$(if $(filter y,$(CONFIG_NOVUS_MEM_INJECT)),1,0) \
           -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(NOVUS_CFG_DISPLAY)),1,0) \
           -DCONFIG_NOVUS_GUI=$(if $(filter y,$(NOVUS_CFG_GUI)),1,0) \

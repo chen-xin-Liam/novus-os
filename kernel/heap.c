@@ -18,6 +18,7 @@
 #include "irq.h"
 #include "mm.h"
 #include "pmm.h"
+#include "meminject.h"
 
 #define HEAP_MAX_ALLOCS 256
 /* Per-record tag. A wild write into the table would otherwise make
@@ -106,6 +107,10 @@ void *kmalloc(UINT64 size) {
   }
   if (size > MM_HEAP_SIZE) {
     kputs("[HEAP] warning: allocation size too large\n");
+    return 0;
+  }
+  if (mem_inject_consume_alloc() != 0) {
+    kputs("[HEAP] injected allocation failure, kmalloc failed\n");
     return 0;
   }
   pages = (size + MM_PAGE_SIZE - 1) / MM_PAGE_SIZE; /* round up to pages */
@@ -220,6 +225,11 @@ static void heap_free_locked(void *ptr) {
   {
     UINT64 pages = rec->pages;
 
+    /* Marking alone (record cleared, PTE cleared, tombstone queued, caller
+     * pointer nulled) stops aliasing, but the old bytes were still readable
+     * through the physmap. Scrub while the pages are still mapped so a
+     * stale physical alias sees zeros, not a previous owner's data. */
+    memset(rec->ptr, 0, pages * MM_PAGE_SIZE);
     mm_heap_unmap((UINT64)(UINTN)rec->ptr - MM_HEAP_BASE, (UINT32)pages);
     if (g_heap_tomb_n < HEAP_TOMB_MAX) {
       g_heap_tomb[g_heap_tomb_n] = ptr;
