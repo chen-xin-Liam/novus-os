@@ -6,15 +6,17 @@
  * memory. Nothing is queued, so the caller's inbox stays free for the
  * window events that belong there.
  *
- * Before a request runs, the layer answers two questions:
+ * Before a request runs, the layer answers three questions:
  *
- *   - Who is asking? The sender of the message is a pid; the pid has a
- *     UID; the UID has a capability set.
- *   - May it? Every operation belongs to a capability, and an operation
- *     without one is open to every program.
+ *   - Is the number an operation at all, and is it on the right path?
+ *   - Who is asking, and may it run this operation?
+ *   - Are the pointer and length arguments safe to hand to a handler?
  *
- * The answer decides the request's fate: refused requests are counted and
- * reported once, never silently dropped.
+ * The answers now come from one dense registry (g_svc_ops) instead of a
+ * capability switch and a separate transport list. Every number in
+ * 1..SVC_OP_MAX has a row; unassigned numbers say so explicitly. A refusal
+ * carries a specific errno from errno.h so userland can tell a bad pointer
+ * from a missing capability.
  */
 
 #include "kernel.h"
@@ -22,100 +24,163 @@
 #include "sched.h"
 #include "svc.h"
 #include "uid.h"
+#include "vm.h"
 
 static UINT64 g_svc_port;
 static UINT32 g_svc_calls;
 static UINT32 g_svc_refused;
 
+/* One row per operation number, indexed by that number. Row 0 is the
+ * sentinel returned for an out-of-range lookup. Reserved rows 39 and
+ * 44..59 are deliberate: 39 was the old 3D-draw number that collided with
+ * sleep, and 44..59 were never assigned after diagnostics moved to 61.
+ * Keeping the slots makes the range closed and the collision impossible to
+ * reintroduce by accident. */
+const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
+    [0] = {0u, "invalid", 0u, 0u, SVC_A_RESERVED, 0u},
+
+    [SYS_YIELD] = {SYS_YIELD, "yield", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_WRITE] = {SYS_WRITE, "write", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_GETPID] = {SYS_GETPID, "getpid", 0u, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_IPC_SEND] = {SYS_IPC_SEND, "ipc_send", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_IPC_RECV] = {SYS_IPC_RECV, "ipc_recv", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_IPC_LOOKUP] = {SYS_IPC_LOOKUP, "ipc_lookup", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_IPC_STATS] = {SYS_IPC_STATS, "ipc_stats", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_OPEN] = {SYS_OPEN, "open", UID_CAP_FS, 0u, SVC_A_PATH, FS_PATH_MAX},
+    [SYS_READ] = {SYS_READ, "read", UID_CAP_FS, 0u, SVC_A_OUT_B, FS_IO_MAX},
+    [SYS_FWRITE] = {SYS_FWRITE, "fs_write", UID_CAP_FS, 0u, SVC_A_IN_B, FS_IO_MAX},
+    [SYS_CLOSE] = {SYS_CLOSE, "close", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_STAT] = {SYS_STAT, "stat", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_OPENDIR] = {SYS_OPENDIR, "opendir", UID_CAP_FS, 0u, SVC_A_PATH, FS_PATH_MAX},
+    [SYS_READDIR] = {SYS_READDIR, "readdir", UID_CAP_FS, 0u, SVC_A_OUT_B, FS_IO_MAX},
+    [SYS_MKDIR] = {SYS_MKDIR, "mkdir", UID_CAP_FS, 0u, SVC_A_PATH, FS_PATH_MAX},
+    [SYS_POWEROFF] = {SYS_POWEROFF, "power_off", UID_CAP_POWER, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_REBOOT] = {SYS_REBOOT, "power_reboot", UID_CAP_POWER, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SESSION] = {SYS_SESSION, "session", UID_CAP_SESSION, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SETUP] = {SYS_SETUP, "setup", UID_CAP_INSTALL, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_UNLINK] = {SYS_UNLINK, "unlink", UID_CAP_FS, 0u, SVC_A_PATH, FS_PATH_MAX},
+    [SYS_RENAME] = {SYS_RENAME, "rename", UID_CAP_FS, 0u, SVC_A_TWO, FS_PATH_MAX},
+    [SYS_MOUNT] = {SYS_MOUNT, "mount", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_UMOUNT] = {SYS_UMOUNT, "umount", UID_CAP_FS, 0u, SVC_A_PATH, FS_PATH_MAX},
+    [SYS_MOUNTS] = {SYS_MOUNTS, "mounts", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_UPDATE] = {SYS_UPDATE, "update", UID_CAP_UPDATE, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_HTTPS] = {SYS_HTTPS, "https", UID_CAP_NET, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_CONSOLE] = {SYS_CONSOLE, "console", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_VMEM_ALLOC] = {SYS_VMEM_ALLOC, "vmem_alloc", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_VMEM_FREE] = {SYS_VMEM_FREE, "vmem_free", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_VMEM_MAP] = {SYS_VMEM_MAP, "vmem_map", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_VMEM_GRANT] = {SYS_VMEM_GRANT, "vmem_grant", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SURFACE_PRESENT] = {SYS_SURFACE_PRESENT, "surface_present", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_WAIT_VSYNC] = {SYS_WAIT_VSYNC, "wait_vsync", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SET_EXCLUSIVE] = {SYS_SET_EXCLUSIVE, "set_exclusive", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SET_CURSOR] = {SYS_SET_CURSOR, "set_cursor", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_DWM_QUERY] = {SYS_DWM_QUERY, "dwm_query", UID_CAP_GPU, 0u, SVC_A_OUT, 128u},
+    [SYS_SET_MODE] = {SYS_SET_MODE, "set_mode", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_SLEEP] = {SYS_SLEEP, "sleep", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [39u] = {39u, "reserved-39", 0u, 0u, SVC_A_RESERVED, 0u},
+
+    [SYS_WIN32] = {SYS_WIN32, "win32", UID_CAP_WIN32, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_PE32_EXEC] = {SYS_PE32_EXEC, "pe32_exec", UID_CAP_INSTALL, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_GFX3D_DRAW] = {SYS_GFX3D_DRAW, "gfx3d_draw", UID_CAP_GPU, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_GFX3D_QUERY] = {SYS_GFX3D_QUERY, "gfx3d_query", UID_CAP_GPU, 0u, SVC_A_OUT, 128u},
+
+    [44u] = {44u, "reserved-44", 0u, 0u, SVC_A_RESERVED, 0u},
+    [45u] = {45u, "reserved-45", 0u, 0u, SVC_A_RESERVED, 0u},
+    [46u] = {46u, "reserved-46", 0u, 0u, SVC_A_RESERVED, 0u},
+    [47u] = {47u, "reserved-47", 0u, 0u, SVC_A_RESERVED, 0u},
+    [48u] = {48u, "reserved-48", 0u, 0u, SVC_A_RESERVED, 0u},
+    [49u] = {49u, "reserved-49", 0u, 0u, SVC_A_RESERVED, 0u},
+    [50u] = {50u, "reserved-50", 0u, 0u, SVC_A_RESERVED, 0u},
+    [51u] = {51u, "reserved-51", 0u, 0u, SVC_A_RESERVED, 0u},
+    [52u] = {52u, "reserved-52", 0u, 0u, SVC_A_RESERVED, 0u},
+    [53u] = {53u, "reserved-53", 0u, 0u, SVC_A_RESERVED, 0u},
+    [54u] = {54u, "reserved-54", 0u, 0u, SVC_A_RESERVED, 0u},
+    [55u] = {55u, "reserved-55", 0u, 0u, SVC_A_RESERVED, 0u},
+    [56u] = {56u, "reserved-56", 0u, 0u, SVC_A_RESERVED, 0u},
+    [57u] = {57u, "reserved-57", 0u, 0u, SVC_A_RESERVED, 0u},
+    [58u] = {58u, "reserved-58", 0u, 0u, SVC_A_RESERVED, 0u},
+    [59u] = {59u, "reserved-59", 0u, 0u, SVC_A_RESERVED, 0u},
+
+    [SYS_EXIT] = {SYS_EXIT, "exit", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_DMESG] = {SYS_DMESG, "dmesg", UID_CAP_DIAG, 0u, SVC_A_OUT, FS_IO_MAX},
+    [SYS_LSEEK] = {SYS_LSEEK, "lseek", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_PS] = {SYS_PS, "ps", UID_CAP_DIAG, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_MMAP] = {SYS_MMAP, "mmap", UID_CAP_MEM, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_MUNMAP] = {SYS_MUNMAP, "munmap", UID_CAP_MEM, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_FORK] = {SYS_FORK, "fork", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_WAIT] = {SYS_WAIT, "wait", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_TZ] = {SYS_TZ, "tz", UID_CAP_DIAG, 0u, SVC_A_OPAQUE, 0u},
+    [SYS_LOCALTIME] = {SYS_LOCALTIME, "localtime", 0u, 0u, SVC_A_FIXED_OUT, 8u},
+    [SYS_FONT_TABLE] = {SYS_FONT_TABLE, "font_table", 0u, 0u, SVC_A_FIXED_OUT, 512u},
+    [SYS_STATFS] = {SYS_STATFS, "statfs", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
+};
+
 UINT32 svc_call_count(void) { return g_svc_calls; }
 UINT32 svc_refused_count(void) { return g_svc_refused; }
 
+const svc_op_desc_t *svc_op_desc(UINT32 op) {
+  if (op == 0u || op > SVC_OP_MAX) return &g_svc_ops[0];
+  return &g_svc_ops[op];
+}
+
+int svc_op_valid(UINT32 op) {
+  return op != 0u && op <= SVC_OP_MAX &&
+         g_svc_ops[op].args != SVC_A_RESERVED;
+}
+
 int svc_is_transport(UINT32 op) {
-  /* The transport is what an application needs before it can do anything
-   * else: hand over the CPU, sleep, leave, and the two IPC calls that
-   * carry the request and the reply. The two output primitives and the
-   * compatibility gate stay here as well: the kernel's own trampolines
-   * (a NUC program that prints on exit) and the WOW64 gate use them
-   * without an identity to check. */
-  return op == SYS_YIELD || op == SYS_SLEEP || op == SYS_EXIT ||
-         op == SYS_IPC_SEND || op == SYS_IPC_RECV || op == SYS_IPC_LOOKUP ||
-         op == SYS_IPC_STATS || op == SYS_WRITE || op == SYS_CONSOLE ||
-         op == SYS_WIN32 ||
-         /* fork must see the caller's real trap frame, not the synthetic
-          * one the service layer builds; wait shares its exit-status
-          * rewrite. Both are process primitives, not services. */
-         op == SYS_FORK || op == SYS_WAIT;
+  /* Transport operations have their own ABI on the trap path: fork needs
+   * the real trap frame and wait rewrites its exit status there. Allowing
+   * them on the service port would rebuild a frame with no caller context. */
+  return svc_op_desc(op)->transport != 0u;
 }
 
-UINT32 svc_cap_for_op(UINT32 op) {
-  switch (op) {
-  case SYS_OPEN:
-  case SYS_READ:
-  case SYS_FWRITE:
-  case SYS_CLOSE:
-  case SYS_STAT:
-  case SYS_OPENDIR:
-  case SYS_READDIR:
-  case SYS_MKDIR:
-  case SYS_UNLINK:
-  case SYS_RENAME:
-  case SYS_MOUNT:
-  case SYS_UMOUNT:
-  case SYS_MOUNTS:
-  case SYS_STATFS:
-    return UID_CAP_FS;
-  case SYS_MMAP:
-  case SYS_MUNMAP:
-    return UID_CAP_MEM;
-  case SYS_VMEM_ALLOC:
-  case SYS_VMEM_FREE:
-  case SYS_VMEM_MAP:
-  case SYS_VMEM_GRANT:
-  case SYS_SURFACE_PRESENT:
-  case SYS_WAIT_VSYNC:
-  case SYS_SET_EXCLUSIVE:
-  case SYS_SET_CURSOR:
-  case SYS_DWM_QUERY:
-  case SYS_SET_MODE:
-  case SYS_GFX3D_DRAW:
-  case SYS_GFX3D_QUERY:
-    return UID_CAP_GPU;
-  case SYS_POWEROFF:
-  case SYS_REBOOT:
-    return UID_CAP_POWER;
-  case SYS_SESSION:
-    return UID_CAP_SESSION;
-  case SYS_SETUP:
-  case SYS_PE32_EXEC:
-    return UID_CAP_INSTALL;
-  case SYS_UPDATE:
-    return UID_CAP_UPDATE;
-  case SYS_HTTPS:
-    return UID_CAP_NET;
-  case SYS_WIN32:
-    return UID_CAP_WIN32;
-  case SYS_DMESG:
-  case SYS_PS:
-  case SYS_TZ:
-    return UID_CAP_DIAG;
-  default:
-    return 0u; /* open to every program: logging, pid, console output */
-  }
+UINT32 svc_cap_for_op(UINT32 op) { return svc_op_desc(op)->cap; }
+
+/* Answer the page-table part of svc_args_ok with the caller's address
+ * space. ctx is the caller's cr3, passed as an opaque value. */
+static int svc_page_perm(UINT64 va, int write, void *ctx) {
+  vm_space_t sp;
+
+  memset(&sp, 0, sizeof(sp));
+  sp.pml4_phys = (UINT64)ctx & ~0xFFFULL;
+  return vm_user_access(&sp, va, write) ? 0 : -1;
 }
 
-static void svc_report_refusal(UINT64 sender, UINT32 op, UINT32 cap) {
+static void svc_report_refusal(UINT64 sender, UINT32 op, INT64 err) {
   g_svc_refused++;
   if (g_svc_refused <= 8u) {
     kputs("[SVC] refused op=");
     kputs_hex((UINT64)op);
     kputs(" sender=");
     kputs_hex(sender);
-    kputs(" needs cap=");
-    kputs_hex((UINT64)cap);
+    kputs(" err=");
+    kputs_hex((UINT64)err);
     kputs("\n");
   } else if (g_svc_refused == 9u) {
     kputs("[SVC] further refusals suppressed\n");
   }
+}
+
+static void svc_reply(task_t *t, UINT64 out, INT64 status) {
+  if (out != 0u) {
+    (void)user_copy(t->cr3, out, &status, sizeof(status), 1);
+  }
+}
+
+/* Refuse a request and tell the caller why through its reply slot. */
+static void svc_refuse(task_t *t, UINT64 sender, UINT32 op, INT64 err,
+                       UINT64 out) {
+  svc_report_refusal(sender, op, err);
+  svc_reply(t, out, err);
+}
+
+/* Round a byte count up to pages without overflowing near UINT64_MAX. */
+static UINT32 svc_pages(UINT64 bytes) {
+  UINT64 pages = bytes / 4096u;
+
+  if ((bytes & 0xFFFULL) != 0u) pages++;
+  return pages > 0xFFFFFFFFULL ? 0u : (UINT32)pages;
 }
 
 /* The request handler. It runs in the caller's context: the caller's
@@ -124,12 +189,13 @@ static void svc_report_refusal(UINT64 sender, UINT32 op, UINT32 cap) {
 static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
                        UINT16 flags, const void *payload, UINT32 len,
                        void *ctx) {
-  svc_req_t   req;
-  task_t     *t;
-  uid_t       uid;
-  UINT32      cap;
-  INT64       result;
-  INT64       status;
+  svc_req_t            req;
+  task_t              *t;
+  const svc_op_desc_t *desc;
+  uid_t                uid;
+  INT64                result;
+  INT64                status;
+  UINT32               cap;
 
   (void)dst_port;
   (void)flags;
@@ -146,13 +212,22 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
   }
   uid = (uid_t)t->uid;
 
-  /* Transport operations have their own ABI on the trap path. Allowing
-   * them here would let a hand-built request park the caller, rewind a
-   * synthetic frame or exit through a path that has no caller context. */
-  if (svc_is_transport(req.op) != 0) {
-    svc_report_refusal(sender, req.op, 0u);
-    status = -1;
-    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+  /* The reply slot is a user pointer too. A caller that hands us a bogus
+   * one has nowhere to receive an errno, so stop before dispatching. */
+  if (!svc_ptr_ok(req.out, (UINT64)sizeof(status), 1, svc_page_perm,
+                  (void *)t->cr3)) {
+    svc_report_refusal(sender, req.op, SVC_EFAULT);
+    return;
+  }
+
+  if (!svc_op_valid(req.op)) {
+    svc_refuse(t, sender, req.op, SVC_ENOSYS, req.out);
+    return;
+  }
+  desc = svc_op_desc(req.op);
+
+  if (svc_is_transport(req.op)) {
+    svc_refuse(t, sender, req.op, SVC_EINVAL, req.out);
     return;
   }
 
@@ -160,17 +235,24 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
    * Win32 call and nothing else, even when it learns the native numbers. */
   if ((t->abi == TASK_ABI_WIN32 || t->abi == TASK_ABI_WOW32) &&
       req.op != SYS_WIN32 && req.op != SYS_EXIT) {
-    svc_report_refusal(sender, req.op, 0u);
-    status = -1;
-    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+    svc_refuse(t, sender, req.op, SVC_EACCES, req.out);
     return;
   }
 
-  cap = svc_cap_for_op(req.op);
+  cap = desc->cap;
   if (cap != 0u && uid_has(uid, cap) == 0) {
-    svc_report_refusal(sender, req.op, cap);
-    status = -1;
-    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+    svc_refuse(t, sender, req.op, SVC_EPERM, req.out);
+    return;
+  }
+
+  /* Pointer lanes and byte counts declared by the registry are checked
+   * here, before any handler runs. OPAQUE operations carry structured
+   * requests whose pointer lanes depend on a sub-op; their handlers own
+   * the equivalent checks. */
+  status = svc_args_ok(desc->args, req.a, req.b, req.c, req.d,
+                       (UINT64)desc->max_len, svc_page_perm, (void *)t->cr3);
+  if (status != SVC_OK) {
+    svc_refuse(t, sender, req.op, status, req.out);
     return;
   }
 
@@ -178,35 +260,26 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
    * Each object an application creates consumes one slot of its UID; a
    * failed allocation gives the slot back. */
   if (req.op == SYS_VMEM_ALLOC && uid_charge_vmem(uid) == 0) {
-    svc_report_refusal(sender, req.op, UID_CAP_GPU);
-    status = -1;
-    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+    svc_refuse(t, sender, req.op, SVC_ENOMEM, req.out);
     return;
   }
   /* Anonymous mappings count against the UID's page budget. Without this
    * any application could map the whole of physical memory in a loop. */
   if (req.op == SYS_MMAP) {
-    UINT32 pages = (UINT32)((req.a + 4095u) / 4096u);
+    UINT32 pages = svc_pages(req.a);
 
     if (req.a == 0u || pages == 0u || uid_charge_mem(uid, pages) == 0) {
-      svc_report_refusal(sender, req.op, UID_CAP_MEM);
-      status = -1;
-      (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
+      svc_refuse(t, sender, req.op, SVC_ENOMEM, req.out);
       return;
     }
   }
-  result = svc_invoke(req.op, req.a, req.b, req.c, req.d);
-  if (req.op == SYS_MMAP) {
-    UINT32 pages = (UINT32)((req.a + 4095u) / 4096u);
 
-    if (result <= 0) {
-      uid_release_mem(uid, pages);
-    }
+  result = svc_invoke(req.op, req.a, req.b, req.c, req.d);
+  if (req.op == SYS_MMAP && result <= 0) {
+    uid_release_mem(uid, svc_pages(req.a));
   }
   if (req.op == SYS_MUNMAP && result == 0) {
-    UINT32 pages = (UINT32)((req.b + 4095u) / 4096u);
-
-    uid_release_mem(uid, pages);
+    uid_release_mem(uid, svc_pages(req.b));
   }
   if (req.op == SYS_VMEM_ALLOC && result == 0) {
     uid_release_vmem(uid);
@@ -214,10 +287,7 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
   if (req.op == SYS_VMEM_FREE && result == 0) {
     uid_release_vmem(uid);
   }
-  status = result;
-  if (req.out != 0u) {
-    (void)user_copy(t->cr3, req.out, &status, sizeof(status), 1);
-  }
+  svc_reply(t, req.out, result);
 }
 
 void svc_init(void) {
@@ -234,5 +304,7 @@ void svc_init(void) {
   (void)ipc_port_set_handler(g_svc_port, svc_handle, 0);
   kputs("[SVC] single service entry ready on port \"");
   kputs(SVC_PORT_NAME);
-  kputs("\"\n");
+  kputs("\" (");
+  kputs_hex((UINT64)SVC_OP_MAX);
+  kputs(" registered numbers)\n");
 }
