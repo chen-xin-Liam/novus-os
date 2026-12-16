@@ -175,6 +175,10 @@ OPTIONAL_SHELL = (
     "ntfs-sparse-hole-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
+    # Freeing a record clears its IN_USE flag before returning its clusters:
+    # the old order freed clusters first, so a failed final record write left
+    # an in-use record naming clusters the bitmap had already handed out.
+    "ntfs-record-free-order-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",

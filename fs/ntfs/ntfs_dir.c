@@ -2267,11 +2267,24 @@ int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
     kputs("[NTFS] record runs cannot be decoded; release refused\n");
     return -1;
   }
-  if (ntf_record_release(fs, rec, 1) != 0) {
+  /* Mark the record free on the medium *before* handing its clusters back.
+   * The old order released the clusters first and cleared the in-use flag
+   * last: when that final record write failed, the volume kept an in-use
+   * MFT record whose $DATA still named clusters the bitmap had already handed
+   * out, so the next allocation could overwrite the blocks the record points
+   * at (one cluster owned twice). With the flag write as the commit point, a
+   * failure there leaves the record and its clusters exactly as they were; a
+   * failure while releasing clusters afterwards can only leak them behind a
+   * record that is already free. */
+  ntf_st16(buf + 0x16, 0u);
+  if (ntfs_record_write(fs, rec, buf) != 0) {
     return -1;
   }
-  ntf_st16(buf + 0x16, 0u);
-  return ntfs_record_write(fs, rec, buf);
+  if (ntf_record_release(fs, rec, 1) != 0) {
+    kputs("[NTFS] record free: cluster release incomplete\n");
+    return -1;
+  }
+  return 0;
 }
 
 
