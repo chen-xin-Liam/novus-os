@@ -441,6 +441,21 @@ static int wal_redo_pending(novusfs_fs_t *fs, UINT64 *applied) {
   return 0;
 }
 
+/* Drop a transaction whose commit point was never published. The staged
+ * bitmap has to go, the active txid has to clear, and the ring write pointer
+ * must rewind to the group's first byte. Leaving it over the appended entries
+ * lets the NEXT successful commit publish a superblock that includes this
+ * failed group in its live range; recovery would then find its marker and
+ * replay a transaction the caller was told had failed. Rewinding makes the
+ * next group overwrite the abandoned bytes from the start. */
+static void wal_drop_unpublished(novusfs_fs_t *fs) {
+  novusfs_bmap_invalidate(fs);
+  fs->wal_active_txid = 0;
+  if (fs->wal_bytes != 0u) {
+    fs->sb.wal_write_ptr = fs->wal_tx_start % fs->wal_bytes;
+  }
+}
+
 int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
   UINT64 applied = 0;
   UINT32 attempt;
@@ -460,8 +475,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
      * a *freed* block durable while the inode that names it stayed on the
      * medium untouched - the next allocation would hand that block out. Drop
      * the cache instead and let the medium answer again. */
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    wal_drop_unpublished(fs);
     return -1;
   }
   if (wal_append_entry(fs, txid, NOVUSFS_TX_COMMIT, 0, NULL, 0) != 0) {
@@ -472,8 +486,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
      * the inode that explains them never did. Dropping the cache makes the
      * medium's copy authoritative again - the same state the caller is told
      * about when it sees the failure. */
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    wal_drop_unpublished(fs);
     return -1;
   }
   /* The records and the marker are still only in the device's write cache.
@@ -484,8 +497,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * it; mount would trust the newer pointer and find garbage or a partial
    * group where the committed transaction should be. */
   if (fs->dev != NULL && blkdev_flush(fs->dev) != 0) {
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    wal_drop_unpublished(fs);
     return -1;
   }
   /* Publish the ring and its advanced write pointer in one flush, with the
@@ -500,12 +512,11 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * superblock still said "ring empty" would be invisible: recovery would
    * see nothing to replay and accept a half-redone home image. */
   if (novusfs_super_flush(fs) != 0) {
-    /* Same reasoning as above: the marker may be on the medium, but the
-     * superblock still points at the old ring position, so this group will
-     * not be replayed either. The staged bitmap image must not outlive the
-     * transaction that explained it. */
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    /* No superblock pair was published, so the group is still outside the
+     * live range as far as recovery is concerned. Rewind so the next
+     * successful commit overwrites this group instead of advancing past its
+     * durable marker and making it visible retroactively. */
+    wal_drop_unpublished(fs);
     return -1;
   }
   /* Ordering is marker (now durable), block redo, then the superblock
