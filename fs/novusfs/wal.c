@@ -476,18 +476,29 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
     fs->wal_active_txid = 0;
     return -1;
   }
+  /* The records and the marker are still only in the device's write cache.
+   * A write-back cache may send dirty lines to the medium in any order, so
+   * the superblock below must not be written (let alone flushed) until the
+   * ring this superblock points at is durable itself.  Otherwise a power cut
+   * could keep the advanced superblock and lose the ring blocks that explain
+   * it; mount would trust the newer pointer and find garbage or a partial
+   * group where the committed transaction should be. */
+  if (fs->dev != NULL && blkdev_flush(fs->dev) != 0) {
+    novusfs_bmap_invalidate(fs);
+    fs->wal_active_txid = 0;
+    return -1;
+  }
   /* Publish the ring and its advanced write pointer in one flush, with the
    * tail still on the group's first record.
    *
    * The marker is what makes the transaction durable at recovery, but a
-   * mount can only replay what the superblock tells it to look at.  Writing
-   * the new write pointer here - before the redo, and together with the ring
-   * bytes, because the flush at the end of novusfs_super_flush covers both
-   * and the ring writes came first - means a crash anywhere from now on
-   * leaves a volume that knows about this transaction and will finish it.  A
-   * marker that reached the medium while the old superblock still said
-   * "ring empty" would be invisible: recovery would see nothing to replay
-   * and accept a half-redone home image. */
+   * mount can only replay what the superblock tells it to look at.  The
+   * flush above has already made the records and marker durable, so writing
+   * the new write pointer here - before the redo - means a crash anywhere
+   * from now on leaves a volume that knows about this transaction and will
+   * finish it from the ring.  A marker that reached the medium while the old
+   * superblock still said "ring empty" would be invisible: recovery would
+   * see nothing to replay and accept a half-redone home image. */
   if (novusfs_super_flush(fs) != 0) {
     /* Same reasoning as above: the marker may be on the medium, but the
      * superblock still points at the old ring position, so this group will
@@ -535,6 +546,22 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
     fs->wal_redo_pending = 1;
     kputs("[WAL ] WARN commit: redo incomplete, group kept for replay\n");
     (VOID)novusfs_super_flush(fs);
+    return -1;
+  }
+  /* The redo is only in the device's write cache so far.  Before the
+   * checkpoint superblock below may advance tail_ptr over the group, the
+   * device must have flushed every home-block write to the medium.  A
+   * write-back cache may persist dirty lines in any order, so without this
+   * barrier a power cut during the checkpoint could leave the new
+   * superblock (tail == write, ring empty) durable together with only a
+   * subset of the redo writes - mount then sees nothing to replay and the
+   * surviving inode/bitmap/data lines disagree with each other.  The
+   * completed flush makes the group either fully recoverable from the ring
+   * (cut before it) or fully on its home blocks (cut after it). */
+  if (fs->dev != NULL && blkdev_flush(fs->dev) != 0) {
+    novusfs_bmap_invalidate(fs);
+    fs->wal_redo_pending = 1;
+    kputs("[WAL ] WARN commit: redo flush failed, group kept for replay\n");
     return -1;
   }
   /* Checkpoint.  Everything this transaction carried is now in the home

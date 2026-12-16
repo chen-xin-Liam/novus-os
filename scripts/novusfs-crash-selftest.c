@@ -400,11 +400,74 @@ static void rebuild(int cut, int torn_writes, int sub_sector) {
   }
 }
 
+/* Build an image for the unordered-writeback case.
+ *
+ * A disk's write cache is free to write back dirty lines in any order.  The
+ * three models above keep a prefix of the interrupted window, which assumes
+ * writes land in issue order.  That is the best case: a completed FLUSH only
+ * promises everything BEFORE it is durable; the writes that were issued after
+ * the last completed flush have no ordering at all, and any subset of them
+ * may reach the medium when power is cut.
+ *
+ * This model reproduces the one subset that matters for the WAL barriers:
+ * the superblock write(s) issued in the cut window survive, plus one single
+ * non-superblock write (the last one in that window), while all the other
+ * writes are lost.  This covers both places where a barrier is required:
+ * WAL ring records must be durable before the superblock publishes the new
+ * write pointer, and redo home writes must be durable before the checkpoint
+ * superblock retires the group.  If either barrier is missing, this image
+ * leaves the superblock pointing at a ring/home state that is only half
+ * there and mount either refuses the volume or replays an incomplete group.
+ *
+ * Returns 0 when the cut window has no mixed superblock + other write, so
+ * there is nothing distinct to test; otherwise rebuilds img and returns 1. */
+static int rebuild_unordered(int cut) {
+  int last_flush = -1;
+  int home_idx = -1;
+  int has_sb = 0;
+
+  for (int i = 0; i < cut; i++) {
+    if (ops[i].kind == 1) {
+      last_flush = i;
+    }
+  }
+  for (int i = last_flush + 1; i < cut; i++) {
+    if (ops[i].kind != 0) {
+      continue;
+    }
+    if (ops[i].off < 2u * NOVUSFS_BLOCK_SIZE) {
+      has_sb = 1;
+    } else {
+      home_idx = i;
+    }
+  }
+  if (!has_sb || home_idx < 0) {
+    return 0;
+  }
+
+  memcpy(img, base, IMG_BYTES);
+  for (int i = 0; i < (last_flush < 0 ? 0 : last_flush); i++) {
+    if (ops[i].kind == 0) {
+      memcpy(img + ops[i].off, ops[i].data, ops[i].len);
+    }
+  }
+  for (int i = last_flush + 1; i < cut; i++) {
+    if (ops[i].kind != 0) {
+      continue;
+    }
+    if (ops[i].off < 2u * NOVUSFS_BLOCK_SIZE || i == home_idx) {
+      memcpy(img + ops[i].off, ops[i].data, ops[i].len);
+    }
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
   UINT8 buf[NOVUSFS_BLOCK_SIZE];
   UINT32 d;
   int images = 0;
-  int model1_fail = 0, model2_fail = 0, model3_fail = 0;
+  int model1_fail = 0, model2_fail = 0, model3_fail = 0, model4_fail = 0;
+  int model4_cases = 0;
   int single_cut = -1;
   int single_model = 0;
 
@@ -551,10 +614,33 @@ int main(int argc, char **argv) {
     }
     checks++;
     images++;
+
+    /* Fourth model: unordered writeback of the dirty window after the last
+     * completed flush.  The superblock write(s) and one other write survive;
+     * their siblings do not. */
+    if (rebuild_unordered(cut)) {
+      model4_cases++;
+      if (verify_work(1, 0, 0) != 0) {
+        failures++;
+        model4_fail++;
+        fprintf(stderr, "  ^ cut=%d model=unordered-writeback\n", cut);
+      }
+      checks++;
+      images++;
+    }
   }
-  printf("[CRASH] %d cut points x 3 models = %d images (cache-lost fail=%d, "
-         "flush-torn fail=%d, partial-sector fail=%d)\n", nops + 1, images,
-         model1_fail, model2_fail, model3_fail);
+  if (model4_cases != 0) {
+    fprintf(stderr, "[CRASH] %d cut windows mix an unflushed superblock "
+            "write with another write (missing write barrier)\n",
+            model4_cases);
+    failures += model4_cases - model4_fail;
+    model4_fail = model4_cases;
+  }
+  printf("[CRASH] %d cut points, %d unordered-writeback cases = %d images "
+         "(cache-lost fail=%d, flush-torn fail=%d, partial-sector fail=%d, "
+         "unordered fail=%d)\n",
+         nops + 1, model4_cases, images, model1_fail, model2_fail,
+         model3_fail, model4_fail);
 
   /* 5. A crashed-and-recovered volume must still behave like a volume:
    *    take a new file, then mount twice more without complaint. */
