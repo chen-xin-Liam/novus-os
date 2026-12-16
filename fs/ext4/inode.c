@@ -135,6 +135,8 @@ int ext4_extents_on(ext4_fs_t *fs);
 static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
                               int dry_run, UINT32 *freed, int *free_failed);
 static int extent_run_ok(const ext4_fs_t *fs, UINT64 start, UINT32 len);
+static UINT32 blockmap_lblk_path(const ext4_fs_t *fs, UINT32 lblk,
+                                 UINT32 *depth_out, UINT32 slot_out[3]);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -763,6 +765,180 @@ static void wr_snap_extent_leaf(ext4_fs_t *fs, const ext4_inode_t *in,
   }
 }
 
+/* Snapshot the existing indirect blocks blockmap_link() is about to rewrite
+ * in place for `lblk`. Levels that do not exist yet are created by the link
+ * itself and hang off the in-memory inode until it is written, so the medium
+ * does not name them and they need no snapshot. */
+static void wr_snap_blockmap_path(ext4_fs_t *fs, const ext4_inode_t *in,
+                                  UINT32 lblk) {
+  UINT32 depth = 0u, slots[3], d;
+  UINT64 cur;
+
+  if (blockmap_lblk_path(fs, lblk, &depth, slots) == 0u) {
+    return; /* a direct slot lives in the inode, which is not written yet */
+  }
+  cur = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+  for (d = depth; d >= 1u; d--) {
+    if (cur == 0u) {
+      return;
+    }
+    wr_snap_save(fs, cur);
+    if (g_wr_snap_fail != 0 || d == 1u) {
+      return;
+    }
+    if (ext4_blk_read(fs, cur, g_blk2) != 0) {
+      g_wr_snap_fail = 1;
+      return;
+    }
+    cur = ext4_rd32(g_blk2 + slots[d - 1u] * 4u);
+    if (cur != 0u && !extent_run_ok(fs, cur, 1u)) {
+      g_wr_snap_fail = 1;
+      return;
+    }
+  }
+}
+
+/* ---- rolling back a classic block-map write ----------------------------
+ * blockmap_link() writes the new pointer into an existing indirect block (or
+ * creates the missing levels and writes them) before ext4_write() publishes
+ * the inode. When that last inode write fails the pointer blocks on the
+ * medium already name the new data blocks while the inode still carries the
+ * old size and i_blocks: the blocks are charged to the bitmap with nothing
+ * the published inode reaches. The block maps are small enough to list whole:
+ * read the new tree while the medium still holds this call's pointer blocks,
+ * restore the snapshots, read the old tree and return every block only the
+ * new tree names. Overflow or an unreadable tree keeps them all (a leak). */
+#define BM_LIST_MAX 512u
+static UINT64 g_bm_now[BM_LIST_MAX];
+static UINT64 g_bm_old[BM_LIST_MAX];
+
+static void bm_list_add(UINT64 *list, UINT32 *n, int *ovf, UINT64 blk) {
+  UINT32 i;
+
+  if (blk == 0u || *ovf != 0) {
+    return;
+  }
+  for (i = 0u; i < *n; i++) {
+    if (list[i] == blk) {
+      return;
+    }
+  }
+  if (*n >= BM_LIST_MAX) {
+    *ovf = 1;
+    return;
+  }
+  list[*n] = blk;
+  (*n)++;
+}
+
+static int bm_collect_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
+                           UINT64 *list, UINT32 *n, int *ovf) {
+  UINT32 i, cnt = fs->block_size / 4u;
+  UINT8 *buf;
+
+  if (!extent_run_ok(fs, blk, 1u)) {
+    return -1;
+  }
+  bm_list_add(list, n, ovf, blk);
+  if (depth == 0u) {
+    return 0;
+  }
+  if (depth > 3u) {
+    return -1;
+  }
+  buf = (depth == 3u) ? g_blk : (depth == 2u ? g_blk2 : g_blk3);
+  if (ext4_blk_read(fs, blk, buf) != 0) {
+    return -1;
+  }
+  for (i = 0u; i < cnt; i++) {
+    UINT64 child = ext4_rd32(buf + i * 4u);
+
+    if (child == 0u) {
+      continue;
+    }
+    if (bm_collect_tree(fs, child, depth - 1u, list, n, ovf) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int bm_collect_inode(ext4_fs_t *fs, const ext4_inode_t *in,
+                            UINT64 *list, UINT32 *n, int *ovf) {
+  UINT32 i, depth;
+
+  for (i = 0u; i < 12u; i++) {
+    UINT64 p = ext4_rd32(in->i_block + i * 4u);
+
+    if (p != 0u) {
+      bm_list_add(list, n, ovf, p);
+    }
+  }
+  for (depth = 1u; depth <= 3u; depth++) {
+    UINT64 p = ext4_rd32(in->i_block + (12u + depth - 1u) * 4u);
+
+    if (p == 0u) {
+      continue;
+    }
+    if (bm_collect_tree(fs, p, depth, list, n, ovf) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int wr_rollback_blockmap(ext4_fs_t *fs, const ext4_inode_t *old,
+                                const ext4_inode_t *now) {
+  UINT32 now_n = 0u, old_n = 0u, i, j, left = 0u;
+  int now_ovf = 0, old_ovf = 0, restored = 1;
+
+  if (g_wr_snap_fail != 0) {
+    kputs("[EXT4] write rollback: block-map snapshot unavailable; new blocks kept\n");
+    return 0;
+  }
+  if (bm_collect_inode(fs, now, g_bm_now, &now_n, &now_ovf) != 0) {
+    kputs("[EXT4] write rollback: new block map unreadable; new blocks kept\n");
+    return 0;
+  }
+  for (i = 0u; i < g_wr_snap_n; i++) {
+    if (ext4_blk_write(fs, g_wr_snap_blk[i], g_wr_snap_buf[i]) != 0) {
+      restored = 0;
+    }
+  }
+  if (restored == 0) {
+    kputs("[EXT4] write rollback: block-map restore failed; new blocks kept\n");
+    return 0;
+  }
+  if (bm_collect_inode(fs, old, g_bm_old, &old_n, &old_ovf) != 0) {
+    kputs("[EXT4] write rollback: old block map unreadable; new blocks kept\n");
+    return 0;
+  }
+  if (now_ovf != 0 || old_ovf != 0) {
+    kputs("[EXT4] write rollback: block-map list overflow; new blocks kept\n");
+    return 0;
+  }
+  for (i = 0u; i < now_n; i++) {
+    int shared = 0;
+
+    for (j = 0u; j < old_n; j++) {
+      if (g_bm_old[j] == g_bm_now[i]) {
+        shared = 1;
+        break;
+      }
+    }
+    if (shared != 0) {
+      continue;
+    }
+    if (ext4_free_block(fs, g_bm_now[i]) != 0) {
+      left++;
+    }
+  }
+  if (left != 0u) {
+    kputs("[EXT4] write rollback: some blocks could not be freed\n");
+  }
+  return left == 0u ? 1 : 0;
+}
+
 /* Look `lblk` up in one leaf node; 1 mapped, 0 hole, -1 malformed. */
 static int wr_leaf_find(const UINT8 *buf, UINT32 max_entries, UINT32 lblk,
                         UINT64 *phys) {
@@ -1080,10 +1256,7 @@ static int wr_rollback(ext4_fs_t *fs, const ext4_inode_t *old,
   UINT32 left = 0u;
 
   if (blockmap != 0) {
-    /* A classic block map fills pointer blocks on the medium as it links; no
-     * snapshot of that chain is kept here, so those writes stay as they are. */
-    kputs("[EXT4] write rollback: block-map inode not rolled back\n");
-    return 0;
+    return wr_rollback_blockmap(fs, old, now);
   }
   if (g_wr_snap_fail != 0) {
     kputs("[EXT4] write rollback: snapshot unavailable; new blocks kept\n");
@@ -1284,6 +1457,7 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
          * exception is -2: a pointer slot could not be cleared and still
          * names this block, so releasing it would hand out a block the map
          * on the medium refers to - it stays allocated (leaked) instead. */
+        wr_snap_blockmap_path(fs, &in, lblk);
         rc = blockmap_link(fs, &in, lblk, phys);
         if (rc != 0) {
           if (rc == -2) {

@@ -83,6 +83,14 @@ OPTIONAL_SHELL = (
     # fresh write and of a one-block split append must leave size, data, map
     # and bitmap accounting in agreement.
     "ext4-write-inode-fail-selftest.sh",
+    # Classic block-map write whose final inode write fails: blockmap_link()
+    # already wrote pointers into existing indirect blocks (or created fresh
+    # ones) while the inode on the medium still holds the old size and
+    # i_blocks. Rollback snapshots those indirect blocks, restores them and
+    # frees every block only the new map named; fault injection over every
+    # device write of a 16-block fresh write and a 4-block append through an
+    # existing single-indirect block must keep map and bitmap accounting exact.
+    "ext4-write-blockmap-fail-selftest.sh",
     # A 64-bit file offset turned into a 32-bit logical block: on an extents
     # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
     # file's first block and grew i_size to 16 TiB (and the read side handed
