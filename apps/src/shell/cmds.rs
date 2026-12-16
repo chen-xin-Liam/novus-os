@@ -4137,7 +4137,19 @@ fn cmd_gfx3d(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     if rc < 0 { 1 } else { 0 }
 }
 
+fn cmd_version(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    puts(out, "Novus OS ");
+    puts(out, env!("NOVUS_VERSION"));
+    puts(out, " (");
+    puts(out, env!("NOVUS_VERSION_NAME"));
+    puts(out, ")\n");
+    0
+}
+
 const BUILTINS: &[(&str, Bfn)] = &[
+    ("version", cmd_version),
+    ("--version", cmd_version),
+    ("-V", cmd_version),
     ("ls", cmd_ls),
     ("cd", cmd_cd),
     ("pwd", cmd_pwd),

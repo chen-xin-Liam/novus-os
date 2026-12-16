@@ -562,7 +562,10 @@ fn page_update(w: &mut wm::Win, s: &State) {
 
 fn page_about(w: &mut wm::Win, s: &State) {
     card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(170), "版本");
-    kv(w, ui::content_x() + 14, ui::px(116), "版本", "Novus OS 0.9（M9）");
+    let mut ver = ui::Buf::new();
+    ver.s("Novus OS ").s(env!("NOVUS_VERSION")).s(" (")
+       .s(env!("NOVUS_VERSION_NAME")).s(")");
+    kv(w, ui::content_x() + 14, ui::px(116), "版本", ver.str());
     kv(w, ui::content_x() + 14, ui::px(142), "内核", "C · UEFI · x86_64");
     kv(w, ui::content_x() + 14, ui::px(168), "用户态", "Rust（no_std，扁平镜像）");
     kv(w, ui::content_x() + 14, ui::px(194), "桌面", "Novus-WM · 双缓冲合成");
@@ -623,7 +626,7 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
     } else {
         w.text(12, ui::ch() - 24, ui::text(), s.note);
     }
-    let v = "0.9";
+    let v = env!("NOVUS_VERSION");
     w.text(ui::cw() - 14 - ui::width(v), ui::ch() - 24, ui::dim(), v);
     menu.draw(w);
     /* One paint for the whole frame: every item is on the list by now. */
