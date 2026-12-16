@@ -127,6 +127,26 @@ static int resident_of(UINT32 rec) {
   return r;
 }
 
+/* The unnamed $DATA attribute inside a raw MFT record. */
+static UINT8 *raw_data_attr(UINT8 *rbuf) {
+  UINT32 used = ntf_le32(rbuf + 0x18);
+  UINT32 o = ntf_rec_attr_off(rbuf);
+
+  while (o + NTFS_ATTR_HDR <= used) {
+    UINT32 t = ntf_le32(rbuf + o);
+    UINT32 l = ntf_le32(rbuf + o + 4);
+
+    if (t == NTFS_AT_END || l < NTFS_ATTR_HDR) {
+      break;
+    }
+    if (t == NTFS_AT_DATA && rbuf[o + 9] == 0u) {
+      return rbuf + o;
+    }
+    o += l;
+  }
+  return NULL;
+}
+
 int main(void) {
   blkdev_t dev;
   UINT8   *src;
@@ -291,6 +311,74 @@ int main(void) {
     memset(rd, 0xEE, 65536u);
     CHECK(ntfs_data_read(&fs, e, 0u, rd, 5000u) == 5000);
     CHECK(memcmp(rd, src, 5000u) == 0);
+  }
+
+  /* ---- 9. a write past the end zeroes the resident record slack -------- */
+  {
+    UINT32 g = ntfs_create_with_data(&fs, fs.root_record, "gap.txt", src, 10u);
+    UINT8  rbuf[NTFS_RECORD_SIZE];
+    UINT8 *ap;
+    UINT32 vlen, voff, alen;
+
+    CHECK(g != 0u);
+    CHECK(ntfs_record_read(&fs, g, rbuf) == 0);
+    ap = raw_data_attr(rbuf);
+    CHECK(ap != NULL && ap[8] == 0u && ap[9] == 0u);
+    vlen = ntf_le32(ap + 0x10);
+    voff = ntf_le16(ap + 0x14);
+    alen = ntf_le32(ap + 4);
+    CHECK(vlen == 10u);
+    CHECK(voff >= NTFS_ATTR_HDR && voff < alen);
+    CHECK(alen - voff > 320u);
+    /* What an MFT entry reused from an older file can still hold in slack. */
+    memset(ap + voff + vlen, 0xA5, alen - voff - vlen);
+    CHECK(ntfs_record_write(&fs, g, rbuf) == 0);
+    CHECK(ntfs_data_write(&fs, g, 300u, src + 300u, 20u) == 20);
+    CHECK(data_size_of(g) == 320u);
+    memset(rd, 0xEE, 65536u);
+    CHECK(ntfs_data_read(&fs, g, 0u, rd, 320u) == 320);
+    CHECK(memcmp(rd, src, 10u) == 0);
+    for (i = 10u; i < 300u; i++) {
+      if (rd[i] != 0u) {
+        fprintf(stderr, "resident gap byte %u = %02x\n", i, rd[i]);
+        break;
+      }
+    }
+    CHECK(i == 300u);
+    CHECK(memcmp(rd + 300u, src + 300u, 20u) == 0);
+  }
+
+  /* ---- 10. the same hole inside already allocated clusters reads zero -- */
+  {
+    UINT32 h = ntfs_create_with_data(&fs, fs.root_record, "gap2.txt", src,
+                                     5000u);
+    UINT8  rbuf[NTFS_RECORD_SIZE];
+    UINT8 *ap;
+
+    CHECK(h != 0u);
+    CHECK(resident_of(h) == 0);
+    CHECK(ntfs_record_read(&fs, h, rbuf) == 0);
+    ap = raw_data_attr(rbuf);
+    CHECK(ap != NULL && ap[8] != 0u && ap[9] == 0u);
+    CHECK(ntf_le64(ap + 0x28) == 8192u); /* two clusters allocated */
+    /* A preallocated tail: data_size says 1000 while the clusters still hold
+     * the bytes the file had before.  The next write jumps past that tail. */
+    ntf_st64(ap + 0x30, 1000u);
+    ntf_st64(ap + 0x38, 1000u);
+    CHECK(ntfs_record_write(&fs, h, rbuf) == 0);
+    CHECK(ntfs_data_write(&fs, h, 9000u, src + 9000u, 16u) == 16);
+    CHECK(data_size_of(h) == 9016u);
+    memset(rd, 0xEE, 65536u);
+    CHECK(ntfs_data_read(&fs, h, 0u, rd, 9016u) == 9016);
+    CHECK(memcmp(rd, src, 1000u) == 0);
+    for (i = 1000u; i < 9000u; i++) {
+      if (rd[i] != 0u) {
+        fprintf(stderr, "allocated gap byte %u = %02x\n", i, rd[i]);
+        break;
+      }
+    }
+    CHECK(i == 9000u);
+    CHECK(memcmp(rd + 9000u, src + 9000u, 16u) == 0);
   }
 
   printf("ntfs promote selftest: %u checks, %u failures\n", checks, failures);

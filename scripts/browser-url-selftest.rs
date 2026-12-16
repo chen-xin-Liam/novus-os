@@ -766,6 +766,21 @@ fn main() {
     r.scheme("backslash inside the query is data, not a separator",
              "http://host\\a?q=1\\2",
              ("http://host/a?q=1\\2", SCHEME_AS_IS));
+    r.scheme("typed address, backslashes right after the scheme",
+             "http:\\\\host\\index.html",
+             ("http://host/index.html", SCHEME_AS_IS));
+    r.scheme("typed https address with backslashes after the colon",
+             "https:\\\\host\\x",
+             ("https://host/x", SCHEME_AS_IS));
+    r.scheme("scheme followed by one backslash",
+             "http:\\host",
+             ("http://host", SCHEME_ADDED));
+    r.scheme("scheme-relative address written with backslashes",
+             "\\\\host\\x.html",
+             ("http://host/x.html", SCHEME_ADDED));
+    r.scheme("host:port followed by a backslash instead of a slash",
+             "localhost:8000\\x",
+             ("http://localhost:8000/x", SCHEME_ADDED));
     /* split_url() 拿到的是**已经规范过**的地址，所以这里只钉住"反斜杠不会被
      * 当成主机名的一部分"这条：authority 在 '\\' 处就结束。路径本身保持原样，
      * 由请求编码那一步（browser.rs fetch）把 '\\' 写成 '/'。 */

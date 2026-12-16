@@ -133,13 +133,15 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     if starts_ci(b, b"about:") {
         return (n, SCHEME_AS_IS);
     }
-    /* Scheme-relative: "//host/path" names "the authority of whatever this is
+    /* Scheme-relative: "//host/path" (or "\\host\path", backslashes being
+     * separators for a special scheme) names "the authority of whatever this is
      * resolved against". A typed address is resolved against nothing, and this
      * browser's default transport is the plain one, so "http:" is the right
      * base. Prefixing the whole string with "http://" instead produced
      * "http:////host/path": its authority is empty, split_url() returned None,
      * and the user was told the address could not be parsed. */
-    if n >= 2 && b[0] == b'/' && b[1] == b'/' {
+    if n >= 2 && (b[0] == b'/' || b[0] == b'\\') &&
+        (b[1] == b'/' || b[1] == b'\\') {
         return shift_in(buf, n, 0, b"http:");
     }
     if b[0].is_ascii_alphabetic() {
@@ -155,7 +157,8 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
             let ndigits = j - (i + 1);
             let port_like = ndigits > 0
                 && ndigits <= 5
-                && (j == n || b[j] == b'/' || b[j] == b'?' || b[j] == b'#');
+                && (j == n || b[j] == b'/' || b[j] == b'\\' ||
+                    b[j] == b'?' || b[j] == b'#');
             if !port_like {
                 let scheme = &b[..i];
                 let fetchable = scheme.eq_ignore_ascii_case(b"http")
@@ -168,7 +171,7 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
                      * alone, which is what the address bar passes through
                      * after every load. */
                     let mut s = i + 1;
-                    while s < n && b[s] == b'/' {
+                    while s < n && (b[s] == b'/' || b[s] == b'\\') {
                         s += 1;
                     }
                     let dst = i + 3;

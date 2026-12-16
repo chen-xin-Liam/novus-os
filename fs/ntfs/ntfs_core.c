@@ -530,6 +530,61 @@ int ntf_run_write(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
   return 0;
 }
 
+/* Zero a byte range inside a runlist, skipping sparse runs (they already read
+ * as zeros).  Used before a write that lands past the current end of a
+ * non-resident file: the clusters between data_size and the new write can be
+ * already allocated (preallocated tail) and hold whatever used to be on disk,
+ * and a hole has to read as zeros, not as that stale contents. */
+static int ntf_zero_gap(ntfs_fs_t *fs, const ntfs_run_t *runs, UINT32 n_runs,
+                        UINT64 off, UINT64 len) {
+  UINT8  *zb;
+  UINT32  i;
+
+  if (len == 0u) {
+    return 0;
+  }
+  if (off > ~(UINT64)0u - len) {
+    return -1;
+  }
+  zb = (UINT8 *)kmalloc(fs->cluster_size);
+  if (zb == NULL) {
+    return -1;
+  }
+  memset(zb, 0, fs->cluster_size);
+  while (len != 0u) {
+    int found = 0;
+
+    for (i = 0u; i < n_runs; i++) {
+      UINT64 start = runs[i].vcn * (UINT64)fs->cluster_size;
+      UINT64 span = runs[i].count * (UINT64)fs->cluster_size;
+
+      if (off >= start && off < start + span) {
+        UINT64 avail = start + span - off;
+        UINT64 chunk = (avail < len) ? avail : len;
+
+        if (chunk > fs->cluster_size) {
+          chunk = fs->cluster_size;
+        }
+        if (runs[i].sparse == 0u &&
+            ntf_run_write(fs, runs, n_runs, off, zb, (UINT32)chunk) != 0) {
+          kfree(zb);
+          return -1;
+        }
+        off += chunk;
+        len -= chunk;
+        found = 1;
+        break;
+      }
+    }
+    if (found == 0) {
+      kfree(zb);
+      return -1;
+    }
+  }
+  kfree(zb);
+  return 0;
+}
+
 int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size) {
   UINT8  buf[NTFS_RECORD_SIZE];
   const UINT8 *a;
@@ -1428,6 +1483,14 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
       kfree(at.value);
       return ntf_data_promote(fs, rec, off, buf, len) == 0 ? (int)len : -1;
     }
+    if (off > vlen) {
+      /* A write that jumps past the current end creates a hole.  The record
+       * slack between the old end and the write still holds whatever the
+       * previous contents of this MFT entry were, so leaving it in place would
+       * make the hole read as that stale data the moment the write grew the
+       * value past it. */
+      memset(a + voff + vlen, 0, (UINTN)(off - vlen));
+    }
     memcpy(a + voff + off, buf, len);
     if (off + len > vlen) {
       ntf_st32(a + 0x10, (UINT32)(off + len));
@@ -1483,6 +1546,29 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
       }
       kfree(at.value);
       if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+        return -1;
+      }
+    }
+  }
+  /* A write that lands past the current end leaves a hole behind it.  Part of
+   * that hole can sit in clusters the file already owns (a preallocated tail
+   * or a file whose data_size was lowered while its allocation stayed), where
+   * the bytes on disk are whatever was there before.  Zero that range before
+   * publishing the write so a reader sees zeros, not stale cluster contents. */
+  {
+    UINT64 span = 0u;
+    UINT32 ri;
+
+    for (ri = 0u; ri < at.n_runs; ri++) {
+      span += (UINT64)at.runs[ri].count * fs->cluster_size;
+    }
+    if (off > at.data_size) {
+      UINT64 zend = (off < span) ? off : span;
+
+      if (zend > at.data_size &&
+          ntf_zero_gap(fs, at.runs, at.n_runs, at.data_size,
+                       zend - at.data_size) != 0) {
+        kfree(at.value);
         return -1;
       }
     }

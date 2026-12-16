@@ -308,6 +308,7 @@ def run_case(name: str, command: list[str], root: Path, output: Path,
         try:
             with subprocess.Popen(command, cwd=root, env=env, stdout=stream,
                                   stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL,
                                   start_new_session=(os.name == "posix")) as proc:
                 try:
                     returncode = proc.wait(timeout=timeout)
@@ -319,7 +320,19 @@ def run_case(name: str, command: list[str], root: Path, output: Path,
                         except ProcessLookupError:
                             pass
                     else:
-                        proc.kill()
+                        # MSYS bash emulates fork with a child process that
+                        # keeps the same command line; kill the whole tree so
+                        # no spinning child is left behind after a timeout.
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     returncode = proc.wait()
                     status, reason = "timeout", f"exceeded {timeout}s"
         except OSError as exc:
