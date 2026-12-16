@@ -130,7 +130,7 @@ static int blockmap_lookup(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk,
 int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
 int ext4_extents_on(ext4_fs_t *fs);
 static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
-                              int dry_run, UINT32 *freed);
+                              int dry_run, UINT32 *freed, int *free_failed);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -1263,7 +1263,7 @@ int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk) {
  * freed and only the shape is checked, which is what lets the caller refuse a
  * corrupt map before the first bit is cleared. */
 static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
-                              int dry_run, UINT32 *freed) {
+                              int dry_run, UINT32 *freed, int *free_failed) {
   UINT32 i;
   UINT32 n = blockmap_ptrs(fs);
   UINT8 *buf;
@@ -1273,7 +1273,12 @@ static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
   }
   if (depth == 0u) {
     if (!dry_run && ext4_free_block(fs, blk) != 0) {
-      return -1;
+      /* The allocator refused this block (bitmap write failed, or the bit
+       * was already clear). Keep walking the rest of the map: aborting here
+       * stranded every block still named by the inode, and the caller got
+       * only a generic failure. The refusal is recorded so truncate can
+       * report the partial release instead of a flat success. */
+      *free_failed = 1;
     }
     (*freed)++;
     return 0;
@@ -1291,14 +1296,15 @@ static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
     if (child == 0u) {
       continue;
     }
-    if (blockmap_free_tree(fs, child, depth - 1u, dry_run, freed) != 0) {
+    if (blockmap_free_tree(fs, child, depth - 1u, dry_run, freed,
+                           free_failed) != 0) {
       return -1;
     }
   }
   /* The indirect block itself is part of the file's allocation and only goes
    * away once every pointer in it has been released. */
   if (!dry_run && ext4_free_block(fs, blk) != 0) {
-    return -1;
+    *free_failed = 1;
   }
   (*freed)++;
   return 0;
@@ -1458,8 +1464,10 @@ int ext4_blockmap_link_undo(ext4_fs_t *fs, const ext4_inode_t *now,
   if (fresh_at >= 0) {
     /* The fresh chain owns the new pointers all the way down to and including
      * the caller's data block. */
+    int ignored_free = 0;
+
     (void)blockmap_free_tree(fs, now_path[fresh_at], (UINT32)fresh_at + 1u, 0,
-                             &freed);
+                             &freed, &ignored_free);
   } else {
     (void)ext4_free_block(fs, newblk);
   }
@@ -1472,12 +1480,13 @@ int ext4_blockmap_link_undo(ext4_fs_t *fs, const ext4_inode_t *now,
  * that names more blocks than the inode claims has duplicated or forged
  * pointers, so it is refused rather than freed twice. */
 static int blockmap_walk(ext4_fs_t *fs, const ext4_inode_t *in, int dry_run,
-                         UINT32 *freed) {
+                         UINT32 *freed, int *free_failed) {
   UINT32 i;
   UINT32 limit;
   UINT32 depth;
 
   *freed = 0;
+  *free_failed = 0;
   if (in->blocks == 0u) {
     return 0;
   }
@@ -1492,7 +1501,7 @@ static int blockmap_walk(ext4_fs_t *fs, const ext4_inode_t *in, int dry_run,
     if (p == 0u) {
       continue;
     }
-    if (blockmap_free_tree(fs, p, 0u, dry_run, freed) != 0) {
+    if (blockmap_free_tree(fs, p, 0u, dry_run, freed, free_failed) != 0) {
       return -1;
     }
   }
@@ -1502,7 +1511,7 @@ static int blockmap_walk(ext4_fs_t *fs, const ext4_inode_t *in, int dry_run,
     if (p == 0u) {
       continue;
     }
-    if (blockmap_free_tree(fs, p, depth, dry_run, freed) != 0) {
+    if (blockmap_free_tree(fs, p, depth, dry_run, freed, free_failed) != 0) {
       return -1;
     }
   }
@@ -1527,13 +1536,14 @@ int ext4_inode_can_free(ext4_fs_t *fs, UINT32 ino) {
   memcpy(root, in.i_block, sizeof(root));
   if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
     UINT32 freed;
+    int    ignored = 0;
 
     if (!inode_has_block_map(&in)) {
       return 1; /* nothing allocated: a never-written file or a fast symlink */
     }
     /* A block map is walked level by level, so the same dry run the extent
      * code uses decides whether the whole thing is releasable. */
-    return blockmap_walk(fs, &in, 1, &freed) == 0;
+    return blockmap_walk(fs, &in, 1, &freed, &ignored) == 0;
   }
   {
     int ignored = 0;
@@ -1554,6 +1564,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   memcpy(node, in.i_block, sizeof(node));
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
     UINT32 freed;
+    int    free_failed = 0;
 
     if (!inode_has_block_map(&in)) {
       in.size = 0;
@@ -1562,7 +1573,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
     }
     /* A block map is walked level by level, so the same dry run the extent
      * code uses decides whether the whole thing is releasable. */
-    if (blockmap_walk(fs, &in, 1, &freed) != 0) {
+    if (blockmap_walk(fs, &in, 1, &freed, &free_failed) != 0) {
       kputs("[EXT4] inode ");
       kputs_dec(ino);
       kputs(" has a block map this driver cannot release\n");
@@ -1585,10 +1596,20 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
     if (ext4_inode_write(fs, ino, &in) != 0) {
       return -1;
     }
-    if (blockmap_walk(fs, &old, 0, &freed) != 0) {
+    if (blockmap_walk(fs, &old, 0, &freed, &free_failed) != 0) {
       kputs("[EXT4] inode ");
       kputs_dec(ino);
       kputs(" block map release failed after inode clear\n");
+      return -1;
+    }
+    if (free_failed != 0) {
+      /* Some block could not be returned to the bitmap (a failed bitmap
+       * write or a bit already clear). The walk still released the rest of
+       * the map, and -1 is the caller's only signal that the release was
+       * incomplete. */
+      kputs("[EXT4] inode ");
+      kputs_dec(ino);
+      kputs(" block map release: allocator refused a block\n");
       return -1;
     }
     return 0;

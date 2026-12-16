@@ -88,6 +88,11 @@ OPTIONAL_SHELL = (
     # the rest, and truncate returns -1, for depth-0 data, a depth-1 leaf and
     # data blocks inside a depth-1 tree.
     "ext4-trunc-free-fail-selftest.sh",
+    # block-map (ext2/ext3) truncate: the walk stopped at the first refused
+    # release, so one bad bitmap write stranded every block after it too.
+    # Refusals are recorded while the rest of the direct/indirect map is still
+    # released, and truncate returns -1.
+    "ext4-trunc-blockmap-free-fail-selftest.sh",
     # mkdir/unlink cast the parent's link-count write and the group's
     # used_dirs write to void: a failed inode-table write still returned a live
     # subdirectory with the parent under-linked, or removed a name while the
