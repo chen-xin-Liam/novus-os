@@ -37,10 +37,20 @@ config NOVUS_ASLR
 	default n
 
 config NOVUS_STACK_CANARY
-	bool "Request stack canaries (reserved until runtime support exists)"
+	bool "Instrument kernel stacks with canaries"
 	default y
 	help
-  Exposes the build option without enabling compiler instrumentation.
+  Builds C sources with -fstack-protector-strong and a global guard, and
+  links kernel/stackcanary.c. A modified guard stops the kernel through
+  kpanic instead of returning into a corrupted frame.
+
+config NOVUS_MEM_INJECT
+	bool "Compile memory fault-injection hooks (test builds)"
+	default n
+	help
+  Adds allocator counters, one-shot allocation failure injection and a
+  byte-flip helper used by the host memory soak selftest. Release images
+  leave this off, so the hooks are absent from the kernel binary.
 
 config NOVUS_DEBUG_SERIAL
 	bool

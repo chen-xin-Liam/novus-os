@@ -34,6 +34,31 @@
 
 static UINT64 *table(UINT64 phys) { return (UINT64 *)phys_to_virt(phys); }
 
+static UINT32 g_vm_duplicate_maps;
+
+UINT32 vm_duplicate_map_count(void) { return g_vm_duplicate_maps; }
+
+/* Read the user frame already backing `va` without allocating or cloning
+ * any table. Returns 0 when there is no *user* mapping yet, otherwise the
+ * 4 KiB-aligned physical address. The inherited kernel tree is not a user
+ * mapping: a 2 MiB leaf is what vm_user_map() is supposed to split, and a
+ * 4 KiB leaf without PTE_U is a supervisor page, so neither counts as a
+ * duplicate. Used to reject a second, conflicting user mapping before any
+ * table is touched. */
+static UINT64 user_leaf_phys(vm_space_t *sp, UINT64 va) {
+  UINT64 e = table(sp->pml4_phys)[(va >> 39) & 0x1FFu];
+
+  if ((e & PTE_P) == 0u) return 0u;
+  e = table(e & PTE_ADDR4K)[(va >> 30) & 0x1FFu];
+  if ((e & PTE_P) == 0u) return 0u;
+  if ((e & PTE_PS) != 0u) return 0u;
+  e = table(e & PTE_ADDR4K)[(va >> 21) & 0x1FFu];
+  if ((e & PTE_P) == 0u) return 0u;
+  if ((e & PTE_PS) != 0u) return 0u;
+  e = table(e & PTE_ADDR4K)[(va >> 12) & 0x1FFu];
+  return (e & (PTE_P | PTE_U)) == (PTE_P | PTE_U) ? (e & PTE_ADDR4K) : 0u;
+}
+
 /* Allocate a zeroed table page and remember it in `sp`.
  *
  * The record is what makes the page freeable later, so running out of
@@ -191,6 +216,25 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   if (va >= 0x0000800000000000ULL) {
     kputs("[VM] ERROR: refusing user mapping in the kernel half\n");
     return -1;
+  }
+
+  /* A second mapping of the same VA to a different frame used to overwrite
+   * the old PTE silently: the old frame stayed charged to the process
+   * while nothing referenced it, and the new one appeared twice if the
+   * caller also held another mapping. Re-map to the same frame is a
+   * legitimate idempotent request (a repeated vidmem grant), so it stays
+   * a no-op; only a conflicting one is refused. */
+  {
+    UINT64 old_phys = user_leaf_phys(sp, va);
+
+    if (old_phys != 0u) {
+      if (old_phys == phys) return 0;
+      g_vm_duplicate_maps++;
+      kputs("[VM] ERROR: conflicting duplicate mapping at ");
+      kputs_hex(va);
+      kputs("\n");
+      return -1;
+    }
   }
 
   /* U/S is checked at every level, not just at the leaf: a present page

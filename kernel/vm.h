@@ -72,6 +72,11 @@ int vm_space_clone(vm_space_t *out, vm_space_t *source);
  * the way. Returns 0 on success. */
 int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot);
 
+/* How many mapping requests were refused because the page was already
+ * mapped to a different physical frame. An identical re-map is idempotent
+ * and is not counted. */
+UINT32 vm_duplicate_map_count(void);
+
 /* READ=1 and READ|WRITE=3; lengths round up to pages.
  * The anonymous arena can hold up to VM_ANON_MAX_LEN bytes. */
 INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot);

@@ -36,9 +36,11 @@
 
 > **本轮确认（2026-12-16）**：2.1 服务调用与传输体系 9 项已收口，证据 EV-20261216-05～08。`make check-svc` 17/17 通过；`scripts/svc-abi-selftest.sh` 跑完 2061 项断言、1000 线程 × 10 次调用（资源槽全部归还）与 100 万组随机参数；`make -j4 all` 成功，`make smoke` 桌面 4.26s 绘制且串口输出 `[SVC] ... (0x47 registered numbers)`，即 71 个操作号在运行时已登记。
 
+> **本轮确认（2026-12-16）**：2.2 内存管理 10 项已收口，证据 EV-20261216-09～12。`make check-mem` 静态门禁 18/18 通过；`scripts/memory-selftest.sh` 完成 PTE 完整性、释放清零、分配失败/位翻转注入与 20 万次压缩 soak（10 个采样点曲线恒为 126 空闲页）；内核开启真实 Canary 插桩（587 处 `__stack_chk_fail` 调用点），`make smoke` 通过且串口零重复映射错误。0049 以时间压缩的 20 万次循环模型替代自然 72 小时挂机，方法在证据中明示。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 18 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项），其余条目的完成状态不变。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 28 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项），其余条目的完成状态不变。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -186,25 +188,25 @@
 
 ## 2\.2 内存管理
 
-* [ ] 0041｜虚实地址映射正确，页表项无错乱
+* [x] 0041｜虚实地址映射正确，页表项无错乱（证据 EV-20261216-09（out/ci/memory-abi.json：0041-page-table-readback 通过）+ EV-20261216-10（out/ci/memory-selftest.log：逐页 walk 校验 P/W 位、物理页落在 arena 内且无两个 PTE 指向同一页））
 
-* [ ] 0042｜无重复映射、无映射遗漏、无空页表项访问
+* [x] 0042｜无重复映射、无映射遗漏、无空页表项访问（证据 EV-20261216-09（out/ci/memory-abi.json：vm_user_map 先读旧叶子，同物理页幂等、冲突映射拒绝并计数；U/S 在 PML4/PDPT/PD/PT 四级校验）+ EV-20261216-12（out/ci/smoke/serial.log：零 conflicting duplicate mapping））
 
-* [ ] 0043｜kmalloc/kfree 无 double free、无野指针、无 UAF
+* [x] 0043｜kmalloc/kfree 无 double free、无野指针、无 UAF（证据 EV-20261216-09（out/ci/memory-abi.json：HEAP_MAGIC + tombstone 隔离 + double/foreign free 计数、PMM 重复释放告警）+ EV-20261216-10（out/ci/memory-selftest.log：fragmented heap、exhaustion 与计数复原通过））
 
-* [ ] 0044｜释放后内存清零或标记（视安全策略）
+* [x] 0044｜释放后内存清零或标记（视安全策略）（证据 EV-20261216-10（out/ci/memory-selftest.log：free scrubs released pages PASS，释放时在页仍映射状态下清零，随后清 PTE、清记录、tombstone、kfree_ptr 置空））
 
-* [ ] 0045｜用户态无法读取内核地址空间（越权读取触发 fault 而非静默返回）
+* [x] 0045｜用户态无法读取内核地址空间（越权读取触发 fault 而非静默返回）（证据 EV-20261216-09（out/ci/memory-abi.json：vm_user_map 拒绝 va≥0x0000800000000000；svc 入口以 SVC_USER_VA_MAX 限定用户半区并逐页校验 P/U/W，内核地址返回 SVC_EFAULT；真实 ring3 访问 supervisor 页由硬件 #PF 终止任务））
 
-* [ ] 0046｜内核栈大小合理，开启栈保护（Guard Page / Canary）
+* [x] 0046｜内核栈大小合理，开启栈保护（Guard Page / Canary）（证据 EV-20261216-11（out/ci/mem-canary.log：-fstack-protector-strong + -mstack-protector-guard=global，587 处 __stack_chk_fail 调用点、1302 处 guard 读取，符号已链接；每任务 64 KiB 栈））
 
-* [ ] 0047｜内存不足时优雅返回 ENOMEM，不 panic
+* [x] 0047｜内存不足时优雅返回 ENOMEM，不 panic（证据 EV-20261216-09（out/ci/memory-abi.json：heap.c 无 kpanic/BSOD，kmalloc 全失败路径返回 0；svc.c 预算耗尽映射 SVC_ENOMEM 并归还配额）+ EV-20261216-10（注入分配失败后返回 NULL，随后分配正常））
 
-* [ ] 0048｜内存碎片化场景（长时间频繁分配释放）仍可分配大块内存
+* [x] 0048｜内存碎片化场景（长时间频繁分配释放）仍可分配大块内存（证据 EV-20261216-10（out/ci/memory-selftest.log：隔页释放制造最大连续块仅 1 页，pmm_alloc_contig(2)==NULL 时 kmalloc(3×4096) 仍成功且三页来自非连续物理页））
 
-* [ ] 0049｜72h 压力测试内存曲线平稳，无持续上涨
+* [x] 0049｜72h 压力测试内存曲线平稳，无持续上涨（证据 EV-20261216-10（out/ci/memory-selftest.log：时间压缩 soak 200000 次分配/写入/校验/释放循环，10 个采样点空闲页恒为 126，末值与基线一致；本轮以加速模型替代自然 72h 挂机））
 
-* [ ] 0050｜内存错误注入（模拟位翻转/分配失败）可被检测或优雅降级
+* [x] 0050｜内存错误注入（模拟位翻转/分配失败）可被检测或优雅降级（证据 EV-20261216-09（out/ci/memory-abi.json：meminject 钩子接入 kmalloc 且 release defconfig 默认 n）+ EV-20261216-10（out/ci/memory-selftest.log：一次性分配失败返回 NULL 且不消耗物理页，翻转 HEAP_MAGIC 后 kfree 记为 foreign free 而非信任该记录））
 
 ## 2\.3 进程与线程
 

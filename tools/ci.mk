@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -67,6 +67,12 @@ check-version: | $(CI_DIR)
 check-svc: | $(CI_DIR)
 	$(PYTHON) scripts/check_svc_abi.py
 	bash scripts/svc-abi-selftest.sh
+
+# Section 2.2: mapping/heap/static gates plus the host soak and injection
+# regression that writes out/ci/memory-selftest.log.
+check-mem: | $(CI_DIR)
+	$(PYTHON) scripts/check_mem.py
+	bash scripts/memory-selftest.sh
 
 check-lint: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py
