@@ -96,10 +96,15 @@ static void entry(UINT8 *dir, UINT32 slot, const char *base, char ext0,
                   char ext1, char ext2, UINT8 attr, UINT32 first_clus) {
   UINT8 *e = dir + slot * 32u;
   UINTN  i;
+  UINTN  n = 0u;
 
   memset(e, 0, 32);
+  /* Stopped at the terminator once: `base[i] != '\0' ? base[i] : ' '`
+   * still read base[i] past the end of "." and ".." for the rest of the
+   * eight bytes. */
+  while (n < 8u && base[n] != '\0') n++;
   for (i = 0; i < 8u; i++) {
-    e[i] = (UINT8)(base[i] != '\0' ? (UINT8)base[i] : ' ');
+    e[i] = (UINT8)(i < n ? (UINT8)base[i] : ' ');
   }
   e[8] = (UINT8)ext0;
   e[9] = (UINT8)ext1;

@@ -315,7 +315,7 @@ int main(void) {
      * clamp it would divide down to zero clusters and every allocation would
      * report "no space" on a boot sector that is the thing that is wrong. */
     for (UINT32 b = 0u; b < 8u; b++)
-      image[0x28u + b] = (UINT8)((4u >> (8u * b)) & 0xFFu);
+      image[0x28u + b] = (UINT8)(((UINT64)4u >> (8u * b)) & 0xFFu);
     memset(&fs, 0, sizeof(fs));
     CHECK(ntfs_mount(&fs, &dev) != 0);
     CHECK(fs.mounted == 0u);

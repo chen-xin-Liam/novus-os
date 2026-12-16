@@ -905,7 +905,7 @@ int vfs_selftest(void) {
     UINT32 parent = 0;
     char  *leaf = NULL;
 
-    memcpy(path, VFS_TEST_FILE, sizeof(path));
+    memcpy(path, VFS_TEST_FILE, sizeof(VFS_TEST_FILE));
     if (vfs_parent_path(fs, path, &parent, &leaf) != 0 ||
         fs->unlink(fs, parent, leaf) != 0) {
       kputs("[VFS] selftest FAIL (unlink)\n");

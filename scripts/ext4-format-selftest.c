@@ -114,6 +114,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "FORMAT FAILED\n");
     return 1;
   }
+  /* s_volume_name is a 16 byte field. The formatter copied 16 bytes from a
+   * 6 byte "novus" literal: it read ten bytes past the literal and stored
+   * whatever followed it in .rodata instead of zero padding. */
+  {
+    static const UINT8 want[16] = {'n', 'o', 'v', 'u', 's'};
+    if (memcmp(g_img + 1024u + 0x78, want, 16u) != 0) {
+      fprintf(stderr, "VOLUME NAME NOT ZERO PADDED\n");
+      return 1;
+    }
+  }
   fprintf(stderr,
           "formatted: %llu blocks, %u groups, free_blocks=%u, free_inodes=%u\n",
           (unsigned long long)fs.blocks_count, (unsigned)fs.group_count,

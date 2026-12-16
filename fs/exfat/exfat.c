@@ -424,8 +424,7 @@ static int scan_refused(exfat_fs_t *fs, UINT32 saved, const char *why) {
 
 static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
   if (ino == 0u || ino > fs->used || !fs->nodes[ino - 1u].directory) return -1;
-  exfat_node_t *dir = &fs->nodes[ino - 1u];
-  UINT64 size = dir->size;
+  UINT64 size = fs->nodes[ino - 1u].size;
   UINT64 limit = size;
   UINT32 saved = fs->used;
   UINT64 off;
@@ -433,7 +432,7 @@ static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
   stream_t stream;
   UINT8 entry[32];
 
-  if (dir->scanned) return 0;
+  if (fs->nodes[ino - 1u].scanned) return 0;
   /* The root directory has no recorded size (its chain carries none), so it
    * gets the window like any oversized directory. The window bounds the work
    * one listing may do, not what the volume holds: entries that continue past
@@ -441,7 +440,7 @@ static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
    * claims to be complete. */
   if (ino == EXFAT_ROOT || limit > EXFAT_DIR_LIMIT) limit = EXFAT_DIR_LIMIT;
   clipped = limit != size;
-  stream_init(&stream, fs, dir);
+  stream_init(&stream, fs, &fs->nodes[ino - 1u]);
   for (off = 0; off + sizeof(entry) <= limit;) {
     int rc = stream_read(&stream, off, entry, sizeof(entry));
 
@@ -465,7 +464,13 @@ static int scan_dir(exfat_fs_t *fs, UINT32 ino) {
   if (clipped && off + sizeof(entry) > limit)
     return scan_refused(fs, saved,
                         "[EXFAT] directory past the scan window; listing refused\n");
-  dir->scanned = 1;
+  /* nodes_reserve() grows the table by copying it into a new block and
+   * freeing the old one. A `dir` pointer taken before the loop - and before
+   * any entry was appended - dangles after the first grow: writing the flag
+   * through it scribbled on freed memory and left the real node unscanned,
+   * so the directory was walked (and its entries appended) all over again.
+   * The inode number is the index into the table that survives the move. */
+  fs->nodes[ino - 1u].scanned = 1;
   return 0;
 
 error:
