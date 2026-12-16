@@ -1169,15 +1169,33 @@ static int dir_drop_entry(ext4_fs_t *fs, const ext4_inode_t *dir,
   return dir_write(fs, dir, dir_ino, phys, g_dirblk);
 }
 
+/* The state ext4_inode_truncate() leaves on the medium once its inode clear
+ * has landed: size, 512-byte block count and the whole i_block map zeroed. */
+static int inode_cleared_after_truncate(const ext4_inode_t *in) {
+  UINT32 i;
+
+  if (in->size != 0u || in->blocks != 0u) {
+    return 0;
+  }
+  for (i = 0u; i < (UINT32)sizeof(in->i_block); i++) {
+    if (in->i_block[i] != 0u) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   ext4_inode_t dir;
   ext4_inode_t parent;
+  ext4_inode_t target;
   UINT32       found_ino = 0;
   UINT64       found_phys = 0;
   UINT32       found_off = 0;
   UINT32       g = 0;
   int          dec_link = 0;
   int          dec_group = 0;
+  int          is_dir = 0;
 
   memset(&parent, 0, sizeof(parent));
   if (fs == NULL || name == NULL) {
@@ -1197,9 +1215,6 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     return -1;
   }
   {
-    ext4_inode_t target;
-    int          is_dir;
-
     if (ext4_inode_read(fs, found_ino, &target) != 0) {
       return -1;
     }
@@ -1324,6 +1339,27 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
     }
   }
   if (ext4_inode_truncate(fs, found_ino) != 0) {
+    ext4_inode_t after;
+
+    /* truncate() has two failure stages and only the first one leaves the
+     * file whole: refusing the inode clear keeps every byte on the medium, so
+     * restoring the parent block brings the name back onto the intact file.
+     * Once the clear has landed the bytes are gone and a refused block
+     * release can only leak a block: restoring the name then resurrects a
+     * zero-length inode whose data was destroyed, reports -1 as if the file
+     * had survived, and a retry frees the inode and strands the leaked blocks
+     * for good. The cleared inode on the medium tells the two apart: finish
+     * the delete (the name is already gone, release the inode bit) and keep
+     * the -1 so the caller learns the block release was incomplete. */
+    if (!inode_cleared_after_truncate(&target) &&
+        ext4_inode_read(fs, found_ino, &after) == 0 &&
+        inode_cleared_after_truncate(&after)) {
+      kputs("[EXT4] unlink: truncate failed after inode clear; releasing inode\n");
+      if (ext4_free_inode(fs, found_ino) != 0) {
+        kputs("[EXT4] unlink: inode release failed\n");
+      }
+      return -1;
+    }
     /* The inode clear was refused (typically its inode-table write) after the
      * name had already been removed. Put the parent block back byte for byte
      * from the snapshot - the name returns pointing at the inode, which the

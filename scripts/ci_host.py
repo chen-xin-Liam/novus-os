@@ -140,6 +140,12 @@ OPTIONAL_SHELL = (
     # orphan. The parent block is now snapshotted before the drop and put back
     # with the parent accounting when truncate refuses.
     "ext4-unlink-trunc-fail-selftest.sh",
+    # ... and when the inode clear DOES land but the block release is refused,
+    # restoring the parent snapshot resurrected the name onto a cleared inode:
+    # a zero-length file/directory with its blocks leaked, caller told -1. The
+    # cleared inode on the medium now finishes the delete instead (name gone,
+    # inode bit released, only the refused block leaks, -1 still reported).
+    "ext4-unlink-release-fail-selftest.sh",
     # mkdir/unlink cast the parent's link-count write and the group's
     # used_dirs write to void: a failed inode-table write still returned a live
     # subdirectory with the parent under-linked, or removed a name while the
