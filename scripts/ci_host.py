@@ -72,6 +72,17 @@ OPTIONAL_SHELL = (
     # dropped; fault injection over every write of the rename must never see
     # the old name survive while the destination name vanished.
     "ext4-rename-overwrite-fail-selftest.sh",
+    # ext4_write() publishes its new map with a single inode write at the end.
+    # When that write is lost, the data blocks and any promoted/split leaf it
+    # allocated stayed in the bitmap with nothing naming them, and after a
+    # depth-1 leaf split the old leaf had already been trimmed on the medium so
+    # the old inode on the medium lost every extent that moved to the fresh
+    # leaf. The leaves are now snapshotted before they are rewritten and the
+    # blocks the old tree does not name are returned to the bitmap after the
+    # snapshots are restored; fault injection over every write of an 8-block
+    # fresh write and of a one-block split append must leave size, data, map
+    # and bitmap accounting in agreement.
+    "ext4-write-inode-fail-selftest.sh",
     # A 64-bit file offset turned into a 32-bit logical block: on an extents
     # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
     # file's first block and grew i_size to 16 TiB (and the read side handed

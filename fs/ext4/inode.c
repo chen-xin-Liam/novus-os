@@ -25,6 +25,9 @@ static UINT8 g_blk[EXT4_BLOCK_MAX];
 /* A second node buffer: a leaf split trims the old leaf and fills the new one
  * in the same step, and the two must not share bytes. */
 static UINT8 g_blk2[EXT4_BLOCK_MAX];
+/* A third buffer for the block-map code and the write-rollback walkers, whose
+ * outer block must survive a lookup of the old tree. */
+static UINT8 g_blk3[EXT4_BLOCK_MAX];
 
 /* Deepest extent tree this driver walks: inode root -> index block -> leaf. */
 #define EXT4_EXTENT_DEPTH_MAX 2u
@@ -131,6 +134,7 @@ int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
 int ext4_extents_on(ext4_fs_t *fs);
 static int blockmap_free_tree(ext4_fs_t *fs, UINT64 blk, UINT32 depth,
                               int dry_run, UINT32 *freed, int *free_failed);
+static int extent_run_ok(const ext4_fs_t *fs, UINT64 start, UINT32 len);
 
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
@@ -629,6 +633,491 @@ int ext4_add_extent(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *in,
   }
 }
 
+/* ---- rolling back a file write whose inode write failed ------------------
+ * ext4_write() builds the file's new map as it goes and only writes the inode
+ * at the end to publish it. Along the way existing extent leaves are rewritten
+ * in place - a depth-1 leaf split even trims the old leaf on the medium before
+ * the inode root stops naming it - and fresh leaf blocks and data blocks are
+ * allocated. If that last inode write fails, the old inode on the medium still
+ * describes the old map: every block the write allocated was charged to the
+ * bitmap with nothing naming it (a leak), and after a split the old inode
+ * pointed at a leaf that had already lost the extents moved to the fresh one
+ * (existing file data turned into holes).
+ *
+ * The rollback below snapshots each existing leaf before it is touched and,
+ * before restoring those snapshots, walks the in-memory new tree to list every
+ * data block and tree block that the old tree does not name. The snapshots go
+ * back first; only then are the listed blocks returned to the bitmap. A block
+ * the old map still names is never freed, and when a snapshot could not be
+ * taken or restored nothing is freed at all: a leak is the only failure the
+ * volume is allowed to show. */
+#define WR_SNAP_MAX 8u
+#define WR_FREE_MAX 512u
+static UINT64 g_wr_snap_blk[WR_SNAP_MAX];
+static UINT8  g_wr_snap_buf[WR_SNAP_MAX][EXT4_BLOCK_MAX];
+static UINT32 g_wr_snap_n;
+static int    g_wr_snap_fail;
+static UINT64 g_wr_free[WR_FREE_MAX];
+static UINT32 g_wr_free_n;
+static int    g_wr_free_ovf;
+static UINT64 g_wr_kids[(EXT4_BLOCK_MAX - 12u) / 12u];
+
+static void wr_snap_reset(void) {
+  g_wr_snap_n = 0u;
+  g_wr_snap_fail = 0;
+  g_wr_free_n = 0u;
+  g_wr_free_ovf = 0;
+}
+
+static UINT32 wr_snap_find(UINT64 blk) {
+  UINT32 i;
+
+  for (i = 0u; i < g_wr_snap_n; i++) {
+    if (g_wr_snap_blk[i] == blk) {
+      return i;
+    }
+  }
+  return g_wr_snap_n;
+}
+
+static void wr_snap_save(ext4_fs_t *fs, UINT64 blk) {
+  if (blk == 0u || g_wr_snap_fail != 0) {
+    return;
+  }
+  if (wr_snap_find(blk) < g_wr_snap_n) {
+    return;
+  }
+  if (g_wr_snap_n >= WR_SNAP_MAX) {
+    g_wr_snap_fail = 1;
+    return;
+  }
+  if (ext4_blk_read(fs, blk, g_wr_snap_buf[g_wr_snap_n]) != 0) {
+    g_wr_snap_fail = 1;
+    return;
+  }
+  g_wr_snap_blk[g_wr_snap_n] = blk;
+  g_wr_snap_n++;
+}
+
+static UINT64 wr_idx_block(const UINT8 *e) {
+  return ((UINT64)ext4_rd16(e + 8) << 32) | ext4_rd32(e + 4);
+}
+
+/* Snapshot the leaf ext4_add_extent() is about to rewrite in place for
+ * `lblk` (depth 1 or 2). A depth-0 root changes only in memory. */
+static void wr_snap_extent_leaf(ext4_fs_t *fs, const ext4_inode_t *in,
+                                UINT32 lblk) {
+  const UINT8 *root = in->i_block;
+  UINT32 depth, entries, i, chosen = 0u, found = 0u;
+  UINT64 child;
+
+  if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
+    return;
+  }
+  depth = ext4_rd16(root + 6);
+  if (depth == 0u || depth > 2u) {
+    return;
+  }
+  entries = ext4_rd16(root + 2);
+  if (entries > EXT4_EXTENTS_PER_LEAF) {
+    return; /* ext4_add_extent() refuses this root */
+  }
+  for (i = 0u; i < entries; i++) {
+    if (ext4_rd32(root + 12u + i * 12u) <= lblk) {
+      chosen = i;
+      found = 1u;
+    }
+  }
+  if (found == 0u) {
+    return;
+  }
+  child = wr_idx_block(root + 12u + chosen * 12u);
+  if (depth == 1u) {
+    wr_snap_save(fs, child);
+    return;
+  }
+  if (child == 0u || !extent_run_ok(fs, child, 1u)) {
+    return;
+  }
+  if (ext4_blk_read(fs, child, g_blk3) != 0) {
+    g_wr_snap_fail = 1;
+    return;
+  }
+  if (ext4_rd16(g_blk3) != EXT4_EXTENT_MAGIC ||
+      ext4_rd16(g_blk3 + 6) != 1u) {
+    return; /* ext4_add_extent() refuses this middle node */
+  }
+  entries = ext4_rd16(g_blk3 + 2);
+  if (entries > (fs->block_size - 12u) / 12u) {
+    return;
+  }
+  found = 0u;
+  for (i = 0u; i < entries; i++) {
+    if (ext4_rd32(g_blk3 + 12u + i * 12u) <= lblk) {
+      chosen = i;
+      found = 1u;
+    }
+  }
+  if (found != 0u) {
+    wr_snap_save(fs, wr_idx_block(g_blk3 + 12u + chosen * 12u));
+  }
+}
+
+/* Look `lblk` up in one leaf node; 1 mapped, 0 hole, -1 malformed. */
+static int wr_leaf_find(const UINT8 *buf, UINT32 max_entries, UINT32 lblk,
+                        UINT64 *phys) {
+  UINT32 entries = ext4_rd16(buf + 2);
+  UINT32 i;
+
+  if (entries > max_entries) {
+    return -1;
+  }
+  for (i = 0u; i < entries; i++) {
+    const UINT8 *e = buf + 12u + i * 12u;
+    UINT32 first = ext4_rd32(e);
+    UINT32 len = ext4_rd16(e + 4);
+
+    if (len > 32768u) {
+      len &= 0x7FFFu; /* unwritten extent */
+    }
+    if (lblk < first || lblk - first >= len) {
+      continue;
+    }
+    *phys = ((UINT64)ext4_rd16(e + 6) << 32 | (UINT64)ext4_rd32(e + 8)) +
+            (lblk - first);
+    return 1;
+  }
+  return 0;
+}
+
+/* The block `blk` as the old tree holds it: the snapshot taken before this
+ * write touched it, or the medium when it was not touched. */
+static const UINT8 *wr_old_view(ext4_fs_t *fs, UINT64 blk, UINT8 *scratch) {
+  UINT32 s = wr_snap_find(blk);
+
+  if (s < g_wr_snap_n) {
+    return g_wr_snap_buf[s];
+  }
+  if (ext4_blk_read(fs, blk, scratch) != 0) {
+    return NULL;
+  }
+  return scratch;
+}
+
+/* Map `lblk` through the inode as it was before this write. The in-memory
+ * root and the snapshots stand in for what the medium held before ext4_write()
+ * started rewriting leaves. Returns 1 mapped, 0 hole, -1 unreadable. */
+static int wr_old_map(ext4_fs_t *fs, const ext4_inode_t *old, UINT32 lblk,
+                      UINT64 *phys) {
+  const UINT8 *root = old->i_block;
+  const UINT8 *leaf;
+  UINT32 depth, entries, i, chosen = 0u, found = 0u, leaf_max;
+  UINT64 child;
+
+  *phys = 0;
+  if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
+    return -1;
+  }
+  depth = ext4_rd16(root + 6);
+  entries = ext4_rd16(root + 2);
+  if (depth > 2u || entries > EXT4_EXTENTS_PER_LEAF) {
+    return -1;
+  }
+  if (depth == 0u) {
+    return wr_leaf_find(root, EXT4_EXTENTS_PER_LEAF, lblk, phys);
+  }
+  for (i = 0u; i < entries; i++) {
+    if (ext4_rd32(root + 12u + i * 12u) <= lblk) {
+      chosen = i;
+      found = 1u;
+    }
+  }
+  if (found == 0u) {
+    return 0;
+  }
+  child = wr_idx_block(root + 12u + chosen * 12u);
+  if (depth == 2u) {
+    UINT32 me;
+
+    if (!extent_run_ok(fs, child, 1u) ||
+        ext4_blk_read(fs, child, g_blk3) != 0 ||
+        ext4_rd16(g_blk3) != EXT4_EXTENT_MAGIC ||
+        ext4_rd16(g_blk3 + 6) != 1u) {
+      return -1;
+    }
+    leaf_max = (fs->block_size - 12u) / 12u;
+    me = ext4_rd16(g_blk3 + 2);
+    if (me > leaf_max) {
+      return -1;
+    }
+    found = 0u;
+    for (i = 0u; i < me; i++) {
+      if (ext4_rd32(g_blk3 + 12u + i * 12u) <= lblk) {
+        chosen = i;
+        found = 1u;
+      }
+    }
+    if (found == 0u) {
+      return 0;
+    }
+    child = wr_idx_block(g_blk3 + 12u + chosen * 12u);
+  }
+  if (!extent_run_ok(fs, child, 1u)) {
+    return -1;
+  }
+  leaf = wr_old_view(fs, child, g_blk);
+  if (leaf == NULL) {
+    return -1;
+  }
+  leaf_max = (fs->block_size - 12u) / 12u;
+  if (ext4_rd16(leaf) != EXT4_EXTENT_MAGIC || ext4_rd16(leaf + 6) != 0u ||
+      ext4_rd16(leaf + 2) > leaf_max) {
+    return -1;
+  }
+  return wr_leaf_find(leaf, leaf_max, lblk, phys);
+}
+
+/* Is `want` one of the tree blocks (leaf or middle) the old inode names? */
+static int wr_old_has_block(ext4_fs_t *fs, const ext4_inode_t *old,
+                            UINT64 want) {
+  const UINT8 *root = old->i_block;
+  UINT32 depth, entries, i;
+
+  if (want == 0u || ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
+    return 0;
+  }
+  depth = ext4_rd16(root + 6);
+  entries = ext4_rd16(root + 2);
+  if (depth < 1u || depth > 2u || entries > EXT4_EXTENTS_PER_LEAF) {
+    return 0;
+  }
+  for (i = 0u; i < entries; i++) {
+    if (wr_idx_block(root + 12u + i * 12u) == want) {
+      return 1;
+    }
+  }
+  if (depth == 2u) {
+    UINT32 leaf_max = (fs->block_size - 12u) / 12u;
+
+    for (i = 0u; i < entries; i++) {
+      UINT64 mid = wr_idx_block(root + 12u + i * 12u);
+      UINT32 me, j;
+
+      if (!extent_run_ok(fs, mid, 1u) ||
+          ext4_blk_read(fs, mid, g_blk3) != 0 ||
+          ext4_rd16(g_blk3) != EXT4_EXTENT_MAGIC ||
+          ext4_rd16(g_blk3 + 6) != 1u) {
+        continue;
+      }
+      me = ext4_rd16(g_blk3 + 2);
+      if (me > leaf_max) {
+        continue;
+      }
+      for (j = 0u; j < me; j++) {
+        if (wr_idx_block(g_blk3 + 12u + j * 12u) == want) {
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static void wr_add_free(UINT64 blk) {
+  UINT32 i;
+
+  if (blk == 0u || g_wr_free_ovf != 0) {
+    return;
+  }
+  for (i = 0u; i < g_wr_free_n; i++) {
+    if (g_wr_free[i] == blk) {
+      return;
+    }
+  }
+  if (g_wr_free_n >= WR_FREE_MAX) {
+    g_wr_free_ovf = 1;
+    return;
+  }
+  g_wr_free[g_wr_free_n] = blk;
+  g_wr_free_n++;
+}
+
+/* List the data blocks of one leaf of the new tree that the old map does not
+ * name (or names elsewhere). */
+static void wr_collect_leaf(ext4_fs_t *fs, const ext4_inode_t *old,
+                            const UINT8 *leaf, UINT32 max_entries) {
+  UINT32 entries = ext4_rd16(leaf + 2);
+  UINT32 i;
+
+  if (entries > max_entries) {
+    kputs("[EXT4] write rollback: new leaf malformed; blocks kept\n");
+    g_wr_free_ovf = 1;
+    return;
+  }
+  for (i = 0u; i < entries; i++) {
+    const UINT8 *e = leaf + 12u + i * 12u;
+    UINT32 first = ext4_rd32(e);
+    UINT32 raw = ext4_rd16(e + 4);
+    UINT32 len = raw;
+    UINT64 phys;
+    UINT32 j;
+
+    if (raw == 0u) {
+      continue;
+    }
+    if (raw > 32768u) {
+      continue; /* unwritten extents were not allocated here */
+    }
+    phys = ((UINT64)ext4_rd16(e + 6) << 32) | (UINT64)ext4_rd32(e + 8);
+    for (j = 0u; j < len; j++) {
+      UINT64 op = 0;
+      int rc;
+
+      if (first > 0xFFFFFFFFu - j) {
+        break;
+      }
+      rc = wr_old_map(fs, old, first + j, &op);
+      if (rc < 0) {
+        kputs("[EXT4] write rollback: old map unreadable; block kept\n");
+        continue;
+      }
+      if (rc == 1 && op == phys + j) {
+        continue; /* the old file already owned this block */
+      }
+      wr_add_free(phys + j);
+    }
+  }
+}
+
+/* Walk the new in-memory tree over the medium (which still holds this write's
+ * leaves - snapshots are restored only afterwards) and list everything the old
+ * inode does not name. */
+static void wr_collect_now(ext4_fs_t *fs, const ext4_inode_t *old,
+                           const ext4_inode_t *now) {
+  const UINT8 *root = now->i_block;
+  UINT32 depth, entries, i, leaf_max = (fs->block_size - 12u) / 12u;
+
+  if (ext4_rd16(root) != EXT4_EXTENT_MAGIC) {
+    kputs("[EXT4] write rollback: new inode has no extent root; blocks kept\n");
+    g_wr_free_ovf = 1;
+    return;
+  }
+  depth = ext4_rd16(root + 6);
+  entries = ext4_rd16(root + 2);
+  if (depth > 2u || entries > EXT4_EXTENTS_PER_LEAF) {
+    g_wr_free_ovf = 1;
+    return;
+  }
+  if (depth == 0u) {
+    wr_collect_leaf(fs, old, root, EXT4_EXTENTS_PER_LEAF);
+    return;
+  }
+  for (i = 0u; i < entries; i++) {
+    UINT64 child = wr_idx_block(root + 12u + i * 12u);
+
+    if (depth == 1u) {
+      if (!extent_run_ok(fs, child, 1u) ||
+          ext4_blk_read(fs, child, g_blk2) != 0 ||
+          ext4_rd16(g_blk2) != EXT4_EXTENT_MAGIC ||
+          ext4_rd16(g_blk2 + 6) != 0u) {
+        g_wr_free_ovf = 1;
+        continue;
+      }
+      wr_collect_leaf(fs, old, g_blk2, leaf_max);
+      if (wr_old_has_block(fs, old, child) == 0) {
+        wr_add_free(child);
+      }
+      continue;
+    }
+    /* depth 2: inode root -> middle (index) -> leaves. */
+    {
+      UINT32 me, j;
+
+      if (!extent_run_ok(fs, child, 1u) ||
+          ext4_blk_read(fs, child, g_blk2) != 0 ||
+          ext4_rd16(g_blk2) != EXT4_EXTENT_MAGIC ||
+          ext4_rd16(g_blk2 + 6) != 1u) {
+        g_wr_free_ovf = 1;
+        continue;
+      }
+      me = ext4_rd16(g_blk2 + 2);
+      if (me > leaf_max) {
+        g_wr_free_ovf = 1;
+        continue;
+      }
+      for (j = 0u; j < me; j++) {
+        g_wr_kids[j] = wr_idx_block(g_blk2 + 12u + j * 12u);
+      }
+      for (j = 0u; j < me; j++) {
+        if (g_wr_kids[j] == 0u || !extent_run_ok(fs, g_wr_kids[j], 1u) ||
+            ext4_blk_read(fs, g_wr_kids[j], g_blk2) != 0 ||
+            ext4_rd16(g_blk2) != EXT4_EXTENT_MAGIC ||
+            ext4_rd16(g_blk2 + 6) != 0u) {
+          g_wr_free_ovf = 1;
+          continue;
+        }
+        wr_collect_leaf(fs, old, g_blk2, leaf_max);
+      }
+      for (j = 0u; j < me; j++) {
+        if (g_wr_kids[j] != 0u && wr_old_has_block(fs, old, g_wr_kids[j]) == 0) {
+          wr_add_free(g_wr_kids[j]);
+        }
+      }
+      if (wr_old_has_block(fs, old, child) == 0) {
+        wr_add_free(child);
+      }
+    }
+  }
+}
+
+/* Undo a write whose inode never reached the medium. Returns 1 when the volume
+ * is back as the old inode describes it, 0 when the state could not be fully
+ * restored (in which case nothing was freed). */
+static int wr_rollback(ext4_fs_t *fs, const ext4_inode_t *old,
+                       const ext4_inode_t *now, int blockmap) {
+  UINT32 i;
+  int restored = 1;
+  UINT32 left = 0u;
+
+  if (blockmap != 0) {
+    /* A classic block map fills pointer blocks on the medium as it links; no
+     * snapshot of that chain is kept here, so those writes stay as they are. */
+    kputs("[EXT4] write rollback: block-map inode not rolled back\n");
+    return 0;
+  }
+  if (g_wr_snap_fail != 0) {
+    kputs("[EXT4] write rollback: snapshot unavailable; new blocks kept\n");
+    return 0;
+  }
+  g_wr_free_n = 0u;
+  g_wr_free_ovf = 0;
+  wr_collect_now(fs, old, now);
+  /* Put the leaves back first, so the medium holds the old tree before any
+   * block it names can be handed out again. */
+  for (i = 0u; i < g_wr_snap_n; i++) {
+    if (ext4_blk_write(fs, g_wr_snap_blk[i], g_wr_snap_buf[i]) != 0) {
+      restored = 0;
+    }
+  }
+  if (restored == 0) {
+    kputs("[EXT4] write rollback: leaf restore failed; new blocks kept\n");
+    return 0;
+  }
+  if (g_wr_free_ovf != 0) {
+    kputs("[EXT4] write rollback: undo list overflow; new blocks kept\n");
+    return 0;
+  }
+  for (i = 0u; i < g_wr_free_n; i++) {
+    if (ext4_free_block(fs, g_wr_free[i]) != 0) {
+      left++;
+    }
+  }
+  if (left != 0u) {
+    kputs("[EXT4] write rollback: some blocks could not be freed\n");
+  }
+  return left == 0u ? 1 : 0;
+}
+
 /* ---- file data --------------------------------------------------------- */
 
 INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
@@ -694,6 +1183,7 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
 INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                  UINT32 len) {
   ext4_inode_t    in;
+  ext4_inode_t    orig;
   const UINT8    *src = (const UINT8 *)buf;
   UINT32          done = 0;
   UINT32          fresh_blocks = 0;
@@ -710,6 +1200,8 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   if (ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
+  orig = in;
+  wr_snap_reset();
   /* A block map has no room for an extent header, so an extent may never be
    * hung off it: ext4_add_extent() would overwrite the direct pointers with an
    * extent tree and turn the inode into something no driver understands. It
@@ -803,6 +1295,10 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
         }
         mapped_any = 1;
       } else {
+        /* Snapshot every leaf this write may rewrite in place before the
+         * first change, so an inode write that never lands can put the old
+         * tree back (see wr_rollback()). */
+        wr_snap_extent_leaf(fs, &in, lblk);
         if (ext4_add_extent(fs, ino, &in, lblk, 1, phys) != 0) {
           (void)ext4_free_block(fs, phys);
           goto partial;
@@ -822,6 +1318,10 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   }
   if (changed) {
     if (ext4_inode_write(fs, ino, &in) != 0) {
+      /* The inode on the medium still describes the old map and size: put
+       * every leaf this call rewrote back and return the blocks it allocated
+       * (data, and any promoted/split leaf) to the bitmap. */
+      (void)wr_rollback(fs, &orig, &in, blockmap);
       return -1;
     }
   }
@@ -853,7 +1353,12 @@ partial:
     in.blocks += fresh_blocks * (fs->block_size / 512u);
   }
   if (done != 0u || mapped_any != 0) {
-    (void)ext4_inode_write(fs, ino, &in);
+    if (ext4_inode_write(fs, ino, &in) != 0) {
+      /* Without the inode write not even the blocks that did land are named
+       * on the medium: undo the whole call so -1 stays literally true. */
+      (void)wr_rollback(fs, &orig, &in, blockmap);
+      return -1;
+    }
   }
   return done > 0u ? (INT64)done : -1;
 }
@@ -1010,8 +1515,7 @@ static int inode_has_block_map(const ext4_inode_t *in) {
 
 /* The map's four levels of indirection need one block buffer each while a
  * parent's pointer list is still being walked, so a third buffer joins the
- * two the extent code uses. */
-static UINT8 g_blk3[EXT4_BLOCK_MAX];
+ * two the extent code uses (declared at the top with them). */
 
 static UINT32 blockmap_ptrs(const ext4_fs_t *fs) {
   return fs->block_size / 4u;
