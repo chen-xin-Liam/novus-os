@@ -1,0 +1,9 @@
+# Novus OS release version - single source of truth.
+# Every version string shipped in the OS is derived from this file:
+#   kernel/version.h          (generated; verified by `make check`)
+#   apps/build.rs             -> NOVUS_VERSION / NOVUS_VERSION_NAME env vars
+#   out/os-release, out/RELEASE (generated at build time)
+#   git tag v<NOVUS_VERSION>  (must match for release)
+# Edit here, then run: python3 scripts/gen_version.py
+NOVUS_VERSION=1.6.0
+NOVUS_VERSION_NAME=V1.6-FinalSpec

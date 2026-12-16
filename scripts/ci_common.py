@@ -18,7 +18,11 @@ CI_OUT = ROOT / "out" / "ci"
 BASELINE = ROOT / "tools" / "ci" / "lint-baseline.json"
 DEV_HOME = Path.home()
 
-GENERATORS = ("tools/themegen/themegen.py", "tools/langgen/langgen.py")
+GENERATORS = (
+    "scripts/gen_version.py",
+    "tools/themegen/themegen.py",
+    "tools/langgen/langgen.py",
+)
 
 
 def ensure_out() -> None:
