@@ -513,6 +513,17 @@ fn main() {
     r.addr("two letter tld", "example.co.uk/x", true);
     r.addr("trailing root dot", "example.com.", true);
     r.addr("scheme relative", "//host/x", true);
+    /* WHATWG special scheme 把 '\' 当 '/'。上面的 r.scheme 已经钉住
+     * ensure_scheme("\\\\host\\x.html") 与 "bing.com\\search?q=x" 能规范成
+     * 正确地址，但地址栏在这之前先问 looks_like_address()；旧实现只把
+     * '/'、'?'、'#' 当分隔符，于是这两类输入被判成搜索词，根本走不到
+     * ensure_scheme()。 */
+    r.addr("scheme relative with backslashes", "\\\\host\\x", true);
+    r.addr("scheme relative with backslashes and dotted file", "\\\\host\\x.html", true);
+    r.addr("domain with backslash path", "bing.com\\search", true);
+    r.addr("domain with backslash path and query", "bing.com\\search?q=x", true);
+    r.addr("dotted quad with backslash path", "10.0.2.2\\index", true);
+    r.addr("host:port with backslash path", "localhost:8000\\x", true);
     r.addr("absolute path", "/a/b", true);
     r.addr("userinfo", "user@host", true);
     r.addr("ipv6 literal", "[::1]:80", true);

@@ -283,8 +283,8 @@ pub fn search_url(q: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
 ///
 ///   - empty: not decided here; load() says "type an address";
 ///   - any ASCII space or control byte: a phrase (an address never has one);
-///   - a leading `/`, `#`, `?`, or a `//` authority: an address (ensure_scheme()
-///     fills in the transport);
+///   - a leading `/`, `#`, `?`, or a `//` / `\\` authority: an address
+///     (ensure_scheme() fills in the transport);
 ///   - `h:8080` / `[::1]`, and `user@host`: an address;
 ///   - `localhost`, a dotted quad, or a host whose last label is a plausible
 ///     TLD (2..=24 ASCII letters, or a punycode `xn--` label): an address;
@@ -302,9 +302,24 @@ pub fn looks_like_address(s: &[u8]) -> bool {
     if matches!(s[0], b'/' | b'#' | b'?') {
         return true;
     }
+    /* `\\host\x` and `//host/x` are scheme-relative addresses. WHATWG
+     * special schemes treat '\' as '/', so a leading '\' must count as a
+     * separator here too - otherwise the address bar turns `\\host\x` into
+     * a search phrase and ensure_scheme()'s backslash handling never runs. */
+    if s.len() >= 2
+        && matches!(s[0], b'/' | b'\\')
+        && matches!(s[1], b'/' | b'\\')
+    {
+        return true;
+    }
+    /* The authority ends at the first path/query/fragment delimiter. '\' is
+     * one of them for http/https: typing `bing.com\search` or
+     * `10.0.2.2\index` used to leave the backslash inside the authority, so
+     * the last label was not a plausible TLD and the address was sent to the
+     * search engine instead of being fetched. */
     let end = s
         .iter()
-        .position(|&c| matches!(c, b'/' | b'?' | b'#'))
+        .position(|&c| matches!(c, b'/' | b'?' | b'#' | b'\\'))
         .unwrap_or(s.len());
     let auth = &s[..end];
 
@@ -385,9 +400,10 @@ pub fn scheme_of(s: &str) -> Option<&str> {
                 d += 1;
             }
             let digits = d - (i + 1);
-            let ends = d == b.len() || b[d] == b'/' || b[d] == b'?' || b[d] == b'#';
+            let ends =
+                d == b.len() || matches!(b[d], b'/' | b'?' | b'#' | b'\\');
             if digits > 0 && digits <= 5 && ends {
-                return None; /* "host:8080": an address, not a scheme */
+                return None; /* "host:8080" or "host:8080\x": an address, not a scheme */
             }
             return Some(&s[..i]);
         }
