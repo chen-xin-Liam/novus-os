@@ -59,8 +59,7 @@
 #endif
 #include "nksym.h"
 
-#define FS_PATH_MAX 256u
-#define FS_IO_MAX 4096u
+/* FS_PATH_MAX and FS_IO_MAX are part of the svc ABI and live in svc.h. */
 #define FS_FD_BASE 3u
 
 typedef struct {
@@ -1566,6 +1565,9 @@ INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d) {
   trap_frame_t f;
   UINT32       i;
 
+  /* Unknown and deliberately reserved numbers are a dispatch error, not a
+   * handler result: report them as ENOSYS so a wrong ABI is visible. */
+  if (!svc_op_valid(op)) return (INT64)SVC_ENOSYS;
   memset(&f, 0, sizeof(f));
   f.rax = (UINT64)op;
   f.rdi = a;
@@ -1578,7 +1580,7 @@ INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d) {
       return (INT64)f.rax;
     }
   }
-  return -1;
+  return (INT64)SVC_ENOSYS;
 }
 
 static void syscall_dispatch(trap_frame_t *f) {
@@ -1596,7 +1598,7 @@ static void syscall_dispatch(trap_frame_t *f) {
       kputs_hex(f->rax);
       kputs("\n");
     }
-    f->rax = (UINT64)-1;
+    f->rax = (UINT64)SVC_EACCES;
     return;
   }
 
@@ -1611,7 +1613,7 @@ static void syscall_dispatch(trap_frame_t *f) {
       kputs_hex(f->rax);
       kputs("\n");
     }
-    f->rax = (UINT64)-1;
+    f->rax = (UINT64)SVC_EINVAL;
     return;
   }
 
@@ -1635,7 +1637,7 @@ static void syscall_dispatch(trap_frame_t *f) {
     kputs_hex(f->rax);
     kputs("\n");
   }
-  f->rax = (UINT64)-1;
+  f->rax = (UINT64)SVC_ENOSYS;
 }
 
 /* B-55: a ring-0 fault ends in the blue screen, with the numbers a reader
