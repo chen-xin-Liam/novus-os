@@ -40,6 +40,17 @@
 #define HID_MAX_USAGES 8
 #define HID_MAX_NEST   8
 
+/* Physical HID devices (gaming mice, touchpads, composite keyboards that also
+ * expose a Consumer page) use the HID 1.11 Push (0xA4) and Pop (0xB4) items to
+ * save and restore the whole global state around a nested block: switch to
+ * the Consumer page for a volume field, then pop back to Generic Desktop for
+ * the wheel, for example. QEMU's canned descriptors never emit Push/Pop, so
+ * a parser that ignores them passes every emulated test and then assigns the
+ * wrong bit offsets and sizes on real hardware - the mouse jitters or does
+ * not move at all. A fixed-depth stack keeps the parser allocation-free and
+ * lets a malformed descriptor be ignored instead of writing out of bounds. */
+#define HID_MAX_PUSH 8
+
 /* Contacts the palm filter dropped. Width is reported in the panel's own
  * units; the rule only fires when the logical maximum is fine enough to make
  * "three quarters of the maximum" a meaningful size. */
@@ -140,6 +151,13 @@ static void contact_field(hid_layout_t *out, UINT8 slot, UINT32 bit,
 
 int hid_parse_report(const UINT8 *desc, UINT32 len, hid_layout_t *out) {
   hid_global_t g;
+  /* Saved copies of g for Push/Pop. The six fields in hid_global_t are
+   * exactly the globals the spec says Push saves: usage page, logical
+   * minimum/maximum, report size, report id and report count. A fixed array
+   * keeps the parser libc-free and the depth counter makes both overflow
+   * (too many Pushes) and underflow (an unmatched Pop) harmless. */
+  hid_global_t push_stack[HID_MAX_PUSH];
+  UINT32 push_depth = 0;
   UINT32 report_bits[HID_MAX_REPORTS];
   UINT8  usage_list[HID_MAX_USAGES];
   UINT32 usage_count = 0;
@@ -161,6 +179,7 @@ int hid_parse_report(const UINT8 *desc, UINT32 len, hid_layout_t *out) {
   }
   memset(out, 0, sizeof(*out));
   memset(&g, 0, sizeof(g));
+  memset(push_stack, 0, sizeof(push_stack));
   for (i = 0; i < HID_MAX_REPORTS; i++) {
     report_bits[i] = 0;
   }
@@ -189,6 +208,9 @@ int hid_parse_report(const UINT8 *desc, UINT32 len, hid_layout_t *out) {
     }
     type = (prefix >> 2) & 0x03u;
     tag = prefix >> 4;
+    /* Push (0xA4) and Pop (0xB4) decode here as type 1 (global), tags 10/11
+     * and size 0 - the same path as every other global item, not the main
+     * item branch below. */
     if (pos + 1u + size > len) {
       break;
     }
@@ -203,6 +225,23 @@ int hid_parse_report(const UINT8 *desc, UINT32 len, hid_layout_t *out) {
       case 7u: g.report_size = item_value(data, size); break;
       case 8u: g.report_id = (UINT8)item_value(data, size); break;
       case 9u: g.report_count = item_value(data, size); break;
+      case 10u: /* Push (0xA4): save the globals a nested block will change.
+                 * Real devices do this around a vendor page or a second
+                 * report format; QEMU never does, which is why ignoring it
+                 * used to pass every test and fail on hardware. A Push past
+                 * the fixed stack depth is ignored, never written out. */
+        if (push_depth < HID_MAX_PUSH) {
+          push_stack[push_depth++] = g;
+        }
+        break;
+      case 11u: /* Pop (0xB4): restore what the matching Push saved so the
+                 * next Input/Output/Feature item sees the old page, size,
+                 * count and report id again. An unmatched Pop is ignored
+                 * rather than reading uninitialised state. */
+        if (push_depth > 0u) {
+          g = push_stack[--push_depth];
+        }
+        break;
       default: break;
       }
     } else if (type == 2u) {        /* local: usages for the next main item */
