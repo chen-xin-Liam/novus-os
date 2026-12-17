@@ -143,7 +143,7 @@ def main() -> int:
     reserved_rows = set(rows) - set(callable_rows)
     check(
         "0032-reserved-slots-explicit",
-        reserved_rows == {0, 39, *range(44, 60)},
+        reserved_rows == {0, 39, 54, 55, 56, 57, 58},
         f"reserved={sorted(reserved_rows)}",
     )
     no_hole_checks = 0

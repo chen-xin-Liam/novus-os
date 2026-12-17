@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -73,6 +73,13 @@ check-svc: | $(CI_DIR)
 check-mem: | $(CI_DIR)
 	$(PYTHON) scripts/check_mem.py
 	bash scripts/memory-selftest.sh
+
+# Section 2.3: process lifecycle, signals, waitpid, thread limits and the
+# kernel work queue. The static gate checks the source wiring; the host
+# self-test drives the signal and work-queue state machines.
+check-proc: | $(CI_DIR)
+	$(PYTHON) scripts/check_proc.py
+	bash scripts/proc-selftest.sh
 
 check-lint: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py

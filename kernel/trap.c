@@ -54,6 +54,10 @@
  * only the way an application reaches them. */
 #include "panic.h"
 #include "klog.h"
+#include "clock.h"
+#include "signal.h"
+#include "irqctx.h"
+#include "workqueue.h"
 #if CONFIG_NOVUS_SMEP_SMAP
 #include "cpu.h"
 #endif
@@ -75,8 +79,23 @@ typedef struct {
   char   name[NOVUSFS_NAME_MAX + 1u];
 } user_dirent_t;
 
+/* The clock readings the applications ask for. Both are fixed at 16
+ * bytes so the structure never depends on the compiler's padding. */
+typedef struct {
+  INT64  sec;
+  UINT32 nsec;
+  UINT32 pad;
+} user_timespec_t;
+
+typedef struct {
+  INT64 sec;
+  INT64 usec;
+} user_timeval_t;
+
 _Static_assert(sizeof(user_stat_t) == 16u, "user stat ABI drift");
 _Static_assert(sizeof(user_dirent_t) == 68u, "user dirent ABI drift");
+_Static_assert(sizeof(user_timespec_t) == 16u, "user timespec ABI drift");
+_Static_assert(sizeof(user_timeval_t) == 16u, "user timeval ABI drift");
 
 static UINTN bounded_strlen(const char *s, UINTN cap) {
   UINTN n = 0;
@@ -1445,6 +1464,184 @@ static void sys_wait(trap_frame_t *f) {
   f->rax = (UINT64)sched_wait(f->rdi);
 }
 
+/* waitpid(pid, status, options).
+ *
+ * The old wait() could only be asked for one specific child and could
+ * only block. waitpid is the general form: any child, non-blocking, and
+ * a place for the exit status. It returns the pid of the child it
+ * collected, 0 when WNOHANG found nothing ready, and -ECHILD when the
+ * caller has no child at all. */
+static void sys_waitpid(trap_frame_t *f) {
+  f->rax = (UINT64)sched_waitpid((INT64)f->rdi, (UINT32)f->rdx, f->rsi);
+}
+
+/* kill(pid, sig) - raise a signal at a process. */
+static void sys_kill(trap_frame_t *f) {
+  f->rax = (UINT64)(INT64)signal_raise(f->rdi, 0u, (UINT32)f->rsi);
+}
+
+/* tgkill(tgid, tid, sig) - raise a signal at one thread. */
+static void sys_tgkill(trap_frame_t *f) {
+  f->rax = (UINT64)(INT64)signal_raise(f->rdi, f->rsi, (UINT32)f->rdx);
+}
+
+/* sigaction(sig, act, oldact).
+ *
+ * The disposition is a user address: the handler runs in user space, in
+ * the task's own address space, with the signal number in its first
+ * argument. */
+static void sys_sigaction(trap_frame_t *f) {
+  task_t *t = sched_current();
+  user_sigaction_t act;
+  user_sigaction_t old;
+  UINT32 sig = (UINT32)f->rdi;
+
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+  if (t == NULL || sig == 0u || sig >= NSIG) {
+    return;
+  }
+  memset(&act, 0, sizeof(act));
+  if (f->rsi != 0u) {
+    if (user_copy(t->cr3, f->rsi, &act, sizeof(act), 0) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+  }
+  memset(&old, 0, sizeof(old));
+  if (signal_set_action(&t->sig, sig, act.handler, act.flags, act.mask,
+                        f->rdx != 0u ? &old : 0) != 0) {
+    f->rax = (UINT64)(INT64)SVC_EINVAL;
+    return;
+  }
+  if (f->rdx != 0u) {
+    if (user_copy(t->cr3, f->rdx, &old, sizeof(old), 1) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+  }
+  f->rax = 0;
+}
+
+/* sigprocmask(how, set, oldset) - change the blocked set. */
+static void sys_sigprocmask(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 set = 0u;
+  UINT64 old = 0u;
+
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+  if (t == NULL) {
+    return;
+  }
+  if (f->rsi != 0u) {
+    if (user_copy(t->cr3, f->rsi, &set, sizeof(set), 0) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+  }
+  if (signal_set_mask(&t->sig, (UINT32)f->rdi, set,
+                      f->rdx != 0u ? &old : 0) != 0) {
+    return;
+  }
+  if (f->rdx != 0u) {
+    if (user_copy(t->cr3, f->rdx, &old, sizeof(old), 1) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+  }
+  f->rax = 0;
+}
+
+/* sigpending(set) - the signals that are waiting to be delivered. */
+static void sys_sigpending(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 pending;
+
+  f->rax = (UINT64)(INT64)SVC_EFAULT;
+  if (t == NULL || f->rdi == 0u) {
+    return;
+  }
+  pending = signal_pending_mask(&t->sig);
+  if (user_copy(t->cr3, f->rdi, &pending, sizeof(pending), 1) != 0) {
+    return;
+  }
+  f->rax = 0;
+}
+
+/* clone(entry, arg, stack) - start a thread in this address space.
+ *
+ * The thread shares the caller's pages, gets its own task slot and its
+ * own register state, and begins at `entry` with `arg` in RDI. The
+ * stack is the caller's: it lives in the shared address space, so the
+ * caller maps it. */
+static void sys_clone(trap_frame_t *f) {
+  f->rax = (UINT64)sched_clone_thread(f, f->rdi, f->rsi, f->rdx);
+}
+
+/* execve(path) - replace the running image.
+ *
+ * The pid, the identity and the open descriptors stay; the pages, the
+ * signal dispositions and the instruction pointer do not. */
+static void sys_execve(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    path[FS_PATH_MAX];
+
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) {
+    f->rax = (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  f->rax = (UINT64)(INT64)sched_exec_current(f, path);
+}
+
+/* clock_gettime(id, ts) - read a clock by id. */
+static void sys_clock_gettime(trap_frame_t *f) {
+  task_t *t = sched_current();
+  clock_ts_t ts;
+
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+  if (t == NULL || f->rsi == 0u) {
+    return;
+  }
+  if (clock_gettime((UINT32)f->rdi, &ts) != 0) {
+    return;
+  }
+  if (user_copy(t->cr3, f->rsi, &ts, sizeof(ts), 1) != 0) {
+    f->rax = (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  f->rax = 0;
+}
+
+/* gettimeofday(tv) - the wall clock, with microseconds. */
+static void sys_gettimeofday(trap_frame_t *f) {
+  task_t *t = sched_current();
+  user_timeval_t tv;
+
+  f->rax = (UINT64)(INT64)SVC_EFAULT;
+  if (t == NULL || f->rdi == 0u) {
+    return;
+  }
+  {
+    INT64 ns = clock_realtime_ns();
+
+    tv.sec = ns / 1000000000LL;
+    tv.usec = (ns % 1000000000LL) / 1000LL;
+  }
+  if (user_copy(t->cr3, f->rdi, &tv, sizeof(tv), 1) != 0) {
+    return;
+  }
+  f->rax = 0;
+}
+
+/* workrun() - drain the kernel work queue.
+ *
+ * The queue is what the timer interrupt posts to when it has work that
+ * may block. Draining it here means the work runs in task context, which
+ * is the whole point: the timer interrupt must not wait for a disk. */
+static void sys_workrun(trap_frame_t *f) {
+  f->rax = (UINT64)workqueue_run(WORKQUEUE_MAX);
+}
+
 static void sys_tz(trap_frame_t *f) {
   f->rax = (UINT64)-1;
   if (f->rdi == 0u && f->rsi == 0u) f->rax = (UINT64)rtc_tz_hours();
@@ -1544,6 +1741,17 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_MUNMAP, "munmap", sys_munmap},
     {SYS_FORK, "fork", sys_fork},
     {SYS_WAIT, "wait", sys_wait},
+    {SYS_WAITPID, "waitpid", sys_waitpid},
+    {SYS_KILL, "kill", sys_kill},
+    {SYS_TGKILL, "tgkill", sys_tgkill},
+    {SYS_SIGACTION, "sigaction", sys_sigaction},
+    {SYS_SIGPROCMASK, "sigprocmask", sys_sigprocmask},
+    {SYS_SIGPENDING, "sigpending", sys_sigpending},
+    {SYS_CLONE, "clone", sys_clone},
+    {SYS_EXECVE, "execve", sys_execve},
+    {SYS_CLOCK_GETTIME, "clock_gettime", sys_clock_gettime},
+    {SYS_GETTIMEOFDAY, "gettimeofday", sys_gettimeofday},
+    {SYS_WORKRUN, "workrun", sys_workrun},
     {SYS_TZ, "tz", sys_tz},
     {SYS_LOCALTIME, "localtime", sys_localtime},
     {SYS_FONT_TABLE, "font_table", sys_font_table},
@@ -1747,6 +1955,15 @@ static void trap_exception(trap_frame_t *f) {
     kputs("\n");
 
     if ((f->cs & 3u) == 3u) {
+      task_t *t = sched_current();
+
+      /* A signal handler returns to an address that is deliberately
+       * never mapped. The fault it causes is the signal return: the
+       * interrupted frame is restored into this one and the task goes
+       * on exactly where the signal delivered it. */
+      if (t != NULL && signal_trampoline_fault(&t->sig, f, cr2)) {
+        return;
+      }
       kputs("[TRAP] fault in user code: task terminated, kernel continues\n");
       sched_exit_current(-1);
       return;
@@ -1780,17 +1997,25 @@ UINT64 trap_dispatch(trap_frame_t *f) {
   } else if (f->vector == IDT_TIMER_VECTOR) {
     /* Retire the LAPIC timer interrupt before running tick work; the
      * timer branch then shares the ordinary frame-return scheduler path.
-     * The saved frame remains the continuation selected for interrupt return. */
+     * The saved frame remains the continuation selected for interrupt return.
+     * The context guard is what tells the work queue not to run here: an
+     * interrupt handler must not block. */
+    irqctx_enter();
     lapic_write(lapic_base(), LAPIC_EOI, 0);
     sched_tick();
+    irqctx_leave();
   } else if (f->vector >= IRQ_FIRST_VECTOR && f->vector <= IRQ_SPURIOUS_VECTOR) {
     /* Device IRQ dispatch performs its own EOI and preserves this frame.
      * A scheduling decision is therefore left to a later timer or syscall
      * path rather than switching directly from this branch. */
+    irqctx_enter();
     irq_dispatch((UINT32)f->vector);
+    irqctx_leave();
     return (UINT64)(UINTN)f;
   } else {
+    irqctx_enter();
     trap_exception(f);
+    irqctx_leave();
   }
   return sched_switch_frame((UINT64)(UINTN)f);
 }

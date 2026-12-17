@@ -30,6 +30,10 @@
 #include "smp.h"
 #include "sched.h"
 #include "nuc.h"
+#include "clock.h"
+#include "irqctx.h"
+#include "signal.h"
+#include "workqueue.h"
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
@@ -1361,6 +1365,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * machine. */
   sched_init(mmap_addr, map_size, desc_size);
   novus_timeline("scheduler init");
+  /* The clock, the interrupt-context guard, the work queue and the signal
+   * table are all state the scheduler and the timer now consult. Bring
+   * them up before the first task is created so nothing observes the
+   * zeroed BSS as a valid reading. */
+  clock_init();
+  irqctx_reset();
+  workqueue_init();
+  signal_init();
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();
@@ -1373,6 +1385,16 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 
   if (nuc_create_idle() != 0) {
     kputs("[SCHED] ERROR: idle task could not be created\n");
+  }
+  /* The init task adopts orphans, and the worker task drains the kernel
+   * work queue from task context. Both are ordinary ring-3 tasks built
+   * from a few instructions, so they use the same loader and the same
+   * scheduler as everything else. */
+  if (nuc_create_init() != 0) {
+    kputs("[SCHED] WARN: init task could not be created\n");
+  }
+  if (nuc_create_worker() != 0) {
+    kputs("[SCHED] WARN: work-queue worker could not be created\n");
   }
   /* nuc_selftest(), nuc_create_spin() and nuc_nx_probe() moved to
    * boot_deferred(): they create throwaway tasks to exercise the loader, the

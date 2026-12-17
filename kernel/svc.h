@@ -107,6 +107,22 @@
 #define SYS_STATFS           71u
 #define SYS_EXIT             60u
 
+/* Numbers 44..59 were reserved while the diagnostics moved to 61 and the
+ * process, clock and filesystem gaps of acceptance sections 2.3, 2.4 and
+ * 2.5 were still open. They are now in use. */
+#define SYS_KILL             44u /* raise a signal at a process           */
+#define SYS_TGKILL           45u /* raise a signal at one thread           */
+#define SYS_SIGACTION        46u /* install or read a disposition         */
+#define SYS_SIGPROCMASK      47u /* change the blocked set                 */
+#define SYS_SIGPENDING       48u /* read the pending set                   */
+#define SYS_WAITPID          49u /* wait for a child, with options         */
+#define SYS_EXECVE           50u /* replace the running image              */
+#define SYS_CLONE            51u /* start a thread in this address space   */
+#define SYS_CLOCK_GETTIME    52u /* read a clock by id                     */
+#define SYS_GETTIMEOFDAY     53u /* read the wall clock                    */
+/* 54..58 stay reserved for the filesystem work in section 2.5. */
+#define SYS_WORKRUN          59u /* drain the kernel work queue             */
+
 /* The port an application sends its service requests to. */
 #define SVC_PORT_NAME "svc"
 

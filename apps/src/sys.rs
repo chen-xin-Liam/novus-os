@@ -41,6 +41,17 @@ pub const SVC_ENOTSUP: i64 = -18;
 pub const SVC_EOVERFLOW: i64 = -19;
 pub const SVC_ETIMEDOUT: i64 = -20;
 
+pub const SVC_ECHILD: i64 = -21;
+pub const SVC_ELOOP: i64 = -22;
+pub const SVC_ENAMETOOLONG: i64 = -23;
+pub const SVC_ENOTDIR: i64 = -24;
+pub const SVC_EISDIR: i64 = -25;
+pub const SVC_EXDEV: i64 = -26;
+pub const SVC_ENOTEMPTY: i64 = -27;
+pub const SVC_EREMOTEIO: i64 = -28;
+pub const SVC_EIO: i64 = -29;
+pub const SVC_ENOEXEC: i64 = -30;
+
 /// Human-readable name for an svc result, for diagnostics and the shell.
 pub fn svc_error_name(code: i64) -> &'static str {
     match code {
@@ -65,6 +76,16 @@ pub fn svc_error_name(code: i64) -> &'static str {
         SVC_ENOTSUP => "not supported",
         SVC_EOVERFLOW => "integer overflow",
         SVC_ETIMEDOUT => "timed out",
+        SVC_ECHILD => "no such child",
+        SVC_ELOOP => "symbolic link loop",
+        SVC_ENAMETOOLONG => "name too long",
+        SVC_ENOTDIR => "not a directory",
+        SVC_EISDIR => "is a directory",
+        SVC_EXDEV => "different volume",
+        SVC_ENOTEMPTY => "directory not empty",
+        SVC_EREMOTEIO => "device error",
+        SVC_EIO => "I/O error",
+        SVC_ENOEXEC => "not a runnable image",
         _ => "unknown error",
     }
 }
@@ -90,7 +111,9 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 /// adding an operation updates all three.
 #[inline]
 pub fn is_transport(nr: u64) -> bool {
-    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 | 60 | 66 | 67)
+    matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
+                 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
+                 60 | 66 | 67)
 }
 
 /// One operation, by whichever path it travels on.

@@ -26,12 +26,25 @@
 #include "uefi.h"
 #include "idt.h"
 #include "vm.h"
+#include "signal.h"
 
-#define SCHED_MAX_TASKS   10
+/* The number of task slots. Each slot costs a 64 KiB ring-0 stack out of
+ * the kernel's BSS, so the number is a memory decision as much as a
+ * scheduling one. Sixteen leaves room for the boot tasks (idle, init, the
+ * NX probe), a handful of applications and the thread groups they start,
+ * while still being a hard ceiling: a request past it is refused with an
+ * error, never a crash. */
+#define SCHED_MAX_TASKS   16
 #define SCHED_KSTACK_PAGES 16u /* 64 KiB ring-0 stack per task */
 #define SCHED_SLICE_TICKS 4u   /* timer ticks per time slice */
 #define SCHED_FOREGROUND_NONE (~0ULL)
 #define TASK_FD_MAX 16u
+
+/* The longest a dead child may sit in the task table waiting for a parent
+ * that never asks for its status. Two seconds at 100 Hz: long enough for a
+ * parent that is busy to come round for it, short enough that a parent
+ * which died or does not care cannot fill the table. */
+#define SCHED_ZOMBIE_GRACE_TICKS 200u
 
 /* A descriptor remembers which mounted back end owns its inode. Without
  * this, reading a file under /media/usb0 would use the root back end. */
@@ -57,6 +70,16 @@ typedef struct task {
   int      id;
   UINT64   pid;   /* equals id, but 64-bit like ipc_hdr_t::sender */
   UINT64   ppid;  /* creator PID, or zero for boot tasks */
+  /* Thread group. A process and the threads it started share one address
+   * space and one identity; `tid` is this task's own id and `tgid` the
+   * group leader's. A task that is not a thread has tid == pid and
+   * tgid == ppid-independent group of its own. */
+  UINT64   tid;
+  UINT64   tgid;
+  UINT32   group_threads; /* live threads in the group (leader only) */
+  UINT8    is_thread;     /* this task is a thread of another task */
+  UINT8    owns_space;    /* this task frees the shared address space */
+  UINT8    owns_uid;      /* this task owns the identity and its budget */
   int      state;
   char     name[16];
   UINT64   kstack_top; /* top of the ring-0 stack: TSS.RSP0 and the
@@ -88,6 +111,12 @@ typedef struct task {
   UINT64   net_tx_bytes;
   UINT64   wait_child;    /* child PID for a blocked wait, zero otherwise */
   UINT8    waitable;      /* forked child whose parent owns its exit status */
+  UINT8    wait_any;      /* the blocked wait takes any child, not one PID */
+  UINT8    wait_want_pid; /* the woken waiter wants the child's pid, not
+                            * its exit status */
+  UINT64   wait_status_ptr; /* where the exit status is written on wake */
+  UINT32   wait_exit_code;  /* the status the woken waiter collects */
+  UINT64   zombie_since;  /* tick at which an uncollected child exited */
   UINT8    fx_state[512] __attribute__((aligned(16)));
   UINT64   wait_port;     /* IPC port a blocked task is parked on */
   UINT64   wait_deadline; /* tick at which the park expires, 0 = forever */
@@ -109,6 +138,9 @@ typedef struct task {
     UINT8  is_dir;
     UINT8  pad[6];
   } fd[TASK_FD_MAX];
+  /* Signals: the dispositions, the blocked set and the pending set, plus
+   * the frame a delivered signal interrupted. */
+  signal_state_t sig;
   struct task *next;
 } task_t;
 
@@ -166,6 +198,51 @@ int sched_selftest(void);
 void sched_exit_current(int code);
 INT64 sched_fork(const trap_frame_t *frame);
 INT64 sched_wait(UINT64 pid);
+
+/* waitpid(pid, options, status).
+ *
+ *   pid      the child to wait for, or -1 for any child
+ *   options  1 = WNOHANG: do not block, answer 0 when nothing has exited
+ *   status   where the exit status is written, or NULL
+ *
+ * Returns the pid of the collected child, 0 when WNOHANG found nothing
+ * ready, or -ECHILD when the caller has no child at all. */
+#define SCHED_WNOHANG 1u
+INT64 sched_waitpid(INT64 pid, UINT32 options, UINT64 status_ptr);
+
+/* Start a thread inside the caller's address space.
+ *
+ *   entry   the user address the thread begins at
+ *   arg     the value handed to the thread in RDI
+ *   stack   the user stack for the thread, or 0 to let the kernel map one
+ *
+ * Returns the new thread's id, or a negative error. The thread shares the
+ * caller's pages, so the caller must not free them while it runs. */
+INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
+                         UINT64 stack);
+
+/* Replace the running task's image with a new one, keeping its pid, its
+ * identity and its open descriptors. `frame` is the trap frame the call
+ * arrived on; its entry point and stack are replaced with the new
+ * image's. Returns 0 on success or a negative SVC_E* code. */
+int sched_exec_current(trap_frame_t *frame, const char *path);
+
+/* The kernel's init task: the parent every orphan is reparented to. Its
+ * pid, or 0 when there is no init task. */
+UINT64 sched_init_pid(void);
+
+/* Counters, for the acceptance evidence and the task manager. */
+UINT32 sched_live_count(void);
+UINT32 sched_zombie_count(void);
+UINT32 sched_orphan_count(void);
+UINT32 sched_thread_count(void);
+UINT32 sched_zombies_reaped(void);
+UINT32 sched_orphans_reparented(void);
+UINT32 sched_reap_failures(void);
+
+/* The number of task slots that exist, and the number in use. */
+UINT32 sched_task_capacity(void);
+UINT32 sched_task_used(void);
 
 /* End a task by pid, from outside (the settings panel's "end task").
  * 0 = terminated, -1 = no such task, -2 = refused (idle/spin),

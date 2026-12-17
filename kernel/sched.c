@@ -8,6 +8,7 @@
 
 #include "kernel.h"
 #include "apps.h"
+#include "clock.h"
 #include "power.h"
 #include "uid.h"
 #include "sched.h"
@@ -16,6 +17,7 @@
 #include "gdt.h"
 #include "idt.h"
 #include "irq.h"
+#include "irqctx.h"
 #include "lapic.h"
 #include "msr.h"
 #include "mm.h"
@@ -25,12 +27,15 @@
 #include "nd.h"
 #include "panic.h"
 #include "nwm.h"
+#include "signal.h"
 #include "sysinfo.h"
 #include "net.h"
 #include "serial.h"
 #include "novu_service.h"
 #include "nuc.h"
 #include "win32.h"
+#include "workqueue.h"
+#include "../fs/vfs.h"
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
 #include "usb.h"
@@ -81,6 +86,31 @@ static UINT32  g_next_id;
 static UINT32  g_exit_count;
 static UINT64  g_ticks;
 static UINT32  g_logged_switches;
+
+/* Acceptance counters (2.3). They exist because the claims have to be
+ * checkable: "no zombies pile up" and "no orphan leaks" are statements
+ * about numbers, and a number nobody counts is a number nobody can check.
+ *
+ *   g_zombies_reaped     children whose status nobody ever collected
+ *   g_orphans_reparented children moved to the init task
+ *   g_reap_failures      reaps that could not complete
+ *   g_lost_ticks         timer ticks the CPU never delivered
+ */
+static UINT32  g_zombies_reaped;
+static UINT32  g_orphans_reparented;
+static UINT32  g_reap_failures;
+static UINT64  g_lost_ticks;
+static UINT64  g_last_tick_ns;
+
+/* The tick the clock was last read at, used to notice the ticks the CPU
+ * coalesced while an interrupt was off. */
+#define SCHED_TICK_NS CLOCK_TICK_NS
+
+static void sched_deliver_signal(task_t *t, trap_frame_t *f);
+static void sched_reap_zombies(void);
+static void work_apps_deferred(void *arg);
+static void work_blkdev_sweep(void *arg);
+static void work_refresh_clock(void *arg);
 /* Set once sched_start() has entered ring 3. The per-tick subsystem hooks
  * (WM, sysinfo, network, update daemon, NovusDisplay) only make sense once
  * a real task is running; before that they touch uninitialised state. */
@@ -207,6 +237,26 @@ static void task_unlink(task_t *t) {
   t->next = NULL;
 }
 
+/* Find a live task of the same thread group that is still running. It is
+ * the one that takes over the shared address space when the group leader
+ * goes away: a leader that exits while its threads still run must not take
+ * their pages with it. */
+static task_t *task_group_survivor(const task_t *t) {
+  UINT32 i;
+
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *other = &g_tasks[i];
+
+    if (other == t || other->state == TASK_FREE || other->state == TASK_EXITED) {
+      continue;
+    }
+    if (other->tgid == t->tgid) {
+      return other;
+    }
+  }
+  return NULL;
+}
+
 /* Return everything an exited task owned: its user pages and page tables
  * through vm_space_free, and its ring-0 stack. Only safe from another
  * task's stack and with another CR3 installed, which is what the caller
@@ -224,7 +274,19 @@ static void task_reap(task_t *t) {
   /* vm_space_free() clears the space, so remember what it was for the log
    * - it is the one number that says "this task's tables are gone". */
   pml4 = t->space.pml4_phys;
-  if (pml4 != 0u) {
+
+  /* A thread group shares one address space, so the space is freed when
+   * the last task of the group goes away and not before. */
+  if (t->owns_space) {
+    task_t *survivor = task_group_survivor(t);
+
+    if (survivor != NULL) {
+      survivor->owns_space = 1;
+      t->owns_space = 0;
+    }
+  }
+
+  if (t->owns_space && pml4 != 0u) {
     freed = vm_space_free(&t->space);
     /* The kernel stack belongs to the static pool, not to the PMM: nothing
      * to release, and the next task in this slot reuses it. */
@@ -239,11 +301,15 @@ static void task_reap(task_t *t) {
     kputs("\n");
   }
   /* The identity and its budgets belong to the program, not to the slot:
-   * give them back before another program can reuse this task entry. */
-  if (t->uid != 0u) {
+   * give them back before another program can reuse this task entry. A
+   * thread borrows the leader's identity, so only the owner gives it
+   * back - otherwise the first thread to end would take the program's
+   * capabilities with it. */
+  if (t->owns_uid && t->uid != 0u) {
     uid_release((uid_t)t->uid);
-    t->uid = 0u;
   }
+  t->uid = 0;
+  t->owns_uid = 0;
   task_unlink(t);
   t->cr3 = 0;
   t->kstack_top = 0;
@@ -498,6 +564,10 @@ static void sched_kernel_idle(void) {
 
   for (;;) {
     __asm__ volatile("sti; hlt");
+    /* The work queue is drained here as well as by the worker task: the
+     * idle context has interrupts on, so it is a second chance for work
+     * that the worker has not got to yet. */
+    (void)workqueue_run(8);
     apps_service_deferred();
     /* Hot-plug and log-medium retries can block on a device: this is the
      * only context where that time is not taken from the input tick. The
@@ -681,6 +751,13 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->id = (int)g_next_id++;
   t->pid = (UINT64)t->id;
   t->ppid = sched_parent_pid();
+  /* A task that is not a thread is a group of one: it is its own thread
+   * group leader, it owns its address space and it owns its identity. */
+  t->tid = t->pid;
+  t->tgid = t->pid;
+  t->group_threads = 1;
+  t->owns_space = 1;
+  t->owns_uid = (uid != 0u) ? 1u : 0u;
   /* READY only once cr3, rsp and the frame are valid: a timer between this
    * point and task_build_frame() would otherwise switch to a task with
    * cr3 == 0 and rsp == 0. */
@@ -693,6 +770,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   if (uid != 0u) {
     uid_bind_pid((uid_t)uid, t->pid);
   }
+  signal_reset(&t->sig);
   t->cr3 = space->pml4_phys;
   t->space = *space;
   t->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
@@ -766,11 +844,195 @@ INT64 sched_fork(const trap_frame_t *frame) {
     return -1;
   }
   child->waitable = 1;
+  /* A fork starts a group of one, like any other task. */
+  child->tid = child->pid;
+  child->tgid = child->pid;
+  child->group_threads = 1;
+  child->owns_space = 1;
+  child->owns_uid = (cuid != UID_KERNEL) ? 1u : 0u;
+  child->zombie_since = 0u;
   memcpy(child->fd, parent->fd, sizeof(child->fd));
   memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
   trap_frame_t *saved = (trap_frame_t *)(UINTN)child->rsp;
   *saved = *frame;
   saved->rax = 0;
+  return (INT64)child->pid;
+}
+
+/* waitpid(pid, options, status_ptr).
+ *
+ * The old wait() could only be asked for one specific child and could
+ * only block. waitpid is the general form: any child, non-blocking, and a
+ * place to put the exit status. It is also what the init task uses to
+ * collect the orphans that are reparented to it.
+ *
+ * Returns the pid of the collected child, 0 when WNOHANG found nothing
+ * ready, or -ECHILD when the caller has no child at all. */
+INT64 sched_waitpid(INT64 pid, UINT32 options, UINT64 status_ptr) {
+  task_t *parent = g_current;
+  task_t *match = NULL;
+  UINT32  i;
+
+  if (parent == NULL) {
+    return -(INT64)SVC_EINVAL;
+  }
+  /* Two passes: first look for a child that has already exited, then
+   * decide whether to block. Looking for an exited child first is what
+   * makes waitpid(-1) return the first child that finished rather than
+   * the first child that was created. */
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *child = &g_tasks[i];
+
+    if (child->state == TASK_FREE || child->ppid != parent->pid ||
+        !child->waitable) {
+      continue;
+    }
+    if (pid > 0 && (INT64)child->pid != pid) {
+      continue;
+    }
+    if (child->state == TASK_EXITED) {
+      match = child;
+      break;
+    }
+    if (match == NULL) {
+      match = child; /* a live child: the caller has children */
+    }
+  }
+  if (match == NULL) {
+    return -(INT64)SVC_ECHILD;
+  }
+  if (match->state != TASK_EXITED) {
+    if ((options & SCHED_WNOHANG) != 0u) {
+      return 0;
+    }
+    /* Block. The parent is woken by report_exit() when a child ends. */
+    parent->wait_child = (pid > 0) ? (UINT64)pid : 0u;
+    parent->wait_any = (pid > 0) ? 0u : 1u;
+    parent->wait_want_pid = 1;
+    parent->wait_status_ptr = status_ptr;
+    parent->state = TASK_BLOCKED;
+    SCHED_WHY(WHY_WAITCHILD);
+    return 0; /* the real answer is written into the frame on the wake-up */
+  }
+  {
+    UINT64 child_pid = match->pid;
+    UINT32 code = (UINT32)match->exit_code;
+
+    match->waitable = 0;
+    match->wait_any = 0;
+    /* g_reap may still point here on the first trap after the child exit. */
+    if (g_reap == match) {
+      g_reap = NULL;
+    }
+    if (status_ptr != 0u) {
+      INT64 status = (INT64)code;
+
+      (void)user_copy(parent->cr3, status_ptr, &status, sizeof(status), 1);
+    }
+    task_reap(match);
+    return (INT64)child_pid;
+  }
+}
+
+/* Start a thread inside the caller's address space.
+ *
+ * The thread shares the caller's pages: that is what makes it a thread
+ * and not a process. It gets its own task slot, its own kernel stack and
+ * its own register state, and it runs like any other task - which is what
+ * the scheduler already knows how to do.
+ *
+ * The stack belongs to the caller's address space, so the caller maps it
+ * (or asks the kernel to map one). The kernel never frees it: the thread
+ * group owns it. */
+INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
+                         UINT64 stack) {
+  task_t *parent = g_current;
+  task_t *child;
+  UINT8  *kstack;
+  trap_frame_t *saved;
+  UINT32  i;
+
+  if (parent == NULL || parent->abi != TASK_ABI_NUC || frame == NULL) {
+    return -(INT64)SVC_EINVAL;
+  }
+  /* A thread needs an entry point in user space. A kernel address would
+   * let a program run kernel code with the kernel's rights. */
+  if (entry == 0u || entry >= 0x0000800000000000ULL) {
+    return -(INT64)SVC_EFAULT;
+  }
+  child = task_find_free();
+  if (child == NULL) {
+    /* The table is full: refuse with an error rather than a crash. */
+    return -(INT64)SVC_EAGAIN;
+  }
+  kstack = (UINT8 *)kstack_for(child);
+  if (kstack == NULL) {
+    return -(INT64)SVC_ENOMEM;
+  }
+  memset(child, 0, sizeof(*child));
+  child->id = (int)g_next_id++;
+  child->pid = (UINT64)child->id;
+  child->tid = child->pid;
+  child->tgid = parent->tgid != 0u ? parent->tgid : parent->pid;
+  child->ppid = parent->pid;
+  child->is_thread = 1;
+  /* The group leader keeps the address space; the thread borrows it. */
+  child->owns_space = 0;
+  /* ... and the identity. The thread runs with the group's capabilities
+   * and spends the group's budget. */
+  child->owns_uid = 0;
+  child->uid = parent->uid;
+  child->abi = parent->abi;
+  child->state = TASK_FREE;
+  child->exit_code = -1;
+  child->foreground = parent->foreground;
+  child->slice = task_slice(child);
+  child->started = (UINT32)g_ticks;
+  child->fx_state[0] = 0x7fu;
+  child->fx_state[1] = 0x03u;
+  child->fx_state[25] = 0x1fu;
+  for (i = 0; i < sizeof(child->name) - 1u && parent->name[i] != '\0'; i++) {
+    child->name[i] = parent->name[i];
+  }
+  /* The shared pages: the same page table, the same mappings. */
+  child->space = parent->space;
+  child->cr3 = parent->cr3;
+  signal_reset(&child->sig);
+  /* A thread's descriptors are its own copy for now: sharing one table
+   * between threads would need a reference count on every slot, and a
+   * program that closes a descriptor in one thread would otherwise close
+   * it in all of them. */
+  memcpy(child->fd, parent->fd, sizeof(child->fd));
+  memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
+
+  child->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
+  child->kstack_phys = virt_to_phys(kstack);
+  (void)ipc_task_attach(child->pid);
+
+  /* The thread's first frame: the entry point in RIP, the argument in
+   * RDI, the stack the caller provided. */
+  saved = (trap_frame_t *)(UINTN)(child->kstack_top - sizeof(trap_frame_t));
+  memset(saved, 0, sizeof(*saved));
+  saved->rip = entry;
+  saved->cs = GDT_SEL_UCODE;
+  saved->rflags = 0x202u;
+  saved->rsp = stack;
+  saved->ss = GDT_SEL_UDATA;
+  saved->rdi = arg;
+  saved->rax = 0;
+  child->rsp = (UINT64)(UINTN)saved;
+
+  child->state = TASK_READY;
+  child->ready_tick = (UINT32)g_ticks;
+  child->woken = 1;
+
+  if (g_first == NULL) {
+    g_first = child;
+    child->next = child;
+  } else {
+    child->next = g_first->next;
+    g_first->next = child;
+  }
   return (INT64)child->pid;
 }
 
@@ -791,6 +1053,9 @@ INT64 sched_wait(UINT64 pid) {
       return code;
     }
     g_current->wait_child = pid;
+    g_current->wait_any = 0;
+    g_current->wait_want_pid = 0;
+    g_current->wait_status_ptr = 0;
     g_current->state = TASK_BLOCKED;
     SCHED_WHY(WHY_WAITCHILD);
     return 0; /* Child exit writes the real result into the saved frame. */
@@ -874,6 +1139,9 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
       if (g_current->state == TASK_READY && g_current->rsp == (UINT64)(UINTN)current_frame) {
         g_current->state = TASK_RUNNING;
       }
+      /* The task keeps the CPU, so this is the moment it goes back to user
+       * mode: a signal that arrived while it was running is delivered now. */
+      sched_deliver_signal(g_current, (trap_frame_t *)(UINTN)current_frame);
       return current_frame;
     }
   }
@@ -895,7 +1163,28 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   g_need_resched = 0;
   g_resched_why = 0;
 
-  next = task_pick_next();
+  /* Pick the next task and hand it any signal that is waiting for it,
+   * before it runs a single instruction of its own code. A task whose
+   * signal ends it is collected here and the next candidate is tried: a
+   * task that was killed must never be entered. */
+  next = NULL;
+  for (UINT32 attempt = 0; attempt < SCHED_MAX_TASKS; attempt++) {
+    task_t *candidate = task_pick_next();
+
+    if (candidate == NULL) {
+      break;
+    }
+    sched_deliver_signal(candidate, (trap_frame_t *)(UINTN)candidate->rsp);
+    if (candidate->state != TASK_EXITED) {
+      next = candidate;
+      break;
+    }
+    /* The signal ended it before it ran: free the slot and try again. */
+    if (g_reap == candidate) {
+      g_reap = NULL;
+    }
+    task_reap(candidate);
+  }
   if (next == NULL) {
     if (g_current != NULL && (g_current->state == TASK_EXITED ||
                               g_current->state == TASK_BLOCKED)) {
@@ -1012,6 +1301,40 @@ void sched_tick(void) {
       cpu_halt();
     }
   }
+  /* Catch-up.
+   *
+   * The LAPIC timer is periodic, but the CPU coalesces the ticks that
+   * arrive while the interrupt line is held off. A syscall that keeps
+   * interrupts disabled for a millisecond loses a tick, and a deadline
+   * that counts ticks is then late by exactly that much - which is how a
+   * timer comes to fire late under load.
+   *
+   * Counting the ticks that were actually missed keeps the tick counter
+   * and the real time together. The bound matters: a clock that jumped
+   * forward (the TSC being resynchronised, a reading taken after the
+   * machine was suspended) must not turn into millions of ticks that
+   * expire every deadline at once. */
+  {
+    UINT64 now = clock_monotonic_ns();
+
+    if (g_last_tick_ns != 0u && now > g_last_tick_ns) {
+      UINT64 elapsed = now - g_last_tick_ns;
+
+      if (elapsed > SCHED_TICK_NS) {
+        UINT64 missed = elapsed / SCHED_TICK_NS;
+
+        if (missed <= 100u) {
+          g_ticks += missed;
+          g_lost_ticks += missed - 1u;
+        } else {
+          /* Too big to be a missed tick: count it, but do not move the
+           * clock forward on the strength of it. */
+          g_lost_ticks += missed;
+        }
+      }
+    }
+    g_last_tick_ns = now;
+  }
   g_ticks++;
   /* A deadline that just passed makes its task READY; it does not by itself
    * justify taking the CPU away from a task that still has slice left. */
@@ -1065,6 +1388,9 @@ void sched_tick(void) {
         task_reap(&g_tasks[i]);
       }
     }
+    /* Children nobody ever collected would hold their slots for good.
+     * The grace period ends that. */
+    sched_reap_zombies();
   }
 
   if (g_current != NULL) {
@@ -1144,13 +1470,15 @@ void sched_tick(void) {
      * stays bounded and the scheduler's own work is unaffected. */
     nd_demo_tick();
 #endif
-    /* A parked app launch is serviced after the frame: loading an image can
-     * block on a disk, and doing it after the compose keeps the click's
-     * feedback visible instead of freezing the picture. This belongs to the
-     * tick, not to one desktop - nd_demo queues launches through the same
-     * apps_defer_launch(), and with the WM configured out nothing else would
-     * ever consume them. */
-    apps_service_deferred();
+    /* A parked app launch is serviced by the worker task, not here:
+     * loading an image blocks on a disk, and doing it in the timer
+     * interrupt holds the timer off for the length of the read. The
+     * queue carries the request to the worker, which runs it in task
+     * context. */
+    (void)workqueue_push(work_apps_deferred, 0, "apps");
+    /* The wall clock is read by a task too, for the same reason: the
+     * CMOS read spins on the update bit. */
+    (void)workqueue_push(work_refresh_clock, 0, "clock");
     /* Deferred S5 watchdog. The compositor arms the shutdown from the timer
      * interrupt; if no task makes a syscall within a second this finishes S5
      * without the disk park rather than leaving a black screen forever. */
@@ -1160,11 +1488,11 @@ void sched_tick(void) {
   /* Storage idle sweep, once a second, outside the per-subsystem hooks: a
    * desktop shell always leaves a task runnable, so the kernel idle loop is
    * never reached and this tick is the only periodic point the machine
-   * gets. Only backends that can be entered from an IRQ take part
-   * (blkdev.h); the sweep itself is two comparisons per disk until one has
-   * really been quiet for the whole timeout. */
+   * gets. The sweep itself is two comparisons per disk until one has
+   * really been quiet for the whole timeout - but it ends in a device
+   * command, so it is queued for the worker rather than run here. */
   if ((g_ticks % 100u) == 0u) {
-    blkdev_idle_sweep(1);
+    (void)workqueue_push(work_blkdev_sweep, 0, "blkdev");
   }
 
   /* B-35: the console's own ten-tick clock. Everything above prints through
@@ -1178,28 +1506,209 @@ void sched_tick(void) {
   }
 }
 
+/* The pid of the init task: the parent every orphan is reparented to. */
+static UINT64 sched_init_pid_cached;
+
+/* Find the init task by name. It is created once at boot; the lookup is
+ * cached because it happens on every task exit. */
+/* exec replaces the running task's image in place.
+ *
+ * The pid, the identity, the capabilities and the descriptors stay: those
+ * belong to the *process*, and a process that execs is still the same
+ * process. Everything that belongs to the image goes: the pages, the
+ * instruction pointer, the stack, the FPU state and the signal
+ * dispositions (a program that installed a handler must not inherit it
+ * into the next one).
+ *
+ * The old space cannot be freed while its PML4 is the one this CPU is
+ * running on, so the kernel CR3 is installed for the swap. */
+int sched_exec_current(trap_frame_t *frame, const char *path) {
+  task_t *t = g_current;
+  static UINT8 image[262144u];
+  vfs_fs_t *fs;
+  UINT32    ino;
+  UINT64    size = 0u;
+  INT64     n;
+  vm_space_t fresh;
+  vm_space_t old;
+  UINT64     entry = 0u;
+  UINT64     rsp = 0u;
+  int        rc;
+
+  if (t == NULL || frame == NULL || path == NULL || path[0] == '\0') {
+    return -(int)SVC_EINVAL;
+  }
+  fs = vfs_root();
+  if (fs == NULL || fs->lookup == NULL || fs->read == NULL ||
+      fs->stat == NULL) {
+    return -(int)SVC_ENOTSUP;
+  }
+  ino = vfs_lookup_path(fs, path);
+  if (ino == 0u || fs->stat(fs, ino, &size, 0) != 0 || size == 0u ||
+      size > (UINT64)sizeof(image)) {
+    return -(int)SVC_ENOENT;
+  }
+  n = fs->read(fs, ino, 0, image, (UINT32)size);
+  if (n != (INT64)size) {
+    return -(int)SVC_EIO;
+  }
+  rc = nuc_exec_image(image, size, t->name, &fresh, &entry, &rsp);
+  if (rc != 0) {
+    return -(int)SVC_ENOEXEC;
+  }
+
+  old = t->space;
+  vm_switch_cr3(mm_kernel_cr3());
+  if (old.pml4_phys != 0u) {
+    (void)vm_space_free(&old);
+  }
+  t->space = fresh;
+  t->cr3 = fresh.pml4_phys;
+  vm_switch_cr3(t->cr3);
+
+  /* Same kernel stack, same task slot: only the image the task returns
+   * to changes. */
+  t->slice = task_slice(t);
+  signal_reset(&t->sig);
+  memset(t->fd, 0, sizeof(t->fd));
+  memset(frame, 0, sizeof(*frame));
+  frame->rip = entry;
+  frame->cs = (t->abi == TASK_ABI_WOW32) ? GDT_SEL_UCODE32 : GDT_SEL_UCODE;
+  frame->rflags = 0x202u;
+  frame->rsp = rsp;
+  frame->ss = GDT_SEL_UDATA;
+  t->rsp = (UINT64)(UINTN)frame;
+  return 0;
+}
+
+UINT64 sched_init_pid(void) {
+  task_t *init_task;
+
+  if (sched_init_pid_cached != 0u) {
+    return sched_init_pid_cached;
+  }
+  init_task = sched_find_name("init");
+  if (init_task != NULL) {
+    sched_init_pid_cached = init_task->pid;
+  }
+  return sched_init_pid_cached;
+}
+
 static void report_exit(task_t *t) {
   for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
     task_t *other = &g_tasks[i];
 
     if (other->state == TASK_FREE) continue;
     if (t->waitable && other->pid == t->ppid &&
-        other->state == TASK_BLOCKED && other->wait_child == t->pid) {
+        other->state == TASK_BLOCKED &&
+        (other->wait_child == t->pid || other->wait_any)) {
       trap_frame_t *saved = (trap_frame_t *)(UINTN)other->rsp;
 
-      saved->rax = (UINT32)t->exit_code;
+      /* waitpid() wants the pid of the child it collected; the older
+       * wait() wants the exit status itself. The parent says which. */
+      saved->rax = other->wait_want_pid ? (UINT64)t->pid
+                                        : (UINT64)(UINT32)t->exit_code;
+      other->wait_exit_code = (UINT32)t->exit_code;
+      if (other->wait_status_ptr != 0u) {
+        INT64 status = (INT64)(UINT32)t->exit_code;
+
+        (void)user_copy(other->cr3, other->wait_status_ptr, &status,
+                        sizeof(status), 1);
+      }
       other->wait_child = 0;
+      other->wait_any = 0;
+      other->wait_status_ptr = 0;
       other->state = TASK_READY;
       other->ready_tick = (UINT32)g_ticks;
       other->woken = 1;
       t->waitable = 0;
     }
     if (other->waitable && other->ppid == t->pid) {
-      /* No parent remains to collect this status. */
-      other->waitable = 0;
-      if (other->state == TASK_EXITED && other != g_reap) task_reap(other);
+      /* This child has just lost its parent. There is nobody left to
+       * collect its exit status, so it is reparented to the init task -
+       * a task that actually waits for orphans - instead of being left
+       * behind with a dead parent's pid on it. */
+      UINT64 init_pid = sched_init_pid();
+
+      g_orphans_reparented++;
+      if (init_pid != 0u && init_pid != other->pid) {
+        other->ppid = init_pid;
+        /* The init task collects the orphan with waitpid(-1). */
+        other->waitable = 1;
+      } else {
+        /* No init task: the kernel takes custody and reclaims the slot
+         * itself. */
+        other->ppid = 0;
+        other->waitable = 0;
+      }
+      if (other->state == TASK_EXITED && other != g_reap) {
+        task_reap(other);
+      }
     }
   }
+}
+
+/* Collect the children nobody asked for.
+ *
+ * A child that exits and whose parent never waits for it is a zombie: it
+ * has no pages left, but it still holds a slot in the task table. Ten of
+ * those and the table is full, and the next program cannot start.
+ *
+ * Two things end a zombie's life: the parent comes round for it, or the
+ * grace period expires. The period is two seconds, which is long enough
+ * for a parent that is busy and short enough that a parent that died or
+ * does not care cannot fill the table. */
+static void sched_reap_zombies(void) {
+  UINT64 now = g_ticks;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *child = &g_tasks[i];
+
+    if (child->state != TASK_EXITED || !child->waitable) {
+      continue;
+    }
+    if (child == g_current || child == g_reap) {
+      continue;
+    }
+    if (child->zombie_since == 0u) {
+      child->zombie_since = now;
+      continue;
+    }
+    if (now - child->zombie_since < SCHED_ZOMBIE_GRACE_TICKS) {
+      continue;
+    }
+    /* The parent is gone or is never coming: take the status back. */
+    child->waitable = 0;
+    g_zombies_reaped++;
+    task_reap(child);
+  }
+}
+
+/* The work the timer interrupt must not do itself.
+ *
+ * Loading an application image reads it off the disk, spinning a disk down
+ * is a device command with a timeout in it, and reading the CMOS clock
+ * spins on the update-in-progress bit. All three were done in the timer
+ * interrupt, and the cost of each was paid by every task on the machine:
+ * the timer was held off while the work ran, the ticks that arrived in
+ * the meantime were coalesced, and the deadlines that counted them came
+ * late.
+ *
+ * They are queued here instead and run by the worker task, in task
+ * context, where blocking is allowed. */
+static void work_apps_deferred(void *arg) {
+  (void)arg;
+  apps_service_deferred();
+}
+
+static void work_blkdev_sweep(void *arg) {
+  (void)arg;
+  blkdev_idle_sweep(1);
+}
+
+static void work_refresh_clock(void *arg) {
+  (void)arg;
+  (void)clock_refresh_realtime();
 }
 
 static void exit_resources(task_t *t) {
@@ -1209,9 +1718,42 @@ static void exit_resources(task_t *t) {
   crtc_owner_exit(t->pid);
 #endif
 #if CONFIG_NOVUS_WIN32
-  if (t->abi == TASK_ABI_WIN32) win32_owner_exit(t->pid);
+  if (t->abi == TASK_ABI_WIN32 || t->abi == TASK_ABI_WOW32) {
+    win32_owner_exit(t->pid);
+  }
 #endif
   report_exit(t);
+}
+
+/* Deliver a pending signal to a task that is about to run.
+ *
+ * The frame the task is about to enter is rewritten so that the handler
+ * runs first; the frame the signal interrupted is kept, and the handler's
+ * return to the trampoline address puts it back. A signal whose default
+ * action is to end the task ends it here - this is the one place where
+ * the scheduler knows the task is not going to run again. */
+static void sched_deliver_signal(task_t *t, trap_frame_t *f) {
+  UINT32 sig = 0;
+  int    action;
+
+  if (t == NULL || f == NULL) {
+    return;
+  }
+  action = signal_deliver(&t->sig, f, t->cr3, &sig);
+  if (action != SIGNAL_TERMINATE) {
+    return;
+  }
+  if (t == g_current) {
+    sched_exit_current(-(int)sig);
+    return;
+  }
+  /* Another task: it is not running, so its state and its resources are
+   * retired here and the sweep collects the slot. */
+  t->state = TASK_EXITED;
+  t->exit_code = -(int)sig;
+  t->foreground = 0;
+  g_exit_count++;
+  exit_resources(t);
 }
 
 void sched_exit_current(int code) {
@@ -1599,6 +2141,71 @@ UINT32 sched_process_list(sched_process_info_t *out, UINT32 cap) {
 }
 
 UINT32 sched_task_count(void) { return SCHED_MAX_TASKS; }
+
+/* The counters the acceptance evidence is built from. Every one of them
+ * answers a claim that used to be an assertion. */
+UINT32 sched_live_count(void) {
+  UINT32 live = 0;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (g_tasks[i].state != TASK_FREE && g_tasks[i].state != TASK_EXITED) {
+      live++;
+    }
+  }
+  return live;
+}
+
+UINT32 sched_zombie_count(void) {
+  UINT32 zombies = 0;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (g_tasks[i].state == TASK_EXITED && g_tasks[i].waitable) {
+      zombies++;
+    }
+  }
+  return zombies;
+}
+
+UINT32 sched_orphan_count(void) {
+  UINT32 orphans = 0;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (g_tasks[i].state == TASK_FREE || g_tasks[i].state == TASK_EXITED) {
+      continue;
+    }
+    if (g_tasks[i].ppid != 0u && sched_find_pid(g_tasks[i].ppid) == NULL) {
+      orphans++;
+    }
+  }
+  return orphans;
+}
+
+UINT32 sched_thread_count(void) {
+  UINT32 threads = 0;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (g_tasks[i].state != TASK_FREE && g_tasks[i].is_thread) {
+      threads++;
+    }
+  }
+  return threads;
+}
+
+UINT32 sched_zombies_reaped(void) { return g_zombies_reaped; }
+UINT32 sched_orphans_reparented(void) { return g_orphans_reparented; }
+UINT32 sched_reap_failures(void) { return g_reap_failures; }
+UINT32 sched_task_capacity(void) { return SCHED_MAX_TASKS; }
+
+UINT32 sched_task_used(void) {
+  UINT32 used = 0;
+
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (g_tasks[i].state != TASK_FREE) {
+      used++;
+    }
+  }
+  return used;
+}
 
 int sched_task_info2(UINT32 idx, sched_info2_t *out) {
   task_t *t;

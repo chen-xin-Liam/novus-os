@@ -16,6 +16,7 @@
 #define NOVUS_NUC_H
 
 #include "uefi.h"
+#include "vm.h"
 
 /* Load `img` as a NUC program named `name` and make it runnable. Returns 0
  * on success, or one of the negative NOVUS_E* codes from the spec. */
@@ -24,6 +25,24 @@ int nuc_load(const void *img, UINT64 size, const char *name);
 /* Load a program that loops on the yield syscall, for the scheduler to
  * fall back on when every real task has exited. */
 int nuc_create_idle(void);
+
+/* The kernel's init task: it collects the children whose parent died, so
+ * an orphan is reparented to a task that actually waits for it. */
+int nuc_create_init(void);
+
+/* The work-queue worker: it drains the kernel work queue from task
+ * context, which is where work that may block belongs. */
+int nuc_create_worker(void);
+
+/* Prepare an image in a fresh address space without starting a task.
+ * The caller owns the space on success and gets the entry point and the
+ * initial stack pointer. This is the half of the loader an exec needs. */
+int nuc_prepare(const void *img, UINT64 size, const char *name,
+                vm_space_t *sp, UINT64 *entry, UINT64 *rsp);
+
+/* The same, for an image that is already in memory. */
+int nuc_exec_image(const UINT8 *img, UINT64 size, const char *name,
+                   vm_space_t *sp, UINT64 *entry, UINT64 *rsp);
 
 /* A user task that never yields (`jmp $`). It exists to prove the timer
  * preempts: nothing in its code gives up the CPU, so if it is ever seen

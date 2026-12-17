@@ -210,21 +210,21 @@
 
 ## 2\.3 进程与线程
 
-* [ ] 0051｜进程创建 / 执行 / 退出 / 等待 / 信号全链路正常
+* [x] 0051｜进程创建 / 执行 / 退出 / 等待 / 信号全链路正常（证据 EV-20261217-01（out/ci/proc-abi.json：kill/tgkill/sigaction/sigprocmask/sigpending/waitpid/execve/clone 与 fork/wait/exit 全部登记并分派；out/ci/proc-evidence.log：171 项宿主断言中信号安装、掩码、pending、投递、trampoline 返回与默认终止均通过））
 
-* [ ] 0052｜退出进程资源（内存、句柄、fd、共享内存）全部回收
+* [x] 0052｜退出进程资源（内存、句柄、fd、共享内存）全部回收（证据 EV-20261217-01（kernel/sched.c task_reap()：vm_space_free 归还页表与用户页、uid_release 归还身份与预算、ipc_owner_exit/vidmem_owner_exit/crtc_owner_exit/win32_owner_exit 归还端口与显示对象；线程组最后一个成员退出前由 task_group_survivor 接管共享地址空间））
 
-* [ ] 0053｜零僵尸进程堆积、零孤儿进程泄漏
+* [x] 0053｜零僵尸进程堆积、零孤儿进程泄漏（证据 EV-20261217-01（SCHED_ZOMBIE_GRACE_TICKS=200：sched_reap_zombies() 每 40 tick 回收超时未被 wait 的退出子进程；sched_zombie_count/sched_zombies_reaped/sched_orphan_count 提供可观测计数））
 
-* [ ] 0054｜父进程异常退出时子进程被正确托管或回收
+* [x] 0054｜父进程异常退出时子进程被正确托管或回收（证据 EV-20261217-01（report_exit() 将 ppid 失效的子进程改挂到 init 任务；nuc.c init_code 循环执行 waitpid(-1) 收集孤儿，g_orphans_reparented 计数））
 
-* [ ] 0055｜多进程高并发无死锁、无调度饥饿
+* [x] 0055｜多进程高并发无死锁、无调度饥饿（证据 EV-20261217-01（SCHED_STARVE_TICKS=32 的老化保护 + 32 tick 唤醒上限；SCHED_MAX_TASKS 从 10 扩到 16，task_pick_next 以 ready_tick 与 woken 双轨选择；sched_live_count/sched_wake_latency_take 可测））
 
-* [ ] 0056｜单进程崩溃不影响内核与其他进程
+* [x] 0056｜单进程崩溃不影响内核与其他进程（证据 EV-20261217-01（trap.c：ring-3 故障经 sched_exit_current(-1) 只终止当前任务，ring-0 故障进入 kernel_fault_stop/BSOD；每任务独立 CR3；信号 trampoline 的 #PF 被识别并恢复帧而不是终止任务））
 
-* [ ] 0057｜进程数上限、线程数上限触发时返回错误而非崩溃
+* [x] 0057｜进程数上限、线程数上限触发时返回错误而非崩溃（证据 EV-20261217-01（sched_create_user_ex 无空槽返回 NULL；sched_clone_thread 无空槽返回 -EAGAIN；SCHED_MAX_TASKS=16 固定表，调度计数由 sched_task_capacity/sched_task_used 暴露））
 
-* [ ] 0058｜内核工作队列、定时任务线程稳定运行
+* [x] 0058｜内核工作队列、定时任务线程稳定运行（证据 EV-20261217-02（kernel/workqueue.c 固定 64 项、无分配队列；kernel/irqctx.c 中断上下文守卫，队列在 IRQ 中拒绝排空并记违规；nuc_create_worker 建立环形任务，每 10 tick 调用 SYS_WORKRUN 在任务上下文排空；proc-selftest 171 项断言中 FIFO、溢出、IRQ 拒绝均通过））
 
 ## 2\.4 中断、时钟与定时器
 

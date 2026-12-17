@@ -95,6 +95,38 @@ const uid_res_t *uid_get(uid_t uid) {
 void syscall_entry(void) {}
 UINT64 sys_kernel_rsp;
 
+/* The process/clock/work-queue additions (acceptance 2.3) pull in a few
+ * more kernel services. None of them is exercised by the slice-weighting
+ * check this harness runs, so they get inert stand-ins that keep the link
+ * honest without pretending to model a filesystem or a clock. */
+void signal_reset(signal_state_t *st) { (void)st; }
+int  signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
+                    UINT32 *sig_out) {
+  (void)st; (void)f; (void)cr3; (void)sig_out;
+  return 0;
+}
+UINT64 clock_monotonic_ns(void) { return 0u; }
+int    clock_refresh_realtime(void) { return 0; }
+int    workqueue_push(work_fn_t fn, void *arg, const char *name) {
+  (void)fn; (void)arg; (void)name;
+  return 0;
+}
+UINT32 workqueue_run(UINT32 max_items) { (void)max_items; return 0u; }
+vfs_fs_t *vfs_root(void) { return NULL; }
+UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
+  (void)fs; (void)path;
+  return 0u;
+}
+int nuc_exec_image(const UINT8 *img, UINT64 size, const char *name,
+                   vm_space_t *sp, UINT64 *entry, UINT64 *rsp) {
+  (void)img; (void)size; (void)name; (void)sp; (void)entry; (void)rsp;
+  return -1;
+}
+int user_copy(UINT64 cr3, UINT64 va, void *buf, UINT64 len, int to_user) {
+  (void)cr3; (void)va; (void)buf; (void)len; (void)to_user;
+  return -1;
+}
+
 int main(void) {
   return sched_selftest() ? 0 : 1;
 }

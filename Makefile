@@ -148,6 +148,10 @@ SRC := arch/x86_64/boot/main.c \
     kernel/con.c \
     kernel/boot_menu.c \
     kernel/sched.c \
+       kernel/clock.c \
+       kernel/irqctx.c \
+       kernel/signal.c \
+       kernel/workqueue.c \
        kernel/vm.c \
        kernel/nuc.c \
        kernel/pe.c \
