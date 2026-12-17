@@ -58,4 +58,76 @@ int irq_unregister(UINT32 line, irq_handler_t handler, void *ctx);
 int irq_query(UINT32 line, irq_info_t *out);
 void irq_dispatch(UINT32 vector);
 
+/* Message-signalled interrupts.
+ *
+ * An MSI/MSI-X vector is delivered directly by the PCIe root complex:
+ * there is no IOAPIC pin and therefore no GSI to route. A driver asks for
+ * a vector with irq_msi_register(), programs the returned number into the
+ * device's MSI message, and the normal IRQ dispatch calls the handler.
+ * Returns 0 and writes the vector on success, -1 when none is available. */
+int irq_msi_register(UINT32 *vector_out, irq_handler_t handler, void *ctx,
+                     const char *name);
+int irq_msi_unregister(UINT32 vector);
+UINT32 irq_msi_count(void);
+
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Interrupt accounting (acceptance 0059, 0060 and 0337).
+ *
+ * This block deliberately sits outside the NOVUS_IRQ_H guard. The host self
+ * test (scripts/irq-selftest.c) shadows the whole header - it defines
+ * NOVUS_IRQ_H before including kernel/irq.c and copies the declarations it
+ * needs, because the inline irq_save()/irq_restore() above cannot run in a
+ * user space process. The accounting surface is the part kernel/irq.c itself
+ * compiles against, so it has to be visible to the kernel build and to the
+ * test build alike.
+ * ------------------------------------------------------------------------ */
+#ifndef NOVUS_IRQ_ACCOUNTING
+#define NOVUS_IRQ_ACCOUNTING
+
+#include "uefi.h"
+
+/* Unclaimed arrivals on one line in a row before the line counts as an
+ * interrupt storm. No device needs more than a couple of interrupts to
+ * reach its driver, so a line that runs this long without a handler taking
+ * the interrupt is not servicing it at all (acceptance 0060: no interrupt
+ * storm; 0337: an abnormal interrupt rate must not lock the machine up). */
+#define IRQ_STORM_THRESHOLD 4096u
+
+/* Public summary of the controller's bookkeeping. This is the evidence for
+ * acceptance 0059 (registration and unregistration pair up), 0060 (no
+ * interrupt is lost and none runs away) and 0337 (a storm is counted and
+ * stopped). */
+typedef struct {
+  UINT32 registered;
+  UINT32 unregistered;
+  INT32 leak;
+  UINT32 handlers;
+  UINT32 vectors_used;
+  UINT32 vectors_free;
+  UINT64 dispatches;
+  UINT64 unhandled;
+  UINT32 storms;
+} irq_stats_t;
+
+/* Registrations that really installed a handler and unregistrations that
+ * really removed one. A duplicate registration of the same handler and
+ * context is idempotent and is not counted twice. */
+UINT32 irq_registered_count(void);
+UINT32 irq_unregistered_count(void);
+/* registered - unregistered. Zero after a balanced sequence of driver
+ * register/unregister pairs; anything else is a leak in a driver. */
+INT32 irq_leak_count(void);
+/* Live handlers on one line (0 when the line carries none). */
+int irq_line_open(UINT32 line);
+/* Live handlers on every line together. */
+UINT32 irq_handler_total(void);
+/* Lines that ran away with unclaimed interrupts, and the number of
+ * dispatches that no handler took. */
+UINT32 irq_storm_count(void);
+UINT32 irq_unhandled_total(void);
+/* Fill the summary above; returns 0, or -1 when out is NULL. */
+int irq_stats(irq_stats_t *out);
+
 #endif

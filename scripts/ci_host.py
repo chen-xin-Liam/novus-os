@@ -53,8 +53,10 @@ OPTIONAL_SHELL = (
     # the one thing a memory image cannot model.
     "ext4-durable-selftest.sh", "ntfs-durable-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
-    "usb-defer-selftest.sh", "vfs-mount-rename-selftest.sh",
+    "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
+    "vfs-mount-rename-selftest.sh",
     "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
+    "xhci-physical-selftest.sh",
     "novu-bank-selftest.sh", "novu-queue-selftest.sh",
     "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
