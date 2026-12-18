@@ -80,6 +80,7 @@ void bsod_hotkey_tick(void) {}
 void power_shutdown_tick(void) {}
 void usb_housekeeping(void) {}
 void usblog_flush(int force) { (void)force; }
+void klog_store_service(int force) { (void)force; }
 void serial_trickle_tick(void) {}
 int serial_is_quiet(void) { return 0; }
 void blkdev_idle_sweep(int irq_context) { (void)irq_context; }
@@ -148,6 +149,12 @@ int main(void) {
   task_t *worker = &g_tasks[1];
   task_t *sleeper = &g_tasks[2];
 
+  sched_preempt_disable();
+  sched_preempt_disable();
+  CHECK(sched_switch_frame(1) == 1 && g_preempt_depth == 2u);
+  sched_preempt_enable();
+  sched_preempt_enable();
+  CHECK(g_preempt_depth == 0u);
   CHECK(sched_selftest());
   struct vfs_fs mount = {0};
   sleeper->state = TASK_BLOCKED;

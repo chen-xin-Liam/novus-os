@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "irq.h"
 #include "kernel.h"
+#include "klog.h"
 #include "sched.h"
 #include "nd.h"
 #include <stddef.h>
@@ -491,6 +492,8 @@ static void power_off_common(int park) {
     return;
   }
   if (park) {
+    klog_emit(KLOG_INFO, "[POWER] orderly shutdown");
+    sched_log_checkpoint(1);
     /* Cache contents have to reach the medium, and every platter should be
      * at rest, before the platform drops power. Done with interrupts still
      * enabled: the flush and the spin-down are polling commands and there
@@ -575,6 +578,8 @@ void power_shutdown_service(void) {
     return;
   }
   g_shutdown_state = POWER_SHUTDOWN_SERVICING;
+  klog_emit(KLOG_INFO, "[POWER] orderly shutdown");
+  sched_log_checkpoint(1);
   kputs("[POWER] flushing and parking block devices\n");
   kputs_hex((UINT64)blkdev_standby_all());
   kputs(" disks at rest\n");
@@ -599,6 +604,8 @@ void power_shutdown_tick(void) {
 void power_reboot(void) {
   UINT64 flags;
 
+  klog_emit(KLOG_INFO, "[POWER] reboot requested");
+  sched_log_checkpoint(1);
   /* A reset pulls the disks' power without warning too: flush the caches
    * and stop the platters first, then take over the reset registers. */
   (void)blkdev_standby_all();

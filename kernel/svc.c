@@ -21,6 +21,7 @@
 
 #include "kernel.h"
 #include "ipc.h"
+#include "klog.h"
 #include "sched.h"
 #include "svc.h"
 #include "uid.h"
@@ -104,7 +105,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [58u] = {58u, "reserved-58", 0u, 0u, SVC_A_RESERVED, 0u},
     [SYS_WORKRUN] = {SYS_WORKRUN, "workrun", 0u, 1u, SVC_A_OPAQUE, 0u},
     [SYS_EXIT] = {SYS_EXIT, "exit", 0u, 1u, SVC_A_OPAQUE, 0u},
-    [SYS_DMESG] = {SYS_DMESG, "dmesg", UID_CAP_DIAG, 0u, SVC_A_OUT, FS_IO_MAX},
+    [SYS_DMESG] = {SYS_DMESG, "dmesg", UID_CAP_DIAG, 0u, SVC_A_OUT, KLOG_SNAPSHOT_CAP},
     [SYS_LSEEK] = {SYS_LSEEK, "lseek", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
     [SYS_PS] = {SYS_PS, "ps", UID_CAP_DIAG, 0u, SVC_A_OPAQUE, 0u},
     [SYS_MMAP] = {SYS_MMAP, "mmap", UID_CAP_MEM, 0u, SVC_A_OPAQUE, 0u},

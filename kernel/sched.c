@@ -18,6 +18,11 @@
 #include "idt.h"
 #include "irq.h"
 #include "irqctx.h"
+#include "klog.h"
+#if CONFIG_NOVUS_KLOG_SELFTEST
+#include "power.h"
+#endif
+#include "klog_store.h"
 #include "lapic.h"
 #include "msr.h"
 #include "mm.h"
@@ -129,6 +134,7 @@ static void sched_reap_zombies(void);
  * (WM, sysinfo, network, update daemon, NovusDisplay) only make sense once
  * a real task is running; before that they touch uninitialised state. */
 static int     g_sched_started;
+static UINT32  g_preempt_depth;
 
 /* A task that exited on the last switch. Its pages cannot be returned at
  * the point of the switch - the CPU is still running on its ring-0 stack
@@ -1086,8 +1092,35 @@ INT64 sched_wait(UINT64 pid) {
   return -1;
 }
 
+void sched_preempt_disable(void) {
+  UINT64 flags = irq_save();
+  g_preempt_depth++;
+  irq_restore(flags);
+}
+
+void sched_preempt_enable(void) {
+  UINT64 flags = irq_save();
+  g_preempt_depth--;
+  irq_restore(flags);
+}
+
+void sched_log_checkpoint(int force) {
+  UINT64 flags;
+
+  if (irqctx_active()) return;
+  flags = irq_save();
+  sched_preempt_disable();
+  irq_restore(0x200u);
+  klog_store_service(force);
+  (void)irq_save();
+  sched_preempt_enable();
+  irq_restore(flags);
+}
+
 UINT64 sched_switch_frame(UINT64 current_frame) {
   task_t *next;
+
+  if (g_preempt_depth != 0u) return current_frame;
 
   /* Reap the task that exited on the previous switch. This runs on the
    * stack of whatever task is running now, with its CR3 installed, so the
@@ -1336,6 +1369,35 @@ static int period_due(UINT64 last, UINT64 now, UINT32 period) {
   return now < last || now - last >= period - last % period;
 }
 
+#if CONFIG_NOVUS_KLOG_SELFTEST
+/* Deliberately reboots only a test image, after proving we read the actual
+ * archived reboot record rather than just seeing a valid slot header. */
+static void log_reboot_selftest(void) {
+  static char previous[KLOG_SNAPSHOT_CAP];
+  static const char marker[] = "[info] [POWER] reboot requested";
+  char report[] = "[KLOG-TEST] previous generation 0";
+  UINT32 n = klog_store_previous(previous, sizeof(previous));
+  UINT64 generation = klog_store_previous_generation();
+  int found = 0;
+
+  for (UINT32 i = 0u; i + sizeof(marker) <= n; i++) {
+    if ((i == 0u || previous[i - 1u] == '\n') &&
+        memcmp(previous + i, marker, sizeof(marker) - 1u) == 0 &&
+        previous[i + sizeof(marker) - 1u] == '\n') found = 1;
+  }
+  if (generation > 2u || (generation == 0u ? n != 0u : !found)) {
+    klog_emit(KLOG_ERR, "[KLOG-TEST] FAIL: previous boot record");
+    return;
+  }
+  report[sizeof(report) - 2u] = (char)('0' + generation);
+  klog_emit(KLOG_INFO, report);
+  klog_emit(KLOG_INFO, generation == 0u ? "[KLOG-TEST] previous empty"
+                                       : "[KLOG-TEST] previous boot readable");
+  klog_emit(KLOG_DEBUG, "[KLOG-TEST] debug marker must be absent");
+  power_reboot();
+}
+#endif
+
 /* One queue entry covers all ticks until the worker drains it. In particular,
  * a long disk read must not leave hundreds of stale compositor frames. */
 static void work_tick(void *arg) {
@@ -1373,6 +1435,14 @@ static void work_tick(void *arg) {
   apps_service_deferred();
   power_shutdown_tick();
   if (period_due(last, now, CLOCK_TICKS_PER_SEC)) {
+    sched_log_checkpoint(0);
+#if CONFIG_NOVUS_KLOG_SELFTEST
+    static int log_test_ran;
+    if (!log_test_ran) {
+      log_test_ran = 1;
+      log_reboot_selftest();
+    }
+#endif
     blkdev_idle_sweep(0);
   }
 
@@ -1745,7 +1815,7 @@ void sched_exit_current(int code) {
   sched_wake_port(g_current->pid);
 
   kputs("[SCHED] task ");
-  kputs(g_current->name);
+  kputs(code == -1 ? "(faulted)" : g_current->name);
   kputs(" exited with code ");
   kputs_hex((UINT64)(UINT32)code);
   kputs("\n");

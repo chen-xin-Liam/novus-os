@@ -15,6 +15,7 @@
  */
 
 #include "kernel.h"
+#include "klog.h"
 #include "nvgui.h"
 #include "nd_theme.h"
 #include "nd_wallpaper.h"
@@ -46,7 +47,7 @@ static UINT32 g_fail;
       g_pass++;                        \
     } else {                           \
       g_fail++;                        \
-      kputs("[ND] FAIL: " what "\n");  \
+      klog_emit(KLOG_ERR, "[ND] FAIL: " what);  \
     }                                  \
   } while (0)
 
@@ -2284,7 +2285,7 @@ void nd_demo_init(void) {
   nd_demo_paint(full);
   nd_present(full);
   nd_boot_splash_end();
-  kputs("[ND] demo desktop painted\n");
+  klog_emit(KLOG_INFO, "[ND] demo desktop painted");
   {
     nd_frame_stats_t st;
 

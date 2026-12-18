@@ -11,11 +11,11 @@
 
 | 停止码 | 名称 | 触发条件 | 含义 | 常见原因 | 排查建议 |
 |---|---|---|---|---|---|
-| `0x0000001E` | `KMODE_EXCEPTION_NOT_HANDLED` | 内核态异常向量未落入其他专用映射（默认分支） | 内核态出现未处理异常 | 空指针解引用、越界访问、非法指令（#UD=6）、通用保护错误（#GP=13） | 看 `RIP` 定位指令；对照 `ERROR_CODE`/通用寄存器确认参数；查日志尾部最后一条 `[TRAP]` |
-| `0x00000050` | `PAGE_FAULT_IN_NONPAGED_AREA` | x86 异常向量 14（#PF），ring 0 | 访问了内核无法映射的线性地址 | 释放后使用、错误指针、页表被破坏、用户指针未走 `user_copy()` | `CR2` 是出错地址，`RIP` 是出错指令；若 CR2 接近 0 通常为空指针 |
-| `0x0000000A` | `IRQL_NOT_LESS_OR_EQUAL` | 向量 8（#DF）、12（#SS）、17（#AC）、19（#XM） | 在高 IRQL/异常上下文中发生非法访问或嵌套异常 | 中断上下文调用了会睡眠的函数、栈破坏、 doubling fault 前的首次异常被掩盖 | 先看向量区分双重故障与栈错误；日志中通常还有第一次 `[TRAP]`；检查中断处理路径 |
+| `0x0000001E` | `KMODE_EXCEPTION_NOT_HANDLED` | 内核态异常向量未落入其他专用映射（默认分支） | 内核态出现未处理异常 | 空指针解引用、越界访问、非法指令（#UD=6）、通用保护错误（#GP=13） | 记录停止码、异常向量和 `ERROR_CODE`；结合复现步骤定位 |
+| `0x00000050` | `PAGE_FAULT_IN_NONPAGED_AREA` | x86 异常向量 14（#PF），ring 0 | 访问了内核无法映射的线性地址 | 释放后使用、错误指针、页表被破坏、用户指针未走 `user_copy()` | 根据 `ERROR_CODE` 区分缺页、访问权限及读写类型；公开报告不附地址 |
+| `0x0000000A` | `IRQL_NOT_LESS_OR_EQUAL` | 向量 8（#DF）、12（#SS）、17（#AC）、19（#XM） | 在高 IRQL/异常上下文中发生非法访问或嵌套异常 | 中断上下文调用了会睡眠的函数、栈破坏、 doubling fault 前的首次异常被掩盖 | 先看向量区分双重故障与栈错误；检查中断处理路径 |
 | `0x00000124` | `WHEA_UNCORRECTABLE_ERROR` | 向量 18（#MC） | CPU 报告不可纠正的机器检查异常 | 硬件故障、内存位翻转、微码问题、错误的 MTRR/PAT 配置 | 结合串口日志的 MCE 信息；在 QEMU 中检查是否注入了机器检查 |
-| `0x000000C2` | `BAD_POOL_CALLER` | 内核 panic 着陆点（`novus_rs_panic_hook`，`kernel/pmm.c`） | 内核组件 panic 或内存池耗尽 | Rust 静态库 panic、堆分配失败后继续运行 | 屏幕日志区显示原始 `[PANIC]` 消息；用 COM1 得到完整文本 |
+| `0x000000C2` | `BAD_POOL_CALLER` | 内核 panic 着陆点（`novus_rs_panic_hook`，`kernel/pmm.c`） | 内核组件 panic 或内存池耗尽 | Rust 静态库 panic、堆分配失败后继续运行 | 报告停止码；原始 panic 内容不输出 |
 | `0x000000E3` | `MANUAL_STOP` | 键盘手动序列 `Tab×5 + Shift×2` | 人为触发的调试停止画面 | 调试/演示 | 无故障含义；按 `Ctrl+Alt+R` 直接重启 |
 
 ### 向量 → 停止码速查
@@ -39,18 +39,28 @@
 | 字段 | 来源 | 解读 |
 |---|---|---|
 | `STOP 0xXXXXXXXX` | 上表映射 | Windows 风格 8 位十六进制停止码 |
-| `VECTOR` | `trap_frame_t.vector` | 触发异常的 x86 向量；手动触发为 0 |
+| `VECTOR` | `trap_frame_t.vector` | 触发异常的 x86 向量；手动触发不显示 |
 | `ERROR_CODE` | `trap_frame_t.errcode` | CPU 提供的错误码，#PF 时 bit0=P、bit1=W/R、bit2=U/S |
-| `CR2` | 控制寄存器 CR2 | 缺页异常访问的线性地址；其他异常时仅作参考 |
-| `RIP` / `CS` | 陷阱帧 | 出错指令地址与代码段；`CS & 3 == 0` 表示 ring 0 |
-| `RSP` / `RFLAGS` / `SS` | 陷阱帧 | 出错时的栈、标志和栈段 |
-| `RAX…R15` | 陷阱帧 | 通用寄存器快照，用于还原调用参数 |
-| `PID` / `TASK` | `sched_current()` | 故障发生时正在运行的用户任务；内核启动阶段可能为空 |
-| `KERNEL LOG (tail)` | `klog_snapshot()`（32 KiB 环形） | 最近日志，按行裁剪到屏幕宽度；超出屏幕的旧行被省略 |
 
-蓝屏画面在关中断状态下直接写入显示表面并一次性呈现，不经过调度器与窗口管理器，因此原有桌面和所有窗口会立即冻结。串口（COM1，115200 8N1）与启动盘日志仍会继续收到 `kputs()` 输出，可用来获取比屏幕更长的历史。
+蓝屏只显示停止码及适用的异常向量、错误码，不输出寄存器、内核或栈地址、任务名、敏感路径和日志尾部。相同诊断信息输出到 COM1；崩溃路径不尝试阻塞写盘。
+
+正常运行时，`nsh dmesg` 查看本次启动的脱敏记录，`nsh dmesg --previous` 查看持久 NovusFS 根上上一份成功保存的启动日志。两个槽各最多 32,796 字节（32 KiB 正文加 28 字节头和校验），只覆写旧槽，普通文件调用不能修改槽位。Live ISO 不写磁盘。突然断电或崩溃只保留之前成功提交的快照，不保证最后一行落盘。`CONFIG_NOVUS_LOG_DEBUG=y` 可启用本地开发诊断（包括旧日志及裸介质跟踪），不会扩展 `dmesg` 或双槽归档范围，不用于发行镜像。
 
 ---
+
+### 2.6 验收复跑
+
+```bash
+make check-klog
+make out/novus-desktop.img CONFIG_NOVUS_KLOG_SELFTEST=y
+python3 -B scripts/check_klog_boot.py --image out/novus-desktop.img --output out/ci/klog/boots
+make iso CONFIG_NOVUS_TRAP_PF_SELFTEST=y
+python3 -B scripts/check_klog_boot.py --fault --image out/novus-live.iso --output out/ci/klog/fault
+make iso out/novus-desktop.img
+```
+
+两个测试镜像分别会自动重启和主动触发页故障，仅用作验收，最后一条命令恢复默认发行产物。
+依赖历史串口调试标记的硬件或图形回归，请使用 `CONFIG_NOVUS_LOG_DEBUG=y` 构建的镜像。
 
 ## 3. 触发方式
 
@@ -81,7 +91,7 @@
 | 文件 | 作用 |
 |---|---|
 | `kernel/bsod.h` | 停止码常量、热键扫描码、模块接口 |
-| `kernel/bsod.c` | 快照、向量映射、全屏绘制、日志排版、热键状态机、8042 轮询与重启 |
+| `kernel/bsod.c` | 脱敏停止信息、向量映射、全屏绘制、热键状态机、8042 轮询与重启 |
 | `kernel/trap.c` | ring 0 异常接入 `bsod_fault()` |
 | `kernel/pmm.c` | Rust panic 接入 `bsod_manual()` |
 | `graphics/nd_input.c` | PS/2 原始扫描码钩子（Shift/Alt/Ctrl 不会产生普通按键事件，必须在此拦截） |

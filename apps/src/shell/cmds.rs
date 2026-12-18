@@ -2087,22 +2087,28 @@ fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
 }
 
 fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let lines = match cmd.argc {
-        1 => Some(20),
-        2 => to_str(cmd.argv[1]).parse::<usize>().ok().filter(|&n| n > 0),
+    let previous = cmd.argc > 1 && cmd.argv[1] == b"--previous";
+    let first = if previous { 2 } else { 1 };
+    let lines = match cmd.argc - first {
+        0 => Some(20),
+        1 => to_str(cmd.argv[first]).parse::<usize>().ok().filter(|&n| n > 0),
         _ => None,
     };
     let Some(mut lines) = lines else {
-        puts(out, "usage: dmesg [positive line count]\n");
+        puts(out, "usage: dmesg [--previous] [positive line count]\n");
         return 2;
     };
     let mut buf = [0u8; 32769];
-    let n = sys::dmesg(&mut buf);
+    let n = sys::dmesg(&mut buf, previous);
     if n < 0 {
         puts(out, "dmesg: cannot read kernel log\n");
         return 1;
     }
 
+    if previous && n == 0 {
+        puts(out, "dmesg: no previous boot log\n");
+        return 0;
+    }
     let log = &buf[..n as usize];
     let mut start = 0;
     for (i, &byte) in log.iter().enumerate().rev().skip(1) {

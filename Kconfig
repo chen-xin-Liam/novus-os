@@ -52,6 +52,21 @@ config NOVUS_MEM_INJECT
   byte-flip helper used by the host memory soak selftest. Release images
   leave this off, so the hooks are absent from the kernel binary.
 
+config NOVUS_LOG_DEBUG
+	bool "Enable verbose kernel and firmware diagnostics"
+	default n
+	help
+	  Show debug and legacy trace output on the local debug consoles.
+	  The public and persistent logs remain limited to reviewed events.
+
+config NOVUS_KLOG_SELFTEST
+	bool "Run the QEMU boot-log rotation test (reboots automatically)"
+	default n
+	depends on NOVUS_SCHED
+	help
+	  Test-only: verifies and checkpoints the log, then reboots the guest.
+	  Use exclusively with a disposable test image.
+
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y

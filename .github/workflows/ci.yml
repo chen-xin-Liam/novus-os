@@ -32,6 +32,9 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           rustup target add x86_64-unknown-none
 
+      - name: Check kernel log and rotation
+        run: make check-klog
+
       - name: Build ISO
         run: |
           make iso

@@ -326,6 +326,7 @@ static UINTN boot_buf_ascii(CHAR16 *buf, UINTN at, const char *s, UINTN cap) {
 }
 
 static void boot_timeline(const char *stage) {
+  if (!CONFIG_NOVUS_LOG_DEBUG) return;
   CHAR16 buf[96];
   UINTN i = 0;
   int in_cycles;
@@ -703,7 +704,7 @@ void boot_log_str(const CHAR16 *s) {
   }
 }
 
-void boot_puts(CHAR16 *s) {
+static void boot_output(const CHAR16 *s) {
   if (s == 0) {
     return;
   }
@@ -717,8 +718,12 @@ void boot_puts(CHAR16 *s) {
     return;
   }
   if (g_con != 0) {
-    g_con->OutputString(g_con, s);
+    g_con->OutputString(g_con, (CHAR16 *)s);
   }
+}
+
+void boot_puts(CHAR16 *s) {
+  if (CONFIG_NOVUS_LOG_DEBUG) boot_output(s);
 }
 
 void boot_put_hex(UINT64 v) {
@@ -1080,9 +1085,9 @@ static EFI_STATUS boot_check_memory(EFI_BOOT_SERVICES *bs) {
 
   if (usable < MIN_USABLE_BYTES) {
     if (CONFIG_NOVUS_A_CORE_DISABLE) {
-      boot_puts(L"[FATAL] Usable memory below 2GiB. Boot refused.\r\n");
+      boot_output(L"[FATAL] Usable memory below 2GiB. Boot refused.\r\n");
     } else {
-      boot_puts(L"[FATAL] Usable memory below 2GiB minimum (Novus OS spec 1.2). "
+      boot_output(L"[FATAL] Usable memory below 2GiB minimum (Novus OS spec 1.2). "
                 L"Boot refused.\r\n");
     }
     shared_mem_get()->selfcheck_status = SHM_STATUS_FAIL;
@@ -1147,11 +1152,11 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   boot_puts(L"=========================================\r\n");
   boot_puts(L"      Novus OS - Boot Stage\r\n");
   boot_puts(L"=========================================\r\n");
-  boot_puts(L"[BOOT] UEFI boot started\r\n");
+  boot_output(L"[BOOT] UEFI boot started\r\n");
   /* Which stage is running, before anything that could hang. The kernel
    * stamps its own version after ExitBootServices; this one proves the
    * firmware actually started the image that was just written. */
-  boot_puts(L"[BOOT] Novus OS " NOVUS_VERSION_WSTRING L" (" NOVUS_VERSION_NAME_WSTRING L") boot stage\r\n");
+  boot_output(L"[BOOT] Novus OS " NOVUS_VERSION_WSTRING L" (" NOVUS_VERSION_NAME_WSTRING L") boot stage\r\n");
 
   /* M3: everything below this line may touch real disks, so the block
    * device table, the EFI system partition and the filesystem allocator
@@ -1166,9 +1171,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   boot_timeline("memory check");
   if (EFI_ERROR(status)) {
     if (status != EFI_LOAD_ERROR) {
-      boot_puts(L"[FATAL] Memory map retrieval failed. status=");
-      boot_put_hex((UINT64)status);
-      boot_puts(L"\r\n");
+      boot_output(L"[FATAL] Memory map retrieval failed.\r\n");
     }
     return EFI_LOAD_ERROR;
   }
@@ -1281,7 +1284,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
    * stays valid after ExitBootServices; it is handed to the kernel. */
   status = boot_get_memory_map(bs, &mmap, &map_size, &map_key, &desc_size);
   if (EFI_ERROR(status)) {
-    boot_puts(L"[FATAL] Failed to fetch final memory map.\r\n");
+    boot_output(L"[FATAL] Failed to fetch final memory map.\r\n");
     return EFI_LOAD_ERROR;
   }
   beacon("final map ok, EBS next");
@@ -1292,9 +1295,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
      * cannot run. ConOut is still ours at this point - say what happened and
      * stop, rather than returning into a boot manager that leaves the last
      * line of this log frozen on the screen with nothing behind it. */
-    boot_puts(L"[FATAL] ExitBootServices failed. status=");
-    boot_put_hex((UINT64)status);
-    boot_puts(L"\r\n");
+    boot_output(L"[FATAL] ExitBootServices failed.\r\n");
     beacon("EBS FAILED");
     for (;;) {
       __asm__ volatile("cli; hlt");
@@ -1306,7 +1307,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   kernel_entry((UINT64)(UINTN)mmap, (UINT64)map_size, (UINT64)desc_size);
 
   /* Should never be reached: kernel_entry parks the BSP on hlt. */
-  boot_puts(L"[FATAL] kernel_entry returned.\r\n");
+  boot_output(L"[FATAL] kernel_entry returned.\r\n");
   for (;;) {
     __asm__ volatile("cli; hlt");
   }

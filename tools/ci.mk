@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -97,6 +97,16 @@ check-fs: | $(CI_DIR)
 	    printf "[PASS] %s: " "$$test"; tail -n 1 "$$log"; \
 	  else cat "$$log"; exit 1; fi; \
 	done
+
+check-klog: | $(CI_DIR)
+	@mkdir -p build/tests
+	@set -e; for debug in 0 1; do \
+	  $(HOSTCC) -DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_LOG_DEBUG=$$debug \
+	    -Iarch/x86_64/include -Ikernel -Wall -Wextra -Werror \
+	    scripts/klog-selftest.c -o build/tests/klog-selftest-$$debug; \
+	  build/tests/klog-selftest-$$debug; \
+	done
+	HOSTCC="$(HOSTCC)" bash scripts/klog-store-selftest.sh
 
 check-update: | $(CI_DIR)
 	bash scripts/novu-remote-selftest.sh
