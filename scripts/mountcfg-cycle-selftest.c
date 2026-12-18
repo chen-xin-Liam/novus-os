@@ -1,3 +1,4 @@
+#include "../kernel/errno.h"
 /*
  * Host-side check for the back-end slots behind the mount table.
  *
@@ -254,6 +255,12 @@ static int fat_mounts, fat_unmounts;
 static int fat_mount_result;          /* 0 = success */
 static int iso_mounts, iso_unmounts;
 static int novus_mounts, novus_unmounts;
+static int sync_error;
+static vfs_fs_t *busy_view;
+int sched_fs_busy(const struct vfs_fs *fs, UINT32 ino) {
+  return ino == 0 && fs == busy_view;
+}
+
 static int novus_syncs;
 static int novus_mount_result;
 static int ext4_mounts, ext4_unmounts;
@@ -314,7 +321,7 @@ void iso9660_vfs_init(vfs_fs_t *view, iso9660_fs_t *fs) {
 static int novus_sync(vfs_fs_t *fs) {
   (void)fs;
   novus_syncs++;
-  return 0;
+  return sync_error;
 }
 
 int novusfs_mount(novusfs_fs_t *fs, blkdev_t *dev) {
@@ -554,6 +561,17 @@ int main(void) {
   {
     int syncs_before = novus_syncs;
     int unmounts_before = novus_unmounts;
+    busy_view = vfs_mount_find_path("/disk0")->fs;
+    CHECK(mountcfg_mount("/disk1", "disk0", "novusfs") == SVC_EBUSY);
+    CHECK(mountcfg_umount("/disk0") == SVC_EBUSY);
+    CHECK(vfs_mount_find_path("/disk0")->fs == busy_view);
+    CHECK(novus_syncs == syncs_before && novus_unmounts == unmounts_before);
+    busy_view = NULL;
+    sync_error = -1;
+    CHECK(mountcfg_umount("/disk0") == SVC_EIO);
+    CHECK(vfs_mount_find_path("/disk0") && novus_unmounts == unmounts_before);
+    sync_error = 0;
+    syncs_before++;
     CHECK(mountcfg_umount("/disk0") == 0);
     CHECK(novus_syncs == syncs_before + 1);
     CHECK(novus_unmounts == unmounts_before + 1);

@@ -10,6 +10,8 @@
  * layer's flags, so drivers keep their own names (ahci00, usb00, ...).
  */
 #include "mountcfg.h"
+#include "sched.h"
+#include "errno.h"
 #include "vfs.h"
 #include "nvus_paths.h"
 #include "blkdev.h"
@@ -62,6 +64,7 @@ typedef enum {
 } cfg_fs_kind_t;
 
 static vfs_fs_t     g_views[MOUNTCFG_SLOTS];
+static blkdev_t     *g_devices[MOUNTCFG_SLOTS];
 
 /* One back-end context per mount slot, not per file system kind. The table
  * used to be `fat_fs_t g_fat[2]`, `iso9660_fs_t g_iso[2]`, ... - two mounts of
@@ -447,11 +450,7 @@ static cfg_fs_kind_t kind_of_view(const vfs_fs_t *view) {
   }
 }
 
-/* Detach a view's back end. The sync comes first: unmount drops the cached
- * blocks, so anything still staged has to reach the medium while the back end
- * can still write. Then the back end is released; the caller clears the view,
- * which is what puts the slot back in the free table and lets the same stick
- * be mounted again after `umount`. */
+/* Release an unpublished or already-synced view. */
 static void backend_release(vfs_fs_t *view) {
   cfg_fs_ctx_t *ctx;
   UINTN         idx;
@@ -464,9 +463,6 @@ static void backend_release(vfs_fs_t *view) {
   idx = (UINTN)(ctx - g_ctx);
   if (idx >= MOUNTCFG_SLOTS) {
     return; /* not one of ours; nothing to release */
-  }
-  if (view->sync != NULL) {
-    (VOID)view->sync(view);
   }
   kind = kind_of_view(view);
   switch (kind) {
@@ -494,6 +490,7 @@ static void backend_release(vfs_fs_t *view) {
     break;
   }
   memset(ctx, 0, sizeof(*ctx));
+  g_devices[idx] = NULL;
 }
 
 static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
@@ -505,6 +502,12 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
   if (view == NULL || dev == NULL) {
     return -1;
   }
+  for (UINT32 i = 0; i < MOUNTCFG_SLOTS; i++) {
+    if (g_devices[i] == dev) return SVC_EBUSY;
+  }
+#ifndef NOVUS_HOSTED_BUILD
+  if (novusfs_root_persistent() && novusfs_root()->dev == dev) return SVC_EBUSY;
+#endif
   /* The slot is the view index, so a volume's back-end context sits right
    * behind the view that publishes it and no per-kind table decides how many
    * volumes of one type can be mounted. */
@@ -558,6 +561,7 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
   kputs(" (");
   kputs(kind_name(kind));
   kputs(readonly != 0 ? ", ro)\n" : ", rw)\n");
+  g_devices[slot] = dev;
   return 0;
 
 mount_failed:
@@ -690,11 +694,10 @@ int mountcfg_umount(const char *path) {
   const vfs_mount_t *m = vfs_mount_find_path(path);
   vfs_fs_t *view;
 
-  if (m == NULL) {
-    kputs("[MOUNT] not mounted\n");
-    return -1;
-  }
+  if (m == NULL || c_eq(path, "/")) return -1;
   view = m->fs;
+  if (view != NULL && sched_fs_busy(view, 0)) return SVC_EBUSY;
+  if (view != NULL && view->sync != NULL && view->sync(view) != 0) return SVC_EIO;
   if (vfs_mount_remove(path) != 0) {
     return -1;
   }

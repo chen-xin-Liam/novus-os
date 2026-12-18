@@ -174,6 +174,28 @@ int main(void) {
   }
   CHECK(fs.read_only == 0u);
 
+  /* Logical offsets beyond 4 and 100 GiB on a small sparse image. */
+  {
+    const UINT64 edges[] = { (4ULL << 30) + 17, (100ULL << 30) + 31 };
+    UINT32 ino = ext4_creat(&fs, fs.root_ino, "wide.bin");
+    UINT8 value[4];
+    UINT64 size = 0;
+    CHECK(ino != 0);
+    for (UINT32 j = 0; j < 2; j++)
+      CHECK(ext4_write(&fs, ino, edges[j], "wide", 4) == 4);
+    CHECK(ext4_stat(&fs, ino, &size, NULL) == 0 && size == edges[1] + 4);
+    ext4_unmount(&fs);
+    CHECK(ext4_mount(&fs, &g_dev) == 0);
+    for (UINT32 j = 0; j < 2; j++) {
+      CHECK(ext4_read(&fs, ino, edges[j], value, 4) == 4);
+      CHECK(memcmp(value, "wide", 4) == 0);
+      CHECK(ext4_read(&fs, ino, edges[j] - fs.block_size, value, 4) == 4);
+      CHECK(memcmp(value, "\0\0\0\0", 4) == 0);
+    }
+    CHECK(ext4_stat(&fs, ino, &size, NULL) == 0 && size == edges[1] + 4);
+    CHECK(ext4_unlink(&fs, fs.root_ino, "wide.bin") == 0);
+  }
+
   /* A full four-level map: two direct blocks, a single indirect tree with two
    * data blocks, a double indirect tree with two, and a triple indirect tree
    * with one. That is the deepest shape ext2 ever writes, and it makes the

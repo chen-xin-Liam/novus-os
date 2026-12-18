@@ -39,7 +39,7 @@
 | 7 | `ipc_stats` | IPC 统计 |
 | 8 | `open` | 打开文件 |
 | 9 | `read` | 读文件 |
-| 10 | `fs_write` | 写文件 |
+| 10 | `fs_write` | 写文件；NovusFS 空间不足返回 `SVC_ENOSPC`，超过寻址上限返回 `SVC_EFBIG` |
 | 11 | `close` | 关闭 fd |
 | 12 | `stat` | 取文件信息 |
 | 13 | `opendir` | 打开目录 |
@@ -52,7 +52,7 @@
 | 20 | `unlink` | 删除 |
 | 21 | `rename` | 重命名（仅 NovusFS 根支持） |
 | 22 | `mount` | 挂载 |
-| 23 | `umount` | 卸载 |
+| 23 | `umount` | 卸载；仍有文件或目录句柄时返回 `SVC_EBUSY`，同步失败返回 `SVC_EIO` |
 | 24 | `mounts` | 查询挂载表 |
 | 25 | `update` | 更新服务控制。操作 9 用 path 安装已签名本地包；操作 6 回滚，零 UUID 表示最近一次 |
 | 26 | `https` | HTTPS 客户端控制 |
@@ -60,6 +60,7 @@
 | 28–37 | DWM | `vmem_alloc/free/map/grant`、`surface_present`、`wait_vsync`、`set_exclusive`、`set_cursor`、`dwm_query`、`set_mode`（受 `CONFIG_NOVUS_DWM` 门控） |
 | 40 | `win32` | Win32 API 门（仅 `TASK_ABI_WIN32` 任务可调用） |
 | 41 | `pe32_exec` | 从 VFS 执行 PE32 镜像 |
+| 54 | `link(old, new)` | 在同一可写 NovusFS 卷上给普通文件创建硬链接；不支持符号链接 |
 | 60 | `exit` | 退出进程 |
 | 61 | `dmesg` | 读内核日志 |
 | 62 | `lseek` | 设置文件读写位置 |

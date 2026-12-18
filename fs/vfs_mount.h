@@ -79,6 +79,7 @@ int vfs_mount_unlink_path(const char *path);
  * as an impossible one. */
 #define VFS_RENAME_EXDEV (-2) /* two different back ends */
 #define VFS_RENAME_NOSYS (-3) /* back end has no rename, or is read-only */
+int vfs_mount_link_path(const char *from, const char *to);
 int vfs_mount_rename_path(const char *old_path, const char *new_path);
 
 #endif /* NOVUS_VFS_MOUNT_H */

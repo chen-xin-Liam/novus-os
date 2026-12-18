@@ -1329,9 +1329,17 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sin
      * command people trust to make a backup. Both descriptors are closed on
      * every path - the shell lives for the whole session and the kernel's
      * table holds 16 of them. */
-    /* open() does not truncate, so a shorter copy over an existing name would
-     * leave the old tail behind; the VFS has no truncate, hence the unlink. */
-    let _ = fs::unlink(dst);
+    /* Refuse to overwrite if the destination cannot be removed. Otherwise
+     * an open inode may be partially overwritten and then fail cleanup. */
+    if fs::stat(dst).is_some() && !fs::unlink(dst) {
+        fs::close(fd);
+        puts(out, prog);
+        puts(out, ": cannot replace destination: ");
+        putb(out, dst.as_bytes());
+        putc(out, 10);
+        *status = 1;
+        return;
+    }
     let d_fd = match fs::open(dst, true) {
         Some(f) => f,
         None => {
@@ -1345,28 +1353,30 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sin
         }
     };
     let mut buf = [0u8; fs::IO_MAX];
-    let mut ok = true;
+    let mut error = 0;
 
     loop {
         let n = fs::read(fd, &mut buf);
         if n < 0 {
-            ok = false;
+            error = n;
             break;
         }
         if n == 0 {
             break;
         }
-        if !fs::write_all(d_fd, &buf[..n as usize]) {
-            ok = false;
+        if let Err(code) = fs::write_all_result(d_fd, &buf[..n as usize]) {
+            error = code;
             break;
         }
     }
     fs::close(fd);
     fs::close(d_fd);
-    if !ok {
+    if error < 0 {
         *status = 1;
         puts(out, prog);
-        puts(out, ": write failed: ");
+        puts(out, if error == crate::sys::SVC_ENOSPC { ": no space left on device: " }
+                  else if error == crate::sys::SVC_EFBIG { ": file too large: " }
+                  else { ": copy failed: " });
         putb(out, dst.as_bytes());
         putc(out, b'\n');
         let _ = fs::unlink(dst);
@@ -1606,6 +1616,20 @@ fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out:
         return false;
     }
     true
+}
+
+fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 3 || cmd.argv[1].starts_with(b"-") {
+        puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
+        return 2;
+    }
+    let mut from = [0u8; PATH_MAX];
+    let mut to = [0u8; PATH_MAX];
+    let f = shell.abs_path(cmd.argv[1], &mut from);
+    let t = shell.abs_path(cmd.argv[2], &mut to);
+    if f != 0 && t != 0 && fs::link(to_str(&from[..f]), to_str(&to[..t])) == 0 { return 0; }
+    puts(out, "ln: expected an existing file and a free name on the same writable NovusFS volume\n");
+    1
 }
 
 fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -3817,10 +3841,12 @@ fn cmd_umount(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         puts(out, "umount: path too long\n");
         return 1;
     }
-    if fs::umount(to_str(&abs[..n])) { 0 } else {
-        puts(out, "umount: not mounted\n");
-        1
-    }
+    let rc = fs::umount_result(to_str(&abs[..n]));
+    if rc == 0 { return 0; }
+    puts(out, if rc == crate::sys::SVC_EBUSY { "umount: volume is busy\n" }
+              else if rc == crate::sys::SVC_EIO { "umount: could not sync volume\n" }
+              else { "umount: not mounted or invalid path\n" });
+    1
 }
 
 /* ---- novusd: file-backed command channel -------------------------------- */
@@ -4160,6 +4186,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("rm", cmd_rm),
     ("cp", cmd_cp),
     ("mv", cmd_mv),
+    ("ln", cmd_ln),
     ("stat", cmd_stat),
     ("env", cmd_env),
     ("export", cmd_export),

@@ -87,9 +87,7 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   }
   p = g_blk + within;
   ext4_wr16(p + 0x00, in->mode);
-  ext4_wr16(p + 0x02, 0);
   ext4_wr32(p + 0x04, (UINT32)(in->size & 0xFFFFFFFFu));
-  ext4_wr16(p + 0x18, 0);
   ext4_wr16(p + 0x1A, in->links);
   ext4_wr32(p + 0x1C, in->blocks);
   ext4_wr32(p + 0x20, in->flags);

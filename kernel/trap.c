@@ -288,7 +288,7 @@ static int utf8_path_ok(const char *s, UINTN n) {
 static int user_path(task_t *t, UINT64 va, char path[FS_PATH_MAX]) {
   UINTN i;
   memset(path, 0, FS_PATH_MAX);
-  for (i = 0; i < FS_PATH_MAX - 1u; i++) {
+  for (i = 0; i < FS_PATH_MAX; i++) {
     if (user_copy(t->cr3, va + i, &path[i], 1u, 0) != 0) {
       return -1;
     }
@@ -451,7 +451,7 @@ static void sys_fs_write(trap_frame_t *f) {
   fs = fd_fs(t, index);
   if (fs == NULL || fs->readonly != 0u) { f->rax = fs_fail(t); return; }
   n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0) { f->rax = fs_fail(t); return; }
+  if (n < 0) { f->rax = (UINT64)n; return; }
   t->fd[index].offset += (UINT64)n;
   t->disk_bytes += (UINT64)n;
   f->rax = (UINT64)n;
@@ -620,12 +620,32 @@ static void sys_fs_mkdir(trap_frame_t *f) {
 static void sys_fs_unlink(trap_frame_t *f) {
   task_t *t = sched_current();
   char path[FS_PATH_MAX];
-  if (t == NULL || !session_logged_in() ||
-      user_path(t, f->rdi, path) != 0 || vfs_mount_unlink_path(path) != 0) {
+  vfs_fs_t *fs = NULL;
+  UINT32 ino;
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) {
     f->rax = fs_fail(t);
     return;
   }
+  ino = vfs_resolve_path(path, &fs);
+  if (ino != 0u && sched_fs_busy(fs, ino)) {
+    f->rax = (UINT64)(INT64)SVC_EBUSY;
+    return;
+  }
+  if (vfs_mount_unlink_path(path) != 0) { f->rax = fs_fail(t); return; }
   f->rax = 0;
+}
+
+static void sys_fs_link(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char from[FS_PATH_MAX], to[FS_PATH_MAX];
+  int rc;
+  f->rax = fs_fail(t);
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, from) != 0 ||
+      user_path(t, f->rsi, to) != 0) return;
+  rc = vfs_mount_link_path(from, to);
+  if (rc == VFS_RENAME_EXDEV) rc = FS_EXDEV;
+  if (rc == VFS_RENAME_NOSYS) rc = FS_ENOTSUP;
+  f->rax = (UINT64)(INT64)rc;
 }
 
 /* Rename (move) a path. Inode numbers are only meaningful inside one back
@@ -642,6 +662,15 @@ static void sys_fs_rename(trap_frame_t *f) {
       user_path(t, f->rdi, from) != 0 || user_path(t, f->rsi, to) != 0) {
     f->rax = fs_fail(t);
     return;
+  }
+  {
+    vfs_fs_t *src_fs = NULL, *dst_fs = NULL;
+    UINT32 src = vfs_resolve_path(from, &src_fs);
+    UINT32 dst = vfs_resolve_path(to, &dst_fs);
+    if (src_fs == dst_fs && dst != 0u && src != dst && sched_fs_busy(dst_fs, dst)) {
+      f->rax = (UINT64)(INT64)SVC_EBUSY;
+      return;
+    }
   }
   rc = vfs_mount_rename_path(from, to);
   if (rc == 0) {
@@ -693,7 +722,7 @@ static void sys_fs_mount(trap_frame_t *f) {
     f->rax = fs_fail(t);
     return;
   }
-  f->rax = (mountcfg_mount(path, dev, fstype) == 0) ? 0 : (UINT64)-1;
+  f->rax = (UINT64)(INT64)mountcfg_mount(path, dev, fstype);
 }
 
 static void sys_fs_umount(trap_frame_t *f) {
@@ -705,7 +734,7 @@ static void sys_fs_umount(trap_frame_t *f) {
     f->rax = fs_fail(t);
     return;
   }
-  f->rax = (mountcfg_umount(path) == 0) ? 0 : (UINT64)-1;
+  f->rax = (UINT64)(INT64)mountcfg_umount(path);
 }
 
 /* Returns the number of active mounts; the array is a snapshot, so a
@@ -1735,6 +1764,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_MKDIR, "mkdir", sys_fs_mkdir},
     {SYS_UNLINK, "unlink", sys_fs_unlink},
     {SYS_RENAME, "rename", sys_fs_rename},
+    {SYS_LINK, "link", sys_fs_link},
     {SYS_MOUNT, "mount", sys_fs_mount},
     {SYS_UMOUNT, "umount", sys_fs_umount},
     {SYS_MOUNTS, "mounts", sys_fs_mounts},

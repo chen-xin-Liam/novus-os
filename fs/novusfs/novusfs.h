@@ -73,6 +73,7 @@
 #define NOVUSFS_NDIR          7u
 #define NOVUSFS_INDIRECT_CNT  (NOVUSFS_BLOCK_SIZE / 8u)
 #define NOVUSFS_DINDIRECT_CNT (NOVUSFS_INDIRECT_CNT * NOVUSFS_INDIRECT_CNT)
+#define NOVUSFS_FILE_MAX ((UINT64)(NOVUSFS_NDIR + NOVUSFS_INDIRECT_CNT + NOVUSFS_DINDIRECT_CNT) * NOVUSFS_BLOCK_SIZE)
 
 #define NOVUSFS_NAME_MAX     56u
 #define NOVUSFS_DIRENT_SIZE  64u
@@ -342,6 +343,7 @@ void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
 int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk);
 
 /* Number of free data blocks (diagnostics). */
+int novusfs_balloc_free_count_checked(novusfs_fs_t *fs, UINT64 *out);
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
 
 /* Staged bitmap plumbing, driven by wal.c.  While a transaction is open the
@@ -592,6 +594,7 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name);
  * the write-ahead log keeps one record per block per transaction, so the
  * add, the target removal, and the source removal each run in their own
  * transaction. */
+int novusfs_link(novusfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name);
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name);
 

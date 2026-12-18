@@ -120,7 +120,8 @@
 #define SYS_CLONE            51u /* start a thread in this address space   */
 #define SYS_CLOCK_GETTIME    52u /* read a clock by id                     */
 #define SYS_GETTIMEOFDAY     53u /* read the wall clock                    */
-/* 54..58 stay reserved for the filesystem work in section 2.5. */
+#define SYS_LINK             54u /* create a hard link on NovusFS */
+/* 55..58 stay reserved for additional filesystem operations. */
 #define SYS_WORKRUN          59u /* drain the kernel work queue             */
 
 /* The port an application sends its service requests to. */
