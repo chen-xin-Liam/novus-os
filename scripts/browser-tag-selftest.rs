@@ -185,6 +185,27 @@ fn main() {
     r.attr("name is case-insensitive", b" HREF=\"/e\"", b"href", Some(b"/e"));
     r.attr("entity decoded", b" alt=\"C&amp;J\"", b"alt", Some(b"C&J"));
     r.attr("numeric entity", b" alt=\"&#xA9;2026\"", b"alt", Some(b"\xc2\xa92026"));
+    /* C1 区间的数字引用按 windows-1252 解释（HTML 规范 13.2.5.80）：老编辑器把
+     * 弯引号、短破折号写成 `&#146;` `&#150;`，照原码会变成一个字体里没有的
+     * 控制符（页面上是方框），而不是它本来的标点。 */
+    r.attr(
+        "cp1252 &#146; is a right quote",
+        b" alt=\"don&#146;t\"",
+        b"alt",
+        Some("don\u{2019}t".as_bytes()),
+    );
+    r.attr(
+        "cp1252 &#150; is an en dash",
+        b" alt=\"1&#150;2\"",
+        b"alt",
+        Some("1\u{2013}2".as_bytes()),
+    );
+    r.attr(
+        "cp1252 &#128; is the euro sign",
+        b" alt=\"&#128;5\"",
+        b"alt",
+        Some("\u{20AC}5".as_bytes()),
+    );
     r.attr("tab and newline dropped", b" alt=\"a\tb\nc\"", b"alt", Some(b"abc"));
     r.attr("spaces around =", b" href = \"/f\"", b"href", Some(b"/f"));
     r.attr("missing attribute", b" class=x", b"href", None);
