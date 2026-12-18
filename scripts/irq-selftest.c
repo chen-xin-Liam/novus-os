@@ -826,6 +826,51 @@ static void test_ps2_bringup(void) {
   mock_reply(0x1Eu, 0);
   ps2_flush();
   CHECK(g_raw_head == g_raw_tail);
+
+  /* 12c. A repair rung also runs while a key is *held*, so the byte in front of
+   * the reply can be a break code. "bit 7 set" is not "reply": 0xAA is the left
+   * Shift release and 0x9D the Ctrl release, both spelled exactly like the
+   * command answers 0xAA/0xFE. The bit-7 test dropped them, key_up() never ran,
+   * and g_shift/g_ctrl stayed set - after a successful repair every following
+   * keystroke arrived shifted or as a control code, which reads as a keyboard
+   * that is still broken. Only the values no set-2 break code can take are
+   * dropped now. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  mock_reply(0x2Au, 0);  /* left Shift down */
+  mock_reply(0x1Du, 0);  /* left Ctrl down */
+  nd_input_poll();
+  CHECK(g_shift == 1 && g_ctrl == 1);
+  mock_reply(0xAAu, 0);  /* Shift up, sitting in front of a reply */
+  mock_reply(0x9Du, 0);  /* Ctrl up */
+  mock_reply(0xFAu, 0);  /* and the answer to a command already gone */
+  ps2_flush_keep(1);
+  CHECK(g_kbd_flush_kept == 2u);  /* both releases survived the flush */
+  CHECK(g_raw_gap == 0u);         /* and neither was read as a pointer byte */
+  nd_input_poll();
+  CHECK(g_shift == 0 && g_ctrl == 0);
+  CHECK(!nd_input_pop(&event));   /* a release is state, not a keystroke */
+
+  /* 12d. Counter-check on the same path: the byte that really is a reply is
+   * still dropped, so 12c cannot pass by keeping everything. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  g_kbd_flush_kept = 0;
+  mock_reply(0xFAu, 0);
+  mock_reply(0xFEu, 0);
+  mock_reply(0xFFu, 0);
+  mock_reply(0xEEu, 0);
+  ps2_flush_keep(1);
+  CHECK(g_kbd_flush_kept == 0u);
+  CHECK(g_raw_head == g_raw_tail);
 }
 
 /* Lock lamps follow the keys. Nothing in the 8042 can be asked which lock is

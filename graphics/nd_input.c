@@ -832,11 +832,19 @@ static int ps2_write(UINT8 data) {
  *   successful repair then still reads as "the keyboard is half dead"
  *   (keep_keys != 0).
  *
- * Device replies (bit 7 set: 0xFA/0xFE/0xAA/0xEE/0xFC/0xFF) answer commands
- * already given up on and are dropped either way; 0xE0/0xE1 are extended-key
- * prefixes and count as keystrokes. A pointer byte dropped in keep mode marks
- * a gap so the mouse decoder resynchronises instead of taking the rest of a
- * half packet for a header. */
+ * Device replies answer commands already given up on and are dropped either
+ * way; 0xE0/0xE1 are extended-key prefixes and count as keystrokes. A pointer
+ * byte dropped in keep mode marks a gap so the mouse decoder resynchronises
+ * instead of taking the rest of a half packet for a header.
+ *
+ * "Reply" is not "any byte with bit 7 set". A set-2 *break* code sets it too
+ * (make | 0x80), and the two collide on real values: 0xAA is both "BAT passed"
+ * and the left Shift release, 0x9D is the Ctrl release. Dropping them here ate
+ * the release of whatever the user was holding when a repair rung ran, so the
+ * decoder kept g_shift/g_ctrl set and every later keystroke arrived shifted -
+ * the keyboard read as "half dead" right after it had been repaired. Only the
+ * values no set-2 break code can take are dropped: 0xFA/0xFE/0xFF/0xEE (the
+ * matching make codes 0x7A/0x7E/0x7F/0x6E are not in set 2). */
 static void ps2_flush_keep(int keep_keys) {
   UINT32 guard = 64;
 
@@ -855,8 +863,8 @@ static void ps2_flush_keep(int keep_keys) {
       g_raw_gap = 1u; /* the pointer's packet lost a byte here */
       continue;
     }
-    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
-      continue; /* a reply to a command that is already gone */
+    if (b == 0xFAu || b == 0xFEu || b == 0xFFu || b == 0xEEu) {
+      continue; /* a reply, not a key: no set-2 break code can be these */
     }
     ps2_ring_store(b, 0u);
     g_kbd_flush_kept++;
