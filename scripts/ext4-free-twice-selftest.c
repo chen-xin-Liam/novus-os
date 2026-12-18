@@ -125,6 +125,18 @@ int main(void) {
     CHECK(ext4_free_block(&fs, blk) == -1);
   }
 
+  /* The inode numbers have the same edge: the inode bitmap of the last group is
+   * longer than the inode table, and an inode number past s_inodes_count owns no
+   * inode. Releasing one would grow the free inode pool with numbers no file can
+   * ever take. */
+  {
+    UINT32 before = fs.free_inodes;
+
+    CHECK(ext4_free_inode(&fs, fs.inodes_count + 1u) == -1);
+    CHECK(ext4_free_inode(&fs, fs.inodes_count * 4u) == -1);
+    CHECK(fs.free_inodes == before);
+  }
+
   /* The same for an inode number: two names owning one inode is the other
    * half of the cross-linked damage. */
   {
@@ -137,6 +149,24 @@ int main(void) {
     CHECK(fs.free_inodes == before);
     CHECK(ext4_free_inode(&fs, ino) == -1);
     CHECK(fs.free_inodes == before);
+  }
+
+  /* A block number at or past the end of the volume is not a block this volume
+   * has. The bitmap of the last group is longer than the group itself (the group
+   * is blocks_per_group long, the bitmap describes block_size * 8 bits), so a
+   * release of one of those past-the-end bits used to find a bit the formatter
+   * had marked "in use" and charge the free pool a block that does not exist:
+   * the volume then reports more room than the medium has, and a later
+   * allocation can hand that number out. Refuse the number instead, and leave
+   * the counters where they were. */
+  {
+    UINT32 before = fs.free_blocks;
+
+    CHECK(ext4_free_block(&fs, fs.blocks_count) == -1);
+    CHECK(ext4_free_block(&fs, fs.blocks_count + 1u) == -1);
+    CHECK(ext4_free_block(&fs, fs.blocks_count * 4u) == -1);
+    CHECK(ext4_free_block(&fs, (UINT64)1 << 40) == -1);
+    CHECK(fs.free_blocks == before);
   }
 
   /* A file that really holds data: creating and deleting it has to give every

@@ -196,6 +196,15 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
   if (blk < fs->first_data_block) {
     return -1;
   }
+  /* A group bitmap describes block_size * 8 bits, which is more than the group
+   * itself and, for the last group, more than the volume: the tail bits stand
+   * for no block at all. Charging one of them to the free pool makes the volume
+   * report more room than the medium has, and the superblock's free count no
+   * longer agrees with the bits a recount would find. Refuse the number, the
+   * same way ext4_alloc_block() refuses to hand one out. */
+  if (blk >= fs->blocks_count) {
+    return -1;
+  }
   if (fs->read_only != 0u) {
     return -1; /* journal needs replay: see ext4_mount() */
   }
@@ -448,6 +457,13 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   }
   if (fs->read_only != 0u) {
     return -1; /* journal needs replay: see ext4_mount() */
+  }
+  /* Same rule as ext4_free_block(): the inode bitmap of the last group is
+   * longer than the inode table, and an inode number past s_inodes_count is not
+   * an inode this volume has. Freeing it would inflate the free inode counter
+   * with numbers no file can ever own. */
+  if (ino > fs->inodes_count) {
+    return -1;
   }
   g = (ino - 1u) / fs->inodes_per_group;
   if (g >= fs->group_count) {
