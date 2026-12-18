@@ -18,6 +18,7 @@ REQUIRED_SHELL = (
 OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
+    "novusfs-merkle-selftest.sh",
     "novusfs-crash-selftest.sh",
     "novusfs-commit-fail-selftest.sh",
     "novusfs-redo-retry-selftest.sh",
@@ -209,6 +210,10 @@ OPTIONAL_SHELL = (
     "novu-bank-selftest.sh", "novu-queue-selftest.sh",
     "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
+    # The Merkle tree is verified by rebuilding it, so the builder can never
+    # disagree with itself; this one compares the whole tree, node by node,
+    # against an independent reference built from the same frozen rule.
+    "novusfs-merkle-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
     "novusfs-rename-dup-selftest.sh",
     # These four were written early and then never registered, so they never

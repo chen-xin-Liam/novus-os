@@ -198,6 +198,7 @@ static int merkle_read_leaf_run(novusfs_fs_t *fs, UINT64 first, UINT64 count,
  * untouched, which is what verification needs. */
 static int merkle_rebuild(novusfs_fs_t *fs, UINT8 *root, int persist) {
   UINT64 counts[MERKLE_MAX_LEVELS];
+  UINT64 real_counts[MERKLE_MAX_LEVELS];
   UINT64 base[MERKLE_MAX_LEVELS];
   UINT64 leaf_count;
   UINT64 total_nodes = 0;
@@ -232,6 +233,14 @@ static int merkle_rebuild(novusfs_fs_t *fs, UINT8 *root, int persist) {
   }
 
   levels = merkle_levels(leaf_count, counts);
+  /* counts[] holds the *stored* width of each level: an odd level is
+   * padded with one duplicated node so it can be paired. real_counts[]
+   * holds how many of those slots carry a hash of their own; the last
+   * slot of a padded level is a copy of the one before it. */
+  real_counts[0] = leaf_count;
+  for (lvl = 1; lvl < levels; lvl++) {
+    real_counts[lvl] = (real_counts[lvl - 1u] + 1u) / 2u;
+  }
   base[0] = 0;
   total_nodes = counts[0];
   for (lvl = 1; lvl < levels; lvl++) {
@@ -307,12 +316,26 @@ static int merkle_rebuild(novusfs_fs_t *fs, UINT8 *root, int persist) {
     }
   }
 
-  /* Higher levels: hash each pair of children. */
+  /* Higher levels: hash each pair of children.
+   *
+   * A level is only as wide as its children make it, and merkle_levels()
+   * pads an odd level by one stored slot. That padding is not just a leaf
+   * matter: for the 8 MiB volume the level above the leaves is 1920 -> 960
+   * -> ... -> 30 -> 15, so the *second* level from the bottom is odd too
+   * (15 nodes padded to 16). Hashing counts[lvl] pairs there asks for
+   * children 30 and 31 of a 30-node level, which do not exist: the read
+   * lands on the first two slots of the level being written, so the pad
+   * node came out as a hash of its own level's head instead of the
+   * duplicate of the last node the layout reserves space for. The root
+   * then depends on nodes outside the level and no independent builder
+   * can reproduce it, so the pad has to be stored for every level, right
+   * after that level is complete and before its parent reads it. */
   for (lvl = 1; lvl < levels; lvl++) {
+    UINT64 real = real_counts[lvl];
     UINT64 n = counts[lvl];
     UINT64 j;
 
-    for (j = 0; j < n; j++) {
+    for (j = 0; j < real; j++) {
       UINT64 left = base[lvl - 1u] + 2u * j;
 
       if (node_read(&cache, left, pair) != 0) {
@@ -324,6 +347,15 @@ static int merkle_rebuild(novusfs_fs_t *fs, UINT8 *root, int persist) {
       memset(node, 0, MERKLE_NODE_SIZE);
       novus_rs_sha256(pair, 2u * MERKLE_NODE_SIZE, node);
       if (node_write(&cache, base[lvl] + j, node) != 0) {
+        goto done;
+      }
+    }
+    if (n > real) {
+      /* Duplicate the last real node into the pad slot, as at the leaves. */
+      if (node_read(&cache, base[lvl] + real - 1u, node) != 0) {
+        goto done;
+      }
+      if (node_write(&cache, base[lvl] + real, node) != 0) {
         goto done;
       }
     }
