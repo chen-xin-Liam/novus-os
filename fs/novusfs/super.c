@@ -219,6 +219,27 @@ static int super_write_copy(novusfs_fs_t *fs, UINT64 blk,
   return novusfs_write_block(fs, blk, fs->blkbuf);
 }
 
+/* Undo the fields novusfs_super_flush() stamped into sb when the pair could
+ * not be published.
+ *
+ * It deliberately does not restore the whole struct. `last_sb` is the last
+ * *published* superblock, i.e. one generation older; the ring pointers
+ * (wal_write_ptr / wal_tail_ptr) are advanced by the transaction in flight,
+ * not by this flush. Assigning the struct back rewound them to the previous
+ * group, so the retried flush published "ring empty" while this
+ * transaction's records still sat after the tail. The redo walk then found
+ * no group to replay, the home blocks kept their old contents, and
+ * novusfs_wal_commit_applied() still returned 0 - a truncate that freed
+ * nothing and wrote no inode reported success. */
+static void super_restore_stamp(novusfs_fs_t *fs,
+                                const novusfs_super_t *old) {
+  fs->sb.magic = old->magic;
+  fs->sb.version = old->version;
+  fs->sb.block_size = old->block_size;
+  fs->sb.sb_version = old->sb_version;
+  fs->sb.checksum = old->checksum;
+}
+
 int novusfs_super_flush(novusfs_fs_t *fs) {
   novusfs_super_t old;
   int have_old;
@@ -245,7 +266,7 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
    * visible. */
   if (super_write_copy(fs, NOVUSFS_SB_PRIMARY, &fs->sb) != 0) {
     if (have_old) {
-      fs->sb = old;
+      super_restore_stamp(fs, &old);
     }
     return -1;
   }
@@ -258,7 +279,7 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
       } else {
         (VOID)blkdev_flush(fs->dev);
       }
-      fs->sb = old;
+      super_restore_stamp(fs, &old);
     }
     return -1;
   }
@@ -278,7 +299,7 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
           blkdev_flush(fs->dev) != 0) {
         kputs("[NOVS] WARN superblock rollback incomplete after flush failed\n");
       }
-      fs->sb = old;
+      super_restore_stamp(fs, &old);
     }
     return -1;
   }

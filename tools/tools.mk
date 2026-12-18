@@ -48,6 +48,16 @@ HOST_REMAP := -Dmemcpy=novus_memcpy -Dmemset=novus_memset \
               -Dmemcmp=novus_memcmp
 HOST_INC   := -Ifs/novusfs -Ikernel -Iarch/x86_64/include -Ilib
 
+# Same kernel headers, but never ahead of the host's own: `-Ikernel` also
+# outranks <errno.h>, <sched.h>, <signal.h> and <usb.h> (kernel/ has files with
+# those names), so a host tool that pulls in the C library picked up the
+# kernel's headers instead. On MinGW this broke the disk tools outright:
+# <stdlib.h> reaches malloc.h -> mm_malloc.h, whose `errno = EINVAL` then saw
+# kernel/errno.h (SVC_* codes only) and the object died with "'EINVAL'
+# undeclared; did you mean 'SVC_EINVAL'".  Tools that need "kernel.h"/"gpt.h"
+# get them from `-idirafter`, which is searched after the system directories.
+HOST_INC_TOOL := -Ifs/novusfs -Iarch/x86_64/include -Ilib -idirafter kernel
+
 NOVUSFS_HOST_SRCS := fs/novusfs/super.c \
                      fs/novusfs/wal.c \
                      fs/novusfs/inode.c \
@@ -200,11 +210,11 @@ $(foreach src,$(NOVUSFS_HOST_SRCS),$(eval $(call HOST_FS_rule,$(src))))
 $(TOOLS_OUT)/tools_mkfsnovus_mkfsnovus.o: tools/mkfsnovus/mkfsnovus.c \
                                           $(HOST_BLKDEPS) \
                                           | $(TOOLS_OUT)
-	$(HOSTCC) $(HOSTCFLAGS) $(HOST_INC) $(HOST_REMAP) -c $< -o $@
+	$(HOSTCC) $(HOSTCFLAGS) $(HOST_INC_TOOL) $(HOST_REMAP) -c $< -o $@
 
 $(TOOLS_OUT)/tools_mkdisk_mkdisk.o: tools/mkdisk/mkdisk.c $(HOST_BLKDEPS) \
                                     | $(TOOLS_OUT)
-	$(HOSTCC) $(HOSTCFLAGS) $(HOST_INC) $(HOST_REMAP) -c $< -o $@
+	$(HOSTCC) $(HOSTCFLAGS) $(HOST_INC_TOOL) $(HOST_REMAP) -c $< -o $@
 
 # PE/COFF keeps the core rlib's .xdata unwind metadata, and --gc-sections
 # cannot discard it the way it drops an unreferenced ELF debug section, so a

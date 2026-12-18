@@ -51,6 +51,12 @@ static UINT64 fail_flush_at; /* which of them fails, 0 = none */
 static UINT32 flush_fired;
 
 static UINT32 fail_sb_backup_once; /* fail the next write to the backup SB */
+/* A one-shot backup failure is no longer a reliable way to make a flush fail:
+ * novusfs_super_flush() is now called in a retry loop (WAL_REDO_ATTEMPTS), so
+ * a write that fails once and answers on the retry is the ordinary transient
+ * case the kernel heals. The rollback path is only exercised by a failure
+ * that survives every attempt. */
+static UINT32 fail_sb_backup_always;
 static UINT32 backup_fired;
 
 static int flush_stub(void *ctx) {
@@ -114,6 +120,10 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *bufin) {
   }
   if (block == NOVUSFS_SB_BACKUP && fail_sb_backup_once != 0u) {
     fail_sb_backup_once = 0u;
+    backup_fired++;
+    return -1;
+  }
+  if (block == NOVUSFS_SB_BACKUP && fail_sb_backup_always != 0u) {
     backup_fired++;
     return -1;
   }
@@ -371,7 +381,13 @@ int main(void) {
    * fails. Mount selects the newer valid copy, so the failed flush must put
    * the previous superblock back on both slots instead of leaving a new
    * pointer visible on the primary. Without that rollback a remount replays
-   * the truncate this call reported as failed. */
+   * the truncate this call reported as failed.
+   *
+   * The backup write has to fail on *every* attempt, not once: the commit
+   * path retries novusfs_super_flush() up to WAL_REDO_ATTEMPTS times and a
+   * single failed-then-recovered write is a transient the kernel absorbs on
+   * purpose (in which case the truncate legitimately succeeds and the
+   * remount sees size 0). */
   restore_base();
   memset(&fs, 0, sizeof(fs));
   if (novusfs_mount(&fs, &dev) != 0) {
@@ -382,13 +398,15 @@ int main(void) {
   CHECK(ino != 0u);
   CHECK(novusfs_write(&fs, ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
   backup_fired = 0u;
-  fail_sb_backup_once = 1u;
+  fail_sb_backup_always = 1u;
   {
     UINT32 trc = (UINT32)novusfs_truncate(&fs, ino);
     UINT64 size = 1;
 
-    fail_sb_backup_once = 0u;
-    CHECK(backup_fired == 1u);
+    fail_sb_backup_always = 0u;
+    /* Every flush attempt hits the failing backup block, plus the rollback
+     * that puts the previous copy back: one or more, never zero. */
+    CHECK(backup_fired >= 1u);
     CHECK(trc != 0u);
     CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
     CHECK(size == FILE_LEN);

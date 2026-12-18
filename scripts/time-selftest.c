@@ -47,6 +47,27 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *p,
   return 0;
 }
 
+/* kernel/rtc.c persists the timezone through the VFS. The selftest does not
+ * mount a filesystem, and "no persistent root" is exactly the branch that
+ * keeps the offset in memory, so stub the four VFS entry points to say so. */
+int vfs_root_persistent(void) { return 0; }
+vfs_fs_t *vfs_root(void) { return NULL; }
+int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {
+  (void)fs;
+  (void)path;
+  (void)buf;
+  (void)len;
+  return -1;
+}
+int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
+                   UINT32 len) {
+  (void)fs;
+  (void)path;
+  (void)buf;
+  (void)len;
+  return -1;
+}
+
 static void test_rtc(void) {
   rtc_calendar_t date;
   unsigned before;
