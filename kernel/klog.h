@@ -19,6 +19,26 @@
 
 /* 32 KiB keeps several thousand lines; old bytes are overwritten in order. */
 #define KLOG_CAP 32768u
+#define KLOG_SNAPSHOT_CAP (KLOG_CAP + 1u)
+
+typedef enum {
+  KLOG_EMERG = 0,
+  KLOG_ALERT,
+  KLOG_ERR,
+  KLOG_WARN,
+  KLOG_INFO,
+  KLOG_DEBUG,
+} klog_level_t;
+
+/* Pass only reviewed, complete diagnostic text: no pointers, paths, user
+ * input or format strings assembled from them. Debug never enters the
+ * public/archived log, even on a debug build. */
+void klog_emit(klog_level_t level, const char *message);
+UINT32 klog_public_version(void);
+UINT32 klog_public_snapshot(char *dst, UINT32 cap);
+
+/* Console and boot panel sink for klog_emit(). */
+void klog_output(const char *line);
 
 /* Seed the ring from the boot stage's shared-memory log. Call once, right
  * after shared_mem_kernel_init() and before the first kputs(). */

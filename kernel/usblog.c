@@ -306,6 +306,7 @@ static int disk_gap_ok(blkdev_t *d) {
 
  * devices by design, so the backend hook is called directly. */
 void usblog_init(void) {
+  if (!CONFIG_NOVUS_LOG_DEBUG) return;
   UINTN i;
   UINTN n = blkdev_count();
 

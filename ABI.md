@@ -62,7 +62,7 @@
 | 41 | `pe32_exec` | 从 VFS 执行 PE32 镜像 |
 | 54 | `link(old, new)` | 在同一可写 NovusFS 卷上给普通文件创建硬链接；不支持符号链接 |
 | 60 | `exit` | 退出进程 |
-| 61 | `dmesg` | 读内核日志 |
+| 61 | `dmesg(out, len, previous, 0)` | 需要 `UID_CAP_DIAG`；`previous=0` 读取本次启动，`1` 读取上次成功归档；缓冲区包含 NUL，最多 32769 字节，返回正文长度 |
 | 62 | `lseek` | 设置文件读写位置 |
 | 63 | `ps` | 枚举进程 |
 | 64 | `mmap(len, prot)` | 匿名零页映射。READ=1，READ\|WRITE=3，最大 16 MiB |

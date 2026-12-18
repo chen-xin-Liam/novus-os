@@ -766,9 +766,7 @@ void mm_init(UINT64 ram_top_bytes, UINT64 mmap_addr, UINT64 map_size,
     MM_INVALIDATE(0);
   }
 
-  kputs("[MM] paging enabled, CR3=");
-  kputs_hex(mm_get_cr3());
-  kputs("\n");
+  kputs("[MM] paging enabled\n");
 
   mm_log_stage("pat", t_pat);
   mm_log_stage("identity", t_ident);

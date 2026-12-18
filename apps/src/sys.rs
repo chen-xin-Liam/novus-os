@@ -130,8 +130,8 @@ pub fn write(bytes: &[u8]) -> i64 {
     call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
 }
 
-pub fn dmesg(buf: &mut [u8]) -> i64 {
-    call(61, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
+pub fn dmesg(buf: &mut [u8], previous: bool) -> i64 {
+    call(61, buf.as_mut_ptr() as u64, buf.len() as u64, previous as u64, 0)
 }
 
 pub const PROCESS_MAX: usize = 10;

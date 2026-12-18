@@ -19,7 +19,7 @@ void kmain(UINT64 memmap_addr, UINT64 memmap_size, UINT64 desc_size);
  * arguments unchanged. Never returns. */
 void kernel_entry(UINT64 memmap_addr, UINT64 memmap_size, UINT64 desc_size);
 
-/* Unified kernel-stage output: mirrors text to VGA and COM1. */
+/* Legacy debug-only trace fragments; use klog_emit for reviewed diagnostics. */
 void kputs(const char *s);
 void kputs_dec(UINT64 v);
 void kputs_hex(UINT64 v);

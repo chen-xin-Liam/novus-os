@@ -23,6 +23,7 @@
 #include "kernel.h"
 #include "bsod.h"
 #include "irq.h"
+#include "klog.h"
 
 #define PMM_PAGE_SIZE    4096ULL
 #define PMM_BITMAP_BYTES 2097152ULL                  /* 2 MiB in .bss        */
@@ -283,9 +284,7 @@ void pmm_free_page(void *phys) {
      * wrong address space. Say so instead of swallowing it. */
     pmm_double_free++;
     if (pmm_double_free <= 8u) {
-      kputs("[PMM] WARN double free of ");
-      kputs_hex((UINT64)(UINTN)phys);
-      kputs("\n");
+      kputs("[PMM] WARN double free detected\n");
     } else if (pmm_double_free == 9u) {
       kputs("[PMM] WARN further double frees suppressed\n");
     }
@@ -328,20 +327,11 @@ UINT64 pmm_ram_top(void) {
 /* ------------------------------------------------------------------ */
 
 VOID novus_rs_panic_hook(const UINT8 *msg, UINT64 len) {
-  char   buf[65];
-  UINT64 i;
-
-  if (len > 64) {
-    len = 64; /* message bytes are raw, not NUL-terminated */
-  }
-  for (i = 0; i < len; i++) {
-    buf[i] = (char)msg[i];
-  }
-  buf[len] = '\0';
-
-  kputs("[PANIC] novuslib-rs: ");
-  kputs(buf);
-  kputs("\n");
+  /* Preserve the Rust FFI signature without reading its free-form message. */
+  (void)msg;
+  (void)len;
+  (void)irq_save();
+  klog_emit(KLOG_EMERG, "[PANIC] novuslib-rs");
   bsod_manual(BSOD_BC_BAD_POOL);
 }
 

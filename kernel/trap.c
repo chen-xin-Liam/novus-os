@@ -8,8 +8,8 @@
  *
  * A fault raised in ring 3 kills that task and nothing else (README part
  * 9: a buggy program shows an error and the system keeps running). A
- * fault in ring 0 is a kernel bug; it is reported with enough state to
- * find it and the machine is halted rather than left corrupt.
+ * fault in ring 0 is a kernel bug; the stop report carries only the
+ * exception class and error code before the machine halts.
  */
 
 #include "kernel.h"
@@ -54,6 +54,7 @@
  * only the way an application reaches them. */
 #include "panic.h"
 #include "klog.h"
+#include "klog_store.h"
 #include "clock.h"
 #include "signal.h"
 #include "irqctx.h"
@@ -61,7 +62,6 @@
 #if CONFIG_NOVUS_SMEP_SMAP
 #include "cpu.h"
 #endif
-#include "nksym.h"
 
 /* FS_PATH_MAX and FS_IO_MAX are part of the svc ABI and live in svc.h. */
 #define FS_FD_BASE 3u
@@ -153,6 +153,16 @@ static int user_read_byte(UINT64 cr3, UINT64 va, UINT8 *out) {
   return 0;
 }
 
+/* User output is not a trusted kernel record. Keep it off both log rings. */
+static void sys_write_serial(const char *buf) {
+  UINT64 flags = irq_save();
+
+  serial_puts("[USER] ");
+  serial_puts(buf);
+  serial_puts("\n");
+  irq_restore(flags);
+}
+
 static void sys_write(trap_frame_t *f) {
   UINT64 cr3 = (sched_current() != 0) ? sched_current()->cr3 : 0;
   UINT64 len = f->rdx;
@@ -171,18 +181,14 @@ static void sys_write(trap_frame_t *f) {
 
     if (user_read_byte(cr3, f->rsi + i, &b) != 0) {
       buf[i] = '\0';
-      kputs("[USER] ");
-      kputs(buf);
-      kputs("\n[TRAP] sys_write: user buffer ended early\n");
+      sys_write_serial(buf);
       f->rax = (UINT64)-1;
       return;
     }
     buf[i] = (char)b;
   }
   buf[len] = '\0';
-  kputs("[USER] ");
-  kputs(buf);
-  kputs("\n");
+  sys_write_serial(buf);
   f->rax = len;
 }
 
@@ -1318,16 +1324,9 @@ static void sys_https_call_body(trap_frame_t *f) {
   dport = (UINT16)(req.port != 0u ? req.port
                                   : (plain ? NET_HTTP_PORT_PLAIN
                                            : NET_HTTP_PORT_TLS));
-  /* One line per request on the serial console: the browser's only failure
-   * message is a generic "connection failed", so the transport has to say
-   * which half broke - scheme, host, port, or the exchange itself. */
-  kputs("[HTTP] "); kputs(plain ? "http " : "https "); kputs(req.host);
-  kputs(" path="); kputs(req.path); kputs(" port="); kputs_dec(dport);
-  kputs(" ip="); kputs_hex(ip);
-  if (req.cookie[0] != 0) {
-    kputs(" cookie="); kputs_dec(bounded_strlen(req.cookie, sizeof(req.cookie)));
-  }
-  kputs("\n");
+  /* Report the transport stage, not caller-controlled URLs or credentials. */
+  klog_emit(KLOG_DEBUG, plain ? "[HTTP] sending HTTP request"
+                              : "[HTTP] sending HTTPS request");
   if (plain) {
     rc = http_get_ex(ip, dport, req.host, req.path, req.cookie, g_https_buf, cap);
   } else {
@@ -1371,8 +1370,8 @@ static void sys_https_call(trap_frame_t *f) {
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
- * This is deliberately separate from SYS_WRITE, whose output is a prefixed
- * kernel log line, not an application's stdout. */
+ * Unlike SYS_WRITE's prefixed serial output, this also drives the on-screen
+ * console. Neither syscall writes trusted kernel log records. */
 static void sys_console(trap_frame_t *f) {
   UINT64 cr3 = (sched_current() != 0) ? sched_current()->cr3 : 0;
   UINT64 op = f->rdi;
@@ -1449,14 +1448,19 @@ static void sys_console(trap_frame_t *f) {
  * nothing else in the kernel needs to know its number. */
 static void sys_dmesg(trap_frame_t *f) {
   task_t *t = sched_current();
-  char buf[KLOG_CAP + 1u];
+  char buf[KLOG_SNAPSHOT_CAP];
   UINT32 n;
 
   if (t == NULL || f->rdi == 0u || f->rsi == 0u || f->rsi > sizeof(buf)) {
     f->rax = (UINT64)-1;
     return;
   }
-  n = klog_snapshot(buf, (UINT32)f->rsi);
+  if (f->rdx > 1u || f->r10 != 0u) {
+    f->rax = (UINT64)(INT64)SVC_EINVAL;
+    return;
+  }
+  n = f->rdx != 0u ? klog_store_previous(buf, (UINT32)f->rsi)
+                   : klog_public_snapshot(buf, (UINT32)f->rsi);
   f->rax = user_copy(t->cr3, f->rdi, buf, n + 1u, 1) == 0
                ? n : (UINT64)-1;
 }
@@ -1861,9 +1865,7 @@ static void syscall_dispatch(trap_frame_t *f) {
       (UINT32)f->rax != SYS_WIN32 && (UINT32)f->rax != SYS_EXIT) {
     if (g_abi_denials < 8u) {
       g_abi_denials++;
-      kputs("[TRAP] win32 ABI denied syscall ");
-      kputs_hex(f->rax);
-      kputs("\n");
+      klog_emit(KLOG_DEBUG, "[TRAP] win32 ABI denied syscall");
     }
     f->rax = (UINT64)SVC_EACCES;
     return;
@@ -1876,9 +1878,7 @@ static void syscall_dispatch(trap_frame_t *f) {
   if (svc_is_transport((UINT32)f->rax) == 0) {
     if (g_unknown_calls < 8u) {
       g_unknown_calls++;
-      kputs("[TRAP] service operation on the trap path, refused: ");
-      kputs_hex(f->rax);
-      kputs("\n");
+      klog_emit(KLOG_DEBUG, "[TRAP] service operation on the trap path, refused");
     }
     f->rax = (UINT64)SVC_EINVAL;
     return;
@@ -1900,80 +1900,57 @@ static void syscall_dispatch(trap_frame_t *f) {
   }
   if (g_unknown_calls < 8u) {
     g_unknown_calls++;
-    kputs("[TRAP] unknown syscall ");
-    kputs_hex(f->rax);
-    kputs("\n");
+    klog_emit(KLOG_DEBUG, "[TRAP] unknown syscall");
   }
   f->rax = (UINT64)SVC_ENOSYS;
 }
 
-/* B-55: a ring-0 fault ends in the blue screen, with the numbers a reader
- * needs to say which fault it was. The log gets the same line as before; the
- * screen gets a stop code and the three registers that identify the fault. */
-static void kernel_fault_stop(const char *name, UINT64 err, UINT64 rip,
-                              UINT64 cr2, int have_cr2) {
-  char   buf[192];
-  UINT32 n = 0u;
-  UINT64 vals[3];
-  static const char *keys[3] = {"err=", "rip=", "cr2="};
-  UINT32 k;
+/* Only the fixed exception name, vector and architectural error code are
+ * public. Do not hand a raw trap frame to a sink. */
+static void trap_log_exception(int user, UINT32 vector, UINT64 errcode) {
+  static const char hex[] = "0123456789ABCDEF";
+  static UINT32 user_faults;
+  const char *prefix;
+  const char *name = trap_name(vector);
+  char fields[] = " vector=0x00000000 err=0x0000000000000000";
+  char message[128];
+  UINTN n, len;
   UINT32 i;
 
-  /* First line names the fault; the screen already knows the machine
-   * stopped, what it needs is which exception it was. */
-  for (i = 0u; name != 0 && name[i] != '\0' && i < 64u; i++) {
-    buf[n++] = name[i];
-  }
-  if (n + 2u < sizeof(buf)) {
-    buf[n++] = '\n';
-  }
+  if (user) {
+    /* A process must not be able to flood public logs by repeatedly dying. */
+    UINT32 count = __atomic_load_n(&user_faults, __ATOMIC_RELAXED);
 
-  {
-    UINT64 offset;
-    const char *sym = nksym_nearest(rip, &offset);
-    const char *prefix = "at ";
-    for (i = 0u; prefix[i] != '\0'; i++) buf[n++] = prefix[i];
-    if (sym == NULL) {
-      buf[n++] = '?';
-    } else {
-      UINT32 digits = 1u;
-      for (i = 0u; sym[i] != '\0' && i < 40u; i++) buf[n++] = sym[i];
-      buf[n++] = '+';
-      buf[n++] = '0';
-      buf[n++] = 'x';
-      while ((offset >> (digits * 4u)) != 0u && digits < 15u) digits++;
-      while (digits > 0u) {
-        UINT32 digit = (UINT32)((offset >> (--digits * 4u)) & 0xFu);
-        buf[n++] = "0123456789abcdef"[digit];
-      }
+    do {
+      if (count >= 9u) return;
+    } while (!__atomic_compare_exchange_n(&user_faults, &count, count + 1u,
+                                           0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    if (count == 8u) {
+      klog_emit(KLOG_WARN, "[TRAP] further user faults suppressed");
+      return;
     }
-    buf[n++] = '\n';
   }
 
-  vals[0] = err;
-  vals[1] = rip;
-  vals[2] = cr2;
-  for (k = 0u; k < ((have_cr2 != 0) ? 3u : 2u); k++) {
-    UINT64 v = vals[k];
-
-    for (i = 0u; keys[k][i] != '\0' && n + 2u < sizeof(buf); i++) {
-      buf[n++] = keys[k][i];
-    }
-    if (n + 3u < sizeof(buf)) {
-      buf[n++] = '0';
-      buf[n++] = 'x';
-    }
-    for (i = 16u; i > 0u && n + 2u < sizeof(buf); i--) {
-      UINT32 d = (UINT32)((v >> ((i - 1u) * 4u)) & 0xFu);
-
-      buf[n++] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
-    }
-    if (k + 1u < ((have_cr2 != 0) ? 3u : 2u) && n + 2u < sizeof(buf)) {
-      buf[n++] = ' ';
-    }
+  for (i = 0u; i < 8u; i++) {
+    fields[sizeof(" vector=0x") - 1u + i] = hex[(vector >> (28u - i * 4u)) & 0xFu];
   }
-  buf[n] = '\0';
-  kpanic("KERNEL_FAULT", buf);
+  for (i = 0u; i < 16u; i++) {
+    fields[sizeof(fields) - 17u + i] = hex[(errcode >> (60u - i * 4u)) & 0xFu];
+  }
+  prefix = user ? "[TRAP] fault in user code: task terminated, kernel continues: "
+                : "[TRAP] kernel fault: ";
+  n = bounded_strlen(prefix, sizeof(message));
+  len = bounded_strlen(name, sizeof(message) - n - sizeof(fields));
+  memcpy(message, prefix, n);
+  memcpy(message + n, name, len);
+  memcpy(message + n + len, fields, sizeof(fields));
+  klog_emit(user ? KLOG_WARN : KLOG_EMERG, message);
+}
+
+static void kernel_fault_stop(UINT32 vector, UINT64 errcode) {
+  kpanic_mark_raised();
+  trap_log_exception(0, vector, errcode);
+  bsod_fault(vector, errcode);
 }
 
 _Static_assert(offsetof(trap_frame_t, r15) == 0 &&
@@ -1988,59 +1965,25 @@ _Static_assert(offsetof(trap_frame_t, r15) == 0 &&
                sizeof(trap_frame_t) == 176, "trap.S frame layout");
 
 static void trap_exception(trap_frame_t *f) {
-  const char *nm = trap_name(f->vector);
-  UINT64 cr2 = 0;
+  if ((f->cs & 3u) == 3u) {
+    if (f->vector == 14u) {
+      UINT64 cr2;
+      task_t *t;
 
-  if (f->vector == 14u) {
-    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-  }
-
-  kputs("[TRAP] ");
-  kputs(nm);
-  kputs(" err=");
-  kputs_hex(f->errcode);
-  kputs(" rip=");
-  kputs_hex(f->rip);
-  kputs(" cs=");
-  kputs_hex(f->cs);
-  kputs(" rsp=");
-  kputs_hex(f->rsp);
-  if (f->vector == 14u) {
-    /* Which address faulted, not only where the instruction was: the error
-     * code says read or write, CR2 says what was touched. A fault inside a
-     * pixel copy is meaningless without it. */
-    kputs(" cr2=");
-    kputs_hex(cr2);
-    kputs("\n");
-
-    if ((f->cs & 3u) == 3u) {
-      task_t *t = sched_current();
-
-      /* A signal handler returns to an address that is deliberately
-       * never mapped. The fault it causes is the signal return: the
-       * interrupted frame is restored into this one and the task goes
-       * on exactly where the signal delivered it. */
+      __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+      t = sched_current();
+      /* A signal handler returns to an intentionally unmapped address.
+       * That fault restores the interrupted frame and is not a crash. */
       if (t != NULL && signal_trampoline_fault(&t->sig, f, cr2)) {
         return;
       }
-      kputs("[TRAP] fault in user code: task terminated, kernel continues\n");
-      sched_exit_current(-1);
-      return;
     }
-    kputs("[TRAP] kernel fault: stopping on the blue screen\n");
-    kernel_fault_stop(nm, f->errcode, f->rip, cr2, 1);
-    return;
-  }
-  kputs("\n");
-
-  if ((f->cs & 3u) == 3u) {
-    kputs("[TRAP] fault in user code: task terminated, kernel continues\n");
+    trap_log_exception(1, (UINT32)f->vector, f->errcode);
     sched_exit_current(-1);
     return;
   }
-  kputs("[TRAP] kernel fault: stopping the machine\n");
-  /* The A-core stop path owns the glass directly; it never returns. */
-  bsod_fault(f);
+
+  kernel_fault_stop((UINT32)f->vector, f->errcode);
 }
 
 UINT64 trap_dispatch(trap_frame_t *f) {

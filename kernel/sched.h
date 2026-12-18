@@ -182,6 +182,12 @@ void sched_start(void) __attribute__((noreturn));
  * the frame to resume (the same one, or another task's). */
 UINT64 sched_switch_frame(UINT64 current_frame);
 
+/* BSP task context only: keep device IRQs enabled while excluding task
+ * switches during non-reentrant kernel I/O. Do not block or yield here. */
+void sched_preempt_disable(void);
+void sched_preempt_enable(void);
+void sched_log_checkpoint(int force);
+
 /* Timer tick: charge the slice, ask for a switch when it runs out. */
 void sched_tick(void);
 

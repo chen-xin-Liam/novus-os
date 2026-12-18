@@ -298,6 +298,20 @@ int main(void) {
     CHECK(vfs_lookup_path(view, names[i]) == 0);
   }
 
+  CHECK(vfs_mkdir_path(view, "/Novus/logs/boot") == 0);
+  {
+    UINT32 dir = vfs_lookup_path(view, "/Novus/logs/boot");
+    UINT32 slot = novusfs_creat(&fs, dir, "kernel.0");
+    CHECK(dir != 0u && slot != 0u);
+    CHECK(view->lookup(view, dir, "kernel.0") == 0u);
+    CHECK(view->creat(view, dir, "kernel.1") == 0u);
+    CHECK(view->unlink(view, dir, "kernel.0") != 0);
+    CHECK(view->rename(view, dir, "kernel.0", dir, "other") != 0);
+    CHECK(view->link(view, ino, dir, "kernel.1") != 0);
+    CHECK(novusfs_dir_lookup(&fs, dir, "kernel.0") == slot);
+    CHECK(vfs_write_file(view, "/kernel.0", "X", 1) == 0);
+  }
+
   CHECK(bad_device_calls == 0u);
   fprintf(stderr, "[VFSLONGPATH-TEST] %u checks, %u failures\n", checks,
           failures);

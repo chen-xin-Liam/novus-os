@@ -212,10 +212,22 @@ isr_common:
     fxsave64 (%rdx)
 1:
     cld                        /* C ABI requires DF clear; iretq restores it */
+    movq    %rsp, %rbx          /* original frame; preserved by the C ABI */
     movq    %rsp, %rcx          /* frame * (MS x64 ABI: first arg in RCX) */
     andq    $-16, %rsp
-    subq    $32, %rsp           /* shadow space */
+    subq    $544, %rsp          /* shadow space plus aligned FXSAVE area */
+    /* A timer can interrupt IRQ-enabled kernel I/O. Unlike a user frame,
+     * its SIMD state belongs to the suspended kernel code, not the task's
+     * user FXSAVE buffer. Preserve it locally across the C handler. */
+    testb   $3, 144(%rbx)
+    jnz     2f
+    fxsave64 32(%rsp)
+2:
     call    trap_dispatch
+    testb   $3, 144(%rbx)
+    jnz     3f
+    fxrstor64 32(%rsp)
+3:
     movq    %rax, %rsp          /* the frame to resume, possibly another task */
     testb   $3, 144(%rsp)
     jz      1f
