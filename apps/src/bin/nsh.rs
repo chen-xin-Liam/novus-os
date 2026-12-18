@@ -1325,6 +1325,10 @@ fn console_mode() -> ! {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     #[cfg(feature = "fileio-selftest")]
+    if !shell::cmds::run_hwinfo_selftest() {
+        sys::exit(1);
+    }
+    #[cfg(feature = "fileio-selftest")]
     if !shell::cmds::run_iotest() {
         sys::exit(1);
     }

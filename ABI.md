@@ -74,6 +74,7 @@
 | 67 | `wait(pid)` | 等待指定 fork 子进程并消费其状态，返回零扩展的 32 位退出码；负值表示错误 |
 | 68 | `tz(op, hours)` | 0 查询（hours=0），1 设置（hours=0 或 8） |
 | 69 | `localtime(out, len)` | 8 字节本地日历，依次为 u16 年、u8 月日时分秒及星期（周日为 0） |
+| 82 | `hwcap(out, len)` | 需要 `UID_CAP_DIAG`；返回 153 行 `id\|group\|status\|name\|note` 文本，缓冲区上限 24577 字节；状态为 missing/detected/partial/supported/unevaluated |
 | 72–73 | `readv/writev(fd, iov, count, 0)` | 最多 16 个 `{u64 base, u64 len}`，按向量顺序传输 |
 | 74–75 | `ftruncate(fd, size)` / `rmdir(path)` | NovusFS 任意长度调整；`rmdir` 对非空目录返回 `SVC_ENOTEMPTY` |
 | 76–78 | `ioctl(fd, cmd, arg)` / `fstat(fd, out)` / `truncate(path, size)` | 未知 `ioctl` 返回 `SVC_ENOTTY`；`fstat` 沿用 `stat` 的 16 字节大小和类型结构 |

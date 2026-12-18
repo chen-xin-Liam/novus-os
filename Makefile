@@ -118,6 +118,8 @@ SRC := arch/x86_64/boot/main.c \
        kernel/fbcon.c \
        kernel/klog.c \
        kernel/klog_store.c \
+       kernel/hwcap.c \
+       kernel/hwcap_probe.c \
        kernel/vga.c \
        kernel/serial.c \
        kernel/panic.c \
