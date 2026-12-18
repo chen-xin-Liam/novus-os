@@ -6,6 +6,7 @@
  * accumulated prefix is a registered mount. The cost is O(depth * 8).
  */
 #include "vfs_mount.h"
+#include "../kernel/errno.h"
 
 static vfs_mount_t g_mounts[VFS_MOUNT_MAX];
 
@@ -325,57 +326,8 @@ static int path_is_system(const char *p) {
   return (p[i] == '\0' || p[i] == '/') ? 1 : 0;
 }
 
-int vfs_mount_unlink_path(const char *path) {
-  char            copy[VFS_PATH_MAX];
-  vfs_fs_t       *fs;
-  UINT32          parent;
-  UINT32          ino;
-  char           *leaf;
-  UINT64          size = 0;
-  UINT16          mode = 0;
-  UINT32          entries = 0u;
-
-  if (path == NULL) {
-    return -1;
-  }
-  if (canon_path(copy, sizeof(copy), path) != 0) {
-    return -1;
-  }
-  if (vfs_mount_find_path(copy) != NULL || path_is_system(copy)) {
-    return -1;
-  }
-  if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
-      fs->readonly != 0u) {
-    return -1;
-  }
-  /* A leaf of "." or ".." names an entry of the directory itself. NovusFS
-   * keeps both on disk, so this used to clear the record and return success:
-   * `rmdir /d/..` removed /d's parent link (its next move then failed in the
-   * back end with "no .. anywhere") and `rmdir /d/.` reported deleting
-   * something it only damaged. See vfs_name_is_dot(). */
-  if (vfs_name_is_dot(leaf)) {
-    kputs("[VFS] unlink_path: refusing \".\" or \"..\": ");
-    kputs(path);
-    kputs("\n");
-    return -1;
-  }
-  ino = fs->lookup(fs, parent, leaf);
-  if (ino == 0u || fs->stat(fs, ino, &size, &mode) != 0) {
-    return -1;
-  }
-  if (mode == VFS_MODE_DIR) {
-    /* Count through the shared filter: back ends that report "." and ".."
-     * would otherwise make every empty directory look non-empty and no
-     * `rmdir` / `rm -r` could ever finish at the bottom of a tree. */
-    if (vfs_dir_entry_count(fs, ino, &entries) != 0 || entries != 0u) {
-      return -1;
-    }
-  }
-  return fs->unlink(fs, parent, leaf);
-}
-
-/* Do not let a hard link alias the protected tree through dot entries. */
-static int link_path_clean(const char *p) {
+/* Mutating through dot-dot can bypass the system-tree and mount guards. */
+static int mutation_path_clean(const char *p) {
   while (*p) {
     const char *first = ++p;
     while (*p && *p != '/') p++;
@@ -385,6 +337,39 @@ static int link_path_clean(const char *p) {
   return 1;
 }
 
+static int vfs_mount_remove_path(const char *path, int directory_only) {
+  char copy[VFS_PATH_MAX];
+  vfs_fs_t *fs;
+  UINT32 parent, ino, entries = 0u;
+  UINT16 mode = 0;
+  char *leaf;
+
+  if (canon_path(copy, sizeof(copy), path) != 0 || !mutation_path_clean(copy))
+    return SVC_EINVAL;
+  if (vfs_mount_find_path(copy) != NULL) return SVC_EBUSY;
+  if (path_is_system(copy)) return SVC_EACCES;
+  if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0) return SVC_ENOENT;
+  if (fs->readonly) return SVC_EROFS;
+  if (fs->unlink == NULL) return SVC_ENOTSUP;
+  ino = fs->lookup(fs, parent, leaf);
+  if (ino == 0u) return SVC_ENOENT;
+  if (fs->stat(fs, ino, NULL, &mode) != 0) return SVC_EIO;
+  if (directory_only && mode != VFS_MODE_DIR) return SVC_ENOTDIR;
+  if (mode == VFS_MODE_DIR) {
+    if (vfs_dir_entry_count(fs, ino, &entries) != 0) return SVC_EIO;
+    if (entries != 0u) return SVC_ENOTEMPTY;
+  }
+  return fs->unlink(fs, parent, leaf) == 0 ? 0 : SVC_EIO;
+}
+
+int vfs_mount_unlink_path(const char *path) {
+  return vfs_mount_remove_path(path, 0) == 0 ? 0 : -1;
+}
+
+int vfs_mount_rmdir_path(const char *path) {
+  return vfs_mount_remove_path(path, 1);
+}
+
 int vfs_mount_link_path(const char *from, const char *to) {
   char src_path[VFS_PATH_MAX], dst_path[VFS_PATH_MAX], *leaf;
   vfs_fs_t *src = NULL, *dst = NULL;
@@ -392,7 +377,7 @@ int vfs_mount_link_path(const char *from, const char *to) {
 
   if (canon_path(src_path, sizeof(src_path), from) != 0 ||
       canon_path(dst_path, sizeof(dst_path), to) != 0 ||
-      !link_path_clean(src_path) || !link_path_clean(dst_path) ||
+      !mutation_path_clean(src_path) || !mutation_path_clean(dst_path) ||
       path_is_system(src_path) || path_is_system(dst_path) ||
       vfs_mount_find_path(dst_path) != NULL) return -1;
   ino = vfs_resolve_path(src_path, &src);
@@ -419,7 +404,8 @@ int vfs_mount_rename_path(const char *old_path, const char *new_path) {
       canon_path(nc, sizeof(nc), new_path) != 0) {
     return -1;
   }
-  if (path_is_system(oc) || path_is_system(nc) ||
+  if (!mutation_path_clean(oc) || !mutation_path_clean(nc) ||
+      path_is_system(oc) || path_is_system(nc) ||
       vfs_mount_find_path(oc) != NULL || vfs_mount_find_path(nc) != NULL) {
     return -1;
   }

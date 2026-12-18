@@ -85,7 +85,7 @@ def main() -> int:
     sys_values = list(defines[k] for k in defines if k.startswith("SYS_"))
     check(
         "0032-svc-op-max",
-        op_max == 71,
+        op_max == 81,
         f"SVC_OP_MAX={op_max}",
     )
     check(
@@ -143,7 +143,7 @@ def main() -> int:
     reserved_rows = set(rows) - set(callable_rows)
     check(
         "0032-reserved-slots-explicit",
-        reserved_rows == {0, 39, 55, 56, 57, 58},
+        reserved_rows == {0, 39},
         f"reserved={sorted(reserved_rows)}",
     )
     no_hole_checks = 0

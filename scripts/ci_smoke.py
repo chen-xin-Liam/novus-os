@@ -35,7 +35,7 @@ REQUIRED = (
 FATAL = re.compile(
     r"\[FATAL\]|\[TRAP\] kernel fault|\[ND\] FAIL:|\[HALT\] panic|"
     r"\[BSOD\] \*\*\* STOP:|\[HALT\] System halted\.|"
-    r"selftest(?:\s*:\s*|\s+)FAIL\b|app launch failed"
+    r"selftest(?:\s*:\s*|\s+)FAIL\b|app launch failed|\[iotest\] FAIL"
 )
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # configs/host_paths.sh and host_paths.mk export these; the literal paths
@@ -134,7 +134,12 @@ def main() -> int:
     parser.add_argument("--ovmf-code", default=os.environ.get("OVMF_CODE"))
     parser.add_argument("--ovmf-vars", default=os.environ.get("OVMF_VARS"))
     parser.add_argument("--output", default=str(ROOT / "out" / "ci" / "smoke"))
+    parser.add_argument("--require-marker", action="append", default=[],
+                        help="additional literal guest marker required for PASS")
     args = parser.parse_args()
+    if any(not marker or len(marker) > SERIAL_OVERLAP // 2 for marker in args.require_marker):
+        parser.error("extra markers must be nonempty and fit within the serial overlap")
+    required = tuple(dict.fromkeys((*REQUIRED, *args.require_marker)))
 
     if args.timeout < 10 or args.timeout > MAX_TIMEOUT:
         parser.error(f"--timeout must be between 10 and {MAX_TIMEOUT} seconds")
@@ -200,7 +205,7 @@ def main() -> int:
                 with serial.open("rb") as stream:
                     offset, tail, window, drained = read_serial(stream, offset, tail)
 
-                for marker in REQUIRED:
+                for marker in required:
                     if marker not in marker_times and marker in window:
                         marker_times[marker] = round(time.monotonic() - started, 2)
                         print(f"  marker: {marker} (+{marker_times[marker]}s)", flush=True)
@@ -214,7 +219,7 @@ def main() -> int:
                     break
                 if not drained:
                     continue  # Inspect pending serial data before the settle check.
-                if len(marker_times) == len(REQUIRED):
+                if len(marker_times) == len(required):
                     if ready_since is None:
                         ready_since = time.monotonic()
                     elif time.monotonic() - ready_since >= args.settle:
@@ -222,7 +227,7 @@ def main() -> int:
                         break
                 time.sleep(0.25)
             else:
-                missing = [marker for marker in REQUIRED if marker not in marker_times]
+                missing = [marker for marker in required if marker not in marker_times]
                 reason = "timeout after {}s; missing: {}".format(
                     args.timeout, ", ".join(missing) if missing else "settle"
                 )

@@ -52,6 +52,13 @@ typedef int64_t INT64;
 #define SVC_A_FIXED_OUT  10u /* a = write buffer, max_len bytes         */
 #define SVC_A_OUT_B_FIXED 11u /* b = write buffer, max_len bytes        */
 
+#define SVC_A_CSTR       12u /* a = bounded NUL string, handler scans */
+#define SVC_A_CSTR_PAIR  13u /* a/b = two bounded NUL strings       */
+#define SVC_A_OPENAT     14u /* b = path, d = length including NUL   */
+#define SVC_A_READ_IO    15u /* b/c = output; c capped to max_len    */
+#define SVC_A_WRITE_IO   16u /* b/c = input; c capped to max_len     */
+#define SVC_A_IOV        17u /* b = iovec array, c = entry count     */
+
 /** Ask whether `va` carries (P|U), and (P|U|W) when `write` is set. */
 typedef int (*svc_perm_fn)(UINT64 va, int write, void *ctx);
 
@@ -105,6 +112,23 @@ static inline int svc_args_ok(UINT32 kind, UINT64 a, UINT64 b, UINT64 c,
     return SVC_ENOSYS;
   case SVC_A_OPAQUE:
     return SVC_OK;
+  case SVC_A_CSTR:
+  case SVC_A_CSTR_PAIR:
+    if (!svc_ptr_ok(a, 1u, 0, perm, ctx) ||
+        (kind == SVC_A_CSTR_PAIR && !svc_ptr_ok(b, 1u, 0, perm, ctx)))
+      return SVC_EFAULT;
+    return SVC_OK;
+  case SVC_A_OPENAT:
+    if (d < 2u) return SVC_EINVAL;
+    if (d > max_len) return SVC_ENAMETOOLONG;
+    return svc_ptr_ok(b, d, 0, perm, ctx) ? SVC_OK : SVC_EFAULT;
+  case SVC_A_READ_IO:
+  case SVC_A_WRITE_IO:
+    if (c > max_len) c = max_len;
+    return svc_ptr_ok(b, c, kind == SVC_A_READ_IO, perm, ctx) ? SVC_OK : SVC_EFAULT;
+  case SVC_A_IOV:
+    if (c > max_len) return SVC_EINVAL;
+    return svc_ptr_ok(b, c * 16u, 0, perm, ctx) ? SVC_OK : SVC_EFAULT;
   case SVC_A_PATH:
     if (a == 0u || b == 0u || !svc_len_ok(b, 1u, max_len)) return SVC_ERANGE;
     return svc_ptr_ok(a, b, 0, perm, ctx) ? SVC_OK : SVC_EFAULT;

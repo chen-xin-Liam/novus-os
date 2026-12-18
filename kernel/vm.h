@@ -40,7 +40,7 @@
  * the object owner, so an app exit cannot pull the buffer out from under the
  * compositor that maps the same handle. */
 #define VM_PROT_SHARED 0x10u
-#define VM_PROT_ANON   0x20u /* owned by the anonymous arena */
+#define VM_PROT_ANON   0x20u /* private and non-executable, in the anonymous arena */
 #define VM_ANON_MAX_LEN (16u * 1024u * 1024u)
 #define VM_ANON_BASE 0x0000200000000000ULL
 #define VM_ANON_WINDOW (2u * VM_ANON_MAX_LEN)
@@ -77,8 +77,9 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot);
  * and is not counted. */
 UINT32 vm_duplicate_map_count(void);
 
-/* READ=1 and READ|WRITE=3; lengths round up to pages.
- * The anonymous arena can hold up to VM_ANON_MAX_LEN bytes. */
+/* Private, zero-filled pages. READ=1 and READ|WRITE=3; lengths round up
+ * to pages. The arena holds up to VM_ANON_MAX_LEN bytes. On failure no
+ * new mapping remains; unmap checks the entire range before releasing it. */
 INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot);
 int vm_anon_unmap(vm_space_t *sp, UINT64 addr, UINT64 len);
 

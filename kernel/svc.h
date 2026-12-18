@@ -35,13 +35,16 @@
  * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
  * is not an operation has an explicit reserved row rather than being a hole
  * the dispatcher might mistake for a valid one. */
-#define SVC_OP_MAX 71u
+#define SVC_OP_MAX 81u
 
 /* Argument ceilings shared by the FS handlers and the service validator.
  * They used to be private #defines in trap.c; keeping them here makes the
  * registry's max_len fields and the handlers read the same source. */
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX   4096u
+#define FS_IOV_MAX  16u
+#define FS_DIRENT_BYTES 68u
+#define FS_STAT_BYTES   16u
 
 /* Service operation numbers. These are the numbers the applications used
  * as syscall numbers; the transport they travel on changed, the numbers
@@ -105,6 +108,16 @@
 #define SYS_FONT_TABLE       70u
 /* Total/free bytes of the volume holding a path; see user_space_t. */
 #define SYS_STATFS           71u
+#define SYS_READV            72u
+#define SYS_WRITEV           73u
+#define SYS_FTRUNCATE        74u
+#define SYS_RMDIR            75u
+#define SYS_IOCTL            76u
+#define SYS_FSTAT            77u
+#define SYS_TRUNCATE         78u
+#define SYS_DUP              79u
+#define SYS_DUP2             80u
+#define SYS_FCNTL            81u
 #define SYS_EXIT             60u
 
 /* Numbers 44..59 were reserved while the diagnostics moved to 61 and the
@@ -121,7 +134,10 @@
 #define SYS_CLOCK_GETTIME    52u /* read a clock by id                     */
 #define SYS_GETTIMEOFDAY     53u /* read the wall clock                    */
 #define SYS_LINK             54u /* create a hard link on NovusFS */
-/* 55..58 stay reserved for additional filesystem operations. */
+#define SYS_OPENAT           55u
+#define SYS_PREAD            56u
+#define SYS_PWRITE           57u
+#define SYS_FSYNC            58u
 #define SYS_WORKRUN          59u /* drain the kernel work queue             */
 
 /* The port an application sends its service requests to. */

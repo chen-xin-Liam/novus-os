@@ -67,6 +67,13 @@ config NOVUS_KLOG_SELFTEST
 	  Test-only: verifies and checkpoints the log, then reboots the guest.
 	  Use exclusively with a disposable test image.
 
+config NOVUS_FILEIO_SELFTEST
+	bool "Run a Ring 3 file I/O acceptance probe from the Live image"
+	default n
+	help
+	  Launch nsh automatically in a Live session and run the native file
+	  service regression against the RAM root. Not for release builds.
+
 config NOVUS_DEBUG_SERIAL
 	bool
 	default y
