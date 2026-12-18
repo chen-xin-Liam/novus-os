@@ -58,6 +58,45 @@ static void bitmap_refused(UINT32 leader, int inode_bitmap, const char *verb) {
   kputs("\n");
 }
 
+/* Blocks a group keeps for its own metadata are never a caller's to allocate
+ * or release.
+ *
+ * Every group lays its metadata down contiguously from the group's first
+ * block: the superblock copy and the descriptor table where the sparse-super
+ * rule puts them, then (on real volumes) the resize inode's reserved GDT
+ * blocks, then the two bitmaps, then the inode table. The formatter marks that
+ * whole span used, so a correct bitmap already reads "in use" - but a corrupt
+ * extent run, a stale directory entry or a bitmap that lost a bit names one of
+ * these blocks like any other data block. The free side would clear the bit
+ * and pay the free counters for metadata that no file owned, and the allocator
+ * would then hand the inode table (or a bitmap, or the superblock itself) to
+ * the next file that grows. Both sides check the span instead of trusting the
+ * bit.
+ *
+ * The span ends at the end of the inode table, the last metadata a group owns;
+ * the blocks the formatter hands out as file data all sit behind it. */
+static int block_is_group_meta(const ext4_fs_t *fs, UINT64 blk) {
+  UINT64 itb = ((UINT64)fs->inodes_per_group * fs->inode_size +
+                fs->block_size - 1u) / fs->block_size;
+  UINT32 g;
+
+  if (fs->block_size == 0u) {
+    return 0;
+  }
+  for (g = 0; g < fs->group_count; g++) {
+    UINT64 base = (UINT64)g * fs->blocks_per_group + fs->first_data_block;
+    UINT64 end = fs->groups[g].inode_table + itb;
+
+    if (blk < base) {
+      return 0; /* groups are ordered: no later group covers it either */
+    }
+    if (blk < end) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Undo a bitmap edit whose descriptor or superblock write failed.
  *
  * The bitmap block is written first so the bit exists before the descriptor
@@ -144,6 +183,11 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
       if (blk >= fs->blocks_count) {
         break;
       }
+      /* A metadata bit that went missing does not make the block free: the
+       * span is metadata whatever the bitmap says. */
+      if (block_is_group_meta(fs, blk) != 0) {
+        continue;
+      }
       /* In a flex group the bit is shared, but the free counter it has to
        * come off belongs to the group the block actually lives in. */
       owner = flex + (UINT32)(i / fs->blocks_per_group);
@@ -203,6 +247,14 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
    * longer agrees with the bits a recount would find. Refuse the number, the
    * same way ext4_alloc_block() refuses to hand one out. */
   if (blk >= fs->blocks_count) {
+    return -1;
+  }
+  /* The superblock, the descriptor table, both bitmaps and the whole inode
+   * table are metadata: their bits are set from the moment the volume is
+   * formatted, so the "already free" guard below cannot stop a release, and
+   * clearing one turns metadata into a block the allocator will hand to the
+   * next file. Refuse the number before touching the bitmap. */
+  if (block_is_group_meta(fs, blk) != 0) {
     return -1;
   }
   if (fs->read_only != 0u) {

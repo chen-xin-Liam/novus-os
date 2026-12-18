@@ -79,6 +79,38 @@ static void list_cb(void *arg, UINT32 ino, const char *name) {
   (void)name;
 }
 
+/* Every piece of a group's metadata has to be refused by the free side, and
+ * the free count must not move. The formatter marks the whole span used, so the
+ * "already clear" guard cannot catch a release: a corrupt extent run or a
+ * crafted image that names the superblock, the descriptor table, a bitmap or
+ * the inode table passes every range check, the bit gets cleared, the free
+ * counters grow, and the next file that grows is handed the inode table (or a
+ * bitmap) and writes over it. Walks every group of the mounted volume. */
+static void check_meta_refused(ext4_fs_t *fs) {
+  UINT32 before = fs->free_blocks;
+  UINT64 itb = ((UINT64)fs->inodes_per_group * fs->inode_size +
+                fs->block_size - 1u) / fs->block_size;
+  UINT32 g;
+
+  CHECK(itb > 0u);
+  CHECK(ext4_free_block(fs, fs->first_data_block) == -1); /* superblock */
+  for (g = 0; g < fs->group_count; g++) {
+    UINT64 base = (UINT64)g * fs->blocks_per_group + fs->first_data_block;
+    UINT32 head = (UINT32)(fs->groups[g].block_bitmap - base); /* sb + gdt */
+    UINT64 k;
+
+    for (k = 0; k < head; k++) {
+      CHECK(ext4_free_block(fs, base + k) == -1);
+    }
+    CHECK(ext4_free_block(fs, fs->groups[g].block_bitmap) == -1);
+    CHECK(ext4_free_block(fs, fs->groups[g].inode_bitmap) == -1);
+    for (k = 0; k < itb; k++) {
+      CHECK(ext4_free_block(fs, fs->groups[g].inode_table + k) == -1);
+    }
+  }
+  CHECK(fs->free_blocks == before);
+}
+
 int main(void) {
   ext4_fs_t fs;
   UINT8     pattern[5000];
@@ -186,6 +218,38 @@ int main(void) {
     CHECK(fs.free_blocks == before);
   }
 
+  /* The group's own metadata is not free space: no block of it may be
+   * released, and the free counters must not move. */
+  check_meta_refused(&fs);
+
+  /* And the allocator side of the same rule: a metadata bit that went missing
+   * (a torn bitmap, a hand-edited image) must not turn the inode table into
+   * free space. Clear one of its bits, restamp the bitmap checksum so the
+   * allocator trusts the bitmap, and watch which block it hands out. */
+  {
+    UINT8 *bm = (UINT8 *)calloc(1, (size_t)fs.block_size);
+    UINT64 meta = fs.groups[0].inode_table;
+    UINT32 idx = (UINT32)(meta - fs.first_data_block);
+    UINT64 got = 0;
+
+    CHECK(bm != NULL);
+    if (bm != NULL) {
+      CHECK(ext4_blk_read(&fs, fs.groups[0].block_bitmap, bm) == 0);
+      CHECK((bm[idx / 8u] & (UINT8)(1u << (idx % 8u))) != 0u);
+      bm[idx / 8u] &= (UINT8)~(1u << (idx % 8u));
+      ext4_csum_bitmap_store(&fs, ext4_flex_leader(&fs, 0u), 0, bm);
+      CHECK(ext4_blk_write(&fs, fs.groups[0].block_bitmap, bm) == 0);
+      CHECK(ext4_alloc_block(&fs, &got) == 0);
+      if (got == meta) {
+        fprintf(stderr, "allocator handed out the inode table block %llu\n",
+                (unsigned long long)meta);
+      }
+      CHECK(got != meta);
+      CHECK(ext4_free_block(&fs, got) == 0);
+      free(bm);
+    }
+  }
+
   /* A file that really holds data: creating and deleting it has to give every
    * block back, and the inode with it. */
   {
@@ -218,6 +282,52 @@ int main(void) {
   CHECK(ext4_sync(&fs) == 0);
   ext4_unmount(&fs);
   free(g_img);
+
+  /* The same rule on a volume with more than one group. Each group keeps its
+   * own superblock copy, descriptor table, bitmaps and inode table at its own
+   * base, and the block numbers a corrupt inode names are absolute: a guard
+   * that only knew group 0, or that computed the group base without
+   * first_data_block, would let a file release group 1's inode table. */
+  {
+    ext4_fs_t fs2;
+    UINT64    bytes2 = 132u * 1024u * 1024u;
+
+    g_sectors = bytes2 / 512u;
+    g_img = (UINT8 *)calloc(1, (size_t)bytes2);
+    if (g_img == NULL) {
+      fprintf(stderr, "oom\n");
+      return 2;
+    }
+    memset(&g_dev, 0, sizeof(g_dev));
+    g_dev.name = "free-twice-2g";
+    g_dev.sector_count = g_sectors;
+    g_dev.block_size = 512u;
+    g_dev.read = img_read;
+    g_dev.write = img_write;
+
+    if (ext4_format(&fs2, &g_dev, bytes2) != 0) {
+      fprintf(stderr, "FORMAT FAILED (2 groups)\n");
+      return 1;
+    }
+    if (ext4_mount(&fs2, &g_dev) != 0) {
+      fprintf(stderr, "MOUNT FAILED (2 groups)\n");
+      return 1;
+    }
+    CHECK(fs2.group_count >= 2u);
+    check_meta_refused(&fs2);
+    /* A data block of the last group still frees: the guard rejects the
+     * metadata span, not the group. */
+    {
+      UINT64 blk = 0;
+      UINT32 before = fs2.free_blocks;
+
+      CHECK(ext4_alloc_block(&fs2, &blk) == 0);
+      CHECK(ext4_free_block(&fs2, blk) == 0);
+      CHECK(fs2.free_blocks == before);
+    }
+    ext4_unmount(&fs2);
+    free(g_img);
+  }
 
   printf("ext4 free-twice selftest: %u checks, %u failures\n", checks,
          failures);
