@@ -32,6 +32,7 @@
 #include "nuc.h"
 #include "clock.h"
 #include "irqctx.h"
+#include "panic.h"
 #include "signal.h"
 #include "workqueue.h"
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
@@ -1371,6 +1372,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * zeroed BSS as a valid reading. */
   clock_init();
   irqctx_reset();
+  (void)clock_refresh_realtime();
   workqueue_init();
   signal_init();
 #if CONFIG_NOVUS_IRQ
@@ -1394,7 +1396,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     kputs("[SCHED] WARN: init task could not be created\n");
   }
   if (nuc_create_worker() != 0) {
-    kputs("[SCHED] WARN: work-queue worker could not be created\n");
+    kpanic("WORKER_INIT", "Cannot start the timer work queue");
   }
   /* nuc_selftest(), nuc_create_spin() and nuc_nx_probe() moved to
    * boot_deferred(): they create throwaway tasks to exercise the loader, the

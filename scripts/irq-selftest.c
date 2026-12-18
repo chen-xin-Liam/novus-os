@@ -399,6 +399,52 @@ static void test_irq(void) {
   CHECK(irq_query(9u, &info) == 0 && info.count == 3u && info.unhandled == 1u);
   CHECK(irq_register(19u, IRQ_LOW | IRQ_LEVEL, counted, &calls, "again") == vector);
   CHECK(irq_register(99u, 0, counted, &calls, "invalid") == -1);
+  CHECK(irq_unregister(19u, counted, &calls) == 0);
+}
+
+static UINT32 masked;
+static void mask_device(void *ctx) { (void)ctx; masked++; }
+
+static void test_accounting(void) {
+  irq_stats_t st;
+  UINT32 calls = 0, vectors[IRQ_VECTOR_USABLE], extra, i;
+  int v = irq_register(19, 0, counted, &calls, "rate");
+  CHECK(v > 0 && irq_register(19, 0, counted, &calls, "rate") == v);
+  CHECK(irq_leak_count() == 1 && irq_handler_total() == 1);
+  CHECK(irq_delivered_total() == 2 && irq_unhandled_total() == 1);
+  for (i = 0; i < 1000000u; i++) {
+    if (i % 1000u == 0) irq_tick_account();
+    irq_dispatch((UINT32)v);
+  }
+  CHECK(calls == 1000000u && !irq_lost_total() && !irq_storm_count());
+  irq_tick_account();
+  for (i = 0; i < IRQ_STORM_RATE_WARN + 2; i++) irq_dispatch((UINT32)v);
+  CHECK(irq_storm_count() == 1 && irq_lost_total() == 2);
+  CHECK((mmio[4] & IOAPIC_MASK) && calls == 1000000u + IRQ_STORM_RATE_WARN);
+  CHECK(irq_register(19, 0, counted, &calls, "recover") == v);
+  CHECK(!(mmio[4] & IOAPIC_MASK));
+  irq_dispatch((UINT32)v);
+  CHECK(calls == 1000001u + IRQ_STORM_RATE_WARN);
+  CHECK(irq_unregister(19, counted, &calls) == 0);
+  CHECK(irq_unregister(19, counted, &calls) == -1);
+  for (i = 0; i < IRQ_VECTOR_USABLE; i++) {
+    CHECK(irq_msi_register(&vectors[i], counted, &calls, "msi") == 0);
+    CHECK(vectors[i] != 128 && vectors[i] != IRQ_SPURIOUS_VECTOR);
+  }
+  CHECK(irq_msi_register(&extra, counted, &calls, "full") == -1);
+  CHECK(!irq_stats(&st) && !st.vectors_free && st.msi_live == IRQ_VECTOR_USABLE);
+  CHECK(irq_msi_set_mask(vectors[0], mask_device) == 0);
+  for (i = 0; i < IRQ_STORM_RATE_WARN + 5; i++) irq_dispatch(vectors[0]);
+  CHECK(masked == 1 && irq_storm_count() == 2 && irq_lost_total() == 7);
+  for (i = 0; i < IRQ_VECTOR_USABLE; i++) {
+    CHECK(irq_msi_unregister(vectors[i]) == 0);
+    CHECK(irq_msi_unregister(vectors[i]) == -1);
+  }
+  CHECK(irq_stats(&st) == 0 && st.leak == 0 && st.handlers == 0);
+  CHECK(st.dispatches == st.delivered + st.unhandled + st.lost);
+  CHECK(st.registered == st.unregistered && st.vectors_free == IRQ_VECTOR_USABLE);
+  CHECK(irq_registered_count() == irq_unregistered_count());
+  puts("IRQ: 1000000 normal deliveries, 2 floods contained, all vectors free");
 }
 
 static void test_ps2(void) {
@@ -1010,6 +1056,7 @@ static void test_probe_failures(void) {
 
 int main(void) {
   test_irq();
+  test_accounting();
   test_ps2();
   test_ps2_bringup();
   test_ps2_leds();

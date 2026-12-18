@@ -16,6 +16,4 @@ mkdir -p build/tests
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" -DCONFIG_NOVUS_NET=1 -DCONFIG_NOVUS_IRQ=1 \
     scripts/irq-selftest.c "${link[@]}" -o build/tests/irq-selftest.exe
 build/tests/irq-selftest.exe
-"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" scripts/sched-selftest.c "${link[@]}" \
-    -o build/tests/sched-selftest.exe
-build/tests/sched-selftest.exe
+bash scripts/sched-selftest.sh

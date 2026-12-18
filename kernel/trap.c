@@ -1069,7 +1069,7 @@ typedef void (*sys_fn_t)(trap_frame_t *);
  * IPC_ETIMEDOUT in wait_err as the "you slept, carry on" marker. */
 static void sys_sleep_call(trap_frame_t *f) {
   task_t *t = sched_current();
-  UINT32  ticks = (UINT32)f->rdi;
+  UINT64  ticks = f->rdi;
 
   if (t == NULL) {
     f->rax = (UINT64)(INT64)IPC_EBADF;
@@ -1087,7 +1087,7 @@ static void sys_sleep_call(trap_frame_t *f) {
   if (ticks > 6000u) {
     ticks = 6000u; /* a minute: no caller may park the desktop forever */
   }
-  sched_park(0, ticks);
+  sched_park(0, (UINT32)ticks);
   f->rip -= SYSCALL_INSN_LEN;
 }
 
@@ -1597,15 +1597,17 @@ static void sys_execve(trap_frame_t *f) {
 static void sys_clock_gettime(trap_frame_t *f) {
   task_t *t = sched_current();
   clock_ts_t ts;
+  user_timespec_t result;
 
   f->rax = (UINT64)(INT64)SVC_EINVAL;
   if (t == NULL || f->rsi == 0u) {
     return;
   }
-  if (clock_gettime((UINT32)f->rdi, &ts) != 0) {
+  if (f->rdi > CLOCK_BOOTTIME || clock_gettime((UINT32)f->rdi, &ts) != 0) {
     return;
   }
-  if (user_copy(t->cr3, f->rsi, &ts, sizeof(ts), 1) != 0) {
+  result = (user_timespec_t){ts.sec, ts.nsec, 0};
+  if (user_copy(t->cr3, f->rsi, &result, sizeof(result), 1) != 0) {
     f->rax = (UINT64)(INT64)SVC_EFAULT;
     return;
   }
@@ -1639,7 +1641,30 @@ static void sys_gettimeofday(trap_frame_t *f) {
  * may block. Draining it here means the work runs in task context, which
  * is the whole point: the timer interrupt must not wait for a disk. */
 static void sys_workrun(trap_frame_t *f) {
+  task_t *t = sched_current();
+  if (t == NULL || t->uid != UID_KERNEL || !t->tick_worker) {
+    f->rax = (UINT64)(INT64)SVC_EPERM;
+    return;
+  }
   f->rax = (UINT64)workqueue_run(WORKQUEUE_MAX);
+#if CONFIG_NOVUS_IRQ
+  /* Report once from task context, after the worker has made progress. */
+  static int reported;
+  if (!reported && workqueue_ran() >= 10u) {
+    irq_stats_t st;
+    reported = 1;
+    irq_stats(&st);
+    kputs("[TIME] worker ticks="); kputs_dec(sched_ticks());
+    kputs(" recovered="); kputs_dec(sched_lost_ticks());
+    kputs(" irq="); kputs_dec(st.dispatches);
+    kputs(" unhandled="); kputs_dec(st.unhandled);
+    kputs(" lost="); kputs_dec(st.lost);
+    kputs(" storms="); kputs_dec(st.storms);
+    kputs(" violations="); kputs_dec(irqctx_violations());
+    kputs(" dropped="); kputs_dec(workqueue_dropped());
+    kputs("\n");
+  }
+#endif
 }
 
 static void sys_tz(trap_frame_t *f) {

@@ -67,6 +67,8 @@ void irq_dispatch(UINT32 vector);
  * Returns 0 and writes the vector on success, -1 when none is available. */
 int irq_msi_register(UINT32 *vector_out, irq_handler_t handler, void *ctx,
                      const char *name);
+/* Install the device-side stop callback before enabling MSI delivery. */
+int irq_msi_set_mask(UINT32 vector, irq_handler_t mask);
 int irq_msi_unregister(UINT32 vector);
 UINT32 irq_msi_count(void);
 
@@ -95,10 +97,19 @@ UINT32 irq_msi_count(void);
  * storm; 0337: an abnormal interrupt rate must not lock the machine up). */
 #define IRQ_STORM_THRESHOLD 4096u
 
+/* Per-vector dispatch budget per 10 ms timer window. */
+#define IRQ_STORM_RATE_WARN 1024u
+
 /* Public summary of the controller's bookkeeping. This is the evidence for
  * acceptance 0059 (registration and unregistration pair up), 0060 (no
  * interrupt is lost and none runs away) and 0337 (a storm is counted and
- * stopped). */
+ * stopped).
+ *
+ * The leak count covers both kinds of registration: a wired line handler and
+ * a message-signalled interrupt. An MSI that is registered and never
+ * unregistered is just as much a leak as a line handler that is, and while
+ * the two were counted apart an MSI driver could leak a vector without the
+ * count ever moving. */
 typedef struct {
   UINT32 registered;
   UINT32 unregistered;
@@ -109,6 +120,18 @@ typedef struct {
   UINT64 dispatches;
   UINT64 unhandled;
   UINT32 storms;
+  /* MSI registrations, counted apart from the wired lines so a report can
+   * tell "a line was registered twice" from "an MSI was never released".
+   * They are part of the leak count above. */
+  UINT32 msi_registered;
+  UINT32 msi_unregistered;
+  UINT32 msi_live;
+  /* Arrivals that were dropped without reaching a handler: the line was
+   * already masked by the storm guard. */
+  UINT64 lost;
+  /* Arrivals that did reach a handler. dispatches == delivered + unhandled
+   * + lost, which is how "no interrupt is lost" is checked. */
+  UINT64 delivered;
 } irq_stats_t;
 
 /* Registrations that really installed a handler and unregistrations that
@@ -117,7 +140,7 @@ typedef struct {
 UINT32 irq_registered_count(void);
 UINT32 irq_unregistered_count(void);
 /* registered - unregistered. Zero after a balanced sequence of driver
- * register/unregister pairs; anything else is a leak in a driver. */
+ * register/unregister pairs; resident drivers keep their live count. */
 INT32 irq_leak_count(void);
 /* Live handlers on one line (0 when the line carries none). */
 int irq_line_open(UINT32 line);
@@ -127,6 +150,12 @@ UINT32 irq_handler_total(void);
  * dispatches that no handler took. */
 UINT32 irq_storm_count(void);
 UINT32 irq_unhandled_total(void);
+/* Arrivals that were dropped instead of being delivered. */
+UINT64 irq_lost_total(void);
+/* Arrivals that reached at least one handler. */
+UINT64 irq_delivered_total(void);
+/* Start a new rate window without re-enabling quarantined devices. */
+void irq_tick_account(void);
 /* Fill the summary above; returns 0, or -1 when out is NULL. */
 int irq_stats(irq_stats_t *out);
 

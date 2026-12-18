@@ -90,6 +90,9 @@ int irq_msi_register(UINT32 *vector_out, irq_handler_t handler, void *ctx,
   }
   return g_msi_reg_result;
 }
+int irq_msi_set_mask(UINT32 vector, irq_handler_t mask) {
+  return vector == 0x51u && mask == xhci_irq_mask ? 0 : -1;
+}
 int irq_msi_unregister(UINT32 vector) { (void)vector; return 0; }
 
 /* ---- tests ------------------------------------------------------------- */
@@ -101,11 +104,11 @@ static void reset_cfg(void) {
 }
 
 static void test_msix(xhci_t *hc) {
-  /* Status CAPS bit at 0x04, capability pointer 0x40. MSI-X at 0x40 with
+  /* Status CAPS bit at 0x06, capability pointer 0x40. MSI-X at 0x40 with
    * one table entry in BAR0 at offset 0x100. */
-  cfg_set(0x04u, 4u, 1u << 4);
+  cfg_set(0x06u, 2u, 1u << 4);
   cfg_set(0x34u, 4u, 0x40u);
-  cfg_set(0x40u, 4u, 0x04u);       /* id MSI-X, next 0 */
+  cfg_set(0x40u, 4u, 0x11u);       /* id MSI-X, next 0 */
   cfg_set(0x42u, 2u, 0x0000u);     /* message control */
   cfg_set(0x44u, 4u, 0x00000100u); /* BIR 0, offset 0x100 */
   hc->pci_bar[0] = 0xE0000000ULL;
@@ -126,7 +129,7 @@ static void test_msix(xhci_t *hc) {
 
 static void test_msi(xhci_t *hc) {
   reset_cfg();
-  cfg_set(0x04u, 4u, 1u << 4);
+  cfg_set(0x06u, 2u, 1u << 4);
   cfg_set(0x34u, 4u, 0x50u);
   cfg_set(0x50u, 4u, 0x05u);       /* id MSI, next 0 */
   cfg_set(0x52u, 2u, 1u << 7);     /* 64-bit address capable */
@@ -137,7 +140,7 @@ static void test_msi(xhci_t *hc) {
   CHECK(cfg_get(0x54u, 4u) == 0xFEE0A000u);
   CHECK(cfg_get(0x58u, 4u) == 0u);
   CHECK(cfg_get(0x5Cu, 4u) == 0x51u);
-  CHECK((cfg_get(0x52u, 2u) & (1u << 15)) != 0u);
+  CHECK((cfg_get(0x52u, 2u) & 1u) != 0u);
   CHECK((cfg_get(0x04u, 4u) & (1u << 10)) != 0u);
 }
 
@@ -150,9 +153,9 @@ static void test_fallback(xhci_t *hc) {
 
   /* MSI-X whose BAR was never assigned must not be used. */
   reset_cfg();
-  cfg_set(0x04u, 4u, 1u << 4);
+  cfg_set(0x06u, 2u, 1u << 4);
   cfg_set(0x34u, 4u, 0x40u);
-  cfg_set(0x40u, 4u, 0x04u);
+  cfg_set(0x40u, 4u, 0x11u);
   cfg_set(0x44u, 4u, 0x00000100u);
   hc->pci_bar[0] = 0u;
   hc->msi_mode = 0u;
@@ -161,7 +164,7 @@ static void test_fallback(xhci_t *hc) {
 
   /* Exhausted vector pool also falls back cleanly. */
   reset_cfg();
-  cfg_set(0x04u, 4u, 1u << 4);
+  cfg_set(0x06u, 2u, 1u << 4);
   cfg_set(0x34u, 4u, 0x50u);
   cfg_set(0x50u, 4u, 0x05u);
   cfg_set(0x52u, 2u, 1u << 7);

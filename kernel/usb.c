@@ -867,6 +867,12 @@ static void xhci_irq_arm(xhci_t *hc) {
   uwr(hc->op, 0x00, (cmd & ~2u) | (1u << 2) | 1u);
 }
 
+/* MSI has no IOAPIC mask. Keep the controller running for HID polling. */
+static void xhci_irq_mask(void *ctx) {
+  xhci_t *hc = (xhci_t *)ctx;
+  uwr(hc->op, 0, urd(hc->op, 0) & ~(1u << 2));
+}
+
 /* Configure a message-signalled interrupt for one controller.
  *
  * INTx is a shared, level-triggered wire: on a real board the firmware can
@@ -884,7 +890,7 @@ static int xhci_msi_program(xhci_t *hc) {
   UINT8  bus = hc->pci_bus;
   UINT8  dev = hc->pci_dev;
   UINT8  func = hc->pci_func;
-  UINT32 status = pci_read32(bus, dev, func, 0x04u);
+  UINT32 status = pci_read16(bus, dev, func, 0x06u);
   UINT32 cap = pci_read32(bus, dev, func, 0x34u) & 0xFFu;
   UINT32 vector = 0u;
   UINT32 data;
@@ -908,15 +914,14 @@ static int xhci_msi_program(xhci_t *hc) {
 
   /* Walk the capability chain, bounded so a corrupt firmware table cannot
    * lock the boot. */
-  for (UINT32 steps = 0u; steps < 48u && cap != 0u; steps++) {
+  for (UINT32 steps = 0u; steps < 48u && cap >= 0x40u && (cap & 3u) == 0u; steps++) {
     UINT32 id = pci_read32(bus, dev, func, cap) & 0xFFu;
     UINT32 next = (pci_read32(bus, dev, func, cap) >> 8) & 0xFFu;
 
-    if (id == 0x04u) {
+    if (id == 0x11u && cap <= 0xF4u) {
       /* MSI-X. One table entry is enough for a single event ring. The
        * table is BAR-relative and must be uncached: it is written by the
        * CPU and read by the PCIe root complex. */
-      msgctrl = pci_read32(bus, dev, func, cap + 2u) & 0xFFFFu;
       table = pci_read32(bus, dev, func, cap + 4u);
       bir = table & 7u;
       if (bir >= 6u || hc->pci_bar[bir] == 0u) {
@@ -930,44 +935,44 @@ static int xhci_msi_program(xhci_t *hc) {
       if (irq_msi_register(&vector, xhci_irq, hc, "xhci-msix") != 0) {
         break;
       }
+      if (irq_msi_set_mask(vector, xhci_irq_mask) != 0) {
+        irq_msi_unregister(vector);
+        break;
+      }
       data = vector & 0xFFu;
       entry[0] = (UINT32)msg_addr;
       entry[1] = (UINT32)(msg_addr >> 32);
       entry[2] = data;
       entry[3] = 0u; /* vector control: enabled */
       dma_flush_range((void *)entry, 16u);
-      /* The enable bit is bit 15 of the 16-bit message control; write it
-       * through a 32-bit config write, preserving the upper half. */
-      {
-        UINT32 both = pci_read32(bus, dev, func, cap + 2u);
-
-        pci_write32(bus, dev, func, cap + 2u,
-                    (both & 0xFFFF0000u) | ((msgctrl | (1u << 15)) & 0xFFFFu));
-      }
+      /* Control occupies the upper half of the capability header. */
+      pci_write32(bus, dev, func, cap, (pci_read32(bus, dev, func, cap) |
+                  (1u << 31)) & ~(1u << 30));
       hc->msi_vector = vector;
       hc->msi_mode = 2u;
       break;
     }
-    if (id == 0x05u) {
+    if (id == 0x05u && cap <= 0xF0u) {
       /* MSI: 64-bit message address is required for a modern xHCI; the
        * 32-bit form cannot express the LAPIC window above 4 GiB. */
-      msgctrl = pci_read32(bus, dev, func, cap + 2u) & 0xFFFFu;
+      msgctrl = pci_read16(bus, dev, func, cap + 2u);
       if ((msgctrl & (1u << 7)) == 0u) {
         break; /* 32-bit only: fall through to INTx */
       }
       if (irq_msi_register(&vector, xhci_irq, hc, "xhci-msi") != 0) {
         break;
       }
+      if (irq_msi_set_mask(vector, xhci_irq_mask) != 0) {
+        irq_msi_unregister(vector);
+        break;
+      }
       data = vector & 0xFFu;
       pci_write32(bus, dev, func, cap + 4u, (UINT32)msg_addr);
       pci_write32(bus, dev, func, cap + 8u, (UINT32)(msg_addr >> 32));
       pci_write32(bus, dev, func, cap + 12u, data);
-      {
-        UINT32 both = pci_read32(bus, dev, func, cap + 2u);
-
-        pci_write32(bus, dev, func, cap + 2u,
-                    (both & 0xFFFF0000u) | ((msgctrl | (1u << 15)) & 0xFFFFu));
-      }
+      /* MSI enable is bit 0, and MME=0 selects a single vector. */
+      pci_write32(bus, dev, func, cap, (pci_read32(bus, dev, func, cap) |
+                  (1u << 16)) & ~(7u << 20));
       hc->msi_vector = vector;
       hc->msi_mode = 1u;
       break;
@@ -983,7 +988,7 @@ static int xhci_msi_program(xhci_t *hc) {
   {
     UINT32 cmdstatus = pci_read32(bus, dev, func, 0x04u);
 
-    pci_write32(bus, dev, func, 0x04u, cmdstatus | (1u << 10));
+    pci_write32(bus, dev, func, 0x04u, (cmdstatus & 0xFFFFu) | (1u << 10));
   }
   kputs("[USB] MSI");
   kputs(hc->msi_mode == 2u ? "-X" : "");

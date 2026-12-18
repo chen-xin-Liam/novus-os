@@ -76,7 +76,7 @@ OPTIONAL_SHELL = (
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
-    "sched-selftest.sh", "proc-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
     "vfs-trunc-selftest.sh",
     "vfs-space-selftest.sh",

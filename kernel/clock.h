@@ -88,20 +88,24 @@ INT64 clock_realtime_sec(void);
  * of real time. Returns 0 on success, -1 when the value is outside the
  * window the CMOS chip can represent. */
 int clock_set_realtime(INT64 sec);
+/* NTP step, preserving fractional seconds and the previous sync baseline. */
+int clock_set_realtime_ns(INT64 ns);
 
 /* Read one of the clocks by id. Returns 0 on success. */
 int clock_gettime(UINT32 id, clock_ts_t *out);
 
-/* Re-read the CMOS clock into the cache. This is the call that touches
- * port 0x70/0x71, so it belongs in task context, not in the timer
- * interrupt. Returns 1 when the chip read back something usable. */
+/* Task-only refresh from ports 0x70/0x71. A manual or NTP step installs
+ * a software anchor thereafter, so a worker pass cannot erase the step.
+ * Returns 1 on a good sample or when the software anchor is active. */
 int clock_refresh_realtime(void);
 
 /* Network time discipline. `offset_ns` is how far the wall clock was from
- * the server, `rtt_ns` how long the exchange took. The kernel steps the
- * wall clock and keeps the residual so the drift can be reported. */
+ * the server (server minus local), `rtt_ns` the network delay. Call after
+ * each successful step. Ppm uses elapsed monotonic time since the previous
+ * step, or zero for the first sample and after a manual clock change. */
 void clock_ntp_discipline(INT64 offset_ns, INT32 rtt_ns);
 INT64  clock_last_offset_ns(void);
+INT32  clock_last_rtt_ns(void);
 INT32  clock_drift_ppm(void);
 UINT32 clock_sync_count(void);
 UINT64 clock_last_sync_mono_ns(void);
