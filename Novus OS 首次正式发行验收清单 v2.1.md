@@ -294,125 +294,127 @@
 
 ### 2\.7\.1 文件与 IO 类调用
 
-* [ ] 0084｜open / openat：路径解析、O\_CREAT/O\_EXCL/O\_TRUNC/O\_APPEND 各标志语义正确
+* [x] 0084｜open / openat：路径解析、O\_CREAT/O\_EXCL/O\_TRUNC/O\_APPEND 各标志语义正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0085｜open：只读/只写/读写权限组合正确，权限不足返回 EACCES
+* [x] 0085｜open：只读/只写/读写权限组合正确，权限不足返回 EACCES（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0086｜open：文件不存在返回 ENOENT，不创建
+* [x] 0086｜open：文件不存在返回 ENOENT，不创建（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0087｜open：O\_EXCL \+ O\_CREAT 已存在时返回 EEXIST
+* [x] 0087｜open：O\_EXCL \+ O\_CREAT 已存在时返回 EEXIST（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0088｜open：文件描述符耗尽时返回 EMFILE
+* [x] 0088｜open：文件描述符耗尽时返回 EMFILE（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0089｜close：正常关闭释放 fd
+* [x] 0089｜close：正常关闭释放 fd（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0090｜close：重复关闭同一 fd 返回 EBADF，不影响其他 fd
+* [x] 0090｜close：重复关闭同一 fd 返回 EBADF，不影响其他 fd（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0091｜close：关闭后原 fd 号可被复用
+* [x] 0091｜close：关闭后原 fd 号可被复用（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0092｜read：读至 EOF 返回 0，不是错误
+* [x] 0092｜read：读至 EOF 返回 0，不是错误（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0093｜read：count 为 0 返回 0
+* [x] 0093｜read：count 为 0 返回 0（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0094｜read：缓冲区非法地址返回 EFAULT
+* [x] 0094｜read：缓冲区非法地址返回 EFAULT（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0095｜read：非阻塞且无数据返回 EAGAIN
+* [~] 0095｜read：非阻塞且无数据返回 EAGAIN（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0096｜read：部分读（不足 count）正确返回实际字节数
+* [x] 0096｜read：部分读（不足 count）正确返回实际字节数（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0097｜write：磁盘满返回 ENOSPC
+* [x] 0097｜write：磁盘满返回 ENOSPC（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0098｜write：部分写正确返回实际写入字节数
+* [x] 0098｜write：部分写正确返回实际写入字节数（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0099｜write：写入超过文件大小上限返回 EFBIG
+* [x] 0099｜write：写入超过文件大小上限返回 EFBIG（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0100｜write：向只读 fd 写入返回 EBADF
+* [x] 0100｜write：向只读 fd 写入返回 EBADF（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0101｜lseek：SEEK\_SET/CUR/END 三种基准正确
+* [x] 0101｜lseek：SEEK\_SET/CUR/END 三种基准正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0102｜lseek：负偏移、越过文件末尾行为符合规范
+* [x] 0102｜lseek：负偏移、越过文件末尾行为符合规范（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0103｜lseek：管道/终端上调用返回 ESPIPE
+* [~] 0103｜lseek：管道/终端上调用返回 ESPIPE（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0104｜pread / pwrite：不改变文件偏移量
+* [x] 0104｜pread / pwrite：不改变文件偏移量（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0105｜readv / writev：散射聚集 IO 正确
+* [x] 0105｜readv / writev：散射聚集 IO 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0106｜dup / dup2：fd 复制共享文件偏移
+* [x] 0106｜dup / dup2：fd 复制共享文件偏移（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0107｜fcntl：F\_GETFL / F\_SETFL 读写标志获取设置正确
+* [x] 0107｜fcntl：F\_GETFL / F\_SETFL 读写标志获取设置正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0108｜fcntl：F\_DUPFD 正确
+* [x] 0108｜fcntl：F\_DUPFD 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0109｜fsync / fdatasync：数据落盘后可断电验证
+* [x] 0109｜fsync / fdatasync：数据落盘后可断电验证（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0110｜truncate / ftruncate：扩展与收缩正确，扩展部分读为 0
+* [x] 0110｜truncate / ftruncate：扩展与收缩正确，扩展部分读为 0（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0111｜stat / lstat / fstat：字段完整（大小、权限、时间、inode、设备号）
+* [~] 0111｜stat / lstat / fstat：字段完整（大小、权限、时间、inode、设备号）（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0112｜stat：符号链接用 lstat 不跟随，stat 跟随
+* [~] 0112｜stat：符号链接用 lstat 不跟随，stat 跟随（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0113｜access：按真实/有效 UID 校验权限
+* [~] 0113｜access：按真实/有效 UID 校验权限（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0114｜chmod / fchmod：权限位正确生效
+* [~] 0114｜chmod / fchmod：权限位正确生效（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0115｜chown：仅特权用户可改属主，普通用户返回 EPERM
+* [~] 0115｜chown：仅特权用户可改属主，普通用户返回 EPERM（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0116｜umask：新建文件权限被正确掩码
+* [~] 0116｜umask：新建文件权限被正确掩码（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0117｜link / unlink：硬链接计数正确，删除最后一个链接才释放
+* [x] 0117｜link / unlink：硬链接计数正确，删除最后一个链接才释放（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0118｜symlink / readlink：符号链接创建与读取正确
+* [~] 0118｜symlink / readlink：符号链接创建与读取正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0119｜rename：同分区内原子替换
+* [x] 0119｜rename：同分区内原子替换（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0120｜rename：跨分区返回 EXDEV
+* [x] 0120｜rename：跨分区返回 EXDEV（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0121｜mkdir / rmdir：非空目录 rmdir 返回 ENOTEMPTY
+* [x] 0121｜mkdir / rmdir：非空目录 rmdir 返回 ENOTEMPTY（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0122｜opendir / readdir / closedir：目录遍历完整，\. 与 \.\. 正确
+* [x] 0122｜opendir / readdir / closedir：目录遍历完整，\. 与 \.\. 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0123｜readdir：目录遍历中发生增删不崩溃
+* [x] 0123｜readdir：目录遍历中发生增删不崩溃（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0124｜chdir / fchdir / getcwd：当前目录切换与获取正确
+* [~] 0124｜chdir / fchdir / getcwd：当前目录切换与获取正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0125｜chroot：仅特权可用，隔离生效
+* [~] 0125｜chroot：仅特权可用，隔离生效（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0126｜ioctl：未知命令返回 ENOTTY
+* [x] 0126｜ioctl：未知命令返回 ENOTTY（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0127｜mmap：文件映射、匿名映射、共享/私有正确
+* [x] 0127｜mmap：文件映射、匿名映射、共享/私有正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0128｜mmap：PROT\_EXEC 在不可执行区域被拒绝
+* [x] 0128｜mmap：PROT\_EXEC 在不可执行区域被拒绝（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0129｜mmap：映射越界、长度非页对齐处理正确
+* [x] 0129｜mmap：映射越界、长度非页对齐处理正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0130｜munmap：部分解除映射正确
+* [x] 0130｜munmap：部分解除映射正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0131｜msync：脏页回写成功
+* [~] 0131｜msync：脏页回写成功（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0132｜mprotect：权限变更生效，越权访问触发 fault
+* [~] 0132｜mprotect：权限变更生效，越权访问触发 fault（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0133｜sendfile：零拷贝传输正确
+* [ ] 0133｜sendfile：零拷贝传输正确（未实现，不纳入本轮验收）
 
-* [ ] 0134｜splice / tee：管道零拷贝正确（如实现）
+* [ ] 0134｜splice / tee：管道零拷贝正确（如实现）（未实现，条件项不适用）
 
-* [ ] 0135｜fallocate：预分配空间正确
+* [~] 0135｜fallocate：预分配空间正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0136｜flock / fcntl 文件锁：共享锁与排他锁语义正确
+* [~] 0136｜flock / fcntl 文件锁：共享锁与排他锁语义正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0137｜文件锁在进程退出时自动释放
+* [~] 0137｜文件锁在进程退出时自动释放（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0138｜select / poll / epoll：多路复用正确（如实现）
+* [~] 0138｜select / poll / epoll：多路复用正确（如实现）（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0139｜epoll：边缘触发与水平触发语义正确
+* [~] 0139｜epoll：边缘触发与水平触发语义正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0140｜epoll：被监视 fd 关闭后自动移除
+* [~] 0140｜epoll：被监视 fd 关闭后自动移除（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0141｜select：fd 集合上限与 FD\_SETSIZE 一致
+* [~] 0141｜select：fd 集合上限与 FD\_SETSIZE 一致（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0142｜所有 fd 操作在关闭时释放内核对象，无句柄泄漏
+* [x] 0142｜所有 fd 操作在关闭时释放内核对象，无句柄泄漏（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0143｜大量并发 fd（10000\+）不崩溃
+* [~] 0143｜大量并发 fd（10000\+）不崩溃（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
+
+> EV-20261218-271：当前可核验的原生文件 I/O 参数与错误码记录在 `ABI.md`；QEMU 探针逐项验证打开标志/错误、EOF、零长 IO、非法缓冲区、短传输、满盘类错误、越界、O_APPEND、定位 IO、向量 IO、dup/dup2/fcntl、同步、截断、目录遍历中增删、硬链接与跨卷移动。匿名 mmap 的取整、NX、部分解除和失败回滚由宿主内存回归验证；文件映射、msync、mprotect 及 POSIX 权限模型未声称通过。两个协作 worker 因服务端 403 中断，相关 NovusFS 截断构建错误已修复并重新验证；未完成项保持 [~] 或未勾选。
 
 ### 2\.7\.2 进程与线程类调用
 

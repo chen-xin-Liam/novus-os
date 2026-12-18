@@ -1224,32 +1224,17 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 break;
             }
             let ap = to_str(&abs[..n]);
-            match fs::stat(ap) {
-                None => {
+            let rc = fs::rmdir(ap);
+            if rc != 0 {
+                if !(ignore_nonempty && rc == sys::SVC_ENOTEMPTY) {
                     puts(out, "rmdir: failed to remove '");
                     putb(out, arg);
-                    puts(out, "': no such file or directory\n");
+                    puts(out, "': ");
+                    puts(out, sys::svc_error_name(rc));
+                    putc(out, b'\n');
                     status = 1;
-                    break;
                 }
-                Some(st) if st.mode != fs::MODE_DIR => {
-                    puts(out, "rmdir: failed to remove '");
-                    putb(out, arg);
-                    puts(out, "': not a directory\n");
-                    status = 1;
-                    break;
-                }
-                _ => {
-                    if !fs::unlink(ap) {
-                        if !ignore_nonempty {
-                            puts(out, "rmdir: failed to remove '");
-                            putb(out, arg);
-                            puts(out, "': directory not empty\n");
-                            status = 1;
-                        }
-                        break;
-                    }
-                }
+                break;
             }
             if !parents {
                 break;
@@ -1340,9 +1325,9 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str, out: &mut dyn Sin
         *status = 1;
         return;
     }
-    let d_fd = match fs::open(dst, true) {
-        Some(f) => f,
-        None => {
+    let d_fd = match fs::openat(fs::AT_FDCWD, dst, fs::O_WRONLY | fs::O_CREAT | fs::O_EXCL) {
+        Ok(f) => f,
+        Err(_) => {
             fs::close(fd);
             puts(out, prog);
             puts(out, ": cannot create: ");
@@ -1582,7 +1567,7 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 
 /* A move the rename syscall cannot perform: the two paths live on different
  * mounts (the kernel answers EXDEV), or the owning back end has no rename
- * operation at all (ERR_NOSYS - every ext4 mount today). Both are real moves
+ * operation at all (ENOTSUP). Both are real moves
  * the user asked for, so do what mv(1) does: copy the contents, then drop the
  * source - and drop the source only once the copy is complete, so a failure
  * half way leaves the original where it was. */
@@ -1627,8 +1612,15 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut to = [0u8; PATH_MAX];
     let f = shell.abs_path(cmd.argv[1], &mut from);
     let t = shell.abs_path(cmd.argv[2], &mut to);
-    if f != 0 && t != 0 && fs::link(to_str(&from[..f]), to_str(&to[..t])) == 0 { return 0; }
-    puts(out, "ln: expected an existing file and a free name on the same writable NovusFS volume\n");
+    let rc = if f != 0 && t != 0 {
+        fs::link(to_str(&from[..f]), to_str(&to[..t]))
+    } else {
+        sys::SVC_EINVAL
+    };
+    if rc == 0 { return 0; }
+    puts(out, "ln: ");
+    puts(out, sys::svc_error_name(rc));
+    putc(out, b'\n');
     1
 }
 
@@ -1726,7 +1718,7 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         }
         /* Both of these mean "the rename syscall cannot do it, the move can
          * still happen": different mounts, or a back end without rename. */
-        if rc == fs::ERR_EXDEV || rc == fs::ERR_NOSYS {
+        if rc == sys::SVC_EXDEV || rc == sys::SVC_ENOTSUP {
             if !move_by_copy(shell, sap, src, target, out) {
                 status = 1;
             }
@@ -1793,9 +1785,9 @@ fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
             return 1;
         }
     };
-    let output = match fs::open(dpath, true) {
-        Some(fd) => fd,
-        None => {
+    let output = match fs::openat(fs::AT_FDCWD, dpath, fs::O_WRONLY | fs::O_CREAT) {
+        Ok(fd) => fd,
+        Err(_) => {
             fs::close(input);
             puts(out, "install: destination is read-only\n");
             return 1;
@@ -2077,12 +2069,257 @@ fn cmd_seektest(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
         && first == again
         && fs::lseek(fd, 0, fs::SEEK_END) == stat.size as i64
         && fs::read(fd, &mut again) == 0
-        && fs::lseek(fd, 1, fs::SEEK_END) < 0
-        && fs::lseek(fd, -1, fs::SEEK_SET) < 0
-        && fs::lseek(fd, 0, fs::SEEK_CUR) == stat.size as i64
+        && fs::lseek(fd, 1, fs::SEEK_END) == stat.size as i64 + 1
+        && fs::read(fd, &mut again) == 0
+        && fs::lseek(fd, -1, fs::SEEK_SET) == sys::SVC_EINVAL
+        && fs::lseek(fd, 0, fs::SEEK_CUR) == stat.size as i64 + 1
         && fs::lseek(fd, 0, fs::SEEK_SET) == 0;
     fs::close(fd);
     puts(out, if ok { "seektest: PASS\n" } else { "seektest: FAIL\n" });
+    if ok { 0 } else { 1 }
+}
+
+/// Run the native filesystem ABI checks in Ring 3, using a private directory
+/// on the writable test root. An existing directory is never reused.
+pub fn run_iotest() -> bool {
+    use core::fmt::Write;
+
+    const DIR: &str = "/.iotest";
+    const FILE: &str = "/.iotest/file";
+    const LINK: &str = "/.iotest/link";
+    const OTHER: &str = "/.iotest/other";
+
+    struct Serial;
+    impl Write for Serial {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            sys::console_write(s.as_bytes());
+            Ok(())
+        }
+    }
+    struct Fd(u64);
+    impl Drop for Fd {
+        fn drop(&mut self) { fs::close(self.0); }
+    }
+
+    let test = || -> Result<(), (&'static str, i64, i64)> {
+        macro_rules! eq {
+            ($name:literal, $actual:expr, $expected:expr) => {{
+                let actual = $actual;
+                let expected = $expected;
+                if actual != expected { return Err(($name, actual, expected)); }
+            }};
+        }
+        macro_rules! check {
+            ($name:literal, $condition:expr) => {
+                eq!($name, i64::from($condition), 1)
+            };
+        }
+        let open = |dir, path, flags| fs::openat(dir, path, flags).map(Fd);
+        let open_rc = |dir, path, flags| open(dir, path, flags).err().unwrap_or(0);
+        let root = fs::AT_FDCWD;
+        let ro = fs::O_RDONLY;
+        let wo = fs::O_WRONLY;
+        let rw = fs::O_RDWR;
+        let create = fs::O_CREAT | fs::O_EXCL;
+        eq!("openat missing", open_rc(root, FILE, ro), sys::SVC_ENOENT);
+        eq!("open legacy missing", sys::call(8, b"/.iotest/file\0".as_ptr() as u64, 0, 0, 0), sys::SVC_ENOENT);
+        eq!("absent after open", open_rc(root, FILE, ro), sys::SVC_ENOENT);
+        eq!("openat bad flags", open_rc(root, FILE, 1 << 31), sys::SVC_EINVAL);
+        eq!("openat bad path length", sys::call(55, root as u64, b"/\0".as_ptr() as u64, ro as u64, 1), sys::SVC_EINVAL);
+
+        let dir = fs::opendir(DIR).map(Fd).ok_or(("opendir", 0, 1))?;
+        let dir_stat = fs::fstat(dir.0).map_err(|rc| ("fstat directory", rc, 0))?;
+        check!("directory type", dir_stat.mode == fs::MODE_DIR);
+        let fd = open(dir.0 as i64, "file", rw | create)
+            .map_err(|rc| ("openat relative create", rc, 0))?;
+        eq!("openat exclusive", open_rc(root, FILE, rw | create | fs::O_TRUNC), sys::SVC_EEXIST);
+        eq!("openat invalid dirfd", open_rc(i64::MAX, "file", ro), sys::SVC_EBADF);
+        eq!("openat nondir fd", open_rc(fd.0 as i64, "file", ro), sys::SVC_ENOTDIR);
+        check!("absolute ignores dirfd", open(i64::MAX, FILE, ro).is_ok());
+
+        let mut small = [0xFF; 8];
+        eq!("writev", fs::writev(fd.0, &[b"ab", b"", b"cde"]), 5);
+        eq!("pread short", fs::pread(fd.0, &mut small, 1), 4);
+        check!("pread data and short tail", &small[..5] == b"bcde\xff");
+        eq!("pwrite", fs::pwrite(fd.0, b"Z", 2), 1);
+        eq!("positioned IO preserves cursor", fs::lseek(fd.0, 0, fs::SEEK_CUR), 5);
+        eq!("read EOF", fs::read(fd.0, &mut small), 0);
+        eq!("seek SET", fs::lseek(fd.0, 0, fs::SEEK_SET), 0);
+        eq!("read zero", fs::read(fd.0, &mut []), 0);
+        eq!("read invalid buffer", sys::call(9, fd.0, 0, 1, 0), sys::SVC_EFAULT);
+        let (head, tail) = small.split_at_mut(2);
+        tail.fill(0xFF);
+        eq!("readv short", fs::readv(fd.0, &mut [head, tail]), 5);
+        check!("readv scatter", &small == b"abZde\xff\xff\xff");
+        eq!("seek CUR", fs::lseek(fd.0, -2, fs::SEEK_CUR), 3);
+        eq!("seek END beyond EOF", fs::lseek(fd.0, 3, fs::SEEK_END), 8);
+        eq!("read beyond EOF", fs::read(fd.0, &mut small), 0);
+        eq!("seek negative", fs::lseek(fd.0, -1, fs::SEEK_SET), sys::SVC_EINVAL);
+        eq!("failed seek preserves cursor", fs::lseek(fd.0, 0, fs::SEEK_CUR), 8);
+        let stat = fs::fstat(fd.0).map_err(|rc| ("fstat file", rc, 0))?;
+        check!("fstat size and type", stat.size == 5 && stat.mode == fs::MODE_FILE);
+        eq!("unknown ioctl", fs::ioctl(fd.0, 0xFFFF, 0), sys::SVC_ENOTTY);
+        eq!("directory seek", fs::lseek(dir.0, 0, fs::SEEK_SET), sys::SVC_ESPIPE);
+        eq!("pwrite overflows file limit", fs::pwrite(fd.0, b"X", i64::MAX), sys::SVC_EFBIG);
+        eq!("fsync", fs::fsync(fd.0, false), 0);
+        eq!("fdatasync", fs::fsync(fd.0, true), 0);
+
+        let read_fd = open(root, FILE, ro).map_err(|rc| ("openat readonly", rc, 0))?;
+        eq!("write readonly fd", fs::write(read_fd.0, b"X"), sys::SVC_EBADF);
+        let write_fd = open(root, FILE, wo | fs::O_APPEND)
+            .map_err(|rc| ("openat append", rc, 0))?;
+        eq!("read writeonly fd", fs::read(write_fd.0, &mut small), sys::SVC_EBADF);
+        eq!("seek append fd", fs::lseek(write_fd.0, 0, fs::SEEK_SET), 0);
+        eq!("pwrite ignores append", fs::pwrite(write_fd.0, b"A", 0), 1);
+        eq!("pwrite append cursor unchanged", fs::lseek(write_fd.0, 0, fs::SEEK_CUR), 0);
+        eq!("write appends after seek", fs::write(write_fd.0, b"!"), 1);
+        eq!("append cursor", fs::lseek(write_fd.0, 0, fs::SEEK_CUR), 6);
+        eq!("append actual bytes", fs::read(read_fd.0, &mut small), 6);
+        check!("append content", &small[..6] == b"AbZde!");
+
+        eq!("ftruncate shrink", fs::ftruncate(fd.0, 3), 0);
+        eq!("truncate extend", fs::truncate(FILE, 8), 0);
+        eq!("truncate preserves cursor", fs::lseek(fd.0, 0, fs::SEEK_CUR), 8);
+        eq!("read after truncate", fs::pread(fd.0, &mut small, 0), 8);
+        check!("truncate zero extension", &small == b"AbZ\0\0\0\0\0");
+
+        let dup = |fd| match fs::dup(fd) {
+            rc if rc < 0 => Err(("dup", rc, 0)),
+            fd => Ok(Fd(fd as u64)),
+        };
+        let copy = dup(fd.0)?;
+        eq!("dup shares cursor", fs::lseek(copy.0, -1, fs::SEEK_CUR), 7);
+        eq!("seek on duplicate updates original", fs::lseek(fd.0, 0, fs::SEEK_CUR), 7);
+        eq!("F_GETFL access", fs::fcntl(fd.0, fs::F_GETFL, 0), rw as i64);
+        let status = fs::O_APPEND | fs::O_NONBLOCK;
+        eq!("F_SETFL sets shared flags", fs::fcntl(copy.0, fs::F_SETFL, status as u64), 0);
+        eq!("F_GETFL shared flags", fs::fcntl(fd.0, fs::F_GETFL, 0), (rw | status) as i64);
+        eq!("nonblock regular file still reads EOF", fs::lseek(copy.0, 0, fs::SEEK_END), 8);
+        eq!("nonblock regular EOF", fs::read(copy.0, &mut small), 0);
+        eq!("F_SETFL clears status", fs::fcntl(fd.0, fs::F_SETFL, 0), 0);
+        eq!("clear flags shared", fs::fcntl(copy.0, fs::F_GETFL, 0), rw as i64);
+        let min = copy.0;
+        let next = fs::fcntl(copy.0, fs::F_DUPFD, min);
+        if next < 0 { return Err(("F_DUPFD", next, min as i64 + 1)); }
+        let next_fd = Fd(next as u64);
+        eq!("F_DUPFD skips occupied minimum", next, min as i64 + 1);
+        eq!("dup2 replaces target", fs::dup2(read_fd.0, next_fd.0), next);
+        eq!("dup2 self is a no-op", fs::dup2(next_fd.0, next_fd.0), next);
+        eq!("dup2 replaced access", fs::fcntl(next_fd.0, fs::F_GETFL, 0), ro as i64);
+        drop(read_fd);
+        eq!("dup2 survives closing source", fs::lseek(next_fd.0, 0, fs::SEEK_CUR), 6);
+        drop(next_fd);
+        drop(copy);
+
+        // Move the real directory cursor through two descriptors, then mutate
+        // the entries at its current position and finish the same traversal.
+        let dir_copy = dup(dir.0)?;
+        check!("readdir dot", fs::readdir(dir.0).flatten().is_some_and(|e| e.name() == "."));
+        check!("readdir shares cursor", fs::readdir(dir_copy.0).flatten().is_some_and(|e| e.name() == ".."));
+        let scratch = open(root, LINK, rw | create).map_err(|rc| ("add directory entry", rc, 0))?;
+        drop(scratch);
+        check!("delete directory entry during scan", fs::unlink(LINK));
+        let scratch = open(root, OTHER, rw | create).map_err(|rc| ("replace directory entry", rc, 0))?;
+        drop(scratch);
+        let mut seen = 0u8;
+        for _ in 0..2 {
+            let entry = fs::readdir(dir_copy.0).flatten().ok_or(("read mutated directory", 0, 1))?;
+            seen |= match entry.name() { "file" => 1, "other" => 2, _ => 0 };
+        }
+        eq!("complete mutated directory", seen as i64, 3);
+        check!("readdir EOF", matches!(fs::readdir(dir.0), Some(None)));
+        check!("cleanup tested directory entry", fs::unlink(OTHER));
+        drop(dir_copy);
+        drop(dir);
+        eq!("rmdir nonempty", fs::rmdir(DIR), sys::SVC_ENOTEMPTY);
+
+        let mut holders: [Option<Fd>; 16] = core::array::from_fn(|_| None);
+        for holder in &mut holders {
+            match open(root, FILE, ro) {
+                Ok(held) => *holder = Some(held),
+                Err(sys::SVC_EMFILE) => break,
+                Err(rc) => return Err(("fill fd table", rc, sys::SVC_EMFILE)),
+            }
+        }
+        eq!("fd table reaches all 16 slots", holders.iter().flatten().count() as i64 + 2, 16);
+        eq!("EMFILE cannot create", open_rc(root, OTHER, rw | create), sys::SVC_EMFILE);
+        eq!("EMFILE cannot truncate", open_rc(root, FILE, rw | fs::O_TRUNC), sys::SVC_EMFILE);
+        check!("file unchanged by EMFILE", fs::fstat(fd.0).is_ok_and(|st| st.size == 8));
+        drop(holders);
+        eq!("no entry after EMFILE", open_rc(root, OTHER, ro), sys::SVC_ENOENT);
+
+        let truncate_fd = open(root, FILE, rw | fs::O_TRUNC).map_err(|rc| ("openat trunc", rc, 0))?;
+        check!("O_TRUNC empties file", fs::fstat(truncate_fd.0).is_ok_and(|st| st.size == 0));
+        let large = [b'x'; fs::IO_MAX + 1];
+        eq!("write capped at 4K", fs::write(truncate_fd.0, &large), fs::IO_MAX as i64);
+        eq!("writev capped across vectors", fs::writev(truncate_fd.0, &[&large[..2], &large[2..]]), fs::IO_MAX as i64);
+        let mut large_read = [0xFF; fs::IO_MAX + 1];
+        eq!("read capped at 4K", fs::pread(truncate_fd.0, &mut large_read, 0), fs::IO_MAX as i64);
+        check!("read cap preserves tail", large_read[fs::IO_MAX] == 0xFF);
+        let (head, tail) = large_read.split_at_mut(2);
+        tail.fill(0xFF);
+        eq!("readv capped across vectors", fs::readv(fd.0, &mut [head, tail]), fs::IO_MAX as i64);
+        check!("readv cap preserves tail", large_read[fs::IO_MAX] == 0xFF);
+        drop(truncate_fd);
+        drop(write_fd);
+
+        // Use the raw return for close; the ordinary convenience helper only returns bool.
+        let first = fs::openat(root, FILE, ro).map_err(|rc| ("open before close", rc, 0))?;
+        eq!("close descriptor", sys::call(11, first, 0, 0, 0), 0);
+        eq!("double close", sys::call(11, first, 0, 0, 0), sys::SVC_EBADF);
+        check!("double close preserves other fd", fs::fstat(fd.0).is_ok());
+        drop(fd);
+        let second = open(root, FILE, ro).map_err(|rc| ("open after close", rc, 0))?;
+        eq!("reuse descriptor", second.0 as i64, first as i64);
+        drop(second);
+        for _ in 0..256 {
+            let cycle = fs::openat(root, FILE, ro).map_err(|rc| ("open in close cycle", rc, 0))?;
+            eq!("close in cycle", sys::call(11, cycle, 0, 0, 0), 0);
+            eq!("descriptor reused in cycle", cycle as i64, first as i64);
+        }
+
+        eq!("hard link", fs::link(FILE, LINK), 0);
+        check!("unlink original", fs::unlink(FILE));
+        let alias = open(root, LINK, ro).map_err(|rc| ("open remaining hard link", rc, 0))?;
+        eq!("hard link keeps data", fs::read(alias.0, &mut small), 8);
+        check!("hard link bytes", small == [b'x'; 8]);
+        drop(alias);
+        let target = open(root, OTHER, rw | create).map_err(|rc| ("create rename target", rc, 0))?;
+        drop(target);
+        eq!("rename replaces target", fs::rename_code(LINK, OTHER), 0);
+        eq!("rename removes source", open_rc(root, LINK, ro), sys::SVC_ENOENT);
+        check!("rename target has source bytes", fs::stat(OTHER).is_some_and(|st| st.size == 8192));
+        Ok(())
+    };
+
+    let ok = if !fs::mkdir(DIR) {
+        sys::console_write(b"[iotest] cannot create private directory\n");
+        false
+    } else {
+        let result = test();
+        for path in [FILE, LINK, OTHER] {
+            let _ = fs::unlink(path);
+        }
+        let cleanup = fs::rmdir(DIR);
+        if let Err((name, actual, expected)) = result {
+            let _ = writeln!(Serial, "[iotest] {name}: got {actual}, expected {expected}");
+        }
+        if cleanup != 0 {
+            let _ = writeln!(Serial, "[iotest] cleanup: rmdir returned {cleanup}");
+        }
+        result.is_ok() && cleanup == 0
+    };
+    sys::console_write(if ok { b"[iotest] PASS\n" } else { b"[iotest] FAIL\n" });
+    ok
+}
+
+fn cmd_iotest(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 1 {
+        puts(out, "usage: iotest\n");
+        return 2;
+    }
+    let ok = run_iotest();
+    puts(out, if ok { "iotest: PASS\n" } else { "iotest: FAIL (see serial log)\n" });
     if ok { 0 } else { 1 }
 }
 
@@ -2270,9 +2507,9 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 if no_create {
                     continue;
                 }
-                match fs::open(ap, true) {
-                    Some(fd) => { fs::close(fd); }
-                    None => {
+                match fs::openat(fs::AT_FDCWD, ap, fs::O_WRONLY | fs::O_CREAT) {
+                    Ok(fd) => { fs::close(fd); }
+                    Err(_) => {
                         puts(out, "touch: cannot touch '");
                         putb(out, a);
                         puts(out, "'\n");
@@ -3905,7 +4142,7 @@ fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     let req = np::make_request(seq, 0, &args[..n]);
     let _ = fs::mkdir("/temp");
     let _ = fs::mkdir("/temp/novusd");
-    let Some(fd) = fs::open(req_path, true) else {
+    let Ok(fd) = fs::openat(fs::AT_FDCWD, req_path, fs::O_WRONLY | fs::O_CREAT) else {
         puts(out, "novusd: cannot open request file\n");
         return 1;
     };
@@ -4201,6 +4438,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("help", cmd_help),
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
+    ("iotest", cmd_iotest),
     ("memtest", cmd_memtest),
     ("forktest", cmd_forktest),
     ("tz", cmd_tz),

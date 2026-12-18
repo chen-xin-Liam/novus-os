@@ -138,8 +138,16 @@ typedef struct task {
     struct vfs_fs *fs;
     UINT8  used;
     UINT8  is_dir;
-    UINT8  pad[6];
+    UINT8  access; /* zero is the legacy read/write contract */
+    UINT8  description; /* native shared state index; zero for Win32 */
+    UINT8  pad[4];
   } fd[TASK_FD_MAX];
+  struct {
+    UINT64 offset;
+    UINT32 dir_index;
+    UINT16 status;
+    UINT16 refs;
+  } fd_state[TASK_FD_MAX];
   /* Signals: the dispositions, the blocked set and the pending set, plus
    * the frame a delivered signal interrupted. */
   signal_state_t sig;

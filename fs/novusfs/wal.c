@@ -191,10 +191,9 @@ static int wal_make_room(novusfs_fs_t *fs, UINT64 size) {
       fs->wal_corrupt = 1;
       return -1;
     }
-    if (fs->wal_active_txid != 0 && e.txid == fs->wal_active_txid) {
-      /* These bytes belong to the transaction that is still being
-       * written. Its redo has not run yet, so reclaiming them would drop
-       * the blocks it carried - the caller has to fail instead. */
+    if (fs->wal_redo_pending ||
+        (fs->wal_active_txid != 0 && e.txid == fs->wal_active_txid)) {
+      /* Never reclaim records needed by open or unapplied transactions. */
       return -1;
     }
     esz = novusfs_wal_entry_size(e.data_len);
@@ -441,10 +440,14 @@ static int wal_redo_pending(novusfs_fs_t *fs, UINT64 *applied) {
   return 0;
 }
 
-int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
+int novusfs_wal_commit_applied(novusfs_fs_t *fs, UINT64 txid, int *home_durable) {
   UINT64 applied = 0;
+  UINT64 saved_tail;
   UINT32 attempt;
 
+  if (home_durable != NULL) {
+    *home_durable = 0;
+  }
   if (fs == NULL || !fs->mounted || fs->wal_corrupt || txid == 0 ||
       fs->wal_active_txid != txid) {
     return -1;
@@ -460,8 +463,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
      * a *freed* block durable while the inode that names it stayed on the
      * medium untouched - the next allocation would hand that block out. Drop
      * the cache instead and let the medium answer again. */
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
   if (wal_append_entry(fs, txid, NOVUSFS_TX_COMMIT, 0, NULL, 0) != 0) {
@@ -472,29 +474,25 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
      * the inode that explains them never did. Dropping the cache makes the
      * medium's copy authoritative again - the same state the caller is told
      * about when it sees the failure. */
-    novusfs_bmap_invalidate(fs);
-    fs->wal_active_txid = 0;
+    novusfs_wal_abort(fs, txid);
     return -1;
   }
-  /* Publish the ring and its advanced write pointer in one flush, with the
-   * tail still on the group's first record.
-   *
-   * The marker is what makes the transaction durable at recovery, but a
-   * mount can only replay what the superblock tells it to look at.  Writing
-   * the new write pointer here - before the redo, and together with the ring
-   * bytes, because the flush at the end of novusfs_super_flush covers both
-   * and the ring writes came first - means a crash anywhere from now on
-   * leaves a volume that knows about this transaction and will finish it.  A
-   * marker that reached the medium while the old superblock still said
-   * "ring empty" would be invisible: recovery would see nothing to replay
-   * and accept a half-redone home image. */
-  if (novusfs_super_flush(fs) != 0) {
-    /* Same reasoning as above: the marker may be on the medium, but the
-     * superblock still points at the old ring position, so this group will
-     * not be replayed either. The staged bitmap image must not outlive the
-     * transaction that explained it. */
+  /* Make the log durable before advertising it in either superblock. */
+  if (blkdev_flush(fs->dev) != 0) {
+    novusfs_wal_abort(fs, txid);
+    return -1;
+  }
+  /* Publish the ring before redo. A failed backup write or flush can leave
+   * the primary published, so never roll the pointer back after this step. */
+  for (attempt = 0; attempt < WAL_REDO_ATTEMPTS; attempt++) {
+    if (novusfs_super_flush(fs) == 0) {
+      break;
+    }
+  }
+  if (attempt >= WAL_REDO_ATTEMPTS) {
     novusfs_bmap_invalidate(fs);
     fs->wal_active_txid = 0;
+    fs->wal_redo_pending = 1;
     return -1;
   }
   /* Ordering is marker (now durable), block redo, then the superblock
@@ -511,7 +509,7 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * was dropped and no later mount could replay them. The caller had already
    * been told "committed". */
   for (attempt = 0; attempt < WAL_REDO_ATTEMPTS; attempt++) {
-    if (wal_redo_pending(fs, &applied) == 0) {
+    if (wal_redo_pending(fs, &applied) == 0 && blkdev_flush(fs->dev) == 0) {
       break;
     }
   }
@@ -547,12 +545,26 @@ int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
    * older record for one of those blocks would be replayed over a newer
    * direct write on the next mount and silently revert it - a freed block
    * coming back allocated, a directory entry reappearing. */
+  if (home_durable != NULL) {
+    *home_durable = 1;
+  }
+  saved_tail = fs->sb.wal_tail_ptr;
   fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr % fs->wal_bytes;
-  /* Every group the ring held is on its home blocks again, so a later
-   * straight-through write may retire the ring. */
-  fs->wal_redo_pending = 0;
-  /* Persist the ring pointers together with the rest of the superblock. */
-  return novusfs_super_flush(fs);
+  for (attempt = 0; attempt < WAL_REDO_ATTEMPTS; attempt++) {
+    if (novusfs_super_flush(fs) == 0) {
+      fs->wal_redo_pending = 0;
+      return 0;
+    }
+  }
+  /* The resize is already durable, but the ring cannot be reused until a
+   * checkpoint can be published. */
+  fs->sb.wal_tail_ptr = saved_tail;
+  fs->wal_redo_pending = 1;
+  return -1;
+}
+
+int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid) {
+  return novusfs_wal_commit_applied(fs, txid, NULL);
 }
 
 void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid) {

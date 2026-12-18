@@ -92,8 +92,8 @@ typedef struct {
   INT64 usec;
 } user_timeval_t;
 
-_Static_assert(sizeof(user_stat_t) == 16u, "user stat ABI drift");
-_Static_assert(sizeof(user_dirent_t) == 68u, "user dirent ABI drift");
+_Static_assert(sizeof(user_stat_t) == FS_STAT_BYTES, "user stat ABI drift");
+_Static_assert(sizeof(user_dirent_t) == FS_DIRENT_BYTES, "user dirent ABI drift");
 _Static_assert(sizeof(user_timespec_t) == 16u, "user timespec ABI drift");
 _Static_assert(sizeof(user_timeval_t) == 16u, "user timeval ABI drift");
 
@@ -296,16 +296,16 @@ static int user_path(task_t *t, UINT64 va, char path[FS_PATH_MAX]) {
   memset(path, 0, FS_PATH_MAX);
   for (i = 0; i < FS_PATH_MAX; i++) {
     if (user_copy(t->cr3, va + i, &path[i], 1u, 0) != 0) {
-      return -1;
+      return SVC_EFAULT;
     }
     if (path[i] == '\0') {
       if (i == 0) {
-        return -1;
+        return SVC_ENOENT;
       }
-      return utf8_path_ok(path, i) ? 0 : -1;
+      return utf8_path_ok(path, i) ? 0 : SVC_EINVAL;
     }
   }
-  return -1;
+  return SVC_ENAMETOOLONG;
 }
 
 static int fs_fd_index(task_t *t, UINT64 fd) {
@@ -317,17 +317,6 @@ static int fs_fd_index(task_t *t, UINT64 fd) {
   index = fd - FS_FD_BASE;
   if (index >= TASK_FD_MAX || !t->fd[index].used) return -1;
   return (int)index;
-}
-
-/* Bounded local copy: path resolution splits its input in place. */
-static void path_copy(char *dst, const char *src, UINTN cap) {
-  UINTN i = 0;
-
-  while (i + 1u < cap && src[i] != '\0') {
-    dst[i] = src[i];
-    i++;
-  }
-  dst[i] = '\0';
 }
 
 /* The back end a descriptor was opened on. A NULL means a descriptor from
@@ -345,123 +334,254 @@ static vfs_fs_t *fd_fs(task_t *t, int index) {
  * move is possible, it just needs a copy and a delete, which the caller (the
  * shell's `mv`) does. Reported as a distinct code because the release
  * checklist asks cross-partition rename for EXDEV. */
-#define FS_EXDEV (-3)
+#define FS_EXDEV SVC_EXDEV
 /* -4: same file system, but this back end has no rename operation or the mount
  * is read-only. NovusFS, NTFS and ext4 all implement one; a back end without it
  * (FAT, ISO9660, exFAT) still gets a working move because the shell emulates it
  * with a copy and a delete, and a read-only mount fails at create time with its
  * own message. */
-#define FS_ENOTSUP (-4)
+#define FS_ENOTSUP SVC_ENOTSUP
 
 static UINT64 fs_fail(task_t *t) {
   return (t == NULL || !session_logged_in()) ? (UINT64)FS_EDENIED : (UINT64)-1;
 }
 
-/* The two open() flags the kernel acts on. SYS_OPEN takes the path in rdi
- * (NUL-terminated), the flags in rsi; bit 0 means "create when missing" - the
- * value the desktop has always passed - and 0x200 is O_TRUNC, the POSIX bit
- * applications already define in apps/src/sys.rs. O_TRUNC used to be accepted
- * and ignored: a program that opened a file for rewrite kept every byte past
- * what it wrote, so `echo short > f` over a longer f stayed long. The shell
- * and the file manager worked around it by unlinking the target first, which
- * loses the file outright if the create that follows fails. */
-#define FS_OPEN_CREATE 1u
-#define FS_OPEN_TRUNC  0x200u
+#define FS_O_CREAT  0x040u
+#define FS_O_EXCL   0x080u
+#define FS_O_TRUNC  0x200u
+#define FS_O_APPEND 0x400u
+#define FS_O_NONBLOCK 0x800u
+#define FS_AT_FDCWD ((UINT64)(INT64)-100)
+#define FS_ACCESS_RDONLY 1u
+#define FS_ACCESS_WRONLY 2u
+#define FS_OFFSET_MAX 0x7fffffffffffffffULL
+
+static int fs_free_slot(task_t *t) {
+  for (UINT32 i = 0; i < TASK_FD_MAX; i++) {
+    if (!t->fd[i].used) return (int)i;
+  }
+  return SVC_EMFILE;
+}
+
+static INT64 fs_install_fd(task_t *t, int slot, vfs_fs_t *fs, UINT32 ino,
+                          UINT8 is_dir, UINT8 access, UINT16 status) {
+  for (UINT32 d = 0; d < TASK_FD_MAX; d++) {
+    if (t->fd_state[d].refs != 0u) continue;
+    memset(&t->fd_state[d], 0, sizeof(t->fd_state[d]));
+    t->fd_state[d].refs = 1u;
+    t->fd_state[d].status = status;
+    memset(&t->fd[slot], 0, sizeof(t->fd[slot]));
+    t->fd[slot].ino = ino;
+    t->fd[slot].fs = fs;
+    t->fd[slot].used = 1;
+    t->fd[slot].is_dir = is_dir;
+    t->fd[slot].access = access;
+    t->fd[slot].description = (UINT8)d;
+    return FS_FD_BASE + slot;
+  }
+  return SVC_EMFILE;
+}
+
+static void fs_clear_fd(task_t *t, int slot) {
+  UINT8 d = t->fd[slot].description;
+  if (--t->fd_state[d].refs == 0u) memset(&t->fd_state[d], 0, sizeof(t->fd_state[d]));
+  memset(&t->fd[slot], 0, sizeof(t->fd[slot]));
+}
+
+/* A relative directory fd binds to an inode, not its mutable name. Without
+ * mount ancestry, refuse '..' instead of silently selecting a wrong mount. */
+static int fs_relative_leaf(vfs_fs_t *fs, UINT32 *dir, char *path, char **leaf) {
+  char *p = path;
+  UINT16 mode;
+  for (;;) {
+    char *start = p;
+    char *end;
+    UINTN n;
+
+    while (*p && *p != '/') p++;
+    end = p;
+    while (*p == '/') p++;
+    n = (UINTN)(end - start);
+    if (n > VFS_NAME_MAX) return SVC_ENAMETOOLONG;
+    *end = 0;
+    if (n == 2u && start[0] == '.' && start[1] == '.') return SVC_ENOTSUP;
+    if (*p == 0) {
+      *leaf = start;
+      return 0;
+    }
+    if (n == 1u && start[0] == '.') continue;
+    *dir = fs->lookup(fs, *dir, start);
+    if (*dir == 0u) return SVC_ENOENT;
+    if (fs->stat(fs, *dir, NULL, &mode) != 0) return SVC_EIO;
+    if (mode != VFS_MODE_DIR) return SVC_ENOTDIR;
+  }
+}
+
+static INT64 fs_open_path(task_t *t, UINT64 dirfd, char *path, UINT64 flags,
+                          UINT8 access) {
+  vfs_fs_t *fs = NULL;
+  UINT32 ino = 0, parent = 0;
+  UINT16 mode;
+  char *leaf = NULL;
+  const UINTN len = bounded_strlen(path, FS_PATH_MAX);
+  const int trailing_slash = len != 0u && path[len - 1u] == '/';
+  int slot = fs_free_slot(t);
+
+  if (slot < 0) return slot;
+  if (len == 0u) return SVC_ENOENT;
+  if (path[0] == '/' || dirfd == FS_AT_FDCWD) {
+    ino = vfs_resolve_path(path, &fs);
+    if (ino == 0u && (flags & FS_O_CREAT) != 0u && !trailing_slash &&
+        vfs_resolve_parent(path, &fs, &parent, &leaf) != 0) return SVC_ENOENT;
+  } else {
+    int d = fs_fd_index(t, dirfd);
+    int rc;
+    if (d < 0) return SVC_EBADF;
+    if (!t->fd[d].is_dir) return SVC_ENOTDIR;
+    fs = fd_fs(t, d);
+    if (fs == NULL) return SVC_EBADF;
+    parent = t->fd[d].ino;
+    rc = fs_relative_leaf(fs, &parent, path, &leaf);
+    if (rc != 0) return rc;
+    ino = (leaf[0] == '.' && leaf[1] == 0) ? parent : fs->lookup(fs, parent, leaf);
+    if (trailing_slash && ino == 0u) leaf = NULL;
+  }
+  if (ino == 0u) {
+    if (leaf == NULL || (flags & FS_O_CREAT) == 0u) return SVC_ENOENT;
+    if (vfs_name_is_dot(leaf)) return SVC_EINVAL;
+    if (fs->stat(fs, parent, NULL, &mode) != 0) return SVC_EIO;
+    if (mode != VFS_MODE_DIR) return SVC_ENOTDIR;
+    if (fs->readonly) return SVC_EROFS;
+    if (fs->creat == NULL) return SVC_ENOTSUP;
+    ino = fs->creat(fs, parent, leaf);
+    if (ino == 0u) return SVC_EIO;
+  } else {
+    if ((flags & (FS_O_CREAT | FS_O_EXCL)) == (FS_O_CREAT | FS_O_EXCL)) return SVC_EEXIST;
+    if (fs->stat(fs, ino, NULL, &mode) != 0) return SVC_EIO;
+    if (mode != VFS_MODE_FILE) return SVC_EISDIR;
+    if (trailing_slash) return SVC_ENOTDIR;
+    if (access != FS_ACCESS_RDONLY && fs->readonly &&
+        (access != 0u || (flags & FS_O_TRUNC) != 0u)) return SVC_EROFS;
+    if ((flags & FS_O_TRUNC) != 0u) {
+      if (fs->trunc == NULL) return SVC_ENOTSUP;
+      if (fs->trunc(fs, ino) != 0) return SVC_EIO;
+    }
+  }
+  return fs_install_fd(t, slot, fs, ino, 0u, access, (UINT16)(flags & (FS_O_APPEND | FS_O_NONBLOCK)));
+}
 
 static void sys_fs_open(trap_frame_t *f) {
   task_t *t = sched_current();
-  vfs_fs_t *fs = NULL;
   char path[FS_PATH_MAX];
-  char copy[FS_PATH_MAX];
-  UINT32 ino;
-  UINT32 parent;
-  char *leaf;
-  UINT32 i;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) { f->rax = fs_fail(t); return; }
-  ino = vfs_resolve_path(path, &fs);
-  if (ino != 0 && (f->rsi & FS_OPEN_TRUNC) != 0u) {
-    UINT64 size = 0;
-    UINT16 mode = 0;
-    /* Empty the existing file. A directory or a read-only volume is refused
-     * here, with the same answer as a failed create: the caller asked for a
-     * writable empty file and did not get one. */
-    if (fs == NULL || fs->readonly != 0u || fs->stat(fs, ino, &size, &mode) != 0 ||
-        mode != VFS_MODE_FILE) {
-      f->rax = fs_fail(t);
-      return;
-    }
-    if (fs->trunc != NULL) {
-      if (fs->trunc(fs, ino) != 0) { f->rax = fs_fail(t); return; }
-    } else {
-      /* A back end with no way to give storage back: drop the entry and make
-       * a new one, which is what the desktop used to do itself. */
-      path_copy(copy, path, sizeof(copy));
-      if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
-          fs->unlink(fs, parent, leaf) != 0) {
-        f->rax = fs_fail(t);
-        return;
-      }
-      ino = fs->creat(fs, parent, leaf);
-      if (ino == 0) { f->rax = fs_fail(t); return; }
-    }
-  }
-  if (ino == 0 && (f->rsi & FS_OPEN_CREATE) != 0u) {
-    path_copy(copy, path, sizeof(copy));
-    if (vfs_resolve_parent(copy, &fs, &parent, &leaf) != 0 ||
-        fs->readonly != 0u) { f->rax = fs_fail(t); return; }
-    ino = fs->creat(fs, parent, leaf);
-  }
-  if (ino == 0 || fs == NULL) { f->rax = fs_fail(t); return; }
-  for (i = 0; i < TASK_FD_MAX; i++) {
-    if (!t->fd[i].used) {
-      t->fd[i].ino = ino;
-      t->fd[i].offset = 0;
-      t->fd[i].dir_index = 0;
-      t->fd[i].is_dir = 0;
-      t->fd[i].fs = fs;
-      t->fd[i].used = 1;
-      f->rax = FS_FD_BASE + i;
-      return;
-    }
-  }
-  f->rax = fs_fail(t);
+  UINT64 flags = (f->rsi & 1u ? FS_O_CREAT : 0u) | (f->rsi & FS_O_TRUNC);
+  int rc;
+
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((f->rsi & ~(1ULL | FS_O_TRUNC)) != 0u) { f->rax = SVC_EINVAL; return; }
+  rc = user_path(t, f->rdi, path);
+  f->rax = rc != 0 ? (INT64)rc : fs_open_path(t, FS_AT_FDCWD, path, flags, 0u);
 }
 
-static void sys_fs_read(trap_frame_t *f) {
+static void sys_fs_openat(trap_frame_t *f) {
   task_t *t = sched_current();
-  vfs_fs_t *fs;
-  UINT8 buf[FS_IO_MAX];
-  INT64 n;
-  int index;
-  UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
-  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
-  fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = fs_fail(t); return; }
-  n = fs->read(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0 || user_copy(t->cr3, f->rsi, buf, (UINT64)n, 1) != 0) { f->rax = fs_fail(t); return; }
-  t->fd[index].offset += (UINT64)n;
-  t->disk_bytes += (UINT64)n;
-  f->rax = (UINT64)n;
+  char path[FS_PATH_MAX];
+  UINT64 len = f->r10, flags = f->rdx, mode = flags & 3u;
+  UINT8 access = mode == 0u ? FS_ACCESS_RDONLY : mode == 1u ? FS_ACCESS_WRONLY : 0u;
+
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if (len < 2u || len > sizeof(path) || mode == 3u ||
+      (flags & ~(3ULL | FS_O_CREAT | FS_O_EXCL | FS_O_TRUNC | FS_O_APPEND | FS_O_NONBLOCK)) != 0u ||
+      ((flags & FS_O_EXCL) != 0u && (flags & FS_O_CREAT) == 0u) ||
+      ((flags & FS_O_TRUNC) != 0u && access == FS_ACCESS_RDONLY)) {
+    f->rax = SVC_EINVAL;
+    return;
+  }
+  if (user_copy(t->cr3, f->rsi, path, len, 0) != 0) { f->rax = SVC_EFAULT; return; }
+  if (bounded_strlen(path, (UINTN)len) != len - 1u || !utf8_path_ok(path, len - 1u)) {
+    f->rax = SVC_EINVAL;
+    return;
+  }
+  f->rax = fs_open_path(t, f->rdi, path, flags, access);
 }
 
-static void sys_fs_write(trap_frame_t *f) {
-  task_t *t = sched_current();
-  vfs_fs_t *fs;
-  UINT8 buf[FS_IO_MAX];
-  int index;
-  UINT64 len = f->rdx > FS_IO_MAX ? FS_IO_MAX : f->rdx;
-  INT64 n;
-  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 ||
-      t->fd[index].is_dir || user_copy(t->cr3, f->rsi, buf, len, 0) != 0) { f->rax = fs_fail(t); return; }
-  fs = fd_fs(t, index);
-  if (fs == NULL || fs->readonly != 0u) { f->rax = fs_fail(t); return; }
-  n = fs->write(fs, t->fd[index].ino, t->fd[index].offset, buf, len);
-  if (n < 0) { f->rax = (UINT64)n; return; }
-  t->fd[index].offset += (UINT64)n;
-  t->disk_bytes += (UINT64)n;
-  f->rax = (UINT64)n;
+typedef struct { UINT64 base, len; } fs_iovec_t;
+_Static_assert(sizeof(fs_iovec_t) == 16u, "iovec ABI drift");
+
+static int fs_user_page(UINT64 va, int writable, void *arg) {
+  return vm_user_access(arg, va, writable) ? 0 : -1;
 }
+
+static INT64 fs_do_io(trap_frame_t *f, int write, int positioned, int vector) {
+  task_t *t = sched_current();
+  fs_iovec_t spans[FS_IOV_MAX];
+  UINT8 buf[FS_IO_MAX];
+  vfs_fs_t *fs;
+  UINT64 off, count, total = 0, done = 0;
+  INT64 n;
+  int slot;
+  UINT8 description;
+  vm_space_t space = {0};
+
+  if (t == NULL || !session_logged_in()) return SVC_EACCES;
+  slot = fs_fd_index(t, f->rdi);
+  if (slot < 0 || (write ? t->fd[slot].access == FS_ACCESS_RDONLY
+                         : t->fd[slot].access == FS_ACCESS_WRONLY)) return SVC_EBADF;
+  if (t->fd[slot].is_dir) return SVC_EISDIR;
+  description = t->fd[slot].description;
+  off = positioned ? f->r10 : t->fd_state[description].offset;
+  if (off > FS_OFFSET_MAX) return SVC_EINVAL;
+  if (vector) {
+    count = f->rdx;
+    if (count > FS_IOV_MAX) return SVC_EINVAL;
+    if (user_copy(t->cr3, f->rsi, spans, count * sizeof(spans[0]), 0) != 0) return SVC_EFAULT;
+  } else {
+    count = 1;
+    spans[0] = (fs_iovec_t){f->rsi, f->rdx};
+  }
+  space.pml4_phys = t->cr3 & ~0xfffULL;
+  for (UINT64 i = 0; i < count; i++) {
+    UINT64 len = spans[i].len;
+    if (len > FS_IO_MAX - total) len = FS_IO_MAX - total;
+    spans[i].len = len;
+    if (!svc_ptr_ok(spans[i].base, len, !write, fs_user_page, &space)) return SVC_EFAULT;
+    if (write && user_copy(t->cr3, spans[i].base, buf + total, len, 0) != 0) return SVC_EFAULT;
+    total += len;
+  }
+  if (total == 0u) return 0;
+  fs = fd_fs(t, slot);
+  if (fs == NULL) return SVC_EBADF;
+  if (write) {
+    if (fs->readonly) return SVC_EROFS;
+    if (fs->write == NULL) return SVC_ENOTSUP;
+    if (!positioned && (t->fd_state[description].status & FS_O_APPEND) != 0u && fs->stat(fs, t->fd[slot].ino, &off, NULL) != 0)
+      return SVC_EIO;
+    if (off > FS_OFFSET_MAX || total > FS_OFFSET_MAX - off) return SVC_EFBIG;
+    n = fs->write(fs, t->fd[slot].ino, off, buf, (UINT32)total);
+  } else {
+    if (fs->read == NULL) return SVC_ENOTSUP;
+    n = fs->read(fs, t->fd[slot].ino, off, buf, (UINT32)total);
+  }
+  if (n < 0) return n == SVC_EGENERIC ? SVC_EIO : n;
+  if ((UINT64)n > total || (UINT64)n > FS_OFFSET_MAX - off) return SVC_EIO;
+  if (!write) {
+    for (UINT64 i = 0; i < count && done < (UINT64)n; i++) {
+      UINT64 len = (UINT64)n - done;
+      if (len > spans[i].len) len = spans[i].len;
+      if (user_copy(t->cr3, spans[i].base, buf + done, len, 1) != 0) return SVC_EFAULT;
+      done += len;
+    }
+  }
+  if (!positioned && n > 0) t->fd_state[description].offset = off + (UINT64)n;
+  t->disk_bytes += (UINT64)n;
+  return n;
+}
+
+static void sys_fs_read(trap_frame_t *f)   { f->rax = fs_do_io(f, 0, 0, 0); }
+static void sys_fs_write(trap_frame_t *f)  { f->rax = fs_do_io(f, 1, 0, 0); }
+static void sys_fs_pread(trap_frame_t *f)  { f->rax = fs_do_io(f, 0, 1, 0); }
+static void sys_fs_pwrite(trap_frame_t *f) { f->rax = fs_do_io(f, 1, 1, 0); }
+static void sys_fs_readv(trap_frame_t *f)  { f->rax = fs_do_io(f, 0, 0, 1); }
+static void sys_fs_writev(trap_frame_t *f) { f->rax = fs_do_io(f, 1, 0, 1); }
 
 static void sys_fs_lseek(trap_frame_t *f) {
   task_t *t = sched_current();
@@ -470,36 +590,89 @@ static void sys_fs_lseek(trap_frame_t *f) {
   UINT16 mode;
   int index;
 
-  f->rax = (UINT64)-1;
-  if (t == NULL || !session_logged_in() || f->rdx > 2u ||
-      (index = fs_fd_index(t, f->rdi)) < 0 || t->fd[index].is_dir) {
-    return;
-  }
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((index = fs_fd_index(t, f->rdi)) < 0) { f->rax = SVC_EBADF; return; }
+  if (t->fd[index].is_dir) { f->rax = SVC_ESPIPE; return; }
+  f->rax = SVC_EINVAL;
+  if (f->rdx > 2u) return;
   fs = fd_fs(t, index);
-  if (fs == NULL || fs->stat(fs, t->fd[index].ino, &size, &mode) != 0 ||
-      mode != VFS_MODE_FILE) {
+  if (fs == NULL || fs->stat(fs, t->fd[index].ino, &size, &mode) != 0) {
+    f->rax = SVC_EIO;
     return;
   }
-  base = f->rdx == 0u ? 0u : (f->rdx == 1u ? t->fd[index].offset : size);
+  if (mode != VFS_MODE_FILE) { f->rax = SVC_ESPIPE; return; }
+  base = f->rdx == 0u ? 0u : (f->rdx == 1u ? t->fd_state[t->fd[index].description].offset : size);
   if ((delta >> 63) != 0u) {
     UINT64 magnitude = 0u - delta;
     if (magnitude > base) return;
     pos = base - magnitude;
   } else {
-    if (delta > (UINT64)-1 - base) return;
+    if (base > FS_OFFSET_MAX || delta > FS_OFFSET_MAX - base) { f->rax = SVC_EOVERFLOW; return; }
     pos = base + delta;
   }
-  if (pos > size || (pos >> 63) != 0u) return;
-  t->fd[index].offset = pos;
+  if (pos > FS_OFFSET_MAX) { f->rax = SVC_EOVERFLOW; return; }
+  t->fd_state[t->fd[index].description].offset = pos;
   f->rax = pos;
 }
 
 static void sys_fs_close(trap_frame_t *f) {
   task_t *t = sched_current();
-  int index = (t == NULL || !session_logged_in()) ? -1 : fs_fd_index(t, f->rdi);
-  if (index < 0) { f->rax = fs_fail(t); return; }
-  memset(&t->fd[index], 0, sizeof(t->fd[index]));
+  int slot = t == NULL ? -1 : fs_fd_index(t, f->rdi);
+  if (slot < 0) { f->rax = SVC_EBADF; return; }
+  fs_clear_fd(t, slot);
   f->rax = 0;
+}
+
+static INT64 fs_dup_into(task_t *t, int src, int dst) {
+  if (src != dst) {
+    if (t->fd[dst].used) fs_clear_fd(t, dst);
+    t->fd[dst] = t->fd[src];
+    t->fd_state[t->fd[src].description].refs++;
+  }
+  return FS_FD_BASE + dst;
+}
+
+static INT64 fs_dup_min(task_t *t, int src, UINT64 minimum) {
+  if (minimum >= FS_FD_BASE + TASK_FD_MAX) return SVC_EINVAL;
+  if (minimum < FS_FD_BASE) minimum = FS_FD_BASE;
+  for (UINT64 fd = minimum; fd < FS_FD_BASE + TASK_FD_MAX; fd++) {
+    if (!t->fd[fd - FS_FD_BASE].used) return fs_dup_into(t, src, (int)(fd - FS_FD_BASE));
+  }
+  return SVC_EMFILE;
+}
+
+static void sys_fs_dup(trap_frame_t *f) {
+  task_t *t = sched_current();
+  int src = t == NULL ? -1 : fs_fd_index(t, f->rdi);
+  f->rax = src < 0 ? SVC_EBADF : fs_dup_min(t, src, FS_FD_BASE);
+}
+
+static void sys_fs_dup2(trap_frame_t *f) {
+  task_t *t = sched_current();
+  int src = t == NULL ? -1 : fs_fd_index(t, f->rdi);
+  f->rax = src < 0 || f->rsi < FS_FD_BASE || f->rsi >= FS_FD_BASE + TASK_FD_MAX
+             ? SVC_EBADF : fs_dup_into(t, src, (int)(f->rsi - FS_FD_BASE));
+}
+
+static void sys_fs_fcntl(trap_frame_t *f) {
+  task_t *t = sched_current();
+  int src = t == NULL ? -1 : fs_fd_index(t, f->rdi);
+  UINT8 d;
+  if (src < 0) { f->rax = SVC_EBADF; return; }
+  d = t->fd[src].description;
+  switch (f->rsi) {
+  case 0u: f->rax = fs_dup_min(t, src, f->rdx); return;
+  case 3u:
+    f->rax = t->fd_state[d].status | (t->fd[src].is_dir || t->fd[src].access == FS_ACCESS_RDONLY
+                                    ? 0u : t->fd[src].access == FS_ACCESS_WRONLY ? 1u : 2u);
+    return;
+  case 4u:
+    if ((f->rdx & ~(3ULL | FS_O_APPEND | FS_O_NONBLOCK)) != 0u) break;
+    t->fd_state[d].status = (UINT16)(f->rdx & (FS_O_APPEND | FS_O_NONBLOCK));
+    f->rax = 0;
+    return;
+  }
+  f->rax = SVC_EINVAL;
 }
 
 static void sys_fs_stat(trap_frame_t *f) {
@@ -554,25 +727,19 @@ static void sys_fs_opendir(trap_frame_t *f) {
   vfs_fs_t *fs = NULL;
   char path[FS_PATH_MAX];
   UINT32 ino;
-  UINT64 size;
   UINT16 mode;
-  UINT32 i;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
-      (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
-      fs->stat(fs, ino, &size, &mode) != 0 || mode != VFS_MODE_DIR) { f->rax = fs_fail(t); return; }
-  for (i = 0; i < TASK_FD_MAX; i++) {
-    if (!t->fd[i].used) {
-      t->fd[i].ino = ino;
-      t->fd[i].offset = 0;
-      t->fd[i].dir_index = 0;
-      t->fd[i].is_dir = 1;
-      t->fd[i].fs = fs;
-      t->fd[i].used = 1;
-      f->rax = FS_FD_BASE + i;
-      return;
-    }
-  }
-  f->rax = fs_fail(t);
+  int slot, rc;
+
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  rc = user_path(t, f->rdi, path);
+  if (rc != 0) { f->rax = (INT64)rc; return; }
+  slot = fs_free_slot(t);
+  if (slot < 0) { f->rax = (INT64)slot; return; }
+  ino = vfs_resolve_path(path, &fs);
+  if (ino == 0u || fs == NULL) { f->rax = SVC_ENOENT; return; }
+  if (fs->stat(fs, ino, NULL, &mode) != 0) { f->rax = SVC_EIO; return; }
+  if (mode != VFS_MODE_DIR) { f->rax = SVC_ENOTDIR; return; }
+  f->rax = fs_install_fd(t, slot, fs, ino, 1u, 0u, 0u);
 }
 
 typedef struct { UINT32 skip; UINT32 seen; user_dirent_t *entry; vfs_fs_t *fs; } readdir_ctx_t;
@@ -591,18 +758,21 @@ static void sys_fs_readdir(trap_frame_t *f) {
   user_dirent_t out;
   readdir_ctx_t ctx;
   int index;
-  if (t == NULL || !session_logged_in() || (index = fs_fd_index(t, f->rdi)) < 0 || !t->fd[index].is_dir) { f->rax = fs_fail(t); return; }
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((index = fs_fd_index(t, f->rdi)) < 0) { f->rax = SVC_EBADF; return; }
+  if (!t->fd[index].is_dir) { f->rax = SVC_ENOTDIR; return; }
+  if (f->rdx != 0u && f->rdx < sizeof(out)) { f->rax = SVC_ERANGE; return; }
   fs = fd_fs(t, index);
-  if (fs == NULL) { f->rax = fs_fail(t); return; }
+  if (fs == NULL) { f->rax = SVC_EIO; return; }
   memset(&out, 0, sizeof(out));
-  ctx.skip = t->fd[index].dir_index;
+  ctx.skip = t->fd_state[t->fd[index].description].dir_index;
   ctx.seen = 0;
   ctx.entry = &out;
   ctx.fs = fs;
-  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = fs_fail(t); return; }
+  if (fs->readdir(fs, t->fd[index].ino, fs_readdir_pick, &ctx) != 0) { f->rax = SVC_EIO; return; }
   if (ctx.seen <= ctx.skip) { f->rax = 0; return; }
-  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = fs_fail(t); return; }
-  t->fd[index].dir_index++;
+  if (user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) != 0) { f->rax = SVC_EFAULT; return; }
+  t->fd_state[t->fd[index].description].dir_index++;
   f->rax = 1;
 }
 
@@ -639,6 +809,87 @@ static void sys_fs_unlink(trap_frame_t *f) {
   }
   if (vfs_mount_unlink_path(path) != 0) { f->rax = fs_fail(t); return; }
   f->rax = 0;
+}
+
+static void sys_fs_rmdir(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char path[FS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+  UINT32 ino;
+  int rc;
+
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  rc = user_path(t, f->rdi, path);
+  if (rc != 0) { f->rax = (INT64)rc; return; }
+  ino = vfs_resolve_path(path, &fs);
+  if (ino != 0u && sched_fs_busy(fs, ino)) { f->rax = SVC_EBUSY; return; }
+  f->rax = (INT64)vfs_mount_rmdir_path(path);
+}
+
+static INT64 fs_resize(vfs_fs_t *fs, UINT32 ino, UINT64 size) {
+  UINT16 mode;
+  if (fs == NULL) return SVC_EBADF;
+  if (fs->readonly) return SVC_EROFS;
+  if (fs->stat(fs, ino, NULL, &mode) != 0) return SVC_EIO;
+  if (mode != VFS_MODE_FILE) return SVC_EISDIR;
+  if (fs->kind == VFS_KIND_NOVUSFS) return novusfs_resize(fs->ctx, ino, size);
+  if (size == 0u && fs->trunc != NULL) return fs->trunc(fs, ino) == 0 ? 0 : SVC_EIO;
+  return SVC_ENOTSUP;
+}
+
+static void sys_fs_truncate(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char path[FS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+  UINT32 ino;
+  int rc;
+
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  rc = user_path(t, f->rdi, path);
+  if (rc != 0) { f->rax = (INT64)rc; return; }
+  ino = vfs_resolve_path(path, &fs);
+  f->rax = ino == 0u ? SVC_ENOENT : fs_resize(fs, ino, f->rsi);
+}
+
+static void sys_fs_ftruncate(trap_frame_t *f) {
+  task_t *t = sched_current();
+  int slot;
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  slot = fs_fd_index(t, f->rdi);
+  if (slot < 0 || t->fd[slot].access == FS_ACCESS_RDONLY) { f->rax = SVC_EBADF; return; }
+  f->rax = fs_resize(fd_fs(t, slot), t->fd[slot].ino, f->rsi);
+}
+
+static void sys_fs_sync(trap_frame_t *f) {
+  task_t *t = sched_current();
+  int slot;
+  vfs_fs_t *fs;
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((slot = fs_fd_index(t, f->rdi)) < 0) { f->rax = SVC_EBADF; return; }
+  if (f->rsi > 1u) { f->rax = SVC_EINVAL; return; }
+  fs = fd_fs(t, slot);
+  if (fs == NULL || fs->sync == NULL) { f->rax = SVC_ENOTSUP; return; }
+  f->rax = fs->sync(fs) == 0 ? 0 : SVC_EIO;
+}
+
+static void sys_fs_ioctl(trap_frame_t *f) {
+  task_t *t = sched_current();
+  f->rax = t == NULL || fs_fd_index(t, f->rdi) < 0 ? SVC_EBADF : SVC_ENOTTY;
+}
+
+static void sys_fs_fstat(trap_frame_t *f) {
+  task_t *t = sched_current();
+  user_stat_t out = {0};
+  vfs_fs_t *fs;
+  int slot;
+  if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((slot = fs_fd_index(t, f->rdi)) < 0) { f->rax = SVC_EBADF; return; }
+  fs = fd_fs(t, slot);
+  if (fs == NULL || fs->stat(fs, t->fd[slot].ino, &out.size, &out.mode) != 0) {
+    f->rax = SVC_EIO;
+    return;
+  }
+  f->rax = user_copy(t->cr3, f->rsi, &out, sizeof(out), 1) == 0 ? 0 : SVC_EFAULT;
 }
 
 static void sys_fs_link(trap_frame_t *f) {
@@ -1769,6 +2020,20 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_UNLINK, "unlink", sys_fs_unlink},
     {SYS_RENAME, "rename", sys_fs_rename},
     {SYS_LINK, "link", sys_fs_link},
+    {SYS_OPENAT, "openat", sys_fs_openat},
+    {SYS_PREAD, "pread", sys_fs_pread},
+    {SYS_PWRITE, "pwrite", sys_fs_pwrite},
+    {SYS_FSYNC, "fsync", sys_fs_sync},
+    {SYS_READV, "readv", sys_fs_readv},
+    {SYS_WRITEV, "writev", sys_fs_writev},
+    {SYS_FTRUNCATE, "ftruncate", sys_fs_ftruncate},
+    {SYS_RMDIR, "rmdir", sys_fs_rmdir},
+    {SYS_IOCTL, "ioctl", sys_fs_ioctl},
+    {SYS_FSTAT, "fstat", sys_fs_fstat},
+    {SYS_TRUNCATE, "truncate", sys_fs_truncate},
+    {SYS_DUP, "dup", sys_fs_dup},
+    {SYS_DUP2, "dup2", sys_fs_dup2},
+    {SYS_FCNTL, "fcntl", sys_fs_fcntl},
     {SYS_MOUNT, "mount", sys_fs_mount},
     {SYS_UMOUNT, "umount", sys_fs_umount},
     {SYS_MOUNTS, "mounts", sys_fs_mounts},

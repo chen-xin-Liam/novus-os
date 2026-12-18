@@ -32,6 +32,11 @@
 #define PTE_FLAGS 0x0000000000000FFFULL
 #define PTE_NX 0x8000000000000000ULL
 
+#ifndef VM_INVALIDATE
+#define VM_INVALIDATE(va) \
+  __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory")
+#endif
+
 static UINT64 *table(UINT64 phys) { return (UINT64 *)phys_to_virt(phys); }
 
 static UINT32 g_vm_duplicate_maps;
@@ -207,7 +212,9 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
     return -1;
   }
   if ((va >= VM_ANON_BASE && va < VM_ANON_BASE + VM_ANON_WINDOW) !=
-      ((prot & VM_PROT_ANON) != 0u)) {
+      ((prot & VM_PROT_ANON) != 0u) ||
+      ((prot & VM_PROT_ANON) != 0u &&
+       (prot & (VM_PROT_EXEC | VM_PROT_SHARED)) != 0u)) {
     return -1;
   }
   /* A process lives in the lower half. Refusing the rest keeps the kernel
@@ -332,7 +339,7 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
     pt[i1] |= PTE_NX;
   }
 
-  __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+  VM_INVALIDATE(va);
   return 0;
 }
 
@@ -354,15 +361,30 @@ static void anon_release(vm_space_t *sp, UINT64 begin, UINT64 end) {
     UINT64 phys = *leaf & PTE_ADDR4K;
 
     *leaf = 0;
-    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+    VM_INVALIDATE(va);
     pmm_free_page((void *)(UINTN)phys);
   }
+}
+
+/* The arena occupies a single PD; a maximum-size mapping can touch one
+ * extra 2 MiB entry when its start is not aligned. On failure, restore
+ * only the table links in this range, before returning the new tables. */
+_Static_assert((VM_ANON_BASE >> 30) ==
+                   ((VM_ANON_BASE + VM_ANON_WINDOW - 1u) >> 30),
+               "anonymous arena must share one PD");
+
+static UINT64 *present_table(UINT64 entry) {
+  return (entry & (PTE_P | PTE_PS)) == PTE_P ? table(entry & PTE_ADDR4K) : NULL;
 }
 
 INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
   UINT64 begin = VM_ANON_BASE;
   UINT64 va;
   UINT64 run = 0;
+  UINT64 *pml4_slot, *pdpt_slot = NULL, *pdpt, *pd = NULL;
+  UINT64 old_pml4, old_pdpt = 0;
+  UINT64 old_pd[VM_ANON_MAX_LEN / (1u << 21) + 1u];
+  UINT32 first, count, tables_before;
 
   if (len == 0u || len > VM_ANON_MAX_LEN || (prot != 1u && prot != 3u)) {
     return -1;
@@ -379,6 +401,19 @@ INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
   }
   if (run != len) return -1;
   begin = va + 4096u - len;
+  first = (UINT32)((begin >> 21) & 511u);
+  count = (UINT32)((va >> 21) & 511u) - first + 1u;
+  tables_before = sp->npages;
+  pml4_slot = &table(sp->pml4_phys)[(begin >> 39) & 511u];
+  old_pml4 = *pml4_slot;
+  pdpt = present_table(old_pml4);
+  if (pdpt != NULL) {
+    pdpt_slot = &pdpt[(begin >> 30) & 511u];
+    old_pdpt = *pdpt_slot;
+    if ((old_pdpt & (PTE_P | PTE_PS)) == (PTE_P | PTE_PS)) return -1;
+    pd = present_table(old_pdpt);
+    if (pd != NULL) memcpy(old_pd, pd + first, count * sizeof(old_pd[0]));
+  }
   for (va = begin; va < begin + len; va += 4096u) {
     void *page = pmm_alloc_page();
     UINT64 phys = (UINT64)(UINTN)page;
@@ -391,6 +426,15 @@ INT64 vm_anon_map(vm_space_t *sp, UINT64 len, UINT64 prot) {
       pmm_free_page(page);
     }
     anon_release(sp, begin, va);
+    if (pd != NULL) memcpy(pd + first, old_pd, count * sizeof(old_pd[0]));
+    if (pdpt_slot != NULL) *pdpt_slot = old_pdpt;
+    *pml4_slot = old_pml4;
+    while (sp->npages > tables_before) {
+      UINT64 phys = sp->pages[--sp->npages];
+
+      sp->pages[sp->npages] = 0;
+      pmm_free_page((void *)(UINTN)phys);
+    }
     return -1;
   }
   return (INT64)begin;

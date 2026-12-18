@@ -354,6 +354,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
           -DCONFIG_NOVUS_LOG_DEBUG=$(if $(filter y 1,$(CONFIG_NOVUS_LOG_DEBUG) $(E2E)),1,0) \
           -DCONFIG_NOVUS_KLOG_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_KLOG_SELFTEST)),1,0) \
+          -DCONFIG_NOVUS_FILEIO_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),1,0) \
           -DNOVUS_HTTPS_E2E_PROBE=$(E2E) \
           -DNOVUS_HDA_SELFTEST=$(if $(filter 1,$(HDA)),1,0) \
           -DNOVUS_PAT_LATE=$(if $(filter 0,$(PATLATE)),0,1) \
@@ -639,7 +640,7 @@ NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
 $(APPS_STAMP): $(APPS_DEPS) $(CFLAGS_STAMP) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(APPS_DIR) && CARGO_TARGET_DIR=$(APPS_TARGET) $(CARGO) build --release \
-	--target x86_64-unknown-none
+	--target x86_64-unknown-none $(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),--features fileio-selftest,)
 	@touch $@
 
 out/apps/%.bin: $(APPS_STAMP) | out

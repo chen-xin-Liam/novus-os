@@ -304,106 +304,6 @@ static void novusfs_free_inode_blocks(novusfs_fs_t *fs,
   kfree(l1);
 }
 
-/* Apply one decision to every block an inode mapping names.
- *
- * `release` hands each block back to the bitmap (only when it is still marked
- * used, so repeating the walk costs nothing); otherwise each block is marked
- * used again. The walk never modifies the inode, and it reads the indirect
- * lists from the medium - their bytes stay readable after the release, which
- * is what makes "release, then take back" possible at all. */
-static void novusfs_inode_map_apply(novusfs_fs_t *fs,
-                                    const novusfs_inode_t *in, int release) {
-  UINT64 *l1;
-  UINT32  i;
-  UINT32  j;
-
-  if (fs == NULL || in == NULL) {
-    return;
-  }
-  for (i = 0u; i < NOVUSFS_NDIR; i++) {
-    if (in->dblock[i] != 0u) {
-      if (release != 0) {
-        if (novusfs_balloc_is_used(fs, in->dblock[i]) == 1) {
-          novusfs_balloc_free(fs, in->dblock[i]);
-        }
-      } else {
-        (VOID)novusfs_balloc_reserve(fs, in->dblock[i]);
-      }
-    }
-  }
-  l1 = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
-  if (l1 == NULL) {
-    return;
-  }
-  if (in->iblk != 0u && novusfs_read_block(fs, in->iblk, l1) == 0) {
-    for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
-      if (l1[i] != 0u) {
-        if (release != 0) {
-          if (novusfs_balloc_is_used(fs, l1[i]) == 1) {
-            novusfs_balloc_free(fs, l1[i]);
-          }
-        } else {
-          (VOID)novusfs_balloc_reserve(fs, l1[i]);
-        }
-      }
-    }
-    if (release != 0) {
-      if (novusfs_balloc_is_used(fs, in->iblk) == 1) {
-        novusfs_balloc_free(fs, in->iblk);
-      }
-    } else {
-      (VOID)novusfs_balloc_reserve(fs, in->iblk);
-    }
-  }
-  if (in->diblk != 0u && novusfs_read_block(fs, in->diblk, l1) == 0) {
-    UINT64 *list = (UINT64 *)kmalloc(NOVUSFS_BLOCK_SIZE);
-
-    if (list != NULL) {
-      memcpy(list, l1, NOVUSFS_BLOCK_SIZE);
-      for (i = 0u; i < NOVUSFS_INDIRECT_CNT; i++) {
-        if (list[i] == 0u || novusfs_read_block(fs, list[i], l1) != 0) {
-          continue;
-        }
-        for (j = 0u; j < NOVUSFS_INDIRECT_CNT; j++) {
-          if (l1[j] != 0u) {
-            if (release != 0) {
-              if (novusfs_balloc_is_used(fs, l1[j]) == 1) {
-                novusfs_balloc_free(fs, l1[j]);
-              }
-            } else {
-              (VOID)novusfs_balloc_reserve(fs, l1[j]);
-            }
-          }
-        }
-        if (release != 0) {
-          if (novusfs_balloc_is_used(fs, list[i]) == 1) {
-            novusfs_balloc_free(fs, list[i]);
-          }
-        } else {
-          (VOID)novusfs_balloc_reserve(fs, list[i]);
-        }
-      }
-      kfree(list);
-    }
-    if (release != 0) {
-      if (novusfs_balloc_is_used(fs, in->diblk) == 1) {
-        novusfs_balloc_free(fs, in->diblk);
-      }
-    } else {
-      (VOID)novusfs_balloc_reserve(fs, in->diblk);
-    }
-  }
-  kfree(l1);
-}
-
-/* Take back every block an inode mapping names. Runs when a release turned
- * out not to be durable: the inode on the medium still owns those blocks, so
- * they must not stay on offer. A block already marked used is left alone. */
-static void novusfs_inode_reserve(novusfs_fs_t *fs,
-                                  const novusfs_inode_t *in) {
-  novusfs_inode_map_apply(fs, in, 0);
-}
-
 /* Remove one name from a directory. The change goes through the write
  * ahead log like every other metadata change, so a power cut leaves the
  * directory as it was. */
@@ -1328,90 +1228,249 @@ int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
   return 0;
 }
 
-int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
-  novusfs_inode_t in;
-  novusfs_inode_t old;
-  novusfs_inode_t drop;
-  novusfs_inode_t back;
-  UINT64 txid;
-  UINT32 i;
+/* Unlike the ordinary bmap lookup, a failed pointer-block read must not
+ * masquerade as a hole when changing which bytes an inode exposes. */
+static int resize_read_block(novusfs_fs_t *fs, UINT64 blk, void *buf) {
+  if (blk < fs->data_start || blk - fs->data_start >= fs->data_blocks ||
+      novusfs_read_block(fs, blk, buf) != 0) {
+    return SVC_EIO;
+  }
+  return 0;
+}
 
-  if (fs == NULL || !fs->mounted) {
-    return -1;
-  }
-  if (novusfs_inode_read(fs, ino, &in) != 0) {
-    return -1;
-  }
-  if (in.mode != NOVUSFS_IFILE) {
-    return -1; /* a directory is removed, not emptied */
-  }
-  /* Keep the mapping that is about to be dropped: it is what the second half
-   * of the operation returns to the bitmap, and what a commit that never
-   * reached the medium has to give back. */
-  old = in;
-  drop = in;
-  for (i = 0; i < NOVUSFS_NDIR; i++) {
-    in.dblock[i] = 0;
-  }
-  in.iblk = 0;
-  in.diblk = 0;
-  in.blocks = 0;
-  in.size = 0;
+static int resize_zero_tail(novusfs_fs_t *fs, const novusfs_inode_t *in,
+                            UINT64 eof, UINT64 txid) {
+  UINT64 boff = eof % NOVUSFS_BLOCK_SIZE;
+  UINT64 lblk = eof / NOVUSFS_BLOCK_SIZE;
+  UINT64 blk;
+  UINT64 *entries = (UINT64 *)(VOID *)fs->blkbuf;
 
-  /* Emptying a file is two metadata changes at once - the inode stops naming
-   * the blocks and the bitmap starts offering them again - and the volume
-   * must never show one without the other. Written straight through, a cut
-   * between the two left a zero-length file whose blocks stayed marked used
-   * and could never be allocated again; the allocator, not the file, ended up
-   * owning them.
-   *
-   * Both changes therefore ride one transaction. The cleared inode is staged
-   * first: if that fails nothing has been released and the file is untouched.
-   * The frees only touch the staged bitmap image here, and the commit logs
-   * that image together with the inode before its marker lands, so replay
-   * applies both or neither. */
-  txid = novusfs_wal_begin(fs);
-  if (txid == 0u) {
-    return -1;
-  }
-  if (novusfs_inode_write_tx(fs, &in, txid) != 0) {
-    novusfs_wal_abort(fs, txid);
-    kputs("[NOVS] truncate: cleared inode not staged\n");
-    return -1;
-  }
-  (VOID)novusfs_inode_trim(fs, &drop, 0);
-  if (novusfs_wal_commit(fs, txid) != 0) {
-    kputs("[NOVS] truncate: commit reported a failure\n");
-  }
-
-  /* The commit's own answer is not the last word: a failure can come before
-   * the redo (nothing changed, the file is untouched) or after it, in the
-   * bookkeeping flush that follows (the cleared inode is home and only the
-   * ring pointer lagged). What the caller is told has to match what the
-   * volume now holds, so the home inode is read back and decides.
-   *
-   * Cleared: the transaction is on the medium - finish the job by making the
-   * bitmap agree, in case the commit died between the inode redo and the
-   * bitmap redo. The walk only frees bits that are still set, so the normal
-   * path costs no write here.
-   *
-   * Still holding blocks: the bitmap may already be offering them (a commit
-   * that died after the bitmap redo), and that is the one direction that
-   * corrupts data instead of leaking space - the next writer would take a
-   * block this inode still names. Take every block back and fail the call;
-   * the file then really does still hold its bytes and its blocks. */
-  if (novusfs_inode_read(fs, ino, &back) != 0) {
-    kputs("[NOVS] truncate: inode unreadable after commit\n");
-    return -1;
-  }
-  if (back.size == 0u && back.blocks == 0u && back.iblk == 0u &&
-      back.diblk == 0u) {
-    novusfs_inode_map_apply(fs, &old, 1);
+  if (boff == 0u) {
     return 0;
   }
-  kputs("[NOVS] truncate: clear not durable, blocks taken back\n");
-  novusfs_inode_reserve(fs, &old);
-  return -1;
+  if (lblk < NOVUSFS_NDIR) {
+    blk = in->dblock[lblk];
+  } else {
+    lblk -= NOVUSFS_NDIR;
+    if (lblk < NOVUSFS_INDIRECT_CNT) {
+      blk = in->iblk;
+    } else {
+      lblk -= NOVUSFS_INDIRECT_CNT;
+      blk = in->diblk;
+      if (blk != 0u) {
+        if (resize_read_block(fs, blk, entries) != 0) {
+          return SVC_EIO;
+        }
+        blk = entries[lblk / NOVUSFS_INDIRECT_CNT];
+      }
+      lblk %= NOVUSFS_INDIRECT_CNT;
+    }
+    if (blk != 0u) {
+      if (resize_read_block(fs, blk, entries) != 0) {
+        return SVC_EIO;
+      }
+      blk = entries[lblk];
+    }
+  }
+  if (blk == 0u) {
+    return 0;
+  }
+  if (resize_read_block(fs, blk, fs->blkbuf) != 0) {
+    return SVC_EIO;
+  }
+  memset(fs->blkbuf + boff, 0, NOVUSFS_BLOCK_SIZE - boff);
+  return novusfs_wal_log_block(fs, txid, blk, fs->blkbuf,
+                              NOVUSFS_BLOCK_SIZE) == 0 ? 0 : SVC_EIO;
+}
+
+typedef struct resize_map_edit {
+  UINT64 block;
+  UINT64 *image;
+} resize_map_edit_t;
+
+/* Rewrite at most one partially kept leaf. Entirely discarded pointer
+ * blocks only need bitmap edits, no redo for the old contents. */
+static int resize_trim_leaf(novusfs_fs_t *fs, UINT64 blk, UINT64 keep,
+                            novusfs_bmap_edit_t **edits, UINT32 *freed,
+                            UINT64 *remaining, UINT64 txid) {
+  UINT64 *entries = (UINT64 *)(VOID *)fs->blkbuf;
+  int changed = 0, live = 0, rc;
+
+  *remaining = blk;
+  if (blk == 0u || keep >= NOVUSFS_INDIRECT_CNT) {
+    return 0;
+  }
+  if (resize_read_block(fs, blk, entries) != 0) {
+    return SVC_EIO;
+  }
+  for (UINT64 i = 0; i < NOVUSFS_INDIRECT_CNT; i++) {
+    if (entries[i] == 0u) {
+      continue;
+    }
+    if (i < keep) {
+      live = 1;
+      continue;
+    }
+    rc = novusfs_bmap_stage_free(fs, edits, entries[i]);
+    if (rc != 0) {
+      return rc;
+    }
+    entries[i] = 0;
+    ++*freed;
+    changed = 1;
+  }
+  if (!live) {
+    rc = novusfs_bmap_stage_free(fs, edits, blk);
+    if (rc != 0) {
+      return rc;
+    }
+    ++*freed;
+    *remaining = 0;
+  } else if (changed && novusfs_wal_log_block(fs, txid, blk, entries,
+                                              NOVUSFS_BLOCK_SIZE) != 0) {
+    return SVC_EIO;
+  }
+  return 0;
+}
+
+static int resize_trim(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 keep,
+                       novusfs_bmap_edit_t **edits, UINT64 txid) {
+  const UINT64 dbl_base = NOVUSFS_NDIR + NOVUSFS_INDIRECT_CNT;
+  UINT32 freed = 0;
+  UINT64 left;
+  int rc;
+
+  for (UINT64 i = keep; i < NOVUSFS_NDIR; i++) {
+    if (in->dblock[i] != 0u) {
+      rc = novusfs_bmap_stage_free(fs, edits, in->dblock[i]);
+      if (rc != 0) {
+        return rc;
+      }
+      in->dblock[i] = 0;
+      freed++;
+    }
+  }
+  rc = resize_trim_leaf(fs, in->iblk, keep > NOVUSFS_NDIR ? keep - NOVUSFS_NDIR : 0u,
+                        edits, &freed, &left, txid);
+  if (rc != 0) {
+    return rc;
+  }
+  in->iblk = left;
+  if (in->diblk != 0u) {
+    UINT64 *root = novusfs_alloc(NOVUSFS_BLOCK_SIZE);
+    int changed = 0, live = 0;
+
+    if (root == NULL) {
+      return SVC_ENOMEM;
+    }
+    rc = resize_read_block(fs, in->diblk, root);
+    for (UINT64 i = 0; rc == 0 && i < NOVUSFS_INDIRECT_CNT; i++) {
+      UINT64 start = dbl_base + i * NOVUSFS_INDIRECT_CNT;
+
+      rc = resize_trim_leaf(fs, root[i], keep > start ? keep - start : 0u,
+                            edits, &freed, &left, txid);
+      live |= left != 0u;
+      changed |= left != root[i];
+      root[i] = left;
+    }
+    if (rc == 0 && !live) {
+      rc = novusfs_bmap_stage_free(fs, edits, in->diblk);
+      if (rc == 0) {
+        in->diblk = 0;
+        freed++;
+      }
+    } else if (rc == 0 && changed &&
+               novusfs_wal_log_block(fs, txid, in->diblk, root,
+                                     NOVUSFS_BLOCK_SIZE) != 0) {
+      rc = SVC_EIO;
+    }
+    novusfs_free(root);
+    if (rc != 0) {
+      return rc;
+    }
+  }
+  if (freed > in->blocks) {
+    return SVC_EIO;
+  }
+  in->blocks -= freed;
+  return 0;
+}
+
+int novusfs_resize(novusfs_fs_t *fs, UINT32 ino, UINT64 size) {
+  novusfs_inode_t in;
+  novusfs_bmap_edit_t *edits = NULL;
+  UINT64 old_size, txid;
+  int home_durable, rc;
+
+  if (fs == NULL || !fs->mounted) {
+    return SVC_EINVAL;
+  }
+  if (size > NOVUSFS_FILE_MAX || size > (UINT64)(UINT32)~0u) {
+    return SVC_EFBIG;
+  }
+  if (ino == 0u || ino >= fs->sb.inode_count) {
+    return SVC_ENOENT;
+  }
+  if (fs->wal_active_txid != 0u) {
+    return SVC_EBUSY;
+  }
+  /* Do not take a snapshot of home metadata over unresolved older redo. */
+  if (fs->wal_corrupt || fs->wal_redo_pending ||
+      novusfs_inode_read(fs, ino, &in) != 0) {
+    return SVC_EIO;
+  }
+  if (in.mode != NOVUSFS_IFILE) {
+    return in.mode == NOVUSFS_IDIR ? SVC_EISDIR : SVC_ENOENT;
+  }
+  old_size = in.size;
+  if (old_size > NOVUSFS_FILE_MAX) {
+    return SVC_EIO;
+  }
+  if (size == old_size && (size != 0u || in.blocks == 0u)) {
+    return 0;
+  }
+  if (novusfs_bmap_sync(fs) != 0 || novusfs_wal_retire(fs) != 0) {
+    return SVC_EIO;
+  }
+  txid = novusfs_wal_begin(fs);
+  if (txid == 0u) {
+    return SVC_EIO;
+  }
+
+  /* Redo installs the new EOF before the tail is cleared, so even interrupted
+   * shrinking redo will not expose the zeros as part of the old file. On
+   * extension clear the old EOF tail first, before making it visible. */
+  if (size > old_size) {
+    rc = resize_zero_tail(fs, &in, old_size, txid);
+  } else {
+    rc = resize_trim(fs, &in, (size + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE,
+                     &edits, txid);
+  }
+  in.size = (UINT32)size;
+  in.mtime = ++fs->mtime_counter;
+  if (rc == 0 && novusfs_inode_write_tx(fs, &in, txid) != 0) {
+    rc = SVC_EIO;
+  }
+  if (rc == 0 && size < old_size) {
+    rc = resize_zero_tail(fs, &in, size, txid);
+  }
+  if (rc == 0) {
+    rc = novusfs_bmap_log_edits(fs, edits, txid);
+  }
+  if (edits != NULL) {
+    novusfs_bmap_invalidate(fs);
+  }
+  novusfs_bmap_drop_edits(edits);
+  if (rc != 0) {
+    novusfs_wal_abort(fs, txid);
+    return rc;
+  }
+  rc = novusfs_wal_commit_applied(fs, txid, &home_durable);
+  return rc == 0 || home_durable ? 0 : SVC_EIO;
+}
+
+int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino) {
+  return novusfs_resize(fs, ino, 0u) == 0 ? 0 : -1;
 }
 
 UINT32 novusfs_lookup_path(novusfs_fs_t *fs, UINT32 dir_ino,

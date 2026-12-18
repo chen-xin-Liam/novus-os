@@ -342,6 +342,15 @@ void novusfs_balloc_free(novusfs_fs_t *fs, UINT64 blk);
  * to be durable, so the block still belongs to its old owner. */
 int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk);
 
+/* Private bitmap images used by resize: prepare frees without changing the
+ * live bitmap cache; log each changed bitmap block once in the current tx. */
+typedef struct novusfs_bmap_edit novusfs_bmap_edit_t;
+int novusfs_bmap_stage_free(novusfs_fs_t *fs, novusfs_bmap_edit_t **edits,
+                            UINT64 blk);
+int novusfs_bmap_log_edits(novusfs_fs_t *fs, novusfs_bmap_edit_t *edits,
+                           UINT64 txid);
+void novusfs_bmap_drop_edits(novusfs_bmap_edit_t *edits);
+
 /* Number of free data blocks (diagnostics). */
 int novusfs_balloc_free_count_checked(novusfs_fs_t *fs, UINT64 *out);
 UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs);
@@ -478,6 +487,9 @@ int novusfs_wal_log_block(novusfs_fs_t *fs, UINT64 txid, UINT64 blk,
 /* Append the commit marker and apply (redo) every record of `txid` to
  * the data area, then persist the ring pointers. */
 int novusfs_wal_commit(novusfs_fs_t *fs, UINT64 txid);
+/* Also report whether all home blocks are durable, independently of whether
+ * the final superblock checkpoint succeeded. */
+int novusfs_wal_commit_applied(novusfs_fs_t *fs, UINT64 txid, int *home_durable);
 
 /* Abandon a transaction: no redo records of `txid` are applied. */
 void novusfs_wal_abort(novusfs_fs_t *fs, UINT64 txid);
@@ -627,17 +639,13 @@ INT64 novusfs_read(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 int novusfs_stat(novusfs_fs_t *fs, UINT32 ino, UINT64 *out_size,
                  UINT16 *out_mode);
 
-/* Drop every byte of `ino`: size becomes 0 and the whole block tree goes
- * back to the bitmap. Returns 0 on success, -1 when the inode cannot be read
- * or the cleared inode cannot be made durable.
- *
- * The order is the point: the inode is committed WITHOUT its pointers first,
- * and only then are those blocks returned. NovusFS hands a freed block out on
- * the next allocation, so a release that landed ahead of the inode would leave
- * a name pointing at a block another file may already own - the file would
- * read someone else's data. Done this way a power cut between the two halves
- * costs a few leaked blocks, which the trim path can still find, instead of
- * corrupting a file. */
+/* Set a regular file's exact size, with sparse zero-filled extension.
+ * The retained tail, block map, allocation bitmap and inode change in one
+ * WAL transaction. Returns 0 or a negative SVC_* error. An I/O failure after
+ * WAL publication can leave committed redo for the next mount to finish. */
+int novusfs_resize(novusfs_fs_t *fs, UINT32 ino, UINT64 size);
+
+/* Legacy zero-length truncate: returns 0 or -1. */
 int novusfs_truncate(novusfs_fs_t *fs, UINT32 ino);
 
 /* Resolve a '/'-separated path relative to `dir_ino`; 0 == not found. */

@@ -1649,6 +1649,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #endif
 
 
+#if CONFIG_NOVUS_FILEIO_SELFTEST && CONFIG_NOVUS_APPS
+  if (session_live() && apps_launch_name("nsh") < 0)
+    klog_emit(KLOG_ERR, "[iotest] FAIL: cannot start guest probe");
+#endif
   klog_emit(KLOG_INFO, "[HALT] entering the scheduler (the A core stays parked)");
   usblog_flush(1);
   sched_start();

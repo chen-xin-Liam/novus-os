@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -107,6 +107,11 @@ check-klog: | $(CI_DIR)
 	  build/tests/klog-selftest-$$debug; \
 	done
 	HOSTCC="$(HOSTCC)" bash scripts/klog-store-selftest.sh
+
+# Builds an opt-in Live ISO; use plain `make iso` to restore release output.
+check-fileio: check-svc | $(CI_DIR)
+	$(MAKE) iso CONFIG_NOVUS_FILEIO_SELFTEST=y
+	$(PYTHON) scripts/ci_smoke.py --require-marker "[iotest] PASS" --output $(CI_DIR)/fileio/guest --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE)
 
 check-update: | $(CI_DIR)
 	bash scripts/novu-remote-selftest.sh

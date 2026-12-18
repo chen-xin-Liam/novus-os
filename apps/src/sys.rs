@@ -51,6 +51,9 @@ pub const SVC_ENOTEMPTY: i64 = -27;
 pub const SVC_EREMOTEIO: i64 = -28;
 pub const SVC_EIO: i64 = -29;
 pub const SVC_ENOEXEC: i64 = -30;
+pub const SVC_EMFILE: i64 = -31;
+pub const SVC_EROFS: i64 = -32;
+pub const SVC_ENOTTY: i64 = -33;
 
 /// Human-readable name for an svc result, for diagnostics and the shell.
 pub fn svc_error_name(code: i64) -> &'static str {
@@ -86,6 +89,9 @@ pub fn svc_error_name(code: i64) -> &'static str {
         SVC_EREMOTEIO => "device error",
         SVC_EIO => "I/O error",
         SVC_ENOEXEC => "not a runnable image",
+        SVC_EMFILE => "too many open files",
+        SVC_EROFS => "read-only filesystem",
+        SVC_ENOTTY => "unsupported ioctl for this descriptor",
         _ => "unknown error",
     }
 }
@@ -562,28 +568,44 @@ pub fn gfx3d_query(q: &mut Gfx3dQuery) -> i64 {
          core::mem::size_of::<Gfx3dQuery>() as u64, 0, 0)
 }
 
-/* ---- File-system syscalls (kernel/svc.h, service operations 8-21) ---- */
+/* ---- Low-level filesystem shims (kernel/svc.h) ---- */
 
 pub mod fs {
-    use crate::sys::call;
-
-    pub const O_RDONLY: u32 = 0;
-    pub const O_WRONLY: u32 = 1;
-    pub const O_RDWR:   u32 = 2;
-    pub const O_CREAT:  u32 = 0x40;
-    pub const O_TRUNC:  u32 = 0x200;
-    pub const O_APPEND: u32 = 0x400;
+    pub use crate::fs::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+    use crate::sys::{call, SVC_EINVAL};
 
     pub const EOF: i32 = -1;
 
-    #[no_mangle] pub fn open(path: *const u8, path_len: u32, flags: u32, mode: u32) -> i32 { call(8, path as u64, path_len as u64, flags as u64, mode as u64) as i32 }
+    /// The path length for strict open includes the trailing NUL.
+    #[no_mangle]
+    pub fn open(path: *const u8, path_len: u32, flags: u32, _mode: u32) -> i32 {
+        call(55, crate::fs::AT_FDCWD as u64, path as u64, flags as u64, path_len as u64) as i32
+    }
+
     #[no_mangle] pub fn read(fd: i32, buf: *mut u8, buf_len: u32) -> i32 { call(9, fd as u64, buf as u64, buf_len as u64, 0) as i32 }
     #[no_mangle] pub fn write(fd: i32, buf: *const u8, buf_len: u32) -> i32 { call(10, fd as u64, buf as u64, buf_len as u64, 0) as i32 }
     #[no_mangle] pub fn close(fd: i32) -> i32 { call(11, fd as u64, 0, 0, 0) as i32 }
-    #[no_mangle] pub fn stat(path: *const u8, path_len: u32, out: *mut u8, out_len: u32) -> i32 { call(12, path as u64, path_len as u64, out as u64, out_len as u64) as i32 }
-    #[no_mangle] pub fn opendir(path: *const u8, path_len: u32) -> i32 { call(13, path as u64, path_len as u64, 0, 0) as i32 }
-    #[no_mangle] pub fn readdir(dir_fd: i32, buf: *mut u8, buf_len: u32) -> i32 { call(14, dir_fd as u64, buf as u64, buf_len as u64, 0) as i32 }
-    #[no_mangle] pub fn mkdir(path: *const u8, path_len: u32, mode: u32) -> i32 { call(15, path as u64, path_len as u64, mode as u64, 0) as i32 }
-    #[no_mangle] pub fn unlink(path: *const u8, path_len: u32) -> i32 { call(20, path as u64, path_len as u64, 0, 0) as i32 }
-    #[no_mangle] pub fn rename(old_path: *const u8, old_len: u32, new_path: *const u8, new_len: u32) -> i32 { call(21, old_path as u64, old_len as u64, new_path as u64, new_len as u64) as i32 }
+
+    // The other legacy path calls expect C strings and have no length slots.
+    #[no_mangle]
+    pub fn stat(path: *const u8, _path_len: u32, out: *mut u8, out_len: u32) -> i32 {
+        if out_len < core::mem::size_of::<crate::fs::Stat>() as u32 {
+            return SVC_EINVAL as i32;
+        }
+        call(12, path as u64, out as u64, 0, 0) as i32
+    }
+
+    #[no_mangle] pub fn opendir(path: *const u8, _path_len: u32) -> i32 { call(13, path as u64, 0, 0, 0) as i32 }
+
+    #[no_mangle]
+    pub fn readdir(dir_fd: i32, buf: *mut u8, buf_len: u32) -> i32 {
+        if buf_len < core::mem::size_of::<crate::fs::RawDirEntry>() as u32 {
+            return SVC_EINVAL as i32;
+        }
+        call(14, dir_fd as u64, buf as u64, 0, 0) as i32
+    }
+
+    #[no_mangle] pub fn mkdir(path: *const u8, _path_len: u32, _mode: u32) -> i32 { call(15, path as u64, 0, 0, 0) as i32 }
+    #[no_mangle] pub fn unlink(path: *const u8, _path_len: u32) -> i32 { call(20, path as u64, 0, 0, 0) as i32 }
+    #[no_mangle] pub fn rename(old_path: *const u8, _old_len: u32, new_path: *const u8, _new_len: u32) -> i32 { call(21, old_path as u64, new_path as u64, 0, 0) as i32 }
 }

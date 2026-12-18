@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Host regression for acceptance section 2.2: mapping integrity, heap
-# guards, free scrubbing, fault injection and a compressed soak curve.
+# guards, free scrubbing, fault injection and a compressed soak curve;
+# also checks 2.7.1 anonymous mmap/munmap with a nonzero ASLR offset.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 flags=(-DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_MEM_INJECT=1
+       -DCONFIG_NOVUS_ASLR=1
        -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
        -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections
        -Wall -Wextra -Werror)

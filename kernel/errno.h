@@ -51,4 +51,8 @@
 #define SVC_EIO         (-29) /* a read or write failed              */
 #define SVC_ENOEXEC     (-30) /* not a runnable image                */
 
+#define SVC_EMFILE      (-31) /* no descriptor slots available        */
+#define SVC_EROFS       (-32) /* read-only volume                     */
+#define SVC_ENOTTY      (-33) /* no such ioctl for this object        */
+
 #endif /* NOVUS_ERRNO_H */

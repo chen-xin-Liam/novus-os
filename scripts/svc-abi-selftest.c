@@ -119,6 +119,19 @@ static int accepted_is_sound(UINT32 kind, UINT64 a, UINT64 b, UINT64 c,
   switch (kind) {
   case SVC_A_OPAQUE:
     return 1;
+  case SVC_A_CSTR:
+    return svc_ptr_ok(a, 1u, 0, model_perm, ctx_of());
+  case SVC_A_CSTR_PAIR:
+    return svc_ptr_ok(a, 1u, 0, model_perm, ctx_of()) &&
+           svc_ptr_ok(b, 1u, 0, model_perm, ctx_of());
+  case SVC_A_OPENAT:
+    return d >= 2u && d <= max_len && svc_ptr_ok(b, d, 0, model_perm, ctx_of());
+  case SVC_A_READ_IO:
+  case SVC_A_WRITE_IO:
+    return svc_ptr_ok(b, c < max_len ? c : max_len,
+                      kind == SVC_A_READ_IO, model_perm, ctx_of());
+  case SVC_A_IOV:
+    return c <= max_len && svc_ptr_ok(b, 16u * c, 0, model_perm, ctx_of());
   case SVC_A_PATH:
     return a != 0u && b != 0u && svc_len_ok(b, 1u, max_len) &&
            svc_ptr_ok(a, b, 0, model_perm, ctx_of());
@@ -160,6 +173,21 @@ int main(void) {
   int      rc;
 
   printf("svc-abi-selftest: shared validator from kernel/svc_validate.h\n");
+
+  check("legacy-open-flags-not-a-length",
+        svc_args_ok(SVC_A_CSTR, USER_BASE, 0x201u, 0, 0, 256, model_perm, ctx_of()) == SVC_OK);
+  check("legacy-two-paths",
+        svc_args_ok(SVC_A_CSTR_PAIR, USER_BASE, USER_BASE + 4096u, 0, 0, 256,
+                    model_perm, ctx_of()) == SVC_OK);
+  check("openat-large-path",
+        svc_args_ok(SVC_A_OPENAT, 0, USER_BASE, 0, 257u, 256, model_perm, ctx_of()) == SVC_ENAMETOOLONG);
+  check("write-bounds-staging",
+        svc_args_ok(SVC_A_WRITE_IO, 3, USER_BASE, ~(UINT64)0, 0, 4096,
+                    model_perm, ctx_of()) == SVC_OK);
+  check("read-zero-null",
+        svc_args_ok(SVC_A_READ_IO, 3, 0, 0, 0, 4096, model_perm, ctx_of()) == SVC_OK);
+  check("iov-too-many",
+        svc_args_ok(SVC_A_IOV, 3, USER_BASE, 17, 0, 16, model_perm, ctx_of()) == SVC_EINVAL);
 
   /* Address range and arithmetic edges. */
   check("range-null", svc_range_ok(0u, 8u) == 0);
@@ -239,7 +267,7 @@ int main(void) {
 
   /* One million random argument sets: never crash, never falsely accept. */
   for (i = 0u; i < FUZZ_ITERS; i++) {
-    UINT32 kind = (UINT32)(xorshift(&seed) % 13u);
+    UINT32 kind = (UINT32)(xorshift(&seed) % 18u);
     UINT64 a = xorshift(&seed);
     UINT64 b = xorshift(&seed);
     UINT64 c = xorshift(&seed);
@@ -253,7 +281,7 @@ int main(void) {
 
     rc = svc_args_ok(kind, a, b, c, d, max_len, model_perm, ctx_of());
     if (rc != SVC_OK && rc != SVC_EINVAL && rc != SVC_EFAULT &&
-        rc != SVC_ERANGE && rc != SVC_ENOSYS) {
+        rc != SVC_ERANGE && rc != SVC_ENOSYS && rc != SVC_ENAMETOOLONG) {
       check("fuzz-known-errno", 0);
       break;
     }

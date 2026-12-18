@@ -12,13 +12,21 @@
 #include "../kernel/meminject.h"
 #include "../kernel/pmm.c"
 #include "../kernel/mm.h"
+#include "../kernel/vm.h"
+#define ARENA_BASE 0x7C000ULL
 #define ARENA_PAGES 128u
+#define VM_ARENA_PAGES (VM_ANON_MAX_LEN / 4096u + 64u)
 static UINT8 heap_arena[ARENA_PAGES * 4096u] __attribute__((aligned(4096)));
+static UINT8 phys_arena[VM_ARENA_PAGES * 4096u] __attribute__((aligned(4096)));
 #undef MM_HEAP_BASE
 #define MM_HEAP_BASE ((UINT64)(UINTN)heap_arena)
+#undef PHYSMAP_BASE
+#define PHYSMAP_BASE ((UINT64)(UINTN)phys_arena - ARENA_BASE)
 #define MM_INVALIDATE(address) ((void)(address))
 #include "../kernel/mm.c"
 #include "../kernel/heap.c"
+#define VM_INVALIDATE(address) ((void)(address))
+#include "../kernel/vm.c"
 #if CONFIG_NOVUS_MEM_INJECT
 #include "../kernel/meminject.c"
 #endif
@@ -28,8 +36,6 @@ static shared_mem_t handoff_destination;
 #undef SHARED_MEM_PHYS
 #define SHARED_MEM_PHYS ((UINT64)(UINTN)&handoff_destination)
 #include "../kernel/shared_mem.c"
-
-#define ARENA_BASE 0x7C000ULL
 
 #define REQUIRE(c) do { \
   if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } \
@@ -267,6 +273,122 @@ static void check_injection(void) {
 }
 #endif
 
+/* Run the real VM/PMM code against a RAM-backed direct map and an empty
+ * kernel PML4. Only the privileged TLB instruction is replaced. */
+static void check_anon_mappings(void) {
+  EFI_MEMORY_DESCRIPTOR desc = {0};
+  vm_space_t sp, copy;
+  UINT64 baseline, before, base, phys[3], free_pages, peer;
+  INT64 result;
+
+  desc.Type = EfiConventionalMemory;
+  desc.PhysicalStart = ARENA_BASE;
+  desc.Pages = VM_ARENA_PAGES;
+  pmm_init((UINT64)(UINTN)&desc, sizeof(desc), sizeof(desc));
+  memset(phys_arena, 0xA5, sizeof(phys_arena));
+  g_kernel_cr3 = (UINT64)(UINTN)pmm_alloc_page();
+  REQUIRE(g_kernel_cr3 != 0u);
+  memset(phys_to_virt(g_kernel_cr3), 0, 4096u);
+  baseline = pmm_free_count();
+  REQUIRE(vm_space_create(&sp) == 0);
+  base = VM_ANON_BASE;
+#if CONFIG_NOVUS_ASLR
+  REQUIRE(sp.anon_offset < VM_ANON_MAX_LEN && (sp.anon_offset & 4095u) == 0u);
+  /* A fixed legal offset ensures the max-length mapping spans nine PTs. */
+  sp.anon_offset = 4096u;
+  base += sp.anon_offset;
+#endif
+  before = pmm_free_count();
+  REQUIRE(vm_anon_map(&sp, 0u, 1u) == -1);
+  REQUIRE(vm_anon_map(&sp, VM_ANON_MAX_LEN + 1u, 1u) == -1);
+  REQUIRE(vm_anon_map(&sp, ~0ULL, 1u) == -1);
+  REQUIRE(vm_anon_map(&sp, 4096u, 4u) == -1);
+  REQUIRE(vm_anon_map(&sp, 4096u, 5u) == -1);
+  REQUIRE(vm_anon_map(&sp, 4096u, 7u) == -1);
+  REQUIRE(vm_user_map(&sp, base, ARENA_BASE,
+                      VM_PROT_USER | VM_PROT_ANON | VM_PROT_EXEC) == -1);
+  REQUIRE(vm_user_map(&sp, base, ARENA_BASE,
+                      VM_PROT_USER | VM_PROT_ANON | VM_PROT_SHARED) == -1);
+  REQUIRE(pmm_free_count() == before && vm_translate(&sp, base) == 0u);
+
+  /* Exhaust PMM after installing the first data leaf: rollback must also
+   * restore all three newly created tables, not just return data pages. */
+  free_pages = before - 4u;
+  void *held = pmm_alloc_contig((UINT32)free_pages);
+  REQUIRE(held != NULL && pmm_free_count() == 4u);
+  REQUIRE(vm_anon_map(&sp, 8192u, 3u) == -1);
+  REQUIRE(pmm_free_count() == 4u && vm_space_pages(&sp) == 1u);
+  REQUIRE(vm_translate(&sp, base) == 0u);
+  pmm_free_contig(held, (UINT32)free_pages);
+  REQUIRE(pmm_free_count() == before);
+
+  result = vm_anon_map(&sp, 8193u, 3u);
+  REQUIRE(result == (INT64)base);
+  for (UINT32 i = 0; i < 3u; i++) {
+    UINT64 va = base + i * 4096u;
+    UINT8 *bytes;
+
+    phys[i] = vm_translate(&sp, va);
+    REQUIRE(phys[i] != 0u && vm_translate(&sp, va + 4095u) == phys[i] + 4095u);
+    REQUIRE(vm_user_access(&sp, va, 0) && vm_user_access(&sp, va, 1));
+    REQUIRE((*anon_leaf(&sp, va) & PTE_NX) != 0u);
+    bytes = phys_to_virt(phys[i]);
+    for (UINT32 j = 0; j < 4096u; j++) REQUIRE(bytes[j] == 0u);
+    bytes[0] = (UINT8)(i + 1u);
+  }
+  REQUIRE(vm_translate(&sp, base + 3u * 4096u) == 0u);
+  REQUIRE(vm_space_clone(&copy, &sp) == 0);
+  peer = vm_translate(&copy, base);
+  REQUIRE(peer != 0u && peer != phys[0]);
+  REQUIRE(*(UINT8 *)phys_to_virt(peer) == 1u);
+  *(UINT8 *)phys_to_virt(peer) = 9u;
+  REQUIRE(*(UINT8 *)phys_to_virt(phys[0]) == 1u);
+  REQUIRE(vm_space_free(&copy) != 0u);
+
+  free_pages = pmm_free_count();
+  REQUIRE(vm_anon_unmap(&sp, base + 4096u, 1u) == 0);
+  REQUIRE(pmm_free_count() == free_pages + 1u);
+  REQUIRE(vm_translate(&sp, base + 4096u) == 0u);
+  REQUIRE(!vm_user_access(&sp, base + 4096u, 0));
+  free_pages = pmm_free_count();
+  REQUIRE(vm_anon_unmap(&sp, base, 8193u) == -1);
+  REQUIRE(vm_anon_unmap(&sp, base + 1u, 4096u) == -1);
+  REQUIRE(vm_anon_unmap(&sp, base, 0u) == -1);
+  REQUIRE(vm_anon_unmap(&sp, base, ~0ULL) == -1);
+  REQUIRE(vm_anon_unmap(&sp, ~4095ULL, 8192u) == -1);
+  REQUIRE(vm_anon_unmap(&sp, VM_ANON_BASE - 4096u, 8192u) == -1);
+  REQUIRE(vm_anon_unmap(&sp, VM_ANON_BASE + VM_ANON_WINDOW - 4096u, 4097u) == -1);
+  REQUIRE(pmm_free_count() == free_pages);
+  REQUIRE(vm_translate(&sp, base) == phys[0]);
+  REQUIRE(vm_translate(&sp, base + 8192u) == phys[2]);
+  REQUIRE(*(UINT8 *)phys_to_virt(phys[0]) == 1u);
+  REQUIRE(*(UINT8 *)phys_to_virt(phys[2]) == 3u);
+
+  REQUIRE(vm_anon_map(&sp, 1u, 1u) == (INT64)(base + 4096u));
+  REQUIRE(vm_user_access(&sp, base + 4096u, 0));
+  REQUIRE(!vm_user_access(&sp, base + 4096u, 1));
+  REQUIRE((*anon_leaf(&sp, base + 4096u) & PTE_NX) != 0u);
+  REQUIRE(*(UINT8 *)phys_to_virt(vm_translate(&sp, base + 4096u)) == 0u);
+  free_pages = pmm_free_count();
+  REQUIRE(vm_anon_unmap(&sp, base, 8193u) == 0);
+  REQUIRE(pmm_free_count() == free_pages + 3u);
+
+  REQUIRE(vm_anon_map(&sp, VM_ANON_MAX_LEN, 1u) == (INT64)base);
+  REQUIRE(vm_translate(&sp, base + VM_ANON_MAX_LEN - 1u) != 0u);
+  REQUIRE(vm_translate(&sp, base + VM_ANON_MAX_LEN) == 0u);
+  free_pages = pmm_free_count();
+  REQUIRE(vm_anon_map(&sp, 1u, 1u) == -1);
+  REQUIRE(pmm_free_count() == free_pages);
+  REQUIRE(vm_anon_unmap(&sp, base, VM_ANON_MAX_LEN) == 0);
+  REQUIRE(pmm_free_count() == free_pages + VM_ANON_MAX_LEN / 4096u);
+  REQUIRE(vm_space_free(&sp) != 0u && pmm_free_count() == baseline);
+  REQUIRE(pmm_double_free_count() == 0u);
+  pmm_free_page((void *)(UINTN)g_kernel_cr3);
+  g_kernel_cr3 = 0;
+  puts("[TEST] anonymous mmap/munmap: zeroing, private clone, NX, bounds and partial release PASS");
+  puts("[TEST] anonymous mmap: exhaustion rolls back leaves and new tables PASS");
+}
+
 /* Time-compressed soak: a bounded live set is allocated, written, checked
  * and released many times, with the free-frame count sampled along the
  * way. A leak or a drift in the allocator shows up as a non-flat curve or
@@ -316,5 +438,6 @@ int main(void) {
   check_injection();
 #endif
   check_soak();
+  check_anon_mappings();
   return 0;
 }

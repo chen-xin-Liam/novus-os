@@ -881,6 +881,7 @@ INT64 sched_fork(const trap_frame_t *frame) {
   child->owns_uid = (cuid != UID_KERNEL) ? 1u : 0u;
   child->zombie_since = 0u;
   memcpy(child->fd, parent->fd, sizeof(child->fd));
+  memcpy(child->fd_state, parent->fd_state, sizeof(child->fd_state));
   memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
   trap_frame_t *saved = (trap_frame_t *)(UINTN)child->rsp;
   *saved = *frame;
@@ -1032,6 +1033,7 @@ INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
    * program that closes a descriptor in one thread would otherwise close
    * it in all of them. */
   memcpy(child->fd, parent->fd, sizeof(child->fd));
+  memcpy(child->fd_state, parent->fd_state, sizeof(child->fd_state));
   memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
 
   child->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
@@ -1642,6 +1644,7 @@ int sched_exec_current(trap_frame_t *frame, const char *path) {
   t->slice = task_slice(t);
   signal_reset(&t->sig);
   memset(t->fd, 0, sizeof(t->fd));
+  memset(t->fd_state, 0, sizeof(t->fd_state));
   memset(frame, 0, sizeof(*frame));
   frame->rip = entry;
   frame->cs = (t->abi == TASK_ABI_WOW32) ? GDT_SEL_UCODE32 : GDT_SEL_UCODE;
@@ -1756,6 +1759,8 @@ static void sched_reap_zombies(void) {
 }
 
 static void exit_resources(task_t *t) {
+  memset(t->fd, 0, sizeof(t->fd));
+  memset(t->fd_state, 0, sizeof(t->fd_state));
   ipc_owner_exit(t->pid);
 #if CONFIG_NOVUS_DWM
   vidmem_owner_exit(t->pid);

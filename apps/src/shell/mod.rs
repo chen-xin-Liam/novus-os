@@ -748,22 +748,16 @@ impl Shell {
                  * used to unlink first and create afterwards, so a full disk
                  * (or a failure in between) left the user with no file at all
                  * where a shell with truncate leaves an empty one. */
-                let flags = if cmd.append { fs::CREATE } else { fs::CREATE | fs::TRUNC };
-                match fs::open_flags(ap, flags) {
-                    None => {
+                let flags = fs::O_WRONLY | fs::O_CREAT
+                    | if cmd.append { fs::O_APPEND } else { fs::O_TRUNC };
+                match fs::openat(fs::AT_FDCWD, ap, flags) {
+                    Err(_) => {
                         out.write(b"nsh: redirect: cannot open ");
                         out.write(ap.as_bytes());
                         out.write(b"\n");
                         return 1;
                     }
-                    Some(fd) => {
-                        if cmd.append && fs::lseek(fd, 0, fs::SEEK_END) < 0 {
-                            fs::close(fd);
-                            out.write(b"nsh: redirect: cannot seek ");
-                            out.write(ap.as_bytes());
-                            out.write(b"\n");
-                            return 1;
-                        }
+                    Ok(fd) => {
                         let mut fsink = FileSink::new(fd);
                         status = cmds::run(self, &cmd, &mut stdin, &mut fsink);
                         fs::close(fd);
@@ -918,35 +912,14 @@ impl Shell {
         }
         let ap = to_str(&abs[..n]);
 
-        if !append {
-            /* O_TRUNC, not unlink + create: the kernel empties the file now,
-             * and the entry stays in the directory if anything goes wrong
-             * after this call. */
-            let fd = match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
-                Some(f) => f,
-                None => return false,
-            };
-            let ok = fs::write_all(fd, data);
-            fs::close(fd);
-            ok
-        } else {
-            /* Append is a seek, not a re-read. The old code read the previous
-             * content into one 4 KiB buffer, deleted the file and wrote the
-             * copy back: everything past the first block of the file was
-             * dropped, and appending a file to itself did not work at all.
-             * open() does not truncate, so seek to the end and write there. */
-            let fd = match fs::open(ap, true) {
-                Some(f) => f,
-                None => return false,
-            };
-            if fs::lseek(fd, 0, fs::SEEK_END) < 0 {
-                fs::close(fd);
-                return false;
-            }
-            let ok = fs::write_all(fd, data);
-            fs::close(fd);
-            ok
-        }
+        let flags = fs::O_WRONLY | fs::O_CREAT
+            | if append { fs::O_APPEND } else { fs::O_TRUNC };
+        let Ok(fd) = fs::openat(fs::AT_FDCWD, ap, flags) else {
+            return false;
+        };
+        let ok = fs::write_all(fd, data);
+        fs::close(fd);
+        ok
     }
 }
 

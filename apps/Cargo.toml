@@ -3,6 +3,9 @@ name = "novus-apps"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+fileio-selftest = []
+
 # One binary per built-in application. Each is linked flat at 0x400000,
 # turned into a raw blob and embedded in the kernel image (M8).
 [[bin]]

@@ -16,6 +16,7 @@
  */
 
 #include "novusfs.h"
+#include "errno.h"
 
 /* Translate an absolute block number into a bitmap bit index. */
 static int bmap_bit_of(novusfs_fs_t *fs, UINT64 blk, UINT64 *bit) {
@@ -223,6 +224,77 @@ int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk) {
   }
   img[boff] |= (UINT8)(1u << (bit & 7u));
   return bmap_done(fs);
+}
+
+struct novusfs_bmap_edit {
+  novusfs_bmap_edit_t *next;
+  UINT64 block;
+  UINT8 image[NOVUSFS_BLOCK_SIZE];
+};
+
+int novusfs_bmap_stage_free(novusfs_fs_t *fs, novusfs_bmap_edit_t **edits,
+                            UINT64 blk) {
+  UINT64 bit, bblk, boff;
+  novusfs_bmap_edit_t *edit;
+  UINT8 mask;
+
+  if (bmap_bit_of(fs, blk, &bit) != 0 ||
+      bmap_locate(fs, bit, &bblk, &boff) != 0) {
+    return SVC_EIO;
+  }
+  for (edit = *edits; edit != NULL && edit->block != bblk; edit = edit->next) {
+  }
+  if (edit == NULL) {
+    edit = novusfs_alloc(sizeof(*edit));
+    if (edit == NULL) {
+      return SVC_ENOMEM;
+    }
+    if (novusfs_read_block(fs, bblk, edit->image) != 0) {
+      novusfs_free(edit);
+      return SVC_EIO;
+    }
+    edit->block = bblk;
+    edit->next = *edits;
+    *edits = edit;
+  }
+  mask = (UINT8)(1u << (bit & 7u));
+  if ((edit->image[boff] & mask) == 0u) {
+    return SVC_EIO;
+  }
+  edit->image[boff] &= (UINT8)~mask;
+  return 0;
+}
+
+int novusfs_bmap_log_edits(novusfs_fs_t *fs, novusfs_bmap_edit_t *edits,
+                           UINT64 txid) {
+  UINT64 available = fs->wal_bytes - novusfs_wal_used_bytes(fs);
+  UINT64 needed = novusfs_wal_entry_size(0u);
+  novusfs_bmap_edit_t *edit;
+
+  /* Resize starts with an empty WAL. Refuse rather than split the operation
+   * if a volume with many bitmap blocks cannot fit this commit in the ring. */
+  for (edit = edits; edit != NULL; edit = edit->next) {
+    needed += novusfs_wal_entry_size(NOVUSFS_BLOCK_SIZE);
+    if (needed >= available) {
+      return SVC_ENOSPC;
+    }
+  }
+  for (; edits != NULL; edits = edits->next) {
+    if (novusfs_wal_log_block(fs, txid, edits->block, edits->image,
+                              NOVUSFS_BLOCK_SIZE) != 0) {
+      return SVC_EIO;
+    }
+  }
+  return 0;
+}
+
+void novusfs_bmap_drop_edits(novusfs_bmap_edit_t *edits) {
+  while (edits != NULL) {
+    novusfs_bmap_edit_t *next = edits->next;
+
+    novusfs_free(edits);
+    edits = next;
+  }
 }
 
 int novusfs_balloc_free_count_checked(novusfs_fs_t *fs, UINT64 *out) {

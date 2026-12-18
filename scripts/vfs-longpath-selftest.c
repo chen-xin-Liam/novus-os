@@ -312,6 +312,24 @@ int main(void) {
     CHECK(vfs_write_file(view, "/kernel.0", "X", 1) == 0);
   }
 
+  /* No handles are open: dropping the last name must free the underlying
+   * inode and data block, not merely hide both names from lookup. */
+  {
+    novusfs_inode_t record = {0};
+    UINT64 free_before = 0, free_after = 0;
+
+    CHECK(novusfs_inode_read(&fs, ino, &record) == 0);
+    CHECK(record.mode == NOVUSFS_IFILE && record.nlinks == 1u && record.blocks == 1u);
+    CHECK(novusfs_balloc_free_count_checked(&fs, &free_before) == 0);
+    CHECK(vfs_unlink_path(view, victim) == 0);
+    CHECK(vfs_lookup_path(view, victim) == 0u);
+    CHECK(novusfs_inode_read(&fs, ino, &record) == 0);
+    CHECK(record.mode == NOVUSFS_IFREE && record.nlinks == 0u && record.blocks == 0u);
+    CHECK(novusfs_balloc_free_count_checked(&fs, &free_after) == 0);
+    CHECK(free_after == free_before + 1u);
+    CHECK(novusfs_creat(&fs, NOVUSFS_ROOT_INO, "reused-inode") == ino);
+  }
+
   CHECK(bad_device_calls == 0u);
   fprintf(stderr, "[VFSLONGPATH-TEST] %u checks, %u failures\n", checks,
           failures);
