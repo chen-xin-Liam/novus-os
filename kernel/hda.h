@@ -18,4 +18,7 @@ int hda_init(void);
  * advanced and the stream was stopped cleanly. */
 int hda_selftest(void);
 
+/* 1 when a codec answered the hardware probe. */
+int hda_ready(void);
+
 #endif /* NOVUS_HDA_H */

@@ -2313,6 +2313,39 @@ pub fn run_iotest() -> bool {
     ok
 }
 
+fn cmd_hwinfo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 1 {
+        puts(out, "usage: hwinfo
+");
+        return 2;
+    }
+    let mut buf = [0u8; 24577];
+    let n = sys::hwcap(&mut buf);
+    if n <= 0 {
+        puts(out, "hwinfo: cannot read hardware capabilities
+");
+        return 1;
+    }
+    out.write(&buf[..n as usize]);
+    0
+}
+
+pub fn run_hwinfo_selftest() -> bool {
+    let mut buf = [0u8; 24577];
+    let n = sys::hwcap(&mut buf);
+    let ok = n > 0 && buf[n as usize - 1] == NL &&
+        buf[..n as usize].windows(20).any(|w| w.starts_with(b"101|1|supported|")) &&
+        buf[..n as usize].windows(20).any(|w| w.starts_with(b"113|1|supported|")) &&
+        buf[..n as usize].windows(20).any(|w| w.starts_with(b"313|3|supported|")) &&
+        buf[..n as usize].windows(20).any(|w| w.starts_with(b"913|9|supported|"));
+    sys::console_write(if ok { b"[hwcap] PASS
+" } else { b"[hwcap] FAIL
+" });
+    ok
+}
+
+const NL: u8 = 10;
+
 fn cmd_iotest(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc != 1 {
         puts(out, "usage: iotest\n");
@@ -4439,6 +4472,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
     ("iotest", cmd_iotest),
+    ("hwinfo", cmd_hwinfo),
     ("memtest", cmd_memtest),
     ("forktest", cmd_forktest),
     ("tz", cmd_tz),

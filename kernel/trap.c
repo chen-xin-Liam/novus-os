@@ -53,6 +53,7 @@
 /* The service operation numbers live in svc.h: the numbers did not change,
  * only the way an application reaches them. */
 #include "panic.h"
+#include "hwcap.h"
 #include "klog.h"
 #include "klog_store.h"
 #include "clock.h"
@@ -875,6 +876,20 @@ static void sys_fs_sync(trap_frame_t *f) {
 static void sys_fs_ioctl(trap_frame_t *f) {
   task_t *t = sched_current();
   f->rax = t == NULL || fs_fd_index(t, f->rdi) < 0 ? SVC_EBADF : SVC_ENOTTY;
+}
+
+static void sys_hwcap(trap_frame_t *f) {
+  char buf[HWCAP_SNAPSHOT_CAP];
+  UINT32 n;
+
+  if (f->rdi == 0u || f->rsi == 0u || f->rsi > sizeof(buf)) {
+    f->rax = (UINT64)SVC_EINVAL;
+    return;
+  }
+  n = hwcap_snapshot(buf, (UINT32)f->rsi);
+  f->rax = user_copy(sched_current()->cr3, f->rdi, buf, n + 1u, 1) == 0
+               ? (UINT64)n
+               : (UINT64)SVC_EFAULT;
 }
 
 static void sys_fs_fstat(trap_frame_t *f) {
@@ -2034,6 +2049,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_DUP, "dup", sys_fs_dup},
     {SYS_DUP2, "dup2", sys_fs_dup2},
     {SYS_FCNTL, "fcntl", sys_fs_fcntl},
+    {SYS_HWCAP, "hwcap", sys_hwcap},
     {SYS_MOUNT, "mount", sys_fs_mount},
     {SYS_UMOUNT, "umount", sys_fs_umount},
     {SYS_MOUNTS, "mounts", sys_fs_mounts},

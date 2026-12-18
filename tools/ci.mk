@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -98,6 +98,13 @@ check-fs: | $(CI_DIR)
 	  else cat "$$log"; exit 1; fi; \
 	done
 
+check-hw: | $(CI_DIR)
+	@mkdir -p build/tests
+	$(PYTHON) scripts/check_hw_matrix.py
+	$(HOSTCC) -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Wall -Wextra -Werror \
+	    scripts/hwcap-selftest.c -o build/tests/hwcap-selftest
+	build/tests/hwcap-selftest
+
 check-klog: | $(CI_DIR)
 	@mkdir -p build/tests
 	@set -e; for debug in 0 1; do \
@@ -109,9 +116,9 @@ check-klog: | $(CI_DIR)
 	HOSTCC="$(HOSTCC)" bash scripts/klog-store-selftest.sh
 
 # Builds an opt-in Live ISO; use plain `make iso` to restore release output.
-check-fileio: check-svc | $(CI_DIR)
+check-fileio: check-svc check-hw | $(CI_DIR)
 	$(MAKE) iso CONFIG_NOVUS_FILEIO_SELFTEST=y
-	$(PYTHON) scripts/ci_smoke.py --require-marker "[iotest] PASS" --output $(CI_DIR)/fileio/guest --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE)
+	$(PYTHON) scripts/ci_smoke.py --require-marker "[iotest] PASS" --require-marker "[hwcap] PASS" --output $(CI_DIR)/fileio/guest --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE)
 
 check-update: | $(CI_DIR)
 	bash scripts/novu-remote-selftest.sh

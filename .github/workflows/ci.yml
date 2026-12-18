@@ -35,6 +35,9 @@ jobs:
       - name: Check kernel log and rotation
         run: make check-klog
 
+      - name: Check hardware matrix
+        run: make check-hw
+
       - name: Build ISO
         run: |
           make iso

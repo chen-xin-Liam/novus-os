@@ -85,7 +85,7 @@ def main() -> int:
     sys_values = list(defines[k] for k in defines if k.startswith("SYS_"))
     check(
         "0032-svc-op-max",
-        op_max == 81,
+        op_max == 82,
         f"SVC_OP_MAX={op_max}",
     )
     check(
