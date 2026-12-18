@@ -137,6 +137,23 @@ int main(void) {
     CHECK(fs.free_inodes == before);
   }
 
+  /* Inodes 1..10 are reserved (root directory, journal, resize, bad blocks...).
+   * Their bits are set on a fresh volume, so the already-clear guard cannot
+   * catch a release: a dirent naming one of them has to be refused outright,
+   * otherwise the bit is cleared, the free count grows, and the allocator hands
+   * inode 2 to the next file - whose record then lands on the root directory. */
+  {
+    UINT32 before = fs.free_inodes;
+    UINT32 ino;
+
+    for (ino = 1u; ino < EXT4_FIRST_INO; ino++) {
+      CHECK(ext4_free_inode(&fs, ino) == -1);
+    }
+    CHECK(fs.free_inodes == before);
+    /* The root still answers: its inode is untouched. */
+    CHECK(ext4_lookup(&fs, fs.root_ino, "..") == fs.root_ino);
+  }
+
   /* The same for an inode number: two names owning one inode is the other
    * half of the cross-linked damage. */
   {

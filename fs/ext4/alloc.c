@@ -452,6 +452,17 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
   if (ino == 0u) {
     return -1;
   }
+  /* 1..10 are reserved: bad blocks, the root directory, the ACL index and ACL
+   * data, the boot loader, the undelete directory, the resize inode, the
+   * journal, the exclude inode and the replica inode. A dirent that names one
+   * of them is corrupt, and honouring its release would clear the bit so the
+   * allocator hands the number out: a new file would get inode 2 and its record
+   * would replace the root directory (inode 8 the journal, and so on). The
+   * double-release guard cannot catch this - the bit is set and has been since
+   * the volume was made - so the reserved range is refused outright. */
+  if (ino < EXT4_FIRST_INO) {
+    return -1;
+  }
   if (fs == NULL) {
     return -1;
   }
