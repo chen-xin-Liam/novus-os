@@ -4,6 +4,75 @@
 #include "kernel.h"
 #include "shared_mem.h"
 #include "klog.h"
+#include "irq.h"
+
+static const char *const g_levels[] = {
+  "[emerg] ", "[alert] ", "[err] ", "[warn] ", "[info] ", "[debug] ",
+};
+static char g_public[KLOG_CAP];
+static UINT32 g_public_head;
+static UINT32 g_public_len;
+static UINT32 g_public_version;
+
+void klog_emit(klog_level_t level, const char *message) {
+  char line[256];
+  UINT32 n = 0u;
+  UINT64 flags;
+  const char *prefix;
+
+  if ((UINT32)level > KLOG_DEBUG || message == NULL || *message == '\0' ||
+      (level == KLOG_DEBUG && !CONFIG_NOVUS_LOG_DEBUG)) return;
+  prefix = g_levels[level];
+  while (*prefix) line[n++] = *prefix++;
+  while (*message) {
+    UINT8 c = (UINT8)*message++;
+    if (c < 0x20u || c > 0x7eu || n == sizeof(line) - 2u) return;
+    line[n++] = (char)c;
+  }
+  line[n++] = '\n';
+  line[n] = '\0';
+
+  flags = irq_save();
+  if (level != KLOG_DEBUG) {
+    while (n > KLOG_CAP - g_public_len) {
+      UINT32 tail = (g_public_head + KLOG_CAP - g_public_len) % KLOG_CAP;
+      do {
+        g_public_len--;
+      } while (g_public[tail++ % KLOG_CAP] != '\n');
+    }
+    for (UINT32 i = 0u; i < n; i++) {
+      g_public[g_public_head] = line[i];
+      g_public_head = (g_public_head + 1u) % KLOG_CAP;
+    }
+    g_public_len += n;
+    g_public_version++;
+  }
+  klog_output(line);
+  irq_restore(flags);
+}
+
+UINT32 klog_public_version(void) {
+  return g_public_version;
+}
+
+UINT32 klog_public_snapshot(char *dst, UINT32 cap) {
+  UINT64 flags;
+  UINT32 n, start;
+
+  if (dst == NULL || cap == 0u) return 0u;
+  flags = irq_save();
+  n = g_public_len;
+  start = (g_public_head + KLOG_CAP - n) % KLOG_CAP;
+  while (n >= cap) {
+    do {
+      n--;
+    } while (g_public[start++ % KLOG_CAP] != '\n');
+  }
+  for (UINT32 i = 0u; i < n; i++) dst[i] = g_public[(start + i) % KLOG_CAP];
+  dst[n] = '\0';
+  irq_restore(flags);
+  return n;
+}
 
 static char    g_ring[KLOG_CAP];
 static UINT32  g_head;

@@ -5,6 +5,8 @@
 #include "novu_index.h"
 #include "novu_queue.h"
 #include "novu_verify.h"
+#include "novu_apply.h"
+#include "../../lib/novuslib_rs.h"
 #include "heap.h"
 #include "kernel.h"
 #include "net.h"
@@ -14,19 +16,27 @@
 
 static novu_service_t g_svc;
 
-/* A CHECK has to end in an answer, and the answer can only come from a real
- * source. Two of them exist: packages staged in /updates (the local
- * channel) and an update server named in /etc/novu-server (host[:port]).
- * The scan itself reads files and drives TCP, so it cannot run in the timer
- * tick that raises the request - it runs from the first syscall entry after
- * the press, the same split the deferred shutdown uses. */
-#define NOVU_SERVER_CONF "/etc/novu-server"
-#define NOVU_LOCAL_DIR   "/updates"
+#ifndef NOVU_REPO_HOST
+#define NOVU_REPO_HOST "repo.novus-os.ryzn.pro"
+#endif
+#ifndef NOVU_REPO_PORT
+#define NOVU_REPO_PORT NET_HTTP_PORT_TLS
+#endif
+#define NOVU_REPO_DIR "/os/stable"
+#define NOVU_REPO_URL "https://" NOVU_REPO_HOST NOVU_REPO_DIR "/pkg/"
+#define NOVU_LOCAL_DIR "/updates"
 #define NOVU_JOURNAL_PATH "/.novusfs/service-journal"
-/* Same ceiling the install path uses for an in-memory package. */
-#define NOVU_SVC_PACKAGE_MAX (1024u * 1024u)
-/* The OS version a package must target (novu_apply.c keeps the same value). */
-#define NOVU_SVC_OS_VERSION 1u
+#define NOVU_HTTP_HEADERS 4096u
+#define NOVU_REMOTE_MAX 32u
+
+typedef struct {
+    novus_index_record_t rec;
+    UINT32 size;
+    UINT8 sha256[32];
+} remote_pkg_t;
+
+static remote_pkg_t g_remote[NOVU_REMOTE_MAX];
+static UINT32 g_remote_count;
 
 static UINT8  g_work_wanted; /* a CHECK was pressed and has not run yet */
 static UINT8  g_dirty;       /* the in-memory state has not reached disk */
@@ -101,6 +111,7 @@ void novu_service_init(UINT32 now) {
     g_svc.state = NOVU_SVC_IDLE;
     g_svc.last_tick = now;
     g_work_wanted = 0;
+    g_remote_count = 0;
     g_dirty = 0;
 }
 
@@ -186,30 +197,6 @@ void novu_service_request_check(void) {
 
 /* ---- the work the check actually does -------------------------------- */
 
-static UINT32 svc_u32(const char *p) {
-    UINT32 v = 0;
-    while (*p >= '0' && *p <= '9') { v = v * 10u + (UINT32)(*p - '0'); p++; }
-    return v;
-}
-
-static int svc_hex8(const char *p, UINT8 *out) {
-    UINT32 i;
-    for (i = 0; i < 8u; i++) {
-        UINT8 hi, lo;
-        char a = p[i * 2u], b = p[i * 2u + 1u];
-        if (a >= '0' && a <= '9') hi = (UINT8)(a - '0');
-        else if (a >= 'a' && a <= 'f') hi = (UINT8)(a - 'a' + 10);
-        else if (a >= 'A' && a <= 'F') hi = (UINT8)(a - 'A' + 10);
-        else return -1;
-        if (b >= '0' && b <= '9') lo = (UINT8)(b - '0');
-        else if (b >= 'a' && b <= 'f') lo = (UINT8)(b - 'a' + 10);
-        else if (b >= 'A' && b <= 'F') lo = (UINT8)(b - 'A' + 10);
-        else return -1;
-        out[i] = (UINT8)((hi << 4) | lo);
-    }
-    return 0;
-}
-
 /* One verified package becomes one index record. Verification is the same
  * call the install path makes, so a package that lands here is installable
  * - the check never queues something that would fail later. */
@@ -230,13 +217,13 @@ static int svc_add_package(const char *path) {
     ino = vfs_lookup_path(fs, path);
     if (ino == 0 || fs->stat(fs, ino, &size, &mode) != 0 ||
         mode != VFS_MODE_FILE || size < sizeof(h) ||
-        size > NOVU_SVC_PACKAGE_MAX) {
+        size > NOVU_PACKAGE_MAX) {
         return -1;
     }
     pkg = kmalloc(size);
     if (pkg == NULL) return -1;
     if (fs->read(fs, ino, 0, pkg, (UINT32)size) == (INT64)size &&
-        novu_verify(pkg, size, novu_update_root_pubkey(), NOVU_SVC_OS_VERSION,
+        novu_verify(pkg, size, novu_update_root_pubkey(), NOVU_OS_VERSION,
                     &h) == 0) {
         __builtin_memset(&rec, 0, sizeof(rec));
         __builtin_memcpy(rec.uuid, h.patch_uuid_bin, sizeof(rec.uuid));
@@ -322,143 +309,302 @@ static INT32 svc_scan_local(void) {
     return (INT32)scan.verified;
 }
 
-/* Minimal reader for the update server's JSON table: one record per
- * "uuid"/"name"/"level" triple, which is the whole of what the index needs
- * from a listing. Anything unparseable is skipped, not guessed. */
-static UINT32 svc_parse_index(const char *body, UINT32 len) {
-    const char *p = body;
-    const char *end = body + len;
-    UINT32 added = 0;
-
-    while (p < end) {
-        const char *u = p;
-        const char *q;
-        novus_index_record_t rec;
-        UINT8 uuid[8];
-
-        while (u + 7 < end && __builtin_memcmp(u, "\"uuid\"", 6) != 0) u++;
-        if (u + 7 >= end) break;
-        q = u + 6;
-        while (q < end && *q != '"') q++;
-        if (q + 1 >= end) break;
-        q++; /* opening quote of the value */
-        if (q + 16 > end || svc_hex8(q, uuid) != 0) { p = q; continue; }
-        __builtin_memset(&rec, 0, sizeof(rec));
-        __builtin_memcpy(rec.uuid, uuid, sizeof(rec.uuid));
-        rec.state = 0u;
-        /* name and level follow in the same object */
-        {
-            const char *r = q + 16;
-            while (r + 7 < end && __builtin_memcmp(r, "\"name\"", 6) != 0) {
-                if (*r == '}') break;
-                r++;
-            }
-            if (r + 7 < end && __builtin_memcmp(r, "\"name\"", 6) == 0) {
-                UINT32 i = 0;
-                const char *v = r + 6;
-                while (v < end && *v != '"') v++;
-                if (v < end) {
-                    v++;
-                    while (v < end && *v != '"' && i + 1u < sizeof(rec.name)) {
-                        rec.name[i++] = *v++;
-                    }
-                }
-            }
-            r = q + 16;
-            while (r + 8 < end && __builtin_memcmp(r, "\"level\"", 7) != 0) {
-                if (*r == '}') break;
-                r++;
-            }
-            if (r + 8 < end && __builtin_memcmp(r, "\"level\"", 7) == 0) {
-                const char *v = r + 7;
-                while (v < end && (*v == ' ' || *v == ':')) v++;
-                rec.level = (UINT8)svc_u32(v);
-            }
+/* Require an exact length-delimited, uncompressed response. */
+static int response_body(UINT8 *buf, UINT32 len, UINT8 **body, UINT32 *size) {
+    UINT32 at = 0, expected = 0;
+    int have_length = 0;
+    if (len < 17 || memcmp(buf, "HTTP/1.", 7) ||
+        (buf[7] != '0' && buf[7] != '1') || memcmp(buf + 8, " 200 ", 5)) return -1;
+    while (at + 1 < len && at < NOVU_HTTP_HEADERS &&
+           (buf[at] != 13 || buf[at + 1] != 10)) at++;
+    at += 2;
+    while (at + 1 < len && at < NOVU_HTTP_HEADERS) {
+        UINT32 end = at, colon, i;
+        if (buf[at] == 13 && buf[at + 1] == 10) {
+            at += 2;
+            if (!have_length || expected != len - at) return -1;
+            *body = buf + at;
+            *size = expected;
+            return 0;
         }
-        if (novu_index_add(&rec) >= 0) added++;
-        p = q + 1;
-    }
-    return added;
-}
-
-/* Remote channel: /etc/novu-server holds host[:port]. Without that file
- * there is no server to ask, which is a configuration state, not a failure
- * of the check. */
-static INT32 svc_fetch_index(void) {
-    vfs_fs_t *fs = vfs_root();
-    static UINT8 buf[NET_HTTP_MAX];
-    char conf[64];
-    char host[64];
-    char path[64];
-    UINT32 ino, i = 0, n = 0;
-    UINT64 size;
-    UINT16 mode;
-    UINT16 port = 443u;
-    UINT32 ip = 0;
-    int rc;
-
-    if (fs == 0) return -1;
-    ino = vfs_lookup_path(fs, NOVU_SERVER_CONF);
-    if (ino == 0 || fs->stat(fs, ino, &size, &mode) != 0 ||
-        mode != VFS_MODE_FILE || size == 0u || size >= sizeof(conf)) {
-        return -1;
-    }
-    if (fs->read(fs, ino, 0, conf, (UINT32)size) != (INT64)size) return -1;
-    conf[size] = 0;
-    while (n < sizeof(host) - 1u && conf[i] != 0 && conf[i] != ':' &&
-           conf[i] != '\n' && conf[i] != '\r') {
-        host[n++] = conf[i++];
-    }
-    host[n] = 0;
-    if (n == 0u) return -1;
-    if (conf[i] == ':') {
-        i++;
-        { UINT32 v = svc_u32(conf + i); if (v != 0u && v < 65536u) port = (UINT16)v; }
-    }
-    if (net_http_ready() == 0 || net_dhcp_state() != NET_DHCP_BOUND) {
-        kputs("[NOVU] no network or no cabundle: remote check skipped\n");
-        return -1;
-    }
-    /* IPv4 literal only, same rule as SYS_HTTPS: name resolution would need
-     * a blocking DNS wait here. */
-    {
-        UINT32 part = 0, dots = 0;
-        int ok = 1;
-        for (i = 0; host[i] != 0; i++) {
-            char c = host[i];
-            if (c >= '0' && c <= '9') {
-                part = part * 10u + (UINT32)(c - '0');
-                if (part > 255u) { ok = 0; break; }
-            } else if (c == '.') {
-                ip |= part << (8u * dots);
-                part = 0;
-                dots++;
-            } else { ok = 0; break; }
+        while (end + 1 < len && end < NOVU_HTTP_HEADERS &&
+               (buf[end] != 13 || buf[end + 1] != 10)) end++;
+        if (end + 1 >= len || end >= NOVU_HTTP_HEADERS) return -1;
+        for (colon = at; colon < end && buf[colon] != ':'; colon++) {
+            UINT8 c = buf[colon];
+            if (c >= 'A' && c <= 'Z') buf[colon] = (UINT8)(c + 'a' - 'A');
         }
-        if (!ok || dots != 3u) {
-            kputs("[NOVU] update server is not an IPv4 literal; skipped\n");
+        if (colon == at || colon == end || buf[at] <= ' ' || buf[colon - 1] <= ' ') return -1;
+        i = colon + 1;
+        while (i < end && (buf[i] == ' ' || buf[i] == 9)) i++;
+        if (colon - at == 14 && !memcmp(buf + at, "content-length", 14)) {
+            if (have_length || i == end) return -1;
+            for (; i < end; i++) {
+                if (buf[i] < '0' || buf[i] > '9' || expected > NOVU_PACKAGE_MAX / 10u)
+                    return -1;
+                expected = expected * 10u + buf[i] - '0';
+            }
+            have_length = 1;
+        } else if ((colon - at == 17 && !memcmp(buf + at, "transfer-encoding", 17)) ||
+                   (colon - at == 16 && !memcmp(buf + at, "content-encoding", 16))) {
             return -1;
         }
-        ip |= part << 24;
+        at = end + 2;
     }
-    {
-        UINT32 k = 0;
-        const char *p = "/v1/updates";
-        while (p[k] != 0 && k + 1u < sizeof(path)) { path[k] = p[k]; k++; }
-        path[k] = 0;
+    return -1;
+}
+
+static void json_space(const char **p, const char *end) {
+    while (*p < end && (**p == ' ' || **p == 9 || **p == 10 || **p == 13)) ++*p;
+}
+
+static int json_take(const char **p, const char *end, char token) {
+    json_space(p, end);
+    if (*p == end || **p != token) return 0;
+    ++*p;
+    return 1;
+}
+
+static int json_text(const char **p, const char *end, char *out, UINT32 cap) {
+    UINT32 i = 0;
+    if (!json_take(p, end, 34)) return 0;
+    while (*p < end && **p != 34) {
+        if ((UINT8)**p < 32 || (UINT8)**p >= 127 || **p == 92 || i + 1 >= cap) return 0;
+        out[i++] = *(*p)++;
     }
-    rc = https_get(ip, port, host, path, 0u, buf, sizeof(buf));
-    if (rc <= 0) {
-        kputs("[NOVU] remote index fetch failed\n");
-        return -1;
+    out[i] = 0;
+    return *p < end && *(*p)++ == 34;
+}
+
+static int json_num(const char **p, const char *end, UINT64 *out) {
+    UINT64 v = 0;
+    json_space(p, end);
+    if (*p == end || **p < '0' || **p > '9') return 0;
+    if (**p == '0' && end - *p > 1 && (*p)[1] >= '0' && (*p)[1] <= '9') return 0;
+    while (*p < end && **p >= '0' && **p <= '9') {
+        UINT32 d = (UINT32)(*(*p)++ - '0');
+        if (v > (~(UINT64)0 - d) / 10u) return 0;
+        v = v * 10u + d;
     }
-    {
-        UINT32 added = svc_parse_index((const char *)buf, (UINT32)rc);
-        kputs("[NOVU] remote index: ");
-        kputs_hex((UINT64)added);
-        kputs(" record(s)\n");
-        return (INT32)added;
+    *out = v;
+    return 1;
+}
+
+static int hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static UINT32 svc_len(const char *s) {
+    UINT32 len = 0;
+    while (s[len]) len++;
+    return len;
+}
+
+static int svc_cmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (UINT8)*a - (UINT8)*b;
+}
+
+static int json_hex(const char *s, UINT8 *out, UINT32 size) {
+    if (svc_len(s) != 2u * size) return 0;
+    for (UINT32 i = 0; i < size; i++) {
+        int hi = hex_value(*s++), lo = hex_value(*s++);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (UINT8)((hi << 4) | lo);
     }
+    return 1;
+}
+
+static const char *const remote_suffix[] = {".novu", ".npth", ".apth", ".hotpth"};
+
+static int remote_record(const char **p, const char *end, remote_pkg_t *pkg) {
+    static const char *const fields[] = {
+        "uuid", "name", "type", "level", "size", "sha256", "url", "published_at"
+    };
+    char key[24], text[160], url[160] = {0};
+    UINT32 seen = 0;
+    UINT64 n;
+    UINT8 uuid[8];
+    *pkg = (remote_pkg_t){0};
+    if (!json_take(p, end, '{')) return 0;
+    do {
+        UINT32 field;
+        if (!json_text(p, end, key, sizeof(key)) || !json_take(p, end, ':')) return 0;
+        for (field = 0; field < 8 && svc_cmp(key, fields[field]); field++) {}
+        if (field == 8 || (seen & (1u << field))) return 0;
+        seen |= 1u << field;
+        switch (field) {
+        case 0:
+            if (!json_text(p, end, text, sizeof(text)) || !json_hex(text, pkg->rec.uuid, 8)) return 0;
+            break;
+        case 1:
+            if (!json_text(p, end, pkg->rec.name, sizeof(pkg->rec.name))) return 0;
+            break;
+        case 5:
+            if (!json_text(p, end, text, sizeof(text)) || !json_hex(text, pkg->sha256, 32)) return 0;
+            break;
+        case 6:
+            if (!json_text(p, end, url, sizeof(url))) return 0;
+            break;
+        default:
+            if (!json_num(p, end, &n)) return 0;
+            if (field == 2) {
+                if (n > NOVU_TYPE_HOT_PATCH) return 0;
+                pkg->rec.type = (UINT8)n;
+            } else if (field == 3) {
+                if (n > UPDATE_LVL_DEV) return 0;
+                pkg->rec.level = (UINT8)n;
+            } else if (field == 4) {
+                if (n < sizeof(novus_update_header_t) + NOVUS_ED25519_SIG_LEN || n > NOVU_PACKAGE_MAX)
+                    return 0;
+                pkg->size = (UINT32)n;
+            }
+            break;
+        }
+    } while (json_take(p, end, ','));
+    if (seen != 255 || !json_take(p, end, '}')) return 0;
+    if (svc_len(pkg->rec.name) != 16 + svc_len(remote_suffix[pkg->rec.type]) ||
+        svc_cmp(pkg->rec.name + 16, remote_suffix[pkg->rec.type])) return 0;
+    memcpy(text, pkg->rec.name, 16);
+    text[16] = 0;
+    return json_hex(text, uuid, 8) && !memcmp(uuid, pkg->rec.uuid, 8) &&
+           svc_len(url) >= sizeof(NOVU_REPO_URL) - 1 &&
+           !memcmp(url, NOVU_REPO_URL, sizeof(NOVU_REPO_URL) - 1) &&
+           !svc_cmp(url + sizeof(NOVU_REPO_URL) - 1, pkg->rec.name);
+}
+
+static int remote_table(const UINT8 *body, UINT32 len, remote_pkg_t *out, UINT32 *count) {
+    const char *p = (const char *)body, *end = p + len;
+    UINT32 seen = 0, n = 0;
+    char key[24];
+    if (!json_take(&p, end, '{')) return -1;
+    do {
+        UINT32 field;
+        UINT64 v;
+        if (!json_text(&p, end, key, sizeof(key)) || !json_take(&p, end, ':')) return -1;
+        if (!svc_cmp(key, "version")) field = 1;
+        else if (!svc_cmp(key, "generated_at")) field = 2;
+        else if (!svc_cmp(key, "updates")) field = 4;
+        else return -1;
+        if (seen & field) return -1;
+        seen |= field;
+        if (field != 4) {
+            if (!json_num(&p, end, &v) || (field == 1 && v != 1)) return -1;
+            continue;
+        }
+        if (!json_take(&p, end, '[')) return -1;
+        if (json_take(&p, end, ']')) continue;
+        do {
+            if (n == NOVU_REMOTE_MAX || !remote_record(&p, end, &out[n])) return -1;
+            for (UINT32 i = 0; i < n; i++)
+                if (!memcmp(out[i].rec.uuid, out[n].rec.uuid, 8)) return -1;
+            n++;
+        } while (json_take(&p, end, ','));
+        if (!json_take(&p, end, ']')) return -1;
+    } while (json_take(&p, end, ','));
+    if (!json_take(&p, end, '}')) return -1;
+    json_space(&p, end);
+    if (seen != 7 || p != end) return -1;
+    *count = n;
+    return 0;
+}
+
+static UINT32 remote_resolve(void) {
+    UINT32 ip;
+    UINT64 now, start, kick = 0;
+    int phase = net_tcp_phase();
+    UINT32 ncsi = (UINT32)net_ncsi_status();
+    if (!net_http_ready() || net_cfg()->ip == 0u ||
+        phase == NET_TCP_WAIT || phase == NET_TCP_OPEN ||
+        (ncsi >= NET_NCSI_DNS && ncsi <= NET_NCSI_HTTP) || net_dns_status() == 1)
+        return 0;
+    if (net_host_addr(NOVU_REPO_HOST, &ip)) return ip;
+    if (net_dns_resolve(NOVU_REPO_HOST) != 0) return 0;
+    start = cpu_uptime_us();
+    while (net_dns_status() == 1) {
+        now = cpu_uptime_us();
+        if (now - start >= 5000000u) return 0;
+        net_tick();
+        if (net_dns_status() == 1 && now >= kick) {
+            (void)net_dns_kick();
+            kick = now + 250000u;
+        }
+    }
+    return net_dns_status() == 2 ? net_dns_addr() : 0;
+}
+
+static INT32 svc_fetch_index(void) {
+    static UINT8 buf[NET_HTTP_MAX];
+    static remote_pkg_t fresh[NOVU_REMOTE_MAX];
+    UINT8 *body;
+    UINT32 ip = remote_resolve(), len, count;
+    int rc;
+    if (!ip) return -1;
+    rc = https_get(ip, NOVU_REPO_PORT, NOVU_REPO_HOST, NOVU_REPO_DIR "/latest.json",
+                   0, buf, sizeof(buf));
+    if (rc <= 0 || response_body(buf, (UINT32)rc, &body, &len) != 0 ||
+        remote_table(body, len, fresh, &count) != 0) return -1;
+    for (UINT32 i = 0; i < g_remote_count; i++) novu_index_remove(g_remote[i].rec.uuid);
+    g_remote_count = count;
+    memcpy(g_remote, fresh, count * sizeof(fresh[0]));
+    for (UINT32 i = 0; i < count; i++) {
+        if (novu_apply_active_uuid(g_remote[i].rec.uuid)) g_remote[i].rec.state = 3;
+        g_remote[i].rec.reserved[0] = (UINT8)novu_release_key_ready();
+        (void)novu_index_add(&g_remote[i].rec);
+    }
+    kputs("[NOVU] stable index loaded\n");
+    return (INT32)count;
+}
+
+INT32 novu_service_install_remote(const UINT8 uuid[8]) {
+    remote_pkg_t *entry = NULL;
+    UINT32 ip, len, cap, prefix = sizeof(NOVU_REPO_DIR "/pkg/") - 1;
+    UINT8 *resp, *pkg, hash[32];
+    char path[sizeof(NOVU_REPO_DIR "/pkg/") + sizeof(g_remote[0].rec.name)];
+    novus_update_header_t header;
+    INT32 rc;
+
+    if (!novu_apply_ready() || !novu_release_key_ready()) return NOVU_APPLY_EDENY;
+    if (g_svc.state != NOVU_SVC_IDLE && g_svc.state != NOVU_SVC_ERROR) return NOVU_APPLY_EDENY;
+    for (UINT32 i = 0; i < g_remote_count; i++)
+        if (!memcmp(g_remote[i].rec.uuid, uuid, 8)) { entry = &g_remote[i]; break; }
+    if (!entry) return NOVU_APPLY_EMISMATCH;
+    if (novu_apply_active_uuid(uuid)) return 0;
+    cap = entry->size + NOVU_HTTP_HEADERS + 1;
+    resp = kmalloc(cap);
+    if (!resp) return NOVU_APPLY_EFULL;
+    novu_service_begin(uuid, entry->rec.level);
+    memcpy(path, NOVU_REPO_DIR "/pkg/", prefix);
+    memcpy(path + prefix, entry->rec.name, svc_len(entry->rec.name) + 1);
+    ip = remote_resolve();
+    rc = ip ? https_get(ip, NOVU_REPO_PORT, NOVU_REPO_HOST, path, 0, resp, cap) : -1;
+    if (rc <= 0 || response_body(resp, (UINT32)rc, &pkg, &len) != 0 || len != entry->size) {
+        rc = NOVU_APPLY_EIO;
+        goto done;
+    }
+    novu_service_set_state(NOVU_SVC_VERIFY);
+    novus_rs_sha256(pkg, len, hash);
+    if (memcmp(hash, entry->sha256, 32) ||
+        novu_verify(pkg, len, novu_update_root_pubkey(), NOVU_OS_VERSION, &header) != 0 ||
+        memcmp(header.patch_uuid_bin, uuid, 8) || header.remote_support != 1 ||
+        header.file_type != entry->rec.type || header.update_level != entry->rec.level) {
+        rc = NOVU_APPLY_EVERIFY;
+        goto done;
+    }
+    novu_service_set_state(NOVU_SVC_INSTALL);
+    rc = novu_apply_buffer(pkg, len);
+    if (rc == 0) {
+        entry->rec.state = 3;
+        (void)novu_index_set_state(uuid, 3);
+        kputs("[NOVU] stable package installed\n");
+    }
+done:
+    kfree(resp);
+    novu_service_set_state(rc == 0 ? NOVU_SVC_IDLE : NOVU_SVC_ERROR);
+    return rc;
 }
 
 void novu_service_work(void) {
@@ -466,17 +612,11 @@ void novu_service_work(void) {
         g_work_wanted = 0;
         if (g_svc.state == NOVU_SVC_CHECKING) {
             INT32 local = svc_scan_local();
-            INT32 remote = -1;
+            INT32 remote = svc_fetch_index();
             UINT8 answered = 0;
 
-            if (net_http_ready() && net_dhcp_state() == NET_DHCP_BOUND) {
-                remote = svc_fetch_index();
-            }
-            /* "answered" means a source was actually consulted, even if it
-             * held nothing: /updates existed, or the server replied. Neither
-             * one present means the machine has nowhere to ask - that is the
-             * error the panel should show, not a silent timeout. */
-            if (local >= 0 || remote >= 0) answered = 1;
+            /* An empty local directory cannot disguise a failed online check. */
+            if (local > 0 || remote >= 0) answered = 1;
             g_check_armed = 0;
             if (answered) {
                 g_svc.state = NOVU_SVC_IDLE;
@@ -487,8 +627,7 @@ void novu_service_work(void) {
             } else {
                 g_svc.retry = NOVU_MAX_RETRY;
                 g_svc.state = NOVU_SVC_ERROR;
-                kputs("[NOVU] check failed: no update source "
-                      "(/updates missing, no server configured)\n");
+                kputs("[NOVU] stable index unavailable\n");
             }
             g_dirty = 1;
         }

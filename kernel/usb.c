@@ -30,6 +30,7 @@
 #include "hid.h"
 #include "cpu.h"
 #include "irq.h"
+#include "lapic.h"
 #include <stddef.h>
 
 /* Root ports scanned per controller. This was 8, and every controller QEMU
@@ -41,6 +42,15 @@
 #define USB_MAX_PORTS   32
 #define USB_RING_TRBS   64
 #define USB_TIMEOUT     8000000u
+/* A physical device can miss a control transfer for reasons a VM never
+ * produces: a hub that is still finishing its reset, a device that has not
+ * yet left U3, a glitch on the cable. One retry (the old behaviour) left no
+ * room for the port to settle between the first failure and the last
+ * attempt. Three bounded attempts with endpoint recovery and a short
+ * settle between them cover that without turning a dead device into a
+ * permanent stall: each attempt still has the normal timeout. */
+#define USB_CTRL_RETRIES 3u
+#define USB_CTRL_RETRY_SETTLE_MS 5u
 #define USB_DATA_BYTES  (64u * 1024u)
 #define USB_SECTORS_PER_XFER (USB_DATA_BYTES / 512u)
 
@@ -139,6 +149,15 @@ typedef struct {
   UINT32  irq;
   UINT8   irq_ok;
   UINT32  irq_count;
+  /* PCI identity and BARs are needed after enumeration to configure MSI or
+   * MSI-X: the capability lives in config space, and an MSI-X table is a
+   * BAR-relative window that must be mapped uncached. */
+  UINT8   pci_bus;
+  UINT8   pci_dev;
+  UINT8   pci_func;
+  UINT64  pci_bar[6];
+  UINT32  msi_vector;
+  UINT8   msi_mode;   /* 0 = INTx/polling, 1 = MSI, 2 = MSI-X */
   /* Slot numbers and deferred completions are local to one controller. */
   usb_defer_tbl_t deferred;
   UINT8 rescan[USB_MAX_PORTS + 1u];
@@ -541,12 +560,68 @@ static void *dma_contig(UINT32 pages, UINT64 *phys) {
   return phys_to_virt(*phys);
 }
 
+/* ---- DMA cache coherency ------------------------------------------------
+ *
+ * The BAR is mapped uncached, but the DMA buffers below come from the PMM
+ * and are reached through the write-back identity map. xHCI is a bus master:
+ * it reads our rings and data buffers and writes event TRBs and IN data
+ * behind the CPU's back. A dirty cache line the device has not seen, or a
+ * stale line the CPU reads after the device wrote, is a real-board failure
+ * that QEMU never reproduces because its devices and CPU share the same
+ * cache-coherent RAM model.
+ *
+ * x86 PC platforms are usually coherent for DMA, but the guarantee is a
+ * property of the platform, not of PCI: an external hub, a Thunderbolt
+ * controller behind a different IOMMU, a non-coherent buffer attribute set
+ * by firmware, or a future port to another architecture all break it. We
+ * therefore flush the exact range at each ownership handoff. clflush is a
+ * regular (unprivileged) instruction and operates on a cache line, so the
+ * helper rounds the address down and the length up to 64 bytes.
+ *
+ * Flushing the whole staging buffer is cheap (a few hundred bytes) and
+ * avoids having to track the exact bytes of every chained TRB. */
+#if defined(NOVUS_HOSTED_BUILD)
+/* The host self-test counts flushes so it can assert that every ownership
+ * handoff actually performs one. */
+static UINT32 g_dma_flushes;
+UINT32 usb_dma_flush_count(void) { return g_dma_flushes; }
+#endif
+
+static void dma_flush_range(volatile void *va, UINT32 len) {
+  volatile UINT8 *p = (volatile UINT8 *)va;
+
+  if (va == NULL || len == 0u) {
+    return;
+  }
+  /* Round down to the start of the first cache line, then walk whole
+   * lines. The buffer may have been allocated with any alignment. */
+  {
+    UINT64 start = ((UINT64)(UINTN)p) & ~63ULL;
+    UINT64 end = (((UINT64)(UINTN)p) + len + 63u) & ~63ULL;
+
+    for (UINT64 a = start; a < end; a += 64u) {
+      __asm__ volatile("clflush %0" : : "m"(*(volatile UINT8 *)(UINTN)a)
+                       : "memory");
+    }
+  }
+  /* Order the flushes before the doorbell write that hands the buffer to
+   * the controller. Without the fence a CPU could issue the MMIO write
+   * first and let the device read stale memory. */
+  mfence();
+#if defined(NOVUS_HOSTED_BUILD)
+  g_dma_flushes++;
+#endif
+}
+
 static void trb_write(trb_t *t, UINT32 p0, UINT32 p1, UINT32 p2, UINT32 p3) {
   t->p[0] = p0;
   t->p[1] = p1;
   t->p[2] = p2;
   t->p[3] = p3;
-  mfence();
+  /* A ring entry is CPU-owned until its cycle bit is published. Write all
+ * four words, then flush them so the controller sees a consistent TRB when
+ * it is finally published by the doorbell write. */
+  dma_flush_range(t, sizeof(*t));
 }
 
 static void ring_link(trb_t *ring, UINT64 phys, UINT8 cycle) {
@@ -629,6 +704,12 @@ static int evq_pop(UINT32 ci, trb_t *out) {
 static int event_ring_pop(xhci_t *hc, trb_t *out) {
   trb_t *t = &hc->ev[hc->ev_idx];
 
+  /* The controller wrote this TRB. Before reading the cycle bit or copying
+   * the event, invalidate any stale cache line that still holds the value
+   * from the previous time this slot was used. QEMU's coherent RAM always
+   * has the new value; a real controller writes to memory, not to our
+   * cache. */
+  dma_flush_range(t, sizeof(*t));
   if ((t->p[3] & 1u) != (UINT32)hc->ev_cycle) {
     return 0;
   }
@@ -786,8 +867,144 @@ static void xhci_irq_arm(xhci_t *hc) {
   uwr(hc->op, 0x00, (cmd & ~2u) | (1u << 2) | 1u);
 }
 
-/* Called once the IRQ subsystem is up. Controllers whose line cannot be
- * registered keep the polling path; nothing else changes for them. */
+/* MSI has no IOAPIC mask. Keep the controller running for HID polling. */
+static void xhci_irq_mask(void *ctx) {
+  xhci_t *hc = (xhci_t *)ctx;
+  uwr(hc->op, 0, urd(hc->op, 0) & ~(1u << 2));
+}
+
+/* Configure a message-signalled interrupt for one controller.
+ *
+ * INTx is a shared, level-triggered wire: on a real board the firmware can
+ * route it to the wrong IOAPIC pin, share it with a device that does not
+ * respond, or leave it unrouted entirely. That is the single most common
+ * "works in QEMU, dead on metal" failure. MSI-X is preferred (a dedicated
+ * entry, no shared line), MSI is the fallback, INTx is last and polling is
+ * the safety net.
+ *
+ * The LAPIC destination is the BSP APIC ID read from the local APIC, the
+ * same value irq.c uses for IOAPIC routing. The message address is the
+ * architectural 0xFEE00000 window with the APIC ID in bits 19:12; the
+ * data word is the vector with the fixed delivery mode. */
+static int xhci_msi_program(xhci_t *hc) {
+  UINT8  bus = hc->pci_bus;
+  UINT8  dev = hc->pci_dev;
+  UINT8  func = hc->pci_func;
+  UINT32 status = pci_read16(bus, dev, func, 0x06u);
+  UINT32 cap = pci_read32(bus, dev, func, 0x34u) & 0xFFu;
+  UINT32 vector = 0u;
+  UINT32 data;
+  UINT64 msg_addr;
+  UINT32 apic_id;
+  UINT32 msgctrl;
+  UINT32 table;
+  UINT32 bir;
+  UINT64 table_phys;
+  volatile UINT32 *entry;
+
+  if ((status & (1u << 4)) == 0u || cap == 0u) {
+    return -1; /* no capability list at all */
+  }
+  if (lapic_base() == 0u) {
+    return -1;
+  }
+  apic_id = lapic_read(lapic_base(), 0x20u) >> 24;
+  msg_addr = 0xFEE00000ULL | ((UINT64)(apic_id & 0xFFu) << 12);
+  data = 0u;
+
+  /* Walk the capability chain, bounded so a corrupt firmware table cannot
+   * lock the boot. */
+  for (UINT32 steps = 0u; steps < 48u && cap >= 0x40u && (cap & 3u) == 0u; steps++) {
+    UINT32 id = pci_read32(bus, dev, func, cap) & 0xFFu;
+    UINT32 next = (pci_read32(bus, dev, func, cap) >> 8) & 0xFFu;
+
+    if (id == 0x11u && cap <= 0xF4u) {
+      /* MSI-X. One table entry is enough for a single event ring. The
+       * table is BAR-relative and must be uncached: it is written by the
+       * CPU and read by the PCIe root complex. */
+      table = pci_read32(bus, dev, func, cap + 4u);
+      bir = table & 7u;
+      if (bir >= 6u || hc->pci_bar[bir] == 0u) {
+        break;
+      }
+      table_phys = hc->pci_bar[bir] + (table & 0xFFFFFFF8u);
+      entry = (volatile UINT32 *)mm_map_phys(table_phys, 16u, MM_MAP_UC);
+      if (entry == NULL) {
+        break;
+      }
+      if (irq_msi_register(&vector, xhci_irq, hc, "xhci-msix") != 0) {
+        break;
+      }
+      if (irq_msi_set_mask(vector, xhci_irq_mask) != 0) {
+        irq_msi_unregister(vector);
+        break;
+      }
+      data = vector & 0xFFu;
+      entry[0] = (UINT32)msg_addr;
+      entry[1] = (UINT32)(msg_addr >> 32);
+      entry[2] = data;
+      entry[3] = 0u; /* vector control: enabled */
+      dma_flush_range((void *)entry, 16u);
+      /* Control occupies the upper half of the capability header. */
+      pci_write32(bus, dev, func, cap, (pci_read32(bus, dev, func, cap) |
+                  (1u << 31)) & ~(1u << 30));
+      hc->msi_vector = vector;
+      hc->msi_mode = 2u;
+      break;
+    }
+    if (id == 0x05u && cap <= 0xF0u) {
+      /* MSI: 64-bit message address is required for a modern xHCI; the
+       * 32-bit form cannot express the LAPIC window above 4 GiB. */
+      msgctrl = pci_read16(bus, dev, func, cap + 2u);
+      if ((msgctrl & (1u << 7)) == 0u) {
+        break; /* 32-bit only: fall through to INTx */
+      }
+      if (irq_msi_register(&vector, xhci_irq, hc, "xhci-msi") != 0) {
+        break;
+      }
+      if (irq_msi_set_mask(vector, xhci_irq_mask) != 0) {
+        irq_msi_unregister(vector);
+        break;
+      }
+      data = vector & 0xFFu;
+      pci_write32(bus, dev, func, cap + 4u, (UINT32)msg_addr);
+      pci_write32(bus, dev, func, cap + 8u, (UINT32)(msg_addr >> 32));
+      pci_write32(bus, dev, func, cap + 12u, data);
+      /* MSI enable is bit 0, and MME=0 selects a single vector. */
+      pci_write32(bus, dev, func, cap, (pci_read32(bus, dev, func, cap) |
+                  (1u << 16)) & ~(7u << 20));
+      hc->msi_vector = vector;
+      hc->msi_mode = 1u;
+      break;
+    }
+    cap = next;
+  }
+  if (hc->msi_mode == 0u) {
+    return -1;
+  }
+  /* Disable the legacy INTx assertion now that the device signals through
+   * a message. Bit 10 of the command register is Interrupt Disable; keep
+   * memory-space and bus-master bits set by pci_enable_device(). */
+  {
+    UINT32 cmdstatus = pci_read32(bus, dev, func, 0x04u);
+
+    pci_write32(bus, dev, func, 0x04u, (cmdstatus & 0xFFFFu) | (1u << 10));
+  }
+  kputs("[USB] MSI");
+  kputs(hc->msi_mode == 2u ? "-X" : "");
+  kputs(" controller=");
+  kputs_hex(hc - &g_hc[0]);
+  kputs(" vector=");
+  kputs_hex(vector);
+  kputs(" apic=");
+  kputs_hex(apic_id);
+  kputs("\n");
+  return 0;
+}
+
+/* Called once the IRQ subsystem is up. MSI/MSI-X is tried first; a
+ * controller whose message cannot be configured keeps the legacy INTx
+ * route, and one without a usable line stays on the polling path. */
 void usb_irq_start(void) {
 #if CONFIG_NOVUS_IRQ
   UINT32 c;
@@ -796,6 +1013,11 @@ void usb_irq_start(void) {
     xhci_t *hc = &g_hc[c];
 
     if (hc->op == NULL || hc->irq_ok != 0u) {
+      continue;
+    }
+    if (xhci_msi_program(hc) == 0) {
+      hc->irq_ok = 1u;
+      xhci_irq_arm(hc);
       continue;
     }
     if (hc->irq == 0u || hc->irq >= 0xFFu) {
@@ -1518,7 +1740,7 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
    * recovery. The second attempt also happens well after the SET_ADDRESS
    * recovery interval (USB 2.0 9.2.6.3), because the first attempt spent its
    * whole wait budget first. */
-  for (pass = 0u; pass < 2u; pass++) {
+  for (pass = 0u; pass < USB_CTRL_RETRIES; pass++) {
   td_count = 0u;
   t_pass_ms = usb_ms_now();
   /* U-62: one line per control transfer, before anything is written. The
@@ -1575,6 +1797,9 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
 
     if (dir_in == 0 && buf != NULL) {
       memcpy(u->hc->data, buf, len);
+      /* The device is about to read this buffer. Write back our dirty
+       * cache lines before the data TRB is published. */
+      dma_flush_range(u->hc->data, len);
     }
     if (u->ep0_idx >= USB_RING_TRBS - 1u) {
       ring_link(u->ep0, u->ep0_phys, u->ep0_cycle);
@@ -1721,28 +1946,40 @@ static int control_xfer(usb_t *u, const UINT8 setup[8], UINT8 *buf,
         kputs_hex(urd(u->hc->op, 0x04));
         kputs("\n");
       }
-      /* Hand the completion code back to the caller: "which request failed"
-       * is what the boot page reports, and -1 stays reserved for "nothing
-       * ever came back". -2 marks "recovered and retried, still nothing". */
-      if (pass == 0u && code != 0u) {
+      /* A failed transfer is retried, and only after the defined endpoint
+     * recovery: a control transfer that produced no completion at all
+     * leaves the controller's endpoint state unknown, and simply ringing
+     * again is not a defined recovery. Every pass but the last gets the
+     * same recovery and a short settle, which is what a device behind a
+     * real hub needs after a STALL. */
+      if (pass + 1u < USB_CTRL_RETRIES && code != 0u) {
+        kputs("[USB] control retry port=");
+        kputs_hex(u->port);
+        kputs(" pass=");
+        kputs_hex(pass);
+        kputs(" cc=");
+        kputs_hex(code);
+        kputs("\n");
         if (ep0_recover(u) == 0) {
           g_ep0_rec++;
+          usb_delay_ms(USB_CTRL_RETRY_SETTLE_MS);
           continue;
         }
         g_ep0_rcf++;
       }
-      if (pass == 0u && code == 0u) {
-        /* U-64: nothing came back at all. The second pass repeats the same
-         * request on a recovered endpoint; when the endpoint has never
-         * reported a completion in the first place, that is the same
-         * experiment again. The port-level retry does it properly instead,
-         * with a fresh port reset behind it, so skip straight to that. */
+      if (pass + 1u == USB_CTRL_RETRIES && code == 0u) {
+        /* No pass produced a completion. Repeating the same request with
+         * a recovered endpoint is the same experiment again; the port-level
+         * retry does it properly, with a fresh port reset behind it. */
         g_att_noev = 1u;
       }
       return trc;
     }
   }
   if (dir_in != 0 && buf != NULL && len != 0u) {
+    /* The controller wrote this data. Drop the stale cache lines before
+     * the CPU reads what the device actually sent. */
+    dma_flush_range(u->hc->data, len);
     memcpy(buf, u->hc->data, len);
   }
   /* U-62: the success side of the same line. A device that answers the first
@@ -2980,6 +3217,30 @@ static int port_wake(xhci_t *hc, UINT32 port) {
   if ((sc & 1u) != 0u || pls == 5u) {
     return 0;   /* linked, or already listening on the wires */
   }
+  /* USB3 SS.Inactive (PLS 6) is a link-training failure, not an idle
+   * state: the port has power and a device on the wires but the link
+   * never completed training. QEMU never enters it, while a real board
+   * with a front-panel cable or a slow hub does. Driving PLS back to
+   * RxDetect is the recovery; log the raw register first because the
+   * distinction between Disabled (4) and Inactive (6) is the whole
+   * diagnosis when a port stays empty on metal. */
+  if (port_is_usb3(hc, port) != 0 && pls == 6u) {
+    kputs("[USB] port SS.Inactive port=");
+    kputs_hex(port);
+    kputs(" PORTSC=");
+    kputs_hex(sc);
+    kputs(" -> RxDetect\n");
+    /* Link retraining is not instant. Give the port longer than the
+     * ordinary Disabled->RxDetect wake before CCS is judged. */
+    uwr(hc->op, off, (1u << 16) | (5u << 5) | (1u << 9));
+    for (i = 0u; i < 100000u; i++) {
+      usb_pace(i);
+      if (((urd(hc->op, off) >> 5) & 0xFu) == 5u) {
+        break;
+      }
+    }
+    return 1;
+  }
   /* RxDetect is a *SuperSpeed* link state. On a USB 2 port the PLS field only
    * carries U0/U2/U3/Disabled/Resume (xHCI 1.1 table 5-27 footnote for
    * USB2 protocol ports), and 5 is reserved there. Linux never writes it for
@@ -3642,6 +3903,11 @@ void usb_hid_poll(void) {
       if (code == USB_CC_SUCCESS || code == USB_CC_SHORT) {
         if (done > sizeof(u->hid_report)) { done = sizeof(u->hid_report); }
         memset(u->hid_report, 0, sizeof(u->hid_report));
+        /* Interrupt IN data was written by the controller into a
+         * write-back mapped buffer. Invalidate it before decoding the
+         * report: on real hardware a mouse can appear frozen while the
+         * cache still holds the previous report. */
+        dma_flush_range(u->hid_buf, done);
         memcpy(u->hid_report, u->hid_buf, done);
         u->hid_last_len = (UINT8)done;
         if (u->hid_kind == USB_HID_MOUSE) {
@@ -5130,6 +5396,13 @@ int usb_init(void) {
      * 0 and 0xFF both mean "firmware assigned no line" and leave the driver
      * polling. */
     hc->irq = devices[i].irq;
+    hc->pci_bus = devices[i].bus;
+    hc->pci_dev = devices[i].dev;
+    hc->pci_func = devices[i].func;
+    for (UINT32 bi = 0u; bi < 6u; bi++) {
+      hc->pci_bar[bi] = devices[i].bar64[bi] != 0u ? devices[i].bar64[bi]
+                                                  : devices[i].bar[bi];
+    }
     bar = devices[i].bar[0];
 
     /* A 64-bit BAR above 4 GiB is out of the kernel's direct map, but not out

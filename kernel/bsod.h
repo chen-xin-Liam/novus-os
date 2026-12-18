@@ -12,7 +12,6 @@
 #define NOVUS_BSOD_H
 
 #include "uefi.h"
-#include "idt.h"
 
 /* Windows-style stop codes. DEBUG.md is the human-readable counterpart. */
 #define BSOD_BC_KMODE_EXCEPTION 0x0000001Eu
@@ -35,9 +34,8 @@
 #define BSOD_MOD_CTRL  0x02u
 #define BSOD_MOD_ALT   0x04u
 
-/* Ring-0 exception: captures the trap frame and never returns. */
-void bsod_fault(const trap_frame_t *f)
-    __attribute__((noreturn));
+/* Ring-0 exception: take only public fields, never the raw trap frame. */
+void bsod_fault(UINT32 vector, UINT64 errcode) __attribute__((noreturn));
 
 /* Explicit stop code (manual trigger, panic hook, etc.): never returns. */
 void bsod_manual(UINT32 code) __attribute__((noreturn));

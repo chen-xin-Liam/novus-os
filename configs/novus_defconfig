@@ -67,6 +67,8 @@ CONFIG_NOVUS_TRAP_PF_SELFTEST=n
 CONFIG_NOVUS_SMEP_SMAP=n
 CONFIG_NOVUS_ASLR=n
 CONFIG_NOVUS_STACK_CANARY=y
+# Host memory-soak selftest hooks; never enabled in release images.
+CONFIG_NOVUS_MEM_INJECT=n
 
 # M9: Win32 compatibility prototype (PE32+ loader, SYS_WIN32, simulated
 # registry). Requires CONFIG_NOVUS_SCHED.

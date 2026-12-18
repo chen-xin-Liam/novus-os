@@ -55,6 +55,7 @@ pub fn normalize(cwd: &[u8], input: &[u8], out: &mut [u8]) -> usize {
             }
         }
     } else {
+        if cwd.len() >= PATH_MAX { return 0; }
         let mut j = 0;
         while j < cwd.len() && slen < PATH_MAX - 1 {
             stack[slen] = cwd[j];
@@ -103,24 +104,15 @@ pub fn normalize(cwd: &[u8], input: &[u8], out: &mut [u8]) -> usize {
             }
             continue;
         }
-        // Append the component, ensuring exactly one leading slash.
-        if slen == 0 {
-            if slen < PATH_MAX {
-                stack[slen] = b'/';
-                slen += 1;
-            }
-        } else if stack[slen - 1] != b'/' {
-            if slen < PATH_MAX {
-                stack[slen] = b'/';
-                slen += 1;
-            }
-        }
-        let mut k = 0;
-        while k < comp.len() && slen < PATH_MAX {
-            stack[slen] = comp[k];
+        let separator = slen == 0 || stack[slen - 1] != b'/';
+        let need = comp.len() + usize::from(separator);
+        if need >= PATH_MAX - slen { return 0; }
+        if separator {
+            stack[slen] = b'/';
             slen += 1;
-            k += 1;
         }
+        stack[slen..slen + comp.len()].copy_from_slice(comp);
+        slen += comp.len();
     }
 
     if slen == 0 {

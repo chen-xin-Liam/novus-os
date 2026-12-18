@@ -11,7 +11,7 @@
 #include "kernel.h"
 #include "sched.h"
 #include "net.h"
-#include "rtc.h"
+#include "clock.h"
 
 #include <string.h>
 
@@ -34,11 +34,31 @@
 
 static UINT8  g_state;
 static UINT32 g_server;
-static UINT32 g_deadline;
-static UINT32 g_next_sync;
+static UINT64 g_deadline;
+static UINT64 g_next_sync;
 static UINT8  g_tries;
 static UINT8  g_resolved;
 static UINT64 g_tx;
+static UINT64 g_tx_mono;
+static INT64  g_tx_wall;
+
+/* Tick intervals are much shorter than half the counter range. */
+static int ntp_due(UINT64 now, UINT64 deadline) {
+  return now - deadline < (1ULL << 63);
+}
+
+/* Differences, not absolute timestamps, disambiguate NTP eras across the
+ * 2036 rollover. The signed half-era (68 years) exceeds our skew bound.
+ * Split whole seconds before scaling to avoid overflowing 64 bits. */
+static INT64 ntp_diff_ns(UINT64 end, UINT64 start) {
+  UINT64 diff = end - start;
+  int negative = (diff >> 63) != 0;
+  UINT64 mag = negative ? 0u - diff : diff;
+  INT64 ns = (INT64)(mag >> 32) * 1000000000LL +
+             (INT64)(((UINT32)mag * 1000000000ULL + (1ULL << 31)) >> 32);
+
+  return negative ? -ns : ns;
+}
 
 int    net_ntp_status(void) { return (int)g_state; }
 UINT32 net_ntp_server(void) { return g_server; }
@@ -88,13 +108,17 @@ static void ntp_use_fallback(void) {
   g_server = NTP_FALLBACK_IP;
   g_resolved = 1u;
   g_state = ST_SEND;
-  g_deadline = (UINT32)sched_ticks();
+  g_deadline = sched_ticks();
   kputs("[NTP] DNS unavailable, using 203.107.6.88\n");
 }
 
 static int ntp_send_now(void) {
   UINT8 pkt[NTP_PKT_LEN];
-  UINT64 local = rtc_unix();
+  UINT64 local;
+
+  g_tx_mono = clock_monotonic_ns();
+  g_tx_wall = clock_realtime_ns();
+  local = (UINT64)g_tx_wall;
 
   if (local == 0u || g_server == 0u) {
     return -1;
@@ -102,7 +126,8 @@ static int ntp_send_now(void) {
   memset(pkt, 0, sizeof(pkt));
   pkt[0] = 0x23u; /* LI=0, VN=4, mode=3 (client) */
   pkt[1] = 4u;    /* poll interval hint */
-  g_tx = (local + NTP_EPOCH_DIFF) << 32;
+  g_tx = ((local / 1000000000u + NTP_EPOCH_DIFF) << 32) |
+         (((local % 1000000000u) << 32) / 1000000000u);
   ntp_put64(pkt + 40u, g_tx);
   return net_udp_send(g_server, NET_NTP_LOCAL_PORT, NTP_PORT, pkt,
                       (UINT32)sizeof(pkt));
@@ -114,22 +139,22 @@ void net_ntp_init(void) {
   g_tries = 0u;
   g_resolved = 0u;
   g_tx = 0u;
-  g_deadline = (UINT32)sched_ticks() + 100u;
+  g_deadline = sched_ticks() + 100u;
   g_next_sync = 0u;
   kputs("[NTP] auto-sync enabled: ntp.aliyun.com\n");
 }
 
 void net_ntp_tick(void) {
-  UINT32 now;
+  UINT64 now;
   UINT8  dhcp;
 
   if (g_state == ST_OFF) {
     return;
   }
-  now = (UINT32)sched_ticks();
+  now = sched_ticks();
 
   if (g_state == ST_DONE) {
-    if (now >= g_next_sync) {
+    if (ntp_due(now, g_next_sync)) {
       g_state = ST_SEND;
       g_tries = 0u;
       g_deadline = now;
@@ -138,7 +163,7 @@ void net_ntp_tick(void) {
   }
 
   if (g_state == ST_LINK) {
-    if (now < g_deadline) {
+    if (!ntp_due(now, g_deadline)) {
       return;
     }
     if (net_active() == 0 || net_cfg()->ip == 0u) {
@@ -190,7 +215,7 @@ void net_ntp_tick(void) {
       kputs("[NTP] server ");
       ntp_log_ip(g_server);
       kputs("\n");
-    } else if (status == 3 || now >= g_deadline) {
+    } else if (status == 3 || ntp_due(now, g_deadline)) {
       ntp_use_fallback();
     }
     return;
@@ -199,7 +224,7 @@ void net_ntp_tick(void) {
   if (g_state == ST_SEND) {
     int sent;
 
-    if (now < g_deadline) {
+    if (!ntp_due(now, g_deadline)) {
       return;
     }
     sent = ntp_send_now();
@@ -223,7 +248,7 @@ void net_ntp_tick(void) {
     return;
   }
 
-  if (g_state == ST_WAIT && now >= g_deadline) {
+  if (g_state == ST_WAIT && ntp_due(now, g_deadline)) {
     if (++g_tries < 3u) {
       g_state = ST_SEND;
       g_deadline = now + 20u;
@@ -236,16 +261,16 @@ void net_ntp_tick(void) {
 }
 
 void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
-  UINT64 t1, t2, t3, t4;
-  UINT64 corrected;
-  INT64  delta;
+  UINT64 t2, t3, now, elapsed;
+  INT64  receive, transmit, processing, rtt, delta, corrected, wall;
   UINT8  version;
   UINT8  stratum;
 
   if (g_state != ST_WAIT || g_server == 0u || src != g_server) {
     return;
   }
-  if (len < NTP_PKT_LEN || (p[0] & 0x07u) != 4u) {
+  if (p == NULL || len < NTP_PKT_LEN || (p[0] & 0x07u) != 4u ||
+      (p[0] >> 6) == 3u) {
     return;
   }
   version = (UINT8)((p[0] >> 3) & 0x07u);
@@ -258,49 +283,45 @@ void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   if (ntp_get64(p + 24u) != g_tx) {
     return;
   }
-  t1 = g_tx;
+  now = clock_monotonic_ns();
+  elapsed = now - g_tx_mono;
+  if (elapsed > 3000000000ULL) return;
+  wall = g_tx_wall + (INT64)elapsed;
+  /* Discard a sample straddling an administrative clock step. Allow a
+   * millisecond for skew between the two local clock reads. */
+  delta = clock_realtime_ns() - wall;
+  if (delta < -1000000LL || delta > 1000000LL) return;
   t2 = ntp_get64(p + 32u);
   t3 = ntp_get64(p + 40u);
-  t4 = ((UINT64)rtc_unix() + NTP_EPOCH_DIFF) << 32;
-  if (t2 == 0u || t3 == 0u) {
-    return;
-  }
-  /* RFC 4330: offset = ((t2 - t1) + (t3 - t4)) / 2, in NTP fixed point.
-   * The kernel clock has one-second resolution, so drop the fraction. */
-  delta = (INT64)(t2 - t1) + (INT64)(t3 - t4);
-  delta /= 2;
-  delta /= 4294967296LL;
-  if (delta > NTP_MAX_SKEW || delta < -NTP_MAX_SKEW) {
-    kputs("[NTP] implausible offset: t1=");
-    kputs_hex(t1);
-    kputs(" t2=");
-    kputs_hex(t2);
-    kputs(" t3=");
-    kputs_hex(t3);
-    kputs(" t4=");
-    kputs_hex(t4);
-    kputs(" delta=");
-    kputs_hex((UINT64)delta);
-    kputs("\n");
-    return;
-  }
-  corrected = rtc_unix();
-  if (delta >= 0) {
-    corrected += (UINT64)delta;
-  } else {
-    corrected -= (UINT64)(-delta);
-  }
-  rtc_set_unix(corrected);
+  if (t2 == 0u || t3 == 0u) return;
+
+  /* RFC 4330: t4 = t1 + elapsed. Subtract the server's processing time
+   * from the RTT; reject impossible timestamps before applying a step. */
+  receive = ntp_diff_ns(t2, g_tx);
+  transmit = ntp_diff_ns(t3, g_tx);
+  processing = transmit - receive;
+  if (processing < 0 || processing > (INT64)elapsed) return;
+  rtt = (INT64)elapsed - processing;
+  delta = (receive + transmit - (INT64)elapsed) / 2;
+  if (delta > NTP_MAX_SKEW * 1000000000LL ||
+      delta < -NTP_MAX_SKEW * 1000000000LL) return;
+  corrected = wall + delta;
+  if (clock_set_realtime_ns(corrected) != 0) return;
+  clock_ntp_discipline(delta, rtt > 2147483647 ? 2147483647 : (INT32)rtt);
 
   g_state = ST_DONE;
   g_tries = 0u;
-  g_next_sync = (UINT32)sched_ticks() + 360000u; /* one hour at 10 ms/tick */
+  g_next_sync = sched_ticks() + 360000u; /* one hour at 10 ms/tick */
   kputs("[NTP] synced via ntp.aliyun.com, offset ");
-  if (delta < 0) {
-    kputs("-");
-  }
-  kputs_hex((UINT64)(delta < 0 ? -delta : delta));
-  kputs("s\n");
+  if (delta < 0) kputs("-");
+  kputs_dec((UINT64)(delta < 0 ? -delta : delta));
+  kputs(" ns, rtt ");
+  kputs_dec((UINT64)rtt);
+  kputs(" ns, drift ");
+  delta = clock_drift_ppm();
+  if (delta < 0) kputs("-");
+  kputs_dec((UINT64)(delta < 0 ? -delta : delta));
+  kputs(" ppm\n");
 }
 
 #else /* !CONFIG_NOVUS_NET || !CONFIG_NOVUS_NTP */

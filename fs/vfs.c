@@ -10,6 +10,7 @@
 #include "blkdev.h"
 #include "vfs.h"
 #include "novusfs.h"
+#include "../kernel/klog_store.h"
 
 /* Bounded length, defined below the dispatch table; mkdir_path needs the
  * bound before that point. */
@@ -19,25 +20,52 @@ static UINTN vfs_strlen(const char *s, UINTN cap);
 /* NovusFS adapter                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Kernel-owned boot archives are reached only by the diagnostic service.
+ * Check leaves at the backend boundary so alternate paths cannot open them. */
+static int nv_boot_archive(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  novusfs_fs_t *n = (novusfs_fs_t *)fs->ctx;
+  UINT32 ino;
+
+  if (name == NULL || vfs_strlen(name, sizeof(KLOG_STORE_SLOT0)) !=
+                         sizeof(KLOG_STORE_SLOT0) - 1u ||
+      (memcmp(name, KLOG_STORE_SLOT0, sizeof(KLOG_STORE_SLOT0)) != 0 &&
+       memcmp(name, KLOG_STORE_SLOT1, sizeof(KLOG_STORE_SLOT1)) != 0)) return 0;
+  ino = novusfs_dir_lookup(n, fs->root, "Novus");
+  if (ino == 0u) return 0;
+  ino = novusfs_dir_lookup(n, ino, "logs");
+  if (ino == 0u) return 0;
+  ino = novusfs_dir_lookup(n, ino, "boot");
+  return ino != 0u && ino == dir;
+}
+
 static UINT32 nv_lookup(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  if (nv_boot_archive(fs, dir, name)) return 0u;
   return novusfs_dir_lookup((novusfs_fs_t *)fs->ctx, dir, name);
 }
 
 static UINT32 nv_creat(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  if (nv_boot_archive(fs, dir, name)) return 0u;
   return novusfs_creat((novusfs_fs_t *)fs->ctx, dir, name);
 }
 
 static UINT32 nv_mkdir(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  if (nv_boot_archive(fs, dir, name)) return 0u;
   return novusfs_mkdir((novusfs_fs_t *)fs->ctx, dir, name);
 }
 
 static int nv_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  if (nv_boot_archive(fs, dir, name)) return -1;
   return novusfs_unlink((novusfs_fs_t *)fs->ctx, dir, name);
 }
 
 static INT64 nv_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                      UINT32 len) {
   return novusfs_read((novusfs_fs_t *)fs->ctx, ino, off, buf, len);
+}
+
+static int nv_link(vfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
+  if (nv_boot_archive(fs, dir, name)) return -1;
+  return novusfs_link((novusfs_fs_t *)fs->ctx, ino, dir, name);
 }
 
 static INT64 nv_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
@@ -59,6 +87,8 @@ static int nv_sync(vfs_fs_t *fs) {
 
 static int nv_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                      UINT32 newdir, const char *newname) {
+  if (nv_boot_archive(fs, olddir, oldname) ||
+      nv_boot_archive(fs, newdir, newname)) return -1;
   return novusfs_rename((novusfs_fs_t *)fs->ctx, olddir, oldname, newdir,
                         newname);
 }
@@ -104,6 +134,7 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->creat = nv_creat;
   v->mkdir = nv_mkdir;
   v->unlink = nv_unlink;
+  v->link = nv_link;
   v->read = nv_read;
   v->write = nv_write;
   v->stat = nv_stat;

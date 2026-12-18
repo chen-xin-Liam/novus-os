@@ -5,6 +5,7 @@
 #include "../fs/novusfs/novusfs.h"
 #include "../graphics/nd_font_uni.h"
 #include "../kernel/rtc.h"
+#include "../kernel/klog.h"
 #define g_ready wp_ready
 #include "../graphics/nd_wallpaper.c"
 #undef g_ready
@@ -24,6 +25,12 @@ void *kmalloc(UINT64 size) { return calloc(1, (size_t)size); }
 void kfree(void *ptr) { free(ptr); }
 void *phys_to_virt(UINT64 phys) { return (void *)(UINTN)phys; }
 shared_mem_t *shared_mem_get(void) { return &handoff; }
+
+void klog_emit(klog_level_t level, const char *text) {
+  puts(text);
+  if (level <= KLOG_ERR) failures++;
+}
+
 void kputs(const char *text) {
   fputs(text, stdout);
   if (text[0] == '[' && text[1] == 'N' && text[2] == 'D' &&

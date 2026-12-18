@@ -30,6 +30,11 @@
 #include "smp.h"
 #include "sched.h"
 #include "nuc.h"
+#include "clock.h"
+#include "irqctx.h"
+#include "panic.h"
+#include "signal.h"
+#include "workqueue.h"
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
@@ -96,9 +101,9 @@
 /* Local test aid: kernel log mirror on the boot USB stick. */
 #include "usblog.h"
 
-/* Unified output entry: mirror text to VGA, COM1 and the ring the boot
- * splash paints over its backdrop. */
-void kputs(const char *s) {
+/* Output is serialized over a complete reviewed record. Legacy fragments
+ * reach this sink only in an explicitly enabled debug build. */
+void klog_output(const char *s) {
   /* Reentrant: the timer ISR (and other interrupt handlers) also call kputs
    * to mirror to the UART, whose byte-wise writes are not concurrency-safe.
    * Serialize the whole write so two callers cannot interleave on COM1. */
@@ -106,9 +111,9 @@ void kputs(const char *s) {
   vga_puts(s);
   serial_puts(s);
   klog_puts(s);
-  /* Local test aid: keep a copy of the whole boot log in RAM until there is
-   * a USB device to put it on (usblog.c). No device I/O on this path. */
+#if CONFIG_NOVUS_LOG_DEBUG
   usblog_puts(s);
+#endif
 #if CONFIG_NOVUS_DISPLAY
   /* Third sink: the framebuffer, when the graphical splash is not running.
    * It is what makes a laptop without a serial port readable at all. */
@@ -130,6 +135,10 @@ void kputs(const char *s) {
   }
 #endif
   irq_restore(flags);
+}
+
+void kputs(const char *s) {
+  if (CONFIG_NOVUS_LOG_DEBUG) klog_output(s);
 }
 
 void kputs_dec(UINT64 v) {
@@ -455,6 +464,7 @@ void novus_timeline(const char *stage) {
     g_timeline_start = timeline_rdtsc();
     g_timeline_hz = timeline_probe_hz();
   }
+  if (!CONFIG_NOVUS_LOG_DEBUG) return;
 
   {
     UINT64 now = timeline_rdtsc();
@@ -626,16 +636,16 @@ static int adopt_live_root(void) {
     va = mm_map_phys(base, bytes, 0);
   }
   if (va == NULL) {
-    kputs("[WARN] live root lies outside the reachable window\n");
+    klog_emit(KLOG_WARN, "[WARN] live root lies outside the reachable window");
     return 0;
   }
   dev = blkdev_memimg_init_va("liveimg", va, bytes);
   if (dev == NULL) {
-    kputs("[WARN] live root could not be adopted\n");
+    klog_emit(KLOG_WARN, "[WARN] live root could not be adopted");
     return 0;
   }
   if (novusfs_mount(&g_livefs, dev) != 0) {
-    kputs("[WARN] live root mount failed\n");
+    klog_emit(KLOG_WARN, "[WARN] live root mount failed");
     return 0;
   }
   novus_timeline("live root mounted");
@@ -744,7 +754,7 @@ static void boot_deferred(void) {
      * a live root published it no longer provides the fallback root, it only
      * reports. */
     if (novusfs_selftest() != 0) {
-      kputs("[WARN] NovusFS selftest failed (deferred)\n");
+      klog_emit(KLOG_WARN, "[WARN] NovusFS selftest failed (deferred)");
     }
     novus_timeline("deferred novusfs");
     /* Real disks are for extra volumes, never for the root, and their
@@ -755,21 +765,21 @@ static void boot_deferred(void) {
     novus_timeline("deferred storage");
   }
   if (vfs_selftest() != 0) {
-    kputs("[WARN] VFS selftest failed (deferred)\n");
+    klog_emit(KLOG_WARN, "[WARN] VFS selftest failed (deferred)");
   }
   novus_timeline("deferred vfs");
   /* M12: exercise the ext4 read/write/mkfs/mount paths on a ramdisk. */
   if (ext4_selftest() != 0) {
-    kputs("[WARN] ext4 selftest failed (deferred)\n");
+    klog_emit(KLOG_WARN, "[WARN] ext4 selftest failed (deferred)");
   }
   novus_timeline("deferred ext4");
   if (ntfs_selftest() != 0) {
-    kputs("[WARN] NTFS selftest failed (deferred)\n");
+    klog_emit(KLOG_WARN, "[WARN] NTFS selftest failed (deferred)");
   }
   novus_timeline("deferred ntfs");
   nksym_selftest();
   if (nkm_selftest() != 0) {
-    kputs("[WARN] NKM selftest failed (deferred)\n");
+    klog_emit(KLOG_WARN, "[WARN] NKM selftest failed (deferred)");
   }
   novus_timeline("deferred nkm");
 #if CONFIG_NOVUS_IPC
@@ -798,34 +808,12 @@ static void boot_deferred(void) {
   (void)crtc_selftest();
   novus_timeline("deferred vidmem crtc");
 #endif
-  kputs("[BOOT] deferred phase done\n");
+  klog_emit(KLOG_INFO, "[BOOT] deferred phase done");
 }
 
 void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
-  /* B-27: the boot stage's own ring holds the last 4 KiB of what the firmware
-   * stage printed - including its `[T] +…ms` stamps - but klog_init() only
-   * puts those lines into the in-RAM ring. The medium log therefore used to
-   * start at the first kernel line, which left the whole firmware stage
-   * (the longest part of a cold boot) with no record at all. Replay the
-   * handoff ring into the medium log first, so a post-mortem sees the same
-   * chronology the splash panel does. */
-  static char boot_tail[4096];
-
-  kbm(0u, 0xFFu, 0x00u, 0xFFu); /* magenta: kmain entered */  shared_mem_kernel_init();
-  {
-    UINT32 n = klog_snapshot(boot_tail, (UINT32)sizeof(boot_tail));
-
-    if (n != 0u) {
-      usblog_puts("[BOOT] firmware stage, tail of the handoff ring:\n");
-      usblog_puts(boot_tail);
-      if (boot_tail[n - 1u] != '\n') {
-        usblog_puts("\n");
-      }
-      usblog_puts("[BOOT] kernel stage follows\n");
-    }
-  }
-  /* Inherit the boot stage's lines before the first kernel line goes out,
-   * so the splash's log panel stays chronological across the handoff. */
+  kbm(0u, 0xFFu, 0x00u, 0xFFu);
+  shared_mem_kernel_init();
   klog_init();
   serial_init();
   vga_init();
@@ -881,15 +869,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* Which build this is, in the log itself. Every diagnosis so far has
    * started by guessing from a photo whether the running image was the one
    * just built; a timestamp ends that. */
-  kputs("[BOOT] Novus OS " NOVUS_VERSION_STRING " built " __DATE__ " " __TIME__ "\n");
-  /* Runtime load address of this image. Firmware relocates the EFI
-   * application, so a RIP from a panic or a serial log is not an offset into
-   * the file on disk: without this line every crash address has to be
-   * reverse matched against the disassembly by hand. */
-  kputs("[BOOT] kernel base ");
-  kputs_hex((UINT64)(UINTN)&kmain);
-  kputs("\n");
-
+  klog_emit(KLOG_INFO, "[BOOT] Novus OS " NOVUS_VERSION_STRING " built " __DATE__ " " __TIME__);
   /* From here until sched_init() installed one, a fault was a triple fault:
    * no IDT meant the CPU reset, and a machine that reboots mid-boot looks
    * like a power problem rather than a bad address. Load the GDT and the IDT
@@ -925,7 +905,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   if (shared_mem_verify()) {
     kputs("[SHM] shared memory verified (NVSH v1.1)\n");
   } else {
-    kputs("[WARN] shared memory verify FAILED, continuing degraded\n");
+    klog_emit(KLOG_WARN, "[WARN] shared memory verify FAILED, continuing degraded");
   }
 
   /* PMM first: the page-table pages below are allocated through it. */
@@ -1044,7 +1024,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * serial port gives us, so every coarse phase leaves one line: when a
    * boot stops, the last beacon names the call it stopped in instead of
    * leaving it to be guessed from the surrounding driver chatter. */
-  kputs("[BOOT] display bound\n");
+  klog_emit(KLOG_INFO, "[BOOT] display bound");
 
   power_init(mmap_addr, map_size, desc_size);
   kbm(7u, 0xFFu, 0x8Cu, 0x00u); /* orange: power init done */
@@ -1073,7 +1053,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   (void)ide_init();
   kbm(12u, 0x00u, 0x80u, 0xFFu); /* sky: IDE probed */
   novus_timeline("power storage probes");
-  kputs("[BOOT] power and storage probed\n");
+  klog_emit(KLOG_INFO, "[BOOT] power and storage probed");
   /* B-53: the rail is driven from the drivers' own waits while this stage runs,
    * and this is the only place its frames can be counted - a screenshot of a
    * directly written scanout proves a frame, not motion. */
@@ -1121,7 +1101,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   kbm(14u, 0x00u, 0x6Eu, 0x00u); /* dark green: touchpad probe done */
   nd_boot_stage(93, "检测设备");
   novus_timeline("device table done");
-  kputs("[BOOT] device table built\n");
+  klog_emit(KLOG_INFO, "[BOOT] device table built");
 
 #if CONFIG_NOVUS_DISPLAY
   /* Both need the heap; neither needs the scheduler. */
@@ -1131,7 +1111,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   hid_selftest();
   nd_selftest();
   novus_timeline("display selftest done");
-  kputs("[BOOT] display selftest done\n");
+  klog_emit(KLOG_INFO, "[BOOT] display selftest done");
 #endif
 
   /* M6: the IPC layer every task inbox comes from. It has to be up
@@ -1142,7 +1122,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* ipc_selftest() moved to boot_deferred(): it proves the port layer with
    * messages nothing else reads, so it does not have to hold the desktop. */
   novus_timeline("ipc ready");
-  kputs("[BOOT] ipc ready\n");
+  klog_emit(KLOG_INFO, "[BOOT] ipc ready");
   /* The identity table and the single service entry. Both have to be up
    * before the first program starts: the service port answers the requests
    * of the applications, and every program gets its identity and its
@@ -1150,7 +1130,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   uid_init();
   svc_init();
   novus_timeline("service entry ready");
-  kputs("[BOOT] service entry ready\n");
+  klog_emit(KLOG_INFO, "[BOOT] service entry ready");
 #endif
 
   /* M2: NovusFS on the ramdisk. It runs here because the filesystem
@@ -1179,20 +1159,20 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
      * not wait for any AHCI/NVMe/IDE/USB command. This also settles the root
      * before storage_mount_ahci_novusfs(), which otherwise mounts a real
      * NovusFS partition and steals novusfs_set_root() from the live root. */
-    kputs("[BOOT] live root from RAM, disk probe off the critical path\n");
+    klog_emit(KLOG_INFO, "[BOOT] live root from RAM, disk probe off the critical path");
     if (adopt_live_root() == 0) {
-      kputs("[WARN] live root adoption failed, using ramdisk fallback root\n");
+      klog_emit(KLOG_WARN, "[WARN] live root adoption failed, using ramdisk fallback root");
       if (novusfs_selftest() != 0) {
-        kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+        klog_emit(KLOG_WARN, "[WARN] NovusFS selftest failed, continuing degraded");
       }
       novus_timeline("novusfs fallback root");
       g_boot_have_live_root = 0u;
       storage_mount_ahci_novusfs();
     }
   } else {
-    kputs("[BOOT] no live root, probing storage for a system partition\n");
+    klog_emit(KLOG_INFO, "[BOOT] no live root, probing storage for a system partition");
     if (novusfs_selftest() != 0) {
-      kputs("[WARN] NovusFS selftest failed, continuing degraded\n");
+      klog_emit(KLOG_WARN, "[WARN] NovusFS selftest failed, continuing degraded");
     }
     novus_timeline("novusfs fallback root");
     storage_mount_ahci_novusfs();
@@ -1209,7 +1189,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * into /Novus/icons override one of them. */
   nd_icon_init(novusfs_root());
   novus_timeline("fonts and icons");
-  kputs("[BOOT] root, fonts and icons ready\n");
+  klog_emit(KLOG_INFO, "[BOOT] root, fonts and icons ready");
 
   /* M3: report what the boot stage found. The verification itself had to
    * happen before ExitBootServices - only the boot stage can still read
@@ -1224,14 +1204,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       kputs("PASS\n");
       break;
     case SHM_MERKLE_MISMATCH:
-      kputs("MISMATCH - system partition does not match its root hash\n");
+      klog_emit(KLOG_ALERT, "[M3] system partition does not match its root hash");
       kputs("[M3] continuing degraded (README 18)\n");
       break;
     case SHM_MERKLE_NOT_BUILT:
       kputs("NOT BUILT - no root hash stored yet\n");
       break;
     case SHM_MERKLE_UNREADABLE:
-      kputs("UNREADABLE - device or tree could not be read\n");
+      klog_emit(KLOG_WARN, "[M3] device or tree could not be read");
       break;
     default:
       kputs("UNKNOWN - no system partition was checked\n");
@@ -1250,7 +1230,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * the fallback, and the log says which one the desktop actually ran. */
   (void)sysapps_seed();
   novus_timeline("mounts and sysapps");
-  kputs("[BOOT] mounts applied\n");
+  klog_emit(KLOG_INFO, "[BOOT] mounts applied");
   /* The boot USB volume is only registered once the storage stack has walked
    * the ports, which happens after the first usblog_init(). This is where
    * the copy onto the stick actually starts. */
@@ -1314,7 +1294,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       kputs("\n");
     }
   } else {
-    kputs("[NET] https fail-closed: no cabundle\n");
+    klog_emit(KLOG_WARN, "[NET] https fail-closed: no cabundle");
   }
 #if NOVUS_HTTPS_E2E_PROBE
   /* The QEMU reference server uses a dedicated test CA. It is trusted ONLY in
@@ -1361,6 +1341,15 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * machine. */
   sched_init(mmap_addr, map_size, desc_size);
   novus_timeline("scheduler init");
+  /* The clock, the interrupt-context guard, the work queue and the signal
+   * table are all state the scheduler and the timer now consult. Bring
+   * them up before the first task is created so nothing observes the
+   * zeroed BSS as a valid reading. */
+  clock_init();
+  irqctx_reset();
+  (void)clock_refresh_realtime();
+  workqueue_init();
+  signal_init();
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();
@@ -1372,7 +1361,17 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #endif
 
   if (nuc_create_idle() != 0) {
-    kputs("[SCHED] ERROR: idle task could not be created\n");
+    klog_emit(KLOG_ERR, "[SCHED] ERROR: idle task could not be created");
+  }
+  /* The init task adopts orphans, and the worker task drains the kernel
+   * work queue from task context. Both are ordinary ring-3 tasks built
+   * from a few instructions, so they use the same loader and the same
+   * scheduler as everything else. */
+  if (nuc_create_init() != 0) {
+    klog_emit(KLOG_WARN, "[SCHED] WARN: init task could not be created");
+  }
+  if (nuc_create_worker() != 0) {
+    kpanic("WORKER_INIT", "Cannot start the timer work queue");
   }
   /* nuc_selftest(), nuc_create_spin() and nuc_nx_probe() moved to
    * boot_deferred(): they create throwaway tasks to exercise the loader, the
@@ -1423,7 +1422,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
                        shared_mem_get()->boot_mode == SHM_BOOT_MODE_NO_DESKTOP);
 
     if (no_graphics) {
-      kputs("[BOOT] no-graphics mode: on-screen text console, window manager not started\n");
+      klog_emit(KLOG_INFO, "[BOOT] no-graphics mode: on-screen text console, window manager not started");
       /* These do not need the window manager: net_init() enumerates the USB
        * HID keyboard and the network, devtab_refresh() fills the device table.
        * nd_input_init() arms the keyboard queue and con_init() binds the
@@ -1447,7 +1446,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
        * left this branch with a cleared screen and nothing on it. */
       session_init();
       novus_timeline("session init");
-      kputs("[BOOT] session started\n");
+      klog_emit(KLOG_INFO, "[BOOT] session started");
       g_console_session = 1;
       {
         int rc = apps_launch_name("nsh");
@@ -1478,7 +1477,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       /* Simple 3D engine: transform and z-buffer triangles into vidmem
        * objects that the display controller scans out. */
       gfx3d_init();
-      kputs("[BOOT] gpu, 2d and 3d ready\n");
+      klog_emit(KLOG_INFO, "[BOOT] gpu, 2d and 3d ready");
       /* Mini-DWM display base: video-memory objects and the CRTC/scanout
        * abstraction sit on top of the bound display stack. They are inert
        * until a compositor submits a present; the existing nwm keeps drawing
@@ -1490,7 +1489,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       intel_gpu_blit_init();
       crtc_init();
       /* vidmem_selftest() and crtc_selftest() moved to boot_deferred(). */
-      kputs("[BOOT] vidmem and crtc ready\n");
+      klog_emit(KLOG_INFO, "[BOOT] vidmem and crtc ready");
       /* The compositor listens on a well-known port for v2 layer updates.
        * Register it in the kernel (apps cannot create named ports), then
        * start the user-space dwm process as a system service. The in-kernel
@@ -1501,14 +1500,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         if (ipc_port_create("dwm", 0u, 0u, &dwm_port) == IPC_OK) {
           int rc = apps_launch_service("dwm");
           (void)rc;
-          kputs("[BOOT] dwm compositor port ready\n");
+          klog_emit(KLOG_INFO, "[BOOT] dwm compositor port ready");
         } else {
-          kputs("[WARN] dwm port registration failed; kernel WM only\n");
+          klog_emit(KLOG_WARN, "[WARN] dwm port registration failed; kernel WM only");
         }
       }
 #endif
       sysinfo_init();
-      kputs("[BOOT] sysinfo ready\n");
+      klog_emit(KLOG_INFO, "[BOOT] sysinfo ready");
       {
         int install_mode = (shared_mem_get() != NULL &&
                             shared_mem_get()->boot_mode == SHM_BOOT_MODE_INSTALL);
@@ -1524,7 +1523,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
           session_init();
         }
         novus_timeline("session init");
-        kputs("[BOOT] session started\n");
+        klog_emit(KLOG_INFO, "[BOOT] session started");
         /* M10: bring up PCI, the network stack and the USB HID keyboard before
          * the applications, so the network app has a link to show, the device
          * manager sees the adapter, and the boot menu can read arrow keys. */
@@ -1537,7 +1536,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         novus_timeline("ntp init");
         devtab_refresh();
         novus_timeline("network probes done");
-        kputs("[BOOT] session and network ready\n");
+        klog_emit(KLOG_INFO, "[BOOT] session and network ready");
 
 
         if (install_mode) {
@@ -1545,7 +1544,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
           nd_demo_init();
           novus_timeline("first frame");
           boot_deferred();
-          kputs("[BOOT] install mode: starting the graphical installer\n");
+          klog_emit(KLOG_INFO, "[BOOT] install mode: starting the graphical installer");
           (void)apps_launch_name("setup");
         } else {
           /* A split image carries its own choice in its own ESP - DESKTOP.YES
@@ -1574,12 +1573,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
             if (g_console_session) {
               /* The shell build already handed the screen to the framebuffer
                * console above; clearing it here would black it out again. */
-              kputs("[BOOT] shell build: text console already up\n");
+              klog_emit(KLOG_INFO, "[BOOT] shell build: text console already up");
             } else {
               /* No desktop: end the splash, clear the screen and launch the
                * shell directly. The window manager stays up to host it. */
               boot_menu_finish();
-              kputs("[BOOT] no-desktop mode: launching the shell\n");
+              klog_emit(KLOG_INFO, "[BOOT] no-desktop mode: launching the shell");
               (void)apps_launch_name("nsh");
             }
           } else {
@@ -1637,7 +1636,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
               /* Installed disk with no account: the first-run guide owns the
                * language, zone, look and the account itself. It falls back to
                * the plain login form if it cannot start. */
-              kputs("[BOOT] first run: starting the setup guide\n");
+              klog_emit(KLOG_INFO, "[BOOT] first run: starting the setup guide");
               (void)apps_launch_name("oobe");
             } else {
               (void)apps_launch_name("session");
@@ -1650,11 +1649,15 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 #endif
 
 
-  kputs("[HALT] entering the scheduler (the A core stays parked)\n");
+#if CONFIG_NOVUS_FILEIO_SELFTEST && CONFIG_NOVUS_APPS
+  if (session_live() && apps_launch_name("nsh") < 0)
+    klog_emit(KLOG_ERR, "[iotest] FAIL: cannot start guest probe");
+#endif
+  klog_emit(KLOG_INFO, "[HALT] entering the scheduler (the A core stays parked)");
   usblog_flush(1);
   sched_start();
 #else
-  kputs("[HALT] System halted.\n");
+  klog_emit(KLOG_ALERT, "[HALT] System halted.");
   for (;;) {
     __asm__ volatile("cli; hlt");
   }

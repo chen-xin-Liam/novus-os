@@ -35,13 +35,17 @@
  * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
  * is not an operation has an explicit reserved row rather than being a hole
  * the dispatcher might mistake for a valid one. */
-#define SVC_OP_MAX 71u
+#define SVC_OP_MAX 82u
 
 /* Argument ceilings shared by the FS handlers and the service validator.
  * They used to be private #defines in trap.c; keeping them here makes the
  * registry's max_len fields and the handlers read the same source. */
 #define FS_PATH_MAX 256u
 #define FS_IO_MAX   4096u
+#define HWCAP_SNAPSHOT_CAP 24576u
+#define FS_IOV_MAX  16u
+#define FS_DIRENT_BYTES 68u
+#define FS_STAT_BYTES   16u
 
 /* Service operation numbers. These are the numbers the applications used
  * as syscall numbers; the transport they travel on changed, the numbers
@@ -105,7 +109,38 @@
 #define SYS_FONT_TABLE       70u
 /* Total/free bytes of the volume holding a path; see user_space_t. */
 #define SYS_STATFS           71u
+#define SYS_READV            72u
+#define SYS_WRITEV           73u
+#define SYS_FTRUNCATE        74u
+#define SYS_RMDIR            75u
+#define SYS_IOCTL            76u
+#define SYS_FSTAT            77u
+#define SYS_TRUNCATE         78u
+#define SYS_DUP              79u
+#define SYS_DUP2             80u
+#define SYS_FCNTL            81u
+#define SYS_HWCAP            82u
 #define SYS_EXIT             60u
+
+/* Numbers 44..59 were reserved while the diagnostics moved to 61 and the
+ * process, clock and filesystem gaps of acceptance sections 2.3, 2.4 and
+ * 2.5 were still open. They are now in use. */
+#define SYS_KILL             44u /* raise a signal at a process           */
+#define SYS_TGKILL           45u /* raise a signal at one thread           */
+#define SYS_SIGACTION        46u /* install or read a disposition         */
+#define SYS_SIGPROCMASK      47u /* change the blocked set                 */
+#define SYS_SIGPENDING       48u /* read the pending set                   */
+#define SYS_WAITPID          49u /* wait for a child, with options         */
+#define SYS_EXECVE           50u /* replace the running image              */
+#define SYS_CLONE            51u /* start a thread in this address space   */
+#define SYS_CLOCK_GETTIME    52u /* read a clock by id                     */
+#define SYS_GETTIMEOFDAY     53u /* read the wall clock                    */
+#define SYS_LINK             54u /* create a hard link on NovusFS */
+#define SYS_OPENAT           55u
+#define SYS_PREAD            56u
+#define SYS_PWRITE           57u
+#define SYS_FSYNC            58u
+#define SYS_WORKRUN          59u /* drain the kernel work queue             */
 
 /* The port an application sends its service requests to. */
 #define SVC_PORT_NAME "svc"

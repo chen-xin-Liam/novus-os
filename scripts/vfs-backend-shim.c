@@ -57,6 +57,11 @@ int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   return -1;
 }
 
+int novusfs_link(novusfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
+  (void)fs; (void)ino; (void)dir; (void)name;
+  return -1;
+}
+
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   (void)fs;

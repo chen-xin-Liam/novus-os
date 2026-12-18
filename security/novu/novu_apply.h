@@ -4,6 +4,8 @@
 #include "novu_format.h"
 #include "vfs.h"
 
+#define NOVU_PACKAGE_MAX (1024u * 1024u)
+#define NOVU_OS_VERSION 1u
 #define NOVU_APPLY_OK           0
 #define NOVU_APPLY_EDENY       -1
 #define NOVU_APPLY_EMANIFEST   -2
@@ -19,6 +21,10 @@
  * NovusFS root. The previous file versions are durable before any target
  * changes. One completed update or an interrupted application can be undone. */
 INT32 novu_apply_path(const char *path);
+/* Authenticate and apply an in-memory carrier without staging extra disk blocks. */
+INT32 novu_apply_buffer(UINT8 *pkg, UINT64 size);
+int novu_apply_ready(void);
+int novu_apply_active_uuid(const UINT8 uuid[8]);
 INT32 novu_apply_undo_last(const UINT8 uuid[8]);
 
 /* Delete the staged carrier file after its manifest has been applied, so the

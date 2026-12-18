@@ -2,18 +2,52 @@
  * Novus OS - update carrier verification (see novu_verify.h).
  */
 #include "novu_verify.h"
+#include <stddef.h>
 #include "../../lib/novuslib_rs.h"
 
 /* Development root key (Ed25519, 32 bytes). See header note. */
-static const UINT8 g_root_pubkey[32] = {
+static const UINT8 g_dev_pubkey[32] = {
     0x79, 0xb5, 0x56, 0x2e, 0x8f, 0xe6, 0x54, 0xf9,
     0x40, 0x78, 0xb1, 0x12, 0xe8, 0xa9, 0x8b, 0xa7,
     0x90, 0x1f, 0x85, 0x3a, 0xe6, 0x95, 0xbe, 0xd7,
     0xe0, 0xe3, 0x91, 0x0b, 0xad, 0x04, 0x96, 0x64,
 };
 
+#ifdef NOVU_RELEASE_PUBKEY
+static const char g_key_hex[] = NOVU_RELEASE_PUBKEY;
+_Static_assert(sizeof(g_key_hex) == 65, "release public key must have 64 hex digits");
+static UINT8 g_release_key[32];
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+#endif
+
+int novu_release_key_ready(void) {
+#ifdef NOVU_RELEASE_PUBKEY
+    UINT8 nonzero = 0;
+    for (UINT32 i = 0; i < sizeof(g_release_key); i++) {
+        int hi = hex_digit(g_key_hex[2*i]), lo = hex_digit(g_key_hex[2*i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        g_release_key[i] = (UINT8)((hi << 4) | lo);
+        nonzero |= g_release_key[i];
+    }
+    return nonzero && __builtin_memcmp(g_release_key, g_dev_pubkey, 32) != 0;
+#else
+    return 0;
+#endif
+}
+
 const UINT8 *novu_update_root_pubkey(void) {
-    return g_root_pubkey;
+#ifdef NOVU_RELEASE_PUBKEY
+    /* A misconfigured release build must not fall back to the test key. */
+    return novu_release_key_ready() ? g_release_key : NULL;
+#else
+    return g_dev_pubkey;
+#endif
 }
 
 static int magic_ok(UINT32 m) {
@@ -33,6 +67,7 @@ INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey,
     UINT8 saved1[32];
     UINT8 saved2[8];
 
+    if (pubkey == NULL) return NOVU_VR_SIGNATURE;
     if (len < sizeof(novus_update_header_t)) {
         return NOVU_VR_TRUNC;
     }

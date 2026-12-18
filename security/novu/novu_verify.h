@@ -27,9 +27,9 @@
 INT32 novu_verify(UINT8 *buf, UINT64 len, const UINT8 *pubkey,
                   UINT64 cur_os_ver, novus_update_header_t *out_hdr);
 
-/* The development Ed25519 root public key. In production this is loaded
- * from /ProgramData/Security/certificates/update_root.pub and NOT compiled
- * in. The value here matches tools/novupkg's --key 0102...1f20. */
+/* Build-time release trust anchor. Development builds only accept their
+ * fixture key for local updates; a misconfigured release key fails closed. */
 const UINT8 *novu_update_root_pubkey(void);
+int novu_release_key_ready(void);
 
 #endif /* NOVUS_NOVU_VERIFY_H */

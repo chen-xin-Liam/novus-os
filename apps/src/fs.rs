@@ -1,8 +1,8 @@
-//! NovusFS syscall client (kernel/trap.c, calls 8-15).
+//! Filesystem service client (kernel/trap.c and kernel/svc.h).
 
 use crate::sys;
 
-const PATH_MAX: usize = 255;
+const PATH_MAX: usize = 256;
 pub const MODE_FILE: u16 = 1;
 pub const MODE_DIR: u16 = 2;
 
@@ -16,7 +16,7 @@ pub struct Stat {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RawDirEntry {
+pub(crate) struct RawDirEntry {
     pub ino: u32,
     pub mode: u16,
     pub name_len: u16,
@@ -40,47 +40,64 @@ impl DirEntry {
     }
 }
 
-/* The syscall numbers here are the filesystem slice of trap.c's shared ABI
- * (8 through 15); keep these wrappers paired with that table when extending
- * the API, since applications call numbers directly without a generated stub. */
-fn path_arg(path: &str) -> Option<[u8; PATH_MAX]> {
-    if path.is_empty() || path.len() >= PATH_MAX || path.as_bytes().contains(&0) {
-        return None;
+fn checked_path(path: &str) -> Result<[u8; PATH_MAX], i64> {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Err(sys::SVC_EINVAL);
+    }
+    if path.len() >= PATH_MAX {
+        return Err(sys::SVC_ENAMETOOLONG);
     }
     let mut bytes = [0u8; PATH_MAX];
     bytes[..path.len()].copy_from_slice(path.as_bytes());
-    Some(bytes)
+    Ok(bytes)
 }
 
+fn path_arg(path: &str) -> Option<[u8; PATH_MAX]> {
+    checked_path(path).ok()
+}
+
+pub const AT_FDCWD: i64 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0x40;
+pub const O_EXCL: u32 = 0x80;
+pub const O_TRUNC: u32 = 0x200;
+pub const O_APPEND: u32 = 0x400;
+pub const O_NONBLOCK: u32 = 0x800;
+pub const F_DUPFD: u64 = 0;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+
+/// Open with explicit access and creation flags, preserving the kernel errno.
+/// Relative paths resolve below `dirfd`, or below the global root for
+/// `AT_FDCWD` (Novus does not have a kernel cwd). Absolute paths ignore `dirfd`.
+pub fn openat(dirfd: i64, path: &str, flags: u32) -> Result<u64, i64> {
+    let bytes = checked_path(path)?;
+    let fd = sys::call(55, dirfd as u64, bytes.as_ptr() as u64,
+                       flags as u64, (path.len() + 1) as u64);
+    if fd < 0 { Err(fd) } else { Ok(fd as u64) }
+}
+
+/// Compatibility wrapper: false opens an existing file for reading only;
+/// true requests a writable file and creates it if absent.
 pub fn open(path: &str, create: bool) -> Option<u64> {
-    open_flags(path, if create { CREATE } else { 0 })
+    openat(AT_FDCWD, path, if create { O_RDWR | O_CREAT } else { O_RDONLY }).ok()
 }
 
-/// Bit 0 is not O_CREAT's POSIX value: the kernel's open() takes "create when
-/// missing" in the lowest bit, O_TRUNC at 0x200 and O_APPEND at 0x400 (see
-/// FS_OPEN_CREATE / FS_OPEN_TRUNC / FS_OPEN_APPEND in kernel/trap.c). Keeping
-/// the numbers named here stops a caller from passing O_CREAT (0x40) and
-/// silently getting a read-only open.
+/// Legacy helper flags (not Linux flags). New callers should use `openat`.
 pub const CREATE: u32 = 1;
-pub const TRUNC: u32 = 0x200;
+pub const TRUNC: u32 = O_TRUNC;
 
-/// Every write on this descriptor lands at the file's end, resolved by the
-/// kernel on each call rather than cached in the descriptor. That difference
-/// matters: a caller that seeked to the end itself and then wrote would keep
-/// writing at the remembered offset, and if anything else grew or emptied the
-/// file in between, the bytes would land in the middle of it (or at 0).
-/// `>>` uses this instead of its own seek.
-pub const APPEND: u32 = 0x400;
-
-/// Open `path` with explicit flags. `CREATE | TRUNC` is what a rewrite wants:
-/// the file is emptied in place, so a shorter document does not keep the tail
-/// of the longer one, and the entry survives if the open then fails.
-/// `CREATE | APPEND` is what "add a line to the end" wants.
+/// Translate the legacy rewrite flags to the strict ABI for existing callers.
 pub fn open_flags(path: &str, flags: u32) -> Option<u64> {
-    let bytes = path_arg(path)?;
-    let fd = sys::call(8, bytes.as_ptr() as u64, flags as u64, 0, 0);
-    let _keep_alive = bytes;
-    if fd < 3 { None } else { Some(fd as u64) }
+    if flags & !(CREATE | TRUNC) != 0 {
+        return None;
+    }
+    let mut strict = if flags != 0 { O_RDWR } else { O_RDONLY };
+    if flags & CREATE != 0 { strict |= O_CREAT; }
+    if flags & TRUNC != 0 { strict |= O_TRUNC; }
+    openat(AT_FDCWD, path, strict).ok()
 }
 
 /* Returned descriptors index the current task's kernel table, so they are
@@ -101,20 +118,109 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
 /// shell did exactly that with `cp` and `>>`, which dropped everything past
 /// the first block of any file bigger than 4 KiB.
 pub const IO_MAX: usize = 4096;
+pub const IOV_MAX: usize = 16;
+
+/// Read at an explicit byte offset without moving the descriptor cursor.
+pub fn pread(fd: u64, buf: &mut [u8], offset: i64) -> i64 {
+    sys::call(56, fd, buf.as_mut_ptr() as u64, buf.len() as u64, offset as u64)
+}
+
+/// Write at an explicit byte offset without moving the cursor or appending.
+pub fn pwrite(fd: u64, buf: &[u8], offset: i64) -> i64 {
+    sys::call(57, fd, buf.as_ptr() as u64, buf.len() as u64, offset as u64)
+}
+
+pub fn fsync(fd: u64, data_only: bool) -> i64 {
+    sys::call(58, fd, data_only as u64, 0, 0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawIoVec {
+    base: u64,
+    len: u64,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<RawIoVec>()];
+
+/// Read into the buffers in order, moving at most `IO_MAX` bytes in total.
+pub fn readv(fd: u64, bufs: &mut [&mut [u8]]) -> i64 {
+    if bufs.len() > IOV_MAX {
+        return sys::SVC_EINVAL;
+    }
+    let mut raw = [RawIoVec::default(); IOV_MAX];
+    for (io, buf) in raw.iter_mut().zip(bufs.iter_mut()) {
+        *io = RawIoVec { base: buf.as_mut_ptr() as u64, len: buf.len() as u64 };
+    }
+    sys::call(72, fd, raw.as_ptr() as u64, bufs.len() as u64, 0)
+}
+
+/// Write the buffers in order, moving at most `IO_MAX` bytes in total.
+pub fn writev(fd: u64, bufs: &[&[u8]]) -> i64 {
+    if bufs.len() > IOV_MAX {
+        return sys::SVC_EINVAL;
+    }
+    let mut raw = [RawIoVec::default(); IOV_MAX];
+    for (io, buf) in raw.iter_mut().zip(bufs.iter()) {
+        *io = RawIoVec { base: buf.as_ptr() as u64, len: buf.len() as u64 };
+    }
+    sys::call(73, fd, raw.as_ptr() as u64, bufs.len() as u64, 0)
+}
+
+pub fn ftruncate(fd: u64, size: u64) -> i64 {
+    sys::call(74, fd, size, 0, 0)
+}
+
+pub fn rmdir(path: &str) -> i64 {
+    let bytes = match checked_path(path) { Ok(bytes) => bytes, Err(code) => return code };
+    sys::call(75, bytes.as_ptr() as u64, 0, 0, 0)
+}
+
+pub fn ioctl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    sys::call(76, fd, cmd, arg, 0)
+}
+
+pub fn fstat(fd: u64) -> Result<Stat, i64> {
+    let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };
+    let rc = sys::call(77, fd, &mut out as *mut Stat as u64, 0, 0);
+    if rc == 0 { Ok(out) } else { Err(rc) }
+}
+
+pub fn truncate(path: &str, size: u64) -> i64 {
+    let bytes = match checked_path(path) { Ok(bytes) => bytes, Err(code) => return code };
+    sys::call(78, bytes.as_ptr() as u64, size, 0, 0)
+}
+
+/// Duplicate a descriptor within the current task, sharing its cursor and status flags.
+pub fn dup(fd: u64) -> i64 {
+    sys::call(79, fd, 0, 0, 0)
+}
+
+pub fn dup2(fd: u64, newfd: u64) -> i64 {
+    sys::call(80, fd, newfd, 0, 0)
+}
+
+pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+    sys::call(81, fd, cmd, arg, 0)
+}
 
 /// Write every byte of `buf`, in kernel-sized pieces.
 pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    write_all_result(fd, buf).is_ok()
+}
+
+pub fn write_all_result(fd: u64, buf: &[u8]) -> Result<(), i64> {
     let mut off = 0usize;
 
     while off < buf.len() {
         let end = (off + IO_MAX).min(buf.len());
         let n = write(fd, &buf[off..end]);
         if n <= 0 {
-            return false;
+            return Err(if n < 0 { n } else { sys::SVC_EIO });
         }
         off += n as usize;
     }
-    true
+    Ok(())
 }
 
 pub const SEEK_SET: u64 = 0;
@@ -230,21 +336,11 @@ pub fn rename(from: &str, to: &str) -> bool {
     rename_code(from, to) == 0
 }
 
-/// The two paths are on different mounts. Nothing is wrong with either one:
-/// the move needs copy + delete. (kernel/trap.c FS_EXDEV)
-pub const ERR_EXDEV: i64 = -3;
-
-/// Same mount, but the back end has no rename (FAT/ISO9660/exFAT) or the mount
-/// is read-only. (kernel/trap.c FS_ENOTSUP)
-pub const ERR_NOSYS: i64 = -4;
-
-/// Raw answer of SYS_RENAME: 0, or one of the codes above / -1.
+/// Raw answer of SYS_RENAME: zero or a service errno such as EXDEV or ENOTSUP.
 pub fn rename_code(from: &str, to: &str) -> i64 {
-    let a = match path_arg(from) { Some(value) => value, None => return -1 };
-    let b = match path_arg(to) { Some(value) => value, None => return -1 };
-    let rc = sys::call(21, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0);
-    let _keep_alive = (a, b);
-    rc
+    let a = match checked_path(from) { Ok(bytes) => bytes, Err(code) => return code };
+    let b = match checked_path(to) { Ok(bytes) => bytes, Err(code) => return code };
+    sys::call(21, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0)
 }
 
 /* Run a PE32 (i386) image directly from the VFS through the WOW32 executor. */
@@ -319,11 +415,19 @@ pub fn mount(path: &str, dev: &str, fstype: &str) -> bool {
     rc == 0
 }
 
+pub fn link(from: &str, to: &str) -> i64 {
+    let a = match checked_path(from) { Ok(bytes) => bytes, Err(code) => return code };
+    let b = match checked_path(to) { Ok(bytes) => bytes, Err(code) => return code };
+    sys::call(54, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0)
+}
+
 pub fn umount(path: &str) -> bool {
-    let p = match path_arg(path) { Some(value) => value, None => return false };
-    let rc = sys::call(23, p.as_ptr() as u64, 0, 0, 0);
-    let _keep_alive = p;
-    rc == 0
+    umount_result(path) == 0
+}
+
+pub fn umount_result(path: &str) -> i64 {
+    let p = match path_arg(path) { Some(value) => value, None => return sys::SVC_EINVAL };
+    sys::call(23, p.as_ptr() as u64, 0, 0, 0)
 }
 
 /// Snapshot the kernel mount table. Returns the number of active entries.

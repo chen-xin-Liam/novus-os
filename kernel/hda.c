@@ -279,6 +279,8 @@ static int hda_send(UINT8 cad, UINT8 nid, UINT16 verb, UINT8 data,
 }
 
 /* ---- probe ---- */
+int hda_ready(void) { return g_codec != 0u ? 1 : 0; }
+
 int hda_init(void) {
   pci_dev_t *list;
   pci_dev_t pci;

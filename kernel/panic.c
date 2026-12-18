@@ -1,49 +1,58 @@
 /**
  * Novus OS - panic: the one path out of a fatal kernel state.
  *
- * Two callers so far: any ring-0 CPU exception (trap.c) and a B-core that
- * never came online (smp.c). Both used to end in a silent halt loop, which on
- * metal is indistinguishable from a dead machine - a black screen tells the
- * person at the table nothing to write down and tells whoever reads the
- * report nothing either.
- *
- * The sequence is fixed and short: stop interrupts on this core, put the
- * stop code and the state in the serial log and the boot log, paint the blue
- * screen, then park. No allocation, no locks, no scheduler: a panic can be
- * raised from inside any of them.
+ * Stop interrupts on this core, report an allowlisted stop code and paint
+ * the blue screen, then park. Free-form details may contain addresses or
+ * sensitive paths, so neither sink receives them. A panic may happen with
+ * arbitrary locks held; do not attempt device I/O to flush the log here.
  */
 
 #include "kernel.h"
 #include "panic.h"
 #include "msr.h"
-#include "usblog.h"
+#include "klog.h"
 #include "../graphics/nd.h"
 
-/* Other cores keep running their own timer until they notice; this flag is
- * the notice. Each core that ticks after it is set parks itself instead of
- * scheduling, so the machine stops as one machine and not as one core. */
-static volatile UINT32 g_kernel_dead;
+/* Other cores park at their next timer interrupt instead of scheduling. */
+static UINT32 g_kernel_dead;
+
+void kpanic_mark_raised(void) {
+  __atomic_store_n(&g_kernel_dead, 1u, __ATOMIC_RELAXED);
+}
+
+static int panic_code_is(const char *code, const char *known) {
+  if (code == 0) return 0;
+  while (*code != '\0' && *code == *known) {
+    code++;
+    known++;
+  }
+  return *code == *known;
+}
 
 void kpanic(const char *code, const char *detail) {
-  __asm__ volatile("cli");
+  static const struct {
+    const char *code;
+    const char *line;
+  } codes[] = {
+    {"AP_WAKE_TIMEOUT", "[PANIC] AP_WAKE_TIMEOUT"},
+    {"WORKER_INIT", "[PANIC] WORKER_INIT"},
+    {"STACK_CANARY", "[PANIC] STACK_CANARY"},
+    {"KERNEL_PANIC", "[PANIC] KERNEL_PANIC"},
+  };
+  UINTN i;
 
-  g_kernel_dead = 1u;
+  __asm__ volatile("cli" ::: "memory");
+  kpanic_mark_raised();
+  (void)detail;
 
-  kputs("\n[PANIC] ");
-  kputs((code != 0) ? code : "KERNEL_PANIC");
-  if (detail != 0 && detail[0] != '\0') {
-    kputs(": ");
-    kputs(detail);
+  for (i = 0u; i + 1u < sizeof(codes) / sizeof(codes[0]); i++) {
+    if (panic_code_is(code, codes[i].code)) break;
   }
-  kputs("\n");
-  /* The log is the durable half of the evidence: the screen is a photograph,
-   * the file is a file. Force it out before the machine stops touching the
-   * medium. */
-  usblog_flush(1);
+  klog_emit(KLOG_EMERG, "[HALT] panic");
+  klog_emit(KLOG_EMERG, codes[i].line);
 
-  /* A panic before nd_init() has no framebuffer, and nd_bsod() says so by
-   * returning; the serial log is then the whole report. */
-  nd_bsod((code != 0) ? code : "KERNEL_PANIC", detail);
+  /* A panic before display initialization has only the log record. */
+  nd_bsod(codes[i].code, 0);
 
   for (;;) {
     cpu_halt();
@@ -51,4 +60,6 @@ void kpanic(const char *code, const char *detail) {
 }
 
 /* Called from the timer path on cores that are not the one that panicked. */
-int kpanic_raised(void) { return (int)g_kernel_dead; }
+int kpanic_raised(void) {
+  return (int)__atomic_load_n(&g_kernel_dead, __ATOMIC_RELAXED);
+}

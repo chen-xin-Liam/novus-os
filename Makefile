@@ -117,6 +117,9 @@ SRC := arch/x86_64/boot/main.c \
        kernel/usblog.c \
        kernel/fbcon.c \
        kernel/klog.c \
+       kernel/klog_store.c \
+       kernel/hwcap.c \
+       kernel/hwcap_probe.c \
        kernel/vga.c \
        kernel/serial.c \
        kernel/panic.c \
@@ -126,6 +129,8 @@ SRC := arch/x86_64/boot/main.c \
        kernel/mm.c \
        kernel/vmm.c \
        kernel/heap.c \
+       kernel/meminject.c \
+       kernel/stackcanary.c \
        kernel/uid.c \
        kernel/prog.c \
        kernel/svc.c \
@@ -146,6 +151,10 @@ SRC := arch/x86_64/boot/main.c \
     kernel/con.c \
     kernel/boot_menu.c \
     kernel/sched.c \
+       kernel/clock.c \
+       kernel/irqctx.c \
+       kernel/signal.c \
+       kernel/workqueue.c \
        kernel/vm.c \
        kernel/nuc.c \
        kernel/pe.c \
@@ -289,12 +298,20 @@ INC := -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs
        -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
        -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
 
-# Freestanding UEFI environment: no libc, no host runtime, no stack
-# protector, no PIC, no Red Zone (interrupts may clobber it), small code
-# model, 16-bit wchar_t to match EFI CHAR16.
-CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+# Freestanding UEFI environment: no libc, no host runtime, no PIC, no Red
+# Zone (interrupts may clobber it), small code model, 16-bit wchar_t to
+# match EFI CHAR16. Stack protection is chosen below from the Kconfig
+# switch: with CONFIG_NOVUS_STACK_CANARY=y the kernel gets real compiler
+# instrumentation plus the runtime in kernel/stackcanary.c.
+CFLAGS := $(INC) -ffreestanding -fno-builtin -fno-pic \
           -fshort-wchar -mno-red-zone -mcmodel=small -O2 -g -Wall -Wextra \
           -MMD -MP
+
+ifeq ($(CONFIG_NOVUS_STACK_CANARY),y)
+CFLAGS += -fstack-protector-strong -mstack-protector-guard=global
+else
+CFLAGS += -fno-stack-protector
+endif
 
 # Kconfig-derived preprocessor switches: config 'y' becomes 1, 'n'/unset
 # becomes 0, so sources can test them with #if CONFIG_NOVUS_XXX.
@@ -322,6 +339,7 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_SMEP_SMAP=$(if $(filter y,$(CONFIG_NOVUS_SMEP_SMAP)),1,0) \
           -DCONFIG_NOVUS_ASLR=$(if $(filter y,$(CONFIG_NOVUS_ASLR)),1,0) \
           -DCONFIG_NOVUS_STACK_CANARY=$(if $(filter y,$(CONFIG_NOVUS_STACK_CANARY)),1,0) \
+          -DCONFIG_NOVUS_MEM_INJECT=$(if $(filter y,$(CONFIG_NOVUS_MEM_INJECT)),1,0) \
           -DCONFIG_NOVUS_TRAP_PF_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_TRAP_PF_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_DISPLAY=$(if $(filter y,$(NOVUS_CFG_DISPLAY)),1,0) \
           -DCONFIG_NOVUS_GUI=$(if $(filter y,$(NOVUS_CFG_GUI)),1,0) \
@@ -336,10 +354,22 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(NOVUS_CFG_WIN32)),1,0) \
           -DCONFIG_NOVUS_APPS=$(if $(filter y,$(NOVUS_CFG_APPS)),1,0) \
           -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
+          -DCONFIG_NOVUS_LOG_DEBUG=$(if $(filter y 1,$(CONFIG_NOVUS_LOG_DEBUG) $(E2E)),1,0) \
+          -DCONFIG_NOVUS_KLOG_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_KLOG_SELFTEST)),1,0) \
+          -DCONFIG_NOVUS_FILEIO_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),1,0) \
           -DNOVUS_HTTPS_E2E_PROBE=$(E2E) \
           -DNOVUS_HDA_SELFTEST=$(if $(filter 1,$(HDA)),1,0) \
           -DNOVUS_PAT_LATE=$(if $(filter 0,$(PATLATE)),0,1) \
           $(if $(filter 1,$(E2E)),-DTLS13_KERN_DEBUG=1,)
+
+# Public key only; the signing seed is never part of the build or image.
+ifneq ($(strip $(NOVU_RELEASE_PUBKEY)),)
+ifneq ($(shell printf '%s' '$(NOVU_RELEASE_PUBKEY)' | LC_ALL=C grep -Ec '^[0-9a-fA-F]{64}$$'),1)
+$(error NOVU_RELEASE_PUBKEY must be 64 hexadecimal digits)
+endif
+CFLAGS += -DNOVU_RELEASE_PUBKEY=\"$(NOVU_RELEASE_PUBKEY)\"
+endif
+export NOVU_RELEASE_PUBKEY
 
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
@@ -609,10 +639,10 @@ NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
                  $(NOVUSD_DIR)/link.ld \
                  $(NOVUSD_DIR)/rust/nd-platform-novus/.cargo/config.toml
 
-$(APPS_STAMP): $(APPS_DEPS) | build
+$(APPS_STAMP): $(APPS_DEPS) $(CFLAGS_STAMP) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(APPS_DIR) && CARGO_TARGET_DIR=$(APPS_TARGET) $(CARGO) build --release \
-	--target x86_64-unknown-none
+	--target x86_64-unknown-none $(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),--features fileio-selftest,)
 	@touch $@
 
 out/apps/%.bin: $(APPS_STAMP) | out

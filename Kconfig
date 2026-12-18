@@ -37,10 +37,42 @@ config NOVUS_ASLR
 	default n
 
 config NOVUS_STACK_CANARY
-	bool "Request stack canaries (reserved until runtime support exists)"
+	bool "Instrument kernel stacks with canaries"
 	default y
 	help
-  Exposes the build option without enabling compiler instrumentation.
+  Builds C sources with -fstack-protector-strong and a global guard, and
+  links kernel/stackcanary.c. A modified guard stops the kernel through
+  kpanic instead of returning into a corrupted frame.
+
+config NOVUS_MEM_INJECT
+	bool "Compile memory fault-injection hooks (test builds)"
+	default n
+	help
+  Adds allocator counters, one-shot allocation failure injection and a
+  byte-flip helper used by the host memory soak selftest. Release images
+  leave this off, so the hooks are absent from the kernel binary.
+
+config NOVUS_LOG_DEBUG
+	bool "Enable verbose kernel and firmware diagnostics"
+	default n
+	help
+	  Show debug and legacy trace output on the local debug consoles.
+	  The public and persistent logs remain limited to reviewed events.
+
+config NOVUS_KLOG_SELFTEST
+	bool "Run the QEMU boot-log rotation test (reboots automatically)"
+	default n
+	depends on NOVUS_SCHED
+	help
+	  Test-only: verifies and checkpoints the log, then reboots the guest.
+	  Use exclusively with a disposable test image.
+
+config NOVUS_FILEIO_SELFTEST
+	bool "Run a Ring 3 file I/O acceptance probe from the Live image"
+	default n
+	help
+	  Launch nsh automatically in a Live session and run the native file
+	  service regression against the RAM root. Not for release builds.
 
 config NOVUS_DEBUG_SERIAL
 	bool

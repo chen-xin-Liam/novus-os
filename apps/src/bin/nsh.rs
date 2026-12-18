@@ -1324,6 +1324,14 @@ fn console_mode() -> ! {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    #[cfg(feature = "fileio-selftest")]
+    if !shell::cmds::run_hwinfo_selftest() {
+        sys::exit(1);
+    }
+    #[cfg(feature = "fileio-selftest")]
+    if !shell::cmds::run_iotest() {
+        sys::exit(1);
+    }
     /* No window manager means no graphics: fall back to the text console,
      * drawn straight to the framebuffer. This is how the "no desktop" boot
      * option reaches a pure-text prompt without loading the UI. */

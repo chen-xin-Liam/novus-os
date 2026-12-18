@@ -17,7 +17,7 @@ READY = DESKTOP + b"[HALT] entering the scheduler (the A core stays parked)\n"
 
 
 class SmokeTests(unittest.TestCase):
-    def run_smoke(self, log, *, exit_code=None, timeout=10, settle=1):
+    def run_smoke(self, log, *, exit_code=None, timeout=10, settle=1, markers=()):
         with CleanTempDir() as tmp:
             root = Path(tmp)
             image = root / "image.iso"
@@ -29,6 +29,8 @@ class SmokeTests(unittest.TestCase):
                     "--ovmf-code", str(firmware), "--ovmf-vars", str(firmware),
                     "--output", str(output), "--timeout", str(timeout),
                     "--settle", str(settle)]
+            for marker in markers:
+                args.extend(("--require-marker", marker))
             process = Mock(returncode=exit_code)
             process.poll.return_value = exit_code
 
@@ -73,6 +75,15 @@ class SmokeTests(unittest.TestCase):
         rc, report = self.run_smoke(DESKTOP)
         self.assertEqual(rc, 1)
         self.assertIn("[HALT] entering the scheduler", report["reason"])
+
+    def test_probe_marker_required(self):
+        marker = "[iotest] PASS"
+        rc, report = self.run_smoke(READY, markers=(marker,))
+        self.assertEqual(rc, 1)
+        self.assertIn(marker, report["reason"])
+        rc, report = self.run_smoke(READY + b"[iotest] PASS" + bytes([10]), markers=(marker,))
+        self.assertEqual(rc, 0)
+        self.assertIn(marker, report["markers_s"])
 
     def test_bsod_fatal(self):
         rc, report = self.run_smoke(READY + b"[BSOD] *** STOP: 0x1 ***\n")

@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -67,6 +67,61 @@ check-version: | $(CI_DIR)
 check-svc: | $(CI_DIR)
 	$(PYTHON) scripts/check_svc_abi.py
 	bash scripts/svc-abi-selftest.sh
+
+# Section 2.2: mapping/heap/static gates plus the host soak and injection
+# regression that writes out/ci/memory-selftest.log.
+check-mem: | $(CI_DIR)
+	$(PYTHON) scripts/check_mem.py
+	bash scripts/memory-selftest.sh
+
+# Section 2.3: process lifecycle, signals, waitpid, thread limits and the
+# kernel work queue. The static gate checks the source wiring; the host
+# self-test drives the signal and work-queue state machines.
+check-proc: | $(CI_DIR)
+	$(PYTHON) scripts/check_proc.py
+	bash scripts/proc-selftest.sh
+
+# Section 2.4: exercise actual dispatch, scheduler, IRQ context and SNTP.
+check-time: | $(CI_DIR)
+	$(PYTHON) scripts/check_time.py
+
+# Section 2.5: mount safety, paths and names, allocation and crash recovery.
+check-fs: | $(CI_DIR)
+	@mkdir -p $(CI_DIR)/fs
+	@set -e; for test in mountcfg-cycle vfs-mount-rename vfs-readonly vfs-trunc \
+	    vfs-longpath sched ntfs-append ext4-blockmap ext4-inode-csum \
+	    novusfs-bigwrite novusfs-fullvol novusfs-rename novusfs-dupname \
+	    novusfs-wal-recovery novusfs-redo-retry novusfs-commit-fail novusfs-crash; do \
+	  log=$(CI_DIR)/fs/$$test.log; \
+	  if bash scripts/$$test-selftest.sh >"$$log" 2>&1; then \
+	    printf "[PASS] %s: " "$$test"; tail -n 1 "$$log"; \
+	  else cat "$$log"; exit 1; fi; \
+	done
+
+check-hw: | $(CI_DIR)
+	@mkdir -p build/tests
+	$(PYTHON) scripts/check_hw_matrix.py
+	$(HOSTCC) -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Wall -Wextra -Werror \
+	    scripts/hwcap-selftest.c -o build/tests/hwcap-selftest
+	build/tests/hwcap-selftest
+
+check-klog: | $(CI_DIR)
+	@mkdir -p build/tests
+	@set -e; for debug in 0 1; do \
+	  $(HOSTCC) -DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_LOG_DEBUG=$$debug \
+	    -Iarch/x86_64/include -Ikernel -Wall -Wextra -Werror \
+	    scripts/klog-selftest.c -o build/tests/klog-selftest-$$debug; \
+	  build/tests/klog-selftest-$$debug; \
+	done
+	HOSTCC="$(HOSTCC)" bash scripts/klog-store-selftest.sh
+
+# Builds an opt-in Live ISO; use plain `make iso` to restore release output.
+check-fileio: check-svc check-hw | $(CI_DIR)
+	$(MAKE) iso CONFIG_NOVUS_FILEIO_SELFTEST=y
+	$(PYTHON) scripts/ci_smoke.py --require-marker "[iotest] PASS" --require-marker "[hwcap] PASS" --output $(CI_DIR)/fileio/guest --timeout $(SMOKE_TIMEOUT) --settle $(SMOKE_SETTLE)
+
+check-update: | $(CI_DIR)
+	bash scripts/novu-remote-selftest.sh
 
 check-lint: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py

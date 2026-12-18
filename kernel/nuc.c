@@ -185,7 +185,8 @@ static const UINT8 trampoline_code[] = {
 
 static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
                          const nuc_hdr_t *hdr, loaded_seg_t *segs,
-                         vm_space_t *sp) {
+                         vm_space_t *sp, int spawn, UINT64 *out_entry,
+                         UINT64 *out_rsp) {
   UINT32 i;
   UINT64 seg_tbl = NUC_HDR_SIZE;
   UINT64 sym_tbl, rel_tbl;
@@ -378,6 +379,19 @@ static int nuc_load_into(const UINT8 *img, UINT64 size, const char *name,
     return NUC_EINVAL;
   }
 
+  if (out_entry != NULL) {
+    *out_entry = entry;
+  }
+  if (out_rsp != NULL) {
+    *out_rsp = NUC_STACK_TOP - 8u;
+  }
+  /* An exec replaces the running task's image instead of starting a new
+   * one, so the caller asks for the space to be prepared but not for a task
+   * to be created. */
+  if (!spawn) {
+    return 0;
+  }
+
   if (prog_spawn_user(name, sp, entry, NUC_STACK_TOP - 8u, TASK_ABI_NUC,
                       0u, 0u) == NULL) {
     return NUC_ENOMEM;
@@ -411,11 +425,48 @@ int nuc_load(const void *img, UINT64 size, const char *name) {
     return NUC_ENOMEM;
   }
   /* On success the task owns the space; on failure nothing else does. */
-  rc = nuc_load_into((const UINT8 *)img, size, name, hdr, segs, &sp);
+  rc = nuc_load_into((const UINT8 *)img, size, name, hdr, segs, &sp, 1, 0, 0);
   if (rc != 0) {
     vm_space_free(&sp);
   }
   return rc;
+}
+
+/* Prepare an image in a fresh address space without starting a task.
+ *
+ * This is the half of the loader an exec needs: the caller gets the space
+ * with the segments, the stack and the trampoline already in it, plus the
+ * entry point, and decides what to do with them. The space belongs to the
+ * caller on success and must be released with vm_space_free() otherwise. */
+int nuc_prepare(const void *img, UINT64 size, const char *name,
+                vm_space_t *sp, UINT64 *entry, UINT64 *rsp) {
+  const nuc_hdr_t *hdr = (const nuc_hdr_t *)img;
+  loaded_seg_t     segs[NUC_MAX_SEGS];
+  int              rc;
+
+  if (img == 0 || size < NUC_HDR_SIZE || sp == 0) {
+    return NUC_EIO;
+  }
+  if (memcmp(hdr->magic, "NUC!", 4) != 0) {
+    return NUC_ENOTFOUND;
+  }
+  if (vm_space_create(sp) != 0) {
+    return NUC_ENOMEM;
+  }
+  rc = nuc_load_into((const UINT8 *)img, size, name, hdr, segs, sp, 0, entry,
+                     rsp);
+  if (rc != 0) {
+    vm_space_free(sp);
+  }
+  return rc;
+}
+
+/* Prepare an image that is already in memory for an exec. The image is
+ * read into a static buffer: a NUC image is at most a few hundred
+ * kilobytes, and the buffer only has to live for the length of the call. */
+int nuc_exec_image(const UINT8 *img, UINT64 size, const char *name,
+                   vm_space_t *sp, UINT64 *entry, UINT64 *rsp) {
+  return nuc_prepare(img, size, name, sp, entry, rsp);
 }
 
 /* The idle program, in machine code: yield forever.
@@ -474,6 +525,108 @@ int nuc_create_idle(void) {
 fail:
   vm_space_free(&sp);
   return NUC_ENOMEM;
+}
+
+/* Build a task that runs a hand-assembled loop.
+ *
+ * The init task and the work-queue worker are both this: a piece of
+ * machine code that calls one operation and loops. They are ring-3 tasks
+ * like every other program, which is the point - the work the kernel
+ * cannot do in interrupt context is done by a task, in task context. */
+static int nuc_create_code_task(const char *name, const UINT8 *code,
+                                UINT32 size, int tick_worker) {
+  task_t *task;
+  vm_space_t sp;
+  UINT64     pages = NUC_STACK_MIN / 4096u;
+  UINT64    *slot;
+
+  if (vm_space_create(&sp) != 0) {
+    return NUC_ENOMEM;
+  }
+  if (map_pages(&sp, NUC_TRAMPOLINE, 1u, code, size,
+                VM_PROT_WRITE | VM_PROT_USER | VM_PROT_EXEC) == 0) {
+    goto fail;
+  }
+  if (map_pages(&sp, NUC_STACK_TOP - pages * 4096u, pages, NULL, 0,
+                VM_PROT_WRITE | VM_PROT_USER) == 0) {
+    goto fail;
+  }
+  {
+    UINT64 top_phys = vm_translate(&sp, NUC_STACK_TOP - 8u);
+    if (top_phys == 0) {
+      goto fail;
+    }
+    slot = (UINT64 *)phys_to_virt(top_phys);
+    *slot = NUC_TRAMPOLINE;
+  }
+  task = prog_create_kernel(name, &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u);
+  if (task == NULL) {
+    goto fail;
+  }
+  task->tick_worker = tick_worker;
+  return 0;
+
+fail:
+  vm_space_free(&sp);
+  return NUC_ENOMEM;
+}
+
+/* The init task, in machine code:
+ *
+ *   mov $49, %eax    ; SYS_WAITPID
+ *   mov $-1, %edi    ; any child
+ *   xor %esi, %esi   ; no status pointer
+ *   xor %edx, %edx   ; blocking
+ *   syscall
+ *   mov $38, %eax    ; SYS_SLEEP
+ *   mov $10, %edi    ; ten ticks
+ *   syscall
+ *   jmp $            ; back to the top
+ *
+ * The init task is the parent every orphan is reparented to. Without it a
+ * task whose parent died left its children in a table nobody collected,
+ * and the slots they occupied were gone for good. */
+static const UINT8 init_code[] = {
+    0xB8, 0x31, 0x00, 0x00, 0x00, /* mov $49, %eax  (SYS_WAITPID) */
+    0xBF, 0xFF, 0xFF, 0xFF, 0xFF, /* mov $-1, %edi  (any child)      */
+    0x31, 0xF6,                   /* xor %esi, %esi (no status)       */
+    0x31, 0xD2,                   /* xor %edx, %edx (blocking)        */
+    0x0F, 0x05,                   /* syscall                         */
+    0xB8, 0x26, 0x00, 0x00, 0x00, /* mov $38, %eax  (SYS_SLEEP)       */
+    0xBF, 0x0A, 0x00, 0x00, 0x00, /* mov $10, %edi  (ten ticks)       */
+    0x0F, 0x05,                   /* syscall                         */
+    0xEB, 0xE2,                   /* jmp -30 (back to the top)        */
+};
+
+/* The work-queue worker, in machine code:
+ *
+ *   mov $59, %eax    ; SYS_WORKRUN - drain the kernel work queue
+ *   syscall
+ *   mov $38, %eax    ; SYS_SLEEP
+ *   mov $1, %edi
+ *   syscall
+ *   jmp $
+ *
+ * This is the task that makes the work queue possible: the timer
+ * interrupt posts work, and this task runs it, in task context, where
+ * blocking is allowed. */
+static const UINT8 worker_code[] = {
+    0xB8, 0x3B, 0x00, 0x00, 0x00, /* mov $59, %eax  (SYS_WORKRUN) */
+    0x0F, 0x05,                   /* syscall                      */
+    0xB8, 0x26, 0x00, 0x00, 0x00, /* mov $38, %eax  (SYS_SLEEP)   */
+    0xBF, 0x01, 0x00, 0x00, 0x00, /* mov $1, %edi  (one tick)     */
+    0x0F, 0x05,                   /* syscall                      */
+    0xEB, 0xEB,                   /* jmp -21 (back to the top)    */
+};
+
+_Static_assert(sizeof(worker_code) == 21u, "worker back edge must land on WORKRUN");
+
+int nuc_create_init(void) {
+  return nuc_create_code_task("init", init_code, sizeof(init_code), 0);
+}
+
+int nuc_create_worker(void) {
+  return nuc_create_code_task("worker", worker_code, sizeof(worker_code), 1);
 }
 
 /* ---- self test ---------------------------------------------------------- */

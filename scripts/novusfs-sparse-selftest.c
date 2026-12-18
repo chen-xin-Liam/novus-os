@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "novusfs.h"
+#include "errno.h"
 
 #define BLOCKS 256u
 #define FILE_MAX (3u * NOVUSFS_BLOCK_SIZE)

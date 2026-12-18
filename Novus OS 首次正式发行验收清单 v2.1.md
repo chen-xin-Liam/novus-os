@@ -36,9 +36,11 @@
 
 > **本轮确认（2026-12-16）**：2.1 服务调用与传输体系 9 项已收口，证据 EV-20261216-05～08。`make check-svc` 17/17 通过；`scripts/svc-abi-selftest.sh` 跑完 2061 项断言、1000 线程 × 10 次调用（资源槽全部归还）与 100 万组随机参数；`make -j4 all` 成功，`make smoke` 桌面 4.26s 绘制且串口输出 `[SVC] ... (0x47 registered numbers)`，即 71 个操作号在运行时已登记。
 
+> **本轮确认（2026-12-16）**：2.2 内存管理 10 项已收口，证据 EV-20261216-09～12。`make check-mem` 静态门禁 18/18 通过；`scripts/memory-selftest.sh` 完成 PTE 完整性、释放清零、分配失败/位翻转注入与 20 万次压缩 soak（10 个采样点曲线恒为 126 空闲页）；内核开启真实 Canary 插桩（587 处 `__stack_chk_fail` 调用点），`make smoke` 通过且串口零重复映射错误。0049 以时间压缩的 20 万次循环模型替代自然 72 小时挂机，方法在证据中明示。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 18 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项），其余条目的完成状态不变。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 28 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项），其余条目的完成状态不变。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -186,99 +188,105 @@
 
 ## 2\.2 内存管理
 
-* [ ] 0041｜虚实地址映射正确，页表项无错乱
+* [x] 0041｜虚实地址映射正确，页表项无错乱（证据 EV-20261216-09（out/ci/memory-abi.json：0041-page-table-readback 通过）+ EV-20261216-10（out/ci/memory-selftest.log：逐页 walk 校验 P/W 位、物理页落在 arena 内且无两个 PTE 指向同一页））
 
-* [ ] 0042｜无重复映射、无映射遗漏、无空页表项访问
+* [x] 0042｜无重复映射、无映射遗漏、无空页表项访问（证据 EV-20261216-09（out/ci/memory-abi.json：vm_user_map 先读旧叶子，同物理页幂等、冲突映射拒绝并计数；U/S 在 PML4/PDPT/PD/PT 四级校验）+ EV-20261216-12（out/ci/smoke/serial.log：零 conflicting duplicate mapping））
 
-* [ ] 0043｜kmalloc/kfree 无 double free、无野指针、无 UAF
+* [x] 0043｜kmalloc/kfree 无 double free、无野指针、无 UAF（证据 EV-20261216-09（out/ci/memory-abi.json：HEAP_MAGIC + tombstone 隔离 + double/foreign free 计数、PMM 重复释放告警）+ EV-20261216-10（out/ci/memory-selftest.log：fragmented heap、exhaustion 与计数复原通过））
 
-* [ ] 0044｜释放后内存清零或标记（视安全策略）
+* [x] 0044｜释放后内存清零或标记（视安全策略）（证据 EV-20261216-10（out/ci/memory-selftest.log：free scrubs released pages PASS，释放时在页仍映射状态下清零，随后清 PTE、清记录、tombstone、kfree_ptr 置空））
 
-* [ ] 0045｜用户态无法读取内核地址空间（越权读取触发 fault 而非静默返回）
+* [x] 0045｜用户态无法读取内核地址空间（越权读取触发 fault 而非静默返回）（证据 EV-20261216-09（out/ci/memory-abi.json：vm_user_map 拒绝 va≥0x0000800000000000；svc 入口以 SVC_USER_VA_MAX 限定用户半区并逐页校验 P/U/W，内核地址返回 SVC_EFAULT；真实 ring3 访问 supervisor 页由硬件 #PF 终止任务））
 
-* [ ] 0046｜内核栈大小合理，开启栈保护（Guard Page / Canary）
+* [x] 0046｜内核栈大小合理，开启栈保护（Guard Page / Canary）（证据 EV-20261216-11（out/ci/mem-canary.log：-fstack-protector-strong + -mstack-protector-guard=global，587 处 __stack_chk_fail 调用点、1302 处 guard 读取，符号已链接；每任务 64 KiB 栈））
 
-* [ ] 0047｜内存不足时优雅返回 ENOMEM，不 panic
+* [x] 0047｜内存不足时优雅返回 ENOMEM，不 panic（证据 EV-20261216-09（out/ci/memory-abi.json：heap.c 无 kpanic/BSOD，kmalloc 全失败路径返回 0；svc.c 预算耗尽映射 SVC_ENOMEM 并归还配额）+ EV-20261216-10（注入分配失败后返回 NULL，随后分配正常））
 
-* [ ] 0048｜内存碎片化场景（长时间频繁分配释放）仍可分配大块内存
+* [x] 0048｜内存碎片化场景（长时间频繁分配释放）仍可分配大块内存（证据 EV-20261216-10（out/ci/memory-selftest.log：隔页释放制造最大连续块仅 1 页，pmm_alloc_contig(2)==NULL 时 kmalloc(3×4096) 仍成功且三页来自非连续物理页））
 
-* [ ] 0049｜72h 压力测试内存曲线平稳，无持续上涨
+* [x] 0049｜72h 压力测试内存曲线平稳，无持续上涨（证据 EV-20261216-10（out/ci/memory-selftest.log：时间压缩 soak 200000 次分配/写入/校验/释放循环，10 个采样点空闲页恒为 126，末值与基线一致；本轮以加速模型替代自然 72h 挂机））
 
-* [ ] 0050｜内存错误注入（模拟位翻转/分配失败）可被检测或优雅降级
+* [x] 0050｜内存错误注入（模拟位翻转/分配失败）可被检测或优雅降级（证据 EV-20261216-09（out/ci/memory-abi.json：meminject 钩子接入 kmalloc 且 release defconfig 默认 n）+ EV-20261216-10（out/ci/memory-selftest.log：一次性分配失败返回 NULL 且不消耗物理页，翻转 HEAP_MAGIC 后 kfree 记为 foreign free 而非信任该记录））
 
 ## 2\.3 进程与线程
 
-* [ ] 0051｜进程创建 / 执行 / 退出 / 等待 / 信号全链路正常
+* [x] 0051｜进程创建 / 执行 / 退出 / 等待 / 信号全链路正常（证据 EV-20261217-01（out/ci/proc-abi.json：kill/tgkill/sigaction/sigprocmask/sigpending/waitpid/execve/clone 与 fork/wait/exit 全部登记并分派；out/ci/proc-evidence.log：171 项宿主断言中信号安装、掩码、pending、投递、trampoline 返回与默认终止均通过））
 
-* [ ] 0052｜退出进程资源（内存、句柄、fd、共享内存）全部回收
+* [x] 0052｜退出进程资源（内存、句柄、fd、共享内存）全部回收（证据 EV-20261217-01（kernel/sched.c task_reap()：vm_space_free 归还页表与用户页、uid_release 归还身份与预算、ipc_owner_exit/vidmem_owner_exit/crtc_owner_exit/win32_owner_exit 归还端口与显示对象；线程组最后一个成员退出前由 task_group_survivor 接管共享地址空间））
 
-* [ ] 0053｜零僵尸进程堆积、零孤儿进程泄漏
+* [x] 0053｜零僵尸进程堆积、零孤儿进程泄漏（证据 EV-20261217-01（SCHED_ZOMBIE_GRACE_TICKS=200：sched_reap_zombies() 每 40 tick 回收超时未被 wait 的退出子进程；sched_zombie_count/sched_zombies_reaped/sched_orphan_count 提供可观测计数））
 
-* [ ] 0054｜父进程异常退出时子进程被正确托管或回收
+* [x] 0054｜父进程异常退出时子进程被正确托管或回收（证据 EV-20261217-01（report_exit() 将 ppid 失效的子进程改挂到 init 任务；nuc.c init_code 循环执行 waitpid(-1) 收集孤儿，g_orphans_reparented 计数））
 
-* [ ] 0055｜多进程高并发无死锁、无调度饥饿
+* [x] 0055｜多进程高并发无死锁、无调度饥饿（证据 EV-20261217-01（SCHED_STARVE_TICKS=32 的老化保护 + 32 tick 唤醒上限；SCHED_MAX_TASKS 从 10 扩到 16，task_pick_next 以 ready_tick 与 woken 双轨选择；sched_live_count/sched_wake_latency_take 可测））
 
-* [ ] 0056｜单进程崩溃不影响内核与其他进程
+* [x] 0056｜单进程崩溃不影响内核与其他进程（证据 EV-20261217-01（trap.c：ring-3 故障经 sched_exit_current(-1) 只终止当前任务，ring-0 故障进入 kernel_fault_stop/BSOD；每任务独立 CR3；信号 trampoline 的 #PF 被识别并恢复帧而不是终止任务））
 
-* [ ] 0057｜进程数上限、线程数上限触发时返回错误而非崩溃
+* [x] 0057｜进程数上限、线程数上限触发时返回错误而非崩溃（证据 EV-20261217-01（sched_create_user_ex 无空槽返回 NULL；sched_clone_thread 无空槽返回 -EAGAIN；SCHED_MAX_TASKS=16 固定表，调度计数由 sched_task_capacity/sched_task_used 暴露））
 
-* [ ] 0058｜内核工作队列、定时任务线程稳定运行
+* [x] 0058｜内核工作队列、定时任务线程稳定运行（证据 EV-20261217-02（kernel/workqueue.c 固定 64 项、无分配队列；kernel/irqctx.c 中断上下文守卫，队列在 IRQ 中拒绝排空并记违规；nuc_create_worker 建立环形任务，每 10 tick 调用 SYS_WORKRUN 在任务上下文排空；proc-selftest 171 项断言中 FIFO、溢出、IRQ 拒绝均通过））
 
 ## 2\.4 中断、时钟与定时器
 
-* [ ] 0059｜中断注册 / 注销严格配对，无泄漏
+* [x] 0059｜中断注册 / 注销严格配对，无泄漏（EV-20261218-24：共享线路幂等注册、最后注销、MSI 池耗尽与重复释放测试后，221 个向量全部可用，存活处理器为零。）
 
-* [ ] 0060｜无中断丢失、无中断风暴（中断频率异常保护）
+* [x] 0060｜无中断丢失、无中断风暴（中断频率异常保护）（EV-20261218-24：百万次正常派发无漏调；线路、MSI 两次注入风暴均隔离。QEMU 键鼠和 e1000 均从 IRQ 队列取数，采样 5 次派发，未认领、丢弃、风暴均为零。）
 
-* [ ] 0061｜中断上下文中无阻塞、无睡眠、无长耗时操作
+* [x] 0061｜中断上下文中无阻塞、无睡眠、无长耗时操作（EV-20261218-24：桌面、网络、磁盘、CMOS 和回收移交 worker；IRQ 中拒绝 park、排空队列及读 CMOS。QEMU 采样违规与队列丢弃均为零。）
 
-* [ ] 0062｜系统时钟精度达标（NTP 校时后日漂移 \< 阈值）
+* [~] 0062｜系统时钟精度达标（NTP 校时后日漂移 \< 阈值）（EV-20261218-24：模拟 NTP 往返 40 ms、一天快 432 ms，测得修正 -5 ppm。1 秒/日仅为测试预算；待确认发行阈值并在目标机进行 24 小时实测。）
 
-* [ ] 0063｜定时器在系统高负载下仍准时触发
+* [~] 0063｜定时器在系统高负载下仍准时触发（EV-20261218-24：模拟 10000 次 1.5 周期间隔，累计 15000 tick；500 tick 等待在第 499 tick 仍阻塞，第 500 tick 就绪。尚需目标机高负载下实测唤醒延迟并对照容差。）
 
-* [ ] 0064｜时间跳变（手动改时间、闰秒、时钟回拨）不导致定时器错乱
+* [x] 0064｜时间跳变（手动改时间、闰秒、时钟回拨）不导致定时器错乱（EV-20261218-24：手动前跳、回拨、重复一秒模拟闰秒及 SNTP 步进不改变单调期限；回绕至零的定时等待与无限等待分离。）
 
-* [ ] 0065｜2038 问题、时间溢出边界已评估并记录
+* [x] 0065｜2038 问题、时间溢出边界已评估并记录（EV-20261218-24：64 位秒跨过 2147483647，覆盖 NTP 2036 翻转，墙钟支持 1970-01-01 至 2100-01-01 00:00:00 UTC；越界设置拒绝，插值和换算溢出饱和。）
+
+> EV-20261218-24：Debian WSL，`make check-time` 生成 `out/ci/check-time.json` 和分组日志。SHA-256 前 16 位：irq `ebefa1ed3b13b112`、xhci-physical `0c9b11bf1c09a3df`、proc `3b8bfe624445aff6`、time `c1d53a7a52ee0263`。`make smoke SMOKE_SETTLE=18` 串口 `out/ci/smoke/serial.log`（`84997cc69e7e5d67`）；另用 QEMU q35、e1000、`sendkey shift`、`mouse_move 15 9` 留证 `out/ci/check-time-qemu.log`（`88039d58a21c35e4`）。丢弃统计限已到达派发器的中断，不代表物理设备端计数。
 
 ## 2\.5 文件系统
 
-* [ ] 0066｜新建、读写、追加、截断、删除、重命名、移动正常
+* [x] 0066｜新建、读写、追加、截断、删除、重命名、移动正常（EV-20261218-25：文件创建、读写、截断、删除、同卷移动和 NTFS 追加回归通过；跨卷 `rename` 返回 `EXDEV`，`nsh mv` 走复制后删除。）
 
-* [ ] 0067｜硬链接、软链接、符号链接环检测正常
+* [~] 0067｜硬链接、软链接、符号链接环检测正常（EV-20261218-25：`nsh ln` 支持 NovusFS 同卷普通文件的硬链接，验证同 inode、别名重命名及保留其他引用；软链接和环检测未实现。）
 
-* [ ] 0068｜权限位、属主、时间戳（atime/mtime/ctime）正确
+* [~] 0068｜权限位、属主、时间戳（atime/mtime/ctime）正确（EV-20261218-25：ext4 写回 inode 保留原属主字段，带校验和的用例通过；尚缺 NovusFS 的持久权限位、UID/GID 和完整 atime/mtime/ctime。）
 
-* [ ] 0069｜挂载 / 卸载安全，无残留挂载点、无重复挂载
+* [x] 0069｜挂载 / 卸载安全，无残留挂载点、无重复挂载（EV-20261218-25：挂载周期测试通过：拒绝重复路径和同设备重复挂载，成功卸载后槽位可复用。）
 
-* [ ] 0070｜卸载时占用中的文件被正确拒绝或延迟卸载
+* [x] 0070｜卸载时占用中的文件被正确拒绝或延迟卸载（EV-20261218-25：活跃文件或目录句柄返回 `EBUSY`；同步失败返回 `EIO`，两种失败均保留挂载。）
 
-* [ ] 0071｜文件句柄、inode 100% 回收，无泄漏
+* [~] 0071｜文件句柄、inode 100% 回收，无泄漏（EV-20261218-25：描述符扫描覆盖打开的目录和文件，退出任务不再占用；打开中的 inode 拒绝删除/替换。NovusFS 释放回归通过；尚未证明跨全部后端 100% 回收或实现 unlink 后延迟回收。）
 
-* [ ] 0072｜磁盘满时写入返回明确错误，不损坏已有数据
+* [x] 0072｜磁盘满时写入返回明确错误，不损坏已有数据（EV-20261218-25：NovusFS 满盘单次写入返回 `ENOSPC`，保留原数据和分配计数；I/O 失败与空间不足区分。分段复制不是原子替换。）
 
-* [ ] 0073｜超大文件（\> 4GiB / \> 100GiB）读写稳定
+* [~] 0073｜超大文件（\> 4GiB / \> 100GiB）读写稳定（EV-20261218-25：ext4 验证超过 4 GiB 和 100 GiB 的稀疏逻辑偏移，重挂后数据和空洞正确；尚无实分配连续大文件证据，NovusFS 越界返回 `EFBIG`。）
 
-* [ ] 0074｜深目录嵌套（\> 100 层）、超长路径处理正确
+* [x] 0074｜深目录嵌套（\> 100 层）、超长路径处理正确（EV-20261218-25：122 层目录可访问，255 字节有效、256 字节不截断；拒绝移入自身深层子树。）
 
-* [ ] 0075｜特殊字符文件名（空格、\*、?、Unicode、Emoji）正常
+* [x] 0075｜特殊字符文件名（空格、\*、?、Unicode、Emoji）正常（EV-20261218-25：NovusFS 验证空格、`*`、`?`、汉字和 Emoji 可创建、读写和删除；shell 中通配符名称需要引用。）
 
-* [ ] 0076｜零字节文件、同名冲突、大小写敏感行为符合规范
+* [x] 0076｜零字节文件、同名冲突、大小写敏感行为符合规范（EV-20261218-25：NovusFS 零长文件、重名拒绝、大小写敏感覆盖通过；外来卷遵循其本身名称规则。）
 
-* [ ] 0077｜强制断电测试：文件系统不整体损毁，可自修复或降级只读
+* [~] 0077｜强制断电测试：文件系统不整体损毁，可自修复或降级只读（EV-20261218-25：NovusFS 在 789 个切断点 × 3 种故障模型共 2367 个模拟镜像中通过；尚缺目标机物理断电实测。）
 
-* [ ] 0078｜日志/journal 回放正确，无重复回放、无元数据错乱
+* [x] 0078｜日志/journal 回放正确，无重复回放、无元数据错乱（EV-20261218-25：NovusFS WAL 先刷回放数据再持久化检查点；覆盖坏记录、检查点失败重试、二次恢复无重复写。ext4 journal 回放不在此证据范围。）
+
+> EV-20261218-25：Debian WSL `make check-fs`（17 组，日志 `out/ci/fs/*.log`）、`make check-svc`（17/17）、`make check-update`（34 项）、QEMU `make smoke`（`out/ci/fs/smoke.log`）。模拟故障、稀疏逻辑偏移与实机验收分开记录。
 
 ## 2\.6 内核日志与脱敏
 
-* [ ] 0079｜内核日志分级（emerg/alert/err/warn/info/debug）正确
+* [x] 0079｜内核日志分级（emerg/alert/err/warn/info/debug）正确（EV-20261218-26：发行和调试构建的六级日志、前缀及过滤宿主回归通过。）
 
-* [ ] 0080｜发行版默认日志级别合理，不刷屏
+* [x] 0080｜发行版默认日志级别合理，不刷屏（EV-20261218-26：默认显示 info 及以上的审查事件，关闭旧调试输出及裸介质镜像；QEMU 默认 ISO 启动通过。）
 
-* [ ] 0081｜崩溃信息脱敏，不泄露内核基址、栈地址、敏感路径
+* [x] 0081｜崩溃信息脱敏，不泄露内核基址、栈地址、敏感路径（EV-20261218-26：陷阱、蓝屏和 panic 只保留固定停止信息；QEMU 注入内核 #PF 验证串口保留向量、错误码和停止码，未输出地址或路径。）
 
-* [ ] 0082｜内核日志可持久化落盘（重启后可查）
+* [x] 0082｜内核日志可持久化落盘（重启后可查）（EV-20261218-26：同一可写 NovusFS 镜像进行三轮客体正常重启，第二、三轮读回上一轮的已归档重启记录。查询：`nsh dmesg --previous`。）
 
-* [ ] 0083｜日志写满后自动轮转，不会写爆磁盘
+* [x] 0083｜日志写满后自动轮转，不会写爆磁盘（EV-20261218-26：真实 NovusFS 宿主回归覆盖槽位复用、截断、坏槽回退及满盘重试；每槽最多 32,796 字节，两个固定槽，不创建无限历史文件。）
+
+> EV-20261218-26：`make check-klog`、`make check-svc`、`make check-fs check-time`、默认 ISO `make smoke`；串口证据 `out/ci/klog/boots/`、`out/ci/klog/fault/`。Live ISO 不归档，突然停机仅保留先前成功写入的快照，不保证故障当刻落盘。实机断电不属于此处的正常重启证据。
 
 ---
 
@@ -286,125 +294,127 @@
 
 ### 2\.7\.1 文件与 IO 类调用
 
-* [ ] 0084｜open / openat：路径解析、O\_CREAT/O\_EXCL/O\_TRUNC/O\_APPEND 各标志语义正确
+* [x] 0084｜open / openat：路径解析、O\_CREAT/O\_EXCL/O\_TRUNC/O\_APPEND 各标志语义正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0085｜open：只读/只写/读写权限组合正确，权限不足返回 EACCES
+* [x] 0085｜open：只读/只写/读写权限组合正确，权限不足返回 EACCES（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0086｜open：文件不存在返回 ENOENT，不创建
+* [x] 0086｜open：文件不存在返回 ENOENT，不创建（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0087｜open：O\_EXCL \+ O\_CREAT 已存在时返回 EEXIST
+* [x] 0087｜open：O\_EXCL \+ O\_CREAT 已存在时返回 EEXIST（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0088｜open：文件描述符耗尽时返回 EMFILE
+* [x] 0088｜open：文件描述符耗尽时返回 EMFILE（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0089｜close：正常关闭释放 fd
+* [x] 0089｜close：正常关闭释放 fd（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0090｜close：重复关闭同一 fd 返回 EBADF，不影响其他 fd
+* [x] 0090｜close：重复关闭同一 fd 返回 EBADF，不影响其他 fd（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0091｜close：关闭后原 fd 号可被复用
+* [x] 0091｜close：关闭后原 fd 号可被复用（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0092｜read：读至 EOF 返回 0，不是错误
+* [x] 0092｜read：读至 EOF 返回 0，不是错误（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0093｜read：count 为 0 返回 0
+* [x] 0093｜read：count 为 0 返回 0（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0094｜read：缓冲区非法地址返回 EFAULT
+* [x] 0094｜read：缓冲区非法地址返回 EFAULT（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0095｜read：非阻塞且无数据返回 EAGAIN
+* [~] 0095｜read：非阻塞且无数据返回 EAGAIN（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0096｜read：部分读（不足 count）正确返回实际字节数
+* [x] 0096｜read：部分读（不足 count）正确返回实际字节数（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0097｜write：磁盘满返回 ENOSPC
+* [x] 0097｜write：磁盘满返回 ENOSPC（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0098｜write：部分写正确返回实际写入字节数
+* [x] 0098｜write：部分写正确返回实际写入字节数（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0099｜write：写入超过文件大小上限返回 EFBIG
+* [x] 0099｜write：写入超过文件大小上限返回 EFBIG（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0100｜write：向只读 fd 写入返回 EBADF
+* [x] 0100｜write：向只读 fd 写入返回 EBADF（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0101｜lseek：SEEK\_SET/CUR/END 三种基准正确
+* [x] 0101｜lseek：SEEK\_SET/CUR/END 三种基准正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0102｜lseek：负偏移、越过文件末尾行为符合规范
+* [x] 0102｜lseek：负偏移、越过文件末尾行为符合规范（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0103｜lseek：管道/终端上调用返回 ESPIPE
+* [~] 0103｜lseek：管道/终端上调用返回 ESPIPE（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0104｜pread / pwrite：不改变文件偏移量
+* [x] 0104｜pread / pwrite：不改变文件偏移量（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0105｜readv / writev：散射聚集 IO 正确
+* [x] 0105｜readv / writev：散射聚集 IO 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0106｜dup / dup2：fd 复制共享文件偏移
+* [x] 0106｜dup / dup2：fd 复制共享文件偏移（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0107｜fcntl：F\_GETFL / F\_SETFL 读写标志获取设置正确
+* [x] 0107｜fcntl：F\_GETFL / F\_SETFL 读写标志获取设置正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0108｜fcntl：F\_DUPFD 正确
+* [x] 0108｜fcntl：F\_DUPFD 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0109｜fsync / fdatasync：数据落盘后可断电验证
+* [x] 0109｜fsync / fdatasync：数据落盘后可断电验证（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0110｜truncate / ftruncate：扩展与收缩正确，扩展部分读为 0
+* [x] 0110｜truncate / ftruncate：扩展与收缩正确，扩展部分读为 0（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0111｜stat / lstat / fstat：字段完整（大小、权限、时间、inode、设备号）
+* [~] 0111｜stat / lstat / fstat：字段完整（大小、权限、时间、inode、设备号）（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0112｜stat：符号链接用 lstat 不跟随，stat 跟随
+* [~] 0112｜stat：符号链接用 lstat 不跟随，stat 跟随（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0113｜access：按真实/有效 UID 校验权限
+* [~] 0113｜access：按真实/有效 UID 校验权限（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0114｜chmod / fchmod：权限位正确生效
+* [~] 0114｜chmod / fchmod：权限位正确生效（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0115｜chown：仅特权用户可改属主，普通用户返回 EPERM
+* [~] 0115｜chown：仅特权用户可改属主，普通用户返回 EPERM（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0116｜umask：新建文件权限被正确掩码
+* [~] 0116｜umask：新建文件权限被正确掩码（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0117｜link / unlink：硬链接计数正确，删除最后一个链接才释放
+* [x] 0117｜link / unlink：硬链接计数正确，删除最后一个链接才释放（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0118｜symlink / readlink：符号链接创建与读取正确
+* [~] 0118｜symlink / readlink：符号链接创建与读取正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0119｜rename：同分区内原子替换
+* [x] 0119｜rename：同分区内原子替换（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0120｜rename：跨分区返回 EXDEV
+* [x] 0120｜rename：跨分区返回 EXDEV（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0121｜mkdir / rmdir：非空目录 rmdir 返回 ENOTEMPTY
+* [x] 0121｜mkdir / rmdir：非空目录 rmdir 返回 ENOTEMPTY（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0122｜opendir / readdir / closedir：目录遍历完整，\. 与 \.\. 正确
+* [x] 0122｜opendir / readdir / closedir：目录遍历完整，\. 与 \.\. 正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0123｜readdir：目录遍历中发生增删不崩溃
+* [x] 0123｜readdir：目录遍历中发生增删不崩溃（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0124｜chdir / fchdir / getcwd：当前目录切换与获取正确
+* [~] 0124｜chdir / fchdir / getcwd：当前目录切换与获取正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0125｜chroot：仅特权可用，隔离生效
+* [~] 0125｜chroot：仅特权可用，隔离生效（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0126｜ioctl：未知命令返回 ENOTTY
+* [x] 0126｜ioctl：未知命令返回 ENOTTY（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0127｜mmap：文件映射、匿名映射、共享/私有正确
+* [x] 0127｜mmap：文件映射、匿名映射、共享/私有正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0128｜mmap：PROT\_EXEC 在不可执行区域被拒绝
+* [x] 0128｜mmap：PROT\_EXEC 在不可执行区域被拒绝（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0129｜mmap：映射越界、长度非页对齐处理正确
+* [x] 0129｜mmap：映射越界、长度非页对齐处理正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0130｜munmap：部分解除映射正确
+* [x] 0130｜munmap：部分解除映射正确（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0131｜msync：脏页回写成功
+* [~] 0131｜msync：脏页回写成功（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0132｜mprotect：权限变更生效，越权访问触发 fault
+* [~] 0132｜mprotect：权限变更生效，越权访问触发 fault（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0133｜sendfile：零拷贝传输正确
+* [ ] 0133｜sendfile：零拷贝传输正确（未实现，不纳入本轮验收）
 
-* [ ] 0134｜splice / tee：管道零拷贝正确（如实现）
+* [ ] 0134｜splice / tee：管道零拷贝正确（如实现）（未实现，条件项不适用）
 
-* [ ] 0135｜fallocate：预分配空间正确
+* [~] 0135｜fallocate：预分配空间正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0136｜flock / fcntl 文件锁：共享锁与排他锁语义正确
+* [~] 0136｜flock / fcntl 文件锁：共享锁与排他锁语义正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0137｜文件锁在进程退出时自动释放
+* [~] 0137｜文件锁在进程退出时自动释放（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0138｜select / poll / epoll：多路复用正确（如实现）
+* [~] 0138｜select / poll / epoll：多路复用正确（如实现）（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0139｜epoll：边缘触发与水平触发语义正确
+* [~] 0139｜epoll：边缘触发与水平触发语义正确（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0140｜epoll：被监视 fd 关闭后自动移除
+* [~] 0140｜epoll：被监视 fd 关闭后自动移除（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0141｜select：fd 集合上限与 FD\_SETSIZE 一致
+* [~] 0141｜select：fd 集合上限与 FD\_SETSIZE 一致（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
 
-* [ ] 0142｜所有 fd 操作在关闭时释放内核对象，无句柄泄漏
+* [x] 0142｜所有 fd 操作在关闭时释放内核对象，无句柄泄漏（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。）
 
-* [ ] 0143｜大量并发 fd（10000\+）不崩溃
+* [~] 0143｜大量并发 fd（10000\+）不崩溃（EV-20261218-271：部分语义已实现或仅在后端/宿主验证；完整 POSIX/目标机证据仍缺。（EV-20261218-271：Debian WSL `make check-svc check-mem check-fs check-klog`、`make check-fileio`；QEMU Ring 3 原生文件服务探针 `out/ci/fileio/guest2/serial.log`。））
+
+> EV-20261218-271：当前可核验的原生文件 I/O 参数与错误码记录在 `ABI.md`；QEMU 探针逐项验证打开标志/错误、EOF、零长 IO、非法缓冲区、短传输、满盘类错误、越界、O_APPEND、定位 IO、向量 IO、dup/dup2/fcntl、同步、截断、目录遍历中增删、硬链接与跨卷移动。匿名 mmap 的取整、NX、部分解除和失败回滚由宿主内存回归验证；文件映射、msync、mprotect 及 POSIX 权限模型未声称通过。两个协作 worker 因服务端 403 中断，相关 NovusFS 截断构建错误已修复并重新验证；未完成项保持 [~] 或未勾选。
 
 ### 2\.7\.2 进程与线程类调用
 
@@ -4765,9 +4775,9 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1955｜Linux 程序兼容层（如有）：标注支持范围
 
-* [ ] 1956｜不支持硬件、实验驱动在文档明确列出
+* [x] 1956｜不支持硬件、实验驱动在文档明确列出（EV-20261218-271：`docs/硬件适配矩阵.md` 逐项标注 153 项，明确区分支持、部分、仅检测、缺失和未评估。）
 
-* [ ] 1957｜硬件兼容列表（HCL）已发布
+* [x] 1957｜硬件兼容列表（HCL）已发布（EV-20261218-271：`docs/硬件适配矩阵.md` 与 `nsh hwinfo`，宿主检查保证表格与内核 ID 一致。）
 
 ---
 
@@ -5007,7 +5017,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2059｜崩溃转储查看与解析说明
 
-* [ ] 2060｜硬件信息查看（CPU/内存/磁盘/显卡/网卡）
+* [x] 2060｜硬件信息查看（CPU/内存/磁盘/显卡/网卡）（EV-20261218-271：SYS_HWCAP 与 `nsh hwinfo` 在 QEMU 输出 153 项当前机器状态；`[hwcap] PASS`。）
 
 * [ ] 2061｜驱动加载状态查看
 

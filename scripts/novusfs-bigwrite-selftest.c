@@ -1,3 +1,4 @@
+#include "../kernel/errno.h"
 /* Host-side check for "a write larger than the WAL ring still lands".
  *
  * NovusFS logs one full 4 KiB image per block of a request inside a single
@@ -277,7 +278,7 @@ int main(void) {
     free_before_fail = novusfs_balloc_free_count(&fs);
     w = novusfs_write(&fs, file, 0u, big2, 2u * MIB);
     free_after_fail = novusfs_balloc_free_count(&fs);
-    CHECK(w == -1);
+    CHECK(w == SVC_ENOSPC);
     CHECK(novusfs_inode_read(&fs, file, &in) == 0);
     CHECK(in.size == 0u);
     CHECK(in.blocks == 0u);

@@ -6,10 +6,9 @@
 #include "heap.h"
 #include "vfs.h"
 #include "vfs_mount.h"
+#include <stddef.h>
 
-#define NOVU_PACKAGE_MAX (1024u * 1024u)
 #define NOVU_BACKUP_MAX (1024u * 1024u)
-#define NOVU_OS_VERSION 1u
 #define STATE_MAGIC 0x3153524eu /* NRS1 */
 #define BANK_MAGIC  0x3142524eu /* NRB1 */
 #define NO_BANK 0u
@@ -351,6 +350,36 @@ static INT32 apply_manifest(vfs_fs_t *fs, const novus_update_header_t *h,
     return novusfs_merkle_build(fs->ctx, NULL) == 0 ? NOVU_APPLY_OK : NOVU_APPLY_EIO;
 }
 
+int novu_apply_ready(void) { return writable_root(vfs_root()); }
+
+int novu_apply_active_uuid(const UINT8 uuid[8]) {
+    vfs_fs_t *fs = vfs_root();
+    rollback_state_t state;
+    UINT8 header[offsetof(backup_t, files)];
+    UINT32 ino;
+    if (!writable_root(fs) || read_state(fs, &state) != 0 || !state.active) return 0;
+    ino = vfs_lookup_path(fs, g_banks[state.active]);
+    return ino && fs->read(fs, ino, 0, header, sizeof(header)) == (INT64)sizeof(header) &&
+           memcmp(header + offsetof(backup_t, uuid), uuid, sizeof(((backup_t *)0)->uuid)) == 0;
+}
+
+INT32 novu_apply_buffer(UINT8 *pkg, UINT64 size) {
+    vfs_fs_t *root = vfs_root();
+    novus_update_header_t h;
+    backup_t *backup;
+    INT32 rc;
+
+    if (!writable_root(root)) return NOVU_APPLY_EDENY;
+    if (pkg == NULL || size < sizeof(h) || size > NOVU_PACKAGE_MAX) return NOVU_APPLY_EOOB;
+    if (novu_verify(pkg, size, novu_update_root_pubkey(), NOVU_OS_VERSION, &h) != 0)
+        return NOVU_APPLY_EVERIFY;
+    backup = kmalloc(sizeof(*backup) + NOVU_BACKUP_MAX);
+    if (backup == NULL) return NOVU_APPLY_EFULL;
+    rc = apply_manifest(root, &h, pkg, backup);
+    kfree(backup);
+    return rc;
+}
+
 INT32 novu_apply_path(const char *path) {
     vfs_fs_t *root = vfs_root(), *source = NULL;
     novus_update_header_t h;
@@ -367,18 +396,8 @@ INT32 novu_apply_path(const char *path) {
     if (size < sizeof(h) || size > NOVU_PACKAGE_MAX) return NOVU_APPLY_EOOB;
     pkg = kmalloc(size);
     if (pkg == NULL) return NOVU_APPLY_EFULL;
-    if (source->read(source, ino, 0, pkg, (UINT32)size) == (INT64)size) {
-        if (novu_verify(pkg, size, novu_update_root_pubkey(), NOVU_OS_VERSION, &h) != 0) {
-            rc = NOVU_APPLY_EVERIFY;
-        } else {
-            backup_t *backup = kmalloc(sizeof(*backup) + NOVU_BACKUP_MAX);
-            rc = NOVU_APPLY_EFULL;
-            if (backup != NULL) {
-                rc = apply_manifest(root, &h, pkg, backup);
-                kfree(backup);
-            }
-        }
-    }
+    if (source->read(source, ino, 0, pkg, (UINT32)size) == (INT64)size)
+        rc = novu_apply_buffer(pkg, size);
     kfree(pkg);
     /* The carrier has done its work once the manifest is in the tree: every
      * byte it holds is either applied or captured in the backup bank, and the

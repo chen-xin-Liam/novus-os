@@ -37,9 +37,9 @@
 | 5 | `ipc_recv` | 接收消息；阻塞依赖 `syscall; ret` 的 RIP 回退 2 字节重放 |
 | 6 | `ipc_lookup` | 按名字查端口 |
 | 7 | `ipc_stats` | IPC 统计 |
-| 8 | `open` | 打开文件 |
+| 8 | `open(path, legacy_flags)` | 保留旧约定：bit 0 为创建，`0x200` 为截断；新代码用操作 55 打开仅可读／仅可写 fd |
 | 9 | `read` | 读文件 |
-| 10 | `fs_write` | 写文件 |
+| 10 | `fs_write` | 写文件；NovusFS 空间不足返回 `SVC_ENOSPC`，超过寻址上限返回 `SVC_EFBIG` |
 | 11 | `close` | 关闭 fd |
 | 12 | `stat` | 取文件信息 |
 | 13 | `opendir` | 打开目录 |
@@ -50,9 +50,9 @@
 | 18 | `session` | 会话控制 |
 | 19 | `setup` | 安装器服务（setup pid 授权） |
 | 20 | `unlink` | 删除 |
-| 21 | `rename` | 重命名（仅 NovusFS 根支持） |
+| 21 | `rename(old, new)` | 由所在卷的后端执行；跨卷返回 `SVC_EXDEV`，不可用返回 `SVC_ENOTSUP` |
 | 22 | `mount` | 挂载 |
-| 23 | `umount` | 卸载 |
+| 23 | `umount` | 卸载；仍有文件或目录句柄时返回 `SVC_EBUSY`，同步失败返回 `SVC_EIO` |
 | 24 | `mounts` | 查询挂载表 |
 | 25 | `update` | 更新服务控制。操作 9 用 path 安装已签名本地包；操作 6 回滚，零 UUID 表示最近一次 |
 | 26 | `https` | HTTPS 客户端控制 |
@@ -60,9 +60,13 @@
 | 28–37 | DWM | `vmem_alloc/free/map/grant`、`surface_present`、`wait_vsync`、`set_exclusive`、`set_cursor`、`dwm_query`、`set_mode`（受 `CONFIG_NOVUS_DWM` 门控） |
 | 40 | `win32` | Win32 API 门（仅 `TASK_ABI_WIN32` 任务可调用） |
 | 41 | `pe32_exec` | 从 VFS 执行 PE32 镜像 |
+| 54 | `link(old, new)` | 在同一可写 NovusFS 卷上给普通文件创建硬链接；不支持符号链接 |
+| 55 | `openat(dirfd, path, flags, nbytes)` | `nbytes` 包含 NUL；`O_RDONLY=0`、`O_WRONLY=1`、`O_RDWR=2`、`O_CREAT=0x40`、`O_EXCL=0x80`、`O_TRUNC=0x200`、`O_APPEND=0x400`、`O_NONBLOCK=0x800` |
+| 56–57 | `pread/pwrite(fd, buf, count, offset)` | 使用显式有符号非负偏移；不移动正常游标，`pwrite` 不受 `O_APPEND` 影响 |
+| 58 | `fsync(fd, data_only, 0, 0)` | `0` 对应 `fsync`，`1` 对应 `fdatasync`；目前两种都同步整个卷 |
 | 60 | `exit` | 退出进程 |
-| 61 | `dmesg` | 读内核日志 |
-| 62 | `lseek` | 设置文件读写位置 |
+| 61 | `dmesg(out, len, previous, 0)` | 需要 `UID_CAP_DIAG`；`previous=0` 读取本次启动，`1` 读取上次成功归档；缓冲区包含 NUL，最多 32769 字节，返回正文长度 |
+| 62 | `lseek(fd, offset, whence)` | `0/1/2` 为 SET/CUR/END；允许定位到 EOF 之后而不扩展文件；负结果或溢出拒绝 |
 | 63 | `ps` | 枚举进程 |
 | 64 | `mmap(len, prot)` | 匿名零页映射。READ=1，READ\|WRITE=3，最大 16 MiB |
 | 65 | `munmap(addr, len)` | 释放匿名映射的页。地址需页对齐，长度向上取整 |
@@ -70,6 +74,13 @@
 | 67 | `wait(pid)` | 等待指定 fork 子进程并消费其状态，返回零扩展的 32 位退出码；负值表示错误 |
 | 68 | `tz(op, hours)` | 0 查询（hours=0），1 设置（hours=0 或 8） |
 | 69 | `localtime(out, len)` | 8 字节本地日历，依次为 u16 年、u8 月日时分秒及星期（周日为 0） |
+| 82 | `hwcap(out, len)` | 需要 `UID_CAP_DIAG`；返回 153 行 `id\|group\|status\|name\|note` 文本，缓冲区上限 24577 字节；状态为 missing/detected/partial/supported/unevaluated |
+| 72–73 | `readv/writev(fd, iov, count, 0)` | 最多 16 个 `{u64 base, u64 len}`，按向量顺序传输 |
+| 74–75 | `ftruncate(fd, size)` / `rmdir(path)` | NovusFS 任意长度调整；`rmdir` 对非空目录返回 `SVC_ENOTEMPTY` |
+| 76–78 | `ioctl(fd, cmd, arg)` / `fstat(fd, out)` / `truncate(path, size)` | 未知 `ioctl` 返回 `SVC_ENOTTY`；`fstat` 沿用 `stat` 的 16 字节大小和类型结构 |
+| 79–81 | `dup(fd)` / `dup2(fd, newfd)` / `fcntl(fd, cmd, arg)` | 同任务共享偏移、目录游标和状态；`F_DUPFD=0`、`F_GETFL=3`、`F_SETFL=4`；只修改 `O_APPEND` 和 `O_NONBLOCK` |
+
+原生文件 I/O 一次最多处理 4096 字节（包含向量总量），返回实际处理量；普通文件 EOF 返回 0，零长度请求不访问缓冲区。现有 fd 从 3 开始，每任务 16 槽；`dup2` 不支持 0–2。`openat` 的绝对路径忽略 dirfd，`AT_FDCWD=-100` 的相对路径以全局根为起点；其他目录 fd 的相对路径只在所持卷下解析，不接受 `..`。`O_NONBLOCK` 可读取和设置，但不会把普通文件的 EOF 改成 `EAGAIN`。这些访问模式控制的是打开的 fd，尚不是 POSIX 属主、组和权限位模型。
 
 Win32-ABI 任务只放行 **40** 与 **60**，其余调用由分发器拒绝。
 

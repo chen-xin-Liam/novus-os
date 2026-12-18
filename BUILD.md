@@ -261,6 +261,46 @@ make
 
 ---
 
+### 5.5 发布静态在线更新
+
+从仓库根目录在离线签名机运行。第一次发布才生成私钥；后续使用同一把密钥。
+
+```bash
+make build/tools/novupkg
+key="$HOME/.config/novus-release/updates.seed"
+(umask 077; mkdir -p "${key%/*}"; set -C; openssl rand -hex 32 > "$key")
+pub=$(build/tools/novupkg pubkey --key-file "$key")
+make -j"$(nproc)" NOVU_RELEASE_PUBKEY="$pub" iso disk-img
+
+stable=out/update-repo/os/stable
+mkdir -p "$stable/pkg"
+# 示例：发布实际的发行说明；目标路径是客体内的绝对路径。
+build/tools/novupkg pack --type full --level 1 --key-file "$key" \
+  --out "$stable/pkg" --file 'CHANGELOG.md:/Novus/release-notes.md'
+build/tools/novupkg index --pubkey "$pub" "$stable"
+```
+
+把 `out/update-repo/os/stable/pkg/` 的更新包上传到站点的 `/os/stable/pkg/`，最后原子替换 `/os/stable/latest.json`。不要上传私钥、测试 CA 或 EFI 构建产物到包目录。无需动态应用或 Web 目录写权限。客户端要求 IPv4 DNS、可信 TLS、HTTP `200`、正确的 `Content-Length`，不跟随重定向，不接收压缩或分块响应。Nginx 配置可放在现有 HTTPS `server` 块内，沿用站点 `root`：
+
+```nginx
+location = /os/stable/latest.json {
+    gzip off;
+    default_type application/json;
+    add_header Cache-Control "no-cache";
+    try_files $uri =404;
+}
+location /os/stable/pkg/ {
+    gzip off;
+    autoindex off;
+    default_type application/octet-stream;
+    try_files $uri =404;
+}
+```
+
+新客户端首次安装必须用带匹配发行公钥的镜像；旧镜像不会因替换 JSON 而获得新功能。发行镜像的 TLS 随机源需要 CPU 支持 RDRAND（QEMU TCG 可用 `-cpu max`）。安装只在登录后的可写 NovusFS 系统中进行，由用户在「设置 → 更新」选择安装，也可用 `nsh` 的 `update --svc-check`、`update --list`、`update --install <UUID>`。一个包最多 1 MiB，支持替换与删除根卷文件并回滚最近一次更新；不改写 ESP、`NOVUS.EFI`，也不是 ISO 的整机升级器。在线源不提供版本降级保护；不要保留已撤回或不应再安装的补丁在索引内。未发布时使用 `{"version":1,"generated_at":0,"updates":[]}`。
+
+`make check-update` 在 Debian 主机上运行（需 OpenSSL 与 `libssl-dev`），使用临时密钥和模拟 HTTPS 响应验证打包、索引、截断/篡改拒绝、安装及回滚。
+
 ## 6. 构建流程详解
 
 ### 6.1 内核镜像链接

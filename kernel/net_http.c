@@ -2,6 +2,7 @@
  * Novus OS - HTTPS client (see net_http.h).
  */
 #include "kernel.h"
+#include "cpu.h"
 #include "sched.h"
 #include "net.h"
 #include "net_http.h"
@@ -11,6 +12,7 @@
 #include "chain.h"
 #include "csprng.h"
 #include "../lib/novuslib_rs.h"
+#include <stddef.h>
 
 /* One connection at a time; the TLS clients and their scratch live in BSS.
  *
@@ -88,6 +90,25 @@ int net_http_add_ca(const UINT8 *der, UINT32 len) {
   g_nroots++;
   return 0;
 }
+
+#ifdef NOVU_RELEASE_PUBKEY
+/* Release HTTPS cannot use a guessable boot-time seed. */
+static int tls_seed_hardware(UINT8 seed[32]) {
+  UINT32 features;
+  cpuid(1, 0, NULL, NULL, &features, NULL);
+  if (!(features & (1u << 30))) return 0;
+  for (UINT32 i = 0; i < 32; i += 8) {
+    UINT64 word;
+    UINT8 ok = 0;
+    for (UINT32 attempt = 0; attempt < 10 && !ok; attempt++) {
+      __asm__ volatile("rdrand %0; setc %1" : "=r"(word), "=qm"(ok) : : "cc");
+    }
+    if (!ok) return 0;
+    memcpy(seed + i, &word, sizeof(word));
+  }
+  return 1;
+}
+#endif
 
 static void rng_bridge(UINT8 *out, UINT32 len) {
   tls_rng_bytes(out, len);
@@ -209,7 +230,7 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
   tls_io_t io;
   char req[640];
   UINT32 off = 0, rl;
-  int rc, got, mode;
+  int rc, got = 0, mode;
 
   if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
       host == (const char *)0) {
@@ -218,12 +239,20 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
   }
   if (!g_rng_ready) {
     UINT8 seed[32];
+#ifdef NOVU_RELEASE_PUBKEY
+    if (!tls_seed_hardware(seed)) {
+      kputs("[HTTP] release TLS requires hardware randomness\n");
+      return -1;
+    }
+#else
     UINT32 i;
     UINT64 t = sched_ticks();
     for (i = 0; i < 32u; i++) {
       seed[i] = (UINT8)(t >> ((i & 7u) * 8u)) ^ (UINT8)(i * 31u + 7u);
     }
-    tls_rng_seed(novus_rs_sha256, seed, 32u);
+#endif
+    tls_rng_seed(novus_rs_sha256, seed, sizeof(seed));
+    for (UINT32 i = 0; i < sizeof(seed); i++) ((volatile UINT8 *)seed)[i] = 0;
     g_rng_ready = 1;
   }
 
@@ -344,10 +373,11 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
    * be truncated. Wait for further records while the connection is still up,
    * with an idle bound so a silent peer cannot hang the fetch. */
   {
+    UINT64 total_until = cpu_uptime_us() + 30000000ull;
     UINT64 idle_until = cpu_uptime_us() + 3000000ull;
 
     for (;;) {
-      if (off >= cap) {
+      if (off >= cap || cpu_uptime_us() > total_until) {
         break;
       }
       if (mode == 1) {

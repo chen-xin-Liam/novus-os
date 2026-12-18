@@ -534,7 +534,9 @@ fn page_update(w: &mut wm::Win, s: &State) {
 
     card(w, ui::content_x(), ui::px(242), ui::content_w(), ui::px(300), "可用更新");
     if s.n_updates == 0 {
-        w.text(ui::content_x() + 14, ui::px(286), ui::dim(), "暂无更新，点击“检查更新”");
+        let message = if s.svc == 6 { "未能获取更新列表，请检查网络后重试" }
+                      else { "暂无更新，点击“检查更新”" };
+        w.text(ui::content_x() + 14, ui::px(286), ui::dim(), message);
     } else {
         let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
         let mut i = 0;
@@ -552,6 +554,11 @@ fn page_update(w: &mut wm::Win, s: &State) {
             b.s("类型 ").num(u.ty as u32).s(" · 级别 ").num(u.level as u32)
              .s(" · 状态 ").num(u.state as u32);
             w.text(ui::content_x() + 14, y + 18, ui::dim(), b.str());
+            if u.state == 0 && u.lock & sys::UPDATE_INFO_REMOTE != 0 {
+                button(w, ui::content_x() + ui::content_w() - ui::px(132),
+                       y - ui::px(4), ui::px(116), ui::px(26), "下载安装",
+                       s.accent, false, false);
+            }
             i += 1;
         }
         button(w, ui::content_x() + ui::content_w() - ui::px(132),
@@ -1140,13 +1147,33 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             if s.n_updates > 0 {
                 let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
+                if x >= bx as i32 && x < (bx + ui::px(116)) as i32 {
+                    for i in 0..shown {
+                        let iy = ui::px(282) + i as i16 * ui::px(40);
+                        let u = s.updates[i];
+                        if y >= iy as i32 && y < (iy + ui::px(26)) as i32 &&
+                            u.state == 0 && u.lock & sys::UPDATE_INFO_REMOTE != 0
+                        {
+                            s.note = match sys::update_install(u.uuid) {
+                                0 => "更新已安装",
+                                -1 => "请登录已安装的系统并配置发行公钥",
+                                -4 => "下载或磁盘写入失败",
+                                -8 => "包校验失败，未安装",
+                                _ => "安装失败",
+                            };
+                            s.svc = sys::update_status();
+                            let n = sys::update_list(&mut s.updates);
+                            s.n_updates = if n < 0 { 0 } else { (n as usize).min(MAX_ROWS) };
+                            return;
+                        }
+                    }
+                }
                 let by = ui::px(286) + shown as i16 * ui::px(40) + ui::px(8);
 
                 if x >= bx as i32 && x < (bx + ui::px(116)) as i32
                     && y >= by as i32 && y < (by + ui::px(26)) as i32
                 {
-                    let u = s.updates[0].uuid;
-                    let rc = sys::update_rollback(u);
+                    let rc = sys::update_rollback([0; 8]);
                     s.note = if rc == 0 { "已回滚最近更新" } else { "回滚失败" };
                     s.svc = sys::update_status();
                     return;

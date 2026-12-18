@@ -1,3 +1,4 @@
+#include "../kernel/errno.h"
 /* Host-side check for the VFS path-length gate.
  *
  * vfs_write_file() copies the path into a VFS_PATH_MAX buffer because
@@ -212,6 +213,10 @@ int main(void) {
     UINT32 cino = vfs_lookup_path(view, chain);
 
     CHECK(cino != 0u);
+    CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "d", cino, "loop") != 0);
+    CHECK(vfs_lookup_path(view, chain) == cino);
+    CHECK(novusfs_dir_lookup(&fs, cino, "loop") == 0u);
+
   }
 
   /* The longest name the VFS can hold: 255 bytes. */
@@ -221,6 +226,23 @@ int main(void) {
   ino = vfs_lookup_path(view, victim);
   CHECK(ino != 0u);
   CHECK(size_of(ino, &ok) == 3u && ok);
+  CHECK(read_matches(ino, "OLD"));
+
+  CHECK(novusfs_link(&fs, ino, NOVUSFS_ROOT_INO, "alias") == 0);
+  CHECK(novusfs_link(&fs, ino, NOVUSFS_ROOT_INO, "alias") != 0);
+  CHECK(novusfs_link(&fs, NOVUSFS_ROOT_INO, NOVUSFS_ROOT_INO, "bad-link") != 0);
+  CHECK(vfs_lookup_path(view, "/alias") == ino);
+  CHECK(novusfs_link(&fs, ino, NOVUSFS_ROOT_INO, "second") == 0);
+  CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "second", NOVUSFS_ROOT_INO, "alias") == 0);
+  CHECK(vfs_lookup_path(view, "/second") == ino);
+  CHECK(vfs_write_file(view, "/swap", "NEW", 3) == 0);
+  CHECK(novusfs_rename(&fs, NOVUSFS_ROOT_INO, "swap", NOVUSFS_ROOT_INO, "alias") == 0);
+  CHECK(vfs_lookup_path(view, "/alias") != ino && read_matches(ino, "OLD"));
+  CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "second") == 0);
+  CHECK(vfs_lookup_path(view, victim) == ino && read_matches(ino, "OLD"));
+  CHECK(novusfs_unlink(&fs, NOVUSFS_ROOT_INO, "alias") == 0);
+  CHECK(novusfs_write(&fs, ino, NOVUSFS_FILE_MAX, "X", 1) == SVC_EFBIG);
+  CHECK(novusfs_write(&fs, ino, ~(UINT64)0, "X", 1) == SVC_EFBIG);
   CHECK(read_matches(ino, "OLD"));
 
   /* One byte more: the old code shortened this to `victim` and wrote over
@@ -259,6 +281,54 @@ int main(void) {
 
   /* A chain that fits still works, and so does the leaf: no over-correction. */
   CHECK(vfs_mkdir_path(view, chain) == 0);
+
+  const char *names[] = {"/space name", "/*?", "/汉字", "/😀", "/Case", "/case"};
+  UINT32 ids[sizeof(names) / sizeof(names[0])];
+  for (UINT32 i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+    CHECK(vfs_write_file(view, names[i], "", 0) == 0);
+    ids[i] = vfs_lookup_path(view, names[i]);
+    CHECK(ids[i] != 0 && size_of(ids[i], &ok) == 0 && ok);
+    for (UINT32 j = 0; j < i; j++) CHECK(ids[j] != ids[i]);
+    CHECK(novusfs_creat(&fs, NOVUSFS_ROOT_INO, names[i] + 1) == 0);
+    CHECK(novusfs_write(&fs, ids[i], 0, "X", 1) == 1);
+    CHECK(read_matches(ids[i], "X"));
+  }
+  for (UINT32 i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+    CHECK(vfs_unlink_path(view, names[i]) == 0);
+    CHECK(vfs_lookup_path(view, names[i]) == 0);
+  }
+
+  CHECK(vfs_mkdir_path(view, "/Novus/logs/boot") == 0);
+  {
+    UINT32 dir = vfs_lookup_path(view, "/Novus/logs/boot");
+    UINT32 slot = novusfs_creat(&fs, dir, "kernel.0");
+    CHECK(dir != 0u && slot != 0u);
+    CHECK(view->lookup(view, dir, "kernel.0") == 0u);
+    CHECK(view->creat(view, dir, "kernel.1") == 0u);
+    CHECK(view->unlink(view, dir, "kernel.0") != 0);
+    CHECK(view->rename(view, dir, "kernel.0", dir, "other") != 0);
+    CHECK(view->link(view, ino, dir, "kernel.1") != 0);
+    CHECK(novusfs_dir_lookup(&fs, dir, "kernel.0") == slot);
+    CHECK(vfs_write_file(view, "/kernel.0", "X", 1) == 0);
+  }
+
+  /* No handles are open: dropping the last name must free the underlying
+   * inode and data block, not merely hide both names from lookup. */
+  {
+    novusfs_inode_t record = {0};
+    UINT64 free_before = 0, free_after = 0;
+
+    CHECK(novusfs_inode_read(&fs, ino, &record) == 0);
+    CHECK(record.mode == NOVUSFS_IFILE && record.nlinks == 1u && record.blocks == 1u);
+    CHECK(novusfs_balloc_free_count_checked(&fs, &free_before) == 0);
+    CHECK(vfs_unlink_path(view, victim) == 0);
+    CHECK(vfs_lookup_path(view, victim) == 0u);
+    CHECK(novusfs_inode_read(&fs, ino, &record) == 0);
+    CHECK(record.mode == NOVUSFS_IFREE && record.nlinks == 0u && record.blocks == 0u);
+    CHECK(novusfs_balloc_free_count_checked(&fs, &free_after) == 0);
+    CHECK(free_after == free_before + 1u);
+    CHECK(novusfs_creat(&fs, NOVUSFS_ROOT_INO, "reused-inode") == ino);
+  }
 
   CHECK(bad_device_calls == 0u);
   fprintf(stderr, "[VFSLONGPATH-TEST] %u checks, %u failures\n", checks,
