@@ -201,6 +201,17 @@ int main(void) {
                   (UINT32)sizeof(rd)) == (INT64)sizeof(rd));
   CHECK(memcmp(rd, blob, sizeof(blob)) == 0);
 
+  /* A normal inode write must not reset existing owner IDs. */
+  ip = inode_of(&fs, ino);
+  CHECK(ip != NULL);
+  if (ip != NULL) {
+    ext4_wr16(ip + 0x02, 1001);
+    ext4_wr16(ip + 0x18, 1002);
+    ext4_csum_inode(&fs, ino, ip);
+    CHECK(ext4_inode_write(&fs, ino, &in) == 0);
+    CHECK(ext4_rd16(ip + 0x02) == 1001 && ext4_rd16(ip + 0x18) == 1002);
+  }
+
   /* ---- 2. a byte changed inside the inode is refused ----------------
    *
    * i_ctime (0x0C) is covered by the checksum and never read by the driver,

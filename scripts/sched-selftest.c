@@ -149,6 +149,18 @@ int main(void) {
   task_t *sleeper = &g_tasks[2];
 
   CHECK(sched_selftest());
+  struct vfs_fs mount = {0};
+  sleeper->state = TASK_BLOCKED;
+  sleeper->fd[3].used = 1;
+  sleeper->fd[3].is_dir = 1;
+  sleeper->fd[3].fs = &mount;
+  sleeper->fd[3].ino = 17;
+  CHECK(sched_fs_busy(&mount, 0) && sched_fs_busy(&mount, 17));
+  CHECK(!sched_fs_busy(&mount, 18));
+  sleeper->state = TASK_EXITED;
+  CHECK(!sched_fs_busy(&mount, 0));
+  sleeper->state = TASK_FREE;
+  sleeper->fd[3].used = 0;
   workqueue_init();
   tick(0);
   tick(ns + 1);

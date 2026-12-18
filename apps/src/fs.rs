@@ -2,7 +2,7 @@
 
 use crate::sys;
 
-const PATH_MAX: usize = 255;
+const PATH_MAX: usize = 256;
 pub const MODE_FILE: u16 = 1;
 pub const MODE_DIR: u16 = 2;
 
@@ -94,17 +94,21 @@ pub const IO_MAX: usize = 4096;
 
 /// Write every byte of `buf`, in kernel-sized pieces.
 pub fn write_all(fd: u64, buf: &[u8]) -> bool {
+    write_all_result(fd, buf).is_ok()
+}
+
+pub fn write_all_result(fd: u64, buf: &[u8]) -> Result<(), i64> {
     let mut off = 0usize;
 
     while off < buf.len() {
         let end = (off + IO_MAX).min(buf.len());
         let n = write(fd, &buf[off..end]);
         if n <= 0 {
-            return false;
+            return Err(if n < 0 { n } else { sys::SVC_EIO });
         }
         off += n as usize;
     }
-    true
+    Ok(())
 }
 
 pub const SEEK_SET: u64 = 0;
@@ -309,11 +313,20 @@ pub fn mount(path: &str, dev: &str, fstype: &str) -> bool {
     rc == 0
 }
 
+pub fn link(from: &str, to: &str) -> i64 {
+    let (Some(from), Some(to)) = (path_arg(from), path_arg(to)) else {
+        return sys::SVC_EINVAL;
+    };
+    sys::call(54, from.as_ptr() as u64, to.as_ptr() as u64, 0, 0)
+}
+
 pub fn umount(path: &str) -> bool {
-    let p = match path_arg(path) { Some(value) => value, None => return false };
-    let rc = sys::call(23, p.as_ptr() as u64, 0, 0, 0);
-    let _keep_alive = p;
-    rc == 0
+    umount_result(path) == 0
+}
+
+pub fn umount_result(path: &str) -> i64 {
+    let p = match path_arg(path) { Some(value) => value, None => return sys::SVC_EINVAL };
+    sys::call(23, p.as_ptr() as u64, 0, 0, 0)
 }
 
 /// Snapshot the kernel mount table. Returns the number of active entries.

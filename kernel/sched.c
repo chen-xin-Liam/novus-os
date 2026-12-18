@@ -61,6 +61,19 @@ extern void sched_enter(UINT64 frame) __attribute__((noreturn));
 #define LAPIC_TIMER_FALLBACK_COUNT 200000u
 
 static task_t g_tasks[SCHED_MAX_TASKS];
+
+int sched_fs_busy(const struct vfs_fs *fs, UINT32 ino) {
+  for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+    const task_t *task = &g_tasks[i];
+    if (task->state == TASK_FREE || task->state == TASK_EXITED) continue;
+    for (UINT32 j = 0; j < TASK_FD_MAX; j++) {
+      if (task->fd[j].used && task->fd[j].fs == fs &&
+          (ino == 0u || task->fd[j].ino == ino)) return 1;
+    }
+  }
+  return 0;
+}
+
 static task_t *g_current;
 static task_t *g_first; /* head of the round-robin ring, set before the
                          * first switch so several tasks can be created

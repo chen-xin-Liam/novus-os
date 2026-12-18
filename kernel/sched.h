@@ -278,6 +278,9 @@ UINT64 sched_ticks(void);
 UINT64 sched_lost_ticks(void);
 
 task_t *sched_current(void);
+/* Called with task switching serialized by the filesystem syscall path.
+ * An inode of zero checks the entire volume, including directory handles. */
+int sched_fs_busy(const struct vfs_fs *fs, UINT32 ino);
 
 /* Task by pid, or NULL. */
 task_t *sched_find_pid(UINT64 pid);

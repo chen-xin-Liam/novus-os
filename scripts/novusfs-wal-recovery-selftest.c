@@ -68,7 +68,13 @@ int novusfs_write_block(novusfs_fs_t *f, UINT64 block, const void *buf) {
   return 0;
 }
 
-int novusfs_super_flush(novusfs_fs_t *f) { return f == &fs ? 0 : -1; }
+static int fail_checkpoint;
+static UINT64 persisted_tail;
+int novusfs_super_flush(novusfs_fs_t *f) {
+  if (f != &fs || fail_checkpoint) return -1;
+  persisted_tail = f->sb.wal_tail_ptr;
+  return 0;
+}
 void novusfs_merkle_invalidate(novusfs_fs_t *f) { f->sb.merkle_valid = 0; }
 
 static void fixture(UINT64 start) {
@@ -89,6 +95,8 @@ static void fixture(UINT64 start) {
   fs.crcbuf = crcbuf;
   reads = writes = home_writes = 0;
   fail_block = -1;
+  fail_checkpoint = 0;
+  persisted_tail = start;
   cases++;
 }
 
@@ -154,6 +162,22 @@ int main(void) {
   CHECK(novusfs_wal_recover(&fs) == 70u && home_writes == 70u);
   CHECK(medium[HOME][0] == 70u && medium[HOME][8] == 0u);
   CHECK(fs.next_txid == 72u && !fs.wal_corrupt);
+
+  CHECK(novusfs_wal_used_bytes(&fs) == 0u);
+  CHECK(novusfs_wal_recover(&fs) == 0u && home_writes == 70u);
+
+  fixture(0);
+  data(5, HOME, 8, 0x5a); commit(5);
+  fail_checkpoint = 1;
+  CHECK(novusfs_wal_recover(&fs) == 1 && fs.wal_corrupt);
+  CHECK(persisted_tail == 0 && fs.sb.wal_tail_ptr == 0);
+  fail_checkpoint = 0;
+  fs.wal_corrupt = 0;
+  fs.sb.wal_tail_ptr = persisted_tail;
+  CHECK(novusfs_wal_recover(&fs) == 1 && home_writes == 2);
+  CHECK(persisted_tail == fs.sb.wal_write_ptr);
+  fs.sb.wal_tail_ptr = persisted_tail;
+  CHECK(novusfs_wal_recover(&fs) == 0 && home_writes == 2);
 
   fixture(RING_BYTES - 16u);
   data(10u, HOME, NOVUSFS_BLOCK_SIZE, 0x31);

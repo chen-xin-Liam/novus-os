@@ -374,6 +374,34 @@ int vfs_mount_unlink_path(const char *path) {
   return fs->unlink(fs, parent, leaf);
 }
 
+/* Do not let a hard link alias the protected tree through dot entries. */
+static int link_path_clean(const char *p) {
+  while (*p) {
+    const char *first = ++p;
+    while (*p && *p != '/') p++;
+    if (first[0] == '.' && (p - first == 1 ||
+        (p - first == 2 && first[1] == '.'))) return 0;
+  }
+  return 1;
+}
+
+int vfs_mount_link_path(const char *from, const char *to) {
+  char src_path[VFS_PATH_MAX], dst_path[VFS_PATH_MAX], *leaf;
+  vfs_fs_t *src = NULL, *dst = NULL;
+  UINT32 ino, parent;
+
+  if (canon_path(src_path, sizeof(src_path), from) != 0 ||
+      canon_path(dst_path, sizeof(dst_path), to) != 0 ||
+      !link_path_clean(src_path) || !link_path_clean(dst_path) ||
+      path_is_system(src_path) || path_is_system(dst_path) ||
+      vfs_mount_find_path(dst_path) != NULL) return -1;
+  ino = vfs_resolve_path(src_path, &src);
+  if (ino == 0 || vfs_resolve_parent(dst_path, &dst, &parent, &leaf) != 0) return -1;
+  if (src != dst) return VFS_RENAME_EXDEV;
+  if (src->link == NULL || src->readonly) return VFS_RENAME_NOSYS;
+  return src->link(src, ino, parent, leaf);
+}
+
 int vfs_mount_rename_path(const char *old_path, const char *new_path) {
   char     oc[VFS_PATH_MAX];
   char     nc[VFS_PATH_MAX];

@@ -734,6 +734,17 @@ UINT64 novusfs_wal_recover(novusfs_fs_t *fs) {
     off = (off + esz) % fs->wal_bytes;
     remaining -= esz;
   }
+  /* Publish an empty ring only after the replayed home blocks are durable. */
+  if (applied != 0 && blkdev_flush(fs->dev) != 0) goto corrupt;
+  if (applied != 0) novusfs_merkle_invalidate(fs);
+  {
+    UINT64 saved_tail = fs->sb.wal_tail_ptr;
+    fs->sb.wal_tail_ptr = fs->sb.wal_write_ptr;
+    if (novusfs_super_flush(fs) != 0) {
+      fs->sb.wal_tail_ptr = saved_tail;
+      goto corrupt;
+    }
+  }
   return applied;
 
 corrupt:

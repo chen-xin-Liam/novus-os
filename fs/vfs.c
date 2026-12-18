@@ -40,6 +40,10 @@ static INT64 nv_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
   return novusfs_read((novusfs_fs_t *)fs->ctx, ino, off, buf, len);
 }
 
+static int nv_link(vfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
+  return novusfs_link((novusfs_fs_t *)fs->ctx, ino, dir, name);
+}
+
 static INT64 nv_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                       UINT32 len) {
   return novusfs_write((novusfs_fs_t *)fs->ctx, ino, off, buf, len);
@@ -104,6 +108,7 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->creat = nv_creat;
   v->mkdir = nv_mkdir;
   v->unlink = nv_unlink;
+  v->link = nv_link;
   v->read = nv_read;
   v->write = nv_write;
   v->stat = nv_stat;

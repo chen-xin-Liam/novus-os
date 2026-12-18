@@ -72,7 +72,9 @@ struct vfs_fs {
   UINT32 (*creat)(vfs_fs_t *fs, UINT32 dir, const char *name);
   UINT32 (*mkdir)(vfs_fs_t *fs, UINT32 dir, const char *name);
   int    (*unlink)(vfs_fs_t *fs, UINT32 dir, const char *name);
-  /* Read/write at a byte offset; returns the byte count or -1. */
+  /* Optional same-volume hard link to an existing inode. */
+  int    (*link)(vfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name);
+  /* Read/write at a byte offset; returns the byte count or a negative error. */
   INT64  (*read)(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len);
   INT64  (*write)(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                   UINT32 len);

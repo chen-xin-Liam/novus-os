@@ -22,6 +22,7 @@
 
 #include "novusfs.h"
 #include "heap.h"
+#include "errno.h"
 
 /* Ramdisk the selftest formats: 4 MiB, comfortably above the metadata
  * floor and cheap to allocate from the PMM. */
@@ -468,7 +469,7 @@ static int dir_within(novusfs_fs_t *fs, UINT32 ancestor, UINT32 dir) {
   UINT32 cur = dir;
   UINT32 hops = 0;
 
-  while (cur != 0u && hops++ < 64u) {
+  while (cur != 0u && hops++ < fs->sb.inode_count) {
     UINT32 up;
 
     if (cur == ancestor) {
@@ -479,18 +480,37 @@ static int dir_within(novusfs_fs_t *fs, UINT32 ancestor, UINT32 dir) {
     }
     up = novusfs_dir_lookup(fs, cur, "..");
     if (up == 0u || up == cur) {
-      return 0; /* topless or already broken: not a descendant we can prove */
+      return 1; /* broken parent chain: refuse the move */
     }
     cur = up;
   }
-  return 0;
+  return 1; /* a valid chain reaches root within the inode count */
+}
+
+int novusfs_link(novusfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
+  novusfs_inode_t ins[2];
+  UINT64 txid;
+
+  if (fs == NULL || !fs->mounted || name == NULL || name[0] == 0 ||
+      (name[0] == 46 && (name[1] == 0 || (name[1] == 46 && name[2] == 0))) ||
+      novusfs_inode_read(fs, dir, &ins[0]) != 0 || ins[0].mode != NOVUSFS_IDIR ||
+      novusfs_inode_read(fs, ino, &ins[1]) != 0 || ins[1].mode != NOVUSFS_IFILE ||
+      ins[1].nlinks == 0 || ins[1].nlinks == ~(UINT32)0) return -1;
+  txid = novusfs_wal_begin(fs);
+  if (txid == 0) return -1;
+  ins[1].nlinks++;
+  if (novusfs_dir_add(fs, &ins[0], name, ino, txid) != 0 ||
+      novusfs_inode_write_batch(fs, ins, 2, txid) != 0) {
+    novusfs_wal_abort(fs, txid);
+    return -1;
+  }
+  return novusfs_wal_commit(fs, txid);
 }
 
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   novusfs_inode_t odin;
   novusfs_inode_t ndin;
-  novusfs_inode_t victim;
   novusfs_inode_t src;
   UINT64          txid;
   UINT32          ino;
@@ -558,36 +578,12 @@ int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
     return -1;
   }
 
+  if (done_ino == ino) return 0; /* two names for the same file */
   if (done_ino != 0u) {
-    if (novusfs_inode_read(fs, new_dir, &ndin) != 0 ||
-        novusfs_inode_read(fs, done_ino, &victim) != 0) {
-      return -1;
-    }
-    if (victim.mode == NOVUSFS_IDIR) {
-      return -1;
-    }
-    txid = novusfs_wal_begin(fs);
-    if (txid == 0u) {
-      return -1;
-    }
-    if (novusfs_dir_remove(fs, &ndin, new_name, txid) != 0 ||
-        novusfs_inode_write_tx(fs, &ndin, txid) != 0 ||
-        novusfs_wal_commit(fs, txid) != 0) {
-      novusfs_wal_abort(fs, txid);
-      return -1;
-    }
-    /* The entry is committed, so no path reaches the victim any more. Two
-     * names for one inode (a hard link) only lose the link that was
-     * replaced; anything else loses the inode with its blocks. */
-    if (done_ino == ino) {
-      if (victim.nlinks > 1u) {
-        victim.nlinks--;
-        (void)novusfs_inode_write(fs, &victim);
-      }
-    } else {
-      novusfs_free_inode_blocks(fs, &victim);
-      novusfs_inode_free(fs, done_ino);
-    }
+    novusfs_inode_t victim;
+    if (novusfs_inode_read(fs, done_ino, &victim) != 0 ||
+        victim.mode == NOVUSFS_IDIR || src.mode == NOVUSFS_IDIR ||
+        novusfs_unlink(fs, new_dir, new_name) != 0) return -1;
   }
 
   /* Step 2: add the new name. */
@@ -971,9 +967,7 @@ static int write_has_room(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 off,
   UINT64 i;
   UINT64 free_blocks;
 
-  if (end < off) {
-    return -1; /* offset + length overflowed */
-  }
+  if (end < off || end > NOVUSFS_FILE_MAX) return SVC_EFBIG;
   last = (end + NOVUSFS_BLOCK_SIZE - 1u) / NOVUSFS_BLOCK_SIZE;
   for (i = first; i < last; i++) {
     if (novusfs_inode_bmap(fs, in, i, 0) == 0u) {
@@ -986,14 +980,14 @@ static int write_has_room(novusfs_fs_t *fs, novusfs_inode_t *in, UINT64 off,
   /* Plus the mapping blocks this request grows, and only those: a blanket
    * reserve kept the last blocks of a full volume unusable (see above). */
   need += write_new_levels(fs, in, first, last);
-  free_blocks = novusfs_balloc_free_count(fs);
+  if (novusfs_balloc_free_count_checked(fs, &free_blocks) != 0) return SVC_EIO;
   if (need > free_blocks) {
     kputs("[NOVS] write: ");
     kputs_hex(need);
     kputs(" blocks needed, ");
     kputs_hex(free_blocks);
     kputs(" free\n");
-    return -1;
+    return SVC_ENOSPC;
   }
   return 0;
 }
@@ -1030,9 +1024,8 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
-  if (write_has_room(fs, &in, off, len) != 0) {
-    return -1;
-  }
+  int room = write_has_room(fs, &in, off, len);
+  if (room != 0) return room;
   txid = novusfs_wal_begin(fs);
   if (txid == 0) {
     kputs("[NOVS] write: novusfs_wal_begin refused\n");
@@ -1202,6 +1195,8 @@ int novusfs_write_direct(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
+  int room = write_has_room(fs, &in, off, len);
+  if (room != 0) return room;
   /* Straight-through (txid == 0): no WAL, so the 256 KiB ring cannot thrash
    * a multi-megabyte asset. Each block is written directly; the bitmap and
    * inode are written through too, and the caller rebuilds the Merkle tree.

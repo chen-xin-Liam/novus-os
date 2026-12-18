@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-fs check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -84,6 +84,19 @@ check-proc: | $(CI_DIR)
 # Section 2.4: exercise actual dispatch, scheduler, IRQ context and SNTP.
 check-time: | $(CI_DIR)
 	$(PYTHON) scripts/check_time.py
+
+# Section 2.5: mount safety, paths and names, allocation and crash recovery.
+check-fs: | $(CI_DIR)
+	@mkdir -p $(CI_DIR)/fs
+	@set -e; for test in mountcfg-cycle vfs-mount-rename vfs-readonly vfs-trunc \
+	    vfs-longpath sched ntfs-append ext4-blockmap ext4-inode-csum \
+	    novusfs-bigwrite novusfs-fullvol novusfs-rename novusfs-dupname \
+	    novusfs-wal-recovery novusfs-redo-retry novusfs-commit-fail novusfs-crash; do \
+	  log=$(CI_DIR)/fs/$$test.log; \
+	  if bash scripts/$$test-selftest.sh >"$$log" 2>&1; then \
+	    printf "[PASS] %s: " "$$test"; tail -n 1 "$$log"; \
+	  else cat "$$log"; exit 1; fi; \
+	done
 
 check-update: | $(CI_DIR)
 	bash scripts/novu-remote-selftest.sh

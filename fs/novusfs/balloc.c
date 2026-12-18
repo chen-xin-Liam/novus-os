@@ -225,26 +225,26 @@ int novusfs_balloc_reserve(novusfs_fs_t *fs, UINT64 blk) {
   return bmap_done(fs);
 }
 
-UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
+int novusfs_balloc_free_count_checked(novusfs_fs_t *fs, UINT64 *out) {
   UINT64 free_cnt = 0;
   UINT64 bit;
 
   if (fs == NULL || !fs->mounted) {
-    return 0;
+    return -1;
   }
   for (bit = 0; bit < fs->data_blocks; bit++) {
     UINT64 bblk, boff;
     UINT8 *img;
 
     if (bmap_locate(fs, bit, &bblk, &boff) != 0) {
-      break; /* data area larger than the bitmap: stop counting */
+      return -1;
     }
     /* A bitmap block is loaded only at its first byte; subsequent bits
      * in that block are counted from the same cached image. */
     if (boff == 0 || fs->bmap_blk != bblk) {
       img = bmap_image(fs, bblk);
       if (img == NULL) {
-        break;
+        return -1;
       }
     } else {
       img = fs->bmapbuf;
@@ -253,5 +253,11 @@ UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
       free_cnt++;
     }
   }
-  return free_cnt;
+  *out = free_cnt;
+  return 0;
+}
+
+UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
+  UINT64 count;
+  return novusfs_balloc_free_count_checked(fs, &count) == 0 ? count : 0;
 }
