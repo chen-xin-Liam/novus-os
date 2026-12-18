@@ -453,6 +453,17 @@ static UINT8  g_led_pending;
 static UINT32 g_led_sets;   /* 0xED pairs the keyboard acknowledged */
 static UINT32 g_led_fails;  /* pairs that never landed */
 static UINT8  g_led_gaveup; /* the keyboard does not take 0xED; stop asking */
+/* The keyboard took 0xED and is waiting for the mask byte. 0xED is a command
+ * with a parameter, and until that parameter arrives the device eats the next
+ * byte it receives - whatever it is - as the mask. Sending 0xED again from the
+ * retry loop is the trap: the device takes the command byte as the mask, lights
+ * 0xED and stops waiting, so the real mask never lands (lamps show garbage) and
+ * the driver still sees its ACK. If the parameter cannot be written at all the
+ * device keeps waiting, and from then on every scan code is swallowed as a
+ * parameter byte: the keyboard is alive, answers commands, and never reports a
+ * key again. That is a keyboard that "stops working until reboot" while the
+ * mouse - a different device behind a different port - keeps working. */
+static UINT8  g_kbd_param_pending;
 static int g_ctrl;
 static int g_alt;
 
@@ -962,7 +973,14 @@ static UINT8 nd_led_mask(void) {
  * open_port == 0 skips the 0xAE, for the call right behind ps2_kbd_arm() that
  * has just opened the port; everywhere else the port is opened first because a
  * device byte written through a closed port wedges the controller (see
- * ps2_kbd_open). */
+ * ps2_kbd_open).
+ *
+ * The two-byte command is driven as a state machine, not as one retry loop: once
+ * 0xED has been acknowledged the only byte the device will listen to is the
+ * mask, so a retry that starts over with 0xED hands the device the wrong
+ * parameter (see g_kbd_param_pending). A parameter that cannot be written on
+ * this pass stays pending and the next poll pass delivers it, rather than
+ * pretending the lamps were set. */
 static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
   UINT32 attempt;
   UINT8  reply = 0u;
@@ -972,38 +990,47 @@ static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
       ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
       continue;
     }
-    if (!ps2_write(PS2_DEV_SET_LEDS)) {
-      ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
-      continue;
+    if (!g_kbd_param_pending) {
+      if (!ps2_write(PS2_DEV_SET_LEDS)) {
+        ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
+        continue;
+      }
+      if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+        /* The command may well have arrived; only its ACK was lost. Assume it
+         * did and go on with the mask: sending 0xED a second time is exactly
+         * how the device ends up latching 0xED as its lamp mask. */
+        ps2_log(why, "no ack to 0xED; delivering the mask anyway", 0u, 0);
+        g_kbd_param_pending = 1u;
+      } else if (reply == PS2_RESEND) {
+        continue;
+      } else if (reply != PS2_ACK) {
+        ps2_log(why, "0xED refused", reply, 1);
+        g_led_fails++;
+        return 0;
+      } else {
+        g_kbd_param_pending = 1u;
+      }
     }
-    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
-      ps2_log(why, "no ack to 0xED", 0u, 0);
-      continue;
-    }
-    if (reply == PS2_RESEND) {
-      continue;
-    }
-    if (reply != PS2_ACK) {
-      ps2_log(why, "0xED refused", reply, 1);
+    if (!ps2_write(mask)) {
+      ps2_log(why, "led byte dropped (input buffer busy); kept for next pass",
+              0u, 0);
       g_led_fails++;
       return 0;
     }
-    if (!ps2_write(mask)) {
-      ps2_log(why, "led byte dropped (input buffer busy)", 0u, 0);
-      continue;
-    }
     if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
-      ps2_log(why, "no ack to the led byte", 0u, 0);
-      continue;
+      ps2_log(why, "no ack to the led byte; kept for next pass", 0u, 0);
+      g_led_fails++;
+      return 0;
     }
     if (reply == PS2_RESEND) {
-      continue;
+      continue; /* same state on the device: it still wants the mask */
     }
     if (reply != PS2_ACK) {
       ps2_log(why, "led byte refused", reply, 1);
       g_led_fails++;
       return 0;
     }
+    g_kbd_param_pending = 0u;
     g_led_mask = mask;
     g_led_sets++;
     ps2_log(why, "lamps set", mask, 1);
@@ -1032,14 +1059,18 @@ static void kbd_led_flush(void) {
     return;
   }
   mask = nd_led_mask();
-  if (mask == g_led_mask) {
+  /* "The lamps already show this mask" only means nothing has to be sent when
+   * the device is not in the middle of the command. A device that took 0xED and
+   * never got its parameter is still waiting for one byte, and that byte is the
+   * only thing that lets it report keys again. */
+  if (mask == g_led_mask && !g_kbd_param_pending) {
     g_led_pending = 0u;
     return;
   }
   flags = irq_save();
   (void)ps2_kbd_leds(mask, "keyboard leds", 1);
   irq_restore(flags);
-  if (g_led_mask == mask) {
+  if (g_led_mask == mask && !g_kbd_param_pending) {
     g_led_pending = 0u;
     return;
   }
@@ -1049,6 +1080,15 @@ static void kbd_led_flush(void) {
     kputs("[PS2] keyboard leds: giving up after ");
     ps2_dec(g_led_fails);
     kputs(" failed sets\n");
+    if (g_kbd_param_pending != 0u) {
+      /* Say it out loud: the keyboard is waiting for a command parameter, so
+       * every scan code it sends from now on is eaten as that parameter and no
+       * key will arrive until the device is reset (power cycle or 0xFF once the
+       * controller accepts bytes again). Without this line the symptom is
+       * "keyboard dead, mouse fine, nothing in the log". */
+      kputs("[PS2] keyboard is waiting for the 0xED parameter: scan codes will "
+            "be swallowed until the device is reset\n");
+    }
   }
 }
 
@@ -1390,6 +1430,7 @@ void nd_input_init(void) {
   g_led_sets = 0u;
   g_led_fails = 0u;
   g_led_gaveup = 0u;
+  g_kbd_param_pending = 0u;
   g_ctrl = 0;
   g_buttons = 0;
   {

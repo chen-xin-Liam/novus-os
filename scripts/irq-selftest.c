@@ -62,6 +62,8 @@ static UINT8  m_cfg_stray;    /* device byte queued ahead of the 0x20 answer */
 static UINT8  m_led;          /* last mask the device latched */
 static int    m_ed_pending;   /* the next device byte is the 0xED parameter */
 static UINT32 m_ed;           /* 0xED commands that reached the device */
+static int    m_drop_param;   /* device bytes to refuse while 0xED is pending */
+static UINT32 m_param_drops;  /* parameter bytes the controller refused */
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -82,6 +84,8 @@ static void mock_reset(void) {
   m_led = 0xFFu;
   m_ed_pending = 0;
   m_ed = 0;
+  m_drop_param = 0;
+  m_param_drops = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -218,6 +222,14 @@ static void io_out8(UINT16 port, UINT8 value) {
   if (value == 0xEEu) m_ee++;
   if (m_kbd_dead) {
     return; /* scanning off, or the port is closed under the device */
+  }
+  /* A parameter the controller refuses: the byte never reaches the device, which
+   * therefore stays in "waiting for the mask" state. This is the case that used
+   * to be answered with a second 0xED. */
+  if (m_ed_pending && m_drop_param > 0) {
+    m_drop_param--;
+    m_param_drops++;
+    return;
   }
   if (m_ed_pending) {
     m_ed_pending = 0;
@@ -869,6 +881,86 @@ static void test_ps2_leds(void) {
   g_num = 1;
 }
 
+/* 0xED takes a parameter byte, and the device treats whatever arrives next as
+ * that parameter. Retrying the command instead of the parameter is how a
+ * keyboard ends up with 0xED latched as its lamp mask, and how one whose
+ * parameter byte the controller refuses ends up waiting for a parameter for the
+ * rest of the session - every later scan code is swallowed as that byte, so the
+ * keyboard "stops working until reboot" while the mouse keeps working.
+ *
+ * Three things are pinned here:
+ *   - a lost ACK to 0xED does not produce a second 0xED (m_ed stays 1) and the
+ *     real mask still reaches the device;
+ *   - a parameter the controller refuses is kept pending and delivered on the
+ *     next poll pass, without a second 0xED;
+ *   - three failed passes give up loudly instead of looping forever. */
+static void test_ps2_led_parameter(void) {
+  nd_event_t event;
+  UINT32 ed_base;
+
+  /* A: the ACK to 0xED is lost. The command still reached the keyboard. */
+  g_caps = 0;
+  g_num = 1;                      /* bring-up lights NumLock: m_led = 0x02 */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK(m_led == 0x02u && g_kbd_param_pending == 0u);
+  ed_base = m_ed;                 /* bring-up already sent one 0xED */
+  m_drop_kbd_ack = 1;
+  g_num = 0;                      /* differs from the lit 0x02 */
+  g_led_pending = 1u;
+  nd_input_poll();
+  CHECK(m_ed == ed_base + 1u);    /* one command byte, not two */
+  CHECK(m_led == 0x00u);          /* the device latched the mask, not 0xED */
+  CHECK(g_kbd_param_pending == 0u && g_led_pending == 0u && g_led_mask == 0x00u);
+
+  /* B: the parameter byte is refused once. It has to be delivered on the next
+   * pass; a second 0xED here would hand the device the wrong parameter. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK(m_led == 0x02u);
+  ed_base = m_ed;
+  m_drop_param = 1;
+  g_num = 0;
+  g_led_pending = 1u;
+  nd_input_poll();
+  CHECK(m_ed == ed_base + 1u && m_param_drops == 1u);
+  CHECK(m_led == 0x02u);          /* still the old lamps: nothing landed */
+  CHECK(g_kbd_param_pending == 1u && g_led_pending == 1u);
+  nd_input_poll();                /* the next pass delivers the kept parameter */
+  CHECK(m_ed == ed_base + 1u);    /* and does not start over with 0xED */
+  CHECK(m_led == 0x00u && g_kbd_param_pending == 0u);
+  CHECK(g_led_mask == 0x00u && g_led_pending == 0u);
+  /* The keyboard kept reporting keys throughout. */
+  mock_reply(0x1Eu, 0);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* C: a device that never takes the parameter is given up on, out loud, and
+   * the retry stops instead of costing a timeout on every poll pass. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_drop_param = 100;
+  g_num = 0;
+  g_led_pending = 1u;
+  ed_base = m_ed;
+  nd_input_poll();
+  nd_input_poll();
+  nd_input_poll();
+  CHECK(g_kbd_param_pending == 1u);
+  CHECK(g_led_gaveup == 1u && g_led_pending == 0u);
+  CHECK(m_ed == ed_base + 1u);    /* never re-sent, even while giving up */
+  m_drop_param = 0;
+  g_caps = 0;
+  g_num = 1;
+}
+
 static void test_input_arbitration(void) {
   nd_event_t event;
   UINT32 moves;
@@ -1060,6 +1152,7 @@ int main(void) {
   test_ps2();
   test_ps2_bringup();
   test_ps2_leds();
+  test_ps2_led_parameter();
   test_input_arbitration();
   test_serial();
   test_e1000();
