@@ -443,6 +443,17 @@ static UINT8 g_mouse_bytes;
 static UINT8 g_mouse_stall;
 static UINT32 g_mouse_resync;
 static UINT8 g_extended;
+/* Pause/Break is the one key that is not a scan code: the keyboard sends the
+ * six bytes E1 1D 45 E1 9D C5 for a single press (the same sequence in set 1
+ * and set 2 - the 8042's translation does not touch it). Skipping only the
+ * leading 0xE1 left the five behind it to be decoded as if the user had typed
+ * them: 0x1D latched Ctrl, 0x45 toggled NumLock - so pressing Pause flipped
+ * the numeric pad between digits and navigation and lit or killed its lamp
+ * while nothing had been pressed on the pad - and the trailing 9D/C5 released
+ * both again. Each byte is matched as it arrives; a mismatch drops the state
+ * and that byte is decoded normally, so a lost byte cannot eat a keystroke. */
+static const UINT8 g_pause_seq[5] = {0x1D, 0x45, 0xE1, 0x9D, 0xC5};
+static UINT8 g_pause_at; /* 0 = idle, else how many of the five arrived */
 
 static int g_shift;
 static int g_caps;
@@ -1564,6 +1575,7 @@ void nd_input_init(void) {
   g_mouse_stall = 0;
   g_mouse_resync = 0;
   g_extended = 0;
+  g_pause_at = 0u;
   g_shift = 0;
   g_caps = 0;
   /* Firmware lights NumLock on a typical PC and there is no register that says
@@ -2115,8 +2127,24 @@ static void kbd_byte(UINT8 b) {
     g_extended = 1;
     return;
   }
+  /* The five bytes that follow the E1 belong to the same Pause keystroke; see
+   * g_pause_seq. Matching them one by one means a truncated sequence (a byte
+   * lost on the wire) leaves the decoder at the next real keystroke instead of
+   * swallowing it. */
+  if (g_pause_at != 0u) {
+    if (b == g_pause_seq[g_pause_at - 1u]) {
+      g_pause_at++;
+      if (g_pause_at > sizeof(g_pause_seq)) {
+        g_pause_at = 0u;
+      }
+      return;
+    }
+    g_pause_at = 0u;
+  }
   if (b == 0xE1) {
-    return; /* pause key: its multi-byte sequence is ignored */
+    g_pause_at = 1u;
+    g_extended = 0u;
+    return;
   }
   /* Global stop-screen hotkeys see raw scancodes: Shift/Alt/Ctrl never
    * become key events in key_down(), so they must be observed here. */

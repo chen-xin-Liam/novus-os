@@ -871,6 +871,44 @@ static void test_ps2_bringup(void) {
   ps2_flush_keep(1);
   CHECK(g_kbd_flush_kept == 0u);
   CHECK(g_raw_head == g_raw_tail);
+
+  /* 12e. Pause/Break is not a scan code: set 2 sends E1 1D 45 E1 9D C5 for one
+   * press. Only the E1 used to be skipped, so 0x1D latched Ctrl and 0x45
+   * toggled NumLock - pressing Pause flipped the numeric pad between digits
+   * and navigation and moved its lamp - while nothing had been pressed on the
+   * pad. The whole sequence is swallowed now, and the decoder must be back in
+   * normal state on the next byte. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  {
+    static const UINT8 pause_seq[6] = {0xE1u, 0x1Du, 0x45u,
+                                       0xE1u, 0x9Du, 0xC5u};
+    UINT8 num_before = (UINT8)g_num;
+    UINT32 i;
+
+    for (i = 0; i < 6u; i++) {
+      mock_reply(pause_seq[i], 0);
+      nd_input_poll();
+    }
+    CHECK(g_num == num_before);          /* the pad's mode did not flip */
+    CHECK(g_shift == 0 && g_ctrl == 0 && g_alt == 0);
+    CHECK(!nd_input_pop(&event));        /* Pause is not a character */
+    /* Counter-check: a real Ctrl press right after still works, so 12e cannot
+     * pass by ignoring 0x1D/0x45 everywhere. */
+    mock_reply(0x1Du, 0);
+    nd_input_poll();
+    CHECK(g_ctrl == 1);
+    mock_reply(0x9Du, 0);
+    nd_input_poll();
+    CHECK(g_ctrl == 0);
+    mock_reply(0x1Eu, 0);                /* 'a' */
+    nd_input_poll();
+    CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  }
 }
 
 /* Lock lamps follow the keys. Nothing in the 8042 can be asked which lock is
