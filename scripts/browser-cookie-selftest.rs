@@ -340,6 +340,26 @@ fn main() {
     rj.now = T + 3600;
     r.header_is(&rj, b"h.test", b"");
 
+    /* 两位年份（RFC 6265 5.1.1：70..=99 → 19xx，00..=69 → 20xx）。Netscape 时代
+     * 的 `Expires=Sun, 06-Nov-94 …` 今天仍能在老站点的退出登录里遇到：解析
+     * 失败会把它退化成会话 Cookie，sid 就清不掉；正确解析成 1994 才会当场删。 */
+    let mut yj = Jar::new();
+    yj.now = T;
+    yj.store(
+        b"h.test",
+        b"/",
+        b"trace=1; Expires=Sun, 06-Nov-94 08:49:37 GMT",
+    );
+    r.header_is(&yj, b"h.test", b"");
+    yj.store(
+        b"h.test",
+        b"/",
+        b"two=1; Expires=Mon, 14-Dec-26 01:00:00 GMT",
+    );
+    r.header_is(&yj, b"h.test", b"two=1");
+    yj.now = T + 3600;
+    r.header_is(&yj, b"h.test", b"");
+
     /* Max-Age 优先于 Expires（5.3 第 3 步）：过去日期 + 正秒数仍是活的。 */
     let mut mj = Jar::new();
     mj.now = T;

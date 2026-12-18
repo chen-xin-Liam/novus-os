@@ -292,7 +292,16 @@ fn parse_http_date(v: &[u8]) -> Option<i64> {
     let mut it = s.split(|c| *c == b' ' || *c == b'-').filter(|t| !t.is_empty());
     let d = digits(it.next()?, 1, 2)?;
     let m = month_of(it.next()?)?;
-    let y = digits(it.next()?, 4, 4)?;
+    /* 年份认两位到四位（RFC 6265 5.1.1 的算法）：Netscape 时代的老站点还在发
+     * `Expires=Sun, 06-Nov-94 08:49:37 GMT`，两位年份 70..=99 是 19xx、
+     * 00..=69 是 20xx。以前只收四位，这类日期解析失败 → 整条 Expires 被当没
+     * 写，Cookie 退化成会话级：老站"退出登录"发的 94 年（早过期）日期不但没
+     * 删掉 sid，反而让它活到进程结束。一位数年份仍然判坏。 */
+    let yv = it.next()?;
+    let mut y = digits(yv, 2, 4)?;
+    if yv.len() == 2 {
+        y += if y >= 70 { 1900 } else { 2000 };
+    }
     let t = it.next()?;
 
     if t.len() < 5 {
