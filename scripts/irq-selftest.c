@@ -859,8 +859,10 @@ static void test_ps2_leds(void) {
   }
 
   /* A keyboard that does not take 0xED is asked three times and then left
-   * alone: one refusal per poll pass would cost the rest of the session a
-   * timeout after a timeout. */
+   * alone: one attempt per poll pass would cost the rest of the session a
+   * timeout after a timeout. What is left behind is a *parameter* debt, not a
+   * command to retry - see test_ps2_led_parameter() for why that one is never
+   * abandoned. */
   mock_reset();
   ps2_lines_clear();
   nd_input_init();                /* the bring-up set went out and was taken */
@@ -869,11 +871,15 @@ static void test_ps2_leds(void) {
   g_num = 0;                      /* differs from the lit 0x02 */
   nd_input_poll();
   CHECK(g_led_fails == 1u && g_led_pending == 1u && g_led_gaveup == 0u);
+  CHECK(g_kbd_param_pending == 1u); /* 0xED was written; only its ACK was lost */
+  g_led_param_wait = 0u;            /* skip the rate limit, not the debt */
   nd_input_poll();
+  g_led_param_wait = 0u;
   nd_input_poll();
-  CHECK(g_led_fails == 3u && g_led_pending == 0u && g_led_gaveup == 1u);
+  CHECK(g_led_fails == 3u && g_led_pending == 1u && g_led_gaveup == 0u);
+  CHECK(g_kbd_param_pending == 1u); /* still owed: a dead device cannot clear it */
   m_kbd_dead = 0;
-  /* Giving up on the lamps must not take the key path with it. */
+  /* None of that may take the key path with it. */
   mock_reply(0x1Eu, 0);
   nd_input_poll();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
@@ -893,7 +899,14 @@ static void test_ps2_leds(void) {
  *     real mask still reaches the device;
  *   - a parameter the controller refuses is kept pending and delivered on the
  *     next poll pass, without a second 0xED;
- *   - three failed passes give up loudly instead of looping forever. */
+ *   - a parameter that keeps being refused is retried at a slow rate instead of
+ *     being given up on, and lands as soon as the controller takes bytes again.
+ *
+ * The last one is the difference between "the lamps are stale" and "the
+ * keyboard is dead until reboot": once 0xED has been acknowledged the device
+ * is in command state, and it reads every scan code it sends as the missing
+ * parameter until one arrives. Dropping the retry with the command budget is
+ * what made that state permanent. */
 static void test_ps2_led_parameter(void) {
   nd_event_t event;
   UINT32 ed_base;
@@ -939,8 +952,10 @@ static void test_ps2_led_parameter(void) {
   nd_input_poll();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
 
-  /* C: a device that never takes the parameter is given up on, out loud, and
-   * the retry stops instead of costing a timeout on every poll pass. */
+  /* C: a device that never takes the parameter. The command is not re-sent and
+   * the retries are spaced out, but the debt is never dropped: while the device
+   * waits for that byte it reports no keys at all, so abandoning it is the one
+   * outcome this path cannot afford. */
   g_caps = 0;
   g_num = 1;
   mock_reset();
@@ -950,13 +965,35 @@ static void test_ps2_led_parameter(void) {
   g_num = 0;
   g_led_pending = 1u;
   ed_base = m_ed;
+  nd_input_poll();                /* 0xED acknowledged, the mask is refused */
+  CHECK(g_kbd_param_pending == 1u);
+  g_led_param_wait = 0u;          /* skip the rate limit, not the debt */
   nd_input_poll();
-  nd_input_poll();
+  g_led_param_wait = 0u;
   nd_input_poll();
   CHECK(g_kbd_param_pending == 1u);
-  CHECK(g_led_gaveup == 1u && g_led_pending == 0u);
-  CHECK(m_ed == ed_base + 1u);    /* never re-sent, even while giving up */
+  CHECK(g_led_gaveup == 0u && g_led_pending == 1u); /* still owed, still tried */
+  CHECK(m_ed == ed_base + 1u);    /* the command is never re-sent */
+  CHECK(g_led_param_wait != 0u);  /* and each try is spaced out */
+  CHECK(m_led == 0x02u);          /* nothing has landed yet */
+  /* A fourth pass proves the debt outlives the command budget: with the retry
+   * tied to ND_LED_TRIES_MAX this is exactly where the old code walked away
+   * from a keyboard that could no longer report a key. */
+  g_led_param_wait = 0u;
+  nd_input_poll();
+  CHECK(g_kbd_param_pending == 1u && g_led_gaveup == 0u);
+
+  /* D: the controller takes bytes again, so the owed parameter lands and the
+   * keyboard starts reporting keys instead of swallowing them. */
   m_drop_param = 0;
+  g_led_param_wait = 0u;
+  nd_input_poll();
+  CHECK(m_led == 0x00u);
+  CHECK(g_kbd_param_pending == 0u && g_led_mask == 0x00u && g_led_pending == 0u);
+  CHECK(g_led_fails == 0u);       /* budget handed back with the device state */
+  mock_reply(0x1Eu, 0);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
   g_caps = 0;
   g_num = 1;
 }

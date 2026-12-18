@@ -67,6 +67,10 @@
  * below always differs and the boot state is sent once. */
 #define PS2_LED_UNKNOWN   0xFFu
 #define ND_LED_TRIES_MAX  3u
+/* Polls between two tries at a 0xED parameter the device is already waiting
+ * for. The retry never stops - see kbd_led_flush() - so it has to be cheap:
+ * about a second apart at the desktop's 10 ms pass. */
+#define ND_LED_PARAM_RETRY_POLLS 100u
 
 /* What the AUX port turned out to be. The packet width is the part that
  * matters downstream: an IntelliMouse-class device sends a fourth byte with
@@ -464,6 +468,11 @@ static UINT8  g_led_gaveup; /* the keyboard does not take 0xED; stop asking */
  * key again. That is a keyboard that "stops working until reboot" while the
  * mouse - a different device behind a different port - keeps working. */
 static UINT8  g_kbd_param_pending;
+/* Polls to wait before another try at that parameter. A failure here is worth
+ * retrying forever, but not on every pass: a controller whose input buffer is
+ * full charges ps2_wait_in()'s whole spin budget for each attempt. */
+static UINT32 g_led_param_wait;
+static UINT8  g_led_param_logged;
 static int g_ctrl;
 static int g_alt;
 
@@ -1049,13 +1058,53 @@ static void kbd_led_flush(void) {
   UINT8 mask;
   UINT64 flags;
 
-  if (g_led_pending == 0u || g_led_gaveup != 0u) {
-    return;
-  }
   /* Nothing is listening on the device side until 0xF4 was acknowledged; the
    * byte would sit in the controller's input buffer and wedge every later
    * command. The request stays pending across a re-arm. */
   if (g_ps2_kbd_enable != 1u) {
+    return;
+  }
+  /* A parameter the device is already waiting for outranks both the "nothing
+   * to do" and the "gave up" exits below. 0xED is a command with one byte
+   * behind it, and until that byte arrives the keyboard stays in command state
+   * and reads every scan code it sends as that parameter - keys stop arriving
+   * while the pointer keeps working, which is the report this path exists for.
+   * The command budget is about not re-sending a *command* into a port that
+   * refuses bytes; the parameter is the one write that has to keep being
+   * tried, because no later command can undo it. It is retried at a slow rate
+   * rather than on every pass: each attempt on a stuck controller spends
+   * ps2_wait_in()'s whole spin budget. */
+  if (g_kbd_param_pending != 0u) {
+    if (g_led_param_wait != 0u) {
+      g_led_param_wait--;
+      return;
+    }
+    mask = nd_led_mask();
+    flags = irq_save();
+    (void)ps2_kbd_leds(mask, "keyboard leds (0xED parameter)", 1);
+    irq_restore(flags);
+    if (g_kbd_param_pending != 0u) {
+      g_led_param_wait = ND_LED_PARAM_RETRY_POLLS;
+      if (g_led_param_logged == 0u) {
+        g_led_param_logged = 1u;
+        kputs("[PS2] keyboard is waiting for the 0xED parameter: scan codes "
+              "are swallowed until it lands, retrying every ");
+        ps2_dec(ND_LED_PARAM_RETRY_POLLS);
+        kputs(" polls\n");
+      }
+      return;
+    }
+    /* It landed, so the keyboard is out of command state and the next lamp
+     * change is a fresh conversation: hand the command budget back. The lamps
+     * now show `mask`, so the request is only still pending if a lock changed
+     * while the byte was in flight. */
+    g_led_fails = 0u;
+    g_led_param_wait = 0u;
+    g_led_param_logged = 0u;
+    g_led_pending = (UINT8)(mask == nd_led_mask() ? 0u : 1u);
+    return;
+  }
+  if (g_led_pending == 0u || g_led_gaveup != 0u) {
     return;
   }
   mask = nd_led_mask();
@@ -1075,20 +1124,20 @@ static void kbd_led_flush(void) {
     return;
   }
   if (g_led_fails >= ND_LED_TRIES_MAX) {
+    if (g_kbd_param_pending != 0u) {
+      /* Not a give-up: this command reached the device and never got its byte,
+       * so the keyboard is waiting for that byte and swallows every scan code
+       * until it arrives. Hand it to the parameter path above, which retries
+       * slowly and never stops. */
+      g_led_pending = 1u;
+      g_led_param_wait = ND_LED_PARAM_RETRY_POLLS;
+      return;
+    }
     g_led_pending = 0u;
     g_led_gaveup = 1u;
     kputs("[PS2] keyboard leds: giving up after ");
     ps2_dec(g_led_fails);
     kputs(" failed sets\n");
-    if (g_kbd_param_pending != 0u) {
-      /* Say it out loud: the keyboard is waiting for a command parameter, so
-       * every scan code it sends from now on is eaten as that parameter and no
-       * key will arrive until the device is reset (power cycle or 0xFF once the
-       * controller accepts bytes again). Without this line the symptom is
-       * "keyboard dead, mouse fine, nothing in the log". */
-      kputs("[PS2] keyboard is waiting for the 0xED parameter: scan codes will "
-            "be swallowed until the device is reset\n");
-    }
   }
 }
 
@@ -1431,6 +1480,8 @@ void nd_input_init(void) {
   g_led_fails = 0u;
   g_led_gaveup = 0u;
   g_kbd_param_pending = 0u;
+  g_led_param_wait = 0u;
+  g_led_param_logged = 0u;
   g_ctrl = 0;
   g_buttons = 0;
   {
