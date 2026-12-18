@@ -288,6 +288,7 @@ pub const UPDATE_OP_CHECK: u32 = 2;
 pub const UPDATE_OP_INSTALL: u32 = 3;
 pub const UPDATE_OP_DEFER: u32 = 4;
 pub const UPDATE_OP_IGNORE: u32 = 5;
+pub const UPDATE_INFO_REMOTE: u8 = 0x80;
 pub const UPDATE_OP_ROLLBACK: u32 = 6;
 pub const UPDATE_OP_APPLY_LOCAL: u32 = 9;
 
@@ -352,6 +353,11 @@ pub fn update_list(info: &mut [UpdateInfo]) -> i64 {
     let req = update_req(UPDATE_OP_LIST, [0; 8]);
     call(25, &req as *const UpdateReq as u64, info.as_mut_ptr() as u64,
          info.len() as u64, 0)
+}
+
+pub fn update_install(uuid: [u8; 8]) -> i64 {
+    let req = update_req(UPDATE_OP_INSTALL, uuid);
+    call(25, &req as *const UpdateReq as u64, 0, 0, 0)
 }
 
 pub fn update_apply_local(path: &[u8]) -> i64 {

@@ -142,6 +142,7 @@ typedef struct __attribute__((packed)) {
 } novus_index_record_t;
 
 /* ---- runtime control ABI (syscall SYS_UPDATE) ---- */
+#define NOVU_INFO_REMOTE 0x80u /* lock field flag: remote install available */
 #define NOVU_OP_STATUS   0u   /* query service state           */
 #define NOVU_OP_LIST     1u   /* enumerate index records       */
 #define NOVU_OP_CHECK    2u   /* trigger a check (local/remote)*/

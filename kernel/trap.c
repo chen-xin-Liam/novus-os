@@ -1106,7 +1106,7 @@ static void fill_info(user_update_info_t *di, const novus_index_record_t *r) {
   di->type = r->type;
   di->level = r->level;
   di->state = r->state;
-  di->lock = r->lock;
+  di->lock = r->lock | (r->reserved[0] ? NOVU_INFO_REMOTE : 0u);
   di->installed_at = r->installed_at;
   di->expires_at = r->expires_at;
   di->before_ver = r->before_ver;
@@ -1155,6 +1155,10 @@ static void sys_update_call(trap_frame_t *f) {
     case NOVU_OP_CHECK:
       novu_service_request_check();
       f->rax = 0;
+      break;
+    case NOVU_OP_INSTALL:
+      f->rax = session_logged_in() ? (UINT64)(INT64)novu_service_install_remote(req.uuid)
+                                   : (UINT64)-1;
       break;
     case NOVU_OP_ROLLBACK:
       f->rax = session_logged_in() ? (UINT64)(INT64)novu_apply_undo_last(req.uuid)

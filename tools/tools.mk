@@ -122,6 +122,7 @@ DISK_DESKTOP     := out/novus-desktop.img
 DISK_SHELL       := out/novus-shell.img
 MODE_DESKTOP_MARK := out/DESKTOP.YES
 MODE_SHELL_MARK   := out/SHELL.YES
+INSTALLED_MARK    := out/SYSROOT.YES
 NKM_MOD   := out/test.nkm
 WPKG_IMG  := out/wallpapers.pkg
 
@@ -449,12 +450,15 @@ esp: $(ESP_IMG)
 # carries the cppcc smoke program too, so a disk image written to a USB
 # stick runs the same M7 demo the live medium does.
 $(ESP_TPL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
-			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) | out
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(INSTALLED_MARK) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	$(NOVUS_IMG):SYSTEM.IMG \
+	$(NOVUS_IMG):SYSTEM.IMG $(INSTALLED_MARK):SYSROOT.YES \
 	$(WPKG_IMG):WPAPERS.PKG \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS)
+
+$(INSTALLED_MARK): | out
+	@printf 'Novus OS: use the installed system partition\n' > $@
 
 # The marker files. One line of content each, so the image is self-describing
 # when its ESP is mounted on a host; the boot stage only tests for presence.
@@ -468,19 +472,19 @@ $(MODE_SHELL_MARK): | out
 # the marker that names the session, so a stick written with either one boots
 # straight in without a prompt.
 $(ESP_DESKTOP): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
-			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_DESKTOP_MARK) | out
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_DESKTOP_MARK) $(INSTALLED_MARK) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	$(NOVUS_IMG):SYSTEM.IMG \
+	$(NOVUS_IMG):SYSTEM.IMG $(INSTALLED_MARK):SYSROOT.YES \
 	$(WPKG_IMG):WPAPERS.PKG \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
 	$(MODE_DESKTOP_MARK):DESKTOP.YES
 
 $(ESP_SHELL): $(MKFAT) out/NOVUS.EFI $(NOVUS_IMG) $(WPKG_IMG) \
-			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_SHELL_MARK) | out
+			$(NUC_ESP_DEPS) $(CPPCC_ESP_DEPS) $(MODE_SHELL_MARK) $(INSTALLED_MARK) | out
 	$(MKFAT) $@ $(ESP_TPL_SIZE_MB) \
 	out/NOVUS.EFI:EFI/BOOT/BOOTX64.EFI \
-	$(NOVUS_IMG):SYSTEM.IMG \
+	$(NOVUS_IMG):SYSTEM.IMG $(INSTALLED_MARK):SYSROOT.YES \
 	$(WPKG_IMG):WPAPERS.PKG \
 	$(NUC_ESP_ARGS) $(CPPCC_ESP_ARGS) \
 	$(MODE_SHELL_MARK):SHELL.YES

@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-proc check-time check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -84,6 +84,9 @@ check-proc: | $(CI_DIR)
 # Section 2.4: exercise actual dispatch, scheduler, IRQ context and SNTP.
 check-time: | $(CI_DIR)
 	$(PYTHON) scripts/check_time.py
+
+check-update: | $(CI_DIR)
+	bash scripts/novu-remote-selftest.sh
 
 check-lint: | $(CI_DIR)
 	$(PYTHON) scripts/ci_lint.py

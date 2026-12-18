@@ -88,6 +88,8 @@ static int drop(const char *path) {
   used_blocks -= f->blocks;
   f->blocks = 0;
   f->bytes = 0;
+  free(f->data);
+  f->data = NULL;
   f->path[0] = 0;
   return 0;
 }
@@ -104,6 +106,13 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
 int vfs_write_file(vfs_fs_t *fs, const char *path, const void *data, UINT32 len) {
   (void)fs;
   if (store(path, len) != 0) return -1;
+#ifdef NOVU_REMOTE_TEST
+  fake_file_t *f = find(path);
+  UINT8 *copy = realloc(f->data, len ? len : 1);
+  if (!copy) return -1;
+  f->data = copy;
+  memcpy(copy, data, len);
+#endif
   /* The state file is the one path whose bytes this test reads back. */
   if (strcmp(path, "/.novusfs/update-state") == 0 && len == sizeof(g_state)) {
     memcpy(g_state, data, len);
@@ -118,7 +127,9 @@ int vfs_unlink_path(vfs_fs_t *fs, const char *path) {
 
 /* novu_apply_path() runs against this stand-in root and package. */
 static vfs_fs_t *g_root;
+#ifndef NOVU_REMOTE_TEST
 static int g_verify_ok;
+#endif
 
 vfs_fs_t *vfs_root(void) { return g_root; }
 UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out) {
@@ -135,6 +146,10 @@ static INT64 fake_read(vfs_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 l
   if (strcmp(f->path, "/.novusfs/update-state") == 0) {
     memcpy(buf, g_state + off, len);
   } else {
+#ifdef NOVU_REMOTE_TEST
+    if (f->data) memcpy(buf, f->data + off, len);
+    else
+#endif
     memset(buf, 0x5a, len);
   }
   return (INT64)len;
@@ -147,6 +162,13 @@ static INT64 fake_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
   if (files[ino - 1u].blocks == 0u) return -1;
   if (off + len > 0xffffffffu) return -1;
   if (store(files[ino - 1u].path, (UINT32)(off + len)) != 0) return -1;
+#ifdef NOVU_REMOTE_TEST
+  fake_file_t *f = &files[ino - 1u];
+  UINT8 *copy = realloc(f->data, f->bytes);
+  if (!copy) return -1;
+  f->data = copy;
+  memcpy(copy + off, buf, len);
+#endif
   return (INT64)len;
 }
 
@@ -197,7 +219,19 @@ UINT64 novusfs_balloc_free_count(novusfs_fs_t *fs) {
 
 INT64 novusfs_replace_tail(novusfs_fs_t *fs, UINT32 ino, UINT32 off,
                            const void *data, UINT32 len) {
+#ifdef NOVU_REMOTE_TEST
+  fake_file_t *f = &files[ino - 1u];
+  UINT32 end = off + len;
+  (void)fs;
+  if (store(f->path, end ? end : 1) != 0) return -1;
+  UINT8 *copy = realloc(f->data, end ? end : 1);
+  if (!copy) return -1;
+  f->data = copy;
+  f->bytes = end;
+  memcpy(copy + off, data, len);
+#else
   (void)fs; (void)ino; (void)off; (void)data;
+#endif
   return (INT64)len;
 }
 
@@ -219,6 +253,7 @@ UINT32 novus_rs_crc32(UINT32 seed, const UINT8 *buf, UINT64 len) {
   return ~crc;
 }
 
+#ifndef NOVU_REMOTE_TEST
 /* A one-entry manifest ("PUT 0 <g_put_len> /a") and a header whose data
  * region holds that payload, so novu_apply_path() exercises the real apply
  * loop. g_put_len lets a case drive a payload too large for the free space
@@ -259,6 +294,8 @@ const UINT8 *novu_update_root_pubkey(void) {
   return key;
 }
 
+#endif
+
 /* ---- fixture ----------------------------------------------------------- */
 
 static vfs_fs_t fs;
@@ -293,6 +330,7 @@ static void setup_fs(void) {
   g_root = &fs;
 }
 
+#ifndef NOVU_REMOTE_TEST
 int main(void) {
   setup_fs();
 
@@ -386,3 +424,5 @@ int main(void) {
   printf("novu-bank-selftest: %u checks, %u failures\n", checks, failures);
   return failures == 0u ? 0 : 1;
 }
+
+#endif

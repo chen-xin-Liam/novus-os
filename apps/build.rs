@@ -1,6 +1,9 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=NOVU_RELEASE_PUBKEY");
+    println!("cargo:rustc-env=NOVU_RELEASE_PUBKEY={}",
+             env::var("NOVU_RELEASE_PUBKEY").unwrap_or_default());
     // The root VERSION file is the only version source. Cargo needs an
     // explicit rerun rule so a version bump rebuilds every app that reads
     // env!("NOVUS_VERSION") / env!("NOVUS_VERSION_NAME").
