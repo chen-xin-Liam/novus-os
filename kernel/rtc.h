@@ -3,7 +3,7 @@
  *
  * The taskbar shows the wall clock, and the only source of it on a PC is
  * the RTC behind ports 0x70/0x71. Reading it needs no interrupt and no
- * setup: pick the register, wait for the update-in-progress bit to clear,
+ * setup: sample only when the update-in-progress bit is clear,
  * convert from BCD if the chip is in BCD mode.
  */
 
@@ -38,14 +38,14 @@ int rtc_now(UINT8 *hour, UINT8 *minute);
  * arithmetic twice. */
 int rtc_now_date(UINT16 *year, UINT8 *month, UINT8 *day);
 
-/* Current Unix timestamp (seconds since 1970-01-01), including any software
- * correction installed by rtc_set_unix(). Returns 0 when the CMOS chip reads
- * invalid. Used for TLS certificate validity checks and time sync. */
+/* Task-only hardware sample. Returns 1 for a valid epoch (including zero),
+ * 0 on failure without modifying *out. */
+int rtc_read_cmos(INT64 *out);
+
+/* IRQ-safe cached UTC, including software corrections. Zero until seeded. */
 UINT64 rtc_unix(void);
 
-/* Correct the software clock to `now` without touching CMOS. The value is an
- * offset from the hardware clock, so the RTC keeps ticking between NTP syncs
- * and all readers (taskbar, Win32, TLS) see the corrected time. */
+/* Set the shared software clock without writing CMOS. */
 void rtc_set_unix(UINT64 now);
 
 #endif /* NOVUS_RTC_H */

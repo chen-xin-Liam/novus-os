@@ -9,18 +9,23 @@
 #include "rtc.h"
 #include <stddef.h>
 
-/* The wall-clock cache. `base_sec` is the CMOS reading, `base_mono` the
- * monotonic reading taken at the same moment, and the current time is
- * base_sec plus the monotonic time that has passed since then. */
-static INT64  g_base_sec;
+#define NS_PER_SEC 1000000000LL
+#define MAX_WALL_NS (CLOCK_EPOCH_MAX_SEC * NS_PER_SEC)
+
+/* The CMOS provides a coarse boot anchor. After a step the software anchor
+ * is authoritative: sampling a whole second must not erase its phase. */
+static INT64  g_base_ns;
 static UINT64 g_base_mono;
 static int    g_base_valid;
+static int    g_wall_set;
 
 /* Network discipline. */
 static INT64  g_last_offset_ns;
 static INT32  g_drift_ppm;
 static UINT32 g_sync_count;
 static UINT64 g_last_sync_mono;
+static int    g_drift_baseline;
+static INT32  g_last_rtt_ns;
 
 /* The monotonic source. */
 static clock_source_fn g_source;
@@ -33,11 +38,16 @@ static UINT64          g_stalled;
  * at the very start of boot - which is exactly when it is returned, so the
  * "stalled" counter stays at zero for a calibrated machine. */
 static UINT64 default_source(void) {
-  return cpu_uptime_us() * 1000ULL;
+  UINT64 us = cpu_uptime_us();
+
+  return us > ~(UINT64)0 / 1000u ? ~(UINT64)0 : us * 1000u;
 }
 
 void clock_init(void) {
-  g_base_sec = 0;
+  g_base_ns = 0;
+  g_wall_set = 0;
+  g_drift_baseline = 0;
+  g_last_rtt_ns = 0;
   g_base_mono = 0;
   g_base_valid = 0;
   g_last_offset_ns = 0;
@@ -54,7 +64,7 @@ void clock_set_source(clock_source_fn fn) {
   UINT64 saved = irq_save();
 
   g_source = fn;
-  g_have_mono = 0;
+  g_drift_baseline = 0;
   irq_restore(saved);
 }
 
@@ -82,83 +92,63 @@ int clock_epoch_valid(INT64 sec) {
   return sec >= CLOCK_EPOCH_MIN_SEC && sec <= CLOCK_EPOCH_MAX_SEC;
 }
 
+/* Called with interrupts masked. Compare before subtracting or narrowing. */
+static INT64 wall_at(UINT64 now) {
+  UINT64 elapsed = now > g_base_mono ? now - g_base_mono : 0;
+
+  if (elapsed > (UINT64)(MAX_WALL_NS - g_base_ns)) return MAX_WALL_NS;
+  return g_base_ns + (INT64)elapsed;
+}
+
 int clock_refresh_realtime(void) {
-  UINT64 raw = rtc_unix();
-  UINT64 mono;
-  INT64  sec;
+  INT64 sec, sample, difference;
+  UINT64 saved, now;
 
-  /* rtc_unix() returns 0 both for "the chip read 1970-01-01" and for "the
-   * chip did not settle". The first is a legal instant and the second is
-   * not; the kernel cannot tell them apart from the value alone, so the
-   * cache keeps the previous reading when the new one is not inside the
-   * window the chip can represent. */
-  sec = (INT64)raw;
-  if (!clock_epoch_valid(sec)) {
-    return 0;
-  }
-  mono = clock_monotonic_ns();
-  {
-    UINT64 saved = irq_save();
-
-    g_base_sec = sec;
-    g_base_mono = mono;
+  if (g_wall_set) return 1;
+  if (!rtc_read_cmos(&sec) || !clock_epoch_valid(sec)) return 0;
+  sample = sec * NS_PER_SEC;
+  saved = irq_save();
+  now = clock_monotonic_ns();
+  difference = sample - wall_at(now);
+  /* Ignore normal CMOS quantisation but recover from a stalled TSC. */
+  if (!g_wall_set && (!g_base_valid || difference >= NS_PER_SEC ||
+                      difference <= -NS_PER_SEC)) {
+    g_base_ns = sample;
+    g_base_mono = now;
     g_base_valid = 1;
-    irq_restore(saved);
   }
+  irq_restore(saved);
   return 1;
 }
 
 INT64 clock_realtime_ns(void) {
   UINT64 saved = irq_save();
-  INT64  sec = g_base_sec;
-  UINT64 base = g_base_mono;
-  int    valid = g_base_valid;
+  INT64 ns = g_base_valid ? wall_at(clock_monotonic_ns()) : 0;
 
   irq_restore(saved);
-  if (!valid) {
-    /* Nothing has been cached yet: fall back to the chip so the very first
-     * reader gets a real answer. */
-    if (clock_refresh_realtime()) {
-      saved = irq_save();
-      sec = g_base_sec;
-      base = g_base_mono;
-      valid = g_base_valid;
-      irq_restore(saved);
-    }
-  }
-  if (!valid) {
-    return 0;
-  }
-  {
-    UINT64 now = clock_monotonic_ns();
-    INT64  elapsed = (INT64)(now - base);
-
-    if (elapsed < 0) {
-      elapsed = 0;
-    }
-    /* Keep the sub-second part honest: the interpolation is only good
-     * until the next CMOS read, and the worker refreshes it every second.
-     * Beyond that the value would drift, so it is clamped to one second
-     * of interpolation. */
-    if (elapsed > 1000000000LL) {
-      elapsed = 1000000000LL;
-    }
-    return sec * 1000000000LL + elapsed;
-  }
+  return ns;
 }
 
-INT64 clock_realtime_sec(void) {
-  INT64 ns = clock_realtime_ns();
+INT64 clock_realtime_sec(void) { return clock_realtime_ns() / NS_PER_SEC; }
 
-  return ns / 1000000000LL;
+int clock_set_realtime_ns(INT64 ns) {
+  UINT64 saved;
+
+  if (ns < 0 || ns > MAX_WALL_NS) return -1;
+  saved = irq_save();
+  g_base_ns = ns;
+  g_base_mono = clock_monotonic_ns();
+  g_base_valid = 1;
+  g_wall_set = 1;
+  irq_restore(saved);
+  return 0;
 }
 
 int clock_set_realtime(INT64 sec) {
-  if (!clock_epoch_valid(sec)) {
-    return -1;
-  }
-  rtc_set_unix((UINT64)sec);
-  return clock_refresh_realtime();
+  if (!clock_epoch_valid(sec)) return -1;
+  /* An administrative step is not oscillator drift. */
+  g_drift_baseline = 0;
+  return clock_set_realtime_ns(sec * NS_PER_SEC);
 }
 
 int clock_gettime(UINT32 id, clock_ts_t *out) {
@@ -186,24 +176,45 @@ int clock_gettime(UINT32 id, clock_ts_t *out) {
   }
 }
 
+/* Rounded, saturating signed ppm without a 128-bit division runtime dependency.
+ * The ordinary case needs only one division; for very large offsets compare
+ * wide products instead. Unsigned negation also handles INT64_MIN. */
+static INT32 drift_ppm(INT64 offset, UINT64 elapsed) {
+  UINT64 mag = offset < 0 ? 0u - (UINT64)offset : (UINT64)offset;
+  UINT64 limit = offset < 0 ? 2147483648ULL : 2147483647ULL;
+  UINT64 ppm = 0;
+
+  if (mag <= (~(UINT64)0 - elapsed / 2u) / 1000000u) {
+    ppm = (mag * 1000000u + elapsed / 2u) / elapsed;
+    if (ppm > limit) ppm = limit;
+  } else {
+    unsigned __int128 scaled = (unsigned __int128)mag * 1000000u + elapsed / 2u;
+    while (ppm < limit) {
+      UINT64 mid = (ppm + limit + 1u) / 2u;
+      if ((unsigned __int128)mid * elapsed <= scaled) ppm = mid;
+      else limit = mid - 1u;
+    }
+  }
+  return (INT32)(offset < 0 ? -(INT64)ppm : (INT64)ppm);
+}
+
 void clock_ntp_discipline(INT64 offset_ns, INT32 rtt_ns) {
   UINT64 saved = irq_save();
+  UINT64 now = clock_monotonic_ns();
 
+  /* Each accepted sample steps away the preceding offset. The new offset
+   * accumulated since that step, not during this packet's flight. */
+  g_drift_ppm = g_drift_baseline && now > g_last_sync_mono
+                    ? drift_ppm(offset_ns, now - g_last_sync_mono) : 0;
   g_last_offset_ns = offset_ns;
-  g_sync_count++;
-  g_last_sync_mono = g_have_mono ? g_last_mono : 0u;
-  /* The residual drift is what is left of the offset once the round-trip
-   * uncertainty is taken out. The round trip is the only measure of how
-   * far the two clocks had drifted apart while the exchange was in
-   * flight, so half of it is the uncertainty on the offset. */
-  if (rtt_ns > 0) {
-    g_drift_ppm = (INT32)((offset_ns * 1000LL) / (INT64)rtt_ns);
-  } else {
-    g_drift_ppm = 0;
-  }
+  g_last_rtt_ns = rtt_ns > 0 ? rtt_ns : 0;
+  if (g_sync_count != ~(UINT32)0) g_sync_count++;
+  g_last_sync_mono = now;
+  g_drift_baseline = 1;
   irq_restore(saved);
 }
 
+INT32  clock_last_rtt_ns(void) { return g_last_rtt_ns; }
 INT64  clock_last_offset_ns(void) { return g_last_offset_ns; }
 INT32  clock_drift_ppm(void) { return g_drift_ppm; }
 UINT32 clock_sync_count(void) { return g_sync_count; }
@@ -230,6 +241,7 @@ int clock_deadline_reached(UINT64 now_ns, UINT64 deadline_ns) {
 }
 
 UINT64 clock_ns_from_ticks(UINT64 ticks) {
+  if (ticks > ~(UINT64)0 / CLOCK_TICK_NS) return ~(UINT64)0;
   return ticks * CLOCK_TICK_NS;
 }
 
@@ -238,9 +250,8 @@ UINT64 clock_ticks_from_ns(UINT64 ns) {
 }
 
 INT64 clock_sec_add_ns(INT64 sec, UINT32 nsec) {
-  if (nsec >= 1000000000u) {
-    sec += (INT64)(nsec / 1000000000u);
-    nsec %= 1000000000u;
-  }
-  return sec;
+  const INT64 max = 9223372036854775807LL;
+  INT64 carry = nsec / 1000000000u;
+
+  return sec > max - carry ? max : sec + carry;
 }

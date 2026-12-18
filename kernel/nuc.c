@@ -534,7 +534,8 @@ fail:
  * like every other program, which is the point - the work the kernel
  * cannot do in interrupt context is done by a task, in task context. */
 static int nuc_create_code_task(const char *name, const UINT8 *code,
-                                UINT32 size) {
+                                UINT32 size, int tick_worker) {
+  task_t *task;
   vm_space_t sp;
   UINT64     pages = NUC_STACK_MIN / 4096u;
   UINT64    *slot;
@@ -558,10 +559,11 @@ static int nuc_create_code_task(const char *name, const UINT8 *code,
     slot = (UINT64 *)phys_to_virt(top_phys);
     *slot = NUC_TRAMPOLINE;
   }
-  if (prog_create_kernel(name, &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
-      NULL) {
+  task = prog_create_kernel(name, &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u);
+  if (task == NULL) {
     goto fail;
   }
+  task->tick_worker = tick_worker;
   return 0;
 
 fail:
@@ -601,7 +603,7 @@ static const UINT8 init_code[] = {
  *   mov $59, %eax    ; SYS_WORKRUN - drain the kernel work queue
  *   syscall
  *   mov $38, %eax    ; SYS_SLEEP
- *   mov $10, %edi
+ *   mov $1, %edi
  *   syscall
  *   jmp $
  *
@@ -612,17 +614,19 @@ static const UINT8 worker_code[] = {
     0xB8, 0x3B, 0x00, 0x00, 0x00, /* mov $59, %eax  (SYS_WORKRUN) */
     0x0F, 0x05,                   /* syscall                      */
     0xB8, 0x26, 0x00, 0x00, 0x00, /* mov $38, %eax  (SYS_SLEEP)   */
-    0xBF, 0x0A, 0x00, 0x00, 0x00, /* mov $10, %edi  (ten ticks)   */
+    0xBF, 0x01, 0x00, 0x00, 0x00, /* mov $1, %edi  (one tick)     */
     0x0F, 0x05,                   /* syscall                      */
     0xEB, 0xEB,                   /* jmp -21 (back to the top)    */
 };
 
+_Static_assert(sizeof(worker_code) == 21u, "worker back edge must land on WORKRUN");
+
 int nuc_create_init(void) {
-  return nuc_create_code_task("init", init_code, sizeof(init_code));
+  return nuc_create_code_task("init", init_code, sizeof(init_code), 0);
 }
 
 int nuc_create_worker(void) {
-  return nuc_create_code_task("worker", worker_code, sizeof(worker_code));
+  return nuc_create_code_task("worker", worker_code, sizeof(worker_code), 1);
 }
 
 /* ---- self test ---------------------------------------------------------- */

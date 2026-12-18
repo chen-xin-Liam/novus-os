@@ -70,11 +70,29 @@ static UINT32 g_vector_owner[256];
  * bumps the second one. Their difference is what a driver leaks. */
 static UINT32 g_registered;
 static UINT32 g_unregistered;
+/* The same pairing for message-signalled interrupts. An MSI is a
+ * registration like any other: leaving it installed leaks a vector. */
+static UINT32 g_msi_registered;
+static UINT32 g_msi_unregistered;
 /* Interrupt traffic (acceptance 0060, 0337). */
 static UINT64 g_dispatches;
+static UINT64 g_delivered;
 static UINT64 g_unhandled_total;
+static UINT64 g_lost_total;
 static UINT32 g_storm_count;
 static UINT32 g_orphan_streak;
+
+/* MSI vectors have no IOAPIC route. Stop them at the device instead. */
+static irq_action_t g_msi[256];
+static irq_handler_t g_mask_msi[256];
+static UINT32 g_msi_live;
+static UINT32 g_arrivals[256];
+static UINT8 g_masked[256];
+
+static void start_window(UINT32 vector) {
+  g_arrivals[vector] = 0;
+  g_masked[vector] = 0;
+}
 
 static int parse_madt(const acpi_table_t *madt) {
   UINT32 offset;
@@ -261,6 +279,7 @@ static void vector_release(UINT32 vector) {
   if (g_vector_used[vector] == 0u) {
     return;
   }
+  start_window(vector);
   g_vector_used[vector] = 0u;
   if (g_vector_pool_count < IRQ_VECTOR_SLOTS) {
     g_vector_pool[g_vector_pool_count++] = vector;
@@ -273,16 +292,26 @@ void irq_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   UINT32 index;
 
   g_ready = 0;
+  g_ioapic_count = 0;
+  memset(g_mask_msi, 0, sizeof(g_mask_msi));
+  memset(g_arrivals, 0, sizeof(g_arrivals));
+  memset(g_masked, 0, sizeof(g_masked));
   memset(g_lines, 0, sizeof(g_lines));
   memset(g_isa_flags, 0, sizeof(g_isa_flags));
   memset(g_vector_pool, 0, sizeof(g_vector_pool));
   memset(g_vector_used, 0, sizeof(g_vector_used));
   memset(g_vector_owner, 0, sizeof(g_vector_owner));
+  memset(g_msi, 0, sizeof(g_msi));
   g_vector_pool_count = 0;
   g_registered = 0;
   g_unregistered = 0;
+  g_msi_registered = 0;
+  g_msi_unregistered = 0;
+  g_msi_live = 0;
   g_dispatches = 0;
+  g_delivered = 0;
   g_unhandled_total = 0;
+  g_lost_total = 0;
   g_storm_count = 0;
   g_orphan_streak = 0;
   for (index = 0; index < 16u; index++) {
@@ -362,6 +391,10 @@ int irq_register(UINT32 line, UINT32 flags, irq_handler_t handler,
        * it again is idempotent: it must not be counted a second time, or a
        * driver that registers twice and unregisters once would look like a
        * leak (acceptance 0059). */
+      if (g_masked[entry->vector]) {
+        start_window(entry->vector);
+        route(gsi, 0);
+      }
       result = (int)entry->vector;
       goto done;
     }
@@ -384,7 +417,7 @@ int irq_register(UINT32 line, UINT32 flags, irq_handler_t handler,
       entry->action[index].name = name;
       entry->action[index].fn = handler;
       g_registered++;
-      route(gsi, 0);
+      if (!g_masked[entry->vector]) route(gsi, 0);
       result = (int)entry->vector;
       kputs("[IRQ] registered ");
       kputs(name != NULL ? name : "device");
@@ -481,25 +514,10 @@ int irq_query(UINT32 line, irq_info_t *out) {
 
 /* ---- message-signalled interrupts ---------------------------------------
  *
- * The IOAPIC line table above cannot describe an MSI: the device writes a
- * message containing the vector, so there is no GSI and no route to
- * program. A separate, flat handler table keyed by vector keeps this path
- * out of the registration/storm accounting above, which is deliberately
- * about wires and shared lines. Vectors still come from the same pool, so
- * an MSI cannot collide with a device IRQ or with the WOW32 gate.
- *
- * Real boards matter here: INTx is frequently shared or mis-routed by
- * firmware, and a lost xHCI interrupt is the number one reason a mouse
- * works in QEMU but not on metal. MSI-X is tried first, MSI second, INTx
- * last, with polling as the final fallback. */
-typedef struct {
-  irq_handler_t fn;
-  void         *ctx;
-  const char   *name;
-} msi_action_t;
-
-static msi_action_t g_msi[256];
-static UINT32       g_msi_live;
+ * The handler table lives with the other controller state at the top of
+ * this file, because irq_init() has to clear it: a second init pass that
+ * left the old MSI handlers in place would hand a vector to a new driver
+ * while the old one was still installed. */
 
 int irq_msi_register(UINT32 *vector_out, irq_handler_t handler, void *ctx,
                      const char *name) {
@@ -520,6 +538,7 @@ int irq_msi_register(UINT32 *vector_out, irq_handler_t handler, void *ctx,
   g_msi[vector].ctx = ctx;
   g_msi[vector].name = name;
   g_msi_live++;
+  g_msi_registered++;
   *vector_out = vector;
   result = 0;
   irq_restore(saved);
@@ -532,10 +551,12 @@ int irq_msi_unregister(UINT32 vector) {
 
   if (vector >= IRQ_FIRST_VECTOR && vector <= IRQ_LAST_VECTOR &&
       g_msi[vector].fn != NULL) {
+    g_mask_msi[vector] = NULL;
     g_msi[vector].fn = NULL;
     g_msi[vector].ctx = NULL;
     g_msi[vector].name = NULL;
     g_msi_live--;
+    g_msi_unregistered++;
     vector_release(vector);
     result = 0;
   }
@@ -554,19 +575,31 @@ void irq_dispatch(UINT32 vector) {
   if (vector == IRQ_SPURIOUS_VECTOR) {
     return;
   }
-  /* MSI delivery: the vector is the message, so there is no line to
-   * account for. The EOI below is still required for the LAPIC to accept
-   * the next interrupt. */
-  if (vector < 256u && g_msi[vector].fn != NULL) {
-    g_dispatches++;
-    g_msi[vector].fn(g_msi[vector].ctx);
-    if (lapic_base() != 0u) {
-      lapic_write(lapic_base(), 0xB0u, 0u);
-    }
-    return;
-  }
   g_dispatches++;
   gsi = vector < 256u ? g_vector_gsi[vector] : IRQ_MAX_LINES;
+  if (vector < 256u && g_vector_used[vector]) {
+    /* Enforce the limit here: a high-priority flood can starve the timer. */
+    if (g_masked[vector]) {
+      g_lost_total++;
+      goto eoi;
+    }
+    if (++g_arrivals[vector] > IRQ_STORM_RATE_WARN) {
+      g_masked[vector] = 1;
+      g_storm_count++;
+      g_lost_total++;
+      if (gsi < IRQ_MAX_LINES) {
+        route(gsi, 1);
+      } else if (g_mask_msi[vector] != NULL) {
+        g_mask_msi[vector](g_msi[vector].ctx);
+      }
+      goto eoi;
+    }
+    if (g_msi[vector].fn != NULL) {
+      g_delivered++;
+      g_msi[vector].fn(g_msi[vector].ctx);
+      goto eoi;
+    }
+  }
   if (gsi >= IRQ_MAX_LINES || controller(gsi) == NULL) {
     /* The vector belongs to no live line. It may still be the vector a line
      * gave up a moment ago: an interrupt that arrives after the driver left
@@ -584,20 +617,12 @@ void irq_dispatch(UINT32 vector) {
       if (entry->storm >= IRQ_STORM_THRESHOLD && entry->stormed == 0u) {
         entry->stormed = 1u;
         g_storm_count++;
-        kputs("[IRQ] storm on gsi=");
-        kputs_hex(owner - 1u);
-        kputs(" unclaimed=");
-        kputs_hex(entry->storm);
-        kputs("\n");
       }
     } else {
       g_orphan_streak++;
       if (g_orphan_streak >= IRQ_STORM_THRESHOLD) {
         g_orphan_streak = 0u;
         g_storm_count++;
-        kputs("[IRQ] storm on vector=");
-        kputs_hex(vector);
-        kputs("\n");
       }
     }
   } else {
@@ -625,20 +650,15 @@ void irq_dispatch(UINT32 vector) {
       if (entry->storm >= IRQ_STORM_THRESHOLD && entry->stormed == 0u) {
         entry->stormed = 1u;
         g_storm_count++;
-        kputs("[IRQ] storm on gsi=");
-        kputs_hex(gsi);
-        kputs(" unclaimed=");
-        kputs_hex(entry->storm);
-        kputs("\n");
       }
     } else {
-      /* A handler took the interrupt, so the line is serviced and the
-       * unclaimed run restarts: a busy but well behaved device is not
-       * punished (acceptance 0060). */
+      /* One delivery even when multiple handlers share a line. */
+      g_delivered++;
       entry->storm = 0u;
       entry->stormed = 0u;
     }
   }
+eoi:
   if (lapic_base() != 0u) {
     lapic_write(lapic_base(), 0xB0u, 0u);
   }
@@ -648,21 +668,23 @@ void irq_dispatch(UINT32 vector) {
 
 UINT32 irq_registered_count(void) {
   UINT64 saved = irq_save();
+  UINT32 count = g_registered + g_msi_registered;
 
   irq_restore(saved);
-  return g_registered;
+  return count;
 }
 
 UINT32 irq_unregistered_count(void) {
   UINT64 saved = irq_save();
+  UINT32 count = g_unregistered + g_msi_unregistered;
 
   irq_restore(saved);
-  return g_unregistered;
+  return count;
 }
 
 INT32 irq_leak_count(void) {
   UINT64 saved = irq_save();
-  INT32 leak = (INT32)g_registered - (INT32)g_unregistered;
+  INT32 leak = (INT32)(g_registered - g_unregistered + g_msi_live);
 
   irq_restore(saved);
   return leak;
@@ -689,15 +711,17 @@ UINT32 irq_handler_total(void) {
   for (index = 0; index < IRQ_MAX_LINES; index++) {
     total += line_handlers(&g_lines[index]);
   }
+  total += g_msi_live;
   irq_restore(saved);
   return total;
 }
 
 UINT32 irq_storm_count(void) {
   UINT64 saved = irq_save();
+  UINT32 count = g_storm_count;
 
   irq_restore(saved);
-  return g_storm_count;
+  return count;
 }
 
 UINT32 irq_unhandled_total(void) {
@@ -707,6 +731,39 @@ UINT32 irq_unhandled_total(void) {
 
   irq_restore(saved);
   return total;
+}
+
+UINT64 irq_lost_total(void) {
+  UINT64 saved = irq_save();
+  UINT64 total = g_lost_total;
+
+  irq_restore(saved);
+  return total;
+}
+
+UINT64 irq_delivered_total(void) {
+  UINT64 saved = irq_save();
+  UINT64 total = g_delivered;
+
+  irq_restore(saved);
+  return total;
+}
+
+int irq_msi_set_mask(UINT32 vector, irq_handler_t mask) {
+  UINT64 saved = irq_save();
+  if (vector >= 256u || !g_msi[vector].fn || !mask) {
+    irq_restore(saved);
+    return -1;
+  }
+  g_mask_msi[vector] = mask;
+  irq_restore(saved);
+  return 0;
+}
+
+void irq_tick_account(void) {
+  UINT64 saved = irq_save();
+  memset(g_arrivals, 0, sizeof(g_arrivals));
+  irq_restore(saved);
 }
 
 int irq_stats(irq_stats_t *out) {
@@ -725,15 +782,21 @@ int irq_stats(irq_stats_t *out) {
       used++;
     }
   }
-  out->registered = g_registered;
-  out->unregistered = g_unregistered;
-  out->leak = (INT32)g_registered - (INT32)g_unregistered;
-  out->handlers = handlers;
+  out->registered = g_registered + g_msi_registered;
+  out->unregistered = g_unregistered + g_msi_unregistered;
+  out->leak = (INT32)(out->registered - out->unregistered);
+  out->handlers = handlers + g_msi_live;
+  used += g_msi_live;
   out->vectors_used = used;
   out->vectors_free = IRQ_VECTOR_USABLE - used;
   out->dispatches = g_dispatches;
   out->unhandled = g_unhandled_total;
   out->storms = g_storm_count;
+  out->msi_registered = g_msi_registered;
+  out->msi_unregistered = g_msi_unregistered;
+  out->msi_live = g_msi_live;
+  out->lost = g_lost_total;
+  out->delivered = g_delivered;
   irq_restore(saved);
   return 0;
 }

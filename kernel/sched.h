@@ -101,6 +101,8 @@ typedef struct task {
   UINT32   ready_tick;
   UINT8    woken;
   UINT8    foreground;
+  UINT8    tick_worker;   /* set only by the kernel worker loader */
+  UINT8    wait_timed;    /* zero is also a valid wrapped deadline */
   UINT32   started; /* tick when the task was created */
   int      exit_code;
   /* Per-task I/O accounting for the task manager. Byte totals accumulate in
@@ -119,7 +121,7 @@ typedef struct task {
   UINT64   zombie_since;  /* tick at which an uncollected child exited */
   UINT8    fx_state[512] __attribute__((aligned(16)));
   UINT64   wait_port;     /* IPC port a blocked task is parked on */
-  UINT64   wait_deadline; /* tick at which the park expires, 0 = forever */
+  UINT64   wait_deadline; /* tick at which a timed park expires */
   int      wait_err;      /* error to hand back when the task resumes */
   UINT8    abi;           /* TASK_ABI_*: what the task is allowed to call */
   UINT32   uid;           /* identity from the UID table; 0 = the kernel */
@@ -272,6 +274,8 @@ void sched_watch(UINT64 pid);
 
 /* Timer tick count, used for park deadlines. */
 UINT64 sched_ticks(void);
+/* Coalesced intervals recovered from the monotonic clock. */
+UINT64 sched_lost_ticks(void);
 
 task_t *sched_current(void);
 

@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include "cpu.h"
 #include "irq.h"
+#include "irqctx.h"
+#include "clock.h"
 #include "rtc.h"
 #include "../fs/vfs.h"
 
@@ -26,10 +28,6 @@ static UINT8 cmos_read(UINT8 reg) {
 }
 
 static UINT8 bcd_to_bin(UINT8 v) { return (UINT8)((v & 0x0Fu) + ((v >> 4) * 10u)); }
-
-/* Correction from NTP, in seconds, applied on top of the CMOS clock. The
- * hardware keeps ticking; only the offset changes when a sync succeeds. */
-static volatile INT64 g_clock_adj;
 
 /* Display offset east of UTC, in whole hours. The CMOS clock and NTP both
  * carry UTC; only the presentation is shifted. This used to be a two entry
@@ -183,18 +181,19 @@ int rtc_now_date(UINT16 *year, UINT8 *month, UINT8 *day) {
   return 1;
 }
 
-/* Raw CMOS time, before any NTP correction. */
-static UINT64 rtc_unix_raw(void) {
+/* Only the clock worker reads CMOS. Never spin on UIP with IRQs masked:
+ * discard an unstable snapshot and let the next worker pass retry. */
+int rtc_read_cmos(INT64 *out) {
   UINT8 s, mi, h, d, mo, y, c, b, pm;
-  UINT32 spins;
-  UINT64 flags = irq_save();
+  UINT64 flags;
 
-  for (spins = 0; spins < 100000u; spins++) {
-    if ((cmos_read(RTC_STAT_A) & 0x80u) == 0u) {
-      break;
-    }
+  if (out == NULL) return 0;
+  if (irqctx_active()) {
+    irqctx_violation("rtc_read_cmos");
+    return 0;
   }
-  if (spins == 100000u) {
+  flags = irq_save();
+  if ((cmos_read(RTC_STAT_A) & 0x80u) != 0u) {
     irq_restore(flags);
     return 0;
   }
@@ -206,6 +205,10 @@ static UINT64 rtc_unix_raw(void) {
   y = cmos_read(0x09);
   c = cmos_read(0x32);          /* century register (0x20 => 2000s) */
   b = cmos_read(RTC_STAT_B);
+  if ((cmos_read(RTC_STAT_A) & 0x80u) != 0u || s != cmos_read(0x00)) {
+    irq_restore(flags);
+    return 0;
+  }
   irq_restore(flags);
   pm = h & 0x80u;
   if ((b & 0x02u) == 0u) h &= 0x7fu;
@@ -234,36 +237,21 @@ static UINT64 rtc_unix_raw(void) {
   }
   {
     int yy = (c == 0u ? 20 : (int)c) * 100 + (int)y;
-    if (yy < 1970) return 0;
-    UINT64 days = rtc_days_from_civil(yy, (int)mo, (int)d);
-    return days * 86400u + (UINT64)h * 3600u + (UINT64)mi * 60u +
-           (UINT64)s;
+    static const UINT8 lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int leap = yy % 4 == 0 && (yy % 100 != 0 || yy % 400 == 0);
+    INT64 sec;
+
+    if (yy < 1970 || yy > 2100 || d > lengths[mo - 1] + (mo == 2 && leap))
+      return 0;
+    sec = (INT64)rtc_days_from_civil(yy, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+    if (!clock_epoch_valid(sec)) return 0;
+    *out = sec;
+    return 1;
   }
 }
 
-UINT64 rtc_unix(void) {
-  UINT64 base = rtc_unix_raw();
-  INT64  adj;
-
-  if (base == 0u) {
-    return 0u;
-  }
-  adj = g_clock_adj;
-  if (adj >= 0) {
-    return base + (UINT64)adj;
-  }
-  {
-    UINT64 back = (UINT64)(-adj);
-
-    return (base > back) ? base - back : 0u;
-  }
-}
+UINT64 rtc_unix(void) { return (UINT64)clock_realtime_sec(); }
 
 void rtc_set_unix(UINT64 now) {
-  UINT64 base = rtc_unix_raw();
-
-  if (base == 0u || now == 0u) {
-    return;
-  }
-  g_clock_adj = (now >= base) ? (INT64)(now - base) : -(INT64)(base - now);
+  if (now <= (UINT64)CLOCK_EPOCH_MAX_SEC) (void)clock_set_realtime((INT64)now);
 }
