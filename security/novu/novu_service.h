@@ -45,6 +45,7 @@ const novu_service_t *novu_service_get(void);
  * with interrupts on: `work` performs a pending check, `persist` flushes the
  * journal once a state change has been made. */
 void novu_service_work(void);
+INT32 novu_service_install_remote(const UINT8 uuid[8]);
 void novu_service_persist(void);
 /* Read the journal back after mount (needs the root file system mounted). */
 void novu_service_restore(void);

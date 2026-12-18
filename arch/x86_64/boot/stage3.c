@@ -2669,6 +2669,13 @@ int stage3_load_pump(UINT32 budget_ms) {
         stage_at(64, "挂载系统镜像");
         g_live_base = 0;
         g_live_size = 0;
+        /* The installer and disk images have a real NovusFS partition.
+         * Do not shadow it with the read-only copy carried on their ESP. */
+        if (menu_marker_named(L"SYSROOT.YES")) {
+          say_line(L"[BOOT] installed ESP: use the on-disk NovusFS root");
+          g_load_phase = (UINT32)LOAD_PHASE_TPL_OPEN;
+          break;
+        }
         if (slice_open(L"SYSTEM.IMG") != 0) {
           /* The built-in FAT reader resolves files on the volume it located
            * from Block I/O. On GPT/USB media the firmware can still expose

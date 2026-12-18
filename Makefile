@@ -356,6 +356,15 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DNOVUS_PAT_LATE=$(if $(filter 0,$(PATLATE)),0,1) \
           $(if $(filter 1,$(E2E)),-DTLS13_KERN_DEBUG=1,)
 
+# Public key only; the signing seed is never part of the build or image.
+ifneq ($(strip $(NOVU_RELEASE_PUBKEY)),)
+ifneq ($(shell printf '%s' '$(NOVU_RELEASE_PUBKEY)' | LC_ALL=C grep -Ec '^[0-9a-fA-F]{64}$$'),1)
+$(error NOVU_RELEASE_PUBKEY must be 64 hexadecimal digits)
+endif
+CFLAGS += -DNOVU_RELEASE_PUBKEY=\"$(NOVU_RELEASE_PUBKEY)\"
+endif
+export NOVU_RELEASE_PUBKEY
+
 # Link as a PE32+ EFI application: subsystem 10 = EFI application,
 # image entry point is efi_main.
 # --no-insert-timestamp keeps the PE/COFF header timestamp at zero, so a
@@ -624,7 +633,7 @@ NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
                  $(NOVUSD_DIR)/link.ld \
                  $(NOVUSD_DIR)/rust/nd-platform-novus/.cargo/config.toml
 
-$(APPS_STAMP): $(APPS_DEPS) | build
+$(APPS_STAMP): $(APPS_DEPS) $(CFLAGS_STAMP) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(APPS_DIR) && CARGO_TARGET_DIR=$(APPS_TARGET) $(CARGO) build --release \
 	--target x86_64-unknown-none

@@ -12,10 +12,21 @@ use crate::sys;
 
 /* Test/development root public key (Ed25519, 32 bytes). REPLACE with the
  * production key loaded from the certificate store before shipping. */
-const UPDATE_PUBKEY: [u8; 32] = [
+const DEV_UPDATE_PUBKEY: [u8; 32] = [
     0x79, 0xb5, 0x56, 0x2e, 0x8f, 0xe6, 0x54, 0xf9, 0x40, 0x78, 0xb1, 0x12, 0xe8, 0xa9, 0x8b, 0xa7,
     0x90, 0x1f, 0x85, 0x3a, 0xe6, 0x95, 0xbe, 0xd7, 0xe0, 0xe3, 0x91, 0x0b, 0xad, 0x04, 0x96, 0x64,
 ];
+
+fn update_pubkey() -> Option<[u8; 32]> {
+    let hex = env!("NOVU_RELEASE_PUBKEY").as_bytes();
+    if hex.is_empty() { return Some(DEV_UPDATE_PUBKEY); }
+    if hex.len() != 64 { return None; }
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = (hexval(hex[2 * i])? << 4) | hexval(hex[2 * i + 1])?;
+    }
+    if key == DEV_UPDATE_PUBKEY || key == [0; 32] { None } else { Some(key) }
+}
 
 const HDR: usize = 144;
 const CURRENT_OS_VER: u64 = 1;
@@ -132,7 +143,7 @@ pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
         return Err("SHA-256 mismatch");
     }
     let sig: &[u8; 64] = buf[sig_off..].try_into().map_err(|_| "bad signature range")?;
-    if !crypto::ed25519::ed25519_verify(sig, &digest, &UPDATE_PUBKEY) {
+    if !crypto::ed25519::ed25519_verify(sig, &digest, &update_pubkey().ok_or("invalid release public key")?) {
         return Err("Ed25519 signature rejected");
     }
     Ok(h)
@@ -308,12 +319,27 @@ pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dy
                     }
                 }
             }
+        } else if a == b"--install" && i + 1 < cmd.argc {
+            i += 1;
+            match parse_uuid(cmd.argv[i]).map(sys::update_install) {
+                Some(0) => out.write(b"update: installed signed package\n"),
+                rc => {
+                    out.write(b"update: remote install failed");
+                    if let Some(code) = rc {
+                        out.write(b" (error -");
+                        put_u64(out, code.unsigned_abs());
+                        out.write(b")");
+                    }
+                    out.write(b"\n");
+                    status = 1;
+                }
+            }
         } else if a == b"--apply" && i + 1 < cmd.argc {
             i += 1;
             status |= apply(shell, cmd.argv[i], out);
         } else if a == b"--pubkey" {
             out.write(b"update root pubkey: ");
-            hex_out(out, &UPDATE_PUBKEY);
+            if let Some(key) = update_pubkey() { hex_out(out, &key); }
             out.write(b"\n");
         } else if a == b"--status" {
             let st = sys::update_status();
@@ -451,7 +477,7 @@ fn hex_out(out: &mut dyn Sink, b: &[u8]) {
 
 fn puts_help(out: &mut dyn Sink) {
     out.write(b"usage: update [--check [dir]] [--verify <file>] [--apply <file>]\n");
-    out.write(b"              [--status] [--svc-check] [--list] [--defer <uuid>]\n");
-    out.write(b"              [--rollback <uuid>] [--pubkey]\n");
+    out.write(b"              [--status] [--svc-check] [--list] [--install <uuid>]\n");
+    out.write(b"              [--defer <uuid>] [--rollback <uuid>] [--pubkey]\n");
     out.write(b"       update rollback\n");
 }

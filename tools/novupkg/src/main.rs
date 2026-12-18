@@ -45,6 +45,18 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn seed_from_file(path: &str) -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(path).ok()?;
+    unhex(raw.trim())?.try_into().ok()
+}
+
+fn valid_target(path: &str) -> bool {
+    path.starts_with('/') && path.len() < 128 &&
+        !path.starts_with("/.novusfs/") &&
+        path.bytes().all(|b| b >= 32 && b != 92) &&
+        path[1..].split('/').all(|p| !p.is_empty() && p.len() <= 56 && p != "." && p != "..")
+}
+
 fn magic_for(t: &str) -> Option<u32> {
     match t {
         "full" => Some(0x554E5653),
@@ -92,6 +104,7 @@ fn pack(args: &[String]) -> i32 {
     let mut level: u8 = 1;
     let mut out_dir = String::from(".");
     let mut key_hex = String::new();
+    let mut key_file = None;
     let mut target_ver: u64 = 0;
     let mut min_ver: u64 = 0;
     let mut flags: u32 = (1u32 << 0) | (1u32 << 2) | (1u32 << 5); // snapshot,resume,refresh
@@ -116,6 +129,10 @@ fn pack(args: &[String]) -> i32 {
             "--key" => {
                 i += 1;
                 key_hex = args.get(i).cloned().unwrap_or_default();
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(args.get(i).map_or("", String::as_str));
             }
             "--target-ver" => {
                 i += 1;
@@ -168,17 +185,23 @@ fn pack(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let seed = match unhex(&key_hex) {
-        Some(v) if v.len() == 32 => {
-            let mut s = [0u8; 32];
-            s.copy_from_slice(&v);
-            s
-        }
-        _ => {
-            eprintln!("novupkg: --key must be 64 hex digits (32-byte Ed25519 seed)");
-            return 1;
-        }
+    let seed = match (key_file, key_hex.is_empty()) {
+        (Some(path), true) => seed_from_file(path),
+        (None, false) => unhex(&key_hex).and_then(|v| v.try_into().ok()),
+        _ => None,
     };
+    let Some(seed) = seed else {
+        eprintln!("novupkg: specify --key-file with a 64-hex Ed25519 seed (or legacy --key)");
+        return 1;
+    };
+    if entries.is_empty() || entries.len() > 64 || level > 4 ||
+        entries.iter().any(|e| !valid_target(&e.dst)) ||
+        entries.iter().enumerate().any(|(i, e)| entries[..i].iter().any(|f|
+            f.dst == e.dst || f.dst.strip_prefix(&e.dst).is_some_and(|s| s.starts_with('/')) ||
+            e.dst.strip_prefix(&f.dst).is_some_and(|s| s.starts_with('/')))) {
+        eprintln!("novupkg: invalid level, targets, or manifest entry count");
+        return 1;
+    }
 
     // Manifest text (no trailing newline on first line).
     let mut manifest = String::new();
@@ -193,6 +216,11 @@ fn pack(args: &[String]) -> i32 {
         }
     }
     let meta = manifest.as_bytes();
+    if HDR + meta.len() + payload.len() + 64 > 1024 * 1024 {
+        eprintln!("novupkg: package exceeds the 1 MiB install limit");
+        return 1;
+    }
+
 
     let meta_off: u32 = HDR as u32;
     let data_off: u32 = meta_off + meta.len() as u32;
@@ -349,9 +377,87 @@ fn selftest() -> i32 {
     }
 }
 
+fn static_index(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{io::Write, path::Path, time::{SystemTime, UNIX_EPOCH}};
+
+    let [flag, key, dir] = argv else {
+        return Err("usage: novupkg index --pubkey <64hex> <web-root/os/stable>".into());
+    };
+    if flag != "--pubkey" { return Err("expected --pubkey".into()); }
+    let public: [u8; 32] = unhex(key).ok_or("invalid public key")?
+        .try_into().map_err(|_| "invalid public key length")?;
+    if public == [0; 32] || hex(&public) == "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910b0ad049664" {
+        return Err("stable requires a non-development public key".into());
+    }
+    let dir = Path::new(dir);
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut files: Vec<_> = fs::read_dir(dir.join("pkg"))?.collect::<Result<_, _>>()?;
+    files.sort_by_key(|e| e.file_name());
+    for file in files {
+        let name = file.file_name().into_string().map_err(|_| "non-UTF8 package name")?;
+        let (kind, typ) = match name.rsplit_once('.').map(|x| x.1) {
+            Some("novu") => ("full", 0),
+            Some("npth") => ("npth", 1),
+            Some("apth") => ("apth", 2),
+            Some("hotpth") => ("hotpth", 3),
+            _ => continue,
+        };
+        let meta = file.metadata()?;
+        if !file.file_type()?.is_file() || meta.len() < (HDR + 64) as u64 || meta.len() > 1024 * 1024 {
+            return Err(format!("{name}: invalid package file").into());
+        }
+        let mut bytes = fs::read(file.path())?;
+        if bytes.len() < HDR + 64 || bytes.len() > 1024 * 1024 {
+            return Err(format!("{name}: invalid package size").into());
+        }
+        let size = bytes.len();
+        let full_hash = hex(&sha256(&bytes));
+        let sig_offset = u32::from_le_bytes(bytes[0x68..0x6c].try_into()?) as usize;
+        let uuid = hex(&bytes[0x70..0x78]);
+        let level = bytes[9];
+        if name != format!("{}.{}", uuid.to_uppercase(), suffix_for(kind)) ||
+            !seen.insert(uuid.clone()) || bytes[..4] != magic_for(kind).unwrap().to_le_bytes() ||
+            bytes[4..8] != [1, 0, 0, 0] || bytes[8] != typ || level > 4 || bytes[10] != 1 ||
+            sig_offset != size - 64 || bytes[0x6c..0x70] != [64, 0, 0, 0] {
+            return Err(format!("{name}: invalid package header or duplicate UUID").into());
+        }
+        let saved = bytes[0x48..0x68].to_vec();
+        bytes[0x48..0x68].fill(0);
+        bytes[0x70..0x78].fill(0);
+        let digest = sha256(&bytes[..sig_offset]);
+        let sig = bytes[sig_offset..].try_into()?;
+        if saved != digest || uuid != hex(&digest[..8]) ||
+            !ed25519::ed25519_verify(sig, &digest, &public) {
+            return Err(format!("{name}: digest or release signature rejected").into());
+        }
+        let published = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
+        entries.push(format!(concat!(
+            "    {{\"uuid\":\"{0}\",\"name\":\"{1}\",\"type\":{2},\"level\":{3},",
+            "\"size\":{4},\"sha256\":\"{5}\",",
+            "\"url\":\"https://repo.novus-os.ryzn.pro/os/stable/pkg/{1}\",\"published_at\":{6}}}"
+        ), uuid, name, typ, level, size, full_hash, published));
+    }
+    if entries.len() > 32 { return Err("stable supports at most 32 listed packages".into()); }
+    let generated = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let json = format!("{{\n  \"version\": 1,\n  \"generated_at\": {generated},\n  \"updates\": [\n{}\n  ]\n}}\n", entries.join(",\n"));
+    if json.len() > 12 * 1024 { return Err("index exceeds 12 KiB".into()); }
+    let staged = dir.join(".latest.json.tmp");
+    let mut stream = fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
+    let result = (|| {
+        stream.write_all(json.as_bytes())?;
+        stream.sync_all()?;
+        fs::rename(&staged, dir.join("latest.json"))
+    })();
+    if result.is_err() { let _ = fs::remove_file(&staged); }
+    result?;
+    println!("novupkg: published index for {} packages in {}", entries.len(), dir.display());
+    Ok(())
+}
+
 fn usage() {
-    eprintln!("usage: novupkg <pack|selftest> [opts]");
-    eprintln!("  pack --type full|npth|apth|hotpth --key <64hex> [--level 0-4] [--out dir]");
+    eprintln!("usage: novupkg <pack|index|pubkey|selftest> [opts]");
+    eprintln!("  pack --type full|npth|apth|hotpth --key-file <seed-file> [--level 0-4] [--out dir]");
     eprintln!("       [--target-ver N] [--min-ver N] [--flags 0xN] [--local]");
     eprintln!("       (--file <local:target>)* (--del <target>)*");
 }
@@ -366,24 +472,23 @@ fn main() {
         "pack" => pack(&args[2..]),
         "selftest" => selftest(),
         "pubkey" => {
-            if args.len() < 3 {
-                eprintln!("pubkey requires --key <64hex>");
-                1
+            let seed = match args.get(2).map(String::as_str) {
+                Some("--key-file") => args.get(3).and_then(|p| seed_from_file(p)),
+                Some(hex) => unhex(hex).and_then(|v| v.try_into().ok()),
+                None => None,
+            };
+            if let Some(seed) = seed {
+                println!("{}", hex(&ed25519::ed25519_public_key(&seed)));
+                0
             } else {
-                match unhex(&args[2]) {
-                    Some(v) if v.len() == 32 => {
-                        let mut s = [0u8; 32];
-                        s.copy_from_slice(&v);
-                        println!("{}", hex(&ed25519::ed25519_public_key(&s)));
-                        0
-                    }
-                    _ => {
-                        eprintln!("bad key");
-                        1
-                    }
-                }
+                eprintln!("novupkg pubkey --key-file <seed-file>");
+                1
             }
         }
+        "index" => match static_index(&args[2..]) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("novupkg index: {e}"); 1 }
+        },
         _ => {
             usage();
             1

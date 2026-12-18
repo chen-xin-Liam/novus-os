@@ -7,7 +7,8 @@
 
 /* Single-threaded handshake use: static scratch keeps the kernel stack
  * small. */
-static UINT8 g_inner[TLS_RECORD_MAX + 1];
+/* TLSCiphertext permits 256 overhead bytes, including the AEAD tag. */
+static UINT8 g_inner[TLS_RECORD_MAX + 256u - 16u];
 
 static void make_nonce(const UINT8 iv[12], UINT64 seq, UINT8 nonce[12]) {
     int i;
@@ -82,7 +83,7 @@ INT32 tls13_record_open(UINT32 suite, const UINT8 *key, UINT32 key_len,
 
     if (in_len < 17 || in == (const UINT8 *)0) return -1;
     ct_len = in_len - 16;
-    if (ct_len > TLS_RECORD_MAX) return -1;
+    if (ct_len > sizeof(g_inner)) return -1;
 
     make_nonce(iv, seq, nonce);
     hdr[0] = 23;
@@ -98,7 +99,7 @@ INT32 tls13_record_open(UINT32 suite, const UINT8 *key, UINT32 key_len,
 
     idx = (int)ct_len - 1;
     while (idx >= 0 && g_inner[idx] == 0) idx--;
-    if (idx < 0) return -1;
+    if (idx < 0 || (UINT32)idx > TLS_RECORD_MAX) return -1;
     if (content_type) *content_type = g_inner[idx];
     if (out_cap < (UINT32)idx) return -1;
     if (idx > 0 && out != (UINT8 *)0) __builtin_memcpy(out, g_inner, (UINT32)idx);

@@ -288,6 +288,9 @@ void net_tcp_consume(UINT32 n) {
     g_rx[i] = g_rx[i + n];
   }
   g_rxlen -= n;
+  /* A large TLS record can span several receive windows. The ACK sent
+   * on arrival advertised less space; tell the peer it can send again. */
+  if (g_phase == NET_TCP_OPEN) (void)tcp_emit(g_snd, TF_ACK, 0, 0);
 }
 
 /* Echo probe kept for the network app: push a short line to a known peer. */
