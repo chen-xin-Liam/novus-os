@@ -64,6 +64,9 @@ static int    m_ed_pending;   /* the next device byte is the 0xED parameter */
 static UINT32 m_ed;           /* 0xED commands that reached the device */
 static int    m_drop_param;   /* device bytes to refuse while 0xED is pending */
 static UINT32 m_param_drops;  /* parameter bytes the controller refused */
+/* Make codes the user was already pressing when the next 0xF4 goes out: they
+ * are in the output buffer ahead of its ACK, exactly as on real hardware. */
+static int    m_stray_before_f4;
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -86,6 +89,7 @@ static void mock_reset(void) {
   m_ed = 0;
   m_drop_param = 0;
   m_param_drops = 0;
+  m_stray_before_f4 = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -242,6 +246,10 @@ static void io_out8(UINT16 port, UINT8 value) {
     m_ed_pending = 1;
     mock_reply(0xFAu, 0);    /* and one more ACK for the parameter */
     return;
+  }
+  if (value == 0xF4u && m_stray_before_f4 > 0) {
+    m_stray_before_f4--;
+    mock_reply(0x1Eu, 0);    /* the key was already on its way out */
   }
   if (value == 0xF4u || value == 0xEEu) {
     if (m_drop_kbd_ack > 0) {
@@ -998,6 +1006,128 @@ static void test_ps2_led_parameter(void) {
   g_num = 1;
 }
 
+/* What a keyboard answer has to survive: the user typing while the command is
+ * in flight.
+ *
+ * ps2_read_kbd() hands back the first non-aux byte it finds, and 0xF4 and 0xFF
+ * used to be answered that way. A make code already in the output buffer was
+ * therefore read *as the answer*: the command was judged refused, the keystroke
+ * was gone with it, and for 0xF4 the loss was not one key. nd_input_init()
+ * records a refused 0xF4 as g_ps2_kbd_enable == 2 and skips the bring-up lamp
+ * sync, and kbd_led_flush() returns on its first line from then on - so the
+ * lock lamps disagreed with the decoder for the rest of the session (dark
+ * NumLock over a pad that types digits, CapsLock lamp off while the next letter
+ * comes out uppercase), and nothing ever asked again: the ladder only fires
+ * after ND_KBD_SILENT_POLLS empty passes, which a scanning keyboard never
+ * leaves.
+ *
+ * ps2_kbd_reply() is the reader that keeps the keystroke and waits for a real
+ * reply. Its old filter was "bit 7 set", which is also true of every break code
+ * (0x9E, 0x8A, ...), so a key *release* could still be taken for an answer. */
+static void test_ps2_kbd_answers(void) {
+  nd_event_t event;
+
+  /* 1. A make code in front of the 0xF4 ACK is neither the answer nor lost. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  mock_reply(0x1Eu, 0);          /* 'a', pressed as 0xF4 goes out */
+  CHECK(ps2_kbd_arm("test arm") == 1);
+  CHECK((g_raw_head + ND_RAW_QUEUE - g_raw_tail) % ND_RAW_QUEUE == 1u);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* 2. A break code is a key release, not a reply, even though bit 7 is set. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  {
+    UINT8 reply = 0u;
+
+    mock_reply(0x9Eu, 0);        /* 'a' released */
+    mock_reply(0xFAu, 0);        /* the real ACK, behind it */
+    CHECK(ps2_kbd_reply(&reply, PS2_TMO_CMD) == 1 && reply == 0xFAu);
+    mock_reply(0x9Eu, 0);
+    CHECK(ps2_kbd_arm("test arm") == 1);
+    CHECK((g_raw_head + ND_RAW_QUEUE - g_raw_tail) % ND_RAW_QUEUE >= 1u);
+  }
+  g_raw_head = 0;
+  g_raw_tail = 0;
+
+  /* 3. A keystroke in flight during bring-up no longer costs the lock lamps:
+   * the mock answers 0x1E just before it answers 0xF4. */
+  mock_reset();
+  ps2_lines_clear();
+  m_stray_before_f4 = 1;
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 1u);
+  CHECK(m_led == 0x02u);         /* the lamp sync ran after all */
+  CHECK(g_led_pending == 0u);
+  g_raw_head = 0;
+  g_raw_tail = 0;
+
+  /* 4. A 0xF4 whose ACK really was lost: nothing in the boot asks again, so the
+   * poll pass retries it, and the lamp sync bring-up skipped happens then. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  m_drop_kbd_ack = PS2_TRIES;    /* every bring-up attempt loses its ACK */
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 2u);
+  CHECK(m_led == 0xFFu);         /* no lamp write was attempted */
+  CHECK(g_led_pending == 0u);
+  CHECK(g_kbd_arm_wait == 0u);   /* the first retry is immediate */
+  m_drop_kbd_ack = 0;
+  nd_input_poll();
+  CHECK(g_ps2_kbd_enable == 1u);
+  CHECK(g_led_pending == 1u);
+  nd_input_poll();               /* the skipped sync, one pass later */
+  CHECK(m_led == 0x02u && g_led_pending == 0u && g_led_mask == 0x02u);
+
+  /* 5. A device that never answers is retried at a backing-off rate instead of
+   * on every pass - each attempt costs PS2_TRIES full timeouts. */
+  mock_reset();
+  ps2_lines_clear();
+  m_drop_kbd_ack = 1000;
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 2u);
+  {
+    UINT32 f4;
+
+    nd_input_poll();
+    CHECK(g_ps2_kbd_enable == 2u);
+    CHECK(g_kbd_arm_wait == ND_KBD_ARM_RETRY_POLLS);
+    f4 = m_f4;
+    nd_input_poll();
+    nd_input_poll();
+    CHECK(m_f4 == f4);           /* not one attempt per pass */
+
+    /* 6. While the device waits for a 0xED parameter no 0xF4 may go out: it
+     * would be latched as the lamp mask. */
+    g_kbd_param_pending = 1u;
+    g_kbd_arm_wait = 0u;
+    nd_input_poll();
+    CHECK(m_f4 == f4);
+    g_kbd_param_pending = 0u;
+  }
+  /* And the guard is not a one-way door: with the debt gone the retry resumes
+   * and lands as soon as the device answers. */
+  m_drop_kbd_ack = 0;
+  g_kbd_arm_wait = 0u;
+  g_num = 1;
+  g_caps = 0;
+  nd_input_poll();
+  CHECK(g_ps2_kbd_enable == 1u);
+  nd_input_poll();
+  CHECK(g_led_mask == 0x02u);
+  g_caps = 0;
+  g_num = 1;
+}
+
 static void test_input_arbitration(void) {
   nd_event_t event;
   UINT32 moves;
@@ -1190,6 +1320,7 @@ int main(void) {
   test_ps2_bringup();
   test_ps2_leds();
   test_ps2_led_parameter();
+  test_ps2_kbd_answers();
   test_input_arbitration();
   test_serial();
   test_e1000();
