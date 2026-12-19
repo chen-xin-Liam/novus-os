@@ -241,6 +241,14 @@ OPTIONAL_SHELL = (
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    # The GPT header carries a second checksum over the partition entry array,
+    # and gpt_read() only verified the first. A flipped byte in an unused slot
+    # became a partition with a random range, one in a used slot moved that
+    # partition, and a header naming an array past the end of the device
+    # returned the partitions that happened to fit - all as success. The
+    # installer's "never overwrite a damaged table" gate reads this function,
+    # so it could not see any of it.
+    "gpt-selftest.sh",
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
     "vfs-trunc-selftest.sh",
     "vfs-space-selftest.sh",
