@@ -495,7 +495,7 @@ fn html_to_text(src: &[u8]) -> usize {
                         let name = &src[i + 1..j];
                         let c: char = match name {
                             b"amp" => '&', b"lt" => '<', b"gt" => '>',
-                            b"quot" => '"', b"apos" => '\'', b"nbsp" => ' ',
+                            b"quot" => '"', b"apos" => '\'', b"nbsp" => '\u{00A0}',
                             _ => { j += 1; break; }
                         };
                         found = Some(c);

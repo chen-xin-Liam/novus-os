@@ -11,7 +11,13 @@
 //! 纯字节逻辑，宿主机用例 scripts/browser-html-selftest.rs 直接编译这份代码。
 
 /// 这些名字在正文里就是空白。
-const SPACES: [&[u8]; 4] = [b"nbsp", b"ensp", b"emsp", b"thinsp"];
+///
+/// `&nbsp;` 不在这里：它解成 U+00A0，而不是可折叠的空格。两者的区别在排版
+/// 阶段才看得出来——`&nbsp;` 不做换行点、不与相邻空白合并，正文里的
+/// `10&nbsp;km` 是一整个词，用 `&nbsp;&nbsp;&nbsp;&nbsp;` 缩进就是四个字符宽。
+/// 以前它和 `ensp/emsp/thinsp` 一起被折成一个空格，于是"25&nbsp;°C"在行尾
+/// 断成"25"和"°C"，手写的缩进全被吃掉。
+const SPACES: [&[u8]; 3] = [b"ensp", b"emsp", b"thinsp"];
 
 /// `(名字, 字符)`：真实页面里出现频率高、且不依赖字体的符号。
 const NAMED: [(&[u8], char); 60] = [
@@ -232,6 +238,11 @@ pub fn decode(name: &[u8]) -> Option<char> {
     }
     if name[0] == b'#' {
         return numeric(name);
+    }
+    /* 不换行空格（U+00A0）：宽度是字体自己的空白字形，折行器把它当普通字符，
+     * 于是它既不会成为断点，也不会和旁边的空格合并。 */
+    if eq(name, b"nbsp") {
+        return Some('\u{00A0}');
     }
     for s in SPACES {
         if eq(name, s) {

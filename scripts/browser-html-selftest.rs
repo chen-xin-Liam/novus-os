@@ -46,7 +46,13 @@ fn main() {
     r.is(b"gt", Some('>'));
     r.is(b"quot", Some('"'));
     r.is(b"apos", Some('\''));
-    r.is(b"nbsp", Some(' '));
+    /* `&nbsp;` 是 U+00A0，不是可折叠的空格：折行器拿它当普通字符，正文里的
+     * "10&nbsp;km" 才是一个整词，`&nbsp;&nbsp;&nbsp;&nbsp;` 才占四格宽度。
+     * 这三个名字仍然只是空白，两者不能混成一个。 */
+    r.is(b"nbsp", Some('\u{00A0}'));
+    r.is(b"ensp", Some(' '));
+    r.is(b"emsp", Some(' '));
+    r.is(b"thinsp", Some(' '));
 
     /* 新补的名字：页脚/条款/价格里最常见的那些。 */
     r.is(b"copy", Some('\u{00A9}'));
@@ -62,7 +68,6 @@ fn main() {
     r.is(b"euro", Some('\u{20AC}'));
     r.is(b"larr", Some('\u{2190}'));
     r.is(b"alpha", Some('\u{03B1}'));
-    r.is(b"ensp", Some(' '));
 
     /* Latin-1 的字母与符号：德语、法语、西班牙语、葡萄牙语、北欧站点把它们
      * 写成分号引用（"M&uuml;nchen"、"Fran&ccedil;ais"、"Espa&ntilde;a"、
