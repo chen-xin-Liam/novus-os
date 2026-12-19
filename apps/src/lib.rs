@@ -27,6 +27,7 @@ pub mod html_list;
 pub mod html_ua;
 pub mod html_rule;
 pub mod html_align;
+pub mod html_color;
 pub mod html_break;
 pub mod html_redirect;
 pub mod charset;

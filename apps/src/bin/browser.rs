@@ -665,17 +665,11 @@ fn trim_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/* CSS 颜色名。表在 `html_color` —— 这里只剩下 21 个名字是以前的事，
+ * `crimson`/`tomato`/`whitesmoke`/`gainsboro` 这些页面里真会写的名字
+ * 当时一律查不到，`parse_color()` 返回 None，那条声明被静默丢掉。 */
 fn named_color(name: &[u8]) -> Option<u32> {
-    let c: &[u8] = match name {
-        b"black" => b"000000", b"white" => b"FFFFFF", b"red" => b"FF0000",
-        b"green" => b"008000", b"blue" => b"0000FF", b"yellow" => b"FFFF00",
-        b"cyan" => b"00FFFF", b"aqua" => b"00FFFF", b"magenta" => b"FF00FF",
-        b"fuchsia" => b"FF00FF", b"gray" => b"808080", b"grey" => b"808080",
-        b"silver" => b"C0C0C0", b"orange" => b"FFA500", b"purple" => b"800080",
-        b"navy" => b"000080", b"teal" => b"008080", b"olive" => b"808000",
-        b"maroon" => b"800000", b"lime" => b"00FF00", _ => return None,
-    };
-    hex_color(c)
+    novus_apps::html_color::rgb(name)
 }
 
 fn hex_color(h: &[u8]) -> Option<u32> {
