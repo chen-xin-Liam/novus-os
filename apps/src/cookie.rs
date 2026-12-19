@@ -61,6 +61,14 @@ pub const PATH_MAX: usize = 64;
 /// 一个槽位，同一个名字在 `Cookie:` 头里出现两次。ASCII 字母在这里折成
 /// 小写（主机名只允许 ASCII，IDN 早在 ascii_host 里就成了 punycode）。
 fn canon_host(host: &[u8], out: &mut [u8]) -> usize {
+    /* `example.com.` 是 `example.com` 的绝对名（尾点是根标签，RFC 3986 3.2.2），
+     * 两者是同一台主机。以前按字节比，页面里写了一次带点的绝对名，同一个站点
+     * 的会话就分成了两份：带点那一跳一条 Cookie 都带不回去（登录看起来掉了），
+     * 不带点那一跳也读不到带点那次种下的东西。折掉尾点再比。 */
+    let mut host = host;
+    if host.len() > 1 && host[host.len() - 1] == b'.' {
+        host = &host[..host.len() - 1];
+    }
     let n = host.len().min(HOST_MAX - 1).min(out.len());
 
     for k in 0..n {
@@ -143,6 +151,27 @@ fn domain_matches(host: &[u8], req: &[u8]) -> bool {
     let at = req.len() - host.len();
 
     req[at - 1] == b'.' && &req[at..] == host
+}
+
+/// `host` 是不是 IP 字面量（IPv4 四段十进制，或含冒号的 IPv6）。
+///
+/// RFC 6265 5.3 第 5 步：请求主机本身是 IP 时，带 `Domain` 属性的整条拒绝。
+/// 这条不是形式主义——`domain_matches()` 只验后缀，`Domain=3.4` 在
+/// `1.2.3.4` 上完全合法（`3.4` 是它的标签边界的后缀），于是这条 Cookie
+/// 会被送给 `5.3.4`、`6.3.4` 之类毫不相干的主机；`Domain=2.3.4` 同理。
+fn is_ip_host(host: &[u8]) -> bool {
+    if host.contains(&b':') {
+        return true; /* IPv6 字面量 */
+    }
+    let mut parts = 0usize;
+
+    for seg in host.split(|c| *c == b'.') {
+        parts += 1;
+        if seg.is_empty() || seg.len() > 3 || !seg.iter().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    parts == 4
 }
 
 /// 请求路径去掉查询与片段：Cookie 的路径匹配只看 URI path（RFC 6265 5.1.4），
@@ -289,20 +318,50 @@ fn parse_http_date(v: &[u8]) -> Option<i64> {
         Some(i) => trim(&s[i + 1..]),
         None => s,
     };
-    let mut it = s.split(|c| *c == b' ' || *c == b'-').filter(|t| !t.is_empty());
-    let d = digits(it.next()?, 1, 2)?;
-    let m = month_of(it.next()?)?;
+    let mut it = s
+        .split(|c| *c == b' ' || *c == b'-')
+        .filter(|t| !t.is_empty())
+        .peekable();
+    /* asctime 形状（`Sun Nov  6 08:49:37 1994`，RFC 6265 5.1.1 要求认）没有
+     * 逗号，星期几只靠空格隔开：上面按逗号切就切不掉它，第一个令牌是
+     * `Sun`，`digits()` 直接判坏，整条 Expires 被当成没写——一条早已过去的
+     * 过期日期于是变成会话级 Cookie（退出登录删不掉东西）。而且 asctime 的
+     * 字段顺序是「月 日 时:分:秒 年」，跟 RFC 1123 的「日 月 年 时:分:秒」
+     * 正好换了头和尾：光扔掉星期几还不够，日月与年份的位置也得按形态走。 */
+    let mut asctime = false;
+
+    if let Some(first) = it.peek() {
+        if first.len() == 3
+            && first.iter().all(|c| c.is_ascii_alphabetic())
+            && month_of(first).is_none()
+        {
+            it.next();
+            asctime = true;
+        }
+    }
+    /* asctime 的字段顺序是「月 日 时 年」，其余形态是「日 月 年 时」。 */
+    let (d, m, yv, t) = if asctime {
+        let m = month_of(it.next()?)?;
+        let d = digits(it.next()?, 1, 2)?;
+        let t = it.next()?;
+        let yv = it.next()?;
+        (d, m, yv, t)
+    } else {
+        let d = digits(it.next()?, 1, 2)?;
+        let m = month_of(it.next()?)?;
+        let yv = it.next()?;
+        let t = it.next()?;
+        (d, m, yv, t)
+    };
     /* 年份认两位到四位（RFC 6265 5.1.1 的算法）：Netscape 时代的老站点还在发
      * `Expires=Sun, 06-Nov-94 08:49:37 GMT`，两位年份 70..=99 是 19xx、
      * 00..=69 是 20xx。以前只收四位，这类日期解析失败 → 整条 Expires 被当没
      * 写，Cookie 退化成会话级：老站"退出登录"发的 94 年（早过期）日期不但没
      * 删掉 sid，反而让它活到进程结束。一位数年份仍然判坏。 */
-    let yv = it.next()?;
     let mut y = digits(yv, 2, 4)?;
     if yv.len() == 2 {
         y += if y >= 70 { 1900 } else { 2000 };
     }
-    let t = it.next()?;
 
     if t.len() < 5 {
         return None;
@@ -482,7 +541,31 @@ impl Jar {
                 if !domain_matches(d, host) {
                     return false;
                 }
-                (d, false)
+                /* 两条不许"放宽到整个后缀"的情形（RFC 6265 5.3 第 4/5 步）：
+                 *
+                 *   * 单标签域（`Domain=com`、`Domain=.com`、`Domain=local`）。
+                 *     `evil.com` 上一条 `Domain=com` 通过了后缀校验，因为
+                 *     `com` 是它的标签边界后缀；存下来之后这条 Cookie 会被
+                 *     送给**每一个** .com 站点——任何能发 Set-Cookie 的页面
+                 *     都能给别人的站点塞一个会话键。真实的域至少有两个标签；
+                 *     公共后缀表这里没有，单标签已经是这条规则的最小实现。
+                 *   * IP 字面量主机（见 is_ip_host）：IP 没有"子域"这回事，
+                 *     `Domain=3.4` 在 `1.2.3.4` 上会把 Cookie 广播到所有
+                 *     `*.3.4`。
+                 *
+                 * 两种情况的正确落点都是 host-only：`Domain` 恰好等于请求
+                 * 主机本名时，host-only 的作用域和它一模一样（`localhost`
+                 * 这类内网单标签主机还靠这一步保住会话）；只是不再往下层
+                 * 扩。真正的放宽（`Domain=example.com` 之于 `www.example.com`）
+                 * 不受影响。 */
+                if is_ip_host(host) || !d.contains(&b'.') {
+                    if d != host {
+                        return false;
+                    }
+                    (host, true)
+                } else {
+                    (d, false)
+                }
             }
             _ => (host, true),
         };
