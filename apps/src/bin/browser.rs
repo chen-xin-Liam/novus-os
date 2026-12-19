@@ -665,79 +665,12 @@ fn trim_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/* CSS 颜色名。表在 `html_color` —— 这里只剩下 21 个名字是以前的事，
- * `crimson`/`tomato`/`whitesmoke`/`gainsboro` 这些页面里真会写的名字
- * 当时一律查不到，`parse_color()` 返回 None，那条声明被静默丢掉。 */
-fn named_color(name: &[u8]) -> Option<u32> {
-    novus_apps::html_color::rgb(name)
-}
-
-fn hex_color(h: &[u8]) -> Option<u32> {
-    if h.first() == Some(&b'#') { return hex_color(&h[1..]); }
-    let want = if h.len() == 3 { 3 } else if h.len() == 6 { 6 } else { return None };
-    let mut v = 0u32;
-    for &c in h {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
-        v = (v << 4) | d as u32;
-    }
-    if want == 3 {
-        let r = (v >> 8) & 0xF;
-        let g = (v >> 4) & 0xF;
-        let b = v & 0xF;
-        Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
-    } else {
-        Some(v)
-    }
-}
-
+/* 颜色值是 `html_css_color` 的事：颜色名表、`#rgb`/`#rrggbbaa`、`rgb()`、
+ * `hsl()`、`transparent` 都在那边。这里只留一个入口，`apply_decl()` 与
+ * 行内 style 都走它。以前这里的 `match` 只认 21 个名字、只认 3/6 位十六进制，
+ * 别的写法一律返回 `None`，整条 `color:`/`background-color:` 被静默丢掉。 */
 fn parse_color(v: &[u8]) -> Option<u32> {
-    let v = trim_ws(v);
-    if v.eq_ignore_ascii_case(b"transparent") {
-        return Some(0);
-    }
-    if v.starts_with(b"rgb") || v.starts_with(b"RGB") {
-        /* rgb(r,g,b) / rgba(r,g,b,a): extract the comma/space separated
-         * values between '(' and ')'. Supports "100%" (scaled 100% -> 255),
-         * percentages ("50%" -> 128, rounded half up) and decimal alpha
-         * (decimal point truncated, 0.5 -> 0 since the painter has no
-         * opacity yet - the alpha channel is dropped). */
-        let lparen = v.iter().position(|c| *c == b'(')?;
-        let rparen = lparen + v[lparen..].iter().position(|c| *c == b')')?;
-        let inside = &v[lparen + 1..rparen];
-        let mut parts = [0u8; 4];
-        let mut n = 0usize;
-        for tok in inside.split(|c| *c == b',' || *c == b'/' || c.is_ascii_whitespace()) {
-            if tok.is_empty() { continue; }
-            let is_pct = tok.last() == Some(&b'%');
-            let tok = if is_pct { &tok[..tok.len() - 1] } else { tok };
-            /* Truncate decimal point (e.g. "0.5" -> "0", "127.9%" -> "127")
-             * so the u16 parse never fails on decimal alpha or fractional
-             * channels that CSS Color Level 4 allows. */
-            let int_tok = if let Some(dot) = tok.iter().position(|c| *c == b'.') {
-                &tok[..dot]
-            } else { tok };
-            let val: u16 = core::str::from_utf8(int_tok).ok()?.parse::<u16>().ok()?;
-            let mapped = if is_pct {
-                /* "100%" -> 255, "0%" -> 0, "50%" -> 128 (round half up). */
-                let scaled = (val as u32).saturating_mul(255);
-                (((scaled + 50) / 100).min(255)) as u8
-            } else {
-                (val.min(255)) as u8
-            };
-            parts[n] = mapped;
-            n += 1;
-            if n >= 4 { break; }
-        }
-        if n >= 3 {
-            return Some(((parts[0] as u32) << 16) | ((parts[1] as u32) << 8) | (parts[2] as u32));
-        }
-    }
-    hex_color(v).or_else(|| named_color(v))
+    novus_apps::html_css_color::parse(v)
 }
 
 fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
