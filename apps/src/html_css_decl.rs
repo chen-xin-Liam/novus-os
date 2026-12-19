@@ -206,3 +206,48 @@ pub fn class_has(attr: &[u8], name: &[u8]) -> bool {
     }
     false
 }
+
+/// 规则表里一条选择器最多能放多少字节（与 `browser.rs` 的 `CssRule.sel`
+/// 同宽，两边都用这一个常量，免得再各写一个数）。
+pub const RULE_SEL_MAX: usize = 128;
+
+/// 一条选择器最多拆成几个记号：`div.content > ul.list li a` 是四个。
+///
+/// 这是 `browser.rs::split_selector` 记号表的深度。超过它的选择器拆不完，
+/// 最先被丢掉的恰好是**最内层**的几个记号，匹配结果会变成「拿祖先去对
+/// 元素」，也就是错的样式而不是没有样式——所以宁可整条不要。
+pub const RULE_SEL_TOKENS: usize = 16;
+
+/// 一条选择器能不能进规则表。
+///
+/// 三个条件：非空、长度放得下 `CssRule.sel`、记号数不超过记号表深度。
+///
+/// 历史上这里只在解析处写了一个 `sel.len() >= 32`，而 `CssRule.sel` 早已是
+/// 128 字节——两个数字各写一份、后者被改大时前者没跟上。结果是长度 32 字节
+/// 及以上的选择器**整条静默丢弃**：`div.content > ul.list li.item a`（37 字节）
+/// 这种完全正常的后代链写在 `<style>` 里等于没写，页面上一个像素都不变，
+/// 也没有任何日志。把两边钉到同一个常量上，顺便把「记号太多拆不完」也挡在
+/// 解析期，而不是让它变成一条会错误命中的规则。
+pub fn sel_fits(sel: &[u8]) -> bool {
+    if sel.is_empty() || sel.len() > RULE_SEL_MAX {
+        return false;
+    }
+    let mut tokens = 0usize;
+    let mut i = 0usize;
+    while i < sel.len() {
+        while i < sel.len() && (is_ws(sel[i]) || sel[i] == b'>') {
+            i += 1;
+        }
+        if i >= sel.len() {
+            break;
+        }
+        tokens += 1;
+        if tokens > RULE_SEL_TOKENS {
+            return false;
+        }
+        while i < sel.len() && !is_ws(sel[i]) && sel[i] != b'>' {
+            i += 1;
+        }
+    }
+    tokens != 0
+}

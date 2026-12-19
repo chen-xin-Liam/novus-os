@@ -204,7 +204,7 @@ struct CssStyle {
 
 #[derive(Clone, Copy)]
 struct CssRule {
-    sel: [u8; 128],
+    sel: [u8; html_css_decl::RULE_SEL_MAX],
     sel_len: u8,
     style: CssStyle,
 }
@@ -259,7 +259,7 @@ impl CssStyle {
 
 impl CssRule {
     const fn new() -> Self {
-        CssRule { sel: [0; 128], sel_len: 0, style: CssStyle::new() }
+        CssRule { sel: [0; html_css_decl::RULE_SEL_MAX], sel_len: 0, style: CssStyle::new() }
     }
 }
 
@@ -823,7 +823,11 @@ fn parse_css(src: &[u8]) {
         }
         for sel in selectors.split(|c| *c == b',') {
             let sel = trim_ws(sel);
-            if sel.is_empty() || sel.len() >= 32 { continue; }
+            /* 长度与记号数都按规则表自己的容量判（`RULE_SEL_MAX` /
+             * `RULE_SEL_TOKENS`）。这里以前写死 `sel.len() >= 32`，而
+             * `CssRule.sel` 已是 128 字节：32 字节以上的选择器整条静默丢掉，
+             * `div.content > ul.list li.item a` 这种正常写法在页面上毫无效果。 */
+            if !html_css_decl::sel_fits(sel) { continue; }
             unsafe {
                 let n = *core::ptr::addr_of!(NRULE);
                 if n >= RULE_CAP { break; }
