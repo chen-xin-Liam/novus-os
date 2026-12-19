@@ -432,30 +432,14 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
     if any_err { 2 } else { status }
 }
 
+/// `-name` / `-iname` matching is the shell's own glob matcher, so `find`
+/// accepts exactly the syntax the command line does (`*`, `?`, `[…]`,
+/// `[!…]`). It used to carry a second, byte-at-a-time copy of the matcher
+/// that knew nothing about bracket sets and stepped `?` over one byte, so
+/// `find . -name '*.rs'` and `ls *.rs` disagreed on names and `-name '?.txt'`
+/// never matched a Chinese file name.
 fn name_matches(name: &[u8], pattern: &[u8], insensitive: bool) -> bool {
-    let (mut i, mut p) = (0, 0);
-    let mut star = None;
-    let mut retry = 0;
-    while i < name.len() {
-        match pattern.get(p) {
-            Some(b'*') => {
-                star = Some(p);
-                retry = i;
-                p += 1;
-            }
-            Some(&byte) if byte == b'?' || fold(byte, insensitive) == fold(name[i], insensitive) => {
-                i += 1;
-                p += 1;
-            }
-            _ => {
-                let Some(star) = star else { return false; };
-                retry += 1;
-                i = retry;
-                p = star + 1;
-            }
-        }
-    }
-    pattern[p..].iter().all(|&byte| byte == b'*')
+    super::path::glob_match_ci(pattern, name, insensitive)
 }
 
 fn emit_path(path: &[u8], name: &[u8], pattern: &[u8], insensitive: bool, out: &mut dyn Sink) {

@@ -129,65 +129,199 @@ pub fn normalize(cwd: &[u8], input: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// True when `name` matches the glob `pattern` (`*` matches any run, `?`
-/// matches one codepoint). Literal bytes compare byte-wise (no locale
-/// rules), but a `?` never lands in the middle of a UTF-8 sequence.
+/// matches one codepoint, `[…]` matches one codepoint from a set). Literal
+/// bytes compare byte-wise (no locale rules), but a `?` never lands in the
+/// middle of a UTF-8 sequence.
 pub fn glob_match(pattern: &[u8], name: &[u8]) -> bool {
-    return glob_match_impl(pattern, name);
+    glob_match_ci(pattern, name, false)
+}
 
-    /// Next codepoint boundary after `i`.
-    fn step(n: &[u8], i: usize) -> usize {
-        let mut k = i + 1;
-        while k < n.len() && (n[k] & 0xC0) == 0x80 {
-            k += 1;
-        }
-        k
+/// `glob_match` with ASCII case folding, which is what `find -iname` needs.
+/// Folded comparisons stay byte-wise: folding a multi-byte sequence would
+/// need a Unicode case table the shell does not carry.
+pub fn glob_match_ci(pattern: &[u8], name: &[u8], insensitive: bool) -> bool {
+    glob_match_impl(pattern, name, insensitive)
+}
+
+/// Decode one UTF-8 scalar at `i`, returning it and the index just past it.
+/// A byte that is not a well-formed lead byte stands for itself, so a name
+/// holding invalid UTF-8 still advances one byte at a time instead of
+/// skipping into the next character.
+fn decode_scalar(n: &[u8], i: usize) -> (u32, usize) {
+    let b0 = n[i];
+    let len = if b0 < 0x80 {
+        1
+    } else if b0 & 0xE0 == 0xC0 {
+        2
+    } else if b0 & 0xF0 == 0xE0 {
+        3
+    } else if b0 & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    };
+    if len == 1 || i + len > n.len() {
+        return (b0 as u32, i + 1);
     }
+    let mut v = (b0 as u32) & (0x7F >> len);
+    let mut k = 1;
+    while k < len {
+        let b = n[i + k];
+        if b & 0xC0 != 0x80 {
+            return (b0 as u32, i + 1);
+        }
+        v = (v << 6) | (b as u32 & 0x3F);
+        k += 1;
+    }
+    (v, i + len)
+}
 
-    fn glob_match_impl(p: &[u8], n: &[u8]) -> bool {
-        let mut pi = 0;
-        let mut ni = 0;
-        while pi < p.len() {
-            match p[pi] {
-                b'*' => {
-                    // Collapse runs of '*'.
-                    while pi + 1 < p.len() && p[pi + 1] == b'*' {
-                        pi += 1;
+/// ASCII case folding for one scalar; everything else passes through.
+fn fold_scalar(c: u32) -> u32 {
+    if (b'A' as u32..=b'Z' as u32).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn lit_eq(a: u8, b: u8, insensitive: bool) -> bool {
+    if insensitive {
+        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Upper bound on the ranges one `[…]` set may carry. A set is matched
+/// straight out of this array, so the shell needs no allocator; a pattern
+/// with more ranges loses the extra ones, which only makes the set narrower.
+const CLASS_RANGES: usize = 16;
+
+/// Parse the bracket set starting at `start` (which holds `b'['`).
+///
+/// Returns `(negated, ranges, count, index past ']')`, or `None` when the set
+/// is not closed before the end of the pattern - POSIX says an unterminated
+/// `[` is an ordinary character, and so does every shell.
+fn parse_set(p: &[u8], start: usize, insensitive: bool) -> Option<(bool, [(u32, u32); CLASS_RANGES], usize, usize)> {
+    let mut i = start + 1;
+    let mut negated = false;
+    if i < p.len() && (p[i] == b'!' || p[i] == b'^') {
+        negated = true;
+        i += 1;
+    }
+    let mut ranges = [(0u32, 0u32); CLASS_RANGES];
+    let mut count = 0usize;
+    let mut first = true;
+    while i < p.len() {
+        // A ']' closes the set, except when it is the first member - that is
+        // how a set matches a literal ']'.
+        if p[i] == b']' && !first {
+            return Some((negated, ranges, count, i + 1));
+        }
+        let (mut lo, next) = decode_scalar(p, i);
+        i = next;
+        let mut hi = lo;
+        if i + 1 < p.len() && p[i] == b'-' && p[i + 1] != b']' {
+            i += 1;
+            let (v, after) = decode_scalar(p, i);
+            hi = v;
+            i = after;
+        }
+        if hi < lo {
+            core::mem::swap(&mut lo, &mut hi);
+        }
+        if insensitive {
+            lo = fold_scalar(lo);
+            hi = fold_scalar(hi);
+        }
+        if count < CLASS_RANGES {
+            ranges[count] = (lo, hi);
+            count += 1;
+        }
+        first = false;
+    }
+    None
+}
+
+fn set_contains(ranges: &[(u32, u32)], count: usize, c: u32, negated: bool) -> bool {
+    let mut hit = false;
+    let mut k = 0;
+    while k < count {
+        if c >= ranges[k].0 && c <= ranges[k].1 {
+            hit = true;
+            break;
+        }
+        k += 1;
+    }
+    hit != negated
+}
+
+fn glob_match_impl(p: &[u8], n: &[u8], insensitive: bool) -> bool {
+    let mut pi = 0;
+    let mut ni = 0;
+    while pi < p.len() {
+        match p[pi] {
+            b'*' => {
+                // Collapse runs of '*'.
+                while pi + 1 < p.len() && p[pi + 1] == b'*' {
+                    pi += 1;
+                }
+                if pi + 1 == p.len() {
+                    return true; // trailing '*' matches the rest
+                }
+                // Try every codepoint alignment for the remainder.
+                let tail = &p[pi + 1..];
+                let mut k = ni;
+                loop {
+                    if glob_match_impl(tail, &n[k..], insensitive) {
+                        return true;
                     }
-                    if pi + 1 == p.len() {
-                        return true; // trailing '*' matches the rest
+                    if k == n.len() {
+                        break;
                     }
-                    // Try every codepoint alignment for the remainder.
-                    let tail = &p[pi + 1..];
-                    let mut k = ni;
-                    while k <= n.len() {
-                        if glob_match_impl(tail, &n[k..]) {
-                            return true;
-                        }
-                        if k == n.len() {
-                            break;
-                        }
-                        k = step(n, k);
-                    }
+                    k = decode_scalar(n, k).1;
+                }
+                return false;
+            }
+            b'?' => {
+                if ni >= n.len() {
                     return false;
                 }
-                b'?' => {
+                pi += 1;
+                ni = decode_scalar(n, ni).1;
+            }
+            b'[' => match parse_set(p, pi, insensitive) {
+                Some((negated, ranges, count, next)) => {
                     if ni >= n.len() {
                         return false;
                     }
-                    pi += 1;
-                    ni = step(n, ni);
+                    let (c, after) = decode_scalar(n, ni);
+                    if !set_contains(&ranges[..], count, c, negated) {
+                        return false;
+                    }
+                    pi = next;
+                    ni = after;
                 }
-                other => {
-                    if ni >= n.len() || n[ni] != other {
+                // Unterminated set: '[' is just a character.
+                None => {
+                    if ni >= n.len() || !lit_eq(n[ni], p[pi], insensitive) {
                         return false;
                     }
                     pi += 1;
                     ni += 1;
                 }
+            },
+            other => {
+                if ni >= n.len() || !lit_eq(n[ni], other, insensitive) {
+                    return false;
+                }
+                pi += 1;
+                ni += 1;
             }
         }
-        ni == n.len()
     }
+    ni == n.len()
 }
 
 /// Split `path` into `(dir, name)` at the last `/`. For a path with no

@@ -264,6 +264,7 @@ OPTIONAL_SHELL = (
     "nuspy-parse-selftest.sh",
     "nuspy-exec-selftest.sh",
     "browser-url-selftest.sh",
+    "shell-glob-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
