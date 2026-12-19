@@ -1406,7 +1406,13 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
       win_minimize(w);
     }
     if (g_focus == (int)(w - g_wins) && w->state == 1u) {
-      focus_set(-1);
+      /* Minimizing is not closing: the window is still there, still holds its
+       * pixels, and the reader expects to come back to it. The keyboard,
+       * though, has to go somewhere it can be used, and the old answer was
+       * "the desktop" - so a minimized window in front of a terminal left
+       * every key in nd_demo_dispatch until the terminal was clicked. Hand it
+       * to the same heir a closed window would give it to. */
+      focus_set(focus_heir((int)(w - g_wins)));
     }
   } else if (mode == 2u) {
     if (w->state == 2u) {
@@ -2162,7 +2168,9 @@ void nwm_window_command(UINT32 id, UINT32 op) {
   case 1u: /* minimize */
     win_minimize(w);
     if (g_focus == (int)(w - g_wins)) {
-      focus_set(-1);
+      /* Same rule as the REQ_MINIMIZE path: the keyboard goes to the window
+       * below, not to the desktop. */
+      focus_set(focus_heir((int)(w - g_wins)));
     }
     break;
   case 2u: /* maximize / restore toggle */
@@ -3546,12 +3554,24 @@ int nwm_selftest(void) {
                      "focus transfers weight");
       fake_msg(&m, NWM_REQ_MINIMIZE, back->pid, &b, 4);
       handle_request(&m);
-      pass &= expect(!back->foreground && back->slice == 4u && g_focus == -1,
-                     "minimize restores background slice");
+      /* The keyboard must land on the window that is still on screen (a),
+       * not on the desktop: minimizing the front window and then typing went
+       * to nd_demo_dispatch until the window below was clicked. */
+      pass &= expect(!back->foreground && back->slice == 4u &&
+                         win_get(b)->state == 1u && g_focus == win_index(a),
+                     "minimize hands the keyboard to the window below");
       fake_msg(&m, NWM_REQ_FOCUS, back->pid, &b, 4);
       handle_request(&m);
       pass &= expect(win_get(b)->state == 0u && back->foreground,
                      "focus restores minimized window");
+      /* Same rule through the shell's title-bar menu, which goes through
+       * nwm_window_command() instead of a REQ_MINIMIZE. */
+      nwm_window_command(b, 1u);
+      pass &= expect(win_get(b)->state == 1u && g_focus == win_index(a),
+                     "menu minimize also hands the keyboard over");
+      nwm_window_command(b, 0u);
+      pass &= expect(win_get(b)->state == 0u && g_focus == win_index(b),
+                     "menu restore takes it back");
       focus_set(-1);
       win_get(a)->owner = 0xF001ull;
       win_get(b)->owner = 0xF002ull;
