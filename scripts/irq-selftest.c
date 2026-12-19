@@ -732,6 +732,48 @@ static void test_ps2_bringup(void) {
   CHECK(m_f4 == 3u);          /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
   m_aux_period = 0;
 
+  /* 9b. The budget is per wedge, not per boot. A keyboard rescued by a real
+   * keystroke never reaches the 0xEE probe: the byte zeroes the silence
+   * counter in the same pass, the watchdog returns at its first line, and
+   * g_kbd_ladder_used stayed 1 forever. Every later wedge then kept its rung
+   * spent, so a long session that wedged three times was left with nothing but
+   * the 18000-tick slow re-arm - the open field report "the keyboard never
+   * comes back until I restart". A decoded key is the same proof of life the
+   * echo is, so it refunds the ladder. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_ee = 0;
+  m_f4 = 0;
+  m_kbd_dead = 1;                 /* wedge one */
+  ps2_poll_ticks(ND_KBD_GRACE_TICKS + ND_KBD_SILENT_POLLS + 20u);
+  CHECK(g_kbd_repairs == 1u);
+  CHECK(g_kbd_ladder_used == 1u);
+
+  /* A reply is not a key: 0xFA sitting in the buffer must not refund anything,
+   * or any stray ACK would hand the ladder an unbounded budget. */
+  mock_reply(0xFAu, 0);
+  nd_input_poll();
+  CHECK(g_kbd_ladder_used == 1u && g_kbd_repairs == 1u);
+
+  /* The wedge clears and a real key gets through: budget back to full. */
+  m_kbd_dead = 0;
+  mock_reply(0x1Eu, 0);           /* 'a' make code */
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  CHECK(g_kbd_ladder_used == 0u);
+  CHECK(g_kbd_repairs == 0u);
+  CHECK(g_kbd_next_retry == 0u);  /* no leftover slow-re-arm interval */
+
+  /* The next wedge starts from rung one again instead of inheriting the spent
+   * ladder. */
+  m_kbd_dead = 1;
+  m_f4 = 0;
+  m_ee = 0;
+  ps2_poll_ticks(ND_KBD_SILENT_POLLS + 60u);
+  CHECK(g_kbd_repairs == 1u);
+  CHECK(m_f4 == 3u);              /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
+
   /* 10. The controller's answer to 0x20 must not be read from the keyboard.
    * Rung three of the ladder runs immediately behind a 0xFF reset and a failed
    * 0xF4, so a 0xFA or the slow BAT 0xAA can still be sitting in the shared

@@ -348,7 +348,7 @@ static UINT32 g_kbd_resets;   /* device resets (0xFF) since bring-up */
 static UINT32 g_kbd_reinits;  /* controller config rewrites since bring-up */
 static UINT32 g_kbd_slow_retries; /* slow re-arms after the ladder ran out */
 static UINT8  g_kbd_gaveup;   /* the deep ladder is spent; slow re-arms remain */
-static UINT8  g_kbd_ladder_used; /* a rung ran since the last 0xEE answer */
+static UINT8  g_kbd_ladder_used; /* a rung ran since the last proof of life */
 static UINT64 g_kbd_next_retry; /* sched tick before which no rung may run */
 /* Keystrokes rescued out of the output buffer by ps2_flush_keep(): a repair
  * rung can run while the user is typing, and the old flush threw those make
@@ -1913,6 +1913,34 @@ static UINT32 g_diag_key_pushes;
 static UINT32 g_key_push_tick;
 static UINT32 g_kbd_swallow_log;
 
+/* 两条独立的证据都能说明键盘是活的：0xEE 探测被回答，或者解码器真的产出了一个
+ * 键。阶梯预算的本意只是「没有键盘的机器不要整场会话反复重试」，而一台能应答、
+ * 能打字的键盘不是那种机器，所以预算按「一次卡死」而不是「一次开机」计。
+ *
+ * 只在探测里归还预算是不够的，这也是现场「用久了键盘彻底不来」的根因：真实按键
+ * 恢复键盘时，静默计数在同一遍轮询里先被清零，看门狗因此再也不会走到 0xEE 探测，
+ * `g_kbd_ladder_used` 就一直挂着 1。后果有两条：每次卡死都永久吃掉一级阶梯（三次
+ * 之后深阶梯耗尽，只剩 18000 tick 的慢速重挂，从屏幕看就是「键盘再也不会回来，
+ * 只能重启」）；同时 poll 路径里那条「0xF4 没被确认就重发」的修复被 `ladder_used`
+ * 挡住，掩盖灯整场不再亮。
+ *
+ * 重置 `g_kbd_next_retry`：那个长间隔是「阶梯已耗尽」的判决，不是对一台刚说过话
+ * 的键盘的速率限制；下一段静默窗口结束后应当能立刻重新爬阶梯。 */
+static void kbd_budget_refund(const char *why) {
+  if (g_kbd_ladder_used == 0u && g_kbd_gaveup == 0u) {
+    return;
+  }
+  g_kbd_ladder_used = 0u;
+  g_kbd_gaveup = 0u;
+  g_kbd_repairs = 0u;
+  g_kbd_resets = 0u;
+  g_kbd_reinits = 0u;
+  g_kbd_next_retry = 0u;
+  kputs("[PS2] keyboard ");
+  kputs(why);
+  kputs("; repair budget restored\n");
+}
+
 static void push_key(UINT32 key) {
   UINT8 mods = (UINT8)((g_shift ? ND_MOD_SHIFT : 0u) |
                        (g_ctrl ? ND_MOD_CTRL : 0u) |
@@ -1920,6 +1948,10 @@ static void push_key(UINT32 key) {
 
   g_diag_key_pushes++;
   g_key_push_tick = (UINT32)sched_ticks();
+  /* 一个解码出来的键就是键盘活着且正在送字节的硬证据，和 0xEE 的回答等价；
+   * 只在探测里归还预算会让真实按键恢复后的会话继续背着已花掉的阶梯。
+   * 阶梯没动过时这次调用立即返回，所以每个键都不会多打一行日志。 */
+  kbd_budget_refund("delivered a key");
   nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, key, mods);
 }
 
@@ -2887,14 +2919,7 @@ static void nd_kbd_watchdog_body(void) {
   }
   state = ps2_kbd_alive();
   if (state == ND_KBD_ALIVE) {
-    if (g_kbd_ladder_used != 0u) {
-      g_kbd_ladder_used = 0u;
-      g_kbd_gaveup = 0u;
-      g_kbd_repairs = 0u;
-      g_kbd_resets = 0u;
-      g_kbd_reinits = 0u;
-      kputs("[PS2] keyboard answered again; repair budget restored\n");
-    }
+    kbd_budget_refund("answered again");
     irq_restore(flags);
     return;
   }
