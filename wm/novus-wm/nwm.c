@@ -174,6 +174,13 @@ static INT32     g_drag_y0;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
+/* Live edge resize (see frame_edge()): the window being dragged by an edge,
+ * which edges, its geometry when the press landed, and where the press was. */
+static int       g_rsz = -1;
+static UINT8     g_rsz_edge;
+static nd_rect_t g_rsz_rect;
+static INT32     g_rsz_x0;
+static INT32     g_rsz_y0;
 static nd_damage_t g_damage;
 /* Set by nwm_repaint_all(): the next tick composes the whole screen instead of
  * the damage rectangles, because something other than the WM last touched the
@@ -1315,6 +1322,9 @@ static void req_destroy(const ipc_msg_t *m) {
   if (g_drag == (int)(w - g_wins)) {
     g_drag = -1;
   }
+  if (g_rsz == (int)(w - g_wins)) {
+    g_rsz = -1;
+  }
   if (g_capture == (int)(w - g_wins)) {
     g_capture = -1;
   }
@@ -2419,6 +2429,98 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
   return 0;
 }
 
+/* ---- edge resize --------------------------------------------------------
+ *
+ * A window could only change size through the maximize/restore button or by
+ * asking for a new size itself: nothing on the frame reacted to a drag, so
+ * "pull the corner out to see more" - the first thing anyone tries on a
+ * window - did nothing at all. A small band inside three edges now starts a
+ * resize.
+ *
+ * The top edge is deliberately not one of them: it belongs to the caption,
+ * where a press starts a move, and the caption buttons sit flush in the
+ * top-right corner, so a grip along the top would steal both. The band is
+ * a few pixels (scaled) and only exists on a normal window - a maximized one
+ * has no frame to pull, and a minimized one has none on screen.
+ */
+#define NWM_GRIP_PX 6
+#define NWM_EDGE_L  0x1u
+#define NWM_EDGE_R  0x2u
+#define NWM_EDGE_B  0x4u
+
+/* Which frame edges the point is on, 0 when it is client area or caption. */
+static UINT8 frame_edge(const nwm_window_t *w, INT32 x, INT32 y) {
+  INT32 g = ng_ui_px(NWM_GRIP_PX);
+  UINT8 e = 0u;
+
+  if (w->used == 0u || w->state != 0u) {
+    return 0u;
+  }
+  if (!nd_rect_contains(w->rect, x, y)) {
+    return 0u;
+  }
+  if (y < w->rect.y + NWM_TITLE_H) {
+    return 0u; /* the caption owns the top band */
+  }
+  if (x < w->rect.x + g) {
+    e |= NWM_EDGE_L;
+  }
+  if (x >= w->rect.x + w->rect.w - g) {
+    e |= NWM_EDGE_R;
+  }
+  if (y >= w->rect.y + w->rect.h - g) {
+    e |= NWM_EDGE_B;
+  }
+  return e;
+}
+
+/* Frame geometry for a drag on `edge` that travelled (dx,dy) since the press.
+ * The pressed edge follows the pointer, the opposite one stays where it was,
+ * and the minimum size is honoured by pushing the pressed edge back instead
+ * of letting it cross the anchor. */
+static nd_rect_t resize_geometry(nd_rect_t base, UINT8 edge, INT32 dx, INT32 dy) {
+  nd_surface_t *s = screen();
+  INT32         sw = (s != 0) ? s->w : 1024;
+  INT32         sh = (s != 0) ? s->h : 768;
+  INT32         work_h = sh - ng_ui_px(NWM_BAR_H);
+  nd_rect_t     r = base;
+
+  if (work_h < NWM_MIN_H) {
+    work_h = NWM_MIN_H;
+  }
+  if ((edge & NWM_EDGE_L) != 0u) {
+    r.x = base.x + dx;
+    r.w = base.w - dx;
+    if (r.w < NWM_MIN_W) {
+      r.x = base.x + base.w - NWM_MIN_W;
+      r.w = NWM_MIN_W;
+    }
+    if (r.x < 0) {
+      r.w += r.x; /* the right edge does not move past the screen */
+      r.x = 0;
+    }
+  }
+  if ((edge & NWM_EDGE_R) != 0u) {
+    r.w = base.w + dx;
+    if (r.w < NWM_MIN_W) {
+      r.w = NWM_MIN_W;
+    }
+    if (r.x + r.w > sw) {
+      r.w = sw - r.x;
+    }
+  }
+  if ((edge & NWM_EDGE_B) != 0u) {
+    r.h = base.h + dy;
+    if (r.h < NWM_MIN_H) {
+      r.h = NWM_MIN_H;
+    }
+    if (r.y + r.h > work_h) {
+      r.h = work_h - r.y;
+    }
+  }
+  return r;
+}
+
 /* Any press that is not half of a caption pair forgets the sequence, so a
  * click on the desk (or on a client area, or on a caption button) followed
  * by a press on the title is never read as a double click. */
@@ -2571,6 +2673,21 @@ static void route(const nd_event_t *ev) {
   switch (ev->type) {
   case ND_EV_MOUSE_MOVE:
     nd_cursor_set(ev->x, ev->y);
+    if (g_rsz >= 0) {
+      if (g_wins[g_rsz].used) {
+        nwm_window_t *w = &g_wins[g_rsz];
+        nd_rect_t     old = w->rect;
+        nd_rect_t     nr = resize_geometry(g_rsz_rect, g_rsz_edge,
+                                           ev->x - g_rsz_x0, ev->y - g_rsz_y0);
+
+        if (nr.x != old.x || nr.y != old.y || nr.w != old.w || nr.h != old.h) {
+          damage_frame(old);
+          w->rect = nr;
+          damage_frame(nr);
+        }
+      }
+      break; /* the client sees no move while its frame is being pulled */
+    }
     if (g_drag >= 0 && g_wins[g_drag].used) {
       nwm_window_t *w = &g_wins[g_drag];
 
@@ -2633,6 +2750,23 @@ static void route(const nd_event_t *ev) {
     focus_set(idx);
     damage_frame(g_wins[idx].rect);
     g_swallow_up = 0u;
+    /* A press on the frame edge starts a resize, not a client press. It is
+     * taken before the caption test: the side bands run down past the title
+     * band, and a press there must not raise the "click vs move" question. */
+    if ((ev->button & ND_BUTTON_LEFT) != 0u) {
+      UINT8 edge = frame_edge(&g_wins[idx], ev->x, ev->y);
+
+      if (edge != 0u) {
+        caption_click_forget();
+        g_capture = idx;
+        g_rsz = idx;
+        g_rsz_edge = edge;
+        g_rsz_rect = g_wins[idx].rect;
+        g_rsz_x0 = ev->x;
+        g_rsz_y0 = ev->y;
+        break;
+      }
+    }
     if (ev->y < g_wins[idx].rect.y + NWM_TITLE_H) {
       UINT8 b;
 
@@ -2732,6 +2866,23 @@ static void route(const nd_event_t *ev) {
       /* The paired press closed / maximized / minimized a window: the
        * release must not reach the desktop behind it. */
       g_swallow_up = 0u;
+      g_capture = -1;
+      break;
+    }
+    if (g_rsz >= 0) {
+      /* The release that ends an edge drag belongs to the WM: the client
+       * never saw the press, so it must not see a press-less release. */
+      if (g_wins[g_rsz].used) {
+        nwm_window_t *w = &g_wins[g_rsz];
+
+        damage_frame(w->rect);
+        if (w->rect.w != g_rsz_rect.w || w->rect.h != g_rsz_rect.h) {
+          /* One notification, on release. Telling the client on every
+           * pointer sample made it reflow a whole page per pixel of drag. */
+          notify_client_size(w);
+        }
+      }
+      g_rsz = -1;
       g_capture = -1;
       break;
     }
@@ -3460,6 +3611,7 @@ static void shutdown_advance(void) {
     g_focus = -1;
     g_focus_stash = -1;
     g_drag = -1;
+    g_rsz = -1;
     g_capture = -1;
     compose_shutdown_frame(0u);
     g_sh_phase = NWM_SH_PHASE_DOCK;
@@ -3508,6 +3660,7 @@ void nwm_init(void) {
   g_focus = -1;
   g_focus_stash = -1;
   g_drag = -1;
+  g_rsz = -1;
   g_capture = -1;
   nd_damage_reset(&g_damage);
   g_requests = 0;
@@ -3802,6 +3955,65 @@ int nwm_selftest(void) {
     pass &= expect(win_get(a) != 0 && win_get(a)->rect.w == NWM_MIN_W &&
                        win_get(a)->rect.h == NWM_MIN_H,
                    "minimum size");
+  }
+
+  /* Edge resize: the pressed edge follows the pointer, the opposite one stays
+   * put, and the minimum size pushes the pressed edge back instead of letting
+   * it cross the anchor. The grip only exists on a normal window and only on
+   * the three free sides - the caption owns the top band and its buttons. */
+  {
+    nd_rect_t     base;
+    nd_rect_t     r;
+    nwm_resize_t  rs;
+    nwm_window_t *w = win_get(a);
+
+    /* Give A a normal body first: it was left at the minimum size above, and
+     * the point of these cases is arithmetic on a frame that can shrink. The
+     * geometry is read back from the window rather than written as constants,
+     * so the compiler cannot fold the comparisons away and the assertions
+     * really run. */
+    memset(&rs, 0, sizeof(rs));
+    rs.win = a;
+    rs.w = 400;
+    rs.h = 300;
+    fake_msg(&m, NWM_REQ_RESIZE, 0xF001ull, &rs, sizeof(rs));
+    handle_request(&m);
+    base = (w != 0) ? w->rect : nd_rect(200, 200, 400, 300);
+
+    r = resize_geometry(base, NWM_EDGE_R, 60, 0);
+    pass &= expect(r.w == base.w + 60 && r.x == base.x && r.h == base.h,
+                   "dragging the right edge widens the frame");
+    r = resize_geometry(base, NWM_EDGE_L, 60, 0);
+    pass &= expect(r.x == base.x + 60 && r.w == base.w - 60 &&
+                       r.x + r.w == base.x + base.w,
+                   "dragging the left edge keeps the right one still");
+    r = resize_geometry(base, NWM_EDGE_L, base.w + 100, 0);
+    pass &= expect(r.w == NWM_MIN_W && r.x + r.w == base.x + base.w,
+                   "the left edge stops at the minimum width");
+    r = resize_geometry(base, (UINT8)(NWM_EDGE_L | NWM_EDGE_B), 40, 50);
+    pass &= expect(r.x == base.x + 40 && r.w == base.w - 40 &&
+                       r.h == base.h + 50,
+                   "a corner drag moves both edges it grabbed");
+    r = resize_geometry(base, NWM_EDGE_B, 0, -(base.h + 100));
+    pass &= expect(r.h == NWM_MIN_H,
+                   "the bottom edge stops at the minimum height");
+    if (w != 0) {
+      w->state = 0u;
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2,
+                                w->rect.y + w->rect.h - 3) ==
+                         (UINT8)(NWM_EDGE_R | NWM_EDGE_B),
+                     "the bottom-right corner is a resize grip");
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2, w->rect.y + 4) == 0u,
+                     "the caption keeps its edges for the move");
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w / 2,
+                                w->rect.y + w->rect.h / 2) == 0u,
+                     "the client area is not a grip");
+      w->state = 2u;
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2,
+                                w->rect.y + w->rect.h - 3) == 0u,
+                     "a maximized frame has nothing to pull");
+      w->state = 0u;
+    }
   }
 
   /* Ownership: a third process may not steer A. */
