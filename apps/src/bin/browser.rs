@@ -244,6 +244,10 @@ static mut NID: usize = 0;
 static mut JS_VARS: [JsVar; JS_VAR_MAX] = [JsVar::new(); JS_VAR_MAX];
 static mut NJVAR: usize = 0;
 static mut PAGE_TLEN: usize = 0;
+/* 页面画布色：`body`/`html` 上写过 `background`（或 `background-color`）时
+ * 记在这里，`draw()` 用它铺满地址栏与状态条之间的区域。0 = 没写过，沿用
+ * 主题背景。每次装载新页面清零（见 `css_reset`）。 */
+static mut PAGE_BG: u32 = 0;
 
 impl CssStyle {
     const fn new() -> Self {
@@ -765,6 +769,7 @@ fn css_reset() {
         *core::ptr::addr_of_mut!(NID) = 0;
         *core::ptr::addr_of_mut!(NJVAR) = 0;
         *core::ptr::addr_of_mut!(PAGE_TLEN) = 0;
+        *core::ptr::addr_of_mut!(PAGE_BG) = 0;
         STYLES[0] = CssStyle::new();
     }
 }
@@ -1175,13 +1180,19 @@ struct OpenEl {
      * 算一次，子元素一位读出——它比 `hidden` 多一条：子元素写 `visibility:
      * visible` 就能从隐藏的父块里露出来。 */
     invisible: bool,
+    /* 这个元素入栈时算出来的样式号。子元素算自己的样式时要从这里取继承
+     * 属性（`color`、`font-weight`、`font-style`、`text-align`）——CSS 里
+     * 这四条是继承属性，父元素写了子元素就该照着来。以前每条元素都从零
+     * 开始算，`<body style="color:#eee"><p>正文</p></body>` 里的正文拿不到
+     * 那个颜色，回到主题默认色。 */
+    sid: u8,
 }
 
 impl OpenEl {
     const fn new() -> Self {
         OpenEl { tag: [0; 16], tag_len: 0, class: [0; CLASS_MAX], class_len: 0,
                  id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0,
-                 hidden: false, invisible: false }
+                 hidden: false, invisible: false, sid: 0 }
     }
 }
 
@@ -1365,6 +1376,42 @@ fn effective_style(apply: bool) -> u8 {
             let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
             if p.invisible {
                 st.invisible = true;
+            }
+        }
+        /* 继承属性：`color`、`font-weight`、`font-style`、`text-align` 在 CSS 里
+         * 都是由父元素传给子元素的，只有自己写过才覆盖。以前每条元素都从零
+         * 开始算，于是 `<body style="color:#ddd"><p>正文</p></body>` 里的正文
+         * 拿不到那个颜色：整页按主题默认色画，作者写的配色只有直接挂在 body
+         * 上的那几个字生效。`body { color: … }` + `p { … }` 是最常见的写法，
+         * 这一条不修，站点自带的配色几乎全部失灵。
+         * 父元素的样式号在它入栈时已经算好（`OpenEl.sid`），这里直接读，
+         * 不必把整条栈的规则再跑一遍。 */
+        if depth >= 2 {
+            let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+            let ps = style_of(p.sid);
+            if st.color == 0 {
+                st.color = ps.color;
+            }
+            if !st.bold {
+                st.bold = ps.bold;
+            }
+            if !st.italic {
+                st.italic = ps.italic;
+            }
+            if st.align == html_align::UNSET {
+                st.align = ps.align;
+            }
+        }
+        /* 页面画布：`body`/`html` 上的 `background` 不是「某个元素的底色」，
+         * 而是整张画布的颜色——真浏览器把它铺满视口。以前这里只把它当成
+         * 文字背后的底色块，于是 `body { background: #fff }` 的页面依旧是
+         * 深色背景，配合作者写的前景色常常整页字看不清。记下来交给 `draw()`
+         * 铺满正文区。 */
+        if depth > 0 && st.bg != 0 {
+            let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
+            let tag = &e.tag[..e.tag_len as usize];
+            if tag_is(tag, b"body") || tag_is(tag, b"html") {
+                *core::ptr::addr_of_mut!(PAGE_BG) = st.bg;
             }
         }
         /* `deco_set` / `vis_set` 只服务于层叠，画的时候没人读它们。留着会让
@@ -1737,7 +1784,7 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
         } else if li.is_some() {
             ui::accent()
         } else {
-            ui::text()
+            default_fg()
         };
         if gaps > 0 {
             x = paint_spread(w, x, by, color, piece, st.italic,
@@ -2116,6 +2163,9 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                             let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth - 1);
                             e.hidden = style_of(sid).hidden;
                             e.invisible = style_of(sid).invisible;
+                            /* 子元素要从这里取继承属性（color / bold / italic /
+                             * text-align）。只存样式号，不复制字段。 */
+                            e.sid = sid;
                         }
                     }
                 } else if !is_close {
@@ -3954,9 +4004,31 @@ fn draw_status(w: &mut wm::Win, p: &Page) {
     }
 }
 
+fn default_fg() -> u32 {
+    let bg = unsafe { *core::ptr::addr_of!(PAGE_BG) };
+    /* 浅画布配深字，深画布沿用界面主题的前景色。判据在 html_css_color 里
+     * （宿主机用例直接驱动那份），这里只决定用哪个值。 */
+    if bg != 0 && novus_apps::html_css_color::is_light(bg) {
+        return 0x1A1A1A;
+    }
+    ui::text()
+}
+
 fn draw(w: &mut wm::Win, p: &Page) {
     w.clear();
     w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
+    /* 页面画布：地址栏与状态条之间铺 `body`/`html` 的背景色。这条必须画在
+     * 工具栏之前、正文之前——工具栏与状态条自己带底色，正文画在画布上。
+     * 没有这一层，`body { background: #fff }` 的站点依旧是深色背景，作者写的
+     * 深色前景字整页看不清（浅色画布 + 浅色字）。 */
+    let page_bg = unsafe { *core::ptr::addr_of!(PAGE_BG) };
+    if page_bg != 0 {
+        let top = bar_h();
+        let bottom = ui::ch() - ui::px(STATUS_H);
+        if bottom > top {
+            w.fill(0, top, ui::cw(), bottom - top, page_bg);
+        }
+    }
     w.fill(0, 0, ui::cw(), bar_h(), ui::card_bg());
     w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
 

@@ -18,7 +18,7 @@ mod html_color;
 #[path = "../apps/src/html_css_color.rs"]
 mod html_css_color;
 
-use html_css_color::parse;
+use html_css_color::{is_light, parse};
 
 static mut CHECKS: u32 = 0;
 static mut FAILURES: u32 = 0;
@@ -130,6 +130,24 @@ fn main() {
     is_none("");
     is_none("   ");
     is_none("crimso");
+
+    /* ---- is_light(): 页面画布该配深字还是浅字 ----
+     * 只判「浅/深」这一位。阈值 140（感知亮度），正红 76、正绿 150、
+     * 正蓝 29 都在阈值两侧，正好卡住两种极端。 */
+    check(!is_light(0x000000), "black is dark");
+    check(is_light(0xFFFFFF), "white is light");
+    check(is_light(0xF5F5F5), "#f5f5f5 page canvas is light");
+    check(is_light(0xEEEEEE), "#eee is light");
+    check(!is_light(0x010101), "#010101 is dark");
+    check(is_light(0xCCCCCC), "#ccc is light");
+    check(!is_light(0x666666), "#666 is dark");
+    check(!is_light(0x808080), "mid grey (128) stays on the dark side");
+    check(!is_light(0xFF0000), "pure red is dark (76)");
+    check(is_light(0x00FF00), "pure green is light (150)");
+    check(!is_light(0x0000FF), "pure blue is dark (29)");
+    check(!is_light(0x1E90FF), "dodgerblue (122) stays on the dark side");
+    check(is_light(0xFFFF00), "yellow is light");
+    check(!is_light(0x000080), "navy is dark");
 
     unsafe {
         if FAILURES == 0 {
