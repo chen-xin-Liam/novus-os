@@ -1166,6 +1166,34 @@ static int owned_by(nwm_window_t *w, UINT64 pid, int *status) {
   return 1;
 }
 
+/* Who gets the keyboard when the window that had it goes away: the topmost
+ * remaining window that is not minimized and whose process is still alive.
+ * -1 means nothing is left, which is the desktop's own card.
+ *
+ * Handing it to the shell was the old behaviour and it is what made a closed
+ * window look like a dead keyboard: with a terminal still on screen, closing
+ * the browser that had the focus left every keystroke in nd_demo_dispatch,
+ * and nothing short of clicking the terminal brought the keyboard back. */
+static int focus_heir(int skip) {
+  UINT32 i;
+
+  for (i = g_zcount; i > 0u; i--) {
+    nwm_window_t *w = &g_wins[g_z[i - 1u]];
+
+    if ((int)g_z[i - 1u] == skip) {
+      continue;
+    }
+    if (!w->used || w->state == 1u) {
+      continue;
+    }
+    if (w->owner != NWM_PID_SHELL && sched_find_pid(w->owner) == 0) {
+      continue; /* its process is gone too: sweep_owners will close it */
+    }
+    return (int)g_z[i - 1u];
+  }
+  return -1;
+}
+
 static void req_destroy(const ipc_msg_t *m) {
   nwm_window_t *w;
   int        st = NWM_OK;
@@ -1182,7 +1210,7 @@ static void req_destroy(const ipc_msg_t *m) {
     return;
   }
   if (g_focus == (int)(w - g_wins)) {
-    focus_set(-1);
+    focus_set(focus_heir((int)(w - g_wins)));
   }
   if (g_focus_stash == (int)(w - g_wins)) {
     g_focus_stash = -1; /* nothing left to hand the keyboard back to */
@@ -2834,7 +2862,9 @@ static void sweep_owners(void) {
       kputs_hex(w->id);
       kputs("\n");
       if (g_focus == (int)i) {
-        focus_set(-1);
+        /* Same hand-over as req_destroy: a client that died while it had the
+         * keyboard must not leave the desktop holding it. */
+        focus_set(focus_heir((int)i));
       }
       z_take_out((int)i);
       damage_frame(w->rect);
@@ -3678,11 +3708,16 @@ int nwm_selftest(void) {
     pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
   }
 
-  /* Tear down in the same order a client would. */
+  /* Tear down in the same order a client would. Closing the window that held
+   * the keyboard hands it to the window underneath rather than dropping the
+   * focus to the desktop, where every later keystroke went to the shell. */
   fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
   handle_request(&m);
+  pass &= expect(g_focus == (int)win_index(b),
+                 "focus moves to the window below the closed one");
   fake_msg(&m, NWM_REQ_DESTROY, 0xF002ull, &b, 4);
   handle_request(&m);
+  pass &= expect(g_focus == -1, "last window closed: focus back to the desktop");
   pass &= expect(g_zcount == 0u, "destroy");
 
   /* An unknown request must be refused, not crash and not create. */
