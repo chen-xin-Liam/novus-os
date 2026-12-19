@@ -77,6 +77,93 @@ const NAMED: [(&[u8], char); 60] = [
     (b"omega", '\u{03C9}'),
 ];
 
+/// Latin-1 的字母与符号引用（U+00A1..U+00FF）。
+///
+/// 上面的 `NAMED` 只收「页脚、条款、价格」那批符号，欧洲语言自己的字母一个都
+/// 没有：德语 `M&uuml;nchen`、法语 `Fran&ccedil;ais`、西班牙语 `Espa&ntilde;a`、
+/// 瑞典语 `&Aring;land` 于是整串按字面画出来——同一个词中间夹着 `&uuml;`，
+/// 读者看到的是页面的源码而不是页面。这些名字是 HTML 规范里固定的一批（每个
+/// Latin-1 码位至多一个名字），没有取舍空间，缺一个就是缺一个。
+///
+/// `&shy;`（U+00AD，软连字符）**不在**表里：它本身不可见，字体给它的是占位
+/// 宽度，解出来会画成一个空框；保留字面量至少还是可读的文字。
+const LATIN1: [(&[u8], char); 74] = [
+    (b"iexcl", '\u{00A1}'),
+    (b"curren", '\u{00A4}'),
+    (b"brvbar", '\u{00A6}'),
+    (b"uml", '\u{00A8}'),
+    (b"ordf", '\u{00AA}'),
+    (b"not", '\u{00AC}'),
+    (b"macr", '\u{00AF}'),
+    (b"acute", '\u{00B4}'),
+    (b"micro", '\u{00B5}'),
+    (b"cedil", '\u{00B8}'),
+    (b"ordm", '\u{00BA}'),
+    (b"iquest", '\u{00BF}'),
+    (b"Agrave", '\u{00C0}'),
+    (b"Aacute", '\u{00C1}'),
+    (b"Acirc", '\u{00C2}'),
+    (b"Atilde", '\u{00C3}'),
+    (b"Auml", '\u{00C4}'),
+    (b"Aring", '\u{00C5}'),
+    (b"AElig", '\u{00C6}'),
+    (b"Ccedil", '\u{00C7}'),
+    (b"Egrave", '\u{00C8}'),
+    (b"Eacute", '\u{00C9}'),
+    (b"Ecirc", '\u{00CA}'),
+    (b"Euml", '\u{00CB}'),
+    (b"Igrave", '\u{00CC}'),
+    (b"Iacute", '\u{00CD}'),
+    (b"Icirc", '\u{00CE}'),
+    (b"Iuml", '\u{00CF}'),
+    (b"ETH", '\u{00D0}'),
+    (b"Ntilde", '\u{00D1}'),
+    (b"Ograve", '\u{00D2}'),
+    (b"Oacute", '\u{00D3}'),
+    (b"Ocirc", '\u{00D4}'),
+    (b"Otilde", '\u{00D5}'),
+    (b"Ouml", '\u{00D6}'),
+    (b"Oslash", '\u{00D8}'),
+    (b"Ugrave", '\u{00D9}'),
+    (b"Uacute", '\u{00DA}'),
+    (b"Ucirc", '\u{00DB}'),
+    (b"Uuml", '\u{00DC}'),
+    (b"Yacute", '\u{00DD}'),
+    (b"THORN", '\u{00DE}'),
+    (b"szlig", '\u{00DF}'),
+    (b"agrave", '\u{00E0}'),
+    (b"aacute", '\u{00E1}'),
+    (b"acirc", '\u{00E2}'),
+    (b"atilde", '\u{00E3}'),
+    (b"auml", '\u{00E4}'),
+    (b"aring", '\u{00E5}'),
+    (b"aelig", '\u{00E6}'),
+    (b"ccedil", '\u{00E7}'),
+    (b"egrave", '\u{00E8}'),
+    (b"eacute", '\u{00E9}'),
+    (b"ecirc", '\u{00EA}'),
+    (b"euml", '\u{00EB}'),
+    (b"igrave", '\u{00EC}'),
+    (b"iacute", '\u{00ED}'),
+    (b"icirc", '\u{00EE}'),
+    (b"iuml", '\u{00EF}'),
+    (b"eth", '\u{00F0}'),
+    (b"ntilde", '\u{00F1}'),
+    (b"ograve", '\u{00F2}'),
+    (b"oacute", '\u{00F3}'),
+    (b"ocirc", '\u{00F4}'),
+    (b"otilde", '\u{00F5}'),
+    (b"ouml", '\u{00F6}'),
+    (b"oslash", '\u{00F8}'),
+    (b"ugrave", '\u{00F9}'),
+    (b"uacute", '\u{00FA}'),
+    (b"ucirc", '\u{00FB}'),
+    (b"uuml", '\u{00FC}'),
+    (b"yacute", '\u{00FD}'),
+    (b"thorn", '\u{00FE}'),
+    (b"yuml", '\u{00FF}'),
+];
+
 fn eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
@@ -152,6 +239,11 @@ pub fn decode(name: &[u8]) -> Option<char> {
         }
     }
     for &(n, c) in NAMED.iter() {
+        if eq(name, n) {
+            return Some(c);
+        }
+    }
+    for &(n, c) in LATIN1.iter() {
         if eq(name, n) {
             return Some(c);
         }

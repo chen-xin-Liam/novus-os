@@ -64,6 +64,52 @@ fn main() {
     r.is(b"alpha", Some('\u{03B1}'));
     r.is(b"ensp", Some(' '));
 
+    /* Latin-1 的字母与符号：德语、法语、西班牙语、葡萄牙语、北欧站点把它们
+     * 写成分号引用（"M&uuml;nchen"、"Fran&ccedil;ais"、"Espa&ntilde;a"、
+     * "&Aring;land"），表里没有就整串按字面画出来，一个词中间夹着
+     * "&uuml;"，读起来像页面坏了。大小写两种写法都要在表里。 */
+    r.is(b"uuml", Some('\u{00FC}'));
+    r.is(b"Uuml", Some('\u{00DC}'));
+    r.is(b"auml", Some('\u{00E4}'));
+    r.is(b"ouml", Some('\u{00F6}'));
+    r.is(b"szlig", Some('\u{00DF}'));
+    r.is(b"eacute", Some('\u{00E9}'));
+    r.is(b"egrave", Some('\u{00E8}'));
+    r.is(b"ecirc", Some('\u{00EA}'));
+    r.is(b"agrave", Some('\u{00E0}'));
+    r.is(b"ccedil", Some('\u{00E7}'));
+    r.is(b"ntilde", Some('\u{00F1}'));
+    r.is(b"Ntilde", Some('\u{00D1}'));
+    r.is(b"aacute", Some('\u{00E1}'));
+    r.is(b"iacute", Some('\u{00ED}'));
+    r.is(b"oacute", Some('\u{00F3}'));
+    r.is(b"uacute", Some('\u{00FA}'));
+    r.is(b"aring", Some('\u{00E5}'));
+    r.is(b"Aring", Some('\u{00C5}'));
+    r.is(b"oslash", Some('\u{00F8}'));
+    r.is(b"Oslash", Some('\u{00D8}'));
+    r.is(b"aelig", Some('\u{00E6}'));
+    r.is(b"AElig", Some('\u{00C6}'));
+    r.is(b"thorn", Some('\u{00FE}'));
+    r.is(b"yuml", Some('\u{00FF}'));
+    /* 同一段码位里的符号：报价单、条款页、法语排版常见。 */
+    r.is(b"iexcl", Some('\u{00A1}'));
+    r.is(b"iquest", Some('\u{00BF}'));
+    r.is(b"curren", Some('\u{00A4}'));
+    r.is(b"brvbar", Some('\u{00A6}'));
+    r.is(b"uml", Some('\u{00A8}'));
+    r.is(b"ordf", Some('\u{00AA}'));
+    r.is(b"ordm", Some('\u{00BA}'));
+    r.is(b"not", Some('\u{00AC}'));
+    r.is(b"macr", Some('\u{00AF}'));
+    r.is(b"acute", Some('\u{00B4}'));
+    r.is(b"micro", Some('\u{00B5}'));
+    r.is(b"cedil", Some('\u{00B8}'));
+    /* 名字大小写敏感：`&Auml;` 与 `&auml;` 是两个不同的字符，不能互相顶替。 */
+    r.is(b"Auml", Some('\u{00C4}'));
+    r.is(b"times", Some('\u{00D7}'));
+    r.is(b"divide", Some('\u{00F7}'));
+
     /* 数字引用：十进制/十六进制/大小写 x。 */
     r.is(b"#169", Some('\u{00A9}'));
     r.is(b"#xA9", Some('\u{00A9}'));
