@@ -188,6 +188,27 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
                     buf[i + 2] = b'/';
                     return (dst + (n - s), SCHEME_ADDED);
                 }
+                /* RFC 3986 3.1 says a scheme is ALPHA *( ALPHA / DIGIT / "+" /
+                 * "-" / "." ), so "example.com:" parses as scheme
+                 * "example.com" with an empty rest - and the address bar then
+                 * answered "不支持的协议" to someone who merely typed a host
+                 * name and hit ':' on the way to a port, or pasted
+                 * "example.com:" from a context where the port was blank. No
+                 * registered scheme carries a dot (http, https, ftp, mailto,
+                 * about, file, data, javascript), while every dotted word in
+                 * this position is a host name, so a dotted candidate is a
+                 * host with an (empty) port and takes the http: prefix like
+                 * any other bare address. split_url() accepts the empty port
+                 * (RFC 3986 3.2.3 makes the port *DIGIT, i.e. possibly
+                 * empty), so "example.com:" resolves to the same document as
+                 * "example.com". */
+                if scheme.contains(&b'.') {
+                    /* 结尾的冒号一并去掉：`example.com:` 和 `example.com`
+                     * 是同一个地址（空端口取默认值），留在栏里只会让用户
+                     * 以为自己打错了端口。 */
+                    let m = if buf[n - 1] == b':' { n - 1 } else { n };
+                    return shift_in(buf, m, 0, b"http://");
+                }
                 return (n, SCHEME_UNKNOWN);
             }
         }
@@ -525,6 +546,8 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
             match after.strip_prefix(':') {
                 Some(p) => match parse_port(p) {
                     Some(v) => v,
+                    /* "[::1]:" — empty port means the default one. */
+                    None if p.is_empty() => dport,
                     None => return None,
                 },
                 None => return None, /* "[::1]x": not an address at all */
@@ -539,8 +562,22 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
                 if h.is_empty() {
                     return None;
                 }
+                /* 空端口被接受以后，多出来的冒号不能再被当成主机名的一部分：
+                 * "http://h:8080:/x" 的 rfind(':') 左边还剩 "h:8080"，那是一个
+                 * 谁都不认识的主机名。IPv6 字面量走的是上面带方括号的分支，
+                 * 所以这里剩一个 ':' 只可能是地址写坏了。 */
+                if h.contains(':') {
+                    return None;
+                }
                 match parse_port(p) {
                     Some(v) => (h, v),
+                    /* RFC 3986 3.2.3: port = *DIGIT, so an empty port is
+                     * legal and names the scheme's default. "http://h:/x"
+                     * was refused as unparseable - a legal address that
+                     * every other browser loads - because only "all digits"
+                     * was accepted. Anything else after the colon is still
+                     * not a port ("h:abc", "h:99999"). */
+                    None if p.is_empty() => (h, dport),
                     None => return None,
                 }
             }

@@ -438,8 +438,20 @@ fn main() {
     r.split("http://[::1]x/y", None);
     r.split("http://[]/x", None);
     r.split("http://[abc]/x", None);
-    r.split("http://[::1]:/x", None);
+    r.split("http://[::1]:/x", Some(("[::1]", "/x", 80, false)));
     r.split("http://[::1]:65536/x", None);
+
+    /* ---- 空端口 -------------------------------------------------------- */
+    /* RFC 3986 3.2.3: port = *DIGIT —— 零个数字也是合法端口，取该 scheme 的
+     * 默认值。以前只认「全是数字」，于是 "http://h:/x" 这种别家浏览器都能打开
+     * 的地址被判成无法解析，用户看到的是「无法解析该地址」，像是站点坏了。
+     * 反证留在同一组里：冒号后不是数字仍然必须拒绝。 */
+    r.split("http://h:/x", Some(("h", "/x", 80, false)));
+    r.split("http://h:", Some(("h", "/", 80, false)));
+    r.split("https://h:/x", Some(("h", "/x", 443, true)));
+    r.split("http://h:8080:/x", None);
+    r.split("http://h:abc/x", None);
+    r.split("http://h:99999/x", None);
 
     /* ---- 点段折叠不得读越本条 URL 的长度 -------------------------------- */
     /* 地址栏/解析缓冲是复用的：上一条更长的地址会在 `n` 之后留字节。旧实现
@@ -823,6 +835,20 @@ fn main() {
     r.res("parent link written with backslashes",
           "http://host/dir/sub/page.html", "..\\x.html",
           Some("http://host/dir/x.html"));
+
+    /* ---- 带点的主机名＋空端口不是 scheme ------------------------------- */
+    /* RFC 3986 3.1 的字法允许 scheme 里出现 '.'，所以 "example.com:" 会被
+     * scheme_of() 读成 scheme "example.com"，地址栏据此回「不支持的协议」——
+     * 用户只是敲了个域名就在 ':' 上停了手。没有任何注册 scheme 带点，而这一
+     * 位置上的带点单词必是主机名，于是按裸地址补 http://，末尾那个空端口冒号
+     * 一并去掉。反证：真 scheme 仍要原样保留 / 仍然拒绝。 */
+    r.scheme("host name with a trailing colon", "example.com:",
+             ("http://example.com", SCHEME_ADDED));
+    r.scheme("host name with a port and a trailing colon", "example.com:8080:",
+             ("http://example.com:8080", SCHEME_ADDED));
+    r.scheme("mailto: is still an unknown scheme", "mailto:a@b",
+             ("mailto:a@b", SCHEME_UNKNOWN));
+    r.scheme("about: is untouched", "about:blank", ("about:blank", SCHEME_AS_IS));
     r.res("base itself carries backslashes",
           "http://host\\dir\\page.html", "x.html",
           Some("http://host/dir/x.html"));
