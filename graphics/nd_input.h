@@ -57,9 +57,23 @@
 #define ND_KEY_TAB    (ND_KEY_BASE + 8u)
 #define ND_KEY_ENTER  (ND_KEY_BASE + 9u)
 #define ND_KEY_BACK   (ND_KEY_BASE + 10u)
-#define ND_KEY_F5     (ND_KEY_BASE + 11u)
-#define ND_KEY_PGUP   (ND_KEY_BASE + 12u)
-#define ND_KEY_PGDN   (ND_KEY_BASE + 13u)
+/* F1..F12 are one contiguous run so a consumer can test the range and index
+ * into a table; only F5 had a mapping before, and F1..F4 were swallowed as
+ * unmapped make codes, which left Alt+F4 (close the window) impossible. */
+#define ND_KEY_F1     (ND_KEY_BASE + 11u)
+#define ND_KEY_F2     (ND_KEY_BASE + 12u)
+#define ND_KEY_F3     (ND_KEY_BASE + 13u)
+#define ND_KEY_F4     (ND_KEY_BASE + 14u)
+#define ND_KEY_F5     (ND_KEY_BASE + 15u)
+#define ND_KEY_F6     (ND_KEY_BASE + 16u)
+#define ND_KEY_F7     (ND_KEY_BASE + 17u)
+#define ND_KEY_F8     (ND_KEY_BASE + 18u)
+#define ND_KEY_F9     (ND_KEY_BASE + 19u)
+#define ND_KEY_F10    (ND_KEY_BASE + 20u)
+#define ND_KEY_F11    (ND_KEY_BASE + 21u)
+#define ND_KEY_F12    (ND_KEY_BASE + 22u)
+#define ND_KEY_PGUP   (ND_KEY_BASE + 23u)
+#define ND_KEY_PGDN   (ND_KEY_BASE + 24u)
 
 typedef struct {
   UINT8  type;

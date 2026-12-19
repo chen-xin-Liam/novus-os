@@ -1298,6 +1298,17 @@ static void alt_tab(int back) {
   }
 }
 
+/* The desktop-wide "close this window" shortcut. Every other desktop puts it
+ * on Alt+F4, and until the function row was decoded there was no keyboard way
+ * out of a window at all: the caption's close box was the only one, so a
+ * keyboard-only user had to reach for the mouse. Kept as its own predicate so
+ * the self-test can pin the two conditions down without tearing a window
+ * down. */
+static int is_alt_f4(const nd_event_t *ev) {
+  return ev->type == ND_EV_KEY && ev->key == ND_KEY_F4 &&
+         (ev->mods & ND_MOD_ALT) != 0u;
+}
+
 static void req_destroy(const ipc_msg_t *m) {
   nwm_window_t *w;
   int        st = NWM_OK;
@@ -2972,6 +2983,23 @@ static void route(const nd_event_t *ev) {
       alt_tab((ev->mods & ND_MOD_SHIFT) != 0u);
       break;
     }
+    /* Alt+F4 closes whatever holds the keyboard: a modal sheet while one is
+     * up, otherwise the focused window, through the same command the title-bar
+     * close box sends, so the owner still gets its NWM_EV_CLOSE first and can
+     * refuse by not tearing the frame down. The shell's card and its search
+     * box keep the keys for themselves, exactly the rule Alt+Tab follows:
+     * Alt+F4 typed into the search box must not kill the window behind it. */
+    if (is_alt_f4(ev) && !nd_demo_wants_keys()) {
+      int tgt = (modal >= 0) ? modal : g_focus;
+
+      if (tgt >= 0 && g_wins[tgt].used != 0u) {
+        UINT32 id = g_wins[tgt].id;
+
+        nd_shell_menu_close();
+        nwm_window_command(id, 3u);
+        break;
+      }
+    }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
     idx = (modal >= 0) ? modal : g_focus;
@@ -3857,6 +3885,31 @@ int nwm_selftest(void) {
                      "alt-tab takes the keyboard to a minimized window");
       alt_tab(0);
       pass &= expect(g_focus == win_index(b), "alt-tab wraps past the front");
+      /* Alt+F4 is the desktop's own close key. The key only reaches the WM at
+       * all now that the decoder knows the function row, so the predicate is
+       * pinned here: it needs F4 *and* Alt, and nothing else counts. The event
+       * is volatile so gcc cannot fold the calls and delete the strings with
+       * them - the first cut of this block left only two of the five behind. */
+      {
+        volatile nd_event_t k;
+        const nd_event_t   *kp = (const nd_event_t *)&k;
+
+        memset((void *)&k, 0, sizeof(k));
+        k.type = ND_EV_KEY;
+        k.key = ND_KEY_F4;
+        k.mods = ND_MOD_ALT;
+        pass &= expect(is_alt_f4(kp), "alt-f4 is the close shortcut");
+        k.mods = 0;
+        pass &= expect(!is_alt_f4(kp), "f4 without alt is not a close");
+        k.key = ND_KEY_F5;
+        k.mods = ND_MOD_ALT;
+        pass &= expect(!is_alt_f4(kp), "alt-f5 is still the reload key");
+        k.key = ND_KEY_TAB;
+        pass &= expect(!is_alt_f4(kp), "alt-tab is not a close");
+        k.type = ND_EV_MOUSE_DOWN;
+        k.key = ND_KEY_F4;
+        pass &= expect(!is_alt_f4(kp), "a mouse event is never alt-f4");
+      }
       focus_set(-1);
       win_get(a)->owner = 0xF001ull;
       win_get(b)->owner = 0xF002ull;

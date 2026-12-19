@@ -2016,9 +2016,22 @@ static void key_down(UINT8 code) {
   case 0x1C:
     push_key(ND_KEY_ENTER);
     return;
-  case 0x3F:
-    push_key(ND_KEY_F5);
-    return;
+  /* The function row: make codes 0x3B..0x44 are F1..F10, and F11/F12 sit at
+   * 0x57/0x58 on the numeric pad's tail. Only F5 used to be here; the rest
+   * fell through to the "unmapped make code" branch and were swallowed, so
+   * nothing above the browser's F5 could ever be bound - Alt+F4 among them. */
+  case 0x3B: push_key(ND_KEY_F1);  return;
+  case 0x3C: push_key(ND_KEY_F2);  return;
+  case 0x3D: push_key(ND_KEY_F3);  return;
+  case 0x3E: push_key(ND_KEY_F4);  return;
+  case 0x3F: push_key(ND_KEY_F5);  return;
+  case 0x40: push_key(ND_KEY_F6);  return;
+  case 0x41: push_key(ND_KEY_F7);  return;
+  case 0x42: push_key(ND_KEY_F8);  return;
+  case 0x43: push_key(ND_KEY_F9);  return;
+  case 0x44: push_key(ND_KEY_F10); return;
+  case 0x57: push_key(ND_KEY_F11); return;
+  case 0x58: push_key(ND_KEY_F12); return;
   default:
     break;
   }
