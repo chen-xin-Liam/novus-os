@@ -165,6 +165,10 @@ struct CssStyle {
      * `wrap` 把它抄到行上，`draw` 换成像素偏移（`justify` 还摊到词间空格上，
      * 见 `line_just`）。 */
     align: u8,
+    /* 2 倍字号：`<h1>` / `<h2>`。字体只有一套字模，但渲染器能按整数倍放大
+     * （`nd_glyph_gray` 的 scale 参数），所以标题可以真的比正文大一倍，而
+     * 不是只加粗——7 px 高的拉丁字加粗之后笔画糊在一起，标题反而更难认。 */
+    big: bool,
     /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
      * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
      * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
@@ -217,7 +221,7 @@ static mut PAGE_TLEN: usize = 0;
 impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   align: html_align::UNSET, dy: 0 }
+                   big: false, align: html_align::UNSET, dy: 0 }
     }
 }
 
@@ -305,6 +309,19 @@ static mut LINE_ALIGN: [u8; MAX_LINES] = [0; MAX_LINES];
 
 fn aligns() -> &'static mut [u8; MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE_ALIGN) }
+}
+
+/* 这一行是不是标题行（`<h1>` / `<h2>`，见 html_ua::BIG）：标题按 2 倍字号
+ * 画，字的进尺也是 2 倍，折行必须用同一个倍率量宽，否则一行会顶出右边界
+ * 或者只占半行。
+ *
+ * 行高仍然是一条 18 px 的格子：`wrap` 在每个标题行后面补一条空行，让 32 px
+ * 高的字落在「自己一行 + 下一条空行」这两格里，行号到像素的映射因此保持一
+ * 致——`scroll` 是行号、`visible()` 是格子数，两者都不必知道行高会变。 */
+static mut LINE_BIG: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn bigs() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_BIG) }
 }
 
 struct Page {
@@ -1166,6 +1183,9 @@ fn effective_style(apply: bool) -> u8 {
             if ua & html_ua::BOLD != 0 {
                 st.bold = true;
             }
+            if ua & html_ua::BIG != 0 {
+                st.big = true;
+            }
             if ua & html_ua::UNDERLINE != 0 {
                 st.underline = true;
             }
@@ -1449,6 +1469,25 @@ fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {    for c in s {
     }
 }
 
+/* 和 `push_lit` 一样整段搬字，但顺手把每一字节的样式记进 `STYLE`。正文里
+ * 由浏览器自己插进去的字（`<li>` 的记号、`<img>` / `<input>` 的占位）以前
+ * 只写了字节、没写样式，`STYLE` 里那一格留的是上一次渲染留下的旧值——
+ * 一页列表的记号于是「随机」地带着别的元素的加粗、颜色，甚至 2 倍字号：
+ * 记号是行首第一个字节，行首字节的样式一旦带 BIG，整行（记号 + 正文）就
+ * 被当成标题放大。样式按当前开元素栈算，和紧跟着的正文字节一致。 */
+fn push_lit_styled(out: &mut [u8], n: &mut usize, s: &[u8], sid: u8) {
+    let cap = TEXT_CAP;
+    for c in s {
+        if *n < out.len() {
+            out[*n] = *c;
+            if *n < cap {
+                unsafe { STYLE[*n] = sid; }
+            }
+            *n += 1;
+        }
+    }
+}
+
 fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
     let mut d = [0u8; 11];
     let mut k = 0;
@@ -1481,8 +1520,8 @@ fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
  * 空格本身没有字形，所以这里既要补回它自己的宽度，也要加上摊出来的那份。
  * 返回这一行画完之后的下一个 x。 */
 fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
-                slant: bool, thick: bool, just: i16) -> i16 {
-    let space = ui::width(" ").max(0) + just;
+                slant: bool, thick: bool, just: i16, big: bool) -> i16 {
+    let space = if big { ui::width_big(" ") } else { ui::width(" ") }.max(0) + just;
     let mut x = x;
     let mut rest = s;
 
@@ -1493,9 +1532,9 @@ fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
         };
         if !word.is_empty() {
             let wx = x;
-            x = paint(w, x, y, color, word, slant);
+            x = paint_font(w, x, y, color, word, slant, big);
             if thick {
-                paint(w, wx + 1, y, color, word, slant);
+                paint_font(w, wx + if big { 2 } else { 1 }, y, color, word, slant, big);
             }
         }
         if word.len() != rest.len() {
@@ -1511,7 +1550,8 @@ fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
  * that carry a rule take its colour/background, and only links take the
  * accent underline, so a paragraph with several links still keeps each one
  * distinct. */
-fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16) {
+fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16,
+              big: bool) {
     let hi = s as usize + len as usize;
     let mut x = x;
     let mut i = s as usize;
@@ -1543,9 +1583,16 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
                 }
             }
         }
-        let wid = ui::width(piece).max(0) + just * gaps;
+        let wid = if big {
+            ui::width_big(piece).max(0)
+        } else {
+            ui::width(piece).max(0)
+        } + just * gaps;
         if st.bg != 0 {
-            w.fill(x0, y, wid, ui::px(15), st.bg);
+            /* 底色要盖住整块字形：标题是 32 px 高，按正文的 15 px 铺只剩上
+             * 半截有色。 */
+            let bh = if big { ui::px(32) } else { ui::px(15) };
+            w.fill(x0, y, wid, bh, st.bg);
         }
         let color = if st.color != 0 {
             st.color
@@ -1556,24 +1603,30 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
         };
         if gaps > 0 {
             x = paint_spread(w, x, by, color, piece, st.italic,
-                             st.bold || li.is_some(), just);
+                             st.bold || li.is_some(), just, big);
         } else {
-            x = paint(w, x, by, color, piece, st.italic);
+            x = paint_font(w, x, by, color, piece, st.italic, big);
             if st.bold || li.is_some() {
                 /* The face has no bold variant; a one-pixel second pass thickens
                  * the strokes without changing the wrap measurements. An italic
                  * run leans both passes by the same amount, so the thick stroke
-                 * keeps the lean instead of turning into a smeared shadow. */
-                paint(w, x0 + 1, by, color, piece, st.italic);
+                 * keeps the lean instead of turning into a smeared shadow.
+                 * At 2x the offset doubles: one device pixel would be half a
+                 * stroke width there and the bold would not read as bold. */
+                paint_font(w, x0 + if big { 2 } else { 1 }, by, color, piece,
+                           st.italic, big);
             }
         }
         if st.underline || li.is_some() {
-            w.fill(x0, by + ui::px(13), wid.max(1), 1, color);
+            let dy = if big { ui::px(26) } else { ui::px(13) };
+            w.fill(x0, by + dy, wid.max(1), 1, color);
         }
         if st.strike {
             /* 删除线横穿字腰：字形 12 px 高，画在正中偏上一点（6 px），
-             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。 */
-            w.fill(x0, by + ui::px(6), wid.max(1), 1, color);
+             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。2 倍字号
+             * 下两个位置跟着放大，否则线会压在字身上。 */
+            let dy = if big { ui::px(12) } else { ui::px(6) };
+            w.fill(x0, by + dy, wid.max(1), 1, color);
         }
     }
 }
@@ -1938,7 +1991,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     let mn = lists.marker(&mut mark);
                     if mn > 0 {
                         bq_indent(out, &mut n, bq, sid);
-                        push_lit(out, &mut n, &mark[..mn]);
+                        push_lit_styled(out, &mut n, &mark[..mn], sid);
                     }
                 }
                 /* `<hr>`：两个章节之间的一条横线。以前它只是 BLOCK_TAGS 里
@@ -1971,7 +2024,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     let pn = html_tag::placeholder(name, attrs, &mut ph);
                     if pn > 0 {
                         bq_indent(out, &mut n, bq, sid);
-                        push_lit(out, &mut n, &ph[..pn]);
+                        push_lit_styled(out, &mut n, &ph[..pn], sid);
                     }
                 }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
@@ -2027,6 +2080,17 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
 
 fn measured(bytes: &[u8]) -> i16 {
     ui::width(core::str::from_utf8(bytes).unwrap_or(""))
+}
+
+/* 一行正文的宽度。`big` 是这一行的字号倍率：`<h1>` / `<h2>` 按 2 倍画，折行
+ * 也必须按 2 倍量，否则标题会按小字的进尺切行，画出来顶出右边界。
+ *
+ * 倍率是**整行**的属性（标题里的 `<span>` 继承同一倍率，见
+ * `effective_style`），所以切片不需要带绝对偏移就能量准——这也是为什么
+ * `html_break::cut_fill` 的测宽闭包仍然只吃一段字节。 */
+fn measured_at(bytes: &[u8], big: bool) -> i16 {
+    let s = core::str::from_utf8(bytes).unwrap_or("");
+    if big { ui::width_big(s) } else { ui::width(s) }
 }
 
 /* Greedy word wrap against the painter's own measurement. A word that does not
@@ -2102,6 +2166,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             ind[n] = 0;
             rule[n] = 0;
             align[n] = html_align::UNSET;
+            bigs()[n] = 0;
             n += 1;
             pos += 1;
         }
@@ -2117,6 +2182,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             ind[n] = measured(&src[start..start + k]).max(0) as u16;
             rule[n] = 1;
             align[n] = html_align::UNSET;
+            bigs()[n] = 0;
             n += 1;
             pos = start + k + 1;
             /* 记号后面那一个换行属于这一行。 */
@@ -2129,6 +2195,17 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         if fresh {
             hang = hang_px(src, start);
         }
+        /* 这一行的字号倍率：看行首第一个非空格字节的样式。标题整行同倍率
+         * （`<h1>` 里的 `<span>` 从开元素栈继承 BIG），所以整行用一个值量宽
+         * 是对的，`measured_at` 也就不需要绝对偏移。 */
+        let big = {
+            let mut k = start;
+            while k < src.len() && src[k] == b' ' {
+                k += 1;
+            }
+            k < src.len() && style_of(style_at(k)).big
+        };
+        let meas = |s: &[u8]| measured_at(s, big);
         /* 续行可用宽度要减去悬挂缩进，否则长行会顶出右边界。 */
         let limit = if fresh { width } else { (width - hang).max(12) };
         /* A hard line break ends the line; otherwise the column width does. */
@@ -2153,21 +2230,21 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             while p < ceiling && src[p] != b' ' && src[p] != b'\n' {
                 p += 1;
             }
-            if measured(&src[start..p]) <= limit {
+            if meas(&src[start..p]) <= limit {
                 end = p;
                 continue;
             }
             if end == start {
                 /* 整行都放不下一个词：先找合法断点（别让行首出现「。」、
                  * 行尾留下「（」），找不到再按字符硬切。 */
-                if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, measured) {
+                if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, meas) {
                     end = cut;
                 } else {
                     let mut cut = ws;
                     let mut q = ws;
                     while q < p {
                         let next = utf8_next(src, q).min(p);
-                        if measured(&src[start..next]) > limit && q > start {
+                        if meas(&src[start..next]) > limit && q > start {
                             break;
                         }
                         cut = next;
@@ -2175,7 +2252,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
                     }
                     end = if cut > start { cut } else { utf8_next(src, start) };
                 }
-            } else if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, measured) {
+            } else if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, meas) {
                 /* 行里已经有内容、只是下一个词放不下：汉字之间逐字可断，
                  * 先把这一行填满再换行。以前这里直接 break，一整段没有空格的
                  * 中文被当成一个词整段挪到下一行——列表记号的 `a.` / `9.` 于是
@@ -2205,7 +2282,19 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
         rule[n] = 0;
         align[n] = line_align(src, start, end);
+        bigs()[n] = if big { 1 } else { 0 };
         n += 1;
+        /* 标题行占两格：2 倍字号的字有 32 px 高，一行格子只有 18 px，紧接着
+         * 的正文会压在字的下一半上。补一条同起点的空行把位置让出来，行号到
+         * 像素的映射（`scroll`/`visible`）因此不必改成「按像素算」。 */
+        if big && n < MAX_LINES {
+            table[n] = (end as u16, 0);
+            ind[n] = 0;
+            rule[n] = 0;
+            align[n] = html_align::UNSET;
+            bigs()[n] = 0;
+            n += 1;
+        }
         pos = end;
         fresh = false;
     }
@@ -3455,6 +3544,7 @@ fn line_origin(i: usize) -> (u16, u16, i16) {
     let (s, len) = lines()[i];
     let al = aligns()[i];
     let ind = indents()[i] as i16;
+    let big = bigs()[i] != 0;
 
     if al < html_align::CENTER {
         return (s, len, body_x() + ind);
@@ -3467,8 +3557,8 @@ fn line_origin(i: usize) -> (u16, u16, i16) {
         lead += 1;
     }
     let take = len as usize - lead;
-    let ind = ind + measured(&t[base..base + lead]).max(0);
-    let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
+    let ind = ind + measured_at(&t[base..base + lead], big).max(0);
+    let lw = if take > 0 { measured_at(&t[base + lead..base + len as usize], big) } else { 0 };
     (s + lead as u16, take as u16,
      body_x() + html_align::offset(al, ind, lw, body_w()))
 }
@@ -3513,8 +3603,9 @@ fn line_just(i: usize) -> i16 {
     if gaps == 0 {
         return 0;
     }
-    let ind = indents()[i] as i16 + measured(&t[base..a]).max(0);
-    html_align::gap(html_align::JUSTIFY, ind, measured(&t[a..hi]), body_w(), gaps)
+    let big = bigs()[i] != 0;
+    let ind = indents()[i] as i16 + measured_at(&t[base..a], big).max(0);
+    html_align::gap(html_align::JUSTIFY, ind, measured_at(&t[a..hi], big), body_w(), gaps)
 }
 
 /* Bottom strip for the response line. Nothing used to reserve it: the last
@@ -3550,12 +3641,19 @@ const OP_BYTES: usize = 92;
 
 /* Paint `s` starting at (x, y) and return the x where the next run goes.
  * `slant` leans the glyphs (italic); the advance it returns is the upright
- * one, because the pitch of the face does not change when it leans. */
-fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
+ * one, because the pitch of the face does not change when it leans.
+ *
+ * `big` selects the 2x font (`<h1>`/`<h2>`): the same op carries the scale, so
+ * a heading is one text run at twice the size rather than two runs stacked. */
+fn paint_font(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool,
+              big: bool) -> i16 {
     let mut x = x;
     let mut rest = s;
 
     while !rest.is_empty() {
+        /* A 2x op carries half as many characters in the same 96-byte window,
+         * so the chunk is cut by bytes as before and the op budget check is
+         * the same one the WM already makes. */
         let mut n = rest.len().min(OP_BYTES);
         while n > 0 && !rest.is_char_boundary(n) {
             n -= 1;
@@ -3564,15 +3662,20 @@ fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i
             break;
         }
         let part = &rest[..n];
-        if slant {
-            w.text_slant(x, y, color, part);
-        } else {
-            w.text(x, y, color, part);
+        match (big, slant) {
+            (false, false) => w.text(x, y, color, part),
+            (false, true) => w.text_slant(x, y, color, part),
+            (true, false) => w.text_big(x, y, color, part),
+            (true, true) => w.text_big_slant(x, y, color, part),
         }
-        x += ui::width(part).max(0);
+        x += if big { ui::width_big(part) } else { ui::width(part) }.max(0);
         rest = &rest[n..];
     }
     x
+}
+
+fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
+    paint_font(w, x, y, color, s, slant, false)
 }
 
 /* The address field: fill, border, the tail of the URL that fits, the
@@ -3731,7 +3834,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
         let (bs, blen, bx) = line_origin(i);
 
         if blen > 0 {
-            paint_line(w, t, bx, y, bs, blen, line_just(i));
+            paint_line(w, t, bx, y, bs, blen, line_just(i), bigs()[i] != 0);
         }
         y += line_h();
     }

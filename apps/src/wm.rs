@@ -506,6 +506,12 @@ impl Win {
         self.text_at(x, y, 1, TEXT_ITALIC, color, s);
     }
 
+    /// 2 倍字号且斜体：`<h1><i>…</i></h1>` 这类组合要同时带上倍率和倾斜，
+    /// 否则大标题里的斜体字会掉回正体，同一行里两种姿态混排。
+    pub fn text_big_slant(&mut self, x: i16, y: i16, color: u32, s: &str) {
+        self.text_at(x, y, 2, TEXT_ITALIC, color, s);
+    }
+
     fn text_at(&mut self, x: i16, y: i16, scale: u8, flags: u16, color: u32, s: &str) {
         let mut t = Text {
             win: self.id,
