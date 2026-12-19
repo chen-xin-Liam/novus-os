@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from ci_common import ROOT, dump_json, report
+from ci_common import BUILD_ROOT, ROOT, dump_json, report
+from hostbash import child_env, spawn
+from hostbash import host_bash as resolve_host_bash
 
 REQUIRED_SHELL = (
     "display-selftest.sh", "irq-selftest.sh", "dwm-selftest.sh", "blkdev-selftest.sh",
@@ -289,9 +290,12 @@ def host_bash() -> str:
     alias that starts WSL, and a machine without a distro gets a stub that
     exits 1 before it runs anything. Resolving the real interpreter from PATH
     (MSYS bash here) keeps every case from "failing" for the launcher's sake.
+
+    The resolution itself lives in scripts/hostbash.py, because System32 can
+    come first on PATH and then `shutil.which("bash")` answers with the
+    launcher: the suite run from PowerShell hit exactly that.
     """
-    found = shutil.which("bash")
-    return found if found else "bash"
+    return resolve_host_bash()
 
 
 def suite(root: Path) -> list[tuple[str, list[str]]]:
@@ -313,11 +317,16 @@ def run_case(name: str, command: list[str], root: Path, output: Path,
              timeout: int) -> dict:
     started = time.monotonic()
     log = output / f"{name}.log"
-    env = dict(os.environ, QEMU="0")
+    # child_env() puts the resolved bash's directory first, so a case that
+    # shells out to "bash" itself (several do) gets the same interpreter
+    # instead of the WSL launcher System32 offers.
+    env = child_env()
+    env["QEMU"] = "0"
     status, returncode, reason = "fail", None, ""
+    argv, cwd = spawn(root, command)
     with log.open("wb") as stream:
         try:
-            with subprocess.Popen(command, cwd=root, env=env, stdout=stream,
+            with subprocess.Popen(argv, cwd=cwd, env=env, stdout=stream,
                                   stderr=subprocess.STDOUT,
                                   stdin=subprocess.DEVNULL,
                                   start_new_session=(os.name == "posix")) as proc:
@@ -374,7 +383,7 @@ def main(argv=None) -> int:
         report(False, "host-suite", error)
     else:
         for name, command in commands:
-            result = run_case(name, command, ROOT, output, args.timeout)
+            result = run_case(name, command, BUILD_ROOT, output, args.timeout)
             results.append(result)
             report(result["status"] == "pass", name,
                    f'{result["duration_s"]}s {result["reason"]} [{result["log"]}]')

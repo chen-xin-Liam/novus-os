@@ -27,7 +27,11 @@ class HostSuiteTest(unittest.TestCase):
                 "    def test_pass(self):\n        self.assertTrue(True)\n", encoding="utf-8")
 
     def run_main(self):
-        with patch.object(ci_host, "ROOT", self.root), patch.dict(os.environ, {"QEMU": "1"}):
+        # BUILD_ROOT is the cwd the cases are spawned from (an ASCII spelling
+        # of ROOT); the fixtures live in one place, so both point at it.
+        with patch.object(ci_host, "ROOT", self.root), \
+                patch.object(ci_host, "BUILD_ROOT", self.root), \
+                patch.dict(os.environ, {"QEMU": "1"}):
             result = ci_host.main(["--output", str(self.out), "--timeout", "5"])
         return result, json.loads((self.out / "report.json").read_text())
 
