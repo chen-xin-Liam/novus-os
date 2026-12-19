@@ -133,6 +133,12 @@ typedef struct {
 static nwm_window_t g_wins[NWM_MAX_WINDOWS];
 static UINT8     g_z[NWM_MAX_WINDOWS]; /* window indices, bottom -> top */
 static UINT32    g_zcount;
+/* The windows in the order they last held the keyboard, newest first. Alt+Tab
+ * walks this, not the z stack: minimizing leaves a window where it was in the
+ * stack, so "the window below the front one" is whatever happened to sit
+ * behind it, not the one the user was working in a moment ago. */
+static UINT8     g_mru[NWM_MAX_WINDOWS];
+static UINT32    g_mru_count;
 static UINT64    g_port;      /* the "nwm" port id */
 static INT32     g_mouse_x;   /* last pointer position, for hover states */
 static INT32     g_mouse_y;
@@ -518,6 +524,30 @@ static void ack(const ipc_msg_t *m, UINT32 win, INT32 status) {
   }
 }
 
+/* Move a window to the front of the most-recently-used order. Every real focus
+ * move calls this, so the list is always the order the user last worked in.
+ * Entries whose window is gone are pruned here: this is the one place that
+ * rebuilds the list, so nothing else has to remember to remove a window. */
+static void mru_touch(int idx) {
+  UINT8  next[NWM_MAX_WINDOWS];
+  UINT32 i;
+  UINT32 n = 1;
+
+  next[0] = (UINT8)idx;
+  for (i = 0; i < g_mru_count && n < NWM_MAX_WINDOWS; i++) {
+    UINT8 w = g_mru[i];
+
+    if ((int)w == idx || g_wins[w].used == 0u) {
+      continue;
+    }
+    next[n++] = w;
+  }
+  for (i = 0; i < n; i++) {
+    g_mru[i] = next[i];
+  }
+  g_mru_count = n;
+}
+
 /* Focus is stored as a window-array index (the public id is only for events).
  * A transition sends focus events to eligible owners and updates the
  * scheduler's foreground weight; -1 selects the shell and clears that weight. */
@@ -544,6 +574,7 @@ static void focus_set(int idx) {
    * keyboard from is no longer the one that should get it back. */
   if (idx >= 0) {
     g_focus_stash = -1;
+    mru_touch(idx); /* every hand-over is what Alt+Tab walks */
   }
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
                                  ? g_wins[idx].owner : SCHED_FOREGROUND_NONE);
@@ -1192,6 +1223,72 @@ static int focus_heir(int skip) {
     return (int)g_z[i - 1u];
   }
   return -1;
+}
+
+/* Alt+Tab: hand the keyboard to the window used before this one and raise it,
+ * exactly what a click on it would do. Alt+Shift+Tab walks back down the list.
+ *
+ * Until this existed the only way out of a window was the pointer: with the
+ * terminal in front there was no keystroke that reached the browser behind it,
+ * so a keyboard-only user was stuck in whichever window they happened to be
+ * in. The walk follows the most-recently-used order (see g_mru) instead of the
+ * z stack, so it goes where the user came from. Minimized windows take part
+ * rather than being skipped - the dock is a mouse target, and leaving them out
+ * would keep the dock the only way back to a window that was just in front. */
+static void alt_tab(int back) {
+  UINT32 n = g_mru_count;
+  INT32  step = (back != 0) ? -1 : 1;
+  INT32  start = -1;
+  INT32  pick = -1;
+  UINT32 k;
+
+  if (n < 2u) {
+    return; /* nothing to switch to */
+  }
+  for (k = 0; k < n; k++) {
+    if ((int)g_mru[k] == g_focus) {
+      start = (INT32)k;
+      break;
+    }
+  }
+  if (start < 0) {
+    /* No window holds the keyboard: the walk opens on the last one used. */
+    start = -step;
+  }
+  for (k = 1; k < n; k++) {
+    INT32 p = start + step * (INT32)k;
+    INT32 idx;
+
+    while (p < 0) {
+      p += (INT32)n;
+    }
+    while (p >= (INT32)n) {
+      p -= (INT32)n;
+    }
+    idx = (INT32)g_mru[p];
+    if (g_wins[idx].used != 0u && idx != g_focus) {
+      pick = idx;
+      break;
+    }
+  }
+  if (pick < 0) {
+    return;
+  }
+  {
+    nwm_window_t *w = &g_wins[pick];
+    INT32         ow = client_rect(w).w;
+    INT32         oh = client_rect(w).h;
+
+    /* Switching to a minimized window brings it back, the way the dock entry
+     * does; the client is told about the new client area if that changed. */
+    win_unminimize(w);
+    z_raise(pick);
+    focus_set(pick);
+    damage_frame(w->rect);
+    if (client_rect(w).w != ow || client_rect(w).h != oh) {
+      notify_client_size(w);
+    }
+  }
 }
 
 static void req_destroy(const ipc_msg_t *m) {
@@ -2712,6 +2809,18 @@ static void route(const nd_event_t *ev) {
         (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
       break;
     }
+    /* Alt+Tab (Alt+Shift+Tab backwards) walks the window stack. It is the
+     * WM's own switch, so it is taken before any window or card sees it.
+     * Two things keep their keys: a modal sheet, because it is the only
+     * window the pointer can reach either, and a shell text field, where the
+     * letters belong to the box. An open card is dismissed first, the same way
+     * a press outside it would. */
+    if (ev->key == ND_KEY_TAB && (ev->mods & ND_MOD_ALT) != 0u &&
+        modal < 0 && !nd_demo_wants_keys()) {
+      nd_shell_menu_close();
+      alt_tab((ev->mods & ND_MOD_SHIFT) != 0u);
+      break;
+    }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
     idx = (modal >= 0) ? modal : g_focus;
@@ -3347,6 +3456,7 @@ static void shutdown_advance(void) {
       g_wins[i].used = 0;
     }
     g_zcount = 0;
+    g_mru_count = 0;
     g_focus = -1;
     g_focus_stash = -1;
     g_drag = -1;
@@ -3392,6 +3502,8 @@ void nwm_init(void) {
   memset(g_wins, 0, sizeof(g_wins));
   memset(g_z, 0, sizeof(g_z));
   g_zcount = 0;
+  memset(g_mru, 0, sizeof(g_mru));
+  g_mru_count = 0;
   g_next_id = 1;
   g_focus = -1;
   g_focus_stash = -1;
@@ -3572,6 +3684,26 @@ int nwm_selftest(void) {
       nwm_window_command(b, 0u);
       pass &= expect(win_get(b)->state == 0u && g_focus == win_index(b),
                      "menu restore takes it back");
+      /* Alt+Tab: b is in front, so the switcher must bring up the window one
+       * step down the stack and move the keyboard with it; Alt+Shift+Tab walks
+       * the other way. A minimized window takes part too, which is the whole
+       * point of a keyboard switcher on a desktop whose dock needs a mouse. */
+      alt_tab(0);
+      pass &= expect(g_focus == win_index(a) &&
+                         g_z[g_zcount - 1u] == (UINT8)win_index(a),
+                     "alt-tab returns to the window used before");
+      alt_tab(1);
+      pass &= expect(g_focus == win_index(b) &&
+                         g_z[g_zcount - 1u] == (UINT8)win_index(b),
+                     "alt-tab walks back with shift");
+      nwm_window_command(a, 1u);
+      pass &= expect(win_get(a)->state == 1u && g_focus == win_index(b),
+                     "minimizing the back window leaves the focus alone");
+      alt_tab(0);
+      pass &= expect(win_get(a)->state == 0u && g_focus == win_index(a),
+                     "alt-tab takes the keyboard to a minimized window");
+      alt_tab(0);
+      pass &= expect(g_focus == win_index(b), "alt-tab wraps past the front");
       focus_set(-1);
       win_get(a)->owner = 0xF001ull;
       win_get(b)->owner = 0xF002ull;
