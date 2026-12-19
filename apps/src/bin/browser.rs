@@ -17,6 +17,7 @@ use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_align;
+use novus_apps::html_css_decl;
 use novus_apps::html_break;
 use novus_apps::html_list;
 use novus_apps::html_ua;
@@ -173,6 +174,16 @@ struct CssStyle {
      * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
      * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
     dy: i8,
+    /* `display: none`：元素在但整棵子树都不画。样式随开元素栈继承，所以
+     * 命中一层的子元素文字全部带上这一位，正文里一个字节都不落。此前这个
+     * 属性完全不认，导航菜单、弹窗、给手机准备的另一套正文会当普通段落画
+     * 进页面，读起来是一堆互不相干又重复的文字。 */
+    hidden: bool,
+    /* 有没有人写过 `display`。`hidden` 单独一位不够：层叠里后面的声明赢，
+     * `display:none; display:block` 和 `.off{display:none} .on{display:block}`
+     * 都是「前一条被后一条覆盖」，只记 `hidden |= true` 会把它们当成永久
+     * 隐藏。这一位区分「没写过」和「写成了 none」。 */
+    disp_set: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +232,7 @@ static mut PAGE_TLEN: usize = 0;
 impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   big: false, align: html_align::UNSET, dy: 0 }
+                   big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false }
     }
 }
 
@@ -674,9 +685,9 @@ fn parse_color(v: &[u8]) -> Option<u32> {
 }
 
 fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
-    let Some(colon) = decl.iter().position(|c| *c == b':') else { return };
-    let prop = trim_ws(&decl[..colon]);
-    let val = trim_ws(&decl[colon + 1..]);
+    /* 拆法（找冒号、两边去空白、空属性名丢掉）在 html_css_decl 里，宿主机
+     * 用例驱动的是同一份代码；这里只按属性名分派。 */
+    let Some((prop, val)) = html_css_decl::split_decl(decl) else { return };
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(val) { st.color = c; }
     } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
@@ -703,6 +714,14 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
          * 空格上。不认识的词仍归 UNSET（保持外层判定），否则内层的 center
          * 会被外层一个拼错的值盖掉。 */
         st.align = html_align::over(st.align, html_align::of_value(val));
+    } else if eq_ci(prop, b"display") {
+        /* 只关心 none：这个渲染器没有盒模型，`block`/`inline`/`flex` 全都落到
+         * 同一套流式正文，唯一能改变结果的是「画还是不画」。`visibility`
+         * 不算进来——`visibility: hidden` 的元素仍占位，而这里没有可占的盒。
+         * 写成赋值而不是「置 true」：同一条 style 里 `display:none` 后面
+         * 又写 `display:block` 的时候，后一条才是生效的那条。 */
+        st.hidden = html_css_decl::is_none_value(val);
+        st.disp_set = true;
     }
 }
 
@@ -890,17 +909,32 @@ fn split_selector<'a>(sel: &'a [u8], out: &mut [SelToken<'a>], max: usize) -> us
 fn selector_match(sel: &[u8]) -> bool {
     unsafe {
         let depth = *core::ptr::addr_of!(NOPEN);
-        if depth == 0 {
+        if depth == 0 { return false; }
+        selector_match_at(sel, depth - 1)
+    }
+}
+
+/* The same match, but against an arbitrary element of the open stack instead
+ * of the innermost one. `display:none` has to be able to ask "is the div I am
+ * inside hidden?", and at that moment the div is an ancestor, not the current
+ * element: `selector_match` would only ever look at the innermost tag and
+ * would then report `.gone { display:none }` as unmatched for every child of
+ * the hidden block. `cur` is the index in OPEN that plays the role of "the
+ * element this selector targets"; ancestors are OPEN[0..cur]. */
+fn selector_match_at(sel: &[u8], cur: usize) -> bool {
+    unsafe {
+        let depth = *core::ptr::addr_of!(NOPEN);
+        if depth == 0 || cur >= depth {
             /* Nothing is open yet - only universal selectors match an empty
              * DOM tree. */
-            return sel == b"*" || sel.is_empty();
+            return depth == 0 && (sel == b"*" || sel.is_empty());
         }
         let mut tokens: [SelToken; 16] = [SelToken { tok: b"", prev: 0 }; 16];
         let n = split_selector(sel, &mut tokens, 16);
         if n == 0 { return false; }
 
-        /* Token 0 matches the current (innermost) open element. */
-        let last = depth - 1;
+        /* Token 0 matches the element we are asking about. */
+        let last = cur;
         let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(last);
         if !simple_match(tokens[0].tok, &e.tag[..e.tag_len as usize],
                          &e.class[..e.class_len as usize],
@@ -944,6 +978,68 @@ fn selector_match(sel: &[u8]) -> bool {
         }
         true
     }
+}
+
+/* `display:none` removes a whole subtree, not just the element it is declared
+ * on: `<div class="gone"><p>text</p></div>` has the text on the `<p>`, so only
+ * asking about the innermost element leaves the hidden block on screen.
+ *
+ * The answer is cached on the open element instead of re-derived here: the
+ * parser records, right after pushing an element, whether that element's own
+ * style (rules + inline, ancestors already folded in through this same flag on
+ * their way down) ends up hidden. Inheriting is then one byte read, not a
+ * selector walk per text run - the difference matters on a page with a hundred
+ * rules and a thousand text runs. */
+fn subtree_hidden() -> bool {
+    unsafe {
+        let depth = *core::ptr::addr_of!(NOPEN);
+        if depth == 0 { return false; }
+        let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
+        e.hidden
+    }
+}
+
+/* 刚入栈的那个元素自己是不是被外层藏起来了。`effective_style()` 只在最内层
+ * 元素上匹配规则，而入栈之后最内层就是新元素本身（它自己的 `hidden` 还是
+ * 刚清零的初值），所以父元素的缓存位要单独并进来——继承在 CSS 里本来就是
+ * 父传子，一位就够，不必再回头把整条栈的规则重跑一遍。 */
+unsafe fn with_parent_hidden(base: u8) -> u8 {
+    let depth = *core::ptr::addr_of!(NOPEN);
+    if depth >= 2 {
+        let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+        if p.hidden {
+            let st = style_of(base);
+            if !st.hidden {
+                let mut st = st;
+                st.hidden = true;
+                return intern_style(st);
+            }
+        }
+    }
+    base
+}
+
+/* Fill one open-stack entry from the raw tag text. Shared by the parser's own
+ * push and by the temporary push a void element (`<img>`, `<hr>`, `<input>`)
+ * needs to have its `style` honoured. */
+unsafe fn open_fill(slot: usize, name: &[u8], raw: &[u8]) {
+    let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(slot);
+    let nt = name.len().min(16);
+    e.tag[..nt].copy_from_slice(&name[..nt]);
+    e.tag_len = nt as u8;
+    let mut a = [0u8; ID_NAME_MAX];
+    if let Some(v) = attr_value(raw, b"class", &mut a) {
+        e.class[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+        e.class_len = v.min(ID_NAME_MAX) as u8;
+    } else { e.class_len = 0; }
+    if let Some(v) = attr_value(raw, b"id", &mut a) {
+        e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+        e.id_len = v.min(ID_NAME_MAX) as u8;
+    } else { e.id_len = 0; }
+    let nr = raw.len().min(256);
+    e.raw[..nr].copy_from_slice(&raw[..nr]);
+    e.raw_len = nr as u16;
+    e.hidden = false;
 }
 
 /* ---- HTML to text ------------------------------------------------------ */
@@ -1036,12 +1132,17 @@ struct OpenEl {
     id_len: u8,
     raw: [u8; 256],
     raw_len: u16,
+    /* 这个元素自己（或它的某个祖先）是不是 `display:none`。入栈时算一次，
+     * 子元素直接从这继承——一个隐藏块里的每个文本 run 因此不必再回头把整条
+     * 开元素栈的每条 CSS 规则重新匹配一遍。 */
+    hidden: bool,
 }
 
 impl OpenEl {
     const fn new() -> Self {
         OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
-                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0 }
+                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0,
+                 hidden: false }
     }
 }
 
@@ -1091,6 +1192,10 @@ fn effective_style(apply: bool) -> u8 {
                 st.underline |= r.style.underline;
                 if r.style.strike { st.strike = true; }
                 if r.style.italic { st.italic = true; }
+                if r.style.hidden || r.style.disp_set {
+                    st.hidden = r.style.hidden;
+                    st.disp_set = true;
+                }
                 st.align = html_align::over(st.align, r.style.align);
             }
         }
@@ -1179,9 +1284,18 @@ fn effective_style(apply: bool) -> u8 {
                 st.underline |= inline.underline;
                 st.strike |= inline.strike;
                 st.italic |= inline.italic;
+                if inline.disp_set {
+                    st.hidden = inline.hidden;
+                    st.disp_set = true;
+                } else {
+                    st.hidden |= inline.hidden;
+                }
                 st.align = html_align::over(st.align, inline.align);
             }
         }
+        /* Anything anywhere up the stack being hidden hides this text too. The
+         * rule pass above only asked about the innermost element. */
+        if !st.hidden && depth > 0 && subtree_hidden() { st.hidden = true; }
         intern_style(st)
     }
 }
@@ -1402,7 +1516,21 @@ fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {    for c in s {
  * 一页列表的记号于是「随机」地带着别的元素的加粗、颜色，甚至 2 倍字号：
  * 记号是行首第一个字节，行首字节的样式一旦带 BIG，整行（记号 + 正文）就
  * 被当成标题放大。样式按当前开元素栈算，和紧跟着的正文字节一致。 */
+/* `display: none` 的子树不向正文落任何字节。判定挂在「样式下标」上：
+ * `effective_style()` 已经把整条开元素栈的规则与内联 style 汇总进
+ * `CssStyle.hidden`，所以只要这个样式是本元素的，整棵子树都被挡住。
+ * 放在落字节的三个出口（`push_styled` / `push_styled_nl` /
+ * `push_lit_styled`）里，而不是在 `strip_html` 的每一处分支上分别判断：
+ * 块级换行、`<hr>`、`<li>` 记号、`<img>`/`<input>` 占位都是走这三个出口，
+ * 漏一处就会在「本该什么都没有」的地方留下一个空行或一行记号。 */
+fn styled_hidden(sid: u8) -> bool {
+    style_of(sid).hidden
+}
+
 fn push_lit_styled(out: &mut [u8], n: &mut usize, s: &[u8], sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
     let cap = TEXT_CAP;
     for c in s {
         if *n < out.len() {
@@ -1656,6 +1784,9 @@ fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
  * the text, turn block elements into line breaks and decode the entities a
  * plain page actually uses. */
 fn push_styled(out: &mut [u8], n: &mut usize, c: u8, sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
     let at = *n;
     push_byte(out, n, c);
     if *n > at {
@@ -1664,6 +1795,9 @@ fn push_styled(out: &mut [u8], n: &mut usize, c: u8, sid: u8) {
 }
 
 fn push_styled_nl(out: &mut [u8], n: &mut usize, sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
     let at = *n;
     push_nl(out, n);
     if *n > at {
@@ -1734,7 +1868,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 let attrs = &src[name_end..i + len];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
                 let raw = &src[i..i + len + 1];
-                let sid = effective_style(apply);
+                let mut sid = effective_style(apply);
                 lists.tag_attrs(name, is_close, attrs);
                 if tag_is(name, b"blockquote") {
                     /* 引用块：先加减层数再走块级换行，`</blockquote>` 之后
@@ -1866,19 +2000,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     unsafe {
                         let depth = *core::ptr::addr_of!(NOPEN);
                         if depth < 16 {
-                            let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth);
-                            let nt = name.len().min(16);
-                            e.tag[..nt].copy_from_slice(&name[..nt]);
-                            e.tag_len = nt as u8;
-                            let mut a = [0u8; ID_NAME_MAX];
-                            if let Some(v) = attr_value(raw, b"class", &mut a) {
-                                e.class[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
-                                e.class_len = v.min(ID_NAME_MAX) as u8;
-                            } else { e.class_len = 0; }
-                            if let Some(v) = attr_value(raw, b"id", &mut a) {
-                                e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
-                                e.id_len = v.min(ID_NAME_MAX) as u8;
-                                if apply {
+                            open_fill(depth, name, raw);
+                            if apply {
+                                let mut a = [0u8; ID_NAME_MAX];
+                                if let Some(v) = attr_value(raw, b"id", &mut a) {
                                     let ni = *core::ptr::addr_of!(NID);
                                     if ni < ID_MAX {
                                         let d = &mut *core::ptr::addr_of_mut!(IDS).cast::<DomId>().add(ni);
@@ -1889,11 +2014,33 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                                         *core::ptr::addr_of_mut!(NID) = ni + 1;
                                     }
                                 }
-                            } else { e.id_len = 0; }
-                            let nr = raw.len().min(256);
-                            e.raw[..nr].copy_from_slice(&raw[..nr]);
-                            e.raw_len = nr as u16;
+                            }
                             *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
+                        }
+                    }
+                    /* 开元素已经入栈，现在算出来的才是这个元素自己的样式：块级
+                     * 换行和列表记号都属于它，不该沿用父元素的。`<li style=
+                     * "display:none">` 以前就是在这里漏掉一个换行，列表中间留下
+                     * 一个空行。顺带把这个元素的隐藏位缓存下来，子元素直接继承。 */
+                    sid = unsafe { with_parent_hidden(effective_style(apply)) };
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        if depth > 0 {
+                            let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth - 1);
+                            e.hidden = style_of(sid).hidden;
+                        }
+                    }
+                } else if !is_close {
+                    /* 空元素（`<img>` `<hr>` `<input>` `<br>`）没有子节点，可它
+                     * 自己的 `style` 一样要生效：`<img style="display:none">`
+                     * 的占位符以前照样画出来。临时入栈算一次样式再弹掉。 */
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        if depth < 16 {
+                            open_fill(depth, name, raw);
+                            *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
+                            sid = with_parent_hidden(effective_style(apply));
+                            *core::ptr::addr_of_mut!(NOPEN) = depth;
                         }
                     }
                 }
@@ -1964,7 +2111,15 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 bq_indent(out, &mut n, bq, sid);
                 let before = n;
                 decode_entity(src, &mut i, out, &mut n);
-                unsafe { for k in before..n { STYLE[k] = sid; } }
+                /* `decode_entity()` 直接写 `out`（它要按字符写多字节），
+                 * 所以隐藏判定只能在这里做：解出字符把游标推进过引用之后，
+                 * 把落下的字节退回去。退游标是不行的——那会让同一个引用
+                 * 被反复解析。 */
+                if styled_hidden(sid) {
+                    n = before;
+                } else {
+                    unsafe { for k in before..n { STYLE[k] = sid; } }
+                }
             }
             b'\r' => i += 1,
             b'\n' | b'\t' | b' ' => {

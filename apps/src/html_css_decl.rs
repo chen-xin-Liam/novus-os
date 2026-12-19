@@ -1,0 +1,106 @@
+//! CSS 声明的拆分与 `display` 取值判定。
+//!
+//! 抽成独立模块只有一个理由：这些规则要能被宿主机用例直接驱动。浏览器里
+//! 的 `apply_decl()` 同时在两个地方跑——`<style>` 里的规则表和元素的
+//! `style="…"` 内联串——过去它们各自 `split(';')` 再自己找冒号、自己 trim，
+//! 于是「`display : none` 带空格」和「`display:none !important`」这类写法
+//! 只能靠肉眼在 QEMU 里看结果。这里把「一条声明怎么拆」和「display 的值是
+//! 不是 none」钉成纯函数，`scripts/browser-display-selftest.rs` 直接驱动。
+//!
+//! 关于 `display: none`：这是网页里最常用的「存在但不要画出来」的写法
+//! （导航菜单、弹窗、给手机准备的另一套正文、表单模板）。浏览器此前完全不
+//! 认，这些块会像普通段落一样被画进页面正文里，读起来是一堆互不相干、
+//! 重复出现的文字。认出来之后，命中元素的整棵子树都不再向正文落字。
+
+/// CSS 词法里的空白：空格、制表、回车、换行、换页。
+pub fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0c
+}
+
+pub fn trim(mut s: &[u8]) -> &[u8] {
+    while let Some((&c, rest)) = s.split_first() {
+        if !is_ws(c) {
+            break;
+        }
+        s = rest;
+    }
+    while let Some((&c, rest)) = s.split_last() {
+        if !is_ws(c) {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
+}
+
+/// 一条声明拆成 (属性名, 值)，两边都去掉空白。
+///
+/// 没有冒号、或者冒号前是空的（`; : ;` 这种空声明）返回 `None`——空属性名
+/// 匹配不到任何东西，让它继续往下传只会多一次无用比较。
+pub fn split_decl(decl: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = decl.iter().position(|c| *c == b':')?;
+    let prop = trim(&decl[..colon]);
+    if prop.is_empty() {
+        return None;
+    }
+    Some((prop, trim(&decl[colon + 1..])))
+}
+
+/// 去掉值尾部的 `!important`（大小写不敏感）。`display: none !important`
+/// 和 `display: none` 在这个浏览器里没有优先级差别——它没有层叠权重，
+/// 但作者写 `!important` 的意图就是「一定要生效」，把它当垃圾值丢掉会让
+/// 那一块本该隐藏的内容重新出现。
+fn strip_important(v: &[u8]) -> &[u8] {
+    let Some(bang) = v.iter().position(|c| *c == b'!') else {
+        return v;
+    };
+    let tail = trim(&v[bang + 1..]);
+    if eq_ci(tail, b"important") {
+        trim(&v[..bang])
+    } else {
+        v
+    }
+}
+
+/// `display` 的值是不是 `none`。
+///
+/// 只认整个值等于 `none`（允许大小写、前后空白、尾部 `!important`）。
+/// `display: inline-block`、`display: block`、`display: flex` 都照常显示——
+/// 这个渲染器只有一个流式正文，所有这些值落到同一套排版里，唯一能改变
+/// 结果的就是「画还是不画」。
+pub fn is_none_value(val: &[u8]) -> bool {
+    eq_ci(strip_important(trim(val)), b"none")
+}
+
+/// 一整串声明（`color:red; display:none; font-weight:bold`）里 `display`
+/// 最后落成什么。内联 `style=` 的判定走这里，`<style>` 规则表按单条声明
+/// 调用 `split_decl()` + `is_none_value()`。
+///
+/// 返回 `None` 表示这串声明里根本没有 `display`——和「有 `display` 但不是
+/// none」不是一回事：前者不该改变外层的判定，后者要覆盖外层。同一串里写
+/// 了两次 `display` 时后一条生效（`display:none; display:block` 是显示，
+/// 反过来是隐藏），这是层叠的规矩，早先那句「见到 none 就算隐藏」会把
+/// 作者显式改回来的块也一并吞掉。
+pub fn display_value(decls: &[u8]) -> Option<bool> {
+    let mut hit: Option<bool> = None;
+    for decl in decls.split(|c| *c == b';') {
+        if let Some((prop, val)) = split_decl(decl) {
+            if eq_ci(prop, b"display") {
+                hit = Some(is_none_value(val));
+            }
+        }
+    }
+    hit
+}
+
+/// 这串声明是否最终把元素设成 `display: none`。
+pub fn display_none(decls: &[u8]) -> bool {
+    display_value(decls) == Some(true)
+}

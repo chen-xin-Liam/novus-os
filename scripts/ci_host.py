@@ -267,6 +267,7 @@ OPTIONAL_SHELL = (
     "browser-ua-selftest.sh",
     "browser-color-selftest.sh",
     "browser-css-color-selftest.sh",
+    "browser-display-selftest.sh",
     "browser-rule-selftest.sh",
     "browser-align-selftest.sh",
     "browser-break-selftest.sh",
