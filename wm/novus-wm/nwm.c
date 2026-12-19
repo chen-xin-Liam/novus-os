@@ -174,6 +174,10 @@ static INT32     g_drag_y0;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
+/* The window whose caption drag started on a maximized frame, or -1. The
+ * restore waits for the first movement (see drag_restore_maximized()), so a
+ * plain click and a double click still go to the caption buttons. */
+static int       g_drag_max = -1;
 /* Live edge resize (see frame_edge()): the window being dragged by an edge,
  * which edges, its geometry when the press landed, and where the press was. */
 static int       g_rsz = -1;
@@ -1332,6 +1336,7 @@ static void req_destroy(const ipc_msg_t *m) {
   }
   if (g_drag == (int)(w - g_wins)) {
     g_drag = -1;
+    g_drag_max = -1;
   }
   if (g_rsz == (int)(w - g_wins)) {
     g_rsz = -1;
@@ -1505,6 +1510,49 @@ static void win_unminimize(nwm_window_t *w) {
     w->state = 0u;
   }
   w->was_max = 0u;
+}
+
+/* The body of "drag a maximized window off the top": the frame comes back to
+ * its pre-maximize geometry the moment the pointer has travelled past the
+ * double-click slop, which is where every desktop does it.
+ *
+ * The restore may not happen on the press: a double click is press, release,
+ * press on the same caption spot, and a press that already un-maximized would
+ * make the second press maximize it again - a double click on a maximized
+ * window would look like nothing happened at all. Waiting for movement costs
+ * nothing for the click and keeps the gesture where the user expects it. */
+static UINT8 drag_restore_maximized(nwm_window_t *w, INT32 dx, INT32 dy) {
+  INT32 ax = (dx < 0) ? -dx : dx;
+  INT32 ay = (dy < 0) ? -dy : dy;
+
+  if (w->state != 2u) {
+    return 0u;
+  }
+  if (ax <= NWM_DBLCLICK_SLOP && ay <= NWM_DBLCLICK_SLOP) {
+    return 0u; /* still a click, not a drag */
+  }
+  win_unmaximize(w);
+  return 1u;
+}
+
+/* The pointer's offset inside the caption after that restore. The press
+ * landed on the *maximized* caption, which is the whole screen wide, so its
+ * offset can be past the right edge of the restored window: kept as is, the
+ * window would jump so the grab point is off the title bar and the next
+ * sample would throw it across the screen. */
+static INT32 drag_offset_in(const nwm_window_t *w, INT32 off) {
+  INT32 hi = w->rect.w - NWM_TITLE_H;
+
+  if (hi < 1) {
+    hi = 1;
+  }
+  if (off > hi) {
+    off = hi;
+  }
+  if (off < 1) {
+    off = 1;
+  }
+  return off;
 }
 
 /* Minimize / maximize / restore share their body; `mode` picks one. */
@@ -2788,6 +2836,20 @@ static void route(const nd_event_t *ev) {
       nwm_window_t *w = &g_wins[g_drag];
 
       damage_frame(w->rect);
+      /* A drag that began on a maximized caption brings the frame back before
+       * it follows the pointer (see drag_restore_maximized). */
+      if (g_drag_max == g_drag &&
+          drag_restore_maximized(w, ev->x - g_drag_x0, ev->y - g_drag_y0) != 0u) {
+        g_drag_dx = drag_offset_in(w, g_drag_dx);
+        if (g_drag_dy > NWM_TITLE_H - 2) {
+          g_drag_dy = NWM_TITLE_H - 2;
+        }
+        g_drag_max = -1;
+        /* The client lost the maximized size, so it has to reflow before the
+         * frame is drawn at the smaller size. */
+        notify_client_size(w);
+        damage_frame(w->rect);
+      }
       w->rect.x = ev->x - g_drag_dx;
       w->rect.y = ev->y - g_drag_dy;
       if (w->rect.y < 0) {
@@ -2970,6 +3032,9 @@ static void route(const nd_event_t *ev) {
         handle_request(&self);
       } else {
         g_drag = idx;
+        /* Remember that this drag started on a maximized caption: the frame
+         * has to come back before it follows the pointer. */
+        g_drag_max = (g_wins[idx].state == 2u) ? idx : -1;
         g_drag_x0 = ev->x;
         g_drag_y0 = ev->y;
         g_drag_dx = ev->x - g_wins[idx].rect.x;
@@ -3027,6 +3092,7 @@ static void route(const nd_event_t *ev) {
         caption_click_forget();
       }
       g_drag = -1;
+      g_drag_max = -1;
       g_capture = -1;
       break;
     }
@@ -3749,6 +3815,7 @@ static void shutdown_advance(void) {
     g_focus = -1;
     g_focus_stash = -1;
     g_drag = -1;
+    g_drag_max = -1;
     g_rsz = -1;
     g_capture = -1;
     compose_shutdown_frame(0u);
@@ -3798,6 +3865,7 @@ void nwm_init(void) {
   g_focus = -1;
   g_focus_stash = -1;
   g_drag = -1;
+  g_drag_max = -1;
   g_rsz = -1;
   g_capture = -1;
   nd_damage_reset(&g_damage);
@@ -4227,6 +4295,27 @@ int nwm_selftest(void) {
       pass &= expect(w->state == 0u && w->rect.x == orig.x && w->rect.y == orig.y &&
                          w->rect.w == orig.w && w->rect.h == orig.h,
                      "maximizing a minimized-maximized window keeps its old size");
+
+      /* Dragging a maximized caption puts the frame back where it was before
+       * it was maximized, and only once the pointer actually travelled: a
+       * click and the two halves of a double click must leave it maximized. */
+      {
+        nd_rect_t want = w->rect;
+
+        win_maximize(w);
+        pass &= expect(drag_restore_maximized(w, 2, 1) == 0u && w->state == 2u,
+                       "a click on a maximized caption does not restore it");
+        pass &= expect(drag_restore_maximized(w, 40, 0) == 1u && w->state == 0u &&
+                           w->rect.x == want.x && w->rect.y == want.y &&
+                           w->rect.w == want.w && w->rect.h == want.h,
+                       "dragging a maximized caption restores its old size");
+        pass &= expect(drag_restore_maximized(w, 40, 0) == 0u,
+                       "the second sample of a restored drag is just a move");
+        pass &= expect(drag_offset_in(w, 4096) ==
+                           ((want.w - NWM_TITLE_H > 1) ? want.w - NWM_TITLE_H : 1) &&
+                           drag_offset_in(w, -5) == 1,
+                       "the grab point stays on the restored caption");
+      }
     }
   }
 
