@@ -1933,7 +1933,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 if !is_close && tag_is(name, b"li") {
                     /* `<li value="7">` 先把这一项的编号改掉，再取记号。 */
                     lists.item(attrs);
-                    let mut mark = [0u8; 24];
+                    let mut mark = [0u8; 32];
                     let mn = lists.marker(&mut mark);
                     if mn > 0 {
                         bq_indent(out, &mut n, bq, sid);
