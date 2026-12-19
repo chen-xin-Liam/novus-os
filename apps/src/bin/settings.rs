@@ -365,10 +365,22 @@ fn page_system(w: &mut wm::Win, s: &State) {
 
     card(w, ui::content_x(), ui::px(390), ui::content_w(), ui::px(152), "资源");
 
-    let secs = (s.st.uptime / 100) as u32;
+    /* Ticks at 100 Hz, so this is seconds. The bare "134 分 40 秒" this used to
+     * print was correct and still hard to read: past the first hour the two
+     * larger units are what the reader wants, and they are the only way a
+     * multi-day uptime (a machine left on since last week) reads at all. */
+    let secs = (s.st.uptime / 100) as u64;
     let mut line = ui::Buf::new();
 
-    line.num(secs / 60).s(" 分 ").num(secs % 60).s(" 秒");
+    if secs >= 86400 {
+        line.num((secs / 86400) as u32).s(" 天 ")
+            .num(((secs % 86400) / 3600) as u32).s(" 小时");
+    } else if secs >= 3600 {
+        line.num((secs / 3600) as u32).s(" 小时 ")
+            .num(((secs % 3600) / 60) as u32).s(" 分");
+    } else {
+        line.num((secs / 60) as u32).s(" 分 ").num((secs % 60) as u32).s(" 秒");
+    }
     kv(w, ui::content_x() + 14, ui::px(424), "运行时间", line.str());
 
     /* Memory: used = total - free, as a bar plus exact numbers. */
@@ -387,8 +399,15 @@ fn page_system(w: &mut wm::Win, s: &State) {
     counts.num(s.st.tasks).s(" 个任务 · ").num(s.st.windows).s(" 个窗口");
     kv(w, ui::content_x() + 14, ui::px(474), "当前", counts.str());
 
+    /* kernel/ipc.c counts *refusals*, not losses: every send that found the
+     * destination's receive queue full returns IPC_EBUSY, and the clients in
+     * this system (apps/src/wm.rs among them) yield and retry, so most of
+     * those messages are delivered on the next attempt. Printing them as
+     * "丢弃" (dropped) told the user mail was being thrown away - at boot the
+     * number is a handful of queue contention, not lost events. Name what the
+     * counter measures. */
     let mut ipc_line = ui::Buf::new();
-    ipc_line.num(s.st.ipc_sent).s(" 发出 / ").num(s.st.ipc_drop).s(" 丢弃");
+    ipc_line.num(s.st.ipc_sent).s(" 发出 / ").num(s.st.ipc_drop).s(" 队列满");
     kv(w, ui::content_x() + 14, ui::px(498), "IPC", ipc_line.str());
 
     kv(w, ui::content_x() + 14, ui::px(522), "强调色", PRESET_NAMES[preset_index(s.accent)]);
@@ -1209,12 +1228,23 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             if let Some(h) = target {
                 let max = novus_apps::tzfmt::TZ_MAX;
+                let want = h.clamp(-max, max);
 
-                s.note = if sys::tz_set(h.clamp(-max, max)) {
-                    ui::l("时区已更新", "Time zone updated")
+                if h != want {
+                    /* The clamp used to be silent: at +14 a click on "+" still
+                     * called the kernel with +14 and then said "updated", so
+                     * the page confirmed a change that never happened. Say
+                     * which end the stepper is against and skip the call. */
+                    s.note = if h > want {
+                        ui::l("已到上限 UTC+14:00", "UTC+14:00 is the upper limit")
+                    } else {
+                        ui::l("已到下限 UTC-14:00", "UTC-14:00 is the lower limit")
+                    };
+                } else if sys::tz_set(want) {
+                    s.note = ui::l("时区已更新", "Time zone updated");
                 } else {
-                    ui::l("内核拒绝了该时区", "The kernel rejected that zone")
-                };
+                    s.note = ui::l("内核拒绝了该时区", "The kernel rejected that zone");
+                }
             }
         }
         Page::Look => {
