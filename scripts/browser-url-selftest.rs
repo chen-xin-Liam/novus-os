@@ -10,6 +10,9 @@
 //!
 //! 编译方式见 scripts/browser-url-selftest.sh。
 
+#[path = "../apps/src/html_entity.rs"]
+mod html_entity;
+
 #[path = "../apps/src/url.rs"]
 mod url;
 
@@ -589,7 +592,10 @@ fn main() {
     r.href("amp in query", "?p=2&amp;q=x", Some("?p=2&q=x"));
     r.href("numeric amp", "?a=1&#38;b=2", Some("?a=1&b=2"));
     r.href("hex numeric amp", "?a=1&#x26;b=2", Some("?a=1&b=2"));
-    r.href("uppercase entity", "?a=1&AMP;b=2", Some("?a=1&b=2"));
+    /* HTML 的字符引用名字区分大小写，`&AMP;` 不在表里，浏览器一律按字面量
+     * 保留（以前 href 这边自己写了一份 eq_ignore_ascii_case 的对照表，把它
+     * 当成了 `&amp;`，和正文、标题的解码结果不一致）。 */
+    r.href("uppercase entity kept", "?a=1&AMP;b=2", Some("?a=1&AMP;b=2"));
     r.href("lt and gt", "/x?a=&lt;b&gt;", Some("/x?a=<b>"));
     r.href("quot", "/q?a=&quot;v&quot;", Some("/q?a=\"v\""));
     r.href("apos", "/q?a=&apos;v&apos;", Some("/q?a='v'"));
@@ -605,6 +611,15 @@ fn main() {
     r.href("padded", "  /a/b  ", Some("/a/b"));
     r.href("inner space kept", "/a b", Some("/a b"));
     r.href("utf8 numeric", "&#20013;.html", Some("中.html"));
+    /* href 的字符引用走的是和正文/标题同一个解码器（html_entity::at）：
+     * 以前这里只认 amp/lt/gt/quot/apos 五个名字，`&eacute;` 原样进了请求行。 */
+    r.href("named ref beyond the five", "/s?q=caf&eacute;s", Some("/s?q=cafés"));
+    r.href("nbsp in href", "/a&nbsp;b", Some("/a\u{00A0}b"));
+    /* 省略分号：属性值里紧跟空白不受限制，紧跟字母数字或 '=' 时不解码。 */
+    r.href("semicolon-less nbsp", "/a&nbsp b", Some("/a\u{00A0} b"));
+    r.href("semicolon-less copy kept", "/x?a=1&copy=2", Some("/x?a=1&copy=2"));
+    r.href("numeric without semicolon", "/x?n=&#169", Some("/x?n=©"));
+    r.href("cp1252 numeric in href", "/x?q=don&#146;t", Some("/x?q=don\u{2019}t"));
     /* RFC 3986 5.4 的空引用是"本文档"，不是"没有地址"：长度 0 写进链接表，
      * resolve_raw() 再解析回当前页。旧实现在这里返回 None，锚点连链接表都
      * 进不去，点上去毫无反应。 */

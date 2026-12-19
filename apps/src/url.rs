@@ -9,6 +9,8 @@
 //! Nothing here touches the window manager, the network or the allocator, so
 //! the file is also small enough to keep the resolution rules in one place.
 
+use crate::html_entity;
+
 /// Longest address the address bar and the history entries hold, NUL included.
 pub const URL_MAX: usize = 200;
 pub const PORT_HTTPS: u16 = 443;
@@ -1018,68 +1020,6 @@ fn is_url_space(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0b || b == 0x0c
 }
 
-/* One character reference at `at` (which holds '&'): the five predefined names
- * plus `&#38;` / `&#x26;`. Returns the code point and the index just past the
- * ';', or None when this '&' is literal text. */
-fn attr_ref(raw: &[u8], at: usize) -> Option<(u32, usize)> {
-    let mut i = at + 1;
-
-    if i < raw.len() && raw[i] == b'#' {
-        i += 1;
-        let hex = i < raw.len() && (raw[i] == b'x' || raw[i] == b'X');
-        if hex {
-            i += 1;
-        }
-        let start = i;
-        let mut v: u32 = 0;
-
-        while i < raw.len() {
-            let d = match (raw[i] as char).to_digit(if hex { 16 } else { 10 }) {
-                Some(d) => d,
-                None => break,
-            };
-            v = v * if hex { 16 } else { 10 } + d;
-            i += 1;
-            if i - start > 7 {
-                return None;
-            }
-        }
-        if i == start || i >= raw.len() || raw[i] != b';' {
-            return None;
-        }
-        /* A number outside Unicode (0, a surrogate half, past 10FFFF) is a
-         * parse error in HTML and becomes U+FFFD; it never makes the rest of
-         * the address disappear. */
-        if v == 0 || v > 0x10FFFF {
-            return Some((0xFFFD, i + 1));
-        }
-        return Some((v, i + 1));
-    }
-    let start = i;
-
-    while i < raw.len() && i - start < 10 && raw[i] != b';' {
-        i += 1;
-    }
-    if i >= raw.len() || raw[i] != b';' {
-        return None;
-    }
-    let name = &raw[start..i];
-    let v = if name.eq_ignore_ascii_case(b"amp") {
-        0x26
-    } else if name.eq_ignore_ascii_case(b"lt") {
-        0x3C
-    } else if name.eq_ignore_ascii_case(b"gt") {
-        0x3E
-    } else if name.eq_ignore_ascii_case(b"quot") {
-        0x22
-    } else if name.eq_ignore_ascii_case(b"apos") {
-        0x27
-    } else {
-        return None;
-    };
-    Some((v, i + 1))
-}
-
 /// The address an `href` / `src` attribute value names.
 ///
 /// An attribute is not a URL: HTML lets it carry character references, and it
@@ -1110,14 +1050,18 @@ pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
     while i < raw.len() {
         let mut enc = [0u8; 4];
         let piece: &[u8] = if raw[i] == b'&' {
-            match attr_ref(raw, i) {
-                Some((v, next)) => match char::from_u32(v) {
-                    Some(c) => {
-                        i = next;
-                        c.encode_utf8(&mut enc).as_bytes()
-                    }
-                    None => return None,
-                },
+            /* 字符引用走 html_entity::at()，和标签属性值、正文、meta refresh
+             * 用的是同一个解码器：`&amp;` 之外的名字（`&eacute;` `&nbsp;`）、
+             * 省略分号的数字引用（`&#169`）都要落成字符，属性值的那条
+             * 「省略分号后紧跟字母数字或 `=` 就不解码」规则由它自己判断。
+             * 以前这里只认 5 个预定义名字 + 带分号的数字引用，同一份页面上
+             * `<a href="/s?q=caf&eacute;s">` 的 `&eacute;` 被原样送进请求行，
+             * 服务器收到的是 `eacute;s`。 */
+            match html_entity::at(&raw[i..], true) {
+                Some((c, len)) => {
+                    i += len;
+                    c.encode_utf8(&mut enc).as_bytes()
+                }
                 None => {
                     i += 1;
                     &raw[i - 1..i]

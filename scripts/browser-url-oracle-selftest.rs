@@ -6,6 +6,9 @@
 //!
 //! 编译方式见 `scripts/browser-url-oracle-selftest.sh`。
 
+#[path = "../apps/src/html_entity.rs"]
+mod html_entity;
+
 #[path = "../apps/src/url.rs"]
 mod url;
 

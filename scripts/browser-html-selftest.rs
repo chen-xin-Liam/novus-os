@@ -176,6 +176,11 @@ fn main() {
     a!(&mut r, b"&notin", false, Some(('\u{00AC}', 4))); /* 最长匹配是 `not` */
     a!(&mut r, b"&not", false, Some(('\u{00AC}', 4))); /* 表尾也能省分号 */
     a!(&mut r, b"&not ", false, Some(('\u{00AC}', 4)));
+    /* 语法上是数字引用、码位非法时规范给 U+FFFD（0 / 代理区 / 超出 10FFFF），
+     * 而不是把 `&#0` 原样留在正文或地址里。 */
+    a!(&mut r, b"&#0", false, Some(('\u{FFFD}', 3)));
+    a!(&mut r, b"&#xD800;", false, Some(('\u{FFFD}', 8)));
+    a!(&mut r, b"&#1114112", false, Some(('\u{FFFD}', 9)));
 
     println!("html-entity: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {

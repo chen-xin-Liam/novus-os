@@ -287,8 +287,26 @@ pub fn at(src: &[u8], in_attr: bool) -> Option<(char, usize)> {
         if j == first {
             return None;
         }
-        let c = numeric(&src[1..j])?;
+        let radix = if hex { 16 } else { 10 };
+        let mut v: u32 = 0;
+        let mut over = false;
+        for &b in &src[first..j] {
+            match v.checked_mul(radix).and_then(|x| digit(b, radix).and_then(|d| x.checked_add(d))) {
+                Some(x) => v = x,
+                None => {
+                    over = true;
+                    break;
+                }
+            }
+        }
         let n = if j < src.len() && src[j] == b';' { j + 1 } else { j };
+        /* 语法上是数字引用、但码位非法（0、代理区、超出 10FFFF）时规范给的
+         * 是 U+FFFD，而不是让 `&#0;` 原样出现。`decode()` 那边仍然是查名字
+         * 的语义（表里不认识的返回 None），这里单独收口。 */
+        if over || v == 0 || v > 0x10FFFF || (0xD800..=0xDFFF).contains(&v) {
+            return Some(('\u{FFFD}', n));
+        }
+        let c = numeric(&src[1..j])?;
         return Some((c, n));
     }
     /* 最长匹配：`&notin` 比 `&not` 长，规范取表里能认出来的那个最长的名字。 */
