@@ -341,6 +341,72 @@ fn main() {
         None,
     );
 
+    /* 9. 1xx 中间响应（`103 Early Hints`、`100 Continue`、`102 Processing`）
+     *    必须跳过，最终响应才是有答案的那一条。
+     *
+     *    以前的 `split()` 只看第一个头块：CDN 或反代先发一条
+     *    `103 Early Hints`（Cloudflare 对几乎所有 HTML 页面都发），浏览器就把
+     *    103 当成响应，把真正的 `200` 状态行和它的头当成正文渲染，页面变成
+     *    一堆 `HTTP/1.1 200 OK` 和 `Link:` 行。`101 Switching Protocols` 是
+     *    终态（连接交给别的协议），不能跳过。 */
+    r.split(
+        "103 + 200",
+        b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nhello",
+        Some((200, b"hello", false)),
+    );
+    r.split(
+        "100 + 200",
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nok",
+        Some((200, b"ok", false)),
+    );
+    r.split(
+        "102 + 200",
+        b"HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n\r\nok",
+        Some((200, b"ok", false)),
+    );
+    r.split(
+        "两条 103 + 200",
+        b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </b.css>\r\n\r\nHTTP/1.1 200 OK\r\n\r\nboth",
+        Some((200, b"both", false)),
+    );
+    r.split(
+        "103 + chunked 200",
+        b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        Some((200, b"5\r\nhello\r\n0\r\n\r\n", true)),
+    );
+    r.split(
+        "101 是终态",
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        Some((101, b"", false)),
+    );
+    r.split(
+        "只有 103",
+        b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\n",
+        None,
+    );
+    r.split(
+        "103 之后不是 HTTP",
+        b"HTTP/1.1 103 Early Hints\r\n\r\nSSH-2.0-OpenSSH_9.0\r\n\r\n",
+        None,
+    );
+    r.value(
+        "103 之后的 Location",
+        b"HTTP/1.1 103 Early Hints\r\nLocation: /wrong\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /right\r\n\r\n",
+        "location:",
+        Some("/right"),
+    );
+    r.value(
+        "103 之后的 Content-Type",
+        b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html; charset=gbk\r\n\r\nx",
+        "content-type:",
+        Some("text/html; charset=gbk"),
+    );
+    r.redirect(
+        "103 + 302 跟着 302",
+        b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n",
+        Some((302, "/next")),
+    );
+
     println!("http-head: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
         std::process::exit(1);

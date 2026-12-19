@@ -97,20 +97,45 @@ pub fn head_end(raw: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Status line plus the framing the browser needs: `(code, body_at, chunked)`.
+/// The head of the response that actually carries the answer, skipping the
+/// `1xx` interim responses that may sit in front of it.
 ///
-/// A head that does not start with `HTTP/` is not a response at all (`None`),
-/// and so is one whose status field is not three digits: a proxy that answers
-/// with a banner, or a body-only fragment, must not be rendered as a page with
-/// weird bytes under a "Done" status.
-pub fn split(raw: &[u8]) -> Option<(i32, usize, bool)> {
-    let (head_end_at, body_at) = head_end(raw)?;
-    let head = &raw[..head_end_at];
-
-    if !starts_ci(head, b"HTTP/") {
-        return None;
+/// `103 Early Hints` is what made this necessary: a CDN or a modern reverse
+/// proxy answers `103 Early Hints` (with `Link: rel=preload` headers) and then
+/// the real `200` in the same byte stream. Every caller that read the *first*
+/// head then saw `103` as the response, took the real status line and headers
+/// as its body, and rendered them as the page. `100 Continue` (a server that
+/// answers before the body arrives) and `102 Processing` have the same shape.
+/// `101 Switching Protocols` is *not* interim - it hands the connection to
+/// another protocol and is final for HTTP - so it is returned as-is.
+///
+/// Returns `(head_start, head_end, body_at)` with absolute offsets into `raw`,
+/// so a caller can read the final response's headers and body without knowing
+/// how many interim blocks came before. `None` when the stream is not HTTP at
+/// all, or when it ends inside an interim response (nothing to show yet).
+pub fn response_head(raw: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut at = 0usize;
+    loop {
+        let rest = &raw[at..];
+        let (head_end, body_at) = head_end(rest)?;
+        if !starts_ci(rest, b"HTTP/") {
+            return None;
+        }
+        let code = status_code(&rest[..head_end])?;
+        if (100..200).contains(&code) && code != 101 {
+            at += body_at;
+            if at >= raw.len() {
+                return None; /* only interim responses so far */
+            }
+            continue;
+        }
+        return Some((at, at + head_end, at + body_at));
     }
-    /* Version token, then the status code. */
+}
+
+/// The three-digit status code of a head, or `None` when the status line is
+/// not three digits (a banner, a body-only fragment, a proxy error page).
+fn status_code(head: &[u8]) -> Option<i32> {
     let mut i = 0usize;
     while i < head.len() && head[i] != b' ' && head[i] != b'\t' && head[i] != b'\r' {
         i += 1;
@@ -127,6 +152,22 @@ pub fn split(raw: &[u8]) -> Option<(i32, usize, bool)> {
     if i - digits_at != 3 || !(100..=999).contains(&code) {
         return None;
     }
+    Some(code)
+}
+
+/// Status line plus the framing the browser needs: `(code, body_at, chunked)`.
+///
+/// A head that does not start with `HTTP/` is not a response at all (`None`),
+/// and so is one whose status field is not three digits: a proxy that answers
+/// with a banner, or a body-only fragment, must not be rendered as a page with
+/// weird bytes under a "Done" status.
+///
+/// `1xx` interim responses in front of the real one are skipped (see
+/// `response_head`); `body_at` and `chunked` belong to the final response.
+pub fn split(raw: &[u8]) -> Option<(i32, usize, bool)> {
+    let (head_start, head_end_at, body_at) = response_head(raw)?;
+    let head = &raw[head_start..head_end_at];
+    let code = status_code(head)?;
     let chunked = head.split(|c| *c == b'\n').any(|l| {
         let l = trim_cr(l);
         starts_ci(l, b"transfer-encoding:") && contains_ci(l, b"chunked")
@@ -142,8 +183,8 @@ pub fn split(raw: &[u8]) -> Option<(i32, usize, bool)> {
 /// one byte past the field name, found the space before the value, and read
 /// every `Location` as absent.
 pub fn value<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let (head_end_at, _) = head_end(raw)?;
-    let head = &raw[..head_end_at];
+    let (head_start, head_end_at, _) = response_head(raw)?;
+    let head = &raw[head_start..head_end_at];
     let mut lines = head.split(|c| *c == b'\n');
 
     let _ = lines.next(); /* status line */

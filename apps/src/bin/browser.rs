@@ -1645,11 +1645,14 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
 fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
     /* Same head framing as the loader: a server answering with bare LF still
      * hands out its Set-Cookie, instead of the jar scanning the whole body for
-     * lines that start with "set-cookie:". */
-    let end = http_head::head_end(raw)
-        .map(|(head_end, _)| head_end)
-        .unwrap_or(raw.len());
-    let head = &raw[..end];
+     * lines that start with "set-cookie:". A `103 Early Hints` block in front
+     * of the real response is skipped, so the session cookie that ships with
+     * the 200 and not with the hints is the one that gets stored. */
+    let (start, end) = match http_head::response_head(raw) {
+        Some((head_start, head_end, _)) => (head_start, head_end),
+        None => (0, raw.len()),
+    };
+    let head = &raw[start..end];
     let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
     /* One clock read for the whole response: `Expires`/`Max-Age` are compared
      * against it, and a logout line (`Max-Age=0`) has to delete the session
@@ -2793,8 +2796,8 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * read as UTF-8 and skipped the transcode - the header scan found the word
      * in the body first. A `Content-Type` that really names a charset still
      * wins, because the head is where it lives. */
-    let head_for_charset: &[u8] = match http_head::head_end(&buf[..got]) {
-        Some((head_end, _)) => &buf[..head_end],
+    let head_for_charset: &[u8] = match http_head::response_head(&buf[..got]) {
+        Some((head_start, head_end, _)) => &buf[head_start..head_end],
         None => &buf[..got],
     };
     if charset::declared(head_for_charset, body) && core::str::from_utf8(body).is_err() {
