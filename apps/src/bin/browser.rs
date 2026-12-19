@@ -148,6 +148,11 @@ const RULE_CAP: usize = 512;
 const RES_MAX: usize = 64;
 const ID_MAX: usize = 256;
 const ID_NAME_MAX: usize = 64;
+/* `class` 要比 `id` 宽：id 是一个名字，class 是一串工具类，真实页面里
+ * `class="flex items-center justify-between px-4 py-2 bg-white"` 这种长度
+ * 超过 64 字节很常见，截断在 64 就把尾巴上的类名整批丢掉——那正是这一批
+ * 多类名支持要救的东西。32 个开元素槽各多 64 字节，一共 2 KiB。 */
+const CLASS_MAX: usize = 128;
 const JS_VAR_MAX: usize = 64;
 const JS_VAL_MAX: usize = 256;
 
@@ -864,7 +869,10 @@ fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
         let mut end = 0;
         while end < rest.len() && rest[end] != b'.' && rest[end] != b'#' { end += 1; }
         let name = &rest[..end];
-        if (kind == b'.' && !eq_ci(class, name)) || (kind == b'#' && !eq_ci(id, name)) {
+        /* `.cls` 要对的是 `class` 里**某一个**记号，不是整串：整串相等只能
+         * 匹配「只有一个类名」的元素，`class="btn btn-primary"` 谁也匹配不上。 */
+        if (kind == b'.' && !html_css_decl::class_has(class, name))
+            || (kind == b'#' && !eq_ci(id, name)) {
             return false;
         }
         rest = &rest[end..];
@@ -1053,13 +1061,14 @@ unsafe fn open_fill(slot: usize, name: &[u8], raw: &[u8]) {
     let nt = name.len().min(16);
     e.tag[..nt].copy_from_slice(&name[..nt]);
     e.tag_len = nt as u8;
-    let mut a = [0u8; ID_NAME_MAX];
+    let mut a = [0u8; CLASS_MAX];
     if let Some(v) = attr_value(raw, b"class", &mut a) {
-        e.class[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
-        e.class_len = v.min(ID_NAME_MAX) as u8;
+        e.class[..v.min(CLASS_MAX)].copy_from_slice(&a[..v.min(CLASS_MAX)]);
+        e.class_len = v.min(CLASS_MAX) as u8;
     } else { e.class_len = 0; }
-    if let Some(v) = attr_value(raw, b"id", &mut a) {
-        e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
+    let mut b = [0u8; ID_NAME_MAX];
+    if let Some(v) = attr_value(raw, b"id", &mut b) {
+        e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&b[..v.min(ID_NAME_MAX)]);
         e.id_len = v.min(ID_NAME_MAX) as u8;
     } else { e.id_len = 0; }
     let nr = raw.len().min(256);
@@ -1152,7 +1161,7 @@ fn find_close(src: &[u8], from: usize, name: &[u8]) -> usize {
 struct OpenEl {
     tag: [u8; 16],
     tag_len: u8,
-    class: [u8; ID_NAME_MAX],
+    class: [u8; CLASS_MAX],
     class_len: u8,
     id: [u8; ID_NAME_MAX],
     id_len: u8,
@@ -1170,7 +1179,7 @@ struct OpenEl {
 
 impl OpenEl {
     const fn new() -> Self {
-        OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
+        OpenEl { tag: [0; 16], tag_len: 0, class: [0; CLASS_MAX], class_len: 0,
                  id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0,
                  hidden: false, invisible: false }
     }

@@ -171,3 +171,38 @@ pub fn visibility_value(val: &[u8]) -> Option<bool> {
     }
     None
 }
+
+/// `class="…"` 里有没有 `name` 这个类名。
+///
+/// `class` 是**一组**用空白隔开的记号，不是一整串：`<div class="card wide">`
+/// 同时属于 `.card` 和 `.wide`。这里以前拿整个属性值去和选择器里的名字比
+/// 整串相等，于是只要写了两个类名，这条元素就谁也匹配不上——`btn btn-primary`
+/// 这种写法在真实页面里是主流（Bootstrap、Tailwind 出来的每个元素都是
+/// 一串工具类），它们的样式整批失效，页面上只剩正文本身。
+///
+/// 判定是**整词**相等而不是子串：`class="btn-primary"` 不能命中 `.btn`，
+/// `class="wide-2"` 也不能命中 `.wide`。分隔符按 CSS 的空白定义（空格、
+/// 制表、回车、换行、换页），所以 `class=" a \n b "` 里的 `a`、`b` 都算。
+///
+/// 大小写：HTML 规定 `class` 的值**区分大小写**，这里与浏览器既有的
+/// 标签名比较保持一致，仍然不区分——改这一条会同时改变已有页面的匹配结果，
+/// 需要单独一轮取证，不在「多类名」这条修复的范围里。
+pub fn class_has(attr: &[u8], name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < attr.len() {
+        while i < attr.len() && is_ws(attr[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < attr.len() && !is_ws(attr[i]) {
+            i += 1;
+        }
+        if i > start && eq_ci(&attr[start..i], name) {
+            return true;
+        }
+    }
+    false
+}
