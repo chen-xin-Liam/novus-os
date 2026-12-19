@@ -94,8 +94,15 @@ fn trim(s: &[u8]) -> &[u8] {
 ///
 /// `attrs` 是第一条 `;` 起的原文，含分号本身。属性名没有 `=` 的直接跳过：
 /// `HttpOnly`、`Secure` 这种开关由 `flag()` 单独判定。
+///
+/// 同名属性出现多次时取**最后**一个：RFC 6265 5.2.2 把每个属性按出现顺序
+/// 追加到 cookie-attribute-list，5.3 每一步读的都是 "the last attribute ...
+/// with an attribute-name of X"（Domain / Path / Max-Age / Expires 都一样）。
+/// 取第一个会让 `Path=/; Path=/shop` 这种覆盖写法落到旧的宽路径上，而服务端
+/// 是按后者发出去的。
 fn attr<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let mut rest = attrs;
+    let mut found = None;
 
     while !rest.is_empty() {
         let end = rest.iter().position(|c| *c == b';').unwrap_or(rest.len());
@@ -108,10 +115,10 @@ fn attr<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         let k = trim(&seg[..eq]);
 
         if k.len() == name.len() && k.eq_ignore_ascii_case(name) {
-            return Some(trim(&seg[eq + 1..]));
+            found = Some(trim(&seg[eq + 1..]));
         }
     }
-    None
+    found
 }
 
 /// 开关型属性（`Secure`）在不在。RFC 6265 5.3 第 9 步只认属性名，不认值：
@@ -612,20 +619,23 @@ impl Jar {
          * Expires"都是删除——退出登录发的就是这种形状。没有 `self.now`
          * 就判不了绝对时间：此时只执行不需要钟的 `Max-Age<=0`，正的
          * Max-Age 与 Expires 退化成会话级，宁可在本进程里多留一会，也不能
-         * 因为"不知道现在几点"把用户的会话全清掉。 */
+         * 因为"不知道现在几点"把用户的会话全清掉。
+         *
+         * `Max-Age` 的值不合语法时按 5.2.2 只丢这一个属性，`Expires` 仍然
+         * 生效（5.3 的 "otherwise" 分支）。以前把整段换成 None 就不再回头看
+         * Expires，`Set-Cookie: sid=x; Max-Age=soon; Expires=Thu, 01 Jan 1970
+         * 00:00:01 GMT` 这种删除指令会变成一条进程内一直有效的会话 Cookie。 */
         let mut expires_at: i64 = 0;
         let mut delete = value.is_empty();
+        let max_age = attr(attrs, b"max-age").and_then(parse_max_age);
 
-        match attr(attrs, b"max-age") {
-            Some(ma) => match parse_max_age(ma) {
-                Some(d) if d <= 0 => delete = true, /* 立刻过期 */
-                Some(d) => {
-                    if self.now > 0 {
-                        expires_at = self.now.saturating_add(d);
-                    }
+        match max_age {
+            Some(d) if d <= 0 => delete = true, /* 立刻过期 */
+            Some(d) => {
+                if self.now > 0 {
+                    expires_at = self.now.saturating_add(d);
                 }
-                None => { /* 坏属性整段忽略，不猜 */ }
-            },
+            }
             None => {
                 if let Some(t) = attr(attrs, b"expires").and_then(parse_http_date) {
                     if self.now > 0 && t <= self.now {

@@ -566,6 +566,58 @@ fn main() {
     tj.store(b"Example.COM.", b"/", b"sid=abs; Path=/");
     r.header_is(&tj, b"example.com", b"sid=abs");
 
+    /* 28. 属性重复出现与坏值（RFC 6265 5.2.2 追加顺序 + 5.3 "last attribute"）。
+     * 服务端和框架很常写成"默认值 + 覆盖值"两条同名属性，5.3 每一步读的都是
+     * cookie-attribute-list 里**最后**一个；取第一个会把 `Path=/shop; Path=/`
+     * 落成窄路径（该站点其余页面都收不到会话），把 `Expires=<过去>; Expires=
+     * <将来>` 落成删除。`Max-Age` 的值不合语法时，5.2.2 只丢这一个属性，5.3
+     * 的 otherwise 分支仍要回到 `Expires`——以前整条 `match` 落到 None 就不再
+     * 看 Expires，删除指令变成一条进程内一直有效的会话 Cookie。 */
+    let mut uj = Jar::new();
+    uj.now = T;
+    r.ok(
+        "Max-Age=soon keeps the cookie but Expires still governs",
+        !uj.store(
+            b"h.test",
+            b"/",
+            b"sid=x; Path=/; Max-Age=soon; Expires=Thu, 01 Jan 1970 00:00:01 GMT",
+        ),
+        b"bad Max-Age with past Expires",
+    );
+    r.header_is(&uj, b"h.test", b"");
+    r.ok(
+        "Max-Age=+5 is not a number, Expires=2097 applies",
+        uj.store(
+            b"h.test",
+            b"/",
+            b"sid=y; Path=/; Max-Age=+5; Expires=Wed Nov  6 08:49:37 2097 GMT",
+        ),
+        b"bad Max-Age with future Expires",
+    );
+    uj.now = T + 60;
+    r.header_is(&uj, b"h.test", b"sid=y");
+    uj.now = 4_100_000_000;
+    r.header_is(&uj, b"h.test", b"");
+
+    let mut vj = Jar::new();
+    vj.now = T;
+    /* 两条 Path，后者覆盖前者：作用域是 "/"（不是 "/shop"）。 */
+    vj.store(b"h.test", b"/", b"sid=1; Path=/shop; Path=/");
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1");
+    r.header_is_at(&vj, b"h.test", b"/other", b"sid=1");
+    r.header_is_at(&vj, b"h.test", b"/shop/cart", b"sid=1");
+    /* 反过来就是另一条 Cookie（Path 是身份的一部分），窄路径先发。 */
+    vj.store(b"h.test", b"/", b"sid=2; Path=/; Path=/shop; Max-Age=60");
+    r.header_is_at(&vj, b"h.test", b"/shop/cart", b"sid=2; sid=1");
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1");
+
+    vj.store(
+        b"h.test",
+        b"/",
+        b"k=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Expires=Wed Nov  6 08:49:37 2097 GMT",
+    );
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1; k=1");
+
     println!("cookie: {} checks, {} failures", r.checks, r.fails);
 
     if r.fails != 0 {
