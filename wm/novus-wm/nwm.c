@@ -1459,7 +1459,17 @@ static void win_maximize(nwm_window_t *w) {
   if (w->state == 2u) {
     return;
   }
-  w->restore = w->rect;
+  /* Only a window that is not already maximized has a normal rectangle worth
+   * remembering. A window minimized *while maximized* still carries the
+   * maximized rect, so saving it here would throw the pre-maximize geometry
+   * away and the window could never come back to its old size (maximize it
+   * again from the dock, then restore, and it fills the screen forever).
+   * `was_max` marks exactly that case; a window minimized from a normal size
+   * still has to be saved, because it may have been resized since its last
+   * restore. */
+  if (w->was_max == 0u) {
+    w->restore = w->rect;
+  }
   w->state = 2u;
   w->was_max = 0u;
   w->rect = win_max_rect();
@@ -2453,36 +2463,111 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
  * top-right corner, so a grip along the top would steal both. The band is
  * a few pixels (scaled) and only exists on a normal window - a maximized one
  * has no frame to pull, and a minimized one has none on screen.
+ *
+ * Six logical pixels are four real pixels at 1024x768, which is a one-pixel
+ * wide target for a mouse: the first QEMU pass at this feature missed the
+ * right edge twice by landing on the border itself. So the band also reaches
+ * a little way OUTSIDE the frame, where nothing else can live: a press just
+ * past the edge is the same gesture as a press just inside it, and the target
+ * doubles without taking anything from the client area (a scrollbar hugs the
+ * inside of the right edge, so widening inward would eat its clicks).
  */
-#define NWM_GRIP_PX 6
+#define NWM_GRIP_PX     6 /* inside the frame */
+#define NWM_GRIP_OUT_PX 5 /* outside the frame */
 #define NWM_EDGE_L  0x1u
 #define NWM_EDGE_R  0x2u
 #define NWM_EDGE_B  0x4u
 
-/* Which frame edges the point is on, 0 when it is client area or caption. */
-static UINT8 frame_edge(const nwm_window_t *w, INT32 x, INT32 y) {
-  INT32 g = ng_ui_px(NWM_GRIP_PX);
+/* Edge bits for a point `g` pixels inside `r`. Shared with the outside band
+ * and the self test so all three agree on where an edge begins. */
+static UINT8 edge_band_inside(const nd_rect_t *r, INT32 g, INT32 x, INT32 y) {
   UINT8 e = 0u;
 
-  if (w->used == 0u || w->state != 0u) {
+  if (!nd_rect_contains(*r, x, y)) {
     return 0u;
   }
-  if (!nd_rect_contains(w->rect, x, y)) {
-    return 0u;
-  }
-  if (y < w->rect.y + NWM_TITLE_H) {
+  if (y < r->y + NWM_TITLE_H) {
     return 0u; /* the caption owns the top band */
   }
-  if (x < w->rect.x + g) {
+  if (x < r->x + g) {
     e |= NWM_EDGE_L;
   }
-  if (x >= w->rect.x + w->rect.w - g) {
+  if (x >= r->x + r->w - g) {
     e |= NWM_EDGE_R;
   }
-  if (y >= w->rect.y + w->rect.h - g) {
+  if (y >= r->y + r->h - g) {
     e |= NWM_EDGE_B;
   }
   return e;
+}
+
+/* Edge bits for a point `s` pixels outside `r`. Only the three grabbable
+ * edges count, and the caption band still owns the top: a press above a
+ * window's top-left corner is not a resize. */
+static UINT8 edge_band_outside(const nd_rect_t *r, INT32 s, INT32 x, INT32 y) {
+  UINT8 e = 0u;
+  int   l, rt, b;
+
+  l  = (x < r->x && x >= r->x - s);                  /* left of the frame */
+  rt = (x >= r->x + r->w && x <= r->x + r->w + s);   /* right of it */
+  b  = (y >= r->y + r->h && y <= r->y + r->h + s);   /* below it */
+
+  if (y < r->y + NWM_TITLE_H || y > r->y + r->h + s) {
+    return 0u;
+  }
+  if ((l || rt) && y <= r->y + r->h + s) {
+    if (x < r->x - s || x > r->x + r->w + s) {
+      return 0u;
+    }
+  }
+  if (b && (x < r->x - s || x > r->x + r->w + s)) {
+    return 0u;
+  }
+  if (l) {
+    e |= NWM_EDGE_L;
+  }
+  if (rt) {
+    e |= NWM_EDGE_R;
+  }
+  if (b) {
+    e |= NWM_EDGE_B;
+  }
+  return e;
+}
+
+/* Which frame edges the point is on, 0 when it is client area or caption. */
+static UINT8 frame_edge(const nwm_window_t *w, INT32 x, INT32 y) {
+  if (w->used == 0u || w->state != 0u) {
+    return 0u;
+  }
+  return edge_band_inside(&w->rect, ng_ui_px(NWM_GRIP_PX), x, y);
+}
+
+/* The same grab, reached from just outside the frame. Returns the window
+ * index (top of the z order first) and its edge bits, or -1. Only called when
+ * no window contains the point, so it can never take a click from a client. */
+static int frame_edge_outside(INT32 x, INT32 y, UINT8 *edge_out) {
+  UINT32 i;
+  INT32  s = ng_ui_px(NWM_GRIP_OUT_PX);
+
+  if (s < 1) {
+    s = 1;
+  }
+  for (i = g_zcount; i > 0u; i--) {
+    int           idx = (int)g_z[i - 1u];
+    nwm_window_t *w = &g_wins[idx];
+    UINT8         e;
+
+    if (w->used == 0u || w->state != 0u) {
+      continue;
+    }
+    e = edge_band_outside(&w->rect, s, x, y);
+    if (e != 0u) {
+      *edge_out = e;
+      return idx;
+    }
+  }
+  return -1;
 }
 
 /* Frame geometry for a drag on `edge` that travelled (dx,dy) since the press.
@@ -2745,6 +2830,31 @@ static void route(const nd_event_t *ev) {
 
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
+      /* A left press just outside a normal window's frame is the same grab as
+       * one just inside it. Taken before the shell sees the click so the
+       * band outside the window is not dead desktop. `frame_edge_outside`
+       * only looks at points no window covers, so a client never loses a
+       * click to it. */
+      if ((ev->button & ND_BUTTON_LEFT) != 0u && modal < 0) {
+        UINT8 edge = 0u;
+        int   near = frame_edge_outside(ev->x, ev->y, &edge);
+
+        if (near >= 0) {
+          idx = near;
+          z_raise(idx);
+          focus_set(idx);
+          damage_frame(g_wins[idx].rect);
+          caption_click_forget();
+          g_swallow_up = 0u;
+          g_capture = idx;
+          g_rsz = idx;
+          g_rsz_edge = edge;
+          g_rsz_rect = g_wins[idx].rect;
+          g_rsz_x0 = ev->x;
+          g_rsz_y0 = ev->y;
+          break;
+        }
+      }
       caption_click_forget();
       if (modal < 0) {
         /* The shell owns this click (dock/start/quick/desktop). The window is
@@ -4066,6 +4176,57 @@ int nwm_selftest(void) {
                                 w->rect.y + w->rect.h - 3) == 0u,
                      "a maximized frame has nothing to pull");
       w->state = 0u;
+    }
+
+    /* The outside band. Six logical pixels scale to four real ones at
+     * 1024x768, so a press one pixel past the edge has to work too - that is
+     * the difference between a grip a mouse can find and one it cannot. The
+     * rect goes through volatile so gcc cannot fold these calls away. */
+    {
+      volatile nd_rect_t vr;
+      nd_rect_t          rr;
+      INT32              s = ng_ui_px(NWM_GRIP_OUT_PX);
+      INT32              midy;
+
+      if (s < 1) {
+        s = 1;
+      }
+      vr.x = 100;
+      vr.y = 100;
+      vr.w = 300;
+      vr.h = 200;
+      rr = *(const nd_rect_t *)&vr;
+      midy = rr.y + rr.h / 2;
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + 1, midy) == NWM_EDGE_R,
+                     "a pixel right of the frame is a right-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x - 1, midy) == NWM_EDGE_L,
+                     "a pixel left of the frame is a left-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w / 2,
+                                       rr.y + rr.h + 1) == NWM_EDGE_B,
+                     "a pixel below the frame is a bottom-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + s + 1, midy) == 0u,
+                     "past the slack it is desktop, not a grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + 1, rr.y + 4) == 0u,
+                     "the caption band stays a caption outside the frame too");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w - 20, midy) == 0u,
+                     "a point inside the frame is not the outside band");
+    }
+
+    /* Maximize a window that is minimized *from* a maximized state: the
+     * restore rectangle is still the pre-maximize geometry and must survive,
+     * or the window is stuck at full size for the rest of the session. */
+    if (w != 0) {
+      nd_rect_t orig = w->rect;
+
+      w->state = 0u;
+      w->was_max = 0u;
+      win_maximize(w);
+      win_minimize(w);
+      win_maximize(w);
+      win_unmaximize(w);
+      pass &= expect(w->state == 0u && w->rect.x == orig.x && w->rect.y == orig.y &&
+                         w->rect.w == orig.w && w->rect.h == orig.h,
+                     "maximizing a minimized-maximized window keeps its old size");
     }
   }
 
