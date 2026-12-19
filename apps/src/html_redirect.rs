@@ -277,15 +277,9 @@ fn decode_refs(value: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// `&…;` 在属性值里的那一小段。名字超过 10 字节的引用不存在（见
-/// html_entity::decode 的上限），扫描窗口只开 12 字节。
+/// 属性值里的一处字符引用。省略分号的写法（`&amp` `&#38`）按 HTML 的
+/// "missing-semicolon" 规则照样成立，但属性值里后面紧跟字母数字或 `=` 时
+/// 不解码；两条规则都在 html_entity::at() 里。
 fn entity_at(src: &[u8]) -> Option<(char, usize)> {
-    if src.first() != Some(&b'&') {
-        return None;
-    }
-    let semi = src.iter().take(12).position(|c| *c == b';')?;
-    if semi < 2 {
-        return None;
-    }
-    html_entity::decode(&src[1..semi]).map(|c| (c, semi + 1))
+    html_entity::at(src, true)
 }

@@ -213,6 +213,38 @@ fn main() {
     r.attr("prefix is not a match", b" altx=\"no\"", b"alt", None);
     r.attr("attr without value", b" alt", b"alt", Some(b""));
     r.attr("unknown entity kept", b" alt=\"a&nope;b\"", b"alt", Some(b"a&nope;b"));
+    /* 省略分号：属性值里的 legacy 名字照样解码，但后面紧跟字母数字或 `=`
+     * 时必须保持字面量（HTML 13.2.5.72），否则一条带查询串的链接会被改字。 */
+    r.attr(
+        "no semicolon legacy in attr",
+        b" alt=\"a&nbsp b\"",
+        b"alt",
+        Some("a\u{00A0} b".as_bytes()),
+    );
+    r.attr(
+        "no semicolon before alnum stays literal",
+        b" href=\"/x?a&copy=2\"",
+        b"href",
+        Some(b"/x?a&copy=2"),
+    );
+    r.attr(
+        "no semicolon before letter stays literal",
+        b" href=\"/a&nbspx\"",
+        b"href",
+        Some(b"/a&nbspx"),
+    );
+    r.attr(
+        "semicolon still decoded in attr",
+        b" href=\"/x?a=1&amp;b=2\"",
+        b"href",
+        Some(b"/x?a=1&b=2"),
+    );
+    r.attr(
+        "numeric without semicolon",
+        b" alt=\"x&#169\"",
+        b"alt",
+        Some(b"x\xc2\xa9"),
+    );
     /* 大于号就是标签结束：切片里带 '>' 时必须在它那里停，而不是原地打转。
      * 这里的三条以前会让进程一直转下去（用例挂死，不是失败）——属性名扫描
      * 见到 '>' 得空名字、又不是 '='，外层循环原地重来。 */
@@ -240,6 +272,20 @@ fn main() {
     r.title("missing title", b"<p>none</p>", b"", 32);
     r.title("whitespace only", b"<title>   </title>", b"", 32);
     r.title("no close tag", b"<title>open", b"open", 32);
+    /* 标题是正文，不是属性值：省略分号的 legacy 名字没有「后跟字母数字就
+     * 不解码」那条限制，`&nbsp` `&copy` 都按引用走。 */
+    r.title(
+        "no semicolon nbsp in title",
+        b"<title>A&nbspB</title>",
+        "A\u{00A0}B".as_bytes(),
+        32,
+    );
+    r.title(
+        "no semicolon copy in title",
+        "<title>&copy 2026 某站</title>".as_bytes(),
+        "\u{00A9} 2026 某站".as_bytes(),
+        32,
+    );
     /* 中文标题在 32 字节缓冲里通常切在序列中间：必须退到边界。 */
     r.title("truncate on char boundary", "<title>abcdefghij中文</title>".as_bytes(), b"abcdefghij", 12);
     r.title("out cap respected", b"<title>abcdef</title>", b"abc", 4);

@@ -230,6 +230,97 @@ fn numeric(name: &[u8]) -> Option<char> {
     char::from_u32(v)
 }
 
+/// HTML 4 就有的那批名字：浏览器允许它们省掉结尾的 `;`。
+///
+/// 老 CMS、手写页面、Word 粘出来的正文里到处都是 `&nbsp` `&copy 2026`
+/// 这种没有分号的写法，浏览器一律按引用解码，所以页面上看不到字面量。
+/// 只收 HTML 4 的名单：`&hellip` `&mdash` `&trade` 这些是 HTML 5 才有的，
+/// 没有 `;` 时必须保持字面量，否则正文里 "&hellip2" 这类普通文本会被改字。
+#[inline]
+fn legacy(name: &[u8]) -> bool {
+    const EXTRA: [&[u8]; 24] = [
+        b"amp", b"lt", b"gt", b"quot", b"copy", b"reg", b"times", b"divide", b"middot", b"deg",
+        b"plusmn", b"sup1", b"sup2", b"sup3", b"frac12", b"frac14", b"frac34", b"laquo",
+        b"raquo", b"sect", b"para", b"cent", b"pound", b"yen",
+    ];
+    if eq(name, b"nbsp") {
+        return true;
+    }
+    for &n in EXTRA.iter() {
+        if eq(name, n) {
+            return true;
+        }
+    }
+    /* Latin-1 的字母（`&uuml;` `&Aring;` …）在 HTML 4 里全都没有分号写法。 */
+    for &(n, _) in LATIN1.iter() {
+        if eq(name, n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 一处字符引用：`src` 从 `&` 开始。返回 (字符, 吃掉的字节数)。
+///
+/// 与 `decode` 的区别是按 HTML 规范允许省略结尾的 `;`（"missing-semicolon-
+/// after-character-reference" 只是个 parse error，引用照样生效）：数字引用
+/// 读到的数字就是引用本身，名字引用只有 legacy 那批能省。属性值里还有一条
+/// 额外规则（HTML 13.2.5.72）：省略分号的引用后面紧跟字母数字或 `=` 时不解码，
+/// 否则 `href="?a=1&copy=2"` 会被改成一个带 © 的地址——这正是 PHP 链接里
+/// `&amp;` 之外最常见的写法。
+pub fn at(src: &[u8], in_attr: bool) -> Option<(char, usize)> {
+    if src.first() != Some(&b'&') {
+        return None;
+    }
+    if src.len() > 1 && src[1] == b'#' {
+        let hex = src.len() > 2 && (src[2] == b'x' || src[2] == b'X');
+        let first = if hex { 3 } else { 2 };
+        let mut j = first;
+        /* `#x10FFFF` 是 8 个字节，再长的数字串不可能是引用（和 decode()
+         * 的 10 字节上限一致）。 */
+        while j < src.len()
+            && j - first < 8
+            && digit(src[j], if hex { 16 } else { 10 }).is_some()
+        {
+            j += 1;
+        }
+        if j == first {
+            return None;
+        }
+        let c = numeric(&src[1..j])?;
+        let n = if j < src.len() && src[j] == b';' { j + 1 } else { j };
+        return Some((c, n));
+    }
+    /* 最长匹配：`&notin` 比 `&not` 长，规范取表里能认出来的那个最长的名字。 */
+    let max = (src.len() - 1).min(10);
+    let mut best = 0usize;
+    for n in 1..=max {
+        if decode(&src[1..1 + n]).is_some() {
+            best = n;
+        }
+    }
+    if best == 0 {
+        return None;
+    }
+    let name = &src[1..1 + best];
+    let c = decode(name)?;
+    let next = 1 + best;
+    if next < src.len() && src[next] == b';' {
+        return Some((c, next + 1));
+    }
+    if !legacy(name) {
+        return None;
+    }
+    if in_attr {
+        if let Some(&b) = src.get(next) {
+            if b.is_ascii_alphanumeric() || b == b'=' {
+                return None;
+            }
+        }
+    }
+    Some((c, next))
+}
+
 /// 解码 `&…;` 中间的那段名字（`amp`、`#169`、`#xA9`）。不认识返回 `None`。
 pub fn decode(name: &[u8]) -> Option<char> {
     /* 最长的是 `#x10FFFF` 9 个字节；再长的名字不可能是引用。 */

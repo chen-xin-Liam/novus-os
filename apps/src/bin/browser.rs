@@ -1615,21 +1615,21 @@ fn bq_indent(out: &mut [u8], n: &mut usize, bq: usize, sid: u8) {
 }
 
 fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
-    /* Entities are short; a miss copies the '&' and lets the text through.
-     * The names themselves live in apps/src/html_entity.rs so the host test
-     * drives the same table the browser uses. */
+    /* One character reference, ended by ';' or - the missing-semicolon form
+     * every old CMS writes - by whatever byte follows a legacy name or a
+     * numeric reference (`&nbsp` `&copy 2026` `&#169`). Text is the lenient
+     * side; attribute values keep the extra "followed by a name character"
+     * rule, which lives in html_entity::at(). A miss copies the '&' and lets
+     * the text through. The names themselves live in apps/src/html_entity.rs
+     * so the host tests drive the same table the browser uses. */
     let rest = &src[*i..];
-    let semi = rest.iter().take(12).position(|c| *c == b';');
-
-    if let Some(s) = semi {
-        if let Some(c) = html_entity::decode(&rest[1..s]) {
-            let mut enc = [0u8; 4];
-            for b in c.encode_utf8(&mut enc).as_bytes() {
-                push_byte(out, n, *b);
-            }
-            *i += s + 1;
-            return;
+    if let Some((c, used)) = html_entity::at(rest, false) {
+        let mut enc = [0u8; 4];
+        for b in c.encode_utf8(&mut enc).as_bytes() {
+            push_byte(out, n, *b);
         }
+        *i += used;
+        return;
     }
     push_byte(out, n, b'&');
     *i += 1;

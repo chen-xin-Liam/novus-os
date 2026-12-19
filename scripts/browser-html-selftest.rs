@@ -10,7 +10,15 @@
 #[path = "../apps/src/html_entity.rs"]
 mod html_entity;
 
-use html_entity::decode;
+use html_entity::{at, decode};
+
+/* `a!(runner, "&nbsp", in_attr, want)`：一处字符引用从 `&` 开始的完整解析结果
+ * （字符 + 吃掉的字节数），比单独测 `decode` 更能钉住「省略分号」的边界。 */
+macro_rules! a {
+    ($r:expr, $src:expr, $attr:expr, $want:expr) => {
+        $r.one($src, $attr, $want)
+    };
+}
 
 struct Runner {
     checks: u32,
@@ -20,6 +28,21 @@ struct Runner {
 impl Runner {
     fn new() -> Runner {
         Runner { checks: 0, fails: 0 }
+    }
+
+    fn one(&mut self, src: &[u8], in_attr: bool, want: Option<(char, usize)>) {
+        self.checks += 1;
+        let got = at(src, in_attr);
+        if got != want {
+            self.fails += 1;
+            println!(
+                "FAIL at {:?} (attr {}): want {:?}, got {:?}",
+                core::str::from_utf8(src).unwrap_or("<bytes>"),
+                in_attr,
+                want,
+                got
+            );
+        }
     }
 
     fn is(&mut self, name: &[u8], want: Option<char>) {
@@ -133,6 +156,26 @@ fn main() {
     r.is(b"#xD800", None);   /* 代理区 */
     r.is(b"#1", None);       /* C0 控制符 */
     r.is(b"abcdefghijk", None);
+
+    /* 省略分号（HTML 的 "missing-semicolon-after-character-reference"）。
+     * 浏览器把 `&nbsp` `&copy` `&#169` 照引用解码，页面里写的字面量就消失；
+     * 这里钉住三件事：正文里 legacy 名字与数字引用都能省分号、非 legacy 名字
+     * 不能省、属性值里后面紧跟字母数字或 `=` 时必须保持字面量。 */
+    a!(&mut r, b"&nbsp", false, Some(('\u{00A0}', 5)));
+    a!(&mut r, b"&copy 2026", false, Some(('\u{00A9}', 5)));
+    a!(&mut r, b"&ampx", false, Some(('&', 4)));
+    a!(&mut r, b"&#169", false, Some(('\u{00A9}', 5)));
+    a!(&mut r, b"&#xA9", false, Some(('\u{00A9}', 5)));
+    a!(&mut r, b"&nbsp;", false, Some(('\u{00A0}', 6)));
+    a!(&mut r, b"&hellip2", false, None);
+    a!(&mut r, b"&trade", false, None);
+    a!(&mut r, b"&copy=2", true, None);
+    a!(&mut r, b"&ampx", true, None);
+    a!(&mut r, b"&nbsp x", true, Some(('\u{00A0}', 5)));
+    a!(&mut r, b"&amp;b=2", true, Some(('&', 5)));
+    a!(&mut r, b"&notin", false, Some(('\u{00AC}', 4))); /* 最长匹配是 `not` */
+    a!(&mut r, b"&not", false, Some(('\u{00AC}', 4))); /* 表尾也能省分号 */
+    a!(&mut r, b"&not ", false, Some(('\u{00AC}', 4)));
 
     println!("html-entity: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
