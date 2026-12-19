@@ -429,11 +429,64 @@ fn draw(w: &mut wm::Win, st: &State) {
 
 /* ---- actions ----------------------------------------------------------- */
 
+/* The name the account will carry, after the spaces a paste brings along are
+ * dropped from both ends. Windows trims too, and a name that is only spaces is
+ * not a name: the kernel would store it (it rejects control bytes and '/' but
+ * has no opinion about a blank string), and the login screen would then need
+ * two spaces typed exactly - an account nobody can be told about. */
+fn trim_name(st: &mut State) {
+    let mut s = 0usize;
+    let mut e = st.user_len;
+
+    while s < e && (st.username[s] == b' ' || st.username[s] == b'\t') {
+        s += 1;
+    }
+    while e > s && (st.username[e - 1] == b' ' || st.username[e - 1] == b'\t') {
+        e -= 1;
+    }
+    if s == e {
+        st.user_len = 0;
+        st.username[0] = 0;
+        return;
+    }
+    if s > 0 {
+        let n = e - s;
+
+        for i in 0..n {
+            st.username[i] = st.username[s + i];
+        }
+        st.user_len = n;
+        st.username[n] = 0;
+    } else {
+        st.user_len = e;
+        st.username[e] = 0;
+    }
+}
+
 fn validate(st: &mut State) -> bool {
     st.error = "";
+    trim_name(st);
     if st.user_len < 2 {
         st.error = ui::l("用户名至少 2 个字符", "Use at least 2 characters");
         return false;
+    }
+    /* The kernel's own rule (session.c username_valid): printable text that is
+     * not a path separator. Said here so the wizard names the character
+     * instead of letting the setup call fail with a number nobody can read. */
+    let mut i = 0usize;
+
+    while i < st.user_len {
+        let c = st.username[i];
+
+        if c == b'/' {
+            st.error = ui::l("用户名不能包含 /", "The name cannot contain /");
+            return false;
+        }
+        if c < 0x20 || c == 0x7f {
+            st.error = ui::l("用户名不能包含控制字符", "The name cannot contain control characters");
+            return false;
+        }
+        i += 1;
     }
     if st.pass_len < 4 {
         st.error = ui::l("密码至少 4 个字符", "Use at least 4 characters");
@@ -458,6 +511,11 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
     let (ok, msg, known) = match rc {
         0 => (true, "", true),
         -2 => (false, ui::l("账户已存在", "That account already exists"), true),
+        /* The kernel's own guards for the request fields; the wizard now
+         * rejects both before calling, so these two only answer a state the
+         * front end cannot see (an unencodable byte from a pasted name). */
+        -21 => (false, ui::l("用户名不被系统接受", "The system did not accept the user name"), true),
+        -22 => (false, ui::l("密码不被系统接受", "The system did not accept the password"), true),
         -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later"), true),
         -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required"), true),
         -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
