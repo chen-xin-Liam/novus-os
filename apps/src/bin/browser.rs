@@ -422,7 +422,8 @@ fn needs_pct(b: u8) -> bool {
  * `tz_hours` 平移过的钟面，减掉偏移就是 UTC；时区偏移在 kernel/rtc.c 里本来
  * 就是整小时（RTC_TZ_MAX），所以不需要分钟。取不到钟就返回 0——罐子把 0 当
  * "这一层没有钟"，只执行 `Max-Age<=0` 这种不需要钟的删除，不会因为读不到
- * RTC 就把用户的会话当成过期全部清掉。 */
+ * RTC 就把用户的会话当成过期全部清掉。取不到时区就按 UTC 算，同样宁可让
+ * 罐子活久一点，也不把 -6 这类拒绝码当成偏移把时间推错方向。 */
 fn clock_epoch() -> i64 {
     match sys::localtime() {
         Some(t) => epoch_from_local(
@@ -432,7 +433,7 @@ fn clock_epoch() -> i64 {
             t.hour as i64,
             t.minute as i64,
             t.second as i64,
-            sys::tz_hours(),
+            sys::tz_hours().unwrap_or(0),
         )
         .unwrap_or(0),
         None => 0,

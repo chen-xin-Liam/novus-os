@@ -75,21 +75,45 @@ const MAX_ROWS: usize = 8;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     System,
+    Time,
     Look,
     Apps,
     Update,
     About,
 }
 
-const PAGES: [Page; 5] = [Page::System, Page::Look, Page::Apps, Page::Update, Page::About];
-const PAGE_NAMES: [&str; 5] = ["系统", "个性化", "应用", "更新", "关于"];
-const PAGE_SUB: [&str; 5] = [
+const PAGES: [Page; 6] = [
+    Page::System,
+    Page::Time,
+    Page::Look,
+    Page::Apps,
+    Page::Update,
+    Page::About,
+];
+const PAGE_NAMES: [&str; 6] = ["系统", "时间", "个性化", "应用", "更新", "关于"];
+const PAGE_SUB: [&str; 6] = [
     "设备信息与实时资源",
+    "时钟、日期与时区",
     "颜色与应用外观",
     "内置应用的运行状态",
     "系统与应用更新",
     "版本与实现说明",
 ];
+
+/// Index into the three per-page tables above. Deriving it once keeps the
+/// title, the subtitle and the rail from drifting apart when a page is added -
+/// before this, adding "时间" meant editing three parallel `match` blocks that
+/// each had to be renumbered by hand.
+fn page_index(p: Page) -> usize {
+    match p {
+        Page::System => 0,
+        Page::Time => 1,
+        Page::Look => 2,
+        Page::Apps => 3,
+        Page::Update => 4,
+        Page::About => 5,
+    }
+}
 
 struct State {
     page: Page,
@@ -104,6 +128,9 @@ struct State {
     confirm_pid: u64,
     confirm_left: u32,
     note: &'static str,
+    /// Second shown on the "时间" page by the last repaint, so the ticker
+    /// below only repaints when the clock face actually changes.
+    last_sec: u8,
     install_ok: bool,
     svc: i64,
     updates: [sys::UpdateInfo; MAX_ROWS],
@@ -171,6 +198,13 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.round_frame(x, y, g, at(7) - y, 1, c);
             w.fill(cx - 1, at(7), 2, at(9) - at(7), c);
             w.shape(wm::OP_HLINE, cx - g * 3 / 10, at(9), g * 7 / 10, 1, c);
+        }
+        Page::Time => {
+            /* Clock: the ring plus an hour hand pointing up and a minute hand
+             * pointing right, both from the centre. */
+            w.shape(wm::OP_CIRCLE, cx, cy, g * 4 / 10, 1, c);
+            w.shape(wm::OP_VLINE, cx, cy - g * 3 / 10, 0, g * 3 / 10, c);
+            w.shape(wm::OP_HLINE, cx, cy, g * 3 / 10, 1, c);
         }
         Page::Look => {
             /* Sun: the brightness the appearance page controls. OP_CIRCLE
@@ -370,6 +404,153 @@ fn preset_index(accent: u32) -> usize {
         i += 1;
     }
     0
+}
+
+/* ---- 时间页 ------------------------------------------------------------ */
+
+/* Weekday names, index 0 = Sunday: kernel/rtc.c computes the weekday as
+ * (days + 4) % 7, which makes 1970-01-01 - a Thursday - equal to 4. */
+const WD_ZH: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];
+const WD_EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/* The four zones the row of buttons offers: UTC, Beijing, Tokyo, New York.
+ * They are a shortcut, not the range - the - and + steppers reach every whole
+ * hour the kernel accepts. */
+const TZ_PRESETS: [i64; 4] = [0, 8, 9, -5];
+
+/// "HH:MM:SS". `ui::Buf::num` prints 9 as "9", and a clock that reads "9:5:3"
+/// is wrong in a way no amount of alignment hides.
+fn clock_str<'a>(t: &sys::LocalTime, out: &'a mut [u8; 8]) -> &'a str {
+    out[0] = b'0' + t.hour / 10;
+    out[1] = b'0' + t.hour % 10;
+    out[2] = b':';
+    out[3] = b'0' + t.minute / 10;
+    out[4] = b'0' + t.minute % 10;
+    out[5] = b':';
+    out[6] = b'0' + t.second / 10;
+    out[7] = b'0' + t.second % 10;
+    core::str::from_utf8(&out[..8]).unwrap_or("--:--:--")
+}
+
+/// "HH:MM", same zero padding rule.
+fn hm_str(h: u32, m: u32, out: &mut [u8; 5]) -> &str {
+    out[0] = b'0' + (h / 10) as u8;
+    out[1] = b'0' + (h % 10) as u8;
+    out[2] = b':';
+    out[3] = b'0' + (m / 10) as u8;
+    out[4] = b'0' + (m % 10) as u8;
+    core::str::from_utf8(&out[..5]).unwrap_or("--:--")
+}
+
+fn tz_text(hours: i64, out: &mut [u8; 9]) -> &str {
+    let n = novus_apps::tzfmt::format_hours(hours, out).unwrap_or(0);
+
+    core::str::from_utf8(&out[..n]).unwrap_or("UTC")
+}
+
+fn tz_dec_rect() -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(200), ui::px(272), ui::px(34), ui::px(30))
+}
+
+fn tz_inc_rect() -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(242), ui::px(272), ui::px(34), ui::px(30))
+}
+
+fn tz_preset_rect(i: i16) -> (i16, i16, i16, i16) {
+    (ui::content_x() + 14 + i * ui::px(88), ui::px(338), ui::px(80), ui::px(26))
+}
+
+fn in_rect(x: i32, y: i32, r: (i16, i16, i16, i16)) -> bool {
+    x >= r.0 as i32 && x < (r.0 + r.2) as i32 && y >= r.1 as i32 && y < (r.1 + r.3) as i32
+}
+
+/// Why this page exists: the first-run wizard asks for a zone once, and after
+/// that the only way to change it was the shell's `tz set` - a graphical
+/// desktop whose clock is off by six hours had no graphical fix. The value
+/// lives in the kernel (rtc_tz_hours), so the taskbar, the browser's cookie
+/// clock and `date` all follow the moment this succeeds.
+fn page_time(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    /* `tz_hours` answers None when the kernel refused the request, so a
+     * refusal can never be drawn as an offset: this page used to show
+     * "UTC-06:00" on a +8 machine because -6 (SVC_EPERM) was formatted like
+     * any other zone. */
+    let tz = sys::tz_hours();
+    let mut zbuf = [0u8; 9];
+    let zstr = match tz {
+        Some(h) => tz_text(h, &mut zbuf),
+        None => ui::l("读取失败", "unavailable"),
+    };
+
+    card(w, cx, ui::px(76), cw, ui::px(154), ui::l("当前时间", "Current time"));
+    match sys::localtime() {
+        Some(t) => {
+            let mut fb = [0u8; 8];
+
+            w.text_big(cx + ui::px(14), ui::px(106), ui::text(), clock_str(&t, &mut fb));
+            let wd = (t.weekday % 7) as usize;
+            let mut d = ui::Buf::new();
+
+            d.num(t.year as u32).s(" 年 ").num(t.month as u32).s(" 月 ")
+                .num(t.day as u32).s(" 日 · ");
+            if lang::get() == lang::EN {
+                d.s(WD_EN[wd]);
+            } else {
+                d.s("星期").s(WD_ZH[wd]);
+            }
+            w.text(cx + ui::px(14), ui::px(150), ui::dim(), d.str());
+            kv(w, cx + 14, ui::px(178), ui::l("时区", "Zone"), zstr);
+            if let Some(tz) = tz {
+                /* UTC, derived the same way browser.rs derives cookie expiry:
+                 * the clock face is already shifted, so subtract the offset.
+                 * The modular arithmetic is the part worth showing - a +14 zone
+                 * that wrapped into tomorrow must not print a negative hour. */
+                let lmin = t.hour as i32 * 60 + t.minute as i32;
+                let umin = (lmin - tz as i32 * 60).rem_euclid(1440) as u32;
+                let mut ub = [0u8; 5];
+
+                kv(w, cx + 14, ui::px(200), ui::l("协调世界时", "UTC"),
+                   hm_str(umin / 60, umin % 60, &mut ub));
+            } else {
+                kv(w, cx + 14, ui::px(200), ui::l("协调世界时", "UTC"),
+                   ui::l("未知（读不到时区）", "unknown (no zone)"));
+            }
+        }
+        None => {
+            w.text(cx + ui::px(14), ui::px(112), ui::danger(),
+                   ui::l("读不到实时时钟（RTC）", "The real-time clock did not answer"));
+        }
+    }
+
+    card(w, cx, ui::px(242), cw, ui::px(188), ui::l("时区", "Time zone"));
+    w.text_big(cx + ui::px(14), ui::px(280), ui::text(), zstr);
+    let (dx, dy, dw, dh) = tz_dec_rect();
+
+    ui::ghost(w, dx, dy, dw, dh, "-");
+    let (ix, iy, iw, ih) = tz_inc_rect();
+
+    ui::ghost(w, ix, iy, iw, ih, "+");
+    w.text(cx + 14, ui::px(316), ui::dim(), ui::l("常用", "Common"));
+    for i in 0..TZ_PRESETS.len() {
+        let (bx, by, bw, bh) = tz_preset_rect(i as i16);
+        let mut pb = [0u8; 9];
+        let sel = tz == Some(TZ_PRESETS[i]);
+
+        button(w, bx, by, bw, bh, tz_text(TZ_PRESETS[i], &mut pb), s.accent, !sel, false);
+    }
+    w.text(cx + 14, ui::px(386), ui::dim(),
+           ui::l("时区只平移时钟显示，不改变硬件时钟。",
+                 "The zone shifts the clock display, not the RTC."));
+    w.text(cx + 14, ui::px(406), ui::dim(),
+           ui::l("支持 −14 … +14 整点；分钟级时区（如 +5:30）不在模型里。",
+                 "Whole hours, -14 to +14; half-hour zones (+5:30) are not modelled."));
+
+    card(w, cx, ui::px(442), cw, ui::px(92), ui::l("时钟来源", "Clock source"));
+    kv(w, cx + 14, ui::px(478), ui::l("硬件时钟", "RTC"),
+       ui::l("CMOS 实时时钟，开机时读取", "CMOS RTC, read once at boot"));
+    kv(w, cx + 14, ui::px(500), ui::l("保存位置", "Saved to"),
+       "/Novus/kernel/core/timezone.cfg");
 }
 
 fn page_look(w: &mut wm::Win, s: &State) {
@@ -603,23 +784,12 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
      * subtitle gets 10 px of air above the first card: at 24/60 the 32 px
      * title and the 16 px subtitle left only 4 px before the card edge,
      * which read as the text touching the card. */
-    ui::head(w, ui::content_x(), ui::title_y(), PAGE_NAMES[match s.page {
-        Page::System => 0,
-        Page::Look => 1,
-        Page::Apps => 2,
-        Page::Update => 3,
-        Page::About => 4,
-    }]);
-    w.text(ui::content_x(), ui::px(54), ui::dim(), PAGE_SUB[match s.page {
-        Page::System => 0,
-        Page::Look => 1,
-        Page::Apps => 2,
-        Page::Update => 3,
-        Page::About => 4,
-    }]);
+    ui::head(w, ui::content_x(), ui::title_y(), PAGE_NAMES[page_index(s.page)]);
+    w.text(ui::content_x(), ui::px(54), ui::dim(), PAGE_SUB[page_index(s.page)]);
 
     match s.page {
         Page::System => page_system(w, s),
+        Page::Time => page_time(w, s),
         Page::Look => page_look(w, s),
         Page::Apps => page_apps(w, s),
         Page::Update => page_update(w, s),
@@ -679,10 +849,11 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
     if x < ui::nav_w() as i32 {
         menu.set(&[
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
-            ui::MenuItem::new(ui::l("个性化", "Personalization"), 12, 0),
-            ui::MenuItem::new(ui::l("应用", "Apps"), 13, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
-            ui::MenuItem::new(ui::l("关于", "About"), 15, 0),
+            ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
+            ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
+            ui::MenuItem::new(ui::l("关于", "About"), 16, 0),
         ]);
     } else if s.install_ok {
         menu.set(&[
@@ -690,18 +861,20 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("打开安装程序", "Open installer"), 2, 0),
             ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
-            ui::MenuItem::new(ui::l("个性化", "Personalization"), 12, 0),
-            ui::MenuItem::new(ui::l("应用", "Apps"), 13, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
+            ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
+            ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
         ]);
     } else {
         menu.set(&[
             ui::MenuItem::new(ui::l("刷新状态", "Refresh status"), 1, 0),
             ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
-            ui::MenuItem::new(ui::l("个性化", "Personalization"), 12, 0),
-            ui::MenuItem::new(ui::l("应用", "Apps"), 13, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 14, 0),
+            ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
+            ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
         ]);
     }
     menu.open(x, y, ui::cw(), ui::ch());
@@ -730,7 +903,7 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
 
             handle_click(w, s, x as i32, y as i32, sys_port)
         }
-        11..=15 => {
+        11..=16 => {
             let i = (action - 11) as i16;
             let y = ui::px(62) + i * ui::px(42) + ui::px(20);
 
@@ -802,6 +975,7 @@ pub extern "C" fn _start() -> ! {
         confirm_pid: 0,
         confirm_left: 0,
         note: "",
+        last_sec: 255,
         install_ok: false,
         svc: 0,
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
@@ -933,6 +1107,20 @@ pub extern "C" fn _start() -> ! {
                     s.install_ok = sinfo::install_available(sys_port);
                 }
                 draw(&mut win, &s, &menu);
+            } else if s.page == Page::Time {
+                /* The clock is the only thing on this page that moves by
+                 * itself; repainting on every idle would push a burst of
+                 * shape and text messages through the WM queue twice a second
+                 * (B-36 was exactly that, with the stats pages). */
+                let sec = match sys::localtime() {
+                    Some(t) => t.second,
+                    None => 255,
+                };
+
+                if sec != s.last_sec {
+                    s.last_sec = sec;
+                    draw(&mut win, &s, &menu);
+                }
             } else if s.page == Page::Update {
                 s.svc = sys::update_status();
                 let n = sys::update_list(&mut s.updates);
@@ -996,6 +1184,37 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 && y < (ui::px(450) + ui::px(16)) as i32
             {
                 s.note = "内存数据来自内核分页器";
+            }
+        }
+        Page::Time => {
+            /* The steppers ask the kernel for the *current* offset first, so a
+             * click that lands while the zone was changed from the shell (or
+             * by a previous click this same frame) steps from what the clock
+             * actually shows instead of from a stale copy of it. */
+            let mut target: Option<i64> = None;
+
+            if in_rect(x, y, tz_dec_rect()) || in_rect(x, y, tz_inc_rect()) {
+                /* No readable zone is a refusal, not an offset: start the
+                 * stepper from UTC rather than from the errno. */
+                let base = sys::tz_hours().unwrap_or(0);
+                let step = if in_rect(x, y, tz_dec_rect()) { -1 } else { 1 };
+
+                target = Some(base + step);
+            } else {
+                for i in 0..TZ_PRESETS.len() {
+                    if in_rect(x, y, tz_preset_rect(i as i16)) {
+                        target = Some(TZ_PRESETS[i]);
+                    }
+                }
+            }
+            if let Some(h) = target {
+                let max = novus_apps::tzfmt::TZ_MAX;
+
+                s.note = if sys::tz_set(h.clamp(-max, max)) {
+                    ui::l("时区已更新", "Time zone updated")
+                } else {
+                    ui::l("内核拒绝了该时区", "The kernel rejected that zone")
+                };
             }
         }
         Page::Look => {

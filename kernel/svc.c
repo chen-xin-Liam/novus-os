@@ -113,7 +113,13 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_MUNMAP] = {SYS_MUNMAP, "munmap", UID_CAP_MEM, 0u, SVC_A_OPAQUE, 0u},
     [SYS_FORK] = {SYS_FORK, "fork", 0u, 1u, SVC_A_OPAQUE, 0u},
     [SYS_WAIT] = {SYS_WAIT, "wait", 0u, 1u, SVC_A_OPAQUE, 0u},
-    [SYS_TZ] = {SYS_TZ, "tz", UID_CAP_DIAG, 0u, SVC_A_OPAQUE, 0u},
+    /* The clock's zone is a display preference, not a diagnostic. It used to
+     * sit behind UID_CAP_DIAG, whose other members are the kernel log, the
+     * process list and raw console input; that made the setting unreachable
+     * from any GUI (settings, browser, the first-boot guide all got -6 back)
+     * and would have handed them those three to get it. UID_CAP_TIME is the
+     * narrow bit that only covers tz. */
+    [SYS_TZ] = {SYS_TZ, "tz", UID_CAP_TIME, 0u, SVC_A_OPAQUE, 0u},
     [SYS_LOCALTIME] = {SYS_LOCALTIME, "localtime", 0u, 0u, SVC_A_FIXED_OUT, 8u},
     [SYS_FONT_TABLE] = {SYS_FONT_TABLE, "font_table", 0u, 0u, SVC_A_FIXED_OUT, 512u},
     [SYS_STATFS] = {SYS_STATFS, "statfs", UID_CAP_FS, 0u, SVC_A_OUT_B_FIXED, 32u},

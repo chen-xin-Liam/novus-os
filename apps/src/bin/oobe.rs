@@ -677,7 +677,9 @@ pub extern "C" fn _start() -> ! {
     };
     let mut st = State {
         step: 0,
-        tz: sys::tz_hours(),
+        /* The wizard holds SYS_TZ through UID_CAP_TIME (kernel/uid.c). A
+         * refused read must not land in the offset as an errno. */
+        tz: sys::tz_hours().unwrap_or(0),
         mode: if theme_mode <= sinfo::MODE_AUTO { theme_mode as u8 } else { 2 },
         accent: ui::accent(),
         username: [0; 32],
