@@ -267,6 +267,7 @@ OPTIONAL_SHELL = (
     "browser-ua-selftest.sh",
     "browser-rule-selftest.sh",
     "browser-align-selftest.sh",
+    "browser-break-selftest.sh",
     "browser-refresh-selftest.sh",
     "browser-tag-selftest.sh",
     "nuspy-parse-selftest.sh",

@@ -17,6 +17,7 @@ use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_align;
+use novus_apps::html_break;
 use novus_apps::html_list;
 use novus_apps::html_ua;
 use novus_apps::html_rule;
@@ -2157,18 +2158,30 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
                 continue;
             }
             if end == start {
-                /* One word wider than the column: cut it. */
-                let mut cut = ws;
-                let mut q = ws;
-                while q < p {
-                    let next = utf8_next(src, q).min(p);
-                    if measured(&src[start..next]) > limit && q > start {
-                        break;
+                /* 整行都放不下一个词：先找合法断点（别让行首出现「。」、
+                 * 行尾留下「（」），找不到再按字符硬切。 */
+                if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, measured) {
+                    end = cut;
+                } else {
+                    let mut cut = ws;
+                    let mut q = ws;
+                    while q < p {
+                        let next = utf8_next(src, q).min(p);
+                        if measured(&src[start..next]) > limit && q > start {
+                            break;
+                        }
+                        cut = next;
+                        q = next;
                     }
-                    cut = next;
-                    q = next;
+                    end = if cut > start { cut } else { utf8_next(src, start) };
                 }
-                end = if cut > start { cut } else { utf8_next(src, start) };
+            } else if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, measured) {
+                /* 行里已经有内容、只是下一个词放不下：汉字之间逐字可断，
+                 * 先把这一行填满再换行。以前这里直接 break，一整段没有空格的
+                 * 中文被当成一个词整段挪到下一行——列表记号的 `a.` / `9.` 于是
+                 * 独占一行、正文从第二行才开始，左边缩进把行宽吃掉一整行。
+                 * 拉丁词内部没有断点，cut_fill 返回 None，仍照旧整词挪走。 */
+                end = cut;
             }
             break;
         }
