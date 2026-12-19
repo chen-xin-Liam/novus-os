@@ -369,6 +369,22 @@ pub fn looks_like_address(s: &[u8]) -> bool {
     if empty || nlab < 2 {
         return false;
     }
+    /* A host written in its own script - "例子.中国", "ünicode.de" - is a
+     * domain, not a phrase. Its labels are not ASCII, so the TLD rule below
+     * could never accept one and the whole address went to the search engine:
+     * the browser could fetch an IDN (ascii_host()/ascii_url() punycode it for
+     * the wire) but the bar would never let one reach them, so a Chinese
+     * domain typed as it is written searched the web for it instead. The gate
+     * here is the encoder itself: a host that cannot become ASCII stays a
+     * search phrase, so this cannot invent an address that the request path
+     * then refuses. */
+    if host.iter().any(|&c| c >= 0x80) {
+        let mut enc = [0u8; 256];
+        return core::str::from_utf8(host)
+            .ok()
+            .and_then(|h| ascii_host(h, &mut enc))
+            .is_some();
+    }
     if last.len() >= 4 && last[..4].eq_ignore_ascii_case(b"xn--") {
         return last.len() > 4
             && last[4..]
