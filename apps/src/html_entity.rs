@@ -9,6 +9,11 @@
 //! 现在把名字表收在一处，浏览器只调用 `decode()`；表里没有的名字返回
 //! `None`，由调用方保留 `&` 原样输出（未知引用本来就是这样处理的）。
 //! 纯字节逻辑，宿主机用例 scripts/browser-html-selftest.rs 直接编译这份代码。
+//!
+//! 覆盖面：HTML 4.01 的全部 252 个名字里，除了五个零宽/不可见的
+//! （`&shy;` `&zwnj;` `&zwj;` `&lrm;` `&rlm;`，见 `SYMBOLS` 的说明）都在表里，
+//! 另外多认一个 XML 的 `&apos;`。以前只有 138 个，`&rArr;` `&isin;` `&lambda;`
+//! `&Omega;` `&hearts;` 这些仍然原样画在正文里。
 
 /// 这些名字在正文里就是空白。
 ///
@@ -81,6 +86,141 @@ const NAMED: [(&[u8], char); 60] = [
     (b"pi", '\u{03C0}'),
     (b"sigma", '\u{03C3}'),
     (b"omega", '\u{03C9}'),
+];
+
+/// HTML 4.01 剩下的 110 个名字：希腊字母、数学符号、箭头、拉丁扩展。
+///
+/// 上面那张表只收「页脚、条款、价格」那批符号，正文里按符号写的地方于是全
+/// 是字面量：技术文里的 `x &isin; A`、推导链上的 `A &rArr; B`、`&Omega;(n)`
+/// 复杂度、`&alpha;&beta;` 版本号、牌类站点里的 `&spades;&hearts;`、制表用的
+/// `&prime;`/`&Prime;`、`&lambda;` 演算、`&empty;` 集合——页面把这些 `&…;`
+/// 原样画出来，读者看到的仍是源码。这批名字在 HTML 4.01 里是固定的一张名单，
+/// 没有取舍空间：缺一个就是缺一个。
+///
+/// 故意的例外只有零宽/不可见的那几个：`&shy;` 软连字符、`&zwnj;`/`&zwj;`、
+/// `&lrm;`/`&rlm;` 双向标记。字体给它们的是占位宽度或者什么都不画，解出来
+/// 反而在正文里留一个空框或让整行左右翻转，保持字面量至少还能读。
+///
+/// `&lang;`/`&rang;` 按 HTML 5 的口径给 U+27E8/U+27E9（HTML 4 用的
+/// U+2329/U+232A 是 CJK 兼容区里的同形字符，浏览器早就不再用它们）。
+const SYMBOLS: [(&[u8], char); 110] = [
+    /* 拉丁扩展字母 */
+    (b"OElig", '\u{152}'),
+    (b"oelig", '\u{153}'),
+    (b"Scaron", '\u{160}'),
+    (b"scaron", '\u{161}'),
+    (b"Yuml", '\u{178}'),
+    (b"fnof", '\u{192}'),
+    (b"circ", '\u{2C6}'),
+    (b"tilde", '\u{2DC}'),
+    (b"lsaquo", '\u{2039}'),
+    (b"rsaquo", '\u{203A}'),
+    /* 希腊字母（大写） */
+    (b"Alpha", '\u{391}'),
+    (b"Beta", '\u{392}'),
+    (b"Gamma", '\u{393}'),
+    (b"Delta", '\u{394}'),
+    (b"Epsilon", '\u{395}'),
+    (b"Zeta", '\u{396}'),
+    (b"Eta", '\u{397}'),
+    (b"Theta", '\u{398}'),
+    (b"Iota", '\u{399}'),
+    (b"Kappa", '\u{39A}'),
+    (b"Lambda", '\u{39B}'),
+    (b"Mu", '\u{39C}'),
+    (b"Nu", '\u{39D}'),
+    (b"Xi", '\u{39E}'),
+    (b"Omicron", '\u{39F}'),
+    (b"Pi", '\u{3A0}'),
+    (b"Rho", '\u{3A1}'),
+    (b"Sigma", '\u{3A3}'),
+    (b"Tau", '\u{3A4}'),
+    (b"Upsilon", '\u{3A5}'),
+    (b"Phi", '\u{3A6}'),
+    (b"Chi", '\u{3A7}'),
+    (b"Psi", '\u{3A8}'),
+    (b"Omega", '\u{3A9}'),
+    /* 希腊字母（小写与变体） */
+    (b"epsilon", '\u{3B5}'),
+    (b"zeta", '\u{3B6}'),
+    (b"eta", '\u{3B7}'),
+    (b"theta", '\u{3B8}'),
+    (b"iota", '\u{3B9}'),
+    (b"kappa", '\u{3BA}'),
+    (b"lambda", '\u{3BB}'),
+    (b"mu", '\u{3BC}'),
+    (b"nu", '\u{3BD}'),
+    (b"xi", '\u{3BE}'),
+    (b"omicron", '\u{3BF}'),
+    (b"rho", '\u{3C1}'),
+    (b"sigmaf", '\u{3C2}'),
+    (b"tau", '\u{3C4}'),
+    (b"upsilon", '\u{3C5}'),
+    (b"phi", '\u{3C6}'),
+    (b"chi", '\u{3C7}'),
+    (b"psi", '\u{3C8}'),
+    (b"thetasym", '\u{3D1}'),
+    (b"upsih", '\u{3D2}'),
+    (b"piv", '\u{3D6}'),
+    /* 标点与排版 */
+    (b"prime", '\u{2032}'),
+    (b"Prime", '\u{2033}'),
+    (b"oline", '\u{203E}'),
+    (b"frasl", '\u{2044}'),
+    (b"weierp", '\u{2118}'),
+    (b"image", '\u{2111}'),
+    (b"real", '\u{211C}'),
+    (b"alefsym", '\u{2135}'),
+    (b"lang", '\u{27E8}'),
+    (b"rang", '\u{27E9}'),
+    /* 箭头 */
+    (b"lArr", '\u{21D0}'),
+    (b"uArr", '\u{21D1}'),
+    (b"rArr", '\u{21D2}'),
+    (b"dArr", '\u{21D3}'),
+    (b"hArr", '\u{21D4}'),
+    (b"crarr", '\u{21B5}'),
+    /* 数学符号 */
+    (b"forall", '\u{2200}'),
+    (b"part", '\u{2202}'),
+    (b"exist", '\u{2203}'),
+    (b"empty", '\u{2205}'),
+    (b"nabla", '\u{2207}'),
+    (b"isin", '\u{2208}'),
+    (b"notin", '\u{2209}'),
+    (b"ni", '\u{220B}'),
+    (b"prod", '\u{220F}'),
+    (b"lowast", '\u{2217}'),
+    (b"prop", '\u{221D}'),
+    (b"ang", '\u{2220}'),
+    (b"and", '\u{2227}'),
+    (b"or", '\u{2228}'),
+    (b"cap", '\u{2229}'),
+    (b"cup", '\u{222A}'),
+    (b"int", '\u{222B}'),
+    (b"there4", '\u{2234}'),
+    (b"sim", '\u{223C}'),
+    (b"cong", '\u{2245}'),
+    (b"equiv", '\u{2261}'),
+    (b"sub", '\u{2282}'),
+    (b"sup", '\u{2283}'),
+    (b"nsub", '\u{2284}'),
+    (b"sube", '\u{2286}'),
+    (b"supe", '\u{2287}'),
+    (b"oplus", '\u{2295}'),
+    (b"otimes", '\u{2297}'),
+    (b"perp", '\u{22A5}'),
+    (b"sdot", '\u{22C5}'),
+    (b"lceil", '\u{2308}'),
+    (b"rceil", '\u{2309}'),
+    (b"lfloor", '\u{230A}'),
+    (b"rfloor", '\u{230B}'),
+    /* 图形符号 */
+    (b"loz", '\u{25CA}'),
+    (b"spades", '\u{2660}'),
+    (b"clubs", '\u{2663}'),
+    (b"hearts", '\u{2665}'),
+    (b"diams", '\u{2666}'),
 ];
 
 /// Latin-1 的字母与符号引用（U+00A1..U+00FF）。
@@ -257,6 +397,13 @@ fn legacy(name: &[u8]) -> bool {
             return true;
         }
     }
+    /* `SYMBOLS` 整张表都是 HTML 4 的名字，同样能省分号：`&rArr` `&isin`
+     * `&lambda` 在没有分号时一样是引用。 */
+    for &(n, _) in SYMBOLS.iter() {
+        if eq(name, n) {
+            return true;
+        }
+    }
     false
 }
 
@@ -359,6 +506,11 @@ pub fn decode(name: &[u8]) -> Option<char> {
         }
     }
     for &(n, c) in NAMED.iter() {
+        if eq(name, n) {
+            return Some(c);
+        }
+    }
+    for &(n, c) in SYMBOLS.iter() {
         if eq(name, n) {
             return Some(c);
         }
