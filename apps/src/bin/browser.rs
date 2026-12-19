@@ -2825,6 +2825,25 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * read as UTF-8 and skipped the transcode - the header scan found the word
      * in the body first. A `Content-Type` that really names a charset still
      * wins, because the head is where it lives. */
+    /* 字节序标记优先于任何声明：Windows 编辑器存出来的「Unicode」页面是
+     * UTF-16，整份正文没有几个 0x00 之外的 ASCII 字节，按 UTF-8 画就是满屏
+     * 乱码；带 BOM 的 UTF-8 页面则会在第一行前面多出一个 U+FEFF —— 字体里
+     * 没有这个字形，但它照样占一格，标题因此整体右移一格。BOM 只在正文最
+     * 前面算数，正文中间的 EF BB BF 是零宽空格，照常留给绘制层。 */
+    let bom = charset::bom(body);
+    if bom == charset::BOM_UTF16LE || bom == charset::BOM_UTF16BE {
+        let scr = decoded();
+        let n = charset::utf16_to_utf8(
+            &body[charset::bom_len(bom)..],
+            bom == charset::BOM_UTF16BE,
+            scr,
+        );
+        body = &scr[..n];
+        body_len = n;
+    } else if bom == charset::BOM_UTF8 {
+        body = &body[charset::bom_len(bom)..];
+        body_len -= charset::bom_len(bom);
+    }
     let head_for_charset: &[u8] = match http_head::response_head(&buf[..got]) {
         Some((head_start, head_end, _)) => &buf[head_start..head_end],
         None => &buf[..got],
@@ -2921,7 +2940,10 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     };
     w.set_title(title);
     let mut t = text();
-    let body = &buf[body_at..body_at + body_len];
+    /* `body` 在这里必须保持上面解压/转码之后的切片：再从 `buf` 按 `body_len`
+     * 切一次是用「转码后的长度」去量「转码前的原始字节」，UTF-16/GBK 页面因
+     * 此又退回原始字节，正文变成空白或乱码（标题走的是另一个变量，所以只有
+     * 正文坏，字节数还是转码后的数）。 */
 
     /* Pass one finds inline CSS/JS and <link>/<script src> URLs; pass two
      * paints with the rules now known. A stylesheet after the body therefore

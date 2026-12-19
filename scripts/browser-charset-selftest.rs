@@ -12,7 +12,8 @@
 #[path = "../apps/src/charset.rs"]
 mod charset;
 
-use charset::{declared, is_gb_name, to_utf8};
+use charset::{bom, bom_len, declared, is_gb_name, to_utf8, utf16_to_utf8};
+use charset::{BOM_NONE, BOM_UTF16BE, BOM_UTF16LE, BOM_UTF8};
 
 struct Runner {
     checks: u32,
@@ -50,6 +51,19 @@ impl Runner {
         let got = declared(head.as_bytes(), body.as_bytes());
         let detail = format!("头 {:?} 正文 {:?} 得到 {got}", head, body);
         self.ok(name, got == want, &detail);
+    }
+
+    fn utf16(&mut self, name: &str, src: &[u8], big_endian: bool, want: &str) {
+        let mut out = [0u8; 64];
+        let n = utf16_to_utf8(src, big_endian, &mut out);
+        let got = &out[..n];
+        let detail = format!(
+            "输入 {:02X?} 得到 {:?}，期望 {:?}",
+            src,
+            String::from_utf8_lossy(got),
+            want
+        );
+        self.ok(name, got == want.as_bytes(), &detail);
     }
 }
 
@@ -206,6 +220,44 @@ fn main() {
     far.extend_from_slice(b"<meta charset=gbk>");
     let far_ok = !declared(b"", &far);
     r.ok("远处 meta 不算", far_ok, "5000 字节之后的 meta 被当成声明");
+
+    /* 7. 字节序标记与 UTF-16。Windows 存的「Unicode」页面是 UTF-16：以前整份
+     * 正文被当成 UTF-8/GBK 画，满屏乱码；带 BOM 的 UTF-8 页面则会在第一行前
+     * 多出一个 U+FEFF（没有字形但占一格），标题整体右移。 */
+    r.ok("UTF-8 BOM", bom(&[0xEF, 0xBB, 0xBF, b'a']) == BOM_UTF8, "EF BB BF");
+    r.ok("UTF-16LE BOM", bom(&[0xFF, 0xFE, 0x41, 0x00]) == BOM_UTF16LE, "FF FE");
+    r.ok("UTF-16BE BOM", bom(&[0xFE, 0xFF, 0x00, 0x41]) == BOM_UTF16BE, "FE FF");
+    r.ok("没有 BOM", bom(b"hello") == BOM_NONE, "hello");
+    r.ok("只有两个 BOM 字节", bom(&[0xEF, 0xBB]) == BOM_NONE, "EF BB");
+    /* FF FE 也可能是 UTF-32LE 的开头；这个浏览器只认 UTF-16，UTF-32 的正文
+     * 仍会乱，但不比现在更糟。 */
+    r.ok("UTF-32LE 前缀按 UTF-16LE 认", bom(&[0xFF, 0xFE, 0x00, 0x00]) == BOM_UTF16LE, "FF FE 00 00");
+    r.ok("UTF-8 BOM 长度 3", bom_len(BOM_UTF8) == 3, "3");
+    r.ok("UTF-16 BOM 长度 2", bom_len(BOM_UTF16LE) == 2 && bom_len(BOM_UTF16BE) == 2, "2");
+    r.ok("没有 BOM 长度 0", bom_len(BOM_NONE) == 0, "0");
+
+    /* ASCII 在两种字节序下都还原。 */
+    r.utf16("UTF-16LE ASCII", &[0x41, 0x00, 0x42, 0x00], false, "AB");
+    r.utf16("UTF-16BE ASCII", &[0x00, 0x41, 0x00, 0x42], true, "AB");
+    /* 中文：U+4E2D U+6587 → 2D 4E 87 65（LE）。 */
+    r.utf16("UTF-16LE 中文", &[0x2D, 0x4E, 0x87, 0x65], false, "中文");
+    r.utf16("UTF-16BE 中文", &[0x4E, 0x2D, 0x65, 0x87], true, "中文");
+    /* U+1F600 = D83D DE00：代理对必须合成一个码点，不是两个 U+FFFD。 */
+    r.utf16("UTF-16LE 代理对", &[0x3D, 0xD8, 0x00, 0xDE], false, "\u{1F600}");
+    r.utf16("UTF-16BE 代理对", &[0xD8, 0x3D, 0xDE, 0x00], true, "\u{1F600}");
+    /* 落单的代理：答替换字符，不吞掉整段。 */
+    r.utf16("孤立高代理", &[0x3D, 0xD8], false, "\u{FFFD}");
+    r.utf16("孤立低代理", &[0x00, 0xDE], false, "\u{FFFD}");
+    r.utf16("高代理后接普通字符", &[0x3D, 0xD8, 0x41, 0x00], false, "\u{FFFD}A");
+    /* 奇数个字节：最后一个字节不是字符，丢掉。 */
+    r.utf16("奇数尾字节", &[0x41, 0x00, 0x42], false, "A");
+    r.utf16("空输入", b"", false, "");
+
+    /* 输出缓冲不够时停在码点边界，不写半个 UTF-8 序列。 */
+    let mut tiny = [0u8; 2];
+    let tn = utf16_to_utf8(&[0x2D, 0x4E], false, &mut tiny);
+    let tiny_ok = tn == 0 && core::str::from_utf8(&tiny[..tn]).is_ok();
+    r.ok("短缓冲不残字", tiny_ok, "两字节缓冲写出了三字节汉字的半个字");
 
     println!("charset: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
