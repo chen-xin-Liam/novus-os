@@ -2076,7 +2076,17 @@ impl<'a> Parser<'a> {
         /* strip prefix and quotes */
         let (buf, n, has_escape) = extract_string_bytes(text);
         let data = &buf[..n];
-        let (dbuf, dn) = if has_escape {
+        /* A raw string (`r"..."` / `rb"..."`) keeps its backslashes: the `r`
+         * prefix exists precisely to stop escape processing, and decoding
+         * anyway turned `r"C:\new"` into a string with a newline in it. The
+         * lexer now hands over prefixed literals as one token, so the prefix
+         * is visible here; before that the prefix was a separate Name token
+         * and this question never came up. */
+        let raw = text
+            .iter()
+            .take_while(|&&b| b != b'"' && b != b'\'')
+            .any(|&b| b == b'r' || b == b'R');
+        let (dbuf, dn) = if has_escape && !raw {
             decode_escapes(data)
         } else {
             let mut same = [0u8; 256];

@@ -3,8 +3,12 @@
 //! Scans UTF-8 source bytes into a flat token array (arena-allocated,
 //! static 4096-token cap). Handles Python 3 indent-sensitive line structure,
 //! triple-quoted strings, all number bases with underscore separators, and
-//! the full keyword table. F-strings are accepted as plain strings; `match`
-//! statements are SyntaxError (the parser rejects them).
+//! the full keyword table. String prefixes `b` / `r` / `rb` / `br` (either
+//! case) are part of the token, so the parser can tell a bytes literal and a
+//! raw string from a plain one. F-strings are not interpolated and not
+//! accepted: `f"..."` lexes as Name("f") + String, which the parser rejects
+//! with a syntax error rather than printing the braces literally. `match`
+//! statements are SyntaxError too (the parser rejects them).
 //!
 //! The lexer itself does not allocate from the arena — tokens are stacked
 //! into a fixed `Token [4096]` array owned by the caller. This matches how
@@ -311,6 +315,31 @@ impl<'a> Lexer<'a> {
             return;
         }
 
+        /* String prefixes come before identifiers: `b"x"` is a bytes literal,
+         * `r"\n"` a raw string, `rb"x"` both. This block used to sit *after*
+         * the identifier branch below, so it was unreachable for every prefix
+         * that starts with a letter - which is all of them: `b"hi"` lexed as
+         * Name("b") + String("his"), and the parser's is_bytes_lit() and the
+         * whole prefix path in scan_string() could never fire. A quote must
+         * follow the prefix, otherwise `rblock` / `bring` would start a string
+         * that swallowed the rest of the line. */
+        {
+            let q1 = self.peek(1);
+            let q2 = self.peek(2);
+            let quote = |b: u8| b == b'"' || b == b'\'';
+            if quote(q1) && (c == b'b' || c == b'B' || c == b'r' || c == b'R') {
+                self.scan_string(start, line, 1);
+                return;
+            }
+            if quote(q2)
+                && (((c == b'r' || c == b'R') && (q1 == b'b' || q1 == b'B'))
+                    || ((c == b'b' || c == b'B') && (q1 == b'r' || q1 == b'R')))
+            {
+                self.scan_string(start, line, 2);
+                return;
+            }
+        }
+
         /* identifier or keyword — also catches async/await as keywords */
         if is_ident_start(c) {
             self.scan_ident_or_keyword(start, line);
@@ -323,28 +352,9 @@ impl<'a> Lexer<'a> {
             return;
         }
 
-        /* string — ' or " or b" or r" or rb" or br" */
+        /* string without a prefix — the prefixed forms were handled above */
         if c == b'"' || c == b'\'' {
             self.scan_string(start, line, 0);
-            return;
-        }
-        /* b/B prefix: b"...", B"...", rb"..." etc */
-        if (c == b'b' || c == b'B') && self.peek(1) == b'"' {
-            self.scan_string(start, line, 1);
-            return;
-        }
-        if (c == b'b' || c == b'B') && self.peek(1) == b'\'' {
-            self.scan_string(start, line, 1);
-            return;
-        }
-        if (c == b'r' || c == b'R') && (self.peek(1) == b'"' || self.peek(1) == b'\'') {
-            self.scan_string(start, line, 1);
-            return;
-        }
-        if ((c == b'r' || c == b'R') && (self.peek(1) == b'b' || self.peek(1) == b'B'))
-           || ((c == b'b' || c == b'B') && (self.peek(1) == b'r' || self.peek(1) == b'R'))
-        {
-            self.scan_string(start, line, 2);
             return;
         }
 
@@ -459,13 +469,21 @@ impl<'a> Lexer<'a> {
         self.emit(TokenKind::String, line, start, end - start);
     }
 
+    /// Longest matching operator at the current position.
+    ///
+    /// The table below is hand-ordered and used to be scanned first-match, so a
+    /// three-character operator whose two-character prefix sat earlier in the
+    /// table never matched: `a //= 2` lexed as `//` + `=` and `a **= 3` as
+    /// `**` + `=`, which the parser then rejected. Scanning for the *longest*
+    /// match makes the table's order irrelevant.
     fn match_op(&mut self) -> Option<usize> {
+        let mut best = 0usize;
         for op in OPS.iter() {
-            if self.src[self.pos..].starts_with(op) {
-                return Some(op.len());
+            if op.len() > best && self.src[self.pos..].starts_with(op) {
+                best = op.len();
             }
         }
-        None
+        if best > 0 { Some(best) } else { None }
     }
 }
 
