@@ -50,11 +50,17 @@ pub fn flags(name: &[u8]) -> u8 {
     if name.len() == 2 && (name[0] | 0x20) == b'h' && (b'1'..=b'6').contains(&name[1]) {
         return if name[1] <= b'2' { BOLD | BIG } else { BOLD };
     }
-    const TABLE: [(&[u8], u8); 17] = [
+    const TABLE: [(&[u8], u8); 18] = [
         (b"b", BOLD),
         (b"strong", BOLD),
         (b"th", BOLD),
         (b"dt", BOLD),
+        /* `<a>` 在缺省样式里带下划线。这条以前不在这张表里，链接的下划线
+         * 是画的时候硬加的（`paint_line` 里 `st.underline || li.is_some()`），
+         * 于是作者写的 `text-decoration: none` 永远压不住它：导航条、
+         * 按钮式链接、`a { text-decoration: none }` 全站默认样式都没效果。
+         * 挪到这里之后它只是「缺省值」，样式表与行内 `style` 都能覆盖。 */
+        (b"a", UNDERLINE),
         /* `ins` 在缺省样式里和 `<u>` 一样带下划线。 */
         (b"u", UNDERLINE),
         (b"ins", UNDERLINE),

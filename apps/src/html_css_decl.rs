@@ -104,3 +104,48 @@ pub fn display_value(decls: &[u8]) -> Option<bool> {
 pub fn display_none(decls: &[u8]) -> bool {
     display_value(decls) == Some(true)
 }
+
+/// 词里用到的字符：字母数字、`-`、`_`。`line-through` 自己带连字符，所以
+/// 边界判定不能只按字母算，否则 `line-through` 里的 `through` 会被当成一个词。
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// `needle` 是否作为**独立词**出现在 `hay` 里（大小写不敏感）。
+///
+/// 不能用子串判定：`text-decoration: none` 与 `text-decoration: underline`
+/// 要分开，`no-underline`（不标准的写法）也不该被当成 `underline`。
+fn has_word(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if eq_ci(&hay[i..i + needle.len()], needle) {
+            let before = i == 0 || !is_word_byte(hay[i - 1]);
+            let after = i + needle.len() == hay.len() || !is_word_byte(hay[i + needle.len()]);
+            if before && after {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `text-decoration` / `text-decoration-line` 的值落到 (下划线, 删除线)。
+///
+/// 返回值是**最终状态**而不是「要加什么」：`none` 明确表示「什么线都没有」，
+/// 调用方拿它去覆盖外层已经有的线。这正是导航条 `.plain { text-decoration:
+/// none }` 想要的——过去只认 `underline`/`line-through` 两个正向词，`none`
+/// 落进空分支，链接的下划线永远去不掉。
+///
+/// `none` 与别的词同时出现时按 `none` 处理：作者写 none 就是要取消，
+/// 同时写两个互相矛盾的值本来就是无效声明，取消比照画更符合意图。
+pub fn decoration(val: &[u8]) -> (bool, bool) {
+    let v = strip_important(trim(val));
+    if has_word(v, b"none") {
+        return (false, false);
+    }
+    (has_word(v, b"underline"), has_word(v, b"line-through"))
+}

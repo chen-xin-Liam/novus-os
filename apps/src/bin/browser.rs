@@ -184,6 +184,11 @@ struct CssStyle {
      * 都是「前一条被后一条覆盖」，只记 `hidden |= true` 会把它们当成永久
      * 隐藏。这一位区分「没写过」和「写成了 none」。 */
     disp_set: bool,
+    /* 有没有人写过 `text-decoration`。和 `disp_set` 同一个理由：层叠里
+     * 后面的声明赢，`a{underline}` 加 `.plain{none}`、`<u style="text-decoration:none">`
+     * 都要能去掉线；只记 `underline |= true` 就永远去不掉。这一位区分
+     * 「没写过」和「写成了 none」。 */
+    deco_set: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,7 +237,8 @@ static mut PAGE_TLEN: usize = 0;
 impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false }
+                   big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false,
+                   deco_set: false }
     }
 }
 
@@ -701,13 +707,16 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
         /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
          * `text-decoration: line-through` 于是画在字形底下，看起来像链接
-         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。 */
-        if contains_ci(val, b"underline") {
-            st.underline = true;
-        }
-        if contains_ci(val, b"line-through") {
-            st.strike = true;
-        }
+         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。
+         *
+         * 这条声明是「赋值」不是「置位」：`text-decoration:none` 必须能
+         * 把外层（`a { text-decoration: underline }`、`<u>`/`<s>`）带来的线
+         * 去掉，否则导航里常见的 `.plain { text-decoration: none }` 一点
+         * 用都没有。拆词与 `none` 的判定在 `html_css_decl::decoration`。 */
+        let (u, k) = html_css_decl::decoration(val);
+        st.underline = u;
+        st.strike = k;
+        st.deco_set = true;
     } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
         /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
          * 两端对齐（`justify`）现在有了：多出来的空白由 `line_just` 摊到词间
@@ -1180,34 +1189,18 @@ fn effective_style(apply: bool) -> u8 {
     if !apply { return 0; }
     unsafe {
         let mut st = CssStyle::new();
-        let n = *core::ptr::addr_of!(NRULE);
-        for ri in 0..n {
-            let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
-            let sel = &r.sel[..r.sel_len as usize];
-            let matched = selector_match(sel);
-            if matched {
-                if r.style.color != 0 { st.color = r.style.color; }
-                if r.style.bg != 0 { st.bg = r.style.bg; }
-                st.bold |= r.style.bold;
-                st.underline |= r.style.underline;
-                if r.style.strike { st.strike = true; }
-                if r.style.italic { st.italic = true; }
-                if r.style.hidden || r.style.disp_set {
-                    st.hidden = r.style.hidden;
-                    st.disp_set = true;
-                }
-                st.align = html_align::over(st.align, r.style.align);
-            }
-        }
         let depth = *core::ptr::addr_of!(NOPEN);
+        /* 层叠顺序：缺省样式表（UA）→ 作者规则 → 行内 `style`。
+         * 顺序有实际后果：`text-decoration:none` 写在样式表或行内时必须能
+         * 去掉 `<u>`/`<s>` 与链接自带的下划线，UA 若压在后头就永远去不掉。 */
         /* HTML 标签自带的强调（`<b>` `<strong>` `<h1>`..`<h6>` `<th>` `<u>`
          * …）。缺省样式表一条都没有，所以这些标签以前和正文长得一模一样：
          * 标题分不出来、加粗的字没有变粗。整条开元素栈都要看，因为强调是
          * 继承的——`<h1>标题 <span>后半段</span></h1>` 里最内层是 `span`，
          * 只认栈顶就把标题的后半段丢了。 */
+        let mut ua = 0u8;
         if depth > 0 {
             let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
-            let mut ua = 0u8;
             for k in 0..depth.min(16) {
                 let e = &*base.add(k);
                 ua |= html_ua::flags(&e.tag[..e.tag_len as usize]);
@@ -1227,7 +1220,7 @@ fn effective_style(apply: bool) -> u8 {
             if ua & html_ua::ITALIC != 0 {
                 st.italic = true;
             }
-            /* 上下标与荧光笔：`H<sub>2</sub>O`、`x<sup>2</sup>`、`<mark>` 命中词
+            /* 上下标：`H<sub>2</sub>O`、`x<sup>2</sup>` 命中词
              * 以前和正文一模一样，化学式和幂次直接读错。上下标同时出现时以
              * 抬升为准（正常页面不会把一个 sup 套进另一个 sub 里）。 */
             if ua & html_ua::SUP != 0 {
@@ -1235,11 +1228,37 @@ fn effective_style(apply: bool) -> u8 {
             } else if ua & html_ua::SUB != 0 {
                 st.dy = SUB_DY;
             }
-            /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
-             * 这里只在没人指定时补上 mark 的缺省黄。 */
-            if ua & html_ua::MARK != 0 && st.bg == 0 {
-                st.bg = MARK_BG;
+        }
+        let n = *core::ptr::addr_of!(NRULE);
+        for ri in 0..n {
+            let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
+            let sel = &r.sel[..r.sel_len as usize];
+            let matched = selector_match(sel);
+            if matched {
+                if r.style.color != 0 { st.color = r.style.color; }
+                if r.style.bg != 0 { st.bg = r.style.bg; }
+                st.bold |= r.style.bold;
+                /* 写出过 `text-decoration` 的规则是赋值，没写过的才并入：
+                 * 前者让 `text-decoration:none` 能去掉外层/UA 的线。 */
+                if r.style.deco_set {
+                    st.underline = r.style.underline;
+                    st.strike = r.style.strike;
+                } else {
+                    st.underline |= r.style.underline;
+                    st.strike |= r.style.strike;
+                }
+                if r.style.italic { st.italic = true; }
+                if r.style.hidden || r.style.disp_set {
+                    st.hidden = r.style.hidden;
+                    st.disp_set = true;
+                }
+                st.align = html_align::over(st.align, r.style.align);
             }
+        }
+        /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
+         * 这里只在没人指定时补上 mark 的缺省黄。 */
+        if depth > 0 && ua & html_ua::MARK != 0 && st.bg == 0 {
+            st.bg = MARK_BG;
         }
         /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
          * 的标题和整页居中的站点全挤在左边。整条开元素栈都要看，因为它是
@@ -1281,8 +1300,13 @@ fn effective_style(apply: bool) -> u8 {
                 if inline.color != 0 { st.color = inline.color; }
                 if inline.bg != 0 { st.bg = inline.bg; }
                 st.bold |= inline.bold;
-                st.underline |= inline.underline;
-                st.strike |= inline.strike;
+                if inline.deco_set {
+                    st.underline = inline.underline;
+                    st.strike = inline.strike;
+                } else {
+                    st.underline |= inline.underline;
+                    st.strike |= inline.strike;
+                }
                 st.italic |= inline.italic;
                 if inline.disp_set {
                     st.hidden = inline.hidden;
@@ -1296,6 +1320,10 @@ fn effective_style(apply: bool) -> u8 {
         /* Anything anywhere up the stack being hidden hides this text too. The
          * rule pass above only asked about the innermost element. */
         if !st.hidden && depth > 0 && subtree_hidden() { st.hidden = true; }
+        /* `deco_set` 只服务于层叠，画的时候没人读它。留着会让「同样的线、
+         * 一个来自 UA、一个来自作者」互相不相等，白白多占一格 `STYLES`
+         * （只有 64 格，满了就退回默认样式）。入池前清掉。 */
+        st.deco_set = false;
         intern_style(st)
     }
 }
@@ -1672,7 +1700,11 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
                            st.italic, big);
             }
         }
-        if st.underline || li.is_some() {
+        /* 链接的下划线现在来自缺省样式表（`html_ua` 里 `a` → UNDERLINE），
+         * 不再在这里硬加：`a { text-decoration: none }` 与
+         * `<a style="text-decoration:none">` 都写过，硬加的线让它们全部失效，
+         * 导航条和按钮式链接于是始终带着一条多余的横线。 */
+        if st.underline {
             let dy = if big { ui::px(26) } else { ui::px(13) };
             w.fill(x0, by + dy, wid.max(1), 1, color);
         }
