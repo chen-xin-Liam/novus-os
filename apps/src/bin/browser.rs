@@ -3689,12 +3689,15 @@ fn draw(w: &mut wm::Win, p: &Page) {
     }
 
     let t = text();
-    let table = lines();
     let per = visible();
     let mut y = body_y();
 
+    /* The visible span is walked by index only: the text of each line comes
+     * from `line_origin()`, which also carries the hanging-indent origin. The
+     * old loop destructured `lines()[i]` into `(s, len)` and then drew from
+     * `line_origin()` anyway, so both halves were dead and the build warned
+     * about them on every compile. */
     for i in p.scroll..p.nlines.min(p.scroll + per) {
-        let (s, len) = table[i];
         if rules()[i] != 0 {
             /* `<hr>`：行高正中一条 1 px 的横线，从缩进（引用块）处拉到正文
              * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */
@@ -4038,12 +4041,34 @@ pub extern "C" fn _start() -> ! {
                             /* Enter commits the address: the field gives up
                              * focus, so the page keeps the keyboard and the
                              * arrows walk history (or scroll, for up/down)
-                             * instead of moving a caret nobody is watching. */
-                            p.focused = false;
-                            p.sel = false;
-                            remember(&mut p);
-                            load(&mut win, &mut p);
-                            key_repaint = 2;
+                             * instead of moving a caret nobody is watching.
+                             *
+                             * It commits only what the user is editing. With
+                             * the page focused there is no address to commit,
+                             * and the old code reloaded anyway: `remember()`
+                             * appended the very entry being shown a second
+                             * time and the load then trimmed the forward
+                             * entries, so a stray Enter in the document threw
+                             * away the history the reader had walked back
+                             * from. */
+                            if !p.focused {
+                                key_repaint = 0;
+                            } else if p.url_len == 0 {
+                                /* An emptied bar names no page. Loading it
+                                 * wiped the document the reader was on and
+                                 * left `请输入地址` behind an empty body; a
+                                 * browser keeps the page and puts its address
+                                 * back. */
+                                p.focused = false;
+                                p.sel = false;
+                                restore_addr(&mut p);
+                            } else {
+                                p.focused = false;
+                                p.sel = false;
+                                remember(&mut p);
+                                load(&mut win, &mut p);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_ESC => {
                             /* Esc cancels the edit rather than keeping the
@@ -4071,15 +4096,30 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         KEY_UP => {
-                            key_repaint = 2;
-                            if p.scroll > 0 {
-                                p.scroll -= 1;
+                            /* Scrolling is the page's job. While the address
+                             * bar owns the keyboard the keys that move a
+                             * document (up/down, page up/down) must not move
+                             * one behind the caret the user is looking at -
+                             * the reader types, the page jumps, and the caret
+                             * stays where it was. Home/End already draw this
+                             * line; these four follow it. */
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                key_repaint = 2;
+                                if p.scroll > 0 {
+                                    p.scroll -= 1;
+                                }
                             }
                         }
                         KEY_DOWN => {
-                            key_repaint = 2;
-                            if p.scroll + visible() < p.nlines {
-                                p.scroll += 1;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                key_repaint = 2;
+                                if p.scroll + visible() < p.nlines {
+                                    p.scroll += 1;
+                                }
                             }
                         }
                         KEY_HOME => {
@@ -4104,17 +4144,26 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         KEY_PGUP => {
-                            /* A page is one screen minus a line of overlap, so
-                             * the reader can keep their place across the jump. */
-                            let step = visible().saturating_sub(1).max(1);
-                            p.scroll = p.scroll.saturating_sub(step);
-                            key_repaint = 2;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                /* A page is one screen minus a line of
+                                 * overlap, so the reader can keep their place
+                                 * across the jump. */
+                                let step = visible().saturating_sub(1).max(1);
+                                p.scroll = p.scroll.saturating_sub(step);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_PGDN => {
-                            let step = visible().saturating_sub(1).max(1);
-                            let last = p.nlines.saturating_sub(visible());
-                            p.scroll = (p.scroll + step).min(last);
-                            key_repaint = 2;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                let step = visible().saturating_sub(1).max(1);
+                                let last = p.nlines.saturating_sub(visible());
+                                p.scroll = (p.scroll + step).min(last);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_F5 => {
                             /* Reload the current page in place: no new history
