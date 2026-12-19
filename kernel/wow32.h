@@ -38,6 +38,17 @@ void wow32_thunk_bytes(UINT32 api, UINT32 nargs, UINT8 out[WOW32_THUNK_LEN]);
 int wow32_api_lookup(const char *dll, const char *func, UINT32 *nargs,
                      UINT32 *win32_id, UINT8 *direct);
 
+/* Resolve an import-by-ordinal to the same table. The bundled Edge setup
+ * imports SHELL32!#680, which is SHGetKnownFolderPath on the Windows builds
+ * it targets. Anything else has no name here and is refused. */
+int wow32_ordinal_lookup(const char *dll, UINT32 ordinal, UINT32 *nargs,
+                         UINT32 *win32_id, UINT8 *direct);
+
+/* Index of the harmless stub every unresolved import is pointed at. Using a
+ * real table row (rather than an out-of-range index) keeps int 0x80 from
+ * logging "unknown API" and lets the caller see a defined return value. */
+int wow32_stub_api(void);
+
 /* Address the IAT of a PE32 image must store for API index `api`. */
 UINT64 wow32_api_entry(UINT32 api);
 
