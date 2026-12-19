@@ -19,6 +19,7 @@
  */
 
 #include "kernel.h"
+#include "klog.h"
 #include "ipc.h"
 #include "sched.h"
 #include "nd.h"
@@ -202,6 +203,8 @@ static UINT32    g_dropped;
 static UINT32    g_key_sent;
 static UINT32    g_key_parked;
 static UINT32    g_key_flushed;
+static UINT32    g_mouse_parked;
+static UINT32    g_mouse_flushed;
 static UINT32    g_frames;
 static UINT32    g_frames_dropped;
 static UINT32    g_paints;
@@ -2380,28 +2383,154 @@ void nwm_window_command(UINT32 id, UINT32 op) {
 
 /* ---- input routing ---------------------------------------------------- */
 
-static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
-  nwm_ev_mouse_t m;
-  nd_rect_t      c = client_rect(w);
+/* Translate one screen-space event into the window's client space. Both the
+ * live path and the replay from the mouse backlog go through here, so a parked
+ * click is delivered against the window as it is when the retry happens. */
+static void mouse_fill(const nwm_window_t *w, const nd_event_t *ev,
+                       nwm_ev_mouse_t *m) {
+  nd_rect_t c = client_rect(w);
 
-  memset(&m, 0, sizeof(m));
-  m.win = w->id;
-  m.x = ev->x - c.x;
-  m.y = ev->y - c.y;
-  m.type = ev->type;
-  m.button = ev->button;
-  m.mods = ev->mods;
+  memset(m, 0, sizeof(*m));
+  m->win = w->id;
+  m->x = ev->x - c.x;
+  m->y = ev->y - c.y;
+  m->type = ev->type;
+  m->button = ev->button;
+  m->mods = ev->mods;
   /* The notch count rides in the byte that used to be padding, so the event
    * keeps its size and a client that never asked about the wheel is
    * unaffected. */
   if (ev->type == ND_EV_WHEEL && ev->dy > 127) {
-    m.wheel = 127;
+    m->wheel = 127;
   } else if (ev->type == ND_EV_WHEEL && ev->dy < -128) {
-    m.wheel = -128;
+    m->wheel = -128;
   } else if (ev->type == ND_EV_WHEEL) {
-    m.wheel = (INT8)ev->dy;
+    m->wheel = (INT8)ev->dy;
   }
-  deliver(w->owner, NWM_EV_MOUSE, &m, sizeof(m));
+}
+
+/* ---- mouse backlog ------------------------------------------------------
+ *
+ * deliver() drops whatever the client's queue cannot take, which is fine for
+ * motion (the next sample supersedes it) and wrong for anything the client
+ * acts on exactly once. A press refused while the client was inside a frame
+ * left the window waiting for a click that had already happened; worse, a
+ * refused *release* arrived after the press, so the client kept the button
+ * latched down and every later motion was treated as a drag.
+ *
+ * Presses, releases and wheel notches are parked here and replayed from the
+ * tick, the same way refused keys are (see the keyboard backlog above). The
+ * raw screen-space event is kept, not the translated one, so the retry lands
+ * on the right pixel even if the window moved in between. */
+#define NWM_MOUSE_BACKLOG 16
+#define NWM_MOUSE_PARK_TICKS 300u
+static nd_event_t g_mb_ev[NWM_MOUSE_BACKLOG];
+static UINT64     g_mb_owner[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_win[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_tick[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_head;
+static UINT32     g_mb_count;
+static UINT32     g_mb_overflow;  /* dropped: the ring was full */
+static UINT32     g_mb_stale;     /* dropped: window gone / hidden / aged */
+static UINT32     g_mb_gone;      /* dropped: the owner's inbox is gone */
+
+static UINT32 mouse_park(UINT64 owner, UINT32 win, const nd_event_t *ev) {
+  UINT32 slot;
+
+  if (g_mb_count >= NWM_MOUSE_BACKLOG) {
+    g_mb_overflow++;
+    return 0u;
+  }
+  slot = (g_mb_head + g_mb_count) % NWM_MOUSE_BACKLOG;
+  g_mb_ev[slot] = *ev;
+  g_mb_owner[slot] = owner;
+  g_mb_win[slot] = win;
+  g_mb_tick[slot] = (UINT32)sched_ticks();
+  g_mb_count++;
+  return 1u;
+}
+
+static void mb_drop_head(void) {
+  g_mb_head = (g_mb_head + 1u) % NWM_MOUSE_BACKLOG;
+  g_mb_count--;
+}
+
+void nwm_mouse_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+
+  while (g_mb_count != 0u) {
+    UINT64        owner = g_mb_owner[g_mb_head];
+    nwm_window_t *w;
+    nwm_ev_mouse_t m;
+    int           rc;
+
+    if ((UINT32)(now - g_mb_tick[g_mb_head]) >= NWM_MOUSE_PARK_TICKS) {
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    w = win_get(g_mb_win[g_mb_head]);
+    if (w == 0 || w->owner != owner || w->state != 0u) {
+      /* Closed, handed to another owner, or minimized/hidden while the click
+       * was parked: a press on a window the user can no longer see is not
+       * something to wake it up for. */
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    if (sched_find_pid(owner) == 0) {
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    mouse_fill(w, &g_mb_ev[g_mb_head], &m);
+    rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_MOUSE, IPC_F_REPLY, &m,
+                  sizeof(m));
+    if (rc == IPC_EBUSY) {
+      return; /* still full: keep the order, retry next tick */
+    }
+    if (rc != IPC_OK) {
+      g_mb_gone++;
+      mb_drop_head();
+      continue;
+    }
+    mb_drop_head();
+    g_events++;
+    g_mouse_flushed++;
+  }
+}
+
+UINT32 nwm_mouse_backlog_depth(void) { return g_mb_count; }
+
+static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
+  nwm_ev_mouse_t m;
+  int            rc;
+
+  if (w->owner == NWM_PID_SHELL) {
+    return; /* the shell is dispatched inline, in absolute coordinates */
+  }
+  mouse_fill(w, ev, &m);
+  rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_MOUSE, IPC_F_REPLY, &m,
+                sizeof(m));
+  if (rc == IPC_OK) {
+    g_events++;
+    if (g_evt_log < 12u) {
+      g_evt_log++;
+      kputs("[NWM] event ");
+      kputs_hex(NWM_EV_MOUSE);
+      kputs(" -> pid ");
+      kputs_hex(w->owner);
+      kputs("\n");
+    }
+    return;
+  }
+  /* Motion is superseded by the next sample; a press, a release or a notch is
+   * not, and losing one is what left a window latched on a button. */
+  if (ev->type != ND_EV_MOUSE_MOVE && mouse_park(w->owner, w->id, ev) != 0u) {
+    g_mouse_parked++;
+    return;
+  }
+  g_dropped++;
 }
 
 static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
@@ -3285,6 +3414,18 @@ static void sweep_owners(void) {
     kputs_hex(g_key_parked);
     kputs(" kf=");
     kputs_hex(g_key_flushed);
+    /* Clicks and notches: parked because the queue was full / replayed from the
+     * backlog, plus what the backlog had to throw away (mfo = ring full,
+     * mst = window gone or aged). A non-zero mst with a stuck button is the
+     * signature of a click that could not be given back. */
+    kputs(" mp=");
+    kputs_hex(g_mouse_parked);
+    kputs(" mf=");
+    kputs_hex(g_mouse_flushed);
+    kputs(" mfo=");
+    kputs_hex(g_mb_overflow);
+    kputs(" mst=");
+    kputs_hex(g_mb_stale);
     kputs(" fr=");
     kputs_hex(g_frames);
     kputs(" fx=");
@@ -3550,8 +3691,10 @@ void nwm_tick(void) {
   }
   pump();
   /* A client that was mid-repaint when its keystrokes arrived has had a whole
-   * tick to drain by now, so the parked ones can go. */
+   * tick to drain by now, so the parked ones can go. Clicks and notches parked
+   * for the same reason are replayed in the same pass. */
   nwm_key_backlog_flush();
+  nwm_mouse_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {
@@ -3875,6 +4018,8 @@ void nwm_init(void) {
   g_key_sent = 0;
   g_key_parked = 0;
   g_key_flushed = 0;
+  g_mouse_parked = 0;
+  g_mouse_flushed = 0;
   g_kt_stage = 0;
   g_kt_win = 0;
   g_kt_skip = 0;
@@ -3947,9 +4092,11 @@ static void fake_msg(ipc_msg_t *m, UINT16 type, UINT64 sender,
 
 static int expect(int cond, const char *what) {
   if (!cond) {
-    kputs("[NWM] FAIL: ");
-    kputs(what);
-    kputs("\n");
+    /* Unconditional, like the verdict below: a named failure is the only thing
+     * that makes a red selftest actionable, and kputs would hide it. */
+    klog_output("[NWM] FAIL: ");
+    klog_output(what);
+    klog_output("\n");
   }
   return cond;
 }
@@ -3964,6 +4111,7 @@ static UINT32 id_of_owner(UINT64 owner) {
   }
   return 0;
 }
+
 
 int nwm_selftest(void) {
   ipc_msg_t    m;
@@ -4375,17 +4523,118 @@ int nwm_selftest(void) {
     pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
   }
 
+  /* Mouse backlog: a press, a release or a notch refused by a full queue has to
+   * be replayed, because the client acts on each one exactly once. A release
+   * that never arrives leaves the button latched down, so every later motion is
+   * a drag - the shape of "the window stopped reacting" after a busy client. */
+  {
+    nd_event_t e;
+    UINT32     stale_before = g_mb_stale;
+
+    memset(&e, 0, sizeof(e));
+    e.type = ND_EV_MOUSE_DOWN;
+    e.button = ND_BUTTON_LEFT;
+    /* The parked entry has to survive a flush that looks at it while the
+     * window is still there: nothing else in the selftest owns a real client
+     * inbox, so the only honest assertions are the drop reasons. */
+    e.x = 100;
+    e.y = 100;
+    pass &= expect(mouse_park(0xF001ull, 0x7FFFu, &e) == 1u,
+                   "park a click on a closed window");
+    e.type = ND_EV_MOUSE_UP;
+    pass &= expect(mouse_park(0xF002ull, 0x7FFEu, &e) == 1u,
+                   "park the release behind it");
+    nwm_mouse_backlog_flush();
+    pass &= expect(g_mb_count == 0u, "a dead window does not wedge the ring");
+    pass &= expect(g_mb_stale - stale_before == 2u,
+                   "both dead-window clicks accounted for");
+
+    /* One stale reason per flush, so a flush that stopped at the first bad
+     * entry would leave a non-zero depth here. */
+    stale_before = g_mb_stale;
+    e.type = ND_EV_WHEEL;
+    e.dy = 1;
+    pass &= expect(mouse_park(0xF001ull, a, &e) == 1u, "park an aged notch");
+    g_mb_tick[(g_mb_head + g_mb_count - 1u) % NWM_MOUSE_BACKLOG] =
+        (UINT32)sched_ticks() - NWM_MOUSE_PARK_TICKS;
+    pass &= expect(mouse_park(0xF009ull, b, &e) == 1u,
+                   "park across a reused id");
+    pass &= expect(mouse_park(0xF008ull, a, &e) == 1u,
+                   "park for a dead process");
+    nwm_mouse_backlog_flush();
+    pass &= expect(g_mb_count == 0u, "stale clicks are dropped, not retried");
+    pass &= expect(g_mb_stale - stale_before == 3u, "three stale reasons");
+
+    /* Head advance: the first entry can never be delivered (its pid is gone),
+     * and the entry queued behind it is stale for a different reason. One flush
+     * has to walk past both. If it stopped at the first failure, the ring would
+     * fill up here and every later click would be dropped at the door - the
+     * keyboard bug in its mouse form. */
+    {
+      UINT32 stale2 = g_mb_stale;
+
+      e.type = ND_EV_MOUSE_DOWN;
+      pass &= expect(mouse_park(0xF008ull, a, &e) == 1u,
+                     "park for a process that is gone");
+      e.type = ND_EV_MOUSE_UP;
+      pass &= expect(mouse_park(0xF009ull, b, &e) == 1u,
+                     "park for a window another owner took over");
+      nwm_mouse_backlog_flush();
+      pass &= expect(g_mb_count == 0u && g_mb_stale - stale2 == 2u,
+                     "one flush walks past both dead entries");
+    }
+
+    /* Ring pressure must be counted, not silent: fill it and see the extra
+     * park refused with the overflow counter moving. */
+    {
+      UINT32 ovf_before = g_mb_overflow;
+      UINT32 i;
+
+      for (i = 0; i < NWM_MOUSE_BACKLOG; i++) {
+        e.type = ND_EV_MOUSE_DOWN;
+        e.x = (INT16)(10 + i);
+        (void)mouse_park(0xF001ull, a, &e);
+      }
+      pass &= expect(mouse_park(0xF001ull, a, &e) == 0u &&
+                         g_mb_overflow - ovf_before == 1u,
+                     "a full click ring drops loudly");
+      /* Drain it: the owner has no inbox, so every entry is accounted for in
+       * one pass instead of the ring staying full for the rest of the session. */
+      nwm_mouse_backlog_flush();
+      pass &= expect(g_mb_count == 0u, "a full ring drains to empty");
+    }
+  }
+
   /* Tear down in the same order a client would. Closing the window that held
    * the keyboard hands it to the window underneath rather than dropping the
-   * focus to the desktop, where every later keystroke went to the shell. */
-  fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
-  handle_request(&m);
-  pass &= expect(g_focus == (int)win_index(b),
-                 "focus moves to the window below the closed one");
-  fake_msg(&m, NWM_REQ_DESTROY, 0xF002ull, &b, 4);
-  handle_request(&m);
-  pass &= expect(g_focus == -1, "last window closed: focus back to the desktop");
-  pass &= expect(g_zcount == 0u, "destroy");
+   * focus to the desktop, where every later keystroke went to the shell.
+   *
+   * The heir has to be a *live* process, which is what focus_heir() enforces
+   * and what a real window always is. The fake 0xF002 pid this block used to
+   * leave on b made the heir lookup skip it and fall back to the desktop, so
+   * the assertion below was red on every boot and nobody knew: the verdict
+   * went through kputs(), which is compiled out of a release build. */
+  {
+    /* The heir has to be a process focus_heir() considers alive. The shell is
+     * the one owner that always is (it is the desktop), so the window that is
+     * supposed to inherit the keyboard is handed to it; the fake 0xF002 pid
+     * this block used to leave on b made the heir walk skip it and fall
+     * straight to the desktop, so the assertion below was red on every boot
+     * and nobody knew (the verdict went through kputs, compiled out of a
+     * release build). */
+    UINT64 b_owner = NWM_PID_SHELL;
+
+    win_get(b)->owner = b_owner;
+    fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
+    handle_request(&m);
+    pass &= expect(g_focus == (int)win_index(b),
+                   "focus moves to the window below the closed one");
+    fake_msg(&m, NWM_REQ_DESTROY, b_owner, &b, 4);
+    handle_request(&m);
+    pass &= expect(g_focus == -1,
+                   "last window closed: focus back to the desktop");
+    pass &= expect(g_zcount == 0u, "destroy");
+  }
 
   /* An unknown request must be refused, not crash and not create. */
   fake_msg(&m, 0x7FFFu, 0xF001ull, 0, 0);
@@ -4393,9 +4642,14 @@ int nwm_selftest(void) {
   pass &= expect(g_zcount == 0u, "unknown request ignored");
 
   g_requests = saved_req; /* the boot log budget belongs to real clients */
-  kputs("[NWM] selftest: ");
-  kputs(pass ? "PASS" : "FAIL");
-  kputs("\n");
+  /* The verdict is printed unconditionally, not through kputs(): kputs is a
+   * no-op unless CONFIG_NOVUS_LOG_DEBUG is 1, so in a release build every
+   * assertion above was compiled out of the serial log and a WM that failed
+   * its own selftest booted silently. One line on every boot is cheap, and it
+   * turns the suite into something a release image is accountable for. */
+  klog_output("[NWM] selftest: ");
+  klog_output(pass ? "PASS" : "FAIL");
+  klog_output("\n");
   return pass;
 }
 
