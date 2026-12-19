@@ -273,6 +273,8 @@ static const wow_api_t g_api[] = {
   {"kernel32.dll", "SetUnhandledExceptionFilter", 1, 1},
   {"kernel32.dll", "LockResource",             1, 1},
   {"kernel32.dll", "InitializeCriticalSectionEx", 3, 1},
+  {"kernel32.dll", "SetFileAttributesW",       2, 1},
+  {"kernel32.dll", "NovusImportStub",          0, 1},
 };
 
 enum {
@@ -283,7 +285,9 @@ enum {
   WOW_GET_CURRENT_PROCESS = 177,
   WOW_SET_UNHANDLED_FILTER = 178,
   WOW_LOCK_RESOURCE = 179,
-  WOW_INIT_CRIT_SECTION_EX = 180
+  WOW_INIT_CRIT_SECTION_EX = 180,
+  WOW_SET_FILE_ATTRIBUTES_W = 181,
+  WOW_IMPORT_STUB = 182
 };
 
 /* Win32 API ids for the forwarded rows, filled when the import is resolved.
@@ -323,6 +327,24 @@ int wow32_api_lookup(const char *dll, const char *func, UINT32 *nargs,
     return (int)i;
   }
   return -1;
+}
+
+/* Some linkers emit SHELL32 imports by ordinal instead of by name. Edge's
+ * setup.exe asks for 680, which is SHGetKnownFolderPath on the Windows
+ * generations this layer targets. Mapping it to the named row keeps the
+ * stdcall byte count and the forwarded API id in one place. */
+int wow32_ordinal_lookup(const char *dll, UINT32 ordinal, UINT32 *nargs,
+                         UINT32 *win32_id, UINT8 *direct) {
+  const char *fn;
+
+  if (!dll_is(dll, "shell32.dll")) return -1;
+  if (ordinal == 680u) fn = "SHGetKnownFolderPath";
+  else return -1;
+  return wow32_api_lookup(dll, fn, nargs, win32_id, direct);
+}
+
+int wow32_stub_api(void) {
+  return (int)WOW_IMPORT_STUB;
 }
 
 UINT64 wow32_api_entry(UINT32 api) {
@@ -655,12 +677,25 @@ void wow32_syscall(trap_frame_t *f) {
         if (c == 0u) break;
       }
       name[k] = '\0';
-      api = wow32_api_lookup("kernel32.dll", name, NULL, NULL, NULL);
+      /* Installers resolve user32/shell32/advapi32 helpers by name too. Try
+       * every built-in module so a resolved pointer lands on a real thunk
+       * with the right stdcall cleanup instead of the generic stub. */
+      if (name[0] != '\0') {
+        static const char *const libs[] = {
+          "kernel32.dll", "user32.dll", "gdi32.dll",
+          "advapi32.dll", "shell32.dll", "ole32.dll", "ws2_32.dll"
+        };
+        UINT32 li;
+
+        for (li = 0u; li < sizeof(libs) / sizeof(libs[0]) && api < 0; li++) {
+          api = wow32_api_lookup(libs[li], name, NULL, NULL, NULL);
+        }
+      }
     }
     /* Never hand a null function pointer back: a caller that ignores the
      * failure would jump to address 0. Point it at the harmless stub. */
     f->rax = (api >= 0) ? (UINT32)wow32_api_entry((UINT32)api)
-                        : (UINT32)wow32_api_entry(WOW32_MAX_APIS - 1u);
+                        : (UINT32)wow32_api_entry((UINT32)wow32_stub_api());
     return;
   }
   case WOW_KNOWN_FOLDER_PATH:
@@ -679,6 +714,17 @@ void wow32_syscall(trap_frame_t *f) {
   case WOW_INIT_CRIT_SECTION_EX:
     wow_zero(t, a[0], 8u);
     f->rax = 1u;
+    return;
+  case WOW_SET_FILE_ATTRIBUTES_W:
+    /* The live ISO is read-only and the WOW layer has no attribute bits to
+     * store; report success so an installer does not abort on a no-op. */
+    f->rax = 1u;
+    return;
+  case WOW_IMPORT_STUB:
+    /* An unresolved import still has a valid thunk. Hand it a benign return
+     * instead of trapping as an unknown API if the program calls it anyway. */
+    t->win32_last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED */
+    f->rax = 0u;
     return;
   case WOW_WAIT_SINGLE_OBJECT:
     f->rax = 0u; /* WAIT_OBJECT_0 */

@@ -343,10 +343,14 @@ static int imports(vm_space_t *sp, const pe32_info_t *info, UINT32 base) {
         }
         api = wow32_api_lookup(dll, func, &nargs, &id, &direct);
       } else {
+        /* Ordinal import: the low 16 bits are the ordinal. SHELL32!#680 is
+         * the one the bundled installer needs; it maps to a real row. */
+        UINT32 ordinal = entry & 0xFFFFu;
+
         func[0] = '\0';
-        api = -1;
+        api = wow32_ordinal_lookup(dll, ordinal, &nargs, &id, &direct);
       }
-      if (api < 0 || api >= (int)WOW32_MAX_APIS - 1) {
+      if (api < 0 || api >= (int)WOW32_MAX_APIS) {
         static int warned;
         if (warned++ < 24) {
           kputs("[WOW32] unsupported import ");
@@ -355,7 +359,7 @@ static int imports(vm_space_t *sp, const pe32_info_t *info, UINT32 base) {
           kputs((func[0] != '\0') ? func : "<ordinal>");
           kputs("\n");
         }
-        api = (int)WOW32_MAX_APIS - 1;
+        api = wow32_stub_api();
         nargs = 0u;
       }
       wow32_thunk_bytes((UINT32)api, nargs, code);
