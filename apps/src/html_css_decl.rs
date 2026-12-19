@@ -149,3 +149,25 @@ pub fn decoration(val: &[u8]) -> (bool, bool) {
     }
     (has_word(v, b"underline"), has_word(v, b"line-through"))
 }
+
+/// `visibility` 的值：`Some(true)` = 不画、`Some(false)` = 显示、`None` = 不是
+/// 这个属性认得的词。
+///
+/// `visibility: hidden` 与 `display: none` 不是一回事：前者**占位**，只是不
+/// 画出来（提示层、占位标签、`skip-link` 都用它），后者连位置都没有。这里
+/// 只负责取值；「占位但不画」由绘制层做。
+///
+/// 认得的词只有 `hidden`、`collapse`（表格行折叠，这里等同 hidden）与
+/// `visible`。`inherit` / `initial` / `unset` 与拼错的词都返回 `None`，
+/// 让调用方保持原判定——否则一个 `visibility: inherit` 会莫名其妙地把祖先
+/// 的隐藏状态清掉。
+pub fn visibility_value(val: &[u8]) -> Option<bool> {
+    let v = strip_important(trim(val));
+    if has_word(v, b"hidden") || has_word(v, b"collapse") {
+        return Some(true);
+    }
+    if has_word(v, b"visible") {
+        return Some(false);
+    }
+    None
+}

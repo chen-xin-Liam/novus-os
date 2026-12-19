@@ -189,6 +189,12 @@ struct CssStyle {
      * 都要能去掉线；只记 `underline |= true` 就永远去不掉。这一位区分
      * 「没写过」和「写成了 none」。 */
     deco_set: bool,
+    /* `visibility: hidden`：字不画，但**占位**。和 `hidden` 的区别就是这一点：
+     * 提示层、`skip-link`、占位标签用它，位置要留着，页面布局不能跟着动。 */
+    invisible: bool,
+    /* 有没有人写过 `visibility`。写了才覆盖祖先的判定，没写就继承——CSS 里
+     * `visibility` 是可继承属性，子元素写 `visible` 能从隐藏的父块里露出来。 */
+    vis_set: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +244,7 @@ impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
                    big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false,
-                   deco_set: false }
+                   deco_set: false, invisible: false, vis_set: false }
     }
 }
 
@@ -726,11 +732,21 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     } else if eq_ci(prop, b"display") {
         /* 只关心 none：这个渲染器没有盒模型，`block`/`inline`/`flex` 全都落到
          * 同一套流式正文，唯一能改变结果的是「画还是不画」。`visibility`
-         * 不算进来——`visibility: hidden` 的元素仍占位，而这里没有可占的盒。
+         * 不走这一支：它不是「不占位」，而是「占位但不画」，单独一个
+         * `invisible` 位，见下面那条分支。
          * 写成赋值而不是「置 true」：同一条 style 里 `display:none` 后面
          * 又写 `display:block` 的时候，后一条才是生效的那条。 */
         st.hidden = html_css_decl::is_none_value(val);
         st.disp_set = true;
+    } else if eq_ci(prop, b"visibility") {
+        /* 与 `display:none` 不同：`visibility: hidden` 的元素照样占位，只是
+         * 不画字。提示层、「点我跳过导航」链接、占位标签都用它——以前这些
+         * 字直接画在页面上。认不出的词（`inherit`、拼错的值）保持原判定，
+         * 否则内层一个 `visibility: inherit` 会把祖先的隐藏状态清掉。 */
+        if let Some(v) = html_css_decl::visibility_value(val) {
+            st.invisible = v;
+            st.vis_set = true;
+        }
     }
 }
 
@@ -1016,13 +1032,14 @@ unsafe fn with_parent_hidden(base: u8) -> u8 {
     let depth = *core::ptr::addr_of!(NOPEN);
     if depth >= 2 {
         let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
-        if p.hidden {
-            let st = style_of(base);
-            if !st.hidden {
-                let mut st = st;
-                st.hidden = true;
-                return intern_style(st);
-            }
+        let mut st = style_of(base);
+        let mut changed = false;
+        if p.hidden && !st.hidden {
+            st.hidden = true;
+            changed = true;
+        }
+        if changed {
+            return intern_style(st);
         }
     }
     base
@@ -1145,13 +1162,17 @@ struct OpenEl {
      * 子元素直接从这继承——一个隐藏块里的每个文本 run 因此不必再回头把整条
      * 开元素栈的每条 CSS 规则重新匹配一遍。 */
     hidden: bool,
+    /* 这个元素自己（或某个祖先）是不是 `visibility: hidden`。同样是入栈时
+     * 算一次，子元素一位读出——它比 `hidden` 多一条：子元素写 `visibility:
+     * visible` 就能从隐藏的父块里露出来。 */
+    invisible: bool,
 }
 
 impl OpenEl {
     const fn new() -> Self {
         OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
                  id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0,
-                 hidden: false }
+                 hidden: false, invisible: false }
     }
 }
 
@@ -1252,6 +1273,10 @@ fn effective_style(apply: bool) -> u8 {
                     st.hidden = r.style.hidden;
                     st.disp_set = true;
                 }
+                if r.style.vis_set {
+                    st.invisible = r.style.invisible;
+                    st.vis_set = true;
+                }
                 st.align = html_align::over(st.align, r.style.align);
             }
         }
@@ -1314,16 +1339,30 @@ fn effective_style(apply: bool) -> u8 {
                 } else {
                     st.hidden |= inline.hidden;
                 }
+                if inline.vis_set {
+                    st.invisible = inline.invisible;
+                    st.vis_set = true;
+                }
                 st.align = html_align::over(st.align, inline.align);
             }
         }
         /* Anything anywhere up the stack being hidden hides this text too. The
          * rule pass above only asked about the innermost element. */
         if !st.hidden && depth > 0 && subtree_hidden() { st.hidden = true; }
-        /* `deco_set` 只服务于层叠，画的时候没人读它。留着会让「同样的线、
-         * 一个来自 UA、一个来自作者」互相不相等，白白多占一格 `STYLES`
-         * （只有 64 格，满了就退回默认样式）。入池前清掉。 */
+        /* `visibility` 是继承属性：父元素隐藏、自己又没写过 `visibility`，
+         * 就跟着隐藏（这里读的是父元素入栈时缓存的位，不必重跑选择器）。
+         * 写过 `visible` 的子元素因此能从隐藏的父块里露出来，和真浏览器一致。 */
+        if !st.vis_set && depth >= 2 {
+            let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+            if p.invisible {
+                st.invisible = true;
+            }
+        }
+        /* `deco_set` / `vis_set` 只服务于层叠，画的时候没人读它们。留着会让
+         * 「同样的线、同样的可见性、只是来源不同」互相不相等，白白多占一格
+         * `STYLES`（只有 64 格，满了就退回默认样式）。入池前清掉。 */
         st.deco_set = false;
+        st.vis_set = false;
         intern_style(st)
     }
 }
@@ -1671,6 +1710,13 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
         } else {
             ui::width(piece).max(0)
         } + just * gaps;
+        /* `visibility: hidden`：**占位但一个字都不画**。底色、字形、粗体第二
+         * 遍、下划线、删除线全部跳过，x 照旧前进 `wid`——排版宽度和换行结果
+         * 因此与显示状态完全一致（`display: none` 才不会占位）。 */
+        if st.invisible {
+            x = x0 + wid;
+            continue;
+        }
         if st.bg != 0 {
             /* 底色要盖住整块字形：标题是 32 px 高，按正文的 15 px 铺只剩上
              * 半截有色。 */
@@ -2060,6 +2106,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                         if depth > 0 {
                             let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth - 1);
                             e.hidden = style_of(sid).hidden;
+                            e.invisible = style_of(sid).invisible;
                         }
                     }
                 } else if !is_close {
@@ -3959,7 +4006,9 @@ fn draw(w: &mut wm::Win, p: &Page) {
              * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */
             let x0 = body_x() + indents()[i] as i16;
             let x1 = body_x() + body_w() - ui::px(2);
-            if x1 > x0 {
+            /* `<hr style="visibility:hidden">` 同样只是不画：行还是占着，
+             * 后面的内容不会往上顶。判定取记号那一个字节的样式。 */
+            if x1 > x0 && !style_of(style_at(lines()[i].0 as usize)).invisible {
                 w.fill(x0, y + line_h() / 2, x1 - x0, 1, ui::line());
             }
             y += line_h();
