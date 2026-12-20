@@ -59,6 +59,14 @@ config NOVUS_LOG_DEBUG
 	  Show debug and legacy trace output on the local debug consoles.
 	  The public and persistent logs remain limited to reviewed events.
 
+config NOVUS_DEBUG_DUMP
+	bool "Write crash dumps to a FAT32 volume named DEBUG_FAT32"
+	default n
+	help
+	  On a fatal stop, write a memory dump, serial log and hardware
+	  inventory to the root of a FAT32 volume whose GPT partition name
+	  or volume label is DEBUG_FAT32. Diagnostic images only.
+
 config NOVUS_KLOG_SELFTEST
 	bool "Run the QEMU boot-log rotation test (reboots automatically)"
 	default n

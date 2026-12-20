@@ -9,6 +9,7 @@
  */
 
 #include "bsod.h"
+#include "debug_dump.h"
 #include "kernel.h"
 #include "klog.h"
 #include "irq.h"
@@ -360,6 +361,17 @@ static void bsod_present(bsod_snapshot_t *s) {
   bsod_hex32(code, s->code);
   bsod_copy(bsod_copy(bsod_copy(code + 10, " "), s->short_name), " ***");
   klog_emit(KLOG_EMERG, line);
+
+  {
+    debug_dump_bsod_t dump;
+
+    dump.code = s->code;
+    dump.vector = s->vector;
+    dump.errcode = s->errcode;
+    dump.has_exception = s->has_exception;
+    dump.short_name = s->short_name;
+    debug_dump_capture(&dump);
+  }
 
   surf = nd_canvas();
   if (surf != 0 && surf->px != 0 && surf->w > 320 && surf->h > 240) {

@@ -244,7 +244,7 @@ OPTIONAL_SHELL = (
     # an in-use record naming clusters the bitmap had already handed out.
     "ntfs-record-free-order-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
-    "fat-capacity-selftest.sh",
+    "fat-capacity-selftest.sh", "fat-debug-write-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
     # The GPT header carries a second checksum over the partition entry array,
     # and gpt_read() only verified the first. A flipped byte in an unused slot
