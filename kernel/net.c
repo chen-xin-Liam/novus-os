@@ -593,6 +593,55 @@ void net_icmp_input(const UINT8 *p, UINT32 len, UINT32 src) {
 
 /* ---- UDP -------------------------------------------------------------- */
 
+/* Receive counters, so a datagram that was thrown away for a reason the
+ * parsers never see can still be counted and shown. */
+static UINT32 g_udp_ok;
+static UINT32 g_udp_bad_len;
+static UINT32 g_udp_bad_csum;
+
+void net_udp_stats(UINT32 *ok, UINT32 *bad_len, UINT32 *bad_csum) {
+  if (ok != 0) {
+    *ok = g_udp_ok;
+  }
+  if (bad_len != 0) {
+    *bad_len = g_udp_bad_len;
+  }
+  if (bad_csum != 0) {
+    *bad_csum = g_udp_bad_csum;
+  }
+}
+
+/* Pseudo header plus datagram, the same shape as the TCP checksum: addresses
+ * are stored in wire order, so their four bytes are the pseudo header bytes. */
+static UINT16 csum_udp(UINT32 src, UINT32 dst, const UINT8 *seg, UINT32 len) {
+  UINT8  ph[12];
+  const UINT8 *sb = (const UINT8 *)&src;
+  const UINT8 *db = (const UINT8 *)&dst;
+  UINT32 sum = 0;
+  UINT32 i;
+
+  for (i = 0; i < 4u; i++) {
+    ph[i] = sb[i];
+    ph[4u + i] = db[i];
+  }
+  ph[8] = 0u;
+  ph[9] = 17u; /* UDP */
+  put16(ph + 10, (UINT16)len);
+  for (i = 0; i + 1u < sizeof(ph); i += 2u) {
+    sum += ((UINT32)ph[i] << 8) | ph[i + 1u];
+  }
+  for (i = 0; i + 1u < len; i += 2u) {
+    sum += ((UINT32)seg[i] << 8) | seg[i + 1u];
+  }
+  if ((len & 1u) != 0u) {
+    sum += (UINT32)seg[len - 1u] << 8;
+  }
+  while ((sum >> 16) != 0u) {
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+  }
+  return (UINT16)(~sum & 0xFFFFu);
+}
+
 int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
                  UINT32 len) {
   UINT8  buf[1500];
@@ -604,7 +653,7 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
   put16(buf + 0, sport);
   put16(buf + 2, dport);
   put16(buf + 4, (UINT16)(len + 8u));
-  put16(buf + 6, 0); /* checksum optional for IPv4 */
+  put16(buf + 6, 0);
   {
     UINT32 i;
 
@@ -612,27 +661,53 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
       buf[8u + i] = data[i];
     }
   }
-  (void)c;
+  /* A zero checksum is legal in IPv4 and means "not computed", so every
+   * receiver treats the datagram as unverified. Sending a real one costs a
+   * pass over the payload we just copied and lets a strict peer (and our own
+   * receive path) check the bytes end to end. RFC 768: a computed result of
+   * zero is transmitted as all ones. */
+  c = csum_udp(g_cfg.ip, dst, buf, len + 8u);
+  put16(buf + 6, (c == 0u) ? 0xFFFFu : c);
   return net_send_ip(dst, IP_UDP, buf, len + 8u);
 }
 
 void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   UINT16 dport;
+  UINT32 ulen;
+  UINT16 cks;
 
   if (len < 8u) {
     return;
   }
+  /* The length field is the datagram's own size, and until now it was never
+   * read: the IP total length (or the frame's padding) decided how many bytes
+   * the parser got. A datagram whose header lies about its size now fails
+   * here instead of inside a DHCP or DNS parser that trusts whatever follows
+   * the eight byte header. */
+  ulen = get16(p + 4);
+  if (ulen < 8u || ulen > len) {
+    g_udp_bad_len++;
+    return;
+  }
+  /* Trailing bytes past the datagram's own length (Ethernet padding, for
+   * instance) are not part of it and must not reach a parser. */
+  cks = get16(p + 6);
+  if (cks != 0u && csum_udp(src, g_cfg.ip, p, ulen) != 0u) {
+    g_udp_bad_csum++;
+    return;
+  }
+  g_udp_ok++;
   dport = get16(p + 2);
   if (dport == 68u) { /* DHCP client port */
-    net_dhcp_input(p + 8, len - 8u);
+    net_dhcp_input(p + 8, ulen - 8u);
     return;
   }
   if (dport == NET_DNS_LOCAL_PORT) { /* our one DNS query socket */
-    net_dns_input(p + 8, len - 8u, src, get16(p));
+    net_dns_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
   if (dport == NET_NTP_LOCAL_PORT) { /* reply from the SNTP server */
-    net_ntp_input(p + 8, len - 8u, src);
+    net_ntp_input(p + 8, ulen - 8u, src);
     return;
   }
   (void)src;

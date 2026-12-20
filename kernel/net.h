@@ -206,6 +206,11 @@ void net_arp_tick(void);
 void net_icmp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void net_icmp_tick(void);
 void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src);
+/* Receive accounting for the UDP path: datagrams dispatched to a parser, ones
+ * whose header length did not match the segment, and ones whose checksum did
+ * not verify. A zero checksum means "not computed" and is accepted, so these
+ * three add up to every datagram that reached net_udp_input(). */
+void net_udp_stats(UINT32 *ok, UINT32 *bad_len, UINT32 *bad_csum);
 void net_dhcp_input(const UINT8 *p, UINT32 len);
 void net_dhcp_tick(void);
 void net_dhcp_start(void);
