@@ -362,7 +362,7 @@ static UINT32 g_evt_log;
 
 /* ---- keyboard backlog ---------------------------------------------------
  *
- * deliver() drops whatever the client's IPC queue cannot take. For pointer
+ * deliver_try() reports whatever the client's IPC queue cannot take. For pointer
  * movement that is harmless, because the next sample supersedes it, but a
  * dropped keystroke is silent data loss in the middle of a word. Typing an
  * address into the browser at a normal speed produced "abchttp://10.0.2.2:8":
@@ -478,11 +478,15 @@ void nwm_key_backlog_flush(void) {
 
 UINT32 nwm_key_backlog_depth(void) { return g_key_count; }
 
-static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) {
+/* One send, with the answer kept: 1 delivered (or inline to the shell), 0 the
+ * queue is full and a retry can still succeed, -1 the receive end is gone and
+ * retrying is pointless. */
+static int deliver_try(UINT64 owner, UINT16 type, const void *payload,
+                       UINT32 len) {
   int rc;
 
   if (owner == NWM_PID_SHELL) {
-    return; /* the shell is dispatched inline, in absolute coordinates */
+    return 1; /* the shell is dispatched inline, in absolute coordinates */
   }
   rc = ipc_send(owner, NWM_PID_SHELL, type, IPC_F_REPLY, payload, len);
   if (rc == IPC_OK) {
@@ -495,9 +499,166 @@ static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) 
       kputs_hex(owner);
       kputs("\n");
     }
-  } else {
+    return 1;
+  }
+  return (rc == IPC_EBUSY) ? 0 : -1;
+}
+
+/* ---- state-event backlog ------------------------------------------------
+ *
+ * Keys, clicks and notches are parked because the client acts on each one
+ * exactly once. FOCUS, RESIZE and CLOSE are the other half of the same
+ * problem: they are not samples, they are *states*, and a lost one leaves the
+ * client in the wrong one for the rest of its life.
+ *
+ *  - a lost CLOSE is the worst of the three. The title-bar button and the
+ *    taskbar menu both answer a close by sending NWM_EV_CLOSE and destroying
+ *    the window right after, so a client whose queue happened to be full never
+ *    learns that its window is gone: its process keeps running, keeps
+ *    repainting a window id that no longer exists, and never exits.
+ *  - a lost FOCUS leaves a client drawing a caret in a window that does not
+ *    have the keyboard (or hiding one in the window that does).
+ *  - a lost RESIZE leaves it rendering a full screen of content into a buffer
+ *    laid out for the old size - the "window maximized into a garbled page"
+ *    shape.
+ *
+ * Unlike a keystroke these coalesce: only the latest FOCUS/RESIZE for a given
+ * window matters, so the ring keeps one entry per (owner, window, type) and a
+ * newer state overwrites the parked one instead of queueing behind it. */
+#define NWM_STATE_BACKLOG 8
+#define NWM_STATE_PARK_TICKS 300u
+#define NWM_STATE_PAYLOAD 16
+
+typedef struct {
+  UINT64 owner;
+  UINT32 win;
+  UINT32 tick;
+  UINT16 type;
+  UINT16 len;
+  UINT8  used;
+  UINT8  pad[3];
+  UINT8  payload[NWM_STATE_PAYLOAD];
+} nwm_state_t;
+
+static nwm_state_t g_st[NWM_STATE_BACKLOG];
+static UINT32      g_st_parked;   /* states that had to be parked */
+static UINT32      g_st_flushed;  /* parked states finally delivered */
+static UINT32      g_st_overflow; /* dropped: no free slot */
+static UINT32      g_st_gone;     /* dropped: owner gone or entry aged out */
+
+/* Park one state. Returns 0 when there was no room. */
+static UINT32 state_park(UINT64 owner, UINT32 win, UINT16 type,
+                         const void *payload, UINT32 len) {
+  UINT32 i;
+  UINT32 free_slot = NWM_STATE_BACKLOG;
+
+  if (len > NWM_STATE_PAYLOAD) {
+    return 0;
+  }
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    if (g_st[i].used != 0u && g_st[i].owner == owner && g_st[i].win == win &&
+        g_st[i].type == type) {
+      /* Same state, newer value: overwrite in place, keep the slot. */
+      g_st[i].len = (UINT16)len;
+      g_st[i].tick = (UINT32)sched_ticks();
+      memset(g_st[i].payload, 0, sizeof(g_st[i].payload));
+      if (len != 0u) {
+        memcpy(g_st[i].payload, payload, len);
+      }
+      g_st_parked++;
+      return 1u;
+    }
+    if (g_st[i].used == 0u && free_slot == NWM_STATE_BACKLOG) {
+      free_slot = i;
+    }
+  }
+  if (free_slot == NWM_STATE_BACKLOG) {
+    g_st_overflow++;
+    return 0u;
+  }
+  g_st[free_slot].used = 1u;
+  g_st[free_slot].owner = owner;
+  g_st[free_slot].win = win;
+  g_st[free_slot].type = type;
+  g_st[free_slot].len = (UINT16)len;
+  g_st[free_slot].tick = (UINT32)sched_ticks();
+  memset(g_st[free_slot].payload, 0, NWM_STATE_PAYLOAD);
+  if (len != 0u) {
+    memcpy(g_st[free_slot].payload, payload, len);
+  }
+  g_st_parked++;
+  return 1u;
+}
+
+static void state_slot_free(UINT32 i) {
+  g_st[i].used = 0u;
+  g_st[i].owner = 0u;
+  g_st[i].win = 0u;
+  g_st[i].type = 0u;
+  g_st[i].len = 0u;
+}
+
+/* Send a state, parking it when the client's queue is full. A state whose
+ * owner has already gone is not worth a slot - but the state itself is not
+ * dropped silently either: g_dropped has to keep meaning "this client never
+ * heard about something". */
+static void state_post(UINT64 owner, UINT32 win, UINT16 type,
+                       const void *payload, UINT32 len) {
+  int rc = deliver_try(owner, type, payload, len);
+
+  if (rc > 0 || rc < 0) {
+    if (rc < 0) {
+      g_dropped++;
+    }
+    return;
+  }
+  if (state_park(owner, win, type, payload, len) == 0u) {
     g_dropped++;
   }
+}
+
+void nwm_state_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+  UINT32 i;
+
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    int rc;
+
+    if (g_st[i].used == 0u) {
+      continue;
+    }
+    if ((UINT32)(now - g_st[i].tick) >= NWM_STATE_PARK_TICKS) {
+      /* Three seconds late: the client has already repainted (or exited)
+       * around this state, handing it an old focus or size is worse than
+       * telling the truth by the counters. */
+      g_st_gone++;
+      state_slot_free(i);
+      continue;
+    }
+    rc = deliver_try(g_st[i].owner, g_st[i].type, g_st[i].payload,
+                     g_st[i].len);
+    if (rc == 0) {
+      continue; /* still full: leave it parked */
+    }
+    if (rc > 0) {
+      g_st_flushed++;
+    } else {
+      g_st_gone++;
+    }
+    state_slot_free(i);
+  }
+}
+
+UINT32 nwm_state_backlog_depth(void) {
+  UINT32 i;
+  UINT32 n = 0;
+
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    if (g_st[i].used != 0u) {
+      n++;
+    }
+  }
+  return n;
 }
 
 /* Kernel-call mode: a Win32 process cannot send IPC, so the kernel drives
@@ -576,7 +737,8 @@ static void focus_set(int idx) {
     memset(&ev, 0, sizeof(ev));
     ev.win = g_wins[old].id;
     ev.focused = 0;
-    deliver(g_wins[old].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
+    state_post(g_wins[old].owner, g_wins[old].id, NWM_EV_FOCUS, &ev,
+               sizeof(ev));
     /* Only the title band changes colour on focus. Damaging the whole
      * window forced the client to re-send a full display list and turned a
      * click on one window into a full-screen composite. */
@@ -596,7 +758,8 @@ static void focus_set(int idx) {
     memset(&ev, 0, sizeof(ev));
     ev.win = g_wins[idx].id;
     ev.focused = 1;
-    deliver(g_wins[idx].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
+    state_post(g_wins[idx].owner, g_wins[idx].id, NWM_EV_FOCUS, &ev,
+               sizeof(ev));
     damage(nd_rect(g_wins[idx].rect.x, g_wins[idx].rect.y,
                    g_wins[idx].rect.w, NWM_TITLE_H));
   }
@@ -1402,7 +1565,7 @@ static void req_resize(const ipc_msg_t *m) {
   ev.win = w->id;
   ev.w = client_rect(w).w;
   ev.h = client_rect(w).h;
-  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+  state_post(w->owner, w->id, NWM_EV_RESIZE, &ev, sizeof(ev));
   ack(m, w->id, NWM_OK);
 }
 
@@ -1446,7 +1609,7 @@ static void notify_client_size(nwm_window_t *w) {
   ev.win = w->id;
   ev.w = client_rect(w).w;
   ev.h = client_rect(w).h;
-  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+  state_post(w->owner, w->id, NWM_EV_RESIZE, &ev, sizeof(ev));
 }
 
 /* The geometry a maximized window takes: the screen without the dock band.
@@ -2363,7 +2526,7 @@ void nwm_window_command(UINT32 id, UINT32 op) {
     UINT32     win = w->id;
     ipc_msg_t  self;
 
-    deliver(w->owner, NWM_EV_CLOSE, &win, 4);
+    state_post(w->owner, win, NWM_EV_CLOSE, &win, 4);
     memset(&self, 0, sizeof(self));
     self.hdr.type = NWM_REQ_DESTROY;
     self.hdr.len = 4;
@@ -2411,7 +2574,7 @@ static void mouse_fill(const nwm_window_t *w, const nd_event_t *ev,
 
 /* ---- mouse backlog ------------------------------------------------------
  *
- * deliver() drops whatever the client's queue cannot take, which is fine for
+ * deliver_try() says whether the client's queue took it, which is fine for
  * motion (the next sample supersedes it) and wrong for anything the client
  * acts on exactly once. A press refused while the client was inside a frame
  * left the window waiting for a click that had already happened; worse, a
@@ -2540,7 +2703,7 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.win = w->id;
   m.key = ev->key;
   m.mods = ev->mods;
-  /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
+  /* Keys bypass deliver_try(): a keystroke the queue cannot take is parked rather
    * than dropped (see the backlog above). The line says which of the two
    * happened; printed after the send, because before it the same line was
    * written whether the client had the key or the backlog did. */
@@ -3134,7 +3297,7 @@ static void route(const nd_event_t *ev) {
 
         /* Tell the owner, then close: the WM does not keep an orphan
          * around waiting for the client to agree. */
-        deliver(g_wins[idx].owner, NWM_EV_CLOSE, &id, 4);
+        state_post(g_wins[idx].owner, id, NWM_EV_CLOSE, &id, 4);
         memset(&self, 0, sizeof(self));
         self.hdr.type = NWM_REQ_DESTROY;
         self.hdr.len = 4;
@@ -3426,6 +3589,18 @@ static void sweep_owners(void) {
     kputs_hex(g_mb_overflow);
     kputs(" mst=");
     kputs_hex(g_mb_stale);
+    /* Focus/resize/close: parked because the queue was full / replayed out of
+     * the backlog, plus what the ring had to throw away (cbo = no free slot,
+     * cbst = owner gone or the entry aged out). A non-zero cbst next to a
+     * client that never exited is the signature of a close nobody heard. */
+    kputs(" cb=");
+    kputs_hex(g_st_parked);
+    kputs(" cf=");
+    kputs_hex(g_st_flushed);
+    kputs(" cbo=");
+    kputs_hex(g_st_overflow);
+    kputs(" cbst=");
+    kputs_hex(g_st_gone);
     kputs(" fr=");
     kputs_hex(g_frames);
     kputs(" fx=");
@@ -3695,6 +3870,10 @@ void nwm_tick(void) {
    * for the same reason are replayed in the same pass. */
   nwm_key_backlog_flush();
   nwm_mouse_backlog_flush();
+  /* Focus/resize/close are states, not samples: one refused by a full queue is
+   * replayed here, before the owner sweep can retire the client it was meant
+   * for. A close that never lands leaves the client running forever. */
+  nwm_state_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {
@@ -4020,6 +4199,11 @@ void nwm_init(void) {
   g_key_flushed = 0;
   g_mouse_parked = 0;
   g_mouse_flushed = 0;
+  memset(g_st, 0, sizeof(g_st));
+  g_st_parked = 0;
+  g_st_flushed = 0;
+  g_st_overflow = 0;
+  g_st_gone = 0;
   g_kt_stage = 0;
   g_kt_win = 0;
   g_kt_skip = 0;
@@ -4603,6 +4787,115 @@ int nwm_selftest(void) {
       nwm_mouse_backlog_flush();
       pass &= expect(g_mb_count == 0u, "a full ring drains to empty");
     }
+  }
+
+  /* State backlog: focus, resize and close are not samples, they are states.
+   * A close the client never receives leaves its process running against a
+   * window that no longer exists, and a lost focus leaves the caret drawn in
+   * the wrong window - neither is repaired by the next event, unlike pointer
+   * motion. The ring is checked here for the three things that decide whether
+   * it can help: it coalesces repeated states for the same window, it refuses
+   * loudly when full, and one flush drains it even though none of these fake
+   * owners has an inbox. */
+  {
+    nwm_ev_focus_t f;
+    nwm_ev_resize_t rs;
+    UINT32         parked_before = g_st_parked;
+    UINT32         gone_before = g_st_gone;
+    UINT32         i;
+
+    memset(&f, 0, sizeof(f));
+    f.win = a;
+    f.focused = 1;
+    pass &= expect(nwm_state_backlog_depth() == 0u, "state ring starts empty");
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_FOCUS, &f, sizeof(f)) == 1u,
+                   "park a focus");
+    f.focused = 0;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_FOCUS, &f, sizeof(f)) == 1u &&
+                       nwm_state_backlog_depth() == 1u,
+                   "a newer focus replaces the parked one");
+    pass &= expect(g_st_parked - parked_before == 2u,
+                   "both focus posts are counted");
+    /* The inline path must not take a slot: the shell is dispatched directly,
+     * so a state addressed to it can never be stuck behind a full queue. */
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_CLOSE, &a, 4) == 1u &&
+                       nwm_state_backlog_depth() == 2u,
+                   "close gets its own slot");
+
+    /* A resize for the same window also coalesces, and keeps the newest size
+     * rather than the first one: the client has to lay out for what the
+     * window is now, not what it was when the queue was busy. */
+    rs.win = a;
+    rs.w = 640;
+    rs.h = 480;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_RESIZE, &rs, sizeof(rs)) ==
+                       1u,
+                   "park a resize");
+    rs.w = 800;
+    rs.h = 600;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_RESIZE, &rs, sizeof(rs)) ==
+                       1u,
+                   "a newer resize replaces it");
+    for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+      if (g_st[i].used != 0u && g_st[i].type == NWM_EV_RESIZE) {
+        UINT32 w = 0;
+        UINT32 h = 0;
+
+        memcpy(&w, g_st[i].payload + 4, 4);
+        memcpy(&h, g_st[i].payload + 8, 4);
+        pass &= expect(w == 800u && h == 600u, "the newer size survived");
+      }
+    }
+
+    /* Ring pressure has to be visible, not silent. */
+    {
+      UINT32 j;
+      UINT32 ovf_before;
+
+      for (j = 0; j < NWM_STATE_BACKLOG; j++) {
+        (void)state_park(0xF002ull, a + j, NWM_EV_CLOSE, &a, 4);
+      }
+      ovf_before = g_st_overflow;
+      pass &= expect(nwm_state_backlog_depth() == NWM_STATE_BACKLOG,
+                     "the ring fills up to its size");
+      pass &= expect(state_park(0xF003ull, b, NWM_EV_CLOSE, &b, 4) == 0u &&
+                         g_st_overflow - ovf_before == 1u,
+                     "a full state ring refuses loudly");
+    }
+    /* None of these owners exists, so a single flush has to walk the whole
+     * ring and account for every entry instead of leaving it full for the rest
+     * of the session (that is the shape of the keyboard bug in its state
+     * form). */
+    nwm_state_backlog_flush();
+    pass &= expect(nwm_state_backlog_depth() == 0u,
+                   "one flush drains the whole state ring");
+    pass &= expect(g_st_gone - gone_before == NWM_STATE_BACKLOG,
+                   "every dead-owner state is accounted for");
+
+    /* Aged entries are dropped even if the owner would still take them: a
+     * focus delivered three seconds late is worse than no focus at all. */
+    gone_before = g_st_gone;
+    memset(&f, 0, sizeof(f));
+    f.win = b;
+    f.focused = 1;
+    pass &= expect(state_park(0xF004ull, b, NWM_EV_FOCUS, &f, sizeof(f)) == 1u,
+                   "park a focus to age out");
+    for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+      if (g_st[i].used != 0u) {
+        g_st[i].tick = (UINT32)sched_ticks() - NWM_STATE_PARK_TICKS;
+      }
+    }
+    nwm_state_backlog_flush();
+    pass &= expect(nwm_state_backlog_depth() == 0u &&
+                       g_st_gone - gone_before == 1u,
+                   "an aged state is dropped, not delivered late");
+
+    /* state_post must never park for the shell: the desktop is dispatched
+     * inline, so a state for it cannot be stuck behind a client's queue. */
+    memset(&f, 0, sizeof(f));
+    state_post(NWM_PID_SHELL, b, NWM_EV_FOCUS, &f, sizeof(f));
+    pass &= expect(nwm_state_backlog_depth() == 0u,
+                   "a state for the shell is never parked");
   }
 
   /* Tear down in the same order a client would. Closing the window that held
