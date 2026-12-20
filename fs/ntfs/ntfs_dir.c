@@ -384,11 +384,15 @@ static int ntf_indx_record_read(ntfs_fs_t *fs, const ntfs_attr_t *at,
   return 0;
 }
 
-/* Write index record 0 back. Unlike the old version this writes exactly one
- * record: when a cluster holds several records, writing the whole cluster
+/* Write index record `vcn` back. Unlike the old version this writes exactly
+ * one record: when a cluster holds several records, writing the whole cluster
  * put back the other records as they were read, undoing any fixup the
- * volume had in place for them. */
-static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize) {
+ * volume had in place for them. The record is addressed by its own offset in
+ * $INDEX_ALLOCATION: a directory whose index spans several records only ever
+ * got record 0 rewritten before, so every write into one of the others landed
+ * on the wrong record. */
+static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT32 vcn, UINT8 *buf,
+                          UINT32 rsize) {
   ntfs_attr_t at;
   int         rc;
 
@@ -401,7 +405,7 @@ static int ntf_indx_write(ntfs_fs_t *fs, UINT32 dir, UINT8 *buf, UINT32 rsize) {
     kfree(at.value);
     return -1;
   }
-  rc = ntf_run_write(fs, at.runs, at.n_runs, 0u, buf, rsize);
+  rc = ntf_run_write(fs, at.runs, at.n_runs, (UINT64)vcn * rsize, buf, rsize);
   kfree(at.value);
   return rc;
 }
@@ -1228,10 +1232,10 @@ static UINT32 ntf_entry_build(UINT8 *dst, UINT32 dir, const char *name,
   return elen;
 }
 
-static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
-                                  UINT32 rsize, const char *add_name,
-                                  UINT32 add_rec, UINT8 add_dir,
-                                  UINT64 add_size,
+static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT32 vcn,
+                                  UINT8 *blk, UINT32 rsize,
+                                  const char *add_name, UINT32 add_rec,
+                                  UINT8 add_dir, UINT64 add_size,
                                   const char *remove_name) {
   UINT8 *h = blk + 0x18;
   UINT32 base = ntf_le32(h);
@@ -1323,7 +1327,308 @@ static int ntf_index_block_update(ntfs_fs_t *fs, UINT32 dir, UINT8 *blk,
   }
   memcpy(h, nv, nvlen);
   ntf_st32(h + 4, nvlen - base);
-  return ntf_indx_write(fs, dir, blk, rsize);
+  return ntf_indx_write(fs, dir, vcn, blk, rsize);
+}
+
+/* ---- routing a write into a one-level index tree --------------------- */
+
+static void ntf_name_copy(char *dst, const char *src, UINT32 cap) {
+  UINT32 i = 0u;
+
+  if (cap == 0u) {
+    return;
+  }
+  while (src[i] != '\0' && i + 1u < cap) {
+    dst[i] = src[i];
+    i++;
+  }
+  dst[i] = '\0';
+}
+
+/* $INDEX_ROOT of a directory whose entries live in INDX records keeps one
+ * named separator per child: the child under a separator holds the names that
+ * sort before it and after the separator in front of it. The reader already
+ * walks such a tree flat, but every write used to be refused unless the whole
+ * index was one record, so a folder that Windows had grown past one record
+ * could not be written to at all - no create, no delete, no rename.
+ *
+ * This finds the record that owns `name`. Shapes that cannot be routed are
+ * still refused rather than guessed at: a child with no separator (nothing
+ * says which names it holds), a name that is a separator itself (that entry
+ * lives in the root, not in a leaf), and a name that sorts past the last
+ * separator (the tree says no record holds it).
+ *
+ * 0 = routed into *vcn_out with open bounds (lo, hi], 1 = the name is a root
+ * separator, -1 = not routable. */
+static int ntf_leaf_route(ntfs_fs_t *fs, const UINT8 *v, UINT32 vlen,
+                          const char *name, UINT32 *vcn_out, char *lo,
+                          int *have_lo, char *hi, int *have_hi) {
+  UINT32 base;
+  UINT32 total;
+  UINT32 at;
+  UINT32 end;
+  char   prev[NTFS_NAME_UTF8_MAX];
+  int    have_prev = 0;
+  int    found = 0;
+
+  if (name == NULL || name[0] == '\0') {
+    return -1;
+  }
+
+  total = ntf_le32(v + 0x14);
+  base = 0x10u + ntf_le32(v + 0x10);
+  if (ntf_index_geom(v, base, total, vlen) != NULL) {
+    return -1;
+  }
+  end = (total > vlen - base) ? vlen : base + total;
+  *have_lo = 0;
+  *have_hi = 0;
+  for (at = base; at + 0x10u <= end;) {
+    const UINT8 *e = v + at;
+    UINT32       elen = ntf_le16(e + 8);
+    UINT32       keylen = ntf_le16(e + 10);
+    UINT16       flags = ntf_le16(e + 12);
+    char         key[NTFS_NAME_UTF8_MAX];
+    int          have_key = 0;
+
+    if (elen < 0x10u) {
+      return -1;
+    }
+    if ((flags & NTFS_IDX_LAST) != 0u) {
+      break;
+    }
+    if (keylen >= 0x42u && keylen >= 0x42u + (UINT32)e[0x10u + 0x40u] * 2u) {
+      ntf_name_from_u16(e + 0x10u + 0x42u, e[0x10u + 0x40u], key, sizeof(key));
+      have_key = 1;
+    }
+    if (have_key != 0 && ntf_name_cmp(fs, name, key) == 0) {
+      return 1;
+    }
+    if ((flags & NTFS_IDX_HAS_CHILD) != 0u) {
+      if (have_key == 0) {
+        return -1; /* a child nobody bounds: cannot tell what it holds */
+      }
+      if (found == 0 && ntf_name_cmp(fs, name, key) < 0) {
+        *vcn_out = (UINT32)ntf_le64(e + 0x10u + keylen);
+        if (have_prev != 0) {
+          *have_lo = 1;
+          ntf_name_copy(lo, prev, NTFS_NAME_UTF8_MAX);
+        }
+        *have_hi = 1;
+        ntf_name_copy(hi, key, NTFS_NAME_UTF8_MAX);
+        found = 1;
+      }
+    }
+    if (have_key != 0) {
+      ntf_name_copy(prev, key, NTFS_NAME_UTF8_MAX);
+      have_prev = 1;
+    }
+    at += elen;
+  }
+  return found != 0 ? 0 : -1;
+}
+
+/* 1 when any entry of this record points at a child of its own, i.e. the tree
+ * is more than one level deep and one record is not the whole answer. 0 when
+ * the record is a leaf, -1 when its entry list cannot be trusted. */
+static int ntf_leaf_has_children(const UINT8 *blk, UINT32 rsize) {
+  const UINT8 *h = blk + 0x18;
+  UINT32       base = ntf_le32(h);
+  UINT32       total = ntf_le32(h + 4);
+  UINT32       at;
+  UINT32       end;
+
+  if (ntf_index_geom(h, base, total, rsize - 0x18u) != NULL) {
+    return -1;
+  }
+  end = (total > rsize - 0x18u - base) ? rsize - 0x18u : base + total;
+  for (at = base; at + 0x10u <= end;) {
+    const UINT8 *e = h + at;
+    UINT32       elen = ntf_le16(e + 8);
+
+    if ((ntf_le16(e + 12) & NTFS_IDX_LAST) != 0u) {
+      break;
+    }
+    if ((ntf_le16(e + 12) & NTFS_IDX_HAS_CHILD) != 0u) {
+      return 1;
+    }
+    at += elen;
+  }
+  return 0;
+}
+
+typedef struct {
+  ntfs_fs_t  *fs;
+  const char *want;
+  int         found;
+} ntf_want_t;
+
+static int ntf_want_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                       UINT64 size) {
+  ntf_want_t *w = (ntf_want_t *)arg;
+
+  (void)rec;
+  (void)is_dir;
+  (void)size;
+  if (ntf_name_cmp(w->fs, name, w->want) == 0) {
+    w->found = 1;
+    return 1;
+  }
+  return 0;
+}
+
+typedef struct {
+  UINT32 rec;
+  int    found;
+} ntf_rec_t;
+
+static int ntf_rec_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                      UINT64 size) {
+  ntf_rec_t *h = (ntf_rec_t *)arg;
+
+  (void)name;
+  (void)is_dir;
+  (void)size;
+  if (rec == h->rec) {
+    h->found = 1;
+    return 1;
+  }
+  return 0;
+}
+
+typedef struct {
+  ntfs_fs_t  *fs;
+  const char *lo;
+  const char *hi;
+  int         have_lo;
+  int         have_hi;
+  int         bad;
+} ntf_range_t;static int ntf_range_cb(void *arg, UINT32 rec, const char *name, UINT8 is_dir,
+                        UINT64 size) {
+  ntf_range_t *r = (ntf_range_t *)arg;
+
+  (void)rec;
+  (void)is_dir;
+  (void)size;
+  if (r->have_lo != 0 && ntf_name_cmp(r->fs, name, r->lo) <= 0) {
+    r->bad = 1;
+    return 1;
+  }
+  if (r->have_hi != 0 && ntf_name_cmp(r->fs, name, r->hi) >= 0) {
+    r->bad = 1;
+    return 1;
+  }
+  return 0;
+}
+
+/* One write into a single-level, multi-record index tree: route the name to
+ * the record that owns it and rebuild only that record. The root's separators
+ * never move, which is exactly why this is safe without a tree editor - and
+ * why a record whose entries no longer fit, a name the root itself holds, or a
+ * second level is refused instead of patched. */
+static int ntf_index_leaf_update(ntfs_fs_t *fs, UINT32 dir, const UINT8 *v,
+                                 UINT32 vlen, UINT32 rsize,
+                                 const char *add_name, UINT32 add_rec,
+                                 UINT8 add_dir, UINT64 add_size,
+                                 const char *remove_name) {
+  const char  *op = (remove_name != NULL) ? remove_name : add_name;
+  char         lo[NTFS_NAME_UTF8_MAX];
+  char         hi[NTFS_NAME_UTF8_MAX];
+  int          have_lo = 0;
+  int          have_hi = 0;
+  UINT32       vcn = 0u;
+  UINT32       nrec;
+  ntfs_attr_t  ia;
+  UINT8       *blk;
+  const UINT8 *h;
+  int          rc;
+
+  rc = ntf_leaf_route(fs, v, vlen, op, &vcn, lo, &have_lo, hi, &have_hi);
+  if (rc == 1) {
+    kputs("[NTFS] index name is a separator in $INDEX_ROOT; write refused\n");
+    return -1;
+  }
+  if (rc != 0) {
+    kputs("[NTFS] index tree cannot be routed; write refused\n");
+    return -1;
+  }
+  if (rsize > NTFS_CLUSTER_SIZE) {
+    kputs("[NTFS] index record larger than 4 KiB; write refused\n");
+    return -1;
+  }
+  nrec = ntf_indx_records(fs, dir, rsize);
+  if (vcn >= nrec) {
+    kputs("[NTFS] separator points past $INDEX_ALLOCATION; write refused\n");
+    return -1;
+  }
+  blk = (UINT8 *)kmalloc(rsize);
+  if (blk == NULL) {
+    return -1;
+  }
+  if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+      !ia.non_resident || ntf_indx_record_read(fs, &ia, rsize, vcn, blk) != 0) {
+    kfree(ia.value);
+    kfree(blk);
+    kputs("[NTFS] index record unreadable; write refused\n");
+    return -1;
+  }
+  kfree(ia.value);
+  rc = ntf_leaf_has_children(blk, rsize);
+  if (rc != 0) {
+    kfree(blk);
+    kputs("[NTFS] index tree is deeper than one level; write refused\n");
+    return -1;
+  }
+  h = blk + 0x18;
+  {
+    ntf_range_t rg;
+
+    rg.fs = fs;
+    rg.lo = lo;
+    rg.hi = hi;
+    rg.have_lo = have_lo;
+    rg.have_hi = have_hi;
+    rg.bad = 0;
+    if (ntf_index_scan(h, ntf_le32(h), ntf_le32(h + 4), rsize - 0x18u,
+                       ntf_range_cb, &rg) < 0) {
+      kfree(blk);
+      return -1;
+    }
+    if (rg.bad != 0) {
+      /* A leaf holding a name outside the range its own separator declares is
+       * not a leaf this driver understands. Rewriting it would spread the
+       * inconsistency; refuse and leave the volume as it was. */
+      kfree(blk);
+      kputs("[NTFS] index record holds a name outside its separator range; "
+            "write refused\n");
+      return -1;
+    }
+  }
+  if (remove_name != NULL) {
+    ntf_want_t want;
+
+    want.fs = fs;
+    want.want = remove_name;
+    want.found = 0;
+    if (ntf_index_scan(h, ntf_le32(h), ntf_le32(h + 4), rsize - 0x18u,
+                       ntf_want_cb, &want) < 0) {
+      kfree(blk);
+      return -1;
+    }
+    if (want.found == 0) {
+      /* The routing said this record owns the name and the record disagrees.
+       * Rebuilding it would rewrite a list that never held the name and
+       * report the removal as done. */
+      kfree(blk);
+      kputs("[NTFS] index name is not in the record its separator names; "
+            "write refused\n");
+      return -1;
+    }
+  }
+  rc = ntf_index_block_update(fs, dir, vcn, blk, rsize, add_name, add_rec,
+                              add_dir, add_size, remove_name);
+  kfree(blk);
+  return rc;
 }
 
 /* Rebuild the root index with `add` inserted (or `remove_name` removed). */
@@ -1364,15 +1669,14 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
   if (have_ia) {
     UINT32 nrec = ntf_indx_records(fs, dir, rsize);
 
-    /* The write path only knows how to rebuild one record. Rewriting record
-     * 0 of a tree leaves the separators in $INDEX_ROOT pointing at names
-     * that record no longer holds, so a multi-record directory is refused
-     * rather than half-updated. */
+    /* A tree with more than one record used to be refused whole, so every
+     * write into a directory Windows had grown past one record failed. The
+     * common shape - one level, one named separator per child - is routed to
+     * the record that owns the name instead; what cannot be routed still is
+     * refused (see ntf_index_leaf_update). */
     if (nrec != 1u) {
-      kputs("[NTFS] directory index has ");
-      kputs_hex(nrec);
-      kputs(" INDX records; write refused\n");
-      return -1; /* the tree editor is not implemented */
+      return ntf_index_leaf_update(fs, dir, v, vlen, rsize, add_name, add_rec,
+                                   add_dir, add_size, remove_name);
     }
     if (rsize > NTFS_CLUSTER_SIZE) {
       kputs("[NTFS] index record larger than 4 KiB; write refused\n");
@@ -1389,7 +1693,7 @@ static int ntf_index_update(ntfs_fs_t *fs, UINT32 dir, const char *add_name,
       return -1;
     }
     kfree(ia.value);
-    rc = ntf_index_block_update(fs, dir, blk, rsize, add_name, add_rec,
+    rc = ntf_index_block_update(fs, dir, 0u, blk, rsize, add_name, add_rec,
                                 add_dir, add_size, remove_name);
     kfree(blk);
     return rc;
@@ -1852,11 +2156,13 @@ static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
              ia.non_resident && ia.n_runs != 0u);
   kfree(ia.value);
   if (have_ia) {
-    UINT32 nrec = ntf_indx_records(fs, dir, rsize);
-    UINT8 *blk;
-    UINT8 *h;
+    UINT32       nrec = ntf_indx_records(fs, dir, rsize);
+    ntfs_attr_t  bm;
+    int          have_bm;
+    UINT8       *blk;
+    UINT32       vcn;
 
-    if (nrec != 1u || rsize > NTFS_CLUSTER_SIZE) {
+    if (nrec == 0u || rsize > NTFS_CLUSTER_SIZE) {
       static UINT32 reported;
 
       if (reported < 8u) {
@@ -1868,27 +2174,85 @@ static int ntf_index_set_size_x(ntfs_fs_t *fs, UINT32 dir, UINT32 rec,
       return 1;
     }
     blk = (UINT8 *)kmalloc(rsize);
-    if (blk == NULL || ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
-        ntf_indx_record_read(fs, &ia, rsize, 0u, blk) != 0) {
-      kfree(blk);
-      kfree(ia.value);
+    if (blk == NULL) {
       return -1;
     }
-    kfree(ia.value);
-    h = blk + 0x18;
-    rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
-                               rsize - 0x18u, rec, alloc, real, shrink);
-    if (rc != 0) {
-      /* No entry for this record (a test-built record, or a name that moved
-       * out from under us): the sizes stay stale but a data write must not
-       * fail for it. A damaged list is refused the same way, and both have
-       * said why. */
+    /* The entry for a file lives in exactly one record, and on a directory
+     * with more than one the record is not 0: patching record 0 only left
+     * every file past the first record reporting its creation size for good.
+     * Walk the records that the bitmap marks in use and patch the one that
+     * actually names `rec`. */
+    have_bm = (ntfs_attr_load(fs, dir, NTFS_AT_BITMAP, &bm) == 0);
+    if (ntfs_attr_load(fs, dir, NTFS_AT_INDEX_ALLOC, &ia) != 0 ||
+        !ia.non_resident) {
+      kfree(ia.value);
       kfree(blk);
+      if (have_bm != 0) {
+        kfree(bm.value);
+      }
+      return -1;
+    }
+    for (vcn = 0u; vcn < nrec; vcn++) {
+      UINT8       *h;
+      ntf_rec_t    hit;
+      int          used = 1;
+
+      if (have_bm != 0) {
+        used = ntf_indx_bit(fs, &bm, vcn);
+        if (used < 0) {
+          rc = -1;
+          break;
+        }
+      }
+      if (used == 0) {
+        continue;
+      }
+      if (ntf_indx_record_read(fs, &ia, rsize, vcn, blk) != 0) {
+        rc = -1;
+        break;
+      }
+      h = blk + 0x18;
+      hit.rec = rec;
+      hit.found = 0;
+      if (ntf_index_scan(h, ntf_le32(h), ntf_le32(h + 4), rsize - 0x18u,
+                         ntf_rec_cb, &hit) < 0) {
+        rc = -1;
+        break;
+      }
+      if (hit.found == 0) {
+        continue;
+      }
+      rc = ntf_index_patch_range(fs, h, ntf_le32(h), ntf_le32(h + 4),
+                                 rsize - 0x18u, rec, alloc, real, shrink);
+      if (rc != 0) {
+        /* A damaged list is refused, and has said why: the sizes stay stale
+         * but a data write must not fail for it. */
+        rc = 1;
+        break;
+      }
+      rc = ntf_indx_write(fs, dir, vcn, blk, rsize);
+      rc = (rc == 0) ? 0 : -1;
+      break;
+    }
+    kfree(ia.value);
+    kfree(blk);
+    if (have_bm != 0) {
+      kfree(bm.value);
+    }
+    if (vcn == nrec) {
+      /* The entry is in none of the records: a test-built record, or one that
+       * moved out from under us. The sizes stay stale, as before. */
+      static UINT32 reported;
+
+      if (reported < 8u) {
+        reported++;
+        kputs("[NTFS] size update: record ");
+        kputs_hex(rec);
+        kputs(" is in no index record of its parent; sizes left stale\n");
+      }
       return 1;
     }
-    rc = ntf_indx_write(fs, dir, blk, rsize);
-    kfree(blk);
-    return rc == 0 ? 0 : -1;
+    return rc;
   }
   {
     UINT32 entries_off = ntf_le32(v + 0x10);
