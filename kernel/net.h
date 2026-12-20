@@ -210,6 +210,10 @@ void net_dhcp_input(const UINT8 *p, UINT32 len);
 void net_dhcp_tick(void);
 void net_dhcp_start(void);
 void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw);
+/* Drop the lease: address, mask and gateway go back to "not configured". Used
+ * when the server NAKs the address or the lease runs out, so a stale address
+ * is not kept in use while a new one is negotiated. */
+void net_dhcp_release(void);
 void net_tcp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void net_tcp_tick(void);
 int  net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,

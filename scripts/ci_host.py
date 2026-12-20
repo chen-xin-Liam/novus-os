@@ -295,6 +295,9 @@ OPTIONAL_SHELL = (
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
+    # The DHCP client: BROADCAST flag while unconfigured, pad-only option
+    # walker, lease renewal at T1/T2 and DHCPNAK handling.
+    "dhcp-selftest.sh",
     "p256-ecdh-selftest.sh",
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",

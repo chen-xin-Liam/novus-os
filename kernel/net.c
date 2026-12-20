@@ -603,6 +603,18 @@ void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw) {
   (void)net_ncsi_check();
 }
 
+/* The address in use is no longer ours: the server NAKed it or the lease ran
+ * out. Clear it so nothing keeps routing through a lease that expired - the
+ * next DHCP ACK installs the new one through net_dhcp_apply(). */
+void net_dhcp_release(void) {
+  g_cfg.ip = 0;
+  g_cfg.mask = NET_IP(255, 255, 255, 0);
+  g_cfg.gw = 0;
+  g_dhcp_state = NET_DHCP_IDLE;
+  g_dhcp_since = sched_ticks();
+  kputs("[NET] dhcp address released\n");
+}
+
 /* ---- boot ------------------------------------------------------------- */
 
 void net_log(void) {
@@ -694,6 +706,7 @@ void net_udp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void
 void net_dhcp_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
 void net_dhcp_tick(void) {}
 void net_dhcp_start(void) {}
+void net_dhcp_release(void) {}
 void net_tcp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void net_tcp_tick(void) {}
 void net_ip_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
