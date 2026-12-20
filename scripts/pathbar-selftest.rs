@@ -348,7 +348,23 @@ fn main() {
     res("chinese", "/", "中文目录", Some("/中文目录"), &mut bad);
     res("chinese.rel", "/home", "中文/目录", Some("/home/中文/目录"), &mut bad);
     res("space.name", "/", "/my dir/a b.txt", Some("/my dir/a b.txt"), &mut bad);
-    res("dot.segment", "/disk0", ".", Some("/disk0/."), &mut bad);
+    /* `.` / `..` 在解析这一层就折掉，不交给文件系统：后端只有恰好在目录里
+     * 存了 `..` 记录才认它（NovusFS / ext4 / NTFS 存，FAT 和 exFAT 的根没
+     * 有），否则同一句 `/disk0/..` 在系统盘能上去、在 U 盘报「没有这个目录」。 */
+    res("dot.segment", "/disk0", ".", Some("/disk0"), &mut bad);
+    res("dot.trailing", "/disk0", "/disk0/sub/.", Some("/disk0/sub"), &mut bad);
+    res("dot.inner", "/a", "./b/./c", Some("/a/b/c"), &mut bad);
+    res("dot.hidden", "/", ".hidden", Some("/.hidden"), &mut bad);
+    res("dot.hidden.rel", "/a", ".hidden/x", Some("/a/.hidden/x"), &mut bad);
+    res("dotdot", "/disk0", "..", Some("/"), &mut bad);
+    res("dotdot.deep", "/a/b/c", "..", Some("/a/b"), &mut bad);
+    res("dotdot.up2", "/a/b/c", "../..", Some("/a"), &mut bad);
+    res("dotdot.sibling", "/a/b", "../c", Some("/a/c"), &mut bad);
+    res("dotdot.root", "/", "..", Some("/"), &mut bad);
+    res("dotdot.past-root", "/a", "../../../x", Some("/x"), &mut bad);
+    res("dotdot.mixed", "/a/b", "b2/../c/../d", Some("/a/b/d"), &mut bad);
+    res("dotdot.slashes", "/a", "//..//x//", Some("/x"), &mut bad);
+    res("dotdot.chinese", "/中文/目录", "..", Some("/中文"), &mut bad);
     res("not-prefix-concat", "/a", "b", Some("/a/b"), &mut bad);
 
     res("empty", "/", "", None, &mut bad);

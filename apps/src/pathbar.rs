@@ -341,28 +341,55 @@ pub fn resolve(cur: &str, typed: &str, out: &mut [u8; CAP]) -> Option<usize> {
     raw[rn..rn + typed.len()].copy_from_slice(typed.as_bytes());
     rn += typed.len();
 
-    /* 折叠重斜杠、去掉末尾斜杠，但保底一个 '/'。 */
+    /* 重斜杠、`.` 和 `..` 都在这里折掉，末尾不加斜杠，但保底一个 '/'。
+     *
+     * `.` / `..` 必须在这一层解决，不能指望后端：`/disk0/..` 只在该文件系统
+     * 恰好存着一条 `..` 记录时才解析得出来。NovusFS、ext4、NTFS 都存，所以
+     * 系统盘上一直看不出问题；FAT / exFAT 的根目录没有 `..`，在 U 盘上打
+     * `..` 就报「没有这个目录」——同一个地址，两个文件系统两种结果，那就不
+     * 是地址。根目录上的 `..` 停在根：`/../x` 是 `/x`，不是错误。
+     *
+     * 逐段重建而不是就地改 `raw`：`..` 要把已经写出去的那一段回退掉，而
+     * `raw` 里可能还夹着重复斜杠。`out` 同时也是回退用的栈。 */
     out[0] = b'/';
     let mut n = 1usize;
-    for &b in &raw[..rn] {
-        if b == b'/' {
-            if out[n - 1] != b'/' {
-                if n == CAP - 1 {
-                    return None;
-                }
-                out[n] = b;
-                n += 1;
+    let mut i = 0usize;
+    while i < rn {
+        while i < rn && raw[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < rn && raw[i] != b'/' {
+            i += 1;
+        }
+        let seg = &raw[start..i];
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            /* 退一段：回到上一层的分隔符，再把它自己也退掉。 */
+            while n > 1 && out[n - 1] != b'/' {
+                n -= 1;
+            }
+            if n > 1 {
+                n -= 1;
             }
             continue;
         }
-        if n == CAP - 1 {
-            return None;
+        if n > 1 {
+            if n == CAP - 1 {
+                return None;
+            }
+            out[n] = b'/';
+            n += 1;
         }
-        out[n] = b;
-        n += 1;
-    }
-    if n > 1 && out[n - 1] == b'/' {
-        n -= 1;
+        for &b in seg {
+            if n == CAP - 1 {
+                return None;
+            }
+            out[n] = b;
+            n += 1;
+        }
     }
     Some(n)
 }

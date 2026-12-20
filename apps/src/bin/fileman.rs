@@ -88,6 +88,8 @@ const KEY_ENTER: u32 = wm::KEY_ENTER;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ESC: u32 = wm::KEY_ESC;
 const KEY_DELETE: u32 = wm::KEY_DELETE;
+/// 修饰位与内核一致（kernel/bsod.h）：Shift 0x01、Ctrl 0x02、Alt 0x04。
+const MOD_CTRL: u8 = 0x02;
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -844,6 +846,24 @@ impl State {
                 }
             }
         }
+    }
+
+    /// 把当前目录填进地址栏并接管键盘。用的是 `path` 的一份拷贝而不是
+    /// `self.path()`：`pbar.start()` 要可变借用同一份状态。
+    fn addr_begin(&mut self) {
+        let mut cur = [0u8; PATH_CAP];
+        let n = if self.disk { self.path_len.min(PATH_CAP - 1) } else { 0 };
+
+        if n > 0 {
+            cur[..n].copy_from_slice(&self.path[..n]);
+        } else {
+            cur[0] = b'/';
+        }
+        let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
+
+        self.pbar.start(cur);
+        self.pbar_focus = true;
+        self.status = "输入路径后按 Enter";
     }
 
     /// Take what was typed into the address bar to the file system. The
@@ -2013,13 +2033,17 @@ pub extern "C" fn _start() -> ! {
                     win.destroy();
                     sys::exit(0);
                 }
-                wm::Ev::Key(k, _mods) => {
+                wm::Ev::Key(k, mods) => {
                     if st.modal != MODAL_NONE {
                         st.modal_key(k, sys_port);
                     } else if st.filter_focus {
                         st.search_key(k);
                     } else if st.pbar_focus {
                         st.path_key(k, sys_port);
+                    } else if (mods & MOD_CTRL) != 0 && (k == 'l' as u32 || k == 'L' as u32) {
+                        /* Ctrl+L 跳到地址栏。之前只能靠鼠标精确点在地址条
+                         * 上——触控板飘几像素就落进面包屑的上一级。 */
+                        st.addr_begin();
                     } else {
                         st.anchor_selection();
                         match k {
@@ -2182,21 +2206,7 @@ pub extern "C" fn _start() -> ! {
                             st.filter_focus = true;
                         }
                         Hit::Addr => {
-                            /* Copy first: `st.path()` borrows the state that
-                             * `st.pbar.start()` has to mutate. */
-                            let mut cur = [0u8; PATH_CAP];
-                            let n = if st.disk { st.path_len.min(PATH_CAP - 1) } else { 0 };
-
-                            if n > 0 {
-                                cur[..n].copy_from_slice(&st.path[..n]);
-                            } else {
-                                cur[0] = b'/';
-                            }
-                            let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
-
-                            st.pbar.start(cur);
-                            st.pbar_focus = true;
-                            st.status = "输入路径后按 Enter";
+                            st.addr_begin();
                         }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {
