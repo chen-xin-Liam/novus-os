@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{clip, fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
+use novus_apps::{clip, fs, fsmsg, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -747,20 +747,22 @@ impl State {
                 return;
             }
         }
-        let ok = if self.clip_cut {
-            fs::rename(src, out)
+        let code = if self.clip_cut {
+            fs::rename_code(src, out)
         } else {
-            copy_tree(src, out, 0)
+            if copy_tree(src, out, 0) { 0 } else { -1 }
         };
-        if ok {
-            self.status = if self.clip_cut { "已移动" } else { "已复制" };
+        if code == 0 {
+            self.status = if self.clip_cut { fsmsg::move_note(0) } else { "已复制" };
             if self.clip_cut {
                 self.clip_valid = false;
             }
             self.refresh(port);
         } else {
             self.status = if self.clip_cut {
-                "移动失败：目标已存在或文件系统不支持"
+                /* 跨卷（EXDEV）和「后端不支持 rename」是两条不同的出路，
+                 * 别再共用一句「目标已存在或文件系统不支持」。 */
+                fsmsg::move_note(code)
             } else {
                 "复制失败：目标已存在或空间不足"
             };
@@ -1040,37 +1042,59 @@ impl State {
                 if cmp_name(name, leaf) != core::cmp::Ordering::Equal
                     && fs::stat(target_s).is_some()
                 {
-                    self.status = "名称已存在，未做替换";
+                    self.status = fsmsg::rename_note(fsmsg::EEXIST);
                     return;
                 }
-                fs::rename(from, target_s)
+                let code = fs::rename_code(from, target_s);
+
+                if code != 0 {
+                    /* 原因分开说：跨卷 / 后端不支持 rename / 只读，三种情况
+                     * 用户的下一步完全不同（改用复制 / 换目标卷 / 换目标盘）。 */
+                    self.status = fsmsg::rename_note(code);
+                    return;
+                }
+                true
             }
             MODAL_NEWFILE => {
                 if fs::stat(target_s).is_some() {
-                    false
-                } else {
-                    match fs::open(target_s, true) {
-                        Some(fd) => {
-                            fs::close(fd);
-                            true
-                        }
-                        None => false,
+                    self.status = fsmsg::newfile_note(fsmsg::EEXIST);
+                    return;
+                }
+                match fs::open(target_s, true) {
+                    Some(fd) => {
+                        fs::close(fd);
+                        true
+                    }
+                    None => {
+                        self.status = fsmsg::newfile_note(-1);
+                        return;
                     }
                 }
             }
-            MODAL_NEWFOLDER => fs::mkdir(target_s),
+            MODAL_NEWFOLDER => {
+                let code = fs::mkdir_code(target_s);
+
+                if code != 0 {
+                    /* 内核现在会把「名字已存在」和「只读卷」分开回码
+                     * （SVC_EEXIST / SVC_EROFS，见 kernel/trap.c:sys_fs_mkdir
+                     * 与 SYS_MKDIR 的帮助行），文案见 apps/src/fsmsg.rs。 */
+                    self.status = fsmsg::mkdir_note(code);
+                    return;
+                }
+                true
+            }
             _ => false,
         };
         if ok {
             self.status = match self.modal {
-                MODAL_RENAME => "已重命名",
-                MODAL_NEWFILE => "已新建文件",
-                _ => "已新建文件夹",
+                MODAL_RENAME => fsmsg::rename_note(0),
+                MODAL_NEWFILE => fsmsg::newfile_note(0),
+                _ => fsmsg::mkdir_note(0),
             };
             self.modal = MODAL_NONE;
             self.refresh(port);
         } else {
-            self.status = "操作失败：名称已存在或文件系统不支持";
+            self.status = "操作失败：文件系统不支持";
         }
     }
 

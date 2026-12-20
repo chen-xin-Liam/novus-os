@@ -313,10 +313,20 @@ pub fn readdir(fd: u64) -> Option<Option<DirEntry>> {
 }
 
 pub fn mkdir(path: &str) -> bool {
-    let bytes = match path_arg(path) { Some(value) => value, None => return false };
+    mkdir_code(path) == 0
+}
+
+/// Raw answer of SYS_MKDIR: zero on success, otherwise a service errno or the
+/// legacy -1. The kernel used to answer -1 for every kind of refusal, so the
+/// file manager could not tell "that name is taken" from "this volume is
+/// read-only" and printed one sentence covering both. It now answers
+/// SVC_EEXIST / SVC_EROFS where the reason is certain, and this is where that
+/// answer is read back (see `apps/src/fsmsg.rs` for the wording).
+pub fn mkdir_code(path: &str) -> i64 {
+    let bytes = match path_arg(path) { Some(value) => value, None => return -1 };
     let rc = sys::call(15, bytes.as_ptr() as u64, 0, 0, 0);
     let _keep_alive = bytes;
-    rc == 0
+    rc
 }
 
 /* Remove a file or an empty directory (kernel refuses a non-empty one, so

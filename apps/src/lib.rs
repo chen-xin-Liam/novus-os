@@ -58,6 +58,7 @@ pub mod launch;
 pub mod pathbar;
 pub mod listview;
 pub mod clip;
+pub mod fsmsg;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;

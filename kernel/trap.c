@@ -784,11 +784,21 @@ static void sys_fs_mkdir(trap_frame_t *f) {
   UINT32 parent;
   UINT32 existing;
   char *leaf;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
-      vfs_resolve_parent(path, &fs, &parent, &leaf) != 0 ||
-      fs->readonly != 0u) { f->rax = fs_fail(t); return; }
+  if (t == NULL || !session_logged_in()) { f->rax = (UINT64)FS_EDENIED; return; }
+  if (user_path(t, f->rdi, path) != 0 ||
+      vfs_resolve_parent(path, &fs, &parent, &leaf) != 0 || fs == NULL) {
+    f->rax = fs_fail(t);
+    return;
+  }
+  /* 拒绝的原因是可区分的，就按原因回码。整条链路以前把「名字被占用」和
+   * 「卷是只读的」都压成 -1，用户态只能写一句「操作失败：名称已存在或
+   * 文件系统不支持」，让人自己去猜是哪一种；猜错的代价是反复重试一件
+   * 永远不会成功的事（往只读盘里新建），或者去怀疑磁盘坏了（只是名字
+   * 重了）。MKDIR 的两条拒绝路径原因都已经确定，所以在这里分开报，
+   * 其余（路径非法、后端自己失败且没带 errno）继续走 -1。 */
+  if (fs->readonly != 0u) { f->rax = (UINT64)(INT64)SVC_EROFS; return; }
   existing = fs->lookup(fs, parent, leaf);
-  if (existing != 0) { f->rax = fs_fail(t); return; }
+  if (existing != 0) { f->rax = (UINT64)(INT64)SVC_EEXIST; return; }
   f->rax = fs->mkdir(fs, parent, leaf) == 0 ? (UINT64)-1 : 0;
 }
 
