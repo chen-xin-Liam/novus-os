@@ -2204,8 +2204,12 @@ static void syscall_dispatch(trap_frame_t *f) {
 }
 
 /* Only the fixed exception name, vector and architectural error code are
- * public. Do not hand a raw trap frame to a sink. */
-static void trap_log_exception(int user, UINT32 vector, UINT64 errcode) {
+ * public. Do not hand a raw trap frame to a sink.
+ *
+ * Returns 1 when the line was actually emitted: a user fault is rate limited,
+ * and the caller uses this to keep the detail line on exactly the same budget
+ * instead of letting it become a way around the limit. */
+static int trap_log_exception(int user, UINT32 vector, UINT64 errcode) {
   static const char hex[] = "0123456789ABCDEF";
   static UINT32 user_faults;
   const char *prefix;
@@ -2220,12 +2224,12 @@ static void trap_log_exception(int user, UINT32 vector, UINT64 errcode) {
     UINT32 count = __atomic_load_n(&user_faults, __ATOMIC_RELAXED);
 
     do {
-      if (count >= 9u) return;
+      if (count >= 9u) return 0;
     } while (!__atomic_compare_exchange_n(&user_faults, &count, count + 1u,
                                            0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     if (count == 8u) {
       klog_emit(KLOG_WARN, "[TRAP] further user faults suppressed");
-      return;
+      return 0;
     }
   }
 
@@ -2243,6 +2247,7 @@ static void trap_log_exception(int user, UINT32 vector, UINT64 errcode) {
   memcpy(message + n, name, len);
   memcpy(message + n + len, fields, sizeof(fields));
   klog_emit(user ? KLOG_WARN : KLOG_EMERG, message);
+  return 1;
 }
 
 static void kernel_fault_stop(UINT32 vector, UINT64 errcode) {
@@ -2262,21 +2267,113 @@ _Static_assert(offsetof(trap_frame_t, r15) == 0 &&
                offsetof(trap_frame_t, ss) == 168 &&
                sizeof(trap_frame_t) == 176, "trap.S frame layout");
 
+static UINTN msg_lit(char *dst, UINTN n, const char *s) {
+  while (*s != '\0') {
+    dst[n++] = *s++;
+  }
+  return n;
+}
+
+static UINTN msg_hex64(char *dst, UINTN n, UINT64 v) {
+  static const char hex[] = "0123456789ABCDEF";
+  UINT32            i;
+
+  for (i = 0u; i < 16u; i++) {
+    dst[n++] = hex[(v >> (60u - i * 4u)) & 0xFu];
+  }
+  return n;
+}
+
+/* The task name is the loader's, and a task that died half way through a name
+ * copy may not have a terminator: the bound is the field, not strlen(). */
+static UINTN msg_task(char *dst, UINTN n, const task_t *t) {
+  UINT32 i;
+
+  if (t == NULL) {
+    return msg_lit(dst, n, "?");
+  }
+  for (i = 0u; i + 1u < sizeof(t->name) && t->name[i] != '\0'; i++) {
+    UINT8 c = (UINT8)t->name[i];
+
+    dst[n++] = (c < 0x20u || c > 0x7eu) ? '?' : (char)c;
+  }
+  return n;
+}
+
+/* The headline line says a task died and names the vector; on its own that is
+ * not enough to act on. CR2 and RIP are what turn "a client crashed" into a
+ * line someone can look up, and the task name says which client it was - every
+ * task carries the name the loader gave it. The line shares the flood guard
+ * with the headline (it is only printed when the headline was), so a task that
+ * keeps dying cannot fill the public log with it. */
+static void trap_log_user_detail(const task_t *t, UINT64 cr2, UINT64 rip,
+                                 int have_cr2) {
+  char  message[128];
+  UINTN n = 0;
+
+  n = msg_lit(message, n, "  task=");
+  n = msg_task(message, n, t);
+  n = msg_lit(message, n, " rip=0x");
+  n = msg_hex64(message, n, rip);
+  if (have_cr2 != 0) {
+    n = msg_lit(message, n, " cr2=0x");
+    n = msg_hex64(message, n, cr2);
+  }
+  message[n] = '\0';
+  klog_emit(KLOG_WARN, message);
+}
+
+/* A task that was loaded in order to fault (the NX probe): the fault is the
+ * result, not a crash. Saying so at info level is the difference between a
+ * boot log that reads "NX is enforced" and one that opens with "task
+ * terminated, kernel continues" on every healthy boot. */
+static void trap_log_expected_fault(const task_t *t, UINT64 cr2) {
+  char  message[128];
+  UINTN n = 0;
+
+  n = msg_lit(message, n, "  ");
+  n = msg_task(message, n, t);
+  n = msg_lit(message, n, ": NX enforced - the probe page is present, user "
+                           "accessible and not executable (cr2=0x");
+  n = msg_hex64(message, n, cr2);
+  n = msg_lit(message, n, ")");
+  message[n] = '\0';
+  klog_emit(KLOG_INFO, message);
+}
+
 static void trap_exception(trap_frame_t *f) {
   if ((f->cs & 3u) == 3u) {
-    if (f->vector == 14u) {
-      UINT64 cr2;
-      task_t *t;
+    UINT64 cr2 = 0u;
+    int    have_cr2 = 0;
+    task_t *t = sched_current();
 
+    if (f->vector == 14u) {
       __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-      t = sched_current();
+      have_cr2 = 1;
       /* A signal handler returns to an intentionally unmapped address.
        * That fault restores the interrupted frame and is not a crash. */
       if (t != NULL && signal_trampoline_fault(&t->sig, f, cr2)) {
         return;
       }
     }
-    trap_log_exception(1, (UINT32)f->vector, f->errcode);
+    /* A task the loader marked as loaded-in-order-to-fault: its fault is the
+     * measurement. Only an instruction fetch from a present page counts
+     * (errcode P=1, I/D=1) - anything else is a real crash and still gets
+     * reported as one. The flag is cleared first so a task that somehow
+     * faults twice is not forgiven twice. */
+    if (have_cr2 != 0 && t != NULL && t->expect_fault != 0u &&
+        (f->errcode & 0x11u) == 0x11u) {
+      t->expect_fault = 0u;
+      trap_log_expected_fault(t, cr2);
+      sched_exit_current(0);
+      return;
+    }
+    /* The detail rides on the headline's own budget: a task that dies nine
+     * times has already been cut off, and the second line must not become a
+     * way around that limit. */
+    if (trap_log_exception(1, (UINT32)f->vector, f->errcode)) {
+      trap_log_user_detail(t, cr2, f->rip, have_cr2);
+    }
     sched_exit_current(-1);
     return;
   }

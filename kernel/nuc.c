@@ -806,6 +806,7 @@ int nuc_nx_probe(void) {
    * "NX is on in the MSR and nowhere else". */
   static const UINT8 probe_code[] = {0x90, 0x90, 0xF4};
   vm_space_t         sp;
+  task_t            *probe;
   UINT64             pages = NUC_STACK_MIN / 4096u;
   UINT64             top_phys;
   UINT64            *slot;
@@ -828,10 +829,17 @@ int nuc_nx_probe(void) {
   slot = (UINT64 *)phys_to_virt(top_phys);
   *slot = NUC_TRAMPOLINE;
 
-  if (prog_create_kernel("nxprobe", &sp, NUC_TRAMPOLINE, NUC_STACK_TOP - 8u) ==
-      NULL) {
+  probe = prog_create_kernel("nxprobe", &sp, NUC_TRAMPOLINE,
+                             NUC_STACK_TOP - 8u);
+  if (probe == NULL) {
     goto fail;
   }
+  /* Dying here is the point of the test. Without this flag the trap handler
+   * reports it exactly like a client crash - "[warn] fault in user code: task
+   * terminated, kernel continues" - on every single boot, which reads as a
+   * defect in an otherwise clean log and spends one of the nine fault
+   * reports a real crashing client is allowed. */
+  probe->expect_fault = 1u;
   return 0;
 
 fail:

@@ -102,6 +102,10 @@ typedef struct task {
   UINT8    woken;
   UINT8    foreground;
   UINT8    tick_worker;   /* set only by the kernel worker loader */
+  UINT8    expect_fault;  /* this task was loaded to fault on purpose (the
+                           * NX probe): its #PF is a measurement, not a crash,
+                           * so the trap handler reports it at info level and
+                           * lets it exit 0 instead of as a terminated task */
   UINT8    wait_timed;    /* zero is also a valid wrapped deadline */
   UINT32   started; /* tick when the task was created */
   int      exit_code;
