@@ -73,6 +73,12 @@ int vfs_resolve_parent(char *path, vfs_fs_t **out_fs, UINT32 *parent,
 /* Path-level operations that must use the back end of the resolved mount,
  * not the boot root. */
 int vfs_mount_unlink_path(const char *path);
+/* Same work, but the answer is the reason: 0, or one of SVC_ENOENT /
+ * SVC_ENOTDIR / SVC_ENOTEMPTY / SVC_EROFS / SVC_EACCES / SVC_EBUSY /
+ * SVC_ENOTSUP / SVC_EIO / SVC_EINVAL. Use this when the caller can word the
+ * failure for the user; `vfs_mount_unlink_path()` stays for callers that
+ * only branch on success. */
+int vfs_mount_unlink_code(const char *path);
 int vfs_mount_rmdir_path(const char *path);
 /* Returns 0, -1 (path problem) or one of the two answers below that tell the
  * caller a move is possible but needs a copy: a bare -1 could not be told

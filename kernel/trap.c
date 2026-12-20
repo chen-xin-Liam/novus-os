@@ -818,8 +818,15 @@ static void sys_fs_unlink(trap_frame_t *f) {
     f->rax = (UINT64)(INT64)SVC_EBUSY;
     return;
   }
-  if (vfs_mount_unlink_path(path) != 0) { f->rax = fs_fail(t); return; }
-  f->rax = 0;
+  {
+    /* 删除的拒绝原因在挂载层已经分开（找不到 / 不是目录 / 目录非空 /
+     * 只读卷 / 系统树 / 正被占用 / 后端不支持 / 设备错），这里照原样回给
+     * 用户态。以前统一折成 fs_fail() 的 -1，文件管理器只能写一句
+     * 「删除失败：目录非空或文件系统不支持」，用户分不清该去清空目录、
+     * 换个卷，还是这台机器根本不让删。 */
+    INT64 rc = (INT64)vfs_mount_unlink_code(path);
+    f->rax = (UINT64)rc;
+  }
 }
 
 static void sys_fs_rmdir(trap_frame_t *f) {

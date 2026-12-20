@@ -208,6 +208,11 @@ OPTIONAL_SHELL = (
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
+    # A delete can be refused for seven different reasons that need seven
+    # different actions from the user. The mount layer knew which one it was
+    # all along but folded them into -1; this pins one code per reason (and
+    # that the guard cases never reach the back end).
+    "vfs-remove-code-selftest.sh",
     "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
     "xhci-physical-selftest.sh",
     "novu-bank-selftest.sh", "novu-queue-selftest.sh",

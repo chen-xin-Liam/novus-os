@@ -410,6 +410,16 @@ int vfs_mount_unlink_path(const char *path) {
   return vfs_mount_remove_path(path, 0) == 0 ? 0 : -1;
 }
 
+/* Same refusal set as `vfs_mount_rmdir_path()`, but for a delete that may hit
+ * a plain file. The two-answer wrapper above is what every in-kernel caller
+ * uses, and it throws away the reason: "the folder is not empty", "this is a
+ * read-only ISO", "that page belongs to the program tree" and "the back end
+ * failed" all came back as -1, so the shell and the file manager had to print
+ * one sentence covering all four. The syscall path reads this instead. */
+int vfs_mount_unlink_code(const char *path) {
+  return vfs_mount_remove_path(path, 0);
+}
+
 int vfs_mount_rmdir_path(const char *path) {
   return vfs_mount_remove_path(path, 1);
 }

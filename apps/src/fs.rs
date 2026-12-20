@@ -332,10 +332,21 @@ pub fn mkdir_code(path: &str) -> i64 {
 /* Remove a file or an empty directory (kernel refuses a non-empty one, so
  * recursive delete is driven from the shell). */
 pub fn unlink(path: &str) -> bool {
-    let bytes = match path_arg(path) { Some(value) => value, None => return false };
+    unlink_code(path) == 0
+}
+
+/// Raw answer of SYS_UNLINK: zero on success, otherwise a service errno.
+/// The mount layer already knew *why* a delete was refused — no such entry,
+/// not a directory, directory not empty, read-only volume, the program tree,
+/// still open, back end without unlink — but the syscall folded all of them
+/// into -1, so the file manager could only say "删除失败：目录非空或文件系统
+/// 不支持" and leave the user guessing which of four things to fix. The
+/// wording lives in `apps/src/fsmsg.rs` (`delete_note`).
+pub fn unlink_code(path: &str) -> i64 {
+    let bytes = match path_arg(path) { Some(value) => value, None => return -1 };
     let rc = sys::call(20, bytes.as_ptr() as u64, 0, 0, 0);
     let _keep_alive = bytes;
-    rc == 0
+    rc
 }
 
 /* Rename/move `from` to `to`. Returns false when the move did not happen:

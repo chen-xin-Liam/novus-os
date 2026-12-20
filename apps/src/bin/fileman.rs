@@ -996,11 +996,7 @@ impl State {
                 if key == KEY_ENTER {
                     let path = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
                         .unwrap_or("");
-                    self.status = if delete_tree(path, 0) {
-                        "已删除"
-                    } else {
-                        "删除失败：目录非空或文件系统不支持"
-                    };
+                    self.status = fsmsg::delete_note(delete_tree(path, 0));
                     self.modal = MODAL_NONE;
                     self.refresh(port);
                 } else if key == KEY_ESC {
@@ -1322,18 +1318,23 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
     ok
 }
 
-fn delete_tree(path: &str, depth: u8) -> bool {
+/* Recursive delete. Returns 0 when the whole tree is gone, otherwise the
+ * kernel's reason for the *first* item that refused (see
+ * `fsmsg::delete_note`). It used to return a bool, which threw that reason
+ * away: "directory not empty", "read-only volume", "the program tree" and
+ * "still open" all arrived at the status bar as one sentence. */
+fn delete_tree(path: &str, depth: u8) -> i64 {
     if depth > COPY_DEPTH {
-        return false;
+        return -1;
     }
-    let Some(st) = fs::stat(path) else { return false };
+    let Some(st) = fs::stat(path) else { return -1 };
     if st.mode == fs::MODE_DIR {
-        let Some(fd) = fs::opendir(path) else { return false };
-        let mut ok = true;
+        let Some(fd) = fs::opendir(path) else { return -1 };
+        let mut code = 0;
 
         loop {
             let Some(item) = fs::readdir(fd) else {
-                ok = false;
+                code = -1;
                 break;
             };
             let Some(entry) = item else { break };
@@ -1343,21 +1344,24 @@ fn delete_tree(path: &str, depth: u8) -> bool {
             }
             let mut child = [0u8; PATH_CAP];
             let Some(len) = join(path, name, &mut child) else {
-                ok = false;
+                code = -1;
                 break;
             };
             let s = core::str::from_utf8(&child[..len]).unwrap_or("");
-            if !delete_tree(s, depth + 1) {
-                ok = false;
+            let child_code = delete_tree(s, depth + 1);
+            if child_code != 0 {
+                /* 子项删不掉就停在这里：继续删兄弟项只会让「删了一半」更难
+                 * 收拾，而用户要的是知道为什么删不掉。 */
+                code = child_code;
                 break;
             }
         }
         fs::close(fd);
-        if !ok {
-            return false;
+        if code != 0 {
+            return code;
         }
     }
-    fs::unlink(path)
+    fs::unlink_code(path)
 }
 
 /* ---- geometry --------------------------------------------------------- */

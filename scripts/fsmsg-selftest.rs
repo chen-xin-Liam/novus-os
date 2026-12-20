@@ -61,12 +61,40 @@ fn main() {
     let unknown = fsmsg::mkdir_note(-1);
     ok!(unknown.contains("空间不足") && unknown.contains("不支持"), "mkdir.unknown.both");
 
+    /* 删除：四种互斥原因必须各说各的。原来它们共用一句「删除失败：目录非空
+     * 或文件系统不支持」，照着「清空目录」去试，其实卡在只读卷上。 */
+    ok!(fsmsg::delete_note(0) == "已删除", "delete.ok.text");
+    let empty = fsmsg::delete_note(fsmsg::ENOTEMPTY);
+    let rof = fsmsg::delete_note(fsmsg::EROFS);
+    let prot = fsmsg::delete_note(fsmsg::EACCES);
+    let busy = fsmsg::delete_note(fsmsg::EBUSY);
+    ok!(empty.contains("还有内容"), "delete.notempty.says.entries");
+    ok!(rof.contains("只读"), "delete.rofs.says.readonly");
+    ok!(prot.contains("受保护"), "delete.eacces.says.protected");
+    ok!(busy.contains("使用中"), "delete.ebusy.says.in.use");
+    ok!(empty != rof && rof != prot && prot != busy,
+        "delete.reasons.differ");
+    ok!(!rof.contains("还有内容") && !empty.contains("只读"),
+        "delete.reasons.not.crossed");
+    ok!(fsmsg::delete_note(fsmsg::ENOENT).contains("不在"),
+        "delete.enoent.says.gone");
+    ok!(fsmsg::delete_note(fsmsg::ENOTDIR).contains("文件"),
+        "delete.enotdir.says.file");
+    ok!(fsmsg::delete_note(fsmsg::ENOTSUP).contains("不支持"),
+        "delete.enotsup.says.unsupported");
+    let del_unknown = fsmsg::delete_note(-1);
+    ok!(del_unknown.contains("非空") && del_unknown.contains("不支持"),
+        "delete.unknown.both");
+
     /* 任何文案都不许把裸错误码甩给用户，也不许带换行把状态栏撑开。 */
     let codes = [-1i64, 0, fsmsg::ENOSPC, fsmsg::EEXIST, fsmsg::ENOTSUP,
-                 fsmsg::EXDEV, fsmsg::EROFS, -999];
+                 fsmsg::EXDEV, fsmsg::EROFS, fsmsg::ENOTEMPTY, fsmsg::ENOTDIR,
+                 fsmsg::EACCES, fsmsg::EBUSY, fsmsg::ENOENT, fsmsg::EIO,
+                 fsmsg::EINVAL, -999];
     for &c in codes.iter() {
         for msg in [fsmsg::mkdir_note(c), fsmsg::newfile_note(c),
-                    fsmsg::move_note(c), fsmsg::rename_note(c)] {
+                    fsmsg::move_note(c), fsmsg::rename_note(c),
+                    fsmsg::delete_note(c)] {
             ok!(!msg.is_empty(), "msg.nonempty");
             ok!(!msg.contains('\n'), "msg.single.line");
             ok!(!msg.contains("-1"), "msg.no.raw.negative");
