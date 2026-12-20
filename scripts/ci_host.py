@@ -24,6 +24,10 @@ OPTIONAL_SHELL = (
     "novusfs-churn-selftest.sh",
     "novusfs-crash-selftest.sh",
     "novusfs-commit-fail-selftest.sh",
+    # A write that reports failure but leaves bytes behind, on a volume that
+    # keeps running: every other failure model either lands the whole write or
+    # none of it, and a real flash page can do neither.
+    "novusfs-partial-write-selftest.sh",
     "novusfs-redo-retry-selftest.sh",
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
     "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",

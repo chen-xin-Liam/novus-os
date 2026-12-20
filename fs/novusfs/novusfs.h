@@ -265,6 +265,14 @@ typedef struct novusfs_fs {
    * read failure so creat()/mkdir() can refuse instead of guessing. */
   UINTN     lookup_err;          /* 1 == last directory walk hit a read error */
 
+  /* novusfs_inode_alloc() answers 0 for two very different things: the table
+   * is full, or the block it tried to write the chosen inode into could not
+   * be written.  The callers printed "no free inode" for both, so a volume
+   * with 900 free inodes reported that it had run out of them - the one thing
+   * a user cannot act on, and the opposite of the truth.  The allocator raises
+   * this flag when the failure was the medium, not the capacity. */
+  UINTN     alloc_err;           /* 1 == inode table read/write failed */
+
   /* Last superblock known to be durably published on the medium. A failed
    * flush restores these exact bytes (checksum included) instead of the
    * caller-mutated in-memory copy whose checksum belongs to the previous

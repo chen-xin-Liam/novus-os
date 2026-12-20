@@ -156,11 +156,13 @@ UINT32 novusfs_inode_alloc(novusfs_fs_t *fs, UINT16 mode) {
   if (fs == NULL || !fs->mounted) {
     return 0;
   }
+  fs->alloc_err = 0u;
   /* Block-at-a-time scan: 32 inodes per read. */
   for (b = 0; b < fs->sb.inode_tbl_blocks; b++) {
     UINTN i;
 
     if (novusfs_read_block(fs, fs->sb.inode_tbl_start + b, fs->scratch) != 0) {
+      fs->alloc_err = 1u; /* the table is not full, it is unreadable */
       return 0;
     }
     for (i = 0; i < (UINTN)NOVUSFS_INODES_PER_BLOCK; i++) {
@@ -183,6 +185,7 @@ UINT32 novusfs_inode_alloc(novusfs_fs_t *fs, UINT16 mode) {
         memcpy(fs->scratch + off, &in, sizeof(in));
         if (novusfs_write_block(fs, fs->sb.inode_tbl_start + b,
                                 fs->scratch) != 0) {
+          fs->alloc_err = 1u; /* not "table full": the write failed */
           return 0;
         }
         return ino;
