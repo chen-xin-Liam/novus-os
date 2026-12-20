@@ -35,7 +35,12 @@ pub fn normalize(cwd: &[u8], input: &[u8], out: &mut [u8]) -> usize {
     if rest.first() == Some(&b'/') {
         absolute = true;
         rest = &rest[1..];
-    } else if rest.first() == Some(&b'~') {
+    } else if rest.first() == Some(&b'~') &&
+        (rest.len() == 1 || rest[1] == b'/') {
+        /* Only `~` and `~/...` name the home. `~name` is another user's
+         * home and there is no user database here, so it stays an ordinary
+         * relative component: folding it onto DEFAULT_HOME silently produced
+         * "/Users/alice/name", a path nobody typed and nothing checks. */
         absolute = true;
         home_base = true;
         rest = &rest[1..];

@@ -307,6 +307,9 @@ OPTIONAL_SHELL = (
     "browser-input-fuzz.sh",
     "clip-selftest.sh",
     "fsmsg-selftest.sh",
+    # shell 的路径折叠（apps/src/shell/path.rs）：`~` 与 `~name` 的区别、
+    # 反复 `..` 不越过根、输出缓冲不够时拒绝而不是给前缀。
+    "shell-path-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
