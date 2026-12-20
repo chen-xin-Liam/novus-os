@@ -105,6 +105,22 @@ fn main() {
     eq_bool("cap.overflow", b.insert("b"), false, &mut bad);
     eq_str("cap.overflow.keep", b.text(), &s, &mut bad);
 
+    /* 全选之后粘一段装不下的文字：必须原样保留选中和文字。以前先清行
+     * 再判容量，返回 false 的同时把整行清空了，用户看到的是空地址栏。 */
+    {
+        let mut b = Bar::new();
+        b.start("/disk0/a");
+        eq_bool("sel.all", b.select_all(), true, &mut bad);
+        let long = "x".repeat(CAP + 32);
+        eq_bool("sel.overflow", b.insert(&long), false, &mut bad);
+        eq_str("sel.overflow.keep", b.text(), "/disk0/a", &mut bad);
+        eq_bool("sel.overflow.sel-kept", b.select_all(), true, &mut bad);
+        /* 装得下的替换照旧：全选被粘贴内容替换掉。 */
+        eq_bool("sel.replace", b.insert("/disk1"), true, &mut bad);
+        eq_str("sel.replace.text", b.text(), "/disk1", &mut bad);
+        eq_bool("sel.replace.sel-off", b.select_all(), false, &mut bad);
+    }
+
     /* ---- 退格：删字符，不是返回上级 ------------------------------------ */
     let mut b = Bar::new();
     b.clear();
@@ -284,8 +300,8 @@ fn main() {
         }
     }
 
-    num("num.ascii", "anim.gif", 2, 64, Some("anim.gif (2)"), &mut bad);
-    num("num.hundred", "a.txt", 100, 64, Some("a.txt (100)"), &mut bad);
+    num("num.ascii", "anim.gif", 2, 64, Some("anim (2).gif"), &mut bad);
+    num("num.hundred", "a.txt", 100, 64, Some("a (100).txt"), &mut bad);
     num("num.empty-name", "", 2, 16, Some(" (2)"), &mut bad);
     num("num.zero", "a", 0, 64, None, &mut bad);
     num("num.too-small", "a.txt", 2, 4, None, &mut bad);
@@ -306,6 +322,22 @@ fn main() {
         want.push_str(" (2)");
         num("num.cjk-mid", &src, 2, 64, Some(&want), &mut bad);
     }
+    {
+        /* 名字长到要截短时，后缀必须留下：以前整名截到 64 字节，`a…a.txt`
+         * 的副本变成一串没有后缀的 a，双击就打不开了。 */
+        let src = format!("{}.txt", "a".repeat(60)); /* 64 字节 */
+        let mut want = String::new();
+        want.push_str(&"a".repeat(56));
+        want.push_str(" (2).txt");
+        num("num.ext-keep", &src, 2, 64, Some(&want), &mut bad);
+    }
+    {
+        /* 后缀自己就装不下：退回整名截断，不能只剩「 (2).txt」。 */
+        let src = String::from("中中中.txt");
+        num("num.ext-tight", &src, 2, 10, Some("中中 (2)"), &mut bad);
+    }
+    num("num.dotfile", ".bashrc", 2, 64, Some(".bashrc (2)"), &mut bad);
+    num("num.dot-tail", "name.", 2, 64, Some("name. (2)"), &mut bad);
 
     /* ---- 目标是否落在源目录里面（禁止把文件夹放进它自己） --------------- */
 
