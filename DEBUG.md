@@ -42,9 +42,26 @@
 | `VECTOR` | `trap_frame_t.vector` | 触发异常的 x86 向量；手动触发不显示 |
 | `ERROR_CODE` | `trap_frame_t.errcode` | CPU 提供的错误码，#PF 时 bit0=P、bit1=W/R、bit2=U/S |
 
-蓝屏只显示停止码及适用的异常向量、错误码，不输出寄存器、内核或栈地址、任务名、敏感路径和日志尾部。相同诊断信息输出到 COM1；崩溃路径不尝试阻塞写盘。
+蓝屏只显示停止码及适用的异常向量、错误码，不输出寄存器、内核或栈地址、任务名、敏感路径和日志尾部。相同诊断信息输出到 COM1；发行镜像的崩溃路径不尝试阻塞写盘。`DEBUG=1` 诊断镜像是唯一例外，见下节。
 
 正常运行时，`nsh dmesg` 查看本次启动的脱敏记录，`nsh dmesg --previous` 查看持久 NovusFS 根上上一份成功保存的启动日志。两个槽各最多 32,796 字节（32 KiB 正文加 28 字节头和校验），只覆写旧槽，普通文件调用不能修改槽位。Live ISO 不写磁盘。突然断电或崩溃只保留之前成功提交的快照，不保证最后一行落盘。`CONFIG_NOVUS_LOG_DEBUG=y` 可启用本地开发诊断（包括旧日志及裸介质跟踪），不会扩展 `dmesg` 或双槽归档范围，不用于发行镜像。
+
+### 2.5 诊断镜像崩溃转储（DEBUG=1）
+
+`make DEBUG=1 ...`（或 `CONFIG_NOVUS_DEBUG_DUMP=y`）产出诊断镜像：打开详细控制台输出，并在蓝屏/`kpanic` 终止前把转储写到**且仅写到**名为 `DEBUG_FAT32` 的 FAT32 分区。匹配规则是 GPT 分区名或 FAT 卷标精确等于 `DEBUG_FAT32`；其他 FAT32 介质（包括 ESP）一律跳过。
+
+- 写入位置：命中分区根目录，固定 8.3 文件名 `BSOD.TXT`、`SERIAL.LOG`、`HWTABLE.TXT`、`MEMDUMP.BIN`。
+- `SERIAL.LOG`：内核 32 KiB 全量日志环快照，含固件启动阶段与 COM1 同源文本。
+- `HWTABLE.TXT`：hwcap 153 项能力表 + PCI/USB/块设备/GPT/ACPI/显示接口的只读枚举，便于据此补驱动。
+- `MEMDUMP.BIN`：512 字节文本头 + 物理 0 地址起 256 KiB 低内存镜像（identity map 内）。
+- 约束：不分配、不进调度器、不做 IPC；只走轮询块 I/O。卷标不匹配、介质不可写或 FAT32 挂载失败时只在串口记录 `[DBGDUMP] no FAT32 volume named DEBUG_FAT32; dump skipped`，不写任何文件。
+- 发行镜像不含该代码；`make` 默认 `DEBUG=0`。
+
+宿主回归：
+
+```bash
+bash scripts/fat-debug-write-selftest.sh
+```
 
 ---
 
