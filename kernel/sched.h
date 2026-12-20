@@ -152,6 +152,15 @@ typedef struct task {
     UINT16 status;
     UINT16 refs;
   } fd_state[TASK_FD_MAX];
+  /* A thread does not keep its own descriptor table: it points at the table
+   * of the task that owns the group's descriptors (NULL means this task owns
+   * its own). POSIX says descriptors belong to the process, so a file one
+   * thread opens has to be readable in another, and close() in one thread has
+   * to be seen by the rest. The kernel used to copy the table at thread
+   * creation instead, which made every thread a separate descriptor namespace
+   * that drifted away from the other threads of the same program. See
+   * task_fd_table() in sched.c for how the table survives an owner's exit. */
+  struct task *fd_owner;
   /* Signals: the dispositions, the blocked set and the pending set, plus
    * the frame a delivered signal interrupted. */
   signal_state_t sig;
@@ -299,6 +308,24 @@ task_t *sched_current(void);
 /* Called with task switching serialized by the filesystem syscall path.
  * An inode of zero checks the entire volume, including directory handles. */
 int sched_fs_busy(const struct vfs_fs *fs, UINT32 ino);
+
+/* The task whose fd[]/fd_state[] this task's descriptors actually live in.
+ * Returns `t` for a task that owns its table, and the owner for a thread; the
+ * syscall and Win32 layers must go through this, or a thread would read a
+ * table nobody else can see. NULL only for a NULL argument. */
+task_t *task_fd_table(task_t *t);
+
+/* Read as "the table this task's descriptors live in". Every fd[]/fd_state[]
+ * access in the syscall and Win32 layers goes through this, so a thread sees
+ * the program's descriptors rather than a private copy of them. */
+#define TASK_FD(t) task_fd_table(t)
+
+/* Give the descriptor table of `t` to one of its threads. Called when the
+ * owner exits or is reaped while threads are still alive: the table is copied
+ * into the heir, which becomes the owner, and the remaining threads are
+ * repointed at it. A no-op when `t` is not an owner or no thread is left -
+ * the caller clears the table afterwards either way. */
+void sched_fd_handoff(task_t *t);
 
 /* Task by pid, or NULL. */
 task_t *sched_find_pid(UINT64 pid);

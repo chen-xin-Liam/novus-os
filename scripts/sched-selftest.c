@@ -244,6 +244,94 @@ int main(void) {
   CHECK(worker->state == TASK_RUNNING && worker->wait_err == IPC_ETIMEDOUT);
   CHECK(workqueue_run(8) == 1 && frames == 2 && refreshes == 2);
   CHECK(irq_windows == deliveries && violations == 1);
+
+  /* Descriptors belong to the program, not to the thread that called open().
+   * Before this, sched_clone_thread() memcpy'd the parent's table, so each
+   * thread had its own descriptor namespace: a file opened in a worker was
+   * invisible to the main thread, and close() in one thread left the others
+   * holding a descriptor that no longer existed. */
+  {
+    trap_frame_t frame0;
+    task_t *lead = &g_tasks[5];
+    task_t *thr;
+    task_t *thr2;
+    struct vfs_fs fsx = {0};
+
+    memset(&frame0, 0, sizeof(frame0));
+    if (g_next_id == 0u) {
+      g_next_id = 1u; /* pid 0 is the return value for "no task" */
+    }
+    memset(lead, 0, sizeof(*lead));
+    lead->pid = 501u;
+    lead->tid = 501u;
+    lead->tgid = 501u;
+    lead->state = TASK_RUNNING;
+    lead->abi = TASK_ABI_NUC;
+    lead->owns_space = 1;
+    lead->fd[2].used = 1u;
+    lead->fd[2].fs = &fsx;
+    lead->fd[2].ino = 42u;
+    lead->fd[2].description = 2u;
+    lead->fd_state[2].refs = 1u;
+    lead->fd_state[2].offset = 777u;
+    g_current = lead;
+    CHECK(sched_clone_thread(&frame0, 0x1000u, 0u, 0x2000u) != 0);
+    thr = NULL;
+    for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+      /* Found by "is a thread", not by fd_owner: the point of the test is to
+       * prove the sharing exists, so it must not assume it. */
+      if (g_tasks[i].is_thread && g_tasks[i].state != TASK_FREE) {
+        thr = &g_tasks[i];
+        break;
+      }
+    }
+    g_current = NULL;
+    CHECK(thr != NULL && thr != lead);
+    CHECK(TASK_FD(thr)->fd[2].used && TASK_FD(thr)->fd[2].ino == 42u);
+    CHECK(TASK_FD(thr)->fd_state[2].offset == 777u);
+    /* The two cases a per-thread copy gets wrong: a descriptor the leader
+     * opens *after* the thread started ... */
+    lead->fd[4].used = 1u;
+    lead->fd[4].ino = 99u;
+    CHECK(TASK_FD(thr)->fd[4].used && TASK_FD(thr)->fd[4].ino == 99u);
+    /* ... and one the thread opens, which the leader has to see ... */
+    TASK_FD(thr)->fd[6].used = 1u;
+    TASK_FD(thr)->fd[6].ino = 7u;
+    CHECK(lead->fd[6].used && lead->fd[6].ino == 7u);
+    /* ... and close() has to close it for both. */
+    memset(&lead->fd[6], 0, sizeof(lead->fd[6]));
+    CHECK(!TASK_FD(thr)->fd[6].used);
+    CHECK(thr->fd_owner == lead && TASK_FD(thr) == lead);
+    /* The owner exits while the thread runs: the table moves to the thread
+     * instead of being cleared under it. */
+    lead->state = TASK_EXITED;
+    sched_fd_handoff(lead);
+    CHECK(thr->fd_owner == NULL && TASK_FD(thr) == thr);
+    CHECK(thr->fd[2].used && thr->fd[2].ino == 42u);
+    CHECK(thr->fd_state[2].offset == 777u);
+    /* A thread made from the new owner shares *its* table, not the old one. */
+    g_current = thr;
+    CHECK(sched_clone_thread(&frame0, 0x1000u, 0u, 0x2000u) != 0);
+    thr2 = NULL;
+    for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
+      if (g_tasks[i].is_thread && g_tasks[i].state != TASK_FREE &&
+          &g_tasks[i] != thr) {
+        thr2 = &g_tasks[i];
+        break;
+      }
+    }
+    g_current = NULL;
+    CHECK(thr2 != NULL && thr2 != thr);
+    CHECK(TASK_FD(thr2) == thr && TASK_FD(thr2)->fd[2].ino == 42u);
+    /* Give the slots back so nothing below sees them. */
+    thr->state = TASK_FREE;
+    thr2->state = TASK_FREE;
+    lead->state = TASK_FREE;
+    memset(lead, 0, sizeof(*lead));
+    memset(thr, 0, sizeof(*thr));
+    memset(thr2, 0, sizeof(*thr2));
+  }
+  puts("[SCHED] descriptors shared across threads, handed over on owner exit: PASS");
   puts("[SCHED] tick, lost intervals, timed waits and deferred work: PASS");
   return 0;
 }
