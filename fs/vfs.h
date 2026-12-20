@@ -51,6 +51,12 @@ typedef enum {
  * the component limit, or a deep path is silently cut in half. */
 #define VFS_PATH_MAX 256u
 
+/* Deepest path the dispatch layer can be handed. A component costs at least
+ * one character plus the separator that follows it, so VFS_PATH_MAX bounds the
+ * component count; the path walkers size their "step back out of .." stack
+ * from this instead of a magic number that could drift away from the limit. */
+#define VFS_MAX_DEPTH (VFS_PATH_MAX / 2u + 1u)
+
 typedef struct vfs_fs vfs_fs_t;
 
 /* Directory enumeration callback: one call per entry, in directory order. */

@@ -128,6 +128,19 @@ int vfs_mount_remove(const char *path) {
 }
 
 UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
+  /* One frame per directory the walk has entered. ".." has to land in the
+   * volume that actually holds the parent, which is not always the volume the
+   * current directory is on: /disk0 is a mount point, so its ".." is back on
+   * the root file system, not /disk0's own root. Saving (fs, inode) per step
+   * is what makes that come out right; saving only the text of the path would
+   * have to re-resolve it and could pick a different mount. */
+  struct walk_frame {
+    UINTN     alen; /* length of `acc` at this point, for truncation */
+    vfs_fs_t *fs;
+    UINT32    ino;
+  };
+  struct walk_frame stack[VFS_MAX_DEPTH];
+  UINT32     depth = 1u;
   char       acc[VFS_PATH_MAX];
   const char *p = path;
   vfs_fs_t   *fs = vfs_root();
@@ -139,6 +152,9 @@ UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
   }
   cur = fs->root;
   acc[0] = '\0';
+  stack[0].alen = 0u;
+  stack[0].fs = fs;
+  stack[0].ino = cur;
   if (out_fs != NULL) {
     *out_fs = fs;
   }
@@ -160,6 +176,27 @@ UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
       continue;
     }
     comp[n] = '\0';
+    /* "." and ".." belong to the walk, not to a back end's directory: a
+     * FAT/exFAT root holds no ".." record at all (ISO9660 spells it 0x2A), so
+     * asking the volume made the same address resolve on one file system and
+     * fail on the next. ".." at a root stays at that root - a mount point
+     * hides the directory it was mounted over. */
+    if (n == 1u && comp[0] == '.') {
+      continue;
+    }
+    if (n == 2u && comp[0] == '.' && comp[1] == '.') {
+      if (depth > 1u) {
+        depth--;
+      }
+      alen = stack[depth - 1u].alen;
+      fs = stack[depth - 1u].fs;
+      cur = stack[depth - 1u].ino;
+      acc[alen] = '\0';
+      if (out_fs != NULL) {
+        *out_fs = fs;
+      }
+      continue;
+    }
     if (alen + 1u + n + 1u > sizeof(acc)) {
       return 0;
     }
@@ -178,12 +215,19 @@ UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
       if (out_fs != NULL) {
         *out_fs = fs;
       }
-      continue;
+    } else {
+      cur = fs->lookup(fs, cur, comp);
+      if (cur == 0u) {
+        return 0;
+      }
     }
-    cur = fs->lookup(fs, cur, comp);
-    if (cur == 0u) {
-      return 0;
+    if (depth >= VFS_MAX_DEPTH) {
+      return 0; /* deeper than any path VFS_PATH_MAX can name */
     }
+    stack[depth].alen = alen;
+    stack[depth].fs = fs;
+    stack[depth].ino = cur;
+    depth++;
   }
   return cur;
 }

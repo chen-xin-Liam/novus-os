@@ -214,6 +214,11 @@ const char *vfs_kind_name(vfs_kind_t kind) {
 /* ------------------------------------------------------------------ */
 
 UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
+  /* The inode of every directory the walk has entered, so ".." can step back
+   * out of one. VFS_MAX_DEPTH covers every path that fits VFS_PATH_MAX: a
+   * component costs at least one character plus its separator. */
+  UINT32       stack[VFS_MAX_DEPTH];
+  UINT32       depth = 1u;
   UINT32       cur;
   const char  *p;
 
@@ -221,6 +226,7 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
     return 0;
   }
   cur = fs->root;
+  stack[0] = cur;
   p = path;
   if (*p == '/') {
     cur = fs->root;
@@ -244,10 +250,31 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
     if (n == 0) {
       continue;
     }
+    /* "." and ".." are the shape of the tree, not entries a back end owes us.
+     * Looking them up meant the answer depended on whether the medium carries
+     * those records: NovusFS, ext4 and NTFS write them, a FAT/exFAT root has
+     * no ".." at all (and ISO9660 spells it 0x2A), so "/disk/.." walked up on
+     * one volume and answered "no such directory" on the next. Resolve them
+     * here, from the walk itself; ".." at the root stays at the root, the way
+     * a mount point hides the directory it was mounted over. */
+    if (n == 1u && comp[0] == '.') {
+      continue;
+    }
+    if (n == 2u && comp[0] == '.' && comp[1] == '.') {
+      if (depth > 1u) {
+        depth--;
+      }
+      cur = stack[depth - 1u];
+      continue;
+    }
     cur = fs->lookup(fs, cur, comp);
     if (cur == 0) {
       return 0;
     }
+    if (depth >= VFS_MAX_DEPTH) {
+      return 0; /* deeper than any path VFS_PATH_MAX can name */
+    }
+    stack[depth++] = cur;
   }
   return cur;
 }

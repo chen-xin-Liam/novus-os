@@ -255,6 +255,11 @@ OPTIONAL_SHELL = (
     "vfs-append-selftest.sh",
     "vfs-longpath-selftest.sh",
     "vfs-dotleaf-selftest.sh",
+    # The path walk handed "." and ".." to the back end as ordinary names, so
+    # resolving them depended on the medium storing those records (a FAT root
+    # has no "..", ISO9660 spells it 0x2A) and ".." at a mount point could not
+    # leave the mounted volume at all.
+    "vfs-dotpath-selftest.sh",
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
     "browser-charset-selftest.sh",
