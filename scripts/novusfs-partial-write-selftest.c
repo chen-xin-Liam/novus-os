@@ -98,7 +98,13 @@ int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
   return 0;
 }
 
-/* A failed write lands `part` bytes: that is the whole point of this test. */
+/* A failed write lands `part` bytes: that is the whole point of this test.
+ *
+ * frac_mode picks the residue: 0 nothing, 1 the first half, 2 the first half
+ * plus a partial sector, 3 every sector but the last. The last one matters
+ * because a device that fails on its final sector leaves the *end* of a block
+ * updated and its start intact - the opposite of what halving produces, and
+ * the only way to reach a record that lives in the back of a 4 KiB block. */
 int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
   UINT64 off = sector * BLKDEV_SECTOR_SIZE;
   UINT64 len = (UINT64)count * BLKDEV_SECTOR_SIZE;
@@ -111,10 +117,14 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
   if (armed) {
     writes_seen++;
     if (fail_at != 0 && writes_seen == fail_at) {
-      part = len / 2u;
-      part -= part % BLKDEV_SECTOR_SIZE;
-      if (frac_mode == 2) {
-        part += 100u;
+      if (frac_mode == 3) {
+        part = (len > BLKDEV_SECTOR_SIZE) ? len - BLKDEV_SECTOR_SIZE : 0u;
+      } else {
+        part = len / 2u;
+        part -= part % BLKDEV_SECTOR_SIZE;
+        if (frac_mode == 2) {
+          part += 100u;
+        }
       }
       if (frac_mode != 0) {
         memcpy(img + off, buf, (size_t)part);
@@ -384,6 +394,60 @@ static int verify_image(const char *tag, int *out_files) {
   return 0; /* still mounted */
 }
 
+/* How many inode slots the medium itself says are in use.
+ *
+ * Read straight out of `img`, not through the mounted instance: the point of
+ * the check is what a later mount - or a forensic tool - would see, and the
+ * in-memory copy cannot disagree with the medium it was read from. */
+static UINT32 count_used_inodes(UINT64 tbl_start, UINT64 tbl_blocks,
+                                UINT32 inode_count) {
+  UINT32 used = 0u;
+
+  for (UINT64 b = 0; b < tbl_blocks; b++) {
+    const UINT8 *blk = img + (tbl_start + b) * NOVUSFS_BLOCK_SIZE;
+
+    for (UINT32 i = 0; i < NOVUSFS_INODES_PER_BLOCK; i++) {
+      novusfs_inode_t in;
+
+      if ((UINT64)b * NOVUSFS_INODES_PER_BLOCK + i + 1u >= inode_count) {
+        return used;
+      }
+      memcpy(&in, blk + (UINT64)i * NOVUSFS_INODE_SIZE, sizeof(in));
+      if (in.mode != NOVUSFS_IFREE) {
+        used++;
+      }
+    }
+  }
+  return used;
+}
+
+/* Which slot the allocator is about to take, and where that record sits inside
+ * its 4 KiB table block. The allocator scans blocks in order and slots in
+ * order, so the first IFREE slot is the answer - and the offset says whether a
+ * torn write that stops early can possibly have reached it. */
+static int first_free_slot(UINT64 tbl_start, UINT64 tbl_blocks,
+                           UINT32 inode_count, UINT32 *slot, UINT32 *off) {
+  for (UINT64 b = 0; b < tbl_blocks; b++) {
+    const UINT8 *blk = img + (tbl_start + b) * NOVUSFS_BLOCK_SIZE;
+
+    for (UINT32 i = 0; i < NOVUSFS_INODES_PER_BLOCK; i++) {
+      novusfs_inode_t in;
+      UINT32 ino = (UINT32)(b * NOVUSFS_INODES_PER_BLOCK + i) + 1u;
+
+      if (ino >= inode_count) {
+        return -1;
+      }
+      memcpy(&in, blk + (UINT64)i * NOVUSFS_INODE_SIZE, sizeof(in));
+      if (in.mode == NOVUSFS_IFREE) {
+        *slot = ino;
+        *off = i * NOVUSFS_INODE_SIZE;
+        return 0;
+      }
+    }
+  }
+  return -1;
+}
+
 /* ---- trials -------------------------------------------------------- */
 
 /* Run one operation with the k-th write failing and a residue of `frac`.
@@ -576,6 +640,105 @@ int main(int argc, char **argv) {
       novusfs_unmount(&fs);
     }
     CHECK(saw_dev_err == 1u); /* exactly one of them wrote the inode table */
+  }
+
+  /* A torn inode-table write must not cost an inode slot for good.
+   *
+   * The allocator picks the first slot whose mode is IFREE, patches that
+   * 128-byte record into the block image and writes the whole block back. A
+   * device that fails after the first half of the block landed leaves the
+   * chosen slot marked "in use" on the medium with nothing pointing at it,
+   * and since the scan only ever looks for IFREE, that slot is gone until the
+   * volume is formatted: one inode per failed create, out of 1024. The slot is
+   * still recoverable inside the allocator - the block it read before patching
+   * is that record's only other copy - so the fix keeps it and writes it back
+   * when the write reports failure.
+   *
+   * The trial counts inodes on the medium before the failed create (used0),
+   * right after it (used1) and after a create that is allowed to finish
+   * (used2): used1 must equal used0 and used2 must be used0 + 1. */
+  {
+    UINT32 torn_k = 0u;
+    UINT32 used0 = 0u;
+    UINT32 used1 = 0u;
+    UINT32 used2 = 0u;
+
+    /* Find the write inside a creat that is the inode-table block, the same
+     * way the block above does: only that one reports through alloc_err. */
+    for (UINT32 k = 1u; k <= 8u && torn_k == 0u; k++) {
+      UINT32 ino;
+
+      memcpy(img, base, IMG_BYTES);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &g_dev) == 0);
+      d = novusfs_lookup_path(&fs, fs.sb.root_inode, "/d");
+      writes_seen = 0u;
+      fired = 0u;
+      armed = 1;
+      fail_at = k;
+      frac_mode = 1; /* half the block lands: the torn case */
+      ino = novusfs_creat(&fs, d, "torn");
+      armed = 0;
+      if (writes_seen >= k && ino == 0u && fs.alloc_err != 0u) {
+        torn_k = k;
+      }
+      novusfs_unmount(&fs);
+    }
+    CHECK(torn_k != 0u);
+
+    if (torn_k != 0u) {
+      UINT32 ino;
+
+      memcpy(img, base, IMG_BYTES);
+      memset(&fs, 0, sizeof(fs));
+      CHECK(novusfs_mount(&fs, &g_dev) == 0);
+      d = novusfs_lookup_path(&fs, fs.sb.root_inode, "/d");
+      CHECK(d != 0);
+      used0 = count_used_inodes(fs.sb.inode_tbl_start, fs.sb.inode_tbl_blocks,
+                                fs.sb.inode_count);
+      /* Where the allocator is about to write, and whether the residue this
+       * trial produces actually reaches that record. A torn write that stops
+       * short of the slot would leave it IFREE by luck, and the check below
+       * would pass while proving nothing. */
+      {
+        UINT32 slot = 0u;
+        UINT32 off = 0u;
+
+        CHECK(first_free_slot(fs.sb.inode_tbl_start, fs.sb.inode_tbl_blocks,
+                              fs.sb.inode_count, &slot, &off) == 0);
+        CHECK(off + NOVUSFS_INODE_SIZE <= NOVUSFS_BLOCK_SIZE -
+                                              BLKDEV_SECTOR_SIZE);
+        fprintf(stderr, "  inode slot %u at offset %u of its block is the one "
+                "the failed create picks\n", slot, off);
+      }
+      writes_seen = 0u;
+      fired = 0u;
+      armed = 1;
+      fail_at = torn_k;
+      frac_mode = 3; /* every sector but the last: the record at the back lands */
+      ino = novusfs_creat(&fs, d, "torn1");
+      armed = 0;
+      CHECK(ino == 0u);
+      CHECK(fs.alloc_err != 0u);
+      used1 = count_used_inodes(fs.sb.inode_tbl_start, fs.sb.inode_tbl_blocks,
+                                fs.sb.inode_count);
+      CHECK(used1 == used0);
+      if (used1 != used0) {
+        fprintf(stderr, "  torn inode-table write consumed %u slot(s) "
+                "(used0=%u used1=%u, fail_at=%u)\n",
+                used1 - used0, used0, used1, torn_k);
+      }
+      /* The same mount must still be able to hand out an inode, and it must
+       * be the one the failure gave back. */
+      ino = novusfs_creat(&fs, d, "after");
+      CHECK(ino != 0u);
+      used2 = count_used_inodes(fs.sb.inode_tbl_start, fs.sb.inode_tbl_blocks,
+                                fs.sb.inode_count);
+      CHECK(used2 == used0 + 1u);
+      novusfs_unmount(&fs);
+      printf("[PARTIAL] torn inode-table write at device write %u: inodes in "
+             "use %u -> %u -> %u\n", torn_k, used0, used1, used2);
+    }
   }
 
   /* Fail every write of every operation, one at a time, with three residue

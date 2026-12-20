@@ -175,6 +175,8 @@ UINT32 novusfs_inode_alloc(novusfs_fs_t *fs, UINT16 mode) {
       }
       memcpy(&in, fs->scratch + off, sizeof(in));
       if (in.mode == NOVUSFS_IFREE) {
+        UINT8 *before;
+
         memset(&in, 0, sizeof(in));
         in.mode = mode;
         in.ino = ino;
@@ -182,11 +184,39 @@ UINT32 novusfs_inode_alloc(novusfs_fs_t *fs, UINT16 mode) {
         in.nlinks = (mode == NOVUSFS_IDIR) ? 2u : 1u;
         in.blocks = 0;
         in.mtime = ++fs->mtime_counter;
+        /* The table block on the medium is the only record of which inodes are
+         * in use, and this allocator only ever looks for IFREE. A write that
+         * fails *after part of the block landed* leaves this slot looking
+         * used with nothing naming it, and no later pass clears it: every
+         * failed create would burn one inode until the volume is formatted.
+         * The torn slot is still recoverable here and only here - the block
+         * read above is the pre-write image - so keep it and put it back when
+         * the write reports a failure.
+         *
+         * The copy cannot live on the caller's stack (the kernel stack does
+         * not hold a 4 KiB frame), so it comes from the file system's own
+         * allocator, the same pool mount() takes its scratch buffers from.
+         * If that allocation fails, the old behaviour is what is left. */
+        before = (UINT8 *)novusfs_alloc(NOVUSFS_BLOCK_SIZE);
+        if (before != NULL) {
+          memcpy(before, fs->scratch, NOVUSFS_BLOCK_SIZE);
+        }
         memcpy(fs->scratch + off, &in, sizeof(in));
         if (novusfs_write_block(fs, fs->sb.inode_tbl_start + b,
                                 fs->scratch) != 0) {
+          if (before != NULL &&
+              novusfs_write_block(fs, fs->sb.inode_tbl_start + b, before) !=
+                  0) {
+            kputs("[NOVUSFS] inode table block left torn; a slot is lost\n");
+          }
+          if (before != NULL) {
+            novusfs_free(before);
+          }
           fs->alloc_err = 1u; /* not "table full": the write failed */
           return 0;
+        }
+        if (before != NULL) {
+          novusfs_free(before);
         }
         return ino;
       }
