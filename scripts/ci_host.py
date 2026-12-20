@@ -298,6 +298,10 @@ OPTIONAL_SHELL = (
     # The DHCP client: BROADCAST flag while unconfigured, pad-only option
     # walker, lease renewal at T1/T2 and DHCPNAK handling.
     "dhcp-selftest.sh",
+    # The ARP cache: requests aimed at us are answered, a mapping ages from
+    # the last packet that taught it instead of the last lookup, and only
+    # packets addressed to this host are allowed into the cache.
+    "arp-selftest.sh",
     "p256-ecdh-selftest.sh",
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",

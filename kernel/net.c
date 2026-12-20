@@ -136,32 +136,53 @@ int net_send_frame(const UINT8 *frame, UINT32 len) {
 
 /* ---- ARP -------------------------------------------------------------- */
 
+/*
+ * A mapping ages from the last packet that taught it to us, never from the
+ * last time it was used. Refreshing the age on lookup made a busy entry
+ * immortal - expiry only ever reached addresses nobody was talking to - so
+ * when the MAC behind an address changed (router replaced or failed over, the
+ * DHCP server handing that lease to another machine, a migrated VM) every
+ * frame kept going to the old MAC and nothing re-resolved it. Only a reboot
+ * recovered. Lookup now leaves the age alone, so a stale mapping dies on its
+ * own and the next send re-ARPs.
+ */
+#define ARP_TTL_TICKS 3000u /* 30 s at 100 Hz */
+#define ARP_SLOTS     8
+
 typedef struct {
   UINT32 ip;
   UINT8  mac[6];
   UINT8  valid;
-  UINT32 age;
+  UINT32 age;   /* tick of the last packet that taught us this mapping */
 } arp_entry_t;
 
-static arp_entry_t g_arp[8];
+static arp_entry_t g_arp[ARP_SLOTS];
 static UINT32      g_arp_log;
 static UINT32      g_arp_req_log;  /* how many request lines were printed */
 static UINT32      g_arp_exp_log;  /* how many expiry lines were printed */
+static UINT32      g_arp_sent_log; /* how many reply lines were printed */
 
 int net_arp_lookup(UINT32 ip, UINT8 *mac) {
-  int i;
+  UINT32 now = sched_ticks();
+  int    i;
 
-  for (i = 0; i < 8; i++) {
-    if (g_arp[i].valid && g_arp[i].ip == ip) {
-      if (mac != 0) {
-        UINT32 k;
-        for (k = 0; k < 6u; k++) {
-          mac[k] = g_arp[i].mac[k];
-        }
-      }
-      g_arp[i].age = sched_ticks();
-      return 1;
+  for (i = 0; i < ARP_SLOTS; i++) {
+    if (!g_arp[i].valid || g_arp[i].ip != ip) {
+      continue;
     }
+    if ((now - g_arp[i].age) > ARP_TTL_TICKS) {
+      /* Over-age but net_arp_tick() has not swept it yet: a miss, so expiry
+       * does not depend on how promptly the tick runs. */
+      g_arp[i].valid = 0;
+      continue;
+    }
+    if (mac != 0) {
+      UINT32 k;
+      for (k = 0; k < 6u; k++) {
+        mac[k] = g_arp[i].mac[k];
+      }
+    }
+    return 1;
   }
   return 0;
 }
@@ -197,37 +218,45 @@ void net_arp_request(UINT32 ip) {
   (void)net_send_frame(f, 42u);
 }
 
-void net_arp_input(const UINT8 *p, UINT32 len) {
-  UINT32 ip;
-  UINT8  mac[6];
+/* Slot to give up when every entry is live: the oldest mapping, not blindly
+ * slot 0 (taken from the wire most often, so it was usually fresh). */
+static int arp_evict_slot(void) {
+  UINT32 now = sched_ticks();
+  int    worst = 0;
   int    i;
-  int    slot = -1;
 
-  /* `p` points at the ARP payload, not the frame: 28 bytes for IPv4 over
-   * Ethernet. Operation is at 6, sender MAC at 8, sender IP at 14. */
-  if (len < 28u || ((UINT16)p[6] << 8 | p[7]) != 2u) {
-    return; /* only replies teach us anything here */
+  for (i = 1; i < ARP_SLOTS; i++) {
+    if ((now - g_arp[i].age) > (now - g_arp[worst].age)) {
+      worst = i;
+    }
   }
-  for (i = 0; i < 6; i++) {
-    mac[i] = p[8u + i];
-  }
-  ip = (UINT32)p[14] | ((UINT32)p[15] << 8) | ((UINT32)p[16] << 16) |
-       ((UINT32)p[17] << 24);
-  for (i = 0; i < 8; i++) {
+  return worst;
+}
+
+static void arp_learn(UINT32 ip, const UINT8 *mac, UINT8 from_reply) {
+  int slot = -1;
+  int i;
+
+  for (i = 0; i < ARP_SLOTS; i++) {
     if (g_arp[i].valid && g_arp[i].ip == ip) {
       slot = i;
       break;
     }
-    if (slot < 0 && !g_arp[i].valid) {
-      slot = i;
+  }
+  if (slot < 0) {
+    for (i = 0; i < ARP_SLOTS; i++) {
+      if (!g_arp[i].valid) {
+        slot = i;
+        break;
+      }
     }
   }
   if (slot < 0) {
-    slot = 0;
+    slot = arp_evict_slot();
   }
   if (g_arp_log < 6u) {
     g_arp_log++;
-    kputs("[NET] arp reply for ");
+    kputs(from_reply ? "[NET] arp reply for " : "[NET] arp request from ");
     kputs_hex(ip);
     kputs("\n");
   }
@@ -239,12 +268,103 @@ void net_arp_input(const UINT8 *p, UINT32 len) {
   }
 }
 
+/*
+ * Answer a request aimed at this host. Without this nothing on the wire could
+ * learn our MAC, so no peer could reach this machine first: inbound ping, an
+ * inbound TCP connect or a server running here all failed with the peer's own
+ * ARP going unanswered, while outbound traffic (which resolves the peer) was
+ * fine. The reply is unicast to the asker, as RFC 826 asks.
+ */
+static void arp_respond(const UINT8 *peer_mac, UINT32 peer_ip) {
+  UINT8 *f = g_tx;
+  UINT32 i;
+
+  if (g_active == 0) {
+    return;
+  }
+  for (i = 0; i < 6u; i++) {
+    f[i] = peer_mac[i];            /* destination: the asker */
+    f[6u + i] = g_active->mac[i];  /* our source address */
+    f[22u + i] = g_active->mac[i]; /* sender hardware address */
+    f[32u + i] = peer_mac[i];      /* target hardware address */
+  }
+  put16(f + 12, 0x0806u);
+  put16(f + 14, 1u);   /* ethernet */
+  put16(f + 16, 0x0800u); /* IPv4 */
+  f[18] = 6u;
+  f[19] = 4u;
+  put16(f + 20, 2u); /* reply */
+  ip_to_wire(f + 28, g_cfg.ip);
+  ip_to_wire(f + 38, peer_ip);
+  if (g_arp_sent_log < 8u) {
+    g_arp_sent_log++;
+    kputs("[NET] arp reply sent to ");
+    kputs_hex(peer_ip);
+    kputs("\n");
+  }
+  (void)net_send_frame(f, 42u);
+}
+
+void net_arp_input(const UINT8 *p, UINT32 len) {
+  UINT16 op;
+  UINT32 spa;
+  UINT32 tpa;
+  UINT8  sha[6];
+  int    i;
+
+  /* `p` points at the ARP payload, not the frame: 28 bytes for IPv4 over
+   * Ethernet. Operation is at 6, sender MAC at 8, sender IP at 14, target IP
+   * at 24. */
+  if (len < 28u) {
+    return;
+  }
+  /* Ethernet + IPv4 with 6/4 byte addresses is the only shape this stack
+   * speaks; another link layer must not be cached as if it were Ethernet. */
+  if (get16(p) != 1u || get16(p + 2) != 0x0800u || p[4] != 6u || p[5] != 4u) {
+    return;
+  }
+  op = get16(p + 6);
+  if (op != 1u && op != 2u) {
+    return;
+  }
+  for (i = 0; i < 6; i++) {
+    sha[i] = p[8u + i];
+  }
+  spa = ip_from_wire(p + 14);
+  tpa = ip_from_wire(p + 24);
+
+  /* A sender whose MAC has the group bit set (broadcast/multicast) cannot own
+   * a unicast address; neither can the zero/broadcast address itself, and our
+   * own address arriving as a sender means the wire is claiming a conflict -
+   * do not let any of those into the cache. */
+  if ((sha[0] & 1u) != 0u || spa == 0u || spa == 0xFFFFFFFFu ||
+      spa == g_cfg.ip) {
+    return;
+  }
+  if (op == 2u) {
+    /* Some other host's answer. Explaining our table from it is exactly how a
+     * shared LAN redirects our traffic to a MAC that never owned the address;
+     * a broadcast answer (some routers send those) is still ours to take. */
+    if (tpa != g_cfg.ip && tpa != 0xFFFFFFFFu) {
+      return;
+    }
+  } else {
+    if (g_cfg.ip == 0u || tpa != g_cfg.ip) {
+      return; /* a request for another host: nothing to answer or learn */
+    }
+    arp_respond(sha, spa);
+  }
+  /* Requests teach us as well (RFC 826): a peer that changed its MAC
+   * announces itself the next time it asks for us. */
+  arp_learn(spa, sha, (UINT8)(op == 2u));
+}
+
 void net_arp_tick(void) {
   UINT32 now = sched_ticks();
   int    i;
 
-  for (i = 0; i < 8; i++) {
-    if (g_arp[i].valid && (now - g_arp[i].age) > 3000u) { /* 30 s */
+  for (i = 0; i < ARP_SLOTS; i++) {
+    if (g_arp[i].valid && (now - g_arp[i].age) > ARP_TTL_TICKS) { /* 30 s */
       if (g_arp_exp_log < 8u) {
         g_arp_exp_log++;
         kputs("[NET] arp expire ");
