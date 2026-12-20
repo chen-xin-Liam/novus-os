@@ -559,6 +559,85 @@ int main(void) {
   ok(net_dns_status() == 3, "SERVFAIL is a failure");
   ok(strstr(g_log, "server error") != NULL, "SERVFAIL says server error");
 
+  /* 19. The A record of a CNAME target kept in the additional section. Windows
+   *     DNS Server answers this way: ANCOUNT holds only the CNAME and the
+   *     address rides in ARCOUNT. The parser used to walk ANCOUNT alone, so the
+   *     lookup ended as "no A record" although the message carried the address
+   *     of the very name it had just been pointed at. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the additional-A test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u); /* ARCOUNT */
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u); /* CNAME -> cdn.example.net */
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "A record in the additional section is taken");
+  ok(net_dns_addr() == 0x0900000Au, "address from the additional section");
+
+  /* 20. The same address with no answer records at all: the additionals are
+   *     searched for the chased name on their own. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the bare additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "example.com", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 7u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "additional-only answer accepted");
+  ok(net_dns_addr() == 0x0700000Au, "address from an additional-only answer");
+
+  /* 21. ...but only for the name being chased. An A record for some other host
+   *     in the additionals is not this name's address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the foreign additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "evil.test", 1u, 4u);
+  rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "foreign additional record is not the answer");
+  ok(net_dns_addr() == 0u, "no address from a foreign additional");
+
+  /* 22. A CNAME in the additionals is not followed: the chase belongs to the
+   *     answer section, and a message with no A record still has no address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the additional-CNAME");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "example.com", 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "an additional CNAME is not followed");
+  ok(net_dns_addr() == 0u, "no address from an additional CNAME");
+
+  /* 23. A malformed additional record aborts the parse; the lookup stays in
+   *     flight for the retry instead of answering with something else. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the torn additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  /* the rdlen says 4 but only two bytes are there */
+  rep[off + 0] = 10u; rep[off + 1] = 0u;
+  off += 2u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 1, "a torn additional record aborts the parse");
+  ok(net_dns_addr() == 0u, "no address from a torn additional record");
+
   printf("%u checks, %u failures\n", g_checks, g_fails);
   return g_fails == 0u ? 0 : 1;
 }

@@ -429,15 +429,72 @@ static int name_eq(const UINT8 *a, UINT32 alen, const UINT8 *b, UINT32 blen) {
   return 1;
 }
 
+/* Walk the `count` resource records that begin at `start` and look for the
+ * answer to `want`.
+ *
+ * Returns 1 and stores the address when an A record for `want` turns up, 2 when
+ * a CNAME for `want` was found (its decoded target is left in `cname`, and
+ * only when `follow` is set), 0 when neither was there, and -1 when a record is
+ * malformed. `oname` is the caller's scratch for the owner names.
+ *
+ * This is used for the answer section and for the additional section. A
+ * resolver is allowed to keep the A record of a CNAME target in the
+ * additionals - Windows DNS Server has always done it - and this parser only
+ * ever walked ANCOUNT, so such a reply became "no A record": the name does
+ * exist and the message even carries its address, but the browser reported a
+ * failed lookup. Only A records are taken from the additionals; a CNAME there
+ * is not followed, so the chase order stays the answer section's. */
+static int section_scan(const UINT8 *p, UINT32 len, UINT32 start, UINT32 count,
+                        const UINT8 *want, UINT32 wantlen, UINT8 *oname,
+                        UINT32 *onamelen, UINT8 *cname, UINT32 *cnamelen,
+                        UINT32 *addr, int follow) {
+  UINT32 off = start;
+  UINT32 i;
+  int found = 0;
+
+  for (i = 0; i < count; i++) {
+    UINT32 after = read_name(p, len, off, oname, onamelen);
+    UINT16 type;
+    UINT16 cls;
+    UINT16 rdlen;
+    UINT32 data;
+
+    if (after == 0u || after + 10u > len) {
+      return -1; /* malformed */
+    }
+    type = get16w(p + after);
+    cls = get16w(p + after + 2u);
+    rdlen = get16w(p + after + 8u);
+    data = after + 10u;
+    if (data + (UINT32)rdlen > len) {
+      return -1; /* malformed */
+    }
+    if (cls == 1u && name_eq(oname, *onamelen, want, wantlen)) {
+      if (type == 1u && rdlen == 4u) {
+        *addr = ip_from_wire(p + data);
+        return 1;
+      }
+      if (follow && type == 5u && found == 0 &&
+          read_name(p, len, data, cname, cnamelen) != 0u) {
+        found = 2;
+      }
+    }
+    off = data + (UINT32)rdlen;
+  }
+  return found;
+}
+
 void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   UINT8  oname[DNS_NAME_MAX + 1u];
   UINT32 onamelen;
   UINT32 an_start;
+  UINT32 ad_start;
   const UINT8 *cur = g_qname;
   UINT32 curlen = g_qnamelen;
   UINT8 *alt = g_chain_a;
   UINT32 altlen = 0;
   UINT32 ancount;
+  UINT32 arcount;
   UINT32 i;
   UINT32 pass;
   UINT32 off;
@@ -500,49 +557,65 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   }
   an_start = off;
   ancount = get16w(p + 6);
+  arcount = get16w(p + 8);
+
+  /* Where the additional section begins: just past the answers. Walked once so
+   * the chase can look there on every pass without re-walking the records it
+   * already read. */
+  ad_start = an_start;
+  for (i = 0; i < ancount; i++) {
+    UINT32 after = read_name(p, len, ad_start, oname, &onamelen);
+    UINT32 rdlen;
+
+    if (after == 0u || after + 10u > len) {
+      return; /* malformed */
+    }
+    rdlen = get16w(p + after + 8u);
+    if (after + 10u + rdlen > len) {
+      return; /* malformed */
+    }
+    ad_start = after + 10u + rdlen;
+  }
 
   /* A record only counts when its owner name is the name being chased, and a
    * CNAME only counts the same way - it then moves the chase to its target.
    * Records for other names are skipped, and the pass loop lets a target's A
-   * record come before or after the CNAME. */
+   * record come before or after the CNAME. The additional section is searched
+   * for an A record on the same pass (see section_scan). */
   for (pass = 0; pass <= DNS_CHAIN_MAX; pass++) {
-    int followed = 0;
+    UINT32 addr = 0u;
+    int ra;
+    int rd = 0;
 
-    off = an_start;
-    for (i = 0; i < ancount; i++) {
-      UINT32 after = read_name(p, len, off, oname, &onamelen);
-      UINT16 type;
-      UINT16 cls;
-      UINT16 rdlen;
-      UINT32 data;
-
-      if (after == 0u || after + 10u > len) {
-        return; /* malformed */
-      }
-      type = get16w(p + after);
-      cls = get16w(p + after + 2u);
-      rdlen = get16w(p + after + 8u);
-      data = after + 10u;
-      if (data + rdlen > len) {
-        return; /* malformed */
-      }
-      if (cls == 1u && name_eq(oname, onamelen, cur, curlen)) {
-        if (type == 1u && rdlen == 4u) {
-          g_addr = ip_from_wire(p + data);
-          g_state = 2;
-          kputs("[DNS] answer ");
-          dns_log_ip(g_addr);
-          kputs("\n");
-          return;
-        }
-        if (type == 5u && pass < DNS_CHAIN_MAX &&
-            read_name(p, len, data, alt, &altlen) != 0u) {
-          followed = 1;
-        }
-      }
-      off = data + rdlen;
+    ra = section_scan(p, len, an_start, ancount, cur, curlen, oname, &onamelen,
+                      alt, &altlen, &addr, pass < DNS_CHAIN_MAX);
+    if (ra < 0) {
+      return; /* malformed */
     }
-    if (followed == 0) {
+    if (ra == 1) {
+      g_addr = addr;
+      g_state = 2;
+      kputs("[DNS] answer ");
+      dns_log_ip(g_addr);
+      kputs("\n");
+      return;
+    }
+    if (arcount != 0u) {
+      rd = section_scan(p, len, ad_start, arcount, cur, curlen, oname,
+                        &onamelen, alt, &altlen, &addr, 0);
+      if (rd < 0) {
+        return; /* malformed */
+      }
+      if (rd == 1) {
+        g_addr = addr;
+        g_state = 2;
+        kputs("[DNS] answer ");
+        dns_log_ip(g_addr);
+        kputs("\n");
+        return;
+      }
+    }
+    if (ra != 2 && rd != 2) {
       break;
     }
     cur = alt;
