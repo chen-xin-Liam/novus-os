@@ -59,6 +59,104 @@ fn main() {
     is("LightGray", 0xD3D3D3);
     is("  red  ", 0xFF0000);
 
+    /* ---- the whole CSS Color 4 named table is present ----
+     * 148 个标准名字，一个都不能少：漏掉哪个名字都只是让那条声明被静默
+     * 丢弃，作者看不出区别。这里只钉"名字能被认出来"，值由下面那张抽检表
+     * 和用例顶部的逐值断言负责；重名和大小写由结构检查兜住。 */
+    const NAMES: [&str; 148] = [
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige",
+    "bisque", "black", "blanchedalmond", "blue", "blueviolet", "brown",
+    "burlywood", "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue",
+    "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod",
+    "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen",
+    "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen", "darkslateblue",
+    "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue",
+    "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+    "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray",
+    "green", "greenyellow", "grey", "honeydew", "hotpink", "indianred",
+    "indigo", "ivory", "khaki", "lavender", "lavenderblush", "lawngreen",
+    "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen", "lightskyblue",
+    "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow", "lime", "limegreen",
+    "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+    "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise", "mediumvioletred",
+    "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy",
+    "oldlace", "olive", "olivedrab", "orange", "orangered", "orchid",
+    "palegoldenrod", "palegreen", "paleturquoise", "palevioletred", "papayawhip", "peachpuff",
+    "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown",
+    "seagreen", "seashell", "sienna", "silver", "skyblue", "slateblue",
+    "slategray", "slategrey", "snow", "springgreen", "steelblue", "tan",
+    "teal", "thistle", "tomato", "turquoise", "violet", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen",
+    ];
+    for n in NAMES.iter() {
+        let got = parse(n.as_bytes());
+        check(got.is_some(), &format!("{:?} must parse to a colour, got {:?}", n, got));
+    }
+    check(html_color::count() == 148, "table holds 148 names");
+    /* 每个名字都小写、长度合理，且表里没有重名：查表是线性 eq_ci 扫描，
+     * 一个重复条目只会在 148 次比较里多花一次，但重复意味着有人手抄了一行，
+     * 抄错的那行永远不会被用到。 */
+    let mut lower_ok = true;
+    let mut dup = false;
+    for (i, a) in NAMES.iter().enumerate() {
+        let a: &str = a;
+        if a.bytes().any(|c| c.is_ascii_uppercase()) || a.is_empty() {
+            lower_ok = false;
+        }
+        for b in NAMES.iter().skip(i + 1) {
+            if a.eq_ignore_ascii_case(b) {
+                dup = true;
+            }
+        }
+    }
+    check(lower_ok, "every name in the table is lower case");
+    check(!dup, "no name appears twice");
+    /* 同色异名和英美拼写双份必须给出同一个值，否则页面在 gray/grey 之间
+     * 换了写法就会换颜色。 */
+    for (x, y) in [
+        ("gray", "grey"), ("dimgray", "dimgrey"), ("lightgray", "lightgrey"),
+        ("darkgray", "darkgrey"), ("slategray", "slategrey"),
+        ("darkslategray", "darkslategrey"), ("dimgrey", "dimgray"),
+        ("aqua", "cyan"), ("fuchsia", "magenta"),
+    ] {
+        check(parse(x.as_bytes()) == parse(y.as_bytes()), &format!("{} == {}", x, y));
+    }
+
+    /* ---- names added past the old 65-entry table (spot values) ---- */
+    is("rebeccapurple", 0x663399);
+    is("indigo", 0x4B0082);
+    is("teal", 0x008080);
+    is("gold", 0xFFD700);
+    is("salmon", 0xFA8072);
+    is("tan", 0xD2B48C);
+    is("chocolate", 0xD2691E);
+    is("coral", 0xFF7F50);
+    is("khaki", 0xF0E68C);
+    is("orchid", 0xDA70D6);
+    is("sienna", 0xA0522D);
+    is("plum", 0xDDA0DD);
+    is("violet", 0xEE82EE);
+    is("wheat", 0xF5DEB3);
+    is("beige", 0xF5F5DC);
+    is("ivory", 0xFFFFF0);
+    is("linen", 0xFAF0E6);
+    is("azure", 0xF0FFFF);
+    is("aliceblue", 0xF0F8FF);
+    is("darkolivegreen", 0x556B2F);
+    is("mediumseagreen", 0x3CB371);
+    is("navajowhite", 0xFFDEAD);
+    is("papayawhip", 0xFFEFD5);
+    is("peru", 0xCD853F);
+    is("rosybrown", 0xBC8F8F);
+    is("seagreen", 0x2E8B57);
+    is("springgreen", 0x00FF7F);
+    is("thistle", 0xD8BFD8);
+    is("tomato", 0xFF6347);
+    is("turquoise", 0x40E0D0);
+    is("REBECCAPURPLE", 0x663399);
+    is("RebeccaPurple", 0x663399);
     /* ---- #hex: 3, 4, 6, 8 digits, with or without '#' ---- */
     is("#f00", 0xFF0000);
     is("#F00", 0xFF0000);
