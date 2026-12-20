@@ -413,6 +413,22 @@ static UINT32 rr_nm(UINT8 *dst, UINT8 flags, const char *text) {
   return 5u + n;
 }
 
+/* "CE": where the rest of the name lives - continuation block, offset in it,
+ * and how many bytes of it belong to this record. */
+static UINT32 rr_ce(UINT8 *dst, UINT32 lba, UINT32 off, UINT32 len) {
+  dst[0] = 28;
+  dst[1] = 1;
+  dst[2] = 'C';
+  dst[3] = 'E';
+  put32le(dst + 4, lba);
+  put32be(dst + 8, lba);
+  put32le(dst + 12, off);
+  put32be(dst + 16, off);
+  put32le(dst + 20, len);
+  put32be(dst + 24, len);
+  return 28u;
+}
+
 /* A directory record with a System Use Area appended (the record may now be
  * longer than the bare 33 + name form, which is what the reader has to skip
  * past to find the entries). */
@@ -517,6 +533,43 @@ static void build_rr(UINT8 *img, int declare) {
   len = rr_nm(tmp, 0x00, ".");
   off += rec_ascii_sua(s + off, "DOT.TXT;1", 0, 0, 0x00, tmp, len);
 
+  /* An ordinary long name does not fit a directory record next to "PX"/"TF":
+   * the disc splits it, the record keeps only the first piece and a "CE"
+   * pointer, and the rest of the name lives in sector 36. */
+  {
+    UINT8 *c = sector_ptr(img, 36);
+    UINT32 cl = 0;
+
+    cl += rr_nm(c + cl, 0x01, "2026 ");
+    cl += rr_nm(c + cl, 0x00, "final.pdf");
+    len = 0;
+    len += rr_nm(tmp + len, 0x01, "Quarterly report ");
+    len += rr_ce(tmp + len, 36, 0, cl);
+    off += rec_ascii_sua(s + off, "REPORT.TXT;1", 38, 4, 0x00, tmp, len);
+  }
+
+  /* A continuation that points at itself: the chain has to stop, and the
+   * record keeps its identifier rather than half a name. */
+  {
+    UINT8 *c = sector_ptr(img, 37);
+    UINT32 cl = 0;
+
+    cl += rr_nm(c + cl, 0x01, "Loop ");
+    cl += rr_ce(c + cl, 37, 0, 38); /* 10-byte "NM" + 28-byte "CE" */
+    CHECK(cl == 38u);
+    len = 0;
+    len += rr_nm(tmp + len, 0x01, "Loop ");
+    len += rr_ce(tmp + len, 37, 0, cl);
+    off += rec_ascii_sua(s + off, "CELOOP.TXT;1", 0, 0, 0x00, tmp, len);
+  }
+
+  /* A continuation past the end of the medium: the read fails, the name
+   * falls back to the identifier instead of taking the directory down. */
+  len = 0;
+  len += rr_nm(tmp + len, 0x01, "Gone ");
+  len += rr_ce(tmp + len, 9999, 0, 38);
+  off += rec_ascii_sua(s + off, "CEBAD.TXT;1", 0, 0, 0x00, tmp, len);
+
   /* SUB/src: one file with a Rock Ridge name */
   s = sector_ptr(img, 24);
   off = 0;
@@ -528,6 +581,7 @@ static void build_rr(UINT8 *img, int declare) {
   memcpy(sector_ptr(img, 30), "RR-README\n", 10);
   memcpy(sector_ptr(img, 32), "LONGER", 6);
   memcpy(sector_ptr(img, 34), "MK\n", 3);
+  memcpy(sector_ptr(img, 38), "RPT\n", 4);
   memcpy(sector_ptr(img, 26), "#include", 7);
 }
 
@@ -889,13 +943,21 @@ int main(void) {
   CHECK(fs_rr.joliet == 0u);
   CHECK(fs_rr.rr == 1u); /* root record declares "SP" */
   CHECK(list_dir(&fs_rr, ISO9660_ROOT_INO, &ls) == 0);
-  CHECK(ls.total == 8u);
+  CHECK(ls.total == 11u);
   CHECK(has_name(&ls, "Read Me.txt"));
   CHECK(!has_name(&ls, "READ_ME.TXT"));
   /* two "NM" entries, the first flagged "continued" */
   CHECK(has_name(&ls, "Long Name With Spaces.txt"));
   CHECK(has_name(&ls, "src"));
   CHECK(has_name(&ls, "Makefile"));
+  /* the name continues in a "CE" area: the pieces before and inside it are
+   * one name, not the 8.3 identifier the disc also carries */
+  CHECK(has_name(&ls, "Quarterly report 2026 final.pdf"));
+  CHECK(!has_name(&ls, "REPORT.TXT"));
+  /* a "CE" chain that loops, and one that points past the medium: both keep
+   * the identifier instead of half a name */
+  CHECK(has_name(&ls, "CELOOP.TXT"));
+  CHECK(has_name(&ls, "CEBAD.TXT"));
   /* no System Use Area: the ISO identifier, version suffix removed */
   CHECK(has_name(&ls, "PLAIN.TXT"));
   /* a damaged entry must cost that one name, not the directory */
@@ -947,7 +1009,7 @@ int main(void) {
   CHECK(iso9660_mount(&fs_nosp, &dev) == 0);
   CHECK(fs_nosp.rr == 0u);
   CHECK(list_dir(&fs_nosp, ISO9660_ROOT_INO, &ls) == 0);
-  CHECK(ls.total == 8u);
+  CHECK(ls.total == 11u);
   CHECK(has_name(&ls, "READ_ME.TXT"));
   CHECK(!has_name(&ls, "Read Me.txt"));
   CHECK(iso9660_lookup(&fs_nosp, ISO9660_ROOT_INO, "READ_ME.TXT") != 0u);
