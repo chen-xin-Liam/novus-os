@@ -50,6 +50,20 @@ static UINT32 checks, failures;
 
 /* The reader logs a refused directory through kputs; the host test has no
  * serial port, so it only has to exist for the link. */
+/* fat.c has carried the debug-only FAT32 writer since PR #68, so it needs this
+ * symbol at link time even though this case only reads. A read-only case that
+ * ever gets here is a bug: refuse the write and count it instead of letting a
+ * silent success hide the reason. */
+int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
+  (void)d;
+  (void)sector;
+  (void)count;
+  (void)buf;
+  fprintf(stderr, "FAIL device: write attempted by a read-only test\n");
+  failures++;
+  return -1;
+}
+
 void kputs(const char *s) { (void)s; }
 void kputs_hex(UINT64 v) { (void)v; }
 

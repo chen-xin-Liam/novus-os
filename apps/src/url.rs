@@ -1033,17 +1033,62 @@ pub fn norm_url(buf: &mut [u8; URL_MAX], n: usize) -> usize {
  * mail or a Windows clipboard arrives as "http://host/page\r\n": the '\r' went
  * away, the '\n' stayed, and it ended up inside the request target (or the host
  * name when the copy had the newline in front), so a correct address failed
- * the lookup. All of ASCII whitespace is trimmed now, on both sides. */
+ * the lookup. All of ASCII whitespace is trimmed now, on both sides.
+ *
+ * ASCII is not the whole story for a paste written in Chinese: a link copied
+ * out of WeChat, Word or a Chinese web page is routinely padded with U+3000
+ * IDEOGRAPHIC SPACE (the full-width space the IME produces), and some editors
+ * add U+00A0 NO-BREAK SPACE, U+200B ZERO WIDTH SPACE or a leading U+FEFF BOM.
+ * None of those contains an ASCII space byte, so the old trim left them in
+ * place: "　http://example.com" reached ensure_scheme() as scheme "　http" and
+ * was answered with "不支持的协议" by a browser that supports http fine, while
+ * a trailing one turned the host into a name DNS never resolves. The sequences
+ * below are matched whole and only at the two ends - a space inside an address
+ * is the user's business and stays byte for byte. */
+const TRIM_SEQS: [&[u8]; 10] = [
+    b"\x20",         /* U+0020 SPACE */
+    b"\x09",         /* U+0009 TAB */
+    b"\x0a",         /* U+000A LF */
+    b"\x0d",         /* U+000D CR */
+    b"\x0b",         /* U+000B VT */
+    b"\x0c",         /* U+000C FF */
+    b"\xc2\xa0",     /* U+00A0 NO-BREAK SPACE */
+    b"\xe3\x80\x80", /* U+3000 IDEOGRAPHIC SPACE */
+    b"\xe2\x80\x8b", /* U+200B ZERO WIDTH SPACE */
+    b"\xef\xbb\xbf", /* U+FEFF ZERO WIDTH NO-BREAK SPACE (BOM) */
+];
+
+/// Consume one trimmable sequence at `*start` (which must stay below `end`).
+/// The sequence has to be complete inside `[start, end)`, so a truncated
+/// multi-byte tail (`0xE3 0x80`) is left alone instead of being cut in half.
+fn trim_lead(b: &[u8], start: &mut usize, end: usize) -> bool {
+    for s in TRIM_SEQS {
+        let stop = *start + s.len();
+        if stop <= end && &b[*start..stop] == s {
+            *start = stop;
+            return true;
+        }
+    }
+    false
+}
+
+/// The mirror of `trim_lead` for the end of the address.
+fn trim_tail(b: &[u8], start: usize, end: &mut usize) -> bool {
+    for s in TRIM_SEQS {
+        if *end >= start + s.len() && &b[*end - s.len()..*end] == s {
+            *end -= s.len();
+            return true;
+        }
+    }
+    false
+}
+
 pub fn trim_url_space(buf: &mut [u8; URL_MAX], n: usize) -> usize {
     let mut n = if n > URL_MAX { URL_MAX } else { n };
     let mut start = 0usize;
 
-    while start < n && is_url_space(buf[start]) {
-        start += 1;
-    }
-    while n > start && is_url_space(buf[n - 1]) {
-        n -= 1;
-    }
+    while start < n && trim_lead(buf, &mut start, n) {}
+    while n > start && trim_tail(buf, start, &mut n) {}
     if start > 0 {
         buf.copy_within(start..n, 0);
         n -= start;

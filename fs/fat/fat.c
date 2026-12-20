@@ -827,7 +827,11 @@ static int fat32_entry_set(fat_fs_t *fs, UINT32 clus, UINT32 value) {
     b[0] = (UINT8)(value & 0xFFu);
     b[1] = (UINT8)((value >> 8) & 0xFFu);
     b[2] = (UINT8)((value >> 16) & 0xFFu);
-    b[3] = (UINT8)((value >> 24) & 0x0Fu);
+    /* Bits 28..31 of a FAT32 entry are reserved and belong to whatever wrote
+     * the volume, so a read-modify-write must put them back. Masking this byte
+     * with 0x0F cleared them instead: `value` already carries `old`'s nibble
+     * from the line above, and the mask threw it away again. */
+    b[3] = (UINT8)((value >> 24) & 0xFFu);
     if (dev_write_bytes(fs, off, b, sizeof(b)) != 0) {
       return -1;
     }
@@ -854,7 +858,12 @@ static int fat32_cluster_alloc(fat_fs_t *fs, UINT32 *out) {
       if (clus < 2u || clus >= fs->max_cluster) {
         continue;
       }
-      if (le32(g_fat_wr_fat + i * 4u) != 0u) {
+      /* Only the low 28 bits say "free": 0x00000000 and 0xF0000000 are both
+       * unused clusters to every other FAT implementation, and a volume whose
+       * reserved nibble is set (a formatter that leaves 0xF there, or a chain
+       * touched by a driver that does not maintain those bits) looked full to
+       * this scan - fat_write_file() then gave up with the whole disk empty. */
+      if ((le32(g_fat_wr_fat + i * 4u) & 0x0FFFFFFFu) != 0u) {
         continue;
       }
       if (fat32_entry_set(fs, clus, fs->eoc) != 0) {

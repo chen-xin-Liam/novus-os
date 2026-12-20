@@ -371,7 +371,14 @@ static const nd_lang_pair_t g_pairs[] = {
     {"（空）", "(empty)"},
 };
 
-static const size_t g_pair_count = sizeof(g_pairs) / sizeof(g_pairs[0]);
+/* The table size, as a macro as well as a variable. The variable is the one the
+ * lookup uses, but `static const size_t` is not a constant expression in C, so
+ * the static_assert below could not read it and the build stopped with
+ * "expression in static assertion is not constant". A macro is constant; the
+ * variable keeps its name for the existing call sites. */
+#define ND_PAIR_COUNT ((size_t)(sizeof(g_pairs) / sizeof(g_pairs[0])))
+
+static const size_t g_pair_count = ND_PAIR_COUNT;
 
 static int pair_cmp(const char *a, const char *b) {
     const unsigned char *pa = (const unsigned char *)a;
@@ -415,5 +422,5 @@ const char *nd_lang_lookup(const char *zh) {
 }
 
 #if defined(static_assert)
-static_assert(g_pair_count > 0, "language table must not be empty");
+static_assert(ND_PAIR_COUNT > 0, "language table must not be empty");
 #endif

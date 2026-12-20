@@ -476,6 +476,26 @@ fn main() {
     r.trim("paste trailing space only", "http://h/a?q=1 ", "http://h/a?q=1");
     r.trim("inner space kept", "http://h/a b", "http://h/a b");
     r.trim("all blank", " \t\r\n", "");
+    /* 中文输入法/Word/微信里复制出来的地址，首尾常常是不可见的全角空格
+     * U+3000、不换行空格 U+00A0、零宽空格 U+200B 或者 BOM(U+FEFF)。它们
+     * 都不含 ASCII 空格字节，旧的逐字节裁剪把它们留在原地：首部那个把
+     * scheme 读成"\u{3000}http"，地址栏直接报"不支持的协议"，尾部的则把主机名
+     * 改成 DNS 里不存在的名字。两边都要裁掉，且只裁完整的 UTF-8 序列。 */
+    r.trim(
+        "full-width space around",
+        "\u{3000}http://h/a\u{3000}",
+        "http://h/a",
+    );
+    r.trim("nbsp around", "\u{00A0}http://h/a\u{00A0}", "http://h/a");
+    r.trim("zero width space", "http://h/a\u{200B}", "http://h/a");
+    r.trim("bom in front", "\u{FEFF}http://h/a", "http://h/a");
+    r.trim(
+        "mixed invisible runs",
+        "\u{3000} \t\u{00A0}http://h/a\r\n\u{200B}\u{3000}",
+        "http://h/a",
+    );
+    r.trim("only ideographic space", "\u{3000}\u{3000}", "");
+    r.trim("inner full-width space kept", "http://h/a\u{3000}b", "http://h/a\u{3000}b");
 
     /* ---- 地址栏补全 ------------------------------------------------------
      * 这一批修的是"输入本身没问题、补全把它改坏了"的两类：

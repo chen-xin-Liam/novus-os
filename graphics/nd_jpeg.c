@@ -13,6 +13,12 @@
  * only, freestanding, every buffer from kmalloc().
  */
 
+/* NULL is used by every bounds check in this file (nd_jpeg_probe(&img, NULL,
+ * 0) is the "just tell me the size" call), and the freestanding headers this
+ * file pulls in do not define it. Same include the same upstream change added
+ * to nd_lang_dict.c; without it the build stops at nd_jpeg.c:771. */
+#include <stddef.h>
+
 #include "kernel.h"
 #include "heap.h"
 #include "nd_jpeg.h"
