@@ -16,7 +16,7 @@
 
 static UINT32 g_server;
 static UINT16 g_id;
-static UINT8  g_state; /* 0 idle 1 running 2 ok 3 fail */
+static UINT8  g_state; /* 0 idle 1 running 2 ok 3 fail 4 truncated, retry over TCP */
 static UINT32 g_addr;
 static UINT32 g_deadline;
 static UINT8  g_tries;
@@ -29,6 +29,9 @@ static UINT8  g_tries;
  * the next static (g_qlen). */
 #define DNS_QCAP     272u
 #define DNS_NAME_MAX 255u
+/* State 4: the UDP answer carried TC and the question has to be asked again
+ * over TCP. Only a caller in its own context can do that (net_dns_tcp()). */
+#define DNS_ST_TC    4u
 
 static UINT8  g_query[DNS_QCAP];
 static UINT32 g_qlen;
@@ -484,7 +487,15 @@ static int section_scan(const UINT8 *p, UINT32 len, UINT32 start, UINT32 count,
   return found;
 }
 
-void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
+/* Parse one response and latch the answer (state 2) or the failure (state 3).
+ *
+ * `over_tcp` says the message came back on the TCP retry rather than the UDP
+ * query: it changes nothing about the sections, only what a TC bit means (see
+ * the TC branch below). Separated from net_dns_input() because the TCP path
+ * reads the message out of its own buffer, and both have to run the exact same
+ * checks - a second parser written for TCP is a second chance to accept an
+ * answer the UDP path rejects. */
+static void dns_handle(const UINT8 *p, UINT32 len, int over_tcp) {
   UINT8  oname[DNS_NAME_MAX + 1u];
   UINT32 onamelen;
   UINT32 an_start;
@@ -499,10 +510,7 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   UINT32 pass;
   UINT32 off;
 
-  /* `sport` matters: the reply has to come back from the resolver's port on
-   * the server that was asked. Only the sender's address used to be checked,
-   * so any UDP packet from that host could stand in for the answer. */
-  if (g_state != 1u || len < 12u || src != g_server || sport != 53u) {
+  if (len < 12u) {
     return;
   }
   if (get16w(p) != g_id) {
@@ -511,14 +519,23 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   if ((p[2] & 0x80u) == 0u) {
     return; /* not a response */
   }
-  /* TC: the server could only fit part of the answer in a UDP message and
-   * wants the question asked over TCP, which this resolver does not do. Saying
-   * so is not the same as "the name has no address", and the old code walked
-   * the truncated section and reported "no A record" - or worse, took the A
-   * record of an unrelated name that happened to survive the cut. */
+  /* TC: the server could only fit part of the answer in a UDP message and is
+   * telling us to ask over TCP. Treating that as "no A record" - or worse,
+   * walking the truncated section and taking whatever survived the cut - was
+   * wrong; and so was the next version, which gave up on the name entirely. A
+   * CDN name routinely answers with more A records than 512 bytes hold, so
+   * those names had no address at all even though the server had answered. The
+   * query is now repeated on TCP (DNS_ST_TC, see net_dns_tcp()), which carries
+   * the whole message. A message that is still truncated on TCP is a broken
+   * server, and only that ends the lookup. */
   if ((p[2] & 0x02u) != 0u) {
-    g_state = 3;
-    kputs("[DNS] truncated response\n");
+    if (over_tcp != 0) {
+      g_state = 3;
+      kputs("[DNS] truncated over TCP\n");
+      return;
+    }
+    g_state = (UINT8)DNS_ST_TC;
+    kputs("[DNS] truncated response, retrying over TCP\n");
     return;
   }
   /* RCODE 3 is NXDOMAIN: the name does not exist, which is a definite answer
@@ -626,6 +643,149 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   kputs("[DNS] no A record\n");
 }
 
+/* The UDP reply said TC. Ask the same question again on a TCP connection to
+ * the same server: RFC 1035 4.2.2 puts a 16-bit length in front of the message
+ * there, and nothing caps the answer at 512 bytes.
+ *
+ * This runs in the caller's own context, like the HTTP client does, because the
+ * resolver cannot spin inside net_dns_input(): that function is called from the
+ * packet dispatch inside net_tick(), and driving the stack recursively from
+ * there would re-enter the receive path. The caller that is already waiting for
+ * the answer (the browser's DNS wait loop) is the one place where blocking for
+ * a few hundred milliseconds is what it was going to do anyway. */
+int net_dns_tcp(void) {
+  static UINT8 buf[NET_TCP_RX_CAP];
+  /* The length prefix plus the question this resolver already built. The
+   * question can be up to DNS_QCAP bytes, and net_tcp_send() chunks anything
+   * larger than its window, so the whole thing goes in one call. */
+  static UINT8 req[DNS_QCAP + 2u];
+  UINT32 got = 0;
+  UINT32 need = 0;
+  UINT64 give_up;
+  UINT64 idle_until;
+
+  if (g_state != (UINT8)DNS_ST_TC || g_qlen == 0u || g_server == 0u ||
+      g_qlen > DNS_QCAP) {
+    return -1;
+  }
+  /* Length prefix, then the question this resolver already built for UDP. */
+  req[0] = (UINT8)(g_qlen >> 8);
+  req[1] = (UINT8)g_qlen;
+  {
+    UINT32 i;
+
+    for (i = 0; i < g_qlen; i++) {
+      req[2u + i] = g_query[i];
+    }
+  }
+
+  net_tcp_close();
+  if (net_tcp_open(g_server, 53u, (const UINT8 *)0, 0) != 0) {
+    kputs("[DNS] tcp open refused\n");
+    g_state = 3;
+    return -1;
+  }
+  give_up = cpu_uptime_us() + 5000000ull;
+  while (net_tcp_phase() == NET_TCP_WAIT) {
+    UINT64 now = cpu_uptime_us();
+
+    net_tick();
+    net_tcp_kick(now);
+    sched_yield();
+    if (now > give_up) {
+      kputs("[DNS] tcp connect timeout\n");
+      net_tcp_close();
+      g_state = 3;
+      return -1;
+    }
+  }
+  if (net_tcp_phase() != NET_TCP_OPEN) {
+    kputs("[DNS] tcp connect failed\n");
+    net_tcp_close();
+    g_state = 3;
+    return -1;
+  }
+  if (net_tcp_send(req, g_qlen + 2u) != 0) {
+    kputs("[DNS] tcp send failed\n");
+    net_tcp_close();
+    g_state = 3;
+    return -1;
+  }
+
+  /* Read until the length prefix and the message it promises have arrived. The
+   * peer is free to split that over as many segments as it likes, so the loop
+   * counts bytes rather than reads. */
+  give_up = cpu_uptime_us() + 5000000ull;
+  idle_until = cpu_uptime_us() + 3000000ull;
+  for (;;) {
+    UINT32 avail = net_tcp_rx_len();
+
+    if (avail != 0u) {
+      const UINT8 *src = net_tcp_rx_data();
+      UINT32 take = avail;
+
+      if (take > (UINT32)sizeof(buf) - got) {
+        take = (UINT32)sizeof(buf) - got;
+      }
+      for (UINT32 i = 0; i < take; i++) {
+        buf[got + i] = src[i];
+      }
+      net_tcp_consume(take);
+      got += take;
+      idle_until = cpu_uptime_us() + 3000000ull;
+      if (got >= 2u) {
+        need = ((UINT32)buf[0] << 8) | (UINT32)buf[1];
+        if (need + 2u > (UINT32)sizeof(buf)) {
+          kputs("[DNS] tcp reply too large\n");
+          break;
+        }
+        if (need + 2u <= got) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (net_tcp_phase() != NET_TCP_OPEN || cpu_uptime_us() > idle_until ||
+        cpu_uptime_us() > give_up) {
+      break;
+    }
+    net_tick();
+    sched_yield();
+  }
+  net_tcp_close();
+  if (got < 2u) {
+    kputs("[DNS] tcp reply empty\n");
+    g_state = 3;
+    return -1;
+  }
+  need = ((UINT32)buf[0] << 8) | (UINT32)buf[1];
+  if (need + 2u > got || need < 12u) {
+    kputs("[DNS] tcp reply short\n");
+    g_state = 3;
+    return -1;
+  }
+  dns_handle(buf + 2u, need, 1);
+  if (g_state != 2u) {
+    /* dns_handle() leaves the state alone for a message that is not even an
+     * answer to this question; that is still a dead lookup here. */
+    g_state = 3;
+    return -1;
+  }
+  return 0;
+}
+
+void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
+  /* `sport` matters: the reply has to come back from the resolver's port on
+   * the server that was asked. Only the sender's address used to be checked,
+   * so any UDP packet from that host could stand in for the answer. A lookup
+   * that has moved on to TCP (DNS_ST_TC) takes no more UDP replies: the TCP
+   * answer decides its outcome. */
+  if (g_state != 1u || src != g_server || sport != 53u) {
+    return;
+  }
+  dns_handle(p, len, 0);
+}
+
 #else
 
 void   net_dns_set_server(UINT32 ip) { (void)ip; }
@@ -634,6 +794,7 @@ int    net_dns_resolve(const char *name) { (void)name; return -1; }
 int    net_host_addr(const char *name, UINT32 *out) { (void)name; (void)out; return 0; }
 int    net_dns_status(void) { return 0; }
 UINT32 net_dns_addr(void) { return 0; }
+int    net_dns_tcp(void) { return -1; }
 void   net_dns_input(const UINT8 *p, UINT32 l, UINT32 s, UINT16 sp) {
   (void)p;
   (void)l;

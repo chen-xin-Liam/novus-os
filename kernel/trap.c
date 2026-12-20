@@ -1568,9 +1568,17 @@ static void sys_https_call_body(trap_frame_t *f) {
     {
       UINT64 kick_at = 0;
 
-      while (net_dns_status() == 1) {
+      while (net_dns_status() == 1 || net_dns_status() == 4) {
         UINT64 now = cpu_uptime_us();
 
+        /* A truncated answer means the resolver needs one more round trip over
+         * TCP. It cannot take it inside the packet dispatch (net_dns_input runs
+         * under net_tick), so the retry belongs here, where the task is already
+         * waiting and the stack is free to drive the connection. */
+        if (net_dns_status() == 4) {
+          (void)net_dns_tcp();
+          break;
+        }
         net_tick();
         /* The first send can be lost to an aged-out ARP entry for the server
          * (net_send_ip returns -2 and the datagram is gone), and the tick's own

@@ -146,8 +146,14 @@ int    net_dns_resolve(const char *name);
  * loopback interface). 1 = `out` holds the address in kernel byte order, 0 = the
  * name has to go through the resolver. */
 int    net_host_addr(const char *name, UINT32 *out);
-int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
+int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed,
+                              * 4 truncated answer, finish it with net_dns_tcp() */
 UINT32 net_dns_addr(void);
+/* Retry a truncated (TC) query over TCP and latch the outcome. 0 = resolved
+ * (status 2), -1 = failed (status 3). Runs the network itself, so it must be
+ * called from a task context that is already waiting for the answer - never
+ * from inside net_tick(). */
+int    net_dns_tcp(void);
 /* A reply only counts when it comes from the server that was asked, from the
  * resolver's port (53) back to NET_DNS_LOCAL_PORT: `src`/`sport` are the
  * sender's IP and UDP source port. */

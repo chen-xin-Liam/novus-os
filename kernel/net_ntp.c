@@ -247,7 +247,12 @@ void net_ntp_tick(void) {
       kputs("[NTP] server ");
       ntp_log_ip(g_server);
       kputs("\n");
-    } else if (status == 3 || ntp_due(now, g_deadline)) {
+    } else if (status == 3 || status == 4 || ntp_due(now, g_deadline)) {
+      /* Status 4 is a truncated DNS answer that has to be redone over TCP. The
+       * NTP tick runs under net_tick and cannot drive a connection from there,
+       * and the resolver's TCP retry belongs to whoever is waiting for the name
+       * - so this caller takes its known-good fallback address instead of
+       * sitting on a state nobody will finish. */
       ntp_use_fallback();
     }
     return;
