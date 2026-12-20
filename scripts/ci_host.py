@@ -300,6 +300,7 @@ OPTIONAL_SHELL = (
     "pathbar-selftest.sh",
     "listview-selftest.sh",
     "browser-input-fuzz.sh",
+    "clip-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

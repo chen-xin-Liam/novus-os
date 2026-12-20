@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
+use novus_apps::{clip, fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -691,16 +691,20 @@ impl State {
 
     fn copy_selected(&mut self, cut: bool) {
         let mut path = [0u8; PATH_CAP];
-        let Some(len) = self.item_path(self.sel, &mut path) else {
-            self.status = "当前项不能复制";
+        let has_row = self.row_at(self.sel).is_some();
+        let len = self.item_path(self.sel, &mut path);
+
+        if let Err(why) = clip::copy_guard(self.disk, has_row, len.is_some()) {
+            self.status = why;
             return;
-        };
+        }
+        let Some(len) = len else { return };
         self.clip = [0u8; PATH_CAP];
         self.clip[..len].copy_from_slice(&path[..len]);
         self.clip_len = len;
         self.clip_valid = true;
         self.clip_cut = cut;
-        self.status = if cut { "已剪切到剪贴板" } else { "已复制到剪贴板" };
+        self.status = clip::copied_note(cut);
         self.menu.close();
     }
 
@@ -717,8 +721,9 @@ impl State {
     }
 
     fn paste(&mut self, port: u64) {
-        if !self.clip_valid || !self.disk {
-            self.status = "剪贴板为空";
+        if let Err(why) = clip::paste_guard(self.clip_valid, self.disk) {
+            self.status = why;
+            self.menu.close();
             return;
         }
         let name = self.clip_name();
@@ -2044,6 +2049,17 @@ pub extern "C" fn _start() -> ! {
                         /* Ctrl+L 跳到地址栏。之前只能靠鼠标精确点在地址条
                          * 上——触控板飘几像素就落进面包屑的上一级。 */
                         st.addr_begin();
+                    } else if (mods & MOD_CTRL) != 0 && clip::ctrl_action(k).is_some() {
+                        /* Ctrl+C / Ctrl+X / Ctrl+V。命令条上一直有「复制、
+                         * 粘贴」，状态栏也一直说「剪贴板」，但键盘上根本没有
+                         * 这两个键：全选一下按 Ctrl+V 什么都不会发生，用户只会
+                         * 以为剪贴板坏了。 */
+                        match clip::ctrl_action(k) {
+                            Some(clip::Action::Copy) => st.copy_selected(false),
+                            Some(clip::Action::Cut) => st.copy_selected(true),
+                            Some(clip::Action::Paste) => st.paste(sys_port),
+                            None => {}
+                        }
                     } else {
                         st.anchor_selection();
                         match k {
