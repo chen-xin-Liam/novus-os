@@ -29,6 +29,18 @@ static UINT8 g_blk2[EXT4_BLOCK_MAX];
  * outer block must survive a lookup of the old tree. */
 static UINT8 g_blk3[EXT4_BLOCK_MAX];
 
+/* The version of an inode table block before the current edit. One block holds
+ * up to 16 inodes (4096 / 256) and the driver edits one record by rewriting
+ * the whole block, so a write that fails after part of it landed can leave the
+ * new record on the medium while the caller is told -1. Every caller reads -1
+ * as "the file did not change" - the write paths then hand the fresh block back
+ * to the bitmap and the caller loops or reports a short count - so a record
+ * that did move breaks that promise: the file's size and block map change under
+ * a failure that said they had not. The snapshot is taken only before the
+ * patch and only used when the write fails; 4 KiB is the same per-block scratch
+ * the driver already keeps. */
+static UINT8 g_ino_prev[EXT4_BLOCK_MAX];
+
 /* Deepest extent tree this driver walks: inode root -> index block -> leaf. */
 #define EXT4_EXTENT_DEPTH_MAX 2u
 
@@ -91,6 +103,7 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   if (ext4_blk_read(fs, blk, g_blk) != 0) {
     return -1;
   }
+  memcpy(g_ino_prev, g_blk, fs->block_size);
   p = g_blk + within;
   ext4_wr16(p + 0x00, in->mode);
   ext4_wr32(p + 0x04, (UINT32)(in->size & 0xFFFFFFFFu));
@@ -105,7 +118,18 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   /* metadata_csum: the inode checksum covers the inode number, the
    * generation (left alone here) and every byte of the raw inode. */
   ext4_csum_inode(fs, ino, p);
-  return ext4_blk_write(fs, blk, g_blk);
+  if (ext4_blk_write(fs, blk, g_blk) == 0) {
+    return 0;
+  }
+  /* The edit was reported as failed, but part - possibly all - of it may have
+   * landed. -1 is read as "the file did not change", so the block goes back to
+   * the version the caller believed was still there. If this write fails too
+   * not even the snapshot can help, and the mismatch is reported by whoever
+   * reads the record next. */
+  if (ext4_blk_write(fs, blk, g_ino_prev) == 0) {
+    kputs("[EXT4] inode write failed; block restored\n");
+  }
+  return -1;
 }
 
 int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
