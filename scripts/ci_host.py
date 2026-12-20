@@ -321,6 +321,11 @@ OPTIONAL_SHELL = (
     # checksum could not match. Overlaps discard the datagram (RFC 5722), a
     # ragged non-last piece is refused, and a lost tail expires after 3 s.
     "net-frag-selftest.sh",
+    # SNTP: the reply must come from UDP/123, not merely from the right host,
+    # and a machine whose wall clock reads zero (no RTC, unreadable CMOS) still
+    # sends the request and is set from the server's transmit time plus half
+    # the round trip instead of never learning the time at all.
+    "net-ntp-selftest.sh",
     "p256-ecdh-selftest.sh",
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",

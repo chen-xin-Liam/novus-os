@@ -145,16 +145,16 @@ static void exchange(INT64 offset) {
   mono += 50000000;
   ntp_put64(packet + 32, stamp(local + offset + 30000000));
   ntp_put64(packet + 40, stamp(local + offset + 20000000));
-  net_ntp_input(packet, 48, server); /* negative processing */
+  net_ntp_input(packet, 48, server, 123u); /* negative processing */
   ntp_put64(packet + 32, stamp(local + offset + 20000000));
   ntp_put64(packet + 40, stamp(local + offset + 30000000));
-  net_ntp_input(packet, 48, server ^ 1);
-  net_ntp_input(packet, 47, server);
+  net_ntp_input(packet, 48, server ^ 1, 123u);
+  net_ntp_input(packet, 47, server, 123u);
   packet[24] ^= 1;
-  net_ntp_input(packet, 48, server);
+  net_ntp_input(packet, 48, server, 123u);
   packet[24] ^= 1;
   assert(clock_sync_count() == count);
-  net_ntp_input(packet, 48, server);
+  net_ntp_input(packet, 48, server, 123u);
   assert(net_ntp_status() == 5 && clock_sync_count() == count + 1);
   assert(clock_last_offset_ns() == offset && clock_last_rtt_ns() == 40000000);
   assert(clock_last_sync_mono_ns() == mono);

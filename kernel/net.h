@@ -165,7 +165,7 @@ int    net_dns_kick(void);
 /* Started after net_init(); driven from net_tick(). Resolves the server via
  * DNS once, keeps the address cached, then re-syncs hourly. */
 void net_ntp_init(void);
-void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src);
+void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport);
 void net_ntp_tick(void);
 int  net_ntp_status(void); /* 0 off, 1 link, 2 dns, 3 sent, 4 waiting, 5 synced */
 UINT32 net_ntp_server(void);

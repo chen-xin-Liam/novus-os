@@ -859,7 +859,7 @@ void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
     return;
   }
   if (dport == NET_NTP_LOCAL_PORT) { /* reply from the SNTP server */
-    net_ntp_input(p + 8, ulen - 8u, src);
+    net_ntp_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
   (void)src;

@@ -38,6 +38,7 @@ static UINT64 g_deadline;
 static UINT64 g_next_sync;
 static UINT8  g_tries;
 static UINT8  g_resolved;
+static UINT8  g_unsynced; /* sent without a local wall anchor (see below) */
 static UINT64 g_tx;
 static UINT64 g_tx_mono;
 static INT64  g_tx_wall;
@@ -112,6 +113,26 @@ static void ntp_use_fallback(void) {
   kputs("[NTP] DNS unavailable, using 203.107.6.88\n");
 }
 
+/* NTP timestamp to Unix nanoseconds. The seconds field counts from 1900 in a
+ * 32-bit era, so a value is only meaningful once the era is chosen: the one
+ * that ends in 2036 covers every date this kernel accepts up to then, and a
+ * second one is added when the plain difference lands before 1970. Anything
+ * still outside the accepted epoch window is refused instead of being turned
+ * into a wild wall clock. */
+static INT64 ntp_to_unix_ns(UINT64 t) {
+  UINT64 sec = t >> 32;
+  UINT64 frac = (UINT32)t;
+  INT64  unix = (INT64)sec - (INT64)NTP_EPOCH_DIFF;
+
+  if (unix < CLOCK_EPOCH_MIN_SEC) {
+    unix += 4294967296LL;
+  }
+  if (unix < CLOCK_EPOCH_MIN_SEC || unix > CLOCK_EPOCH_MAX_SEC) {
+    return -1;
+  }
+  return unix * 1000000000LL + (INT64)((frac * 1000000000ULL) >> 32);
+}
+
 static int ntp_send_now(void) {
   UINT8 pkt[NTP_PKT_LEN];
   UINT64 local;
@@ -120,18 +141,29 @@ static int ntp_send_now(void) {
   g_tx_wall = clock_realtime_ns();
   local = (UINT64)g_tx_wall;
 
-  if (local == 0u || g_server == 0u) {
+  if (g_server == 0u) {
     return -1;
   }
   memset(pkt, 0, sizeof(pkt));
   pkt[0] = 0x23u; /* LI=0, VN=4, mode=3 (client) */
   pkt[1] = 4u;    /* poll interval hint */
-  g_tx = ((local / 1000000000u + NTP_EPOCH_DIFF) << 32) |
-         (((local % 1000000000u) << 32) / 1000000000u);
+  /* An unset clock (no RTC, or a CMOS read the kernel refused) used to end the
+   * request right here: without a local time there is no t1 to write, so the
+   * client never asked and the machine stayed at the epoch forever - exactly
+   * the machine that needed the network clock. The request still goes out with
+   * a zero transmit timestamp, and the reply is then applied against the
+   * server's own transmit time instead of an offset (see net_ntp_input). */
+  g_unsynced = (local == 0u) ? 1u : 0u;
+  g_tx = 0u;
+  if (!g_unsynced) {
+    g_tx = ((local / 1000000000u + NTP_EPOCH_DIFF) << 32) |
+           (((local % 1000000000u) << 32) / 1000000000u);
+  }
   ntp_put64(pkt + 40u, g_tx);
   return net_udp_send(g_server, NET_NTP_LOCAL_PORT, NTP_PORT, pkt,
                       (UINT32)sizeof(pkt));
 }
+
 
 void net_ntp_init(void) {
   g_state = ST_LINK;
@@ -260,13 +292,17 @@ void net_ntp_tick(void) {
   }
 }
 
-void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
+void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   UINT64 t2, t3, now, elapsed;
   INT64  receive, transmit, processing, rtt, delta, corrected, wall;
   UINT8  version;
   UINT8  stratum;
 
-  if (g_state != ST_WAIT || g_server == 0u || src != g_server) {
+  /* The reply has to come from UDP/123 on the server that was asked. Only the
+   * address used to be checked, so any UDP packet from that host - the port the
+   * sender happened to use - could stand in for the answer. */
+  if (g_state != ST_WAIT || g_server == 0u || src != g_server ||
+      sport != NTP_PORT) {
     return;
   }
   if (p == NULL || len < NTP_PKT_LEN || (p[0] & 0x07u) != 4u ||
@@ -286,14 +322,42 @@ void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   now = clock_monotonic_ns();
   elapsed = now - g_tx_mono;
   if (elapsed > 3000000000ULL) return;
+  t2 = ntp_get64(p + 32u);
+  t3 = ntp_get64(p + 40u);
+  if (t2 == 0u || t3 == 0u) return;
+
+  /* Sent without a local wall clock (no RTC or an unreadable one): there is no
+   * t1 to subtract, so the offset formula has nothing to stand on. Take the
+   * server's transmit time plus half the measured round trip instead - the
+   * error is the path asymmetry, which is what any first correction lives
+   * with. This is the only way such a machine ever leaves the epoch. */
+  if (g_unsynced) {
+    INT64 server;
+    INT64 rtt_first;
+
+    processing = ntp_diff_ns(t3, t2);
+    if (processing < 0 || processing > (INT64)elapsed) return;
+    rtt_first = (INT64)elapsed - processing;
+    server = ntp_to_unix_ns(t3);
+    if (server < 0) return;
+    corrected = server + rtt_first / 2;
+    if (corrected < 0) return;
+    if (clock_set_realtime_ns(corrected) != 0) return;
+    clock_ntp_discipline(0, rtt_first > 2147483647 ? 2147483647 : (INT32)rtt_first);
+    g_state = ST_DONE;
+    g_tries = 0u;
+    g_next_sync = sched_ticks() + 360000u; /* one hour at 10 ms/tick */
+    kputs("[NTP] clock set from server (no local clock), rtt ");
+    kputs_dec((UINT64)rtt_first);
+    kputs(" ns\n");
+    return;
+  }
+
   wall = g_tx_wall + (INT64)elapsed;
   /* Discard a sample straddling an administrative clock step. Allow a
    * millisecond for skew between the two local clock reads. */
   delta = clock_realtime_ns() - wall;
   if (delta < -1000000LL || delta > 1000000LL) return;
-  t2 = ntp_get64(p + 32u);
-  t3 = ntp_get64(p + 40u);
-  if (t2 == 0u || t3 == 0u) return;
 
   /* RFC 4330: t4 = t1 + elapsed. Subtract the server's processing time
    * from the RTT; reject impossible timestamps before applying a step. */
@@ -328,10 +392,11 @@ void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
 
 void net_ntp_init(void) {}
 void net_ntp_tick(void) {}
-void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
+void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   (void)p;
   (void)len;
   (void)src;
+  (void)sport;
 }
 int net_ntp_status(void) { return 0; }
 UINT32 net_ntp_server(void) { return 0u; }

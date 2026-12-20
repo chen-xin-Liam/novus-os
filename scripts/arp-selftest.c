@@ -60,7 +60,8 @@ void net_dns_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
   (void)p; (void)len; (void)src; (void)sport;
 }
 void net_dns_tick(void) {}
-void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src) {
+void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport) {
+  (void)sport;
   (void)p; (void)len; (void)src;
 }
 void net_ntp_tick(void) {}
