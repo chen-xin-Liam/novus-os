@@ -440,17 +440,177 @@ int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len) {
 }
 
 /*
- * IPv4 output does not queue a packet while neighbor resolution is pending.
+ * IPv4 input does not queue a packet while neighbor resolution is pending.
  * A cache miss emits ARP and returns a distinct retry result, so the caller
  * must decide whether and when to submit the original payload again.
- * Fragmentation is also absent: outbound payloads are bounded before framing.
+ * Fragmentation is also absent on the send side: outbound payloads are bounded
+ * before framing.
  */
+
+/* ---- IPv4 fragment reassembly ------------------------------------------ */
+
+/*
+ * A datagram that arrives in pieces used to be thrown away, and the *first*
+ * piece was not even recognised as a piece: its fragment offset is zero, so it
+ * passed the old "no fragment reassembly" test and went up the stack as a whole
+ * datagram whose checksum then failed (the transport header names the original
+ * length) or, with a zero checksum, parsed garbage. Either way a reply larger
+ * than one link MTU never arrived: a tunnel or PPPoE link with a 1400-byte MTU
+ * silently ate every large DNS answer and every full-size HTTPS record.
+ *
+ * One reassembly context is enough for this stack: it carries one TCP
+ * connection and one DNS query at a time, and fragments from a second source
+ * are rare enough that dropping the older context is honest. The buffer is
+ * bounded, the fragment list is a bitmap of 8-byte units (the unit IPv4
+ * fragments are cut on), and an overlap discards the whole datagram as RFC
+ * 5722 requires - letting overlapping pieces overwrite each other is how the
+ * fragment-overlap attacks work.
+ */
+#define NET_FRAG_CAP   2048u
+#define NET_FRAG_UNITS (NET_FRAG_CAP / 8u)
+/* 3 s at 100 Hz. A lost tail must not hold the slot while a later datagram
+ * from the same peer waits behind it. */
+#define NET_FRAG_TTL   300u
+
+static UINT8  g_frag_buf[NET_FRAG_CAP];
+static UINT8  g_frag_have[NET_FRAG_UNITS];
+static UINT32 g_frag_src;
+static UINT32 g_frag_id;
+static UINT32 g_frag_total;    /* 0 until the fragment with MF clear arrives */
+static UINT32 g_frag_units;    /* units present, for the completion test */
+static UINT32 g_frag_deadline;
+static UINT8  g_frag_proto;
+static UINT8  g_frag_active;
+static UINT32 g_frag_assembled;
+static UINT32 g_frag_dropped;
+static UINT32 g_frag_overlap;
+
+void net_frag_stats(UINT32 *assembled, UINT32 *dropped, UINT32 *overlap) {
+  if (assembled != (UINT32 *)0) *assembled = g_frag_assembled;
+  if (dropped != (UINT32 *)0) *dropped = g_frag_dropped;
+  if (overlap != (UINT32 *)0) *overlap = g_frag_overlap;
+}
+
+static void frag_clear(void) {
+  UINT32 i;
+
+  g_frag_active = 0u;
+  g_frag_total = 0u;
+  g_frag_units = 0u;
+  g_frag_id = 0u;
+  g_frag_src = 0u;
+  g_frag_proto = 0u;
+  for (i = 0; i < NET_FRAG_UNITS; i++) {
+    g_frag_have[i] = 0u;
+  }
+}
+
+void net_frag_tick(void) {
+  if (g_frag_active != 0u && sched_ticks() > g_frag_deadline) {
+    g_frag_dropped++;
+    kputs("[IP] fragment reassembly expired\n");
+    frag_clear();
+  }
+}
+
+static void net_dispatch_ip(UINT8 proto, const UINT8 *payload, UINT32 plen,
+                            UINT32 src) {
+  switch (proto) {
+  case IP_ICMP:
+    net_icmp_input(payload, plen, src);
+    break;
+  case IP_UDP:
+    net_udp_input(payload, plen, src);
+    break;
+  case IP_TCP:
+    net_tcp_input(payload, plen, src);
+    break;
+  default:
+    break;
+  }
+}
+
+static void frag_input(UINT32 src, UINT8 proto, UINT32 id, UINT32 off,
+                       int more, const UINT8 *payload, UINT32 plen) {
+  UINT32 first;
+  UINT32 units;
+  UINT32 i;
+
+  /* A non-last fragment carries a whole number of 8-byte units; anything else
+   * cannot be placed and is a malformed piece, not a piece to guess about. */
+  if (off > NET_FRAG_CAP || plen == 0u || off + plen > NET_FRAG_CAP ||
+      (more != 0 && (plen & 7u) != 0u)) {
+    if (g_frag_active != 0u && g_frag_src == src && g_frag_id == id) {
+      frag_clear();
+    }
+    g_frag_dropped++;
+    kputs("[IP] bad fragment dropped\n");
+    return;
+  }
+  if (g_frag_active != 0u &&
+      (g_frag_src != src || g_frag_id != id || g_frag_proto != proto)) {
+    /* One context: the older datagram gives way and is counted as lost. */
+    g_frag_dropped++;
+    frag_clear();
+  }
+  if (g_frag_active == 0u) {
+    frag_clear();
+    g_frag_src = src;
+    g_frag_id = id;
+    g_frag_proto = proto;
+    g_frag_active = 1u;
+    g_frag_deadline = sched_ticks() + NET_FRAG_TTL;
+  }
+  first = off / 8u;
+  units = plen / 8u;
+  /* A trailing partial unit only exists in the last fragment, whose length need
+   * not be a multiple of 8; count it so completion works for both. */
+  if ((plen & 7u) != 0u) {
+    units++;
+  }
+  if (first + units > NET_FRAG_UNITS) {
+    frag_clear();
+    g_frag_dropped++;
+    kputs("[IP] fragment beyond the buffer\n");
+    return;
+  }
+  for (i = 0; i < units; i++) {
+    if (g_frag_have[first + i] != 0u) {
+      /* RFC 5722: overlapping fragments (a retransmitted piece included)
+       * discard the whole datagram. */
+      frag_clear();
+      g_frag_overlap++;
+      kputs("[IP] overlapping fragment, datagram dropped\n");
+      return;
+    }
+  }
+  for (i = 0; i < plen; i++) {
+    g_frag_buf[off + i] = payload[i];
+  }
+  for (i = 0; i < units; i++) {
+    g_frag_have[first + i] = 1u;
+  }
+  g_frag_units += units;
+  if (more == 0) {
+    g_frag_total = off + plen;
+  }
+  if (g_frag_total != 0u && g_frag_units >= (g_frag_total + 7u) / 8u) {
+    UINT32 total = g_frag_total;
+
+    /* The units cover the datagram; the tail unit of a short last fragment
+     * counted as a whole one, so the byte count is the authority. */
+    frag_clear();
+    g_frag_assembled++;
+    net_dispatch_ip(proto, g_frag_buf, total, src);
+  }
+}
 
 void net_ip_input(const UINT8 *p, UINT32 len) {
   UINT32 ihl;
   UINT32 src;
   UINT32 dst;
   UINT16 c;
+  UINT16 frag;
   UINT8  proto;
   const UINT8 *payload;
   UINT32 plen;
@@ -465,9 +625,6 @@ void net_ip_input(const UINT8 *p, UINT32 len) {
   c = csum(p, ihl);
   if (c != 0u) {
     return;
-  }
-  if ((get16(p + 6) & 0x1FFFu) != 0u) {
-    return; /* no fragment reassembly */
   }
   dst = ip_from_wire(p + 16);
   if (dst != g_cfg.ip && dst != 0xFFFFFFFFu) {
@@ -484,19 +641,14 @@ void net_ip_input(const UINT8 *p, UINT32 len) {
   if (plen > len - ihl) {
     plen = len - ihl;
   }
-  switch (proto) {
-  case IP_ICMP:
-    net_icmp_input(payload, plen, src);
-    break;
-  case IP_UDP:
-    net_udp_input(payload, plen, src);
-    break;
-  case IP_TCP:
-    net_tcp_input(payload, plen, src);
-    break;
-  default:
-    break;
+  frag = get16(p + 6);
+  if ((frag & 0x3FFFu) != 0u) {
+    /* Either a nonzero fragment offset or MF set: this is a piece. */
+    frag_input(src, proto, get16(p + 4), (UINT32)(frag & 0x1FFFu) * 8u,
+               (frag & 0x2000u) != 0u, payload, plen);
+    return;
   }
+  net_dispatch_ip(proto, payload, plen, src);
 }
 
 /* ---- ICMP: echo, which is what "ping" needs --------------------------- */
@@ -756,6 +908,7 @@ void net_tick(void) {
     }
   }
   net_arp_tick();
+  net_frag_tick();
   net_dhcp_tick();
   net_icmp_tick();
   net_tcp_tick();
@@ -905,6 +1058,12 @@ void net_dhcp_release(void) {}
 void net_tcp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void net_tcp_tick(void) {}
 void net_ip_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
+void net_frag_tick(void) {}
+void net_frag_stats(UINT32 *a, UINT32 *d, UINT32 *o) {
+  if (a != (UINT32 *)0) *a = 0u;
+  if (d != (UINT32 *)0) *d = 0u;
+  if (o != (UINT32 *)0) *o = 0u;
+}
 int net_udp_send(UINT32 d, UINT16 s, UINT16 p, const UINT8 *b, UINT32 l) { (void)d; (void)s; (void)p; (void)b; (void)l; return -1; }
 void net_register(netdev_t *d) { (void)d; }
 int net_e1000_probe(void) { return -1; }

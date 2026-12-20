@@ -315,6 +315,12 @@ OPTIONAL_SHELL = (
     # decides how many bytes a parser sees, and what we send carries a real
     # checksum instead of "not computed".
     "udp-selftest.sh",
+    # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
+    # order, with the byte count as the completion test) instead of having its
+    # tail dropped and its head handed up as a whole datagram whose transport
+    # checksum could not match. Overlaps discard the datagram (RFC 5722), a
+    # ragged non-last piece is refused, and a lost tail expires after 3 s.
+    "net-frag-selftest.sh",
     "p256-ecdh-selftest.sh",
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",

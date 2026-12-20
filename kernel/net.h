@@ -206,6 +206,13 @@ void net_arp_tick(void);
 void net_icmp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void net_icmp_tick(void);
 void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src);
+/* Receive accounting for the IPv4 fragment path: datagrams reassembled and
+ * handed up, fragments (or whole datagrams) refused, and datagrams dropped for
+ * an overlap. See net_frag_input() in net.c. */
+void net_frag_stats(UINT32 *assembled, UINT32 *dropped, UINT32 *overlap);
+/* Drop a reassembly in flight whose last fragment never came. Called from
+ * net_tick so a lost tail does not keep the one slot busy forever. */
+void net_frag_tick(void);
 /* Receive accounting for the UDP path: datagrams dispatched to a parser, ones
  * whose header length did not match the segment, and ones whose checksum did
  * not verify. A zero checksum means "not computed" and is accepted, so these
