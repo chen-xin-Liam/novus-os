@@ -2209,7 +2209,19 @@ pub extern "C" fn _start() -> ! {
                             _ => st.refresh(sys_port),
                         },
                         Hit::Cmd(i) => match i {
-                            0 => st.new_folder_begin(),
+                            0 => {
+                                /* 命令条上这个按钮写的是「新建」，但以前点它只会
+                                 * 建文件夹——想建一个空文件必须去右键菜单里找。
+                                 * 双击出来的空目录、要放一个说明文件的场景，用户
+                                 * 在工具栏上点「新建」十次也建不出文件。改成弹一层
+                                 * 小菜单，两种都摆在明面上。 */
+                                let (bx, by, _bw, bh) = cmd_rect(0);
+                                st.menu.set(&[
+                                    ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                                    ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
+                                ]);
+                                st.menu.open(bx as i32, (by + bh + 2) as i32, ui::cw(), ui::ch());
+                            }
                             1 => st.copy_selected(true),
                             2 => st.copy_selected(false),
                             3 => st.paste(sys_port),
