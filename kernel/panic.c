@@ -9,6 +9,7 @@
 
 #include "kernel.h"
 #include "panic.h"
+#include "debug_dump.h"
 #include "msr.h"
 #include "klog.h"
 #include "../graphics/nd.h"
@@ -50,6 +51,7 @@ void kpanic(const char *code, const char *detail) {
   }
   klog_emit(KLOG_EMERG, "[HALT] panic");
   klog_emit(KLOG_EMERG, codes[i].line);
+  debug_dump_panic(codes[i].code, detail);
 
   /* A panic before display initialization has only the log record. */
   nd_bsod(codes[i].code, 0);

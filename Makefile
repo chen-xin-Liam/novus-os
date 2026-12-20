@@ -100,6 +100,10 @@ MEM ?= 4G
 # the serial console) for end-to-end verification against a local updatesrv.
 E2E ?= 0
 
+# DEBUG=1 produces a diagnostic image: verbose console plus crash dumps on a
+# FAT32 volume named DEBUG_FAT32. Release builds leave dump code out entirely.
+DEBUG ?= 0
+
 # Late PAT reprogramming is an optional speed-up. On some firmware the
 # CR4.PAT write / framebuffer invalidation path stops the boot before the
 # kernel stage, so keep it opt-in; pass PATLATE=1 to try it on known-good
@@ -147,6 +151,7 @@ SRC := arch/x86_64/boot/main.c \
         kernel/power.c \
     kernel/trap.c \
     kernel/bsod.c \
+    kernel/debug_dump.c \
     kernel/session.c \
     kernel/con.c \
     kernel/boot_menu.c \
@@ -354,7 +359,8 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(NOVUS_CFG_WIN32)),1,0) \
           -DCONFIG_NOVUS_APPS=$(if $(filter y,$(NOVUS_CFG_APPS)),1,0) \
           -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
-          -DCONFIG_NOVUS_LOG_DEBUG=$(if $(filter y 1,$(CONFIG_NOVUS_LOG_DEBUG) $(E2E)),1,0) \
+          -DCONFIG_NOVUS_LOG_DEBUG=$(if $(filter y 1,$(CONFIG_NOVUS_LOG_DEBUG) $(E2E) $(DEBUG)),1,0) \
+          -DNOVUS_DEBUG_DUMP=$(if $(filter 1,$(DEBUG)),1,$(if $(filter y,$(CONFIG_NOVUS_DEBUG_DUMP)),1,0)) \
           -DCONFIG_NOVUS_KLOG_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_KLOG_SELFTEST)),1,0) \
           -DCONFIG_NOVUS_FILEIO_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),1,0) \
           -DNOVUS_HTTPS_E2E_PROBE=$(E2E) \
@@ -460,9 +466,13 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all core run clean banner
+.PHONY: all core debug run clean banner
 
 all: banner out/NOVUS.EFI
+
+# Diagnostic image: verbose console plus crash dumps on DEBUG_FAT32.
+debug:
+	$(MAKE) DEBUG=1 all
 
 # Bootable core image: keep arch/kernel/fs/security and drop the optional
 # user-facing layers. The switches are passed to a sub-make so every derived

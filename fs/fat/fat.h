@@ -80,6 +80,12 @@ int    fat_readdir(fat_fs_t *fs, UINT32 dir, vfs_readdir_cb cb, void *arg);
 INT64  fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len);
 int    fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);
 
+/* Debug-only low-level helpers. They are deliberately not part of the VFS
+ * adapter: the mounted volume stays read-only for ordinary file calls. */
+int    fat_volume_label(fat_fs_t *fs, char out[12]);
+int    fat_write_file(fat_fs_t *fs, const char *name, const void *data,
+                      UINT32 len);
+
 /* Fill a caller-owned vfs_fs_t view (one per mounted volume). */
 void   fat_vfs_init(vfs_fs_t *view, fat_fs_t *fs);
 

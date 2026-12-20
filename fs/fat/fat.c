@@ -717,3 +717,396 @@ INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   fs->cur_clus = clus;
   return (INT64)done;
 }
+
+/* ------------------------------------------------------------------ */
+/* Debug-only FAT32 writer.                                            */
+/*                                                                    */
+/* The VFS adapter above stays read-only. These helpers exist so a     */
+/* debug image can put a crash bundle on a specifically labelled FAT32  */
+/* volume without going through NovusFS or the allocator. Everything   */
+/* uses caller-owned static buffers and whole-block read-modify-write   */
+/* transfers, which is also safe on 4Kn media.                          */
+/* ------------------------------------------------------------------ */
+
+static UINT8 g_fat_wr_sec[512];
+static UINT8 g_fat_wr_fat[512];
+static UINT8 g_fat_wr_zero[512];
+
+static int dev_write_bytes(fat_fs_t *fs, UINT64 byte_off, const void *src,
+                           UINTN len) {
+  const UINT8 *in = (const UINT8 *)src;
+  UINT32 block_bytes = fs->spb * 512u;
+
+  while (len > 0u) {
+    UINT64 sec = byte_off / 512u;
+    UINT64 aligned = sec & ~((UINT64)fs->spb - 1u);
+    UINTN inner = (UINTN)(byte_off - aligned * 512u);
+    UINTN avail = block_bytes - inner;
+    UINTN chunk = (len < avail) ? len : avail;
+
+    if (blkdev_read(fs->dev, aligned, fs->spb, fs->bounce) != 0) {
+      return -1;
+    }
+    memcpy(fs->bounce + inner, in, chunk);
+    if (blkdev_write(fs->dev, aligned, fs->spb, fs->bounce) != 0) {
+      return -1;
+    }
+    byte_off += chunk;
+    in += chunk;
+    len -= chunk;
+  }
+  return 0;
+}
+
+/* Read the volume label from the root directory. FAT keeps it in an 8.3
+ * entry with attribute 0x08; FAT32 roots are a cluster chain, FAT12/16
+ * roots are a fixed sector range. */
+int fat_volume_label(fat_fs_t *fs, char out[12]) {
+  UINT64 base;
+  UINT32 i;
+
+  if (fs == NULL || !fs->mounted || out == NULL) {
+    return -1;
+  }
+  memset(out, 0, 12u);
+  if (fs->fat_type == 32u) {
+    if (chain_done(fs, fs->root_cluster) != 0) {
+      return -1;
+    }
+    base = cluster_offset(fs, fs->root_cluster);
+  } else {
+    base = (UINT64)fs->root_dir_start * 512u;
+  }
+  if (dev_read_bytes(fs, base, g_fat_wr_sec, sizeof(g_fat_wr_sec)) != 0) {
+    return -1;
+  }
+  for (i = 0u; i < 16u; i++) {
+    const UINT8 *e = g_fat_wr_sec + i * 32u;
+    UINT32 n = 0u;
+    UINT32 j;
+
+    if (e[0] == 0x00u) {
+      return -1;
+    }
+    if (e[0] == 0xE5u || (e[11] & 0x08u) == 0u) {
+      continue;
+    }
+    for (j = 0u; j < 11u; j++) {
+      UINT8 c = e[j];
+
+      if (c == 0x05u) {
+        c = 0xE5u;
+      }
+      if (c != 0x20u) {
+        out[n++] = (char)c;
+      }
+    }
+    out[n] = '\0';
+    return 0;
+  }
+  return -1;
+}
+
+static int fat32_entry_set(fat_fs_t *fs, UINT32 clus, UINT32 value) {
+  UINT8 b[4];
+  UINT32 copy;
+  UINT32 old;
+
+  if (clus < 2u || clus >= fs->max_cluster) {
+    return -1;
+  }
+  for (copy = 0u; copy < fs->num_fats; copy++) {
+    UINT64 off = (UINT64)(fs->fat_start + copy * fs->fat_size) * 512u +
+                 (UINT64)clus * 4u;
+
+    if (dev_read_bytes(fs, off, b, sizeof(b)) != 0) {
+      return -1;
+    }
+    old = le32(b);
+    value = (old & 0xF0000000u) | (value & 0x0FFFFFFFu);
+    b[0] = (UINT8)(value & 0xFFu);
+    b[1] = (UINT8)((value >> 8) & 0xFFu);
+    b[2] = (UINT8)((value >> 16) & 0xFFu);
+    b[3] = (UINT8)((value >> 24) & 0x0Fu);
+    if (dev_write_bytes(fs, off, b, sizeof(b)) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int fat32_cluster_alloc(fat_fs_t *fs, UINT32 *out) {
+  UINT32 sec;
+
+  if (out == NULL || fs->fat_size == 0u) {
+    return -1;
+  }
+  for (sec = 0u; sec < fs->fat_size; sec++) {
+    UINT32 i;
+
+    if (dev_read_bytes(fs, (UINT64)(fs->fat_start + sec) * 512u,
+                       g_fat_wr_fat, sizeof(g_fat_wr_fat)) != 0) {
+      return -1;
+    }
+    for (i = 0u; i < 128u; i++) {
+      UINT32 clus = sec * 128u + i;
+
+      if (clus < 2u || clus >= fs->max_cluster) {
+        continue;
+      }
+      if (le32(g_fat_wr_fat + i * 4u) != 0u) {
+        continue;
+      }
+      if (fat32_entry_set(fs, clus, fs->eoc) != 0) {
+        return -1;
+      }
+      *out = clus;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int fat32_chain_free(fat_fs_t *fs, UINT32 clus) {
+  UINT32 guard = fs->cluster_count;
+
+  while (clus >= 2u && clus < fs->eoc && clus < fs->max_cluster &&
+         guard != 0u) {
+    UINT32 next = fat_next(fs, clus);
+
+    guard--;
+    if (fat32_entry_set(fs, clus, 0u) != 0) {
+      return -1;
+    }
+    if (next == clus) {
+      break;
+    }
+    clus = next;
+  }
+  return 0;
+}
+
+/* Encode a 8.3 name. The crash bundle uses fixed ASCII names, so no code
+ * page translation is needed here. */
+static int fat_encode_83(const char *name, UINT8 out[11]) {
+  UINT32 i = 0u;
+  UINT32 base = 0u;
+  UINT32 ext = 0u;
+  int in_ext = 0;
+
+  if (name == NULL || out == NULL || name[0] == '\0') {
+    return -1;
+  }
+  memset(out, ' ', 11u);
+  for (; name[i] != '\0'; i++) {
+    UINT8 c = (UINT8)name[i];
+
+    if (c == '.') {
+      if (in_ext != 0 || base == 0u) {
+        return -1;
+      }
+      in_ext = 1;
+      continue;
+    }
+    if (c >= 'a' && c <= 'z') {
+      c = (UINT8)(c - 'a' + 'A');
+    }
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+          c == '-' || c == '$' || c == '~' || c == '!' || c == '#' ||
+          c == '%' || c == '&' || c == '@' || c == '^' || c == '{' ||
+          c == '}')) {
+      return -1;
+    }
+    if (in_ext != 0) {
+      if (ext >= 3u) {
+        return -1;
+      }
+      out[8u + ext++] = c;
+    } else {
+      if (base >= 8u) {
+        return -1;
+      }
+      out[base++] = c;
+    }
+  }
+  return (base == 0u) ? -1 : 0;
+}
+
+/* Create or replace one file in the FAT32 root directory. The caller must
+ * mount a writable FAT32 volume first. */
+int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
+                   UINT32 len) {
+  UINT8 name83[11];
+  UINT64 entry_off = 0u;
+  UINT64 free_off = 0u;
+  UINT32 old_clus = 0u;
+  UINT32 first = 0u;
+  UINT32 prev = 0u;
+  UINT32 clus;
+  UINT32 guard;
+  UINT32 bytes_per_clus;
+  UINT32 need;
+  UINT32 written;
+  UINT32 remain;
+  const UINT8 *src = (const UINT8 *)data;
+  int found = 0;
+  int have_free = 0;
+  int stop = 0;
+  UINT8 dir_entry[32];
+
+  if (fs == NULL || !fs->mounted || fs->fat_type != 32u ||
+      data == NULL || fat_encode_83(name, name83) != 0) {
+    return -1;
+  }
+
+  /* Locate an existing entry and the first free slot in one root walk. */
+  clus = fs->root_cluster;
+  guard = fs->cluster_count;
+  while (stop == 0 && guard != 0u && chain_done(fs, clus) == 0) {
+    UINT32 s;
+
+    guard--;
+    for (s = 0u; s < fs->sec_per_clus && stop == 0; s++) {
+      UINT64 sec_off = cluster_offset(fs, clus) + (UINT64)s * 512u;
+      UINT32 i;
+
+      if (dev_read_bytes(fs, sec_off, g_fat_wr_sec,
+                         sizeof(g_fat_wr_sec)) != 0) {
+        return -1;
+      }
+      for (i = 0u; i < 16u; i++) {
+        const UINT8 *e = g_fat_wr_sec + i * 32u;
+        UINT64 at = sec_off + (UINT64)i * 32u;
+
+        if (e[0] == 0x00u) {
+          if (have_free == 0) {
+            free_off = at;
+            have_free = 1;
+          }
+          stop = 1;
+          break;
+        }
+        if (e[0] == 0xE5u) {
+          if (have_free == 0) {
+            free_off = at;
+            have_free = 1;
+          }
+          continue;
+        }
+        if ((e[11] & 0x08u) != 0u || e[0] == '.') {
+          continue;
+        }
+        if (memcmp(e, name83, sizeof(name83)) == 0) {
+          found = 1;
+          entry_off = at;
+          old_clus = (UINT32)le16(e + 26) |
+                     ((UINT32)le16(e + 20) << 16);
+        }
+      }
+    }
+    clus = fat_next(fs, clus);
+  }
+
+  if (found == 0 && have_free == 0) {
+    /* The root directory has no free slot: extend its chain by one cluster. */
+    UINT32 last = fs->root_cluster;
+    UINT32 fresh;
+
+    guard = fs->cluster_count;
+    while (guard != 0u) {
+      UINT32 next = fat_next(fs, last);
+
+      guard--;
+      if (chain_done(fs, next) != 0) {
+        break;
+      }
+      last = next;
+    }
+    if (fat32_cluster_alloc(fs, &fresh) != 0 ||
+        fat32_entry_set(fs, last, fresh) != 0) {
+      return -1;
+    }
+    {
+      UINT32 z;
+
+      for (z = 0u; z < fs->sec_per_clus; z++) {
+        if (dev_write_bytes(fs, cluster_offset(fs, fresh) + (UINT64)z * 512u,
+                            g_fat_wr_zero, sizeof(g_fat_wr_zero)) != 0) {
+          return -1;
+        }
+      }
+    }
+    free_off = cluster_offset(fs, fresh);
+    have_free = 1;
+  }
+  entry_off = (found != 0) ? entry_off : free_off;
+
+  if (found != 0 && old_clus >= 2u && fat32_chain_free(fs, old_clus) != 0) {
+    return -1;
+  }
+
+  bytes_per_clus = fs->sec_per_clus * 512u;
+  need = (len + bytes_per_clus - 1u) / bytes_per_clus;
+  for (written = 0u; written < need; written++) {
+    UINT32 next;
+
+    if (fat32_cluster_alloc(fs, &next) != 0) {
+      return -1;
+    }
+    if (first == 0u) {
+      first = next;
+    } else if (fat32_entry_set(fs, prev, next) != 0) {
+      return -1;
+    }
+    prev = next;
+  }
+
+  clus = first;
+  remain = len;
+  guard = fs->cluster_count;
+  while (remain > 0u && guard != 0u && chain_done(fs, clus) == 0) {
+    UINT32 s;
+
+    guard--;
+    for (s = 0u; s < fs->sec_per_clus && remain > 0u; s++) {
+      UINT64 at = cluster_offset(fs, clus) + (UINT64)s * 512u;
+      UINTN chunk = (remain > 512u) ? 512u : (UINTN)remain;
+
+      if (chunk == 512u) {
+        if (dev_write_bytes(fs, at, src, chunk) != 0) {
+          return -1;
+        }
+      } else {
+        memset(g_fat_wr_zero, 0, sizeof(g_fat_wr_zero));
+        memcpy(g_fat_wr_zero, src, chunk);
+        if (dev_write_bytes(fs, at, g_fat_wr_zero,
+                            sizeof(g_fat_wr_zero)) != 0) {
+          return -1;
+        }
+      }
+      src += chunk;
+      remain -= chunk;
+    }
+    clus = fat_next(fs, clus);
+  }
+  if (remain != 0u) {
+    return -1;
+  }
+
+  memset(dir_entry, 0, sizeof(dir_entry));
+  memcpy(dir_entry, name83, sizeof(name83));
+  dir_entry[11] = 0x20u;
+  dir_entry[20] = (UINT8)((first & 0xFFFF0000u) >> 16);
+  dir_entry[21] = (UINT8)((first & 0xFF000000u) >> 24);
+  dir_entry[26] = (UINT8)(first & 0xFFu);
+  dir_entry[27] = (UINT8)((first >> 8) & 0xFFu);
+  dir_entry[28] = (UINT8)(len & 0xFFu);
+  dir_entry[29] = (UINT8)((len >> 8) & 0xFFu);
+  dir_entry[30] = (UINT8)((len >> 16) & 0xFFu);
+  dir_entry[31] = (UINT8)((len >> 24) & 0xFFu);
+  if (dev_write_bytes(fs, entry_off, dir_entry, sizeof(dir_entry)) != 0) {
+    return -1;
+  }
+  (void)blkdev_flush(fs->dev);
+  return 0;
+}
