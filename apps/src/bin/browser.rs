@@ -2721,7 +2721,12 @@ fn load_resources(base: &str) {
                 if body_at + body_len > got { break; }
                 let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
                 if kind == 1 {
-                    parse_css(&buf[body_at..body_at + body_len]);
+                    /* 外链样式表同样要先摘注释（与内联 <style> 同一条理由：
+                     * 注释里的 `}` 会让块提前结束、注释里的 `;` 会切碎声明）。
+                     * 正文就在 buf 里，就地压掉，再交给 parse_css()。 */
+                    let kept = html_css_decl::strip_comments_in_place(
+                        &mut buf[body_at..body_at + body_len]);
+                    parse_css(&buf[body_at..body_at + kept]);
                 } else if kind == 2 {
                     js_append(&buf[body_at..body_at + body_len]);
                 }
@@ -3248,7 +3253,19 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * complete style sheet before laying it out. */
     let _ = strip_html(body, &mut t, false);
     load_resources(final_url);
-    unsafe { parse_css(&CSS_SRC[..*core::ptr::addr_of!(CSS_LEN)]); }
+    /* 注释要在解析之前摘掉：`parse_css()` 只在规则之间跳注释，进了
+     * `{ … }` 之后正文是按 `;` 切的，`/* 说明 */ text-align:center` 会
+     * 变成一个属性名叫 `/* 说明 */ text-align` 的声明被整条丢掉；注释里的
+     * `}` 还会让块提前结束。CSS Syntax 里注释就是空白，摘掉不影响别的语义。
+     * `<style>` 已经全部收进 CSS_SRC，所以跨块的半个注释在这里也已完整。 */
+    unsafe {
+        let len = *core::ptr::addr_of!(CSS_LEN);
+        let p = core::ptr::addr_of_mut!(CSS_SRC).cast::<u8>();
+        let s = core::slice::from_raw_parts_mut(p, len);
+        let kept = html_css_decl::strip_comments_in_place(s);
+        let s = core::slice::from_raw_parts(p as *const u8, kept);
+        parse_css(s);
+    }
     let tl = strip_html(body, &mut t, true);
     unsafe { *core::ptr::addr_of_mut!(PAGE_TLEN) = tl; }
     run_js(w, p);
