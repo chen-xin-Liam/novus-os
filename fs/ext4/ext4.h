@@ -226,6 +226,10 @@ int    ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name);
  * a directory replacing a name) or cannot be written. */
 int    ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
                    UINT32 newdir, const char *newname);
+/* Give `ino` a second name, `name`, in `dir_ino`. Returns 0 on success and -1
+ * when the format forbids it (a directory, a saturated link count), the name
+ * is already taken, or the entry cannot be written. */
+int    ext4_link(ext4_fs_t *fs, UINT32 ino, UINT32 dir_ino, const char *name);
 
 /* Metadata of one inode: size and the file type in the POSIX mode bits. */
 int    ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);

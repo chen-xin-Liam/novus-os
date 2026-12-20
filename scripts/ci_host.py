@@ -41,6 +41,12 @@ OPTIONAL_SHELL = (
     # released inode kept i_dtime = 0. The stamps are read straight out of the
     # image, then e2fsck judges the volume.
     "ext4-times-selftest.sh",
+    # No hard links at all: vfs_ext4.c left the dispatch layer's link hook NULL,
+    # so `ln`, `cp -l` and every "write a temp, link it into place" updater got
+    # VFS_RENAME_NOSYS on ext4 while working on NovusFS. The link count is read
+    # off the image, duplicates and directory sources must be refused, and a
+    # name past EXT4_NAME_MAX must be rejected instead of clamped to 255 bytes.
+    "ext4-link-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
