@@ -10,6 +10,7 @@
 #define NOVUS_EXT4_INT_H
 
 #include "ext4.h"
+#include "ext4_le.h"
 
 /* Read or write one block of the volume. */
 int ext4_blk_read(ext4_fs_t *fs, UINT64 blk, void *buf);
@@ -27,6 +28,62 @@ int ext4_group_update(ext4_fs_t *fs, UINT32 g);
 
 /* The block that holds the inode table entry of `ino`. */
 UINT64 ext4_inode_block(const ext4_fs_t *fs, UINT32 ino);
+
+/* Inode timestamps. The driver used to leave i_atime/i_ctime/i_mtime/i_dtime
+ * at zero, so every file it created read back as 1970-01-01 on any other OS
+ * that mounted the volume, and a released inode could not be told from one
+ * whose delete was half done. ext4_now() is the driver's one wall clock: the
+ * kernel's rtc_unix() (0 before the clock is set means "do not stamp"), which
+ * the host tests link their own version of, hence the weak reference.
+ *
+ * These live in the header because a test that links dir.c alone must not have
+ * to pull inode.c in for two functions. */
+extern UINT64 rtc_unix(void) __attribute__((weak));
+
+static inline UINT32 ext4_now(void) {
+  UINT64 (*clock_fn)(void) = rtc_unix;
+
+  if (clock_fn == (UINT64 (*)(void))0) {
+    return 0u;
+  }
+  return (UINT32)(clock_fn() & 0xFFFFFFFFull);
+}
+
+/* ctime and mtime for a caller that has an inode in hand. A volume with no
+ * clock keeps whatever it had instead of claiming 1970. */
+static inline void ext4_stamp_modify(ext4_inode_t *in) {
+  UINT32 now;
+
+  if (in == (ext4_inode_t *)0) {
+    return;
+  }
+  now = ext4_now();
+  if (now == 0u) {
+    return;
+  }
+  in->ctime = now;
+  in->mtime = now;
+}
+
+/* Drop every data block reference from an inode record. An inode that carries
+ * the extents flag must keep a valid, zero-entry extent header: zeroing i_block
+ * outright leaves the flag saying "this record holds an extent tree" above 60
+ * bytes of zeros, which is what e2fsck reports as "corrupt extent header" and
+ * what a real kernel refuses to walk. A volume without the extents feature
+ * (an ext2/ext3 inode) gets the plain zeroed block map. */
+static inline void ext4_inode_blocks_reset(ext4_inode_t *in) {
+  UINT32 i;
+
+  for (i = 0u; i < (UINT32)sizeof(in->i_block); i++) {
+    in->i_block[i] = 0u;
+  }
+  if ((in->flags & EXT4_INODE_FLAG_EXTENTS) != 0u) {
+    ext4_wr16(in->i_block + 0, EXT4_EXTENT_MAGIC);
+    ext4_wr16(in->i_block + 2, 0); /* zero extents */
+    ext4_wr16(in->i_block + 4, 4); /* room for four */
+    ext4_wr16(in->i_block + 6, 0); /* depth: a leaf */
+  }
+}
 
 /* Map one logical block of `in` to a physical one. Returns 1 when the block
  * is mapped, 0 when it is a hole and -1 on error. */

@@ -36,6 +36,11 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # Every inode this driver wrote carried i_atime/i_ctime/i_mtime = 0, so a
+    # file Novus OS created read back as 1970-01-01 on any other OS, and a
+    # released inode kept i_dtime = 0. The stamps are read straight out of the
+    # image, then e2fsck judges the volume.
+    "ext4-times-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",

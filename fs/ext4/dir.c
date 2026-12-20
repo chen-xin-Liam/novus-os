@@ -858,6 +858,14 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.links = 1;
   in.size = 0;
   in.extra_isize = 32;
+  /* A new inode starts with all three times at "now". Without this every file
+   * this driver created carried i_atime/i_ctime/i_mtime = 0 on the medium, so
+   * any other OS that mounted the volume dated it 1970-01-01 - and a tar, make
+   * or rsync run against that volume saw every file as older than everything. */
+  in.atime = ext4_now();
+  in.ctime = in.atime;
+  in.mtime = in.atime;
+  in.dtime = 0;
   /* Only a volume that has the extents feature may hold an extent tree: on an
    * ext2/ext3 volume the inode is a classic block map and starts with no
    * pointers at all, and an extent header written there is an inode the rest of
@@ -928,6 +936,10 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.links = 2;
   in.size = fs->block_size;
   in.blocks = fs->block_size / 512u;
+  in.atime = ext4_now();
+  in.ctime = in.atime;
+  in.mtime = in.atime;
+  in.dtime = 0;
   if (ext4_extents_on(fs) != 0) {
     in.flags = EXT4_INODE_FLAG_EXTENTS;
     memset(eb, 0, sizeof(eb));
@@ -978,6 +990,10 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       return 0;
     }
     parent.links++;
+    /* A subdirectory is a new name in the parent, so the parent's mtime and
+     * ctime move with it. The inode is being rewritten for the link count
+     * anyway, which is why this costs nothing extra. */
+    ext4_stamp_modify(&parent);
     if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
       kputs("[EXT4] mkdir: parent link count update failed\n");
       (void)ext4_free_block(fs, blk);
@@ -1177,6 +1193,11 @@ static int inode_cleared_after_truncate(const ext4_inode_t *in) {
   if (in->size != 0u || in->blocks != 0u) {
     return 0;
   }
+  /* An inode with the extents flag keeps a zero-entry header where the block
+   * map would be; that header is "no blocks", not a leftover pointer. */
+  if (ext4_rd16(in->i_block) == EXT4_EXTENT_MAGIC) {
+    return ext4_rd16(in->i_block + 2) == 0u && ext4_rd16(in->i_block + 6) == 0u;
+  }
   for (i = 0u; i < (UINT32)sizeof(in->i_block); i++) {
     if (in->i_block[i] != 0u) {
       return 0;
@@ -1285,6 +1306,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         }
         if (parent.links > 0u) {
           parent.links--;
+          ext4_stamp_modify(&parent); /* a name left the directory */
           if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
             kputs("[EXT4] unlink: parent link count update failed\n");
             return -1;
@@ -1391,6 +1413,30 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
    * failed bitmap write (or a group/superblock update on the way out) leaked
    * the inode silently. Report the refusal like truncate does above; the name
    * is already gone, so there is nothing left to roll back. */
+  /* i_dtime records when the record was released. Truncate zeroes size and the
+   * map but leaves the record readable, which is exactly the window a recovery
+   * tool looks at: a released inode with i_dtime = 0 is indistinguishable from
+   * one the driver gave up on halfway. A failed write here costs the stamp, not
+   * the delete, so it is reported and the inode is still handed back. */
+  {
+    ext4_inode_t gone;
+    UINT32       now = ext4_now();
+
+    if (ext4_inode_read(fs, found_ino, &gone) == 0) {
+      if (now != 0u) {
+        gone.dtime = now;
+      }
+      /* The last name is gone, so the record no longer owns links: a released
+       * inode that still claims one reads to e2fsck (and to any recovery tool)
+       * as "inode is in use, but has dtime set" and gets reconnected into
+       * lost+found as a phantom file. Real ext4 decrements the count to zero on
+       * the last unlink; do the same here, clock or no clock. */
+      gone.links = 0;
+      if (ext4_inode_write(fs, found_ino, &gone) != 0) {
+        kputs("[EXT4] unlink: released inode not stamped\n");
+      }
+    }
+  }
   if (ext4_free_inode(fs, found_ino) != 0) {
     kputs("[EXT4] unlink: inode release failed\n");
     return -1;

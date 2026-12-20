@@ -126,6 +126,13 @@ typedef struct {
   UINT16 extra_isize;
   UINT32 gen;         /* i_generation: part of the inode and dir checksums */
   UINT8  i_block[60]; /* extent tree root */
+  /* The four classic timestamps at 0x08..0x17. They used to be left at zero,
+   * so every file this driver created showed 1970-01-01 to any other OS that
+   * mounted the volume, and a deleted inode kept i_dtime = 0 (see ext4_now). */
+  UINT32 atime;
+  UINT32 ctime;
+  UINT32 mtime;
+  UINT32 dtime;       /* i_dtime: set when the record is released */
 } ext4_inode_t;
 
 /* One block group. */

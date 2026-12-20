@@ -44,6 +44,11 @@ static UINT8 g_ino_prev[EXT4_BLOCK_MAX];
 /* Deepest extent tree this driver walks: inode root -> index block -> leaf. */
 #define EXT4_EXTENT_DEPTH_MAX 2u
 
+/* ---- clock -------------------------------------------------------------- */
+
+/* ext4_now() and ext4_stamp_modify() live in ext4_int.h: dir.c needs them and
+ * a directory test links dir.c without this file. */
+
 /* ---- inode ------------------------------------------------------------- */
 
 int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
@@ -71,6 +76,10 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
   }
   memset(out, 0, sizeof(*out));
   out->mode = ext4_rd16(p + 0x00);
+  out->atime = ext4_rd32(p + 0x08);
+  out->ctime = ext4_rd32(p + 0x0C);
+  out->mtime = ext4_rd32(p + 0x10);
+  out->dtime = ext4_rd32(p + 0x14);
   out->gen = ext4_rd32(p + 0x64);
   out->links = ext4_rd16(p + 0x1A);
   out->blocks = ext4_rd32(p + 0x1C);
@@ -107,6 +116,10 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   p = g_blk + within;
   ext4_wr16(p + 0x00, in->mode);
   ext4_wr32(p + 0x04, (UINT32)(in->size & 0xFFFFFFFFu));
+  ext4_wr32(p + 0x08, in->atime);
+  ext4_wr32(p + 0x0C, in->ctime);
+  ext4_wr32(p + 0x10, in->mtime);
+  ext4_wr32(p + 0x14, in->dtime);
   ext4_wr16(p + 0x1A, in->links);
   ext4_wr32(p + 0x1C, in->blocks);
   ext4_wr32(p + 0x20, in->flags);
@@ -1513,6 +1526,10 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     in.blocks += fresh_blocks * (fs->block_size / 512u);
   }
   if (changed) {
+    /* i_ctime/i_mtime on every write that changed the file, the size-only
+     * growth included: a reader of the volume has no other way to tell when
+     * the bytes it sees went in. */
+    ext4_stamp_modify(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       /* The inode on the medium still describes the old map and size: put
        * every leaf this call rewrote back and return the blocks it allocated
@@ -2323,6 +2340,9 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   if (fs == NULL || ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
+  /* Releasing the blocks changes the inode, so it carries a new ctime/mtime on
+   * every branch that writes it back below. */
+  ext4_stamp_modify(&in);
   memcpy(node, in.i_block, sizeof(node));
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
     UINT32 freed;
@@ -2330,7 +2350,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
 
     if (!inode_has_block_map(&in)) {
       in.size = 0;
-      memset(in.i_block, 0, sizeof(in.i_block));
+      ext4_inode_blocks_reset(&in);
       return ext4_inode_write(fs, ino, &in);
     }
     /* A block map is walked level by level, so the same dry run the extent
@@ -2354,7 +2374,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
     old = in;
     in.size = 0;
     in.blocks = 0;
-    memset(in.i_block, 0, sizeof(in.i_block));
+    ext4_inode_blocks_reset(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       return -1;
     }
@@ -2388,7 +2408,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
      * branch above for why the bitmap must not run ahead of the inode. */
     in.size = 0;
     in.blocks = 0;
-    memset(in.i_block, 0, sizeof(in.i_block));
+    ext4_inode_blocks_reset(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       return -1;
     }
