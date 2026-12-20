@@ -421,6 +421,19 @@ fn main() {
     r.split("ftp://h/x", None);
     r.split("http:///x", None);
 
+    /* ---- 主机名里夹着空格或控制字符 -------------------------------------
+     * 主机名原样进 `Host:` 头，所以 CR/LF 不只是解析失败，而是往请求里插了一
+     * 行新的头；空格则让 DNS 去查一个带空格的机器名。两者都必须在这里被拒。 */
+    r.split("http://ho st/x", None);
+    r.split("http://h\r\nst/x", None);
+    r.split("http://h\nst/x", None);
+    r.split("http://h\tst/x", None);
+    r.split("http://h\u{7f}st/x", None);
+    /* 反证：路径里的空格不是一个"坏地址"，它会被百分号编码成 %20 发出去。 */
+    r.split("http://h/a b.txt", Some(("h", "/a b.txt", 80, false)));
+    /* 反证：userinfo 本来就要被丢掉，里面有什么都不影响主机名。 */
+    r.split("http://u ser@h/x", Some(("h", "/x", 80, false)));
+
     /* ---- IPv6 字面量：方括号是主机的一部分 ------------------------------ */
     /* RFC 3986 3.2.2 的 IPv6 地址写成 "[::1]"，方括号属于主机名（Host 头和
      * 解析器都按带方括号的形式收）。旧实现无条件用 rfind(':') 找端口，于是

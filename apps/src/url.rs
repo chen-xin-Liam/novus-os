@@ -475,6 +475,18 @@ fn parse_port(p: &str) -> Option<u16> {
     Some(v)
 }
 
+/// RFC 3986 3.2 的 authority 里没有空格，也没有控制字符。
+///
+/// 主机名会被原样抄进请求的 `Host:` 头（browser.rs 的 fetch()），所以一个带
+/// CR/LF 的地址不只是"解析失败"，而是把用户粘贴的内容变成了额外的请求头 ——
+/// 从一个换行折叠的地址（邮件、聊天记录、中文网页里选择复制）里就能带出一条
+/// `Host: h\r\nX-Injected: 1`。空格同理：DNS 收到的是带空格的主机名，回一个
+/// 查不到，用户看到的是"该网站不存在"，而真正的问题在地址里那个看不见的字符。
+/// 主机名两端早就被 trim_url_space() 裁过，这里管的是夹在中间的那些。
+fn authority_clean(a: &str) -> bool {
+    !a.bytes().any(|c| c <= 0x20 || c == 0x7f)
+}
+
 /// Split "http://host[:port]/path" into (host, path, port, tls). The host is
 /// whatever goes into the Host header and the resolver: a name as typed, or
 /// the bracketed form "[::1]" of an IPv6 literal.
@@ -514,6 +526,10 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
         }
         None => auth,
     };
+    /* userinfo 已经丢掉，剩下的整段都是要进 `Host:` 头的主机名（+ 端口）。 */
+    if !authority_clean(auth) {
+        return None;
+    }
     /* RFC 3986 3.2.2: an IPv6 literal is bracketed, and the brackets belong to
      * the host - the Host header and the resolver both take "[::1]", never
      * "::1". The colons inside are address syntax, not a port separator, so
