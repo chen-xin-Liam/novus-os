@@ -340,6 +340,26 @@ fn main() {
     rj.now = T + 3600;
     r.header_is(&rj, b"h.test", b"");
 
+    /* 两位年份（RFC 6265 5.1.1：70..=99 → 19xx，00..=69 → 20xx）。Netscape 时代
+     * 的 `Expires=Sun, 06-Nov-94 …` 今天仍能在老站点的退出登录里遇到：解析
+     * 失败会把它退化成会话 Cookie，sid 就清不掉；正确解析成 1994 才会当场删。 */
+    let mut yj = Jar::new();
+    yj.now = T;
+    yj.store(
+        b"h.test",
+        b"/",
+        b"trace=1; Expires=Sun, 06-Nov-94 08:49:37 GMT",
+    );
+    r.header_is(&yj, b"h.test", b"");
+    yj.store(
+        b"h.test",
+        b"/",
+        b"two=1; Expires=Mon, 14-Dec-26 01:00:00 GMT",
+    );
+    r.header_is(&yj, b"h.test", b"two=1");
+    yj.now = T + 3600;
+    r.header_is(&yj, b"h.test", b"");
+
     /* Max-Age 优先于 Expires（5.3 第 3 步）：过去日期 + 正秒数仍是活的。 */
     let mut mj = Jar::new();
     mj.now = T;
@@ -443,6 +463,160 @@ fn main() {
         b"sid=again",
     );
     r.header_is(&sj, b"h.test", b"sid=again; theme=dark");
+
+    /* 25. 作用域不许被放大到后缀（RFC 6265 5.3 第 4/5 步）。`evil.com` 上一条
+     * `Domain=com` 能通过"后缀 + 标签边界"的检查，存下来之后这条 Cookie 会被
+     * 送给**每一个** .com 站点——任何能发 `Set-Cookie` 的页面都能给别人的站点
+     * 塞一个会话键（会话固定/覆盖）。IP 字面量同理：`1.2.3.4` 上的
+     * `Domain=3.4` 会把 Cookie 广播到所有 `*.3.4`。两种情形都只能退化成
+     * host-only（`Domain` 恰好等于请求主机时作用域本来就一样），不能放宽。 */
+    let mut piece = Jar::new();
+    r.ok(
+        "Domain=com refused",
+        !piece.store(b"evil.com", b"/", b"sid=pwn; Domain=com; Path=/"),
+        b"sid=pwn",
+    );
+    r.ok(
+        "Domain=.com refused",
+        !piece.store(b"evil.com", b"/", b"sid=pwn; Domain=.com; Path=/"),
+        b"sid=pwn",
+    );
+    r.header_is(&piece, b"bank.com", b"");
+    r.header_is(&piece, b"example.com", b"");
+    r.header_is(&piece, b"evil.com", b"");
+    let mut ipj = Jar::new();
+    r.ok(
+        "Domain=3.4 on an IP host refused",
+        !ipj.store(b"1.2.3.4", b"/", b"x=1; Domain=3.4; Path=/"),
+        b"x=1",
+    );
+    r.header_is(&ipj, b"1.2.3.4", b"");
+    r.header_is(&ipj, b"5.3.4", b"");
+    /* `Domain` 正好等于主机本名时落成 host-only，不丢会话。 */
+    r.ok(
+        "Domain equal to the IP host is kept as host-only",
+        ipj.store(b"1.2.3.4", b"/", b"x=2; Domain=1.2.3.4; Path=/"),
+        b"x=2",
+    );
+    r.header_is(&ipj, b"1.2.3.4", b"x=2");
+    r.header_is(&ipj, b"9.1.1.1", b"");
+    /* 内网单标签主机（`localhost`、`nas`）本来就只有一个标签：`Domain` 不能把
+     * 会话丢掉，但也不能变成"所有单标签主机共用"。 */
+    let mut loj = Jar::new();
+    r.ok(
+        "Domain=localhost stays host-only",
+        loj.store(b"localhost", b"/", b"sid=lo; Domain=localhost; Path=/"),
+        b"sid=lo",
+    );
+    r.header_is(&loj, b"localhost", b"sid=lo");
+    r.header_is(&loj, b"nas", b"");
+    r.ok(
+        "Domain=nas on localhost refused",
+        !loj.store(b"localhost", b"/", b"evil=1; Domain=nas; Path=/"),
+        b"evil=1",
+    );
+    r.header_is(&loj, b"nas", b"");
+
+    /* 26. RFC 6265 5.1.1 的第三种日期形状：asctime（`Sun Nov  6 08:49:37 1994`），
+     * 没有逗号、字段顺序是「星期 月 日 时 年」。以前按「日 月 年 时」解析，
+     * 第一个令牌就是星期几 → 整条 Expires 判坏 → 早已过去的过期日期被当成
+     * 没写，服务端"退出登录"发的清 Cookie 反而让会话活到进程结束。 */
+    let mut aj = Jar::new();
+    aj.now = 1_700_000_000; /* 2023-11-14 */
+    aj.store(b"old.example", b"/", b"sid=1; Path=/");
+    r.header_is(&aj, b"old.example", b"sid=1");
+    r.ok(
+        "asctime past Expires deletes the cookie",
+        aj.store(
+            b"old.example",
+            b"/",
+            b"sid=1; Path=/; Expires=Sun Nov  6 08:49:37 1994",
+        ),
+        b"asctime past",
+    );
+    r.header_is(&aj, b"old.example", b"");
+    r.ok(
+        "asctime future Expires keeps the cookie",
+        aj.store(
+            b"old.example",
+            b"/",
+            b"sid=2; Path=/; Expires=Wed Nov  6 08:49:37 2097",
+        ),
+        b"asctime future",
+    );
+    r.header_is(&aj, b"old.example", b"sid=2");
+    aj.now = 4_100_000_000; /* 2099-12 之后（2097-11-06 的绝对秒约 4.03e9） */
+    r.header_is(&aj, b"old.example", b"");
+    r.ok(
+        "asctime with a zone token still parses",
+        aj.store(
+            b"old.example",
+            b"/",
+            b"sid=3; Path=/; Expires=Wed Nov  6 08:49:37 2097 GMT",
+        ),
+        b"asctime + GMT",
+    );
+
+    /* 27. 带尾点的绝对主机名（`example.com.`，RFC 3986 3.2.2 的根标签）是同一
+     * 台主机：页面里写一次绝对名就把会话分成两份、其中一份一条 Cookie 都带不
+     * 回去，登录看起来"点一下就掉了"。 */
+    let mut tj = Jar::new();
+    tj.store(b"example.com", b"/", b"sid=abs; Path=/");
+    r.header_is(&tj, b"EXAMPLE.com.", b"sid=abs");
+    tj.store(b"Example.COM.", b"/", b"sid=abs; Path=/");
+    r.header_is(&tj, b"example.com", b"sid=abs");
+
+    /* 28. 属性重复出现与坏值（RFC 6265 5.2.2 追加顺序 + 5.3 "last attribute"）。
+     * 服务端和框架很常写成"默认值 + 覆盖值"两条同名属性，5.3 每一步读的都是
+     * cookie-attribute-list 里**最后**一个；取第一个会把 `Path=/shop; Path=/`
+     * 落成窄路径（该站点其余页面都收不到会话），把 `Expires=<过去>; Expires=
+     * <将来>` 落成删除。`Max-Age` 的值不合语法时，5.2.2 只丢这一个属性，5.3
+     * 的 otherwise 分支仍要回到 `Expires`——以前整条 `match` 落到 None 就不再
+     * 看 Expires，删除指令变成一条进程内一直有效的会话 Cookie。 */
+    let mut uj = Jar::new();
+    uj.now = T;
+    r.ok(
+        "Max-Age=soon keeps the cookie but Expires still governs",
+        !uj.store(
+            b"h.test",
+            b"/",
+            b"sid=x; Path=/; Max-Age=soon; Expires=Thu, 01 Jan 1970 00:00:01 GMT",
+        ),
+        b"bad Max-Age with past Expires",
+    );
+    r.header_is(&uj, b"h.test", b"");
+    r.ok(
+        "Max-Age=+5 is not a number, Expires=2097 applies",
+        uj.store(
+            b"h.test",
+            b"/",
+            b"sid=y; Path=/; Max-Age=+5; Expires=Wed Nov  6 08:49:37 2097 GMT",
+        ),
+        b"bad Max-Age with future Expires",
+    );
+    uj.now = T + 60;
+    r.header_is(&uj, b"h.test", b"sid=y");
+    uj.now = 4_100_000_000;
+    r.header_is(&uj, b"h.test", b"");
+
+    let mut vj = Jar::new();
+    vj.now = T;
+    /* 两条 Path，后者覆盖前者：作用域是 "/"（不是 "/shop"）。 */
+    vj.store(b"h.test", b"/", b"sid=1; Path=/shop; Path=/");
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1");
+    r.header_is_at(&vj, b"h.test", b"/other", b"sid=1");
+    r.header_is_at(&vj, b"h.test", b"/shop/cart", b"sid=1");
+    /* 反过来就是另一条 Cookie（Path 是身份的一部分），窄路径先发。 */
+    vj.store(b"h.test", b"/", b"sid=2; Path=/; Path=/shop; Max-Age=60");
+    r.header_is_at(&vj, b"h.test", b"/shop/cart", b"sid=2; sid=1");
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1");
+
+    vj.store(
+        b"h.test",
+        b"/",
+        b"k=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Expires=Wed Nov  6 08:49:37 2097 GMT",
+    );
+    r.header_is_at(&vj, b"h.test", b"/", b"sid=1; k=1");
 
     println!("cookie: {} checks, {} failures", r.checks, r.fails);
 

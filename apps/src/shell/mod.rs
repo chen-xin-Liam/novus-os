@@ -383,8 +383,19 @@ impl Shell {
     /// Resolve `input` to an absolute path using the cwd, writing into `out`.
     pub fn abs_path(&self, input: &[u8], out: &mut [u8]) -> usize {
         /* `~` is this shell's home, not a fixed path: the volume may not
-         * carry a user tree, and the home falls back to the root then. */
-        if input.first() == Some(&b'~') {
+         * carry a user tree, and the home falls back to the root then.
+         *
+         * Only a bare `~` and `~/...` are the home. `~name` is another user's
+         * home, and this system has no user database to ask, so expanding it
+         * as "home" and gluing the name on produced a path that does not
+         * exist anywhere: `cd ~X` from a home of /Users/alice went to
+         * /Users/aliceX, and if such a directory happened to exist the shell
+         * silently landed in it instead of complaining about the name. Leave
+         * `~name` alone; the path then fails as itself and the message names
+         * what was typed. */
+        let tilde_home = input.first() == Some(&b'~') &&
+            (input.len() == 1 || input[1] == b'/');
+        if tilde_home {
             let home = self.get_var(b"HOME").unwrap_or(b"/");
             let mut tmp = [0u8; PATH_MAX];
             let mut n = 0usize;

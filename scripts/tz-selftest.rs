@@ -46,6 +46,18 @@ impl Runner {
         }
     }
 
+    /// A value with no label at all. The two-digit field cannot hold it, so
+    /// the only honest answer is `None`.
+    fn no_format(&mut self, name: &str, hours: i64) {
+        self.checks += 1;
+        let mut buf = [0u8; 16];
+
+        if format_hours(hours, &mut buf).is_some() {
+            self.failures += 1;
+            println!("FAIL no-format {name}: {hours} still produced a label");
+        }
+    }
+
     fn ok(&mut self, name: &str, cond: bool) {
         self.checks += 1;
         if !cond {
@@ -59,6 +71,20 @@ impl Runner {
 /// not just by the comment above.
 fn old_tz_name(hours: i64) -> &'static str {
     if hours == 8 { "UTC+8" } else { "UTC" }
+}
+
+/// The formatting the shipped build used for any integer: two digits taken
+/// straight from the magnitude. Kept verbatim so the test records the defect
+/// itself rather than only the refusal that replaced it.
+fn old_format(hours: i64) -> String {
+    let neg = hours < 0;
+    let mag = if neg { -hours } else { hours } as u64;
+    let mut out = *b"UTC+00:00";
+
+    out[3] = if neg { b'-' } else { b'+' };
+    out[4] = b'0' + (mag / 10) as u8;
+    out[5] = b'0' + (mag % 10) as u8;
+    core::str::from_utf8(&out).unwrap_or("?").to_string()
 }
 
 fn main() {
@@ -103,6 +129,27 @@ fn main() {
     r.format("west-pad", -5, "UTC-05:00");
     r.format("east-max", 14, "UTC+14:00");
     r.format("west-max", -14, "UTC-14:00");
+
+    /* Beyond the kernel's range there is no label: the format reserves two
+     * digits and the arithmetic below used to spell the magnitude out of
+     * them anyway. 15 became "UTC+15:00", 100 became "UTC+:0:00" and 255
+     * became "UTC+I5:00" - a zone the user never asked for, painted with the
+     * same confidence as a real one. */
+    r.no_format("past-east-max", 15);
+    r.no_format("past-west-max", -15);
+    r.no_format("hundred", 100);
+    r.no_format("byte-max", 255);
+    /* `-hours` on the most negative value overflows; the range check runs
+     * before that negation, so this must be a refusal, not a panic. */
+    r.no_format("i64-min", i64::MIN);
+    r.ok(
+        "old-format-garbage-for-100",
+        old_format(100) == "UTC+:0:00",
+    );
+    r.ok(
+        "old-format-garbage-for-255",
+        old_format(255) == "UTC+I5:00",
+    );
 
     {
         let mut small = [0u8; 8];

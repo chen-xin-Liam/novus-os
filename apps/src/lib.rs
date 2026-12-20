@@ -27,6 +27,10 @@ pub mod html_list;
 pub mod html_ua;
 pub mod html_rule;
 pub mod html_align;
+pub mod html_color;
+pub mod html_css_color;
+pub mod html_css_decl;
+pub mod html_break;
 pub mod html_redirect;
 pub mod charset;
 pub mod inflate;
@@ -53,6 +57,8 @@ pub mod openwith;
 pub mod launch;
 pub mod pathbar;
 pub mod listview;
+pub mod clip;
+pub mod fsmsg;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;

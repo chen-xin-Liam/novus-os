@@ -278,7 +278,10 @@ int ext4_format(ext4_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   ext4_wr32(sb + 0x60, fs->feature_incompat);
   ext4_wr32(sb + 0x64, fs->feature_ro_compat);
   memcpy(sb + 0x68, "novus-ext4-0001", 16);
-  memcpy(sb + 0x78, "novus", 16);
+  /* s_volume_name[16]: only the five letters are ours; the rest of the
+   * field is the zero padding the memset above left (copying 16 bytes out
+   * of the 6-byte literal read ten bytes past it). */
+  memcpy(sb + 0x78, "novus", 5);
   ext4_wr32(sb + 0x164, (UINT32)(fs->blocks_count >> 32));
   ext4_wr32(sb + 0x168, (UINT32)(fs->blocks_count >> 32));
   ext4_wr16(sb + 0x170, 32); /* s_min_extra_isize */

@@ -263,6 +263,75 @@ fn main() {
         "1. |2. |10. |11. |",
     );
 
+    /* 17. `<ol type="a|A|i|I">`：记号的写法。以前 `type` 完全不读，
+     *     `<ol type="a">` 和 `<ol>` 画出来一模一样（全是 `1. 2. 3.`），
+     *     步骤、条款列表的编号指向是错的。 */
+    r.run_attrs("type=a", &["ol type=\"a\"", "li", "li", "li", "/ol"], "a. |b. |c. |");
+    r.run_attrs("type=A", &["ol type=\"A\"", "li", "li", "/ol"], "A. |B. |");
+    r.run_attrs("type=i", &["ol type=\"i\"", "li", "li", "li", "li", "/ol"],
+                "i. |ii. |iii. |iv. |");
+    r.run_attrs("type=I", &["ol type=\"I\"", "li", "li", "/ol"], "I. |II. |");
+
+    /* 18. 非法/缺省 type 一律回到十进制，而不是沿用上一个列表的写法。 */
+    r.run_attrs("type=1", &["ol type=\"1\"", "li"], "1. |");
+    r.run_attrs("type=x", &["ol type=\"x\"", "li"], "1. |");
+    r.run_attrs("type=空", &["ol type=\"\"", "li"], "1. |");
+    r.run_attrs("没有 type", &["ol", "li"], "1. |");
+    r.run_attrs("data-type 不算", &["ol data-type=\"a\"", "li"], "1. |");
+    r.run_attrs("type 单引号", &["ol type='i'", "li", "li"], "i. |ii. |");
+    /* `type` 只对 `<ol>` 有意义：`<ul>` 仍是 `- `。 */
+    r.run_attrs("ul 上的 type 无效", &["ul type=\"i\"", "li"], "- |");
+
+    /* 19. 字母按 26 进制续排（真浏览器 `z` 之后是 `aa`，不是 `@`/`[`），
+     *     并且和 `start` 叠加时先取 start 再换算。 */
+    r.run_attrs("a 到 z 再到 aa", &["ol type=\"a\" start=\"26\"", "li", "li", "li"],
+                "z. |aa. |ab. |");
+    r.run_attrs("start 27", &["ol type=\"a\" start=\"27\"", "li"], "aa. |");
+    r.run_attrs("A 到 Z 再到 AA", &["ol type=\"A\" start=\"26\"", "li", "li"],
+                "Z. |AA. |");
+    r.run_attrs("type=a start=0", &["ol type=\"a\" start=\"0\"", "li"], "a. |");
+
+    /* 20. 罗马数字的表头与进位：iv/ix/xl/mcm。 */
+    r.run_attrs("罗马 4 与 9", &["ol type=\"i\" start=\"4\"", "li", "li", "li"],
+                "iv. |v. |vi. |");
+    r.run_attrs("罗马 9 与 10", &["ol type=\"i\" start=\"9\"", "li", "li"],
+                "ix. |x. |");
+    r.run_attrs("罗马 40 与 90", &["ol type=\"I\" start=\"40\"", "li", "li"],
+                "XL. |XLI. |");
+    r.run_attrs("罗马 1990", &["ol type=\"I\" start=\"1990\"", "li"],
+                "MCMXC. |");
+    /* 1..=3999 之外没有罗马写法：退回十进制，不画一个 15 字符宽的假符号。 */
+    r.run_attrs("罗马 3999 之后", &["ol type=\"i\" start=\"3999\"", "li", "li"],
+                "mmmcmxcix. |4000. |");
+    r.run_attrs("罗马 start=0 退回", &["ol type=\"i\" start=\"0\"", "li"], "0. |");
+
+    /* 21. 每一层的写法各管各的：外层的 type 不会被内层的 `<ol>` 继承，
+     *     内层的 type 也不会回写外层。 */
+    r.run_attrs("ul 里嵌 type=i", &["ul", "ol type=\"i\"", "li", "/ol"],
+                "  i. |");
+    r.run_attrs("内层覆盖外层", &["ol type=\"i\"", "li", "ol", "li", "/ol", "li"],
+                "i. |  1. |ii. |");
+    r.run_attrs("type 不跨列表残留",
+                &["ol type=\"i\"", "li", "/ol", "ol", "li", "/ol"],
+                "i. |1. |");
+
+    /* 22. 悬挂缩进也要认得字母/罗马记号，否则 `a. ` 开头的项折行后回到第
+     *     0 列，和列表外面的正文混在一起；反过来 `Mr.` `civil.` 这类正文
+     *     不能被当成记号。 */
+    r.hang("字母记号", "a. alpha", 3);
+    r.hang("两字母记号", "ab. item", 4);
+    r.hang("大写字母记号", "A. alpha", 3);
+    r.hang("罗马记号 iv", "iv. four", 4);
+    r.hang("罗马记号 viii", "viii. eight", 6);
+    r.hang("罗马记号 MCMXC", "MCMXC. 1990", 7);
+    r.hang("缩进的字母记号", "    c. nested", 7);
+    r.hang("缩写不算记号", "Mr. Smith", 0);
+    r.hang("No. 不算记号", "No. 5", 0);
+    r.hang("civil 不是罗马数字", "civil. rights", 0);
+    r.hang("ivy 不是记号", "ivy. plants", 0);
+    r.hang("三字母非罗马", "abc. text", 0);
+    r.hang("字母后没空格", "a.alpha", 0);
+
     println!("html-list: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
         std::process::exit(1);

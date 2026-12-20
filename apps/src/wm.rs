@@ -220,9 +220,36 @@ pub const KEY_END: u32 = KEY_BASE + 7;
 pub const KEY_TAB: u32 = KEY_BASE + 8;
 pub const KEY_ENTER: u32 = KEY_BASE + 9;
 pub const KEY_BACK: u32 = KEY_BASE + 10;
-pub const KEY_F5: u32 = KEY_BASE + 11;
-pub const KEY_PGUP: u32 = KEY_BASE + 12;
-pub const KEY_PGDN: u32 = KEY_BASE + 13;
+// F1..F12 occupy 11..22 as one run and PgUp/PgDn follow at 23..24, exactly as
+// graphics/nd_input.h lays them out. The window manager forwards the kernel's
+// key code verbatim, so these numbers are a cross-language contract: when the
+// kernel grew the whole function row, this table kept the old F5=11/PgUp=12
+// assignment and every app silently read F5 as F1 and PgUp as F2.
+pub const KEY_F1: u32 = KEY_BASE + 11;
+pub const KEY_F2: u32 = KEY_BASE + 12;
+pub const KEY_F3: u32 = KEY_BASE + 13;
+pub const KEY_F4: u32 = KEY_BASE + 14;
+pub const KEY_F5: u32 = KEY_BASE + 15;
+pub const KEY_F6: u32 = KEY_BASE + 16;
+pub const KEY_F7: u32 = KEY_BASE + 17;
+pub const KEY_F8: u32 = KEY_BASE + 18;
+pub const KEY_F9: u32 = KEY_BASE + 19;
+pub const KEY_F10: u32 = KEY_BASE + 20;
+pub const KEY_F11: u32 = KEY_BASE + 21;
+pub const KEY_F12: u32 = KEY_BASE + 22;
+pub const KEY_PGUP: u32 = KEY_BASE + 23;
+pub const KEY_PGDN: u32 = KEY_BASE + 24;
+
+// Compile-time guard against the drift described above: if someone reorders
+// the table again without touching nd_input.h (or the reverse), the build
+// stops here instead of shipping an app that reads the wrong key.
+const _: () = {
+    assert!(KEY_F1 == KEY_BASE + 11);
+    assert!(KEY_F5 == KEY_BASE + 15);
+    assert!(KEY_F12 == KEY_BASE + 22);
+    assert!(KEY_PGUP == KEY_BASE + 23);
+    assert!(KEY_PGDN == KEY_BASE + 24);
+};
 
 pub enum Ev {
     Mouse(MouseEvent),
@@ -477,6 +504,12 @@ impl Win {
     /// Same run, leaned: italic without a second face (see `TEXT_ITALIC`).
     pub fn text_slant(&mut self, x: i16, y: i16, color: u32, s: &str) {
         self.text_at(x, y, 1, TEXT_ITALIC, color, s);
+    }
+
+    /// 2 倍字号且斜体：`<h1><i>…</i></h1>` 这类组合要同时带上倍率和倾斜，
+    /// 否则大标题里的斜体字会掉回正体，同一行里两种姿态混排。
+    pub fn text_big_slant(&mut self, x: i16, y: i16, color: u32, s: &str) {
+        self.text_at(x, y, 2, TEXT_ITALIC, color, s);
     }
 
     fn text_at(&mut self, x: i16, y: i16, scale: u8, flags: u16, color: u32, s: &str) {

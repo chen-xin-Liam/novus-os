@@ -49,6 +49,16 @@ UINT16 acpi_pm_timer_port(UINT64 mmap, UINT64 size, UINT64 stride) {
 void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("0x%llx", value); }
 
+/* kernel/pmm.c reports the Rust panic through the leveled logger now, so the
+ * landing pad below references klog_emit(). This suite has no logger (it runs
+ * as an ordinary process and prints with kputs), and without this definition
+ * the link died on "undefined reference to klog_emit" while the .c itself
+ * still compiled. */
+void klog_emit(klog_level_t level, const char *message) {
+  (void)level;
+  fputs(message, stdout);
+}
+
 UINT32 novus_rs_version(void) { return 0x00010000; }
 
 UINT32 novus_rs_bitmap_test(const UINT8 *map, UINT64 bit) {

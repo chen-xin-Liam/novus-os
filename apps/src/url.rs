@@ -9,6 +9,8 @@
 //! Nothing here touches the window manager, the network or the allocator, so
 //! the file is also small enough to keep the resolution rules in one place.
 
+use crate::html_entity;
+
 /// Longest address the address bar and the history entries hold, NUL included.
 pub const URL_MAX: usize = 200;
 pub const PORT_HTTPS: u16 = 443;
@@ -133,13 +135,15 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     if starts_ci(b, b"about:") {
         return (n, SCHEME_AS_IS);
     }
-    /* Scheme-relative: "//host/path" names "the authority of whatever this is
+    /* Scheme-relative: "//host/path" (or "\\host\path", backslashes being
+     * separators for a special scheme) names "the authority of whatever this is
      * resolved against". A typed address is resolved against nothing, and this
      * browser's default transport is the plain one, so "http:" is the right
      * base. Prefixing the whole string with "http://" instead produced
      * "http:////host/path": its authority is empty, split_url() returned None,
      * and the user was told the address could not be parsed. */
-    if n >= 2 && b[0] == b'/' && b[1] == b'/' {
+    if n >= 2 && (b[0] == b'/' || b[0] == b'\\') &&
+        (b[1] == b'/' || b[1] == b'\\') {
         return shift_in(buf, n, 0, b"http:");
     }
     if b[0].is_ascii_alphabetic() {
@@ -155,7 +159,8 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
             let ndigits = j - (i + 1);
             let port_like = ndigits > 0
                 && ndigits <= 5
-                && (j == n || b[j] == b'/' || b[j] == b'?' || b[j] == b'#');
+                && (j == n || b[j] == b'/' || b[j] == b'\\' ||
+                    b[j] == b'?' || b[j] == b'#');
             if !port_like {
                 let scheme = &b[..i];
                 let fetchable = scheme.eq_ignore_ascii_case(b"http")
@@ -168,7 +173,7 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
                      * alone, which is what the address bar passes through
                      * after every load. */
                     let mut s = i + 1;
-                    while s < n && b[s] == b'/' {
+                    while s < n && (b[s] == b'/' || b[s] == b'\\') {
                         s += 1;
                     }
                     let dst = i + 3;
@@ -182,6 +187,27 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
                     buf[i + 1] = b'/';
                     buf[i + 2] = b'/';
                     return (dst + (n - s), SCHEME_ADDED);
+                }
+                /* RFC 3986 3.1 says a scheme is ALPHA *( ALPHA / DIGIT / "+" /
+                 * "-" / "." ), so "example.com:" parses as scheme
+                 * "example.com" with an empty rest - and the address bar then
+                 * answered "不支持的协议" to someone who merely typed a host
+                 * name and hit ':' on the way to a port, or pasted
+                 * "example.com:" from a context where the port was blank. No
+                 * registered scheme carries a dot (http, https, ftp, mailto,
+                 * about, file, data, javascript), while every dotted word in
+                 * this position is a host name, so a dotted candidate is a
+                 * host with an (empty) port and takes the http: prefix like
+                 * any other bare address. split_url() accepts the empty port
+                 * (RFC 3986 3.2.3 makes the port *DIGIT, i.e. possibly
+                 * empty), so "example.com:" resolves to the same document as
+                 * "example.com". */
+                if scheme.contains(&b'.') {
+                    /* 结尾的冒号一并去掉：`example.com:` 和 `example.com`
+                     * 是同一个地址（空端口取默认值），留在栏里只会让用户
+                     * 以为自己打错了端口。 */
+                    let m = if buf[n - 1] == b':' { n - 1 } else { n };
+                    return shift_in(buf, m, 0, b"http://");
                 }
                 return (n, SCHEME_UNKNOWN);
             }
@@ -280,8 +306,8 @@ pub fn search_url(q: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
 ///
 ///   - empty: not decided here; load() says "type an address";
 ///   - any ASCII space or control byte: a phrase (an address never has one);
-///   - a leading `/`, `#`, `?`, or a `//` authority: an address (ensure_scheme()
-///     fills in the transport);
+///   - a leading `/`, `#`, `?`, or a `//` / `\\` authority: an address
+///     (ensure_scheme() fills in the transport);
 ///   - `h:8080` / `[::1]`, and `user@host`: an address;
 ///   - `localhost`, a dotted quad, or a host whose last label is a plausible
 ///     TLD (2..=24 ASCII letters, or a punycode `xn--` label): an address;
@@ -299,9 +325,24 @@ pub fn looks_like_address(s: &[u8]) -> bool {
     if matches!(s[0], b'/' | b'#' | b'?') {
         return true;
     }
+    /* `\\host\x` and `//host/x` are scheme-relative addresses. WHATWG
+     * special schemes treat '\' as '/', so a leading '\' must count as a
+     * separator here too - otherwise the address bar turns `\\host\x` into
+     * a search phrase and ensure_scheme()'s backslash handling never runs. */
+    if s.len() >= 2
+        && matches!(s[0], b'/' | b'\\')
+        && matches!(s[1], b'/' | b'\\')
+    {
+        return true;
+    }
+    /* The authority ends at the first path/query/fragment delimiter. '\' is
+     * one of them for http/https: typing `bing.com\search` or
+     * `10.0.2.2\index` used to leave the backslash inside the authority, so
+     * the last label was not a plausible TLD and the address was sent to the
+     * search engine instead of being fetched. */
     let end = s
         .iter()
-        .position(|&c| matches!(c, b'/' | b'?' | b'#'))
+        .position(|&c| matches!(c, b'/' | b'?' | b'#' | b'\\'))
         .unwrap_or(s.len());
     let auth = &s[..end];
 
@@ -351,6 +392,22 @@ pub fn looks_like_address(s: &[u8]) -> bool {
     if empty || nlab < 2 {
         return false;
     }
+    /* A host written in its own script - "例子.中国", "ünicode.de" - is a
+     * domain, not a phrase. Its labels are not ASCII, so the TLD rule below
+     * could never accept one and the whole address went to the search engine:
+     * the browser could fetch an IDN (ascii_host()/ascii_url() punycode it for
+     * the wire) but the bar would never let one reach them, so a Chinese
+     * domain typed as it is written searched the web for it instead. The gate
+     * here is the encoder itself: a host that cannot become ASCII stays a
+     * search phrase, so this cannot invent an address that the request path
+     * then refuses. */
+    if host.iter().any(|&c| c >= 0x80) {
+        let mut enc = [0u8; 256];
+        return core::str::from_utf8(host)
+            .ok()
+            .and_then(|h| ascii_host(h, &mut enc))
+            .is_some();
+    }
     if last.len() >= 4 && last[..4].eq_ignore_ascii_case(b"xn--") {
         return last.len() > 4
             && last[4..]
@@ -382,9 +439,10 @@ pub fn scheme_of(s: &str) -> Option<&str> {
                 d += 1;
             }
             let digits = d - (i + 1);
-            let ends = d == b.len() || b[d] == b'/' || b[d] == b'?' || b[d] == b'#';
+            let ends =
+                d == b.len() || matches!(b[d], b'/' | b'?' | b'#' | b'\\');
             if digits > 0 && digits <= 5 && ends {
-                return None; /* "host:8080": an address, not a scheme */
+                return None; /* "host:8080" or "host:8080\x": an address, not a scheme */
             }
             return Some(&s[..i]);
         }
@@ -488,6 +546,8 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
             match after.strip_prefix(':') {
                 Some(p) => match parse_port(p) {
                     Some(v) => v,
+                    /* "[::1]:" — empty port means the default one. */
+                    None if p.is_empty() => dport,
                     None => return None,
                 },
                 None => return None, /* "[::1]x": not an address at all */
@@ -502,8 +562,22 @@ pub fn split_url(url: &str) -> Option<(&str, &str, u16, bool)> {
                 if h.is_empty() {
                     return None;
                 }
+                /* 空端口被接受以后，多出来的冒号不能再被当成主机名的一部分：
+                 * "http://h:8080:/x" 的 rfind(':') 左边还剩 "h:8080"，那是一个
+                 * 谁都不认识的主机名。IPv6 字面量走的是上面带方括号的分支，
+                 * 所以这里剩一个 ':' 只可能是地址写坏了。 */
+                if h.contains(':') {
+                    return None;
+                }
                 match parse_port(p) {
                     Some(v) => (h, v),
+                    /* RFC 3986 3.2.3: port = *DIGIT, so an empty port is
+                     * legal and names the scheme's default. "http://h:/x"
+                     * was refused as unparseable - a legal address that
+                     * every other browser loads - because only "all digits"
+                     * was accepted. Anything else after the colon is still
+                     * not a port ("h:abc", "h:99999"). */
+                    None if p.is_empty() => (h, dport),
                     None => return None,
                 }
             }
@@ -983,68 +1057,6 @@ fn is_url_space(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0b || b == 0x0c
 }
 
-/* One character reference at `at` (which holds '&'): the five predefined names
- * plus `&#38;` / `&#x26;`. Returns the code point and the index just past the
- * ';', or None when this '&' is literal text. */
-fn attr_ref(raw: &[u8], at: usize) -> Option<(u32, usize)> {
-    let mut i = at + 1;
-
-    if i < raw.len() && raw[i] == b'#' {
-        i += 1;
-        let hex = i < raw.len() && (raw[i] == b'x' || raw[i] == b'X');
-        if hex {
-            i += 1;
-        }
-        let start = i;
-        let mut v: u32 = 0;
-
-        while i < raw.len() {
-            let d = match (raw[i] as char).to_digit(if hex { 16 } else { 10 }) {
-                Some(d) => d,
-                None => break,
-            };
-            v = v * if hex { 16 } else { 10 } + d;
-            i += 1;
-            if i - start > 7 {
-                return None;
-            }
-        }
-        if i == start || i >= raw.len() || raw[i] != b';' {
-            return None;
-        }
-        /* A number outside Unicode (0, a surrogate half, past 10FFFF) is a
-         * parse error in HTML and becomes U+FFFD; it never makes the rest of
-         * the address disappear. */
-        if v == 0 || v > 0x10FFFF {
-            return Some((0xFFFD, i + 1));
-        }
-        return Some((v, i + 1));
-    }
-    let start = i;
-
-    while i < raw.len() && i - start < 10 && raw[i] != b';' {
-        i += 1;
-    }
-    if i >= raw.len() || raw[i] != b';' {
-        return None;
-    }
-    let name = &raw[start..i];
-    let v = if name.eq_ignore_ascii_case(b"amp") {
-        0x26
-    } else if name.eq_ignore_ascii_case(b"lt") {
-        0x3C
-    } else if name.eq_ignore_ascii_case(b"gt") {
-        0x3E
-    } else if name.eq_ignore_ascii_case(b"quot") {
-        0x22
-    } else if name.eq_ignore_ascii_case(b"apos") {
-        0x27
-    } else {
-        return None;
-    };
-    Some((v, i + 1))
-}
-
 /// The address an `href` / `src` attribute value names.
 ///
 /// An attribute is not a URL: HTML lets it carry character references, and it
@@ -1075,14 +1087,18 @@ pub fn href_attr(raw: &[u8], out: &mut [u8; URL_MAX]) -> Option<usize> {
     while i < raw.len() {
         let mut enc = [0u8; 4];
         let piece: &[u8] = if raw[i] == b'&' {
-            match attr_ref(raw, i) {
-                Some((v, next)) => match char::from_u32(v) {
-                    Some(c) => {
-                        i = next;
-                        c.encode_utf8(&mut enc).as_bytes()
-                    }
-                    None => return None,
-                },
+            /* 字符引用走 html_entity::at()，和标签属性值、正文、meta refresh
+             * 用的是同一个解码器：`&amp;` 之外的名字（`&eacute;` `&nbsp;`）、
+             * 省略分号的数字引用（`&#169`）都要落成字符，属性值的那条
+             * 「省略分号后紧跟字母数字或 `=` 就不解码」规则由它自己判断。
+             * 以前这里只认 5 个预定义名字 + 带分号的数字引用，同一份页面上
+             * `<a href="/s?q=caf&eacute;s">` 的 `&eacute;` 被原样送进请求行，
+             * 服务器收到的是 `eacute;s`。 */
+            match html_entity::at(&raw[i..], true) {
+                Some((c, len)) => {
+                    i += len;
+                    c.encode_utf8(&mut enc).as_bytes()
+                }
                 None => {
                     i += 1;
                     &raw[i - 1..i]

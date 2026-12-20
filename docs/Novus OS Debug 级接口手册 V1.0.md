@@ -1403,7 +1403,7 @@ gdb out/NOVUS.EFI          # 或带符号的内核 ELF（若有）
 | `update --verify <file>` / `--status` / `--list` | 更新包校验/服务状态/列表 |
 | `ls -l` / `tree` / `cat` / `head` / `tail` / `wc` | 文件与目录内容检查 |
 | 重定向 `< > >>`、管道 `\|`、`$(...)`、`$VAR`、glob | 组合诊断（如 `drives \| grep Novus`） |
-| `dmesg` / `ps` / `tz` | 读取内核日志环 / 列出进程 / 读取或设置时区；三者需要 `UID_CAP_DIAG`，只有 `nsh` 与首次启动向导持有，其他应用的请求由服务层拒绝 |
+| `dmesg` / `ps` | 读取内核日志环 / 列出进程；两者需要 `UID_CAP_DIAG`，只有 `nsh` 持有，其他应用的请求由服务层拒绝 |
 | `date` | 读取 RTC 日历与当前时区 |
 | `gfx3d demo` | 3D 绘制通道自检（顶点缓冲由命令行给出） |
 | `novusd status` / `selftest` / `scan` | 安全守护进程状态、自检与扫描；子命令由 `novusd -h` 自述 |
@@ -1420,7 +1420,7 @@ gdb out/NOVUS.EFI          # 或带符号的内核 ELF（若有）
 | Ctrl+Alt+R | 立即重启（`kernel/bsod.c:443`） | 无提权，仅重置本机 |
 | 约 3 秒内连续 5 次 Tab，再按 2 次 Shift | 触发人工蓝屏，停机码 `0xE3`（`kernel/bsod.c:22–24,402–449`） | 无提权，仅进入 BSOD 以便抓取日志与寄存器 |
 
-这些序列只改变本机控制台状态：不授予能力、不打开 shell、不绕过 UID 校验。内核日志、进程列表、时区**写入**与控制台**输入**（防止读取其他任务的按键）统一由 `UID_CAP_DIAG` 保护（`kernel/uid.h`、`kernel/svc.c`、`kernel/trap.c`）；控制台输出保持开放，因为 `console_write()` 是所有应用打印到 COM1 的通道。
+这些序列只改变本机控制台状态：不授予能力、不打开 shell、不绕过 UID 校验。内核日志、进程列表与控制台**输入**（防止读取其他任务的按键）由 `UID_CAP_DIAG` 保护（`kernel/uid.h`、`kernel/svc.c`、`kernel/trap.c`）；时区读写是显示偏好而非诊断，单独由 `UID_CAP_TIME` 保护，`nsh`、首次启动向导、设置与浏览器持有它，其他应用仍被拒绝。控制台输出保持开放，因为 `console_write()` 是所有应用打印到 COM1 的通道。
 
 ### 13.9 主机侧 `.nuc` / Nuomi / cppcc 调试
 

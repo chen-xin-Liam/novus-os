@@ -24,7 +24,7 @@ pub mod py {
     pub mod compiler;
 }
 
-use py::ast::{TupleNode, AssignNode, IfNode, WhileNode, ForNode, FunctionDefNode};
+use py::ast::{TupleNode, AssignNode, IfNode, WhileNode, ForNode, FunctionDefNode, StrNode};
 use py::compiler::Compiler;
 use py::lexer::{Lexer, Token, TokenKind};
 use py::parser::Parser;
@@ -138,9 +138,33 @@ impl Runner {
     }
 }
 
+/// 把源码词法成 (kind, text) 列表，停在 Eof 之前（Newline 保留）。
+fn lex(src: &str) -> Vec<(TokenKind, Vec<u8>)> {
+    let mut toks: [Token; 4096] = std::array::from_fn(|_| Token {
+        kind: TokenKind::Error,
+        line: 0,
+        start: 0,
+        len: 0,
+        text: b"",
+    });
+    let n = {
+        let s = unsafe { std::slice::from_raw_parts_mut(toks.as_mut_ptr(), 4096) };
+        let mut lx = Lexer::new(src.as_bytes(), s);
+        lx.run()
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let t = toks[i];
+        if t.kind == TokenKind::Eof {
+            break;
+        }
+        out.push((t.kind, t.text.to_vec()));
+    }
+    out
+}
+
 fn main() {
     let mut r = Runner::new();
-
     /* 基本语句形态 */
     r.accepts("print(1 + 2)", 1, "smoke");
     r.accepts("x = 1\ny = x * 2", 2, "assignment");
@@ -260,6 +284,74 @@ fn main() {
         r.ok(nt == 2, &std::format!("chained assign keeps two targets, got {}", nt));
         r.ok(vkind == py::ast::AstKind::Int as u8,
              &std::format!("chained assign value is the int literal, kind {}", vkind));
+    }
+
+    /* 词法：字符串前缀与最长运算符匹配。
+     *
+     * 两处都是「整条语句根本进不来」的硬错误，不是数字算错：
+     *   - `b"hi"` / `r"a\nb"` / `rb"x"` 以前被拆成 Name("b") + String，
+     *     因为标识符分支排在字符串前缀分支前面，那几支永远走不到；
+     *     解析器里的 is_bytes_lit()、scan_string() 的 prefix_len 全是死代码。
+     *   - `//=` 和 `**=` 以前先命中表里更靠前的 `//` / `**`，剩下的 `=`
+     *     单独成一个运算符，`a //= 2` 于是是语法错误。 */
+    {
+        let t = lex("a //= 2");
+        r.ok(t.len() >= 2 && t[1].0 == TokenKind::Operator && t[1].1 == b"//=",
+             &std::format!("`//=` is one operator, got {:?}",
+                           t.get(1).map(|x| String::from_utf8_lossy(&x.1).to_string())));
+        let t = lex("a **= 3");
+        r.ok(t.len() >= 2 && t[1].1 == b"**=",
+             &std::format!("`**=` is one operator, got {:?}",
+                           t.get(1).map(|x| String::from_utf8_lossy(&x.1).to_string())));
+        let t = lex("a <<= 1");
+        r.ok(t.len() >= 2 && t[1].1 == b"<<=", "`<<=` is still one operator");
+        let t = lex("a // b");
+        r.ok(t.len() >= 2 && t[1].1 == b"//", "`//` alone still lexes as floor division");
+
+        for lit in ["b\"hi\"", "B\"hi\"", "r\"a\\nb\"", "r'a\\nb'", "rb\"x\"", "bR\"x\""] {
+            let t = lex(lit);
+            r.ok(t.len() >= 1 && t[0].0 == TokenKind::String
+                     && t[0].1 == lit.as_bytes(),
+                 &std::format!("`{}` is one String token spelling itself, got {:?}",
+                               lit, t.first().map(|x| String::from_utf8_lossy(&x.1).to_string())));
+            r.ok(lex(lit).len() == 1, &std::format!("`{}` is a single token", lit));
+        }
+        /* 前缀后面必须真的是引号，否则 `rblock`/`bring` 会被当成 raw 字符串
+         * 一路吃到行尾。 */
+        for name in ["rblock = 1", "bring = 2", "brass = 3", "bed = 4"] {
+            let t = lex(name);
+            r.ok(t.len() >= 1 && t[0].0 == TokenKind::Name
+                     && t[0].1 == name.split(' ').next().unwrap().as_bytes(),
+                 &std::format!("`{}` starts with an identifier, got {:?}", name,
+                               t.first().map(|x| String::from_utf8_lossy(&x.1).to_string())));
+        }
+
+        /* 落到编译层：这些写法以前整条是语法错误。 */
+        r.accepts("x = b\"hi\"", 1, "bytes literal");
+        r.accepts("x = r\"a\\nb\"", 1, "raw string");
+        r.accepts("x = rb\"ab\"", 1, "raw bytes literal");
+        r.accepts("x = 6\nx //= 4", 2, "floor-division assign");
+        r.accepts("x = 2\nx **= 3", 2, "power assign");
+
+        /* 转义只在非 raw 字面量里解码：raw 要原样保留反斜杠。 */
+        let raw = {
+            let p = r.stmt_ptr("x = r\"a\\nb\"", 0);
+            if p.is_null() { Vec::new() } else { unsafe {
+                let v = (*(p as *const AssignNode)).value as *const StrNode;
+                std::slice::from_raw_parts((*v).data, (*v).len as usize).to_vec()
+            } }
+        };
+        r.ok(raw == b"a\\nb".to_vec(),
+             &std::format!("raw string keeps its backslash: {:?}", String::from_utf8_lossy(&raw)));
+        let cooked = {
+            let p = r.stmt_ptr("x = \"a\\nb\"", 0);
+            if p.is_null() { Vec::new() } else { unsafe {
+                let v = (*(p as *const AssignNode)).value as *const StrNode;
+                std::slice::from_raw_parts((*v).data, (*v).len as usize).to_vec()
+            } }
+        };
+        r.ok(cooked == b"a\nb".to_vec(),
+             &std::format!("plain string still decodes \\n: {:?}", String::from_utf8_lossy(&cooked)));
     }
 
     /* 已知未实现（本用例不要求，记录现状）：

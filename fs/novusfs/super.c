@@ -212,10 +212,43 @@ static void super_derive(novusfs_fs_t *fs) {
   fs->wal_bytes = fs->sb.wal_blocks * (UINT64)NOVUSFS_BLOCK_SIZE;
 }
 
+static int super_write_copy(novusfs_fs_t *fs, UINT64 blk,
+                            const novusfs_super_t *sb) {
+  memset(fs->blkbuf, 0, NOVUSFS_BLOCK_SIZE);
+  memcpy(fs->blkbuf, sb, sizeof(*sb));
+  return novusfs_write_block(fs, blk, fs->blkbuf);
+}
+
+/* Undo the fields novusfs_super_flush() stamped into sb when the pair could
+ * not be published.
+ *
+ * It deliberately does not restore the whole struct. `last_sb` is the last
+ * *published* superblock, i.e. one generation older; the ring pointers
+ * (wal_write_ptr / wal_tail_ptr) are advanced by the transaction in flight,
+ * not by this flush. Assigning the struct back rewound them to the previous
+ * group, so the retried flush published "ring empty" while this
+ * transaction's records still sat after the tail. The redo walk then found
+ * no group to replay, the home blocks kept their old contents, and
+ * novusfs_wal_commit_applied() still returned 0 - a truncate that freed
+ * nothing and wrote no inode reported success. */
+static void super_restore_stamp(novusfs_fs_t *fs,
+                                const novusfs_super_t *old) {
+  fs->sb.magic = old->magic;
+  fs->sb.version = old->version;
+  fs->sb.block_size = old->block_size;
+  fs->sb.sb_version = old->sb_version;
+  fs->sb.checksum = old->checksum;
+}
+
 int novusfs_super_flush(novusfs_fs_t *fs) {
+  novusfs_super_t old;
+  int have_old;
+
   if (fs == NULL || fs->dev == NULL || fs->blkbuf == NULL) {
     return -1;
   }
+  have_old = fs->last_sb_valid != 0u;
+  old = fs->last_sb;
   fs->sb.magic = NOVUSFS_MAGIC;
   fs->sb.version = NOVUSFS_VERSION;
   fs->sb.block_size = NOVUSFS_BLOCK_SIZE;
@@ -224,13 +257,30 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
 
   /* This is an ordered pair of block writes, not an atomic pair: a failure
    * after the primary write can leave the backup carrying older bytes.
-   * Mount validates both copies and selects the newer valid version. */
-  memset(fs->blkbuf, 0, NOVUSFS_BLOCK_SIZE);
-  memcpy(fs->blkbuf, &fs->sb, sizeof(fs->sb));
-  if (novusfs_write_block(fs, NOVUSFS_SB_PRIMARY, fs->blkbuf) != 0) {
+   * Mount validates both copies and selects the newer valid version.  That
+   * rule makes a half-written pair dangerous in the other direction too: if
+   * the primary succeeded and only the backup failed, mount would select the
+   * new primary even though this flush reports failure and the caller is
+   * rolling back its transaction.  Put the previous copy back on both slots
+   * before returning the error so a failed flush leaves no new version
+   * visible. */
+  if (super_write_copy(fs, NOVUSFS_SB_PRIMARY, &fs->sb) != 0) {
+    if (have_old) {
+      super_restore_stamp(fs, &old);
+    }
     return -1;
   }
-  if (novusfs_write_block(fs, NOVUSFS_SB_BACKUP, fs->blkbuf) != 0) {
+  if (super_write_copy(fs, NOVUSFS_SB_BACKUP, &fs->sb) != 0) {
+    /* The primary carries the new version while the backup does not. */
+    if (have_old) {
+      if (super_write_copy(fs, NOVUSFS_SB_PRIMARY, &old) != 0 ||
+          super_write_copy(fs, NOVUSFS_SB_BACKUP, &old) != 0) {
+        kputs("[NOVS] WARN superblock rollback incomplete after backup write failed\n");
+      } else {
+        (VOID)blkdev_flush(fs->dev);
+      }
+      super_restore_stamp(fs, &old);
+    }
     return -1;
   }
   /* Both copies carry the mount pointer, and the device only acknowledges
@@ -238,7 +288,24 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
    * medium leaves the previous version (or a torn pair) behind even though
    * the redo it describes is already durable, so the pair is not usable as
    * a commit point until this flush returns. */
-  return blkdev_flush(fs->dev);
+  if (blkdev_flush(fs->dev) != 0) {
+    /* A failed cache flush leaves it unknown which of the new copies will
+     * survive; write the previous pair back and flush it too, so a later
+     * successful flush cannot publish a superblock this call reported as
+     * failed. */
+    if (have_old) {
+      if (super_write_copy(fs, NOVUSFS_SB_PRIMARY, &old) != 0 ||
+          super_write_copy(fs, NOVUSFS_SB_BACKUP, &old) != 0 ||
+          blkdev_flush(fs->dev) != 0) {
+        kputs("[NOVS] WARN superblock rollback incomplete after flush failed\n");
+      }
+      super_restore_stamp(fs, &old);
+    }
+    return -1;
+  }
+  fs->last_sb = fs->sb;
+  fs->last_sb_valid = 1u;
+  return 0;
 }
 
 int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
@@ -293,6 +360,8 @@ int novusfs_super_read(novusfs_fs_t *fs, blkdev_t *dev) {
       memcpy(&fs->sb, &primary, sizeof(primary));
     }
     super_derive(fs);
+    fs->last_sb = fs->sb;
+    fs->last_sb_valid = 1u;
     fs->mounted = 1;
     fs->next_txid = 1;
     return 0;

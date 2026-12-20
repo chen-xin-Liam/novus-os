@@ -46,8 +46,20 @@ int ext4_extents_on(ext4_fs_t *fs);
 
 /* Name a block the caller allocated and filled at `lblk` in a classic block
  * map, creating the indirect blocks the map is missing. The block itself is
- * counted by the call, and stays with the caller when the call fails. */
+ * counted by the call, and stays with the caller when the call fails with -1:
+ * every pointer slot the call wrote was put back to zero, so the caller can
+ * release the block. Returns -2 when the call failed and a pointer slot it
+ * wrote could not be cleared - the map on the medium may still name the
+ * caller's block, so the caller must NOT release it (leaking is the safe
+ * outcome). */
 int blockmap_link(ext4_fs_t *fs, ext4_inode_t *in, UINT32 lblk, UINT64 blk);
+
+/* Rollback pair for a block-map link whose inode write failed: snapshot the
+ * pointer blocks blockmap_link() is about to rewrite, then undo the link and
+ * hand the block(s) back. */
+int ext4_blockmap_link_snap(ext4_fs_t *fs, const ext4_inode_t *in, UINT32 lblk);
+int ext4_blockmap_link_undo(ext4_fs_t *fs, const ext4_inode_t *now, UINT32 lblk,
+                            UINT64 newblk);
 
 /* Free every data block of an inode and reset its extent tree. Returns -1
  * when the tree is not one this driver can walk, in which case nothing was

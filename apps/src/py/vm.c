@@ -891,9 +891,70 @@ static int parse_float_str(const uint8_t *p, uint16_t len, double *out) {
     return 0;
 }
 
+/* int(x, base): `int('ff', 16)` was a ValueError because the second argument
+ * was never read at all — bi_int() cast nargs away and always parsed base 10.
+ * Base 0 means "take it from the prefix", and an explicit 2/8/16 also accepts
+ * the matching prefix, exactly like CPython. */
+static int digit_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_int_str_base(const uint8_t *p, uint16_t len, int base, int64_t *out) {
+    uint16_t i = 0;
+    while (i < len && bm_is_space(p[i])) i++;
+    int neg = 0;
+    if (i < len && (p[i] == '+' || p[i] == '-')) { neg = (p[i] == '-'); i++; }
+    if (base == 0) {
+        base = 10;
+        if (i + 1 < len && p[i] == '0') {
+            uint8_t c = p[i + 1];
+            if (c == 'x' || c == 'X') { base = 16; i += 2; }
+            else if (c == 'o' || c == 'O') { base = 8; i += 2; }
+            else if (c == 'b' || c == 'B') { base = 2; i += 2; }
+        }
+    } else if (base == 16 || base == 8 || base == 2) {
+        if (i + 1 < len && p[i] == '0') {
+            uint8_t c = p[i + 1];
+            if ((base == 16 && (c == 'x' || c == 'X')) ||
+                (base == 8  && (c == 'o' || c == 'O')) ||
+                (base == 2  && (c == 'b' || c == 'B'))) i += 2;
+        }
+    }
+    int64_t v = 0;
+    int any = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c == '_') { i++; continue; }             /* 1_000 / 0xff_ff */
+        int d = digit_val(c);
+        if (d < 0 || d >= base) break;
+        if (v > (INT64_MAX - d) / base) return -1;   /* does not fit int64 */
+        v = v * base + d;
+        any = 1;
+        i++;
+    }
+    if (!any) return -1;
+    while (i < len && bm_is_space(p[i])) i++;
+    if (i != len) return -1;                          /* trailing junk */
+    *out = neg ? -v : v;
+    return 0;
+}
+
 static PyObject *bi_int(PyObject *args, uint16_t nargs) {
-    (void)nargs;
     PyObject *a = ((PyObject **)args)[0];
+    int have_base = 0;
+    int64_t base = 10;
+    if (nargs >= 2) {
+        PyObject *b = ((PyObject **)args)[1];
+        if (!b || (b->kind != PY_INT && b->kind != PY_BOOL)) return bm_error("TypeError", 9);
+        base = (b->kind == PY_INT) ? ((PyInt *)b)->value : (b == PY_TRUE_OBJ ? 1 : 0);
+        have_base = 1;
+        /* CPython: a base only pairs with a string; int(3, 10) is a TypeError. */
+        if (a && a->kind != PY_STR) return bm_error("TypeError", 9);
+        if (base != 0 && (base < 2 || base > 36)) return bm_error("ValueError", 10);
+    }
     if (!a) return py_int_new(0);
     if (a->kind == PY_INT) return a;
     if (a->kind == PY_FLOAT) return py_int_new((int64_t)((PyFloat *)a)->value);
@@ -901,7 +962,11 @@ static PyObject *bi_int(PyObject *args, uint16_t nargs) {
     if (a->kind == PY_STR) {
         PyStr *s = (PyStr *)a;
         int64_t v = 0;
-        if (parse_int_str(s->data, s->len, &v) < 0) return bm_error("ValueError", 10);
+        /* No base given: CPython still accepts underscores (`int('1_000')`),
+         * which the decimal-only parser rejected as trailing junk. */
+        if (have_base ? (parse_int_str_base(s->data, s->len, (int)base, &v) < 0)
+                      : (parse_int_str_base(s->data, s->len, 10, &v) < 0))
+            return bm_error("ValueError", 10);
         return py_int_new(v);
     }
     return bm_error("TypeError", 9);
@@ -1234,6 +1299,8 @@ static PyObject *bi_sum(PyObject *args, uint16_t nargs) {
     return acc;
 }
 
+static int fmt_float_prec(char *buf, double d, int prec);   /* defined below */
+
 /* Round half to even, like CPython's round(). There is no libm on this target,
  * so the fraction comes out of the int64 conversion instead of floor()/rint().
  * The old code rounded halves away from zero and ignored ndigits entirely:
@@ -1285,6 +1352,23 @@ static PyObject *bi_round(PyObject *args, uint16_t nargs) {
         }
         int64_t k = nd < 0 ? -nd : nd;
         if (k > 22) k = 22;                 /* past double precision: no-op */
+        if (nd >= 0) {
+            /* round(2.675, 2) is 2.67, not 2.68: the nearest double to 2.675 is
+             * 2.674999999999999822, so rounding the *value* to two decimals
+             * goes down. Scaling in binary (v * 100 = 267.49999999999994,
+             * +0.5, truncate) landed on 268 and printed 2.68 — CPython rounds
+             * the decimal digits of the true double instead. Rendering with
+             * fmt_float_prec() gives those digits; parse them back. */
+            double mag = v < 0 ? -v : v;
+            if (mag < 1.0e15) {
+                char rbuf[48];
+                int rn = fmt_float_prec(rbuf, v, (int)k);
+                double rv = 0.0;
+                if (rn > 0 &&
+                    parse_float_str((const uint8_t *)rbuf, (uint16_t)rn, &rv) == 0)
+                    return py_float_new(rv);
+            }
+        }
         double scale = 1.0;
         for (int64_t j = 0; j < k; j++) scale *= 10.0;
         double s = (nd < 0) ? v / scale : v * scale;
@@ -1313,7 +1397,14 @@ static PyObject *bi_type(PyObject *args, uint16_t nargs) {
         case PY_CLASS:   return py_str_new((const uint8_t *)"type", 4);
         case PY_INSTANCE: return py_str_new((const uint8_t *)"instance", 8);
         case PY_MODULE:  return py_str_new((const uint8_t *)"module", 6);
-        case PY_EXCEPTION: return py_str_new((const uint8_t *)"Exception", 9);
+        /* The class the exception actually is: `type(e)` used to answer the
+         * literal string "Exception" for a KeyError, a ValueError and
+         * everything else. */
+        case PY_EXCEPTION: {
+            PyException *ex = (PyException *)a;
+            if (ex->cls && ex->cls->name) return (PyObject *)ex->cls->name;
+            return py_str_new((const uint8_t *)"Exception", 9);
+        }
         case PY_CODE:    return py_str_new((const uint8_t *)"code", 4);
         case PY_BUILTIN_FN: return py_str_new((const uint8_t *)"builtin_function_or_method", 25);
     }
@@ -2438,6 +2529,64 @@ static void rb_fill(ReprBuf *b, char ch, uint32_t n) {
     while (n--) rb_put(b, &ch, 1);
 }
 
+/* Round `ip + frac` to `prec` decimals, ties to even — the rule CPython's
+ * `%f` and round() follow. The double's fraction is exact (v - ip for
+ * |v| < 2^52) and has a terminating binary expansion, so "do these digits end
+ * in exactly ...5?" can be answered exactly rather than by trusting the
+ * scaled double: frac = num / 2^k, hence frac * 10^prec = num * 5^prec /
+ * 2^(k-prec), and that ends in .5 exactly when the numerator's remainder
+ * modulo 2^(k-prec) is 2^(k-prec-1). The old `frac*scale + 0.5` truncation
+ * rounded halves up, so `'%.0f' % 2.5` printed 3 where CPython prints 2. */
+static void frac_round_half_even(double frac, int prec, uint64_t scale,
+                                 int64_t *ip, uint64_t *out) {
+    *out = 0;
+    if (frac <= 0.0) return;
+    double scaled = frac * (double)scale;
+    uint64_t d = (uint64_t)scaled;
+    double rem = scaled - (double)d;
+    /* No tolerance here: an exact 0.5 falls through to the exact-binary branch
+     * below, which decides the case properly, while a value within 1e-12 of a
+     * half was previously rounded up even when the true number was below it. */
+    if (rem > 0.5) {
+        if (++d >= scale) { (*ip)++; d -= scale; }
+        *out = d;
+        return;
+    }
+    if (rem < 0.5) { *out = d; return; }
+
+    /* Near a half: decide from the exact binary value. */
+    union { double d; uint64_t u; } bits;
+    bits.d = frac;
+    int e = (int)((bits.u >> 52) & 0x7FF);
+    uint64_t num = (bits.u & ((1ULL << 52) - 1)) | (1ULL << 52);
+    int k = 52 + 1023 - e;                  /* frac == num / 2^k */
+    int q = k - prec;
+    if (q <= 0) {                           /* scaled value is an integer */
+        *out = d;
+        return;
+    }
+    if (q > 120) { *out = d; return; }      /* way below half: round down */
+    unsigned __int128 t = (unsigned __int128)num;
+    for (int i = 0; i < prec; i++) t *= 5u;
+    unsigned __int128 mask = ((unsigned __int128)1 << q) - 1;
+    unsigned __int128 half = (unsigned __int128)1 << (q - 1);
+    unsigned __int128 r = t & mask;
+    if (r > half) {
+        if (++d >= scale) { (*ip)++; d -= scale; }
+        *out = d;
+        return;
+    }
+    if (r < half) { *out = d; return; }
+    /* An exact tie rounds to the even digit. With prec == 0 there is no
+     * fraction digit at all — the digit being kept is the last digit of the
+     * integer part, so `'%.0f' % 1.5` must go to 2 (odd -> up) while
+     * `'%.0f' % 2.5` stays 2 (already even). Testing `d & 1` there always
+     * looked even and printed 1. */
+    unsigned last = (prec == 0) ? (unsigned)(*ip & 1) : (unsigned)(d & 1u);
+    if (last) { if (++d >= scale) { (*ip)++; d -= scale; } }
+    *out = d;
+}
+
 /* Fixed-point rendering with an explicit number of decimals: `%f` always keeps
  * six, `%.2f` keeps two, and the value is rounded (not truncated) like CPython. */
 static int fmt_float_prec(char *buf, double d, int prec) {
@@ -2455,8 +2604,8 @@ static int fmt_float_prec(char *buf, double d, int prec) {
     double frac = v - (double)ip;
     uint64_t scale = 1;
     for (int i = 0; i < prec; i++) scale *= 10u;
-    uint64_t f = (uint64_t)(frac * (double)scale + 0.5);
-    if (f >= scale) { ip++; f -= scale; }
+    uint64_t f = 0;
+    frac_round_half_even(frac, prec, scale, &ip, &f);
     if (neg) buf[n++] = '-';
     n += fmt_int(buf + n, ip);
     if (prec > 0) {
@@ -2468,7 +2617,20 @@ static int fmt_float_prec(char *buf, double d, int prec) {
     return n;
 }
 
-static PyObject *vm_str_format(PyStr *fmt, PyObject *arg) {
+/* `'a %s b' % x` used to take a fresh 64 KiB buffer out of the 256 KiB object
+ * arena on *every* call and never give it back, so four `%` expressions in one
+ * program were enough to make a plain print() fail with MemoryError — the
+ * arena was empty by the time the fourth format asked for its scratch space
+ * (measured: `print('%.0f' % 0.5); print('%.0f' % 1.5); print('%.1f' % 0.25);
+ * print('%.1f' % 0.35)` died with "uncaught MemoryError"). One shared scratch
+ * buffer is enough: the renderer never re-enters itself (a nested `%` is
+ * evaluated before its enclosing call), and the result is copied into a fresh
+ * PyStr before returning. Re-entry, if it ever happens, falls back to the
+ * arena exactly as before. */
+static uint8_t vm_fmt_scratch[65536];
+static int vm_fmt_scratch_busy;
+
+static PyObject *vm_str_format_body(PyStr *fmt, PyObject *arg, uint8_t *scratch) {
     PyObject *single[1];
     PyObject **vals;
     uint16_t nvals;
@@ -2485,7 +2647,7 @@ static PyObject *vm_str_format(PyStr *fmt, PyObject *arg) {
     ReprBuf out;
     out.cap = 65535;
     out.len = 0;
-    out.buf = (uint8_t *)py_arena_alloc(out.cap, 8);
+    out.buf = scratch;
     if (!out.buf) return bm_error("MemoryError", 11);
 
     uint16_t vi = 0;
@@ -2603,6 +2765,19 @@ static PyObject *vm_str_format(PyStr *fmt, PyObject *arg) {
 
     if (vi != nvals) return bm_error("TypeError", 9);   /* unused arguments */
     return py_str_new(out.buf, (uint16_t)out.len);
+}
+
+static PyObject *vm_str_format(PyStr *fmt, PyObject *arg) {
+    if (!vm_fmt_scratch_busy) {
+        vm_fmt_scratch_busy = 1;
+        PyObject *r = vm_str_format_body(fmt, arg, vm_fmt_scratch);
+        vm_fmt_scratch_busy = 0;
+        return r;
+    }
+    /* Re-entered: give this call its own buffer. */
+    uint8_t *tmp = (uint8_t *)py_arena_alloc(65535, 8);
+    if (!tmp) return bm_error("MemoryError", 11);
+    return vm_str_format_body(fmt, arg, tmp);
 }
 
 /* CPython's (start, end) slice bounds, clamped onto [0, len]. Negative values

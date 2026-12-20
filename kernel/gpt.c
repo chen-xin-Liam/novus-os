@@ -97,6 +97,9 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   UINT32  header_size;
   UINT32  stored_crc;
   UINT32  crc;
+  UINT32  array_crc;        /* running CRC-32 of the entry array bytes */
+  UINT32  array_crc_stored; /* the header's PartitionEntryArrayCRC32 */
+  UINT64  crc_left;         /* array bytes still to be covered by the CRC */
   UINT64  entry_lba;
   UINT32  entry_count;
   UINT32  entry_size;
@@ -155,6 +158,14 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
     return GPT_E_DAMAGED;
   }
 
+  /* The array's own checksum. It is the only field that can tell a table
+   * whose entries arrived intact from one where a single byte of an entry
+   * changed on the medium: the header CRC covers the header, not the
+   * 16 KiB of entries it points at. Read it out here, before `gpt_block`
+   * is reused for the array itself, and fold the bytes in as they are
+   * read (novus_rs_crc32 chains through `seed`). */
+  array_crc_stored = le32(hdr + 88);
+
   /* Only after the header checksum succeeds are its array location and
    * dimensions trusted to drive reads from the device.
    * The following range checks bound that array to device blocks. */
@@ -177,25 +188,45 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   if (per_block == 0) {
     return GPT_E_DAMAGED;
   }
-  blocks = ((UINT64)entry_count + (UINT64)per_block - 1u) /
-           (UINT64)per_block;
+  blocks = ((UINT64)entry_count + (UINTN)per_block - 1u) /
+           (UINTN)per_block;
+  /* The array has to be on the device in full. It used to be walked until
+   * the device ran out and the shortened result was returned as success,
+   * so a header naming an array past the end produced a table with the
+   * partitions that happened to fit and no error at all. */
+  if (entry_lba + blocks > (dev->sector_count / (UINT64)spb)) {
+    GPT_SAY("entry array runs past the end of the device");
+    return GPT_E_DAMAGED;
+  }
+  array_crc = 0;
+  crc_left = (UINT64)entry_count * (UINT64)entry_size;
 
-  /* `index` walks the entry array, `stored` counts what was kept. */
-  for (i = 0; i < blocks && index < (UINTN)entry_count &&
-              stored_count < GPT_MAX_PARTITIONS;
-       i++) {
+  /* `index` walks the entry array, `stored` counts what was kept. Every
+   * block of the array is read even after the table is full: the checksum
+   * covers the whole array, so stopping early would report a good table as
+   * damaged. `gpt_take_entry` refuses the extra entries on its own. */
+  for (i = 0; i < blocks && index < (UINTN)entry_count; i++) {
     UINT8 *buf = gpt_block;
     UINTN  k;
 
-    if (entry_lba + i >= dev->sector_count / (UINT64)spb) {
-      break;
-    }
     if (blkdev_read(dev, blkdev_lba_to_sector(dev, entry_lba + i),
                     (UINTN)spb, buf) != 0) {
       /* A partially read array is a damaged table, not a small one: the
        * caller must not treat the missing entries as unused slots. */
       damaged = 1;
       break;
+    }
+    /* Only the entry bytes count: the last block is usually padded with
+     * unused slots and the checksum the writer computed does not cover
+     * them. */
+    {
+      UINT64 take = (UINT64)per_block * (UINT64)GPT_ENTRY_SIZE;
+
+      if (take > crc_left) {
+        take = crc_left;
+      }
+      array_crc = novus_rs_crc32(array_crc, buf, (UINTN)take);
+      crc_left -= take;
     }
     /* `index` advances for every on-disk slot, including unused entries;
      * `stored_count` only advances for accepted partitions.
@@ -206,7 +237,20 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
     }
   }
 
-  out->count = stored_count;
+  /* Every entry the header claims was read and the checksum matches what
+   * the header recorded, or the entries are not the ones that were
+   * written. Neither half is optional: a table whose array did not match
+   * used to be published entry by entry, and a flipped byte in an unused
+   * slot became a partition with a random range pointing anywhere on the
+   * disk. Nothing derived from a mismatched array may reach the caller. */
+  if (!damaged && (crc_left != 0 || array_crc != array_crc_stored)) {
+    GPT_SAY("entry array CRC mismatch");
+    memset(out->part, 0, sizeof(out->part));
+    out->count = 0;
+    return GPT_E_DAMAGED;
+  }
+
+  out->count = damaged ? 0 : stored_count;
   return damaged ? GPT_E_DAMAGED : 0;
 }
 

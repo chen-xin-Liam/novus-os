@@ -51,6 +51,12 @@ typedef enum {
  * the component limit, or a deep path is silently cut in half. */
 #define VFS_PATH_MAX 256u
 
+/* Deepest path the dispatch layer can be handed. A component costs at least
+ * one character plus the separator that follows it, so VFS_PATH_MAX bounds the
+ * component count; the path walkers size their "step back out of .." stack
+ * from this instead of a magic number that could drift away from the limit. */
+#define VFS_MAX_DEPTH (VFS_PATH_MAX / 2u + 1u)
+
 typedef struct vfs_fs vfs_fs_t;
 
 /* Directory enumeration callback: one call per entry, in directory order. */
@@ -193,6 +199,19 @@ int vfs_write_file(vfs_fs_t *fs, const char *path, const void *buf,
  * tail. The syscall layer used to reach for unlink + creat instead, which
  * destroys the entry outright if the create then fails. */
 int vfs_truncate(vfs_fs_t *fs, UINT32 ino);
+
+/* Append `len` bytes at the current end of `ino`, independent of any caller
+ * cursor: this is what open(O_APPEND) means. The end is read from the back end
+ * on every call, so a second writer that grew the file between two writes
+ * cannot make these bytes land in the middle of it.
+ *
+ * Returns the byte count written (a short count is possible, as with write()),
+ * or a negative value with nothing appended: -1 for a missing inode, a
+ * non-file, a read-only volume or a refused back-end write, -5 when the back
+ * end has no stat so the end is unknown. `end`, when not NULL, receives the new
+ * size on success. */
+INT64 vfs_append_write(vfs_fs_t *fs, UINT32 ino, const void *buf, UINT32 len,
+                       UINT64 *end);
 
 /* Space of the volume that holds `path`: total and free bytes, 0 on success.
  * Answers for the back end the path resolves to, so a mount point reports its

@@ -523,6 +523,39 @@ int main(void) {
     CHECK(r != 0u);
     CHECK(ntfs_lookup(&fs, fs.root_record, longname) == r);
 
+    /* A 255-unit name plus resident data has no room for the 700-byte
+     * growth reservation in a 1024-byte record. The record builder used to
+     * memset it anyway, writing past the stack record into the next local
+     * array. The attribute has to shrink to its actual value length (or go
+     * to clusters) and the data has to read back intact. */
+    {
+      char   longdata[NTFS_NAME_MAX + 1u];
+      char   longdir[NTFS_NAME_MAX + 1u];
+      UINT8  lback[16];
+      UINT32 lr;
+      UINT32 ld;
+
+      memset(longdata, 'N', NTFS_NAME_MAX);
+      longdata[NTFS_NAME_MAX] = '\0';
+      memset(lback, 0, sizeof(lback));
+      lr = ntfs_create_with_data(&fs, fs.root_record, longdata, payload,
+                                 sizeof(payload));
+      CHECK(lr != 0u);
+      CHECK(ntfs_lookup(&fs, fs.root_record, longdata) == lr);
+      CHECK(ntfs_data_read(&fs, lr, 0u, lback, sizeof(lback)) ==
+            (int)sizeof(lback));
+      CHECK(memcmp(lback, payload, sizeof(lback)) == 0);
+
+      memset(longdir, 'D', NTFS_NAME_MAX);
+      longdir[NTFS_NAME_MAX] = '\0';
+      ld = ntfs_mkdir(&fs, fs.root_record, longdir);
+      CHECK(ld != 0u);
+      CHECK(ntfs_lookup(&fs, fs.root_record, longdir) == ld);
+      CHECK(ntfs_lookup(&fs, ld, ".") == ld);
+      seen = audit_block_index(&fs, fs.root_record, &bad);
+      CHECK(bad == 0u);
+    }
+
     /* One unit more is refused rather than truncated to 255. */
     memset(longname, 'M', NTFS_NAME_MAX + 1u);
     longname[NTFS_NAME_MAX + 1u] = '\0';

@@ -92,6 +92,12 @@ const LONG_FNAME_GZ: &str = "1f8b080800000000000a706167652e68746d6c00f3cb2f2b2d5
 /* 前 60 字节（流被截断）。 */
 const LONG_TRUNC: &str = "f3cb2f2b2d56f00f5648494dcb492c495528492d2ed15378dad7fd7ccfca676b173f9bd6fe6c6bf78bf5531f37";
 
+/* 块序 fixed → dynamic → fixed：三块各出一个字面量 'A'/'B'/'C'。由
+ * scripts/browser-inflate-mixed-gen.py 逐位拼出，并先过 zlib.decompress
+ * （-15）确认是合法流；解码器若把中间动态块的两棵树继续用在第三块上，
+ * 得到的不是错误而是错字（"ABB"），页面正文就此改字。 */
+const MIXED_FIXED_DYN_FIXED: &str = "7204100007020000000040defc47e19c01";
+
 /* NoCompression ⇒ stored 块。 */
 const STORED: &str = "011f00e0ff73746f7265642d626c6f636b207061796c6f61642030313233343536373839";
 
@@ -182,6 +188,16 @@ fn main() {
     /* 5. 动态 Huffman（BTYPE=10）整块 7908 字节。 */
     r.decodes("deflate dynamic", b"deflate", &hex(DYN), &dyna);
     r.ok("dynamic 长度", dyna.len() == 7908, &format!("{}", dyna.len()));
+
+    /* 5b. 固定 / 动态 / 固定 三种块交替：第三块必须用固定树。表是"上一次
+     *     装的是哪一套"的缓存，动态块换了表却不失效，第三块就会用错表 -
+     *     而且 zlib 风格的解码器在这种情况下往往照样返回成功。 */
+    r.decodes(
+        "fixed-dynamic-fixed",
+        b"deflate",
+        &hex(MIXED_FIXED_DYN_FIXED),
+        b"ABC",
+    );
 
     /* 6. stored 块（BTYPE=00）走字节对齐的直拷路径。 */
     r.decodes(

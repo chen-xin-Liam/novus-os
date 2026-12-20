@@ -549,6 +549,11 @@ int main(void) {
                   &mode) == 0);
   CHECK(size == 0u);
   CHECK(mode == VFS_MODE_FILE);
+  /* Scanning a directory must mark it scanned. The write used to go through
+   * a node pointer taken before nodes_reserve() moved the table: it landed
+   * in freed memory and left the real node unscanned, so every later lookup
+   * walked and appended the 300 names again (fs.used 301 -> 601). */
+  CHECK(fs.used == BIG_FILES + 1u);
 #endif
 
   /* 7. The struct mounts again after an unmount: no stale table is reused. */

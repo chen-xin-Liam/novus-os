@@ -43,6 +43,7 @@ fn main() {
     const P: u8 = html_ua::SUP;
     const S2: u8 = html_ua::SUB;
     const M: u8 = html_ua::MARK;
+    const G: u8 = html_ua::BIG;
 
     /* 粗体：语义标签就该粗。 */
     r.one("b", B);
@@ -50,13 +51,17 @@ fn main() {
     r.one("th", B);
     r.one("dt", B);
 
-    /* 六个标题级别都要粗，一个都不能漏。 */
-    r.one("h1", B);
-    r.one("h2", B);
+    /* 六个标题级别都要粗，一个都不能漏。前两级另带 2 倍字号：字模只有一套
+     * 5x7 小字，光加粗会把笔画糊在一起（真实截图里 `<h2>` 比正文更难点），
+     * 放大才是缺省样式表里标题的本意。三级往下只加粗，分级因此还分得开。 */
+    r.one("h1", B | G);
+    r.one("h2", B | G);
     r.one("h3", B);
     r.one("h4", B);
     r.one("h5", B);
     r.one("h6", B);
+    r.one("H1", B | G);
+    r.one("H2", B | G);
 
     /* 大小写：HTML 标签名不区分大小写。 */
     r.one("B", B);

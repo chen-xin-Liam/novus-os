@@ -208,8 +208,24 @@ pub fn localtime() -> Option<LocalTime> {
     if result == 0 { Some(now) } else { None }
 }
 
-pub fn tz_hours() -> i64 {
-    call(68, 0, 0, 0, 0)
+/// The clock's zone offset in hours, or `None` when the kernel did not answer
+/// with an offset.
+///
+/// A refused request comes back as a negative errno (-6 = SVC_EPERM), not as
+/// zero, so the raw value must never be used as an offset: the settings page
+/// printed "UTC-06:00" on a machine whose kernel was at +8, because the
+/// service layer refused SYS_TZ for a caller without the clock capability and
+/// the -6 was formatted like any other zone. Anything outside the range the
+/// kernel accepts is a failure, not a zone.
+pub fn tz_hours() -> Option<i64> {
+    let hours = call(68, 0, 0, 0, 0);
+    let max = crate::tzfmt::TZ_MAX;
+
+    if hours >= -max && hours <= max {
+        Some(hours)
+    } else {
+        None
+    }
 }
 
 /// `hours` is signed: the kernel shifts the clock display by `hours * 3600` and

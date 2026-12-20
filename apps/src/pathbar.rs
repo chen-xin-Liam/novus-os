@@ -83,17 +83,23 @@ impl Bar {
 
     /// 插入一段文字（全选时先替换），插在插入点处。装不下、含控制符或空串
     /// 返回 false，且不改动已有内容：半截路径会把用户带到另一个目录。
+    ///
+    /// 「不改动」也包括全选状态：以前先清掉整行再判容量，于是全选之后粘一段
+    /// 超长的路径，容量检查失败返回 false，行里的路径却已经被清空——用户看到
+    /// 的是「粘贴没反应」加一个空地址栏，回退也救不回来。容量先算，放不下就
+    /// 原样保留选中和文字。
     pub fn insert(&mut self, s: &str) -> bool {
         if s.is_empty() || !printable(s) {
+            return false;
+        }
+        let base = if self.all { 0 } else { self.len };
+        if base + s.len() > CAP - 1 {
             return false;
         }
         if self.all {
             self.len = 0;
             self.caret = 0;
             self.all = false;
-        }
-        if self.len + s.len() > CAP - 1 {
-            return false;
         }
         let at = self.caret;
         let tail = self.len - at;
@@ -229,6 +235,11 @@ pub fn drop_last(buf: &[u8], len: usize) -> usize {
 /// `join` 给出目录自己——`stat` 当然命中，于是 2..100 全被跳过，最后报
 /// 「目标名称过长」，一次复制都做不成。这里只用 `out` 的容量作上限，并
 /// 只在字符边界上截断，保证输出永远是合法 UTF-8。
+///
+/// 编号写在扩展名前面（`报告 (2).pdf`），不是挂在末尾（`报告.pdf (2)`）：
+/// 后者在名字被截短的时候会先把 `.pdf` 剪掉，副本于是没有后缀——文件管理器
+/// 靠后缀挑打开方式，一个没有后缀的副本双击就是「没有程序能打开」。罗马
+/// 数字/字母编号用不到这里，`n` 永远是十进制。
 pub fn numbered(name: &str, n: u32, out: &mut [u8]) -> Option<usize> {
     if n == 0 {
         return None;
@@ -261,16 +272,48 @@ pub fn numbered(name: &str, n: u32, out: &mut [u8]) -> Option<usize> {
     if sn >= out.len() {
         return None;
     }
-    let room = out.len() - sn;
     let nb = name.as_bytes();
-    let mut cut = nb.len().min(room);
-
-    while cut > 0 && cut < nb.len() && nb[cut] & 0xc0 == 0x80 {
+    /* 最后一个点分出的后缀。开头是点（`.bashrc`）和结尾是点（`名字.`）
+     * 都不算扩展名：前者是隐藏文件，后者是空后缀。 */
+    let mut ext_at = nb.len();
+    let mut k = nb.len();
+    while k > 0 {
+        k -= 1;
+        if nb[k] == b'.' {
+            if k > 0 && k + 1 < nb.len() {
+                ext_at = k;
+            }
+            break;
+        }
+    }
+    /* 扩展名要留够位置，但主名至少留一个字节，否则会造出「 (2).pdf」
+     * 这种整条名字只剩编号的东西。 */
+    let mut keep_ext = 0usize;
+    if ext_at < nb.len() && (nb.len() - ext_at) + sn + 1 <= out.len() {
+        keep_ext = nb.len() - ext_at;
+    }
+    let mut stem_len = nb.len() - keep_ext;
+    let mut room = out.len() - sn - keep_ext;
+    let mut cut = stem_len.min(room);
+    while cut > 0 && cut < stem_len && nb[cut] & 0xc0 == 0x80 {
         cut -= 1;
+    }
+    if cut == 0 && keep_ext > 0 {
+        /* 只剩一个多字节字符的首字节位置：连主名的第一个字符都放不进去。
+         * 这时宁可丢掉后缀，也不要留下「 (2).txt」这种整条名字只剩编号的
+         * 东西——调用方拿它去 stat 会建出一个谁都不认识的空名文件。 */
+        keep_ext = 0;
+        stem_len = nb.len();
+        room = out.len() - sn;
+        cut = stem_len.min(room);
+        while cut > 0 && cut < stem_len && nb[cut] & 0xc0 == 0x80 {
+            cut -= 1;
+        }
     }
     out[..cut].copy_from_slice(&nb[..cut]);
     out[cut..cut + sn].copy_from_slice(&suffix[..sn]);
-    Some(cut + sn)
+    out[cut + sn..cut + sn + keep_ext].copy_from_slice(&nb[stem_len..]);
+    Some(cut + sn + keep_ext)
 }
 
 /// `child` 是否落在 `parent` 目录的里面（严格包含，不含它自己）。
@@ -341,28 +384,55 @@ pub fn resolve(cur: &str, typed: &str, out: &mut [u8; CAP]) -> Option<usize> {
     raw[rn..rn + typed.len()].copy_from_slice(typed.as_bytes());
     rn += typed.len();
 
-    /* 折叠重斜杠、去掉末尾斜杠，但保底一个 '/'。 */
+    /* 重斜杠、`.` 和 `..` 都在这里折掉，末尾不加斜杠，但保底一个 '/'。
+     *
+     * `.` / `..` 必须在这一层解决，不能指望后端：`/disk0/..` 只在该文件系统
+     * 恰好存着一条 `..` 记录时才解析得出来。NovusFS、ext4、NTFS 都存，所以
+     * 系统盘上一直看不出问题；FAT / exFAT 的根目录没有 `..`，在 U 盘上打
+     * `..` 就报「没有这个目录」——同一个地址，两个文件系统两种结果，那就不
+     * 是地址。根目录上的 `..` 停在根：`/../x` 是 `/x`，不是错误。
+     *
+     * 逐段重建而不是就地改 `raw`：`..` 要把已经写出去的那一段回退掉，而
+     * `raw` 里可能还夹着重复斜杠。`out` 同时也是回退用的栈。 */
     out[0] = b'/';
     let mut n = 1usize;
-    for &b in &raw[..rn] {
-        if b == b'/' {
-            if out[n - 1] != b'/' {
-                if n == CAP - 1 {
-                    return None;
-                }
-                out[n] = b;
-                n += 1;
+    let mut i = 0usize;
+    while i < rn {
+        while i < rn && raw[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < rn && raw[i] != b'/' {
+            i += 1;
+        }
+        let seg = &raw[start..i];
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            /* 退一段：回到上一层的分隔符，再把它自己也退掉。 */
+            while n > 1 && out[n - 1] != b'/' {
+                n -= 1;
+            }
+            if n > 1 {
+                n -= 1;
             }
             continue;
         }
-        if n == CAP - 1 {
-            return None;
+        if n > 1 {
+            if n == CAP - 1 {
+                return None;
+            }
+            out[n] = b'/';
+            n += 1;
         }
-        out[n] = b;
-        n += 1;
-    }
-    if n > 1 && out[n - 1] == b'/' {
-        n -= 1;
+        for &b in seg {
+            if n == CAP - 1 {
+                return None;
+            }
+            out[n] = b;
+            n += 1;
+        }
     }
     Some(n)
 }

@@ -941,6 +941,16 @@ static UINT32 ntf_put_attr_resident(UINT8 *rec, UINT32 off, UINT32 type,
   return ntf_put_attr_resident_cap(rec, off, type, id, value, vlen, vlen);
 }
 
+/* Room for one attribute of `total` bytes plus the 8-byte end marker. The
+ * builders below used to write attributes and a fixed 700-byte DATA
+ * reservation without asking whether the 1024-byte record could hold them:
+ * a long FILE_NAME (up to 576 bytes of value) plus that reservation wrote
+ * hundreds of bytes past the stack `rec[NTFS_RECORD_SIZE]`. */
+static int ntf_attr_room(UINT32 off, UINT32 total) {
+  if (off > NTFS_RECORD_SIZE || total > NTFS_RECORD_SIZE - off) return 0;
+  return NTFS_RECORD_SIZE - off - total >= 8u;
+}
+
 static UINT32 ntf_put_attr_nonres(UINT8 *rec, UINT32 off, UINT32 type,
                                   UINT16 id, UINT64 lcn, UINT64 clusters,
                                   UINT64 data_size, UINT64 alloc_size) {
@@ -1027,26 +1037,43 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   /* STANDARD_INFORMATION. */
   memset(v, 0, 48u);
   ntf_st32(v, 0x20u); /* FILE_ATTRIBUTE_ARCHIVE */
+  if (!ntf_attr_room(off, ntf_align8(NTFS_ATTR_HDR + 48u))) {
+    return -1;
+  }
   off += ntf_put_attr_resident(rec, off, NTFS_AT_STANDARD_INFO, id++, v, 48u);
 
   /* FILE_NAME. */
   memset(v, 0, sizeof(v));
   vlen = ntf_filename_value(v, parent, name, is_dir, size, 1u);
+  if (!ntf_attr_room(off, ntf_align8(NTFS_ATTR_HDR + vlen))) {
+    return -1;
+  }
   off += ntf_put_attr_resident(rec, off, NTFS_AT_FILE_NAME, id++, v, vlen);
 
   if (!is_dir) {
-    if (data_len <= 700u) {
-      /* Reserve room so the first write can grow the resident value in
-       * place without rebuilding the attribute list. */
+    /* The 700-byte reservation is only a convenience for growing the first
+     * write in place. With a long FILE_NAME it may not fit beside it, in
+     * which case the attribute is stored at its exact value length; if even
+     * that does not fit, the data goes to clusters like any larger file. */
+    UINT32 res_total = ntf_align8(NTFS_ATTR_HDR + data_len);
+    if (data_len <= 700u && ntf_attr_room(off, res_total)) {
+      UINT32 cap = data_len;
+      if (ntf_attr_room(off, ntf_align8(NTFS_ATTR_HDR + 700u))) {
+        cap = 700u;
+      }
       off += ntf_put_attr_resident_cap(rec, off, NTFS_AT_DATA, id++, data,
-                                       data_len, 700u);
+                                       data_len, cap);
     } else {
       UINT64 clusters = (data_len + fs->cluster_size - 1u) / fs->cluster_size;
       UINT64 lcn = 0u;
       UINT64 done = 0u;
       UINT64 ci;
       UINT8 *cb;
-
+      /* One run with 8-byte length/offset fields is the largest form. Check
+       * before allocating clusters so refusing cannot leak them. */
+      if (!ntf_attr_room(off, ntf_align8(0x40u + 1u + 8u + 8u + 1u))) {
+        return -1;
+      }
       if (ntf_cluster_alloc(fs, clusters, &lcn) != 0) {
         return -1;
       }
@@ -1085,6 +1112,11 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
     UINT8 *block = NULL;
     UINT32 rsize = fs->index_record_size;
 
+    /* INDEX_ROOT (0x38 value), INDEX_ALLOCATION (worst one-run form) and
+     * BITMAP (8 bytes) all have to fit before any block is allocated. */
+    if (!ntf_attr_room(off, ntf_align8(NTFS_ATTR_HDR + 0x38u) + 88u + 32u)) {
+      return -1;
+    }
     /* One index record, which is not always one cluster: on a volume with
      * 64 KiB clusters sixteen records share a cluster and this must still
      * write a whole record, not a whole cluster at some other record's
@@ -1153,6 +1185,9 @@ int ntf_record_build(ntfs_fs_t *fs, UINT32 recno, UINT16 flags,
   }
 
   /* End marker. */
+  if (off + 8u > NTFS_RECORD_SIZE) {
+    return -1;
+  }
   ntf_st32(rec + off, NTFS_AT_END);
   ntf_st32(rec + off + 4, 0u);
   off += 8u;
@@ -1518,10 +1553,28 @@ static UINT32 ntf_new_record(ntfs_fs_t *fs, UINT32 dir, const char *name,
     (void)ntfs_record_free(fs, rec);
     return 0u;
   }
-  /* A new directory needs its own "." and ".." entries. */
+  /* A new directory needs its own "." and ".." entries. Their return values
+   * used to be discarded: a write of either entry that did not land still
+   * returned this record, so mkdir reported success for a directory that is
+   * listed by its parent but has no "." or ".." at all. Undo the entries and
+   * the parent's name before giving the record back when either write fails. */
   if (is_dir) {
-    (void)ntf_index_add(fs, rec, rec, ".", 1u, 0u);
-    (void)ntf_index_add(fs, rec, dir, "..", 1u, 0u);
+    if (ntf_index_add(fs, rec, rec, ".", 1u, 0u) != 0) {
+      goto undo;
+    }
+    if (ntf_index_add(fs, rec, dir, "..", 1u, 0u) != 0) {
+      (void)ntf_index_remove(fs, rec, ".");
+      goto undo;
+    }
+    return rec;
+  undo:
+    /* Remove the parent's name before releasing the record: if that write
+     * fails the record is still referenced, so it must not be freed. */
+    if (ntf_index_remove(fs, dir, name) != 0) {
+      return rec;
+    }
+    (void)ntfs_record_free(fs, rec);
+    return 0u;
   }
   return rec;
 }
@@ -2249,11 +2302,24 @@ int ntfs_record_free(ntfs_fs_t *fs, UINT32 rec) {
     kputs("[NTFS] record runs cannot be decoded; release refused\n");
     return -1;
   }
-  if (ntf_record_release(fs, rec, 1) != 0) {
+  /* Mark the record free on the medium *before* handing its clusters back.
+   * The old order released the clusters first and cleared the in-use flag
+   * last: when that final record write failed, the volume kept an in-use
+   * MFT record whose $DATA still named clusters the bitmap had already handed
+   * out, so the next allocation could overwrite the blocks the record points
+   * at (one cluster owned twice). With the flag write as the commit point, a
+   * failure there leaves the record and its clusters exactly as they were; a
+   * failure while releasing clusters afterwards can only leak them behind a
+   * record that is already free. */
+  ntf_st16(buf + 0x16, 0u);
+  if (ntfs_record_write(fs, rec, buf) != 0) {
     return -1;
   }
-  ntf_st16(buf + 0x16, 0u);
-  return ntfs_record_write(fs, rec, buf);
+  if (ntf_record_release(fs, rec, 1) != 0) {
+    kputs("[NTFS] record free: cluster release incomplete\n");
+    return -1;
+  }
+  return 0;
 }
 
 

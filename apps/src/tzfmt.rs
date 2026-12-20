@@ -57,9 +57,17 @@ pub fn parse_hours(arg: &[u8]) -> Option<i64> {
 
 /// Render an offset as "UTC+08:00" / "UTC-03:00" / "UTC+00:00".
 ///
-/// Returns the length written, or `None` when `out` cannot hold nine bytes.
+/// Returns the length written, or `None` when `out` cannot hold nine bytes or
+/// when `hours` is outside the range the kernel applies (see [`TZ_MAX`]).
+///
+/// The label has room for exactly two digits. Anything wider therefore has no
+/// label at all, and used to be spelled out of the digit arithmetic instead:
+/// 15 printed "UTC+15:00" (a zone the kernel refuses), 100 printed a colon
+/// where the tens digit belongs ("UTC+:0:00") and 255 printed "UTC+I5:00".
+/// A made-up zone is worse than no zone - the caller draws its own "unknown"
+/// for `None` - so the range is checked before anything is written.
 pub fn format_hours(hours: i64, out: &mut [u8]) -> Option<usize> {
-    if out.len() < 9 {
+    if out.len() < 9 || hours < -TZ_MAX || hours > TZ_MAX {
         return None;
     }
     let neg = hours < 0;

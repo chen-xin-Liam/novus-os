@@ -10,6 +10,9 @@
 //!
 //! 编译方式见 scripts/browser-url-selftest.sh。
 
+#[path = "../apps/src/html_entity.rs"]
+mod html_entity;
+
 #[path = "../apps/src/url.rs"]
 mod url;
 
@@ -435,8 +438,20 @@ fn main() {
     r.split("http://[::1]x/y", None);
     r.split("http://[]/x", None);
     r.split("http://[abc]/x", None);
-    r.split("http://[::1]:/x", None);
+    r.split("http://[::1]:/x", Some(("[::1]", "/x", 80, false)));
     r.split("http://[::1]:65536/x", None);
+
+    /* ---- 空端口 -------------------------------------------------------- */
+    /* RFC 3986 3.2.3: port = *DIGIT —— 零个数字也是合法端口，取该 scheme 的
+     * 默认值。以前只认「全是数字」，于是 "http://h:/x" 这种别家浏览器都能打开
+     * 的地址被判成无法解析，用户看到的是「无法解析该地址」，像是站点坏了。
+     * 反证留在同一组里：冒号后不是数字仍然必须拒绝。 */
+    r.split("http://h:/x", Some(("h", "/x", 80, false)));
+    r.split("http://h:", Some(("h", "/", 80, false)));
+    r.split("https://h:/x", Some(("h", "/x", 443, true)));
+    r.split("http://h:8080:/x", None);
+    r.split("http://h:abc/x", None);
+    r.split("http://h:99999/x", None);
 
     /* ---- 点段折叠不得读越本条 URL 的长度 -------------------------------- */
     /* 地址栏/解析缓冲是复用的：上一条更长的地址会在 `n` 之后留字节。旧实现
@@ -513,6 +528,17 @@ fn main() {
     r.addr("two letter tld", "example.co.uk/x", true);
     r.addr("trailing root dot", "example.com.", true);
     r.addr("scheme relative", "//host/x", true);
+    /* WHATWG special scheme 把 '\' 当 '/'。上面的 r.scheme 已经钉住
+     * ensure_scheme("\\\\host\\x.html") 与 "bing.com\\search?q=x" 能规范成
+     * 正确地址，但地址栏在这之前先问 looks_like_address()；旧实现只把
+     * '/'、'?'、'#' 当分隔符，于是这两类输入被判成搜索词，根本走不到
+     * ensure_scheme()。 */
+    r.addr("scheme relative with backslashes", "\\\\host\\x", true);
+    r.addr("scheme relative with backslashes and dotted file", "\\\\host\\x.html", true);
+    r.addr("domain with backslash path", "bing.com\\search", true);
+    r.addr("domain with backslash path and query", "bing.com\\search?q=x", true);
+    r.addr("dotted quad with backslash path", "10.0.2.2\\index", true);
+    r.addr("host:port with backslash path", "localhost:8000\\x", true);
     r.addr("absolute path", "/a/b", true);
     r.addr("userinfo", "user@host", true);
     r.addr("ipv6 literal", "[::1]:80", true);
@@ -578,7 +604,10 @@ fn main() {
     r.href("amp in query", "?p=2&amp;q=x", Some("?p=2&q=x"));
     r.href("numeric amp", "?a=1&#38;b=2", Some("?a=1&b=2"));
     r.href("hex numeric amp", "?a=1&#x26;b=2", Some("?a=1&b=2"));
-    r.href("uppercase entity", "?a=1&AMP;b=2", Some("?a=1&b=2"));
+    /* HTML 的字符引用名字区分大小写，`&AMP;` 不在表里，浏览器一律按字面量
+     * 保留（以前 href 这边自己写了一份 eq_ignore_ascii_case 的对照表，把它
+     * 当成了 `&amp;`，和正文、标题的解码结果不一致）。 */
+    r.href("uppercase entity kept", "?a=1&AMP;b=2", Some("?a=1&AMP;b=2"));
     r.href("lt and gt", "/x?a=&lt;b&gt;", Some("/x?a=<b>"));
     r.href("quot", "/q?a=&quot;v&quot;", Some("/q?a=\"v\""));
     r.href("apos", "/q?a=&apos;v&apos;", Some("/q?a='v'"));
@@ -594,6 +623,15 @@ fn main() {
     r.href("padded", "  /a/b  ", Some("/a/b"));
     r.href("inner space kept", "/a b", Some("/a b"));
     r.href("utf8 numeric", "&#20013;.html", Some("中.html"));
+    /* href 的字符引用走的是和正文/标题同一个解码器（html_entity::at）：
+     * 以前这里只认 amp/lt/gt/quot/apos 五个名字，`&eacute;` 原样进了请求行。 */
+    r.href("named ref beyond the five", "/s?q=caf&eacute;s", Some("/s?q=cafés"));
+    r.href("nbsp in href", "/a&nbsp;b", Some("/a\u{00A0}b"));
+    /* 省略分号：属性值里紧跟空白不受限制，紧跟字母数字或 '=' 时不解码。 */
+    r.href("semicolon-less nbsp", "/a&nbsp b", Some("/a\u{00A0} b"));
+    r.href("semicolon-less copy kept", "/x?a=1&copy=2", Some("/x?a=1&copy=2"));
+    r.href("numeric without semicolon", "/x?n=&#169", Some("/x?n=©"));
+    r.href("cp1252 numeric in href", "/x?q=don&#146;t", Some("/x?q=don\u{2019}t"));
     /* RFC 3986 5.4 的空引用是"本文档"，不是"没有地址"：长度 0 写进链接表，
      * resolve_raw() 再解析回当前页。旧实现在这里返回 None，锚点连链接表都
      * 进不去，点上去毫无反应。 */
@@ -766,6 +804,21 @@ fn main() {
     r.scheme("backslash inside the query is data, not a separator",
              "http://host\\a?q=1\\2",
              ("http://host/a?q=1\\2", SCHEME_AS_IS));
+    r.scheme("typed address, backslashes right after the scheme",
+             "http:\\\\host\\index.html",
+             ("http://host/index.html", SCHEME_AS_IS));
+    r.scheme("typed https address with backslashes after the colon",
+             "https:\\\\host\\x",
+             ("https://host/x", SCHEME_AS_IS));
+    r.scheme("scheme followed by one backslash",
+             "http:\\host",
+             ("http://host", SCHEME_ADDED));
+    r.scheme("scheme-relative address written with backslashes",
+             "\\\\host\\x.html",
+             ("http://host/x.html", SCHEME_ADDED));
+    r.scheme("host:port followed by a backslash instead of a slash",
+             "localhost:8000\\x",
+             ("http://localhost:8000/x", SCHEME_ADDED));
     /* split_url() 拿到的是**已经规范过**的地址，所以这里只钉住"反斜杠不会被
      * 当成主机名的一部分"这条：authority 在 '\\' 处就结束。路径本身保持原样，
      * 由请求编码那一步（browser.rs fetch）把 '\\' 写成 '/'。 */
@@ -782,6 +835,20 @@ fn main() {
     r.res("parent link written with backslashes",
           "http://host/dir/sub/page.html", "..\\x.html",
           Some("http://host/dir/x.html"));
+
+    /* ---- 带点的主机名＋空端口不是 scheme ------------------------------- */
+    /* RFC 3986 3.1 的字法允许 scheme 里出现 '.'，所以 "example.com:" 会被
+     * scheme_of() 读成 scheme "example.com"，地址栏据此回「不支持的协议」——
+     * 用户只是敲了个域名就在 ':' 上停了手。没有任何注册 scheme 带点，而这一
+     * 位置上的带点单词必是主机名，于是按裸地址补 http://，末尾那个空端口冒号
+     * 一并去掉。反证：真 scheme 仍要原样保留 / 仍然拒绝。 */
+    r.scheme("host name with a trailing colon", "example.com:",
+             ("http://example.com", SCHEME_ADDED));
+    r.scheme("host name with a port and a trailing colon", "example.com:8080:",
+             ("http://example.com:8080", SCHEME_ADDED));
+    r.scheme("mailto: is still an unknown scheme", "mailto:a@b",
+             ("mailto:a@b", SCHEME_UNKNOWN));
+    r.scheme("about: is untouched", "about:blank", ("about:blank", SCHEME_AS_IS));
     r.res("base itself carries backslashes",
           "http://host\\dir\\page.html", "x.html",
           Some("http://host/dir/x.html"));

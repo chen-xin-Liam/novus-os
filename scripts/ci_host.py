@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from ci_common import ROOT, dump_json, report
+from ci_common import BUILD_ROOT, ROOT, dump_json, report
+from hostbash import child_env, spawn
+from hostbash import host_bash as resolve_host_bash
 
 REQUIRED_SHELL = (
     "display-selftest.sh", "irq-selftest.sh", "dwm-selftest.sh", "blkdev-selftest.sh",
@@ -18,6 +19,9 @@ REQUIRED_SHELL = (
 OPTIONAL_SHELL = (
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
+    "novusfs-merkle-selftest.sh",
+    "novusfs-bmap-tx-selftest.sh",
+    "novusfs-churn-selftest.sh",
     "novusfs-crash-selftest.sh",
     "novusfs-commit-fail-selftest.sh",
     "novusfs-redo-retry-selftest.sh",
@@ -31,6 +35,155 @@ OPTIONAL_SHELL = (
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
+    # Moving a directory to another parent rewrites its ".." record in block 0.
+    # The rewrite used to skip the checksum check and stamp a fresh tail onto a
+    # torn block, making its broken chain look valid and reporting success. The
+    # rename must preflight that block before moving either name.
+    "ext4-dir-repoint-torn-selftest.sh",
+    # A name laid out across block_size - 12 is cut by the checksum tail while
+    # the create still reports a valid inode: the file exists but never shows up
+    # in the listing. The split has to stop at room and fall through to a new
+    # block instead.
+    "ext4-dir-tail-selftest.sh",
+    # A deleted record keeps its own rec_len, so without a fold into the record
+    # in front of it the hole it leaves only takes a name of the same size and
+    # every rewrite appends a block. Six 40-byte holes have to become one slot
+    # that holds two 100-byte names.
+    "ext4-dir-reuse-selftest.sh",
+    # A three-block write whose second block never reaches the medium: the
+    # block that did land is reported (short count) and owned by the inode,
+    # where the extent branch used to return -1 and leave the allocation in
+    # the bitmap with nothing pointing at it.
+    "ext4-write-fail-selftest.sh",
+    # The same failure, on a volume without the extents feature: the classic
+    # block map used to publish the pointer before the data arrived, so a lost
+    # data write left the map naming a block that still held the deleted
+    # file's bytes - a short retry then read those bytes back.
+    "ext4-blockmap-fail-selftest.sh",
+    # A classic block map growing into its depth-2 tree rewrites the existing
+    # leaf and then the existing root. When the root write failed and the clear
+    # write of the leaf slot after it failed too, the old fail path still freed
+    # the data block: the live leaf on the medium kept pointing at a block the
+    # bitmap handed out again. Blocks still reachable from an uncleared slot
+    # now stay allocated (leaked), and blockmap_link() returns -2 so the caller
+    # does not free its block either.
+    "ext4-blockmap-clear-fail-selftest.sh",
+    # rename("a", "b") over an existing file used to unlink b first (dropping
+    # its name, freeing its blocks and inode) and only then insert the new
+    # name: a failed insert returned -1 with "a" still the source name and "b"
+    # gone for good. The destination record is now repointed at the source
+    # inode in place and the old inode is released only after the old name is
+    # dropped; fault injection over every write of the rename must never see
+    # the old name survive while the destination name vanished.
+    "ext4-rename-overwrite-fail-selftest.sh",
+    # ext4_write() publishes its new map with a single inode write at the end.
+    # When that write is lost, the data blocks and any promoted/split leaf it
+    # allocated stayed in the bitmap with nothing naming them, and after a
+    # depth-1 leaf split the old leaf had already been trimmed on the medium so
+    # the old inode on the medium lost every extent that moved to the fresh
+    # leaf. The leaves are now snapshotted before they are rewritten and the
+    # blocks the old tree does not name are returned to the bitmap after the
+    # snapshots are restored; fault injection over every write of an 8-block
+    # fresh write and of a one-block split append must leave size, data, map
+    # and bitmap accounting in agreement.
+    "ext4-write-inode-fail-selftest.sh",
+    # Classic block-map write whose final inode write fails: blockmap_link()
+    # already wrote pointers into existing indirect blocks (or created fresh
+    # ones) while the inode on the medium still holds the old size and
+    # i_blocks. Rollback snapshots those indirect blocks, restores them and
+    # frees every block only the new map named; fault injection over every
+    # device write of a 16-block fresh write and a 4-block append through an
+    # existing single-indirect block must keep map and bitmap accounting exact.
+    "ext4-write-blockmap-fail-selftest.sh",
+    # A 64-bit file offset turned into a 32-bit logical block: on an extents
+    # inode the cast wrapped, so ((UINT64)1 << 32) * block_size overwrote the
+    # file's first block and grew i_size to 16 TiB (and the read side handed
+    # block 0 back at that offset). Writes past block 2^32-1 are refused whole
+    # and reads there are end of file.
+    "ext4-hugeoff-selftest.sh",
+    # Adding an extent to a depth-2 extent tree (inode root -> index node ->
+    # leaf) used to fall into the depth-1 branch and insert an extent record
+    # into the *index* node, overwriting its child pointer while reporting
+    # success. The write path now descends to the leaf, updates it in place
+    # when it has room, and refuses a full leaf or depth > 2 untouched.
+    "ext4-extent-d2-selftest.sh",
+    # Splitting a full depth-1 extent leaf used to write the trimmed old leaf
+    # first and the fresh leaf second: a lost write of the fresh leaf freed it
+    # and returned -1, but the old leaf had already dropped the extents meant
+    # to move, so half the file read as holes with its blocks still allocated.
+    # The fresh leaf is now published before the old one is trimmed, so any
+    # failure leaves the tree whole and returns the fresh block to the bitmap.
+    "ext4-extent-split-fail-selftest.sh",
+    # ext4_inode_truncate() released all data and tree blocks into the bitmap
+    # before writing the cleared inode. A failed inode-table write therefore
+    # left those blocks free for reuse while the on-disk inode still pointed
+    # at them (the next file overwrote its data, a retry double-freed them).
+    # The inode write is now the commit point: on failure nothing is released
+    # and the file is intact, checked for depth-0 and depth-1 extent trees.
+    "ext4-trunc-fail-selftest.sh",
+    # ext4_inode_truncate() dropped ext4_free_block()'s answer while walking the
+    # extent tree: a refused release (failed bitmap write) leaked the block and
+    # still returned 0. A refusal is now recorded while the walk keeps freeing
+    # the rest, and truncate returns -1, for depth-0 data, a depth-1 leaf and
+    # data blocks inside a depth-1 tree.
+    "ext4-trunc-free-fail-selftest.sh",
+    # block-map (ext2/ext3) truncate: the walk stopped at the first refused
+    # release, so one bad bitmap write stranded every block after it too.
+    # Refusals are recorded while the rest of the direct/indirect map is still
+    # released, and truncate returns -1.
+    "ext4-trunc-blockmap-free-fail-selftest.sh",
+    # unlink cast the final ext4_free_inode() to void: when the inode-bitmap
+    # write or its group/superblock update failed, the name was gone and the
+    # blocks were back, but the inode bit stayed set (the inode number leaked)
+    # while unlink returned 0. A refused inode release now logs and returns -1
+    # for both a last-link file and an empty directory.
+    "ext4-unlink-free-fail-selftest.sh",
+    # unlink/rmdir dropped the name first, then called ext4_inode_truncate().
+    # A refused inode-table clear left the name gone, the blocks and inode bit
+    # still charged and (for rmdir) the parent under-linked: an unreachable
+    # orphan. The parent block is now snapshotted before the drop and put back
+    # with the parent accounting when truncate refuses.
+    "ext4-unlink-trunc-fail-selftest.sh",
+    # ... and when the inode clear DOES land but the block release is refused,
+    # restoring the parent snapshot resurrected the name onto a cleared inode:
+    # a zero-length file/directory with its blocks leaked, caller told -1. The
+    # cleared inode on the medium now finishes the delete instead (name gone,
+    # inode bit released, only the refused block leaks, -1 still reported).
+    "ext4-unlink-release-fail-selftest.sh",
+    # mkdir/unlink cast the parent's link-count write and the group's
+    # used_dirs write to void: a failed inode-table write still returned a live
+    # subdirectory with the parent under-linked, or removed a name while the
+    # on-disk count still paid for it. The accounting writes are now checked
+    # and claimed before the name moves, and rolled back on failure.
+    "ext4-linkcount-fail-selftest.sh",
+    # A directory renamed to another parent moved both names first, then
+    # repointed its ".." and adjusted the two parents' link counts. A failed
+    # write in that second half returned -1 with the directory already under
+    # its new name and ".." still on the old parent (or the counts stale). The
+    # ".." rewrite and both counts are now written before the names move and
+    # rolled back on failure.
+    "ext4-rename-dir-fail-selftest.sh",
+    # A failed group descriptor or superblock write during block/inode alloc
+    # and free was cast to void and reported success, leaving the on-disk
+    # bitmap bit disagreeing with its descriptor checksum (group refused as
+    # torn) and the free counters ahead. The write is checked now, the bit,
+    # descriptors and counters are rolled back, and the call returns -1.
+    "ext4-alloc-rollback-selftest.sh",
+    # Directory growth appended a fresh block, published it in the extent
+    # tree (leaf rewritten in place, promoted/split leaf) or block-map pointer
+    # blocks, and only then wrote the inode with the new i_size / i_blocks.
+    # When that inode write failed the call returned -1 with the new block
+    # (and any fresh leaf or indirect block) still charged in the bitmap and
+    # nothing on the medium describing it. The leaf/pointer blocks are now
+    # snapshotted and restored and the blocks handed back.
+    "ext4-dir-grow-fail-selftest.sh",
+    # The read/write extent walkers trusted a node's entry count and depth as
+    # read: a torn leaf claiming entries=600 was scanned past the block buffer
+    # (into the neighbouring static) and read as a clean hole, and a child
+    # pointing back up the tree had no depth check to stop it. Entry count,
+    # depth (<=2, one less than the parent) and leaf geometry are now checked
+    # before a slot is read, on the map, read and write paths alike.
+    "ext4-extent-geom-selftest.sh",
     # The superblock and each group descriptor carry a crc32c on a
     # metadata_csum volume; this is the mount path checking them instead of
     # letting a half-written descriptor point the allocator at another group.
@@ -55,11 +208,22 @@ OPTIONAL_SHELL = (
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
+    # A delete can be refused for seven different reasons that need seven
+    # different actions from the user. The mount layer knew which one it was
+    # all along but folded them into -1; this pins one code per reason (and
+    # that the guard cases never reach the back end).
+    "vfs-remove-code-selftest.sh",
     "xhci-fields-selftest.sh", "xhci-composite-selftest.sh",
     "xhci-physical-selftest.sh",
     "novu-bank-selftest.sh", "novu-queue-selftest.sh",
     "novusfs-sparse-selftest.sh",
     "novusfs-bigwrite-selftest.sh", "novusfs-bmap-alloc-selftest.sh",
+    # The Merkle tree is verified by rebuilding it, so the builder can never
+    # disagree with itself; this one compares the whole tree, node by node,
+    # against an independent reference built from the same frozen rule.
+    "novusfs-merkle-selftest.sh",
+    "novusfs-bmap-tx-selftest.sh",
+    "novusfs-churn-selftest.sh",
     "novusfs-namelen-selftest.sh", "novusfs-dupname-selftest.sh",
     "novusfs-rename-dup-selftest.sh",
     # These four were written early and then never registered, so they never
@@ -74,14 +238,33 @@ OPTIONAL_SHELL = (
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
+    "ntfs-mkdir-dot-selftest.sh",
+    # Freeing a record clears its IN_USE flag before returning its clusters:
+    # the old order freed clusters first, so a failed final record write left
+    # an in-use record naming clusters the bitmap had already handed out.
+    "ntfs-record-free-order-selftest.sh",
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    # The GPT header carries a second checksum over the partition entry array,
+    # and gpt_read() only verified the first. A flipped byte in an unused slot
+    # became a partition with a random range, one in a used slot moved that
+    # partition, and a header naming an array past the end of the device
+    # returned the partitions that happened to fit - all as success. The
+    # installer's "never overwrite a damaged table" gate reads this function,
+    # so it could not see any of it.
+    "gpt-selftest.sh",
     "vfs-readonly-selftest.sh", "nvme-queue-selftest.sh",
     "vfs-trunc-selftest.sh",
     "vfs-space-selftest.sh",
+    "vfs-append-selftest.sh",
     "vfs-longpath-selftest.sh",
     "vfs-dotleaf-selftest.sh",
+    # The path walk handed "." and ".." to the back end as ordinary names, so
+    # resolving them depended on the medium storing those records (a FAT root
+    # has no "..", ISO9660 spells it 0x2A) and ".." at a mount point could not
+    # leave the mounted volume at all.
+    "vfs-dotpath-selftest.sh",
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
     "browser-charset-selftest.sh",
@@ -92,13 +275,23 @@ OPTIONAL_SHELL = (
     "browser-inflate-selftest.sh",
     "browser-list-selftest.sh",
     "browser-ua-selftest.sh",
+    "browser-color-selftest.sh",
+    "browser-css-color-selftest.sh",
+    "browser-display-selftest.sh",
+    "browser-decoration-selftest.sh",
+    "browser-visibility-selftest.sh",
+    "browser-class-selftest.sh",
+    "browser-css-sel-selftest.sh",
     "browser-rule-selftest.sh",
     "browser-align-selftest.sh",
+    "browser-break-selftest.sh",
     "browser-refresh-selftest.sh",
     "browser-tag-selftest.sh",
     "nuspy-parse-selftest.sh",
     "nuspy-exec-selftest.sh",
     "browser-url-selftest.sh",
+    "browser-url-oracle-selftest.sh",
+    "shell-glob-selftest.sh",
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
@@ -111,6 +304,12 @@ OPTIONAL_SHELL = (
     "openwith-selftest.sh",
     "pathbar-selftest.sh",
     "listview-selftest.sh",
+    "browser-input-fuzz.sh",
+    "clip-selftest.sh",
+    "fsmsg-selftest.sh",
+    # shell 的路径折叠（apps/src/shell/path.rs）：`~` 与 `~name` 的区别、
+    # 反复 `..` 不越过根、输出缓冲不够时拒绝而不是给前缀。
+    "shell-path-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
@@ -125,9 +324,12 @@ def host_bash() -> str:
     alias that starts WSL, and a machine without a distro gets a stub that
     exits 1 before it runs anything. Resolving the real interpreter from PATH
     (MSYS bash here) keeps every case from "failing" for the launcher's sake.
+
+    The resolution itself lives in scripts/hostbash.py, because System32 can
+    come first on PATH and then `shutil.which("bash")` answers with the
+    launcher: the suite run from PowerShell hit exactly that.
     """
-    found = shutil.which("bash")
-    return found if found else "bash"
+    return resolve_host_bash()
 
 
 def suite(root: Path) -> list[tuple[str, list[str]]]:
@@ -149,12 +351,18 @@ def run_case(name: str, command: list[str], root: Path, output: Path,
              timeout: int) -> dict:
     started = time.monotonic()
     log = output / f"{name}.log"
-    env = dict(os.environ, QEMU="0")
+    # child_env() puts the resolved bash's directory first, so a case that
+    # shells out to "bash" itself (several do) gets the same interpreter
+    # instead of the WSL launcher System32 offers.
+    env = child_env()
+    env["QEMU"] = "0"
     status, returncode, reason = "fail", None, ""
+    argv, cwd = spawn(root, command)
     with log.open("wb") as stream:
         try:
-            with subprocess.Popen(command, cwd=root, env=env, stdout=stream,
+            with subprocess.Popen(argv, cwd=cwd, env=env, stdout=stream,
                                   stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL,
                                   start_new_session=(os.name == "posix")) as proc:
                 try:
                     returncode = proc.wait(timeout=timeout)
@@ -166,7 +374,19 @@ def run_case(name: str, command: list[str], root: Path, output: Path,
                         except ProcessLookupError:
                             pass
                     else:
-                        proc.kill()
+                        # MSYS bash emulates fork with a child process that
+                        # keeps the same command line; kill the whole tree so
+                        # no spinning child is left behind after a timeout.
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     returncode = proc.wait()
                     status, reason = "timeout", f"exceeded {timeout}s"
         except OSError as exc:
@@ -197,7 +417,7 @@ def main(argv=None) -> int:
         report(False, "host-suite", error)
     else:
         for name, command in commands:
-            result = run_case(name, command, ROOT, output, args.timeout)
+            result = run_case(name, command, BUILD_ROOT, output, args.timeout)
             results.append(result)
             report(result["status"] == "pass", name,
                    f'{result["duration_s"]}s {result["reason"]} [{result["log"]}]')

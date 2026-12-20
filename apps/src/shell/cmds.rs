@@ -1955,6 +1955,17 @@ fn put_tz(out: &mut dyn Sink, hours: i64) {
     }
 }
 
+/// The zone beside a clock reading, or an honest "unknown" when the kernel
+/// refused the read. `sys::tz_hours` answers `None` for a refusal instead of
+/// letting the errno (-6 = SVC_EPERM) be formatted as a zone, which is how a
+/// +8 machine could print "UTC-06:00".
+fn put_clock_zone(out: &mut dyn Sink) {
+    match crate::sys::tz_hours() {
+        Some(hours) => put_tz(out, hours),
+        None => puts(out, "zone unavailable"),
+    }
+}
+
 fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc == 3 && cmd.argv[1] == b"set" {
         let Some(hours) = crate::tzfmt::parse_hours(cmd.argv[2]) else {
@@ -1969,7 +1980,7 @@ fn cmd_tz(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
         puts(out, "usage: tz [show | set <UTC+N | UTC-N | N | -N>]\n");
         return 1;
     }
-    put_tz(out, crate::sys::tz_hours());
+    put_clock_zone(out);
     putc(out, b'\n');
     0
 }
@@ -1991,7 +2002,7 @@ fn cmd_date(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         put_dec(out, value as u64);
     }
     putc(out, b' ');
-    put_tz(out, crate::sys::tz_hours());
+    put_clock_zone(out);
     putc(out, b'\n');
     0
 }

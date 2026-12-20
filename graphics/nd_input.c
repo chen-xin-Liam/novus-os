@@ -67,6 +67,19 @@
  * below always differs and the boot state is sent once. */
 #define PS2_LED_UNKNOWN   0xFFu
 #define ND_LED_TRIES_MAX  3u
+/* Polls between two tries at a 0xED parameter the device is already waiting
+ * for. The retry never stops - see kbd_led_flush() - so it has to be cheap:
+ * about a second apart at the desktop's 10 ms pass. */
+#define ND_LED_PARAM_RETRY_POLLS 100u
+/* Polls before the first retry of a 0xF4 that bring-up never got an answer to,
+ * doubling up to ND_KBD_ARM_RETRY_MAX while it keeps failing. 0xF4 is
+ * idempotent, so retrying costs one keyboard conversation; not retrying costs
+ * the whole session's lock lamps (see kbd_led_flush). The first retry is a
+ * slow ten seconds - a device that answers nothing at bring-up is usually not
+ * there at all - and the cap is ten minutes, so a board with an 8042 and no
+ * PS/2 keyboard pays a handful of timeouts an hour. */
+#define ND_KBD_ARM_RETRY_POLLS 1000u
+#define ND_KBD_ARM_RETRY_MAX   60000u
 
 /* What the AUX port turned out to be. The packet width is the part that
  * matters downstream: an IntelliMouse-class device sends a fourth byte with
@@ -335,7 +348,7 @@ static UINT32 g_kbd_resets;   /* device resets (0xFF) since bring-up */
 static UINT32 g_kbd_reinits;  /* controller config rewrites since bring-up */
 static UINT32 g_kbd_slow_retries; /* slow re-arms after the ladder ran out */
 static UINT8  g_kbd_gaveup;   /* the deep ladder is spent; slow re-arms remain */
-static UINT8  g_kbd_ladder_used; /* a rung ran since the last 0xEE answer */
+static UINT8  g_kbd_ladder_used; /* a rung ran since the last proof of life */
 static UINT64 g_kbd_next_retry; /* sched tick before which no rung may run */
 /* Keystrokes rescued out of the output buffer by ps2_flush_keep(): a repair
  * rung can run while the user is typing, and the old flush threw those make
@@ -430,6 +443,17 @@ static UINT8 g_mouse_bytes;
 static UINT8 g_mouse_stall;
 static UINT32 g_mouse_resync;
 static UINT8 g_extended;
+/* Pause/Break is the one key that is not a scan code: the keyboard sends the
+ * six bytes E1 1D 45 E1 9D C5 for a single press (the same sequence in set 1
+ * and set 2 - the 8042's translation does not touch it). Skipping only the
+ * leading 0xE1 left the five behind it to be decoded as if the user had typed
+ * them: 0x1D latched Ctrl, 0x45 toggled NumLock - so pressing Pause flipped
+ * the numeric pad between digits and navigation and lit or killed its lamp
+ * while nothing had been pressed on the pad - and the trailing 9D/C5 released
+ * both again. Each byte is matched as it arrives; a mismatch drops the state
+ * and that byte is decoded normally, so a lost byte cannot eat a keystroke. */
+static const UINT8 g_pause_seq[5] = {0x1D, 0x45, 0xE1, 0x9D, 0xC5};
+static UINT8 g_pause_at; /* 0 = idle, else how many of the five arrived */
 
 static int g_shift;
 static int g_caps;
@@ -453,6 +477,29 @@ static UINT8  g_led_pending;
 static UINT32 g_led_sets;   /* 0xED pairs the keyboard acknowledged */
 static UINT32 g_led_fails;  /* pairs that never landed */
 static UINT8  g_led_gaveup; /* the keyboard does not take 0xED; stop asking */
+/* The keyboard took 0xED and is waiting for the mask byte. 0xED is a command
+ * with a parameter, and until that parameter arrives the device eats the next
+ * byte it receives - whatever it is - as the mask. Sending 0xED again from the
+ * retry loop is the trap: the device takes the command byte as the mask, lights
+ * 0xED and stops waiting, so the real mask never lands (lamps show garbage) and
+ * the driver still sees its ACK. If the parameter cannot be written at all the
+ * device keeps waiting, and from then on every scan code is swallowed as a
+ * parameter byte: the keyboard is alive, answers commands, and never reports a
+ * key again. That is a keyboard that "stops working until reboot" while the
+ * mouse - a different device behind a different port - keeps working. */
+static UINT8  g_kbd_param_pending;
+/* Polls to wait before another try at that parameter. A failure here is worth
+ * retrying forever, but not on every pass: a controller whose input buffer is
+ * full charges ps2_wait_in()'s whole spin budget for each attempt. */
+static UINT32 g_led_param_wait;
+static UINT8  g_led_param_logged;
+/* A 0xF4 the device never answered. Bring-up records that as
+ * g_ps2_kbd_enable == 2 and nothing else in the boot asks again, so this is the
+ * poll-side retry (kbd_led_flush) - and, with it, the only path that can turn
+ * the lock lamps back on after a lost ACK. */
+static UINT32 g_kbd_arm_wait;
+static UINT32 g_kbd_arm_interval;
+static UINT8  g_kbd_arm_logged;
 static int g_ctrl;
 static int g_alt;
 
@@ -708,38 +755,13 @@ static int ps2_read_byte(UINT8 *out, UINT8 aux_only, UINT32 spins) {
   return 0;
 }
 
-/* Read one byte from the *keyboard* side of the controller.
- *
- * The keyboard and the pointer share one output buffer, so a plain read
- * returns whichever device spoke last. Asking the keyboard a question and
- * taking the pointer's next packet byte for an answer is how a dead keyboard
- * used to look alive for the rest of a session: the hand on the mouse kept
- * feeding the probe replies the keyboard never sent. Mouse bytes met here are
- * therefore handed to the raw ring - the pointer's packet is not damaged, and
- * only a byte with the aux bit clear can become a keyboard answer. */
-static int ps2_read_kbd(UINT8 *out, UINT32 spins) {
-  UINT32 i;
-
-  for (i = 0; i < spins; i++) {
-    UINT8 status = io_in8(PS2_STATUS);
-
-    if ((status & PS2_ST_OUT_FULL) == 0u) {
-      io_wait();
-      continue;
-    }
-    if ((status & PS2_ST_ERR) != 0u) {
-      (void)io_in8(PS2_DATA);
-      continue;
-    }
-    if ((status & PS2_ST_AUX) != 0u) {
-      ps2_ring_store(io_in8(PS2_DATA), PS2_ST_AUX);
-      continue;
-    }
-    *out = io_in8(PS2_DATA);
-    return 1;
-  }
-  return 0;
-}
+/* There is deliberately no "read one byte from the keyboard side" helper any
+ * more. It returned whichever non-aux byte arrived first, which is right for a
+ * probe that only asks "did the device speak" and wrong for every command that
+ * has an answer of its own: a make or break code already in the output buffer
+ * then *is* the answer (see ps2_kbd_reply / ps2_kbd_is_reply). Every caller of
+ * that helper - the 0xF4 arm, the 0xFF reset, the 0xEE probe - now goes through
+ * ps2_kbd_reply, which keeps the keystroke and waits for a real reply. */
 
 /* Read the controller's configuration byte.
  *
@@ -821,11 +843,19 @@ static int ps2_write(UINT8 data) {
  *   successful repair then still reads as "the keyboard is half dead"
  *   (keep_keys != 0).
  *
- * Device replies (bit 7 set: 0xFA/0xFE/0xAA/0xEE/0xFC/0xFF) answer commands
- * already given up on and are dropped either way; 0xE0/0xE1 are extended-key
- * prefixes and count as keystrokes. A pointer byte dropped in keep mode marks
- * a gap so the mouse decoder resynchronises instead of taking the rest of a
- * half packet for a header. */
+ * Device replies answer commands already given up on and are dropped either
+ * way; 0xE0/0xE1 are extended-key prefixes and count as keystrokes. A pointer
+ * byte dropped in keep mode marks a gap so the mouse decoder resynchronises
+ * instead of taking the rest of a half packet for a header.
+ *
+ * "Reply" is not "any byte with bit 7 set". A set-2 *break* code sets it too
+ * (make | 0x80), and the two collide on real values: 0xAA is both "BAT passed"
+ * and the left Shift release, 0x9D is the Ctrl release. Dropping them here ate
+ * the release of whatever the user was holding when a repair rung ran, so the
+ * decoder kept g_shift/g_ctrl set and every later keystroke arrived shifted -
+ * the keyboard read as "half dead" right after it had been repaired. Only the
+ * values no set-2 break code can take are dropped: 0xFA/0xFE/0xFF/0xEE (the
+ * matching make codes 0x7A/0x7E/0x7F/0x6E are not in set 2). */
 static void ps2_flush_keep(int keep_keys) {
   UINT32 guard = 64;
 
@@ -844,8 +874,8 @@ static void ps2_flush_keep(int keep_keys) {
       g_raw_gap = 1u; /* the pointer's packet lost a byte here */
       continue;
     }
-    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
-      continue; /* a reply to a command that is already gone */
+    if (b == 0xFAu || b == 0xFEu || b == 0xFFu || b == 0xEEu) {
+      continue; /* a reply, not a key: no set-2 break code can be these */
     }
     ps2_ring_store(b, 0u);
     g_kbd_flush_kept++;
@@ -875,6 +905,23 @@ static int ps2_kbd_open(void) {
   return 1;
 }
 
+/* Bytes a keyboard (or the controller in front of it) sends as the *answer* to
+ * a command, as opposed to the key stream: 0xFA ack, 0xFE resend, 0xAA BAT
+ * passed, 0xEE echo, 0xFB/0xFC/0xFD/0xFF the error responses. Everything else
+ * - make codes, break codes, the 0xE0/0xE1 prefixes - belongs to the keys.
+ *
+ * The distinction cannot be made with bit 7: a break code (0x9E, 0x8A, ...) has
+ * it set too, so "any byte with bit 7 set" hands a key *release* to a command
+ * that is waiting for its answer, the command is judged refused, and the
+ * release is gone with it. */
+static int ps2_kbd_is_reply(UINT8 b) {
+  return b == PS2_ACK || b == PS2_RESEND || b == 0xAAu || b == 0xEEu ||
+         b == 0xFBu || b == 0xFCu || b == 0xFDu || b == 0xFFu;
+}
+
+/* Defined below; ps2_kbd_arm needs it and its comment belongs with its body. */
+static int ps2_kbd_reply(UINT8 *out, UINT32 spins);
+
 /* Open the keyboard: 0xAE opens the controller's keyboard port, 0xF4 turns
  * scanning on inside the device. Both are one-shot bytes and either one can
  * be lost - the 8042 input buffer may still be full (command dropped), or a
@@ -888,6 +935,8 @@ static int ps2_kbd_arm(const char *why) {
   UINT8  ack = 0u;
 
   for (attempt = 0; attempt < PS2_TRIES; attempt++) {
+    UINT32 quiet;
+
     if (!ps2_kbd_open()) {
       ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
       continue;
@@ -896,7 +945,26 @@ static int ps2_kbd_arm(const char *why) {
       ps2_log(why, "0xF4 dropped (input buffer busy)", 0u, 0);
       continue;
     }
-    if (ps2_read_kbd(&ack, PS2_TMO_CMD) == 0) {
+    /* The answer is 0xFA, and it arrives *behind* whatever the user was typing
+     * when the byte went out. ps2_read_kbd() returns any byte at all, so a make
+     * code in front of the ACK used to be read as the answer, the arm was
+     * declared refused, and g_ps2_kbd_enable stayed at 2 for the rest of the
+     * boot: the bring-up lamp sync below is skipped and kbd_led_flush() exits on
+     * its first line, so the lock lamps never match the decoder again. The
+     * keystroke was eaten too. ps2_kbd_reply() puts the keystroke back in the
+     * raw ring and waits for a real reply. A stale BAT or echo in front of the
+     * answer is not an answer either: skip those and keep waiting. */
+    ack = 0u;
+    for (quiet = 0; quiet < 4u; quiet++) {
+      if (ps2_kbd_reply(&ack, PS2_TMO_CMD) == 0) {
+        ack = 0u;
+        break;
+      }
+      if (ack != 0xAAu && ack != 0xEEu) {
+        break;
+      }
+    }
+    if (ack == 0u) {
       ps2_log(why, "no reply", 0u, 0);
       continue;
     }
@@ -914,14 +982,13 @@ static int ps2_kbd_arm(const char *why) {
 
 /* Read one *device reply* from the keyboard side, keeping keystrokes.
  *
- * ps2_read_kbd() hands back whatever arrived first, which is right for the
- * probes that only want to know whether the device spoke. A command that has
- * a parameter byte and two answers cannot afford that: a make code that
- * happened to be in front of the 0xFA would be taken for the answer, the
- * command would be given up on, and the keystroke would be gone. Every device
- * reply has bit 7 set, while 0xE0/0xE1 are keystroke prefixes with the same
- * bit, so those two go back into the raw ring along with every make and break
- * code. */
+ * Reading the output buffer as it comes hands back whatever arrived first,
+ * which is right for a probe that only wants to know whether the device spoke.
+ * A command that has a parameter byte and two answers cannot afford that: a
+ * make code that happened to be in front of the 0xFA would be taken for the
+ * answer, the command would be given up on, and the keystroke would be gone.
+ * Everything that is not a reply (see ps2_kbd_is_reply: make codes, break
+ * codes, the 0xE0/0xE1 prefixes) goes back into the raw ring. */
 static int ps2_kbd_reply(UINT8 *out, UINT32 spins) {
   UINT32 i;
 
@@ -942,7 +1009,7 @@ static int ps2_kbd_reply(UINT8 *out, UINT32 spins) {
       continue;
     }
     b = io_in8(PS2_DATA);
-    if ((b & 0x80u) != 0u && b != 0xE0u && b != 0xE1u) {
+    if (ps2_kbd_is_reply(b)) {
       *out = b;
       return 1;
     }
@@ -962,7 +1029,14 @@ static UINT8 nd_led_mask(void) {
  * open_port == 0 skips the 0xAE, for the call right behind ps2_kbd_arm() that
  * has just opened the port; everywhere else the port is opened first because a
  * device byte written through a closed port wedges the controller (see
- * ps2_kbd_open). */
+ * ps2_kbd_open).
+ *
+ * The two-byte command is driven as a state machine, not as one retry loop: once
+ * 0xED has been acknowledged the only byte the device will listen to is the
+ * mask, so a retry that starts over with 0xED hands the device the wrong
+ * parameter (see g_kbd_param_pending). A parameter that cannot be written on
+ * this pass stays pending and the next poll pass delivers it, rather than
+ * pretending the lamps were set. */
 static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
   UINT32 attempt;
   UINT8  reply = 0u;
@@ -972,38 +1046,47 @@ static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
       ps2_log(why, "0xAE dropped (input buffer busy)", 0u, 0);
       continue;
     }
-    if (!ps2_write(PS2_DEV_SET_LEDS)) {
-      ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
-      continue;
+    if (!g_kbd_param_pending) {
+      if (!ps2_write(PS2_DEV_SET_LEDS)) {
+        ps2_log(why, "0xED dropped (input buffer busy)", 0u, 0);
+        continue;
+      }
+      if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
+        /* The command may well have arrived; only its ACK was lost. Assume it
+         * did and go on with the mask: sending 0xED a second time is exactly
+         * how the device ends up latching 0xED as its lamp mask. */
+        ps2_log(why, "no ack to 0xED; delivering the mask anyway", 0u, 0);
+        g_kbd_param_pending = 1u;
+      } else if (reply == PS2_RESEND) {
+        continue;
+      } else if (reply != PS2_ACK) {
+        ps2_log(why, "0xED refused", reply, 1);
+        g_led_fails++;
+        return 0;
+      } else {
+        g_kbd_param_pending = 1u;
+      }
     }
-    if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
-      ps2_log(why, "no ack to 0xED", 0u, 0);
-      continue;
-    }
-    if (reply == PS2_RESEND) {
-      continue;
-    }
-    if (reply != PS2_ACK) {
-      ps2_log(why, "0xED refused", reply, 1);
+    if (!ps2_write(mask)) {
+      ps2_log(why, "led byte dropped (input buffer busy); kept for next pass",
+              0u, 0);
       g_led_fails++;
       return 0;
     }
-    if (!ps2_write(mask)) {
-      ps2_log(why, "led byte dropped (input buffer busy)", 0u, 0);
-      continue;
-    }
     if (!ps2_kbd_reply(&reply, PS2_TMO_CMD)) {
-      ps2_log(why, "no ack to the led byte", 0u, 0);
-      continue;
+      ps2_log(why, "no ack to the led byte; kept for next pass", 0u, 0);
+      g_led_fails++;
+      return 0;
     }
     if (reply == PS2_RESEND) {
-      continue;
+      continue; /* same state on the device: it still wants the mask */
     }
     if (reply != PS2_ACK) {
       ps2_log(why, "led byte refused", reply, 1);
       g_led_fails++;
       return 0;
     }
+    g_kbd_param_pending = 0u;
     g_led_mask = mask;
     g_led_sets++;
     ps2_log(why, "lamps set", mask, 1);
@@ -1021,29 +1104,145 @@ static int ps2_kbd_leds(UINT8 mask, const char *why, int open_port) {
 static void kbd_led_flush(void) {
   UINT8 mask;
   UINT64 flags;
+  int   ok;
 
-  if (g_led_pending == 0u || g_led_gaveup != 0u) {
-    return;
-  }
   /* Nothing is listening on the device side until 0xF4 was acknowledged; the
    * byte would sit in the controller's input buffer and wedge every later
    * command. The request stays pending across a re-arm. */
   if (g_ps2_kbd_enable != 1u) {
+    /* 0xF4 was sent and never answered, so the device side is unknown: it may
+     * be scanning already (the ACK was lost) or sitting at 0xF5. Nothing else
+     * in the boot asks again - the ladder only fires after ND_KBD_SILENT_POLLS
+     * *empty* passes, and a keyboard that is scanning keeps resetting that
+     * counter whether or not its lamps work - so this is the only path that
+     * can ever turn the lamps back on. That matters because with enable stuck
+     * at 2 the bring-up lamp sync below is skipped and every later 0xED write
+     * is refused here, leaving a dark NumLock over a pad that types digits and
+     * a CapsLock lamp that disagrees with the next letter.
+     *
+     * 0xF4 is idempotent, so retrying is harmless, but the rate backs off to
+     * ten minutes: a board with an 8042 and no PS/2 keyboard is the common
+     * case here, and each attempt costs PS2_TRIES timeouts.
+     *
+     * A 0xED parameter the device is still waiting for must not be handed this
+     * byte - it would take 0xF4 as the lamp mask - so the two debts never
+     * overlap. */
+    if (g_ps2_kbd_enable != 2u || g_ps2_ctl != 1u ||
+        g_kbd_param_pending != 0u) {
+      return;
+    }
+    /* While the repair ladder is working it owns the device: its rungs are
+     * spaced by tick counts and its re-arms are what a silent keyboard needs,
+     * so a second 0xAE/0xF4 conversation from here would interleave with the
+     * rung that is in the middle of its own retries. This path exists for the
+     * case the ladder never sees at all - a keyboard that is scanning, so the
+     * silence window never opens, whose 0xF4 at bring-up lost its ACK. */
+    if (g_kbd_ladder_used != 0u) {
+      return;
+    }
+    if (g_kbd_arm_wait != 0u) {
+      g_kbd_arm_wait--;
+      return;
+    }
+    flags = irq_save();
+    ok = ps2_kbd_arm("keyboard enable (0xF4 unacknowledged)");
+    irq_restore(flags);
+    if (ok == 0) {
+      if (g_kbd_arm_interval == 0u) {
+        g_kbd_arm_interval = ND_KBD_ARM_RETRY_POLLS;
+      } else if (g_kbd_arm_interval < ND_KBD_ARM_RETRY_MAX) {
+        g_kbd_arm_interval *= 2u;
+        if (g_kbd_arm_interval > ND_KBD_ARM_RETRY_MAX) {
+          g_kbd_arm_interval = ND_KBD_ARM_RETRY_MAX;
+        }
+      }
+      g_kbd_arm_wait = g_kbd_arm_interval;
+      if (g_kbd_arm_logged == 0u) {
+        g_kbd_arm_logged = 1u;
+        kputs("[PS2] 0xF4 was never acknowledged: lock lamps stay dark until "
+              "it lands; retrying the enable from the poll pass\n");
+      }
+      return;
+    }
+    g_ps2_kbd_enable = 1u;
+    g_kbd_arm_interval = 0u;
+    g_kbd_arm_wait = 0u;
+    g_kbd_arm_logged = 0u;
+    g_led_fails = 0u;
+    g_led_gaveup = 0u;
+    /* The lamp sync bring-up skipped, on the next pass. */
+    g_led_pending = 1u;
+    return;
+  }
+  /* A parameter the device is already waiting for outranks both the "nothing
+   * to do" and the "gave up" exits below. 0xED is a command with one byte
+   * behind it, and until that byte arrives the keyboard stays in command state
+   * and reads every scan code it sends as that parameter - keys stop arriving
+   * while the pointer keeps working, which is the report this path exists for.
+   * The command budget is about not re-sending a *command* into a port that
+   * refuses bytes; the parameter is the one write that has to keep being
+   * tried, because no later command can undo it. It is retried at a slow rate
+   * rather than on every pass: each attempt on a stuck controller spends
+   * ps2_wait_in()'s whole spin budget. */
+  if (g_kbd_param_pending != 0u) {
+    if (g_led_param_wait != 0u) {
+      g_led_param_wait--;
+      return;
+    }
+    mask = nd_led_mask();
+    flags = irq_save();
+    (void)ps2_kbd_leds(mask, "keyboard leds (0xED parameter)", 1);
+    irq_restore(flags);
+    if (g_kbd_param_pending != 0u) {
+      g_led_param_wait = ND_LED_PARAM_RETRY_POLLS;
+      if (g_led_param_logged == 0u) {
+        g_led_param_logged = 1u;
+        kputs("[PS2] keyboard is waiting for the 0xED parameter: scan codes "
+              "are swallowed until it lands, retrying every ");
+        ps2_dec(ND_LED_PARAM_RETRY_POLLS);
+        kputs(" polls\n");
+      }
+      return;
+    }
+    /* It landed, so the keyboard is out of command state and the next lamp
+     * change is a fresh conversation: hand the command budget back. The lamps
+     * now show `mask`, so the request is only still pending if a lock changed
+     * while the byte was in flight. */
+    g_led_fails = 0u;
+    g_led_param_wait = 0u;
+    g_led_param_logged = 0u;
+    g_led_pending = (UINT8)(mask == nd_led_mask() ? 0u : 1u);
+    return;
+  }
+  if (g_led_pending == 0u || g_led_gaveup != 0u) {
     return;
   }
   mask = nd_led_mask();
-  if (mask == g_led_mask) {
+  /* "The lamps already show this mask" only means nothing has to be sent when
+   * the device is not in the middle of the command. A device that took 0xED and
+   * never got its parameter is still waiting for one byte, and that byte is the
+   * only thing that lets it report keys again. */
+  if (mask == g_led_mask && !g_kbd_param_pending) {
     g_led_pending = 0u;
     return;
   }
   flags = irq_save();
   (void)ps2_kbd_leds(mask, "keyboard leds", 1);
   irq_restore(flags);
-  if (g_led_mask == mask) {
+  if (g_led_mask == mask && !g_kbd_param_pending) {
     g_led_pending = 0u;
     return;
   }
   if (g_led_fails >= ND_LED_TRIES_MAX) {
+    if (g_kbd_param_pending != 0u) {
+      /* Not a give-up: this command reached the device and never got its byte,
+       * so the keyboard is waiting for that byte and swallows every scan code
+       * until it arrives. Hand it to the parameter path above, which retries
+       * slowly and never stops. */
+      g_led_pending = 1u;
+      g_led_param_wait = ND_LED_PARAM_RETRY_POLLS;
+      return;
+    }
     g_led_pending = 0u;
     g_led_gaveup = 1u;
     kputs("[PS2] keyboard leds: giving up after ");
@@ -1076,7 +1275,7 @@ static int ps2_kbd_alive(void) {
   if (!ps2_write(0xEEu)) {
     return ND_KBD_CANNOT_ASK;
   }
-  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+  if (ps2_kbd_reply(&reply, PS2_TMO_CMD) == 0) {
     return ND_KBD_DEAD;
   }
   if (reply == 0xEEu) {
@@ -1085,7 +1284,7 @@ static int ps2_kbd_alive(void) {
   if (reply != PS2_ACK) {
     return ND_KBD_ALIVE; /* the device spoke, even if not with the echo */
   }
-  if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+  if (ps2_kbd_reply(&reply, PS2_TMO_CMD) == 0) {
     return ND_KBD_ALIVE; /* ACKed but the echo was lost: alive */
   }
   return ND_KBD_ALIVE;
@@ -1114,7 +1313,7 @@ static int ps2_kbd_reset(void) {
       ps2_log("keyboard reset", "0xFF dropped (input buffer busy)", 0u, 0);
       return 0;
     }
-    if (ps2_read_kbd(&reply, PS2_TMO_CMD) == 0) {
+    if (ps2_kbd_reply(&reply, PS2_TMO_CMD) == 0) {
       ps2_log("keyboard reset", "no ack", 0u, 0);
       return 0;
     }
@@ -1127,7 +1326,7 @@ static int ps2_kbd_reset(void) {
     }
     /* The BAT result can be slow on old hardware, and losing it is not proof
      * of anything: the re-arm afterwards is the real test. */
-    if (ps2_read_kbd(&reply, PS2_TMO_BAT) != 0) {
+    if (ps2_kbd_reply(&reply, PS2_TMO_BAT) != 0) {
       ps2_log("keyboard reset",
               reply == 0xAAu ? "self-test passed" : "self-test failed",
               reply, 1);
@@ -1376,6 +1575,7 @@ void nd_input_init(void) {
   g_mouse_stall = 0;
   g_mouse_resync = 0;
   g_extended = 0;
+  g_pause_at = 0u;
   g_shift = 0;
   g_caps = 0;
   /* Firmware lights NumLock on a typical PC and there is no register that says
@@ -1390,6 +1590,9 @@ void nd_input_init(void) {
   g_led_sets = 0u;
   g_led_fails = 0u;
   g_led_gaveup = 0u;
+  g_kbd_param_pending = 0u;
+  g_led_param_wait = 0u;
+  g_led_param_logged = 0u;
   g_ctrl = 0;
   g_buttons = 0;
   {
@@ -1430,6 +1633,9 @@ void nd_input_init(void) {
   g_kbd_ladder_used = 0u;
   g_kbd_slow_retries = 0u;
   g_kbd_flush_kept = 0u;
+  g_kbd_arm_wait = 0u;
+  g_kbd_arm_interval = 0u;
+  g_kbd_arm_logged = 0u;
   g_in_busy = 0u;
   g_in_busy_total = 0u;
   /* No rung may run until the boot has settled; see nd_kbd_watchdog(). */
@@ -1707,6 +1913,34 @@ static UINT32 g_diag_key_pushes;
 static UINT32 g_key_push_tick;
 static UINT32 g_kbd_swallow_log;
 
+/* 两条独立的证据都能说明键盘是活的：0xEE 探测被回答，或者解码器真的产出了一个
+ * 键。阶梯预算的本意只是「没有键盘的机器不要整场会话反复重试」，而一台能应答、
+ * 能打字的键盘不是那种机器，所以预算按「一次卡死」而不是「一次开机」计。
+ *
+ * 只在探测里归还预算是不够的，这也是现场「用久了键盘彻底不来」的根因：真实按键
+ * 恢复键盘时，静默计数在同一遍轮询里先被清零，看门狗因此再也不会走到 0xEE 探测，
+ * `g_kbd_ladder_used` 就一直挂着 1。后果有两条：每次卡死都永久吃掉一级阶梯（三次
+ * 之后深阶梯耗尽，只剩 18000 tick 的慢速重挂，从屏幕看就是「键盘再也不会回来，
+ * 只能重启」）；同时 poll 路径里那条「0xF4 没被确认就重发」的修复被 `ladder_used`
+ * 挡住，掩盖灯整场不再亮。
+ *
+ * 重置 `g_kbd_next_retry`：那个长间隔是「阶梯已耗尽」的判决，不是对一台刚说过话
+ * 的键盘的速率限制；下一段静默窗口结束后应当能立刻重新爬阶梯。 */
+static void kbd_budget_refund(const char *why) {
+  if (g_kbd_ladder_used == 0u && g_kbd_gaveup == 0u) {
+    return;
+  }
+  g_kbd_ladder_used = 0u;
+  g_kbd_gaveup = 0u;
+  g_kbd_repairs = 0u;
+  g_kbd_resets = 0u;
+  g_kbd_reinits = 0u;
+  g_kbd_next_retry = 0u;
+  kputs("[PS2] keyboard ");
+  kputs(why);
+  kputs("; repair budget restored\n");
+}
+
 static void push_key(UINT32 key) {
   UINT8 mods = (UINT8)((g_shift ? ND_MOD_SHIFT : 0u) |
                        (g_ctrl ? ND_MOD_CTRL : 0u) |
@@ -1714,6 +1948,10 @@ static void push_key(UINT32 key) {
 
   g_diag_key_pushes++;
   g_key_push_tick = (UINT32)sched_ticks();
+  /* 一个解码出来的键就是键盘活着且正在送字节的硬证据，和 0xEE 的回答等价；
+   * 只在探测里归还预算会让真实按键恢复后的会话继续背着已花掉的阶梯。
+   * 阶梯没动过时这次调用立即返回，所以每个键都不会多打一行日志。 */
+  kbd_budget_refund("delivered a key");
   nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, key, mods);
 }
 
@@ -1810,9 +2048,22 @@ static void key_down(UINT8 code) {
   case 0x1C:
     push_key(ND_KEY_ENTER);
     return;
-  case 0x3F:
-    push_key(ND_KEY_F5);
-    return;
+  /* The function row: make codes 0x3B..0x44 are F1..F10, and F11/F12 sit at
+   * 0x57/0x58 on the numeric pad's tail. Only F5 used to be here; the rest
+   * fell through to the "unmapped make code" branch and were swallowed, so
+   * nothing above the browser's F5 could ever be bound - Alt+F4 among them. */
+  case 0x3B: push_key(ND_KEY_F1);  return;
+  case 0x3C: push_key(ND_KEY_F2);  return;
+  case 0x3D: push_key(ND_KEY_F3);  return;
+  case 0x3E: push_key(ND_KEY_F4);  return;
+  case 0x3F: push_key(ND_KEY_F5);  return;
+  case 0x40: push_key(ND_KEY_F6);  return;
+  case 0x41: push_key(ND_KEY_F7);  return;
+  case 0x42: push_key(ND_KEY_F8);  return;
+  case 0x43: push_key(ND_KEY_F9);  return;
+  case 0x44: push_key(ND_KEY_F10); return;
+  case 0x57: push_key(ND_KEY_F11); return;
+  case 0x58: push_key(ND_KEY_F12); return;
   default:
     break;
   }
@@ -1921,8 +2172,24 @@ static void kbd_byte(UINT8 b) {
     g_extended = 1;
     return;
   }
+  /* The five bytes that follow the E1 belong to the same Pause keystroke; see
+   * g_pause_seq. Matching them one by one means a truncated sequence (a byte
+   * lost on the wire) leaves the decoder at the next real keystroke instead of
+   * swallowing it. */
+  if (g_pause_at != 0u) {
+    if (b == g_pause_seq[g_pause_at - 1u]) {
+      g_pause_at++;
+      if (g_pause_at > sizeof(g_pause_seq)) {
+        g_pause_at = 0u;
+      }
+      return;
+    }
+    g_pause_at = 0u;
+  }
   if (b == 0xE1) {
-    return; /* pause key: its multi-byte sequence is ignored */
+    g_pause_at = 1u;
+    g_extended = 0u;
+    return;
   }
   /* Global stop-screen hotkeys see raw scancodes: Shift/Alt/Ctrl never
    * become key events in key_down(), so they must be observed here. */
@@ -2652,14 +2919,7 @@ static void nd_kbd_watchdog_body(void) {
   }
   state = ps2_kbd_alive();
   if (state == ND_KBD_ALIVE) {
-    if (g_kbd_ladder_used != 0u) {
-      g_kbd_ladder_used = 0u;
-      g_kbd_gaveup = 0u;
-      g_kbd_repairs = 0u;
-      g_kbd_resets = 0u;
-      g_kbd_reinits = 0u;
-      kputs("[PS2] keyboard answered again; repair budget restored\n");
-    }
+    kbd_budget_refund("answered again");
     irq_restore(flags);
     return;
   }

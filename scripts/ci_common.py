@@ -13,7 +13,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hostbash import build_root
+
 ROOT = Path(__file__).resolve().parents[1]
+# cwd to hand to cases that compile native code. ROOT is fully resolved, so a
+# checkout reached through an ASCII junction (C:\novusb -> C:\Users\<name>\
+# Downloads\novus-os-main) is reported by its real, non-ASCII path, and mingw
+# ld refuses to write ".../build/tests/x.exe" there ("cannot open output
+# file"). BUILD_ROOT keeps the spelling the operator started in.
+BUILD_ROOT = build_root(ROOT)
 CI_OUT = ROOT / "out" / "ci"
 BASELINE = ROOT / "tools" / "ci" / "lint-baseline.json"
 DEV_HOME = Path.home()

@@ -17,6 +17,8 @@ use novus_apps::charset;
 use novus_apps::cookie::{epoch_from_local, Jar};
 use novus_apps::html_entity;
 use novus_apps::html_align;
+use novus_apps::html_css_decl;
+use novus_apps::html_break;
 use novus_apps::html_list;
 use novus_apps::html_ua;
 use novus_apps::html_rule;
@@ -146,6 +148,11 @@ const RULE_CAP: usize = 512;
 const RES_MAX: usize = 64;
 const ID_MAX: usize = 256;
 const ID_NAME_MAX: usize = 64;
+/* `class` 要比 `id` 宽：id 是一个名字，class 是一串工具类，真实页面里
+ * `class="flex items-center justify-between px-4 py-2 bg-white"` 这种长度
+ * 超过 64 字节很常见，截断在 64 就把尾巴上的类名整批丢掉——那正是这一批
+ * 多类名支持要救的东西。32 个开元素槽各多 64 字节，一共 2 KiB。 */
+const CLASS_MAX: usize = 128;
 const JS_VAR_MAX: usize = 64;
 const JS_VAL_MAX: usize = 256;
 
@@ -164,15 +171,40 @@ struct CssStyle {
      * `wrap` 把它抄到行上，`draw` 换成像素偏移（`justify` 还摊到词间空格上，
      * 见 `line_just`）。 */
     align: u8,
+    /* 2 倍字号：`<h1>` / `<h2>`。字体只有一套字模，但渲染器能按整数倍放大
+     * （`nd_glyph_gray` 的 scale 参数），所以标题可以真的比正文大一倍，而
+     * 不是只加粗——7 px 高的拉丁字加粗之后笔画糊在一起，标题反而更难认。 */
+    big: bool,
     /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
      * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
      * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
     dy: i8,
+    /* `display: none`：元素在但整棵子树都不画。样式随开元素栈继承，所以
+     * 命中一层的子元素文字全部带上这一位，正文里一个字节都不落。此前这个
+     * 属性完全不认，导航菜单、弹窗、给手机准备的另一套正文会当普通段落画
+     * 进页面，读起来是一堆互不相干又重复的文字。 */
+    hidden: bool,
+    /* 有没有人写过 `display`。`hidden` 单独一位不够：层叠里后面的声明赢，
+     * `display:none; display:block` 和 `.off{display:none} .on{display:block}`
+     * 都是「前一条被后一条覆盖」，只记 `hidden |= true` 会把它们当成永久
+     * 隐藏。这一位区分「没写过」和「写成了 none」。 */
+    disp_set: bool,
+    /* 有没有人写过 `text-decoration`。和 `disp_set` 同一个理由：层叠里
+     * 后面的声明赢，`a{underline}` 加 `.plain{none}`、`<u style="text-decoration:none">`
+     * 都要能去掉线；只记 `underline |= true` 就永远去不掉。这一位区分
+     * 「没写过」和「写成了 none」。 */
+    deco_set: bool,
+    /* `visibility: hidden`：字不画，但**占位**。和 `hidden` 的区别就是这一点：
+     * 提示层、`skip-link`、占位标签用它，位置要留着，页面布局不能跟着动。 */
+    invisible: bool,
+    /* 有没有人写过 `visibility`。写了才覆盖祖先的判定，没写就继承——CSS 里
+     * `visibility` 是可继承属性，子元素写 `visible` 能从隐藏的父块里露出来。 */
+    vis_set: bool,
 }
 
 #[derive(Clone, Copy)]
 struct CssRule {
-    sel: [u8; 128],
+    sel: [u8; html_css_decl::RULE_SEL_MAX],
     sel_len: u8,
     style: CssStyle,
 }
@@ -212,17 +244,22 @@ static mut NID: usize = 0;
 static mut JS_VARS: [JsVar; JS_VAR_MAX] = [JsVar::new(); JS_VAR_MAX];
 static mut NJVAR: usize = 0;
 static mut PAGE_TLEN: usize = 0;
+/* 页面画布色：`body`/`html` 上写过 `background`（或 `background-color`）时
+ * 记在这里，`draw()` 用它铺满地址栏与状态条之间的区域。0 = 没写过，沿用
+ * 主题背景。每次装载新页面清零（见 `css_reset`）。 */
+static mut PAGE_BG: u32 = 0;
 
 impl CssStyle {
     const fn new() -> Self {
         CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   align: html_align::UNSET, dy: 0 }
+                   big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false,
+                   deco_set: false, invisible: false, vis_set: false }
     }
 }
 
 impl CssRule {
     const fn new() -> Self {
-        CssRule { sel: [0; 128], sel_len: 0, style: CssStyle::new() }
+        CssRule { sel: [0; html_css_decl::RULE_SEL_MAX], sel_len: 0, style: CssStyle::new() }
     }
 }
 
@@ -304,6 +341,19 @@ static mut LINE_ALIGN: [u8; MAX_LINES] = [0; MAX_LINES];
 
 fn aligns() -> &'static mut [u8; MAX_LINES] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE_ALIGN) }
+}
+
+/* 这一行是不是标题行（`<h1>` / `<h2>`，见 html_ua::BIG）：标题按 2 倍字号
+ * 画，字的进尺也是 2 倍，折行必须用同一个倍率量宽，否则一行会顶出右边界
+ * 或者只占半行。
+ *
+ * 行高仍然是一条 18 px 的格子：`wrap` 在每个标题行后面补一条空行，让 32 px
+ * 高的字落在「自己一行 + 下一条空行」这两格里，行号到像素的映射因此保持一
+ * 致——`scroll` 是行号、`visible()` 是格子数，两者都不必知道行高会变。 */
+static mut LINE_BIG: [u8; MAX_LINES] = [0; MAX_LINES];
+
+fn bigs() -> &'static mut [u8; MAX_LINES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINE_BIG) }
 }
 
 struct Page {
@@ -422,7 +472,8 @@ fn needs_pct(b: u8) -> bool {
  * `tz_hours` 平移过的钟面，减掉偏移就是 UTC；时区偏移在 kernel/rtc.c 里本来
  * 就是整小时（RTC_TZ_MAX），所以不需要分钟。取不到钟就返回 0——罐子把 0 当
  * "这一层没有钟"，只执行 `Max-Age<=0` 这种不需要钟的删除，不会因为读不到
- * RTC 就把用户的会话当成过期全部清掉。 */
+ * RTC 就把用户的会话当成过期全部清掉。取不到时区就按 UTC 算，同样宁可让
+ * 罐子活久一点，也不把 -6 这类拒绝码当成偏移把时间推错方向。 */
 fn clock_epoch() -> i64 {
     match sys::localtime() {
         Some(t) => epoch_from_local(
@@ -432,7 +483,7 @@ fn clock_epoch() -> i64 {
             t.hour as i64,
             t.minute as i64,
             t.second as i64,
-            sys::tz_hours(),
+            sys::tz_hours().unwrap_or(0),
         )
         .unwrap_or(0),
         None => 0,
@@ -646,91 +697,18 @@ fn trim_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn named_color(name: &[u8]) -> Option<u32> {
-    let c: &[u8] = match name {
-        b"black" => b"000000", b"white" => b"FFFFFF", b"red" => b"FF0000",
-        b"green" => b"008000", b"blue" => b"0000FF", b"yellow" => b"FFFF00",
-        b"cyan" => b"00FFFF", b"aqua" => b"00FFFF", b"magenta" => b"FF00FF",
-        b"fuchsia" => b"FF00FF", b"gray" => b"808080", b"grey" => b"808080",
-        b"silver" => b"C0C0C0", b"orange" => b"FFA500", b"purple" => b"800080",
-        b"navy" => b"000080", b"teal" => b"008080", b"olive" => b"808000",
-        b"maroon" => b"800000", b"lime" => b"00FF00", _ => return None,
-    };
-    hex_color(c)
-}
-
-fn hex_color(h: &[u8]) -> Option<u32> {
-    if h.first() == Some(&b'#') { return hex_color(&h[1..]); }
-    let want = if h.len() == 3 { 3 } else if h.len() == 6 { 6 } else { return None };
-    let mut v = 0u32;
-    for &c in h {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
-        v = (v << 4) | d as u32;
-    }
-    if want == 3 {
-        let r = (v >> 8) & 0xF;
-        let g = (v >> 4) & 0xF;
-        let b = v & 0xF;
-        Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
-    } else {
-        Some(v)
-    }
-}
-
+/* 颜色值是 `html_css_color` 的事：颜色名表、`#rgb`/`#rrggbbaa`、`rgb()`、
+ * `hsl()`、`transparent` 都在那边。这里只留一个入口，`apply_decl()` 与
+ * 行内 style 都走它。以前这里的 `match` 只认 21 个名字、只认 3/6 位十六进制，
+ * 别的写法一律返回 `None`，整条 `color:`/`background-color:` 被静默丢掉。 */
 fn parse_color(v: &[u8]) -> Option<u32> {
-    let v = trim_ws(v);
-    if v.eq_ignore_ascii_case(b"transparent") {
-        return Some(0);
-    }
-    if v.starts_with(b"rgb") || v.starts_with(b"RGB") {
-        /* rgb(r,g,b) / rgba(r,g,b,a): extract the comma/space separated
-         * values between '(' and ')'. Supports "100%" (scaled 100% -> 255),
-         * percentages ("50%" -> 128, rounded half up) and decimal alpha
-         * (decimal point truncated, 0.5 -> 0 since the painter has no
-         * opacity yet - the alpha channel is dropped). */
-        let lparen = v.iter().position(|c| *c == b'(')?;
-        let rparen = lparen + v[lparen..].iter().position(|c| *c == b')')?;
-        let inside = &v[lparen + 1..rparen];
-        let mut parts = [0u8; 4];
-        let mut n = 0usize;
-        for tok in inside.split(|c| *c == b',' || *c == b'/' || c.is_ascii_whitespace()) {
-            if tok.is_empty() { continue; }
-            let is_pct = tok.last() == Some(&b'%');
-            let tok = if is_pct { &tok[..tok.len() - 1] } else { tok };
-            /* Truncate decimal point (e.g. "0.5" -> "0", "127.9%" -> "127")
-             * so the u16 parse never fails on decimal alpha or fractional
-             * channels that CSS Color Level 4 allows. */
-            let int_tok = if let Some(dot) = tok.iter().position(|c| *c == b'.') {
-                &tok[..dot]
-            } else { tok };
-            let val: u16 = core::str::from_utf8(int_tok).ok()?.parse::<u16>().ok()?;
-            let mapped = if is_pct {
-                /* "100%" -> 255, "0%" -> 0, "50%" -> 128 (round half up). */
-                let scaled = (val as u32).saturating_mul(255);
-                (((scaled + 50) / 100).min(255)) as u8
-            } else {
-                (val.min(255)) as u8
-            };
-            parts[n] = mapped;
-            n += 1;
-            if n >= 4 { break; }
-        }
-        if n >= 3 {
-            return Some(((parts[0] as u32) << 16) | ((parts[1] as u32) << 8) | (parts[2] as u32));
-        }
-    }
-    hex_color(v).or_else(|| named_color(v))
+    novus_apps::html_css_color::parse(v)
 }
 
 fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
-    let Some(colon) = decl.iter().position(|c| *c == b':') else { return };
-    let prop = trim_ws(&decl[..colon]);
-    let val = trim_ws(&decl[colon + 1..]);
+    /* 拆法（找冒号、两边去空白、空属性名丢掉）在 html_css_decl 里，宿主机
+     * 用例驱动的是同一份代码；这里只按属性名分派。 */
+    let Some((prop, val)) = html_css_decl::split_decl(decl) else { return };
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(val) { st.color = c; }
     } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
@@ -744,19 +722,40 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
         /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
          * `text-decoration: line-through` 于是画在字形底下，看起来像链接
-         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。 */
-        if contains_ci(val, b"underline") {
-            st.underline = true;
-        }
-        if contains_ci(val, b"line-through") {
-            st.strike = true;
-        }
+         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。
+         *
+         * 这条声明是「赋值」不是「置位」：`text-decoration:none` 必须能
+         * 把外层（`a { text-decoration: underline }`、`<u>`/`<s>`）带来的线
+         * 去掉，否则导航里常见的 `.plain { text-decoration: none }` 一点
+         * 用都没有。拆词与 `none` 的判定在 `html_css_decl::decoration`。 */
+        let (u, k) = html_css_decl::decoration(val);
+        st.underline = u;
+        st.strike = k;
+        st.deco_set = true;
     } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
         /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
          * 两端对齐（`justify`）现在有了：多出来的空白由 `line_just` 摊到词间
          * 空格上。不认识的词仍归 UNSET（保持外层判定），否则内层的 center
          * 会被外层一个拼错的值盖掉。 */
         st.align = html_align::over(st.align, html_align::of_value(val));
+    } else if eq_ci(prop, b"display") {
+        /* 只关心 none：这个渲染器没有盒模型，`block`/`inline`/`flex` 全都落到
+         * 同一套流式正文，唯一能改变结果的是「画还是不画」。`visibility`
+         * 不走这一支：它不是「不占位」，而是「占位但不画」，单独一个
+         * `invisible` 位，见下面那条分支。
+         * 写成赋值而不是「置 true」：同一条 style 里 `display:none` 后面
+         * 又写 `display:block` 的时候，后一条才是生效的那条。 */
+        st.hidden = html_css_decl::is_none_value(val);
+        st.disp_set = true;
+    } else if eq_ci(prop, b"visibility") {
+        /* 与 `display:none` 不同：`visibility: hidden` 的元素照样占位，只是
+         * 不画字。提示层、「点我跳过导航」链接、占位标签都用它——以前这些
+         * 字直接画在页面上。认不出的词（`inherit`、拼错的值）保持原判定，
+         * 否则内层一个 `visibility: inherit` 会把祖先的隐藏状态清掉。 */
+        if let Some(v) = html_css_decl::visibility_value(val) {
+            st.invisible = v;
+            st.vis_set = true;
+        }
     }
 }
 
@@ -770,6 +769,7 @@ fn css_reset() {
         *core::ptr::addr_of_mut!(NID) = 0;
         *core::ptr::addr_of_mut!(NJVAR) = 0;
         *core::ptr::addr_of_mut!(PAGE_TLEN) = 0;
+        *core::ptr::addr_of_mut!(PAGE_BG) = 0;
         STYLES[0] = CssStyle::new();
     }
 }
@@ -823,7 +823,11 @@ fn parse_css(src: &[u8]) {
         }
         for sel in selectors.split(|c| *c == b',') {
             let sel = trim_ws(sel);
-            if sel.is_empty() || sel.len() >= 32 { continue; }
+            /* 长度与记号数都按规则表自己的容量判（`RULE_SEL_MAX` /
+             * `RULE_SEL_TOKENS`）。这里以前写死 `sel.len() >= 32`，而
+             * `CssRule.sel` 已是 128 字节：32 字节以上的选择器整条静默丢掉，
+             * `div.content > ul.list li.item a` 这种正常写法在页面上毫无效果。 */
+            if !html_css_decl::sel_fits(sel) { continue; }
             unsafe {
                 let n = *core::ptr::addr_of!(NRULE);
                 if n >= RULE_CAP { break; }
@@ -874,7 +878,10 @@ fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
         let mut end = 0;
         while end < rest.len() && rest[end] != b'.' && rest[end] != b'#' { end += 1; }
         let name = &rest[..end];
-        if (kind == b'.' && !eq_ci(class, name)) || (kind == b'#' && !eq_ci(id, name)) {
+        /* `.cls` 要对的是 `class` 里**某一个**记号，不是整串：整串相等只能
+         * 匹配「只有一个类名」的元素，`class="btn btn-primary"` 谁也匹配不上。 */
+        if (kind == b'.' && !html_css_decl::class_has(class, name))
+            || (kind == b'#' && !eq_ci(id, name)) {
             return false;
         }
         rest = &rest[end..];
@@ -944,17 +951,32 @@ fn split_selector<'a>(sel: &'a [u8], out: &mut [SelToken<'a>], max: usize) -> us
 fn selector_match(sel: &[u8]) -> bool {
     unsafe {
         let depth = *core::ptr::addr_of!(NOPEN);
-        if depth == 0 {
+        if depth == 0 { return false; }
+        selector_match_at(sel, depth - 1)
+    }
+}
+
+/* The same match, but against an arbitrary element of the open stack instead
+ * of the innermost one. `display:none` has to be able to ask "is the div I am
+ * inside hidden?", and at that moment the div is an ancestor, not the current
+ * element: `selector_match` would only ever look at the innermost tag and
+ * would then report `.gone { display:none }` as unmatched for every child of
+ * the hidden block. `cur` is the index in OPEN that plays the role of "the
+ * element this selector targets"; ancestors are OPEN[0..cur]. */
+fn selector_match_at(sel: &[u8], cur: usize) -> bool {
+    unsafe {
+        let depth = *core::ptr::addr_of!(NOPEN);
+        if depth == 0 || cur >= depth {
             /* Nothing is open yet - only universal selectors match an empty
              * DOM tree. */
-            return sel == b"*" || sel.is_empty();
+            return depth == 0 && (sel == b"*" || sel.is_empty());
         }
         let mut tokens: [SelToken; 16] = [SelToken { tok: b"", prev: 0 }; 16];
         let n = split_selector(sel, &mut tokens, 16);
         if n == 0 { return false; }
 
-        /* Token 0 matches the current (innermost) open element. */
-        let last = depth - 1;
+        /* Token 0 matches the element we are asking about. */
+        let last = cur;
         let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(last);
         if !simple_match(tokens[0].tok, &e.tag[..e.tag_len as usize],
                          &e.class[..e.class_len as usize],
@@ -998,6 +1020,70 @@ fn selector_match(sel: &[u8]) -> bool {
         }
         true
     }
+}
+
+/* `display:none` removes a whole subtree, not just the element it is declared
+ * on: `<div class="gone"><p>text</p></div>` has the text on the `<p>`, so only
+ * asking about the innermost element leaves the hidden block on screen.
+ *
+ * The answer is cached on the open element instead of re-derived here: the
+ * parser records, right after pushing an element, whether that element's own
+ * style (rules + inline, ancestors already folded in through this same flag on
+ * their way down) ends up hidden. Inheriting is then one byte read, not a
+ * selector walk per text run - the difference matters on a page with a hundred
+ * rules and a thousand text runs. */
+fn subtree_hidden() -> bool {
+    unsafe {
+        let depth = *core::ptr::addr_of!(NOPEN);
+        if depth == 0 { return false; }
+        let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
+        e.hidden
+    }
+}
+
+/* 刚入栈的那个元素自己是不是被外层藏起来了。`effective_style()` 只在最内层
+ * 元素上匹配规则，而入栈之后最内层就是新元素本身（它自己的 `hidden` 还是
+ * 刚清零的初值），所以父元素的缓存位要单独并进来——继承在 CSS 里本来就是
+ * 父传子，一位就够，不必再回头把整条栈的规则重跑一遍。 */
+unsafe fn with_parent_hidden(base: u8) -> u8 {
+    let depth = *core::ptr::addr_of!(NOPEN);
+    if depth >= 2 {
+        let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+        let mut st = style_of(base);
+        let mut changed = false;
+        if p.hidden && !st.hidden {
+            st.hidden = true;
+            changed = true;
+        }
+        if changed {
+            return intern_style(st);
+        }
+    }
+    base
+}
+
+/* Fill one open-stack entry from the raw tag text. Shared by the parser's own
+ * push and by the temporary push a void element (`<img>`, `<hr>`, `<input>`)
+ * needs to have its `style` honoured. */
+unsafe fn open_fill(slot: usize, name: &[u8], raw: &[u8]) {
+    let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(slot);
+    let nt = name.len().min(16);
+    e.tag[..nt].copy_from_slice(&name[..nt]);
+    e.tag_len = nt as u8;
+    let mut a = [0u8; CLASS_MAX];
+    if let Some(v) = attr_value(raw, b"class", &mut a) {
+        e.class[..v.min(CLASS_MAX)].copy_from_slice(&a[..v.min(CLASS_MAX)]);
+        e.class_len = v.min(CLASS_MAX) as u8;
+    } else { e.class_len = 0; }
+    let mut b = [0u8; ID_NAME_MAX];
+    if let Some(v) = attr_value(raw, b"id", &mut b) {
+        e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&b[..v.min(ID_NAME_MAX)]);
+        e.id_len = v.min(ID_NAME_MAX) as u8;
+    } else { e.id_len = 0; }
+    let nr = raw.len().min(256);
+    e.raw[..nr].copy_from_slice(&raw[..nr]);
+    e.raw_len = nr as u16;
+    e.hidden = false;
 }
 
 /* ---- HTML to text ------------------------------------------------------ */
@@ -1084,18 +1170,33 @@ fn find_close(src: &[u8], from: usize, name: &[u8]) -> usize {
 struct OpenEl {
     tag: [u8; 16],
     tag_len: u8,
-    class: [u8; ID_NAME_MAX],
+    class: [u8; CLASS_MAX],
     class_len: u8,
     id: [u8; ID_NAME_MAX],
     id_len: u8,
     raw: [u8; 256],
     raw_len: u16,
+    /* 这个元素自己（或它的某个祖先）是不是 `display:none`。入栈时算一次，
+     * 子元素直接从这继承——一个隐藏块里的每个文本 run 因此不必再回头把整条
+     * 开元素栈的每条 CSS 规则重新匹配一遍。 */
+    hidden: bool,
+    /* 这个元素自己（或某个祖先）是不是 `visibility: hidden`。同样是入栈时
+     * 算一次，子元素一位读出——它比 `hidden` 多一条：子元素写 `visibility:
+     * visible` 就能从隐藏的父块里露出来。 */
+    invisible: bool,
+    /* 这个元素入栈时算出来的样式号。子元素算自己的样式时要从这里取继承
+     * 属性（`color`、`font-weight`、`font-style`、`text-align`）——CSS 里
+     * 这四条是继承属性，父元素写了子元素就该照着来。以前每条元素都从零
+     * 开始算，`<body style="color:#eee"><p>正文</p></body>` 里的正文拿不到
+     * 那个颜色，回到主题默认色。 */
+    sid: u8,
 }
 
 impl OpenEl {
     const fn new() -> Self {
-        OpenEl { tag: [0; 16], tag_len: 0, class: [0; ID_NAME_MAX], class_len: 0,
-                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0 }
+        OpenEl { tag: [0; 16], tag_len: 0, class: [0; CLASS_MAX], class_len: 0,
+                 id: [0; ID_NAME_MAX], id_len: 0, raw: [0; 256], raw_len: 0,
+                 hidden: false, invisible: false, sid: 0 }
     }
 }
 
@@ -1133,36 +1234,27 @@ fn effective_style(apply: bool) -> u8 {
     if !apply { return 0; }
     unsafe {
         let mut st = CssStyle::new();
-        let n = *core::ptr::addr_of!(NRULE);
-        for ri in 0..n {
-            let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
-            let sel = &r.sel[..r.sel_len as usize];
-            let matched = selector_match(sel);
-            if matched {
-                if r.style.color != 0 { st.color = r.style.color; }
-                if r.style.bg != 0 { st.bg = r.style.bg; }
-                st.bold |= r.style.bold;
-                st.underline |= r.style.underline;
-                if r.style.strike { st.strike = true; }
-                if r.style.italic { st.italic = true; }
-                st.align = html_align::over(st.align, r.style.align);
-            }
-        }
         let depth = *core::ptr::addr_of!(NOPEN);
+        /* 层叠顺序：缺省样式表（UA）→ 作者规则 → 行内 `style`。
+         * 顺序有实际后果：`text-decoration:none` 写在样式表或行内时必须能
+         * 去掉 `<u>`/`<s>` 与链接自带的下划线，UA 若压在后头就永远去不掉。 */
         /* HTML 标签自带的强调（`<b>` `<strong>` `<h1>`..`<h6>` `<th>` `<u>`
          * …）。缺省样式表一条都没有，所以这些标签以前和正文长得一模一样：
          * 标题分不出来、加粗的字没有变粗。整条开元素栈都要看，因为强调是
          * 继承的——`<h1>标题 <span>后半段</span></h1>` 里最内层是 `span`，
          * 只认栈顶就把标题的后半段丢了。 */
+        let mut ua = 0u8;
         if depth > 0 {
             let base = core::ptr::addr_of!(OPEN).cast::<OpenEl>();
-            let mut ua = 0u8;
             for k in 0..depth.min(16) {
                 let e = &*base.add(k);
                 ua |= html_ua::flags(&e.tag[..e.tag_len as usize]);
             }
             if ua & html_ua::BOLD != 0 {
                 st.bold = true;
+            }
+            if ua & html_ua::BIG != 0 {
+                st.big = true;
             }
             if ua & html_ua::UNDERLINE != 0 {
                 st.underline = true;
@@ -1173,7 +1265,7 @@ fn effective_style(apply: bool) -> u8 {
             if ua & html_ua::ITALIC != 0 {
                 st.italic = true;
             }
-            /* 上下标与荧光笔：`H<sub>2</sub>O`、`x<sup>2</sup>`、`<mark>` 命中词
+            /* 上下标：`H<sub>2</sub>O`、`x<sup>2</sup>` 命中词
              * 以前和正文一模一样，化学式和幂次直接读错。上下标同时出现时以
              * 抬升为准（正常页面不会把一个 sup 套进另一个 sub 里）。 */
             if ua & html_ua::SUP != 0 {
@@ -1181,11 +1273,41 @@ fn effective_style(apply: bool) -> u8 {
             } else if ua & html_ua::SUB != 0 {
                 st.dy = SUB_DY;
             }
-            /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
-             * 这里只在没人指定时补上 mark 的缺省黄。 */
-            if ua & html_ua::MARK != 0 && st.bg == 0 {
-                st.bg = MARK_BG;
+        }
+        let n = *core::ptr::addr_of!(NRULE);
+        for ri in 0..n {
+            let r = &*core::ptr::addr_of!(RULES).cast::<CssRule>().add(ri);
+            let sel = &r.sel[..r.sel_len as usize];
+            let matched = selector_match(sel);
+            if matched {
+                if r.style.color != 0 { st.color = r.style.color; }
+                if r.style.bg != 0 { st.bg = r.style.bg; }
+                st.bold |= r.style.bold;
+                /* 写出过 `text-decoration` 的规则是赋值，没写过的才并入：
+                 * 前者让 `text-decoration:none` 能去掉外层/UA 的线。 */
+                if r.style.deco_set {
+                    st.underline = r.style.underline;
+                    st.strike = r.style.strike;
+                } else {
+                    st.underline |= r.style.underline;
+                    st.strike |= r.style.strike;
+                }
+                if r.style.italic { st.italic = true; }
+                if r.style.hidden || r.style.disp_set {
+                    st.hidden = r.style.hidden;
+                    st.disp_set = true;
+                }
+                if r.style.vis_set {
+                    st.invisible = r.style.invisible;
+                    st.vis_set = true;
+                }
+                st.align = html_align::over(st.align, r.style.align);
             }
+        }
+        /* 作者写的底色优先：样式表/内联的 background 已经在 `st.bg` 里，
+         * 这里只在没人指定时补上 mark 的缺省黄。 */
+        if depth > 0 && ua & html_ua::MARK != 0 && st.bg == 0 {
+            st.bg = MARK_BG;
         }
         /* 对齐是块级属性：`<center>` 和 HTML4 的 `align=` 一直没人认，居中
          * 的标题和整页居中的站点全挤在左边。整条开元素栈都要看，因为它是
@@ -1227,12 +1349,80 @@ fn effective_style(apply: bool) -> u8 {
                 if inline.color != 0 { st.color = inline.color; }
                 if inline.bg != 0 { st.bg = inline.bg; }
                 st.bold |= inline.bold;
-                st.underline |= inline.underline;
-                st.strike |= inline.strike;
+                if inline.deco_set {
+                    st.underline = inline.underline;
+                    st.strike = inline.strike;
+                } else {
+                    st.underline |= inline.underline;
+                    st.strike |= inline.strike;
+                }
                 st.italic |= inline.italic;
+                if inline.disp_set {
+                    st.hidden = inline.hidden;
+                    st.disp_set = true;
+                } else {
+                    st.hidden |= inline.hidden;
+                }
+                if inline.vis_set {
+                    st.invisible = inline.invisible;
+                    st.vis_set = true;
+                }
                 st.align = html_align::over(st.align, inline.align);
             }
         }
+        /* Anything anywhere up the stack being hidden hides this text too. The
+         * rule pass above only asked about the innermost element. */
+        if !st.hidden && depth > 0 && subtree_hidden() { st.hidden = true; }
+        /* `visibility` 是继承属性：父元素隐藏、自己又没写过 `visibility`，
+         * 就跟着隐藏（这里读的是父元素入栈时缓存的位，不必重跑选择器）。
+         * 写过 `visible` 的子元素因此能从隐藏的父块里露出来，和真浏览器一致。 */
+        if !st.vis_set && depth >= 2 {
+            let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+            if p.invisible {
+                st.invisible = true;
+            }
+        }
+        /* 继承属性：`color`、`font-weight`、`font-style`、`text-align` 在 CSS 里
+         * 都是由父元素传给子元素的，只有自己写过才覆盖。以前每条元素都从零
+         * 开始算，于是 `<body style="color:#ddd"><p>正文</p></body>` 里的正文
+         * 拿不到那个颜色：整页按主题默认色画，作者写的配色只有直接挂在 body
+         * 上的那几个字生效。`body { color: … }` + `p { … }` 是最常见的写法，
+         * 这一条不修，站点自带的配色几乎全部失灵。
+         * 父元素的样式号在它入栈时已经算好（`OpenEl.sid`），这里直接读，
+         * 不必把整条栈的规则再跑一遍。 */
+        if depth >= 2 {
+            let p = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 2);
+            let ps = style_of(p.sid);
+            if st.color == 0 {
+                st.color = ps.color;
+            }
+            if !st.bold {
+                st.bold = ps.bold;
+            }
+            if !st.italic {
+                st.italic = ps.italic;
+            }
+            if st.align == html_align::UNSET {
+                st.align = ps.align;
+            }
+        }
+        /* 页面画布：`body`/`html` 上的 `background` 不是「某个元素的底色」，
+         * 而是整张画布的颜色——真浏览器把它铺满视口。以前这里只把它当成
+         * 文字背后的底色块，于是 `body { background: #fff }` 的页面依旧是
+         * 深色背景，配合作者写的前景色常常整页字看不清。记下来交给 `draw()`
+         * 铺满正文区。 */
+        if depth > 0 && st.bg != 0 {
+            let e = &*core::ptr::addr_of!(OPEN).cast::<OpenEl>().add(depth - 1);
+            let tag = &e.tag[..e.tag_len as usize];
+            if tag_is(tag, b"body") || tag_is(tag, b"html") {
+                *core::ptr::addr_of_mut!(PAGE_BG) = st.bg;
+            }
+        }
+        /* `deco_set` / `vis_set` 只服务于层叠，画的时候没人读它们。留着会让
+         * 「同样的线、同样的可见性、只是来源不同」互相不相等，白白多占一格
+         * `STYLES`（只有 64 格，满了就退回默认样式）。入池前清掉。 */
+        st.deco_set = false;
+        st.vis_set = false;
         intern_style(st)
     }
 }
@@ -1447,6 +1637,39 @@ fn push_lit(out: &mut [u8], n: &mut usize, s: &[u8]) {    for c in s {
     }
 }
 
+/* 和 `push_lit` 一样整段搬字，但顺手把每一字节的样式记进 `STYLE`。正文里
+ * 由浏览器自己插进去的字（`<li>` 的记号、`<img>` / `<input>` 的占位）以前
+ * 只写了字节、没写样式，`STYLE` 里那一格留的是上一次渲染留下的旧值——
+ * 一页列表的记号于是「随机」地带着别的元素的加粗、颜色，甚至 2 倍字号：
+ * 记号是行首第一个字节，行首字节的样式一旦带 BIG，整行（记号 + 正文）就
+ * 被当成标题放大。样式按当前开元素栈算，和紧跟着的正文字节一致。 */
+/* `display: none` 的子树不向正文落任何字节。判定挂在「样式下标」上：
+ * `effective_style()` 已经把整条开元素栈的规则与内联 style 汇总进
+ * `CssStyle.hidden`，所以只要这个样式是本元素的，整棵子树都被挡住。
+ * 放在落字节的三个出口（`push_styled` / `push_styled_nl` /
+ * `push_lit_styled`）里，而不是在 `strip_html` 的每一处分支上分别判断：
+ * 块级换行、`<hr>`、`<li>` 记号、`<img>`/`<input>` 占位都是走这三个出口，
+ * 漏一处就会在「本该什么都没有」的地方留下一个空行或一行记号。 */
+fn styled_hidden(sid: u8) -> bool {
+    style_of(sid).hidden
+}
+
+fn push_lit_styled(out: &mut [u8], n: &mut usize, s: &[u8], sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
+    let cap = TEXT_CAP;
+    for c in s {
+        if *n < out.len() {
+            out[*n] = *c;
+            if *n < cap {
+                unsafe { STYLE[*n] = sid; }
+            }
+            *n += 1;
+        }
+    }
+}
+
 fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
     let mut d = [0u8; 11];
     let mut k = 0;
@@ -1479,8 +1702,8 @@ fn push_num(out: &mut [u8], n: &mut usize, v: i32) {
  * 空格本身没有字形，所以这里既要补回它自己的宽度，也要加上摊出来的那份。
  * 返回这一行画完之后的下一个 x。 */
 fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
-                slant: bool, thick: bool, just: i16) -> i16 {
-    let space = ui::width(" ").max(0) + just;
+                slant: bool, thick: bool, just: i16, big: bool) -> i16 {
+    let space = if big { ui::width_big(" ") } else { ui::width(" ") }.max(0) + just;
     let mut x = x;
     let mut rest = s;
 
@@ -1491,9 +1714,9 @@ fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
         };
         if !word.is_empty() {
             let wx = x;
-            x = paint(w, x, y, color, word, slant);
+            x = paint_font(w, x, y, color, word, slant, big);
             if thick {
-                paint(w, wx + 1, y, color, word, slant);
+                paint_font(w, wx + if big { 2 } else { 1 }, y, color, word, slant, big);
             }
         }
         if word.len() != rest.len() {
@@ -1509,7 +1732,8 @@ fn paint_spread(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str,
  * that carry a rule take its colour/background, and only links take the
  * accent underline, so a paragraph with several links still keeps each one
  * distinct. */
-fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16) {
+fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just: i16,
+              big: bool) {
     let hi = s as usize + len as usize;
     let mut x = x;
     let mut i = s as usize;
@@ -1541,37 +1765,61 @@ fn paint_line(w: &mut wm::Win, t: &[u8], x: i16, y: i16, s: u16, len: u16, just:
                 }
             }
         }
-        let wid = ui::width(piece).max(0) + just * gaps;
+        let wid = if big {
+            ui::width_big(piece).max(0)
+        } else {
+            ui::width(piece).max(0)
+        } + just * gaps;
+        /* `visibility: hidden`：**占位但一个字都不画**。底色、字形、粗体第二
+         * 遍、下划线、删除线全部跳过，x 照旧前进 `wid`——排版宽度和换行结果
+         * 因此与显示状态完全一致（`display: none` 才不会占位）。 */
+        if st.invisible {
+            x = x0 + wid;
+            continue;
+        }
         if st.bg != 0 {
-            w.fill(x0, y, wid, ui::px(15), st.bg);
+            /* 底色要盖住整块字形：标题是 32 px 高，按正文的 15 px 铺只剩上
+             * 半截有色。 */
+            let bh = if big { ui::px(32) } else { ui::px(15) };
+            w.fill(x0, y, wid, bh, st.bg);
         }
         let color = if st.color != 0 {
             st.color
         } else if li.is_some() {
             ui::accent()
         } else {
-            ui::text()
+            default_fg()
         };
         if gaps > 0 {
             x = paint_spread(w, x, by, color, piece, st.italic,
-                             st.bold || li.is_some(), just);
+                             st.bold || li.is_some(), just, big);
         } else {
-            x = paint(w, x, by, color, piece, st.italic);
+            x = paint_font(w, x, by, color, piece, st.italic, big);
             if st.bold || li.is_some() {
                 /* The face has no bold variant; a one-pixel second pass thickens
                  * the strokes without changing the wrap measurements. An italic
                  * run leans both passes by the same amount, so the thick stroke
-                 * keeps the lean instead of turning into a smeared shadow. */
-                paint(w, x0 + 1, by, color, piece, st.italic);
+                 * keeps the lean instead of turning into a smeared shadow.
+                 * At 2x the offset doubles: one device pixel would be half a
+                 * stroke width there and the bold would not read as bold. */
+                paint_font(w, x0 + if big { 2 } else { 1 }, by, color, piece,
+                           st.italic, big);
             }
         }
-        if st.underline || li.is_some() {
-            w.fill(x0, by + ui::px(13), wid.max(1), 1, color);
+        /* 链接的下划线现在来自缺省样式表（`html_ua` 里 `a` → UNDERLINE），
+         * 不再在这里硬加：`a { text-decoration: none }` 与
+         * `<a style="text-decoration:none">` 都写过，硬加的线让它们全部失效，
+         * 导航条和按钮式链接于是始终带着一条多余的横线。 */
+        if st.underline {
+            let dy = if big { ui::px(26) } else { ui::px(13) };
+            w.fill(x0, by + dy, wid.max(1), 1, color);
         }
         if st.strike {
             /* 删除线横穿字腰：字形 12 px 高，画在正中偏上一点（6 px），
-             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。 */
-            w.fill(x0, by + ui::px(6), wid.max(1), 1, color);
+             * 和下划线（13 px）拉开，两个同时出现时看得出是两条。2 倍字号
+             * 下两个位置跟着放大，否则线会压在字身上。 */
+            let dy = if big { ui::px(12) } else { ui::px(6) };
+            w.fill(x0, by + dy, wid.max(1), 1, color);
         }
     }
 }
@@ -1614,21 +1862,21 @@ fn bq_indent(out: &mut [u8], n: &mut usize, bq: usize, sid: u8) {
 }
 
 fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
-    /* Entities are short; a miss copies the '&' and lets the text through.
-     * The names themselves live in apps/src/html_entity.rs so the host test
-     * drives the same table the browser uses. */
+    /* One character reference, ended by ';' or - the missing-semicolon form
+     * every old CMS writes - by whatever byte follows a legacy name or a
+     * numeric reference (`&nbsp` `&copy 2026` `&#169`). Text is the lenient
+     * side; attribute values keep the extra "followed by a name character"
+     * rule, which lives in html_entity::at(). A miss copies the '&' and lets
+     * the text through. The names themselves live in apps/src/html_entity.rs
+     * so the host tests drive the same table the browser uses. */
     let rest = &src[*i..];
-    let semi = rest.iter().take(12).position(|c| *c == b';');
-
-    if let Some(s) = semi {
-        if let Some(c) = html_entity::decode(&rest[1..s]) {
-            let mut enc = [0u8; 4];
-            for b in c.encode_utf8(&mut enc).as_bytes() {
-                push_byte(out, n, *b);
-            }
-            *i += s + 1;
-            return;
+    if let Some((c, used)) = html_entity::at(rest, false) {
+        let mut enc = [0u8; 4];
+        for b in c.encode_utf8(&mut enc).as_bytes() {
+            push_byte(out, n, *b);
         }
+        *i += used;
+        return;
     }
     push_byte(out, n, b'&');
     *i += 1;
@@ -1644,11 +1892,14 @@ fn decode_entity(src: &[u8], i: &mut usize, out: &mut [u8], n: &mut usize) {
 fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
     /* Same head framing as the loader: a server answering with bare LF still
      * hands out its Set-Cookie, instead of the jar scanning the whole body for
-     * lines that start with "set-cookie:". */
-    let end = http_head::head_end(raw)
-        .map(|(head_end, _)| head_end)
-        .unwrap_or(raw.len());
-    let head = &raw[..end];
+     * lines that start with "set-cookie:". A `103 Early Hints` block in front
+     * of the real response is skipped, so the session cookie that ships with
+     * the 200 and not with the hints is the one that gets stored. */
+    let (start, end) = match http_head::response_head(raw) {
+        Some((head_start, head_end, _)) => (head_start, head_end),
+        None => (0, raw.len()),
+    };
+    let head = &raw[start..end];
     let jar = unsafe { &mut *core::ptr::addr_of_mut!(JAR) };
     /* One clock read for the whole response: `Expires`/`Max-Age` are compared
      * against it, and a logout line (`Max-Age=0`) has to delete the session
@@ -1671,6 +1922,9 @@ fn cookie_absorb(host: &str, path: &str, tls: bool, raw: &[u8]) {
  * the text, turn block elements into line breaks and decode the entities a
  * plain page actually uses. */
 fn push_styled(out: &mut [u8], n: &mut usize, c: u8, sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
     let at = *n;
     push_byte(out, n, c);
     if *n > at {
@@ -1679,6 +1933,9 @@ fn push_styled(out: &mut [u8], n: &mut usize, c: u8, sid: u8) {
 }
 
 fn push_styled_nl(out: &mut [u8], n: &mut usize, sid: u8) {
+    if styled_hidden(sid) {
+        return;
+    }
     let at = *n;
     push_nl(out, n);
     if *n > at {
@@ -1749,7 +2006,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 let attrs = &src[name_end..i + len];
                 let is_close = i + 1 < src.len() && src[i + 1] == b'/';
                 let raw = &src[i..i + len + 1];
-                let sid = effective_style(apply);
+                let mut sid = effective_style(apply);
                 lists.tag_attrs(name, is_close, attrs);
                 if tag_is(name, b"blockquote") {
                     /* 引用块：先加减层数再走块级换行，`</blockquote>` 之后
@@ -1881,19 +2138,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     unsafe {
                         let depth = *core::ptr::addr_of!(NOPEN);
                         if depth < 16 {
-                            let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth);
-                            let nt = name.len().min(16);
-                            e.tag[..nt].copy_from_slice(&name[..nt]);
-                            e.tag_len = nt as u8;
-                            let mut a = [0u8; ID_NAME_MAX];
-                            if let Some(v) = attr_value(raw, b"class", &mut a) {
-                                e.class[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
-                                e.class_len = v.min(ID_NAME_MAX) as u8;
-                            } else { e.class_len = 0; }
-                            if let Some(v) = attr_value(raw, b"id", &mut a) {
-                                e.id[..v.min(ID_NAME_MAX)].copy_from_slice(&a[..v.min(ID_NAME_MAX)]);
-                                e.id_len = v.min(ID_NAME_MAX) as u8;
-                                if apply {
+                            open_fill(depth, name, raw);
+                            if apply {
+                                let mut a = [0u8; ID_NAME_MAX];
+                                if let Some(v) = attr_value(raw, b"id", &mut a) {
                                     let ni = *core::ptr::addr_of!(NID);
                                     if ni < ID_MAX {
                                         let d = &mut *core::ptr::addr_of_mut!(IDS).cast::<DomId>().add(ni);
@@ -1904,11 +2152,37 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                                         *core::ptr::addr_of_mut!(NID) = ni + 1;
                                     }
                                 }
-                            } else { e.id_len = 0; }
-                            let nr = raw.len().min(256);
-                            e.raw[..nr].copy_from_slice(&raw[..nr]);
-                            e.raw_len = nr as u16;
+                            }
                             *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
+                        }
+                    }
+                    /* 开元素已经入栈，现在算出来的才是这个元素自己的样式：块级
+                     * 换行和列表记号都属于它，不该沿用父元素的。`<li style=
+                     * "display:none">` 以前就是在这里漏掉一个换行，列表中间留下
+                     * 一个空行。顺带把这个元素的隐藏位缓存下来，子元素直接继承。 */
+                    sid = unsafe { with_parent_hidden(effective_style(apply)) };
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        if depth > 0 {
+                            let e = &mut *core::ptr::addr_of_mut!(OPEN).cast::<OpenEl>().add(depth - 1);
+                            e.hidden = style_of(sid).hidden;
+                            e.invisible = style_of(sid).invisible;
+                            /* 子元素要从这里取继承属性（color / bold / italic /
+                             * text-align）。只存样式号，不复制字段。 */
+                            e.sid = sid;
+                        }
+                    }
+                } else if !is_close {
+                    /* 空元素（`<img>` `<hr>` `<input>` `<br>`）没有子节点，可它
+                     * 自己的 `style` 一样要生效：`<img style="display:none">`
+                     * 的占位符以前照样画出来。临时入栈算一次样式再弹掉。 */
+                    unsafe {
+                        let depth = *core::ptr::addr_of!(NOPEN);
+                        if depth < 16 {
+                            open_fill(depth, name, raw);
+                            *core::ptr::addr_of_mut!(NOPEN) = depth + 1;
+                            sid = with_parent_hidden(effective_style(apply));
+                            *core::ptr::addr_of_mut!(NOPEN) = depth;
                         }
                     }
                 }
@@ -1929,11 +2203,11 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 if !is_close && tag_is(name, b"li") {
                     /* `<li value="7">` 先把这一项的编号改掉，再取记号。 */
                     lists.item(attrs);
-                    let mut mark = [0u8; 24];
+                    let mut mark = [0u8; 32];
                     let mn = lists.marker(&mut mark);
                     if mn > 0 {
                         bq_indent(out, &mut n, bq, sid);
-                        push_lit(out, &mut n, &mark[..mn]);
+                        push_lit_styled(out, &mut n, &mark[..mn], sid);
                     }
                 }
                 /* `<hr>`：两个章节之间的一条横线。以前它只是 BLOCK_TAGS 里
@@ -1966,7 +2240,7 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                     let pn = html_tag::placeholder(name, attrs, &mut ph);
                     if pn > 0 {
                         bq_indent(out, &mut n, bq, sid);
-                        push_lit(out, &mut n, &ph[..pn]);
+                        push_lit_styled(out, &mut n, &ph[..pn], sid);
                     }
                 }
                 if tag_is(name, b"td") || tag_is(name, b"th") {
@@ -1979,7 +2253,15 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 bq_indent(out, &mut n, bq, sid);
                 let before = n;
                 decode_entity(src, &mut i, out, &mut n);
-                unsafe { for k in before..n { STYLE[k] = sid; } }
+                /* `decode_entity()` 直接写 `out`（它要按字符写多字节），
+                 * 所以隐藏判定只能在这里做：解出字符把游标推进过引用之后，
+                 * 把落下的字节退回去。退游标是不行的——那会让同一个引用
+                 * 被反复解析。 */
+                if styled_hidden(sid) {
+                    n = before;
+                } else {
+                    unsafe { for k in before..n { STYLE[k] = sid; } }
+                }
             }
             b'\r' => i += 1,
             b'\n' | b'\t' | b' ' => {
@@ -2022,6 +2304,17 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
 
 fn measured(bytes: &[u8]) -> i16 {
     ui::width(core::str::from_utf8(bytes).unwrap_or(""))
+}
+
+/* 一行正文的宽度。`big` 是这一行的字号倍率：`<h1>` / `<h2>` 按 2 倍画，折行
+ * 也必须按 2 倍量，否则标题会按小字的进尺切行，画出来顶出右边界。
+ *
+ * 倍率是**整行**的属性（标题里的 `<span>` 继承同一倍率，见
+ * `effective_style`），所以切片不需要带绝对偏移就能量准——这也是为什么
+ * `html_break::cut_fill` 的测宽闭包仍然只吃一段字节。 */
+fn measured_at(bytes: &[u8], big: bool) -> i16 {
+    let s = core::str::from_utf8(bytes).unwrap_or("");
+    if big { ui::width_big(s) } else { ui::width(s) }
 }
 
 /* Greedy word wrap against the painter's own measurement. A word that does not
@@ -2097,6 +2390,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             ind[n] = 0;
             rule[n] = 0;
             align[n] = html_align::UNSET;
+            bigs()[n] = 0;
             n += 1;
             pos += 1;
         }
@@ -2112,6 +2406,7 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             ind[n] = measured(&src[start..start + k]).max(0) as u16;
             rule[n] = 1;
             align[n] = html_align::UNSET;
+            bigs()[n] = 0;
             n += 1;
             pos = start + k + 1;
             /* 记号后面那一个换行属于这一行。 */
@@ -2124,6 +2419,17 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         if fresh {
             hang = hang_px(src, start);
         }
+        /* 这一行的字号倍率：看行首第一个非空格字节的样式。标题整行同倍率
+         * （`<h1>` 里的 `<span>` 从开元素栈继承 BIG），所以整行用一个值量宽
+         * 是对的，`measured_at` 也就不需要绝对偏移。 */
+        let big = {
+            let mut k = start;
+            while k < src.len() && src[k] == b' ' {
+                k += 1;
+            }
+            k < src.len() && style_of(style_at(k)).big
+        };
+        let meas = |s: &[u8]| measured_at(s, big);
         /* 续行可用宽度要减去悬挂缩进，否则长行会顶出右边界。 */
         let limit = if fresh { width } else { (width - hang).max(12) };
         /* A hard line break ends the line; otherwise the column width does. */
@@ -2148,23 +2454,35 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
             while p < ceiling && src[p] != b' ' && src[p] != b'\n' {
                 p += 1;
             }
-            if measured(&src[start..p]) <= limit {
+            if meas(&src[start..p]) <= limit {
                 end = p;
                 continue;
             }
             if end == start {
-                /* One word wider than the column: cut it. */
-                let mut cut = ws;
-                let mut q = ws;
-                while q < p {
-                    let next = utf8_next(src, q).min(p);
-                    if measured(&src[start..next]) > limit && q > start {
-                        break;
+                /* 整行都放不下一个词：先找合法断点（别让行首出现「。」、
+                 * 行尾留下「（」），找不到再按字符硬切。 */
+                if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, meas) {
+                    end = cut;
+                } else {
+                    let mut cut = ws;
+                    let mut q = ws;
+                    while q < p {
+                        let next = utf8_next(src, q).min(p);
+                        if meas(&src[start..next]) > limit && q > start {
+                            break;
+                        }
+                        cut = next;
+                        q = next;
                     }
-                    cut = next;
-                    q = next;
+                    end = if cut > start { cut } else { utf8_next(src, start) };
                 }
-                end = if cut > start { cut } else { utf8_next(src, start) };
+            } else if let Some(cut) = html_break::cut_fill(src, start, ws, p, limit, meas) {
+                /* 行里已经有内容、只是下一个词放不下：汉字之间逐字可断，
+                 * 先把这一行填满再换行。以前这里直接 break，一整段没有空格的
+                 * 中文被当成一个词整段挪到下一行——列表记号的 `a.` / `9.` 于是
+                 * 独占一行、正文从第二行才开始，左边缩进把行宽吃掉一整行。
+                 * 拉丁词内部没有断点，cut_fill 返回 None，仍照旧整词挪走。 */
+                end = cut;
             }
             break;
         }
@@ -2188,7 +2506,19 @@ fn wrap(_w: &wm::Win, src: &[u8], width: i16) -> usize {
         ind[n] = if fresh { 0 } else { hang.max(0) as u16 };
         rule[n] = 0;
         align[n] = line_align(src, start, end);
+        bigs()[n] = if big { 1 } else { 0 };
         n += 1;
+        /* 标题行占两格：2 倍字号的字有 32 px 高，一行格子只有 18 px，紧接着
+         * 的正文会压在字的下一半上。补一条同起点的空行把位置让出来，行号到
+         * 像素的映射（`scroll`/`visible`）因此不必改成「按像素算」。 */
+        if big && n < MAX_LINES {
+            table[n] = (end as u16, 0);
+            ind[n] = 0;
+            rule[n] = 0;
+            align[n] = html_align::UNSET;
+            bigs()[n] = 0;
+            n += 1;
+        }
         pos = end;
         fresh = false;
     }
@@ -2792,8 +3122,27 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * read as UTF-8 and skipped the transcode - the header scan found the word
      * in the body first. A `Content-Type` that really names a charset still
      * wins, because the head is where it lives. */
-    let head_for_charset: &[u8] = match http_head::head_end(&buf[..got]) {
-        Some((head_end, _)) => &buf[..head_end],
+    /* 字节序标记优先于任何声明：Windows 编辑器存出来的「Unicode」页面是
+     * UTF-16，整份正文没有几个 0x00 之外的 ASCII 字节，按 UTF-8 画就是满屏
+     * 乱码；带 BOM 的 UTF-8 页面则会在第一行前面多出一个 U+FEFF —— 字体里
+     * 没有这个字形，但它照样占一格，标题因此整体右移一格。BOM 只在正文最
+     * 前面算数，正文中间的 EF BB BF 是零宽空格，照常留给绘制层。 */
+    let bom = charset::bom(body);
+    if bom == charset::BOM_UTF16LE || bom == charset::BOM_UTF16BE {
+        let scr = decoded();
+        let n = charset::utf16_to_utf8(
+            &body[charset::bom_len(bom)..],
+            bom == charset::BOM_UTF16BE,
+            scr,
+        );
+        body = &scr[..n];
+        body_len = n;
+    } else if bom == charset::BOM_UTF8 {
+        body = &body[charset::bom_len(bom)..];
+        body_len -= charset::bom_len(bom);
+    }
+    let head_for_charset: &[u8] = match http_head::response_head(&buf[..got]) {
+        Some((head_start, head_end, _)) => &buf[head_start..head_end],
         None => &buf[..got],
     };
     if charset::declared(head_for_charset, body) && core::str::from_utf8(body).is_err() {
@@ -2888,7 +3237,10 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
     };
     w.set_title(title);
     let mut t = text();
-    let body = &buf[body_at..body_at + body_len];
+    /* `body` 在这里必须保持上面解压/转码之后的切片：再从 `buf` 按 `body_len`
+     * 切一次是用「转码后的长度」去量「转码前的原始字节」，UTF-16/GBK 页面因
+     * 此又退回原始字节，正文变成空白或乱码（标题走的是另一个变量，所以只有
+     * 正文坏，字节数还是转码后的数）。 */
 
     /* Pass one finds inline CSS/JS and <link>/<script src> URLs; pass two
      * paints with the rules now known. A stylesheet after the body therefore
@@ -3438,6 +3790,7 @@ fn line_origin(i: usize) -> (u16, u16, i16) {
     let (s, len) = lines()[i];
     let al = aligns()[i];
     let ind = indents()[i] as i16;
+    let big = bigs()[i] != 0;
 
     if al < html_align::CENTER {
         return (s, len, body_x() + ind);
@@ -3450,8 +3803,8 @@ fn line_origin(i: usize) -> (u16, u16, i16) {
         lead += 1;
     }
     let take = len as usize - lead;
-    let ind = ind + measured(&t[base..base + lead]).max(0);
-    let lw = if take > 0 { measured(&t[base + lead..base + len as usize]) } else { 0 };
+    let ind = ind + measured_at(&t[base..base + lead], big).max(0);
+    let lw = if take > 0 { measured_at(&t[base + lead..base + len as usize], big) } else { 0 };
     (s + lead as u16, take as u16,
      body_x() + html_align::offset(al, ind, lw, body_w()))
 }
@@ -3496,8 +3849,9 @@ fn line_just(i: usize) -> i16 {
     if gaps == 0 {
         return 0;
     }
-    let ind = indents()[i] as i16 + measured(&t[base..a]).max(0);
-    html_align::gap(html_align::JUSTIFY, ind, measured(&t[a..hi]), body_w(), gaps)
+    let big = bigs()[i] != 0;
+    let ind = indents()[i] as i16 + measured_at(&t[base..a], big).max(0);
+    html_align::gap(html_align::JUSTIFY, ind, measured_at(&t[a..hi], big), body_w(), gaps)
 }
 
 /* Bottom strip for the response line. Nothing used to reserve it: the last
@@ -3533,12 +3887,19 @@ const OP_BYTES: usize = 92;
 
 /* Paint `s` starting at (x, y) and return the x where the next run goes.
  * `slant` leans the glyphs (italic); the advance it returns is the upright
- * one, because the pitch of the face does not change when it leans. */
-fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
+ * one, because the pitch of the face does not change when it leans.
+ *
+ * `big` selects the 2x font (`<h1>`/`<h2>`): the same op carries the scale, so
+ * a heading is one text run at twice the size rather than two runs stacked. */
+fn paint_font(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool,
+              big: bool) -> i16 {
     let mut x = x;
     let mut rest = s;
 
     while !rest.is_empty() {
+        /* A 2x op carries half as many characters in the same 96-byte window,
+         * so the chunk is cut by bytes as before and the op budget check is
+         * the same one the WM already makes. */
         let mut n = rest.len().min(OP_BYTES);
         while n > 0 && !rest.is_char_boundary(n) {
             n -= 1;
@@ -3547,15 +3908,20 @@ fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i
             break;
         }
         let part = &rest[..n];
-        if slant {
-            w.text_slant(x, y, color, part);
-        } else {
-            w.text(x, y, color, part);
+        match (big, slant) {
+            (false, false) => w.text(x, y, color, part),
+            (false, true) => w.text_slant(x, y, color, part),
+            (true, false) => w.text_big(x, y, color, part),
+            (true, true) => w.text_big_slant(x, y, color, part),
         }
-        x += ui::width(part).max(0);
+        x += if big { ui::width_big(part) } else { ui::width(part) }.max(0);
         rest = &rest[n..];
     }
     x
+}
+
+fn paint(w: &mut wm::Win, x: i16, y: i16, color: u32, s: &str, slant: bool) -> i16 {
+    paint_font(w, x, y, color, s, slant, false)
 }
 
 /* The address field: fill, border, the tail of the URL that fits, the
@@ -3642,9 +4008,31 @@ fn draw_status(w: &mut wm::Win, p: &Page) {
     }
 }
 
+fn default_fg() -> u32 {
+    let bg = unsafe { *core::ptr::addr_of!(PAGE_BG) };
+    /* 浅画布配深字，深画布沿用界面主题的前景色。判据在 html_css_color 里
+     * （宿主机用例直接驱动那份），这里只决定用哪个值。 */
+    if bg != 0 && novus_apps::html_css_color::is_light(bg) {
+        return 0x1A1A1A;
+    }
+    ui::text()
+}
+
 fn draw(w: &mut wm::Win, p: &Page) {
     w.clear();
     w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
+    /* 页面画布：地址栏与状态条之间铺 `body`/`html` 的背景色。这条必须画在
+     * 工具栏之前、正文之前——工具栏与状态条自己带底色，正文画在画布上。
+     * 没有这一层，`body { background: #fff }` 的站点依旧是深色背景，作者写的
+     * 深色前景字整页看不清（浅色画布 + 浅色字）。 */
+    let page_bg = unsafe { *core::ptr::addr_of!(PAGE_BG) };
+    if page_bg != 0 {
+        let top = bar_h();
+        let bottom = ui::ch() - ui::px(STATUS_H);
+        if bottom > top {
+            w.fill(0, top, ui::cw(), bottom - top, page_bg);
+        }
+    }
     w.fill(0, 0, ui::cw(), bar_h(), ui::card_bg());
     w.fill(0, bar_h() - 1, ui::cw(), 1, ui::line());
 
@@ -3689,18 +4077,23 @@ fn draw(w: &mut wm::Win, p: &Page) {
     }
 
     let t = text();
-    let table = lines();
     let per = visible();
     let mut y = body_y();
 
+    /* The visible span is walked by index only: the text of each line comes
+     * from `line_origin()`, which also carries the hanging-indent origin. The
+     * old loop destructured `lines()[i]` into `(s, len)` and then drew from
+     * `line_origin()` anyway, so both halves were dead and the build warned
+     * about them on every compile. */
     for i in p.scroll..p.nlines.min(p.scroll + per) {
-        let (s, len) = table[i];
         if rules()[i] != 0 {
             /* `<hr>`：行高正中一条 1 px 的横线，从缩进（引用块）处拉到正文
              * 右缘。以前这一行只是空行，两个章节之间什么都没有。 */
             let x0 = body_x() + indents()[i] as i16;
             let x1 = body_x() + body_w() - ui::px(2);
-            if x1 > x0 {
+            /* `<hr style="visibility:hidden">` 同样只是不画：行还是占着，
+             * 后面的内容不会往上顶。判定取记号那一个字节的样式。 */
+            if x1 > x0 && !style_of(style_at(lines()[i].0 as usize)).invisible {
                 w.fill(x0, y + line_h() / 2, x1 - x0, 1, ui::line());
             }
             y += line_h();
@@ -3711,7 +4104,7 @@ fn draw(w: &mut wm::Win, p: &Page) {
         let (bs, blen, bx) = line_origin(i);
 
         if blen > 0 {
-            paint_line(w, t, bx, y, bs, blen, line_just(i));
+            paint_line(w, t, bx, y, bs, blen, line_just(i), bigs()[i] != 0);
         }
         y += line_h();
     }
@@ -4038,12 +4431,34 @@ pub extern "C" fn _start() -> ! {
                             /* Enter commits the address: the field gives up
                              * focus, so the page keeps the keyboard and the
                              * arrows walk history (or scroll, for up/down)
-                             * instead of moving a caret nobody is watching. */
-                            p.focused = false;
-                            p.sel = false;
-                            remember(&mut p);
-                            load(&mut win, &mut p);
-                            key_repaint = 2;
+                             * instead of moving a caret nobody is watching.
+                             *
+                             * It commits only what the user is editing. With
+                             * the page focused there is no address to commit,
+                             * and the old code reloaded anyway: `remember()`
+                             * appended the very entry being shown a second
+                             * time and the load then trimmed the forward
+                             * entries, so a stray Enter in the document threw
+                             * away the history the reader had walked back
+                             * from. */
+                            if !p.focused {
+                                key_repaint = 0;
+                            } else if p.url_len == 0 {
+                                /* An emptied bar names no page. Loading it
+                                 * wiped the document the reader was on and
+                                 * left `请输入地址` behind an empty body; a
+                                 * browser keeps the page and puts its address
+                                 * back. */
+                                p.focused = false;
+                                p.sel = false;
+                                restore_addr(&mut p);
+                            } else {
+                                p.focused = false;
+                                p.sel = false;
+                                remember(&mut p);
+                                load(&mut win, &mut p);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_ESC => {
                             /* Esc cancels the edit rather than keeping the
@@ -4071,15 +4486,30 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         KEY_UP => {
-                            key_repaint = 2;
-                            if p.scroll > 0 {
-                                p.scroll -= 1;
+                            /* Scrolling is the page's job. While the address
+                             * bar owns the keyboard the keys that move a
+                             * document (up/down, page up/down) must not move
+                             * one behind the caret the user is looking at -
+                             * the reader types, the page jumps, and the caret
+                             * stays where it was. Home/End already draw this
+                             * line; these four follow it. */
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                key_repaint = 2;
+                                if p.scroll > 0 {
+                                    p.scroll -= 1;
+                                }
                             }
                         }
                         KEY_DOWN => {
-                            key_repaint = 2;
-                            if p.scroll + visible() < p.nlines {
-                                p.scroll += 1;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                key_repaint = 2;
+                                if p.scroll + visible() < p.nlines {
+                                    p.scroll += 1;
+                                }
                             }
                         }
                         KEY_HOME => {
@@ -4104,17 +4534,26 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         KEY_PGUP => {
-                            /* A page is one screen minus a line of overlap, so
-                             * the reader can keep their place across the jump. */
-                            let step = visible().saturating_sub(1).max(1);
-                            p.scroll = p.scroll.saturating_sub(step);
-                            key_repaint = 2;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                /* A page is one screen minus a line of
+                                 * overlap, so the reader can keep their place
+                                 * across the jump. */
+                                let step = visible().saturating_sub(1).max(1);
+                                p.scroll = p.scroll.saturating_sub(step);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_PGDN => {
-                            let step = visible().saturating_sub(1).max(1);
-                            let last = p.nlines.saturating_sub(visible());
-                            p.scroll = (p.scroll + step).min(last);
-                            key_repaint = 2;
+                            if p.focused {
+                                key_repaint = 0;
+                            } else {
+                                let step = visible().saturating_sub(1).max(1);
+                                let last = p.nlines.saturating_sub(visible());
+                                p.scroll = (p.scroll + step).min(last);
+                                key_repaint = 2;
+                            }
                         }
                         KEY_F5 => {
                             /* Reload the current page in place: no new history

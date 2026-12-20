@@ -1788,7 +1788,18 @@ static UINT32 vk_for_special(UINT32 nd_key) {
   case ND_KEY_TAB:    return 0x09u; /* VK_TAB */
   case ND_KEY_ENTER:  return 0x0Du; /* VK_RETURN */
   case ND_KEY_BACK:   return 0x08u; /* VK_BACK */
+  case ND_KEY_F1:     return 0x70u; /* VK_F1 */
+  case ND_KEY_F2:     return 0x71u; /* VK_F2 */
+  case ND_KEY_F3:     return 0x72u; /* VK_F3 */
+  case ND_KEY_F4:     return 0x73u; /* VK_F4 */
   case ND_KEY_F5:     return 0x74u; /* VK_F5 */
+  case ND_KEY_F6:     return 0x75u; /* VK_F6 */
+  case ND_KEY_F7:     return 0x76u; /* VK_F7 */
+  case ND_KEY_F8:     return 0x77u; /* VK_F8 */
+  case ND_KEY_F9:     return 0x78u; /* VK_F9 */
+  case ND_KEY_F10:    return 0x79u; /* VK_F10 */
+  case ND_KEY_F11:    return 0x7Au; /* VK_F11 */
+  case ND_KEY_F12:    return 0x7Bu; /* VK_F12 */
   case ND_KEY_PGUP:   return 0x21u; /* VK_PRIOR */
   case ND_KEY_PGDN:   return 0x22u; /* VK_NEXT */
   default:            return 0u;

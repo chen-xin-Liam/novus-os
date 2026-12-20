@@ -62,6 +62,11 @@ static UINT8  m_cfg_stray;    /* device byte queued ahead of the 0x20 answer */
 static UINT8  m_led;          /* last mask the device latched */
 static int    m_ed_pending;   /* the next device byte is the 0xED parameter */
 static UINT32 m_ed;           /* 0xED commands that reached the device */
+static int    m_drop_param;   /* device bytes to refuse while 0xED is pending */
+static UINT32 m_param_drops;  /* parameter bytes the controller refused */
+/* Make codes the user was already pressing when the next 0xF4 goes out: they
+ * are in the output buffer ahead of its ACK, exactly as on real hardware. */
+static int    m_stray_before_f4;
 static UINT32 m_cmds, m_ae, m_f4, m_ee, m_kbd_writes, m_cfg_writes;
 
 static void mock_reset(void) {
@@ -82,6 +87,9 @@ static void mock_reset(void) {
   m_led = 0xFFu;
   m_ed_pending = 0;
   m_ed = 0;
+  m_drop_param = 0;
+  m_param_drops = 0;
+  m_stray_before_f4 = 0;
   m_cmds = m_ae = m_f4 = m_ee = m_kbd_writes = m_cfg_writes = 0;
   port_head = 0;
   port_tail = 0;
@@ -219,6 +227,14 @@ static void io_out8(UINT16 port, UINT8 value) {
   if (m_kbd_dead) {
     return; /* scanning off, or the port is closed under the device */
   }
+  /* A parameter the controller refuses: the byte never reaches the device, which
+   * therefore stays in "waiting for the mask" state. This is the case that used
+   * to be answered with a second 0xED. */
+  if (m_ed_pending && m_drop_param > 0) {
+    m_drop_param--;
+    m_param_drops++;
+    return;
+  }
   if (m_ed_pending) {
     m_ed_pending = 0;
     m_led = value;           /* the parameter byte: lights the three lamps */
@@ -230,6 +246,10 @@ static void io_out8(UINT16 port, UINT8 value) {
     m_ed_pending = 1;
     mock_reply(0xFAu, 0);    /* and one more ACK for the parameter */
     return;
+  }
+  if (value == 0xF4u && m_stray_before_f4 > 0) {
+    m_stray_before_f4--;
+    mock_reply(0x1Eu, 0);    /* the key was already on its way out */
   }
   if (value == 0xF4u || value == 0xEEu) {
     if (m_drop_kbd_ack > 0) {
@@ -712,6 +732,48 @@ static void test_ps2_bringup(void) {
   CHECK(m_f4 == 3u);          /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
   m_aux_period = 0;
 
+  /* 9b. The budget is per wedge, not per boot. A keyboard rescued by a real
+   * keystroke never reaches the 0xEE probe: the byte zeroes the silence
+   * counter in the same pass, the watchdog returns at its first line, and
+   * g_kbd_ladder_used stayed 1 forever. Every later wedge then kept its rung
+   * spent, so a long session that wedged three times was left with nothing but
+   * the 18000-tick slow re-arm - the open field report "the keyboard never
+   * comes back until I restart". A decoded key is the same proof of life the
+   * echo is, so it refunds the ladder. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_ee = 0;
+  m_f4 = 0;
+  m_kbd_dead = 1;                 /* wedge one */
+  ps2_poll_ticks(ND_KBD_GRACE_TICKS + ND_KBD_SILENT_POLLS + 20u);
+  CHECK(g_kbd_repairs == 1u);
+  CHECK(g_kbd_ladder_used == 1u);
+
+  /* A reply is not a key: 0xFA sitting in the buffer must not refund anything,
+   * or any stray ACK would hand the ladder an unbounded budget. */
+  mock_reply(0xFAu, 0);
+  nd_input_poll();
+  CHECK(g_kbd_ladder_used == 1u && g_kbd_repairs == 1u);
+
+  /* The wedge clears and a real key gets through: budget back to full. */
+  m_kbd_dead = 0;
+  mock_reply(0x1Eu, 0);           /* 'a' make code */
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  CHECK(g_kbd_ladder_used == 0u);
+  CHECK(g_kbd_repairs == 0u);
+  CHECK(g_kbd_next_retry == 0u);  /* no leftover slow-re-arm interval */
+
+  /* The next wedge starts from rung one again instead of inheriting the spent
+   * ladder. */
+  m_kbd_dead = 1;
+  m_f4 = 0;
+  m_ee = 0;
+  ps2_poll_ticks(ND_KBD_SILENT_POLLS + 60u);
+  CHECK(g_kbd_repairs == 1u);
+  CHECK(m_f4 == 3u);              /* one 0xAE/0xF4 pair per PS2_TRIES attempt */
+
   /* 10. The controller's answer to 0x20 must not be read from the keyboard.
    * Rung three of the ladder runs immediately behind a 0xFF reset and a failed
    * 0xF4, so a 0xFA or the slow BAT 0xAA can still be sitting in the shared
@@ -806,6 +868,89 @@ static void test_ps2_bringup(void) {
   mock_reply(0x1Eu, 0);
   ps2_flush();
   CHECK(g_raw_head == g_raw_tail);
+
+  /* 12c. A repair rung also runs while a key is *held*, so the byte in front of
+   * the reply can be a break code. "bit 7 set" is not "reply": 0xAA is the left
+   * Shift release and 0x9D the Ctrl release, both spelled exactly like the
+   * command answers 0xAA/0xFE. The bit-7 test dropped them, key_up() never ran,
+   * and g_shift/g_ctrl stayed set - after a successful repair every following
+   * keystroke arrived shifted or as a control code, which reads as a keyboard
+   * that is still broken. Only the values no set-2 break code can take are
+   * dropped now. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  mock_reply(0x2Au, 0);  /* left Shift down */
+  mock_reply(0x1Du, 0);  /* left Ctrl down */
+  nd_input_poll();
+  CHECK(g_shift == 1 && g_ctrl == 1);
+  mock_reply(0xAAu, 0);  /* Shift up, sitting in front of a reply */
+  mock_reply(0x9Du, 0);  /* Ctrl up */
+  mock_reply(0xFAu, 0);  /* and the answer to a command already gone */
+  ps2_flush_keep(1);
+  CHECK(g_kbd_flush_kept == 2u);  /* both releases survived the flush */
+  CHECK(g_raw_gap == 0u);         /* and neither was read as a pointer byte */
+  nd_input_poll();
+  CHECK(g_shift == 0 && g_ctrl == 0);
+  CHECK(!nd_input_pop(&event));   /* a release is state, not a keystroke */
+
+  /* 12d. Counter-check on the same path: the byte that really is a reply is
+   * still dropped, so 12c cannot pass by keeping everything. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  g_kbd_flush_kept = 0;
+  mock_reply(0xFAu, 0);
+  mock_reply(0xFEu, 0);
+  mock_reply(0xFFu, 0);
+  mock_reply(0xEEu, 0);
+  ps2_flush_keep(1);
+  CHECK(g_kbd_flush_kept == 0u);
+  CHECK(g_raw_head == g_raw_tail);
+
+  /* 12e. Pause/Break is not a scan code: set 2 sends E1 1D 45 E1 9D C5 for one
+   * press. Only the E1 used to be skipped, so 0x1D latched Ctrl and 0x45
+   * toggled NumLock - pressing Pause flipped the numeric pad between digits
+   * and navigation and moved its lamp - while nothing had been pressed on the
+   * pad. The whole sequence is swallowed now, and the decoder must be back in
+   * normal state on the next byte. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  {
+    static const UINT8 pause_seq[6] = {0xE1u, 0x1Du, 0x45u,
+                                       0xE1u, 0x9Du, 0xC5u};
+    UINT8 num_before = (UINT8)g_num;
+    UINT32 i;
+
+    for (i = 0; i < 6u; i++) {
+      mock_reply(pause_seq[i], 0);
+      nd_input_poll();
+    }
+    CHECK(g_num == num_before);          /* the pad's mode did not flip */
+    CHECK(g_shift == 0 && g_ctrl == 0 && g_alt == 0);
+    CHECK(!nd_input_pop(&event));        /* Pause is not a character */
+    /* Counter-check: a real Ctrl press right after still works, so 12e cannot
+     * pass by ignoring 0x1D/0x45 everywhere. */
+    mock_reply(0x1Du, 0);
+    nd_input_poll();
+    CHECK(g_ctrl == 1);
+    mock_reply(0x9Du, 0);
+    nd_input_poll();
+    CHECK(g_ctrl == 0);
+    mock_reply(0x1Eu, 0);                /* 'a' */
+    nd_input_poll();
+    CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  }
 }
 
 /* Lock lamps follow the keys. Nothing in the 8042 can be asked which lock is
@@ -847,8 +992,10 @@ static void test_ps2_leds(void) {
   }
 
   /* A keyboard that does not take 0xED is asked three times and then left
-   * alone: one refusal per poll pass would cost the rest of the session a
-   * timeout after a timeout. */
+   * alone: one attempt per poll pass would cost the rest of the session a
+   * timeout after a timeout. What is left behind is a *parameter* debt, not a
+   * command to retry - see test_ps2_led_parameter() for why that one is never
+   * abandoned. */
   mock_reset();
   ps2_lines_clear();
   nd_input_init();                /* the bring-up set went out and was taken */
@@ -857,14 +1004,251 @@ static void test_ps2_leds(void) {
   g_num = 0;                      /* differs from the lit 0x02 */
   nd_input_poll();
   CHECK(g_led_fails == 1u && g_led_pending == 1u && g_led_gaveup == 0u);
+  CHECK(g_kbd_param_pending == 1u); /* 0xED was written; only its ACK was lost */
+  g_led_param_wait = 0u;            /* skip the rate limit, not the debt */
   nd_input_poll();
+  g_led_param_wait = 0u;
   nd_input_poll();
-  CHECK(g_led_fails == 3u && g_led_pending == 0u && g_led_gaveup == 1u);
+  CHECK(g_led_fails == 3u && g_led_pending == 1u && g_led_gaveup == 0u);
+  CHECK(g_kbd_param_pending == 1u); /* still owed: a dead device cannot clear it */
   m_kbd_dead = 0;
-  /* Giving up on the lamps must not take the key path with it. */
+  /* None of that may take the key path with it. */
   mock_reply(0x1Eu, 0);
   nd_input_poll();
   CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  g_caps = 0;
+  g_num = 1;
+}
+
+/* 0xED takes a parameter byte, and the device treats whatever arrives next as
+ * that parameter. Retrying the command instead of the parameter is how a
+ * keyboard ends up with 0xED latched as its lamp mask, and how one whose
+ * parameter byte the controller refuses ends up waiting for a parameter for the
+ * rest of the session - every later scan code is swallowed as that byte, so the
+ * keyboard "stops working until reboot" while the mouse keeps working.
+ *
+ * Three things are pinned here:
+ *   - a lost ACK to 0xED does not produce a second 0xED (m_ed stays 1) and the
+ *     real mask still reaches the device;
+ *   - a parameter the controller refuses is kept pending and delivered on the
+ *     next poll pass, without a second 0xED;
+ *   - a parameter that keeps being refused is retried at a slow rate instead of
+ *     being given up on, and lands as soon as the controller takes bytes again.
+ *
+ * The last one is the difference between "the lamps are stale" and "the
+ * keyboard is dead until reboot": once 0xED has been acknowledged the device
+ * is in command state, and it reads every scan code it sends as the missing
+ * parameter until one arrives. Dropping the retry with the command budget is
+ * what made that state permanent. */
+static void test_ps2_led_parameter(void) {
+  nd_event_t event;
+  UINT32 ed_base;
+
+  /* A: the ACK to 0xED is lost. The command still reached the keyboard. */
+  g_caps = 0;
+  g_num = 1;                      /* bring-up lights NumLock: m_led = 0x02 */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK(m_led == 0x02u && g_kbd_param_pending == 0u);
+  ed_base = m_ed;                 /* bring-up already sent one 0xED */
+  m_drop_kbd_ack = 1;
+  g_num = 0;                      /* differs from the lit 0x02 */
+  g_led_pending = 1u;
+  nd_input_poll();
+  CHECK(m_ed == ed_base + 1u);    /* one command byte, not two */
+  CHECK(m_led == 0x00u);          /* the device latched the mask, not 0xED */
+  CHECK(g_kbd_param_pending == 0u && g_led_pending == 0u && g_led_mask == 0x00u);
+
+  /* B: the parameter byte is refused once. It has to be delivered on the next
+   * pass; a second 0xED here would hand the device the wrong parameter. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  CHECK(m_led == 0x02u);
+  ed_base = m_ed;
+  m_drop_param = 1;
+  g_num = 0;
+  g_led_pending = 1u;
+  nd_input_poll();
+  CHECK(m_ed == ed_base + 1u && m_param_drops == 1u);
+  CHECK(m_led == 0x02u);          /* still the old lamps: nothing landed */
+  CHECK(g_kbd_param_pending == 1u && g_led_pending == 1u);
+  nd_input_poll();                /* the next pass delivers the kept parameter */
+  CHECK(m_ed == ed_base + 1u);    /* and does not start over with 0xED */
+  CHECK(m_led == 0x00u && g_kbd_param_pending == 0u);
+  CHECK(g_led_mask == 0x00u && g_led_pending == 0u);
+  /* The keyboard kept reporting keys throughout. */
+  mock_reply(0x1Eu, 0);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* C: a device that never takes the parameter. The command is not re-sent and
+   * the retries are spaced out, but the debt is never dropped: while the device
+   * waits for that byte it reports no keys at all, so abandoning it is the one
+   * outcome this path cannot afford. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  m_drop_param = 100;
+  g_num = 0;
+  g_led_pending = 1u;
+  ed_base = m_ed;
+  nd_input_poll();                /* 0xED acknowledged, the mask is refused */
+  CHECK(g_kbd_param_pending == 1u);
+  g_led_param_wait = 0u;          /* skip the rate limit, not the debt */
+  nd_input_poll();
+  g_led_param_wait = 0u;
+  nd_input_poll();
+  CHECK(g_kbd_param_pending == 1u);
+  CHECK(g_led_gaveup == 0u && g_led_pending == 1u); /* still owed, still tried */
+  CHECK(m_ed == ed_base + 1u);    /* the command is never re-sent */
+  CHECK(g_led_param_wait != 0u);  /* and each try is spaced out */
+  CHECK(m_led == 0x02u);          /* nothing has landed yet */
+  /* A fourth pass proves the debt outlives the command budget: with the retry
+   * tied to ND_LED_TRIES_MAX this is exactly where the old code walked away
+   * from a keyboard that could no longer report a key. */
+  g_led_param_wait = 0u;
+  nd_input_poll();
+  CHECK(g_kbd_param_pending == 1u && g_led_gaveup == 0u);
+
+  /* D: the controller takes bytes again, so the owed parameter lands and the
+   * keyboard starts reporting keys instead of swallowing them. */
+  m_drop_param = 0;
+  g_led_param_wait = 0u;
+  nd_input_poll();
+  CHECK(m_led == 0x00u);
+  CHECK(g_kbd_param_pending == 0u && g_led_mask == 0x00u && g_led_pending == 0u);
+  CHECK(g_led_fails == 0u);       /* budget handed back with the device state */
+  mock_reply(0x1Eu, 0);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  g_caps = 0;
+  g_num = 1;
+}
+
+/* What a keyboard answer has to survive: the user typing while the command is
+ * in flight.
+ *
+ * ps2_read_kbd() hands back the first non-aux byte it finds, and 0xF4 and 0xFF
+ * used to be answered that way. A make code already in the output buffer was
+ * therefore read *as the answer*: the command was judged refused, the keystroke
+ * was gone with it, and for 0xF4 the loss was not one key. nd_input_init()
+ * records a refused 0xF4 as g_ps2_kbd_enable == 2 and skips the bring-up lamp
+ * sync, and kbd_led_flush() returns on its first line from then on - so the
+ * lock lamps disagreed with the decoder for the rest of the session (dark
+ * NumLock over a pad that types digits, CapsLock lamp off while the next letter
+ * comes out uppercase), and nothing ever asked again: the ladder only fires
+ * after ND_KBD_SILENT_POLLS empty passes, which a scanning keyboard never
+ * leaves.
+ *
+ * ps2_kbd_reply() is the reader that keeps the keystroke and waits for a real
+ * reply. Its old filter was "bit 7 set", which is also true of every break code
+ * (0x9E, 0x8A, ...), so a key *release* could still be taken for an answer. */
+static void test_ps2_kbd_answers(void) {
+  nd_event_t event;
+
+  /* 1. A make code in front of the 0xF4 ACK is neither the answer nor lost. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  g_raw_head = 0;
+  g_raw_tail = 0;
+  g_raw_gap = 0;
+  mock_reply(0x1Eu, 0);          /* 'a', pressed as 0xF4 goes out */
+  CHECK(ps2_kbd_arm("test arm") == 1);
+  CHECK((g_raw_head + ND_RAW_QUEUE - g_raw_tail) % ND_RAW_QUEUE == 1u);
+  nd_input_poll();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+
+  /* 2. A break code is a key release, not a reply, even though bit 7 is set. */
+  mock_reset();
+  ps2_lines_clear();
+  nd_input_init();
+  {
+    UINT8 reply = 0u;
+
+    mock_reply(0x9Eu, 0);        /* 'a' released */
+    mock_reply(0xFAu, 0);        /* the real ACK, behind it */
+    CHECK(ps2_kbd_reply(&reply, PS2_TMO_CMD) == 1 && reply == 0xFAu);
+    mock_reply(0x9Eu, 0);
+    CHECK(ps2_kbd_arm("test arm") == 1);
+    CHECK((g_raw_head + ND_RAW_QUEUE - g_raw_tail) % ND_RAW_QUEUE >= 1u);
+  }
+  g_raw_head = 0;
+  g_raw_tail = 0;
+
+  /* 3. A keystroke in flight during bring-up no longer costs the lock lamps:
+   * the mock answers 0x1E just before it answers 0xF4. */
+  mock_reset();
+  ps2_lines_clear();
+  m_stray_before_f4 = 1;
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 1u);
+  CHECK(m_led == 0x02u);         /* the lamp sync ran after all */
+  CHECK(g_led_pending == 0u);
+  g_raw_head = 0;
+  g_raw_tail = 0;
+
+  /* 4. A 0xF4 whose ACK really was lost: nothing in the boot asks again, so the
+   * poll pass retries it, and the lamp sync bring-up skipped happens then. */
+  g_caps = 0;
+  g_num = 1;
+  mock_reset();
+  ps2_lines_clear();
+  m_drop_kbd_ack = PS2_TRIES;    /* every bring-up attempt loses its ACK */
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 2u);
+  CHECK(m_led == 0xFFu);         /* no lamp write was attempted */
+  CHECK(g_led_pending == 0u);
+  CHECK(g_kbd_arm_wait == 0u);   /* the first retry is immediate */
+  m_drop_kbd_ack = 0;
+  nd_input_poll();
+  CHECK(g_ps2_kbd_enable == 1u);
+  CHECK(g_led_pending == 1u);
+  nd_input_poll();               /* the skipped sync, one pass later */
+  CHECK(m_led == 0x02u && g_led_pending == 0u && g_led_mask == 0x02u);
+
+  /* 5. A device that never answers is retried at a backing-off rate instead of
+   * on every pass - each attempt costs PS2_TRIES full timeouts. */
+  mock_reset();
+  ps2_lines_clear();
+  m_drop_kbd_ack = 1000;
+  nd_input_init();
+  CHECK(g_ps2_kbd_enable == 2u);
+  {
+    UINT32 f4;
+
+    nd_input_poll();
+    CHECK(g_ps2_kbd_enable == 2u);
+    CHECK(g_kbd_arm_wait == ND_KBD_ARM_RETRY_POLLS);
+    f4 = m_f4;
+    nd_input_poll();
+    nd_input_poll();
+    CHECK(m_f4 == f4);           /* not one attempt per pass */
+
+    /* 6. While the device waits for a 0xED parameter no 0xF4 may go out: it
+     * would be latched as the lamp mask. */
+    g_kbd_param_pending = 1u;
+    g_kbd_arm_wait = 0u;
+    nd_input_poll();
+    CHECK(m_f4 == f4);
+    g_kbd_param_pending = 0u;
+  }
+  /* And the guard is not a one-way door: with the debt gone the retry resumes
+   * and lands as soon as the device answers. */
+  m_drop_kbd_ack = 0;
+  g_kbd_arm_wait = 0u;
+  g_num = 1;
+  g_caps = 0;
+  nd_input_poll();
+  CHECK(g_ps2_kbd_enable == 1u);
+  nd_input_poll();
+  CHECK(g_led_mask == 0x02u);
   g_caps = 0;
   g_num = 1;
 }
@@ -1060,6 +1444,8 @@ int main(void) {
   test_ps2();
   test_ps2_bringup();
   test_ps2_leds();
+  test_ps2_led_parameter();
+  test_ps2_kbd_answers();
   test_input_arbitration();
   test_serial();
   test_e1000();

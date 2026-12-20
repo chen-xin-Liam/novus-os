@@ -264,6 +264,13 @@ typedef struct novusfs_fs {
    * unable to make the name go away. The walker raises this flag on every
    * read failure so creat()/mkdir() can refuse instead of guessing. */
   UINTN     lookup_err;          /* 1 == last directory walk hit a read error */
+
+  /* Last superblock known to be durably published on the medium. A failed
+   * flush restores these exact bytes (checksum included) instead of the
+   * caller-mutated in-memory copy whose checksum belongs to the previous
+   * fields. */
+  novusfs_super_t last_sb;
+  UINTN     last_sb_valid;
 } novusfs_fs_t;
 
 /* The single mounted instance. Returns NULL while nothing is mounted,

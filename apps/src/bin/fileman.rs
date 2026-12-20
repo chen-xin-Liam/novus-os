@@ -12,7 +12,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{fs, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
+use novus_apps::{clip, fs, fsmsg, ipc, launch, listview, openwith, pathbar, sinfo, sys, ui, wm};
 
 /* ---- geometry over the live layout --------------------------------------
  * The rail is a fraction of the window, the list column is what is left,
@@ -88,6 +88,8 @@ const KEY_ENTER: u32 = wm::KEY_ENTER;
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ESC: u32 = wm::KEY_ESC;
 const KEY_DELETE: u32 = wm::KEY_DELETE;
+/// 修饰位与内核一致（kernel/bsod.h）：Shift 0x01、Ctrl 0x02、Alt 0x04。
+const MOD_CTRL: u8 = 0x02;
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -689,16 +691,20 @@ impl State {
 
     fn copy_selected(&mut self, cut: bool) {
         let mut path = [0u8; PATH_CAP];
-        let Some(len) = self.item_path(self.sel, &mut path) else {
-            self.status = "当前项不能复制";
+        let has_row = self.row_at(self.sel).is_some();
+        let len = self.item_path(self.sel, &mut path);
+
+        if let Err(why) = clip::copy_guard(self.disk, has_row, len.is_some()) {
+            self.status = why;
             return;
-        };
+        }
+        let Some(len) = len else { return };
         self.clip = [0u8; PATH_CAP];
         self.clip[..len].copy_from_slice(&path[..len]);
         self.clip_len = len;
         self.clip_valid = true;
         self.clip_cut = cut;
-        self.status = if cut { "已剪切到剪贴板" } else { "已复制到剪贴板" };
+        self.status = clip::copied_note(cut);
         self.menu.close();
     }
 
@@ -715,8 +721,9 @@ impl State {
     }
 
     fn paste(&mut self, port: u64) {
-        if !self.clip_valid || !self.disk {
-            self.status = "剪贴板为空";
+        if let Err(why) = clip::paste_guard(self.clip_valid, self.disk) {
+            self.status = why;
+            self.menu.close();
             return;
         }
         let name = self.clip_name();
@@ -740,20 +747,22 @@ impl State {
                 return;
             }
         }
-        let ok = if self.clip_cut {
-            fs::rename(src, out)
+        let code = if self.clip_cut {
+            fs::rename_code(src, out)
         } else {
-            copy_tree(src, out, 0)
+            if copy_tree(src, out, 0) { 0 } else { -1 }
         };
-        if ok {
-            self.status = if self.clip_cut { "已移动" } else { "已复制" };
+        if code == 0 {
+            self.status = if self.clip_cut { fsmsg::move_note(0) } else { "已复制" };
             if self.clip_cut {
                 self.clip_valid = false;
             }
             self.refresh(port);
         } else {
             self.status = if self.clip_cut {
-                "移动失败：目标已存在或文件系统不支持"
+                /* 跨卷（EXDEV）和「后端不支持 rename」是两条不同的出路，
+                 * 别再共用一句「目标已存在或文件系统不支持」。 */
+                fsmsg::move_note(code)
             } else {
                 "复制失败：目标已存在或空间不足"
             };
@@ -844,6 +853,24 @@ impl State {
                 }
             }
         }
+    }
+
+    /// 把当前目录填进地址栏并接管键盘。用的是 `path` 的一份拷贝而不是
+    /// `self.path()`：`pbar.start()` 要可变借用同一份状态。
+    fn addr_begin(&mut self) {
+        let mut cur = [0u8; PATH_CAP];
+        let n = if self.disk { self.path_len.min(PATH_CAP - 1) } else { 0 };
+
+        if n > 0 {
+            cur[..n].copy_from_slice(&self.path[..n]);
+        } else {
+            cur[0] = b'/';
+        }
+        let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
+
+        self.pbar.start(cur);
+        self.pbar_focus = true;
+        self.status = "输入路径后按 Enter";
     }
 
     /// Take what was typed into the address bar to the file system. The
@@ -969,11 +996,7 @@ impl State {
                 if key == KEY_ENTER {
                     let path = core::str::from_utf8(&self.modal_path[..self.modal_path_len])
                         .unwrap_or("");
-                    self.status = if delete_tree(path, 0) {
-                        "已删除"
-                    } else {
-                        "删除失败：目录非空或文件系统不支持"
-                    };
+                    self.status = fsmsg::delete_note(delete_tree(path, 0));
                     self.modal = MODAL_NONE;
                     self.refresh(port);
                 } else if key == KEY_ESC {
@@ -1015,37 +1038,59 @@ impl State {
                 if cmp_name(name, leaf) != core::cmp::Ordering::Equal
                     && fs::stat(target_s).is_some()
                 {
-                    self.status = "名称已存在，未做替换";
+                    self.status = fsmsg::rename_note(fsmsg::EEXIST);
                     return;
                 }
-                fs::rename(from, target_s)
+                let code = fs::rename_code(from, target_s);
+
+                if code != 0 {
+                    /* 原因分开说：跨卷 / 后端不支持 rename / 只读，三种情况
+                     * 用户的下一步完全不同（改用复制 / 换目标卷 / 换目标盘）。 */
+                    self.status = fsmsg::rename_note(code);
+                    return;
+                }
+                true
             }
             MODAL_NEWFILE => {
                 if fs::stat(target_s).is_some() {
-                    false
-                } else {
-                    match fs::open(target_s, true) {
-                        Some(fd) => {
-                            fs::close(fd);
-                            true
-                        }
-                        None => false,
+                    self.status = fsmsg::newfile_note(fsmsg::EEXIST);
+                    return;
+                }
+                match fs::open(target_s, true) {
+                    Some(fd) => {
+                        fs::close(fd);
+                        true
+                    }
+                    None => {
+                        self.status = fsmsg::newfile_note(-1);
+                        return;
                     }
                 }
             }
-            MODAL_NEWFOLDER => fs::mkdir(target_s),
+            MODAL_NEWFOLDER => {
+                let code = fs::mkdir_code(target_s);
+
+                if code != 0 {
+                    /* 内核现在会把「名字已存在」和「只读卷」分开回码
+                     * （SVC_EEXIST / SVC_EROFS，见 kernel/trap.c:sys_fs_mkdir
+                     * 与 SYS_MKDIR 的帮助行），文案见 apps/src/fsmsg.rs。 */
+                    self.status = fsmsg::mkdir_note(code);
+                    return;
+                }
+                true
+            }
             _ => false,
         };
         if ok {
             self.status = match self.modal {
-                MODAL_RENAME => "已重命名",
-                MODAL_NEWFILE => "已新建文件",
-                _ => "已新建文件夹",
+                MODAL_RENAME => fsmsg::rename_note(0),
+                MODAL_NEWFILE => fsmsg::newfile_note(0),
+                _ => fsmsg::mkdir_note(0),
             };
             self.modal = MODAL_NONE;
             self.refresh(port);
         } else {
-            self.status = "操作失败：名称已存在或文件系统不支持";
+            self.status = "操作失败：文件系统不支持";
         }
     }
 
@@ -1273,18 +1318,23 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
     ok
 }
 
-fn delete_tree(path: &str, depth: u8) -> bool {
+/* Recursive delete. Returns 0 when the whole tree is gone, otherwise the
+ * kernel's reason for the *first* item that refused (see
+ * `fsmsg::delete_note`). It used to return a bool, which threw that reason
+ * away: "directory not empty", "read-only volume", "the program tree" and
+ * "still open" all arrived at the status bar as one sentence. */
+fn delete_tree(path: &str, depth: u8) -> i64 {
     if depth > COPY_DEPTH {
-        return false;
+        return -1;
     }
-    let Some(st) = fs::stat(path) else { return false };
+    let Some(st) = fs::stat(path) else { return -1 };
     if st.mode == fs::MODE_DIR {
-        let Some(fd) = fs::opendir(path) else { return false };
-        let mut ok = true;
+        let Some(fd) = fs::opendir(path) else { return -1 };
+        let mut code = 0;
 
         loop {
             let Some(item) = fs::readdir(fd) else {
-                ok = false;
+                code = -1;
                 break;
             };
             let Some(entry) = item else { break };
@@ -1294,21 +1344,24 @@ fn delete_tree(path: &str, depth: u8) -> bool {
             }
             let mut child = [0u8; PATH_CAP];
             let Some(len) = join(path, name, &mut child) else {
-                ok = false;
+                code = -1;
                 break;
             };
             let s = core::str::from_utf8(&child[..len]).unwrap_or("");
-            if !delete_tree(s, depth + 1) {
-                ok = false;
+            let child_code = delete_tree(s, depth + 1);
+            if child_code != 0 {
+                /* 子项删不掉就停在这里：继续删兄弟项只会让「删了一半」更难
+                 * 收拾，而用户要的是知道为什么删不掉。 */
+                code = child_code;
                 break;
             }
         }
         fs::close(fd);
-        if !ok {
-            return false;
+        if code != 0 {
+            return code;
         }
     }
-    fs::unlink(path)
+    fs::unlink_code(path)
 }
 
 /* ---- geometry --------------------------------------------------------- */
@@ -2013,13 +2066,28 @@ pub extern "C" fn _start() -> ! {
                     win.destroy();
                     sys::exit(0);
                 }
-                wm::Ev::Key(k, _mods) => {
+                wm::Ev::Key(k, mods) => {
                     if st.modal != MODAL_NONE {
                         st.modal_key(k, sys_port);
                     } else if st.filter_focus {
                         st.search_key(k);
                     } else if st.pbar_focus {
                         st.path_key(k, sys_port);
+                    } else if (mods & MOD_CTRL) != 0 && (k == 'l' as u32 || k == 'L' as u32) {
+                        /* Ctrl+L 跳到地址栏。之前只能靠鼠标精确点在地址条
+                         * 上——触控板飘几像素就落进面包屑的上一级。 */
+                        st.addr_begin();
+                    } else if (mods & MOD_CTRL) != 0 && clip::ctrl_action(k).is_some() {
+                        /* Ctrl+C / Ctrl+X / Ctrl+V。命令条上一直有「复制、
+                         * 粘贴」，状态栏也一直说「剪贴板」，但键盘上根本没有
+                         * 这两个键：全选一下按 Ctrl+V 什么都不会发生，用户只会
+                         * 以为剪贴板坏了。 */
+                        match clip::ctrl_action(k) {
+                            Some(clip::Action::Copy) => st.copy_selected(false),
+                            Some(clip::Action::Cut) => st.copy_selected(true),
+                            Some(clip::Action::Paste) => st.paste(sys_port),
+                            None => {}
+                        }
                     } else {
                         st.anchor_selection();
                         match k {
@@ -2169,7 +2237,19 @@ pub extern "C" fn _start() -> ! {
                             _ => st.refresh(sys_port),
                         },
                         Hit::Cmd(i) => match i {
-                            0 => st.new_folder_begin(),
+                            0 => {
+                                /* 命令条上这个按钮写的是「新建」，但以前点它只会
+                                 * 建文件夹——想建一个空文件必须去右键菜单里找。
+                                 * 双击出来的空目录、要放一个说明文件的场景，用户
+                                 * 在工具栏上点「新建」十次也建不出文件。改成弹一层
+                                 * 小菜单，两种都摆在明面上。 */
+                                let (bx, by, _bw, bh) = cmd_rect(0);
+                                st.menu.set(&[
+                                    ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                                    ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
+                                ]);
+                                st.menu.open(bx as i32, (by + bh + 2) as i32, ui::cw(), ui::ch());
+                            }
                             1 => st.copy_selected(true),
                             2 => st.copy_selected(false),
                             3 => st.paste(sys_port),
@@ -2182,21 +2262,7 @@ pub extern "C" fn _start() -> ! {
                             st.filter_focus = true;
                         }
                         Hit::Addr => {
-                            /* Copy first: `st.path()` borrows the state that
-                             * `st.pbar.start()` has to mutate. */
-                            let mut cur = [0u8; PATH_CAP];
-                            let n = if st.disk { st.path_len.min(PATH_CAP - 1) } else { 0 };
-
-                            if n > 0 {
-                                cur[..n].copy_from_slice(&st.path[..n]);
-                            } else {
-                                cur[0] = b'/';
-                            }
-                            let cur = core::str::from_utf8(&cur[..n.max(1)]).unwrap_or("/");
-
-                            st.pbar.start(cur);
-                            st.pbar_focus = true;
-                            st.status = "输入路径后按 Enter";
+                            st.addr_begin();
                         }
                         Hit::Nav(i) => st.nav_go(i, sys_port),
                         Hit::Row(i) => {

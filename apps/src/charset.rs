@@ -336,3 +336,112 @@ pub fn to_utf8(src: &[u8], out: &mut [u8]) -> usize {
     }
     n
 }
+
+/* ------------------------------------------------------------------ */
+/* Byte order marks                                                    */
+/* ------------------------------------------------------------------ */
+
+/// No byte order mark at the front of the body.
+pub const BOM_NONE: u8 = 0;
+/// `EF BB BF` — UTF-8. The bytes are a zero-width no-break space once decoded,
+/// so leaving them in front of the page puts one invisible character (one cell
+/// of the font) before the first line of text.
+pub const BOM_UTF8: u8 = 1;
+/// `FF FE` — UTF-16 little endian.
+pub const BOM_UTF16LE: u8 = 2;
+/// `FE FF` — UTF-16 big endian.
+pub const BOM_UTF16BE: u8 = 3;
+
+/// Which byte order mark `b` starts with.
+///
+/// This matters because every Windows editor that saves "Unicode" writes one,
+/// and the pages a Novus machine is shown most often are files copied from a
+/// Windows disk: a UTF-16 page has no 0x00-free bytes to speak of, so the UTF-8
+/// renderer turns the whole document into a wall of mojibake, and a UTF-8 BOM is
+/// decoded as U+FEFF — a character with no glyph, which still takes a cell and
+/// pushes the first line of the page one character to the right.
+pub fn bom(b: &[u8]) -> u8 {
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        return BOM_UTF8;
+    }
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+        return BOM_UTF16LE;
+    }
+    if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+        return BOM_UTF16BE;
+    }
+    BOM_NONE
+}
+
+/// How many bytes `bom()` consumed at the front of `src`.
+pub fn bom_len(kind: u8) -> usize {
+    match kind {
+        BOM_UTF8 => 3,
+        BOM_UTF16LE | BOM_UTF16BE => 2,
+        _ => 0,
+    }
+}
+
+/// Transcode UTF-16 (either endianness) to UTF-8 in `out`, returning the bytes
+/// written. `src` must already be past the BOM.
+///
+/// Surrogate pairs are combined. A lone surrogate (a body cut in half, or a
+/// broken encoder) becomes U+FFFD — the replacement character, which is what the
+/// renderer already prints for an unrepresentable byte: a missing character has
+/// to look missing rather than silently shorten the line. An odd trailing byte
+/// is dropped, because half a unit is not a character. Output never ends inside
+/// a UTF-8 sequence: a character that does not fit is not written at all.
+pub fn utf16_to_utf8(src: &[u8], big_endian: bool, out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+
+    while i + 1 < src.len() {
+        let unit = if big_endian {
+            ((src[i] as u16) << 8) | src[i + 1] as u16
+        } else {
+            ((src[i + 1] as u16) << 8) | src[i] as u16
+        };
+        i += 2;
+        let cp: u32;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if i + 1 < src.len() {
+                let lo = if big_endian {
+                    ((src[i] as u16) << 8) | src[i + 1] as u16
+                } else {
+                    ((src[i + 1] as u16) << 8) | src[i] as u16
+                };
+                if (0xDC00..=0xDFFF).contains(&lo) {
+                    cp = 0x10000u32
+                        + (((unit as u32) - 0xD800u32) << 10)
+                        + ((lo as u32) - 0xDC00u32);
+                    i += 2;
+                } else {
+                    cp = 0xFFFDu32;
+                }
+            } else {
+                cp = 0xFFFDu32;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            cp = 0xFFFDu32; /* a low surrogate with no high one before it */
+        } else {
+            cp = unit as u32;
+        }
+        let Some(ch) = char::from_u32(cp) else {
+            /* Not reachable for the code points above; keep the rule anyway. */
+            if n + 3 > out.len() {
+                break;
+            }
+            push_byte(out, &mut n, b'?');
+            continue;
+        };
+        let mut enc = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut enc).as_bytes();
+        if n + bytes.len() > out.len() {
+            break;
+        }
+        for b in bytes {
+            push_byte(out, &mut n, *b);
+        }
+    }
+    n
+}

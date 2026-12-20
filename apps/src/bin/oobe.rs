@@ -59,7 +59,7 @@ const ACCENTS: [u32; 5] = [0x2F6FED, 0x0F7B6C, 0x7A4FD0, 0xC0501E, 0xD4A017];
 
 struct State {
     step: usize,
-    tz: u8,     /* 0 = UTC, 1 = UTC+8 (the two the kernel table holds) */
+    tz: i64,    /* whole hours, -TZ_MAX .. +TZ_MAX, the range the kernel applies */
     mode: u8,   /* 0 light, 1 dark, 2 follow time */
     accent: u32,
     username: [u8; 32],
@@ -151,6 +151,32 @@ fn next_rect() -> (i16, i16, i16, i16) {
 
 fn option_rect(i: usize) -> (i16, i16, i16, i16) {
     (ui::px(CONTENT_X), row_y(i), content_w(), ui::px(54))
+}
+
+/* Whole-hour stepper. The kernel shifts the display by any offset in
+ * -RTC_TZ_MAX .. +RTC_TZ_MAX, but this page only ever offered the two rows
+ * above, so anyone outside UTC and UTC+8 had to find the shell's `tz`
+ * command to set their own zone. */
+fn tz_box_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(240), content_w(), ui::px(84))
+}
+
+fn tz_dec_rect() -> (i16, i16, i16, i16) {
+    let (x, y, w, _) = tz_box_rect();
+
+    (x + w - ui::px(104), y + ui::px(32), ui::px(42), ui::px(30))
+}
+
+fn tz_inc_rect() -> (i16, i16, i16, i16) {
+    let (x, y, w, _) = tz_box_rect();
+
+    (x + w - ui::px(52), y + ui::px(32), ui::px(42), ui::px(30))
+}
+
+fn tz_label<'a>(hours: i64, buf: &'a mut [u8; 9]) -> &'a str {
+    let n = novus_apps::tzfmt::format_hours(hours, &mut buf[..]).unwrap_or(0);
+
+    core::str::from_utf8(&buf[..n]).unwrap_or("UTC")
 }
 
 fn accent_rect(i: usize) -> (i16, i16, i16, i16) {
@@ -275,8 +301,31 @@ fn draw(w: &mut wm::Win, st: &State) {
             option(w, 0, "UTC+00:00 · UTC", ui::l("协调世界时", "Coordinated Universal Time"),
                    st.tz == 0);
             option(w, 1, "UTC+08:00 · 北京", ui::l("中国标准时间", "China Standard Time"),
-                   st.tz == 1);
-            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(4), ui::dim(),
+                   st.tz == 8);
+
+            /* Stepper for every other offset the kernel accepts. */
+            let (bx, by, bw, bh) = tz_box_rect();
+            let mut buf = [0u8; 9];
+            let n = novus_apps::tzfmt::format_hours(st.tz, &mut buf).unwrap_or(0);
+
+            w.round_fill(bx, by, bw, bh, 8, ui::card_bg());
+            w.round_frame(bx, by, bw, bh, 8, if st.tz != 0 && st.tz != 8 {
+                ui::accent()
+            } else {
+                ui::line()
+            });
+            w.text(bx + ui::px(14), by + ui::px(12), ui::dim(),
+                   ui::l("其他时区（整点，−14 … +14）", "Another zone (whole hours, -14 to +14)"));
+            /* Twice the size: this is the value the user is choosing, and at
+             * 12 px the ASCII face read as a thin smear next to the hanzi. */
+            w.text_big(bx + ui::px(14), by + ui::px(40), ui::text(),
+                       core::str::from_utf8(&buf[..n]).unwrap_or("UTC"));
+            let (dx, dy, dw, dh) = tz_dec_rect();
+            let (ix, iy, iw, ih) = tz_inc_rect();
+
+            ui::ghost(w, dx, dy, dw, dh, "-");
+            ui::ghost(w, ix, iy, iw, ih, "+");
+            w.text(ui::px(CONTENT_X), ui::px(336), ui::dim(),
                    ui::l("时区只影响显示，不改变硬件时钟。",
                          "The zone changes the clock display, not the hardware clock."));
         }
@@ -322,11 +371,11 @@ fn draw(w: &mut wm::Win, st: &State) {
             }
         }
         _ => {
+            let mut tzbuf = [0u8; 9];
             let lines = [
                 (ui::l("语言", "Language"),
                  if lang::get() == lang::ZH { "简体中文" } else { "English" }),
-                (ui::l("时区", "Time zone"),
-                 if st.tz == 0 { "UTC+00:00" } else { "UTC+08:00" }),
+                (ui::l("时区", "Time zone"), tz_label(st.tz, &mut tzbuf)),
                 (ui::l("外观", "Appearance"),
                  match st.mode {
                      0 => ui::l("浅色", "Light"),
@@ -380,11 +429,64 @@ fn draw(w: &mut wm::Win, st: &State) {
 
 /* ---- actions ----------------------------------------------------------- */
 
+/* The name the account will carry, after the spaces a paste brings along are
+ * dropped from both ends. Windows trims too, and a name that is only spaces is
+ * not a name: the kernel would store it (it rejects control bytes and '/' but
+ * has no opinion about a blank string), and the login screen would then need
+ * two spaces typed exactly - an account nobody can be told about. */
+fn trim_name(st: &mut State) {
+    let mut s = 0usize;
+    let mut e = st.user_len;
+
+    while s < e && (st.username[s] == b' ' || st.username[s] == b'\t') {
+        s += 1;
+    }
+    while e > s && (st.username[e - 1] == b' ' || st.username[e - 1] == b'\t') {
+        e -= 1;
+    }
+    if s == e {
+        st.user_len = 0;
+        st.username[0] = 0;
+        return;
+    }
+    if s > 0 {
+        let n = e - s;
+
+        for i in 0..n {
+            st.username[i] = st.username[s + i];
+        }
+        st.user_len = n;
+        st.username[n] = 0;
+    } else {
+        st.user_len = e;
+        st.username[e] = 0;
+    }
+}
+
 fn validate(st: &mut State) -> bool {
     st.error = "";
+    trim_name(st);
     if st.user_len < 2 {
         st.error = ui::l("用户名至少 2 个字符", "Use at least 2 characters");
         return false;
+    }
+    /* The kernel's own rule (session.c username_valid): printable text that is
+     * not a path separator. Said here so the wizard names the character
+     * instead of letting the setup call fail with a number nobody can read. */
+    let mut i = 0usize;
+
+    while i < st.user_len {
+        let c = st.username[i];
+
+        if c == b'/' {
+            st.error = ui::l("用户名不能包含 /", "The name cannot contain /");
+            return false;
+        }
+        if c < 0x20 || c == 0x7f {
+            st.error = ui::l("用户名不能包含控制字符", "The name cannot contain control characters");
+            return false;
+        }
+        i += 1;
     }
     if st.pass_len < 4 {
         st.error = ui::l("密码至少 4 个字符", "Use at least 4 characters");
@@ -409,6 +511,11 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
     let (ok, msg, known) = match rc {
         0 => (true, "", true),
         -2 => (false, ui::l("账户已存在", "That account already exists"), true),
+        /* The kernel's own guards for the request fields; the wizard now
+         * rejects both before calling, so these two only answer a state the
+         * front end cannot see (an unencodable byte from a pasted name). */
+        -21 => (false, ui::l("用户名不被系统接受", "The system did not accept the user name"), true),
+        -22 => (false, ui::l("密码不被系统接受", "The system did not accept the password"), true),
         -3 => (false, ui::l("尝试次数过多，请稍后再试", "Too many attempts, try later"), true),
         -4 => (false, ui::l("需要可写持久磁盘", "A writable persistent disk is required"), true),
         -24 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
@@ -464,6 +571,22 @@ fn next(w: &mut wm::Win, st: &mut State) {
     }
 }
 
+/* Clamp to the kernel's range before calling it: past RTC_TZ_MAX `tz_set`
+ * fails, and the wizard must not show an offset the clock is not actually
+ * using. */
+fn set_tz(st: &mut State, hours: i64) {
+    let h = if hours < -novus_apps::tzfmt::TZ_MAX {
+        -novus_apps::tzfmt::TZ_MAX
+    } else if hours > novus_apps::tzfmt::TZ_MAX {
+        novus_apps::tzfmt::TZ_MAX
+    } else {
+        hours
+    };
+
+    st.tz = h;
+    sys::tz_set(h);
+}
+
 fn apply_theme(st: &mut State, sys_port: u64) {
     if sys_port != 0 {
         if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_MODE, st.mode as u32) {
@@ -487,9 +610,13 @@ fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
         1 => {
             for i in 0..2 {
                 if ui::inside(option_rect(i), x, y) {
-                    st.tz = i as u8;
-                    sys::tz_set(if i == 0 { 0 } else { 8 });
+                    set_tz(st, if i == 0 { 0 } else { 8 });
                 }
+            }
+            if ui::inside(tz_dec_rect(), x, y) {
+                set_tz(st, st.tz - 1);
+            } else if ui::inside(tz_inc_rect(), x, y) {
+                set_tz(st, st.tz + 1);
             }
         }
         2 => {
@@ -550,7 +677,9 @@ pub extern "C" fn _start() -> ! {
     };
     let mut st = State {
         step: 0,
-        tz: if sys::tz_hours() == 8 { 1 } else { 0 },
+        /* The wizard holds SYS_TZ through UID_CAP_TIME (kernel/uid.c). A
+         * refused read must not land in the offset as an errno. */
+        tz: sys::tz_hours().unwrap_or(0),
         mode: if theme_mode <= sinfo::MODE_AUTO { theme_mode as u8 } else { 2 },
         accent: ui::accent(),
         username: [0; 32],

@@ -98,6 +98,19 @@ static UINT8 *bmap_image(novusfs_fs_t *fs, UINT64 bblk) {
     return fs->bmapbuf;
   }
   if (fs->bmap_dirty) {
+    /* One image is cached, so touching another block evicts this one. Inside
+     * a transaction the dirty image has not been logged yet: the design is
+     * that the block rides along with the commit (novusfs_bmap_commit), so
+     * writing it home here would put a fresh allocation - or a staged free -
+     * on the medium before the transaction that owns it. A failed commit
+     * would then leave the bitmap claiming a block the inode never named, or
+     * worse, freeing a block the inode still points at. Only volumes past
+     * ~128 MiB have a second bitmap block, so this is rare, and refusing is
+     * the safe answer: the caller reports "no room" instead of publishing
+     * half a transaction. */
+    if (fs->wal_active_txid != 0) {
+      return NULL;
+    }
     if (novusfs_bmap_sync(fs) != 0) {
       return NULL;
     }

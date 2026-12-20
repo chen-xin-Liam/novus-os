@@ -41,17 +41,11 @@ fn is_attr_name(s: &[u8]) -> bool {
     !s.is_empty() && s.len() <= 16 && s.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
 }
 
-/* `&…;` 在属性值里的那一小段。名字超过 10 字节的引用不存在（见
- * html_entity::decode 的上限），所以扫描窗口只开 12 字节。 */
-fn entity_at(src: &[u8]) -> Option<(char, usize)> {
-    if src.first() != Some(&b'&') {
-        return None;
-    }
-    let semi = src.iter().take(12).position(|c| *c == b';')?;
-    if semi < 2 {
-        return None;
-    }
-    html_entity::decode(&src[1..semi]).map(|c| (c, semi + 1))
+/* `&…` 在标签内容里的那一小段。`in_attr` 决定「省略分号」这条规范怎么用：
+ * 属性值里 `&copy=2` / `&ampx` 必须保持字面量，正文里 `&nbsp` 要解成
+ * U+00A0。名字表与规则都在 html_entity::at() 里，宿主机用例直接驱动它。 */
+fn entity_at(src: &[u8], in_attr: bool) -> Option<(char, usize)> {
+    html_entity::at(src, in_attr)
 }
 
 fn push_byte(out: &mut [u8], n: &mut usize, b: u8) -> bool {
@@ -145,7 +139,7 @@ fn decode_value(value: &[u8], out: &mut [u8]) -> Option<usize> {
     while i < value.len() {
         let b = value[i];
         if b == b'&' {
-            if let Some((c, used)) = entity_at(&value[i..]) {
+            if let Some((c, used)) = entity_at(&value[i..], true) {
                 if !push_char(out, &mut n, c) {
                     return None;
                 }
@@ -216,7 +210,7 @@ pub fn title(html: &[u8], out: &mut [u8]) -> usize {
             continue;
         }
         if b == b'&' {
-            if let Some((c, used)) = entity_at(&src[j..]) {
+            if let Some((c, used)) = entity_at(&src[j..], false) {
                 if !push_char(out, &mut n, c) {
                     break;
                 }

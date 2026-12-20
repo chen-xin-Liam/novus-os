@@ -19,6 +19,7 @@
  */
 
 #include "kernel.h"
+#include "klog.h"
 #include "ipc.h"
 #include "sched.h"
 #include "nd.h"
@@ -133,6 +134,12 @@ typedef struct {
 static nwm_window_t g_wins[NWM_MAX_WINDOWS];
 static UINT8     g_z[NWM_MAX_WINDOWS]; /* window indices, bottom -> top */
 static UINT32    g_zcount;
+/* The windows in the order they last held the keyboard, newest first. Alt+Tab
+ * walks this, not the z stack: minimizing leaves a window where it was in the
+ * stack, so "the window below the front one" is whatever happened to sit
+ * behind it, not the one the user was working in a moment ago. */
+static UINT8     g_mru[NWM_MAX_WINDOWS];
+static UINT32    g_mru_count;
 static UINT64    g_port;      /* the "nwm" port id */
 static INT32     g_mouse_x;   /* last pointer position, for hover states */
 static INT32     g_mouse_y;
@@ -168,6 +175,17 @@ static INT32     g_drag_y0;
 
 static INT32     g_drag_dx;
 static INT32     g_drag_dy;
+/* The window whose caption drag started on a maximized frame, or -1. The
+ * restore waits for the first movement (see drag_restore_maximized()), so a
+ * plain click and a double click still go to the caption buttons. */
+static int       g_drag_max = -1;
+/* Live edge resize (see frame_edge()): the window being dragged by an edge,
+ * which edges, its geometry when the press landed, and where the press was. */
+static int       g_rsz = -1;
+static UINT8     g_rsz_edge;
+static nd_rect_t g_rsz_rect;
+static INT32     g_rsz_x0;
+static INT32     g_rsz_y0;
 static nd_damage_t g_damage;
 /* Set by nwm_repaint_all(): the next tick composes the whole screen instead of
  * the damage rectangles, because something other than the WM last touched the
@@ -185,6 +203,8 @@ static UINT32    g_dropped;
 static UINT32    g_key_sent;
 static UINT32    g_key_parked;
 static UINT32    g_key_flushed;
+static UINT32    g_mouse_parked;
+static UINT32    g_mouse_flushed;
 static UINT32    g_frames;
 static UINT32    g_frames_dropped;
 static UINT32    g_paints;
@@ -342,7 +362,7 @@ static UINT32 g_evt_log;
 
 /* ---- keyboard backlog ---------------------------------------------------
  *
- * deliver() drops whatever the client's IPC queue cannot take. For pointer
+ * deliver_try() reports whatever the client's IPC queue cannot take. For pointer
  * movement that is harmless, because the next sample supersedes it, but a
  * dropped keystroke is silent data loss in the middle of a word. Typing an
  * address into the browser at a normal speed produced "abchttp://10.0.2.2:8":
@@ -458,11 +478,15 @@ void nwm_key_backlog_flush(void) {
 
 UINT32 nwm_key_backlog_depth(void) { return g_key_count; }
 
-static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) {
+/* One send, with the answer kept: 1 delivered (or inline to the shell), 0 the
+ * queue is full and a retry can still succeed, -1 the receive end is gone and
+ * retrying is pointless. */
+static int deliver_try(UINT64 owner, UINT16 type, const void *payload,
+                       UINT32 len) {
   int rc;
 
   if (owner == NWM_PID_SHELL) {
-    return; /* the shell is dispatched inline, in absolute coordinates */
+    return 1; /* the shell is dispatched inline, in absolute coordinates */
   }
   rc = ipc_send(owner, NWM_PID_SHELL, type, IPC_F_REPLY, payload, len);
   if (rc == IPC_OK) {
@@ -475,9 +499,166 @@ static void deliver(UINT64 owner, UINT16 type, const void *payload, UINT32 len) 
       kputs_hex(owner);
       kputs("\n");
     }
-  } else {
+    return 1;
+  }
+  return (rc == IPC_EBUSY) ? 0 : -1;
+}
+
+/* ---- state-event backlog ------------------------------------------------
+ *
+ * Keys, clicks and notches are parked because the client acts on each one
+ * exactly once. FOCUS, RESIZE and CLOSE are the other half of the same
+ * problem: they are not samples, they are *states*, and a lost one leaves the
+ * client in the wrong one for the rest of its life.
+ *
+ *  - a lost CLOSE is the worst of the three. The title-bar button and the
+ *    taskbar menu both answer a close by sending NWM_EV_CLOSE and destroying
+ *    the window right after, so a client whose queue happened to be full never
+ *    learns that its window is gone: its process keeps running, keeps
+ *    repainting a window id that no longer exists, and never exits.
+ *  - a lost FOCUS leaves a client drawing a caret in a window that does not
+ *    have the keyboard (or hiding one in the window that does).
+ *  - a lost RESIZE leaves it rendering a full screen of content into a buffer
+ *    laid out for the old size - the "window maximized into a garbled page"
+ *    shape.
+ *
+ * Unlike a keystroke these coalesce: only the latest FOCUS/RESIZE for a given
+ * window matters, so the ring keeps one entry per (owner, window, type) and a
+ * newer state overwrites the parked one instead of queueing behind it. */
+#define NWM_STATE_BACKLOG 8
+#define NWM_STATE_PARK_TICKS 300u
+#define NWM_STATE_PAYLOAD 16
+
+typedef struct {
+  UINT64 owner;
+  UINT32 win;
+  UINT32 tick;
+  UINT16 type;
+  UINT16 len;
+  UINT8  used;
+  UINT8  pad[3];
+  UINT8  payload[NWM_STATE_PAYLOAD];
+} nwm_state_t;
+
+static nwm_state_t g_st[NWM_STATE_BACKLOG];
+static UINT32      g_st_parked;   /* states that had to be parked */
+static UINT32      g_st_flushed;  /* parked states finally delivered */
+static UINT32      g_st_overflow; /* dropped: no free slot */
+static UINT32      g_st_gone;     /* dropped: owner gone or entry aged out */
+
+/* Park one state. Returns 0 when there was no room. */
+static UINT32 state_park(UINT64 owner, UINT32 win, UINT16 type,
+                         const void *payload, UINT32 len) {
+  UINT32 i;
+  UINT32 free_slot = NWM_STATE_BACKLOG;
+
+  if (len > NWM_STATE_PAYLOAD) {
+    return 0;
+  }
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    if (g_st[i].used != 0u && g_st[i].owner == owner && g_st[i].win == win &&
+        g_st[i].type == type) {
+      /* Same state, newer value: overwrite in place, keep the slot. */
+      g_st[i].len = (UINT16)len;
+      g_st[i].tick = (UINT32)sched_ticks();
+      memset(g_st[i].payload, 0, sizeof(g_st[i].payload));
+      if (len != 0u) {
+        memcpy(g_st[i].payload, payload, len);
+      }
+      g_st_parked++;
+      return 1u;
+    }
+    if (g_st[i].used == 0u && free_slot == NWM_STATE_BACKLOG) {
+      free_slot = i;
+    }
+  }
+  if (free_slot == NWM_STATE_BACKLOG) {
+    g_st_overflow++;
+    return 0u;
+  }
+  g_st[free_slot].used = 1u;
+  g_st[free_slot].owner = owner;
+  g_st[free_slot].win = win;
+  g_st[free_slot].type = type;
+  g_st[free_slot].len = (UINT16)len;
+  g_st[free_slot].tick = (UINT32)sched_ticks();
+  memset(g_st[free_slot].payload, 0, NWM_STATE_PAYLOAD);
+  if (len != 0u) {
+    memcpy(g_st[free_slot].payload, payload, len);
+  }
+  g_st_parked++;
+  return 1u;
+}
+
+static void state_slot_free(UINT32 i) {
+  g_st[i].used = 0u;
+  g_st[i].owner = 0u;
+  g_st[i].win = 0u;
+  g_st[i].type = 0u;
+  g_st[i].len = 0u;
+}
+
+/* Send a state, parking it when the client's queue is full. A state whose
+ * owner has already gone is not worth a slot - but the state itself is not
+ * dropped silently either: g_dropped has to keep meaning "this client never
+ * heard about something". */
+static void state_post(UINT64 owner, UINT32 win, UINT16 type,
+                       const void *payload, UINT32 len) {
+  int rc = deliver_try(owner, type, payload, len);
+
+  if (rc > 0 || rc < 0) {
+    if (rc < 0) {
+      g_dropped++;
+    }
+    return;
+  }
+  if (state_park(owner, win, type, payload, len) == 0u) {
     g_dropped++;
   }
+}
+
+void nwm_state_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+  UINT32 i;
+
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    int rc;
+
+    if (g_st[i].used == 0u) {
+      continue;
+    }
+    if ((UINT32)(now - g_st[i].tick) >= NWM_STATE_PARK_TICKS) {
+      /* Three seconds late: the client has already repainted (or exited)
+       * around this state, handing it an old focus or size is worse than
+       * telling the truth by the counters. */
+      g_st_gone++;
+      state_slot_free(i);
+      continue;
+    }
+    rc = deliver_try(g_st[i].owner, g_st[i].type, g_st[i].payload,
+                     g_st[i].len);
+    if (rc == 0) {
+      continue; /* still full: leave it parked */
+    }
+    if (rc > 0) {
+      g_st_flushed++;
+    } else {
+      g_st_gone++;
+    }
+    state_slot_free(i);
+  }
+}
+
+UINT32 nwm_state_backlog_depth(void) {
+  UINT32 i;
+  UINT32 n = 0;
+
+  for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+    if (g_st[i].used != 0u) {
+      n++;
+    }
+  }
+  return n;
 }
 
 /* Kernel-call mode: a Win32 process cannot send IPC, so the kernel drives
@@ -518,6 +699,30 @@ static void ack(const ipc_msg_t *m, UINT32 win, INT32 status) {
   }
 }
 
+/* Move a window to the front of the most-recently-used order. Every real focus
+ * move calls this, so the list is always the order the user last worked in.
+ * Entries whose window is gone are pruned here: this is the one place that
+ * rebuilds the list, so nothing else has to remember to remove a window. */
+static void mru_touch(int idx) {
+  UINT8  next[NWM_MAX_WINDOWS];
+  UINT32 i;
+  UINT32 n = 1;
+
+  next[0] = (UINT8)idx;
+  for (i = 0; i < g_mru_count && n < NWM_MAX_WINDOWS; i++) {
+    UINT8 w = g_mru[i];
+
+    if ((int)w == idx || g_wins[w].used == 0u) {
+      continue;
+    }
+    next[n++] = w;
+  }
+  for (i = 0; i < n; i++) {
+    g_mru[i] = next[i];
+  }
+  g_mru_count = n;
+}
+
 /* Focus is stored as a window-array index (the public id is only for events).
  * A transition sends focus events to eligible owners and updates the
  * scheduler's foreground weight; -1 selects the shell and clears that weight. */
@@ -532,7 +737,8 @@ static void focus_set(int idx) {
     memset(&ev, 0, sizeof(ev));
     ev.win = g_wins[old].id;
     ev.focused = 0;
-    deliver(g_wins[old].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
+    state_post(g_wins[old].owner, g_wins[old].id, NWM_EV_FOCUS, &ev,
+               sizeof(ev));
     /* Only the title band changes colour on focus. Damaging the whole
      * window forced the client to re-send a full display list and turned a
      * click on one window into a full-screen composite. */
@@ -544,6 +750,7 @@ static void focus_set(int idx) {
    * keyboard from is no longer the one that should get it back. */
   if (idx >= 0) {
     g_focus_stash = -1;
+    mru_touch(idx); /* every hand-over is what Alt+Tab walks */
   }
   (void)sched_set_foreground(idx >= 0 && g_wins[idx].owner != NWM_PID_SHELL
                                  ? g_wins[idx].owner : SCHED_FOREGROUND_NONE);
@@ -551,7 +758,8 @@ static void focus_set(int idx) {
     memset(&ev, 0, sizeof(ev));
     ev.win = g_wins[idx].id;
     ev.focused = 1;
-    deliver(g_wins[idx].owner, NWM_EV_FOCUS, &ev, sizeof(ev));
+    state_post(g_wins[idx].owner, g_wins[idx].id, NWM_EV_FOCUS, &ev,
+               sizeof(ev));
     damage(nd_rect(g_wins[idx].rect.x, g_wins[idx].rect.y,
                    g_wins[idx].rect.w, NWM_TITLE_H));
   }
@@ -1166,6 +1374,111 @@ static int owned_by(nwm_window_t *w, UINT64 pid, int *status) {
   return 1;
 }
 
+/* Who gets the keyboard when the window that had it goes away: the topmost
+ * remaining window that is not minimized and whose process is still alive.
+ * -1 means nothing is left, which is the desktop's own card.
+ *
+ * Handing it to the shell was the old behaviour and it is what made a closed
+ * window look like a dead keyboard: with a terminal still on screen, closing
+ * the browser that had the focus left every keystroke in nd_demo_dispatch,
+ * and nothing short of clicking the terminal brought the keyboard back. */
+static int focus_heir(int skip) {
+  UINT32 i;
+
+  for (i = g_zcount; i > 0u; i--) {
+    nwm_window_t *w = &g_wins[g_z[i - 1u]];
+
+    if ((int)g_z[i - 1u] == skip) {
+      continue;
+    }
+    if (!w->used || w->state == 1u) {
+      continue;
+    }
+    if (w->owner != NWM_PID_SHELL && sched_find_pid(w->owner) == 0) {
+      continue; /* its process is gone too: sweep_owners will close it */
+    }
+    return (int)g_z[i - 1u];
+  }
+  return -1;
+}
+
+/* Alt+Tab: hand the keyboard to the window used before this one and raise it,
+ * exactly what a click on it would do. Alt+Shift+Tab walks back down the list.
+ *
+ * Until this existed the only way out of a window was the pointer: with the
+ * terminal in front there was no keystroke that reached the browser behind it,
+ * so a keyboard-only user was stuck in whichever window they happened to be
+ * in. The walk follows the most-recently-used order (see g_mru) instead of the
+ * z stack, so it goes where the user came from. Minimized windows take part
+ * rather than being skipped - the dock is a mouse target, and leaving them out
+ * would keep the dock the only way back to a window that was just in front. */
+static void alt_tab(int back) {
+  UINT32 n = g_mru_count;
+  INT32  step = (back != 0) ? -1 : 1;
+  INT32  start = -1;
+  INT32  pick = -1;
+  UINT32 k;
+
+  if (n < 2u) {
+    return; /* nothing to switch to */
+  }
+  for (k = 0; k < n; k++) {
+    if ((int)g_mru[k] == g_focus) {
+      start = (INT32)k;
+      break;
+    }
+  }
+  if (start < 0) {
+    /* No window holds the keyboard: the walk opens on the last one used. */
+    start = -step;
+  }
+  for (k = 1; k < n; k++) {
+    INT32 p = start + step * (INT32)k;
+    INT32 idx;
+
+    while (p < 0) {
+      p += (INT32)n;
+    }
+    while (p >= (INT32)n) {
+      p -= (INT32)n;
+    }
+    idx = (INT32)g_mru[p];
+    if (g_wins[idx].used != 0u && idx != g_focus) {
+      pick = idx;
+      break;
+    }
+  }
+  if (pick < 0) {
+    return;
+  }
+  {
+    nwm_window_t *w = &g_wins[pick];
+    INT32         ow = client_rect(w).w;
+    INT32         oh = client_rect(w).h;
+
+    /* Switching to a minimized window brings it back, the way the dock entry
+     * does; the client is told about the new client area if that changed. */
+    win_unminimize(w);
+    z_raise(pick);
+    focus_set(pick);
+    damage_frame(w->rect);
+    if (client_rect(w).w != ow || client_rect(w).h != oh) {
+      notify_client_size(w);
+    }
+  }
+}
+
+/* The desktop-wide "close this window" shortcut. Every other desktop puts it
+ * on Alt+F4, and until the function row was decoded there was no keyboard way
+ * out of a window at all: the caption's close box was the only one, so a
+ * keyboard-only user had to reach for the mouse. Kept as its own predicate so
+ * the self-test can pin the two conditions down without tearing a window
+ * down. */
+static int is_alt_f4(const nd_event_t *ev) {
+  return ev->type == ND_EV_KEY && ev->key == ND_KEY_F4 &&
+         (ev->mods & ND_MOD_ALT) != 0u;
+}
+
 static void req_destroy(const ipc_msg_t *m) {
   nwm_window_t *w;
   int        st = NWM_OK;
@@ -1182,13 +1495,17 @@ static void req_destroy(const ipc_msg_t *m) {
     return;
   }
   if (g_focus == (int)(w - g_wins)) {
-    focus_set(-1);
+    focus_set(focus_heir((int)(w - g_wins)));
   }
   if (g_focus_stash == (int)(w - g_wins)) {
     g_focus_stash = -1; /* nothing left to hand the keyboard back to */
   }
   if (g_drag == (int)(w - g_wins)) {
     g_drag = -1;
+    g_drag_max = -1;
+  }
+  if (g_rsz == (int)(w - g_wins)) {
+    g_rsz = -1;
   }
   if (g_capture == (int)(w - g_wins)) {
     g_capture = -1;
@@ -1248,7 +1565,7 @@ static void req_resize(const ipc_msg_t *m) {
   ev.win = w->id;
   ev.w = client_rect(w).w;
   ev.h = client_rect(w).h;
-  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+  state_post(w->owner, w->id, NWM_EV_RESIZE, &ev, sizeof(ev));
   ack(m, w->id, NWM_OK);
 }
 
@@ -1292,7 +1609,7 @@ static void notify_client_size(nwm_window_t *w) {
   ev.win = w->id;
   ev.w = client_rect(w).w;
   ev.h = client_rect(w).h;
-  deliver(w->owner, NWM_EV_RESIZE, &ev, sizeof(ev));
+  state_post(w->owner, w->id, NWM_EV_RESIZE, &ev, sizeof(ev));
 }
 
 /* The geometry a maximized window takes: the screen without the dock band.
@@ -1313,7 +1630,17 @@ static void win_maximize(nwm_window_t *w) {
   if (w->state == 2u) {
     return;
   }
-  w->restore = w->rect;
+  /* Only a window that is not already maximized has a normal rectangle worth
+   * remembering. A window minimized *while maximized* still carries the
+   * maximized rect, so saving it here would throw the pre-maximize geometry
+   * away and the window could never come back to its old size (maximize it
+   * again from the dock, then restore, and it fills the screen forever).
+   * `was_max` marks exactly that case; a window minimized from a normal size
+   * still has to be saved, because it may have been resized since its last
+   * restore. */
+  if (w->was_max == 0u) {
+    w->restore = w->rect;
+  }
   w->state = 2u;
   w->was_max = 0u;
   w->rect = win_max_rect();
@@ -1351,6 +1678,49 @@ static void win_unminimize(nwm_window_t *w) {
   w->was_max = 0u;
 }
 
+/* The body of "drag a maximized window off the top": the frame comes back to
+ * its pre-maximize geometry the moment the pointer has travelled past the
+ * double-click slop, which is where every desktop does it.
+ *
+ * The restore may not happen on the press: a double click is press, release,
+ * press on the same caption spot, and a press that already un-maximized would
+ * make the second press maximize it again - a double click on a maximized
+ * window would look like nothing happened at all. Waiting for movement costs
+ * nothing for the click and keeps the gesture where the user expects it. */
+static UINT8 drag_restore_maximized(nwm_window_t *w, INT32 dx, INT32 dy) {
+  INT32 ax = (dx < 0) ? -dx : dx;
+  INT32 ay = (dy < 0) ? -dy : dy;
+
+  if (w->state != 2u) {
+    return 0u;
+  }
+  if (ax <= NWM_DBLCLICK_SLOP && ay <= NWM_DBLCLICK_SLOP) {
+    return 0u; /* still a click, not a drag */
+  }
+  win_unmaximize(w);
+  return 1u;
+}
+
+/* The pointer's offset inside the caption after that restore. The press
+ * landed on the *maximized* caption, which is the whole screen wide, so its
+ * offset can be past the right edge of the restored window: kept as is, the
+ * window would jump so the grab point is off the title bar and the next
+ * sample would throw it across the screen. */
+static INT32 drag_offset_in(const nwm_window_t *w, INT32 off) {
+  INT32 hi = w->rect.w - NWM_TITLE_H;
+
+  if (hi < 1) {
+    hi = 1;
+  }
+  if (off > hi) {
+    off = hi;
+  }
+  if (off < 1) {
+    off = 1;
+  }
+  return off;
+}
+
 /* Minimize / maximize / restore share their body; `mode` picks one. */
 static void req_state(const ipc_msg_t *m, UINT8 mode) {
   UINT32     id = 0;
@@ -1378,7 +1748,13 @@ static void req_state(const ipc_msg_t *m, UINT8 mode) {
       win_minimize(w);
     }
     if (g_focus == (int)(w - g_wins) && w->state == 1u) {
-      focus_set(-1);
+      /* Minimizing is not closing: the window is still there, still holds its
+       * pixels, and the reader expects to come back to it. The keyboard,
+       * though, has to go somewhere it can be used, and the old answer was
+       * "the desktop" - so a minimized window in front of a terminal left
+       * every key in nd_demo_dispatch until the terminal was clicked. Hand it
+       * to the same heir a closed window would give it to. */
+      focus_set(focus_heir((int)(w - g_wins)));
     }
   } else if (mode == 2u) {
     if (w->state == 2u) {
@@ -2134,7 +2510,9 @@ void nwm_window_command(UINT32 id, UINT32 op) {
   case 1u: /* minimize */
     win_minimize(w);
     if (g_focus == (int)(w - g_wins)) {
-      focus_set(-1);
+      /* Same rule as the REQ_MINIMIZE path: the keyboard goes to the window
+       * below, not to the desktop. */
+      focus_set(focus_heir((int)(w - g_wins)));
     }
     break;
   case 2u: /* maximize / restore toggle */
@@ -2148,7 +2526,7 @@ void nwm_window_command(UINT32 id, UINT32 op) {
     UINT32     win = w->id;
     ipc_msg_t  self;
 
-    deliver(w->owner, NWM_EV_CLOSE, &win, 4);
+    state_post(w->owner, win, NWM_EV_CLOSE, &win, 4);
     memset(&self, 0, sizeof(self));
     self.hdr.type = NWM_REQ_DESTROY;
     self.hdr.len = 4;
@@ -2168,28 +2546,154 @@ void nwm_window_command(UINT32 id, UINT32 op) {
 
 /* ---- input routing ---------------------------------------------------- */
 
-static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
-  nwm_ev_mouse_t m;
-  nd_rect_t      c = client_rect(w);
+/* Translate one screen-space event into the window's client space. Both the
+ * live path and the replay from the mouse backlog go through here, so a parked
+ * click is delivered against the window as it is when the retry happens. */
+static void mouse_fill(const nwm_window_t *w, const nd_event_t *ev,
+                       nwm_ev_mouse_t *m) {
+  nd_rect_t c = client_rect(w);
 
-  memset(&m, 0, sizeof(m));
-  m.win = w->id;
-  m.x = ev->x - c.x;
-  m.y = ev->y - c.y;
-  m.type = ev->type;
-  m.button = ev->button;
-  m.mods = ev->mods;
+  memset(m, 0, sizeof(*m));
+  m->win = w->id;
+  m->x = ev->x - c.x;
+  m->y = ev->y - c.y;
+  m->type = ev->type;
+  m->button = ev->button;
+  m->mods = ev->mods;
   /* The notch count rides in the byte that used to be padding, so the event
    * keeps its size and a client that never asked about the wheel is
    * unaffected. */
   if (ev->type == ND_EV_WHEEL && ev->dy > 127) {
-    m.wheel = 127;
+    m->wheel = 127;
   } else if (ev->type == ND_EV_WHEEL && ev->dy < -128) {
-    m.wheel = -128;
+    m->wheel = -128;
   } else if (ev->type == ND_EV_WHEEL) {
-    m.wheel = (INT8)ev->dy;
+    m->wheel = (INT8)ev->dy;
   }
-  deliver(w->owner, NWM_EV_MOUSE, &m, sizeof(m));
+}
+
+/* ---- mouse backlog ------------------------------------------------------
+ *
+ * deliver_try() says whether the client's queue took it, which is fine for
+ * motion (the next sample supersedes it) and wrong for anything the client
+ * acts on exactly once. A press refused while the client was inside a frame
+ * left the window waiting for a click that had already happened; worse, a
+ * refused *release* arrived after the press, so the client kept the button
+ * latched down and every later motion was treated as a drag.
+ *
+ * Presses, releases and wheel notches are parked here and replayed from the
+ * tick, the same way refused keys are (see the keyboard backlog above). The
+ * raw screen-space event is kept, not the translated one, so the retry lands
+ * on the right pixel even if the window moved in between. */
+#define NWM_MOUSE_BACKLOG 16
+#define NWM_MOUSE_PARK_TICKS 300u
+static nd_event_t g_mb_ev[NWM_MOUSE_BACKLOG];
+static UINT64     g_mb_owner[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_win[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_tick[NWM_MOUSE_BACKLOG];
+static UINT32     g_mb_head;
+static UINT32     g_mb_count;
+static UINT32     g_mb_overflow;  /* dropped: the ring was full */
+static UINT32     g_mb_stale;     /* dropped: window gone / hidden / aged */
+static UINT32     g_mb_gone;      /* dropped: the owner's inbox is gone */
+
+static UINT32 mouse_park(UINT64 owner, UINT32 win, const nd_event_t *ev) {
+  UINT32 slot;
+
+  if (g_mb_count >= NWM_MOUSE_BACKLOG) {
+    g_mb_overflow++;
+    return 0u;
+  }
+  slot = (g_mb_head + g_mb_count) % NWM_MOUSE_BACKLOG;
+  g_mb_ev[slot] = *ev;
+  g_mb_owner[slot] = owner;
+  g_mb_win[slot] = win;
+  g_mb_tick[slot] = (UINT32)sched_ticks();
+  g_mb_count++;
+  return 1u;
+}
+
+static void mb_drop_head(void) {
+  g_mb_head = (g_mb_head + 1u) % NWM_MOUSE_BACKLOG;
+  g_mb_count--;
+}
+
+void nwm_mouse_backlog_flush(void) {
+  UINT32 now = (UINT32)sched_ticks();
+
+  while (g_mb_count != 0u) {
+    UINT64        owner = g_mb_owner[g_mb_head];
+    nwm_window_t *w;
+    nwm_ev_mouse_t m;
+    int           rc;
+
+    if ((UINT32)(now - g_mb_tick[g_mb_head]) >= NWM_MOUSE_PARK_TICKS) {
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    w = win_get(g_mb_win[g_mb_head]);
+    if (w == 0 || w->owner != owner || w->state != 0u) {
+      /* Closed, handed to another owner, or minimized/hidden while the click
+       * was parked: a press on a window the user can no longer see is not
+       * something to wake it up for. */
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    if (sched_find_pid(owner) == 0) {
+      g_mb_stale++;
+      mb_drop_head();
+      continue;
+    }
+    mouse_fill(w, &g_mb_ev[g_mb_head], &m);
+    rc = ipc_send(owner, NWM_PID_SHELL, NWM_EV_MOUSE, IPC_F_REPLY, &m,
+                  sizeof(m));
+    if (rc == IPC_EBUSY) {
+      return; /* still full: keep the order, retry next tick */
+    }
+    if (rc != IPC_OK) {
+      g_mb_gone++;
+      mb_drop_head();
+      continue;
+    }
+    mb_drop_head();
+    g_events++;
+    g_mouse_flushed++;
+  }
+}
+
+UINT32 nwm_mouse_backlog_depth(void) { return g_mb_count; }
+
+static void deliver_mouse(nwm_window_t *w, const nd_event_t *ev) {
+  nwm_ev_mouse_t m;
+  int            rc;
+
+  if (w->owner == NWM_PID_SHELL) {
+    return; /* the shell is dispatched inline, in absolute coordinates */
+  }
+  mouse_fill(w, ev, &m);
+  rc = ipc_send(w->owner, NWM_PID_SHELL, NWM_EV_MOUSE, IPC_F_REPLY, &m,
+                sizeof(m));
+  if (rc == IPC_OK) {
+    g_events++;
+    if (g_evt_log < 12u) {
+      g_evt_log++;
+      kputs("[NWM] event ");
+      kputs_hex(NWM_EV_MOUSE);
+      kputs(" -> pid ");
+      kputs_hex(w->owner);
+      kputs("\n");
+    }
+    return;
+  }
+  /* Motion is superseded by the next sample; a press, a release or a notch is
+   * not, and losing one is what left a window latched on a button. */
+  if (ev->type != ND_EV_MOUSE_MOVE && mouse_park(w->owner, w->id, ev) != 0u) {
+    g_mouse_parked++;
+    return;
+  }
+  g_dropped++;
 }
 
 static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
@@ -2199,7 +2703,7 @@ static void deliver_key(nwm_window_t *w, const nd_event_t *ev) {
   m.win = w->id;
   m.key = ev->key;
   m.mods = ev->mods;
-  /* Keys bypass deliver(): a keystroke the queue cannot take is parked rather
+  /* Keys bypass deliver_try(): a keystroke the queue cannot take is parked rather
    * than dropped (see the backlog above). The line says which of the two
    * happened; printed after the send, because before it the same line was
    * written whether the client had the key or the backlog did. */
@@ -2284,6 +2788,173 @@ static UINT8 title_button(const nwm_window_t *w, INT32 x, INT32 y) {
     }
   }
   return 0;
+}
+
+/* ---- edge resize --------------------------------------------------------
+ *
+ * A window could only change size through the maximize/restore button or by
+ * asking for a new size itself: nothing on the frame reacted to a drag, so
+ * "pull the corner out to see more" - the first thing anyone tries on a
+ * window - did nothing at all. A small band inside three edges now starts a
+ * resize.
+ *
+ * The top edge is deliberately not one of them: it belongs to the caption,
+ * where a press starts a move, and the caption buttons sit flush in the
+ * top-right corner, so a grip along the top would steal both. The band is
+ * a few pixels (scaled) and only exists on a normal window - a maximized one
+ * has no frame to pull, and a minimized one has none on screen.
+ *
+ * Six logical pixels are four real pixels at 1024x768, which is a one-pixel
+ * wide target for a mouse: the first QEMU pass at this feature missed the
+ * right edge twice by landing on the border itself. So the band also reaches
+ * a little way OUTSIDE the frame, where nothing else can live: a press just
+ * past the edge is the same gesture as a press just inside it, and the target
+ * doubles without taking anything from the client area (a scrollbar hugs the
+ * inside of the right edge, so widening inward would eat its clicks).
+ */
+#define NWM_GRIP_PX     6 /* inside the frame */
+#define NWM_GRIP_OUT_PX 5 /* outside the frame */
+#define NWM_EDGE_L  0x1u
+#define NWM_EDGE_R  0x2u
+#define NWM_EDGE_B  0x4u
+
+/* Edge bits for a point `g` pixels inside `r`. Shared with the outside band
+ * and the self test so all three agree on where an edge begins. */
+static UINT8 edge_band_inside(const nd_rect_t *r, INT32 g, INT32 x, INT32 y) {
+  UINT8 e = 0u;
+
+  if (!nd_rect_contains(*r, x, y)) {
+    return 0u;
+  }
+  if (y < r->y + NWM_TITLE_H) {
+    return 0u; /* the caption owns the top band */
+  }
+  if (x < r->x + g) {
+    e |= NWM_EDGE_L;
+  }
+  if (x >= r->x + r->w - g) {
+    e |= NWM_EDGE_R;
+  }
+  if (y >= r->y + r->h - g) {
+    e |= NWM_EDGE_B;
+  }
+  return e;
+}
+
+/* Edge bits for a point `s` pixels outside `r`. Only the three grabbable
+ * edges count, and the caption band still owns the top: a press above a
+ * window's top-left corner is not a resize. */
+static UINT8 edge_band_outside(const nd_rect_t *r, INT32 s, INT32 x, INT32 y) {
+  UINT8 e = 0u;
+  int   l, rt, b;
+
+  l  = (x < r->x && x >= r->x - s);                  /* left of the frame */
+  rt = (x >= r->x + r->w && x <= r->x + r->w + s);   /* right of it */
+  b  = (y >= r->y + r->h && y <= r->y + r->h + s);   /* below it */
+
+  if (y < r->y + NWM_TITLE_H || y > r->y + r->h + s) {
+    return 0u;
+  }
+  if ((l || rt) && y <= r->y + r->h + s) {
+    if (x < r->x - s || x > r->x + r->w + s) {
+      return 0u;
+    }
+  }
+  if (b && (x < r->x - s || x > r->x + r->w + s)) {
+    return 0u;
+  }
+  if (l) {
+    e |= NWM_EDGE_L;
+  }
+  if (rt) {
+    e |= NWM_EDGE_R;
+  }
+  if (b) {
+    e |= NWM_EDGE_B;
+  }
+  return e;
+}
+
+/* Which frame edges the point is on, 0 when it is client area or caption. */
+static UINT8 frame_edge(const nwm_window_t *w, INT32 x, INT32 y) {
+  if (w->used == 0u || w->state != 0u) {
+    return 0u;
+  }
+  return edge_band_inside(&w->rect, ng_ui_px(NWM_GRIP_PX), x, y);
+}
+
+/* The same grab, reached from just outside the frame. Returns the window
+ * index (top of the z order first) and its edge bits, or -1. Only called when
+ * no window contains the point, so it can never take a click from a client. */
+static int frame_edge_outside(INT32 x, INT32 y, UINT8 *edge_out) {
+  UINT32 i;
+  INT32  s = ng_ui_px(NWM_GRIP_OUT_PX);
+
+  if (s < 1) {
+    s = 1;
+  }
+  for (i = g_zcount; i > 0u; i--) {
+    int           idx = (int)g_z[i - 1u];
+    nwm_window_t *w = &g_wins[idx];
+    UINT8         e;
+
+    if (w->used == 0u || w->state != 0u) {
+      continue;
+    }
+    e = edge_band_outside(&w->rect, s, x, y);
+    if (e != 0u) {
+      *edge_out = e;
+      return idx;
+    }
+  }
+  return -1;
+}
+
+/* Frame geometry for a drag on `edge` that travelled (dx,dy) since the press.
+ * The pressed edge follows the pointer, the opposite one stays where it was,
+ * and the minimum size is honoured by pushing the pressed edge back instead
+ * of letting it cross the anchor. */
+static nd_rect_t resize_geometry(nd_rect_t base, UINT8 edge, INT32 dx, INT32 dy) {
+  nd_surface_t *s = screen();
+  INT32         sw = (s != 0) ? s->w : 1024;
+  INT32         sh = (s != 0) ? s->h : 768;
+  INT32         work_h = sh - ng_ui_px(NWM_BAR_H);
+  nd_rect_t     r = base;
+
+  if (work_h < NWM_MIN_H) {
+    work_h = NWM_MIN_H;
+  }
+  if ((edge & NWM_EDGE_L) != 0u) {
+    r.x = base.x + dx;
+    r.w = base.w - dx;
+    if (r.w < NWM_MIN_W) {
+      r.x = base.x + base.w - NWM_MIN_W;
+      r.w = NWM_MIN_W;
+    }
+    if (r.x < 0) {
+      r.w += r.x; /* the right edge does not move past the screen */
+      r.x = 0;
+    }
+  }
+  if ((edge & NWM_EDGE_R) != 0u) {
+    r.w = base.w + dx;
+    if (r.w < NWM_MIN_W) {
+      r.w = NWM_MIN_W;
+    }
+    if (r.x + r.w > sw) {
+      r.w = sw - r.x;
+    }
+  }
+  if ((edge & NWM_EDGE_B) != 0u) {
+    r.h = base.h + dy;
+    if (r.h < NWM_MIN_H) {
+      r.h = NWM_MIN_H;
+    }
+    if (r.y + r.h > work_h) {
+      r.h = work_h - r.y;
+    }
+  }
+  return r;
 }
 
 /* Any press that is not half of a caption pair forgets the sequence, so a
@@ -2438,10 +3109,39 @@ static void route(const nd_event_t *ev) {
   switch (ev->type) {
   case ND_EV_MOUSE_MOVE:
     nd_cursor_set(ev->x, ev->y);
+    if (g_rsz >= 0) {
+      if (g_wins[g_rsz].used) {
+        nwm_window_t *w = &g_wins[g_rsz];
+        nd_rect_t     old = w->rect;
+        nd_rect_t     nr = resize_geometry(g_rsz_rect, g_rsz_edge,
+                                           ev->x - g_rsz_x0, ev->y - g_rsz_y0);
+
+        if (nr.x != old.x || nr.y != old.y || nr.w != old.w || nr.h != old.h) {
+          damage_frame(old);
+          w->rect = nr;
+          damage_frame(nr);
+        }
+      }
+      break; /* the client sees no move while its frame is being pulled */
+    }
     if (g_drag >= 0 && g_wins[g_drag].used) {
       nwm_window_t *w = &g_wins[g_drag];
 
       damage_frame(w->rect);
+      /* A drag that began on a maximized caption brings the frame back before
+       * it follows the pointer (see drag_restore_maximized). */
+      if (g_drag_max == g_drag &&
+          drag_restore_maximized(w, ev->x - g_drag_x0, ev->y - g_drag_y0) != 0u) {
+        g_drag_dx = drag_offset_in(w, g_drag_dx);
+        if (g_drag_dy > NWM_TITLE_H - 2) {
+          g_drag_dy = NWM_TITLE_H - 2;
+        }
+        g_drag_max = -1;
+        /* The client lost the maximized size, so it has to reflow before the
+         * frame is drawn at the smaller size. */
+        notify_client_size(w);
+        damage_frame(w->rect);
+      }
       w->rect.x = ev->x - g_drag_dx;
       w->rect.y = ev->y - g_drag_dy;
       if (w->rect.y < 0) {
@@ -2484,6 +3184,31 @@ static void route(const nd_event_t *ev) {
 
   case ND_EV_MOUSE_DOWN:    idx = hit_test(ev->x, ev->y);
     if (idx < 0) {
+      /* A left press just outside a normal window's frame is the same grab as
+       * one just inside it. Taken before the shell sees the click so the
+       * band outside the window is not dead desktop. `frame_edge_outside`
+       * only looks at points no window covers, so a client never loses a
+       * click to it. */
+      if ((ev->button & ND_BUTTON_LEFT) != 0u && modal < 0) {
+        UINT8 edge = 0u;
+        int   near = frame_edge_outside(ev->x, ev->y, &edge);
+
+        if (near >= 0) {
+          idx = near;
+          z_raise(idx);
+          focus_set(idx);
+          damage_frame(g_wins[idx].rect);
+          caption_click_forget();
+          g_swallow_up = 0u;
+          g_capture = idx;
+          g_rsz = idx;
+          g_rsz_edge = edge;
+          g_rsz_rect = g_wins[idx].rect;
+          g_rsz_x0 = ev->x;
+          g_rsz_y0 = ev->y;
+          break;
+        }
+      }
       caption_click_forget();
       if (modal < 0) {
         /* The shell owns this click (dock/start/quick/desktop). The window is
@@ -2500,6 +3225,23 @@ static void route(const nd_event_t *ev) {
     focus_set(idx);
     damage_frame(g_wins[idx].rect);
     g_swallow_up = 0u;
+    /* A press on the frame edge starts a resize, not a client press. It is
+     * taken before the caption test: the side bands run down past the title
+     * band, and a press there must not raise the "click vs move" question. */
+    if ((ev->button & ND_BUTTON_LEFT) != 0u) {
+      UINT8 edge = frame_edge(&g_wins[idx], ev->x, ev->y);
+
+      if (edge != 0u) {
+        caption_click_forget();
+        g_capture = idx;
+        g_rsz = idx;
+        g_rsz_edge = edge;
+        g_rsz_rect = g_wins[idx].rect;
+        g_rsz_x0 = ev->x;
+        g_rsz_y0 = ev->y;
+        break;
+      }
+    }
     if (ev->y < g_wins[idx].rect.y + NWM_TITLE_H) {
       UINT8 b;
 
@@ -2555,7 +3297,7 @@ static void route(const nd_event_t *ev) {
 
         /* Tell the owner, then close: the WM does not keep an orphan
          * around waiting for the client to agree. */
-        deliver(g_wins[idx].owner, NWM_EV_CLOSE, &id, 4);
+        state_post(g_wins[idx].owner, id, NWM_EV_CLOSE, &id, 4);
         memset(&self, 0, sizeof(self));
         self.hdr.type = NWM_REQ_DESTROY;
         self.hdr.len = 4;
@@ -2582,6 +3324,9 @@ static void route(const nd_event_t *ev) {
         handle_request(&self);
       } else {
         g_drag = idx;
+        /* Remember that this drag started on a maximized caption: the frame
+         * has to come back before it follows the pointer. */
+        g_drag_max = (g_wins[idx].state == 2u) ? idx : -1;
         g_drag_x0 = ev->x;
         g_drag_y0 = ev->y;
         g_drag_dx = ev->x - g_wins[idx].rect.x;
@@ -2599,6 +3344,23 @@ static void route(const nd_event_t *ev) {
       /* The paired press closed / maximized / minimized a window: the
        * release must not reach the desktop behind it. */
       g_swallow_up = 0u;
+      g_capture = -1;
+      break;
+    }
+    if (g_rsz >= 0) {
+      /* The release that ends an edge drag belongs to the WM: the client
+       * never saw the press, so it must not see a press-less release. */
+      if (g_wins[g_rsz].used) {
+        nwm_window_t *w = &g_wins[g_rsz];
+
+        damage_frame(w->rect);
+        if (w->rect.w != g_rsz_rect.w || w->rect.h != g_rsz_rect.h) {
+          /* One notification, on release. Telling the client on every
+           * pointer sample made it reflow a whole page per pixel of drag. */
+          notify_client_size(w);
+        }
+      }
+      g_rsz = -1;
       g_capture = -1;
       break;
     }
@@ -2622,6 +3384,7 @@ static void route(const nd_event_t *ev) {
         caption_click_forget();
       }
       g_drag = -1;
+      g_drag_max = -1;
       g_capture = -1;
       break;
     }
@@ -2675,6 +3438,35 @@ static void route(const nd_event_t *ev) {
     if (ev->key == ND_KEY_ESC &&
         (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
       break;
+    }
+    /* Alt+Tab (Alt+Shift+Tab backwards) walks the window stack. It is the
+     * WM's own switch, so it is taken before any window or card sees it.
+     * Two things keep their keys: a modal sheet, because it is the only
+     * window the pointer can reach either, and a shell text field, where the
+     * letters belong to the box. An open card is dismissed first, the same way
+     * a press outside it would. */
+    if (ev->key == ND_KEY_TAB && (ev->mods & ND_MOD_ALT) != 0u &&
+        modal < 0 && !nd_demo_wants_keys()) {
+      nd_shell_menu_close();
+      alt_tab((ev->mods & ND_MOD_SHIFT) != 0u);
+      break;
+    }
+    /* Alt+F4 closes whatever holds the keyboard: a modal sheet while one is
+     * up, otherwise the focused window, through the same command the title-bar
+     * close box sends, so the owner still gets its NWM_EV_CLOSE first and can
+     * refuse by not tearing the frame down. The shell's card and its search
+     * box keep the keys for themselves, exactly the rule Alt+Tab follows:
+     * Alt+F4 typed into the search box must not kill the window behind it. */
+    if (is_alt_f4(ev) && !nd_demo_wants_keys()) {
+      int tgt = (modal >= 0) ? modal : g_focus;
+
+      if (tgt >= 0 && g_wins[tgt].used != 0u) {
+        UINT32 id = g_wins[tgt].id;
+
+        nd_shell_menu_close();
+        nwm_window_command(id, 3u);
+        break;
+      }
     }
     /* The keyboard follows the modal sheet while one is up, so the window
      * underneath cannot be operated behind it. */
@@ -2785,6 +3577,30 @@ static void sweep_owners(void) {
     kputs_hex(g_key_parked);
     kputs(" kf=");
     kputs_hex(g_key_flushed);
+    /* Clicks and notches: parked because the queue was full / replayed from the
+     * backlog, plus what the backlog had to throw away (mfo = ring full,
+     * mst = window gone or aged). A non-zero mst with a stuck button is the
+     * signature of a click that could not be given back. */
+    kputs(" mp=");
+    kputs_hex(g_mouse_parked);
+    kputs(" mf=");
+    kputs_hex(g_mouse_flushed);
+    kputs(" mfo=");
+    kputs_hex(g_mb_overflow);
+    kputs(" mst=");
+    kputs_hex(g_mb_stale);
+    /* Focus/resize/close: parked because the queue was full / replayed out of
+     * the backlog, plus what the ring had to throw away (cbo = no free slot,
+     * cbst = owner gone or the entry aged out). A non-zero cbst next to a
+     * client that never exited is the signature of a close nobody heard. */
+    kputs(" cb=");
+    kputs_hex(g_st_parked);
+    kputs(" cf=");
+    kputs_hex(g_st_flushed);
+    kputs(" cbo=");
+    kputs_hex(g_st_overflow);
+    kputs(" cbst=");
+    kputs_hex(g_st_gone);
     kputs(" fr=");
     kputs_hex(g_frames);
     kputs(" fx=");
@@ -2834,7 +3650,9 @@ static void sweep_owners(void) {
       kputs_hex(w->id);
       kputs("\n");
       if (g_focus == (int)i) {
-        focus_set(-1);
+        /* Same hand-over as req_destroy: a client that died while it had the
+         * keyboard must not leave the desktop holding it. */
+        focus_set(focus_heir((int)i));
       }
       z_take_out((int)i);
       damage_frame(w->rect);
@@ -3048,8 +3866,14 @@ void nwm_tick(void) {
   }
   pump();
   /* A client that was mid-repaint when its keystrokes arrived has had a whole
-   * tick to drain by now, so the parked ones can go. */
+   * tick to drain by now, so the parked ones can go. Clicks and notches parked
+   * for the same reason are replayed in the same pass. */
   nwm_key_backlog_flush();
+  nwm_mouse_backlog_flush();
+  /* Focus/resize/close are states, not samples: one refused by a full queue is
+   * replayed here, before the owner sweep can retire the client it was meant
+   * for. A close that never lands leaves the client running forever. */
+  nwm_state_backlog_flush();
   sweep_owners();
   /* Advance any open animation one frame and repaint just that window. */
   {
@@ -3309,9 +4133,12 @@ static void shutdown_advance(void) {
       g_wins[i].used = 0;
     }
     g_zcount = 0;
+    g_mru_count = 0;
     g_focus = -1;
     g_focus_stash = -1;
     g_drag = -1;
+    g_drag_max = -1;
+    g_rsz = -1;
     g_capture = -1;
     compose_shutdown_frame(0u);
     g_sh_phase = NWM_SH_PHASE_DOCK;
@@ -3354,10 +4181,14 @@ void nwm_init(void) {
   memset(g_wins, 0, sizeof(g_wins));
   memset(g_z, 0, sizeof(g_z));
   g_zcount = 0;
+  memset(g_mru, 0, sizeof(g_mru));
+  g_mru_count = 0;
   g_next_id = 1;
   g_focus = -1;
   g_focus_stash = -1;
   g_drag = -1;
+  g_drag_max = -1;
+  g_rsz = -1;
   g_capture = -1;
   nd_damage_reset(&g_damage);
   g_requests = 0;
@@ -3366,6 +4197,13 @@ void nwm_init(void) {
   g_key_sent = 0;
   g_key_parked = 0;
   g_key_flushed = 0;
+  g_mouse_parked = 0;
+  g_mouse_flushed = 0;
+  memset(g_st, 0, sizeof(g_st));
+  g_st_parked = 0;
+  g_st_flushed = 0;
+  g_st_overflow = 0;
+  g_st_gone = 0;
   g_kt_stage = 0;
   g_kt_win = 0;
   g_kt_skip = 0;
@@ -3438,9 +4276,11 @@ static void fake_msg(ipc_msg_t *m, UINT16 type, UINT64 sender,
 
 static int expect(int cond, const char *what) {
   if (!cond) {
-    kputs("[NWM] FAIL: ");
-    kputs(what);
-    kputs("\n");
+    /* Unconditional, like the verdict below: a named failure is the only thing
+     * that makes a red selftest actionable, and kputs would hide it. */
+    klog_output("[NWM] FAIL: ");
+    klog_output(what);
+    klog_output("\n");
   }
   return cond;
 }
@@ -3455,6 +4295,7 @@ static UINT32 id_of_owner(UINT64 owner) {
   }
   return 0;
 }
+
 
 int nwm_selftest(void) {
   ipc_msg_t    m;
@@ -3516,12 +4357,69 @@ int nwm_selftest(void) {
                      "focus transfers weight");
       fake_msg(&m, NWM_REQ_MINIMIZE, back->pid, &b, 4);
       handle_request(&m);
-      pass &= expect(!back->foreground && back->slice == 4u && g_focus == -1,
-                     "minimize restores background slice");
+      /* The keyboard must land on the window that is still on screen (a),
+       * not on the desktop: minimizing the front window and then typing went
+       * to nd_demo_dispatch until the window below was clicked. */
+      pass &= expect(!back->foreground && back->slice == 4u &&
+                         win_get(b)->state == 1u && g_focus == win_index(a),
+                     "minimize hands the keyboard to the window below");
       fake_msg(&m, NWM_REQ_FOCUS, back->pid, &b, 4);
       handle_request(&m);
       pass &= expect(win_get(b)->state == 0u && back->foreground,
                      "focus restores minimized window");
+      /* Same rule through the shell's title-bar menu, which goes through
+       * nwm_window_command() instead of a REQ_MINIMIZE. */
+      nwm_window_command(b, 1u);
+      pass &= expect(win_get(b)->state == 1u && g_focus == win_index(a),
+                     "menu minimize also hands the keyboard over");
+      nwm_window_command(b, 0u);
+      pass &= expect(win_get(b)->state == 0u && g_focus == win_index(b),
+                     "menu restore takes it back");
+      /* Alt+Tab: b is in front, so the switcher must bring up the window one
+       * step down the stack and move the keyboard with it; Alt+Shift+Tab walks
+       * the other way. A minimized window takes part too, which is the whole
+       * point of a keyboard switcher on a desktop whose dock needs a mouse. */
+      alt_tab(0);
+      pass &= expect(g_focus == win_index(a) &&
+                         g_z[g_zcount - 1u] == (UINT8)win_index(a),
+                     "alt-tab returns to the window used before");
+      alt_tab(1);
+      pass &= expect(g_focus == win_index(b) &&
+                         g_z[g_zcount - 1u] == (UINT8)win_index(b),
+                     "alt-tab walks back with shift");
+      nwm_window_command(a, 1u);
+      pass &= expect(win_get(a)->state == 1u && g_focus == win_index(b),
+                     "minimizing the back window leaves the focus alone");
+      alt_tab(0);
+      pass &= expect(win_get(a)->state == 0u && g_focus == win_index(a),
+                     "alt-tab takes the keyboard to a minimized window");
+      alt_tab(0);
+      pass &= expect(g_focus == win_index(b), "alt-tab wraps past the front");
+      /* Alt+F4 is the desktop's own close key. The key only reaches the WM at
+       * all now that the decoder knows the function row, so the predicate is
+       * pinned here: it needs F4 *and* Alt, and nothing else counts. The event
+       * is volatile so gcc cannot fold the calls and delete the strings with
+       * them - the first cut of this block left only two of the five behind. */
+      {
+        volatile nd_event_t k;
+        const nd_event_t   *kp = (const nd_event_t *)&k;
+
+        memset((void *)&k, 0, sizeof(k));
+        k.type = ND_EV_KEY;
+        k.key = ND_KEY_F4;
+        k.mods = ND_MOD_ALT;
+        pass &= expect(is_alt_f4(kp), "alt-f4 is the close shortcut");
+        k.mods = 0;
+        pass &= expect(!is_alt_f4(kp), "f4 without alt is not a close");
+        k.key = ND_KEY_F5;
+        k.mods = ND_MOD_ALT;
+        pass &= expect(!is_alt_f4(kp), "alt-f5 is still the reload key");
+        k.key = ND_KEY_TAB;
+        pass &= expect(!is_alt_f4(kp), "alt-tab is not a close");
+        k.type = ND_EV_MOUSE_DOWN;
+        k.key = ND_KEY_F4;
+        pass &= expect(!is_alt_f4(kp), "a mouse event is never alt-f4");
+      }
       focus_set(-1);
       win_get(a)->owner = 0xF001ull;
       win_get(b)->owner = 0xF002ull;
@@ -3622,6 +4520,137 @@ int nwm_selftest(void) {
                    "minimum size");
   }
 
+  /* Edge resize: the pressed edge follows the pointer, the opposite one stays
+   * put, and the minimum size pushes the pressed edge back instead of letting
+   * it cross the anchor. The grip only exists on a normal window and only on
+   * the three free sides - the caption owns the top band and its buttons. */
+  {
+    nd_rect_t     base;
+    nd_rect_t     r;
+    nwm_resize_t  rs;
+    nwm_window_t *w = win_get(a);
+
+    /* Give A a normal body first: it was left at the minimum size above, and
+     * the point of these cases is arithmetic on a frame that can shrink. The
+     * geometry is read back from the window rather than written as constants,
+     * so the compiler cannot fold the comparisons away and the assertions
+     * really run. */
+    memset(&rs, 0, sizeof(rs));
+    rs.win = a;
+    rs.w = 400;
+    rs.h = 300;
+    fake_msg(&m, NWM_REQ_RESIZE, 0xF001ull, &rs, sizeof(rs));
+    handle_request(&m);
+    base = (w != 0) ? w->rect : nd_rect(200, 200, 400, 300);
+
+    r = resize_geometry(base, NWM_EDGE_R, 60, 0);
+    pass &= expect(r.w == base.w + 60 && r.x == base.x && r.h == base.h,
+                   "dragging the right edge widens the frame");
+    r = resize_geometry(base, NWM_EDGE_L, 60, 0);
+    pass &= expect(r.x == base.x + 60 && r.w == base.w - 60 &&
+                       r.x + r.w == base.x + base.w,
+                   "dragging the left edge keeps the right one still");
+    r = resize_geometry(base, NWM_EDGE_L, base.w + 100, 0);
+    pass &= expect(r.w == NWM_MIN_W && r.x + r.w == base.x + base.w,
+                   "the left edge stops at the minimum width");
+    r = resize_geometry(base, (UINT8)(NWM_EDGE_L | NWM_EDGE_B), 40, 50);
+    pass &= expect(r.x == base.x + 40 && r.w == base.w - 40 &&
+                       r.h == base.h + 50,
+                   "a corner drag moves both edges it grabbed");
+    r = resize_geometry(base, NWM_EDGE_B, 0, -(base.h + 100));
+    pass &= expect(r.h == NWM_MIN_H,
+                   "the bottom edge stops at the minimum height");
+    if (w != 0) {
+      w->state = 0u;
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2,
+                                w->rect.y + w->rect.h - 3) ==
+                         (UINT8)(NWM_EDGE_R | NWM_EDGE_B),
+                     "the bottom-right corner is a resize grip");
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2, w->rect.y + 4) == 0u,
+                     "the caption keeps its edges for the move");
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w / 2,
+                                w->rect.y + w->rect.h / 2) == 0u,
+                     "the client area is not a grip");
+      w->state = 2u;
+      pass &= expect(frame_edge(w, w->rect.x + w->rect.w - 2,
+                                w->rect.y + w->rect.h - 3) == 0u,
+                     "a maximized frame has nothing to pull");
+      w->state = 0u;
+    }
+
+    /* The outside band. Six logical pixels scale to four real ones at
+     * 1024x768, so a press one pixel past the edge has to work too - that is
+     * the difference between a grip a mouse can find and one it cannot. The
+     * rect goes through volatile so gcc cannot fold these calls away. */
+    {
+      volatile nd_rect_t vr;
+      nd_rect_t          rr;
+      INT32              s = ng_ui_px(NWM_GRIP_OUT_PX);
+      INT32              midy;
+
+      if (s < 1) {
+        s = 1;
+      }
+      vr.x = 100;
+      vr.y = 100;
+      vr.w = 300;
+      vr.h = 200;
+      rr = *(const nd_rect_t *)&vr;
+      midy = rr.y + rr.h / 2;
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + 1, midy) == NWM_EDGE_R,
+                     "a pixel right of the frame is a right-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x - 1, midy) == NWM_EDGE_L,
+                     "a pixel left of the frame is a left-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w / 2,
+                                       rr.y + rr.h + 1) == NWM_EDGE_B,
+                     "a pixel below the frame is a bottom-edge grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + s + 1, midy) == 0u,
+                     "past the slack it is desktop, not a grab");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w + 1, rr.y + 4) == 0u,
+                     "the caption band stays a caption outside the frame too");
+      pass &= expect(edge_band_outside(&rr, s, rr.x + rr.w - 20, midy) == 0u,
+                     "a point inside the frame is not the outside band");
+    }
+
+    /* Maximize a window that is minimized *from* a maximized state: the
+     * restore rectangle is still the pre-maximize geometry and must survive,
+     * or the window is stuck at full size for the rest of the session. */
+    if (w != 0) {
+      nd_rect_t orig = w->rect;
+
+      w->state = 0u;
+      w->was_max = 0u;
+      win_maximize(w);
+      win_minimize(w);
+      win_maximize(w);
+      win_unmaximize(w);
+      pass &= expect(w->state == 0u && w->rect.x == orig.x && w->rect.y == orig.y &&
+                         w->rect.w == orig.w && w->rect.h == orig.h,
+                     "maximizing a minimized-maximized window keeps its old size");
+
+      /* Dragging a maximized caption puts the frame back where it was before
+       * it was maximized, and only once the pointer actually travelled: a
+       * click and the two halves of a double click must leave it maximized. */
+      {
+        nd_rect_t want = w->rect;
+
+        win_maximize(w);
+        pass &= expect(drag_restore_maximized(w, 2, 1) == 0u && w->state == 2u,
+                       "a click on a maximized caption does not restore it");
+        pass &= expect(drag_restore_maximized(w, 40, 0) == 1u && w->state == 0u &&
+                           w->rect.x == want.x && w->rect.y == want.y &&
+                           w->rect.w == want.w && w->rect.h == want.h,
+                       "dragging a maximized caption restores its old size");
+        pass &= expect(drag_restore_maximized(w, 40, 0) == 0u,
+                       "the second sample of a restored drag is just a move");
+        pass &= expect(drag_offset_in(w, 4096) ==
+                           ((want.w - NWM_TITLE_H > 1) ? want.w - NWM_TITLE_H : 1) &&
+                           drag_offset_in(w, -5) == 1,
+                       "the grab point stays on the restored caption");
+      }
+    }
+  }
+
   /* Ownership: a third process may not steer A. */
   {
     INT32 before = (win_get(a) != 0) ? win_get(a)->rect.x : -1;
@@ -3678,12 +4707,227 @@ int nwm_selftest(void) {
     pass &= expect(g_key_stale - stale_before == 4u, "four stale reasons");
   }
 
-  /* Tear down in the same order a client would. */
-  fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
-  handle_request(&m);
-  fake_msg(&m, NWM_REQ_DESTROY, 0xF002ull, &b, 4);
-  handle_request(&m);
-  pass &= expect(g_zcount == 0u, "destroy");
+  /* Mouse backlog: a press, a release or a notch refused by a full queue has to
+   * be replayed, because the client acts on each one exactly once. A release
+   * that never arrives leaves the button latched down, so every later motion is
+   * a drag - the shape of "the window stopped reacting" after a busy client. */
+  {
+    nd_event_t e;
+    UINT32     stale_before = g_mb_stale;
+
+    memset(&e, 0, sizeof(e));
+    e.type = ND_EV_MOUSE_DOWN;
+    e.button = ND_BUTTON_LEFT;
+    /* The parked entry has to survive a flush that looks at it while the
+     * window is still there: nothing else in the selftest owns a real client
+     * inbox, so the only honest assertions are the drop reasons. */
+    e.x = 100;
+    e.y = 100;
+    pass &= expect(mouse_park(0xF001ull, 0x7FFFu, &e) == 1u,
+                   "park a click on a closed window");
+    e.type = ND_EV_MOUSE_UP;
+    pass &= expect(mouse_park(0xF002ull, 0x7FFEu, &e) == 1u,
+                   "park the release behind it");
+    nwm_mouse_backlog_flush();
+    pass &= expect(g_mb_count == 0u, "a dead window does not wedge the ring");
+    pass &= expect(g_mb_stale - stale_before == 2u,
+                   "both dead-window clicks accounted for");
+
+    /* One stale reason per flush, so a flush that stopped at the first bad
+     * entry would leave a non-zero depth here. */
+    stale_before = g_mb_stale;
+    e.type = ND_EV_WHEEL;
+    e.dy = 1;
+    pass &= expect(mouse_park(0xF001ull, a, &e) == 1u, "park an aged notch");
+    g_mb_tick[(g_mb_head + g_mb_count - 1u) % NWM_MOUSE_BACKLOG] =
+        (UINT32)sched_ticks() - NWM_MOUSE_PARK_TICKS;
+    pass &= expect(mouse_park(0xF009ull, b, &e) == 1u,
+                   "park across a reused id");
+    pass &= expect(mouse_park(0xF008ull, a, &e) == 1u,
+                   "park for a dead process");
+    nwm_mouse_backlog_flush();
+    pass &= expect(g_mb_count == 0u, "stale clicks are dropped, not retried");
+    pass &= expect(g_mb_stale - stale_before == 3u, "three stale reasons");
+
+    /* Head advance: the first entry can never be delivered (its pid is gone),
+     * and the entry queued behind it is stale for a different reason. One flush
+     * has to walk past both. If it stopped at the first failure, the ring would
+     * fill up here and every later click would be dropped at the door - the
+     * keyboard bug in its mouse form. */
+    {
+      UINT32 stale2 = g_mb_stale;
+
+      e.type = ND_EV_MOUSE_DOWN;
+      pass &= expect(mouse_park(0xF008ull, a, &e) == 1u,
+                     "park for a process that is gone");
+      e.type = ND_EV_MOUSE_UP;
+      pass &= expect(mouse_park(0xF009ull, b, &e) == 1u,
+                     "park for a window another owner took over");
+      nwm_mouse_backlog_flush();
+      pass &= expect(g_mb_count == 0u && g_mb_stale - stale2 == 2u,
+                     "one flush walks past both dead entries");
+    }
+
+    /* Ring pressure must be counted, not silent: fill it and see the extra
+     * park refused with the overflow counter moving. */
+    {
+      UINT32 ovf_before = g_mb_overflow;
+      UINT32 i;
+
+      for (i = 0; i < NWM_MOUSE_BACKLOG; i++) {
+        e.type = ND_EV_MOUSE_DOWN;
+        e.x = (INT16)(10 + i);
+        (void)mouse_park(0xF001ull, a, &e);
+      }
+      pass &= expect(mouse_park(0xF001ull, a, &e) == 0u &&
+                         g_mb_overflow - ovf_before == 1u,
+                     "a full click ring drops loudly");
+      /* Drain it: the owner has no inbox, so every entry is accounted for in
+       * one pass instead of the ring staying full for the rest of the session. */
+      nwm_mouse_backlog_flush();
+      pass &= expect(g_mb_count == 0u, "a full ring drains to empty");
+    }
+  }
+
+  /* State backlog: focus, resize and close are not samples, they are states.
+   * A close the client never receives leaves its process running against a
+   * window that no longer exists, and a lost focus leaves the caret drawn in
+   * the wrong window - neither is repaired by the next event, unlike pointer
+   * motion. The ring is checked here for the three things that decide whether
+   * it can help: it coalesces repeated states for the same window, it refuses
+   * loudly when full, and one flush drains it even though none of these fake
+   * owners has an inbox. */
+  {
+    nwm_ev_focus_t f;
+    nwm_ev_resize_t rs;
+    UINT32         parked_before = g_st_parked;
+    UINT32         gone_before = g_st_gone;
+    UINT32         i;
+
+    memset(&f, 0, sizeof(f));
+    f.win = a;
+    f.focused = 1;
+    pass &= expect(nwm_state_backlog_depth() == 0u, "state ring starts empty");
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_FOCUS, &f, sizeof(f)) == 1u,
+                   "park a focus");
+    f.focused = 0;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_FOCUS, &f, sizeof(f)) == 1u &&
+                       nwm_state_backlog_depth() == 1u,
+                   "a newer focus replaces the parked one");
+    pass &= expect(g_st_parked - parked_before == 2u,
+                   "both focus posts are counted");
+    /* The inline path must not take a slot: the shell is dispatched directly,
+     * so a state addressed to it can never be stuck behind a full queue. */
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_CLOSE, &a, 4) == 1u &&
+                       nwm_state_backlog_depth() == 2u,
+                   "close gets its own slot");
+
+    /* A resize for the same window also coalesces, and keeps the newest size
+     * rather than the first one: the client has to lay out for what the
+     * window is now, not what it was when the queue was busy. */
+    rs.win = a;
+    rs.w = 640;
+    rs.h = 480;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_RESIZE, &rs, sizeof(rs)) ==
+                       1u,
+                   "park a resize");
+    rs.w = 800;
+    rs.h = 600;
+    pass &= expect(state_park(0xF001ull, a, NWM_EV_RESIZE, &rs, sizeof(rs)) ==
+                       1u,
+                   "a newer resize replaces it");
+    for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+      if (g_st[i].used != 0u && g_st[i].type == NWM_EV_RESIZE) {
+        UINT32 w = 0;
+        UINT32 h = 0;
+
+        memcpy(&w, g_st[i].payload + 4, 4);
+        memcpy(&h, g_st[i].payload + 8, 4);
+        pass &= expect(w == 800u && h == 600u, "the newer size survived");
+      }
+    }
+
+    /* Ring pressure has to be visible, not silent. */
+    {
+      UINT32 j;
+      UINT32 ovf_before;
+
+      for (j = 0; j < NWM_STATE_BACKLOG; j++) {
+        (void)state_park(0xF002ull, a + j, NWM_EV_CLOSE, &a, 4);
+      }
+      ovf_before = g_st_overflow;
+      pass &= expect(nwm_state_backlog_depth() == NWM_STATE_BACKLOG,
+                     "the ring fills up to its size");
+      pass &= expect(state_park(0xF003ull, b, NWM_EV_CLOSE, &b, 4) == 0u &&
+                         g_st_overflow - ovf_before == 1u,
+                     "a full state ring refuses loudly");
+    }
+    /* None of these owners exists, so a single flush has to walk the whole
+     * ring and account for every entry instead of leaving it full for the rest
+     * of the session (that is the shape of the keyboard bug in its state
+     * form). */
+    nwm_state_backlog_flush();
+    pass &= expect(nwm_state_backlog_depth() == 0u,
+                   "one flush drains the whole state ring");
+    pass &= expect(g_st_gone - gone_before == NWM_STATE_BACKLOG,
+                   "every dead-owner state is accounted for");
+
+    /* Aged entries are dropped even if the owner would still take them: a
+     * focus delivered three seconds late is worse than no focus at all. */
+    gone_before = g_st_gone;
+    memset(&f, 0, sizeof(f));
+    f.win = b;
+    f.focused = 1;
+    pass &= expect(state_park(0xF004ull, b, NWM_EV_FOCUS, &f, sizeof(f)) == 1u,
+                   "park a focus to age out");
+    for (i = 0; i < NWM_STATE_BACKLOG; i++) {
+      if (g_st[i].used != 0u) {
+        g_st[i].tick = (UINT32)sched_ticks() - NWM_STATE_PARK_TICKS;
+      }
+    }
+    nwm_state_backlog_flush();
+    pass &= expect(nwm_state_backlog_depth() == 0u &&
+                       g_st_gone - gone_before == 1u,
+                   "an aged state is dropped, not delivered late");
+
+    /* state_post must never park for the shell: the desktop is dispatched
+     * inline, so a state for it cannot be stuck behind a client's queue. */
+    memset(&f, 0, sizeof(f));
+    state_post(NWM_PID_SHELL, b, NWM_EV_FOCUS, &f, sizeof(f));
+    pass &= expect(nwm_state_backlog_depth() == 0u,
+                   "a state for the shell is never parked");
+  }
+
+  /* Tear down in the same order a client would. Closing the window that held
+   * the keyboard hands it to the window underneath rather than dropping the
+   * focus to the desktop, where every later keystroke went to the shell.
+   *
+   * The heir has to be a *live* process, which is what focus_heir() enforces
+   * and what a real window always is. The fake 0xF002 pid this block used to
+   * leave on b made the heir lookup skip it and fall back to the desktop, so
+   * the assertion below was red on every boot and nobody knew: the verdict
+   * went through kputs(), which is compiled out of a release build. */
+  {
+    /* The heir has to be a process focus_heir() considers alive. The shell is
+     * the one owner that always is (it is the desktop), so the window that is
+     * supposed to inherit the keyboard is handed to it; the fake 0xF002 pid
+     * this block used to leave on b made the heir walk skip it and fall
+     * straight to the desktop, so the assertion below was red on every boot
+     * and nobody knew (the verdict went through kputs, compiled out of a
+     * release build). */
+    UINT64 b_owner = NWM_PID_SHELL;
+
+    win_get(b)->owner = b_owner;
+    fake_msg(&m, NWM_REQ_DESTROY, 0xF001ull, &a, 4);
+    handle_request(&m);
+    pass &= expect(g_focus == (int)win_index(b),
+                   "focus moves to the window below the closed one");
+    fake_msg(&m, NWM_REQ_DESTROY, b_owner, &b, 4);
+    handle_request(&m);
+    pass &= expect(g_focus == -1,
+                   "last window closed: focus back to the desktop");
+    pass &= expect(g_zcount == 0u, "destroy");
+  }
 
   /* An unknown request must be refused, not crash and not create. */
   fake_msg(&m, 0x7FFFu, 0xF001ull, 0, 0);
@@ -3691,9 +4935,14 @@ int nwm_selftest(void) {
   pass &= expect(g_zcount == 0u, "unknown request ignored");
 
   g_requests = saved_req; /* the boot log budget belongs to real clients */
-  kputs("[NWM] selftest: ");
-  kputs(pass ? "PASS" : "FAIL");
-  kputs("\n");
+  /* The verdict is printed unconditionally, not through kputs(): kputs is a
+   * no-op unless CONFIG_NOVUS_LOG_DEBUG is 1, so in a release build every
+   * assertion above was compiled out of the serial log and a WM that failed
+   * its own selftest booted silently. One line on every boot is cheap, and it
+   * turns the suite into something a release image is accountable for. */
+  klog_output("[NWM] selftest: ");
+  klog_output(pass ? "PASS" : "FAIL");
+  klog_output("\n");
   return pass;
 }
 

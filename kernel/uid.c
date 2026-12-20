@@ -58,23 +58,29 @@ UINT32 uid_caps_for(const char *name) {
   /* The first-boot guide runs *instead of* the session manager (there is no
    * account to log into yet), so it needs the session capability to create
    * one. Without it svc.c refuses SYS_SESSION before the request reaches
-   * session_handle and the wizard can only report a generic failure. */
+   * session_handle and the wizard can only report a generic failure.
+   * Its time-zone page reads and writes SYS_TZ, which is UID_CAP_TIME; it has
+   * no use for the kernel log, the process list or raw console input, so the
+   * diagnostics capability it used to hold is gone. */
   if (name[0] == 'o' && name[1] == 'o' && name[2] == 'b' && name[3] == 'e' &&
       name[4] == '\0') {
-    return caps | UID_CAP_SESSION | UID_CAP_DIAG;
+    return caps | UID_CAP_SESSION | UID_CAP_TIME;
   }
-  /* Settings owns the update page; without UPDATE every button there is
-   * refused after the service migration. */
+  /* Settings owns the update page and the time zone. Without UPDATE every
+   * button there is refused after the service migration; without TIME its
+   * zone stepper and the clock card read a refusal, which the page used to
+   * format as a zone of its own. */
   if (name[0] == 's' && name[1] == 'e' && name[2] == 't' && name[3] == 't' &&
       name[4] == 'i' && name[5] == 'n' && name[6] == 'g' && name[7] == 's' &&
       name[8] == '\0') {
-    return caps | UID_CAP_UPDATE;
+    return caps | UID_CAP_UPDATE | UID_CAP_TIME;
   }
-  /* The shell owns the diagnostics: kernel log, process list, timezone and
-   * raw console input. All four are capability-gated so no other app can
-   * read another task's keystrokes or the kernel's trap frames. */
+  /* The shell owns the diagnostics: kernel log, process list and raw console
+   * input. Those three are capability-gated so no other app can read another
+   * task's keystrokes or the kernel's trap frames. The time zone is a
+   * separate bit again, so `date` needs both. */
   if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
-    return caps | UID_CAP_GPU | UID_CAP_DIAG;
+    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME;
   }
   /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
    * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and
@@ -99,7 +105,9 @@ UINT32 uid_caps_for(const char *name) {
    * which program is allowed to make that call at all. */
   if (name[0] == 'b' && name[1] == 'r' && name[2] == 'o' && name[3] == 'w' &&
       name[4] == 's' && name[5] == 'e' && name[6] == 'r' && name[7] == '\0') {
-    return caps | UID_CAP_NET;
+    /* NET for SYS_HTTPS, and TIME so a cookie's expiry is converted from the
+     * local clock with the real zone instead of a refusal. */
+    return caps | UID_CAP_NET | UID_CAP_TIME;
   }
   /* A Win32 compatibility image may only reach its own gate. */
   if (name[0] == 'w' && name[1] == 'i' && name[2] == 'n' && name[3] == '3' &&

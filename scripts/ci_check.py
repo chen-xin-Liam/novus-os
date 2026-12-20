@@ -19,6 +19,7 @@ from ci_common import (
     generated_drift, report, run,
 )
 from check_version_consistency import run_checks as check_version
+from hostbash import host_bash, is_stub
 
 SKIP_DIRS = {".git", "build", "out", "esp", "target", ".codebuddy", ".vscode", ".trae"}
 MAX_TRACKED_BYTES = 10 * 1024 * 1024
@@ -56,8 +57,13 @@ def check_python(files: list[Path]) -> tuple[bool, str]:
 def check_shell(files: list[Path]) -> tuple[bool, str]:
     broken = []
     scripts = source_files(files, ".sh")
+    bash = host_bash()
+    if is_stub(bash):
+        # One honest line beats one bogus failure per script: the launcher
+        # exits 1 for every file it is handed, syntax or no syntax.
+        return False, f"no POSIX bash for -n checks (resolved {bash!r}); set NOVUS_HOST_BASH"
     for path in scripts:
-        result = run(["bash", "-n", str(path)])
+        result = run([bash, "-n", str(path)])
         if result.returncode != 0:
             broken.append(f"{path}: {result.stderr.strip().splitlines()[0]}")
     return not broken, f"{len(scripts)} files" if not broken else "; ".join(broken[:5])

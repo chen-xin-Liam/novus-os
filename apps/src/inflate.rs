@@ -172,6 +172,9 @@ fn inflate_core(input: &[u8], out: &mut [u8], lenient: bool) -> Option<(usize, b
         let last = br.bit()?;
         let typ = br.bits(2)?;
 
+        /* `have_fixed` means "lit/dist currently hold the fixed tables", not
+         * "a fixed block was seen once": a dynamic block overwrites both, so
+         * it clears the flag and the next fixed block rebuilds them. */
         if typ == 1 && !have_fixed {
             fixed_trees(&mut lit, &mut dist);
             have_fixed = true;
@@ -269,6 +272,14 @@ fn inflate_core(input: &[u8], out: &mut [u8], lenient: bool) -> Option<(usize, b
                     if !lit.build(&lens[..hlit]) || !dist.build(&lens[hlit..total]) {
                         return None;
                     }
+                    /* The two tables are now this block's, not the fixed pair.
+                     * Without this the next fixed block reuses these trees -
+                     * `have_fixed` still said "fixed" - and decodes with the
+                     * wrong code lengths: no error, just different symbols, so
+                     * the page comes out with corrupted text (a real stream
+                     * ordered fixed / dynamic / fixed produced "ABB" for
+                     * "ABC"). */
+                    have_fixed = false;
                 }
                 loop {
                     let sym = lit.decode(&mut br)?;
