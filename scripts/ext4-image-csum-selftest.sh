@@ -75,7 +75,17 @@ import sys
 open(sys.argv[1], 'wb').write(bytes((i * 7 + 3) & 0xFF for i in range(5000)))
 PY
   debugfs -R "dump /csum-a.txt $OUT/got.bin" "$img" >/dev/null 2>&1
-  if ! cmp -s "$OUT/want.bin" "$OUT/got.bin"; then
+  # Compare with python3 rather than `cmp`: cmp comes from diffutils, which a
+  # base MSYS2 install does not carry, and this branch would then report a
+  # content mismatch whenever the tool was simply absent. python3 is already a
+  # requirement of the branch above, so it is the one tool that is guaranteed.
+  if ! python3 - "$OUT/want.bin" "$OUT/got.bin" <<'PY'
+import sys
+want = open(sys.argv[1], "rb").read()
+got = open(sys.argv[2], "rb").read()
+sys.exit(0 if want == got else 1)
+PY
+  then
     echo "ext4 csum: csum-a.txt content does not match what was written"
     exit 1
   fi

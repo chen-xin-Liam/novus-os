@@ -391,13 +391,22 @@ OBJS := $(foreach src,$(SRC) $(ASM_SRC),build/$(subst /,_,$(basename $(src))).o)
 # other flag set (e.g. a probe with no test anchor, or production objects with
 # E2E-only symbols). Record the full flag string in a stamp whose mtime only
 # changes when the flags change, and make every object depend on it.
+#
+# The comparison runs on `cat` and `[` only. It used to call `cmp`, which is
+# diffutils - not part of a base MSYS2 install. Where `cmp` is missing the
+# `if !` is taken every single time, so this stamp is rewritten on every parse
+# and every object in the tree looks stale: a one-line edit then rebuilds the
+# whole kernel, and (before the same fix in the apps rule) relinks all
+# seventeen Rust binaries with fat LTO. A build must not depend on a tool the
+# documented toolchain does not install.
 CFLAGS_STAMP := build/.cflags
 $(shell mkdir -p build && \
   printf '%s\n' '$(CFLAGS)' > build/.cflags.tmp && \
-  if ! cmp -s build/.cflags.tmp $(CFLAGS_STAMP); then \
-    mv build/.cflags.tmp $(CFLAGS_STAMP); \
-  else \
+  if [ -f $(CFLAGS_STAMP) ] && \
+     [ "$$(cat $(CFLAGS_STAMP))" = "$$(cat build/.cflags.tmp)" ]; then \
     rm -f build/.cflags.tmp; \
+  else \
+    mv build/.cflags.tmp $(CFLAGS_STAMP); \
   fi)
 
 # ---------------------------------------------------------------------------
@@ -639,7 +648,24 @@ NOVUSD_DEPS   := $(shell find $(NOVUSD_DIR)/c $(NOVUSD_DIR)/rust -type f \
                  $(NOVUSD_DIR)/link.ld \
                  $(NOVUSD_DIR)/rust/nd-platform-novus/.cargo/config.toml
 
-$(APPS_STAMP): $(APPS_DEPS) $(CFLAGS_STAMP) | build
+# The Rust side reads exactly two configure values: NOVU_RELEASE_PUBKEY, which
+# apps/build.rs bakes into the "novu" verifier, and CONFIG_NOVUS_FILEIO_SELFTEST,
+# which selects a cargo feature. Depending on $(CFLAGS_STAMP) instead made every
+# unrelated Kconfig or E2E switch stale the stamp, and a stale stamp costs a full
+# fat-LTO rebuild of all seventeen app binaries (`-C lto -C codegen-units=1`
+# each) - hours on a loaded desktop for a change that cannot reach the Rust
+# code. Track only what the Rust build actually consumes.
+APPS_CFG_STAMP := build/.apps-cfg
+$(shell mkdir -p build && \
+  printf '%s|%s\n' '$(NOVU_RELEASE_PUBKEY)' '$(CONFIG_NOVUS_FILEIO_SELFTEST)' > build/.apps-cfg.tmp && \
+  if [ -f $(APPS_CFG_STAMP) ] && \
+     [ "$$(cat $(APPS_CFG_STAMP))" = "$$(cat build/.apps-cfg.tmp)" ]; then \
+    rm -f build/.apps-cfg.tmp; \
+  else \
+    mv build/.apps-cfg.tmp $(APPS_CFG_STAMP); \
+  fi)
+
+$(APPS_STAMP): $(APPS_DEPS) $(APPS_CFG_STAMP) | build
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found in PATH." >&2; exit 1; }
 	cd $(APPS_DIR) && CARGO_TARGET_DIR=$(APPS_TARGET) $(CARGO) build --release \
 	--target x86_64-unknown-none $(if $(filter y,$(CONFIG_NOVUS_FILEIO_SELFTEST)),--features fileio-selftest,)
