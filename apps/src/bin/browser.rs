@@ -708,17 +708,21 @@ fn parse_color(v: &[u8]) -> Option<u32> {
 fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     /* 拆法（找冒号、两边去空白、空属性名丢掉）在 html_css_decl 里，宿主机
      * 用例驱动的是同一份代码；这里只按属性名分派。 */
-    let Some((prop, val)) = html_css_decl::split_decl(decl) else { return };
+    let Some((prop, raw)) = html_css_decl::split_decl(decl) else { return };
+    /* 右值先剥掉尾部 `!important` 再进各分支。以前只有 display / visibility /
+     * text-decoration 会剥，`color: red !important`、`text-align: center
+     * !important`、`font-weight: bold !important` 这些拿整串去比，一条都认不
+     * 出来，于是整条声明被静默丢掉——页面按继承值画，作者看不出自己少了一条
+     * 样式。`!important` 在 reset、WordPress 主题、老站点和工具类里遍地都是。 */
+    let val = html_css_decl::value(raw);
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(val) { st.color = c; }
     } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
         if let Some(c) = parse_color(val) { st.bg = c; }
     } else if eq_ci(prop, b"font-weight") {
-        st.bold = val.eq_ignore_ascii_case(b"bold")
-            || val.eq_ignore_ascii_case(b"bolder")
-            || val == b"600" || val == b"700" || val == b"800" || val == b"900";
+        st.bold = html_css_decl::is_bold(val);
     } else if eq_ci(prop, b"font-style") {
-        st.italic = val.eq_ignore_ascii_case(b"italic") || val.eq_ignore_ascii_case(b"oblique");
+        st.italic = html_css_decl::is_italic(val);
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
         /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
          * `text-decoration: line-through` 于是画在字形底下，看起来像链接

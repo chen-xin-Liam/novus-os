@@ -11,6 +11,12 @@
 //! （导航菜单、弹窗、给手机准备的另一套正文、表单模板）。浏览器此前完全不
 //! 认，这些块会像普通段落一样被画进页面正文里，读起来是一堆互不相干、
 //! 重复出现的文字。认出来之后，命中元素的整棵子树都不再向正文落字。
+//!
+//! 尾部 `!important` 也在这里统一剥掉（`value()`）：它只影响层叠优先级，
+//! 而这个浏览器没有权重（按文档顺序后写覆盖）——以前只有
+//! `display`/`visibility`/`text-decoration` 三条会剥，`color`/`background-color`/
+//! `font-weight`/`font-style`/`text-align` 拿整串去比，带 `!important` 的声明
+//! 就整条静默失效（见 `value()` 的注释）。
 
 /// CSS 词法里的空白：空格、制表、回车、换行、换页。
 pub fn is_ws(b: u8) -> bool {
@@ -57,7 +63,7 @@ pub fn split_decl(decl: &[u8]) -> Option<(&[u8], &[u8])> {
 /// 和 `display: none` 在这个浏览器里没有优先级差别——它没有层叠权重，
 /// 但作者写 `!important` 的意图就是「一定要生效」，把它当垃圾值丢掉会让
 /// 那一块本该隐藏的内容重新出现。
-fn strip_important(v: &[u8]) -> &[u8] {
+pub fn strip_important(v: &[u8]) -> &[u8] {
     let Some(bang) = v.iter().position(|c| *c == b'!') else {
         return v;
     };
@@ -67,6 +73,47 @@ fn strip_important(v: &[u8]) -> &[u8] {
     } else {
         v
     }
+}
+
+/// 一条声明右值拿去解析时的样子：去两端空白、去尾部 `!important`。
+///
+/// `strip_important()` 以前只被 `display` / `visibility` / `text-decoration`
+/// 三条用到，其余属性都是拿 `split_decl()` 返回的整串值去比：`parse_color()`
+/// 认不出 `red !important`，`html_align::of_value()` 认不出 `center !important`，
+/// 字重那串比较也认不出 `bold !important`。结果是这几条声明被静默丢弃，
+/// 页面按继承值画，作者看不出自己的样式少了一条。
+///
+/// 而 `!important` 在真实样式表里遍地都是：各种 reset、WordPress 主题、老站点、
+/// 邮件模板、Bootstrap 的工具类。它本身不改变值，只影响层叠优先级——这个
+/// 浏览器没有层叠权重（按文档顺序后写覆盖），所以直接剥掉就是正确结果。
+///
+/// 只剥尾部那一个整体记号：`url(a!important)` 这种值里带 `!` 的保持原样，
+/// `! important`（`!` 与记号之间有空白）照 CSS 语法也是合法的，一并认。
+pub fn value(v: &[u8]) -> &[u8] {
+    strip_important(trim(v))
+}
+
+/// `font-weight` 的值是不是加粗。
+///
+/// 认 `bold`/`bolder`（与 HTML 的 `<b>`/`<strong>` 同一档）和 CSS 规范里
+/// 600–900 的数字档；500 及以下是常规字重，`normal` 明确取消加粗。
+/// `!important` 先剥掉：`.bold { font-weight: bold !important }` 是工具类
+/// 样式表里最常见的写法之一，以前它整条失效、正文不加粗。
+pub fn is_bold(v: &[u8]) -> bool {
+    let v = value(v);
+    eq_ci(v, b"bold")
+        || eq_ci(v, b"bolder")
+        || v == b"600"
+        || v == b"700"
+        || v == b"800"
+        || v == b"900"
+}
+
+/// `font-style` 的值是不是斜体（`italic` / `oblique`）。`normal` 与认不出的词
+/// 都返回 `false`——这条声明是赋值，`font-style: normal` 就是要取消外层的斜体。
+pub fn is_italic(v: &[u8]) -> bool {
+    let v = value(v);
+    eq_ci(v, b"italic") || eq_ci(v, b"oblique")
 }
 
 /// `display` 的值是不是 `none`。

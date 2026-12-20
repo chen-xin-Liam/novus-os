@@ -15,11 +15,17 @@
 //!
 //! 编译方式见 scripts/browser-display-selftest.sh。
 
+#[path = "../apps/src/html_align.rs"]
+mod html_align;
+#[path = "../apps/src/html_color.rs"]
+mod html_color;
+#[path = "../apps/src/html_css_color.rs"]
+mod html_css_color;
 #[path = "../apps/src/html_css_decl.rs"]
 mod html_css_decl;
 
-use html_css_decl::{display_none, display_value, is_none_value, split_decl,
-                    strip_comments_in_place};
+use html_css_decl::{display_none, display_value, is_bold, is_italic, is_none_value,
+                    split_decl, strip_comments_in_place, value};
 
 struct Runner {
     checks: u32,
@@ -183,6 +189,51 @@ fn main() {
     r.block_has("p{color:red;/* } note */font-weight:bold}", "font-weight", "bold");
     r.block_has(".a{/* 说明 */text-align:center}", "text-align", "center");
     r.block_has(".b{color:red;/* a; b */display:none}", "display", "none");
+
+    /* ---- 6. `!important`：右值统一剥掉再解析 ----
+     *
+     * 以前只有 display / visibility / text-decoration 三条会剥，其余属性拿
+     * `split_decl()` 的整串值去比：`color: red !important` 在 `parse_color()`
+     * 里认不出颜色名，`text-align: center !important` 在 `of_value()` 里落进
+     * UNSET，`font-weight: bold !important` 两串比较都不相等——整条声明被静默
+     * 丢掉，页面按继承值画。这里既钉剥法本身（`value()`），也钉它接上颜色、
+     * 对齐、字重三条解析之后的结果。 */
+    r.ok("value strips important", value(b"red !important") == b"red");
+    r.ok("value strips padded", value(b"  red  !IMPORTANT  ") == b"red");
+    r.ok("value strips no space", value(b"bold!important") == b"bold");
+    r.ok("value plain passthrough", value(b"red") == b"red");
+    r.ok("value bang space", value(b"red ! important") == b"red");
+    r.ok("value keeps typo", value(b"red !importantx") == b"red !importantx");
+    r.ok("value keeps url bang", value(b"url(a!important)") == b"url(a!important)");
+    r.ok("value lone important", value(b"!important") == b"");
+    r.ok("value empty", value(b"") == b"");
+
+    r.ok("bold", is_bold(b"bold"));
+    r.ok("bold important", is_bold(b"bold !important"));
+    r.ok("bolder IMPORTANT", is_bold(b"BOLDER !IMPORTANT"));
+    r.ok("700 important", is_bold(b"700 !important"));
+    r.ok("normal not bold", !is_bold(b"normal"));
+    r.ok("500 important not bold", !is_bold(b"500 !important"));
+    r.ok("boldx not bold", !is_bold(b"boldx"));
+    r.ok("empty not bold", !is_bold(b""));
+
+    r.ok("italic important", is_italic(b"italic !important"));
+    r.ok("oblique", is_italic(b"oblique"));
+    r.ok("normal not italic", !is_italic(b"normal"));
+    r.ok("italics not italic", !is_italic(b"italics"));
+
+    /* 颜色：带 `!important` 的值经 `value()` 之后必须还能解析出来。 */
+    r.ok("color red important", html_css_color::parse(value(b"red !important")) == Some(0xFF0000));
+    r.ok("color hex important", html_css_color::parse(value(b"#3366ff !important")) == Some(0x3366FF));
+    r.ok("color rgb important", html_css_color::parse(value(b"rgb(1,2,3) !important")) == Some(0x010203));
+    r.ok("color raw important refused",
+          html_css_color::parse(b"red !important").is_none());
+    r.ok("align center important",
+          html_align::of_value(value(b"center !important")) == html_align::CENTER);
+    r.ok("align justify important",
+          html_align::of_value(value(b"justify!important")) == html_align::JUSTIFY);
+    r.ok("align raw important unset",
+          html_align::of_value(b"center !important") == html_align::UNSET);
 
     println!("html_css_decl: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
