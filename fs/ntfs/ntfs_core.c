@@ -2014,6 +2014,69 @@ int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode) {
   return 0;
 }
 
+/* Free/total bytes of the volume.
+ *
+ * ext4 and NovusFS answer this from a counter in their superblock. NTFS has no
+ * such counter: the only record of what is free is $Bitmap, so the answer has
+ * to be counted. The file manager, `df` and every "is there room for this"
+ * question read it through `vfs_space_path()` -> `vfs_fs_t::statfs`, and this
+ * driver never set that hook, so an NTFS volume answered "space unknown" while
+ * a Windows machine on the same disk answered exactly. Counting the bitmap is
+ * what Windows itself does when `$Volume`'s free-cluster hint is stale.
+ *
+ * The tail of the last byte past `cluster_count` is not part of the volume
+ * (NTFS marks it in use so the allocator never hands it out) and is not
+ * counted here. A bitmap that cannot be read returns -1: reporting "0 free"
+ * would tell the user the disk is full, and a caller might delete files over
+ * a read error. */
+int ntfs_statfs(ntfs_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+                const char **fstype) {
+  UINT8  chunk[512];
+  UINT64 off = 0u;
+  UINT64 used = 0u;
+  UINT64 free_clusters;
+
+  if (fs == NULL || fs->mounted == 0u || fs->cluster_size == 0u ||
+      fs->cluster_count == 0u || fs->bmp_n_runs == 0u) {
+    return -1;
+  }
+  while (off < fs->cluster_count) {
+    UINT64 left = fs->cluster_count - off;
+    UINT32 want = (UINT32)((left + 7u) / 8u);
+    UINT32 lim;
+    UINT32 i;
+
+    if (want > (UINT32)sizeof(chunk)) {
+      want = (UINT32)sizeof(chunk);
+    }
+    if (ntf_run_read(fs, fs->bmp_runs, fs->bmp_n_runs, off / 8u, chunk,
+                     want) != 0) {
+      return -1;
+    }
+    lim = want * 8u;
+    if (lim > left) {
+      lim = (UINT32)left;
+    }
+    for (i = 0u; i < lim; i++) {
+      if (((chunk[i / 8u] >> (i % 8u)) & 1u) != 0u) {
+        used++;
+      }
+    }
+    off += lim;
+  }
+  free_clusters = fs->cluster_count - used;
+  if (total != NULL) {
+    *total = fs->cluster_count * (UINT64)fs->cluster_size;
+  }
+  if (free_bytes != NULL) {
+    *free_bytes = free_clusters * (UINT64)fs->cluster_size;
+  }
+  if (fstype != NULL) {
+    *fstype = "ntfs";
+  }
+  return 0;
+}
+
 int ntfs_sync(ntfs_fs_t *fs) {
   if (fs == NULL || fs->mounted == 0u) {
     return -1;

@@ -284,6 +284,12 @@ OPTIONAL_SHELL = (
     "ntfs-sparse-hole-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
+    # SYS_STATFS answered "unknown" for every NTFS volume: the driver never set
+    # vfs_fs_t::statfs, so `df` and the file manager's space line had no number
+    # while a Windows machine on the same disk had one. ntfs_statfs() now counts
+    # $Bitmap (NTFS keeps no free-cluster counter) and the test cross-checks it
+    # against its own byte-by-byte walk of the bitmap.
+    "ntfs-statfs-selftest.sh",
     # Freeing a record clears its IN_USE flag before returning its clusters:
     # the old order freed clusters first, so a failed final record write left
     # an in-use record naming clusters the bitmap had already handed out.

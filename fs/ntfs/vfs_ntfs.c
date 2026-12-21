@@ -60,6 +60,14 @@ static int v_sync(vfs_fs_t *fs) {
   return ntfs_sync((ntfs_fs_t *)fs->ctx);
 }
 
+/* The volume's size and free space. Without this hook `vfs_space_path()`
+ * answered "unknown" for every NTFS volume, so the file manager showed no
+ * room left and no caller could check before writing. */
+static int v_statfs(vfs_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                    const char **fstype) {
+  return ntfs_statfs((ntfs_fs_t *)fs->ctx, total, freeb, fstype);
+}
+
 /* open(O_TRUNC) has a hook here now. Without it the dispatch layer removed the
  * entry and created a fresh file instead (kernel/trap.c, sys_fs_open): the
  * name came back as a different record, a create that failed lost the file
@@ -95,6 +103,7 @@ void ntfs_vfs_init(struct vfs_fs *view, ntfs_fs_t *fs) {
   v->sync = v_sync;
   v->trunc = v_trunc;
   v->rename = v_rename;
+  v->statfs = v_statfs;
 }
 
 vfs_fs_t *ntfs_vfs(ntfs_fs_t *fs) {
