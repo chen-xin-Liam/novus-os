@@ -376,6 +376,7 @@ int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
   }
   out->type = type;
   out->non_resident = a[8];
+  out->flags = ntf_le16(a + 0x0C);
   if (a[8] == 0u) {
     UINT32 voff = ntf_le16(a + 0x14);
 
@@ -601,6 +602,43 @@ int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size) {
   return 0;
 }
 
+/* NTFS $DATA can name a stream whose bytes on the medium are *not* the file's
+ * bytes: attribute flag 0x0001 means LZNT1 (every 16 clusters form a
+ * compression unit, the last one padded, sparse units standing for zeroes),
+ * flag 0x4000 means EFS. This driver implements neither decoder, and until now
+ * it never looked at the flags at all: the runlist of a compressed file is a
+ * perfectly valid runlist, so `ntfs_data_read()` walked it and handed back the
+ * *encoded* bytes as file content. A compressed file therefore copied out
+ * looking complete and being garbage, an encrypted one exposed ciphertext as
+ * if it were text, and nothing in the log or the status line said so. A
+ * refusal is the only honest answer a driver without the decoder can give, and
+ * it is what the other unimplemented shapes (sparse NTFS writes, multi-record
+ * $INDEX_ALLOCATION) already do.
+ *
+ * Resident data is never encoded - LZNT1 is only chosen once the value has to
+ * live in clusters, and EFS data never fits in the record - so callers check
+ * this only on the non-resident path, and a record whose flag is set with the
+ * value still in the record keeps reading.
+ *
+ * Returns 1 when the stream is encoded (having logged once per cause), 0 when
+ * the bytes on the medium are the file's bytes. */
+static int ntf_data_encoded(UINT16 flags, UINT32 rec) {
+  static UINT32 reported;
+
+  if ((flags & (NTFS_ATTR_F_COMPRESSED | NTFS_ATTR_F_ENCRYPTED)) == 0u) {
+    return 0;
+  }
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] record ");
+    kputs_hex(rec);
+    kputs(((flags & NTFS_ATTR_F_ENCRYPTED) != 0u)
+              ? " is EFS-encrypted; this driver cannot decode it, refusing\n"
+              : " is LZNT1-compressed; this driver cannot decode it, refusing\n");
+  }
+  return 1;
+}
+
 int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
                    UINT32 len) {
   UINT8  rbuf[NTFS_RECORD_SIZE];
@@ -633,6 +671,9 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   size = ntf_le64(a + 0x30);
   if (off >= size) {
     return 0;
+  }
+  if (ntf_data_encoded(ntf_le16(a + 0x0C), rec) != 0) {
+    return -1;
   }
   if (off + len > size) {
     len = (UINT32)(size - off);
@@ -1377,6 +1418,13 @@ int ntfs_data_truncate(ntfs_fs_t *fs, UINT32 rec) {
   if (found == 0 || alen < NTFS_ATTR_HDR) {
     return -1;
   }
+  /* Emptying the stream writes a new runlist and new allocated size for units
+   * this driver cannot decode - the file would end up with a layout nothing
+   * matches, which is exactly the corruption the read path now refuses. */
+  if (recbuf[off_a + 8] != 0u &&
+      ntf_data_encoded(ntf_le16(recbuf + off_a + 0x0C), rec) != 0) {
+    return -1;
+  }
   if (recbuf[off_a + 8] == 0u) {
     /* Resident: the value is inside the record, so dropping it is a field
      * write. The bytes are zeroed too - they would otherwise sit in the
@@ -1450,6 +1498,13 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     return -1;
   }
   if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+    return -1;
+  }
+  /* Writing into an encoded stream would need the same decoder, and the write
+   * would land plain bytes where the volume expects an LZNT1 unit - a file
+   * that reads back as its own compressed soup. Refuse, as the read path does. */
+  if (at.non_resident != 0u && ntf_data_encoded(at.flags, rec) != 0) {
+    kfree(at.value);
     return -1;
   }
   if (!at.non_resident) {

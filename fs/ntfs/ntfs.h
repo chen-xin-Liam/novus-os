@@ -52,9 +52,18 @@ typedef struct {
   UINT8  sparse;
 } ntfs_run_t;
 
+/* Attribute flags ($DATA). The two that change what the bytes on the medium
+ * mean: 0x0001 marks an LZNT1-compressed stream (each 16-cluster unit is an
+ * LZNT1 stream, the last one possibly padded), 0x4000 marks an EFS-encrypted
+ * one. 0x8000 (sparse) is a layout hint this driver does honour. */
+#define NTFS_ATTR_F_COMPRESSED 0x0001u
+#define NTFS_ATTR_F_ENCRYPTED  0x4000u
+#define NTFS_ATTR_F_SPARSE     0x8000u
+
 typedef struct {
   UINT32 type;
   UINT8  non_resident;
+  UINT16 flags;      /* header bytes 0x0C..0x0D, see NTFS_ATTR_F_* */
   UINT8 *value;      /* resident value, or a runlist-decoded buffer */
   UINT32 value_len;
   UINT64 data_size;  /* non-resident */

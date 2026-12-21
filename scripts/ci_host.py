@@ -282,6 +282,15 @@ OPTIONAL_SHELL = (
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
+    # NTFS $DATA can name a stream whose bytes on the medium are not the file's
+    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. Neither
+    # decoder exists here, and the driver never read the flags at all - a
+    # compressed file's runlist is an ordinary runlist, so reading it returned
+    # the encoded bytes as content (a copy that looked complete and was
+    # garbage), and writing or emptying it rewrote a layout it cannot measure.
+    # All three now refuse with one capped log line naming the flag; sparse
+    # streams and resident values keep working.
+    "ntfs-compressed-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
     # SYS_STATFS answered "unknown" for every NTFS volume: the driver never set
