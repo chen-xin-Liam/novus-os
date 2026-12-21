@@ -576,6 +576,10 @@ zh = "已切换到深色主题"
 en = "Switched to the dark theme"
 
 [[string]]
+zh = "已切换到该应用"
+en = "Switched to the running app"
+
+[[string]]
 zh = "主题跟随时间（19:00 后深色）"
 en = "Theme follows the clock (dark after 19:00)"
 

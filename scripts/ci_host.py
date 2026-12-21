@@ -47,6 +47,14 @@ OPTIONAL_SHELL = (
     # off the image, duplicates and directory sources must be refused, and a
     # name past EXT4_NAME_MAX must be rejected instead of clamped to 255 bytes.
     "ext4-link-selftest.sh",
+    # The generated UI string table is binary-searched by UTF-8 bytes, so it
+    # has to stay sorted and every row has to be reachable. One hand-added row
+    # sat two places late, which made three English labels unfindable, and the
+    # hand-rewritten lookup used a closed range over size_t: a key below the
+    # first entry set hi = SIZE_MAX and read the table around index 2^63. The
+    # case checks the order, every key, that below-first keys come back
+    # unchanged, and the language gate in nd_lang.c.
+    "lang-dict-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
