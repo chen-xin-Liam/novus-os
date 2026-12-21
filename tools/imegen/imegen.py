@@ -8,6 +8,8 @@ Two jobs, one file:
                                 script (committed; the build never needs the
                                 host table again).
   imegen.py --gen               turn `pinyin.txt` into graphics/nd_ime_dict.c.
+  imegen.py --check             regenerate in memory and fail if the committed
+                                graphics/nd_ime_dict.c is stale or hand-edited.
 
 The shipped table is deliberately small: single-syllable input, at most a
 handful of candidates per syllable, ordered by the frequency column of the
@@ -17,6 +19,7 @@ keeps the embedded glyph set in the low thousands.
 Usage:
     python3 tools/imegen/imegen.py --extract
     python3 tools/imegen/imegen.py --gen
+    python3 tools/imegen/imegen.py --check
 """
 
 import bz2
@@ -106,7 +109,7 @@ def extract(table_path):
           f"{total_chars} slots)")
 
 
-def gen_c():
+def render_c():
     entries = []
     for line in open(PINYIN_TXT, encoding="utf-8"):
         line = line.strip()
@@ -164,6 +167,12 @@ def gen_c():
     out.append("")
     out.append(f"const UINT16 g_ime_count = {len(entries)}u;")
     out.append("")
+    # The notes above the parallel arrays are part of the output, not a manual
+    # edit: the previous version of this generator left them out, so running
+    # the documented `--gen` deleted them from the committed file.
+    out.append("/* These offsets are parallel to the sorted syllable index: entry i points")
+    out.append(" * into the NUL-separated pool at the start of syllable i. Binary search can")
+    out.append(" * compare strings in place without allocating or copying them. */")
     out.append("const UINT16 g_ime_off[] = {")
     out.append("    " + ", ".join(str(v) for v in offsets) + ",")
     out.append("};")
@@ -176,15 +185,53 @@ def gen_c():
     out.append("    " + ", ".join(str(v) for v in counts) + ",")
     out.append("};")
     out.append("")
+    out.append("/* Candidate codepoints are concatenated by syllable. For entry i, the")
+    out.append(" * contiguous range [g_ime_start[i], g_ime_start[i] + g_ime_len[i]) is its")
+    out.append(" * ordered result list, which the IME indexes directly for number selection. */")
     out.append("const UINT32 g_ime_cand[] = {")
     for i in range(0, len(flat), 8):
         out.append("    " + ", ".join(f"0x{c:04X}u" for c in flat[i:i + 8]) + ",")
     out.append("};")
     out.append("")
 
-    with open(OUT_C, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(out))
-    print(f"imegen: wrote {OUT_C} ({len(entries)} syllables, {len(flat)} chars)")
+    return "\n".join(out), len(entries), len(flat)
+
+
+def gen_c():
+    text, n_syl, n_chars = render_c()
+    with open(OUT_C, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    print(f"imegen: wrote {OUT_C} ({n_syl} syllables, {n_chars} chars)")
+
+
+def check_c():
+    """Regenerate in memory and compare with the committed file.
+
+    Without this the only way to notice a stale or hand-edited table was to
+    run --gen and read the diff, which also rewrites the file.
+    """
+    want, n_syl, n_chars = render_c()
+    try:
+        with open(OUT_C, encoding="utf-8", newline="") as fh:
+            have = fh.read()
+    except OSError as exc:
+        sys.exit(f"imegen: cannot read {OUT_C}: {exc}")
+
+    if have.replace("\r\n", "\n") == want:
+        print(f"imegen: {OUT_C} is current ({n_syl} syllables, {n_chars} chars)")
+        return
+
+    have_l = have.replace("\r\n", "\n").splitlines()
+    want_l = want.splitlines()
+    for i in range(max(len(have_l), len(want_l))):
+        got = have_l[i] if i < len(have_l) else "<eof>"
+        exp = want_l[i] if i < len(want_l) else "<eof>"
+        if got != exp:
+            sys.exit(f"imegen: {OUT_C} is stale at line {i + 1}\n"
+                     f"  on disk: {got[:100]}\n"
+                     f"  from pinyin.txt: {exp[:100]}\n"
+                     f"run: python3 tools/imegen/imegen.py --gen")
+    sys.exit(f"imegen: {OUT_C} differs from pinyin.txt")
 
 
 def main():
@@ -195,6 +242,8 @@ def main():
         extract(table)
     elif len(sys.argv) >= 2 and sys.argv[1] == "--gen":
         gen_c()
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--check":
+        check_c()
     else:
         sys.exit(__doc__)
 

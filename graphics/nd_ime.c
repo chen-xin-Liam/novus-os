@@ -56,7 +56,17 @@ static UINT32 lookup(const char *py, UINT32 *out) {
       UINT32 n = g_ime_len[mid];
       UINT32 i;
 
-      for (i = 0; i < n && i < ND_IME_CANDS; i++) {
+      /* The dictionary is generated, and the caller's candidate array is
+       * exactly ND_IME_CANDS long: refresh() stores this count in g_ime.n and
+       * both the number keys and draw_popup() walk it. imegen.py caps a
+       * syllable at MAX_CANDIDATES = ND_IME_CANDS and
+       * scripts/ime-dict-selftest.c asserts it on the shipped table, but a
+       * stale generated file must not be able to turn into an out-of-bounds
+       * read of g_ime.cand[], so clamp here as well. */
+      if (n > ND_IME_CANDS) {
+        n = ND_IME_CANDS;
+      }
+      for (i = 0; i < n; i++) {
         out[i] = g_ime_cand[g_ime_start[mid] + i];
       }
       return n;

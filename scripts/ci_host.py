@@ -55,6 +55,14 @@ OPTIONAL_SHELL = (
     # case checks the order, every key, that below-first keys come back
     # unchanged, and the language gate in nd_lang.c.
     "lang-dict-selftest.sh",
+    # The pinyin table is generated too, and nothing compared the generator
+    # with its output: running the documented --gen deleted two hand-written
+    # comment blocks. imegen --check now regenerates in memory and diffs, and
+    # the C case asserts what nd_ime.c's two binary searches need: sorted
+    # syllables, offsets that index the pool per syllable, contiguous
+    # candidate runs, 1..6 candidates per syllable, BMP CJK candidates, and
+    # every prefix of every syllable accepted (else the word is untypeable).
+    "ime-dict-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
