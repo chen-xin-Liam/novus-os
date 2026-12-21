@@ -163,12 +163,24 @@ class BuildRootTest(unittest.TestCase):
 class CaseCommandTest(unittest.TestCase):
     def test_the_case_still_sees_its_own_name(self):
         # The wrapper must not become $0 for the case: several suites compute
-        # ROOT from $(dirname "$0").
+        # ROOT from $(dirname "$0"). The script is handed back to the same
+        # shell rather than exec'd as a file (see case_command), so $0 is still
+        # `scripts/x.sh` inside it.
         argv = hostbash.case_command("/c/novusb", ["/usr/bin/bash", "scripts/x.sh"])
         self.assertEqual(argv[:2], ["/usr/bin/bash", "-c"])
         self.assertEqual(argv[3], "novus-host-case")
         self.assertEqual(argv[4], "/c/novusb")
-        self.assertEqual(argv[5:], ["scripts/x.sh"])
+        self.assertEqual(argv[5:], ["/usr/bin/bash", "scripts/x.sh"])
+
+    def test_the_script_is_fed_to_the_shell_not_exec_d(self):
+        # exec'ing the file needs the POSIX execute bit; a 0644 checkout made
+        # on a mode-less filesystem answers 126 and the case fails with an
+        # empty log. Keeping the shell in argv means `bash scripts/x.sh`, which
+        # only needs read access - the same thing MSYS does either way, so the
+        # suite behaves the same on Windows and on Linux.
+        argv = hostbash.case_command("/c/novusb", ["/usr/bin/bash", "scripts/x.sh"])
+        self.assertIn('exec "$@"', argv[2])
+        self.assertEqual(argv[5], argv[0])
 
     def test_the_cd_runs_before_the_case(self):
         argv = hostbash.case_command("/c/novusb", ["/usr/bin/bash", "scripts/x.sh"])

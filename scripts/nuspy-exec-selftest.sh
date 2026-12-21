@@ -126,7 +126,12 @@ esac
 OUT_DIR="${TMPDIR:-/tmp}/novus-nuspy-exec"
 mkdir -p "$OUT_DIR"
 
-"$RUSTC" -O -A warnings scripts/nuspy-exec-selftest.rs -o "$OUT_DIR/gen"
+# --edition 2021, unlike the parse case: the module tree now comes in through
+# apps/src/py/mod.rs (instead of six hand-written `#[path]` children), so it
+# also pulls in ffi.rs, whose `use core::ffi::c_void;` only resolves from the
+# 2018+ extern prelude. Under the 2015 default rustc answers
+# "cannot find `core` in the crate root".
+"$RUSTC" -O -A warnings --edition 2021 scripts/nuspy-exec-selftest.rs -o "$OUT_DIR/gen"
 
 # The host runner links the very same C sources the kernel image compiles.
 "$CC" -O1 -w -I apps/src/py scripts/nuspy_vm_host.c \

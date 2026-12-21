@@ -8,21 +8,18 @@
 //! （flat blob：bc_len u32 + nnames u16 + nvarnames u16 + pad u16 + 字节码）。
 
 /* The shipped tree is `crate::py::*`; keep the same shape here so the files
- * compile unmodified (they name their siblings by absolute crate paths). */
-pub mod py {
-    #[path = "../../apps/src/py/arena.rs"]
-    pub mod arena;
-    #[path = "../../apps/src/py/bc.rs"]
-    pub mod bc;
-    #[path = "../../apps/src/py/ast.rs"]
-    pub mod ast;
-    #[path = "../../apps/src/py/lexer.rs"]
-    pub mod lexer;
-    #[path = "../../apps/src/py/parser.rs"]
-    pub mod parser;
-    #[path = "../../apps/src/py/compiler.rs"]
-    pub mod compiler;
-}
+ * compile unmodified (they name their siblings by absolute crate paths).
+ *
+ * Declared as one out-of-line module instead of an inline `mod py { ... }`
+ * with a `#[path]` per child: rustc prefixes a `#[path]` inside an inline
+ * module with `<dir of this file>/<module name>/`, so the per-child form
+ * resolved to `scripts/py/../../apps/src/py/<child>.rs` and only worked where the
+ * OS normalises `..` through a directory that need not exist (Windows does,
+ * Linux does not - there the whole file failed to load). One `#[path]` on an
+ * out-of-line module resolves against this file's own directory on both, and
+ * apps/src/py/mod.rs already lists the same children. */
+#[path = "../apps/src/py/mod.rs"]
+pub mod py;
 
 use py::ast::{TupleNode, AssignNode, IfNode, WhileNode, ForNode, FunctionDefNode, StrNode};
 use py::compiler::Compiler;

@@ -122,15 +122,20 @@ static void ntp_use_fallback(void) {
 static INT64 ntp_to_unix_ns(UINT64 t) {
   UINT64 sec = t >> 32;
   UINT64 frac = (UINT32)t;
-  INT64  unix = (INT64)sec - (INT64)NTP_EPOCH_DIFF;
+  /* Not `unix`: glibc's <unistd.h> spells the non-POSIX feature macro
+   * `unix` as an object-like macro (unix = 1), so a local of that name
+   * turns into `INT64 1 = ...` and the host build of this file - the
+   * net-ntp and time host cases compile it directly - dies on
+   * "expected identifier or '(' before numeric constant". */
+  INT64  unix_ns = (INT64)sec - (INT64)NTP_EPOCH_DIFF;
 
-  if (unix < CLOCK_EPOCH_MIN_SEC) {
-    unix += 4294967296LL;
+  if (unix_ns < CLOCK_EPOCH_MIN_SEC) {
+    unix_ns += 4294967296LL;
   }
-  if (unix < CLOCK_EPOCH_MIN_SEC || unix > CLOCK_EPOCH_MAX_SEC) {
+  if (unix_ns < CLOCK_EPOCH_MIN_SEC || unix_ns > CLOCK_EPOCH_MAX_SEC) {
     return -1;
   }
-  return unix * 1000000000LL + (INT64)((frac * 1000000000ULL) >> 32);
+  return unix_ns * 1000000000LL + (INT64)((frac * 1000000000ULL) >> 32);
 }
 
 static int ntp_send_now(void) {

@@ -185,10 +185,16 @@ int main(void) {
     .block_size = BLKDEV_SECTOR_SIZE,
   };
   char   chain[VFS_PATH_MAX];
-  char   victim[VFS_PATH_MAX + 8u];
-  char   longer[VFS_PATH_MAX + 8u];
-  char   fresh[VFS_PATH_MAX + 8u];
-  char   toobig[VFS_PATH_MAX + 32u];
+  /* Enough slack for every "%s..." build below to be provably in bounds: gcc
+   * has to assume `chain` holds VFS_PATH_MAX - 1 characters, so
+   * "%s/victim.tmp" is 255 + 11 = 266 bytes, "%sX" over `victim` 273, and so
+   * on. One byte of slack raised -Werror=format-truncation on Linux (the
+   * Windows build never sees it); 16 on the source and 32/64 on the derived
+   * buffers leaves no room for argument. */
+  char   victim[VFS_PATH_MAX + 16u];
+  char   longer[VFS_PATH_MAX + 32u];
+  char   fresh[VFS_PATH_MAX + 16u];
+  char   toobig[VFS_PATH_MAX + 64u];
   UINT32 ino;
   int    ok = 0;
 

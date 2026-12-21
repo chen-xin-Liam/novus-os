@@ -257,8 +257,15 @@ def case_command(root: str, argv: list, ) -> list:
     case's own `ROOT="$(cd "$(dirname "$0")/.." && pwd)"` stays ASCII.
     """
     shell, *rest = argv
+    # Re-run the script *through* the shell instead of exec'ing the file, so
+    # the case does not need the POSIX execute bit: a checkout made on a
+    # filesystem without modes (or a clone whose index says 100644) leaves
+    # scripts/*.sh at 0644, and `exec scripts/x.sh` then answers 126 and the
+    # case reads as a failure with no log. MSYS hides this - it execs a
+    # script by its shebang regardless of the mode - so the whole suite was
+    # green on Windows and six cases died the first time it ran on Linux.
     return [shell, "-c", 'cd "$1" || exit 1; shift; exec "$@"',
-            "novus-host-case", str(root), *rest]
+            "novus-host-case", str(root), shell, *rest]
 
 
 def spawn(root: str, argv: list) -> tuple:
