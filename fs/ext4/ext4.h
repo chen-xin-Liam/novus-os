@@ -108,13 +108,6 @@
 
 /* ---- in-memory structures --------------------------------------------- */
 
-/* One mapped run of blocks. */
-typedef struct {
-  UINT64 block; /* first physical block */
-  UINT32 len;   /* number of blocks */
-  UINT8  uninit;/* 1 = unwritten (a hole that was never written) */
-} ext4_extent_t;
-
 /* One inode, as the driver caches it. The raw i_block array is kept so
  * the extent tree can be walked again without another inode read. */
 typedef struct {

@@ -192,8 +192,14 @@ static UINT32 blockmap_lblk_path(const ext4_fs_t *fs, UINT32 lblk,
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
  * error. */
-int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
-                    UINT32 lblk, UINT64 *phys) {
+/* The walk behind ext4_map_block(). `unwritten` may be NULL; when it is given
+ * it is set to 1 if the run that covers `lblk` carries the unwritten marker in
+ * its length (ee_len > 0x8000): the blocks belong to the file, but their
+ * contents are whatever the medium held before the file reserved them. Readers
+ * must treat such a block as zeros and writers must not put data there without
+ * converting the extent first. */
+static int map_walk(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                    UINT32 lblk, UINT64 *phys, int *unwritten) {
   /* The walk starts in the inode's own 60 bytes and continues in a whole
    * block for every index step. Copying a child into a 60-byte buffer used to
    * truncate a leaf to its first four extents, so the fifth run of a promoted
@@ -207,6 +213,9 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
   UINT32       want_depth = 0xFFFFFFFFu; /* the root states its own depth */
 
   *phys = 0;
+  if (unwritten != NULL) {
+    *unwritten = 0;
+  }
   /* An inode that owns blocks but carries no extent header is a classic block
    * map (the ext2/ext3 layout). Reading one used to stop here with -1, so such
    * a file could be stat'ed and - since the last batch - deleted, but never
@@ -247,15 +256,20 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
         UINT32 first = ext4_rd32(e);
         UINT32 len = ext4_rd16(e + 4);
         UINT64 start;
+        int    un = 0;
 
         if (len > 32768u) {
           len = len & 0x7FFFu; /* the high bit marks an unwritten extent */
+          un = 1;
         }
         if (lblk < first || lblk >= first + len) {
           continue;
         }
         start = ((UINT64)ext4_rd16(e + 6) << 32) | ext4_rd32(e + 8);
         *phys = start + (lblk - first);
+        if (unwritten != NULL) {
+          *unwritten = un;
+        }
         return 1;
       }
       return 0; /* a hole */
@@ -295,6 +309,16 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
       }
     }
   }
+}
+
+/* Where a logical block lives. An unwritten run answers 1 with its physical
+ * block, exactly as before: callers that walk the map itself (directories, the
+ * rollback collector, the tests) want the location, not a verdict on its
+ * contents. ext4_read()/ext4_write() use map_walk() directly so they can also
+ * ask whether the run is unwritten. */
+int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                    UINT32 lblk, UINT64 *phys) {
+  return map_walk(fs, ino, in, lblk, phys, NULL);
 }
 
 /* Insert one extent into a leaf node, keeping the order by logical
@@ -1382,17 +1406,23 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
     UINT32 within = (UINT32)(pos % fs->block_size);
     UINT32 n = fs->block_size - within;
     UINT64 phys = 0;
+    int    unwritten = 0;
     int    rc;
 
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
+    rc = map_walk(fs, ino, &in, lblk, &phys, &unwritten);
     if (rc < 0) {
       return -1;
     }
-    if (rc == 0) {
-      memset(dst + done, 0, n); /* a hole reads as zeros */
+    if (rc == 0 || unwritten != 0) {
+      /* A hole reads as zeros. So does a block of an unwritten extent: the
+       * run is allocated, but its bytes are whatever the medium held before
+       * the file reserved it - a freed file's contents, or another file's
+       * data after a resize. ext4 promises zeros there, and handing the stale
+       * bytes back would be a quiet data leak, not just a wrong read. */
+      memset(dst + done, 0, n);
     } else {
       if (ext4_blk_read(fs, phys, g_blk) != 0) {
         return -1;
@@ -1468,12 +1498,25 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     UINT64 phys = 0;
     int    rc;
     int    fresh_here = 0;
+    int    unwritten = 0;
 
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
+    rc = map_walk(fs, ino, &in, lblk, &phys, &unwritten);
     if (rc < 0) {
+      goto partial;
+    }
+    if (unwritten != 0) {
+      /* The block exists but the extent still says its contents are
+       * undefined. Writing it means converting the run: split it into the
+       * unwritten prefix, this one initialised block and the unwritten rest,
+       * zero-fill the neighbours that were never written, and clear the flag -
+       * tree surgery this driver does not have. Refusing is the honest answer:
+       * before this check the bytes went to the medium and the extent stayed
+       * unwritten, so every other ext4 reader (this one included) kept
+       * reading zeros while the file looked updated here. */
+      kputs("[EXT4] write into an unwritten extent is not supported; refused\n");
       goto partial;
     }
     if (rc == 0) {

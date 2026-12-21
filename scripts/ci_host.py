@@ -250,6 +250,16 @@ OPTIONAL_SHELL = (
     # alloc or free in the group accepts, and an inode table block that moved
     # under a -1 contradicts "the file did not change".
     "ext4-partial-meta-selftest.sh",
+    # An extent with ee_len bit 15 set is preallocated: the blocks exist but
+    # their contents are undefined, and every ext4 reader must see zeros. This
+    # driver masked the bit off and mapped the blocks as data, so a read handed
+    # back whatever the medium still held (a freed file's contents, another
+    # file's data after a resize) with no error anywhere. The read now answers
+    # zeros, a write into such a run is refused by name instead of silently
+    # writing bytes that no other ext4 reader would ever see, and
+    # ext4_map_block() still reports the physical block so directory walks and
+    # the rollback collector keep working.
+    "ext4-unwritten-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
