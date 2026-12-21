@@ -63,6 +63,15 @@ OPTIONAL_SHELL = (
     # candidate runs, 1..6 candidates per syllable, BMP CJK candidates, and
     # every prefix of every syllable accepted (else the word is untypeable).
     "ime-dict-selftest.sh",
+    # A progressive JPEG names the coefficient band its scan carries in Ss/Se,
+    # and the decoder indexed its 64-entry zig-zag table and its per-block
+    # coefficient slot with those bytes unchecked. A frame with Se=200 walked
+    # 136 bytes past the table, used the byte it found there as the coefficient
+    # number and stored coefficients past the end of a one-block buffer while
+    # reporting success. The case builds that frame, puts a 0xAB panel behind
+    # every allocation (judged on release, before the decoder frees it), and
+    # keeps a legal progressive scan and a baseline frame working.
+    "jpeg-sos-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",

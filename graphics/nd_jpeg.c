@@ -572,6 +572,33 @@ static int jp_parse_sos(jp_dec_t *d, UINT32 sos_pos) {
   d->se = d->p[sos_pos + 6 + ns * 2];
   d->ah = d->p[sos_pos + 7 + ns * 2] >> 4;
   d->al = d->p[sos_pos + 7 + ns * 2] & 15;
+  if (d->progressive != 0) {
+    /* Ss/Se name a band of the 64 coefficients one block holds and Ah/Al the
+     * bit plane of a successive approximation, and every one of them is used
+     * as an index: jp_nat[] is walked from Ss to Se, and the coefficient it
+     * answers with is stored in a 64-entry block slot. Nothing checked them,
+     * so a file that says Se=200 walked jp_nat[] 136 bytes past its 64
+     * entries, took whatever byte lives there (77 in one build) as the
+     * coefficient number and stored 27 bytes beyond a one-block coefficient
+     * buffer - while nd_jpeg_decode() still answered "decoded". The limits are
+     * hard: 0..63 for the band, and 13 for the approximation bits, because a
+     * coefficient is a 16-bit short and bit 15 is the last one left to refine. */
+    if (d->ss > d->se || d->se > 63) {
+      return -1;
+    }
+    if (d->ah > 13 || d->al > 13) {
+      return -1;
+    }
+  } else {
+    /* A sequential scan carries whole blocks and the header field is the fixed
+     * 0/63 pair. Files in the wild write other values there and they decode
+     * correctly because nothing reads the field - normalise instead of
+     * rejecting, so a sloppy encoder's file still opens. */
+    d->ss = 0;
+    d->se = 63;
+    d->ah = 0;
+    d->al = 0;
+  }
   d->ns = ns;
   return 0;
 }
