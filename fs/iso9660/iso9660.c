@@ -8,9 +8,18 @@
  * must not flood the serial log. */
 static UINT32 iso_reported;
 
+/* One line per boot per geometry problem: a refused volume is asked about from
+ * several call sites (the mount table probe, the file manager, the installer),
+ * and each of them must not print its own copy. */
+static UINT32 iso_geom_reported;
+
 static UINT32 le32(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
          ((UINT32)p[3] << 24);
+}
+
+static UINT32 le16(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8);
 }
 
 /* Rock Ridge ("SP"/"NM") support lives further down; mount() needs the first
@@ -63,9 +72,13 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   UINT32 prim_lba = 0;
   UINT32 prim_size = 0;
   UINT32 prim_vol = 0;
+  UINT32 prim_lbs = 0;
   UINT32 jol_lba = 0;
   UINT32 jol_size = 0;
   UINT32 jol_vol = 0;
+  UINT32 jol_lbs = 0;
+  UINT32 lbs;
+  UINT32 cap_blocks;
   UINT32 lba;
   /* The chosen descriptor's root directory record, kept for the SUSP check:
    * the "SP" entry that turns "NM" into a name lives in this one record. */
@@ -78,11 +91,11 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
   fs->spb = blkdev_sectors_per_block(dev);
-  /* Every extent is addressed in 2048-byte logical sectors, and
-   * dev_read_bytes() rounds a byte offset down to a device block with a
-   * bit mask - which is only "round down" when the block is a power of two
-   * number of 512-byte sectors. A three-sector block would silently read a
-   * block that is not the one holding the bytes asked for. */
+
+  /* dev_read_bytes() rounds a byte offset down to a device block with a bit
+   * mask - which is only "round down" when the block is a power of two number
+   * of 512-byte sectors. A three-sector block would silently read a block that
+   * is not the one holding the bytes asked for. */
   if (fs->spb == 0u || (fs->spb & (fs->spb - 1u)) != 0u ||
       fs->spb > BLKDEV_BLOCK_MAX / 512u) {
     kputs("[ISO9660] device block size is not a power-of-two multiple of 512\n");
@@ -99,10 +112,12 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
     if (vd[0] == 1u && prim_lba == 0u) {
       prim_lba = le32(vd + 158);
       prim_size = le32(vd + 166);
-      /* Volume Space Size (ECMA-119 8.4.8) is the whole volume in 2048-byte
-       * logical blocks, both-endian at 80/84. The low copy is the one every
-       * reader uses. */
+      /* Volume Space Size (ECMA-119 8.4.8) is the whole volume in this
+       * volume's own logical blocks, both-endian at 80/84. The low copy is the
+       * one every reader uses. */
       prim_vol = le32(vd + 80);
+      /* Logical Block Size (ECMA-119 8.4.3): both-endian 16-bit at 128/130. */
+      prim_lbs = le16(vd + 128);
       root_rec_len = vd[156];
       if (root_rec_len > sizeof(root_rec)) {
         root_rec_len = sizeof(root_rec);
@@ -114,6 +129,7 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
       jol_lba = le32(vd + 158);
       jol_size = le32(vd + 166);
       jol_vol = le32(vd + 80);
+      jol_lbs = le16(vd + 128);
     }
   }
   if (jol_lba != 0u) {
@@ -124,12 +140,69 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
      * Joliet tree differs from the primary one (a rebuilt or a mixed image)
      * would otherwise report the other tree's volume size. */
     fs->vol_blocks = jol_vol;
+    lbs = jol_lbs;
   } else if (prim_lba != 0u) {
     fs->root_lba = prim_lba;
     fs->root_size = prim_size;
     fs->vol_blocks = prim_vol;
+    lbs = prim_lbs;
   } else {
     return -1;
+  }
+  /* Logical Block Size (ECMA-119 8.4.3, both-endian 16-bit at 128/130): the
+   * unit every extent number and Volume Space Size on the disc counts in. This
+   * reader addresses the medium in 2048-byte sectors and finds the descriptor
+   * set at byte 32768, so a volume mastered with 512- or 1024-byte logical
+   * blocks puts its descriptors somewhere else entirely - reading it as if the
+   * unit were always 2048 returned the wrong bytes for every file on the disc
+   * while the mount reported success. Such a volume is refused, once, with the
+   * size it asked for. Zero is not a legal size but is what an image whose
+   * descriptor never filled the field in carries; it is taken as 2048 so such
+   * an image still opens. */
+  if (lbs != 0u && lbs != ISO9660_SECTOR) {
+    if (iso_geom_reported < 1u) {
+      iso_geom_reported++;
+      kputs("[ISO9660] unsupported logical block size ");
+      kputs_hex(lbs);
+      kputs("; this reader only addresses 2048-byte blocks\n");
+    }
+    return -1;
+  }
+  /* How many of this volume's blocks the medium actually holds: sector_count is
+   * in 512-byte units. A descriptor is free to state any Volume Space Size - a
+   * truncated download keeps the mastering tool's number - and `df` answering
+   * with it hands the reader a capacity the disc does not have. */
+  cap_blocks = (dev->sector_count != 0u)
+                   ? (UINT32)((dev->sector_count * 512u) / ISO9660_SECTOR)
+                   : 0u;
+  if (cap_blocks != 0u && fs->vol_blocks > cap_blocks) {
+    if (iso_geom_reported < 1u) {
+      iso_geom_reported++;
+      kputs("[ISO9660] volume declares ");
+      kputs_hex(fs->vol_blocks);
+      kputs(" blocks but the medium holds ");
+      kputs_hex(cap_blocks);
+      kputs("; reporting the medium\n");
+    }
+    fs->vol_blocks = cap_blocks;
+  }
+  /* The root directory has to be on the medium. A descriptor pointing outside
+   * it produced a mount that answered, then returned I/O errors for every
+   * lookup; refusing here says what is wrong once, at the place it is wrong. */
+  if (cap_blocks != 0u) {
+    UINT32 root_blocks =
+        (fs->root_size + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+
+    if (root_blocks == 0u) {
+      root_blocks = 1u;
+    }
+    if (fs->root_lba >= cap_blocks || root_blocks > cap_blocks - fs->root_lba) {
+      if (iso_geom_reported < 1u) {
+        iso_geom_reported++;
+        kputs("[ISO9660] root directory extent lies outside the medium\n");
+      }
+      return -1;
+    }
   }
   /* Rock Ridge names only matter when Joliet did not already answer with the
    * real ones; on a disc carrying both, the two agree and Joliet is already
@@ -457,7 +530,8 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   }
   mark = fs->used_nodes;
   lba = fs->nodes[dir].ext_lba[0];
-  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) /
+          ISO9660_SECTOR;
   if (total == 0u) {
     total = 1u;
   }
@@ -723,3 +797,6 @@ INT64 iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
   }
   return (INT64)done;
 }
+
+
+

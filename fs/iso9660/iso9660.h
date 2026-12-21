@@ -46,7 +46,8 @@ typedef struct iso9660_fs {
   /* Volume Space Size of the descriptor the mount actually used, in 2048-byte
    * logical blocks. It is the only size a pressed disc carries - there is no
    * allocation table to count - so it is what `df` has to answer with. 0 when
-   * the descriptor never filled the field in. */
+   * the descriptor never filled the field in; clamped to what the medium can
+   * hold by iso9660_mount(). */
   UINT32    vol_blocks;
   UINT8     joliet;
   UINT8     rr;      /* SUSP/Rock Ridge "SP" seen: read names from "NM" */

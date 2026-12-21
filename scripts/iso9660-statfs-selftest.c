@@ -23,7 +23,16 @@
  *   4. a descriptor with Volume Space Size 0 answers -1 rather than "0 bytes
  *      total", which would read as an empty disc;
  *   5. an unmounted volume answers -1;
- *   6. the arithmetic is in 2048-byte logical blocks, not device sectors.
+ *   6. the arithmetic is in 2048-byte logical blocks, not device sectors;
+ *   7. a volume whose descriptor claims more blocks than the medium holds
+ *      reports the medium, never the claim (a truncated download keeps the
+ *      mastering tool's number);
+ *   8. a root directory record that is not on the medium refuses the mount,
+ *      including one that starts inside and runs past the end - the old code
+ *      mounted and then failed every lookup with a generic I/O error;
+ *   9. a logical block size this reader cannot address (512, 1024, 4096) is
+ *      refused instead of being read as if a block were 2048 bytes, while an
+ *      empty field (what a sloppy mastering tool writes) still opens.
  *
  * Build/run: scripts/iso9660-statfs-selftest.sh */
 #include <stdio.h>
@@ -33,6 +42,7 @@
 
 #define SEC_BYTES 512u
 #define IMG_SECTORS 128u /* 64 KiB: enough for descriptors plus a root dir */
+#define IMG_BLOCKS (IMG_SECTORS * SEC_BYTES / 2048u)  /* 32 logical blocks */
 #define BLK 2048u
 #define LBA(x) ((x) * BLK)
 
@@ -86,6 +96,16 @@ int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
 
 /* ---- image builder ---------------------------------------------------- */
 
+static void put16le(UINT8 *p, UINT32 v) {
+  p[0] = (UINT8)v;
+  p[1] = (UINT8)(v >> 8);
+}
+
+static void put16be(UINT8 *p, UINT32 v) {
+  p[0] = (UINT8)(v >> 8);
+  p[1] = (UINT8)v;
+}
+
 static void put32le(UINT8 *p, UINT32 v) {
   p[0] = (UINT8)v;
   p[1] = (UINT8)(v >> 8);
@@ -103,8 +123,9 @@ static void put32be(UINT8 *p, UINT32 v) {
 /* One descriptor sector. `type` is 1 (primary) or 2 (Joliet); `vol_blocks` is
  * what the volume claims, `root_lba`/`root_size` describe the root directory,
  * both stored the both-endian way ECMA-119 asks for. */
-static void build_descriptor(UINT32 lba, int type, UINT32 vol_blocks,
-                             UINT32 root_lba, UINT32 root_size) {
+static void build_descriptor_ex(UINT32 lba, int type, UINT32 vol_blocks,
+                                UINT32 root_lba, UINT32 root_size,
+                                UINT32 lbs) {
   UINT8 *vd = image + LBA(lba);
 
   memset(vd, 0, BLK);
@@ -116,6 +137,9 @@ static void build_descriptor(UINT32 lba, int type, UINT32 vol_blocks,
   }
   put32le(vd + 80, vol_blocks);
   put32be(vd + 84, vol_blocks);
+  /* Logical Block Size, both-endian at 128/130 (ECMA-119 8.4.3). */
+  put16le(vd + 128, lbs);
+  put16be(vd + 130, lbs);
   /* Root directory record: length 34, extent at +2, size at +10. */
   vd[156] = 34;
   vd[157] = 0;
@@ -129,6 +153,11 @@ static void build_descriptor(UINT32 lba, int type, UINT32 vol_blocks,
   vd[186] = 1;
   vd[188] = 1; /* identifier length: one 0x00 byte ("this directory") */
   vd[189] = 0x00;
+}
+
+static void build_descriptor(UINT32 lba, int type, UINT32 vol_blocks,
+                             UINT32 root_lba, UINT32 root_size) {
+  build_descriptor_ex(lba, type, vol_blocks, root_lba, root_size, BLK);
 }
 
 static void build_terminator(UINT32 lba) {
@@ -165,10 +194,20 @@ static void build_primary(UINT32 vol_blocks) {
   build_root(20u);
 }
 
+/* A primary descriptor with a chosen root extent and logical block size: the
+ * two fields this batch started checking. */
+static void build_primary_ex(UINT32 vol_blocks, UINT32 root_lba,
+                             UINT32 root_size, UINT32 lbs) {
+  memset(image, 0, sizeof(image));
+  build_descriptor_ex(16u, 1, vol_blocks, root_lba, root_size, lbs);
+  build_terminator(17u);
+  build_root(root_lba < IMG_BLOCKS ? root_lba : 20u);
+}
+
 static void build_joliet(void) {
   memset(image, 0, sizeof(image));
-  build_descriptor(16u, 1, 3000u, 20u, BLK);  /* primary: 3000 blocks */
-  build_descriptor(17u, 2, 5000u, 21u, BLK);  /* Joliet:  5000 blocks */
+  build_descriptor(16u, 1, 20u, 20u, BLK);   /* primary: 20 blocks */
+  build_descriptor(17u, 2, 30u, 21u, BLK);   /* Joliet:  30 blocks */
   build_terminator(18u);
   build_root(20u);
   build_root(21u);
@@ -188,13 +227,13 @@ int main(void) {
   dev.flags = BLKDEV_FLAG_READONLY;
 
   /* ---- 1. a plain primary-volume disc ------------------------------- */
-  build_primary(3000u);
+  build_primary(24u);
   memset(&fs, 0, sizeof(fs));
   CHECK(iso9660_mount(&fs, &dev) == 0);
-  CHECK(fs.vol_blocks == 3000u);
+  CHECK(fs.vol_blocks == 24u);
   CHECK(iso9660_statfs(&fs, &total, &freeb, &type) == 0);
   /* The size field counts 2048-byte logical blocks, not 512-byte sectors. */
-  CHECK(total == 3000ULL * BLK);
+  CHECK(total == 24ULL * BLK);
   CHECK(freeb == 0u);
   CHECK(type != NULL && strcmp(type, "ISO9660") == 0);
 
@@ -206,14 +245,14 @@ int main(void) {
   freeb = 1u;
   type = NULL;
   CHECK(vfs_statfs(&view, &total, &freeb, &type) == 0);
-  CHECK(total == 3000ULL * BLK);
+  CHECK(total == 24ULL * BLK);
   CHECK(freeb == 0u);
   CHECK(type != NULL && strcmp(type, "ISO9660") == 0);
 
   /* ---- 3. out-parameters are optional -------------------------------- */
   CHECK(vfs_statfs(&view, NULL, NULL, NULL) == 0);
   total = 0u;
-  CHECK(vfs_statfs(&view, &total, NULL, NULL) == 0 && total == 3000ULL * BLK);
+  CHECK(vfs_statfs(&view, &total, NULL, NULL) == 0 && total == 24ULL * BLK);
   freeb = 1u;
   CHECK(vfs_statfs(&view, NULL, &freeb, NULL) == 0 && freeb == 0u);
 
@@ -226,7 +265,7 @@ int main(void) {
   total = 0u;
   CHECK(view.statfs != NULL);
   CHECK(vfs_statfs(&view, &total, NULL, NULL) == 0);
-  CHECK(total == 5000ULL * BLK); /* Joliet's, not the primary's 3000 */
+  CHECK(total == 30ULL * BLK); /* Joliet's, not the primary's 20 */
 
   /* ---- 5. a descriptor that states no size is "unknown", not empty --- */
   build_primary(0u);
@@ -235,7 +274,7 @@ int main(void) {
   CHECK(iso9660_statfs(&fs, &total, &freeb, &type) == -1);
 
   /* ---- 6. an unmounted volume has no size to report ----------------- */
-  build_primary(3000u);
+  build_primary(24u);
   memset(&fs, 0, sizeof(fs));
   CHECK(iso9660_mount(&fs, &dev) == 0);
   iso9660_unmount(&fs);
@@ -247,6 +286,54 @@ int main(void) {
   CHECK(iso9660_mount(&fs, &dev) != 0);
   fail_reads = 0;
   CHECK(iso9660_statfs(&fs, &total, &freeb, &type) == -1);
+
+  /* ---- 8. a volume that claims more than the medium holds -----------
+   * The mastering tool's number survives a truncated download, a partial
+   * dd and a sliced image; reporting it hands `df` a capacity the disc does
+   * not have. The medium is 128 sectors = 32 blocks of 2048 bytes. */
+  build_primary(9000u);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) == 0);
+  CHECK(fs.vol_blocks == IMG_BLOCKS);
+  total = 0u;
+  CHECK(iso9660_statfs(&fs, &total, NULL, NULL) == 0);
+  CHECK(total == (UINT64)IMG_BLOCKS * BLK);
+  CHECK(total <= (UINT64)IMG_SECTORS * SEC_BYTES);
+
+  /* ---- 9. a root directory that is not on the medium is refused -----
+   * Without this the mount answered and then every lookup failed with the
+   * generic I/O error, which pointed at the reader instead of the descriptor. */
+  build_primary_ex(24u, IMG_BLOCKS + 8u, BLK, BLK);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) != 0);
+  /* A root that starts inside the medium but runs past its end is the same
+   * mistake by one block: 31 + 2 blocks. */
+  build_primary_ex(24u, IMG_BLOCKS - 1u, 2u * BLK, BLK);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) != 0);
+  /* The last whole block on the medium is still legal. */
+  build_primary_ex(24u, IMG_BLOCKS - 1u, BLK, BLK);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) == 0);
+
+  /* ---- 10. a logical block size this reader cannot address is refused,
+   * not read as if a block were 2048 bytes ---------------------------- */
+  build_primary_ex(24u, 20u, BLK, 4096u);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) != 0);
+  build_primary_ex(24u, 20u, BLK, 512u);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) != 0);
+
+  /* ---- 11. a descriptor that leaves the field empty still opens:
+   * zero is what an image built by a sloppy mastering tool carries, and it
+   * has always been read as 2048 bytes -------------------------------- */
+  build_primary_ex(24u, 20u, BLK, 0u);
+  memset(&fs, 0, sizeof(fs));
+  CHECK(iso9660_mount(&fs, &dev) == 0);
+  total = 0u;
+  CHECK(iso9660_statfs(&fs, &total, NULL, NULL) == 0);
+  CHECK(total == 24ULL * BLK);
 
   if (failures != 0) {
     fprintf(stderr, "[ISO9660-STATFS] %u checks, %u failures\n", checks,

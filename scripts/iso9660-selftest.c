@@ -170,6 +170,22 @@ static void vol_descriptor(UINT8 *img, UINT32 lba, UINT8 type, UINT32 root_lba,
   memset(s + 40, ' ', 32);
   memset(s + 80, ' ', 128);
   memset(s + 190, ' ', 128);
+  /* Volume Space Size (80/84) and Logical Block Size (128/130), both-endian.
+   * The reader checks both now, and a real mastering tool writes them instead
+   * of leaving the fields as the space fill above. */
+  {
+    UINT32 vol = (IMG_SECTORS * SECTOR) / 2048u;
+    UINT32 k;
+
+    for (k = 0u; k < 4u; k++) {
+      s[80u + k] = (UINT8)(vol >> (8u * k));
+      s[84u + k] = (UINT8)(vol >> (8u * (3u - k)));
+    }
+  }
+  s[128] = 0x00u; /* 2048 little-endian */
+  s[129] = 0x08u;
+  s[130] = 0x08u; /* 2048 big-endian */
+  s[131] = 0x00u;
   if (escape != NULL) {
     memcpy(s + 88, escape, 3);
   }
@@ -466,6 +482,21 @@ static void vol_descriptor_rr(UINT8 *img, UINT32 lba, UINT32 root_lba,
   memset(s + 40, ' ', 32);
   memset(s + 80, ' ', 128);
   memset(s + 190, ' ', 128);
+  /* Volume Space Size and Logical Block Size, as vol_descriptor() writes them:
+   * the reader rejects a block size it cannot address. */
+  {
+    UINT32 vol = (IMG_SECTORS * SECTOR) / 2048u;
+    UINT32 k;
+
+    for (k = 0u; k < 4u; k++) {
+      s[80u + k] = (UINT8)(vol >> (8u * k));
+      s[84u + k] = (UINT8)(vol >> (8u * (3u - k)));
+    }
+  }
+  s[128] = 0x00u; /* 2048 little-endian */
+  s[129] = 0x08u;
+  s[130] = 0x08u; /* 2048 big-endian */
+  s[131] = 0x00u;
   if (declare) {
     sp[0] = 7;
     sp[1] = 1;
