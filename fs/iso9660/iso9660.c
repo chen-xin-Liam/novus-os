@@ -62,8 +62,10 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   UINT8  vd[ISO9660_SECTOR];
   UINT32 prim_lba = 0;
   UINT32 prim_size = 0;
+  UINT32 prim_vol = 0;
   UINT32 jol_lba = 0;
   UINT32 jol_size = 0;
+  UINT32 jol_vol = 0;
   UINT32 lba;
   /* The chosen descriptor's root directory record, kept for the SUSP check:
    * the "SP" entry that turns "NM" into a name lives in this one record. */
@@ -97,6 +99,10 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
     if (vd[0] == 1u && prim_lba == 0u) {
       prim_lba = le32(vd + 158);
       prim_size = le32(vd + 166);
+      /* Volume Space Size (ECMA-119 8.4.8) is the whole volume in 2048-byte
+       * logical blocks, both-endian at 80/84. The low copy is the one every
+       * reader uses. */
+      prim_vol = le32(vd + 80);
       root_rec_len = vd[156];
       if (root_rec_len > sizeof(root_rec)) {
         root_rec_len = sizeof(root_rec);
@@ -107,15 +113,21 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
         jol_lba == 0u) {
       jol_lba = le32(vd + 158);
       jol_size = le32(vd + 166);
+      jol_vol = le32(vd + 80);
     }
   }
   if (jol_lba != 0u) {
     fs->joliet = 1u;
     fs->root_lba = jol_lba;
     fs->root_size = jol_size;
+    /* The size has to come from the same descriptor the root did: a disc whose
+     * Joliet tree differs from the primary one (a rebuilt or a mixed image)
+     * would otherwise report the other tree's volume size. */
+    fs->vol_blocks = jol_vol;
   } else if (prim_lba != 0u) {
     fs->root_lba = prim_lba;
     fs->root_size = prim_size;
+    fs->vol_blocks = prim_vol;
   } else {
     return -1;
   }
@@ -639,6 +651,31 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   }
   if (mode != NULL) {
     *mode = fs->nodes[ino].is_dir ? VFS_MODE_DIR : VFS_MODE_FILE;
+  }
+  return 0;
+}
+
+/* Volume size for `df` and the file manager's status line. A pressed disc has
+ * no allocation table, so the only size it states is the Volume Space Size it
+ * was mastered with; free space is 0 by definition, because the media cannot
+ * be written. Both answers used to be "unknown" - the adapter never set the
+ * hook - so `df` on a mounted CD and on the live ISO itself printed nothing
+ * while Windows shows the disc's capacity for the same media. */
+int iso9660_statfs(iso9660_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                   const char **fstype) {
+  if (fs == NULL || fs->mounted == 0u || fs->vol_blocks == 0u) {
+    return -1;
+  }
+  if (total != NULL) {
+    *total = (UINT64)fs->vol_blocks * ISO9660_SECTOR;
+  }
+  if (freeb != NULL) {
+    *freeb = 0u;
+  }
+  if (fstype != NULL) {
+    /* Same spelling as vfs_kind_name(), so a back-end test can link this
+     * without the dispatch layer. */
+    *fstype = "ISO9660";
   }
   return 0;
 }

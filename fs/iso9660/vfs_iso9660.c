@@ -63,6 +63,16 @@ static int a_sync(vfs_fs_t *fs) {
   return 0;
 }
 
+/* The volume's size and free space. Without this hook `vfs_space_path()`
+ * answered "unknown" for every ISO 9660 mount, including the live disc the
+ * system boots from - `df /cdrom` printed nothing. The disc states its own
+ * capacity (Volume Space Size); it has no free space, which is an answer, not
+ * an unknown. */
+static int a_statfs(vfs_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                    const char **fstype) {
+  return iso9660_statfs(ctx(fs), total, freeb, fstype);
+}
+
 void iso9660_vfs_init(vfs_fs_t *view, iso9660_fs_t *fs) {
   if (view == NULL || fs == NULL) {
     return;
@@ -83,4 +93,5 @@ void iso9660_vfs_init(vfs_fs_t *view, iso9660_fs_t *fs) {
   view->readdir = a_readdir;
   view->sync = a_sync;
   view->rename = a_rename;
+  view->statfs = a_statfs;
 }

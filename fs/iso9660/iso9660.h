@@ -43,6 +43,11 @@ typedef struct iso9660_fs {
   UINT32    spb;
   UINT32    root_lba;
   UINT32    root_size;
+  /* Volume Space Size of the descriptor the mount actually used, in 2048-byte
+   * logical blocks. It is the only size a pressed disc carries - there is no
+   * allocation table to count - so it is what `df` has to answer with. 0 when
+   * the descriptor never filled the field in. */
+  UINT32    vol_blocks;
   UINT8     joliet;
   UINT8     rr;      /* SUSP/Rock Ridge "SP" seen: read names from "NM" */
   UINT8     mounted;
@@ -59,6 +64,13 @@ INT64  iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                     UINT32 len);
 int    iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size,
                     UINT16 *mode);
+
+/* Volume size for SYS_STATFS / `df`. A disc is closed media: `free` is always
+ * 0, not "unknown". -1 when the volume was never mounted or the descriptor
+ * carried no Volume Space Size (0 blocks), because answering 0 total would
+ * claim an empty disc. Any out pointer may be NULL. */
+int    iso9660_statfs(iso9660_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                      const char **fstype);
 
 /* Fill a caller-owned vfs_fs_t view (one per mounted volume). */
 void   iso9660_vfs_init(vfs_fs_t *view, iso9660_fs_t *fs);

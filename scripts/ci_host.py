@@ -308,6 +308,12 @@ OPTIONAL_SHELL = (
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh", "fat-debug-write-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    # ISO 9660 was the last back end without a statfs hook, so `df` on a
+    # mounted disc - and on the live image itself - answered "unknown". The
+    # size comes from the descriptor the mount used (Joliet, when present),
+    # free space is 0 on closed media, and a descriptor that states no size is
+    # still "unknown" rather than an empty disc.
+    "iso9660-statfs-selftest.sh",
     # The GPT header carries a second checksum over the partition entry array,
     # and gpt_read() only verified the first. A flipped byte in an unused slot
     # became a partition with a random range, one in a used slot moved that
