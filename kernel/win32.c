@@ -5998,7 +5998,7 @@ static int find_fd_slot(task_t *t, UINT32 *out) {
   UINT32 i;
 
   for (i = 0; i < WIN32_FILE_SLOTS; i++) {
-    if (t->fd[i].used == 0) {
+    if (TASK_FD(t)->fd[i].used == 0) {
       *out = i;
       return 0;
     }
@@ -6070,12 +6070,12 @@ static void api_create_file(trap_frame_t *f) {
   }
   (void)len;
   (void)mode;
-  t->fd[slot].ino = ino;
-  t->fd[slot].offset = 0;
-  t->fd[slot].dir_index = 0;
-  t->fd[slot].is_dir = 0;
-  t->fd[slot].fs = fs;
-  t->fd[slot].used = 1;
+  TASK_FD(t)->fd[slot].ino = ino;
+  TASK_FD(t)->fd[slot].offset = 0;
+  TASK_FD(t)->fd[slot].dir_index = 0;
+  TASK_FD(t)->fd[slot].is_dir = 0;
+  TASK_FD(t)->fd[slot].fs = fs;
+  TASK_FD(t)->fd[slot].used = 1;
   f->rax = (UINT64)(WIN32_FILE_HANDLE | slot);
 }
 
@@ -6091,7 +6091,7 @@ static void api_read_file(trap_frame_t *f) {
 
   /* ReadFile(handle, buf, len, written*, overlapped). */
   if (t == NULL || h < WIN32_FILE_HANDLE || slot >= WIN32_FILE_SLOTS ||
-      t->fd[slot].used == 0) {
+      TASK_FD(t)->fd[slot].used == 0) {
     if (t != NULL) {
       t->win32_last_error = WIN32_ERROR_INVALID_HANDLE;
     }
@@ -6101,12 +6101,12 @@ static void api_read_file(trap_frame_t *f) {
   if (len > sizeof(g_fio)) {
     len = sizeof(g_fio);
   }
-  fs = t->fd[slot].fs;
+  fs = TASK_FD(t)->fd[slot].fs;
   if (fs == NULL) {
     f->rax = 0u;
     return;
   }
-  n = fs->read(fs, t->fd[slot].ino, t->fd[slot].offset, g_fio, len);
+  n = fs->read(fs, TASK_FD(t)->fd[slot].ino, TASK_FD(t)->fd[slot].offset, g_fio, len);
   if (n < 0) {
     f->rax = 0u;
     return;
@@ -6115,7 +6115,7 @@ static void api_read_file(trap_frame_t *f) {
     f->rax = 0u;
     return;
   }
-  t->fd[slot].offset += (UINT64)n;
+  TASK_FD(t)->fd[slot].offset += (UINT64)n;
   got = (UINT64)n;
   written_va = (UINT32)0;
   (void)written_va;
@@ -6135,7 +6135,7 @@ static int api_write_file_handle(trap_frame_t *f, task_t *t, UINT32 h) {
   vfs_fs_t *fs;
   INT64     n;
 
-  if (slot >= WIN32_FILE_SLOTS || t->fd[slot].used == 0) {
+  if (slot >= WIN32_FILE_SLOTS || TASK_FD(t)->fd[slot].used == 0) {
     t->win32_last_error = WIN32_ERROR_INVALID_HANDLE;
     f->rax = 0u;
     return 1;
@@ -6147,18 +6147,18 @@ static int api_write_file_handle(trap_frame_t *f, task_t *t, UINT32 h) {
     f->rax = 0u;
     return 1;
   }
-  fs = t->fd[slot].fs;
+  fs = TASK_FD(t)->fd[slot].fs;
   if (fs == NULL || fs->readonly != 0u) {
     t->win32_last_error = 5u; /* ERROR_ACCESS_DENIED */
     f->rax = 0u;
     return 1;
   }
-  n = fs->write(fs, t->fd[slot].ino, t->fd[slot].offset, g_fio, len);
+  n = fs->write(fs, TASK_FD(t)->fd[slot].ino, TASK_FD(t)->fd[slot].offset, g_fio, len);
   if (n < 0) {
     f->rax = 0u;
     return 1;
   }
-  t->fd[slot].offset += (UINT64)n;
+  TASK_FD(t)->fd[slot].offset += (UINT64)n;
   if (f->r9 != 0u) {
     UINT32 w = (UINT32)n;
 
@@ -6179,8 +6179,8 @@ static void api_close_handle(trap_frame_t *f) {
     return;
   }
   if (h >= WIN32_FILE_HANDLE && h < WIN32_FILE_HANDLE + 0x100u &&
-      slot < WIN32_FILE_SLOTS && t->fd[slot].used != 0) {
-    memset(&t->fd[slot], 0, sizeof(t->fd[slot]));
+      slot < WIN32_FILE_SLOTS && TASK_FD(t)->fd[slot].used != 0) {
+    memset(&TASK_FD(t)->fd[slot], 0, sizeof(TASK_FD(t)->fd[slot]));
     f->rax = 1u;
     return;
   }
@@ -6211,12 +6211,12 @@ static void api_get_file_size(trap_frame_t *f) {
   UINT16    mode = 0;
 
   if (t == NULL || (UINT32)f->rdi < WIN32_FILE_HANDLE ||
-      slot >= WIN32_FILE_SLOTS || t->fd[slot].used == 0) {
+      slot >= WIN32_FILE_SLOTS || TASK_FD(t)->fd[slot].used == 0) {
     f->rax = 0xFFFFFFFFu; /* INVALID_FILE_SIZE */
     return;
   }
-  fs = t->fd[slot].fs;
-  if (fs == NULL || fs->stat(fs, t->fd[slot].ino, &size, &mode) != 0) {
+  fs = TASK_FD(t)->fd[slot].fs;
+  if (fs == NULL || fs->stat(fs, TASK_FD(t)->fd[slot].ino, &size, &mode) != 0) {
     f->rax = 0xFFFFFFFFu;
     return;
   }

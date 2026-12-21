@@ -29,8 +29,25 @@ static UINT8 g_blk2[EXT4_BLOCK_MAX];
  * outer block must survive a lookup of the old tree. */
 static UINT8 g_blk3[EXT4_BLOCK_MAX];
 
+/* The version of an inode table block before the current edit. One block holds
+ * up to 16 inodes (4096 / 256) and the driver edits one record by rewriting
+ * the whole block, so a write that fails after part of it landed can leave the
+ * new record on the medium while the caller is told -1. Every caller reads -1
+ * as "the file did not change" - the write paths then hand the fresh block back
+ * to the bitmap and the caller loops or reports a short count - so a record
+ * that did move breaks that promise: the file's size and block map change under
+ * a failure that said they had not. The snapshot is taken only before the
+ * patch and only used when the write fails; 4 KiB is the same per-block scratch
+ * the driver already keeps. */
+static UINT8 g_ino_prev[EXT4_BLOCK_MAX];
+
 /* Deepest extent tree this driver walks: inode root -> index block -> leaf. */
 #define EXT4_EXTENT_DEPTH_MAX 2u
+
+/* ---- clock -------------------------------------------------------------- */
+
+/* ext4_now() and ext4_stamp_modify() live in ext4_int.h: dir.c needs them and
+ * a directory test links dir.c without this file. */
 
 /* ---- inode ------------------------------------------------------------- */
 
@@ -59,6 +76,10 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
   }
   memset(out, 0, sizeof(*out));
   out->mode = ext4_rd16(p + 0x00);
+  out->atime = ext4_rd32(p + 0x08);
+  out->ctime = ext4_rd32(p + 0x0C);
+  out->mtime = ext4_rd32(p + 0x10);
+  out->dtime = ext4_rd32(p + 0x14);
   out->gen = ext4_rd32(p + 0x64);
   out->links = ext4_rd16(p + 0x1A);
   out->blocks = ext4_rd32(p + 0x1C);
@@ -71,6 +92,15 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
   if (fs->inode_size > 128u &&
       (fs->feature_ro_compat & EXT4_RO_COMPAT_EXTRA_ISIZE) != 0u) {
     out->extra_isize = ext4_rd16(p + 0x80);
+  }
+  /* i_crtime only exists on an inode record long enough to hold it, and only
+   * when i_extra_isize says the extra fields are in use. The two guards are
+   * different questions: a 128-byte record has no byte 0x90 at all, while a
+   * 256-byte record whose writer claimed no extra fields must not be given a
+   * birth time - that would put a value inside a region the previous owner of
+   * the record never declared. */
+  if (fs->inode_size >= EXT4_CRTIME_END && out->extra_isize >= EXT4_CRTIME_MIN_EXTRA) {
+    out->crtime = ext4_rd32(p + EXT4_CRTIME_OFF);
   }
   return 0;
 }
@@ -91,9 +121,14 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   if (ext4_blk_read(fs, blk, g_blk) != 0) {
     return -1;
   }
+  memcpy(g_ino_prev, g_blk, fs->block_size);
   p = g_blk + within;
   ext4_wr16(p + 0x00, in->mode);
   ext4_wr32(p + 0x04, (UINT32)(in->size & 0xFFFFFFFFu));
+  ext4_wr32(p + 0x08, in->atime);
+  ext4_wr32(p + 0x0C, in->ctime);
+  ext4_wr32(p + 0x10, in->mtime);
+  ext4_wr32(p + 0x14, in->dtime);
   ext4_wr16(p + 0x1A, in->links);
   ext4_wr32(p + 0x1C, in->blocks);
   ext4_wr32(p + 0x20, in->flags);
@@ -102,10 +137,28 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
     ext4_wr16(p + 0x80, in->extra_isize);
     ext4_wr32(p + 0x6C, (UINT32)(in->size >> 32));
   }
+  /* Birth time, under the same two guards as the read: a record too short to
+   * hold it, or one whose i_extra_isize does not reach it, keeps whatever bytes
+   * are there instead of gaining a field its own header says it does not use. */
+  if (fs->inode_size >= EXT4_CRTIME_END &&
+      in->extra_isize >= EXT4_CRTIME_MIN_EXTRA) {
+    ext4_wr32(p + EXT4_CRTIME_OFF, in->crtime);
+  }
   /* metadata_csum: the inode checksum covers the inode number, the
    * generation (left alone here) and every byte of the raw inode. */
   ext4_csum_inode(fs, ino, p);
-  return ext4_blk_write(fs, blk, g_blk);
+  if (ext4_blk_write(fs, blk, g_blk) == 0) {
+    return 0;
+  }
+  /* The edit was reported as failed, but part - possibly all - of it may have
+   * landed. -1 is read as "the file did not change", so the block goes back to
+   * the version the caller believed was still there. If this write fails too
+   * not even the snapshot can help, and the mismatch is reported by whoever
+   * reads the record next. */
+  if (ext4_blk_write(fs, blk, g_ino_prev) == 0) {
+    kputs("[EXT4] inode write failed; block restored\n");
+  }
+  return -1;
 }
 
 int ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
@@ -139,8 +192,14 @@ static UINT32 blockmap_lblk_path(const ext4_fs_t *fs, UINT32 lblk,
 /* Map one logical block to a physical one.
  * Returns 1 when the block is mapped, 0 when it is a hole and -1 on
  * error. */
-int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
-                    UINT32 lblk, UINT64 *phys) {
+/* The walk behind ext4_map_block(). `unwritten` may be NULL; when it is given
+ * it is set to 1 if the run that covers `lblk` carries the unwritten marker in
+ * its length (ee_len > 0x8000): the blocks belong to the file, but their
+ * contents are whatever the medium held before the file reserved them. Readers
+ * must treat such a block as zeros and writers must not put data there without
+ * converting the extent first. */
+static int map_walk(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                    UINT32 lblk, UINT64 *phys, int *unwritten) {
   /* The walk starts in the inode's own 60 bytes and continues in a whole
    * block for every index step. Copying a child into a 60-byte buffer used to
    * truncate a leaf to its first four extents, so the fifth run of a promoted
@@ -154,6 +213,9 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
   UINT32       want_depth = 0xFFFFFFFFu; /* the root states its own depth */
 
   *phys = 0;
+  if (unwritten != NULL) {
+    *unwritten = 0;
+  }
   /* An inode that owns blocks but carries no extent header is a classic block
    * map (the ext2/ext3 layout). Reading one used to stop here with -1, so such
    * a file could be stat'ed and - since the last batch - deleted, but never
@@ -194,15 +256,20 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
         UINT32 first = ext4_rd32(e);
         UINT32 len = ext4_rd16(e + 4);
         UINT64 start;
+        int    un = 0;
 
         if (len > 32768u) {
           len = len & 0x7FFFu; /* the high bit marks an unwritten extent */
+          un = 1;
         }
         if (lblk < first || lblk >= first + len) {
           continue;
         }
         start = ((UINT64)ext4_rd16(e + 6) << 32) | ext4_rd32(e + 8);
         *phys = start + (lblk - first);
+        if (unwritten != NULL) {
+          *unwritten = un;
+        }
         return 1;
       }
       return 0; /* a hole */
@@ -242,6 +309,16 @@ int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
       }
     }
   }
+}
+
+/* Where a logical block lives. An unwritten run answers 1 with its physical
+ * block, exactly as before: callers that walk the map itself (directories, the
+ * rollback collector, the tests) want the location, not a verdict on its
+ * contents. ext4_read()/ext4_write() use map_walk() directly so they can also
+ * ask whether the run is unwritten. */
+int ext4_map_block(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in,
+                    UINT32 lblk, UINT64 *phys) {
+  return map_walk(fs, ino, in, lblk, phys, NULL);
 }
 
 /* Insert one extent into a leaf node, keeping the order by logical
@@ -1329,17 +1406,23 @@ INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
     UINT32 within = (UINT32)(pos % fs->block_size);
     UINT32 n = fs->block_size - within;
     UINT64 phys = 0;
+    int    unwritten = 0;
     int    rc;
 
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
+    rc = map_walk(fs, ino, &in, lblk, &phys, &unwritten);
     if (rc < 0) {
       return -1;
     }
-    if (rc == 0) {
-      memset(dst + done, 0, n); /* a hole reads as zeros */
+    if (rc == 0 || unwritten != 0) {
+      /* A hole reads as zeros. So does a block of an unwritten extent: the
+       * run is allocated, but its bytes are whatever the medium held before
+       * the file reserved it - a freed file's contents, or another file's
+       * data after a resize. ext4 promises zeros there, and handing the stale
+       * bytes back would be a quiet data leak, not just a wrong read. */
+      memset(dst + done, 0, n);
     } else {
       if (ext4_blk_read(fs, phys, g_blk) != 0) {
         return -1;
@@ -1415,12 +1498,25 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     UINT64 phys = 0;
     int    rc;
     int    fresh_here = 0;
+    int    unwritten = 0;
 
     if (n > len - done) {
       n = len - done;
     }
-    rc = ext4_map_block(fs, ino, &in, lblk, &phys);
+    rc = map_walk(fs, ino, &in, lblk, &phys, &unwritten);
     if (rc < 0) {
+      goto partial;
+    }
+    if (unwritten != 0) {
+      /* The block exists but the extent still says its contents are
+       * undefined. Writing it means converting the run: split it into the
+       * unwritten prefix, this one initialised block and the unwritten rest,
+       * zero-fill the neighbours that were never written, and clear the flag -
+       * tree surgery this driver does not have. Refusing is the honest answer:
+       * before this check the bytes went to the medium and the extent stayed
+       * unwritten, so every other ext4 reader (this one included) kept
+       * reading zeros while the file looked updated here. */
+      kputs("[EXT4] write into an unwritten extent is not supported; refused\n");
       goto partial;
     }
     if (rc == 0) {
@@ -1489,6 +1585,10 @@ INT64 ext4_write(ext4_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
     in.blocks += fresh_blocks * (fs->block_size / 512u);
   }
   if (changed) {
+    /* i_ctime/i_mtime on every write that changed the file, the size-only
+     * growth included: a reader of the volume has no other way to tell when
+     * the bytes it sees went in. */
+    ext4_stamp_modify(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       /* The inode on the medium still describes the old map and size: put
        * every leaf this call rewrote back and return the blocks it allocated
@@ -2299,6 +2399,9 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
   if (fs == NULL || ext4_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
+  /* Releasing the blocks changes the inode, so it carries a new ctime/mtime on
+   * every branch that writes it back below. */
+  ext4_stamp_modify(&in);
   memcpy(node, in.i_block, sizeof(node));
   if (ext4_rd16(node) != EXT4_EXTENT_MAGIC) {
     UINT32 freed;
@@ -2306,7 +2409,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
 
     if (!inode_has_block_map(&in)) {
       in.size = 0;
-      memset(in.i_block, 0, sizeof(in.i_block));
+      ext4_inode_blocks_reset(&in);
       return ext4_inode_write(fs, ino, &in);
     }
     /* A block map is walked level by level, so the same dry run the extent
@@ -2330,7 +2433,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
     old = in;
     in.size = 0;
     in.blocks = 0;
-    memset(in.i_block, 0, sizeof(in.i_block));
+    ext4_inode_blocks_reset(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       return -1;
     }
@@ -2364,7 +2467,7 @@ int ext4_inode_truncate(ext4_fs_t *fs, UINT32 ino) {
      * branch above for why the bitmap must not run ahead of the inode. */
     in.size = 0;
     in.blocks = 0;
-    memset(in.i_block, 0, sizeof(in.i_block));
+    ext4_inode_blocks_reset(&in);
     if (ext4_inode_write(fs, ino, &in) != 0) {
       return -1;
     }

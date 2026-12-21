@@ -25,6 +25,13 @@
  * single shared grid is safe and costs no heap.
  */
 
+/* NULL: the cell grid is looked up through "is there a destination buffer"
+ * checks (nd_liquid_panel(NULL, ...) is legal), and this header is what the
+ * freestanding build actually defines it in. nd_lang_dict.c got the same
+ * include in the same upstream change; this file was left out, and the build
+ * stopped at nd_liquid.c:76 with "'NULL' undeclared". */
+#include <stddef.h>
+
 #include "kernel.h"
 #include "nd.h"
 #include "nd_theme.h"

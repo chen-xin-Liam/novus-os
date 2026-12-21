@@ -267,7 +267,12 @@ int main(int argc, char **argv) {
     CHECK(ext4_inode_read(&fs, ino, &in) == 0);
     CHECK(in.size == 0u);
     CHECK(in.blocks == 0u);
-    CHECK(ext4_rd16(in.i_block) == 0u);
+    /* "No blocks" on an inode that carries the extents flag is a well-formed,
+     * zero-entry extent header - a wiped i_block under that flag is what
+     * e2fsck calls a corrupt extent header. */
+    CHECK(ext4_rd16(in.i_block) == 0xF30Au);
+    CHECK(ext4_rd16(in.i_block + 2) == 0u);
+    CHECK(ext4_rd16(in.i_block + 6) == 0u);
     leaked_free = after;
 
     /* The refused block is still allocated: a fresh three-block file gets

@@ -653,6 +653,106 @@ int fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   return 0;
 }
 
+/* Free/total bytes on the volume.
+ *
+ * `SYS_STATFS` -> `vfs_space_path()` -> `vfs_fs_t::statfs` is how `df`, the
+ * file manager's status line and any "is there room" check ask. NovusFS and
+ * ext4 answer from a counter in their superblock; FAT has no such counter, so
+ * the answer is the number of zero entries in the allocation table. Missing
+ * this hook meant every FAT volume - every ESP and USB stick - answered
+ * "unknown", even though a Windows machine on the same stick answers at once.
+ *
+ * The scan walks the first FAT in windows and decodes the entries by width:
+ * FAT32 and FAT16 in 512-byte sectors, FAT12 in three-sector windows because
+ * its 12-bit entries straddle byte and sector boundaries. Only the entries
+ * that name a data cluster (2 .. cluster_count + 1) are counted; the copies of
+ * FAT12/16 entries above the volume's cluster count are reserved marks, not
+ * free space. A FAT that cannot be read returns -1: "unknown" must not be
+ * reported as "0 free".
+ */
+int fat_statfs(fat_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+               const char **fstype) {
+  UINT8  win[3u * 512u];
+  UINT32 clus_bytes;
+  UINT32 free_clus = 0u;
+  UINT32 sector;
+  UINT32 last;
+
+  if (fs == NULL || fs->mounted == 0u || fs->sec_per_clus == 0u ||
+      fs->cluster_count == 0u || fs->fat_size == 0u) {
+    return -1;
+  }
+  clus_bytes = fs->sec_per_clus * fs->bytes_per_sec;
+  /* Cluster numbers run 2 .. max_cluster inclusive (max_cluster is
+   * cluster_count + 1), which is the same range fat_chain_ok() accepts. */
+  last = fs->max_cluster + 1u;
+  sector = 0u;
+  while (sector < fs->fat_size) {
+    UINT32 n = fs->fat_size - sector;
+    UINT32 i;
+
+    if (fs->fat_type == 12u) {
+      UINT32 entries;
+
+      if (n > 3u) n = 3u;
+      if (dev_read_bytes(fs, ((UINT64)fs->fat_start + sector) * 512u, win,
+                         (UINTN)n * 512u) != 0) {
+        return -1;
+      }
+      /* Each 3-byte group holds two 12-bit entries: group g is clusters 2g
+       * and 2g+1, which is why the window is a multiple of three sectors. */
+      entries = n * 512u / 3u;
+      for (i = 0u; i < entries; i++) {
+        UINT32 c0 = (UINT32)(((UINT64)sector * 512u / 3u + i) * 2u);
+        UINT32 v0 = (UINT32)win[i * 3u] | ((UINT32)win[i * 3u + 1u] << 8);
+        UINT32 v1 = ((UINT32)win[i * 3u + 1u] >> 4) |
+                    ((UINT32)win[i * 3u + 2u] << 4);
+
+        if (c0 >= 2u && c0 < last && (v0 & 0x0FFFu) == 0u) free_clus++;
+        if (c0 + 1u >= 2u && c0 + 1u < last && (v1 & 0x0FFFu) == 0u) {
+          free_clus++;
+        }
+      }
+      sector += n;
+      continue;
+    }
+
+    if (dev_read_bytes(fs, ((UINT64)fs->fat_start + sector) * 512u, win,
+                       512u) != 0) {
+      return -1;
+    }
+    if (fs->fat_type == 16u) {
+      for (i = 0u; i < 256u; i++) {
+        UINT32 c = sector * 256u + i;
+
+        if (c >= 2u && c < last && le16(win + i * 2u) == 0u) free_clus++;
+      }
+    } else {
+      for (i = 0u; i < 128u; i++) {
+        UINT32 c = sector * 128u + i;
+
+        if (c >= 2u && c < last && (le32(win + i * 4u) & 0x0FFFFFFFu) == 0u) {
+          free_clus++;
+        }
+      }
+    }
+    sector++;
+  }
+  if (total != NULL) {
+    *total = (UINT64)fs->cluster_count * (UINT64)clus_bytes;
+  }
+  if (free_bytes != NULL) {
+    *free_bytes = (UINT64)((free_clus > fs->cluster_count) ? fs->cluster_count
+                                                          : free_clus) *
+                  (UINT64)clus_bytes;
+  }
+  if (fstype != NULL) {
+    *fstype = (fs->fat_type == 32u) ? "fat32"
+              : (fs->fat_type == 16u) ? "fat16" : "fat12";
+  }
+  return 0;
+}
+
 INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   UINT8  *out = (UINT8 *)buf;
   UINT64  skip = off;
@@ -827,7 +927,11 @@ static int fat32_entry_set(fat_fs_t *fs, UINT32 clus, UINT32 value) {
     b[0] = (UINT8)(value & 0xFFu);
     b[1] = (UINT8)((value >> 8) & 0xFFu);
     b[2] = (UINT8)((value >> 16) & 0xFFu);
-    b[3] = (UINT8)((value >> 24) & 0x0Fu);
+    /* Bits 28..31 of a FAT32 entry are reserved and belong to whatever wrote
+     * the volume, so a read-modify-write must put them back. Masking this byte
+     * with 0x0F cleared them instead: `value` already carries `old`'s nibble
+     * from the line above, and the mask threw it away again. */
+    b[3] = (UINT8)((value >> 24) & 0xFFu);
     if (dev_write_bytes(fs, off, b, sizeof(b)) != 0) {
       return -1;
     }
@@ -854,7 +958,12 @@ static int fat32_cluster_alloc(fat_fs_t *fs, UINT32 *out) {
       if (clus < 2u || clus >= fs->max_cluster) {
         continue;
       }
-      if (le32(g_fat_wr_fat + i * 4u) != 0u) {
+      /* Only the low 28 bits say "free": 0x00000000 and 0xF0000000 are both
+       * unused clusters to every other FAT implementation, and a volume whose
+       * reserved nibble is set (a formatter that leaves 0xF there, or a chain
+       * touched by a driver that does not maintain those bits) looked full to
+       * this scan - fat_write_file() then gave up with the whole disk empty. */
+      if ((le32(g_fat_wr_fat + i * 4u) & 0x0FFFFFFFu) != 0u) {
         continue;
       }
       if (fat32_entry_set(fs, clus, fs->eoc) != 0) {
@@ -1041,21 +1150,27 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
   }
   entry_off = (found != 0) ? entry_off : free_off;
 
-  if (found != 0 && old_clus >= 2u && fat32_chain_free(fs, old_clus) != 0) {
-    return -1;
-  }
-
+  /* The new image is built BEFORE the old chain is touched. Freeing the old
+   * chain first - which this used to do - turned every failed rewrite into
+   * silent data loss: the directory entry kept naming clusters that were
+   * already back on the free list, so a full volume (or one device write that
+   * answered -1) left the file pointing at blocks the next allocation handed
+   * out again. The old clusters are released only after the new directory
+   * entry is on the medium, and anything allocated here is given back on the
+   * way out so a failed write does not leak space. */
   bytes_per_clus = fs->sec_per_clus * 512u;
   need = (len + bytes_per_clus - 1u) / bytes_per_clus;
   for (written = 0u; written < need; written++) {
     UINT32 next;
 
     if (fat32_cluster_alloc(fs, &next) != 0) {
+      (VOID)fat32_chain_free(fs, first);
       return -1;
     }
     if (first == 0u) {
       first = next;
     } else if (fat32_entry_set(fs, prev, next) != 0) {
+      (VOID)fat32_chain_free(fs, first);
       return -1;
     }
     prev = next;
@@ -1074,6 +1189,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
 
       if (chunk == 512u) {
         if (dev_write_bytes(fs, at, src, chunk) != 0) {
+          (VOID)fat32_chain_free(fs, first);
           return -1;
         }
       } else {
@@ -1081,6 +1197,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
         memcpy(g_fat_wr_zero, src, chunk);
         if (dev_write_bytes(fs, at, g_fat_wr_zero,
                             sizeof(g_fat_wr_zero)) != 0) {
+          (VOID)fat32_chain_free(fs, first);
           return -1;
         }
       }
@@ -1090,6 +1207,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
     clus = fat_next(fs, clus);
   }
   if (remain != 0u) {
+    (VOID)fat32_chain_free(fs, first);
     return -1;
   }
 
@@ -1105,6 +1223,13 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
   dir_entry[30] = (UINT8)((len >> 16) & 0xFFu);
   dir_entry[31] = (UINT8)((len >> 24) & 0xFFu);
   if (dev_write_bytes(fs, entry_off, dir_entry, sizeof(dir_entry)) != 0) {
+    (VOID)fat32_chain_free(fs, first);
+    return -1;
+  }
+  /* The entry now names the new chain, so the old one can go. A rewrite needs
+   * room for both chains at once; that is the price of never publishing an
+   * entry whose clusters were already released. */
+  if (found != 0 && old_clus >= 2u && fat32_chain_free(fs, old_clus) != 0) {
     return -1;
   }
   (void)blkdev_flush(fs->dev);

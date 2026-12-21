@@ -708,17 +708,21 @@ fn parse_color(v: &[u8]) -> Option<u32> {
 fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     /* 拆法（找冒号、两边去空白、空属性名丢掉）在 html_css_decl 里，宿主机
      * 用例驱动的是同一份代码；这里只按属性名分派。 */
-    let Some((prop, val)) = html_css_decl::split_decl(decl) else { return };
+    let Some((prop, raw)) = html_css_decl::split_decl(decl) else { return };
+    /* 右值先剥掉尾部 `!important` 再进各分支。以前只有 display / visibility /
+     * text-decoration 会剥，`color: red !important`、`text-align: center
+     * !important`、`font-weight: bold !important` 这些拿整串去比，一条都认不
+     * 出来，于是整条声明被静默丢掉——页面按继承值画，作者看不出自己少了一条
+     * 样式。`!important` 在 reset、WordPress 主题、老站点和工具类里遍地都是。 */
+    let val = html_css_decl::value(raw);
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(val) { st.color = c; }
     } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
         if let Some(c) = parse_color(val) { st.bg = c; }
     } else if eq_ci(prop, b"font-weight") {
-        st.bold = val.eq_ignore_ascii_case(b"bold")
-            || val.eq_ignore_ascii_case(b"bolder")
-            || val == b"600" || val == b"700" || val == b"800" || val == b"900";
+        st.bold = html_css_decl::is_bold(val);
     } else if eq_ci(prop, b"font-style") {
-        st.italic = val.eq_ignore_ascii_case(b"italic") || val.eq_ignore_ascii_case(b"oblique");
+        st.italic = html_css_decl::is_italic(val);
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
         /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
          * `text-decoration: line-through` 于是画在字形底下，看起来像链接
@@ -2721,7 +2725,12 @@ fn load_resources(base: &str) {
                 if body_at + body_len > got { break; }
                 let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
                 if kind == 1 {
-                    parse_css(&buf[body_at..body_at + body_len]);
+                    /* 外链样式表同样要先摘注释（与内联 <style> 同一条理由：
+                     * 注释里的 `}` 会让块提前结束、注释里的 `;` 会切碎声明）。
+                     * 正文就在 buf 里，就地压掉，再交给 parse_css()。 */
+                    let kept = html_css_decl::strip_comments_in_place(
+                        &mut buf[body_at..body_at + body_len]);
+                    parse_css(&buf[body_at..body_at + kept]);
                 } else if kind == 2 {
                     js_append(&buf[body_at..body_at + body_len]);
                 }
@@ -3248,7 +3257,19 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
      * complete style sheet before laying it out. */
     let _ = strip_html(body, &mut t, false);
     load_resources(final_url);
-    unsafe { parse_css(&CSS_SRC[..*core::ptr::addr_of!(CSS_LEN)]); }
+    /* 注释要在解析之前摘掉：`parse_css()` 只在规则之间跳注释，进了
+     * `{ … }` 之后正文是按 `;` 切的，`/* 说明 */ text-align:center` 会
+     * 变成一个属性名叫 `/* 说明 */ text-align` 的声明被整条丢掉；注释里的
+     * `}` 还会让块提前结束。CSS Syntax 里注释就是空白，摘掉不影响别的语义。
+     * `<style>` 已经全部收进 CSS_SRC，所以跨块的半个注释在这里也已完整。 */
+    unsafe {
+        let len = *core::ptr::addr_of!(CSS_LEN);
+        let p = core::ptr::addr_of_mut!(CSS_SRC).cast::<u8>();
+        let s = core::slice::from_raw_parts_mut(p, len);
+        let kept = html_css_decl::strip_comments_in_place(s);
+        let s = core::slice::from_raw_parts(p as *const u8, kept);
+        parse_css(s);
+    }
     let tl = strip_html(body, &mut t, true);
     unsafe { *core::ptr::addr_of_mut!(PAGE_TLEN) = tl; }
     run_js(w, p);

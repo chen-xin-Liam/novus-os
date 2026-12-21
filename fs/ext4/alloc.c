@@ -97,6 +97,37 @@ static int block_is_group_meta(const ext4_fs_t *fs, UINT64 blk) {
   return 0;
 }
 
+/* Put a bitmap block back the way it was before an edit that failed.
+ *
+ * A device that reports a failed write has not necessarily kept nothing: the
+ * request can fail after some of its sectors reached the medium. A bitmap
+ * block written in two versions is not "a bitmap with one wrong bit" any more.
+ * Its crc32c lives in the group descriptor, which the failed edit never
+ * updated, so from then on every alloc and free in that group reads a block
+ * whose checksum does not match and refuses it as torn (see bitmap_refused()).
+ * Nothing ever rewrites that block - the next edit reads it, sees the mismatch
+ * and gives up before writing - so the whole group is lost for good: on the
+ * 8 MiB system volume there is one group, which means the volume can never
+ * allocate a block or an inode again, even after a remount.
+ *
+ * The pre-edit image is in the caller's buffer already, so one more write of
+ * the whole block puts back exactly what the medium held: the edit differed
+ * from the old image in one bit, so "the prefix that landed, then the rest of
+ * the old image" is the old block byte for byte. The descriptor still holds
+ * the checksum of that image, so a successful retry leaves a block the group
+ * accepts again.
+ *
+ * Returns 0 when the block is whole again, -1 when the retry failed too. The
+ * caller reports the original failure either way; the second failure only
+ * means this group needs repair the driver cannot do from here. */
+static int bitmap_block_restore(ext4_fs_t *fs, UINT64 blk, const UINT8 *bitmap) {
+  if (ext4_blk_write(fs, blk, bitmap) == 0) {
+    return 0;
+  }
+  kputs("[EXT4] bitmap block left torn; group needs repair\n");
+  return -1;
+}
+
 /* Undo a bitmap edit whose descriptor or superblock write failed.
  *
  * The bitmap block is written first so the bit exists before the descriptor
@@ -128,7 +159,7 @@ static void undo_bitmap_edit(ext4_fs_t *fs, int inode, UINT32 owner,
   if (flex != owner) {
     fs->groups[flex] = *old_flex;
   }
-  (void)ext4_blk_write(fs, bitmap_blk, bitmap);
+  (void)bitmap_block_restore(fs, bitmap_blk, bitmap);
   (void)ext4_group_update(fs, owner);
   if (flex != owner) {
     (void)ext4_group_update(fs, flex);
@@ -202,7 +233,11 @@ int ext4_alloc_block(ext4_fs_t *fs, UINT64 *out) {
       old_free = fs->free_blocks;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
+        /* Put the bit back first, then the whole block: the failed write may
+         * have left half of the new image on the medium, and a bitmap whose
+         * halves come from two versions is refused by every later call. */
         bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
+        (void)bitmap_block_restore(fs, bitmap_blk, bitmap);
         return -1;
       }
       /* The bitmap belongs to the flex leader's descriptor, so its crc32c
@@ -297,7 +332,10 @@ int ext4_free_block(ext4_fs_t *fs, UINT64 blk) {
 
     bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
     if (ext4_blk_write(fs, fs->groups[flex].block_bitmap, bitmap) != 0) {
+      /* Same rule as ext4_alloc_block(): the bit goes back and so does the
+       * whole block, or the group's bitmap keeps a checksum no caller accepts. */
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
+      (void)bitmap_block_restore(fs, fs->groups[flex].block_bitmap, bitmap);
       return -1;
     }
     ext4_csum_bitmap_store(fs, flex, 0, bitmap);
@@ -464,7 +502,11 @@ int ext4_alloc_inode(ext4_fs_t *fs, UINT32 *out) {
       old_free = fs->free_inodes;
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
       if (ext4_blk_write(fs, bitmap_blk, bitmap) != 0) {
+        /* Put the bit back first, then the whole block: the failed write may
+         * have left half of the new image on the medium, and a bitmap whose
+         * halves come from two versions is refused by every later call. */
         bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
+        (void)bitmap_block_restore(fs, bitmap_blk, bitmap);
         return -1;
       }
       ext4_csum_bitmap_store(fs, flex, 1, bitmap);
@@ -560,7 +602,10 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino) {
 
     bitmap[i / 8u] &= (UINT8)~(1u << (i % 8u));
     if (ext4_blk_write(fs, fs->groups[flex].inode_bitmap, bitmap) != 0) {
+      /* Same rule as ext4_alloc_inode(): restore the bit and the whole block,
+       * so a torn inode bitmap does not cost the group. */
       bitmap[i / 8u] |= (UINT8)(1u << (i % 8u));
+      (void)bitmap_block_restore(fs, fs->groups[flex].inode_bitmap, bitmap);
       return -1;
     }
     ext4_csum_bitmap_store(fs, flex, 1, bitmap);

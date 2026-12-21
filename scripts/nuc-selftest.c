@@ -22,7 +22,7 @@
 
 static UINT8 frames[MAX_PAGES][2u * PAGE] __attribute__((aligned(4096)));
 static UINT8 live[MAX_PAGES];
-static struct { UINT64 va, phys; } mappings[MAX_PAGES];
+static struct { UINT64 va, phys; UINT32 prot; } mappings[MAX_PAGES];
 static UINT8 image[IMAGE_LEN];
 static UINT32 allocated, mapped, calls, alloc_limit, map_limit;
 static UINT32 checks, failures, cases;
@@ -82,7 +82,6 @@ int vm_space_create(vm_space_t *sp) {
 int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
   UINT32 i;
   (void)sp;
-  (void)prot;
   if (mapped >= map_limit || mapped >= MAX_PAGES ||
       va >= 0x0000800000000000ull) {
     return -1;
@@ -91,12 +90,29 @@ int vm_user_map(vm_space_t *sp, UINT64 va, UINT64 phys, UINT32 prot) {
     if (mappings[i].va == va) {
       /* Model the real mapper's replacement of an existing leaf. */
       mappings[i].phys = phys;
+      mappings[i].prot = prot;
       return 0;
     }
   }
   mappings[mapped].va = va;
-  mappings[mapped++].phys = phys;
+  mappings[mapped].phys = phys;
+  mappings[mapped].prot = prot;
+  mapped++;
   return 0;
+}
+
+/* What the loader asked for at `va`: the NX probe is defined by the *absence*
+ * of VM_PROT_EXEC on the page it starts on, so the test has to be able to see
+ * the protection bits, not just that a mapping exists. */
+static UINT32 prot_at(UINT64 va) {
+  UINT32 i;
+
+  for (i = 0; i < mapped; i++) {
+    if (mappings[i].va == va) {
+      return mappings[i].prot;
+    }
+  }
+  return 0u;
 }
 
 UINT64 vm_translate(vm_space_t *sp, UINT64 va) {
@@ -261,6 +277,26 @@ int main(void) {
   fixture(); alloc_limit = 2u; reject();
   fixture(); map_limit = 2u; reject();
   fixture(); fail_sched = 1; reject();
+
+  /* The two built-in probes and the flag that decides how their faults are
+   * reported. `nxprobe` is loaded in order to fault: its start page must not
+   * be executable, and the task it creates must carry expect_fault so the
+   * trap handler reports "NX enforced" instead of "task terminated" on every
+   * boot. An ordinary load must never carry the flag - a loader that set it
+   * for everybody would hide real crashes, which is worse than the noisy log
+   * this replaced. */
+  fixture();
+  memset(&task, 0, sizeof(task));
+  CHECK(nuc_selftest() == 0);
+  CHECK((prot_at(TRAMPOLINE) & VM_PROT_EXEC) != 0u);
+  CHECK(task.expect_fault == 0u);
+  fixture();
+  memset(&task, 0, sizeof(task));
+  CHECK(nuc_nx_probe() == 0);
+  CHECK((prot_at(TRAMPOLINE) & VM_PROT_EXEC) == 0u);
+  CHECK((prot_at(TRAMPOLINE) & (VM_PROT_WRITE | VM_PROT_USER)) ==
+        (VM_PROT_WRITE | VM_PROT_USER));
+  CHECK(task.expect_fault == 1u);
   printf("[NUC-TEST] %u cases, %u checks, %u failures\n", cases, checks, failures);
   return failures != 0;
 }

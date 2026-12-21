@@ -216,6 +216,29 @@ static UINT32 dir_name_len(const char *s) {
   return n;
 }
 
+/* Length of a *caller's* name, or EXT4_NAME_MAX + 1 once it is too long to be
+ * a directory entry.
+ *
+ * dir_name_len() stops counting at the limit, which is right for a name being
+ * read off the medium (its length field is one byte) and wrong for one being
+ * handed in: `namelen > EXT4_NAME_MAX` could never be true, so a 300-character
+ * name was accepted, written with its length clamped to 255 and silently cut
+ * short. The name on the volume was then not the name the caller asked for -
+ * two long names sharing their first 255 bytes collided on one entry, and a
+ * lookup by the real name could not find what the create had just reported as
+ * created. */
+static UINT32 dir_name_len_exact(const char *s) {
+  UINT32 n = 0;
+
+  if (s == NULL) {
+    return 0;
+  }
+  while (s[n] != '\0' && n <= EXT4_NAME_MAX) {
+    n++;
+  }
+  return n;
+}
+
 static int dir_name_eq(const char *a, const char *b) {
   UINT32 i = 0;
 
@@ -660,8 +683,9 @@ static int dir_add_entry(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
   if (dir_make_writable(fs, &dir, dir_ino) != 0) {
     return -1;
   }
-  namelen = dir_name_len(name);
+  namelen = dir_name_len_exact(name);
   if (namelen == 0u || namelen > EXT4_NAME_MAX) {
+    kputs("[EXT4] name is empty or longer than EXT4_NAME_MAX; refused\n");
     return -1;
   }
   needed = dir_rec_len(namelen);
@@ -850,6 +874,14 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (fs->read_only != 0u) {
     return 0; /* journal needs replay: see ext4_mount() */
   }
+  /* Refuse an impossible name before an inode is taken: dir_add_entry() would
+   * refuse it too, but by then a fresh inode has been allocated and freed and
+   * a 300-character name looks like a disk fault instead of a bad argument. */
+  if (dir_name_len_exact(name) == 0u ||
+      dir_name_len_exact(name) > EXT4_NAME_MAX) {
+    kputs("[EXT4] name is empty or longer than EXT4_NAME_MAX; create refused\n");
+    return 0;
+  }
   if (ext4_alloc_inode(fs, &ino) != 0) {
     return 0;
   }
@@ -858,6 +890,18 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.links = 1;
   in.size = 0;
   in.extra_isize = 32;
+  /* A new inode starts with all three times at "now". Without this every file
+   * this driver created carried i_atime/i_ctime/i_mtime = 0 on the medium, so
+   * any other OS that mounted the volume dated it 1970-01-01 - and a tar, make
+   * or rsync run against that volume saw every file as older than everything. */
+  in.atime = ext4_now();
+  in.ctime = in.atime;
+  in.mtime = in.atime;
+  /* i_crtime is the birth time: set once here, and no later path (write,
+   * truncate, rename, link) touches it, so another OS reading the volume sees
+   * when the file was made instead of "birth time unavailable". */
+  in.crtime = in.atime;
+  in.dtime = 0;
   /* Only a volume that has the extents feature may hold an extent tree: on an
    * ext2/ext3 volume the inode is a classic block map and starts with no
    * pointers at all, and an extent header written there is an inode the rest of
@@ -894,6 +938,11 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   if (fs->read_only != 0u) {
     return 0; /* journal needs replay: see ext4_mount() */
   }
+  if (dir_name_len_exact(name) == 0u ||
+      dir_name_len_exact(name) > EXT4_NAME_MAX) {
+    kputs("[EXT4] name is empty or longer than EXT4_NAME_MAX; mkdir refused\n");
+    return 0;
+  }
   if (ext4_alloc_inode(fs, &ino) != 0) {
     return 0;
   }
@@ -928,6 +977,15 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.links = 2;
   in.size = fs->block_size;
   in.blocks = fs->block_size / 512u;
+  /* A directory gets the same extra-field budget as a file: without
+   * i_extra_isize the record says it has no extra fields, so i_crtime below
+   * would be a value written into an area the record itself declares unused. */
+  in.extra_isize = 32;
+  in.atime = ext4_now();
+  in.ctime = in.atime;
+  in.mtime = in.atime;
+  in.crtime = in.atime;
+  in.dtime = 0;
   if (ext4_extents_on(fs) != 0) {
     in.flags = EXT4_INODE_FLAG_EXTENTS;
     memset(eb, 0, sizeof(eb));
@@ -978,6 +1036,10 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
       return 0;
     }
     parent.links++;
+    /* A subdirectory is a new name in the parent, so the parent's mtime and
+     * ctime move with it. The inode is being rewritten for the link count
+     * anyway, which is why this costs nothing extra. */
+    ext4_stamp_modify(&parent);
     if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
       kputs("[EXT4] mkdir: parent link count update failed\n");
       (void)ext4_free_block(fs, blk);
@@ -1177,12 +1239,178 @@ static int inode_cleared_after_truncate(const ext4_inode_t *in) {
   if (in->size != 0u || in->blocks != 0u) {
     return 0;
   }
+  /* An inode with the extents flag keeps a zero-entry header where the block
+   * map would be; that header is "no blocks", not a leftover pointer. */
+  if (ext4_rd16(in->i_block) == EXT4_EXTENT_MAGIC) {
+    return ext4_rd16(in->i_block + 2) == 0u && ext4_rd16(in->i_block + 6) == 0u;
+  }
   for (i = 0u; i < (UINT32)sizeof(in->i_block); i++) {
     if (in->i_block[i] != 0u) {
       return 0;
     }
   }
   return 1;
+}
+
+/* Is `name` a live entry in `dir_ino`? 1 yes, 0 no, -1 the directory could not
+ * be read whole.
+ *
+ * dir_find_entry() answers -1 for both "not here" and "this block is torn",
+ * which is all a lookup needs. A create path cannot work with that answer: it
+ * appends a record, and appending over a name that is already there makes the
+ * second name unreachable - the first record still owns the bytes, so the new
+ * one is written into the block's slack and every later walk finds the old
+ * inode. Hard links are the case that hits it: `ln a b` twice, or `ln a b`
+ * after a read error, used to leave `b` pointing at nothing while a whole new
+ * operand was consumed. */
+static int dir_name_state(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
+  ext4_inode_t dir;
+  UINT32       size;
+  UINT32       nblocks;
+  UINT32       lblk;
+
+  if (ext4_inode_read(fs, dir_ino, &dir) != 0) {
+    return -1;
+  }
+  if ((dir.mode & 0xF000u) != 0x4000u) {
+    return -1;
+  }
+  size = (UINT32)dir.size;
+  nblocks = (size + fs->block_size - 1u) / fs->block_size;
+  for (lblk = 0; lblk < nblocks; lblk++) {
+    UINT64 phys = 0;
+    UINT32 off = 0;
+
+    if (ext4_map_block(fs, dir_ino, &dir, lblk, &phys) != 1) {
+      continue; /* a hole holds no records */
+    }
+    if (ext4_blk_read(fs, phys, g_dirblk) != 0) {
+      return -1;
+    }
+    if (!dir_block_whole(fs, dir_ino, dir.gen, g_dirblk)) {
+      kputs("[EXT4] directory block checksum mismatch; create refused\n");
+      return -1;
+    }
+    while (off + 8u <= dir_room(fs)) {
+      UINT32 inode = ext4_rd32(g_dirblk + off);
+      UINT32 rec = ext4_rd16(g_dirblk + off + 4);
+      UINT8  nlen = g_dirblk[off + 6];
+
+      if (!dir_rec_ok(off, rec, nlen, fs->block_size)) {
+        kputs("[EXT4] directory record chain is broken; create refused\n");
+        return -1;
+      }
+      if (inode != 0u && (UINT32)nlen == dir_name_len(name)) {
+        UINT32 i;
+        int    same = 1;
+
+        for (i = 0u; i < nlen; i++) {
+          if ((char)g_dirblk[off + 8u + i] != name[i]) {
+            same = 0;
+            break;
+          }
+        }
+        if (same != 0) {
+          return 1;
+        }
+      }
+      off += rec;
+    }
+  }
+  return 0;
+}
+
+/* Give `ino` a second name, `name`, inside `dir_ino`. Returns 0 or -1.
+ *
+ * The volume could not do this at all before: the dispatch layer's link hook
+ * was NULL for ext4, so VFS_RENAME_NOSYS went back to the shell and `ln`,
+ * `cp -l` and every deduplicating updater failed on an ext4 volume while they
+ * worked on NovusFS. The rules are the format's, not ours: a directory may
+ * never be hard linked (that is how a tree becomes a cycle), a link count that
+ * would leave 0xFFFF is refused (e2fsck reads it as an unlinked inode), and a
+ * name that already exists is refused instead of being appended next to
+ * itself.
+ *
+ * Order: the count is raised and written *before* the name is added. A failure
+ * in between then costs an over-counted inode, which fsck repairs and which
+ * can never free data early; the other order leaves a name pointing at an
+ * inode whose count says "last link", so the next delete would truncate a file
+ * another name still reaches. */
+int ext4_link(ext4_fs_t *fs, UINT32 ino, UINT32 dir_ino, const char *name) {
+  ext4_inode_t src;
+  ext4_inode_t dir;
+  UINT8        ftype;
+  UINT32       state;
+
+  if (fs == NULL || name == NULL) {
+    return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1; /* journal needs replay: see ext4_mount() */
+  }
+  if (dir_name_len_exact(name) == 0u ||
+      dir_name_len_exact(name) > EXT4_NAME_MAX) {
+    return -1;
+  }
+  if (dir_name_eq(name, ".") || dir_name_eq(name, "..")) {
+    kputs("[EXT4] link: refusing to create . or ..\n");
+    return -1;
+  }
+  if (ext4_inode_read(fs, dir_ino, &dir) != 0 ||
+      (dir.mode & 0xF000u) != 0x4000u) {
+    return -1;
+  }
+  if (ext4_inode_read(fs, ino, &src) != 0) {
+    return -1;
+  }
+  if ((src.mode & 0xF000u) == 0x4000u) {
+    kputs("[EXT4] link: hard linking a directory is not allowed\n");
+    return -1;
+  }
+  if (src.links == 0u || src.links == 0xFFFFu) {
+    kputs("[EXT4] link: link count cannot be raised any further\n");
+    return -1;
+  }
+  state = (UINT32)dir_name_state(fs, dir_ino, name);
+  if (state == 1u) {
+    kputs("[EXT4] link: that name already exists\n");
+    return -1;
+  }
+  if (state != 0u) {
+    return -1; /* the directory could not be read, so "the name is free" is unknown */
+  }
+  ftype = ((src.mode & 0xF000u) == 0xA000u) ? EXT4_FT_SYMLINK : EXT4_FT_REG_FILE;
+  /* The new name is a change to the directory, so the directory's own mtime and
+   * ctime move with it - `stat` on the directory is how a watcher notices that
+   * an entry appeared. The record is rewritten here, before the entry, so a
+   * failed write leaves neither a name nor a count behind; dir_add_entry() then
+   * rewrites the same record (size/blocks/extent tree) as it always does. */
+  {
+    ext4_inode_t fresh;
+
+    if (ext4_inode_read(fs, dir_ino, &fresh) != 0) {
+      return -1;
+    }
+    ext4_stamp_modify(&fresh);
+    if (ext4_inode_write(fs, dir_ino, &fresh) != 0) {
+      kputs("[EXT4] link: directory timestamp write failed\n");
+      return -1;
+    }
+  }
+  src.links++;
+  ext4_stamp_modify(&src);
+  if (ext4_inode_write(fs, ino, &src) != 0) {
+    return -1;
+  }
+  if (dir_add_entry(fs, dir_ino, name, ino, ftype) != 0) {
+    /* Put the count back: the name never landed, so nothing points at the
+     * extra link and the inode must not claim one. */
+    src.links--;
+    (void)ext4_inode_write(fs, ino, &src);
+    kputs("[EXT4] link: the directory entry could not be added\n");
+    return -1;
+  }
+  return 0;
 }
 
 int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
@@ -1285,6 +1513,7 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
         }
         if (parent.links > 0u) {
           parent.links--;
+          ext4_stamp_modify(&parent); /* a name left the directory */
           if (ext4_inode_write(fs, dir_ino, &parent) != 0) {
             kputs("[EXT4] unlink: parent link count update failed\n");
             return -1;
@@ -1391,6 +1620,30 @@ int ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
    * failed bitmap write (or a group/superblock update on the way out) leaked
    * the inode silently. Report the refusal like truncate does above; the name
    * is already gone, so there is nothing left to roll back. */
+  /* i_dtime records when the record was released. Truncate zeroes size and the
+   * map but leaves the record readable, which is exactly the window a recovery
+   * tool looks at: a released inode with i_dtime = 0 is indistinguishable from
+   * one the driver gave up on halfway. A failed write here costs the stamp, not
+   * the delete, so it is reported and the inode is still handed back. */
+  {
+    ext4_inode_t gone;
+    UINT32       now = ext4_now();
+
+    if (ext4_inode_read(fs, found_ino, &gone) == 0) {
+      if (now != 0u) {
+        gone.dtime = now;
+      }
+      /* The last name is gone, so the record no longer owns links: a released
+       * inode that still claims one reads to e2fsck (and to any recovery tool)
+       * as "inode is in use, but has dtime set" and gets reconnected into
+       * lost+found as a phantom file. Real ext4 decrements the count to zero on
+       * the last unlink; do the same here, clock or no clock. */
+      gone.links = 0;
+      if (ext4_inode_write(fs, found_ino, &gone) != 0) {
+        kputs("[EXT4] unlink: released inode not stamped\n");
+      }
+    }
+  }
   if (ext4_free_inode(fs, found_ino) != 0) {
     kputs("[EXT4] unlink: inode release failed\n");
     return -1;
@@ -1624,8 +1877,8 @@ int ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
   if (fs->read_only != 0u) {
     return -1; /* journal needs replay: see ext4_mount() */
   }
-  if (dir_name_len(oldname) == 0u || dir_name_len(newname) == 0u ||
-      dir_name_len(newname) > EXT4_NAME_MAX) {
+  if (dir_name_len_exact(oldname) == 0u || dir_name_len_exact(newname) == 0u ||
+      dir_name_len_exact(newname) > EXT4_NAME_MAX) {
     return -1;
   }
   if (dir_name_eq(oldname, ".") || dir_name_eq(oldname, "..") ||

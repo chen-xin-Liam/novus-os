@@ -79,6 +79,11 @@ UINT32 fat_lookup(fat_fs_t *fs, UINT32 dir, const char *name);
 int    fat_readdir(fat_fs_t *fs, UINT32 dir, vfs_readdir_cb cb, void *arg);
 INT64  fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len);
 int    fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);
+/* Volume size and free space, counted from the allocation table (FAT keeps no
+ * free-cluster counter). Returns -1 when the FAT cannot be read: "unknown" is
+ * not "0 free". */
+int    fat_statfs(fat_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+                  const char **fstype);
 
 /* Debug-only low-level helpers. They are deliberately not part of the VFS
  * adapter: the mounted volume stays read-only for ordinary file calls. */

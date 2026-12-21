@@ -70,6 +70,13 @@ static void put32(UINT8 *p, UINT32 v) {
   p[3] = (UINT8)(v >> 24);
 }
 
+/* One FAT32 entry out of the image's first FAT copy. */
+static UINT32 fat32_word(const UINT8 *img, UINT32 clus) {
+  const UINT8 *p = img + (UINTN)1u * SECTOR + (UINTN)clus * 4u;
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
+}
+
 static void build_image(UINT8 *img, const char *label11) {
   UINT8 *bpb = img;
   UINT8 *fat = img + (UINTN)1u * SECTOR;
@@ -120,6 +127,7 @@ int main(void) {
   const char payload[] = "NOVUS DEBUG CRASH BUNDLE PAYLOAD";
   const char short_payload[] = "SHORT";
   char label[12];
+  UINT32 i;
 
   build_image(image, "DEBUG_FAT32");
   build_image(image_other, "OTHERDISK  ");
@@ -151,6 +159,35 @@ int main(void) {
   CHECK(read_back("BSOD.TXT", short_payload,
                   sizeof(short_payload) - 1u));
   fat_unmount(&fs2);
+
+  /* A volume whose reserved FAT nibble is set. Only the low 28 bits of a FAT32
+   * entry say whether a cluster is free: 0xF0000000 is an *unused* cluster to
+   * every other implementation, but this scan compared the whole 32-bit word
+   * against zero, so a disk with 0xF in those bits looked full and the dump
+   * was refused. The writer also cleared that nibble on its own updates, which
+   * throws away whatever the formatter put there. */
+  build_image(image, "DEBUG_FAT32");
+  for (i = 3u; i < FAT_SECTORS * (SECTOR / 4u); i++) {
+    put32(image + (UINTN)1u * SECTOR + (UINTN)i * 4u, 0xF0000000u);
+  }
+  CHECK(fat_mount(&fs, &dev) == 0);
+  CHECK(fat_write_file(&fs, "BSOD.TXT", payload, sizeof(payload) - 1u) == 0);
+  {
+    UINT32 clus;
+    UINT32 found = 0u;
+
+    for (clus = 3u; clus < FAT_SECTORS * (SECTOR / 4u); clus++) {
+      if ((fat32_word(image, clus) & 0x0FFFFFFFu) != 0u) {
+        found = clus;
+        break;
+      }
+    }
+    CHECK(found != 0u);
+    if (found != 0u) {
+      CHECK((fat32_word(image, found) & 0xF0000000u) == 0xF0000000u);
+    }
+  }
+  fat_unmount(&fs);
 
   /* A different label must not be mistaken for the dump volume. */
   memcpy(image, image_other, sizeof(image));

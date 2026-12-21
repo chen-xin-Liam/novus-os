@@ -67,6 +67,63 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
 static UINT64 g_ticks;
 UINT64 sched_ticks(void) { return g_ticks; }
 
+/* ---- fake TCP peer -------------------------------------------------------
+ *
+ * A truncated UDP answer moves the lookup onto a TCP connection to the same
+ * server: RFC 1035 4.2.2 prefixes the message with its length there and the
+ * 512-byte UDP limit is gone. The resolver drives that connection itself, so
+ * the test stands in for it: it records what was asked, hands back whatever
+ * response the case installed, and lets the clock move so the read loop's
+ * idle bound can expire when a reply is short. */
+
+static UINT8  g_tcp_resp[600];
+static UINT32 g_tcp_resplen;
+static UINT32 g_tcp_rxoff;
+static UINT8  g_tcp_sent[512];
+static UINT32 g_tcp_sentlen;
+static UINT32 g_tcp_open_ip;
+static UINT32 g_tcp_open_port;
+static UINT32 g_tcp_open_count;
+static UINT32 g_tcp_phase_now;
+static UINT64 g_us;
+
+UINT64 cpu_uptime_us(void) { g_us += 1000u; return g_us; }
+void sched_yield(void) {}
+void net_tick(void) {}
+
+int net_tcp_open(UINT32 ip, UINT16 port, const UINT8 *tx, UINT32 txlen) {
+  g_tcp_open_ip = ip;
+  g_tcp_open_port = port;
+  g_tcp_open_count++;
+  g_tcp_phase_now = NET_TCP_OPEN;
+  g_tcp_rxoff = 0;
+  if (tx != (const UINT8 *)0 && txlen != 0u && txlen <= sizeof(g_tcp_sent)) {
+    memcpy(g_tcp_sent, tx, txlen);
+    g_tcp_sentlen = txlen;
+  }
+  return 0;
+}
+void net_tcp_close(void) { g_tcp_phase_now = NET_TCP_IDLE; }
+int  net_tcp_phase(void) { return (int)g_tcp_phase_now; }
+int  net_tcp_tx_rc(void) { return 0; }
+void net_tcp_kick(UINT64 now_us) { (void)now_us; }
+UINT32 net_tcp_rx_len(void) { return g_tcp_resplen - g_tcp_rxoff; }
+const UINT8 *net_tcp_rx_data(void) { return g_tcp_resp + g_tcp_rxoff; }
+int net_tcp_send(const UINT8 *data, UINT32 len) {
+  if (len > sizeof(g_tcp_sent) - g_tcp_sentlen) {
+    return -1;
+  }
+  memcpy(g_tcp_sent + g_tcp_sentlen, data, len);
+  g_tcp_sentlen += len;
+  return 0;
+}
+void net_tcp_consume(UINT32 n) {
+  if (n > g_tcp_resplen - g_tcp_rxoff) {
+    n = g_tcp_resplen - g_tcp_rxoff;
+  }
+  g_tcp_rxoff += n;
+}
+
 /* The log lines are part of what the resolver says: "no such name" and
  * "server error" are different outcomes for the caller. */
 static char   g_log[512];
@@ -415,8 +472,11 @@ int main(void) {
   rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
   off += 4u;
   net_dns_input(rep, off, k_peer, k_sport);
-  ok(net_dns_status() == 3, "truncated response is a failure");
+  ok(net_dns_status() == 4, "truncated response asks for a TCP retry");
   ok(net_dns_addr() == 0u, "no address from a truncated response");
+  /* The lookup has moved to TCP, so a stray UDP message must not decide it. */
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 4, "UDP replies are ignored once the lookup moved to TCP");
 
   /* 12. An answer that is not 4 bytes of IPv4 is not an address. */
   ok(net_dns_resolve("example.com") == 0, "resolve for the rdlen test");
@@ -558,6 +618,170 @@ int main(void) {
   net_dns_input(rep, off, k_peer, k_sport);
   ok(net_dns_status() == 3, "SERVFAIL is a failure");
   ok(strstr(g_log, "server error") != NULL, "SERVFAIL says server error");
+
+  /* 19. The A record of a CNAME target kept in the additional section. Windows
+   *     DNS Server answers this way: ANCOUNT holds only the CNAME and the
+   *     address rides in ARCOUNT. The parser used to walk ANCOUNT alone, so the
+   *     lookup ended as "no A record" although the message carried the address
+   *     of the very name it had just been pointed at. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the additional-A test");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u); /* ARCOUNT */
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u); /* CNAME -> cdn.example.net */
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 9u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "A record in the additional section is taken");
+  ok(net_dns_addr() == 0x0900000Au, "address from the additional section");
+
+  /* 20. The same address with no answer records at all: the additionals are
+   *     searched for the chased name on their own. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the bare additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "example.com", 1u, 4u);
+  rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 7u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 2, "additional-only answer accepted");
+  ok(net_dns_addr() == 0x0700000Au, "address from an additional-only answer");
+
+  /* 21. ...but only for the name being chased. An A record for some other host
+   *     in the additionals is not this name's address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the foreign additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "evil.test", 1u, 4u);
+  rep[off + 0] = 6u; rep[off + 1] = 6u; rep[off + 2] = 6u; rep[off + 3] = 6u;
+  off += 4u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "foreign additional record is not the answer");
+  ok(net_dns_addr() == 0u, "no address from a foreign additional");
+
+  /* 22. A CNAME in the additionals is not followed: the chase belongs to the
+   *     answer section, and a message with no A record still has no address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the additional-CNAME");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 0u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_record(rep, off, "example.com", 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 3, "an additional CNAME is not followed");
+  ok(net_dns_addr() == 0u, "no address from an additional CNAME");
+
+  /* 23. A malformed additional record aborts the parse; the lookup stays in
+   *     flight for the retry instead of answering with something else. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the torn additional");
+  log_reset();
+  off = reply_header(rep, 0x81u, 1u, 1u);
+  put_be16(rep + 8, 1u);
+  off = put_question(rep, off);
+  off = put_a_answer(rep, off, 5u, 17u);
+  off = put_name(rep, off, "cdn.example.net");
+  off = put_record(rep, off, "cdn.example.net", 1u, 4u);
+  /* the rdlen says 4 but only two bytes are there */
+  rep[off + 0] = 10u; rep[off + 1] = 0u;
+  off += 2u;
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 1, "a torn additional record aborts the parse");
+  ok(net_dns_addr() == 0u, "no address from a torn additional record");
+
+  /* 24. A truncated UDP answer is finished over TCP: the same question goes to
+   *     the same server on port 53, prefixed with its length, and the full
+   *     answer that comes back is what the caller gets. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the TCP retry");
+  log_reset();
+  off = reply_header(rep, 0x83u, 1u, 0u); /* QR + TC, nothing else */
+  off = put_question(rep, off);
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 4, "TC leaves the lookup waiting for TCP");
+  ok(strstr(g_log, "retrying over TCP") != NULL, "the log says the retry is over TCP");
+  {
+    UINT32 qlen = g_qlen;
+    UINT32 alen;
+
+    off = reply_header(rep, 0x81u, 1u, 1u);
+    off = put_question(rep, off);
+    off = put_a_answer(rep, off, 1u, 4u);
+    rep[off + 0] = 10u; rep[off + 1] = 0u; rep[off + 2] = 0u; rep[off + 3] = 5u;
+    off += 4u;
+    alen = off;
+    g_tcp_resp[0] = (UINT8)(alen >> 8);
+    g_tcp_resp[1] = (UINT8)alen;
+    memcpy(g_tcp_resp + 2, rep, alen);
+    g_tcp_resplen = alen + 2u;
+    g_tcp_rxoff = 0;
+    g_tcp_sentlen = 0;
+    g_tcp_open_count = 0;
+    g_tcp_open_ip = 0;
+    g_tcp_open_port = 0;
+    g_us = 0;
+
+    ok(net_dns_tcp() == 0, "net_dns_tcp finishes the truncated lookup");
+    ok(net_dns_status() == 2, "the TCP answer latches state 2");
+    ok(net_dns_addr() == 0x0500000Au, "address out of the TCP answer");
+    ok(g_tcp_open_count == 1u, "one TCP connection was opened");
+    ok(g_tcp_open_ip == k_peer, "TCP retry goes to the server that answered");
+    ok(g_tcp_open_port == 53u, "TCP retry uses the DNS port");
+    ok(g_tcp_sentlen == qlen + 2u, "the TCP request is the question plus a length");
+    ok(g_tcp_sent[0] == (UINT8)(qlen >> 8) && g_tcp_sent[1] == (UINT8)qlen,
+       "the length prefix is the query length");
+    ok(memcmp(g_tcp_sent + 2, g_query, qlen) == 0,
+       "the TCP payload is the question already built for UDP");
+  }
+
+  /* 25. A TCP reply that promises more bytes than it delivers, or a message
+   *     shorter than a DNS header, is a failure - not an answer with a zero
+   *     address. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the short TCP reply");
+  off = reply_header(rep, 0x83u, 1u, 0u);
+  off = put_question(rep, off);
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 4, "TC again leaves the lookup waiting for TCP");
+  g_tcp_resp[0] = 0u;
+  g_tcp_resp[1] = 100u; /* promises 100 bytes */
+  memcpy(g_tcp_resp + 2, rep, off); /* delivers fewer */
+  g_tcp_resplen = off + 2u;
+  g_tcp_rxoff = 0;
+  g_us = 0;
+  ok(net_dns_tcp() == -1, "a short TCP reply fails the lookup");
+  ok(net_dns_status() == 3, "a short TCP reply leaves state 3");
+  ok(net_dns_addr() == 0u, "no address from a short TCP reply");
+
+  /* 26. A server that still sets TC on TCP has nothing more to give: that is a
+   *     failure, and it must not loop back into another retry. */
+  ok(net_dns_resolve("example.com") == 0, "resolve for the TC-over-TCP reply");
+  off = reply_header(rep, 0x83u, 1u, 0u);
+  off = put_question(rep, off);
+  net_dns_input(rep, off, k_peer, k_sport);
+  ok(net_dns_status() == 4, "TC before the TCP retry");
+  { UINT32 alen;
+    log_reset();
+    off = reply_header(rep, 0x83u, 1u, 0u);
+    off = put_question(rep, off);
+    alen = off;
+    g_tcp_resp[0] = (UINT8)(alen >> 8);
+    g_tcp_resp[1] = (UINT8)alen;
+    memcpy(g_tcp_resp + 2, rep, alen);
+    g_tcp_resplen = alen + 2u;
+    g_tcp_rxoff = 0;
+    g_us = 0;
+    ok(net_dns_tcp() == -1, "TC over TCP fails the lookup");
+    ok(net_dns_status() == 3, "TC over TCP leaves state 3");
+    ok(strstr(g_log, "truncated over TCP") != NULL, "the log says the TCP answer was truncated");
+  }
 
   printf("%u checks, %u failures\n", g_checks, g_fails);
   return g_fails == 0u ? 0 : 1;

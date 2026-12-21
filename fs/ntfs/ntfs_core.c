@@ -376,6 +376,7 @@ int ntfs_attr_load(ntfs_fs_t *fs, UINT32 rec, UINT32 type, ntfs_attr_t *out) {
   }
   out->type = type;
   out->non_resident = a[8];
+  out->flags = ntf_le16(a + 0x0C);
   if (a[8] == 0u) {
     UINT32 voff = ntf_le16(a + 0x14);
 
@@ -601,6 +602,43 @@ int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size) {
   return 0;
 }
 
+/* NTFS $DATA can name a stream whose bytes on the medium are *not* the file's
+ * bytes: attribute flag 0x0001 means LZNT1 (every 16 clusters form a
+ * compression unit, the last one padded, sparse units standing for zeroes),
+ * flag 0x4000 means EFS. This driver implements neither decoder, and until now
+ * it never looked at the flags at all: the runlist of a compressed file is a
+ * perfectly valid runlist, so `ntfs_data_read()` walked it and handed back the
+ * *encoded* bytes as file content. A compressed file therefore copied out
+ * looking complete and being garbage, an encrypted one exposed ciphertext as
+ * if it were text, and nothing in the log or the status line said so. A
+ * refusal is the only honest answer a driver without the decoder can give, and
+ * it is what the other unimplemented shapes (sparse NTFS writes, multi-record
+ * $INDEX_ALLOCATION) already do.
+ *
+ * Resident data is never encoded - LZNT1 is only chosen once the value has to
+ * live in clusters, and EFS data never fits in the record - so callers check
+ * this only on the non-resident path, and a record whose flag is set with the
+ * value still in the record keeps reading.
+ *
+ * Returns 1 when the stream is encoded (having logged once per cause), 0 when
+ * the bytes on the medium are the file's bytes. */
+static int ntf_data_encoded(UINT16 flags, UINT32 rec) {
+  static UINT32 reported;
+
+  if ((flags & (NTFS_ATTR_F_COMPRESSED | NTFS_ATTR_F_ENCRYPTED)) == 0u) {
+    return 0;
+  }
+  if (reported < 8u) {
+    reported++;
+    kputs("[NTFS] record ");
+    kputs_hex(rec);
+    kputs(((flags & NTFS_ATTR_F_ENCRYPTED) != 0u)
+              ? " is EFS-encrypted; this driver cannot decode it, refusing\n"
+              : " is LZNT1-compressed; this driver cannot decode it, refusing\n");
+  }
+  return 1;
+}
+
 int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
                    UINT32 len) {
   UINT8  rbuf[NTFS_RECORD_SIZE];
@@ -633,6 +671,9 @@ int ntfs_data_read(ntfs_fs_t *fs, UINT32 rec, UINT64 off, void *buf,
   size = ntf_le64(a + 0x30);
   if (off >= size) {
     return 0;
+  }
+  if (ntf_data_encoded(ntf_le16(a + 0x0C), rec) != 0) {
+    return -1;
   }
   if (off + len > size) {
     len = (UINT32)(size - off);
@@ -1377,6 +1418,13 @@ int ntfs_data_truncate(ntfs_fs_t *fs, UINT32 rec) {
   if (found == 0 || alen < NTFS_ATTR_HDR) {
     return -1;
   }
+  /* Emptying the stream writes a new runlist and new allocated size for units
+   * this driver cannot decode - the file would end up with a layout nothing
+   * matches, which is exactly the corruption the read path now refuses. */
+  if (recbuf[off_a + 8] != 0u &&
+      ntf_data_encoded(ntf_le16(recbuf + off_a + 0x0C), rec) != 0) {
+    return -1;
+  }
   if (recbuf[off_a + 8] == 0u) {
     /* Resident: the value is inside the record, so dropping it is a field
      * write. The bytes are zeroed too - they would otherwise sit in the
@@ -1450,6 +1498,13 @@ int ntfs_data_write(ntfs_fs_t *fs, UINT32 rec, UINT64 off, const void *buf,
     return -1;
   }
   if (ntfs_attr_load(fs, rec, NTFS_AT_DATA, &at) != 0) {
+    return -1;
+  }
+  /* Writing into an encoded stream would need the same decoder, and the write
+   * would land plain bytes where the volume expects an LZNT1 unit - a file
+   * that reads back as its own compressed soup. Refuse, as the read path does. */
+  if (at.non_resident != 0u && ntf_data_encoded(at.flags, rec) != 0) {
+    kfree(at.value);
     return -1;
   }
   if (!at.non_resident) {
@@ -2011,6 +2066,69 @@ int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode) {
     return -1;
   }
   *mode = (ntf_le16(buf + 0x16) & NTFS_REC_DIR) ? 2u : 1u;
+  return 0;
+}
+
+/* Free/total bytes of the volume.
+ *
+ * ext4 and NovusFS answer this from a counter in their superblock. NTFS has no
+ * such counter: the only record of what is free is $Bitmap, so the answer has
+ * to be counted. The file manager, `df` and every "is there room for this"
+ * question read it through `vfs_space_path()` -> `vfs_fs_t::statfs`, and this
+ * driver never set that hook, so an NTFS volume answered "space unknown" while
+ * a Windows machine on the same disk answered exactly. Counting the bitmap is
+ * what Windows itself does when `$Volume`'s free-cluster hint is stale.
+ *
+ * The tail of the last byte past `cluster_count` is not part of the volume
+ * (NTFS marks it in use so the allocator never hands it out) and is not
+ * counted here. A bitmap that cannot be read returns -1: reporting "0 free"
+ * would tell the user the disk is full, and a caller might delete files over
+ * a read error. */
+int ntfs_statfs(ntfs_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+                const char **fstype) {
+  UINT8  chunk[512];
+  UINT64 off = 0u;
+  UINT64 used = 0u;
+  UINT64 free_clusters;
+
+  if (fs == NULL || fs->mounted == 0u || fs->cluster_size == 0u ||
+      fs->cluster_count == 0u || fs->bmp_n_runs == 0u) {
+    return -1;
+  }
+  while (off < fs->cluster_count) {
+    UINT64 left = fs->cluster_count - off;
+    UINT32 want = (UINT32)((left + 7u) / 8u);
+    UINT32 lim;
+    UINT32 i;
+
+    if (want > (UINT32)sizeof(chunk)) {
+      want = (UINT32)sizeof(chunk);
+    }
+    if (ntf_run_read(fs, fs->bmp_runs, fs->bmp_n_runs, off / 8u, chunk,
+                     want) != 0) {
+      return -1;
+    }
+    lim = want * 8u;
+    if (lim > left) {
+      lim = (UINT32)left;
+    }
+    for (i = 0u; i < lim; i++) {
+      if (((chunk[i / 8u] >> (i % 8u)) & 1u) != 0u) {
+        used++;
+      }
+    }
+    off += lim;
+  }
+  free_clusters = fs->cluster_count - used;
+  if (total != NULL) {
+    *total = fs->cluster_count * (UINT64)fs->cluster_size;
+  }
+  if (free_bytes != NULL) {
+    *free_bytes = free_clusters * (UINT64)fs->cluster_size;
+  }
+  if (fstype != NULL) {
+    *fstype = "ntfs";
+  }
   return 0;
 }
 

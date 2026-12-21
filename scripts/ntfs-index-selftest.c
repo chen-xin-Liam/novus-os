@@ -330,12 +330,12 @@ static int attr_set_vlen(ntfs_fs_t *fs, UINT32 recno, UINT32 type,
 
 /* Build one directory record whose index lives in `nrec` records of `rsize`
  * bytes at `lcn`. `bm_nonres` puts $BITMAP in its own cluster, and
- * `root_name` gives $INDEX_ROOT one named separator - the last name of a
- * child record, which is how a real tree looks. */
-static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
-                     UINT32 parent, UINT32 rsize, UINT64 lcn, UINT64 clusters,
-                     UINT32 nrec, int bm_nonres, UINT8 bits, UINT64 bm_lcn,
-                     const char *root_name) {
+ * `root_names` gives $INDEX_ROOT its separators - the last name of each child
+ * record, which is how a real tree looks. One separator per child record. */
+static int build_dir_n(ntfs_fs_t *fs, UINT32 recno, const char *name,
+                       UINT32 parent, UINT32 rsize, UINT64 lcn, UINT64 clusters,
+                       UINT32 nrec, int bm_nonres, UINT8 bits, UINT64 bm_lcn,
+                       const char *const *root_names, UINT32 nroot) {
   UINT8  rec[NTFS_RECORD_SIZE];
   UINT8  v[512];
   UINT32 off = 0x38u;
@@ -371,14 +371,14 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
   off += attr_resident(rec, off, NTFS_AT_FILE_NAME, id++, v, 0x42u + n * 2u);
 
   /* INDEX_ROOT: declares the record size and, for a real tree, keeps one
-   * named separator pointing at record 0. */
+   * named separator per child record, each pointing at its own VCN. */
   memset(v, 0, sizeof(v));
   put32(v, NTFS_AT_FILE_NAME);
   put32(v + 4, 1u);                  /* COLLATION_FILE_NAME */
   put32(v + 8, rsize);               /* index record size */
   v[0x0C] = (UINT8)clusters;
   put32(v + 0x10, 0x10u);            /* entries offset */
-  if (root_name == NULL) {
+  if (root_names == NULL || nroot == 0u) {
     put32(v + 0x14, 0x28u);          /* total */
     put32(v + 0x18, 0x28u);          /* allocated */
     v[0x1C] = 1u;                    /* has index allocation */
@@ -387,10 +387,17 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
     off += attr_resident(rec, off, NTFS_AT_INDEX_ROOT, id++, v, 0x38u);
   } else {
     UINT32 at = 0x20u;
-    UINT32 elen = put_entry(v, at, root_name, 1000u, 0u);
+    UINT32 k;
 
-    put16(v + at + 12u, NTFS_IDX_HAS_CHILD); /* entry points at record 0 */
-    at += elen;
+    for (k = 0u; k < nroot; k++) {
+      UINT32 elen = put_entry(v, at, root_names[k], 1000u, 0u);
+      UINT32 keylen = 0x42u + (UINT32)strlen(root_names[k]) * 2u;
+
+      put16(v + at + 12u, NTFS_IDX_HAS_CHILD); /* entry points at record k */
+      put32(v + at + 0x10u + keylen, k);       /* child VCN */
+      put32(v + at + 0x10u + keylen + 4u, 0u);
+      at += elen;
+    }
     at += put_last(v, at);
     put32(v + 0x14, at);             /* total */
     put32(v + 0x18, at);             /* allocated */
@@ -415,6 +422,76 @@ static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
   off += 8u;
   put32(rec + 0x18, off);
   return ntfs_record_write(fs, recno, rec);
+}
+
+/* The same with at most one separator, which is what every older case uses. */
+static int build_dir(ntfs_fs_t *fs, UINT32 recno, const char *name,
+                     UINT32 parent, UINT32 rsize, UINT64 lcn, UINT64 clusters,
+                     UINT32 nrec, int bm_nonres, UINT8 bits, UINT64 bm_lcn,
+                     const char *root_name) {
+  const char *one[1];
+
+  if (root_name == NULL) {
+    return build_dir_n(fs, recno, name, parent, rsize, lcn, clusters, nrec,
+                       bm_nonres, bits, bm_lcn, NULL, 0u);
+  }
+  one[0] = root_name;
+  return build_dir_n(fs, recno, name, parent, rsize, lcn, clusters, nrec,
+                     bm_nonres, bits, bm_lcn, one, 1u);
+}
+
+/* Does the UTF-16 form of `name` appear in index record `vcn` on the medium? */
+static int record_has_name(ntfs_fs_t *fs, UINT64 lcn, UINT32 rsize, UINT32 vcn,
+                           const char *name) {
+  UINT8  buf[8192];
+  UINT8  want[2u * 256u];
+  UINT32 n = (UINT32)strlen(name);
+  UINT32 i;
+
+  if (n == 0u || n > 255u || rsize > sizeof(buf)) {
+    return 0;
+  }
+  if (blkdev_read(fs->dev, lcn * fs->sectors_per_cluster +
+                              (UINT64)vcn * rsize / SECTOR,
+                  rsize / SECTOR, buf) != 0) {
+    return 0;
+  }
+  for (i = 0u; i < n; i++) {
+    want[i * 2u] = (UINT8)name[i];
+    want[i * 2u + 1u] = 0u;
+  }
+  for (i = 0u; i + n * 2u <= rsize; i++) {
+    if (memcmp(buf + i, want, n * 2u) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Does the little-endian 64-bit `value` appear in index record `vcn`? */
+static int record_has_u64(ntfs_fs_t *fs, UINT64 lcn, UINT32 rsize, UINT32 vcn,
+                          UINT64 value) {
+  UINT8  buf[8192];
+  UINT8  want[8];
+  UINT32 i;
+
+  if (rsize > sizeof(buf)) {
+    return 0;
+  }
+  if (blkdev_read(fs->dev, lcn * fs->sectors_per_cluster +
+                              (UINT64)vcn * rsize / SECTOR,
+                  rsize / SECTOR, buf) != 0) {
+    return 0;
+  }
+  for (i = 0u; i < 8u; i++) {
+    want[i] = (UINT8)((value >> (8u * i)) & 0xFFu);
+  }
+  for (i = 0u; i + 8u <= rsize; i++) {
+    if (memcmp(buf + i, want, 8u) == 0) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /* One file record whose $DATA is non-resident: `clusters` clusters at `lcn`,
@@ -1204,7 +1281,134 @@ int main(void) {
     }
   }
 
-  /* --- 22. everything reads the same after a remount ------------------ */
+  /* --- 22. a write into a two-record tree lands in the record that owns it */
+  /* Windows grows a directory past one INDX record and keeps one named
+   * separator per child in $INDEX_ROOT. Every write used to be refused on that
+   * shape ("the tree editor is not implemented"), so a folder Windows had
+   * filled could not be written to at all. A one-level tree is now routed: the
+   * create belongs to exactly one record, and only that record is rebuilt. */
+  {
+    static const char *const rec_names[4] = {"a1", "b2", "n1", "y1"};
+    static const char *const seps[2] = {"m", "z"};
+    UINT32 d = 0u;
+    UINT32 made = 0u;
+    UINT64 idx_lcn = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 2u, &idx_lcn) == 0);
+    write_records(&fs, idx_lcn, 4096u, 2u, rec_names, 2u);
+    CHECK(build_dir_n(&fs, d, "tree", fs.root_record, 4096u, idx_lcn, 2u, 2u,
+                      0, 0x03u, 0u, seps, 2u) == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 4u);
+
+    /* "c3" sorts between "b2" and the first separator: record 0 owns it. */
+    made = ntfs_create_with_data(&fs, d, "c3", (const UINT8 *)"x", 1u);
+    CHECK(made != 0u);
+    CHECK(record_has_name(&fs, idx_lcn, 4096u, 0u, "c3"));
+    CHECK(!record_has_name(&fs, idx_lcn, 4096u, 1u, "c3"));
+
+    /* "x9" sorts between the two separators: record 1 owns it. */
+    made = ntfs_create_with_data(&fs, d, "x9", (const UINT8 *)"x", 1u);
+    CHECK(made != 0u);
+    CHECK(record_has_name(&fs, idx_lcn, 4096u, 1u, "x9"));
+    CHECK(!record_has_name(&fs, idx_lcn, 4096u, 0u, "x9"));
+
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 6u);
+    CHECK(ls_has(&ls, "c3"));
+    CHECK(ls_has(&ls, "x9"));
+    CHECK(ls_has(&ls, "a1")); /* record 0 still whole */
+    CHECK(ls_has(&ls, "y1")); /* record 1 still whole */
+
+    /* Past the last separator no child owns the name. Appending it to the last
+     * record would put a name behind the separator that bounds it, so the
+     * create must fail instead. */
+    CHECK(ntfs_creat(&fs, d, "zz9") == 0u);
+    /* A separator is an entry of the root, not of a leaf. */
+    CHECK(ntfs_creat(&fs, d, "m") == 0u);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 6u);
+
+    /* A size update has to find the entry in record 1: only record 0 used to
+     * be patched, so a file past the first record reported its creation size
+     * for ever. */
+    CHECK(ntfs_size_sync(&fs, made, 8192u, 9000u) == 0);
+    CHECK(record_has_u64(&fs, idx_lcn, 4096u, 1u, 9000u));
+    CHECK(!record_has_u64(&fs, idx_lcn, 4096u, 0u, 9000u));
+
+    /* Deleting one name from each record leaves the rest in place. */
+    CHECK(ntfs_unlink(&fs, d, "a1") == 0);
+    CHECK(ntfs_unlink(&fs, d, "n1") == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 4u);
+    CHECK(!ls_has(&ls, "a1"));
+    CHECK(!ls_has(&ls, "n1"));
+    CHECK(ls_has(&ls, "b2"));
+    CHECK(ls_has(&ls, "y1"));
+    CHECK(ls_has(&ls, "c3"));
+    CHECK(ls_has(&ls, "x9"));
+  }
+
+  /* --- 23. a full leaf is refused instead of overflowing it ------------- */
+  /* The routed record is the only record the name may go into, so a record
+   * with no room has to fail the create. Spilling into the next record would
+   * put a name behind the separator that bounds it, and the root would then
+   * point at a record whose names are outside its range. */
+  {
+    static const char *const list[18] = {
+        "a0f00001", "a0f00002", "a0f00003", "a0f00004",
+        "a0f00005", "a0f00006", "a0f00007", "a0f00008",
+        "a0f00009", "n5",       "n6",       "n7",
+        "n8",       "n9",       "n10",      "n11",
+        "n12",      "n13"};
+    static const char *const seps[2] = {"m", "z"};
+    UINT32 d = 0u;
+    UINT64 idx_lcn = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 1u, &idx_lcn) == 0); /* two 1 KiB records */
+    /* Nine 8-character names take 936 of the 944 bytes a 1 KiB record has for
+     * entries, so the tenth is what the create below tries to add. */
+    write_records(&fs, idx_lcn, 1024u, 2u, list, 9u);
+    CHECK(build_dir_n(&fs, d, "full", fs.root_record, 1024u, idx_lcn, 1u, 2u,
+                      0, 0x03u, 0u, seps, 2u) == 0);
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 18u);
+    CHECK(ntfs_creat(&fs, d, "a0f00000") == 0u); /* sorts into the full one */
+    CHECK(!record_has_name(&fs, idx_lcn, 1024u, 0u, "a0f00000"));
+    CHECK(!record_has_name(&fs, idx_lcn, 1024u, 1u, "a0f00000"));
+    ls_reset(&ls);
+    CHECK(ntfs_readdir(&fs, d, ls_cb, &ls) == 0);
+    CHECK(ls.n == 18u);
+  }
+
+  /* --- 24. a leaf whose names fall outside its range is not rewritten --- */
+  /* The separator says "everything in this record sorts before m". A record
+   * that also holds "p9" is a tree this driver does not understand, and
+   * rebuilding it would spread the inconsistency over a write that reports
+   * success. */
+  {
+    static const char *const bad[4] = {"a1", "p9", "a1", "p9"}; /* p9 > m */
+    static const char *const seps[2] = {"m", "z"};
+    UINT32 d = 0u;
+    UINT64 idx_lcn = 0u;
+
+    CHECK(ntfs_record_alloc(&fs, &d) == 0);
+    CHECK(ntf_cluster_alloc(&fs, 1u, &idx_lcn) == 0);
+    write_records(&fs, idx_lcn, 1024u, 2u, bad, 2u);
+    CHECK(build_dir_n(&fs, d, "outrange", fs.root_record, 1024u, idx_lcn, 1u,
+                      2u, 0, 0x03u, 0u, seps, 2u) == 0);
+    CHECK(ntfs_creat(&fs, d, "c0") == 0u);
+    CHECK(!record_has_name(&fs, idx_lcn, 1024u, 0u, "c0"));
+  }
+
+  /* --- 25. everything reads the same after a remount ------------------ */
   ntfs_unmount(&fs);
   CHECK(ntfs_mount(&fs, &dev) == 0);
   ls_reset(&ls);

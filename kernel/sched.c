@@ -67,10 +67,67 @@ extern void sched_enter(UINT64 frame) __attribute__((noreturn));
 
 static task_t g_tasks[SCHED_MAX_TASKS];
 
+/* Descriptors belong to the program, not to the thread that happened to call
+ * open(). sched_create_thread() used to memcpy the parent's table into the new
+ * thread, which made each thread a private descriptor namespace: a file opened
+ * in a worker thread was invisible to the main thread, and close() in one
+ * thread left the other threads holding descriptors that were gone from the
+ * medium's point of view while still looking open in their copy. Threads now
+ * share one table through fd_owner. */
+task_t *task_fd_table(task_t *t) {
+  UINT32 guard = 0;
+
+  if (t == NULL) {
+    return NULL;
+  }
+  while (t->fd_owner != NULL && guard++ < SCHED_MAX_TASKS) {
+    t = t->fd_owner;
+  }
+  return t;
+}
+
+/* Hand the descriptor table of `t` to a live thread before `t`'s slot is
+ * reused. Without this, reaping the owner would leave its threads pointing at
+ * a slot that is about to hold an unrelated program - whose descriptors the
+ * threads would then read and close. The copy is only made when there is an
+ * heir; a task with no threads left keeps its table and the caller clears it. */
+void sched_fd_handoff(task_t *t) {
+  task_t *heir = NULL;
+  UINT32  i;
+
+  if (t == NULL || t->fd_owner != NULL) {
+    return;
+  }
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *other = &g_tasks[i];
+
+    if (other == t || other->state == TASK_FREE || other->state == TASK_EXITED) {
+      continue;
+    }
+    if (other->fd_owner == t) {
+      heir = other;
+      break;
+    }
+  }
+  if (heir == NULL) {
+    return;
+  }
+  memcpy(heir->fd, t->fd, sizeof(heir->fd));
+  memcpy(heir->fd_state, t->fd_state, sizeof(heir->fd_state));
+  heir->fd_owner = NULL;
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    if (&g_tasks[i] != t && &g_tasks[i] != heir &&
+        g_tasks[i].fd_owner == t) {
+      g_tasks[i].fd_owner = heir;
+    }
+  }
+}
+
 int sched_fs_busy(const struct vfs_fs *fs, UINT32 ino) {
   for (UINT32 i = 0; i < SCHED_MAX_TASKS; i++) {
     const task_t *task = &g_tasks[i];
     if (task->state == TASK_FREE || task->state == TASK_EXITED) continue;
+    if (task->fd_owner != NULL) continue; /* a thread borrows its owner's */
     for (UINT32 j = 0; j < TASK_FD_MAX; j++) {
       if (task->fd[j].used && task->fd[j].fs == fs &&
           (ino == 0u || task->fd[j].ino == ino)) return 1;
@@ -342,7 +399,14 @@ static void task_reap(task_t *t) {
     return;
   }
   t->exit_code = 0;
-  /* Last: the slot is only reusable once nothing above can still need it. */
+  /* Last: the slot is only reusable once nothing above can still need it.
+   * Descriptors go with it - a task that skipped exit_resources() (killed
+   * before it ever ran, say) must not leave a thread pointing at a slot that
+   * is about to hold another program. */
+  sched_fd_handoff(t);
+  memset(t->fd, 0, sizeof(t->fd));
+  memset(t->fd_state, 0, sizeof(t->fd_state));
+  t->fd_owner = NULL;
   t->state = TASK_FREE;
 }
 
@@ -880,8 +944,15 @@ INT64 sched_fork(const trap_frame_t *frame) {
   child->owns_space = 1;
   child->owns_uid = (cuid != UID_KERNEL) ? 1u : 0u;
   child->zombie_since = 0u;
-  memcpy(child->fd, parent->fd, sizeof(child->fd));
-  memcpy(child->fd_state, parent->fd_state, sizeof(child->fd_state));
+  /* fork() copies the descriptors the *program* has, so read them through the
+   * owner: the caller may be a thread, whose own fd[] is unused now that
+   * threads share the group's table. */
+  {
+    task_t *ptab = task_fd_table(parent);
+
+    memcpy(child->fd, ptab->fd, sizeof(child->fd));
+    memcpy(child->fd_state, ptab->fd_state, sizeof(child->fd_state));
+  }
   memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
   trap_frame_t *saved = (trap_frame_t *)(UINTN)child->rsp;
   *saved = *frame;
@@ -1028,12 +1099,11 @@ INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
   child->space = parent->space;
   child->cr3 = parent->cr3;
   signal_reset(&child->sig);
-  /* A thread's descriptors are its own copy for now: sharing one table
-   * between threads would need a reference count on every slot, and a
-   * program that closes a descriptor in one thread would otherwise close
-   * it in all of them. */
-  memcpy(child->fd, parent->fd, sizeof(child->fd));
-  memcpy(child->fd_state, parent->fd_state, sizeof(child->fd_state));
+  /* The descriptors are the program's, not the thread's: point at the table
+   * the parent uses (the parent may itself be a thread). Nothing is copied,
+   * so open()/close()/dup() in any thread is visible to all of them - and a
+   * forked child still gets its own copy, see sched_create_user(). */
+  child->fd_owner = (parent->fd_owner != NULL) ? parent->fd_owner : parent;
   memcpy(child->fx_state, parent->fx_state, sizeof(child->fx_state));
 
   child->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
@@ -1643,8 +1713,16 @@ int sched_exec_current(trap_frame_t *frame, const char *path) {
    * to changes. */
   t->slice = task_slice(t);
   signal_reset(&t->sig);
-  memset(t->fd, 0, sizeof(t->fd));
-  memset(t->fd_state, 0, sizeof(t->fd_state));
+  /* Descriptors do not survive exec, and for a thread that means the whole
+   * program's table - not the private array this task never used. */
+  {
+    task_t *ftab = task_fd_table(t);
+
+    if (ftab != NULL) {
+      memset(ftab->fd, 0, sizeof(ftab->fd));
+      memset(ftab->fd_state, 0, sizeof(ftab->fd_state));
+    }
+  }
   memset(frame, 0, sizeof(*frame));
   frame->rip = entry;
   frame->cs = (t->abi == TASK_ABI_WOW32) ? GDT_SEL_UCODE32 : GDT_SEL_UCODE;
@@ -1759,6 +1837,11 @@ static void sched_reap_zombies(void) {
 }
 
 static void exit_resources(task_t *t) {
+  /* A live thread keeps the program's descriptors: hand the table over before
+   * this slot is cleared, or the threads would go on reading a table whose
+   * owner has gone. A thread exiting on its own owns nothing here - its
+   * fd[]/fd_state[] are unused, and clearing them touches no one else. */
+  sched_fd_handoff(t);
   memset(t->fd, 0, sizeof(t->fd));
   memset(t->fd_state, 0, sizeof(t->fd_state));
   ipc_owner_exit(t->pid);

@@ -218,7 +218,13 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IFILE);
   if (ino == 0) {
-    kputs("[NOVS] creat: no free inode\n");
+    /* Two different failures used to share one message here, and "no free
+     * inode" was the one that was printed even when the medium refused the
+     * write: the volume claimed it was full while it had hundreds of inodes
+     * to give. Say what actually happened. */
+    kputs(fs->alloc_err != 0u
+              ? "[NOVS] creat: inode table write failed (device error)\n"
+              : "[NOVS] creat: no free inode\n");
     return 0;
   }
   if (novusfs_inode_read(fs, dir_ino, &pdin) != 0) {
@@ -591,7 +597,9 @@ UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name) {
   }
   ino = novusfs_inode_alloc(fs, NOVUSFS_IDIR);
   if (ino == 0) {
-    kputs("[NOVS] mkdir: no free inode\n");
+    kputs(fs->alloc_err != 0u
+              ? "[NOVS] mkdir: inode table write failed (device error)\n"
+              : "[NOVS] mkdir: no free inode\n");
     return 0;
   }
   if (novusfs_inode_read(fs, ino, &ndin) != 0) {

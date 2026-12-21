@@ -8,9 +8,18 @@
  * must not flood the serial log. */
 static UINT32 iso_reported;
 
+/* One line per boot per geometry problem: a refused volume is asked about from
+ * several call sites (the mount table probe, the file manager, the installer),
+ * and each of them must not print its own copy. */
+static UINT32 iso_geom_reported;
+
 static UINT32 le32(const UINT8 *p) {
   return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
          ((UINT32)p[3] << 24);
+}
+
+static UINT32 le16(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8);
 }
 
 /* Rock Ridge ("SP"/"NM") support lives further down; mount() needs the first
@@ -62,8 +71,14 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   UINT8  vd[ISO9660_SECTOR];
   UINT32 prim_lba = 0;
   UINT32 prim_size = 0;
+  UINT32 prim_vol = 0;
+  UINT32 prim_lbs = 0;
   UINT32 jol_lba = 0;
   UINT32 jol_size = 0;
+  UINT32 jol_vol = 0;
+  UINT32 jol_lbs = 0;
+  UINT32 lbs;
+  UINT32 cap_blocks;
   UINT32 lba;
   /* The chosen descriptor's root directory record, kept for the SUSP check:
    * the "SP" entry that turns "NM" into a name lives in this one record. */
@@ -76,11 +91,11 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
   memset(fs, 0, sizeof(*fs));
   fs->dev = dev;
   fs->spb = blkdev_sectors_per_block(dev);
-  /* Every extent is addressed in 2048-byte logical sectors, and
-   * dev_read_bytes() rounds a byte offset down to a device block with a
-   * bit mask - which is only "round down" when the block is a power of two
-   * number of 512-byte sectors. A three-sector block would silently read a
-   * block that is not the one holding the bytes asked for. */
+
+  /* dev_read_bytes() rounds a byte offset down to a device block with a bit
+   * mask - which is only "round down" when the block is a power of two number
+   * of 512-byte sectors. A three-sector block would silently read a block that
+   * is not the one holding the bytes asked for. */
   if (fs->spb == 0u || (fs->spb & (fs->spb - 1u)) != 0u ||
       fs->spb > BLKDEV_BLOCK_MAX / 512u) {
     kputs("[ISO9660] device block size is not a power-of-two multiple of 512\n");
@@ -97,6 +112,12 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
     if (vd[0] == 1u && prim_lba == 0u) {
       prim_lba = le32(vd + 158);
       prim_size = le32(vd + 166);
+      /* Volume Space Size (ECMA-119 8.4.8) is the whole volume in this
+       * volume's own logical blocks, both-endian at 80/84. The low copy is the
+       * one every reader uses. */
+      prim_vol = le32(vd + 80);
+      /* Logical Block Size (ECMA-119 8.4.3): both-endian 16-bit at 128/130. */
+      prim_lbs = le16(vd + 128);
       root_rec_len = vd[156];
       if (root_rec_len > sizeof(root_rec)) {
         root_rec_len = sizeof(root_rec);
@@ -107,17 +128,81 @@ int iso9660_mount(iso9660_fs_t *fs, blkdev_t *dev) {
         jol_lba == 0u) {
       jol_lba = le32(vd + 158);
       jol_size = le32(vd + 166);
+      jol_vol = le32(vd + 80);
+      jol_lbs = le16(vd + 128);
     }
   }
   if (jol_lba != 0u) {
     fs->joliet = 1u;
     fs->root_lba = jol_lba;
     fs->root_size = jol_size;
+    /* The size has to come from the same descriptor the root did: a disc whose
+     * Joliet tree differs from the primary one (a rebuilt or a mixed image)
+     * would otherwise report the other tree's volume size. */
+    fs->vol_blocks = jol_vol;
+    lbs = jol_lbs;
   } else if (prim_lba != 0u) {
     fs->root_lba = prim_lba;
     fs->root_size = prim_size;
+    fs->vol_blocks = prim_vol;
+    lbs = prim_lbs;
   } else {
     return -1;
+  }
+  /* Logical Block Size (ECMA-119 8.4.3, both-endian 16-bit at 128/130): the
+   * unit every extent number and Volume Space Size on the disc counts in. This
+   * reader addresses the medium in 2048-byte sectors and finds the descriptor
+   * set at byte 32768, so a volume mastered with 512- or 1024-byte logical
+   * blocks puts its descriptors somewhere else entirely - reading it as if the
+   * unit were always 2048 returned the wrong bytes for every file on the disc
+   * while the mount reported success. Such a volume is refused, once, with the
+   * size it asked for. Zero is not a legal size but is what an image whose
+   * descriptor never filled the field in carries; it is taken as 2048 so such
+   * an image still opens. */
+  if (lbs != 0u && lbs != ISO9660_SECTOR) {
+    if (iso_geom_reported < 1u) {
+      iso_geom_reported++;
+      kputs("[ISO9660] unsupported logical block size ");
+      kputs_hex(lbs);
+      kputs("; this reader only addresses 2048-byte blocks\n");
+    }
+    return -1;
+  }
+  /* How many of this volume's blocks the medium actually holds: sector_count is
+   * in 512-byte units. A descriptor is free to state any Volume Space Size - a
+   * truncated download keeps the mastering tool's number - and `df` answering
+   * with it hands the reader a capacity the disc does not have. */
+  cap_blocks = (dev->sector_count != 0u)
+                   ? (UINT32)((dev->sector_count * 512u) / ISO9660_SECTOR)
+                   : 0u;
+  if (cap_blocks != 0u && fs->vol_blocks > cap_blocks) {
+    if (iso_geom_reported < 1u) {
+      iso_geom_reported++;
+      kputs("[ISO9660] volume declares ");
+      kputs_hex(fs->vol_blocks);
+      kputs(" blocks but the medium holds ");
+      kputs_hex(cap_blocks);
+      kputs("; reporting the medium\n");
+    }
+    fs->vol_blocks = cap_blocks;
+  }
+  /* The root directory has to be on the medium. A descriptor pointing outside
+   * it produced a mount that answered, then returned I/O errors for every
+   * lookup; refusing here says what is wrong once, at the place it is wrong. */
+  if (cap_blocks != 0u) {
+    UINT32 root_blocks =
+        (fs->root_size + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+
+    if (root_blocks == 0u) {
+      root_blocks = 1u;
+    }
+    if (fs->root_lba >= cap_blocks || root_blocks > cap_blocks - fs->root_lba) {
+      if (iso_geom_reported < 1u) {
+        iso_geom_reported++;
+        kputs("[ISO9660] root directory extent lies outside the medium\n");
+      }
+      return -1;
+    }
   }
   /* Rock Ridge names only matter when Joliet did not already answer with the
    * real ones; on a disc carrying both, the two agree and Joliet is already
@@ -281,22 +366,37 @@ static int rr_declared(const UINT8 *rec, UINT32 rec_len) {
   return 0;
 }
 
-/* Assemble the name from the "NM" entries in one System Use Area. Returns 1
- * when a complete name was assembled, 0 when there is none, it is damaged, or
- * it does not fit the VFS limit (a partial name would name nothing: the caller
- * keeps the ISO identifier instead). */
-static int rr_name(const UINT8 *sua, UINT32 len, char *out) {
-  UINT32 p = 0;
-  UINT32 n = 0;
-  int    overlong = 0;
-  int    pending = 0;
+/* A long Rock Ridge name does not fit the record: a directory record's length
+ * is one byte, so once "PX"/"TF"/"SL" and a long "NM" pass 255 the rest of the
+ * name moves into a continuation area and the record keeps only a "CE" entry
+ * pointing at it. That is what xorriso and genisoimage write for ordinary long
+ * file names, and a reader that ignores "CE" lists those files under their
+ * 8.3 identifier - the name the volume meant cannot be opened.
+ *
+ * RR_CE_MAX bounds the read: the pointer is disc data, so a damaged one is a
+ * request for an arbitrary length at an arbitrary block. RR_CE_DEPTH bounds
+ * the chain, because a "CE" can point at an area holding another "CE". */
+#define RR_CE_MAX   2048u
+#define RR_CE_DEPTH 3u
 
-  if (sua == NULL || out == NULL) {
-    return 0;
-  }
-  out[0] = '\0';
+static UINT8 g_rr_ce[RR_CE_MAX];
+
+typedef struct {
+  char   name[VFS_NAME_MAX + 1u];
+  UINT32 n;
+  int    pending;  /* the last "NM" said the name continues */
+  int    overlong; /* more bytes than the VFS name limit */
+  int    pseudo;   /* a "self"/"parent" pseudo-name, not a file name */
+} rr_acc_t;
+
+/* Walk one System Use Area: append its "NM" bytes to `acc` and keep the first
+ * "CE" pointer. Returns 0, or -1 when the area cannot be trusted. */
+static int rr_walk(const UINT8 *area, UINT32 len, rr_acc_t *acc,
+                   UINT32 *ce_lba, UINT32 *ce_off, UINT32 *ce_len) {
+  UINT32 p = 0;
+
   while (p + 4u <= len) {
-    UINT32 elen = sua[p];
+    UINT32 elen = area[p];
     UINT8  flags;
     UINT32 k;
 
@@ -304,44 +404,90 @@ static int rr_name(const UINT8 *sua, UINT32 len, char *out) {
       break; /* padding to the end of the record */
     }
     if (elen < 4u || p + elen > len) {
-      return 0; /* a length that leaves the record: nothing after it is real */
+      return -1; /* a length that leaves the area: nothing after it is real */
     }
-    if (sua[p + 2u] != 'N' || sua[p + 3u] != 'M') {
+    if (area[p + 2u] == 'N' && area[p + 3u] == 'M') {
+      if (elen < 5u) {
+        return -1;
+      }
+      flags = area[p + 4u];
+      acc->pending = (flags & 0x01u) != 0u;
+      if ((flags & 0x06u) != 0u) {
+        /* "self" or "parent" pseudo-name, not something to look up. */
+        acc->pseudo = 1;
+        if (acc->pending != 0) {
+          return -1;
+        }
+        p += elen;
+        continue;
+      }
+      for (k = 5u; k < elen; k++) {
+        if (acc->n + 1u >= (UINT32)VFS_NAME_MAX) {
+          acc->overlong = 1;
+          return -1;
+        }
+        acc->name[acc->n++] = (char)area[p + k];
+      }
       p += elen;
       continue;
     }
-    if (elen < 5u) {
-      return 0;
-    }
-    flags = sua[p + 4u];
-    pending = (flags & 0x01u) != 0u;
-    if ((flags & 0x06u) != 0u) {
-      /* "self" or "parent" pseudo-name, not something to look up. */
-      p += elen;
-      if (pending) {
-        return 0;
-      }
-      continue;
-    }
-    for (k = 5u; k < elen; k++) {
-      if (n + 1u >= (UINT32)VFS_NAME_MAX) {
-        overlong = 1;
-        break;
-      }
-      out[n++] = (char)sua[p + k];
+    if (area[p + 2u] == 'C' && area[p + 3u] == 'E' && elen >= 28u &&
+        *ce_len == 0u) {
+      *ce_lba = le32(area + p + 4u);
+      *ce_off = le32(area + p + 12u);
+      *ce_len = le32(area + p + 20u);
     }
     p += elen;
-    if (overlong != 0) {
-      break;
-    }
   }
-  if (pending != 0 || overlong != 0) {
-    /* A prefix is not the file's name, and neither is a cut one: keep the
-     * ISO identifier. */
-    out[0] = '\0';
+  return 0;
+}
+
+/* Assemble the name from the "NM" entries of a record, following "CE" into
+ * every continuation area. Returns 1 when a complete name was assembled, 0
+ * when there is none, it is damaged, or it does not fit the VFS limit (a
+ * partial name would name nothing: the caller keeps the ISO identifier). */
+static int rr_name(iso9660_fs_t *fs, const UINT8 *sua, UINT32 len,
+                   char *out) {
+  rr_acc_t acc;
+  UINT32   hops = 0u;
+  UINT32   n;
+
+  if (fs == NULL || sua == NULL || out == NULL) {
     return 0;
   }
-  out[n] = '\0';
+  memset(&acc, 0, sizeof(acc));
+  out[0] = '\0';
+  for (;;) {
+    UINT32 ce_lba = 0u;
+    UINT32 ce_off = 0u;
+    UINT32 ce_len = 0u;
+
+    if (rr_walk(sua, len, &acc, &ce_lba, &ce_off, &ce_len) != 0) {
+      return 0;
+    }
+    if (acc.pseudo != 0) {
+      return 0;
+    }
+    if (ce_len == 0u) {
+      break;
+    }
+    if (++hops > RR_CE_DEPTH || ce_len > RR_CE_MAX) {
+      return 0;
+    }
+    if (dev_read_bytes(fs, (UINT64)ce_lba * ISO9660_SECTOR + (UINT64)ce_off,
+                       g_rr_ce, ce_len) != 0) {
+      return 0;
+    }
+    sua = g_rr_ce;
+    len = ce_len;
+  }
+  if (acc.pending != 0 || acc.overlong != 0) {
+    /* A prefix is not the file's name, and neither is a cut one: keep the
+     * ISO identifier. */
+    return 0;
+  }
+  n = acc.n;
+  acc.name[n] = '\0';
   /* A name the VFS cannot address ("/" would split the path, NUL ends it)
    * is no better than the ISO identifier. The two relative names are not
    * file names either: a record renamed to "." would shadow the directory
@@ -349,17 +495,20 @@ static int rr_name(const UINT8 *sua, UINT32 len, char *out) {
   if (n == 0u) {
     return 0;
   }
-  if ((n == 1u && out[0] == '.') ||
-      (n == 2u && out[0] == '.' && out[1] == '.')) {
-    out[0] = '\0';
+  if ((n == 1u && acc.name[0] == '.') ||
+      (n == 2u && acc.name[0] == '.' && acc.name[1] == '.')) {
     return 0;
   }
-  for (p = 0; p < n; p++) {
-    if (out[p] == '/' || out[p] == '\0') {
-      out[0] = '\0';
-      return 0;
+  {
+    UINT32 k;
+
+    for (k = 0; k < n; k++) {
+      if (acc.name[k] == '/' || acc.name[k] == '\0') {
+        return 0;
+      }
     }
   }
+  memcpy(out, acc.name, (UINTN)n + 1u);
   return 1;
 }
 
@@ -381,7 +530,8 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
   }
   mark = fs->used_nodes;
   lba = fs->nodes[dir].ext_lba[0];
-  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) / ISO9660_SECTOR;
+  total = (fs->nodes[dir].ext_size[0] + ISO9660_SECTOR - 1u) /
+          ISO9660_SECTOR;
   if (total == 0u) {
     total = 1u;
   }
@@ -436,7 +586,7 @@ static int scan_dir(iso9660_fs_t *fs, UINT32 dir) {
           sua++;
         }
         if (sua < off + rec &&
-            rr_name(sec + sua, off + rec - sua, rrname) != 0) {
+            rr_name(fs, sec + sua, off + rec - sua, rrname) != 0) {
           UINT32 k;
 
           for (k = 0; k + 1u < sizeof(name) && rrname[k] != '\0'; k++) {
@@ -579,6 +729,31 @@ int iso9660_stat(iso9660_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   return 0;
 }
 
+/* Volume size for `df` and the file manager's status line. A pressed disc has
+ * no allocation table, so the only size it states is the Volume Space Size it
+ * was mastered with; free space is 0 by definition, because the media cannot
+ * be written. Both answers used to be "unknown" - the adapter never set the
+ * hook - so `df` on a mounted CD and on the live ISO itself printed nothing
+ * while Windows shows the disc's capacity for the same media. */
+int iso9660_statfs(iso9660_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                   const char **fstype) {
+  if (fs == NULL || fs->mounted == 0u || fs->vol_blocks == 0u) {
+    return -1;
+  }
+  if (total != NULL) {
+    *total = (UINT64)fs->vol_blocks * ISO9660_SECTOR;
+  }
+  if (freeb != NULL) {
+    *freeb = 0u;
+  }
+  if (fstype != NULL) {
+    /* Same spelling as vfs_kind_name(), so a back-end test can link this
+     * without the dispatch layer. */
+    *fstype = "ISO9660";
+  }
+  return 0;
+}
+
 INT64 iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
                    UINT32 len) {
   iso9660_node_t *nd;
@@ -622,3 +797,6 @@ INT64 iso9660_read(iso9660_fs_t *fs, UINT32 ino, UINT64 off, void *buf,
   }
   return (INT64)done;
 }
+
+
+

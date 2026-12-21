@@ -136,32 +136,53 @@ int net_send_frame(const UINT8 *frame, UINT32 len) {
 
 /* ---- ARP -------------------------------------------------------------- */
 
+/*
+ * A mapping ages from the last packet that taught it to us, never from the
+ * last time it was used. Refreshing the age on lookup made a busy entry
+ * immortal - expiry only ever reached addresses nobody was talking to - so
+ * when the MAC behind an address changed (router replaced or failed over, the
+ * DHCP server handing that lease to another machine, a migrated VM) every
+ * frame kept going to the old MAC and nothing re-resolved it. Only a reboot
+ * recovered. Lookup now leaves the age alone, so a stale mapping dies on its
+ * own and the next send re-ARPs.
+ */
+#define ARP_TTL_TICKS 3000u /* 30 s at 100 Hz */
+#define ARP_SLOTS     8
+
 typedef struct {
   UINT32 ip;
   UINT8  mac[6];
   UINT8  valid;
-  UINT32 age;
+  UINT32 age;   /* tick of the last packet that taught us this mapping */
 } arp_entry_t;
 
-static arp_entry_t g_arp[8];
+static arp_entry_t g_arp[ARP_SLOTS];
 static UINT32      g_arp_log;
 static UINT32      g_arp_req_log;  /* how many request lines were printed */
 static UINT32      g_arp_exp_log;  /* how many expiry lines were printed */
+static UINT32      g_arp_sent_log; /* how many reply lines were printed */
 
 int net_arp_lookup(UINT32 ip, UINT8 *mac) {
-  int i;
+  UINT32 now = sched_ticks();
+  int    i;
 
-  for (i = 0; i < 8; i++) {
-    if (g_arp[i].valid && g_arp[i].ip == ip) {
-      if (mac != 0) {
-        UINT32 k;
-        for (k = 0; k < 6u; k++) {
-          mac[k] = g_arp[i].mac[k];
-        }
-      }
-      g_arp[i].age = sched_ticks();
-      return 1;
+  for (i = 0; i < ARP_SLOTS; i++) {
+    if (!g_arp[i].valid || g_arp[i].ip != ip) {
+      continue;
     }
+    if ((now - g_arp[i].age) > ARP_TTL_TICKS) {
+      /* Over-age but net_arp_tick() has not swept it yet: a miss, so expiry
+       * does not depend on how promptly the tick runs. */
+      g_arp[i].valid = 0;
+      continue;
+    }
+    if (mac != 0) {
+      UINT32 k;
+      for (k = 0; k < 6u; k++) {
+        mac[k] = g_arp[i].mac[k];
+      }
+    }
+    return 1;
   }
   return 0;
 }
@@ -197,37 +218,45 @@ void net_arp_request(UINT32 ip) {
   (void)net_send_frame(f, 42u);
 }
 
-void net_arp_input(const UINT8 *p, UINT32 len) {
-  UINT32 ip;
-  UINT8  mac[6];
+/* Slot to give up when every entry is live: the oldest mapping, not blindly
+ * slot 0 (taken from the wire most often, so it was usually fresh). */
+static int arp_evict_slot(void) {
+  UINT32 now = sched_ticks();
+  int    worst = 0;
   int    i;
-  int    slot = -1;
 
-  /* `p` points at the ARP payload, not the frame: 28 bytes for IPv4 over
-   * Ethernet. Operation is at 6, sender MAC at 8, sender IP at 14. */
-  if (len < 28u || ((UINT16)p[6] << 8 | p[7]) != 2u) {
-    return; /* only replies teach us anything here */
+  for (i = 1; i < ARP_SLOTS; i++) {
+    if ((now - g_arp[i].age) > (now - g_arp[worst].age)) {
+      worst = i;
+    }
   }
-  for (i = 0; i < 6; i++) {
-    mac[i] = p[8u + i];
-  }
-  ip = (UINT32)p[14] | ((UINT32)p[15] << 8) | ((UINT32)p[16] << 16) |
-       ((UINT32)p[17] << 24);
-  for (i = 0; i < 8; i++) {
+  return worst;
+}
+
+static void arp_learn(UINT32 ip, const UINT8 *mac, UINT8 from_reply) {
+  int slot = -1;
+  int i;
+
+  for (i = 0; i < ARP_SLOTS; i++) {
     if (g_arp[i].valid && g_arp[i].ip == ip) {
       slot = i;
       break;
     }
-    if (slot < 0 && !g_arp[i].valid) {
-      slot = i;
+  }
+  if (slot < 0) {
+    for (i = 0; i < ARP_SLOTS; i++) {
+      if (!g_arp[i].valid) {
+        slot = i;
+        break;
+      }
     }
   }
   if (slot < 0) {
-    slot = 0;
+    slot = arp_evict_slot();
   }
   if (g_arp_log < 6u) {
     g_arp_log++;
-    kputs("[NET] arp reply for ");
+    kputs(from_reply ? "[NET] arp reply for " : "[NET] arp request from ");
     kputs_hex(ip);
     kputs("\n");
   }
@@ -239,12 +268,103 @@ void net_arp_input(const UINT8 *p, UINT32 len) {
   }
 }
 
+/*
+ * Answer a request aimed at this host. Without this nothing on the wire could
+ * learn our MAC, so no peer could reach this machine first: inbound ping, an
+ * inbound TCP connect or a server running here all failed with the peer's own
+ * ARP going unanswered, while outbound traffic (which resolves the peer) was
+ * fine. The reply is unicast to the asker, as RFC 826 asks.
+ */
+static void arp_respond(const UINT8 *peer_mac, UINT32 peer_ip) {
+  UINT8 *f = g_tx;
+  UINT32 i;
+
+  if (g_active == 0) {
+    return;
+  }
+  for (i = 0; i < 6u; i++) {
+    f[i] = peer_mac[i];            /* destination: the asker */
+    f[6u + i] = g_active->mac[i];  /* our source address */
+    f[22u + i] = g_active->mac[i]; /* sender hardware address */
+    f[32u + i] = peer_mac[i];      /* target hardware address */
+  }
+  put16(f + 12, 0x0806u);
+  put16(f + 14, 1u);   /* ethernet */
+  put16(f + 16, 0x0800u); /* IPv4 */
+  f[18] = 6u;
+  f[19] = 4u;
+  put16(f + 20, 2u); /* reply */
+  ip_to_wire(f + 28, g_cfg.ip);
+  ip_to_wire(f + 38, peer_ip);
+  if (g_arp_sent_log < 8u) {
+    g_arp_sent_log++;
+    kputs("[NET] arp reply sent to ");
+    kputs_hex(peer_ip);
+    kputs("\n");
+  }
+  (void)net_send_frame(f, 42u);
+}
+
+void net_arp_input(const UINT8 *p, UINT32 len) {
+  UINT16 op;
+  UINT32 spa;
+  UINT32 tpa;
+  UINT8  sha[6];
+  int    i;
+
+  /* `p` points at the ARP payload, not the frame: 28 bytes for IPv4 over
+   * Ethernet. Operation is at 6, sender MAC at 8, sender IP at 14, target IP
+   * at 24. */
+  if (len < 28u) {
+    return;
+  }
+  /* Ethernet + IPv4 with 6/4 byte addresses is the only shape this stack
+   * speaks; another link layer must not be cached as if it were Ethernet. */
+  if (get16(p) != 1u || get16(p + 2) != 0x0800u || p[4] != 6u || p[5] != 4u) {
+    return;
+  }
+  op = get16(p + 6);
+  if (op != 1u && op != 2u) {
+    return;
+  }
+  for (i = 0; i < 6; i++) {
+    sha[i] = p[8u + i];
+  }
+  spa = ip_from_wire(p + 14);
+  tpa = ip_from_wire(p + 24);
+
+  /* A sender whose MAC has the group bit set (broadcast/multicast) cannot own
+   * a unicast address; neither can the zero/broadcast address itself, and our
+   * own address arriving as a sender means the wire is claiming a conflict -
+   * do not let any of those into the cache. */
+  if ((sha[0] & 1u) != 0u || spa == 0u || spa == 0xFFFFFFFFu ||
+      spa == g_cfg.ip) {
+    return;
+  }
+  if (op == 2u) {
+    /* Some other host's answer. Explaining our table from it is exactly how a
+     * shared LAN redirects our traffic to a MAC that never owned the address;
+     * a broadcast answer (some routers send those) is still ours to take. */
+    if (tpa != g_cfg.ip && tpa != 0xFFFFFFFFu) {
+      return;
+    }
+  } else {
+    if (g_cfg.ip == 0u || tpa != g_cfg.ip) {
+      return; /* a request for another host: nothing to answer or learn */
+    }
+    arp_respond(sha, spa);
+  }
+  /* Requests teach us as well (RFC 826): a peer that changed its MAC
+   * announces itself the next time it asks for us. */
+  arp_learn(spa, sha, (UINT8)(op == 2u));
+}
+
 void net_arp_tick(void) {
   UINT32 now = sched_ticks();
   int    i;
 
-  for (i = 0; i < 8; i++) {
-    if (g_arp[i].valid && (now - g_arp[i].age) > 3000u) { /* 30 s */
+  for (i = 0; i < ARP_SLOTS; i++) {
+    if (g_arp[i].valid && (now - g_arp[i].age) > ARP_TTL_TICKS) { /* 30 s */
       if (g_arp_exp_log < 8u) {
         g_arp_exp_log++;
         kputs("[NET] arp expire ");
@@ -320,17 +440,177 @@ int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len) {
 }
 
 /*
- * IPv4 output does not queue a packet while neighbor resolution is pending.
+ * IPv4 input does not queue a packet while neighbor resolution is pending.
  * A cache miss emits ARP and returns a distinct retry result, so the caller
  * must decide whether and when to submit the original payload again.
- * Fragmentation is also absent: outbound payloads are bounded before framing.
+ * Fragmentation is also absent on the send side: outbound payloads are bounded
+ * before framing.
  */
+
+/* ---- IPv4 fragment reassembly ------------------------------------------ */
+
+/*
+ * A datagram that arrives in pieces used to be thrown away, and the *first*
+ * piece was not even recognised as a piece: its fragment offset is zero, so it
+ * passed the old "no fragment reassembly" test and went up the stack as a whole
+ * datagram whose checksum then failed (the transport header names the original
+ * length) or, with a zero checksum, parsed garbage. Either way a reply larger
+ * than one link MTU never arrived: a tunnel or PPPoE link with a 1400-byte MTU
+ * silently ate every large DNS answer and every full-size HTTPS record.
+ *
+ * One reassembly context is enough for this stack: it carries one TCP
+ * connection and one DNS query at a time, and fragments from a second source
+ * are rare enough that dropping the older context is honest. The buffer is
+ * bounded, the fragment list is a bitmap of 8-byte units (the unit IPv4
+ * fragments are cut on), and an overlap discards the whole datagram as RFC
+ * 5722 requires - letting overlapping pieces overwrite each other is how the
+ * fragment-overlap attacks work.
+ */
+#define NET_FRAG_CAP   2048u
+#define NET_FRAG_UNITS (NET_FRAG_CAP / 8u)
+/* 3 s at 100 Hz. A lost tail must not hold the slot while a later datagram
+ * from the same peer waits behind it. */
+#define NET_FRAG_TTL   300u
+
+static UINT8  g_frag_buf[NET_FRAG_CAP];
+static UINT8  g_frag_have[NET_FRAG_UNITS];
+static UINT32 g_frag_src;
+static UINT32 g_frag_id;
+static UINT32 g_frag_total;    /* 0 until the fragment with MF clear arrives */
+static UINT32 g_frag_units;    /* units present, for the completion test */
+static UINT32 g_frag_deadline;
+static UINT8  g_frag_proto;
+static UINT8  g_frag_active;
+static UINT32 g_frag_assembled;
+static UINT32 g_frag_dropped;
+static UINT32 g_frag_overlap;
+
+void net_frag_stats(UINT32 *assembled, UINT32 *dropped, UINT32 *overlap) {
+  if (assembled != (UINT32 *)0) *assembled = g_frag_assembled;
+  if (dropped != (UINT32 *)0) *dropped = g_frag_dropped;
+  if (overlap != (UINT32 *)0) *overlap = g_frag_overlap;
+}
+
+static void frag_clear(void) {
+  UINT32 i;
+
+  g_frag_active = 0u;
+  g_frag_total = 0u;
+  g_frag_units = 0u;
+  g_frag_id = 0u;
+  g_frag_src = 0u;
+  g_frag_proto = 0u;
+  for (i = 0; i < NET_FRAG_UNITS; i++) {
+    g_frag_have[i] = 0u;
+  }
+}
+
+void net_frag_tick(void) {
+  if (g_frag_active != 0u && sched_ticks() > g_frag_deadline) {
+    g_frag_dropped++;
+    kputs("[IP] fragment reassembly expired\n");
+    frag_clear();
+  }
+}
+
+static void net_dispatch_ip(UINT8 proto, const UINT8 *payload, UINT32 plen,
+                            UINT32 src) {
+  switch (proto) {
+  case IP_ICMP:
+    net_icmp_input(payload, plen, src);
+    break;
+  case IP_UDP:
+    net_udp_input(payload, plen, src);
+    break;
+  case IP_TCP:
+    net_tcp_input(payload, plen, src);
+    break;
+  default:
+    break;
+  }
+}
+
+static void frag_input(UINT32 src, UINT8 proto, UINT32 id, UINT32 off,
+                       int more, const UINT8 *payload, UINT32 plen) {
+  UINT32 first;
+  UINT32 units;
+  UINT32 i;
+
+  /* A non-last fragment carries a whole number of 8-byte units; anything else
+   * cannot be placed and is a malformed piece, not a piece to guess about. */
+  if (off > NET_FRAG_CAP || plen == 0u || off + plen > NET_FRAG_CAP ||
+      (more != 0 && (plen & 7u) != 0u)) {
+    if (g_frag_active != 0u && g_frag_src == src && g_frag_id == id) {
+      frag_clear();
+    }
+    g_frag_dropped++;
+    kputs("[IP] bad fragment dropped\n");
+    return;
+  }
+  if (g_frag_active != 0u &&
+      (g_frag_src != src || g_frag_id != id || g_frag_proto != proto)) {
+    /* One context: the older datagram gives way and is counted as lost. */
+    g_frag_dropped++;
+    frag_clear();
+  }
+  if (g_frag_active == 0u) {
+    frag_clear();
+    g_frag_src = src;
+    g_frag_id = id;
+    g_frag_proto = proto;
+    g_frag_active = 1u;
+    g_frag_deadline = sched_ticks() + NET_FRAG_TTL;
+  }
+  first = off / 8u;
+  units = plen / 8u;
+  /* A trailing partial unit only exists in the last fragment, whose length need
+   * not be a multiple of 8; count it so completion works for both. */
+  if ((plen & 7u) != 0u) {
+    units++;
+  }
+  if (first + units > NET_FRAG_UNITS) {
+    frag_clear();
+    g_frag_dropped++;
+    kputs("[IP] fragment beyond the buffer\n");
+    return;
+  }
+  for (i = 0; i < units; i++) {
+    if (g_frag_have[first + i] != 0u) {
+      /* RFC 5722: overlapping fragments (a retransmitted piece included)
+       * discard the whole datagram. */
+      frag_clear();
+      g_frag_overlap++;
+      kputs("[IP] overlapping fragment, datagram dropped\n");
+      return;
+    }
+  }
+  for (i = 0; i < plen; i++) {
+    g_frag_buf[off + i] = payload[i];
+  }
+  for (i = 0; i < units; i++) {
+    g_frag_have[first + i] = 1u;
+  }
+  g_frag_units += units;
+  if (more == 0) {
+    g_frag_total = off + plen;
+  }
+  if (g_frag_total != 0u && g_frag_units >= (g_frag_total + 7u) / 8u) {
+    UINT32 total = g_frag_total;
+
+    /* The units cover the datagram; the tail unit of a short last fragment
+     * counted as a whole one, so the byte count is the authority. */
+    frag_clear();
+    g_frag_assembled++;
+    net_dispatch_ip(proto, g_frag_buf, total, src);
+  }
+}
 
 void net_ip_input(const UINT8 *p, UINT32 len) {
   UINT32 ihl;
   UINT32 src;
   UINT32 dst;
   UINT16 c;
+  UINT16 frag;
   UINT8  proto;
   const UINT8 *payload;
   UINT32 plen;
@@ -345,9 +625,6 @@ void net_ip_input(const UINT8 *p, UINT32 len) {
   c = csum(p, ihl);
   if (c != 0u) {
     return;
-  }
-  if ((get16(p + 6) & 0x1FFFu) != 0u) {
-    return; /* no fragment reassembly */
   }
   dst = ip_from_wire(p + 16);
   if (dst != g_cfg.ip && dst != 0xFFFFFFFFu) {
@@ -364,19 +641,14 @@ void net_ip_input(const UINT8 *p, UINT32 len) {
   if (plen > len - ihl) {
     plen = len - ihl;
   }
-  switch (proto) {
-  case IP_ICMP:
-    net_icmp_input(payload, plen, src);
-    break;
-  case IP_UDP:
-    net_udp_input(payload, plen, src);
-    break;
-  case IP_TCP:
-    net_tcp_input(payload, plen, src);
-    break;
-  default:
-    break;
+  frag = get16(p + 6);
+  if ((frag & 0x3FFFu) != 0u) {
+    /* Either a nonzero fragment offset or MF set: this is a piece. */
+    frag_input(src, proto, get16(p + 4), (UINT32)(frag & 0x1FFFu) * 8u,
+               (frag & 0x2000u) != 0u, payload, plen);
+    return;
   }
+  net_dispatch_ip(proto, payload, plen, src);
 }
 
 /* ---- ICMP: echo, which is what "ping" needs --------------------------- */
@@ -473,6 +745,55 @@ void net_icmp_input(const UINT8 *p, UINT32 len, UINT32 src) {
 
 /* ---- UDP -------------------------------------------------------------- */
 
+/* Receive counters, so a datagram that was thrown away for a reason the
+ * parsers never see can still be counted and shown. */
+static UINT32 g_udp_ok;
+static UINT32 g_udp_bad_len;
+static UINT32 g_udp_bad_csum;
+
+void net_udp_stats(UINT32 *ok, UINT32 *bad_len, UINT32 *bad_csum) {
+  if (ok != 0) {
+    *ok = g_udp_ok;
+  }
+  if (bad_len != 0) {
+    *bad_len = g_udp_bad_len;
+  }
+  if (bad_csum != 0) {
+    *bad_csum = g_udp_bad_csum;
+  }
+}
+
+/* Pseudo header plus datagram, the same shape as the TCP checksum: addresses
+ * are stored in wire order, so their four bytes are the pseudo header bytes. */
+static UINT16 csum_udp(UINT32 src, UINT32 dst, const UINT8 *seg, UINT32 len) {
+  UINT8  ph[12];
+  const UINT8 *sb = (const UINT8 *)&src;
+  const UINT8 *db = (const UINT8 *)&dst;
+  UINT32 sum = 0;
+  UINT32 i;
+
+  for (i = 0; i < 4u; i++) {
+    ph[i] = sb[i];
+    ph[4u + i] = db[i];
+  }
+  ph[8] = 0u;
+  ph[9] = 17u; /* UDP */
+  put16(ph + 10, (UINT16)len);
+  for (i = 0; i + 1u < sizeof(ph); i += 2u) {
+    sum += ((UINT32)ph[i] << 8) | ph[i + 1u];
+  }
+  for (i = 0; i + 1u < len; i += 2u) {
+    sum += ((UINT32)seg[i] << 8) | seg[i + 1u];
+  }
+  if ((len & 1u) != 0u) {
+    sum += (UINT32)seg[len - 1u] << 8;
+  }
+  while ((sum >> 16) != 0u) {
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+  }
+  return (UINT16)(~sum & 0xFFFFu);
+}
+
 int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
                  UINT32 len) {
   UINT8  buf[1500];
@@ -484,7 +805,7 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
   put16(buf + 0, sport);
   put16(buf + 2, dport);
   put16(buf + 4, (UINT16)(len + 8u));
-  put16(buf + 6, 0); /* checksum optional for IPv4 */
+  put16(buf + 6, 0);
   {
     UINT32 i;
 
@@ -492,27 +813,53 @@ int net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,
       buf[8u + i] = data[i];
     }
   }
-  (void)c;
+  /* A zero checksum is legal in IPv4 and means "not computed", so every
+   * receiver treats the datagram as unverified. Sending a real one costs a
+   * pass over the payload we just copied and lets a strict peer (and our own
+   * receive path) check the bytes end to end. RFC 768: a computed result of
+   * zero is transmitted as all ones. */
+  c = csum_udp(g_cfg.ip, dst, buf, len + 8u);
+  put16(buf + 6, (c == 0u) ? 0xFFFFu : c);
   return net_send_ip(dst, IP_UDP, buf, len + 8u);
 }
 
 void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   UINT16 dport;
+  UINT32 ulen;
+  UINT16 cks;
 
   if (len < 8u) {
     return;
   }
+  /* The length field is the datagram's own size, and until now it was never
+   * read: the IP total length (or the frame's padding) decided how many bytes
+   * the parser got. A datagram whose header lies about its size now fails
+   * here instead of inside a DHCP or DNS parser that trusts whatever follows
+   * the eight byte header. */
+  ulen = get16(p + 4);
+  if (ulen < 8u || ulen > len) {
+    g_udp_bad_len++;
+    return;
+  }
+  /* Trailing bytes past the datagram's own length (Ethernet padding, for
+   * instance) are not part of it and must not reach a parser. */
+  cks = get16(p + 6);
+  if (cks != 0u && csum_udp(src, g_cfg.ip, p, ulen) != 0u) {
+    g_udp_bad_csum++;
+    return;
+  }
+  g_udp_ok++;
   dport = get16(p + 2);
   if (dport == 68u) { /* DHCP client port */
-    net_dhcp_input(p + 8, len - 8u);
+    net_dhcp_input(p + 8, ulen - 8u);
     return;
   }
   if (dport == NET_DNS_LOCAL_PORT) { /* our one DNS query socket */
-    net_dns_input(p + 8, len - 8u, src, get16(p));
+    net_dns_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
   if (dport == NET_NTP_LOCAL_PORT) { /* reply from the SNTP server */
-    net_ntp_input(p + 8, len - 8u, src);
+    net_ntp_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
   (void)src;
@@ -561,6 +908,7 @@ void net_tick(void) {
     }
   }
   net_arp_tick();
+  net_frag_tick();
   net_dhcp_tick();
   net_icmp_tick();
   net_tcp_tick();
@@ -601,6 +949,18 @@ void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw) {
    * probe once, so the boot log says whether the internet is actually
    * reachable and the network app starts with a verdict instead of "idle". */
   (void)net_ncsi_check();
+}
+
+/* The address in use is no longer ours: the server NAKed it or the lease ran
+ * out. Clear it so nothing keeps routing through a lease that expired - the
+ * next DHCP ACK installs the new one through net_dhcp_apply(). */
+void net_dhcp_release(void) {
+  g_cfg.ip = 0;
+  g_cfg.mask = NET_IP(255, 255, 255, 0);
+  g_cfg.gw = 0;
+  g_dhcp_state = NET_DHCP_IDLE;
+  g_dhcp_since = sched_ticks();
+  kputs("[NET] dhcp address released\n");
 }
 
 /* ---- boot ------------------------------------------------------------- */
@@ -694,9 +1054,16 @@ void net_udp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void
 void net_dhcp_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
 void net_dhcp_tick(void) {}
 void net_dhcp_start(void) {}
+void net_dhcp_release(void) {}
 void net_tcp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void net_tcp_tick(void) {}
 void net_ip_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
+void net_frag_tick(void) {}
+void net_frag_stats(UINT32 *a, UINT32 *d, UINT32 *o) {
+  if (a != (UINT32 *)0) *a = 0u;
+  if (d != (UINT32 *)0) *d = 0u;
+  if (o != (UINT32 *)0) *o = 0u;
+}
 int net_udp_send(UINT32 d, UINT16 s, UINT16 p, const UINT8 *b, UINT32 l) { (void)d; (void)s; (void)p; (void)b; (void)l; return -1; }
 void net_register(netdev_t *d) { (void)d; }
 int net_e1000_probe(void) { return -1; }

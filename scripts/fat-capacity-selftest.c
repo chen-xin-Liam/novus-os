@@ -52,6 +52,19 @@ static UINT32   checks, failures;
 void kputs(const char *s) { (void)s; }
 void kputs_hex(UINT64 v) { (void)v; }
 
+/* fat.c also carries the debug-only FAT32 writer since PR #68, so it needs this
+ * symbol at link time even though this case only reads. A read-only case that
+ * ever gets here is a bug: refuse the write and count it. */
+int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
+  (void)d;
+  (void)sector;
+  (void)count;
+  (void)buf;
+  fprintf(stderr, "FAIL device: write attempted by a read-only test\n");
+  failures++;
+  return -1;
+}
+
 /* ---- the block device the reader sees --------------------------------- */
 
 int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {

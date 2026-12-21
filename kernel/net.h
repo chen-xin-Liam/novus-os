@@ -146,8 +146,14 @@ int    net_dns_resolve(const char *name);
  * loopback interface). 1 = `out` holds the address in kernel byte order, 0 = the
  * name has to go through the resolver. */
 int    net_host_addr(const char *name, UINT32 *out);
-int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed */
+int    net_dns_status(void); /* 0 idle, 1 running, 2 ok, 3 failed,
+                              * 4 truncated answer, finish it with net_dns_tcp() */
 UINT32 net_dns_addr(void);
+/* Retry a truncated (TC) query over TCP and latch the outcome. 0 = resolved
+ * (status 2), -1 = failed (status 3). Runs the network itself, so it must be
+ * called from a task context that is already waiting for the answer - never
+ * from inside net_tick(). */
+int    net_dns_tcp(void);
 /* A reply only counts when it comes from the server that was asked, from the
  * resolver's port (53) back to NET_DNS_LOCAL_PORT: `src`/`sport` are the
  * sender's IP and UDP source port. */
@@ -165,7 +171,7 @@ int    net_dns_kick(void);
 /* Started after net_init(); driven from net_tick(). Resolves the server via
  * DNS once, keeps the address cached, then re-syncs hourly. */
 void net_ntp_init(void);
-void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src);
+void net_ntp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport);
 void net_ntp_tick(void);
 int  net_ntp_status(void); /* 0 off, 1 link, 2 dns, 3 sent, 4 waiting, 5 synced */
 UINT32 net_ntp_server(void);
@@ -206,10 +212,26 @@ void net_arp_tick(void);
 void net_icmp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void net_icmp_tick(void);
 void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src);
+/* Receive accounting for the IPv4 fragment path: datagrams reassembled and
+ * handed up, fragments (or whole datagrams) refused, and datagrams dropped for
+ * an overlap. See net_frag_input() in net.c. */
+void net_frag_stats(UINT32 *assembled, UINT32 *dropped, UINT32 *overlap);
+/* Drop a reassembly in flight whose last fragment never came. Called from
+ * net_tick so a lost tail does not keep the one slot busy forever. */
+void net_frag_tick(void);
+/* Receive accounting for the UDP path: datagrams dispatched to a parser, ones
+ * whose header length did not match the segment, and ones whose checksum did
+ * not verify. A zero checksum means "not computed" and is accepted, so these
+ * three add up to every datagram that reached net_udp_input(). */
+void net_udp_stats(UINT32 *ok, UINT32 *bad_len, UINT32 *bad_csum);
 void net_dhcp_input(const UINT8 *p, UINT32 len);
 void net_dhcp_tick(void);
 void net_dhcp_start(void);
 void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw);
+/* Drop the lease: address, mask and gateway go back to "not configured". Used
+ * when the server NAKs the address or the lease runs out, so a stale address
+ * is not kept in use while a new one is negotiated. */
+void net_dhcp_release(void);
 void net_tcp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void net_tcp_tick(void);
 int  net_udp_send(UINT32 dst, UINT16 sport, UINT16 dport, const UINT8 *data,

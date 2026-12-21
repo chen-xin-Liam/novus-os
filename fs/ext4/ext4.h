@@ -108,13 +108,6 @@
 
 /* ---- in-memory structures --------------------------------------------- */
 
-/* One mapped run of blocks. */
-typedef struct {
-  UINT64 block; /* first physical block */
-  UINT32 len;   /* number of blocks */
-  UINT8  uninit;/* 1 = unwritten (a hole that was never written) */
-} ext4_extent_t;
-
 /* One inode, as the driver caches it. The raw i_block array is kept so
  * the extent tree can be walked again without another inode read. */
 typedef struct {
@@ -126,6 +119,19 @@ typedef struct {
   UINT16 extra_isize;
   UINT32 gen;         /* i_generation: part of the inode and dir checksums */
   UINT8  i_block[60]; /* extent tree root */
+  /* The four classic timestamps at 0x08..0x17. They used to be left at zero,
+   * so every file this driver created showed 1970-01-01 to any other OS that
+   * mounted the volume, and a deleted inode kept i_dtime = 0 (see ext4_now). */
+  UINT32 atime;
+  UINT32 ctime;
+  UINT32 mtime;
+  UINT32 dtime;       /* i_dtime: set when the record is released */
+  /* i_crtime at 0x90: the birth time. It is one of the extra fields that only
+   * exist on a 256-byte inode whose i_extra_isize reaches it, which is why it is
+   * written through the same guard inode.c uses for i_extra_isize and
+   * i_size_high. Before this field existed the driver wrote nothing there, so
+   * statx()/`ls --time=birth` on another OS reported no birth time at all. */
+  UINT32 crtime;
 } ext4_inode_t;
 
 /* One block group. */
@@ -219,6 +225,10 @@ int    ext4_unlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name);
  * a directory replacing a name) or cannot be written. */
 int    ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
                    UINT32 newdir, const char *newname);
+/* Give `ino` a second name, `name`, in `dir_ino`. Returns 0 on success and -1
+ * when the format forbids it (a directory, a saturated link count), the name
+ * is already taken, or the entry cannot be written. */
+int    ext4_link(ext4_fs_t *fs, UINT32 ino, UINT32 dir_ino, const char *name);
 
 /* Metadata of one inode: size and the file type in the POSIX mode bits. */
 int    ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);

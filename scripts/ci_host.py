@@ -24,6 +24,10 @@ OPTIONAL_SHELL = (
     "novusfs-churn-selftest.sh",
     "novusfs-crash-selftest.sh",
     "novusfs-commit-fail-selftest.sh",
+    # A write that reports failure but leaves bytes behind, on a volume that
+    # keeps running: every other failure model either lands the whole write or
+    # none of it, and a real flash page can do neither.
+    "novusfs-partial-write-selftest.sh",
     "novusfs-redo-retry-selftest.sh",
     "ext4-extent-selftest.sh", "ext4-htree-selftest.sh",
     "ext4-dir-grow-selftest.sh", "ext4-free-twice-selftest.sh",
@@ -32,6 +36,42 @@ OPTIONAL_SHELL = (
     "ext4-rename-selftest.sh",
     "ext4-image-csum-selftest.sh", "ext4-format-selftest.sh",
     "ext4-clamp-selftest.sh",
+    # Every inode this driver wrote carried i_atime/i_ctime/i_mtime = 0, so a
+    # file Novus OS created read back as 1970-01-01 on any other OS, and a
+    # released inode kept i_dtime = 0. The stamps are read straight out of the
+    # image, then e2fsck judges the volume.
+    "ext4-times-selftest.sh",
+    # No hard links at all: vfs_ext4.c left the dispatch layer's link hook NULL,
+    # so `ln`, `cp -l` and every "write a temp, link it into place" updater got
+    # VFS_RENAME_NOSYS on ext4 while working on NovusFS. The link count is read
+    # off the image, duplicates and directory sources must be refused, and a
+    # name past EXT4_NAME_MAX must be rejected instead of clamped to 255 bytes.
+    "ext4-link-selftest.sh",
+    # The generated UI string table is binary-searched by UTF-8 bytes, so it
+    # has to stay sorted and every row has to be reachable. One hand-added row
+    # sat two places late, which made three English labels unfindable, and the
+    # hand-rewritten lookup used a closed range over size_t: a key below the
+    # first entry set hi = SIZE_MAX and read the table around index 2^63. The
+    # case checks the order, every key, that below-first keys come back
+    # unchanged, and the language gate in nd_lang.c.
+    "lang-dict-selftest.sh",
+    # The pinyin table is generated too, and nothing compared the generator
+    # with its output: running the documented --gen deleted two hand-written
+    # comment blocks. imegen --check now regenerates in memory and diffs, and
+    # the C case asserts what nd_ime.c's two binary searches need: sorted
+    # syllables, offsets that index the pool per syllable, contiguous
+    # candidate runs, 1..6 candidates per syllable, BMP CJK candidates, and
+    # every prefix of every syllable accepted (else the word is untypeable).
+    "ime-dict-selftest.sh",
+    # A progressive JPEG names the coefficient band its scan carries in Ss/Se,
+    # and the decoder indexed its 64-entry zig-zag table and its per-block
+    # coefficient slot with those bytes unchecked. A frame with Se=200 walked
+    # 136 bytes past the table, used the byte it found there as the coefficient
+    # number and stored coefficients past the end of a one-block buffer while
+    # reporting success. The case builds that frame, puts a 0xAB panel behind
+    # every allocation (judged on release, before the decoder frees it), and
+    # keeps a legal progressive scan and a baseline frame working.
+    "jpeg-sos-selftest.sh",
     # A directory block caught mid-write: the tail metadata_csum stamps on it
     # is the only thing that tells a mixture of two versions from one of them.
     "ext4-dir-torn-selftest.sh",
@@ -205,6 +245,21 @@ OPTIONAL_SHELL = (
     # the save path against a volatile write-back cache and cut power, which is
     # the one thing a memory image cannot model.
     "ext4-durable-selftest.sh", "ntfs-durable-selftest.sh",
+    # The third shape a failing device has: the write lands in part and then
+    # reports failure. A bitmap block rewritten half way is a block no later
+    # alloc or free in the group accepts, and an inode table block that moved
+    # under a -1 contradicts "the file did not change".
+    "ext4-partial-meta-selftest.sh",
+    # An extent with ee_len bit 15 set is preallocated: the blocks exist but
+    # their contents are undefined, and every ext4 reader must see zeros. This
+    # driver masked the bit off and mapped the blocks as data, so a read handed
+    # back whatever the medium still held (a freed file's contents, another
+    # file's data after a resize) with no error anywhere. The read now answers
+    # zeros, a write into such a run is refused by name instead of silently
+    # writing bytes that no other ext4 reader would ever see, and
+    # ext4_map_block() still reports the physical block so directory walks and
+    # the rollback collector keep working.
+    "ext4-unwritten-selftest.sh",
     "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
@@ -237,8 +292,34 @@ OPTIONAL_SHELL = (
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
+    # NTFS $DATA can name a stream whose bytes on the medium are not the file's
+    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. Neither
+    # decoder exists here, and the driver never read the flags at all - a
+    # compressed file's runlist is an ordinary runlist, so reading it returned
+    # the encoded bytes as content (a copy that looked complete and was
+    # garbage), and writing or emptying it rewrote a layout it cannot measure.
+    # All three now refuse with one capped log line naming the flag; sparse
+    # streams and resident values keep working.
+    "ntfs-compressed-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
+    # SYS_STATFS answered "unknown" for every NTFS volume: the driver never set
+    # vfs_fs_t::statfs, so `df` and the file manager's space line had no number
+    # while a Windows machine on the same disk had one. ntfs_statfs() now counts
+    # $Bitmap (NTFS keeps no free-cluster counter) and the test cross-checks it
+    # against its own byte-by-byte walk of the bitmap.
+    "ntfs-statfs-selftest.sh",
+    # The same hole in the other two readers that can answer at all: FAT keeps
+    # its free count in the allocation table's zero entries, exFAT in the
+    # allocation bitmap, and neither adapter set vfs_fs_t::statfs - so every
+    # ESP, USB stick and exFAT card answered "unknown" to `df` while Windows
+    # answered the number at once.
+    "fat-statfs-selftest.sh", "exfat-statfs-selftest.sh",
+    # Rewriting a file released its old cluster chain before the new image was
+    # on the medium: a rewrite that did not fit, or one device write that
+    # answered -1, left the directory entry naming clusters already back on the
+    # free list - silent data loss the moment anything else took that space.
+    "fat-write-selftest.sh",
     # Freeing a record clears its IN_USE flag before returning its clusters:
     # the old order freed clusters first, so a failed final record write left
     # an in-use record naming clusters the bitmap had already handed out.
@@ -246,6 +327,12 @@ OPTIONAL_SHELL = (
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh", "fat-debug-write-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    # ISO 9660 was the last back end without a statfs hook, so `df` on a
+    # mounted disc - and on the live image itself - answered "unknown". The
+    # size comes from the descriptor the mount used (Joliet, when present),
+    # free space is 0 on closed media, and a descriptor that states no size is
+    # still "unknown" rather than an empty disc.
+    "iso9660-statfs-selftest.sh",
     # The GPT header carries a second checksum over the partition entry array,
     # and gpt_read() only verified the first. A flipped byte in an unused slot
     # became a partition with a random range, one in a used slot moved that
@@ -295,6 +382,28 @@ OPTIONAL_SHELL = (
     "tz-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
+    # The DHCP client: BROADCAST flag while unconfigured, pad-only option
+    # walker, lease renewal at T1/T2 and DHCPNAK handling.
+    "dhcp-selftest.sh",
+    # The ARP cache: requests aimed at us are answered, a mapping ages from
+    # the last packet that taught it instead of the last lookup, and only
+    # packets addressed to this host are allowed into the cache.
+    "arp-selftest.sh",
+    # UDP datagrams: the checksum is verified on the way in, the header length
+    # decides how many bytes a parser sees, and what we send carries a real
+    # checksum instead of "not computed".
+    "udp-selftest.sh",
+    # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
+    # order, with the byte count as the completion test) instead of having its
+    # tail dropped and its head handed up as a whole datagram whose transport
+    # checksum could not match. Overlaps discard the datagram (RFC 5722), a
+    # ragged non-last piece is refused, and a lost tail expires after 3 s.
+    "net-frag-selftest.sh",
+    # SNTP: the reply must come from UDP/123, not merely from the right host,
+    # and a machine whose wall clock reads zero (no RTC, unreadable CMOS) still
+    # sends the request and is set from the server's transmit time plus half
+    # the round trip instead of never learning the time at all.
+    "net-ntp-selftest.sh",
     "p256-ecdh-selftest.sh",
     "tls12-record-selftest.sh",
     "nd-liquid-selftest.sh",

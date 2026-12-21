@@ -8,20 +8,12 @@
 //! 用法：nuspy-exec-selftest <输出目录>   —— 生成 <case>.npy 与 <case>.expect，
 //! 由 nuspy-exec-selftest.sh 用 C 驱动跑出实际输出后逐条 diff。
 
-pub mod py {
-    #[path = "../../apps/src/py/arena.rs"]
-    pub mod arena;
-    #[path = "../../apps/src/py/bc.rs"]
-    pub mod bc;
-    #[path = "../../apps/src/py/ast.rs"]
-    pub mod ast;
-    #[path = "../../apps/src/py/lexer.rs"]
-    pub mod lexer;
-    #[path = "../../apps/src/py/parser.rs"]
-    pub mod parser;
-    #[path = "../../apps/src/py/compiler.rs"]
-    pub mod compiler;
-}
+/* One out-of-line module: rustc prefixes a `#[path]` used *inside* an inline
+ * module with `<dir>/<module>/`, which made the old per-child form look for
+ * `scripts/py/../../apps/src/py/<child>.rs` - fine on Windows (normalises `..`
+ * through a missing directory), fatal on Linux. See nuspy-parse-selftest.rs. */
+#[path = "../apps/src/py/mod.rs"]
+pub mod py;
 
 use py::ast::TupleNode;
 use py::compiler::Compiler;

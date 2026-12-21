@@ -52,9 +52,18 @@ typedef struct {
   UINT8  sparse;
 } ntfs_run_t;
 
+/* Attribute flags ($DATA). The two that change what the bytes on the medium
+ * mean: 0x0001 marks an LZNT1-compressed stream (each 16-cluster unit is an
+ * LZNT1 stream, the last one possibly padded), 0x4000 marks an EFS-encrypted
+ * one. 0x8000 (sparse) is a layout hint this driver does honour. */
+#define NTFS_ATTR_F_COMPRESSED 0x0001u
+#define NTFS_ATTR_F_ENCRYPTED  0x4000u
+#define NTFS_ATTR_F_SPARSE     0x8000u
+
 typedef struct {
   UINT32 type;
   UINT8  non_resident;
+  UINT16 flags;      /* header bytes 0x0C..0x0D, see NTFS_ATTR_F_* */
   UINT8 *value;      /* resident value, or a runlist-decoded buffer */
   UINT32 value_len;
   UINT64 data_size;  /* non-resident */
@@ -144,6 +153,13 @@ int ntfs_data_size(ntfs_fs_t *fs, UINT32 rec, UINT64 *size);
  * needs, and what "unlink the entry, create a new file" cannot promise. */
 int ntfs_data_truncate(ntfs_fs_t *fs, UINT32 rec);
 int ntfs_record_type(ntfs_fs_t *fs, UINT32 rec, UINT16 *mode);
+
+/* Space on the volume, for `df`, the file manager's status line and any
+ * "is there room for this" question. NTFS keeps no free-cluster counter - the
+ * only record of what is free is $Bitmap - so this counts it. Returns -1 when
+ * the bitmap cannot be read: "unknown" must not be reported as "0 free". */
+int ntfs_statfs(ntfs_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+                const char **fstype);
 
 /* Directory operations. */
 UINT32 ntfs_lookup(ntfs_fs_t *fs, UINT32 dir, const char *name);
