@@ -296,6 +296,11 @@ OPTIONAL_SHELL = (
     # ESP, USB stick and exFAT card answered "unknown" to `df` while Windows
     # answered the number at once.
     "fat-statfs-selftest.sh", "exfat-statfs-selftest.sh",
+    # Rewriting a file released its old cluster chain before the new image was
+    # on the medium: a rewrite that did not fit, or one device write that
+    # answered -1, left the directory entry naming clusters already back on the
+    # free list - silent data loss the moment anything else took that space.
+    "fat-write-selftest.sh",
     # Freeing a record clears its IN_USE flag before returning its clusters:
     # the old order freed clusters first, so a failed final record write left
     # an in-use record naming clusters the bitmap had already handed out.

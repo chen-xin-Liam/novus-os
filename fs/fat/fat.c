@@ -1150,21 +1150,27 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
   }
   entry_off = (found != 0) ? entry_off : free_off;
 
-  if (found != 0 && old_clus >= 2u && fat32_chain_free(fs, old_clus) != 0) {
-    return -1;
-  }
-
+  /* The new image is built BEFORE the old chain is touched. Freeing the old
+   * chain first - which this used to do - turned every failed rewrite into
+   * silent data loss: the directory entry kept naming clusters that were
+   * already back on the free list, so a full volume (or one device write that
+   * answered -1) left the file pointing at blocks the next allocation handed
+   * out again. The old clusters are released only after the new directory
+   * entry is on the medium, and anything allocated here is given back on the
+   * way out so a failed write does not leak space. */
   bytes_per_clus = fs->sec_per_clus * 512u;
   need = (len + bytes_per_clus - 1u) / bytes_per_clus;
   for (written = 0u; written < need; written++) {
     UINT32 next;
 
     if (fat32_cluster_alloc(fs, &next) != 0) {
+      (VOID)fat32_chain_free(fs, first);
       return -1;
     }
     if (first == 0u) {
       first = next;
     } else if (fat32_entry_set(fs, prev, next) != 0) {
+      (VOID)fat32_chain_free(fs, first);
       return -1;
     }
     prev = next;
@@ -1183,6 +1189,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
 
       if (chunk == 512u) {
         if (dev_write_bytes(fs, at, src, chunk) != 0) {
+          (VOID)fat32_chain_free(fs, first);
           return -1;
         }
       } else {
@@ -1190,6 +1197,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
         memcpy(g_fat_wr_zero, src, chunk);
         if (dev_write_bytes(fs, at, g_fat_wr_zero,
                             sizeof(g_fat_wr_zero)) != 0) {
+          (VOID)fat32_chain_free(fs, first);
           return -1;
         }
       }
@@ -1199,6 +1207,7 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
     clus = fat_next(fs, clus);
   }
   if (remain != 0u) {
+    (VOID)fat32_chain_free(fs, first);
     return -1;
   }
 
@@ -1214,6 +1223,13 @@ int fat_write_file(fat_fs_t *fs, const char *name, const void *data,
   dir_entry[30] = (UINT8)((len >> 16) & 0xFFu);
   dir_entry[31] = (UINT8)((len >> 24) & 0xFFu);
   if (dev_write_bytes(fs, entry_off, dir_entry, sizeof(dir_entry)) != 0) {
+    (VOID)fat32_chain_free(fs, first);
+    return -1;
+  }
+  /* The entry now names the new chain, so the old one can go. A rewrite needs
+   * room for both chains at once; that is the price of never publishing an
+   * entry whose clusters were already released. */
+  if (found != 0 && old_clus >= 2u && fat32_chain_free(fs, old_clus) != 0) {
     return -1;
   }
   (void)blkdev_flush(fs->dev);
