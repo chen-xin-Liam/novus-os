@@ -26,6 +26,15 @@ int ext4_free_inode(ext4_fs_t *fs, UINT32 ino);
 /* Write the group descriptor of one group back to the volume. */
 int ext4_group_update(ext4_fs_t *fs, UINT32 g);
 
+/* i_crtime (the birth time) sits at 0x90 and belongs to the extra fields: it
+ * exists only on an inode record that reaches past 0x93, and the record only
+ * uses that area when i_extra_isize (0x80) covers it. 24 is the smallest
+ * i_extra_isize that reaches the field (0x80 + 24 = 0x98), which is the same
+ * rule e2fsprogs and Linux apply before touching i_crtime. */
+#define EXT4_CRTIME_OFF       0x90u
+#define EXT4_CRTIME_END       0x94u
+#define EXT4_CRTIME_MIN_EXTRA 24u
+
 /* The block that holds the inode table entry of `ino`. */
 UINT64 ext4_inode_block(const ext4_fs_t *fs, UINT32 ino);
 

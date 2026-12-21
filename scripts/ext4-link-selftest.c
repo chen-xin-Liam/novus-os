@@ -94,6 +94,11 @@ static UINT16 rd16(const UINT8 *p) {
   return (UINT16)((UINT16)p[0] | ((UINT16)p[1] << 8));
 }
 
+static UINT32 rd32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) | ((UINT32)p[2] << 16) |
+         ((UINT32)p[3] << 24);
+}
+
 /* i_links_count (0x1A) as it sits on the medium: the inode table block from
  * the group descriptor plus the slot offset, exactly how another OS finds it.
  * Deliberately not ext4_inode_read(). */
@@ -200,7 +205,20 @@ int main(int argc, char **argv) {
   check("a.txt starts with one link", raw_links(&fs, file_ino) == 1u);
 
   /* 1. The second name lands on the same inode and the medium says two links. */
+  /* A name appearing in a directory is a change to that directory: its own
+   * ctime/mtime have to move, or nothing watching the directory (a file manager,
+   * `make`, an inotify-style poll on timestamps) notices that an entry came or
+   * went. The clock is advanced first so a stale record cannot pass by luck. */
+  g_now = 1700001100ull;
   check("link a.txt -> b.txt", ext4_link(&fs, file_ino, root_ino, "b.txt") == 0);
+  {
+    const UINT8 *rp = raw_inode(&fs, root_ino);
+
+    check("medium: root directory i_mtime followed the new name",
+          rp != NULL && rd32(rp + 0x10) == (UINT32)g_now);
+    check("medium: root directory i_ctime followed the new name",
+          rp != NULL && rd32(rp + 0x0C) == (UINT32)g_now);
+  }
   check("b.txt resolves to the same inode",
         ext4_lookup(&fs, root_ino, "b.txt") == file_ino);
   check("medium: i_links_count is 2", raw_links(&fs, file_ino) == 2u);
@@ -227,11 +245,18 @@ int main(int argc, char **argv) {
   dir_ino = ext4_mkdir(&fs, root_ino, "sub");
   check("mkdir sub", dir_ino != 0u);
   if (dir_ino != 0u) {
+    g_now = 1700001200ull;
     check("link a.txt -> sub/c.txt",
           ext4_link(&fs, file_ino, dir_ino, "c.txt") == 0);
     check("sub/c.txt resolves to the same inode",
           ext4_lookup(&fs, dir_ino, "c.txt") == file_ino);
     check("medium: i_links_count is 3", raw_links(&fs, file_ino) == 3u);
+    {
+      const UINT8 *dp = raw_inode(&fs, dir_ino);
+
+      check("medium: the directory that gained the name was stamped",
+            dp != NULL && rd32(dp + 0x10) == (UINT32)g_now);
+    }
   }
 
   /* 4. A name that is already taken is refused, and refused without a second

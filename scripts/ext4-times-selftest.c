@@ -203,11 +203,18 @@ int main(int argc, char **argv) {
       check("creat: i_ctime in the parsed inode", in.ctime == born);
       check("creat: i_mtime in the parsed inode", in.mtime == born);
       check("creat: i_atime in the parsed inode", in.atime == born);
+      check("creat: i_crtime in the parsed inode", in.crtime == born);
     } else {
       check("creat: inode readable", 0);
     }
   }
   (void)inode_ok(&fs, file_ino, "creat", born, born, 0u);
+  /* The birth time is one of the extra fields (0x90). It used to be left at
+   * zero by every path in this driver, so statx()/`ls --time=birth` on another
+   * OS answered "no birth time" for a file Novus OS had just made. */
+  p = raw_inode(&fs, file_ino);
+  check("creat: raw i_crtime is the creation time",
+        p != NULL && rd32(p + 0x90) == born);
 
   /* 2. Writing the file moves ctime and mtime, not atime. */
   g_now = 1700000100ull;
@@ -219,6 +226,9 @@ int main(int argc, char **argv) {
         inode_ok(&fs, file_ino, "write", (UINT32)g_now, (UINT32)g_now, 0u));
   p = raw_inode(&fs, file_ino);
   check("write: i_atime left alone", p != NULL && rd32(p + 0x08) == born);
+  /* Writing moves ctime/mtime, never the birth time. */
+  check("write: i_crtime still the creation time",
+        p != NULL && rd32(p + 0x90) == born);
 
   /* 3. A write that changes nothing still must not stamp a delete time, and a
    * second write later in the session moves mtime again. */
@@ -239,6 +249,16 @@ int main(int argc, char **argv) {
   p = raw_inode(&fs, root_ino);
   check("mkdir: parent i_mtime moved with the new name",
         p != NULL && rd32(p + 0x10) == (UINT32)g_now);
+  if (dir_ino != 0u) {
+    /* A directory gets the same extra-field budget as a file, so its birth
+     * time has somewhere to live: without i_extra_isize the record says "no
+     * extra fields" and i_crtime would sit in an area it declares unused. */
+    p = raw_inode(&fs, dir_ino);
+    check("mkdir: i_extra_isize covers the extra fields",
+          p != NULL && rd16(p + 0x80) == 32u);
+    check("mkdir: raw i_crtime is the creation time",
+          p != NULL && rd32(p + 0x90) == (UINT32)g_now);
+  }
 
   /* 5. Writing an inode back unchanged has to leave the stamps alone: the
    * record is patched in place, so a field this struct does not carry would
@@ -267,6 +287,7 @@ int main(int argc, char **argv) {
   check("truncate: extent header kept, zero entries",
         p != NULL && (flags_of(p) & 0x00080000u) != 0u &&
             extent_header_empty(p));
+  check("truncate: i_crtime survives", p != NULL && rd32(p + 0x90) == born);
 
   /* 7. Deleting it records i_dtime, drops the link count to zero (a released
    * inode that still claims a link is "in use, but has dtime set" to e2fsck),
@@ -279,6 +300,10 @@ int main(int argc, char **argv) {
   check("unlink: raw i_links_count is zero", p != NULL && rd16(p + 0x1A) == 0u);
   check("unlink: extent header still legal",
         p != NULL && extent_header_empty(p));
+  /* A released record keeps its birth time until the inode is handed out again:
+   * that is what lets a recovery tool say when the deleted file was made. */
+  check("unlink: i_crtime still the creation time",
+        p != NULL && rd32(p + 0x90) == born);
 
   /* Keep a snapshot of that moment. The next create reuses the inode, so an
    * outside tool (debugfs) can only see i_dtime on the medium in this copy. */
@@ -310,6 +335,8 @@ int main(int argc, char **argv) {
       p = raw_inode(&fs, ino);
       check("no clock: times stay zero",
             p != NULL && rd32(p + 0x0C) == 0u && rd32(p + 0x10) == 0u);
+      check("no clock: i_crtime stays zero",
+            p != NULL && rd32(p + 0x90) == 0u);
     }
   }
 

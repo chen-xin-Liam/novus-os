@@ -897,6 +897,10 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.atime = ext4_now();
   in.ctime = in.atime;
   in.mtime = in.atime;
+  /* i_crtime is the birth time: set once here, and no later path (write,
+   * truncate, rename, link) touches it, so another OS reading the volume sees
+   * when the file was made instead of "birth time unavailable". */
+  in.crtime = in.atime;
   in.dtime = 0;
   /* Only a volume that has the extents feature may hold an extent tree: on an
    * ext2/ext3 volume the inode is a classic block map and starts with no
@@ -973,9 +977,14 @@ UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   in.links = 2;
   in.size = fs->block_size;
   in.blocks = fs->block_size / 512u;
+  /* A directory gets the same extra-field budget as a file: without
+   * i_extra_isize the record says it has no extra fields, so i_crtime below
+   * would be a value written into an area the record itself declares unused. */
+  in.extra_isize = 32;
   in.atime = ext4_now();
   in.ctime = in.atime;
   in.mtime = in.atime;
+  in.crtime = in.atime;
   in.dtime = 0;
   if (ext4_extents_on(fs) != 0) {
     in.flags = EXT4_INODE_FLAG_EXTENTS;
@@ -1371,6 +1380,23 @@ int ext4_link(ext4_fs_t *fs, UINT32 ino, UINT32 dir_ino, const char *name) {
     return -1; /* the directory could not be read, so "the name is free" is unknown */
   }
   ftype = ((src.mode & 0xF000u) == 0xA000u) ? EXT4_FT_SYMLINK : EXT4_FT_REG_FILE;
+  /* The new name is a change to the directory, so the directory's own mtime and
+   * ctime move with it - `stat` on the directory is how a watcher notices that
+   * an entry appeared. The record is rewritten here, before the entry, so a
+   * failed write leaves neither a name nor a count behind; dir_add_entry() then
+   * rewrites the same record (size/blocks/extent tree) as it always does. */
+  {
+    ext4_inode_t fresh;
+
+    if (ext4_inode_read(fs, dir_ino, &fresh) != 0) {
+      return -1;
+    }
+    ext4_stamp_modify(&fresh);
+    if (ext4_inode_write(fs, dir_ino, &fresh) != 0) {
+      kputs("[EXT4] link: directory timestamp write failed\n");
+      return -1;
+    }
+  }
   src.links++;
   ext4_stamp_modify(&src);
   if (ext4_inode_write(fs, ino, &src) != 0) {

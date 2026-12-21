@@ -133,6 +133,12 @@ typedef struct {
   UINT32 ctime;
   UINT32 mtime;
   UINT32 dtime;       /* i_dtime: set when the record is released */
+  /* i_crtime at 0x90: the birth time. It is one of the extra fields that only
+   * exist on a 256-byte inode whose i_extra_isize reaches it, which is why it is
+   * written through the same guard inode.c uses for i_extra_isize and
+   * i_size_high. Before this field existed the driver wrote nothing there, so
+   * statx()/`ls --time=birth` on another OS reported no birth time at all. */
+  UINT32 crtime;
 } ext4_inode_t;
 
 /* One block group. */

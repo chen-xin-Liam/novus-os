@@ -93,6 +93,15 @@ int ext4_inode_read(ext4_fs_t *fs, UINT32 ino, ext4_inode_t *out) {
       (fs->feature_ro_compat & EXT4_RO_COMPAT_EXTRA_ISIZE) != 0u) {
     out->extra_isize = ext4_rd16(p + 0x80);
   }
+  /* i_crtime only exists on an inode record long enough to hold it, and only
+   * when i_extra_isize says the extra fields are in use. The two guards are
+   * different questions: a 128-byte record has no byte 0x90 at all, while a
+   * 256-byte record whose writer claimed no extra fields must not be given a
+   * birth time - that would put a value inside a region the previous owner of
+   * the record never declared. */
+  if (fs->inode_size >= EXT4_CRTIME_END && out->extra_isize >= EXT4_CRTIME_MIN_EXTRA) {
+    out->crtime = ext4_rd32(p + EXT4_CRTIME_OFF);
+  }
   return 0;
 }
 
@@ -127,6 +136,13 @@ int ext4_inode_write(ext4_fs_t *fs, UINT32 ino, const ext4_inode_t *in) {
   if (fs->inode_size > 128u) {
     ext4_wr16(p + 0x80, in->extra_isize);
     ext4_wr32(p + 0x6C, (UINT32)(in->size >> 32));
+  }
+  /* Birth time, under the same two guards as the read: a record too short to
+   * hold it, or one whose i_extra_isize does not reach it, keeps whatever bytes
+   * are there instead of gaining a field its own header says it does not use. */
+  if (fs->inode_size >= EXT4_CRTIME_END &&
+      in->extra_isize >= EXT4_CRTIME_MIN_EXTRA) {
+    ext4_wr32(p + EXT4_CRTIME_OFF, in->crtime);
   }
   /* metadata_csum: the inode checksum covers the inode number, the
    * generation (left alone here) and every byte of the raw inode. */
