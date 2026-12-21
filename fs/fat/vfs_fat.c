@@ -63,6 +63,14 @@ static int a_sync(vfs_fs_t *fs) {
   return 0;
 }
 
+/* Volume size and free space. Without this hook `vfs_space_path()` answered
+ * "unknown" for every FAT volume, so `df` and the file manager's space line
+ * had nothing to show for an ESP or a USB stick. */
+static int a_statfs(vfs_fs_t *fs, UINT64 *total, UINT64 *freeb,
+                    const char **fstype) {
+  return fat_statfs(ctx(fs), total, freeb, fstype);
+}
+
 void fat_vfs_init(vfs_fs_t *view, fat_fs_t *fs) {
   if (view == NULL || fs == NULL) {
     return;
@@ -82,5 +90,6 @@ void fat_vfs_init(vfs_fs_t *view, fat_fs_t *fs) {
   view->stat = a_stat;
   view->readdir = a_readdir;
   view->sync = a_sync;
+  view->statfs = a_statfs;
   view->rename = a_rename;
 }

@@ -290,6 +290,12 @@ OPTIONAL_SHELL = (
     # $Bitmap (NTFS keeps no free-cluster counter) and the test cross-checks it
     # against its own byte-by-byte walk of the bitmap.
     "ntfs-statfs-selftest.sh",
+    # The same hole in the other two readers that can answer at all: FAT keeps
+    # its free count in the allocation table's zero entries, exFAT in the
+    # allocation bitmap, and neither adapter set vfs_fs_t::statfs - so every
+    # ESP, USB stick and exFAT card answered "unknown" to `df` while Windows
+    # answered the number at once.
+    "fat-statfs-selftest.sh", "exfat-statfs-selftest.sh",
     # Freeing a record clears its IN_USE flag before returning its clusters:
     # the old order freed clusters first, so a failed final record write left
     # an in-use record naming clusters the bitmap had already handed out.

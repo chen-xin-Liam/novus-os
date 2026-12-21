@@ -580,6 +580,106 @@ static INT64 read_file(vfs_fs_t *view, UINT32 ino, UINT64 off, void *buf,
 
 static int sync_ro(vfs_fs_t *view) { (void)view; return 0; }
 
+/* Free/total bytes on the volume.
+ *
+ * `SYS_STATFS` -> `vfs_space_path()` -> `vfs_fs_t::statfs` is how `df`, the
+ * file manager's status line and any "is there room" check ask. exFAT has no
+ * free-cluster counter either: the root directory carries an allocation bitmap
+ * (entry type 0x81, one bit per cluster, 1 = in use) and that is the only
+ * record of what is free. Missing this hook meant every exFAT volume answered
+ * "unknown" while the same volume on Windows answers at once.
+ *
+ * The bitmap is usually marked "no FAT chain" (contiguous), but the entry's
+ * flags decide that, not an assumption; either way the stream reader handles
+ * it. Only the first `clusters` bits belong to the volume - the rest of the
+ * last byte is padding. A bitmap that cannot be found or read returns -1:
+ * "unknown" must not be reported as "0 free".
+ */
+static int statfs_fs(vfs_fs_t *view, UINT64 *total, UINT64 *freeb,
+                     const char **fstype) {
+  exfat_fs_t *fs = view->ctx;
+  exfat_node_t dir = {0};
+  exfat_node_t bits = {0};
+  stream_t scan;
+  stream_t bitmap;
+  UINT8 entry[32];
+  UINT8 buf[BLKDEV_BLOCK_MAX];
+  UINT32 first = 0u;
+  UINT64 bytes = 0u;
+  UINT64 done = 0u;
+  UINT64 free_clus = 0u;
+  int found = 0;
+
+  if (fs == NULL || fs->clusters == 0u || fs->nodes == NULL ||
+      fs->used == 0u) {
+    return -1;
+  }
+  dir.first = fs->nodes[0].first;
+  dir.size = EXFAT_DIR_LIMIT;
+  stream_init(&scan, fs, &dir);
+  for (UINT64 off = 0; off + sizeof(entry) <= EXFAT_DIR_LIMIT; off += 32u) {
+    if (stream_read(&scan, off, entry, sizeof(entry)) != 1) {
+      return -1;
+    }
+    if (entry[0] == 0u) break; /* end of the root directory */
+    if (entry[0] != 0x81u) continue;
+    first = le32(entry + 20);
+    bytes = le64(entry + 24);
+    if (!valid_cluster(fs, first) ||
+        bytes < ((UINT64)fs->clusters + 7u) / 8u) {
+      return -1;
+    }
+    found = 1;
+    break;
+  }
+  if (!found) {
+    return -1;
+  }
+  bits.first = first;
+  bits.size = bytes;
+  bits.valid = bytes;
+  /* The allocation bitmap is contiguous by definition (it has no stream
+   * extension entry and no FAT chain); entry[1] only numbers it when a volume
+   * has one bitmap per FAT. */
+  bits.contiguous = 1u;
+  stream_init(&bitmap, fs, &bits);
+
+  while (done < fs->clusters) {
+    UINT32 want = fs->sector_bytes;
+    UINT32 lim;
+    UINT32 i;
+
+    if ((UINT64)want > ((UINT64)fs->clusters - done + 7u) / 8u) {
+      want = (UINT32)(((UINT64)fs->clusters - done + 7u) / 8u);
+    }
+    if (want > sizeof(buf)) {
+      want = (UINT32)sizeof(buf);
+    }
+    if (stream_read(&bitmap, done / 8u, buf, want) != 1) {
+      return -1;
+    }
+    lim = want * 8u;
+    if ((UINT64)lim > fs->clusters - done) {
+      lim = (UINT32)(fs->clusters - done);
+    }
+    for (i = 0u; i < lim; i++) {
+      if (((buf[i / 8u] >> (i % 8u)) & 1u) == 0u) free_clus++;
+    }
+    done += lim;
+  }
+  if (total != NULL) {
+    *total = (UINT64)fs->clusters * (UINT64)fs->cluster_sectors *
+             (UINT64)fs->sector_bytes;
+  }
+  if (freeb != NULL) {
+    *freeb = free_clus * (UINT64)fs->cluster_sectors * (UINT64)fs->sector_bytes;
+  }
+  if (fstype != NULL) {
+    *fstype = "exfat";
+  }
+  return 0;
+}
+
 int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   UINT8 boot[BLKDEV_BLOCK_MAX];
   UINT64 start, count;
@@ -633,6 +733,7 @@ int exfat_mount(vfs_fs_t *view, exfat_fs_t *fs, blkdev_t *dev) {
   view->stat = stat;
   view->read = read_file;
   view->sync = sync_ro;
+  view->statfs = statfs_fs;
   return 0;
 }
 

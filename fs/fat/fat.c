@@ -653,6 +653,106 @@ int fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   return 0;
 }
 
+/* Free/total bytes on the volume.
+ *
+ * `SYS_STATFS` -> `vfs_space_path()` -> `vfs_fs_t::statfs` is how `df`, the
+ * file manager's status line and any "is there room" check ask. NovusFS and
+ * ext4 answer from a counter in their superblock; FAT has no such counter, so
+ * the answer is the number of zero entries in the allocation table. Missing
+ * this hook meant every FAT volume - every ESP and USB stick - answered
+ * "unknown", even though a Windows machine on the same stick answers at once.
+ *
+ * The scan walks the first FAT in windows and decodes the entries by width:
+ * FAT32 and FAT16 in 512-byte sectors, FAT12 in three-sector windows because
+ * its 12-bit entries straddle byte and sector boundaries. Only the entries
+ * that name a data cluster (2 .. cluster_count + 1) are counted; the copies of
+ * FAT12/16 entries above the volume's cluster count are reserved marks, not
+ * free space. A FAT that cannot be read returns -1: "unknown" must not be
+ * reported as "0 free".
+ */
+int fat_statfs(fat_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
+               const char **fstype) {
+  UINT8  win[3u * 512u];
+  UINT32 clus_bytes;
+  UINT32 free_clus = 0u;
+  UINT32 sector;
+  UINT32 last;
+
+  if (fs == NULL || fs->mounted == 0u || fs->sec_per_clus == 0u ||
+      fs->cluster_count == 0u || fs->fat_size == 0u) {
+    return -1;
+  }
+  clus_bytes = fs->sec_per_clus * fs->bytes_per_sec;
+  /* Cluster numbers run 2 .. max_cluster inclusive (max_cluster is
+   * cluster_count + 1), which is the same range fat_chain_ok() accepts. */
+  last = fs->max_cluster + 1u;
+  sector = 0u;
+  while (sector < fs->fat_size) {
+    UINT32 n = fs->fat_size - sector;
+    UINT32 i;
+
+    if (fs->fat_type == 12u) {
+      UINT32 entries;
+
+      if (n > 3u) n = 3u;
+      if (dev_read_bytes(fs, ((UINT64)fs->fat_start + sector) * 512u, win,
+                         (UINTN)n * 512u) != 0) {
+        return -1;
+      }
+      /* Each 3-byte group holds two 12-bit entries: group g is clusters 2g
+       * and 2g+1, which is why the window is a multiple of three sectors. */
+      entries = n * 512u / 3u;
+      for (i = 0u; i < entries; i++) {
+        UINT32 c0 = (UINT32)(((UINT64)sector * 512u / 3u + i) * 2u);
+        UINT32 v0 = (UINT32)win[i * 3u] | ((UINT32)win[i * 3u + 1u] << 8);
+        UINT32 v1 = ((UINT32)win[i * 3u + 1u] >> 4) |
+                    ((UINT32)win[i * 3u + 2u] << 4);
+
+        if (c0 >= 2u && c0 < last && (v0 & 0x0FFFu) == 0u) free_clus++;
+        if (c0 + 1u >= 2u && c0 + 1u < last && (v1 & 0x0FFFu) == 0u) {
+          free_clus++;
+        }
+      }
+      sector += n;
+      continue;
+    }
+
+    if (dev_read_bytes(fs, ((UINT64)fs->fat_start + sector) * 512u, win,
+                       512u) != 0) {
+      return -1;
+    }
+    if (fs->fat_type == 16u) {
+      for (i = 0u; i < 256u; i++) {
+        UINT32 c = sector * 256u + i;
+
+        if (c >= 2u && c < last && le16(win + i * 2u) == 0u) free_clus++;
+      }
+    } else {
+      for (i = 0u; i < 128u; i++) {
+        UINT32 c = sector * 128u + i;
+
+        if (c >= 2u && c < last && (le32(win + i * 4u) & 0x0FFFFFFFu) == 0u) {
+          free_clus++;
+        }
+      }
+    }
+    sector++;
+  }
+  if (total != NULL) {
+    *total = (UINT64)fs->cluster_count * (UINT64)clus_bytes;
+  }
+  if (free_bytes != NULL) {
+    *free_bytes = (UINT64)((free_clus > fs->cluster_count) ? fs->cluster_count
+                                                          : free_clus) *
+                  (UINT64)clus_bytes;
+  }
+  if (fstype != NULL) {
+    *fstype = (fs->fat_type == 32u) ? "fat32"
+              : (fs->fat_type == 16u) ? "fat16" : "fat12";
+  }
+  return 0;
+}
+
 INT64 fat_read(fat_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   UINT8  *out = (UINT8 *)buf;
   UINT64  skip = off;
