@@ -256,9 +256,77 @@ static void test_workqueue(void) {
   CHECK(irqctx_active() == 0);
 }
 
+/* Section 2.7.2 (process/thread calls): signal-call semantics that the
+ * section 2.3 test above does not cover - sigaction flag round-trip,
+ * SIGSTOP's uncatchable/unblockable rule, and nested delivery. */
+static void test_proccalls_signals(void) {
+  signal_state_t   st;
+  trap_frame_t     frame;
+  trap_frame_t     original;
+  UINT32           sig = 0;
+  user_sigaction_t act;
+  user_sigaction_t old;
+
+  memset(&st, 0, sizeof(st));
+  memset(&frame, 0, sizeof(frame));
+  memset(&original, 0, sizeof(original));
+  original.rip = 0x400010u;
+  original.rsp = (UINT64)(UINTN)g_user_stack + sizeof(g_user_stack);
+  signal_reset(&st);
+
+  /* 0170/0171: sigaction stores and queries the flags/mask, including
+   * SA_RESTART. This is flag bookkeeping only; SA_RESTART is not wired
+   * into interrupted service calls, so no behaviour is claimed here. */
+  act.handler = 0x400200u;
+  act.flags = SA_RESTART;
+  act.mask = 1ULL << SIGUSR2;
+  CHECK(signal_set_action(&st, SIGUSR1, act.handler, act.flags, act.mask,
+                          NULL) == 0);
+  CHECK(signal_set_action(&st, SIGUSR1, 0u, 0u, 0u, &old) == 0);
+  CHECK(old.flags == SA_RESTART);
+  CHECK(old.mask == (1ULL << SIGUSR2));
+
+  /* 0177: SIGSTOP cannot be caught or blocked, like SIGKILL. */
+  CHECK(signal_set_action(&st, SIGSTOP, 0x400200u, 0u, 0u, NULL) == -1);
+  CHECK(st.handler[SIGSTOP] == SIG_DFL);
+  CHECK(signal_set_mask(&st, SIG_SETMASK, 1ULL << SIGSTOP, NULL) == 0);
+  CHECK((st.mask & (1ULL << SIGSTOP)) == 0u);
+
+  /* 0176: while a handler runs, a signal blocked by the saved mask stays
+   * pending instead of being delivered a second time. After the handler
+   * returns through the trampoline the mask is restored and it delivers. */
+  signal_set_mask(&st, SIG_SETMASK, 1ULL << SIGUSR2, NULL);
+  CHECK(signal_set_action(&st, SIGUSR1, 0x400200u, 0u, 0u, NULL) == 0);
+  CHECK(signal_set_action(&st, SIGUSR2, 0x400300u, 0u, 0u, NULL) == 0);
+  st.pending |= 1ULL << SIGUSR1;
+  frame = original;
+  CHECK(signal_deliver(&st, &frame, 0u, &sig) == SIGNAL_DELIVER);
+  CHECK(st.in_handler == 1u);
+  st.pending |= 1ULL << SIGUSR2;
+  frame = original;
+  CHECK(signal_deliver(&st, &frame, 0u, &sig) == SIGNAL_NONE);
+  CHECK((st.pending & (1ULL << SIGUSR2)) != 0u);
+  frame.rip = SIGTRAMP_ADDR;
+  frame.rsp = original.rsp;
+  CHECK(signal_trampoline_fault(&st, &frame, SIGTRAMP_ADDR) == 1);
+  CHECK(st.in_handler == 0u);
+  /* The mask in force before the handler is restored, so SIGUSR2 is still
+   * blocked and stays pending. sigprocmask unblocks it and it delivers. */
+  frame = original;
+  sig = 0u;
+  CHECK(signal_deliver(&st, &frame, 0u, &sig) == SIGNAL_NONE);
+  CHECK((st.pending & (1ULL << SIGUSR2)) != 0u);
+  CHECK(signal_set_mask(&st, SIG_UNBLOCK, 1ULL << SIGUSR2, NULL) == 0);
+  frame = original;
+  sig = 0u;
+  CHECK(signal_deliver(&st, &frame, 0u, &sig) == SIGNAL_DELIVER);
+  CHECK(sig == SIGUSR2);
+}
+
 int main(void) {
   signal_init();
   test_signals();
+  test_proccalls_signals();
   test_workqueue();
   printf("proc-selftest: %u checks, %u failures\n", checks, failures);
   return failures == 0u ? 0 : 1;

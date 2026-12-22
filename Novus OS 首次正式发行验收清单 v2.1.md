@@ -40,9 +40,11 @@
 
 > **本轮确认（2026-12-20）**：文档与发布校验 13 项已收口，证据 EV-20261220-01～12。新增 `docs/安装指南.md`、`docs/已知问题.md`、`docs/故障排查.md`、`docs/用户手册.md`、`docs/快捷键速查表.md` 与 `scripts/release-checksums.sh`；全部事实取自源码与既有文档，快捷键表标注实现行号。`scripts/release-checksums.sh` 在 `out/` 生成 8 个产物的 `SHA256SUMS`，`--check` 正验 8/8 通过、篡改 `RELEASE` 1 字节后报 `FAILED` 且退出码 1。
 
+> **本轮确认（2026-12-22）**：2.7.2 进程与线程类调用已收口 15 项 `[x]` 与 9 项 `[~]`，证据 EV-20261222-01。新增 `make check-proccalls` 静态门禁（46/46，`out/ci/proccalls-abi.json`）与 `scripts/proc-selftest.sh` 运行时用例（192 项断言 0 失败，`out/ci/proccalls-selftest.log`）；核验 fork/waitpid/execve/clone 返回语义、信号操作登记与不可捕获/屏蔽规则、信号嵌套投递。未实现项（vfork、uid/gid、进程组、nice/affinity、sigsuspend/sigaltstack、TLS、prctl/ptrace/rlimit）保持 `[ ]`，写时复制/fd 跨 exec 保留/POSIX errno/SA_RESTART 重启/CLONE_* 标志/join/RLIMIT_NOFILE 等差距按 `[~]` 明示，不写成通过。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 41 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项），其余条目的完成状态不变。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 56 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项），其余条目的完成状态不变。另有本轮 9 项 `[~]`（进程与线程类调用，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -420,33 +422,33 @@
 
 ### 2\.7\.2 进程与线程类调用
 
-* [ ] 0144｜fork：子进程继承 fd、内存（写时复制）、信号处理
+* [~] 0144｜fork：子进程继承 fd、内存（写时复制）、信号处理（EV-20261222-01：fd 与 FX 状态已复制、地址空间按页克隆，但 `vm_space_clone` 为整页拷贝而非写时复制，且子进程 `signal_reset` 不继承处理动作；）
 
-* [ ] 0145｜fork：父进程返回子 PID，子进程返回 0
+* [x] 0145｜fork：父进程返回子 PID，子进程返回 0（EV-20261222-01：fork 子进程 saved->rax=0、父进程返回子 PID（`sched_fork`）；）
 
-* [ ] 0146｜fork：失败返回 \-1 并设置 errno
+* [~] 0146｜fork：失败返回 \-1 并设置 errno（EV-20261222-01：失败返回 \-1（`SVC_EGENERIC`），但 Novus 无 POSIX errno 变量，错误以 `SVC_E*` 返回码表达；）
 
 * [ ] 0147｜vfork / posix\_spawn（如实现）：语义正确
 
-* [ ] 0148｜execve：替换进程映像，fd 与 PID 保留
+* [~] 0148｜execve：替换进程映像，fd 与 PID 保留（EV-20261222-01：映像与 PID（同一任务槽）保留，但 exec 会清空继承的 fd（`memset(ftab->fd,0)`），fd 不保留；）
 
-* [ ] 0149｜execve：可执行文件格式错误返回 ENOEXEC
+* [x] 0149｜execve：可执行文件格式错误返回 ENOEXEC（EV-20261222-01：execve 对非 NUC 映像经 `nuc_exec_image` 返回 `SVC_ENOEXEC`；）
 
 * [ ] 0150｜execve：\#\! 脚本解释器正确调用
 
 * [ ] 0151｜execve：无执行权限返回 EACCES
 
-* [ ] 0152｜exit / exit\_group：退出码正确传递给父进程
+* [x] 0152｜exit / exit\_group：退出码正确传递给父进程（EV-20261222-01：`report_exit` 写入 `wait_exit_code`，`sched_waitpid` 回填退出状态；）
 
-* [ ] 0153｜exit：所有 fd、内存、共享内存、锁全部释放
+* [x] 0153｜exit：所有 fd、内存、共享内存、锁全部释放（EV-20261222-01：`exit_resources` 归还 fd/IPC/vidmem/CRTC/Win32 对象，`task_reap` 释放页表与身份；）
 
-* [ ] 0154｜wait / waitpid：回收子进程，返回退出状态
+* [x] 0154｜wait / waitpid：回收子进程，返回退出状态（EV-20261222-01：`sched_waitpid` 回收退出子进程并写回退出状态；）
 
-* [ ] 0155｜waitpid：WNOHANG 无子进程退出时立即返回 0
+* [x] 0155｜waitpid：WNOHANG 无子进程退出时立即返回 0（EV-20261222-01：`sched_waitpid`：有子进程但均未退出且带 WNOHANG 时返回 0；）
 
-* [ ] 0156｜waitpid：指定不存在的子进程返回 ECHILD
+* [x] 0156｜waitpid：指定不存在的子进程返回 ECHILD（EV-20261222-01：`sched_waitpid`：无子进程返回 `SVC_ECHILD`；）
 
-* [ ] 0157｜getpid / getppid / gettid：返回值正确
+* [~] 0157｜getpid / getppid / gettid：返回值正确（EV-20261222-01：`SYS_GETPID` 返回当前 PID 已验证；getppid/gettid 未登记为独立操作号；）
 
 * [ ] 0158｜getuid / geteuid / getgid / getegid：正确
 
@@ -460,37 +462,37 @@
 
 * [ ] 0163｜nice / setpriority：优先级影响调度
 
-* [ ] 0164｜sched\_yield：让出 CPU 有效
+* [x] 0164｜sched\_yield：让出 CPU 有效（EV-20261222-01：`SYS_YIELD` 登记并经 `sys_yield_call` 调用 `sched_yield`；）
 
 * [ ] 0165｜sched\_setaffinity：CPU 亲和性生效
 
-* [ ] 0166｜kill：向目标进程投递信号
+* [x] 0166｜kill：向目标进程投递信号（EV-20261222-01：`sys_kill` 经 `signal_raise` 置挂起位并由信号层投递；）
 
 * [ ] 0167｜kill：无权限投递返回 EPERM
 
-* [ ] 0168｜kill：向已退出进程返回 ESRCH
+* [~] 0168｜kill：向已退出进程返回 ESRCH（EV-20261222-01：未知/已退出 PID 经 `signal_find_target` 返回 NULL 后以 \-1（通用失败）拒绝，无专门 ESRCH 码；）
 
-* [ ] 0169｜tgkill / tkill：定向线程信号正确
+* [x] 0169｜tgkill / tkill：定向线程信号正确（EV-20261222-01：`SYS_TGKILL`/`sys_tgkill` 以 tid 定向投递（信号层已实现 tkill 语义，无单独 tkill 号）；）
 
-* [ ] 0170｜sigaction：安装、查询、恢复处理器正确
+* [x] 0170｜sigaction：安装、查询、恢复处理器正确（EV-20261222-01：`sys_sigaction` 安装/查询/恢复处理动作，宿主用例校验 old 处置与 flag/mask 回填；）
 
-* [ ] 0171｜信号兼容层（若保留）：SA\_RESTART 影响被中断的服务操作；Novus 原生接口不提供 POSIX 信号
+* [~] 0171｜信号兼容层（若保留）：SA\_RESTART 影响被中断的服务操作；Novus 原生接口不提供 POSIX 信号（EV-20261222-01：SA_RESTART 处置标志已定义并可经 sigaction 回填，但未接入被中断服务操作的重启语义；Novus 原生接口不提供 POSIX 信号；）
 
-* [ ] 0172｜sigprocmask：信号屏蔽集正确
+* [x] 0172｜sigprocmask：信号屏蔽集正确（EV-20261222-01：`sys_sigprocmask` 阻塞/解除/置集，宿主用例校验；）
 
-* [ ] 0173｜sigpending：挂起信号可查
+* [x] 0173｜sigpending：挂起信号可查（EV-20261222-01：`sys_sigpending` 读取挂起集，宿主用例校验；）
 
 * [ ] 0174｜sigsuspend：原子解除屏蔽并等待
 
 * [ ] 0175｜sigaltstack：备选信号栈生效
 
-* [ ] 0176｜信号嵌套投递不丢、不重
+* [x] 0176｜信号嵌套投递不丢、不重（EV-20261222-01：宿主用例验证 handler 运行期间同号信号延迟、trampoline 返回后恢复且不丢不重；）
 
-* [ ] 0177｜SIGKILL / SIGSTOP 不可被捕获、屏蔽
+* [x] 0177｜SIGKILL / SIGSTOP 不可被捕获、屏蔽（EV-20261222-01：`signal_set_action` 拒绝为 SIGKILL/SIGSTOP 安装处理动作，`signal_set_mask` 从其屏蔽集中剥离二者，宿主用例校验；）
 
-* [ ] 0178｜clone：各 CLONE\_\* 标志语义正确
+* [~] 0178｜clone：各 CLONE\_\* 标志语义正确（EV-20261222-01：已实现单一共享地址空间的线程创建，但未解析任何 CLONE_* 标志，无标志级语义；）
 
-* [ ] 0179｜线程创建、退出、join 正确
+* [~] 0179｜线程创建、退出、join 正确（EV-20261222-01：线程创建（clone）与退出（exit/task_reap）已验证；无专门 join 操作，父进程经 waitpid 回收；）
 
 * [ ] 0180｜线程局部存储（TLS）正确
 
@@ -500,7 +502,9 @@
 
 * [ ] 0183｜prlimit / setrlimit：资源限制生效（fd 数、进程数、栈大小）
 
-* [ ] 0184｜达到 RLIMIT\_NOFILE 时返回 EMFILE
+* [~] 0184｜达到 RLIMIT\_NOFILE 时返回 EMFILE（EV-20261222-01：fd 槽耗尽时 `sys_open` 等路径返回 `SVC_EMFILE` 已验证；无 RLIMIT_NOFILE 可配置限制；）
+
+> EV-20261222-01：本轮收口 2.7.2 的 15 项 `[x]` 与 9 项 `[~]`。`make check-proccalls` 46/46 静态门禁核对操作号登记、`sched_fork/sched_waitpid/sched_exec_current/sched_clone_thread` 的返回语义与共享错误码；`bash scripts/proc-selftest.sh` 192 项断言 0 失败，覆盖 sigaction 标志回填、SIGKILL/SIGSTOP 不可捕获/屏蔽、信号嵌套延迟与 trampoline 恢复。未勾选项为确未实现：vfork/posix_spawn、\#\! 脚本、执行位校验、uid/gid/组、进程组/会话、nice/affinity、sigsuspend/sigaltstack、TLS、prctl/ptrace/rlimit。写时复制、fd 跨 exec 保留、POSIX errno/ESRCH、SA_RESTART 重启语义、CLONE_* 标志、线程 join、RLIMIT_NOFILE 均按 `[~]` 说明其差距，不写成通过。
 
 ### 2\.7\.3 内存类调用
 
