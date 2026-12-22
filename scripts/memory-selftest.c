@@ -146,6 +146,9 @@ static void check_fragmented_heap(void) {
   REQUIRE(pmm_free_count() == before);
   REQUIRE(kmalloc(~0ULL) == NULL);
   REQUIRE(kmalloc((ARENA_PAGES + 1ULL) * 4096u) == NULL);
+  /* Section 2.7.3 item 0203: a zero-byte request is defined and consistent
+   * - it returns NULL and consumes no pages or heap record. */
+  REQUIRE(kmalloc(0) == NULL);
   REQUIRE(pmm_free_count() == before);
   REQUIRE(pmm_double_free_count() == 0);
   /* The block released above is still quarantined: heap.c keeps the last
