@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-svc check-mem check-memcalls check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -72,6 +72,13 @@ check-svc: | $(CI_DIR)
 # regression that writes out/ci/memory-selftest.log.
 check-mem: | $(CI_DIR)
 	$(PYTHON) scripts/check_mem.py
+	bash scripts/memory-selftest.sh
+
+# Section 2.7.3: memory-call ABI - eager anon mmap, contained user faults,
+# full-copy fork isolation, graceful ENOMEM and zero-byte allocation. The
+# many unimplemented POSIX memory calls are not asserted.
+check-memcalls: | $(CI_DIR)
+	$(PYTHON) scripts/check_memcalls.py
 	bash scripts/memory-selftest.sh
 
 # Section 2.3: process lifecycle, signals, waitpid, thread limits and the
