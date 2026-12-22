@@ -15,7 +15,7 @@
 #![no_main]
 #![no_std]
 
-use novus_apps::{ipc, lang, sinfo, sys, ui, wm};
+use novus_apps::{ipc, lang, sinfo, sys, terms_text, ui, wm};
 
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
@@ -29,28 +29,34 @@ const RAIL_W: i16 = 224;
 const CONTENT_X: i16 = 264;
 const RIGHT_PAD: i16 = 24;
 
-const STEPS: usize = 5;
+const STEPS: usize = 6;
 const STEP_LABEL: [(&str, &str); STEPS] = [
     ("语言", "Language"),
     ("时区", "Time zone"),
     ("外观", "Appearance"),
+    ("使用条款", "Terms of Use"),
     ("账户", "Account"),
     ("完成", "Finish"),
 ];
 const STEP_COUNT: [(&str, &str); STEPS] = [
-    ("第 1 步，共 5 步", "Step 1 of 5"),
-    ("第 2 步，共 5 步", "Step 2 of 5"),
-    ("第 3 步，共 5 步", "Step 3 of 5"),
-    ("第 4 步，共 5 步", "Step 4 of 5"),
-    ("第 5 步，共 5 步", "Step 5 of 5"),
+    ("第 1 步，共 6 步", "Step 1 of 6"),
+    ("第 2 步，共 6 步", "Step 2 of 6"),
+    ("第 3 步，共 6 步", "Step 3 of 6"),
+    ("第 4 步，共 6 步", "Step 4 of 6"),
+    ("第 5 步，共 6 步", "Step 5 of 6"),
+    ("第 6 步，共 6 步", "Step 6 of 6"),
 ];
 const STEP_TITLE: [(&str, &str); STEPS] = [
     ("选择界面语言", "Choose your language"),
     ("选择时区", "Choose your time zone"),
     ("选择外观", "Choose an appearance"),
+    ("阅读并同意使用条款", "Read and accept the Terms of Use"),
     ("创建本地账户", "Create your local account"),
     ("一切就绪", "You are all set"),
 ];
+
+/* How many terms clauses fit in the OOBE card at once. */
+const TERMS_VISIBLE: usize = 7;
 
 /* Accents offered on the appearance page. The first one is the stock accent;
  * the others are held here, not in the theme table, so picking one is an
@@ -69,6 +75,8 @@ struct State {
     confirm: [u8; 64],
     conf_len: usize,
     focus: u8,
+    terms_accepted: bool,
+    terms_scroll: usize,
     error: &'static str,
     err_rc: i64,
     err_rc2: i64,
@@ -192,6 +200,14 @@ fn accent_rect(i: usize) -> (i16, i16, i16, i16) {
 fn field_rect(i: usize) -> (i16, i16, i16, i16) {
     (ui::px(CONTENT_X) + ui::px(112), ui::px(126) + i as i16 * ui::px(52),
      ui::px(320), ui::px(32))
+}
+
+/* Terms card, checkbox and page indicator. */
+fn terms_box_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(96), content_w(), ui::px(266))
+}
+fn terms_check_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X) + ui::px(16), ui::px(378), ui::px(22), ui::px(22))
 }
 
 /* ---- painting ---------------------------------------------------------- */
@@ -356,6 +372,36 @@ fn draw(w: &mut wm::Win, st: &State) {
             }
         }
         3 => {
+            let lines = terms_text::lines(lang::get());
+            let max_scroll = lines.len().saturating_sub(TERMS_VISIBLE);
+            let top = st.terms_scroll.min(max_scroll);
+            let (bx, by, bw, bh) = terms_box_rect();
+            w.round_fill(bx, by, bw, bh, 8, ui::card_bg());
+            w.round_frame(bx, by, bw, bh, 8, ui::line());
+            let mut i = 0usize;
+            while i < TERMS_VISIBLE && top + i < lines.len() {
+                w.text(bx + ui::px(16), by + ui::px(14) + i as i16 * ui::px(30),
+                       ui::dim(), lines[top + i]);
+                i += 1;
+            }
+            let (cx, cy, cw, ch) = terms_check_rect();
+            w.round_fill(cx, cy, cw, ch, 5,
+                         if st.terms_accepted { ui::accent() } else { ui::card_bg() });
+            w.round_frame(cx, cy, cw, ch, 5,
+                          if st.terms_accepted { ui::accent() } else { ui::line() });
+            if st.terms_accepted {
+                w.shape(wm::OP_HLINE, cx + 5, cy + 11, 13, 1, ui::on_accent());
+            }
+            w.text(cx + ui::px(34), cy + ui::px(2), ui::text(),
+                   ui::l("我已阅读并同意", "I have read and agree"));
+            if !st.error.is_empty() {
+                w.text(ui::px(CONTENT_X), ui::px(416), ui::danger(), st.error);
+            } else {
+                w.text(ui::px(CONTENT_X), ui::px(416), ui::dim(),
+                       ui::l("滚轮或上下键浏览条款", "Scroll or use Up/Down to read the terms"));
+            }
+        }
+        4 => {
             field(w, 0, ui::l("用户名", "User name"), as_str(&st.username, st.user_len),
                   false, st.focus == 0);
             field(w, 1, ui::l("密码", "Password"), as_str(&st.password, st.pass_len),
@@ -529,6 +575,7 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
         -32 => (false, ui::l("创建目录被拒绝", "The filesystem refused to create the directory"), true),
         -33 => (false, ui::l("创建目录失败：参数", "Creating the directory failed before touching the disk"), true),
         -34 => (false, ui::l("系统分区未挂载", "The system partition is not mounted"), true),
+        -35 => (false, ui::l("请先同意使用条款", "Please accept the Terms of Use first"), true),
         _ => (false, ui::l("创建失败，请查看系统日志", "Could not create the account; see the log"), false),
     };
     /* The number is a diagnostic, not something a person reads: it stays on
@@ -539,7 +586,7 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
     (ok, msg)
 }
 
-fn next(w: &mut wm::Win, st: &mut State) {
+fn next(w: &mut wm::Win, st: &mut State, sys_port: u64) {
     match st.step {
         0 => {
             /* The language was applied when the card was clicked; advancing
@@ -551,8 +598,20 @@ fn next(w: &mut wm::Win, st: &mut State) {
         1 => st.step = 2,
         2 => st.step = 3,
         3 => {
-            if validate(st) {
+            if st.terms_accepted {
+                /* Persist acceptance through the kernel's sysinfo service so
+                 * SESSION_OP_SETUP will allow the account to be created. */
+                if sys_port != 0 {
+                    let _ = sinfo::accept_terms(sys_port);
+                }
                 st.step = 4;
+            } else {
+                st.error = ui::l("请先同意使用条款", "Please accept the Terms of Use first");
+            }
+        }
+        4 => {
+            if validate(st) {
+                st.step = 5;
             }
         }
         _ => {
@@ -637,6 +696,12 @@ fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
             }
         }
         3 => {
+            if ui::inside(terms_check_rect(), x, y) {
+                st.terms_accepted = !st.terms_accepted;
+                st.error = "";
+            }
+        }
+        4 => {
             for i in 0..3 {
                 if ui::inside(field_rect(i), x, y) {
                     st.focus = i as u8;
@@ -689,6 +754,8 @@ pub extern "C" fn _start() -> ! {
         confirm: [0; 64],
         conf_len: 0,
         focus: 0,
+        terms_accepted: false,
+        terms_scroll: 0,
         error: "",
         err_rc: 0,
         err_rc2: 0,
@@ -709,28 +776,54 @@ pub extern "C" fn _start() -> ! {
                         if st.step > 0 { st.step -= 1; st.error = ""; }
                         draw(&mut win, &st);
                     } else if ui::inside(next_rect(), m.x, m.y) {
-                        next(&mut win, &mut st);
+                        next(&mut win, &mut st, sys_port);
                         draw(&mut win, &st);
                     } else {
                         choose(&mut win, &mut st, m.x, m.y, sys_port);
                     }
                 }
+                wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL && st.step == 3 => {
+                    let max = terms_text::lines(lang::get()).len()
+                        .saturating_sub(TERMS_VISIBLE);
+                    st.terms_scroll = if m.wheel > 0 {
+                        st.terms_scroll.saturating_sub(3).min(max)
+                    } else {
+                        st.terms_scroll.saturating_add(3).min(max)
+                    };
+                    draw(&mut win, &st);
+                }
+                wm::Ev::Key(key, _) if st.step == 3 => {
+                    let max = terms_text::lines(lang::get()).len()
+                        .saturating_sub(TERMS_VISIBLE);
+                    match key {
+                        wm::KEY_UP => st.terms_scroll = st.terms_scroll.saturating_sub(1).min(max),
+                        wm::KEY_DOWN => st.terms_scroll = st.terms_scroll.saturating_add(1).min(max),
+                        wm::KEY_PGUP => st.terms_scroll = st.terms_scroll.saturating_sub(TERMS_VISIBLE).min(max),
+                        wm::KEY_PGDN => st.terms_scroll = st.terms_scroll.saturating_add(TERMS_VISIBLE).min(max),
+                        wm::KEY_HOME => st.terms_scroll = 0,
+                        wm::KEY_END => st.terms_scroll = max,
+                        0x20 => { st.terms_accepted = !st.terms_accepted; st.error = ""; }
+                        KEY_ENTER => next(&mut win, &mut st, sys_port),
+                        _ => {}
+                    }
+                    draw(&mut win, &st);
+                }
                 wm::Ev::Key(key, _) => {
                     match key {
                         KEY_ENTER => {
-                            if st.step == 3 {
+                            if st.step == 4 {
                                 if st.focus < 2 { st.focus += 1; }
-                                else { next(&mut win, &mut st); }
+                                else { next(&mut win, &mut st, sys_port); }
                             } else {
-                                next(&mut win, &mut st);
+                                next(&mut win, &mut st, sys_port);
                             }
                         }
                         KEY_TAB => {
-                            if st.step == 3 { st.focus = (st.focus + 1) % 3; }
-                            else { next(&mut win, &mut st); }
+                            if st.step == 4 { st.focus = (st.focus + 1) % 3; }
+                            else { next(&mut win, &mut st, sys_port); }
                         }
                         KEY_BACK => {
-                            if st.step == 3 {
+                            if st.step == 4 {
                                 match st.focus {
                                     0 => erase(&mut st.username, &mut st.user_len),
                                     1 => erase(&mut st.password, &mut st.pass_len),
@@ -739,7 +832,7 @@ pub extern "C" fn _start() -> ! {
                             }
                         }
                         _ => {
-                            if st.step == 3 {
+                            if st.step == 4 {
                                 match st.focus {
                                     0 => add_char(&mut st.username, &mut st.user_len, key, 31),
                                     1 => add_char(&mut st.password, &mut st.pass_len, key, 63),

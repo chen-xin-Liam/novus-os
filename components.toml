@@ -1,0 +1,119 @@
+# Novus OS component version & custom content manifest - single source of truth
+# for per-component versions and custom content, alongside the OS release in
+# VERSION. Every C and Rust component shipped in the image is listed here with
+# its own version, enabled flag and custom content string.
+#
+# Run: python3 scripts/gen_components.py          (regenerate the C/Rust tables)
+#      python3 scripts/gen_components.py --check  (CI drift gate)
+#      python3 scripts/gen_components.py --release out  (emit components.json)
+#
+# Changing a version or custom field here changes the generated kernel table
+# and the app-side table together; no version is hardcoded in either language.
+
+[release]
+os_version = "1.6.0"          # must equal NOVUS_VERSION in VERSION
+terms_version = "1.0.0"       # version of the Terms of Use in assets/terms.toml
+
+[[component]]
+id = "kernel"
+kind = "c"
+path = "kernel"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "arch"
+kind = "c"
+path = "arch"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "graphics"
+kind = "c"
+path = "graphics"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novus-wm"
+kind = "c"
+path = "wm/novus-wm"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novusfs"
+kind = "c"
+path = "fs/novusfs"
+version = "3.0.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "vfs"
+kind = "c"
+path = "fs"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "security"
+kind = "c"
+path = "security"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novus-apps"
+kind = "rust"
+path = "apps"
+version = "1.6.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novuslib-rs"
+kind = "rust"
+path = "lib/novuslib-rs"
+version = "0.1.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "cppcc"
+kind = "rust"
+path = "user/cppcc"
+version = "0.1.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novusd"
+kind = "rust"
+path = "user/novusd"
+version = "0.1.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "nkmgen"
+kind = "rust"
+path = "tools/nkmgen"
+version = "0.1.0"
+enabled = true
+custom = ""
+
+[[component]]
+id = "novupkg"
+kind = "rust"
+path = "tools/novupkg"
+version = "0.1.0"
+enabled = true
+custom = ""

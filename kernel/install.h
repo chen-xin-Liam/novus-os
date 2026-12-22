@@ -107,6 +107,7 @@ typedef struct {
 #define INSTALL_OP_STAT  5u  /* b = user install_progress_t*             */
 #define INSTALL_OP_RESET 6u
 #define INSTALL_OP_LANG  7u  /* a = ND_LANG_*, written to the new system  */
+#define INSTALL_OP_TERMS 9u  /* a = 1 when the user accepted the Terms     */
 
 /* Read the staged payload addresses; call once after the heap and the
  * direct map are up. */
@@ -131,6 +132,7 @@ int install_begin(UINT8 index, UINT8 fs);
 
 /* Language written into the new system partition during verification. */
 void install_set_language(UINT8 lang);
+void install_set_terms_accepted(UINT8 accepted);
 
 /* Advance one bounded step. Writes the current progress and returns the
  * phase, or -1 when no install is running. */

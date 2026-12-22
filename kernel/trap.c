@@ -1087,6 +1087,11 @@ static void sys_setup(trap_frame_t *f) {
     f->rax = 0;
     return;
 
+  case INSTALL_OP_TERMS:
+    install_set_terms_accepted((UINT8)arg);
+    f->rax = 0;
+    return;
+
   case INSTALL_OP_STEP: {
     install_progress_t p;
     int phase = install_step(&p);

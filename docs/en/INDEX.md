@@ -21,6 +21,7 @@
 | [GLOSSARY.md](GLOSSARY.md) | Project-specific terms, abbreviations and filename prefixes |
 | [ABI.md](ABI.md) | Implemented frozen ABI quick reference |
 | [DRIVER-LICENSE.md](DRIVER-LICENSE.md) | Closed-source driver license exception (GPLv2 §10) |
+| [TERMS.md](TERMS.md) | Bilingual Terms of Use shown in the installer and OOBE (v1.0.0) |
 | [CHANGES.md](CHANGES.md) | Development change log summary |
 
 ## Reading path for newcomers

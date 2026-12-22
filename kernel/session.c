@@ -1,5 +1,6 @@
 #include "session.h"
 #include "kernel.h"
+#include "terms.h"
 #include "sched.h"
 #include "apps.h"
 #include "nuc.h"
@@ -277,6 +278,11 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   if (req->op == SESSION_OP_SETUP) {
     if (g_record_ready) return -2;
     if (!vfs_root_persistent()) return -4;
+    /* First-boot account creation requires accepting the Terms of Use. */
+    if (!terms_accepted()) {
+      kputs("[SESSION] refused: terms not accepted\n");
+      return -35;
+    }
     memset(&g_record, 0, sizeof(g_record));
     g_record.magic = SESSION_MAGIC;
     g_record.version = SESSION_VERSION;

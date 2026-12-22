@@ -92,3 +92,19 @@ en = "Switched to Chinese"
 [[string]]
 zh = "系统盘文件系统"
 en = "System file system"
+
+[[string]]
+zh = "使用条款"
+en = "Terms of Use"
+
+[[string]]
+zh = "首次启动前请阅读并同意使用条款。"
+en = "Read and accept the Terms of Use before first boot."
+
+[[string]]
+zh = "请先同意使用条款"
+en = "Please accept the Terms of Use first"
+
+[[string]]
+zh = "滚轮或上下键浏览条款"
+en = "Scroll or use Up/Down to read the terms"

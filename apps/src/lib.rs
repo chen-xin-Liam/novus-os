@@ -43,6 +43,8 @@ pub mod sys;
 pub mod theme;
 pub mod lang;
 pub mod lang_dict;
+pub mod components;
+pub mod terms_text;
 pub mod unicode_data;
 pub mod ui;
 pub mod wm;

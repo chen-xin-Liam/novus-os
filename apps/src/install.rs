@@ -15,6 +15,7 @@ pub const OP_STAT: u64 = 5;
 pub const OP_RESET: u64 = 6;
 pub const OP_LANG: u64 = 7;
 pub const OP_SET_PLAN: u64 = 8;
+pub const OP_TERMS: u64 = 9;
 
 pub const PART_ESP: u8 = 0;
 pub const PART_SYSTEM: u8 = 1;
@@ -176,6 +177,12 @@ pub fn begin(index: u8, fs: u8) -> bool {
 /// given /language.cfg during the verification phase.
 pub fn set_language(lang: u32) -> bool {
     sys::call(19, OP_LANG, lang as u64, 0, 0) == 0
+}
+
+/// Remember that the user accepted the Terms so the new system partition
+/// gets /terms.cfg during the verification phase.
+pub fn set_terms_accepted(accepted: bool) -> bool {
+    sys::call(19, OP_TERMS, if accepted { 1 } else { 0 }, 0, 0) == 0
 }
 
 /// One bounded step. Returns (phase, progress).

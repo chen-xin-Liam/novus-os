@@ -29,6 +29,10 @@ pub const REQ_DISPLAY: u16 = 0x0318;
 pub const REQ_NCSI: u16 = 0x031A;
 pub const REQ_INSTALL: u16 = 0x031F;
 pub const RSP_INSTALL: u16 = 0x0320;
+pub const REQ_TERMS: u16 = 0x0321;
+pub const RSP_TERMS: u16 = 0x0322;
+pub const REQ_COMPONENT: u16 = 0x0323;
+pub const RSP_COMPONENT: u16 = 0x0324;
 
 /// One graphics output, as the firmware described it.
 #[repr(C)]
@@ -703,4 +707,70 @@ pub fn install_available(port: u64) -> bool {
         Some(m) => m.read::<u32>().unwrap_or(0) != 0,
         None => false,
     }
+}
+
+/// Terms of Use acceptance state, mirrored from sysinfo_terms_rsp_t.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Terms {
+    pub accepted: u32,
+    pub count: u32,
+    pub version: [u8; 16],
+}
+
+impl Terms {
+    pub fn version_str(&self) -> &str {
+        let n = self.version.iter().position(|b| *b == 0).unwrap_or(16);
+        core::str::from_utf8(&self.version[..n]).unwrap_or("")
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TermsReq {
+    set: u32,
+}
+
+pub fn terms(port: u64) -> Option<Terms> {
+    query(port, REQ_TERMS, &[], RSP_TERMS)?.read::<Terms>()
+}
+
+pub fn accept_terms(port: u64) -> Option<Terms> {
+    let q = TermsReq { set: 1 };
+    query(port, REQ_TERMS, ipc::bytes_of(&q), RSP_TERMS)?.read::<Terms>()
+}
+
+/// One component's version and custom content, mirrored from
+/// sysinfo_component_rsp_t.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ComponentInfo {
+    pub count: u32,
+    pub enabled: u32,
+    pub id: [u8; 24],
+    pub kind: [u8; 8],
+    pub version: [u8; 16],
+    pub custom: [u8; 64],
+}
+
+impl ComponentInfo {
+    fn field(buf: &[u8]) -> &str {
+        let n = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        core::str::from_utf8(&buf[..n]).unwrap_or("")
+    }
+    pub fn id_str(&self) -> &str { Self::field(&self.id) }
+    pub fn kind_str(&self) -> &str { Self::field(&self.kind) }
+    pub fn version_str(&self) -> &str { Self::field(&self.version) }
+    pub fn custom_str(&self) -> &str { Self::field(&self.custom) }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ComponentReq {
+    index: u32,
+}
+
+pub fn component(port: u64, index: u32) -> Option<ComponentInfo> {
+    let q = ComponentReq { index };
+    query(port, REQ_COMPONENT, ipc::bytes_of(&q), RSP_COMPONENT)?.read::<ComponentInfo>()
 }

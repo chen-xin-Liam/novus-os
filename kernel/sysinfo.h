@@ -41,6 +41,8 @@
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
 #define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
+#define SYSINFO_REQ_TERMS     0x0321u /* get / accept the Terms of Use */
+#define SYSINFO_REQ_COMPONENT 0x0323u /* one component's version by index */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -51,6 +53,29 @@ typedef struct {
   UINT32 set;   /* 0 = query only */
   UINT32 value; /* ND_LANG_* */
 } sysinfo_lang_t;
+
+typedef struct {
+  UINT32 set; /* 0 = query only, 1 = accept current terms version */
+} sysinfo_terms_t;
+
+typedef struct {
+  UINT32 accepted; /* 0/1 for the current terms version */
+  UINT32 count;    /* NOVUS_COMPONENT_COUNT */
+  char   version[16];
+} sysinfo_terms_rsp_t;
+
+typedef struct {
+  UINT32 index; /* 0 .. NOVUS_COMPONENT_COUNT-1 */
+} sysinfo_component_t;
+
+typedef struct {
+  UINT32 count;
+  UINT32 enabled;
+  char   id[24];
+  char   kind[8];
+  char   version[16];
+  char   custom[64];
+} sysinfo_component_rsp_t;
 
 /* Replies. Distinct types per query so a client can match its answer
  * without a correlation id. */
@@ -66,6 +91,8 @@ typedef struct {
 #define SYSINFO_RSP_DEVLIST  0x031Cu
 #define SYSINFO_RSP_DEVFIELD 0x031Eu
 #define SYSINFO_RSP_INSTALL  0x0320u
+#define SYSINFO_RSP_TERMS    0x0322u
+#define SYSINFO_RSP_COMPONENT 0x0324u
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */
