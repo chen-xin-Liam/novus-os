@@ -44,9 +44,11 @@
 
 > **本轮确认（2026-12-22）**：2.7.3 内存类调用已收口 2 项 `[x]` 与 3 项 `[~]`，证据 EV-20261222-02。新增 `make check-memcalls` 静态门禁（13/13，`out/ci/memcalls-abi.json`）并在 `scripts/memory-selftest.c` 增加 `kmalloc(0)` 断言。确认 ENOMEM 优雅返回与零字节分配一致；匿名映射为映射时整页分配、fork 为整页拷贝、缺页仅终止任务，三项按 `[~]` 明示。brk/sbrk、madvise、mlock、mremap、mincore、shm 全族、栈自动增长与溢出 SIGSEGV 等确未实现项保持 `[ ]`。
 
+> **本轮确认（2026-12-23）**：2.7.4 时间类调用已收口 5 项 `[x]` 与 1 项 `[~]`，证据 EV-20261223-01。新增 `make check-timecalls` 静态门禁（27/27，`out/ci/timecalls-abi.json`）与 `scripts/time-selftest.c` 的 `test_calls()`（71 项断言）。核验 clock_gettime 逐 id 语义、gettimeofday 微秒换算、改表不影响单调钟、2038 边界与 16 字节 timespec/timeval ABI。nanosleep、clock_nanosleep、alarm/setitimer/getitimer、timer_create 等无操作号，门禁已断言其确不存在，保持 `[ ]`；0215 长时间漂移仍待目标机 24 小时实测，保持 `[ ]`。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 58 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项），其余条目的完成状态不变。另有本轮 12 项 `[~]`（进程与线程类调用九项、内存类调用三项，已部分实现但差距已在证据中明示），仍为阻塞项。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 63 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项），其余条目的完成状态不变。另有本轮 13 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -552,15 +554,15 @@
 
 ### 2\.7\.4 时间类调用
 
-* [ ] 0204｜time：秒级时间正确
+* [x] 0204｜time：秒级时间正确（EV-20261223-01：秒级墙钟由 `clock_realtime_sec()` 提供，`SYS_GETTIMEOFDAY` 与 `SYS_CLOCK_GETTIME(CLOCK_REALTIME)` 同源；宿主用例断言秒值与纳秒换算一致；）
 
-* [ ] 0205｜gettimeofday：微秒精度正确
+* [x] 0205｜gettimeofday：微秒精度正确（EV-20261223-01：`SYS_GETTIMEOFDAY` 已登记并分派；`tv.sec=ns/1e9`、`tv.usec=(ns%1e9)/1000`，宿主用例验证整秒不产生进位、微秒部分为 250000；）
 
-* [ ] 0206｜clock\_gettime：CLOCK\_REALTIME / MONOTONIC / BOOTTIME 各自语义正确
+* [x] 0206｜clock\_gettime：CLOCK\_REALTIME / MONOTONIC / BOOTTIME 各自语义正确（EV-20261223-01：`clock_gettime()` 按 CLOCK_REALTIME/MONOTONIC/BOOTTIME 分别取对应时钟，未知 id 返回错误、NULL 指针被拒；宿主用例逐 id 校验秒与纳秒；）
 
-* [ ] 0207｜CLOCK\_MONOTONIC 不受系统时间修改影响
+* [x] 0207｜CLOCK\_MONOTONIC 不受系统时间修改影响（EV-20261223-01：`clock_set_realtime_ns()` 只移动墙钟锚点、不改单调源，宿主用例验证改表后 `clock_monotonic_ns()` 不变且 CLOCK_MONOTONIC 仍为原值；）
 
-* [ ] 0208｜CLOCK\_MONOTONIC 在休眠后行为明确（与 BOOTTIME 区分）
+* [~] 0208｜CLOCK\_MONOTONIC 在休眠后行为明确（与 BOOTTIME 区分）（EV-20261223-01：本平台无系统挂起/休眠，CLOCK_BOOTTIME 与 CLOCK_MONOTONIC 同源同值（`clock.h` 与 `clock_gettime()` 明文定义），行为已明确但两者无法区分；）
 
 * [ ] 0209｜nanosleep：纳秒精度休眠，被信号中断返回剩余时间
 
@@ -576,7 +578,9 @@
 
 * [ ] 0215｜时间在长时间运行后不漂移（NTP 校正后误差 \< 阈值）
 
-* [ ] 0216｜2038 年边界处理（64 位 time\_t 或明确降级）
+* [x] 0216｜2038 年边界处理（64 位 time\_t 或明确降级）（EV-20261223-01：秒计数为有符号 64 位，2038 边界是普通时间戳：宿主用例验证 2147483647/2147483648/2147483649 均可设置并原样读回，窗口外由 `clock_epoch_valid()` 拒绝；）
+
+> EV-20261223-01：本轮收口 2.7.4 的 5 项 `[x]` 与 1 项 `[~]`。新增 `make check-timecalls` 静态门禁（27/27，`out/ci/timecalls-abi.json`、`out/ci/gate-check-timecalls.log`）核对 `SYS_CLOCK_GETTIME`/`SYS_GETTIMEOFDAY` 的登记与分派、逐 id 语义、未知 id 与空指针的错误码、`user_timespec_t`/`user_timeval_t` 的 16 字节 ABI、微秒换算与 2038 窗口；`scripts/time-selftest.c` 新增 `test_calls()`（用例总数 71 项断言），逐 id 校验时钟语义、验证改表不影响单调钟、检查整秒/微秒换算并跨过 2038 边界。0208 按 `[~]` 明示：本平台无系统挂起，CLOCK_BOOTTIME 与 CLOCK_MONOTONIC 同源同值，行为已定义但两者无法区分。未勾选项为确未实现且门禁已断言其不存在：nanosleep、clock_nanosleep、alarm/setitimer/getitimer、timer_create/timer_settime 全部无操作号与陷阱处理器；0215 的长时间漂移仍沿用 EV-20261218-24 的模拟模型（-5 ppm，预算 <1 s/日），尚未在目标机做 24 小时实测，故保持 `[ ]`。
 
 ### 2\.7\.5 IPC 类调用
 

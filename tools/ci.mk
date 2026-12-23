@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -101,6 +101,13 @@ check-proccalls: | $(CI_DIR)
 # Section 2.4: exercise actual dispatch, scheduler, IRQ context and SNTP.
 check-time: | $(CI_DIR)
 	$(PYTHON) scripts/check_time.py
+
+# Section 2.7.4: time-call ABI - clock_gettime/gettimeofday registration and
+# semantics, monotonic immunity to wall-clock changes, the 2038 boundary, and
+# the absence of the POSIX timer calls Novus does not implement.
+check-timecalls: | $(CI_DIR)
+	$(PYTHON) scripts/check_timecalls.py
+	bash scripts/time-selftest.sh
 
 # Section 2.5: mount safety, paths and names, allocation and crash recovery.
 check-fs: | $(CI_DIR)
