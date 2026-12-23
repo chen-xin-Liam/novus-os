@@ -86,6 +86,7 @@
 #include "sysapps.h"
 #include "install.h"
 #include "lang.h"
+#include "terms.h"
 #include "sysinfo.h"
 #include "gpu.h"
 #include "gpu_intel.h"
@@ -1379,6 +1380,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* M11: pick up the persisted language before any UI text is built. */
   nd_boot_stage(98, "启动会话");
   lang_init();
+  terms_init();
   /* The display timezone is picked in the first-boot wizard and has to
    * survive the reboot that follows it: the taskbar clock, the calendar, the
    * browser date stamps and the automatic light/dark switch all read it. */

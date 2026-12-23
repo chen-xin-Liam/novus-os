@@ -1,0 +1,58 @@
+# Novus OS Terms of Use - bilingual source of truth for the in-product terms
+# shown in the installer (setup) and the first-boot wizard (oobe).
+#
+# `version` must equal [release].terms_version in components.toml.
+# Each clause is one UI line: keep zh and en <= 90 UTF-8 bytes so the
+# `w.text` call (TEXT_MAX = 96) never truncates a clause on screen.
+# Run: python3 scripts/gen_components.py  (--check for CI drift gate)
+
+version = "1.0.0"
+effective = "2026-12-22"
+
+[[clause]]
+zh = "Novus OS 使用条款（版本 1.0.0）"
+en = "Novus OS Terms of Use (version 1.0.0)"
+
+[[clause]]
+zh = "1. 许可：按 GNU GPLv2 开源分发，可自由使用、修改与再分发。"
+en = "1. Licence: distributed under GNU GPLv2; use, modify and redistribute freely."
+
+[[clause]]
+zh = "2. 担保：本软件按“现状”提供，不提供任何明示或默示担保。"
+en = "2. Warranty: provided as-is, without warranty of any kind."
+
+[[clause]]
+zh = "3. 责任：法律允许范围内，作者不对使用造成的损失承担责任。"
+en = "3. Liability: to the extent allowed by law, authors are not liable for damages."
+
+[[clause]]
+zh = "4. 安装：会重建分区表并永久清除目标磁盘上的全部数据。"
+en = "4. Installation rebuilds the partition table and erases all target-disk data."
+
+[[clause]]
+zh = "5. 备份：安装前请备份重要文件，并连接稳定电源。"
+en = "5. Back up your files and connect to stable power before installing."
+
+[[clause]]
+zh = "6. 隐私：本机密码仅以加盐哈希保存，默认不采集遥测。"
+en = "6. Privacy: local passwords are salted hashes; telemetry is off by default."
+
+[[clause]]
+zh = "7. 自定义：发行方可在 components.toml 覆盖版本与自定义内容。"
+en = "7. Custom: distributors may override versions and custom content in components.toml."
+
+[[clause]]
+zh = "8. 硬件：仅在支持的硬件运行；限制见硬件适配矩阵与已知问题。"
+en = "8. Hardware: run on supported hardware; see the HCL and Known Issues."
+
+[[clause]]
+zh = "9. 版权：第三方组件与字体按各自许可证分发，见 LICENSE 与 SBOM。"
+en = "9. Copyright: third parties follow their own licences; see LICENSE and SBOM."
+
+[[clause]]
+zh = "10. 接受：勾选即表示已阅读并接受以上条款；否则请勿继续。"
+en = "10. Acceptance: ticking the box means you accept these terms; do not continue otherwise."
+
+[[clause]]
+zh = "本条款非法律意见；与适用法律冲突时，以适用法律为准。"
+en = "Not legal advice; where these conflict with applicable law, the law prevails."

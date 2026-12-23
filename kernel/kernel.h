@@ -6,7 +6,8 @@
 #define NOVUS_KERNEL_H
 
 #include "uefi.h"
-#include "version.h" /* generated from the root VERSION file */
+#include "version.h"    /* generated from the root VERSION file */
+#include "components.h" /* generated from components.toml */
 
 /* BSP kernel entry, called by the UEFI boot stage right after
  * ExitBootServices. The arguments describe the final EFI memory map

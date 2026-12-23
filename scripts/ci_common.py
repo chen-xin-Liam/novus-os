@@ -28,6 +28,7 @@ DEV_HOME = Path.home()
 
 GENERATORS = (
     "scripts/gen_version.py",
+    "scripts/gen_components.py",
     "tools/themegen/themegen.py",
     "tools/langgen/langgen.py",
 )

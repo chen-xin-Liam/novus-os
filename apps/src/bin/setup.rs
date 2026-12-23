@@ -17,7 +17,7 @@
 #![no_std]
 #![no_main]
 
-use novus_apps::{install, ipc, lang, sinfo, sys, ui, wm};
+use novus_apps::{install, ipc, lang, sinfo, sys, terms_text, ui, wm};
 
 const FOOT_Y: i16 = 548;
 
@@ -61,6 +61,7 @@ struct App {
     sel: usize,
     confirmed: bool,
     accepted: bool,
+    terms_scroll: usize,
     fs: u8,
     plan: [install::Part; 4],
     n_plan: usize,
@@ -382,24 +383,27 @@ fn draw_language(w: &mut wm::Win) {
     footer_hint(w, ui::l("按 Enter 继续", "Press Enter to continue"));
 }
 
-fn draw_license(w: &mut wm::Win, accepted: bool) {
+const TERMS_VISIBLE: usize = 7;
+
+fn draw_license(w: &mut wm::Win, accepted: bool, scroll: usize) {
     header(w, ui::l("用户协议", "Licence agreement"),
            ui::l("继续前请阅读以下条款。", "Read the following before continuing."));
 
     ui::card(w, ui::content_x(), 96, ui::content_w(), 300);
-    let lines = [
-        "本协议依据 GPLv2 分发 Novus OS，不提供任何担保。",
-        "安装会重建分区表，目标磁盘上的全部数据将被永久清除。",
-        "请确认已备份需要的文件，并已连接稳定电源。",
-        "安装程序会写入引导分区与系统分区，并重建完整性树。",
-        "安装完成后需要重启，并从新磁盘启动。",
-        "继续即表示你理解并接受以上条款。",
-    ];
+    let lines = terms_text::lines(lang::get());
+    let max_scroll = lines.len().saturating_sub(TERMS_VISIBLE);
+    let top = scroll.min(max_scroll);
     let mut i = 0usize;
-    while i < lines.len() {
-        w.text(ui::content_x() + 20, 120 + i as i16 * ui::px(42), ui::dim(), lines[i]);
+    while i < TERMS_VISIBLE && top + i < lines.len() {
+        w.text(ui::content_x() + 20, 120 + i as i16 * ui::px(34), ui::dim(),
+               lines[top + i]);
         i += 1;
     }
+    /* Scroll indicator: which clause is at the top of the view. */
+    let mut txt = [0u8; 32];
+    let n = fmt_terms_range(&mut txt, top + 1, lines.len());
+    w.text(ui::content_x() + ui::content_w() - 96, 366, ui::line(),
+           core::str::from_utf8(&txt[..n]).unwrap_or(""));
 
     let box_x = ui::content_x() + 20;
     let box_y = 416;
@@ -408,12 +412,45 @@ fn draw_license(w: &mut wm::Win, accepted: bool) {
     if accepted {
         w.shape(wm::OP_HLINE, box_x + 5, box_y + 11, 13, 1, ui::on_accent());
     }
-    w.text(box_x + 34, box_y + 4, ui::text(), "我已阅读并同意");
+    w.text(box_x + 34, box_y + 4, ui::text(),
+           ui::l("我已阅读并同意", "I have read and agree"));
 
     ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("返回", "Back"));
     primary(w, ui::content_x() + ui::content_w() - 176,
             ui::l("同意并继续", "Accept and continue"), accepted);
     footer_hint(w, ui::l("勾选后才能继续", "Tick the box to continue"));
+}
+
+/* "3/12" style page indicator for the scrollable terms. */
+fn fmt_terms_range(buf: &mut [u8; 32], page: usize, total: usize) -> usize {
+    let mut n = 0usize;
+    let mut v = if page == 0 { 1 } else { page };
+    let mut digits = [0u8; 5];
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    while d > 0 {
+        d -= 1;
+        if n < buf.len() { buf[n] = digits[d]; n += 1; }
+    }
+    if n < buf.len() { buf[n] = b'/'; n += 1; }
+    v = total;
+    d = 0;
+    loop {
+        digits[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    while d > 0 {
+        d -= 1;
+        if n < buf.len() { buf[n] = digits[d]; n += 1; }
+    }
+    n
 }
 
 fn draw_disks(w: &mut wm::Win, disks: &[install::Disk; MAX_DISKS], n_disks: usize, sel: usize) {
@@ -802,7 +839,7 @@ fn draw(app: &mut App) {
 
     match page {
         Page::Language => draw_language(&mut app.win),
-        Page::License => draw_license(&mut app.win, app.accepted),
+        Page::License => draw_license(&mut app.win, app.accepted, app.terms_scroll),
         Page::Disk => draw_disks(&mut app.win, &app.disks, app.n_disks, sel),
         Page::Plan => draw_plan(&mut app.win, disk, app.fs, &app.plan,
                                 app.n_plan, app.plan_sel),
@@ -823,6 +860,7 @@ fn begin_install(app: &mut App) {
         return;
     }
     install::set_language(lang::get());
+    install::set_terms_accepted(app.accepted);
     if !install::set_plan(&app.plan[..app.n_plan]) {
         app.page = Page::Fail;
         app.prog.err = install::E_ARG;
@@ -958,6 +996,7 @@ pub extern "C" fn _start() -> ! {
         sel: 0,
         confirmed: false,
         accepted: false,
+        terms_scroll: 0,
         fs: 0,
         plan: [install::Part::new(0, 0, 0, 0, ""); 4],
         n_plan: 0,
@@ -1010,6 +1049,21 @@ pub extern "C" fn _start() -> ! {
                     if key == wm::KEY_ESC && app.menu.is_open() =>
                 {
                     app.menu.close();
+                    draw(&mut app);
+                }
+                wm::Ev::Mouse(m)
+                    if !app.menu.is_open()
+                        && m.kind == wm::MOUSE_WHEEL
+                        && app.page == Page::License =>
+                {
+                    let lines = terms_text::lines(lang::get()).len();
+                    let max = lines.saturating_sub(TERMS_VISIBLE);
+                    let step = 3usize;
+                    app.terms_scroll = if m.wheel > 0 {
+                        app.terms_scroll.saturating_sub(step).min(max)
+                    } else {
+                        app.terms_scroll.saturating_add(step).min(max)
+                    };
                     draw(&mut app);
                 }
                 wm::Ev::Mouse(m)
@@ -1153,6 +1207,23 @@ pub extern "C" fn _start() -> ! {
                     }
                     draw(&mut app);
                 }
+                wm::Ev::Key(key, _mods)
+                    if app.page == Page::License =>
+                {
+                    let lines = terms_text::lines(lang::get()).len();
+                    let max = lines.saturating_sub(TERMS_VISIBLE);
+                    match key {
+                        wm::KEY_UP => app.terms_scroll = app.terms_scroll.saturating_sub(1).min(max),
+                        wm::KEY_DOWN => app.terms_scroll = app.terms_scroll.saturating_add(1).min(max),
+                        wm::KEY_PGUP => app.terms_scroll = app.terms_scroll.saturating_sub(TERMS_VISIBLE).min(max),
+                        wm::KEY_PGDN => app.terms_scroll = app.terms_scroll.saturating_add(TERMS_VISIBLE).min(max),
+                        wm::KEY_HOME => app.terms_scroll = 0,
+                        wm::KEY_END => app.terms_scroll = max,
+                        0x20 => app.accepted = !app.accepted,
+                        _ => {}
+                    }
+                    draw(&mut app);
+                }
                 wm::Ev::Key(key, _mods) => {
                     if app.page == Page::Plan {
                         let handled = match key {
@@ -1201,8 +1272,6 @@ pub extern "C" fn _start() -> ! {
                         0x20 => {
                             if app.page == Page::Confirm {
                                 app.confirmed = !app.confirmed;
-                            } else if app.page == Page::License {
-                                app.accepted = !app.accepted;
                             }
                         }
                         wm::KEY_UP => {

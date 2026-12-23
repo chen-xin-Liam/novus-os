@@ -22,6 +22,7 @@
 #include "nd.h"
 #include "nd_lang.h"
 #include "lang.h"
+#include "terms.h"
 #include "mountcfg.h"
 #include "install.h"
 
@@ -549,6 +550,56 @@ static void req_lang(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_OK, &r, sizeof(r));
 }
 
+/* Terms of Use: query acceptance or record it for the current version. */
+static void req_terms(const ipc_msg_t *m) {
+  sysinfo_terms_t     q;
+  sysinfo_terms_rsp_t r;
+  UINT32 i;
+
+  memset(&q, 0, sizeof(q));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+  }
+  if (q.set != 0u) {
+    terms_accept();
+  }
+  memset(&r, 0, sizeof(r));
+  r.accepted = (UINT32)(terms_accepted() ? 1u : 0u);
+  r.count = NOVUS_COMPONENT_COUNT;
+  for (i = 0; i + 1u < sizeof(r.version) &&
+              NOVUS_COMPONENT_TERMS_VERSION[i] != '\0'; i++) {
+    r.version[i] = NOVUS_COMPONENT_TERMS_VERSION[i];
+  }
+  answer(m, SYSINFO_RSP_TERMS, &r, sizeof(r));
+}
+
+/* One component's version and custom content from the generated table. */
+static void req_component(const ipc_msg_t *m) {
+  sysinfo_component_t     q;
+  sysinfo_component_rsp_t r;
+  const novus_component_t *c;
+  UINT32 i;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  if (q.index >= NOVUS_COMPONENT_COUNT) {
+    rsp_err(m);
+    return;
+  }
+  c = &g_novus_components[q.index];
+  memset(&r, 0, sizeof(r));
+  r.count = NOVUS_COMPONENT_COUNT;
+  r.enabled = c->enabled;
+  for (i = 0; i + 1u < sizeof(r.id) && c->id[i] != '\0'; i++) r.id[i] = c->id[i];
+  for (i = 0; i + 1u < sizeof(r.kind) && c->kind[i] != '\0'; i++) r.kind[i] = c->kind[i];
+  for (i = 0; i + 1u < sizeof(r.version) && c->version[i] != '\0'; i++) r.version[i] = c->version[i];
+  for (i = 0; i + 1u < sizeof(r.custom) && c->custom[i] != '\0'; i++) r.custom[i] = c->custom[i];
+  answer(m, SYSINFO_RSP_COMPONENT, &r, sizeof(r));
+}
+
 /* The graphics outputs: how many displays the firmware offered, how big
  * they are, and whether the link is digital or analog. */
 static void req_display(const ipc_msg_t *m) {
@@ -766,6 +817,12 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_LANG:
     req_lang(m);
+    break;
+  case SYSINFO_REQ_TERMS:
+    req_terms(m);
+    break;
+  case SYSINFO_REQ_COMPONENT:
+    req_component(m);
     break;
   case SYSINFO_REQ_DISPLAY:
     req_display(m);

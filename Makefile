@@ -152,6 +152,8 @@ SRC := arch/x86_64/boot/main.c \
     kernel/trap.c \
     kernel/bsod.c \
     kernel/debug_dump.c \
+    kernel/components.c \
+    kernel/terms.c \
     kernel/session.c \
     kernel/con.c \
     kernel/boot_menu.c \

@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-svc check-mem check-memcalls check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -61,6 +61,10 @@ check: | $(CI_DIR)
 
 check-version: | $(CI_DIR)
 	$(PYTHON) scripts/check_version_consistency.py
+
+# Component version manifest and bilingual Terms of Use wiring.
+check-components: | $(CI_DIR)
+	$(PYTHON) scripts/check_components.py
 
 # Section 2.1: registry/transport parity, errno parity and validator gates,
 # plus the host stress/fuzz selftest that produces out/ci evidence.

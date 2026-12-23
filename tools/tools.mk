@@ -442,16 +442,18 @@ FONT_PUT :=
 # kernel reads /font.bin during the boot-stage mount window and caches it.
 # Build-time metadata: os-release is deterministic (VERSION only), while
 # RELEASE records the build timestamp, host and git commit of this build.
-$(RELEASE_META): VERSION scripts/gen_version.py | out
+$(RELEASE_META): VERSION components.toml assets/terms.toml scripts/gen_version.py scripts/gen_components.py | out
 	python3 scripts/gen_version.py --release out
+	python3 scripts/gen_components.py --release out
 	@touch $@
 
 .PHONY: release-meta
 release-meta: | out
 	python3 scripts/gen_version.py --release out
+	python3 scripts/gen_components.py --release out
 
 $(NOVUS_IMG): $(MKFSNOVUS) graphics/nd_font_data.bin $(FONT_SRC) $(RELEASE_META) | out
-	MSYS2_ARG_CONV_EXCL='*' $(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin --put out/os-release /etc/os-release $(FONT_PUT)
+	MSYS2_ARG_CONV_EXCL='*' $(MKFSNOVUS) $@ $(SYS_SIZE_MB) --put graphics/nd_font_data.bin /Novus/fonts/font.bin --put out/os-release /etc/os-release --put out/components.json /etc/components.json $(FONT_PUT)
 
 esp: $(ESP_IMG)
 

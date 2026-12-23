@@ -46,6 +46,7 @@ static UINT8  g_active;
 static UINT8  g_table_written;
 static UINT8  g_lang;
 static UINT8  g_lang_set;
+static UINT8  g_terms_accepted;
 static UINT64 g_owner_pid;
 static UINT64 g_off_esp;
 static UINT64 g_off_sys;
@@ -287,6 +288,10 @@ void install_set_language(UINT8 lang) {
   }
 }
 
+void install_set_terms_accepted(UINT8 accepted) {
+  g_terms_accepted = accepted ? 1u : 0u;
+}
+
 int install_begin(UINT8 index, UINT8 fs) {
   blkdev_t *dev;
   UINT64    need;
@@ -454,6 +459,45 @@ static int write_language(novusfs_fs_t *fs) {
   return (novusfs_write(fs, ino, 0, &cfg, sizeof(cfg)) == (INT64)sizeof(cfg)) ? 0 : -1;
 }
 
+/* The installer's Terms acceptance becomes the new system's acceptance so
+ * first boot does not ask again for the same version. Written before the
+ * Merkle root is rebuilt. */
+static int write_terms(novusfs_fs_t *fs) {
+  typedef struct {
+    UINT32 magic;
+    UINT8  accepted;
+    UINT8  pad[3];
+    char   version[16];
+  } terms_cfg_t;
+  terms_cfg_t cfg;
+  UINT32      ino;
+  UINT32      dir;
+  UINT32      i;
+
+  if (!g_terms_accepted) {
+    return 0;
+  }
+  ino = novusfs_lookup_path(fs, fs->sb.root_inode, NVUS_TERMS_FILE);
+  if (ino == 0) {
+    dir = novusfs_mkdir_p(fs, "/Novus/kernel/core");
+    if (dir == 0) {
+      return -1;
+    }
+    ino = novusfs_creat(fs, dir, "terms.cfg");
+  }
+  if (ino == 0) {
+    return -1;
+  }
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = 0x52544E56u; /* "VNTR" */
+  cfg.accepted = 1;
+  for (i = 0; i + 1u < sizeof(cfg.version) &&
+              NOVUS_COMPONENT_TERMS_VERSION[i] != '\0'; i++) {
+    cfg.version[i] = NOVUS_COMPONENT_TERMS_VERSION[i];
+  }
+  return (novusfs_write(fs, ino, 0, &cfg, sizeof(cfg)) == (INT64)sizeof(cfg)) ? 0 : -1;
+}
+
 static int verify_system(void) {
   static novusfs_fs_t fs;
   blkdev_t *part;
@@ -468,13 +512,13 @@ static int verify_system(void) {
     (void)blkdev_release(part);
     return -1;
   }
-  if (write_language(&fs) != 0) {
+  if (write_language(&fs) != 0 || write_terms(&fs) != 0) {
     novusfs_unmount(&fs);
     (void)blkdev_release(part);
     return -1;
   }
   rc = novusfs_merkle_verify(&fs, root);
-  if (rc == NOVUSFS_MERKLE_NOT_BUILT || g_lang_set) {
+  if (rc == NOVUSFS_MERKLE_NOT_BUILT || g_lang_set || g_terms_accepted) {
     /* An image built without a root is still installable; build it now so
      * the first boot has something to verify against. A language file
      * changes the tree, so it is rebuilt either way. */

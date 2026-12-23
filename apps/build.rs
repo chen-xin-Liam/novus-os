@@ -25,6 +25,8 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=../VERSION");
+    println!("cargo:rerun-if-changed=../components.toml");
+    println!("cargo:rerun-if-changed=../assets/terms.toml");
     println!(
         "cargo:rustc-env=NOVUS_VERSION={}",
         version.expect("VERSION: missing NOVUS_VERSION")
