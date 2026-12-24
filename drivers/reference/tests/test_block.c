@@ -240,10 +240,11 @@ static VOID ahci_mmio_write32(UINT64 addr, UINT32 value, VOID *ctx) {
                    ((UINT64)fis[8] << 16) | ((UINT64)fis[10] << 24) |
                    ((UINT64)fis[11] << 32) | ((UINT64)fis[12] << 40);
       if (fis[4] == REF_AHCI_CMD_IDENTIFY) {
-        UINT16 id[256] = {0};
-        id[60]         = DISK_SECTORS;
-        id[27]         = ('Q' << 8) | 'E';
-        memcpy(target, id, bytes);
+        /* IDENTIFY always returns exactly 512 bytes of device data. */
+        UINT16 identify_words[256] = {0};
+        identify_words[60]         = DISK_SECTORS;
+        identify_words[27]         = ('Q' << 8) | 'E';
+        memcpy(target, identify_words, sizeof(identify_words));
       } else if (fis[4] == REF_AHCI_CMD_READ_DMA_EXT) {
         memcpy(target, g_disk + lba * REF_BLK_SECTOR_SIZE, bytes);
       } else if (fis[4] == REF_AHCI_CMD_WRITE_DMA_EXT) {
@@ -377,13 +378,13 @@ static VOID nvme_mmio_write32(UINT64 addr, UINT32 value, VOID *ctx) {
         } else if (qid == 0u && sqe->opcode == REF_NVME_OP_CREATE_SQ) {
           f->io_sq_addr = sqe->prp1;
         } else if (qid == 0u && sqe->opcode == REF_NVME_OP_IDENTIFY) {
-          UINT8 *id = (UINT8 *)(UINTN)sqe->prp1;
+          UINT8 *identify_buf = (UINT8 *)(UINTN)sqe->prp1;
           UINT32 b;
-          memset(id, 0, 4096);
+          memset(identify_buf, 0, REF_NVME_IDENTIFY_SIZE);
           for (b = 0; b < 8u; ++b) {
-            id[b] = (UINT8)((DISK_SECTORS >> (8u * b)) & 0xFFu);
+            identify_buf[b] = (UINT8)((DISK_SECTORS >> (8u * b)) & 0xFFu);
           }
-          id[128u] = 9u; /* 512-byte logical blocks */
+          identify_buf[128u] = 9u; /* 512-byte logical blocks */
         } else if (sqe->opcode == REF_NVME_OP_READ ||
                    sqe->opcode == REF_NVME_OP_WRITE) {
           UINT64 lba   = (UINT64)sqe->cdw10 | ((UINT64)sqe->cdw11 << 32);
