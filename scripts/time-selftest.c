@@ -202,10 +202,99 @@ static void test_ntp(void) {
   assert(clock_monotonic_ns() == ULLONG_MAX);
 }
 
+/* Section 2.7.4: the time calls themselves.
+ *
+ * clock_gettime() is the shared reader behind SYS_CLOCK_GETTIME, and
+ * clock_realtime_ns() is what SYS_GETTIMEOFDAY converts. These assertions
+ * pin the semantics the checklist claims: the three clock ids mean what
+ * they say, a wall-clock change cannot move the monotonic clock, and the
+ * 2038 boundary is a value, not a cliff.
+ */
+static void test_calls(void) {
+  clock_ts_t ts;
+
+  clock_init();
+  clock_set_source(test_source);
+  mono = 0;
+
+  /* 0206: the three ids each return their own thing. REALTIME counts from
+   * the Unix epoch, MONOTONIC from boot. */
+  assert(clock_set_realtime(1000) == 0);
+  mono = 1500 * 1000000ULL; /* 1.5 s of uptime */
+  assert(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+  assert(ts.sec == 1001 && ts.nsec == 500000000u);
+  assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  assert(ts.sec == 1 && ts.nsec == 500000000u);
+  /* 0208: on this platform BOOTTIME is MONOTONIC - there is no suspend
+   * that could make the two differ. The claim is that the answer is
+   * defined, not that the two differ. */
+  assert(clock_gettime(CLOCK_BOOTTIME, &ts) == 0);
+  assert(ts.sec == 1 && ts.nsec == 500000000u);
+  /* An unknown id is refused rather than answered with a wrong clock. */
+  assert(clock_gettime(3u, &ts) != 0);
+  assert(clock_gettime(CLOCK_REALTIME, NULL) != 0);
+
+  /* 0207: moving the wall clock leaves the monotonic clock alone, so a
+   * deadline set before the change still expires at the same moment of
+   * real time. */
+  mono = 2000 * 1000000ULL;
+  {
+    UINT64 before = clock_monotonic_ns();
+
+    assert(clock_set_realtime(500000) == 0);
+    assert(clock_monotonic_ns() == before);
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.sec == 2);
+  }
+
+  /* 0205: gettimeofday derives seconds and microseconds from the same
+   * reading the wall clock uses. The conversion in the trap handler is
+   * sec = ns / 1e9 and usec = (ns % 1e9) / 1000; a whole second must
+   * land exactly on the second boundary with no carried microseconds. */
+  {
+    INT64 ns = clock_realtime_ns();
+    INT64 sec = ns / 1000000000LL;
+    INT64 usec = (ns % 1000000000LL) / 1000LL;
+
+    assert(sec == 500000);
+    assert(usec == 0);
+    /* 0204: the seconds-level view is the same number, truncated. */
+    assert(clock_realtime_sec() == sec);
+  }
+  /* A sub-second reading keeps the microsecond part and never borrows
+   * from the next second. */
+  mono += 250000000ULL; /* +250 ms */
+  {
+    INT64 ns = clock_realtime_ns();
+    INT64 sec = ns / 1000000000LL;
+    INT64 usec = (ns % 1000000000LL) / 1000LL;
+
+    assert(sec == 500000 && usec == 250000);
+  }
+
+  /* 0216: 2038 is a value, not a cliff. The seconds counter is signed
+   * 64-bit, so the boundary itself is an ordinary timestamp. */
+  assert(clock_set_realtime(2147483647LL) == 0);
+  mono = 0;
+  assert(clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.sec == 2147483647LL);
+  assert(clock_set_realtime(2147483648LL) == 0);
+  mono = 0;
+  assert(clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.sec == 2147483648LL);
+  assert(clock_set_realtime(2147483649LL) == 0);
+  mono = 0;
+  assert(clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.sec == 2147483649LL);
+  /* Past the CMOS window the clock is declared unreadable, not wrong. */
+  assert(clock_set_realtime(CLOCK_EPOCH_MAX_SEC) == 0);
+  assert(clock_set_realtime(CLOCK_EPOCH_MAX_SEC + 1) < 0);
+  assert(clock_set_realtime(-1) < 0);
+  assert(!clock_epoch_valid(CLOCK_EPOCH_MAX_SEC + 1));
+  assert(clock_epoch_valid(2147483648LL));
+}
+
 int main(void) {
   test_rtc();
   test_steps();
   test_ntp();
+  test_calls();
   puts("[TIME-TEST] PASS");
   return 0;
 }
