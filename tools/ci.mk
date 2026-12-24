@@ -2,6 +2,8 @@
 # Automated test pipeline (included from the top-level Makefile)
 # ---------------------------------------------------------------------------
 #   make check-host       host C and Python regressions; no QEMU
+#   make check-drivers    driver separation contract (tests/unit/driver-layout.sh)
+#   make check-reference  host unit tests of drivers/reference/ (not in the image)
 #   make check            fast hard gate: syntax, generated drift, hygiene,
 #                         cargo check for both freestanding Rust crates
 #   make check-lint       clippy/rustfmt baseline gate (fails on new issues)
@@ -45,7 +47,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-drivers check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-drivers check-reference check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -59,6 +61,11 @@ check-drivers: | $(CI_DIR)
 
 check-host: check-drivers | $(CI_DIR)
 	HOSTCC="$(HOSTCC)" $(PYTHON) scripts/ci_host.py
+
+# Standalone reference drivers (drivers/reference/): not linked into the image,
+# gated by their own host unit tests.
+check-reference: | $(CI_DIR)
+	bash drivers/reference/tests/run-all.sh
 
 check: | $(CI_DIR)
 	$(PYTHON) scripts/ci_check.py

@@ -39,6 +39,7 @@ Novus OS 是 x86_64 UEFI 桌面操作系统：内核主体为 C，内置应用�
 arch/x86_64/       UEFI 入口、引导阶段、内核入口、AP 跳板、汇编异常与工具
 kernel/            调度、系统调用、NUC 加载、内存、中断、块层、Win32 加载器
 drivers/           USB（xhci/hid）、存储（ahci/nvme）、网络、GPU/DRM、音频
+drivers/reference/ 独立编写的核心驱动参考实现（输入/显示/块/CPU/内存），不链接进镜像
 include/novus/     驱动公共头（driver.h、block.h、usb.h、drm.h）
 tests/             unit / qemu / hardware 分层验证
 fs/                VFS、NovusFS、FAT、ISO9660、ext4 与挂载配置

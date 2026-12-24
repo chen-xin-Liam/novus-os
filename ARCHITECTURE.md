@@ -89,6 +89,7 @@ flowchart TB
 | 引导 | `arch/x86_64/boot/` | `efi_main`、`stage3`、启动菜单、Merkle 校验、负载暂存 |
 | 内核 | `kernel/` | 调度、syscall、内存、块层、Win32/PE、安装、会话 |
 | 驱动 | `drivers/` | USB（xHCI/HID）、存储（AHCI/NVMe）、网络、GPU/DRM、音频；公共接口在 `include/novus/` |
+| 参考驱动 | `drivers/reference/` | 独立编写的输入/显示/块/CPU/内存参考实现与宿主用例；不链接进镜像（`make check-reference`） |
 | 文件系统 | `fs/` | VFS、NovusFS、FAT、ISO9660、ext4、挂载配置、rootfs 布局 |
 | 安全 | `security/` | NKM 签名、TLS 1.2/1.3、novu 更新与 CA bundle |
 | 图形 | `graphics/` | NovusDisplay、nvgui、桌面壳层、字体/IME/主题/壁纸 |
