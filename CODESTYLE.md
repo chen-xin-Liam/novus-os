@@ -288,7 +288,7 @@ flowchart TB
 | `tools/` | 主机端镜像/打包/签名/生成器 |
 | `scripts/` | 自检、QEMU 测试、镜像检查、本地 CI 入口 |
 
-> 根目录没有 `system/`、`drivers/`、`user/shell/`、`user/micropython/`；不要按旧 README 建这些目录。
+> 根目录没有 `system/`、`user/shell/`、`user/micropython/`；不要按旧 README 建这些目录。硬件驱动位于 `drivers/`，公共头位于 `include/novus/`，见 [驱动分层与公共接口规范](docs/specs/driver-layout.md)。
 
 ---
 
@@ -429,7 +429,7 @@ flowchart LR
 | 直接解引用用户指针 | 按任务 CR3 逐页复制 | 用户地址可能无效 |
 | 用裸 `int` 表示磁盘/ABI 字段 | `UINT32`/`INT64` 等定宽类型 | 跨工具链布局一致 |
 | 冻结结构体不加 `_Static_assert` | 加断言固定长度与偏移 | 防止漂移 |
-| 引用旧文档中的 `system/`、`drivers/` | 按真实源码地图 | 那些目录不存在 |
+| 引用旧文档中的 `system/`、`drivers/` | 按真实源码地图；`drivers/` 现为独立驱动模块 | `system/` 不存在，驱动已分离 |
 | 应用名含 `-` | 只用字母/数字/下划线 | `k_app_<name>` 必须合法 |
 | 在 `g_apps[]` 中间插入应用 | 末尾追加 | 索引被旧客户端复用 |
 | 手改 `theme.rs`/`lang_dict.rs` | 改 TOML 后重生成 | 会被下次生成覆盖 |

@@ -87,7 +87,8 @@ flowchart TB
 | 层 | 目录 | 说明 |
 |---|---|---|
 | 引导 | `arch/x86_64/boot/` | `efi_main`、`stage3`、启动菜单、Merkle 校验、负载暂存 |
-| 内核 | `kernel/` | 调度、syscall、内存、驱动、网络、Win32/PE、安装、会话 |
+| 内核 | `kernel/` | 调度、syscall、内存、块层、Win32/PE、安装、会话 |
+| 驱动 | `drivers/` | USB（xHCI/HID）、存储（AHCI/NVMe）、网络、GPU/DRM、音频；公共接口在 `include/novus/` |
 | 文件系统 | `fs/` | VFS、NovusFS、FAT、ISO9660、ext4、挂载配置、rootfs 布局 |
 | 安全 | `security/` | NKM 签名、TLS 1.2/1.3、novu 更新与 CA bundle |
 | 图形 | `graphics/` | NovusDisplay、nvgui、桌面壳层、字体/IME/主题/壁纸 |
@@ -96,7 +97,7 @@ flowchart TB
 | 语言/工具 | `user/`、`tools/` | Nuomi、cppcc、novusd、win32compat；主机端镜像与生成器 |
 | 验证 | `scripts/`、`tools/ci.mk` | 自检、QEMU 冒烟、基线比对、本地 CI 入口 |
 
-> 注意：根目录没有 `system/`、`drivers/`、`user/shell/`、`user/micropython/`；驱动在 `kernel/`，shell 在 `apps/src/shell/`。
+> 注意：根目录没有 `system/`、`user/shell/`、`user/micropython/`；驱动在 `drivers/`（公共头在 `include/novus/`），shell 在 `apps/src/shell/`。
 
 ---
 

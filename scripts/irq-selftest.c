@@ -299,7 +299,7 @@ void bsod_key_hook(UINT8 scancode, int down) {
 #include "../kernel/irq.c"
 #include "../graphics/nd_input.c"
 #include "../kernel/serial.c"
-#include "../kernel/net_e1000.c"
+#include "../drivers/net/net_e1000.c"
 
 static UINT32 checks;
 #define CHECK(condition) do { \

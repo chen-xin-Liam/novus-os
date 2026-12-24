@@ -8,7 +8,7 @@ Novus OS 是 x86_64 UEFI 桌面操作系统：内核主体为 C，内置应用�
 
 本文按“先跑起来 → 再理解结构 → 然后动手 → 最后验证”的顺序组织。新手建议先读 [§2.2 第一次构建](#22-第一次构建逐步走通)，再按改动类型查 [§10 常见开发任务配方](#10-常见开发任务配方recipes)；遇到启动失败或测试不过时查 [§11 故障排查手册](#11-故障排查手册troubleshooting)。
 
-> **规范优先级**：遇到文档与代码不一致时，以当前源码、冻结格式规范和实际构建结果为准。`README.md` 的部分章节保留了历史规划，例如 `system/`、`drivers/`、`user/shell/`、`user/micropython/` 和 `make menuconfig`，这些与当前工作树并不一致。若修正文档或发现冲突，请在 PR 中说明。
+> **规范优先级**：遇到文档与代码不一致时，以当前源码、冻结格式规范和实际构建结果为准。`README.md` 的部分章节保留了历史规划，例如 `system/`、`user/shell/`、`user/micropython/` 和 `make menuconfig`，这些与当前工作树并不一致；硬件驱动现已分离到 `drivers/`，以 [§1.2](#12-真实源码地图) 为准。若修正文档或发现冲突，请在 PR 中说明。
 
 大型或跨子系统改动建议先开 Issue 讨论设计；涉及 ABI、安全、启动顺序或资源格式的改动，必须在 PR 中给出兼容性说明。
 
@@ -37,7 +37,10 @@ Novus OS 是 x86_64 UEFI 桌面操作系统：内核主体为 C，内置应用�
 
 ```text
 arch/x86_64/       UEFI 入口、引导阶段、内核入口、AP 跳板、汇编异常与工具
-kernel/            调度、系统调用、NUC 加载、内存、中断、设备、网络、Win32 加载器
+kernel/            调度、系统调用、NUC 加载、内存、中断、块层、Win32 加载器
+drivers/           USB（xhci/hid）、存储（ahci/nvme）、网络、GPU/DRM、音频
+include/novus/     驱动公共头（driver.h、block.h、usb.h、drm.h）
+tests/             unit / qemu / hardware 分层验证
 fs/                VFS、NovusFS、FAT、ISO9660、ext4 与挂载配置
 security/          CAP、TLS、更新校验、NKM 加载器
 graphics/          NovaDisplay、控件库、桌面壳层、字体、主题、IME、壁纸
@@ -53,7 +56,7 @@ assets/            壁纸等资源
 docs/              设计与冻结格式规范
 ```
 
-注意：根目录没有 `system/`、`drivers/`、`user/shell/`、`user/micropython/`；内置应用位于 `apps/src/bin/`，shell 位于 `apps/src/shell/`，网卡等驱动位于 `kernel/`。MicroPython 目前只在 README 中作为路线图出现，没有实现源码或构建目标，贡献前必须先讨论设计。
+注意：根目录没有 `system/`、`user/shell/`、`user/micropython/`；内置应用位于 `apps/src/bin/`，shell 位于 `apps/src/shell/`，硬件驱动位于 `drivers/`（公共头 `include/novus/`，分层规范见 [docs/specs/driver-layout.md](docs/specs/driver-layout.md)）。MicroPython 目前只在 README 中作为路线图出现，没有实现源码或构建目标，贡献前必须先讨论设计。
 
 ### 1.3 文档导航：按任务读什么
 
@@ -698,7 +701,7 @@ A：第一阶段有意简化：没有 fork/exec，管道是顺序捕获（≤8 �
 A：`Kconfig` 是声明式占位，真正被 `Makefile` 读取的是 `configs/novus_defconfig`；`y/n` 只转 C 宏 `1/0`，`depends on` 不会自动校验，需要人工保证（如 `IRQ → SCHED`、`GUI → DISPLAY`）。完整解析器是后续里程碑。
 
 **Q：为什么 README 说有 `system/`、`drivers/`，实际没有？**
-A：README 保留了早期规范规划。当前真实源码地图见 [§1.2](#12-真实源码地图)；遇到冲突按 [§0 规范优先级](#novus-os-贡献指南) 处理，并欢迎提交勘误 PR。
+A：`system/` 属于早期规范规划，从未实现；`drivers/` 现已落地为独立驱动模块（见 [驱动分层与公共接口规范](docs/specs/driver-layout.md)）。当前真实源码地图见 [§1.2](#12-真实源码地图)；遇到冲突按 [§0 规范优先级](#novus-os-贡献指南) 处理，并欢迎提交勘误 PR。
 
 **Q：QEMU 通过就代表真机没问题吗？**
 A：不代表。已知的 QEMU/真机差异包括：帧缓冲缓存属性（WB/UC 别名导致真机花屏）、JPEG 解码器工具链相关 UB、igb 在 QEMU 下不置 `STATUS.LU`。涉及显示/解码/网卡的改动必须说明真机验证情况。

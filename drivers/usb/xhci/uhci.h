@@ -14,7 +14,7 @@
 #ifndef NOVUS_UHCI_H
 #define NOVUS_UHCI_H
 
-#include "usb.h"
+#include "novus/usb.h"
 
 /* Called once from usb_init(). Returns the number of block devices
  * registered (zero: UHCI never carries storage in this build). */

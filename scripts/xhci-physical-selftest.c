@@ -2,7 +2,7 @@
  * driver: DMA coherency handoffs, MSI/MSI-X configuration and the control
  * transfer retry budget.
  *
- * The test links the real kernel/usb.c as its translation unit so the
+ * The test links the real drivers/usb/xhci/usb.c as its translation unit so the
  * functions under test are the ones that ship. Hardware-facing helpers are
  * replaced with RAM models; a byte-addressed fake PCI configuration space
  * and a fake MSI-X table let the code take the same branches it takes on
@@ -10,7 +10,7 @@
  *
  * Build/run: scripts/xhci-physical-selftest.sh
  */
-#include "../kernel/usb.c"
+#include "../drivers/usb/xhci/usb.c"
 
 #include <stdio.h>
 #include <string.h>

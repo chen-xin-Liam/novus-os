@@ -14,7 +14,7 @@
 #ifndef NOVUS_HID_BOOT_H
 #define NOVUS_HID_BOOT_H
 
-#include "usb.h"
+#include "novus/usb.h"
 
 #define HID_BOOT_KBD_REPORT  8u
 #define HID_BOOT_MOUSE_REPORT 3u

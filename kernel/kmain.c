@@ -46,10 +46,10 @@
 #include "../fs/ntfs/ntfs.h"
 /* M3: block device table (to adopt the live root) and the signed module
  * loader, both new this milestone. */
-#include "blkdev.h"
+#include "novus/driver.h"
 #include "ahci.h"
 #include "nvme.h"
-#include "usb.h"
+#include "novus/usb.h"
 #include "hid.h"
 /* M12: the device table the device manager reads. */
 #include "devtab.h"
@@ -88,7 +88,7 @@
 #include "lang.h"
 #include "terms.h"
 #include "sysinfo.h"
-#include "gpu.h"
+#include "novus/drm.h"
 #include "gpu_intel.h"
 #include "gpu2d.h"
 #include "gfx3d.h"

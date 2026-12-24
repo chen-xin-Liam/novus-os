@@ -9,7 +9,7 @@
 #define NOVUS_FAT_H
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "vfs.h"
 
 #define FAT_MAX_NODES 128u

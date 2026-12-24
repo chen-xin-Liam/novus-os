@@ -21,7 +21,7 @@ static UINT8 io_in8(UINT16 port) {
 #include "../kernel/irqctx.c"
 #include "../kernel/clock.c"
 #include "../kernel/rtc.c"
-#include "../kernel/net_ntp.c"
+#include "../drivers/net/net_ntp.c"
 
 static UINT64 mono, ticks;
 static UINT8 packet[48];

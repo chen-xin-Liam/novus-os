@@ -29,7 +29,7 @@
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
-#include "usb.h"
+#include "novus/usb.h"
 #include "nwm_proto.h"
 #include "power.h"
 #if CONFIG_NOVUS_DWM

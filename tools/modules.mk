@@ -22,12 +22,13 @@
 #   make ENABLE_fs=0 all          build without the fs module's sources
 #   make SRC_kernel='...' all     replace the kernel module's source set
 
-NOVUS_MODULES := arch kernel graphics wm fs security
+NOVUS_MODULES := arch kernel drivers graphics wm fs security
 
 # Default to the shipped configuration. Set any switch to 0 to drop that
 # module from the EFI source/object sets and from the aggregate module target.
 ENABLE_arch ?= 1
 ENABLE_kernel ?= 1
+ENABLE_drivers ?= 1
 ENABLE_graphics ?= 1
 ENABLE_wm ?= 1
 ENABLE_fs ?= 1
@@ -60,7 +61,7 @@ $(foreach m,$(NOVUS_MODULES),$(eval MOD_$(m)_ASM_SRC := $(filter $(m)/%,$(ASM_SR
 $(foreach m,$(NOVUS_MODULES),$(eval MOD_$(m)_OBJS := $(foreach src,$(MOD_$(m)_SRC) $(MOD_$(m)_ASM_SRC),build/$(subst /,_,$(basename $(src))).o)))
 
 # Rebuild the pinned source list from enabled modules only. Order matches the
-# historical SRC order so link layout stays unchanged: arch, kernel,
+# historical SRC order so link layout stays unchanged: arch, kernel, drivers,
 # graphics, wm, fs, security.
 SRC := $(foreach m,$(NOVUS_MODULES),$(if $(filter 1,$(ENABLE_$(m))),$(MOD_$(m)_SRC)))
 ASM_SRC := $(foreach m,$(NOVUS_MODULES),$(if $(filter 1,$(ENABLE_$(m))),$(MOD_$(m)_ASM_SRC)))

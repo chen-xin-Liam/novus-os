@@ -28,7 +28,10 @@
 
 ```text
 arch/x86_64/   UEFI entry, boot, kernel entry, AP trampoline, assembly
-kernel/        scheduler, syscalls, NUC loader, memory, IRQ, devices, network, Win32 loader
+kernel/        scheduler, syscalls, NUC loader, memory, IRQ, block layer, Win32 loader
+drivers/       USB (xhci/hid), storage (ahci/nvme), network, GPU/DRM, audio
+include/novus/ public driver headers (driver.h, block.h, usb.h, drm.h)
+tests/         unit / qemu / hardware validation
 fs/            VFS, NovusFS, FAT, ISO9660, ext4, mount config
 security/      CAP, TLS, update verification, NKM loader
 graphics/      NovusDisplay, widgets, desktop, fonts, themes, IME, wallpaper
@@ -44,7 +47,7 @@ assets/        wallpapers and resources
 docs/          design and frozen specs
 ```
 
-No `system/`, `drivers/`, `user/shell/`, `user/micropython/`. Built-in apps are in `apps/src/bin/`, shell in `apps/src/shell/`, NIC drivers in `kernel/`. MicroPython is roadmap only — discuss design in an Issue first.
+No `system/`, `user/shell/`, `user/micropython/`. Built-in apps are in `apps/src/bin/`, shell in `apps/src/shell/`, hardware drivers in `drivers/` with public headers in `include/novus/` (see [driver-layout.md](specs/driver-layout.md)). MicroPython is roadmap only — discuss design in an Issue first.
 
 ### 1.3 Documentation navigation
 

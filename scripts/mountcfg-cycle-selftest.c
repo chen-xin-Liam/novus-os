@@ -31,7 +31,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "vfs.h"
 #include "vfs_mount.h"
 #include "mountcfg.h"

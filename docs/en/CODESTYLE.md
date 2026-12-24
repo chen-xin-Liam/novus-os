@@ -236,7 +236,7 @@ Directory responsibilities:
 | `tools/` | host image/package/signing/generator tools |
 | `scripts/` | self-tests, QEMU tests, image checks, local CI |
 
-> No `system/`, `drivers/`, `user/shell/`, `user/micropython/` — do not create them.
+> No `system/`, `user/shell/`, `user/micropython/` — do not create them. Hardware drivers live in `drivers/` and their public headers in `include/novus/`; see [driver-layout.md](specs/driver-layout.md).
 
 ## 6. Cross-language naming
 
@@ -348,7 +348,7 @@ Follow the nine hard rules in [SECURITY.md](SECURITY.md) §6 (no bypassing signa
 | Dereference user pointers | Page-by-page copy under CR3 | Invalid user address |
 | Bare `int` for disk/ABI fields | `UINT32`/`INT64` | Cross-toolchain layout |
 | Frozen struct without `_Static_assert` | Add assertions | Prevent drift |
-| Reference old `system/`/`drivers/` | Real source map | Directories don't exist |
+| Reference old `system/`/`drivers/` | Real source map; `drivers/` is now a separate module | `system/` does not exist |
 | App names with `-` | letters/digits/underscore | `k_app_<name>` must be valid C |
 | Insert into middle of `g_apps[]` | Append | Index reuse |
 | Hand-edit `theme.rs`/`lang_dict.rs` | Regenerate from TOML | Overwritten next run |

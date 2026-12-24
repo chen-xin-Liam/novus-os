@@ -1,7 +1,7 @@
 #ifndef NOVUS_EXFAT_H
 #define NOVUS_EXFAT_H
 
-#include "blkdev.h"
+#include "novus/block.h"
 #include "vfs.h"
 
 /* The directory entries of the whole volume live in one table that grows by

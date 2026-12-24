@@ -1,4 +1,4 @@
-/* Host-side checks for kernel/xhci_fields.h.
+/* Host-side checks for drivers/usb/xhci/xhci_fields.h.
  *
  * These are the three fields the driver used to write from a constant: the
  * scratchpad count (HCSPARAMS2 packs it in two pieces), the stride between

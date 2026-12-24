@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 PYTHON="${PYTHON:-python3}"
 mkdir -p build/tests
-"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Igraphics \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Iinclude -Ikernel -Igraphics \
     -Iwm/novus-wm -Ifs -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 -DCONFIG_NOVUS_NET=1 \
     scripts/p256-ecdh-selftest.c -o build/tests/p256-ecdh-selftest

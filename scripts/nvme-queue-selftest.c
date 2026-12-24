@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../kernel/nvme.c"
+#include "../drivers/storage/nvme/nvme.c"
 
 /* The probe path (nvme_init) is not what this suite drives, but it lives in the
  * same translation unit and links against the PCI/MM layers. Keep it out of the

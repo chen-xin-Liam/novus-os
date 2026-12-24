@@ -11,7 +11,7 @@
  *   - a full table made push() return silently, so every later completion of
  *     the live keyboard or mouse was dropped.
  *
- * The checks below drive the same header kernel/usb.c uses. The first group
+ * The checks below drive the same header drivers/usb/xhci/usb.c uses. The first group
  * covers the lookup contract (it must not hand one device another's report);
  * the last group is the part that used to fail.
  */

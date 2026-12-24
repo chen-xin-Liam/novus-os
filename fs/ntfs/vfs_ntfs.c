@@ -3,7 +3,7 @@
  */
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "ntfs.h"
 #include "vfs.h"
 

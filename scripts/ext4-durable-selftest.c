@@ -26,7 +26,7 @@
 #include <stdlib.h>
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "ext4.h"
 
 static UINT32 checks, failures;

@@ -13,7 +13,7 @@
 #include "uid.h"
 #include "sched.h"
 #include "bsod.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "gdt.h"
 #include "idt.h"
 #include "irq.h"
@@ -43,7 +43,7 @@
 #include "../fs/vfs.h"
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
-#include "usb.h"
+#include "novus/usb.h"
 #if CONFIG_NOVUS_DWM
 #include "vidmem.h"
 #include "crtc.h"

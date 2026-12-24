@@ -3,7 +3,7 @@
  */
 
 #include "kernel.h"
-#include "gpu.h"
+#include "novus/drm.h"
 #include "pci.h"
 #include "mm.h"
 #include "nd.h"

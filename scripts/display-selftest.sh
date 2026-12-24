@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
-flags=(-DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
+flags=(-DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Iinclude -Ikernel -Idrivers/gpu/drm -Idrivers/net -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
        -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections
        -Wall -Wextra -Werror)
 link=(-Wl,--gc-sections)

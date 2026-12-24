@@ -1,4 +1,4 @@
-/* Host regression for kernel/net_dhcp.c: what the client puts on the wire, what
+/* Host regression for drivers/net/net_dhcp.c: what the client puts on the wire, what
  * it does with the reply, and what happens to the lease after it is bound.
  *
  * What was wrong:
@@ -33,7 +33,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net_dhcp.c"
+#include "../drivers/net/net_dhcp.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

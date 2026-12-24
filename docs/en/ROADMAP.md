@@ -65,9 +65,9 @@ Status marks: **[Done]**, **[Partial]**, **[Declared-unfinished]**, **[Not imple
 
 ### Real source map and artifacts
 
-`arch/x86_64/` boot; `kernel/` core+drivers+network+Win32/PE+install; `fs/` VFS/NovusFS/FAT/ISO/ext4; `security/` NKM/TLS/update/CA; `graphics/` display/widgets/desktop/fonts/themes/IME; `wm/novus-wm/` compositor+protocol; `apps/` Rust apps; `user/` Nuomi_pl/cppcc/win32compat/novusd; `tools/` host tools; `scripts/` validation.
+`arch/x86_64/` boot; `kernel/` core+Win32/PE+install; `drivers/` USB/storage/network/GPU-DRM/audio with public headers in `include/novus/`; `fs/` VFS/NovusFS/FAT/ISO/ext4; `security/` NKM/TLS/update/CA; `graphics/` display/widgets/desktop/fonts/themes/IME; `wm/novus-wm/` compositor+protocol; `apps/` Rust apps; `user/` Nuomi_pl/cppcc/win32compat/novusd; `tools/` host tools; `scripts/` validation.
 
-No `system/`, `drivers/`, `user/shell/`, `user/micropython/`.
+No `system/`, `user/shell/`, `user/micropython/`.
 
 `make` → `out/NOVUS.EFI`; `make iso` → live ISO; `make disk-img` → 64 MiB GPT disk; generators (theme/lang/font/IME/wallpaper/CA/NKM) committed.
 

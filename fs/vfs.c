@@ -7,7 +7,7 @@
  */
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "vfs.h"
 #include "novusfs.h"
 #include "../kernel/klog_store.h"

@@ -18,7 +18,7 @@
 #include "nd.h"
 #include "nd_input.h"
 #include "serial.h"
-#include "usb.h"
+#include "novus/usb.h"
 #include "con.h"
 
 #define CON_MAX_ROWS 300u

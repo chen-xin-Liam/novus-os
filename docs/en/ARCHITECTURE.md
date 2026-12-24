@@ -64,9 +64,9 @@ flowchart TB
     H1 -->|handoff| KERN
 ```
 
-Directory-to-layer map: `arch/x86_64/` boot; `kernel/` core; `fs/` filesystems; `security/` signing/TLS/update; `graphics/` display; `wm/novus-wm/` compositor; `apps/` Rust apps; `user/` language/tools; `tools/` host tools; `scripts/` validation.
+Directory-to-layer map: `arch/x86_64/` boot; `kernel/` core; `drivers/` USB, storage, network, GPU/DRM and audio drivers (public headers in `include/novus/`); `fs/` filesystems; `security/` signing/TLS/update; `graphics/` display; `wm/novus-wm/` compositor; `apps/` Rust apps; `user/` language/tools; `tools/` host tools; `scripts/` validation.
 
-> No `system/`, `drivers/`, `user/shell/`, `user/micropython/` — those were early plans.
+> No `system/`, `user/shell/`, `user/micropython/` — those were early plans. Driver layering is specified in [driver-layout.md](specs/driver-layout.md).
 
 ---
 

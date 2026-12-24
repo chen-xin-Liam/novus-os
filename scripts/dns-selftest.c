@@ -1,4 +1,4 @@
-/* Host regression for kernel/net_dns.c: the question the resolver puts on the
+/* Host regression for drivers/net/net_dns.c: the question the resolver puts on the
  * wire, and what it accepts as an answer.
  *
  * What was wrong:
@@ -34,7 +34,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net_dns.c"
+#include "../drivers/net/net_dns.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

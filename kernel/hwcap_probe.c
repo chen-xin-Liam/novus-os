@@ -10,10 +10,10 @@
 
 #include "acpi.h"
 #include "cpu.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "crtc.h"
 #include "devtab.h"
-#include "gpu.h"
+#include "novus/drm.h"
 #include "hda.h"
 #include "hid.h"
 #include "net.h"
@@ -22,7 +22,7 @@
 #include "shared_mem.h"
 #include "smp.h"
 #include "touchpad.h"
-#include "usb.h"
+#include "novus/usb.h"
 #include "vfs_mount.h"
 
 #ifndef CONFIG_NOVUS_GUI

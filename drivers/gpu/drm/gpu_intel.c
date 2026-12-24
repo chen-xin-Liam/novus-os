@@ -11,7 +11,7 @@
  */
 
 #include "kernel.h"
-#include "gpu.h"
+#include "novus/drm.h"
 #include "gpu_intel.h"
 #include "pci.h"
 #include "mm.h"

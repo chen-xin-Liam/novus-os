@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host-side regression test for the xHCI composite-HID paths in kernel/usb.c.
+# Host-side regression test for the xHCI composite-HID paths in drivers/usb/xhci/usb.c.
 #
 # The driver is compiled as-is into the test (scripts/xhci-composite-selftest.c
 # includes it), with -fwhole-program so the hardware-only bodies that the test
@@ -42,7 +42,7 @@ fi
 OUT_DIR="${TMPDIR:-/tmp}/novus-xhci-composite"
 mkdir -p "$OUT_DIR"
 "$CC" -DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_PCI=1 -DCONFIG_BIOS_BOOT=0 \
-    -Iarch/x86_64/include -Ikernel -Igraphics -Iwm -Ifs -Ilib -Iuser \
+    -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Igraphics -Iwm -Ifs -Ilib -Iuser \
     -O2 -ffreestanding -fno-builtin -fwhole-program \
     -Wall -Wextra -Wno-unused-function \
     scripts/xhci-composite-selftest.c -o "$OUT_DIR/xhci-composite-selftest"

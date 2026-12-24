@@ -6,7 +6,7 @@
 #include "nuc.h"
 #include "shared_mem.h"
 #include "../fs/vfs.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "nvus_paths.h"
 #include "../lib/novuslib_rs.h"
 #include <stddef.h>
