@@ -24,7 +24,7 @@
 #define IRQ_SAVE() 0ULL
 #define IRQ_RESTORE(flags) ((void)(flags))
 
-#include "../kernel/ahci.c"
+#include "../drivers/storage/ahci/ahci.c"
 
 /* The probe path (ahci_init) links against the PCI, MM and PMM layers; the
  * FIS builder does not touch any of them. Stubs keep the translation unit

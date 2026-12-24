@@ -1,4 +1,4 @@
-/* Host regression for kernel/net_tcp.c: what the client does with a segment
+/* Host regression for drivers/net/net_tcp.c: what the client does with a segment
  * that does not belong to the stream.
  *
  * Two things were wrong in net_tcp_input():
@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net_tcp.c"
+#include "../drivers/net/net_tcp.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

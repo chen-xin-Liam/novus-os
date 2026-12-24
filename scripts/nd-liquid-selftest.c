@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../kernel/gpu2d.h"
+#include "../drivers/gpu/drm/gpu2d.h"
 #include "../graphics/nd.h"
 #include "../graphics/nd_theme.h"
 

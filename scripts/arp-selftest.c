@@ -1,4 +1,4 @@
-/* Host regression for the ARP cache in kernel/net.c.
+/* Host regression for the ARP cache in drivers/net/net.c.
  *
  * What was wrong:
  *
@@ -22,14 +22,14 @@
  *
  *  4. A full table always gave up slot 0, whatever its age.
  *
- * The test includes the real kernel/net.c and drives it through a fake device,
+ * The test includes the real drivers/net/net.c and drives it through a fake device,
  * so the cache and the frames it emits are checked as the real code runs them.
  */
 
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net.c"
+#include "../drivers/net/net.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

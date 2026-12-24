@@ -45,7 +45,7 @@ PRECHECK_BASE ?=
 PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
                  $(if $(strip $(PRECHECK_BASE)),--base $(strip $(PRECHECK_BASE)),)
 
-.PHONY: check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
+.PHONY: check-drivers check-host check check-version check-components check-svc check-mem check-memcalls check-proc check-proccalls check-time check-timecalls check-fs check-klog check-hw check-fileio check-update check-lint check-lint-update check-format \
         check-format-update check-artifacts check-repro smoke pipeline ci \
         precheck precheck-all precheck-env precheck-changes precheck-static \
         precheck-files precheck-summary
@@ -53,7 +53,11 @@ PRECHECK_ARGS := --scope $(PRECHECK_SCOPE) \
 $(CI_DIR):
 	mkdir -p $@
 
-check-host: | $(CI_DIR)
+# Driver separation contract: directory skeleton, public headers, build wiring.
+check-drivers: | $(CI_DIR)
+	bash tests/unit/driver-layout.sh
+
+check-host: check-drivers | $(CI_DIR)
 	HOSTCC="$(HOSTCC)" $(PYTHON) scripts/ci_host.py
 
 check: | $(CI_DIR)

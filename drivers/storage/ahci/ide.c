@@ -10,7 +10,7 @@
  */
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "pci.h"
 
 /* Polling bound for a single command. Spinning here is fine: PIO is slow by

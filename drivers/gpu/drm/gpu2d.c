@@ -4,7 +4,7 @@
 
 #include "kernel.h"
 #include "gpu2d.h"
-#include "gpu.h"
+#include "novus/drm.h"
 #include "gpu_intel.h"
 
 #define GPU2D_ENODEV (-19)

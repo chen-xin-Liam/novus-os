@@ -118,13 +118,13 @@ SRC := arch/x86_64/boot/main.c \
        arch/x86_64/boot/stage3.c \
        arch/x86_64/boot/scanout.c \
        kernel/kmain.c \
-       kernel/usblog.c \
-       kernel/fbcon.c \
+       drivers/usb/xhci/usblog.c \
+       drivers/gpu/drm/fbcon.c \
        kernel/klog.c \
        kernel/klog_store.c \
        kernel/hwcap.c \
        kernel/hwcap_probe.c \
-       kernel/vga.c \
+       drivers/gpu/drm/vga.c \
        kernel/serial.c \
        kernel/panic.c \
        kernel/novuslib.c \
@@ -145,9 +145,9 @@ SRC := arch/x86_64/boot/main.c \
         kernel/irq.c \
         kernel/acpi.c \
         kernel/touchpad.c \
-        kernel/i2c_hid.c \
-        kernel/hda.c \
-        kernel/hid.c \
+        drivers/usb/hid/i2c_hid.c \
+        drivers/audio/hda.c \
+        drivers/usb/hid/hid.c \
         kernel/power.c \
     kernel/trap.c \
     kernel/bsod.c \
@@ -169,12 +169,12 @@ SRC := arch/x86_64/boot/main.c \
        kernel/pe32.c \
        kernel/wow32.c \
        kernel/blkdev.c \
-         kernel/ahci.c \
-         kernel/nvme.c \
-         kernel/ide.c \
-         kernel/usb.c \
-         kernel/hid_boot.c \
-         kernel/uhci.c \
+         drivers/storage/ahci/ahci.c \
+         drivers/storage/nvme/nvme.c \
+         drivers/storage/ahci/ide.c \
+         drivers/usb/xhci/usb.c \
+         drivers/usb/hid/hid_boot.c \
+         drivers/usb/xhci/uhci.c \
        kernel/gpt.c \
        kernel/nksym.c \
        graphics/nd_font.c \
@@ -206,26 +206,26 @@ kernel/sysapps.c \
        kernel/devtab.c \
        kernel/rtc.c \
        kernel/pci.c \
-       kernel/gpu.c \
-       kernel/gpu_intel.c \
-       kernel/gpu2d.c \
-       kernel/gfx3d.c \
-       kernel/vidmem.c \
-       kernel/crtc.c \
+       drivers/gpu/drm/gpu.c \
+       drivers/gpu/drm/gpu_intel.c \
+       drivers/gpu/drm/gpu2d.c \
+       drivers/gpu/drm/gfx3d.c \
+       drivers/gpu/drm/vidmem.c \
+       drivers/gpu/drm/crtc.c \
        kernel/dwmsys.c \
-       kernel/net.c \
-       kernel/net_dhcp.c \
-       kernel/net_tcp.c \
-       kernel/net_dns.c \
-       kernel/net_ntp.c \
-       kernel/net_ncsi.c \
-       kernel/net_ids.c \
-       kernel/net_e1000.c \
-       kernel/net_igb.c \
-       kernel/net_virtio.c \
-       kernel/net_rtl8139.c \
-       kernel/net_wifi.c \
-       kernel/net_http.c \
+       drivers/net/net.c \
+       drivers/net/net_dhcp.c \
+       drivers/net/net_tcp.c \
+       drivers/net/net_dns.c \
+       drivers/net/net_ntp.c \
+       drivers/net/net_ncsi.c \
+       drivers/net/net_ids.c \
+       drivers/net/net_e1000.c \
+       drivers/net/net_igb.c \
+       drivers/net/net_virtio.c \
+       drivers/net/net_rtl8139.c \
+       drivers/net/net_wifi.c \
+       drivers/net/net_http.c \
        wm/novus-wm/nwm.c \
        wm/novus-wm/nwm_demo.c \
        fs/novusfs/super.c \
@@ -301,7 +301,10 @@ ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kern
 # to the same source set the kernel image links.
 include tools/modules.mk
 
-INC := -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
+INC := -Iarch/x86_64/include -Iinclude -Ikernel \
+       -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci \
+       -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio \
+       -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
        -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
        -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
 

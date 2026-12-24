@@ -14,7 +14,7 @@
 #include <stdlib.h>
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "ext4.h"
 #include "ext4_int.h"
 

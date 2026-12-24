@@ -24,7 +24,7 @@ fi
 
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
-"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Ikernel -Igraphics \
+"$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Iinclude -Ikernel -Igraphics \
     -O1 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 -DCONFIG_NOVUS_DWM=0 \
     scripts/ime-dict-selftest.c \

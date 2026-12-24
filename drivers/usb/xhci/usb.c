@@ -12,7 +12,7 @@
  * USB Mass Storage Class Bulk-Only Transport 1.0 (CBW/CSW) / HID 1.11.
  */
 
-#include "usb.h"
+#include "novus/usb.h"
 #include "usb_defer.h"
 #include "xhci_fields.h"
 #include "hid_boot.h"
@@ -23,7 +23,7 @@
 #include "pci.h"
 #include "pmm.h"
 #include "mm.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "shared_mem.h"
 #include "nd_input.h"
 #include "nd.h"

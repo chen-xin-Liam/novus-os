@@ -1,4 +1,4 @@
-/* Host regression for IPv4 fragment reassembly in kernel/net.c.
+/* Host regression for IPv4 fragment reassembly in drivers/net/net.c.
  *
  * What was wrong:
  *
@@ -14,7 +14,7 @@
  *      on a tunnel or PPPoE link (1400-1492 bytes) every full-size HTTPS record
  *      and every large DNS answer died. Nothing in the log said why.
  *
- * The test includes the real kernel/net.c and drives net_ip_input() with real
+ * The test includes the real drivers/net/net.c and drives net_ip_input() with real
  * IPv4 headers, so the checksum, the header parse and the dispatch are the
  * shipping code. The parsers are stubs that record what arrived and how long it
  * was.
@@ -23,7 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net.c"
+#include "../drivers/net/net.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

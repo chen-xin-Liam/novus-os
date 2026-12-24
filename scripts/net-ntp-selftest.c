@@ -1,4 +1,4 @@
-/* Host regression for the SNTP client (kernel/net_ntp.c).
+/* Host regression for the SNTP client (drivers/net/net_ntp.c).
  *
  * Two things were wrong in how a reply was accepted and how a request was
  * built when the machine has no wall clock:
@@ -24,7 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net_ntp.c"
+#include "../drivers/net/net_ntp.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 

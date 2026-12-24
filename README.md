@@ -156,7 +156,7 @@ scripts/       自检、QEMU 测试、镜像检查、本地 CI
 docs/          设计与冻结格式规范
 ```
 
-根目录没有 `system/`、`drivers/`、`user/shell/`——那是早期规划，真实布局以 [CONTRIBUTING.md §1.2](CONTRIBUTING.md) 为准。
+根目录没有 `system/`、`user/shell/`——那是早期规划；硬件驱动已分离到 `drivers/`，公共头在 `include/novus/`，真实布局以 [CONTRIBUTING.md §1.2](CONTRIBUTING.md) 为准。
 
 ---
 

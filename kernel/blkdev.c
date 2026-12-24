@@ -2,7 +2,7 @@
  * Novus OS - block device abstraction, M2 Task 1 (extended in M3).
  *
  * This file defines the registration/transfer layer declared in
- * kernel/blkdev.h plus three backends: the M2 ramdisk, the M3 memory
+ * include/novus/block.h plus three backends: the M2 ramdisk, the M3 memory
  * image and the M3 firmware block device.
  *
  * Backend roadmap: M2 shipped only an in-RAM disk whose pages come from
@@ -35,7 +35,7 @@
  *   caller buffer.
  */
 
-#include "blkdev.h"
+#include "novus/block.h"
 #include "kernel.h"
 #include "mm.h"
 #include "pmm.h"

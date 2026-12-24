@@ -14,7 +14,7 @@
 #define NOVUS_NTFS_H
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 
 #define NTFS_SECTOR_SIZE   512u
 #define NTFS_CLUSTER_SIZE  4096u

@@ -27,7 +27,7 @@
 #define NOVUS_EXT4_H
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 
 /* ---- on-disk constants ------------------------------------------------ */
 

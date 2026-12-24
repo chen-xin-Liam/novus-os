@@ -18,7 +18,7 @@
 #include "heap.h"
 #include "vmm.h"
 #include "pmm.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "mm.h"
 #include "panic.h"
 #include "../../lib/novuslib_rs.h"

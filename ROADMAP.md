@@ -79,7 +79,7 @@ scripts/           自检、QEMU 冒烟、安装/生命周期测试、镜像检�
 configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 ```
 
-根目录**不存在** `system/`、`drivers/`、`user/shell/`、`user/micropython/`；驱动在 `kernel/`，shell 在 `apps/src/shell/`。
+根目录**不存在** `system/`、`user/shell/`、`user/micropython/`；硬件驱动在 `drivers/`（公共头在 `include/novus/`），shell 在 `apps/src/shell/`。
 
 ### 1.3 当前构建与产物
 

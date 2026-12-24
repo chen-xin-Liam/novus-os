@@ -16,13 +16,13 @@
 #include "kernel.h"
 #include "devtab.h"
 #include "pci.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "net.h"
 #include "nd.h"
 #include "shared_mem.h"
 #include "acpi.h"
 #include "rtc.h"
-#include "usb.h"
+#include "novus/usb.h"
 
 #define DEVTAB_FIELD_MAX 24
 

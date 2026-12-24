@@ -46,9 +46,9 @@ NOVUPKG     := $(TOOLS_OUT)/novupkg
 # colliding with glibc's when the same sources are compiled for the host.
 HOST_REMAP := -Dmemcpy=novus_memcpy -Dmemset=novus_memset \
               -Dmemcmp=novus_memcmp
-HOST_INC   := -Ifs/novusfs -Ikernel -Iarch/x86_64/include -Ilib
+HOST_INC   := -Ifs/novusfs -Iinclude -Ikernel -Iarch/x86_64/include -Ilib
 
-# Same kernel headers, but never ahead of the host's own: `-Ikernel` also
+# Same kernel headers, but never ahead of the host's own: `-Iinclude -Ikernel` also
 # outranks <errno.h>, <sched.h>, <signal.h> and <usb.h> (kernel/ has files with
 # those names), so a host tool that pulls in the C library picked up the
 # kernel's headers instead. On MinGW this broke the disk tools outright:
@@ -56,7 +56,7 @@ HOST_INC   := -Ifs/novusfs -Ikernel -Iarch/x86_64/include -Ilib
 # kernel/errno.h (SVC_* codes only) and the object died with "'EINVAL'
 # undeclared; did you mean 'SVC_EINVAL'".  Tools that need "kernel.h"/"gpt.h"
 # get them from `-idirafter`, which is searched after the system directories.
-HOST_INC_TOOL := -Ifs/novusfs -Iarch/x86_64/include -Ilib -idirafter kernel
+HOST_INC_TOOL := -Ifs/novusfs -Iinclude -Iarch/x86_64/include -Ilib -idirafter kernel
 
 NOVUSFS_HOST_SRCS := fs/novusfs/super.c \
                      fs/novusfs/wal.c \
@@ -195,7 +195,7 @@ $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
 # fs/novusfs/*.o, so editing the layout without rebuilding those objects
 # leaves `make disk-img iso` succeeding while the system volume still carries
 # the previous tree - the new mount points simply are not on the medium.
-HOST_BLKDEPS := kernel/blkdev.h kernel/kernel.h fs/novusfs/novusfs.h \
+HOST_BLKDEPS := include/novus/block.h kernel/kernel.h fs/novusfs/novusfs.h \
                 fs/novusfs/rootfs_layout.h
 
 # One rule per kernel filesystem source, flattened like the kernel's own
@@ -232,7 +232,7 @@ endif
 # The headers matter here: gpt.c reaches the block layer through
 # blkdev.h, and part of that interface is inline, so a change to the
 # header changes the object even though the .c file is untouched.
-$(TOOLS_OUT)/kernel_gpt.o: kernel/gpt.c kernel/gpt.h kernel/blkdev.h \
+$(TOOLS_OUT)/kernel_gpt.o: kernel/gpt.c kernel/gpt.h include/novus/block.h \
                            | $(TOOLS_OUT)
 	$(HOSTCC) $(HOSTCFLAGS) $(HOST_INC) $(HOST_REMAP) -c $< -o $@
 

@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include "blkdev.h"
+#include "novus/block.h"
 
 /* Only the block layer's logging and scheduler clock are stubbed. */
 void kputs(const char *s) { fputs(s, stdout); }

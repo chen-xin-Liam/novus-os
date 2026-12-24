@@ -20,7 +20,7 @@
 #include "irq.h"
 #include "sched.h"
 #include "serial.h"
-#include "usb.h"
+#include "novus/usb.h"
 #include "i2c_hid.h"
 
 #define PS2_DATA   0x60

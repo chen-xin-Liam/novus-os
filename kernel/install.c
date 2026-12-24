@@ -15,7 +15,7 @@
 #include "kernel.h"
 #include "heap.h"
 #include "install.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "gpt.h"
 #include "mm.h"
 #include "shared_mem.h"

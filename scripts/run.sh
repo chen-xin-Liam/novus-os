@@ -73,7 +73,7 @@ fi
 #
 # Networking: QEMU's user-mode stack gives the guest DHCP (10.0.2.2), DNS
 # (10.0.2.3) and NAT to the real internet, which is what the NCSI probe in
-# kernel/net_ncsi.c needs to reach ncsi.novus-os.ryzn.pro.
+# drivers/net/net_ncsi.c needs to reach ncsi.novus-os.ryzn.pro.
 #
 # NIC models the kernel drives: e1000, e1000e, virtio-net-pci, rtl8139.
 # Pick one with NOVUS_NIC, e.g.  NOVUS_NIC=virtio-net-pci make run

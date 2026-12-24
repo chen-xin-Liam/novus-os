@@ -17,7 +17,7 @@
  * landing the tree later never moves a block and never breaks the disk
  * ABI.
  *
- * All disk access goes through kernel/blkdev.h; all memory comes from
+ * All disk access goes through include/novus/block.h; all memory comes from
  * kernel/heap.h (kmalloc/kfree); the log checksum is the CRC-32 already
  * exported by lib/novuslib-rs (README 16.4 FFI boundary).
  *
@@ -29,7 +29,7 @@
 
 #include "uefi.h"
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "heap.h"
 
 /* novuslib_rs.h lives outside the fs/ tree; pull it in by a path

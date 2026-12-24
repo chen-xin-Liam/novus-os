@@ -32,7 +32,7 @@
 #include "kernel.h"
 #include "nd.h"
 #include "shared_mem.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "gpt.h"
 #include "novusfs.h"
 #include "nkm.h"

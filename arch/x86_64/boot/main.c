@@ -16,7 +16,7 @@
 #include "stage3.h"
 #include "nd.h"
 #include "nd_oemlogo.h"
-#include "blkdev.h"   /* local boot beacon: raw sectors on the boot device */
+#include "novus/block.h"   /* local boot beacon: raw sectors on the boot device */
 
 /* A-core switch (README 2.2 step 7): 1 = skip the boot self-check
  * output. The Makefile passes -DCONFIG_NOVUS_A_CORE_DISABLE=0/1. */

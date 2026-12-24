@@ -23,7 +23,7 @@
 #ifndef NOVUS_GPT_H
 #define NOVUS_GPT_H
 
-#include "blkdev.h"
+#include "novus/block.h"
 
 /* Header signature "EFI PART" at LBA 1. */
 #define GPT_SIGNATURE        "EFI PART"

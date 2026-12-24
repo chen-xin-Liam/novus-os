@@ -155,7 +155,7 @@ scripts/       self-tests, QEMU tests, image checks, local CI
 docs/          design and frozen format specifications
 ```
 
-There is no `system/`, `drivers/` or `user/shell/` directory — those were early plans. See [CONTRIBUTING.md](CONTRIBUTING.md) §1.2 for the real layout.
+There is no `system/` or `user/shell/` directory — those were early plans. Hardware drivers now live in `drivers/`, with public headers in `include/novus/`. See [CONTRIBUTING.md](CONTRIBUTING.md) §1.2 for the real layout.
 
 ---
 

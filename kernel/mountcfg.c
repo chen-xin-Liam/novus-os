@@ -14,7 +14,7 @@
 #include "errno.h"
 #include "vfs.h"
 #include "nvus_paths.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "novusfs.h"
 #include "fat.h"
 #include "../fs/exfat/exfat.h"

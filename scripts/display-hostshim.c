@@ -9,7 +9,7 @@
  *     framebuffer and walks PCI. There is no glass attached here, so both
  *     report "none" and the UI scale falls back to its reference width, which
  *     is what the pixel assertions were written against.
- *   - gpu2d_*() come from kernel/gpu2d.c, which pulls in the Intel command
+ *   - gpu2d_*() come from drivers/gpu/drm/gpu2d.c, which pulls in the Intel command
  *     streamer. The software backend below is the same algorithm (one word
  *     per pixel, 64-bit pair stores when the row is aligned), so the pixels
  *     the suite compares are the pixels the kernel would produce with no GPU.

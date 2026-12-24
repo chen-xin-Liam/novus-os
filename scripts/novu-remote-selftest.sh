@@ -15,7 +15,7 @@ printf 'signed update\n' > "$work/note"
   --file "$work/note:/release-note.txt"
 "$pkg" index --pubkey "$pubkey" "$work/os/stable"
 "${HOSTCC:-cc}" -DNOVUS_HOSTED_BUILD=1 -DNOVU_RELEASE_PUBKEY="\"$pubkey\"" \
-  -Iarch/x86_64/include -Ikernel -Ifs -Ifs/novusfs -Isecurity/novu \
+  -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Ifs -Ifs/novusfs -Isecurity/novu \
   -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   scripts/novu-remote-selftest.c security/novu/novu_apply.c \
   security/novu/novu_index.c security/novu/novu_verify.c security/novu/novu_manifest.c \

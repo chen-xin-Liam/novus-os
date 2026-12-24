@@ -1,6 +1,6 @@
 #include "power.h"
 #include "acpi.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "cpu.h"
 #include "irq.h"
 #include "kernel.h"

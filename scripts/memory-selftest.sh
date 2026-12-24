@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 flags=(-DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_MEM_INJECT=1
        -DCONFIG_NOVUS_ASLR=1
-       -Iarch/x86_64/include -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
+       -Iarch/x86_64/include -Iinclude -Ikernel -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ibuild
        -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections
        -Wall -Wextra -Werror)
 link=(-Wl,--gc-sections)

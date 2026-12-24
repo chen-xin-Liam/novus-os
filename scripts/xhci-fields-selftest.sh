@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host-side regression test for kernel/xhci_fields.h.
+# Host-side regression test for drivers/usb/xhci/xhci_fields.h.
 #
 # The three decoders in that header are the ones the xHCI driver used to
 # hard-code: how many scratchpad pages the controller asks for, where the Nth
@@ -31,5 +31,5 @@ fi
 
 OUT_DIR="${TMPDIR:-/tmp}/novus-xhci-fields"
 mkdir -p "$OUT_DIR"
-"$CC" -O2 -I kernel scripts/xhci-fields-selftest.c -o "$OUT_DIR/xhci-fields-selftest"
+"$CC" -O2 -I drivers/usb/xhci scripts/xhci-fields-selftest.c -o "$OUT_DIR/xhci-fields-selftest"
 "$OUT_DIR/xhci-fields-selftest"

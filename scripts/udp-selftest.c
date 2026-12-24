@@ -1,4 +1,4 @@
-/* Host regression for the UDP datagram checks in kernel/net.c.
+/* Host regression for the UDP datagram checks in drivers/net/net.c.
  *
  * What was wrong:
  *
@@ -19,7 +19,7 @@
  *     "not computed". Nothing on the wire could therefore verify our
  *     datagrams, and a strict peer is entitled to discard them.
  *
- * The test includes the real kernel/net.c and drives both directions through
+ * The test includes the real drivers/net/net.c and drives both directions through
  * the real code: a fake NIC records what the send path emits, and the parsers
  * are stubbed so a dispatch can be counted and its payload length checked.
  */
@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../kernel/net.c"
+#include "../drivers/net/net.c"
 
 /* ---- host stubs ---------------------------------------------------------- */
 
@@ -138,7 +138,7 @@ static void ok(int cond, const char *name) {
 
 static UINT8 g_msg[256];
 
-/* Reference checksum, written independently of kernel/net.c: assemble the
+/* Reference checksum, written independently of drivers/net/net.c: assemble the
  * pseudo header and the datagram into one buffer and sum its 16 bit big-endian
  * words, folding once at the end. */
 static UINT16 ref_csum(UINT32 src, UINT32 dst, const UINT8 *seg, UINT32 len) {

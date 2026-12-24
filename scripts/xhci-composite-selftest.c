@@ -5,7 +5,7 @@
  * writes diagnostics through have to exist on the host: they are defined here
  * (after the include) rather than in host_stubs.c because that file also
  * defines kernel symbols this one pulls in from its own copy of usb.c. */
-#include "../kernel/usb.c"
+#include "../drivers/usb/xhci/usb.c"
 
 #include <stdio.h>
 

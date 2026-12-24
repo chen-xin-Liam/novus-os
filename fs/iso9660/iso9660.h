@@ -12,7 +12,7 @@
 #define NOVUS_ISO9660_H
 
 #include "kernel.h"
-#include "blkdev.h"
+#include "novus/block.h"
 #include "vfs.h"
 
 #define ISO9660_SECTOR      2048u
