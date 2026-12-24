@@ -7,23 +7,23 @@
 
 #include "ref_blk.h"
 
-#define REF_NVME_REG_CAP  0x00u
-#define REF_NVME_REG_VS   0x08u
-#define REF_NVME_REG_CC   0x14u
+#define REF_NVME_REG_CAP 0x00u
+#define REF_NVME_REG_VS 0x08u
+#define REF_NVME_REG_CC 0x14u
 #define REF_NVME_REG_CSTS 0x1Cu
-#define REF_NVME_REG_AQA  0x24u
-#define REF_NVME_REG_ASQ  0x28u
-#define REF_NVME_REG_ACQ  0x30u
+#define REF_NVME_REG_AQA 0x24u
+#define REF_NVME_REG_ASQ 0x28u
+#define REF_NVME_REG_ACQ 0x30u
 #define REF_NVME_DBELL_BASE 0x1000u
 
-#define REF_NVME_CC_EN   0x00000001u
-#define REF_NVME_CC_CSS  0x00000000u
-#define REF_NVME_CC_MPS  0x00000020u /* 4 KiB page size */
+#define REF_NVME_CC_EN 0x00000001u
+#define REF_NVME_CC_CSS 0x00000000u
+#define REF_NVME_CC_MPS 0x00000020u /* 4 KiB page size */
 #define REF_NVME_CSTS_RDY 0x00000001u
 
-#define REF_NVME_OP_READ      0x02u
-#define REF_NVME_OP_WRITE     0x01u
-#define REF_NVME_OP_IDENTIFY  0x06u
+#define REF_NVME_OP_READ 0x02u
+#define REF_NVME_OP_WRITE 0x01u
+#define REF_NVME_OP_IDENTIFY 0x06u
 #define REF_NVME_OP_CREATE_CQ 0x05u
 #define REF_NVME_OP_CREATE_SQ 0x01u
 #define REF_NVME_OP_DELETE_SQ 0x00u
@@ -34,8 +34,8 @@
 #define REF_NVME_MAX_XFER_BLOCKS 128u
 
 typedef struct __attribute__((packed)) {
-  UINT8 opcode;
-  UINT8 flags;
+  UINT8  opcode;
+  UINT8  flags;
   UINT16 cid;
   UINT32 nsid;
   UINT32 cdw2;
@@ -67,25 +67,25 @@ typedef struct {
   ref_nvme_cqe_t admin_cq[REF_NVME_QUEUE_SIZE];
   ref_nvme_sqe_t io_sq[REF_NVME_QUEUE_SIZE];
   ref_nvme_cqe_t io_cq[REF_NVME_QUEUE_SIZE];
-  UINT64 prp_list[REF_NVME_PRPT_ENTRIES];
-  UINT8 identify[4096];
+  UINT64         prp_list[REF_NVME_PRPT_ENTRIES];
+  UINT8          identify[4096];
 } ref_nvme_queues_t;
 
 typedef struct {
-  ref_io_t io;
-  UINT64 bar0;
-  UINT32 doorbell_stride;
-  UINT32 nsid;
-  UINT32 block_size;
-  UINT16 atail;
-  UINT16 ahead;
-  UINT16 itail;
-  UINT16 ihead;
-  UINT16 admin_phase;
-  UINT16 io_phase;
+  ref_io_t           io;
+  UINT64             bar0;
+  UINT32             doorbell_stride;
+  UINT32             nsid;
+  UINT32             block_size;
+  UINT16             atail;
+  UINT16             ahead;
+  UINT16             itail;
+  UINT16             ihead;
+  UINT16             admin_phase;
+  UINT16             io_phase;
   ref_nvme_queues_t *q;
-  ref_blkdev_t blkdev;
-  BOOLEAN present;
+  ref_blkdev_t       blkdev;
+  BOOLEAN            present;
 } ref_nvme_t;
 
 ref_status_t ref_nvme_probe(ref_nvme_t *nvme, const ref_io_t *io,

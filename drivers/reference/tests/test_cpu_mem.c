@@ -12,12 +12,13 @@
 #include "smp_ap.h"
 #include "pmm_buddy.h"
 
-#define CHECK(cond) do { \
-  if (!(cond)) { \
-    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    return 1; \
-  } \
-} while (0)
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      return 1;                                                       \
+    }                                                                 \
+  } while (0)
 
 /* ------------------------------------------------------- synthetic ACPI */
 
@@ -31,7 +32,7 @@ static UINT8 g_acpi[ACPI_BUF_SIZE];
 static VOID put8(UINT32 off, UINT8 v) { g_acpi[off] = v; }
 
 static VOID put16(UINT32 off, UINT16 v) {
-  g_acpi[off] = (UINT8)(v & 0xFFu);
+  g_acpi[off]      = (UINT8)(v & 0xFFu);
   g_acpi[off + 1u] = (UINT8)(v >> 8);
 }
 
@@ -47,19 +48,22 @@ static VOID put64(UINT32 off, UINT64 v) {
 
 static VOID put_sig(UINT32 off, const char *sig) {
   UINT32 i;
-  for (i = 0; i < 4u; ++i) g_acpi[off + i] = (UINT8)sig[i];
+  for (i = 0; i < 4u; ++i)
+    g_acpi[off + i] = (UINT8)sig[i];
 }
 
 static VOID checksum(UINT32 off, UINT32 len) {
   UINT32 sum = 0;
   UINT32 i;
-  for (i = 0; i < len; ++i) sum += g_acpi[off + i];
+  for (i = 0; i < len; ++i)
+    sum += g_acpi[off + i];
   g_acpi[off + (len == 20u ? 8u : 9u)] = (UINT8)(0x100u - (sum & 0xFFu));
 }
 
 static UINT8 acpi_read(UINT64 addr, VOID *ctx) {
-  (VOID)ctx;
-  if (addr >= ACPI_BUF_SIZE) return 0u;
+  (VOID) ctx;
+  if (addr >= ACPI_BUF_SIZE)
+    return 0u;
   return g_acpi[addr];
 }
 
@@ -68,9 +72,9 @@ static VOID build_acpi(void) {
   memset(g_acpi, 0, sizeof(g_acpi));
 
   put_sig(RSDP_OFF, "RSD PTR ");
-  put16(RSDP_OFF + 15u, 2u);   /* revision 2 */
-  put32(RSDP_OFF + 17u, 0u);   /* RSDT address (unused, XSDT is used) */
-  put32(RSDP_OFF + 21u, 36u);  /* length */
+  put16(RSDP_OFF + 15u, 2u);  /* revision 2 */
+  put32(RSDP_OFF + 17u, 0u);  /* RSDT address (unused, XSDT is used) */
+  put32(RSDP_OFF + 21u, 36u); /* length */
   put64(RSDP_OFF + 25u, XSDT_OFF);
   checksum(RSDP_OFF, 20u);
 
@@ -84,33 +88,45 @@ static VOID build_acpi(void) {
   put32(MADT_OFF + 4u, 44u + entries);
   put8(MADT_OFF + 8u, 1u);
   put32(MADT_OFF + 36u, 0xFEE00000u); /* local APIC address */
-  put32(MADT_OFF + 40u, 1u);         /* PCAT compatible */
+  put32(MADT_OFF + 40u, 1u);          /* PCAT compatible */
 
   {
     UINT32 e = MADT_OFF + 44u;
-    put8(e, 0u); put8(e + 1u, 8u); put8(e + 2u, 0u); put8(e + 3u, 0u);
+    put8(e, 0u);
+    put8(e + 1u, 8u);
+    put8(e + 2u, 0u);
+    put8(e + 3u, 0u);
     put8(e + 4u, 0x03u);
     e += 8u;
 
-    put8(e, 0u); put8(e + 1u, 8u); put8(e + 2u, 1u); put8(e + 3u, 2u);
+    put8(e, 0u);
+    put8(e + 1u, 8u);
+    put8(e + 2u, 1u);
+    put8(e + 3u, 2u);
     put8(e + 4u, 0x03u);
     e += 8u;
 
-    put8(e, 9u); put8(e + 1u, 16u);
-    put32(e + 4u, 4u);      /* x2APIC id */
-    put8(e + 8u, 0x01u);    /* enabled */
-    put16(e + 10u, 3u);     /* ACPI processor id */
+    put8(e, 9u);
+    put8(e + 1u, 16u);
+    put32(e + 4u, 4u);   /* x2APIC id */
+    put8(e + 8u, 0x01u); /* enabled */
+    put16(e + 10u, 3u);  /* ACPI processor id */
     e += 16u;
 
-    put8(e, 1u); put8(e + 1u, 12u); put8(e + 2u, 0u);
+    put8(e, 1u);
+    put8(e + 1u, 12u);
+    put8(e + 2u, 0u);
     put32(e + 4u, 0xFEC00000u);
     put32(e + 8u, 0u);
     e += 12u;
 
-    put8(e, 2u); put8(e + 1u, 10u); put8(e + 2u, 3u);
+    put8(e, 2u);
+    put8(e + 1u, 10u);
+    put8(e + 2u, 3u);
     e += 10u;
 
-    put8(e, 5u); put8(e + 1u, 12u);
+    put8(e, 5u);
+    put8(e + 1u, 12u);
     put64(e + 4u, 0xFEE00000ULL);
     e += 12u;
   }
@@ -151,19 +167,24 @@ typedef struct {
 static fake_lapic_t g_lapic;
 
 static UINT32 lapic_mmio_read(UINT64 addr, VOID *ctx) {
-  (VOID)ctx;
-  if (addr == FAKE_READY) return g_lapic.online;
-  if (addr == FAKE_LAPIC_BASE + REF_LAPIC_ICR_LO) return g_lapic.icr_lo;
-  if (addr == FAKE_LAPIC_BASE + REF_LAPIC_ICR_HI) return g_lapic.icr_hi;
-  if (addr == FAKE_TRAMPOLINE) return g_lapic.trampoline;
+  (VOID) ctx;
+  if (addr == FAKE_READY)
+    return g_lapic.online;
+  if (addr == FAKE_LAPIC_BASE + REF_LAPIC_ICR_LO)
+    return g_lapic.icr_lo;
+  if (addr == FAKE_LAPIC_BASE + REF_LAPIC_ICR_HI)
+    return g_lapic.icr_hi;
+  if (addr == FAKE_TRAMPOLINE)
+    return g_lapic.trampoline;
   return 0u;
 }
 
 static VOID lapic_mmio_write(UINT64 addr, UINT32 value, VOID *ctx) {
-  (VOID)ctx;
+  (VOID) ctx;
   if (addr == FAKE_LAPIC_BASE + REF_LAPIC_ICR_LO) {
     g_lapic.icr_lo = value & ~REF_LAPIC_BUSY;
-    if ((value & 0x700u) == REF_LAPIC_DELIV_INIT) g_lapic.init_count++;
+    if ((value & 0x700u) == REF_LAPIC_DELIV_INIT)
+      g_lapic.init_count++;
     if ((value & 0x700u) == REF_LAPIC_DELIV_SIPI) {
       g_lapic.sipi_count++;
       /* The AP answers by publishing its readiness bit. */
@@ -179,20 +200,24 @@ static VOID lapic_mmio_write(UINT64 addr, UINT32 value, VOID *ctx) {
     g_lapic.online = value;
     return;
   }
-  if (addr == FAKE_TRAMPOLINE) g_lapic.trampoline = value;
+  if (addr == FAKE_TRAMPOLINE)
+    g_lapic.trampoline = value;
 }
 
-static VOID no_delay(UINT32 us, VOID *ctx) { (VOID)us; (VOID)ctx; }
+static VOID no_delay(UINT32 us, VOID *ctx) {
+  (VOID) us;
+  (VOID) ctx;
+}
 
 static int test_smp(void) {
-  ref_io_t io = {0};
+  ref_io_t     io = {0};
   ref_smp_ap_t smp;
-  UINT32 ids[3] = {0u, 2u, 4u};
+  UINT32       ids[3] = {0u, 2u, 4u};
 
   memset(&g_lapic, 0, sizeof(g_lapic));
-  io.mmio_read32 = lapic_mmio_read;
+  io.mmio_read32  = lapic_mmio_read;
   io.mmio_write32 = lapic_mmio_write;
-  io.delay_us = no_delay;
+  io.delay_us     = no_delay;
 
   ref_smp_init(&smp, &io, FAKE_LAPIC_BASE, FAKE_TRAMPOLINE, FAKE_READY);
   CHECK(ref_smp_prepare(&smp, ids, 3u, 0x40000u) == REF_OK);
@@ -214,20 +239,20 @@ static int test_smp(void) {
 /* --------------------------------------------------------------- buddy PMM */
 
 static int test_pmm(void) {
-  ref_pmm_t pmm;
+  ref_pmm_t     pmm;
   ref_pmm_map_t map = {0};
-  static UINT8 meta[128];
+  static UINT8  meta[128];
   static UINT64 links[128];
-  UINT64 a = 0, b = 0, c = 0;
-  UINT64 before;
+  UINT64        a = 0, b = 0, c = 0;
+  UINT64        before;
 
-  map.count = 2u;
-  map.ranges[0].base = 0x100000ULL;
-  map.ranges[0].pages = 64u;   /* 256 KiB usable */
-  map.ranges[0].type = REF_PMM_EFI_CONVENTIONAL;
-  map.ranges[1].base = 0x0ULL;
-  map.ranges[1].pages = 4u;    /* firmware area, not usable */
-  map.ranges[1].type = REF_PMM_EFI_RESERVED;
+  map.count           = 2u;
+  map.ranges[0].base  = 0x100000ULL;
+  map.ranges[0].pages = 64u; /* 256 KiB usable */
+  map.ranges[0].type  = REF_PMM_EFI_CONVENTIONAL;
+  map.ranges[1].base  = 0x0ULL;
+  map.ranges[1].pages = 4u; /* firmware area, not usable */
+  map.ranges[1].type  = REF_PMM_EFI_RESERVED;
 
   CHECK(ref_pmm_init(&pmm, 0x100000ULL, 64u, meta, links, &map) == REF_OK);
   before = ref_pmm_free_pages(&pmm);
@@ -254,7 +279,8 @@ static int test_pmm(void) {
 }
 
 int main(void) {
-  if (test_madt() || test_smp() || test_pmm()) return 1;
+  if (test_madt() || test_smp() || test_pmm())
+    return 1;
   printf("cpu-memory: all reference tests passed\n");
   return 0;
 }

@@ -9,18 +9,18 @@
 #include "nd_input.h"
 
 #define REF_KBD_LED_SCROLL 0x01u
-#define REF_KBD_LED_NUM    0x02u
-#define REF_KBD_LED_CAPS   0x04u
+#define REF_KBD_LED_NUM 0x02u
+#define REF_KBD_LED_CAPS 0x04u
 
 typedef struct {
   ref_ps2_ctrl_t *ctrl;
-  UINT8  mods;
-  UINT8  leds;
-  UINT8  prefix;
-  UINT8  prev;
-  UINT8  pause_bytes;
-  UINT32 key_ticks;
-  BOOLEAN break_next;
+  UINT8           mods;
+  UINT8           leds;
+  UINT8           prefix;
+  UINT8           prev;
+  UINT8           pause_bytes;
+  UINT32          key_ticks;
+  BOOLEAN         break_next;
 } ref_ps2_kbd_t;
 
 VOID ref_ps2_kbd_init(ref_ps2_kbd_t *k, ref_ps2_ctrl_t *ctrl);

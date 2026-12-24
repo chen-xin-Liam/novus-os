@@ -47,18 +47,17 @@ static const ref_key_map_t ref_kbd_map[] = {
   REF_PRINT(0x32u, 'm', 'M'), REF_PRINT(0x33u, ',', '<'),
   REF_PRINT(0x34u, '.', '>'), REF_PRINT(0x35u, '/', '?'),
   REF_PRINT(0x37u, '*', '*'), REF_PRINT(0x39u, ' ', ' '),
-  REF_SPECIAL(0x3Bu, ND_KEY_F1),  REF_SPECIAL(0x3Cu, ND_KEY_F2),
-  REF_SPECIAL(0x3Du, ND_KEY_F3),  REF_SPECIAL(0x3Eu, ND_KEY_F4),
-  REF_SPECIAL(0x3Fu, ND_KEY_F5),  REF_SPECIAL(0x40u, ND_KEY_F6),
-  REF_SPECIAL(0x41u, ND_KEY_F7),  REF_SPECIAL(0x42u, ND_KEY_F8),
-  REF_SPECIAL(0x43u, ND_KEY_F9),  REF_SPECIAL(0x44u, ND_KEY_F10),
+  REF_SPECIAL(0x3Bu, ND_KEY_F1), REF_SPECIAL(0x3Cu, ND_KEY_F2),
+  REF_SPECIAL(0x3Du, ND_KEY_F3), REF_SPECIAL(0x3Eu, ND_KEY_F4),
+  REF_SPECIAL(0x3Fu, ND_KEY_F5), REF_SPECIAL(0x40u, ND_KEY_F6),
+  REF_SPECIAL(0x41u, ND_KEY_F7), REF_SPECIAL(0x42u, ND_KEY_F8),
+  REF_SPECIAL(0x43u, ND_KEY_F9), REF_SPECIAL(0x44u, ND_KEY_F10),
   REF_SPECIAL(0x57u, ND_KEY_F11), REF_SPECIAL(0x58u, ND_KEY_F12),
   REF_SPECIAL(0x47u, ND_KEY_HOME), REF_SPECIAL(0x48u, ND_KEY_UP),
   REF_SPECIAL(0x49u, ND_KEY_PGUP), REF_SPECIAL(0x4Bu, ND_KEY_LEFT),
   REF_SPECIAL(0x4Du, ND_KEY_RIGHT), REF_SPECIAL(0x4Fu, ND_KEY_END),
   REF_SPECIAL(0x50u, ND_KEY_DOWN), REF_SPECIAL(0x51u, ND_KEY_PGDN),
-  REF_SPECIAL(0x52u, ND_KEY_HOME), REF_SPECIAL(0x53u, ND_KEY_DELETE)
-};
+  REF_SPECIAL(0x52u, ND_KEY_HOME), REF_SPECIAL(0x53u, ND_KEY_DELETE)};
 
 static const ref_key_map_t ref_kbd_ext_map[] = {
   REF_SPECIAL(0x1Cu, ND_KEY_ENTER),
@@ -67,18 +66,19 @@ static const ref_key_map_t ref_kbd_ext_map[] = {
   REF_SPECIAL(0x4Du, ND_KEY_RIGHT), REF_SPECIAL(0x4Fu, ND_KEY_END),
   REF_SPECIAL(0x50u, ND_KEY_DOWN), REF_SPECIAL(0x51u, ND_KEY_PGDN),
   REF_SPECIAL(0x52u, ND_KEY_HOME), REF_SPECIAL(0x53u, ND_KEY_DELETE),
-  REF_SPECIAL(0x5Bu, ND_KEY_HOME), REF_SPECIAL(0x5Cu, ND_KEY_END)
-};
+  REF_SPECIAL(0x5Bu, ND_KEY_HOME), REF_SPECIAL(0x5Cu, ND_KEY_END)};
 
 VOID ref_ps2_kbd_init(ref_ps2_kbd_t *k, ref_ps2_ctrl_t *ctrl) {
-  if (!k) return;
-  *k = (ref_ps2_kbd_t){0};
+  if (!k)
+    return;
+  *k      = (ref_ps2_kbd_t){0};
   k->ctrl = ctrl;
   k->leds = 0;
 }
 
 ref_status_t ref_ps2_kbd_sync_leds(ref_ps2_kbd_t *k) {
-  if (!k || !k->ctrl) return REF_ERR_INVAL;
+  if (!k || !k->ctrl)
+    return REF_ERR_INVAL;
   return ref_ps2_send_kbd(k->ctrl, REF_PS2_KBD_SET_LEDS);
 }
 
@@ -86,10 +86,12 @@ static UINT32 lookup(const ref_key_map_t *table, UINT32 count, UINT8 code,
                      UINT8 mods, BOOLEAN caps) {
   UINT32 i;
   for (i = 0; i < count; ++i) {
-    if (table[i].code != code) continue;
+    if (table[i].code != code)
+      continue;
     if (table[i].plain >= 'a' && table[i].plain <= 'z') {
       BOOLEAN upper = (mods & ND_MOD_SHIFT) != 0u;
-      if (caps) upper = !upper;
+      if (caps)
+        upper = !upper;
       return upper ? table[i].shifted : table[i].plain;
     }
     return (mods & ND_MOD_SHIFT) ? table[i].shifted : table[i].plain;
@@ -98,28 +100,29 @@ static UINT32 lookup(const ref_key_map_t *table, UINT32 count, UINT8 code,
 }
 
 BOOLEAN ref_ps2_kbd_poll(ref_ps2_kbd_t *k, nd_event_t *out) {
-  UINT8 byte;
+  UINT8   byte;
   BOOLEAN make;
-  UINT32 key;
+  UINT32  key;
 
-  if (!k || !k->ctrl || !out) return FALSE;
+  if (!k || !k->ctrl || !out)
+    return FALSE;
   while (ref_ps2_pop_kbd(k->ctrl, &byte)) {
     if (byte == 0xE0u) {
       k->prefix = 0xE0u;
       continue;
     }
     if (byte == 0xE1u) {
-      k->prefix = 0xE1u;
+      k->prefix      = 0xE1u;
       k->pause_bytes = 0;
       continue;
     }
     if (k->prefix == 0xE1u) {
       /* Pause arrives as E1 1D 45 (make) with no break sequence. */
       if (++k->pause_bytes >= 2u) {
-        k->prefix = 0;
-        out->type = ND_EV_KEY;
-        out->key = ND_KEY_F11;
-        out->mods = k->mods;
+        k->prefix   = 0;
+        out->type   = ND_EV_KEY;
+        out->key    = ND_KEY_F11;
+        out->mods   = k->mods;
         out->button = 0;
         out->x = out->y = out->dx = out->dy = 0;
         k->key_ticks++;
@@ -131,55 +134,82 @@ BOOLEAN ref_ps2_kbd_poll(ref_ps2_kbd_t *k, nd_event_t *out) {
       k->break_next = TRUE;
       continue;
     }
-    make = !k->break_next;
+    make          = !k->break_next;
     k->break_next = FALSE;
 
     if (k->prefix == 0xE0u) {
       k->prefix = 0;
-      if (make && byte == 0x1Du) { k->mods |= ND_MOD_CTRL; continue; }
-      if (make && byte == 0x38u) { k->mods |= ND_MOD_ALT; continue; }
-      if (!make && byte == 0x1Du) { k->mods &= (UINT8)~ND_MOD_CTRL; continue; }
-      if (!make && byte == 0x38u) { k->mods &= (UINT8)~ND_MOD_ALT; continue; }
+      if (make && byte == 0x1Du) {
+        k->mods |= ND_MOD_CTRL;
+        continue;
+      }
+      if (make && byte == 0x38u) {
+        k->mods |= ND_MOD_ALT;
+        continue;
+      }
+      if (!make && byte == 0x1Du) {
+        k->mods &= (UINT8)~ND_MOD_CTRL;
+        continue;
+      }
+      if (!make && byte == 0x38u) {
+        k->mods &= (UINT8)~ND_MOD_ALT;
+        continue;
+      }
       key = lookup(ref_kbd_ext_map,
                    sizeof(ref_kbd_ext_map) / sizeof(ref_kbd_ext_map[0]),
                    byte, k->mods, FALSE);
     } else {
       switch (byte) {
-        case 0x1Du:
-          if (make) k->mods |= ND_MOD_CTRL; else k->mods &= (UINT8)~ND_MOD_CTRL;
-          continue;
-        case 0x2Au:
-          if (make) k->mods |= ND_MOD_SHIFT; else k->mods &= (UINT8)~ND_MOD_SHIFT;
-          continue;
-        case 0x36u:
-          if (make) k->mods |= ND_MOD_SHIFT; else k->mods &= (UINT8)~ND_MOD_SHIFT;
-          continue;
-        case 0x38u:
-          if (make) k->mods |= ND_MOD_ALT; else k->mods &= (UINT8)~ND_MOD_ALT;
-          continue;
-        case 0x3Au:
-          if (make) {
-            k->leds ^= REF_KBD_LED_CAPS;
-            (VOID)ref_ps2_kbd_sync_leds(k);
-          }
-          continue;
-        case 0x45u:
-          if (make) k->leds ^= REF_KBD_LED_NUM;
-          continue;
-        case 0x46u:
-          if (make) k->leds ^= REF_KBD_LED_SCROLL;
-          continue;
-        default:
-          break;
+      case 0x1Du:
+        if (make)
+          k->mods |= ND_MOD_CTRL;
+        else
+          k->mods &= (UINT8)~ND_MOD_CTRL;
+        continue;
+      case 0x2Au:
+        if (make)
+          k->mods |= ND_MOD_SHIFT;
+        else
+          k->mods &= (UINT8)~ND_MOD_SHIFT;
+        continue;
+      case 0x36u:
+        if (make)
+          k->mods |= ND_MOD_SHIFT;
+        else
+          k->mods &= (UINT8)~ND_MOD_SHIFT;
+        continue;
+      case 0x38u:
+        if (make)
+          k->mods |= ND_MOD_ALT;
+        else
+          k->mods &= (UINT8)~ND_MOD_ALT;
+        continue;
+      case 0x3Au:
+        if (make) {
+          k->leds ^= REF_KBD_LED_CAPS;
+          (VOID) ref_ps2_kbd_sync_leds(k);
+        }
+        continue;
+      case 0x45u:
+        if (make)
+          k->leds ^= REF_KBD_LED_NUM;
+        continue;
+      case 0x46u:
+        if (make)
+          k->leds ^= REF_KBD_LED_SCROLL;
+        continue;
+      default:
+        break;
       }
       key = lookup(ref_kbd_map,
                    sizeof(ref_kbd_map) / sizeof(ref_kbd_map[0]),
                    byte, k->mods, (k->leds & REF_KBD_LED_CAPS) != 0u);
     }
-    if (!make || key == 0u) continue;
-    out->type = ND_EV_KEY;
-    out->key = key;
-    out->mods = k->mods;
+    if (!make || key == 0u)
+      continue;
+    out->type   = ND_EV_KEY;
+    out->key    = key;
+    out->mods   = k->mods;
     out->button = 0;
     out->x = out->y = out->dx = out->dy = 0;
     k->key_ticks++;

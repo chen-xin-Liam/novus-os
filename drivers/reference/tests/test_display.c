@@ -7,24 +7,26 @@
 #include "gop_fb.h"
 #include "vga_console.h"
 
-#define CHECK(cond) do { \
-  if (!(cond)) { \
-    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    return 1; \
-  } \
-} while (0)
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      return 1;                                                       \
+    }                                                                 \
+  } while (0)
 
 typedef struct {
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION modes[3];
-  UINT32 current;
-  UINT32 set_calls;
+  UINT32                               current;
+  UINT32                               set_calls;
 } fake_gop_t;
 
 static EFI_STATUS EFIAPI fake_query(EFI_GRAPHICS_OUTPUT_PROTOCOL *this,
                                     UINT32 num, UINTN *size,
                                     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **info) {
   fake_gop_t *f = (fake_gop_t *)this->Blt;
-  if (num >= 3u) return 1;
+  if (num >= 3u)
+    return 1;
   *size = sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION);
   *info = &f->modes[num];
   return 0;
@@ -33,7 +35,8 @@ static EFI_STATUS EFIAPI fake_query(EFI_GRAPHICS_OUTPUT_PROTOCOL *this,
 static EFI_STATUS EFIAPI fake_set(EFI_GRAPHICS_OUTPUT_PROTOCOL *this,
                                   UINT32 num) {
   fake_gop_t *f = (fake_gop_t *)this->Blt;
-  if (num >= 3u) return 1;
+  if (num >= 3u)
+    return 1;
   f->current = num;
   f->set_calls++;
   return 0;
@@ -45,26 +48,31 @@ typedef struct {
 
 static VOID fake_flush(UINT32 x, UINT32 y, UINT32 w, UINT32 h, VOID *ctx) {
   flush_record_t *r = (flush_record_t *)ctx;
-  r->x = x; r->y = y; r->w = w; r->h = h; r->calls++;
+  r->x              = x;
+  r->y              = y;
+  r->w              = w;
+  r->h              = h;
+  r->calls++;
 }
 
-static UINT8 fake_out8_log[64];
+static UINT8  fake_out8_log[64];
 static UINT32 fake_out8_len;
 
 static VOID fake_out8(UINT16 port, UINT8 value, VOID *ctx) {
-  (VOID)port; (VOID)ctx;
+  (VOID) port;
+  (VOID) ctx;
   if (fake_out8_len < sizeof(fake_out8_log)) {
     fake_out8_log[fake_out8_len++] = value;
   }
 }
 
 static int test_surface(void) {
-  UINT8 buf[16u * 8u * 4u];
-  ref_surface_t s;
-  ref_rect_t r = {2u, 1u, 4u, 2u};
-  ref_color_t red = {0x11u, 0x22u, 0x33u, 0xFFu};
-  ref_color_t blue = {0x44u, 0x55u, 0x66u, 0xFFu};
-  static const UINT8 glyph[16] = {0x80u, 0x40u};
+  UINT8              buf[16u * 8u * 4u];
+  ref_surface_t      s;
+  ref_rect_t         r                  = {2u, 1u, 4u, 2u};
+  ref_color_t        red                = {0x11u, 0x22u, 0x33u, 0xFFu};
+  ref_color_t        blue               = {0x44u, 0x55u, 0x66u, 0xFFu};
+  static const UINT8 glyph[16]          = {0x80u, 0x40u};
   static const UINT8 src[16u * 8u * 3u] = {9u, 8u, 7u};
 
   memset(buf, 0, sizeof(buf));
@@ -97,33 +105,33 @@ static int test_surface(void) {
 }
 
 static int test_gop(void) {
-  fake_gop_t f = {0};
+  fake_gop_t                        f    = {0};
   EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE mode = {0};
-  EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {0};
-  UINT8 fb[128u * 48u * 4u];
-  ref_surface_t s;
-  UINT32 picked = 99u;
-  flush_record_t rec = {0};
+  EFI_GRAPHICS_OUTPUT_PROTOCOL      gop  = {0};
+  UINT8                             fb[128u * 48u * 4u];
+  ref_surface_t                     s;
+  UINT32                            picked = 99u;
+  flush_record_t                    rec    = {0};
 
   f.modes[0].HorizontalResolution = 800u;
-  f.modes[0].VerticalResolution = 600u;
-  f.modes[0].PixelFormat = PixelBltOnly;
-  f.modes[0].PixelsPerScanLine = 800u;
+  f.modes[0].VerticalResolution   = 600u;
+  f.modes[0].PixelFormat          = PixelBltOnly;
+  f.modes[0].PixelsPerScanLine    = 800u;
   f.modes[1].HorizontalResolution = 1024u;
-  f.modes[1].VerticalResolution = 768u;
-  f.modes[1].PixelFormat = PixelBlueGreenRedReserved8BitPerColor;
-  f.modes[1].PixelsPerScanLine = 1024u;
+  f.modes[1].VerticalResolution   = 768u;
+  f.modes[1].PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
+  f.modes[1].PixelsPerScanLine    = 1024u;
   f.modes[2].HorizontalResolution = 128u;
-  f.modes[2].VerticalResolution = 48u;
-  f.modes[2].PixelFormat = PixelRedGreenBlueReserved8BitPerColor;
-  f.modes[2].PixelsPerScanLine = 128u;
-  gop.QueryMode = fake_query;
-  gop.SetMode = fake_set;
-  gop.Blt = &f;
-  gop.Mode = &mode;
-  mode.MaxMode = 3u;
-  mode.FrameBufferBase = (UINTN)(UINTN)fb;
-  mode.FrameBufferSize = sizeof(fb);
+  f.modes[2].VerticalResolution   = 48u;
+  f.modes[2].PixelFormat          = PixelRedGreenBlueReserved8BitPerColor;
+  f.modes[2].PixelsPerScanLine    = 128u;
+  gop.QueryMode                   = fake_query;
+  gop.SetMode                     = fake_set;
+  gop.Blt                         = &f;
+  gop.Mode                        = &mode;
+  mode.MaxMode                    = 3u;
+  mode.FrameBufferBase            = (UINTN)(UINTN)fb;
+  mode.FrameBufferSize            = sizeof(fb);
 
   CHECK(ref_gop_pick_mode(&gop, 1024u, 768u, &picked) == REF_OK);
   CHECK(picked == 1u);
@@ -143,11 +151,11 @@ static int test_gop(void) {
 }
 
 static int test_vga_text(void) {
-  UINT16 cells[REF_VGA_COLS * REF_VGA_ROWS];
-  ref_io_t io = {0};
+  UINT16         cells[REF_VGA_COLS * REF_VGA_ROWS];
+  ref_io_t       io = {0};
   ref_vga_text_t v;
-  char line[REF_VGA_COLS + 1u];
-  UINT32 i;
+  char           line[REF_VGA_COLS + 1u];
+  UINT32         i;
 
   memset(cells, 0, sizeof(cells));
   io.out8 = fake_out8;
@@ -161,7 +169,8 @@ static int test_vga_text(void) {
   CHECK(v.x == 5u && v.y == 0u);
   CHECK(fake_out8_len >= 4u); /* CRTC cursor low/high pair */
 
-  for (i = 0; i < REF_VGA_ROWS; ++i) ref_vga_text_putc(&v, '\n');
+  for (i = 0; i < REF_VGA_ROWS; ++i)
+    ref_vga_text_putc(&v, '\n');
   CHECK(v.y == REF_VGA_ROWS - 1u);
   /* First line scrolled away; last line is blank attribute-filled. */
   CHECK(cells[0] == (UINT16)(0x20u | (REF_VGA_FG_WHITE << 8)));
@@ -175,7 +184,8 @@ static int test_vga_text(void) {
 }
 
 int main(void) {
-  if (test_surface() || test_gop() || test_vga_text()) return 1;
+  if (test_surface() || test_gop() || test_vga_text())
+    return 1;
   printf("display: all reference tests passed\n");
   return 0;
 }

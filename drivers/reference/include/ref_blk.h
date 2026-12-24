@@ -16,9 +16,9 @@
 typedef struct ref_blkdev ref_blkdev_t;
 
 struct ref_blkdev {
-  char name[32];
-  UINT64 sectors;
-  UINT32 sector_size;
+  char    name[32];
+  UINT64  sectors;
+  UINT32  sector_size;
   BOOLEAN read_only;
   ref_status_t (*read)(ref_blkdev_t *dev, UINT64 lba, UINT32 count,
                        UINT8 *buf);

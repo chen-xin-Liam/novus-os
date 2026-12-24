@@ -16,12 +16,12 @@
 #define REF_PMM_MAX_REGIONS 128u
 
 #define REF_PMM_EFI_CONVENTIONAL 1u
-#define REF_PMM_EFI_RESERVED     2u
+#define REF_PMM_EFI_RESERVED 2u
 #define REF_PMM_EFI_ACPI_RECLAIM 4u
-#define REF_PMM_EFI_RUNTIME      8u
+#define REF_PMM_EFI_RUNTIME 8u
 
 #define REF_PMM_PAGE_FREE_TAIL 0xFEu
-#define REF_PMM_PAGE_USED      0xFFu
+#define REF_PMM_PAGE_USED 0xFFu
 
 typedef struct {
   UINT64 base;
@@ -36,18 +36,18 @@ typedef struct {
 
 typedef struct {
   ref_pmm_region_t ranges[REF_PMM_MAX_REGIONS];
-  UINT32 count;
+  UINT32           count;
 } ref_pmm_map_t;
 
 typedef struct {
-  UINT64         base;
-  UINT64         page_count;
-  UINT8         *meta;      /* page_count bytes, caller-owned */
-  UINT64        *links;     /* page_count entries, caller-owned */
-  UINT64         free_head[REF_PMM_MAX_ORDER + 1u];
-  UINT32         free_count[REF_PMM_MAX_ORDER + 1u];
-  UINT64         free_pages;
-  UINT32         range_count;
+  UINT64          base;
+  UINT64          page_count;
+  UINT8          *meta;  /* page_count bytes, caller-owned */
+  UINT64         *links; /* page_count entries, caller-owned */
+  UINT64          free_head[REF_PMM_MAX_ORDER + 1u];
+  UINT32          free_count[REF_PMM_MAX_ORDER + 1u];
+  UINT64          free_pages;
+  UINT32          range_count;
   ref_pmm_range_t ranges[REF_PMM_MAX_REGIONS];
 } ref_pmm_t;
 
@@ -56,6 +56,6 @@ ref_status_t ref_pmm_init(ref_pmm_t *pmm, UINT64 base, UINT64 pages,
                           const ref_pmm_map_t *map);
 ref_status_t ref_pmm_alloc(ref_pmm_t *pmm, UINT32 order, UINT64 *out_addr);
 ref_status_t ref_pmm_free(ref_pmm_t *pmm, UINT64 addr, UINT32 order);
-UINT64 ref_pmm_free_pages(const ref_pmm_t *pmm);
+UINT64       ref_pmm_free_pages(const ref_pmm_t *pmm);
 
 #endif /* NOVUS_REF_PMM_BUDDY_H */

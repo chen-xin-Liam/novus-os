@@ -21,14 +21,14 @@
 #define REF_MADT_ENTRY_X2APIC 9u
 
 #define REF_MADT_LAPIC_ENABLED 0x01u
-#define REF_MADT_LAPIC_ONLINE  0x02u
+#define REF_MADT_LAPIC_ONLINE 0x02u
 
 typedef UINT8 (*ref_acpi_read_t)(UINT64 addr, VOID *ctx);
 
 typedef struct {
-  UINT32 acpi_id;
-  UINT32 apic_id;
-  UINT8  flags;
+  UINT32  acpi_id;
+  UINT32  apic_id;
+  UINT8   flags;
   BOOLEAN x2apic;
 } ref_acpi_cpu_t;
 
@@ -39,12 +39,12 @@ typedef struct {
 } ref_acpi_ioapic_t;
 
 typedef struct {
-  UINT64 lapic_base;
-  UINT32 cpu_count;
-  UINT32 ioapic_count;
-  UINT32 irq_overrides;
-  UINT8  boot_apic_id;
-  ref_acpi_cpu_t cpus[REF_ACPI_MAX_CPUS];
+  UINT64            lapic_base;
+  UINT32            cpu_count;
+  UINT32            ioapic_count;
+  UINT32            irq_overrides;
+  UINT8             boot_apic_id;
+  ref_acpi_cpu_t    cpus[REF_ACPI_MAX_CPUS];
   ref_acpi_ioapic_t ioapics[REF_ACPI_MAX_IOAPICS];
 } ref_madt_info_t;
 

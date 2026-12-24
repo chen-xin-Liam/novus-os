@@ -13,14 +13,14 @@
 
 #define REF_VGA_TEXT_BASE 0x000B8000ULL
 #define REF_VGA_CRTC_INDEX 0x3D4u
-#define REF_VGA_CRTC_DATA  0x3D5u
+#define REF_VGA_CRTC_DATA 0x3D5u
 #define REF_VGA_COLS 80u
 #define REF_VGA_ROWS 25u
 
 #define REF_VGA_FG_WHITE 0x07u
-#define REF_VGA_FG_RED   0x0Cu
+#define REF_VGA_FG_RED 0x0Cu
 #define REF_VGA_FG_GREEN 0x0Au
-#define REF_VGA_FG_BLUE  0x09u
+#define REF_VGA_FG_BLUE 0x09u
 
 typedef struct {
   ref_io_t io;

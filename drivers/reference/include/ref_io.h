@@ -18,13 +18,13 @@
 #endif
 
 typedef enum {
-  REF_OK = 0,
-  REF_ERR_NODEV = -1,
-  REF_ERR_IO = -2,
+  REF_OK          = 0,
+  REF_ERR_NODEV   = -1,
+  REF_ERR_IO      = -2,
   REF_ERR_TIMEOUT = -3,
-  REF_ERR_BUSY = -4,
-  REF_ERR_INVAL = -5,
-  REF_ERR_NOMEM = -6
+  REF_ERR_BUSY    = -4,
+  REF_ERR_INVAL   = -5,
+  REF_ERR_NOMEM   = -6
 } ref_status_t;
 
 typedef struct {
@@ -45,7 +45,8 @@ static inline UINT8 ref_in8(const ref_io_t *io, UINT16 port) {
 }
 
 static inline VOID ref_out8(const ref_io_t *io, UINT16 port, UINT8 value) {
-  if (io->out8) io->out8(port, value, io->ctx);
+  if (io->out8)
+    io->out8(port, value, io->ctx);
 }
 
 static inline UINT16 ref_in16(const ref_io_t *io, UINT16 port) {
@@ -53,7 +54,8 @@ static inline UINT16 ref_in16(const ref_io_t *io, UINT16 port) {
 }
 
 static inline VOID ref_out16(const ref_io_t *io, UINT16 port, UINT16 value) {
-  if (io->out16) io->out16(port, value, io->ctx);
+  if (io->out16)
+    io->out16(port, value, io->ctx);
 }
 
 static inline UINT32 ref_in32(const ref_io_t *io, UINT16 port) {
@@ -61,7 +63,8 @@ static inline UINT32 ref_in32(const ref_io_t *io, UINT16 port) {
 }
 
 static inline VOID ref_out32(const ref_io_t *io, UINT16 port, UINT32 value) {
-  if (io->out32) io->out32(port, value, io->ctx);
+  if (io->out32)
+    io->out32(port, value, io->ctx);
 }
 
 static inline UINT32 ref_mmio_read32(const ref_io_t *io, UINT64 addr) {
@@ -70,11 +73,13 @@ static inline UINT32 ref_mmio_read32(const ref_io_t *io, UINT64 addr) {
 
 static inline VOID ref_mmio_write32(const ref_io_t *io, UINT64 addr,
                                     UINT32 value) {
-  if (io->mmio_write32) io->mmio_write32(addr, value, io->ctx);
+  if (io->mmio_write32)
+    io->mmio_write32(addr, value, io->ctx);
 }
 
 static inline VOID ref_delay_us(const ref_io_t *io, UINT32 us) {
-  if (io->delay_us) io->delay_us(us, io->ctx);
+  if (io->delay_us)
+    io->delay_us(us, io->ctx);
 }
 
 #endif /* NOVUS_REF_IO_H */

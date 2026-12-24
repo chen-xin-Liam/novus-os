@@ -29,25 +29,25 @@ typedef struct {
 
 typedef struct {
   ref_hid_field_t fields[REF_HID_MAX_FIELDS];
-  UINT32 field_count;
-  UINT8  report_id;
-  UINT8  kbd_mods;
-  UINT8  kbd_prev[6];
-  UINT8  kbd_pending[6];
-  UINT8  kbd_pending_len;
-  UINT8  mouse_buttons;
-  BOOLEAN keyboard;
-  BOOLEAN mouse;
-  BOOLEAN overflow;
+  UINT32          field_count;
+  UINT8           report_id;
+  UINT8           kbd_mods;
+  UINT8           kbd_prev[6];
+  UINT8           kbd_pending[6];
+  UINT8           kbd_pending_len;
+  UINT8           mouse_buttons;
+  BOOLEAN         keyboard;
+  BOOLEAN         mouse;
+  BOOLEAN         overflow;
 } ref_hid_t;
 
 VOID ref_hid_init(ref_hid_t *h);
 /* Parse a HID class report descriptor; original item walker, no table copy. */
 ref_status_t ref_hid_parse_descriptor(ref_hid_t *h, const UINT8 *desc,
                                       UINT32 length);
-BOOLEAN ref_hid_keyboard_report(ref_hid_t *h, const UINT8 *report,
-                                UINT32 length, nd_event_t *out);
-BOOLEAN ref_hid_mouse_report(ref_hid_t *h, const UINT8 *report,
-                             UINT32 length, nd_event_t *out);
+BOOLEAN      ref_hid_keyboard_report(ref_hid_t *h, const UINT8 *report,
+                                     UINT32 length, nd_event_t *out);
+BOOLEAN      ref_hid_mouse_report(ref_hid_t *h, const UINT8 *report,
+                                  UINT32 length, nd_event_t *out);
 
 #endif /* NOVUS_REF_HID_BOOT_H */
