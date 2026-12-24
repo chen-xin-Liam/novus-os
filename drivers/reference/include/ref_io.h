@@ -13,6 +13,10 @@
 
 #include "uefi.h"
 
+#ifndef NULL
+#define NULL ((VOID *)0)
+#endif
+
 typedef enum {
   REF_OK = 0,
   REF_ERR_NODEV = -1,
@@ -26,6 +30,8 @@ typedef enum {
 typedef struct {
   UINT8 (*in8)(UINT16 port, VOID *ctx);
   VOID (*out8)(UINT16 port, UINT8 value, VOID *ctx);
+  UINT16 (*in16)(UINT16 port, VOID *ctx);
+  VOID (*out16)(UINT16 port, UINT16 value, VOID *ctx);
   UINT32 (*in32)(UINT16 port, VOID *ctx);
   VOID (*out32)(UINT16 port, UINT32 value, VOID *ctx);
   UINT32 (*mmio_read32)(UINT64 addr, VOID *ctx);
@@ -40,6 +46,14 @@ static inline UINT8 ref_in8(const ref_io_t *io, UINT16 port) {
 
 static inline VOID ref_out8(const ref_io_t *io, UINT16 port, UINT8 value) {
   if (io->out8) io->out8(port, value, io->ctx);
+}
+
+static inline UINT16 ref_in16(const ref_io_t *io, UINT16 port) {
+  return io->in16 ? io->in16(port, io->ctx) : 0xFFFFu;
+}
+
+static inline VOID ref_out16(const ref_io_t *io, UINT16 port, UINT16 value) {
+  if (io->out16) io->out16(port, value, io->ctx);
 }
 
 static inline UINT32 ref_in32(const ref_io_t *io, UINT16 port) {
