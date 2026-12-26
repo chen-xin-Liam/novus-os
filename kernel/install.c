@@ -899,6 +899,12 @@ int  install_disk(UINT8 index, install_disk_t *out) {
 }
 int install_begin(UINT8 index, UINT8 fs) { (void)index; (void)fs; return -1; }
 void install_set_language(UINT8 lang) { (void)lang; }
+void install_set_terms_accepted(UINT8 accepted) { (void)accepted; }
+int install_set_plan(const install_part_t *parts, UINT32 count) {
+  (void)parts;
+  (void)count;
+  return -1;
+}
 int install_step(install_progress_t *out) { (void)out; return -1; }
 int install_progress(install_progress_t *out) { (void)out; return -1; }
 int install_abort(void) { return -1; }
