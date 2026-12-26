@@ -29,6 +29,9 @@ for h in "${headers[@]}"; do
 done
 
 # Every driver translation unit must be in the kernel's pinned source list.
+# drivers/reference/ is deliberately excluded: it is a standalone reference
+# implementation (see drivers/reference/README.md) that is never linked into
+# the image and is gated by its own host unit tests instead.
 missing_src=0
 while IFS= read -r src; do
   if ! grep -Fq "$src" Makefile; then

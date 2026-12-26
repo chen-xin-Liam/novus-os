@@ -1,0 +1,42 @@
+name: Bug 报告
+description: 报告 Novus OS 的功能缺陷、崩溃或回归
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请确认版本（`VERSION` / `nsh version`）与构建哈希（`out/RELEASE`），
+        并附可复现步骤与串口日志；不要上传含个人凭据的日志。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 现象与预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: "1. 启动 ... 2. 执行 ... 3. 观察 ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本与构建哈希
+      placeholder: "1.6.0 / <commit sha>"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 运行环境
+      options: ["QEMU + OVMF", "实体机 UEFI", "宿主自检 / CI"]
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 串口日志或宿主回归输出
+      render: text

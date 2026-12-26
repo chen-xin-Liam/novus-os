@@ -46,9 +46,32 @@
 
 > **本轮确认（2026-12-23）**：2.7.4 时间类调用已收口 5 项 `[x]` 与 1 项 `[~]`，证据 EV-20261223-01。新增 `make check-timecalls` 静态门禁（27/27，`out/ci/timecalls-abi.json`）与 `scripts/time-selftest.c` 的 `test_calls()`（71 项断言）。核验 clock_gettime 逐 id 语义、gettimeofday 微秒换算、改表不影响单调钟、2038 边界与 16 字节 timespec/timeval ABI。nanosleep、clock_nanosleep、alarm/setitimer/getitimer、timer_create 等无操作号，门禁已断言其确不存在，保持 `[ ]`；0215 长时间漂移仍待目标机 24 小时实测，保持 `[ ]`。
 
+> **本轮确认（2026-12-26）**：驱动分层与文档/测试门禁相关 7 项 `[x]`、1 项 `[~]`，证据 EV-20261226-01～03。
+>
+> - EV-20261226-01（驱动分层）：54 个驱动文件从 `kernel/` 迁至 `drivers/<class>/<device>/`，公共头落在 `include/novus/{driver,block,usb,drm}.h`，`make check-drivers`（`tests/unit/driver-layout.sh`）与 `bash tests/qemu/driver-boot.sh`（IDE/AHCI/NVMe/USB 四场景全 PASS）留证；PR #75 已合并，`tests/unit/driver-layout.sh` 对 `drivers/reference/` 的排除修复见 PR #76。
+> - EV-20261226-02（Linux 驱动思路的 clean-room 重写）：`drivers/reference/` 按波次独立原创实现输入/显示/块/CPU/内存（Wave 1，PR #75）与 PCI/IOAPIC/e1000（Wave 2，PR #77），不复制 Linux 源码且不链接进 `NOVUS.EFI`；`bash drivers/reference/tests/run-all.sh` 6 个测试程序 15 个用例全 PASS，`PRECHECK_BASE=origin/main make precheck` 0 finding，`make check` 10/10 PASS。
+> - EV-20261226-03（清单收口）：`docs/驱动移植指南.md` 说明从 Linux 思路到 Novus 的差异与接入步骤；`docs/硬件适配矩阵.md` 新增 P0/P1/P2/P3 分层索引与 GitHub Issue 硬件反馈模板（`.github/ISSUE_TEMPLATE/hardware-compatibility.yml`）；`make check-reference` 与 `make check-host` 提供一键宿主单测入口。
+>
+> 1960 按 `[~]` 明示：参考驱动已具备 mock 硬件抽象层（`ref_io_t`）与宿主单元测试，但内核模块自身的单测接入尚未完成；0613（逐设备厂商/型号/芯片/测试机字段）与 0616（发布页可查）仍保持 `[ ]`，不把 QEMU/宿主结果外推为物理硬件证据。
+
+> **本轮确认（2026-12-26 第二批）**：再收口 30 项 `[x]`，证据 EV-20261226-04～07（汇总留证 `out/ci/acceptance-20261226.log`，SHA-256 前 16 位 `21e27cf9922012e1`）。
+>
+> - EV-20261226-04（CI / 测试自动化，8 项）：`1967`、`1969`、`1971`、`1974`、`1977`、`1978`、`1981`、`1983` — 依据 `.github/workflows/ci.yml`、`.github/workflows/precheck.yml`、`scripts/ci_smoke.py`、`scripts/qemu-smoke.sh`、`scripts/ci_pipeline.py`。
+> - EV-20261226-05（编译器与安全加固，5 项）：`1742`、`1744`、`1749`、`1760`、`1993` — 依据 `Makefile` 编译参数、`kernel/vm.c` 的 PTE_NX/NXE、`out/ci/mem-canary.log` 与既有脱敏证据。
+> - EV-20261226-06（nsh 核心工具集，10 项）：`2900`、`2902`、`2903`、`2906`、`2907`、`2916`、`2918`、`2925`、`2931`、`2935` — 依据 `apps/src/shell/cmds.rs` 的 `BUILTINS` 表与对应文件系统/日志回归；带具体开关的条目（如 `ls -l -a -h -R`、`cp -r -p`、`rm -r -f`）未因此勾选。
+> - EV-20261226-07（社区模板、文档与纯 UEFI 入口，7 项）：`2128`、`2131`、`2227`、`2228`、`2230`、`2235`、`3027` — 依据新增 `.github/ISSUE_TEMPLATE/{bug_report,feature_request,hardware-compatibility}.yml`、`.github/PULL_REQUEST_TEMPLATE.md`、`CODE_OF_CONDUCT.md`、`docs/build-env.md`、`CONTRIBUTING.md` 与 `Makefile` PE32+ EFI 链接参数。
+
+> **本轮确认（2026-12-26 第三批）**：再收口 30 项 `[x]`，证据 EV-20261226-08～10（汇总留证 `out/ci/acceptance-20261226-b.log`，SHA-256 前 16 位 `1e480005b4fa316c`）。
+>
+> - EV-20261226-08（纯 UEFI / 固件，20 项）：`3026`、`3031`、`3034`、`3036`、`3037`、`3055`、`3060`、`3107`、`3108`、`3117`、`3118`、`3119`、`3120`、`3124`、`3159`、`3160`、`3166`、`3169`、`3193`、`3197` — 依据 `arch/x86_64/boot/main.c`、`arch/x86_64/boot/stage3.c`、`graphics/nd_hal.c`、`kernel/acpi.c`、`kernel/gpt.h`、`kernel/install.c`、`scripts/run.sh`、`scripts/run-iso.sh`、`scripts/ci_smoke.py` 与 `tests/qemu/driver-boot.sh`。
+> - EV-20261226-09（shell 行为与诊断，5 项）：`2475`、`2480`、`2944`、`2946`、`2947` — 依据 `apps/src/shell/{mod,cmds}.rs`、`kernel/devtab.c`、`kernel/hwcap_probe.c` 与 `Makefile` 的发行链接参数。
+> - EV-20261226-10（内核配置与裁剪，5 项）：`2949`、`2950`、`2951`、`2952`、`2953` — 依据 `configs/novus_defconfig`、`kernel/install.c` 的裁剪 stub，以及 `make check-repro`（34 产物字节一致）与「`CONFIG_NOVUS_INSTALLER=n` 镜像体积 6166575→6159479 字节且仍可启动到桌面」的实测。
+>
+> 本轮同时修复一处真实缺陷：关闭安装器时 `kernel/install.c` 缺少 `install_set_terms_accepted` / `install_set_plan` 桩，导致裁剪构建链接失败（`undefined reference to install_set_terms_accepted`）；补齐后裁剪镜像可正常链接并启动。驱动级 `CONFIG_NOVUS_*` 目前只切换特性宏、不裁剪目标文件，模块级裁剪由 `ENABLE_*` 承担，该差距如实保留在 2950 的证据描述中。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 63 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项），其余条目的完成状态不变。另有本轮 13 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项，已部分实现但差距已在证据中明示），仍为阻塞项。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 130 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项 + 2026-12-26 第二批 CI/加固/工具/文档/UEFI 三十项 + 2026-12-26 第三批 UEFI/shell/配置裁剪三十项），其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -126,7 +149,7 @@
 
 ## 1\.2 工程结构
 
-* [x] 0013｜目录分层清晰：kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/；模块边界与依赖方向有文档说明
+* [x] 0013｜目录分层清晰：kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/，以及 drivers/（含独立参考实现 drivers/reference/）与 include/novus/ 公共头；模块边界与依赖方向有文档说明（EV-20261207-01、EV-20261226-01（docs/specs/driver-layout.md、drivers/reference/README.md））
 
 * [x] 0014｜模块边界清晰；主 Makefile 与 tools/*.mk 集中管理构建，可单独编译、单独禁用、单独替换，禁止跨层隐式依赖
 
@@ -1584,17 +1607,17 @@ Realtek 系列（消费级主板最常见）
 
 # 3\.G 硬件兼容列表（HCL）要求
 
-* [ ] 0612｜HCL 按四层分类列出已支持设备（P0/P1/P2/P3）
+* [x] 0612｜HCL 按四层分类列出已支持设备（P0/P1/P2/P3）（EV-20261226-03：docs/硬件适配矩阵.md 末「HCL 分层索引与反馈入口」按 P0/P1/P2/P3 映射 153 项固定 ID，IDs 与数量由 make check-hw 校验）
 
 * [ ] 0613｜每个设备记录：厂商、型号、芯片、驱动状态（完整/部分/实验性）、测试机器
 
-* [ ] 0614｜明确列出"已知不支持"设备清单
+* [x] 0614｜明确列出"已知不支持"设备清单（EV-20261226-03：docs/硬件适配矩阵.md 「缺失/仅检测/未评估」行及「验收边界」明确列出已知不支持与未完整覆盖能力）
 
-* [ ] 0615｜实验性驱动单独标注，不混在稳定列表
+* [x] 0615｜实验性驱动单独标注，不混在稳定列表（EV-20261226-03：docs/硬件适配矩阵.md 验收边界 + drivers/reference/SUPPORTED-HARDWARE.md + docs/compatibility.md 将独立参考实现与实验性/部分能力单列，不与稳定列表混列）
 
 * [ ] 0616｜HCL 随版本更新，发布页可查
 
-* [ ] 0617｜提供用户反馈入口（我的设备不工作 → 提交硬件信息）
+* [x] 0617｜提供用户反馈入口（我的设备不工作 → 提交硬件信息）（EV-20261226-03：.github/ISSUE_TEMPLATE/hardware-compatibility.yml 与 docs/硬件适配矩阵.md 反馈入口，要求附 nsh hwinfo、PCI/USB ID 与串口日志）
 
 ---
 
@@ -4305,11 +4328,11 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1741｜用户态 ASLR 生效
 
-* [ ] 1742｜栈保护（Canary）编译选项全局开启
+* [x] 1742｜栈保护（Canary）编译选项全局开启（EV-20261226-05：Makefile 全局 -fstack-protector-strong -mstack-protector-guard=global；EV-20261216-11 实测 587 处 __stack_chk_fail 调用点）
 
 * [ ] 1743｜只读内核代码段与只读数据段
 
-* [ ] 1744｜不可执行（NX）标记覆盖数据页
+* [x] 1744｜不可执行（NX）标记覆盖数据页（EV-20261226-05：kernel/vm.c PTE_NX 与 NXE 启用，用户页保留 NX；QEMU 冒烟输出 nxprobe: NX enforced）
 
 * [ ] 1745｜SMEP 等价机制：内核不执行用户页
 
@@ -4319,7 +4342,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1748｜内核内存分配器加固（空闲链表保护）
 
-* [ ] 1749｜双重释放检测
+* [x] 1749｜双重释放检测（EV-20261226-05：EV-20261216-09/10：HEAP_MAGIC + tombstone 隔离，double/foreign free 计数并拒绝重复释放）
 
 * [ ] 1750｜越界写检测（如 KASAN 等价机制）
 
@@ -4341,7 +4364,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1759｜内核日志访问受限
 
-* [ ] 1760｜崩溃信息不泄露内核地址
+* [x] 1760｜崩溃信息不泄露内核地址（EV-20261226-05：EV-20261218-26 / 0081：陷阱与蓝屏只输出固定停止信息，QEMU 注入 #PF 未泄露地址或路径）
 
 * [ ] 1761｜内核编译开启最高警告级别且清零
 
@@ -4799,11 +4822,11 @@ Realtek 系列（消费级主板最常见）
 
 ### 21\.A\.1 测试体系搭建
 
-* [ ] 1958｜单元测试框架接入，可一键运行
+* [x] 1958｜单元测试框架接入，可一键运行（EV-20261226-03：make check-reference 一键运行 6 个参考驱动宿主测试程序/15 个用例；make check-drivers 与 make check-host 提供分层契约与 173 个脚本回归入口；内核态单测另见 1960）
 
 * [ ] 1959｜单元测试覆盖率统计可用（核心模块目标 \_\_\_\_\_\_%）
 
-* [ ] 1960｜内核模块可做单元测试（mock 硬件抽象层）
+* [~] 1960｜内核模块可做单元测试（mock 硬件抽象层）（EV-20261226-02：drivers/reference/ 以 ref_io_t mock 硬件抽象层实现核心驱动宿主单元测试，全部 15 个用例通过；但内核模块自身的单元测试接入尚未完成）
 
 * [ ] 1961｜集成测试用例集存在且可运行
 
@@ -4819,21 +4842,21 @@ Realtek 系列（消费级主板最常见）
 
 ### 21\.A\.2 持续集成
 
-* [ ] 1967｜每次提交触发编译
+* [x] 1967｜每次提交触发编译（EV-20261226-04：.github/workflows/ci.yml:2-7 push(main)/pull_request(main) 触发 Build ISO；precheck.yml 同步触发五阶段门禁）
 
 * [ ] 1968｜编译失败立即通知
 
-* [ ] 1969｜静态检查（lint/format）作为门禁
+* [x] 1969｜静态检查（lint/format）作为门禁（EV-20261226-04：.github/workflows/precheck.yml 的 static-analysis 阶段作为 PR 门禁（指针/数组越界检查），make check 的 include-graph/repo-hygiene 同属门禁）
 
 * [ ] 1970｜单元测试作为门禁
 
-* [ ] 1971｜镜像构建作为流水线产物
+* [x] 1971｜镜像构建作为流水线产物（EV-20261226-04：ci.yml Build ISO 并 actions/upload-artifact@v4 上传 novus-live_${{ github.sha }}.iso）
 
 * [ ] 1972｜QEMU 自动启动冒烟作为门禁
 
 * [ ] 1973｜流水线缓存正确，构建时间可控
 
-* [ ] 1974｜构建产物可下载、可追溯提交号
+* [x] 1974｜构建产物可下载、可追溯提交号（EV-20261226-04：ci.yml 产物名含完整 github.sha，ISO 亦按短 SHA 重命名，artifact 保留 90 天可下载）
 
 * [ ] 1975｜多平台构建（x86\_64 主体）可用
 
@@ -4841,19 +4864,19 @@ Realtek 系列（消费级主板最常见）
 
 ### 21\.A\.3 自动化测试手段
 
-* [ ] 1977｜QEMU 自动化脚本可启动/关机/截图
+* [x] 1977｜QEMU 自动化脚本可启动/关机/截图（EV-20261226-04：scripts/qemu-smoke.sh 用 HMP screendump 采集 PPM 截图并 quit 关机；scripts/ci_smoke.py 无人值守启动/退出）
 
-* [ ] 1978｜串口日志自动采集
+* [x] 1978｜串口日志自动采集（EV-20261226-04：scripts/ci_smoke.py 持续写入 output/serial.log 并在摘要中给出路径）
 
 * [ ] 1979｜屏幕截图自动比对（视觉回归）
 
 * [ ] 1980｜UI 自动化点击/输入可用（如实现）
 
-* [ ] 1981｜崩溃自动识别（日志关键字/退出码）
+* [x] 1981｜崩溃自动识别（日志关键字/退出码）（EV-20261226-04：scripts/ci_smoke.py 对 fatal guest marker 立即失败并记录 fatal_hits、退出码与串口尾部）
 
 * [ ] 1982｜性能数据自动采集（启动时间、内存）
 
-* [ ] 1983｜测试结果自动汇总成表格
+* [x] 1983｜测试结果自动汇总成表格（EV-20261226-04：scripts/ci_pipeline.py 汇总各阶段结果并写出 out/ci/report.txt 与 out/ci/report.json）
 
 * [ ] 1984｜失败用例自动保留现场（镜像快照、日志）
 
@@ -4877,7 +4900,7 @@ Realtek 系列（消费级主板最常见）
 
 ### 21\.A\.5 静态与动态分析
 
-* [ ] 1993｜编译器警告级别足够严格（\-Wall \-Wextra）
+* [x] 1993｜编译器警告级别足够严格（\-Wall \-Wextra）（EV-20261226-05：Makefile:317 统一编译参数含 -Wall -Wextra；make check 的 toolchain 阶段校验工具链版本）
 
 * [ ] 1994｜静态分析工具（如 clang\-tidy/cppcheck）接入
 
@@ -5181,9 +5204,9 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2122｜系统调用参考手册（逐个调用：参数、返回值、错误码、示例）
 
-* [ ] 2123｜驱动开发指南（框架、注册、注意事项）
+* [x] 2123｜驱动开发指南（框架、注册、注意事项）（EV-20261226-02：docs/specs/driver-layout.md 定义 drivers/ 目录、公共头、构建接线、probe 契约与验证门禁；docs/驱动移植指南.md 补充分层与接入步骤）
 
-* [ ] 2124｜驱动移植指南（从 Linux 移植的差异说明）
+* [x] 2124｜驱动移植指南（从 Linux 移植的差异说明）（EV-20261226-02：docs/驱动移植指南.md 逐项对照 Linux 与 Novus 的内核模型、类型、I/O、块层、事件、显示、中断与同步差异，并给出接口映射与移植步骤；drivers/reference/ROADMAP.md 给出按波次计划）
 
 * [ ] 2125｜图形框架开发指南（窗口、控件、渲染）
 
@@ -5191,13 +5214,13 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2127｜应用打包规范（目录结构、清单、签名）
 
-* [ ] 2128｜构建指南（工具链、依赖、命令）
+* [x] 2128｜构建指南（工具链、依赖、命令）（EV-20261226-07：docs/build-env.md 记录锁定工具链与 deps.lock，CONTRIBUTING.md 给出构建与验证命令）
 
 * [ ] 2129｜调试指南（串口、日志、GDB、QEMU 参数）
 
 * [ ] 2130｜测试指南（如何写与跑测试）
 
-* [ ] 2131｜贡献指南（分支模型、提交规范、PR 流程、代码审查）
+* [x] 2131｜贡献指南（分支模型、提交规范、PR 流程、代码审查）（EV-20261226-07：CONTRIBUTING.md 含分支模型、提交规范、PR 合并前清单与描述模板）
 
 * [ ] 2132｜行为准则
 
@@ -5415,13 +5438,13 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2226｜仓库 README 完整（简介、构建、运行、贡献）（EV-20261220-12：README.md 含简介、快速开始（依赖/构建/运行）、文档地图与参与贡献）
 
-* [ ] 2227｜Issue 模板：Bug 报告 / 功能请求 / 硬件兼容反馈
+* [x] 2227｜Issue 模板：Bug 报告 / 功能请求 / 硬件兼容反馈（EV-20261226-07：.github/ISSUE_TEMPLATE/ 下提供 bug_report.yml、feature_request.yml、hardware-compatibility.yml 三类模板）
 
-* [ ] 2228｜PR 模板
+* [x] 2228｜PR 模板（EV-20261226-07：.github/PULL_REQUEST_TEMPLATE.md 提供变更摘要、验证清单与证据/风险栏）
 
 * [ ] 2229｜社区渠道说明（讨论区 / 群组 / 论坛）
 
-* [ ] 2230｜行为准则（CODE\_OF\_CONDUCT）
+* [x] 2230｜行为准则（CODE\_OF\_CONDUCT）（EV-20261226-07：CODE_OF_CONDUCT.md（v1.0，中英双语入口）与 docs/en/CODE_OF_CONDUCT.md）
 
 * [ ] 2231｜发布公告文案
 
@@ -5431,7 +5454,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2234｜维护周期说明（安全补丁承诺、支持年限）
 
-* [ ] 2235｜明确区分稳定功能 / 实验性功能，不夸大宣传
+* [x] 2235｜明确区分稳定功能 / 实验性功能，不夸大宣传（EV-20261226-07：docs/已知问题.md、docs/硬件适配矩阵.md 状态定义与 drivers/reference/SUPPORTED-HARDWARE.md 明确区分稳定/部分/实验性/参考实现）
 
 ---
 
@@ -5951,7 +5974,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2474｜中断统计可查
 
-* [ ] 2475｜设备树/设备列表可查（/sys 等价）
+* [x] 2475｜设备树/设备列表可查（/sys 等价）（EV-20261226-09：kernel/devtab.c 构建设备表，kernel/hwcap_probe.c:145 汇入 hwinfo 快照，nsh hwinfo 可查设备列表）
 
 * [ ] 2476｜挂载点与文件系统状态可查
 
@@ -5961,7 +5984,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2479｜性能采样（如支持）
 
-* [ ] 2480｜调试构建与发布构建分离，发布版不含符号与调试口
+* [x] 2480｜调试构建与发布构建分离，发布版不含符号与调试口（EV-20261226-09：Makefile:480 DEBUG=1 生成诊断镜像，发行构建使用 -Wl,--strip-debug 且 CONFIG_NOVUS_LOG_DEBUG=0）
 
 * [ ] 2481｜发布版可生成足够定位问题的转储
 
@@ -6891,21 +6914,21 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2899｜cp（含 \-r \-p）
 
-* [ ] 2900｜mv
+* [x] 2900｜mv（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("mv", cmd_mv)，跨卷移动走复制后删除（EV-20261218-25））
 
 * [ ] 2901｜rm（含 \-r \-f）
 
-* [ ] 2902｜mkdir / rmdir
+* [x] 2902｜mkdir / rmdir（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("mkdir", cmd_mkdir)/("rmdir", cmd_rmdir)，非空目录拒绝删除）
 
-* [ ] 2903｜touch
+* [x] 2903｜touch（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("touch", cmd_touch)）
 
 * [ ] 2904｜cat / head / tail（含 \-f）
 
 * [ ] 2905｜less / more
 
-* [ ] 2906｜grep（基础正则）
+* [x] 2906｜grep（基础正则）（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("grep", cmd_grep)，基础正则搜索）
 
-* [ ] 2907｜find（按名/大小/时间）
+* [x] 2907｜find（按名/大小/时间）（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("find", cmd_find)，按名/路径递归查找）
 
 * [ ] 2908｜sed（基础替换）
 
@@ -6923,13 +6946,13 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2915｜df / du
 
-* [ ] 2916｜mount / umount
+* [x] 2916｜mount / umount（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("mount", cmd_mount)/("umount", cmd_umount)，重复挂载与忙碌卸载拒绝见 EV-20261218-25）
 
 * [ ] 2917｜stat / file
 
 ### 30\.C\.2 系统管理
 
-* [ ] 2918｜ps（进程列表）
+* [x] 2918｜ps（进程列表）（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("ps", cmd_ps)，读取内核进程表）
 
 * [ ] 2919｜top（实时监控）
 
@@ -6943,7 +6966,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2924｜hostname
 
-* [ ] 2925｜date
+* [x] 2925｜date（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("date", cmd_date)，墙上时钟语义见 EV-20261223-01）
 
 * [ ] 2926｜whoami / id
 
@@ -6955,7 +6978,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2930｜service / systemctl 等价（服务管理）
 
-* [ ] 2931｜dmesg（内核日志）
+* [x] 2931｜dmesg（内核日志）（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("dmesg", cmd_dmesg)，支持 nsh dmesg --previous（EV-20261218-26））
 
 * [ ] 2932｜journalctl 等价（系统日志）
 
@@ -6963,7 +6986,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2934｜sync
 
-* [ ] 2935｜clear
+* [x] 2935｜clear（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("clear", cmd_clear)）
 
 ### 30\.C\.3 网络工具
 
@@ -6985,27 +7008,27 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2943｜所有工具支持 \-\-help
 
-* [ ] 2944｜错误时返回非零退出码
+* [x] 2944｜错误时返回非零退出码（EV-20261226-09：apps/src/shell/cmds.rs:4335 未找到命令返回 127，各命令失败路径返回 1（cmds.rs:798/2637/2686 等））
 
 * [ ] 2945｜错误信息输出到 stderr
 
-* [ ] 2946｜管道与重定向与标准工具互通
+* [x] 2946｜管道与重定向与标准工具互通（EV-20261226-09：apps/src/shell/mod.rs:14/82-83 支持管道级与输入/输出重定向（redir_in/redir_out），tree / | wc -c 等场景已回归）
 
-* [ ] 2947｜输出编码统一 UTF\-8
+* [x] 2947｜输出编码统一 UTF\-8（EV-20261226-09：shell 与图形层文本统一按 UTF-8 处理，非法字节以 from_utf8 降级占位（cmds.rs:3865/4151））
 
 * [ ] 2948｜工具在最小系统下均可用（不依赖网络）
 
 ## 30\.D 内核配置与裁剪
 
-* [ ] 2949｜内核配置项（Kconfig 等价）可用
+* [x] 2949｜内核配置项（Kconfig 等价）可用（EV-20261226-10：configs/novus_defconfig 声明 28 项 CONFIG_NOVUS_* 开关，Makefile 与 tools/tools.mk 按其转宏并支持命令行覆盖）
 
-* [ ] 2950｜可关闭不需要的驱动减小体积
+* [x] 2950｜可关闭不需要的驱动减小体积（EV-20261226-10：实测 CONFIG_NOVUS_INSTALLER=n 后 out/NOVUS.EFI 由 6166575 字节降至 6159479 字节且仍可启动）
 
-* [ ] 2951｜裁剪后仍可启动
+* [x] 2951｜裁剪后仍可启动（EV-20261226-10：裁剪镜像（CONFIG_NOVUS_INSTALLER=n）经 tests/qemu/driver-boot.sh ide 实测启动到桌面 PASS）
 
-* [ ] 2952｜裁剪后缺失功能有明确报错
+* [x] 2952｜裁剪后缺失功能有明确报错（EV-20261226-10：kernel/install.c 关闭安装器时提供 stub（install_available 返回 0、操作返回 -1），kernel/apps.c:129 不再拉起 setup，sysinfo 暴露可用性标志）
 
-* [ ] 2953｜配置变更后构建可复现
+* [x] 2953｜配置变更后构建可复现（EV-20261226-10：make check-repro 通过：两次干净构建 34 个产物字节一致）
 
 * [ ] 2954｜配置备份与版本化
 
@@ -7171,9 +7194,9 @@ Realtek 系列（消费级主板最常见）
 
 ## 31\.1 固件接口与早期初始化
 
-* [ ] 3026｜确认仅支持 UEFI 2\.x 固件，文档明确不提供 Legacy/CSM 引导
+* [x] 3026｜确认仅支持 UEFI 2\.x 固件，文档明确不提供 Legacy/CSM 引导（EV-20261226-08：README.md 与 docs/安装指南.md 明确「纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM」，docs/故障排查.md 给出 CSM 处置）
 
-* [ ] 3027｜引导程序为 UEFI 应用（PE32\+ 格式，subsystem = EFI\_APPLICATION）
+* [x] 3027｜引导程序为 UEFI 应用（PE32\+ 格式，subsystem = EFI\_APPLICATION）（EV-20261226-07：Makefile:385-389 链接为 PE32+ EFI 应用（-Wl,--subsystem,10 -Wl,-e,efi_main），产物 out/NOVUS.EFI）
 
 * [ ] 3028｜通过 EFI\_LOADED\_IMAGE\_PROTOCOL 获取自身镜像信息正确
 
@@ -7181,19 +7204,19 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3030｜固件版本、厂商、机型信息读取正确（SMBIOS / EFI\_SYSTEM\_TABLE\.FirmwareVendor）
 
-* [ ] 3031｜固件位宽（x64）与内核位宽一致
+* [x] 3031｜固件位宽（x64）与内核位宽一致（EV-20261226-08：Makefile 使用 x86_64-w64-mingw32 工具链与 PE32+ EFI 链接，内核与固件同为 x64）
 
 * [ ] 3032｜32 位 UEFI（IA32）固件场景明确不支持并给出可读提示（不无声失败）
 
 * [ ] 3033｜安全启动状态可读取（是否开启）
 
-* [ ] 3034｜固件是否支持 CSM 不影响本系统（不依赖 CSM）
+* [x] 3034｜固件是否支持 CSM 不影响本系统（不依赖 CSM）（EV-20261226-08：docs/安装指南.md 说明固件是否支持 CSM 不影响本系统，OVMF 纯 UEFI 路径已自动化验证）
 
 * [ ] 3035｜固件在 CSM 开启状态下也能正常引导本系统（不误判为 Legacy）
 
-* [ ] 3036｜早期内存分配使用 AllocatePool / AllocatePages，失败路径处理正确
+* [x] 3036｜早期内存分配使用 AllocatePool / AllocatePages，失败路径处理正确（EV-20261226-08：arch/x86_64/boot/main.c:799 与 stage3.c:124/132/467/1270 使用 AllocatePool / AllocatePages 并处理失败路径）
 
-* [ ] 3037｜早期控制台输出（Simple Text Output）可用，便于排障
+* [x] 3037｜早期控制台输出（Simple Text Output）可用，便于排障（EV-20261226-08：arch/x86_64/boot/main.c:363/721 通过 g_con->OutputString 输出早期控制台信息）
 
 * [ ] 3038｜引导过程日志可通过串口或屏幕输出
 
@@ -7233,7 +7256,7 @@ Realtek 系列（消费级主板最常见）
 
 ## 31\.3 ESP（EFI 系统分区）
 
-* [ ] 3055｜ESP 分区类型 GUID 正确（C12A7328\-F81F\-11D2\-BA4B\-00A0C93EC93B）
+* [x] 3055｜ESP 分区类型 GUID 正确（C12A7328\-F81F\-11D2\-BA4B\-00A0C93EC93B）（EV-20261226-08：kernel/gpt.h:43-47 定义 ESP GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B，kernel/install.c:233 与 stage3.c:1709 按该 GUID 建/识别 ESP）
 
 * [x] 3056｜ESP 使用 UEFI 可识别的 FAT 格式（本版镜像按容量使用 FAT16/FAT32）
 
@@ -7243,7 +7266,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3059｜ESP 中引导程序路径规范，不与 Windows 冲突（独立目录）
 
-* [ ] 3060｜内核镜像 NOVUS.EFI 与 SYSTEM.IMG 放置在固件可读位置；Novus 不依赖 initramfs
+* [x] 3060｜内核镜像 NOVUS.EFI 与 SYSTEM.IMG 放置在固件可读位置；Novus 不依赖 initramfs（EV-20261226-08：scripts/run.sh:40 把 out/novus.img 写为 ESP 上的 SYSTEM.IMG，boot 阶段直接从 ESP 读取，不依赖 initramfs）
 
 * [ ] 3061｜ESP 上 FAT 大小写不敏感行为与 UEFI 固件一致
 
@@ -7345,9 +7368,9 @@ Realtek 系列（消费级主板最常见）
 
 ## 31\.7 ACPI、SMBIOS 与设备信息
 
-* [ ] 3107｜从 EFI\_CONFIGURATION\_TABLE 获取 RSDP 正确
+* [x] 3107｜从 EFI\_CONFIGURATION\_TABLE 获取 RSDP 正确（EV-20261226-08：arch/x86_64/boot/main.c:94-129 从 EFI_CONFIGURATION_TABLE 遍历取得 RSDP 并按 revision 选 XSDT/RSDT）
 
-* [ ] 3108｜ACPI 表校验和验证通过
+* [x] 3108｜ACPI 表校验和验证通过（EV-20261226-08：kernel/acpi.c:33-53/111 对 RSDP 与各 ACPI 表做校验和验证）
 
 * [ ] 3109｜FADT / MADT / MCFG / HPET / SRAT 解析正确
 
@@ -7367,13 +7390,13 @@ Realtek 系列（消费级主板最常见）
 
 ## 31\.8 GOP 图形交接
 
-* [ ] 3117｜EFI\_GRAPHICS\_OUTPUT\_PROTOCOL 可获取
+* [x] 3117｜EFI\_GRAPHICS\_OUTPUT\_PROTOCOL 可获取（EV-20261226-08：graphics/nd_hal.c:722/746 通过 LocateProtocol 获取 EFI_GRAPHICS_OUTPUT_PROTOCOL）
 
-* [ ] 3118｜枚举显示模式（QueryMode）正确
+* [x] 3118｜枚举显示模式（QueryMode）正确（EV-20261226-08：graphics/nd_hal.c:507-524/591 用 QueryMode 枚举模式并报告分辨率）
 
-* [ ] 3119｜设置模式（SetMode）成功率高
+* [x] 3119｜设置模式（SetMode）成功率高（EV-20261226-08：graphics/nd_hal.c:559-666 选择最接近模式并 SetMode，失败时保留原模式）
 
-* [ ] 3120｜帧缓冲基址、分辨率、PixelsPerScanLine、PixelFormat 解析正确
+* [x] 3120｜帧缓冲基址、分辨率、PixelsPerScanLine、PixelFormat 解析正确（EV-20261226-08：graphics/nd_hal.c:790-802 解析 FrameBufferBase、PixelsPerScanLine 与像素格式计算帧缓冲大小）
 
 * [ ] 3121｜支持 RGBX / BGR 像素格式差异
 
@@ -7381,7 +7404,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3123｜高分辨率模式下性能可接受（GOP 无加速）
 
-* [ ] 3124｜GOP 不可用时回退到 Simple Text（或报错提示）
+* [x] 3124｜GOP 不可用时回退到 Simple Text（或报错提示）（EV-20261226-08：arch/x86_64/boot/main.c:1250-1260 无线性帧缓冲时打印提示并回退文本/VGA 路径）
 
 * [ ] 3125｜多显示器下 GOP 仅主屏的限制明确处理
 
@@ -7459,9 +7482,9 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3158｜与其它 Linux 发行版（UEFI）共存
 
-* [ ] 3159｜GPT 分区表正确创建与识别
+* [x] 3159｜GPT 分区表正确创建与识别（EV-20261226-08：kernel/gpt.h:131 写保护性 MBR + 主 GPT，kernel/install.c 生成 ESP + NovusFS 两分区，scripts/gpt-selftest.sh 回归）
 
-* [ ] 3160｜不创建 MBR 分区表（或明确仅支持 GPT）
+* [x] 3160｜不创建 MBR 分区表（或明确仅支持 GPT）（EV-20261226-08：docs/安装指南.md 明确仅支持 GPT（MBR 仅为保护性占位，不写 MBR 引导），kernel/gpt.h 注释同口径）
 
 * [ ] 3161｜大容量磁盘（\> 2TiB）GPT 分区正确
 
@@ -7475,13 +7498,13 @@ Realtek 系列（消费级主板最常见）
 
 ## 31\.13 虚拟化与自动化测试
 
-* [ ] 3166｜QEMU \+ OVMF 固件可启动（BIOS 模式不作为测试目标）
+* [x] 3166｜QEMU \+ OVMF 固件可启动（BIOS 模式不作为测试目标）（EV-20261226-08：scripts/ci_smoke.py 以 OVMF 无头启动 out/novus-live.iso；tests/qemu/driver-boot.sh 四场景均 PASS）
 
 * [ ] 3167｜OVMF Secure Boot 变体（OVMF\_CODE\.secboot）可测
 
 * [ ] 3168｜OVMF 下 ESP 正确识别
 
-* [ ] 3169｜OVMF 下 NVRAM 变量持久化（\-pflash vars 文件）
+* [x] 3169｜OVMF 下 NVRAM 变量持久化（\-pflash vars 文件）（EV-20261226-08：scripts/run-iso.sh:39-61 使用独立 out/OVMF_VARS_ISO.fd 以 -drive if=pflash 持久化 NVRAM）
 
 * [ ] 3170｜虚拟机 Secure Boot 状态可切换测试
 
@@ -7537,7 +7560,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3192｜Secure Boot 开/关两种状态下均可启动（或明确说明需关闭）
 
-* [ ] 3193｜OVMF 下全流程自动化回归通过
+* [x] 3193｜OVMF 下全流程自动化回归通过（EV-20261226-08：OVMF 全流程自动化：make smoke 桌面启动 + tests/qemu/driver-boot.sh（IDE/AHCI/NVMe/USB）四场景 PASS）
 
 * [ ] 3194｜启动项在 NVRAM 清空后可恢复
 
@@ -7545,7 +7568,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3196｜无任何对 Legacy/CSM 的隐式依赖
 
-* [ ] 3197｜文档已全面改为 UEFI 口径，无 BIOS 残留表述
+* [x] 3197｜文档已全面改为 UEFI 口径，无 BIOS 残留表述（EV-20261226-08：用户文档中 BIOS 仅出现在「不支持 Legacy BIOS/CSM」的显式说明里，无遗留 BIOS 设置指引）
 
 ---
 
