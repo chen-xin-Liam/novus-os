@@ -121,36 +121,55 @@ fn parse_i32(s: &[u8]) -> Option<i32> {
 }
 
 /* Parse a comma separated list such as 1,3,5-7 into inclusive ranges. */
-fn parse_fields(s: &[u8], o: &mut Opts) -> bool {
+/// Field-list parse result: GNU reports a non-numeric range, a zero start
+/// and a descending range with three different messages.
+const FIELDS_OK: u8 = 0;
+const FIELDS_BAD: u8 = 1;
+const FIELDS_ZERO: u8 = 2;
+const FIELDS_DESC: u8 = 3;
+
+fn parse_fields(s: &[u8], o: &mut Opts) -> u8 {
     o.nranges = 0;
-    if s.is_empty() { return false; }
+    if s.is_empty() { return FIELDS_ZERO; }
     let mut i = 0usize;
     while i < s.len() {
         let st = i;
         while i < s.len() && s[i] != b',' { i += 1; }
         let part = &s[st..i];
-        if part.is_empty() { return false; }
+        if part.is_empty() { return FIELDS_BAD; }
         let mut dash = None;
         let mut k = 0usize;
         while k < part.len() {
             if part[k] == b'-' { dash = Some(k); break; }
-            if part[k] < b'0' || part[k] > b'9' { return false; }
+            if part[k] < b'0' || part[k] > b'9' { return FIELDS_BAD; }
             k += 1;
         }
+        /* cut(1) style ranges: N, N-, N-M, -M and the bare dash for all. */
         let (lo, hi) = if let Some(d) = dash {
-            let a = match parse_u128(&part[..d]) { Some(v) if v > 0 && v <= u32::MAX as u128 => v as u32, _ => return false };
-            let b = match parse_u128(&part[d + 1..]) { Some(v) if v >= a as u128 && v <= u32::MAX as u128 => v as u32, _ => return false };
+            let a = if d == 0 {
+                1
+            } else {
+                match parse_u128(&part[..d]) { Some(v) if v <= u32::MAX as u128 => v as u32, _ => return FIELDS_BAD }
+            };
+            let b = if d + 1 == part.len() {
+                u32::MAX
+            } else {
+                match parse_u128(&part[d + 1..]) { Some(v) if v <= u32::MAX as u128 => v as u32, _ => return FIELDS_BAD }
+            };
+            if a == 0 || b == 0 { return FIELDS_ZERO; }
+            if b < a { return FIELDS_DESC; }
             (a, b)
         } else {
-            let a = match parse_u128(part) { Some(v) if v > 0 && v <= u32::MAX as u128 => v as u32, _ => return false };
+            let a = match parse_u128(part) { Some(v) if v <= u32::MAX as u128 => v as u32, _ => return FIELDS_BAD };
+            if a == 0 { return FIELDS_ZERO; }
             (a, a)
         };
-        if o.nranges >= MAX_RANGES { return false; }
+        if o.nranges >= MAX_RANGES { return FIELDS_BAD; }
         o.ranges[o.nranges] = (lo, hi);
         o.nranges += 1;
         if i < s.len() { i += 1; }
     }
-    true
+    FIELDS_OK
 }
 
 fn field_selected(o: &Opts, idx: u32) -> bool {
@@ -286,30 +305,35 @@ fn prefix_factor(mode: UnitMode, idx: usize) -> Option<(u128, &'static [u8])> {
     Some((f, names[idx]))
 }
 
-fn parse_suffix_unit(tok: &[u8], mode: UnitMode) -> Option<(usize, usize)> {
-    /* Returns (number of trailing suffix bytes consumed, prefix index). */
-    if tok.is_empty() { return Some((0, 0)); }
-    let b = tok[tok.len() - 1];
-    let letter_idx = |c: u8| -> Option<usize> {
-        match c {
-            b'K' | b'k' => Some(1), b'M' => Some(2), b'G' => Some(3),
-            b'T' => Some(4), b'P' => Some(5), b'E' => Some(6),
-            b'Z' => Some(7), b'Y' => Some(8), _ => None,
-        }
+/* Parse the scale suffix after the digits, GNU-style: uppercase KMGTPEZY,
+ * with the extra 'i' only under --from=iec-i/auto. Every rejection carries
+ * the byte that stopped the scan so the diagnostic can quote it. */
+fn parse_suffix(rest: &[u8], mode: UnitMode) -> Result<(usize, usize), NumErr> {
+    if rest.is_empty() { return Ok((0, 0)); }
+    /* GNU validates the suffix character first and only then asks whether
+     * scaling was enabled, so a non-unit letter reports "invalid suffix"
+     * while a real unit without --from reports "rejecting suffix". */
+    let idx = match rest[0] {
+        b'K' => 1,
+        b'M' => 2,
+        b'G' => 3,
+        b'T' => 4,
+        b'P' => 5,
+        b'E' => 6,
+        b'Z' => 7,
+        b'Y' => 8,
+        _ => return Err(NumErr::Suffix),
     };
-    if mode == UnitMode::None { return Some((0, 0)); }
+    if mode == UnitMode::None { return Err(NumErr::RejectSuffix); }
     let allow_i = mode == UnitMode::IecI || mode == UnitMode::Auto;
-    if b == b'i' {
-        if !allow_i || tok.len() < 2 { return None; }
-        let idx = letter_idx(tok[tok.len() - 2])?;
-        if idx == 0 { return None; }
-        if mode == UnitMode::Iec { return None; }
-        return Some((2, idx));
+    if rest.len() >= 2 && rest[1] == b'i' {
+        if !allow_i { return Err(NumErr::Trail(1)); }
+        if rest.len() > 2 { return Err(NumErr::Trail(2)); }
+        return Ok((2, idx));
     }
-    let idx = letter_idx(b)?;
-    if idx == 0 { return None; }
-    if mode == UnitMode::IecI { return None; } /* iec-i requires the trailing i */
-    Some((1, idx))
+    if mode == UnitMode::IecI { return Err(NumErr::MissingI); }
+    if rest.len() > 1 { return Err(NumErr::Trail(1)); }
+    Ok((1, idx))
 }
 
 struct Parsed {
@@ -319,7 +343,20 @@ struct Parsed {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum NumErr { Invalid, Suffix, TooLarge }
+enum NumErr {
+    /// No number could be read at all.
+    Invalid,
+    /// A suffix followed the number but `--from` allows none.
+    RejectSuffix,
+    /// The text is not a number with an optional scale suffix.
+    Suffix,
+    /// A valid number and suffix were read, but junk follows at this byte.
+    Trail(u32),
+    /// `--from=iec-i` needs the trailing 'i' (Ki/Mi/Gi).
+    MissingI,
+    /// The scaled value does not fit.
+    TooLarge,
+}
 
 fn parse_number(tok0: &[u8], o: &Opts) -> Result<Parsed, NumErr> {
     let mut tok = tok0;
@@ -368,9 +405,10 @@ fn parse_number(tok0: &[u8], o: &Opts) -> Result<Parsed, NumErr> {
     }
     if overflow { return Err(NumErr::TooLarge); }
     let rest = &tok[i..];
-    let (consumed, pidx) = match parse_suffix_unit(rest, o.from) {
-        Some(v) => v,
-        None => return Err(NumErr::Suffix),
+    let (consumed, pidx) = match parse_suffix(rest, o.from) {
+        Ok(v) => v,
+        Err(NumErr::Trail(off)) => return Err(NumErr::Trail((i + off as usize) as u32)),
+        Err(e) => return Err(e),
     };
     if consumed != rest.len() { return Err(NumErr::Suffix); }
     let mut frac_scaled = frac;
@@ -403,13 +441,46 @@ fn parse_number(tok0: &[u8], o: &Opts) -> Result<Parsed, NumErr> {
     Ok(Parsed { micro, frac_digits: written_frac, had_prefix: pidx > 0 })
 }
 
+/* GNU numfmt's simple_strtod_fatal() wording, one branch per error kind:
+ * a rejected suffix suggests --from, a suffix that starts after a valid
+ * number is quoted separately, and an iec-i input without its 'i' says so. */
 fn report_err(out: &mut dyn Sink, tok: &[u8], e: NumErr, warn: bool) {
     puts(out, "numfmt: ");
     if warn { puts(out, "warning: "); }
     match e {
-        NumErr::Invalid => { puts(out, "invalid number: '"); putb(out, tok); puts(out, "'\n"); }
-        NumErr::Suffix => { puts(out, "invalid suffix in input: '"); putb(out, tok); puts(out, "'\n"); }
-        NumErr::TooLarge => { puts(out, "number too large: '"); putb(out, tok); puts(out, "'\n"); }
+        NumErr::Invalid => {
+            puts(out, "invalid number: '");
+            putb(out, tok);
+            puts(out, "'\n");
+        }
+        NumErr::RejectSuffix => {
+            puts(out, "rejecting suffix in input: '");
+            putb(out, tok);
+            puts(out, "' (consider using --from)\n");
+        }
+        NumErr::Suffix => {
+            puts(out, "invalid suffix in input: '");
+            putb(out, tok);
+            puts(out, "'\n");
+        }
+        NumErr::Trail(off) => {
+            puts(out, "invalid suffix in input '");
+            putb(out, tok);
+            puts(out, "': '");
+            let from = (off as usize).min(tok.len());
+            putb(out, &tok[from..]);
+            puts(out, "'\n");
+        }
+        NumErr::MissingI => {
+            puts(out, "missing 'i' suffix in input: '");
+            putb(out, tok);
+            puts(out, "' (e.g Ki/Mi/Gi)\n");
+        }
+        NumErr::TooLarge => {
+            puts(out, "value too large to be converted: '");
+            putb(out, tok);
+            puts(out, "'\n");
+        }
     }
 }
 
@@ -597,8 +668,17 @@ fn pow10(n: usize) -> i128 {
 }
 
 /* Compute round(value * 10 / denom) with the requested rounding mode. */
-fn process_item(line: &[u8], o: &mut Opts, out: &mut dyn Sink, terminated: bool) -> bool {
-    if o.header_done < o.header {
+/* Header lines are a property of the input stream: `--header=N` passes the
+ * first N lines of stdin through untouched, while command-line operands are
+ * always converted (GNU numfmt behaves the same way). */
+fn process_item(
+    line: &[u8],
+    o: &mut Opts,
+    out: &mut dyn Sink,
+    terminated: bool,
+    from_stdin: bool,
+) -> bool {
+    if from_stdin && o.header_done < o.header {
         o.header_done += 1;
         putb(out, line);
         if terminated { out.write(if o.zero_term { b"\0" } else { b"\n" }); }
@@ -680,7 +760,7 @@ fn read_and_process(stdin: &mut Stdin, o: &mut Opts, out: &mut dyn Sink) -> bool
             let c = buf[i];
             i += 1;
             if c == delim {
-                if !process_item(&lb[..len], o, out, true) { return false; }
+                if !process_item(&lb[..len], o, out, true, true) { return false; }
                 len = 0;
                 if o.stop { return false; }
             } else if len < LINE_CAP {
@@ -688,14 +768,14 @@ fn read_and_process(stdin: &mut Stdin, o: &mut Opts, out: &mut dyn Sink) -> bool
                 len += 1;
             } else {
                 /* Flush the full buffer as a line fragment; documented 8 KiB cap. */
-                if !process_item(&lb[..len], o, out, false) { return false; }
+                if !process_item(&lb[..len], o, out, false, true) { return false; }
                 lb[0] = c;
                 len = 1;
             }
         }
     }
     if len > 0 {
-        let _ = process_item(&lb[..len], o, out, false);
+        let _ = process_item(&lb[..len], o, out, false, true);
     }
     true
 }
@@ -705,6 +785,96 @@ fn err(out: &mut dyn Sink, msg: &str) -> i32 {
     puts(out, msg);
     puts(out, "\n");
     1
+}
+
+fn try_help(out: &mut dyn Sink) {
+    puts(out, "Try 'numfmt --help' for more information.\n");
+}
+
+/* `numfmt: <lead> '<value>'` for the options that quote the offending text
+ * instead of listing valid arguments (unit sizes, padding, header, fields). */
+fn err_val(out: &mut dyn Sink, lead: &str, val: &[u8]) -> i32 {
+    puts(out, "numfmt: ");
+    puts(out, lead);
+    puts(out, " '");
+    putb(out, val);
+    puts(out, "'\n");
+    1
+}
+
+const FROM_VALUES: [&str; 5] = ["none", "auto", "si", "iec", "iec-i"];
+const TO_VALUES: [&str; 4] = ["none", "si", "iec", "iec-i"];
+const ROUND_VALUES: [&str; 5] = ["up", "down", "from-zero", "towards-zero", "nearest"];
+const INVALID_VALUES: [&str; 4] = ["abort", "fail", "warn", "ignore"];
+
+/* GNU getopt's argument failure for a --long=value with an enum argument. */
+fn invalid_arg(out: &mut dyn Sink, val: &[u8], opt: &str, valid: &[&str]) -> i32 {
+    puts(out, "numfmt: invalid argument '");
+    putb(out, val);
+    puts(out, "' for '");
+    puts(out, opt);
+    puts(out, "'\nValid arguments are:\n");
+    for v in valid {
+        puts(out, "  - '");
+        puts(out, v);
+        puts(out, "'\n");
+    }
+    try_help(out);
+    1
+}
+
+fn field_err(out: &mut dyn Sink, code: u8, val: &[u8]) -> i32 {
+    match code {
+        FIELDS_ZERO => puts(out, "numfmt: fields are numbered from 1\n"),
+        FIELDS_DESC => puts(out, "numfmt: invalid decreasing range\n"),
+        _ => {
+            puts(out, "numfmt: invalid field value '");
+            putb(out, val);
+            puts(out, "'\n");
+        }
+    }
+    try_help(out);
+    1
+}
+
+/* --from-unit/--to-unit take a size with an optional scale suffix: K..Y are
+ * decimal powers and a trailing 'i' switches that letter to 1024. */
+fn parse_unit_size(s: &[u8]) -> Option<u128> {
+    if s.is_empty() { return None; }
+    let mut i = 0usize;
+    let mut v: u128 = 0;
+    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
+        v = v.checked_mul(10)?.checked_add((s[i] - b'0') as u128)?;
+        i += 1;
+    }
+    /* A bare suffix letter means one of that unit: `--to-unit=K` is 1000. */
+    if i == 0 { v = 1; }
+    if v == 0 { return None; }
+    if i == s.len() { return Some(v); }
+    let p = match s[i] {
+        b'K' => 1,
+        b'M' => 2,
+        b'G' => 3,
+        b'T' => 4,
+        b'P' => 5,
+        b'E' => 6,
+        b'Z' => 7,
+        b'Y' => 8,
+        _ => return None,
+    };
+    i += 1;
+    let mut base: u128 = 1000;
+    if i < s.len() && s[i] == b'i' {
+        base = 1024;
+        i += 1;
+    }
+    if i != s.len() { return None; }
+    let mut k = 0usize;
+    while k < p {
+        v = v.checked_mul(base)?;
+        k += 1;
+    }
+    Some(v)
 }
 
 pub(super) fn cmd_numfmt(
@@ -761,97 +931,186 @@ pub(super) fn cmd_numfmt(
         } else if a == b"--grouping" {
             o.grouping = true;
         } else if a == b"--header" {
+            /* Optional argument: only `--header=N` attaches a count. */
             o.header = 1;
         } else if a.starts_with(b"--header=") {
-            match parse_u128(&a[9..]) {
-                Some(v) if v > 0 && v <= u32::MAX as u128 => o.header = v as u32,
-                _ => return err(out, "invalid header count"),
+            let v = &a[9..];
+            match parse_u128(v) {
+                Some(n) if n > 0 && n <= u32::MAX as u128 => o.header = n as u32,
+                _ => return err_val(out, "invalid header value", v),
             }
         } else if a == b"-d" || a == b"--delimiter" {
-            if i + 1 >= cmd.argc { return err(out, "option requires an argument: '--delimiter'"); }
+            if i + 1 >= cmd.argc {
+                puts(out, "numfmt: option requires an argument -- 'd'\n");
+                return 1;
+            }
             i += 1;
             let v = cmd.argv[i];
-            if v.len() != 1 { return err(out, "the delimiter must be a single character"); }
+            if v.len() > 1 { return err(out, "the delimiter must be a single character"); }
+            o.delim = if v.is_empty() { 0 } else { v[0] };
+            o.delim_set = !v.is_empty();
+        } else if a.starts_with(b"-d") && a.len() > 2 {
+            let v = &a[2..];
+            if v.len() > 1 { return err(out, "the delimiter must be a single character"); }
             o.delim = v[0];
-            o.delim_set = true;
-        } else if a.starts_with(b"-d") {
-            if a.len() != 3 { return err(out, "the delimiter must be a single character"); }
-            o.delim = a[2];
             o.delim_set = true;
         } else if a.starts_with(b"--delimiter=") {
             let v = &a[12..];
-            if v.len() != 1 { return err(out, "the delimiter must be a single character"); }
-            o.delim = v[0];
-            o.delim_set = true;
+            if v.len() > 1 { return err(out, "the delimiter must be a single character"); }
+            o.delim = if v.is_empty() { 0 } else { v[0] };
+            o.delim_set = !v.is_empty();
         } else if a.starts_with(b"--to=") {
             match parse_to_unit(&a[5..]) {
                 Some(u) => o.to = u,
-                None => return err(out, "invalid --to unit"),
+                None => return invalid_arg(out, &a[5..], "--to", &TO_VALUES),
             }
         } else if a == b"--to" {
+            if i + 1 >= cmd.argc {
+                puts(out, "numfmt: option '--to' requires an argument\n");
+                try_help(out);
+                return 1;
+            }
             i += 1;
-            if i >= cmd.argc { return err(out, "option '--to' requires an argument"); }
             match parse_to_unit(cmd.argv[i]) {
                 Some(u) => o.to = u,
-                None => return err(out, "invalid --to unit"),
+                None => return invalid_arg(out, cmd.argv[i], "--to", &TO_VALUES),
             }
         } else if a.starts_with(b"--from=") {
             match parse_unit(&a[7..]) {
                 Some(u) => o.from = u,
-                None => return err(out, "invalid --from unit"),
+                None => return invalid_arg(out, &a[7..], "--from", &FROM_VALUES),
             }
         } else if a == b"--from" {
+            if i + 1 >= cmd.argc {
+                puts(out, "numfmt: option '--from' requires an argument\n");
+                try_help(out);
+                return 1;
+            }
             i += 1;
-            if i >= cmd.argc { return err(out, "option '--from' requires an argument"); }
             match parse_unit(cmd.argv[i]) {
                 Some(u) => o.from = u,
-                None => return err(out, "invalid --from unit"),
+                None => return invalid_arg(out, cmd.argv[i], "--from", &FROM_VALUES),
             }
-        } else if a.starts_with(b"--from-unit=") {
-            match parse_u128(&a[12..]) {
-                Some(v) if v > 0 && v <= i128::MAX as u128 => o.from_unit = v,
-                _ => return err(out, "invalid --from-unit value"),
+        } else if a.starts_with(b"--from-unit=") || a == b"--from-unit" {
+            let v = if a == b"--from-unit" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--from-unit' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[12..]
+            };
+            match parse_unit_size(v) {
+                Some(n) => o.from_unit = n,
+                None => return err_val(out, "invalid unit size:", v),
             }
-        } else if a.starts_with(b"--to-unit=") {
-            match parse_u128(&a[10..]) {
-                Some(v) if v > 0 && v <= i128::MAX as u128 => o.to_unit = v,
-                _ => return err(out, "invalid --to-unit value"),
+        } else if a.starts_with(b"--to-unit=") || a == b"--to-unit" {
+            let v = if a == b"--to-unit" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--to-unit' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[10..]
+            };
+            match parse_unit_size(v) {
+                Some(n) => o.to_unit = n,
+                None => return err_val(out, "invalid unit size:", v),
             }
-        } else if a.starts_with(b"--round=") {
-            match parse_round(&a[8..]) {
+        } else if a.starts_with(b"--round=") || a == b"--round" {
+            let v = if a == b"--round" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--round' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[8..]
+            };
+            match parse_round(v) {
                 Some(r) => o.round = r,
-                None => return err(out, "invalid rounding method"),
+                None => return invalid_arg(out, v, "--round", &ROUND_VALUES),
             }
-        } else if a.starts_with(b"--suffix=") {
-            let v = &a[9..];
+        } else if a.starts_with(b"--suffix=") || a == b"--suffix" {
+            let v = if a == b"--suffix" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--suffix' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[9..]
+            };
             if v.len() > 16 { return err(out, "suffix too long"); }
             o.suffix[..v.len()].copy_from_slice(v);
             o.suffix_len = v.len();
-        } else if a.starts_with(b"--padding=") {
-            match parse_i32(&a[10..]) {
-                Some(v) if v != 0 => o.padding = v,
-                _ => return err(out, "invalid padding value"),
+        } else if a.starts_with(b"--padding=") || a == b"--padding" {
+            let v = if a == b"--padding" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--padding' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[10..]
+            };
+            match parse_i32(v) {
+                Some(n) if n != 0 => o.padding = n,
+                _ => return err_val(out, "invalid padding value", v),
             }
-        } else if a.starts_with(b"--invalid=") {
-            match parse_invalid(&a[10..]) {
-                Some(v) => o.invalid = v,
-                None => return err(out, "invalid --invalid mode"),
+        } else if a.starts_with(b"--invalid=") || a == b"--invalid" {
+            let v = if a == b"--invalid" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--invalid' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[10..]
+            };
+            match parse_invalid(v) {
+                Some(m) => o.invalid = m,
+                None => return invalid_arg(out, v, "--invalid", &INVALID_VALUES),
             }
-        } else if a.starts_with(b"--field=") {
-            if !parse_fields(&a[8..], &mut o) { return err(out, "invalid field range"); }
-        } else if a == b"--field" {
-            i += 1;
-            if i >= cmd.argc { return err(out, "option '--field' requires an argument"); }
-            if !parse_fields(cmd.argv[i], &mut o) { return err(out, "invalid field range"); }
+        } else if a.starts_with(b"--field=") || a == b"--field" {
+            let v = if a == b"--field" {
+                if i + 1 >= cmd.argc {
+                    puts(out, "numfmt: option '--field' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                }
+                i += 1;
+                cmd.argv[i]
+            } else {
+                &a[8..]
+            };
+            let code = parse_fields(v, &mut o);
+            if code != FIELDS_OK { return field_err(out, code, v); }
         } else if a.starts_with(b"--") {
             puts(out, "numfmt: unrecognized option '");
             putb(out, a);
             puts(out, "'\n");
+            try_help(out);
             return 1;
         } else if a.len() > 1 && a[0] == b'-' {
             puts(out, "numfmt: invalid option -- '");
             out.write(&[a[1]]);
             puts(out, "'\n");
+            try_help(out);
             return 1;
         } else {
             if nops < 64 {
@@ -863,9 +1122,14 @@ pub(super) fn cmd_numfmt(
         }
         i += 1;
     }
+
     if o.grouping && o.to != UnitMode::None {
         return err(out, "grouping cannot be combined with --to");
     }
+    /* Novus runs in the C locale, whose thousands separator is empty, so
+     * `--grouping` inserts nothing -- the same output GNU numfmt gives under
+     * LC_ALL=C.  The option stays accepted so scripts remain portable. */
+    o.grouping = false;
     if nops == 0 {
         if !read_and_process(stdin, &mut o, out) {
             return if o.rc != 0 { o.rc } else { 2 };
@@ -874,7 +1138,7 @@ pub(super) fn cmd_numfmt(
         let mut k = 0usize;
         while k < nops {
             let a = cmd.argv[operands[k]];
-            if !process_item(a, &mut o, out, true) {
+            if !process_item(a, &mut o, out, true, false) {
                 return if o.rc != 0 { o.rc } else { 2 };
             }
             if o.stop { return if o.rc != 0 { o.rc } else { 2 }; }

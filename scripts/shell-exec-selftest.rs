@@ -1423,6 +1423,7 @@ fn main() {
     test_shell_posix_633_file(&mut h);
     test_shell_posix_634_cal(&mut h);
     test_shell_posix_635_dircolors(&mut h);
+    test_shell_posix_636_numfmt_nl_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -13241,7 +13242,9 @@ fn test_shell_posix_619_numfmt(h: &mut Harness) {
     h.expect_out("numfmt619.to_unit_precision",
         "printf '0\n3\n1.5\n1.4\n-3\n' | numfmt --to=none --to-unit=2",
         "0\n2\n0.8\n0.7\n-2\n");
-    h.expect_out("numfmt619.grouping", "printf '1234567\n' | numfmt --to=none --grouping", "1,234,567\n");
+    /* C locale has an empty thousands separator, so --grouping adds nothing
+       (GNU numfmt under LC_ALL=C behaves identically). */
+    h.expect_out("numfmt619.grouping", "printf '1234567\n' | numfmt --to=none --grouping", "1234567\n");
     h.expect_out("numfmt619.grouping_to_error", "printf '1500\n' | numfmt --to=si --grouping; echo rc=$?",
         "numfmt: grouping cannot be combined with --to\nrc=1\n");
     h.expect_out("numfmt619.header", "printf 'abc\n1500\n' | numfmt --to=si --header", "abc\n1.5K\n");
@@ -13263,12 +13266,12 @@ fn test_shell_posix_619_numfmt(h: &mut Harness) {
     h.expect_out("numfmt619.bad_suffix", "printf '1x\n' | numfmt --to=si; echo rc=$?",
         "numfmt: invalid suffix in input: '1x'\nrc=2\n");
     h.expect_out("numfmt619.bad_option", "numfmt --to-unknown; echo rc=$?",
-        "numfmt: unrecognized option '--to-unknown'\nrc=1\n");
-    h.expect_out("numfmt619.bad_short", "numfmt -q; echo rc=$?", "numfmt: invalid option -- 'q'\nrc=1\n");
+        "numfmt: unrecognized option '--to-unknown'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt619.bad_short", "numfmt -q; echo rc=$?", "numfmt: invalid option -- 'q'\nTry 'numfmt --help' for more information.\nrc=1\n");
     h.expect_out("numfmt619.bad_delimiter", "numfmt -d=: ; echo rc=$?",
         "numfmt: the delimiter must be a single character\nrc=1\n");
     h.expect_out("numfmt619.bad_padding", "numfmt --padding=0 1500; echo rc=$?",
-        "numfmt: invalid padding value\nrc=1\n");
+        "numfmt: invalid padding value '0'\nrc=1\n");
     h.expect_out("numfmt619.help", "numfmt --help | head -n 1", "Usage: numfmt [OPTION]... [NUMBER]...\n");
     h.expect_out("numfmt619.version", "numfmt --version", "numfmt (Novus OS nsh) 1.0\n");
 
@@ -15739,6 +15742,120 @@ fn test_shell_posix_634_cal(h: &mut Harness) {
     h.expect_out("cal.help", "cal --help; echo rc=$?",
         "\nUsage:\n cal [options] [[[day] month] year]\n cal [options] <timestamp|monthname>\n\nDisplay a calendar, or some part of it.\nWithout any arguments, display the current month.\n\nOptions:\n -1, --one             show only a single month (default)\n -3, --three           show three months spanning the date\n -n, --months <num>    show num months starting with date's month\n -S, --span            span the date when displaying multiple months\n -s, --sunday          Sunday as first day of week\n -m, --monday          Monday as first day of week\n -j, --julian          use day-of-year for all calendars\n     --reform <val>    Gregorian reform date (1752|gregorian|iso|julian)\n     --iso             alias for --reform=iso\n -y, --year            show the whole year\n -Y, --twelve          show the next twelve months\n -w, --week[=<num>]    show US or ISO-8601 week numbers\n -v, --vertical        show day vertically instead of line\n     --color[=<when>]  colorize messages (auto, always or never)\n                         colors are enabled by default\n\n -h, --help            display this help\n -V, --version         display version\n\nFor more details see cal(1).\nrc=0\n");
     h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_636_numfmt_nl_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* numfmt and nl: byte-for-byte parity with GNU coreutils 8.32 (C
+       locale) for unit scaling, suffix diagnostics, field ranges, padding,
+       header handling, numbering styles and `nl --help`.  Every expected
+       string below was captured from GNU coreutils and re-checked by diffing
+       nsh against /usr/bin/numfmt and /usr/bin/nl under LC_ALL=C. */
+    h.expect_out("numfmt.numfmt_1000", "numfmt 1000; echo rc=$?",
+        "1000\nrc=0\n");
+    h.expect_out("numfmt.numfmt_1K", "numfmt 1K; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.numfmt_toiec_2048", "numfmt --to=iec 2048; echo rc=$?",
+        "2.0K\nrc=0\n");
+    h.expect_out("numfmt.numfmt_tosi_1500", "numfmt --to=si 1500; echo rc=$?",
+        "1.5K\nrc=0\n");
+    h.expect_out("numfmt.numfmt_fromiec_2M", "numfmt --from=iec 2M; echo rc=$?",
+        "2097152\nrc=0\n");
+    h.expect_out("numfmt.numfmt_fromiecni_2Mi", "numfmt --from=iec-i 2Mi; echo rc=$?",
+        "2097152\nrc=0\n");
+    h.expect_out("numfmt.numfmt_fromauto_2G", "numfmt --from=auto 2G; echo rc=$?",
+        "2000000000\nrc=0\n");
+    h.expect_out("numfmt.numfmt_1e3", "numfmt 1e3; echo rc=$?",
+        "numfmt: invalid suffix in input: '1e3'\nrc=2\n");
+    h.expect_out("numfmt.numfmt_1.5", "numfmt 1.5; echo rc=$?",
+        "1.5\nrc=0\n");
+    h.expect_out("numfmt.numfmt_n1.5", "numfmt -1.5; echo rc=$?",
+        "numfmt: invalid option -- '1'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_fromnunitK_2", "numfmt --from-unit=K 2; echo rc=$?",
+        "2000\nrc=0\n");
+    h.expect_out("numfmt.numfmt_tonunitK_2048", "numfmt --to-unit=K 2048; echo rc=$?",
+        "3\nrc=0\n");
+    h.expect_out("numfmt.numfmt_padding8_tosi_1234567", "numfmt --padding=8 --to=si 1234567; echo rc=$?",
+        "    1.3M\nrc=0\n");
+    h.expect_out("numfmt.numfmt_suffix%_tosi_2000", "numfmt --suffix=% --to=si 2000; echo rc=$?",
+        "2.0K%\nrc=0\n");
+    h.expect_out("numfmt.numfmt_grouping_1234567", "numfmt --grouping 1234567; echo rc=$?",
+        "1234567\nrc=0\n");
+    h.expect_out("numfmt.numfmt_header2_1K_2K", "numfmt --header=2 1K 2K; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.numfmt_header_1K", "numfmt --header 1K; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.numfmt_field2_1_2345_3", "numfmt --field=2 1 2345 3; echo rc=$?",
+        "1\n2345\n3\nrc=0\n");
+    h.expect_out("numfmt.numfmt_field2n_1_2_3", "numfmt --field=2- 1 2 3; echo rc=$?",
+        "1\n2\n3\nrc=0\n");
+    h.expect_out("numfmt.numfmt_fieldn2_1_2_3", "numfmt --field=-2 1 2 3; echo rc=$?",
+        "1\n2\n3\nrc=0\n");
+    h.expect_out("numfmt.numfmt_nd_:_field2n_a:1234:5678", "numfmt -d : --field=2- a:1234:5678; echo rc=$?",
+        "a:1234:5678\nrc=0\n");
+    h.expect_out("numfmt.numfmt_invalidfail_1x", "numfmt --invalid=fail 1x; echo rc=$?",
+        "numfmt: invalid suffix in input: '1x'\n1x\nrc=2\n");
+    h.expect_out("numfmt.numfmt_invalidignore_1x", "numfmt --invalid=ignore 1x; echo rc=$?",
+        "1x\nrc=0\n");
+    h.expect_out("numfmt.numfmt_roundup_1.1K", "numfmt --round=up 1.1K; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1.1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.numfmt_rounddown_1.9K", "numfmt --round=down 1.9K; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1.9K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.numfmt_frombogus_1", "numfmt --from=bogus 1; echo rc=$?",
+        "numfmt: invalid argument 'bogus' for '--from'\nValid arguments are:\n  - 'none'\n  - 'auto'\n  - 'si'\n  - 'iec'\n  - 'iec-i'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_padding0_1", "numfmt --padding=0 1; echo rc=$?",
+        "numfmt: invalid padding value '0'\nrc=1\n");
+    h.expect_out("numfmt.numfmt_header0_1", "numfmt --header=0 1; echo rc=$?",
+        "numfmt: invalid header value '0'\nrc=1\n");
+    h.expect_out("numfmt.numfmt_field0_1", "numfmt --field=0 1; echo rc=$?",
+        "numfmt: fields are numbered from 1\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_field3n2_1_2_3", "numfmt --field=3-2 1 2 3; echo rc=$?",
+        "numfmt: invalid decreasing range\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_fromnunit1kB_1", "numfmt --from-unit=1kB 1; echo rc=$?",
+        "numfmt: invalid unit size: '1kB'\nrc=1\n");
+    h.expect_out("numfmt.numfmt_bogus_1", "numfmt --bogus 1; echo rc=$?",
+        "numfmt: unrecognized option '--bogus'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_nQ_1", "numfmt -Q 1; echo rc=$?",
+        "numfmt: invalid option -- 'Q'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt.numfmt_toiecni_1536", "numfmt --to=iec-i 1536; echo rc=$?",
+        "1.5Ki\nrc=0\n");
+    h.expect_out("numfmt.stdin_iec", "printf '1K\\0122M\\012' | numfmt --to=iec; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.stdin_header", "printf 'h1\\012h2\\0121K\\012' | numfmt --header=2; echo rc=$?",
+        "h1\nh2\nnumfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.stdin_zero", "printf '1K\\0002K\\000' | numfmt -z; echo rc=$?",
+        "numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("numfmt.stdin_field", "printf 'a:1K:b\\012' | numfmt -d : --field=2; echo rc=$?",
+        "a:numfmt: rejecting suffix in input: '1K' (consider using --from)\nrc=2\n");
+    h.expect_out("nl.nl_help", "printf 'a\\012\\012b\\012c\\012' | nl --help; echo rc=$?",
+        "Usage: nl [OPTION]... [FILE]...\nWrite each FILE to standard output, with line numbers added.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --body-numbering=STYLE      use STYLE for numbering body lines\n  -d, --section-delimiter=CC      use CC for logical page delimiters\n  -f, --footer-numbering=STYLE    use STYLE for numbering footer lines\n  -h, --header-numbering=STYLE    use STYLE for numbering header lines\n  -i, --line-increment=NUMBER     line number increment at each line\n  -l, --join-blank-lines=NUMBER   group of NUMBER empty lines counted as one\n  -n, --number-format=FORMAT      insert line numbers according to FORMAT\n  -p, --no-renumber               do not reset line numbers for each section\n  -s, --number-separator=STRING   add STRING after (possible) line number\n  -v, --starting-line-number=NUMBER  first line number for each section\n  -w, --number-width=NUMBER       use NUMBER columns for line numbers\n      --help     display this help and exit\n      --version  output version information and exit\n\nDefault options are: -bt -d'\\:' -fn -hn -i1 -l1 -n'rn' -s<TAB> -v1 -w6\n\nCC are two delimiter characters used to construct logical page delimiters;\na missing second character implies ':'.\n\nSTYLE is one of:\n\n  a      number all lines\n  t      number only nonempty lines\n  n      number no lines\n  pBRE   number only lines that contain a match for the basic regular\n         expression, BRE\n\nFORMAT is one of:\n\n  ln     left justified, no leading zeros\n  rn     right justified, no leading zeros\n  rz     right justified, leading zeros\n\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/nl>\nor available locally via: info '(coreutils) nl invocation'\nrc=0\n");
+    h.expect_out("nl.nl_nba", "printf 'a\\012\\012b\\012c\\012' | nl -ba; echo rc=$?",
+        "     1\ta\n     2\t\n     3\tb\n     4\tc\nrc=0\n");
+    h.expect_out("nl.nl_nbt", "printf 'a\\012\\012b\\012c\\012' | nl -bt; echo rc=$?",
+        "     1\ta\n       \n     2\tb\n     3\tc\nrc=0\n");
+    h.expect_out("nl.nl_nbn", "printf 'a\\012\\012b\\012c\\012' | nl -bn; echo rc=$?",
+        "       a\n       \n       b\n       c\nrc=0\n");
+    h.expect_out("nl.nl_nnrz_nw3", "printf 'a\\012\\012b\\012c\\012' | nl -nrz -w3; echo rc=$?",
+        "001\ta\n    \n002\tb\n003\tc\nrc=0\n");
+    h.expect_out("nl.nl_ns_::", "printf 'a\\012\\012b\\012c\\012' | nl -s ::; echo rc=$?",
+        "     1::a\n        \n     2::b\n     3::c\nrc=0\n");
+    h.expect_out("nl.nl_nv0_ni2", "printf 'a\\012\\012b\\012c\\012' | nl -v0 -i2; echo rc=$?",
+        "     0\ta\n       \n     2\tb\n     4\tc\nrc=0\n");
+    h.expect_out("nl.nl_nbpAnZ", "printf 'a\\012\\012b\\012c\\012' | nl -bp[A-Z]; echo rc=$?",
+        "       a\n       \n       b\n       c\nrc=0\n");
+    h.expect_out("nl.l2", "printf 'a\\012\\012\\012\\012b\\012' | nl -l2; echo rc=$?",
+        "     1\ta\n       \n       \n       \n     2\tb\nrc=0\n");
+    h.expect_out("nl.p_reset", "printf 'a\\012\\134:\\134:\\134:\\012b\\012' | nl -p; echo rc=$?",
+        "     1\ta\n\n       b\nrc=0\n");
+    h.expect_out("nl.width", "printf 'a\\012\\012b\\012c\\012' | nl -w 4 -nln; echo rc=$?",
+        "1   \ta\n     \n2   \tb\n3   \tc\nrc=0\n");
+    /* nl file operands must behave like stdin (mixed content, -ba, -bn). */
+    h.expect_out("nl.file_operand", "printf 'one\\012\\012two\\012' > /b636.txt; nl /b636.txt; echo rc=$?",
+        "     1\tone\n       \n     2\ttwo\nrc=0\n");
+    h.expect_out("nl.file_operand_all", "printf 'one\\012\\012two\\012' > /b636.txt; nl -ba /b636.txt; echo rc=$?",
+        "     1\tone\n     2\t\n     3\ttwo\nrc=0\n");
+    h.expect_out("nl.file_operand_no_number", "printf 'one\\012\\012two\\012' > /b636.txt; nl -bt -bn /b636.txt; echo rc=$?",
+        "       one\n       \n       two\nrc=0\n");
 }
 
 fn test_shell_posix_635_dircolors(h: &mut Harness) {
