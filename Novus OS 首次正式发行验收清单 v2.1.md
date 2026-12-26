@@ -46,9 +46,17 @@
 
 > **本轮确认（2026-12-23）**：2.7.4 时间类调用已收口 5 项 `[x]` 与 1 项 `[~]`，证据 EV-20261223-01。新增 `make check-timecalls` 静态门禁（27/27，`out/ci/timecalls-abi.json`）与 `scripts/time-selftest.c` 的 `test_calls()`（71 项断言）。核验 clock_gettime 逐 id 语义、gettimeofday 微秒换算、改表不影响单调钟、2038 边界与 16 字节 timespec/timeval ABI。nanosleep、clock_nanosleep、alarm/setitimer/getitimer、timer_create 等无操作号，门禁已断言其确不存在，保持 `[ ]`；0215 长时间漂移仍待目标机 24 小时实测，保持 `[ ]`。
 
+> **本轮确认（2026-12-26）**：驱动分层与文档/测试门禁相关 7 项 `[x]`、1 项 `[~]`，证据 EV-20261226-01～03。
+>
+> - EV-20261226-01（驱动分层）：54 个驱动文件从 `kernel/` 迁至 `drivers/<class>/<device>/`，公共头落在 `include/novus/{driver,block,usb,drm}.h`，`make check-drivers`（`tests/unit/driver-layout.sh`）与 `bash tests/qemu/driver-boot.sh`（IDE/AHCI/NVMe/USB 四场景全 PASS）留证；PR #75 已合并，`tests/unit/driver-layout.sh` 对 `drivers/reference/` 的排除修复见 PR #76。
+> - EV-20261226-02（Linux 驱动思路的 clean-room 重写）：`drivers/reference/` 按波次独立原创实现输入/显示/块/CPU/内存（Wave 1，PR #75）与 PCI/IOAPIC/e1000（Wave 2，PR #77），不复制 Linux 源码且不链接进 `NOVUS.EFI`；`bash drivers/reference/tests/run-all.sh` 6 个测试程序 15 个用例全 PASS，`PRECHECK_BASE=origin/main make precheck` 0 finding，`make check` 10/10 PASS。
+> - EV-20261226-03（清单收口）：`docs/驱动移植指南.md` 说明从 Linux 思路到 Novus 的差异与接入步骤；`docs/硬件适配矩阵.md` 新增 P0/P1/P2/P3 分层索引与 GitHub Issue 硬件反馈模板（`.github/ISSUE_TEMPLATE/hardware-compatibility.yml`）；`make check-reference` 与 `make check-host` 提供一键宿主单测入口。
+>
+> 1960 按 `[~]` 明示：参考驱动已具备 mock 硬件抽象层（`ref_io_t`）与宿主单元测试，但内核模块自身的单测接入尚未完成；0613（逐设备厂商/型号/芯片/测试机字段）与 0616（发布页可查）仍保持 `[ ]`，不把 QEMU/宿主结果外推为物理硬件证据。
+
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 63 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项），其余条目的完成状态不变。另有本轮 13 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项，已部分实现但差距已在证据中明示），仍为阻塞项。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 70 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项），其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -126,7 +134,7 @@
 
 ## 1\.2 工程结构
 
-* [x] 0013｜目录分层清晰：kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/；模块边界与依赖方向有文档说明
+* [x] 0013｜目录分层清晰：kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/，以及 drivers/（含独立参考实现 drivers/reference/）与 include/novus/ 公共头；模块边界与依赖方向有文档说明（EV-20261207-01、EV-20261226-01（docs/specs/driver-layout.md、drivers/reference/README.md））
 
 * [x] 0014｜模块边界清晰；主 Makefile 与 tools/*.mk 集中管理构建，可单独编译、单独禁用、单独替换，禁止跨层隐式依赖
 
@@ -1584,17 +1592,17 @@ Realtek 系列（消费级主板最常见）
 
 # 3\.G 硬件兼容列表（HCL）要求
 
-* [ ] 0612｜HCL 按四层分类列出已支持设备（P0/P1/P2/P3）
+* [x] 0612｜HCL 按四层分类列出已支持设备（P0/P1/P2/P3）（EV-20261226-03：docs/硬件适配矩阵.md 末「HCL 分层索引与反馈入口」按 P0/P1/P2/P3 映射 153 项固定 ID，IDs 与数量由 make check-hw 校验）
 
 * [ ] 0613｜每个设备记录：厂商、型号、芯片、驱动状态（完整/部分/实验性）、测试机器
 
-* [ ] 0614｜明确列出"已知不支持"设备清单
+* [x] 0614｜明确列出"已知不支持"设备清单（EV-20261226-03：docs/硬件适配矩阵.md 「缺失/仅检测/未评估」行及「验收边界」明确列出已知不支持与未完整覆盖能力）
 
-* [ ] 0615｜实验性驱动单独标注，不混在稳定列表
+* [x] 0615｜实验性驱动单独标注，不混在稳定列表（EV-20261226-03：docs/硬件适配矩阵.md 验收边界 + drivers/reference/SUPPORTED-HARDWARE.md + docs/compatibility.md 将独立参考实现与实验性/部分能力单列，不与稳定列表混列）
 
 * [ ] 0616｜HCL 随版本更新，发布页可查
 
-* [ ] 0617｜提供用户反馈入口（我的设备不工作 → 提交硬件信息）
+* [x] 0617｜提供用户反馈入口（我的设备不工作 → 提交硬件信息）（EV-20261226-03：.github/ISSUE_TEMPLATE/hardware-compatibility.yml 与 docs/硬件适配矩阵.md 反馈入口，要求附 nsh hwinfo、PCI/USB ID 与串口日志）
 
 ---
 
@@ -4799,11 +4807,11 @@ Realtek 系列（消费级主板最常见）
 
 ### 21\.A\.1 测试体系搭建
 
-* [ ] 1958｜单元测试框架接入，可一键运行
+* [x] 1958｜单元测试框架接入，可一键运行（EV-20261226-03：make check-reference 一键运行 6 个参考驱动宿主测试程序/15 个用例；make check-drivers 与 make check-host 提供分层契约与 173 个脚本回归入口；内核态单测另见 1960）
 
 * [ ] 1959｜单元测试覆盖率统计可用（核心模块目标 \_\_\_\_\_\_%）
 
-* [ ] 1960｜内核模块可做单元测试（mock 硬件抽象层）
+* [~] 1960｜内核模块可做单元测试（mock 硬件抽象层）（EV-20261226-02：drivers/reference/ 以 ref_io_t mock 硬件抽象层实现核心驱动宿主单元测试，全部 15 个用例通过；但内核模块自身的单元测试接入尚未完成）
 
 * [ ] 1961｜集成测试用例集存在且可运行
 
@@ -5181,9 +5189,9 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2122｜系统调用参考手册（逐个调用：参数、返回值、错误码、示例）
 
-* [ ] 2123｜驱动开发指南（框架、注册、注意事项）
+* [x] 2123｜驱动开发指南（框架、注册、注意事项）（EV-20261226-02：docs/specs/driver-layout.md 定义 drivers/ 目录、公共头、构建接线、probe 契约与验证门禁；docs/驱动移植指南.md 补充分层与接入步骤）
 
-* [ ] 2124｜驱动移植指南（从 Linux 移植的差异说明）
+* [x] 2124｜驱动移植指南（从 Linux 移植的差异说明）（EV-20261226-02：docs/驱动移植指南.md 逐项对照 Linux 与 Novus 的内核模型、类型、I/O、块层、事件、显示、中断与同步差异，并给出接口映射与移植步骤；drivers/reference/ROADMAP.md 给出按波次计划）
 
 * [ ] 2125｜图形框架开发指南（窗口、控件、渲染）
 
