@@ -49,4 +49,13 @@ run_case test_cpu_mem drivers/reference/tests/test_cpu_mem.c \
   drivers/reference/cpu/smp_ap.c \
   drivers/reference/memory/pmm_buddy.c
 
+run_case test_bus_irq drivers/reference/tests/test_bus_irq.c \
+  -Idrivers/reference/bus -Idrivers/reference/irq -Idrivers/reference/cpu \
+  drivers/reference/bus/pci.c \
+  drivers/reference/irq/ioapic.c
+
+run_case test_net_e1000 drivers/reference/tests/test_net_e1000.c \
+  -Idrivers/reference/bus -Idrivers/reference/net \
+  drivers/reference/net/e1000.c
+
 echo "reference: all driver tests passed"

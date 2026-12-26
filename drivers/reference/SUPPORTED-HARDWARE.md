@@ -59,7 +59,25 @@
 | 2 MiB/1 GiB 大页、内存热插拔、ECC、NUMA 节点 | — | **未实现** | 仅按 4 KiB 页管理 | — | 缺失/部分 |
 | 页表与地址空间 | — | **未实现** | 本目录只管物理页，不含虚拟内存 | — | 已有（`kernel/vmm.c`、`kernel/vm.c`） |
 
-## 6. 建议的真机 / 模拟机验证组合
+## 6. 总线与中断（Wave 2）
+
+| 能力 | 接口与依据 | 支持程度 | 覆盖范围 | 宿主验证 | 内核现状 |
+|---|---|---|---|---|---|
+| PCI 配置空间枚举 | 0xCF8/0xCFC 与 PCIe ECAM | **完整** | 最多 8 条总线、按 vendor/device/class 查找、命令与状态寄存器、IRQ line/pin | `bus.pci` | 已有（`kernel/pci.c`） |
+| BAR 尺寸探测 | PCI 规范 | **完整** | 32/64 位内存 BAR 与 I/O BAR 的 all-ones 探测与上限保护 | `bus.pci` | 已有 |
+| 能力链 | MSI / MSI-X / PCIe | **部分** | 遍历有界能力链并标记 MSI/MSI-X/PCIe 存在性；未编程 MSI 向量 | `bus.pci` | 部分 |
+| IOAPIC 中断路由 | IOREGSEL/IOREDTBL 窗口 | **完整** | 读取版本与条目数、ISA/PCI 路由、电平/低有效、屏蔽、LAPIC EOI | `irq.ioapic` | 已有（`kernel/irq.c`） |
+| MSI / MSI-X 中断投递 | PCI 能力 | **未实现** | 仅识别能力，未建立消息地址/数据 | — | 部分 |
+
+## 7. 网络（Wave 2）
+
+| 设备 / 控制器 | 接口与依据 | 支持程度 | 覆盖范围 | 宿主验证 | 内核现状 |
+|---|---|---|---|---|---|
+| Intel 82540EM / e1000 | PCI BAR0 MMIO + TX/RX 描述符环 | **完整** | 控制器复位、链路检测、MAC 解码、32 项 TX/RX 环、轮询收发、中断确认、统计 | `net.e1000` | 已有（`drivers/net/net_e1000.c`） |
+| e1000e / igb / rtl8139 / virtio-net | PCI NIC | **部分** | 本目录未重写；内核现有实现完整 | — | 已有（`drivers/net/`） |
+| 中断模式收发、TSO、RSS、多队列 | — | **未实现** | 当前为单队列轮询模式 | — | 部分 |
+
+## 8. 建议的真机 / 模拟机验证组合
 
 | 目的 | QEMU 参数或机型 | 预期现象 |
 |---|---|---|
@@ -67,6 +85,7 @@
 | USB 键鼠 | `-device qemu-xhci -device usb-kbd -device usb-mouse` | `[USB]` 端口连接与 HID 接口就绪 |
 | AHCI | `-device ahci,id=ahci -device ide-hd,bus=ahci.0` | 控制器识别、磁盘可读 |
 | NVMe | `-device nvme,drive=nv,serial=test` | 命名空间识别、读写成功 |
+| e1000 网卡 | `-device e1000,netdev=net0 -netdev user,id=net0` | PCI 枚举到 8086:100e，链路 up，收发环工作 |
 | GOP 显示 | 任意带 OVMF 的 UEFI 启动 | 线性帧缓冲绑定成功并进入桌面 |
 
 真机验收按 [`tests/hardware/driver-checklist.md`](../../tests/hardware/driver-checklist.md)

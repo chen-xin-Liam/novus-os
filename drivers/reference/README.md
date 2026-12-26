@@ -24,8 +24,13 @@ drivers/reference/
   block/          blk_common、ide_pio、ahci、nvme
   cpu/            acpi_madt、smp_ap
   memory/         pmm_buddy
-  tests/          test_input / test_display / test_block / test_cpu_mem + run-all.sh
+  bus/            pci（配置空间、BAR、capabilities）
+  irq/            ioapic（重定向表、LAPIC EOI）
+  net/            e1000（82540EM）
+  tests/          test_input / test_display / test_block / test_cpu_mem /
+                  test_bus_irq / test_net_e1000 + run-all.sh
   SUPPORTED-HARDWARE.md   支持的硬件清单
+  ROADMAP.md              按波次推进的 Linux 类别重写路线图
 ```
 
 ## 覆盖的核心能力
@@ -35,13 +40,15 @@ drivers/reference/
 - **硬盘**：ATA/IDE PIO（LBA28 与 LBA48 的 IDENTIFY/读写/flush）、AHCI（命令列表 + PRDT、PRP、ATA FIS、带超时的完成轮询）、NVMe（管理队列与 I/O 队列对、Identify 命名空间、PRP 列表、读/写提交与完成相位）。
 - **CPU**：RSDP/XSDT/RSDT 遍历与校验和、MADT 解析（Local APIC、x2APIC、IO APIC、中断源覆盖、APIC 地址覆盖）、INIT + 两次 SIPI 的 AP 启动序列与逐 AP 栈分配。
 - **内存**：基于固件内存映射的 buddy 物理页分配器（4 KiB 页、order 0..16、精确合并、可用页统计）。
+- **总线与中断**：PCI/PCIe 配置空间枚举（0xCF8/CFC 与 ECAM、BAR 尺寸探测、MSI/MSI-X/PCIe 能力链）、IOAPIC 重定向表编程（ISA/PCI 路由、屏蔽、LAPIC EOI）。
+- **网络**：Intel 82540EM（e1000）轮询模式网卡（复位、链路检测、MAC 解析、32 项 TX/RX 描述符环、中断确认与统计）。
 
 ## 构建与测试
 
 参考驱动不进入固件构建，只在宿主上编译运行：
 
 ```bash
-bash drivers/reference/tests/run-all.sh          # 全部 4 个测试程序、12 个用例
+bash drivers/reference/tests/run-all.sh          # 全部 6 个测试程序、15 个用例
 make check-reference                             # 等价入口
 ```
 
