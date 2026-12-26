@@ -1,0 +1,53 @@
+name: 硬件兼容反馈 (HCL)
+description: 设备未被识别、驱动状态与实测不符，或需要新增支持时提交
+title: "[HCL] "
+labels: ["hardware", "hcl"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请运行 `nsh hwinfo` 与 `make check-hw`，并附 PCI/USB ID 与串口日志；
+        状态定义见 `docs/硬件适配矩阵.md`，分层索引见该文末「HCL 分层索引与反馈入口」。
+  - type: input
+    id: device
+    attributes:
+      label: 设备厂商与型号
+      placeholder: "例如：Intel AX200 / Realtek RTL8168 / Sandisk Extreme USB"
+    validations:
+      required: true
+  - type: input
+    id: ids
+    attributes:
+      label: PCI / USB 设备 ID
+      placeholder: "例如：8086:100e 或 0781:5583"
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 验收层级
+      options: ["P0 必需", "P1 体验核心", "P2 联网", "P3 完整度"]
+    validations:
+      required: true
+  - type: dropdown
+    id: observed
+    attributes:
+      label: 实测状态
+      options: ["未识别", "仅检测", "部分可用", "可用但异常", "完全可用"]
+    validations:
+      required: true
+  - type: textarea
+    id: hwinfo
+    attributes:
+      label: nsh hwinfo / 串口日志
+      description: 请粘贴相关输出，不要上传含个人凭据的日志
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤与预期行为
+      placeholder: "1. 启动 ... 2. 插入设备 ... 预期：..."
+    validations:
+      required: true

@@ -1,0 +1,26 @@
+name: 功能请求
+description: 提出新功能、驱动或验收项改进建议
+title: "[FEATURE] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 背景与动机
+      description: 说明使用场景与当前缺口，避免与已有实现重复
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 包括接口、lint/文档/测试门禁与对应的验收清单编号（如有）
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 涉及范围
+      options: ["内核/驱动", "应用/桌面", "文档/验收", "构建/CI"]
+    validations:
+      required: true
