@@ -1,10 +1,10 @@
 //! `sha1sum`: print or check SHA1 (160-bit) message digests.
 //!
-//! Legacy downloads and checksum manifests still use SHA-1, and scripts
-//! calling `sha1sum FILE` previously failed with "command not found". This
-//! module embeds the compact FIPS 180-4 SHA-1 compression function (like
-//! md5sum carries its own MD5) and streams input in `fs::IO_MAX` chunks. Input is hashed in `fs::IO_MAX` chunks,
-//! which lets files larger than any fixed shell buffer work without a heap.
+//! Legacy downloads and checksum manifests still use SHA-1. This module
+//! embeds the compact FIPS 180-4 SHA-1 compression function and streams
+//! input in `fs::IO_MAX` chunks, so files larger than any fixed shell buffer
+//! work without a heap. Option parsing, path resolution, diagnostics and
+//! checksum-list verification follow GNU coreutils 8.32.
 //!
 //! Supported forms:
 //!   sha1sum [FILE]...              classic "<hex>  <name>" (GNU default)
@@ -13,17 +13,54 @@
 //!   sha1sum -z FILE                NUL-terminated lines, no name escaping
 //!   sha1sum -c [--quiet] [--status] [--warn] [--strict]
 //!             [--ignore-missing] [LIST]...
-//!                                    verify checksum lines from LIST or stdin
+//!                                 verify checksum lines from LIST or stdin
 //!
 //! Like GNU, names containing a backslash or newline are escaped with a
 //! leading backslash on the line and `\\` / `\n` in the name (disabled by
-//! -z), and checking accepts both GNU classic lines and BSD tag lines.
+//! -z), and checking accepts both GNU classic lines ("hex  name" / "hex
+//! *name") and BSD tag lines ("SHA1 (name) = hex"), relative or absolute
+//! names.
 
+use super::csplit::{abs_raw_path, errno_text, lexical_path_error, PATH_TARGET_NO_CREATE};
+use super::cut::put_filename;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{SVC_EACCES, SVC_EIO, SVC_EISDIR, SVC_ENOENT};
 
-const SHA1SUM_USAGE: &[u8] =
-    b"usage: sha1sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
+const SHA1SUM_HELP: &str = r#"Usage: sha1sum [OPTION]... [FILE]...
+Print or check SHA1 (160-bit) checksums.
+
+With no FILE, or when FILE is -, read standard input.
+
+  -b, --binary         read in binary mode
+  -c, --check          read SHA1 sums from the FILEs and check them
+      --tag            create a BSD-style checksum
+  -t, --text           read in text mode (default)
+  -z, --zero           end each output line with NUL, not newline,
+                       and disable file name escaping
+
+The following five options are useful only when verifying checksums:
+      --ignore-missing  don't fail or report status for missing files
+      --quiet          don't print OK for each successfully verified file
+      --status         don't output anything, status code shows success
+      --strict         exit non-zero for improperly formatted checksum lines
+  -w, --warn           warn about improperly formatted checksum lines
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+The sums are computed as described in FIPS-180-1.  When checking, the input
+should be a former output of this program.  The default mode is to print a
+line with checksum, a space, a character indicating input mode ('*' for binary,
+' ' for text or where binary is insignificant), and name for each FILE.
+
+Note: There is no difference between binary mode and text mode on GNU systems.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/sha1sum>
+or available locally via: info '(coreutils) sha1sum invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -47,7 +84,6 @@ fn put_usize(out: &mut dyn Sink, mut n: usize) {
     }
     out.write(&buf[i..]);
 }
-
 
 /* ---- SHA-1 (FIPS 180-4) -------------------------------------------- */
 
@@ -196,30 +232,24 @@ fn parse_hex40(s: &[u8]) -> Option<[u8; 20]> {
 
 /* ---- file/stdin hashing -------------------------------------------- */
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HErr {
-    BadPath,
-    Missing,
-    Directory,
-    Open,
-    Read,
-}
-
-fn err_text(e: HErr) -> &'static str {
-    match e {
-        HErr::BadPath => "bad path",
-        HErr::Missing => "no such file",
-        HErr::Directory => "is a directory",
-        HErr::Open => "cannot open",
-        HErr::Read => "read error",
+/// Resolve NAME the way GNU sha1sum's fopen does: no tilde expansion and no
+/// path normalisation, with lexical ENOTDIR/ENOENT/ENAMETOOLONG checks so
+/// `file/` and `file/.` report `Not a directory` while missing files keep
+/// their raw spelling in diagnostics.
+fn path_abs(shell: &Shell, name: &[u8], abs: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+    let n = abs_raw_path(shell, name, abs)?;
+    let e = lexical_path_error(&abs[..n], PATH_TARGET_NO_CREATE);
+    if e != 0 {
+        return Err(e);
     }
+    Ok(n)
 }
 
-fn diag(out: &mut dyn Sink, name: &[u8], e: HErr) {
+fn diag(out: &mut dyn Sink, name: &[u8], code: i64) {
     puts(out, "sha1sum: ");
-    putb(out, name);
+    put_filename(out, name);
     puts(out, ": ");
-    puts(out, err_text(e));
+    puts(out, errno_text(code));
     puts(out, "\n");
 }
 
@@ -241,24 +271,21 @@ fn hash_named(
     name: &[u8],
     stdin: &mut Stdin,
     allow_stdin: bool,
-) -> Result<[u8; 20], HErr> {
+) -> Result<[u8; 20], i64> {
     if allow_stdin && name == b"-" {
         return Ok(hash_stdin(stdin));
     }
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(name, &mut abs);
-    if n == 0 {
-        return Err(HErr::BadPath);
-    }
+    let n = path_abs(shell, name, &mut abs)?;
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
-        Some(st) if st.mode == fs::MODE_DIR => return Err(HErr::Directory),
-        None => return Err(HErr::Missing),
+        Some(st) if st.mode == fs::MODE_DIR => return Err(SVC_EISDIR),
+        None => return Err(SVC_ENOENT),
         Some(_) => {}
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
-        None => return Err(HErr::Open),
+        None => return Err(SVC_EACCES),
     };
     let mut h = Sha1::new();
     let mut buf = [0u8; fs::IO_MAX];
@@ -266,7 +293,7 @@ fn hash_named(
     loop {
         let r = fs::read(fd, &mut buf);
         if r < 0 {
-            err = Some(HErr::Read);
+            err = Some(SVC_EIO);
             break;
         }
         if r == 0 {
@@ -348,33 +375,64 @@ fn emit_digest(
 
 /* ---- option parsing ------------------------------------------------ */
 
+#[derive(Clone, Copy)]
 struct Opts {
-    binary: bool,
+    /// -1 default, 0 for -t/--text, 1 for -b/--binary or --tag (GNU keeps
+    /// the same tri-state so option validation can tell "unspecified" from
+    /// an explicit text/binary mode).
+    binary: i8,
     tag: bool,
     zero: bool,
     check: bool,
+    /// GNU's last-one-wins verification mode: --status sets status_only,
+    /// -w/--warn sets warn, --quiet sets quiet, each clearing the others.
+    status_only: bool,
     quiet: bool,
-    status: bool,
     warn: bool,
     strict: bool,
     ignore_missing: bool,
-    help: bool,
-    version: bool,
+}
+
+const OPT_IGNORE_MISSING: u8 = 1;
+const OPT_QUIET: u8 = 2;
+const OPT_STATUS: u8 = 3;
+const OPT_STRICT: u8 = 4;
+const OPT_TAG: u8 = 5;
+const OPT_HELP: u8 = 6;
+const OPT_VERSION: u8 = 7;
+
+/// GNU 8.32 sha1sum long_options order (getopt_long ambiguity diagnostics
+/// list possibilities in this exact order).
+const LONG_OPTS: [(&[u8], u8); 12] = [
+    (b"binary", b'b'),
+    (b"check", b'c'),
+    (b"ignore-missing", OPT_IGNORE_MISSING),
+    (b"quiet", OPT_QUIET),
+    (b"status", OPT_STATUS),
+    (b"text", b't'),
+    (b"warn", b'w'),
+    (b"strict", OPT_STRICT),
+    (b"tag", OPT_TAG),
+    (b"zero", b'z'),
+    (b"help", OPT_HELP),
+    (b"version", OPT_VERSION),
+];
+
+fn try_help(out: &mut dyn Sink) {
+    puts(out, "Try 'sha1sum --help' for more information.\n");
 }
 
 fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Result<(Opts, usize), i32> {
     let mut o = Opts {
-        binary: false,
+        binary: -1,
         tag: false,
         zero: false,
         check: false,
+        status_only: false,
         quiet: false,
-        status: false,
         warn: false,
         strict: false,
         ignore_missing: false,
-        help: false,
-        version: false,
     };
     let mut nops = 0usize;
     let mut only_operands = false;
@@ -401,38 +459,89 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
                 Some(k) => &body[..k],
                 None => body,
             };
-            let known = match name {
-                b"binary" | b"text" | b"check" | b"tag" | b"zero" | b"quiet" | b"status"
-                | b"warn" | b"strict" | b"ignore-missing" | b"help" | b"version" => true,
-                _ => false,
-            };
-            if !known {
+            let mut exact: Option<usize> = None;
+            let mut mcount = 0usize;
+            let mut matches = [0usize; 12];
+            let mut idx = 0usize;
+            while idx < LONG_OPTS.len() {
+                let canon = LONG_OPTS[idx].0;
+                if canon.len() == name.len() && canon == name {
+                    exact = Some(idx);
+                    break;
+                }
+                if name.len() < canon.len() && &canon[..name.len()] == name {
+                    matches[mcount] = idx;
+                    mcount += 1;
+                }
+                idx += 1;
+            }
+            let found = if let Some(x) = exact {
+                x
+            } else if mcount == 0 {
                 puts(out, "sha1sum: unrecognized option '--");
                 putb(out, body);
                 puts(out, "'\n");
-                puts(out, "Try 'sha1sum --help' for more information.\n");
+                try_help(out);
                 return Err(1);
-            }
+            } else if mcount > 1 {
+                puts(out, "sha1sum: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut j = 0usize;
+                while j < mcount {
+                    puts(out, " '--");
+                    putb(out, LONG_OPTS[matches[j]].0);
+                    puts(out, "'");
+                    j += 1;
+                }
+                puts(out, "\n");
+                try_help(out);
+                return Err(1);
+            } else {
+                matches[0]
+            };
+            let (canon, val) = LONG_OPTS[found];
             if eq_at.is_some() {
                 puts(out, "sha1sum: option '--");
-                putb(out, name);
+                putb(out, canon);
                 puts(out, "' doesn't allow an argument\n");
-                puts(out, "Try 'sha1sum --help' for more information.\n");
+                try_help(out);
                 return Err(1);
             }
-            match name {
-                b"binary" => o.binary = true,
-                b"text" => o.binary = false,
-                b"check" => o.check = true,
-                b"tag" => o.tag = true,
-                b"zero" => o.zero = true,
-                b"quiet" => o.quiet = true,
-                b"status" => o.status = true,
-                b"warn" => o.warn = true,
-                b"strict" => o.strict = true,
-                b"ignore-missing" => o.ignore_missing = true,
-                b"help" => o.help = true,
-                b"version" => o.version = true,
+            match val {
+                b'b' => o.binary = 1,
+                b'c' => o.check = true,
+                b't' => o.binary = 0,
+                b'w' => {
+                    o.status_only = false;
+                    o.warn = true;
+                    o.quiet = false;
+                }
+                b'z' => o.zero = true,
+                OPT_IGNORE_MISSING => o.ignore_missing = true,
+                OPT_QUIET => {
+                    o.status_only = false;
+                    o.warn = false;
+                    o.quiet = true;
+                }
+                OPT_STATUS => {
+                    o.status_only = true;
+                    o.warn = false;
+                    o.quiet = false;
+                }
+                OPT_STRICT => o.strict = true,
+                OPT_TAG => {
+                    o.tag = true;
+                    o.binary = 1;
+                }
+                OPT_HELP => {
+                    out.write(SHA1SUM_HELP.as_bytes());
+                    return Err(0);
+                }
+                OPT_VERSION => {
+                    puts(out, "sha1sum (Novus OS nsh) 1.0\n");
+                    return Err(0);
+                }
                 _ => {}
             }
             i += 1;
@@ -442,16 +551,20 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
             let mut j = 1usize;
             while j < a.len() {
                 match a[j] {
-                    b'b' => o.binary = true,
-                    b't' => o.binary = false,
+                    b'b' => o.binary = 1,
+                    b't' => o.binary = 0,
                     b'c' => o.check = true,
-                    b'w' => o.warn = true,
+                    b'w' => {
+                        o.status_only = false;
+                        o.warn = true;
+                        o.quiet = false;
+                    }
                     b'z' => o.zero = true,
                     ch => {
                         puts(out, "sha1sum: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        puts(out, "Try 'sha1sum --help' for more information.\n");
+                        try_help(out);
                         return Err(1);
                     }
                 }
@@ -471,17 +584,35 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
     Ok((o, nops))
 }
 
+fn option_error(out: &mut dyn Sink, msg: &str) -> i32 {
+    puts(out, "sha1sum: ");
+    puts(out, msg);
+    puts(out, "\n");
+    try_help(out);
+    1
+}
+
 /* ---- checksum-list verification ------------------------------------ */
 
-struct Stats {
+struct CheckStats {
+    /// True once at least one line parsed and its computed digest matched.
     matched: bool,
     mismatch: usize,
     unreadable: usize,
     malformed: usize,
+    properly_formatted: bool,
 }
 
-fn is_white(c: u8) -> bool {
-    c == b' ' || c == b'\t'
+impl CheckStats {
+    fn new() -> CheckStats {
+        CheckStats {
+            matched: false,
+            mismatch: 0,
+            unreadable: 0,
+            malformed: 0,
+            properly_formatted: false,
+        }
+    }
 }
 
 struct ParsedLine<'a> {
@@ -489,8 +620,13 @@ struct ParsedLine<'a> {
     expect: [u8; 20],
 }
 
-/// Decode GNU's `\\` and `\n` name escapes. Returns `None` when the decoded
-/// name would exceed the fixed line buffer.
+fn is_white(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// GNU filename_unescape: only `\\` and `\n` are accepted after a leading
+/// escaping backslash; a dangling or unknown escape makes the line
+/// improperly formatted.
 fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Option<&'a [u8]> {
     if !escaped {
         return Some(raw);
@@ -498,31 +634,31 @@ fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Opt
     let mut n = 0usize;
     let mut i = 0usize;
     while i < raw.len() {
-        let mut b = raw[i];
-        if b == b'\\' && i + 1 < raw.len() {
-            i += 1;
-            match raw[i] {
-                b'\\' => b = b'\\',
-                b'n' => b = b'\n',
-                other => {
-                    /* GNU keeps the backslash for an unknown escape. */
-                    if n + 2 > dec.len() {
-                        return None;
-                    }
-                    dec[n] = b'\\';
-                    dec[n + 1] = other;
-                    n += 2;
-                    i += 1;
-                    continue;
-                }
+        let b = raw[i];
+        if b == b'\\' {
+            if i + 1 >= raw.len() {
+                return None;
             }
+            i += 1;
+            let outb = match raw[i] {
+                b'n' => b'\n',
+                b'\\' => b'\\',
+                _ => return None,
+            };
+            if n >= dec.len() {
+                return None;
+            }
+            dec[n] = outb;
+            n += 1;
+            i += 1;
+        } else {
+            if b == 0 || n >= dec.len() {
+                return None;
+            }
+            dec[n] = b;
+            n += 1;
+            i += 1;
         }
-        if n >= dec.len() {
-            return None;
-        }
-        dec[n] = b;
-        n += 1;
-        i += 1;
     }
     Some(&dec[..n])
 }
@@ -532,6 +668,8 @@ fn parse_check_line<'a>(
     dec: &'a mut [u8; 2048],
     bsd_reversed: &mut i8,
 ) -> Option<ParsedLine<'a>> {
+    /* GNU skips leading blanks before checking for the escaping backslash or
+     * the digest (`   hash  name` is accepted). */
     let mut i = 0usize;
     while i < line.len() && is_white(line[i]) {
         i += 1;
@@ -543,7 +681,8 @@ fn parse_check_line<'a>(
         false
     };
     let body = &line[i..];
-    /* BSD tag form: "SHA1 (name) = <hex>" (space after SHA1 optional). */
+
+    /* BSD tag form: "SHA1 (name) = <hex>" (the space after SHA1 is optional). */
     if body.len() >= 4 && &body[..4] == b"SHA1" {
         let mut j = 4usize;
         if j < body.len() && body[j] == b' ' {
@@ -551,6 +690,7 @@ fn parse_check_line<'a>(
         }
         if j < body.len() && body[j] == b'(' {
             let name_start = j + 1;
+            /* Find the last ')' so file names containing ')' still parse. */
             let mut p = body.len();
             let mut close = None;
             while p > name_start {
@@ -582,6 +722,13 @@ fn parse_check_line<'a>(
         }
         return None;
     }
+
+    /* GNU classic form.  After the hex digest exactly one whitespace byte is
+     * the separator.  A following ' ' or '*' is the text/binary indicator and
+     * is consumed unless the first line established the one-space "BSD
+     * reversed" layout; otherwise the name starts immediately after the first
+     * whitespace (so a filename with no leading space works with just one
+     * space after the digest). */
     if body.len() < 42 {
         return None;
     }
@@ -604,10 +751,17 @@ fn parse_check_line<'a>(
     Some(ParsedLine { name, expect })
 }
 
-struct ListCounts {
-    parsed: usize,
-    malformed: usize,
-    bsd_reversed: i8,
+/// Emit a file name on a verification result line.  GNU only escapes here
+/// (and adds the leading line backslash) when the name contains a newline;
+/// plain backslashes stay literal in OK/FAILED lines.
+fn emit_check_name(out: &mut dyn Sink, name: &[u8]) {
+    let needs = name.iter().any(|&c| c == b'\n') && true;
+    if needs {
+        out.write(b"\\");
+        emit_escaped(out, name);
+    } else {
+        putb(out, name);
+    }
 }
 
 fn list_line(
@@ -615,13 +769,15 @@ fn list_line(
     lineno: usize,
     overflow: bool,
     list_name: &[u8],
+    list_uses_stdin: bool,
     o: &Opts,
+    bsd_reversed: &mut i8,
     shell: &mut Shell,
     stdin: &mut Stdin,
     out: &mut dyn Sink,
-    st: &mut Stats,
-    lc: &mut ListCounts,
+    st: &mut CheckStats,
 ) {
+    /* Comment lines start with '#' in column one and are ignored entirely. */
     if line.first() == Some(&b'#') {
         return;
     }
@@ -629,18 +785,19 @@ fn list_line(
     let parsed = if overflow {
         None
     } else {
-        parse_check_line(line, &mut dec, &mut lc.bsd_reversed)
+        parse_check_line(line, &mut dec, bsd_reversed)
+    };
+    let parsed = match parsed {
+        Some(p) if list_uses_stdin && p.name == b"-" => None,
+        other => other,
     };
     let p = match parsed {
-        Some(p) => {
-            lc.parsed += 1;
-            p
-        }
+        Some(p) => p,
         None => {
-            lc.malformed += 1;
-            if o.warn && !o.status {
+            st.malformed += 1;
+            if o.warn {
                 puts(out, "sha1sum: ");
-                putb(out, list_name);
+                put_filename(out, list_name);
                 puts(out, ": ");
                 put_usize(out, lineno);
                 puts(out, ": improperly formatted SHA1 checksum line\n");
@@ -648,27 +805,30 @@ fn list_line(
             return;
         }
     };
-    match hash_named(shell, p.name, stdin, false) {
-        Err(HErr::Missing) if o.ignore_missing => {}
+    st.properly_formatted = true;
+    match hash_named(shell, p.name, stdin, !list_uses_stdin) {
+        Err(e) if e == SVC_ENOENT && o.ignore_missing => {}
         Err(e) => {
             st.unreadable += 1;
+            /* Even --status still reports why a listed file could not be
+             * opened; it only suppresses the verification summary lines. */
             diag(out, p.name, e);
-            if !o.status {
-                putb(out, p.name);
+            if !o.status_only {
+                emit_check_name(out, p.name);
                 puts(out, ": FAILED open or read\n");
             }
         }
         Ok(actual) => {
             if actual == p.expect {
                 st.matched = true;
-                if !o.status && !o.quiet {
-                    putb(out, p.name);
+                if !o.status_only && !o.quiet {
+                    emit_check_name(out, p.name);
                     puts(out, ": OK\n");
                 }
             } else {
                 st.mismatch += 1;
-                if !o.status {
-                    putb(out, p.name);
+                if !o.status_only {
+                    emit_check_name(out, p.name);
                     puts(out, ": FAILED\n");
                 }
             }
@@ -688,26 +848,25 @@ impl LineBuf {
         LineBuf { buf: [0u8; 2048], len: 0, overflow: false, lineno: 0 }
     }
 
-    fn emit(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
-            out: &mut dyn Sink, st: &mut Stats, lc: &mut ListCounts) {
+    fn emit(&mut self, list_name: &[u8], list_uses_stdin: bool, o: &Opts, bsd_reversed: &mut i8,
+            shell: &mut Shell, stdin: &mut Stdin, out: &mut dyn Sink, st: &mut CheckStats) {
         self.lineno += 1;
-        let mut n = self.len;
-        if n > 0 && self.buf[n - 1] == b'\r' {
-            n -= 1;
-        }
+        let n = self.len;
         let line = &self.buf[..n];
-        list_line(line, self.lineno, self.overflow, list_name, o, shell, stdin, out, st, lc);
+        list_line(line, self.lineno, self.overflow, list_name, list_uses_stdin, o,
+                  bsd_reversed, shell, stdin, out, st);
         self.len = 0;
         self.overflow = false;
     }
 
-    fn feed(&mut self, chunk: &[u8], list_name: &[u8], o: &Opts, shell: &mut Shell,
-            stdin: &mut Stdin, out: &mut dyn Sink, st: &mut Stats, lc: &mut ListCounts) {
+    fn feed(&mut self, chunk: &[u8], list_name: &[u8], list_uses_stdin: bool, o: &Opts,
+            bsd_reversed: &mut i8, shell: &mut Shell, stdin: &mut Stdin,
+            out: &mut dyn Sink, st: &mut CheckStats) {
         let mut i = 0usize;
         while i < chunk.len() {
             let b = chunk[i];
             if b == b'\n' {
-                self.emit(list_name, o, shell, stdin, out, st, lc);
+                self.emit(list_name, list_uses_stdin, o, bsd_reversed, shell, stdin, out, st);
             } else if self.len < self.buf.len() {
                 self.buf[self.len] = b;
                 self.len += 1;
@@ -718,38 +877,29 @@ impl LineBuf {
         }
     }
 
-    fn finish(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
-              out: &mut dyn Sink, st: &mut Stats, lc: &mut ListCounts) {
+    fn finish(&mut self, list_name: &[u8], list_uses_stdin: bool, o: &Opts, bsd_reversed: &mut i8,
+              shell: &mut Shell, stdin: &mut Stdin, out: &mut dyn Sink, st: &mut CheckStats) {
         if self.len != 0 || self.overflow {
-            self.emit(list_name, o, shell, stdin, out, st, lc);
+            self.emit(list_name, list_uses_stdin, o, bsd_reversed, shell, stdin, out, st);
         }
     }
 }
 
-/// Emit the summary for one checksum list. GNU resets its counters for each
-/// list and prints the warning right after that list's lines; a list with no
-/// valid entries instead gets the "no properly formatted" diagnostic, even
-/// under --quiet/--status, and contributes no generic malformed warning.
-fn finish_list(
+fn check_finish(
     list_name: &[u8],
-    stdin_list: bool,
     o: &Opts,
     out: &mut dyn Sink,
-    st: &mut Stats,
-    lc: &ListCounts,
+    st: &CheckStats,
 ) -> bool {
-    if lc.parsed == 0 {
+    if !st.properly_formatted {
+        /* GNU reports this even under --status/--quiet: the list itself was
+         * unusable, so silence would hide why the checksum run failed. */
         puts(out, "sha1sum: ");
-        if stdin_list {
-            puts(out, "'standard input'");
-        } else {
-            putb(out, list_name);
-        }
+        put_filename(out, list_name);
         puts(out, ": no properly formatted SHA1 checksum lines found\n");
         return false;
     }
-    st.malformed = lc.malformed;
-    if !o.status {
+    if !o.status_only {
         if st.malformed > 0 {
             puts(out, "sha1sum: WARNING: ");
             put_usize(out, st.malformed);
@@ -779,7 +929,7 @@ fn finish_list(
         }
         if o.ignore_missing && !st.matched {
             puts(out, "sha1sum: ");
-            putb(out, list_name);
+            put_filename(out, list_name);
             puts(out, ": no file was verified\n");
         }
     }
@@ -789,44 +939,54 @@ fn finish_list(
         && (!o.strict || st.malformed == 0)
 }
 
+fn check_list_read_error(out: &mut dyn Sink, list_name: &[u8]) {
+    puts(out, "sha1sum: ");
+    put_filename(out, list_name);
+    puts(out, ": read error\n");
+}
+
 fn check_list(
     list_name: &[u8],
     use_stdin: bool,
+    bsd_reversed: &mut i8,
     shell: &mut Shell,
     stdin: &mut Stdin,
     out: &mut dyn Sink,
     o: &Opts,
 ) -> bool {
-    let mut st = Stats { matched: false, mismatch: 0, unreadable: 0, malformed: 0 };
     let mut lb = LineBuf::new();
-    let mut lc = ListCounts { parsed: 0, malformed: 0, bsd_reversed: -1 };
+    let mut st = CheckStats::new();
     if use_stdin {
-        let dname: &[u8] = b"'standard input'";
+        let dname: &[u8] = b"standard input";
         let mut buf = [0u8; fs::IO_MAX];
         loop {
             let n = stdin.read(&mut buf);
             if n == 0 {
                 break;
             }
-            lb.feed(&buf[..n], dname, o, shell, stdin, out, &mut st, &mut lc);
+            lb.feed(&buf[..n], dname, true, o, bsd_reversed, shell, stdin, out, &mut st);
         }
-        lb.finish(dname, o, shell, stdin, out, &mut st, &mut lc);
-        return finish_list(dname, false, o, out, &mut st, &lc);
+        lb.finish(dname, true, o, bsd_reversed, shell, stdin, out, &mut st);
+        return check_finish(dname, o, out, &st);
     }
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(list_name, &mut abs);
-    if n == 0 {
-        diag(out, list_name, HErr::BadPath);
-        return false;
-    }
+    let n = match path_abs(shell, list_name, &mut abs) {
+        Ok(n) => n,
+        Err(e) => {
+            diag(out, list_name, e);
+            return false;
+        }
+    };
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         Some(s) if s.mode == fs::MODE_DIR => {
-            diag(out, list_name, HErr::Directory);
+            /* GNU opens the directory and reports ferror as a bare
+             * "<name>: read error" without a strerror suffix. */
+            check_list_read_error(out, list_name);
             return false;
         }
         None => {
-            diag(out, list_name, HErr::Missing);
+            diag(out, list_name, SVC_ENOENT);
             return false;
         }
         Some(_) => {}
@@ -834,32 +994,26 @@ fn check_list(
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            diag(out, list_name, HErr::Open);
+            diag(out, list_name, SVC_EACCES);
             return false;
         }
     };
     let mut buf = [0u8; fs::IO_MAX];
-    let mut ok = true;
     loop {
         let r = fs::read(fd, &mut buf);
         if r < 0 {
-            diag(out, list_name, HErr::Read);
-            ok = false;
-            break;
+            fs::close(fd);
+            check_list_read_error(out, list_name);
+            return false;
         }
         if r == 0 {
             break;
         }
-        lb.feed(&buf[..r as usize], list_name, o, shell, stdin, out, &mut st, &mut lc);
-    }
-    if ok {
-        lb.finish(list_name, o, shell, stdin, out, &mut st, &mut lc);
+        lb.feed(&buf[..r as usize], list_name, false, o, bsd_reversed, shell, stdin, out, &mut st);
     }
     fs::close(fd);
-    if !ok {
-        return false;
-    }
-    finish_list(list_name, false, o, out, &mut st, &lc)
+    lb.finish(list_name, false, o, bsd_reversed, shell, stdin, out, &mut st);
+    check_finish(list_name, o, out, &st)
 }
 
 pub(super) fn cmd_sha1sum(
@@ -873,75 +1027,74 @@ pub(super) fn cmd_sha1sum(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    if o.help {
-        out.write(SHA1SUM_USAGE);
-        puts(out, "Print or check SHA1 (160-bit) checksums.\n\n");
-        puts(out, "  -b, --binary         read in binary mode\n");
-        puts(out, "  -c, --check          read SHA1 sums from FILEs and check them\n");
-        puts(out, "      --tag            create a BSD-style checksum\n");
-        puts(out, "  -t, --text           read in text mode (default)\n");
-        puts(out, "  -z, --zero           end each output line with NUL and disable escaping\n");
-        puts(out, "      --quiet          don't print OK for each verified file\n");
-        puts(out, "      --status         don't output anything, status code shows success\n");
-        puts(out, "      --strict         exit non-zero for improperly formatted lines\n");
-        puts(out, "  -w, --warn           warn about improperly formatted checksum lines\n");
-        puts(out, "      --ignore-missing don't fail or report status for missing files\n");
-        puts(out, "      --help           display this help and exit\n");
-        puts(out, "      --version        output version information and exit\n");
-        return 0;
+
+    /* GNU coreutils 8.32 validation order after option parsing. */
+    if o.tag && o.binary == 0 {
+        return option_error(out, "--tag does not support --text mode");
     }
-    if o.version {
-        puts(out, "sha1sum (Novus OS nsh) 1.0\n");
-        return 0;
+    if o.zero && o.check {
+        return option_error(out, "the --zero option is not supported when verifying checksums");
+    }
+    if o.tag && o.check {
+        return option_error(out, "the --tag option is meaningless when verifying checksums");
+    }
+    if o.binary >= 0 && o.check {
+        return option_error(out, "the --binary and --text options are meaningless when verifying checksums");
+    }
+    if o.ignore_missing && !o.check {
+        return option_error(out, "the --ignore-missing option is meaningful only when verifying checksums");
+    }
+    if o.status_only && !o.check {
+        return option_error(out, "the --status option is meaningful only when verifying checksums");
+    }
+    if o.warn && !o.check {
+        return option_error(out, "the --warn option is meaningful only when verifying checksums");
+    }
+    if o.quiet && !o.check {
+        return option_error(out, "the --quiet option is meaningful only when verifying checksums");
+    }
+    if o.strict && !o.check {
+        return option_error(out, "the --strict option is meaningful only when verifying checksums");
     }
 
-    if o.check {
-        if o.tag {
-            puts(out, "sha1sum: the --tag option is meaningless when verifying checksums\n");
-            puts(out, "Try 'sha1sum --help' for more information.\n");
-            return 1;
-        }
-        if o.zero {
-            puts(out, "sha1sum: the --zero option is not supported when verifying checksums\n");
-            puts(out, "Try 'sha1sum --help' for more information.\n");
-            return 1;
-        }
-        let mut failed = false;
+    if !o.check {
+        let mut rc = 0i32;
         if nops == 0 {
-            if !check_list(b"-", true, shell, stdin, out, &o) {
-                failed = true;
-            }
-        } else {
-            let mut k = 0usize;
-            while k < nops {
-                let name = cmd.argv[ops[k]];
-                let use_stdin = name == b"-";
-                if !check_list(name, use_stdin, shell, stdin, out, &o) {
-                    failed = true;
-                }
-                k += 1;
-            }
+            let dig = hash_stdin(stdin);
+            emit_digest(out, &dig, b"-", o.binary == 1, o.tag, o.zero);
+            return 0;
         }
-        return if failed { 1 } else { 0 };
+        let mut k = 0usize;
+        while k < nops {
+            let name = cmd.argv[ops[k]];
+            match hash_named(shell, name, stdin, true) {
+                Ok(dig) => emit_digest(out, &dig, name, o.binary == 1, o.tag, o.zero),
+                Err(e) => {
+                    diag(out, name, e);
+                    rc = 1;
+                }
+            }
+            k += 1;
+        }
+        return rc;
     }
 
-    let mut rc = 0i32;
+    let mut list_err = false;
+    let mut bsd_reversed: i8 = -1;
     if nops == 0 {
-        let dig = hash_stdin(stdin);
-        emit_digest(out, &dig, b"-", o.binary, o.tag, o.zero);
-        return 0;
-    }
-    let mut k = 0usize;
-    while k < nops {
-        let name = cmd.argv[ops[k]];
-        match hash_named(shell, name, stdin, true) {
-            Ok(dig) => emit_digest(out, &dig, name, o.binary, o.tag, o.zero),
-            Err(e) => {
-                diag(out, name, e);
-                rc = 1;
-            }
+        if !check_list(b"-", true, &mut bsd_reversed, shell, stdin, out, &o) {
+            list_err = true;
         }
-        k += 1;
+    } else {
+        let mut k = 0usize;
+        while k < nops {
+            let name = cmd.argv[ops[k]];
+            let use_stdin = name == b"-";
+            if !check_list(name, use_stdin, &mut bsd_reversed, shell, stdin, out, &o) {
+                list_err = true;
+            }
+            k += 1;
+        }
     }
-    rc
+    if list_err { 1 } else { 0 }
 }
