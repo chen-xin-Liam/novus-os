@@ -1443,6 +1443,7 @@ fn main() {
     test_shell_posix_653_tac_gnu_parity(&mut h);
     test_shell_posix_654_cmp_gnu_parity(&mut h);
     test_shell_posix_655_join_gnu_parity(&mut h);
+    test_shell_posix_656_truncate_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -19943,5 +19944,198 @@ fn test_shell_posix_655_join_gnu_parity(h: &mut Harness) {
     h.expect_out("join655.tilde_missing",
         "cd /tmp/j655; join '~/missing' u; echo rc=$?",
         "join: '~/missing': No such file or directory\nrc=1\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_656_truncate_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* truncate: GNU coreutils 8.32 full help/footer and long-option order,
+     * SIZE validation and INT64_MAX arithmetic overflow, C isspace parsing,
+     * GNU quoteaf() path diagnostics, lexical trailing-slash/dot handling,
+     * literal tilde operands, and relative reference ordering. */
+    h.expect_out("trunc656.setup",
+        "rm -rf /tmp/t656; mkdir -p /tmp/t656/d /tmp/t656/tdir; cd /tmp/t656; printf 'abcde' > f; printf 'xyz' > ref; printf 'x' > reg; echo ok",
+        "ok\n");
+    h.expect_out("trunc656.help_md5",
+        "truncate --help | md5sum",
+        "88e050eb26628dfc36834d89744a5ed2  -\n");
+    h.expect_out("trunc656.help_bytes",
+        "truncate --help | wc -c",
+        "1390\n");
+    h.expect_out("trunc656.help_tail",
+        "truncate --help | tail -n 1",
+        "or available locally via: info '(coreutils) truncate invocation'\n");
+    h.expect_out("trunc656.help_trans",
+        "truncate --help | grep 'Report any translation bugs'",
+        "Report any translation bugs to <https://translationproject.org/team/>\n");
+    h.expect_out("trunc656.help_abbrev",
+        "truncate --hel | md5sum",
+        "88e050eb26628dfc36834d89744a5ed2  -\n");
+    h.expect_out("trunc656.help_after_operand",
+        "cd /tmp/t656; truncate f --help | md5sum",
+        "88e050eb26628dfc36834d89744a5ed2  -\n");
+    h.expect_out("trunc656.version_abbrev",
+        "truncate --v; echo rc=$?",
+        "truncate (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("trunc656.version_full",
+        "truncate --version; echo rc=$?",
+        "truncate (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("trunc656.ambig_empty",
+        "truncate --=; echo rc=$?",
+        "truncate: option '--=' is ambiguous; possibilities: '--no-create' '--io-blocks' '--reference' '--size' '--help' '--version'\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.ambig_empty_value",
+        "truncate --=x; echo rc=$?",
+        "truncate: option '--=x' is ambiguous; possibilities: '--no-create' '--io-blocks' '--reference' '--size' '--help' '--version'\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.bad_long_value",
+        "truncate --bogus=1; echo rc=$?",
+        "truncate: unrecognized option '--bogus=1'\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.help_arg",
+        "truncate --help=1; echo rc=$?",
+        "truncate: option '--help' doesn't allow an argument\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.no_create_arg",
+        "truncate --no-create=1; echo rc=$?",
+        "truncate: option '--no-create' doesn't allow an argument\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.short_missing_arg",
+        "truncate -s; echo rc=$?",
+        "truncate: option requires an argument -- 's'\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.long_missing_arg",
+        "truncate --size; echo rc=$?",
+        "truncate: option '--size' requires an argument\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.size_empty_value",
+        "truncate --size=; echo rc=$?",
+        "truncate: Invalid number: ''\nrc=1\n");
+    h.expect_out("trunc656.div_zero_slash",
+        "truncate -s /0; echo rc=$?",
+        "truncate: division by zero\nrc=1\n");
+    h.expect_out("trunc656.div_zero_percent",
+        "truncate -s %0; echo rc=$?",
+        "truncate: division by zero\nrc=1\n");
+    h.expect_out("trunc656.overflow_plus_max_plus_one",
+        "truncate -s +9223372036854775808; echo rc=$?",
+        "truncate: Invalid number: '+9223372036854775808': Value too large for defined data type\nrc=1\n");
+    h.expect_out("trunc656.overflow_pos_max_plus_one",
+        "truncate -s 9223372036854775808; echo rc=$?",
+        "truncate: Invalid number: '9223372036854775808': Value too large for defined data type\nrc=1\n");
+    h.expect_out("trunc656.overflow_neg_min_minus_one",
+        "truncate -s -9223372036854775809; echo rc=$?",
+        "truncate: Invalid number: '-9223372036854775809': Value too large for defined data type\nrc=1\n");
+    h.expect_out("trunc656.relative_conflict_before_stat",
+        "truncate -r /nope656 -s 3; echo rc=$?",
+        "truncate: you must specify a relative '--size' with '--reference'\nTry 'truncate --help' for more information.\nrc=1\n");
+    h.expect_out("trunc656.reference_missing",
+        "truncate -r /nope656 f; echo rc=$?",
+        "truncate: cannot stat '/nope656': No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.reference_missing_no_create",
+        "truncate -c -r /nope656 f; echo rc=$?",
+        "truncate: cannot stat '/nope656': No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.neg_min_accepted",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -s -9223372036854775808 f; echo rc=$?; wc -c < f",
+        "rc=0\n0\n");
+    h.expect_out("trunc656.add_overflow",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -s +9223372036854775807 f; echo rc=$?; wc -c < f",
+        "truncate: overflow extending size of file 'f'\nrc=1\n5\n");
+    h.expect_out("trunc656.add_overflow_reference",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -r ref -s +9223372036854775807 f; echo rc=$?; wc -c < f",
+        "truncate: overflow extending size of file 'f'\nrc=1\n5\n");
+    h.expect_out("trunc656.add_overflow_after_no_create_skip",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -c -r ref -s +9223372036854775807 nope656 f; echo rc=$?; wc -c < f",
+        "truncate: overflow extending size of file 'f'\nrc=1\n5\n");
+    h.expect_out("trunc656.tab_size",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -s $'\\t5' f; wc -c < f",
+        "5\n");
+    h.expect_out("trunc656.cr_size",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -s $'\\r5' f; wc -c < f",
+        "5\n");
+    h.expect_out("trunc656.vt_size",
+        "cd /tmp/t656; printf 'abc' > f; truncate -s $'\\v5' f; wc -c < f",
+        "5\n");
+    h.expect_out("trunc656.ff_size",
+        "cd /tmp/t656; printf 'abc' > f; truncate -s $'\\f5' f; wc -c < f",
+        "5\n");
+    h.expect_out("trunc656.nl_plus_size",
+        "cd /tmp/t656; printf 'abcde' > f; truncate -s $'\\n+2' f; wc -c < f",
+        "7\n");
+    h.expect_out("trunc656.newline_invalid_number",
+        "cd /tmp/t656; truncate -s $'a\\nb' f; echo rc=$?",
+        "truncate: Invalid number: 'a\\nb'\nrc=1\n");
+    h.expect_out("trunc656.long_no_create",
+        "cd /tmp/t656; rm -f n1; truncate --no-create --size=5 n1; echo rc=$?; test -e n1; echo ex=$?",
+        "rc=0\nex=1\n");
+    h.expect_out("trunc656.long_size_create",
+        "cd /tmp/t656; rm -f n2; truncate --size=5 n2; echo rc=$?; wc -c < n2",
+        "rc=0\n5\n");
+    h.expect_out("trunc656.long_io_blocks",
+        "cd /tmp/t656; printf 'a' > f; truncate --io-blocks --size=1 f; wc -c < f",
+        "4096\n");
+    h.expect_out("trunc656.long_reference",
+        "cd /tmp/t656; truncate --reference=ref f; wc -c < f",
+        "3\n");
+    h.expect_out("trunc656.trailing_slash_file_create",
+        "cd /tmp/t656; truncate -s 3 f/; echo rc=$?",
+        "truncate: cannot open 'f/' for writing: Is a directory\nrc=1\n");
+    h.expect_out("trunc656.trailing_slash_file_no_create",
+        "cd /tmp/t656; truncate -c -s 3 f/; echo rc=$?",
+        "truncate: cannot open 'f/' for writing: Not a directory\nrc=1\n");
+    h.expect_out("trunc656.trailing_slash_missing_create",
+        "cd /tmp/t656; truncate -s 3 nope/; echo rc=$?",
+        "truncate: cannot open 'nope/' for writing: Is a directory\nrc=1\n");
+    h.expect_out("trunc656.trailing_slash_missing_no_create",
+        "cd /tmp/t656; truncate -c -s 3 nope/; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("trunc656.dot_parent_regular",
+        "cd /tmp/t656; truncate -s 3 f/.; echo rc=$?",
+        "truncate: cannot open 'f/.' for writing: Not a directory\nrc=1\n");
+    h.expect_out("trunc656.dotdot_parent_regular_no_create",
+        "cd /tmp/t656; truncate -c -s 3 f/..; echo rc=$?",
+        "truncate: cannot open 'f/..' for writing: Not a directory\nrc=1\n");
+    h.expect_out("trunc656.parent_regular_create",
+        "cd /tmp/t656; truncate -s 3 reg/x; echo rc=$?",
+        "truncate: cannot open 'reg/x' for writing: Not a directory\nrc=1\n");
+    h.expect_out("trunc656.parent_regular_no_create",
+        "cd /tmp/t656; truncate -c -s 3 reg/x; echo rc=$?",
+        "truncate: cannot open 'reg/x' for writing: Not a directory\nrc=1\n");
+    h.expect_out("trunc656.parent_missing_create",
+        "cd /tmp/t656; truncate -s 3 nope/x; echo rc=$?",
+        "truncate: cannot open 'nope/x' for writing: No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.parent_missing_no_create",
+        "cd /tmp/t656; truncate -c -s 3 nope/x; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("trunc656.empty_operand_create",
+        "cd /tmp/t656; truncate -s 3 ''; echo rc=$?",
+        "truncate: cannot open '' for writing: No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.empty_operand_no_create",
+        "cd /tmp/t656; truncate -c -s 3 ''; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("trunc656.no_create_missing_operand",
+        "cd /tmp/t656; rm -f nope656; truncate -c -s 7 nope656; echo rc=$?; test -e nope656; echo ex=$?",
+        "rc=0\nex=1\n");
+    h.expect_out("trunc656.quote_open_newline",
+        "cd /tmp/t656; truncate -s 3 $'nl\\nf/x'; echo rc=$?",
+        "truncate: cannot open 'nl'$'\\n''f/x' for writing: No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.quote_open_apos",
+        "cd /tmp/t656; truncate -s 3 \"ap'f/x\"; echo rc=$?",
+        "truncate: cannot open \"ap'f/x\" for writing: No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.quote_open_ctrl",
+        "cd /tmp/t656; truncate -s 3 $'ct\\001f/x'; echo rc=$?",
+        "truncate: cannot open 'ct'$'\\001''f/x' for writing: No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.quote_stat_newline",
+        "cd /tmp/t656; truncate -r $'nl\\nf' f; echo rc=$?",
+        "truncate: cannot stat 'nl'$'\\n''f': No such file or directory\nrc=1\n");
+    h.expect_out("trunc656.quote_overflow_newline",
+        "cd /tmp/t656; truncate -s 5 $'ov\\nf'; truncate -s +9223372036854775807 $'ov\\nf'; echo rc=$?; wc -c < $'ov\\nf'",
+        "truncate: overflow extending size of file 'ov'$'\\n''f'\nrc=1\n5\n");
+    h.expect_out("trunc656.quote_overflow_apos",
+        "cd /tmp/t656; truncate -s 5 \"ap'f\"; truncate -s +9223372036854775807 \"ap'f\"; echo rc=$?; wc -c < \"ap'f\"",
+        "truncate: overflow extending size of file \"ap'f\"\nrc=1\n5\n");
+    h.expect_out("trunc656.quote_overflow_ctrl",
+        "cd /tmp/t656; truncate -s 5 $'ct\\001f'; truncate -s +9223372036854775807 $'ct\\001f'; echo rc=$?; wc -c < $'ct\\001f'",
+        "truncate: overflow extending size of file 'ct'$'\\001''f'\nrc=1\n5\n");
+    h.expect_out("trunc656.tilde_literal_create",
+        "cd /tmp/t656/tdir; truncate -s 3 '~'; echo rc=$?; wc -c < ./~",
+        "rc=0\n3\n");
+    h.expect_out("trunc656.tilde_literal_reference",
+        "cd /tmp/t656/tdir; truncate -s 3 '~'; printf 'abcd' > q; truncate -r '~' -s +1 q; echo rc=$?; wc -c < q",
+        "rc=0\n4\n");
     h.sh = Shell::new(0);
 }

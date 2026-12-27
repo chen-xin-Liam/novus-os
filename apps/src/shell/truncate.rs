@@ -1,28 +1,112 @@
-//! `truncate`: shrink or extend files to a specified size.
+//! `truncate`: shrink or extend files to a specified size (GNU coreutils 8.32).
 //!
 //! Supports `-c/--no-create`, `-o/--io-blocks` (4096-byte blocks),
 //! `-r/--reference=FILE`, and GNU size expressions with `+ - < > / %`
-//! modifiers and decimal/binary unit suffixes.
+//! modifiers and decimal/binary unit suffixes.  Diagnostics, option
+//! abbreviation/ambiguity handling, quoting and path error classification
+//! follow GNU coreutils 8.32.
 
 use super::{to_str, Cmd, Sink, Shell, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{
+    SVC_EACCES, SVC_EIO, SVC_EISDIR, SVC_EFBIG, SVC_ENAMETOOLONG, SVC_ENOENT, SVC_ENOSPC,
+    SVC_ENOTDIR, SVC_EOVERFLOW, SVC_EROFS,
+};
 
-const TRUNC_HELP: &str =
-    "Usage: truncate OPTION... FILE...\nShrink or extend the size of each FILE to the specified size\n\nA FILE argument that does not exist is created.\n\n  -c, --no-create        do not create any files\n  -o, --io-blocks        treat SIZE as number of IO blocks instead of bytes\n  -r, --reference=RFILE  base size on RFILE\n  -s, --size=SIZE        set or adjust the file size by SIZE bytes\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const TRUNC_HELP: &str = r#"Usage: truncate OPTION... FILE...
+Shrink or extend the size of each FILE to the specified size
+
+A FILE argument that does not exist is created.
+
+If a FILE is larger than the specified size, the extra data is lost.
+If a FILE is shorter, it is extended and the sparse extended part (hole)
+reads as zero bytes.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -c, --no-create        do not create any files
+  -o, --io-blocks        treat SIZE as number of IO blocks instead of bytes
+  -r, --reference=RFILE  base size on RFILE
+  -s, --size=SIZE        set or adjust the file size by SIZE bytes
+      --help     display this help and exit
+      --version  output version information and exit
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+SIZE may also be prefixed by one of the following modifying characters:
+'+' extend by, '-' reduce by, '<' at most, '>' at least,
+'/' round down to multiple of, '%' round up to multiple of.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/truncate>
+or available locally via: info '(coreutils) truncate invocation'
+"#;
 
 const TRUNC_BLOCK: u64 = 4096;
+
+const TRUNC_LONG: [&[u8]; 6] = [
+    b"no-create",
+    b"io-blocks",
+    b"reference",
+    b"size",
+    b"help",
+    b"version",
+];
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
 
-fn diag_name(out: &mut dyn Sink, prefix: &str, name: &[u8], tail: &str) {
-    puts(out, "truncate: ");
-    puts(out, prefix);
-    puts(out, "'");
-    putb(out, name);
-    puts(out, "'");
-    puts(out, tail);
+fn try_help(out: &mut dyn Sink) {
+    puts(out, "Try 'truncate --help' for more information.\n");
+}
+
+fn put_filename(out: &mut dyn Sink, name: &[u8]) {
+    super::cut::put_filename_always(out, name);
+}
+
+fn invalid_number(out: &mut dyn Sink, arg: &[u8]) {
+    puts(out, "truncate: Invalid number: ");
+    super::cut::quote_to(out, arg);
     puts(out, "\n");
+}
+
+fn overflow_number(out: &mut dyn Sink, arg: &[u8]) {
+    puts(out, "truncate: Invalid number: ");
+    super::cut::quote_to(out, arg);
+    puts(out, ": Value too large for defined data type\n");
+}
+
+fn cannot_open(out: &mut dyn Sink, name: &[u8], reason: &str) {
+    puts(out, "truncate: cannot open ");
+    put_filename(out, name);
+    puts(out, " for writing: ");
+    puts(out, reason);
+    puts(out, "\n");
+}
+
+fn cannot_stat(out: &mut dyn Sink, name: &[u8], reason: &str) {
+    puts(out, "truncate: cannot stat ");
+    put_filename(out, name);
+    puts(out, ": ");
+    puts(out, reason);
+    puts(out, "\n");
+}
+
+fn put_u64(out: &mut dyn Sink, mut x: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    if x == 0 {
+        puts(out, "0");
+        return;
+    }
+    while x > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    out.write(&buf[idx..]);
 }
 
 enum SuffixMult {
@@ -67,25 +151,22 @@ fn suffix_mult(s: &[u8]) -> SuffixMult {
     SuffixMult::Valid(r)
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum Mode { Set, Add, Sub, AtMost, AtLeast, RoundDown, RoundUp }
 
 struct SizeSpec { mode: Mode, value: u64 }
 
-fn invalid_number(out: &mut dyn Sink, arg: &[u8]) {
-    diag_name(out, "Invalid number: ", arg, "");
-}
-
-fn overflow_number(out: &mut dyn Sink, arg: &[u8]) {
-    diag_name(out, "Invalid number: ", arg, ": Value too large for defined data type");
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d)
 }
 
 fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpec> {
     let mut s = arg;
-    while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') { s = &s[1..]; }
+    while !s.is_empty() && is_space(s[0]) { s = &s[1..]; }
     if s.is_empty() { invalid_number(out, s); return None; }
     /* The diagnostic quotes the number after leading blanks and any
      * comparison/rounding operator (< > / %), but keeps a + or - sign:
-     * GNU's xstrtoumax sees "+5Z" as one number, while "<5Z" strips '<'. */
+     * GNU's xstrtoimax sees "+5Z" as one number, while "<5Z" strips '<'. */
     let mut diag = s;
     let mut mode = Mode::Set;
     let mut had_sign = false;
@@ -105,11 +186,12 @@ fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpe
                 b'/' => Mode::RoundDown, _ => Mode::RoundUp,
             };
             s = &s[1..];
-            while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t') { s = &s[1..]; }
+            while !s.is_empty() && is_space(s[0]) { s = &s[1..]; }
             diag = s;
             if s.is_empty() || (s[0] == b'+' || s[0] == b'-') {
                 if !s.is_empty() && (s[0] == b'+' || s[0] == b'-') {
-                    puts(out, "truncate: multiple relative modifiers specified\nTry 'truncate --help' for more information.\n");
+                    puts(out, "truncate: multiple relative modifiers specified\n");
+                    try_help(out);
                     return None;
                 }
                 invalid_number(out, diag);
@@ -174,25 +256,46 @@ fn parse_size(arg: &[u8], io_blocks: bool, out: &mut dyn Sink) -> Option<SizeSpe
             None => { overflow_number(out, diag); return None; }
         };
     }
+    /* GNU parses with xstrtoimax/off_t limits: positive values may reach
+     * INT64_MAX, while a "-" modifier also accepts the magnitude of INT64_MIN
+     * (which simply reduces the file to zero). */
+    let max_value: u64 = if mode == Mode::Sub { 1u64 << 63 } else { i64::MAX as u64 };
+    if val > max_value {
+        overflow_number(out, diag);
+        return None;
+    }
+    if matches!(mode, Mode::RoundDown | Mode::RoundUp) && val == 0 {
+        puts(out, "truncate: division by zero\n");
+        return None;
+    }
     Some(SizeSpec { mode, value: val })
 }
 
-fn apply_size(cur: u64, spec: &SizeSpec, out: &mut dyn Sink) -> Option<u64> {
+enum ApplyErr { Overflow }
+
+fn apply_size(cur: u64, spec: &SizeSpec) -> Result<u64, ApplyErr> {
     match spec.mode {
-        Mode::Set => Some(spec.value),
-        Mode::Add => cur.checked_add(spec.value),
-        Mode::Sub => Some(cur.saturating_sub(spec.value)),
-        Mode::AtMost => Some(core::cmp::min(cur, spec.value)),
-        Mode::AtLeast => Some(core::cmp::max(cur, spec.value)),
+        Mode::Set => Ok(spec.value),
+        Mode::Add => cur.checked_add(spec.value)
+            .filter(|&v| v <= i64::MAX as u64)
+            .ok_or(ApplyErr::Overflow),
+        Mode::Sub => Ok(cur.saturating_sub(spec.value)),
+        Mode::AtMost => Ok(core::cmp::min(cur, spec.value)),
+        Mode::AtLeast => Ok(core::cmp::max(cur, spec.value)),
         Mode::RoundDown => {
-            if spec.value == 0 { puts(out, "truncate: division by zero\n"); return None; }
-            Some(cur - cur % spec.value)
+            /* parse_size rejects a zero divisor before any file is opened. */
+            if spec.value == 0 { return Ok(cur); }
+            Ok(cur - cur % spec.value)
         }
         Mode::RoundUp => {
-            if spec.value == 0 { puts(out, "truncate: division by zero\n"); return None; }
-            if cur % spec.value == 0 { Some(cur) }
-            else {
-                (cur / spec.value).checked_add(1).and_then(|q| q.checked_mul(spec.value))
+            if spec.value == 0 { return Ok(cur); }
+            if cur % spec.value == 0 {
+                Ok(cur)
+            } else {
+                (cur / spec.value).checked_add(1)
+                    .and_then(|q| q.checked_mul(spec.value))
+                    .filter(|&v| v <= i64::MAX as u64)
+                    .ok_or(ApplyErr::Overflow)
             }
         }
     }
@@ -200,19 +303,149 @@ fn apply_size(cur: u64, spec: &SizeSpec, out: &mut dyn Sink) -> Option<u64> {
 
 fn errno_text(code: i64) -> &'static str {
     match code {
-        crate::sys::SVC_ENOENT => "No such file or directory",
-        crate::sys::SVC_EISDIR => "Is a directory",
-        crate::sys::SVC_ENOTDIR => "Not a directory",
-        crate::sys::SVC_EACCES => "Permission denied",
-        crate::sys::SVC_EFBIG => "File too large",
+        SVC_ENOENT => "No such file or directory",
+        SVC_EISDIR => "Is a directory",
+        SVC_ENOTDIR => "Not a directory",
+        SVC_EACCES => "Permission denied",
+        SVC_EFBIG => "File too large",
+        SVC_ENAMETOOLONG => "File name too long",
+        SVC_ENOSPC => "No space left on device",
+        SVC_EROFS => "Read-only file system",
+        SVC_EOVERFLOW => "Value too large for defined data type",
+        SVC_EIO => "Input/output error",
         _ => "Invalid argument",
     }
 }
 
-fn opt_error(out: &mut dyn Sink, name: &[u8]) {
-    puts(out, "truncate: unrecognized option '--");
-    putb(out, name);
-    puts(out, "'\nTry 'truncate --help' for more information.\n");
+/// Resolve an operand without shell tilde expansion or path normalization.
+/// Keeping the raw spelling lets the VFS report trailing-slash and `.`/`..`
+/// traversal errors like GNU open(2)/stat(2), and makes `~` a literal name.
+fn abs_trunc_path(shell: &Shell, input: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+    if input.is_empty() {
+        return Err(SVC_ENOENT);
+    }
+    if input[0] == b'/' {
+        if input.len() >= PATH_MAX {
+            return Err(SVC_ENAMETOOLONG);
+        }
+        out[..input.len()].copy_from_slice(input);
+        return Ok(input.len());
+    }
+    let cwd = &shell.cwd[..shell.cwd_len];
+    if cwd.is_empty() || cwd.len() >= PATH_MAX {
+        return Err(SVC_ENAMETOOLONG);
+    }
+    let mut n = cwd.len();
+    out[..n].copy_from_slice(cwd);
+    if out[n - 1] != b'/' {
+        if n + 1 >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+        out[n] = b'/';
+        n += 1;
+    }
+    if n + input.len() >= PATH_MAX {
+        return Err(SVC_ENAMETOOLONG);
+    }
+    out[n..n + input.len()].copy_from_slice(input);
+    n += input.len();
+    Ok(n)
+}
+
+const PATH_TARGET_CREATE: u8 = 0;
+const PATH_TARGET_NO_CREATE: u8 = 1;
+const PATH_REFERENCE: u8 = 2;
+
+fn append_component(cur: &mut [u8; PATH_MAX], cur_len: &mut usize, comp: &[u8]) -> bool {
+    let mut n = *cur_len;
+    if n > 1 {
+        if cur[n - 1] != b'/' {
+            if n + 1 >= PATH_MAX { return false; }
+            cur[n] = b'/';
+            n += 1;
+        }
+    }
+    if n + comp.len() >= PATH_MAX { return false; }
+    cur[n..n + comp.len()].copy_from_slice(comp);
+    *cur_len = n + comp.len();
+    true
+}
+
+/// Walk the lexical components and classify path errors before the kernel's
+/// normalizing resolver hides trailing-slash and non-directory `.`/`..` cases.
+fn lexical_path_error(path: &[u8], mode: u8) -> i64 {
+    let trailing = path.last() == Some(&b'/');
+    let mut starts = [0usize; 128];
+    let mut lens = [0usize; 128];
+    let mut ncomp = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1; }
+        if i >= path.len() { break; }
+        let st = i;
+        while i < path.len() && path[i] != b'/' { i += 1; }
+        if ncomp >= starts.len() { return SVC_ENAMETOOLONG; }
+        starts[ncomp] = st;
+        lens[ncomp] = i - st;
+        ncomp += 1;
+    }
+    if ncomp == 0 { return 0; }
+    let mut cur = [0u8; PATH_MAX];
+    cur[0] = b'/';
+    let mut cur_len = 1usize;
+    let mut idx = 0usize;
+    while idx < ncomp {
+        let comp = &path[starts[idx]..starts[idx] + lens[idx]];
+        let is_last = idx + 1 == ncomp;
+        if comp == b"." {
+            if is_last { return 0; }
+            idx += 1;
+            continue;
+        }
+        if comp == b".." {
+            if is_last { return 0; }
+            if cur_len > 1 {
+                let mut j = cur_len;
+                while j > 0 && cur[j - 1] != b'/' { j -= 1; }
+                if j > 1 { cur_len = j - 1; } else { cur_len = 1; cur[0] = b'/'; }
+            }
+            idx += 1;
+            continue;
+        }
+        let mut cand = cur;
+        let mut cand_len = cur_len;
+        if !append_component(&mut cand, &mut cand_len, comp) {
+            return SVC_ENAMETOOLONG;
+        }
+        let ap = to_str(&cand[..cand_len]);
+        let st = fs::stat(ap);
+        if !is_last {
+            match st {
+                None => return SVC_ENOENT,
+                Some(s) if s.mode != fs::MODE_DIR => return SVC_ENOTDIR,
+                Some(_) => {
+                    cur = cand;
+                    cur_len = cand_len;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        match st {
+            Some(s) if s.mode == fs::MODE_DIR => return 0,
+            Some(_) => {
+                if trailing {
+                    return if mode == PATH_TARGET_CREATE { SVC_EISDIR } else { SVC_ENOTDIR };
+                }
+                return 0;
+            }
+            None => {
+                if trailing {
+                    return if mode == PATH_TARGET_CREATE { SVC_EISDIR } else { SVC_ENOENT };
+                }
+                return 0;
+            }
+        }
+    }
+    0
 }
 
 pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Stdin, out: &mut dyn Sink) -> i32 {
@@ -233,33 +466,42 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
             let mut q = 0usize;
             while q < body.len() { if body[q] == b'=' { eq = Some(q); break; } q += 1; }
             let key = match eq { Some(q) => &body[..q], None => body };
-            if key.is_empty() {
-                opt_error(out, b"-");
-                return 1;
-            }
-            let cands: [&[u8]; 5] = [b"no-create", b"io-blocks", b"reference", b"size", b"help"];
-            let mut hit: Option<&[u8]> = None;
-            let mut ambiguous = false;
-            for name in cands {
-                if name.starts_with(key) {
-                    if hit.is_some() { ambiguous = true; } else { hit = Some(name); }
+            let mut matches: [&[u8]; 6] = [b""; 6];
+            let mut mcount = 0usize;
+            for name in TRUNC_LONG {
+                let hit = if key.is_empty() { true } else { name.starts_with(key) };
+                if hit && mcount < matches.len() {
+                    matches[mcount] = name;
+                    mcount += 1;
                 }
             }
-            if b"version".starts_with(key) {
-                if hit.is_some() { ambiguous = true; } else { hit = Some(b"version"); }
-            }
-            if ambiguous || hit.is_none() {
-                puts(out, "truncate: ");
-                if ambiguous { puts(out, "option '--"); putb(out, body); puts(out, "' is ambiguous\n"); }
-                else { puts(out, "unrecognized option '--"); putb(out, body); puts(out, "'\n"); }
-                puts(out, "Try 'truncate --help' for more information.\n");
+            if mcount == 0 {
+                puts(out, "truncate: unrecognized option '--");
+                putb(out, body);
+                puts(out, "'\n");
+                try_help(out);
                 return 1;
             }
-            let name = hit.unwrap();
+            if mcount > 1 {
+                puts(out, "truncate: option '--");
+                putb(out, body);
+                puts(out, "' is ambiguous; possibilities:");
+                for m in matches.iter().take(mcount) {
+                    puts(out, " '--");
+                    putb(out, m);
+                    puts(out, "'");
+                }
+                puts(out, "\n");
+                try_help(out);
+                return 1;
+            }
+            let name = matches[0];
             if name == b"help" || name == b"version" {
                 if eq.is_some() {
-                    puts(out, "truncate: option '--"); putb(out, name);
-                    puts(out, "' doesn't allow an argument\nTry 'truncate --help' for more information.\n");
+                    puts(out, "truncate: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\n");
+                    try_help(out);
                     return 1;
                 }
                 if name == b"help" { puts(out, TRUNC_HELP); }
@@ -273,7 +515,8 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
                     if i + 1 >= cmd.argc {
                         puts(out, "truncate: option '--");
                         putb(out, name);
-                        puts(out, "' requires an argument\nTry 'truncate --help' for more information.\n");
+                        puts(out, "' requires an argument\n");
+                        try_help(out);
                         return 1;
                     }
                     i += 1;
@@ -282,8 +525,10 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
                 if name == b"reference" { reference = Some(val); } else { size_arg = Some(val); }
             } else {
                 if eq.is_some() {
-                    puts(out, "truncate: option '--"); putb(out, name);
-                    puts(out, "' doesn't allow an argument\nTry 'truncate --help' for more information.\n");
+                    puts(out, "truncate: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\n");
+                    try_help(out);
                     return 1;
                 }
                 if name == b"no-create" { no_create = true; } else { io_blocks = true; }
@@ -305,7 +550,8 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
                             if i + 1 >= cmd.argc {
                                 puts(out, "truncate: option requires an argument -- '");
                                 out.write(&[a[q]]);
-                                puts(out, "'\nTry 'truncate --help' for more information.\n");
+                                puts(out, "'\n");
+                                try_help(out);
                                 return 1;
                             }
                             i += 1;
@@ -317,7 +563,8 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
                     ch => {
                         puts(out, "truncate: invalid option -- '");
                         out.write(&[ch]);
-                        puts(out, "'\nTry 'truncate --help' for more information.\n");
+                        puts(out, "'\n");
+                        try_help(out);
                         return 1;
                     }
                 }
@@ -332,93 +579,114 @@ pub(super) fn cmd_truncate(shell: &mut Shell, cmd: &Cmd, _stdin: &mut super::Std
     }
 
     if size_arg.is_none() && reference.is_none() {
-        puts(out, "truncate: you must specify either '--size' or '--reference'\nTry 'truncate --help' for more information.\n");
+        puts(out, "truncate: you must specify either '--size' or '--reference'\n");
+        try_help(out);
         return 1;
     }
-    if nops == 0 {
-        puts(out, "truncate: missing file operand\nTry 'truncate --help' for more information.\n");
-        return 1;
-    }
+    /* GNU validates SIZE (including division by zero and off_t range) before
+     * checking for missing file operands or touching the reference file. */
     let spec: Option<SizeSpec> = if let Some(sarg) = size_arg {
         match parse_size(sarg, io_blocks, out) { Some(s) => Some(s), None => return 1 }
     } else { None };
-    let mut ref_size: Option<u64> = None;
-    if let Some(rname) = reference {
-        let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(rname, &mut abs);
-        let st = if n == 0 { None } else { fs::stat(to_str(&abs[..n])) };
-        let Some(st) = st else {
-            puts(out, "truncate: cannot stat '");
-            putb(out, rname);
-            puts(out, "': No such file or directory\n");
-            return 1;
-        };
+    if reference.is_some() {
         if let Some(sp) = spec.as_ref() {
             if matches!(sp.mode, Mode::Set) {
-                puts(out, "truncate: you must specify a relative '--size' with '--reference'\nTry 'truncate --help' for more information.\n");
+                puts(out, "truncate: you must specify a relative '--size' with '--reference'\n");
+                try_help(out);
                 return 1;
             }
         }
-        ref_size = Some(st.size);
     }
-    let fixed_target: Option<u64> = match (ref_size, spec.as_ref()) {
-        (Some(base), Some(sp)) => match apply_size(base, sp, out) { Some(v) => Some(v), None => return 1 },
-        (Some(base), None) => Some(base),
-        _ => None,
-    };
+    if nops == 0 {
+        puts(out, "truncate: missing file operand\n");
+        try_help(out);
+        return 1;
+    }
+    let mut ref_size: Option<u64> = None;
+    if let Some(rname) = reference {
+        let mut abs = [0u8; PATH_MAX];
+        match abs_trunc_path(shell, rname, &mut abs) {
+            Err(code) => {
+                cannot_stat(out, rname, errno_text(code));
+                return 1;
+            }
+            Ok(n) => {
+                let code = lexical_path_error(&abs[..n], PATH_REFERENCE);
+                if code != 0 {
+                    cannot_stat(out, rname, errno_text(code));
+                    return 1;
+                }
+                let st = fs::stat(to_str(&abs[..n]));
+                let Some(st) = st else {
+                    cannot_stat(out, rname, "No such file or directory");
+                    return 1;
+                };
+                ref_size = Some(st.size);
+            }
+        }
+    }
 
     let mut rc = 0i32;
     for k in 0..nops {
         let name = cmd.argv[ops[k]];
         let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(name, &mut abs);
-        if n == 0 {
-            if no_create { continue; }
-            puts(out, "truncate: cannot open '");
-            putb(out, name);
-            puts(out, "' for writing: No such file or directory\n");
-            rc = 1;
-            continue;
-        }
-        let ap = to_str(&abs[..n]);
-        let existing = fs::stat(ap);
-        if existing.is_none() && no_create { continue; }
-        let target = if let Some(v) = fixed_target {
-            v
-        } else {
-            let cur = existing.map(|s| s.size).unwrap_or(0);
-            match apply_size(cur, spec.as_ref().unwrap(), out) {
-                Some(v) => v,
-                None => { rc = 1; continue; }
-            }
-        };
-        let fd = match fs::openat(fs::AT_FDCWD, ap, fs::O_WRONLY | fs::O_CREAT) {
-            Ok(f) => f,
+        let n = match abs_trunc_path(shell, name, &mut abs) {
+            Ok(n) => n,
             Err(code) => {
-                puts(out, "truncate: cannot open '");
-                putb(out, name);
-                puts(out, "' for writing: ");
-                puts(out, errno_text(code));
-                puts(out, "\n");
+                if no_create && code == SVC_ENOENT { continue; }
+                cannot_open(out, name, errno_text(code));
                 rc = 1;
                 continue;
             }
         };
+        let pcheck = lexical_path_error(
+            &abs[..n],
+            if no_create { PATH_TARGET_NO_CREATE } else { PATH_TARGET_CREATE },
+        );
+        if pcheck != 0 {
+            if no_create && pcheck == SVC_ENOENT { continue; }
+            cannot_open(out, name, errno_text(pcheck));
+            rc = 1;
+            continue;
+        }
+        let ap = to_str(&abs[..n]);
+        let flags = if no_create { fs::O_WRONLY } else { fs::O_WRONLY | fs::O_CREAT };
+        let fd = match fs::openat(fs::AT_FDCWD, ap, flags) {
+            Ok(f) => f,
+            Err(code) => {
+                if no_create && code == SVC_ENOENT { continue; }
+                cannot_open(out, name, errno_text(code));
+                rc = 1;
+                continue;
+            }
+        };
+        let cur = match fs::fstat(fd) {
+            Ok(st) => st.size,
+            Err(_) => 0,
+        };
+        let base = ref_size.unwrap_or(cur);
+        let target = match spec.as_ref() {
+            Some(sp) => match apply_size(base, sp) {
+                Ok(v) => v,
+                Err(ApplyErr::Overflow) => {
+                    fs::close(fd);
+                    puts(out, "truncate: overflow extending size of file ");
+                    put_filename(out, name);
+                    puts(out, "\n");
+                    rc = 1;
+                    continue;
+                }
+            },
+            None => base,
+        };
         let r = fs::ftruncate(fd, target);
         fs::close(fd);
         if r < 0 {
-            puts(out, "truncate: failed to truncate '");
-            putb(out, name);
-            puts(out, "' to length ");
-            let mut buf = [0u8; 20];
-            let mut x = target;
-            let mut idx = buf.len();
-            if x == 0 { puts(out, "0"); }
-            else {
-                while x > 0 { idx -= 1; buf[idx] = b'0' + (x % 10) as u8; x /= 10; }
-                out.write(&buf[idx..]);
-            }
-            puts(out, ": ");
+            puts(out, "truncate: failed to truncate ");
+            put_filename(out, name);
+            puts(out, " at ");
+            put_u64(out, target);
+            puts(out, " bytes: ");
             puts(out, errno_text(r));
             puts(out, "\n");
             rc = 1;
