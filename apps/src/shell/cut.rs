@@ -178,7 +178,17 @@ pub(super) fn quote_to(out: &mut dyn Sink, b: &[u8]) {
 /// the compact double-quoted form when an apostrophe is the only reason to
 /// quote and every byte is C/shell compatible.
 pub(super) fn put_filename(out: &mut dyn Sink, name: &[u8]) {
-    let mut force = name.is_empty();
+    put_filename_impl(out, name, false);
+}
+
+/// GNU quoteaf(): shell_escape_always_quoting_style, using the same shell
+/// escaping as quotef() but quoting every name (even safe or empty names).
+pub(super) fn put_filename_always(out: &mut dyn Sink, name: &[u8]) {
+    put_filename_impl(out, name, true);
+}
+
+fn put_filename_impl(out: &mut dyn Sink, name: &[u8], always: bool) {
+    let mut force = always || name.is_empty();
     let mut all_compat = true;
     let mut has_squote = false;
     for (i, &c) in name.iter().enumerate() {

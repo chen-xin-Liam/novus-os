@@ -79,6 +79,21 @@ fn tac_re_translate(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 b'*' => push(dst, &mut n, b"[*]")?,
                 b'{' => push(dst, &mut n, b"[{]")?,
                 b'}' => push(dst, &mut n, b"[}]")?,
+                /* GNU tac uses GNU/Emacs regex syntax where backslash before
+                 * an ordinary letter is that literal letter, not a C escape:
+                 * `\n` matches 'n' (not newline), `\t` matches 't', and
+                 * `\c` is a literal 'c'.  sed's BRE parser treats several of
+                 * these as C escapes, so force a one-char bracket literal.
+                 * Word/syntax classes and backreferences stay special. */
+                b'0' => push(dst, &mut n, b"[0]")?,
+                b'1'..=b'9' | b'b' | b'B' | b's' | b'S' | b'w' | b'W' => {
+                    push(dst, &mut n, &src[i..i + 2])?
+                }
+                b'a'..=b'z' | b'A'..=b'Z' => {
+                    push(dst, &mut n, b"[")?;
+                    push(dst, &mut n, &[c])?;
+                    push(dst, &mut n, b"]")?;
+                }
                 b'|' | b'(' | b')' => push(dst, &mut n, &src[i..i + 2])?,
                 _ => push(dst, &mut n, &src[i..i + 2])?,
             }
@@ -170,8 +185,23 @@ fn tac_regex_mem(data: &[u8], before: bool, out: &mut dyn Sink) {
     }
 }
 
-const TAC_HELP: &str =
-    "Usage: tac [OPTION]... [FILE]...\nWrite each FILE to standard output, last line first.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --before             attach the separator before instead of after\n  -r, --regex              interpret the separator as a regular expression\n  -s, --separator=STRING   use STRING as the separator instead of newline\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const TAC_HELP: &str = r#"Usage: tac [OPTION]... [FILE]...
+Write each FILE to standard output, last line first.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -b, --before             attach the separator before instead of after
+  -r, --regex              interpret the separator as a regular expression
+  -s, --separator=STRING   use STRING as the separator instead of newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/tac>
+or available locally via: info '(coreutils) tac invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
@@ -340,16 +370,34 @@ fn tac_fd(fd: u64, len: usize, sep: &[u8], before: bool, out: &mut dyn Sink) -> 
     }
 }
 
-fn diag(out: &mut dyn Sink, msg: &str, name: &[u8], tail: &str) {
-    puts(out, "tac: ");
+fn open_diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "tac: failed to open ");
+    super::cut::put_filename_always(out, name);
+    puts(out, " for reading: ");
     puts(out, msg);
-    puts(out, "'");
-    putb(out, name);
-    puts(out, "'");
-    if !tail.is_empty() {
-        puts(out, tail);
-    }
     puts(out, "\n");
+}
+
+fn read_diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "tac: ");
+    super::cut::put_filename(out, name);
+    puts(out, ": read error: ");
+    puts(out, msg);
+    puts(out, "\n");
+}
+
+fn open_parent_error(ap: &str) -> &'static str {
+    let b = ap.as_bytes();
+    let mut slash = b.len();
+    while slash > 0 && b[slash - 1] != b'/' {
+        slash -= 1;
+    }
+    let par = if slash <= 1 { "/" } else { &ap[..slash - 1] };
+    match fs::stat(par) {
+        Some(st) if st.mode == fs::MODE_DIR => "No such file or directory",
+        Some(_) => "Not a directory",
+        None => "No such file or directory",
+    }
 }
 
 fn tac_stdin(stdin: &mut Stdin, sep: &[u8], before: bool, regex: bool, out: &mut dyn Sink) -> bool {
@@ -378,30 +426,36 @@ fn tac_stdin(stdin: &mut Stdin, sep: &[u8], before: bool, regex: bool, out: &mut
 }
 
 fn tac_file(shell: &Shell, name: &[u8], sep: &[u8], before: bool, regex: bool, out: &mut dyn Sink) -> bool {
+    if name.is_empty() {
+        open_diag(out, name, "No such file or directory");
+        return false;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(name, &mut abs);
     if n == 0 {
-        diag(out, "failed to open ", name, " for reading: No such file or directory");
+        open_diag(out, name, "No such file or directory");
         return false;
     }
     let ap = to_str(&abs[..n]);
     let st = match fs::stat(ap) {
         Some(s) => s,
         None => {
-            diag(out, "failed to open ", name, " for reading: No such file or directory");
+            /* GNU opens missing operands directly; distinguish ENOTDIR from
+             * ENOENT by checking the parent component. */
+            open_diag(out, name, open_parent_error(ap));
             return false;
         }
     };
     if st.mode == fs::MODE_DIR {
-        puts(out, "tac: ");
-        putb(out, name);
-        puts(out, ": read error: Is a directory\n");
+        /* Linux GNU tac opens the directory, then lseek/read fails with
+         * EINVAL, producing "read error: Invalid argument" with quotef(). */
+        read_diag(out, name, "Invalid argument");
         return false;
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            diag(out, "failed to open ", name, " for reading: Permission denied");
+            open_diag(out, name, "Permission denied");
             return false;
         }
     };
@@ -447,9 +501,7 @@ fn tac_file(shell: &Shell, name: &[u8], sep: &[u8], before: bool, regex: bool, o
     let ok = tac_fd(fd, st.size as usize, sep, before, out);
     fs::close(fd);
     if !ok {
-        puts(out, "tac: ");
-        putb(out, name);
-        puts(out, ": read error\n");
+        read_diag(out, name, "Input/output error");
     }
     ok
 }
@@ -471,31 +523,39 @@ pub(super) fn cmd_tac(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut
             let mut q = 0usize;
             while q < body.len() { if body[q] == b'=' { eq = Some(q); break; } q += 1; }
             let key = match eq { Some(q) => &body[..q], None => body };
-            if key.is_empty() {
-                puts(out, "tac: unrecognized option '--'\nTry 'tac --help' for more information.\n");
-                return 1;
-            }
-            let cands: [(&[u8], &[u8]); 4] = [
-                (b"before", b"before"), (b"regex", b"regex"),
-                (b"separator", b"separator"), (b"help", b"help"),
+            let cands: [&[u8]; 5] = [
+                b"before", b"regex", b"separator", b"help", b"version",
             ];
-            let mut hit: Option<&[u8]> = None;
-            let mut ambiguous = false;
-            for &(name, _) in &cands {
-                if name.starts_with(key) {
-                    if hit.is_some() { ambiguous = true; } else { hit = Some(name); }
+            let mut hits: [&[u8]; 5] = [b""; 5];
+            let mut nhits = 0usize;
+            for cand in cands.iter() {
+                if cand.starts_with(key) {
+                    hits[nhits] = cand;
+                    nhits += 1;
                 }
             }
-            if b"version".starts_with(key) {
-                if hit.is_some() { ambiguous = true; } else { hit = Some(b"version"); }
-            }
-            if ambiguous || hit.is_none() {
-                puts(out, "tac: ");
-                if ambiguous { puts(out, "option '--"); putb(out, body); puts(out, "' is ambiguous\n"); }
-                else { puts(out, "unrecognized option '--"); putb(out, body); puts(out, "'\n"); }
+            if nhits != 1 {
+                if nhits > 1 {
+                    puts(out, "tac: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities:");
+                    let mut k = 0usize;
+                    while k < nhits {
+                        puts(out, " '--");
+                        putb(out, hits[k]);
+                        puts(out, "'");
+                        k += 1;
+                    }
+                    puts(out, "\n");
+                } else {
+                    puts(out, "tac: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                }
                 puts(out, "Try 'tac --help' for more information.\n");
                 return 1;
             }
+            let hit: Option<&[u8]> = Some(hits[0]);
             let name = hit.unwrap();
             if name == b"help" || name == b"version" {
                 if eq.is_some() {

@@ -1440,6 +1440,7 @@ fn main() {
     test_shell_posix_650_fmt_gnu_parity(&mut h);
     test_shell_posix_651_uniq_gnu_parity(&mut h);
     test_shell_posix_652_tee_gnu_parity(&mut h);
+    test_shell_posix_653_tac_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7986,7 +7987,7 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("tac.before_after_operand", "tac /tc -b -s,", 0, ",c,ba");
     h.expect("tac.big_file", "seq 1 15000 > /tacbig; tac /tacbig | head -1", 0, "15000\n");
     h.expect("tac.missing", "tac /nope569", 1, "tac: failed to open '/nope569' for reading: No such file or directory\n");
-    h.expect("tac.directory", "tac /", 1, "tac: /: read error: Is a directory\n");
+    h.expect("tac.directory", "tac /", 1, "tac: /: read error: Invalid argument\n");
     h.expect("tac.bad_option", "tac --bogus", 1, "tac: unrecognized option '--bogus'\nTry 'tac --help' for more information.\n");
     h.expect("tac.missing_arg", "tac --separator", 1, "tac: option '--separator' requires an argument\nTry 'tac --help' for more information.\n");
     h.expect("tac.help", "tac --help | head -1", 0, "Usage: tac [OPTION]... [FILE]...\n");
@@ -19389,5 +19390,87 @@ fn test_shell_posix_652_tee_gnu_parity(h: &mut Harness) {
         "rc=0\nv");
     h.expect_out("tee652.options_after", "mkdir -p /tmp/t652/o1; cd /tmp/t652/o1; printf a > f; printf b | tee f -a >/dev/null; echo rc=$?; cat f",
         "rc=0\nab");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_653_tac_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* tac: GNU 8.32 full help, declaration-order long-option ambiguity,
+     * quoteaf/quotef open and read diagnostics, GNU Emacs regex literal
+     * escapes, parent errno classification and directory EINVAL wording. */
+    h.expect_out("tac653.help_md5", "tac --help | md5sum",
+        "fb7358bed4fa118ef05b97fe1bab1c4c  -\n");
+    h.expect_out("tac653.help_bytes", "tac --help | wc -c", "797\n");
+    h.expect_out("tac653.help_tail", "tac --help | tail -1",
+        "or available locally via: info '(coreutils) tac invocation'\n");
+    h.expect_out("tac653.help_mandatory", "tac --help | grep 'Mandatory arguments'",
+        "Mandatory arguments to long options are mandatory for short options too.\n");
+    h.expect_out("tac653.help_abbrev_md5", "tac --h | md5sum",
+        "fb7358bed4fa118ef05b97fe1bab1c4c  -\n");
+    h.expect("tac653.version", "tac --version", 0, "tac (Novus OS nsh) 1.0\n");
+    h.expect("tac653.ambiguous_empty", "tac --=x", 1,
+        "tac: option '--=x' is ambiguous; possibilities: '--before' '--regex' '--separator' '--help' '--version'\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.ambiguous_empty_eq", "tac --=", 1,
+        "tac: option '--=' is ambiguous; possibilities: '--before' '--regex' '--separator' '--help' '--version'\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.unknown", "tac --bogus", 1,
+        "tac: unrecognized option '--bogus'\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.unknown_eq", "tac --regexp=x", 1,
+        "tac: unrecognized option '--regexp=x'\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.help_arg", "tac --help=x", 1,
+        "tac: option '--help' doesn't allow an argument\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.before_arg", "tac --before=x", 1,
+        "tac: option '--before' doesn't allow an argument\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.sep_missing", "tac --separator", 1,
+        "tac: option '--separator' requires an argument\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.s_missing", "tac -s", 1,
+        "tac: option requires an argument -- 's'\nTry 'tac --help' for more information.\n");
+    h.expect("tac653.bad_short", "tac -x", 1,
+        "tac: invalid option -- 'x'\nTry 'tac --help' for more information.\n");
+    h.expect_out("tac653.dir_rel", "mkdir -p /tmp/t653/d1; cd /tmp/t653; tac d1",
+        "tac: d1: read error: Invalid argument\n");
+    h.expect_out("tac653.dir_abs", "mkdir -p /tmp/t653/d2; tac /tmp/t653/d2",
+        "tac: /tmp/t653/d2: read error: Invalid argument\n");
+    h.expect_out("tac653.dir_space", "mkdir -p '/tmp/t653/a b'; tac '/tmp/t653/a b'",
+        "tac: '/tmp/t653/a b': read error: Invalid argument\n");
+    h.expect_out("tac653.dir_apos", "mkdir -p \"/tmp/t653/a'b\"; tac \"/tmp/t653/a'b\"",
+        "tac: \"/tmp/t653/a'b\": read error: Invalid argument\n");
+    h.expect_out("tac653.dir_tab", "mkdir -p /tmp/t653/$'a\\tb'; tac /tmp/t653/$'a\\tb'",
+        "tac: '/tmp/t653/a'$'\\t''b': read error: Invalid argument\n");
+    h.expect_out("tac653.dir_backslash", r#"mkdir -p '/tmp/t653/a\b'; tac '/tmp/t653/a\b'"#,
+        "tac: '/tmp/t653/a\\b': read error: Invalid argument\n");
+    h.expect("tac653.missing_empty", "tac ''", 1,
+        "tac: failed to open '' for reading: No such file or directory\n");
+    h.expect("tac653.missing_abs", "tac /nodir/x", 1,
+        "tac: failed to open '/nodir/x' for reading: No such file or directory\n");
+    h.expect("tac653.missing_space", "tac '/nodir/a b'", 1,
+        "tac: failed to open '/nodir/a b' for reading: No such file or directory\n");
+    h.expect("tac653.missing_apos", "tac \"/nodir/a'b\"", 1,
+        "tac: failed to open \"/nodir/a'b\" for reading: No such file or directory\n");
+    h.expect("tac653.missing_dq", "tac '/nodir/a\"b'", 1,
+        "tac: failed to open '/nodir/a\"b' for reading: No such file or directory\n");
+    h.expect("tac653.missing_both", "tac \"/nodir/a'b'\\\"c\"", 1,
+        "tac: failed to open '/nodir/a'\\''b'\\''\"c' for reading: No such file or directory\n");
+    h.expect("tac653.missing_tab", "tac /nodir/$'a\\tb'", 1,
+        "tac: failed to open '/nodir/a'$'\\t''b' for reading: No such file or directory\n");
+    h.expect_out("tac653.missing_backslash", r#"tac '/nodir/a\b'"#,
+        "tac: failed to open '/nodir/a\\b' for reading: No such file or directory\n");
+    h.expect_out("tac653.notdir_parent", "mkdir -p /tmp/t653/n1; cd /tmp/t653/n1; printf x > in; tac in/x",
+        "tac: failed to open 'in/x' for reading: Not a directory\n");
+    h.expect_out("tac653.multi_files", "mkdir -p /tmp/t653/m1/d; cd /tmp/t653/m1; printf 'a\\nb\\n' > f1; printf 'c\\nd\\n' > f2; tac f1 /nodir/x d f2; echo rc=$?",
+        "b\na\ntac: failed to open '/nodir/x' for reading: No such file or directory\ntac: d: read error: Invalid argument\nd\nc\nrc=1\n");
+    h.expect_out("tac653.regex_escape_n", r#"printf '%s' 'anb' | tac -r -s '\n'"#, "ban");
+    h.expect_out("tac653.regex_escape_n_literal", r#"printf '%s' 'a\nb' | tac -r -s '\n'"#, "ba\\n");
+    h.expect_out("tac653.regex_escape_t", r#"printf '%s' 'atb' | tac -r -s '\t'"#, "bat");
+    h.expect_out("tac653.regex_escape_a", r#"printf '%s' 'aab' | tac -r -s '\a'"#, "baa");
+    h.expect_out("tac653.regex_escape_c", r#"printf '%s' 'acb' | tac -r -s '\c'"#, "bac");
+    h.expect_out("tac653.regex_escape_f", r#"printf '%s' 'afb' | tac -r -s '\f'"#, "baf");
+    h.expect_out("tac653.regex_escape_r", r#"printf '%s' 'arb' | tac -r -s '\r'"#, "bar");
+    h.expect_out("tac653.regex_escape_v", r#"printf '%s' 'avb' | tac -r -s '\v'"#, "bav");
+    h.expect_out("tac653.regex_escape_zero", r#"printf '%s' 'a0b' | tac -r -s '\0'"#, "ba0");
+    h.expect_out("tac653.regex_class_w", r#"printf '%s' 'awb' | tac -r -s '\w'"#, "bwa");
+    h.expect_out("tac653.regex_class_s", r#"printf '%s' 'a b' | tac -r -s '\s'"#, "ba ");
+    h.expect_out("tac653.options_after_operand", "mkdir -p /tmp/t653/o1; cd /tmp/t653/o1; printf 'aXbXc' > f; tac f -s X; echo rc=$?",
+        "cbXaXrc=0\n");
     h.sh = Shell::new(0);
 }
