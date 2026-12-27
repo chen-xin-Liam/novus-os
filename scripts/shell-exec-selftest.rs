@@ -1425,6 +1425,7 @@ fn main() {
     test_shell_posix_635_dircolors(&mut h);
     test_shell_posix_636_numfmt_nl_gnu_parity(&mut h);
     test_shell_posix_637_numfmt_format(&mut h);
+    test_shell_posix_638_xxd_reverse_tr_uniq_obsolete(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6762,8 +6763,7 @@ fn test_shell_posix_491(h: &mut Harness) {
     h.expect("tr.identity_empty_line", "printf '\\n' | tr a-z A-Z", 0, "\n");
     h.expect("tr.reverse_range", "tr z-a A", 1,
              "tr: range-endpoints of 'z-a' are in reverse collating sequence order\n");
-    h.expect("tr.class_range_error", "tr '[:alpha:]-z' X", 1,
-             "tr: range cannot use a character class endpoint\n");
+    h.expect("tr.class_range_followed_by_dash", "printf 'aBc-0\\n' | tr '[:alpha:]-z' X", 0, "XXXX0\n");
     h.expect("tr.invalid_class", "tr '[:bogus:]' X", 1, "tr: invalid character class 'bogus'\n");
     h.expect("tr.repeat_set1", "tr '[a*]' X", 1,
              "tr: the [c*] repeat construct may not appear in string1\n");
@@ -14901,10 +14901,10 @@ rc=0
         "xxd (Novus OS nsh) 1.0\nrc=0\n");
     h.expect_out("nxxd.version_vx", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -vx; echo rc=$?",
         "xxd (Novus OS nsh) 1.0\nrc=0\n");
-    h.expect_out("nxxd.unsupported_r", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -r f.bin; echo rc=$?",
-        "xxd: option '-r' is not supported by nsh xxd\nrc=1\n");
-    h.expect_out("nxxd.unsupported_E", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -E f.bin; echo rc=$?",
-        "xxd: option '-E' is not supported by nsh xxd\nrc=1\n");
+    h.expect_out("nxxd.reverse_roundtrip", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd f.bin | xxd -r > out.bin; echo rc=$?; xxd -p out.bin",
+        "rc=0\n68656c6c6f20776f726c64\n");
+    h.expect_out("nxxd.ebcdic_E", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -E f.bin; echo rc=$?",
+        "00000000: 6865 6c6c 6f20 776f 726c 64              ..%%?..?.%.\nrc=0\n");
     h.expect_out("nxxd.endian_cols2", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -e -c2 f.bin; echo rc=$?",
         "00000000: 6568  he\n00000002: 6c6c  ll\n00000004: 206f  o \n00000006: 6f77  wo\n00000008: 6c72  rl\n0000000a:   64  d\nrc=0\n");
     h.expect_out("nxxd.endian_nondiv_c5", "rm -rf /tmp/t631; mkdir -p /tmp/t631; cd /tmp/t631; printf '\\150\\145\\154\\154\\157\\040\\167\\157\\162\\154\\144' > f.bin; printf '\\101\\102\\103\\104\\105\\106\\107\\110\\111\\112\\113\\114\\115\\116\\117\\120\\121\\122\\123\\124\\125\\126\\127\\130\\131\\132\\060\\061\\062\\063\\064\\065\\066\\067\\070\\071\\141\\142\\143\\144' > g.bin; printf '\\000\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017' > h.bin; printf '\\040\\041\\042\\043\\044\\045\\046\\047\\050\\051\\052\\053\\054' > p13.bin; printf '\\000\\000\\000' > z3; printf '\\000\\000\\000\\000' > z4; printf '\\000\\000\\000\\000\\000' > z5; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z13; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z16; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000' > z32; printf '\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\130\\131\\132\\012\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\041' > mix.bin; xxd -e -c5 f.bin; echo rc=$?",
@@ -15992,6 +15992,303 @@ fn test_shell_posix_637_numfmt_format(h: &mut Harness) {
         "numfmt --help | wc -c; echo rc=$?",
         "4508\nrc=0\n");
     h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_638_xxd_reverse_tr_uniq_obsolete(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* batch 638: xxd -r reverse/patch mode (normal hex dumps, -p plain hex,
+       -s base offset, garbage/partial lines, patch semantics on files) and
+       -E EBCDIC character column; tr getopt '+' option stop, -A, unquote
+       warnings (trailing backslash, ambiguous octal \400/\777), escaped
+       construct bytes and GNU --help; uniq obsolete -N skip-fields digits and
+       +N skip-chars operands.  Expected strings were captured from nsh and
+       every case was cross-checked against /usr/bin/xxd, /usr/bin/tr and
+       /usr/bin/uniq under LC_ALL=C. */
+    h.expect_out("xxd638.e_basic",
+        "printf 'Hello!\\012\\000\\377' | xxd -E; echo rc=$?",
+        "00000000: 4865 6c6c 6f21 0a00 ff                   ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.e_g4",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -g 4; echo rc=$?",
+        "00000000: 48656c6c 6f210a00 ff                 ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.e_le",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -e; echo rc=$?",
+        "00000000: 6c6c6548 000a216f       ff           ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.e_bits",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -b; echo rc=$?",
+        "00000000: 01001000 01100101 01101100 01101100 01101111 00100001  ..%%?.\n00000006: 00001010 00000000 11111111                             ...\nrc=0\n");
+    h.expect_out("xxd638.e_plain",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -p; echo rc=$?",
+        "48656c6c6f210a00ff\nrc=0\n");
+    h.expect_out("xxd638.e_inc",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -i; echo rc=$?",
+        "  0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x21, 0x0a, 0x00, 0xff\nrc=0\n");
+    h.expect_out("xxd638.e_cols",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -c 5; echo rc=$?",
+        "00000000: 4865 6c6c 6f  ..%%?\n00000005: 210a 00ff     ....\nrc=0\n");
+    h.expect_out("xxd638.e_upper",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -u; echo rc=$?",
+        "00000000: 4865 6C6C 6F21 0A00 FF                   ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.e_auto",
+        "printf 'Hello world\\012\\001\\002\\177\\200\\377' | xxd -E -a; echo rc=$?",
+        "00000000: 4865 6c6c 6f20 776f 726c 640a 0102 7f80  ..%%?..?.%....\".\n00000010: ff                                       .\nrc=0\n");
+    h.expect_out("xxd638.e_len",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -l 4; echo rc=$?",
+        "00000000: 4865 6c6c                                ..%%\nrc=0\n");
+    h.expect_out("xxd638.e_seek",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -s 3; echo rc=$?",
+        "00000003: 6c6f 210a 00ff                           %?....\nrc=0\n");
+    h.expect_out("xxd638.e_dec",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -d; echo rc=$?",
+        "00000000: 4865 6c6c 6f21 0a00 ff                   ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.e_off",
+        "printf 'Hello!\\012\\000\\377' | xxd -E -o 0x10; echo rc=$?",
+        "00000010: 4865 6c6c 6f21 0a00 ff                   ..%%?....\nrc=0\n");
+    h.expect_out("xxd638.r_norm",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_c4",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c  Hell\\01200000004: 6f20 776f  o wo\\01200000008: 726c 640a  rld.\\0120000000c: 0102 7f80  ....\\01200000010: ff         .\\012' | xxd -r -c 4 - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f20776f726c640a01027f80ff\n");
+    h.expect_out("xxd638.r_p",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '48656c6c6f210a00ff\\012' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_p_spaces",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf ' 68 65\\0126c 6c 6f \\012\\012 0a  ' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n68656c6c6f0a\n");
+    h.expect_out("xxd638.r_p_garb",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '6865zzzz\\0126c6c6f\\012' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n68656c6c6f\n");
+    h.expect_out("xxd638.r_p_tabs",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '61\\01162 63' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n616263\n");
+    h.expect_out("xxd638.r_crlf",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c  Hell\\015\\01200000004: 6f20 776f  o wo\\015\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f20776f\n");
+    h.expect_out("xxd638.r_garb_line",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf 'garbage\\01200000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012junk\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff00ba\n");
+    h.expect_out("xxd638.r_empty",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n");
+    h.expect_out("xxd638.r_partial",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6865 6c\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n68656c\n");
+    h.expect_out("xxd638.r_asciihex",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 61 62 63  abc  def\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n616263\n");
+    h.expect_out("xxd638.r_gap",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6162\\01200000008: 6364\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n61620000000000006364\n");
+    h.expect_out("xxd638.r_back",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000008: 63\\01200000000: 61\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n610000000000000063\n");
+    h.expect_out("xxd638.r_neg_s",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000008: 6364\\012' | xxd -r -s -8 - o; echo rc=$?; xxd -p o",
+        "rc=0\n6364\n");
+    h.expect_out("xxd638.r_s16",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000010: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -s 0x10 - o; echo rc=$?; xxd -p o",
+        "rc=0\n000000000000000000000000000000000000000000000000000000000000\n000048656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_s4",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000004: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -s 4 - o; echo rc=$?; xxd -p o",
+        "rc=0\n000000000000000048656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_le_dump",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6c6c6548 000a216f       ff           Hello!...\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n6c6c6548000a216f\n");
+    h.expect_out("xxd638.r_bit_dump",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 01001000 01100101 01101100 01101100                    Hell\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n01001000011001010110110001101100\n");
+    h.expect_out("xxd638.r_dec_dump",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_upper",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6C6C 6F21 0A00 FF                   Hello!...\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_cols_short",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6162\\01200000002: 6364\\012' | xxd -r -c 2 - o; echo rc=$?; xxd -p o",
+        "rc=0\n61626364\n");
+    h.expect_out("xxd638.r_mixed_plain",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 61\\012' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n0000000061\n");
+    h.expect_out("xxd638.r_only_garb",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf 'hello world\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n");
+    h.expect_out("xxd638.r_len_ignored",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -l 2 - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_multiline_patch",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6162\\01200000006: 6364\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n6162000000006364\n");
+    h.expect_out("xxd638.r_e_err",
+        "printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -e; echo rc=$?",
+        "xxd: Sorry, cannot revert this type of hexdump\nrc=255\n");
+    h.expect_out("xxd638.r_b_err",
+        "printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -b; echo rc=$?",
+        "xxd: Sorry, cannot revert this type of hexdump\nrc=255\n");
+    h.expect_out("xxd638.r_i_err",
+        "printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -i; echo rc=$?",
+        "xxd: Sorry, cannot revert this type of hexdump\nrc=255\n");
+    h.expect_out("xxd638.r_inc_dump_err",
+        "printf '  0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x21, 0x0a, 0x00, 0xff\\012' | xxd -r; echo rc=$?",
+        "Hrc=0\n");
+    h.expect_out("xxd638.r_cols0",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -c 0 - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.r_cols300",
+        "printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -c 300; echo rc=$?",
+        "xxd: invalid number of columns (max. 256).\nrc=1\n");
+    h.expect_out("xxd638.rf_new",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.rf_p",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '48656c6c6f210a00ff\\012' | xxd -r -p - o; echo rc=$?; xxd -p o",
+        "rc=0\n48656c6c6f210a00ff\n");
+    h.expect_out("xxd638.rf_patch",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '0123456789abcdef' > o; printf '00000002: 5861\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n30315861343536373839616263646566\n");
+    h.expect_out("xxd638.rf_patch_ext",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '0123456789abcdef' > o; printf '00000020: 7a\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n303132333435363738396162636465660000000000000000000000000000\n00007a\n");
+    h.expect_out("xxd638.rf_patch_back",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '0123456789abcdef' > o; printf '00000008: 41\\01200000002: 42\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n30314233343536374139616263646566\n");
+    h.expect_out("xxd638.rf_neg_s",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '0123456789abcdef' > o; printf '00000004: 41\\012' | xxd -r -s -8 - o; echo rc=$?; xxd -p o",
+        "xxd: Sorry, cannot seek backwards.\nrc=5\n30313233343536373839616263646566\n");
+    h.expect_out("xxd638.rf_gap",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 6162\\01200000005: 6364\\012' | xxd -r - o; echo rc=$?; xxd -p o",
+        "rc=0\n61620000006364\n");
+    h.expect_out("xxd638.rf_err_type",
+        "mkdir -p /tmp/t6; cd /tmp/t6; rm -f o; printf '00000000: 4865 6c6c 6f21 0a00 ff                   Hello!...\\012' | xxd -r -b - o; echo rc=$?; xxd -p o",
+        "xxd: Sorry, cannot revert this type of hexdump\nrc=255\n");
+    h.expect_out("tr638.opt_after_operand",
+        "printf 'ab\\012' | tr a -b; echo rc=$?",
+        "-b\nrc=0\n");
+    h.expect_out("tr638.dashdash_operand",
+        "printf 'ab\\012' | tr a b -- c; echo rc=$?",
+        "tr: extra operand '--'\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.dashdash_after_d",
+        "printf 'a-\\012' | tr -d a --; echo rc=$?",
+        "tr: extra operand '--'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.minus_is_set2",
+        "printf 'a-b\\012' | tr -d a -b; echo rc=$?",
+        "tr: extra operand '-b'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.opt_A",
+        "printf 'ab\\012' | tr -A a b; echo rc=$?",
+        "bb\nrc=0\n");
+    h.expect_out("tr638.opt_Ac",
+        "printf 'aa\\012' | tr -Ac a; echo rc=$?",
+        "tr: missing operand after 'a'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.help_after_operand",
+        "printf 'a\\012' | tr a --help; echo rc=$?",
+        "-\nrc=0\n");
+    h.expect_out("tr638.backslash_eof",
+        "printf 'a\\134\\012' | tr a\\ x; echo rc=$?",
+        "tr: missing operand after 'a x'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.backslash_only",
+        "printf 'a\\134\\012' | tr \\ x; echo rc=$?",
+        "tr: missing operand after ' x'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.octal_400",
+        "printf ' 0\\012' | tr \\400 x; echo rc=$?",
+        " x\nrc=0\n");
+    h.expect_out("tr638.octal_777",
+        "printf 'abc\\012' | tr \\777 x; echo rc=$?",
+        "abc\nrc=0\n");
+    h.expect_out("tr638.octal_ok",
+        "printf 'AB\\012' | tr \\101\\102 xy; echo rc=$?",
+        "AB\nrc=0\n");
+    h.expect_out("tr638.escaped_hyphen",
+        "printf 'a-z\\012' | tr a\\-z x; echo rc=$?",
+        "x-x\nrc=0\n");
+    h.expect_out("tr638.escaped_range_start",
+        "printf 'x-a\\012' | tr \\--a x; echo rc=$?",
+        "tr: unrecognized option '--a'\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("tr638.escaped_star_repeat",
+        "printf 'a*3\\012' | tr [a\\*3] x; echo rc=$?",
+        "x*3\nrc=0\n");
+    h.expect_out("tr638.escaped_bracket",
+        "printf '[aaa]\\012' | tr \\[a*3] x; echo rc=$?",
+        "[xxx]\nrc=0\n");
+    h.expect_out("tr638.class_bad_star",
+        "printf 'abc\\012' | tr [[:*] x; echo rc=$?",
+        "tr: the [c*] repeat construct may not appear in string1\nrc=1\n");
+    h.expect_out("tr638.class_bad_star2",
+        "printf 'abc\\012' | tr [:a*] x; echo rc=$?",
+        "xbc\nrc=0\n");
+    h.expect_out("tr638.class_star_only",
+        "printf 'abc\\012' | tr [:*] x; echo rc=$?",
+        "tr: the [c*] repeat construct may not appear in string1\nrc=1\n");
+    h.expect_out("tr638.equiv_two_chars",
+        "printf 'ab\\012' | tr [=ab=] x; echo rc=$?",
+        "tr: ab: equivalence class operand must be a single character\nrc=1\n");
+    h.expect_out("tr638.equiv_empty",
+        "printf 'a\\012' | tr [==] x; echo rc=$?",
+        "tr: missing equivalence class character '[==]'\nrc=1\n");
+    h.expect_out("tr638.class_empty",
+        "printf 'a\\012' | tr [::] x; echo rc=$?",
+        "tr: missing character class name '[::]'\nrc=1\n");
+    h.expect_out("tr638.repeat_bad_octal",
+        "printf 'a\\012' | tr [a*09] x; echo rc=$?",
+        "tr: invalid repeat count '09' in [c*n] construct\nrc=1\n");
+    h.expect_out("tr638.repeat_open",
+        "printf 'a\\012' | tr [a* x; echo rc=$?",
+        "x\nrc=0\n");
+    h.expect_out("tr638.help_full",
+        "printf '' | tr --help; echo rc=$?",
+        "Usage: tr [OPTION]... SET1 [SET2]\nTranslate, squeeze, and/or delete characters from standard input,\nwriting to standard output.\n\n  -c, -C, --complement    use the complement of SET1\n  -d, --delete            delete characters in SET1, do not translate\n  -s, --squeeze-repeats   replace each sequence of a repeated character\n                            that is listed in the last specified SET,\n                            with a single occurrence of that character\n  -t, --truncate-set1     first truncate SET1 to length of SET2\n      --help     display this help and exit\n      --version  output version information and exit\n\nSETs are specified as strings of characters.  Most represent themselves.\nInterpreted sequences are:\n\n  \\NNN            character with octal value NNN (1 to 3 octal digits)\n  \\\\              backslash\n  \\a              audible BEL\n  \\b              backspace\n  \\f              form feed\n  \\n              new line\n  \\r              return\n  \\t              horizontal tab\n  \\v              vertical tab\n  CHAR1-CHAR2     all characters from CHAR1 to CHAR2 in ascending order\n  [CHAR*]         in SET2, copies of CHAR until length of SET1\n  [CHAR*REPEAT]   REPEAT copies of CHAR, REPEAT octal if starting with 0\n  [:alnum:]       all letters and digits\n  [:alpha:]       all letters\n  [:blank:]       all horizontal whitespace\n  [:cntrl:]       all control characters\n  [:digit:]       all digits\n  [:graph:]       all printable characters, not including space\n  [:lower:]       all lower case letters\n  [:print:]       all printable characters, including space\n  [:punct:]       all punctuation characters\n  [:space:]       all horizontal or vertical whitespace\n  [:upper:]       all upper case letters\n  [:xdigit:]      all hexadecimal digits\n  [=CHAR=]        all characters which are equivalent to CHAR\n\nTranslation occurs if -d is not given and both SET1 and SET2 appear.\n-t may be used only when translating.  SET2 is extended to length of\nSET1 by repeating its last character as necessary.  Excess characters\nof SET2 are ignored.  Only [:lower:] and [:upper:] are guaranteed to\nexpand in ascending order; used in SET2 while translating, they may\nonly be used in pairs to specify case conversion.  -s uses the last\nspecified SET, and occurs after translation or deletion.\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/tr>\nor available locally via: info '(coreutils) tr invocation'\nrc=0\n");
+    h.expect_out("uniq638.dash1",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -1; echo rc=$?",
+        "a\nrc=0\n");
+    h.expect_out("uniq638.dash2",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.dash10",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -10; echo rc=$?",
+        "a\nrc=0\n");
+    h.expect_out("uniq638.dash0",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -0; echo rc=$?",
+        "a\nb\nc\na\nrc=0\n");
+    h.expect_out("uniq638.f_then_digit",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -f1 -2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.digit_then_f",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -1 -f2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.digits_accum",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -1 -2; echo rc=$?",
+        "a b c\nrc=0\n");
+    h.expect_out("uniq638.cluster_digits",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -12 -c; echo rc=$?",
+        "      7 a\nrc=0\n");
+    h.expect_out("uniq638.digit_cluster",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -1c; echo rc=$?",
+        "      7 a\nrc=0\n");
+    h.expect_out("uniq638.c_digit",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -c -1; echo rc=$?",
+        "      7 a\nrc=0\n");
+    h.expect_out("uniq638.plus1",
+        "printf 'xa\\012xb\\012' | uniq +1; echo rc=$?",
+        "xa\nxb\nrc=0\n");
+    h.expect_out("uniq638.plus2",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq +2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.plus0",
+        "printf 'xa\\012xb\\012' | uniq +0; echo rc=$?",
+        "xa\nxb\nrc=0\n");
+    h.expect_out("uniq638.plus_c",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq +1 -c; echo rc=$?",
+        "      7 a\nrc=0\n");
+    h.expect_out("uniq638.s_then_digit",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -s2 -1; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.digit_s",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq -1 -s2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.long_f_digit",
+        "printf 'a b c\\012a y z\\012x y z\\012' | uniq --skip-fields=1 -2; echo rc=$?",
+        "a b c\na y z\nrc=0\n");
+    h.expect_out("uniq638.dash_long",
+        "printf 'a\\012a\\012b\\012b\\012b\\012c\\012a\\012' | uniq -1 --count; echo rc=$?",
+        "      7 a\nrc=0\n");
 }
 
 fn test_shell_posix_636_numfmt_nl_gnu_parity(h: &mut Harness) {

@@ -553,6 +553,10 @@ pub(super) fn cmd_uniq(
     let mut nops = 0usize;
     let mut i = 1usize;
     let mut only_operands = false;
+    /* GNU uniq: -f marks the skip-fields value as "new"; a later obsolete
+     * -N digit resets it before accumulating, while consecutive digits keep
+     * accumulating. */
+    let mut sfo_new = false;
     while i < cmd.argc && i < 64 {
         let a = cmd.argv[i];
         if !only_operands && a == b"--" {
@@ -745,6 +749,7 @@ pub(super) fn cmd_uniq(
                 };
                 if kind == NUM_FIELDS {
                     o.skip_fields = num;
+                    sfo_new = true;
                 } else if kind == NUM_SKIP_CHARS {
                     o.skip_chars = num;
                 } else {
@@ -765,6 +770,17 @@ pub(super) fn cmd_uniq(
                     b'u' => { o.unique = true; j += 1; }
                     b'i' => { o.ignore_case = true; j += 1; }
                     b'z' => { o.term = 0; j += 1; }
+                    b'0'..=b'9' => {
+                        if sfo_new {
+                            o.skip_fields = 0;
+                        }
+                        o.skip_fields = o
+                            .skip_fields
+                            .saturating_mul(10)
+                            .saturating_add((ch - b'0') as u64);
+                        sfo_new = false;
+                        j += 1;
+                    }
                     b'f' | b's' | b'w' => {
                         let val: &[u8];
                         if j + 1 < a.len() {
@@ -795,6 +811,7 @@ pub(super) fn cmd_uniq(
                         };
                         if kind == NUM_FIELDS {
                             o.skip_fields = num;
+                            sfo_new = true;
                         } else if kind == NUM_SKIP_CHARS {
                             o.skip_chars = num;
                         } else {
@@ -813,6 +830,30 @@ pub(super) fn cmd_uniq(
             }
             i += 1;
             continue;
+        }
+        /* GNU uniq's obsolete `+N` operand skips N bytes (same as -s N)
+         * and is never treated as a file name. */
+        if !only_operands && a.len() > 1 && a[0] == b'+' {
+            let mut ok = true;
+            let mut val: u64 = 0;
+            for k in 1..a.len() {
+                if a[k] < b'0' || a[k] > b'9' {
+                    ok = false;
+                    break;
+                }
+                match val.checked_mul(10).and_then(|v| v.checked_add((a[k] - b'0') as u64)) {
+                    Some(v) => val = v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                o.skip_chars = val;
+                i += 1;
+                continue;
+            }
         }
         if nops >= 2 {
             puts(out, "uniq: extra operand '");

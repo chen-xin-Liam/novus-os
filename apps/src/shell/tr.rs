@@ -9,7 +9,7 @@
 use super::{Cmd, Sink, Stdin};
 
 const TR_TRY: &[u8] = b"Try 'tr --help' for more information.\n";
-const TR_HELP_USAGE: &[u8] = b"Usage: tr [OPTION]... SET1 [SET2]
+const TR_HELP_USAGE: &[u8] = r#"Usage: tr [OPTION]... SET1 [SET2]
 Translate, squeeze, and/or delete characters from standard input,
 writing to standard output.
 
@@ -25,15 +25,15 @@ writing to standard output.
 SETs are specified as strings of characters.  Most represent themselves.
 Interpreted sequences are:
 
-  \\NNN            character with octal value NNN (1 to 3 octal digits)
-  \\\\              backslash
-  \\a              audible BEL
-  \\b              backspace
-  \\f              form feed
-  \\n              new line
-  \\r              return
-  \\t              horizontal tab
-  \\v              vertical tab
+  \NNN            character with octal value NNN (1 to 3 octal digits)
+  \\              backslash
+  \a              audible BEL
+  \b              backspace
+  \f              form feed
+  \n              new line
+  \r              return
+  \t              horizontal tab
+  \v              vertical tab
   CHAR1-CHAR2     all characters from CHAR1 to CHAR2 in ascending order
   [CHAR*]         in SET2, copies of CHAR until length of SET1
   [CHAR*REPEAT]   REPEAT copies of CHAR, REPEAT octal if starting with 0
@@ -50,7 +50,20 @@ Interpreted sequences are:
   [:upper:]       all upper case letters
   [:xdigit:]      all hexadecimal digits
   [=CHAR=]        all characters which are equivalent to CHAR
-";
+
+Translation occurs if -d is not given and both SET1 and SET2 appear.
+-t may be used only when translating.  SET2 is extended to length of
+SET1 by repeating its last character as necessary.  Excess characters
+of SET2 are ignored.  Only [:lower:] and [:upper:] are guaranteed to
+expand in ascending order; used in SET2 while translating, they may
+only be used in pairs to specify case conversion.  -s uses the last
+specified SET, and occurs after translation or deletion.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/tr>
+or available locally via: info '(coreutils) tr invocation'
+"#.as_bytes();
 const TR_LONG_OPTS: [&[u8]; 6] = [
     b"complement", b"delete", b"squeeze-repeats", b"truncate-set1",
     b"help", b"version",
@@ -206,57 +219,235 @@ fn class_bits(name: &[u8], bits: &mut [bool; 256]) -> bool {
     true
 }
 
-/// Read one (possibly backslash-escaped) byte at `spec[*i]`.
-fn read_char(spec: &[u8], i: &mut usize) -> u8 {
-    if *i >= spec.len() {
-        return 0;
+const MAX_ESPEC: usize = 2048;
+
+/// A decoded SET operand: bytes after backslash-escape expansion, plus one
+/// "was escaped" flag per byte.  GNU tr marks escaped bytes so that escaped
+/// `[`, `*`, `-`, `]` never act as construct syntax.
+struct EStr {
+    b: [u8; MAX_ESPEC],
+    esc: [bool; MAX_ESPEC],
+    len: usize,
+}
+
+impl EStr {
+    fn new() -> EStr {
+        EStr { b: [0u8; MAX_ESPEC], esc: [false; MAX_ESPEC], len: 0 }
     }
-    let c = spec[*i];
-    *i += 1;
-    if c != b'\\' || *i >= spec.len() {
-        return c;
+
+    fn push(&mut self, c: u8, escaped: bool) {
+        if self.len < MAX_ESPEC {
+            self.b[self.len] = c;
+            self.esc[self.len] = escaped;
+            self.len += 1;
+        }
     }
-    let e = spec[*i];
-    *i += 1;
-    match e {
-        b'a' => 0x07,
-        b'b' => 0x08,
-        b'f' => 0x0c,
-        b'n' => b'\n',
-        b'r' => b'\r',
-        b't' => b'\t',
-        b'v' => 0x0b,
-        b'\\' => b'\\',
-        b'0'..=b'7' => {
-            let mut v: u32 = (e - b'0') as u32;
-            let mut n = 1usize;
-            while n < 3 && *i < spec.len() && spec[*i] >= b'0' && spec[*i] <= b'7' {
-                v = v * 8 + (spec[*i] - b'0') as u32;
-                *i += 1;
-                n += 1;
+
+    /// `es_match`: byte at `i` equals `c` and is not escaped.
+    fn is(&self, i: usize, c: u8) -> bool {
+        i < self.len && self.b[i] == c && !self.esc[i]
+    }
+}
+
+fn put_printable_char(out: &mut dyn Sink, c: u8) {
+    if c >= 0x20 && c < 0x7f {
+        out.write(&[c]);
+    } else {
+        out.write(&[b'\\', b'0' + ((c >> 6) & 7), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
+    }
+}
+
+/// GNU make_printable_str: printable bytes stay, \a\b\f\n\r\t\v and backslash
+/// use two-character escapes, everything else becomes \ooo.
+fn put_printable_str(out: &mut dyn Sink, s: &[u8]) {
+    for &c in s {
+        match c {
+            b'\\' => out.write(b"\\\\"),
+            0x07 => out.write(b"\\a"),
+            0x08 => out.write(b"\\b"),
+            0x0c => out.write(b"\\f"),
+            b'\n' => out.write(b"\\n"),
+            b'\r' => out.write(b"\\r"),
+            b'\t' => out.write(b"\\t"),
+            0x0b => out.write(b"\\v"),
+            0x20..=0x7e => out.write(&[c]),
+            _ => {
+                out.write(&[b'\\', b'0' + ((c >> 6) & 7), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
             }
-            (v & 0xff) as u8
         }
-        other => other,
     }
 }
 
-/// Parse a class name starting after `[:`; returns updated index past `:]`.
-fn parse_class(spec: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    let mut k = start;
-    while k + 1 < spec.len() {
-        if spec[k] == b':' && spec[k + 1] == b']' {
-            return Some((&spec[start..k], k + 2));
+/// GNU unquote(): expand backslash escapes into `es`, warning (like tr does)
+/// about a trailing unescaped backslash and about ambiguous octal escapes
+/// such as `\400` that would overflow a byte.
+fn unquote(spec: &[u8], es: &mut EStr, out: &mut dyn Sink) {
+    let mut i = 0usize;
+    while i < spec.len() {
+        let c = spec[i];
+        if c != b'\\' {
+            es.push(c, false);
+            i += 1;
+            continue;
         }
-        k += 1;
+        if i + 1 >= spec.len() {
+            puts(out, "tr: warning: an unescaped backslash at end of string is not portable\n");
+            es.push(b'\\', false);
+            i += 1;
+            continue;
+        }
+        let e = spec[i + 1];
+        match e {
+            b'\\' => {
+                es.push(b'\\', true);
+                i += 2;
+            }
+            b'a' => {
+                es.push(0x07, true);
+                i += 2;
+            }
+            b'b' => {
+                es.push(0x08, true);
+                i += 2;
+            }
+            b'f' => {
+                es.push(0x0c, true);
+                i += 2;
+            }
+            b'n' => {
+                es.push(b'\n', true);
+                i += 2;
+            }
+            b'r' => {
+                es.push(b'\r', true);
+                i += 2;
+            }
+            b't' => {
+                es.push(b'\t', true);
+                i += 2;
+            }
+            b'v' => {
+                es.push(0x0b, true);
+                i += 2;
+            }
+            b'0'..=b'7' => {
+                let d1 = e;
+                let v1 = (d1 - b'0') as u32;
+                let mut j = i + 2;
+                if j < spec.len() && spec[j] >= b'0' && spec[j] <= b'7' {
+                    let d2 = spec[j];
+                    let v2 = v1 * 8 + (d2 - b'0') as u32;
+                    j += 1;
+                    if j < spec.len() && spec[j] >= b'0' && spec[j] <= b'7' {
+                        let d3 = spec[j];
+                        let v3 = v2 * 8 + (d3 - b'0') as u32;
+                        if v3 < 256 {
+                            es.push(v3 as u8, true);
+                            i = j + 1;
+                        } else {
+                            puts(out, "tr: warning: the ambiguous octal escape \\");
+                            out.write(&[d1, d2, d3]);
+                            puts(out, " is being\n\tinterpreted as the 2-byte sequence \\0");
+                            out.write(&[d1, d2]);
+                            puts(out, ", ");
+                            out.write(&[d3]);
+                            puts(out, "\n");
+                            es.push(v2 as u8, true);
+                            i = j;
+                        }
+                    } else {
+                        es.push(v2 as u8, true);
+                        i = j;
+                    }
+                } else {
+                    es.push(v1 as u8, true);
+                    i = j;
+                }
+            }
+            other => {
+                es.push(other, true);
+                i += 2;
+            }
+        }
     }
-    None
 }
 
-/// Expand one SET operand.  `repeat_need` is the number of bytes SET2 should
-/// have when an unbounded `[c*]` construct is used (ignored for SET1).
+/// GNU star_digits_closebracket(): does `*[0-9]*]` (all unescaped) start here?
+fn star_digits_closebracket(es: &EStr, idx: usize) -> bool {
+    if !es.is(idx, b'*') {
+        return false;
+    }
+    let mut i = idx + 1;
+    while i < es.len {
+        if !(es.b[i] >= b'0' && es.b[i] <= b'9' && !es.esc[i]) {
+            return es.is(i, b']');
+        }
+        i += 1;
+    }
+    false
+}
+
+enum RepRes {
+    NotRepeat,
+    Ok(u8, u128, usize),
+    Err,
+}
+
+/// GNU find_bracketed_repeat(): recognize `[c*]`, `[c*n]` (n decimal or, if it
+/// starts with 0, octal).  `start` indexes the character after `[`.
+fn find_bracketed_repeat(es: &EStr, start: usize, errs: &mut dyn Sink) -> RepRes {
+    if start + 1 >= es.len || !es.is(start + 1, b'*') {
+        return RepRes::NotRepeat;
+    }
+    let mut i = start + 2;
+    while i < es.len && !es.esc[i] {
+        if es.b[i] == b']' {
+            let ch = es.b[start];
+            let digits = &es.b[start + 2..i];
+            if digits.is_empty() {
+                return RepRes::Ok(ch, 0, i);
+            }
+            let base: u128 = if digits[0] == b'0' { 8 } else { 10 };
+            let mut val: u128 = 0;
+            let mut ok = true;
+            let mut d = 0usize;
+            while d < digits.len() {
+                if digits[d] < b'0' || digits[d] > b'9' {
+                    ok = false;
+                    break;
+                }
+                let dv = (digits[d] - b'0') as u128;
+                if dv >= base {
+                    ok = false;
+                    break;
+                }
+                val = match val.checked_mul(base).and_then(|v| v.checked_add(dv)) {
+                    Some(v) => v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                };
+                d += 1;
+            }
+            if !ok || val > 0x7fff_ffff_ffff_ffffu128 {
+                puts(errs, "tr: invalid repeat count '");
+                put_printable_str(errs, digits);
+                puts(errs, "' in [c*n] construct\n");
+                return RepRes::Err;
+            }
+            return RepRes::Ok(ch, val, i);
+        }
+        i += 1;
+    }
+    RepRes::NotRepeat
+}
+
+/// Expand one decoded SET operand (GNU build_spec_list).  `repeat_need` is
+/// the number of bytes SET2 should have when an unbounded `[c*]` construct is
+/// used (ignored for SET1).
 fn parse_set(
-    spec: &[u8],
+    es: &EStr,
     dst: &mut Set,
     is_set2: bool,
     repeat_need: usize,
@@ -265,137 +456,97 @@ fn parse_set(
     let mut i = 0usize;
     let mut unbounded_pos: Option<usize> = None;
     let mut unbounded_ch: u8 = 0;
-    while i < spec.len() {
-        dst.ends_with_class = false;
-        // Class and equivalence constructs.
-        if spec[i] == b'[' && i + 1 < spec.len() && spec[i + 1] == b':' {
-            if let Some((name, next)) = parse_class(spec, i + 2) {
-                let mut bits = [false; 256];
-                if !class_bits(name, &mut bits) {
-                    puts(errs, "tr: invalid character class '");
-                    putb(errs, name);
-                    puts(errs, "'\n");
-                    return 1;
+    while i + 2 < es.len {
+        let mut did_multi = false;
+        if es.is(i, b'[') {
+            if es.is(i + 1, b':') || es.is(i + 1, b'=') {
+                let delim = es.b[i + 1];
+                let mut close: Option<usize> = None;
+                let mut k = i + 2;
+                while k + 1 < es.len {
+                    if es.b[k] == delim && es.b[k + 1] == b']' && !es.esc[k] && !es.esc[k + 1] {
+                        close = Some(k);
+                        break;
+                    }
+                    k += 1;
                 }
-                dst.has_char_class = true;
-                let is_upper = name == b"upper";
-                let is_lower = name == b"lower";
-                if !is_upper && !is_lower {
-                    dst.has_restricted_class = true;
-                }
-                let mut b = 0usize;
-                let mut first = true;
-                while b < 256 {
-                    if bits[b] {
-                        let mut tag = 0u8;
-                        if is_upper || is_lower {
-                            tag = if is_upper { TAG_UPPER } else { TAG_LOWER };
-                            if first {
-                                tag |= TAG_START;
-                            }
-                            first = false;
+                if let Some(cl) = close {
+                    let opnd = &es.b[i + 2..cl];
+                    if opnd.is_empty() {
+                        if delim == b':' {
+                            puts(errs, "tr: missing character class name '[::]'\n");
+                        } else {
+                            puts(errs, "tr: missing equivalence class character '[==]'\n");
                         }
-                        if !dst.push_tag(b as u8, tag) {
-                            puts(errs, "tr: too many characters in set\n");
+                        return 1;
+                    }
+                    if delim == b':' {
+                        let mut bits = [false; 256];
+                        if class_bits(opnd, &mut bits) {
+                            dst.has_char_class = true;
+                            let is_upper = opnd == b"upper";
+                            let is_lower = opnd == b"lower";
+                            if !is_upper && !is_lower {
+                                dst.has_restricted_class = true;
+                            }
+                            let mut b = 0usize;
+                            let mut first = true;
+                            while b < 256 {
+                                if bits[b] {
+                                    let mut tag = 0u8;
+                                    if is_upper || is_lower {
+                                        tag = if is_upper { TAG_UPPER } else { TAG_LOWER };
+                                        if first {
+                                            tag |= TAG_START;
+                                        }
+                                        first = false;
+                                    }
+                                    if !dst.push_tag(b as u8, tag) {
+                                        puts(errs, "tr: too many characters in set\n");
+                                        return 1;
+                                    }
+                                }
+                                b += 1;
+                            }
+                            dst.ends_with_class = true;
+                            i = cl + 2;
+                            continue;
+                        }
+                        if !star_digits_closebracket(es, i + 2) {
+                            puts(errs, "tr: invalid character class '");
+                            put_printable_str(errs, opnd);
+                            puts(errs, "'\n");
+                            return 1;
+                        }
+                    } else {
+                        if opnd.len() == 1 {
+                            dst.has_equiv = true;
+                            if !dst.push(opnd[0]) {
+                                puts(errs, "tr: too many characters in set\n");
+                                return 1;
+                            }
+                            i = cl + 2;
+                            continue;
+                        }
+                        if !star_digits_closebracket(es, i + 2) {
+                            puts(errs, "tr: ");
+                            put_printable_str(errs, opnd);
+                            puts(errs, ": equivalence class operand must be a single character\n");
                             return 1;
                         }
                     }
-                    b += 1;
                 }
-                dst.ends_with_class = true;
-                i = next;
-                // A class cannot be the start of a range.
-                if i < spec.len() && spec[i] == b'-' && i + 1 < spec.len() {
-                    puts(errs, "tr: range cannot use a character class endpoint\n");
-                    return 1;
-                }
-                continue;
             }
-        }
-        if spec[i] == b'[' && i + 2 < spec.len() && spec[i + 1] == b'=' {
-            let mut k = i + 2;
-            while k + 1 < spec.len() && !(spec[k] == b'=' && spec[k + 1] == b']') {
-                k += 1;
-            }
-            if k + 1 < spec.len() {
-                dst.has_equiv = true;
-                let body = &spec[i + 2..k];
-                let mut p = 0usize;
-                let ch = read_char(body, &mut p);
-                if !dst.push(ch) {
-                    puts(errs, "tr: too many characters in set\n");
-                    return 1;
-                }
-                i = k + 2;
-                continue;
-            }
-        }
-        // Repeat construct `[c*]` / `[c*n]`.  GNU allows bounded repeats in
-        // both strings (only an unbounded [c*] / [c*0] is invalid in SET1),
-        // parses a leading zero as octal, and diagnoses bad counts.
-        if spec[i] == b'[' && i + 2 < spec.len() {
-            let mut p = i + 1;
-            let ch = read_char(spec, &mut p);
-            if p < spec.len() && spec[p] == b'*' {
-                p += 1;
-                let mut q = p;
-                let mut close: Option<usize> = None;
-                while q < spec.len() {
-                    if spec[q] == b'\\' && q + 1 < spec.len() {
-                        q += 2;
-                        continue;
-                    }
-                    if spec[q] == b']' {
-                        close = Some(q);
-                        break;
-                    }
-                    q += 1;
-                }
-                if let Some(end) = close {
-                    let digits = &spec[p..end];
-                    let base: usize = if digits.first() == Some(&b'0') { 8 } else { 10 };
-                    let mut count: usize = 0;
-                    let mut have_count = false;
-                    let mut ok = true;
-                    let mut d = 0usize;
-                    while d < digits.len() {
-                        let v = if digits[d] >= b'0' && digits[d] <= b'9' {
-                            (digits[d] - b'0') as usize
-                        } else {
-                            ok = false;
-                            break;
-                        };
-                        if v >= base {
-                            ok = false;
-                            break;
-                        }
-                        have_count = true;
-                        count = count.saturating_mul(base).saturating_add(v);
-                        d += 1;
-                    }
-                    if !ok {
-                        puts(errs, "tr: invalid repeat count '");
-                        putb(errs, digits);
-                        puts(errs, "' in [c*n] construct\n");
-                        return 1;
-                    }
-                    let unbounded = !have_count || count == 0;
-                    if unbounded {
-                        /* GNU records the repeat element with length 0 and
-                         * only later (after parsing the whole string) expands
-                         * it to len(SET1) minus the other SET2 elements.  We
-                         * omit it here and insert the padding at the end of
-                         * parse_set so a suffix such as [b*]c keeps its
-                         * position at the end. */
+            match find_bracketed_repeat(es, i + 1, errs) {
+                RepRes::Ok(ch, count, end) => {
+                    if count == 0 {
                         dst.n_indefinite += 1;
                         if unbounded_pos.is_none() {
                             unbounded_pos = Some(dst.len);
                             unbounded_ch = ch;
                         }
                     } else {
-                        /* Capacity is the input domain; extra repeats are
-                         * accepted (GNU allows arbitrarily long SET2) but clipped. */
-                        let mut k = 0usize;
+                        let mut k = 0u128;
                         while k < count && dst.len < MAX_SET {
                             if !dst.push(ch) {
                                 break;
@@ -404,39 +555,50 @@ fn parse_set(
                         }
                     }
                     i = end + 1;
-                    continue;
+                    did_multi = true;
                 }
+                RepRes::Err => return 1,
+                RepRes::NotRepeat => {}
             }
         }
-
-        let ch = read_char(spec, &mut i);
-        if i + 1 < spec.len() && spec[i] == b'-' {
-            // Range: `-` is only an operator when a following endpoint exists.
-            let mut p = i + 1;
-            let end = read_char(spec, &mut p);
-            if p <= spec.len() && (ch > end) {
+        if did_multi {
+            continue;
+        }
+        dst.ends_with_class = false;
+        if es.is(i + 1, b'-') {
+            let first = es.b[i];
+            let last = es.b[i + 2];
+            if last < first {
                 puts(errs, "tr: range-endpoints of '");
-                errs.write(&[ch]);
+                put_printable_char(errs, first);
                 puts(errs, "-");
-                errs.write(&[end]);
+                put_printable_char(errs, last);
                 puts(errs, "' are in reverse collating sequence order\n");
                 return 1;
             }
-            let mut c = ch as u16;
-            while c <= end as u16 {
+            let mut c = first as u16;
+            while c <= last as u16 {
                 if !dst.push(c as u8) {
                     puts(errs, "tr: too many characters in set\n");
                     return 1;
                 }
                 c += 1;
             }
-            i = p;
+            i += 3;
         } else {
-            if !dst.push(ch) {
+            if !dst.push(es.b[i]) {
                 puts(errs, "tr: too many characters in set\n");
                 return 1;
             }
+            i += 1;
         }
+    }
+    while i < es.len {
+        if !dst.push(es.b[i]) {
+            puts(errs, "tr: too many characters in set\n");
+            return 1;
+        }
+        i += 1;
     }
     if is_set2 && dst.n_indefinite == 1 {
         if let Some(pos) = unbounded_pos {
@@ -507,8 +669,22 @@ pub(super) fn cmd_tr(
     let mut operands: [&[u8]; 4] = [b""; 4];
     let mut nops = 0usize;
     let mut i = 1usize;
+    let mut only_operands = false;
     while i < cmd.argc && i < 64 {
         let a = cmd.argv[i];
+        if only_operands {
+            if nops >= 4 {
+                puts(out, "tr: extra operand ");
+                put_quoted(out, a);
+                puts(out, "\n");
+                out.write(TR_TRY);
+                return 1;
+            }
+            operands[nops] = a;
+            nops += 1;
+            i += 1;
+            continue;
+        }
         if a == b"--" {
             i += 1;
             while i < cmd.argc {
@@ -577,6 +753,7 @@ pub(super) fn cmd_tr(
             let mut j = 1usize;
             while j < a.len() {
                 match a[j] {
+                    b'A' => {}
                     b'c' | b'C' => complement = true,
                     b'd' => delete = true,
                     b's' => squeeze = true,
@@ -604,6 +781,10 @@ pub(super) fn cmd_tr(
         operands[nops] = a;
         nops += 1;
         i += 1;
+        /* GNU tr parses options with a leading '+' in its optstring, so the
+         * first non-option operand ends option processing: later arguments
+         * starting with '-' (and even '--') are operands too. */
+        only_operands = true;
     }
 
     if nops == 0 {
@@ -644,7 +825,9 @@ pub(super) fn cmd_tr(
     // pass does not need a repeat target.
     let mut set1 = Set::new();
     let mut errs = ErrBuf { out, failed: false };
-    let rc = parse_set(operands[0], &mut set1, false, 0, &mut errs);
+    let mut es1 = EStr::new();
+    unquote(operands[0], &mut es1, &mut errs);
+    let rc = parse_set(&es1, &mut set1, false, 0, &mut errs);
     if rc != 0 {
         return rc;
     }
@@ -682,7 +865,9 @@ pub(super) fn cmd_tr(
                 b += 1;
             }
         }
-        let rc = parse_set(operands[1], &mut squeeze_set, true, 0, &mut errs);
+        let mut es2 = EStr::new();
+        unquote(operands[1], &mut es2, &mut errs);
+        let rc = parse_set(&es2, &mut squeeze_set, true, 0, &mut errs);
         if rc != 0 {
             return rc;
         }
@@ -736,7 +921,9 @@ pub(super) fn cmd_tr(
             seq1 = set1;
         }
         let mut seq2 = Set::new();
-        let rc = parse_set(operands[1], &mut seq2, true, seq1.len, &mut errs);
+        let mut es2 = EStr::new();
+        unquote(operands[1], &mut es2, &mut errs);
+        let rc = parse_set(&es2, &mut seq2, true, seq1.len, &mut errs);
         if rc != 0 {
             return rc;
         }
