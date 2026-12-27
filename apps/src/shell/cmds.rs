@@ -7482,7 +7482,9 @@ fn rp_components<'a>(path: &'a [u8], comps: &mut [&'a [u8]; 64]) -> usize {
     n
 }
 
-/// Compute a lexical relative path from absolute `base` to `target`.
+/// Compute a lexical relative path from absolute `base` to `target`
+/// (gnulib relpath semantics: "." for equal paths, ".." components for
+/// ancestors of the target).
 fn rp_relative(base: &[u8], target: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut bc = [b"" as &[u8]; 64];
     let mut tc = [b"" as &[u8]; 64];
@@ -7520,100 +7522,369 @@ fn rp_relative(base: &[u8], target: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-fn rp_error(out: &mut dyn Sink, prog: &str, arg: &[u8], quiet: bool) {
+const RP_ENOENT: u8 = 0;
+const RP_ENOTDIR: u8 = 1;
+
+fn rp_errmsg(kind: u8) -> &'static str {
+    if kind == RP_ENOTDIR { "Not a directory" } else { "No such file or directory" }
+}
+
+fn rp_error(out: &mut dyn Sink, prog: &str, arg: &[u8], kind: u8, quiet: bool) {
     if quiet { return; }
     puts(out, prog);
     puts(out, ": ");
     putb(out, arg);
-    puts(out, ": No such file or directory\n");
+    puts(out, ": ");
+    puts(out, rp_errmsg(kind));
+    puts(out, "\n");
 }
 
-/// Canonicalise `arg` into `dst`; mode 0 = default (parent must exist),
-/// 1 = -e (whole path must exist), 2 = -m (missing components allowed).
-fn rp_canon(shell: &Shell, arg: &[u8], mode: u8, dst: &mut [u8]) -> Option<usize> {
+/// Canonicalise `arg` into `dst` the way gnulib
+/// canonicalize_filename_mode() does for a filesystem without symlinks:
+/// `mode` 0 = default (every component but the last must exist),
+/// 1 = -e (all components must exist), 2 = -m (nothing needs to exist).
+/// A path that walks through a non-directory (including a trailing slash,
+/// `.` or `..` after a plain file) fails with `Not a directory`; a missing
+/// component that had to exist fails with `No such file or directory`.
+fn rp_canon(shell: &Shell, arg: &[u8], mode: u8, dst: &mut [u8]) -> Result<usize, u8> {
     if arg.is_empty() {
-        return None;
+        return Err(RP_ENOENT);
     }
-    let n = shell.abs_path(arg, dst);
-    if n == 0 {
-        return None;
-    }
-    if mode == 2 {
-        return Some(n);
-    }
-    if mode == 1 {
-        if fs::stat(to_str(&dst[..n])).is_none() {
-            return None;
+    /* `~` and `~/...` expand to HOME for consistency with the other path
+     * commands of this shell (GNU realpath itself does not expand it, the
+     * invoking shell does). */
+    let mut home_buf = [0u8; PATH_MAX];
+    let mut home_len = 0usize;
+    let mut body = arg;
+    if arg[0] == b'~' && (arg.len() == 1 || arg[1] == b'/') {
+        let home = shell.get_var(b"HOME").unwrap_or(b"/");
+        let h = if home.is_empty() { b"/" as &[u8] } else { home };
+        if h.len() >= home_buf.len() {
+            return Err(RP_ENOENT);
         }
-        return Some(n);
+        home_buf[..h.len()].copy_from_slice(h);
+        home_len = h.len();
+        body = &arg[1..];
     }
-    if n == 1 {
-        return Some(n);
+    let mut raw = [0u8; PATH_MAX];
+    let mut rn: usize;
+    if body.first() == Some(&b'/') {
+        if body.len() >= raw.len() {
+            return Err(RP_ENOENT);
+        }
+        raw[..body.len()].copy_from_slice(body);
+        rn = body.len();
+    } else {
+        let base: &[u8] = if home_len > 0 { &home_buf[..home_len] } else { &shell.cwd[..shell.cwd_len] };
+        if base.len() + 1 + body.len() >= raw.len() {
+            return Err(RP_ENOENT);
+        }
+        raw[..base.len()].copy_from_slice(base);
+        rn = base.len();
+        if !body.is_empty() {
+            if rn == 0 || raw[rn - 1] != b'/' {
+                raw[rn] = b'/';
+                rn += 1;
+            }
+            raw[rn..rn + body.len()].copy_from_slice(body);
+            rn += body.len();
+        }
     }
-    let mut slash = n;
-    while slash > 0 && dst[slash - 1] != b'/' { slash -= 1; }
-    let plen = if slash == 0 { 1 } else { slash - 1 };
-    if plen == 0 { return Some(n); }
-    let parent = &dst[..plen];
-    match fs::stat(to_str(parent)) {
-        Some(st) if st.mode == fs::MODE_DIR => Some(n),
-        _ => None,
+    if rn == 0 {
+        return Err(RP_ENOENT);
     }
+    let trailing = raw[rn - 1] == b'/';
+    let mut outn = 1usize;
+    dst[0] = b'/';
+    let mut i = 0usize;
+    while i < rn {
+        while i < rn && raw[i] == b'/' { i += 1; }
+        let s = i;
+        while i < rn && raw[i] != b'/' { i += 1; }
+        if i == s { break; }
+        let comp = &raw[s..i];
+        let mut j = i;
+        while j < rn && raw[j] == b'/' { j += 1; }
+        let more = j < rn;
+        if comp == b"." || comp == b".." {
+            if mode != 2 && outn > 1 {
+                match fs::stat(to_str(&dst[..outn])) {
+                    Some(st) if st.mode == fs::MODE_DIR => {}
+                    Some(_) => return Err(RP_ENOTDIR),
+                    None => return Err(RP_ENOENT),
+                }
+            }
+            if comp == b".." {
+                while outn > 1 && dst[outn - 1] != b'/' { outn -= 1; }
+                if outn > 1 { outn -= 1; }
+            }
+            continue;
+        }
+        /* The directory we are about to enter must exist and be a directory
+         * (unless -m). */
+        if mode != 2 && outn > 1 {
+            match fs::stat(to_str(&dst[..outn])) {
+                Some(st) if st.mode == fs::MODE_DIR => {}
+                Some(_) => return Err(RP_ENOTDIR),
+                None => return Err(RP_ENOENT),
+            }
+        }
+        if outn + 1 + comp.len() >= dst.len() {
+            return Err(RP_ENOENT);
+        }
+        if outn > 1 { dst[outn] = b'/'; outn += 1; }
+        dst[outn..outn + comp.len()].copy_from_slice(comp);
+        outn += comp.len();
+        if mode == 2 {
+            continue;
+        }
+        match fs::stat(to_str(&dst[..outn])) {
+            Some(st) => {
+                if more && st.mode != fs::MODE_DIR {
+                    return Err(RP_ENOTDIR);
+                }
+            }
+            None => {
+                if more || mode == 1 {
+                    return Err(RP_ENOENT);
+                }
+            }
+        }
+    }
+    if trailing && mode != 2 && outn > 1 {
+        match fs::stat(to_str(&dst[..outn])) {
+            Some(st) if st.mode == fs::MODE_DIR => {}
+            Some(_) => return Err(RP_ENOTDIR),
+            None => return Err(RP_ENOENT),
+        }
+    }
+    Ok(outn)
 }
 
-/// `realpath [-e|-m] [--relative-to=DIR] [-q] [-z] PATH...`.
+/// GNU realpath `path_prefix()`: is canonical `prefix` a parent of (or equal
+/// to) canonical `path`?  Both are absolute.
+fn rp_prefix(prefix: &[u8], path: &[u8]) -> bool {
+    if prefix.len() == 1 {
+        return path.len() >= 1 && path[0] == b'/' && (path.len() == 1 || path.get(1) != Some(&b'/'));
+    }
+    if path.len() < prefix.len() || &path[..prefix.len()] != prefix {
+        return false;
+    }
+    path.len() == prefix.len() || path[prefix.len()] == b'/'
+}
+
+/// Resolve one `--long[=value]` argument per GNU getopt_long rules: exact
+/// name first, then unique prefix; aliases sharing an id are not ambiguous.
+/// Diagnostics are written to `out`; `Err` means the command must exit 1.
+fn rp_parse_long<'a>(
+    prog: &str,
+    args: &[&'a [u8]],
+    k: usize,
+    table: &[(&str, bool, u8)],
+    out: &mut dyn Sink,
+) -> Result<(u8, Option<&'a [u8]>, usize), ()> {
+    let a = args[k];
+    let body = &a[2..];
+    let mut eq: Option<usize> = None;
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i] == b'=' { eq = Some(i); break; }
+        i += 1;
+    }
+    let name = &body[..eq.unwrap_or(body.len())];
+    let val: Option<&'a [u8]> = eq.map(|e| &body[e + 1..]);
+    let mut hit: Option<usize> = None;
+    for (ti, (nm, _, _)) in table.iter().enumerate() {
+        if nm.as_bytes() == name { hit = Some(ti); break; }
+    }
+    if hit.is_none() {
+        let mut first: Option<usize> = None;
+        let mut count = 0usize;
+        let mut same = true;
+        let mut first_id = 0u8;
+        for (ti, (nm, _, id)) in table.iter().enumerate() {
+            if nm.as_bytes().starts_with(name) {
+                if count == 0 { first = Some(ti); first_id = *id; }
+                else if *id != first_id { same = false; }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            puts(out, prog);
+            puts(out, ": unrecognized option '");
+            putb(out, a);
+            puts(out, "'\nTry '");
+            puts(out, prog);
+            puts(out, " --help' for more information.\n");
+            return Err(());
+        }
+        if same {
+            hit = first;
+        } else {
+            puts(out, prog);
+            puts(out, ": option '");
+            putb(out, a);
+            puts(out, "' is ambiguous; possibilities:");
+            for (nm, _, _) in table.iter() {
+                if nm.as_bytes().starts_with(name) {
+                    puts(out, " '--");
+                    puts(out, nm);
+                    puts(out, "'");
+                }
+            }
+            puts(out, "\nTry '");
+            puts(out, prog);
+            puts(out, " --help' for more information.\n");
+            return Err(());
+        }
+    }
+    let (nm, req, id) = table[hit.unwrap()];
+    if val.is_some() && !req {
+        puts(out, prog);
+        puts(out, ": option '--");
+        puts(out, nm);
+        puts(out, "' doesn't allow an argument\nTry '");
+        puts(out, prog);
+        puts(out, " --help' for more information.\n");
+        return Err(());
+    }
+    if req {
+        if let Some(v) = val {
+            return Ok((id, Some(v), 1));
+        }
+        if k + 1 >= args.len() {
+            puts(out, prog);
+            puts(out, ": option '--");
+            puts(out, nm);
+            puts(out, "' requires an argument\nTry '");
+            puts(out, prog);
+            puts(out, " --help' for more information.\n");
+            return Err(());
+        }
+        return Ok((id, Some(args[k + 1]), 2));
+    }
+    Ok((id, None, 1))
+}
+
+/// GNU coreutils 8.32 `realpath --help` (argv0 = realpath).
+const REALPATH_HELP: &[u8] = r#"Usage: realpath [OPTION]... FILE...
+Print the resolved absolute file name;
+all but the last component must exist
+
+  -e, --canonicalize-existing  all components of the path must exist
+  -m, --canonicalize-missing   no path components need exist or be a directory
+  -L, --logical                resolve '..' components before symlinks
+  -P, --physical               resolve symlinks as encountered (default)
+  -q, --quiet                  suppress most error messages
+      --relative-to=DIR        print the resolved path relative to DIR
+      --relative-base=DIR      print absolute paths unless paths below DIR
+  -s, --strip, --no-symlinks   don't expand symlinks
+  -z, --zero                   end each output line with NUL, not newline
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/realpath>
+or available locally via: info '(coreutils) realpath invocation'
+"#.as_bytes();
+
+/// GNU coreutils 8.32 `readlink --help` (argv0 = readlink).
+const READLINK_HELP: &[u8] = r#"Usage: readlink [OPTION]... FILE...
+Print value of a symbolic link or canonical file name
+
+  -f, --canonicalize            canonicalize by following every symlink in
+                                every component of the given name recursively;
+                                all but the last component must exist
+  -e, --canonicalize-existing   canonicalize by following every symlink in
+                                every component of the given name recursively,
+                                all components must exist
+  -m, --canonicalize-missing    canonicalize by following every symlink in
+                                every component of the given name recursively,
+                                without requirements on components existence
+  -n, --no-newline              do not output the trailing delimiter
+  -q, --quiet
+  -s, --silent                  suppress most error messages (on by default)
+  -v, --verbose                 report error messages
+  -z, --zero                    end each output line with NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/readlink>
+or available locally via: info '(coreutils) readlink invocation'
+"#.as_bytes();
+
+/// Options of GNU realpath 8.32 in longopts order: (name, takes_arg, id).
+const RP_LONG_OPTS: &[(&str, bool, u8)] = &[
+    ("canonicalize-existing", false, 1),
+    ("canonicalize-missing", false, 2),
+    ("relative-to", true, 3),
+    ("relative-base", true, 4),
+    ("quiet", false, 5),
+    ("strip", false, 6),
+    ("no-symlinks", false, 6),
+    ("zero", false, 7),
+    ("logical", false, 8),
+    ("physical", false, 9),
+    ("help", false, 10),
+    ("version", false, 11),
+];
+
+/// `realpath [-e|-m] [-L|-P|-s] [--relative-to=DIR] [--relative-base=DIR]
+/// [-q] [-z] [--] FILE...` aligned with GNU coreutils 8.32.
 fn cmd_realpath(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let args: &[&[u8]] = &cmd.argv[..cmd.argc];
     let mut mode = 0u8;
     let mut quiet = false;
     let mut zero = false;
-    let mut rel: Option<&[u8]> = None;
+    let mut rel_to: Option<&[u8]> = None;
+    let mut rel_base: Option<&[u8]> = None;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0usize;
     let mut k = 1usize;
-    let mut opts_done = false;
-    while k < cmd.argc {
-        let a = cmd.argv[k];
-        if !opts_done && a == b"--" {
-            opts_done = true;
+    while k < args.len() {
+        let a = args[k];
+        if a == b"--" {
             k += 1;
-            continue;
-        }
-        if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a.starts_with(b"--relative-to=") {
-                rel = Some(&a[b"--relative-to=".len()..]);
+            while k < args.len() {
+                if pc < MAX_ARGS { paths[pc] = args[k]; pc += 1; }
                 k += 1;
-                continue;
             }
-            if a == b"--relative-to" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "realpath: option '--relative-to' requires an argument\n");
-                    return 1;
-                }
-                rel = Some(cmd.argv[k + 1]);
-                k += 2;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                match a {
-                    b"--canonicalize-existing" => mode = 1,
-                    b"--canonicalize-missing" => mode = 2,
-                    b"--quiet" | b"--silent" => quiet = true,
-                    b"--zero" => zero = true,
-                    _ => {
-                        puts(out, "realpath: unrecognized option '");
-                        putb(out, a);
-                        puts(out, "'\nTry 'realpath --help' for more information.\n");
-                        return 1;
+            break;
+        }
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            match rp_parse_long("realpath", args, k, RP_LONG_OPTS, out) {
+                Err(()) => return 1,
+                Ok((id, val, used)) => {
+                    k += used;
+                    match id {
+                        1 => mode = 1,
+                        2 => mode = 2,
+                        3 => rel_to = val,
+                        4 => rel_base = val,
+                        5 => quiet = true,
+                        6 => {} /* --strip/--no-symlinks: nothing to expand */
+                        7 => zero = true,
+                        8 => {} /* --logical: no symlinks, same as physical */
+                        9 => {} /* --physical: default */
+                        10 => { out.write(REALPATH_HELP); return 0; }
+                        _ => { puts(out, "realpath (Novus OS nsh) 1.0\n"); return 0; }
                     }
                 }
-                k += 1;
-                continue;
             }
+            continue;
+        }
+        if a.len() > 1 && a[0] == b'-' {
             for &f in &a[1..] {
                 match f {
                     b'e' => mode = 1,
                     b'm' => mode = 2,
-                    b'q' | b's' => quiet = true,
+                    b'L' | b'P' => {} /* logical/physical: no symlinks in NovusFS */
+                    b's' => {} /* -s/--strip: do not expand symlinks (not -q!) */
+                    b'q' => quiet = true,
                     b'z' => zero = true,
                     _ => {
                         puts(out, "realpath: invalid option -- '");
@@ -7626,61 +7897,134 @@ fn cmd_realpath(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
             k += 1;
             continue;
         }
-        if pc < MAX_ARGS {
-            paths[pc] = a;
-            pc += 1;
-        }
+        if pc < MAX_ARGS { paths[pc] = a; pc += 1; }
         k += 1;
     }
     if pc == 0 {
         puts(out, "realpath: missing operand\nTry 'realpath --help' for more information.\n");
         return 1;
     }
-    let mut status = 0;
-    let mut base = [0u8; PATH_MAX];
-    let mut basen = 0usize;
-    if let Some(r) = rel {
-        let n = shell.abs_path(r, &mut base);
-        if n == 0 {
-            puts(out, "realpath: --relative-to: path too long\n");
-            return 1;
+    /* GNU: --relative-base without --relative-to becomes both; a base that
+     * is not a prefix of --relative-to disables relative output entirely. */
+    let base_is_to = rel_base.is_some() && rel_to.is_none();
+    let rel_to_eff: Option<&[u8]> = if rel_to.is_some() { rel_to } else { rel_base };
+    let mut to_buf = [0u8; PATH_MAX];
+    let mut to_len = 0usize;
+    let mut have_to = false;
+    let mut base_buf = [0u8; PATH_MAX];
+    let mut base_len = 0usize;
+    let mut have_base = false;
+    if let Some(rt) = rel_to_eff {
+        match rp_canon(shell, rt, mode, &mut to_buf) {
+            Ok(n) => {
+                if mode == 1 {
+                    match fs::stat(to_str(&to_buf[..n])) {
+                        Some(st) if st.mode == fs::MODE_DIR => {}
+                        Some(_) => {
+                            rp_error(out, "realpath", rt, RP_ENOTDIR, false);
+                            return 1;
+                        }
+                        None => {
+                            rp_error(out, "realpath", rt, RP_ENOENT, false);
+                            return 1;
+                        }
+                    }
+                }
+                to_len = n;
+                have_to = true;
+            }
+            Err(kind) => {
+                rp_error(out, "realpath", rt, kind, false);
+                return 1;
+            }
         }
-        basen = n;
     }
+    if base_is_to {
+        if have_to {
+            base_buf[..to_len].copy_from_slice(&to_buf[..to_len]);
+            base_len = to_len;
+            have_base = true;
+        }
+    } else if let Some(rb) = rel_base {
+        match rp_canon(shell, rb, mode, &mut base_buf) {
+            Ok(n) => {
+                if mode == 1 {
+                    match fs::stat(to_str(&base_buf[..n])) {
+                        Some(st) if st.mode == fs::MODE_DIR => {}
+                        Some(_) => {
+                            rp_error(out, "realpath", rb, RP_ENOTDIR, false);
+                            return 1;
+                        }
+                        None => {
+                            rp_error(out, "realpath", rb, RP_ENOENT, false);
+                            return 1;
+                        }
+                    }
+                }
+                if have_to && rp_prefix(&base_buf[..n], &to_buf[..to_len]) {
+                    base_len = n;
+                    have_base = true;
+                } else {
+                    /* relative-to is a no-op without relative-base in front */
+                    have_to = false;
+                    have_base = false;
+                }
+            }
+            Err(kind) => {
+                rp_error(out, "realpath", rb, kind, false);
+                return 1;
+            }
+        }
+    }
+    let mut status = 0;
     for pi in 0..pc {
         let arg = paths[pi];
         let mut abs = [0u8; PATH_MAX];
-        let Some(n) = rp_canon(shell, arg, mode, &mut abs) else {
-            rp_error(out, "realpath", arg, quiet);
-            status = 1;
-            continue;
+        let n = match rp_canon(shell, arg, mode, &mut abs) {
+            Ok(n) => n,
+            Err(kind) => {
+                rp_error(out, "realpath", arg, kind, quiet);
+                status = 1;
+                continue;
+            }
         };
         let mut result = [0u8; PATH_MAX];
-        let rn = if rel.is_some() {
-            match rp_relative(&base[..basen], &abs[..n], &mut result) {
-                Some(v) => v,
-                None => {
-                    puts(out, "realpath: path too long\n");
-                    status = 1;
-                    continue;
-                }
+        let mut rel_n: Option<usize> = None;
+        if have_to && (!have_base || rp_prefix(&base_buf[..base_len], &abs[..n])) {
+            if let Some(rn) = rp_relative(&to_buf[..to_len], &abs[..n], &mut result) {
+                rel_n = Some(rn);
             }
-        } else {
-            result[..n].copy_from_slice(&abs[..n]);
-            n
-        };
-        putb(out, &result[..rn]);
+        }
+        match rel_n {
+            Some(rn) => putb(out, &result[..rn]),
+            None => putb(out, &abs[..n]),
+        }
         putc(out, if zero { 0 } else { b'\n' });
     }
     status
 }
 
-/// `readlink [-f|-e|-m] [-n] [-q|-s] [-v] [-z] PATH...`. NovusFS has no
+/// Options of GNU readlink 8.32 in longopts order: (name, takes_arg, id).
+const RL_LONG_OPTS: &[(&str, bool, u8)] = &[
+    ("canonicalize", false, 1),
+    ("canonicalize-existing", false, 2),
+    ("canonicalize-missing", false, 3),
+    ("no-newline", false, 4),
+    ("quiet", false, 5),
+    ("silent", false, 6),
+    ("verbose", false, 7),
+    ("zero", false, 8),
+    ("help", false, 9),
+    ("version", false, 10),
+];
+
+/// `readlink [-f|-e|-m] [-n] [-q|-s|-v] [-z] FILE...`.  NovusFS has no
 /// symbolic links, so only the canonicalising modes produce output; plain
-/// readlink stays silent with status 1 like GNU on a non-symlink.
+/// readlink reports 1 silently (or `Invalid argument` / the lookup error
+/// with -v) just like GNU on a non-symlink.
 fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut canon = false;
-    let mut mode = 0u8;
+    let args: &[&[u8]] = &cmd.argv[..cmd.argc];
+    let mut canon: Option<u8> = None;
     let mut no_nl = false;
     let mut quiet = false;
     let mut verbose = false;
@@ -7688,42 +8032,45 @@ fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0usize;
     let mut k = 1usize;
-    let mut opts_done = false;
-    while k < cmd.argc {
-        let a = cmd.argv[k];
-        if !opts_done && a == b"--" {
-            opts_done = true;
+    while k < args.len() {
+        let a = args[k];
+        if a == b"--" {
             k += 1;
-            continue;
+            while k < args.len() {
+                if pc < MAX_ARGS { paths[pc] = args[k]; pc += 1; }
+                k += 1;
+            }
+            break;
         }
-        if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a.starts_with(b"--") {
-                match a {
-                    b"--canonicalize" => { canon = true; mode = 0; }
-                    b"--canonicalize-existing" => { canon = true; mode = 1; }
-                    b"--canonicalize-missing" => { canon = true; mode = 2; }
-                    b"--no-newline" => no_nl = true,
-                    b"--quiet" | b"--silent" => quiet = true,
-                    b"--verbose" => verbose = true,
-                    b"--zero" => zero = true,
-                    _ => {
-                        puts(out, "readlink: unrecognized option '");
-                        putb(out, a);
-                        puts(out, "'\nTry 'readlink --help' for more information.\n");
-                        return 1;
+        if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            match rp_parse_long("readlink", args, k, RL_LONG_OPTS, out) {
+                Err(()) => return 1,
+                Ok((id, _, used)) => {
+                    k += used;
+                    match id {
+                        1 => canon = Some(0),
+                        2 => canon = Some(1),
+                        3 => canon = Some(2),
+                        4 => no_nl = true,
+                        5 | 6 => { quiet = true; verbose = false; }
+                        7 => { verbose = true; quiet = false; }
+                        8 => zero = true,
+                        9 => { out.write(READLINK_HELP); return 0; }
+                        _ => { puts(out, "readlink (Novus OS nsh) 1.0\n"); return 0; }
                     }
                 }
-                k += 1;
-                continue;
             }
+            continue;
+        }
+        if a.len() > 1 && a[0] == b'-' {
             for &f in &a[1..] {
                 match f {
-                    b'f' => { canon = true; mode = 0; }
-                    b'e' => { canon = true; mode = 1; }
-                    b'm' => { canon = true; mode = 2; }
+                    b'f' => canon = Some(0),
+                    b'e' => canon = Some(1),
+                    b'm' => canon = Some(2),
                     b'n' => no_nl = true,
-                    b'q' | b's' => quiet = true,
-                    b'v' => verbose = true,
+                    b'q' | b's' => { quiet = true; verbose = false; }
+                    b'v' => { verbose = true; quiet = false; }
                     b'z' => zero = true,
                     _ => {
                         puts(out, "readlink: invalid option -- '");
@@ -7736,41 +8083,58 @@ fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
             k += 1;
             continue;
         }
-        if pc < MAX_ARGS {
-            paths[pc] = a;
-            pc += 1;
-        }
+        if pc < MAX_ARGS { paths[pc] = a; pc += 1; }
         k += 1;
     }
     if pc == 0 {
         puts(out, "readlink: missing operand\nTry 'readlink --help' for more information.\n");
         return 1;
     }
+    if pc > 1 {
+        if no_nl {
+            puts(out, "readlink: ignoring --no-newline with multiple arguments\n");
+            no_nl = false;
+        }
+    }
     let mut status = 0;
     for pi in 0..pc {
         let arg = paths[pi];
-        if !canon {
-            if verbose && !quiet {
-                puts(out, "readlink: ");
-                putb(out, arg);
-                puts(out, ": Invalid argument\n");
-            }
-            status = 1;
-            continue;
-        }
         let mut abs = [0u8; PATH_MAX];
-        let Some(n) = rp_canon(shell, arg, mode, &mut abs) else {
-            /* GNU readlink only explains a failed canonicalisation with -v;
-             * without it the failure is just status 1. */
-            if verbose && !quiet {
-                rp_error(out, "readlink", arg, false);
+        match canon {
+            None => {
+                /* Plain readlink: a non-symlink that exists is EINVAL, a
+                 * missing path reports why it is missing. */
+                match rp_canon(shell, arg, 1, &mut abs) {
+                    Ok(_) => {
+                        status = 1;
+                        if verbose && !quiet {
+                            puts(out, "readlink: ");
+                            putb(out, arg);
+                            puts(out, ": Invalid argument\n");
+                        }
+                    }
+                    Err(kind) => {
+                        status = 1;
+                        if verbose && !quiet {
+                            rp_error(out, "readlink", arg, kind, false);
+                        }
+                    }
+                }
             }
-            status = 1;
-            continue;
-        };
-        putb(out, &abs[..n]);
-        if !no_nl {
-            putc(out, if zero { 0 } else { b'\n' });
+            Some(mode) => match rp_canon(shell, arg, mode, &mut abs) {
+                Err(kind) => {
+                    status = 1;
+                    if verbose && !quiet {
+                        rp_error(out, "readlink", arg, kind, false);
+                    }
+                }
+                Ok(n) => {
+                    putb(out, &abs[..n]);
+                    if !no_nl {
+                        putc(out, if zero { 0 } else { b'\n' });
+                    }
+                }
+            },
         }
     }
     status

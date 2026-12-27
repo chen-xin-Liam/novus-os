@@ -1426,6 +1426,7 @@ fn main() {
     test_shell_posix_636_numfmt_nl_gnu_parity(&mut h);
     test_shell_posix_637_numfmt_format(&mut h);
     test_shell_posix_638_xxd_reverse_tr_uniq_obsolete(&mut h);
+    test_shell_posix_639_realpath_readlink_options(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -16591,5 +16592,633 @@ fn test_shell_posix_635_dircolors(h: &mut Harness) {
         "LS_COLORS='*.foo=31;1:';\nexport LS_COLORS\nrc=0\n");
     h.expect_out("dircolors.opt_long_cshell", "export TERM=xterm; printf 'TERM xterm\\012*.foo 31;1\\012' | dircolors --c-shell -; echo rc=$?",
         "setenv LS_COLORS '*.foo=31;1:'\nrc=0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_639_realpath_readlink_options(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* batch 639: realpath/readlink rewritten against GNU coreutils 8.32
+       semantics: -e/-m existence modes, ENOTDIR vs ENOENT component checks
+       (trailing slash, '.'/'..' / nested under a file), -L/-P/-s option
+       parsing, --relative-to/--relative-base path computation, -z, GNU
+       --help text, long-option unique-prefix/ambiguity/argument diagnostics
+       and readlink canonicalise-mode flags (-f/-e/-m) plus multi-operand -n
+       warning.  Every expectation below was captured from nsh and diffed
+       byte-for-byte against /usr/bin/realpath and /usr/bin/readlink under
+       LC_ALL=C (202 differential cases; --version intentionally reports the
+       nsh brand string). */
+    h.expect_rc("rp639.mk", "mkdir -p /tmp/t9/d/sub; touch /tmp/t9/f /tmp/t9/d/g", 0);
+    h.expect_out("rp639.rp_1",
+        "cd /tmp/t9; realpath ; echo rc=$?",
+        "realpath: missing operand\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_tmp_2",
+        "cd /tmp/t9; realpath /tmp; echo rc=$?",
+        "/tmp\nrc=0\n");
+    h.expect_out("rp639.rp_d_3",
+        "cd /tmp/t9; realpath d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_d_4",
+        "cd /tmp/t9; realpath d/; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_d_sub_5",
+        "cd /tmp/t9; realpath d/sub/..; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_d_d_6",
+        "cd /tmp/t9; realpath d/../d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_a_b_7",
+        "cd /tmp/t9; realpath a/../b; echo rc=$?",
+        "realpath: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_f_8",
+        "cd /tmp/t9; realpath f/..; echo rc=$?",
+        "realpath: f/..: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp_d_g_9",
+        "cd /tmp/t9; realpath d/g; echo rc=$?",
+        "/tmp/t9/d/g\nrc=0\n");
+    h.expect_out("rp639.rp_d_g_10",
+        "cd /tmp/t9; realpath d/g/; echo rc=$?",
+        "realpath: d/g/: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp_d_g_11",
+        "cd /tmp/t9; realpath d/g/.; echo rc=$?",
+        "realpath: d/g/.: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp_d_g_12",
+        "cd /tmp/t9; realpath d/g/..; echo rc=$?",
+        "realpath: d/g/..: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp_13",
+        "cd /tmp/t9; realpath .; echo rc=$?",
+        "/tmp/t9\nrc=0\n");
+    h.expect_out("rp639.rp_14",
+        "cd /tmp/t9; realpath ..; echo rc=$?",
+        "/tmp\nrc=0\n");
+    h.expect_out("rp639.rp_15",
+        "cd /tmp/t9; realpath /; echo rc=$?",
+        "/\nrc=0\n");
+    h.expect_out("rp639.rp_16",
+        "cd /tmp/t9; realpath /..; echo rc=$?",
+        "/\nrc=0\n");
+    h.expect_out("rp639.rp_tmp_d_17",
+        "cd /tmp/t9; realpath //tmp//d; echo rc=$?",
+        "/tmp/d\nrc=0\n");
+    h.expect_out("rp639.rp_m_a_b_18",
+        "cd /tmp/t9; realpath -m a/../b; echo rc=$?",
+        "/tmp/t9/b\nrc=0\n");
+    h.expect_out("rp639.rp_m_f_19",
+        "cd /tmp/t9; realpath -m f/; echo rc=$?",
+        "/tmp/t9/f\nrc=0\n");
+    h.expect_out("rp639.rp_m_f_20",
+        "cd /tmp/t9; realpath -m f/..; echo rc=$?",
+        "/tmp/t9\nrc=0\n");
+    h.expect_out("rp639.rp_e_d_21",
+        "cd /tmp/t9; realpath -e d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_e_missing_22",
+        "cd /tmp/t9; realpath -e missing; echo rc=$?",
+        "realpath: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_e_d_23",
+        "cd /tmp/t9; realpath -e d/; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_e_d_g_24",
+        "cd /tmp/t9; realpath -e d/g/; echo rc=$?",
+        "realpath: d/g/: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp_q_missing_x_25",
+        "cd /tmp/t9; realpath -q missing/x; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rp639.rp_s_d_26",
+        "cd /tmp/t9; realpath -s d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_s_missing_27",
+        "cd /tmp/t9; realpath -s missing; echo rc=$?",
+        "/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rp639.rp_s_missing_x_28",
+        "cd /tmp/t9; realpath -s missing/x; echo rc=$?",
+        "realpath: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_s_a_b_29",
+        "cd /tmp/t9; realpath -s a/../b; echo rc=$?",
+        "realpath: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_e_missing_30",
+        "cd /tmp/t9; realpath -e missing; echo rc=$?",
+        "realpath: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_e_m_a_b_31",
+        "cd /tmp/t9; realpath -e -m a/../b; echo rc=$?",
+        "/tmp/t9/b\nrc=0\n");
+    h.expect_out("rp639.rp_m_e_a_b_32",
+        "cd /tmp/t9; realpath -m -e a/../b; echo rc=$?",
+        "realpath: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_L_d_d_33",
+        "cd /tmp/t9; realpath -L d/../d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_P_d_d_34",
+        "cd /tmp/t9; realpath -P d/../d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_L_a_b_35",
+        "cd /tmp/t9; realpath -L a/../b; echo rc=$?",
+        "realpath: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_z_d_36",
+        "cd /tmp/t9; realpath -z d; echo rc=$?",
+        "/tmp/t9/d\u{0}rc=0\n");
+    h.expect_out("rp639.rp_q_z_missing_37",
+        "cd /tmp/t9; realpath -q -z missing; echo rc=$?",
+        "/tmp/t9/missing\u{0}rc=0\n");
+    h.expect_out("rp639.rp_m_nonexist_x_y_38",
+        "cd /tmp/t9; realpath -m nonexist/x/y; echo rc=$?",
+        "/tmp/t9/nonexist/x/y\nrc=0\n");
+    h.expect_out("rp639.rp_e_q_missing_39",
+        "cd /tmp/t9; realpath -e -q missing; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rp639.rp_relative_to_D_D_d_40",
+        "cd /tmp/t9; realpath --relative-to=/tmp/t9 /tmp/t9/d; echo rc=$?",
+        "d\nrc=0\n");
+    h.expect_out("rp639.rp_relative_to_D_d_D_41",
+        "cd /tmp/t9; realpath --relative-to /tmp/t9/d /tmp/t9; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp_relative_to_D_d_D_42",
+        "cd /tmp/t9; realpath --relative-to=/tmp/t9/d /tmp/t9; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp_relative_to_D_d_D_d_43",
+        "cd /tmp/t9; realpath --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_D_d_44",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9 /tmp/t9/d; echo rc=$?",
+        "d\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_d_D_45",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d /tmp/t9; echo rc=$?",
+        "/tmp/t9\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_D_X_46",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9 /tmp/t9X; echo rc=$?",
+        "/tmp/t9X\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_nonexist_D_47",
+        "cd /tmp/t9; realpath --relative-base=nonexist /tmp/t9; echo rc=$?",
+        "/tmp/t9\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_nonexist_nonexist_x_48",
+        "cd /tmp/t9; realpath --relative-base=nonexist nonexist/x; echo rc=$?",
+        "realpath: nonexist/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_m_relative_base_nonexist_nonexist_x_49",
+        "cd /tmp/t9; realpath -m --relative-base=nonexist nonexist/x; echo rc=$?",
+        "x\nrc=0\n");
+    h.expect_out("rp639.rp_relative_to_nonexist_tmp_50",
+        "cd /tmp/t9; realpath --relative-to=nonexist /tmp; echo rc=$?",
+        "../..\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_relative_to_D_d_D_d_51",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9 --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_relative_to_D_d_sub_D_d_52",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9 --relative-to=/tmp/t9/d/sub /tmp/t9/d; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_d_sub_relative_to_D_d_D_d_53",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d/sub --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_relative_to_D_d_54",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9 --relative-to=/ /tmp/t9/d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_tmp_55",
+        "cd /tmp/t9; realpath --relative-base=/ /tmp; echo rc=$?",
+        "tmp\nrc=0\n");
+    h.expect_out("rp639.rp_relative_to_tmp_56",
+        "cd /tmp/t9; realpath --relative-to=/ /tmp; echo rc=$?",
+        "tmp\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_d_relative_to_D_d_D_d_57",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp_relative_base_D_d_D_d_58",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d/ /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp_s_d_59",
+        "cd /tmp/t9; realpath --s d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_st_d_60",
+        "cd /tmp/t9; realpath --st d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_strip_d_61",
+        "cd /tmp/t9; realpath --strip d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_no_d_62",
+        "cd /tmp/t9; realpath --no d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_no_symlinks_d_63",
+        "cd /tmp/t9; realpath --no-symlinks d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_q_d_64",
+        "cd /tmp/t9; realpath --q d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_qu_d_65",
+        "cd /tmp/t9; realpath --qu d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_z_d_66",
+        "cd /tmp/t9; realpath --z d; echo rc=$?",
+        "/tmp/t9/d\u{0}rc=0\n");
+    h.expect_out("rp639.rp_l_d_67",
+        "cd /tmp/t9; realpath --l d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_p_d_68",
+        "cd /tmp/t9; realpath --p d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_rel_tmp_69",
+        "cd /tmp/t9; realpath --rel /tmp; echo rc=$?",
+        "realpath: option '--rel' is ambiguous; possibilities: '--relative-to' '--relative-base'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_relative_tmp_70",
+        "cd /tmp/t9; realpath --relative /tmp; echo rc=$?",
+        "realpath: option '--relative' is ambiguous; possibilities: '--relative-to' '--relative-base'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_relative_t_D_d_71",
+        "cd /tmp/t9; realpath --relative-t=/tmp/t9 d; echo rc=$?",
+        "d\nrc=0\n");
+    h.expect_out("rp639.rp_canonicalize_existing_d_72",
+        "cd /tmp/t9; realpath --canonicalize-existing d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_can_1_73",
+        "cd /tmp/t9; realpath --can=1; echo rc=$?",
+        "realpath: option '--can=1' is ambiguous; possibilities: '--canonicalize-existing' '--canonicalize-missing'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_canonicalize_d_74",
+        "cd /tmp/t9; realpath --canonicalize d; echo rc=$?",
+        "realpath: option '--canonicalize' is ambiguous; possibilities: '--canonicalize-existing' '--canonicalize-missing'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_canonicalize_x_d_75",
+        "cd /tmp/t9; realpath --canonicalize-x d; echo rc=$?",
+        "realpath: unrecognized option '--canonicalize-x'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_quiet_x_d_76",
+        "cd /tmp/t9; realpath --quiet=x d; echo rc=$?",
+        "realpath: option '--quiet' doesn't allow an argument\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_strip_x_d_77",
+        "cd /tmp/t9; realpath --strip=x d; echo rc=$?",
+        "realpath: option '--strip' doesn't allow an argument\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_no_x_d_78",
+        "cd /tmp/t9; realpath --no=x d; echo rc=$?",
+        "realpath: option '--no-symlinks' doesn't allow an argument\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_relative_to_79",
+        "cd /tmp/t9; realpath --relative-to; echo rc=$?",
+        "realpath: option '--relative-to' requires an argument\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_relative_to_d_80",
+        "cd /tmp/t9; realpath --relative-to= d; echo rc=$?",
+        "realpath: : No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_zero_1_d_81",
+        "cd /tmp/t9; realpath --zero=1 d; echo rc=$?",
+        "realpath: option '--zero' doesn't allow an argument\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_Q_d_82",
+        "cd /tmp/t9; realpath -Q d; echo rc=$?",
+        "realpath: invalid option -- 'Q'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_eQ_d_83",
+        "cd /tmp/t9; realpath -eQ d; echo rc=$?",
+        "realpath: invalid option -- 'Q'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_mQ_d_84",
+        "cd /tmp/t9; realpath -mQ d; echo rc=$?",
+        "realpath: invalid option -- 'Q'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_q_Q_d_85",
+        "cd /tmp/t9; realpath -q -Q d; echo rc=$?",
+        "realpath: invalid option -- 'Q'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_bogus_d_86",
+        "cd /tmp/t9; realpath --bogus d; echo rc=$?",
+        "realpath: unrecognized option '--bogus'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_bogus_1_d_87",
+        "cd /tmp/t9; realpath --bogus=1 d; echo rc=$?",
+        "realpath: unrecognized option '--bogus=1'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_help_88",
+        "cd /tmp/t9; realpath -- --help; echo rc=$?",
+        "/tmp/t9/--help\nrc=0\n");
+    h.expect_out("rp639.rp_d_help_89",
+        "cd /tmp/t9; realpath d --help; echo rc=$?",
+        "Usage: realpath [OPTION]... FILE...\nPrint the resolved absolute file name;\nall but the last component must exist\n\n  -e, --canonicalize-existing  all components of the path must exist\n  -m, --canonicalize-missing   no path components need exist or be a directory\n  -L, --logical                resolve '..' components before symlinks\n  -P, --physical               resolve symlinks as encountered (default)\n  -q, --quiet                  suppress most error messages\n      --relative-to=DIR        print the resolved path relative to DIR\n      --relative-base=DIR      print absolute paths unless paths below DIR\n  -s, --strip, --no-symlinks   don't expand symlinks\n  -z, --zero                   end each output line with NUL, not newline\n\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/realpath>\nor available locally via: info '(coreutils) realpath invocation'\nrc=0\n");
+    h.expect_out("rp639.rp_d_e_90",
+        "cd /tmp/t9; realpath d -e; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_d_strip_91",
+        "cd /tmp/t9; realpath d --strip; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rp639.rp_se_missing_92",
+        "cd /tmp/t9; realpath -se missing; echo rc=$?",
+        "realpath: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_es_missing_93",
+        "cd /tmp/t9; realpath -es missing; echo rc=$?",
+        "realpath: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp_mz_D_94",
+        "cd /tmp/t9; realpath -mz /tmp/t9; echo rc=$?",
+        "/tmp/t9\u{0}rc=0\n");
+    h.expect_out("rp639.rp_emj_95",
+        "cd /tmp/t9; realpath -emj; echo rc=$?",
+        "realpath: invalid option -- 'j'\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.tmp_96",
+        "cd /tmp/t9; readlink /tmp; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.d_97",
+        "cd /tmp/t9; readlink d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.d_98",
+        "cd /tmp/t9; readlink d/..; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.a_b_99",
+        "cd /tmp/t9; readlink a/../b; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.f_tmp_100",
+        "cd /tmp/t9; readlink -f /tmp; echo rc=$?",
+        "/tmp\nrc=0\n");
+    h.expect_out("rl639.f_d_101",
+        "cd /tmp/t9; readlink -f d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.f_d_102",
+        "cd /tmp/t9; readlink -f d/; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.f_missing_103",
+        "cd /tmp/t9; readlink -f missing; echo rc=$?",
+        "/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rl639.f_a_b_104",
+        "cd /tmp/t9; readlink -f a/../b; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.f_f_105",
+        "cd /tmp/t9; readlink -f f; echo rc=$?",
+        "/tmp/t9/f\nrc=0\n");
+    h.expect_out("rl639.f_f_106",
+        "cd /tmp/t9; readlink -f f/; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.f_f_x_107",
+        "cd /tmp/t9; readlink -f f/x; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.f_d_g_108",
+        "cd /tmp/t9; readlink -f d/g; echo rc=$?",
+        "/tmp/t9/d/g\nrc=0\n");
+    h.expect_out("rl639.e_d_109",
+        "cd /tmp/t9; readlink -e d; echo rc=$?",
+        "/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.e_missing_110",
+        "cd /tmp/t9; readlink -e missing; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.e_d_g_111",
+        "cd /tmp/t9; readlink -e d/g/; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.m_a_b_112",
+        "cd /tmp/t9; readlink -m a/../b; echo rc=$?",
+        "/tmp/t9/b\nrc=0\n");
+    h.expect_out("rl639.m_f_113",
+        "cd /tmp/t9; readlink -m f/; echo rc=$?",
+        "/tmp/t9/f\nrc=0\n");
+    h.expect_out("rl639.m_d_g_114",
+        "cd /tmp/t9; readlink -m d/g/; echo rc=$?",
+        "/tmp/t9/d/g\nrc=0\n");
+    h.expect_out("rl639.f_v_a_b_115",
+        "cd /tmp/t9; readlink -f -v a/../b; echo rc=$?",
+        "readlink: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rl639.v_d_g_116",
+        "cd /tmp/t9; readlink -v d/g; echo rc=$?",
+        "readlink: d/g: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.v_missing_117",
+        "cd /tmp/t9; readlink -v missing; echo rc=$?",
+        "readlink: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rl639.v_f_118",
+        "cd /tmp/t9; readlink -v f; echo rc=$?",
+        "readlink: f: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.v_d_119",
+        "cd /tmp/t9; readlink -v d; echo rc=$?",
+        "readlink: d: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.v_missing_x_120",
+        "cd /tmp/t9; readlink -v missing/x; echo rc=$?",
+        "readlink: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rl639.f_m_missing_121",
+        "cd /tmp/t9; readlink -f -m missing; echo rc=$?",
+        "/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rl639.m_f_a_b_122",
+        "cd /tmp/t9; readlink -m -f a/../b; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.n_f_d_123",
+        "cd /tmp/t9; readlink -n -f d; echo rc=$?",
+        "/tmp/t9/drc=0\n");
+    h.expect_out("rl639.z_f_d_124",
+        "cd /tmp/t9; readlink -z -f d; echo rc=$?",
+        "/tmp/t9/d\u{0}rc=0\n");
+    h.expect_out("rl639.n_z_f_d_125",
+        "cd /tmp/t9; readlink -n -z -f d; echo rc=$?",
+        "/tmp/t9/drc=0\n");
+    h.expect_out("rl639.nf_d_126",
+        "cd /tmp/t9; readlink -nf d; echo rc=$?",
+        "/tmp/t9/drc=0\n");
+    h.expect_out("rl639.n_f_d_d_127",
+        "cd /tmp/t9; readlink -n -f d d; echo rc=$?",
+        "readlink: ignoring --no-newline with multiple arguments\n/tmp/t9/d\n/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.q_n_f_d_d_128",
+        "cd /tmp/t9; readlink -q -n -f d d; echo rc=$?",
+        "readlink: ignoring --no-newline with multiple arguments\n/tmp/t9/d\n/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.v_q_f_129",
+        "cd /tmp/t9; readlink -v -q f; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.q_v_f_130",
+        "cd /tmp/t9; readlink -q -v f; echo rc=$?",
+        "readlink: f: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.f_v_q_missing_131",
+        "cd /tmp/t9; readlink -f -v -q missing; echo rc=$?",
+        "/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rl639.n_v_missing_132",
+        "cd /tmp/t9; readlink -n -v missing; echo rc=$?",
+        "readlink: missing: No such file or directory\nrc=1\n");
+    h.expect_out("rl639.f_v_missing_133",
+        "cd /tmp/t9; readlink -f -v missing; echo rc=$?",
+        "/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rl639.v_a_b_134",
+        "cd /tmp/t9; readlink -v a/../b; echo rc=$?",
+        "readlink: a/../b: No such file or directory\nrc=1\n");
+    h.expect_out("rl639.canon_tmp_135",
+        "cd /tmp/t9; readlink --canon /tmp; echo rc=$?",
+        "readlink: option '--canon' is ambiguous; possibilities: '--canonicalize' '--canonicalize-existing' '--canonicalize-missing'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.canonicalize_tmp_136",
+        "cd /tmp/t9; readlink --canonicalize /tmp; echo rc=$?",
+        "/tmp\nrc=0\n");
+    h.expect_out("rl639.quiet_x_d_137",
+        "cd /tmp/t9; readlink --quiet=x d; echo rc=$?",
+        "readlink: option '--quiet' doesn't allow an argument\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.canonicalize_existing_138",
+        "cd /tmp/t9; readlink --canonicalize-existing; echo rc=$?",
+        "readlink: missing operand\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.c_tmp_139",
+        "cd /tmp/t9; readlink --c /tmp; echo rc=$?",
+        "readlink: option '--c' is ambiguous; possibilities: '--canonicalize' '--canonicalize-existing' '--canonicalize-missing'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.s_tmp_140",
+        "cd /tmp/t9; readlink --s /tmp; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.si_tmp_141",
+        "cd /tmp/t9; readlink --si /tmp; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.v_tmp_142",
+        "cd /tmp/t9; readlink --v /tmp; echo rc=$?",
+        "readlink: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.verb_tmp_143",
+        "cd /tmp/t9; readlink --verb /tmp; echo rc=$?",
+        "readlink: /tmp: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.bogus_d_144",
+        "cd /tmp/t9; readlink --bogus d; echo rc=$?",
+        "readlink: unrecognized option '--bogus'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.x_d_145",
+        "cd /tmp/t9; readlink -x d; echo rc=$?",
+        "readlink: invalid option -- 'x'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.help_146",
+        "cd /tmp/t9; readlink --help; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rl639.no_newline_1_d_148",
+        "cd /tmp/t9; readlink --no-newline=1 d; echo rc=$?",
+        "readlink: option '--no-newline' doesn't allow an argument\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.f_e_149",
+        "cd /tmp/t9; readlink -f -- -e; echo rc=$?",
+        "/tmp/t9/-e\nrc=0\n");
+    h.expect_out("rl639.f_150",
+        "cd /tmp/t9; readlink -- -f; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.help_x_151",
+        "cd /tmp/t9; readlink --help x; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rl639.v_help_152",
+        "cd /tmp/t9; readlink -v --help; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rp639.rp2_help_153",
+        "cd /tmp/t9; realpath --help; echo rc=$?",
+        "Usage: realpath [OPTION]... FILE...\nPrint the resolved absolute file name;\nall but the last component must exist\n\n  -e, --canonicalize-existing  all components of the path must exist\n  -m, --canonicalize-missing   no path components need exist or be a directory\n  -L, --logical                resolve '..' components before symlinks\n  -P, --physical               resolve symlinks as encountered (default)\n  -q, --quiet                  suppress most error messages\n      --relative-to=DIR        print the resolved path relative to DIR\n      --relative-base=DIR      print absolute paths unless paths below DIR\n  -s, --strip, --no-symlinks   don't expand symlinks\n  -z, --zero                   end each output line with NUL, not newline\n\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/realpath>\nor available locally via: info '(coreutils) realpath invocation'\nrc=0\n");
+    h.expect_out("rp639.rp2_relative_to_D_relative_to_D_d_D_d_155",
+        "cd /tmp/t9; realpath --relative-to=/tmp/t9 --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp2_relative_base_D_d_relative_base_D_D_d_156",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d --relative-base=/tmp/t9 /tmp/t9/d; echo rc=$?",
+        "d\nrc=0\n");
+    h.expect_out("rp639.rp2_e_relative_to_f_D_157",
+        "cd /tmp/t9; realpath -e --relative-to=f /tmp/t9; echo rc=$?",
+        "realpath: f: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp2_e_relative_base_f_D_158",
+        "cd /tmp/t9; realpath -e --relative-base=f /tmp/t9; echo rc=$?",
+        "realpath: f: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp2_relative_to_f_D_159",
+        "cd /tmp/t9; realpath --relative-to=f /tmp/t9; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp2_relative_to_f_x_D_160",
+        "cd /tmp/t9; realpath --relative-to=f/x /tmp/t9; echo rc=$?",
+        "realpath: f/x: Not a directory\nrc=1\n");
+    h.expect_out("rp639.rp2_relative_base_f_D_161",
+        "cd /tmp/t9; realpath --relative-base=f /tmp/t9; echo rc=$?",
+        "/tmp/t9\nrc=0\n");
+    h.expect_out("rp639.rp2_e_relative_to_missing_x_D_162",
+        "cd /tmp/t9; realpath -e --relative-to=missing/x /tmp/t9; echo rc=$?",
+        "realpath: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp2_relative_to_missing_x_D_163",
+        "cd /tmp/t9; realpath --relative-to=missing/x /tmp/t9; echo rc=$?",
+        "realpath: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp2_q_relative_to_missing_x_D_164",
+        "cd /tmp/t9; realpath -q --relative-to=missing/x /tmp/t9; echo rc=$?",
+        "realpath: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp2_s_relative_to_D_d_D_d_165",
+        "cd /tmp/t9; realpath -s --relative-to=/tmp/t9/d /tmp/t9/d; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rp639.rp2_L_relative_to_D_d_D_166",
+        "cd /tmp/t9; realpath -L --relative-to=/tmp/t9/d /tmp/t9; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp2_m_relative_to_missing_x_D_d_167",
+        "cd /tmp/t9; realpath -m --relative-to=missing/x /tmp/t9/d; echo rc=$?",
+        "../../d\nrc=0\n");
+    h.expect_out("rp639.rp2_e_q_relative_base_missing_x_D_168",
+        "cd /tmp/t9; realpath -e -q --relative-base=missing/x /tmp/t9; echo rc=$?",
+        "realpath: missing/x: No such file or directory\nrc=1\n");
+    h.expect_out("rp639.rp2_relative_base_D_d_relative_to_D_d_sub_D_d_169",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d --relative-to=/tmp/t9/d/sub /tmp/t9/d; echo rc=$?",
+        "..\nrc=0\n");
+    h.expect_out("rp639.rp2_relative_base_D_d_relative_to_D_d_sub_D_d_sub_170",
+        "cd /tmp/t9; realpath --relative-base=/tmp/t9/d --relative-to=/tmp/t9/d/sub /tmp/t9/d/sub; echo rc=$?",
+        ".\nrc=0\n");
+    h.expect_out("rl639.f_e_171",
+        "cd /tmp/t9; readlink -f -- -e; echo rc=$?",
+        "/tmp/t9/-e\nrc=0\n");
+    h.expect_out("rl639.e_m_a_b_172",
+        "cd /tmp/t9; readlink -e -m a/../b; echo rc=$?",
+        "/tmp/t9/b\nrc=0\n");
+    h.expect_out("rl639.m_e_a_b_173",
+        "cd /tmp/t9; readlink -m -e a/../b; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.n_f_174",
+        "cd /tmp/t9; readlink -n -f; echo rc=$?",
+        "readlink: missing operand\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.z_175",
+        "cd /tmp/t9; readlink -z; echo rc=$?",
+        "readlink: missing operand\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.n_f_d_d_d_176",
+        "cd /tmp/t9; readlink -n -f d d d; echo rc=$?",
+        "readlink: ignoring --no-newline with multiple arguments\n/tmp/t9/d\n/tmp/t9/d\n/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.v_f_missing_d_177",
+        "cd /tmp/t9; readlink -v -f missing d; echo rc=$?",
+        "/tmp/t9/missing\n/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.f_missing_d_178",
+        "cd /tmp/t9; readlink -f missing d; echo rc=$?",
+        "/tmp/t9/missing\n/tmp/t9/d\nrc=0\n");
+    h.expect_out("rl639.f_d_missing_179",
+        "cd /tmp/t9; readlink -f d missing; echo rc=$?",
+        "/tmp/t9/d\n/tmp/t9/missing\nrc=0\n");
+    h.expect_out("rl639.q_v_d_180",
+        "cd /tmp/t9; readlink -q -v d; echo rc=$?",
+        "readlink: d: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.v_q_d_181",
+        "cd /tmp/t9; readlink -v -q d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.s_d_182",
+        "cd /tmp/t9; readlink -s d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.q_d_183",
+        "cd /tmp/t9; readlink -q d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.v_s_q_d_184",
+        "cd /tmp/t9; readlink -v -s -q d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.f_help_185",
+        "cd /tmp/t9; readlink -f --help; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rl639.help_f_186",
+        "cd /tmp/t9; readlink --help -f; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rl639.d_help_187",
+        "cd /tmp/t9; readlink d --help; echo rc=$?",
+        "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name\n\n  -f, --canonicalize            canonicalize by following every symlink in\n                                every component of the given name recursively;\n                                all but the last component must exist\n  -e, --canonicalize-existing   canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                all components must exist\n  -m, --canonicalize-missing    canonicalize by following every symlink in\n                                every component of the given name recursively,\n                                without requirements on components existence\n  -n, --no-newline              do not output the trailing delimiter\n  -q, --quiet\n  -s, --silent                  suppress most error messages (on by default)\n  -v, --verbose                 report error messages\n  -z, --zero                    end each output line with NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/readlink>\nor available locally via: info '(coreutils) readlink invocation'\nrc=0\n");
+    h.expect_out("rl639.x_d_188",
+        "cd /tmp/t9; readlink -x d; echo rc=$?",
+        "readlink: invalid option -- 'x'\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.verbose_d_189",
+        "cd /tmp/t9; readlink --verbose d; echo rc=$?",
+        "readlink: d: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.verb_d_190",
+        "cd /tmp/t9; readlink --verb d; echo rc=$?",
+        "readlink: d: Invalid argument\nrc=1\n");
+    h.expect_out("rl639.quiet_d_191",
+        "cd /tmp/t9; readlink --quiet d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.q_d_192",
+        "cd /tmp/t9; readlink --q d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.s_d_193",
+        "cd /tmp/t9; readlink --s d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.si_d_194",
+        "cd /tmp/t9; readlink --si d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.no_d_195",
+        "cd /tmp/t9; readlink --no d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.no_new_d_196",
+        "cd /tmp/t9; readlink --no-new d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.z_d_197",
+        "cd /tmp/t9; readlink --z d; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("rl639.zero_1_d_198",
+        "cd /tmp/t9; readlink --zero=1 d; echo rc=$?",
+        "readlink: option '--zero' doesn't allow an argument\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.no_newline_x_d_199",
+        "cd /tmp/t9; readlink --no-newline=x d; echo rc=$?",
+        "readlink: option '--no-newline' doesn't allow an argument\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.canonicalize_1_d_200",
+        "cd /tmp/t9; readlink --canonicalize=1 d; echo rc=$?",
+        "readlink: option '--canonicalize' doesn't allow an argument\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rl639.noarg_201",
+        "cd /tmp/t9; readlink; echo rc=$?",
+        "readlink: missing operand\nTry 'readlink --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.rp_noarg_202",
+        "cd /tmp/t9; realpath; echo rc=$?",
+        "realpath: missing operand\nTry 'realpath --help' for more information.\nrc=1\n");
+    h.expect_out("rp639.version_short",
+        "realpath --version; echo rc=$?",
+        "realpath (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("rp639.version_longprefix",
+        "realpath --vers; echo rc=$?",
+        "realpath (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("rl639.version",
+        "readlink --version; echo rc=$?",
+        "readlink (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("rl639.version_prefix",
+        "readlink --ver; echo rc=$?",
+        "readlink: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'readlink --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
