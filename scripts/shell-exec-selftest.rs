@@ -1445,6 +1445,7 @@ fn main() {
     test_shell_posix_655_join_gnu_parity(&mut h);
     test_shell_posix_656_truncate_gnu_parity(&mut h);
     test_shell_posix_657_split_gnu_parity(&mut h);
+    test_shell_posix_658_csplit_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -20360,5 +20361,366 @@ fn test_shell_posix_657_split_gnu_parity(h: &mut Harness) {
     h.expect_out("split657.width65",
         "rm -rf w65; mkdir -p w65; split -a 65 -b 5 f w65/o; test -e w65/oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; echo $?",
         "0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_658_csplit_gnu_parity(h: &mut Harness) {
+    h.expect_out("csplit658.help_bytes",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --help | wc -c",
+        "1546\n");
+    h.expect_out("csplit658.help_tail",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --help | tail -n 1",
+        "or available locally via: info '(coreutils) csplit invocation'\n");
+    h.expect_out("csplit658.help_abbrev",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --hel | tail -n 1",
+        "or available locally via: info '(coreutils) csplit invocation'\n");
+    h.expect_out("csplit658.help_h",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --h | head -n 1",
+        "Usage: csplit [OPTION]... FILE PATTERN...\n");
+    h.expect_out("csplit658.version_brand",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --version",
+        "csplit (Novus OS nsh) 1.0\n");
+    h.expect_out("csplit658.help_eq",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --help=1; echo rc=$?",
+        "csplit: option '--help' doesn't allow an argument\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.version_eq",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --version=1; echo rc=$?",
+        "csplit: option '--version' doesn't allow an argument\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.ambig_eq",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --=; echo rc=$?",
+        "csplit: option '--=' is ambiguous; possibilities: '--digits' '--quiet' '--silent' '--keep-files' '--elide-empty-files' '--prefix' '--suffix-format' '--suppress-matched' '--help' '--version'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.ambig_eqx",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --=x; echo rc=$?",
+        "csplit: option '--=x' is ambiguous; possibilities: '--digits' '--quiet' '--silent' '--keep-files' '--elide-empty-files' '--prefix' '--suffix-format' '--suppress-matched' '--help' '--version'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.ambig_s",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --s in 2; echo rc=$?",
+        "csplit: option '--s' is ambiguous; possibilities: '--silent' '--suffix-format' '--suppress-matched'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.ambig_su",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --su in 2; echo rc=$?",
+        "csplit: option '--su' is ambiguous; possibilities: '--suffix-format' '--suppress-matched'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.ambig_su_eq",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --su=%d in 2; echo rc=$?",
+        "csplit: option '--su=%d' is ambiguous; possibilities: '--suffix-format' '--suppress-matched'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.abbrev_suff_consume",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --suff in 2; echo rc=$?",
+        "csplit: missing operand after '2'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.abbrev_suff_fmt",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s --suff=%d in 2; ls -1 xx*",
+        "xx0\nxx1\n");
+    h.expect_out("csplit658.abbrev_pref_dig",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s --pref=p --dig=3 in 2; ls -1 p*",
+        "p000\np001\n");
+    h.expect_out("csplit658.abbrev_quiet",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --q in 2; echo rc=$?; ls -1 xx*",
+        "rc=0\nxx00\nxx01\n");
+    h.expect_out("csplit658.bad_long",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --bogus in 2; echo rc=$?",
+        "csplit: unrecognized option '--bogus'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.quiet_eq_arg",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --quiet=1 in 2; echo rc=$?",
+        "csplit: option '--quiet' doesn't allow an argument\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.short_n_missing",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n; echo rc=$?",
+        "csplit: option requires an argument -- 'n'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.short_b_missing",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 -b; echo rc=$?",
+        "csplit: option requires an argument -- 'b'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.digits_empty",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit --digits= in 2; echo rc=$?",
+        "csplit: invalid number: ''\nrc=1\n");
+    h.expect_out("csplit658.digits_plus",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -n +3 in 2; ls -1 xx*",
+        "xx000\nxx001\n");
+    h.expect_out("csplit658.digits_space",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -n \" 3\" in 2; ls -1 xx*",
+        "xx000\nxx001\n");
+    h.expect_out("csplit658.digits_tab",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -n $'\\t3' in 2; ls -1 xx*",
+        "xx000\nxx001\n");
+    h.expect_out("csplit658.digits_neg0",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -n -0 in 2; ls -1 xx*",
+        "xx0\nxx1\n");
+    h.expect_out("csplit658.digits_neg1",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n -1 in 2; echo rc=$?",
+        "csplit: invalid number: '-1': Numerical result out of range\nrc=1\n");
+    h.expect_out("csplit658.digits_neg_bound_r",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n -1073741824 in 2; echo rc=$?",
+        "csplit: invalid number: '-1073741824': Numerical result out of range\nrc=1\n");
+    h.expect_out("csplit658.digits_neg_bound_v",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n -1073741825 in 2; echo rc=$?",
+        "csplit: invalid number: '-1073741825': Value too large for defined data type\nrc=1\n");
+    h.expect_out("csplit658.digits_neg_big",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n -2000000000 in 2; echo rc=$?",
+        "csplit: invalid number: '-2000000000': Value too large for defined data type\nrc=1\n");
+    h.expect_out("csplit658.digits_over_i32",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n 2147483648 in 2; echo rc=$?",
+        "csplit: invalid number: '2147483648': Value too large for defined data type\nrc=1\n");
+    h.expect_out("csplit658.digits_huge",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n 99999999999999999999 in 2; echo rc=$?",
+        "csplit: invalid number: '99999999999999999999': Value too large for defined data type\nrc=1\n");
+    h.expect_out("csplit658.digits_trail",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -n 2x in 2; echo rc=$?",
+        "csplit: invalid number: '2x'\nrc=1\n");
+    h.expect_out("csplit658.sf_prec0",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %.0d in 2; ls -1 p*",
+        "p\np1\n");
+    h.expect_out("csplit658.sf_width_prec0",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %5.0d in 2; ls -1 p* | cat -A",
+        "p     $\np    1$\n");
+    h.expect_out("csplit658.sf_only_pctpct",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %% in 2; echo rc=$?",
+        "csplit: missing % conversion specification in suffix\nrc=1\n");
+    h.expect_out("csplit658.sf_only_pct",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b % in 2; echo rc=$?",
+        "csplit: missing conversion specifier in suffix\nrc=1\n");
+    h.expect_out("csplit658.sf_width_only",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %5 in 2; echo rc=$?",
+        "csplit: missing conversion specifier in suffix\nrc=1\n");
+    h.expect_out("csplit658.sf_bad_a",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %a in 2; echo rc=$?",
+        "csplit: invalid conversion specifier in suffix: a\nrc=1\n");
+    h.expect_out("csplit658.sf_bad_flags",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %#d in 2; echo rc=$?",
+        "csplit: invalid flags in conversion specification: %#d\nrc=1\n");
+    h.expect_out("csplit658.sf_space_flag",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b \"% d\" in 2; echo rc=$?",
+        "csplit: invalid conversion specifier in suffix:  \nrc=1\n");
+    h.expect_out("csplit658.sf_nl_spec",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b $'%\\n' in 2; echo rc=$?",
+        "csplit: invalid conversion specifier in suffix: \\012\nrc=1\n");
+    h.expect_out("csplit658.sf_nl_flags",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b $'%#\\nd' in 2; echo rc=$?",
+        "csplit: invalid conversion specifier in suffix: \\012\nrc=1\n");
+    h.expect_out("csplit658.sf_two",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %d%d in 2; echo rc=$?",
+        "csplit: too many % conversion specifications in suffix\nrc=1\n");
+    h.expect_out("csplit658.sf_oct",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %o in 2; ls -1 p*",
+        "p0\np1\n");
+    h.expect_out("csplit658.sf_alt_oct",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %#o in 2; ls -1 p*",
+        "p0\np01\n");
+    h.expect_out("csplit658.sf_hex",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %x in12 2 3 4 5 6 7 8 9 10 11; echo rc=$?; ls -1 p* | tail -n 1",
+        "rc=0\npa\n");
+    h.expect_out("csplit658.sf_alt_hex",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %#x in 2; ls -1 p*",
+        "p0\np0x1\n");
+    h.expect_out("csplit658.sf_int",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f p -b %i in 2; ls -1 p*",
+        "p0\np1\n");
+    h.expect_out("csplit658.sf_mem",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %99999999999999999999d in 2; echo rc=$?",
+        "csplit: memory exhausted\nrc=1\n");
+    h.expect_out("csplit658.sf_repeat_good_then_bad",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b xyz -b %d in 2; echo rc=$?",
+        "2\n10\nrc=0\n");
+    h.expect_out("csplit658.sf_repeat_bad_then_good",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b %d -b xyz in 2; echo rc=$?",
+        "csplit: missing % conversion specification in suffix\nrc=1\n");
+    h.expect_out("csplit658.sf_missing_operand_precedence",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -b xyz in; echo rc=$?",
+        "csplit: missing operand after 'in'\nTry 'csplit --help' for more information.\nrc=1\n");
+    h.expect_out("csplit658.pat_lead_space",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in \" 2\"; echo rc=$?; cat xx00",
+        "rc=0\na\n");
+    h.expect_out("csplit658.pat_lead_plus",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in \"+2\"; echo rc=$?; cat xx00",
+        "rc=0\na\n");
+    h.expect_out("csplit658.pat_trail_space",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in \"2 \"; echo rc=$?",
+        "csplit: '2 ': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.pat_offset_nosign",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in /c/1; echo rc=$?; cat xx00; echo SEP; cat xx01",
+        "rc=0\na\nb\nc\nSEP\nd\ne\nf\n");
+    h.expect_out("csplit658.pat_offset_zeros",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in /c/00; echo rc=$?; cat xx00; echo SEP; cat xx01",
+        "rc=0\na\nb\nSEP\nc\nd\ne\nf\n");
+    h.expect_out("csplit658.pat_offset_negzero",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in /c/-0; echo rc=$?; cat xx00; echo SEP; cat xx01",
+        "rc=0\na\nb\nSEP\nc\nd\ne\nf\n");
+    h.expect_out("csplit658.pat_offset_over_i64",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in /c/+9223372036854775808; echo rc=$?",
+        "csplit: '/c/+9223372036854775808': integer expected after delimiter\nrc=1\n");
+    h.expect_out("csplit658.pat_offset_min",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in /c/-9223372036854775808; echo rc=$?",
+        "csplit: '/c/-9223372036854775808': line number out of range\n12\nrc=1\n");
+    h.expect_out("csplit658.pat_offset_under_min",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in /c/-9223372036854775809; echo rc=$?",
+        "csplit: '/c/-9223372036854775809': integer expected after delimiter\nrc=1\n");
+    h.expect_out("csplit658.pat_zero_00",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 00; echo rc=$?",
+        "csplit: 00: line number must be greater than zero\nrc=1\n");
+    h.expect_out("csplit658.pat_zero_plus0",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in +0; echo rc=$?",
+        "csplit: +0: line number must be greater than zero\nrc=1\n");
+    h.expect_out("csplit658.pat_max_u64",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 18446744073709551615; echo rc=$?",
+        "csplit: '18446744073709551615': line number out of range\n12\nrc=1\n");
+    h.expect_out("csplit658.pat_over_u64",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 18446744073709551616; echo rc=$?",
+        "csplit: '18446744073709551616': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.pat_missing_delim",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in /abc; echo rc=$?",
+        "csplit: /abc: closing delimiter '/' missing\nrc=1\n");
+    h.expect_out("csplit658.pat_missing_delim_nl",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in $'/a\\nb'; echo rc=$?",
+        "csplit: /a\nb: closing delimiter '/' missing\nrc=1\n");
+    h.expect_out("csplit658.pat_quote_invalid",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in \"a'b\"; echo rc=$?",
+        "csplit: 'a\\'b': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.pat_quote_nl_invalid",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in $'a\\nb'; echo rc=$?",
+        "csplit: 'a\\nb': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.pat_int_quote_apos",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in \"/c/x'y\"; echo rc=$?",
+        "csplit: '/c/x\\'y': integer expected after delimiter\nrc=1\n");
+    h.expect_out("csplit658.pat_int_quote_nl",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in $'/c/x\\ny'; echo rc=$?",
+        "csplit: '/c/x\\ny': integer expected after delimiter\nrc=1\n");
+    h.expect_out("csplit658.pat_bad_regex",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in '/[a/'; echo rc=$?",
+        "csplit: '/[a/': invalid regular expression: Unmatched [, [^, [:, [., or [=\nrc=1\n");
+    h.expect_out("csplit658.rep_space",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in 2 '{ 1}'; echo rc=$?; ls -1 xx*",
+        "rc=0\nxx00\nxx01\nxx02\n");
+    h.expect_out("csplit658.rep_plus",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in 2 '{+1}'; echo rc=$?; ls -1 xx*",
+        "rc=0\nxx00\nxx01\nxx02\n");
+    h.expect_out("csplit658.rep_empty",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{}'; echo rc=$?",
+        "csplit: '{'}: integer required between '{' and '}'\nrc=1\n");
+    h.expect_out("csplit658.rep_bad_x",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{x}'; echo rc=$?",
+        "csplit: '{x'}: integer required between '{' and '}'\nrc=1\n");
+    h.expect_out("csplit658.rep_neg",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{-1}'; echo rc=$?",
+        "csplit: '{-1'}: integer required between '{' and '}'\nrc=1\n");
+    h.expect_out("csplit658.rep_open",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{1'; echo rc=$?",
+        "csplit: '{1': '}' is required in repeat count\nrc=1\n");
+    h.expect_out("csplit658.rep_bare",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in '{2}'; echo rc=$?",
+        "csplit: '{2}': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.rep_two_adjacent",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{2}' '{1}'; echo rc=$?",
+        "csplit: '{1}': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.rep_over_u64",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{99999999999999999999}'; echo rc=$?",
+        "csplit: '{99999999999999999999'}: integer required between '{' and '}'\nrc=1\n");
+    h.expect_out("csplit658.rep_regex",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; printf 'a\\nc\\nb\\nc\\nd\\n' > in2; csplit -s in2 /c/ '{1}'; echo rc=$?; ls -1 xx*",
+        "rc=0\nxx00\nxx01\nxx02\n");
+    h.expect_out("csplit658.rep_repeat_order_ok",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s in12 2 '{2}' 5; echo rc=$?; ls -1 xx*",
+        "rc=0\nxx00\nxx01\nxx02\nxx03\nxx04\n");
+    h.expect_out("csplit658.rep_repeat_warning",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in12 2 '{2}' 2; echo rc=$?; ls -1 xx*",
+        "csplit: warning: line number '2' is the same as preceding line number\n2\n4\n4\n0\n17\nrc=0\nxx00\nxx01\nxx02\nxx03\nxx04\n");
+    h.expect_out("csplit658.pre_validate_late_bad",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '1}'; echo rc=$?; ls -1",
+        "csplit: '1}': invalid pattern\nrc=1\nd\nf\nin\nin12\n");
+    h.expect_out("csplit658.pre_validate_smaller",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 1; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: line number '1' is smaller than preceding line number, 2\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.pre_validate_same_warn",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 2; echo rc=$?; ls -1 xx*",
+        "csplit: warning: line number '2' is the same as preceding line number\n2\n0\n10\nrc=0\nxx00\nxx01\nxx02\n");
+    h.expect_out("csplit658.pre_validate_zero_late",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 0; echo rc=$?",
+        "csplit: 0: line number must be greater than zero\nrc=1\n");
+    h.expect_out("csplit658.pre_validate_adjacent_brace",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{2}' '{x}'; echo rc=$?",
+        "csplit: '{x}': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.counts_success",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 3; echo rc=$?",
+        "2\n2\n8\nrc=0\n");
+    h.expect_out("csplit658.counts_line_out",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 99; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: '99': line number out of range\n2\n10\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.counts_line_out_keep",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -k in 2 99; echo rc=$?; cat xx01",
+        "csplit: '99': line number out of range\n2\n10\nrc=1\nb\nc\nd\ne\nf\n");
+    h.expect_out("csplit658.counts_match_nf",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 /zzz/; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: '/zzz/': match not found\n2\n10\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.counts_line_out_cleanup",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 99; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: '99': line number out of range\n12\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.counts_line_out_k",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -k in 99; echo rc=$?; cat xx00",
+        "csplit: '99': line number out of range\n12\nrc=1\na\nb\nc\nd\ne\nf\n");
+    h.expect_out("csplit658.repeat_line_out",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in 2 '{2}'; echo rc=$?",
+        "2\n4\n4\n2\nrc=0\n");
+    h.expect_out("csplit658.counts_match_nf_only",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit in /zzz/; echo rc=$?",
+        "csplit: '/zzz/': match not found\n12\nrc=1\n");
+    h.expect_out("csplit658.dir_read_error",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit d 2; echo rc=$?; ls -1",
+        "csplit: read error: Is a directory\n0\nrc=1\nd\nf\nin\nin12\n");
+    h.expect_out("csplit658.dir_keep",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -k d 2; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: read error: Is a directory\n0\nrc=1\nexists=0\n");
+    h.expect_out("csplit658.dir_quiet",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s d 2; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: read error: Is a directory\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.dir_elide",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -z d 2; echo rc=$?; test -e xx00; echo exists=$?",
+        "csplit: read error: Is a directory\nrc=1\nexists=1\n");
+    h.expect_out("csplit658.dir_invalid_pat",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit d abc; echo rc=$?",
+        "csplit: 'abc': invalid pattern\nrc=1\n");
+    h.expect_out("csplit658.dir_smaller_pat",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit d 2 1; echo rc=$?",
+        "csplit: line number '1' is smaller than preceding line number, 2\nrc=1\n");
+    h.expect_out("csplit658.dir_suffix_open_fail",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -f nope/x d 2; echo rc=$?",
+        "csplit: nope/x00: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.dir_in_subdir",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -k -f d d 2; echo rc=$?; ls -1 d",
+        "csplit: read error: Is a directory\n0\nrc=1\n");
+    h.expect_out("csplit658.path_reg_slash",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit f/ 2; echo rc=$?",
+        "csplit: cannot open 'f/' for reading: Not a directory\nrc=1\n");
+    h.expect_out("csplit658.path_reg_dot",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit f/. 2; echo rc=$?",
+        "csplit: cannot open 'f/.' for reading: Not a directory\nrc=1\n");
+    h.expect_out("csplit658.path_empty_operand",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit \"\" 2; echo rc=$?",
+        "csplit: cannot open '' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.path_tilde_literal",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit \"~\" 2; echo rc=$?",
+        "csplit: cannot open '~' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.path_missing_nl",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit $'missing\\nf' 2; echo rc=$?",
+        "csplit: cannot open 'missing'$'\\n''f' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.path_missing_apos",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit \"missing'f\" 2; echo rc=$?",
+        "csplit: cannot open \"missing'f\" for reading: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.path_dir_nl",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; mkdir -p $'nl\\ndir'; csplit $'nl\\ndir' 2; echo rc=$?",
+        "csplit: read error: Is a directory\n0\nrc=1\n");
+    h.expect_out("csplit658.prefix_missing_parent",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f nope/x in 2; echo rc=$?",
+        "csplit: nope/x00: No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.prefix_not_dir",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f f/x in 2; echo rc=$?",
+        "csplit: f/x00: Not a directory\nrc=1\n");
+    h.expect_out("csplit658.prefix_quote_nl",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f $'nope\\na/x' in 2; echo rc=$?",
+        "csplit: 'nope'$'\\n''a/x00': No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.prefix_quote_apos",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f \"no'pe/x\" in 2; echo rc=$?",
+        "csplit: \"no'pe/x00\": No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.prefix_quote_space",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f \"no pe/x\" in 2; echo rc=$?",
+        "csplit: 'no pe/x00': No such file or directory\nrc=1\n");
+    h.expect_out("csplit658.prefix_dir_slash",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f d/ in 2; echo rc=$?; ls -1 d",
+        "rc=0\n00\n01\n");
+    h.expect_out("csplit658.prefix_empty",
+        "rm -rf /tmp/t658; mkdir -p /tmp/t658/d; cd /tmp/t658; printf 'a\\nb\\nc\\nd\\ne\\nf\\n' > in; printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n9\\n10\\n11\\n12\\n' > in12; printf 'x' > f; csplit -s -f \"\" in 2; echo rc=$?; ls -1 00 01",
+        "rc=0\n00\n01\n");
     h.sh = Shell::new(0);
 }
