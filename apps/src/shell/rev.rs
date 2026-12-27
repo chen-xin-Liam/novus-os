@@ -11,8 +11,10 @@
 //! rejected with an explicit diagnostic instead of being silently truncated.
 
 use core::cell::UnsafeCell;
+use super::csplit::{errno_text, input_operand_path};
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{SVC_EACCES, SVC_ENOENT};
 
 const REV_HELP: &str =
     "Usage: rev [options] [file ...]\n\nReverse lines characterwise.\n\nOptions:\n -h, --help     display this help\n -V, --version  display version\n\nFor more details see rev(1).\n";
@@ -33,6 +35,14 @@ fn puts(out: &mut dyn Sink, s: &str) {
 
 fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
+}
+
+fn cannot_open(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "rev: cannot open ");
+    putb(out, name);
+    puts(out, ": ");
+    puts(out, msg);
+    puts(out, "\n");
 }
 
 fn emit_reversed(out: &mut dyn Sink, len: usize) {
@@ -116,37 +126,43 @@ pub(super) fn cmd_rev(
             continue;
         }
         if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let body = &a[2..];
-            let mut eq = None;
-            let mut k = 0usize;
-            while k < body.len() {
-                if body[k] == b'=' {
-                    eq = Some(k);
-                    break;
-                }
-                k += 1;
+            let rest = &a[2..];
+            let (key, has_eq) = match rest.iter().position(|&c| c == b'=') {
+                Some(k) => (&rest[..k], true),
+                None => (rest, false),
+            };
+            let mut matched: Option<(&[u8], &str)> = None;
+            let mut matches = 0usize;
+            if b"help".starts_with(key) {
+                matched = Some((b"help", "help"));
+                matches += 1;
             }
-            let key = match eq { Some(k) => &body[..k], None => body };
-            let mut found: Option<&[u8]> = None;
-            if b"help".starts_with(key) && !key.is_empty() { found = Some(b"help"); }
-            if b"version".starts_with(key) && !key.is_empty() {
-                if found.is_some() { found = None; } else { found = Some(b"version"); }
+            if b"version".starts_with(key) {
+                matched = Some((b"version", "version"));
+                matches += 1;
             }
-            if found.is_none() {
-                puts(out, "rev: unrecognized option '--");
-                putb(out, body);
-                puts(out, "'\n");
+            if matches > 1 {
+                puts(out, "rev: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--version' '--help'\n");
                 puts(out, "Try 'rev --help' for more information.\n");
                 return 1;
             }
-            if eq.is_some() {
+            let Some((canon, name)) = matched else {
+                puts(out, "rev: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                puts(out, "Try 'rev --help' for more information.\n");
+                return 1;
+            };
+            if has_eq {
                 puts(out, "rev: option '--");
-                putb(out, found.unwrap());
+                puts(out, name);
                 puts(out, "' doesn't allow an argument\n");
                 puts(out, "Try 'rev --help' for more information.\n");
                 return 1;
             }
-            if found == Some(b"help") {
+            if canon == b"help" {
                 puts(out, REV_HELP);
                 return 0;
             }
@@ -198,21 +214,19 @@ pub(super) fn cmd_rev(
         while k < nops {
             let name = cmd.argv[ops[k]];
             let mut abs = [0u8; PATH_MAX];
-            let n = shell.abs_path(name, &mut abs);
-            if n == 0 {
-                puts(out, "rev: cannot open ");
-                putb(out, name);
-                puts(out, ": No such file or directory\n");
-                rc = 1;
-                k += 1;
-                continue;
-            }
+            let n = match input_operand_path(shell, name, &mut abs) {
+                Ok(n) => n,
+                Err(code) => {
+                    cannot_open(out, name, errno_text(code));
+                    rc = 1;
+                    k += 1;
+                    continue;
+                }
+            };
             let ap = to_str(&abs[..n]);
             match fs::stat(ap) {
                 None => {
-                    puts(out, "rev: cannot open ");
-                    putb(out, name);
-                    puts(out, ": No such file or directory\n");
+                    cannot_open(out, name, errno_text(SVC_ENOENT));
                     rc = 1;
                     k += 1;
                     continue;
@@ -230,9 +244,7 @@ pub(super) fn cmd_rev(
             let fd = match fs::open(ap, false) {
                 Some(f) => f,
                 None => {
-                    puts(out, "rev: cannot open ");
-                    putb(out, name);
-                    puts(out, ": Permission denied\n");
+                    cannot_open(out, name, errno_text(SVC_EACCES));
                     rc = 1;
                     k += 1;
                     continue;
