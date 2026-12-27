@@ -6,8 +6,11 @@
 //! by default (`-w/--wrap`, 0 disables); decoding accepts newlines and, with
 //! `-i/--ignore-garbage`, arbitrary bytes outside the alphabet.
 
+use super::csplit::{errno_text, input_operand_path};
+use super::cut::{put_filename, quote_to};
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
+use crate::sys::SVC_EACCES;
 
 const TRY: &[u8] = b"Try 'basenc --help' for more information.\n";
 const ALPHA64: &[u8; 64] =
@@ -40,32 +43,39 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
 }
 
-const HELP: &[u8] = b"Usage: basenc [OPTION]... [FILE]\n\
-basenc encode or decode FILE, or standard input, to standard output.\n\
-\n\
-With no FILE, or when FILE is -, read standard input.\n\
-\n\
-Mandatory arguments to long options are mandatory for short options too.\n\
-      --base64          same as 'base64' program (RFC4648 section 4)\n\
-      --base64url       file- and URL-safe base64 (RFC4648 section 5)\n\
-      --base32          same as 'base32' program (RFC4648 section 6)\n\
-      --base32hex       extended hex alphabet base32 (RFC4648 section 7)\n\
-      --base16          hex encoding (RFC4648 section 8)\n\
-      --base2msbf       bit string with most significant bit (msb) first\n\
-      --base2lsbf       bit string with least significant bit (lsb) first\n\
-  -d, --decode          decode data\n\
-  -i, --ignore-garbage  when decoding, ignore non-alphabet characters\n\
-  -w, --wrap=COLS       wrap encoded lines after COLS character (default 76).\n\
-                          Use 0 to disable line wrapping\n\
-      --z85             ascii85-like encoding (ZeroMQ spec:32/Z85);\n\
-                        when encoding, input length must be a multiple of 4;\n\
-                        when decoding, input length must be a multiple of 5\n\
-      --help     display this help and exit\n\
-      --version  output version information and exit\n\
-\n\
-When decoding, the input may contain newlines in addition to the bytes of\n\
-the formal alphabet.  Use --ignore-garbage to attempt to recover\n\
-from any other non-alphabet bytes in the encoded stream.\n";
+const HELP: &[u8] = br#"Usage: basenc [OPTION]... [FILE]
+basenc encode or decode FILE, or standard input, to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+      --base64          same as 'base64' program (RFC4648 section 4)
+      --base64url       file- and url-safe base64 (RFC4648 section 5)
+      --base32          same as 'base32' program (RFC4648 section 6)
+      --base32hex       extended hex alphabet base32 (RFC4648 section 7)
+      --base16          hex encoding (RFC4648 section 8)
+      --base2msbf       bit string with most significant bit (msb) first
+      --base2lsbf       bit string with least significant bit (lsb) first
+  -d, --decode          decode data
+  -i, --ignore-garbage  when decoding, ignore non-alphabet characters
+  -w, --wrap=COLS       wrap encoded lines after COLS character (default 76).
+                          Use 0 to disable line wrapping
+
+      --z85             ascii85-like encoding (ZeroMQ spec:32/Z85);
+                        when encoding, input length must be a multiple of 4;
+                        when decoding, input length must be a multiple of 5
+      --help     display this help and exit
+      --version  output version information and exit
+
+When decoding, the input may contain newlines in addition to the bytes of
+the formal alphabet.  Use --ignore-garbage to attempt to recover
+from any other non-alphabet bytes in the encoded stream.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/basenc>
+or available locally via: info '(coreutils) basenc invocation'
+"#;
 
 fn b64_val(c: u8, url: bool) -> i8 {
     match c {
@@ -257,7 +267,7 @@ fn decode_hex(data: &[u8], ignore: bool, half: &mut i8, out: &mut dyn Sink) -> R
         }
         let v = hex_val(ch);
         if v < 0 {
-            if ignore {
+            if ignore && ch != b'=' {
                 continue;
             }
             return Err(());
@@ -278,7 +288,7 @@ fn decode_bits(data: &[u8], lsb: bool, ignore: bool, acc: &mut u8, nbits: &mut u
             continue;
         }
         if ch != b'0' && ch != b'1' {
-            if ignore {
+            if ignore && ch != b'=' {
                 continue;
             }
             return Err(());
@@ -314,17 +324,22 @@ fn decode_z85(data: &[u8], ignore: bool, q: &mut [u8; 5], n: &mut usize, out: &m
         q[*n] = v as u8;
         *n += 1;
         if *n == 5 {
-            let mut acc: u32 = 0;
+            let mut acc: u64 = 0;
             let mut k = 0usize;
             while k < 5 {
-                acc = acc * 85 + q[k] as u32;
+                acc = acc * 85 + q[k] as u64;
                 k += 1;
             }
+            if acc > u32::MAX as u64 {
+                *n = 0;
+                return Err(());
+            }
+            let v = acc as u32;
             out.write(&[
-                (acc >> 24) as u8,
-                (acc >> 16) as u8,
-                (acc >> 8) as u8,
-                acc as u8,
+                (v >> 24) as u8,
+                (v >> 16) as u8,
+                (v >> 8) as u8,
+                v as u8,
             ]);
             *n = 0;
         }
@@ -406,6 +421,9 @@ enum KindOpt {
 }
 
 const NAMES: [(&[u8], KindOpt); 13] = [
+    (b"decode", KindOpt::Decode),
+    (b"wrap", KindOpt::Wrap),
+    (b"ignore-garbage", KindOpt::Ignore),
     (b"base64", KindOpt::Kind(Kind::Base64)),
     (b"base64url", KindOpt::Kind(Kind::Base64Url)),
     (b"base32", KindOpt::Kind(Kind::Base32)),
@@ -414,15 +432,12 @@ const NAMES: [(&[u8], KindOpt); 13] = [
     (b"base2msbf", KindOpt::Kind(Kind::Base2Msb)),
     (b"base2lsbf", KindOpt::Kind(Kind::Base2Lsb)),
     (b"z85", KindOpt::Kind(Kind::Z85)),
-    (b"decode", KindOpt::Decode),
-    (b"ignore-garbage", KindOpt::Ignore),
-    (b"wrap", KindOpt::Wrap),
     (b"help", KindOpt::Help),
     (b"version", KindOpt::Version),
 ];
 
-/// Parse `--name[=value]`.  On a getopt-style error, write the diagnostic and
-/// return `Err(())`; the caller appends TRY.
+/// Parse `--name[=value]` with GNU getopt_long prefix matching.  On an error,
+/// the diagnostic is written and `Err(())` returned; the caller appends TRY.
 fn parse_long<'a>(
     body: &'a [u8],
     out: &mut dyn Sink,
@@ -441,30 +456,41 @@ fn parse_long<'a>(
         None => body,
     };
     let val = eq.map(|k| &body[k + 1..]);
-    let mut found: Option<(KindOpt, &[u8])> = None;
-    let mut count = 0usize;
+    if name.is_empty() {
+        puts(out, "basenc: option '--");
+        putb(out, body);
+        puts(out, "' is ambiguous; possibilities:");
+        for &(cand, _) in NAMES.iter() {
+            puts(out, " '--");
+            putb(out, cand);
+            puts(out, "'");
+        }
+        puts(out, "\n");
+        return Err(());
+    }
+    let mut hits = 0usize;
+    let mut first: Option<(KindOpt, &[u8])> = None;
+    let mut exact: Option<(KindOpt, &[u8])> = None;
     for &(cand, id) in NAMES.iter() {
-        if !name.is_empty() && cand.starts_with(name) {
-            count += 1;
-            if found.is_none() {
-                found = Some((id, cand));
+        if cand.starts_with(name) {
+            hits += 1;
+            if first.is_none() {
+                first = Some((id, cand));
             }
             if cand.len() == name.len() {
-                found = Some((id, cand));
-                count = 1;
-                break;
+                exact = Some((id, cand));
             }
         }
     }
-    if count == 0 {
+    if hits == 0 {
         puts(out, "basenc: unrecognized option '--");
         putb(out, body);
         puts(out, "'\n");
         return Err(());
     }
-    if count > 1 {
+    if hits > 1 && exact.is_none() {
         puts(out, "basenc: option '--");
-        putb(out, name);
+        putb(out, body);
         puts(out, "' is ambiguous; possibilities:");
         for &(cand, _) in NAMES.iter() {
             if cand.starts_with(name) {
@@ -476,7 +502,7 @@ fn parse_long<'a>(
         puts(out, "\n");
         return Err(());
     }
-    let (id, canon) = found.unwrap();
+    let (id, canon) = exact.or(first).unwrap();
     if val.is_some() && !matches!(id, KindOpt::Wrap) {
         puts(out, "basenc: option '--");
         putb(out, canon);
@@ -496,8 +522,6 @@ pub(super) fn cmd_basenc(
     let mut decode = false;
     let mut ignore = false;
     let mut wrap: usize = 76;
-    let mut help = false;
-    let mut version = false;
     let mut operand: Option<&[u8]> = None;
     let mut extra: Option<&[u8]> = None;
     let mut only = false;
@@ -542,8 +566,14 @@ pub(super) fn cmd_basenc(
                 KindOpt::Kind(k) => kind = Some(k),
                 KindOpt::Decode => decode = true,
                 KindOpt::Ignore => ignore = true,
-                KindOpt::Help => help = true,
-                KindOpt::Version => version = true,
+                KindOpt::Help => {
+                    out.write(HELP);
+                    return 0;
+                }
+                KindOpt::Version => {
+                    puts(out, "basenc (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
             }
             i += 1;
             continue;
@@ -595,14 +625,6 @@ pub(super) fn cmd_basenc(
         }
         i += 1;
     }
-    if help {
-        out.write(HELP);
-        return 0;
-    }
-    if version {
-        puts(out, "basenc (Novus OS nsh) 1.0\n");
-        return 0;
-    }
     let k = match kind {
         Some(k) => k,
         None => {
@@ -612,9 +634,9 @@ pub(super) fn cmd_basenc(
         }
     };
     if let Some(x) = extra {
-        puts(out, "basenc: extra operand '");
-        putb(out, x);
-        puts(out, "'\n");
+        puts(out, "basenc: extra operand ");
+        quote_to(out, x);
+        puts(out, "\n");
         out.write(TRY);
         return 1;
     }
@@ -625,23 +647,27 @@ pub(super) fn cmd_basenc(
         Some(op) if op == b"-" => true,
         Some(op) => {
             let mut abs = [0u8; PATH_MAX];
-            let n = shell.abs_path(op, &mut abs);
-            if n == 0 {
-                puts(out, "basenc: ");
-                putb(out, op);
-                puts(out, ": File name too long\n");
-                return 1;
-            }
-            let ap = to_str(&abs[..n]);
-            match fs::stat(ap) {
-                None => {
+            let n = match input_operand_path(shell, op, &mut abs) {
+                Ok(n) => n,
+                Err(e) => {
                     puts(out, "basenc: ");
-                    putb(out, op);
-                    puts(out, ": No such file or directory\n");
+                    put_filename(out, op);
+                    puts(out, ": ");
+                    puts(out, errno_text(e));
+                    puts(out, "\n");
                     return 1;
                 }
+            };
+            let ap = to_str(&abs[..n]);
+            match fs::stat(ap) {
                 Some(st) if st.mode == fs::MODE_DIR => {
                     puts(out, "basenc: read error: Is a directory\n");
+                    return 1;
+                }
+                None => {
+                    puts(out, "basenc: ");
+                    put_filename(out, op);
+                    puts(out, ": No such file or directory\n");
                     return 1;
                 }
                 Some(_) => {}
@@ -653,8 +679,10 @@ pub(super) fn cmd_basenc(
                 }
                 None => {
                     puts(out, "basenc: ");
-                    putb(out, op);
-                    puts(out, ": Permission denied\n");
+                    put_filename(out, op);
+                    puts(out, ": ");
+                    puts(out, errno_text(SVC_EACCES));
+                    puts(out, "\n");
                     return 1;
                 }
             }
@@ -956,7 +984,11 @@ impl Z85Encoder {
             return false;
         }
         if self.wrap > 0 && self.wrote && self.col != 0 {
-            self.push(b'\n', out);
+            if self.blen == self.buf.len() {
+                self.flush(out);
+            }
+            self.buf[self.blen] = b'\n';
+            self.blen += 1;
             self.col = 0;
         }
         self.flush(out);
