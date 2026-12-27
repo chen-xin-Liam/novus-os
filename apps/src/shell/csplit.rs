@@ -55,7 +55,7 @@ const MAX_LINES: usize = 4096;
 const MAX_OUTS: usize = 1024;
 const MAX_OPS: usize = 128;
 const NAME_CAP: usize = 1024;
-const PATH_TARGET_NO_CREATE: u8 = 1;
+pub(super) const PATH_TARGET_NO_CREATE: u8 = 1;
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
@@ -396,7 +396,7 @@ fn render_name(spec: &NamSpec, idx: u64, buf: &mut [u8]) -> Option<usize> {
     Some(o)
 }
 
-fn errno_text(code: i64) -> &'static str {
+pub(super) fn errno_text(code: i64) -> &'static str {
     match code {
         SVC_ENOENT => "No such file or directory",
         SVC_EISDIR => "Is a directory",
@@ -412,7 +412,7 @@ fn errno_text(code: i64) -> &'static str {
     }
 }
 
-fn abs_raw_path(shell: &Shell, input: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+pub(super) fn abs_raw_path(shell: &Shell, input: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
     if input.is_empty() { return Err(SVC_ENOENT); }
     if input[0] == b'/' {
         if input.len() >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
@@ -449,7 +449,7 @@ fn append_component(cur: &mut [u8; PATH_MAX], cur_len: &mut usize, comp: &[u8]) 
     true
 }
 
-fn lexical_path_error(path: &[u8], mode: u8) -> i64 {
+pub(super) fn lexical_path_error(path: &[u8], mode: u8) -> i64 {
     let trailing = path.last() == Some(&b'/');
     let mut starts = [0usize; 128];
     let mut lens = [0usize; 128];
