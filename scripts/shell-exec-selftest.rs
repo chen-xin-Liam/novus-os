@@ -1428,6 +1428,7 @@ fn main() {
     test_shell_posix_638_xxd_reverse_tr_uniq_obsolete(&mut h);
     test_shell_posix_639_realpath_readlink_options(&mut h);
     test_shell_posix_640_sort_options_debug(&mut h);
+    test_shell_posix_641_grep_diagnostics_regex(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1894,7 +1895,7 @@ fn test_grep(h: &mut Harness) {
                  "foo\nZZ\nfoo\n");
     h.expect_rc("grep595.gsep.bad.missing", "grep --group-separator", 2);
     h.expect_out("grep595.gsep.bad.diag", "grep --group-separator", 
-                 "grep: option '--group-separator' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+                 "grep: option '--group-separator' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
 
     sys::vfs::put_file("/gexc/r/a.txt", b"foo\n");
     sys::vfs::put_file("/gexc/r/b.log", b"foo\n");
@@ -1920,7 +1921,7 @@ fn test_grep(h: &mut Harness) {
                  "grep: /gexc/nope: No such file or directory\n");
     h.expect_rc("grep595.ef.missing.rc", "grep --exclude-from=/gexc/nope -r -l foo /gexc/r", 2);
     h.expect_out("grep595.ef.bad.diag", "grep --exclude-from",
-                 "grep: option '--exclude-from' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+                 "grep: option '--exclude-from' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep595.ef.bad.missing", "grep --exclude-from", 2);
 
     /* grep -z/--null-data: NUL-terminated input records and output lines,
@@ -2044,7 +2045,7 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep598.lastwins", "grep -I -a foo /gb598a.txt", "foo\x00bar\nmatch foo line\n");
     h.expect_out("grep598.bad.type", "grep --binary-files=foo foo /gb598a.txt", "grep: unknown binary-files type\n");
     h.expect_rc("grep598.bad.type.rc", "grep --binary-files=foo foo /gb598a.txt", 2);
-    h.expect_out("grep598.bad.noarg", "grep --binary-files", "grep: option '--binary-files' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+    h.expect_out("grep598.bad.noarg", "grep --binary-files", "grep: option '--binary-files' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep598.bad.noarg.rc", "grep --binary-files", 2);
     h.expect_out("grep598.dash.bin", "grep foo - < /gb598a.txt", "grep: (standard input): binary file matches\n");
     h.expect_out("grep598.dash.label", "grep --label=MY -H foo - < /gb598a.txt", "grep: MY: binary file matches\n");
@@ -2084,14 +2085,14 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep599.dir.read.ZL", "grep -d read -Z -L foo /gd599", "grep: /gd599: Is a directory\n/gd599\x00");
     h.expect_out("grep599.dir.read.Lc", "grep -d read -L -c foo /gd599", "grep: /gd599: Is a directory\n/gd599\n");
     h.expect_out("grep599.dir.invalid", "grep -d foo bar /gd599",
-        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep599.dir.invalid.rc", "grep -d foo bar /gd599", 1);
     h.expect_out("grep599.dir.long.invalid", "grep --directories=foo bar /gd599",
-        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: invalid argument 'foo' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.dir.missing", "grep -d",
-        "grep: option requires an argument -- 'd'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option requires an argument -- 'd'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.dir.long.missing", "grep --directories",
-        "grep: option '--directories' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--directories' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.dev.skip", "grep -D skip foo /gd599/a.txt", "foo\n");
     h.expect_out("grep599.dev.long", "grep --devices=read foo /gd599/a.txt", "foo\n");
     h.expect_out("grep599.dev.long.space", "grep --devices skip foo /gd599/a.txt", "foo\n");
@@ -2101,9 +2102,9 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep599.dev.long.invalid", "grep --devices=foo bar /gd599/a.txt", "grep: unknown devices method\n");
     h.expect_rc("grep599.dev.long.invalid.rc", "grep --devices=foo bar /gd599/a.txt", 2);
     h.expect_out("grep599.dev.missing", "grep -D",
-        "grep: option requires an argument -- 'D'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option requires an argument -- 'D'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.dev.long.missing", "grep --devices",
-        "grep: option '--devices' requires an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--devices' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.y", "grep -y foo /gd599/a.txt", "foo\nFOO\n");
     h.expect_out("grep599.noignore.off", "grep -i --no-ignore-case FOO /gd599/a.txt", "FOO\n");
     h.expect_out("grep599.noignore.on", "grep --no-ignore-case -i FOO /gd599/a.txt", "foo\nFOO\n");
@@ -2116,18 +2117,18 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep599.version.long", "grep --version foo /gd599/a.txt", "grep (Novus OS nsh) 1.0\n");
     h.expect_out("grep599.help.version", "grep --help --version", "grep (Novus OS nsh) 1.0\n");
     h.expect_out("grep599.version.invalid", "grep --version --bogus",
-        "grep: unrecognized option '--bogus'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: unrecognized option '--bogus'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep599.version.invalid.rc", "grep --version --bogus", 2);
     h.expect_out("grep599.help.eq", "grep --help=1",
-        "grep: option '--help' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--help' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep599.help.eq.rc", "grep --help=1", 2);
     h.expect_out("grep599.count.eq", "grep --count=1 foo /gd599/a.txt",
-        "grep: option '--count' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--count' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep599.count.eq.rc", "grep --count=1 foo /gd599/a.txt", 2);
     h.expect_out("grep599.linebuf.eq", "grep --line-buffered=1 foo /gd599/a.txt",
-        "grep: option '--line-buffered' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--line-buffered' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep599.recursive.eq", "grep --recursive=1 foo /gd599/a.txt",
-        "grep: option '--recursive' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--recursive' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
 
     /* grep binary detection covers the first 32 KiB (GNU buffer window), not
      * just the first 4 KiB read chunk, for seekable inputs. */
@@ -2166,17 +2167,17 @@ fn test_grep(h: &mut Harness) {
     h.expect_out("grep601.abbrev.exclude", "grep -d recurse --exclude-d=sub -l foo /gd599",
         "/gd599/a.txt\n");
     h.expect_out("grep601.ambig.in", "grep --in foo /gd599/a.txt",
-        "grep: option '--in' is ambiguous; possibilities: '--include' '--initial-tab' '--invert-match'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--in' is ambiguous; possibilities: '--include' '--initial-tab' '--invert-match'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep601.ambig.in.rc", "grep --in foo /gd599/a.txt", 2);
     h.expect_out("grep601.ambig.ex", "grep --ex foo /gd599/a.txt",
-        "grep: option '--ex' is ambiguous; possibilities: '--extended-regexp' '--exclude' '--exclude-from' '--exclude-dir'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--ex' is ambiguous; possibilities: '--extended-regexp' '--exclude' '--exclude-from' '--exclude-dir'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep601.ambig.with.val", "grep --exclud=foo /gd599/a.txt",
-        "grep: option '--exclud=foo' is ambiguous; possibilities: '--exclude' '--exclude-from' '--exclude-dir'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--exclud=foo' is ambiguous; possibilities: '--exclude' '--exclude-from' '--exclude-dir'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep601.unknown.eq", "grep --foo=bar foo /gd599/a.txt",
-        "grep: unrecognized option '--foo=bar'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: unrecognized option '--foo=bar'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep601.unknown.eq.rc", "grep --foo=bar foo /gd599/a.txt", 2);
     h.expect_out("grep601.abbrev.eq.noarg", "grep --recurs=1 foo /gd599/a.txt",
-        "grep: option '--recursive' doesn't allow an argument\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--recursive' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_out("grep601.m0.normal", "grep -m0 foo /gd599/a.txt", "");
     h.expect_rc("grep601.m0.normal.rc", "grep -m0 foo /gd599/a.txt", 1);
     h.expect_out("grep601.m0.missing", "grep -m0 foo /gd599/nope", "");
@@ -2208,7 +2209,7 @@ fn test_grep(h: &mut Harness) {
     h.expect_rc("grep602.fixed.short.rc", "grep --fixed-r 'f.o' /gd599/a.txt", 1);
     h.expect_out("grep602.fixed.single", "grep --fixed-s foo /gd599/a.txt", "foo\n");
     h.expect_out("grep602.ambig.fi", "grep --fi foo /gd599/a.txt",
-        "grep: option '--fi' is ambiguous; possibilities: '--fixed-regexp' '--file' '--files-with-matches' '--files-without-match'\nusage: grep [OPTION]... PATTERN [FILE]...\n");
+        "grep: option '--fi' is ambiguous; possibilities: '--fixed-regexp' '--file' '--files-with-matches' '--files-without-match'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n");
     h.expect_rc("grep602.ambig.fi.rc", "grep --fi foo /gd599/a.txt", 2);
     let uw = "grep: warning: --unix-byte-offsets (-u) is obsolete\n";
     h.expect_out("grep602.u", "grep -u foo /gd599/a.txt", &format!("{uw}foo\n"));
@@ -8739,7 +8740,7 @@ fn test_shell_posix_504(h: &mut Harness) {
     h.expect("sed.bad_s_flag", "sed 's/a/b/q' /sd5_504", 1, "sed: unknown option to `s'\n");
     h.expect("sed.unsupported_cmd", "sed 'u' /sd5_504", 1, "sed: unsupported command\n");
     h.expect("sed.y_len", "sed 'y/ab/c/' /sd5_504", 1, "sed: strings for `y' command are different lengths\n");
-    h.expect("sed.bad_regex", "sed 's/[a/b/' /sd5_504", 1, "sed: invalid regular expression\n");
+    h.expect("sed.bad_regex", "sed 's/[a/b/' /sd5_504", 1, "sed: Unmatched [, [^, [:, [., or [=\n");
     h.expect("sed.missing_input", "sed '' /nope504", 2, "sed: can't read /nope504: No such file or directory\n");
     h.expect("sed.missing_then_ok", "sed '' /nope504 /sd5_504", 2, "sed: can't read /nope504: No such file or directory\nabc\ndef\n");
     h.expect("sed.missing_script_file", "sed -f /nope504 /sd5_504", 4, "sed: couldn't open file /nope504: No such file or directory\n");
@@ -11085,14 +11086,14 @@ fn test_shell_posix_544(h: &mut Harness) {
     h.expect("sedref.inplace", "sed -i 's/\\(a\\)\\1/X/g' /sbr544/ip; cat /sbr544/ip", 0, "X\nabab\na\n");
 
     /* ---- invalid references are rejected -------------------------- */
-    h.expect("sedref.bad_nogroup", "printf 'a\\n' | sed 's/\\1/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_self", "printf 'a\\n' | sed 's/\\(a\\1\\)/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_forward", "printf 'a\\n' | sed 's/\\1\\(a\\)/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_second", "printf 'ab\\n' | sed 's/\\(a\\)\\2/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_ere", "printf 'a\\n' | sed -E 's/\\2(a)/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_cross_alt", "printf 'a\\n' | sed 's/\\(a\\)\\|\\1/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_cross_alt2", "printf 'a\\n' | sed 's/\\(a\\)\\|b\\1/x/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedref.bad_other_branch", "printf 'a\\n' | sed 's/\\(a\\|\\(b\\)\\1\\)/x/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedref.bad_nogroup", "printf 'a\\n' | sed 's/\\1/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_self", "printf 'a\\n' | sed 's/\\(a\\1\\)/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_forward", "printf 'a\\n' | sed 's/\\1\\(a\\)/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_second", "printf 'ab\\n' | sed 's/\\(a\\)\\2/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_ere", "printf 'a\\n' | sed -E 's/\\2(a)/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_cross_alt", "printf 'a\\n' | sed 's/\\(a\\)\\|\\1/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_cross_alt2", "printf 'a\\n' | sed 's/\\(a\\)\\|b\\1/x/'", 1, "sed: Invalid back reference\n");
+    h.expect("sedref.bad_other_branch", "printf 'a\\n' | sed 's/\\(a\\|\\(b\\)\\1\\)/x/'", 1, "sed: Invalid back reference\n");
     h.expect("sedref.ok_outer_ref", "printf 'aba\\n' | sed 's/\\(a\\)\\(b\\|\\1\\)/X/'", 0, "Xa\n");
     h.expect("sedref.ok_nested_after", "printf 'bb aba aa\\n' | sed 's/\\(a\\|\\(b\\)\\)\\2/X/g'", 0, "X aba aa\n");
 
@@ -11195,13 +11196,13 @@ fn test_shell_posix_546(h: &mut Harness) {
     h.expect("sedcls.equiv_plus", "printf 'aaab\\n' | sed 's/[[=a=]]\\+/X/'", 0, "Xb\n");
     h.expect("sedcls.equiv_addr", "printf 'a\\nb\\n' | sed -n '/[[=a=]]/p'", 0, "a\n");
 
-    h.expect("sedcls.bad_equiv_multi", "printf 'ab\\n' | sed 's/[[=ab=]]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_equiv_empty", "printf 'a\\n' | sed 's/[[==]]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_coll_multi", "printf 'ch\\n' | sed 's/[[.ch.]]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_coll_name", "printf 'a-b\\n' | sed 's/[[.hyphen.]]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_equiv_range", "printf 'abc\\n' | sed 's/[[=a=]-c]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_coll_range_eq", "printf 'abc\\n' | sed 's/[[.a.]-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
-    h.expect("sedcls.bad_range_eq", "printf 'abc\\n' | sed 's/[a-[=c=]]/X/'", 1, "sed: invalid regular expression\n");
+    h.expect("sedcls.bad_equiv_multi", "printf 'ab\\n' | sed 's/[[=ab=]]/X/'", 1, "sed: Invalid collation character\n");
+    h.expect("sedcls.bad_equiv_empty", "printf 'a\\n' | sed 's/[[==]]/X/'", 1, "sed: Invalid collation character\n");
+    h.expect("sedcls.bad_coll_multi", "printf 'ch\\n' | sed 's/[[.ch.]]/X/'", 1, "sed: Invalid collation character\n");
+    h.expect("sedcls.bad_coll_name", "printf 'a-b\\n' | sed 's/[[.hyphen.]]/X/'", 1, "sed: Invalid collation character\n");
+    h.expect("sedcls.bad_equiv_range", "printf 'abc\\n' | sed 's/[[=a=]-c]/X/'", 1, "sed: Invalid range end\n");
+    h.expect("sedcls.bad_coll_range_eq", "printf 'abc\\n' | sed 's/[[.a.]-[=c=]]/X/'", 1, "sed: Invalid range end\n");
+    h.expect("sedcls.bad_range_eq", "printf 'abc\\n' | sed 's/[a-[=c=]]/X/'", 1, "sed: Invalid range end\n");
 
     h.sh = Shell::new(0);
 }
@@ -16601,6 +16602,505 @@ fn test_shell_posix_635_dircolors(h: &mut Harness) {
         "LS_COLORS='*.foo=31;1:';\nexport LS_COLORS\nrc=0\n");
     h.expect_out("dircolors.opt_long_cshell", "export TERM=xterm; printf 'TERM xterm\\012*.foo 31;1\\012' | dircolors --c-shell -; echo rc=$?",
         "setenv LS_COLORS '*.foo=31;1:'\nrc=0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_641_grep_diagnostics_regex(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* batch 641: grep diagnostics, regex grammar and pattern handling aligned with GNU grep 3.7:
+       Usage/Try diagnostics, long-option ambiguity order, --color bad arg help,
+       -m signed/overflow, -A signed/overflow, inline-newline -e patterns, raw grep
+       regex escapes (no sed-style decode), GNU regexp error categories, glibc grep
+       ERE/BRE grammar (leading/malformed quantifiers, stacked BRE repeats, bracket
+       class/range/collation diagnostics). Every output was diffed byte-for-byte
+       against GNU grep 3.7 under LC_ALL=C. */
+    h.expect_rc("gre641.fixture", "mkdir -p /tmp/t641/sub/sub2 /tmp/t641/skipdir; cd /tmp/t641; printf 'apple 1\\nbanana 3\\ncherry 2\\napple 10\\n' > f1; printf 'foo\\nbar\\nfoobar\\n\\nfoo bar\\n' > g1; printf '1\\n10\\n100\\n-2\\n' > num; printf 'abc\\000def\\nxyz\\n' > bin; printf 'apple\\000tail\\n' > bin2; printf 'Apple\\nAPPLE\\napple\\n' > case; printf 'a b\\nab\\n a\\nb \\n' > sp; printf 'apple\\nbanana\\n' > sub/a.txt; printf 'apple\\n' > sub/b.log; printf 'apple\\n' > sub/sub2/c.txt; : > empty; printf 'foo\\n' > skipdir/x.txt; printf 'anb\\na\\\\nb\\na\\tb\\nax62b\\nacb\\natb\\n' > esc; printf 'a{\\na{x}\\na{}\\na{2}\\naa\\naaa\\naaaa\\naa{\\n{a\\n?=a\\n=ab\\n' > brace; printf 'foo\\nbar\\nfoo\\nbar\\n' > ctx; printf 'apple\\nbanana\\n' > pat1; printf 'cherry\\n' > pat2", 0);
+    h.expect_out("gre641.c1",
+        "cd /tmp/t641; grep -e 'apple\\nbanana' f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c2",
+        "cd /tmp/t641; grep -e 'apple\\n' f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c3",
+        "cd /tmp/t641; grep -e '\\n' f1; echo rc=$?",
+        "banana 3\nrc=0\n");
+    h.expect_out("gre641.c4",
+        "cd /tmp/t641; grep -e '\\napple' f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c5",
+        "cd /tmp/t641; grep --regexp='foo\\nfoo' g1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c6",
+        "cd /tmp/t641; grep -e 'apple\\nbanana' -e cherry f1; echo rc=$?",
+        "cherry 2\nrc=0\n");
+    h.expect_out("gre641.c7",
+        "cd /tmp/t641; grep -e 'apple\\nbanana\\ncherry' f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c8",
+        "cd /tmp/t641; grep -e 'apple\\n' -v f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.c9",
+        "cd /tmp/t641; grep 'a\\nb' esc; echo rc=$?",
+        "anb\nrc=0\n");
+    h.expect_out("gre641.c10",
+        "cd /tmp/t641; grep 'a\\tb' esc; echo rc=$?",
+        "atb\nrc=0\n");
+    h.expect_out("gre641.c11",
+        "cd /tmp/t641; grep 'a\\x62' esc; echo rc=$?",
+        "ax62b\nrc=0\n");
+    h.expect_out("gre641.c12",
+        "cd /tmp/t641; grep '\\c' esc; echo rc=$?",
+        "acb\nrc=0\n");
+    h.expect_out("gre641.c13",
+        "cd /tmp/t641; grep '\\d' esc; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c14",
+        "cd /tmp/t641; grep '\\o101' esc; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c15",
+        "cd /tmp/t641; grep 'a\\wb' esc; echo rc=$?",
+        "anb\nacb\natb\nrc=0\n");
+    h.expect_out("gre641.c16",
+        "cd /tmp/t641; grep -E 'a\\wb' esc; echo rc=$?",
+        "anb\nacb\natb\nrc=0\n");
+    h.expect_out("gre641.c17",
+        "cd /tmp/t641; grep -E \"(\" f1; echo rc=$?",
+        "grep: Unmatched ( or \\(\nrc=2\n");
+    h.expect_out("gre641.c18",
+        "cd /tmp/t641; grep -E \")\" f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c19",
+        "cd /tmp/t641; grep -E \"[\" f1; echo rc=$?",
+        "grep: Invalid regular expression\nrc=2\n");
+    h.expect_out("gre641.c20",
+        "cd /tmp/t641; grep -E \"[]\" f1; echo rc=$?",
+        "grep: Unmatched [, [^, [:, [., or [=\nrc=2\n");
+    h.expect_out("gre641.c21",
+        "cd /tmp/t641; grep -E \"\\1\" f1; echo rc=$?",
+        "grep: Invalid back reference\nrc=2\n");
+    h.expect_out("gre641.c22",
+        "cd /tmp/t641; grep -E \"(a)\\1\" f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c23",
+        "cd /tmp/t641; grep -E \"(a)\\2\" f1; echo rc=$?",
+        "grep: Invalid back reference\nrc=2\n");
+    h.expect_out("gre641.c24",
+        "cd /tmp/t641; grep -E \"[z-a]\" f1; echo rc=$?",
+        "grep: Invalid range end\nrc=2\n");
+    h.expect_out("gre641.c25",
+        "cd /tmp/t641; grep -E \"[[:bad:]]\" f1; echo rc=$?",
+        "grep: Invalid character class name\nrc=2\n");
+    h.expect_out("gre641.c26",
+        "cd /tmp/t641; grep -E \"[[:alpha:]\" f1; echo rc=$?",
+        "grep: Unmatched [, [^, [:, [., or [=\nrc=2\n");
+    h.expect_out("gre641.c27",
+        "cd /tmp/t641; grep -E \"a{2,1}\" f1; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c28",
+        "cd /tmp/t641; grep -E \"a{}\" f1; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c29",
+        "cd /tmp/t641; grep -E \"a{2,3,4}\" f1; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c30",
+        "cd /tmp/t641; grep -E \"a{32768}\" f1; echo rc=$?",
+        "grep: Regular expression too big\nrc=2\n");
+    h.expect_out("gre641.c31",
+        "cd /tmp/t641; grep -E \"a{1,32768}\" f1; echo rc=$?",
+        "grep: Regular expression too big\nrc=2\n");
+    h.expect_out("gre641.c32",
+        "cd /tmp/t641; grep -E \"a{999999999999}\" f1; echo rc=$?",
+        "grep: Regular expression too big\nrc=2\n");
+    h.expect_out("gre641.c33",
+        "cd /tmp/t641; grep -E '*a' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c34",
+        "cd /tmp/t641; grep -E '+a' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c35",
+        "cd /tmp/t641; grep -E '?a' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c36",
+        "cd /tmp/t641; grep -E '{' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa{\n{a\nrc=0\n");
+    h.expect_out("gre641.c37",
+        "cd /tmp/t641; grep -E '{2}' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c38",
+        "cd /tmp/t641; grep -E '{2}a' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c39",
+        "cd /tmp/t641; grep -E 'a{' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa{\nrc=0\n");
+    h.expect_out("gre641.c40",
+        "cd /tmp/t641; grep -E 'a{x}' brace; echo rc=$?",
+        "a{x}\nrc=0\n");
+    h.expect_out("gre641.c41",
+        "cd /tmp/t641; grep -E 'a{}' brace; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c42",
+        "cd /tmp/t641; grep -E 'a{2' brace; echo rc=$?",
+        "a{2}\nrc=0\n");
+    h.expect_out("gre641.c43",
+        "cd /tmp/t641; grep -E 'a{2,' brace; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c44",
+        "cd /tmp/t641; grep -E 'a{,}' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c45",
+        "cd /tmp/t641; grep -E 'a{,2}' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c46",
+        "cd /tmp/t641; grep -E 'a{x}' brace; echo rc=$?",
+        "a{x}\nrc=0\n");
+    h.expect_out("gre641.c47",
+        "cd /tmp/t641; grep -E 'a{+2}' brace; echo rc=$?",
+        "a{2}\nrc=0\n");
+    h.expect_out("gre641.c48",
+        "cd /tmp/t641; grep -E '^*' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c49",
+        "cd /tmp/t641; grep -E 'a**' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c50",
+        "cd /tmp/t641; grep -E 'a++' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c51",
+        "cd /tmp/t641; grep -E 'a?*' brace; echo rc=$?",
+        "a{\na{x}\na{}\na{2}\naa\naaa\naaaa\naa{\n{a\n?=a\n=ab\nrc=0\n");
+    h.expect_out("gre641.c52",
+        "cd /tmp/t641; grep \"(\" f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c53",
+        "cd /tmp/t641; grep \"\\(a\" f1; echo rc=$?",
+        "grep: Unmatched ( or \\(\nrc=2\n");
+    h.expect_out("gre641.c54",
+        "cd /tmp/t641; grep \"a\\)\" f1; echo rc=$?",
+        "grep: Unmatched ) or \\)\nrc=2\n");
+    h.expect_out("gre641.c55",
+        "cd /tmp/t641; grep \"\\1\" f1; echo rc=$?",
+        "grep: Invalid back reference\nrc=2\n");
+    h.expect_out("gre641.c56",
+        "cd /tmp/t641; grep \"\\(a\\)\\1\" f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c57",
+        "cd /tmp/t641; grep \"\\(a\\)\\2\" f1; echo rc=$?",
+        "grep: Invalid back reference\nrc=2\n");
+    h.expect_out("gre641.c58",
+        "cd /tmp/t641; grep \"a\\{\" f1; echo rc=$?",
+        "grep: Unmatched \\{\nrc=2\n");
+    h.expect_out("gre641.c59",
+        "cd /tmp/t641; grep \"a\\{2,1\\}\" f1; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c60",
+        "cd /tmp/t641; grep \"a\\{x\\}\" f1; echo rc=$?",
+        "grep: Invalid content of \\{\\}\nrc=2\n");
+    h.expect_out("gre641.c61",
+        "cd /tmp/t641; grep \"a\\{99999\\}\" f1; echo rc=$?",
+        "grep: Regular expression too big\nrc=2\n");
+    h.expect_out("gre641.c62",
+        "cd /tmp/t641; grep \"[\" f1; echo rc=$?",
+        "grep: Invalid regular expression\nrc=2\n");
+    h.expect_out("gre641.c63",
+        "cd /tmp/t641; grep \"[a\" f1; echo rc=$?",
+        "grep: Unmatched [, [^, [:, [., or [=\nrc=2\n");
+    h.expect_out("gre641.c64",
+        "cd /tmp/t641; grep \"[^\" f1; echo rc=$?",
+        "grep: Invalid regular expression\nrc=2\n");
+    h.expect_out("gre641.c65",
+        "cd /tmp/t641; grep \"[z-a]\" f1; echo rc=$?",
+        "grep: Invalid range end\nrc=2\n");
+    h.expect_out("gre641.c66",
+        "cd /tmp/t641; grep \"[[.ab.]]\" f1; echo rc=$?",
+        "grep: Invalid collation character\nrc=2\n");
+    h.expect_out("gre641.c67",
+        "cd /tmp/t641; grep \"[[.a.]\" f1; echo rc=$?",
+        "grep: Unmatched [, [^, [:, [., or [=\nrc=2\n");
+    h.expect_out("gre641.c68",
+        "cd /tmp/t641; grep \"[[:bad:]]\" f1; echo rc=$?",
+        "grep: Invalid character class name\nrc=2\n");
+    h.expect_out("gre641.c69",
+        "cd /tmp/t641; grep -e \"(\" -e \"[\" f1; echo rc=$?",
+        "grep: Invalid regular expression\nrc=2\n");
+    h.expect_out("gre641.c70",
+        "cd /tmp/t641; grep -N a f1; echo rc=$?",
+        "grep: invalid option -- 'N'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c71",
+        "cd /tmp/t641; grep -nN a f1; echo rc=$?",
+        "grep: invalid option -- 'N'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c72",
+        "cd /tmp/t641; grep --bogus=1 a f1; echo rc=$?",
+        "grep: unrecognized option '--bogus=1'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c73",
+        "cd /tmp/t641; grep --c a f1; echo rc=$?",
+        "grep: option '--c' is ambiguous; possibilities: '--context' '--color' '--colour' '--count'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c74",
+        "cd /tmp/t641; grep --co a f1; echo rc=$?",
+        "grep: option '--co' is ambiguous; possibilities: '--context' '--color' '--colour' '--count'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c75",
+        "cd /tmp/t641; grep --colo a f1; echo rc=$?",
+        "apple 1\nbanana 3\napple 10\nrc=0\n");
+    h.expect_out("gre641.c76",
+        "cd /tmp/t641; grep --colou a f1; echo rc=$?",
+        "apple 1\nbanana 3\napple 10\nrc=0\n");
+    h.expect_out("gre641.c77",
+        "cd /tmp/t641; grep --f a f1; echo rc=$?",
+        "grep: option '--f' is ambiguous; possibilities: '--fixed-regexp' '--file' '--files-with-matches' '--files-without-match'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c78",
+        "cd /tmp/t641; grep --d a f1; echo rc=$?",
+        "grep: option '--d' is ambiguous; possibilities: '--devices' '--directories' '--dereference-recursive'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c79",
+        "cd /tmp/t641; grep --b a f1; echo rc=$?",
+        "grep: option '--b' is ambiguous; possibilities: '--basic-regexp' '--before-context' '--binary-files' '--byte-offset' '--binary'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c80",
+        "cd /tmp/t641; grep --e a f1; echo rc=$?",
+        "grep: option '--e' is ambiguous; possibilities: '--extended-regexp' '--exclude' '--exclude-from' '--exclude-dir'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c81",
+        "cd /tmp/t641; grep --i a f1; echo rc=$?",
+        "grep: option '--i' is ambiguous; possibilities: '--include' '--ignore-case' '--initial-tab' '--invert-match'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c82",
+        "cd /tmp/t641; grep --l a f1; echo rc=$?",
+        "grep: option '--l' is ambiguous; possibilities: '--label' '--line-buffered' '--line-number' '--line-regexp'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c83",
+        "cd /tmp/t641; grep --n a f1; echo rc=$?",
+        "grep: option '--n' is ambiguous; possibilities: '--no-ignore-case' '--no-filename' '--no-group-separator' '--no-messages' '--null' '--null-data'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c84",
+        "cd /tmp/t641; grep --r a f1; echo rc=$?",
+        "grep: option '--r' is ambiguous; possibilities: '--recursive' '--regexp'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c85",
+        "cd /tmp/t641; grep --w a f1; echo rc=$?",
+        "grep: option '--w' is ambiguous; possibilities: '--with-filename' '--word-regexp'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c86",
+        "cd /tmp/t641; grep --count=x a f1; echo rc=$?",
+        "grep: option '--count' doesn't allow an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c87",
+        "cd /tmp/t641; grep --binary-files; echo rc=$?",
+        "grep: option '--binary-files' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c88",
+        "cd /tmp/t641; grep --directories; echo rc=$?",
+        "grep: option '--directories' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c89",
+        "cd /tmp/t641; grep --devices; echo rc=$?",
+        "grep: option '--devices' requires an argument\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c90",
+        "cd /tmp/t641; grep -e; echo rc=$?",
+        "grep: option requires an argument -- 'e'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c91",
+        "cd /tmp/t641; grep -f; echo rc=$?",
+        "grep: option requires an argument -- 'f'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c92",
+        "cd /tmp/t641; grep -m; echo rc=$?",
+        "grep: option requires an argument -- 'm'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c93",
+        "cd /tmp/t641; grep -A; echo rc=$?",
+        "grep: option requires an argument -- 'A'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c94",
+        "cd /tmp/t641; grep -B; echo rc=$?",
+        "grep: option requires an argument -- 'B'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c95",
+        "cd /tmp/t641; grep -C; echo rc=$?",
+        "grep: option requires an argument -- 'C'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c96",
+        "cd /tmp/t641; grep -d; echo rc=$?",
+        "grep: option requires an argument -- 'd'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c97",
+        "cd /tmp/t641; grep -D; echo rc=$?",
+        "grep: option requires an argument -- 'D'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c98",
+        "cd /tmp/t641; grep -t; echo rc=$?",
+        "grep: invalid option -- 't'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c99",
+        "cd /tmp/t641; grep; echo rc=$?",
+        "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c100",
+        "cd /tmp/t641; grep -E; echo rc=$?",
+        "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c101",
+        "cd /tmp/t641; grep --; echo rc=$?",
+        "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.expect_out("gre641.c102",
+        "cd /tmp/t641; grep --binary-files=bad x f1; echo rc=$?",
+        "grep: unknown binary-files type\nrc=2\n");
+    h.expect_out("gre641.c103",
+        "cd /tmp/t641; grep -D bad x f1; echo rc=$?",
+        "grep: unknown devices method\nrc=2\n");
+    h.expect_out("gre641.c104",
+        "cd /tmp/t641; grep -d bad x f1; echo rc=$?",
+        "grep: invalid argument 'bad' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=1\n");
+    h.expect_out("gre641.c105",
+        "cd /tmp/t641; grep --directories=bad x f1; echo rc=$?",
+        "grep: invalid argument 'bad' for '--directories'\nValid arguments are:\n  - 'read'\n  - 'recurse'\n  - 'skip'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=1\n");
+    h.expect_out("gre641.c106",
+        "cd /tmp/t641; grep --devices=bad x f1; echo rc=$?",
+        "grep: unknown devices method\nrc=2\n");
+    h.expect_out("gre641.c107",
+        "cd /tmp/t641; grep -m-1 apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c108",
+        "cd /tmp/t641; grep -m-5 apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c109",
+        "cd /tmp/t641; grep -m-0 apple f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c110",
+        "cd /tmp/t641; grep -m-01 apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c111",
+        "cd /tmp/t641; grep -m+1 apple f1; echo rc=$?",
+        "apple 1\nrc=0\n");
+    h.expect_out("gre641.c112",
+        "cd /tmp/t641; grep -m+0 apple f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c113",
+        "cd /tmp/t641; grep -m x apple f1; echo rc=$?",
+        "grep: invalid max count\nrc=2\n");
+    h.expect_out("gre641.c114",
+        "cd /tmp/t641; grep -m 1x apple f1; echo rc=$?",
+        "grep: invalid max count\nrc=2\n");
+    h.expect_out("gre641.c115",
+        "cd /tmp/t641; grep -m 99999999999999999999999 apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c116",
+        "cd /tmp/t641; grep -m-99999999999999999999999 apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c117",
+        "cd /tmp/t641; grep -m0 -L apple f1 f1; echo rc=$?",
+        "f1\nf1\nrc=1\n");
+    h.expect_out("gre641.c118",
+        "cd /tmp/t641; grep -A+1 apple f1; echo rc=$?",
+        "apple 1\nbanana 3\n--\napple 10\nrc=0\n");
+    h.expect_out("gre641.c119",
+        "cd /tmp/t641; grep -A-0 apple f1; echo rc=$?",
+        "apple 1\n--\napple 10\nrc=0\n");
+    h.expect_out("gre641.c120",
+        "cd /tmp/t641; grep -A-1 apple f1; echo rc=$?",
+        "grep: -1: invalid context length argument\nrc=2\n");
+    h.expect_out("gre641.c121",
+        "cd /tmp/t641; grep -A00 apple f1; echo rc=$?",
+        "apple 1\n--\napple 10\nrc=0\n");
+    h.expect_out("gre641.c122",
+        "cd /tmp/t641; grep -A999999999999999999999999 apple f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.c123",
+        "cd /tmp/t641; grep -A 1x apple f1; echo rc=$?",
+        "grep: 1x: invalid context length argument\nrc=2\n");
+    h.expect_out("gre641.c124",
+        "cd /tmp/t641; grep --color=always apple f1; echo rc=$?",
+        "\x1b[01;31m\x1b[Kapple\x1b[m\x1b[K 1\n\x1b[01;31m\x1b[Kapple\x1b[m\x1b[K 10\nrc=0\n");
+    h.expect_out("gre641.c125",
+        "cd /tmp/t641; grep --color=never apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c126",
+        "cd /tmp/t641; grep --color=auto apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c127",
+        "cd /tmp/t641; grep -o \"a.\" f1; echo rc=$?",
+        "ap\nan\nan\na \nap\nrc=0\n");
+    h.expect_out("gre641.c128",
+        "cd /tmp/t641; grep -o \"\" f1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("gre641.c129",
+        "cd /tmp/t641; grep apple bin2; echo rc=$?",
+        "grep: bin2: binary file matches\nrc=0\n");
+    h.expect_out("gre641.c130",
+        "cd /tmp/t641; grep -I apple bin2; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c131",
+        "cd /tmp/t641; grep -a apple bin2; echo rc=$?",
+        "apple\x00tail\nrc=0\n");
+    h.expect_out("gre641.c132",
+        "cd /tmp/t641; grep -c apple bin2; echo rc=$?",
+        "1\nrc=0\n");
+    h.expect_out("gre641.c133",
+        "cd /tmp/t641; grep -l apple bin2; echo rc=$?",
+        "bin2\nrc=0\n");
+    h.expect_out("gre641.c134",
+        "cd /tmp/t641; grep -o apple bin2; echo rc=$?",
+        "grep: bin2: binary file matches\nrc=0\n");
+    h.expect_out("gre641.c135",
+        "cd /tmp/t641; grep -T apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c136",
+        "cd /tmp/t641; grep -o -v apple f1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("gre641.c137",
+        "cd /tmp/t641; grep -o -c apple f1; echo rc=$?",
+        "2\nrc=0\n");
+    h.expect_out("gre641.c138",
+        "cd /tmp/t641; grep -v -c apple f1; echo rc=$?",
+        "2\nrc=0\n");
+    h.expect_out("gre641.c139",
+        "cd /tmp/t641; grep --include=\"*.txt\" -r apple sub | sort; echo rc=$?",
+        "sub/a.txt:apple\nsub/sub2/c.txt:apple\nrc=0\n");
+    h.expect_out("gre641.c140",
+        "cd /tmp/t641; grep --exclude=\"*.log\" -r apple sub | sort; echo rc=$?",
+        "sub/a.txt:apple\nsub/sub2/c.txt:apple\nrc=0\n");
+    h.expect_out("gre641.c141",
+        "cd /tmp/t641; grep --exclude-dir=skipdir -r foo . | sort; echo rc=$?",
+        "./ctx:foo\n./ctx:foo\n./g1:foo\n./g1:foo bar\n./g1:foobar\nrc=0\n");
+    h.expect_out("gre641.c142",
+        "cd /tmp/t641; grep --exclude-dir=skipdir -r foo skipdir; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.c143",
+        "cd /tmp/t641; grep --exclude-from=pat1 -r apple sub | sort; echo rc=$?",
+        "sub/a.txt:apple\nsub/b.log:apple\nsub/sub2/c.txt:apple\nrc=0\n");
+    h.expect_out("gre641.c144",
+        "cd /tmp/t641; grep -s apple sub; echo rc=$?",
+        "rc=2\n");
+    h.expect_out("gre641.c145",
+        "cd /tmp/t641; grep -A0 -e \"^apple 1$\" -e \"^apple 10$\" f1; echo rc=$?",
+        "apple 1\n--\napple 10\nrc=0\n");
+    h.expect_out("gre641.c146",
+        "cd /tmp/t641; grep --group-separator=XX -A0 apple f1; echo rc=$?",
+        "apple 1\nXX\napple 10\nrc=0\n");
+    h.expect_out("gre641.c147",
+        "cd /tmp/t641; grep -E \"a{2,3}\" brace; echo rc=$?",
+        "aa\naaa\naaaa\naa{\nrc=0\n");
+    h.expect_out("gre641.c148",
+        "cd /tmp/t641; grep -E \"(foo|bar)\" g1; echo rc=$?",
+        "foo\nbar\nfoobar\nfoo bar\nrc=0\n");
+    h.expect_out("gre641.c149",
+        "cd /tmp/t641; grep --unix-byte-offsets apple f1; echo rc=$?",
+        "grep: warning: --unix-byte-offsets (-u) is obsolete\napple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c150",
+        "cd /tmp/t641; grep -U apple f1; echo rc=$?",
+        "apple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c151",
+        "cd /tmp/t641; grep -u apple f1; echo rc=$?",
+        "grep: warning: --unix-byte-offsets (-u) is obsolete\napple 1\napple 10\nrc=0\n");
+    h.expect_out("gre641.c152",
+        "cd /tmp/t641; grep --color=bad apple f1 | wc -c; echo rc=$?",
+        "3821\nrc=0\n");
+    h.expect_out("gre641.c153",
+        "cd /tmp/t641; grep --colour=bogus apple f1 | head -n1; echo rc=$?",
+        "Usage: grep [OPTION]... PATTERNS [FILE]...\nrc=0\n");
+    h.expect_out("gre641.e1",
+        "cd /tmp/t641; grep -e 'apple\nbanana' f1; echo rc=$?",
+        "apple 1\nbanana 3\napple 10\nrc=0\n");
+    h.expect_out("gre641.e2",
+        "cd /tmp/t641; grep -e 'apple\n' f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.e3",
+        "cd /tmp/t641; grep -e '\n' f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.e4",
+        "cd /tmp/t641; grep -e '\napple' f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.e5",
+        "cd /tmp/t641; grep --regexp='foo\nfoo' g1; echo rc=$?",
+        "foo\nfoobar\nfoo bar\nrc=0\n");
+    h.expect_out("gre641.e6",
+        "cd /tmp/t641; grep -e 'apple\nbanana' -e cherry f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.e7",
+        "cd /tmp/t641; grep -e 'apple\nbanana\ncherry' f1; echo rc=$?",
+        "apple 1\nbanana 3\ncherry 2\napple 10\nrc=0\n");
+    h.expect_out("gre641.e8",
+        "cd /tmp/t641; grep -e 'apple\n' -v f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("gre641.e9",
+        "cd /tmp/t641; grep --b a f1; echo rc=$?",
+        "grep: option '--b' is ambiguous; possibilities: '--basic-regexp' '--before-context' '--binary-files' '--byte-offset' '--binary'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
     h.sh = Shell::new(0);
 }
 

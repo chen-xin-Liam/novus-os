@@ -322,6 +322,9 @@ struct ReParser<'a> {
     closed_mask: u16,
     err: bool,
     err_msg: &'static str,
+    /// GNU grep's regexp grammar is looser than GNU sed's in a few spots
+    /// (leading/malformed ERE quantifiers, stacked BRE repeats, raw escapes).
+    grep: bool,
 }
 
 enum BindErr {
@@ -330,8 +333,18 @@ enum BindErr {
     TooBig,
 }
 
+enum GrepIval {
+    Literal,
+    Valid(u32, u32, usize),
+    Bad(&'static str),
+}
+
 impl<'a> ReParser<'a> {
     fn new(pat: &'a [u8], extended: bool, posix: bool) -> ReParser<'a> {
+        ReParser::new_mode(pat, extended, posix, false)
+    }
+
+    fn new_mode(pat: &'a [u8], extended: bool, posix: bool, grep: bool) -> ReParser<'a> {
         ReParser {
             pat,
             pos: 0,
@@ -339,7 +352,8 @@ impl<'a> ReParser<'a> {
             prog: ReProg::blank(extended),
             closed_mask: 0,
             err: false,
-            err_msg: "invalid regular expression",
+            err_msg: "Invalid regular expression",
+            grep,
         }
     }
 
@@ -352,6 +366,7 @@ impl<'a> ReParser<'a> {
     fn add_node(&mut self, n: ReNode) -> Option<u16> {
         if self.prog.n_nodes as usize >= MAX_NODES {
             self.err = true;
+            self.err_msg = "Regular expression too big";
             return None;
         }
         let idx = self.prog.n_nodes;
@@ -418,6 +433,7 @@ impl<'a> ReParser<'a> {
             closed_union |= self.closed_mask;
             if count >= MAX_ALTS {
                 self.err = true;
+                self.err_msg = "Regular expression too big";
                 return None;
             }
             firsts[count] = first;
@@ -432,6 +448,7 @@ impl<'a> ReParser<'a> {
         let start = self.prog.n_alts as usize;
         if start + count > MAX_ALTS {
             self.err = true;
+            self.err_msg = "Regular expression too big";
             return None;
         }
         let mut i = 0usize;
@@ -473,11 +490,28 @@ impl<'a> ReParser<'a> {
             let at_start = first == NONE16;
             if at_start {
                 let b = self.pat[self.pos];
-                if self.prog.extended {
+                if self.grep && self.prog.extended {
+                    if b == b'*' || b == b'+' || b == b'?' {
+                        /* glibc's grep grammar ignores a quantifier with no
+                           operand (it quantifies the empty expression). */
+                        self.pos += 1;
+                        continue;
+                    }
+                    if b == b'{' {
+                        match self.grep_ere_interval(self.pos + 1) {
+                            GrepIval::Valid(_, _, end) => {
+                                self.pos = end;
+                                continue;
+                            }
+                            GrepIval::Bad(m) => return self.fail_re(m),
+                            GrepIval::Literal => {}
+                        }
+                    }
+                } else if self.prog.extended {
                     if b == b'*' || b == b'+' || b == b'?' || b == b'{' {
                         return self.fail_re("Invalid preceding regular expression");
                     }
-                } else if b == b'\\' && self.pos + 1 < self.pat.len()
+                } else if !self.grep && b == b'\\' && self.pos + 1 < self.pat.len()
                     && self.pat[self.pos + 1] == b'{'
                 {
                     return self.fail_re("Invalid preceding regular expression");
@@ -493,6 +527,68 @@ impl<'a> ReParser<'a> {
             last = node;
         }
         Some(first)
+    }
+
+    /// GNU grep's ERE interval syntax: an unclosed or non-numeric brace is
+    /// an ordinary literal `{`, while numeric-but-invalid contents are errors.
+    fn grep_ere_interval(&self, start: usize) -> GrepIval {
+        let len = self.pat.len();
+        let mut close = start;
+        while close < len && self.pat[close] != b'}' {
+            close += 1;
+        }
+        if close >= len {
+            return GrepIval::Literal;
+        }
+        let content = &self.pat[start..close];
+        if content.is_empty() {
+            return GrepIval::Bad("Invalid content of \\{\\}");
+        }
+        let mut commas = 0usize;
+        let mut i = 0usize;
+        while i < content.len() {
+            let c = content[i];
+            if c == b',' {
+                commas += 1;
+            } else if !c.is_ascii_digit() {
+                return GrepIval::Literal;
+            }
+            i += 1;
+        }
+        if commas > 1 {
+            return GrepIval::Bad("Invalid content of \\{\\}");
+        }
+        let mut nums = [0u64; 2];
+        let mut have = [false; 2];
+        let mut which = 0usize;
+        i = 0;
+        while i < content.len() {
+            let c = content[i];
+            if c == b',' {
+                which = 1;
+            } else {
+                have[which] = true;
+                nums[which] = nums[which].saturating_mul(10).saturating_add((c - b'0') as u64);
+            }
+            i += 1;
+        }
+        if commas == 0 && !have[0] {
+            return GrepIval::Bad("Invalid content of \\{\\}");
+        }
+        let lo = if have[0] { nums[0] } else { 0 };
+        let hi = if commas == 1 {
+            if have[1] { nums[1] } else { u32::MAX as u64 }
+        } else {
+            lo
+        };
+        if lo > hi {
+            return GrepIval::Bad("Invalid content of \\{\\}");
+        }
+        if lo > 32767 || (hi != u32::MAX as u64 && hi > 32767) {
+            return GrepIval::Bad("Regular expression too big");
+        }
+        let hi32 = if hi == u32::MAX as u64 { INF } else { hi as u32 };
+        GrepIval::Valid(lo as u32, hi32, close + 1)
     }
 
     fn parse_quantifier(&mut self, mut node: u16) -> Option<u16> {
@@ -570,6 +666,25 @@ impl<'a> ReParser<'a> {
                 break;
             }
             if boundary {
+                if self.grep {
+                    if tok == 4 {
+                        if self.prog.extended {
+                            match self.grep_ere_interval(bound_start) {
+                                GrepIval::Valid(_, _, end) => {
+                                    self.pos = end;
+                                    continue;
+                                }
+                                GrepIval::Bad(m) => return self.fail_re(m),
+                                GrepIval::Literal => break,
+                            }
+                        }
+                        /* BRE grep treats `\{...\}` after an anchor as a
+                           literal atom. */
+                        break;
+                    }
+                    self.pos = next_pos;
+                    continue;
+                }
                 if self.prog.extended {
                     self.err = true;
                     self.err_msg = "Invalid preceding regular expression";
@@ -586,26 +701,38 @@ impl<'a> ReParser<'a> {
                 /* BRE: `*`, `\+`, `\?` after an anchor/boundary are literal atoms. */
                 return Some(node);
             }
-            if !self.prog.extended && applied && (tok == 1 || tok == 4) {
+            if !self.prog.extended && applied && (tok == 1 || tok == 4) && !self.grep {
                 self.err = true;
                 self.err_msg = "Invalid preceding regular expression";
                 return None;
             }
             if tok == 4 {
-                match self.parse_bounds(bound_start, bound_bre) {
-                    Ok((lo, hi, end)) => {
-                        qmin = lo;
-                        qmax = hi;
-                        self.pos = end;
+                if self.grep && self.prog.extended {
+                    match self.grep_ere_interval(bound_start) {
+                        GrepIval::Valid(lo, hi, end) => {
+                            qmin = lo;
+                            qmax = hi;
+                            self.pos = end;
+                        }
+                        GrepIval::Bad(m) => return self.fail_re(m),
+                        GrepIval::Literal => break,
                     }
-                    Err(e) => {
-                        self.err = true;
-                        self.err_msg = match e {
-                            BindErr::Unmatched => "Unmatched \\{",
-                            BindErr::Content => "Invalid content of \\{\\}",
-                            BindErr::TooBig => "Regular expression too big",
-                        };
-                        return None;
+                } else {
+                    match self.parse_bounds(bound_start, bound_bre) {
+                        Ok((lo, hi, end)) => {
+                            qmin = lo;
+                            qmax = hi;
+                            self.pos = end;
+                        }
+                        Err(e) => {
+                            self.err = true;
+                            self.err_msg = match e {
+                                BindErr::Unmatched => "Unmatched \\{",
+                                BindErr::Content => "Invalid content of \\{\\}",
+                                BindErr::TooBig => "Regular expression too big",
+                            };
+                            return None;
+                        }
                     }
                 }
             } else {
@@ -689,6 +816,7 @@ impl<'a> ReParser<'a> {
 
     fn parse_class(&mut self) -> Option<u16> {
         /* at '[' */
+        let pat_start = self.pos;
         self.pos += 1;
         if self.prog.n_classes as usize >= MAX_CLASSES {
             self.err = true;
@@ -718,8 +846,7 @@ impl<'a> ReParser<'a> {
                 if let Some(endrel) = find_sub(&self.pat[self.pos + 2..], b":]") {
                     let name = &self.pat[self.pos + 2..self.pos + 2 + endrel];
                     if !add_posix_class(&mut bits, name) {
-                        self.err = true;
-                        return None;
+                        return self.fail_re("Invalid character class name");
                     }
                     self.pos += 2 + endrel + 2;
                     continue;
@@ -746,8 +873,7 @@ impl<'a> ReParser<'a> {
             };
             if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'-' && self.pat[self.pos + 1] != b']' {
                 if eq1 {
-                    self.err = true;
-                    return None;
+                    return self.fail_re("Invalid range end");
                 }
                 self.pos += 1;
                 let mut eq2 = false;
@@ -771,22 +897,25 @@ impl<'a> ReParser<'a> {
                     v
                 };
                 if eq2 {
-                    self.err = true;
-                    return None;
+                    return self.fail_re("Invalid range end");
                 }
-                if c1 <= c2 {
-                    let mut c = c1 as u16;
-                    while c <= c2 as u16 {
-                        bit_set(&mut bits, c as u8);
-                        c += 1;
-                    }
+                if c1 > c2 {
+                    return self.fail_re("Invalid range end");
+                }
+                let mut c = c1 as u16;
+                while c <= c2 as u16 {
+                    bit_set(&mut bits, c as u8);
+                    c += 1;
                 }
             } else {
                 bit_set(&mut bits, c1);
             }
         }
-        self.err = true;
-        None
+        let tail = &self.pat[pat_start..];
+        if tail == b"[" || tail == b"[^" {
+            return self.fail_re("Invalid regular expression");
+        }
+        self.fail_re("Unmatched [, [^, [:, [., or [=")
     }
 
     /* Parses a collating symbol `[.c.]` or equivalence class `[=c=]` inside a
@@ -799,12 +928,14 @@ impl<'a> ReParser<'a> {
             Some(v) => v,
             None => {
                 self.err = true;
+                self.err_msg = "Unmatched [, [^, [:, [., or [=";
                 return None;
             }
         };
         let name = &self.pat[name_start..name_start + rel];
         if name.len() != 1 {
             self.err = true;
+            self.err_msg = "Invalid collation character";
             return None;
         }
         let v = name[0];
@@ -842,15 +973,13 @@ impl<'a> ReParser<'a> {
             if !self.prog.extended && c == b'(' {
                 self.pos += 2;
                 if self.prog.ngroups as usize >= MAX_GROUPS {
-                    self.err = true;
-                    return None;
+                    return self.fail_re("Regular expression too big");
                 }
                 self.prog.ngroups += 1;
                 let gid = self.prog.ngroups;
                 let (cs, cl) = self.parse_alts(true)?;
                 if !self.skip_group_close() {
-                    self.err = true;
-                    return None;
+                    return self.fail_re("Unmatched ( or \\(");
                 }
                 self.closed_mask |= 1u16 << gid;
                 let mut n = ReNode::simple(K_GROUP, 0);
@@ -881,12 +1010,14 @@ impl<'a> ReParser<'a> {
                 self.pos += 2;
                 return self.add_node(ReNode::simple(gk, 0));
             }
+            if !self.prog.extended && c == b')' {
+                return self.fail_re("Unmatched ) or \\)");
+            }
             if c >= b'1' && c <= b'9' {
                 self.pos += 2;
                 let gid = (c - b'0') as u8;
                 if (self.closed_mask & (1u16 << gid)) == 0 {
-                    self.err = true;
-                    return None;
+                    return self.fail_re("Invalid back reference");
                 }
                 let mut n = ReNode::simple(K_BACKREF, 0);
                 n.group = gid;
@@ -898,15 +1029,13 @@ impl<'a> ReParser<'a> {
         if self.prog.extended && b == b'(' {
             self.pos += 1;
             if self.prog.ngroups as usize >= MAX_GROUPS {
-                self.err = true;
-                return None;
+                return self.fail_re("Regular expression too big");
             }
             self.prog.ngroups += 1;
             let gid = self.prog.ngroups;
             let (cs, cl) = self.parse_alts(true)?;
             if !self.at_group_close() {
-                self.err = true;
-                return None;
+                return self.fail_re("Unmatched ( or \\(");
             }
             self.skip_group_close();
             self.closed_mask |= 1u16 << gid;
@@ -917,8 +1046,7 @@ impl<'a> ReParser<'a> {
             return self.add_node(n);
         }
         if b == b'\\' {
-            self.err = true;
-            return None;
+            return self.fail_re("Trailing backslash");
         }
         /* Unescaped ')' or '\)' outside a group is treated literally here. */
         self.pos += 1;
@@ -1082,24 +1210,49 @@ fn decode_pattern(raw: &[u8], out: &mut [u8; 512]) -> Option<usize> {
 }
 
 pub(super) fn compile_re(pat: &[u8], extended: bool, posix: bool, dst: *mut ReProg) -> Result<(), &'static str> {
+    compile_re_mode(pat, extended, posix, false, true, dst)
+}
+
+/// GNU grep hands the raw pattern to the regex engine (sed-style `\n`/`\t`
+/// escapes are not decoded) and uses glibc grep grammar.
+pub(super) fn compile_grep_re(pat: &[u8], extended: bool, dst: *mut ReProg) -> Result<(), &'static str> {
+    compile_re_mode(pat, extended, false, true, false, dst)
+}
+
+fn compile_re_mode(
+    pat: &[u8],
+    extended: bool,
+    posix: bool,
+    grep: bool,
+    decode: bool,
+    dst: *mut ReProg,
+) -> Result<(), &'static str> {
     let mut dec = [0u8; 512];
-    let dlen = match decode_pattern(pat, &mut dec) {
-        Some(v) => v,
-        None => return Err("invalid regular expression"),
+    let bytes: &[u8] = if decode {
+        let dlen = match decode_pattern(pat, &mut dec) {
+            Some(v) => v,
+            None => return Err("invalid regular expression"),
+        };
+        &dec[..dlen]
+    } else {
+        if pat.len() > PAT_MAX {
+            return Err("Regular expression too big");
+        }
+        pat
     };
-    let mut p = ReParser::new(&dec[..dlen], extended, posix);
+    let mut p = ReParser::new_mode(bytes, extended, posix, grep);
     let res = p.parse_alts(false);
     if p.err {
         return Err(p.err_msg);
     }
     if p.pos < p.pat.len() || res.is_none() {
-        return Err("invalid regular expression");
+        return Err("Invalid regular expression");
     }
     let (ts, tl) = res.unwrap();
     p.prog.top_start = ts as u8;
     p.prog.top_len = tl;
     if p.prog.n_alts == 0 || tl == 0 {
-        return Err("invalid regular expression");
+        return Err("Invalid regular expression");
     }
     unsafe {
         *dst = p.prog;

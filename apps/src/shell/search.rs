@@ -1,7 +1,7 @@
 //! Read-only text and path search builtins.
 use super::{to_str, Cmd, Shell, Sink, Stdin, MAX_ARGS, PATH_MAX, SPILL_RAM};
 use super::cmds::{dir_entry_at, DirPick};
-use super::sed::{compile_re, re_match_at, ReProg};
+use super::sed::{compile_grep_re, re_match_at, ReProg};
 use crate::fs;
 use core::cell::UnsafeCell;
 
@@ -970,25 +970,89 @@ fn grep_mem(
     Ok((any, count))
 }
 
-const GREP_USAGE: &[u8] = b"usage: grep [OPTION]... PATTERN [FILE]...\n";
+const GREP_USAGE: &[u8] = b"Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\n";
 const GREP_HELP: &[u8] = b"Usage: grep [OPTION]... PATTERNS [FILE]...\nSearch for PATTERNS in each FILE.\nExample: grep -i 'hello world' menu.h main.c\nPATTERNS can contain multiple patterns separated by newlines.\n\nPattern selection and interpretation:\n  -E, --extended-regexp     PATTERNS are extended regular expressions\n  -F, --fixed-strings       PATTERNS are strings\n  -G, --basic-regexp        PATTERNS are basic regular expressions\n  -e, --regexp=PATTERNS     use PATTERNS for matching\n  -f, --file=FILE           take PATTERNS from FILE\n  -i, --ignore-case         ignore case distinctions in patterns and data\n      --no-ignore-case      do not ignore case distinctions (default)\n  -w, --word-regexp         match only whole words\n  -x, --line-regexp         match only whole lines\n  -z, --null-data           a data line ends in 0 byte, not newline\n\nMiscellaneous:\n  -s, --no-messages         suppress error messages\n  -v, --invert-match        select non-matching lines\n  -V, --version             display version information and exit\n      --help                display this help text and exit\n\nOutput control:\n  -m, --max-count=NUM       stop after NUM selected lines\n  -b, --byte-offset         print the byte offset with output lines\n  -n, --line-number         print line number with output lines\n      --line-buffered       flush output on every line\n  -H, --with-filename       print file name with output lines\n  -h, --no-filename         suppress the file name prefix on output\n      --label=LABEL         use LABEL as the standard input file name prefix\n  -o, --only-matching       show only nonempty parts of lines that match\n  -q, --quiet, --silent     suppress all normal output\n      --binary-files=TYPE   assume that binary files are TYPE;\n                            TYPE is 'binary', 'text', or 'without-match'\n  -a, --text                equivalent to --binary-files=text\n  -I                        equivalent to --binary-files=without-match\n  -d, --directories=ACTION  how to handle directories;\n                            ACTION is 'read', 'recurse', or 'skip'\n  -D, --devices=ACTION      how to handle devices, FIFOs and sockets;\n                            ACTION is 'read' or 'skip'\n  -r, --recursive           like --directories=recurse\n  -R, --dereference-recursive  likewise, but follow all symlinks\n      --include=GLOB        search only files that match GLOB (a file pattern)\n      --exclude=GLOB        skip files that match GLOB\n      --exclude-from=FILE   skip files that match any file pattern from FILE\n      --exclude-dir=GLOB    skip directories that match GLOB\n  -L, --files-without-match  print only names of FILEs with no selected lines\n  -l, --files-with-matches  print only names of FILEs with selected lines\n  -c, --count               print only a count of selected lines per FILE\n  -T, --initial-tab         make tabs line up (if needed)\n  -Z, --null                print 0 byte after FILE name\n\nContext control:\n  -B, --before-context=NUM  print NUM lines of leading context\n  -A, --after-context=NUM   print NUM lines of trailing context\n  -C, --context=NUM         print NUM lines of output context\n  -NUM                      same as --context=NUM\n      --group-separator=SEP  print SEP on line between matches with context\n      --no-group-separator  do not print separator for matches with context\n      --color[=WHEN],\n      --colour[=WHEN]       use markers to highlight the matching strings;\n                            WHEN is 'always', 'never', or 'auto'\n  -U, --binary              do not strip CR characters at EOL (MSDOS/Windows)\n\nWhen FILE is '-', read standard input.  With no FILE, read '.' if\nrecursive, '-' otherwise.  With fewer than two FILEs, assume -h.\nExit status is 0 if any line is selected, 1 otherwise;\nif any error occurs and -q is not given, the exit status is 2.\n";
 
-fn parse_grep_usize(v: &[u8]) -> Option<usize> {
+/// Context lengths accept an optional sign; a leading '+' or '-0' is fine,
+/// negative nonzero values are rejected, and huge values saturate like GNU's
+/// strtoimax conversion.
+fn parse_grep_ctx(v: &[u8]) -> Option<usize> {
     if v.is_empty() {
         return None;
     }
+    let mut i = 0usize;
+    let mut neg = false;
+    if v[0] == b'+' || v[0] == b'-' {
+        neg = v[0] == b'-';
+        i = 1;
+        if i >= v.len() {
+            return None;
+        }
+    }
     let mut n = 0usize;
-    for &c in v {
+    let mut nonzero = false;
+    while i < v.len() {
+        let c = v[i];
         if !c.is_ascii_digit() {
             return None;
         }
-        n = n.checked_mul(10)?.checked_add((c - b'0') as usize)?;
+        if c != b'0' {
+            nonzero = true;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as usize);
+        i += 1;
+    }
+    if neg {
+        if nonzero {
+            return None;
+        }
+        return Some(0);
     }
     Some(n)
 }
 
+/// `-m NUM`: GNU parses a signed integer; negative means unlimited, +N works,
+/// and overflow saturates to the largest magnitude.
+fn parse_grep_max(v: &[u8]) -> Option<Option<usize>> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if v[0] == b'+' || v[0] == b'-' {
+        neg = v[0] == b'-';
+        i = 1;
+        if i >= v.len() {
+            return None;
+        }
+    }
+    let mut n = 0usize;
+    let mut any = false;
+    while i < v.len() {
+        let c = v[i];
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        any = true;
+        n = n.saturating_mul(10).saturating_add((c - b'0') as usize);
+        i += 1;
+    }
+    if !any {
+        return None;
+    }
+    if neg {
+        if n == 0 {
+            Some(Some(0))
+        } else {
+            Some(None)
+        }
+    } else {
+        Some(Some(n))
+    }
+}
+
 fn grep_ctx_num(val: &[u8], out: &mut dyn Sink) -> Option<usize> {
-    match parse_grep_usize(val) {
+    match parse_grep_ctx(val) {
         Some(n) => Some(n),
         None => {
             out.write(b"grep: ");
@@ -997,6 +1061,34 @@ fn grep_ctx_num(val: &[u8], out: &mut dyn Sink) -> Option<usize> {
             None
         }
     }
+}
+
+/// GNU grep splits each `-e`/`--regexp` value on embedded newlines; every
+/// newline yields another pattern (including a trailing empty one).
+fn grep_add_inline_patterns<'a>(
+    val: &'a [u8],
+    pats: &mut [&'a [u8]; GREP_PATS],
+    npats: &mut usize,
+    out: &mut dyn Sink,
+) -> bool {
+    let mut st = 0usize;
+    loop {
+        let mut en = st;
+        while en < val.len() && val[en] != b'\n' {
+            en += 1;
+        }
+        if *npats >= GREP_PATS {
+            out.write(b"grep: too many patterns\n");
+            return false;
+        }
+        pats[*npats] = &val[st..en];
+        *npats += 1;
+        if en >= val.len() {
+            break;
+        }
+        st = en + 1;
+    }
+    true
 }
 
 struct GrepRun {
@@ -1600,16 +1692,16 @@ fn grep_stdin_run(
 /// ambiguous prefixes in declaration order. Keep that order here.
 const GREP_LONG_OPTS: [&[u8]; 49] = [
     b"after-context", b"basic-regexp", b"before-context", b"binary-files",
-    b"byte-offset", b"binary", b"color", b"colour", b"context", b"count",
-    b"dereference-recursive", b"devices", b"directories", b"extended-regexp",
+    b"byte-offset", b"binary", b"context", b"color", b"colour", b"count",
+    b"devices", b"directories", b"dereference-recursive", b"extended-regexp",
     b"exclude", b"exclude-from", b"exclude-dir", b"fixed-regexp", b"file",
     b"files-with-matches", b"files-without-match", b"fixed-strings",
-    b"group-separator", b"help", b"unix-byte-offsets",
-    b"ignore-case", b"include", b"initial-tab", b"invert-match", b"label",
-    b"line-buffered", b"line-number", b"line-regexp", b"max-count",
-    b"no-ignore-case", b"no-filename", b"no-group-separator", b"no-messages",
-    b"null", b"null-data", b"only-matching", b"quiet", b"recursive", b"regexp",
-    b"silent", b"text", b"version", b"with-filename", b"word-regexp",
+    b"group-separator", b"help", b"include", b"ignore-case", b"initial-tab",
+    b"invert-match", b"label", b"line-buffered", b"line-number",
+    b"line-regexp", b"max-count", b"no-ignore-case", b"no-filename",
+    b"no-group-separator", b"no-messages", b"null", b"null-data",
+    b"only-matching", b"quiet", b"recursive", b"regexp", b"silent", b"text",
+    b"unix-byte-offsets", b"version", b"with-filename", b"word-regexp",
 ];
 
 pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -1713,12 +1805,12 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         while ai < GREP_LONG_OPTS.len() {
                             let cand = GREP_LONG_OPTS[ai];
                             if cand.len() > raw_name.len() && cand.starts_with(raw_name) {
-                                /* glibc suppresses a same-value alias whose twin
-                                 * was already listed for a non-empty prefix. */
+                                /* glibc suppresses the secondary nickname for
+                                 * the fixed-regexp/fixed-strings pair (but
+                                 * lists both color spellings). */
                                 let twin_listed = raw_name.len() > 0
-                                    && ((cand == b"colour" && prefix == b"color")
-                                        || (cand == b"fixed-strings"
-                                            && prefix == b"fixed-regexp"));
+                                    && cand == b"fixed-strings"
+                                    && prefix == b"fixed-regexp";
                                 if !twin_listed {
                                     out.write(b" '--");
                                     out.write(cand);
@@ -1906,10 +1998,10 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     } else if when == b"auto" || when == b"tty" || when == b"if-tty" {
                         flags.color = 2;
                     } else {
-                        out.write(b"grep: invalid argument '");
-                        out.write(when);
-                        out.write(b"' for '--color'\n");
-                        return 2;
+                        /* GNU grep prints the help text and succeeds when the
+                           optional --color argument is not recognized. */
+                        out.write(GREP_HELP);
+                        return 0;
                     }
                 }
                 b"include" | b"exclude" | b"exclude-dir" => {
@@ -1999,13 +2091,10 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                             cmd.argv[index]
                         }
                     };
-                    if npats >= GREP_PATS {
-                        out.write(b"grep: too many patterns\n");
+                    has_pattern_source = true;
+                    if !grep_add_inline_patterns(val, &mut pats, &mut npats, out) {
                         return 2;
                     }
-                    pats[npats] = val;
-                    npats += 1;
-                    has_pattern_source = true;
                 }
                 b"max-count" => {
                     let val = match eq {
@@ -2020,8 +2109,8 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                             cmd.argv[index]
                         }
                     };
-                    match parse_grep_usize(val) {
-                        Some(n) => flags.max_count = Some(n),
+                    match parse_grep_max(val) {
+                        Some(n) => flags.max_count = n,
                         None => {
                             out.write(b"grep: invalid max count\n");
                             return 2;
@@ -2106,21 +2195,18 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                         cmd.argv[index]
                     };
                     if f == b'e' {
-                        if npats >= GREP_PATS {
-                            out.write(b"grep: too many patterns\n");
+                        has_pattern_source = true;
+                        if !grep_add_inline_patterns(val, &mut pats, &mut npats, out) {
                             return 2;
                         }
-                        pats[npats] = val;
-                        npats += 1;
-                        has_pattern_source = true;
                     } else if f == b'f' {
                         has_pattern_source = true;
                         if !grep_load_pat_source(shell, val, stdin, &mut pats, &mut npats, out) {
                             return 2;
                         }
                     } else if f == b'm' {
-                        match parse_grep_usize(val) {
-                            Some(n) => flags.max_count = Some(n),
+                        match parse_grep_max(val) {
+                            Some(n) => flags.max_count = n,
                             None => {
                                 out.write(b"grep: invalid max count\n");
                                 return 2;
@@ -2214,9 +2300,13 @@ pub(super) fn cmd_grep(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         let extended = flags.pattern_mode == 1;
         let mut i = 0usize;
         while i < npats {
-            if !pats[i].is_empty() && compile_re(pats[i], extended, false, grep_re_ptr(i)).is_err() {
-                out.write(b"grep: Invalid regular expression\n");
-                return 2;
+            if !pats[i].is_empty() {
+                if let Err(msg) = compile_grep_re(pats[i], extended, grep_re_ptr(i)) {
+                    out.write(b"grep: ");
+                    out.write(msg.as_bytes());
+                    out.write(b"\n");
+                    return 2;
+                }
             }
             i += 1;
         }
