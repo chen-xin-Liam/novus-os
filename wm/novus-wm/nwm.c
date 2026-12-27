@@ -26,6 +26,7 @@
 #include "nd_theme.h"
 #include "nd_wallpaper.h"
 #include "nd_input.h"
+#include "nd_shortcut.h"
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
@@ -3437,6 +3438,15 @@ static void route(const nd_event_t *ev) {
      * still see Esc normally. */
     if (ev->key == ND_KEY_ESC &&
         (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
+      break;
+    }
+    /* KDE Plasma style global launcher (KRunner): Alt+Space opens the start
+     * menu with its search box focused and toggles it closed on a second
+     * press. Handled before nd_demo_wants_keys() so it works even while a
+     * client text field holds the keyboard; Ctrl+Space (IME) and Alt+F4 are
+     * deliberately excluded by nd_is_launcher_shortcut(). */
+    if (modal < 0 && nd_is_launcher_shortcut(ev) &&
+        nd_demo_launcher_toggle()) {
       break;
     }
     /* Alt+Tab (Alt+Shift+Tab backwards) walks the window stack. It is the
