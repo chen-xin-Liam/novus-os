@@ -1433,6 +1433,7 @@ fn main() {
     test_shell_posix_643_seq_gnu_parity(&mut h);
     test_shell_posix_644_comm_gnu_parity(&mut h);
     test_shell_posix_645_expand_tab_stops_gnu_parity(&mut h);
+    test_shell_posix_646_fold_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6914,7 +6915,7 @@ fn test_shell_posix_492(h: &mut Harness) {
              0, "abcd\n");
     h.expect("fold.stdin_dash", "printf 'abcd\\n' | fold -w2 -", 0, "ab\ncd\n");
     h.expect("fold.missing_then_valid", "printf 'abcd\\n' > /fold4; fold -w2 /nope_fold /fold4",
-             1, "fold: /nope_fold: no such file\nab\ncd\n");
+             1, "fold: /nope_fold: No such file or directory\nab\ncd\n");
     h.expect("fold.unknown_opt", "fold -q", 1,
              "fold: invalid option -- 'q'\nTry 'fold --help' for more information.\n");
     h.expect("fold.unknown_long", "fold --bogus", 1,
@@ -6929,18 +6930,17 @@ fn test_shell_posix_492(h: &mut Harness) {
              "fold: invalid number of columns: '3 '\n");
     h.expect("fold.bad_width_overflow", "fold -w 999999999999999999999", 1,
              "fold: invalid number of columns: '999999999999999999999': Value too large for defined data type\n");
-    h.expect("fold.bad_width_cap", "fold -w 16385", 1,
-             "fold: invalid number of columns: '16385'\n");
+    h.expect("fold.width_16385", "printf 'abc\\n' | fold -w 16385", 0, "abc\n");
     h.expect("fold.missing_width", "fold -w", 1,
              "fold: option requires an argument -- 'w'\nTry 'fold --help' for more information.\n");
     h.expect("fold.missing_long_width", "fold --width", 1,
              "fold: option '--width' requires an argument\nTry 'fold --help' for more information.\n");
-    h.expect("fold.missing_file", "fold /nope_fold", 1, "fold: /nope_fold: no such file\n");
-    h.expect("fold.dir", "fold /", 1, "fold: /: is a directory\n");
+    h.expect("fold.missing_file", "fold /nope_fold", 1, "fold: /nope_fold: No such file or directory\n");
+    h.expect("fold.dir", "fold /", 1, "fold: /: Is a directory\n");
     h.expect("fold.help", "fold --help", 0,
-             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n");
+             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/fold>\nor available locally via: info '(coreutils) fold invocation'\n");
     h.expect("fold.help_prefix", "fold --h", 0,
-             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n");
+             "Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/fold>\nor available locally via: info '(coreutils) fold invocation'\n");
     h.expect("fold.version", "fold --version", 0, "fold (Novus OS nsh) 1.0\n");
 
     h.sh = Shell::new(0);
@@ -18857,5 +18857,69 @@ fn test_shell_posix_645_expand_tab_stops_gnu_parity(h: &mut Harness) {
              "unexpand: nope645: No such file or directory\n");
     h.expect("exp645.unexpand_directory", "unexpand /", 1,
              "unexpand: /: Is a directory\n");
+    h.sh = Shell::new(0);
+}
+
+/// Batch 646: GNU coreutils 8.32 `fold` parity — streaming -s/-w beyond the
+/// old 16 KiB buffer, GNU width range and obsolete -N width forms, full help,
+/// ambiguous empty long option and quoted errno diagnostics.
+fn test_shell_posix_646_fold_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("fold646.help_bytes", "fold --help | wc -c", 0, "731\n");
+    h.expect("fold646.help_tail", "fold --help | tail -n 1", 0,
+             "or available locally via: info '(coreutils) fold invocation'\n");
+    h.expect("fold646.help_translation", "fold --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("fold646.help_prefix", "fold --h | wc -c", 0, "731\n");
+
+    /* Widths above the old 16384 cap, up to GNU's SIZE_MAX-9 maximum. */
+    h.expect("fold646.width_100000", "printf 'abc\\n' | fold -w 100000", 0, "abc\n");
+    h.expect("fold646.width_4294967296", "printf 'abc\\n' | fold -w 4294967296", 0, "abc\n");
+    h.expect("fold646.width_i64max", "printf 'abc\\n' | fold -w 9223372036854775807", 0, "abc\n");
+    h.expect("fold646.width_max_ok", "printf 'abcdef\\n' | fold -w 18446744073709551606 | wc -c", 0, "7\n");
+    h.expect("fold646.width_max_plus_ok", "printf 'abcdef\\n' | fold -w +18446744073709551606 | wc -c", 0, "7\n");
+    h.expect("fold646.width_max_plus1", "fold -w 18446744073709551607", 1,
+             "fold: invalid number of columns: '18446744073709551607': Value too large for defined data type\n");
+    h.expect("fold646.width_u64max", "fold -w 18446744073709551615", 1,
+             "fold: invalid number of columns: '18446744073709551615': Value too large for defined data type\n");
+    h.expect("fold646.width_over_u64", "fold -w 18446744073709551616", 1,
+             "fold: invalid number of columns: '18446744073709551616': Value too large for defined data type\n");
+
+    /* Long lines actually wrap at widths > 16384 without a fixed line cap. */
+    h.expect("fold646.long_16385_lines", "seq 1 5000 | tr -d '\\n' | fold -w 16385 | wc -l", 0, "1\n");
+    h.expect("fold646.long_16385_bytes", "seq 1 5000 | tr -d '\\n' | fold -w 16385 | wc -c", 0, "18894\n");
+    h.expect("fold646.long_s_16385_lines", "seq 1 5000 | tr '\\n' ' ' | fold -w 16385 -s | wc -l", 0, "1\n");
+    h.expect("fold646.long_s_16385_bytes", "seq 1 5000 | tr '\\n' ' ' | fold -w 16385 -s | wc -c", 0, "23894\n");
+    h.expect("fold646.long_s_100_lines", "seq 1 5000 | tr '\\n' ' ' | fold -w 100 -s | wc -l", 0, "238\n");
+    h.expect("fold646.long_s_100_bytes", "seq 1 5000 | tr '\\n' ' ' | fold -w 100 -s | wc -c", 0, "24131\n");
+
+    /* Obsolete GNU -N width syntax. */
+    h.expect("fold646.digit_2", "printf 'abcdef\\n' | fold -2", 0, "ab\ncd\nef\n");
+    h.expect("fold646.digit_23", "printf 'abcdef\\n' | fold -23", 0, "abcdef\n");
+    h.expect("fold646.digit_suffix_invalid", "fold -1s", 1,
+             "fold: invalid number of columns: '1s'\n");
+    h.expect("fold646.digit_after_s", "printf 'a b c\\n' | fold -s3", 0, "a \nb c\n");
+    h.expect("fold646.digit_after_s_space", "printf 'abcdef\\n' | fold -s -3", 0, "abc\ndef\n");
+    h.expect("fold646.digit_after_b", "printf 'abcdef\\n' | fold -b2", 0, "ab\ncd\nef\n");
+    h.expect("fold646.digit_zero", "fold -0", 1,
+             "fold: invalid number of columns: '0': Numerical result out of range\n");
+    h.expect("fold646.digit_last_wins", "printf 'abcdef\\n' | fold -w2 -3", 0, "abc\ndef\n");
+    h.expect("fold646.digit_before_w", "printf 'abcdef\\n' | fold -3 -w2", 0, "ab\ncd\nef\n");
+
+    /* Empty long-option name is ambiguous in GNU getopt. */
+    h.expect("fold646.ambiguous_empty", "fold --=x", 1,
+             "fold: option '--=x' is ambiguous; possibilities: '--bytes' '--spaces' '--width' '--help' '--version'\nTry 'fold --help' for more information.\n");
+
+    /* GNU quotef() filename diagnostics. */
+    h.expect("fold646.errno_space", "fold 'a b'", 1,
+             "fold: 'a b': No such file or directory\n");
+    h.expect("fold646.errno_colon", "fold 'a:b'", 1,
+             "fold: 'a:b': No such file or directory\n");
+
+    /* Blank/tab wrapping with -s after over-wide tabs. */
+    h.expect("fold646.s_two_tabs", "printf '\\t\\tb\\n' | fold -w 4 -s", 0,
+             "\t\n\t\nb\n");
+    h.expect("fold646.s_cr_replay", "printf 'a b\\rcdef\\n' | fold -w 3 -s", 0,
+             "a \nb\rcde\nf\n");
     h.sh = Shell::new(0);
 }

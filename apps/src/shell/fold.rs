@@ -11,15 +11,23 @@
 //! file starts. Long options accept unique prefixes and `--help`/`--version`
 //! bypass input processing.
 
+use super::cut::put_filename;
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
+use core::cell::UnsafeCell;
 
 const FOLD_TRY: &[u8] = b"Try 'fold --help' for more information.\n";
-const FOLD_HELP_USAGE: &[u8] = b"Usage: fold [OPTION]... [FILE]...\n";
-/// The segment buffer bounds a single output line. Widths larger than this
-/// cannot be wrapped without growing unreachable memory, so they are refused
-/// explicitly instead of silently wrapping at a different width.
-const SEG_MAX: usize = 16384;
+const FOLD_HELP: &[u8] = b"Usage: fold [OPTION]... [FILE]...\nWrap input lines in each FILE, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -b, --bytes         count bytes rather than columns\n  -s, --spaces        break at spaces\n  -w, --width=WIDTH   use WIDTH columns instead of 80\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/fold>\nor available locally via: info '(coreutils) fold invocation'\n";
+
+/// GNU accepts widths up to SIZE_MAX - TAB_WIDTH - 1 (`xdectoumax`).
+const MAX_WIDTH: u64 = u64::MAX - 9;
+/// GNU's `fold -s` keeps bytes after the last blank in a growable heap
+/// buffer.  This no-heap implementation uses a static tail arena instead;
+/// bytes before/through the last blank stream out immediately.
+const TAIL_CAP: usize = 256 * 1024;
+struct FoldTail(UnsafeCell<[u8; TAIL_CAP]>);
+unsafe impl Sync for FoldTail {}
+static FOLD_TAIL: FoldTail = FoldTail(UnsafeCell::new([0u8; TAIL_CAP]));
 
 /// GNU long options, in table order.  Unique prefixes are accepted.
 const LONG_OPTS: [&[u8]; 5] = [b"bytes", b"spaces", b"width", b"help", b"version"];
@@ -47,10 +55,12 @@ struct Folder<'a> {
     width: u64,
     byte_mode: bool,
     break_spaces: bool,
-    buf: &'a mut [u8],
-    len: usize,
+    tail: &'a mut [u8],
+    tail_len: usize,
     col: u64,
-    last_blank: Option<usize>,
+    has_line: bool,
+    have_blank: bool,
+    too_long: bool,
 }
 
 fn puts(out: &mut dyn Sink, s: &str) {
@@ -66,7 +76,7 @@ fn advance(col: u64, b: u8, byte_mode: bool) -> u64 {
         return col.saturating_add(1);
     }
     match b {
-        b'\t' => (col / 8 + 1) * 8,
+        b'\t' => (col / 8).saturating_add(1).saturating_mul(8),
         b'\x08' => col.saturating_sub(1),
         b'\r' => 0,
         _ => col.saturating_add(1),
@@ -74,98 +84,107 @@ fn advance(col: u64, b: u8, byte_mode: bool) -> u64 {
 }
 
 impl<'a> Folder<'a> {
-    fn recompute(&mut self) {
+    fn reset_line(&mut self) {
         self.col = 0;
-        self.last_blank = None;
-        let mut k = 0usize;
-        while k < self.len {
-            let b = self.buf[k];
-            if b == b' ' || b == b'\t' {
-                self.last_blank = Some(k);
-            }
-            self.col = advance(self.col, b, self.byte_mode);
-            k += 1;
+        self.has_line = false;
+        self.have_blank = false;
+        self.tail_len = 0;
+    }
+
+    fn flush_tail(&mut self, out: &mut dyn Sink) {
+        if self.tail_len > 0 {
+            putb(out, &self.tail[..self.tail_len]);
+            self.tail_len = 0;
         }
     }
 
-    fn emit_line(&mut self, out: &mut dyn Sink, newline: bool) {
-        if self.len > 0 {
-            putb(out, &self.buf[..self.len]);
+    fn append_fits(&mut self, out: &mut dyn Sink, b: u8) {
+        if self.break_spaces && (b == b' ' || b == b'\t') {
+            self.flush_tail(out);
+            out.write(&[b]);
+            self.have_blank = true;
+        } else if self.break_spaces && self.have_blank {
+            if self.tail_len >= self.tail.len() {
+                self.too_long = true;
+                return;
+            }
+            self.tail[self.tail_len] = b;
+            self.tail_len += 1;
+        } else {
+            out.write(&[b]);
         }
-        if newline {
-            out.write(b"\n");
+    }
+
+    /// GNU break-at-last-blank: emit the newline marking the break, then
+    /// replay the buffered bytes after that blank on the new line.  The
+    /// buffered bytes contain no blanks, so they can stream out immediately.
+    fn replay_tail(&mut self, out: &mut dyn Sink) {
+        let n = self.tail_len;
+        let mut col = 0u64;
+        let mut k = 0usize;
+        while k < n {
+            col = advance(col, self.tail[k], self.byte_mode);
+            k += 1;
         }
-        self.len = 0;
-        self.col = 0;
-        self.last_blank = None;
+        if n > 0 {
+            putb(out, &self.tail[..n]);
+        }
+        self.tail_len = 0;
+        self.col = col;
+        self.has_line = n > 0;
+        self.have_blank = false;
     }
 
     /// Finish one input stream.  Like GNU fold, a partial trailing line is
     /// emitted without adding a newline and without carrying bytes into the
     /// next file.
     fn finish_stream(&mut self, out: &mut dyn Sink) {
-        if self.len > 0 {
-            self.emit_line(out, false);
-        }
+        self.flush_tail(out);
+        self.reset_line();
     }
 
     fn feed_byte(&mut self, out: &mut dyn Sink, b: u8) {
         if b == b'\n' {
-            self.emit_line(out, true);
+            self.flush_tail(out);
+            out.write(b"\n");
+            self.reset_line();
             return;
         }
-        let mut guard = 0usize;
         loop {
-            if self.len > 0 {
-                let next = advance(self.col, b, self.byte_mode);
-                if next > self.width {
-                    if self.break_spaces {
-                        if let Some(lb) = self.last_blank {
-                            putb(out, &self.buf[..=lb]);
-                            out.write(b"\n");
-                            let rem = self.len - (lb + 1);
-                            let mut k = 0usize;
-                            while k < rem {
-                                self.buf[k] = self.buf[lb + 1 + k];
-                                k += 1;
-                            }
-                            self.len = rem;
-                            self.recompute();
-                            guard += 1;
-                            if guard < 4 {
-                                continue;
-                            }
-                            self.emit_line(out, true);
-                            continue;
-                        }
-                    }
-                    self.emit_line(out, true);
-                    guard += 1;
-                    if guard >= 4 {
-                        /* Defensive: column arithmetic above should always
-                         * make progress; never spin forever. */
-                        self.buf[0] = b;
-                        self.len = 1;
-                        self.emit_line(out, true);
-                        return;
-                    }
+            let next = advance(self.col, b, self.byte_mode);
+            if next > self.width {
+                if self.break_spaces && self.have_blank {
+                    out.write(b"\n");
+                    self.replay_tail(out);
                     continue;
                 }
+                if self.has_line {
+                    out.write(b"\n");
+                    self.reset_line();
+                    continue;
+                }
+                /* GNU appends a single over-wide character (e.g. a tab from
+                   column 0 with width < 8) instead of looping forever. */
+                self.col = next;
+                self.has_line = true;
+                self.append_fits(out, b);
+                return;
             }
-            self.buf[self.len] = b;
-            if b == b' ' || b == b'\t' {
-                self.last_blank = Some(self.len);
-            }
-            self.len += 1;
-            self.col = advance(self.col, b, self.byte_mode);
+            self.col = next;
+            self.has_line = true;
+            self.append_fits(out, b);
             return;
         }
     }
 
-    fn feed(&mut self, out: &mut dyn Sink, data: &[u8]) {
+    fn feed(&mut self, out: &mut dyn Sink, data: &[u8]) -> bool {
         for &b in data.iter() {
+            if self.too_long {
+                return false;
+            }
             self.feed_byte(out, b);
         }
+        !self.too_long
     }
 }
 
@@ -180,7 +199,11 @@ fn fold_read(folder: &mut Folder<'_>, fd: u64, out: &mut dyn Sink) -> i32 {
         if r == 0 {
             return 0;
         }
-        folder.feed(out, &buf[..r as usize]);
+        if !folder.feed(out, &buf[..r as usize]) {
+            folder.reset_line();
+            puts(out, "fold: line too long (limit 262144 bytes)\n");
+            return 1;
+        }
     }
 }
 
@@ -191,7 +214,11 @@ fn fold_stdin(stdin: &mut Stdin, folder: &mut Folder<'_>, out: &mut dyn Sink) ->
         if n == 0 {
             return 0;
         }
-        folder.feed(out, &buf[..n]);
+        if !folder.feed(out, &buf[..n]) {
+            folder.reset_line();
+            puts(out, "fold: line too long (limit 262144 bytes)\n");
+            return 1;
+        }
     }
 }
 
@@ -204,7 +231,7 @@ enum WidthErr {
 /// Parse a `--width`/`-w` argument like GNU's xstrtoumax call: leading ASCII
 /// whitespace and one optional `+` are accepted; trailing text, a sign or an
 /// empty value is invalid.  Zero reports the ERANGE diagnostic, while values
-/// beyond u64 print the overflow diagnostic.
+/// beyond SIZE_MAX - 9 print the overflow diagnostic.
 fn parse_width(s: &[u8]) -> Result<u64, WidthErr> {
     let mut i = 0usize;
     while i < s.len() && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n'
@@ -227,7 +254,7 @@ fn parse_width(s: &[u8]) -> Result<u64, WidthErr> {
         }
         if !overflow {
             v = v * 10 + (b - b'0') as u128;
-            if v > u64::MAX as u128 {
+            if v > MAX_WIDTH as u128 {
                 overflow = true;
             }
         }
@@ -238,9 +265,6 @@ fn parse_width(s: &[u8]) -> Result<u64, WidthErr> {
     }
     if v == 0 {
         return Err(WidthErr::Range);
-    }
-    if v > SEG_MAX as u128 {
-        return Err(WidthErr::Invalid);
     }
     Ok(v as u64)
 }
@@ -254,6 +278,14 @@ fn bad_width(out: &mut dyn Sink, val: &[u8], err: WidthErr) {
         WidthErr::Overflow => puts(out, ": Value too large for defined data type"),
         WidthErr::Invalid => {}
     }
+    puts(out, "\n");
+}
+
+fn fold_file_error(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "fold: ");
+    put_filename(out, name);
+    puts(out, ": ");
+    puts(out, msg);
     puts(out, "\n");
 }
 
@@ -298,6 +330,13 @@ pub(super) fn cmd_fold(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
+            if name.is_empty() {
+                puts(out, "fold: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--bytes' '--spaces' '--width' '--help' '--version'\n");
+                out.write(FOLD_TRY);
+                return 1;
+            }
             let canon = match resolve_long(name) {
                 Some(c) => c,
                 None => {
@@ -382,6 +421,20 @@ pub(super) fn cmd_fold(
                         }
                         j = a.len();
                     }
+                    b'0'..=b'9' => {
+                        /* Obsolete GNU form: -N means -wN, but any suffix
+                           after the digit is part of the width argument
+                           (e.g. -23 -> width 23, -1s -> invalid '1s'). */
+                        let val = &a[j..];
+                        match parse_width(val) {
+                            Ok(v) => width = v,
+                            Err(e) => {
+                                bad_width(out, val, e);
+                                return 1;
+                            }
+                        }
+                        j = a.len();
+                    }
                     _ => {
                         puts(out, "fold: invalid option -- '");
                         out.write(&[ch]);
@@ -404,15 +457,7 @@ pub(super) fn cmd_fold(
     }
 
     if help {
-        out.write(FOLD_HELP_USAGE);
-        puts(out, "Wrap input lines in each FILE, writing to standard output.\n\n");
-        puts(out, "With no FILE, or when FILE is -, read standard input.\n\n");
-        puts(out, "Mandatory arguments to long options are mandatory for short options too.\n");
-        puts(out, "  -b, --bytes         count bytes rather than columns\n");
-        puts(out, "  -s, --spaces        break at spaces\n");
-        puts(out, "  -w, --width=WIDTH   use WIDTH columns instead of 80\n");
-        puts(out, "      --help     display this help and exit\n");
-        puts(out, "      --version  output version information and exit\n");
+        out.write(FOLD_HELP);
         return 0;
     }
     if version {
@@ -420,15 +465,17 @@ pub(super) fn cmd_fold(
         return 0;
     }
 
-    let mut seg = [0u8; SEG_MAX];
+    let tail = unsafe { &mut *FOLD_TAIL.0.get() };
     let mut folder = Folder {
         width,
         byte_mode,
         break_spaces,
-        buf: &mut seg,
-        len: 0,
+        tail,
+        tail_len: 0,
         col: 0,
-        last_blank: None,
+        has_line: false,
+        have_blank: false,
+        too_long: false,
     };
     if nfiles == 0 {
         let rc = fold_stdin(stdin, &mut folder, out);
@@ -461,17 +508,13 @@ pub(super) fn cmd_fold(
         let ap = to_str(&abs[..n]);
         match fs::stat(ap) {
             Some(st) if st.mode == fs::MODE_DIR => {
-                puts(out, "fold: ");
-                putb(out, a);
-                puts(out, ": is a directory\n");
+                fold_file_error(out, a, "Is a directory");
                 status = 1;
                 k += 1;
                 continue;
             }
             None => {
-                puts(out, "fold: ");
-                putb(out, a);
-                puts(out, ": no such file\n");
+                fold_file_error(out, a, "No such file or directory");
                 status = 1;
                 k += 1;
                 continue;
@@ -481,9 +524,7 @@ pub(super) fn cmd_fold(
         let fd = match fs::open(ap, false) {
             Some(f) => f,
             None => {
-                puts(out, "fold: ");
-                putb(out, a);
-                puts(out, ": no such file\n");
+                fold_file_error(out, a, "No such file or directory");
                 status = 1;
                 k += 1;
                 continue;

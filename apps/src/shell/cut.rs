@@ -177,7 +177,7 @@ pub(super) fn quote_to(out: &mut dyn Sink, b: &[u8]) {
 /// name contains shell syntax (and the colon style also quotes ':'), and use
 /// the compact double-quoted form when an apostrophe is the only reason to
 /// quote and every byte is C/shell compatible.
-fn put_filename(out: &mut dyn Sink, name: &[u8]) {
+pub(super) fn put_filename(out: &mut dyn Sink, name: &[u8]) {
     let mut force = name.is_empty();
     let mut all_compat = true;
     let mut has_squote = false;
