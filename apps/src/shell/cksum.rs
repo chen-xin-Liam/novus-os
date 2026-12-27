@@ -6,11 +6,23 @@
 //! least-significant first, final complement) and streams input in
 //! `fs::IO_MAX` chunks so files of any size work without a heap.
 
+use super::csplit::{errno_text, input_operand_path};
+use super::cut::put_filename;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{SVC_EACCES, SVC_EIO, SVC_EISDIR, SVC_ENOENT};
 
-const CKSUM_HELP: &str =
-    "Usage: cksum [FILE]...\n  or:  cksum [OPTION]\nPrint CRC checksum and byte counts of each FILE.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const CKSUM_HELP: &[u8] = br#"Usage: cksum [FILE]...
+  or:  cksum [OPTION]
+Print CRC checksum and byte counts of each FILE.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Full documentation <https://www.gnu.org/software/coreutils/cksum>
+or available locally via: info '(coreutils) cksum invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -90,7 +102,7 @@ fn report(out: &mut dyn Sink, crc: u32, len: u64, name: Option<&[u8]>) {
 
 fn diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
     puts(out, "cksum: ");
-    putb(out, name);
+    put_filename(out, name);
     puts(out, ": ");
     puts(out, msg);
     puts(out, "\n");
@@ -115,19 +127,21 @@ fn hash_stdin(stdin: &mut Stdin, table: &[u32; 256], out: &mut dyn Sink, named: 
 
 fn hash_file(shell: &Shell, name: &[u8], table: &[u32; 256], out: &mut dyn Sink) -> bool {
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(name, &mut abs);
-    if n == 0 {
-        diag(out, name, "No such file or directory");
-        return false;
-    }
+    let n = match input_operand_path(shell, name, &mut abs) {
+        Ok(n) => n,
+        Err(code) => {
+            diag(out, name, errno_text(code));
+            return false;
+        }
+    };
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         None => {
-            diag(out, name, "No such file or directory");
+            diag(out, name, errno_text(SVC_ENOENT));
             return false;
         }
         Some(st) if st.mode == fs::MODE_DIR => {
-            diag(out, name, "Is a directory");
+            diag(out, name, errno_text(SVC_EISDIR));
             return false;
         }
         Some(_) => {}
@@ -135,7 +149,7 @@ fn hash_file(shell: &Shell, name: &[u8], table: &[u32; 256], out: &mut dyn Sink)
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            diag(out, name, "Permission denied");
+            diag(out, name, errno_text(SVC_EACCES));
             return false;
         }
     };
@@ -146,7 +160,7 @@ fn hash_file(shell: &Shell, name: &[u8], table: &[u32; 256], out: &mut dyn Sink)
     loop {
         let r = fs::read(fd, &mut buf);
         if r < 0 {
-            diag(out, name, "read error");
+            diag(out, name, errno_text(SVC_EIO));
             ok = false;
             break;
         }
@@ -182,38 +196,44 @@ pub(super) fn cmd_cksum(
             continue;
         }
         if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let body = &a[2..];
-            let mut eq = None;
-            let mut k = 0usize;
-            while k < body.len() {
-                if body[k] == b'=' {
-                    eq = Some(k);
-                    break;
-                }
-                k += 1;
+            let rest = &a[2..];
+            let (key, has_eq) = match rest.iter().position(|&c| c == b'=') {
+                Some(k) => (&rest[..k], true),
+                None => (rest, false),
+            };
+            let mut matched: Option<(&[u8], &str)> = None;
+            let mut matches = 0usize;
+            if b"help".starts_with(key) {
+                matched = Some((b"help", "help"));
+                matches += 1;
             }
-            let key = match eq { Some(k) => &body[..k], None => body };
-            let mut found: Option<&[u8]> = None;
-            if b"help".starts_with(key) && !key.is_empty() { found = Some(b"help"); }
-            if b"version".starts_with(key) && !key.is_empty() {
-                if found.is_some() { found = None; } else { found = Some(b"version"); }
+            if b"version".starts_with(key) {
+                matched = Some((b"version", "version"));
+                matches += 1;
             }
-            if found.is_none() {
-                puts(out, "cksum: unrecognized option '--");
-                putb(out, body);
-                puts(out, "'\n");
+            if matches > 1 {
+                puts(out, "cksum: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--help' '--version'\n");
                 puts(out, "Try 'cksum --help' for more information.\n");
                 return 1;
             }
-            if eq.is_some() {
+            let Some((canon, name)) = matched else {
+                puts(out, "cksum: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                puts(out, "Try 'cksum --help' for more information.\n");
+                return 1;
+            };
+            if has_eq {
                 puts(out, "cksum: option '--");
-                putb(out, found.unwrap());
+                puts(out, name);
                 puts(out, "' doesn't allow an argument\n");
                 puts(out, "Try 'cksum --help' for more information.\n");
                 return 1;
             }
-            if found == Some(b"help") {
-                puts(out, CKSUM_HELP);
+            if canon == b"help" {
+                out.write(CKSUM_HELP);
                 return 0;
             }
             puts(out, "cksum (Novus OS nsh) 1.0\n");
