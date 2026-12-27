@@ -50,3 +50,30 @@ jobs:
           name: novus-live_${{ github.sha }}
           path: out/novus-live_*.iso
           retention-days: 90
+
+  # ARM64 port baseline: the shared UEFI surface plus the portable
+  # driver/UI subset must keep compiling for AArch64, and the ARM64 UEFI
+  # application must stay a valid PE32+ / ARM64 EFI image.
+  build-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ARM64 toolchain
+        run: |
+          sudo apt update
+          sudo apt install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+
+      - name: ARM64 portability gate
+        run: make check-portability
+
+      - name: Upload ARM64 image
+        uses: actions/upload-artifact@v4
+        with:
+          name: novus-arm64-efi_${{ github.sha }}
+          path: build/arm64/NOVUS-ARM64.EFI
+          retention-days: 90

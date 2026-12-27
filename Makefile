@@ -908,6 +908,24 @@ clean:
 	rm -rf build out esp
 
 # ---------------------------------------------------------------------------
+# ARM64 port baseline
+# ---------------------------------------------------------------------------
+# The ARM64 port is a work in progress: the UEFI surface and the portable
+# driver/UI subset already build for AArch64, while the kernel core is still
+# x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' produces the ARM64
+# UEFI application and 'check-portability' guards the portable subset.
+ARM64_OUT := build/arm64
+
+.PHONY: arm64-efi check-portability
+
+arm64-efi:
+	@mkdir -p $(ARM64_OUT)
+	bash scripts/arm64-portability.sh
+
+check-portability:
+	bash scripts/arm64-portability.sh
+
+# ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)
 # ---------------------------------------------------------------------------
 # Included last, after every kernel rule: make takes the first target it
