@@ -66,7 +66,8 @@ ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
-          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary,$(MAKECMDGOALS)),)
+          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
+          arm64-efi check-portability,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
