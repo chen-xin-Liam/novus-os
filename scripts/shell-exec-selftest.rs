@@ -1436,6 +1436,7 @@ fn main() {
     test_shell_posix_646_fold_gnu_parity(&mut h);
     test_shell_posix_647_paste_gnu_parity(&mut h);
     test_shell_posix_648_pr_gnu_parity(&mut h);
+    test_shell_posix_649_shuf_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12704,7 +12705,7 @@ fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {
     h.expect_out("shuf617.stdin_no_nl", "printf 'x\\ny' | shuf | sort | tr '\\n' ' '; echo rc=$?",
         "x y rc=0\n");
     h.expect_out("shuf617.seed_exact", &format!("{}shuf --random-source=/tmp/s617/seed -e a b c d | tr '\\n' ' '", ssetup),
-        "a b d c ");
+        "b a c d ");
     h.expect_out("shuf617.seed_repeatable", &format!("{}shuf --random-source=/tmp/s617/seed -e a b c d >/tmp/s617/o1; shuf --random-source=/tmp/s617/seed -e a b c d >/tmp/s617/o2; cmp /tmp/s617/o1 /tmp/s617/o2; echo rc=$?", ssetup),
         "rc=0\n");
     h.expect_out("shuf617.repeat_count", "shuf -r -n 3 -e only | wc -l",
@@ -19015,5 +19016,112 @@ fn test_shell_posix_648_pr_gnu_parity(h: &mut Harness) {
     h.expect("pr648.merge_shared_stdin_once", "printf '1\\n2\\n3\\n' | pr -t -m - - | xxd -p", 0, "310909090920202020320a3309090909202020200a\n");
     h.expect("pr648.hidden_balance_short", "seq 5 | pr -t -b -2 | xxd -p", 0, "310909090920202020340a320909090920202020350a330a\n");
     h.expect("pr648.merge_number_empty_first", "rm -rf /tmp/t648q; mkdir -p /tmp/t648q; cd /tmp/t648q; : > e; printf '1\\n2\\n3\\n' > b; pr -t -m -n:2 e b | xxd -p | tr -d '\\n'", 0, "20313a09090909202020202020310a20323a09090909202020202020320a20333a09090909202020202020330a");
+    h.sh = Shell::new(0);
+}
+
+/// Round 649: GNU shuf 8.32 parity -- full help, -o/--output, -r/--repeat
+/// with -n, repeated -n minimum and overflow handling, GNU range parsing and
+/// diagnostics, random-source byte stream EOF handling, and the exact
+/// randint_genmax/forward-Fisher-Yates permutation for a fixed seed.
+fn test_shell_posix_649_shuf_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("shuf649.setup",
+        "rm -rf /tmp/t649; mkdir -p /tmp/t649 /tmp/t649/dir; cd /tmp/t649; printf 'a\\nb\\nc\\nd\\n' > f; printf 'abcdef' > seed; printf 'A' > one; : > empty; printf 'OLD' > existing; echo ok",
+        0, "ok\n");
+    h.expect("shuf649.help_bytes", "shuf --help | wc -c", 0, "1101\n");
+    h.expect("shuf649.help_tail", "shuf --help | tail -n 1", 0,
+        "or available locally via: info '(coreutils) shuf invocation'\n");
+    h.expect("shuf649.help_output", "shuf --help | grep -c -- '--output=FILE'", 0, "1\n");
+    h.expect("shuf649.help_repeat", "shuf --help | grep -c -- '--repeat'", 0, "1\n");
+    h.expect("shuf649.seed_echo", "shuf --random-source=/tmp/t649/seed -e a b c d | tr '\\n' ' '", 0,
+        "b a c d ");
+    h.expect("shuf649.seed_range", "shuf --random-source=/tmp/t649/seed -i 1-5 | tr '\\n' ' '", 0,
+        "3 5 4 2 1 ");
+    h.expect("shuf649.seed_head", "shuf --random-source=/tmp/t649/seed -n 2 /tmp/t649/f | tr '\\n' ' '", 0,
+        "b a ");
+    h.expect("shuf649.seed_range_head", "shuf --random-source=/tmp/t649/seed -i 1-5 -n 2 | tr '\\n' ' '", 0,
+        "3 5 ");
+    h.expect("shuf649.seed_min_head", "shuf -n 3 -n 1 --random-source=/tmp/t649/seed /tmp/t649/f | tr '\\n' ' '", 0,
+        "b ");
+    h.expect("shuf649.count_plus", "shuf -n +2 --random-source=/tmp/t649/seed /tmp/t649/f | tr '\\n' ' '", 0,
+        "b a ");
+    h.expect("shuf649.count_space", "shuf -n ' 2' --random-source=/tmp/t649/seed /tmp/t649/f | tr '\\n' ' '", 0,
+        "b a ");
+    h.expect("shuf649.count_overflow_ignored", "shuf -n 999999999999999999999999999999 --random-source=/tmp/t649/seed /tmp/t649/f | tr '\\n' ' '", 0,
+        "b a c d ");
+    h.expect("shuf649.count_bad", "shuf -n -1 /tmp/t649/f; echo rc=$?", 0,
+        "shuf: invalid line count: '-1'\nrc=1\n");
+    h.expect("shuf649.one_byte_seed", "shuf --random-source=/tmp/t649/one -e a b c d | tr '\\n' ' '", 0,
+        "b c d a ");
+    h.expect("shuf649.one_byte_repeat", "shuf -r -n 1 --random-source=/tmp/t649/one -e a b | tr '\\n' ' '", 0,
+        "b ");
+    h.expect("shuf649.repeat_seed", "shuf -r -n 5 --random-source=/tmp/t649/seed -e a b | tr '\\n' ' '", 0,
+        "b a a a a ");
+    h.expect("shuf649.repeat_range_seed", "shuf -r -n 5 --random-source=/tmp/t649/seed -i 1-3 | tr '\\n' ' '", 0,
+        "2 3 2 1 2 ");
+    h.expect("shuf649.repeat_range_large", "shuf -r -n 2 --random-source=/tmp/t649/seed -i 100-1000000 | tr '\\n' ' '", 0,
+        "382873 419017 ");
+    h.expect("shuf649.repeat_range_eof", "shuf -r -n 3 --random-source=/tmp/t649/seed -i 100-1000000 2>&1; echo rc=$?", 0,
+        "382873\n419017\nshuf: '/tmp/t649/seed': end of file\nrc=1\n");
+    h.expect("shuf649.range_partial_5000", "shuf --random-source=/tmp/t649/seed -i 1-5000 -n 3 | tr '\\n' ' '", 0,
+        "4931 2647 4700 ");
+    h.expect("shuf649.zero_seed", "shuf --random-source=/tmp/t649/seed -z -e a b | xxd -p", 0, "62006100\n");
+    h.expect("shuf649.range_zero_count", "shuf -i 3-2; echo rc=$?", 0, "rc=0\n");
+    h.expect("shuf649.range_zero_count_seed_missing", "shuf --random-source=nope -i 3-2; echo rc=$?", 0, "rc=0\n");
+    h.expect("shuf649.range_single_empty_seed", "shuf --random-source=/tmp/t649/empty -i 0-0", 0, "0\n");
+    h.expect("shuf649.seed_missing", "shuf --random-source=nope -e a b; echo rc=$?", 0,
+        "shuf: nope: No such file or directory\nrc=1\n");
+    h.expect("shuf649.seed_empty_eof", "shuf --random-source=/tmp/t649/empty -e a b; echo rc=$?", 0,
+        "shuf: '/tmp/t649/empty': end of file\nrc=1\n");
+    h.expect("shuf649.seed_quote_space", "shuf --random-source='a b' -e a b; echo rc=$?", 0,
+        "shuf: 'a b': No such file or directory\nrc=1\n");
+    h.expect("shuf649.range_bad", "shuf -i 5-2; echo rc=$?", 0,
+        "shuf: invalid input range: '5-2'\nrc=1\n");
+    h.expect("shuf649.range_bad_empty_hi", "shuf -i 1-; echo rc=$?", 0,
+        "shuf: invalid input range: ''\nrc=1\n");
+    h.expect("shuf649.range_bad_second_dash", "shuf -i 1-2-3; echo rc=$?", 0,
+        "shuf: invalid input range: '2-3'\nrc=1\n");
+    h.expect("shuf649.range_overflow", "shuf -i 1-18446744073709551616; echo rc=$?", 0,
+        "shuf: invalid input range: '18446744073709551616': Value too large for defined data type\nrc=1\n");
+    h.expect("shuf649.multiple_range", "shuf -i 1-3 -i 1-3; echo rc=$?", 0,
+        "shuf: multiple -i options specified\nrc=1\n");
+    h.expect("shuf649.long_range_missing_after_range", "shuf -i 1-3 --input-range; echo rc=$?", 0,
+        "shuf: option '--input-range' requires an argument\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect("shuf649.combine_echo_range", "shuf -e -i 1-3; echo rc=$?", 0,
+        "shuf: cannot combine -e and -i options\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect("shuf649.extra_range_operand", "shuf -i 1-3 /tmp/t649/f; echo rc=$?", 0,
+        "shuf: extra operand '/tmp/t649/f'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect("shuf649.extra_file_operand", "shuf /tmp/t649/f /tmp/t649/seed; echo rc=$?", 0,
+        "shuf: extra operand '/tmp/t649/seed'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect("shuf649.repeat_empty", "shuf -r -n 1 -e; echo rc=$?", 0,
+        "shuf: no lines to repeat\nrc=1\n");
+    h.expect("shuf649.repeat_empty_range", "shuf -r -n 1 -i 3-2; echo rc=$?", 0,
+        "shuf: no lines to repeat\nrc=1\n");
+    h.expect("shuf649.repeat_zero_missing_seed", "shuf -r -n 0 --random-source=nope -e a; echo rc=$?", 0,
+        "shuf: nope: No such file or directory\nrc=1\n");
+    h.expect("shuf649.output_file", "shuf --random-source=/tmp/t649/seed -o /tmp/t649/out -e a b c d; echo rc=$?; cat /tmp/t649/out",
+        0, "rc=0\nb\na\nc\nd\n");
+    h.expect("shuf649.output_attached", "shuf --random-source=/tmp/t649/seed -o/tmp/t649/out2 -i 1-5 | wc -c; cat /tmp/t649/out2 | tr '\\n' ' '",
+        0, "0\n3 5 4 2 1 ");
+    h.expect("shuf649.output_long", "shuf --random-source=/tmp/t649/seed --output=/tmp/t649/out3 -e a b; cat /tmp/t649/out3",
+        0, "b\na\n");
+    h.expect("shuf649.output_truncate", "shuf --random-source=/tmp/t649/seed -o /tmp/t649/existing -e a b; cat /tmp/t649/existing",
+        0, "b\na\n");
+    h.expect("shuf649.output_repeat_same", "shuf --random-source=/tmp/t649/seed -o /tmp/t649/out4 -o /tmp/t649/out4 -e a b; cat /tmp/t649/out4",
+        0, "b\na\n");
+    h.expect("shuf649.output_multiple", "shuf -o /tmp/t649/o1 -o /tmp/t649/o2 -e a; echo rc=$?", 0,
+        "shuf: multiple output files specified\nrc=1\n");
+    h.expect("shuf649.output_dir", "shuf -o /tmp/t649/dir -e a; echo rc=$?", 0,
+        "shuf: /tmp/t649/dir: Is a directory\nrc=1\n");
+    h.expect("shuf649.output_missing_parent", "shuf -o /tmp/t649/no/x -e a; echo rc=$?", 0,
+        "shuf: /tmp/t649/no/x: No such file or directory\nrc=1\n");
+    h.expect("shuf649.output_empty", "shuf -o '' -e a; echo rc=$?", 0,
+        "shuf: '': No such file or directory\nrc=1\n");
+    h.expect("shuf649.head_zero_skips_file", "shuf -n 0 /tmp/t649/nope; echo rc=$?", 0, "rc=0\n");
+    h.expect("shuf649.head_zero_output", "shuf -n 0 -o /tmp/t649/outn0 -e a b; echo rc=$?; wc -c </tmp/t649/outn0",
+        0, "rc=0\n0\n");
+    h.expect("shuf649.echo_empty_seed_missing", "shuf --random-source=nope -e; echo rc=$?", 0, "rc=0\n");
+    h.expect("shuf649.output_missing_arg", "shuf --output; echo rc=$?", 0,
+        "shuf: option '--output' requires an argument\nTry 'shuf --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
