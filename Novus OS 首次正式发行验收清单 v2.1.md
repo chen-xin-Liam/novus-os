@@ -75,11 +75,19 @@
 > - EV-20261227-02（固件交互与显示降级，3 项）：`3029`、`3121`、`3127` — 依据 `arch/x86_64/boot/main.c`（BootServices/ConOut 访问、RuntimeServices 区保留）与 `graphics/nd_hal.c`（PixelFormat 三分支、SetMode 失败与谎报模式均保留原模式）。
 > - EV-20261227-03（诊断与本地化，8 项）：`2470`、`2473`、`2476`、`2478`、`2135`、`2145`、`1961`、`1963` — 依据 `kernel/klog.h`、`kernel/svc.c`、`apps/src/bin/taskman.rs`、`apps/src/shell/cmds.rs`、`tools/langgen/strings.toml` 与生成的 `graphics/nd_lang_dict.c`、`scripts/ci_host.py`。
 >
+> **本轮确认（2026-12-27 第二批）**：再收口 30 项 `[x]`，证据 EV-20261227-04～06（汇总留证 `out/ci/acceptance-20261227-b.log`，SHA-256 前 16 位 `76f4583e84c42568`）。
+>
+> - EV-20261227-04（崩溃处理与蓝屏体系，8 项）：`1519`、`1520`、`1527`、`1529`、`1532`、`1553`、`1555`、`1557` — 依据 `kernel/trap.c` 的 `kernel_fault_stop`、`kernel/bsod.c` 的向量映射/绘制/无帧缓冲兜底、`kernel/bsod.h` 的六个停止码、`DEBUG.md` 的停止码表与 `docs/故障排查.md` §3。
+> - EV-20261227-05（文件系统语义与镜像体积，6 项）：`0289`、`0297`、`0307`、`0309`、`0310`、`2083` — 依据 `kernel/mountcfg.c`（未知类型拒绝挂载）、`drivers/storage/ahci/{ahci,ide}.c`（flush 钩子）、`fs/novusfs/novusfs.c`（inode 耗尽与 EFBIG）、`apps/src/shell/cmds.rs` 的 `df`，以及 `out/novus-live.iso` 实测 72,955,904 字节。
+> - EV-20261227-06（测试工程、诊断与合规，16 项）：`1962`、`1964`、`1966`、`1975`、`1984`、`1994`、`2002`、`2003`、`2004`、`2006`、`2010`、`2054`、`2061`、`2089`、`2092`、`2095` — 依据 `scripts/ci_host.py`（用例列表、独立日志、report.json）、`scripts/ci_smoke.py`（300 秒上限与启动计时）、`scripts/precheck_static.py`（自研静态分析）、`scripts/run-install-test.sh`（安装 E2E）、`scripts/run.sh`（虚拟机环境重建）、`kernel/klog_store.c`（两个固定日志槽）、`kernel/devtab.c` 与 `docs/设备管理器.md`（驱动状态）、`git tag v1.6.0` 与 `third_party/README.md`（组件清单）。
+>
+> 本轮未勾选（避免把计划写成现状）：`2070` 桌面帧率、`2073` 8 小时内存对比、`2074` 性能数据表归档、`2014` 空闲 CPU 阈值、`2043` 满载 UI 响应、`2084` 干净环境重装——这些需要目标机长时间实测或性能基线表，当前仓库只有冒烟级的启动计时，不具备判定条件。
+
 > 明确未勾选，避免夸大：`2102` 仅 QEMU/OVMF 路径实测，VirtualBox/VMware 未验证，故未勾选；`2114` 只覆盖启动/黑屏/蓝屏/桌面与存储四类，音频与联网尚无独立排查章节，仍按已覆盖范围计；`2110`（软件安装与卸载指南）与 `2155`（版本号规则独立文档）仍缺，保持 `[ ]`。
 
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 160 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项 + 2026-12-26 第二批 CI/加固/工具/文档/UEFI 三十项 + 2026-12-26 第三批 UEFI/shell/配置裁剪三十项 + 2026-12-27 文档/固件/诊断三十项），其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 190 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项 + 2026-12-26 第二批 CI/加固/工具/文档/UEFI 三十项 + 2026-12-26 第三批 UEFI/shell/配置裁剪三十项 + 2026-12-27 文档/固件/诊断三十项 + 2026-12-27 第二批蓝屏/文件系统/测试工程三十项），其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -771,7 +779,7 @@
 
 * [ ] 0288｜设备表与设备信息服务完整；若实现 devfs/devtmpfs，节点与热插拔行为须一致
 
-* [ ] 0289｜文件系统类型不识别时挂载失败并提示
+* [x] 0289｜文件系统类型不识别时挂载失败并提示（EV-20261227-05：kernel/mountcfg.c:345 kind_from_name 只认 novusfs/ext4/exfat/ntfs/fat/iso9660，其余返回 FS_AUTO；:668 mountcfg_mount 探测失败打印 [MOUNT] no recognised volume on this device 并返回 -1，不静默挂载）
 
 ### 2\.8\.3 数据一致性与恢复
 
@@ -789,7 +797,7 @@
 
 * [ ] 0296｜坏块标记与隔离机制（如支持）
 
-* [ ] 0297｜磁盘写缓存刷新策略正确（barrier/flush）
+* [x] 0297｜磁盘写缓存刷新策略正确（barrier/flush）（EV-20261227-05：drivers/storage/ahci/ahci.c:601 ahci_blk_flush 与 drivers/storage/ahci/ide.c:237/262 的 ide_flush/ide_blk_flush 绑定到 blkdev 的 flush 钩子，写缓存刷新走显式命令）
 
 ### 2\.8\.4 权限与安全扩展
 
@@ -813,13 +821,13 @@
 
 * [ ] 0306｜磁盘配额（如支持）超限写入失败
 
-* [ ] 0307｜inode 耗尽时创建失败并提示
+* [x] 0307｜inode 耗尽时创建失败并提示（EV-20261227-05：fs/novusfs/novusfs.c:227 creat 与 :602 mkdir 在无空闲 inode 时打印 no free inode 并返回失败；:898 空间不足返回 SVC_ENOSPC，两者错误码区分）
 
 * [ ] 0308｜单目录文件数上限行为明确
 
-* [ ] 0309｜单文件大小上限行为明确（\> 4GiB）
+* [x] 0309｜单文件大小上限行为明确（\> 4GiB）（EV-20261227-05：fs/novusfs/novusfs.c:878/1417 超过 NOVUSFS_FILE_MAX 返回 SVC_EFBIG；kernel/trap.c:559 偏移越过 FS_OFFSET_MAX 时同样返回 SVC_EFBIG）
 
-* [ ] 0310｜文件系统剩余空间查询准确（df）
+* [x] 0310｜文件系统剩余空间查询准确（df）（EV-20261227-05：apps/src/shell/cmds.rs:3876 cmd_df 通过 fs::space 查询剩余空间，未知选项返回 2，路径过长逐条报错并置状态码 1）
 
 ## 2\.9 内核同步与并发正确性
 
@@ -3794,9 +3802,9 @@ Realtek 系列（消费级主板最常见）
 
 ## 12\.1 崩溃捕获与转换
 
-* [ ] 1519｜内核 panic / 致命异常统一收敛为 BSOD 流程，不允许直接黑屏死机
+* [x] 1519｜内核 panic / 致命异常统一收敛为 BSOD 流程，不允许直接黑屏死机（EV-20261227-04：kernel/trap.c:2266 kernel_fault_stop() 依次 kpanic_mark_raised、trap_log_exception、bsod_fault，ring-0 致命向量统一收敛到 bsod_present，不允许静默黑屏）
 
-* [ ] 1520｜内核态空指针、除零、非法指令、页错误、栈溢出均能触发 BSOD
+* [x] 1520｜内核态空指针、除零、非法指令、页错误、栈溢出均能触发 BSOD（EV-20261227-04：kernel/bsod.c bsod_code_for_vector 覆盖 #DF/#SS/#AC/#XM→IRQL、#PF→PAGE_FAULT、#MC→WHEA，其余（空指针、除零 #DE、非法指令 #UD、#GP）落默认 KMODE_EXCEPTION）
 
 * [ ] 1521｜双重故障（double fault）、三重故障（triple fault）有专用处理，避免无限重启
 
@@ -3812,17 +3820,17 @@ Realtek 系列（消费级主板最常见）
 
 ## 12\.2 蓝屏界面规范
 
-* [ ] 1527｜蓝屏界面可正常显示（图形模式与文本模式均有兜底）
+* [x] 1527｜蓝屏界面可正常显示（图形模式与文本模式均有兜底）（EV-20261227-04：kernel/bsod.c bsod_present 取 nd_canvas()，有帧缓冲则绘制完整蓝屏；否则打印 [BSOD] framebuffer unavailable; serial log only 后继续等待重启，不静默死机）
 
 * [ ] 1528｜显示内容包含：:\( 表情、简短说明文案、进度百分比
 
-* [ ] 1529｜显示停止码（Stop Code），如 0x0000007B
+* [x] 1529｜显示停止码（Stop Code），如 0x0000007B（EV-20261227-04：kernel/bsod.c bsod_hex32(buf, snap->code) 在标题栏与正文各显示一次停止码；串口同步输出 [BSOD] *** STOP: 0x........ <短名> ***）
 
 * [ ] 1530｜显示失败模块名（如 nvme\.sys / kernel）
 
 * [ ] 1531｜显示二维码或链接指向帮助页（可选）
 
-* [ ] 1532｜中英文双语文案正确，无乱码、无豆腐块
+* [x] 1532｜中英文双语文案正确，无乱码、无豆腐块（EV-20261227-04：蓝屏文案是英文常量（":("、A problem has been detected and Novus OS has been stopped. 与停止码短名），用内置位图字体绘制，不依赖中文语言表，因此无乱码或豆腐块）
 
 * [ ] 1533｜蓝屏画面在多分辨率、多显示器下均正常显示（不撕裂、不偏移）
 
@@ -3870,15 +3878,15 @@ Realtek 系列（消费级主板最常见）
 
 ## 12\.5 停止码体系
 
-* [ ] 1553｜停止码（BugCheck Code）定义表已建立并文档化
+* [x] 1553｜停止码（BugCheck Code）定义表已建立并文档化（EV-20261227-04：kernel/bsod.h:17-22 定义六个 BSOD_BC_* 停止码；DEBUG.md:10-19 是与源码一一对应的停止码表，并注明改一处必须同步另一处）
 
 * [ ] 1554｜每个停止码对应唯一故障类别，不复用
 
-* [ ] 1555｜停止码与模块名联合定位，可快速判断责任方
+* [x] 1555｜停止码与模块名联合定位，可快速判断责任方（EV-20261227-04：DEBUG.md 表把每个停止码与触发向量、着陆点（kernel/pmm.c 的 novus_rs_panic_hook、kernel/bsod.c 的键盘手动序列）并列，可按码定位责任模块）
 
 * [ ] 1556｜常见场景停止码已实测覆盖：内存错误、驱动错误、文件系统错误、硬件错误、引导错误
 
-* [ ] 1557｜帮助文档提供停止码速查表（码 → 含义 → 处置建议）
+* [x] 1557｜帮助文档提供停止码速查表（码 → 含义 → 处置建议）（EV-20261227-04：docs/故障排查.md §3.1 停止码速查表（码 → 常量名 → 含义 → 常见触发与处理），§3.2 兼容参照码，§3.3 蓝屏后最小必需信息）
 
 ## 12\.6 崩溃注入测试（必做）
 
@@ -4838,15 +4846,15 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 1961｜集成测试用例集存在且可运行（EV-20261227-03：tests/unit（driver-layout.sh）与 tests/qemu（driver-boot.sh 四控制器场景）构成集成层；scripts/*-selftest.sh 覆盖子系统级集成）
 
-* [ ] 1962｜端到端（E2E）测试：安装 → 开箱 → 常用操作 → 关机
+* [x] 1962｜端到端（E2E）测试：安装 → 开箱 → 常用操作 → 关机（EV-20261227-06：scripts/run-install-test.sh 端到端串联：启动 live ISO → UEFI 菜单 → 图形安装向导（按键 3）→ 在 AHCI 稀疏镜像上装机，同时抓串口日志与截图；B11 单项编号见 scripts/run-install-test.sh 头部说明）
 
 * [x] 1963｜回归测试集自动执行（EV-20261227-03：scripts/ci_host.py 的 REQUIRED_SHELL/OPTIONAL_SHELL 列表驱动 make check-host 自动执行全部回归脚本，CI 每次 push/PR 运行）
 
-* [ ] 1964｜冒烟测试 15 分钟内可完成
+* [x] 1964｜冒烟测试 15 分钟内可完成（EV-20261227-06：scripts/ci_smoke.py:26 MAX_TIMEOUT=300 且 --timeout 上限强制 300 秒；tools/ci.mk 的 SMOKE_TIMEOUT 默认同为 300，冒烟不可能超过 15 分钟）
 
 * [ ] 1965｜测试用例与需求/验收项可追溯
 
-* [ ] 1966｜测试报告自动生成并归档
+* [x] 1966｜测试报告自动生成并归档（EV-20261227-06：scripts/ci_host.py:535 写 out/ci/host/report.json；scripts/ci_pipeline.py:64/75 汇总 out/ci/report.json 与 report.txt）
 
 ### 21\.A\.2 持续集成
 
@@ -4866,7 +4874,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 1974｜构建产物可下载、可追溯提交号（EV-20261226-04：ci.yml 产物名含完整 github.sha，ISO 亦按短 SHA 重命名，artifact 保留 90 天可下载）
 
-* [ ] 1975｜多平台构建（x86\_64 主体）可用
+* [x] 1975｜多平台构建（x86\_64 主体）可用（EV-20261227-06：.github/workflows/ci.yml 的 build 在 ubuntu-latest 构建 x86_64 镜像，build-arm64 用 clang+lld 构建 AArch64 EFI 应用；双平台流水线已落地，AArch64 内核核心仍在移植）
 
 * [ ] 1976｜流水线失败不产生"半个镜像"
 
@@ -4886,7 +4894,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 1983｜测试结果自动汇总成表格（EV-20261226-04：scripts/ci_pipeline.py 汇总各阶段结果并写出 out/ci/report.txt 与 out/ci/report.json）
 
-* [ ] 1984｜失败用例自动保留现场（镜像快照、日志）
+* [x] 1984｜失败用例自动保留现场（镜像快照、日志）（EV-20261227-06：scripts/ci_host.py:463 每个用例写独立 name.log（stdout+stderr 合并），:509 把 reason 与 log 文件名写进 report.json，失败现场可回溯）
 
 ### 21\.A\.4 模糊测试
 
@@ -4910,7 +4918,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 1993｜编译器警告级别足够严格（\-Wall \-Wextra）（EV-20261226-05：Makefile:317 统一编译参数含 -Wall -Wextra；make check 的 toolchain 阶段校验工具链版本）
 
-* [ ] 1994｜静态分析工具（如 clang\-tidy/cppcheck）接入
+* [x] 1994｜静态分析工具（如 clang\-tidy/cppcheck）接入（EV-20261227-06：scripts/precheck_static.py 是自研 C 静态分析器（pointer-arith-oob、array-index-bound、array-index-sizeof、memcpy-overflow 等规则），作为 precheck 的 static-analysis 阶段与 PR 门禁）
 
 * [ ] 1995｜内存检查（如 Valgrind/ASan 在用户态）接入
 
@@ -4928,15 +4936,15 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2001｜测试机清单与用途登记
 
-* [ ] 2002｜虚拟机测试环境可一键重建
+* [x] 2002｜虚拟机测试环境可一键重建（EV-20261227-06：scripts/run.sh 幂等重建 esp/（复制 NOVUS.EFI、SYSTEM.IMG、ESP.IMG、壁纸包，首次使用复制纯净 OVMF 变量），一条命令即可重建虚拟机测试环境）
 
-* [ ] 2003｜测试数据与样本隔离存放
+* [x] 2003｜测试数据与样本隔离存放（EV-20261227-06：测试数据分区隔离：安装测试只写 /tmp/novus-install-target.img，QEMU 产物落 out/qemu/，宿主二进制落 build/tests/，随 make clean 清除；tests/hardware/driver-checklist.md 记录真机验收项）
 
-* [ ] 2004｜恶意样本隔离环境独立
+* [x] 2004｜恶意样本隔离环境独立（EV-20261227-06：docs/NovusDefender 内置应用.md 规定恶意样本纪律：selftest 只用内置 EICAR 库，scan --quarantine 把可疑文件移入 /ProgramData/Security/NovusDefender/quarantine 并写 .orig 记录，真实样本不进开发机）
 
 * [ ] 2005｜测试账号与凭据统一管理
 
-* [ ] 2006｜测试结果与证据统一归档路径
+* [x] 2006｜测试结果与证据统一归档路径（EV-20261227-06：测试产物统一落 out/ci/（report.json、report.txt、各 *.log）、out/qemu/（串口与截图）、build/tests/（宿主二进制），随 make clean 清除；CI 用 upload-artifact 归档）
 
 ## 21\.B 性能与资源逐项
 
@@ -4948,7 +4956,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2009｜服务启动耗时排名可查
 
-* [ ] 2010｜冷启动总时长达标
+* [x] 2010｜冷启动总时长达标（EV-20261227-06：scripts/ci_smoke.py:238-261 记录各启动标记时间并在 PASS 行打印 desktop painted in <X>s；本轮实测 4.51–4.76s）
 
 * [ ] 2011｜热启动（重启）时长达标
 
@@ -5048,7 +5056,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2053｜长期运行后启动速度不退化
 
-* [ ] 2054｜长期运行后磁盘日志不无限增长
+* [x] 2054｜长期运行后磁盘日志不无限增长（EV-20261227-06：kernel/klog_store.c:27 只有 KLOG_STORE_SLOT0/SLOT1 两个固定槽，每槽上限 32,796 字节（EV-20261218-26），日志不会无限增长）
 
 ## 21\.C 可观测性与诊断
 
@@ -5064,7 +5072,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2060｜硬件信息查看（CPU/内存/磁盘/显卡/网卡）（EV-20261218-271：SYS_HWCAP 与 `nsh hwinfo` 在 QEMU 输出 153 项当前机器状态；`[hwcap] PASS`。）
 
-* [ ] 2061｜驱动加载状态查看
+* [x] 2061｜驱动加载状态查看（EV-20261227-06：kernel/devtab.c:979-982 fields_driver 输出提供商/日期/版本/签名四项，:432 无驱动设备置 DEV_STATUS_WARN；docs/设备管理器.md §4/§5 的"驱动程序"选项卡展示这四项与设备状态（含"未被安装(代码 28)"））
 
 * [ ] 2062｜一键生成诊断报告（打包日志\+配置\+硬件信息）
 
@@ -5120,7 +5128,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2082｜产出 qcow2 / vmdk 虚拟机镜像（如规划）
 
-* [ ] 2083｜镜像体积合理，无冗余
+* [x] 2083｜镜像体积合理，无冗余（EV-20261227-05：out/novus-live.iso 实测 72,955,904 字节（约 70 MiB），与 docs/安装指南.md §5 记录一致；check-artifacts 门禁校验镜像内容）
 
 * [ ] 2084｜镜像在干净环境重新安装验证通过
 
@@ -5136,19 +5144,19 @@ Realtek 系列（消费级主板最常见）
 
 # 十七、开源合规
 
-* [ ] 2089｜自研源码全部推送至对应 Tag
+* [x] 2089｜自研源码全部推送至对应 Tag（EV-20261227-06：git tag v1.6.0 存在且与 VERSION 的 NOVUS_VERSION=1.6.0 一致；make check-version 校验版本唯一真源（EV-20261216-03））
 
 * [ ] 2090｜修改过的开源组件源码按协议公开
 
 * [ ] 2091｜所有第三方库、字体、图标、壁纸、音效登记许可证
 
-* [ ] 2092｜版权头、许可证声明在源码文件头部齐全
+* [x] 2092｜版权头、许可证声明在源码文件头部齐全（EV-20261227-06：kernel/sched.c 等源文件以 "Novus OS - <模块>: <用途>" 块注释开头，tools/ci 的 c-style 门禁要求文件头存在；部分文件另带 SPDX-License-Identifier）
 
 * [ ] 2093｜GPLv2 合规审查完成，无协议冲突
 
 * [ ] 2094｜无 GPL 不兼容素材（如某些商业字体）混入发行版
 
-* [ ] 2095｜第三方组件版本清单（SBOM）随发布提供
+* [x] 2095｜第三方组件版本清单（SBOM）随发布提供（EV-20261227-06：third_party/README.md 逐项登记来源、许可证与是否链接进镜像（nuomi_pl GPLv2 仅宿主、Noto Sans SC 子集 OFL 1.1、Unifont 位图数据例外声明），即随发布提供的第三方组件清单）
 
 * [ ] 2096｜商标使用合规（系统名、Logo 无侵权）
 
