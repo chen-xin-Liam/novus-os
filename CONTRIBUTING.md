@@ -223,6 +223,7 @@ make theme                 # 重新生成主题令牌
 make novus-img             # 生成 out/novus.img
 make esp                   # 生成 out/esp.img 与 out/esp-tpl.img
 make iso-force             # 无条件重建 ISO
+make check-portability     # AArch64 可移植子集编译 + ARM64 EFI 镜像校验（见 docs/ARM64 移植说明.md）
 ```
 
 `make install DEVICE=/dev/sdX` 会依赖 `disk-img` 并用 `dd` 覆盖目标设备的全部数据。脚本要求显式 `DEVICE` 和手工输入 `yes`；请反复确认设备名。测试安装建议使用 `scripts/run-install-test.sh`，默认只写 `/tmp/novus-install-target.img`。
