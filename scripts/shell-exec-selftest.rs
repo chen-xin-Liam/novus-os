@@ -1444,6 +1444,7 @@ fn main() {
     test_shell_posix_654_cmp_gnu_parity(&mut h);
     test_shell_posix_655_join_gnu_parity(&mut h);
     test_shell_posix_656_truncate_gnu_parity(&mut h);
+    test_shell_posix_657_split_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -20137,5 +20138,227 @@ fn test_shell_posix_656_truncate_gnu_parity(h: &mut Harness) {
     h.expect_out("trunc656.tilde_literal_reference",
         "cd /tmp/t656/tdir; truncate -s 3 '~'; printf 'abcd' > q; truncate -r '~' -s +1 q; echo rc=$?; wc -c < q",
         "rc=0\n4\n");
+    h.sh = Shell::new(0);
+}
+
+
+fn test_shell_posix_657_split_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* split: GNU coreutils 8.32 full help/footer and option order including
+     * the hidden ---io-blksize option, C-whitespace numeric/size parsing with
+     * INT64_MAX/suffix limits, long suffix widths, -n chunk bounds, GNU quote()
+     * diagnostics, quoteaf()/quotef() path errors, literal operands and output
+     * open/verbose/filter quoting. */
+    h.expect_out("split657.setup",
+        "rm -rf /tmp/t657; mkdir -p /tmp/t657/d $'/tmp/t657/nl\\ndir'; cd /tmp/t657; printf 'abcde' > f; printf 'a\\nb\\n' > in; printf 'x' > reg; echo ok",
+        "ok\n");
+    h.expect_out("split657.help_md5",
+        "split --help | md5sum",
+        "169acb3125798a95838d913da8a08d9b  -\n");
+    h.expect_out("split657.help_bytes",
+        "split --help | wc -c",
+        "2390\n");
+    h.expect_out("split657.help_abbrev",
+        "split --hel | md5sum",
+        "169acb3125798a95838d913da8a08d9b  -\n");
+    h.expect_out("split657.help_tail",
+        "split --help | tail -n 1",
+        "or available locally via: info '(coreutils) split invocation'\n");
+    h.expect_out("split657.help_units",
+        "split --help | grep 'Binary prefixes'",
+        "Binary prefixes can be used, too: KiB=K, MiB=M, and so on.\n");
+    h.expect_out("split657.version",
+        "split --version; echo rc=$?",
+        "split (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("split657.ambig_empty",
+        "split --=; echo rc=$?",
+        "split: option '--=' is ambiguous; possibilities: '--bytes' '--lines' '--line-bytes' '--number' '--elide-empty-files' '--unbuffered' '--suffix-length' '--additional-suffix' '--numeric-suffixes' '--hex-suffixes' '--filter' '--verbose' '--separator' '---io-blksize' '--help' '--version'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.ambig_empty_value",
+        "split --=x; echo rc=$?",
+        "split: option '--=x' is ambiguous; possibilities: '--bytes' '--lines' '--line-bytes' '--number' '--elide-empty-files' '--unbuffered' '--suffix-length' '--additional-suffix' '--numeric-suffixes' '--hex-suffixes' '--filter' '--verbose' '--separator' '---io-blksize' '--help' '--version'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.ambig_h",
+        "split --h; echo rc=$?",
+        "split: option '--h' is ambiguous; possibilities: '--hex-suffixes' '--help'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.ambig_l",
+        "split --l; echo rc=$?",
+        "split: option '--l' is ambiguous; possibilities: '--lines' '--line-bytes'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.ambig_s",
+        "split --s; echo rc=$?",
+        "split: option '--s' is ambiguous; possibilities: '--suffix-length' '--separator'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.ambig_v",
+        "split --v; echo rc=$?",
+        "split: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.io_visible_unrecognized",
+        "split --io-blksize=1; echo rc=$?",
+        "split: unrecognized option '--io-blksize=1'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.io_basic",
+        "split ---io-blksize=1 -b 2 f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\noab\noac\n");
+    h.expect_out("split657.io_kib",
+        "rm -f o*; split ---io-blksize=1KiB -b 2 f o; echo rc=$?; wc -c oaa",
+        "rc=0\n2 oaa\n");
+    h.expect_out("split657.io_prefix",
+        "rm -f o*; split ---=1 -b 2 f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\noab\noac\n");
+    h.expect_out("split657.io_sep_arg",
+        "rm -f o*; split ---io-blksize 1 -b 2 f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\noab\noac\n");
+    h.expect_out("split657.io_invalid",
+        "split ---io-blksize=x f o; echo rc=$?",
+        "split: invalid IO block size: 'x'\nrc=1\n");
+    h.expect_out("split657.io_invalid_consumes",
+        "split ---io-blksize f o; echo rc=$?",
+        "split: invalid IO block size: 'f'\nrc=1\n");
+    h.expect_out("split657.io_zero",
+        "split ---io-blksize=0 f o; echo rc=$?",
+        "split: invalid IO block size: '0': Numerical result out of range\nrc=1\n");
+    h.expect_out("split657.io_overflow",
+        "split ---io-blksize=999999999999999999999 f o; echo rc=$?",
+        "split: invalid IO block size: '999999999999999999999': Value too large for defined data type\nrc=1\n");
+    h.expect_out("split657.io_quote",
+        "split ---io-blksize=$'a\\nb' f o; echo rc=$?",
+        "split: invalid IO block size: 'a\\nb'\nrc=1\n");
+    h.expect_out("split657.width255_err",
+        "split -a 255 -b 5 f o; echo rc=$?",
+        "split: oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: File name too long\nrc=1\n");
+    h.expect_out("split657.width_ws",
+        "rm -f o*; split -a ' 2' f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\n");
+    h.expect_out("split657.width_plus",
+        "rm -f o*; split -a $'\\t+2' f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\n");
+    h.expect_out("split657.width_max_overflow",
+        "split -a 2305843009213693952 missing; echo rc=$?",
+        "split: invalid suffix length: '2305843009213693952': Value too large for defined data type\nrc=1\n");
+    h.expect_out("split657.lines_trailing_space",
+        "split -l '5 ' f o; echo rc=$?",
+        "split: invalid number of lines: '5 '\nrc=1\n");
+    h.expect_out("split657.lines_tab",
+        "rm -f o*; split -l $'\\t5' f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\n");
+    h.expect_out("split657.bytes_plus",
+        "rm -f o*; split -b +5 f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\n");
+    h.expect_out("split657.bytes_0Z",
+        "split -b 0Z f o; echo rc=$?",
+        "split: invalid number of bytes: '0Z': Numerical result out of range\nrc=1\n");
+    h.expect_out("split657.bytes_1Z",
+        "split -b 1Z f o; echo rc=$?",
+        "split: invalid number of bytes: '1Z': Value too large for defined data type\nrc=1\n");
+    h.expect_out("split657.bytes_i64_limit",
+        "split -b 9223372036854775808 f o; echo rc=$?",
+        "split: invalid number of bytes: '9223372036854775808': Value too large for defined data type\nrc=1\n");
+    h.expect_out("split657.bytes_i64_ok",
+        "rm -f o*; split -b 9223372036854775807 f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\n");
+    h.expect_out("split657.num_space",
+        "rm -f o*; split -n ' 5' f o; echo rc=$?; ls -1 o*",
+        "rc=0\noaa\noab\noac\noad\noae\n");
+    h.expect_out("split657.num_line_space",
+        "rm -f o*; split -n 'l/ 2' in o; echo rc=$?; wc -c oaa oab",
+        "rc=0\n2 oaa\n2 oab\n4 total\n");
+    h.expect_out("split657.num_kth_space",
+        "split -n ' 1/2' in; echo rc=$?",
+        "a\nrc=0\n");
+    h.expect_out("split657.num_huge_chunks",
+        "split -n 18446744073709551515 f o; echo rc=$?",
+        "split: invalid number of chunks: '18446744073709551515': Value too large for defined data type\nrc=1\n");
+    h.expect_out("split657.num_missing_precedence",
+        "split -n 9223372036854775808 missing o; echo rc=$?",
+        "split: cannot open 'missing' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.numeric_empty",
+        "rm -f o*; split --numeric-suffixes= -b 2 f o; echo rc=$?; ls -1 o*",
+        "rc=0\no00\no01\no02\n");
+    h.expect_out("split657.numeric_huge",
+        "split --numeric-suffixes=999999999999999999999999 -b 2 f o; echo rc=$?",
+        "split: numerical suffix start value is too large for the suffix length\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.hex_upper_invalid",
+        "split --hex-suffixes=FF -b 2 f o; echo rc=$?",
+        "split: 'FF': invalid start value for hexadecimal suffix\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.hex_newline_invalid",
+        "split --hex-suffixes=$'a\\nb' f o; echo rc=$?",
+        "split: 'a\\nb': invalid start value for hexadecimal suffix\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.quote_lines_apos",
+        "split -l \"a'b\" f o; echo rc=$?",
+        "split: invalid number of lines: 'a\\'b'\nrc=1\n");
+    h.expect_out("split657.quote_bytes_nl",
+        "split -b $'a\\nb' f o; echo rc=$?",
+        "split: invalid number of bytes: 'a\\nb'\nrc=1\n");
+    h.expect_out("split657.quote_bytes_ctrl",
+        "split -l $'a\\001b' f o; echo rc=$?",
+        "split: invalid number of lines: 'a\\001b'\nrc=1\n");
+    h.expect_out("split657.quote_sep_tab",
+        "split -t $'a\\tb' f o; echo rc=$?",
+        "split: multi-character separator 'a\\tb'\nrc=1\n");
+    h.expect_out("split657.quote_sep_nl",
+        "split -t $'a\\nb' f o; echo rc=$?",
+        "split: multi-character separator 'a\\nb'\nrc=1\n");
+    h.expect_out("split657.extra_operand_quote",
+        "split f o $'ex\\ntra'; echo rc=$?",
+        "split: extra operand 'ex\\ntra'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.extra_operand_apos",
+        "split f o \"ex'tra\"; echo rc=$?",
+        "split: extra operand 'ex\\'tra'\nTry 'split --help' for more information.\nrc=1\n");
+    h.expect_out("split657.missing_quote_nl",
+        "split -b 2 $'missing\\nf' o; echo rc=$?",
+        "split: cannot open 'missing'$'\\n''f' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.missing_quote_apos",
+        "split -b 2 \"missing'f\" o; echo rc=$?",
+        "split: cannot open \"missing'f\" for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.missing_quote_ctrl",
+        "split -b 2 $'missing\\001f' o; echo rc=$?",
+        "split: cannot open 'missing'$'\\001''f' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.input_trailing_slash",
+        "split f/ o; echo rc=$?",
+        "split: cannot open 'f/' for reading: Not a directory\nrc=1\n");
+    h.expect_out("split657.input_empty_operand",
+        "split '' o; echo rc=$?",
+        "split: cannot open '' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.input_tilde_literal",
+        "split '~' o; echo rc=$?",
+        "split: cannot open '~' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("split657.input_dot_after_file",
+        "split f/. o; echo rc=$?",
+        "split: cannot open 'f/.' for reading: Not a directory\nrc=1\n");
+    h.expect_out("split657.dir_quote_nl",
+        "split $'nl\\ndir'; echo rc=$?",
+        "split: 'nl'$'\\n''dir': Is a directory\nrc=1\n");
+    h.expect_out("split657.dir_size",
+        "split -n 2 d; echo rc=$?",
+        "split: d: cannot determine file size: Is a directory\nrc=1\n");
+    h.expect_out("split657.dir_size_quote_nl",
+        "split -n 2 $'nl\\ndir'; echo rc=$?",
+        "split: 'nl'$'\\n''dir': cannot determine file size: Is a directory\nrc=1\n");
+    h.expect_out("split657.output_missing_parent",
+        "split -b 2 f /tmp/t657/nope/; echo rc=$?",
+        "split: /tmp/t657/nope/aa: No such file or directory\nrc=1\n");
+    h.expect_out("split657.output_not_dir",
+        "split -b 2 f reg/x; echo rc=$?",
+        "split: reg/xaa: Not a directory\nrc=1\n");
+    h.expect_out("split657.verbose_open_fail",
+        "split --verbose -b 2 f nope/x; echo rc=$?",
+        "creating file 'nope/xaa'\nsplit: nope/xaa: No such file or directory\nrc=1\n");
+    h.expect_out("split657.verbose_quote_nl",
+        "rm -f p*; split --verbose -b 2 f $'p\\nq'; echo rc=$?",
+        "creating file 'p'$'\\n''qaa'\ncreating file 'p'$'\\n''qab'\ncreating file 'p'$'\\n''qac'\nrc=0\n");
+    h.expect_out("split657.verbose_quote_apos",
+        "rm -f p*; split --verbose -b 2 f \"p'q\"; echo rc=$?",
+        "creating file \"p'qaa\"\ncreating file \"p'qab\"\ncreating file \"p'qac\"\nrc=0\n");
+    h.expect_out("split657.filter_verbose_quote",
+        "rm -f p*; split --filter='cat' --verbose -b 2 f $'p\\nq'; echo rc=$?",
+        "abcdeexecuting with FILE='p'$'\\n''qaa'\nexecuting with FILE='p'$'\\n''qab'\nexecuting with FILE='p'$'\\n''qac'\nrc=0\n");
+    h.expect_out("split657.filter_fail_quote",
+        "rm -f p*; split --filter='exit 3' -b 2 f \"p'q\"; echo rc=$?",
+        "split: with FILE=\"p'qaa\", exit 3 from command: exit 3\nrc=3\n");
+    h.expect_out("split657.separator_empty",
+        "split -t '' f o; echo rc=$?",
+        "split: empty record separator\nrc=1\n");
+    h.expect_out("split657.width64",
+        "rm -rf w64; mkdir -p w64; split -a 64 -b 5 f w64/o; test -e w64/oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; echo $?",
+        "0\n");
+    h.expect_out("split657.width65",
+        "rm -rf w65; mkdir -p w65; split -a 65 -b 5 f w65/o; test -e w65/oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; echo $?",
+        "0\n");
     h.sh = Shell::new(0);
 }

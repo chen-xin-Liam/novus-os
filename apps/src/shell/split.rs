@@ -6,14 +6,61 @@
 //! `--verbose`, `-u`/`-e` compatibility flags, legacy `-NUM` line counts,
 //! and `--help/--version`.
 
+use super::cut::{put_filename, put_filename_always, quote_to};
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{
+    SVC_EACCES, SVC_EINVAL, SVC_EIO, SVC_EISDIR, SVC_ENAMETOOLONG, SVC_ENOENT, SVC_ENOSPC,
+    SVC_ENOTDIR, SVC_EOVERFLOW, SVC_EROFS,
+};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 static FILTER_SCRATCH_SEQ: AtomicU32 = AtomicU32::new(1);
 
-const SPLIT_HELP: &str =
-    "Usage: split [OPTION]... [FILE [PREFIX]]\nOutput pieces of FILE to PREFIXaa, PREFIXab, ...;\ndefault size is 1000 lines, and default PREFIX is 'x'.\n\n  -a, --suffix-length=N   generate suffixes of length N (default 2)\n      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n  -b, --bytes=SIZE        put SIZE bytes per output file\n  -C, --line-bytes=SIZE   put at most SIZE bytes of lines per output file\n  -d                      use numeric suffixes starting at 0, not alphabetic\n      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n  -x                      use hex suffixes starting at 0, not alphabetic\n      --hex-suffixes[=FROM]  same as -x, but allow setting the start value\n  -l, --lines=NUMBER      put NUMBER lines/records per output file\n  -t, --separator=SEP     use SEP instead of newline\n      --verbose           print a diagnostic before each output file\n      --help     display this help and exit\n      --version  output version information and exit\n\nCHUNKS may be:\n  N       split into N files based on size of input\n  K/N     output Kth of N to stdout\n  l/N     split into N files without splitting lines/records\n  l/K/N   output Kth of N to stdout without splitting lines/records\n  r/N     like 'l' but use round robin distribution\n  r/K/N   likewise but only output Kth of N to stdout\n";
+const SPLIT_HELP: &str = r#"Usage: split [OPTION]... [FILE [PREFIX]]
+Output pieces of FILE to PREFIXaa, PREFIXab, ...;
+default size is 1000 lines, and default PREFIX is 'x'.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --suffix-length=N   generate suffixes of length N (default 2)
+      --additional-suffix=SUFFIX  append an additional SUFFIX to file names
+  -b, --bytes=SIZE        put SIZE bytes per output file
+  -C, --line-bytes=SIZE   put at most SIZE bytes of records per output file
+  -d                      use numeric suffixes starting at 0, not alphabetic
+      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value
+  -x                      use hex suffixes starting at 0, not alphabetic
+      --hex-suffixes[=FROM]  same as -x, but allow setting the start value
+  -e, --elide-empty-files  do not generate empty output files with '-n'
+      --filter=COMMAND    write to shell COMMAND; file name is $FILE
+  -l, --lines=NUMBER      put NUMBER lines/records per output file
+  -n, --number=CHUNKS     generate CHUNKS output files; see explanation below
+  -t, --separator=SEP     use SEP instead of newline as the record separator;
+                            '\0' (zero) specifies the NUL character
+  -u, --unbuffered        immediately copy input to output with '-n r/...'
+      --verbose           print a diagnostic just before each
+                            output file is opened
+      --help     display this help and exit
+      --version  output version information and exit
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+CHUNKS may be:
+  N       split into N files based on size of input
+  K/N     output Kth of N to stdout
+  l/N     split into N files without splitting lines/records
+  l/K/N   output Kth of N to stdout without splitting lines/records
+  r/N     like 'l' but use round robin distribution
+  r/K/N   likewise but only output Kth of N to stdout
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/split>
+or available locally via: info '(coreutils) split invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) { out.write(s.as_bytes()); }
 fn putb(out: &mut dyn Sink, b: &[u8]) { out.write(b); }
@@ -40,58 +87,57 @@ fn try_help(out: &mut dyn Sink) {
     puts(out, "Try 'split --help' for more information.\n");
 }
 
-fn parse_u64(s: &[u8]) -> Option<u64> {
-    if s.is_empty() { return None; }
-    let mut v = 0u64;
-    for &b in s {
-        if b < b'0' || b > b'9' { return None; }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    Some(v)
+#[derive(Clone, Copy, PartialEq)]
+enum NumStat { Ok(u64), Overflow, Invalid }
+
+fn c_isspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-
-fn parse_count(s: &[u8]) -> Option<u64> {
+/// Parse an unsigned integer the way GNU xstrtoumax does for split's
+/// count/suffix options: leading C whitespace, an optional '+', then at
+/// least one digit and no trailing bytes.
+fn parse_uint_ws(s: &[u8]) -> NumStat {
     let mut i = 0usize;
-    if !s.is_empty() && s[0] == b'+' { i = 1; }
-    if i >= s.len() { return None; }
+    while i < s.len() && c_isspace(s[i]) { i += 1; }
+    if i < s.len() && s[i] == b'+' { i += 1; }
+    if i >= s.len() { return NumStat::Invalid; }
     let mut v = 0u64;
+    let mut overflow = false;
     while i < s.len() {
         let b = s[i];
-        if b < b'0' || b > b'9' { return None; }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        if b < b'0' || b > b'9' { return NumStat::Invalid; }
+        if !overflow {
+            match v.checked_mul(10).and_then(|x| x.checked_add((b - b'0') as u64)) {
+                Some(nv) => v = nv,
+                None => overflow = true,
+            }
+        }
         i += 1;
     }
-    Some(v)
-}
-
-fn count_overflow(s: &[u8]) -> bool {
-    let mut i = 0usize;
-    if !s.is_empty() && s[0] == b'+' { i = 1; }
-    if i >= s.len() { return false; }
-    let mut v: u128 = 0;
-    while i < s.len() {
-        let b = s[i];
-        if b < b'0' || b > b'9' { return false; }
-        v = v * 10 + (b - b'0') as u128;
-        if v > u64::MAX as u128 { return true; }
-        i += 1;
-    }
-    false
+    if overflow { NumStat::Overflow } else { NumStat::Ok(v) }
 }
 
 fn number_spec_bad(out: &mut dyn Sink, what: &str, val: &[u8], overflow: bool, range: bool) {
-    puts(out, "split: "); puts(out, what); puts(out, ": '"); putb(out, val); puts(out, "'");
+    puts(out, "split: "); puts(out, what); puts(out, ": ");
+    quote_to(out, val);
     if overflow { puts(out, ": Value too large for defined data type"); }
     else if range { puts(out, ": Numerical result out of range"); }
     puts(out, "\n");
 }
 
-fn parse_number_spec(val: &[u8], out: &mut dyn Sink) -> Option<NumberSpec> {
+fn bad_num(out: &mut dyn Sink, what: &str, val: &[u8], overflow: bool) {
+    number_spec_bad(out, what, val, overflow, false);
+}
+
+fn parse_number_spec<'a>(val: &'a [u8], out: &mut dyn Sink) -> Option<NumberSpec<'a>> {
+    let mut lead = 0usize;
+    while lead < val.len() && c_isspace(val[lead]) { lead += 1; }
+    let trimmed = &val[lead..];
     let (kind, rest): (NKind, &[u8]) =
-        if val.len() >= 2 && val[0] == b'l' && val[1] == b'/' { (NKind::Lines, &val[2..]) }
-        else if val.len() >= 2 && val[0] == b'r' && val[1] == b'/' { (NKind::RoundRobin, &val[2..]) }
-        else { (NKind::Bytes, val) };
+        if trimmed.len() >= 2 && trimmed[0] == b'l' && trimmed[1] == b'/' { (NKind::Lines, &trimmed[2..]) }
+        else if trimmed.len() >= 2 && trimmed[0] == b'r' && trimmed[1] == b'/' { (NKind::RoundRobin, &trimmed[2..]) }
+        else { (NKind::Bytes, trimmed) };
     let mut slash: Option<usize> = None;
     let mut q = 0usize;
     while q < rest.len() { if rest[q] == b'/' { slash = Some(q); break; } q += 1; }
@@ -99,21 +145,17 @@ fn parse_number_spec(val: &[u8], out: &mut dyn Sink) -> Option<NumberSpec> {
         Some(q) => (&rest[..q], &rest[q + 1..]),
         None => (b"", rest),
     };
-    let n = match parse_count(nbytes) {
-        Some(0) => { number_spec_bad(out, "invalid number of chunks", nbytes, false, true); return None; }
-        Some(v) => v,
-        None => {
-            number_spec_bad(out, "invalid number of chunks", nbytes, count_overflow(nbytes), false);
-            return None;
-        }
+    let n = match parse_uint_ws(nbytes) {
+        NumStat::Ok(0) => { number_spec_bad(out, "invalid number of chunks", nbytes, false, true); return None; }
+        NumStat::Ok(v) => v,
+        NumStat::Overflow => { number_spec_bad(out, "invalid number of chunks", nbytes, true, false); return None; }
+        NumStat::Invalid => { number_spec_bad(out, "invalid number of chunks", nbytes, false, false); return None; }
     };
     let kth = if slash.is_some() && !kbytes.is_empty() {
-        let k = match parse_count(kbytes) {
-            Some(v) => v,
-            None => {
-                number_spec_bad(out, "invalid chunk number", kbytes, count_overflow(kbytes), false);
-                return None;
-            }
+        let k = match parse_uint_ws(kbytes) {
+            NumStat::Ok(v) => v,
+            NumStat::Overflow => { number_spec_bad(out, "invalid chunk number", kbytes, true, false); return None; }
+            NumStat::Invalid => { number_spec_bad(out, "invalid chunk number", kbytes, false, false); return None; }
         };
         if k == 0 || k > n {
             number_spec_bad(out, "invalid chunk number", kbytes, false, true);
@@ -123,52 +165,55 @@ fn parse_number_spec(val: &[u8], out: &mut dyn Sink) -> Option<NumberSpec> {
     } else {
         None
     };
-    Some(NumberSpec { kind, chunks: n, kth })
+    Some(NumberSpec { kind, chunks: n, kth, raw_n: nbytes })
 }
 
-fn digits_overflow(s: &[u8]) -> bool {
-    if s.is_empty() { return false; }
-    let mut v: u128 = 0;
-    for &b in s {
-        if b < b'0' || b > b'9' { return false; }
-        v = v * 10 + (b - b'0') as u128;
-        if v > u64::MAX as u128 { return true; }
-    }
-    false
-}
-
-fn size_overflow(s: &[u8]) -> bool {
+/// Parse a byte size with GNU split's suffix rules and an upper bound.
+/// Zero is returned as Ok(0) (even with a huge but syntactically valid
+/// suffix) so callers can emit the dedicated "out of range" diagnostic.
+fn parse_size_ws(s: &[u8], max: u64) -> NumStat {
     let mut i = 0usize;
-    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' { i += 1; }
-    if i == 0 { return false; }
+    while i < s.len() && c_isspace(s[i]) { i += 1; }
+    if i < s.len() && s[i] == b'+' { i += 1; }
+    let dstart = i;
+    let mut digit_overflow = false;
     let mut v: u128 = 0;
-    for &b in &s[..i] {
-        v = v * 10 + (b - b'0') as u128;
-        if v > u64::MAX as u128 { return true; }
+    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
+        if !digit_overflow {
+            v = v * 10 + (s[i] - b'0') as u128;
+            if v > u64::MAX as u128 { digit_overflow = true; }
+        }
+        i += 1;
     }
+    if i == dstart { return NumStat::Invalid; }
     let rest = &s[i..];
-    if rest.is_empty() { return false; }
-    if rest.len() != 1 && rest.len() != 2 && rest.len() != 3 { return false; }
-    let power = match rest[0] {
-        b'K' | b'k' => 1u32, b'M' | b'm' => 2, b'G' | b'g' => 3,
-        b'T' | b't' => 4, b'P' | b'p' => 5, b'E' | b'e' => 6,
-        b'Z' | b'z' => 7, b'Y' | b'y' => 8,
-        _ => return false,
+    let (base, power): (u128, u32) = if rest.is_empty() {
+        (1, 0)
+    } else {
+        let p = match rest[0] {
+            b'K' | b'k' => 1u32, b'M' | b'm' => 2, b'G' | b'g' => 3,
+            b'T' | b't' => 4, b'P' | b'p' => 5, b'E' | b'e' => 6,
+            b'Z' | b'z' => 7, b'Y' | b'y' => 8,
+            _ => return NumStat::Invalid,
+        };
+        if rest.len() == 1 { (1024u128, p) }
+        else if rest.len() == 2 && rest[1] == b'B' { (1000u128, p) }
+        else if rest.len() == 3 && rest[1] == b'i' && rest[2] == b'B' { (1024u128, p) }
+        else { return NumStat::Invalid; }
     };
-    let base: u128 = if rest.len() == 1 { 1024 }
-        else if rest.len() == 2 && rest[1] == b'B' { 1000 }
-        else if rest.len() == 3 && rest[1] == b'i' && rest[2] == b'B' { 1024 }
-        else { return false; };
+    if digit_overflow { return NumStat::Overflow; }
+    if v == 0 { return NumStat::Ok(0); }
     let mut mult: u128 = 1;
     let mut p = power;
     while p > 0 { mult *= base; p -= 1; }
-    v.checked_mul(mult).map_or(true, |x| x > u64::MAX as u128)
+    match v.checked_mul(mult) {
+        Some(product) if product <= max as u128 => NumStat::Ok(product as u64),
+        _ => NumStat::Overflow,
+    }
 }
 
-fn bad_num(out: &mut dyn Sink, what: &str, val: &[u8], overflow: bool) {
-    puts(out, "split: "); puts(out, what); puts(out, ": '"); putb(out, val); puts(out, "'");
-    if overflow { puts(out, ": Value too large for defined data type"); }
-    puts(out, "\n");
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    match parse_uint_ws(s) { NumStat::Ok(v) => Some(v), _ => None }
 }
 
 fn parse_hex_u64(s: &[u8]) -> Option<u64> {
@@ -178,54 +223,232 @@ fn parse_hex_u64(s: &[u8]) -> Option<u64> {
         let d = match b {
             b'0'..=b'9' => b - b'0',
             b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
             _ => return None,
         };
-        v = v.checked_mul(16)?.checked_add(d as u64)?;
+        v = v.checked_mul(16)?;
+        v = v.checked_add(d as u64)?;
     }
     Some(v)
 }
 
 fn type_is_hex(name: &[u8]) -> bool { name == b"hex-suffixes" }
 
-fn suffix_mult(s: &[u8]) -> Option<u64> {
-    if s.is_empty() { return Some(1); }
-    if s.len() != 1 && s.len() != 2 && s.len() != 3 { return None; }
-    let power = match s[0] {
-        b'K' | b'k' => 1u32, b'M' | b'm' => 2, b'G' | b'g' => 3,
-        b'T' | b't' => 4, b'P' | b'p' => 5, b'E' | b'e' => 6,
-        b'Z' | b'z' => 7, b'Y' | b'y' => 8,
-        _ => return None,
-    };
-    let base: u64 = if s.len() == 1 { 1024 }
-        else if s.len() == 2 && s[1] == b'B' { 1000 }
-        else if s.len() == 3 && s[1] == b'i' && s[2] == b'B' { 1024 }
-        else { return None; };
-    let mut r = 1u64;
-    let mut p = power;
-    while p > 0 { r = r.checked_mul(base)?; p -= 1; }
-    Some(r)
-}
-
-fn parse_size(s: &[u8]) -> Option<u64> {
-    let mut i = 0usize;
-    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' { i += 1; }
-    if i == 0 { return None; }
-    let val = parse_u64(&s[..i])?;
-    val.checked_mul(suffix_mult(&s[i..])?)
+/// Strict numeric suffix start value: decimal digits only, or lowercase
+/// hexadecimal digits only. Overflow is saturated to u64::MAX, matching
+/// GNU's strtoumax (which ignores ERANGE here) so the later suffix-width
+/// check reports "start value is too large".
+fn parse_suffix_start(val: &[u8], hex: bool) -> Option<(u64, usize)> {
+    if val.is_empty() { return Some((0, 0)); }
+    let base: u128 = if hex { 16 } else { 10 };
+    let mut v: u128 = 0;
+    let mut sig = 0usize;
+    let mut overflow = false;
+    for &b in val {
+        let d = if hex {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                _ => return None,
+            }
+        } else {
+            if b < b'0' || b > b'9' { return None; }
+            b - b'0'
+        };
+        if sig == 0 && d == 0 { continue; }
+        sig += 1;
+        if !overflow {
+            v = v * base + d as u128;
+            if v > u64::MAX as u128 { overflow = true; }
+        }
+    }
+    if overflow { Some((u64::MAX, sig)) } else { Some((v as u64, 0)) }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum NKind { Bytes, Lines, RoundRobin }
 
 #[derive(Clone, Copy, PartialEq)]
-struct NumberSpec { kind: NKind, chunks: u64, kth: Option<u64> }
+struct NumberSpec<'a> { kind: NKind, chunks: u64, kth: Option<u64>, raw_n: &'a [u8] }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Lines(u64), Bytes(u64), LineBytes(u64), Number(NumberSpec) }
+enum Mode<'a> { Lines(u64), Bytes(u64), LineBytes(u64), Number(NumberSpec<'a>) }
+
+fn set_mode<'a>(m: Mode<'a>, mode: &mut Option<Mode<'a>>, out: &mut dyn Sink) -> bool {
+    if mode.is_some() {
+        puts(out, "split: cannot split in more than one way\n");
+        try_help(out);
+        false
+    } else {
+        *mode = Some(m);
+        true
+    }
+}
+
+// ---- Path classification matching GNU coreutils open/stat semantics ----
+const PATH_TARGET_CREATE: u8 = 0;
+const PATH_TARGET_NO_CREATE: u8 = 1;
+
+fn errno_text(code: i64) -> &'static str {
+    match code {
+        SVC_ENOENT => "No such file or directory",
+        SVC_EISDIR => "Is a directory",
+        SVC_ENOTDIR => "Not a directory",
+        SVC_EACCES => "Permission denied",
+        SVC_ENAMETOOLONG => "File name too long",
+        SVC_ENOSPC => "No space left on device",
+        SVC_EROFS => "Read-only file system",
+        SVC_EOVERFLOW => "Value too large for defined data type",
+        SVC_EIO => "Input/output error",
+        SVC_EINVAL => "Invalid argument",
+        _ => "Invalid argument",
+    }
+}
+
+fn abs_raw_path(shell: &Shell, input: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+    if input.is_empty() { return Err(SVC_ENOENT); }
+    if input[0] == b'/' {
+        if input.len() >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+        out[..input.len()].copy_from_slice(input);
+        return Ok(input.len());
+    }
+    let cwd = &shell.cwd[..shell.cwd_len];
+    if cwd.is_empty() || cwd.len() >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+    let mut n = cwd.len();
+    out[..n].copy_from_slice(cwd);
+    if out[n - 1] != b'/' {
+        if n + 1 >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+        out[n] = b'/';
+        n += 1;
+    }
+    if n + input.len() >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+    out[n..n + input.len()].copy_from_slice(input);
+    n += input.len();
+    Ok(n)
+}
+
+fn append_component(cur: &mut [u8; PATH_MAX], cur_len: &mut usize, comp: &[u8]) -> bool {
+    let mut n = *cur_len;
+    if n > 1 {
+        if cur[n - 1] != b'/' {
+            if n + 1 >= PATH_MAX { return false; }
+            cur[n] = b'/';
+            n += 1;
+        }
+    }
+    if n + comp.len() >= PATH_MAX { return false; }
+    cur[n..n + comp.len()].copy_from_slice(comp);
+    *cur_len = n + comp.len();
+    true
+}
+
+fn lexical_path_error(path: &[u8], mode: u8) -> i64 {
+    let trailing = path.last() == Some(&b'/');
+    let mut starts = [0usize; 128];
+    let mut lens = [0usize; 128];
+    let mut ncomp = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1; }
+        if i >= path.len() { break; }
+        let st = i;
+        while i < path.len() && path[i] != b'/' { i += 1; }
+        if ncomp >= starts.len() { return SVC_ENAMETOOLONG; }
+        starts[ncomp] = st;
+        lens[ncomp] = i - st;
+        ncomp += 1;
+    }
+    if ncomp == 0 { return 0; }
+    let mut cur = [0u8; PATH_MAX];
+    cur[0] = b'/';
+    let mut cur_len = 1usize;
+    let mut idx = 0usize;
+    while idx < ncomp {
+        let comp = &path[starts[idx]..starts[idx] + lens[idx]];
+        let is_last = idx + 1 == ncomp;
+        if comp == b"." {
+            if is_last { return 0; }
+            idx += 1;
+            continue;
+        }
+        if comp == b".." {
+            if is_last { return 0; }
+            if cur_len > 1 {
+                let mut j = cur_len;
+                while j > 0 && cur[j - 1] != b'/' { j -= 1; }
+                if j > 1 { cur_len = j - 1; } else { cur_len = 1; cur[0] = b'/'; }
+            }
+            idx += 1;
+            continue;
+        }
+        let mut cand = cur;
+        let mut cand_len = cur_len;
+        if !append_component(&mut cand, &mut cand_len, comp) {
+            return SVC_ENAMETOOLONG;
+        }
+        let ap = to_str(&cand[..cand_len]);
+        let st = fs::stat(ap);
+        if !is_last {
+            match st {
+                None => return SVC_ENOENT,
+                Some(s) if s.mode != fs::MODE_DIR => return SVC_ENOTDIR,
+                Some(_) => {
+                    cur = cand;
+                    cur_len = cand_len;
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        match st {
+            Some(s) if s.mode == fs::MODE_DIR => return 0,
+            Some(_) => {
+                if trailing {
+                    return if mode == PATH_TARGET_CREATE { SVC_EISDIR } else { SVC_ENOTDIR };
+                }
+                return 0;
+            }
+            None => {
+                if trailing {
+                    return if mode == PATH_TARGET_CREATE { SVC_EISDIR } else { SVC_ENOENT };
+                }
+                return 0;
+            }
+        }
+    }
+    0
+}
+
+fn cannot_open_read(out: &mut dyn Sink, name: &[u8], reason: &str) {
+    puts(out, "split: cannot open ");
+    put_filename_always(out, name);
+    puts(out, " for reading: ");
+    puts(out, reason);
+    puts(out, "\n");
+}
+
+fn output_open_err(out: &mut dyn Sink, name: &[u8], reason: &str) {
+    puts(out, "split: ");
+    put_filename(out, name);
+    puts(out, ": ");
+    puts(out, reason);
+    puts(out, "\n");
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum SufKind { Alpha, Numeric, Hex }
+
+struct BufSink { buf: [u8; 2048], len: usize }
+impl BufSink {
+    fn new() -> Self { BufSink { buf: [0u8; 2048], len: 0 } }
+    fn bytes(&self) -> &[u8] { &self.buf[..self.len] }
+}
+impl Sink for BufSink {
+    fn write(&mut self, data: &[u8]) {
+        let n = core::cmp::min(data.len(), self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+        self.len += n;
+    }
+}
 
 struct OutSet<'a> {
     prefix: &'a [u8],
@@ -291,11 +514,13 @@ impl<'a> OutSet<'a> {
         }
         if let Some(fd) = self.verbose_log {
             fs::write_all(fd, b"executing with FILE=");
-            fs::write_all(fd, name);
+            let mut qs = BufSink::new();
+            put_filename(&mut qs, name);
+            fs::write_all(fd, qs.bytes());
             fs::write_all(fd, b"\n");
         } else {
             puts(out, "executing with FILE=");
-            putb(out, name);
+            put_filename(out, name);
             puts(out, "\n");
         }
     }
@@ -341,7 +566,7 @@ impl<'a> OutSet<'a> {
         if rc != 0 {
             if self.fail_rc == 0 { self.fail_rc = rc; }
             puts(out, "split: with FILE=");
-            putb(out, name);
+            put_filename(out, name);
             puts(out, ", exit ");
             put_i32(out, rc);
             puts(out, " from command: ");
@@ -365,35 +590,71 @@ impl<'a> OutSet<'a> {
         self.run_one_filter(shell, out, cmd, &name[..nlen], &sp[..slen])
     }
 
-    fn suffix_ok(&self, value: u64) -> Option<[u8; 64]> {
-        let mut buf = [0u8; 64];
-        let w = self.width;
-        if w > buf.len() { return None; }
+    fn suffix_base(&self) -> u64 {
         match self.kind {
-            SufKind::Alpha => {
-                let mut v = value;
-                let mut i = w;
-                while i > 0 {
-                    i -= 1;
-                    buf[i] = b'a' + (v % 26) as u8;
-                    v /= 26;
-                }
-                if v != 0 { return None; }
+            SufKind::Alpha => 26,
+            SufKind::Numeric => 10,
+            SufKind::Hex => 16,
+        }
+    }
+
+    /// Whether `value` fits in `width` digits in this suffix system.
+    fn suffix_fits(&self, value: u64) -> bool {
+        let base = self.suffix_base();
+        let mut v = value;
+        let mut digits = 1u64;
+        while v >= base { v /= base; digits += 1; }
+        digits <= self.width as u64
+    }
+
+    /// Render `value` into exactly `width` suffix bytes.
+    fn fill_suffix(&self, dst: &mut [u8], value: u64) {
+        let base = self.suffix_base();
+        let mut v = value;
+        let mut i = self.width;
+        while i > 0 {
+            i -= 1;
+            let d = (v % base) as u8;
+            dst[i] = match self.kind {
+                SufKind::Alpha => b'a' + d,
+                SufKind::Numeric => b'0' + d,
+                SufKind::Hex => if d < 10 { b'0' + d } else { b'a' + (d - 10) },
+            };
+            v /= base;
+        }
+    }
+
+    fn too_long_announce(&self, out: &mut dyn Sink, index: u64, announce: bool) {
+        let total = self.prefix.len()
+            .checked_add(self.width)
+            .and_then(|x| x.checked_add(self.additional.len()));
+        let mut tmp = [0u8; 512];
+        let built = match total {
+            Some(t) if t < tmp.len() => {
+                tmp[..self.prefix.len()].copy_from_slice(self.prefix);
+                self.fill_suffix(&mut tmp[self.prefix.len()..self.prefix.len() + self.width], index);
+                let off = self.prefix.len() + self.width;
+                tmp[off..off + self.additional.len()].copy_from_slice(self.additional);
+                Some(t)
             }
-            SufKind::Numeric | SufKind::Hex => {
-                let base: u64 = if self.kind == SufKind::Numeric { 10 } else { 16 };
-                let mut v = value;
-                let mut i = w;
-                while i > 0 {
-                    i -= 1;
-                    let d = (v % base) as u8;
-                    buf[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
-                    v /= base;
-                }
-                if v != 0 { return None; }
+            _ => None,
+        };
+        if announce && self.verbose {
+            puts(out, "creating file ");
+            if let Some(t) = built {
+                put_filename_always(out, &tmp[..t]);
+                puts(out, "\n");
+            } else {
+                puts(out, "'");
+                putb(out, self.prefix);
+                puts(out, "...'\n");
             }
         }
-        Some(buf)
+        if let Some(t) = built {
+            output_open_err(out, &tmp[..t], "File name too long");
+        } else {
+            puts(out, "split: file name too long\n");
+        }
     }
 
     fn open_at(
@@ -404,23 +665,29 @@ impl<'a> OutSet<'a> {
         append: bool,
         announce: bool,
     ) -> Option<u64> {
-        let suf = match self.suffix_ok(index) {
-            Some(s) => s,
-            None => {
-                puts(out, "split: output file suffixes exhausted\n");
+        if !self.suffix_fits(index) {
+            puts(out, "split: output file suffixes exhausted\n");
+            return None;
+        }
+        let total = self.prefix.len()
+            .checked_add(self.width)
+            .and_then(|x| x.checked_add(self.additional.len()));
+        let total = match total {
+            Some(t) if t < PATH_MAX => t,
+            _ => {
+                self.too_long_announce(out, index, announce);
                 return None;
             }
         };
+        let _ = total;
         let mut full = [0u8; PATH_MAX];
         let mut len = 0usize;
-        for part in [self.prefix, &suf[..self.width], self.additional] {
-            if len + part.len() >= PATH_MAX {
-                puts(out, "split: file name too long\n");
-                return None;
-            }
-            full[len..len + part.len()].copy_from_slice(part);
-            len += part.len();
-        }
+        full[len..len + self.prefix.len()].copy_from_slice(self.prefix);
+        len += self.prefix.len();
+        self.fill_suffix(&mut full[len..len + self.width], index);
+        len += self.width;
+        full[len..len + self.additional.len()].copy_from_slice(self.additional);
+        len += self.additional.len();
         if self.filter.is_some() {
             if append {
                 puts(out, "split: --filter cannot append to an existing chunk\n");
@@ -443,18 +710,33 @@ impl<'a> OutSet<'a> {
             };
         }
         let mut abs = [0u8; PATH_MAX];
-        let an = shell.abs_path(&full[..len], &mut abs);
-        if an == 0 {
-            puts(out, "split: cannot open '");
-            putb(out, &full[..len]);
-            puts(out, "' for writing: No such file or directory\n");
+        let an = match abs_raw_path(shell, &full[..len], &mut abs) {
+            Ok(n) => n,
+            Err(code) => {
+                if announce && self.verbose {
+                    puts(out, "creating file ");
+                    put_filename_always(out, &full[..len]);
+                    puts(out, "\n");
+                }
+                output_open_err(out, &full[..len], errno_text(code));
+                return None;
+            }
+        };
+        let pcheck = lexical_path_error(&abs[..an], PATH_TARGET_CREATE);
+        if pcheck != 0 {
+            if announce && self.verbose {
+                puts(out, "creating file ");
+                put_filename_always(out, &full[..len]);
+                puts(out, "\n");
+            }
+            output_open_err(out, &full[..len], errno_text(pcheck));
             return None;
         }
         let ap = to_str(&abs[..an]);
         if announce && self.verbose {
-            puts(out, "creating file '");
-            putb(out, &full[..len]);
-            puts(out, "'\n");
+            puts(out, "creating file ");
+            put_filename_always(out, &full[..len]);
+            puts(out, "\n");
         }
         let mut flags = fs::O_CREAT;
         flags |= if append { fs::O_APPEND } else { fs::O_TRUNC };
@@ -462,17 +744,7 @@ impl<'a> OutSet<'a> {
         match fs::openat(fs::AT_FDCWD, ap, flags) {
             Ok(fd) => Some(fd),
             Err(code) => {
-                puts(out, "split: cannot open '");
-                putb(out, &full[..len]);
-                puts(out, "' for writing: ");
-                puts(out, match code {
-                    crate::sys::SVC_EISDIR => "Is a directory",
-                    crate::sys::SVC_ENOENT => "No such file or directory",
-                    crate::sys::SVC_EACCES => "Permission denied",
-                    crate::sys::SVC_ENOTDIR => "Not a directory",
-                    _ => "Invalid argument",
-                });
-                puts(out, "\n");
+                output_open_err(out, &full[..len], errno_text(code));
                 None
             }
         }
@@ -1024,12 +1296,53 @@ fn bad_short(out: &mut dyn Sink, ch: u8) {
     try_help(out);
 }
 
+fn take_width(out: &mut dyn Sink, val: &[u8]) -> Option<usize> {
+    const SUFFIX_WIDTH_MAX: u64 = u64::MAX / 8;
+    match parse_uint_ws(val) {
+        NumStat::Ok(v) if v <= SUFFIX_WIDTH_MAX => Some(if v == 0 { 2 } else { v as usize }),
+        NumStat::Ok(_) => { bad_num(out, "invalid suffix length", val, true); None }
+        NumStat::Overflow => { bad_num(out, "invalid suffix length", val, true); None }
+        NumStat::Invalid => { bad_num(out, "invalid suffix length", val, false); None }
+    }
+}
+
+fn take_lines(out: &mut dyn Sink, val: &[u8]) -> Option<u64> {
+    match parse_uint_ws(val) {
+        NumStat::Ok(0) => { number_spec_bad(out, "invalid number of lines", val, false, true); None }
+        NumStat::Ok(v) => Some(v),
+        NumStat::Overflow => { bad_num(out, "invalid number of lines", val, true); None }
+        NumStat::Invalid => { bad_num(out, "invalid number of lines", val, false); None }
+    }
+}
+
+fn take_size(out: &mut dyn Sink, val: &[u8]) -> Option<u64> {
+    match parse_size_ws(val, i64::MAX as u64) {
+        NumStat::Ok(0) => { number_spec_bad(out, "invalid number of bytes", val, false, true); None }
+        NumStat::Ok(v) => Some(v),
+        NumStat::Overflow => { bad_num(out, "invalid number of bytes", val, true); None }
+        NumStat::Invalid => { bad_num(out, "invalid number of bytes", val, false); None }
+    }
+}
+
+fn take_separator(out: &mut dyn Sink, val: &[u8], sep: &mut u8) -> bool {
+    if val == b"\\0" { *sep = 0; true }
+    else if val.is_empty() {
+        puts(out, "split: empty record separator\n"); false
+    } else if val.len() != 1 {
+        puts(out, "split: multi-character separator ");
+        quote_to(out, val);
+        puts(out, "\n");
+        false
+    } else { *sep = val[0]; true }
+}
+
 pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut mode: Option<Mode> = None;
     let mut sep: u8 = b'\n';
     let mut width: usize = 2;
     let mut kind = SufKind::Alpha;
     let mut start: u64 = 0;
+    let mut start_overflow_digits: usize = 0;
     let mut additional: &[u8] = b"";
     let mut verbose = false;
     let mut elide = false;
@@ -1038,17 +1351,6 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     let mut nops = 0usize;
     let mut i = 1usize;
     let mut only_ops = false;
-
-    let set_mode = |m: Mode, mode: &mut Option<Mode>, out: &mut dyn Sink| -> bool {
-        if mode.is_some() {
-            puts(out, "split: cannot split in more than one way\n");
-            try_help(out);
-            false
-        } else {
-            *mode = Some(m);
-            true
-        }
-    };
 
     while i < cmd.argc {
         let a = cmd.argv[i];
@@ -1059,35 +1361,36 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
             let mut q = 0usize;
             while q < body.len() { if body[q] == b'=' { eq = Some(q); break; } q += 1; }
             let key = match eq { Some(q) => &body[..q], None => body };
-            if key.is_empty() {
-                puts(out, "split: unrecognized option '--'\n"); try_help(out); return 1;
-            }
-            let candidates: [&[u8]; 13] = [
-                b"suffix-length", b"additional-suffix", b"bytes", b"line-bytes",
-                b"lines", b"number", b"separator", b"numeric-suffixes",
-                b"hex-suffixes", b"elide-empty-files", b"unbuffered", b"verbose",
-                b"filter",
+            let candidates: [&[u8]; 16] = [
+                b"bytes", b"lines", b"line-bytes", b"number", b"elide-empty-files",
+                b"unbuffered", b"suffix-length", b"additional-suffix",
+                b"numeric-suffixes", b"hex-suffixes", b"filter", b"verbose",
+                b"separator", b"-io-blksize", b"help", b"version",
             ];
-            let mut hit: Option<&[u8]> = None;
-            let mut ambiguous = false;
+            let mut matches: [&[u8]; 16] = [b""; 16];
+            let mut mcount = 0usize;
             for name in candidates {
                 if name.starts_with(key) {
-                    if hit.is_some() { ambiguous = true; } else { hit = Some(name); }
+                    matches[mcount] = name;
+                    mcount += 1;
                 }
             }
-            for name in [b"help".as_slice(), b"version".as_slice()] {
-                if name.starts_with(key) {
-                    if hit.is_some() { ambiguous = true; } else { hit = Some(name); }
-                }
-            }
-            if ambiguous || hit.is_none() {
-                puts(out, "split: ");
-                if ambiguous { puts(out, "option '--"); putb(out, body); puts(out, "' is ambiguous\n"); }
-                else { puts(out, "unrecognized option '--"); putb(out, body); puts(out, "'\n"); }
+            if mcount == 0 {
+                puts(out, "split: unrecognized option '--"); putb(out, body); puts(out, "'\n");
                 try_help(out);
                 return 1;
             }
-            let name = hit.unwrap();
+            if mcount > 1 {
+                puts(out, "split: option '--"); putb(out, body);
+                puts(out, "' is ambiguous; possibilities:");
+                for m in matches.iter().take(mcount) {
+                    puts(out, " '--"); putb(out, m); puts(out, "'");
+                }
+                puts(out, "\n");
+                try_help(out);
+                return 1;
+            }
+            let name = matches[0];
             if name == b"help" || name == b"version" {
                 if eq.is_some() {
                     puts(out, "split: option '--"); putb(out, name);
@@ -1097,7 +1400,7 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                 else { puts(out, "split (Novus OS nsh) 1.0\n"); }
                 return 0;
             }
-            let needs_arg = matches!(name, b"suffix-length" | b"additional-suffix" | b"bytes" | b"line-bytes" | b"lines" | b"number" | b"separator" | b"filter");
+            let needs_arg = matches!(name, b"suffix-length" | b"additional-suffix" | b"bytes" | b"line-bytes" | b"lines" | b"number" | b"separator" | b"filter" | b"-io-blksize");
             let optional_arg = matches!(name, b"numeric-suffixes" | b"hex-suffixes");
             if needs_arg {
                 let val: &[u8] = if let Some(q) = eq { &body[q + 1..] }
@@ -1108,33 +1411,18 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                     };
                 match name {
                     b"suffix-length" => {
-                        let Some(v) = parse_u64(val) else {
-                            bad_num(out, "invalid suffix length", val, digits_overflow(val)); return 1;
-                        };
-                        if v > 64 {
-                            bad_num(out, "invalid suffix length", val, digits_overflow(val)); return 1;
-                        }
-                        width = if v == 0 { 2 } else { v as usize };
+                        let Some(w) = take_width(out, val) else { return 1; };
+                        width = w;
                     }
                     b"additional-suffix" => additional = val,
                     b"filter" => filter = Some(val),
                     b"bytes" | b"line-bytes" => {
-                        let Some(v) = parse_size(val) else {
-                            bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
-                        };
-                        if v == 0 {
-                            puts(out, "split: invalid number of bytes: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
-                        }
+                        let Some(v) = take_size(out, val) else { return 1; };
                         let m = if name == b"line-bytes" { Mode::LineBytes(v) } else { Mode::Bytes(v) };
                         if !set_mode(m, &mut mode, out) { return 1; }
                     }
                     b"lines" => {
-                        let Some(v) = parse_u64(val) else {
-                            bad_num(out, "invalid number of lines", val, digits_overflow(val)); return 1;
-                        };
-                        if v == 0 {
-                            puts(out, "split: invalid number of lines: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
-                        }
+                        let Some(v) = take_lines(out, val) else { return 1; };
                         if !set_mode(Mode::Lines(v), &mut mode, out) { return 1; }
                     }
                     b"number" => {
@@ -1142,25 +1430,48 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                         if !set_mode(Mode::Number(spec), &mut mode, out) { return 1; }
                     }
                     b"separator" => {
-                        if val == b"\\0" { sep = 0; }
-                        else if val.is_empty() {
-                            puts(out, "split: empty record separator\n"); return 1;
-                        } else if val.len() != 1 {
-                            puts(out, "split: multi-character separator '"); putb(out, val); puts(out, "'\n"); return 1;
-                        } else { sep = val[0]; }
+                        if !take_separator(out, val, &mut sep) { return 1; }
+                    }
+                    b"-io-blksize" => {
+                        const IO_BLOCK_MAX: u64 = u64::MAX - 4096;
+                        match parse_size_ws(val, IO_BLOCK_MAX) {
+                            NumStat::Ok(0) => {
+                                puts(out, "split: invalid IO block size: ");
+                                quote_to(out, val);
+                                puts(out, ": Numerical result out of range\n");
+                                return 1;
+                            }
+                            NumStat::Ok(_) => {}
+                            NumStat::Overflow => {
+                                puts(out, "split: invalid IO block size: ");
+                                quote_to(out, val);
+                                puts(out, ": Value too large for defined data type\n");
+                                return 1;
+                            }
+                            NumStat::Invalid => {
+                                puts(out, "split: invalid IO block size: ");
+                                quote_to(out, val);
+                                puts(out, "\n");
+                                return 1;
+                            }
+                        }
                     }
                     _ => {}
                 }
             } else if optional_arg {
-                if name == b"numeric-suffixes" { kind = SufKind::Numeric; } else { kind = SufKind::Hex; }
+                let hex = type_is_hex(name);
+                if hex { kind = SufKind::Hex; } else { kind = SufKind::Numeric; }
                 if let Some(q) = eq {
                     let val = &body[q + 1..];
-                    let parsed = if type_is_hex(name) { parse_hex_u64(val) } else { parse_u64(val) };
-                    match parsed {
-                        Some(v) => start = v,
+                    match parse_suffix_start(val, hex) {
+                        Some((v, od)) => { start = v; start_overflow_digits = od; }
                         None => {
-                            puts(out, "split: '"); putb(out, val);
-                            puts(out, "': invalid start value for numerical suffix\n"); try_help(out); return 1;
+                            puts(out, "split: ");
+                            quote_to(out, val);
+                            if hex { puts(out, ": invalid start value for hexadecimal suffix\n"); }
+                            else { puts(out, ": invalid start value for numerical suffix\n"); }
+                            try_help(out);
+                            return 1;
                         }
                     }
                 }
@@ -1179,10 +1490,10 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
         if !only_ops && a.len() >= 2 && a[0] == b'-' && a != b"-" {
             if a[1] >= b'0' && a[1] <= b'9' {
                 let Some(v) = parse_u64(&a[1..]) else {
-                    bad_num(out, "invalid number of lines", &a[1..], digits_overflow(&a[1..])); return 1;
+                    bad_num(out, "invalid number of lines", &a[1..], matches!(parse_uint_ws(&a[1..]), NumStat::Overflow)); return 1;
                 };
                 if v == 0 {
-                    puts(out, "split: invalid number of lines: '"); putb(out, &a[1..]); puts(out, "': Numerical result out of range\n"); return 1;
+                    number_spec_bad(out, "invalid number of lines", &a[1..], false, true); return 1;
                 }
                 if !set_mode(Mode::Lines(v), &mut mode, out) { return 1; }
                 i += 1;
@@ -1207,47 +1518,22 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                         }
                         match ch {
                             b'a' => {
-                                let Some(v) = parse_u64(val) else {
-                                    bad_num(out, "invalid suffix length", val, digits_overflow(val)); return 1;
-                                };
-                                if v > 64 {
-                                    bad_num(out, "invalid suffix length", val, digits_overflow(val)); return 1;
-                                }
-                                width = if v == 0 { 2 } else { v as usize };
+                                let Some(w) = take_width(out, val) else { return 1; };
+                                width = w;
                             }
                             b'b' => {
-                                let Some(v) = parse_size(val) else {
-                                    bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
-                                };
-                                if v == 0 {
-                                    puts(out, "split: invalid number of bytes: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
-                                }
+                                let Some(v) = take_size(out, val) else { return 1; };
                                 if !set_mode(Mode::Bytes(v), &mut mode, out) { return 1; }
                             }
                             b'l' => {
-                                let Some(v) = parse_u64(val) else {
-                                    bad_num(out, "invalid number of lines", val, digits_overflow(val)); return 1;
-                                };
-                                if v == 0 {
-                                    puts(out, "split: invalid number of lines: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
-                                }
+                                let Some(v) = take_lines(out, val) else { return 1; };
                                 if !set_mode(Mode::Lines(v), &mut mode, out) { return 1; }
                             }
                             b't' => {
-                                if val == b"\\0" { sep = 0; }
-                                else if val.is_empty() {
-                                    puts(out, "split: empty record separator\n"); return 1;
-                                } else if val.len() != 1 {
-                                    puts(out, "split: multi-character separator '"); putb(out, val); puts(out, "'\n"); return 1;
-                                } else { sep = val[0]; }
+                                if !take_separator(out, val, &mut sep) { return 1; }
                             }
                             b'C' => {
-                                let Some(v) = parse_size(val) else {
-                                    bad_num(out, "invalid number of bytes", val, size_overflow(val)); return 1;
-                                };
-                                if v == 0 {
-                                    puts(out, "split: invalid number of bytes: '"); putb(out, val); puts(out, "': Numerical result out of range\n"); return 1;
-                                }
+                                let Some(v) = take_size(out, val) else { return 1; };
                                 if !set_mode(Mode::LineBytes(v), &mut mode, out) { return 1; }
                             }
                             b'n' => {
@@ -1270,14 +1556,17 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     }
 
     if nops > 2 {
-        puts(out, "split: extra operand '"); putb(out, cmd.argv[operands[2]]); puts(out, "'\n");
+        puts(out, "split: extra operand ");
+        quote_to(out, cmd.argv[operands[2]]);
+        puts(out, "\n");
         try_help(out);
         return 1;
     }
     // Validate start value fits suffix width (GNU checks before reading input).
     {
         let dummy = OutSet { prefix: b"", additional: b"", width, kind, index: start, fd: None, verbose, rdwr: false, filter: None, name_buf: [0u8; PATH_MAX], name_len: 0, scratch_buf: [0u8; 32], scratch_len: 0, verbose_log: None, verbose_path: [0u8; 32], verbose_plen: 0, fail_rc: 0 };
-        if dummy.suffix_ok(start).is_none() {
+        if !dummy.suffix_fits(start)
+            || (start_overflow_digits > 0 && width < start_overflow_digits) {
             puts(out, "split: numerical suffix start value is too large for the suffix length\n");
             try_help(out);
             return 1;
@@ -1305,37 +1594,47 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
     if !use_stdin && file_idx.is_some() {
         let name = cmd.argv[file_idx.unwrap()];
         let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(name, &mut abs);
-        let st = if n == 0 { None } else { fs::stat(to_str(&abs[..n])) };
-        match st {
-            None => {
-                puts(out, "split: cannot open '"); putb(out, name);
-                puts(out, "' for reading: No such file or directory\n");
+        match abs_raw_path(shell, name, &mut abs) {
+            Err(code) => {
+                cannot_open_read(out, name, errno_text(code));
                 return 1;
             }
-            Some(s) if s.mode == fs::MODE_DIR => {
-                puts(out, "split: "); putb(out, name);
-                if matches!(mode, Mode::Number(spec) if spec.kind != NKind::RoundRobin) {
-                    puts(out, ": cannot determine file size: Is a directory\n");
-                } else {
-                    puts(out, ": Is a directory\n");
+            Ok(n) => {
+                let pcheck = lexical_path_error(&abs[..n], PATH_TARGET_NO_CREATE);
+                if pcheck != 0 {
+                    cannot_open_read(out, name, errno_text(pcheck));
+                    return 1;
                 }
-                return 1;
-            }
-            Some(_) => {
-                match fs::open(to_str(&abs[..n]), false) {
-                    Some(fd) => file_fd = Some(fd),
+                let ap = to_str(&abs[..n]);
+                match fs::stat(ap) {
                     None => {
-                        puts(out, "split: cannot open '"); putb(out, name);
-                        puts(out, "' for reading: Permission denied\n");
+                        cannot_open_read(out, name, "No such file or directory");
                         return 1;
+                    }
+                    Some(s) if s.mode == fs::MODE_DIR => {
+                        puts(out, "split: ");
+                        put_filename(out, name);
+                        if matches!(mode, Mode::Number(spec) if spec.kind != NKind::RoundRobin) {
+                            puts(out, ": cannot determine file size: Is a directory\n");
+                        } else {
+                            puts(out, ": Is a directory\n");
+                        }
+                        return 1;
+                    }
+                    Some(_) => {
+                        match fs::openat(fs::AT_FDCWD, ap, fs::O_RDONLY) {
+                            Ok(fd) => file_fd = Some(fd),
+                            Err(code) => {
+                                cannot_open_read(out, name, errno_text(code));
+                                return 1;
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) || filter.is_some(), filter, name_buf: [0u8; PATH_MAX], name_len: 0, scratch_buf: [0u8; 32], scratch_len: 0, verbose_log: None, verbose_path: [0u8; 32], verbose_plen: 0, fail_rc: 0 };
     let mut byte_size: Option<u64> = None;
     if let Mode::Number(spec) = mode {
         if spec.kind != NKind::RoundRobin {
@@ -1354,12 +1653,31 @@ pub(super) fn cmd_split(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &m
                     Some(idx) if cmd.argv[idx] != b"-" => cmd.argv[idx],
                     _ => b"-",
                 };
-                puts(out, "split: "); putb(out, name); puts(out, ": cannot determine file size\n");
+                puts(out, "split: ");
+                put_filename(out, name);
+                puts(out, ": cannot determine file size\n");
                 if let Some(fd) = file_fd { fs::close(fd); }
                 return 1;
             }
         }
     }
+    if let Mode::Number(spec) = mode {
+        if spec.chunks > i64::MAX as u64 {
+            if spec.kind == NKind::RoundRobin {
+                if spec.kth.is_none() {
+                    puts(out, "split: memory exhausted\n");
+                    if let Some(fd) = file_fd { fs::close(fd); }
+                    return 1;
+                }
+            } else {
+                number_spec_bad(out, "invalid number of chunks", spec.raw_n, true, false);
+                if let Some(fd) = file_fd { fs::close(fd); }
+                return 1;
+            }
+        }
+    }
+
+    let mut set = OutSet { prefix, additional, width, kind, index: start, fd: None, verbose, rdwr: matches!(mode, Mode::LineBytes(_)) || filter.is_some(), filter, name_buf: [0u8; PATH_MAX], name_len: 0, scratch_buf: [0u8; 32], scratch_len: 0, verbose_log: None, verbose_path: [0u8; 32], verbose_plen: 0, fail_rc: 0 };
     let ok;
     {
         let mut src = match file_fd {
