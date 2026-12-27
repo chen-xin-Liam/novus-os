@@ -1435,6 +1435,7 @@ fn main() {
     test_shell_posix_645_expand_tab_stops_gnu_parity(&mut h);
     test_shell_posix_646_fold_gnu_parity(&mut h);
     test_shell_posix_647_paste_gnu_parity(&mut h);
+    test_shell_posix_648_pr_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -18981,5 +18982,38 @@ fn test_shell_posix_647_paste_gnu_parity(h: &mut Harness) {
     h.expect("paste647.par_repeat_files", "cd /tmp/t647; paste pa pb pc pd pa pb", 0, "a\t1\tx\tp\ta\t1\nb\t2\ty\tq\tb\t2\n\t3\t\t\t\t3\n");
     h.expect("paste647.serial_repeat_file", "cd /tmp/t647; paste -s pd pd pa", 0, "p\tq\np\tq\na\tb\n");
     h.expect("paste647.serial_stdin_mid", "cd /tmp/t647; printf 'X\\nY\\n' | paste -s pa - pb", 0, "a\tb\nX\tY\n1\t2\t3\n");
+    h.sh = Shell::new(0);
+}
+
+/// Round 648: GNU pr 8.32 parity for byte conversion options, tab
+/// expansion/compression with custom tab characters, control/nonprinting
+/// rendering, tabified padding/separators/numbering, and accumulated
+/// short numeric column options.
+fn test_shell_posix_648_pr_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("pr648.help_bytes", "pr --help | wc -c", 0, "4227\n");
+    h.expect("pr648.help_tail", "pr --help | tail -n 1", 0, "or available locally via: info '(coreutils) pr invocation'\n");
+    h.expect("pr648.help_translation", "pr --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("pr648.expand_default", "printf 'a\\tb\\n' | pr -t -e", 0, "a       b\n");
+    h.expect("pr648.expand_custom_x", "printf 'aXb\\n' | pr -t -eX4 | xxd -p", 0, "61202020620a\n");
+    h.expect("pr648.expand_custom_tab_still8", "printf 'a\\tb\\n' | pr -t -eX4 | xxd -p", 0, "6120202020202020620a\n");
+    h.expect("pr648.expand_zero_diag", "pr -e0 </dev/null", 1, "pr: '-e' extra characters or invalid number in the argument: '0'\nTry 'pr --help' for more information.\n");
+    h.expect("pr648.expand_overflow_diag", "pr -e99999999999 </dev/null", 1, "pr: '-e' extra characters or invalid number in the argument: '99999999999': Value too large for defined data type\nTry 'pr --help' for more information.\n");
+    h.expect("pr648.output_tabs_compression", "printf '    a\\n' | pr -t -i4 | xxd -p", 0, "09610a\n");
+    h.expect("pr648.output_tabs_margin_custom", "printf 'a\\n' | pr -t -o4 -iX4 | xxd -p", 0, "58610a\n");
+    h.expect("pr648.show_control", "printf 'a\\001b\\177c\\200d\\n' | pr -t -c | xxd -p", 0, "615e41625e3f635c323030640a\n");
+    h.expect("pr648.show_nonprinting", "printf 'a\\001b\\177c\\200d\\n' | pr -t -v | xxd -p", 0, "615c303031625c313737635c323030640a\n");
+    h.expect("pr648.join_with_sep_uses_sep", "seq 2 | pr -t -2 -J -s: | xxd -p", 0, "313a320a\n");
+    h.expect("pr648.suppressed_store_eof_drop", "printf '1234567\\n\\t' | pr -t -3 -w24 -n:3 | xxd -p", 0, "2020313a3132330a\n");
+    h.expect("pr648.suppressed_store_nl_kept", "printf '1234567\\n\\t\\n' | pr -t -3 -w24 -n:3 | xxd -p", 0, "2020313a313233200a\n");
+    h.expect("pr648.columns_accum_short", "seq 4 | pr -t -a -2 -3", 0, "1  2  3\t 4\n");
+    h.expect("pr648.columns_accum_cluster", "seq 4 | pr -t -2a | xxd -p", 0, "310909090920202020320a330909090920202020340a\n");
+    h.expect("pr648.columns_digit_after_a", "seq 4 | pr -t -a2 | xxd -p", 0, "310909090920202020320a330909090920202020340a\n");
+    h.expect("pr648.merge_number_after_eof", "rm -rf /tmp/t648q; mkdir -p /tmp/t648q; cd /tmp/t648q; printf 'a\\n' > a; printf '1\\n2\\n3\\n' > b; pr -t -m -n a b | xxd -p | tr -d '\\n'", 0, "2020202031096109090909310a20202020320909090909320a20202020330909090909330a");
+    h.expect("pr648.merge_number_width_layout", "rm -rf /tmp/t648q; mkdir -p /tmp/t648q; cd /tmp/t648q; printf '1\\n2\\n3\\n' > b; pr -t -m -w20 -n b b | xxd -p | tr -d '\\n'", 0, "202020203109312020202020310a202020203209322020202020320a202020203309332020202020330a");
+    h.expect("pr648.merge_empty_first_keeps_margin", "rm -rf /tmp/t648q; mkdir -p /tmp/t648q; cd /tmp/t648q; printf 'a\\n' > a; printf 'one\\ntwo\\n' > c; pr -t -m -o2 -i4 a c | xxd -p | tr -d '\\n'", 0, "20206109090909090909090920206f6e650a2020090909090909090909202074776f0a");
+    h.expect("pr648.merge_shared_stdin_once", "printf '1\\n2\\n3\\n' | pr -t -m - - | xxd -p", 0, "310909090920202020320a3309090909202020200a\n");
+    h.expect("pr648.hidden_balance_short", "seq 5 | pr -t -b -2 | xxd -p", 0, "310909090920202020340a320909090920202020350a330a\n");
+    h.expect("pr648.merge_number_empty_first", "rm -rf /tmp/t648q; mkdir -p /tmp/t648q; cd /tmp/t648q; : > e; printf '1\\n2\\n3\\n' > b; pr -t -m -n:2 e b | xxd -p | tr -d '\\n'", 0, "20313a09090909202020202020310a20323a09090909202020202020320a20333a09090909202020202020330a");
     h.sh = Shell::new(0);
 }

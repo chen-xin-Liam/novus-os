@@ -7,7 +7,9 @@
 //! column layout (down or `-a` across), `-m/--merge` parallel files,
 //! `-s/--separator[=CHAR]`, `-S/--sep-string[=STRING]`, `-J/--join-lines`,
 //! `-F/-f/--form-feed`, `-r/--no-file-warnings`, `+FIRST[:LAST]` /
-//! `--pages=`, `--help` and `--version`.
+//! `--pages=`, `-e/--expand-tabs`, `-i/--output-tabs`,
+//! `-c/--show-control-chars`, `-v/--show-nonprinting`, `--help` and
+//! `--version`.
 //!
 //! GNU pr's page geometry is reproduced exactly: a normal page is PAGE_LENGTH
 //! lines (5 header lines, PAGE_LENGTH-10 body rows padded with blank lines,
@@ -16,16 +18,96 @@
 //! form feed; columns compute `col_width = (width - (cols-1)*sep_len) / cols`
 //! and tab-compress their padding at 8-column stops. Input lines are buffered
 //! in a static 64 KiB arena (no heap), like `column`; inputs larger than the
-//! arena are rejected with a clear diagnostic. Tab expansion/compression
-//! controls (`-e`, `-i`) and control-character display (`-c`, `-v`) are
-//! accepted but do not transform bytes.
+//! arena are rejected with a clear diagnostic. Tab expansion (`-e`), output
+//! tabification (`-i`), control-character display (`-c`) and octal display
+//! (`-v`) follow GNU coreutils 8.32 clump rules.
 
 use core::cell::UnsafeCell;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const PR_TRY: &[u8] = b"Try 'pr --help' for more information.\n";
-const PR_HELP: &[u8] = b"Usage: pr [OPTION]... [FILE]...\nPaginate or columnate FILE(s) for printing.\n\n  +FIRST_PAGE[:LAST_PAGE], --pages=FIRST_PAGE[:LAST_PAGE]\n                    begin [stop] printing with page FIRST_[LAST_]PAGE\n  -COLUMN, --columns=COLUMN\n                    output COLUMN columns and print columns down\n  -a, --across      print columns across rather than down\n  -d, --double-space\n                    double space the output\n  -D, --date-format=FORMAT\n                    use FORMAT for the header date\n  -F, -f, --form-feed\n                    use form feeds instead of newlines to separate pages\n  -h, --header=HEADER\n                    use a centered HEADER instead of filename in page header\n  -J, --join-lines  merge full lines, turns off -W line truncation\n  -l, --length=PAGE_LENGTH\n                    set the page length to PAGE_LENGTH (66) lines\n  -m, --merge       print all files in parallel, one in each column\n  -n[SEP[DIGITS]], --number-lines[=SEP[DIGITS]]\n                    number lines, use DIGITS (5) digits, then SEP (TAB)\n  -N, --first-line-number=NUMBER\n                    start counting with NUMBER at 1st line of first page\n  -o, --indent=MARGIN\n                    offset each line with MARGIN (zero) spaces\n  -r, --no-file-warnings\n                    omit warning when a file cannot be opened\n  -s[CHAR], --separator[=CHAR]\n                    separate columns by a single character\n  -S[STRING], --sep-string[=STRING]\n                    separate columns by STRING\n  -t, --omit-header omit page headers and trailers\n  -T, --omit-pagination\n                    omit page headers and trailers, eliminate pagination\n  -w, --width=PAGE_WIDTH\n                    set page width to PAGE_WIDTH (72) characters\n  -W, --page-width=PAGE_WIDTH\n                    set page width to PAGE_WIDTH (72) characters always\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const PR_HELP: &[u8] = br#"Usage: pr [OPTION]... [FILE]...
+Paginate or columnate FILE(s) for printing.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  +FIRST_PAGE[:LAST_PAGE], --pages=FIRST_PAGE[:LAST_PAGE]
+                    begin [stop] printing with page FIRST_[LAST_]PAGE
+  -COLUMN, --columns=COLUMN
+                    output COLUMN columns and print columns down,
+                    unless -a is used. Balance number of lines in the
+                    columns on each page
+  -a, --across      print columns across rather than down, used together
+                    with -COLUMN
+  -c, --show-control-chars
+                    use hat notation (^G) and octal backslash notation
+  -d, --double-space
+                    double space the output
+  -D, --date-format=FORMAT
+                    use FORMAT for the header date
+  -e[CHAR[WIDTH]], --expand-tabs[=CHAR[WIDTH]]
+                    expand input CHARs (TABs) to tab WIDTH (8)
+  -F, -f, --form-feed
+                    use form feeds instead of newlines to separate pages
+                    (by a 3-line page header with -F or a 5-line header
+                    and trailer without -F)
+  -h, --header=HEADER
+                    use a centered HEADER instead of filename in page header,
+                    -h "" prints a blank line, don't use -h""
+  -i[CHAR[WIDTH]], --output-tabs[=CHAR[WIDTH]]
+                    replace spaces with CHARs (TABs) to tab WIDTH (8)
+  -J, --join-lines  merge full lines, turns off -W line truncation, no column
+                    alignment, --sep-string[=STRING] sets separators
+  -l, --length=PAGE_LENGTH
+                    set the page length to PAGE_LENGTH (66) lines
+                    (default number of lines of text 56, and with -F 63).
+                    implies -t if PAGE_LENGTH <= 10
+  -m, --merge       print all files in parallel, one in each column,
+                    truncate lines, but join lines of full length with -J
+  -n[SEP[DIGITS]], --number-lines[=SEP[DIGITS]]
+                    number lines, use DIGITS (5) digits, then SEP (TAB),
+                    default counting starts with 1st line of input file
+  -N, --first-line-number=NUMBER
+                    start counting with NUMBER at 1st line of first
+                    page printed (see +FIRST_PAGE)
+  -o, --indent=MARGIN
+                    offset each line with MARGIN (zero) spaces, do not
+                    affect -w or -W, MARGIN will be added to PAGE_WIDTH
+  -r, --no-file-warnings
+                    omit warning when a file cannot be opened
+  -s[CHAR], --separator[=CHAR]
+                    separate columns by a single character, default for CHAR
+                    is the <TAB> character without -w and 'no char' with -w.
+                    -s[CHAR] turns off line truncation of all 3 column
+                    options (-COLUMN|-a -COLUMN|-m) except -w is set
+  -S[STRING], --sep-string[=STRING]
+                    separate columns by STRING,
+                    without -S: Default separator <TAB> with -J and <space>
+                    otherwise (same as -S" "), no effect on column options
+  -t, --omit-header  omit page headers and trailers;
+                     implied if PAGE_LENGTH <= 10
+  -T, --omit-pagination
+                    omit page headers and trailers, eliminate any pagination
+                    by form feeds set in input files
+  -v, --show-nonprinting
+                    use octal backslash notation
+  -w, --width=PAGE_WIDTH
+                    set page width to PAGE_WIDTH (72) characters for
+                    multiple text-column output only, -s[char] turns off (72)
+  -W, --page-width=PAGE_WIDTH
+                    set page width to PAGE_WIDTH (72) characters always,
+                    truncate lines, except -J option is set, no interference
+                    with -S or -s
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/pr>
+or available locally via: info '(coreutils) pr invocation'
+"#;
 
 const ARENA_CAP: usize = 65536;
 const MAX_LINES: usize = 8192;
@@ -35,6 +117,7 @@ const MAX_COLS: usize = 64;
 struct Line {
     off: u32,
     len: u32,
+    no_nl: bool,
 }
 
 struct State {
@@ -44,6 +127,8 @@ struct State {
     nlines: usize,
     file_first: [usize; MAX_ARGS],
     file_cnt: [usize; MAX_ARGS],
+    stdin_group_len: usize,
+    stdin_pos: [usize; MAX_ARGS],
 }
 
 struct StateCell(UnsafeCell<State>);
@@ -52,14 +137,23 @@ unsafe impl Sync for StateCell {}
 static PR_STATE: StateCell = StateCell(UnsafeCell::new(State {
     arena: [0u8; ARENA_CAP],
     alen: 0,
-    lines: [Line { off: 0, len: 0 }; MAX_LINES],
+    lines: [Line { off: 0, len: 0, no_nl: false }; MAX_LINES],
     nlines: 0,
     file_first: [0usize; MAX_ARGS],
     file_cnt: [0usize; MAX_ARGS],
+    stdin_group_len: 0,
+    stdin_pos: [usize::MAX; MAX_ARGS],
 }));
 
 fn st() -> &'static mut State {
     unsafe { &mut *PR_STATE.0.get() }
+}
+
+fn line_no_nl(i: usize) -> bool {
+    unsafe {
+        let s = &*PR_STATE.0.get();
+        s.lines[i].no_nl
+    }
 }
 
 fn line_bytes(i: usize) -> &'static [u8] {
@@ -194,6 +288,14 @@ struct Opts<'a> {
     sep_str: &'a [u8],
     first_page: u64,
     last_page: u64,
+    expand_tabs: bool,
+    input_tab_char: u8,
+    input_tab_width: usize,
+    output_tabs: bool,
+    output_tab_char: u8,
+    output_tab_width: usize,
+    show_control: bool,
+    show_nonprinting: bool,
 }
 
 impl<'a> Opts<'a> {
@@ -223,6 +325,14 @@ impl<'a> Opts<'a> {
             sep_str: b" ",
             first_page: 1,
             last_page: u64::MAX,
+            expand_tabs: false,
+            input_tab_char: b'\t',
+            input_tab_width: 8,
+            output_tabs: false,
+            output_tab_char: b'\t',
+            output_tab_width: 8,
+            show_control: false,
+            show_nonprinting: false,
         }
     }
 }
@@ -246,6 +356,66 @@ fn invalid_arg(opt: &str, val: &[u8], out: &mut dyn Sink) -> i32 {
     puts(out, "'\n");
     out.write(PR_TRY);
     1
+}
+
+fn invalid_tabarg(opt: u8, val: &[u8], overflow: bool, out: &mut dyn Sink) -> i32 {
+    puts(out, "pr: '-");
+    out.write(&[opt]);
+    puts(out, "' extra characters or invalid number in the argument: '");
+    putb(out, val);
+    puts(out, "'");
+    if overflow {
+        puts(out, ": Value too large for defined data type");
+    }
+    puts(out, "\n");
+    out.write(PR_TRY);
+    1
+}
+
+/* GNU pr getoptarg() for -e/-i[CHAR[WIDTH]]:
+ * a leading non-digit is the tab character, the rest (if any) is a
+ * positive decimal tab width fitting in int. */
+fn set_tabarg(opt: u8, rest: &[u8], ch: &mut u8, width: &mut usize, out: &mut dyn Sink) -> Option<i32> {
+    if rest.is_empty() {
+        return None;
+    }
+    let mut r = rest;
+    if !r[0].is_ascii_digit() {
+        *ch = r[0];
+        r = &r[1..];
+    }
+    if r.is_empty() {
+        return None;
+    }
+    let mut dstart = 0usize;
+    if r[0] == b'+' {
+        dstart = 1;
+    }
+    if dstart >= r.len() || !r[dstart].is_ascii_digit() {
+        return Some(invalid_tabarg(opt, r, false, out));
+    }
+    let mut val = 0u64;
+    let mut overflow = false;
+    let mut i = dstart;
+    while i < r.len() {
+        let c = r[i];
+        if !c.is_ascii_digit() {
+            return Some(invalid_tabarg(opt, r, false, out));
+        }
+        match val.checked_mul(10).and_then(|v| v.checked_add((c - b'0') as u64)) {
+            Some(v) => val = v,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    if overflow || val > i32::MAX as u64 {
+        return Some(invalid_tabarg(opt, r, true, out));
+    }
+    if val == 0 {
+        return Some(invalid_tabarg(opt, r, false, out));
+    }
+    *width = val as usize;
+    None
 }
 
 fn set_numbering_arg(rest: &[u8], o: &mut Opts, out: &mut dyn Sink) -> Option<i32> {
@@ -369,6 +539,7 @@ enum Parsed {
 fn short_opt<'a>(c: u8, arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> Option<Parsed> {
     match c {
         b't' => o.omit_header = true,
+        b'b' => {}
         b'T' => o.omit_header = true,
         b'd' => o.double_space = true,
         b'a' => o.across = true,
@@ -376,7 +547,8 @@ fn short_opt<'a>(c: u8, arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> 
         b'J' => o.join = true,
         b'F' | b'f' => o.form_feed = true,
         b'r' => o.no_file_warnings = true,
-        b'c' | b'v' => {}
+        b'c' => o.show_control = true,
+        b'v' => o.show_nonprinting = true,
         b'D' | b'h' | b'l' | b'N' | b'o' | b'w' | b'W' => {
             if let Some(rc) = required_value(c, arg, o, out) {
                 return Some(Parsed::Exit(rc));
@@ -396,7 +568,26 @@ fn short_opt<'a>(c: u8, arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> 
             o.sep_mode = SepMode::String;
             o.sep_str = arg;
         }
-        b'e' | b'i' => { /* accepted, byte output unchanged */ }
+        b'e' => {
+            o.expand_tabs = true;
+            let mut ch = o.input_tab_char;
+            let mut w = o.input_tab_width;
+            if let Some(rc) = set_tabarg(b'e', arg, &mut ch, &mut w, out) {
+                return Some(Parsed::Exit(rc));
+            }
+            o.input_tab_char = ch;
+            o.input_tab_width = w;
+        }
+        b'i' => {
+            o.output_tabs = true;
+            let mut ch = o.output_tab_char;
+            let mut w = o.output_tab_width;
+            if let Some(rc) = set_tabarg(b'i', arg, &mut ch, &mut w, out) {
+                return Some(Parsed::Exit(rc));
+            }
+            o.output_tab_char = ch;
+            o.output_tab_width = w;
+        }
         _ => {
             puts(out, "pr: invalid option -- '");
             out.write(&[c]);
@@ -524,7 +715,36 @@ fn long_opt<'a>(arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> Parsed {
             o.sep_str = val_opt.unwrap_or(b" ");
             Parsed::Ok
         }
-        b"expand-tabs" | b"output-tabs" => Parsed::Ok,
+        b"expand-tabs" => {
+            o.expand_tabs = true;
+            if let Some(v) = val_opt {
+                if !v.is_empty() {
+                    let mut ch = o.input_tab_char;
+                    let mut w = o.input_tab_width;
+                    if let Some(rc) = set_tabarg(b'e', v, &mut ch, &mut w, out) {
+                        return Parsed::Exit(rc);
+                    }
+                    o.input_tab_char = ch;
+                    o.input_tab_width = w;
+                }
+            }
+            Parsed::Ok
+        }
+        b"output-tabs" => {
+            o.output_tabs = true;
+            if let Some(v) = val_opt {
+                if !v.is_empty() {
+                    let mut ch = o.output_tab_char;
+                    let mut w = o.output_tab_width;
+                    if let Some(rc) = set_tabarg(b'i', v, &mut ch, &mut w, out) {
+                        return Parsed::Exit(rc);
+                    }
+                    o.output_tab_char = ch;
+                    o.output_tab_width = w;
+                }
+            }
+            Parsed::Ok
+        }
         _ => {
             let known = matches!(name, b"across" | b"double-space" | b"form-feed"
                 | b"join-lines" | b"merge" | b"no-file-warnings" | b"omit-header"
@@ -554,6 +774,8 @@ fn long_opt<'a>(arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> Parsed {
                 b"merge" => o.merge = true,
                 b"no-file-warnings" => o.no_file_warnings = true,
                 b"omit-header" | b"omit-pagination" => o.omit_header = true,
+                b"show-control-chars" => o.show_control = true,
+                b"show-nonprinting" => o.show_nonprinting = true,
                 _ => {}
             }
             Parsed::Ok
@@ -657,7 +879,7 @@ fn load_stream(shell: &Shell, name: Option<&[u8]>, stdin: &mut Stdin, out: &mut 
                     return Loaded::Err(1);
                 }
                 let len = s.alen - line_start;
-                s.lines[s.nlines] = Line { off: line_start as u32, len: len as u32 };
+                s.lines[s.nlines] = Line { off: line_start as u32, len: len as u32, no_nl: false };
                 s.nlines += 1;
                 line_start = s.alen;
                 pending = false;
@@ -700,7 +922,7 @@ fn load_stream(shell: &Shell, name: Option<&[u8]>, stdin: &mut Stdin, out: &mut 
             return Loaded::Err(1);
         }
         let len = s.alen - line_start;
-        s.lines[s.nlines] = Line { off: line_start as u32, len: len as u32 };
+        s.lines[s.nlines] = Line { off: line_start as u32, len: len as u32, no_nl: true };
         s.nlines += 1;
     }
     if let Some(f) = fd {
@@ -895,65 +1117,205 @@ fn emit_header_line(o: &Opts, title: &[u8], page: u64, out: &mut dyn Sink) {
 /* ---------------------------------------------------------------------- */
 /* Row writer with tab-compressed column padding                           */
 
+fn is_c_print(c: u8) -> bool {
+    c >= 0x20 && c <= 0x7e
+}
+
 struct Row<'a> {
     out: &'a mut dyn Sink,
-    indent: usize,
-    pos: usize,
-    started: bool,
+    tabify: bool,
+    tab_char: u8,
+    tab_width: usize,
+    col: isize,
+    pending: isize,
 }
 
 impl<'a> Row<'a> {
-    fn new(out: &'a mut dyn Sink, indent: usize) -> Row<'a> {
-        Row { out, indent, pos: 0, started: false }
-    }
-
-    fn start(&mut self) {
-        if !self.started {
-            for _ in 0..self.indent {
-                self.out.write(b" ");
-            }
-            self.pos = self.indent;
-            self.started = true;
+    fn new(out: &'a mut dyn Sink, o: &Opts, tabify: bool) -> Row<'a> {
+        Row {
+            out,
+            tabify,
+            tab_char: o.output_tab_char,
+            tab_width: o.output_tab_width,
+            col: 0,
+            pending: 0,
         }
     }
 
-    fn write_raw(&mut self, data: &[u8]) {
-        if data.is_empty() {
+    fn pos_after_tab(&self, h: isize) -> isize {
+        let w = self.tab_width as isize;
+        h + w - (h % w)
+    }
+
+    fn flush_spaces(&mut self) {
+        if self.pending <= 0 {
+            self.pending = 0;
             return;
         }
-        self.start();
-        self.out.write(data);
-        for &b in data {
-            if b == b'\t' {
-                self.pos = (self.pos / 8 + 1) * 8;
-            } else {
-                self.pos += 1;
-            }
-        }
-    }
-
-    fn pad_abs(&mut self, target: usize) {
-        if target <= self.pos {
-            return;
-        }
-        self.start();
-        loop {
-            let next = (self.pos / 8 + 1) * 8;
-            if next <= target {
-                self.out.write(b"\t");
-                self.pos = next;
+        let goal = self.col + self.pending;
+        while goal - self.col > 1 {
+            let next = self.pos_after_tab(self.col);
+            if next <= goal {
+                self.out.write(&[self.tab_char]);
+                self.col = next;
             } else {
                 break;
             }
         }
-        while self.pos < target {
+        while self.col < goal {
             self.out.write(b" ");
-            self.pos += 1;
+            self.col += 1;
+        }
+        self.pending = 0;
+    }
+
+    fn pad_to(&mut self, target: usize) {
+        let t = target as isize;
+        if self.tabify {
+            self.pending = t - self.col;
+        } else {
+            if t > self.col {
+                let mut h = self.col;
+                while h < t {
+                    self.out.write(b" ");
+                    h += 1;
+                }
+            }
+            self.col = t;
+        }
+    }
+
+    fn put_char(&mut self, c: u8) {
+        if self.tabify {
+            if c == b' ' {
+                self.pending += 1;
+                return;
+            }
+            if self.pending > 0 {
+                self.flush_spaces();
+            }
+            if !is_c_print(c) {
+                if c == 0x08 {
+                    self.col -= 1;
+                }
+            } else {
+                self.col += 1;
+            }
+            self.out.write(&[c]);
+        } else {
+            self.out.write(&[c]);
+        }
+    }
+
+    fn write_sep(&mut self, sep: &[u8]) {
+        for &b in sep {
+            if b == b' ' {
+                self.pending += 1;
+            } else {
+                if self.pending > 0 {
+                    self.flush_spaces();
+                }
+                self.out.write(&[b]);
+                self.col += 1;
+            }
+        }
+        if self.pending > 0 {
+            self.flush_spaces();
+        }
+    }
+
+    fn finish_stored(&mut self, start: usize, input_pos: isize) {
+        if self.pending == 0 {
+            self.col = start as isize + input_pos;
         }
     }
 
     fn eol(&mut self) {
+        self.pending = 0;
         self.out.write(b"\n");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clump {
+    kind: u8, /* 0 raw byte, 1 spaces, 2 octal escape, 3 caret, 4 empty */
+    b: u8,
+    n: usize,
+    w: isize,
+}
+
+fn make_clump(c: u8, pos: isize, o: &Opts) -> Clump {
+    if c == o.input_tab_char || c == b'\t' {
+        let wper = if c == o.input_tab_char {
+            o.input_tab_width
+        } else {
+            8
+        };
+        let wi = wper as isize;
+        let w = wi - (pos % wi);
+        if o.expand_tabs {
+            Clump { kind: 1, b: b' ', n: w as usize, w }
+        } else {
+            Clump { kind: 0, b: c, n: 1, w }
+        }
+    } else if !is_c_print(c) {
+        if o.show_nonprinting {
+            Clump { kind: 2, b: c, n: 4, w: 4 }
+        } else if o.show_control {
+            if c < 0x80 {
+                Clump { kind: 3, b: c, n: 2, w: 2 }
+            } else {
+                Clump { kind: 2, b: c, n: 4, w: 4 }
+            }
+        } else if c == 0x08 {
+            if pos == 0 {
+                Clump { kind: 4, b: c, n: 0, w: 0 }
+            } else {
+                Clump { kind: 0, b: c, n: 1, w: -1 }
+            }
+        } else {
+            Clump { kind: 0, b: c, n: 1, w: 0 }
+        }
+    } else {
+        Clump { kind: 0, b: c, n: 1, w: 1 }
+    }
+}
+
+fn advance_pos(pos: isize, c: Clump) -> isize {
+    if c.w < 0 {
+        if pos == 0 {
+            0
+        } else if pos <= -c.w {
+            0
+        } else {
+            pos + c.w
+        }
+    } else {
+        pos + c.w
+    }
+}
+
+fn emit_clump(row: &mut Row, c: Clump) {
+    match c.kind {
+        0 => row.put_char(c.b),
+        1 => {
+            let mut i = 0usize;
+            while i < c.n {
+                row.put_char(b' ');
+                i += 1;
+            }
+        }
+        2 => {
+            row.put_char(b'\\');
+            row.put_char(b'0' + ((c.b >> 6) & 7));
+            row.put_char(b'0' + ((c.b >> 3) & 7));
+            row.put_char(b'0' + (c.b & 7));
+        }
+        3 => {
+            row.put_char(b'^');
+            row.put_char(c.b ^ 0x40);
+        }
+        _ => {}
     }
 }
 
@@ -981,39 +1343,115 @@ fn number_digits_tail(num: u64, digits: usize, tail: &mut [u8; 24]) -> (usize, u
     (used, dn)
 }
 
-/* Single-column numbering: GNU prints literal leading spaces and a literal
- * separator (a tab stays a raw tab). */
-fn write_number_single(r: &mut Row, num: u64, digits: usize, sep: u8) {
+fn number_field_width(o: &Opts) -> usize {
+    let digits = o.num_digits;
+    if o.num_sep == b'\t' {
+        digits + (8 - (digits % 8))
+    } else {
+        digits + 1
+    }
+}
+
+fn write_number_prefix(row: &mut Row, num: u64, o: &Opts, cols: usize) -> usize {
+    let digits = o.num_digits;
     let mut tail = [0u8; 24];
     let (used, _) = number_digits_tail(num, digits, &mut tail);
     let mut lead = digits - used;
     while lead > 0 {
-        r.write_raw(b" ");
+        row.put_char(b' ');
         lead -= 1;
     }
-    r.write_raw(&tail[..used]);
-    if sep == b'\t' {
-        r.write_raw(b"\t");
+    let mut i = 0usize;
+    while i < used {
+        row.put_char(tail[i]);
+        i += 1;
+    }
+    if cols > 1 {
+        if o.num_sep == b'\t' {
+            let tw = 8 - (digits % 8);
+            let mut s = 0usize;
+            while s < tw {
+                row.put_char(b' ');
+                s += 1;
+            }
+            digits + tw
+        } else {
+            row.put_char(o.num_sep);
+            digits + 1
+        }
+    } else if o.num_sep == b'\t' {
+        row.put_char(b'\t');
+        row.col = row.pos_after_tab(row.col);
+        digits + (8 - (digits % 8))
     } else {
-        r.write_raw(&[sep]);
+        row.put_char(o.num_sep);
+        digits + 1
     }
 }
 
-/* Columnar numbering: aligns the digit field at `base + digits`; whitespace
- * before it (including previous column padding) is tab-compressed, and a TAB
- * separator advances to the next 8-column stop relative to the column base. */
-fn write_number_cols(r: &mut Row, num: u64, digits: usize, sep: u8, base: usize) {
-    let mut tail = [0u8; 24];
-    let (used, _) = number_digits_tail(num, digits, &mut tail);
-    let lead = digits - used;
-    r.pad_abs(base + lead);
-    r.write_raw(&tail[..used]);
-    if sep == b'\t' {
-        let target = base + (digits / 8 + 1) * 8;
-        r.pad_abs(target);
-    } else {
-        r.write_raw(&[sep]);
+fn line_would_suppress(raw: &[u8], o: &Opts, truncate: bool, limit: usize) -> bool {
+    if !truncate || raw.is_empty() {
+        return false;
     }
+    let c = make_clump(raw[0], 0, o);
+    advance_pos(0, c) > limit as isize
+}
+
+fn write_number_and_line(
+    row: &mut Row,
+    raw: &[u8],
+    o: &Opts,
+    cols: usize,
+    want_num: bool,
+    num: u64,
+    truncate: bool,
+    limit: usize,
+    stored_mode: bool,
+    content_start: usize,
+    parallel_files: bool,
+) -> bool {
+    let mut input_pos = 0isize;
+    let mut num_width = 0usize;
+    if raw.is_empty() {
+        if want_num {
+            num_width = write_number_prefix(row, num, o, cols);
+        }
+        if truncate && want_num && !parallel_files {
+            input_pos += num_width as isize;
+        }
+        if stored_mode {
+            row.finish_stored(content_start, input_pos);
+        }
+        return true;
+    }
+    let c0 = make_clump(raw[0], 0, o);
+    let first_pos = advance_pos(0, c0);
+    if truncate && first_pos > limit as isize {
+        return false;
+    }
+    if want_num {
+        num_width = write_number_prefix(row, num, o, cols);
+    }
+    input_pos = first_pos;
+    if truncate && want_num && !parallel_files {
+        input_pos += num_width as isize;
+    }
+    emit_clump(row, c0);
+    let mut i = 1usize;
+    while i < raw.len() {
+        let c = make_clump(raw[i], input_pos, o);
+        let np = advance_pos(input_pos, c);
+        if truncate && np > limit as isize {
+            break;
+        }
+        input_pos = np;
+        emit_clump(row, c);
+        i += 1;
+    }
+    if stored_mode {
+        row.finish_stored(content_start, input_pos);
+    }
+    true
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1044,7 +1482,7 @@ fn render_single_page_rows(
     let padded: bool;
     let join: bool;
     if o.join {
-        sep = match o.sep_mode { SepMode::String => o.sep_str, _ => b"\t" };
+        sep = match o.sep_mode { SepMode::String | SepMode::Char => o.sep_str, _ => b"\t" };
         padded = false;
         join = true;
     } else {
@@ -1065,7 +1503,8 @@ fn render_single_page_rows(
     } else {
         !(o.sep_mode == SepMode::Char && o.width_kind == 0)
     };
-    let sep_all_spaces = !sep.is_empty() && sep.iter().all(|&c| c == b' ');
+    let tabify = cols > 1 || o.output_tabs;
+    let stored_mode = cols > 1 && !across;
     let mut cells: [usize; MAX_COLS] = [usize::MAX; MAX_COLS];
     for r in 0..rows {
         let mut last: isize = -1;
@@ -1098,40 +1537,52 @@ fn render_single_page_rows(
             continue;
         }
         let lastu = last as usize;
-        let mut row = Row::new(&mut *out, o.indent);
-        let mut base = o.indent;
+        let mut row = Row::new(&mut *out, o, tabify);
+        let slot = col_width + sep.len();
+        let mut printed_any = false;
         for j in 0..=lastu {
             let idx = cells[j];
             let present = idx != usize::MAX;
+            let mut suppressed = false;
             if present {
-                if o.numbering {
-                    let num = o.first_line.wrapping_add(idx as u64);
-                    if cols == 1 {
-                        write_number_single(&mut row, num, o.num_digits, o.num_sep);
-                    } else {
-                        let nb = if padded { base } else if row.started { row.pos } else { o.indent };
-                        write_number_cols(&mut row, num, o.num_digits, o.num_sep, nb);
-                    }
+                let raw0 = line_bytes(idx);
+                suppressed = line_would_suppress(raw0, o, trunc_cols, col_width);
+                if suppressed && (!stored_mode || line_no_nl(idx)) {
+                    continue;
+                }
+            }
+            if j == 0 {
+                row.pad_to(o.indent);
+            } else if padded {
+                let prev_start = o.indent + (j - 1) * slot;
+                row.pad_to(prev_start + col_width);
+                row.write_sep(sep);
+            } else {
+                row.write_sep(sep);
+            }
+            if present {
+                if suppressed {
+                    /* Stored-column mode keeps an empty line record for a
+                     * suppressed first clump, so the slot and separators are
+                     * still emitted. */
+                    printed_any = true;
+                    continue;
                 }
                 let raw = line_bytes(idx);
-                let take = if trunc_cols && raw.len() > col_width { col_width } else { raw.len() };
-                row.write_raw(&raw[..take]);
-            } else {
-                row.start();
-            }
-            if j < lastu {
-                if padded {
-                    if sep_all_spaces {
-                        row.pad_abs(base + col_width + sep.len());
-                    } else {
-                        row.pad_abs(base + col_width);
-                        row.write_raw(sep);
-                    }
-                    base += col_width + sep.len();
-                } else {
-                    row.write_raw(sep);
+                let want_num = o.numbering;
+                let num = o.first_line.wrapping_add(idx as u64);
+                let start_j = if padded { o.indent + j * slot } else { o.indent };
+                let ok = write_number_and_line(
+                    &mut row, raw, o, cols, want_num, num, trunc_cols, col_width,
+                    stored_mode, start_j, false,
+                );
+                if ok {
+                    printed_any = true;
                 }
             }
+        }
+        if !printed_any {
+            continue;
         }
         row.eol();
         emitted += 1;
@@ -1234,7 +1685,7 @@ fn render_merge(
     let padded: bool;
     let join: bool;
     if o.join {
-        sep = match o.sep_mode { SepMode::String => o.sep_str, _ => b"\t" };
+        sep = match o.sep_mode { SepMode::String | SepMode::Char => o.sep_str, _ => b"\t" };
         padded = false;
         join = true;
     } else {
@@ -1248,7 +1699,6 @@ fn render_merge(
             }
         }
     }
-    let sep_all_spaces = !sep.is_empty() && sep.iter().all(|&c| c == b' ');
     let trunc_cols = if join {
         false
     } else if nfiles == 1 {
@@ -1256,6 +1706,7 @@ fn render_merge(
     } else {
         !(o.sep_mode == SepMode::Char && o.width_kind == 0)
     };
+    let num_extra = if o.numbering { number_field_width(o) } else { 0 };
     let mut p = 1u64;
     while p <= page_count {
         if p >= o.first_page && p <= o.last_page {
@@ -1286,50 +1737,105 @@ fn render_merge(
                 emit_header_line(o, title, p, out);
                 out.write(b"\n\n\n");
             }
+            let tabify = nfiles > 1 || o.output_tabs;
             let mut emitted = 0usize;
             let mut r = 0usize;
             while r < rows {
-                let mut row = Row::new(&mut *out, o.indent);
-                let mut base = o.indent;
+                let mut will_print = o.numbering;
+                if !will_print {
+                    let mut wj = 0usize;
+                    while wj < nfiles {
+                        let s = st();
+                        let local = base_local + r;
+                        if local < s.file_cnt[wj] {
+                            let wi = if s.stdin_pos[wj] != usize::MAX {
+                                s.file_first[wj]
+                                    + local * s.stdin_group_len
+                                    + s.stdin_pos[wj]
+                            } else {
+                                s.file_first[wj] + local
+                            };
+                            if !line_would_suppress(line_bytes(wi), o, trunc_cols, col_width) {
+                                will_print = true;
+                                break;
+                            }
+                        }
+                        wj += 1;
+                    }
+                }
+                if !will_print {
+                    r += 1;
+                    continue;
+                }
+                let mut row = Row::new(&mut *out, o, tabify);
+                let slot = col_width + sep.len();
+                let mut printed_any = false;
                 for j in 0..nfiles {
                     let (present, idx) = {
                         let s = st();
                         let local = base_local + r;
                         if local < s.file_cnt[j] {
-                            (true, s.file_first[j] + local)
+                            if s.stdin_pos[j] != usize::MAX {
+                                (
+                                    true,
+                                    s.file_first[j]
+                                        + local * s.stdin_group_len
+                                        + s.stdin_pos[j],
+                                )
+                            } else {
+                                (true, s.file_first[j] + local)
+                            }
                         } else {
                             (false, 0usize)
                         }
                     };
                     if present {
-                        if o.numbering && j == 0 {
-                            let num = o.first_line.wrapping_add(r as u64);
-                            if nfiles == 1 {
-                                write_number_single(&mut row, num, o.num_digits, o.num_sep);
-                            } else {
-                                let nb = if padded { base } else if row.started { row.pos } else { o.indent };
-                                write_number_cols(&mut row, num, o.num_digits, o.num_sep, nb);
-                            }
+                        let raw0 = line_bytes(idx);
+                        if line_would_suppress(raw0, o, trunc_cols, col_width) {
+                            continue;
                         }
-                        let raw = line_bytes(idx);
-                        let take = if trunc_cols && raw.len() > col_width { col_width } else { raw.len() };
-                        row.write_raw(&raw[..take]);
+                    }
+                    if j == 0 {
+                        row.pad_to(o.indent);
+                        if !present && !o.numbering {
+                            row.flush_spaces();
+                        }
+                    } else if padded {
+                        let prev_start = o.indent + (j - 1) * slot;
+                        row.pad_to(prev_start + col_width + num_extra);
+                        row.write_sep(sep);
                     } else {
-                        row.start();
+                        row.write_sep(sep);
                     }
-                    if j + 1 < nfiles {
-                        if padded {
-                            if sep_all_spaces {
-                                row.pad_abs(base + col_width + sep.len());
-                            } else {
-                                row.pad_abs(base + col_width);
-                                row.write_raw(sep);
-                            }
-                            base += col_width + sep.len();
-                        } else {
-                            row.write_raw(sep);
+                    if present {
+                        let raw = line_bytes(idx);
+                        let want_num = o.numbering && j == 0;
+                        let num = o.first_line.wrapping_add(r as u64);
+                        let start_j = if padded { o.indent + j * slot } else { o.indent };
+                        let ok = write_number_and_line(
+                            &mut row, raw, o, nfiles, want_num, num, trunc_cols, col_width,
+                            false, start_j, true,
+                        );
+                        if ok {
+                            printed_any = true;
+                        }
+                    } else if o.numbering && j == 0 {
+                        /* GNU numbers every merged row, even after the first
+                         * file has reached EOF (empty column keeps its number). */
+                        let num = o.first_line.wrapping_add(r as u64);
+                        let start_j = if padded { o.indent + j * slot } else { o.indent };
+                        let ok = write_number_and_line(
+                            &mut row, b"", o, nfiles, true, num, trunc_cols, col_width,
+                            false, start_j, true,
+                        );
+                        if ok {
+                            printed_any = true;
                         }
                     }
+                }
+                if !printed_any {
+                    r += 1;
+                    continue;
                 }
                 row.eol();
                 emitted += 1;
@@ -1369,6 +1875,10 @@ pub(super) fn cmd_pr(
     let mut files: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
     let mut nfiles = 0usize;
     let mut stop = false;
+    let mut col_buf = [0u8; 32];
+    let mut col_len = 0usize;
+    let mut col_pos = 0usize;
+    let mut col_overflow = false;
     let mut i = 1usize;
     while i < cmd.argc {
         let a = cmd.argv[i];
@@ -1437,6 +1947,10 @@ pub(super) fn cmd_pr(
                     k += 1;
                 }
                 let name = match eq { Some(k) => &body[..k], None => body };
+                col_pos = 0;
+                if name == b"columns" {
+                    col_len = 0;
+                }
                 let needs_next = eq.is_none()
                     && matches!(name, b"pages" | b"columns" | b"date-format" | b"header"
                         | b"length" | b"first-line-number" | b"indent" | b"width" | b"page-width");
@@ -1486,31 +2000,20 @@ pub(super) fn cmd_pr(
                 continue;
             }
             if a.len() > 1 && a[0] == b'-' && a != b"-" {
-                /* Numeric -COLUMN option when the whole token is digits. */
-                let mut all_digits = true;
-                let mut k = 1usize;
-                while k < a.len() {
-                    if !a[k].is_ascii_digit() {
-                        all_digits = false;
-                        break;
-                    }
-                    k += 1;
-                }
-                if all_digits {
-                    match parse_u64(&a[1..]) {
-                        Some(v) if v >= 1 && v as usize <= MAX_COLS => {
-                            o.cols = v as usize;
-                            o.cols_explicit = true;
-                        }
-                        _ => return cols_error(&a[1..], out),
-                    }
-                    i += 1;
-                    continue;
-                }
                 let mut j = 1usize;
                 while j < a.len() {
                     let c = a[j];
                     j += 1;
+                    if c.is_ascii_digit() {
+                        if col_pos < col_buf.len() {
+                            col_buf[col_pos] = c;
+                        }
+                        col_pos += 1;
+                        col_len = col_pos;
+                        col_overflow = col_pos > col_buf.len();
+                        continue;
+                    }
+                    col_pos = 0;
                     let takes_req = matches!(c, b'D' | b'h' | b'l' | b'N' | b'o' | b'w' | b'W');
                     let takes_opt = matches!(c, b'n' | b's' | b'S' | b'e' | b'i');
                     let arg: &[u8];
@@ -1551,6 +2054,21 @@ pub(super) fn cmd_pr(
         i += 1;
     }
 
+    if col_len > 0 {
+        let vlen = if col_len < col_buf.len() { col_len } else { col_buf.len() };
+        let val = &col_buf[..vlen];
+        if col_overflow {
+            return cols_error(val, out);
+        }
+        match parse_u64(val) {
+            Some(v) if v >= 1 && v as usize <= MAX_COLS => {
+                o.cols = v as usize;
+                o.cols_explicit = true;
+            }
+            _ => return cols_error(val, out),
+        }
+    }
+
     if o.merge {
         if o.cols_explicit {
             puts(out, "pr: cannot specify number of columns when printing in parallel\n");
@@ -1586,11 +2104,16 @@ pub(super) fn cmd_pr(
         o.width
     } else {
         let need = (cols - 1).saturating_mul(sep_len);
-        if o.width < need + cols {
+        let num_used = if o.merge && o.numbering && nfiles > 0 {
+            number_field_width(&o)
+        } else {
+            0
+        };
+        if num_used.saturating_add(need).saturating_add(cols) > o.width {
             puts(out, "pr: page width too narrow\n");
             return 1;
         }
-        (o.width - need) / cols
+        (o.width - num_used - need) / cols
     };
 
     let rows_cap = if o.omit_header { o.page_len } else { o.page_len - 10 };
@@ -1605,16 +2128,71 @@ pub(super) fn cmd_pr(
     if o.merge {
         reset_lines();
         let count = if nfiles == 0 { 1 } else { nfiles };
+        let mut stdin_count = 0usize;
+        if nfiles > 0 {
+            let mut sk = 0usize;
+            while sk < nfiles {
+                if files[sk] == b"-" {
+                    stdin_count += 1;
+                }
+                sk += 1;
+            }
+        }
+        let mut shared_base = 0usize;
+        let mut shared_total = 0usize;
+        let mut shared_loaded = false;
+        let mut stdin_seen = 0usize;
+        {
+            let s = st();
+            s.stdin_group_len = if stdin_count > 1 { stdin_count } else { 0 };
+            let mut sp = 0usize;
+            while sp < MAX_ARGS {
+                s.stdin_pos[sp] = usize::MAX;
+                sp += 1;
+            }
+        }
         let mut loaded = 0usize;
         let mut k = 0usize;
         while k < count {
             let name: Option<&[u8]> = if nfiles == 0 { None } else { Some(files[k]) };
+            if stdin_count > 1 && name == Some(b"-") {
+                if !shared_loaded {
+                    let before = st().nlines;
+                    match load_stream(shell, name, stdin, out, !o.no_file_warnings) {
+                        Loaded::Ok => {
+                            let after = st().nlines;
+                            shared_base = before;
+                            shared_total = after - before;
+                            shared_loaded = true;
+                        }
+                        Loaded::Err(e) => {
+                            rc = e;
+                        }
+                    }
+                }
+                if shared_loaded {
+                    let pos = stdin_seen;
+                    stdin_seen += 1;
+                    let rows = if shared_total > pos {
+                        (shared_total - pos + stdin_count - 1) / stdin_count
+                    } else {
+                        0
+                    };
+                    st().file_first[loaded] = shared_base;
+                    st().file_cnt[loaded] = rows;
+                    st().stdin_pos[loaded] = pos;
+                    loaded += 1;
+                }
+                k += 1;
+                continue;
+            }
             let before = st().nlines;
             match load_stream(shell, name, stdin, out, !o.no_file_warnings) {
                 Loaded::Ok => {
                     let after = st().nlines;
                     st().file_first[loaded] = before;
                     st().file_cnt[loaded] = after - before;
+                    st().stdin_pos[loaded] = usize::MAX;
                     loaded += 1;
                 }
                 Loaded::Err(e) => {
