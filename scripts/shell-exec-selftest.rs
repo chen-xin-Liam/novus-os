@@ -1434,6 +1434,7 @@ fn main() {
     test_shell_posix_644_comm_gnu_parity(&mut h);
     test_shell_posix_645_expand_tab_stops_gnu_parity(&mut h);
     test_shell_posix_646_fold_gnu_parity(&mut h);
+    test_shell_posix_647_paste_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7007,12 +7008,12 @@ fn test_shell_posix_493(h: &mut Harness) {
     h.expect("paste.cluster_d", "paste -d, /q1 /p3", 0, "a,x\n,y\n");
     h.expect("paste.options_after", "paste /p1 -d, /q2", 0, "a,1\nb,2\n");
     h.expect("paste.dashdash_file", "printf 'z\\n' > /-x; paste -- /-x /q1", 0, "z\ta\n");
-    h.expect("paste.dashdash_unknown", "paste -- -q", 1, "paste: -q: no such file\n");
-    h.expect("paste.missing_parallel_abort", "paste /nope /p1", 1, "paste: /nope: no such file\n");
-    h.expect("paste.dir_parallel", "paste /p1 /", 1, "paste: /: is a directory\n");
-    h.expect("paste.missing_serial_skip", "paste -s /nope /p1", 1, "paste: /nope: no such file\na\tb\n");
-    h.expect("paste.dir_serial_skip", "paste -s / /p1", 1, "paste: /: is a directory\na\tb\n");
-    h.expect("paste.missing_serial_only", "paste -s /nope", 1, "paste: /nope: no such file\n");
+    h.expect("paste.dashdash_unknown", "paste -- -q", 1, "paste: -q: No such file or directory\n");
+    h.expect("paste.missing_parallel_abort", "paste /nope /p1", 1, "paste: /nope: No such file or directory\n");
+    h.expect("paste.dir_parallel", "paste /p1 /", 1, "a\tpaste: /: Is a directory\n\nb\t\n");
+    h.expect("paste.missing_serial_skip", "paste -s /nope /p1", 1, "paste: /nope: No such file or directory\na\tb\n");
+    h.expect("paste.dir_serial_skip", "paste -s / /p1", 1, "\npaste: /: Is a directory\na\tb\n");
+    h.expect("paste.missing_serial_only", "paste -s /nope", 1, "paste: /nope: No such file or directory\n");
     h.expect("paste.bad_short", "paste -q", 1, "paste: invalid option -- 'q'\nTry 'paste --help' for more information.\n");
     h.expect("paste.bad_long", "paste --bogus", 1, "paste: unrecognized option '--bogus'\nTry 'paste --help' for more information.\n");
     h.expect("paste.missing_d", "paste -d", 1, "paste: option requires an argument -- 'd'\nTry 'paste --help' for more information.\n");
@@ -18921,5 +18922,64 @@ fn test_shell_posix_646_fold_gnu_parity(h: &mut Harness) {
              "\t\n\t\nb\n");
     h.expect("fold646.s_cr_replay", "printf 'a b\\rcdef\\n' | fold -w 3 -s", 0,
              "a \nb\rcde\nf\n");
+    h.sh = Shell::new(0);
+}
+
+/// Round 647: GNU paste 8.32 parity beyond append-style line joining:
+/// full help footer, ambiguous empty long options, c_maybe_quoting_style
+/// delimiter diagnostics, quotef() operand errors, and directory operands
+/// that GNU opens successfully and only fails on the first getc (serial
+/// emits its record terminator first; parallel reports mid-table and
+/// continues with saved delimiters for closed columns).
+fn test_shell_posix_647_paste_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect("paste647.setup",
+             "mkdir -p /tmp/t647/pdir '/tmp/t647/d 647'; cd /tmp/t647; printf 'a\\nb\\n' > pa; printf '1\\n2\\n3\\n' > pb; printf 'x\\ny\\n' > pc; printf 'p\\nq\\n' > pd; : > pe; printf 'a\\nb' > pn",
+             0, "");
+    h.expect("paste647.help_tail", "cd /tmp/t647; paste --help | tail -n 1", 0, "or available locally via: info '(coreutils) paste invocation'\n");
+    h.expect("paste647.help_bytes", "cd /tmp/t647; paste --help | wc -c", 0, "852\n");
+    h.expect("paste647.help_prefix", "cd /tmp/t647; paste --h | wc -c", 0, "852\n");
+    h.expect("paste647.help_translation", "cd /tmp/t647; paste --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("paste647.ambiguous_empty", "cd /tmp/t647; paste --=x", 1, "paste: option '--=x' is ambiguous; possibilities: '--serial' '--delimiters' '--zero-terminated' '--help' '--version'\nTry 'paste --help' for more information.\n");
+    h.expect("paste647.ambiguous_eq", "cd /tmp/t647; paste --==x", 1, "paste: option '--==x' is ambiguous; possibilities: '--serial' '--delimiters' '--zero-terminated' '--help' '--version'\nTry 'paste --help' for more information.\n");
+    h.expect("paste647.delim_backslash_plain", "cd /tmp/t647; paste -d 'x\\' pa", 1, "paste: delimiter list ends with an unescaped backslash: x\\\n");
+    h.expect("paste647.delim_backslash_colon", "cd /tmp/t647; paste -d 'a:b\\' pa", 1, "paste: delimiter list ends with an unescaped backslash: \"a:b\\\\\"\n");
+    h.expect("paste647.delim_backslash_control", "cd /tmp/t647; paste -d $'\\x01\\\\' pa", 1, "paste: delimiter list ends with an unescaped backslash: \"\\001\\\\\"\n");
+    h.expect("paste647.missing_space", "cd /tmp/t647; paste 'a b'", 1, "paste: 'a b': No such file or directory\n");
+    h.expect("paste647.missing_colon", "cd /tmp/t647; paste 'a:b'", 1, "paste: 'a:b': No such file or directory\n");
+    h.expect("paste647.missing_squote", "cd /tmp/t647; paste \"a'b\"", 1, "paste: \"a'b\": No such file or directory\n");
+    h.expect("paste647.missing_serial_quote", "cd /tmp/t647; paste -s 'a b'", 1, "paste: 'a b': No such file or directory\n");
+    h.expect("paste647.serial_dir_tail", "cd /tmp/t647; paste -s pa pdir", 1, "a\tb\n\npaste: pdir: Is a directory\n");
+    h.expect("paste647.serial_dir_head", "cd /tmp/t647; paste -s pdir pa", 1, "\npaste: pdir: Is a directory\na\tb\n");
+    h.expect("paste647.serial_dir_twice", "cd /tmp/t647; paste -s pdir pdir", 1, "\npaste: pdir: Is a directory\n\npaste: pdir: Is a directory\n");
+    h.expect("paste647.serial_empty_mid", "cd /tmp/t647; paste -s pa pe pb", 0, "a\tb\n\n1\t2\t3\n");
+    h.expect("paste647.serial_missing_continue", "cd /tmp/t647; paste -s nope pa", 1, "paste: nope: No such file or directory\na\tb\n");
+    h.expect("paste647.par_dir_mid", "cd /tmp/t647; paste pa pdir pb", 1, "a\tpaste: pdir: Is a directory\n\t1\nb\t\t2\n\t\t3\n");
+    h.expect("paste647.par_dir_head", "cd /tmp/t647; paste pdir pa pb", 1, "paste: pdir: Is a directory\n\ta\t1\n\tb\t2\n\t\t3\n");
+    h.expect("paste647.par_dir_tail", "cd /tmp/t647; paste pa pb pdir", 1, "a\t1\tpaste: pdir: Is a directory\n\nb\t2\t\n\t3\t\n");
+    h.expect("paste647.par_dir_twice_mid", "cd /tmp/t647; paste pa pdir pdir pb", 1, "a\tpaste: pdir: Is a directory\npaste: pdir: Is a directory\n\t\t1\nb\t\t\t2\n\t\t\t3\n");
+    h.expect("paste647.par_dir_twice_head", "cd /tmp/t647; paste pdir pdir pa pb", 1, "paste: pdir: Is a directory\npaste: pdir: Is a directory\n\t\ta\t1\n\t\tb\t2\n\t\t\t3\n");
+    h.expect("paste647.par_dir_only", "cd /tmp/t647; paste pdir pdir", 1, "paste: pdir: Is a directory\npaste: pdir: Is a directory\n");
+    h.expect("paste647.par_basic", "cd /tmp/t647; paste pa pb", 0, "a\t1\nb\t2\n\t3\n");
+    h.expect("paste647.par_empty_mid", "cd /tmp/t647; paste pa pe pb", 0, "a\t\t1\nb\t\t2\n\t\t3\n");
+    h.expect("paste647.par_no_trailing", "cd /tmp/t647; paste pa pn", 0, "a\ta\nb\tb\n");
+    h.expect("paste647.par_no_trailing_rev", "cd /tmp/t647; paste pn pa", 0, "a\ta\nb\tb\n");
+    h.expect("paste647.par_three", "cd /tmp/t647; paste pa pb pc", 0, "a\t1\tx\nb\t2\ty\n\t3\t\n");
+    h.expect("paste647.serial_basic", "cd /tmp/t647; paste -s pa pb pc", 0, "a\tb\n1\t2\t3\nx\ty\n");
+    h.expect("paste647.serial_delims", "cd /tmp/t647; paste -s -d ',;' pa pb pc", 0, "a,b\n1,2;3\nx,y\n");
+    h.expect("paste647.par_nul_delim", "cd /tmp/t647; paste -d '\\0,' pa pb pc", 0, "a1,x\nb2,y\n3,\n");
+    h.expect("paste647.serial_nul_delim", "cd /tmp/t647; paste -s -d '\\0,' pa pb pc", 0, "ab\n12,3\nxy\n");
+    h.expect("paste647.par_four_delims", "cd /tmp/t647; paste -d ',;' pa pb pc pd", 0, "a,1;x,p\nb,2;y,q\n,3;,\n");
+    h.expect("paste647.par_z_hex", "cd /tmp/t647; paste -z pa pb | xxd -p", 0, "610a620a09310a320a330a00\n");
+    h.expect("paste647.par_z_dir_hex", "cd /tmp/t647; paste -z pa pdir pb 2>&1 | xxd -p | tr -d '\\n'", 0, "610a620a0970617374653a20706469723a2049732061206469726563746f72790a09310a320a330a00");
+    h.expect("paste647.missing_abort_tail", "cd /tmp/t647; paste pa nope", 1, "paste: nope: No such file or directory\n");
+    h.expect("paste647.missing_abort_head", "cd /tmp/t647; paste nope pa", 1, "paste: nope: No such file or directory\n");
+    h.expect("paste647.missing_abort_mid", "cd /tmp/t647; paste pa pb nope", 1, "paste: nope: No such file or directory\n");
+    h.expect("paste647.dir_quoted_name", "cd /tmp/t647; paste 'd 647'", 1, "paste: 'd 647': Is a directory\n");
+    h.expect("paste647.dir_quoted_name_rows", "cd /tmp/t647; paste 'd 647' pa", 1, "paste: 'd 647': Is a directory\n\ta\n\tb\n");
+    h.expect("paste647.serial_dir_quoted_name", "cd /tmp/t647; paste -s 'd 647' pa", 1, "\npaste: 'd 647': Is a directory\na\tb\n");
+    h.expect("paste647.par_repeat_files", "cd /tmp/t647; paste pa pb pc pd pa pb", 0, "a\t1\tx\tp\ta\t1\nb\t2\ty\tq\tb\t2\n\t3\t\t\t\t3\n");
+    h.expect("paste647.serial_repeat_file", "cd /tmp/t647; paste -s pd pd pa", 0, "p\tq\np\tq\na\tb\n");
+    h.expect("paste647.serial_stdin_mid", "cd /tmp/t647; printf 'X\\nY\\n' | paste -s pa - pb", 0, "a\tb\nX\tY\n1\t2\t3\n");
     h.sh = Shell::new(0);
 }
