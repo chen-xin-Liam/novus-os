@@ -14,7 +14,7 @@
   "arch/x86_64/boot/scanout.c": 39,
   "arch/x86_64/boot/stage3.c": 322,
   "arch/x86_64/include/cpu.h": 8,
-  "arch/x86_64/include/uefi.h": 281,
+  "include/uefi/uefi.h": 281,
   "edk2/NovusSplash/LogoPixels.h": 285443,
   "edk2/NovusSplash/NovusSplash.c": 249,
   "edk2/NovusSplash/SpinnerFrames.h": 78860,

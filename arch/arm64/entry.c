@@ -38,8 +38,8 @@ static VOID arm64_put(const char *s) {
 
 static VOID arm64_put_hex(UINT64 v) {
   static const char digits[] = "0123456789ABCDEF";
-  CHAR16 buf[19];
-  UINT32 i;
+  CHAR16            buf[19];
+  UINT32            i;
 
   for (i = 0; i < 16u; i++) {
     buf[15u - i] = (CHAR16)(UINT8)digits[v & 0xFu];
@@ -54,12 +54,12 @@ static VOID arm64_put_hex(UINT64 v) {
 /* Total bytes the firmware reports, summed over the memory map. */
 static UINT64 arm64_memory_total(EFI_BOOT_SERVICES *bs) {
   EFI_MEMORY_DESCRIPTOR desc[ARM64_MEM_DESC_MAX];
-  UINTN size = sizeof(desc);
-  UINTN key = 0;
-  UINTN desc_size = 0;
-  UINT32 desc_ver = 0;
-  UINT32 i;
-  UINT64 total = 0;
+  UINTN                 size      = sizeof(desc);
+  UINTN                 key       = 0;
+  UINTN                 desc_size = 0;
+  UINT32                desc_ver  = 0;
+  UINT32                i;
+  UINT64                total = 0;
 
   if (bs == 0 || bs->GetMemoryMap == 0) {
     return 0u;
@@ -73,8 +73,8 @@ static UINT64 arm64_memory_total(EFI_BOOT_SERVICES *bs) {
   }
   for (i = 0; i < size / desc_size; i++) {
     const EFI_MEMORY_DESCRIPTOR *d =
-        (const EFI_MEMORY_DESCRIPTOR *)((const UINT8 *)desc +
-                                       (UINT64)i * desc_size);
+      (const EFI_MEMORY_DESCRIPTOR *)((const UINT8 *)desc +
+                                      (UINT64)i * desc_size);
 
     total += d->Pages * 4096u;
   }
@@ -83,10 +83,10 @@ static UINT64 arm64_memory_total(EFI_BOOT_SERVICES *bs) {
 
 /* The current GOP mode, if the firmware offers one. */
 static VOID arm64_report_display(EFI_BOOT_SERVICES *bs) {
-  EFI_GUID gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
-  EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = 0;
-  UINTN size = 0;
-  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = 0;
+  EFI_GUID                              gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+  EFI_GRAPHICS_OUTPUT_PROTOCOL         *gop      = 0;
+  UINTN                                 size     = 0;
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info     = 0;
 
   if (bs == 0 || bs->LocateProtocol == 0) {
     return;
@@ -113,7 +113,7 @@ static VOID arm64_report_display(EFI_BOOT_SERVICES *bs) {
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
   UINT64 memory;
 
-  (VOID)ImageHandle;
+  (VOID) ImageHandle;
   if (st == 0) {
     return EFI_INVALID_PARAMETER;
   }
