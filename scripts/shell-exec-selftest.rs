@@ -1441,6 +1441,7 @@ fn main() {
     test_shell_posix_651_uniq_gnu_parity(&mut h);
     test_shell_posix_652_tee_gnu_parity(&mut h);
     test_shell_posix_653_tac_gnu_parity(&mut h);
+    test_shell_posix_654_cmp_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12651,7 +12652,7 @@ fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {
      * EOF diagnostics, error status 2 and identical-operand shortcut. */
     let setup = "mkdir -p /tmp/c617; echo abc >/tmp/c617/a; echo abd >/tmp/c617/b; printf ab >/tmp/c617/c; printf 'x' >/tmp/c617/e; printf 'ab' >/tmp/c617/d; ";
     h.expect_out("cmp617.diff", &format!("{}cmp /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
-        "/tmp/c617/a /tmp/c617/b differ: byte 3, line 1\nrc=1\n");
+        "/tmp/c617/a /tmp/c617/b differ: char 3, line 1\nrc=1\n");
     h.expect_out("cmp617.eof", &format!("{}cmp /tmp/c617/a /tmp/c617/c; echo rc=$?", setup),
         "cmp: EOF on /tmp/c617/c after byte 2, in line 1\nrc=1\n");
     h.expect_out("cmp617.quiet", &format!("{}cmp -s /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
@@ -12665,7 +12666,7 @@ fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {
     h.expect_out("cmp617.list_oct3", &format!("{}printf 'a\\377' >/tmp/c617/l; printf 'b\\007' >/tmp/c617/m; cmp -l /tmp/c617/l /tmp/c617/m; echo rc=$?", setup),
         "1 141 142\n2 377   7\nrc=1\n");
     h.expect_out("cmp617.list_bytes", &format!("{}cmp -bl /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
-        "3 143 c 144 d\nrc=1\n");
+        "3 143 c    144 d\nrc=1\n");
     h.expect_out("cmp617.limit_short", &format!("{}cmp -n 2 /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
         "rc=0\n");
     h.expect_out("cmp617.limit_zero", &format!("{}cmp -n 0 /tmp/c617/a /tmp/c617/b; echo rc=$?", setup),
@@ -12673,13 +12674,13 @@ fn test_shell_posix_617_cmp_shuf(h: &mut Harness) {
     h.expect_out("cmp617.stdin", "printf abc | cmp -n 3 /tmp/c617/a -; echo rc=$?",
         "rc=0\n");
     h.expect_out("cmp617.stdin_diff", &format!("{}printf x | cmp /tmp/c617/a -; echo rc=$?", setup),
-        "/tmp/c617/a - differ: byte 1, line 1\nrc=1\n");
+        "/tmp/c617/a - differ: char 1, line 1\nrc=1\n");
     h.expect_out("cmp617.skip", &format!("{}cmp -i 3 /tmp/c617/a /tmp/c617/e; echo rc=$?", setup),
         "cmp: EOF on /tmp/c617/e which is empty\nrc=1\n");
     h.expect_out("cmp617.skip_pair", &format!("{}cmp -i 2:1 /tmp/c617/a /tmp/c617/d; echo rc=$?", setup),
-        "/tmp/c617/a /tmp/c617/d differ: byte 1, line 1\nrc=1\n");
+        "/tmp/c617/a /tmp/c617/d differ: char 1, line 1\nrc=1\n");
     h.expect_out("cmp617.skip_operand", &format!("{}cmp /tmp/c617/a /tmp/c617/b 2; echo rc=$?", setup),
-        "/tmp/c617/a /tmp/c617/b differ: byte 1, line 1\nrc=1\n");
+        "/tmp/c617/a /tmp/c617/b differ: char 1, line 1\nrc=1\n");
     h.expect_out("cmp617.missing_operand", "cmp; echo rc=$?",
         "cmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
     h.expect_out("cmp617.missing_file", "cmp /tmp/c617/nope /tmp/c617/a; echo rc=$?",
@@ -19472,5 +19473,224 @@ fn test_shell_posix_653_tac_gnu_parity(h: &mut Harness) {
     h.expect_out("tac653.regex_class_s", r#"printf '%s' 'a b' | tac -r -s '\s'"#, "ba ");
     h.expect_out("tac653.options_after_operand", "mkdir -p /tmp/t653/o1; cd /tmp/t653/o1; printf 'aXbXc' > f; tac f -s X; echo rc=$?",
         "cbXaXrc=0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_654_cmp_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* cmp: GNU diffutils 3.8 full help, long-option declaration order and
+     * abbreviation/argument diagnostics, strtoumax suffix parsing, -i/-n
+     * accumulation, same-file/quiet/directory ordering, skip line reset,
+     * -l width and -l -b spacing. */
+    h.expect_out("cmp654.setup",
+        "mkdir -p /tmp/t654/d '/tmp/t654/~'; cd /tmp/t654; printf 'abc\\n' > f; printf 'abd\\n' > g; printf 'aX' > u; printf 'aY' > v; printf '' > e; printf 'a\\nb\\n' > h; printf 'a\\nc\\n' > i; printf '0123456789' > F; printf 'abcdefghij' > G; printf 'a' > '/tmp/t654/~/x'; printf 'b' > tilde_ref; printf '\\001\\200\\177\\000' > l; printf '\\002\\001\\002\\001' > m; printf 'abc' > p; printf 'abcde' > q; printf 'abX' > px; printf 'abY' > py; printf 'a' > ./-s; echo ok",
+        "ok\n");
+
+    h.expect_out("cmp654.help_md5", "cmp --help | md5sum",
+        "efe53f2f08f955f4ae2e9c1bcdaa4dba  -\n");
+    h.expect_out("cmp654.help_bytes", "cmp --help | wc -c", "1315\n");
+    h.expect_out("cmp654.help_tail", "cmp --help | tail -n 1",
+        "General help using GNU software: <https://www.gnu.org/gethelp/>\n");
+    h.expect_out("cmp654.help_mandatory", "cmp --help | grep 'Mandatory arguments'",
+        "Mandatory arguments to long options are mandatory for short options too.\n");
+    h.expect_out("cmp654.help_abbrev", "cmp --h | md5sum",
+        "efe53f2f08f955f4ae2e9c1bcdaa4dba  -\n");
+    h.expect_out("cmp654.help_after_operand", "cd /tmp/t654; cmp f g --help | md5sum",
+        "efe53f2f08f955f4ae2e9c1bcdaa4dba  -\n");
+    h.expect_out("cmp654.version_short", "cmp -v; echo rc=$?",
+        "cmp (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("cmp654.version_abbrev", "cmp --vers; echo rc=$?",
+        "cmp (Novus OS nsh) 1.0\nrc=0\n");
+
+    h.expect_out("cmp654.ambig_ver", "cd /tmp/t654; cmp --ver f g; echo rc=$?",
+        "cmp: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ambig_ver_eq", "cd /tmp/t654; cmp --v=1 f g; echo rc=$?",
+        "cmp: option '--v=1' is ambiguous; possibilities: '--verbose' '--version'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ambig_print_prefix", "cd /tmp/t654; cmp --print- f g; echo rc=$?",
+        "cmp: option '--print-' is ambiguous; possibilities: '--print-bytes' '--print-chars'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ambig_p", "cd /tmp/t654; cmp --p f g; echo rc=$?",
+        "cmp: option '--p' is ambiguous; possibilities: '--print-bytes' '--print-chars'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ambig_empty_eq", "cd /tmp/t654; cmp --=x f g; echo rc=$?",
+        "cmp: option '--=x' is ambiguous; possibilities: '--print-bytes' '--print-chars' '--ignore-initial' '--verbose' '--bytes' '--silent' '--quiet' '--version' '--help'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.unknown_eq", "cd /tmp/t654; cmp --bogus=1 f g; echo rc=$?",
+        "cmp: unrecognized option '--bogus=1'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.print_bytes_arg", "cd /tmp/t654; cmp --print-bytes=1 f g; echo rc=$?",
+        "cmp: option '--print-bytes' doesn't allow an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.print_b_arg", "cd /tmp/t654; cmp --print-b=1 f g; echo rc=$?",
+        "cmp: option '--print-bytes' doesn't allow an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.print_chars_arg", "cd /tmp/t654; cmp --print-chars=1 f g; echo rc=$?",
+        "cmp: option '--print-chars' doesn't allow an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.help_arg", "cmp --help=1; echo rc=$?",
+        "cmp: option '--help' doesn't allow an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.version_arg", "cmp --version=1; echo rc=$?",
+        "cmp: option '--version' doesn't allow an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.bytes_missing", "cmp --bytes; echo rc=$?",
+        "cmp: option '--bytes' requires an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.bytes_abbrev_missing", "cmp --by; echo rc=$?",
+        "cmp: option '--bytes' requires an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_missing", "cmp --ignore-initial; echo rc=$?",
+        "cmp: option '--ignore-initial' requires an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_abbrev_missing", "cmp --ig; echo rc=$?",
+        "cmp: option '--ignore-initial' requires an argument\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.short_i_missing", "cmp -i; echo rc=$?",
+        "cmp: option requires an argument -- 'i'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.short_n_missing", "cmp -sn; echo rc=$?",
+        "cmp: option requires an argument -- 'n'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.short_bad", "cmp -x f g; echo rc=$?",
+        "cmp: invalid option -- 'x'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.short_bad_cluster", "cmp -sx f g; echo rc=$?",
+        "cmp: invalid option -- 'x'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.conflict_ls", "cmp -ls; echo rc=$?",
+        "cmp: options -l and -s are incompatible\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.conflict_ls_help", "cmp -ls --help; echo rc=$?",
+        "cmp: options -l and -s are incompatible\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.conflict_sl", "cd /tmp/t654; cmp -sl f g; echo rc=$?",
+        "cmp: options -l and -s are incompatible\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.conflict_after_bad", "cmp --bad -ls; echo rc=$?",
+        "cmp: unrecognized option '--bad'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.missing", "cmp; echo rc=$?",
+        "cmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.missing_after_b", "cmp -b; echo rc=$?",
+        "cmp: missing operand after '-b'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.missing_after_quiet", "cmp --quiet; echo rc=$?",
+        "cmp: missing operand after '--quiet'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.missing_after_dashdash", "cmp --; echo rc=$?",
+        "cmp: missing operand after '--'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.missing_after_arg", "cmp --bytes 1; echo rc=$?",
+        "cmp: missing operand after '1'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.extra_operand", "cd /tmp/t654; cmp f g 1 2 3; echo rc=$?",
+        "cmp: extra operand '3'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.extra_after_badskip", "cd /tmp/t654; cmp f g bad 2 3; echo rc=$?",
+        "cmp: invalid --ignore-initial value 'bad'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.extra_badskip2", "cd /tmp/t654; cmp f g 1 bad 3; echo rc=$?",
+        "cmp: invalid --ignore-initial value 'bad'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+
+    h.expect_out("cmp654.short_c", "cd /tmp/t654; cmp -c f g; echo rc=$?",
+        "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp654.print_b", "cd /tmp/t654; cmp --print-b f g; echo rc=$?",
+        "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp654.print_chars", "cd /tmp/t654; cmp --print-chars f g; echo rc=$?",
+        "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp654.bytes_sep", "cd /tmp/t654; cmp --bytes 1 u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.bytes_abbrev_eq", "cd /tmp/t654; cmp --by=2 u v; echo rc=$?",
+        "u v differ: char 2, line 1\nrc=1\n");
+    h.expect_out("cmp654.bytes_empty", "cd /tmp/t654; cmp --bytes= f g; echo rc=$?",
+        "cmp: invalid --bytes value ''\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_sep", "cd /tmp/t654; cmp --ignore-initial 1 u v; echo rc=$?",
+        "u v differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.ignore_abbrev", "cd /tmp/t654; cmp --ig 1 f g; echo rc=$?",
+        "f g differ: char 2, line 1\nrc=1\n");
+    h.expect_out("cmp654.ignore_empty", "cd /tmp/t654; cmp --ignore-initial= f g; echo rc=$?",
+        "cmp: invalid --ignore-initial value ''\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.short_i_attached", "cd /tmp/t654; cmp -i1:1 u v; echo rc=$?",
+        "u v differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.short_n_attached", "cd /tmp/t654; cmp -n1 u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.n_limit_min", "cd /tmp/t654; cmp -n2 -n3 px py; echo rc=$?; cmp -n3 -n2 px py; echo rc=$?",
+        "rc=0\nrc=0\n");
+    h.expect_out("cmp654.i_limit_max", "cd /tmp/t654; cmp -i1 u v 0; echo rc=$?; cmp -i1:0 u v 0 1; echo rc=$?",
+        "u v differ: char 1, line 1\nrc=1\nu v differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.ignore_colon_empty", "cd /tmp/t654; cmp -i 1: f g; echo rc=$?",
+        "cmp: invalid --ignore-initial value ''\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_colon_chain", "cd /tmp/t654; cmp -i 1:2:3 f g; echo rc=$?",
+        "cmp: invalid --ignore-initial value '2:3'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_colon_first", "cd /tmp/t654; cmp -i x:2 f g; echo rc=$?",
+        "cmp: invalid --ignore-initial value 'x:2'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.ignore_colon_second", "cd /tmp/t654; cmp -i 1:x f g; echo rc=$?",
+        "cmp: invalid --ignore-initial value 'x'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+
+    h.expect_out("cmp654.num_hex", "cd /tmp/t654; cmp -n 0x1 u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.num_octal", "cd /tmp/t654; cmp -n 010 u v; echo rc=$?",
+        "u v differ: char 2, line 1\nrc=1\n");
+    h.expect_out("cmp654.num_plus_space", "cd /tmp/t654; cmp -n ' +1' u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.num_neg_zero", "cd /tmp/t654; cmp -n -0 u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.num_bad_octal", "cd /tmp/t654; cmp -n 08 f g; echo rc=$?",
+        "cmp: invalid --bytes value '08'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.num_bad_hex", "cd /tmp/t654; cmp -n 0x f g; echo rc=$?",
+        "cmp: invalid --bytes value '0x'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.num_bad_kib", "cd /tmp/t654; cmp -n 1kib f g; echo rc=$?",
+        "cmp: invalid --bytes value '1kib'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.num_zero_z", "cd /tmp/t654; cmp -n 0Z u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.num_one_z", "cd /tmp/t654; cmp -n 1Z u v; echo rc=$?",
+        "cmp: invalid --bytes value '1Z'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.num_kib", "cd /tmp/t654; cmp -n 1KiB u v; echo rc=$?",
+        "u v differ: char 2, line 1\nrc=1\n");
+    h.expect_out("cmp654.num_max_i64", "cd /tmp/t654; cmp -n 9223372036854775807 u v; echo rc=$?",
+        "u v differ: char 2, line 1\nrc=1\n");
+    h.expect_out("cmp654.num_over_i64", "cd /tmp/t654; cmp -n 9223372036854775808 u v; echo rc=$?",
+        "cmp: invalid --bytes value '9223372036854775808'\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+    h.expect_out("cmp654.num_trailing_space", "cd /tmp/t654; cmp -n '1 ' u v; echo rc=$?",
+        "cmp: invalid --bytes value '1 '\ncmp: Try 'cmp --help' for more information.\nrc=2\n");
+
+    h.expect_out("cmp654.diff_char", "cd /tmp/t654; cmp f g; echo rc=$?",
+        "f g differ: char 3, line 1\nrc=1\n");
+    h.expect_out("cmp654.diff_b_byte", "cd /tmp/t654; cmp -b f g; echo rc=$?",
+        "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp654.diff_l", "cd /tmp/t654; cmp -l f g; echo rc=$?",
+        "3 143 144\nrc=1\n");
+    h.expect_out("cmp654.diff_lb_pad", "cd /tmp/t654; cmp -lb f g; echo rc=$?",
+        "3 143 c    144 d\nrc=1\n");
+    h.expect_out("cmp654.diff_lb_high", "cd /tmp/t654; cmp -lb l m; echo rc=$?",
+        "1   1 ^A     2 ^B\n2 200 M-^@   1 ^A\n3 177 ^?     2 ^B\n4   0 ^@     1 ^A\nrc=1\n");
+    h.expect_out("cmp654.width_head", "cd /tmp/t654; cmp -l F G | head -n 2",
+        " 1  60 141\n 2  61 142\n");
+    h.expect_out("cmp654.width_tail", "cd /tmp/t654; cmp -l F G | tail -n 1",
+        "10  71 152\n");
+    h.expect_out("cmp654.width_limit", "cd /tmp/t654; cmp -l -n2 F G; echo rc=$?",
+        "1  60 141\n2  61 142\nrc=1\n");
+    h.expect_out("cmp654.width_skip", "cd /tmp/t654; cmp -l -i1 F G | head -n 1",
+        "1  61 142\n");
+    h.expect_out("cmp654.eof_empty", "cd /tmp/t654; cmp e g; echo rc=$?",
+        "cmp: EOF on e which is empty\nrc=1\n");
+    h.expect_out("cmp654.eof_after_skip", "cd /tmp/t654; cmp p q 1 1; echo rc=$?",
+        "cmp: EOF on p after byte 2, in line 1\nrc=1\n");
+    h.expect_out("cmp654.skip_resets_line", "cd /tmp/t654; cmp h i 2 2; echo rc=$?",
+        "h i differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.same_skip1", "cd /tmp/t654; cmp f f 1; echo rc=$?",
+        "f f differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.same_skip10", "cd /tmp/t654; cmp f f 10; echo rc=$?",
+        "cmp: EOF on f which is empty\nrc=1\n");
+    h.expect_out("cmp654.same_i_equal", "cd /tmp/t654; cmp -i1 f f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.same_dot", "cd /tmp/t654; cmp f ./f; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.same_dot_skip", "cd /tmp/t654; cmp f ./f 1; echo rc=$?",
+        "f ./f differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.same_dir_dot", "cd /tmp/t654; cmp d ./d; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.same_dir_skip", "cd /tmp/t654; cmp d d 1; echo rc=$?",
+        "cmp: d: Is a directory\nrc=2\n");
+    h.expect_out("cmp654.same_dir_equal_skip", "cd /tmp/t654; cmp d d 1 1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.same_missing", "cmp /nowhere /nowhere; echo rc=$?",
+        "cmp: /nowhere: No such file or directory\nrc=2\n");
+    h.expect_out("cmp654.empty_name", "cd /tmp/t654; cmp '' f; echo rc=$?",
+        "cmp: : No such file or directory\nrc=2\n");
+    h.expect_out("cmp654.quiet_missing", "cd /tmp/t654; cmp -s /nowhere f; echo rc=$?",
+        "rc=2\n");
+    h.expect_out("cmp654.quiet_directory", "cd /tmp/t654; cmp -s d f; echo rc=$?",
+        "cmp: d: Is a directory\nrc=2\n");
+    h.expect_out("cmp654.dir_then_missing", "cd /tmp/t654; cmp d /nowhere; echo rc=$?",
+        "cmp: /nowhere: No such file or directory\nrc=2\n");
+    h.expect_out("cmp654.missing_then_dir_quiet", "cd /tmp/t654; cmp -s /nowhere d; echo rc=$?",
+        "rc=2\n");
+    h.expect_out("cmp654.stdin_single_dash", "printf abc | cmp -; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.stdin_both_skip", "printf abc | cmp - - 1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("cmp654.stdin_pipe_width", "printf 'Zb' | cmp -l - /tmp/t654/u; echo rc=$?",
+        "1 132 141\n2 142 130\nrc=1\n");
+    h.expect_out("cmp654.tilde_literal", "cd /tmp/t654; cmp '~/x' tilde_ref; echo rc=$?",
+        "~/x tilde_ref differ: char 1, line 1\nrc=1\n");
+    h.expect_out("cmp654.options_after_operand", "cd /tmp/t654; cmp f g -b; echo rc=$?",
+        "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
+    h.expect_out("cmp654.dashdash_operand", "cd /tmp/t654; cmp -- -s f; echo rc=$?",
+        "cmp: EOF on -s after byte 1, in line 1\nrc=1\n");
     h.sh = Shell::new(0);
 }
