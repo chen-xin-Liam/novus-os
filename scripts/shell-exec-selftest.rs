@@ -1437,6 +1437,7 @@ fn main() {
     test_shell_posix_647_paste_gnu_parity(&mut h);
     test_shell_posix_648_pr_gnu_parity(&mut h);
     test_shell_posix_649_shuf_gnu_parity(&mut h);
+    test_shell_posix_650_fmt_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12573,7 +12574,7 @@ fn test_shell_posix_618_tsort_fmt(h: &mut Harness) {
     h.expect_out("fmt618.bad_option", "fmt --bad; echo rc=$?",
         "fmt: unrecognized option '--bad'\nTry 'fmt --help' for more information.\nrc=1\n");
     h.expect_out("fmt618.missing_file", "fmt /tmp/f618/nope; echo rc=$?",
-        "fmt: /tmp/f618/nope: No such file or directory\nrc=1\n");
+        "fmt: cannot open '/tmp/f618/nope' for reading: No such file or directory\nrc=1\n");
     h.expect_out("fmt618.help", "fmt --help | head -n 1",
         "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
     h.sh = Shell::new(0);
@@ -19125,3 +19126,110 @@ fn test_shell_posix_649_shuf_gnu_parity(h: &mut Harness) {
         "shuf: option '--output' requires an argument\nTry 'shuf --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
+
+fn test_shell_posix_650_fmt_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* fmt: GNU 8.32 help/ancillary text, getopt_long prefix abbreviations and
+     * ambiguity diagnostics, deferred xdectoumax numeric parsing (leading
+     * blanks, '+', range/overflow errno classes), old -WIDTH first-argument
+     * rule, and canonical open diagnostics / directory operand behavior. */
+    h.expect_out("fmt650.help_md5", "fmt --help | md5sum",
+        "7968d8ae217051c0f071a008ce27233a  -\n");
+    h.expect_out("fmt650.help_bytes", "fmt --help | wc -c", "1222\n");
+    h.expect_out("fmt650.help_tail", "fmt --help | tail -1",
+        "or available locally via: info '(coreutils) fmt invocation'\n");
+    h.expect_out("fmt650.help_abbrev", "fmt --he | md5sum",
+        "7968d8ae217051c0f071a008ce27233a  -\n");
+    h.expect_out("fmt650.version_abbrev", "fmt --ver", "fmt (Novus OS nsh) 1.0\n");
+    h.expect_out("fmt650.long_w_abbrev", "printf 'hello world this is a test\\n' | fmt --w 10",
+        "hello\nworld\nthis is\na test\n");
+    h.expect_out("fmt650.long_wid_eq", "printf 'hello world this is a test\\n' | fmt --wid=10",
+        "hello\nworld\nthis is\na test\n");
+    h.expect_out("fmt650.long_goal_abbrev", "printf 'one two three four five six seven eight nine ten\\n' | fmt --go=8 -w 14",
+        "one two three\nfour five six\nseven eight\nnine ten\n");
+    h.expect_out("fmt650.long_c", "printf '  first line words here\\n  second line more words\\n' | fmt --c -w 20",
+        "  first line words\n  here second line\n  more words\n");
+    h.expect_out("fmt650.long_t", "printf 'a b c d e\\n  f g h i\\n' | fmt --t -w 8",
+        "a b c d\n  e f g\n  h i\n");
+    h.expect_out("fmt650.long_u", "printf 'a   b.  c   d\\n' | fmt --u -w 10",
+        "a b.  c d\n");
+    h.expect_out("fmt650.long_s", "printf 'a b c d\\n' | fmt --s -w 5", "a b\nc d\n");
+    h.expect_out("fmt650.long_p_abbrev", "printf '> a b c d e f\\n> g h\\n' | fmt --p '> ' -w 12",
+        "> a b c d e\n> f g h\n");
+    h.expect_out("fmt650.prefix_empty", "printf 'hello world this is a test\\n' | fmt --prefix=",
+        "hello world this is a test\n");
+    h.expect_out("fmt650.p_missing", "fmt --p; echo rc=$?",
+        "fmt: option '--prefix' requires an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.g_missing", "fmt --g; echo rc=$?",
+        "fmt: option '--goal' requires an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.wid_missing", "fmt --wid; echo rc=$?",
+        "fmt: option '--width' requires an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.help_no_arg", "fmt --help=x; echo rc=$?",
+        "fmt: option '--help' doesn't allow an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.split_no_arg", "fmt --sp=x; echo rc=$?",
+        "fmt: option '--split-only' doesn't allow an argument\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.unrecognized", "fmt --foo=bar; echo rc=$?",
+        "fmt: unrecognized option '--foo=bar'\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.ambiguous", "fmt --=x; echo rc=$?",
+        "fmt: option '--=x' is ambiguous; possibilities: '--crown-margin' '--prefix' '--split-only' '--tagged-paragraph' '--uniform-spacing' '--width' '--goal' '--help' '--version'\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.old_width", "printf 'hello world this is a test\\n' | fmt -10",
+        "hello\nworld\nthis is\na test\n");
+    h.expect_out("fmt650.old_width_bad", "fmt -1a </dev/null; echo rc=$?",
+        "fmt: invalid width: '1a'\nrc=1\n");
+    h.expect_out("fmt650.old_width_help", "fmt -10 --help | head -1",
+        "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
+    h.expect_out("fmt650.digit_not_first", "fmt -c -10 </dev/null; echo rc=$?",
+        "fmt: invalid option -- 1; -WIDTH is recognized only when it is the first\noption; use -w N instead\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.digit_after_arg", "fmt -w 10 -5 </dev/null; echo rc=$?",
+        "fmt: invalid option -- 5; -WIDTH is recognized only when it is the first\noption; use -w N instead\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.bad_width_then_help", "fmt -w abc --help | head -1",
+        "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
+    h.expect_out("fmt650.bad_width_then_badopt", "fmt -w abc --bad </dev/null; echo rc=$?",
+        "fmt: unrecognized option '--bad'\nTry 'fmt --help' for more information.\nrc=1\n");
+    h.expect_out("fmt650.width_plus", "printf 'hello world this is a test\\n' | fmt -w +10",
+        "hello\nworld\nthis is\na test\n");
+    h.expect_out("fmt650.width_lead_blank", "printf 'hello world this is a test\\n' | fmt -w '  +10'",
+        "hello\nworld\nthis is\na test\n");
+    h.expect_out("fmt650.width_trailing_blank", "fmt -w '10 ' </dev/null; echo rc=$?",
+        "fmt: invalid width: '10 '\nrc=1\n");
+    h.expect_out("fmt650.width_negative", "fmt -w -5 </dev/null; echo rc=$?",
+        "fmt: invalid width: '-5'\nrc=1\n");
+    h.expect_out("fmt650.width_empty", "fmt --width= </dev/null; echo rc=$?",
+        "fmt: invalid width: ''\nrc=1\n");
+    h.expect_out("fmt650.width_overflow_u64", "fmt -w 18446744073709551616 </dev/null; echo rc=$?",
+        "fmt: invalid width: '18446744073709551616': Value too large for defined data type\nrc=1\n");
+    h.expect_out("fmt650.width_large_heuristic", "fmt -w 2147483646 </dev/null; echo rc=$?",
+        "fmt: invalid width: '2147483646': Value too large for defined data type\nrc=1\n");
+    h.expect_out("fmt650.width_out_of_range", "fmt -w 1000000000 </dev/null; echo rc=$?",
+        "fmt: invalid width: '1000000000': Numerical result out of range\nrc=1\n");
+    h.expect_out("fmt650.width_max_ok", "printf 'hello world this is a test\\n' | fmt -w 2500",
+        "hello world this is a test\n");
+    h.expect_out("fmt650.goal_over_width", "fmt -g 51 -w 50 </dev/null; echo rc=$?",
+        "fmt: invalid width: '51': Numerical result out of range\nrc=1\n");
+    h.expect_out("fmt650.invalid_width_quote", "fmt -w \"a'b\" </dev/null; echo rc=$?",
+        "fmt: invalid width: 'a\\'b'\nrc=1\n");
+    h.expect_out("fmt650.width_abbrev_bad", "fmt --wid=abc </dev/null; echo rc=$?",
+        "fmt: invalid width: 'abc'\nrc=1\n");
+    h.expect_out("fmt650.goal_width_abbrev_ok", "printf 'hello world this is a test\\n' | fmt --g=50 --w=50",
+        "hello world this is a test\n");
+    h.expect_out("fmt650.missing_file", "mkdir -p /tmp/t650; fmt /tmp/t650/nope; echo rc=$?",
+        "fmt: cannot open '/tmp/t650/nope' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.two_missing", "mkdir -p /tmp/t650; fmt /tmp/t650/nope /tmp/t650/more; echo rc=$?",
+        "fmt: cannot open '/tmp/t650/nope' for reading: No such file or directory\nfmt: cannot open '/tmp/t650/more' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.empty_operand", "fmt ''; echo rc=$?",
+        "fmt: cannot open '' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.space_operand", "mkdir -p /tmp/t650; fmt '/tmp/t650/a b'; echo rc=$?",
+        "fmt: cannot open '/tmp/t650/a b' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.apostrophe_operand", "mkdir -p /tmp/t650; fmt \"/tmp/t650/a'b\"; echo rc=$?",
+        "fmt: cannot open \"/tmp/t650/a'b\" for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.both_quote_operand", "mkdir -p /tmp/t650; fmt '/tmp/t650/a'\"'\"'b\"c'; echo rc=$?",
+        "fmt: cannot open '/tmp/t650/a'\\''b\"c' for reading: No such file or directory\nrc=1\n");
+    h.expect_out("fmt650.dir_operand_skipped", "mkdir -p /tmp/t650/d; printf 'a b c d e f\\n' >/tmp/t650/f; fmt -w 8 /tmp/t650/d /tmp/t650/f; echo rc=$?",
+        "a b c d\ne f\nrc=0\n");
+    h.expect_out("fmt650.dir_only", "mkdir -p /tmp/t650/d; fmt /tmp/t650/d; echo rc=$?", "rc=0\n");
+    h.expect_out("fmt650.dashdash_operand", "fmt -- -10; echo rc=$?",
+        "fmt: cannot open '-10' for reading: No such file or directory\nrc=1\n");
+    h.sh = Shell::new(0);
+}
+

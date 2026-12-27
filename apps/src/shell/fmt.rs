@@ -13,8 +13,29 @@ use core::cell::UnsafeCell;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
-const FMT_HELP: &str =
-    "Usage: fmt [-WIDTH] [OPTION]... [FILE]...\nReformat each paragraph in the FILE(s), writing to standard output.\nThe option -WIDTH is an abbreviated form of --width=DIGITS.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -c, --crown-margin        preserve indentation of first two lines\n  -p, --prefix=STRING       reformat only lines beginning with STRING,\n                              reattaching the prefix to reformatted lines\n  -s, --split-only          split long lines, but do not refill\n  -t, --tagged-paragraph    indentation of first line different from second\n  -u, --uniform-spacing     one space between words, two after sentences\n  -w, --width=WIDTH         maximum line width (default of 75 columns)\n  -g, --goal=WIDTH          goal width (default of 93% of width)\n      --help                display this help and exit\n      --version             output version information and exit\n";
+const FMT_HELP: &str = r#"Usage: fmt [-WIDTH] [OPTION]... [FILE]...
+Reformat each paragraph in the FILE(s), writing to standard output.
+The option -WIDTH is an abbreviated form of --width=DIGITS.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -c, --crown-margin        preserve indentation of first two lines
+  -p, --prefix=STRING       reformat only lines beginning with STRING,
+                              reattaching the prefix to reformatted lines
+  -s, --split-only          split long lines, but do not refill
+  -t, --tagged-paragraph    indentation of first line different from second
+  -u, --uniform-spacing     one space between words, two after sentences
+  -w, --width=WIDTH         maximum line width (default of 75 columns)
+  -g, --goal=WIDTH          goal width (default of 93% of width)
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/fmt>
+or available locally via: info '(coreutils) fmt invocation'
+"#;
 
 const PARA_CAP: usize = 64 * 1024;
 const MAX_WORDS: usize = 2048;
@@ -657,52 +678,167 @@ fn process_stream(
     format_stream(fd, stdin, cfg, out)
 }
 
-fn open_input(shell: &Shell, name: &[u8], out: &mut dyn Sink) -> Option<u64> {
+enum OpenedInput {
+    Fd(u64),
+    Empty,
+    Failed,
+}
+
+const INT_MAX_HALF: u64 = 2_147_483_647 / 2;
+
+#[derive(Clone, Copy)]
+enum FmtNumErr {
+    Invalid,
+    OutOfRange,
+    TooLarge,
+}
+
+fn put_quote_arg(out: &mut dyn Sink, b: &[u8]) {
+    puts(out, "'");
+    for &c in b {
+        match c {
+            b'\\' => puts(out, "\\\\"),
+            b'\'' => puts(out, "\\'"),
+            b'\t' => puts(out, "\\t"),
+            b'\n' => puts(out, "\\n"),
+            b'\r' => puts(out, "\\r"),
+            0x0b => puts(out, "\\v"),
+            0x0c => puts(out, "\\f"),
+            0x07 => puts(out, "\\a"),
+            0x08 => puts(out, "\\b"),
+            0x00..=0x1f | 0x7f => {
+                let oct = [b'\\', b'0' + ((c >> 6) & 7), b'0' + ((c >> 3) & 7), b'0' + (c & 7)];
+                out.write(&oct);
+            }
+            _ => out.write(&[c]),
+        }
+    }
+    puts(out, "'");
+}
+
+fn num_diag(out: &mut dyn Sink, arg: &[u8], err: FmtNumErr) {
+    puts(out, "fmt: invalid width: ");
+    put_quote_arg(out, arg);
+    match err {
+        FmtNumErr::Invalid => puts(out, "\n"),
+        FmtNumErr::OutOfRange => puts(out, ": Numerical result out of range\n"),
+        FmtNumErr::TooLarge => puts(out, ": Value too large for defined data type\n"),
+    }
+}
+
+fn parse_fmt_num(s: &[u8], max: u64) -> Result<u64, FmtNumErr> {
+    let mut i = 0usize;
+    while i < s.len()
+        && matches!(s[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+    {
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'+' {
+        i += 1;
+    }
+    if i >= s.len() {
+        return Err(FmtNumErr::Invalid);
+    }
+    let mut v: u64 = 0;
+    while i < s.len() {
+        let c = s[i];
+        if !c.is_ascii_digit() {
+            return Err(FmtNumErr::Invalid);
+        }
+        v = v.checked_mul(10).ok_or(FmtNumErr::TooLarge)?;
+        v = v.checked_add((c - b'0') as u64).ok_or(FmtNumErr::TooLarge)?;
+        i += 1;
+    }
+    if v > max {
+        if v > INT_MAX_HALF {
+            Err(FmtNumErr::TooLarge)
+        } else {
+            Err(FmtNumErr::OutOfRange)
+        }
+    } else {
+        Ok(v)
+    }
+}
+
+fn put_quoteaf(out: &mut dyn Sink, name: &[u8]) {
+    let has_sq = name.contains(&b'\'');
+    let has_dq = name.contains(&b'"');
+    if !has_sq {
+        puts(out, "'");
+        putb(out, name);
+        puts(out, "'");
+    } else if !has_dq {
+        puts(out, "\"");
+        putb(out, name);
+        puts(out, "\"");
+    } else {
+        puts(out, "'");
+        for &c in name {
+            if c == b'\'' {
+                puts(out, "'\\''");
+            } else {
+                out.write(&[c]);
+            }
+        }
+        puts(out, "'");
+    }
+}
+
+fn open_error(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "fmt: cannot open ");
+    put_quoteaf(out, name);
+    puts(out, " for reading: ");
+    puts(out, msg);
+    puts(out, "\n");
+}
+
+fn open_input(shell: &Shell, name: &[u8], out: &mut dyn Sink) -> OpenedInput {
+    if name.is_empty() {
+        open_error(out, name, "No such file or directory");
+        return OpenedInput::Failed;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(name, &mut abs);
     if n == 0 {
-        diag(out, name, "No such file or directory");
-        return None;
+        open_error(out, name, "No such file or directory");
+        return OpenedInput::Failed;
     }
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
-        None => { diag(out, name, "No such file or directory"); None }
-        Some(st) if st.mode == fs::MODE_DIR => { diag(out, name, "Is a directory"); None }
+        None => {
+            open_error(out, name, "No such file or directory");
+            OpenedInput::Failed
+        }
+        Some(st) if st.mode == fs::MODE_DIR => OpenedInput::Empty,
         Some(_) => match fs::open(ap, false) {
-            Some(fd) => Some(fd),
-            None => { diag(out, name, "Permission denied"); None }
+            Some(fd) => OpenedInput::Fd(fd),
+            None => {
+                open_error(out, name, "Permission denied");
+                OpenedInput::Failed
+            }
         },
     }
 }
 
-fn parse_num(s: &[u8]) -> Option<usize> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v = 0usize;
-    for &c in s {
-        if c < b'0' || c > b'9' {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((c - b'0') as usize)?;
-        if v > 1_000_000 {
-            return None;
-        }
-    }
-    Some(v)
-}
-
+const LONG_OPTS: [(&[u8], u8, u8); 9] = [
+    (b"crown-margin", 0, b'c'),
+    (b"prefix", 1, b'p'),
+    (b"split-only", 0, b's'),
+    (b"tagged-paragraph", 0, b't'),
+    (b"uniform-spacing", 0, b'u'),
+    (b"width", 1, b'w'),
+    (b"goal", 1, b'g'),
+    (b"help", 0, b'h'),
+    (b"version", 0, b'v'),
+];
 pub(super) fn cmd_fmt(
     shell: &mut Shell,
     cmd: &Cmd,
     stdin: &mut Stdin,
     out: &mut dyn Sink,
 ) -> i32 {
-    let mut width: usize = 75;
-    let mut width_set = false;
-    let mut width_arg: &[u8] = b"";
-    let mut goal: Option<usize> = None;
-    let mut goal_arg: &[u8] = b"";
+    let mut width_raw: Option<&[u8]> = None;
+    let mut goal_raw: Option<&[u8]> = None;
     let mut split_only = false;
     let mut uniform = false;
     let mut crown = false;
@@ -712,6 +848,14 @@ pub(super) fn cmd_fmt(
     let mut nops = 0usize;
     let mut only = false;
     let mut i = 1usize;
+    /* GNU fmt recognizes -WIDTH only when it is the first argument. */
+    if cmd.argc > 1 {
+        let first = cmd.argv[1];
+        if first.len() > 1 && first[0] == b'-' && first[1].is_ascii_digit() {
+            width_raw = Some(&first[1..]);
+            i = 2;
+        }
+    }
     while i < cmd.argc {
         let a = cmd.argv[i];
         if !only && a == b"--" {
@@ -719,110 +863,102 @@ pub(super) fn cmd_fmt(
             i += 1;
             continue;
         }
-        if !only && a.len() > 1 && a[0] == b'-' {
-            if a == b"--help" {
-                puts(out, FMT_HELP);
-                return 0;
-            }
-            if a == b"--version" {
-                puts(out, "fmt (Novus OS nsh) 1.0\n");
-                return 0;
-            }
-            if a.len() > 2 && a[1] == b'-' {
-                if a == b"--split-only" {
-                    split_only = true;
-                } else if a == b"--uniform-spacing" {
-                    uniform = true;
-                } else if a == b"--crown-margin" {
-                    crown = true;
-                } else if a == b"--tagged-paragraph" {
-                    tagged = true;
-                } else if a.starts_with(b"--width=") {
-                    match parse_num(&a[8..]) {
-                        Some(v) => { width = v; width_set = true; width_arg = &a[8..]; }
-                        None => {
-                            puts(out, "fmt: invalid width: '");
-                            putb(out, &a[8..]);
-                            puts(out, "'\n");
-                            return 1;
-                        }
-                    }
-                } else if a == b"--width" {
-                    if i + 1 >= cmd.argc {
-                        puts(out, "fmt: option '--width' requires an argument\n");
-                        try_help(out);
-                        return 1;
-                    }
-                    i += 1;
-                    match parse_num(cmd.argv[i]) {
-                        Some(v) => { width = v; width_set = true; width_arg = cmd.argv[i]; }
-                        None => {
-                            puts(out, "fmt: invalid width: '");
-                            putb(out, cmd.argv[i]);
-                            puts(out, "'\n");
-                            return 1;
-                        }
-                    }
-                } else if a.starts_with(b"--prefix=") {
-                    prefix_arg = Some(&a[9..]);
-                } else if a == b"--prefix" {
-                    if i + 1 >= cmd.argc {
-                        puts(out, "fmt: option '--prefix' requires an argument\n");
-                        try_help(out);
-                        return 1;
-                    }
-                    i += 1;
-                    prefix_arg = Some(cmd.argv[i]);
-                } else if a.starts_with(b"--goal=") {
-                    match parse_num(&a[7..]) {
-                        Some(v) => { goal = Some(v); goal_arg = &a[7..]; }
-                        None => {
-                            puts(out, "fmt: invalid width: '");
-                            putb(out, &a[7..]);
-                            puts(out, "'\n");
-                            return 1;
-                        }
-                    }
-                } else if a == b"--goal" {
-                    if i + 1 >= cmd.argc {
-                        puts(out, "fmt: option '--goal' requires an argument\n");
-                        try_help(out);
-                        return 1;
-                    }
-                    i += 1;
-                    match parse_num(cmd.argv[i]) {
-                        Some(v) => { goal = Some(v); goal_arg = cmd.argv[i]; }
-                        None => {
-                            puts(out, "fmt: invalid width: '");
-                            putb(out, cmd.argv[i]);
-                            puts(out, "'\n");
-                            return 1;
-                        }
-                    }
-                } else {
-                    puts(out, "fmt: unrecognized option '");
-                    putb(out, a);
-                    puts(out, "'\n");
-                    try_help(out);
-                    return 1;
+        if !only && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq: Option<usize> = None;
+            let mut q = 0usize;
+            while q < body.len() {
+                if body[q] == b'=' {
+                    eq = Some(q);
+                    break;
                 }
-                i += 1;
-                continue;
+                q += 1;
             }
-            /* Abbreviated -WIDTH form. */
-            if a.len() > 1 && a[1] >= b'0' && a[1] <= b'9' {
-                match parse_num(&a[1..]) {
-                    Some(v) => { width = v; width_set = true; width_arg = &a[1..]; }
+            let name = match eq {
+                Some(q) => &body[..q],
+                None => body,
+            };
+            let val_opt = match eq {
+                Some(q) => Some(&body[q + 1..]),
+                None => None,
+            };
+            let mut hit = 0usize;
+            let mut nmatches = 0usize;
+            for (idx, &(optname, _, _)) in LONG_OPTS.iter().enumerate() {
+                if optname.starts_with(name) {
+                    nmatches += 1;
+                    hit = idx;
+                }
+            }
+            if nmatches == 0 {
+                puts(out, "fmt: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                try_help(out);
+                return 1;
+            }
+            if nmatches > 1 {
+                puts(out, "fmt: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(optname, _, _) in LONG_OPTS.iter() {
+                    if optname.starts_with(name) {
+                        puts(out, " '--");
+                        putb(out, optname);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                try_help(out);
+                return 1;
+            }
+            let (optname, argkind, code) = LONG_OPTS[hit];
+            if argkind == 0 && val_opt.is_some() {
+                puts(out, "fmt: option '--");
+                putb(out, optname);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return 1;
+            }
+            let value: Option<&[u8]> = if argkind == 1 {
+                match val_opt {
+                    Some(v) => Some(v),
                     None => {
-                        puts(out, "fmt: invalid width: '");
-                        putb(out, &a[1..]);
-                        puts(out, "'\n");
-                        return 1;
+                        if i + 1 >= cmd.argc {
+                            puts(out, "fmt: option '--");
+                            putb(out, optname);
+                            puts(out, "' requires an argument\n");
+                            try_help(out);
+                            return 1;
+                        }
+                        i += 1;
+                        Some(cmd.argv[i])
                     }
                 }
-                i += 1;
-                continue;
+            } else {
+                None
+            };
+            match code {
+                b'c' => crown = true,
+                b's' => split_only = true,
+                b't' => tagged = true,
+                b'u' => uniform = true,
+                b'p' => prefix_arg = value,
+                b'w' => width_raw = value,
+                b'g' => goal_raw = value,
+                b'h' => {
+                    puts(out, FMT_HELP);
+                    return 0;
+                }
+                _ => {
+                    puts(out, "fmt (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
             }
+            i += 1;
+            continue;
+        }
+        if !only && a.len() > 1 && a[0] == b'-' {
             let mut k = 1usize;
             let mut consumed = false;
             while k < a.len() {
@@ -845,34 +981,23 @@ pub(super) fn cmd_fmt(
                             try_help(out);
                             return 1;
                         };
-                        if c == b'p' {
-                            prefix_arg = Some(val);
-                        } else {
-                            match parse_num(val) {
-                                Some(v) => {
-                                    if c == b'w' {
-                                        width = v;
-                                        width_set = true;
-                                        width_arg = val;
-                                    } else {
-                                        goal = Some(v);
-                                        goal_arg = val;
-                                    }
-                                }
-                                None => {
-                                    puts(out, "fmt: invalid width: '");
-                                    putb(out, val);
-                                    puts(out, "'\n");
-                                    return 1;
-                                }
-                            }
+                        match c {
+                            b'p' => prefix_arg = Some(val),
+                            b'w' => width_raw = Some(val),
+                            _ => goal_raw = Some(val),
                         }
                         break;
                     }
                     _ => {
-                        puts(out, "fmt: invalid option -- '");
-                        out.write(&[c]);
-                        puts(out, "'\n");
+                        if c.is_ascii_digit() {
+                            puts(out, "fmt: invalid option -- ");
+                            out.write(&[c]);
+                            puts(out, "; -WIDTH is recognized only when it is the first\noption; use -w N instead\n");
+                        } else {
+                            puts(out, "fmt: invalid option -- '");
+                            out.write(&[c]);
+                            puts(out, "'\n");
+                        }
                         try_help(out);
                         return 1;
                     }
@@ -890,34 +1015,32 @@ pub(super) fn cmd_fmt(
         i += 1;
     }
 
-    if width > MAX_WIDTH_LIMIT {
-        puts(out, "fmt: invalid width: '");
-        putb(out, width_arg);
-        puts(out, "': Numerical result out of range\n");
-        return 1;
-    }
-    let goal_width: usize;
-    let max_width: usize;
-    match goal {
-        Some(g) => {
-            let bound = if width_set { width } else { 75 };
-            if g > bound {
-                puts(out, "fmt: invalid width: '");
-                putb(out, goal_arg);
-                puts(out, "': Numerical result out of range\n");
+    let mut max_width: usize = 75;
+    if let Some(w) = width_raw {
+        match parse_fmt_num(w, MAX_WIDTH_LIMIT as u64) {
+            Ok(v) => max_width = v as usize,
+            Err(e) => {
+                num_diag(out, w, e);
                 return 1;
             }
-            if width_set {
-                max_width = width;
-            } else {
-                max_width = g + 10;
+        }
+    }
+    let goal_width: usize;
+    if let Some(g) = goal_raw {
+        match parse_fmt_num(g, max_width as u64) {
+            Ok(v) => {
+                goal_width = v as usize;
+                if width_raw.is_none() {
+                    max_width = goal_width + 10;
+                }
             }
-            goal_width = g;
+            Err(e) => {
+                num_diag(out, g, e);
+                return 1;
+            }
         }
-        None => {
-            max_width = width;
-            goal_width = width * (2 * (100 - 7) + 1) / 200;
-        }
+    } else {
+        goal_width = max_width * (2 * (100 - 7) + 1) / 200;
     }
 
     let mut prefix_lead_space = 0usize;
@@ -965,15 +1088,17 @@ pub(super) fn cmd_fmt(
                 return 1;
             }
         } else {
-            let fd = match open_input(shell, name, out) {
-                Some(f) => f,
-                None => { rc = 1; n += 1; continue; }
-            };
-            let res = process_stream(Some(fd), stdin, &cfg, out);
-            fs::close(fd);
-            if let Err(msg) = res {
-                diag(out, name, msg);
-                return 1;
+            match open_input(shell, name, out) {
+                OpenedInput::Fd(fd) => {
+                    let res = process_stream(Some(fd), stdin, &cfg, out);
+                    fs::close(fd);
+                    if let Err(msg) = res {
+                        diag(out, name, msg);
+                        return 1;
+                    }
+                }
+                OpenedInput::Empty => {}
+                OpenedInput::Failed => rc = 1,
             }
         }
         n += 1;
