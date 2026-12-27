@@ -22,8 +22,80 @@ use super::md5sum::Md5;
 use crate::fs;
 use core::cell::UnsafeCell;
 
-const SORT_USAGE: &[u8] =
-    b"usage: sort [-bcCdfghimMnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+const SORT_HELP: &[u8] = br#"Usage: sort [OPTION]... [FILE]...
+  or:  sort [OPTION]... --files0-from=F
+Write sorted concatenation of all FILE(s) to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+Ordering options:
+
+  -b, --ignore-leading-blanks  ignore leading blanks
+  -d, --dictionary-order      consider only blanks and alphanumeric characters
+  -f, --ignore-case           fold lower case to upper case characters
+  -g, --general-numeric-sort  compare according to general numerical value
+  -i, --ignore-nonprinting    consider only printable characters
+  -M, --month-sort            compare (unknown) < 'JAN' < ... < 'DEC'
+  -h, --human-numeric-sort    compare human readable numbers (e.g., 2K 1G)
+  -n, --numeric-sort          compare according to string numerical value
+  -R, --random-sort           shuffle, but group identical keys.  See shuf(1)
+      --random-source=FILE    get random bytes from FILE
+  -r, --reverse               reverse the result of comparisons
+      --sort=WORD             sort according to WORD:
+                                general-numeric -g, human-numeric -h, month -M,
+                                numeric -n, random -R, version -V
+  -V, --version-sort          natural sort of (version) numbers within text
+
+Other options:
+
+      --batch-size=NMERGE   merge at most NMERGE inputs at once;
+                            for more use temp files
+  -c, --check, --check=diagnose-first  check for sorted input; do not sort
+  -C, --check=quiet, --check=silent  like -c, but do not report first bad line
+      --compress-program=PROG  compress temporaries with PROG;
+                              decompress them with PROG -d
+      --debug               annotate the part of the line used to sort,
+                              and warn about questionable usage to stderr
+      --files0-from=F       read input from the files specified by
+                            NUL-terminated names in file F;
+                            If F is - then read names from standard input
+  -k, --key=KEYDEF          sort via a key; KEYDEF gives location and type
+  -m, --merge               merge already sorted files; do not sort
+  -o, --output=FILE         write result to FILE instead of standard output
+  -s, --stable              stabilize sort by disabling last-resort comparison
+  -S, --buffer-size=SIZE    use SIZE for main memory buffer
+  -t, --field-separator=SEP  use SEP instead of non-blank to blank transition
+  -T, --temporary-directory=DIR  use DIR for temporaries, not $TMPDIR or /tmp;
+                              multiple options specify multiple directories
+      --parallel=N          change the number of sorts run concurrently to N
+  -u, --unique              with -c, check for strict ordering;
+                              without -c, output only the first of an equal run
+  -z, --zero-terminated     line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+KEYDEF is F[.C][OPTS][,F[.C][OPTS]] for start and stop position, where F is a
+field number and C a character position in the field; both are origin 1, and
+the stop position defaults to the line's end.  If neither -t nor -b is in
+effect, characters in a field are counted from the beginning of the preceding
+whitespace.  OPTS is one or more single-letter ordering options [bdfgiMhnRrV],
+which override global ordering options for that key.  If no key is given, use
+the entire line as the key.  Use --debug to diagnose incorrect key usage.
+
+SIZE may be followed by the following multiplicative suffixes:
+% 1% of memory, b 1, K 1024 (default), and so on for M, G, T, P, E, Z, Y.
+
+*** WARNING ***
+The locale specified by the environment affects sort order.
+Set LC_ALL=C to get the traditional sort order that uses
+native byte values.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/sort>
+or available locally via: info '(coreutils) sort invocation'
+"#;
 const TRY_HELP: &[u8] = b"Try 'sort --help' for more information.\n";
 
 const DATA_MAX: usize = 256 * 1024;
@@ -360,6 +432,9 @@ struct KeySpec {
     ec: u32, /* 0 means no end character */
     local: Flags,
     has_local: bool,
+    b_start: bool,
+    b_end: bool,
+    legacy: bool, /* created from obsolete +N syntax */
 }
 
 impl KeySpec {
@@ -372,6 +447,9 @@ impl KeySpec {
             ec: 0,
             local: Flags::empty(),
             has_local: false,
+            b_start: false,
+            b_end: false,
+            legacy: false,
         }
     }
 }
@@ -393,6 +471,8 @@ struct Plan<'a> {
     random_seed: [u8; 16],
     ops: [usize; MAX_ARGS],
     nops: usize,
+    debug: bool,
+    compress: Option<&'a [u8]>,
     help: bool,
     version: bool,
 }
@@ -416,6 +496,8 @@ impl<'a> Plan<'a> {
             random_seed: [0u8; 16],
             ops: [0; MAX_ARGS],
             nops: 0,
+            debug: false,
+            compress: None,
             help: false,
             version: false,
         }
@@ -454,61 +536,35 @@ fn key_err_spec(out: &mut dyn Sink, kind: &str, spec: &[u8]) {
     puts(out, "'\n");
 }
 
-fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool) -> bool {
+fn parse_key_letters(s: &[u8], i: &mut usize, f: &mut Flags, any: &mut bool,
+                     b_phase: u8, b_start: &mut bool, b_end: &mut bool) -> bool {
     while *i < s.len() {
         let b = s[*i];
         match b {
-            b'b' => f.blanks = true,
+            b'b' => {
+                f.blanks = true;
+                if b_phase == 0 { *b_start = true; } else { *b_end = true; }
+            }
             b'f' => f.fold = true,
             b'd' => f.dict = true,
             b'i' => f.nonprint = true,
             b'n' => {
                 f.numeric = true;
-                f.general = false;
-                f.human = false;
-                f.month = false;
-                f.random = false;
-                f.version_sort = false;
             }
             b'g' => {
                 f.general = true;
-                f.numeric = false;
-                f.human = false;
-                f.month = false;
-                f.random = false;
-                f.version_sort = false;
             }
             b'h' => {
                 f.human = true;
-                f.numeric = false;
-                f.general = false;
-                f.month = false;
-                f.random = false;
-                f.version_sort = false;
             }
             b'M' => {
                 f.month = true;
-                f.numeric = false;
-                f.general = false;
-                f.human = false;
-                f.random = false;
-                f.version_sort = false;
             }
             b'R' => {
                 f.random = true;
-                f.numeric = false;
-                f.general = false;
-                f.human = false;
-                f.month = false;
-                f.version_sort = false;
             }
             b'V' => {
                 f.version_sort = true;
-                f.numeric = false;
-                f.general = false;
-                f.human = false;
-                f.month = false;
-                f.random = false;
             }
             b'r' => f.reverse = true,
             b',' => return true,
@@ -551,7 +607,9 @@ fn parse_keydef(arg: &[u8], out: &mut dyn Sink) -> Option<KeySpec> {
     }
     let mut local = Flags::empty();
     let mut any = false;
-    if !parse_key_letters(arg, &mut i, &mut local, &mut any) {
+    let mut b_start = false;
+    let mut b_end = false;
+    if !parse_key_letters(arg, &mut i, &mut local, &mut any, 0, &mut b_start, &mut b_end) {
         key_err_spec(out, "stray character in field spec", arg);
         return None;
     }
@@ -582,7 +640,7 @@ fn parse_keydef(arg: &[u8], out: &mut dyn Sink) -> Option<KeySpec> {
                 return None;
             }
         }
-        if !parse_key_letters(arg, &mut i, &mut local, &mut any) {
+        if !parse_key_letters(arg, &mut i, &mut local, &mut any, 1, &mut b_start, &mut b_end) {
             key_err_spec(out, "stray character in field spec", arg);
             return None;
         }
@@ -599,6 +657,9 @@ fn parse_keydef(arg: &[u8], out: &mut dyn Sink) -> Option<KeySpec> {
         ec,
         local,
         has_local: any,
+        b_start,
+        b_end,
+        legacy: false,
     })
 }
 
@@ -607,13 +668,25 @@ fn set_sep(p: &mut Plan, arg: &[u8], out: &mut dyn Sink) -> bool {
         puts(out, "sort: empty tab\n");
         return false;
     }
-    if arg.len() != 1 {
+    let newtab: u8;
+    if arg.len() == 1 {
+        newtab = arg[0];
+    } else if arg == b"\\0" {
+        newtab = 0;
+    } else {
         puts(out, "sort: multi-character tab '");
         putb(out, arg);
         puts(out, "'\n");
         return false;
     }
-    p.sep = Some(arg[0]);
+    if let Some(prev) = p.sep {
+        if prev != newtab {
+            puts(out, "sort: incompatible tabs\n");
+            return false;
+        }
+    } else {
+        p.sep = Some(newtab);
+    }
     true
 }
 
@@ -628,27 +701,6 @@ fn short_needs_arg(out: &mut dyn Sink, c: u8) {
     puts(out, "sort: option requires an argument -- '");
     out.write(&[c]);
     puts(out, "'\n");
-    try_help(out);
-}
-
-fn long_bool_arg(out: &mut dyn Sink, raw: &[u8]) {
-    puts(out, "sort: option '--");
-    let mut end = raw.len();
-    for k in 0..raw.len() {
-        if raw[k] == b'=' {
-            end = k;
-            break;
-        }
-    }
-    putb(out, &raw[..end]);
-    puts(out, "' doesn't allow an argument\n");
-    try_help(out);
-}
-
-fn long_needs_arg(out: &mut dyn Sink, raw: &[u8]) {
-    puts(out, "sort: option '--");
-    putb(out, raw);
-    puts(out, "' requires an argument\n");
     try_help(out);
 }
 
@@ -668,24 +720,352 @@ fn set_random_source<'a>(
     true
 }
 
-fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
+/* ---- GNU-compatible option layer (coreutils 8.32) --------------------- */
+
+const MAX_NMERGE: u64 = 20477;
+
+#[derive(Clone, Copy, PartialEq)]
+enum LongArg {
+    No,
+    Req,
+    Opt,
+}
+
+struct LongOpt {
+    name: &'static [u8],
+    arg: LongArg,
+    id: u16,
+}
+
+const OID_SORT: u16 = 300;
+const OID_CHECK: u16 = 301;
+const OID_COMPRESS: u16 = 302;
+const OID_DEBUG: u16 = 303;
+const OID_FILES0: u16 = 304;
+const OID_RANDOM_SOURCE: u16 = 305;
+const OID_BATCH: u16 = 306;
+const OID_PARALLEL: u16 = 307;
+const OID_HELP: u16 = 308;
+const OID_VERSION: u16 = 309;
+
+/// GNU sort 8.32 `long_options[]` in declaration order (the order is
+/// visible in getopt_long ambiguity diagnostics).
+const LONG_OPTS: &[LongOpt] = &[
+    LongOpt { name: b"ignore-leading-blanks", arg: LongArg::No, id: b'b' as u16 },
+    LongOpt { name: b"check", arg: LongArg::Opt, id: OID_CHECK },
+    LongOpt { name: b"compress-program", arg: LongArg::Req, id: OID_COMPRESS },
+    LongOpt { name: b"debug", arg: LongArg::No, id: OID_DEBUG },
+    LongOpt { name: b"dictionary-order", arg: LongArg::No, id: b'd' as u16 },
+    LongOpt { name: b"ignore-case", arg: LongArg::No, id: b'f' as u16 },
+    LongOpt { name: b"files0-from", arg: LongArg::Req, id: OID_FILES0 },
+    LongOpt { name: b"general-numeric-sort", arg: LongArg::No, id: b'g' as u16 },
+    LongOpt { name: b"ignore-nonprinting", arg: LongArg::No, id: b'i' as u16 },
+    LongOpt { name: b"key", arg: LongArg::Req, id: b'k' as u16 },
+    LongOpt { name: b"merge", arg: LongArg::No, id: b'm' as u16 },
+    LongOpt { name: b"month-sort", arg: LongArg::No, id: b'M' as u16 },
+    LongOpt { name: b"numeric-sort", arg: LongArg::No, id: b'n' as u16 },
+    LongOpt { name: b"human-numeric-sort", arg: LongArg::No, id: b'h' as u16 },
+    LongOpt { name: b"version-sort", arg: LongArg::No, id: b'V' as u16 },
+    LongOpt { name: b"random-sort", arg: LongArg::No, id: b'R' as u16 },
+    LongOpt { name: b"random-source", arg: LongArg::Req, id: OID_RANDOM_SOURCE },
+    LongOpt { name: b"sort", arg: LongArg::Req, id: OID_SORT },
+    LongOpt { name: b"output", arg: LongArg::Req, id: b'o' as u16 },
+    LongOpt { name: b"reverse", arg: LongArg::No, id: b'r' as u16 },
+    LongOpt { name: b"stable", arg: LongArg::No, id: b's' as u16 },
+    LongOpt { name: b"batch-size", arg: LongArg::Req, id: OID_BATCH },
+    LongOpt { name: b"buffer-size", arg: LongArg::Req, id: b'S' as u16 },
+    LongOpt { name: b"field-separator", arg: LongArg::Req, id: b't' as u16 },
+    LongOpt { name: b"temporary-directory", arg: LongArg::Req, id: b'T' as u16 },
+    LongOpt { name: b"unique", arg: LongArg::No, id: b'u' as u16 },
+    LongOpt { name: b"zero-terminated", arg: LongArg::No, id: b'z' as u16 },
+    LongOpt { name: b"parallel", arg: LongArg::Req, id: OID_PARALLEL },
+    LongOpt { name: b"help", arg: LongArg::No, id: OID_HELP },
+    LongOpt { name: b"version", arg: LongArg::No, id: OID_VERSION },
+];
+
+fn num_err_msg(out: &mut dyn Sink, kind: u8, name: &str, arg: &[u8]) {
+    puts(out, "sort: ");
+    match kind {
+        0 => {
+            puts(out, "invalid ");
+            puts(out, name);
+            puts(out, " argument '");
+            putb(out, arg);
+            puts(out, "'\n");
+        }
+        1 => {
+            puts(out, "invalid suffix in ");
+            puts(out, name);
+            puts(out, " argument '");
+            putb(out, arg);
+            puts(out, "'\n");
+        }
+        _ => {
+            puts(out, name);
+            puts(out, " argument '");
+            putb(out, arg);
+            puts(out, "' too large\n");
+        }
+    }
+}
+
+/// gnulib xstrtoumax-style decimal scan: leading blanks and `+` skipped,
+/// returns the end index of the digit run, the value (saturating) and
+/// whether it overflowed.
+fn scan_uint(s: &[u8]) -> Option<(usize, u64, bool)> {
+    let mut i = 0usize;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'+' {
+        i += 1;
+    }
+    let start = i;
+    let mut v: u64 = 0;
+    let mut ov = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        let d = (s[i] - b'0') as u64;
+        if v > (u64::MAX - d) / 10 {
+            ov = true;
+        } else {
+            v = v * 10 + d;
+        }
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((i, v, ov))
+}
+
+fn size_factor_exp(c: u8) -> Option<u32> {
+    Some(match c {
+        b'k' | b'K' => 1,
+        b'm' | b'M' => 2,
+        b'g' | b'G' => 3,
+        b't' | b'T' => 4,
+        b'P' => 5,
+        b'E' => 6,
+        b'Z' => 7,
+        b'Y' => 8,
+        _ => return None,
+    })
+}
+
+fn validate_size(out: &mut dyn Sink, name: &str, s: &[u8]) -> bool {
+    let (end, v, ov) = match scan_uint(s) {
+        Some(x) => x,
+        None => {
+            num_err_msg(out, 0, name, s);
+            return false;
+        }
+    };
+    let tail = &s[end..];
+    let mut exp: u32 = 1; /* default unit is KiB */
+    if !tail.is_empty() {
+        if tail == b"b" {
+            exp = 0;
+        } else if tail == b"%" {
+            if ov {
+                num_err_msg(out, 2, name, s);
+                return false;
+            }
+            return true;
+        } else if tail.len() == 1 {
+            match size_factor_exp(tail[0]) {
+                Some(e) => exp = e,
+                None => {
+                    num_err_msg(out, 1, name, s);
+                    return false;
+                }
+            }
+        } else {
+            num_err_msg(out, 1, name, s);
+            return false;
+        }
+    }
+    let bits = exp * 10;
+    let too_big = ov || (v != 0 && (bits >= 64 || v > (u64::MAX >> bits)));
+    if too_big {
+        num_err_msg(out, 2, name, s);
+        return false;
+    }
+    true
+}
+
+fn validate_batch(out: &mut dyn Sink, s: &[u8]) -> bool {
+    let (end, v, ov) = match scan_uint(s) {
+        Some(x) => x,
+        None => {
+            num_err_msg(out, 0, "--batch-size", s);
+            return false;
+        }
+    };
+    if end != s.len() {
+        num_err_msg(out, 1, "--batch-size", s);
+        return false;
+    }
+    if ov || v > MAX_NMERGE {
+        num_err_msg(out, 2, "--batch-size", s);
+        puts(out, "sort: maximum --batch-size argument with current rlimit is ");
+        write_uint(out, MAX_NMERGE as u32);
+        puts(out, "\n");
+        return false;
+    }
+    if v < 2 {
+        puts(out, "sort: invalid --batch-size argument '");
+        putb(out, s);
+        puts(out, "'\n");
+        puts(out, "sort: minimum --batch-size argument is '2'\n");
+        return false;
+    }
+    true
+}
+
+fn validate_parallel(out: &mut dyn Sink, s: &[u8]) -> bool {
+    let (end, v, ov) = match scan_uint(s) {
+        Some(x) => x,
+        None => {
+            num_err_msg(out, 0, "--parallel", s);
+            return false;
+        }
+    };
+    if end != s.len() {
+        num_err_msg(out, 1, "--parallel", s);
+        return false;
+    }
+    if ov {
+        /* GNU overflows its thread count to SIZE_MAX and then fails its
+         * buffer allocation; nsh has no threads, report the same error. */
+        puts(out, "sort: memory exhausted\n");
+        return false;
+    }
+    if v == 0 {
+        puts(out, "sort: number in parallel must be nonzero\n");
+        return false;
+    }
+    true
+}
+
+fn argmatch(
+    out: &mut dyn Sink,
+    optname: &str,
+    arg: &[u8],
+    words: &[(&[u8], u8)],
+    grouped: bool,
+) -> Option<u8> {
+    for &(w, t) in words {
+        if w == arg {
+            return Some(t);
+        }
+    }
+    let mut chosen: Option<u8> = None;
+    let mut amb = false;
+    for &(w, t) in words {
+        if w.len() >= arg.len() && &w[..arg.len()] == arg {
+            match chosen {
+                None => chosen = Some(t),
+                Some(ct) if ct != t => amb = true,
+                _ => {}
+            }
+        }
+    }
+    if chosen.is_some() && !amb {
+        return chosen;
+    }
+    puts(out, "sort: ");
+    puts(out, if chosen.is_none() { "invalid" } else { "ambiguous" });
+    puts(out, " argument '");
+    putb(out, arg);
+    puts(out, "' for '--");
+    puts(out, optname);
+    puts(out, "'\nValid arguments are:\n");
+    if grouped {
+        puts(out, "  - 'quiet', 'silent'\n  - 'diagnose-first'\n");
+    } else {
+        for &(w, _) in words {
+            puts(out, "  - '");
+            putb(out, w);
+            puts(out, "'\n");
+        }
+    }
+    try_help(out);
+    None
+}
+
+fn apply_global_order(f: &mut Flags, c: u8) {
+    match c {
+        b'b' => f.blanks = true,
+        b'd' => f.dict = true,
+        b'f' => f.fold = true,
+        b'i' => f.nonprint = true,
+        b'n' => {
+            f.numeric = true;
+        }
+        b'g' => {
+            f.general = true;
+        }
+        b'h' => {
+            f.human = true;
+        }
+        b'M' => {
+            f.month = true;
+        }
+        b'R' => {
+            f.random = true;
+        }
+        b'V' => {
+            f.version_sort = true;
+        }
+        b'r' => f.reverse = true,
+        _ => {}
+    }
+}
+
+fn set_check_mode(p: &mut Plan, silent: bool, out: &mut dyn Sink) -> Result<(), i32> {
+    if p.check && p.silent_check != silent {
+        puts(out, "sort: options '-cC' are incompatible\n");
+        return Err(2);
+    }
+    p.check = true;
+    p.silent_check = silent;
+    Ok(())
+}
+
+const SORT_WORDS: [(&[u8], u8); 6] = [
+    (b"general-numeric", b'g'),
+    (b"human-numeric", b'h'),
+    (b"month", b'M'),
+    (b"numeric", b'n'),
+    (b"random", b'R'),
+    (b"version", b'V'),
+];
+
+const CHECK_WORDS: [(&[u8], u8); 3] = [
+    (b"quiet", b'C'),
+    (b"silent", b'C'),
+    (b"diagnose-first", b'c'),
+];
+
+fn starts_with(w: &[u8], arg: &[u8]) -> bool {
+    w.len() >= arg.len() && &w[..arg.len()] == arg
+}
+
+fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Result<Plan<'a>, i32> {
     let mut p = Plan::new();
     let mut i = 1usize;
     let mut literal = false;
     while i < cmd.argc {
         let a = cmd.argv[i];
         i += 1;
-        /* Obsolete POSIX key syntax: `+N` starts at zero-based field N and
-         * an immediately following `-M` ends at zero-based field M. Convert
-         * to the equivalent -k spec (holes shift fields by one, and the end
-         * position M is inclusive field M in -k's one-based numbering). */
+        /* Obsolete POSIX key syntax `+N[-M]`. */
         if !literal && a.len() > 1 && a[0] == b'+' && a[1].is_ascii_digit() {
             let mut pos = 1usize;
             let n = match parse_decimal_u32(&a, &mut pos) {
                 Some(v) if v < 1_000_000 => v,
                 _ => {
                     key_err_spec(out, "invalid field specification", &a[1..]);
-                    return None;
+                    return Err(2);
                 }
             };
             let mut key = KeySpec {
@@ -696,11 +1076,14 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                 ec: 0,
                 local: Flags::empty(),
                 has_local: false,
+                b_start: false,
+                b_end: false,
+                legacy: true,
             };
             let mut any = false;
-            if !parse_key_letters(&a, &mut pos, &mut key.local, &mut any) || pos != a.len() {
+            if !parse_key_letters(&a, &mut pos, &mut key.local, &mut any, 0, &mut key.b_start, &mut key.b_end) || pos != a.len() {
                 key_err_spec(out, "invalid field specification", &a[1..]);
-                return None;
+                return Err(2);
             }
             key.has_local = any;
             if i < cmd.argc {
@@ -709,9 +1092,9 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     let mut pos2 = 1usize;
                     match parse_decimal_u32(&b, &mut pos2) {
                         Some(m) if m < 1_000_000 => {
-                            if !parse_key_letters(&b, &mut pos2, &mut key.local, &mut any) || pos2 != b.len() {
+                            if !parse_key_letters(&b, &mut pos2, &mut key.local, &mut any, 1, &mut key.b_start, &mut key.b_end) || pos2 != b.len() {
                                 key_err_spec(out, "invalid field specification", &b[1..]);
-                                return None;
+                                return Err(2);
                             }
                             key.has_local = any;
                             key.ef = m;
@@ -719,14 +1102,14 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                         }
                         _ => {
                             key_err_spec(out, "invalid field specification", &b[1..]);
-                            return None;
+                            return Err(2);
                         }
                     }
                 }
             }
             if p.nkeys >= MAX_KEYS {
                 puts(out, "sort: too many keys\n");
-                return None;
+                return Err(2);
             }
             p.keys[p.nkeys] = key;
             p.nkeys += 1;
@@ -735,7 +1118,7 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
         if literal || a == b"-" || a.len() == 0 || a[0] != b'-' {
             if p.nops >= MAX_ARGS {
                 puts(out, "sort: too many operands\n");
-                return None;
+                return Err(2);
             }
             p.ops[p.nops] = i - 1;
             p.nops += 1;
@@ -754,315 +1137,302 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan<'a>> {
                     break;
                 }
             }
-            if eq_at.is_some() {
-                let eq = eq_at.unwrap();
-                let name = &raw[..eq];
-                let val = &raw[eq + 1..];
-                let bool_name = name == b"reverse"
-                    || name == b"numeric-sort"
-                    || name == b"general-numeric-sort"
-                    || name == b"human-numeric-sort"
-                    || name == b"month-sort"
-                    || name == b"random-sort"
-                    || name == b"version-sort"
-                    || name == b"unique"
-                    || name == b"ignore-case"
-                    || name == b"ignore-leading-blanks"
-                    || name == b"dictionary-order"
-                    || name == b"ignore-nonprinting"
-                    || name == b"stable"
-                    || name == b"zero-terminated"
-                    || name == b"merge"
-                    || name == b"help"
-                    || name == b"version";
-                if bool_name {
-                    long_bool_arg(out, raw);
-                    return None;
+            let name: &[u8] = match eq_at {
+                Some(e) => &raw[..e],
+                None => raw,
+            };
+            let eq_val: Option<&'a [u8]> = match eq_at {
+                Some(e) => Some(&raw[e + 1..]),
+                None => None,
+            };
+            /* getopt_long resolution: exact match first, then unique
+             * prefix; same-id aliases are not ambiguous. */
+            let mut opt_idx: Option<usize> = None;
+            for (idx, o) in LONG_OPTS.iter().enumerate() {
+                if o.name == name {
+                    opt_idx = Some(idx);
+                    break;
                 }
-                if name == b"check" {
-                    if val == b"quiet" || val == b"silent" {
-                        p.check = true;
-                        p.silent_check = true;
-                    } else if val == b"diagnose-first" || val.is_empty() {
-                        p.check = true;
-                    } else {
-                        puts(out, "sort: invalid check type '");
-                        putb(out, val);
-                        puts(out, "'\n");
-                        return None;
-                    }
-                    continue;
-                }
-                if name == b"key" {
-                    if p.nkeys >= MAX_KEYS {
-                        puts(out, "sort: too many keys\n");
-                        return None;
-                    }
-                    let k = match parse_keydef(val, out) {
-                        Some(k) => k,
-                        None => return None,
-                    };
-                    p.keys[p.nkeys] = k;
-                    p.nkeys += 1;
-                    continue;
-                }
-                if name == b"field-separator" {
-                    if !set_sep(&mut p, val, out) {
-                        return None;
-                    }
-                    continue;
-                }
-                if name == b"output" {
-                    p.output = Some(val);
-                    continue;
-                }
-                if name == b"files0-from" {
-                    p.files0 = Some(val);
-                    continue;
-                }
-                if name == b"random-source" {
-                    if !set_random_source(&mut p, val, out) {
-                        return None;
-                    }
-                    continue;
-                }
-                puts(out, "sort: unrecognized option '--");
-                putb(out, raw);
-                puts(out, "'\n");
-                try_help(out);
-                return None;
             }
-            let name = raw;
-            let mut need_arg = false;
-            let mut matched = true;
-            if name == b"reverse" {
-                p.global.reverse = true;
-            } else if name == b"numeric-sort" {
-                p.global.numeric = true;
-                p.global.general = false;
-                p.global.human = false;
-                p.global.month = false;
-                p.global.random = false;
-                p.global.version_sort = false;
-            } else if name == b"general-numeric-sort" {
-                p.global.general = true;
-                p.global.numeric = false;
-                p.global.human = false;
-                p.global.month = false;
-                p.global.random = false;
-                p.global.version_sort = false;
-            } else if name == b"human-numeric-sort" {
-                p.global.human = true;
-                p.global.numeric = false;
-                p.global.general = false;
-                p.global.month = false;
-                p.global.random = false;
-                p.global.version_sort = false;
-            } else if name == b"month-sort" {
-                p.global.month = true;
-                p.global.numeric = false;
-                p.global.general = false;
-                p.global.human = false;
-                p.global.random = false;
-                p.global.version_sort = false;
-            } else if name == b"random-sort" {
-                p.global.random = true;
-                p.global.numeric = false;
-                p.global.general = false;
-                p.global.human = false;
-                p.global.month = false;
-                p.global.version_sort = false;
-            } else if name == b"version-sort" {
-                p.global.version_sort = true;
-                p.global.numeric = false;
-                p.global.general = false;
-                p.global.human = false;
-                p.global.month = false;
-                p.global.random = false;
-            } else if name == b"unique" {
-                p.unique = true;
-            } else if name == b"ignore-case" {
-                p.global.fold = true;
-            } else if name == b"ignore-leading-blanks" {
-                p.global.blanks = true;
-            } else if name == b"dictionary-order" {
-                p.global.dict = true;
-            } else if name == b"ignore-nonprinting" {
-                p.global.nonprint = true;
-            } else if name == b"stable" {
-                p.stable = true;
-            } else if name == b"zero-terminated" {
-                p.zero = true;
-            } else if name == b"merge" {
-                p.merge = true;
-            } else if name == b"help" {
-                p.help = true;
-            } else if name == b"version" {
-                p.version = true;
-            } else if name == b"check" {
-                p.check = true;
-            } else if name == b"key" {
-                need_arg = true;
-            } else if name == b"field-separator" {
-                need_arg = true;
-            } else if name == b"output" {
-                need_arg = true;
-            } else if name == b"files0-from" {
-                need_arg = true;
-            } else if name == b"random-source" {
-                need_arg = true;
+            if opt_idx.is_none() {
+                let mut first: Option<usize> = None;
+                let mut second: Option<usize> = None;
+                let mut same = true;
+                let mut count_amb = 0usize;
+                for (idx, o) in LONG_OPTS.iter().enumerate() {
+                    if starts_with(o.name, name) {
+                        if first.is_none() {
+                            first = Some(idx);
+                        } else if second.is_none() {
+                            second = Some(idx);
+                        }
+                        count_amb += 1;
+                        if let Some(fi) = first {
+                            if LONG_OPTS[fi].id != o.id || LONG_OPTS[fi].arg != o.arg {
+                                same = false;
+                            }
+                        }
+                    }
+                }
+                if count_amb == 0 {
+                    puts(out, "sort: unrecognized option '--");
+                    putb(out, raw);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return Err(2);
+                }
+                if count_amb > 1 && !same {
+                    puts(out, "sort: option '--");
+                    putb(out, raw);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for o in LONG_OPTS.iter() {
+                        if starts_with(o.name, name) {
+                            puts(out, " '--");
+                            putb(out, o.name);
+                            puts(out, "'");
+                        }
+                    }
+                    puts(out, "\n");
+                    try_help(out);
+                    return Err(2);
+                }
+                opt_idx = first;
+            }
+            let oi = opt_idx.unwrap();
+            let opt = &LONG_OPTS[oi];
+            if opt.arg == LongArg::No && eq_val.is_some() {
+                puts(out, "sort: option '--");
+                putb(out, opt.name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return Err(2);
+            }
+            let val: Option<&'a [u8]> = if opt.arg == LongArg::Req {
+                match eq_val {
+                    Some(v) => Some(v),
+                    None => {
+                        if i >= cmd.argc {
+                            puts(out, "sort: option '--");
+                            putb(out, opt.name);
+                            puts(out, "' requires an argument\n");
+                            try_help(out);
+                            return Err(2);
+                        }
+                        let v = cmd.argv[i];
+                        i += 1;
+                        Some(v)
+                    }
+                }
             } else {
-                matched = false;
-            }
-            if !matched {
-                puts(out, "sort: unrecognized option '--");
-                putb(out, raw);
-                puts(out, "'\n");
-                try_help(out);
-                return None;
-            }
-            if need_arg {
-                if i >= cmd.argc {
-                    long_needs_arg(out, raw);
-                    return None;
+                eq_val
+            };
+            match opt.id {
+                OID_CHECK => match val {
+                    Some(v) => {
+                        let t = match argmatch(out, "check", v, &CHECK_WORDS, true) {
+                            Some(t) => t,
+                            None => return Err(1),
+                        };
+                        set_check_mode(&mut p, t == b'C', out)?;
+                    }
+                    None => set_check_mode(&mut p, false, out)?,
+                },
+                OID_COMPRESS => {
+                    let v = val.unwrap();
+                    if let Some(prev) = p.compress {
+                        if prev != v {
+                            puts(out, "sort: multiple compress programs specified\n");
+                            return Err(2);
+                        }
+                    } else {
+                        p.compress = Some(v);
+                    }
                 }
-                let val = cmd.argv[i];
-                i += 1;
-                if name == b"key" {
-                    if p.nkeys >= MAX_KEYS {
-                        puts(out, "sort: too many keys\n");
-                        return None;
+                OID_DEBUG => p.debug = true,
+                OID_FILES0 => p.files0 = val,
+                OID_RANDOM_SOURCE => {
+                    if !set_random_source(&mut p, val.unwrap(), out) {
+                        return Err(2);
                     }
-                    let k = match parse_keydef(val, out) {
-                        Some(k) => k,
-                        None => return None,
+                }
+                OID_SORT => {
+                    let v = val.unwrap();
+                    let t = match argmatch(out, "sort", v, &SORT_WORDS, false) {
+                        Some(t) => t,
+                        None => return Err(1),
                     };
-                    p.keys[p.nkeys] = k;
-                    p.nkeys += 1;
-                } else if name == b"field-separator" {
-                    if !set_sep(&mut p, val, out) {
-                        return None;
+                    apply_global_order(&mut p.global, t);
+                }
+                OID_BATCH => {
+                    if !validate_batch(out, val.unwrap()) {
+                        return Err(2);
                     }
-                } else if name == b"files0-from" {
-                    p.files0 = Some(val);
-                } else if name == b"random-source" {
-                    if !set_random_source(&mut p, val, out) {
-                        return None;
+                }
+                OID_PARALLEL => {
+                    if !validate_parallel(out, val.unwrap()) {
+                        return Err(2);
                     }
-                } else {
-                    p.output = Some(val);
+                }
+                OID_HELP => p.help = true,
+                OID_VERSION => p.version = true,
+                _ => {
+                    let id = opt.id as u8;
+                    match id {
+                        b'b' | b'd' | b'f' | b'g' | b'h' | b'i' | b'M' | b'n'
+                        | b'r' | b'R' | b'V' => apply_global_order(&mut p.global, id),
+                        b's' => p.stable = true,
+                        b'u' => p.unique = true,
+                        b'z' => p.zero = true,
+                        b'm' => p.merge = true,
+                        b'c' => set_check_mode(&mut p, false, out)?,
+                        b'C' => set_check_mode(&mut p, true, out)?,
+                        b'k' => {
+                            let v = val.unwrap();
+                            if p.nkeys >= MAX_KEYS {
+                                puts(out, "sort: too many keys\n");
+                                return Err(2);
+                            }
+                            let k = match parse_keydef(v, out) {
+                                Some(k) => k,
+                                None => return Err(2),
+                            };
+                            p.keys[p.nkeys] = k;
+                            p.nkeys += 1;
+                        }
+                        b't' => {
+                            if !set_sep(&mut p, val.unwrap(), out) {
+                                return Err(2);
+                            }
+                        }
+                        b'o' => {
+                            let v = val.unwrap();
+                            if let Some(prev) = p.output {
+                                if prev != v {
+                                    puts(out, "sort: multiple output files specified\n");
+                                    return Err(2);
+                                }
+                            } else {
+                                p.output = Some(v);
+                            }
+                        }
+                        b'S' => {
+                            if !validate_size(out, "--buffer-size", val.unwrap()) {
+                                return Err(2);
+                            }
+                        }
+                        b'T' | b'y' => { /* directory hints / Solaris -y compat: ignored */ }
+                        _ => {}
+                    }
                 }
             }
             continue;
         }
-        /* short option group */
-        let mut j = 1usize;
-        while j < a.len() {
-            let c = a[j];
-            j += 1;
-            match c {
-                b'r' => p.global.reverse = true,
-                b'n' => {
-                    p.global.numeric = true;
-                    p.global.general = false;
-                    p.global.human = false;
-                    p.global.month = false;
-                    p.global.random = false;
-                    p.global.version_sort = false;
+        if a.len() > 1 && a[0] == b'-' {
+            let mut j = 1usize;
+            while j < a.len() {
+                let c = a[j];
+                j += 1;
+                /* Solaris -y compat: an attached argument (or a separate
+                 * all-digit argument) is consumed and ignored; any other
+                 * separate word is left for normal operand/option parsing. */
+                if c == b'y' {
+                    if j < a.len() {
+                        j = a.len();
+                    } else if i < cmd.argc {
+                        let v = cmd.argv[i];
+                        if v.iter().all(|b| b.is_ascii_digit()) {
+                            i += 1;
+                        }
+                    } else {
+                        short_needs_arg(out, c);
+                        return Err(2);
+                    }
+                    continue;
                 }
-                b'g' => {
-                    p.global.general = true;
-                    p.global.numeric = false;
-                    p.global.human = false;
-                    p.global.month = false;
-                    p.global.random = false;
-                    p.global.version_sort = false;
-                }
-                b'h' => {
-                    p.global.human = true;
-                    p.global.numeric = false;
-                    p.global.general = false;
-                    p.global.month = false;
-                    p.global.random = false;
-                    p.global.version_sort = false;
-                }
-                b'M' => {
-                    p.global.month = true;
-                    p.global.numeric = false;
-                    p.global.general = false;
-                    p.global.human = false;
-                    p.global.random = false;
-                    p.global.version_sort = false;
-                }
-                b'R' => {
-                    p.global.random = true;
-                    p.global.numeric = false;
-                    p.global.general = false;
-                    p.global.human = false;
-                    p.global.month = false;
-                    p.global.version_sort = false;
-                }
-                b'V' => {
-                    p.global.version_sort = true;
-                    p.global.numeric = false;
-                    p.global.general = false;
-                    p.global.human = false;
-                    p.global.month = false;
-                    p.global.random = false;
-                }
-                b'u' => p.unique = true,
-                b'f' => p.global.fold = true,
-                b'b' => p.global.blanks = true,
-                b'd' => p.global.dict = true,
-                b'i' => p.global.nonprint = true,
-                b's' => p.stable = true,
-                b'z' => p.zero = true,
-                b'c' => p.check = true,
-                b'C' => {
-                    p.check = true;
-                    p.silent_check = true;
-                }
-                b'm' => p.merge = true,
-                b'k' | b't' | b'o' => {
-                    let val: &[u8];
+                let needs = matches!(c, b'k' | b't' | b'o' | b'S' | b'T');
+                if needs {
+                    let val: &'a [u8];
                     if j < a.len() {
                         val = &a[j..];
                         j = a.len();
                     } else {
                         if i >= cmd.argc {
                             short_needs_arg(out, c);
-                            return None;
+                            return Err(2);
                         }
                         val = cmd.argv[i];
                         i += 1;
                     }
-                    if c == b'k' {
-                        if p.nkeys >= MAX_KEYS {
-                            puts(out, "sort: too many keys\n");
-                            return None;
+                    match c {
+                        b'k' => {
+                            if p.nkeys >= MAX_KEYS {
+                                puts(out, "sort: too many keys\n");
+                                return Err(2);
+                            }
+                            let k = match parse_keydef(val, out) {
+                                Some(k) => k,
+                                None => return Err(2),
+                            };
+                            p.keys[p.nkeys] = k;
+                            p.nkeys += 1;
                         }
-                        let k = match parse_keydef(val, out) {
-                            Some(k) => k,
-                            None => return None,
-                        };
-                        p.keys[p.nkeys] = k;
-                        p.nkeys += 1;
-                    } else if c == b't' {
-                        if !set_sep(&mut p, val, out) {
-                            return None;
+                        b't' => {
+                            if !set_sep(&mut p, val, out) {
+                                return Err(2);
+                            }
                         }
-                    } else {
-                        p.output = Some(val);
+                        b'o' => {
+                            if let Some(prev) = p.output {
+                                if prev != val {
+                                    puts(out, "sort: multiple output files specified\n");
+                                    return Err(2);
+                                }
+                            } else {
+                                p.output = Some(val);
+                            }
+                        }
+                        b'S' => {
+                            if !validate_size(out, "-S", val) {
+                                return Err(2);
+                            }
+                        }
+                        _ => { /* -T DIR, -y N: accepted and ignored */ }
+                    }
+                    continue;
+                }
+                match c {
+                    b'r' | b'n' | b'g' | b'h' | b'M' | b'R' | b'V' | b'u' | b'f'
+                    | b'b' | b'd' | b'i' | b's' | b'z' | b'm' => {
+                        if c == b'u' {
+                            p.unique = true;
+                        } else if c == b's' {
+                            p.stable = true;
+                        } else if c == b'z' {
+                            p.zero = true;
+                        } else if c == b'm' {
+                            p.merge = true;
+                        } else {
+                            apply_global_order(&mut p.global, c);
+                        }
+                    }
+                    b'c' => set_check_mode(&mut p, false, out)?,
+                    b'C' => set_check_mode(&mut p, true, out)?,
+                    _ => {
+                        bad_short(out, c);
+                        return Err(2);
                     }
                 }
-                _ => {
-                    bad_short(out, c);
-                    return None;
-                }
             }
+            continue;
         }
+        if p.nops >= MAX_ARGS {
+            puts(out, "sort: too many operands\n");
+            return Err(2);
+        }
+        p.ops[p.nops] = i - 1;
+        p.nops += 1;
     }
-    Some(p)
+    Ok(p)
 }
 
 /* ---- comparison -------------------------------------------------------- */
@@ -2115,6 +2485,536 @@ fn write_delim(out: &mut dyn Sink, b: &[u8], delim: u8) {
     out.write(&[delim]);
 }
 
+fn default_key_compare_flags(f: &Flags) -> bool {
+    !(f.fold
+        || f.blanks
+        || f.numeric
+        || f.general
+        || f.human
+        || f.month
+        || f.version_sort
+        || f.random
+        || f.dict
+        || f.nonprint)
+}
+
+fn key_is_numeric(f: &Flags) -> bool {
+    f.numeric || f.general || f.human
+}
+
+fn debug_unit_order(c: u8) -> u8 {
+    match c {
+        b'K' | b'k' => 1,
+        b'M' => 2,
+        b'G' => 3,
+        b'T' => 4,
+        b'P' => 5,
+        b'E' => 6,
+        b'Z' => 7,
+        b'Y' => 8,
+        _ => 0,
+    }
+}
+
+fn raw_num_end(s: &[u8]) -> (usize, u8) {
+    let mut i = 0usize;
+    let mut maxd = 0u8;
+    while i < s.len() && s[i].is_ascii_digit() {
+        if s[i] > maxd {
+            maxd = s[i];
+        }
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            if s[i] > maxd {
+                maxd = s[i];
+            }
+            i += 1;
+        }
+    }
+    (i, maxd)
+}
+
+fn ci_prefix(s: &[u8], word: &[u8]) -> bool {
+    if s.len() < word.len() {
+        return false;
+    }
+    for i in 0..word.len() {
+        if s[i].to_ascii_lowercase() != word[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+/* Length of the prefix of S accepted by strtold ("C" locale). */
+fn general_prefix_len(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        i += 1;
+    }
+    if ci_prefix(&s[i..], b"infinity") {
+        return i + 8;
+    }
+    if ci_prefix(&s[i..], b"inf") {
+        return i + 3;
+    }
+    if ci_prefix(&s[i..], b"nan") {
+        let mut j = i + 3;
+        if j < s.len() && s[j] == b'(' {
+            let mut k = j + 1;
+            while k < s.len() && (s[k].is_ascii_alphanumeric() || s[k] == b'_') {
+                k += 1;
+            }
+            if k < s.len() && s[k] == b')' {
+                j = k + 1;
+            }
+        }
+        return j;
+    }
+    if i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X') {
+        let mut j = i + 2;
+        let mut any = false;
+        while j < s.len() && s[j].is_ascii_hexdigit() {
+            j += 1;
+            any = true;
+        }
+        if j < s.len() && s[j] == b'.' {
+            j += 1;
+            while j < s.len() && s[j].is_ascii_hexdigit() {
+                j += 1;
+                any = true;
+            }
+        }
+        if !any {
+            return i + 1;
+        }
+        if j < s.len() && (s[j] == b'p' || s[j] == b'P') {
+            let save = j;
+            j += 1;
+            if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
+                j += 1;
+            }
+            let ds = j;
+            while j < s.len() && s[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == ds {
+                j = save;
+            }
+        }
+        return j;
+    }
+    let mut j = i;
+    let mut any = false;
+    while j < s.len() && s[j].is_ascii_digit() {
+        j += 1;
+        any = true;
+    }
+    if j < s.len() && s[j] == b'.' {
+        j += 1;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+            any = true;
+        }
+    }
+    if !any {
+        return i;
+    }
+    let mut k = j;
+    if k < s.len() && (s[k] == b'e' || s[k] == b'E') {
+        k += 1;
+        if k < s.len() && (s[k] == b'+' || s[k] == b'-') {
+            k += 1;
+        }
+        let ds = k;
+        while k < s.len() && s[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k > ds {
+            j = k;
+        }
+    }
+    j
+}
+
+fn debug_width(s: &[u8]) -> usize {
+    let mut w = 0usize;
+    for &b in s {
+        if b == b'\t' {
+            w += 1;
+        } else if b >= 0x20 && b != 0x7f {
+            w += 1;
+        }
+    }
+    w
+}
+
+fn debug_underline(
+    line: &[u8],
+    k: Option<&KeySpec>,
+    f: &Flags,
+    skips: bool,
+    skipe: bool,
+    sep: Option<u8>,
+    out: &mut dyn Sink,
+) {
+    let mut beg: usize;
+    let mut lim: usize;
+    let whole = matches!(k, Some(kk) if kk.whole);
+    match k {
+        None => {
+            beg = 0;
+            lim = line.len();
+        }
+        Some(kk) => {
+            if kk.whole {
+                beg = 0;
+            } else {
+                beg = begfield(line, kk, skips, sep);
+            }
+            if kk.whole || kk.ef == 0 {
+                lim = line.len();
+            } else {
+                lim = limfield(line, kk, skipe, sep);
+            }
+            if (whole && skips) || f.month || key_is_numeric(f) {
+                let mut tlim = lim;
+                if lim < beg {
+                    /* Tighter limit stays before the field start. */
+                } else if lim == beg {
+                    tlim = beg;
+                } else {
+                    while beg < lim && is_blank(line[beg]) {
+                        beg += 1;
+                    }
+                    if f.month {
+                        if lim - beg >= 3 && month_value(&line[beg..beg + 3]) > 0 {
+                            tlim = beg + 3;
+                        } else {
+                            tlim = beg;
+                        }
+                    } else if f.general {
+                        tlim = beg + general_prefix_len(&line[beg..lim]);
+                    } else if f.numeric || f.human {
+                        let p0 = if beg < lim && line[beg] == b'-' {
+                            beg + 1
+                        } else {
+                            beg
+                        };
+                        let (pos, maxd) = raw_num_end(&line[p0..lim]);
+                        if maxd >= b'0' {
+                            let mut t = p0 + pos;
+                            if f.human && t < lim && debug_unit_order(line[t]) != 0 {
+                                t += 1;
+                            }
+                            tlim = t;
+                        } else {
+                            tlim = beg;
+                        }
+                    }
+                }
+                lim = tlim;
+            }
+        }
+    }
+    let offset = debug_width(&line[..beg.min(line.len())]);
+    let width = if lim > beg {
+        debug_width(&line[beg.min(line.len())..lim.min(line.len())])
+    } else {
+        0
+    };
+    let mut i = 0usize;
+    while i < offset {
+        putb(out, &[b' ']);
+        i += 1;
+    }
+    if width == 0 {
+        puts(out, "^ no match for key\n");
+    } else {
+        let mut j = 0usize;
+        while j < width {
+            putb(out, &[b'_']);
+            j += 1;
+        }
+        putb(out, &[b'\n']);
+    }
+}
+
+fn check_ordering_compat(plan: &Plan, out: &mut dyn Sink) -> bool {
+    let mut check_one = |f: &Flags| -> bool {
+        let mut count = 0u32;
+        if f.numeric { count += 1; }
+        if f.general { count += 1; }
+        if f.human { count += 1; }
+        if f.month { count += 1; }
+        if f.version_sort || f.random || f.dict || f.nonprint { count += 1; }
+        if count <= 1 {
+            return true;
+        }
+        let mut opts = [0u8; 12];
+        let mut n = 0usize;
+        if f.dict { opts[n] = b'd'; n += 1; }
+        if f.fold { opts[n] = b'f'; n += 1; }
+        if f.general { opts[n] = b'g'; n += 1; }
+        if f.human { opts[n] = b'h'; n += 1; }
+        if f.nonprint && !f.dict { opts[n] = b'i'; n += 1; }
+        if f.month { opts[n] = b'M'; n += 1; }
+        if f.numeric { opts[n] = b'n'; n += 1; }
+        if f.random { opts[n] = b'R'; n += 1; }
+        if f.version_sort { opts[n] = b'V'; n += 1; }
+        puts(out, "sort: options '-");
+        putb(out, &opts[..n]);
+        puts(out, "' are incompatible\n");
+        false
+    };
+    if plan.nkeys == 0 {
+        if default_key_compare_flags(&plan.global) {
+            return true;
+        }
+        return check_one(&plan.global);
+    }
+    let mut ki = 0usize;
+    while ki < plan.nkeys {
+        let f = plan.effective(&plan.keys[ki]);
+        if !check_one(&f) {
+            return false;
+        }
+        ki += 1;
+    }
+    true
+}
+
+fn debug_warnings(plan: &Plan, out: &mut dyn Sink) {
+    if plan.nkeys == 0 {
+        return;
+    }
+    let g = plan.global;
+    let mut ug_dict = g.dict;
+    let mut ug_nonprint = !g.dict && g.nonprint;
+    let mut ug_fold = g.fold;
+    let mut ug_gen = g.general;
+    let mut ug_hum = g.human;
+    let mut ug_month = g.month;
+    let mut ug_num = g.numeric;
+    let mut ug_rand = g.random;
+    let mut ug_ver = g.version_sort;
+    let mut ug_skips = g.blanks;
+    let mut ug_skipe = g.blanks;
+    let mut ug_rev = g.reverse;
+    let mut keynum = 1u32;
+    let mut ki = 0usize;
+    while ki < plan.nkeys {
+        let k = plan.keys[ki];
+        let f = plan.effective(&k);
+        if k.legacy {
+            puts(out, "sort: obsolescent key '+");
+            write_uint(out, k.sf.saturating_sub(1));
+            if k.ef != 0 {
+                puts(out, " -");
+                write_uint(out, k.ef);
+            }
+            puts(out, "' used; consider '-k ");
+            write_uint(out, k.sf);
+            if k.ef != 0 {
+                putb(out, &[b',']);
+                write_uint(out, k.ef);
+            }
+            puts(out, "' instead\n");
+        }
+        let zero_width = k.ef != 0 && k.ef < k.sf;
+        if zero_width {
+            puts(out, "sort: key ");
+            write_uint(out, keynum);
+            puts(out, " has zero width and will be ignored\n");
+        }
+        let (skips, skipe) = if k.has_local {
+            (k.b_start, k.b_end)
+        } else {
+            (g.blanks, g.blanks)
+        };
+        let implicit_skip = key_is_numeric(&f) || f.month;
+        let line_offset = k.ef == 1 && k.ec != 0;
+        if !zero_width
+            && plan.sep.is_none()
+            && !line_offset
+            && ((!skips && !implicit_skip)
+                || (!skips && k.sc > 1)
+                || (!skipe && k.ec != 0))
+        {
+            puts(out, "sort: leading blanks are significant in key ");
+            write_uint(out, keynum);
+            puts(out, "; consider also specifying 'b'\n");
+        }
+        if key_is_numeric(&f) && (k.ef == 0 || k.sf < k.ef) {
+            puts(out, "sort: key ");
+            write_uint(out, keynum);
+            puts(out, " is numeric and spans multiple fields\n");
+        }
+        let key_ignore = if f.dict {
+            1u8
+        } else if f.nonprint {
+            2u8
+        } else {
+            0u8
+        };
+        let ug_ignore = if ug_dict {
+            1u8
+        } else if ug_nonprint {
+            2u8
+        } else {
+            0u8
+        };
+        if ug_ignore != 0 && ug_ignore == key_ignore {
+            ug_dict = false;
+            ug_nonprint = false;
+        }
+        if ug_fold && f.fold {
+            ug_fold = false;
+        }
+        if skips {
+            ug_skips = false;
+        }
+        if skipe {
+            ug_skipe = false;
+        }
+        if f.month {
+            ug_month = false;
+        }
+        if f.numeric {
+            ug_num = false;
+        }
+        if f.general {
+            ug_gen = false;
+        }
+        if f.human {
+            ug_hum = false;
+        }
+        if f.random {
+            ug_rand = false;
+        }
+        if f.version_sort {
+            ug_ver = false;
+        }
+        if f.reverse {
+            ug_rev = false;
+        }
+        keynum += 1;
+        ki += 1;
+    }
+    let ug_order = ug_skips
+        || ug_skipe
+        || ug_dict
+        || ug_nonprint
+        || ug_fold
+        || ug_gen
+        || ug_hum
+        || ug_month
+        || ug_num
+        || ug_rand
+        || ug_ver;
+    let su = plan.stable || plan.unique;
+    if ug_order || (ug_rev && su) {
+        let mut opts = [0u8; 12];
+        let mut n = 0usize;
+        if ug_skips || ug_skipe {
+            opts[n] = b'b';
+            n += 1;
+        }
+        if ug_dict {
+            opts[n] = b'd';
+            n += 1;
+        }
+        if ug_fold {
+            opts[n] = b'f';
+            n += 1;
+        }
+        if ug_gen {
+            opts[n] = b'g';
+            n += 1;
+        }
+        if ug_hum {
+            opts[n] = b'h';
+            n += 1;
+        }
+        if ug_nonprint {
+            opts[n] = b'i';
+            n += 1;
+        }
+        if ug_month {
+            opts[n] = b'M';
+            n += 1;
+        }
+        if ug_num {
+            opts[n] = b'n';
+            n += 1;
+        }
+        if ug_rand {
+            opts[n] = b'R';
+            n += 1;
+        }
+        if ug_rev && su {
+            opts[n] = b'r';
+            n += 1;
+        }
+        if ug_ver {
+            opts[n] = b'V';
+            n += 1;
+        }
+        if n == 1 {
+            puts(out, "sort: option '-");
+        } else {
+            puts(out, "sort: options '-");
+        }
+        putb(out, &opts[..n]);
+        if n == 1 {
+            puts(out, "' is ignored\n");
+        } else {
+            puts(out, "' are ignored\n");
+        }
+    }
+    if ug_rev && !su {
+        puts(out, "sort: option '-r' only applies to last-resort comparison\n");
+    }
+}
+
+fn write_debug_line(line: &[u8], plan: &Plan, out: &mut dyn Sink) {
+    for &b in line {
+        putb(out, &[if b == b'\t' { b'>' } else { b }]);
+    }
+    putb(out, &[b'\n']);
+    if plan.nkeys == 0 {
+        if !default_key_compare_flags(&plan.global) {
+            let k = KeySpec::default_key();
+            let f = plan.global;
+            debug_underline(line, Some(&k), &f, f.blanks, f.blanks, plan.sep, out);
+            if !plan.unique && !plan.stable {
+                debug_underline(line, None, &f, false, false, plan.sep, out);
+            }
+        } else {
+            debug_underline(line, None, &plan.global, false, false, plan.sep, out);
+        }
+    } else {
+        let mut ki = 0usize;
+        while ki < plan.nkeys {
+            let k = plan.keys[ki];
+            let f = plan.effective(&k);
+            let (skips, skipe) = if k.has_local {
+                (k.b_start, k.b_end)
+            } else {
+                (plan.global.blanks, plan.global.blanks)
+            };
+            debug_underline(line, Some(&k), &f, skips, skipe, plan.sep, out);
+            ki += 1;
+        }
+        if !plan.unique && !plan.stable {
+            debug_underline(line, None, &plan.global, false, false, plan.sep, out);
+        }
+    }
+}
+
 fn write_sorted(n: usize, plan: &Plan, delim: u8, out: &mut dyn Sink) -> i32 {
     let mut prev: Option<usize> = None;
     for pos in 0..n {
@@ -2127,7 +3027,11 @@ fn write_sorted(n: usize, plan: &Plan, delim: u8, out: &mut dyn Sink) -> i32 {
             }
             prev = Some(idx);
         }
-        write_delim(out, line_slice(idx), delim);
+        if plan.debug {
+            write_debug_line(line_slice(idx), plan, out);
+        } else {
+            write_delim(out, line_slice(idx), delim);
+        }
     }
     0
 }
@@ -2457,37 +3361,11 @@ pub(super) fn cmd_sort(
     out: &mut dyn Sink,
 ) -> i32 {
     let mut plan = match parse_opts(cmd, out) {
-        Some(p) => p,
-        None => return 2,
+        Ok(p) => p,
+        Err(rc) => return rc,
     };
     if plan.help {
-        out.write(SORT_USAGE);
-        puts(out, "Write sorted concatenation of all FILE(s) to standard output.\n\n");
-        puts(out, "  -b, --ignore-leading-blanks  ignore leading blanks\n");
-        puts(out, "  -c, --check                  check for sorted input; do not sort\n");
-        puts(out, "  -C, --check=quiet            like -c, but do not report first bad line\n");
-        puts(out, "  -d, --dictionary-order       consider only blanks and alphanumeric characters\n");
-        puts(out, "  -f, --ignore-case            fold lower case to upper case characters\n");
-        puts(out, "  -g, --general-numeric-sort   compare according to general numerical value\n");
-        puts(out, "  -h, --human-numeric-sort     compare human readable numbers (e.g., 2K 1G)\n");
-        puts(out, "  -i, --ignore-nonprinting     consider only printable characters\n");
-        puts(out, "  -k, --key=KEYDEF             sort via a key\n");
-        puts(out, "  -m, --merge                  merge already sorted files\n");
-        puts(out, "  -M, --month-sort             compare (unknown) < 'JAN' < ... < 'DEC'\n");
-        puts(out, "  -n, --numeric-sort           compare according to string numerical value\n");
-        puts(out, "  -o, --output=FILE            write result to FILE instead of stdout\n");
-        puts(out, "  -R, --random-sort            shuffle, but group identical keys.  See shuf(1)\n");
-        puts(out, "      --random-source=FILE     get random bytes from FILE\n");
-        puts(out, "  -r, --reverse                reverse the result of comparisons\n");
-        puts(out, "  -s, --stable                 stabilize sort by disabling last-resort compare\n");
-        puts(out, "  -t, --field-separator=SEP    use SEP instead of whitespace\n");
-        puts(out, "  -u, --unique                 output only the first of equal lines\n");
-        puts(out, "  -V, --version-sort           natural sort of (version) numbers within text\n");
-        puts(out, "  -z, --zero-terminated        line delimiter is NUL, not newline\n");
-        puts(out, "      --files0-from=F          read input from the files specified by NUL-terminated names in file F;\n");
-        puts(out, "                               If F is - then read names from standard input\n");
-        puts(out, "      --help                   display this help and exit\n");
-        puts(out, "      --version                output version information and exit\n");
+        out.write(SORT_HELP);
         return 0;
     }
     if plan.version {
@@ -2501,6 +3379,23 @@ pub(super) fn cmd_sort(
         puts(out, "'\nfile operands cannot be combined with --files0-from\n");
         try_help(out);
         return 2;
+    }
+    if !check_ordering_compat(&plan, out) {
+        return 2;
+    }
+    if plan.debug {
+        if plan.check || plan.output.is_some() {
+            puts(out, "sort: options '-");
+            if plan.check {
+                putb(out, &[if plan.silent_check { b'C' } else { b'c' }]);
+            } else {
+                putb(out, &[b'o']);
+            }
+            puts(out, " --debug' are incompatible\n");
+            return 2;
+        }
+        puts(out, "sort: text ordering performed using simple byte comparison\n");
+        debug_warnings(&plan, out);
     }
     if plan_needs_random(&plan) {
         plan.random_seed = match load_random_seed(shell, &plan, out) {

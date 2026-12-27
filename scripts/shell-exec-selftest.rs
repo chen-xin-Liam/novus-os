@@ -1427,6 +1427,7 @@ fn main() {
     test_shell_posix_637_numfmt_format(&mut h);
     test_shell_posix_638_xxd_reverse_tr_uniq_obsolete(&mut h);
     test_shell_posix_639_realpath_readlink_options(&mut h);
+    test_shell_posix_640_sort_options_debug(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8953,7 +8954,7 @@ fn test_shell_posix_506(h: &mut Harness) {
     const SHA_USAGE: &str =
         "usage: sha256sum [-bctwz] [--tag] [--quiet] [--status] [--strict] [--ignore-missing] [FILE]...\n";
     const SORT_USAGE: &str =
-        "usage: sort [-bcCdfghimMnrRsuVz] [-k KEYDEF] [-t SEP] [-o FILE] [FILE...]\n";
+        "Usage: sort [OPTION]... [FILE]...\n";
 
     h.expect("r506.setup", "printf 'x' > /mx506; printf 'abc' > /mc506; mkdir -p /me506; cd /me506; printf 'x' > 'b\\name'; echo ok", 0, "ok\n");
 
@@ -9002,8 +9003,10 @@ fn test_shell_posix_506(h: &mut Harness) {
     h.expect("sort.g_check_ok", "printf '1000\\n1e3\\n' | sort -g -c", 0, "");
     h.expect("sort.g_check_bad", "printf '1e3\\n1000\\n' | sort -g -c", 1, "sort: -:2: disorder: 1000\n");
     h.expect("sort.g_check_silent", "printf '1e3\\n1000\\n' | sort -g -C", 1, "");
-    h.expect("sort.g_opt_conflict_n", "printf '100\\n20\\n3\\n' | sort -n -g", 0, "3\n20\n100\n");
-    h.expect("sort.g_opt_conflict_g", "printf '100\\n20\\n3\\n' | sort -g -n", 0, "3\n20\n100\n");
+    h.expect("sort.g_opt_conflict_n", "printf '100\\n20\\n3\\n' | sort -n -g", 2,
+        "sort: options '-gn' are incompatible\n");
+    h.expect("sort.g_opt_conflict_g", "printf '100\\n20\\n3\\n' | sort -g -n", 2,
+        "sort: options '-gn' are incompatible\n");
 
     /* ---- sort help/version and option errors ------------------------ */
     h.expect("sort.help_usage", "sort --help | head -1", 0, SORT_USAGE);
@@ -9097,19 +9100,19 @@ fn test_shell_posix_508(h: &mut Harness) {
     h.expect("sort.h_unique_suffix", "printf '1K\\n1k\\n' | sort -hu", 0, "1K\n");
     h.expect("sort.h_unique_unknown_suffix", "printf '1K\\n1KB\\n' | sort -hu", 0, "1K\n");
 
-    /* ---- ordering-option precedence (nsh last option wins) ---------- */
-    h.expect("sort.h_conflict_n_h", "printf '100K\\n2M\\n3000\\n' | sort -n -h", 0,
-        "3000\n100K\n2M\n");
-    h.expect("sort.h_conflict_h_n", "printf '100K\\n2M\\n3000\\n' | sort -h -n", 0,
-        "2M\n100K\n3000\n");
-    h.expect("sort.h_conflict_h_g", "printf '100K\\n2M\\n3000\\n' | sort -h -g", 0,
-        "2M\n100K\n3000\n");
-    h.expect("sort.h_conflict_g_h", "printf '100K\\n2M\\n3000\\n' | sort -g -h", 0,
-        "3000\n100K\n2M\n");
-    h.expect("sort.h_key_conflict_hn", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2hn", 0,
-        "x 2M\nx 100K\nx 3000\n");
-    h.expect("sort.h_key_conflict_nh", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2nh", 0,
-        "x 3000\nx 100K\nx 2M\n");
+    /* ---- ordering-option incompatibilities (GNU 8.32) --------------- */
+    h.expect("sort.h_conflict_n_h", "printf '100K\\n2M\\n3000\\n' | sort -n -h", 2,
+        "sort: options '-hn' are incompatible\n");
+    h.expect("sort.h_conflict_h_n", "printf '100K\\n2M\\n3000\\n' | sort -h -n", 2,
+        "sort: options '-hn' are incompatible\n");
+    h.expect("sort.h_conflict_h_g", "printf '100K\\n2M\\n3000\\n' | sort -h -g", 2,
+        "sort: options '-gh' are incompatible\n");
+    h.expect("sort.h_conflict_g_h", "printf '100K\\n2M\\n3000\\n' | sort -g -h", 2,
+        "sort: options '-gh' are incompatible\n");
+    h.expect("sort.h_key_conflict_hn", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2hn", 2,
+        "sort: options '-hn' are incompatible\n");
+    h.expect("sort.h_key_conflict_nh", "printf 'x 100K\\nx 2M\\nx 3000\\n' | sort -k2,2nh", 2,
+        "sort: options '-hn' are incompatible\n");
 
     /* ---- diagnostics, help, version -------------------------------- */
     h.expect("sort.h_equals_arg", "sort --human-numeric-sort=1", 2,
@@ -9156,19 +9159,19 @@ fn test_shell_posix_509(h: &mut Harness) {
     h.expect("sort.v_help_line", "sort --help | grep -c 'version-sort'", 0, "1\n");
     h.expect("sort.v_version_after_op", "sort -V --version", 0, "sort (Novus OS nsh) 1.0\n");
 
-    /* ---- ordering-option precedence (nsh last option wins) ---------- */
-    h.expect("sort.v_conflict_V_n", "printf 'v1.2\\nv1.10\\n' | sort -V -n", 0,
-        "v1.10\nv1.2\n");
-    h.expect("sort.v_conflict_n_V", "printf 'v1.2\\nv1.10\\n' | sort -n -V", 0,
-        "v1.2\nv1.10\n");
-    h.expect("sort.v_conflict_V_h", "printf 'v1.2\\nv1.10\\n' | sort -V -h", 0,
-        "v1.10\nv1.2\n");
-    h.expect("sort.v_conflict_h_V", "printf 'v1.2\\nv1.10\\n' | sort -h -V", 0,
-        "v1.2\nv1.10\n");
-    h.expect("sort.v_key_conflict_Vn", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2Vn", 0,
-        "x v1.10\nx v1.2\n");
-    h.expect("sort.v_key_conflict_nV", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2nV", 0,
-        "x v1.2\nx v1.10\n");
+    /* ---- ordering-option incompatibilities (GNU 8.32) --------------- */
+    h.expect("sort.v_conflict_V_n", "printf 'v1.2\\nv1.10\\n' | sort -V -n", 2,
+        "sort: options '-nV' are incompatible\n");
+    h.expect("sort.v_conflict_n_V", "printf 'v1.2\\nv1.10\\n' | sort -n -V", 2,
+        "sort: options '-nV' are incompatible\n");
+    h.expect("sort.v_conflict_V_h", "printf 'v1.2\\nv1.10\\n' | sort -V -h", 2,
+        "sort: options '-hV' are incompatible\n");
+    h.expect("sort.v_conflict_h_V", "printf 'v1.2\\nv1.10\\n' | sort -h -V", 2,
+        "sort: options '-hV' are incompatible\n");
+    h.expect("sort.v_key_conflict_Vn", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2Vn", 2,
+        "sort: options '-nV' are incompatible\n");
+    h.expect("sort.v_key_conflict_nV", "printf 'x v1.2\\nx v1.10\\n' | sort -k2,2nV", 2,
+        "sort: options '-nV' are incompatible\n");
 
     h.sh = Shell::new(0);
 }
@@ -9215,13 +9218,19 @@ fn test_shell_posix_510(h: &mut Harness) {
     h.expect("sort.m_help_line", "sort --help | grep -c 'month-sort'", 0, "1\n");
     h.expect("sort.m_version_after_op", "sort -M --version", 0, "sort (Novus OS nsh) 1.0\n");
 
-    /* ---- ordering-option precedence (nsh last option wins) ---------- */
-    h.expect("sort.m_conflict_M_n", "printf '10\\n2\\n' | sort -M -n", 0, "2\n10\n");
-    h.expect("sort.m_conflict_n_M", "printf '10\\n2\\n' | sort -n -M", 0, "10\n2\n");
-    h.expect("sort.m_conflict_M_V", "printf '1.10\\n1.2\\n' | sort -M -V", 0, "1.2\n1.10\n");
-    h.expect("sort.m_conflict_V_M", "printf '1.10\\n1.2\\n' | sort -V -M", 0, "1.10\n1.2\n");
-    h.expect("sort.m_key_conflict_Mn", "printf 'x 10\\nx 2\\n' | sort -k2,2Mn", 0, "x 2\nx 10\n");
-    h.expect("sort.m_key_conflict_nM", "printf 'x 10\\nx 2\\n' | sort -k2,2nM", 0, "x 10\nx 2\n");
+    /* ---- ordering-option incompatibilities (GNU 8.32) --------------- */
+    h.expect("sort.m_conflict_M_n", "printf '10\\n2\\n' | sort -M -n", 2,
+        "sort: options '-Mn' are incompatible\n");
+    h.expect("sort.m_conflict_n_M", "printf '10\\n2\\n' | sort -n -M", 2,
+        "sort: options '-Mn' are incompatible\n");
+    h.expect("sort.m_conflict_M_V", "printf '1.10\\n1.2\\n' | sort -M -V", 2,
+        "sort: options '-MV' are incompatible\n");
+    h.expect("sort.m_conflict_V_M", "printf '1.10\\n1.2\\n' | sort -V -M", 2,
+        "sort: options '-MV' are incompatible\n");
+    h.expect("sort.m_key_conflict_Mn", "printf 'x 10\\nx 2\\n' | sort -k2,2Mn", 2,
+        "sort: options '-Mn' are incompatible\n");
+    h.expect("sort.m_key_conflict_nM", "printf 'x 10\\nx 2\\n' | sort -k2,2nM", 2,
+        "sort: options '-Mn' are incompatible\n");
 
     h.sh = Shell::new(0);
 }
@@ -9280,7 +9289,7 @@ fn test_shell_posix_511(h: &mut Harness) {
         "sort: option '--files0-from' requires an argument\nTry 'sort --help' for more information.\n");
 
     /* ---- help/version bypass file access ------------------------- */
-    h.expect("sort.f0_help_line", "sort --help | grep -c 'files0-from=F'", 0, "1\n");
+    h.expect("sort.f0_help_line", "sort --help | grep -c 'files0-from=F'", 0, "2\n");
     h.expect("sort.f0_version_missing_source", "sort --files0-from=/nope511 --version", 0,
         "sort (Novus OS nsh) 1.0\n");
 
@@ -9339,14 +9348,14 @@ fn test_shell_posix_512(h: &mut Harness) {
         "sort: option '--random-sort' doesn't allow an argument\nTry 'sort --help' for more information.\n");
 
     /* ---- option precedence and fallback seed ----------------------- */
-    h.expect("sort.r_conflict_R_n", "printf '10\\n2\\n' | sort -R -n --random-source=/rseed512", 0,
-        "2\n10\n");
-    h.expect("sort.r_conflict_n_R", "printf '10\\n2\\n' | sort -n -R --random-source=/rseed512", 0,
-        "10\n2\n");
-    h.expect("sort.r_key_conflict_Rn", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2Rn", 0,
-        "x 2\nx 10\n");
-    h.expect("sort.r_key_conflict_nR", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2nR", 0,
-        "x 10\nx 2\n");
+    h.expect("sort.r_conflict_R_n", "printf '10\\n2\\n' | sort -R -n --random-source=/rseed512", 2,
+        "sort: options '-nR' are incompatible\n");
+    h.expect("sort.r_conflict_n_R", "printf '10\\n2\\n' | sort -n -R --random-source=/rseed512", 2,
+        "sort: options '-nR' are incompatible\n");
+    h.expect("sort.r_key_conflict_Rn", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2Rn", 2,
+        "sort: options '-nR' are incompatible\n");
+    h.expect("sort.r_key_conflict_nR", "printf 'x 10\\nx 2\\n' | sort -R --random-source=/rseed512 -k2,2nR", 2,
+        "sort: options '-nR' are incompatible\n");
     h.expect("sort.r_fallback_permutation", "printf 'b\\na\\nc\\n' | sort -R | sort", 0, "a\nb\nc\n");
     h.expect("sort.r_fallback_unique", "printf 'a\\na\\nb\\n' | sort -R -u | sort", 0, "a\nb\n");
 
@@ -16592,6 +16601,691 @@ fn test_shell_posix_635_dircolors(h: &mut Harness) {
         "LS_COLORS='*.foo=31;1:';\nexport LS_COLORS\nrc=0\n");
     h.expect_out("dircolors.opt_long_cshell", "export TERM=xterm; printf 'TERM xterm\\012*.foo 31;1\\012' | dircolors --c-shell -; echo rc=$?",
         "setenv LS_COLORS '*.foo=31;1:'\nrc=0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_640_sort_options_debug(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* batch 640: sort option layer and --debug aligned with GNU coreutils 8.32:
+       long-option prefix/ambiguity diagnostics, --sort/--check argmatch,
+       -S/--batch-size/--parallel validation, -T/--compress-program/-y,
+       GNU --help text, incompatible ordering option combinations, obsolete
+       +N keys, --debug ordering diagnostics and key underline layout.
+       Every expectation below was diffed byte-for-byte against GNU sort 8.32
+       under LC_ALL=C (221 differential cases; --version keeps nsh brand). */
+    h.expect_rc("sort640.mk", "mkdir -p /tmp/t640; cd /tmp/t640; printf 'banana 3\\napple 10\\ncherry 2\\napple 1\\n' > f1; printf 'B\\nA\\nC\\nA\\n' > b1; printf 'x:10:z\\ny:2:z\\nx:1:z\\n' > c1; printf '10\\n9\\n100\\n-1\\n1k\\n2M\\n' > num1; printf 'Jan\\nMar\\nFeb\\nDec\\n' > mon1; printf 'v1.10\\nv1.2\\nv1.9\\n' > ver1; printf 'a\\tb\\tc\\nx\\ty\\tz\\n' > tab1; printf '  -1.5e2x\\n  3.25K\\n+4.0\\n.5\\n5.\\nabc\\ninf\\nnan\\n0x1p2z\\n1e\\n0x\\n\\n' > gn1; printf ' Jan\\nMarxx\\n  feb\\nxyz\\nDecember\\n' > mo2; printf 'a  2 b\\nc  10 d\\n' > sp1; printf '1.5K\\n2m\\n3G\\n0Y\\n' > hu1", 0);
+    h.expect_out("sort640.c_1",
+        "cd /tmp/t640; sort --sort=numeric f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_2",
+        "cd /tmp/t640; sort --sort n f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_3",
+        "cd /tmp/t640; sort --sort=general-numeric num1; echo rc=$?",
+        "-1\n1k\n2M\n9\n10\n100\nrc=0\n");
+    h.expect_out("sort640.c_4",
+        "cd /tmp/t640; sort --sort=human-numeric num1; echo rc=$?",
+        "-1\n9\n10\n100\n1k\n2M\nrc=0\n");
+    h.expect_out("sort640.c_5",
+        "cd /tmp/t640; sort --sort=month mon1; echo rc=$?",
+        "Jan\nFeb\nMar\nDec\nrc=0\n");
+    h.expect_out("sort640.c_6",
+        "cd /tmp/t640; sort --sort=version ver1; echo rc=$?",
+        "v1.2\nv1.9\nv1.10\nrc=0\n");
+    h.expect_out("sort640.c_7",
+        "cd /tmp/t640; sort --sort=v f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_8",
+        "cd /tmp/t640; sort --sort=h f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_9",
+        "cd /tmp/t640; sort --sort=vers f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_10",
+        "cd /tmp/t640; sort --sort=bogus f1; echo rc=$?",
+        "sort: invalid argument 'bogus' for '--sort'\nValid arguments are:\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_11",
+        "cd /tmp/t640; sort --sort= f1; echo rc=$?",
+        "sort: ambiguous argument '' for '--sort'\nValid arguments are:\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_12",
+        "cd /tmp/t640; sort --sort; echo rc=$?",
+        "sort: option '--sort' requires an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_13",
+        "cd /tmp/t640; sort --so f1; echo rc=$?",
+        "sort: invalid argument 'f1' for '--sort'\nValid arguments are:\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_14",
+        "cd /tmp/t640; sort --so=1 f1; echo rc=$?",
+        "sort: invalid argument '1' for '--sort'\nValid arguments are:\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_15",
+        "cd /tmp/t640; sort --sor= f1; echo rc=$?",
+        "sort: ambiguous argument '' for '--sort'\nValid arguments are:\n  - 'general-numeric'\n  - 'human-numeric'\n  - 'month'\n  - 'numeric'\n  - 'random'\n  - 'version'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_16",
+        "cd /tmp/t640; sort --check= f1; echo rc=$?",
+        "sort: ambiguous argument '' for '--check'\nValid arguments are:\n  - 'quiet', 'silent'\n  - 'diagnose-first'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_17",
+        "cd /tmp/t640; sort --check=bogus f1; echo rc=$?",
+        "sort: invalid argument 'bogus' for '--check'\nValid arguments are:\n  - 'quiet', 'silent'\n  - 'diagnose-first'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_18",
+        "cd /tmp/t640; sort --check=b f1; echo rc=$?",
+        "sort: invalid argument 'b' for '--check'\nValid arguments are:\n  - 'quiet', 'silent'\n  - 'diagnose-first'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_19",
+        "cd /tmp/t640; sort --check=d f1; echo rc=$?",
+        "sort: f1:2: disorder: apple 10\nrc=1\n");
+    h.expect_out("sort640.c_20",
+        "cd /tmp/t640; sort --check=di f1; echo rc=$?",
+        "sort: f1:2: disorder: apple 10\nrc=1\n");
+    h.expect_out("sort640.c_21",
+        "cd /tmp/t640; sort --check=q f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("sort640.c_22",
+        "cd /tmp/t640; sort --check=sil f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("sort640.c_23",
+        "cd /tmp/t640; sort --check=quiet f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("sort640.c_24",
+        "cd /tmp/t640; sort --check=silent f1; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("sort640.c_25",
+        "cd /tmp/t640; sort --check=quiet=x f1; echo rc=$?",
+        "sort: invalid argument 'quiet=x' for '--check'\nValid arguments are:\n  - 'quiet', 'silent'\n  - 'diagnose-first'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_26",
+        "cd /tmp/t640; sort --che=x f1; echo rc=$?",
+        "sort: invalid argument 'x' for '--check'\nValid arguments are:\n  - 'quiet', 'silent'\n  - 'diagnose-first'\nTry 'sort --help' for more information.\nrc=1\n");
+    h.expect_out("sort640.c_27",
+        "cd /tmp/t640; sort --check f1; echo rc=$?",
+        "sort: f1:2: disorder: apple 10\nrc=1\n");
+    h.expect_out("sort640.c_28",
+        "cd /tmp/t640; sort -c -C f1; echo rc=$?",
+        "sort: options '-cC' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_29",
+        "cd /tmp/t640; sort -C -c f1; echo rc=$?",
+        "sort: options '-cC' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_30",
+        "cd /tmp/t640; sort -c -c f1; echo rc=$?",
+        "sort: f1:2: disorder: apple 10\nrc=1\n");
+    h.expect_out("sort640.c_31",
+        "cd /tmp/t640; sort --check=quiet --check=diagnose-first f1; echo rc=$?",
+        "sort: options '-cC' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_32",
+        "cd /tmp/t640; sort -S abc f1; echo rc=$?",
+        "sort: invalid -S argument 'abc'\nrc=2\n");
+    h.expect_out("sort640.c_33",
+        "cd /tmp/t640; sort -S 1X f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1X'\nrc=2\n");
+    h.expect_out("sort640.c_34",
+        "cd /tmp/t640; sort -S -1 f1; echo rc=$?",
+        "sort: invalid -S argument '-1'\nrc=2\n");
+    h.expect_out("sort640.c_35",
+        "cd /tmp/t640; sort -S 0 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_36",
+        "cd /tmp/t640; sort -S 1M f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_37",
+        "cd /tmp/t640; sort -S 10% f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_38",
+        "cd /tmp/t640; sort -S 1b f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_39",
+        "cd /tmp/t640; sort -S 1B f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1B'\nrc=2\n");
+    h.expect_out("sort640.c_40",
+        "cd /tmp/t640; sort -S 1% f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_41",
+        "cd /tmp/t640; sort -S 1%% f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1%%'\nrc=2\n");
+    h.expect_out("sort640.c_42",
+        "cd /tmp/t640; sort -S % f1; echo rc=$?",
+        "sort: invalid -S argument '%'\nrc=2\n");
+    h.expect_out("sort640.c_43",
+        "cd /tmp/t640; sort -S 1E f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_44",
+        "cd /tmp/t640; sort -S 1P f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_45",
+        "cd /tmp/t640; sort -S 1p f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1p'\nrc=2\n");
+    h.expect_out("sort640.c_46",
+        "cd /tmp/t640; sort -S 1k f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_47",
+        "cd /tmp/t640; sort -S 1z f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1z'\nrc=2\n");
+    h.expect_out("sort640.c_48",
+        "cd /tmp/t640; sort -S 1Y f1; echo rc=$?",
+        "sort: -S argument '1Y' too large\nrc=2\n");
+    h.expect_out("sort640.c_49",
+        "cd /tmp/t640; sort -S 1Z f1; echo rc=$?",
+        "sort: -S argument '1Z' too large\nrc=2\n");
+    h.expect_out("sort640.c_50",
+        "cd /tmp/t640; sort -S 0Y f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_51",
+        "cd /tmp/t640; sort -S 99999999999999999999999999 f1; echo rc=$?",
+        "sort: -S argument '99999999999999999999999999' too large\nrc=2\n");
+    h.expect_out("sort640.c_52",
+        "cd /tmp/t640; sort -S 18446744073709551616 f1; echo rc=$?",
+        "sort: -S argument '18446744073709551616' too large\nrc=2\n");
+    h.expect_out("sort640.c_53",
+        "cd /tmp/t640; sort -S 18014398509481983K f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_54",
+        "cd /tmp/t640; sort -S 18014398509481984K f1; echo rc=$?",
+        "sort: -S argument '18014398509481984K' too large\nrc=2\n");
+    h.expect_out("sort640.c_55",
+        "cd /tmp/t640; sort -S 1Mabc f1; echo rc=$?",
+        "sort: invalid suffix in -S argument '1Mabc'\nrc=2\n");
+    h.expect_out("sort640.c_56",
+        "cd /tmp/t640; sort -S1M f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_57",
+        "cd /tmp/t640; sort -S; echo rc=$?",
+        "sort: option requires an argument -- 'S'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_58",
+        "cd /tmp/t640; sort --buffer-size= f1; echo rc=$?",
+        "sort: invalid --buffer-size argument ''\nrc=2\n");
+    h.expect_out("sort640.c_59",
+        "cd /tmp/t640; sort --buffer-size abc f1; echo rc=$?",
+        "sort: invalid --buffer-size argument 'abc'\nrc=2\n");
+    h.expect_out("sort640.c_60",
+        "cd /tmp/t640; sort --buf abc f1; echo rc=$?",
+        "sort: invalid --buffer-size argument 'abc'\nrc=2\n");
+    h.expect_out("sort640.c_61",
+        "cd /tmp/t640; sort --buffer-size 1M f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_62",
+        "cd /tmp/t640; sort --batch-size=0 f1; echo rc=$?",
+        "sort: invalid --batch-size argument '0'\nsort: minimum --batch-size argument is '2'\nrc=2\n");
+    h.expect_out("sort640.c_63",
+        "cd /tmp/t640; sort --batch-size=1 f1; echo rc=$?",
+        "sort: invalid --batch-size argument '1'\nsort: minimum --batch-size argument is '2'\nrc=2\n");
+    h.expect_out("sort640.c_64",
+        "cd /tmp/t640; sort --batch-size=x f1; echo rc=$?",
+        "sort: invalid --batch-size argument 'x'\nrc=2\n");
+    h.expect_out("sort640.c_65",
+        "cd /tmp/t640; sort --batch-size= f1; echo rc=$?",
+        "sort: invalid --batch-size argument ''\nrc=2\n");
+    h.expect_out("sort640.c_66",
+        "cd /tmp/t640; sort --batch-size=2x f1; echo rc=$?",
+        "sort: invalid suffix in --batch-size argument '2x'\nrc=2\n");
+    h.expect_out("sort640.c_67",
+        "cd /tmp/t640; sort --batch-size=-1 f1; echo rc=$?",
+        "sort: invalid --batch-size argument '-1'\nrc=2\n");
+    h.expect_out("sort640.c_68",
+        "cd /tmp/t640; sort --batch-size=99999999999999999999 f1; echo rc=$?",
+        "sort: --batch-size argument '99999999999999999999' too large\nsort: maximum --batch-size argument with current rlimit is 20477\nrc=2\n");
+    h.expect_out("sort640.c_69",
+        "cd /tmp/t640; sort --batch-size=20478 f1; echo rc=$?",
+        "sort: --batch-size argument '20478' too large\nsort: maximum --batch-size argument with current rlimit is 20477\nrc=2\n");
+    h.expect_out("sort640.c_70",
+        "cd /tmp/t640; sort --batch-size=20477 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_71",
+        "cd /tmp/t640; sort --batch-size=3 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_72",
+        "cd /tmp/t640; sort --batch-size 3 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_73",
+        "cd /tmp/t640; sort --bat f1; echo rc=$?",
+        "sort: invalid --batch-size argument 'f1'\nrc=2\n");
+    h.expect_out("sort640.c_74",
+        "cd /tmp/t640; sort --parallel=0 f1; echo rc=$?",
+        "sort: number in parallel must be nonzero\nrc=2\n");
+    h.expect_out("sort640.c_75",
+        "cd /tmp/t640; sort --parallel=x f1; echo rc=$?",
+        "sort: invalid --parallel argument 'x'\nrc=2\n");
+    h.expect_out("sort640.c_76",
+        "cd /tmp/t640; sort --parallel= f1; echo rc=$?",
+        "sort: invalid --parallel argument ''\nrc=2\n");
+    h.expect_out("sort640.c_77",
+        "cd /tmp/t640; sort --parallel=2x f1; echo rc=$?",
+        "sort: invalid suffix in --parallel argument '2x'\nrc=2\n");
+    h.expect_out("sort640.c_78",
+        "cd /tmp/t640; sort --parallel=-2 f1; echo rc=$?",
+        "sort: invalid --parallel argument '-2'\nrc=2\n");
+    h.expect_out("sort640.c_79",
+        "cd /tmp/t640; sort --parallel=99999999999999999999999999 f1; echo rc=$?",
+        "sort: memory exhausted\nrc=2\n");
+    h.expect_out("sort640.c_80",
+        "cd /tmp/t640; sort --parallel=2 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_81",
+        "cd /tmp/t640; sort --parallel 2 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_82",
+        "cd /tmp/t640; sort --parallel; echo rc=$?",
+        "sort: option '--parallel' requires an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_83",
+        "cd /tmp/t640; sort --par f1; echo rc=$?",
+        "sort: invalid --parallel argument 'f1'\nrc=2\n");
+    h.expect_out("sort640.c_84",
+        "cd /tmp/t640; sort --par=2 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_85",
+        "cd /tmp/t640; sort -T /tmp f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_86",
+        "cd /tmp/t640; sort -T; echo rc=$?",
+        "sort: option requires an argument -- 'T'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_87",
+        "cd /tmp/t640; sort --temporary-directory=/tmp f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_88",
+        "cd /tmp/t640; sort --temp /tmp f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_89",
+        "cd /tmp/t640; sort -T/tmp f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_90",
+        "cd /tmp/t640; sort --compress-program=true f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_91",
+        "cd /tmp/t640; sort --compress-program=a --compress-program=b f1; echo rc=$?",
+        "sort: multiple compress programs specified\nrc=2\n");
+    h.expect_out("sort640.c_92",
+        "cd /tmp/t640; sort --compress-program=true --compress-program=true f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_93",
+        "cd /tmp/t640; sort --comp=true f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_94",
+        "cd /tmp/t640; sort -t: -t, f1; echo rc=$?",
+        "sort: incompatible tabs\nrc=2\n");
+    h.expect_out("sort640.c_95",
+        "cd /tmp/t640; sort -t: -t: f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_96",
+        "cd /tmp/t640; sort -t '' f1; echo rc=$?",
+        "sort: empty tab\nrc=2\n");
+    h.expect_out("sort640.c_97",
+        "cd /tmp/t640; sort -t:: f1; echo rc=$?",
+        "sort: multi-character tab '::'\nrc=2\n");
+    h.expect_out("sort640.c_98",
+        "cd /tmp/t640; sort -t; echo rc=$?",
+        "sort: option requires an argument -- 't'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_99",
+        "cd /tmp/t640; sort -t '\\0' f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_100",
+        "cd /tmp/t640; sort -t '\\0' -t: f1; echo rc=$?",
+        "sort: incompatible tabs\nrc=2\n");
+    h.expect_out("sort640.c_101",
+        "cd /tmp/t640; sort -t: -t '\\0' f1; echo rc=$?",
+        "sort: incompatible tabs\nrc=2\n");
+    h.expect_out("sort640.c_102",
+        "cd /tmp/t640; sort --field-separator=: c1; echo rc=$?",
+        "x:10:z\nx:1:z\ny:2:z\nrc=0\n");
+    h.expect_out("sort640.c_103",
+        "cd /tmp/t640; sort --field-sep=: c1; echo rc=$?",
+        "x:10:z\nx:1:z\ny:2:z\nrc=0\n");
+    h.expect_out("sort640.c_104",
+        "cd /tmp/t640; sort --field-separator; echo rc=$?",
+        "sort: option '--field-separator' requires an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_105",
+        "cd /tmp/t640; sort -y0 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_106",
+        "cd /tmp/t640; sort -y 0 f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_107",
+        "cd /tmp/t640; sort -y; echo rc=$?",
+        "sort: option requires an argument -- 'y'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_108",
+        "cd /tmp/t640; sort -y f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_109",
+        "cd /tmp/t640; sort -yc f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_110",
+        "cd /tmp/t640; sort --rev=1 f1; echo rc=$?",
+        "sort: option '--reverse' doesn't allow an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_111",
+        "cd /tmp/t640; sort --reverse=1 f1; echo rc=$?",
+        "sort: option '--reverse' doesn't allow an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_112",
+        "cd /tmp/t640; sort --deb=1 f1; echo rc=$?",
+        "sort: option '--debug' doesn't allow an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_113",
+        "cd /tmp/t640; sort --no=1 f1; echo rc=$?",
+        "sort: unrecognized option '--no=1'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_114",
+        "cd /tmp/t640; sort --s=1 f1; echo rc=$?",
+        "sort: option '--s=1' is ambiguous; possibilities: '--sort' '--stable'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_115",
+        "cd /tmp/t640; sort --ver f1; echo rc=$?",
+        "sort: option '--ver' is ambiguous; possibilities: '--version-sort' '--version'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_116",
+        "cd /tmp/t640; sort --v f1; echo rc=$?",
+        "sort: option '--v' is ambiguous; possibilities: '--version-sort' '--version'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_117",
+        "cd /tmp/t640; sort --h f1; echo rc=$?",
+        "sort: option '--h' is ambiguous; possibilities: '--human-numeric-sort' '--help'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_118",
+        "cd /tmp/t640; sort --help=1 f1; echo rc=$?",
+        "sort: option '--help' doesn't allow an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_119",
+        "cd /tmp/t640; sort --version=1; echo rc=$?",
+        "sort: option '--version' doesn't allow an argument\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_120",
+        "cd /tmp/t640; sort --bogus; echo rc=$?",
+        "sort: unrecognized option '--bogus'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_121",
+        "cd /tmp/t640; sort -o a -o b f1; echo rc=$?",
+        "sort: multiple output files specified\nrc=2\n");
+    h.expect_out("sort640.c_122",
+        "cd /tmp/t640; sort -o a -o a f1; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("sort640.c_123",
+        "cd /tmp/t640; sort --bogus=1 f1; echo rc=$?",
+        "sort: unrecognized option '--bogus=1'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.c_124",
+        "cd /tmp/t640; sort --reverse f1; echo rc=$?",
+        "cherry 2\nbanana 3\napple 10\napple 1\nrc=0\n");
+    h.expect_out("sort640.c_125",
+        "cd /tmp/t640; sort --rev f1; echo rc=$?",
+        "cherry 2\nbanana 3\napple 10\napple 1\nrc=0\n");
+    h.expect_out("sort640.c_126",
+        "cd /tmp/t640; sort -bnr f1; echo rc=$?",
+        "cherry 2\nbanana 3\napple 10\napple 1\nrc=0\n");
+    h.expect_out("sort640.c_127",
+        "cd /tmp/t640; sort -ug f1; echo rc=$?",
+        "banana 3\nrc=0\n");
+    h.expect_out("sort640.c_128",
+        "cd /tmp/t640; sort --debug f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\napple 10\n________\nbanana 3\n________\ncherry 2\n________\nrc=0\n");
+    h.expect_out("sort640.c_129",
+        "cd /tmp/t640; sort --debug -r f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\ncherry 2\n________\nbanana 3\n________\napple 10\n________\napple 1\n_______\nrc=0\n");
+    h.expect_out("sort640.c_130",
+        "cd /tmp/t640; sort --debug -f f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_131",
+        "cd /tmp/t640; sort --debug -b f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_132",
+        "cd /tmp/t640; sort --debug -n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_133",
+        "cd /tmp/t640; sort --debug -g gn1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\n\n^ no match for key\n^ no match for key\nabc\n^ no match for key\n___\nnan\n___\n___\n  -1.5e2x\n  ______\n_________\n0x\n_\n__\n.5\n__\n__\n1e\n_\n__\n  3.25K\n  ____\n_______\n+4.0\n____\n____\n0x1p2z\n_____\n______\n5.\n__\n__\ninf\n___\n___\nrc=0\n");
+    h.expect_out("sort640.c_134",
+        "cd /tmp/t640; sort --debug -h hu1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\n0Y\n__\n__\n2m\n_\n__\n1.5K\n____\n____\n3G\n__\n__\nrc=0\n");
+    h.expect_out("sort640.c_135",
+        "cd /tmp/t640; sort --debug -M mo2; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nxyz\n^ no match for key\n___\n Jan\n ___\n____\n  feb\n  ___\n_____\nMarxx\n___\n_____\nDecember\n___\n________\nrc=0\n");
+    h.expect_out("sort640.c_136",
+        "cd /tmp/t640; sort --debug -V ver1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nv1.2\n____\n____\nv1.9\n____\n____\nv1.10\n_____\n_____\nrc=0\n");
+    h.expect_out("sort640.c_137",
+        "cd /tmp/t640; sort --debug -u f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\napple 10\n________\nbanana 3\n________\ncherry 2\n________\nrc=0\n");
+    h.expect_out("sort640.c_138",
+        "cd /tmp/t640; sort --debug -s f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\napple 10\n________\nbanana 3\n________\ncherry 2\n________\nrc=0\n");
+    h.expect_out("sort640.c_139",
+        "cd /tmp/t640; sort --debug -f -u -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 10\n_____\nbanana 3\n______\ncherry 2\n______\nrc=0\n");
+    h.expect_out("sort640.c_140",
+        "cd /tmp/t640; sort --debug -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_141",
+        "cd /tmp/t640; sort --debug -k1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_142",
+        "cd /tmp/t640; sort --debug -k2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n     __\n_______\napple 10\n     ___\n________\ncherry 2\n      __\n________\nbanana 3\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_143",
+        "cd /tmp/t640; sort --debug -k2,2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n     __\n_______\napple 10\n     ___\n________\ncherry 2\n      __\n________\nbanana 3\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_144",
+        "cd /tmp/t640; sort --debug -k1,2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_145",
+        "cd /tmp/t640; sort --debug -k2,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 has zero width and will be ignored\napple 1\n     ^ no match for key\n_______\napple 10\n     ^ no match for key\n________\nbanana 3\n      ^ no match for key\n________\ncherry 2\n      ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_146",
+        "cd /tmp/t640; sort --debug -k2,1n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 has zero width and will be ignored\napple 1\n     ^ no match for key\n_______\napple 10\n     ^ no match for key\n________\nbanana 3\n      ^ no match for key\n________\ncherry 2\n      ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_147",
+        "cd /tmp/t640; sort --debug -b -k2,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 has zero width and will be ignored\napple 1\n      ^ no match for key\n_______\napple 10\n      ^ no match for key\n________\nbanana 3\n       ^ no match for key\n________\ncherry 2\n       ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_148",
+        "cd /tmp/t640; sort --debug -k1.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nbanana 3\n _______\n________\ncherry 2\n _______\n________\napple 1\n ______\n_______\napple 10\n _______\n________\nrc=0\n");
+    h.expect_out("sort640.c_149",
+        "cd /tmp/t640; sort --debug -k1.4 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nbanana 3\n   _____\n________\napple 1\n   ____\n_______\napple 10\n   _____\n________\ncherry 2\n   _____\n________\nrc=0\n");
+    h.expect_out("sort640.c_150",
+        "cd /tmp/t640; sort --debug -k1.1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_151",
+        "cd /tmp/t640; sort --debug -k1,1.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n__\n_______\napple 10\n__\n________\nbanana 3\n__\n________\ncherry 2\n__\n________\nrc=0\n");
+    h.expect_out("sort640.c_152",
+        "cd /tmp/t640; sort --debug -k1,2.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n_______\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_153",
+        "cd /tmp/t640; sort --debug -n -k1,2.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: key 1 is numeric and spans multiple fields\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_154",
+        "cd /tmp/t640; sort --debug -n -k1,2.1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: key 1 is numeric and spans multiple fields\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_155",
+        "cd /tmp/t640; sort --debug -k1.2,2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nbanana 3\n _______\n________\ncherry 2\n _______\n________\napple 1\n ______\n_______\napple 10\n _______\n________\nrc=0\n");
+    h.expect_out("sort640.c_156",
+        "cd /tmp/t640; sort --debug -k1.2,2n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: key 1 is numeric and spans multiple fields\napple 1\n ^ no match for key\n_______\napple 10\n ^ no match for key\n________\nbanana 3\n ^ no match for key\n________\ncherry 2\n ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_157",
+        "cd /tmp/t640; sort --debug -n -k1.2,2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: key 1 is numeric and spans multiple fields\napple 1\n ^ no match for key\n_______\napple 10\n ^ no match for key\n________\nbanana 3\n ^ no match for key\n________\ncherry 2\n ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_158",
+        "cd /tmp/t640; sort --debug -b -n -k1,2.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 is numeric and spans multiple fields\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_159",
+        "cd /tmp/t640; sort --debug -k1b,2.2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n_______\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_160",
+        "cd /tmp/t640; sort --debug -k1,2.2b f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_161",
+        "cd /tmp/t640; sort --debug -n -k1,2.2b f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: option '-n' is ignored\napple 1\n_______\n_______\napple 10\n________\n________\nbanana 3\n________\n________\ncherry 2\n________\n________\nrc=0\n");
+    h.expect_out("sort640.c_162",
+        "cd /tmp/t640; sort --debug -t: -k2,2 c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nx:1:z\n  _\n_____\nx:10:z\n  __\n______\ny:2:z\n  _\n_____\nrc=0\n");
+    h.expect_out("sort640.c_163",
+        "cd /tmp/t640; sort --debug -t: -k2,2n c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nx:1:z\n  _\n_____\ny:2:z\n  _\n_____\nx:10:z\n  __\n______\nrc=0\n");
+    h.expect_out("sort640.c_164",
+        "cd /tmp/t640; sort --debug -t: -k2,3 c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nx:10:z\n  ____\n______\nx:1:z\n  ___\n_____\ny:2:z\n  ___\n_____\nrc=0\n");
+    h.expect_out("sort640.c_165",
+        "cd /tmp/t640; sort --debug -t: -k2.2,3.1 c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nx:10:z\n   ___\n______\nx:1:z\n   __\n_____\ny:2:z\n   __\n_____\nrc=0\n");
+    h.expect_out("sort640.c_166",
+        "cd /tmp/t640; sort --debug -t: -k3,2 c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 has zero width and will be ignored\nx:10:z\n     ^ no match for key\n______\nx:1:z\n    ^ no match for key\n_____\ny:2:z\n    ^ no match for key\n_____\nrc=0\n");
+    h.expect_out("sort640.c_167",
+        "cd /tmp/t640; sort --debug -t'\t' -k2,2 tab1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\na>b>c\n  _\n_____\nx>y>z\n  _\n_____\nrc=0\n");
+    h.expect_out("sort640.c_168",
+        "cd /tmp/t640; sort --debug -t'\t' -k1.1,1.3 tab1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\na>b>c\n___\n_____\nx>y>z\n___\n_____\nrc=0\n");
+    h.expect_out("sort640.c_169",
+        "cd /tmp/t640; sort --debug -t'\t' -k1,2 tab1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\na>b>c\n___\n_____\nx>y>z\n___\n_____\nrc=0\n");
+    h.expect_out("sort640.c_170",
+        "cd /tmp/t640; sort --debug -n num1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\n-1\n__\n__\n1k\n_\n__\n2M\n_\n__\n9\n_\n_\n10\n__\n__\n100\n___\n___\nrc=0\n");
+    h.expect_out("sort640.c_171",
+        "cd /tmp/t640; sort --debug -n -k1,1 num1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\n-1\n__\n__\n1k\n_\n__\n2M\n_\n__\n9\n_\n_\n10\n__\n__\n100\n___\n___\nrc=0\n");
+    h.expect_out("sort640.c_172",
+        "cd /tmp/t640; sort --debug -h -k1,1 hu1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\n0Y\n__\n__\n2m\n_\n__\n1.5K\n____\n____\n3G\n__\n__\nrc=0\n");
+    h.expect_out("sort640.c_173",
+        "cd /tmp/t640; sort --debug -M mon1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nJan\n___\n___\nFeb\n___\n___\nMar\n___\n___\nDec\n___\n___\nrc=0\n");
+    h.expect_out("sort640.c_174",
+        "cd /tmp/t640; sort --debug -M -k1,1 mo2; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nxyz\n^ no match for key\n___\n Jan\n ___\n____\n  feb\n  ___\n_____\nMarxx\n___\n_____\nDecember\n___\n________\nrc=0\n");
+    h.expect_out("sort640.c_175",
+        "cd /tmp/t640; sort --debug -M -b mo2; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nxyz\n^ no match for key\n___\n Jan\n ___\n____\n  feb\n  ___\n_____\nMarxx\n___\n_____\nDecember\n___\n________\nrc=0\n");
+    h.expect_out("sort640.c_176",
+        "cd /tmp/t640; sort --debug -n -b sp1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\na  2 b\n^ no match for key\n______\nc  10 d\n^ no match for key\n_______\nrc=0\n");
+    h.expect_out("sort640.c_177",
+        "cd /tmp/t640; sort --debug -k1,1n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_178",
+        "cd /tmp/t640; sort --debug -k1,1n -u f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nbanana 3\n^ no match for key\nrc=0\n");
+    h.expect_out("sort640.c_179",
+        "cd /tmp/t640; sort --debug -k1,1n -s f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nbanana 3\n^ no match for key\napple 10\n^ no match for key\ncherry 2\n^ no match for key\napple 1\n^ no match for key\nrc=0\n");
+    h.expect_out("sort640.c_180",
+        "cd /tmp/t640; sort --debug -r -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\n________\nbanana 3\n______\n________\napple 10\n_____\n________\napple 1\n_____\n_______\nrc=0\n");
+    h.expect_out("sort640.c_181",
+        "cd /tmp/t640; sort --debug -r -s -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\nbanana 3\n______\napple 10\n_____\napple 1\n_____\nrc=0\n");
+    h.expect_out("sort640.c_182",
+        "cd /tmp/t640; sort --debug -r -u -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\nbanana 3\n______\napple 10\n_____\nrc=0\n");
+    h.expect_out("sort640.c_183",
+        "cd /tmp/t640; sort --debug -r -k1,1n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: option '-r' only applies to last-resort comparison\ncherry 2\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\napple 10\n^ no match for key\n________\napple 1\n^ no match for key\n_______\nrc=0\n");
+    h.expect_out("sort640.c_184",
+        "cd /tmp/t640; sort --debug -r -k1,1n -u f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: option '-r' is ignored\nbanana 3\n^ no match for key\nrc=0\n");
+    h.expect_out("sort640.c_185",
+        "cd /tmp/t640; sort --debug -r -k1,1n -s f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: option '-r' is ignored\nbanana 3\n^ no match for key\napple 10\n^ no match for key\ncherry 2\n^ no match for key\napple 1\n^ no match for key\nrc=0\n");
+    h.expect_out("sort640.c_186",
+        "cd /tmp/t640; sort --debug -f -k2,2n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: option '-f' is ignored\napple 1\n      _\n_______\ncherry 2\n       _\n________\nbanana 3\n       _\n________\napple 10\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_187",
+        "cd /tmp/t640; sort --debug -f -d -k1,1i f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: options '-df' are ignored\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_188",
+        "cd /tmp/t640; sort --debug -f -d -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_189",
+        "cd /tmp/t640; sort --debug -n -d -M -k1,1 f1; echo rc=$?",
+        "sort: options '-dMn' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_190",
+        "cd /tmp/t640; sort --debug -d -i -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_191",
+        "cd /tmp/t640; sort --debug -i -d -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_192",
+        "cd /tmp/t640; sort --debug -b -f -k1,1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_193",
+        "cd /tmp/t640; sort --debug -k1,2n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: key 1 is numeric and spans multiple fields\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_194",
+        "cd /tmp/t640; sort --debug -k1,1M f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_195",
+        "cd /tmp/t640; sort --debug -k1,1g f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_196",
+        "cd /tmp/t640; sort --debug -n -M -V f1; echo rc=$?",
+        "sort: options '-MnV' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_197",
+        "cd /tmp/t640; sort --debug -k1,1r -r f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\n________\nbanana 3\n______\n________\napple 10\n_____\n________\napple 1\n_____\n_______\nrc=0\n");
+    h.expect_out("sort640.c_198",
+        "cd /tmp/t640; sort --debug -r -k1,1r f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\n________\nbanana 3\n______\n________\napple 10\n_____\n________\napple 1\n_____\n_______\nrc=0\n");
+    h.expect_out("sort640.c_199",
+        "cd /tmp/t640; sort --debug +1 -2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: obsolescent key '+1 -2' used; consider '-k 2,2' instead\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n     __\n_______\napple 10\n     ___\n________\ncherry 2\n      __\n________\nbanana 3\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_200",
+        "cd /tmp/t640; sort --debug +1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: obsolescent key '+1' used; consider '-k 2' instead\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n     __\n_______\napple 10\n     ___\n________\ncherry 2\n      __\n________\nbanana 3\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_201",
+        "cd /tmp/t640; sort --debug +0 -1 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: obsolescent key '+0 -1' used; consider '-k 1,1' instead\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_202",
+        "cd /tmp/t640; sort --debug +2 -3n f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: obsolescent key '+2 -3' used; consider '-k 3,3' instead\napple 1\n       ^ no match for key\n_______\napple 10\n        ^ no match for key\n________\nbanana 3\n        ^ no match for key\n________\ncherry 2\n        ^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_203",
+        "cd /tmp/t640; sort --debug +1n -2 f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: obsolescent key '+1 -2' used; consider '-k 2,2' instead\napple 1\n      _\n_______\ncherry 2\n       _\n________\nbanana 3\n       _\n________\napple 10\n      __\n________\nrc=0\n");
+    h.expect_out("sort640.c_204",
+        "cd /tmp/t640; sort --debug -c --debug f1; echo rc=$?",
+        "sort: options '-c --debug' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_205",
+        "cd /tmp/t640; sort --debug -C --debug f1; echo rc=$?",
+        "sort: options '-C --debug' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_206",
+        "cd /tmp/t640; sort --debug -o x --debug f1; echo rc=$?",
+        "sort: options '-o --debug' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_207",
+        "cd /tmp/t640; sort --debug -c -o x --debug f1; echo rc=$?",
+        "sort: options '-c --debug' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_208",
+        "cd /tmp/t640; sort --debug --sort=numeric f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n^ no match for key\n_______\napple 10\n^ no match for key\n________\nbanana 3\n^ no match for key\n________\ncherry 2\n^ no match for key\n________\nrc=0\n");
+    h.expect_out("sort640.c_209",
+        "cd /tmp/t640; sort --debug --sort=month mon1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nJan\n___\n___\nFeb\n___\n___\nMar\n___\n___\nDec\n___\n___\nrc=0\n");
+    h.expect_out("sort640.c_210",
+        "cd /tmp/t640; sort --debug -k1,1 --debug f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_211",
+        "cd /tmp/t640; sort --debug f1 c1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\napple 1\n_______\napple 10\n________\nbanana 3\n________\ncherry 2\n________\nx:10:z\n______\nx:1:z\n_____\ny:2:z\n_____\nrc=0\n");
+    h.expect_out("sort640.c_212",
+        "cd /tmp/t640; sort --debug -k1,1r f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\ncherry 2\n______\n________\nbanana 3\n______\n________\napple 1\n_____\n_______\napple 10\n_____\n________\nrc=0\n");
+    h.expect_out("sort640.c_213",
+        "cd /tmp/t640; sort --debug -n -d f1; echo rc=$?",
+        "sort: options '-dn' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_214",
+        "cd /tmp/t640; sort --debug -n -M f1; echo rc=$?",
+        "sort: options '-Mn' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_215",
+        "cd /tmp/t640; sort --debug -M -V f1; echo rc=$?",
+        "sort: options '-MV' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_216",
+        "cd /tmp/t640; sort -R -n f1; echo rc=$?",
+        "sort: options '-nR' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_217",
+        "cd /tmp/t640; sort -d -i f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_218",
+        "cd /tmp/t640; sort -n -d -k1,1f f1; echo rc=$?",
+        "apple 1\napple 10\nbanana 3\ncherry 2\nrc=0\n");
+    h.expect_out("sort640.c_219",
+        "cd /tmp/t640; sort --debug -n -d -k1,1f f1; echo rc=$?",
+        "sort: text ordering performed using simple byte comparison\nsort: leading blanks are significant in key 1; consider also specifying 'b'\nsort: options '-dn' are ignored\napple 1\n_____\n_______\napple 10\n_____\n________\nbanana 3\n______\n________\ncherry 2\n______\n________\nrc=0\n");
+    h.expect_out("sort640.c_220",
+        "cd /tmp/t640; sort -n -M -o x f1; echo rc=$?",
+        "sort: options '-Mn' are incompatible\nrc=2\n");
+    h.expect_out("sort640.c_221",
+        "cd /tmp/t640; sort --debug -r -K 1 f1; echo rc=$?",
+        "sort: invalid option -- 'K'\nTry 'sort --help' for more information.\nrc=2\n");
+    h.expect_out("sort640.help_md5",
+        "cd /tmp/t640; sort --help | md5sum; echo rc=$?",
+        "b1f3ba10c50afefc97c4f6d2bed770c0  -\nrc=0\n");
+    h.expect_out("sort640.help_bytes",
+        "cd /tmp/t640; sort --help | wc -c; echo rc=$?",
+        "4147\nrc=0\n");
+    h.expect_out("sort640.help_tail",
+        "cd /tmp/t640; sort --help | tail -1; echo rc=$?",
+        "or available locally via: info '(coreutils) sort invocation'\nrc=0\n");
     h.sh = Shell::new(0);
 }
 
