@@ -5,8 +5,11 @@
 //! format, NUL-terminated `-z` output, and `-c` verification of classic or
 //! tag checksum lists.  Input is hashed in `fs::IO_MAX` chunks with no heap.
 
+use super::csplit::{errno_text, input_operand_path};
+use super::cut::{put_filename, quote_to};
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{SVC_EACCES, SVC_EIO, SVC_EISDIR, SVC_ENOENT};
 
 const TRY: &[u8] = b"Try 'b2sum --help' for more information.\n";
 
@@ -258,46 +261,32 @@ fn emit_digest(
     out.write(&[if zero { 0 } else { b'\n' }]);
 }
 
-enum HErr {
-    BadPath,
-    Missing,
-    Directory,
-    Open,
-    Read,
-}
-
-fn diag(out: &mut dyn Sink, name: &[u8], e: HErr) {
+fn diag(out: &mut dyn Sink, name: &[u8], code: i64) {
     puts(out, "b2sum: ");
-    putb(out, name);
+    put_filename(out, name);
     puts(out, ": ");
-    puts(out, match e {
-        HErr::BadPath => "File name too long",
-        HErr::Missing => "No such file or directory",
-        HErr::Directory => "Is a directory",
-        HErr::Open => "Permission denied",
-        HErr::Read => "Input/output error",
-    });
+    puts(out, errno_text(code));
     puts(out, "\n");
 }
 
-fn hash_named(shell: &Shell, name: &[u8], stdin: &mut Stdin, outlen: usize) -> Result<[u8; 64], HErr> {
+fn hash_named(shell: &Shell, name: &[u8], stdin: &mut Stdin, outlen: usize) -> Result<[u8; 64], i64> {
     if name == b"-" {
         return Ok(hash_stdin_into(stdin, outlen));
     }
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(name, &mut abs);
-    if n == 0 {
-        return Err(HErr::BadPath);
-    }
+    let n = match input_operand_path(shell, name, &mut abs) {
+        Ok(n) => n,
+        Err(code) => return Err(code),
+    };
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
-        None => return Err(HErr::Missing),
-        Some(s) if s.mode == fs::MODE_DIR => return Err(HErr::Directory),
+        None => return Err(SVC_ENOENT),
+        Some(s) if s.mode == fs::MODE_DIR => return Err(SVC_EISDIR),
         Some(_) => {}
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
-        None => return Err(HErr::Open),
+        None => return Err(SVC_EACCES),
     };
     let mut h = Blake2b::new(outlen);
     let mut buf = [0u8; fs::IO_MAX];
@@ -305,7 +294,7 @@ fn hash_named(shell: &Shell, name: &[u8], stdin: &mut Stdin, outlen: usize) -> R
         let r = fs::read(fd, &mut buf);
         if r < 0 {
             fs::close(fd);
-            return Err(HErr::Read);
+            return Err(SVC_EIO);
         }
         if r == 0 {
             break;
@@ -316,47 +305,56 @@ fn hash_named(shell: &Shell, name: &[u8], stdin: &mut Stdin, outlen: usize) -> R
     Ok(h.finalize())
 }
 
-fn parse_len(v: &[u8], out: &mut dyn Sink) -> Option<usize> {
-    if v.is_empty() {
-        puts(out, "b2sum: invalid length: ''\n");
+fn is_space(c: u8) -> bool {
+    c == b' ' || (c >= 0x09 && c <= 0x0d)
+}
+
+fn parse_len(v: &[u8], out: &mut dyn Sink) -> Option<u64> {
+    let mut i = 0usize;
+    while i < v.len() && is_space(v[i]) {
+        i += 1;
+    }
+    if i < v.len() && v[i] == b'+' {
+        i += 1;
+    }
+    let start = i;
+    let mut n: u64 = 0;
+    let mut overflow = false;
+    while i < v.len() && v[i] >= b'0' && v[i] <= b'9' {
+        let d = (v[i] - b'0') as u64;
+        match n.checked_mul(10).and_then(|x| x.checked_add(d)) {
+            Some(x) => n = x,
+            None => {
+                overflow = true;
+                n = u64::MAX;
+            }
+        }
+        i += 1;
+    }
+    if i == start || i != v.len() {
+        puts(out, "b2sum: invalid length: ");
+        quote_to(out, v);
+        puts(out, "\n");
         return None;
     }
-    let mut n: u128 = 0;
-    for &c in v {
-        if c < b'0' || c > b'9' {
-            puts(out, "b2sum: invalid length: '");
-            putb(out, v);
-            puts(out, "'\n");
-            return None;
-        }
-        n = n * 10 + (c - b'0') as u128;
-        if n > 1_000_000_000 {
-            n = 1_000_000_001;
-        }
+    if overflow {
+        puts(out, "b2sum: invalid length: ");
+        quote_to(out, v);
+        puts(out, ": Value too large for defined data type\n");
+        return None;
     }
-    let bits = n as u64;
-    if bits == 0 {
-        return Some(64);
-    }
-    if bits % 8 != 0 {
-        puts(out, "b2sum: invalid length: '");
-        putb(out, v);
-        puts(out, "'\n");
+    if n % 8 != 0 {
+        puts(out, "b2sum: invalid length: ");
+        quote_to(out, v);
+        puts(out, "\n");
         puts(out, "b2sum: length is not a multiple of 8\n");
         return None;
     }
-    if bits > 512 {
-        puts(out, "b2sum: invalid length: '");
-        putb(out, v);
-        puts(out, "'\n");
-        puts(out, "b2sum: maximum digest length for 'blake2b' is 512 bits\n");
-        return None;
-    }
-    Some((bits / 8) as usize)
+    Some(n)
 }
 
 struct Opts {
-    binary: bool,
+    binary: i8,
     tag: bool,
     zero: bool,
     check: bool,
@@ -365,15 +363,12 @@ struct Opts {
     warn: bool,
     strict: bool,
     ignore_missing: bool,
-    help: bool,
-    version: bool,
     dlen: usize,
-    mode_set: bool,
 }
 
 fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Result<(Opts, usize), i32> {
     let mut o = Opts {
-        binary: false,
+        binary: -1,
         tag: false,
         zero: false,
         check: false,
@@ -382,13 +377,12 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
         warn: false,
         strict: false,
         ignore_missing: false,
-        help: false,
-        version: false,
         dlen: 64,
-        mode_set: false,
     };
     let mut nops = 0usize;
     let mut only = false;
+    let mut bits: u64 = 0;
+    let mut last_len: &[u8] = b"";
     let mut i = 1usize;
     while i < cmd.argc {
         let a = cmd.argv[i];
@@ -413,24 +407,62 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
                 None => body,
             };
             let val = eq.map(|k| &body[k + 1..]);
-            let known = matches!(
-                name,
-                b"binary" | b"text" | b"check" | b"tag" | b"zero" | b"quiet" | b"status"
-                    | b"warn" | b"strict" | b"ignore-missing" | b"help" | b"version" | b"length"
-            );
-            if !known {
-                puts(out, "b2sum: unrecognized option '--");
-                putb(out, body);
-                puts(out, "'\n");
+            let opts: [(&[u8], &'static str, bool); 13] = [
+                (b"length", "length", true),
+                (b"binary", "binary", false),
+                (b"check", "check", false),
+                (b"ignore-missing", "ignore-missing", false),
+                (b"quiet", "quiet", false),
+                (b"status", "status", false),
+                (b"text", "text", false),
+                (b"warn", "warn", false),
+                (b"strict", "strict", false),
+                (b"tag", "tag", false),
+                (b"zero", "zero", false),
+                (b"help", "help", false),
+                (b"version", "version", false),
+            ];
+            let mut found: Option<(&'static str, bool)> = None;
+            let mut matches = 0usize;
+            for &(opt, canon, has_arg) in opts.iter() {
+                if opt.starts_with(name) {
+                    found = Some((canon, has_arg));
+                    matches += 1;
+                }
+            }
+            if matches > 1 {
+                puts(out, "b2sum: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(opt, canon, _) in opts.iter() {
+                    if opt.starts_with(name) {
+                        puts(out, " '--");
+                        puts(out, canon);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
                 out.write(TRY);
                 return Err(1);
             }
-            if name == b"length" {
+            let (canon, has_arg) = match found {
+                Some(v) => v,
+                None => {
+                    puts(out, "b2sum: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(TRY);
+                    return Err(1);
+                }
+            };
+            if has_arg {
                 let v: &[u8] = match val {
                     Some(v) => v,
                     None => {
                         if i + 1 >= cmd.argc {
-                            puts(out, "b2sum: option '--length' requires an argument\n");
+                            puts(out, "b2sum: option '--");
+                            puts(out, canon);
+                            puts(out, "' requires an argument\n");
                             out.write(TRY);
                             return Err(1);
                         }
@@ -439,7 +471,10 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
                     }
                 };
                 match parse_len(v, out) {
-                    Some(d) => o.dlen = d,
+                    Some(d) => {
+                        bits = d;
+                        last_len = v;
+                    }
                     None => return Err(1),
                 }
                 i += 1;
@@ -447,24 +482,45 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
             }
             if eq.is_some() {
                 puts(out, "b2sum: option '--");
-                putb(out, name);
+                puts(out, canon);
                 puts(out, "' doesn't allow an argument\n");
                 out.write(TRY);
                 return Err(1);
             }
-            match name {
-                b"binary" => { o.binary = true; o.mode_set = true; }
-                b"text" => { o.binary = false; o.mode_set = true; }
-                b"check" => o.check = true,
-                b"tag" => o.tag = true,
-                b"zero" => o.zero = true,
-                b"quiet" => o.quiet = true,
-                b"status" => o.status = true,
-                b"warn" => o.warn = true,
-                b"strict" => o.strict = true,
-                b"ignore-missing" => o.ignore_missing = true,
-                b"help" => o.help = true,
-                b"version" => o.version = true,
+            match canon {
+                "help" => {
+                    out.write(HELP);
+                    return Err(0);
+                }
+                "version" => {
+                    puts(out, "b2sum (Novus OS nsh) 1.0\n");
+                    return Err(0);
+                }
+                "binary" => o.binary = 1,
+                "text" => o.binary = 0,
+                "check" => o.check = true,
+                "tag" => {
+                    o.tag = true;
+                    o.binary = 1;
+                }
+                "zero" => o.zero = true,
+                "quiet" => {
+                    o.quiet = true;
+                    o.warn = false;
+                    o.status = false;
+                }
+                "status" => {
+                    o.status = true;
+                    o.warn = false;
+                    o.quiet = false;
+                }
+                "warn" => {
+                    o.warn = true;
+                    o.status = false;
+                    o.quiet = false;
+                }
+                "strict" => o.strict = true,
+                "ignore-missing" => o.ignore_missing = true,
                 _ => {}
             }
             i += 1;
@@ -474,10 +530,14 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
             let mut j = 1usize;
             while j < a.len() {
                 match a[j] {
-                    b'b' => { o.binary = true; o.mode_set = true; }
-                    b't' => { o.binary = false; o.mode_set = true; }
+                    b'b' => o.binary = 1,
+                    b't' => o.binary = 0,
                     b'c' => o.check = true,
-                    b'w' => o.warn = true,
+                    b'w' => {
+                        o.warn = true;
+                        o.status = false;
+                        o.quiet = false;
+                    }
                     b'z' => o.zero = true,
                     b'l' => {
                         let v: &[u8] = if j + 1 < a.len() {
@@ -491,7 +551,10 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
                             return Err(1);
                         };
                         match parse_len(v, out) {
-                            Some(d) => o.dlen = d,
+                            Some(d) => {
+                                bits = d;
+                                last_len = v;
+                            }
                             None => return Err(1),
                         }
                         j = a.len();
@@ -518,6 +581,14 @@ fn parse_opts(cmd: &Cmd, out: &mut dyn Sink, ops: &mut [usize; MAX_ARGS]) -> Res
         nops += 1;
         i += 1;
     }
+    if bits > 512 {
+        puts(out, "b2sum: invalid length: ");
+        quote_to(out, last_len);
+        puts(out, "\n");
+        puts(out, "b2sum: maximum digest length for 'blake2b' is 512 bits\n");
+        return Err(1);
+    }
+    o.dlen = if bits == 0 { 64 } else { (bits / 8) as usize };
     Ok((o, nops))
 }
 
@@ -557,22 +628,16 @@ fn decode_name<'a>(raw: &'a [u8], escaped: bool, dec: &'a mut [u8; 2048]) -> Opt
     let mut i = 0usize;
     while i < raw.len() {
         let mut b = raw[i];
-        if b == b'\\' && i + 1 < raw.len() {
-            i += 1;
-            match raw[i] {
-                b'\\' => b = b'\\',
-                b'n' => b = b'\n',
-                other => {
-                    if n + 2 > dec.len() {
-                        return None;
-                    }
-                    dec[n] = b'\\';
-                    dec[n + 1] = other;
-                    n += 2;
-                    i += 1;
-                    continue;
-                }
+        if b == b'\\' {
+            if i + 1 >= raw.len() {
+                return None;
             }
+            i += 1;
+            b = match raw[i] {
+                b'\\' => b'\\',
+                b'n' => b'\n',
+                _ => return None,
+            };
         }
         if n >= dec.len() {
             return None;
@@ -609,6 +674,47 @@ fn parse_hex_digest(hex: &[u8], dig: &mut [u8; 64]) -> Option<usize> {
     Some(n)
 }
 
+fn parse_tag_len(s: &[u8]) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut base: u64 = 10;
+    if s[0] == b'0' {
+        base = 8;
+        i = 1;
+        if s.len() > 1 && (s[1] == b'x' || s[1] == b'X') {
+            base = 16;
+            i = 2;
+        }
+    }
+    if i >= s.len() {
+        return None;
+    }
+    let mut v: u64 = 0;
+    while i < s.len() {
+        let c = s[i];
+        let d = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u64
+        } else if c >= b'a' && c <= b'f' {
+            (c - b'a' + 10) as u64
+        } else if c >= b'A' && c <= b'F' {
+            (c - b'A' + 10) as u64
+        } else {
+            return None;
+        };
+        if d >= base {
+            return None;
+        }
+        v = v.checked_mul(base)?.checked_add(d)?;
+        i += 1;
+    }
+    if v == 0 || v > 512 || v % 8 != 0 {
+        return None;
+    }
+    Some((v / 8) as usize)
+}
+
 struct ParsedLine<'a> {
     name: &'a [u8],
     expect: [u8; 64],
@@ -631,28 +737,16 @@ fn parse_check_line<'a>(
         false
     };
     let body = &line[i..];
-    if body.starts_with(b"BLAKE2b") {
+    if body.len() >= 7 && &body[..7] == b"BLAKE2b" {
         let mut j = 7usize;
         let mut dlen = 64usize;
         if j < body.len() && body[j] == b'-' {
             j += 1;
             let ds = j;
-            while j < body.len() && body[j].is_ascii_digit() {
+            while j < body.len() && body[j] != b' ' && body[j] != b'(' {
                 j += 1;
             }
-            if j == ds || j - ds > 4 {
-                return None;
-            }
-            let mut bits = 0usize;
-            let mut q = ds;
-            while q < j {
-                bits = bits * 10 + (body[q] - b'0') as usize;
-                q += 1;
-            }
-            if bits == 0 || bits > 512 || bits % 8 != 0 {
-                return None;
-            }
-            dlen = bits / 8;
+            dlen = parse_tag_len(&body[ds..j])?;
         }
         if j < body.len() && body[j] == b' ' {
             j += 1;
@@ -670,7 +764,10 @@ fn parse_check_line<'a>(
                 break;
             }
         }
-        let p = close?;
+        let p = match close {
+            Some(p) => p,
+            None => return None,
+        };
         let name = decode_name(&body[name_start..p], escaped, dec)?;
         let mut q = p + 1;
         while q < body.len() && is_white(body[q]) {
@@ -685,27 +782,38 @@ fn parse_check_line<'a>(
         }
         let hex = &body[q..];
         let mut expect = [0u8; 64];
-        let n = parse_hex_digest(hex, &mut expect)?;
+        let n = match parse_hex_digest(hex, &mut expect) {
+            Some(n) => n,
+            None => return None,
+        };
         if n != dlen {
             return None;
         }
         return Some(ParsedLine { name, expect, dlen });
     }
-    if body.len() < 16 {
+    if body.len() < 3 {
         return None;
     }
     let mut hexend = 0usize;
-    while hexend < body.len() && body[hexend] != b' ' && body[hexend] != b'\t' {
-        hexend += 1;
+    while hexend < body.len() {
+        let c = body[hexend];
+        if (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F') {
+            hexend += 1;
+        } else {
+            break;
+        }
+    }
+    if hexend < 2 || hexend > 128 || hexend % 2 != 0 {
+        return None;
     }
     let mut expect = [0u8; 64];
     let dlen = parse_hex_digest(&body[..hexend], &mut expect)?;
-    if hexend >= body.len() {
+    if hexend >= body.len() || !is_white(body[hexend]) {
         return None;
     }
     let mut q = hexend + 1;
     let rem = body.len() - q;
-    if rem == 1 || (body[q] != b' ' && body[q] != b'*') {
+    if rem == 0 || rem == 1 || (body[q] != b' ' && body[q] != b'*') {
         if *bsd_reversed == 0 {
             return None;
         }
@@ -718,11 +826,29 @@ fn parse_check_line<'a>(
     Some(ParsedLine { name, expect, dlen })
 }
 
+fn check_put_name(out: &mut dyn Sink, name: &[u8], escape: bool) {
+    if !escape {
+        putb(out, name);
+        return;
+    }
+    out.write(b"\\");
+    for &b in name {
+        if b == b'\n' {
+            puts(out, "\\n");
+        } else if b == b'\\' {
+            puts(out, "\\\\");
+        } else {
+            out.write(&[b]);
+        }
+    }
+}
+
 fn list_line(
     line: &[u8],
     lineno: usize,
     overflow: bool,
     list_name: &[u8],
+    use_stdin: bool,
     o: &Opts,
     shell: &mut Shell,
     stdin: &mut Stdin,
@@ -739,12 +865,12 @@ fn list_line(
         parse_check_line(line, &mut dec, &mut st.bsd_reversed)
     };
     let p = match parsed {
-        Some(p) => p,
-        None => {
+        Some(p) if !(use_stdin && p.name == b"-") => p,
+        _ => {
             st.malformed += 1;
             if o.warn && !o.status {
                 puts(out, "b2sum: ");
-                putb(out, list_name);
+                put_filename(out, list_name);
                 puts(out, ": ");
                 put_usize(out, lineno);
                 puts(out, ": improperly formatted BLAKE2 checksum line\n");
@@ -753,13 +879,14 @@ fn list_line(
         }
     };
     st.properly_formatted = true;
+    let esc = p.name.iter().any(|&b| b == b'\n');
     match hash_named(shell, p.name, stdin, p.dlen) {
-        Err(HErr::Missing) if o.ignore_missing => {}
-        Err(e) => {
+        Err(code) if o.ignore_missing && code == SVC_ENOENT => {}
+        Err(code) => {
             st.unreadable += 1;
-            diag(out, p.name, e);
+            diag(out, p.name, code);
             if !o.status {
-                putb(out, p.name);
+                check_put_name(out, p.name, esc);
                 puts(out, ": FAILED open or read\n");
             }
         }
@@ -767,13 +894,13 @@ fn list_line(
             if actual[..p.dlen] == p.expect[..p.dlen] {
                 st.matched = true;
                 if !o.status && !o.quiet {
-                    putb(out, p.name);
+                    check_put_name(out, p.name, esc);
                     puts(out, ": OK\n");
                 }
             } else {
                 st.mismatch += 1;
                 if !o.status {
-                    putb(out, p.name);
+                    check_put_name(out, p.name, esc);
                     puts(out, ": FAILED\n");
                 }
             }
@@ -786,22 +913,20 @@ struct LineBuf {
     len: usize,
     overflow: bool,
     lineno: usize,
+    use_stdin: bool,
 }
 
 impl LineBuf {
-    fn new() -> LineBuf {
-        LineBuf { buf: [0u8; 2048], len: 0, overflow: false, lineno: 0 }
+    fn new(use_stdin: bool) -> LineBuf {
+        LineBuf { buf: [0u8; 2048], len: 0, overflow: false, lineno: 0, use_stdin }
     }
 
     fn emit(&mut self, list_name: &[u8], o: &Opts, shell: &mut Shell, stdin: &mut Stdin,
             out: &mut dyn Sink, st: &mut CheckStats) {
         self.lineno += 1;
-        let mut n = self.len;
-        if n > 0 && self.buf[n - 1] == b'\r' {
-            n -= 1;
-        }
+        let n = self.len;
         let line = &self.buf[..n];
-        list_line(line, self.lineno, self.overflow, list_name, o, shell, stdin, out, st);
+        list_line(line, self.lineno, self.overflow, list_name, self.use_stdin, o, shell, stdin, out, st);
         self.len = 0;
         self.overflow = false;
     }
@@ -834,7 +959,7 @@ impl LineBuf {
 fn check_finish(list_name: &[u8], o: &Opts, out: &mut dyn Sink, st: &CheckStats) -> bool {
     if !st.properly_formatted {
         puts(out, "b2sum: ");
-        putb(out, list_name);
+        put_filename(out, list_name);
         puts(out, ": no properly formatted BLAKE2 checksum lines found\n");
         return false;
     }
@@ -868,7 +993,7 @@ fn check_finish(list_name: &[u8], o: &Opts, out: &mut dyn Sink, st: &CheckStats)
         }
         if o.ignore_missing && !st.matched {
             puts(out, "b2sum: ");
-            putb(out, list_name);
+            put_filename(out, list_name);
             puts(out, ": no file was verified\n");
         }
     }
@@ -886,10 +1011,10 @@ fn check_list(
     out: &mut dyn Sink,
     o: &Opts,
 ) -> bool {
-    let mut lb = LineBuf::new();
+    let mut lb = LineBuf::new(use_stdin);
     let mut st = CheckStats::new();
     if use_stdin {
-        let dname: &[u8] = b"'standard input'";
+        let dname: &[u8] = b"standard input";
         let mut buf = [0u8; fs::IO_MAX];
         loop {
             let n = stdin.read(&mut buf);
@@ -902,19 +1027,23 @@ fn check_list(
         return check_finish(dname, o, out, &st);
     }
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(list_name, &mut abs);
-    if n == 0 {
-        diag(out, list_name, HErr::BadPath);
-        return false;
-    }
+    let n = match input_operand_path(shell, list_name, &mut abs) {
+        Ok(n) => n,
+        Err(code) => {
+            diag(out, list_name, code);
+            return false;
+        }
+    };
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         Some(s) if s.mode == fs::MODE_DIR => {
-            diag(out, list_name, HErr::Directory);
+            puts(out, "b2sum: ");
+            put_filename(out, list_name);
+            puts(out, ": read error\n");
             return false;
         }
         None => {
-            diag(out, list_name, HErr::Missing);
+            diag(out, list_name, SVC_ENOENT);
             return false;
         }
         Some(_) => {}
@@ -922,7 +1051,7 @@ fn check_list(
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            diag(out, list_name, HErr::Open);
+            diag(out, list_name, SVC_EACCES);
             return false;
         }
     };
@@ -931,7 +1060,9 @@ fn check_list(
     loop {
         let r = fs::read(fd, &mut buf);
         if r < 0 {
-            diag(out, list_name, HErr::Read);
+            puts(out, "b2sum: ");
+            put_filename(out, list_name);
+            puts(out, ": read error\n");
             ok = false;
             break;
         }
@@ -948,29 +1079,42 @@ fn check_list(
     check_finish(list_name, o, out, &st)
 }
 
-const HELP: &[u8] = b"Usage: b2sum [OPTION]... [FILE]...\n\
-Print or check BLAKE2 (512-bit) checksums.\n\
-\n\
-With no FILE, or when FILE is -, read standard input.\n\
-\n\
-  -b, --binary         read in binary mode\n\
-  -c, --check          read BLAKE2 sums from the FILEs and check them\n\
-  -l, --length         digest length in bits; must not exceed the maximum for\n\
-                       the blake2 algorithm and must be a multiple of 8\n\
-      --tag            create a BSD-style checksum\n\
-  -t, --text           read in text mode (default)\n\
-  -z, --zero           end each output line with NUL, not newline,\n\
-                       and disable file name escaping\n\
-\n\
-The following five options are useful only when verifying checksums:\n\
-      --ignore-missing  don't fail or report status for missing files\n\
-      --quiet          don't print OK for each successfully verified file\n\
-      --status         don't output anything, status code shows success\n\
-      --strict         exit non-zero for improperly formatted checksum lines\n\
-  -w, --warn           warn about improperly formatted checksum lines\n\
-\n\
-      --help     display this help and exit\n\
-      --version  output version information and exit\n";
+const HELP: &[u8] = br#"Usage: b2sum [OPTION]... [FILE]...
+Print or check BLAKE2 (512-bit) checksums.
+
+With no FILE, or when FILE is -, read standard input.
+
+  -b, --binary         read in binary mode
+  -c, --check          read BLAKE2 sums from the FILEs and check them
+  -l, --length         digest length in bits; must not exceed the maximum for
+                       the blake2 algorithm and must be a multiple of 8
+      --tag            create a BSD-style checksum
+  -t, --text           read in text mode (default)
+  -z, --zero           end each output line with NUL, not newline,
+                       and disable file name escaping
+
+The following five options are useful only when verifying checksums:
+      --ignore-missing  don't fail or report status for missing files
+      --quiet          don't print OK for each successfully verified file
+      --status         don't output anything, status code shows success
+      --strict         exit non-zero for improperly formatted checksum lines
+  -w, --warn           warn about improperly formatted checksum lines
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+The sums are computed as described in RFC 7693.  When checking, the input
+should be a former output of this program.  The default mode is to print a
+line with checksum, a space, a character indicating input mode ('*' for binary,
+' ' for text or where binary is insignificant), and name for each FILE.
+
+Note: There is no difference between binary mode and text mode on GNU systems.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/b2sum>
+or available locally via: info '(coreutils) b2sum invocation'
+"#;
 
 pub(super) fn cmd_b2sum(
     shell: &mut Shell,
@@ -983,49 +1127,72 @@ pub(super) fn cmd_b2sum(
         Ok(v) => v,
         Err(rc) => return rc,
     };
-    if o.help {
-        out.write(HELP);
-        return 0;
+    if o.tag && o.binary == 0 {
+        puts(out, "b2sum: --tag does not support --text mode\n");
+        out.write(TRY);
+        return 1;
     }
-    if o.version {
-        puts(out, "b2sum (Novus OS nsh) 1.0\n");
-        return 0;
+    if o.zero && o.check {
+        puts(out, "b2sum: the --zero option is not supported when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.tag && o.check {
+        puts(out, "b2sum: the --tag option is meaningless when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.binary >= 0 && o.check {
+        puts(out, "b2sum: the --binary and --text options are meaningless when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.ignore_missing && !o.check {
+        puts(out, "b2sum: the --ignore-missing option is meaningful only when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.status && !o.check {
+        puts(out, "b2sum: the --status option is meaningful only when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.warn && !o.check {
+        puts(out, "b2sum: the --warn option is meaningful only when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.quiet && !o.check {
+        puts(out, "b2sum: the --quiet option is meaningful only when verifying checksums\n");
+        out.write(TRY);
+        return 1;
+    }
+    if o.strict && !o.check {
+        puts(out, "b2sum: the --strict option is meaningful only when verifying checksums\n");
+        out.write(TRY);
+        return 1;
     }
     if !o.check {
-        let mut rc = 0i32;
+        let binary = o.binary == 1;
         if nops == 0 {
             let dig = hash_stdin_into(stdin, o.dlen);
-            emit_digest(out, &dig, o.dlen, b"-", o.binary, o.tag, o.zero);
+            emit_digest(out, &dig, o.dlen, b"-", binary, o.tag, o.zero);
             return 0;
         }
+        let mut rc = 0i32;
         let mut k = 0usize;
         while k < nops {
             let name = cmd.argv[ops[k]];
             match hash_named(shell, name, stdin, o.dlen) {
-                Ok(dig) => emit_digest(out, &dig, o.dlen, name, o.binary, o.tag, o.zero),
-                Err(e) => {
-                    diag(out, name, e);
+                Ok(dig) => emit_digest(out, &dig, o.dlen, name, binary, o.tag, o.zero),
+                Err(code) => {
+                    diag(out, name, code);
                     rc = 1;
                 }
             }
             k += 1;
         }
         return rc;
-    }
-    if o.mode_set {
-        puts(out, "b2sum: the --binary and --text options are meaningless when verifying checksums\n");
-        out.write(TRY);
-        return 1;
-    }
-    if o.tag {
-        puts(out, "b2sum: the --tag option is meaningless when verifying checksums\n");
-        out.write(TRY);
-        return 1;
-    }
-    if o.zero {
-        puts(out, "b2sum: the --zero option is not supported when verifying checksums\n");
-        out.write(TRY);
-        return 1;
     }
     let mut list_err = false;
     if nops == 0 {
