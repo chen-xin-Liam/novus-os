@@ -2456,6 +2456,38 @@ int nd_demo_escape(void) {
   return open;
 }
 
+/* KDE Plasma puts an application/command search a single shortcut away:
+ * Alt+Space opens the launcher with the search box already focused, so typing
+ * filters the pinned apps and Enter launches the first match without a trip to
+ * the mouse. The same shortcut toggles it closed. A fresh visit starts with an
+ * empty query so the grid is never left greyed out from a previous search. */
+int nd_demo_launcher_toggle(void) {
+  int was_open;
+
+  if (!g_demo_ready || g_start_menu == 0) {
+    return 0;
+  }
+  nd_shell_menu_close();
+  if (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) {
+    ng_show(g_quick, 0);
+  }
+  was_open = (g_start_menu->flags & NG_WF_VISIBLE) != 0u;
+  if (was_open != 0) {
+    overlays_close();
+    ng_focus_set(0);
+  } else {
+    g_search[0] = '\0';
+    menu_search_apply();
+    ng_show(g_start_menu, 1);
+    if (g_search_box != 0) {
+      ng_focus_set(g_search_box);
+    }
+    kputs("[ND] launcher opened by shortcut\n");
+  }
+  ng_damage_widget(g_start_menu);
+  return 1;
+}
+
 int nd_demo_take_damage_region(nd_damage_t *out) {
   if (!g_demo_ready) {
     return 0;

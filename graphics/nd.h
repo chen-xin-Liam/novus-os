@@ -612,6 +612,12 @@ int nd_demo_wants_keys(void);
  * handing the key to a window. */
 int nd_demo_escape(void);
 
+/* KDE Plasma inspired global launcher shortcut: opens the start menu with its
+ * search box focused so typing immediately filters apps and Enter launches the
+ * first match; a second call closes it. Returns 1 when the shell handled the
+ * toggle (0 before the desktop is ready). */
+int nd_demo_launcher_toggle(void);
+
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
 /* Append the shell's damage to `out` instead of collapsing it into one box.

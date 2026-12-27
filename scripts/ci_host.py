@@ -459,6 +459,7 @@ OPTIONAL_SHELL = (
     # 桩）：把整行命令喂给 Shell::run_line，核对内建命令、重定向、管道、
     # grep、env 的输出与退出码。
     "shell-exec-selftest.sh",
+    "launcher-shortcut-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
