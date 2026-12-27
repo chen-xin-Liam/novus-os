@@ -8,12 +8,27 @@
 //! more than one operand was supplied; System V always prints the name for
 //! explicit operands (including `-`).  All storage is stack/local (no heap).
 
+use super::csplit::{errno_text, input_operand_path};
+use super::cut::put_filename;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
+use crate::sys::{SVC_EACCES, SVC_EIO, SVC_EISDIR, SVC_ENOENT};
 
 const SUM_TRY: &[u8] = b"Try 'sum --help' for more information.\n";
-const SUM_HELP: &[u8] =
-    b"Usage: sum [OPTION]... [FILE]...\nPrint checksum and block counts for each FILE.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -r              use BSD sum algorithm, use 1K blocks\n  -s, --sysv      use System V sum algorithm, use 512 bytes blocks\n      --help      display this help and exit\n      --version   output version information and exit\n";
+const SUM_HELP: &[u8] = br#"Usage: sum [OPTION]... [FILE]...
+Print checksum and block counts for each FILE.
+
+With no FILE, or when FILE is -, read standard input.
+
+  -r              use BSD sum algorithm, use 1K blocks
+  -s, --sysv      use System V sum algorithm, use 512 bytes blocks
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Full documentation <https://www.gnu.org/software/coreutils/sum>
+or available locally via: info '(coreutils) sum invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -25,7 +40,7 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 
 fn diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
     puts(out, "sum: ");
-    putb(out, name);
+    put_filename(out, name);
     puts(out, ": ");
     puts(out, msg);
     puts(out, "\n");
@@ -147,19 +162,21 @@ fn sum_file(
         return sum_stdin(st, sysv, stdin);
     }
     let mut abs = [0u8; PATH_MAX];
-    let n = shell.abs_path(name, &mut abs);
-    if n == 0 {
-        diag(out, name, "No such file or directory");
-        return false;
-    }
+    let n = match input_operand_path(shell, name, &mut abs) {
+        Ok(n) => n,
+        Err(code) => {
+            diag(out, name, errno_text(code));
+            return false;
+        }
+    };
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         None => {
-            diag(out, name, "No such file or directory");
+            diag(out, name, errno_text(SVC_ENOENT));
             return false;
         }
         Some(s) if s.mode == fs::MODE_DIR => {
-            diag(out, name, "Is a directory");
+            diag(out, name, errno_text(SVC_EISDIR));
             return false;
         }
         Some(_) => {}
@@ -167,7 +184,7 @@ fn sum_file(
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            diag(out, name, "Permission denied");
+            diag(out, name, errno_text(SVC_EACCES));
             return false;
         }
     };
@@ -176,7 +193,7 @@ fn sum_file(
     loop {
         let r = fs::read(fd, &mut buf);
         if r < 0 {
-            diag(out, name, "Input/output error");
+            diag(out, name, errno_text(SVC_EIO));
             ok = false;
             break;
         }
@@ -189,35 +206,52 @@ fn sum_file(
     ok
 }
 
+#[derive(Clone, Copy)]
+enum LongMatch {
+    None,
+    Sysv,
+    Help,
+    Version,
+    Arg(&'static str),
+    Ambiguous,
+}
+
 /* Match GNU getopt_long's unique-prefix handling for sum's three long
-   options.  Returns: 1 sysv, 2 help, 3 version, 0 no match, -1 ambiguous. */
-fn long_option(arg: &[u8]) -> i32 {
-    let name = if arg.starts_with(b"--") { &arg[2..] } else { arg };
-    if name.is_empty() {
-        return 0;
-    }
-    let opts: [(&[u8], i32); 3] = [
-        (b"sysv", 1),
-        (b"help", 2),
-        (b"version", 3),
+   options.  All three are no-argument options; a value after '=' reports
+   the canonical option name, even when the option was abbreviated. */
+fn long_option(arg: &[u8]) -> LongMatch {
+    let rest = &arg[2..];
+    let (name, has_eq) = match rest.iter().position(|&c| c == b'=') {
+        Some(i) => (&rest[..i], true),
+        None => (rest, false),
+    };
+    let opts: [(&[u8], LongMatch, &'static str); 3] = [
+        (b"sysv", LongMatch::Sysv, "sysv"),
+        (b"help", LongMatch::Help, "help"),
+        (b"version", LongMatch::Version, "version"),
     ];
-    let mut found = 0i32;
+    let mut found: Option<LongMatch> = None;
+    let mut canonical: &'static str = "";
     let mut matches = 0usize;
-    for &(opt, id) in opts.iter() {
+    for &(opt, id, canon) in opts.iter() {
         if opt.starts_with(name) {
-            found = id;
+            found = Some(id);
+            canonical = canon;
             matches += 1;
         }
     }
     if matches == 1 {
-        found
+        if has_eq {
+            LongMatch::Arg(canonical)
+        } else {
+            found.unwrap_or(LongMatch::None)
+        }
     } else if matches > 1 {
-        -1
+        LongMatch::Ambiguous
     } else {
-        0
+        LongMatch::None
     }
 }
-
 pub(super) fn cmd_sum(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -238,23 +272,30 @@ pub(super) fn cmd_sum(
         }
         if !only && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             match long_option(a) {
-                1 => sysv = true,
-                2 => {
+                LongMatch::Sysv => sysv = true,
+                LongMatch::Help => {
                     out.write(SUM_HELP);
                     return 0;
                 }
-                3 => {
+                LongMatch::Version => {
                     puts(out, "sum (Novus OS nsh) 1.0\n");
                     return 0;
                 }
-                -1 => {
-                    puts(out, "sum: option '");
-                    putb(out, a);
-                    puts(out, "' is ambiguous\n");
+                LongMatch::Arg(canon) => {
+                    puts(out, "sum: option '--");
+                    puts(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
                     out.write(SUM_TRY);
                     return 1;
                 }
-                _ => {
+                LongMatch::Ambiguous => {
+                    puts(out, "sum: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities: '--sysv' '--help' '--version'\n");
+                    out.write(SUM_TRY);
+                    return 1;
+                }
+                LongMatch::None => {
                     puts(out, "sum: unrecognized option '");
                     putb(out, a);
                     puts(out, "'\n");
