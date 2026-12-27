@@ -1438,6 +1438,7 @@ fn main() {
     test_shell_posix_648_pr_gnu_parity(&mut h);
     test_shell_posix_649_shuf_gnu_parity(&mut h);
     test_shell_posix_650_fmt_gnu_parity(&mut h);
+    test_shell_posix_651_uniq_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6722,8 +6723,8 @@ fn test_shell_posix_490(h: &mut Harness) {
              "uniq: invalid option -- 'q'\nTry 'uniq --help' for more information.\n");
     h.expect("uniq.bad_long", "uniq --bogus", 1,
              "uniq: unrecognized option '--bogus'\nTry 'uniq --help' for more information.\n");
-    h.expect("uniq.missing_file", "uniq /nope_uniq", 1, "uniq: /nope_uniq: no such file\n");
-    h.expect("uniq.dir", "uniq /", 1, "uniq: /: is a directory\n");
+    h.expect("uniq.missing_file", "uniq /nope_uniq", 1, "uniq: /nope_uniq: No such file or directory\n");
+    h.expect("uniq.dir", "uniq /", 1, "uniq: error reading '/'\n");
     h.expect("uniq.extra_operand", "uniq a b c", 1,
              "uniq: extra operand 'c'\nTry 'uniq --help' for more information.\n");
 
@@ -19230,6 +19231,78 @@ fn test_shell_posix_650_fmt_gnu_parity(h: &mut Harness) {
     h.expect_out("fmt650.dir_only", "mkdir -p /tmp/t650/d; fmt /tmp/t650/d; echo rc=$?", "rc=0\n");
     h.expect_out("fmt650.dashdash_operand", "fmt -- -10; echo rc=$?",
         "fmt: cannot open '-10' for reading: No such file or directory\nrc=1\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_651_uniq_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* uniq: GNU 8.32 full help, declaration-order long option ambiguity
+     * (including empty prefix --=x), quotef/quoteaf open diagnostics,
+     * directory read-error wording, output create/truncate/diagnostic paths
+     * and "-" as stdout output operand. */
+    h.expect_out("uniq651.help_md5", "uniq --help | md5sum",
+        "c4e35695daa27e8f4ee2b1e7ec58d93b  -\n");
+    h.expect_out("uniq651.help_bytes", "uniq --help | wc -c", "1809\n");
+    h.expect_out("uniq651.help_tail", "uniq --help | tail -1",
+        "or available locally via: info '(coreutils) uniq invocation'\n");
+    h.expect_out("uniq651.help_note", "uniq --help | grep 'Note:'",
+        "Note: 'uniq' does not detect repeated lines unless they are adjacent.\n");
+    h.expect_out("uniq651.help_abbrev_md5", "uniq --h | md5sum",
+        "c4e35695daa27e8f4ee2b1e7ec58d93b  -\n");
+    h.expect("uniq651.version", "uniq --version", 0, "uniq (Novus OS nsh) 1.0\n");
+    h.expect("uniq651.ambiguous_empty", "uniq --=x", 1,
+        "uniq: option '--=x' is ambiguous; possibilities: '--count' '--repeated' '--all-repeated' '--group' '--ignore-case' '--unique' '--skip-fields' '--skip-chars' '--check-chars' '--zero-terminated' '--help' '--version'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq651.ambiguous_empty_eq", "uniq --=", 1,
+        "uniq: option '--=' is ambiguous; possibilities: '--count' '--repeated' '--all-repeated' '--group' '--ignore-case' '--unique' '--skip-fields' '--skip-chars' '--check-chars' '--zero-terminated' '--help' '--version'\nTry 'uniq --help' for more information.\n");
+    h.expect("uniq651.ambiguous_c_order", "uniq --c", 1,
+        "uniq: option '--c' is ambiguous; possibilities: '--count' '--check-chars'\nTry 'uniq --help' for more information.\n");
+    h.expect_out("uniq651.group_operand_missing", "mkdir -p /tmp/t651; cd /tmp/t651; uniq --group foo; echo rc=$?",
+        "uniq: foo: No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_safe", "uniq /nope_uniq; echo rc=$?",
+        "uniq: /nope_uniq: No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_relative", "mkdir -p /tmp/t651; cd /tmp/t651; uniq nope; echo rc=$?",
+        "uniq: nope: No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_space", "mkdir -p /tmp/t651; cd /tmp/t651; uniq 'a b'; echo rc=$?",
+        "uniq: 'a b': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_apostrophe", "mkdir -p /tmp/t651; cd /tmp/t651; uniq \"a'b\"; echo rc=$?",
+        "uniq: \"a'b\": No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_backslash", "mkdir -p /tmp/t651; cd /tmp/t651; uniq 'a\\b'; echo rc=$?",
+        "uniq: 'a\\b': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_both_quotes", "mkdir -p /tmp/t651; cd /tmp/t651; uniq 'a'\"'\"'b\"c'; echo rc=$?",
+        "uniq: 'a'\\''b\"c': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.missing_tab", "mkdir -p /tmp/t651; cd /tmp/t651; uniq $'a\\tb'; echo rc=$?",
+        "uniq: 'a'$'\\t''b': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.empty_operand", "uniq ''; echo rc=$?",
+        "uniq: '': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.dir_input", "mkdir -p /tmp/t651/d; uniq /tmp/t651/d; echo rc=$?",
+        "uniq: error reading '/tmp/t651/d'\nrc=1\n");
+    h.expect_out("uniq651.dir_input_relative", "mkdir -p /tmp/t651/d; cd /tmp/t651; uniq d; echo rc=$?",
+        "uniq: error reading 'd'\nrc=1\n");
+    h.expect_out("uniq651.dir_input_space", "mkdir -p /tmp/t651/'a b'; cd /tmp/t651; uniq 'a b'; echo rc=$?",
+        "uniq: error reading 'a b'\nrc=1\n");
+    h.expect_out("uniq651.output_create", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\na\\nb\\n' > in; uniq in out; echo rc=$?; cat out",
+        "rc=0\na\nb\n");
+    h.expect_out("uniq651.output_truncate", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\na\\nb\\n' > in; printf 'oldoldold\\n' > out; uniq in out; echo rc=$?; cat out",
+        "rc=0\na\nb\n");
+    h.expect_out("uniq651.output_space_name", "mkdir -p /tmp/t651/o_space; cd /tmp/t651/o_space; printf 'a\\na\\nb\\n' > in; uniq in 'a b'; echo rc=$?; cat 'a b'",
+        "rc=0\na\nb\n");
+    h.expect_out("uniq651.output_dir", "mkdir -p /tmp/t651/d; cd /tmp/t651; printf 'a\\n' > in; uniq in d; echo rc=$?",
+        "uniq: d: Is a directory\nrc=1\n");
+    h.expect_out("uniq651.output_missing_parent", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\n' > in; uniq in no/out; echo rc=$?",
+        "uniq: no/out: No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.output_empty", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\n' > in; uniq in ''; echo rc=$?",
+        "uniq: '': No such file or directory\nrc=1\n");
+    h.expect_out("uniq651.output_notdir", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\n' > in; uniq in in/x; echo rc=$?",
+        "uniq: in/x: Not a directory\nrc=1\n");
+    h.expect_out("uniq651.output_dash", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'a\\na\\nb\\n' > in; uniq in -; echo rc=$?",
+        "a\nb\nrc=0\n");
+    h.expect_out("uniq651.output_dash_no_file", "mkdir -p /tmp/t651/o_dash; cd /tmp/t651/o_dash; printf 'a\\na\\nb\\n' > in; uniq in -; echo rc=$?; ls -a",
+        "a\nb\nrc=0\n.  ..  in\n");
+    h.expect_out("uniq651.stdin_dash_both", "printf 'a\\na\\nb\\n' | uniq - -; echo rc=$?",
+        "a\nb\nrc=0\n");
+    h.expect_out("uniq651.missing_keeps_output", "mkdir -p /tmp/t651; cd /tmp/t651; printf 'keep\\n' > out; uniq nope out; echo rc=$?; cat out",
+        "uniq: nope: No such file or directory\nrc=1\nkeep\n");
     h.sh = Shell::new(0);
 }
 

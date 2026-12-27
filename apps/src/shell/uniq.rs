@@ -12,11 +12,10 @@ use super::{to_str, Cmd, FileSink, Sink, Stdin, Shell, PATH_MAX};
 use crate::fs;
 
 const UNIQ_TRY: &[u8] = b"Try 'uniq --help' for more information.\n";
-const UNIQ_HELP_USAGE: &[u8] = b"Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n";
 const LONG_OPTS: [&[u8]; 12] = [
-    b"count", b"repeated", b"unique", b"ignore-case", b"skip-fields",
-    b"skip-chars", b"check-chars", b"zero-terminated", b"all-repeated",
-    b"group", b"help", b"version",
+    b"count", b"repeated", b"all-repeated", b"group", b"ignore-case",
+    b"unique", b"skip-fields", b"skip-chars", b"check-chars",
+    b"zero-terminated", b"help", b"version",
 ];
 
 #[derive(Clone, Copy)]
@@ -148,9 +147,117 @@ fn bad_num(out: &mut dyn Sink, val: &[u8], kind: u8) {
     }
 }
 
+const UNIQ_HELP: &str = r#"Usage: uniq [OPTION]... [INPUT [OUTPUT]]
+Filter adjacent matching lines from INPUT (or standard input),
+writing to OUTPUT (or standard output).
+
+With no options, matching lines are merged to the first occurrence.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -c, --count           prefix lines by the number of occurrences
+  -d, --repeated        only print duplicate lines, one for each group
+  -D                    print all duplicate lines
+      --all-repeated[=METHOD]  like -D, but allow separating groups
+                                 with an empty line;
+                                 METHOD={none(default),prepend,separate}
+  -f, --skip-fields=N   avoid comparing the first N fields
+      --group[=METHOD]  show all items, separating groups with an empty line;
+                          METHOD={separate(default),prepend,append,both}
+  -i, --ignore-case     ignore differences in case when comparing
+  -s, --skip-chars=N    avoid comparing the first N characters
+  -u, --unique          only print unique lines
+  -z, --zero-terminated     line delimiter is NUL, not newline
+  -w, --check-chars=N   compare no more than N characters in lines
+      --help     display this help and exit
+      --version  output version information and exit
+
+A field is a run of blanks (usually spaces and/or TABs), then non-blank
+characters.  Fields are skipped before chars.
+
+Note: 'uniq' does not detect repeated lines unless they are adjacent.
+You may want to sort the input first, or use 'sort -u' without 'uniq'.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/uniq>
+or available locally via: info '(coreutils) uniq invocation'
+"#;
+
 fn put_help(out: &mut dyn Sink) {
-    out.write(UNIQ_HELP_USAGE);
-    puts(out, "Filter adjacent matching lines from INPUT (or standard input),\nwriting to OUTPUT (or standard output).\n\nWith no options, matching lines are merged to the first occurrence.\n\nMandatory arguments to long options are mandatory for short options too.\n  -c, --count           prefix lines by the number of occurrences\n  -d, --repeated        only print duplicate lines, one for each group\n  -D                    print all duplicate lines\n      --all-repeated[=METHOD]  like -D, but allow separating groups\n                                 with an empty line;\n                                 METHOD={none(default),prepend,separate}\n  -f, --skip-fields=N   avoid comparing the first N fields\n      --group[=METHOD]  show all items, separating groups with an empty line;\n                          METHOD={separate(default),prepend,append,both}\n  -i, --ignore-case     ignore differences in case when comparing\n  -s, --skip-chars=N    avoid comparing the first N characters\n  -u, --unique          only print unique lines\n  -z, --zero-terminated     line delimiter is NUL, not newline\n  -w, --check-chars=N   compare no more than N characters in lines\n      --help     display this help and exit\n      --version  output version information and exit\n");
+    puts(out, UNIQ_HELP);
+}
+
+fn quote_shell(out: &mut dyn Sink, name: &[u8], always: bool) {
+    if name.is_empty() {
+        puts(out, "''");
+        return;
+    }
+    let safe = name.iter().all(|&c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, b'-' | b'_' | b'.' | b'/' | b'+' | b':' | b'=' | b'@' | b'%' | b',' | b'^')
+    });
+    if !always && safe {
+        putb(out, name);
+        return;
+    }
+    let has_sq = name.contains(&b'\'');
+    let has_dq = name.contains(&b'"');
+    let has_ctrl = name.iter().any(|&c| c < 0x20 || c == 0x7f);
+    if has_sq && !has_dq && !has_ctrl && !name.contains(&b'\\') && !name.contains(&b'$')
+        && !name.contains(&b'`')
+    {
+        puts(out, "\"");
+        putb(out, name);
+        puts(out, "\"");
+        return;
+    }
+    let mut in_single = false;
+    for &c in name {
+        if c == b'\'' {
+            if in_single {
+                puts(out, "'");
+                in_single = false;
+            }
+            puts(out, "\\'");
+        } else if c < 0x20 || c == 0x7f {
+            if in_single {
+                puts(out, "'");
+                in_single = false;
+            }
+            puts(out, "$'");
+            match c {
+                b'\t' => puts(out, "\\t"),
+                b'\n' => puts(out, "\\n"),
+                b'\r' => puts(out, "\\r"),
+                0x07 => puts(out, "\\a"),
+                0x08 => puts(out, "\\b"),
+                0x0b => puts(out, "\\v"),
+                0x0c => puts(out, "\\f"),
+                _ => {
+                    let hex = [b'\\', b'x', b'0' + ((c >> 4) & 15), b'0' + (c & 15)];
+                    out.write(&hex);
+                }
+            }
+            puts(out, "'");
+        } else {
+            if !in_single {
+                puts(out, "'");
+                in_single = true;
+            }
+            out.write(&[c]);
+        }
+    }
+    if in_single {
+        puts(out, "'");
+    }
+}
+
+fn path_open_fail(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "uniq: ");
+    quote_shell(out, name, false);
+    puts(out, ": ");
+    puts(out, msg);
+    puts(out, "\n");
 }
 
 fn scan_line(input: &Input<'_>, start: u64, term: u8) -> Result<(u64, bool), ()> {
@@ -584,13 +691,11 @@ pub(super) fn cmd_uniq(
             let mut canon: Option<&'static [u8]> = None;
             let mut hits: [&'static [u8]; 12] = [b""; 12];
             let mut nhits = 0usize;
-            if !name.is_empty() {
-                for cand in LONG_OPTS.iter() {
-                    if cand.starts_with(name) {
-                        hits[nhits] = cand;
-                        nhits += 1;
-                        canon = Some(cand);
-                    }
+            for cand in LONG_OPTS.iter() {
+                if cand.starts_with(name) {
+                    hits[nhits] = cand;
+                    nhits += 1;
+                    canon = Some(cand);
                 }
             }
             if nhits > 1 {
@@ -888,24 +993,26 @@ pub(super) fn cmd_uniq(
         in_stdin = true;
     } else {
         let path = input_operand.unwrap();
+        if path.is_empty() {
+            path_open_fail(out, path, "No such file or directory");
+            return 1;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(path, &mut abs);
         if n == 0 {
-            puts(out, "uniq: bad path\n");
+            path_open_fail(out, path, "No such file or directory");
             return 1;
         }
         let ap = to_str(&abs[..n]);
         match fs::stat(ap) {
             Some(st) if st.mode == fs::MODE_DIR => {
-                puts(out, "uniq: ");
-                putb(out, path);
-                puts(out, ": is a directory\n");
+                puts(out, "uniq: error reading ");
+                quote_shell(out, path, true);
+                puts(out, "\n");
                 return 1;
             }
             None => {
-                puts(out, "uniq: ");
-                putb(out, path);
-                puts(out, ": no such file\n");
+                path_open_fail(out, path, "No such file or directory");
                 return 1;
             }
             Some(_) => {}
@@ -913,43 +1020,64 @@ pub(super) fn cmd_uniq(
         match fs::open(ap, false) {
             Some(f) => in_fd = Some(f),
             None => {
-                puts(out, "uniq: ");
-                putb(out, path);
-                puts(out, ": no such file\n");
+                path_open_fail(out, path, "Permission denied");
                 return 1;
             }
         }
     }
 
     let status;
-    if nops >= 2 {
+    if nops >= 2 && operands[1] != b"-" {
         let path = operands[1];
-        let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(path, &mut abs);
-        if n == 0 {
-            puts(out, "uniq: bad path\n");
-            status = 1;
+        let mut out_err: Option<&str> = None;
+        let mut out_fd: Option<u64> = None;
+        if path.is_empty() {
+            out_err = Some("No such file or directory");
         } else {
-            let ap = to_str(&abs[..n]);
-            match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
-                Some(f) => {
-                    let mut fsink = FileSink::new(f);
-                    let mut st =
-                        run_input(&mut in_mem, &mut in_fd, in_stdin, stdin, &o, &mut fsink);
-                    if !fsink.ok() {
-                        puts(out, "uniq: write error\n");
-                        st = 1;
-                    }
-                    fs::close(f);
-                    status = st;
-                }
-                None => {
-                    puts(out, "uniq: ");
-                    putb(out, path);
-                    puts(out, ": cannot write\n");
-                    status = 1;
+            let mut abs = [0u8; PATH_MAX];
+            let n = shell.abs_path(path, &mut abs);
+            if n == 0 {
+                out_err = Some("No such file or directory");
+            } else {
+                let ap = to_str(&abs[..n]);
+                match fs::stat(ap) {
+                    Some(st) if st.mode == fs::MODE_DIR => out_err = Some("Is a directory"),
+                    Some(_) => match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
+                        Some(f) => out_fd = Some(f),
+                        None => out_err = Some("Permission denied"),
+                    },
+                    None => match fs::open_flags(ap, fs::CREATE | fs::TRUNC) {
+                        Some(f) => out_fd = Some(f),
+                        None => {
+                            let b = ap.as_bytes();
+                            let mut slash = b.len();
+                            while slash > 0 && b[slash - 1] != b'/' {
+                                slash -= 1;
+                            }
+                            let par = if slash <= 1 { "/" } else { &ap[..slash - 1] };
+                            out_err = Some(match fs::stat(par) {
+                                Some(st) if st.mode == fs::MODE_DIR => "Permission denied",
+                                Some(_) => "Not a directory",
+                                None => "No such file or directory",
+                            });
+                        }
+                    },
                 }
             }
+        }
+        if let Some(msg) = out_err {
+            path_open_fail(out, path, msg);
+            status = 1;
+        } else {
+            let f = out_fd.unwrap();
+            let mut fsink = FileSink::new(f);
+            let mut st = run_input(&mut in_mem, &mut in_fd, in_stdin, stdin, &o, &mut fsink);
+            if !fsink.ok() {
+                puts(out, "uniq: write error\n");
+                st = 1;
+            }
+            fs::close(f);
+            status = st;
         }
     } else {
         status = run_input(&mut in_mem, &mut in_fd, in_stdin, stdin, &o, out);
