@@ -1424,6 +1424,7 @@ fn main() {
     test_shell_posix_634_cal(&mut h);
     test_shell_posix_635_dircolors(&mut h);
     test_shell_posix_636_numfmt_nl_gnu_parity(&mut h);
+    test_shell_posix_637_numfmt_format(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -15741,6 +15742,255 @@ fn test_shell_posix_634_cal(h: &mut Harness) {
         "cal (Novus OS nsh) 1.0\nrc=0\n");
     h.expect_out("cal.help", "cal --help; echo rc=$?",
         "\nUsage:\n cal [options] [[[day] month] year]\n cal [options] <timestamp|monthname>\n\nDisplay a calendar, or some part of it.\nWithout any arguments, display the current month.\n\nOptions:\n -1, --one             show only a single month (default)\n -3, --three           show three months spanning the date\n -n, --months <num>    show num months starting with date's month\n -S, --span            span the date when displaying multiple months\n -s, --sunday          Sunday as first day of week\n -m, --monday          Monday as first day of week\n -j, --julian          use day-of-year for all calendars\n     --reform <val>    Gregorian reform date (1752|gregorian|iso|julian)\n     --iso             alias for --reform=iso\n -y, --year            show the whole year\n -Y, --twelve          show the next twelve months\n -w, --week[=<num>]    show US or ISO-8601 week numbers\n -v, --vertical        show day vertically instead of line\n     --color[=<when>]  colorize messages (auto, always or never)\n                         colors are enabled by default\n\n -h, --help            display this help\n -V, --version         display version\n\nFor more details see cal(1).\nrc=0\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_637_numfmt_format(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* numfmt batch 637: GNU 8.32 parity (LC_ALL=C) for --format
+       %[0]['][-][N][.][N]f (width/zero-pad/left-align/precision/affixes),
+       unique long-option prefixes with getopt_long ambiguity diagnostics,
+       --debug notices, GNU's --help text, whitespace-field separators,
+       invalid-number classification, quote() escaping and the 27-digit /
+       precision size guards.  Expected strings were captured from nsh and
+       cross-checked against /usr/bin/numfmt under LC_ALL=C. */
+    h.expect_out("numfmt637.fmt_plain",
+        "numfmt --format=%5f 12; echo rc=$?",
+        "   12\nrc=0\n");
+    h.expect_out("numfmt637.fmt_left",
+        "numfmt --format=%-5f 12; echo rc=$?",
+        "12   \nrc=0\n");
+    h.expect_out("numfmt637.fmt_zero",
+        "numfmt --format=%05f 1234; echo rc=$?",
+        "01234\nrc=0\n");
+    h.expect_out("numfmt637.fmt_zero_left",
+        "numfmt --format=%0-5f 12; echo rc=$?",
+        "12   \nrc=0\n");
+    h.expect_out("numfmt637.fmt_prec",
+        "numfmt --format=%.2f 12.345; echo rc=$?",
+        "12.35\nrc=0\n");
+    h.expect_out("numfmt637.fmt_prec_round",
+        "numfmt --format=%.7f 1.234567; echo rc=$?",
+        "1.2345670\nrc=0\n");
+    h.expect_out("numfmt637.fmt_prec_long",
+        "numfmt --format=%.10f 1.5; echo rc=$?",
+        "1.5000000000\nrc=0\n");
+    h.expect_out("numfmt637.fmt_prec_zero",
+        "numfmt --format=%.0f 12.5; echo rc=$?",
+        "13\nrc=0\n");
+    h.expect_out("numfmt637.fmt_si_prec",
+        "numfmt --format=%.3f --to=si 1234567; echo rc=$?",
+        "1.235M\nrc=0\n");
+    h.expect_out("numfmt637.fmt_si_carry",
+        "numfmt --format=%.2f --to=si 999.999; echo rc=$?",
+        "1.00K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_iec_prec",
+        "numfmt --format=%.2f --to=iec 2048; echo rc=$?",
+        "2.00K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_ieci_prec",
+        "numfmt --format=%.1f --to=iec-i 2048; echo rc=$?",
+        "2.0Ki\nrc=0\n");
+    h.expect_out("numfmt637.fmt_width_si",
+        "numfmt --format=%8.1f --to=si 1234; echo rc=$?",
+        "    1.3K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_zero_si",
+        "numfmt --format=%08.1f --to=si 12345; echo rc=$?",
+        "000012.4K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_space_suffix",
+        "numfmt --format=%5.2f --suffix=B --to=si 1234; echo rc=$?",
+        "1.24KB\nrc=0\n");
+    h.expect_out("numfmt637.fmt_left_suffix",
+        "numfmt --format=%-8.2f --suffix=B --to=si 1234; echo rc=$?",
+        "1.24KB  \nrc=0\n");
+    h.expect_out("numfmt637.fmt_grouping_flag",
+        "numfmt --format=\"%'05f\" 1234; echo rc=$?",
+        "01234\nrc=0\n");
+    h.expect_out("numfmt637.fmt_prefix_suffix",
+        "numfmt --format=pre%5fpost 12; echo rc=$?",
+        "pre   12post\nrc=0\n");
+    h.expect_out("numfmt637.fmt_pct_prefix",
+        "numfmt --format=a%%b%5f 12; echo rc=$?",
+        "a%%   12\nrc=0\n");
+    h.expect_out("numfmt637.fmt_pct_suffix",
+        "numfmt --format=%5f%% 12; echo rc=$?",
+        "   12%%\nrc=0\n");
+    h.expect_out("numfmt637.fmt_neg",
+        "numfmt --format=%.1f -- -0.04; echo rc=$?",
+        "-0.1\nrc=0\n");
+    h.expect_out("numfmt637.fmt_round_nearest",
+        "numfmt --format=%.2f --round=nearest --to=si 12500; echo rc=$?",
+        "12.50K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_round_down",
+        "numfmt --format=%.2f --round=down --to=si 1234567; echo rc=$?",
+        "1.23M\nrc=0\n");
+    h.expect_out("numfmt637.fmt_from_to",
+        "numfmt --format=%.1f --from=si --to=iec 1.25K; echo rc=$?",
+        "1.3K\nrc=0\n");
+    h.expect_out("numfmt637.fmt_to_unit",
+        "numfmt --format=%.2f --to-unit=K 5; echo rc=$?",
+        "0.01\nrc=0\n");
+    h.expect_out("numfmt637.fmt_field2",
+        "printf '1 2\\012' | numfmt --format=%.1f --field=2; echo rc=$?",
+        "1 2.0\nrc=0\n");
+    h.expect_out("numfmt637.fmt_delim",
+        "printf 'a:12:b\\012' | numfmt --format=%.1f -d : --field=2; echo rc=$?",
+        "a:12.0:b\nrc=0\n");
+    h.expect_out("numfmt637.fmt_auto_ws",
+        "printf '  12 abc\\012' | numfmt --format=%.1f; echo rc=$?",
+        "12.0 abc\nrc=0\n");
+    h.expect_out("numfmt637.fmt_auto_ws2",
+        "printf '  1   2   3\\012' | numfmt --format=%.1f --field=2; echo rc=$?",
+        "  1 2.0   3\nrc=0\n");
+    h.expect_out("numfmt637.fmt_invalid_warn",
+        "printf '12abc\\012' | numfmt --format=x%5fy --invalid=warn; echo rc=$?",
+        "numfmt: invalid suffix in input: '12abc'\n12abc\nrc=0\n");
+    h.expect_out("numfmt637.fmt_err_nodir",
+        "numfmt --format=abc 12; echo rc=$?",
+        "numfmt: format 'abc' has no % directive\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_endpct",
+        "numfmt --format=% 12; echo rc=$?",
+        "numfmt: format '%' ends in %\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_width",
+        "numfmt --format=%5 12; echo rc=$?",
+        "numfmt: format '%5' ends in %\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_dir",
+        "numfmt --format=%5.2x 12; echo rc=$?",
+        "numfmt: invalid format '%5.2x', directive must be %[0]['][-][N][.][N]f\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_prec",
+        "numfmt --format=%.+2f 12; echo rc=$?",
+        "numfmt: invalid precision in format '%.+2f'\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_two",
+        "numfmt --format=%5f%5f 12; echo rc=$?",
+        "numfmt: format '%5f%5f' has too many % directives\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_overflow",
+        "numfmt --format=%99999999999999999999f 12; echo rc=$?",
+        "numfmt: invalid format '%99999999999999999999f' (width overflow)\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_grouping",
+        "numfmt --grouping --format=%5f 12; echo rc=$?",
+        "numfmt: --grouping cannot be combined with --format\nrc=1\n");
+    h.expect_out("numfmt637.fmt_err_quote",
+        "numfmt --format=\"x%y%'05f\" 12; echo rc=$?",
+        "numfmt: invalid format 'x%y%\\'05f', directive must be %[0]['][-][N][.][N]f\nrc=1\n");
+    h.expect_out("numfmt637.fmt_pad_override",
+        "numfmt --debug --padding=5 --format=%5f 12; echo rc=$?",
+        "numfmt: --format padding overriding --padding\n   12\nrc=0\n");
+    h.expect_out("numfmt637.fmt_pad_zero_override",
+        "numfmt --padding=10 --format=%05f 1234; echo rc=$?",
+        "     01234\nrc=0\n");
+    h.expect_out("numfmt637.fmt_pad_left_sticky",
+        "numfmt --padding=-10 --format=%5f 1234; echo rc=$?",
+        "1234 \nrc=0\n");
+    h.expect_out("numfmt637.fmt_pad_after_left",
+        "numfmt --padding=-10 --padding=10 --format=%5f 1234; echo rc=$?",
+        "1234 \nrc=0\n");
+    h.expect_out("numfmt637.lo_prefix_grou",
+        "numfmt --grou 1234; echo rc=$?",
+        "1234\nrc=0\n");
+    h.expect_out("numfmt637.lo_prefix_form",
+        "numfmt --form=%5f 12; echo rc=$?",
+        "   12\nrc=0\n");
+    h.expect_out("numfmt637.lo_prefix_padd",
+        "numfmt --padd=8 --to=si 1234; echo rc=$?",
+        "    1.3K\nrc=0\n");
+    h.expect_out("numfmt637.lo_prefix_del",
+        "printf 'a:12\\012' | numfmt --del=: --fie=2 --to=si; echo rc=$?",
+        "a:12\nrc=0\n");
+    h.expect_out("numfmt637.lo_amb_to",
+        "numfmt --t=si 12; echo rc=$?",
+        "numfmt: option '--t=si' is ambiguous; possibilities: '--to' '--to-unit'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_amb_f",
+        "numfmt --f 12; echo rc=$?",
+        "numfmt: option '--f' is ambiguous; possibilities: '--from' '--from-unit' '--field' '--format'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_amb_d",
+        "numfmt --d 12; echo rc=$?",
+        "numfmt: option '--d' is ambiguous; possibilities: '--delimiter' '--debug'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_amb_he",
+        "numfmt --he; echo rc=$?",
+        "numfmt: option '--he' is ambiguous; possibilities: '--header' '--help'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_amb_empty",
+        "numfmt --=x 12; echo rc=$?",
+        "numfmt: option '--=x' is ambiguous; possibilities: '--from' '--from-unit' '--to' '--to-unit' '--round' '--padding' '--suffix' '--grouping' '--delimiter' '--field' '--debug' '---debug' '--header' '--format' '--invalid' '--zero-terminated' '--help' '--version'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_noarg_eq",
+        "numfmt --grouping=1 12; echo rc=$?",
+        "numfmt: option '--grouping' doesn't allow an argument\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_help_eq",
+        "numfmt --help=x; echo rc=$?",
+        "numfmt: option '--help' doesn't allow an argument\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_missing_arg",
+        "numfmt --to; echo rc=$?",
+        "numfmt: option '--to' requires an argument\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_unknown",
+        "numfmt --bogus 12; echo rc=$?",
+        "numfmt: unrecognized option '--bogus'\nTry 'numfmt --help' for more information.\nrc=1\n");
+    h.expect_out("numfmt637.lo_header_operand",
+        "numfmt --header 2; echo rc=$?",
+        "2\nrc=0\n");
+    h.expect_out("numfmt637.lo_field_twice",
+        "numfmt --field=1 --field=2 1 2; echo rc=$?",
+        "numfmt: multiple field specifications\nrc=1\n");
+    h.expect_out("numfmt637.dbg_noop",
+        "numfmt --debug 12; echo rc=$?",
+        "numfmt: no conversion option specified\n12\nrc=0\n");
+    h.expect_out("numfmt637.dbg_header_arg",
+        "numfmt --debug --header 12; echo rc=$?",
+        "numfmt: no conversion option specified\nnumfmt: --header ignored with command-line input\n12\nrc=0\n");
+    h.expect_out("numfmt637.dbg_grouping",
+        "numfmt --debug --grouping 1234; echo rc=$?",
+        "numfmt: grouping has no effect in this locale\n1234\nrc=0\n");
+    h.expect_out("numfmt637.dbg_conv_fail",
+        "printf '12abc\\012' | numfmt --debug --invalid=warn; echo rc=$?",
+        "numfmt: no conversion option specified\nnumfmt: invalid suffix in input: '12abc'\n12abc\nnumfmt: failed to convert some of the input numbers\nrc=0\n");
+    h.expect_out("numfmt637.dbg_conv_fail_ignore",
+        "printf '12abc\\012' | numfmt --debug --invalid=ignore; echo rc=$?",
+        "numfmt: no conversion option specified\n12abc\nnumfmt: failed to convert some of the input numbers\nrc=0\n");
+    h.expect_out("numfmt637.dbg_header_stdin",
+        "printf 'x1\\01212\\012' | numfmt --debug --header --to=si; echo rc=$?",
+        "x1\n12\nrc=0\n");
+    h.expect_out("numfmt637.invnum_x1",
+        "printf 'x1\\012' | numfmt --to=si; echo rc=$?",
+        "numfmt: invalid number: 'x1'\nrc=2\n");
+    h.expect_out("numfmt637.invnum_K1",
+        "printf 'K1\\012' | numfmt --to=si; echo rc=$?",
+        "numfmt: invalid number: 'K1'\nrc=2\n");
+    h.expect_out("numfmt637.ws_sep_keep",
+        "printf '1 2\\012' | numfmt --format=%.1f --field=2; echo rc=$?",
+        "1 2.0\nrc=0\n");
+    h.expect_out("numfmt637.ws_sep_pad",
+        "printf '1 2\\012' | numfmt --format=%.1f; echo rc=$?",
+        "1.0 2\nrc=0\n");
+    h.expect_out("numfmt637.ws_fail_verbatim",
+        "printf '  x1 5\\012' | numfmt --to=si --invalid=warn; echo rc=$?",
+        "numfmt: invalid number: 'x1'\n  x1 5\nrc=0\n");
+    h.expect_out("numfmt637.ws_fail_keep",
+        "printf '   \\012' | numfmt --to=si --invalid=warn; echo rc=$?",
+        "numfmt: invalid number: ''\n   \nrc=0\n");
+    h.expect_out("numfmt637.quote_esc",
+        "printf '1'\\''2\\012' | numfmt --from=si; echo rc=$?",
+        "numfmt: invalid suffix in input: '1\\'2'\nrc=2\n");
+    h.expect_out("numfmt637.guard_prec",
+        "numfmt --format=%.20f 1.5; echo rc=$?",
+        "numfmt: value/precision too large to be printed: '1.5/20' (consider using --to)\nrc=2\n");
+    h.expect_out("numfmt637.guard_prec_warn",
+        "numfmt --format=%.20f --invalid=warn 1.5; echo rc=$?",
+        "numfmt: value/precision too large to be printed: '1.5/20' (consider using --to)\n1.5\nrc=0\n");
+    h.expect_out("numfmt637.guard_prec_to",
+        "numfmt --format=%.20f --to=si 1.5; echo rc=$?",
+        "2.00000000000000000000\nrc=0\n");
+    h.expect_out("numfmt637.guard_big",
+        "numfmt --format=%.0f 1234567890123456789012; echo rc=$?",
+        "numfmt: value too large to be printed: '1.23457e+21' (consider using --to)\nrc=2\n");
+    h.expect_out("numfmt637.overflow_28",
+        "numfmt 1234567890123456789012345678; echo rc=$?",
+        "numfmt: value too large to be converted: '1234567890123456789012345678'\nrc=2\n");
+    h.expect_out("numfmt637.help_line1",
+        "numfmt --help | head -n 1; echo rc=$?",
+        "Usage: numfmt [OPTION]... [NUMBER]...\nrc=0\n");
+    h.expect_out("numfmt637.help_last",
+        "numfmt --help | tail -n 1; echo rc=$?",
+        "or available locally via: info '(coreutils) numfmt invocation'\nrc=0\n");
+    h.expect_out("numfmt637.help_bytes",
+        "numfmt --help | wc -c; echo rc=$?",
+        "4508\nrc=0\n");
     h.sh = Shell::new(0);
 }
 
