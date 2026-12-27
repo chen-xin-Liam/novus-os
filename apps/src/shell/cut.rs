@@ -149,7 +149,7 @@ enum ListErr<'a> {
 /* GNU quote() in the C locale (locale_quoting_style): single quotes with
  * C-style backslash escapes for apostrophes, backslashes and non-printable
  * bytes.  Used by cut's set-fields diagnostics. */
-fn quote_to(out: &mut dyn Sink, b: &[u8]) {
+pub(super) fn quote_to(out: &mut dyn Sink, b: &[u8]) {
     out.write(b"'");
     for &c in b {
         match c {

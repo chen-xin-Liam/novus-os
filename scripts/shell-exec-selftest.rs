@@ -1430,6 +1430,7 @@ fn main() {
     test_shell_posix_640_sort_options_debug(&mut h);
     test_shell_posix_641_grep_diagnostics_regex(&mut h);
     test_shell_posix_642_cut_gnu_parity(&mut h);
+    test_shell_posix_643_seq_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -18532,3 +18533,238 @@ fn test_shell_posix_639_realpath_readlink_options(h: &mut Harness) {
         "readlink: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'readlink --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
+fn test_shell_posix_643_seq_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- GNU --help (full 1528-byte page including ancillary info) ---- */
+    h.expect("seq643.help_bytes", "seq --help | wc -c", 0, "1528\n");
+    h.expect("seq643.help_tail", "seq --help | tail -n 1", 0,
+        "or available locally via: info '(coreutils) seq invocation'\n");
+    h.expect("seq643.help_translation", "seq --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("seq643.help_prefix", "seq --he | wc -c", 0, "1528\n");
+
+    /* ---- -f format: GNU quote() diagnostics and conversion parsing ---- */
+    h.expect("seq643.fmt_flag_group_f", "seq -f \"%'f\" 1.5 2.5", 0,
+        "1.500000\n2.500000\n");
+    h.expect("seq643.fmt_flag_group_prec", "seq -f \"%'.2f\" 1000 1001", 0,
+        "1000.00\n1001.00\n");
+    h.expect("seq643.fmt_flag_group_g", "seq -f \"%'g\" 1000 1001", 0,
+        "1000\n1001\n");
+    h.expect("seq643.fmt_flag_group_e", "seq -f \"%'e\" 1000 1001", 0,
+        "1.000000e+03\n1.001000e+03\n");
+    h.expect("seq643.fmt_flag_group_a", "seq -f \"%'a\" 1 2", 0,
+        "0x8p-3\n0x8p-2\n");
+    h.expect("seq643.fmt_trailing_pct", "seq -f '%g%' 1 2", 1,
+        "seq: format '%g%' has too many % directives\n");
+    h.expect("seq643.fmt_double_L", "seq -f '%LLg' 1 2", 1,
+        "seq: format '%LLg' has unknown %L directive\n");
+    h.expect("seq643.fmt_single_L", "seq -f '%Lg' 1 2", 0, "1\n2\n");
+    h.expect("seq643.fmt_only_escaped_pct", "seq -f '%%' 1 2", 1,
+        "seq: format '%%' has no % directive\n");
+    h.expect("seq643.fmt_escaped_pct_trailing", "seq -f '%%%' 1 2", 1,
+        "seq: format '%%%' ends in %\n");
+    h.expect("seq643.fmt_prefix_escaped_pct", "seq -f '%%%g' 1 2", 0,
+        "%1\n%2\n");
+    h.expect("seq643.fmt_empty", "seq -f '' 1 2", 1,
+        "seq: format '' has no % directive\n");
+    h.expect("seq643.fmt_bare_pct", "seq -f '%' 1 2", 1,
+        "seq: format '%' ends in %\n");
+    h.expect("seq643.fmt_dot_eof", "seq -f '%.' 1 2", 1,
+        "seq: format '%.' ends in %\n");
+    h.expect("seq643.fmt_tab_quote", "seq -f $'bad\\tfmt' 1 2", 1,
+        "seq: format 'bad\\tfmt' has no % directive\n");
+    h.expect("seq643.fmt_newline_quote", "seq -f $'bad\\nfmt' 1 2", 1,
+        "seq: format 'bad\\nfmt' has no % directive\n");
+    h.expect("seq643.fmt_apostrophe_quote", "seq -f \"bad'fmt\" 1 2", 1,
+        "seq: format 'bad\\'fmt' has no % directive\n");
+    h.expect("seq643.fmt_backslash_quote", "seq -f 'bad\\fmt' 1 2", 1,
+        "seq: format 'bad\\\\fmt' has no % directive\n");
+    h.expect("seq643.fmt_unknown_apostrophe", "seq -f \"a'b%q\" 1 2", 1,
+        "seq: format 'a\\'b%q' has unknown %q directive\n");
+    h.expect("seq643.fmt_unknown_tab", "seq -f $'a\\tb%q' 1 2", 1,
+        "seq: format 'a\\tb%q' has unknown %q directive\n");
+    h.expect("seq643.w_invalid_fmt_first", "seq -w -f bad 1 2", 1,
+        "seq: format 'bad' has no % directive\n");
+    h.expect("seq643.w_invalid_pct_first", "seq -w -f '%%' 1 2", 1,
+        "seq: format '%%' has no % directive\n");
+    h.expect("seq643.w_bad_fmt_trailing", "seq -w -f '%g%' 1 2", 1,
+        "seq: format '%g%' has too many % directives\n");
+    h.expect("seq643.w_valid_conflict", "seq -w -f '%g' 1 2", 1,
+        "seq: format string may not be specified when printing equal width strings\nTry 'seq --help' for more information.\n");
+
+    /* ---- GNU quote() on operand diagnostics ---- */
+    h.expect("seq643.extra_five_ops", "seq 1 2 3 4 5", 1,
+        "seq: extra operand '4'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.extra_apostrophe", "seq 1 2 3 \"4'5\"", 1,
+        "seq: extra operand '4\\'5'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.bad_float_apostrophe", "seq \"a'b\" 1", 1,
+        "seq: invalid floating point argument: 'a\\'b'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.bad_float_tab", "seq $'a\\tb' 1", 1,
+        "seq: invalid floating point argument: 'a\\tb'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.bad_step_apostrophe", "seq 1 \"0'0\" 3", 1,
+        "seq: invalid floating point argument: '0\\'0'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.zero_inc_newline", "seq 1 $'\\n0' 3", 1,
+        "seq: invalid Zero increment value: '\\n0'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.zero_inc_tab", "seq 1 $'\\t0' 3", 1,
+        "seq: invalid Zero increment value: '\\t0'\nTry 'seq --help' for more information.\n");
+
+    /* ---- NaN diagnostics ---- */
+    h.expect("seq643.nan_lower", "seq nan 3", 1,
+        "seq: invalid 'not-a-number' argument: 'nan'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_mixed", "seq NaN 3", 1,
+        "seq: invalid 'not-a-number' argument: 'NaN'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_plus", "seq +nan 3", 1,
+        "seq: invalid 'not-a-number' argument: '+nan'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_payload", "seq 'nan(foo)' 3", 1,
+        "seq: invalid 'not-a-number' argument: 'nan(foo)'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_payload_underscore", "seq 'nan(_a)' 3", 1,
+        "seq: invalid 'not-a-number' argument: 'nan(_a)'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_leading_blank", "seq ' nan(foo)' 3", 1,
+        "seq: invalid 'not-a-number' argument: ' nan(foo)'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_increment", "seq 1 nan 3", 1,
+        "seq: invalid 'not-a-number' argument: 'nan'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_last", "seq 1 2 nan", 1,
+        "seq: invalid 'not-a-number' argument: 'nan'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_with_format", "seq -f '%g' nan", 1,
+        "seq: invalid 'not-a-number' argument: 'nan'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_unclosed_paren", "seq 'nan(' 3", 1,
+        "seq: invalid floating point argument: 'nan('\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_bad_payload", "seq 'nan(a-b)' 3", 1,
+        "seq: invalid floating point argument: 'nan(a-b)'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.nan_trailing_x", "seq 'nanx' 3", 1,
+        "seq: invalid floating point argument: 'nanx'\nTry 'seq --help' for more information.\n");
+
+    /* ---- inf operands: empty finite ranges, and guarded non-empty range ---- */
+    h.expect("seq643.inf_last_empty", "seq inf 1", 0, "");
+    h.expect("seq643.neg_inf_last", "seq 1 -inf", 0, "");
+    h.expect("seq643.inf_neg_inf", "seq inf -inf", 0, "");
+    h.expect("seq643.inf_step_neg_inf_last", "seq 1 1 -inf", 0, "");
+    h.expect("seq643.inf_step2_neg_inf_last", "seq 1 2 -inf", 0, "");
+    h.expect("seq643.inf_step_neg_inf_last2", "seq 1 inf -inf", 0, "");
+    h.expect("seq643.inf_with_format", "seq -f '%.0f' inf 1", 0, "");
+    h.expect("seq643.inf_equal_width", "seq -w inf 1", 0, "");
+    h.expect("seq643.inf_separator", "seq -s x inf -inf", 0, "");
+    h.expect("seq643.neg_inf_desc_empty", "seq -- -inf -1 -2", 0, "");
+    h.expect("seq643.inf_infinite_guard", "seq inf -1 1", 1,
+        "seq: number out of range\n");
+
+    /* ---- leading C-locale blanks in strtold operands ---- */
+    h.expect("seq643.blank_space", "seq ' 1' 3", 0, "1\n2\n3\n");
+    h.expect("seq643.blank_tab", "seq $'\\t1' 3", 0, "1\n2\n3\n");
+    h.expect("seq643.blank_plus", "seq '  +1' 3", 0, "1\n2\n3\n");
+    h.expect("seq643.trailing_blank_bad", "seq '1 ' 3", 1,
+        "seq: invalid floating point argument: '1 '\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.both_blank_bad", "seq ' 1 ' 3", 1,
+        "seq: invalid floating point argument: ' 1 '\nTry 'seq --help' for more information.\n");
+
+    /* ---- signed zero preservation ---- */
+    h.expect("seq643.neg_zero", "seq -0 0", 0, "-0\n");
+    h.expect("seq643.neg_zero_float", "seq -0.0 0.0", 0, "-0.0\n");
+    h.expect("seq643.neg_zero_float_seq", "seq -0.0 2.5", 0, "-0.0\n1.0\n2.0\n");
+    h.expect("seq643.neg_zero_up", "seq -0 3", 0, "-0\n1\n2\n3\n");
+    h.expect("seq643.neg_zero_down", "seq -0 -1 -2", 0, "-0\n-1\n-2\n");
+    h.expect("seq643.neg_zero_padded_input", "seq -00 2", 0, "-0\n1\n2\n");
+    h.expect("seq643.neg_zero_w", "seq -w -0 0", 0, "-0\n");
+    h.expect("seq643.neg_zero_w_float", "seq -w -0.0 0.5 1", 0,
+        "-0.0\n00.5\n01.0\n");
+    h.expect("seq643.neg_zero_w_input", "seq -w -00 2", 0, "-00\n001\n002\n");
+    h.expect("seq643.neg_zero_fmt_g", "seq -f '%g' -- -0 0", 0, "-0\n");
+    h.expect("seq643.neg_zero_fmt_a", "seq -f '%a' -0 0", 0, "-0x0p+0\n");
+    h.expect("seq643.neg_zero_fmt_f", "seq -f '%.2f' -0 0", 0, "-0.00\n");
+    h.expect("seq643.neg_zero_pos_step", "seq -0.0 0.5 1", 0,
+        "-0.0\n0.5\n1.0\n");
+    h.expect("seq643.neg_zero_after_dd", "seq -- -0 2", 0, "-0\n1\n2\n");
+
+    /* ---- GNU seq_fast arbitrary-precision integers ---- */
+    h.expect("seq643.fast_40digit_range",
+        "seq 9999999999999999999999999999999999999998 10000000000000000000000000000000000000002", 0,
+        "9999999999999999999999999999999999999998\n\
+9999999999999999999999999999999999999999\n\
+10000000000000000000000000000000000000000\n\
+10000000000000000000000000000000000000001\n\
+10000000000000000000000000000000000000002\n");
+    h.expect("seq643.fast_u128_max_range",
+        "seq 340282366920938463463374607431768211455 340282366920938463463374607431768211457", 0,
+        "340282366920938463463374607431768211455\n\
+340282366920938463463374607431768211456\n\
+340282366920938463463374607431768211457\n");
+    h.expect("seq643.fast_i128_boundary",
+        "seq 170141183460469231731687303715884105727 170141183460469231731687303715884105728", 0,
+        "170141183460469231731687303715884105727\n\
+170141183460469231731687303715884105728\n");
+    h.expect("seq643.fast_step200",
+        "seq 99999999999999999999999999999999999999800 200 100000000000000000000000000000000000000400", 0,
+        "99999999999999999999999999999999999999800\n\
+100000000000000000000000000000000000000000\n\
+100000000000000000000000000000000000000200\n\
+100000000000000000000000000000000000000400\n");
+    h.expect("seq643.fast_separator_60digit",
+        "seq -s, 100000000000000000000000000000000000000000000000000000000000 100000000000000000000000000000000000000000000000000000000002", 0,
+        "100000000000000000000000000000000000000000000000000000000000,\
+100000000000000000000000000000000000000000000000000000000001,\
+100000000000000000000000000000000000000000000000000000000002\n");
+    h.expect("seq643.fast_leading_zeros_big",
+        "seq 0009999999999999999999999999999999999999998 10000000000000000000000000000000000000002", 0,
+        "9999999999999999999999999999999999999998\n\
+9999999999999999999999999999999999999999\n\
+10000000000000000000000000000000000000000\n\
+10000000000000000000000000000000000000001\n\
+10000000000000000000000000000000000000002\n");
+    h.expect("seq643.fast_step200_small", "seq 0 200 399", 0, "0\n200\n");
+
+    /* ---- hexadecimal operands via strtold/xstrtold ---- */
+    h.expect("seq643.hex_ints", "seq 0x10 18", 0, "16\n17\n18\n");
+    h.expect("seq643.hex_p_exp", "seq 0x1p2 6", 0, "4\n5\n6\n");
+    h.expect("seq643.hex_frac_p", "seq 0x1.8p1 4", 0, "3\n4\n");
+    h.expect("seq643.hex_both_bounds", "seq 0x10 0x12", 0, "16\n17\n18\n");
+    h.expect("seq643.hex_equal_width", "seq -w 0x1 0x3", 0, "1\n2\n3\n");
+    h.expect("seq643.hex_step", "seq 0x1 0x1 0x3", 0, "1\n2\n3\n");
+    h.expect("seq643.hex_fraction_value", "seq 0x1.1p0 2", 0, "1.0625\n");
+    h.expect("seq643.hex_neg_exp", "seq 0x1p-2 1", 0, "0.25\n");
+    h.expect("seq643.hex_neg_exp4", "seq 0x1p-4 1", 0, "0.0625\n");
+    h.expect("seq643.hex_frac_neg_exp", "seq 0x1.8p-1 1", 0, "0.75\n");
+    h.expect("seq643.hex_dot_only_g", "seq 0x1.00 2", 0, "1\n2\n");
+    h.expect("seq643.hex_plus", "seq +0x10 18", 0, "16\n17\n18\n");
+    h.expect("seq643.hex_mixed_precision", "seq 0x1 0.5 3", 0,
+        "1.0\n1.5\n2.0\n2.5\n3.0\n");
+    h.expect("seq643.hex_dot_ints", "seq 0x1.0 3", 0, "1\n2\n3\n");
+    h.expect("seq643.hex_p60_g", "seq 0x1p60 0x1p60", 0, "1.15292e+18\n");
+    h.expect("seq643.hex_upper_P60_ints", "seq 0X1P60 0X1P60", 0,
+        "1152921504606846976\n");
+    h.expect("seq643.hex_negative", "seq -0x10 3", 0,
+        "-16\n-15\n-14\n-13\n-12\n-11\n-10\n-9\n-8\n-7\n-6\n-5\n-4\n-3\n-2\n-1\n0\n1\n2\n3\n");
+    h.expect("seq643.hex_upperP_neg_exp", "seq 0X1P-2 1", 0, "0\n1\n");
+    h.expect("seq643.hex_upperP_round", "seq 0X3P-2 1", 0, "1\n");
+    h.expect("seq643.hex_upperP_round_extra", "seq 0X5P-2 2", 0, "1\n2\n");
+    h.expect("seq643.hex_upper_dot", "seq 0X1.0 3", 0, "1\n2\n3\n");
+    h.expect("seq643.hex_upper_dot_p", "seq 0X1.0P0 3", 0, "1\n2\n3\n");
+
+    /* ---- option/operand edge parsing ---- */
+    h.expect("seq643.neg_dotdot", "seq -.. 3", 1,
+        "seq: invalid floating point argument: '-..'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.neg_dot", "seq -. 3", 1,
+        "seq: invalid floating point argument: '-.'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.neg_dot_num", "seq -.5 2", 0, "-0.5\n0.5\n1.5\n");
+    h.expect("seq643.dash_operand", "seq - 3", 1,
+        "seq: invalid floating point argument: '-'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.empty_operand", "seq '' 3", 1,
+        "seq: invalid floating point argument: ''\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.long_prefix_missing_format", "seq --for", 1,
+        "seq: option '--format' requires an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.long_prefix_missing_sep", "seq --sep", 1,
+        "seq: option '--separator' requires an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.empty_format_missing_last", "seq --format=", 1,
+        "seq: missing operand\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.help_with_arg", "seq --help=x", 1,
+        "seq: option '--help' doesn't allow an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.w_missing_long_arg", "seq -w --format", 1,
+        "seq: option '--format' requires an argument\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.f_missing_short_arg", "seq -f", 1,
+        "seq: option requires an argument -- 'f'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.s_missing_short_arg", "seq -s", 1,
+        "seq: option requires an argument -- 's'\nTry 'seq --help' for more information.\n");
+    h.expect("seq643.opts_after_operand_extra", "seq 1 -f '%g' 3", 1,
+        "seq: extra operand '3'\nTry 'seq --help' for more information.\n");
+    h.sh = Shell::new(0);
+}
+

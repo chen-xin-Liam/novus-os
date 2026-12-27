@@ -1941,7 +1941,7 @@ fn pf_unsigned(n: &PfNum) -> u64 {
 /// integer arithmetic (the decimal path used by `%f`/`%e`/`%g`);
 /// `Inf`/`Nan` keep the sign so `-inf`/`-nan` print with their sign.
 #[derive(Clone, Copy)]
-enum PfFloat {
+pub(super) enum PfFloat {
     Num(bool, u128, i32),
     Inf(bool),
     Nan(bool),
@@ -1971,7 +1971,7 @@ fn pf_hex_digit(c: u8) -> Option<u8> {
 /// `0x1p` yields 1 (dangling exponent marker left as trailing). `None`
 /// means there were no digits at all, so the caller reports the operand as
 /// invalid and formats zero.
-fn pf_float_parse(arg: Option<&[u8]>) -> Option<(PfFloat, bool)> {
+pub(super) fn pf_float_parse(arg: Option<&[u8]>) -> Option<(PfFloat, bool)> {
     let arg = arg?;
     let mut i = 0usize;
     while i < arg.len()
