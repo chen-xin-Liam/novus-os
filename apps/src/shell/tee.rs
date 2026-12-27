@@ -11,30 +11,37 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const TEE_TRY: &[u8] = b"Try 'tee --help' for more information.\n";
-const TEE_HELP_USAGE: &[u8] = b"Usage: tee [OPTION]... [FILE]...\n";
 const MAX_OUTS: usize = MAX_ARGS;
+/* GNU coreutils 8.32 long_options declaration order. */
 const LONG_OPTS: [&[u8]; 5] = [
     b"append", b"ignore-interrupts", b"output-error", b"help", b"version",
 ];
 
-fn resolve_long(name: &[u8]) -> Option<&'static [u8]> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut found: Option<&'static [u8]> = None;
-    let mut k = 0usize;
-    while k < LONG_OPTS.len() {
-        let cand = LONG_OPTS[k];
-        if cand.starts_with(name) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(cand);
-        }
-        k += 1;
-    }
-    found
-}
+const TEE_HELP: &str = r#"Usage: tee [OPTION]... [FILE]...
+Copy standard input to each FILE, and also to standard output.
+
+  -a, --append              append to the given FILEs, do not overwrite
+  -i, --ignore-interrupts   ignore interrupt signals
+  -p                        diagnose errors writing to non pipes
+      --output-error[=MODE]   set behavior on write error.  See MODE below
+      --help     display this help and exit
+      --version  output version information and exit
+
+MODE determines behavior with write errors on the outputs:
+  'warn'         diagnose errors writing to any output
+  'warn-nopipe'  diagnose errors writing to any output not a pipe
+  'exit'         exit on error writing to any output
+  'exit-nopipe'  exit on error writing to any output not a pipe
+The default MODE for the -p option is 'warn-nopipe'.
+The default operation when --output-error is not specified, is to
+exit immediately on error writing to a pipe, and diagnose errors
+writing to non pipe outputs.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/tee>
+or available locally via: info '(coreutils) tee invocation'
+"#;
 
 /* GNU tee's `--output-error[=MODE]` accepts four modes and unique prefixes.
  * Return Ok(true) for an exit-on-error mode and Ok(false) for warn modes.
@@ -62,16 +69,16 @@ fn check_output_mode(v: &[u8], out: &mut dyn Sink) -> Result<bool, ()> {
         Some(k) => Some(k),
         None if matches == 1 => matcher,
         None if matches > 1 => {
-            puts(out, "tee: ambiguous argument '");
-            putb(out, v);
-            puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
+            puts(out, "tee: ambiguous argument ");
+            super::cut::quote_to(out, v);
+            puts(out, " for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
             out.write(TEE_TRY);
             return Err(());
         }
         None => {
-            puts(out, "tee: invalid argument '");
-            putb(out, v);
-            puts(out, "' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
+            puts(out, "tee: invalid argument ");
+            super::cut::quote_to(out, v);
+            puts(out, " for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\n");
             out.write(TEE_TRY);
             return Err(());
         }
@@ -80,8 +87,7 @@ fn check_output_mode(v: &[u8], out: &mut dyn Sink) -> Result<bool, ()> {
 }
 
 fn put_help(out: &mut dyn Sink) {
-    out.write(TEE_HELP_USAGE);
-    puts(out, "Copy standard input to each FILE, and also to standard output.\n\n  -a, --append              append to the given FILEs, do not overwrite\n  -i, --ignore-interrupts   ignore interrupt signals\n  -p                        diagnose errors writing to non pipes\n      --output-error[=MODE]   set behavior on write error.  See MODE below\n      --help     display this help and exit\n      --version  output version information and exit\n\nMODE determines behavior with write errors on the outputs:\n  'warn'         diagnose errors writing to any output\n  'warn-nopipe'  diagnose errors writing to any output not a pipe\n  'exit'         exit on error writing to any output\n  'exit-nopipe'  exit on error writing to any output not a pipe\nThe default MODE for the -p option is 'warn-nopipe'.\n");
+    puts(out, TEE_HELP);
 }
 const CHUNK: usize = 4096;
 
@@ -113,23 +119,47 @@ impl OutFile {
     }
 }
 
+fn diagnostic(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "tee: ");
+    super::cut::put_filename(out, name);
+    puts(out, ": ");
+    puts(out, msg);
+    puts(out, "\n");
+}
+
+fn open_parent_error(ap: &str) -> &'static str {
+    let b = ap.as_bytes();
+    let mut slash = b.len();
+    while slash > 0 && b[slash - 1] != b'/' {
+        slash -= 1;
+    }
+    let par = if slash <= 1 { "/" } else { &ap[..slash - 1] };
+    match fs::stat(par) {
+        Some(st) if st.mode == fs::MODE_DIR => "Permission denied",
+        Some(_) => "Not a directory",
+        None => "No such file or directory",
+    }
+}
+
 /* Open every operand before reading the first byte, like GNU tee. If one
- * operand cannot be opened the diagnostic names it; the others are still
- * usable and the command ends with status 1. */
+ * operand cannot be opened the diagnostic names it with GNU quotef() rules;
+ * the others are still usable and the command ends with status 1. */
 fn tee_open(shell: &mut Shell, arg: &[u8], append: bool, out: &mut dyn Sink,
             slot: &mut OutFile) -> bool {
+    if arg.is_empty() {
+        diagnostic(out, arg, "No such file or directory");
+        return false;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(arg, &mut abs);
     if n == 0 {
-        puts(out, "tee: bad path\n");
+        diagnostic(out, arg, "No such file or directory");
         return false;
     }
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         Some(st) if st.mode == fs::MODE_DIR => {
-            puts(out, "tee: ");
-            putb(out, arg);
-            puts(out, ": is a directory\n");
+            diagnostic(out, arg, "Is a directory");
             return false;
         }
         None => {
@@ -146,15 +176,13 @@ fn tee_open(shell: &mut Shell, arg: &[u8], append: bool, out: &mut dyn Sink,
     let fd = match fs::openat(fs::AT_FDCWD, ap, flags) {
         Ok(fd) => fd,
         Err(_) => {
-            puts(out, "tee: ");
-            putb(out, arg);
-            puts(out, ": cannot open\n");
+            diagnostic(out, arg, open_parent_error(ap));
             return false;
         }
     };
-    if n <= slot.path.len() {
-        slot.path[..n].copy_from_slice(&abs[..n]);
-        slot.plen = n;
+    if arg.len() <= slot.path.len() {
+        slot.path[..arg.len()].copy_from_slice(arg);
+        slot.plen = arg.len();
     }
     slot.fd = Some(fd);
     true
@@ -199,16 +227,36 @@ pub(super) fn cmd_tee(
                 Some(k) => Some(&body[k + 1..]),
                 None => None,
             };
-            let canon = match resolve_long(name) {
-                Some(c) => c,
-                None => {
+            let mut hits: [&'static [u8]; 5] = [b""; 5];
+            let mut nhits = 0usize;
+            for cand in LONG_OPTS.iter() {
+                if cand.starts_with(name) {
+                    hits[nhits] = cand;
+                    nhits += 1;
+                }
+            }
+            if nhits != 1 {
+                if nhits > 1 {
+                    puts(out, "tee: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities:");
+                    let mut k = 0usize;
+                    while k < nhits {
+                        puts(out, " '--");
+                        putb(out, hits[k]);
+                        puts(out, "'");
+                        k += 1;
+                    }
+                    puts(out, "\n");
+                } else {
                     puts(out, "tee: unrecognized option '");
                     putb(out, a);
                     puts(out, "'\n");
-                    out.write(TEE_TRY);
-                    return 1;
                 }
-            };
+                out.write(TEE_TRY);
+                return 1;
+            }
+            let canon = hits[0];
             if canon == b"help" {
                 if eq.is_some() {
                     puts(out, "tee: option '--help' doesn't allow an argument\n");
@@ -255,7 +303,8 @@ pub(super) fn cmd_tee(
             while j < a.len() {
                 match a[j] {
                     b'a' => append = true,
-                    b'i' | b'p' => {}
+                    b'i' => {}
+                    b'p' => exit_on_error = false,
                     ch => {
                         puts(out, "tee: invalid option -- '");
                         out.write(&[ch]);
@@ -308,9 +357,7 @@ pub(super) fn cmd_tee(
         while w < nfiles {
             if let Some(fd) = slots[w].fd {
                 if !fs::write_all(fd, data) {
-                    puts(out, "tee: ");
-                    putb(out, &slots[w].path[..slots[w].plen]);
-                    puts(out, ": write error\n");
+                    diagnostic(out, &slots[w].path[..slots[w].plen], "write error");
                     status = 1;
                     slots[w].close();
                     if exit_on_error {

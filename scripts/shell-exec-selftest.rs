@@ -1439,6 +1439,7 @@ fn main() {
     test_shell_posix_649_shuf_gnu_parity(&mut h);
     test_shell_posix_650_fmt_gnu_parity(&mut h);
     test_shell_posix_651_uniq_gnu_parity(&mut h);
+    test_shell_posix_652_tee_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7074,12 +7075,12 @@ fn test_shell_posix_494(h: &mut Harness) {
     h.expect("tee.dashdash_badopt", "cd /; printf 'v\\n' | tee -- -q > /dev/null; cat /-q", 0, "v\n");
 
     /* Bad operands are reported, the remaining streams still get the data. */
-    h.expect("tee.missing_dir", "printf 'e\\n' | tee /nodir/f /t16", 1, "tee: /nodir/f: cannot open\ne\n");
+    h.expect("tee.missing_dir", "printf 'e\\n' | tee /nodir/f /t16", 1, "tee: /nodir/f: No such file or directory\ne\n");
     h.expect("tee.missing_file_created", "cat /t16", 0, "e\n");
-    h.expect("tee.directory", "printf 'e\\n' | tee / /t17", 1, "tee: /: is a directory\ne\n");
+    h.expect("tee.directory", "printf 'e\\n' | tee / /t17", 1, "tee: /: Is a directory\ne\n");
 h.expect("tee.directory_file", "cat /t17", 0, "e\n");
     h.expect("tee.multi_error", "printf 'w\\n' | tee /nodir494/a /t18 /nodir494/b", 1,
-             "tee: /nodir494/a: cannot open\ntee: /nodir494/b: cannot open\nw\n");
+             "tee: /nodir494/a: No such file or directory\ntee: /nodir494/b: No such file or directory\nw\n");
     h.expect("tee.multi_error_file", "cat /t18", 0, "w\n");
 
     /* Option errors. */
@@ -7093,15 +7094,15 @@ h.expect("tee.directory_file", "cat /t17", 0, "e\n");
     h.expect("tee.long_prefix_out", "printf 'o\\n' | tee --out=warn /t571o; cat /t571o", 0, "o\no\n");
     h.expect("tee.long_prefix_app", "printf 'p\\n' > /t571p; printf 'q\\n' | tee --app /t571p", 0, "q\n");
     h.expect("tee.long_prefix_ig", "printf 'i\\n' | tee --ig /t571i; cat /t571i", 0, "i\ni\n");
-    h.expect("tee.exit_missing", "printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: cannot open\n");
-    h.expect("tee.exit_data", "printf 'old\\n' > /t571ok; printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.exit_missing", "printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: No such file or directory\n");
+    h.expect("tee.exit_data", "printf 'old\\n' > /t571ok; printf 'x\\n' | tee --output-error=exit /nodir571/f /t571ok", 1, "tee: /nodir571/f: No such file or directory\n");
     h.expect("tee.exit_file_untouched", "cat /t571ok", 0, "old\n");
-    h.expect("tee.exit_preopen_trunc", "printf 'old\\n' > /t571a; printf 'x\\n' | tee --output-error=exit /t571a /nodir571/f", 1, "tee: /nodir571/f: cannot open\n");
+    h.expect("tee.exit_preopen_trunc", "printf 'old\\n' > /t571a; printf 'x\\n' | tee --output-error=exit /t571a /nodir571/f", 1, "tee: /nodir571/f: No such file or directory\n");
     h.expect("tee.exit_preopen_empty", "wc -c < /t571a", 0, "0\n");
-    h.expect("tee.exit_nopipe", "printf 'x\\n' | tee --output-error=exit-nopipe /nodir571/f", 1, "tee: /nodir571/f: cannot open\n");
-    h.expect("tee.warn_continues", "printf 'x\\n' | tee --output-error=warn /nodir571/f /t571b", 1, "tee: /nodir571/f: cannot open\nx\n");
+    h.expect("tee.exit_nopipe", "printf 'x\\n' | tee --output-error=exit-nopipe /nodir571/f", 1, "tee: /nodir571/f: No such file or directory\n");
+    h.expect("tee.warn_continues", "printf 'x\\n' | tee --output-error=warn /nodir571/f /t571b", 1, "tee: /nodir571/f: No such file or directory\nx\n");
     h.expect("tee.warn_file", "cat /t571b", 0, "x\n");
-    h.expect("tee.output_error_noeq_missing", "printf 'x\\n' | tee --output-error /nodir571/f /t571c", 1, "tee: /nodir571/f: cannot open\nx\n");
+    h.expect("tee.output_error_noeq_missing", "printf 'x\\n' | tee --output-error /nodir571/f /t571c", 1, "tee: /nodir571/f: No such file or directory\nx\n");
     h.expect("tee.output_error_exact_e", "printf 'x\\n' | tee --output-error=e /t571d", 1, "tee: ambiguous argument 'e' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
     h.expect("tee.help_arg", "tee --help=1", 1, "tee: option '--help' doesn't allow an argument\nTry 'tee --help' for more information.\n");
 
@@ -19306,3 +19307,87 @@ fn test_shell_posix_651_uniq_gnu_parity(h: &mut Harness) {
     h.sh = Shell::new(0);
 }
 
+fn test_shell_posix_652_tee_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* tee: GNU 8.32 full help, declaration-order long-option ambiguity,
+     * quotef diagnostics for open errors, output-error argument quoting,
+     * -p ordering and GNU file diagnostic wording. */
+    h.expect_out("tee652.help_md5", "tee --help | md5sum",
+        "40355a7f8f73b759c543864e76cb91fc  -\n");
+    h.expect_out("tee652.help_bytes", "tee --help | wc -c", "1234\n");
+    h.expect_out("tee652.help_tail", "tee --help | tail -1",
+        "or available locally via: info '(coreutils) tee invocation'\n");
+    h.expect_out("tee652.help_translation", "tee --help | grep 'translation bugs'",
+        "Report any translation bugs to <https://translationproject.org/team/>\n");
+    h.expect_out("tee652.help_abbrev_md5", "tee --h | md5sum",
+        "40355a7f8f73b759c543864e76cb91fc  -\n");
+    h.expect("tee652.version", "tee --version", 0, "tee (Novus OS nsh) 1.0\n");
+    h.expect("tee652.ambiguous_empty", "tee --=x", 1,
+        "tee: option '--=x' is ambiguous; possibilities: '--append' '--ignore-interrupts' '--output-error' '--help' '--version'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.ambiguous_empty_eq", "tee --=", 1,
+        "tee: option '--=' is ambiguous; possibilities: '--append' '--ignore-interrupts' '--output-error' '--help' '--version'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.unknown", "tee --bogus", 1,
+        "tee: unrecognized option '--bogus'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.unknown_eq", "tee --bogus=1", 1,
+        "tee: unrecognized option '--bogus=1'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.append_arg", "tee --append=1", 1,
+        "tee: option '--append' doesn't allow an argument\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.ignore_arg", "tee --ignore-interrupts=1", 1,
+        "tee: option '--ignore-interrupts' doesn't allow an argument\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.help_arg", "tee --help=1", 1,
+        "tee: option '--help' doesn't allow an argument\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_invalid", "printf x | tee --output-error=bogus", 1,
+        "tee: invalid argument 'bogus' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_invalid_quote", "printf x | tee --output-error=\"a'b\"", 1,
+        "tee: invalid argument 'a\\'b' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_invalid_tab", "printf x | tee --output-error=$'a\\tb'", 1,
+        "tee: invalid argument 'a\\tb' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_ambig_w", "printf x | tee --output-error=w", 1,
+        "tee: ambiguous argument 'w' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_ambig_e", "printf x | tee --output-error=e", 1,
+        "tee: ambiguous argument 'e' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_ambig_empty", "printf x | tee --output-error=", 1,
+        "tee: ambiguous argument '' for '--output-error'\nValid arguments are:\n  - 'warn'\n  - 'warn-nopipe'\n  - 'exit'\n  - 'exit-nopipe'\nTry 'tee --help' for more information.\n");
+    h.expect("tee652.out_prefix_warn", "printf x | tee --out=warn", 0, "x");
+    h.expect("tee652.out_prefix_noarg", "printf x | tee --output-error", 0, "x");
+    h.expect_out("tee652.missing_parent", "mkdir -p /tmp/t652; cd /tmp/t652; printf x | tee /nodir/f in; echo rc=$?; cat in",
+        "tee: /nodir/f: No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.dir_operand", "mkdir -p /tmp/t652/d; cd /tmp/t652; printf x | tee d in; echo rc=$?; cat in",
+        "tee: d: Is a directory\nxrc=1\nx");
+    h.expect_out("tee652.empty_operand", "mkdir -p /tmp/t652; cd /tmp/t652; printf x | tee '' in; echo rc=$?; cat in",
+        "tee: '': No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.space_dir", "mkdir -p '/tmp/t652/a b'; cd /tmp/t652; printf x | tee 'a b' in; echo rc=$?; cat in",
+        "tee: 'a b': Is a directory\nxrc=1\nx");
+    h.expect_out("tee652.apos_dir", "mkdir -p \"/tmp/t652/a'b\"; cd /tmp/t652; printf x | tee \"/tmp/t652/a'b\" in; echo rc=$?; cat in",
+        "tee: \"/tmp/t652/a'b\": Is a directory\nxrc=1\nx");
+    h.expect_out("tee652.backslash_missing", "mkdir -p /tmp/t652; cd /tmp/t652; printf x | tee 'a\\b/x' in; echo rc=$?; cat in",
+        "tee: 'a\\b/x': No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.tab_dir", "mkdir -p /tmp/t652/$'a\\tb'; cd /tmp/t652; printf x | tee $'a\\tb' in; echo rc=$?; cat in",
+        "tee: 'a'$'\\t''b': Is a directory\nxrc=1\nx");
+    h.expect_out("tee652.notdir_parent", "mkdir -p /tmp/t652; cd /tmp/t652; printf x > in; printf y | tee in/x in; echo rc=$?; cat in",
+        "tee: in/x: Not a directory\nyrc=1\ny");
+    h.expect_out("tee652.multi_error", "mkdir -p /tmp/t652; cd /tmp/t652; printf w | tee /nodir/a t18 /nodir/b; echo rc=$?; cat t18",
+        "tee: /nodir/a: No such file or directory\ntee: /nodir/b: No such file or directory\nwrc=1\nw");
+    h.expect_out("tee652.warn_continue", "mkdir -p /tmp/t652; cd /tmp/t652; printf x | tee --output-error=warn /nodir/f f; echo rc=$?; cat f",
+        "tee: /nodir/f: No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.exit_missing", "mkdir -p /tmp/t652; cd /tmp/t652; printf x | tee --output-error=exit /nodir/f f; echo rc=$?",
+        "tee: /nodir/f: No such file or directory\nrc=1\n");
+    h.expect_out("tee652.exit_truncates_prior", "mkdir -p /tmp/t652; cd /tmp/t652; printf old > in; printf x | tee --output-error=exit in /nodir/f >/dev/null; echo rc=$?; wc -c < in",
+        "rc=1\n0\n");
+    h.expect_out("tee652.p_resets_exit", "mkdir -p /tmp/t652/p1; cd /tmp/t652/p1; printf x | tee --output-error=exit -p /nodir/f f; echo rc=$?; cat f",
+        "tee: /nodir/f: No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.exit_nopipe_p_resets", "mkdir -p /tmp/t652/p2; cd /tmp/t652/p2; printf x | tee --output-error=exit-nopipe -p /nodir/f f; echo rc=$?; cat f",
+        "tee: /nodir/f: No such file or directory\nxrc=1\nx");
+    h.expect_out("tee652.p_then_exit", "mkdir -p /tmp/t652/p3; cd /tmp/t652/p3; printf x | tee -p --output-error=exit /nodir/f f; echo rc=$?",
+        "tee: /nodir/f: No such file or directory\nrc=1\n");
+    h.expect_out("tee652.append_abbrev", "mkdir -p /tmp/t652/a1; cd /tmp/t652/a1; printf a > f; printf b | tee --app f; echo rc=$?; cat f",
+        "brc=0\nab");
+    h.expect_out("tee652.dash_file", "mkdir -p /tmp/t652/d1; cd /tmp/t652/d1; printf u | tee - >/dev/null; echo rc=$?; cat ./-",
+        "rc=0\nu");
+    h.expect_out("tee652.dashdash_badopt_file", "mkdir -p /tmp/t652/d2; cd /tmp/t652/d2; printf v | tee -- -q >/dev/null; echo rc=$?; cat ./-q",
+        "rc=0\nv");
+    h.expect_out("tee652.options_after", "mkdir -p /tmp/t652/o1; cd /tmp/t652/o1; printf a > f; printf b | tee f -a >/dev/null; echo rc=$?; cat f",
+        "rc=0\nab");
+    h.sh = Shell::new(0);
+}
