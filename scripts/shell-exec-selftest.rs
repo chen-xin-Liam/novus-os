@@ -1442,6 +1442,7 @@ fn main() {
     test_shell_posix_652_tee_gnu_parity(&mut h);
     test_shell_posix_653_tac_gnu_parity(&mut h);
     test_shell_posix_654_cmp_gnu_parity(&mut h);
+    test_shell_posix_655_join_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -19692,5 +19693,255 @@ fn test_shell_posix_654_cmp_gnu_parity(h: &mut Harness) {
         "f g differ: byte 3, line 1 is 143 c 144 d\nrc=1\n");
     h.expect_out("cmp654.dashdash_operand", "cd /tmp/t654; cmp -- -s f; echo rc=$?",
         "cmp: EOF on -s after byte 1, in line 1\nrc=1\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_655_join_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    /* join: GNU coreutils 8.32 full help footer and long-option declaration
+     * order, strtoumax field numbers (whitespace/plus/overflow), repeated
+     * -1/-2 conflict, -o auto mixed with explicit specs, quote()/quotef()/
+     * quoteaf() diagnostics, empty/literal-tilde/parent paths. */
+    h.expect_out("join655.setup",
+        "mkdir -p /tmp/j655/d '/tmp/j655/~'; cd /tmp/j655; printf 'a 1\\nb 2\\n' > j1; printf 'a x\\nb y\\nd z\\n' > j2; printf 'a 1\\n' > u; printf 'a x\\n' > v; printf 'a 9\\n' > '/tmp/j655/~/x'; printf 'x' > reg; printf 'b 2\\nc 3\\n' > k1; printf 'x 2\\ny 3\\n' > k2; echo ok",
+        "ok\n");
+    h.expect_out("join655.help_md5",
+        "join --help | md5sum",
+        "4fca002c6d5087eb1e9baff57b61f69b  -\n");
+    h.expect_out("join655.help_bytes",
+        "join --help | wc -c",
+        "2436\n");
+    h.expect_out("join655.help_tail",
+        "join --help | tail -n 1",
+        "or available locally via: info '(coreutils) join invocation'\n");
+    h.expect_out("join655.help_trans",
+        "join --help | grep 'Report any translation bugs'",
+        "Report any translation bugs to <https://translationproject.org/team/>\n");
+    h.expect_out("join655.help_abbrev",
+        "join --hel | md5sum",
+        "4fca002c6d5087eb1e9baff57b61f69b  -\n");
+    h.expect_out("join655.help_after_operand",
+        "cd /tmp/j655; join j1 j2 --help | md5sum",
+        "4fca002c6d5087eb1e9baff57b61f69b  -\n");
+    h.expect_out("join655.ambig_h",
+        "join --h j1 j2; echo rc=$?",
+        "join: option '--h' is ambiguous; possibilities: '--header' '--help'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.ambig_he_eq",
+        "join --he=1 j1 j2; echo rc=$?",
+        "join: option '--he=1' is ambiguous; possibilities: '--header' '--help'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.ambig_empty_eq",
+        "join --= j1 j2; echo rc=$?",
+        "join: option '--=' is ambiguous; possibilities: '--ignore-case' '--check-order' '--nocheck-order' '--zero-terminated' '--header' '--help' '--version'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.ambig_empty_x",
+        "join --=x j1 j2; echo rc=$?",
+        "join: option '--=x' is ambiguous; possibilities: '--ignore-case' '--check-order' '--nocheck-order' '--zero-terminated' '--header' '--help' '--version'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.version_abbrev",
+        "join --v; echo rc=$?",
+        "join (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("join655.version_full",
+        "join --version; echo rc=$?",
+        "join (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("join655.field_plus",
+        "cd /tmp/j655; join -j +1 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_space",
+        "cd /tmp/j655; join -j ' 1' j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_tab",
+        "cd /tmp/j655; join -j $'\\t1' j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_nl_plus",
+        "cd /tmp/j655; join -j $'\\n+1' j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_zeros",
+        "cd /tmp/j655; join -j 0001 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_plus_zeros",
+        "cd /tmp/j655; join -j +0001 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.field_neg1",
+        "cd /tmp/j655; join -j -1 j1 j2; echo rc=$?",
+        "join: invalid field number: '-1'\nrc=1\n");
+    h.expect_out("join655.field_neg0",
+        "cd /tmp/j655; join -j -0 j1 j2; echo rc=$?",
+        "join: invalid field number: '-0'\nrc=1\n");
+    h.expect_out("join655.field_plusplus",
+        "cd /tmp/j655; join -j ++1 j1 j2; echo rc=$?",
+        "join: invalid field number: '++1'\nrc=1\n");
+    h.expect_out("join655.field_trailing_space",
+        "cd /tmp/j655; join -j '1 ' j1 j2; echo rc=$?",
+        "join: invalid field number: '1 '\nrc=1\n");
+    h.expect_out("join655.field_hex",
+        "cd /tmp/j655; join -j 0x1 j1 j2; echo rc=$?",
+        "join: invalid field number: '0x1'\nrc=1\n");
+    h.expect_out("join655.field_empty",
+        "cd /tmp/j655; join -j '' j1 j2; echo rc=$?",
+        "join: invalid field number: ''\nrc=1\n");
+    h.expect_out("join655.field_overflow",
+        "cd /tmp/j655; join -j 18446744073709551616 u v",
+        " a 1 a x\n");
+    h.expect_out("join655.field_overflow_1",
+        "cd /tmp/j655; join -1 99999999999999999999999999 u v; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("join655.o_field_plus",
+        "cd /tmp/j655; join -o 1.+2 u v",
+        "1\n");
+    h.expect_out("join655.o_field_overflow",
+        "cd /tmp/j655; join -o 1.18446744073709551616 u v",
+        "\n");
+    h.expect_out("join655.a_plus",
+        "cd /tmp/j655; join -a +1 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.a_space",
+        "cd /tmp/j655; join -a ' 1' j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.a_newline",
+        "cd /tmp/j655; join -a $'\\n1' j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.a_zeros",
+        "cd /tmp/j655; join -a 01 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.a_overflow",
+        "cd /tmp/j655; join -a 18446744073709551616 j1 j2; echo rc=$?",
+        "join: invalid field number: '18446744073709551616'\nrc=1\n");
+    h.expect_out("join655.v_plus2",
+        "cd /tmp/j655; join -v +2 j1 j2",
+        "d z\n");
+    h.expect_out("join655.v_space2",
+        "cd /tmp/j655; join -v ' 2' j1 j2",
+        "d z\n");
+    h.expect_out("join655.v_neg0",
+        "cd /tmp/j655; join -v -0 j1 j2; echo rc=$?",
+        "join: invalid field number: '-0'\nrc=1\n");
+    h.expect_out("join655.v_3",
+        "cd /tmp/j655; join -v 3 j1 j2; echo rc=$?",
+        "join: invalid field number: '3'\nrc=1\n");
+    h.expect_out("join655.dup_1_conflict",
+        "cd /tmp/j655; join -1 1 -1 2 j1 j2; echo rc=$?",
+        "join: incompatible join fields 1, 2\nrc=1\n");
+    h.expect_out("join655.dup_1_rev",
+        "cd /tmp/j655; join -1 2 -1 1 j1 j2; echo rc=$?",
+        "join: incompatible join fields 2, 1\nrc=1\n");
+    h.expect_out("join655.dup_1_same",
+        "cd /tmp/j655; join -1 1 -1 1 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.dup_2_conflict",
+        "cd /tmp/j655; join -2 1 -2 2 j1 j2; echo rc=$?",
+        "join: incompatible join fields 1, 2\nrc=1\n");
+    h.expect_out("join655.dup_2_same",
+        "cd /tmp/j655; join -2 1 -2 1 j1 j2",
+        "a 1 x\nb 2 y\n");
+    h.expect_out("join655.dup_1_j_ok",
+        "cd /tmp/j655; join -1 2 -j 2 k1 k2",
+        "2 b x\n3 c y\n");
+    h.expect_out("join655.dup_1_j_conflict",
+        "cd /tmp/j655; join -1 2 -j 2 -1 1 k1 k2; echo rc=$?",
+        "join: incompatible join fields 2, 1\nrc=1\n");
+    h.expect_out("join655.dup_2_j_conflict",
+        "cd /tmp/j655; join -2 1 -j 1 -2 2 k1 k2; echo rc=$?",
+        "join: incompatible join fields 1, 2\nrc=1\n");
+    h.expect_out("join655.auto_duplicate",
+        "cd /tmp/j655; join -o auto -o auto u v",
+        "a 1 x\n");
+    h.expect_out("join655.auto_after_spec",
+        "cd /tmp/j655; join -o 1.2 -o auto u v",
+        "1\n");
+    h.expect_out("join655.auto_before_spec",
+        "cd /tmp/j655; join -o auto -o 1.2 u v",
+        "1\n");
+    h.expect_out("join655.auto_other_field",
+        "cd /tmp/j655; join -o auto -o 2.2 u v",
+        "x\n");
+    h.expect_out("join655.auto_multi_last",
+        "cd /tmp/j655; join -o auto -o auto -o 2.2 u v",
+        "x\n");
+    h.expect_out("join655.auto_comma_mix",
+        "cd /tmp/j655; join -o auto,1.2 u v; echo rc=$?",
+        "join: invalid file number in field spec: 'auto'\nrc=1\n");
+    h.expect_out("join655.quote_field_nl",
+        "cd /tmp/j655; join -j $'a\\nb' u v; echo rc=$?",
+        "join: invalid field number: 'a\\nb'\nrc=1\n");
+    h.expect_out("join655.quote_field_tab",
+        "cd /tmp/j655; join -j $'a\\tb' u v; echo rc=$?",
+        "join: invalid field number: 'a\\tb'\nrc=1\n");
+    h.expect_out("join655.quote_field_apos",
+        "cd /tmp/j655; join -j \"a'b\" u v; echo rc=$?",
+        "join: invalid field number: 'a\\'b'\nrc=1\n");
+    h.expect_out("join655.quote_field_bs",
+        "cd /tmp/j655; join -j 'a\\b' u v; echo rc=$?",
+        "join: invalid field number: 'a\\\\b'\nrc=1\n");
+    h.expect_out("join655.quote_field_ctrl",
+        "cd /tmp/j655; join -j $'a\\001b' u v; echo rc=$?",
+        "join: invalid field number: 'a\\001b'\nrc=1\n");
+    h.expect_out("join655.quote_o_field",
+        "cd /tmp/j655; join -o $'1.xa\\nb' u v; echo rc=$?",
+        "join: invalid field number: 'xa\\nb'\nrc=1\n");
+    h.expect_out("join655.quote_o_file",
+        "cd /tmp/j655; join -o $'a\\nb' u v; echo rc=$?",
+        "join: invalid file number in field spec: 'a\\nb'\nrc=1\n");
+    h.expect_out("join655.quote_o_file_apos",
+        "cd /tmp/j655; join -o \"a'b\" u v; echo rc=$?",
+        "join: invalid file number in field spec: 'a\\'b'\nrc=1\n");
+    h.expect_out("join655.quote_missing_after_nl",
+        "cd /tmp/j655; join $'a\\nb'; echo rc=$?",
+        "join: missing operand after 'a\\nb'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_missing_after_apos",
+        "cd /tmp/j655; join \"a'b\"; echo rc=$?",
+        "join: missing operand after 'a\\'b'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_missing_after_empty",
+        "cd /tmp/j655; join ''; echo rc=$?",
+        "join: missing operand after ''\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_missing_after_bs",
+        "cd /tmp/j655; join 'a\\b'; echo rc=$?",
+        "join: missing operand after 'a\\\\b'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_extra_safe",
+        "cd /tmp/j655; join u v x; echo rc=$?",
+        "join: extra operand 'x'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_extra_nl",
+        "cd /tmp/j655; join u v $'a\\nb'; echo rc=$?",
+        "join: extra operand 'a'$'\\n''b'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_extra_apos",
+        "cd /tmp/j655; join u v \"a'b\"; echo rc=$?",
+        "join: extra operand \"a'b\"\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_extra_bs",
+        "cd /tmp/j655; join u v 'a\\b'; echo rc=$?",
+        "join: extra operand 'a\\b'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_extra_ctrl",
+        "cd /tmp/j655; join u v $'a\\001b'; echo rc=$?",
+        "join: extra operand 'a'$'\\001''b'\nTry 'join --help' for more information.\nrc=1\n");
+    h.expect_out("join655.quote_file_nl",
+        "cd /tmp/j655; join $'a\\nb' j1; echo rc=$?",
+        "join: 'a'$'\\n''b': No such file or directory\nrc=1\n");
+    h.expect_out("join655.quote_file_tab",
+        "cd /tmp/j655; join $'a\\tb' j1; echo rc=$?",
+        "join: 'a'$'\\t''b': No such file or directory\nrc=1\n");
+    h.expect_out("join655.quote_file_apos",
+        "cd /tmp/j655; join \"a'b\" j1; echo rc=$?",
+        "join: \"a'b\": No such file or directory\nrc=1\n");
+    h.expect_out("join655.quote_file_bs",
+        "cd /tmp/j655; join 'a\\b' j1; echo rc=$?",
+        "join: 'a\\b': No such file or directory\nrc=1\n");
+    h.expect_out("join655.quote_file_ctrl",
+        "cd /tmp/j655; join $'a\\001b' j1; echo rc=$?",
+        "join: 'a'$'\\001''b': No such file or directory\nrc=1\n");
+    h.expect_out("join655.quote_file_empty",
+        "cd /tmp/j655; join '' j1; echo rc=$?",
+        "join: '': No such file or directory\nrc=1\n");
+    h.expect_out("join655.parent_regular",
+        "cd /tmp/j655; join reg/child j1; echo rc=$?",
+        "join: reg/child: Not a directory\nrc=1\n");
+    h.expect_out("join655.parent_missing",
+        "cd /tmp/j655; join nodir/child j1; echo rc=$?",
+        "join: nodir/child: No such file or directory\nrc=1\n");
+    h.expect_out("join655.directory",
+        "cd /tmp/j655; join d j1; echo rc=$?",
+        "join: read error: Is a directory\nrc=1\n");
+    h.expect_out("join655.tilde_existing",
+        "cd /tmp/j655; join '~/x' u",
+        "a 9 1\n");
+    h.expect_out("join655.tilde_missing",
+        "cd /tmp/j655; join '~/missing' u; echo rc=$?",
+        "join: '~/missing': No such file or directory\nrc=1\n");
     h.sh = Shell::new(0);
 }

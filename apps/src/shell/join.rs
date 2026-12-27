@@ -55,10 +55,15 @@ or use \"join -t ''\" if 'sort' has no options.
 Note, comparisons honor the rules specified by 'LC_COLLATE'.
 If the input is not sorted and some lines cannot be joined, a
 warning message will be given.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/join>
+or available locally via: info '(coreutils) join invocation'
 ";
 const JOIN_LONG_OPTS: [&[u8]; 7] = [
-    b"ignore-case", b"header", b"check-order", b"nocheck-order",
-    b"zero-terminated", b"help", b"version",
+    b"ignore-case", b"check-order", b"nocheck-order", b"zero-terminated",
+    b"header", b"help", b"version",
 ];
 const DATA_MAX: usize = 96 * 1024;
 const MAX_LINES: usize = 2048;
@@ -278,21 +283,39 @@ fn long_no_arg(out: &mut dyn Sink, name: &[u8]) {
 }
 
 fn invalid_field_num(out: &mut dyn Sink, arg: &[u8]) {
-    puts(out, "join: invalid field number: '");
-    putb(out, arg);
-    puts(out, "'\n");
+    puts(out, "join: invalid field number: ");
+    put_quoted(out, arg);
+    puts(out, "\n");
 }
 
 fn parse_field_num(arg: &[u8]) -> Option<usize> {
-    if arg.is_empty() {
+    let mut i = 0usize;
+    while i < arg.len() && matches!(arg[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    if i < arg.len() && arg[i] == b'+' {
+        i += 1;
+    }
+    if i >= arg.len() {
         return None;
     }
     let mut v: usize = 0;
-    for &b in arg {
+    let mut overflow = false;
+    while i < arg.len() {
+        let b = arg[i];
         if !b.is_ascii_digit() {
             return None;
         }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        if !overflow {
+            match v.checked_mul(10).and_then(|x| x.checked_add((b - b'0') as usize)) {
+                Some(x) => v = x,
+                None => {
+                    overflow = true;
+                    v = usize::MAX;
+                }
+            }
+        }
+        i += 1;
     }
     if v == 0 {
         None
@@ -335,13 +358,13 @@ fn parse_spec_token(tok: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
     match dot {
         None => {
             if !tok.is_empty() && (tok[0] == b'1' || tok[0] == b'2') {
-                puts(out, "join: invalid field specifier: '");
-                putb(out, tok);
-                puts(out, "'\n");
+                puts(out, "join: invalid field specifier: ");
+                put_quoted(out, tok);
+                puts(out, "\n");
             } else {
-                puts(out, "join: invalid file number in field spec: '");
-                putb(out, tok);
-                puts(out, "'\n");
+                puts(out, "join: invalid file number in field spec: ");
+                put_quoted(out, tok);
+                puts(out, "\n");
             }
             false
         }
@@ -353,9 +376,9 @@ fn parse_spec_token(tok: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
             } else if file == b"2" {
                 Kind::F2
             } else {
-                puts(out, "join: invalid file number in field spec: '");
-                putb(out, tok);
-                puts(out, "'\n");
+                puts(out, "join: invalid file number in field spec: ");
+                put_quoted(out, tok);
+                puts(out, "\n");
                 return false;
             };
             let n = match parse_field_num(fld) {
@@ -372,16 +395,10 @@ fn parse_spec_token(tok: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
 
 fn parse_format_arg(arg: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
     if arg == b"auto" {
-        if p.nspecs > 0 || p.auto_fmt {
-            puts(out, "join: invalid file number in field spec: 'auto'\n");
-            return false;
-        }
+        /* GNU accepts mixing -o auto with explicit field lists: any explicit
+         * specs take precedence, and auto only applies when none were given. */
         p.auto_fmt = true;
         return true;
-    }
-    if p.auto_fmt {
-        puts(out, "join: invalid file number in field spec: 'auto'\n");
-        return false;
     }
     let mut i = 0usize;
     loop {
@@ -514,13 +531,13 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             if which == 0 {
                 p.ignore_case = true;
             } else if which == 1 {
-                p.header = true;
-            } else if which == 2 {
                 p.order = OrderMode::Always;
-            } else if which == 3 {
+            } else if which == 2 {
                 p.order = OrderMode::Never;
-            } else {
+            } else if which == 3 {
                 p.term = 0;
+            } else {
+                p.header = true;
             }
             continue;
         }
@@ -603,24 +620,42 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
                                 p.j_set = true;
                                 p.j_value = n;
                             } else if c == b'1' {
-                                if p.j_set && p.j_value != n {
-                                    puts(out, "join: incompatible join fields ");
-                                    write_usize(out, p.j_value);
-                                    puts(out, ", ");
-                                    write_usize(out, n);
-                                    puts(out, "\n");
-                                    return None;
+                                let prev = if p.j_set {
+                                    Some(p.j_value)
+                                } else if p.e1 {
+                                    Some(p.join1)
+                                } else {
+                                    None
+                                };
+                                if let Some(old) = prev {
+                                    if old != n {
+                                        puts(out, "join: incompatible join fields ");
+                                        write_usize(out, old);
+                                        puts(out, ", ");
+                                        write_usize(out, n);
+                                        puts(out, "\n");
+                                        return None;
+                                    }
                                 }
                                 p.join1 = n;
                                 p.e1 = true;
                             } else {
-                                if p.j_set && p.j_value != n {
-                                    puts(out, "join: incompatible join fields ");
-                                    write_usize(out, p.j_value);
-                                    puts(out, ", ");
-                                    write_usize(out, n);
-                                    puts(out, "\n");
-                                    return None;
+                                let prev = if p.j_set {
+                                    Some(p.j_value)
+                                } else if p.e2 {
+                                    Some(p.join2)
+                                } else {
+                                    None
+                                };
+                                if let Some(old) = prev {
+                                    if old != n {
+                                        puts(out, "join: incompatible join fields ");
+                                        write_usize(out, old);
+                                        puts(out, ", ");
+                                        write_usize(out, n);
+                                        puts(out, "\n");
+                                        return None;
+                                    }
                                 }
                                 p.join2 = n;
                                 p.e2 = true;
@@ -672,16 +707,16 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
         return None;
     }
     if p.nops == 1 {
-        puts(out, "join: missing operand after '");
-        putb(out, cmd.argv[ops[0]]);
-        puts(out, "'\n");
+        puts(out, "join: missing operand after ");
+        put_quoted(out, cmd.argv[ops[0]]);
+        puts(out, "\n");
         try_help(out);
         return None;
     }
     if p.nops > 2 {
-        puts(out, "join: extra operand '");
-        putb(out, cmd.argv[ops[2]]);
-        puts(out, "'\n");
+        puts(out, "join: extra operand ");
+        super::cut::put_filename_always(out, cmd.argv[ops[2]]);
+        puts(out, "\n");
         try_help(out);
         return None;
     }
@@ -817,6 +852,47 @@ fn field_count(line: &[u8], tab: Option<u8>, nl_blank: bool) -> usize {
 
 /* ---- loading ----------------------------------------------------------- */
 
+fn file_diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
+    puts(out, "join: ");
+    super::cut::put_filename(out, name);
+    puts(out, ": ");
+    puts(out, msg);
+    puts(out, "\n");
+}
+
+fn abs_join_path(shell: &Shell, name: &[u8], out: &mut [u8]) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    /* GNU join gets argv after shell tilde expansion, so a quoted leading
+       "~" is a literal relative path component. */
+    if name[0] == b'~' {
+        if name.len() + 2 > out.len() || name.len() + 2 > PATH_MAX {
+            return 0;
+        }
+        let mut tmp = [0u8; PATH_MAX];
+        tmp[0] = b'.';
+        tmp[1] = b'/';
+        tmp[2..2 + name.len()].copy_from_slice(name);
+        return shell.abs_path(&tmp[..2 + name.len()], out);
+    }
+    shell.abs_path(name, out)
+}
+
+fn open_parent_error(ap: &str) -> &'static str {
+    let b = ap.as_bytes();
+    let mut slash = b.len();
+    while slash > 0 && b[slash - 1] != b'/' {
+        slash -= 1;
+    }
+    let par = if slash <= 1 { "/" } else { &ap[..slash - 1] };
+    match fs::stat(par) {
+        Some(st) if st.mode == fs::MODE_DIR => "No such file or directory",
+        Some(_) => "Not a directory",
+        None => "No such file or directory",
+    }
+}
+
 fn load_file(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -827,23 +903,23 @@ fn load_file(
     out: &mut dyn Sink,
 ) -> Result<usize, ()> {
     let name = cmd.argv[op];
+    if name.is_empty() {
+        file_diag(out, name, "No such file or directory");
+        return Err(());
+    }
     let mut fd: Option<u64> = None;
     let from_stdin = name == b"-";
     if !from_stdin {
         let mut abs = [0u8; PATH_MAX];
-        let an = shell.abs_path(name, &mut abs);
+        let an = abs_join_path(shell, name, &mut abs);
         if an == 0 {
-            puts(out, "join: ");
-            putb(out, name);
-            puts(out, ": Invalid argument\n");
+            file_diag(out, name, "File name too long");
             return Err(());
         }
         let ap = to_str(&abs[..an]);
         match fs::stat(ap) {
             None => {
-                puts(out, "join: ");
-                putb(out, name);
-                puts(out, ": No such file or directory\n");
+                file_diag(out, name, open_parent_error(ap));
                 return Err(());
             }
             Some(v) if v.mode == fs::MODE_DIR => {
@@ -855,9 +931,7 @@ fn load_file(
         match fs::open(ap, false) {
             Some(d) => fd = Some(d),
             None => {
-                puts(out, "join: ");
-                putb(out, name);
-                puts(out, ": Permission denied\n");
+                file_diag(out, name, "Permission denied");
                 return Err(());
             }
         }
@@ -1226,8 +1300,13 @@ pub(super) fn cmd_join(
         Err(()) => return 1,
     };
     if plan.auto_fmt {
-        if !build_auto(&mut plan, n1, n2, out) {
-            return 1;
+        if plan.nspecs == 0 {
+            if !build_auto(&mut plan, n1, n2, out) {
+                return 1;
+            }
+        } else {
+            /* Explicit -o fields override -o auto, matching GNU. */
+            plan.auto_fmt = false;
         }
     }
 
