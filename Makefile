@@ -66,7 +66,8 @@ ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
-          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary,$(MAKECMDGOALS)),)
+          precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
+          arm64-efi check-portability,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -907,6 +908,24 @@ run-testapp: iso-testapp
 # Remove all build artifacts.
 clean:
 	rm -rf build out esp
+
+# ---------------------------------------------------------------------------
+# ARM64 port baseline
+# ---------------------------------------------------------------------------
+# The ARM64 port is a work in progress: the UEFI surface and the portable
+# driver/UI subset already build for AArch64, while the kernel core is still
+# x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' produces the ARM64
+# UEFI application and 'check-portability' guards the portable subset.
+ARM64_OUT := build/arm64
+
+.PHONY: arm64-efi check-portability
+
+arm64-efi:
+	@mkdir -p $(ARM64_OUT)
+	bash scripts/arm64-portability.sh
+
+check-portability:
+	bash scripts/arm64-portability.sh
 
 # ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)
