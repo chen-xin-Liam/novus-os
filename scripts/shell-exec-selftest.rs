@@ -1431,6 +1431,7 @@ fn main() {
     test_shell_posix_641_grep_diagnostics_regex(&mut h);
     test_shell_posix_642_cut_gnu_parity(&mut h);
     test_shell_posix_643_seq_gnu_parity(&mut h);
+    test_shell_posix_644_comm_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7195,9 +7196,9 @@ fn test_shell_posix_495(h: &mut Harness) {
     h.expect("comm.help_prefix", "comm --h | head -n 1", 0, "Usage: comm [OPTION]... FILE1 FILE2\n");
     h.expect("comm.help_arg", "comm --help=1", 1, "comm: option '--help' doesn't allow an argument\nTry 'comm --help' for more information.\n");
     h.expect("comm.version", "comm --version", 0, "comm (Novus OS nsh) 1.0\n");
-    h.expect("comm.nofile", "comm /nope495 /m2", 1, "comm: /nope495: no such file\n");
-    h.expect("comm.directory", "comm / /m2", 1, "comm: /: is a directory\n");
-    h.expect("comm.second_nofile", "comm /m1 /nope495", 1, "comm: /nope495: no such file\n");
+    h.expect("comm.nofile", "comm /nope495 /m2", 1, "comm: /nope495: No such file or directory\n");
+    h.expect("comm.directory", "comm / /m2", 1, "comm: /: Is a directory\n");
+    h.expect("comm.second_nofile", "comm /m1 /nope495", 1, "comm: /nope495: No such file or directory\n");
 
     h.sh = Shell::new(0);
 }
@@ -18768,3 +18769,33 @@ fn test_shell_posix_643_seq_gnu_parity(h: &mut Harness) {
     h.sh = Shell::new(0);
 }
 
+/// Batch 644: GNU coreutils 8.32 `comm --output-delimiter` arbitrary length,
+/// full help page and errno diagnostics.
+fn test_shell_posix_644_comm_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("comm644.setup", "mkdir -p /tmp/t644; cd /tmp/t644; printf 'a\\nb\\nc\\n' > m1; printf 'b\\nc\\nd\\n' > m2", 0, "");
+    h.expect("comm644.help_bytes", "comm --help | wc -c", 0, "1450\n");
+    h.expect("comm644.help_tail", "comm --help | tail -n 1", 0, "or available locally via: info '(coreutils) comm invocation'\n");
+    h.expect("comm644.help_translation", "comm --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("comm644.help_prefix", "comm --h | wc -c", 0, "1450\n");
+    h.expect("comm644.long3", "cd /tmp/t644; comm -3 --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "a\n0123456789012345678901234567890123456789012345678901234567890123456789d\n");
+    h.expect("comm644.long123_total", "cd /tmp/t644; comm -123 --total --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "101234567890123456789012345678901234567890123456789012345678901234567891012345678901234567890123456789012345678901234567890123456789012345678920123456789012345678901234567890123456789012345678901234567890123456789total\n");
+    h.expect("comm644.long_default", "cd /tmp/t644; comm --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "a\n01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789b\n01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789c\n0123456789012345678901234567890123456789012345678901234567890123456789d\n");
+    h.expect("comm644.long_show1", "cd /tmp/t644; comm -1 --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "0123456789012345678901234567890123456789012345678901234567890123456789b\n0123456789012345678901234567890123456789012345678901234567890123456789c\nd\n");
+    h.expect("comm644.long_12_total", "cd /tmp/t644; comm -12 --total --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "b\nc\n101234567890123456789012345678901234567890123456789012345678901234567891012345678901234567890123456789012345678901234567890123456789012345678920123456789012345678901234567890123456789012345678901234567890123456789total\n");
+    h.expect("comm644.long64_boundary", "cd /tmp/t644; comm -3 --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123 m1 m2", 0, "a\n0123456789012345678901234567890123456789012345678901234567890123d\n");
+    h.expect("comm644.long_twice_same", "cd /tmp/t644; comm --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 m1 m2", 0, "a\n01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789b\n01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789c\n0123456789012345678901234567890123456789012345678901234567890123456789d\n");
+    h.expect("comm644.long_twice_diff_tail", "cd /tmp/t644; comm --output-delimiter=0123456789012345678901234567890123456789012345678901234567890123456789 --output-delimiter=012345678901234567890123456789012345678901234567890123456789012345678X m1 m2", 1, "comm: multiple output delimiters specified\n");
+    h.expect("comm644.long_twice_diff_len", "cd /tmp/t644; comm --output-delimiter=01234567890123456789012345678901234567890123456789012345678901234 --output-delimiter=01234567890123456789012345678901234567890123456789012345678901234Z m1 m2", 1, "comm: multiple output delimiters specified\n");
+    h.expect("comm644.long_with_equals", "cd /tmp/t644; comm --output-delimiter=a=b m1 m2", 0, "a\na=ba=bb\na=ba=bc\na=bd\n");
+    h.expect("comm644.empty_total", "cd /tmp/t644; comm -123 --total --output-delimiter= m1 m2", 0, "112total\n");
+    h.expect("comm644.utf8_80", "cd /tmp/t644; comm -3 --output-delimiter=éééééééééééééééééééééééééééééééééééééééé m1 m2", 0, "a\nééééééééééééééééééééééééééééééééééééééééd\n");
+    h.expect("comm644.utf8_total", "cd /tmp/t644; comm -12 --total --output-delimiter=éééééééééééééééééééééééééééééééééééééééé m1 m2", 0, "b\nc\n1éééééééééééééééééééééééééééééééééééééééé1éééééééééééééééééééééééééééééééééééééééé2éééééééééééééééééééééééééééééééééééééééétotal\n");
+    h.expect("comm644.missing", "cd /tmp/t644; comm nope m2", 1, "comm: nope: No such file or directory\n");
+    h.expect("comm644.directory", "comm / /tmp/t644/m2", 1, "comm: /: Is a directory\n");
+    h.expect("comm644.second_missing", "comm /tmp/t644/m1 nope", 1, "comm: nope: No such file or directory\n");
+    h.expect("comm644.both_stdin", "printf 'a\\n' | comm - -", 1, "comm: both files cannot be standard input\n");
+    h.expect("comm644.version", "comm --version", 0, "comm (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}

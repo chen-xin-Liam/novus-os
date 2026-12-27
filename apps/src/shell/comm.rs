@@ -14,34 +14,7 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX, SPILL_RAM};
 use crate::fs;
 
 const COMM_TRY: &[u8] = b"Try 'comm --help' for more information.\n";
-const COMM_HELP_USAGE: &[u8] = b"Usage: comm [OPTION]... FILE1 FILE2
-Compare sorted files FILE1 and FILE2 line by line.
-
-When FILE1 or FILE2 (not both) is -, read standard input.
-
-With no options, produce three-column output.  Column one contains
-lines unique to FILE1, column two contains lines unique to FILE2,
-and column three contains lines common to both files.
-
-  -1              suppress column 1 (lines unique to FILE1)
-  -2              suppress column 2 (lines unique to FILE2)
-  -3              suppress column 3 (lines that appear in both files)
-
-  --check-order     check that the input is correctly sorted, even
-                      if all input lines are pairable
-  --nocheck-order   do not check that the input is correctly sorted
-  --output-delimiter=STR  separate columns with STR
-  --total           output a summary
-  -z, --zero-terminated    line delimiter is NUL, not newline
-      --help     display this help and exit
-      --version  output version information and exit
-
-Note, comparisons honor the rules specified by 'LC_COLLATE'.
-
-Examples:
-  comm -12 file1 file2  Print only lines present in both file1 and file2.
-  comm -3 file1 file2  Print lines in file1 not in file2, and vice versa.
-";
+const COMM_HELP_USAGE: &[u8] = b"Usage: comm [OPTION]... FILE1 FILE2\nCompare sorted files FILE1 and FILE2 line by line.\n\nWhen FILE1 or FILE2 (not both) is -, read standard input.\n\nWith no options, produce three-column output.  Column one contains\nlines unique to FILE1, column two contains lines unique to FILE2,\nand column three contains lines common to both files.\n\n  -1              suppress column 1 (lines unique to FILE1)\n  -2              suppress column 2 (lines unique to FILE2)\n  -3              suppress column 3 (lines that appear in both files)\n\n  --check-order     check that the input is correctly sorted, even\n                      if all input lines are pairable\n  --nocheck-order   do not check that the input is correctly sorted\n  --output-delimiter=STR  separate columns with STR\n  --total           output a summary\n  -z, --zero-terminated    line delimiter is NUL, not newline\n      --help     display this help and exit\n      --version  output version information and exit\n\nNote, comparisons honor the rules specified by 'LC_COLLATE'.\n\nExamples:\n  comm -12 file1 file2  Print only lines present in both file1 and file2.\n  comm -3 file1 file2  Print lines in file1 not in file2, and vice versa.\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/comm>\nor available locally via: info '(coreutils) comm invocation'\n";
 const SCAN_BUF: usize = fs::IO_MAX;
 
 fn puts(out: &mut dyn Sink, s: &str) {
@@ -217,7 +190,7 @@ fn put_u64(out: &mut dyn Sink, mut v: u64) {
 }
 
 #[derive(Clone, Copy)]
-struct CommOpts {
+struct CommOpts<'a> {
     show1: bool,
     show2: bool,
     show3: bool,
@@ -226,23 +199,17 @@ struct CommOpts {
        (fatal), 2 = --nocheck-order. */
     order_mode: u8,
     delim_set: bool,
-    /* Line-indent delimiter bytes (empty option becomes one NUL byte). */
-    delim: [i16; 64],
-    dlen: usize,
-    /* Raw --output-delimiter bytes used on the --total line; an empty
-       option value means no separator there, matching GNU comm. */
-    total_delim: [u8; 64],
-    total_dlen: usize,
+    /* Raw --output-delimiter argument.  There is no fixed length cap: the
+       option argument is a slice of the command line and stays alive for
+       the whole command.  An empty argument encodes one NUL byte for line
+       indentation (and no byte on the --total line), matching GNU comm. */
+    delim: &'a [u8],
     /* Input line and output record terminator: newline, or NUL with -z. */
     term: u8,
 }
 
-impl CommOpts {
-    fn new() -> CommOpts {
-        let mut d = [-1i16; 64];
-        d[0] = b'\t' as i16;
-        let mut td = [0u8; 64];
-        td[0] = b'\t';
+impl<'a> CommOpts<'a> {
+    fn new() -> CommOpts<'a> {
         CommOpts {
             show1: true,
             show2: true,
@@ -250,25 +217,21 @@ impl CommOpts {
             total: false,
             order_mode: 0,
             delim_set: false,
-            delim: d,
-            dlen: 1,
-            total_delim: td,
-            total_dlen: 1,
+            delim: b"\t",
             term: b'\n',
         }
     }
 
     fn emit_delim(&self, out: &mut dyn Sink) {
-        for k in 0..self.dlen {
-            let b = self.delim[k];
-            if b >= 0 {
-                out.write(&[b as u8]);
-            }
+        if self.delim.is_empty() {
+            out.write(&[0]);
+        } else {
+            out.write(self.delim);
         }
     }
 
     fn emit_total_delim(&self, out: &mut dyn Sink) {
-        out.write(&self.total_delim[..self.total_dlen]);
+        out.write(self.delim);
     }
 
     /* GNU comm writes one delimiter for every earlier column that is
@@ -290,29 +253,11 @@ impl CommOpts {
     }
 }
 
-fn set_delim(o: &mut CommOpts, arg: &[u8]) {
+fn set_delim<'a>(o: &mut CommOpts<'a>, arg: &'a [u8]) {
     /* GNU comm copies --output-delimiter bytes literally (no backslash
        escape decoding); an empty argument selects a single NUL byte for
        line indentation but an empty string on the --total line. */
-    let mut d = [-1i16; 64];
-    let mut td = [0u8; 64];
-    let n = arg.len().min(d.len());
-    let mut k = 0usize;
-    while k < n {
-        d[k] = arg[k] as i16;
-        td[k] = arg[k];
-        k += 1;
-    }
-    o.total_delim = td;
-    o.total_dlen = n;
-    if arg.is_empty() {
-        d[0] = 0;
-        o.delim = d;
-        o.dlen = 1;
-        return;
-    }
-    o.delim = d;
-    o.dlen = n;
+    o.delim = arg;
 }
 
 /* Long option names in getopt_long lookup order.  Every entry is uniquely
@@ -478,13 +423,13 @@ fn open_side<'a>(
         Some(st) if st.mode == fs::MODE_DIR => {
             puts(out, "comm: ");
             putb(out, arg);
-            puts(out, ": is a directory\n");
+            puts(out, ": Is a directory\n");
             return Err(1);
         }
         None => {
             puts(out, "comm: ");
             putb(out, arg);
-            puts(out, ": no such file\n");
+            puts(out, ": No such file or directory\n");
             return Err(1);
         }
         Some(_) => {}
@@ -557,10 +502,7 @@ pub(super) fn cmd_comm(
                     } else {
                         return opt_error(out, b"option '--", canon, b"' requires an argument\n");
                     };
-                    if o.delim_set
-                        && (o.total_dlen != v.len()
-                            || o.total_delim[..o.total_dlen] != v[..])
-                    {
+                    if o.delim_set && o.delim != v {
                         puts(out, "comm: multiple output delimiters specified\n");
                         return 1;
                     }
