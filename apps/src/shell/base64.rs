@@ -11,35 +11,98 @@
 //! alphabet, like GNU base64. Long options accept unique prefixes and
 //! `--help`/`--version` bypass input processing.
 
+use super::csplit::{errno_text, input_operand_path};
+use super::cut::{put_filename, quote_to};
 use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
+use crate::sys::SVC_EACCES;
 
-const BASE64_TRY: &[u8] = b"Try 'base64 --help' for more information.\n";
-const BASE64_HELP_USAGE: &[u8] = b"Usage: base64 [OPTION]... [FILE]\n";
+const TRY: &[u8] = b"Try 'base64 --help' for more information.\n";
 
-/// GNU long options, in table order.  Unique prefixes are accepted
-/// (e.g. `--dec`, `--i`, `--wr`, `--h`, `--v`).
-const LONG_OPTS: [&[u8]; 5] = [b"decode", b"ignore-garbage", b"wrap", b"help", b"version"];
+const HELP: &[u8] = br#"Usage: base64 [OPTION]... [FILE]
+Base64 encode or decode FILE, or standard input, to standard output.
 
-fn resolve_long(name: &[u8]) -> Option<&'static [u8]> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut found: Option<&'static [u8]> = None;
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -d, --decode          decode data
+  -i, --ignore-garbage  when decoding, ignore non-alphabet characters
+  -w, --wrap=COLS       wrap encoded lines after COLS character (default 76).
+                          Use 0 to disable line wrapping
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+The data are encoded as described for the base64 alphabet in RFC 4648.
+When decoding, the input may contain newlines in addition to the bytes of
+the formal base64 alphabet.  Use --ignore-garbage to attempt to recover
+from any other non-alphabet bytes in the encoded stream.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/base64>
+or available locally via: info '(coreutils) base64 invocation'
+"#;
+
+/// GNU long options, in table order.  Unique prefixes are accepted; an empty
+/// prefix (`--=x`) is reported as ambiguous across every table entry.
+const LONG_OPTS: [&[u8]; 5] = [b"decode", b"wrap", b"ignore-garbage", b"help", b"version"];
+
+fn parse_long<'a>(body: &'a [u8], out: &mut dyn Sink) -> Result<(&'static [u8], Option<&'a [u8]>), ()> {
+    let mut eq_at = None;
     let mut k = 0usize;
-    while k < LONG_OPTS.len() {
-        let cand = LONG_OPTS[k];
-        if cand.starts_with(name) {
-            if found.is_some() {
-                /* No two table entries share a non-empty prefix today,
-                 * but stay conservative if one is added later. */
-                return None;
-            }
-            found = Some(cand);
+    while k < body.len() {
+        if body[k] == b'=' {
+            eq_at = Some(k);
+            break;
         }
         k += 1;
     }
-    found
+    let name = match eq_at { Some(k) => &body[..k], None => body };
+    let val = eq_at.map(|k| &body[k + 1..]);
+    if name.is_empty() {
+        puts(out, "base64: option '--");
+        putb(out, body);
+        puts(out, "' is ambiguous; possibilities:");
+        for cand in LONG_OPTS {
+            puts(out, " '--");
+            putb(out, cand);
+            puts(out, "'");
+        }
+        puts(out, "\n");
+        return Err(());
+    }
+    let mut hits = 0usize;
+    let mut first: Option<&'static [u8]> = None;
+    let mut exact: Option<&'static [u8]> = None;
+    for cand in LONG_OPTS {
+        if cand.starts_with(name) {
+            hits += 1;
+            if first.is_none() { first = Some(cand); }
+            if cand.len() == name.len() { exact = Some(cand); }
+        }
+    }
+    if hits == 0 {
+        puts(out, "base64: unrecognized option '--");
+        putb(out, body);
+        puts(out, "'\n");
+        return Err(());
+    }
+    if hits > 1 && exact.is_none() {
+        puts(out, "base64: option '--");
+        putb(out, body);
+        puts(out, "' is ambiguous; possibilities:");
+        for cand in LONG_OPTS {
+            if cand.starts_with(name) {
+                puts(out, " '--");
+                putb(out, cand);
+                puts(out, "'");
+            }
+        }
+        puts(out, "\n");
+        return Err(());
+    }
+    Ok((exact.or(first).unwrap(), val))
 }
 
 fn puts(out: &mut dyn Sink, s: &str) {
@@ -226,8 +289,6 @@ pub(super) fn cmd_base64(
     let mut wrap: usize = 76;
     let mut operand: Option<&[u8]> = None;
     let mut extra_operand: Option<&[u8]> = None;
-    let mut help = false;
-    let mut version = false;
     let mut only_operands = false;
     let mut i = 1usize;
 
@@ -239,57 +300,20 @@ pub(super) fn cmd_base64(
             continue;
         }
         if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let body = &a[2..];
-            let mut eq_at = None;
-            let mut k = 0usize;
-            while k < body.len() {
-                if body[k] == b'=' {
-                    eq_at = Some(k);
-                    break;
-                }
-                k += 1;
-            }
-            let name = match eq_at {
-                Some(k) => &body[..k],
-                None => body,
-            };
-            let eq = eq_at.map(|k| &body[k + 1..]);
-            let canon = match resolve_long(name) {
-                Some(c) => c,
-                None => {
-                    puts(out, "base64: unrecognized option '--");
-                    putb(out, body);
-                    puts(out, "'\n");
-                    out.write(BASE64_TRY);
+            let (canon, eq) = match parse_long(&a[2..], out) {
+                Ok(x) => x,
+                Err(()) => {
+                    out.write(TRY);
                     return 1;
                 }
             };
-            if canon == b"decode" || canon == b"ignore-garbage" || canon == b"help"
-                || canon == b"version"
-            {
-                if eq.is_some() {
-                    puts(out, "base64: option '--");
-                    putb(out, canon);
-                    puts(out, "' doesn't allow an argument\n");
-                    out.write(BASE64_TRY);
-                    return 1;
-                }
-                if canon == b"decode" {
-                    decode = true;
-                } else if canon == b"ignore-garbage" {
-                    ignore = true;
-                } else if canon == b"help" {
-                    help = true;
-                } else {
-                    version = true;
-                }
-            } else if canon == b"wrap" {
+            if canon == b"wrap" {
                 let val: &[u8] = match eq {
                     Some(v) => v,
                     None => {
                         if i + 1 >= cmd.argc {
                             puts(out, "base64: option '--wrap' requires an argument\n");
-                            out.write(BASE64_TRY);
+                            out.write(TRY);
                             return 1;
                         }
                         i += 1;
@@ -302,6 +326,25 @@ pub(super) fn cmd_base64(
                         bad_wrap(out, val, e);
                         return 1;
                     }
+                }
+            } else {
+                if eq.is_some() {
+                    puts(out, "base64: option '--");
+                    putb(out, canon);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(TRY);
+                    return 1;
+                }
+                if canon == b"decode" {
+                    decode = true;
+                } else if canon == b"ignore-garbage" {
+                    ignore = true;
+                } else if canon == b"help" {
+                    out.write(HELP);
+                    return 0;
+                } else {
+                    puts(out, "base64 (Novus OS nsh) 1.0\n");
+                    return 0;
                 }
             }
             i += 1;
@@ -319,7 +362,7 @@ pub(super) fn cmd_base64(
                         } else {
                             if i + 1 >= cmd.argc {
                                 puts(out, "base64: option requires an argument -- 'w'\n");
-                                out.write(BASE64_TRY);
+                                out.write(TRY);
                                 return 1;
                             }
                             i += 1;
@@ -339,7 +382,7 @@ pub(super) fn cmd_base64(
                         puts(out, "base64: invalid option -- '");
                         out.write(&[ch]);
                         puts(out, "'\n");
-                        out.write(BASE64_TRY);
+                        out.write(TRY);
                         return 1;
                     }
                 }
@@ -359,32 +402,11 @@ pub(super) fn cmd_base64(
         i += 1;
     }
 
-    if help {
-        out.write(BASE64_HELP_USAGE);
-        puts(out, "Base64 encode or decode FILE, or standard input, to standard output.\n\n");
-        puts(out, "With no FILE, or when FILE is -, read standard input.\n\n");
-        puts(out, "Mandatory arguments to long options are mandatory for short options too.\n");
-        puts(out, "  -d, --decode          decode data\n");
-        puts(out, "  -i, --ignore-garbage  when decoding, ignore non-alphabet characters\n");
-        puts(out, "  -w, --wrap=COLS       wrap encoded lines after COLS character (default 76).\n");
-        puts(out, "                          Use 0 to disable line wrapping\n\n");
-        puts(out, "      --help     display this help and exit\n");
-        puts(out, "      --version  output version information and exit\n\n");
-        puts(out, "The data are encoded as described for the base64 alphabet in RFC 4648.\n");
-        puts(out, "When decoding, the input may contain newlines in addition to the bytes of\n");
-        puts(out, "the formal base64 alphabet.  Use --ignore-garbage to attempt to recover\n");
-        puts(out, "from any other non-alphabet bytes in the encoded stream.\n");
-        return 0;
-    }
-    if version {
-        puts(out, "base64 (Novus OS nsh) 1.0\n");
-        return 0;
-    }
     if let Some(x) = extra_operand {
-        puts(out, "base64: extra operand '");
-        putb(out, x);
-        puts(out, "'\n");
-        out.write(BASE64_TRY);
+        puts(out, "base64: extra operand ");
+        quote_to(out, x);
+        puts(out, "\n");
+        out.write(TRY);
         return 1;
     }
 
@@ -396,23 +418,27 @@ pub(super) fn cmd_base64(
         Some(op) if op == b"-" => true,
         Some(op) => {
             let mut abs = [0u8; PATH_MAX];
-            let n = shell.abs_path(op, &mut abs);
-            if n == 0 {
-                puts(out, "base64: bad path\n");
-                return 1;
-            }
+            let n = match input_operand_path(shell, op, &mut abs) {
+                Ok(n) => n,
+                Err(e) => {
+                    puts(out, "base64: ");
+                    put_filename(out, op);
+                    puts(out, ": ");
+                    puts(out, errno_text(e));
+                    puts(out, "\n");
+                    return 1;
+                }
+            };
             let ap = to_str(&abs[..n]);
             match fs::stat(ap) {
                 Some(st) if st.mode == fs::MODE_DIR => {
-                    puts(out, "base64: ");
-                    putb(out, op);
-                    puts(out, ": is a directory\n");
+                    puts(out, "base64: read error: Is a directory\n");
                     return 1;
                 }
                 None => {
                     puts(out, "base64: ");
-                    putb(out, op);
-                    puts(out, ": no such file\n");
+                    put_filename(out, op);
+                    puts(out, ": No such file or directory\n");
                     return 1;
                 }
                 Some(_) => {}
@@ -424,8 +450,10 @@ pub(super) fn cmd_base64(
                 }
                 None => {
                     puts(out, "base64: ");
-                    putb(out, op);
-                    puts(out, ": cannot open\n");
+                    put_filename(out, op);
+                    puts(out, ": ");
+                    puts(out, errno_text(SVC_EACCES));
+                    puts(out, "\n");
                     return 1;
                 }
             }
@@ -465,7 +493,7 @@ pub(super) fn cmd_base64(
             })
         };
         if res.is_err() {
-            puts(out, "base64: read error\n");
+            puts(out, "base64: read error: Input/output error\n");
             rc = 1;
         } else if bad || n != 0 {
             if !bad && n != 0 {
@@ -499,7 +527,7 @@ pub(super) fn cmd_base64(
             pump_file(fd.unwrap(), &mut step)
         };
         if res.is_err() {
-            puts(out, "base64: read error\n");
+            puts(out, "base64: read error: Input/output error\n");
             rc = 1;
         } else {
             if pn > 0 {

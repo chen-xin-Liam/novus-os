@@ -1447,6 +1447,7 @@ fn main() {
     test_shell_posix_657_split_gnu_parity(&mut h);
     test_shell_posix_658_csplit_gnu_parity(&mut h);
     test_shell_posix_659_md5sum_gnu_parity(&mut h);
+    test_shell_posix_660_base32_base64_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7270,8 +7271,8 @@ fn test_shell_posix_496(h: &mut Harness) {
 
     /* ---- base64: operand and option errors -------------------------- */
     h.expect("b64.dashdash_file", "mkdir -p /b64d; cd /b64d; printf 'a' > ./-x; base64 -- -x", 0, "YQ==\n");
-    h.expect("b64.missing", "base64 /nope496", 1, "base64: /nope496: no such file\n");
-    h.expect("b64.directory", "base64 /", 1, "base64: /: is a directory\n");
+    h.expect("b64.missing", "base64 /nope496", 1, "base64: /nope496: No such file or directory\n");
+    h.expect("b64.directory", "base64 /", 1, "base64: read error: Is a directory\n");
     h.expect("b64.extra", "base64 /b1 /b1", 1, "base64: extra operand '/b1'\nTry 'base64 --help' for more information.\n");
     h.expect("b64.bad_short", "base64 -x", 1, "base64: invalid option -- 'x'\nTry 'base64 --help' for more information.\n");
     h.expect("b64.bad_long", "base64 --bogus", 1, "base64: unrecognized option '--bogus'\nTry 'base64 --help' for more information.\n");
@@ -9801,7 +9802,7 @@ fn test_shell_posix_518(h: &mut Harness) {
     h.expect("b64.prefix_unknown", "base64 --x", 1,
         "base64: unrecognized option '--x'\nTry 'base64 --help' for more information.\n");
     h.expect("b64.dashdash_help_file", "base64 -- --help", 1,
-        "base64: --help: no such file\n");
+        "base64: --help: No such file or directory\n");
 
     h.sh = Shell::new(0);
 }
@@ -12059,8 +12060,8 @@ fn test_shell_posix_571(h: &mut Harness) {
     h.expect("b32.decode_bad_after_pad", "printf 'MZXW6===AAA=====' | base32 -d", 1, "foo\x00base32: invalid input\n");
     h.expect("b32.decode_long_prefix", "printf 'MZXW6===' | base32 --dec", 0, "foo");
     h.expect("b32.dashdash_file", "mkdir -p /b32d571; cd /b32d571; printf 'f' > ./-x; base32 -- -x", 0, "MY======\n");
-    h.expect("b32.missing", "base32 /nope571", 1, "base32: /nope571: no such file\n");
-    h.expect("b32.directory", "base32 /", 1, "base32: /: is a directory\n");
+    h.expect("b32.missing", "base32 /nope571", 1, "base32: /nope571: No such file or directory\n");
+    h.expect("b32.directory", "base32 /", 1, "base32: read error: Is a directory\n");
     h.expect("b32.extra", "base32 /b32_571a /b32_571a", 1, "base32: extra operand '/b32_571a'\nTry 'base32 --help' for more information.\n");
     h.expect("b32.bad_short", "base32 -x", 1, "base32: invalid option -- 'x'\nTry 'base32 --help' for more information.\n");
     h.expect("b32.bad_long", "base32 --bogus", 1, "base32: unrecognized option '--bogus'\nTry 'base32 --help' for more information.\n");
@@ -20893,5 +20894,110 @@ fn test_shell_posix_659_md5sum_gnu_parity(h: &mut Harness) {
     h.expect("md5sum659.stdin_only_comment", "cd /tmp/t659; printf '# hi\\n' | md5sum -c --warn", 1, "md5sum: 'standard input': no properly formatted MD5 checksum lines found\n");
     h.expect("md5sum659.stdin_empty", "cd /tmp/t659; printf '' | md5sum -c", 1, "md5sum: 'standard input': no properly formatted MD5 checksum lines found\n");
     h.expect("md5sum659.stdin_empty_warn", "cd /tmp/t659; printf '' | md5sum -c --warn", 1, "md5sum: 'standard input': no properly formatted MD5 checksum lines found\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_660_base32_base64_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+    h.expect("b3260.setup", "mkdir -p /tmp/t660/d; cd /tmp/t660; printf 'abc' > f; printf 'x' > x; echo ok", 0, "ok\n");
+    h.expect("b3260.b32_help_exact", "base32 --help | md5sum", 0, "c0b2684cc039e08d4e1cc0ec0b7885a1  -\n");
+    h.expect("b3260.b64_help_exact", "base64 --help | md5sum", 0, "22a32b969f2cb5ec619c2087c38d8b83  -\n");
+    h.expect("b3260.b32_help_size", "base32 --help | wc -c", 0, "1115\n");
+    h.expect("b3260.b64_help_size", "base64 --help | wc -c", 0, "1115\n");
+    h.expect("b3260.b32_help_footer", "base32 --help | tail -n 1", 0, "or available locally via: info '(coreutils) base32 invocation'\n");
+    h.expect("b3260.b64_help_footer", "base64 --help | tail -n 1", 0, "or available locally via: info '(coreutils) base64 invocation'\n");
+    h.expect("b3260.b32_help_prefix_exact", "base32 --he | md5sum", 0, "c0b2684cc039e08d4e1cc0ec0b7885a1  -\n");
+    h.expect("b3260.b64_help_prefix_exact", "base64 --h | md5sum", 0, "22a32b969f2cb5ec619c2087c38d8b83  -\n");
+    h.expect("b3260.b32_help_before_bogus", "base32 --help --bogus | md5sum", 0, "c0b2684cc039e08d4e1cc0ec0b7885a1  -\n");
+    h.expect("b3260.b64_help_before_bogus", "base64 --help --bogus | md5sum", 0, "22a32b969f2cb5ec619c2087c38d8b83  -\n");
+    h.expect("b3260.b32_bogus_before_help", "base32 --bogus --help", 1, "base32: unrecognized option '--bogus'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_bogus_before_help", "base64 --bogus --help", 1, "base64: unrecognized option '--bogus'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_help_before_missing_w", "base32 --help -w | head -1", 0, "Usage: base32 [OPTION]... [FILE]\n");
+    h.expect("b3260.b64_help_before_missing_w", "base64 --help -w | head -1", 0, "Usage: base64 [OPTION]... [FILE]\n");
+    h.expect("b3260.b32_help_before_eq", "base32 --help=1 --bogus", 1, "base32: option '--help' doesn't allow an argument\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_help_before_eq", "base64 --help=1 --bogus", 1, "base64: option '--help' doesn't allow an argument\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_version_before_bogus", "base32 --version --bogus", 0, "base32 (Novus OS nsh) 1.0\n");
+    h.expect("b3260.b64_version_before_bogus", "base64 --version --bogus", 0, "base64 (Novus OS nsh) 1.0\n");
+    h.expect("b3260.b32_bogus_before_version", "base32 --bogus --version", 1, "base32: unrecognized option '--bogus'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_bogus_before_version", "base64 --bogus --version", 1, "base64: unrecognized option '--bogus'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_amb_empty_x", "base32 --=x", 1, "base32: option '--=x' is ambiguous; possibilities: '--decode' '--wrap' '--ignore-garbage' '--help' '--version'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b32_amb_empty_eq", "base32 --=", 1, "base32: option '--=' is ambiguous; possibilities: '--decode' '--wrap' '--ignore-garbage' '--help' '--version'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_amb_empty_x", "base64 --=x", 1, "base64: option '--=x' is ambiguous; possibilities: '--decode' '--wrap' '--ignore-garbage' '--help' '--version'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b64_amb_empty_eq", "base64 --=", 1, "base64: option '--=' is ambiguous; possibilities: '--decode' '--wrap' '--ignore-garbage' '--help' '--version'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_bogus_eq", "base32 --bogus=1", 1, "base32: unrecognized option '--bogus=1'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_bogus_eq", "base64 --bogus=1", 1, "base64: unrecognized option '--bogus=1'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b64_bad_cluster", "base64 -dx", 1, "base64: invalid option -- 'x'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_help_after_operands", "base32 f x --help | md5sum", 0, "c0b2684cc039e08d4e1cc0ec0b7885a1  -\n");
+    h.expect("b3260.b64_help_after_operands", "base64 f x --help | md5sum", 0, "22a32b969f2cb5ec619c2087c38d8b83  -\n");
+    h.expect("b3260.base32_wrap_trail_space", "base32 --wrap='4 ' </dev/null", 1, "base32: invalid wrap size: '4 '\n");
+    h.expect("b3260.base32_wrap_neg_zero", "base32 --wrap=-0 </dev/null", 1, "base32: invalid wrap size: '-0'\n");
+    h.expect("b3260.base32_wrap_leading_space", "printf 'abc' | base32 -w ' 4'", 0, "MFRG\nG===\n");
+    h.expect("b3260.base32_wrap_max", "base32 --wrap=18446744073709551615 </dev/null", 0, "");
+    h.expect("b3260.base64_wrap_trail_space", "base64 --wrap='4 ' </dev/null", 1, "base64: invalid wrap size: '4 '\n");
+    h.expect("b3260.base64_wrap_neg_zero", "base64 --wrap=-0 </dev/null", 1, "base64: invalid wrap size: '-0'\n");
+    h.expect("b3260.base64_wrap_leading_space", "printf 'abc' | base64 -w ' 4'", 0, "YWJj\n");
+    h.expect("b3260.base64_wrap_max", "base64 --wrap=18446744073709551615 </dev/null", 0, "");
+    h.expect("b3260.b32_extra_apos", "base32 f \"a'b\"", 1, "base32: extra operand 'a\\'b'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_extra_apos", "base64 f \"a'b\"", 1, "base64: extra operand 'a\\'b'\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_extra_nl", "base32 f \"$(printf 'a\\012b')\"", 1, "base32: extra operand 'a\\nb'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.b64_extra_empty", "base64 f ''", 1, "base64: extra operand ''\nTry 'base64 --help' for more information.\n");
+    h.expect("b3260.b32_extra_space", "base32 f 'a b'", 1, "base32: extra operand 'a b'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.base32.missing", "cd /tmp/t660; base32 missing", 1, "base32: missing: No such file or directory\n");
+    h.expect("b3260.base32.missing_slash", "cd /tmp/t660; base32 missing/", 1, "base32: missing/: No such file or directory\n");
+    h.expect("b3260.base32.missing_dot", "cd /tmp/t660; base32 missing/.", 1, "base32: missing/.: No such file or directory\n");
+    h.expect("b3260.base32.missing_dotdot", "cd /tmp/t660; base32 missing/..", 1, "base32: missing/..: No such file or directory\n");
+    h.expect("b3260.base32.missing_under_dir", "cd /tmp/t660; base32 d/nope", 1, "base32: d/nope: No such file or directory\n");
+    h.expect("b3260.base32.slash_after_reg", "cd /tmp/t660; base32 f/", 1, "base32: f/: Not a directory\n");
+    h.expect("b3260.base32.dot_after_reg", "cd /tmp/t660; base32 f/.", 1, "base32: f/.: Not a directory\n");
+    h.expect("b3260.base32.dotslash_after_reg", "cd /tmp/t660; base32 f//", 1, "base32: f//: Not a directory\n");
+    h.expect("b3260.base32.dt_after_reg", "cd /tmp/t660; base32 f/..", 1, "base32: f/..: Not a directory\n");
+    h.expect("b3260.base32.child_under_reg", "cd /tmp/t660; base32 f/nope", 1, "base32: f/nope: Not a directory\n");
+    h.expect("b3260.base32.dir", "cd /tmp/t660; base32 d", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.dir_slash", "cd /tmp/t660; base32 d/", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.dir_dot", "cd /tmp/t660; base32 d/.", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.root", "cd /tmp/t660; base32 /", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.dot", "cd /tmp/t660; base32 .", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.dotdot", "cd /tmp/t660; base32 ..", 1, "base32: read error: Is a directory\n");
+    h.expect("b3260.base32.empty", "cd /tmp/t660; base32 ''", 1, "base32: '': No such file or directory\n");
+    h.expect("b3260.base32.space", "cd /tmp/t660; base32 'missing f'", 1, "base32: 'missing f': No such file or directory\n");
+    h.expect("b3260.base32.apos", "cd /tmp/t660; base32 \"missing'f\"", 1, "base32: \"missing'f\": No such file or directory\n");
+    h.expect("b3260.base32.bs", "cd /tmp/t660; base32 'a\\b'", 1, "base32: 'a\\b': No such file or directory\n");
+    h.expect("b3260.base32.hash", "cd /tmp/t660; base32 '#h'", 1, "base32: '#h': No such file or directory\n");
+    h.expect("b3260.base32.colon", "cd /tmp/t660; base32 'a:b'", 1, "base32: 'a:b': No such file or directory\n");
+    h.expect("b3260.base32.tilde", "cd /tmp/t660; base32 '~/f'", 1, "base32: '~/f': No such file or directory\n");
+    h.expect("b3260.base32.dashdash", "cd /tmp/t660; base32 -- --help", 1, "base32: --help: No such file or directory\n");
+    h.expect("b3260.base32.norm_parent", "cd /tmp/t660; base32 d/../f", 0, "MFRGG===\n");
+    h.expect("b3260.base32.norm_dot", "cd /tmp/t660; base32 ./f -w0", 0, "MFRGG===");
+    h.expect("b3260.base32.dash_stdin", "printf 'abc' | base32 -", 0, "MFRGG===\n");
+    h.expect("b3260.base32.extra_before_open", "cd /tmp/t660; base32 f missing", 1, "base32: extra operand 'missing'\nTry 'base32 --help' for more information.\n");
+    h.expect("b3260.base64.missing", "cd /tmp/t660; base64 missing", 1, "base64: missing: No such file or directory\n");
+    h.expect("b3260.base64.missing_slash", "cd /tmp/t660; base64 missing/", 1, "base64: missing/: No such file or directory\n");
+    h.expect("b3260.base64.missing_dot", "cd /tmp/t660; base64 missing/.", 1, "base64: missing/.: No such file or directory\n");
+    h.expect("b3260.base64.missing_dotdot", "cd /tmp/t660; base64 missing/..", 1, "base64: missing/..: No such file or directory\n");
+    h.expect("b3260.base64.missing_under_dir", "cd /tmp/t660; base64 d/nope", 1, "base64: d/nope: No such file or directory\n");
+    h.expect("b3260.base64.slash_after_reg", "cd /tmp/t660; base64 f/", 1, "base64: f/: Not a directory\n");
+    h.expect("b3260.base64.dot_after_reg", "cd /tmp/t660; base64 f/.", 1, "base64: f/.: Not a directory\n");
+    h.expect("b3260.base64.dotslash_after_reg", "cd /tmp/t660; base64 f//", 1, "base64: f//: Not a directory\n");
+    h.expect("b3260.base64.dt_after_reg", "cd /tmp/t660; base64 f/..", 1, "base64: f/..: Not a directory\n");
+    h.expect("b3260.base64.child_under_reg", "cd /tmp/t660; base64 f/nope", 1, "base64: f/nope: Not a directory\n");
+    h.expect("b3260.base64.dir", "cd /tmp/t660; base64 d", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.dir_slash", "cd /tmp/t660; base64 d/", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.dir_dot", "cd /tmp/t660; base64 d/.", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.root", "cd /tmp/t660; base64 /", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.dot", "cd /tmp/t660; base64 .", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.dotdot", "cd /tmp/t660; base64 ..", 1, "base64: read error: Is a directory\n");
+    h.expect("b3260.base64.empty", "cd /tmp/t660; base64 ''", 1, "base64: '': No such file or directory\n");
+    h.expect("b3260.base64.space", "cd /tmp/t660; base64 'missing f'", 1, "base64: 'missing f': No such file or directory\n");
+    h.expect("b3260.base64.apos", "cd /tmp/t660; base64 \"missing'f\"", 1, "base64: \"missing'f\": No such file or directory\n");
+    h.expect("b3260.base64.bs", "cd /tmp/t660; base64 'a\\b'", 1, "base64: 'a\\b': No such file or directory\n");
+    h.expect("b3260.base64.hash", "cd /tmp/t660; base64 '#h'", 1, "base64: '#h': No such file or directory\n");
+    h.expect("b3260.base64.colon", "cd /tmp/t660; base64 'a:b'", 1, "base64: 'a:b': No such file or directory\n");
+    h.expect("b3260.base64.tilde", "cd /tmp/t660; base64 '~/f'", 1, "base64: '~/f': No such file or directory\n");
+    h.expect("b3260.base64.dashdash", "cd /tmp/t660; base64 -- --help", 1, "base64: --help: No such file or directory\n");
+    h.expect("b3260.base64.norm_parent", "cd /tmp/t660; base64 d/../f", 0, "YWJj\n");
+    h.expect("b3260.base64.norm_dot", "cd /tmp/t660; base64 ./f -w0", 0, "YWJj");
+    h.expect("b3260.base64.dash_stdin", "printf 'abc' | base64 -", 0, "YWJj\n");
+    h.expect("b3260.base64.extra_before_open", "cd /tmp/t660; base64 f missing", 1, "base64: extra operand 'missing'\nTry 'base64 --help' for more information.\n");
     h.sh = Shell::new(0);
 }

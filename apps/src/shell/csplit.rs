@@ -526,6 +526,69 @@ pub(super) fn lexical_path_error(path: &[u8], mode: u8) -> i64 {
     0
 }
 
+/// Resolve an input operand like Linux `fopen` path lookup: collapse
+/// duplicate slashes, honor `.`/`..`, verify every non-final component is a
+/// directory, and require existing targets before trailing slashes/`.`/`..`.
+/// Returns the normalized absolute path, or the errno the kernel reports.
+pub(super) fn input_operand_path(shell: &Shell, input: &[u8], out: &mut [u8; PATH_MAX]) -> Result<usize, i64> {
+    let mut raw = [0u8; PATH_MAX];
+    let n = abs_raw_path(shell, input, &mut raw)?;
+    let trailing = n > 1 && raw[n - 1] == b'/';
+    out[0] = b'/';
+    let mut w = 1usize;
+    let mut i = 0usize;
+    while i < n {
+        while i < n && raw[i] == b'/' { i += 1; }
+        if i >= n { break; }
+        let st = i;
+        while i < n && raw[i] != b'/' { i += 1; }
+        let comp = &raw[st..i];
+        let mut j = i;
+        while j < n && raw[j] == b'/' { j += 1; }
+        let has_more = j < n;
+        if comp == b"." {
+            if !has_more {
+                let cur = to_str(&out[..w]);
+                match fs::stat(cur) {
+                    Some(s) if s.mode == fs::MODE_DIR => {}
+                    Some(_) => return Err(SVC_ENOTDIR),
+                    None => return Err(SVC_ENOENT),
+                }
+            }
+            continue;
+        }
+        if comp == b".." {
+            if w > 1 {
+                let mut k = w;
+                while k > 0 && out[k - 1] != b'/' { k -= 1; }
+                if k > 1 { w = k - 1; } else { w = 1; }
+            }
+            if !has_more {
+                return Ok(w);
+            }
+            continue;
+        }
+        if w > 1 {
+            if w + 1 >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+            if out[w - 1] != b'/' { out[w] = b'/'; w += 1; }
+        }
+        if w + comp.len() >= PATH_MAX { return Err(SVC_ENAMETOOLONG); }
+        out[w..w + comp.len()].copy_from_slice(comp);
+        w += comp.len();
+        let require_dir = has_more || trailing;
+        let cur = to_str(&out[..w]);
+        match fs::stat(cur) {
+            None => return Err(SVC_ENOENT),
+            Some(s) if s.mode != fs::MODE_DIR && require_dir => return Err(SVC_ENOTDIR),
+            Some(_) => {}
+        }
+        if !has_more {
+            return Ok(w);
+        }
+    }
+    Ok(w)
+}
+
 fn cannot_open_read(out: &mut dyn Sink, name: &[u8], reason: &str) {
     puts(out, "csplit: cannot open ");
     put_filename_always(out, name);
