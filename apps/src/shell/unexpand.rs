@@ -13,7 +13,7 @@ use super::expand::{append_tabs_arg, emit_spaces, tab_error, TabStops};
 use crate::fs;
 
 const UNEXPAND_TRY: &[u8] = b"Try 'unexpand --help' for more information.\n";
-const UNEXPAND_HELP: &[u8] = b"Usage: unexpand [OPTION]... [FILE]...\nConvert spaces in each FILE to tabs, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -a, --all          convert all whitespace, not just initial\n      --first-only   convert only leading sequences of blanks (overrides -a)\n  -t, --tabs=N       have tabs N characters apart instead of 8\n      --help         display this help and exit\n      --version      output version information and exit\n";
+const UNEXPAND_HELP: &[u8] = b"Usage: unexpand [OPTION]... [FILE]...\nConvert blanks in each FILE to tabs, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -a, --all        convert all blanks, instead of just initial blanks\n      --first-only  convert only leading sequences of blanks (overrides -a)\n  -t, --tabs=N     have tabs N characters apart instead of 8 (enables -a)\n  -t, --tabs=LIST  use comma separated list of tab positions\n                     The last specified position can be prefixed with '/'\n                     to specify a tab size to use after the last\n                     explicitly specified tab stop.  Also a prefix of '+'\n                     can be used to align remaining tab stops relative to\n                     the last specified tab stop instead of the first column\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/unexpand>\nor available locally via: info '(coreutils) unexpand invocation'\n";
 const UNEXPAND_LONG: &[(&[u8], u8, bool)] = &[
     (b"tabs", b't', true),
     (b"all", b'a', false),
@@ -400,7 +400,7 @@ pub(super) fn cmd_unexpand(
             Some(st) if st.mode == fs::MODE_DIR => {
                 puts(out, "unexpand: ");
                 putb(out, a);
-                puts(out, ": is a directory\n");
+                puts(out, ": Is a directory\n");
                 status = 1;
                 k += 1;
                 continue;
@@ -408,7 +408,7 @@ pub(super) fn cmd_unexpand(
             None => {
                 puts(out, "unexpand: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 k += 1;
                 continue;
@@ -420,7 +420,7 @@ pub(super) fn cmd_unexpand(
             None => {
                 puts(out, "unexpand: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 k += 1;
                 continue;

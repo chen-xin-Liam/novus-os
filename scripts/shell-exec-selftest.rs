@@ -1432,6 +1432,7 @@ fn main() {
     test_shell_posix_642_cut_gnu_parity(&mut h);
     test_shell_posix_643_seq_gnu_parity(&mut h);
     test_shell_posix_644_comm_gnu_parity(&mut h);
+    test_shell_posix_645_expand_tab_stops_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7511,8 +7512,8 @@ fn test_shell_posix_499(h: &mut Harness) {
     h.expect("expand.options_after", "expand /ex2 -t4", 0, "ab  c\n");
     h.expect("expand.double_dash", "printf 'z\\n' > /-ex499; expand -- -ex499", 0, "z\n");
     h.expect("expand.missing_then_valid", "expand /nope499 /ex2", 1,
-             "expand: /nope499: no such file\nab      c\n");
-    h.expect("expand.dir", "expand /", 1, "expand: /: is a directory\n");
+             "expand: /nope499: No such file or directory\nab      c\n");
+    h.expect("expand.dir", "expand /", 1, "expand: /: Is a directory\n");
 
     /* ---- expand: option and tab-list errors ------------------------- */
     h.expect("expand.bad_short", "expand -q", 1,
@@ -7602,8 +7603,8 @@ fn test_shell_posix_499(h: &mut Harness) {
     h.expect("unexp.options_after", "unexpand /un2 -a -t4", 0, "a\tb\n");
     h.expect("unexp.double_dash", "printf '        z\\n' > /-un499; unexpand -- -un499", 0, "\tz\n");
     h.expect("unexp.missing_then_valid", "unexpand /nope499 /un2", 1,
-             "unexpand: /nope499: no such file\na   b\n");
-    h.expect("unexp.dir", "unexpand /", 1, "unexpand: /: is a directory\n");
+             "unexpand: /nope499: No such file or directory\na   b\n");
+    h.expect("unexp.dir", "unexpand /", 1, "unexpand: /: Is a directory\n");
     h.expect("unexp.bad_short", "unexpand -q", 1,
              "unexpand: invalid option -- 'q'\nTry 'unexpand --help' for more information.\n");
     h.expect("unexp.bad_long", "unexpand --bogus", 1,
@@ -18797,5 +18798,64 @@ fn test_shell_posix_644_comm_gnu_parity(h: &mut Harness) {
     h.expect("comm644.second_missing", "comm /tmp/t644/m1 nope", 1, "comm: nope: No such file or directory\n");
     h.expect("comm644.both_stdin", "printf 'a\\n' | comm - -", 1, "comm: both files cannot be standard input\n");
     h.expect("comm644.version", "comm --version", 0, "comm (Novus OS nsh) 1.0\n");
+    h.sh = Shell::new(0);
+}
+
+/// Batch 645: GNU coreutils 8.32 `expand`/`unexpand` parity — full help
+/// pages, tab stops beyond 64 entries and beyond 65536, overflow diagnostics
+/// quoting the offending digit run, and strerror capitalization.
+fn test_shell_posix_645_expand_tab_stops_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect("exp645.help_expand_bytes", "expand --help | wc -c", 0, "1133\n");
+    h.expect("exp645.help_expand_tail", "expand --help | tail -n 1", 0,
+             "or available locally via: info '(coreutils) expand invocation'\n");
+    h.expect("exp645.help_expand_translation", "expand --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("exp645.help_expand_prefix", "expand --he | wc -c", 0, "1133\n");
+    h.expect("exp645.help_unexpand_bytes", "unexpand --help | wc -c", 0, "1248\n");
+    h.expect("exp645.help_unexpand_tail", "unexpand --help | tail -n 1", 0,
+             "or available locally via: info '(coreutils) unexpand invocation'\n");
+    h.expect("exp645.help_unexpand_translation", "unexpand --help | grep -c 'translationproject.org/team'", 0, "1\n");
+    h.expect("exp645.help_unexpand_prefix", "unexpand --he | wc -c", 0, "1248\n");
+
+    /* 65 explicit tab stops (the old fixed 64-slot table rejected this). */
+    h.expect("exp645.expand_65_stops", "printf 'a\\tb\\n' | expand -t 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65", 0, "a b\n");
+    h.expect("exp645.expand_65_split", "printf 'a\\tb\\n' | expand -t 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50 -t 51,52,53,54,55,56,57,58,59,60,61,62,63,64,65", 0, "a b\n");
+    h.expect("exp645.unexpand_65_stops", "printf 'a\\tb\\n' | unexpand -t 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65", 0, "a\tb\n");
+    h.expect("exp645.unexpand_65_spaces", "printf 'a   b\\n' | unexpand -t 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65", 0, "a\t\t\tb\n");
+
+    /* Tab stops above the old 65536 cap, including 64-bit maximum. */
+    h.expect("exp645.expand_65536_size", "printf 'a\\tb\\n' | expand -t 65536 | wc -c", 0, "65538\n");
+    h.expect("exp645.expand_65537_size", "printf 'a\\tb\\n' | expand -t 65537 | wc -c", 0, "65539\n");
+    h.expect("exp645.expand_100000_size", "printf 'a\\tb\\n' | expand -t 100000 | wc -c", 0, "100002\n");
+    h.expect("exp645.expand_slash_65537_size", "printf 'a\\tb\\n' | expand -t /65537 | wc -c", 0, "65539\n");
+    h.expect("exp645.expand_plus_65537_size", "printf 'a\\tb\\n' | expand -t +65537 | wc -c", 0, "65539\n");
+    h.expect("exp645.expand_u64_max_untabbed", "printf 'x\\n' | expand -t 18446744073709551615", 0, "x\n");
+    h.expect("exp645.unexpand_65537", "printf 'a\\tb\\n' | unexpand -t 65537", 0, "a\tb\n");
+    h.expect("exp645.expand_explicit_65537", "printf 'x\\n' | expand -t 65537,131074", 0, "x\n");
+
+    /* Values that overflow u64 quote only the offending digit run. */
+    h.expect("exp645.expand_too_large", "expand -t 18446744073709551616", 1,
+             "expand: tab stop is too large '18446744073709551616'\n");
+    h.expect("exp645.unexpand_too_large", "unexpand -t 18446744073709551616", 1,
+             "unexpand: tab stop is too large '18446744073709551616'\n");
+    h.expect("exp645.expand_too_large_middle", "expand -t 1,999999999999999999999", 1,
+             "expand: tab stop is too large '999999999999999999999'\n");
+    h.expect("exp645.expand_too_large_slash", "expand -t /18446744073709551616", 1,
+             "expand: tab stop is too large '18446744073709551616'\n");
+    h.expect("exp645.expand_too_large_plus", "expand -t +18446744073709551616", 1,
+             "expand: tab stop is too large '18446744073709551616'\n");
+    h.expect("exp645.unexpand_too_large_middle", "unexpand -t 1,999999999999999999999", 1,
+             "unexpand: tab stop is too large '999999999999999999999'\n");
+
+    /* strerror capitalization matches GNU diagnostics. */
+    h.expect("exp645.expand_missing", "expand nope645", 1,
+             "expand: nope645: No such file or directory\n");
+    h.expect("exp645.expand_directory", "expand /", 1,
+             "expand: /: Is a directory\n");
+    h.expect("exp645.unexpand_missing", "unexpand nope645", 1,
+             "unexpand: nope645: No such file or directory\n");
+    h.expect("exp645.unexpand_directory", "unexpand /", 1,
+             "unexpand: /: Is a directory\n");
     h.sh = Shell::new(0);
 }

@@ -12,22 +12,22 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
 
 const EXPAND_TRY: &[u8] = b"Try 'expand --help' for more information.\n";
-const EXPAND_HELP: &[u8] = b"Usage: expand [OPTION]... [FILE]...\nConvert tabs in each FILE to spaces, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -i, --initial    do not convert tabs after non blanks\n  -t, --tabs=N     have tabs N characters apart, not 8\n      --help       display this help and exit\n      --version    output version information and exit\n";
+const EXPAND_HELP: &[u8] = b"Usage: expand [OPTION]... [FILE]...\nConvert tabs in each FILE to spaces, writing to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\nMandatory arguments to long options are mandatory for short options too.\n  -i, --initial    do not convert tabs after non blanks\n  -t, --tabs=N     have tabs N characters apart, not 8\n  -t, --tabs=LIST  use comma separated list of tab positions\n                     The last specified position can be prefixed with '/'\n                     to specify a tab size to use after the last\n                     explicitly specified tab stop.  Also a prefix of '+'\n                     can be used to align remaining tab stops relative to\n                     the last specified tab stop instead of the first column\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/expand>\nor available locally via: info '(coreutils) expand invocation'\n";
 const EXPAND_LONG: &[(&[u8], u8, bool)] = &[
     (b"tabs", b't', true),
     (b"initial", b'i', false),
     (b"help", b'?', false),
     (b"version", b'V', false),
 ];
-pub(super) const MAX_TABS: usize = 64;
-const MAX_TAB_STOP: u64 = 65536;
+pub(super) const MAX_TABS: usize = 512;
 
 #[derive(Clone, Copy)]
 pub(super) enum TabError {
     Zero,
     Ascending,
     TooMany,
-    TooLarge,
+    /* Byte offset and length of the overflowing digit run in the raw list. */
+    TooLarge(usize, usize),
     Invalid,
     DuplicateExtend,
     DuplicateIncrement,
@@ -137,6 +137,7 @@ impl TabStops {
             if digits.is_empty() {
                 return Err(TabError::Invalid);
             }
+            let digit_start = if prefix != 0 { start + 1 } else { start };
             let mut v: u64 = 0;
             let mut k = 0usize;
             while k < digits.len() {
@@ -144,10 +145,12 @@ impl TabStops {
                 if b < b'0' || b > b'9' {
                     return Err(TabError::Invalid);
                 }
-                v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
-                if v > MAX_TAB_STOP {
-                    return Err(TabError::TooLarge);
-                }
+                v = match v.checked_mul(10)
+                    .and_then(|x| x.checked_add((b - b'0') as u64))
+                {
+                    Some(n) => n,
+                    None => return Err(TabError::TooLarge(digit_start, digits.len())),
+                };
                 k += 1;
             }
             if prefix == b'/' {
@@ -315,9 +318,14 @@ pub(super) fn tab_error(out: &mut dyn Sink, prog: &str, kind: TabError, raw: &[u
             puts(out, prog);
             puts(out, ": too many tab stops\n");
         }
-        TabError::TooLarge => {
+        TabError::TooLarge(start, len) => {
             puts(out, prog);
-            puts(out, ": tab size too large\n");
+            puts(out, ": tab stop is too large '");
+            let end = core::cmp::min(raw.len(), start.saturating_add(len));
+            if start < end {
+                putb(out, &raw[start..end]);
+            }
+            puts(out, "'\n");
         }
         TabError::Invalid => {
             puts(out, prog);
@@ -547,7 +555,7 @@ pub(super) fn cmd_expand(
             Some(st) if st.mode == fs::MODE_DIR => {
                 puts(out, "expand: ");
                 putb(out, a);
-                puts(out, ": is a directory\n");
+                puts(out, ": Is a directory\n");
                 status = 1;
                 k += 1;
                 continue;
@@ -555,7 +563,7 @@ pub(super) fn cmd_expand(
             None => {
                 puts(out, "expand: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 k += 1;
                 continue;
@@ -567,7 +575,7 @@ pub(super) fn cmd_expand(
             None => {
                 puts(out, "expand: ");
                 putb(out, a);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 status = 1;
                 k += 1;
                 continue;
