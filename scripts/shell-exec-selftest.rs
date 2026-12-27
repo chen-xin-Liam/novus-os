@@ -1429,6 +1429,7 @@ fn main() {
     test_shell_posix_639_realpath_readlink_options(&mut h);
     test_shell_posix_640_sort_options_debug(&mut h);
     test_shell_posix_641_grep_diagnostics_regex(&mut h);
+    test_shell_posix_642_cut_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -6453,8 +6454,8 @@ fn test_shell_posix_488(h: &mut Harness) {
     h.expect("cut.stdin_dash", "printf 'a:b\\n' | cut -d: -f2 -", 0, "b\n");
     h.expect("cut.attached_opts", "printf 'a:b\\n' | cut -sf2 -d:", 0, "b\n");
     h.expect("cut.empty_line", "printf '\\n' | cut -c1", 0, "\n");
-    h.expect("cut.missing", "cut -d: -f1 /nope_cut", 1, "cut: /nope_cut: no such file\n");
-    h.expect("cut.dir", "cut -d: -f1 /", 1, "cut: /: is a directory\n");
+    h.expect("cut.missing", "cut -d: -f1 /nope_cut", 1, "cut: /nope_cut: No such file or directory\n");
+    h.expect("cut.dir", "cut -d: -f1 /", 1, "cut: /: Is a directory\n");
     h.expect("cut.opt_err", "cut -q /cutf", 1,
              "cut: invalid option -- 'q'\nTry 'cut --help' for more information.\n");
     h.expect("cut.no_list", "cut -d: /cutf", 1,
@@ -17101,6 +17102,121 @@ fn test_shell_posix_641_grep_diagnostics_regex(h: &mut Harness) {
     h.expect_out("gre641.e9",
         "cd /tmp/t641; grep --b a f1; echo rc=$?",
         "grep: option '--b' is ambiguous; possibilities: '--basic-regexp' '--before-context' '--binary-files' '--byte-offset' '--binary'\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\n");
+    h.sh = Shell::new(0);
+}
+
+/// Round 642: `cut` aligned with GNU coreutils 8.32: full --help text,
+/// set_fields list parser diagnostics and quoting, shell-escaped file errors,
+/// delimiter == record-terminator streaming, and -z EOF empty-field rules.
+fn test_shell_posix_642_cut_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    h.expect_rc("cut642.mk",
+        "mkdir -p /tmp/t642; mkdir -p '/tmp/t642/dir x'; cd /tmp/t642; printf 'a:b:c\\n::\\na::c\\n:\\n\\nabc\\na:b:c:\\na:b:c::\\n' > colon; printf 'a:b\\0c:d\\0' > zfile; printf 'a:b\\0c:' > znoeol; printf 'a:b\\nc:d' > samef; printf 'a:b\\nc:d\\n' > samef2; : > empty",
+        0);
+
+    /* ---- --help text ---- */
+    h.expect("cut642.help_bytes", "cut --help | wc -c", 0, "1847\n");
+    h.expect("cut642.help_tail", "cut --help | tail -n 1", 0,
+        "or available locally via: info '(coreutils) cut invocation'\n");
+    h.expect("cut642.help_mandatory",
+        "cut --help | grep -c 'Mandatory arguments to long options'", 0, "1\n");
+
+    /* ---- set_fields list parsing and diagnostics ---- */
+    h.expect("cut642.list_1_2_space", "cd /tmp/t642; cut -d: -f'1- 2' colon", 0,
+        "a:b:c\n::\na::c\n:\n\nabc\na:b:c:\na:b:c::\n");
+    h.expect("cut642.list_trailing_space", "cd /tmp/t642; cut -d: -f'1-2 ' colon", 1,
+        "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_1a", "cd /tmp/t642; cut -d: -f'1a' colon", 1,
+        "cut: invalid field value 'a'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_1dot0_2", "cd /tmp/t642; cut -d: -f'1.0,2' colon", 1,
+        "cut: invalid field value '.0,2'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_neg0", "cd /tmp/t642; cut -d: -f'-0' colon", 1,
+        "cut: invalid decreasing range\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_1_dashdash2", "cd /tmp/t642; cut -d: -f'1--2' colon", 1,
+        "cut: invalid field range\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_max_field", "cd /tmp/t642; cut -d: -f'18446744073709551614' colon", 0,
+        "\n\n\n\n\nabc\n\n\n");
+    h.expect("cut642.list_overflow_field", "cd /tmp/t642; cut -d: -f'18446744073709551615' colon", 1,
+        "cut: field number '18446744073709551615' is too large\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_overflow_field2", "cd /tmp/t642; cut -d: -f'18446744073709551616' colon", 1,
+        "cut: field number '18446744073709551616' is too large\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_overflow_bytes", "cd /tmp/t642; cut -b'18446744073709551615' colon", 1,
+        "cut: byte/character offset '18446744073709551615' is too large\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_overflow_chars", "cd /tmp/t642; cut -c'18446744073709551616' colon", 1,
+        "cut: byte/character offset '18446744073709551616' is too large\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_space_endpoint", "cd /tmp/t642; cut -d: -f'1 2' colon", 0,
+        "a:b\n:\na:\n:\n\nabc\na:b\na:b\n");
+    h.expect("cut642.list_empty_twice", "cd /tmp/t642; cut -d: -f'1,,2' colon", 1,
+        "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_leading_comma", "cd /tmp/t642; cut -d: -f',1' colon", 1,
+        "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_trailing_comma", "cd /tmp/t642; cut -d: -f'1,' colon", 1,
+        "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_dash_space1", "cd /tmp/t642; cut -d: -f'- 1' colon", 1,
+        "cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_leading_space_field", "cd /tmp/t642; cut -d: -f' 1' colon", 1,
+        "cut: fields are numbered from 1\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_quote_token", "cd /tmp/t642; cut -d: -f \"a'b\" colon", 1,
+        "cut: invalid field value 'a\\'b'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_backslash_token", "cd /tmp/t642; cut -d: -f 'a\\b' colon", 1,
+        "cut: invalid field value 'a\\\\b'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_dquote_token", "cd /tmp/t642; cut -d: -f \"a\\\"b\" colon", 1,
+        "cut: invalid field value 'a\"b'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_tab_token", "cd /tmp/t642; cut -d: -f $'a\\tb' colon", 1,
+        "cut: invalid field value 'a\\tb'\nTry 'cut --help' for more information.\n");
+    h.expect("cut642.list_newline_token", "cd /tmp/t642; cut -d: -f $'a\\nb' colon", 1,
+        "cut: invalid field value 'a\\nb'\nTry 'cut --help' for more information.\n");
+
+    /* ---- GNU shell-escape file error quoting ---- */
+    h.expect("cut642.file_space", "cd /tmp/t642; cut -f1 'a b'", 1,
+        "cut: 'a b': No such file or directory\n");
+    h.expect("cut642.file_colon", "cd /tmp/t642; cut -f1 'a:b'", 1,
+        "cut: 'a:b': No such file or directory\n");
+    h.expect("cut642.file_single_quote", "cd /tmp/t642; cut -f1 \"a'b\"", 1,
+        "cut: \"a'b\": No such file or directory\n");
+    h.expect("cut642.file_double_quote", "cd /tmp/t642; cut -f1 'a\"b'", 1,
+        "cut: 'a\"b': No such file or directory\n");
+    h.expect("cut642.file_dollar", "cd /tmp/t642; cut -f1 'a$b'", 1,
+        "cut: 'a$b': No such file or directory\n");
+    h.expect("cut642.file_star", "cd /tmp/t642; cut -f1 'a*b'", 1,
+        "cut: 'a*b': No such file or directory\n");
+    h.expect("cut642.file_utf8", "cd /tmp/t642; cut -f1 'é'", 1,
+        "cut: ''$'\\303\\251': No such file or directory\n");
+    h.expect("cut642.file_dir_space", "cd /tmp/t642; cut -f1 '/tmp/t642/dir x'", 1,
+        "cut: '/tmp/t642/dir x': Is a directory\n");
+
+    /* ---- delimiter equal to record terminator ---- */
+    h.expect("cut642.same_f1_unterm", "printf 'a:b\\nc:d' | cut -d $'\\n' -f1", 0, "a:b\n");
+    h.expect("cut642.same_f2_unterm", "printf 'a:b\\nc:d' | cut -d $'\\n' -f2", 0, "c:d\n");
+    h.expect("cut642.same_f2_term", "printf 'a:b\\nc:d\\n' | cut -d $'\\n' -f2", 0, "c:d\n");
+    h.expect("cut642.same_f2_suppress", "printf 'a:b\\nc:d\\n' | cut -d $'\\n' -f2 -s", 0, "c:d\n");
+    h.expect("cut642.same_f1_2", "printf 'a:b\\nc:d\\n' | cut -d $'\\n' -f1,2", 0, "a:b\nc:d\n");
+    h.expect("cut642.same_f2_dash", "printf 'a:b\\nc:d\\n' | cut -d $'\\n' -f2 -", 0, "c:d\n");
+    h.expect("cut642.same_ab_f2", "printf 'a\\nb\\n' | cut -d $'\\n' -f2", 0, "b\n");
+    h.expect("cut642.same_ab_f1", "printf 'a\\nb\\n' | cut -d $'\\n' -f1", 0, "a\n");
+    h.expect("cut642.same_ab_unterm_suppress", "printf 'a\\nb' | cut -d $'\\n' -f2 -s", 0, "b\n");
+    h.expect("cut642.same_outdelim", "printf 'a\\nb\\nc\\n' | cut -d $'\\n' -f1,2 --output-delimiter=X", 0, "aXb\n");
+    h.expect("cut642.same_empty", "printf '' | cut -d $'\\n' -f1", 0, "");
+    h.expect("cut642.same_file_unterm", "cd /tmp/t642; cut -d $'\\n' -f2 samef", 0, "c:d\n");
+    h.expect("cut642.same_file_term", "cd /tmp/t642; cut -d $'\\n' -f1,2 samef2", 0, "a:b\nc:d\n");
+
+    /* ---- -z EOF empty trailing field terminator rules ---- */
+    h.expect("cut642.zdry_f2_noeol", "printf 'a:' | cut -z -d: -f2", 0, "");
+    h.expect("cut642.zdry_f1_noeol", "printf 'a:' | cut -z -d: -f1", 0, "a\0");
+    h.expect("cut642.zdry_f3_noeol", "printf 'a:' | cut -z -d: -f3", 0, "");
+    h.expect("cut642.zdry_f1_suppress_noeol", "printf 'a:' | cut -z -d: -f1 -s", 0, "a");
+    h.expect("cut642.zdry_f1_2_suppress_noeol", "printf 'a:' | cut -z -d: -f1,2 -s", 0, "a:");
+    h.expect("cut642.zdry_f2_suppress_noeol", "printf 'a:' | cut -z -d: -f2 -s", 0, "\0");
+    h.expect("cut642.zdry_mid", "printf 'a:b\\0c:' | cut -z -d: -f2", 0, "b\0");
+    h.expect("cut642.zdry_terminated", "printf 'a:\\0' | cut -z -d: -f2", 0, "\0");
+    h.expect("cut642.zdry_colon_f2_noeol", "printf ':' | cut -z -d: -f2", 0, "");
+    h.expect("cut642.zdry_colon_f1_2", "printf ':' | cut -z -d: -f1,2", 0, ":\0");
+    h.expect("cut642.zdry_double_delim", "printf 'a::' | cut -z -d: -f3", 0, "\0");
+    h.expect("cut642.zdry_newline_same_term", "printf 'a:b\\0c:d\\n' | cut -z -d $'\\n' -f2", 0, "a:b\0");
+    h.expect("cut642.zdry_newline_f2_noeol", "printf 'a:b\\n' | cut -z -d $'\\n' -f2", 0, "");
+    h.expect("cut642.zdry_newline_outdelim", "printf 'a:b\\n' | cut -z -d $'\\n' -f2 --output-delimiter=X", 0, "");
+    h.expect("cut642.zdry_file_noeol", "cd /tmp/t642; cut -z -d: -f2 znoeol", 0, "b\0");
+    h.expect("cut642.zdry_file_term", "cd /tmp/t642; cut -z -d: -f2 zfile", 0, "b\0d\0");
     h.sh = Shell::new(0);
 }
 

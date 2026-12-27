@@ -12,7 +12,44 @@ use super::{to_str, Cmd, Sink, Stdin, Shell, PATH_MAX};
 use crate::fs;
 
 const CUT_TRY: &[u8] = b"Try 'cut --help' for more information.\n";
-const CUT_HELP: &[u8] = b"Usage: cut OPTION... [FILE]...\nPrint selected parts of lines from each FILE to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -b, --bytes=LIST          select only these bytes\n  -c, --characters=LIST     select only these characters\n  -d, --delimiter=DELIM     use DELIM instead of TAB for field delimiter\n  -f, --fields=LIST         select only these fields\n  -s, --only-delimited      do not print lines not containing delimiters\n      --complement          complement the set of selected bytes, characters or fields\n      --output-delimiter=STRING  use STRING as the output delimiter\n  -z, --zero-terminated     line delimiter is NUL, not newline\n      --help                display this help and exit\n      --version             output version information and exit\n";
+/* GNU coreutils 8.32 `cut --help` in the C locale (1847 bytes). */
+const CUT_HELP: &[u8] = br#"Usage: cut OPTION... [FILE]...
+Print selected parts of lines from each FILE to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -b, --bytes=LIST        select only these bytes
+  -c, --characters=LIST   select only these characters
+  -d, --delimiter=DELIM   use DELIM instead of TAB for field delimiter
+  -f, --fields=LIST       select only these fields;  also print any line
+                            that contains no delimiter character, unless
+                            the -s option is specified
+  -n                      (ignored)
+      --complement        complement the set of selected bytes, characters
+                            or fields
+  -s, --only-delimited    do not print lines not containing delimiters
+      --output-delimiter=STRING  use STRING as the output delimiter
+                            the default is to use the input delimiter
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+Use one, and only one of -b, -c or -f.  Each LIST is made up of one
+range, or many ranges separated by commas.  Selected input is written
+in the same order that it is read, and is written exactly once.
+Each range is one of:
+
+  N     N'th byte, character or field, counted from 1
+  N-    from N'th byte, character or field, to end of line
+  N-M   from N'th to M'th (included) byte, character or field
+  -M    from first to M'th (included) byte, character or field
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/cut>
+or available locally via: info '(coreutils) cut invocation'
+"#;
 
 /* GNU long option table order (used for ambiguous-prefix diagnostics). */
 const CUT_LONG: &[(&[u8], u8)] = &[
@@ -45,7 +82,7 @@ fn cut_long_resolve(name: &[u8]) -> Result<&'static [u8], i32> {
     Err(count as i32)
 }
 const MAX_RANGES: usize = 32;
-const MAX_POS: u64 = 1 << 62;
+const MAX_POS: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 struct CutRange {
@@ -101,71 +138,212 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 
 enum ListErr<'a> {
     PosOne,
-    EmptyEndpoint(&'a [u8]),
+    EmptyEndpoint,
     Decreasing,
     TooMany,
     BadRange,
+    TooLarge(&'a [u8]),
     BadValue(&'a [u8]),
 }
 
-/// Parse a comma-separated 1-based position list (`1`, `2-4`, `5-`, `-3`),
-/// sort and merge overlapping/adjacent ranges so output follows input order
-/// and never duplicates a selected byte or field.
+/* GNU quote() in the C locale (locale_quoting_style): single quotes with
+ * C-style backslash escapes for apostrophes, backslashes and non-printable
+ * bytes.  Used by cut's set-fields diagnostics. */
+fn quote_to(out: &mut dyn Sink, b: &[u8]) {
+    out.write(b"'");
+    for &c in b {
+        match c {
+            b'\'' => out.write(b"\\'"),
+            b'\\' => out.write(b"\\\\"),
+            0x07 => out.write(b"\\a"),
+            0x08 => out.write(b"\\b"),
+            0x0c => out.write(b"\\f"),
+            b'\n' => out.write(b"\\n"),
+            b'\r' => out.write(b"\\r"),
+            b'\t' => out.write(b"\\t"),
+            0x0b => out.write(b"\\v"),
+            0x20..=0x7e => out.write(&[c]),
+            _ => {
+                out.write(b"\\");
+                out.write(&[b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
+            }
+        }
+    }
+    out.write(b"'");
+}
+
+/// GNU quotef() (quotearg_n_style_colon with shell_escape_quoting_style) in
+/// the C locale: leave ordinary names bare, use shell-escape quoting when a
+/// name contains shell syntax (and the colon style also quotes ':'), and use
+/// the compact double-quoted form when an apostrophe is the only reason to
+/// quote and every byte is C/shell compatible.
+fn put_filename(out: &mut dyn Sink, name: &[u8]) {
+    let mut force = name.is_empty();
+    let mut all_compat = true;
+    let mut has_squote = false;
+    for (i, &c) in name.iter().enumerate() {
+        if c == b'\'' {
+            has_squote = true;
+        }
+        let compat = matches!(c,
+            b' ' | b'\'' | b'%' | b'+' | b',' | b'-' | b'.' | b'/' | b':' | b'0'..=b'9'
+            | b']' | b'_' | b'A'..=b'Z' | b'a'..=b'z' | b'@');
+        if !compat {
+            all_compat = false;
+        }
+        let need = match c {
+            b'?' | b'\'' | b'\\' | b':' | b'!' | b'"' | b'$' | b'&' | b'(' | b')'
+            | b'*' | b';' | b'<' | b'=' | b'>' | b'[' | b'^' | b'`' | b'|' | b' ' => true,
+            b'#' | b'~' => i == 0,
+            b'{' | b'}' => name.len() == 1,
+            0x07..=0x0d => true,
+            0x20..=0x7e => false,
+            _ => true,
+        };
+        if need {
+            force = true;
+        }
+    }
+    if !force {
+        out.write(name);
+        return;
+    }
+    if has_squote && all_compat {
+        out.write(b"\"");
+        out.write(name);
+        out.write(b"\"");
+        return;
+    }
+    /* shell_escape_always_quoting_style: printable runs in '...' and
+     * non-printable runs in $'...' with C escapes or three-digit octal. */
+    out.write(b"'");
+    let mut in_single = true;
+    for &c in name {
+        if (0x20..=0x7e).contains(&c) {
+            if !in_single {
+                out.write(b"''");
+                in_single = true;
+            }
+            if c == b'\'' {
+                out.write(b"'\\''");
+            } else {
+                out.write(&[c]);
+            }
+        } else {
+            if in_single {
+                out.write(b"'$'");
+                in_single = false;
+            }
+            match c {
+                0x07 => out.write(b"\\a"),
+                0x08 => out.write(b"\\b"),
+                b'\t' => out.write(b"\\t"),
+                b'\n' => out.write(b"\\n"),
+                0x0b => out.write(b"\\v"),
+                0x0c => out.write(b"\\f"),
+                b'\r' => out.write(b"\\r"),
+                _ => out.write(&[b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]),
+            }
+        }
+    }
+    out.write(b"'");
+}
+
+/// Port of GNU coreutils 8.32 set-fields.c's set_fields parser.  It scans
+/// bytes left to right (so GNU's exact quirks are preserved: blanks act as
+/// separators, a blank after '-' ends an open range, trailing separators
+/// produce "numbered from 1", and invalid suffixes are quoted from the first
+/// bad byte).  Ranges are then sorted and merged; open ends use u64::MAX.
 fn parse_list<'a>(arg: &'a [u8], o: &mut CutOpts<'_>) -> Result<(), ListErr<'a>> {
     let mut n = 0usize;
     let mut i = 0usize;
-    if arg.is_empty() {
-        return Err(ListErr::PosOne);
-    }
+    let mut value: u64 = 0;
+    let mut initial: u64 = 1;
+    let mut lhs = false;
+    let mut rhs = false;
+    let mut dash = false;
+    let mut in_digits = false;
+    let mut num_start = 0usize;
     loop {
-        let start_i = i;
-        while i < arg.len() && arg[i] != b',' {
+        let c = if i < arg.len() { arg[i] } else { 0 };
+        if c == b'-' {
+            in_digits = false;
+            if dash {
+                return Err(ListErr::BadRange);
+            }
+            dash = true;
             i += 1;
-        }
-        let item = &arg[start_i..i];
-        if n >= MAX_RANGES {
-            return Err(ListErr::TooMany);
-        }
-        if item.is_empty() {
-            return Err(ListErr::PosOne);
-        }
-        let mut dash = None;
-        for (k, &b) in item.iter().enumerate() {
-            if b == b'-' {
-                if dash.is_some() {
-                    return Err(ListErr::BadRange);
-                }
-                dash = Some(k);
+            if lhs && value == 0 {
+                return Err(ListErr::PosOne);
             }
-        }
-        let (start, end) = match dash {
-            None => {
-                let v = parse_num(item)?;
-                (v, v)
-            }
-            Some(d) => {
-                let left = &item[..d];
-                let right = &item[d + 1..];
-                if left.is_empty() && right.is_empty() {
-                    return Err(ListErr::EmptyEndpoint(item));
+            initial = if lhs { value } else { 1 };
+            value = 0;
+        } else if c == b',' || c == b' ' || c == b'\t' || c == 0 {
+            in_digits = false;
+            if dash {
+                dash = false;
+                if !lhs && !rhs {
+                    return Err(ListErr::EmptyEndpoint);
                 }
-                let start = if left.is_empty() { 1 } else { parse_num(left)? };
-                let end = if right.is_empty() { MAX_POS } else { parse_num(right)? };
-                if start > end {
-                    return Err(ListErr::Decreasing);
+                if n >= MAX_RANGES {
+                    return Err(ListErr::TooMany);
                 }
-                (start, end)
+                if !rhs {
+                    o.ranges[n] = CutRange { start: initial, end: MAX_POS };
+                } else {
+                    if value < initial {
+                        return Err(ListErr::Decreasing);
+                    }
+                    o.ranges[n] = CutRange { start: initial, end: value };
+                }
+                n += 1;
+                value = 0;
+            } else {
+                if value == 0 {
+                    return Err(ListErr::PosOne);
+                }
+                if n >= MAX_RANGES {
+                    return Err(ListErr::TooMany);
+                }
+                o.ranges[n] = CutRange { start: value, end: value };
+                n += 1;
+                value = 0;
             }
-        };
-        o.ranges[n] = CutRange { start, end };
-        n += 1;
-        if i >= arg.len() {
-            break;
+            if c == 0 {
+                break;
+            }
+            i += 1;
+            lhs = false;
+            rhs = false;
+        } else if c.is_ascii_digit() {
+            if !in_digits {
+                num_start = i;
+            }
+            in_digits = true;
+            if dash {
+                rhs = true;
+            } else {
+                lhs = true;
+            }
+            let d = (c - b'0') as u64;
+            let overflow = value > (u64::MAX - d) / 10;
+            if !overflow {
+                value = value * 10 + d;
+            }
+            if overflow || value == u64::MAX {
+                let mut len = 0usize;
+                while num_start + len < arg.len() && arg[num_start + len].is_ascii_digit() {
+                    len += 1;
+                }
+                return Err(ListErr::TooLarge(&arg[num_start..num_start + len]));
+            }
+            i += 1;
+        } else {
+            return Err(ListErr::BadValue(&arg[i..]));
         }
-        i += 1;
-        if i == arg.len() {
-            return Err(ListErr::PosOne);
-        }
+    }
+    if n == 0 {
+        return Err(ListErr::PosOne);
     }
     /* Insertion sort by start, then coalesce overlapping/adjacent spans. */
     for a in 1..n {
@@ -196,26 +374,6 @@ fn parse_list<'a>(arg: &'a [u8], o: &mut CutOpts<'_>) -> Result<(), ListErr<'a>>
     Ok(())
 }
 
-fn parse_num<'a>(s: &'a [u8]) -> Result<u64, ListErr<'a>> {
-    if s.is_empty() {
-        return Err(ListErr::BadValue(s));
-    }
-    let mut v: u64 = 0;
-    for &b in s.iter() {
-        if !b.is_ascii_digit() {
-            return Err(ListErr::BadValue(s));
-        }
-        v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
-        if v > MAX_POS {
-            return Err(ListErr::BadValue(s));
-        }
-    }
-    if v == 0 {
-        return Err(ListErr::PosOne);
-    }
-    Ok(v)
-}
-
 fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: ListErr<'_>) -> i32 {
     puts(out, "cut: ");
     match e {
@@ -226,10 +384,8 @@ fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: ListErr<'_>) -> i3
                 puts(out, "byte/character positions are numbered from 1\n");
             }
         }
-        ListErr::EmptyEndpoint(tok) => {
-            puts(out, "invalid range with no endpoint: ");
-            putb(out, tok);
-            puts(out, "\n");
+        ListErr::EmptyEndpoint => {
+            puts(out, "invalid range with no endpoint: -\n");
         }
         ListErr::Decreasing => puts(out, "invalid decreasing range\n"),
         ListErr::TooMany => puts(out, "too many ranges\n"),
@@ -240,14 +396,23 @@ fn report_range_error(out: &mut dyn Sink, o: &CutOpts<'_>, e: ListErr<'_>) -> i3
                 puts(out, "invalid byte or character range\n");
             }
         }
+        ListErr::TooLarge(tok) => {
+            if o.mode == b'f' {
+                puts(out, "field number ");
+            } else {
+                puts(out, "byte/character offset ");
+            }
+            quote_to(out, tok);
+            puts(out, " is too large\n");
+        }
         ListErr::BadValue(tok) => {
             if o.mode == b'f' {
-                puts(out, "invalid field value '");
+                puts(out, "invalid field value ");
             } else {
-                puts(out, "invalid byte/character position '");
+                puts(out, "invalid byte/character position ");
             }
-            putb(out, tok);
-            puts(out, "'\n");
+            quote_to(out, tok);
+            puts(out, "\n");
         }
     }
     out.write(CUT_TRY);
@@ -258,6 +423,7 @@ struct CutLine<'o, 'a> {
     o: &'o CutOpts<'a>,
     has_nl: bool,
     delim_seen: bool,
+    delim_count: u64,
     pos: u64,
     field: u64,
     emitted_any: bool,
@@ -272,6 +438,7 @@ impl<'o, 'a> CutLine<'o, 'a> {
             o,
             has_nl,
             delim_seen,
+            delim_count: 0,
             pos: 1,
             field: 1,
             emitted_any: false,
@@ -305,7 +472,7 @@ impl<'o, 'a> CutLine<'o, 'a> {
                     }
                     self.prev_sel = slot.is_some();
                     self.prev_slot = slot;
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                 }
             }
             b'f' => {
@@ -326,7 +493,8 @@ impl<'o, 'a> CutLine<'o, 'a> {
                         self.at_field_start = false;
                     }
                     if b == self.o.delim {
-                        self.field += 1;
+                        self.delim_count = self.delim_count.saturating_add(1);
+                        self.field = self.field.saturating_add(1);
                         self.at_field_start = true;
                     } else if self.o.selected(self.field) {
                         out.write(&[b]);
@@ -358,10 +526,247 @@ impl<'o, 'a> CutLine<'o, 'a> {
                         self.write_field_sep(out);
                     }
                 }
-                out.write(&[self.o.term]);
+                /* GNU cut_fields suppresses the EOF record terminator when
+                 * the delimiter terminates the final (unterminated) record
+                 * and the buffered first field leaves `prev_c == line_delim`
+                 * (only possible with NUL record terminators). */
+                let eof_suppress = self.o.term == 0
+                    && self.o.delim != self.o.term
+                    && !self.has_nl
+                    && self.at_field_start
+                    && self.delim_count == 1
+                    && (self.o.suppress ^ !self.o.selected(1));
+                if !eof_suppress {
+                    out.write(&[self.o.term]);
+                }
             }
             _ => {}
         }
+    }
+}
+
+/// Byte source with a one-byte pushback and random replay for the special
+/// GNU cut_fields path where the input delimiter equals the line delimiter.
+/// Memory slices are replayable directly; file descriptors use lseek (as the
+/// regular field path already does) to copy an earlier field range.
+struct CutByteSrc<'a> {
+    mem: Option<&'a [u8]>,
+    mpos: usize,
+    fd: u64,
+    buf: [u8; fs::IO_MAX],
+    bpos: usize,
+    blen: usize,
+    push: Option<u8>,
+    eof: bool,
+    err: bool,
+}
+
+impl<'a> CutByteSrc<'a> {
+    fn new_mem(data: &'a [u8]) -> CutByteSrc<'a> {
+        CutByteSrc {
+            mem: Some(data), mpos: 0, fd: 0, buf: [0u8; fs::IO_MAX], bpos: 0, blen: 0,
+            push: None, eof: false, err: false,
+        }
+    }
+
+    fn new_fd(fd: u64) -> CutByteSrc<'a> {
+        CutByteSrc {
+            mem: None, mpos: 0, fd, buf: [0u8; fs::IO_MAX], bpos: 0, blen: 0,
+            push: None, eof: false, err: false,
+        }
+    }
+
+    fn get(&mut self) -> Option<u8> {
+        if let Some(b) = self.push.take() {
+            return Some(b);
+        }
+        if let Some(m) = self.mem {
+            if self.mpos >= m.len() {
+                return None;
+            }
+            let b = m[self.mpos];
+            self.mpos += 1;
+            Some(b)
+        } else {
+            if self.bpos >= self.blen {
+                if self.eof {
+                    return None;
+                }
+                let r = fs::read(self.fd, &mut self.buf);
+                if r < 0 {
+                    self.err = true;
+                    self.eof = true;
+                    return None;
+                }
+                if r == 0 {
+                    self.eof = true;
+                    return None;
+                }
+                self.blen = r as usize;
+                self.bpos = 0;
+            }
+            let b = self.buf[self.bpos];
+            self.bpos += 1;
+            Some(b)
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        if self.push.is_none() {
+            self.push = self.get();
+        }
+        self.push
+    }
+
+    fn pos(&self) -> u64 {
+        if self.mem.is_some() {
+            (self.mpos - if self.push.is_some() { 1 } else { 0 }) as u64
+        } else {
+            let kernel = fs::lseek(self.fd, 0, fs::SEEK_CUR);
+            let rem = (self.blen - self.bpos) as i64;
+            let p = kernel - rem - if self.push.is_some() { 1 } else { 0 };
+            if p < 0 { 0 } else { p as u64 }
+        }
+    }
+
+    fn copy_to(&mut self, start: u64, len: u64, out: &mut dyn Sink) -> bool {
+        if let Some(m) = self.mem {
+            let s = start as usize;
+            let e = (start + len) as usize;
+            if e <= m.len() {
+                out.write(&m[s..e]);
+                return true;
+            }
+            return false;
+        }
+        let cur = self.pos();
+        if fs::lseek(self.fd, start as i64, fs::SEEK_SET) < 0 {
+            self.err = true;
+            return false;
+        }
+        let mut tmp = [0u8; fs::IO_MAX];
+        let mut left = len;
+        while left > 0 {
+            let want = left.min(tmp.len() as u64) as usize;
+            let r = fs::read(self.fd, &mut tmp[..want]);
+            if r <= 0 {
+                self.err = true;
+                break;
+            }
+            out.write(&tmp[..r as usize]);
+            left -= r as u64;
+        }
+        self.blen = 0;
+        self.bpos = 0;
+        self.eof = false;
+        self.push = None;
+        if fs::lseek(self.fd, cur as i64, fs::SEEK_SET) < 0 {
+            self.err = true;
+        }
+        left == 0
+    }
+}
+
+/// GNU cut_fields when the field delimiter equals the line delimiter (e.g.
+/// `cut -d $'\n' -f2`).  GNU treats every newline as a delimiter except the
+/// final newline before EOF, and its buffered-first-field path decides
+/// whether an empty trailing field exists; this is a direct port of that
+/// algorithm so those behaviours match byte for byte.
+fn cut_fields_same_delim(src: &mut CutByteSrc<'_>, o: &CutOpts<'_>, out: &mut dyn Sink) {
+    let delim = o.delim;
+    let term = o.term;
+    if src.peek().is_none() {
+        return;
+    }
+    let mut field_idx: u64 = 1;
+    let mut found_any = false;
+    let mut c: Option<u8> = None;
+    let buffer_first = o.suppress ^ !o.selected(1);
+    if buffer_first {
+        let mark = src.pos();
+        let mut field_len: u64 = 0;
+        let mut ended = false;
+        loop {
+            match src.get() {
+                None => break,
+                Some(b) if b == delim => {
+                    ended = true;
+                    break;
+                }
+                Some(_) => field_len += 1,
+            }
+        }
+        if !ended {
+            if !o.suppress {
+                if !src.copy_to(mark, field_len, out) {
+                    return;
+                }
+                out.write(&[term]);
+            }
+            return;
+        }
+        if o.selected(1) {
+            if !src.copy_to(mark, field_len, out) {
+                return;
+            }
+            if delim == term {
+                if src.peek().is_some() {
+                    found_any = true;
+                }
+            } else {
+                found_any = true;
+            }
+        }
+        field_idx += 1;
+        c = None;
+    }
+    loop {
+        let prev_c = c;
+        let want = o.selected(field_idx);
+        if want {
+            if found_any {
+                if let Some(sep) = o.out_delim {
+                    out.write(sep);
+                } else {
+                    out.write(&[delim]);
+                }
+            }
+            found_any = true;
+        }
+        loop {
+            match src.get() {
+                None => {
+                    c = None;
+                    break;
+                }
+                Some(b) if b == delim => {
+                    c = Some(b);
+                    break;
+                }
+                Some(b) => {
+                    if want {
+                        out.write(&[b]);
+                    }
+                }
+            }
+        }
+        if c == Some(delim) && src.peek().is_none() {
+            c = None;
+        }
+        if c == Some(delim) {
+            field_idx = field_idx.saturating_add(1);
+            continue;
+        }
+        if found_any || !(o.suppress && field_idx == 1) {
+            if c == Some(term) || prev_c != Some(term) || delim == term {
+                out.write(&[term]);
+            }
+        }
+        if c.is_none() {
+            break;
+        }
+        field_idx = 1;
+        found_any = false;
     }
 }
 
@@ -372,8 +777,22 @@ fn err_read(out: &mut dyn Sink, name: &[u8]) -> i32 {
     1
 }
 
+fn file_error(out: &mut dyn Sink, name: &[u8], msg: &str) -> i32 {
+    puts(out, "cut: ");
+    put_filename(out, name);
+    puts(out, ": ");
+    puts(out, msg);
+    puts(out, "\n");
+    1
+}
+
 /// Feed one memory buffer through the same line state machine as descriptors.
 fn cut_mem(data: &[u8], o: &CutOpts<'_>, out: &mut dyn Sink) -> i32 {
+    if o.mode == b'f' && o.delim == o.term {
+        let mut src = CutByteSrc::new_mem(data);
+        cut_fields_same_delim(&mut src, o, out);
+        return 0;
+    }
     let mut start = 0usize;
     while start < data.len() {
         let mut end = start;
@@ -400,6 +819,11 @@ fn cut_mem(data: &[u8], o: &CutOpts<'_>, out: &mut dyn Sink) -> i32 {
 /// newline. Empty input produces no output; an empty line still produces the
 /// newline.
 fn cut_fd(fd: u64, o: &CutOpts<'_>, out: &mut dyn Sink, label: &[u8]) -> i32 {
+    if o.mode == b'f' && o.delim == o.term {
+        let mut src = CutByteSrc::new_fd(fd);
+        cut_fields_same_delim(&mut src, o, out);
+        return if src.err { err_read(out, label) } else { 0 };
+    }
     let mut buf = [0u8; fs::IO_MAX];
     loop {
         let start = match fs::lseek(fd, 0, fs::SEEK_CUR) {
@@ -755,17 +1179,11 @@ pub(super) fn cmd_cut(
         let ap = to_str(&abs[..n]);
         match fs::stat(ap) {
             Some(st) if st.mode == fs::MODE_DIR => {
-                puts(out, "cut: ");
-                putb(out, a);
-                puts(out, ": is a directory\n");
-                status = 1;
+                status = file_error(out, a, "Is a directory");
                 continue;
             }
             None => {
-                puts(out, "cut: ");
-                putb(out, a);
-                puts(out, ": no such file\n");
-                status = 1;
+                status = file_error(out, a, "No such file or directory");
                 continue;
             }
             Some(_) => {}
@@ -773,10 +1191,7 @@ pub(super) fn cmd_cut(
         let fd = match fs::open(ap, false) {
             Some(f) => f,
             None => {
-                puts(out, "cut: ");
-                putb(out, a);
-                puts(out, ": no such file\n");
-                status = 1;
+                status = file_error(out, a, "No such file or directory");
                 continue;
             }
         };
