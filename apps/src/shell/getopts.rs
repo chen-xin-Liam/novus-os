@@ -125,6 +125,20 @@ pub(super) fn cmd_getopts(
     _stdin: &mut Stdin,
     out: &mut dyn Sink,
 ) -> i32 {
+    if cmd.argc >= 2 {
+        let a = cmd.argv[1];
+        if a == b"--" {
+            puts(out, "getopts: usage: getopts optstring name [arg ...]\n");
+            return 2;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            puts(out, "getopts: ");
+            putb(out, a);
+            puts(out, ": invalid option\n");
+            puts(out, "getopts: usage: getopts optstring name [arg ...]\n");
+            return 2;
+        }
+    }
     if cmd.argc < 3 {
         puts(out, "getopts: usage: getopts optstring name [arg ...]\n");
         return 2;

@@ -34,6 +34,9 @@ fn sym_part(out: &mut dyn Sink, allowed: u16, shift: u32) {
 fn print_mask(out: &mut dyn Sink, mask: u16, symbolic: bool, reusable: bool) {
     let allowed = (!mask) & 0o777;
     if symbolic {
+        if reusable {
+            puts(out, "umask -S ");
+        }
         puts(out, "u=");
         sym_part(out, allowed, 6);
         puts(out, ",g=");
@@ -244,7 +247,7 @@ pub(super) fn cmd_umask(
          * allowed set (bash: `umask -S 022` prints `u=rwx,g=rx,o=rx`); plain
          * `umask 022` and `umask -p 022` stay silent. */
         if symbolic {
-            print_mask(out, shell.umask, true, reusable);
+            print_mask(out, shell.umask, true, false);
         }
         return 0;
     }

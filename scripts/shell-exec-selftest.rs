@@ -1497,6 +1497,7 @@ fn main() {
     test_shell_posix_683_diag_and_let(&mut h);
     test_shell_posix_684_diag_printf_times(&mut h);
     test_shell_posix_685_diag_echo_printf_umask_hash(&mut h);
+    test_shell_posix_686_options_builtin_tree_du(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1591,7 +1592,7 @@ fn test_shell_posix_453(h: &mut Harness) {
     h.expect("alias3.dashdash", "alias -- p='echo 1'; alias p", 0, "alias p='echo 1'\n");
     h.expect("alias3.dashdash.list", "alias --", 0, "alias p='echo 1'\n");
     h.expect("alias3.use", "p there", 0, "1 there\n");
-    h.expect("alias3.badopt", "alias -q x", 2, "alias: invalid option -- 'q'\n");
+    h.expect("alias3.badopt", "alias -q x", 2, "alias: -q: invalid option\nalias: usage: alias [-p] [name[=value] ... ]\n");
     h.expect("alias3.missing", "alias nope", 1, "alias: nope: not found\n");
     h.expect("alias3.multiple", "alias b='echo 2'; alias c='echo 3'; alias p b", 0,
              "alias p='echo 1'\nalias b='echo 2'\n");
@@ -2830,7 +2831,7 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect_out("unalias.missing", "unalias nope", "unalias: nope: not found\n");
     h.expect_rc("unalias.missing.rc", "unalias nope", 1);
     h.expect("unalias.usage", "unalias", 2, "unalias: usage: unalias [-a] name [name ...]\n");
-    h.expect("unalias.badopt", "unalias -z x", 2, "unalias: invalid option -- 'z'\n");
+    h.expect("unalias.badopt", "unalias -z x", 2, "unalias: -z: invalid option\nunalias: usage: unalias [-a] name [name ...]\n");
     h.expect_out(
         "unalias.order",
         "alias a1='echo 1'; alias a2='echo 2'; alias a3='echo 3'; unalias a2; alias",
@@ -2929,7 +2930,7 @@ fn test_shell_posix_452(h: &mut Harness) {
     h.expect("alias2.p", "unalias -a; alias p1='echo 1'; alias -p", 0, "alias p1='echo 1'\n");
     h.expect("alias2.p.operand", "alias -p p1", 0, "alias p1='echo 1'\n");
     h.expect("alias2.missing", "alias nope", 1, "alias: nope: not found\n");
-    h.expect("alias2.badopt", "alias -z x", 2, "alias: invalid option -- 'z'\n");
+    h.expect("alias2.badopt", "alias -z x", 2, "alias: -z: invalid option\nalias: usage: alias [-p] [name[=value] ... ]\n");
     h.expect_out("alias2.set", "alias p2='echo 2'; p2", "2\n");
 
     /* ---- exit ---- */
@@ -3107,12 +3108,12 @@ fn test_shell_posix_454(h: &mut Harness) {
     h.expect("type.notfound", "type nope", 1, "type: nope: not found\n");
     h.expect("type.cont", "type echo nope ls", 1, "echo is a shell builtin\ntype: nope: not found\nls is a shell builtin\n");
     h.expect("type.t", "type -t echo browser nsh", 0, "builtin\nfile\nfile\n");
-    h.expect("type.t.nf", "type -t nope", 1, "type: nope: not found\n");
+    h.expect("type.t.nf", "type -t nope", 1, "");
     h.expect("type.p", "type -p echo browser", 0, "/Novus/bin/browser.nuc\n");
     h.expect("type.none", "type", 0, "");
     h.expect("type.alias", "alias ll='ls -l'; type ll; type -t ll; type -a ll", 0, "ll is aliased to 'ls -l'\nalias\nll is aliased to 'ls -l'\n");
-    h.expect("type.unalias", "alias ll='echo aliased'; unalias ll; type -t ll", 1, "type: ll: not found\n");
-    h.expect("type.badopt", "type -x echo", 2, "type: -x: invalid option\ntype: usage: type [-apt] name [name ...]\n");
+    h.expect("type.unalias", "alias ll='echo aliased'; unalias ll; type -t ll", 1, "");
+    h.expect("type.badopt", "type -x echo", 2, "type: -x: invalid option\ntype: usage: type [-afptP] name [name ...]\n");
 
     /* ---- alias name validation ---- */
     h.sh = Shell::new(0);
@@ -24995,4 +24996,144 @@ fn test_shell_posix_685_diag_echo_printf_umask_hash(h: &mut Harness) {
     h.expect_out("n685.hash.badopt", "hash -X; echo rc=$?",
         "hash: -X: invalid option\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\nrc=2\n");
     h.expect_out("n685.hash.r_clear", "hash -r; hash", "hash: hash table empty\n");
+}
+
+fn test_shell_posix_686_options_builtin_tree_du(h: &mut Harness) {
+    let setup = "rm -rf /p686; mkdir -p /p686/d/sub/deep /p686/du/sub; \
+        printf 'abc' > /p686/du/a; printf '12345' > /p686/du/sub/b; \
+        printf 'x' > /p686/d/a; printf 'h' > /p686/d/.hidden; \
+        printf 'y' > /p686/d/sub/f; ";
+
+    /* export: -p declaration form, -n unexport, option/identifier diagnostics. */
+    h.expect_out("n686.export.p_value", "export A=1; export -p | grep '^declare -x A='",
+        "declare -x A=\"1\"\n");
+    h.expect_out("n686.export.p_quote", "export V='a b\"c$d'; export -p | grep '^declare -x V='",
+        "declare -x V=\"a b\\\"c\\$d\"\n");
+    h.expect_out("n686.export.n_env", "export FOO=bar; export -n FOO; env | grep FOO; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("n686.export.n_p", "export FOO=bar; export -n FOO; export -p | grep FOO; echo rc=$?",
+        "rc=1\n");
+    h.expect_out("n686.export.bad_opt", "export -x; echo rc=$?",
+        "export: -x: invalid option\nexport: usage: export [-fn] [name[=value] ...] or export -p\nrc=2\n");
+    h.expect_out("n686.export.bad_long", "export --bad; echo rc=$?",
+        "export: --: invalid option\nexport: usage: export [-fn] [name[=value] ...] or export -p\nrc=2\n");
+    h.expect_out("n686.export.bad_ident_eq", "export =x; echo rc=$?",
+        "export: : not a valid identifier\nrc=1\n");
+    h.expect_out("n686.export.bad_ident_digit", "export 1bad=x; echo rc=$?",
+        "export: 1bad: not a valid identifier\nrc=1\n");
+    h.expect_out("n686.export.func_missing", "export -f nope; echo rc=$?",
+        "export: nope: not a function\nrc=1\n");
+    h.expect_out("n686.export.dashdash", "export -- ZZ=ok; export -p | grep ZZ",
+        "declare -x ZZ=\"ok\"\n");
+
+    /* unset: option parsing, -f/-n leave variables intact, -- terminator. */
+    h.expect_out("n686.unset.bad_opt", "unset -Z; echo rc=$?",
+        "unset: -Z: invalid option\nunset: usage: unset [-f] [-v] [-n] [name ...]\nrc=2\n");
+    h.expect_out("n686.unset.bad_long", "unset --bad; echo rc=$?",
+        "unset: --: invalid option\nunset: usage: unset [-f] [-v] [-n] [name ...]\nrc=2\n");
+    h.expect_out("n686.unset.dashdash", "X=1; unset -- X; echo ${X-unset}", "unset\n");
+    h.expect_out("n686.unset.func_keep", "X=1; unset -f X; echo $X", "1\n");
+    h.expect_out("n686.unset.name_keep", "X=1; unset -n X; echo $X", "1\n");
+    h.expect_out("n686.unset.var_del", "X=1; unset -v X; echo ${X-unset}", "unset\n");
+
+    /* which: no operands status 1, -- terminator and -a accepted. */
+    h.expect_out("n686.which.no_args", "which; echo rc=$?", "rc=1\n");
+    h.expect_out("n686.which.dashdash", "which -- ls; echo rc=$?",
+        "ls is a shell builtin\nrc=0\n");
+    h.expect_out("n686.which.a_flag", "which -a ls; echo rc=$?",
+        "ls is a shell builtin\nrc=0\n");
+    h.expect_out("n686.which.bad_opt", "which -Z ls; echo rc=$?",
+        "which: illegal option -- Z\nwhich: usage: which [-a] args\nrc=2\n");
+
+    /* type: GNU usage, long-option token, silent -t/-p not found, -f/-P. */
+    h.expect_out("n686.type.t_missing_quiet", "type -t nosuch; echo rc=$?", "rc=1\n");
+    h.expect_out("n686.type.p_missing_quiet", "type -p nosuch; echo rc=$?", "rc=1\n");
+    h.expect_out("n686.type.f_flag", "type -f ls", "ls is a shell builtin\n");
+    h.expect_out("n686.type.P_missing", "type -P nosuch; echo rc=$?", "rc=1\n");
+    h.expect_out("n686.type.bad_long", "type --bad; echo rc=$?",
+        "type: --: invalid option\ntype: usage: type [-afptP] name [name ...]\nrc=2\n");
+
+    /* unalias/alias option diagnostics and -a absorbing extra names. */
+    h.expect_out("n686.unalias.a_extra",
+        "alias x=y; unalias -a extra; echo rc=$?; alias x; echo rc=$?",
+        "rc=0\nalias: x: not found\nrc=1\n");
+    h.expect_out("n686.alias.px", "alias -px; echo rc=$?",
+        "alias: -x: invalid option\nalias: usage: alias [-p] [name[=value] ... ]\nrc=2\n");
+    h.expect_out("n686.alias.x", "alias -x; echo rc=$?",
+        "alias: -x: invalid option\nalias: usage: alias [-p] [name[=value] ... ]\nrc=2\n");
+
+    /* getopts rejects its own options with GNU wording. */
+    h.expect_out("n686.getopts.bad_opt", "getopts -x; echo rc=$?",
+        "getopts: -x: invalid option\ngetopts: usage: getopts optstring name [arg ...]\nrc=2\n");
+    h.expect_out("n686.getopts.bad_opt_arg", "getopts -x o; echo rc=$?",
+        "getopts: -x: invalid option\ngetopts: usage: getopts optstring name [arg ...]\nrc=2\n");
+    h.expect_out("n686.getopts.dashdash", "getopts -- a; echo rc=$?",
+        "getopts: usage: getopts optstring name [arg ...]\nrc=2\n");
+
+    /* hash: -t/-d require a name, long option token, lone -p pathname. */
+    h.expect_out("n686.hash.t_missing", "hash -t; echo rc=$?",
+        "hash: -t: option requires an argument\nrc=1\n");
+    h.expect_out("n686.hash.d_missing", "hash -d; echo rc=$?",
+        "hash: -d: option requires an argument\nrc=1\n");
+    h.expect_out("n686.hash.bad_long", "hash --bad; echo rc=$?",
+        "hash: --: invalid option\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\nrc=2\n");
+    h.expect_out("n686.hash.p_lone", "hash -r; hash -p /x; echo rc=$?",
+        "hash: hash table empty\nrc=0\n");
+    h.expect_out("n686.hash.p_missing", "hash -p; echo rc=$?",
+        "hash: -p: option requires an argument\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\nrc=2\n");
+
+    /* umask -p -S without mode emits the reusable `umask -S` form. */
+    h.expect_out("n686.umask.pS_no_mode",
+        "umask 022; umask -p -S; umask -pS; umask -p -S 077; umask -S 022; umask 022",
+        "umask -S u=rwx,g=rx,o=rx\numask -S u=rwx,g=rx,o=rx\nu=rwx,g=,o=\nu=rwx,g=rx,o=rx\n");
+
+    /* tree: -a hidden entries, -d directories only, -L depth limit, diagnostics. */
+    h.expect_out("n686.tree.d_only", &format!("{setup} tree -d /p686/d"),
+        "/p686/d\n  sub\n    deep\n");
+    h.expect_out("n686.tree.L1", &format!("{setup} tree -L 1 /p686/d"),
+        "/p686/d\n  sub\n  a\n");
+    h.expect_out("n686.tree.a", &format!("{setup} tree -a /p686/d"),
+        "/p686/d\n  sub\n    deep\n    f\n  a\n  .hidden\n");
+    h.expect_out("n686.tree.ad", &format!("{setup} tree -ad /p686/d"),
+        "/p686/d\n  sub\n    deep\n");
+    h.expect_out("n686.tree.bad_opt", "tree -Z /p686/d; echo rc=$?",
+        "tree: invalid option -- 'Z'\ntree: usage: tree [-ad] [-L level] [directory]\nrc=2\n");
+    h.expect_out("n686.tree.bad_level", "tree -L x /p686/d; echo rc=$?",
+        "tree: invalid level 'x'\ntree: usage: tree [-ad] [-L level] [directory]\nrc=2\n");
+
+    /* du: -d/--max-depth limit reported depth, invalid/missing depth diagnostics. */
+    h.expect_out("n686.du.d0", &format!("{setup} du -d 0 /p686/du"),
+        "2\t/p686/du\n");
+    h.expect_out("n686.du.d1", &format!("{setup} du -d 1 /p686/du"),
+        "1\t/p686/du/sub\n2\t/p686/du\n");
+    h.expect_out("n686.du.long_depth", &format!("{setup} du --max-depth=1 /p686/du"),
+        "1\t/p686/du/sub\n2\t/p686/du\n");
+    h.expect_out("n686.du.a_depth", &format!("{setup} du -a -d 1 /p686/du"),
+        "1\t/p686/du/sub\n1\t/p686/du/a\n2\t/p686/du\n");
+    h.expect_out("n686.du.bad_depth", "du -d x; echo rc=$?",
+        "du: invalid maximum depth 'x'\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n686.du.missing_depth", "du -d; echo rc=$?",
+        "du: option requires an argument -- 'd'\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n686.du.long_bad_depth", "du --max-depth=x; echo rc=$?",
+        "du: invalid maximum depth 'x'\nTry 'du --help' for more information.\nrc=1\n");
+
+    /* New `builtin` builtin (templates/shell-command/README.md). */
+    h.expect_out("n686.builtin.which", "which builtin", "builtin is a shell builtin\n");
+    h.expect_out("n686.builtin.type", "type builtin", "builtin is a shell builtin\n");
+    h.expect_out("n686.builtin.help", "help builtin",
+        "Usage: builtin [shell-builtin [arg ...]]\nRun a shell built-in directly, bypassing aliases and external commands.\nWith no arguments, succeed silently; unknown names fail with status 1.\n");
+    h.expect_out("n686.builtin.no_args", "builtin; echo rc=$?", "rc=0\n");
+    h.expect_out("n686.builtin.run", "builtin -- echo hi; echo rc=$?", "hi\nrc=0\n");
+    h.expect_out("n686.builtin.not_found", "builtin nosuch; echo rc=$?",
+        "builtin: nosuch: not a shell builtin\nrc=1\n");
+    h.expect_out("n686.builtin.bad_opt", "builtin -x; echo rc=$?",
+        "builtin: -x: invalid option\nbuiltin: usage: builtin [shell-builtin [arg ...]]\nrc=2\n");
+    h.expect_out("n686.builtin.bad_long", "builtin --version; echo rc=$?",
+        "builtin: --: invalid option\nbuiltin: usage: builtin [shell-builtin [arg ...]]\nrc=2\n");
+    h.expect_out("n686.builtin.bypass_alias",
+        "alias printf='echo ALIAS'; builtin printf 'hi\\n'; unalias printf; echo rc=$?",
+        "hi\nrc=0\n");
+    h.expect_out("n686.builtin.help_head", "builtin --help | head -n 1",
+        "Usage: builtin [shell-builtin [arg ...]]\n");
+    h.expect_out("n686.builtin.stateful", "builtin cd /p686; pwd; cd /", "/p686\n");
 }

@@ -478,6 +478,7 @@ struct Var {
     val: [u8; 64],
     nlen: usize,
     vlen: usize,
+    exported: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +610,7 @@ impl Shell {
                 val: [0u8; 64],
                 nlen: 0,
                 vlen: 0,
+                exported: true,
             }; VAR_MAX],
             vcount: 0,
             aliases: [Alias {
@@ -741,7 +743,28 @@ impl Shell {
             let m = fit_bytes(val, 64);
             self.vars[i].val[..m].copy_from_slice(&val[..m]);
             self.vars[i].vlen = m;
+            self.vars[i].exported = true;
             self.vcount += 1;
+        }
+    }
+
+    /// Whether a variable is currently exported (`export -p`, `env`).
+    pub fn is_var_exported(&self, name: &[u8]) -> bool {
+        for v in self.vars.iter().take(self.vcount) {
+            if v.nlen == name.len() && &v.name[..v.nlen] == name {
+                return v.exported;
+            }
+        }
+        false
+    }
+
+    /// Change a variable's export attribute without touching its value.
+    pub fn set_var_exported(&mut self, name: &[u8], on: bool) {
+        for v in self.vars.iter_mut().take(self.vcount) {
+            if v.nlen == name.len() && &v.name[..v.nlen] == name {
+                v.exported = on;
+                return;
+            }
         }
     }
 

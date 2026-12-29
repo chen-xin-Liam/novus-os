@@ -6733,7 +6733,7 @@ fn env_print_vars(shell: &Shell, out: &mut dyn Sink, null: bool) {
      * a bare "=" line, so plain `env` (and `export` with no arguments)
      * showed 28 junk lines after the real variables. */
     for v in shell.vars.iter().take(shell.vcount) {
-        if v.nlen == 0 {
+        if v.nlen == 0 || !v.exported {
             continue;
         }
         putb(out, &v.name[..v.nlen]);
@@ -7151,12 +7151,87 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     rc
 }
 
+const EXPORT_USAGE: &[u8] = b"export: usage: export [-fn] [name[=value] ...] or export -p\n";
+
+fn export_put_quoted(out: &mut dyn Sink, val: &[u8]) {
+    for &c in val {
+        match c {
+            b'\\' | b'"' | b'$' | b'`' => {
+                putc(out, b'\\');
+                putc(out, c);
+            }
+            b'\n' => putc(out, b'\n'),
+            _ => putc(out, c),
+        }
+    }
+}
+
+fn export_print(shell: &Shell, out: &mut dyn Sink) {
+    let mut i = 0usize;
+    while i < shell.var_count() {
+        if let Some((name, val)) = shell.var_at(i) {
+            if shell.is_var_exported(name) {
+                puts(out, "declare -x ");
+                putb(out, name);
+                puts(out, "=\"");
+                export_put_quoted(out, val);
+                puts(out, "\"\n");
+            }
+        }
+        i += 1;
+    }
+}
+
 fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc <= 1 {
+    let mut print_mode = false;
+    let mut unexport = false;
+    let mut funcs = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "export: --: invalid option\n");
+                out.write(EXPORT_USAGE);
+                return 2;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => print_mode = true,
+                    b'n' => unexport = true,
+                    b'f' => funcs = true,
+                    _ => {
+                        puts(out, "export: -");
+                        putc(out, f);
+                        puts(out, ": invalid option\n");
+                        out.write(EXPORT_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    if print_mode {
+        export_print(shell, out);
+        return 0;
+    }
+    if k >= cmd.argc {
+        if k > 1 || unexport || funcs {
+            return 0;
+        }
         return cmd_env(shell, cmd, _stdin, out);
     }
-    for k in 1..cmd.argc {
+    let mut status = 0;
+    while k < cmd.argc {
         let a = cmd.argv[k];
+        k += 1;
         let mut eq = None;
         for (i, &b) in a.iter().enumerate() {
             if b == b'=' {
@@ -7164,35 +7239,86 @@ fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
                 break;
             }
         }
+        let name = match eq {
+            Some(p) => &a[..p],
+            None => a,
+        };
+        if !read_is_ident(name) {
+            puts(out, "export: ");
+            putb(out, name);
+            puts(out, ": not a valid identifier\n");
+            status = 1;
+            continue;
+        }
+        if funcs {
+            puts(out, "export: ");
+            putb(out, name);
+            puts(out, ": not a function\n");
+            status = 1;
+            continue;
+        }
         match eq {
             Some(p) => {
-                shell.set_var(&a[..p], &a[p + 1..]);
+                shell.set_var(name, &a[p + 1..]);
+                shell.set_var_exported(name, !unexport);
             }
             None => {
-                // Export an existing variable (no value change). Copy the value
-                // out first so the immutable borrow ends before the mutable one.
-                if let Some(val) = shell.get_var(a) {
-                    let mut v = [0u8; 64];
-                    let mut vl = 0;
-                    for &b in val {
-                        if vl < 64 {
-                            v[vl] = b;
-                            vl += 1;
-                        }
-                    }
-                    shell.set_var(a, &v[..vl]);
+                if unexport {
+                    shell.set_var_exported(name, false);
+                } else if shell.get_var(name).is_some() {
+                    shell.set_var_exported(name, true);
                 }
             }
         }
     }
-    0
+    status
 }
 
 fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    for k in 1..cmd.argc {
-        shell.del_var(cmd.argv[k]);
+    let mut unset_vars = false;
+    let mut saw_opt = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "unset: --: invalid option\n");
+                puts(out, "unset: usage: unset [-f] [-v] [-n] [name ...]\n");
+                return 2;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'v' => {
+                        unset_vars = true;
+                        saw_opt = true;
+                    }
+                    b'f' | b'n' => {
+                        saw_opt = true;
+                    }
+                    _ => {
+                        puts(out, "unset: -");
+                        putc(out, f);
+                        puts(out, ": invalid option\n");
+                        puts(out, "unset: usage: unset [-f] [-v] [-n] [name ...]\n");
+                        return 2;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        break;
     }
-    let _ = out;
+    if !saw_opt || unset_vars {
+        while k < cmd.argc {
+            shell.del_var(cmd.argv[k]);
+            k += 1;
+        }
+    }
     0
 }
 
@@ -8692,19 +8818,22 @@ fn cmd_hash(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         }
         if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
             if a.len() > 2 && a[1] == b'-' {
-                puts(out, "hash: ");
-                putb(out, a);
-                puts(out, ": invalid option\n");
+                puts(out, "hash: --: invalid option\n");
                 puts(out, HASH_USAGE);
                 puts(out, "\n");
                 return 2;
             }
             if a == b"-p" {
-                if i + 2 >= cmd.argc {
+                if i + 1 >= cmd.argc {
                     puts(out, "hash: -p: option requires an argument\n");
                     puts(out, HASH_USAGE);
                     puts(out, "\n");
                     return 2;
+                }
+                if i + 2 >= cmd.argc {
+                    /* A lone pathname has no NAME to bind; bash accepts it
+                     * and displays the table. */
+                    break;
                 }
                 if npairs < MAX_ARGS {
                     ppaths[npairs] = cmd.argv[i + 1];
@@ -8738,6 +8867,12 @@ fn cmd_hash(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             nnames += 1;
         }
         i += 1;
+    }
+    if (mode == b't' || mode == b'd') && nnames == 0 {
+        puts(out, "hash: -");
+        putc(out, mode);
+        puts(out, ": option requires an argument\n");
+        return 1;
     }
     if clear_flag {
         shell.hash_clear();
@@ -10955,8 +11090,32 @@ fn cmd_which(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
      * script testing `which foo && run` used to take the "not found" line as
      * success because the status was always 0. */
     let mut status = 0;
-    for k in 1..cmd.argc {
-        let name = cmd.argv[k];
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a == b"-a" {
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            puts(out, "which: illegal option -- ");
+            putc(out, a[1]);
+            puts(out, "\nwhich: usage: which [-a] args\n");
+            return 2;
+        }
+        break;
+    }
+    if k >= cmd.argc {
+        return 1;
+    }
+    for i in k..cmd.argc {
+        let name = cmd.argv[i];
         if is_builtin(name) {
             putb(out, name);
             puts(out, " is a shell builtin\n");
@@ -11008,6 +11167,11 @@ fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             break;
         }
         if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "type: --: invalid option\n");
+                puts(out, "type: usage: type [-afptP] name [name ...]\n");
+                return 2;
+            }
             let mut ok = true;
             let mut bad = 0u8;
             for &f in &a[1..] {
@@ -11015,9 +11179,12 @@ fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
                     b't' => want_t = true,
                     b'a' => want_a = true,
                     b'p' => want_p = true,
+                    b'P' => want_p = true,
+                    b'f' => {}
                     _ => {
                         ok = false;
                         bad = f;
+                        break;
                     }
                 }
             }
@@ -11025,7 +11192,7 @@ fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
                 puts(out, "type: -");
                 putc(out, bad);
                 puts(out, ": invalid option\n");
-                puts(out, "type: usage: type [-apt] name [name ...]\n");
+                puts(out, "type: usage: type [-afptP] name [name ...]\n");
                 return 2;
             }
             k += 1;
@@ -11091,9 +11258,11 @@ fn cmd_type(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             }
         }
         if !found {
-            puts(out, "type: ");
-            putb(out, name);
-            puts(out, ": not found\n");
+            if !want_t && !want_p {
+                puts(out, "type: ");
+                putb(out, name);
+                puts(out, ": not found\n");
+            }
             status = 1;
         }
     }
@@ -11222,6 +11391,60 @@ fn cmd_command(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Si
     sub.too_long = cmd.too_long;
     sub.bad_fd = cmd.bad_fd;
     run_direct(shell, &sub, stdin, out)
+}
+
+const BUILTIN_USAGE: &str = "builtin: usage: builtin [shell-builtin [arg ...]]\n";
+const BUILTIN_HELP: &[u8] = b"Usage: builtin [shell-builtin [arg ...]]\nExecute shell builtins.\n\nRun the shell builtin NAME with ARGUMENTS without alias lookup or\nexternal command resolution.\n";
+
+/// `builtin [name [args...]]`: run a shell builtin directly, bypassing the
+/// alias table and external commands. With no arguments it succeeds quietly.
+fn cmd_builtin(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a == b"--help" {
+            out.write(BUILTIN_HELP);
+            return 2;
+        }
+        if a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "builtin: --: invalid option\n");
+            } else {
+                puts(out, "builtin: -");
+                putc(out, a[1]);
+                puts(out, ": invalid option\n");
+            }
+            out.write(BUILTIN_USAGE.as_bytes());
+            return 2;
+        }
+        break;
+    }
+    if k >= cmd.argc {
+        return 0;
+    }
+    let name = cmd.argv[k];
+    let Some(f) = lookup_builtin(name) else {
+        puts(out, "builtin: ");
+        putb(out, name);
+        puts(out, ": not a shell builtin\n");
+        return 1;
+    };
+    let mut sub = Cmd::new();
+    sub.argc = cmd.argc - k;
+    for i in 0..sub.argc {
+        sub.argv[i] = cmd.argv[k + i];
+    }
+    sub.redir_in = cmd.redir_in;
+    sub.redir_out = cmd.redir_out;
+    sub.append = cmd.append;
+    sub.too_long = cmd.too_long;
+    sub.bad_fd = cmd.bad_fd;
+    sub.subst_status = cmd.subst_status;
+    f(shell, &sub, stdin, out)
 }
 
 const TOUCH_HELP: &[u8] = br#"Usage: touch [OPTION]... FILE...
@@ -13945,7 +14168,13 @@ fn tail_stream(stdin: &mut Stdin, from: LineFrom, hdr: &mut Hdr, out: &mut dyn S
  * 4 MiB (NUC_STACK_MAX), so this is far above anything real. */
 const TREE_MAX_DEPTH: usize = 64;
 
-fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn Sink, status: &mut i32) {
+struct TreeOpts {
+    all: bool,
+    dirs_only: bool,
+    max_depth: usize,
+}
+
+fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, opts: &TreeOpts, out: &mut dyn Sink, status: &mut i32) {
     // Indentation.
     for _ in 0..depth {
         puts(out, "  ");
@@ -13974,6 +14203,9 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
     if st.mode != fs::MODE_DIR {
         return;
     }
+    if depth >= opts.max_depth {
+        return;
+    }
     let mut index = 0usize;
     loop {
         let e = match dir_entry_at(ap, index) {
@@ -13990,35 +14222,127 @@ fn tree_walk(shell: &Shell, ap: &str, path: &[u8], depth: usize, out: &mut dyn S
                 return;
             }
         };
-        if is_dot_entry(e.name()) {
+        let nm = e.name();
+        if is_dot_entry(nm) {
             index += 1;
             continue;
         }
-        let nm = e.name();
+        if !opts.all && nm.starts_with('.') {
+            index += 1;
+            continue;
+        }
+        if opts.dirs_only && e.mode != fs::MODE_DIR {
+            index += 1;
+            continue;
+        }
         let mut child = [0u8; PATH_MAX];
         let cl = join_path(path, nm.as_bytes(), &mut child);
         let mut cab = [0u8; PATH_MAX];
         let cn = shell.abs_path(&child[..cl], &mut cab);
         let cap = to_str(&cab[..cn]);
-        tree_walk(shell, cap, &child[..cl], depth + 1, out, status);
+        tree_walk(shell, cap, &child[..cl], depth + 1, opts, out, status);
         index += 1;
     }
 }
 
+const TREE_USAGE: &[u8] = b"tree: usage: tree [-ad] [-L level] [directory]\n";
+const TREE_HELP: &[u8] = b"Usage: tree [OPTION]... [DIR]\nList the contents of a directory tree.\n\n  -a        show hidden files\n  -d        list directories only\n  -L LEVEL  descend at most LEVEL directory levels\n";
+
 fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let target = if cmd.argc > 1 { cmd.argv[1] } else { b"." };
+    let mut opts = TreeOpts { all: false, dirs_only: false, max_depth: TREE_MAX_DEPTH };
+    let mut target: Option<&[u8]> = None;
+    let mut opts_done = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a == b"--help" {
+            out.write(TREE_HELP);
+            return 0;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "tree: --: invalid option\n");
+                out.write(TREE_USAGE);
+                return 2;
+            }
+            let mut j = 1usize;
+            while j < a.len() {
+                match a[j] {
+                    b'a' => opts.all = true,
+                    b'd' => opts.dirs_only = true,
+                    b'L' => {
+                        let val: &[u8] = if j + 1 < a.len() {
+                            &a[j + 1..]
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            cmd.argv[k]
+                        } else {
+                            puts(out, "tree: option requires an argument -- 'L'\n");
+                            out.write(TREE_USAGE);
+                            return 2;
+                        };
+                        if val.is_empty() {
+                            puts(out, "tree: invalid level '\n");
+                            out.write(TREE_USAGE);
+                            return 2;
+                        }
+                        let mut n = 0usize;
+                        let mut ok = true;
+                        for &c in val {
+                            if c.is_ascii_digit() {
+                                n = n.saturating_mul(10).saturating_add((c - b'0') as usize);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            puts(out, "tree: invalid level '");
+                            putb(out, val);
+                            puts(out, "'\n");
+                            out.write(TREE_USAGE);
+                            return 2;
+                        }
+                        opts.max_depth = n;
+                        j = a.len();
+                        continue;
+                    }
+                    _ => {
+                        puts(out, "tree: invalid option -- '");
+                        putc(out, a[j]);
+                        puts(out, "'\n");
+                        out.write(TREE_USAGE);
+                        return 2;
+                    }
+                }
+                j += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if target.is_none() {
+            target = Some(a);
+        }
+        k += 1;
+    }
+    let target = target.unwrap_or(b".");
     if target.is_empty() {
         /* Keep the empty operand out of abs_path so it fails as a path
          * error instead of walking the current directory. */
         let mut status = 0;
-        tree_walk(shell, "", target, 0, out, &mut status);
+        tree_walk(shell, "", target, 0, &opts, out, &mut status);
         return status;
     }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(target, &mut abs);
     let ap = to_str(&abs[..n]);
     let mut status = 0;
-    tree_walk(shell, ap, target, 0, out, &mut status);
+    tree_walk(shell, ap, target, 0, &opts, out, &mut status);
     status
 }
 
@@ -14036,13 +14360,22 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             opts_done = true;
             continue;
         }
-        if !opts_done && a == b"-p" {
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" && !a.contains(&b'=') {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "alias: --: invalid option\n");
+                puts(out, "alias: usage: alias [-p] [name[=value] ... ]\n");
+                return 2;
+            }
+            for &f in &a[1..] {
+                if f != b'p' {
+                    puts(out, "alias: -");
+                    putc(out, f);
+                    puts(out, ": invalid option\n");
+                    puts(out, "alias: usage: alias [-p] [name[=value] ... ]\n");
+                    return 2;
+                }
+            }
             continue;
-        } else if !opts_done && !a.is_empty() && a[0] == b'-' && a != b"-" && !a.contains(&b'=') {
-            puts(out, "alias: invalid option -- '");
-            putc(out, a[1]);
-            puts(out, "'\n");
-            return 2;
         } else {
             has_operand = true;
         }
@@ -14056,7 +14389,7 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             skip_opts = false;
             continue;
         }
-        if skip_opts && a == b"-p" {
+        if skip_opts && a.len() > 1 && a[0] == b'-' && a != b"-" && a.iter().skip(1).all(|&c| c == b'p') {
             continue;
         }
         skip_opts = false;
@@ -14143,17 +14476,36 @@ fn cmd_unalias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
         return 2;
     }
     let mut status = 0;
-    for k in 1..cmd.argc {
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
         let a = cmd.argv[k];
-        if a == b"-a" {
-            shell.clear_aliases();
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
             continue;
         }
-        if a.len() > 1 && a[0] == b'-' {
-            puts(out, "unalias: invalid option -- '");
-            putc(out, a[1]);
-            puts(out, "'\n");
-            return 2;
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "unalias: --: invalid option\n");
+                puts(out, "unalias: usage: unalias [-a] name [name ...]\n");
+                return 2;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'a' => {
+                        shell.clear_aliases();
+                        return 0;
+                    }
+                    _ => {
+                        puts(out, "unalias: -");
+                        putc(out, f);
+                        puts(out, ": invalid option\n");
+                        puts(out, "unalias: usage: unalias [-a] name [name ...]\n");
+                        return 2;
+                    }
+                }
+            }
         }
         if !shell.del_alias(a) {
             puts(out, "unalias: ");
@@ -14161,6 +14513,7 @@ fn cmd_unalias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
             puts(out, ": not found\n");
             status = 1;
         }
+        k += 1;
     }
     status
 }
@@ -14474,6 +14827,7 @@ struct DuOpts {
     total: bool,
     human: bool,
     bytes: bool,
+    max_depth: usize,
 }
 
 /* Each file occupies at least one 1 KiB block in the block-counting modes,
@@ -14500,7 +14854,7 @@ fn du_blocks(bytes: u64) -> u64 {
 /// Sum a tree without keeping descriptors open across recursion (same
 /// one-entry-at-a-time walk as find/tree). Directories have no bytes of their
 /// own in this VFS, so only regular files contribute.
-fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
+fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, depth: usize, root: bool,
            out: &mut dyn Sink, status: &mut i32) -> (u64, u64) {
     let Some(st) = fs::stat(to_str(path)) else {
         puts(out, "du: cannot access '");
@@ -14512,7 +14866,7 @@ fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
     if st.mode != fs::MODE_DIR {
         let sz = st.size as u64;
         let bl = du_blocks(sz);
-        if root || (opts.all && !opts.summary) {
+        if root || (opts.all && !opts.summary && depth <= opts.max_depth) {
             du_print(out, sz, bl, disp, opts);
         }
         return (sz, bl);
@@ -14549,7 +14903,7 @@ fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
             continue;
         }
         if entry.mode == fs::MODE_DIR {
-            let (b, u) = du_walk(&cpath[..cl], &cdisp[..dl], opts, false, out, status);
+            let (b, u) = du_walk(&cpath[..cl], &cdisp[..dl], opts, depth + 1, false, out, status);
             total += b;
             total_blocks += u;
         } else {
@@ -14559,7 +14913,7 @@ fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
                     let bl = du_blocks(sz);
                     total += sz;
                     total_blocks += bl;
-                    if opts.all && !opts.summary {
+                    if opts.all && !opts.summary && depth + 1 <= opts.max_depth {
                         du_print(out, sz, bl, &cdisp[..dl], opts);
                     }
                 }
@@ -14572,7 +14926,7 @@ fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
             }
         }
     }
-    if root || !opts.summary {
+    if root || (!opts.summary && depth <= opts.max_depth) {
         du_print(out, total, total_blocks, disp, opts);
     }
     (total, total_blocks)
@@ -14644,7 +14998,7 @@ or available locally via: info '(coreutils) du invocation'
 "#;
 
 fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut opts = DuOpts { all: false, summary: false, total: false, human: false, bytes: false };
+    let mut opts = DuOpts { all: false, summary: false, total: false, human: false, bytes: false, max_depth: usize::MAX };
     let mut operands = 0usize;
     let mut status = 0i32;
     let mut grand = 0u64;
@@ -14696,10 +15050,12 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                         puts(out, "' doesn't allow an argument\nTry 'du --help' for more information.\n");
                         return 1;
                     }
+                    let mut arg_val: Option<&[u8]> = val_part;
                     if need_arg {
-                        if val_part.is_none() {
+                        if arg_val.is_none() {
                             if i + 1 < cmd.argc {
                                 i += 1;
+                                arg_val = Some(cmd.argv[i]);
                             } else {
                                 puts(out, "du: option '--");
                                 putb(out, name);
@@ -14707,6 +15063,26 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                                 return 1;
                             }
                         }
+                    }
+                    if name == b"max-depth" {
+                        let val = arg_val.unwrap_or(b"");
+                        let mut n = 0usize;
+                        let mut ok = !val.is_empty();
+                        for &c in val {
+                            if c.is_ascii_digit() {
+                                n = n.saturating_mul(10).saturating_add((c - b'0') as usize);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            puts(out, "du: invalid maximum depth '");
+                            out.write(val);
+                            puts(out, "'\nTry 'du --help' for more information.\n");
+                            return 1;
+                        }
+                        opts.max_depth = n;
                     }
                     if name == b"help" {
                         out.write(DU_HELP);
@@ -14728,7 +15104,9 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                     i += 1;
                     continue;
                 }
-                for &c in &raw[1..] {
+                let mut j = 1usize;
+                while j < raw.len() {
+                    let c = raw[j];
                     match c {
                         b'a' => opts.all = true,
                         b's' => opts.summary = true,
@@ -14736,6 +15114,36 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                         b'h' => opts.human = true,
                         b'b' => opts.bytes = true,
                         b'k' => {}
+                        b'd' => {
+                            let val: &[u8] = if j + 1 < raw.len() {
+                                &raw[j + 1..]
+                            } else if i + 1 < cmd.argc {
+                                i += 1;
+                                cmd.argv[i]
+                            } else {
+                                puts(out, "du: option requires an argument -- 'd'\nTry 'du --help' for more information.\n");
+                                return 1;
+                            };
+                            let mut n = 0usize;
+                            let mut ok = !val.is_empty();
+                            for &ch in val {
+                                if ch.is_ascii_digit() {
+                                    n = n.saturating_mul(10).saturating_add((ch - b'0') as usize);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                puts(out, "du: invalid maximum depth '");
+                                out.write(val);
+                                puts(out, "'\nTry 'du --help' for more information.\n");
+                                return 1;
+                            }
+                            opts.max_depth = n;
+                            j = raw.len();
+                            continue;
+                        }
                         _ => {
                             puts(out, "du: invalid option -- '");
                             putc(out, c);
@@ -14743,6 +15151,7 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                             return 1;
                         }
                     }
+                    j += 1;
                 }
                 i += 1;
                 continue;
@@ -14756,14 +15165,14 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                 i += 1;
                 continue;
             }
-            let (b, u) = du_walk(&abs[..n], raw, opts, true, out, &mut status);
+            let (b, u) = du_walk(&abs[..n], raw, opts, 0, true, out, &mut status);
             grand += b;
             grand_blocks += u;
             i += 1;
         }
     }
     if operands == 0 {
-        let (b, u) = du_walk(b".", b".", opts, true, out, &mut status);
+        let (b, u) = du_walk(b".", b".", opts, 0, true, out, &mut status);
         grand += b;
         grand_blocks += u;
         operands = 1;
@@ -17005,6 +17414,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("which", cmd_which),
     ("type", cmd_type),
     ("command", cmd_command),
+    ("builtin", cmd_builtin),
     ("touch", cmd_touch),
     ("wc", cmd_wc),
     ("head", cmd_head),
