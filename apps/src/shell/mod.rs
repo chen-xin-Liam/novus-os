@@ -58,6 +58,7 @@ mod expand;
 mod column;
 mod factor;
 mod nproc;
+mod hostid;
 mod numfmt;
 mod unexpand;
 mod paste;

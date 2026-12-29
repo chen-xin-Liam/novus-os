@@ -26,6 +26,7 @@ With no FILE, or when FILE is -, read standard input.
       --version  output version information and exit
 
 GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
 Full documentation <https://www.gnu.org/software/coreutils/sum>
 or available locally via: info '(coreutils) sum invocation'
 "#;

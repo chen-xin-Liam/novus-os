@@ -69,6 +69,7 @@ use super::xxd::cmd_xxd;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::nproc::cmd_nproc;
+use super::hostid::cmd_hostid;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -9770,7 +9771,32 @@ fn wc_number_width(shell: &Shell, cmd: &Cmd, opt_mask: u64, sel: WcSel, stdin: &
  * like a missing file. Refuse it the way `grep` does instead. A lone "-" is
  * not a switch: it is the operand that names standard input. */
 const WC_TRY: &[u8] = b"Try 'wc --help' for more information.\n";
-const WC_HELP: &[u8] = b"Usage: wc [OPTION]... [FILE]...\nPrint newline, word, and byte counts for each FILE, and a total line if\nmore than one FILE is specified.  With no FILE, or when FILE is -,\nread standard input.\n\n  -c, --bytes            print the byte counts\n  -m, --chars            print the character counts\n  -l, --lines            print the newline counts\n      --files0-from=F    read NUL-terminated file names from file F\n  -L, --max-line-length  print the maximum display width\n  -w, --words            print the word counts\n      --help        display this help and exit\n      --version     output version information and exit\n";
+const WC_HELP: &[u8] = br#"Usage: wc [OPTION]... [FILE]...
+  or:  wc [OPTION]... --files0-from=F
+Print newline, word, and byte counts for each FILE, and a total line if
+more than one FILE is specified.  A word is a non-zero-length sequence of
+characters delimited by white space.
+
+With no FILE, or when FILE is -, read standard input.
+
+The options below may be used to select which counts are printed, always in
+the following order: newline, word, character, byte, maximum line length.
+  -c, --bytes            print the byte counts
+  -m, --chars            print the character counts
+  -l, --lines            print the newline counts
+      --files0-from=F    read input from the files specified by
+                           NUL-terminated names in file F;
+                           If F is - then read names from standard input
+  -L, --max-line-length  print the maximum display width
+  -w, --words            print the word counts
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/wc>
+or available locally via: info '(coreutils) wc invocation'
+"#;
 const WC_VERSION: &[u8] = b"wc (Novus OS nsh) 1.0\n";
 
 /* GNU long-option table.  Every first letter in this set is unique, so all
@@ -9780,8 +9806,8 @@ const WC_LONG_OPTS: [(&[u8], u8); 8] = [
     (b"chars", b'm'),
     (b"lines", b'l'),
     (b"words", b'w'),
-    (b"max-line-length", b'L'),
     (b"files0-from", b'f'),
+    (b"max-line-length", b'L'),
     (b"help", b'h'),
     (b"version", b'V'),
 ];
@@ -9844,8 +9870,8 @@ fn parse_wc_flags<'a>(cmd: &Cmd<'a>, out: &mut dyn Sink) -> Result<(WcSel, u64, 
             let (long, flag) = match hit {
                 Some(v) if ambiguous <= 1 => v,
                 Some(_) => {
-                    puts(out, "wc: option '--");
-                    putb(out, name);
+                    puts(out, "wc: option '");
+                    putb(out, a);
                     puts(out, "' is ambiguous; possibilities:");
                     for &(cand, _) in WC_LONG_OPTS.iter() {
                         if cand.starts_with(name) {
@@ -11264,16 +11290,94 @@ fn ht_usage_error(out: &mut dyn Sink, name: &[u8], msg: &[u8]) -> i32 {
     1
 }
 
-const HEAD_HELP: &[u8] = b"Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE to standard output.\n  -c, --bytes=[-]NUM       print the first NUM bytes of each file\n  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n  -z, --zero-terminated    line delimiter is NUL, not newline\n      --help               display this help and exit\n      --version            output version information and exit\n";
-const TAIL_HELP: &[u8] = b"Usage: tail [OPTION]... [FILE]...\nPrint the last 10 lines of each FILE to standard output.\n  -c, --bytes=[+]NUM       output the last NUM bytes\n  -n, --lines=[+]NUM       output the last NUM lines instead of the last 10\n  -q, --quiet              never print headers giving file names\n      --silent             same as --quiet\n  -v, --verbose            always print headers giving file names\n  -z, --zero-terminated    line delimiter is NUL, not newline\n      --help               display this help and exit\n      --version            output version information and exit\n";
+const HEAD_HELP: &[u8] = br#"Usage: head [OPTION]... [FILE]...
+Print the first 10 lines of each FILE to standard output.
+With more than one FILE, precede each with a header giving the file name.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -c, --bytes=[-]NUM       print the first NUM bytes of each file;
+                             with the leading '-', print all but the last
+                             NUM bytes of each file
+  -n, --lines=[-]NUM       print the first NUM lines instead of the first 10;
+                             with the leading '-', print all but the last
+                             NUM lines of each file
+  -q, --quiet, --silent    never print headers giving file names
+  -v, --verbose            always print headers giving file names
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+NUM may have a multiplier suffix:
+b 512, kB 1000, K 1024, MB 1000*1000, M 1024*1024,
+GB 1000*1000*1000, G 1024*1024*1024, and so on for T, P, E, Z, Y.
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/head>
+or available locally via: info '(coreutils) head invocation'
+"#;
+const TAIL_HELP: &[u8] = br#"Usage: tail [OPTION]... [FILE]...
+Print the last 10 lines of each FILE to standard output.
+With more than one FILE, precede each with a header giving the file name.
+
+With no FILE, or when FILE is -, read standard input.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -c, --bytes=[+]NUM       output the last NUM bytes; or use -c +NUM to
+                             output starting with byte NUM of each file
+  -f, --follow[={name|descriptor}]
+                           output appended data as the file grows;
+                             an absent option argument means 'descriptor'
+  -F                       same as --follow=name --retry
+  -n, --lines=[+]NUM       output the last NUM lines, instead of the last 10;
+                             or use -n +NUM to output starting with line NUM
+      --max-unchanged-stats=N
+                           with --follow=name, reopen a FILE which has not
+                             changed size after N (default 5) iterations
+                             to see if it has been unlinked or renamed
+                             (this is the usual case of rotated log files);
+                             with inotify, this option is rarely useful
+      --pid=PID            with -f, terminate after process ID, PID dies
+  -q, --quiet, --silent    never output headers giving file names
+      --retry              keep trying to open a file if it is inaccessible
+  -s, --sleep-interval=N   with -f, sleep for approximately N seconds
+                             (default 1.0) between iterations;
+                             with inotify and --pid=P, check process P at
+                             least once every N seconds
+  -v, --verbose            always output headers giving file names
+  -z, --zero-terminated    line delimiter is NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+NUM may have a multiplier suffix:
+b 512, kB 1000, K 1024, MB 1000*1000, M 1024*1024,
+GB 1000*1000*1000, G 1024*1024*1024, and so on for T, P, E, Z, Y.
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+With --follow (-f), tail defaults to following the file descriptor, which
+means that even if a tail'ed file is renamed, tail will continue to track
+its end.  This default behavior is not desirable when you really want to
+track the actual name of the file, not the file descriptor (e.g., log
+rotation).  Use --follow=name in that case.  That causes tail to track the
+named file in a way that accommodates renaming, removal and creation.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/tail>
+or available locally via: info '(coreutils) tail invocation'
+"#;
 const HEAD_VERSION: &[u8] = b"head (Novus OS nsh) 1.0\n";
 const TAIL_VERSION: &[u8] = b"tail (Novus OS nsh) 1.0\n";
 
 /* GNU long options (subset implemented by nsh; sleep-interval is accepted
  * and ignored for tail, matching GNU when --follow is absent). */
-const HEAD_LONG: [(&[u8], u8); 8] = [
+const HEAD_LONG: [(&[u8], u8); 9] = [
     (b"bytes", b'c'),
     (b"lines", b'n'),
+    (b"-presume-input-pipe", b'p'),
     (b"quiet", b'q'),
     (b"silent", b'q'),
     (b"verbose", b'v'),
@@ -11291,6 +11395,15 @@ const TAIL_LONG: [(&[u8], u8); 9] = [
     (b"zero-terminated", b'z'),
     (b"help", b'h'),
     (b"version", b'V'),
+];
+/* Full GNU tail long-option table order, used only to format the candidate
+ * list for an ambiguous prefix (`--=`, `--s`, ...).  Options nsh does not
+ * implement (--follow/--pid/--retry/...) still belong in that diagnostic. */
+const TAIL_AMBIG_LONG: [&[u8]; 15] = [
+    b"bytes", b"follow", b"lines", b"max-unchanged-stats",
+    b"-disable-inotify", b"pid", b"-presume-input-pipe", b"quiet",
+    b"retry", b"silent", b"sleep-interval", b"verbose",
+    b"zero-terminated", b"help", b"version",
 ];
 
 fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink) -> Result<(u64, HeaderMode, u8), i32> {
@@ -11333,14 +11446,24 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
                 Some(v) if nmatches == 1 => v,
                 Some(_) => {
                     putb(out, name);
-                    puts(out, ": option '--");
-                    putb(out, lname);
+                    puts(out, ": option '");
+                    putb(out, a);
                     puts(out, "' is ambiguous; possibilities:");
-                    for &(cand, _) in long_opts.iter() {
-                        if cand.starts_with(lname) {
-                            puts(out, " '--");
-                            putb(out, cand);
-                            puts(out, "'");
+                    if tail {
+                        for &cand in TAIL_AMBIG_LONG.iter() {
+                            if cand.starts_with(lname) {
+                                puts(out, " '--");
+                                putb(out, cand);
+                                puts(out, "'");
+                            }
+                        }
+                    } else {
+                        for &(cand, _) in long_opts.iter() {
+                            if cand.starts_with(lname) {
+                                puts(out, " '--");
+                                putb(out, cand);
+                                puts(out, "'");
+                            }
                         }
                     }
                     puts(out, "\n");
@@ -11404,7 +11527,10 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
                 ht_try(out, name);
                 return Err(1);
             }
-            if flag == b'z' {
+            if flag == b'p' {
+                /* GNU head's hidden ---presume-input-pipe test switch: input
+                 * is already treated as a pipe, so accepting it is a no-op. */
+            } else if flag == b'z' {
                 delim = 0;
             } else {
                 header = if flag == b'v' { HeaderMode::Verbose } else { HeaderMode::Quiet };
@@ -14613,6 +14739,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("groups", cmd_groups),
     ("factor", cmd_factor),
     ("nproc", cmd_nproc),
+    ("hostid", cmd_hostid),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

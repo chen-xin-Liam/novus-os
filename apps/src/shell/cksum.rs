@@ -20,6 +20,7 @@ Print CRC checksum and byte counts of each FILE.
       --version  output version information and exit
 
 GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
 Full documentation <https://www.gnu.org/software/coreutils/cksum>
 or available locally via: info '(coreutils) cksum invocation'
 "#;

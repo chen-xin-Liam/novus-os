@@ -69,7 +69,7 @@ fn cut_long_resolve(name: &[u8]) -> Result<&'static [u8], i32> {
     let mut found: Option<&'static [u8]> = None;
     let mut count = 0usize;
     for &(n, _) in CUT_LONG {
-        if n.starts_with(name) && !name.is_empty() {
+        if n.starts_with(name) {
             count += 1;
             if found.is_none() {
                 found = Some(n);

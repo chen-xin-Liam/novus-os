@@ -267,20 +267,30 @@ const LONG_OPTS: [&[u8]; 7] = [
     b"zero-terminated", b"help", b"version",
 ];
 
-fn resolve_long(name: &[u8]) -> Option<usize> {
+fn resolve_long(name: &[u8]) -> (Option<usize>, usize) {
+    let mut exact: Option<usize> = None;
     let mut found: Option<usize> = None;
+    let mut count = 0usize;
     let mut k = 0usize;
     while k < LONG_OPTS.len() {
         let m = LONG_OPTS[k];
         if name.len() <= m.len() && &m[..name.len()] == name {
-            if found.is_some() {
-                return None;
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(k);
+            } else if found.is_none() {
+                found = Some(k);
             }
-            found = Some(k);
         }
         k += 1;
     }
-    found
+    if let Some(e) = exact {
+        (Some(e), 1)
+    } else if count == 1 {
+        (found, 1)
+    } else {
+        (None, count)
+    }
 }
 
 fn opt_error(out: &mut dyn Sink, msg1: &[u8], name: &[u8], msg2: &[u8]) -> i32 {
@@ -480,12 +490,27 @@ pub(super) fn cmd_comm(
             }
             let name = if let Some(e) = eq_at { &body[..e] } else { body };
             let val = eq_at.map(|e| &body[e + 1..]);
-            let which = match resolve_long(name) {
+            let (resolved, matches) = resolve_long(name);
+            let which = match resolved {
                 Some(w) => w,
                 None => {
-                    puts(out, "comm: unrecognized option '--");
-                    putb(out, body);
-                    puts(out, "'\n");
+                    if matches > 1 {
+                        puts(out, "comm: option '");
+                        putb(out, a);
+                        puts(out, "' is ambiguous; possibilities:");
+                        for &m in LONG_OPTS.iter() {
+                            if name.len() <= m.len() && &m[..name.len()] == name {
+                                puts(out, " '--");
+                                putb(out, m);
+                                puts(out, "'");
+                            }
+                        }
+                        puts(out, "\n");
+                    } else {
+                        puts(out, "comm: unrecognized option '--");
+                        putb(out, body);
+                        puts(out, "'\n");
+                    }
                     out.write(COMM_TRY);
                     return 1;
                 }

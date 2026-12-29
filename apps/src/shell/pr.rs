@@ -27,6 +27,43 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
 const PR_TRY: &[u8] = b"Try 'pr --help' for more information.\n";
+
+/* GNU pr getopt_long table order (26 entries).  Prefixes are resolved against
+ * this list both for unique matches and for ambiguous-option diagnostics. */
+const PR_LONG_OPTS: [&[u8]; 26] = [
+    b"pages", b"columns", b"across", b"show-control-chars", b"double-space",
+    b"date-format", b"expand-tabs", b"form-feed", b"header", b"output-tabs",
+    b"join-lines", b"length", b"merge", b"number-lines", b"first-line-number",
+    b"indent", b"no-file-warnings", b"separator", b"sep-string",
+    b"omit-header", b"omit-pagination", b"show-nonprinting", b"width",
+    b"page-width", b"help", b"version",
+];
+
+fn resolve_pr_long(name: &[u8]) -> (Option<usize>, usize) {
+    let mut exact: Option<usize> = None;
+    let mut found: Option<usize> = None;
+    let mut count = 0usize;
+    let mut k = 0usize;
+    while k < PR_LONG_OPTS.len() {
+        let m = PR_LONG_OPTS[k];
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(k);
+            } else if found.is_none() {
+                found = Some(k);
+            }
+        }
+        k += 1;
+    }
+    if let Some(e) = exact {
+        (Some(e), 1)
+    } else if count == 1 {
+        (found, 1)
+    } else {
+        (None, count)
+    }
+}
 const PR_HELP: &[u8] = br#"Usage: pr [OPTION]... [FILE]...
 Paginate or columnate FILE(s) for printing.
 
@@ -630,23 +667,12 @@ fn parse_pages(s: &[u8]) -> Option<(u64, u64)> {
     Some((first, last))
 }
 
-fn long_opt<'a>(arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> Parsed {
-    let body = &arg[2..];
-    let mut eq = None;
-    let mut k = 0usize;
-    while k < body.len() {
-        if body[k] == b'=' {
-            eq = Some(k);
-            break;
-        }
-        k += 1;
-    }
-    let (name, val_opt) = match eq {
-        Some(k) => (&body[..k], Some(&body[k + 1..])),
-        None => (body, None),
-    };
-    let is_flag = matches!(name, b"across" | b"double-space" | b"form-feed" | b"join-lines" | b"merge" | b"no-file-warnings" | b"omit-header" | b"omit-pagination" | b"show-control-chars" | b"show-nonprinting");
-    let _ = is_flag;
+fn long_opt<'a>(
+    name: &[u8],
+    val_opt: Option<&'a [u8]>,
+    o: &mut Opts<'a>,
+    out: &mut dyn Sink,
+) -> Parsed {
     match name {
         b"pages" | b"columns" | b"date-format" | b"header" | b"length"
         | b"first-line-number" | b"indent" | b"width" | b"page-width" => {
@@ -746,17 +772,6 @@ fn long_opt<'a>(arg: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink) -> Parsed {
             Parsed::Ok
         }
         _ => {
-            let known = matches!(name, b"across" | b"double-space" | b"form-feed"
-                | b"join-lines" | b"merge" | b"no-file-warnings" | b"omit-header"
-                | b"omit-pagination" | b"show-control-chars" | b"show-nonprinting"
-                | b"help" | b"version");
-            if !known {
-                puts(out, "pr: unrecognized option '");
-                putb(out, arg);
-                puts(out, "'\n");
-                out.write(PR_TRY);
-                return Parsed::Exit(1);
-            }
             if val_opt.is_some() {
                 puts(out, "pr: option '--");
                 putb(out, name);
@@ -1947,23 +1962,49 @@ pub(super) fn cmd_pr(
                     k += 1;
                 }
                 let name = match eq { Some(k) => &body[..k], None => body };
+                let eq_val = eq.map(|k| &body[k + 1..]);
+                let (resolved, matches) = resolve_pr_long(name);
+                let canonical: &[u8] = match resolved {
+                    Some(idx) => PR_LONG_OPTS[idx],
+                    None => {
+                        if matches > 1 {
+                            puts(out, "pr: option '");
+                            putb(out, a);
+                            puts(out, "' is ambiguous; possibilities:");
+                            for &m in PR_LONG_OPTS.iter() {
+                                if name.len() <= m.len() && &m[..name.len()] == name {
+                                    puts(out, " '--");
+                                    putb(out, m);
+                                    puts(out, "'");
+                                }
+                            }
+                            puts(out, "\n");
+                        } else {
+                            puts(out, "pr: unrecognized option '");
+                            putb(out, a);
+                            puts(out, "'\n");
+                        }
+                        out.write(PR_TRY);
+                        return 1;
+                    }
+                };
                 col_pos = 0;
-                if name == b"columns" {
+                if canonical == b"columns" {
                     col_len = 0;
                 }
                 let needs_next = eq.is_none()
-                    && matches!(name, b"pages" | b"columns" | b"date-format" | b"header"
+                    && matches!(canonical, b"pages" | b"columns" | b"date-format" | b"header"
                         | b"length" | b"first-line-number" | b"indent" | b"width" | b"page-width");
                 if needs_next {
                     if i + 1 >= cmd.argc {
                         puts(out, "pr: option '--");
-                        putb(out, name);
+                        putb(out, canonical);
                         puts(out, "' requires an argument\n");
                         out.write(PR_TRY);
                         return 1;
                     }
                     let val = cmd.argv[i + 1];
-                    match name {
+                    match canonical {
                         b"pages" => match parse_pages(val) {
                             Some((fp, lp)) => { o.first_page = fp; o.last_page = lp; }
                             None => {
@@ -1992,7 +2033,7 @@ pub(super) fn cmd_pr(
                     i += 2;
                     continue;
                 }
-                match long_opt(a, &mut o, out) {
+                match long_opt(canonical, eq_val, &mut o, out) {
                     Parsed::Ok => {}
                     Parsed::Exit(rc) => return rc,
                 }
