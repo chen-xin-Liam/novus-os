@@ -404,7 +404,7 @@ pub(super) fn cmd_expand(
             let mut found: Option<(&[u8], u8, bool)> = None;
             let mut count = 0usize;
             for &(n, ch, needs) in EXPAND_LONG {
-                if !name.is_empty() && n.starts_with(name) {
+                if n.starts_with(name) {
                     count += 1;
                     if found.is_none() {
                         found = Some((n, ch, needs));

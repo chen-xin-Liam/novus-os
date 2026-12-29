@@ -9,14 +9,20 @@
 use super::{Cmd, Sink, Shell, Stdin};
 
 const TRY: &[u8] = b"Try 'pathchk --help' for more information.\n";
-const HELP: &[u8] = b"Usage: pathchk [OPTION]... NAME...\n\
-Diagnose invalid or unportable file names.\n\
-\n\
-  -p                  check for most POSIX systems\n\
-  -P                  check for empty names and leading \"-\"\n\
-      --portability   check for all POSIX systems (equivalent to -p -P)\n\
-      --help     display this help and exit\n\
-      --version  output version information and exit\n";
+const HELP: &[u8] = br#"Usage: pathchk [OPTION]... NAME...
+Diagnose invalid or unportable file names.
+
+  -p                  check for most POSIX systems
+  -P                  check for empty names and leading "-"
+      --portability   check for all POSIX systems (equivalent to -p -P)
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/pathchk>
+or available locally via: info '(coreutils) pathchk invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -133,22 +139,28 @@ pub(super) fn cmd_pathchk(
         }
         if !only && !stop_opts && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at {
+                Some(q) => &body[..q],
+                None => body,
+            };
             let matches: [(&[u8], u8); 3] = [
                 (b"portability", 1),
                 (b"help", 2),
                 (b"version", 3),
             ];
-            let mut found = 0u8;
+            let mut hit: Option<(&[u8], u8)> = None;
+            let mut exact: Option<(&[u8], u8)> = None;
             let mut count = 0usize;
             for &(opt, id) in matches.iter() {
-                if !body.is_empty() && opt.starts_with(body) {
+                if opt.starts_with(key) {
                     count += 1;
-                    if opt.len() == body.len() {
-                        found = id;
-                        count = 1;
-                        break;
+                    if hit.is_none() {
+                        hit = Some((opt, id));
                     }
-                    found = id;
+                    if opt.len() == key.len() {
+                        exact = Some((opt, id));
+                    }
                 }
             }
             if count == 0 {
@@ -158,10 +170,26 @@ pub(super) fn cmd_pathchk(
                 out.write(TRY);
                 return 1;
             }
-            if count > 1 {
+            if exact.is_none() && count > 1 {
                 puts(out, "pathchk: option '");
                 putb(out, a);
-                puts(out, "' is ambiguous\n");
+                puts(out, "' is ambiguous; possibilities:");
+                for &(opt, _) in matches.iter() {
+                    if opt.starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, opt);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                out.write(TRY);
+                return 1;
+            }
+            let (canon, found) = exact.or(hit).unwrap();
+            if eq_at.is_some() {
+                puts(out, "pathchk: option '--");
+                putb(out, canon);
+                puts(out, "' doesn't allow an argument\n");
                 out.write(TRY);
                 return 1;
             }

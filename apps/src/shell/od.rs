@@ -21,7 +21,85 @@ use core::cell::UnsafeCell;
 use core::fmt::Write as _;
 
 const OD_USAGE_ERR: &[u8] = b"Try 'od --help' for more information.\n";
-const OD_USAGE: &[u8] = b"Usage: od [OPTION]... [FILE]...\n";
+const OD_HELP: &[u8] = br#"Usage: od [OPTION]... [FILE]...
+  or:  od [-abcdfilosx]... [FILE] [[+]OFFSET[.][b]]
+  or:  od --traditional [OPTION]... [FILE] [[+]OFFSET[.][b] [+][LABEL][.][b]]
+
+Write an unambiguous representation, octal bytes by default,
+of FILE to standard output.  With more than one FILE argument,
+concatenate them in the listed order to form the input.
+
+With no FILE, or when FILE is -, read standard input.
+
+If first and second call formats both apply, the second format is assumed
+if the last operand begins with + or (if there are 2 operands) a digit.
+An OFFSET operand means -j OFFSET.  LABEL is the pseudo-address
+at first byte printed, incremented when dump is progressing.
+For OFFSET and LABEL, a 0x or 0X prefix indicates hexadecimal;
+suffixes may be . for octal and b for multiply by 512.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -A, --address-radix=RADIX   output format for file offsets; RADIX is one
+                                of [doxn], for Decimal, Octal, Hex or None
+      --endian={big|little}   swap input bytes according the specified order
+  -j, --skip-bytes=BYTES      skip BYTES input bytes first
+  -N, --read-bytes=BYTES      limit dump to BYTES input bytes
+  -S BYTES, --strings[=BYTES]  output strings of at least BYTES graphic chars;
+                                3 is implied when BYTES is not specified
+  -t, --format=TYPE           select output format or formats
+  -v, --output-duplicates     do not use * to mark line suppression
+  -w[BYTES], --width[=BYTES]  output BYTES bytes per output line;
+                                32 is implied when BYTES is not specified
+      --traditional           accept arguments in third form above
+      --help     display this help and exit
+      --version  output version information and exit
+
+
+Traditional format specifications may be intermixed; they accumulate:
+  -a   same as -t a,  select named characters, ignoring high-order bit
+  -b   same as -t o1, select octal bytes
+  -c   same as -t c,  select printable characters or backslash escapes
+  -d   same as -t u2, select unsigned decimal 2-byte units
+  -f   same as -t fF, select floats
+  -i   same as -t dI, select decimal ints
+  -l   same as -t dL, select decimal longs
+  -o   same as -t o2, select octal 2-byte units
+  -s   same as -t d2, select decimal 2-byte units
+  -x   same as -t x2, select hexadecimal 2-byte units
+
+
+TYPE is made up of one or more of these specifications:
+  a          named character, ignoring high-order bit
+  c          printable character or backslash escape
+  d[SIZE]    signed decimal, SIZE bytes per integer
+  f[SIZE]    floating point, SIZE bytes per float
+  o[SIZE]    octal, SIZE bytes per integer
+  u[SIZE]    unsigned decimal, SIZE bytes per integer
+  x[SIZE]    hexadecimal, SIZE bytes per integer
+
+SIZE is a number.  For TYPE in [doux], SIZE may also be C for
+sizeof(char), S for sizeof(short), I for sizeof(int) or L for
+sizeof(long).  If TYPE is f, SIZE may also be F for sizeof(float), D
+for sizeof(double) or L for sizeof(long double).
+
+Adding a z suffix to any type displays printable characters at the end of
+each output line.
+
+
+BYTES is hex with 0x or 0X prefix, and may have a multiplier suffix:
+  b    512
+  KB   1000
+  K    1024
+  MB   1000*1000
+  M    1024*1024
+and so on for G, T, P, E, Z, Y.
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/od>
+or available locally via: info '(coreutils) od invocation'
+"#;
 const DEFAULT_WIDTH: usize = 16;
 const OPTIONAL_WIDTH: usize = 32;
 const MAX_WIDTH: usize = 4096;
@@ -667,6 +745,91 @@ fn parse_old_offset(arg: &[u8]) -> Option<u64> {
     v.checked_mul(mul)
 }
 
+const OD_LONGS: [&[u8]; 11] = [
+    b"skip-bytes", b"address-radix", b"read-bytes", b"format",
+    b"output-duplicates", b"strings", b"traditional", b"width",
+    b"endian", b"help", b"version",
+];
+
+fn od_long_resolve(key: &[u8]) -> (usize, usize) {
+    let mut first = 0usize;
+    let mut count = 0usize;
+    let mut exact: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < OD_LONGS.len() {
+        let name = OD_LONGS[idx];
+        if name.starts_with(key) {
+            if count == 0 {
+                first = idx;
+            }
+            count += 1;
+            if name.len() == key.len() {
+                exact = Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    if let Some(e) = exact { (e, 1) } else { (first, count) }
+}
+
+fn apply_long_value(name: &[u8], val: &[u8], p: &mut Plan, out: &mut dyn Sink) -> bool {
+    if name == b"address-radix" {
+        p.modern = true;
+        set_radix(p, val, out)
+    } else if name == b"skip-bytes" {
+        p.modern = true;
+        match parse_count(val) {
+            Some(v) => { p.skip = v; true }
+            None => {
+                puts(out, "od: invalid -j argument '");
+                putb(out, val);
+                puts(out, "'\n");
+                false
+            }
+        }
+    } else if name == b"read-bytes" {
+        p.modern = true;
+        match parse_count(val) {
+            Some(v) => { p.limit = Some(v); true }
+            None => {
+                puts(out, "od: invalid -N argument '");
+                putb(out, val);
+                puts(out, "'\n");
+                false
+            }
+        }
+    } else if name == b"format" {
+        p.modern = true;
+        parse_type_arg(val, p, out)
+    } else if name == b"width" {
+        p.modern = true;
+        match parse_count(val) {
+            Some(0) => { p.width = 0; true }
+            Some(v) if v <= MAX_WIDTH as u64 => { p.width = v as usize; true }
+            Some(_) => {
+                puts(out, "od: width too large (limit 4096)\n");
+                false
+            }
+            None => {
+                puts(out, "od: invalid width '");
+                putb(out, val);
+                puts(out, "'\n");
+                false
+            }
+        }
+    } else if name == b"strings" {
+        p.modern = true;
+        match parse_string_min(val, true, out) {
+            Some(v) => { p.strings_min = Some(v); true }
+            None => false,
+        }
+    } else if name == b"endian" {
+        parse_endian(val, p, out)
+    } else {
+        true
+    }
+}
+
 fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
     let mut p = Plan::new();
     let mut i = 1usize;
@@ -689,110 +852,66 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
         }
         if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let raw = &a[2..];
-            let mut eq_at: Option<usize> = None;
-            for k in 0..raw.len() {
-                if raw[k] == b'=' {
-                    eq_at = Some(k);
-                    break;
-                }
+            let eq_at = raw.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at {
+                Some(q) => &raw[..q],
+                None => raw,
+            };
+            let val_part: Option<&[u8]> = match eq_at {
+                Some(q) => Some(&raw[q + 1..]),
+                None => None,
+            };
+            let (idx, count) = od_long_resolve(key);
+            if count == 0 {
+                puts(out, "od: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                try_help(out);
+                return None;
             }
-            if let Some(eq) = eq_at {
-                let name = &raw[..eq];
-                let val = &raw[eq + 1..];
-                if name == b"address-radix" {
-                    p.modern = true;
-                    if !set_radix(&mut p, val, out) {
-                        return None;
+            if count > 1 {
+                puts(out, "od: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut q = 0usize;
+                while q < OD_LONGS.len() {
+                    if OD_LONGS[q].starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, OD_LONGS[q]);
+                        puts(out, "'");
                     }
-                } else if name == b"skip-bytes" {
-                    p.modern = true;
-                    match parse_count(val) {
-                        Some(v) => p.skip = v,
-                        None => {
-                            puts(out, "od: invalid -j argument '");
-                            putb(out, val);
-                            puts(out, "'\n");
-                            return None;
-                        }
-                    }
-                } else if name == b"read-bytes" {
-                    p.modern = true;
-                    match parse_count(val) {
-                        Some(v) => p.limit = Some(v),
-                        None => {
-                            puts(out, "od: invalid -N argument '");
-                            putb(out, val);
-                            puts(out, "'\n");
-                            return None;
-                        }
-                    }
-                } else if name == b"format" {
-                    p.modern = true;
-                    if !parse_type_arg(val, &mut p, out) {
-                        return None;
-                    }
-                } else if name == b"width" {
-                    p.modern = true;
-                    match parse_count(val) {
-                        Some(0) => p.width = 0,
-                        Some(v) if v <= MAX_WIDTH as u64 => p.width = v as usize,
-                        Some(_) => {
-                            puts(out, "od: width too large (limit 4096)\n");
-                            return None;
-                        }
-                        None => {
-                            puts(out, "od: invalid width '");
-                            putb(out, val);
-                            puts(out, "'\n");
-                            return None;
-                        }
-                    }
-                } else if name == b"strings" {
-                    p.modern = true;
-                    match parse_string_min(val, true, out) {
-                        Some(v) => p.strings_min = Some(v),
-                        None => return None,
-                    }
-                } else if name == b"endian" {
-                    if !parse_endian(val, &mut p, out) {
-                        return None;
-                    }
-                } else if name == b"traditional" || name == b"output-duplicates" || name == b"help" || name == b"version" {
+                    q += 1;
+                }
+                puts(out, "\n");
+                try_help(out);
+                return None;
+            }
+            let name = OD_LONGS[idx];
+            let bool_opt = name == b"output-duplicates"
+                || name == b"traditional" || name == b"help" || name == b"version";
+            let need_arg = name == b"address-radix" || name == b"skip-bytes"
+                || name == b"read-bytes" || name == b"format" || name == b"endian";
+            if let Some(val) = val_part {
+                if bool_opt {
                     long_bool_arg(out, name);
                     return None;
-                } else {
-                    puts(out, "od: unrecognized option '--");
-                    putb(out, raw);
-                    puts(out, "'\n");
-                    try_help(out);
+                }
+                if !apply_long_value(name, val, &mut p, out) {
                     return None;
                 }
-                continue;
-            }
-            let name = raw;
-            let mut need_arg = false;
-            let mut matched = true;
-            if name == b"address-radix" {
-                p.modern = true;
-                need_arg = true;
-            } else if name == b"skip-bytes" {
-                p.modern = true;
-                need_arg = true;
-            } else if name == b"read-bytes" {
-                p.modern = true;
-                need_arg = true;
-            } else if name == b"format" {
-                p.modern = true;
-                need_arg = true;
+            } else if need_arg {
+                if i >= cmd.argc {
+                    long_needs_arg(out, name);
+                    return None;
+                }
+                let val = cmd.argv[i];
+                i += 1;
+                if !apply_long_value(name, val, &mut p, out) {
+                    return None;
+                }
             } else if name == b"strings" {
                 p.modern = true;
                 p.strings_min = Some(3);
-            } else if name == b"endian" {
-                need_arg = true;
-            } else if name == b"help" {
-                p.help = true;
-            } else if name == b"version" {
-                p.version = true;
             } else if name == b"traditional" {
                 p.traditional = true;
             } else if name == b"output-duplicates" {
@@ -801,54 +920,10 @@ fn parse_opts<'a>(cmd: &'a Cmd, out: &mut dyn Sink) -> Option<Plan> {
             } else if name == b"width" {
                 p.modern = true;
                 p.width = OPTIONAL_WIDTH;
-            } else {
-                matched = false;
-            }
-            if !matched {
-                puts(out, "od: unrecognized option '--");
-                putb(out, raw);
-                puts(out, "'\n");
-                try_help(out);
-                return None;
-            }
-            if need_arg {
-                if i >= cmd.argc {
-                    long_needs_arg(out, raw);
-                    return None;
-                }
-                let val = cmd.argv[i];
-                i += 1;
-                if name == b"address-radix" {
-                    if !set_radix(&mut p, val, out) {
-                        return None;
-                    }
-                } else if name == b"skip-bytes" {
-                    match parse_count(val) {
-                        Some(v) => p.skip = v,
-                        None => {
-                            puts(out, "od: invalid -j argument '");
-                            putb(out, val);
-                            puts(out, "'\n");
-                            return None;
-                        }
-                    }
-                } else if name == b"read-bytes" {
-                    match parse_count(val) {
-                        Some(v) => p.limit = Some(v),
-                        None => {
-                            puts(out, "od: invalid -N argument '");
-                            putb(out, val);
-                            puts(out, "'\n");
-                            return None;
-                        }
-                    }
-                } else if name == b"endian" {
-                    if !parse_endian(val, &mut p, out) {
-                        return None;
-                    }
-                } else if !parse_type_arg(val, &mut p, out) {
-                    return None;
-                }
+            } else if name == b"help" {
+                p.help = true;
+            } else if name == b"version" {
+                p.version = true;
             }
             continue;
         }
@@ -2249,55 +2324,7 @@ pub(super) fn cmd_od(
         None => return 1,
     };
     if plan.help {
-        out.write(OD_USAGE);
-        puts(out, "  or:  od [-abcdfilosx]... [FILE] [[+]OFFSET[.][b]]\n");
-        puts(out, "  or:  od --traditional [OPTION]... [FILE] [[+]OFFSET[.][b] [+][LABEL][.][b]]\n\n");
-        puts(out, "Write an unambiguous representation, octal bytes by default,\n");
-        puts(out, "of FILE to standard output.  With more than one FILE argument,\n");
-        puts(out, "concatenate them in the listed order to form the input.\n\n");
-        puts(out, "With no FILE, or when FILE is -, read standard input.\n\n");
-        puts(out, "An OFFSET operand means -j OFFSET.  LABEL is the pseudo-address\n");
-        puts(out, "at first byte printed, incremented when dump is progressing.\n");
-        puts(out, "For OFFSET and LABEL, a 0x or 0X prefix indicates hexadecimal;\n");
-        puts(out, "a trailing b multiplies by 512.\n\n");
-        puts(out, "Mandatory arguments to long options are mandatory for short options too.\n");
-        puts(out, "  -A, --address-radix=RADIX   output format for file offsets; RADIX is one\n");
-        puts(out, "                                of [doxn], for Decimal, Octal, Hex or None\n");
-        puts(out, "      --endian={big|little}   swap input bytes according the specified order\n");
-        puts(out, "  -j, --skip-bytes=BYTES      skip BYTES input bytes first\n");
-        puts(out, "  -N, --read-bytes=BYTES      limit dump to BYTES input bytes\n");
-        puts(out, "  -S BYTES, --strings[=BYTES]  output strings of at least BYTES graphic chars;\n");
-        puts(out, "                                3 is implied when BYTES is not specified\n");
-        puts(out, "  -t, --format=TYPE           select output format or formats\n");
-        puts(out, "  -v, --output-duplicates     do not use * to mark line suppression\n");
-        puts(out, "  -w[BYTES], --width[=BYTES]  output BYTES bytes per output line;\n");
-        puts(out, "                                32 is implied when BYTES is not specified\n");
-        puts(out, "      --traditional           accept arguments in third form above\n");
-        puts(out, "      --help     display this help and exit\n");
-        puts(out, "      --version  output version information and exit\n\n");
-        puts(out, "Traditional format specifications may be intermixed; they accumulate:\n");
-        puts(out, "  -a   same as -t a,  select named characters, ignoring high-order bit\n");
-        puts(out, "  -b   same as -t o1, select octal bytes\n");
-        puts(out, "  -c   same as -t c,  select printable characters or backslash escapes\n");
-        puts(out, "  -d   same as -t u2, select unsigned decimal 2-byte units\n");
-        puts(out, "  -f   same as -t f4, select floats\n");
-        puts(out, "  -i   same as -t d4, select decimal ints\n");
-        puts(out, "  -l   same as -t d8, select decimal longs\n");
-        puts(out, "  -o   same as -t o2, select octal 2-byte units\n");
-        puts(out, "  -s   same as -t d2, select decimal 2-byte units\n");
-        puts(out, "  -x   same as -t x2, select hexadecimal 2-byte units\n\n");
-        puts(out, "TYPE is made up of one or more of these specifications:\n");
-        puts(out, "  a          named character, ignoring high-order bit\n");
-        puts(out, "  c          printable character or backslash escape\n");
-        puts(out, "  d[SIZE]    signed decimal, SIZE bytes per integer\n");
-        puts(out, "  f[SIZE]    floating point, SIZE bytes per float\n");
-        puts(out, "  o[SIZE]    octal, SIZE bytes per integer\n");
-        puts(out, "  u[SIZE]    unsigned decimal, SIZE bytes per integer\n");
-        puts(out, "  x[SIZE]    hexadecimal, SIZE bytes per integer\n\n");
-        puts(out, "SIZE is 1, 2, 4 or 8, or C, S, I or L for sizeof(char/short/int/long);\n");
-        puts(out, "for f, SIZE is 4, 8 or 16, or F/D/L for sizeof(float/double/long double).\n");
-        puts(out, "Adding a z suffix to any type displays printable characters at the end of\n");
-        puts(out, "each output line.\n");
+        out.write(OD_HELP);
         return 0;
     }
     if plan.version {

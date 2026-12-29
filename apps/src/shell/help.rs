@@ -76,4 +76,5 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("du", "Usage: du [OPTION]... [FILE]...\nEstimate file space usage.\n  -a, --all  write counts for all files, not only directories\n  -h, --human-readable  print sizes in powers of 1024\n  -s, --summarize  display only a total for each argument\n  -d N, --max-depth=N  limit directory depth\n"),
     ("nproc", "Usage: nproc [OPTION]...\nPrint the number of processing units available to the current process.\n  --all       print the number of installed processors\n  --ignore=N  if possible, exclude N processing units\n  --help      display this help and exit\n  --version   output version information and exit\n"),
     ("hostid", "Usage: hostid [OPTION]\nPrint the numeric identifier (in hexadecimal) for the current host.\n      --help     display this help and exit\n      --version  output version information and exit\n"),
+    ("tty", "Usage: tty [OPTION]...\nPrint the file name of the terminal connected to standard input.\n  -s, --silent, --quiet   print nothing, only return an exit status\n      --help     display this help and exit\n      --version  output version information and exit\n"),
 ];

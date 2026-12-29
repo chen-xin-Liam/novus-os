@@ -951,22 +951,38 @@ pub(super) fn cmd_seq(
             };
             let opts: [&[u8]; 5] = [b"equal-width", b"format", b"separator", b"help", b"version"];
             let mut found: Option<usize> = None;
-            let mut amb = false;
+            let mut count = 0usize;
             let mut q = 0usize;
             while q < opts.len() {
-                if !name.is_empty() && name.len() <= opts[q].len() && &opts[q][..name.len()] == name {
-                    if found.is_some() {
-                        amb = true;
-                    } else {
+                if name.len() <= opts[q].len() && &opts[q][..name.len()] == name {
+                    count += 1;
+                    if found.is_none() {
                         found = Some(q);
                     }
                 }
                 q += 1;
             }
-            if amb || found.is_none() {
+            if count == 0 {
                 puts(out, "seq: unrecognized option '");
                 out.write(a);
                 puts(out, "'\n");
+                out.write(SEQ_TRY);
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "seq: option '");
+                out.write(a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut z = 0usize;
+                while z < opts.len() {
+                    if name.len() <= opts[z].len() && &opts[z][..name.len()] == name {
+                        puts(out, " '--");
+                        out.write(opts[z]);
+                        puts(out, "'");
+                    }
+                    z += 1;
+                }
+                puts(out, "\n");
                 out.write(SEQ_TRY);
                 return 1;
             }

@@ -1104,11 +1104,15 @@ use shell::{Capture, Shell, Sink};
 
 struct Out {
     buf: Vec<u8>,
+    tty: bool,
 }
 
 impl Out {
     fn new() -> Out {
-        Out { buf: Vec::new() }
+        Out { buf: Vec::new(), tty: false }
+    }
+    fn new_tty() -> Out {
+        Out { buf: Vec::new(), tty: true }
     }
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.buf).into_owned()
@@ -1118,6 +1122,9 @@ impl Out {
 impl Sink for Out {
     fn write(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
+    }
+    fn is_tty(&self) -> bool {
+        self.tty
     }
 }
 
@@ -1177,6 +1184,18 @@ impl Harness {
         let (rc, out) = self.run(line);
         let ok = rc == want_rc;
         let detail = format!("line={:?} rc={} (want {}) out={:?}", line, rc, want_rc, out);
+        self.check(name, ok, &detail);
+    }
+
+    fn expect_tty(&mut self, name: &str, line: &str, want_rc: i32, want_out: &str) {
+        let mut out = Out::new_tty();
+        let rc = self.sh.run_line(line.as_bytes(), &mut out);
+        let text = out.text();
+        let ok = rc == want_rc && text == want_out;
+        let detail = format!(
+            "line={:?} rc={} (want {}) out={:?} (want {:?})",
+            line, rc, want_rc, text, want_out
+        );
         self.check(name, ok, &detail);
     }
 }
@@ -1473,6 +1492,7 @@ fn main() {
     test_shell_posix_670_mktemp_awk(&mut h);
     test_shell_posix_671_expr_bc(&mut h);
     test_shell_posix_672_xargs_dc(&mut h);
+    test_shell_posix_676_tty_gnu_parity(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -7960,7 +7980,7 @@ fn test_shell_posix_500(h: &mut Harness) {
     h.expect("rev.file_no_nl", "rev /r2", 0, "yx");
     h.expect("rev.multi_join", "rev /r1 /r2 /r3", 0, "cba\nfed\nyxq\n");
     h.expect("rev.missing", "rev /nope568", 1, "rev: cannot open /nope568: No such file or directory\n");
-    h.expect("rev.dash_file", "rev -", 1, "rev: cannot open -: No such file or directory\n");
+    h.expect("rev.dash_file", "printf 'abc\\n' | rev -", 0, "cba\n");
     h.expect("rev.directory", "rev /", 1, "rev: /: 0: Is a directory\n");
     h.expect("rev.valid_then_missing", "rev /r1 /nope568", 1, "cba\nfed\nrev: cannot open /nope568: No such file or directory\n");
     h.expect("rev.bad_short", "rev -Q", 1, "rev: invalid option -- 'Q'\nTry 'rev --help' for more information.\n");
@@ -9671,7 +9691,7 @@ fn test_shell_posix_516(h: &mut Harness) {
     h.expect("od.fd_combo", "od -An -tfd -N8 /odf4_516", 0, "                0.0078125\n            0  1065353216\n");
     h.expect("od.f_help_short", "od --help | grep -c 'select floats'", 0, "1\n");
     h.expect("od.f_help_type", "od --help | grep -c 'floating point, SIZE'", 0, "1\n");
-    h.expect("od.f_help_size", "od --help | grep -c 'for f, SIZE is 4, 8 or 16'", 0, "1\n");
+    h.expect("od.f_help_size", "od --help | grep -c 'If TYPE is f, SIZE may also be F'", 0, "1\n");
     h.expect("od.f_err_1", "od -An -tf1 /odf4_516", 1, "od: invalid type string 'f1';\nthis system doesn't provide a 1-byte floating point type\n");
     h.expect("od.f_err_0", "od -An -tf0 /odf4_516", 1, "od: invalid type string 'f0';\nthis system doesn't provide a 0-byte floating point type\n");
     h.expect("od.f_err_3", "od -An -tf3 /odf4_516", 1, "od: invalid type string 'f3';\nthis system doesn't provide a 3-byte floating point type\n");
@@ -12879,7 +12899,7 @@ fn test_shell_posix_614_sleep_printf(h: &mut Harness) {
         "sleep: invalid option -- 'x'\nTry 'sleep --help' for more information.\nrc=1\n");
     h.expect_out("sleep614.bad_suffix", "sleep 1.5x; echo rc=$?",
         "sleep: invalid time interval '1.5x'\nTry 'sleep --help' for more information.\nrc=1\n");
-    h.expect_out("sleep614.help", "sleep --help | head -n 1", "usage: sleep NUMBER[SUFFIX]...\n");
+    h.expect_out("sleep614.help", "sleep --help | head -n 1", "Usage: sleep NUMBER[SUFFIX]...\n");
     /* find -printf: supported directives/escapes, action ordering and errors. */
     h.expect_out("printf614.fields", "cd /u614; find . -type f -printf '%f:%s:%y:%d\\n' | sort",
         "a.txt:5:f:1\nb:2:f:2\n");
@@ -21543,7 +21563,7 @@ fn test_shell_posix_664_rev_util_linux_parity(h: &mut Harness) {
     h.expect("rev664.stdin_two_blank", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf '\\n\\n' | rev", 0, "\n\n");
     h.expect("rev664.stdin_crlf", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf '\\r\\n' | rev", 0, "\r\n");
     h.expect("rev664.stdin_crlf_text", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf 'abc\\r\\n' | rev", 0, "\rcba\n");
-    h.expect("rev664.dash_literal", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf 'abc\\n' | rev -", 1, "rev: cannot open -: No such file or directory\n");
+    h.expect("rev664.dash_literal", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf 'abc\\n' | rev -", 0, "cba\n");
     h.expect("rev664.file_single", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev f", 0, "cba\n");
     h.expect("rev664.file_empty", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev empty", 0, "");
     h.expect("rev664.file_multi", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev f x", 0, "cba\nZZ\n");
@@ -21557,7 +21577,7 @@ fn test_shell_posix_664_rev_util_linux_parity(h: &mut Harness) {
     h.expect("rev664.missing_twice", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev missing missing", 1, "rev: cannot open missing: No such file or directory\nrev: cannot open missing: No such file or directory\n");
     h.expect("rev664.sep_files", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev -- f x", 0, "cba\nZZ\n");
     h.expect("rev664.sep_help_name", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev -- --help", 1, "rev: cannot open --help: No such file or directory\n");
-    h.expect("rev664.sep_dash", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev -- -", 1, "rev: cannot open -: No such file or directory\n");
+    h.expect("rev664.sep_dash", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf 'abc\\n' | rev -- -", 0, "cba\n");
     h.expect("rev664.long_div_1023", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; printf '%01023d' 0 > z; rev z | wc -c", 0, "1023\n");
     h.expect("rev664.path.missing_slash", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev -- missing/", 1, "rev: cannot open missing/: No such file or directory\n");
     h.expect("rev664.path.missing_dot", "rm -rf /tmp/t664; mkdir -p /tmp/t664/d; cd /tmp/t664; printf 'abc\\n' > f; printf 'xy' > nonl; printf 'ZZ\\n' > x; printf '' > empty; rev -- missing/.", 1, "rev: cannot open missing/.: No such file or directory\n");
@@ -23648,4 +23668,131 @@ fn test_shell_posix_672_xargs_dc(h: &mut Harness) {
     h.expect("r672.dc.long.expr", "dc --expression='6 7 * p'", 0, "42\n");
 
     h.sh = Shell::new(0);
+}
+
+/// Batch 676: GNU long-option parity fixes (expand/unexpand/seq/file/strings/
+/// pathchk/printenv/sleep/od), rev `-` stdin handling, and the new `tty`
+/// builtin with TTY/non-TTY sink coverage.
+fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    h.expect_out("n676.expand.ambig_empty_x", "expand --=x; echo rc=$?",
+        "expand: option '--=x' is ambiguous; possibilities: '--tabs' '--initial' '--help' '--version'\nTry 'expand --help' for more information.\nrc=1\n");
+    h.expect_out("n676.expand.ambig_empty", "expand --=; echo rc=$?",
+        "expand: option '--=' is ambiguous; possibilities: '--tabs' '--initial' '--help' '--version'\nTry 'expand --help' for more information.\nrc=1\n");
+    h.expect_out("n676.unexpand.ambig_empty_x", "unexpand --=x; echo rc=$?",
+        "unexpand: option '--=x' is ambiguous; possibilities: '--tabs' '--all' '--first-only' '--help' '--version'\nTry 'unexpand --help' for more information.\nrc=1\n");
+    h.expect_out("n676.seq.ambig_empty_x", "seq --=x; echo rc=$?",
+        "seq: option '--=x' is ambiguous; possibilities: '--equal-width' '--format' '--separator' '--help' '--version'\nTry 'seq --help' for more information.\nrc=1\n");
+    h.expect_out("n676.rev.dash_stdin", "printf 'abc\\n' | rev -", "cba\n");
+    h.expect_out("n676.rev.dashdash_dash_stdin", "printf 'abc\\n' | rev -- -", "cba\n");
+    h.expect_out("n676.rev.file_then_dash", "mkdir -p /tmp; printf 'xy\\n' > /tmp/r676; printf 'abc\\n' | rev /tmp/r676 -", "yx\ncba\n");
+    h.expect_out("n676.file.ambig_x_order", "file --=x 2>&1 | grep -c \"option '--=x' is ambiguous; possibilities: '--help' '--version' '--magic-file'\"", "1\n");
+    h.expect_out("n676.file.ambig_empty_token", "file --= 2>&1 | grep -c \"option '--=' is ambiguous; possibilities: '--help' '--version' '--magic-file'\"", "1\n");
+    h.expect_out("n676.file.prefix_help", "file --he | head -n 1", "Usage: file [OPTION...] [FILE...]\n");
+    h.expect_out("n676.strings.ambig_empty_x", "strings --=x 2>&1 | head -n 1",
+        "strings: option '--=x' is ambiguous; possibilities: '--all' '--bytes' '--data' '--encoding' '--help' '--include-all-whitespace' '--output-separator' '--print-file-name' '--radix' '--target' '--unicode' '--version'\n");
+    h.expect_out("n676.strings.ambig_empty", "strings --= 2>&1 | head -n 1",
+        "strings: option '--=' is ambiguous; possibilities: '--all' '--bytes' '--data' '--encoding' '--help' '--include-all-whitespace' '--output-separator' '--print-file-name' '--radix' '--target' '--unicode' '--version'\n");
+
+    h.expect_out("n676.pathchk.help_bytes", "pathchk --help | wc -c", "631\n");
+    h.expect_out("n676.pathchk.help_footer", "pathchk --help | tail -n 3",
+        "Report any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/pathchk>\nor available locally via: info '(coreutils) pathchk invocation'\n");
+    h.expect_out("n676.pathchk.ambig_empty_x", "pathchk --=x; echo rc=$?",
+        "pathchk: option '--=x' is ambiguous; possibilities: '--portability' '--help' '--version'\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("n676.pathchk.noarg_eq", "pathchk --help=1; echo rc=$?",
+        "pathchk: option '--help' doesn't allow an argument\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("n676.pathchk.prefix_noarg_eq", "pathchk --he=1; echo rc=$?",
+        "pathchk: option '--help' doesn't allow an argument\nTry 'pathchk --help' for more information.\nrc=1\n");
+    h.expect_out("n676.pathchk.prefix_portability", "pathchk --port ok; echo rc=$?", "rc=0\n");
+    h.expect_out("n676.pathchk.unrecognized", "pathchk --bogus; echo rc=$?",
+        "pathchk: unrecognized option '--bogus'\nTry 'pathchk --help' for more information.\nrc=1\n");
+
+    h.expect_out("n676.printenv.help_bytes", "printenv --help | wc -c", "799\n");
+    h.expect_out("n676.printenv.help_footer", "printenv --help | tail -n 3",
+        "Report any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/printenv>\nor available locally via: info '(coreutils) printenv invocation'\n");
+    h.expect_out("n676.printenv.ambig_empty_x", "printenv --=x; echo rc=$?",
+        "printenv: option '--=x' is ambiguous; possibilities: '--null' '--help' '--version'\nTry 'printenv --help' for more information.\nrc=2\n");
+    h.expect_out("n676.printenv.prefix_noarg_eq", "printenv --nu=1; echo rc=$?",
+        "printenv: option '--null' doesn't allow an argument\nTry 'printenv --help' for more information.\nrc=2\n");
+    h.expect_out("n676.printenv.prefix_help", "printenv --he | head -n 1", "Usage: printenv [OPTION]... [VARIABLE]...\n");
+    h.expect_out("n676.printenv.null_prefix", "printf '' | FOO=bar printenv --nu FOO | od -An -tx1", " 62 61 72 00\n");
+
+    h.expect_out("n676.sleep.help_bytes", "sleep --help | wc -c", "666\n");
+    h.expect_out("n676.sleep.help_footer", "sleep --help | tail -n 3",
+        "Report any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/sleep>\nor available locally via: info '(coreutils) sleep invocation'\n");
+    h.expect_out("n676.sleep.prefix_help", "sleep --he | head -n 1", "Usage: sleep NUMBER[SUFFIX]...\n");
+    h.expect_out("n676.sleep.version", "sleep --version", "sleep (Novus OS nsh) 1.0\n");
+    h.expect_out("n676.sleep.prefix_version", "sleep --v", "sleep (Novus OS nsh) 1.0\n");
+    h.expect_out("n676.sleep.ambig_empty_x", "sleep --=x; echo rc=$?",
+        "sleep: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("n676.sleep.noarg_eq", "sleep --help=1; echo rc=$?",
+        "sleep: option '--help' doesn't allow an argument\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("n676.sleep.unrecognized", "sleep --bogus; echo rc=$?",
+        "sleep: unrecognized option '--bogus'\nTry 'sleep --help' for more information.\nrc=1\n");
+    h.expect_out("n676.sleep.invalid_short", "sleep -Q; echo rc=$?",
+        "sleep: invalid option -- 'Q'\nTry 'sleep --help' for more information.\nrc=1\n");
+
+    h.expect_out("n676.od.help_bytes", "od --help | wc -c", "3625\n");
+    h.expect_out("n676.od.help_head", "od --help | head -n 2",
+        "Usage: od [OPTION]... [FILE]...\n  or:  od [-abcdfilosx]... [FILE] [[+]OFFSET[.][b]]\n");
+    h.expect_out("n676.od.help_footer", "od --help | tail -n 3",
+        "Report any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/od>\nor available locally via: info '(coreutils) od invocation'\n");
+    h.expect_out("n676.od.prefix_help", "od --he | head -n 1", "Usage: od [OPTION]... [FILE]...\n");
+    h.expect_out("n676.od.prefix_version", "od --v", "od (Novus OS nsh) 1.0\n");
+    h.expect_out("n676.od.ambig_empty_x", "od --=x 2>&1 | head -n 1",
+        "od: option '--=x' is ambiguous; possibilities: '--skip-bytes' '--address-radix' '--read-bytes' '--format' '--output-duplicates' '--strings' '--traditional' '--width' '--endian' '--help' '--version'\n");
+    h.expect_out("n676.od.noarg_eq", "od --help=1; echo rc=$?",
+        "od: option '--help' doesn't allow an argument\nTry 'od --help' for more information.\nrc=1\n");
+    h.expect_out("n676.od.prefix_noarg_eq", "od --he=1; echo rc=$?",
+        "od: option '--help' doesn't allow an argument\nTry 'od --help' for more information.\nrc=1\n");
+    h.expect_out("n676.od.unrecognized", "od --bogus; echo rc=$?",
+        "od: unrecognized option '--bogus'\nTry 'od --help' for more information.\nrc=1\n");
+    h.expect_out("n676.od.prefix_traditional", "od --tra --help | head -n 1", "Usage: od [OPTION]... [FILE]...\n");
+    h.expect_out("n676.od.prefix_endian", "printf '\\001\\002' | od -An -tx2 --end=big", " 0102\n");
+    h.expect_out("n676.od.prefix_width", "printf 'abc' | od -An -tx1 --wid=2", " 61 62\n 63\n");
+    h.expect_out("n676.od.strings_prefix", "printf '\\141\\142\\143\\000\\144\\145\\146' | od -An --str=3", "abc\n");
+
+    h.expect_out("n676.tty.which", "which tty", "tty is a shell builtin\n");
+    h.expect_out("n676.tty.type", "type tty", "tty is a shell builtin\n");
+    h.expect_out("n676.tty.help_topic", "help tty | head -n 1", "Usage: tty [OPTION]...\n");
+    h.expect_out("n676.tty.help_bytes", "tty --help | wc -c", "518\n");
+    h.expect_out("n676.tty.help_head", "tty --help | head -n 1", "Usage: tty [OPTION]...\n");
+    h.expect_out("n676.tty.help_footer", "tty --help | tail -n 3",
+        "Report any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/tty>\nor available locally via: info '(coreutils) tty invocation'\n");
+    h.expect_out("n676.tty.version", "tty --version", "tty (Novus OS nsh) 1.0\n");
+    h.expect_out("n676.tty.prefix_version", "tty --ver", "tty (Novus OS nsh) 1.0\n");
+    h.expect_out("n676.tty.prefix_help", "tty --he | head -n 1", "Usage: tty [OPTION]...\n");
+    h.expect_out("n676.tty.not_tty", "tty; echo rc=$?", "not a tty\nrc=1\n");
+    h.expect_out("n676.tty.silent_false", "tty -s; echo rc=$?", "rc=1\n");
+    h.expect_out("n676.tty.silent_long_false", "tty --silent; echo rc=$?", "rc=1\n");
+    h.expect_out("n676.tty.quiet_false", "tty --quiet; echo rc=$?", "rc=1\n");
+    h.expect_out("n676.tty.quiet_prefix_false", "tty --q; echo rc=$?", "rc=1\n");
+    h.expect_out("n676.tty.silent_prefix_false", "tty --s; echo rc=$?", "rc=1\n");
+    h.expect_out("n676.tty.ambig_empty_x", "tty --=x; echo rc=$?",
+        "tty: option '--=x' is ambiguous; possibilities: '--silent' '--help' '--version'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.noarg_eq", "tty --help=1; echo rc=$?",
+        "tty: option '--help' doesn't allow an argument\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.quiet_noarg_eq", "tty --quiet=1; echo rc=$?",
+        "tty: option '--quiet' doesn't allow an argument\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.unrecognized", "tty --bogus; echo rc=$?",
+        "tty: unrecognized option '--bogus'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.invalid_short", "tty -Q; echo rc=$?",
+        "tty: invalid option -- 'Q'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.invalid_cluster", "tty -sQ; echo rc=$?",
+        "tty: invalid option -- 'Q'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.extra_operand", "tty foo; echo rc=$?",
+        "tty: extra operand 'foo'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.extra_after_sep", "tty -- foo; echo rc=$?",
+        "tty: extra operand 'foo'\nTry 'tty --help' for more information.\nrc=2\n");
+    h.expect_out("n676.tty.option_after_operand_help", "tty foo --he | head -n 1", "Usage: tty [OPTION]...\n");
+    h.expect_tty("n676.tty.is_tty", "tty", 0, "/dev/console\n");
+    h.expect_tty("n676.tty.is_tty_silent", "tty -s", 0, "");
+    h.expect_tty("n676.tty.is_tty_quiet", "tty --quiet", 0, "");
+    h.expect_tty("n676.tty.is_tty_version", "tty --version", 0, "tty (Novus OS nsh) 1.0\n");
+    h.expect_tty("n676.tty.is_tty_extra", "tty foo", 2,
+        "tty: extra operand 'foo'\nTry 'tty --help' for more information.\n");
+    h.expect_tty("n676.tty.is_tty_ambig", "tty --=x", 2,
+        "tty: option '--=x' is ambiguous; possibilities: '--silent' '--help' '--version'\nTry 'tty --help' for more information.\n");
+    h.expect_tty("n676.tty.is_tty_help_prefix", "tty --he | head -n 1", 0, "Usage: tty [OPTION]...\n");
 }

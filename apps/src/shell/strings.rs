@@ -31,16 +31,16 @@ enum Radix {
 
 const LONGS: [(&[u8], bool); 12] = [
     (b"all", false),
-    (b"data", false),
-    (b"print-file-name", false),
     (b"bytes", true),
-    (b"radix", true),
-    (b"include-all-whitespace", false),
-    (b"target", true),
+    (b"data", false),
     (b"encoding", true),
-    (b"unicode", true),
-    (b"output-separator", true),
     (b"help", false),
+    (b"include-all-whitespace", false),
+    (b"output-separator", true),
+    (b"print-file-name", false),
+    (b"radix", true),
+    (b"target", true),
+    (b"unicode", true),
     (b"version", false),
 ];
 
@@ -52,19 +52,18 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
     out.write(b);
 }
 
-fn find_long(key: &[u8]) -> Option<(&'static [u8], bool)> {
-    if key.is_empty() {
-        return None;
-    }
+fn find_long(key: &[u8]) -> (Option<(&'static [u8], bool)>, usize) {
     let mut hit = None;
     let mut count = 0usize;
     for &(name, req) in LONGS.iter() {
         if name.starts_with(key) {
-            hit = Some((name, req));
+            if count == 0 {
+                hit = Some((name, req));
+            }
             count += 1;
         }
     }
-    if count == 1 { hit } else { None }
+    (hit, count)
 }
 
 fn unsupported(out: &mut dyn Sink, opt: &str) -> i32 {
@@ -524,12 +523,28 @@ pub(super) fn cmd_strings(
                 Some(q) => &body[..q],
                 None => body,
             };
-            let Some((name, req)) = find_long(key) else {
+            let (found, count) = find_long(key);
+            if count == 0 {
                 puts(out, "strings: unrecognized option '");
                 putb(out, a);
                 puts(out, "'\n");
                 return help_error(out);
-            };
+            }
+            if count > 1 {
+                puts(out, "strings: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(opt, _) in LONGS.iter() {
+                    if opt.starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, opt);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
+                return help_error(out);
+            }
+            let (name, req) = found.unwrap();
             if !req && eq.is_some() {
                 return long_no_arg(out, name);
             }

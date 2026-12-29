@@ -9,13 +9,23 @@
 use super::{Cmd, Sink, Shell, Stdin};
 
 const TRY: &[u8] = b"Try 'printenv --help' for more information.\n";
-const HELP: &[u8] = b"Usage: printenv [OPTION]... [VARIABLE]...\n\
-Print the values of the specified environment VARIABLE(s).\n\
-If no VARIABLE is specified, print name and value pairs for them all.\n\
-\n\
-  -0, --null     end each output line with NUL, not newline\n\
-      --help     display this help and exit\n\
-      --version  output version information and exit\n";
+const HELP: &[u8] = br#"Usage: printenv [OPTION]... [VARIABLE]...
+Print the values of the specified environment VARIABLE(s).
+If no VARIABLE is specified, print name and value pairs for them all.
+
+  -0, --null     end each output line with NUL, not newline
+      --help     display this help and exit
+      --version  output version information and exit
+
+NOTE: your shell may have its own version of printenv, which usually supersedes
+the version described here.  Please refer to your shell's documentation
+for details about the options it supports.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/printenv>
+or available locally via: info '(coreutils) printenv invocation'
+"#;
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -45,17 +55,9 @@ pub(super) fn cmd_printenv(
         }
         if !only && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
-            let mut eq = None;
-            let mut k = 0usize;
-            while k < body.len() {
-                if body[k] == b'=' {
-                    eq = Some(k);
-                    break;
-                }
-                k += 1;
-            }
-            let name = match eq {
-                Some(k) => &body[..k],
+            let eq = body.iter().position(|&c| c == b'=');
+            let name: &[u8] = match eq {
+                Some(q) => &body[..q],
                 None => body,
             };
             let opts: [(&[u8], u8); 3] = [
@@ -63,15 +65,17 @@ pub(super) fn cmd_printenv(
                 (b"help", 2),
                 (b"version", 3),
             ];
-            let mut found = 0u8;
+            let mut hit: Option<(&[u8], u8)> = None;
+            let mut exact: Option<(&[u8], u8)> = None;
             let mut count = 0usize;
             for &(opt, id) in opts.iter() {
-                if !name.is_empty() && opt.starts_with(name) {
+                if opt.starts_with(name) {
                     count += 1;
-                    found = id;
+                    if hit.is_none() {
+                        hit = Some((opt, id));
+                    }
                     if opt.len() == name.len() {
-                        count = 1;
-                        break;
+                        exact = Some((opt, id));
                     }
                 }
             }
@@ -82,20 +86,25 @@ pub(super) fn cmd_printenv(
                 out.write(TRY);
                 return 2;
             }
-            if count > 1 {
+            if exact.is_none() && count > 1 {
                 puts(out, "printenv: option '");
                 putb(out, a);
-                puts(out, "' is ambiguous\n");
+                puts(out, "' is ambiguous; possibilities:");
+                for &(opt, _) in opts.iter() {
+                    if opt.starts_with(name) {
+                        puts(out, " '--");
+                        putb(out, opt);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\n");
                 out.write(TRY);
                 return 2;
             }
+            let (canon, found) = exact.or(hit).unwrap();
             if eq.is_some() {
                 puts(out, "printenv: option '--");
-                putb(out, match found {
-                    1 => b"null",
-                    2 => b"help",
-                    _ => b"version",
-                });
+                putb(out, canon);
                 puts(out, "' doesn't allow an argument\n");
                 out.write(TRY);
                 return 2;

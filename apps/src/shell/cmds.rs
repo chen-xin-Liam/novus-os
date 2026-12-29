@@ -70,6 +70,7 @@ use super::column::cmd_column;
 use super::factor::cmd_factor;
 use super::nproc::cmd_nproc;
 use super::hostid::cmd_hostid;
+use super::tty::cmd_tty;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -12577,6 +12578,22 @@ fn sleep_parse_ms(tok: &[u8]) -> Option<u128> {
     Some(base + (frac * mult) / frac_scale)
 }
 
+const SLEEP_HELP: &[u8] = br#"Usage: sleep NUMBER[SUFFIX]...
+  or:  sleep OPTION
+Pause for NUMBER seconds.  SUFFIX may be 's' for seconds (the default),
+'m' for minutes, 'h' for hours or 'd' for days.  NUMBER need not be an
+integer.  Given two or more arguments, pause for the amount of time
+specified by the sum of their values.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/sleep>
+or available locally via: info '(coreutils) sleep invocation'
+"#;
+
 fn cmd_sleep(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut total_ms: u128 = 0;
     let mut operands = 0usize;
@@ -12587,11 +12604,56 @@ fn cmd_sleep(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -
             end_opts = true;
             continue;
         }
-        if !end_opts && raw.len() > 1 && raw[0] == b'-' {
-            if raw == b"--help" {
-                puts(out, "usage: sleep NUMBER[SUFFIX]...\n  or:  sleep OPTION\n");
-                return 0;
+        if !end_opts && raw.len() > 2 && raw[0] == b'-' && raw[1] == b'-' {
+            let body = &raw[2..];
+            let eq = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq { Some(q) => &body[..q], None => body };
+            let opts: [(&[u8], u8); 2] = [(b"help", 1), (b"version", 2)];
+            let mut hit: Option<(&[u8], u8)> = None;
+            let mut exact: Option<(&[u8], u8)> = None;
+            let mut count = 0usize;
+            for &(opt, id) in opts.iter() {
+                if opt.starts_with(key) {
+                    count += 1;
+                    if hit.is_none() { hit = Some((opt, id)); }
+                    if opt.len() == key.len() { exact = Some((opt, id)); }
+                }
             }
+            if count == 0 {
+                puts(out, "sleep: unrecognized option '");
+                out.write(raw);
+                puts(out, "'\nTry 'sleep --help' for more information.\n");
+                return 1;
+            }
+            if exact.is_none() && count > 1 {
+                puts(out, "sleep: option '");
+                out.write(raw);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(opt, _) in opts.iter() {
+                    if opt.starts_with(key) {
+                        puts(out, " '--");
+                        out.write(opt);
+                        puts(out, "'");
+                    }
+                }
+                puts(out, "\nTry 'sleep --help' for more information.\n");
+                return 1;
+            }
+            let (canon, found) = exact.or(hit).unwrap();
+            if eq.is_some() {
+                puts(out, "sleep: option '--");
+                out.write(canon);
+                puts(out, "' doesn't allow an argument\nTry 'sleep --help' for more information.\n");
+                return 1;
+            }
+            if found == 1 {
+                out.write(SLEEP_HELP);
+            } else {
+                puts(out, "sleep (Novus OS nsh) 1.0\n");
+            }
+            return 0;
+        }
+        if !end_opts && raw.len() > 1 && raw[0] == b'-' {
             let c = raw[1];
             puts(out, "sleep: invalid option -- '");
             putc(out, c);
@@ -14740,6 +14802,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("factor", cmd_factor),
     ("nproc", cmd_nproc),
     ("hostid", cmd_hostid),
+    ("tty", cmd_tty),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

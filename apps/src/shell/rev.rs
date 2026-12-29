@@ -3,8 +3,8 @@
 //! `rev` is a small text filter used to inspect trailing characters,
 //! reverse pipelines, and puzzle/golf scripts.  Like util-linux rev, all
 //! operands form one continuous byte stream: the last line of one file is
-//! joined with the next file if it lacks a trailing newline, `-` is a literal
-//! filename (not stdin), and no operands reads stdin.  CR is kept as part of
+//! joined with the next file if it lacks a trailing newline, `-` names standard
+//! input like GNU/util-linux rev, and no operands also reads stdin.  CR is kept as part of
 //! the line, so CRLF becomes `\r` + reversed text + `\n` just like util-linux.
 //!
 //! Lines are buffered in a 64 KiB static arena (no heap).  A longer line is
@@ -213,6 +213,17 @@ pub(super) fn cmd_rev(
         let mut k = 0usize;
         while k < nops {
             let name = cmd.argv[ops[k]];
+            if name == b"-" {
+                let mut buf = [0u8; fs::IO_MAX];
+                loop {
+                    let n = stdin.read(&mut buf);
+                    if n == 0 { break; }
+                    feed(&buf[..n], out, &mut used, &mut overflow, &mut long_err);
+                }
+                finish_line(out, &mut used, &mut overflow, &mut long_err);
+                k += 1;
+                continue;
+            }
             let mut abs = [0u8; PATH_MAX];
             let n = match input_operand_path(shell, name, &mut abs) {
                 Ok(n) => n,

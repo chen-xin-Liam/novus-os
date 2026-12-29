@@ -1178,6 +1178,8 @@ struct LongOpt {
 // 5 mime-type, 6 mime-encoding, 7 no-pad, 8 print0, 9 separator,
 // 10..=15 accepted no-op compatibility options.
 const LONG_OPTS: [LongOpt; 30] = [
+    LongOpt { name: b"help", kind: 1 },
+    LongOpt { name: b"version", kind: 2 },
     LongOpt { name: b"magic-file", kind: 0 },
     LongOpt { name: b"uncompress", kind: 0 },
     LongOpt { name: b"uncompress-noreport", kind: 0 },
@@ -1206,8 +1208,6 @@ const LONG_OPTS: [LongOpt; 30] = [
     LongOpt { name: b"no-sandbox", kind: 15 },
     LongOpt { name: b"compile", kind: 0 },
     LongOpt { name: b"debug", kind: 0 },
-    LongOpt { name: b"help", kind: 1 },
-    LongOpt { name: b"version", kind: 2 },
 ];
 
 fn long_matches(name: &[u8], key: &[u8]) -> bool {
@@ -1339,8 +1339,8 @@ pub(super) fn cmd_file(
                         return bad_usage(out);
                     }
                     if count > 1 {
-                        out.write(b"file: option '--");
-                        out.write(key);
+                        out.write(b"file: option '");
+                        out.write(a);
                         out.write(b"' is ambiguous; possibilities:");
                         let mut m = 0usize;
                         while m < LONG_OPTS.len() {
