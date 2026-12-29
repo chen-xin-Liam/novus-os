@@ -479,6 +479,7 @@ struct Var {
     nlen: usize,
     vlen: usize,
     exported: bool,
+    readonly: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -625,6 +626,7 @@ impl Shell {
                 nlen: 0,
                 vlen: 0,
                 exported: true,
+                readonly: false,
             }; VAR_MAX],
             vcount: 0,
             aliases: [Alias {
@@ -760,6 +762,7 @@ impl Shell {
             self.vars[i].val[..m].copy_from_slice(&val[..m]);
             self.vars[i].vlen = m;
             self.vars[i].exported = true;
+            self.vars[i].readonly = false;
             self.vcount += 1;
         }
     }
@@ -772,6 +775,29 @@ impl Shell {
             }
         }
         false
+    }
+
+    /// Whether a variable has the read-only attribute (`readonly`).
+    pub fn is_var_readonly(&self, name: &[u8]) -> bool {
+        for v in self.vars.iter().take(self.vcount) {
+            if v.nlen == name.len() && &v.name[..v.nlen] == name {
+                return v.readonly;
+            }
+        }
+        false
+    }
+
+    /// Mark a variable read-only, creating it empty if it does not exist.
+    pub fn mark_var_readonly(&mut self, name: &[u8]) {
+        if self.get_var(name).is_none() {
+            self.set_var(name, b"");
+        }
+        for v in self.vars.iter_mut().take(self.vcount) {
+            if v.nlen == name.len() && &v.name[..v.nlen] == name {
+                v.readonly = true;
+                return;
+            }
+        }
     }
 
     /// Change a variable's export attribute without touching its value.
@@ -961,6 +987,7 @@ impl Shell {
         let mut i = 0;
         while i < self.vcount {
             if self.vars[i].nlen == name.len() && &self.vars[i].name[..self.vars[i].nlen] == name {
+                if self.vars[i].readonly { return; }
                 self.vars[i] = self.vars[self.vcount - 1].clone();
                 self.vcount -= 1;
             } else {

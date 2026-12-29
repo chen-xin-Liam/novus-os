@@ -22,8 +22,9 @@ const AWK_HELP: &str =
 "Usage: awk [-F fs] [-v var=val]... 'program' [file ...]\n\
 Pattern scanning and processing language (compact Novus nsh subset).\n\
 \n\
-Supported: BEGIN/END blocks, /regex/ and expression patterns, print,\n\
-assignments, next, $0/$n fields, NF/NR/FNR, -F and -v options.\n\
+Supported: BEGIN/END blocks, /regex/ and expression patterns, print/printf,\n\
+if/else, for/while/do, break/continue/next, ?: and &&/||, assignments,\n\
+$0/$n fields, FS/OFS/ORS/RS/NF/NR/FNR, -F and -v options.\n\
   -F fs           set the field separator to a single byte\n\
   -v var=val      set an initial variable value\n\
   --help          display this help and exit\n\
@@ -78,6 +79,7 @@ struct State {
     ors: [u8; 16],
     ors_len: u8,
     next: bool,
+    flow: u8,
     concat: [[u8; 128]; 8],
     concat_next: usize,
 }
@@ -102,6 +104,7 @@ impl State {
             ors,
             ors_len: 1,
             next: false,
+            flow: 0,
             concat: [[0u8; 128]; 8],
             concat_next: 0,
         }
@@ -163,6 +166,9 @@ impl State {
         if name == b"NR" { return Val::Num(self.nr); }
         if name == b"FNR" { return Val::Num(self.fnr); }
         if name == b"NF" { return Val::Num(self.nf as i64); }
+        if name == b"FS" {
+            return Val::Str(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(core::slice::from_ref(&self.fs)) });
+        }
         if name == b"OFS" {
             return Val::Str(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(&self.ofs[..self.ofs_len as usize]) });
         }
@@ -176,7 +182,12 @@ impl State {
                 Val::Str(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(&v.buf[..v.blen as usize]) })
             }
         } else {
-            Val::Num(0)
+            match name {
+                b"RS" => Val::Str(b"\n"),
+                b"SUBSEP" => Val::Str(b"\x1c"),
+                b"OFMT" | b"CONVFMT" => Val::Str(b"%.6g"),
+                _ => Val::Num(0),
+            }
         }
     }
     fn stash(&mut self, bytes: &[u8]) -> Val {
@@ -447,6 +458,13 @@ fn to_num(v: Val) -> i64 {
     }
 }
 
+fn truthy(v: Val) -> bool {
+    match v {
+        Val::Num(n) => n != 0,
+        Val::Str(s) => !s.is_empty(),
+    }
+}
+
 fn val_eq(a: Val, b: Val) -> bool {
     match (a, b) {
         (Val::Num(x), Val::Num(y)) => x == y,
@@ -470,7 +488,41 @@ impl<'a> Parser<'a> {
         if self.s[self.i..].starts_with(pat) { self.i += pat.len(); true } else { false }
     }
     fn parse_expr(&mut self, st: &mut State) -> Val {
-        self.parse_cmp(st)
+        let cond = self.parse_or(st);
+        self.skip_ws();
+        if self.peek() == b'?' {
+            self.i += 1;
+            let t = self.parse_expr(st);
+            self.skip_ws();
+            if self.peek() == b':' { self.i += 1; }
+            let f = self.parse_expr(st);
+            return if truthy(cond) { t } else { f };
+        }
+        cond
+    }
+    fn parse_or(&mut self, st: &mut State) -> Val {
+        let mut l = self.parse_and(st);
+        loop {
+            self.skip_ws();
+            if self.s[self.i..].starts_with(b"||") {
+                self.i += 2;
+                let r = self.parse_and(st);
+                l = Val::Num(if truthy(l) || truthy(r) { 1 } else { 0 });
+            } else { break; }
+        }
+        l
+    }
+    fn parse_and(&mut self, st: &mut State) -> Val {
+        let mut l = self.parse_cmp(st);
+        loop {
+            self.skip_ws();
+            if self.s[self.i..].starts_with(b"&&") {
+                self.i += 2;
+                let r = self.parse_cmp(st);
+                l = Val::Num(if truthy(l) && truthy(r) { 1 } else { 0 });
+            } else { break; }
+        }
+        l
     }
     fn parse_cmp(&mut self, st: &mut State) -> Val {
         let mut l = self.parse_concat(st);
@@ -578,6 +630,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             let c = self.peek();
+            if c == b'*' && self.s[self.i..].starts_with(b"**") { break; }
             if c == b'*' || c == b'/' || c == b'%' {
                 self.i += 1;
                 let r = self.parse_unary(st);
@@ -594,8 +647,8 @@ impl<'a> Parser<'a> {
     fn parse_pow(&mut self, st: &mut State) -> Val {
         let l = self.parse_primary(st);
         self.skip_ws();
-        if self.peek() == b'^' {
-            self.i += 1;
+        if self.peek() == b'^' || self.s[self.i..].starts_with(b"**") {
+            if self.peek() == b'^' { self.i += 1; } else { self.i += 2; }
             let r = self.parse_unary(st);
             return Val::Num(ipow(to_num(l), to_num(r)));
         }
@@ -614,7 +667,7 @@ impl<'a> Parser<'a> {
         if self.peek() == b'!' {
             self.i += 1;
             let v = self.parse_unary(st);
-            return Val::Num(if to_num(v) == 0 { 1 } else { 0 });
+            return Val::Num(if truthy(v) { 0 } else { 1 });
         }
         if self.peek() == b'+' && self.s[self.i..].starts_with(b"++") {
             self.i += 2;
@@ -903,14 +956,54 @@ fn eval_simple(st: &mut State, src: &'static [u8], _out: &mut dyn Sink) {
     let _ = p.parse_expr(st);
 }
 
+fn awk_fix_char_args(fmt: &[u8], vals: &[Val], argbufs: &mut [[u8; 128]; 8],
+                     arglens: &mut [usize; 8], argc: usize) {
+    let mut idx = 0usize;
+    let mut k = 0usize;
+    while k < fmt.len() {
+        if fmt[k] != b'%' { k += 1; continue; }
+        k += 1;
+        if k >= fmt.len() { break; }
+        if fmt[k] == b'%' { k += 1; continue; }
+        while k < fmt.len() && matches!(fmt[k], b'-' | b'+' | b' ' | b'#' | b'0') { k += 1; }
+        if k < fmt.len() && fmt[k] == b'*' { k += 1; idx += 1; }
+        else { while k < fmt.len() && fmt[k].is_ascii_digit() { k += 1; } }
+        if k < fmt.len() && fmt[k] == b'.' {
+            k += 1;
+            if k < fmt.len() && fmt[k] == b'*' { k += 1; idx += 1; }
+            else { while k < fmt.len() && fmt[k].is_ascii_digit() { k += 1; } }
+        }
+        while k < fmt.len() && matches!(fmt[k], b'h' | b'l' | b'L' | b'j' | b'z' | b't') { k += 1; }
+        if k < fmt.len() {
+            let conv = fmt[k];
+            k += 1;
+            if conv == b'c' && idx < argc {
+                if let Val::Num(n) = vals[idx] {
+                    argbufs[idx][0] = (n & 0xff) as u8;
+                    arglens[idx] = 1;
+                }
+            }
+            idx += 1;
+        }
+    }
+}
+
 fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &mut dyn Sink) {
     let mut p = Parser { s, i: start };
-    while p.i < end && !st.next {
+    while p.i < end && !st.next && st.flow == 0 {
         p.i = skip_stmt_gap(s, p.i, end);
         if p.i >= end { break; }
         let stmt_start = p.i;
         if kw_at(s, p.i, end, b"next") {
             st.next = true;
+            return;
+        }
+        if kw_at(s, p.i, end, b"break") {
+            st.flow = 1;
+            return;
+        }
+        if kw_at(s, p.i, end, b"continue") {
+            st.flow = 2;
             return;
         }
         if kw_at(s, p.i, end, b"printf") {
@@ -924,6 +1017,7 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
             let flen = decode_into(fv, &mut fbuf);
             let mut argbufs = [[0u8; 128]; 8];
             let mut arglens = [0usize; 8];
+            let mut argvals = [Val::Num(0); 8];
             let mut argc = 0usize;
             loop {
                 p.skip_ws();
@@ -931,6 +1025,7 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
                     p.i += 1;
                     if argc < 8 {
                         let av = p.parse_expr(st);
+                        argvals[argc] = av;
                         arglens[argc] = decode_into(av, &mut argbufs[argc]);
                         argc += 1;
                     } else {
@@ -938,6 +1033,7 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
                     }
                 } else { break; }
             }
+            awk_fix_char_args(&fbuf[..flen], &argvals, &mut argbufs, &mut arglens, argc);
             let mut refs: [&[u8]; 8] = [b""; 8];
             for k in 0..argc { refs[k] = &argbufs[k][..arglens[k]]; }
             let use_args = argc.min(awk_fmt_argc(&fbuf[..flen]));
@@ -973,7 +1069,7 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
             let close = match close { Some(c) if c < end => c, _ => { p.i = stmt_start + 2; continue; } };
             let cond_s: &'static [u8] = &s[p.i + 1..close];
             let mut cp = Parser { s: cond_s, i: 0 };
-            let cond = to_num(cp.parse_expr(st)) != 0;
+            let cond = truthy(cp.parse_expr(st));
             let body_start = close + 1;
             let body_end = stmt_range_end(s, body_start, end);
             if cond {
@@ -1034,12 +1130,42 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
             while guard < 100000 {
                 guard += 1;
                 let mut cp = Parser { s: cond_a, i: 0 };
-                if to_num(cp.parse_expr(st)) == 0 { break; }
+                if !truthy(cp.parse_expr(st)) { break; }
                 exec_stmt_or_block(st, s, body_start, body_end, out);
                 if st.next { break; }
+                if st.flow == 1 { st.flow = 0; break; }
+                if st.flow == 2 { st.flow = 0; }
                 eval_simple(st, step, out);
             }
             p.i = body_end;
+            continue;
+        }
+        if kw_at(s, p.i, end, b"do") {
+            p.i += 2;
+            let body_start = p.i;
+            let body_end = stmt_range_end(s, body_start, end);
+            let q = skip_stmt_gap(s, body_end, end);
+            if !kw_at(s, q, end, b"while") { p.i = body_end.max(stmt_start + 2); continue; }
+            let mut wp = q + 5;
+            while wp < end && (s[wp] == b' ' || s[wp] == b'\t') { wp += 1; }
+            if wp >= end || s[wp] != b'(' { p.i = body_end.max(stmt_start + 2); continue; }
+            let close = match find_pair(&s[..end], wp, b'(', b')') {
+                Some(c) => c,
+                None => { p.i = body_end.max(stmt_start + 2); continue; }
+            };
+            let cond_a: &'static [u8] = &s[wp + 1..close];
+            let mut guard = 0usize;
+            loop {
+                guard += 1;
+                if guard > 100000 { break; }
+                exec_stmt_or_block(st, s, body_start, body_end, out);
+                if st.next { break; }
+                if st.flow == 1 { st.flow = 0; break; }
+                if st.flow == 2 { st.flow = 0; }
+                let mut cp = Parser { s: cond_a, i: 0 };
+                if !truthy(cp.parse_expr(st)) { break; }
+            }
+            p.i = close + 1;
             continue;
         }
         if kw_at(s, p.i, end, b"while") {
@@ -1057,9 +1183,11 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
             while guard < 100000 {
                 guard += 1;
                 let mut cp = Parser { s: cond_a, i: 0 };
-                if to_num(cp.parse_expr(st)) == 0 { break; }
+                if !truthy(cp.parse_expr(st)) { break; }
                 exec_stmt_or_block(st, s, body_start, body_end, out);
                 if st.next { break; }
+                if st.flow == 1 { st.flow = 0; break; }
+                if st.flow == 2 { st.flow = 0; }
             }
             p.i = body_end;
             continue;
@@ -1281,12 +1409,14 @@ fn process_record(st: &mut State, rules: &[Rule; MAX_RULES], nr: usize,
     st.nr += 1;
     st.fnr += 1;
     st.next = false;
+    st.flow = 0;
     for idx in 0..nr {
         if st.next { break; }
         let rule = rules[idx];
         if rule.kind != 0 { continue; }
         if !pattern_true(st, &rule, prog) { continue; }
         if rule.has_act {
+            st.flow = 0;
             exec_block(st, prog, rule.act.0, rule.act.1, out);
         } else {
             emit_val(out, Val::Str(st.rec));
@@ -1301,6 +1431,7 @@ fn run_begin_end(st: &mut State, rules: &[Rule; MAX_RULES], nr: usize,
         let rule = rules[idx];
         if (want_end && rule.kind == 2) || (!want_end && rule.kind == 1) {
             st.next = false;
+            st.flow = 0;
             exec_block(st, prog, rule.act.0, rule.act.1, out);
         }
     }
@@ -1405,6 +1536,7 @@ pub(super) fn cmd_awk(
                 } else if !val.is_empty() {
                     fs_sep = val[0];
                 }
+                st.fs = fs_sep;
                 i += 1; continue;
             }
             if a[1] == b'v' {
@@ -1447,7 +1579,6 @@ pub(super) fn cmd_awk(
         puts(out, "awk: program too long\n");
         return 2;
     }
-    st.fs = fs_sep;
     let prog_static: &'static [u8] = unsafe {
         let p = &mut *PROG.data.get();
         p[..prog_in.len()].copy_from_slice(prog_in);

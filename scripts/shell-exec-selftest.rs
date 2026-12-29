@@ -1500,6 +1500,7 @@ fn main() {
     test_shell_posix_686_options_builtin_tree_du(&mut h);
     test_shell_posix_687_diag_source_stat_terse(&mut h);
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
+    test_shell_posix_689_awk_flow_readonly_help(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -23208,8 +23209,8 @@ fn test_shell_posix_670_mktemp_awk(h: &mut Harness) {
     h.expect("r670.mk.fail.rc", "mktemp -p /u670/nope xXXX >/dev/null 2>&1; echo rc=$?", 0, "rc=1\n");
 
     /* --- awk compact builtin (manual feature, round 670) --- */
-    h.expect("r670.awk.help.md5", "awk --help | md5sum", 0, "f2df396f38d7470ac678bb10f5bf98d6  -\n");
-    h.expect("r670.awk.help.bytes", "awk --help | wc -c", 0, "456\n");
+    h.expect("r670.awk.help.md5", "awk --help | md5sum", 0, "7aba3640f3cae5a5d9536591a56c7dba  -\n");
+    h.expect("r670.awk.help.bytes", "awk --help | wc -c", 0, "529\n");
     h.expect("r670.awk.help.tail", "awk --help | tail -n 1", 0,
         "--version       output version information and exit\n");
     h.expect("r670.awk.version", "awk --version", 0, "awk (Novus OS nsh) 1.0\n");
@@ -25378,4 +25379,68 @@ fn test_shell_posix_688_awk_find_test_ps_return(h: &mut Harness) {
     h.expect_out("n688.return.nested", &format!("{setup} source /p688/outer; echo rc=$?"),
         "in\ninner=5\nrc=0\n");
     h.expect_out("n688.return.dashdash", &format!("{setup} source /p688/rdash; echo src=$?"), "src=7\n");
+}
+
+
+fn test_shell_posix_689_awk_flow_readonly_help(h: &mut Harness) {
+    let setup = "set --; rm -rf /p689; mkdir -p /p689; \
+        printf 'a,b,c\\na,d,e\\n' > /p689/csv; \
+        printf 'a b\\n' > /p689/w; ";
+
+    /* awk: break/continue, do-while, ternary, logical operators, string
+     * truthiness, ** exponentiation, %c numeric conversion and FS builtin. */
+    h.expect_out("n689.awk.break.for", "awk 'BEGIN{for(i=1;i<=3;i++){if(i==2) break; print i}}'", "1\n");
+    h.expect_out("n689.awk.continue.for", "awk 'BEGIN{for(i=1;i<=3;i++){if(i==2) continue; print i}}'", "1\n3\n");
+    h.expect_out("n689.awk.break.while", "awk 'BEGIN{i=0; while(i<5){i++; if(i==3) break; print i}}'", "1\n2\n");
+    h.expect_out("n689.awk.continue.while", "awk 'BEGIN{i=0; while(i<4){i++; if(i==2) continue; print i}}'", "1\n3\n4\n");
+    h.expect_out("n689.awk.break.nested", "awk 'BEGIN{for(i=1;i<=2;i++){for(j=1;j<=3;j++){if(j==2) break; print i,j}}}'", "1 1\n2 1\n");
+    h.expect_out("n689.awk.do.sum", "awk 'BEGIN{i=0; do {i++} while(i<3); print i}'", "3\n");
+    h.expect_out("n689.awk.do.cond", "awk 'BEGIN{i=0; do {print i; i++} while(i<2)}'", "0\n1\n");
+    h.expect_out("n689.awk.do.break", "awk 'BEGIN{i=0; do {i++; if(i==2) break; print i} while(i<4); print i}'", "1\n2\n");
+    h.expect_out("n689.awk.do.continue", "awk 'BEGIN{i=0; do {i++; if(i==2) continue; print i} while(i<3)}'", "1\n3\n");
+    h.expect_out("n689.awk.ternary.basic", "awk 'BEGIN{print (1>2)?\"a\":\"b\"}'", "b\n");
+    h.expect_out("n689.awk.ternary.true", "awk 'BEGIN{print (1<2)?\"a\":\"b\"}'", "a\n");
+    h.expect_out("n689.awk.ternary.nested", "awk 'BEGIN{print 0?1:2?3:4}'", "3\n");
+    h.expect_out("n689.awk.logical.or", "awk 'BEGIN{print (0 || 1), (0 || 0)}'", "1 0\n");
+    h.expect_out("n689.awk.logical.and", "awk 'BEGIN{print (1 && 1), (1 && 0)}'", "1 0\n");
+    h.expect_out("n689.awk.logical.shell_like", "awk 'BEGIN{x=\"a\"; print (x && 1), (x || 0), !x, !\"\"}'", "1 1 0 1\n");
+    h.expect_out("n689.awk.truthy.if", "awk 'BEGIN{if(\"a\") print \"t\"; else print \"f\"; if(\"0\") print \"t2\"; else print \"f2\"}'", "t\nt2\n");
+    h.expect_out("n689.awk.pow.star", "awk 'BEGIN{print 2**3}'", "8\n");
+    h.expect_out("n689.awk.pow.star_assoc", "awk 'BEGIN{print 2**3**2, 2^3**2, -2**2}'", "512 512 -4\n");
+    h.expect_out("n689.awk.printf.c_num", "awk 'BEGIN{printf \"%c%c\\n\", 65, 66}'", "AB\n");
+    h.expect_out("n689.awk.printf.c_str", "awk 'BEGIN{printf \"%c|%s\\n\", \"67\", \"xyz\"}'", "6|xyz\n");
+    h.expect_out("n689.awk.printf.c_width", "awk 'BEGIN{printf \"%2c|%-2c|\\n\", 65, 66}'", " A|B |\n");
+    h.expect_out("n689.awk.fs.default", "awk 'BEGIN{print FS==\" \", length(RS), OFMT}'", "1 1 %.6g\n");
+    h.expect_out("n689.awk.fs.opt_begin", "awk -F: 'BEGIN{print FS}'", ":\n");
+    h.expect_out("n689.awk.fs.opt_split", &format!("{setup} awk -F, '{{print $1}}' /p689/csv"), "a\na\n");
+    h.expect_out("n689.awk.fs.v_split", &format!("{setup} awk -v FS=, '{{print $1}}' /p689/csv"), "a\na\n");
+    h.expect_out("n689.awk.fs.opt_begin_comma", "awk -F, 'BEGIN{print FS}'", ",\n");
+
+    /* ls / find help and version. */
+    h.expect_out("n689.ls.help", "ls --help | head -n 1; echo rc=$?", "Usage: ls [OPTION]... [FILE]...\nrc=0\n");
+    h.expect_out("n689.ls.version", "ls --version", "ls (Novus OS nsh) 1.0\n");
+    h.expect_out("n689.find.help", "find --help | head -n 1; echo rc=$?",
+        "usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-quit] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=0\n");
+    h.expect_out("n689.find.version", "find --version", "find (Novus OS nsh) 1.0\n");
+
+    /* New readonly builtin (templates/shell-command/README.md). */
+    h.expect_out("n689.readonly.which", "which readonly", "readonly is a shell builtin\n");
+    h.expect_out("n689.readonly.type", "type readonly", "readonly is a shell builtin\n");
+    h.expect_out("n689.readonly.help", "help readonly | head -n 1", "Usage: readonly [-p] [NAME[=VALUE]]...\n");
+    h.expect_out("n689.readonly.value", "readonly r1=1; echo $r1", "1\n");
+    h.expect_out("n689.readonly.assign_blocked", "readonly r2=1; r2=2; echo rc=$? $r2", "nsh: r2: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.temp_blocked", "readonly r3=1; r3=2 true; echo rc=$? $r3", "nsh: r3: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.export_blocked", "readonly r4=1; export r4=2; echo rc=$? $r4", "export: r4: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.export_attr", "readonly r5=1; export r5; echo rc=$?; printenv r5", "rc=0\n1\n");
+    h.expect_out("n689.readonly.unset_blocked", "readonly r6=1; unset r6; echo rc=$? $r6", "unset: r6: cannot unset: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.re_mark", "readonly r7=1; readonly r7; echo rc=$? $r7", "rc=0 1\n");
+    h.expect_out("n689.readonly.re_assign", "readonly r8=1; readonly r8=2; echo rc=$? $r8", "readonly: r8: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.read_blocked", "readonly r9=1; printf 'v\\n' | read r9; echo rc=$? $r9", "nsh: r9: readonly variable\nrc=1 1\n");
+    h.expect_out("n689.readonly.p_basic", "readonly r10=1; readonly -p | grep -c '^declare -r r10='", "1\n");
+    h.expect_out("n689.readonly.p_quote", "readonly r11='a b'; readonly -p | grep 'r11='", "declare -r r11=\"a b\"\n");
+    h.expect_out("n689.readonly.bad_ident", "readonly 1x=2; echo rc=$?", "readonly: 1x: not a valid identifier\nrc=1\n");
+    h.expect_out("n689.readonly.bad_opt", "readonly --bad; echo rc=$?",
+        "readonly: --: invalid option\nUsage: readonly [-p] [NAME[=VALUE]]...\nMark shell variables as read-only.\n  -p  display a list of all read-only variables\n  --  end of options\nrc=2\n");
+    h.expect_out("n689.readonly.help_flag", "readonly --help | head -n 1", "Usage: readonly [-p] [NAME[=VALUE]]...\n");
+    h.expect_out("n689.readonly.version", "readonly --version", "readonly (Novus OS nsh) 1.0\n");
 }

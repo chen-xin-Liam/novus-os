@@ -3064,6 +3064,15 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             operands_only = true;
             continue;
         }
+        if !operands_only && a == b"--help" {
+            out.write(USAGE);
+            out.write(b"  -name PATTERN  match basename; -type f|d; -maxdepth N; -print; -exec CMD ...\\;\n");
+            return 0;
+        }
+        if !operands_only && a == b"--version" {
+            out.write(b"find (Novus OS nsh) 1.0\n");
+            return 0;
+        }
         if !operands_only && (a == b"-not" || a == b"!") {
             negate = !negate;
             continue;

@@ -936,6 +936,8 @@ fn ls_walk(out: &mut dyn Sink, shown: &str, abs: &[u8], disp: &[u8], opts: &LsOp
     }
 }
 
+const LS_HELP: &[u8] = b"Usage: ls [OPTION]... [FILE]...\nList directory contents.\n\n  -a, --all         show entries starting with '.'\n  -l                long listing (mode, size, name)\n  -R, --recursive   list subdirectories recursively\n  -1                one entry per line\n  -d, --directory   list directory names themselves\n  -h, --human-readable  print sizes with unit suffixes\n  --help            display this help and exit\n  --version         output version information and exit\n";
+
 fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut opts = LsOpts {
         all: false, almost_all: false, long: false, human: false, one: false, reverse: false,
@@ -967,6 +969,14 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         if !opts_done && a == b"--" {
             opts_done = true;
         } else if !opts_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--help" {
+                out.write(LS_HELP);
+                return 0;
+            }
+            if a == b"--version" {
+                puts(out, "ls (Novus OS nsh) 1.0\n");
+                return 0;
+            }
             if a == b"--all" {
                 opts.all = true;
                 continue;
@@ -7295,6 +7305,13 @@ fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         }
         match eq {
             Some(p) => {
+                if shell.is_var_readonly(name) {
+                    puts(out, "export: ");
+                    putb(out, name);
+                    puts(out, ": readonly variable\n");
+                    status = 1;
+                    continue;
+                }
                 shell.set_var(name, &a[p + 1..]);
                 shell.set_var_exported(name, !unexport);
             }
@@ -7362,13 +7379,124 @@ fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     }
     /* -n selects name references (unsupported here, so a plain variable is
      * left untouched); combining it with -v must not delete the variable. */
+    let mut status = 0;
     if !saw_opt || (unset_vars && !unset_refs) {
         while k < cmd.argc {
-            shell.del_var(cmd.argv[k]);
+            let name = cmd.argv[k];
+            if shell.is_var_readonly(name) {
+                puts(out, "unset: ");
+                putb(out, name);
+                puts(out, ": cannot unset: readonly variable\n");
+                status = 1;
+            } else {
+                shell.del_var(name);
+            }
             k += 1;
         }
     }
-    0
+    status
+}
+
+const READONLY_USAGE: &[u8] = b"Usage: readonly [-p] [NAME[=VALUE]]...\nMark shell variables as read-only.\n  -p  display a list of all read-only variables\n  --  end of options\n";
+
+fn cmd_readonly(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut print_mode = false;
+    let mut k = 1usize;
+    let mut opts_done = false;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a == b"--help" {
+                out.write(READONLY_USAGE);
+                return 0;
+            }
+            if a == b"--version" {
+                puts(out, "readonly (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            for &f in &a[1..] {
+                match f {
+                    b'p' => print_mode = true,
+                    _ => {
+                        puts(out, "readonly: -");
+                        putc(out, f);
+                        puts(out, ": invalid option\n");
+                        out.write(READONLY_USAGE);
+                        return 2;
+                    }
+                }
+            }
+            k += 1;
+            continue;
+        }
+        break;
+    }
+    if print_mode {
+        if k >= cmd.argc {
+            for i in 0..shell.var_count() {
+                if let Some((name, val)) = shell.var_at(i) {
+                    if shell.is_var_readonly(name) {
+                        puts(out, "declare -r ");
+                        putb(out, name);
+                        puts(out, "=\"");
+                        export_put_quoted(out, val);
+                        puts(out, "\"\n");
+                    }
+                }
+            }
+            return 0;
+        }
+        let mut status = 0;
+        while k < cmd.argc {
+            let a = cmd.argv[k];
+            k += 1;
+            let name = match a.iter().position(|&b| b == b'=') {
+                Some(p) => &a[..p],
+                None => a,
+            };
+            if !read_is_ident(name) {
+                puts(out, "readonly: ");
+                putb(out, name);
+                puts(out, ": not a valid identifier\n");
+                status = 1;
+            }
+        }
+        return status;
+    }
+    let mut status = 0;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        k += 1;
+        let eq = a.iter().position(|&b| b == b'=');
+        let name = match eq { Some(p) => &a[..p], None => a };
+        if !read_is_ident(name) {
+            puts(out, "readonly: ");
+            putb(out, name);
+            puts(out, ": not a valid identifier\n");
+            status = 1;
+            continue;
+        }
+        match eq {
+            Some(p) => {
+                if shell.is_var_readonly(name) {
+                    puts(out, "readonly: ");
+                    putb(out, name);
+                    puts(out, ": readonly variable\n");
+                    status = 1;
+                } else {
+                    shell.set_var(name, &a[p + 1..]);
+                    shell.mark_var_readonly(name);
+                }
+            }
+            None => shell.mark_var_readonly(name),
+        }
+    }
+    status
 }
 
 fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -16415,6 +16543,16 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         assign_end += 1;
     }
     if assign_end > 0 {
+        for k in 0..assign_end {
+            if let Some((n, _)) = split_assignment(cmd.argv[k]) {
+                if shell.is_var_readonly(n) {
+                    puts(out, "nsh: ");
+                    putb(out, n);
+                    puts(out, ": readonly variable\n");
+                    return 1;
+                }
+            }
+        }
         if assign_end == cmd.argc {
             for k in 0..assign_end {
                 if let Some((n, v)) = split_assignment(cmd.argv[k]) {
@@ -17286,6 +17424,14 @@ fn cmd_read(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         names[0] = b"REPLY";
         nn = 1;
     }
+    for i in 0..nn {
+        if shell.is_var_readonly(names[i]) {
+            puts(out, "nsh: ");
+            putb(out, names[i]);
+            puts(out, ": readonly variable\n");
+            return 1;
+        }
+    }
 
     /* -p writes the prompt before any input is read, and only after the
      * option and name checks above have passed: bash reports a bad option or
@@ -17837,6 +17983,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("env", cmd_env),
     ("export", cmd_export),
     ("unset", cmd_unset),
+    ("readonly", cmd_readonly),
     ("clear", cmd_clear),
     ("help", cmd_help),
     ("man", cmd_man),
