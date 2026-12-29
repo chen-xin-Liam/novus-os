@@ -74,6 +74,7 @@ mod sha224sum;
 mod sha256sum;
 mod sha384sum;
 mod sha512sum;
+mod sha3sum;
 mod shuf;
 mod split;
 mod csplit;

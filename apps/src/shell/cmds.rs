@@ -38,6 +38,7 @@ use super::sha224sum::cmd_sha224sum;
 use super::sha256sum::cmd_sha256sum;
 use super::sha384sum::cmd_sha384sum;
 use super::sha512sum::cmd_sha512sum;
+use super::sha3sum::cmd_sha3sum;
 use super::sort::cmd_sort;
 use super::od::cmd_od;
 use super::join::cmd_join;
@@ -14565,6 +14566,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("sha256sum", cmd_sha256sum),
     ("sha384sum", cmd_sha384sum),
     ("sha512sum", cmd_sha512sum),
+    ("sha3sum", cmd_sha3sum),
     ("sort", cmd_sort),
     ("od", cmd_od),
     ("join", cmd_join),

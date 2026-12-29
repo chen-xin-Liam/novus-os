@@ -15,6 +15,7 @@
 //! before that pass writes anything, matching GNU's `end of file` diagnostic.
 //! `-u` truncates, syncs and removes the file once the overwrites finish.
 
+use super::cut;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 use crate::sys;
@@ -75,34 +76,66 @@ fn try_help(out: &mut dyn Sink) {
     puts(out, "Try 'shred --help' for more information.\n");
 }
 
-fn parse_num(s: &[u8]) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v = 0u64;
-    for &b in s {
-        if b < b'0' || b > b'9' {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    Some(v)
+#[derive(Clone, Copy, PartialEq)]
+enum NumErr {
+    Invalid,
+    Overflow,
 }
 
-fn parse_size(s: &[u8]) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+fn parse_num(s: &[u8]) -> Result<u64, NumErr> {
     let mut i = 0usize;
+    while i < s.len() && is_c_space(s[i]) {
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'+' {
+        i += 1;
+    }
+    if i >= s.len() || s[i] < b'0' || s[i] > b'9' {
+        return Err(NumErr::Invalid);
+    }
+    let mut v = 0u64;
+    let mut overflow = false;
+    while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
+        match v.checked_mul(10).and_then(|x| x.checked_add((s[i] - b'0') as u64)) {
+            Some(x) => v = x,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    if i != s.len() {
+        return Err(NumErr::Invalid);
+    }
+    if overflow || v > 0x3fff_ffff_ffff_ffff {
+        return Err(NumErr::Overflow);
+    }
+    Ok(v)
+}
+
+fn parse_size(s: &[u8]) -> Result<u64, NumErr> {
+    let mut i = 0usize;
+    while i < s.len() && is_c_space(s[i]) {
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'+' {
+        i += 1;
+    }
     let mut v = 0u64;
     let mut digits = 0usize;
+    let mut overflow = false;
     while i < s.len() && s[i] >= b'0' && s[i] <= b'9' {
-        v = v.checked_mul(10)?.checked_add((s[i] - b'0') as u64)?;
+        match v.checked_mul(10).and_then(|x| x.checked_add((s[i] - b'0') as u64)) {
+            Some(x) => v = x,
+            None => overflow = true,
+        }
         i += 1;
         digits += 1;
     }
     if digits == 0 {
-        return None;
+        return Err(NumErr::Invalid);
     }
     let suf = &s[i..];
     let mult: u64 = match suf {
@@ -122,9 +155,100 @@ fn parse_size(s: &[u8]) -> Option<u64> {
         b"PB" => 1_000_000_000_000_000,
         b"E" | b"EiB" => 1024u64 * 1024 * 1024 * 1024 * 1024 * 1024,
         b"EB" => 1_000_000_000_000_000_000,
-        _ => return None,
+        _ => return Err(NumErr::Invalid),
     };
-    v.checked_mul(mult)
+    if overflow {
+        return Err(NumErr::Overflow);
+    }
+    match v.checked_mul(mult) {
+        Some(x) if x <= 0x7fff_ffff_ffff_ffff => Ok(x),
+        Some(_) => Err(NumErr::Overflow),
+        None => Err(NumErr::Overflow),
+    }
+}
+
+fn num_error(out: &mut dyn Sink, what: &str, val: &[u8], err: NumErr) {
+    puts(out, "shred: ");
+    puts(out, what);
+    puts(out, ": '");
+    putb(out, val);
+    puts(out, "'");
+    if err == NumErr::Overflow {
+        puts(out, ": Value too large for defined data type");
+    }
+    out.write(b"\n");
+}
+
+const OPT_EXACT: usize = 0;
+const OPT_FORCE: usize = 1;
+const OPT_ITERATIONS: usize = 2;
+const OPT_SIZE: usize = 3;
+const OPT_RANDOM_SOURCE: usize = 4;
+const OPT_REMOVE: usize = 5;
+const OPT_VERBOSE: usize = 6;
+const OPT_ZERO: usize = 7;
+const OPT_HELP: usize = 8;
+const OPT_VERSION: usize = 9;
+
+#[derive(Clone, Copy, PartialEq)]
+enum LongArg {
+    No,
+    Required,
+    Optional,
+}
+
+struct LongOpt {
+    name: &'static [u8],
+    arg: LongArg,
+}
+
+const LONG_OPTS: [LongOpt; 10] = [
+    LongOpt { name: b"exact", arg: LongArg::No },
+    LongOpt { name: b"force", arg: LongArg::No },
+    LongOpt { name: b"iterations", arg: LongArg::Required },
+    LongOpt { name: b"size", arg: LongArg::Required },
+    LongOpt { name: b"random-source", arg: LongArg::Required },
+    LongOpt { name: b"remove", arg: LongArg::Optional },
+    LongOpt { name: b"verbose", arg: LongArg::No },
+    LongOpt { name: b"zero", arg: LongArg::No },
+    LongOpt { name: b"help", arg: LongArg::No },
+    LongOpt { name: b"version", arg: LongArg::No },
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut exact: Option<usize> = None;
+    let mut found: Option<usize> = None;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(idx);
+            } else if found.is_none() {
+                found = Some(idx);
+            }
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    if count == 1 { found } else { None }
+}
+
+fn long_is_ambiguous(name: &[u8]) -> bool {
+    let mut exact = false;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = true;
+            }
+        }
+    }
+    !exact && count > 1
 }
 
 fn next_rand(state: &mut u64) -> u64 {
@@ -201,9 +325,9 @@ struct RandSrc {
 }
 
 fn rand_err(out: &mut dyn Sink, rs: &RandSrc, what: &str) {
-    puts(out, "shred: '");
-    putb(out, &rs.name[..rs.nlen]);
-    puts(out, "': ");
+    puts(out, "shred: ");
+    cut::quote_to(out, &rs.name[..rs.nlen]);
+    puts(out, ": ");
     puts(out, what);
     out.write(b"\n");
 }
@@ -238,9 +362,9 @@ fn rand_fill(rs: &mut RandSrc, buf: &mut [u8], out: &mut dyn Sink) -> bool {
 }
 
 fn rand_read_error(out: &mut dyn Sink, rs: &RandSrc, code: i64) {
-    puts(out, "shred: '");
-    putb(out, &rs.name[..rs.nlen]);
-    puts(out, "': read error: ");
+    puts(out, "shred: ");
+    cut::quote_to(out, &rs.name[..rs.nlen]);
+    puts(out, ": read error: ");
     puts(out, errno_text(code));
     out.write(b"\n");
 }
@@ -694,110 +818,147 @@ pub(super) fn cmd_shred(
         }
         if !only_operands && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
-            if body == b"help" {
-                puts(out, SHRED_HELP);
-                return 0;
+            let mut eq_at: Option<usize> = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
             }
-            if body == b"version" {
-                puts(out, "shred (Novus OS nsh) 1.0\n");
-                return 0;
-            }
-            if body == b"force" {
-                opts.force = true;
-            } else if body == b"exact" {
-                opts.exact = true;
-            } else if body == b"zero" {
-                opts.zero = true;
-            } else if body == b"verbose" {
-                opts.verbose = true;
-            } else if body == b"remove" {
-                opts.remove = true;
-            } else if body.starts_with(b"remove=") {
-                let val = &body[7..];
-                if val == b"unlink" || val == b"wipe" || val == b"wipesync" {
-                    opts.remove = true;
-                } else {
-                    puts(out, "shred: invalid argument '");
-                    putb(out, val);
-                    puts(out, "' for '--remove'\nValid arguments are:\n  - 'unlink'\n  - 'wipe'\n  - 'wipesync'\n");
-                    try_help(out);
-                    return 1;
-                }
-            } else if body == b"iterations" || body.starts_with(b"iterations=") {
-                let val: &[u8] = if body.starts_with(b"iterations=") {
-                    &body[11..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "shred: option '--iterations' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                };
-                match parse_num(val) {
-                    Some(v) => opts.iterations = v,
-                    None => {
-                        puts(out, "shred: invalid number of passes: '");
-                        putb(out, val);
-                        puts(out, "'\n");
-                        return 1;
+            let name = if let Some(e) = eq_at { &body[..e] } else { body };
+            let eq_val = eq_at.map(|e| &body[e + 1..]);
+            if long_is_ambiguous(name) {
+                puts(out, "shred: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut t = 0usize;
+                while t < LONG_OPTS.len() {
+                    let m = LONG_OPTS[t].name;
+                    if name.len() <= m.len() && &m[..name.len()] == name {
+                        puts(out, " '--");
+                        putb(out, m);
+                        puts(out, "'");
                     }
+                    t += 1;
                 }
-            } else if body == b"size" || body.starts_with(b"size=") {
-                let val: &[u8] = if body.starts_with(b"size=") {
-                    &body[5..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "shred: option '--size' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                };
-                match parse_size(val) {
-                    Some(v) => opts.size = Some(v),
-                    None => {
-                        puts(out, "shred: invalid file size: '");
-                        putb(out, val);
-                        puts(out, "'\n");
-                        return 1;
-                    }
-                }
-            } else if body == b"random-source" || body.starts_with(b"random-source=") {
-                let val: &[u8] = if body.starts_with(b"random-source=") {
-                    &body[14..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "shred: option '--random-source' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                };
-                if val.len() >= PATH_MAX {
-                    puts(out, "shred: random source path too long\n");
-                    return 1;
-                }
-                if let Some(old) = opts.random_source {
-                    if &old[..opts.random_len] != val {
-                        puts(out, "shred: multiple random sources specified\n");
-                        return 1;
-                    }
-                }
-                let mut rb = [0u8; PATH_MAX];
-                let mut q = 0usize;
-                while q < val.len() {
-                    rb[q] = val[q];
-                    q += 1;
-                }
-                opts.random_source = Some(rb);
-                opts.random_len = val.len();
-            } else {
-                puts(out, "shred: unrecognized option '--");
-                putb(out, body);
-                puts(out, "'\n");
+                out.write(b"\n");
                 try_help(out);
                 return 1;
+            }
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "shred: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return 1;
+                }
+            };
+            if LONG_OPTS[which].arg == LongArg::No && eq_at.is_some() {
+                puts(out, "shred: option '--");
+                putb(out, LONG_OPTS[which].name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return 1;
+            }
+            if which == OPT_HELP {
+                puts(out, SHRED_HELP);
+                return 0;
+            } else if which == OPT_VERSION {
+                puts(out, "shred (Novus OS nsh) 1.0\n");
+                return 0;
+            } else if which == OPT_FORCE {
+                opts.force = true;
+            } else if which == OPT_EXACT {
+                opts.exact = true;
+            } else if which == OPT_ZERO {
+                opts.zero = true;
+            } else if which == OPT_VERBOSE {
+                opts.verbose = true;
+            } else if which == OPT_REMOVE {
+                if let Some(v) = eq_val {
+                    const REMOVE_VALS: [&[u8]; 3] = [b"unlink", b"wipe", b"wipesync"];
+                    let mut exact: Option<usize> = None;
+                    let mut found: Option<usize> = None;
+                    let mut cnt = 0usize;
+                    let mut q = 0usize;
+                    while q < 3 {
+                        let m = REMOVE_VALS[q];
+                        if v.len() <= m.len() && &m[..v.len()] == v {
+                            cnt += 1;
+                            if v.len() == m.len() {
+                                exact = Some(q);
+                            } else if found.is_none() {
+                                found = Some(q);
+                            }
+                        }
+                        q += 1;
+                    }
+                    if exact.is_none() && cnt != 1 {
+                        if cnt > 1 {
+                            puts(out, "shred: ambiguous argument '");
+                        } else {
+                            puts(out, "shred: invalid argument '");
+                        }
+                        putb(out, v);
+                        puts(out, "' for '--remove'\nValid arguments are:\n  - 'unlink'\n  - 'wipe'\n  - 'wipesync'\n");
+                        try_help(out);
+                        return 1;
+                    }
+                }
+                opts.remove = true;
+            } else if which == OPT_ITERATIONS || which == OPT_SIZE || which == OPT_RANDOM_SOURCE {
+                let val: &[u8] = if let Some(v) = eq_val {
+                    v
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    cmd.argv[i]
+                } else {
+                    puts(out, "shred: option '--");
+                    putb(out, LONG_OPTS[which].name);
+                    puts(out, "' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                };
+                if which == OPT_ITERATIONS {
+                    match parse_num(val) {
+                        Ok(v) => opts.iterations = v,
+                        Err(e) => {
+                            num_error(out, "invalid number of passes", val, e);
+                            return 1;
+                        }
+                    }
+                } else if which == OPT_SIZE {
+                    match parse_size(val) {
+                        Ok(v) => opts.size = Some(v),
+                        Err(e) => {
+                            num_error(out, "invalid file size", val, e);
+                            return 1;
+                        }
+                    }
+                } else {
+                    if val.len() >= PATH_MAX {
+                        puts(out, "shred: random source path too long\n");
+                        return 1;
+                    }
+                    if let Some(old) = opts.random_source {
+                        if &old[..opts.random_len] != val {
+                            puts(out, "shred: multiple random sources specified\n");
+                            return 1;
+                        }
+                    }
+                    let mut rb = [0u8; PATH_MAX];
+                    let mut q = 0usize;
+                    while q < val.len() {
+                        rb[q] = val[q];
+                        q += 1;
+                    }
+                    opts.random_source = Some(rb);
+                    opts.random_len = val.len();
+                }
             }
             i += 1;
             continue;
@@ -828,21 +989,17 @@ pub(super) fn cmd_shred(
                         };
                         if c == b'n' {
                             match parse_num(val) {
-                                Some(v) => opts.iterations = v,
-                                None => {
-                                    puts(out, "shred: invalid number of passes: '");
-                                    putb(out, val);
-                                    puts(out, "'\n");
+                                Ok(v) => opts.iterations = v,
+                                Err(e) => {
+                                    num_error(out, "invalid number of passes", val, e);
                                     return 1;
                                 }
                             }
                         } else {
                             match parse_size(val) {
-                                Some(v) => opts.size = Some(v),
-                                None => {
-                                    puts(out, "shred: invalid file size: '");
-                                    putb(out, val);
-                                    puts(out, "'\n");
+                                Ok(v) => opts.size = Some(v),
+                                Err(e) => {
+                                    num_error(out, "invalid file size", val, e);
                                     return 1;
                                 }
                             }
@@ -877,11 +1034,17 @@ pub(super) fn cmd_shred(
     let mut rsrc: Option<RandSrc> = None;
     if let Some(rb) = opts.random_source {
         let src = &rb[..opts.random_len];
+        if src.is_empty() {
+            puts(out, "shred: ");
+            cut::put_filename(out, src);
+            puts(out, ": No such file or directory\n");
+            return 1;
+        }
         let mut rabs = [0u8; PATH_MAX];
         let rn = shell.abs_path(src, &mut rabs);
         if rn == 0 {
             puts(out, "shred: ");
-            putb(out, src);
+            cut::put_filename(out, src);
             puts(out, ": No such file or directory\n");
             return 1;
         }
@@ -889,7 +1052,7 @@ pub(super) fn cmd_shred(
         let rst = fs::stat(rp);
         if rst.is_none() {
             puts(out, "shred: ");
-            putb(out, src);
+            cut::put_filename(out, src);
             puts(out, ": No such file or directory\n");
             return 1;
         }
@@ -907,7 +1070,7 @@ pub(super) fn cmd_shred(
                 Ok(fd) => rs.fd = fd,
                 Err(e) => {
                     puts(out, "shred: ");
-                    putb(out, src);
+                    cut::put_filename(out, src);
                     puts(out, ": ");
                     puts(out, errno_text(e));
                     out.write(b"\n");

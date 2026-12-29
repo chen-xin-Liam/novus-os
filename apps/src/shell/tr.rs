@@ -636,9 +636,12 @@ fn parse_set(
  * Normal bytes and the interior of a range construct therefore misalign. */
 fn case_classes_aligned(s1: &Set, s2: &Set) -> bool {
     let mut p = 0usize;
-    while p < s1.len && p < s2.len {
+    while p < s2.len {
         let t2 = s2.tags[p];
         if (t2 & TAG_START) != 0 && (t2 & (TAG_UPPER | TAG_LOWER)) != 0 {
+            if p >= s1.len {
+                return false;
+            }
             let t1 = s1.tags[p];
             if (t1 & TAG_START) == 0 || (t1 & (TAG_UPPER | TAG_LOWER)) == 0 {
                 return false;
@@ -717,6 +720,33 @@ pub(super) fn cmd_tr(
             let which = match resolve_long(name) {
                 Some(w) => w,
                 None => {
+                    let mut matches = 0usize;
+                    let mut q = 0usize;
+                    while q < TR_LONG_OPTS.len() {
+                        let m = TR_LONG_OPTS[q];
+                        if name.len() <= m.len() && &m[..name.len()] == name {
+                            matches += 1;
+                        }
+                        q += 1;
+                    }
+                    if matches > 1 {
+                        puts(out, "tr: option '");
+                        putb(out, a);
+                        puts(out, "' is ambiguous; possibilities:");
+                        let mut q = 0usize;
+                        while q < TR_LONG_OPTS.len() {
+                            let m = TR_LONG_OPTS[q];
+                            if name.len() <= m.len() && &m[..name.len()] == name {
+                                puts(out, " '--");
+                                putb(out, m);
+                                puts(out, "'");
+                            }
+                            q += 1;
+                        }
+                        out.write(b"\n");
+                        out.write(TR_TRY);
+                        return 1;
+                    }
                     puts(out, "tr: unrecognized option '");
                     putb(out, a);
                     puts(out, "'\n");
@@ -794,7 +824,7 @@ pub(super) fn cmd_tr(
     }
     if nops > 2 {
         puts(out, "tr: extra operand ");
-        put_quoted(out, operands[2]);
+        put_quoted(out, if delete && !squeeze { operands[1] } else { operands[2] });
         puts(out, "\n");
         out.write(TR_TRY);
         return 1;

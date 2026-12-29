@@ -14017,6 +14017,72 @@ shred: f: pass 4/4 (random)...
 rc=0
  4e 4f 50 51 52 53 54 55 56 57 58 59 5a 61 62 63");
 
+    /* Batch 673: shred GNU option/argument diagnostics + tr fixes + sha3sum. */
+    h.expect_out("nshred._help_abbrev", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --he | head -n 1",
+        "Usage: shred [OPTION]... FILE...\n");
+    h.expect_out("nshred._ambig_v", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --v __missing__; echo rc=$?",
+        "shred: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._ambig_empty", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --=x __missing__; echo rc=$?",
+        "shred: option '--=x' is ambiguous; possibilities: '--exact' '--force' '--iterations' '--size' '--random-source' '--remove' '--verbose' '--zero' '--help' '--version'\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._noarg_long", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --force=1 __missing__; echo rc=$?",
+        "shred: option '--force' doesn't allow an argument\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._remove_abbrev", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred -n 0 --remove=un f; echo rc=$?; test -e f; echo ex=$?",
+        "rc=0\nex=1\n");
+    h.expect_out("nshred._remove_ambig", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --remove=w __missing__; echo rc=$?",
+        "shred: ambiguous argument 'w' for '--remove'\nValid arguments are:\n  - 'unlink'\n  - 'wipe'\n  - 'wipesync'\nTry 'shred --help' for more information.\nrc=1\n");
+    h.expect_out("nshred._num_plus", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred -x --iterations=+0 --size=+3 -z f; echo rc=$?; od -An -tx1 f",
+        "rc=0\n 00 00 00\n");
+    h.expect_out("nshred._num_space", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred -x '--iterations= 0' '--size= 3' -z f; echo rc=$?; od -An -tx1 f",
+        "rc=0\n 00 00 00\n");
+    h.expect_out("nshred._num_overflow", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred -n 4611686018427387904 __missing__; echo rc=$?",
+        "shred: invalid number of passes: '4611686018427387904': Value too large for defined data type\nrc=1\n");
+    h.expect_out("nshred._size_overflow", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; shred --size=9223372036854775808 __missing__; echo rc=$?",
+        "shred: invalid file size: '9223372036854775808': Value too large for defined data type\nrc=1\n");
+    h.expect_out("nshred._rand_empty", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred --random-source= f; echo rc=$?; od -An -tx1 f",
+        "shred: '': No such file or directory\nrc=1\n 61 62 63\n");
+    h.expect_out("nshred._rand_quote", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred --random-source='a b' f; echo rc=$?",
+        "shred: 'a b': No such file or directory\nrc=1\n");
+    h.expect_out("nshred._rand_squote", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; shred \"--random-source=a'b\" f; echo rc=$?",
+        "shred: \"a'b\": No such file or directory\nrc=1\n");
+    h.expect_out("nshred._rand_dir_quote", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; mkdir -p 'd b'; shred --random-source='d b' f; echo rc=$?; od -An -tx1 f",
+        "shred: 'd b': read error: Is a directory\nrc=1\n 61 62 63\n");
+
+    h.expect_out("ntr._ambig_empty", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | tr --=x; echo rc=$?",
+        "tr: option '--=x' is ambiguous; possibilities: '--complement' '--delete' '--squeeze-repeats' '--truncate-set1' '--help' '--version'\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("ntr._empty_set1_case", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | tr '' '[:lower:]'; echo rc=$?",
+        "tr: misaligned [:upper:] and/or [:lower:] construct\nrc=1\n");
+    h.expect_out("ntr._delete_extra3", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; echo abc | tr -d a b c; echo rc=$?",
+        "tr: extra operand 'b'\nTry 'tr --help' for more information.\nrc=1\n");
+    h.expect_out("ntr._delete_extra2", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; echo abc | tr -d a b; echo rc=$?",
+        "tr: extra operand 'b'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\nrc=1\n");
+
+    h.expect_out("nsha3sum.default", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum f",
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532  f\n");
+    h.expect_out("nsha3sum.sha3_512", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum -a 512 -b f",
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0 *f\n");
+    h.expect_out("nsha3sum.sha3_224", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | sha3sum --algorithm=sha3-224",
+        "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf  -\n");
+    h.expect_out("nsha3sum.sha3_384", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | sha3sum -a384",
+        "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25  -\n");
+    h.expect_out("nsha3sum.empty", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf '' | sha3sum",
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a  -\n");
+    h.expect_out("nsha3sum.tag", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum --tag f",
+        "SHA3-256 (f) = 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532\n");
+    h.expect_out("nsha3sum.check_ok", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum f > l; sha3sum -c l",
+        "f: OK\n");
+    h.expect_out("nsha3sum.check_tag", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum --tag f > l; sha3sum -c l",
+        "f: OK\n");
+    h.expect_out("nsha3sum.check_fail", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum f > l; printf xbc > f; sha3sum -c l; echo rc=$?",
+        "f: FAILED\nsha3sum: WARNING: 1 computed checksum did NOT match\nrc=1\n");
+    h.expect_out("nsha3sum.check_quiet", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > f; sha3sum f > l; sha3sum -c --quiet l; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("nsha3sum.zero_escape", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc > 'a b'; sha3sum -z 'a b' | wc -c",
+        "70\n");
+    h.expect_out("nsha3sum.help_line", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; sha3sum --help | head -n 1",
+        "Usage: sha3sum [OPTION]... [FILE]...\n");
+    h.expect_out("nsha3sum.bad_algo", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | sha3sum -a md5; echo rc=$?",
+        "sha3sum: invalid algorithm: 'md5'\nTry 'sha3sum --help' for more information.\nrc=1\n");
+
     h.expect_out("npatch.unified_basic", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nb\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" > p; patch -i p; echo rc=$?; cat f", "patching file f\nrc=0\na\nB\nc\n");
     h.expect_out("npatch.stdin", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nb\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" | patch; echo rc=$?; cat f", "patching file f\nrc=0\na\nB\nc\n");
     h.expect_out("npatch.reverse", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nB\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" > p; patch -R -i p; echo rc=$?; cat f", "patching file f\nrc=0\na\nb\nc\n");
