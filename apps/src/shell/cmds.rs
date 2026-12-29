@@ -76,6 +76,7 @@ use super::users::cmd_users;
 use super::uptime::cmd_uptime;
 use super::who::cmd_who;
 use super::umask::cmd_umask;
+use super::letcmd::cmd_let;
 use super::getopts::cmd_getopts;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
@@ -413,7 +414,7 @@ const SYSAPP_EXT: &str = ".nuc";
 
 type Bfn = fn(&mut Shell, &Cmd, &mut Stdin, &mut dyn Sink) -> i32;
 
-fn is_builtin(name: &[u8]) -> bool {
+pub(super) fn is_builtin(name: &[u8]) -> bool {
     BUILTINS.iter().any(|(n, _)| n.as_bytes() == name)
 }
 
@@ -16688,6 +16689,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("uptime", cmd_uptime),
     ("who", cmd_who),
     ("umask", cmd_umask),
+    ("let", cmd_let),
     ("getopts", cmd_getopts),
     ("pushd", cmd_pushd),
     ("popd", cmd_popd),

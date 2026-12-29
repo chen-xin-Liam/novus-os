@@ -449,6 +449,10 @@ fn scan_stream(
 }
 
 fn open_input(shell: &Shell, name: &[u8], out: &mut dyn Sink) -> Option<ByteStream> {
+    if name.is_empty() {
+        diag_file(out, name, "No such file");
+        return None;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(name, &mut abs);
     if n == 0 {

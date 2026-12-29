@@ -327,6 +327,10 @@ fn load_file(
     src: u16,
     out: &mut dyn Sink,
 ) -> bool {
+    if arg.is_empty() {
+        puts(out, "sort: cannot read: '': No such file or directory\n");
+        return false;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(arg, &mut abs);
     if n == 0 {

@@ -65,6 +65,7 @@ mod uptime;
 mod who;
 mod umask;
 mod dirstack;
+mod letcmd;
 mod getopts;
 mod numfmt;
 mod unexpand;

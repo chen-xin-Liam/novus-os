@@ -1494,6 +1494,7 @@ fn main() {
     test_shell_posix_672_xargs_dc(&mut h);
     test_shell_posix_676_tty_gnu_parity(&mut h);
     test_shell_posix_682_dirstack_and_diag(&mut h);
+    test_shell_posix_683_diag_and_let(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8999,7 +9000,7 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect("xargs.true", "printf 'a b\\n' | xargs true", 0, "");
     h.expect("xargs.false", "printf 'a b\\n' | xargs false", 123, "");
     h.expect("xargs.false_n1", "printf 'a\\nb\\n' | xargs -n1 -t false", 123, "false a\nfalse b\n");
-    h.expect("xargs.not_found", "printf 'a b\\n' | xargs -n1 nosuchcmd_505", 127, "nosuchcmd_505: command not found\n");
+    h.expect("xargs.not_found", "printf 'a b\\n' | xargs -n1 nosuchcmd_505", 127, "xargs: nosuchcmd_505: No such file or directory\n");
     /* xargs itself returns 124 after printing this message; the outer nsh
      * pipeline reports 255 because the child `exit 255` also records the
      * shell's global exit status. */
@@ -24719,4 +24720,58 @@ fn test_shell_posix_682_dirstack_and_diag(h: &mut Harness) {
         "dirs: 5: directory stack index out of range\nrc=1\n");
     h.expect_out("n682.dirstack.tilde", "dirs -c; cd /; pushd ~ >/dev/null; dirs",
         "~ /\n");
+}
+
+fn test_shell_posix_683_diag_and_let(h: &mut Harness) {
+    let setup = "rm -rf /p683f; mkdir -p /p683f /p683f/sub; printf x > /p683f/a; ";
+    h.expect_out("n683.fold.empty", &format!("{setup} fold \"\"; echo rc=$?"),
+        "fold: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.expand.empty", &format!("{setup} expand \"\"; echo rc=$?"),
+        "expand: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.unexpand.empty", &format!("{setup} unexpand \"\"; echo rc=$?"),
+        "unexpand: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.paste.empty_serial", &format!("{setup} paste -s \"\"; echo rc=$?"),
+        "paste: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.paste.empty_parallel", &format!("{setup} paste \"\"; echo rc=$?"),
+        "paste: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.sort.empty", &format!("{setup} sort \"\"; echo rc=$?"),
+        "sort: cannot read: '': No such file or directory\nrc=2\n");
+    h.expect_out("n683.od.empty", &format!("{setup} od \"\"; echo rc=$?"),
+        "od: '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.unlink.empty", &format!("{setup} unlink \"\"; echo rc=$?"),
+        "unlink: cannot unlink '': No such file or directory\nrc=1\n");
+    h.expect_out("n683.strings.empty", &format!("{setup} strings \"\"; echo rc=$?"),
+        "strings: '': No such file\nrc=1\n");
+    h.expect_out("n683.file.empty", &format!("{setup} file \"\"; echo rc=$?"),
+        "cannot open `' (No such file or directory)\nrc=0\n");
+    h.expect_out("n683.file.empty_brief", &format!("{setup} file -b \"\"; echo rc=$?"),
+        "cannot open `' (No such file or directory)\nrc=0\n");
+    h.expect_out("n683.shuf.dir", &format!("{setup} shuf /p683f; echo rc=$?"),
+        "shuf: read error: Is a directory\nrc=1\n");
+    h.expect_out("n683.tsort.dir", &format!("{setup} tsort /p683f; echo rc=$?"),
+        "rc=0\n");
+    h.expect_out("n683.xargs.missing", &format!("{setup} xargs /p683f/nope; echo rc=$?"),
+        "xargs: /p683f/nope: No such file or directory\nrc=127\n");
+    h.expect_out("n683.xargs.dir", &format!("{setup} xargs /p683f; echo rc=$?"),
+        "xargs: /p683f: Permission denied\nrc=126\n");
+    h.expect_out("n683.xargs.empty_name", &format!("{setup} xargs \"\"; echo rc=$?"),
+        "xargs: : No such file or directory\nrc=127\n");
+
+    /* New `let` arithmetic builtin (templates/shell-command/README.md). */
+    h.expect_out("n683.let.which", "which let", "let is a shell builtin\n");
+    h.expect_out("n683.let.help", "help let",
+        "Usage: let [--] EXPR...\nEvaluate each ARG as an arithmetic expression, like $(( ... )).\nAssignments update shell variables; exit status is 0 when the last\nexpression is non-zero and 1 when it is zero or invalid.\n");
+    h.expect_out("n683.let.no_arg", "let; echo rc=$?", "let: expression expected\nrc=1\n");
+    h.expect_out("n683.let.zero", "let 0; echo rc=$?", "rc=1\n");
+    h.expect_out("n683.let.nonzero", "let 1+1; echo rc=$?", "rc=0\n");
+    h.expect_out("n683.let.multi_assign", "let x=3+4 y=x*2; echo \"$x $y rc=$?\"",
+        "7 14 rc=0\n");
+    h.expect_out("n683.let.update_quoted", "let x=7; let \"x += 3\"; echo $x", "10\n");
+    h.expect_out("n683.let.base", "let 2#101 >/dev/null; echo rc=$?", "rc=0\n");
+    h.expect_out("n683.let.div_zero", "let 1/0; echo rc=$?",
+        "let: 1/0: division by 0\nrc=1\n");
+    h.expect_out("n683.let.syntax", "let \"1 +\"; echo rc=$?",
+        "let: 1 +: operand expected\nrc=1\n");
+    h.expect_out("n683.let.dashdash", "let -- 2+2; echo rc=$?", "rc=0\n");
+    h.expect_out("n683.let.pipeline", "let x=6 | cat; echo $x", "6\n");
 }

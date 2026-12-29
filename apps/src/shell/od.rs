@@ -2077,6 +2077,12 @@ fn read_more(
             st.had_readable = true;
             continue;
         }
+        if name.is_empty() {
+            puts(out, "od: '': No such file or directory\n");
+            st.rc = 1;
+            st.idx += 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let an = shell.abs_path(name, &mut abs);
         if an == 0 {

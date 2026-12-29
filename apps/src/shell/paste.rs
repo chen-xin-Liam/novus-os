@@ -350,6 +350,10 @@ fn read_stdin_serial(stdin: &mut Stdin, delims: &Delims, rec: u8,
 /// terminating record byte even for an empty file (GNU paste does this).
 fn paste_serial_file(shell: &mut Shell, arg: &[u8], delims: &Delims, rec: u8,
                      out: &mut dyn Sink) -> i32 {
+    if arg.is_empty() {
+        operand_error(out, arg, b": No such file or directory\n");
+        return 1;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(arg, &mut abs);
     if n == 0 {
@@ -622,6 +626,15 @@ pub(super) fn cmd_paste(
             if a == b"-" {
                 slots[k] = 0;
             } else {
+                if a.is_empty() {
+                    operand_error(out, a, b": No such file or directory\n");
+                    let mut c = 0usize;
+                    while c < k {
+                        if slots[c] == 1 { fs::close(fds[c]); }
+                        c += 1;
+                    }
+                    return 1;
+                }
                 let mut abs = [0u8; PATH_MAX];
                 let n = shell.abs_path(a, &mut abs);
                 if n == 0 {

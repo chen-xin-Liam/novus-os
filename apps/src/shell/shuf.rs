@@ -432,7 +432,10 @@ fn open_input(shell: &Shell, name: &[u8], out: &mut dyn Sink) -> Option<u64> {
     let ap = to_str(&abs[..n]);
     match fs::stat(ap) {
         None => { diag_q(out, name, "No such file or directory"); None }
-        Some(st) if st.mode == fs::MODE_DIR => { diag_q(out, name, "Is a directory"); None }
+        Some(st) if st.mode == fs::MODE_DIR => {
+            puts(out, "shuf: read error: Is a directory\n");
+            None
+        }
         Some(_) => match fs::open(ap, false) {
             Some(fd) => Some(fd),
             None => { diag_q(out, name, "Permission denied"); None }

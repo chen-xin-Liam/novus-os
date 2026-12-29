@@ -408,6 +408,13 @@ pub(super) fn cmd_tsort(
     let res = if name == b"-" {
         parse_and_add(s, None, stdin)
     } else {
+        if !name.is_empty() {
+            let mut abs = [0u8; PATH_MAX];
+            let an = shell.abs_path(name, &mut abs);
+            if an > 0 && matches!(fs::stat(to_str(&abs[..an])), Some(st) if st.mode == fs::MODE_DIR) {
+                return 0;
+            }
+        }
         let fd = match open_input(shell, name, out) {
             Some(f) => f,
             None => return 1,

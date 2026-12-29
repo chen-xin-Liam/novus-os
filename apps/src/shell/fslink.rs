@@ -330,6 +330,9 @@ pub(super) fn cmd_unlink(
         return 1;
     }
     let name = operands[0];
+    if name.is_empty() {
+        return fail_unlink(out, name, "No such file or directory");
+    }
     let (abs, an) = resolve(shell, name);
     if an == 0 {
         return fail_unlink(out, name, "No such file or directory");

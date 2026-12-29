@@ -497,6 +497,12 @@ pub(super) fn cmd_fold(
             k += 1;
             continue;
         }
+        if a.is_empty() {
+            fold_file_error(out, a, "No such file or directory");
+            status = 1;
+            k += 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         if n == 0 {

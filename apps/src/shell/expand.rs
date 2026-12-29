@@ -542,6 +542,12 @@ pub(super) fn cmd_expand(
             k += 1;
             continue;
         }
+        if a.is_empty() {
+            puts(out, "expand: '': No such file or directory\n");
+            status = 1;
+            k += 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(a, &mut abs);
         if n == 0 {

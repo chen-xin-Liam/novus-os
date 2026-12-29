@@ -1125,6 +1125,10 @@ fn inspect(shell: &Shell, op: &[u8], stdin: &mut Stdin, info: &mut Info) {
         classify(None, &buf[..total], info);
         return;
     }
+    if op.is_empty() {
+        open_error(info, op, "No such file or directory");
+        return;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(op, &mut abs);
     if n == 0 {
@@ -1239,7 +1243,7 @@ fn emit(
     sep: &[u8],
     out: &mut dyn Sink,
 ) {
-    if !brief {
+    if !brief && !(op_len == 0 && info.err) {
         out.write(label);
         if print0 {
             out.write(&[0]);

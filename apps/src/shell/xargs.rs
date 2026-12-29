@@ -1177,6 +1177,7 @@ fn xargs_main<'a>(
     let mut ninit = 0usize;
     let mut i = 1usize;
     let mut literal = false;
+    let mut have_cmd = false;
     let mut slot_var: Option<&'a [u8]> = None;
 
     while i < argv.len() {
@@ -1186,6 +1187,7 @@ fn xargs_main<'a>(
             /* First non-option word is the command; the rest are its
              * initial arguments (xargs does not permute options past it). */
             args_all[0] = a;
+            have_cmd = true;
             let mut k = i;
             while k < argv.len() && ninit + 1 < MAX_ARGS {
                 ninit += 1;
@@ -1535,7 +1537,7 @@ fn xargs_main<'a>(
         }
     }
 
-    if args_all[0].is_empty() {
+    if !have_cmd {
         args_all[0] = b"echo";
     }
     if let Some(sv) = slot_var {
@@ -1552,6 +1554,40 @@ fn xargs_main<'a>(
         return Err(1);
     }
     let cmd_name = args_all[0];
+    if cmd_name.is_empty() {
+        err_str(out, "xargs: : No such file or directory\n");
+        return Err(127);
+    }
+    if !super::cmds::is_builtin(cmd_name) {
+        let mut slash = false;
+        for &b in cmd_name {
+            if b == b'/' { slash = true; break; }
+        }
+        if slash {
+            let mut abs = [0u8; PATH_MAX];
+            let an = shell.abs_path(cmd_name, &mut abs);
+            match if an > 0 { fs::stat(to_str(&abs[..an])) } else { None } {
+                None => {
+                    err_str(out, "xargs: ");
+                    put_err_b(out, cmd_name);
+                    err_str(out, ": No such file or directory\n");
+                    return Err(127);
+                }
+                Some(st) if st.mode == fs::MODE_DIR => {
+                    err_str(out, "xargs: ");
+                    put_err_b(out, cmd_name);
+                    err_str(out, ": Permission denied\n");
+                    return Err(126);
+                }
+                Some(_) => {}
+            }
+        } else {
+            err_str(out, "xargs: ");
+            put_err_b(out, cmd_name);
+            err_str(out, ": No such file or directory\n");
+            return Err(127);
+        }
+    }
     let slot_var_bytes: &[u8] = match slot_var {
         Some(v) => v,
         None => b"",
