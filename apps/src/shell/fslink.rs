@@ -14,10 +14,8 @@ use crate::sys;
 
 const LINK_TRY: &[u8] = b"Try 'link --help' for more information.\n";
 const UNLINK_TRY: &[u8] = b"Try 'unlink --help' for more information.\n";
-const LINK_HELP: &[u8] =
-    b"Usage: link FILE1 FILE2\n  or:  link OPTION\nCall the link function to create a link named FILE2 to an existing FILE1.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
-const UNLINK_HELP: &[u8] =
-    b"Usage: unlink FILE\n  or:  unlink OPTION\nCall the unlink function to remove the specified FILE.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const LINK_HELP: &[u8] = b"Usage: link FILE1 FILE2\n  or:  link OPTION\nCall the link function to create a link named FILE2 to an existing FILE1.\n\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/link>\nor available locally via: info '(coreutils) link invocation'\n";
+const UNLINK_HELP: &[u8] = b"Usage: unlink FILE\n  or:  unlink OPTION\nCall the unlink function to remove the specified FILE.\n\n      --help     display this help and exit\n      --version  output version information and exit\n\nGNU coreutils online help: <https://www.gnu.org/software/coreutils/>\nReport any translation bugs to <https://translationproject.org/team/>\nFull documentation <https://www.gnu.org/software/coreutils/unlink>\nor available locally via: info '(coreutils) unlink invocation'\n";
 
 fn puts(out: &mut dyn Sink, s: &str) {
     out.write(s.as_bytes());
@@ -143,20 +141,55 @@ fn parse_common<'a>(
             continue;
         }
         if !only && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            if a == b"--help" {
+            let body = &a[2..];
+            let eq = body.iter().position(|&c| c == b'=');
+            let key = match eq { Some(q) => &body[..q], None => body };
+            let cands: [&[u8]; 2] = [b"help", b"version"];
+            let mut exact: Option<&[u8]> = None;
+            for c in cands.iter() {
+                if *c == key { exact = Some(*c); }
+            }
+            let (name, count) = match exact {
+                Some(c) => (c, 1usize),
+                None => {
+                    let mut hit: Option<&[u8]> = None;
+                    let mut n = 0usize;
+                    for c in cands.iter() {
+                        if c.starts_with(key) { hit = Some(*c); n += 1; }
+                    }
+                    (hit.unwrap_or(b""), n)
+                }
+            };
+            if count == 0 {
+                puts(out, prog);
+                puts(out, ": unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                out.write(try_msg);
+                return ParseResult::Error;
+            }
+            if count > 1 {
+                puts(out, prog);
+                puts(out, ": option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--help' '--version'\n");
+                out.write(try_msg);
+                return ParseResult::Error;
+            }
+            if eq.is_some() {
+                puts(out, prog);
+                puts(out, ": option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\n");
+                out.write(try_msg);
+                return ParseResult::Error;
+            }
+            if name == b"help" {
                 out.write(help);
                 return ParseResult::Help;
             }
-            if a == b"--version" {
-                puts(out, version);
-                return ParseResult::Help;
-            }
-            puts(out, prog);
-            puts(out, ": unrecognized option '");
-            putb(out, a);
-            puts(out, "'\n");
-            out.write(try_msg);
-            return ParseResult::Error;
+            puts(out, version);
+            return ParseResult::Help;
         }
         if !only && a.len() > 1 && a[0] == b'-' {
             puts(out, prog);

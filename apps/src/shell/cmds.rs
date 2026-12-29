@@ -7188,9 +7188,448 @@ fn cmd_exit(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     code
 }
 
-fn cmd_whoami(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+const WHOAMI_HELP: &str = r#"Usage: whoami [OPTION]...
+Print the user name associated with the current effective user ID.
+Same as id -un.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/whoami>
+or available locally via: info '(coreutils) whoami invocation'
+"#;
+
+/// `whoami`: report the single nsh session user, with GNU coreutils 8.32
+/// option scanning and diagnostics (permuted operands, unique long-option
+/// prefixes, ambiguity candidate lists, and the full help/version paths).
+fn cmd_whoami(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut operand: Option<&[u8]> = None;
+    let mut opt_done = false;
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            i += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' && a.starts_with(b"--") {
+            let body = &a[2..];
+            let eq = body.iter().position(|&c| c == b'=');
+            let key = match eq { Some(q) => &body[..q], None => body };
+            let cands: [&[u8]; 2] = [b"help", b"version"];
+            let mut exact: Option<&[u8]> = None;
+            for c in cands.iter() {
+                if *c == key { exact = Some(*c); }
+            }
+            let (name, count) = match exact {
+                Some(c) => (c, 1usize),
+                None => {
+                    let mut hit: Option<&[u8]> = None;
+                    let mut n = 0usize;
+                    for c in cands.iter() {
+                        if c.starts_with(key) { hit = Some(*c); n += 1; }
+                    }
+                    (hit.unwrap_or(b""), n)
+                }
+            };
+            if count == 0 {
+                puts(out, "whoami: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'whoami --help' for more information.\n");
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "whoami: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--help' '--version'\n");
+                puts(out, "Try 'whoami --help' for more information.\n");
+                return 1;
+            }
+            if eq.is_some() {
+                puts(out, "whoami: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\nTry 'whoami --help' for more information.\n");
+                return 1;
+            }
+            if name == b"help" {
+                out.write(WHOAMI_HELP.as_bytes());
+                return 0;
+            }
+            puts(out, "whoami (Novus OS nsh) 1.0\n");
+            return 0;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            puts(out, "whoami: invalid option -- '");
+            out.write(&[a[1]]);
+            puts(out, "'\nTry 'whoami --help' for more information.\n");
+            return 1;
+        }
+        if operand.is_none() {
+            operand = Some(a);
+        }
+        i += 1;
+    }
+    if let Some(arg) = operand {
+        puts(out, "whoami: extra operand '");
+        putb(out, arg);
+        puts(out, "'\nTry 'whoami --help' for more information.\n");
+        return 1;
+    }
     puts(out, "user\n");
     0
+}
+
+const KILL_NAMES: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE",
+    "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM",
+    "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
+    "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL",
+    "PWR", "SYS",
+];
+
+const KILL_HELP: &str = r#"Usage: kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID...
+   or: kill -l [SIGSPEC...]
+Send a signal to each PID (default SIGTERM), or list signal names.
+
+  -s SIGSPEC  send SIGSPEC (signal name or number, 0..31)
+  -n SIGNUM   send numeric signal 0..31
+  -l, --list  list signal names, or translate SIGSPECs
+  -L          synonym for -l
+      --help     display this help and exit
+      --version  output version information and exit
+
+Signal 0 checks whether each PID exists without sending a signal.
+Signals 1..31 follow the Linux numbering used by the Novus kernel.
+"#;
+
+const KILL_TRY: &[u8] = b"Try 'kill --help' for more information.\n";
+
+fn kill_parse_u64(s: &[u8]) -> Option<u64> {
+    if s.is_empty() { return None; }
+    let mut v: u64 = 0;
+    for &b in s {
+        if !b.is_ascii_digit() { return None; }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+fn kill_put_u64(out: &mut dyn Sink, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if n == 0 {
+        out.write(b"0");
+        return;
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.write(&buf[i..]);
+}
+
+fn kill_sig_from_name(spec: &[u8]) -> Option<u32> {
+    if spec.is_empty() || spec.len() > 15 { return None; }
+    let mut up = [0u8; 15];
+    for (i, &b) in spec.iter().enumerate() {
+        let b = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+        if i >= up.len() { return None; }
+        up[i] = b;
+    }
+    let mut name = &up[..spec.len()];
+    if name.len() > 3 && &name[..3] == b"SIG" {
+        name = &name[3..];
+    }
+    for (i, n) in KILL_NAMES.iter().enumerate() {
+        if name == n.as_bytes() { return Some((i + 1) as u32); }
+    }
+    match name {
+        b"IOT" => Some(6),
+        b"CLD" => Some(17),
+        b"IO" => Some(29),
+        _ => None,
+    }
+}
+
+/// Parse a signal specification accepted by -s or -SIGSPEC: a number in
+/// 0..31 or a signal name with an optional SIG prefix (case-insensitive).
+fn kill_parse_sig(spec: &[u8]) -> Option<u32> {
+    if let Some(n) = kill_parse_u64(spec) {
+        return if n <= 31 { Some(n as u32) } else { None };
+    }
+    kill_sig_from_name(spec)
+}
+
+fn kill_list(out: &mut dyn Sink, specs: &[&[u8]]) -> i32 {
+    if specs.is_empty() {
+        for (i, name) in KILL_NAMES.iter().enumerate() {
+            let num = (i + 1) as u64;
+            if num < 10 { putc(out, b' '); }
+            kill_put_u64(out, num);
+            puts(out, ") SIG");
+            puts(out, name);
+            putc(out, b'\n');
+        }
+        return 0;
+    }
+    let mut rc = 0;
+    for spec in specs {
+        if let Some(n) = kill_parse_u64(spec) {
+            let sig = if n == 0 || n == 128 { Some(0u32) }
+                else if n <= 31 { Some(n as u32) }
+                else if n > 128 && n <= 128 + 31 { Some((n - 128) as u32) }
+                else { None };
+            match sig {
+                Some(0) => puts(out, "EXIT\n"),
+                Some(n) => {
+                    puts(out, KILL_NAMES[(n - 1) as usize]);
+                    putc(out, b'\n');
+                }
+                None => {
+                    puts(out, "kill: ");
+                    putb(out, spec);
+                    puts(out, ": invalid signal specification\n");
+                    rc = 1;
+                }
+            }
+            continue;
+        }
+        let mut up = [0u8; 15];
+        let ok = !spec.is_empty() && spec.len() <= up.len();
+        if ok {
+            for (i, &b) in spec.iter().enumerate() {
+                up[i] = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+            }
+        }
+        let mut is_exit = false;
+        if ok {
+            let name = if spec.len() > 3 && &up[..3] == b"SIG" { &up[3..spec.len()] } else { &up[..spec.len()] };
+            is_exit = name == b"EXIT";
+        }
+        if is_exit {
+            puts(out, "0\n");
+        } else if let Some(n) = kill_sig_from_name(spec) {
+            kill_put_u64(out, n as u64);
+            putc(out, b'\n');
+        } else {
+            puts(out, "kill: ");
+            putb(out, spec);
+            puts(out, ": invalid signal specification\n");
+            rc = 1;
+        }
+    }
+    rc
+}
+
+fn kill_process_exists(pid: u64) -> bool {
+    let mut records = [crate::sys::ProcessInfo::default(); crate::sys::PROCESS_MAX];
+    let count = crate::sys::process_list(&mut records);
+    if count < 0 { return false; }
+    let count = count as usize;
+    for record in &records[..count.min(records.len())] {
+        if record.pid == pid && record.state != 3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `kill`: send signals through SYS_KILL (kernel signal_raise), with the
+/// shell-facing subset of the GNU/bash interface. Signal 0 probes liveness
+/// through process_list because the kernel rejects sig==0 in signal_raise.
+fn cmd_kill(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut sig: u32 = 15;
+    let mut list_mode = false;
+    let mut ops: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+    let mut nops = 0usize;
+    let mut opt_done = false;
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            i += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                let body = &a[2..];
+                let eq = body.iter().position(|&c| c == b'=');
+                let key = match eq { Some(q) => &body[..q], None => body };
+                let cands: [&[u8]; 3] = [b"help", b"version", b"list"];
+                let mut exact: Option<&[u8]> = None;
+                for c in cands.iter() {
+                    if *c == key { exact = Some(*c); }
+                }
+                let (name, count) = match exact {
+                    Some(c) => (c, 1usize),
+                    None => {
+                        let mut hit: Option<&[u8]> = None;
+                        let mut n = 0usize;
+                        for c in cands.iter() {
+                            if c.starts_with(key) { hit = Some(*c); n += 1; }
+                        }
+                        (hit.unwrap_or(b""), n)
+                    }
+                };
+                if count == 0 {
+                    puts(out, "kill: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    out.write(KILL_TRY);
+                    return 1;
+                }
+                if count > 1 {
+                    puts(out, "kill: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities: '--help' '--version' '--list'\n");
+                    out.write(KILL_TRY);
+                    return 1;
+                }
+                if eq.is_some() {
+                    puts(out, "kill: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\n");
+                    out.write(KILL_TRY);
+                    return 1;
+                }
+                if name == b"help" {
+                    out.write(KILL_HELP.as_bytes());
+                    return 0;
+                }
+                if name == b"version" {
+                    puts(out, "kill (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                list_mode = true;
+                i += 1;
+                while i < cmd.argc {
+                    let x = cmd.argv[i];
+                    if nops < MAX_ARGS { ops[nops] = x; nops += 1; }
+                    i += 1;
+                }
+                break;
+            }
+            if a == b"-l" || a == b"-L" {
+                list_mode = true;
+                i += 1;
+                while i < cmd.argc {
+                    let x = cmd.argv[i];
+                    if nops < MAX_ARGS { ops[nops] = x; nops += 1; }
+                    i += 1;
+                }
+                break;
+            }
+            if a == b"-s" || a == b"-n" {
+                let opt = a[1];
+                if i + 1 >= cmd.argc {
+                    puts(out, "kill: option requires an argument -- '");
+                    putc(out, opt);
+                    puts(out, "'\n");
+                    out.write(KILL_TRY);
+                    return 1;
+                }
+                let spec = cmd.argv[i + 1];
+                let parsed = if opt == b's' {
+                    kill_parse_sig(spec)
+                } else {
+                    match kill_parse_u64(spec) {
+                        Some(n) if n <= 31 => Some(n as u32),
+                        _ => None,
+                    }
+                };
+                match parsed {
+                    Some(n) => sig = n,
+                    None => {
+                        puts(out, "kill: ");
+                        putb(out, spec);
+                        puts(out, ": invalid signal specification\n");
+                        return 1;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with(b"-s") && a.len() > 2 {
+                match kill_parse_sig(&a[2..]) {
+                    Some(n) => sig = n,
+                    None => {
+                        puts(out, "kill: ");
+                        putb(out, a);
+                        puts(out, ": invalid signal specification\n");
+                        return 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if a.starts_with(b"-n") && a.len() > 2 {
+                match kill_parse_u64(&a[2..]) {
+                    Some(n) if n <= 31 => sig = n as u32,
+                    _ => {
+                        puts(out, "kill: ");
+                        putb(out, a);
+                        puts(out, ": invalid signal specification\n");
+                        return 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            match kill_parse_sig(&a[1..]) {
+                Some(n) => {
+                    sig = n;
+                    i += 1;
+                    continue;
+                }
+                None => {
+                    puts(out, "kill: ");
+                    putb(out, a);
+                    puts(out, ": invalid signal specification\n");
+                    return 1;
+                }
+            }
+        }
+        if nops < MAX_ARGS { ops[nops] = a; nops += 1; }
+        i += 1;
+    }
+    if list_mode {
+        return kill_list(out, &ops[..nops]);
+    }
+    if nops == 0 {
+        puts(out, "kill: missing PID operand\n");
+        out.write(KILL_TRY);
+        return 1;
+    }
+    let mut rc = 0;
+    for &arg in &ops[..nops] {
+        let pid = match kill_parse_u64(arg) {
+            Some(p) if p > 0 => p,
+            _ => {
+                puts(out, "kill: ");
+                putb(out, arg);
+                puts(out, ": invalid process ID\n");
+                rc = 1;
+                continue;
+            }
+        };
+        let ok = if sig == 0 {
+            kill_process_exists(pid)
+        } else {
+            crate::sys::kill(pid, sig) == 0
+        };
+        if !ok {
+            puts(out, "kill: (");
+            kill_put_u64(out, pid);
+            puts(out, "): No such process\n");
+            rc = 1;
+        }
+    }
+    rc
 }
 
 static MKTEMP_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x9e3779b97f4a7c15);
@@ -13852,6 +14291,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tz", cmd_tz),
     ("date", cmd_date),
     ("ps", cmd_ps),
+    ("kill", cmd_kill),
     ("grep", cmd_grep),
     ("find", cmd_find),
     ("history", cmd_history),

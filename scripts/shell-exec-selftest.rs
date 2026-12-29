@@ -214,8 +214,21 @@ pub mod sys {
     pub fn dmesg(_buf: &mut [u8], _previous: bool) -> i64 {
         -1
     }
-    pub fn process_list(_records: &mut [ProcessInfo]) -> i64 {
-        0
+    pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
+        if records.len() < 2 {
+            return 0;
+        }
+        records[0] = ProcessInfo { pid: 1, ppid: 0, state: 2, name: [0; 16] };
+        records[0].name[..3].copy_from_slice(b"nsh");
+        records[1] = ProcessInfo { pid: 2, ppid: 1, state: 1, name: [0; 16] };
+        records[1].name[..6].copy_from_slice(b"worker");
+        2
+    }
+    pub fn kill(pid: u64, sig: u32) -> i64 {
+        if sig == 0 || sig >= 32 {
+            return -1;
+        }
+        if pid == 1 || pid == 2 { 0 } else { -1 }
     }
     pub fn mmap(_len: usize, _prot: u64) -> i64 {
         -1
@@ -1456,6 +1469,7 @@ fn main() {
     test_shell_posix_666_sha1sum_gnu_parity(&mut h);
     test_shell_posix_667_sha2sums_gnu_parity(&mut h);
     test_shell_posix_668_help_man_sysident_gnu_parity(&mut h);
+    test_shell_posix_669_whoami_link_kill(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -22810,5 +22824,119 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.id.u_named_operand", "id -u user", 0, "1000\n");
     h.expect("sysident668.id.G_named_operand", "id -G user", 0, "1000\n");
     h.expect("sysident668.id.empty_operand", "id \"\"; echo rc=$?", 0, "id: '': no such user\nrc=1\n");
+    h.sh = Shell::new(0);
+}
+
+/// Batch 669: `whoami` GNU option parity, `link`/`unlink` long-option
+/// prefix/ambiguity/arg-rule parity and full help, plus the new `kill`
+/// builtin documented per templates/shell-command/README.md.
+fn test_shell_posix_669_whoami_link_kill(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    /* ---- whoami: GNU coreutils 8.32 option scanning ---- */
+    h.expect("w669.whoami.default", "whoami", 0, "user\n");
+    h.expect("w669.whoami.help.md5", "whoami --help | md5sum", 0, "c00cb65f941b456819a571bcfdf03811  -\n");
+    h.expect("w669.whoami.help.head", "whoami --help | head -n 1", 0, "Usage: whoami [OPTION]...\n");
+    h.expect("w669.whoami.help.section", "whoami --help | grep -c \"Same as id -un\"", 0, "1\n");
+    h.expect("w669.whoami.prefix_h", "whoami --h | md5sum", 0, "c00cb65f941b456819a571bcfdf03811  -\n");
+    h.expect("w669.whoami.prefix_he", "whoami --he | head -n 1", 0, "Usage: whoami [OPTION]...\n");
+    h.expect("w669.whoami.version", "whoami --version", 0, "whoami (Novus OS nsh) 1.0\n");
+    h.expect("w669.whoami.prefix_v", "whoami --v", 0, "whoami (Novus OS nsh) 1.0\n");
+    h.expect("w669.whoami.prefix_ver", "whoami --ver", 0, "whoami (Novus OS nsh) 1.0\n");
+    h.expect("w669.whoami.help_eq", "whoami --help=1; echo rc=$?", 0, "whoami: option '--help' doesn't allow an argument\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.version_eq", "whoami --version=1; echo rc=$?", 0, "whoami: option '--version' doesn't allow an argument\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.ambig_empty", "whoami --=; echo rc=$?", 0, "whoami: option '--=' is ambiguous; possibilities: '--help' '--version'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.ambig_eq_x", "whoami --=x; echo rc=$?", 0, "whoami: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.unknown_long", "whoami --bogus; echo rc=$?", 0, "whoami: unrecognized option '--bogus'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.triple_dash", "whoami ---help; echo rc=$?", 0, "whoami: unrecognized option '---help'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.bad_short", "whoami -h; echo rc=$?", 0, "whoami: invalid option -- 'h'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.bad_short_s", "whoami -s; echo rc=$?", 0, "whoami: invalid option -- 's'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.extra_one", "whoami x; echo rc=$?", 0, "whoami: extra operand 'x'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.extra_two", "whoami x y; echo rc=$?", 0, "whoami: extra operand 'x'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.dash_operand", "whoami -; echo rc=$?", 0, "whoami: extra operand '-'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.dashdash", "whoami --", 0, "user\n");
+    h.expect("w669.whoami.dashdash_help_operand", "whoami -- --help; echo rc=$?", 0, "whoami: extra operand '--help'\nTry 'whoami --help' for more information.\nrc=1\n");
+    h.expect("w669.whoami.operand_then_help", "whoami x --help | head -n 1", 0, "Usage: whoami [OPTION]...\n");
+    h.expect("w669.whoami.help_then_operand", "whoami --help x | head -n 1", 0, "Usage: whoami [OPTION]...\n");
+    h.expect("w669.whoami.help_topic.head", "help whoami | head -n 1", 0, "Usage: whoami [OPTION]...\n");
+    h.expect("w669.whoami.type", "type whoami", 0, "whoami is a shell builtin\n");
+
+    /* ---- link/unlink long options, GNU 8.32 help and diagnostics ---- */
+    h.expect("w669.link.help.md5", "link --help | md5sum", 0, "4892f12231e5fe22f00cf929f5e380fb  -\n");
+    h.expect("w669.link.prefix_h", "link --h | md5sum", 0, "4892f12231e5fe22f00cf929f5e380fb  -\n");
+    h.expect("w669.link.prefix_he", "link --he | head -n 1", 0, "Usage: link FILE1 FILE2\n");
+    h.expect("w669.link.version", "link --version", 0, "link (Novus OS nsh) 1.0\n");
+    h.expect("w669.link.prefix_v", "link --v", 0, "link (Novus OS nsh) 1.0\n");
+    h.expect("w669.link.prefix_ve", "link --ve", 0, "link (Novus OS nsh) 1.0\n");
+    h.expect("w669.link.help_eq", "link --help=1; echo rc=$?", 0, "link: option '--help' doesn't allow an argument\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect("w669.link.version_eq", "link --version=1; echo rc=$?", 0, "link: option '--version' doesn't allow an argument\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect("w669.link.ambig", "link --=x; echo rc=$?", 0, "link: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect("w669.link.unknown", "link --bogus; echo rc=$?", 0, "link: unrecognized option '--bogus'\nTry 'link --help' for more information.\nrc=1\n");
+    h.expect("w669.link.operand_then_help", "link x --help | head -n 1", 0, "Usage: link FILE1 FILE2\n");
+    h.expect("w669.unlink.help.md5", "unlink --help | md5sum", 0, "924b26a7055bd4933e804d7f37438826  -\n");
+    h.expect("w669.unlink.prefix_h", "unlink --h | md5sum", 0, "924b26a7055bd4933e804d7f37438826  -\n");
+    h.expect("w669.unlink.prefix_he", "unlink --he | head -n 1", 0, "Usage: unlink FILE\n");
+    h.expect("w669.unlink.version", "unlink --version", 0, "unlink (Novus OS nsh) 1.0\n");
+    h.expect("w669.unlink.prefix_v", "unlink --v", 0, "unlink (Novus OS nsh) 1.0\n");
+    h.expect("w669.unlink.help_eq", "unlink --help=1; echo rc=$?", 0, "unlink: option '--help' doesn't allow an argument\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect("w669.unlink.ambig", "unlink --=x; echo rc=$?", 0, "unlink: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'unlink --help' for more information.\nrc=1\n");
+    h.expect("w669.unlink.unknown", "unlink --bogus; echo rc=$?", 0, "unlink: unrecognized option '--bogus'\nTry 'unlink --help' for more information.\nrc=1\n");
+
+    /* ---- kill: new builtin (SYS_KILL + process_list probe) ---- */
+    h.expect("w669.kill.help.md5", "kill --help | md5sum", 0, "8ad7c8840c01f849b473d4a8626b0b21  -\n");
+    h.expect("w669.kill.help.head", "kill --help | head -n 1", 0, "Usage: kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID...\n");
+    h.expect("w669.kill.version", "kill --version", 0, "kill (Novus OS nsh) 1.0\n");
+    h.expect("w669.kill.prefix_h", "kill --h | head -n 1", 0, "Usage: kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID...\n");
+    h.expect("w669.kill.prefix_v", "kill --v", 0, "kill (Novus OS nsh) 1.0\n");
+    h.expect("w669.kill.ambig", "kill --=x; echo rc=$?", 0, "kill: option '--=x' is ambiguous; possibilities: '--help' '--version' '--list'\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.help_eq", "kill --help=1; echo rc=$?", 0, "kill: option '--help' doesn't allow an argument\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.unknown", "kill --bogus; echo rc=$?", 0, "kill: unrecognized option '--bogus'\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.list.count", "kill -l | wc -l", 0, "31\n");
+    h.expect("w669.kill.list.first", "kill -l | head -n 1", 0, " 1) SIGHUP\n");
+    h.expect("w669.kill.list.last", "kill -l | tail -n 1", 0, "31) SIGSYS\n");
+    h.expect("w669.kill.list.kill", "kill -l | grep -c \"SIGKILL\"", 0, "1\n");
+    h.expect("w669.kill.list.upper_L", "kill -L | wc -l", 0, "31\n");
+    h.expect("w669.kill.list.long", "kill --li | wc -l", 0, "31\n");
+    h.expect("w669.kill.list.name", "kill -l TERM", 0, "15\n");
+    h.expect("w669.kill.list.sig_name", "kill -l SIGTERM", 0, "15\n");
+    h.expect("w669.kill.list.lowercase_name", "kill -l term", 0, "15\n");
+    h.expect("w669.kill.list.num", "kill -l 15", 0, "TERM\n");
+    h.expect("w669.kill.list.exit_status", "kill -l 143", 0, "TERM\n");
+    h.expect("w669.kill.list.zero", "kill -l 0", 0, "EXIT\n");
+    h.expect("w669.kill.list.128", "kill -l 128", 0, "EXIT\n");
+    h.expect("w669.kill.list.multi", "kill -l TERM 9 SIGKILL", 0, "15\nKILL\n9\n");
+    h.expect("w669.kill.list.exit_name", "kill -l EXIT", 0, "0\n");
+    h.expect("w669.kill.list.bad_mixed", "kill -l TERM BADSIG 9; echo rc=$?", 0, "15\nkill: BADSIG: invalid signal specification\nKILL\nrc=1\n");
+    h.expect("w669.kill.list.bad_num", "kill -l 200; echo rc=$?", 0, "kill: 200: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.probe.ok1", "kill -0 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.probe.ok2", "kill -0 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.probe.missing", "kill -0 999; echo rc=$?", 0, "kill: (999): No such process\nrc=1\n");
+    h.expect("w669.kill.probe.zero_pid", "kill -0 0; echo rc=$?", 0, "kill: 0: invalid process ID\nrc=1\n");
+    h.expect("w669.kill.default_term", "kill 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_term", "kill -s TERM 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_name_attached", "kill -sTERM 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_dash_sig", "kill -9 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_dash_name", "kill -TERM 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_sig_prefix", "kill -SIGCONT 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_lowercase", "kill -s term 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_num_opt", "kill -n 9 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.send_num_attached", "kill -n15 2; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.after_dashdash", "kill -s TERM -- 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.alias_iot", "kill -s IOT 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.alias_cld", "kill -s CLD 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.alias_io", "kill -s IO 1; echo rc=$?", 0, "rc=0\n");
+    h.expect("w669.kill.missing_pid", "kill; echo rc=$?", 0, "kill: missing PID operand\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.missing_s_arg", "kill -s; echo rc=$?", 0, "kill: option requires an argument -- 's'\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.missing_n_arg", "kill -n; echo rc=$?", 0, "kill: option requires an argument -- 'n'\nTry 'kill --help' for more information.\nrc=1\n");
+    h.expect("w669.kill.bad_s", "kill -s BAD 1; echo rc=$?", 0, "kill: BAD: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.bad_n", "kill -n BAD 1; echo rc=$?", 0, "kill: BAD: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.n_name_rejected", "kill -n TERM 1; echo rc=$?", 0, "kill: TERM: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.bad_dash_spec", "kill -99 1; echo rc=$?", 0, "kill: -99: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.sig_32_rejected", "kill -s 32 1; echo rc=$?", 0, "kill: 32: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.bad_pid", "kill abc; echo rc=$?", 0, "kill: abc: invalid process ID\nrc=1\n");
+    h.expect("w669.kill.missing_target", "kill 999; echo rc=$?", 0, "kill: (999): No such process\nrc=1\n");
+    h.expect("w669.kill.mixed_targets", "kill -0 1 999 2; echo rc=$?", 0, "kill: (999): No such process\nrc=1\n");
+    h.expect("w669.kill.topic.head", "help kill | head -n 1", 0, "Usage: kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID...\n");
+    h.expect("w669.kill.which", "which kill", 0, "kill is a shell builtin\n");
+    h.expect("w669.kill.type", "type kill", 0, "kill is a shell builtin\n");
     h.sh = Shell::new(0);
 }
