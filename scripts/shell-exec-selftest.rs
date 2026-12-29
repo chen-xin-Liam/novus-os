@@ -1499,6 +1499,7 @@ fn main() {
     test_shell_posix_685_diag_echo_printf_umask_hash(&mut h);
     test_shell_posix_686_options_builtin_tree_du(&mut h);
     test_shell_posix_687_diag_source_stat_terse(&mut h);
+    test_shell_posix_688_awk_find_test_ps_return(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12547,7 +12548,7 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
     h.expect_out("find612.not", "cd /u612; find . -type f -not -size +3c | sort",
         "./a\n");
     h.expect_out("find612.bad", "find . -type f -size x; echo rc=$?",
-        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=2\n");
+        "find: invalid argument to -size: 'x'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-quit] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\nrc=2\n");
     /* mktemp: unique names, creation, template/suffix/dir options. */
     h.expect_out("mk612.unique_form", "mktemp -u /u612/fooXXXX | sed 's#^/u612/foo....$#OK#'", "OK\n");
     h.expect_out("mk612.create_file", "f=$(mktemp -p /u612); echo $f | sed 's#^/u612/tmp...........$#OK#'; test -f \"$f\"; rm -f \"$f\"; echo $?",
@@ -12923,7 +12924,7 @@ fn test_shell_posix_614_sleep_printf(h: &mut Harness) {
         "./a.txt\n./sub/b\nPa.txt\nPb\n");
     h.expect_out("printf614.with_exec", "cd /u614; find . -type f -printf '%p\\n' -exec echo E {} \\; | sort",
         "./a.txt\n./sub/b\nE ./a.txt\nE ./sub/b\n");
-    h.expect_out("printf614.missing_arg", "find . -printf", "find: missing argument to '-printf'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n");
+    h.expect_out("printf614.missing_arg", "find . -printf", "find: missing argument to '-printf'\nusage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-quit] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n");
     h.sh = Shell::new(0);
 }
 
@@ -25273,4 +25274,108 @@ fn test_shell_posix_687_diag_source_stat_terse(h: &mut Harness) {
     h.expect_out("n687.source.stdin", &format!("{setup} printf 'data\\n' | source /p687/sread"), "read=data\n");
     h.expect_out("n687.source.recursion", &format!("{setup} source /p687/rec; echo rc=$?"),
         "source: nesting too deep\nrc=1\n");
+}
+
+
+fn test_shell_posix_688_awk_find_test_ps_return(h: &mut Harness) {
+    let setup = "set --; rm -rf /p688; mkdir -p /p688; \
+        printf 'a b\\nabc\\nxyz\\n' > /p688/f; \
+        printf 'x' > /p688/g; \
+        printf 'echo a\\nreturn 3\\necho b\\n' > /p688/r3; \
+        printf 'false\\nreturn\\necho b\\n' > /p688/rlast; \
+        printf 'echo a\\nreturn 300\\necho b\\n' > /p688/r300; \
+        printf 'return abc\\necho after\\n' > /p688/rbad; \
+        printf 'return 1 2\\necho after\\n' > /p688/rmany; \
+        printf 'echo one; return 4; echo two\\n' > /p688/rsame; \
+        printf 'echo in\\nreturn 5\\necho no\\n' > /p688/inner; \
+        printf 'source /p688/inner\\necho inner=$?\\n' > /p688/outer; \
+        printf 'return -- 7\\necho no\\n' > /p688/rdash; ";
+
+    /* awk: printf statements, patterns, regex match, concat, control flow,
+     * builtins, exponentiation and extra printf arguments. */
+    h.expect_out("n688.awk.printf.d", "awk 'BEGIN{printf \"%d\\n\", 3}'", "3\n");
+    h.expect_out("n688.awk.printf.ds", "awk 'BEGIN{printf \"%d %s\\n\", 3, \"x\"}'", "3 x\n");
+    h.expect_out("n688.awk.printf.paren", "awk 'BEGIN{printf(\"%d\\n\",3)}'", "3\n");
+    h.expect_out("n688.awk.printf.literal", "awk 'BEGIN{printf \"hi\\n\"}'", "hi\n");
+    h.expect_out("n688.awk.printf.extra", "awk 'BEGIN{printf \"%d %d\\n\", 1, 2, 3}'", "1 2\n");
+    h.expect_out("n688.awk.pattern.neg_default", &format!("{setup} awk '!/a/' /p688/f"), "xyz\n");
+    h.expect_out("n688.awk.pattern.neg_action", &format!("{setup} awk '!/a/ {{print}}' /p688/f"), "xyz\n");
+    h.expect_out("n688.awk.pattern.neg_space", &format!("{setup} awk '! /a/' /p688/f"), "xyz\n");
+    h.expect_out("n688.awk.match.literal", &format!("{setup} awk '$1 ~ /a/' /p688/f"), "a b\nabc\n");
+    h.expect_out("n688.awk.match.literal_neg", &format!("{setup} awk '$1 !~ /a/' /p688/f"), "xyz\n");
+    h.expect_out("n688.awk.match.string", &format!("{setup} awk '$1 ~ \"a\"' /p688/f"), "a b\nabc\n");
+    h.expect_out("n688.awk.match.string_neg", &format!("{setup} awk '$1 !~ \"a\"' /p688/f"), "xyz\n");
+    h.expect_out("n688.awk.match.runtime", "awk 'BEGIN{x=\"abc\"; print (x ~ /^a/)}'", "1\n");
+    h.expect_out("n688.awk.concat.vars", "awk 'BEGIN{x=\"a\"; y=\"b\"; x=x y; print x}'", "ab\n");
+    h.expect_out("n688.awk.concat.num", "awk 'BEGIN{x=1; x=x 2; print x}'", "12\n");
+    h.expect_out("n688.awk.concat.literals", "awk 'BEGIN{x=\"a\" \"b\"; print x}'", "ab\n");
+    h.expect_out("n688.awk.concat.print", "awk 'BEGIN{print \"a\" \"b\"}'", "ab\n");
+    h.expect_out("n688.awk.if.false", "awk 'BEGIN{if(0) print \"a\"; else print \"b\"}'", "b\n");
+    h.expect_out("n688.awk.if.true", "awk 'BEGIN{if(1) print \"a\"; else print \"b\"}'", "a\n");
+    h.expect_out("n688.awk.if.block", "awk 'BEGIN{if(1){print \"a\"; print \"b\"} else {print \"c\"}}'", "a\nb\n");
+    h.expect_out("n688.awk.if.elseif", "awk 'BEGIN{if(0){print \"a\"} else if(1){print \"b\"} else {print \"c\"}}'", "b\n");
+    h.expect_out("n688.awk.for.sum", "awk 'BEGIN{s=0; for(i=1;i<=3;i++) s=s+i; print s}'", "6\n");
+    h.expect_out("n688.awk.for.body", "awk 'BEGIN{for(i=1;i<=3;i++) print i}'", "1\n2\n3\n");
+    h.expect_out("n688.awk.while.sum", "awk 'BEGIN{s=0; i=1; while(i<=3){s+=i; i++} print s}'", "6\n");
+    h.expect_out("n688.awk.while.print", "awk 'BEGIN{i=0; while(i<3){print i; i++}}'", "0\n1\n2\n");
+    h.expect_out("n688.awk.len.string", "awk 'BEGIN{print length(\"abc\")}'", "3\n");
+    h.expect_out("n688.awk.len.record", &format!("{setup} awk '{{print length($0)}}' /p688/f"), "3\n3\n3\n");
+    h.expect_out("n688.awk.toupper", &format!("{setup} awk '{{print toupper($1)}}' /p688/f | head -n 2"), "A\nABC\n");
+    h.expect_out("n688.awk.tolower", "awk 'BEGIN{print tolower(\"AbC1\")}'", "abc1\n");
+    h.expect_out("n688.awk.substr.len", "awk 'BEGIN{print substr(\"hello\",2,3)}'", "ell\n");
+    h.expect_out("n688.awk.substr.tail", "awk 'BEGIN{print substr(\"hello\",2)}'", "ello\n");
+    h.expect_out("n688.awk.index.hit", "awk 'BEGIN{print index(\"hello\",\"ll\")}'", "3\n");
+    h.expect_out("n688.awk.index.miss", "awk 'BEGIN{print index(\"hello\",\"z\")}'", "0\n");
+    h.expect_out("n688.awk.int", "awk 'BEGIN{print int(3.9), int(-3.9)}'", "3 -3\n");
+    h.expect_out("n688.awk.pow", "awk 'BEGIN{print 2^3}'", "8\n");
+    h.expect_out("n688.awk.pow.assoc", "awk 'BEGIN{print 2^3^2}'", "512\n");
+    h.expect_out("n688.awk.pow.unary", "awk 'BEGIN{print -2^2, (-2)^2}'", "-4 4\n");
+
+    /* find -quit stops the walk immediately after preceding actions. */
+    h.expect_out("n688.find.quit.root", &format!("{setup} find /p688 -print -quit"), "/p688\n");
+    h.expect_out("n688.find.quit.silent", &format!("{setup} find /p688 -type f -quit; echo rc=$?"), "rc=0\n");
+    h.expect_out("n688.find.quit.match", &format!("{setup} find /p688 -name f -print -quit"), "/p688/f\n");
+    h.expect_out("n688.find.quit.nomatch", &format!("{setup} find /p688 -name nope -quit; echo rc=$?"), "rc=0\n");
+    h.expect_out("n688.find.quit.once", &format!("{setup} find /p688 -print -quit -print | wc -l"), "1\n");
+
+    /* test -t: unary file-descriptor tty check, including the one-arg form. */
+    h.expect_out("n688.test.t.one", "test -t 1; echo $?", "1\n");
+    h.expect_out("n688.test.t.zero", "test -t 0; echo $?", "1\n");
+    h.expect_out("n688.test.t.bad", "test -t x; echo $?", "1\n");
+    h.expect_out("n688.test.t.single", "test -t; echo $?", "0\n");
+    h.expect_out("n688.test.t.bracket", "[ -t 1 ]; echo $?", "1\n");
+    h.expect_out("n688.test.t.cond", "test -t 1 && echo yes || echo no", "no\n");
+
+    /* ps: -p filtering, full format, diagnostics and help. */
+    h.expect_out("n688.ps.p1.lines", "ps -p 1 | wc -l", "2\n");
+    h.expect_out("n688.ps.p1.name", "ps -p 1 | grep -c nsh", "1\n");
+    h.expect_out("n688.ps.p2.name", "ps -p 2 | grep -c worker", "1\n");
+    h.expect_out("n688.ps.p_list", "ps -p 1,2 | wc -l", "3\n");
+    h.expect_out("n688.ps.p_attached", "ps -p1 | wc -l", "2\n");
+    h.expect_out("n688.ps.p_missing", "ps -p 999 >/dev/null; echo rc=$?", "rc=1\n");
+    h.expect_out("n688.ps.p_missing.header", "ps -p 999 | wc -l", "1\n");
+    h.expect_out("n688.ps.full.header", "ps -f | head -n 1", "USER       PID     PPID STATE     NAME\n");
+    h.expect_out("n688.ps.full.rows", "ps -f | wc -l", "3\n");
+    h.expect_out("n688.ps.bad_long", "ps --bad | head -n 1", "ps: unrecognized option '--bad'\n");
+    h.expect_out("n688.ps.bad_short", "ps -x | head -n 1", "ps: invalid option -- 'x'\n");
+    h.expect_out("n688.ps.p_noarg", "ps -p | head -n 1", "ps: option requires an argument -- 'p'\n");
+    h.expect_out("n688.ps.help", "ps --help | head -n 1", "Usage: ps [OPTION]...\n");
+
+    /* New return builtin (templates/shell-command/README.md) + source. */
+    h.expect_out("n688.return.which", "which return", "return is a shell builtin\n");
+    h.expect_out("n688.return.type", "type return", "return is a shell builtin\n");
+    h.expect_out("n688.return.help", "help return | head -n 1", "Usage: return [n]\n");
+    h.expect_out("n688.return.top_level", "return 5; echo rc=$?",
+        "return: can only `return' from a function or sourced script\nrc=2\n");
+    h.expect_out("n688.return.status", &format!("{setup} source /p688/r3; echo src=$?"), "a\nsrc=3\n");
+    h.expect_out("n688.return.last", &format!("{setup} source /p688/rlast; echo src=$?"), "src=1\n");
+    h.expect_out("n688.return.wrap", &format!("{setup} source /p688/r300; echo src=$?"), "a\nsrc=44\n");
+    h.expect_out("n688.return.bad", &format!("{setup} source /p688/rbad; echo src=$?"),
+        "return: abc: numeric argument required\nsrc=2\n");
+    h.expect_out("n688.return.many", &format!("{setup} source /p688/rmany; echo src=$?"),
+        "return: too many arguments\nsrc=1\n");
+    h.expect_out("n688.return.same_line", &format!("{setup} source /p688/rsame; echo src=$?"), "one\nsrc=4\n");
+    h.expect_out("n688.return.nested", &format!("{setup} source /p688/outer; echo rc=$?"),
+        "in\ninner=5\nrc=0\n");
+    h.expect_out("n688.return.dashdash", &format!("{setup} source /p688/rdash; echo src=$?"), "src=7\n");
 }

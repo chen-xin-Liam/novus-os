@@ -35,6 +35,7 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("builtin", "Usage: builtin [shell-builtin [arg ...]]\nRun a shell built-in directly, bypassing aliases and external commands.\nWith no arguments, succeed silently; unknown names fail with status 1.\n"),
     ("source", "Usage: source FILENAME [ARGUMENTS]\nExecute commands from FILENAME in the current shell.\nAn optional list of ARGUMENTS becomes the positional parameters ($1, $2, ...)\nwhile FILENAME is executing; they are restored afterwards when given.\nThe POSIX synonym `.` behaves identically.\n"),
     (".", "Usage: . FILENAME [ARGUMENTS]\nExecute commands from FILENAME in the current shell.\nSame as `source FILENAME [ARGUMENTS]`.\n"),
+    ("return", "Usage: return [n]\nExit a sourced script with status n (default: last command status).\n"),
     ("clear", "Usage: clear\nClear the terminal screen.\n"),
     ("date", "Usage: date [OPTION]... [+FORMAT]\nDisplay or set the system date and time.\n  -u, --utc           operate in UTC\n  -d, --date=STRING   parse STRING instead of the current time\n  -R, --rfc-email     output in RFC 5322 email format\n  +FORMAT             strftime-style format string\n"),
     ("ps", "Usage: ps [OPTION]...\nReport a snapshot of current processes.\n  -e, -A  show all processes\n  -f      full-format listing\n  -p PID  select processes by PID\n"),

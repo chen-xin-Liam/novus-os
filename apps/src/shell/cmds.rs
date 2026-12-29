@@ -3852,7 +3852,7 @@ impl<'a> Sink for VarSink<'a> {
     }
 }
 
-fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
+pub(super) fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
     let mut ai = 0usize;
     let mut status = 0i32;
     loop {
@@ -7376,7 +7376,7 @@ fn cmd_clear(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
     0
 }
 
-fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+fn cmd_ps(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     use core::fmt::{self, Write};
 
     struct Output<'a>(&'a mut dyn Sink);
@@ -7386,6 +7386,106 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             Ok(())
         }
     }
+    const PS_USAGE: &[u8] = b"Usage: ps [OPTION]...\nReport a snapshot of current processes.\n  -e, -A  show all processes\n  -f      full-format listing\n  -p PID  select processes by PID\n";
+
+    let mut full = false;
+    let mut filter = [0u64; MAX_ARGS];
+    let mut nfilter = 0usize;
+    let mut i = 1usize;
+    let mut opt_error = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if a == b"--help" {
+            out.write(PS_USAGE);
+            return 0;
+        }
+        if a == b"--" {
+            i += 1;
+            if i < cmd.argc { opt_error = true; }
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            if a.starts_with(b"--") {
+                puts(out, "ps: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                opt_error = true;
+                break;
+            }
+            let mut ci = 1usize;
+            while ci < a.len() {
+                match a[ci] {
+                    b'e' | b'A' => ci += 1,
+                    b'f' => { full = true; ci += 1; }
+                    b'p' => {
+                        let val: &[u8];
+                        if ci + 1 < a.len() {
+                            val = &a[ci + 1..];
+                        } else {
+                            i += 1;
+                            if i >= cmd.argc {
+                                puts(out, "ps: option requires an argument -- 'p'\n");
+                                opt_error = true;
+                                break;
+                            }
+                            val = cmd.argv[i];
+                        }
+                        let mut start = 0usize;
+                        for k in 0..=val.len() {
+                            if k == val.len() || val[k] == b',' {
+                                if k == start {
+                                    puts(out, "ps: invalid process id: '");
+                                    putb(out, val);
+                                    puts(out, "'\n");
+                                    opt_error = true;
+                                    break;
+                                }
+                                let mut pid = 0u64;
+                                let mut ok = true;
+                                for &b in &val[start..k] {
+                                    if !b.is_ascii_digit() { ok = false; break; }
+                                    pid = pid.saturating_mul(10).saturating_add((b - b'0') as u64);
+                                }
+                                if !ok {
+                                    puts(out, "ps: invalid process id: '");
+                                    putb(out, val);
+                                    puts(out, "'\n");
+                                    opt_error = true;
+                                    break;
+                                }
+                                if nfilter < filter.len() {
+                                    filter[nfilter] = pid;
+                                    nfilter += 1;
+                                }
+                                start = k + 1;
+                            }
+                        }
+                        if opt_error { break; }
+                        ci = a.len();
+                    }
+                    _ => {
+                        puts(out, "ps: invalid option -- '");
+                        putc(out, a[ci]);
+                        puts(out, "'\n");
+                        opt_error = true;
+                        break;
+                    }
+                }
+            }
+            if opt_error { break; }
+        } else {
+            puts(out, "ps: extra operand '");
+            putb(out, a);
+            puts(out, "'\n");
+            opt_error = true;
+            break;
+        }
+        i += 1;
+    }
+    if opt_error {
+        out.write(PS_USAGE);
+        return 2;
+    }
 
     let mut records = [sys::ProcessInfo::default(); sys::PROCESS_MAX];
     let count = sys::process_list(&mut records);
@@ -7394,8 +7494,17 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         return 1;
     }
     let mut out = Output(out);
-    let _ = writeln!(out, "{:>20} {:>20} {:<9} NAME", "PID", "PPID", "STATE");
+    if full {
+        let _ = writeln!(out, "USER       PID {:>8} {:<9} NAME", "PPID", "STATE");
+    } else {
+        let _ = writeln!(out, "{:>20} {:>20} {:<9} NAME", "PID", "PPID", "STATE");
+    }
+    let mut matched = 0usize;
     for record in &records[..count as usize] {
+        if nfilter > 0 && !filter[..nfilter].contains(&record.pid) {
+            continue;
+        }
+        matched += 1;
         let name_len = record.name.iter().position(|&b| b == 0).unwrap_or(record.name.len());
         let state = match record.state {
             1 => "READY",
@@ -7405,10 +7514,15 @@ fn cmd_ps(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             5 => "SUSPENDED",
             _ => "?",
         };
-        let _ = writeln!(out, "{:>20} {:>20} {:<9} {}", record.pid, record.ppid,
-                         state, to_str(&record.name[..name_len]));
+        if full {
+            let _ = writeln!(out, "{:<9} {:>5} {:>8} {:<9} {}",
+                             "user", record.pid, record.ppid, state, to_str(&record.name[..name_len]));
+        } else {
+            let _ = writeln!(out, "{:>20} {:>20} {:<9} {}", record.pid, record.ppid,
+                             state, to_str(&record.name[..name_len]));
+        }
     }
-    0
+    if nfilter > 0 && matched == 0 { 1 } else { 0 }
 }
 
 /// "UTC+08:00" / "UTC-03:00", from the rules in apps/src/tzfmt.rs so the host
@@ -16542,7 +16656,7 @@ fn shell_opt_set(shell: &mut Shell, name: &[u8], on: bool) -> bool {
 /// (`0` is always set, a `+` sign and leading zeroes are accepted).
 fn test_is_unary(op: &[u8]) -> bool {
     matches!(op, b"-e" | b"-a" | b"-f" | b"-d" | b"-s" | b"-n" | b"-z" | b"-o" | b"-v"
-        | b"-r" | b"-w" | b"-x" | b"-L" | b"-h" | b"-b" | b"-c" | b"-p" | b"-S")
+        | b"-r" | b"-w" | b"-x" | b"-L" | b"-h" | b"-b" | b"-c" | b"-p" | b"-S" | b"-t")
 }
 
 /// Binary operators (`=`/`==`/`!=`/`<`/`>` are byte-wise string compares;
@@ -16615,11 +16729,21 @@ fn test_var_is_set(shell: &Shell, arg: &[u8]) -> bool {
     read_is_ident(arg) && shell.get_var(arg).is_some()
 }
 
-fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8]) -> bool {
+fn test_apply_unary(shell: &mut Shell, op: &[u8], arg: &[u8], tty: bool) -> bool {
     if matches!(op, b"-L" | b"-h" | b"-b" | b"-c" | b"-p" | b"-S") {
         return false;
     }
     match op {
+        b"-t" => {
+            if arg.is_empty() || !arg.iter().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let mut fd = 0usize;
+            for &b in arg {
+                fd = fd.saturating_mul(10).saturating_add((b - b'0') as usize);
+            }
+            return fd == 1 && tty;
+        }
         b"-n" => !arg.is_empty(),
         b"-z" => arg.is_empty(),
         b"-o" => shell_opt_get(shell, arg).unwrap_or(false),
@@ -16721,7 +16845,8 @@ impl<'a, 'b> Tester<'a, 'b> {
             return Some(a1.is_empty());
         }
         if test_is_unary(a0) {
-            return Some(test_apply_unary(self.shell, a0, a1));
+            let tty = self.out.is_tty();
+            return Some(test_apply_unary(self.shell, a0, a1, tty));
         }
         self.fail_arg(a0, "unary operator expected")
     }
@@ -16857,7 +16982,8 @@ impl<'a, 'b> Tester<'a, 'b> {
             }
             let arg = self.args[self.pos + 1];
             self.pos += 2;
-            return Some(test_apply_unary(self.shell, tok, arg));
+            let tty = self.out.is_tty();
+            return Some(test_apply_unary(self.shell, tok, arg, tty));
         }
         /* Bare word: true when non-empty (one-argument rule). */
         self.pos += 1;
@@ -17550,6 +17676,7 @@ fn cmd_source(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sin
         None
     };
     shell.eval_depth += 1;
+    shell.source_depth += 1;
     shell.trace_depth += 1;
     let mut rc = 0i32;
     let mut buf = [0u8; fs::IO_MAX];
@@ -17590,6 +17717,11 @@ fn cmd_source(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sin
                         stop = true;
                         break;
                     }
+                    if let Some(code) = shell.return_req.take() {
+                        rc = code;
+                        stop = true;
+                        break;
+                    }
                 }
                 llen = 0;
                 overflow = false;
@@ -17616,16 +17748,73 @@ fn cmd_source(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sin
             }
             if !source_ignorable(&line[..end]) {
                 rc = shell.run_line_inherit(&line[..end], out, stdin);
+                if let Some(code) = shell.return_req.take() {
+                    rc = code;
+                }
             }
         }
     }
     fs::close(fd);
     shell.trace_depth = shell.trace_depth.saturating_sub(1);
+    shell.source_depth = shell.source_depth.saturating_sub(1);
     shell.eval_depth = shell.eval_depth.saturating_sub(1);
     if let Some(s) = saved {
         shell.restore_pos(s);
     }
     rc
+}
+
+/// `return [n]`: leave the current sourced script with status n (default:
+/// the last command status). Only legal inside `source`/`.`; a top-level
+/// `return` diagnoses like bash and does not unwind the shell.
+fn cmd_return(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if shell.source_depth == 0 {
+        puts(out, "return: can only `return' from a function or sourced script\n");
+        return 2;
+    }
+    let mut k = 1usize;
+    if k < cmd.argc && cmd.argv[k] == b"--" {
+        k += 1;
+    }
+    let rest = cmd.argc.saturating_sub(k);
+    if rest > 1 {
+        puts(out, "return: too many arguments\n");
+        if shell.source_depth > 0 { shell.return_req = Some(1); }
+        return 1;
+    }
+    let status = if rest == 0 {
+        shell.last
+    } else {
+        let a = cmd.argv[k];
+        let mut i = 0usize;
+        let mut neg = false;
+        if i < a.len() && (a[i] == b'+' || a[i] == b'-') {
+            neg = a[i] == b'-';
+            i += 1;
+        }
+        if i >= a.len() || !a[i..].iter().all(|b| b.is_ascii_digit()) {
+            puts(out, "return: ");
+            putb(out, a);
+            puts(out, ": numeric argument required\n");
+            if shell.source_depth > 0 { shell.return_req = Some(2); }
+            return 2;
+        }
+        let mut v: i64 = 0;
+        let mut overflow = false;
+        for &b in &a[i..] {
+            match v.checked_mul(10).and_then(|x| x.checked_add((b - b'0') as i64)) {
+                Some(x) => v = x,
+                None => { overflow = true; break; }
+            }
+        }
+        let n = if overflow { 2 } else {
+            let signed = if neg { v.wrapping_neg() } else { v };
+            (signed % 256) as i32
+        };
+        n
+    };
+    shell.return_req = Some(status);
+    status
 }
 
 const BUILTINS: &[(&str, Bfn)] = &[
@@ -17690,6 +17879,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("builtin", cmd_builtin),
     ("source", cmd_source),
     (".", cmd_source),
+    ("return", cmd_return),
     ("touch", cmd_touch),
     ("wc", cmd_wc),
     ("head", cmd_head),

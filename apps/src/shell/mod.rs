@@ -551,6 +551,12 @@ pub struct Shell {
     /// Nesting depth of `eval` (see `cmd_eval`): `eval 'eval ...'` would
     /// otherwise recurse through `run_line` until the kernel stack runs out.
     pub eval_depth: usize,
+    /// Number of sourced scripts currently executing (`source`/`.`). `return`
+    /// is only legal while this is non-zero.
+    pub source_depth: usize,
+    /// Pending `return [n]` signal from the current sourced script. Cleared by
+    /// the enclosing `cmd_source`, which turns it into the script status.
+    pub return_req: Option<i32>,
     /// `set -e`: a failing command that is the final command of an AND-OR
     /// list ends the shell with that status (see `run_line_with`).
     pub opt_e: bool,
@@ -655,6 +661,8 @@ impl Shell {
             xerr_mlen: 0,
             abort_line: false,
             eval_depth: 0,
+            source_depth: 0,
+            return_req: None,
             opt_e: false,
             opt_x: false,
             opt_pipefail: false,
@@ -1531,6 +1539,10 @@ impl Shell {
                     self.last = c;
                     break;
                 }
+                if let Some(c) = self.return_req {
+                    self.last = c;
+                    break;
+                }
                 if self.abort_line {
                     self.abort_line = false;
                     break;
@@ -1585,6 +1597,7 @@ impl Shell {
          * expanding it: keep the status as this substitution's result and put
          * the outer shell's own exit state back afterwards. */
         let outer_exit = self.exit_code.take();
+        let outer_ret = self.return_req.take();
         /* A command substitution gets its own option state: xtrace and
          * pipefail are inherited, `set -e` is not (bash's default with
          * `inherit_errexit` off: `x=$(false; echo in)` still runs), and
@@ -1601,6 +1614,7 @@ impl Shell {
             r = c;
         }
         self.exit_code = outer_exit;
+        self.return_req = outer_ret;
         self.vars = saved_vars;
         self.vcount = saved_vcount;
         self.aliases = saved_aliases;
@@ -1644,6 +1658,7 @@ impl Shell {
         let saved_pos_len = self.pos_len;
         let saved_pcount = self.pcount;
         let outer_exit = self.exit_code.take();
+        let outer_ret = self.return_req.take();
         let saved_e = self.opt_e;
         let saved_x = self.opt_x;
         let saved_pf = self.opt_pipefail;
@@ -1656,6 +1671,7 @@ impl Shell {
             r = c;
         }
         self.exit_code = outer_exit;
+        self.return_req = outer_ret;
         self.vars = saved_vars;
         self.vcount = saved_vcount;
         self.aliases = saved_aliases;
@@ -1699,12 +1715,14 @@ impl Shell {
         let saved_pos_len = self.pos_len;
         let saved_pcount = self.pcount;
         let outer_exit = self.exit_code.take();
+        let outer_ret = self.return_req.take();
         self.trace_depth += 1;
         let mut r = self.run_line_inherit(line, out, stdin);
         if let Some(c) = self.exit_code.take() {
             r = c;
         }
         self.exit_code = outer_exit;
+        self.return_req = outer_ret;
         self.vars = saved_vars;
         self.vcount = saved_vcount;
         self.aliases = saved_aliases;

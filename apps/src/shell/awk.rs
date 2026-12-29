@@ -32,7 +32,7 @@ assignments, next, $0/$n fields, NF/NR/FNR, -F and -v options.\n\
 const PROG_MAX: usize = 4096;
 const LINE_MAX: usize = 16384;
 const MAX_RULES: usize = 16;
-const MAX_RE: usize = 4;
+const MAX_RE: usize = 8;
 const MAX_VARS: usize = 16;
 const MAX_FIELDS: usize = 128;
 const VAR_NAME: usize = 16;
@@ -78,6 +78,8 @@ struct State {
     ors: [u8; 16],
     ors_len: u8,
     next: bool,
+    concat: [[u8; 128]; 8],
+    concat_next: usize,
 }
 
 impl State {
@@ -100,6 +102,8 @@ impl State {
             ors,
             ors_len: 1,
             next: false,
+            concat: [[0u8; 128]; 8],
+            concat_next: 0,
         }
     }
     fn find_var(&self, name: &[u8]) -> Option<usize> {
@@ -173,6 +177,84 @@ impl State {
             }
         } else {
             Val::Num(0)
+        }
+    }
+    fn stash(&mut self, bytes: &[u8]) -> Val {
+        let slot = self.concat_next % self.concat.len();
+        self.concat_next = self.concat_next.wrapping_add(1);
+        let n = bytes.len().min(128);
+        self.concat[slot][..n].copy_from_slice(&bytes[..n]);
+        let s: &'static [u8] = unsafe {
+            core::mem::transmute::<&[u8], &'static [u8]>(&self.concat[slot][..n])
+        };
+        Val::Str(s)
+    }
+    fn concat_vals(&mut self, a: Val, b: Val) -> Val {
+        let mut ab = [0u8; 128];
+        let mut bb = [0u8; 128];
+        let an = val_raw_into(a, &mut ab);
+        let bn = val_raw_into(b, &mut bb);
+        let mut out = [0u8; 128];
+        let n = (an + bn).min(128);
+        out[..an.min(n)].copy_from_slice(&ab[..an.min(n)]);
+        if n > an {
+            out[an..n].copy_from_slice(&bb[..n - an]);
+        }
+        self.stash(&out[..n])
+    }
+    fn call_func(&mut self, name: &[u8], args: &[Val]) -> Val {
+        let mut tmp = [0u8; 256];
+        match name {
+            b"length" => {
+                if args.is_empty() {
+                    Val::Num(self.rec.len() as i64)
+                } else {
+                    Val::Num(decode_into(args[0], &mut tmp) as i64)
+                }
+            }
+            b"int" => Val::Num(to_num(if args.is_empty() { Val::Num(0) } else { args[0] })),
+            b"toupper" | b"tolower" => {
+                let n = decode_into(if args.is_empty() { Val::Num(0) } else { args[0] }, &mut tmp);
+                for b in tmp[..n].iter_mut() {
+                    if name == b"toupper" { *b = b.to_ascii_uppercase(); }
+                    else { *b = b.to_ascii_lowercase(); }
+                }
+                self.stash(&tmp[..n])
+            }
+            b"substr" => {
+                if args.len() < 2 { return Val::Str(b""); }
+                let n = decode_into(args[0], &mut tmp);
+                let mut start = to_num(args[1]);
+                if start < 1 { start = 1; }
+                let idx = (start - 1) as usize;
+                if idx >= n { return Val::Str(b""); }
+                let mut len = n - idx;
+                if args.len() >= 3 {
+                    let l = to_num(args[2]);
+                    if l < 0 { len = 0; }
+                    else { len = (l as usize).min(len); }
+                }
+                self.stash(&tmp[idx..idx + len])
+            }
+            b"index" => {
+                if args.len() < 2 { return Val::Num(0); }
+                let mut sb = [0u8; 256];
+                let mut tb = [0u8; 256];
+                let sn = decode_into(args[0], &mut sb);
+                let tn = decode_into(args[1], &mut tb);
+                if tn == 0 { return Val::Num(1); }
+                let mut pos = 0usize;
+                let mut found = 0i64;
+                while pos + tn <= sn {
+                    if &sb[pos..pos + tn] == &tb[..tn] {
+                        found = pos as i64 + 1;
+                        break;
+                    }
+                    pos += 1;
+                }
+                Val::Num(found)
+            }
+            _ => Val::Num(0),
         }
     }
     fn field(&self, n: usize) -> &'static [u8] {
@@ -256,6 +338,23 @@ fn decode_into(v: Val, dst: &mut [u8]) -> usize {
     }
 }
 
+fn val_raw_into(v: Val, dst: &mut [u8]) -> usize {
+    match v {
+        Val::Num(n) => {
+            let mut tmp = [0u8; 24];
+            let l = fmt_i64(n, &mut tmp);
+            let k = l.min(dst.len());
+            dst[..k].copy_from_slice(&tmp[..k]);
+            k
+        }
+        Val::Str(s) => {
+            let k = s.len().min(dst.len());
+            dst[..k].copy_from_slice(&s[..k]);
+            k
+        }
+    }
+}
+
 fn emit_val(out: &mut dyn Sink, v: Val) {
     match v {
         Val::Num(n) => {
@@ -295,6 +394,20 @@ fn fmt_i64(n: i64, dst: &mut [u8; 24]) -> usize {
     let l = dst.len() - i;
     if i > 0 { dst.copy_within(i.., 0); }
     l
+}
+
+fn runtime_re_match(pat: &[u8], text: &[u8]) -> bool {
+    let re_cell = unsafe { &mut *RES.data.get() };
+    let slot = MAX_RE - 1;
+    if compile_grep_re(pat, false, &mut re_cell[slot] as *mut ReProg).is_err() {
+        return false;
+    }
+    re_is_match(&re_cell[slot], text)
+}
+
+fn kw_at(s: &[u8], i: usize, end: usize, kw: &[u8]) -> bool {
+    i + kw.len() <= end && &s[i..i + kw.len()] == kw
+        && (i + kw.len() >= end || !is_ident_ch(s[i + kw.len()]))
 }
 
 fn is_ident_start(c: u8) -> bool { c == b'_' || c.is_ascii_alphabetic() }
@@ -360,9 +473,37 @@ impl<'a> Parser<'a> {
         self.parse_cmp(st)
     }
     fn parse_cmp(&mut self, st: &mut State) -> Val {
-        let mut l = self.parse_add(st);
+        let mut l = self.parse_concat(st);
         loop {
             self.skip_ws();
+            if self.s[self.i..].starts_with(b"!~") || self.peek() == b'~' {
+                let neg = self.s[self.i..].starts_with(b"!~");
+                self.i += if neg { 2 } else { 1 };
+                self.skip_ws();
+                let mut pat = [0u8; 128];
+                let plen;
+                if self.peek() == b'/' {
+                    self.i += 1;
+                    let start = self.i;
+                    while self.i < self.s.len() {
+                        if self.s[self.i] == b'\\' && self.i + 1 < self.s.len() { self.i += 2; continue; }
+                        if self.s[self.i] == b'/' { break; }
+                        self.i += 1;
+                    }
+                    let end = self.i;
+                    if self.peek() == b'/' { self.i += 1; }
+                    plen = (end - start).min(128);
+                    pat[..plen].copy_from_slice(&self.s[start..start + plen]);
+                } else {
+                    let rv = self.parse_concat(st);
+                    plen = decode_into(rv, &mut pat);
+                }
+                let mut txt = [0u8; VAR_BUF];
+                let tlen = decode_into(l, &mut txt);
+                let hit = runtime_re_match(&pat[..plen], &txt[..tlen]);
+                l = Val::Num(if hit != neg { 1 } else { 0 });
+                continue;
+            }
             let (op, len) = if self.s[self.i..].starts_with(b"==") { (b'=', 2) }
                 else if self.s[self.i..].starts_with(b"!=") { (b'!', 2) }
                 else if self.s[self.i..].starts_with(b"<=") { (b'l', 2) }
@@ -371,7 +512,7 @@ impl<'a> Parser<'a> {
                 else if self.peek() == b'>' { (b'>', 1) }
                 else { break; };
             self.i += len;
-            let r = self.parse_add(st);
+            let r = self.parse_concat(st);
             let res = match op {
                 b'=' => val_eq(l, r),
                 b'!' => !val_eq(l, r),
@@ -404,13 +545,29 @@ impl<'a> Parser<'a> {
         }
         l
     }
+    fn parse_concat(&mut self, st: &mut State) -> Val {
+        let mut l = self.parse_add(st);
+        loop {
+            self.skip_ws();
+            if self.i >= self.s.len() { break; }
+            let c = self.peek();
+            let starts = c == b'"' || c == b'$' || c == b'('
+                || c.is_ascii_digit() || is_ident_start(c);
+            if !starts { break; }
+            let before = self.i;
+            let r = self.parse_add(st);
+            if self.i == before { break; }
+            l = st.concat_vals(l, r);
+        }
+        l
+    }
     fn parse_add(&mut self, st: &mut State) -> Val {
         let mut l = self.parse_mul(st);
         loop {
             self.skip_ws();
             if self.peek() == b'+' && !self.s[self.i..].starts_with(b"+=") {
                 self.i += 1; let r = self.parse_mul(st); l = Val::Num(to_num(l).wrapping_add(to_num(r)));
-            } else if self.peek() == b'-' {
+            } else if self.peek() == b'-' && !self.s[self.i..].starts_with(b"-=") {
                 self.i += 1; let r = self.parse_mul(st); l = Val::Num(to_num(l).wrapping_sub(to_num(r)));
             } else { break; }
         }
@@ -434,12 +591,47 @@ impl<'a> Parser<'a> {
         }
         l
     }
+    fn parse_pow(&mut self, st: &mut State) -> Val {
+        let l = self.parse_primary(st);
+        self.skip_ws();
+        if self.peek() == b'^' {
+            self.i += 1;
+            let r = self.parse_unary(st);
+            return Val::Num(ipow(to_num(l), to_num(r)));
+        }
+        l
+    }
     fn parse_unary(&mut self, st: &mut State) -> Val {
         self.skip_ws();
-        if self.peek() == b'-' { self.i += 1; return Val::Num(to_num(self.parse_unary(st)).wrapping_neg()); }
-        if self.peek() == b'+' { self.i += 1; return self.parse_unary(st); }
-        if self.peek() == b'!' { self.i += 1; let v = self.parse_unary(st); return Val::Num(if to_num(v) == 0 { 1 } else { 0 }); }
-        self.parse_primary(st)
+        if self.peek() == b'-' && !self.s[self.i..].starts_with(b"--") {
+            self.i += 1;
+            return Val::Num(to_num(self.parse_unary(st)).wrapping_neg());
+        }
+        if self.peek() == b'+' && !self.s[self.i..].starts_with(b"++") {
+            self.i += 1;
+            return self.parse_unary(st);
+        }
+        if self.peek() == b'!' {
+            self.i += 1;
+            let v = self.parse_unary(st);
+            return Val::Num(if to_num(v) == 0 { 1 } else { 0 });
+        }
+        if self.peek() == b'+' && self.s[self.i..].starts_with(b"++") {
+            self.i += 2;
+            self.parse_inc(st, 1);
+            return Val::Num(0);
+        }
+        self.parse_pow(st)
+    }
+    fn parse_inc(&mut self, st: &mut State, delta: i64) -> Val {
+        self.skip_ws();
+        let start = self.i;
+        while self.i < self.s.len() && is_ident_ch(self.s[self.i]) { self.i += 1; }
+        if self.i == start { return Val::Num(0); }
+        let name = &self.s[start..self.i];
+        let old = to_num(st.get_var(name));
+        st.set_user(name, Val::Num(old.wrapping_add(delta)));
+        Val::Num(old)
     }
     fn parse_primary(&mut self, st: &mut State) -> Val {
         self.skip_ws();
@@ -494,9 +686,54 @@ impl<'a> Parser<'a> {
                 n = n.saturating_mul(10).saturating_add((self.s[self.i] - b'0') as i64);
                 self.i += 1;
             }
+            if self.i < self.s.len() && self.s[self.i] == b'.' {
+                self.i += 1;
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+            }
             return Val::Num(n);
         }
         if is_ident_start(c) {
+            let save = self.i;
+            let start = self.i;
+            while self.i < self.s.len() && is_ident_ch(self.s[self.i]) { self.i += 1; }
+            let end = self.i;
+            let name = &self.s[start..end];
+            self.skip_ws();
+            if self.peek() == b'(' {
+                self.i += 1;
+                let mut args = [Val::Num(0); 4];
+                let mut nargs = 0usize;
+                loop {
+                    self.skip_ws();
+                    if self.peek() == b')' { self.i += 1; break; }
+                    if self.i >= self.s.len() { break; }
+                    let v = self.parse_expr(st);
+                    if nargs < 4 { args[nargs] = v; nargs += 1; }
+                    self.skip_ws();
+                    if self.peek() == b',' { self.i += 1; continue; }
+                    if self.peek() == b')' { self.i += 1; }
+                    break;
+                }
+                return st.call_func(name, &args[..nargs]);
+            }
+            if name == b"length" {
+                return Val::Num(st.rec.len() as i64);
+            }
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'+' && self.s[self.i + 1] == b'+' {
+                self.i += 2;
+                let old = to_num(st.get_var(name));
+                st.set_user(name, Val::Num(old.wrapping_add(1)));
+                return Val::Num(old);
+            }
+            if self.i + 1 < self.s.len() && self.s[self.i] == b'-' && self.s[self.i + 1] == b'-' {
+                self.i += 2;
+                let old = to_num(st.get_var(name));
+                st.set_user(name, Val::Num(old.wrapping_sub(1)));
+                return Val::Num(old);
+            }
+            self.i = save;
             return self.get_ident_val(st);
         }
         /* skip an unexpected byte so callers make progress */
@@ -513,52 +750,318 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn ipow(mut base: i64, mut exp: i64) -> i64 {
+    if exp < 0 { return 0; }
+    let mut r: i64 = 1;
+    while exp > 0 {
+        if exp & 1 != 0 { r = r.wrapping_mul(base); }
+        exp >>= 1;
+        base = base.wrapping_mul(base);
+    }
+    r
+}
+
+fn skip_stmt_gap(s: &[u8], mut i: usize, end: usize) -> usize {
+    while i < end {
+        match s[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b';' => i += 1,
+            b'#' => { while i < end && s[i] != b'\n' { i += 1; } }
+            _ => break,
+        }
+    }
+    i
+}
+
+fn find_pair(s: &[u8], open: usize, open_c: u8, close_c: u8) -> Option<usize> {
+    if open >= s.len() || s[open] != open_c { return None; }
+    let mut depth = 0i32;
+    let mut i = open;
+    let mut in_str = false;
+    while i < s.len() {
+        let c = s[i];
+        if in_str {
+            if c == b'\\' && i + 1 < s.len() { i += 2; continue; }
+            if c == b'"' { in_str = false; }
+        } else if c == b'"' { in_str = true; }
+        else if c == open_c { depth += 1; }
+        else if c == close_c {
+            depth -= 1;
+            if depth == 0 { return Some(i); }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn stmt_range_end(s: &[u8], start: usize, end: usize) -> usize {
+    let mut i = start;
+    while i < end && (s[i] == b' ' || s[i] == b'\t' || s[i] == b'\n' || s[i] == b'\r') { i += 1; }
+    if i >= end { return end; }
+    if s[i] == b'{' {
+        return match find_block_end(&s[..end], i) { Some(c) => c + 1, None => end };
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    while i < end {
+        let c = s[i];
+        if in_str {
+            if c == b'\\' && i + 1 < end { i += 2; continue; }
+            if c == b'"' { in_str = false; }
+        } else if c == b'"' { in_str = true; }
+        else if c == b'(' || c == b'[' { depth += 1; }
+        else if c == b')' || c == b']' { if depth > 0 { depth -= 1; } }
+        else if depth == 0 && (c == b';' || c == b'\n') { break; }
+        i += 1;
+    }
+    i
+}
+
+fn exec_stmt_or_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &mut dyn Sink) {
+    let mut a = start;
+    while a < end && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\n' || s[a] == b'\r') { a += 1; }
+    if a < end && s[a] == b'{' {
+        if let Some(c) = find_block_end(&s[..end], a) {
+            exec_block(st, s, a + 1, c, out);
+        }
+    } else {
+        exec_block(st, s, start, end, out);
+    }
+}
+
+fn awk_fmt_argc(fmt: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut k = 0usize;
+    while k < fmt.len() {
+        if fmt[k] != b'%' { k += 1; continue; }
+        k += 1;
+        if k >= fmt.len() { break; }
+        if fmt[k] == b'%' { k += 1; continue; }
+        while k < fmt.len() && matches!(fmt[k], b'-' | b'+' | b' ' | b'#' | b'0') { k += 1; }
+        if k < fmt.len() && fmt[k] == b'*' { k += 1; n += 1; }
+        else { while k < fmt.len() && fmt[k].is_ascii_digit() { k += 1; } }
+        if k < fmt.len() && fmt[k] == b'.' {
+            k += 1;
+            if k < fmt.len() && fmt[k] == b'*' { k += 1; n += 1; }
+            else { while k < fmt.len() && fmt[k].is_ascii_digit() { k += 1; } }
+        }
+        while k < fmt.len() && matches!(fmt[k], b'h' | b'l' | b'L' | b'j' | b'z' | b't') { k += 1; }
+        if k < fmt.len() { k += 1; n += 1; }
+    }
+    n
+}
+
+fn eval_simple(st: &mut State, src: &'static [u8], _out: &mut dyn Sink) {
+    let s = trim(src);
+    if s.is_empty() { return; }
+    let mut p = Parser { s, i: 0 };
+    p.skip_ws();
+    let c = p.peek();
+    if (c == b'+' && s[p.i..].starts_with(b"++")) || (c == b'-' && s[p.i..].starts_with(b"--")) {
+        let delta = if c == b'+' { 1 } else { -1 };
+        p.i += 2;
+        p.parse_inc(st, delta);
+        return;
+    }
+    if is_ident_start(c) {
+        let save = p.i;
+        while p.i < s.len() && is_ident_ch(s[p.i]) { p.i += 1; }
+        let name = &s[save..p.i];
+        p.skip_ws();
+        if p.i + 1 < s.len() && p.peek() == b'+' && s[p.i + 1] == b'+' {
+            let old = to_num(st.get_var(name));
+            st.set_user(name, Val::Num(old.wrapping_add(1)));
+            return;
+        }
+        if p.i + 1 < s.len() && p.peek() == b'-' && s[p.i + 1] == b'-' {
+            let old = to_num(st.get_var(name));
+            st.set_user(name, Val::Num(old.wrapping_sub(1)));
+            return;
+        }
+        if p.peek() == b'=' && !(p.i + 1 < s.len() && s[p.i + 1] == b'=') {
+            p.i += 1;
+            let v = p.parse_expr(st);
+            st.set_user(name, v);
+            return;
+        }
+        if p.i + 1 < s.len() && (p.peek() == b'+' || p.peek() == b'-' || p.peek() == b'*' || p.peek() == b'/')
+            && s[p.i + 1] == b'=' {
+            let op = p.peek();
+            p.i += 2;
+            let v = to_num(p.parse_expr(st));
+            let old = to_num(st.get_var(name));
+            let res = match op {
+                b'+' => old.wrapping_add(v),
+                b'-' => old.wrapping_sub(v),
+                b'*' => old.wrapping_mul(v),
+                _ => if v == 0 { 0 } else { old / v },
+            };
+            st.set_user(name, Val::Num(res));
+            return;
+        }
+    }
+    let mut p = Parser { s, i: 0 };
+    let _ = p.parse_expr(st);
+}
+
 fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &mut dyn Sink) {
     let mut p = Parser { s, i: start };
     while p.i < end && !st.next {
-        while p.i < end && (s[p.i] == b' ' || s[p.i] == b'\t' || s[p.i] == b'\n' || s[p.i] == b'#' || s[p.i] == b';') {
-            if s[p.i] == b'#' { while p.i < end && s[p.i] != b'\n' { p.i += 1; } }
-            else { p.i += 1; }
-        }
+        p.i = skip_stmt_gap(s, p.i, end);
         if p.i >= end { break; }
         let stmt_start = p.i;
-        /* keyword `next` */
-        if s[p.i..end].starts_with(b"next") && (p.i + 4 >= end || !is_ident_ch(s[p.i + 4])) {
+        if kw_at(s, p.i, end, b"next") {
             st.next = true;
             return;
         }
-        /* keyword `print` */
-        if s[p.i..end].starts_with(b"print") && (p.i + 5 >= end || !is_ident_ch(s[p.i + 5])) {
+        if kw_at(s, p.i, end, b"printf") {
+            p.i += 6;
+            p.skip_ws();
+            if p.i >= end || s[p.i] == b'\n' || s[p.i] == b';' || s[p.i] == b'}' {
+                continue;
+            }
+            let fv = p.parse_expr(st);
+            let mut fbuf = [0u8; 128];
+            let flen = decode_into(fv, &mut fbuf);
+            let mut argbufs = [[0u8; 128]; 8];
+            let mut arglens = [0usize; 8];
+            let mut argc = 0usize;
+            loop {
+                p.skip_ws();
+                if p.i < end && s[p.i] == b',' {
+                    p.i += 1;
+                    if argc < 8 {
+                        let av = p.parse_expr(st);
+                        arglens[argc] = decode_into(av, &mut argbufs[argc]);
+                        argc += 1;
+                    } else {
+                        let _ = p.parse_expr(st);
+                    }
+                } else { break; }
+            }
+            let mut refs: [&[u8]; 8] = [b""; 8];
+            for k in 0..argc { refs[k] = &argbufs[k][..arglens[k]]; }
+            let use_args = argc.min(awk_fmt_argc(&fbuf[..flen]));
+            super::cmds::printf_format(&fbuf[..flen], &refs[..use_args], out);
+            continue;
+        }
+        if kw_at(s, p.i, end, b"print") {
             p.i += 5;
-            /* print with no operand prints $0 */
             while p.i < end && (s[p.i] == b' ' || s[p.i] == b'\t') { p.i += 1; }
             let has_arg = p.i < end && s[p.i] != b'\n' && s[p.i] != b';' && s[p.i] != b'}' && s[p.i] != b'#';
             if !has_arg {
                 emit_val(out, Val::Str(st.rec));
             } else {
                 let mut first_arg = true;
-                'args: loop {
+                loop {
                     p.skip_ws();
                     if !first_arg { out.write(&st.ofs[..st.ofs_len as usize]); }
                     first_arg = false;
-                    /* adjacent primaries concatenate: `print NR ":" $0` */
-                    loop {
-                        let before = p.i;
-                        let v = p.parse_expr(st);
-                        emit_val(out, v);
-                        p.skip_ws();
-                        if p.i < end && s[p.i] == b',' { p.i += 1; continue 'args; }
-                        if p.i < end && p.i > before {
-                            let c = s[p.i];
-                            if c == b'"' || c == b'$' || c == b'(' || c == b'_' || c.is_ascii_alphanumeric() {
-                                continue;
-                            }
-                        }
-                        break 'args;
-                    }
+                    let v = p.parse_expr(st);
+                    emit_val(out, v);
+                    p.skip_ws();
+                    if p.i < end && s[p.i] == b',' { p.i += 1; continue; }
+                    break;
                 }
             }
             out.write(&st.ors[..st.ors_len as usize]);
+            continue;
+        }
+        if kw_at(s, p.i, end, b"if") {
+            p.i += 2;
+            p.skip_ws();
+            let close = if p.peek() == b'(' { find_pair(s, p.i, b'(', b')') } else { None };
+            let close = match close { Some(c) if c < end => c, _ => { p.i = stmt_start + 2; continue; } };
+            let cond_s: &'static [u8] = &s[p.i + 1..close];
+            let mut cp = Parser { s: cond_s, i: 0 };
+            let cond = to_num(cp.parse_expr(st)) != 0;
+            let body_start = close + 1;
+            let body_end = stmt_range_end(s, body_start, end);
+            if cond {
+                exec_stmt_or_block(st, s, body_start, body_end, out);
+            }
+            if st.next { p.i = body_end; continue; }
+            let q = skip_stmt_gap(s, body_end, end);
+            if kw_at(s, q, end, b"else") {
+                let es = skip_stmt_gap(s, q + 4, end);
+                let ee = stmt_range_end(s, es, end);
+                if !cond {
+                    exec_stmt_or_block(st, s, es, ee, out);
+                }
+                p.i = ee;
+            } else {
+                p.i = body_end;
+            }
+            continue;
+        }
+        if kw_at(s, p.i, end, b"for") {
+            p.i += 3;
+            p.skip_ws();
+            if p.peek() != b'(' { continue; }
+            let close = match find_pair(s, p.i, b'(', b')') {
+                Some(c) if c < end => c,
+                _ => { p.i += 1; continue; }
+            };
+            let open = p.i + 1;
+            let mut parts = [(0usize, 0usize); 3];
+            let mut part = 0usize;
+            let mut ps = open;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut j = open;
+            while j < close {
+                let c = s[j];
+                if in_str {
+                    if c == b'\\' && j + 1 < close { j += 2; continue; }
+                    if c == b'"' { in_str = false; }
+                } else if c == b'"' { in_str = true; }
+                else if c == b'(' { depth += 1; }
+                else if c == b')' { if depth > 0 { depth -= 1; } }
+                else if c == b';' && depth == 0 && part < 2 {
+                    parts[part] = (ps, j);
+                    part += 1;
+                    ps = j + 1;
+                }
+                j += 1;
+            }
+            if part < 3 { parts[part] = (ps, close); }
+            let init: &'static [u8] = &s[parts[0].0..parts[0].1];
+            let cond_a: &'static [u8] = &s[parts[1].0..parts[1].1];
+            let step: &'static [u8] = &s.get(parts[2].0.min(close)..parts[2].1.min(close)).unwrap_or(b"");
+            let body_start = close + 1;
+            let body_end = stmt_range_end(s, body_start, end);
+            eval_simple(st, init, out);
+            let mut guard = 0usize;
+            while guard < 100000 {
+                guard += 1;
+                let mut cp = Parser { s: cond_a, i: 0 };
+                if to_num(cp.parse_expr(st)) == 0 { break; }
+                exec_stmt_or_block(st, s, body_start, body_end, out);
+                if st.next { break; }
+                eval_simple(st, step, out);
+            }
+            p.i = body_end;
+            continue;
+        }
+        if kw_at(s, p.i, end, b"while") {
+            p.i += 5;
+            p.skip_ws();
+            if p.peek() != b'(' { continue; }
+            let close = match find_pair(s, p.i, b'(', b')') {
+                Some(c) if c < end => c,
+                _ => { p.i += 1; continue; }
+            };
+            let cond_a: &'static [u8] = &s[p.i + 1..close];
+            let body_start = close + 1;
+            let body_end = stmt_range_end(s, body_start, end);
+            let mut guard = 0usize;
+            while guard < 100000 {
+                guard += 1;
+                let mut cp = Parser { s: cond_a, i: 0 };
+                if to_num(cp.parse_expr(st)) == 0 { break; }
+                exec_stmt_or_block(st, s, body_start, body_end, out);
+                if st.next { break; }
+            }
+            p.i = body_end;
             continue;
         }
         /* assignment: IDENT (=|+=) expr */
@@ -572,22 +1075,25 @@ fn exec_block(st: &mut State, s: &'static [u8], start: usize, end: usize, out: &
                 p.i += 1; 1u8
             } else if p.i + 1 < end && s[p.i] == b'+' && s[p.i + 1] == b'=' {
                 p.i += 2; 2u8
+            } else if p.i + 1 < end && s[p.i] == b'-' && s[p.i + 1] == b'=' {
+                p.i += 2; 3u8
             } else { 0u8 };
             if op != 0 {
                 let v = p.parse_expr(st);
                 let v = if op == 2 {
                     Val::Num(to_num(st.get_var(name)).wrapping_add(to_num(v)))
+                } else if op == 3 {
+                    Val::Num(to_num(st.get_var(name)).wrapping_sub(to_num(v)))
                 } else { v };
                 st.set_user(name, v);
                 continue;
             }
             p.i = save;
         }
-        /* expression statement: evaluate for side-effect-free scripts */
-        if p.i < end && s[p.i] != b'\n' && s[p.i] != b';' && s[p.i] != b'}' {
-            let _ = p.parse_expr(st);
-        }
-        /* guarantee progress */
+        let stmt_end = stmt_range_end(s, p.i, end);
+        let stmt: &'static [u8] = &s[p.i..stmt_end.max(p.i)];
+        eval_simple(st, stmt, out);
+        p.i = stmt_end.max(p.i);
         if p.i == stmt_start { p.i += 1; }
     }
 }
@@ -598,6 +1104,7 @@ struct Rule {
     pat: (usize, usize),
     act: (usize, usize),
     re_idx: i32,
+    re_neg: bool,
     has_act: bool,
 }
 
@@ -624,7 +1131,7 @@ fn find_block_end(s: &[u8], open: usize) -> Option<usize> {
 }
 
 fn parse_prog(prog: &'static [u8], out: &mut dyn Sink) -> Option<([Rule; MAX_RULES], usize)> {
-    let mut rules = [Rule { kind: 0, pat: (0, 0), act: (0, 0), re_idx: -1, has_act: false }; MAX_RULES];
+    let mut rules = [Rule { kind: 0, pat: (0, 0), act: (0, 0), re_idx: -1, re_neg: false, has_act: false }; MAX_RULES];
     let mut nr = 0usize;
     let mut i = 0usize;
     let re_cell = unsafe { &mut *RES.data.get() };
@@ -673,8 +1180,13 @@ fn parse_prog(prog: &'static [u8], out: &mut dyn Sink) -> Option<([Rule; MAX_RUL
                 return None;
             };
             let mut re_idx = -1i32;
+            let mut re_neg = false;
             if kind == 0 {
-                let p = trim(&prog[pat_start..pat_end]);
+                let mut p = trim(&prog[pat_start..pat_end]);
+                if p.starts_with(b"!") {
+                    re_neg = true;
+                    p = trim(&p[1..]);
+                }
                 if p.len() >= 2 && p[0] == b'/' && p[p.len() - 1] == b'/' {
                     let slot = nr_with_re(&rules, nr);
                     if slot >= MAX_RE {
@@ -688,9 +1200,11 @@ fn parse_prog(prog: &'static [u8], out: &mut dyn Sink) -> Option<([Rule; MAX_RUL
                         return None;
                     }
                     re_idx = slot as i32;
+                } else {
+                    re_neg = false;
                 }
             }
-            rules[nr] = Rule { kind, pat: (pat_start, pat_end), act: (open + 1, close), re_idx, has_act: true };
+            rules[nr] = Rule { kind, pat: (pat_start, pat_end), act: (open + 1, close), re_idx, re_neg, has_act: true };
             nr += 1;
             i = close + 1;
         } else {
@@ -705,6 +1219,12 @@ fn parse_prog(prog: &'static [u8], out: &mut dyn Sink) -> Option<([Rule; MAX_RUL
                 return None;
             }
             let mut re_idx = -1i32;
+            let mut re_neg = false;
+            let mut p = p;
+            if p.starts_with(b"!") {
+                re_neg = true;
+                p = trim(&p[1..]);
+            }
             if p.len() >= 2 && p[0] == b'/' && p[p.len() - 1] == b'/' {
                 let slot = nr_with_re(&rules, nr);
                 if slot >= MAX_RE {
@@ -718,8 +1238,10 @@ fn parse_prog(prog: &'static [u8], out: &mut dyn Sink) -> Option<([Rule; MAX_RUL
                     return None;
                 }
                 re_idx = slot as i32;
+            } else {
+                re_neg = false;
             }
-            rules[nr] = Rule { kind: 0, pat: (pat_start, pat_end), act: (pat_start, pat_start), re_idx, has_act: false };
+            rules[nr] = Rule { kind: 0, pat: (pat_start, pat_end), act: (pat_start, pat_start), re_idx, re_neg, has_act: false };
             nr += 1;
             i += 1;
         }
@@ -739,7 +1261,8 @@ fn nr_with_re(rules: &[Rule; MAX_RULES], nr: usize) -> usize {
 fn pattern_true(st: &mut State, rule: &Rule, prog: &'static [u8]) -> bool {
     if rule.re_idx >= 0 {
         let re_cell = unsafe { &*RES.data.get() };
-        return re_is_match(&re_cell[rule.re_idx as usize], st.rec);
+        let hit = re_is_match(&re_cell[rule.re_idx as usize], st.rec);
+        return hit != rule.re_neg;
     }
     let p = trim(&prog[rule.pat.0..rule.pat.1]);
     if p.is_empty() { return true; }

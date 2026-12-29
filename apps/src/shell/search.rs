@@ -2529,6 +2529,7 @@ fn find_exec_subst(arg: &[u8], disp: &[u8], buf: &mut [u8; PATH_MAX + 64]) -> Op
 
 struct FindExecState {
     failed: bool,
+    quit: bool,
     batch_count: usize,
     batch_len: usize,
     batch: [u8; 2048],
@@ -2767,6 +2768,9 @@ impl FindOpts<'_> {
     fn emit(&self, abs: &[u8], disp: &[u8], name: &[u8], mode: u16, depth: usize,
             shell: &mut Shell, state: &mut FindExecState,
             out: &mut dyn Sink, stdin: &mut Stdin) {
+        if state.quit {
+            return;
+        }
         if let Some(max) = self.maxdepth {
             if depth > max {
                 return;
@@ -2841,8 +2845,10 @@ impl FindOpts<'_> {
                         }
                     }
                 }
+                5 => { state.quit = true; break; }
                 _ => {}
             }
+            if state.quit { break; }
         }
     }
 
@@ -2883,12 +2889,16 @@ fn find_dir(
     stdin: &mut Stdin,
 ) -> bool {
     opts.emit(path, disp, name, fs::MODE_DIR, depth, shell, state, out, stdin);
+    if state.quit {
+        return true;
+    }
     if !opts.descends(depth) {
         return true;
     }
     let mut ok = true;
     let mut index = 0usize;
     loop {
+        if state.quit { break; }
         let entry = match dir_entry_at(to_str(path), index) {
             DirPick::Entry(entry) => entry,
             DirPick::End => break,
@@ -2942,6 +2952,7 @@ fn find_dir(
             opts.emit(&child[..end], &cdisp[..dend], name, entry.mode, depth + 1,
                       shell, state, out, stdin);
         }
+        if state.quit { break; }
     }
     ok
 }
@@ -3017,7 +3028,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
      * Predicates and the starting path may appear in any order, `--` ends the
      * predicates, and an unknown predicate is an error instead of a pattern
      * that matches nothing. */
-    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n";
+    const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-quit] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n";
     let mut start: Option<&[u8]> = None;
     let mut pattern: Option<&[u8]> = None;
     let mut insensitive = false;
@@ -3211,6 +3222,14 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
                     actions[action_len] = 1;
                     action_len += 1;
                 }
+                b"-quit" => {
+                    if action_len >= actions.len() {
+                        out.write(b"find: too many actions\n");
+                        return 2;
+                    }
+                    actions[action_len] = 5;
+                    action_len += 1;
+                }
                 b"-print0" => {
                     if action_len >= actions.len() {
                         out.write(b"find: too many actions\n");
@@ -3277,7 +3296,7 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
         action_len, actions, printf_fmt,
         exec_set, exec_plus, exec_argc, exec_argv,
     };
-    let mut exec_state = FindExecState { failed: false, batch_count: 0, batch_len: 0, batch: [0u8; 2048] };
+    let mut exec_state = FindExecState { failed: false, quit: false, batch_count: 0, batch_len: 0, batch: [0u8; 2048] };
     /* A plain file is a legal starting point - `find <file> <pattern>` answers
      * whether that one name matches. The walker only knows how to open
      * directories, so a regular file used to come back as "cannot open" with
