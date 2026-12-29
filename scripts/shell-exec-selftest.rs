@@ -2368,15 +2368,15 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect("emptypath.cat", "cat ''; echo rc=$?", 0, "cat: : no such file\nrc=1\n");
     h.expect("emptypath.ls", "ls ''; echo rc=$?", 0, "ls: : no such file or directory\nrc=1\n");
     h.expect("emptypath.stat", "stat ''; echo rc=$?", 0, "stat: cannot stat ''\nrc=1\n");
-    h.expect("emptypath.rm", "rm ''; echo rc=$?", 0, "rm: cannot remove: : no such file or directory\nrc=1\n");
+    h.expect("emptypath.rm", "rm ''; echo rc=$?", 0, "rm: cannot remove '': No such file or directory\nrc=1\n");
     h.expect("emptypath.rmdir", "rmdir ''; echo rc=$?", 0, "rmdir: failed to remove '': not found\nrc=1\n");
-    h.expect("emptypath.cp_src", "cp '' /ep583b; echo rc=$?", 0, "cp: cannot open for read: \nrc=1\n");
-    h.expect("emptypath.cp_dst", "printf x > /ep583a; cp /ep583a ''; echo rc=$?", 0, "cp: cannot create: \nrc=1\n");
-    h.expect("emptypath.mv_src", "mv '' /ep583b; echo rc=$?", 0, "mv: cannot move '': no such file or directory\nrc=1\n");
-    h.expect("emptypath.mv_dst", "printf x > /ep583a; mv /ep583a ''; echo rc=$?; test -e /ep583a; echo $?", 0, "mv: cannot move '': no such file or directory\nrc=1\n0\n");
+    h.expect("emptypath.cp_src", "cp '' /ep583b; echo rc=$?", 0, "cp: cannot stat '': No such file or directory\nrc=1\n");
+    h.expect("emptypath.cp_dst", "printf x > /ep583a; cp /ep583a ''; echo rc=$?", 0, "cp: cannot create regular file '': No such file or directory\nrc=1\n");
+    h.expect("emptypath.mv_src", "mv '' /ep583b; echo rc=$?", 0, "mv: cannot stat '': No such file or directory\nrc=1\n");
+    h.expect("emptypath.mv_dst", "printf x > /ep583a; mv /ep583a ''; echo rc=$?; test -e /ep583a; echo $?", 0, "mv: cannot move '/ep583a' to '': No such file or directory\nrc=1\n0\n");
     h.expect("emptypath.touch", "touch ''; echo rc=$?", 0, "touch: cannot touch ''\nrc=1\n");
     h.expect("emptypath.mkdir", "mkdir ''; echo rc=$?", 0, "mkdir: cannot create directory: \nrc=1\n");
-    h.expect("emptypath.ln", "ln '' /ep583b; echo rc=$?", 0, "ln: error\nrc=1\n");
+    h.expect("emptypath.ln", "ln '' /ep583b; echo rc=$?", 0, "ln: failed to access '': No such file or directory\nrc=1\n");
     h.expect("emptypath.tree", "cd /; tree ''; echo rc=$?", 0, "\ntree: : cannot stat\nrc=1\n");
     h.expect("emptypath.test_d", "cd /; test -d ''; echo rc=$?", 0, "rc=1\n");
     h.expect("emptypath.test_e", "cd /; test -e ''; echo rc=$?", 0, "rc=1\n");
@@ -24284,4 +24284,152 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n679.who.unsupported_short", "who -a; echo rc=$?",
         "who: invalid option -- 'a'\nTry 'who --help' for more information.\nrc=1\n");
     h.expect_out("n679.who.dashdash_file", "who -- /tmp/nonexistent679.utmp; echo rc=$?", "rc=0\n");
+
+    // ---- 第 680 批：rm/cp/mv/ln GNU 完整帮助与选项诊断对齐，新增 umask ----
+    h.expect_out("n680.rm.help_bytes", "rm --help | wc -c", "2075\n");
+    h.expect_out("n680.rm.help_head", "rm --help | head -n 2",
+        "Usage: rm [OPTION]... [FILE]...\nRemove (unlink) the FILE(s).\n");
+    h.expect_out("n680.rm.help_footer", "rm --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/rm>\nor available locally via: info '(coreutils) rm invocation'\n");
+    h.expect_out("n680.rm.version", "rm --version", "rm (Novus OS nsh) 1.0\n");
+    h.expect_out("n680.rm.ambig_ver", "rm --ver; echo rc=$?",
+        "rm: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'rm --help' for more information.\nrc=1\n");
+    h.expect_out("n680.rm.ambig_empty_x", "rm --=x; echo rc=$?",
+        "rm: option '--=x' is ambiguous; possibilities: '--force' '--interactive' '--one-file-system' '--no-preserve-root' '--preserve-root' '---presume-input-tty' '--recursive' '--dir' '--verbose' '--help' '--version'\nTry 'rm --help' for more information.\nrc=1\n");
+    h.expect_out("n680.rm.invalid_short", "rm -Q; echo rc=$?",
+        "rm: invalid option -- 'Q'\nTry 'rm --help' for more information.\nrc=1\n");
+    h.expect_out("n680.rm.missing_operand", "rm; echo rc=$?",
+        "rm: missing operand\nTry 'rm --help' for more information.\nrc=1\n");
+    h.expect_out("n680.rm.force_missing_operand", "rm -f; echo rc=$?", "rc=0\n");
+    h.expect_out("n680.rm.missing_file", "rm /tmp/n680_missing; echo rc=$?",
+        "rm: cannot remove '/tmp/n680_missing': No such file or directory\nrc=1\n");
+    h.expect_out("n680.rm.is_dir", "mkdir -p /tmp/n680_rmdir; rm /tmp/n680_rmdir; echo rc=$?",
+        "rm: cannot remove '/tmp/n680_rmdir': Is a directory\nrc=1\n");
+    h.expect_out("n680.rm.dir_empty", "mkdir -p /tmp/n680_empty; rm -d /tmp/n680_empty; echo rc=$?", "rc=0\n");
+    h.expect_out("n680.rm.dir_nonempty", "mkdir -p /tmp/n680_ne; touch /tmp/n680_ne/f; rm -d /tmp/n680_ne; echo rc=$?",
+        "rm: cannot remove '/tmp/n680_ne': Directory not empty\nrc=1\n");
+    h.expect_out("n680.rm.verbose_file", "touch /tmp/n680_vf; rm -v /tmp/n680_vf; echo rc=$?",
+        "removed '/tmp/n680_vf'\nrc=0\n");
+    h.expect_out("n680.rm.recursive_prefix", "mkdir -p /tmp/n680_rec/d; touch /tmp/n680_rec/d/f; rm --rec /tmp/n680_rec; echo rc=$?; test -e /tmp/n680_rec; echo $?",
+        "rc=0\n1\n");
+    h.expect_out("n680.rm.interactive_short", "rm -i /tmp/x; echo rc=$?",
+        "rm: option '-i' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.rm.interactive_long", "rm --interactive /tmp/x; echo rc=$?",
+        "rm: option '--interactive' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.rm.no_preserve_root", "rm --no-preserve-root /tmp/x; echo rc=$?",
+        "rm: option '--no-preserve-root' is not supported in nsh\nrc=1\n");
+
+    h.expect_out("n680.cp.help_bytes", "cp --help | wc -c", "4887\n");
+    h.expect_out("n680.cp.help_head", "cp --help | head -n 2",
+        "Usage: cp [OPTION]... [-T] SOURCE DEST\n  or:  cp [OPTION]... SOURCE... DIRECTORY\n");
+    h.expect_out("n680.cp.help_footer", "cp --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/cp>\nor available locally via: info '(coreutils) cp invocation'\n");
+    h.expect_out("n680.cp.version", "cp --version", "cp (Novus OS nsh) 1.0\n");
+    h.expect_out("n680.cp.ambig_ver", "cp --ver; echo rc=$?",
+        "cp: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect_out("n680.cp.ambig_empty_x", "cp --=x | head -n 1",
+        "cp: option '--=x' is ambiguous; possibilities: '--archive' '--attributes-only' '--backup' '--copy-contents' '--dereference' '--force' '--interactive' '--link' '--no-clobber' '--no-dereference' '--no-preserve' '--no-target-directory' '--one-file-system' '--parents' '--path' '--preserve' '--recursive' '--remove-destination' '--sparse' '--reflink' '--strip-trailing-slashes' '--suffix' '--symbolic-link' '--target-directory' '--update' '--verbose' '--context' '--help' '--version'\n");
+    h.expect_out("n680.cp.invalid_short", "cp -Q; echo rc=$?",
+        "cp: invalid option -- 'Q'\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect_out("n680.cp.missing_operand", "cp; echo rc=$?",
+        "cp: missing file operand\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect_out("n680.cp.missing_dest", "cp a6; echo rc=$?",
+        "cp: missing destination file operand after 'a6'\nTry 'cp --help' for more information.\nrc=1\n");
+    h.expect_out("n680.cp.missing_source", "mkdir -p /tmp/n680_cp; cd /tmp/n680_cp; cp missing x; echo rc=$?",
+        "cp: cannot stat 'missing': No such file or directory\nrc=1\n");
+    h.expect_out("n680.cp.dir_without_r", "mkdir -p /tmp/n680_cp2/d; cd /tmp/n680_cp2; cp d x; echo rc=$?",
+        "cp: -r not specified; omitting directory 'd'\nrc=1\n");
+    h.expect_out("n680.cp.prefix_recursive", "mkdir -p /tmp/n680_cp3/d; echo hi > /tmp/n680_cp3/d/f; cd /tmp/n680_cp3; cp --rec d e; echo rc=$?; cat e/f",
+        "rc=0\nhi\n");
+    h.expect_out("n680.cp.archive_recursive", "mkdir -p /tmp/n680_cp4/d; echo hi > /tmp/n680_cp4/d/f; cd /tmp/n680_cp4; cp -a d e; echo rc=$?; cat e/f",
+        "rc=0\nhi\n");
+    h.expect_out("n680.cp.preserve_unsupported", "cp -p a b; echo rc=$?",
+        "cp: option '-p' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.cp.preserve_long_unsupported", "cp --preserve a b; echo rc=$?",
+        "cp: option '--preserve' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.cp.target_dir_eq", "mkdir -p /tmp/n680_cp5/d; touch /tmp/n680_cp5/a; cd /tmp/n680_cp5; cp --target-directory=d a; echo rc=$?; test -e d/a; echo $?",
+        "rc=0\n0\n");
+
+    h.expect_out("n680.mv.help_bytes", "mv --help | wc -c", "2181\n");
+    h.expect_out("n680.mv.help_head", "mv --help | head -n 2",
+        "Usage: mv [OPTION]... [-T] SOURCE DEST\n  or:  mv [OPTION]... SOURCE... DIRECTORY\n");
+    h.expect_out("n680.mv.help_footer", "mv --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/mv>\nor available locally via: info '(coreutils) mv invocation'\n");
+    h.expect_out("n680.mv.version", "mv --version", "mv (Novus OS nsh) 1.0\n");
+    h.expect_out("n680.mv.ambig_ver", "mv --ver; echo rc=$?",
+        "mv: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect_out("n680.mv.ambig_empty_x", "mv --=x; echo rc=$?",
+        "mv: option '--=x' is ambiguous; possibilities: '--backup' '--context' '--force' '--interactive' '--no-clobber' '--no-target-directory' '--strip-trailing-slashes' '--suffix' '--target-directory' '--update' '--verbose' '--help' '--version'\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect_out("n680.mv.invalid_short", "mv -Q; echo rc=$?",
+        "mv: invalid option -- 'Q'\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect_out("n680.mv.missing_operand", "mv; echo rc=$?",
+        "mv: missing file operand\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect_out("n680.mv.missing_dest", "mv a6; echo rc=$?",
+        "mv: missing destination file operand after 'a6'\nTry 'mv --help' for more information.\nrc=1\n");
+    h.expect_out("n680.mv.prefix_no_clobber", "mkdir -p /tmp/n680_mv; touch /tmp/n680_mv/a /tmp/n680_mv/b; cd /tmp/n680_mv; mv --no-cl a b; echo rc=$?; test -e a; echo $?",
+        "rc=0\n0\n");
+    h.expect_out("n680.mv.interactive_short", "mv -i a b; echo rc=$?",
+        "mv: option '-i' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.mv.interactive_long", "mv --interactive a b; echo rc=$?",
+        "mv: option '--interactive' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.mv.missing_source", "mkdir -p /tmp/n680_mv2; cd /tmp/n680_mv2; mv missing x; echo rc=$?",
+        "mv: cannot stat 'missing': No such file or directory\nrc=1\n");
+
+    h.expect_out("n680.ln.help_bytes", "ln --help | wc -c", "2945\n");
+    h.expect_out("n680.ln.help_head", "ln --help | head -n 2",
+        "Usage: ln [OPTION]... [-T] TARGET LINK_NAME\n  or:  ln [OPTION]... TARGET\n");
+    h.expect_out("n680.ln.help_footer", "ln --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/ln>\nor available locally via: info '(coreutils) ln invocation'\n");
+    h.expect_out("n680.ln.version", "ln --version", "ln (Novus OS nsh) 1.0\n");
+    h.expect_out("n680.ln.ambig_ver", "ln --ver; echo rc=$?",
+        "ln: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'ln --help' for more information.\nrc=1\n");
+    h.expect_out("n680.ln.ambig_empty_x", "ln --=x; echo rc=$?",
+        "ln: option '--=x' is ambiguous; possibilities: '--backup' '--directory' '--no-dereference' '--no-target-directory' '--force' '--interactive' '--suffix' '--target-directory' '--logical' '--physical' '--relative' '--symbolic' '--verbose' '--help' '--version'\nTry 'ln --help' for more information.\nrc=1\n");
+    h.expect_out("n680.ln.invalid_short", "ln -Q a b; echo rc=$?",
+        "ln: invalid option -- 'Q'\nTry 'ln --help' for more information.\nrc=1\n");
+    h.expect_out("n680.ln.missing_operand", "ln; echo rc=$?",
+        "ln: missing file operand\nTry 'ln --help' for more information.\nrc=1\n");
+    h.expect_out("n680.ln.one_missing", "mkdir -p /tmp/n680_ln; cd /tmp/n680_ln; ln missing; echo rc=$?",
+        "ln: failed to access 'missing': No such file or directory\nrc=1\n");
+    h.expect_out("n680.ln.one_existing", "mkdir -p /tmp/n680_ln2; touch /tmp/n680_ln2/f; cd /tmp/n680_ln2; ln f; echo rc=$?",
+        "ln: failed to create hard link './f': File exists\nrc=1\n");
+    h.expect_out("n680.ln.multi_non_dir", "mkdir -p /tmp/n680_ln3; touch /tmp/n680_ln3/a /tmp/n680_ln3/b; cd /tmp/n680_ln3; ln a b c; echo rc=$?",
+        "ln: target 'c': No such file or directory\nrc=1\n");
+    h.expect_out("n680.ln.symbolic_unsupported", "ln -s f x; echo rc=$?",
+        "ln: option '-s' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.ln.symbolic_long_unsupported", "ln --sym f x; echo rc=$?",
+        "ln: option '--symbolic' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.ln.no_target_dir", "mkdir -p /tmp/n680_ln4/d; touch /tmp/n680_ln4/a; cd /tmp/n680_ln4; ln -T a d; echo rc=$?",
+        "ln: failed to create hard link 'd': File exists\nrc=1\n");
+    h.expect_out("n680.ln.target_dir", "mkdir -p /tmp/n680_ln5/d; touch /tmp/n680_ln5/a /tmp/n680_ln5/b; cd /tmp/n680_ln5; ln -t d a b; echo rc=$?; test -e d/a; test -e d/b; echo $?",
+        "rc=0\n0\n");
+    h.expect_out("n680.ln.multi_dir", "mkdir -p /tmp/n680_ln6/d; touch /tmp/n680_ln6/a /tmp/n680_ln6/b; cd /tmp/n680_ln6; ln a b d; echo rc=$?; test -e d/a; test -e d/b; echo $?",
+        "rc=0\n0\n");
+
+    h.expect_out("n680.umask.which", "which umask", "umask is a shell builtin\n");
+    h.expect_out("n680.umask.type", "type umask", "umask is a shell builtin\n");
+    h.expect_out("n680.umask.help_topic", "help umask | head -n 2",
+        "Usage: umask [-p] [-S] [mode]\nDisplay or set the file mode creation mask.\n");
+    h.expect_out("n680.umask.help_bytes", "umask --help | wc -c", "633\n");
+    h.expect_out("n680.umask.version", "umask --version", "umask (Novus OS nsh) 1.0\n");
+    h.expect_out("n680.umask.default", "umask", "0022\n");
+    h.expect_out("n680.umask.symbolic_default", "umask -S", "u=rwx,g=rx,o=rx\n");
+    h.expect_out("n680.umask.reusable_default", "umask -p", "umask 0022\n");
+    h.expect_out("n680.umask.set_077", "umask 077; umask; umask -S", "0077\nu=rwx,g=,o=\n");
+    h.expect_out("n680.umask.set_7777", "umask 7777; umask", "7777\n");
+    h.expect_out("n680.umask.symbolic_set", "umask 022; umask u=rwx,g=,o=; umask -S", "u=rwx,g=,o=\n");
+    h.expect_out("n680.umask.symbolic_minus", "umask 022; umask u-w; umask; umask -S", "0222\nu=rx,g=rx,o=rx\n");
+    h.expect_out("n680.umask.symbolic_plus", "umask 0777; umask u+r; umask", "0377\n");
+    h.expect_out("n680.umask.symbolic_go", "umask 022; umask go-rwx; umask", "0077\n");
+    h.expect_out("n680.umask.symbolic_multi", "umask 022; umask u=rw,g=,o=; umask", "0177\n");
+    h.expect_out("n680.umask.octal_out_of_range", "umask 999; echo rc=$?",
+        "umask: 999: octal number out of range\nrc=1\n");
+    h.expect_out("n680.umask.invalid_option", "umask -x; echo rc=$?",
+        "umask: -x: invalid option\numask: usage: umask [-p] [-S] [mode]\nrc=2\n");
+    h.expect_out("n680.umask.too_many", "umask 022 077; echo rc=$?",
+        "umask: too many arguments\numask: usage: umask [-p] [-S] [mode]\nrc=2\n");
+    h.expect_out("n680.umask.bad_symbolic", "umask u=q; echo rc=$?",
+        "umask: 'u=q': invalid symbolic mode\nrc=1\n");
+    h.expect_out("n680.umask.dashdash", "umask -- 077; umask", "0077\n");
+    h.expect_out("n680.umask.reset", "umask 022; umask", "0022\n");
 }

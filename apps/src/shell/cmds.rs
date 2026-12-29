@@ -74,6 +74,7 @@ use super::tty::cmd_tty;
 use super::users::cmd_users;
 use super::uptime::cmd_uptime;
 use super::who::cmd_who;
+use super::umask::cmd_umask;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -136,6 +137,86 @@ fn long_ambig_msg(prog: &str, tok: &[u8], key: &[u8], opts: &[&[u8]], out: &mut 
     puts(out, "\nTry '");
     puts(out, prog);
     puts(out, " --help' for more information.\n");
+}
+
+
+/* GNU getopt_long-style helper for the option tables below.  `tok` is the
+ * original `--...` argument; `table` pairs every long name (including hidden
+ * aliases, in GNU's order) with an id.  Empty keys match every entry, so
+ * `--=` and `--=x` report the same candidate list as coreutils.  Returns the
+ * id, the `=VALUE` part when present (raw bytes), and the canonical name. */
+fn long_opt_table<'a>(
+    prog: &str,
+    tok: &'a [u8],
+    table: &[(&'static [u8], u8)],
+    out: &mut dyn Sink,
+) -> Result<(u8, Option<&'a [u8]>, &'static [u8]), ()> {
+    let body = &tok[2..];
+    let eq_at = body.iter().position(|&c| c == b'=');
+    let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+    let mut exact: Option<usize> = None;
+    let mut hit: Option<usize> = None;
+    let mut nmatch = 0usize;
+    let mut ti = 0usize;
+    while ti < table.len() {
+        let name = table[ti].0;
+        if name.starts_with(key) {
+            if name.len() == key.len() {
+                exact = Some(ti);
+                nmatch = 1;
+                break;
+            }
+            if hit.is_none() {
+                hit = Some(ti);
+            }
+            nmatch += 1;
+        }
+        ti += 1;
+    }
+    if nmatch == 0 {
+        puts(out, prog);
+        puts(out, ": unrecognized option '");
+        putb(out, tok);
+        puts(out, "'\nTry '");
+        puts(out, prog);
+        puts(out, " --help' for more information.\n");
+        return Err(());
+    }
+    if nmatch > 1 {
+        puts(out, prog);
+        puts(out, ": option '");
+        putb(out, tok);
+        puts(out, "' is ambiguous; possibilities:");
+        let mut qi = 0usize;
+        while qi < table.len() {
+            if table[qi].0.starts_with(key) {
+                puts(out, " '--");
+                putb(out, table[qi].0);
+                puts(out, "'");
+            }
+            qi += 1;
+        }
+        puts(out, "\nTry '");
+        puts(out, prog);
+        puts(out, " --help' for more information.\n");
+        return Err(());
+    }
+    let (name, id) = table[exact.or(hit).unwrap()];
+    let val = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+    Ok((id, val, name))
+}
+
+fn unsupported_opt(prog: &str, long: bool, name: &[u8], out: &mut dyn Sink) -> i32 {
+    puts(out, prog);
+    puts(out, ": option '");
+    if long {
+        puts(out, "--");
+    } else {
+        puts(out, "-");
+    }
+    putb(out, name);
+    puts(out, "' is not supported in nsh\n");
+    1
 }
 
 /* Error-channel variants: on a normal sink these are identical to puts/putb/
@@ -4249,94 +4330,142 @@ fn remove_recursive(
     }
 }
 
+const RM_HELP: &str = r##"Usage: rm [OPTION]... [FILE]...
+Remove (unlink) the FILE(s).
+
+  -f, --force           ignore nonexistent files and arguments, never prompt
+  -i                    prompt before every removal
+  -I                    prompt once before removing more than three files, or
+                          when removing recursively; less intrusive than -i,
+                          while still giving protection against most mistakes
+      --interactive[=WHEN]  prompt according to WHEN: never, once (-I), or
+                          always (-i); without WHEN, prompt always
+      --one-file-system  when removing a hierarchy recursively, skip any
+                          directory that is on a file system different from
+                          that of the corresponding command line argument
+      --no-preserve-root  do not treat '/' specially
+      --preserve-root[=all]  do not remove '/' (default);
+                              with 'all', reject any command line argument
+                              on a separate device from its parent
+  -r, -R, --recursive   remove directories and their contents recursively
+  -d, --dir             remove empty directories
+  -v, --verbose         explain what is being done
+      --help     display this help and exit
+      --version  output version information and exit
+
+By default, rm does not remove directories.  Use the --recursive (-r or -R)
+option to remove each listed directory, too, along with all of its contents.
+
+To remove a file whose name starts with a '-', for example '-foo',
+use one of these commands:
+  rm -- -foo
+
+  rm ./-foo
+
+Note that if you use rm to remove a file, it might be possible to recover
+some of its contents, given sufficient expertise and/or time.  For greater
+assurance that the contents are truly unrecoverable, consider using shred.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/rm>
+or available locally via: info '(coreutils) rm invocation'
+"##;
+
 fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* GNU coreutils 8.32 rm option table.  The implemented set is the
+     * non-interactive one used by scripts: -f, -r/-R, -d, -v plus the common
+     * compatibility switches --one-file-system/--preserve-root.  Options that
+     * require asking the user (-i/-I/--interactive) or overriding the root
+     * failsafe refuse explicitly instead of deleting silently. */
+    const LONG: &[(&[u8], u8)] = &[
+        (b"force", 0), (b"interactive", 1), (b"one-file-system", 2),
+        (b"no-preserve-root", 3), (b"preserve-root", 4),
+        (b"-presume-input-tty", 5), (b"recursive", 6), (b"dir", 7),
+        (b"verbose", 8), (b"help", 9), (b"version", 10),
+    ];
     let mut recursive = false;
     let mut force = false;
-    /* `rm -d empty` / `rm -v gone` / `rm --dir` / `rm --verbose` used to be
-     * rejected as invalid or unrecognised options, so a clean-up script that
-     * asked for the GNU spelling got exit 1 and left the directory standing -
-     * and nobody could see what a batch removal had actually touched. Both
-     * switches are what coreutils documents: `-d` removes empty directories
-     * (the rmdir action), `-v` names each path it removes, on stdout. */
     let mut dir_ok = false;
     let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut pc = 0;
+    let mut pc = 0usize;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--recursive" {
-                recursive = true;
-                continue;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let (id, _val, name) = match long_opt_table("rm", a, LONG, out) {
+                Ok(v) => v,
+                Err(()) => return 1,
+            };
+            match id {
+                0 => force = true,
+                1 => return unsupported_opt("rm", true, name, out),
+                2 => {} /* single NovusFS namespace: no mount crossings */
+                3 => return unsupported_opt("rm", true, name, out),
+                4 | 5 => {} /* preserve-root default and Gnulib internal switch */
+                6 => recursive = true,
+                7 => dir_ok = true,
+                8 => verbose = true,
+                9 => { out.write(RM_HELP.as_bytes()); return 0; }
+                10 => { puts(out, "rm (Novus OS nsh) 1.0\n"); return 0; }
+                _ => return 1,
             }
-            if a == b"--force" {
-                force = true;
-                continue;
-            }
-            if a == b"--dir" {
-                dir_ok = true;
-                continue;
-            }
-            if a == b"--verbose" {
-                verbose = true;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                /* Every unanswered switch used to be dropped and the removal
-                 * went ahead anyway: `rm -i x` deleted without asking,
-                 * `rm -R d` (meant recursive) exited 0 having removed
-                 * nothing, and `rm --dry-run d` picked the 'r' out of the
-                 * word and really deleted the tree. Anything this shell does
-                 * not implement must abort the whole command. */
-                puts(out, "rm: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                return 1;
-            }
-            for &f in &a[1..] {
-                match f {
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut j = 1usize;
+            while j < a.len() {
+                match a[j] {
                     b'r' | b'R' => recursive = true,
                     b'f' => force = true,
                     b'd' => dir_ok = true,
                     b'v' => verbose = true,
-                    _ => {
+                    b'i' | b'I' => return unsupported_opt("rm", false, &a[j..j + 1], out),
+                    ch => {
                         puts(out, "rm: invalid option -- '");
-                        putc(out, f);
-                        puts(out, "'\n");
+                        putc(out, ch);
+                        puts(out, "'\nTry 'rm --help' for more information.\n");
                         return 1;
                     }
                 }
+                j += 1;
             }
-        } else if pc < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+        k += 1;
     }
-    /* A bare `rm` answered nothing: with no operand the loop below ran zero
-     * times and the command exited 0, so a script whose variable expanded
-     * empty believed it had deleted something. POSIX singles this case out:
-     * without -f it is an error, with -f it stays silent and successful. */
     if pc == 0 {
         if force {
             return 0;
         }
-        puts(out, "rm: missing operand\n");
+        puts(out, "rm: missing operand\nTry 'rm --help' for more information.\n");
         return 1;
     }
     let mut status = 0;
     for pi in 0..pc {
-        if paths[pi].is_empty() {
+        let disp = paths[pi];
+        if disp.is_empty() {
             if !force {
-                puts(out, "rm: cannot remove: : no such file or directory\n");
+                puts(out, "rm: cannot remove '': No such file or directory\n");
                 status = 1;
             }
             continue;
         }
         let mut abs = [0u8; PATH_MAX];
-        let n = shell.abs_path(paths[pi], &mut abs);
+        let n = shell.abs_path(disp, &mut abs);
         if n == 0 {
             if !force {
                 puts(out, "rm: path too long\n");
@@ -4345,77 +4474,61 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             continue;
         }
         let ap = to_str(&abs[..n]);
-        /* Preserve-root failsafe, as in GNU rm. `abs_path` folds "//" and
-         * "/." onto "/" and "." into the current directory, so a recursive
-         * removal would walk and unlink the whole tree - the root volume, or
-         * the caller's own directory - before anybody could stop it. Both the
-         * resolved path and the literal argument are checked: the literals are
-         * what GNU names in its refusal, and they are the only way to tell
-         * `rm -r .` apart from `rm -r $PWD`, which stays legal. */
         if recursive && ap == "/" {
-            puts(out, "rm: it is dangerous to operate recursively on '/'\n");
+            puts(out, "rm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe\n");
             status = 1;
             continue;
         }
-        if recursive && (paths[pi] == b"." || paths[pi] == b"..") {
-            puts(out, "rm: refusing to remove '.' or '..' directory: skipping ");
-            putb(out, paths[pi]);
-            putc(out, b'\n');
+        if recursive && (disp == b"." || disp == b"..") {
+            puts(out, "rm: refusing to remove '.' or '..' directory: skipping '");
+            putb(out, disp);
+            puts(out, "'\n");
             status = 1;
             continue;
         }
         match fs::stat(ap) {
             None => {
                 if !force {
-                    puts(out, "rm: cannot remove: ");
-                    putb(out, paths[pi]);
-                    puts(out, ": no such file or directory\n");
+                    puts(out, "rm: cannot remove '");
+                    putb(out, disp);
+                    puts(out, "': No such file or directory\n");
                     status = 1;
                 }
             }
             Some(st) if st.mode == fs::MODE_DIR && !recursive => {
                 if dir_ok {
-                    /* `-d` turns rm into rmdir for this operand: the kernel
-                     * unlink refuses a non-empty directory, so an empty one
-                     * goes and anything else is reported without touching the
-                     * contents. -f does not soften that (it only silences
-                     * "no such file"), same as coreutils. */
                     if fs::unlink(ap) {
                         if verbose {
                             puts(out, "removed directory '");
-                            putb(out, paths[pi]);
+                            putb(out, disp);
                             puts(out, "'\n");
                         }
                     } else {
                         puts(out, "rm: cannot remove '");
-                        putb(out, paths[pi]);
+                        putb(out, disp);
                         puts(out, "': Directory not empty\n");
                         status = 1;
                     }
                 } else {
-                    /* -f suppresses "no such file", not "this is a directory":
-                     * `rm -f /temp` used to exit 0 with no output while the
-                     * directory was still there, so a clean-up loop believed it
-                     * had removed everything it was pointed at. */
                     puts(out, "rm: cannot remove '");
-                    putb(out, paths[pi]);
-                    puts(out, "': is a directory (use -r)\n");
+                    putb(out, disp);
+                    puts(out, "': Is a directory\n");
                     status = 1;
                 }
             }
             _ => {
                 if recursive {
-                    remove_recursive("rm", shell, ap, paths[pi], out, &mut status, verbose);
+                    remove_recursive("rm", shell, ap, disp, out, &mut status, verbose);
                 } else if fs::unlink(ap) {
                     if verbose {
                         puts(out, "removed '");
-                        putb(out, paths[pi]);
+                        putb(out, disp);
                         puts(out, "'\n");
                     }
                 } else if !force {
-                    puts(out, "rm: cannot remove: ");
-                    putb(out, paths[pi]);
-                    putc(out, b'\n');
+                    puts(out, "rm: cannot remove '");
+                    putb(out, disp);
+                    puts(out, "': Operation not permitted\n");
                     status = 1;
                 }
             }
@@ -4863,64 +4976,162 @@ fn copy_recursive(prog: &str, shell: &Shell, src_ap: &str, src_path: &[u8], dst_
     }
 }
 
+const CP_HELP: &str = r##"Usage: cp [OPTION]... [-T] SOURCE DEST
+  or:  cp [OPTION]... SOURCE... DIRECTORY
+  or:  cp [OPTION]... -t DIRECTORY SOURCE...
+Copy SOURCE to DEST, or multiple SOURCE(s) to DIRECTORY.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --archive                same as -dR --preserve=all
+      --attributes-only        don't copy the file data, just the attributes
+      --backup[=CONTROL]       make a backup of each existing destination file
+  -b                           like --backup but does not accept an argument
+      --copy-contents          copy contents of special files when recursive
+  -d                           same as --no-dereference --preserve=links
+  -f, --force                  if an existing destination file cannot be
+                                 opened, remove it and try again (this option
+                                 is ignored when the -n option is also used)
+  -i, --interactive            prompt before overwrite (overrides a previous -n
+                                  option)
+  -H                           follow command-line symbolic links in SOURCE
+  -l, --link                   hard link files instead of copying
+  -L, --dereference            always follow symbolic links in SOURCE
+  -n, --no-clobber             do not overwrite an existing file (overrides
+                                 a previous -i option)
+  -P, --no-dereference         never follow symbolic links in SOURCE
+  -p                           same as --preserve=mode,ownership,timestamps
+      --preserve[=ATTR_LIST]   preserve the specified attributes (default:
+                                 mode,ownership,timestamps), if possible
+                                 additional attributes: context, links, xattr,
+                                 all
+      --no-preserve=ATTR_LIST  don't preserve the specified attributes
+      --parents                use full source file name under DIRECTORY
+  -R, -r, --recursive          copy directories recursively
+      --reflink[=WHEN]         control clone/CoW copies. See below
+      --remove-destination     remove each existing destination file before
+                                 attempting to open it (contrast with --force)
+      --sparse=WHEN            control creation of sparse files. See below
+      --strip-trailing-slashes  remove any trailing slashes from each SOURCE
+                                 argument
+  -s, --symbolic-link          make symbolic links instead of copying
+  -S, --suffix=SUFFIX          override the usual backup suffix
+  -t, --target-directory=DIRECTORY  copy all SOURCE arguments into DIRECTORY
+  -T, --no-target-directory    treat DEST as a normal file
+  -u, --update                 copy only when the SOURCE file is newer
+                                 than the destination file or when the
+                                 destination file is missing
+  -v, --verbose                explain what is being done
+  -x, --one-file-system        stay on this file system
+  -Z                           set SELinux security context of destination
+                                 file to default type
+      --context[=CTX]          like -Z, or if CTX is specified then set the
+                                 SELinux or SMACK security context to CTX
+      --help     display this help and exit
+      --version  output version information and exit
+
+By default, sparse SOURCE files are detected by a crude heuristic and the
+corresponding DEST file is made sparse as well.  That is the behavior
+selected by --sparse=auto.  Specify --sparse=always to create a sparse DEST
+file whenever the SOURCE file contains a long enough sequence of zero bytes.
+Use --sparse=never to inhibit creation of sparse files.
+
+When --reflink[=always] is specified, perform a lightweight copy, where the
+data blocks are copied only when modified.  If this is not possible the copy
+fails, or if --reflink=auto is specified, fall back to a standard copy.
+Use --reflink=never to ensure a standard copy is performed.
+
+The backup suffix is '~', unless set with --suffix or SIMPLE_BACKUP_SUFFIX.
+The version control method may be selected via the --backup option or through
+the VERSION_CONTROL environment variable.  Here are the values:
+
+  none, off       never make backups (even if --backup is given)
+  numbered, t     make numbered backups
+  existing, nil   numbered if numbered backups exist, simple otherwise
+  simple, never   always make simple backups
+
+As a special case, cp makes a backup of SOURCE when the force and backup
+options are given and SOURCE and DEST are the same name for an existing,
+regular file.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/cp>
+or available locally via: info '(coreutils) cp invocation'
+"##;
+
 fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* GNU coreutils 8.32 cp option table.  Implemented: -r/-R/-a, -n, -v,
+     * -f (overwrite is native), -t/--target-directory, and the no-op
+     * dereference/one-file-system switches (NovusFS has no symlinks or mount
+     * crossings).  Metadata/interactive/backup options refuse explicitly. */
+    const LONG: &[(&[u8], u8)] = &[
+        (b"archive", 0), (b"attributes-only", 1), (b"backup", 2),
+        (b"copy-contents", 3), (b"dereference", 4), (b"force", 5),
+        (b"interactive", 6), (b"link", 7), (b"no-clobber", 8),
+        (b"no-dereference", 9), (b"no-preserve", 10),
+        (b"no-target-directory", 11), (b"one-file-system", 12),
+        (b"parents", 13), (b"path", 14), (b"preserve", 15),
+        (b"recursive", 16), (b"remove-destination", 17), (b"sparse", 18),
+        (b"reflink", 19), (b"strip-trailing-slashes", 20), (b"suffix", 21),
+        (b"symbolic-link", 22), (b"target-directory", 23), (b"update", 24),
+        (b"verbose", 25), (b"context", 26), (b"help", 27), (b"version", 28),
+    ];
     let mut recursive = false;
     let mut noclobber = false;
     let mut verbose = false;
     let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut ac = 0;
+    let mut ac = 0usize;
     let mut opts_done = false;
     let mut k = 1usize;
     while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--recursive" || a == b"--no-clobber" || a == b"--verbose" {
-                match a[2] {
-                    b'r' => recursive = true,
-                    b'n' => noclobber = true,
-                    _ => verbose = true,
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let (id, val, name) = match long_opt_table("cp", a, LONG, out) {
+                Ok(v) => v,
+                Err(()) => return 1,
+            };
+            match id {
+                0 | 16 => recursive = true,
+                4 | 5 | 9 | 12 | 20 | 26 => {}
+                8 => noclobber = true,
+                25 => verbose = true,
+                23 => {
+                    let td: &[u8];
+                    if let Some(v) = val {
+                        td = v;
+                    } else if k + 1 < cmd.argc {
+                        k += 1;
+                        td = cmd.argv[k];
+                    } else {
+                        puts(out, "cp: option '--target-directory' requires an argument\nTry 'cp --help' for more information.\n");
+                        return 1;
+                    }
+                    target_dir = Some(td);
                 }
-                k += 1;
-                continue;
+                27 => { out.write(CP_HELP.as_bytes()); return 0; }
+                28 => { puts(out, "cp (Novus OS nsh) 1.0\n"); return 0; }
+                _ => return unsupported_opt("cp", true, name, out),
             }
-            if a == b"--target-directory" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "cp: option '--target-directory' requires an argument\nTry 'cp --help' for more information.\n");
-                    return 1;
-                }
-                k += 1;
-                target_dir = Some(cmd.argv[k]);
-                k += 1;
-                continue;
-            }
-            if a.starts_with(b"--target-directory=") {
-                target_dir = Some(&a[b"--target-directory=".len()..]);
-                k += 1;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                puts(out, "cp: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                return 1;
-            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
             let mut ci = 1usize;
             while ci < a.len() {
                 let f = a[ci];
                 ci += 1;
                 match f {
-                    /* Only the bundled forms were understood before, and an
-                     * unrecognised one became a source operand: `cp -rf a b`
-                     * asked to copy a file called "-rf" and then refused with
-                     * "target 'b' is not a directory", so the backup it was
-                     * supposed to make silently never happened. */
-                    b'r' | b'R' => recursive = true,
+                    b'r' | b'R' | b'a' => recursive = true,
                     b'n' => noclobber = true,
                     b'v' => verbose = true,
-                    b'f' => {} /* cp already replaces the target; accepted */
+                    b'f' => {}
+                    b'L' | b'H' | b'P' | b'x' | b'd' => {}
                     b't' => {
                         let val: &[u8];
                         if ci < a.len() {
@@ -4935,15 +5146,21 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         }
                         target_dir = Some(val);
                     }
+                    b'i' | b'T' | b'p' | b's' | b'l' | b'u' | b'b' | b'S' | b'm' | b'Z' => {
+                        return unsupported_opt("cp", false, &a[ci - 1..ci], out);
+                    }
                     _ => {
                         puts(out, "cp: invalid option -- '");
                         putc(out, f);
-                        puts(out, "'\n");
+                        puts(out, "'\nTry 'cp --help' for more information.\n");
                         return 1;
                     }
                 }
             }
-        } else if ac < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if ac < MAX_ARGS {
             args[ac] = a;
             ac += 1;
         }
@@ -4981,9 +5198,6 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let copts = CopyOpts { noclobber, verbose };
     if ac < 2 {
-        /* One operand names a source that has nowhere to go; GNU says so and
-         * repeats it, so the message tells the reader which file was left
-         * out instead of a bare "missing operand". */
         if ac == 0 {
             puts(out, "cp: missing file operand\n");
         } else {
@@ -4991,11 +5205,12 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             putb(out, args[0]);
             puts(out, "'\n");
         }
+        puts(out, "Try 'cp --help' for more information.\n");
         return 1;
     }
     let dest = args[ac - 1];
     if dest.is_empty() {
-        puts(out, "cp: cannot create: \n");
+        puts(out, "cp: cannot create regular file '': No such file or directory\n");
         return 1;
     }
     let mut dabs = [0u8; PATH_MAX];
@@ -5003,10 +5218,6 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
         .map(|s| s.mode == fs::MODE_DIR)
         .unwrap_or(false);
-    /* With several sources the destination has to be a directory. Against a
-     * plain file every copy would land on the same name, so the last source
-     * wins and the earlier ones are silently lost - the VFS create replaces
-     * the directory entry, it does not refuse an existing target. */
     if ac > 2 && !dest_is_dir {
         puts(out, "cp: target '");
         putb(out, dest);
@@ -5015,27 +5226,37 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     let mut status = 0;
     for k in 0..ac - 1 {
-        if args[k].is_empty() {
-            puts(out, "cp: cannot open for read: \n");
+        let disp = args[k];
+        if disp.is_empty() {
+            puts(out, "cp: cannot stat '': No such file or directory\n");
             status = 1;
             continue;
         }
         let mut sabs = [0u8; PATH_MAX];
-        let sn = shell.abs_path(args[k], &mut sabs);
+        let sn = shell.abs_path(disp, &mut sabs);
         let sap = to_str(&sabs[..sn]);
+        let sstat = fs::stat(sap);
+        if sstat.is_none() {
+            puts(out, "cp: cannot stat '");
+            putb(out, disp);
+            puts(out, "': No such file or directory\n");
+            status = 1;
+            continue;
+        }
+        let src_is_dir = sstat.map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
+        if src_is_dir && !recursive {
+            puts(out, "cp: -r not specified; omitting directory '");
+            putb(out, disp);
+            puts(out, "'\n");
+            status = 1;
+            continue;
+        }
         let mut cdst = [0u8; PATH_MAX];
         let mut cdst_abs = [0u8; PATH_MAX];
         let dap_str;
         let dpath;
-        // If the destination is an existing directory, copy into it.
         if dest_is_dir {
-            let nm = match fs::stat(sap) {
-                Some(_) => {
-                    // derive name from source, ignoring trailing slashes
-                    source_leaf(args[k])
-                }
-                None => &[][..],
-            };
+            let nm = source_leaf(disp);
             let cdn = join_path(dest, nm, &mut cdst);
             let cn = shell.abs_path(&cdst[..cdn], &mut cdst_abs);
             dap_str = to_str(&cdst_abs[..cn]);
@@ -5045,38 +5266,18 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             dpath = dest;
         }
         if recursive {
-            /* "cp -r /s /s/2" walks the source while writing the copy into a
-             * directory the walk itself is filling: the listing grows under
-             * the cursor and the copy descends /s/2/2/2/... until the path
-             * overflows, spraying a 250-character "cannot create directory"
-             * and leaving that garbage tree on the volume. GNU cp refuses the
-             * shape up front, and so do we: the destination is the source or
-             * lives inside it, so no copy can ever be complete. */
-            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
             if src_is_dir && path_within(dap_str, sap) {
                 puts(out, "cp: cannot copy a directory, '");
-                putb(out, args[k]);
+                putb(out, disp);
                 puts(out, "', into itself, '");
                 putb(out, dpath);
                 puts(out, "'\n");
                 status = 1;
                 continue;
             }
-            copy_recursive("cp", shell, sap, args[k], dap_str, dpath, copts, out, &mut status);
+            copy_recursive("cp", shell, sap, disp, dap_str, dpath, copts, out, &mut status);
         } else {
-            /* `cp dir file` used to run the directory through copy_file: the
-             * open succeeds, every read fails, an empty destination is
-             * created, then deleted again and the user is told "write failed".
-             * Say what is actually wrong instead, the way GNU cp does. */
-            let src_is_dir = fs::stat(sap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
-            if src_is_dir {
-                puts(out, "cp: -r not specified; omitting directory '");
-                putb(out, args[k]);
-                puts(out, "'\n");
-                status = 1;
-                continue;
-            }
-            copy_file("cp", shell, sap, dap_str, args[k], dpath, copts, out, &mut status);
+            copy_file("cp", shell, sap, dap_str, disp, dpath, copts, out, &mut status);
         }
     }
     status
@@ -5121,35 +5322,144 @@ fn move_by_copy(shell: &Shell, src_ap: &str, src_disp: &[u8], dst_ap: &str, out:
     true
 }
 
+const LN_HELP: &str = r##"Usage: ln [OPTION]... [-T] TARGET LINK_NAME
+  or:  ln [OPTION]... TARGET
+  or:  ln [OPTION]... TARGET... DIRECTORY
+  or:  ln [OPTION]... -t DIRECTORY TARGET...
+In the 1st form, create a link to TARGET with the name LINK_NAME.
+In the 2nd form, create a link to TARGET in the current directory.
+In the 3rd and 4th forms, create links to each TARGET in DIRECTORY.
+Create hard links by default, symbolic links with --symbolic.
+By default, each destination (name of new link) should not already exist.
+When creating hard links, each TARGET must exist.  Symbolic links
+can hold arbitrary text; if later resolved, a relative link is
+interpreted in relation to its parent directory.
+
+Mandatory arguments to long options are mandatory for short options too.
+      --backup[=CONTROL]      make a backup of each existing destination file
+  -b                          like --backup but does not accept an argument
+  -d, -F, --directory         allow the superuser to attempt to hard link
+                                directories (note: will probably fail due to
+                                system restrictions, even for the superuser)
+  -f, --force                 remove existing destination files
+  -i, --interactive           prompt whether to remove destinations
+  -L, --logical               dereference TARGETs that are symbolic links
+  -n, --no-dereference        treat LINK_NAME as a normal file if
+                                it is a symbolic link to a directory
+  -P, --physical              make hard links directly to symbolic links
+  -r, --relative              create symbolic links relative to link location
+  -s, --symbolic              make symbolic links instead of hard links
+  -S, --suffix=SUFFIX         override the usual backup suffix
+  -t, --target-directory=DIRECTORY  specify the DIRECTORY in which to create
+                                the links
+  -T, --no-target-directory   treat LINK_NAME as a normal file always
+  -v, --verbose               print name of each linked file
+      --help     display this help and exit
+      --version  output version information and exit
+
+The backup suffix is '~', unless set with --suffix or SIMPLE_BACKUP_SUFFIX.
+The version control method may be selected via the --backup option or through
+the VERSION_CONTROL environment variable.  Here are the values:
+
+  none, off       never make backups (even if --backup is given)
+  numbered, t     make numbered backups
+  existing, nil   numbered if numbered backups exist, simple otherwise
+  simple, never   always make simple backups
+
+Using -s ignores -L and -P.  Otherwise, the last option specified controls
+behavior when a TARGET is a symbolic link, defaulting to -P.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/ln>
+or available locally via: info '(coreutils) ln invocation'
+"##;
+
 fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    /* GNU coreutils 8.32 ln option table.  NovusFS1 has hard links but no
+     * symbolic links, so -s/-r/--symbolic/--relative refuse explicitly;
+     * metadata/backup switches likewise.  Implemented: -f, -v, -n (no
+     * symlinks to dereference), -d/-F/-L/-P (compat no-ops), -T, -t and
+     * multiple TARGET... DIRECTORY forms. */
+    const LONG: &[(&[u8], u8)] = &[
+        (b"backup", 0), (b"directory", 1), (b"no-dereference", 2),
+        (b"no-target-directory", 3), (b"force", 4), (b"interactive", 5),
+        (b"suffix", 6), (b"target-directory", 7), (b"logical", 8),
+        (b"physical", 9), (b"relative", 10), (b"symbolic", 11),
+        (b"verbose", 12), (b"help", 13), (b"version", 14),
+    ];
     let mut force = false;
     let mut verbose = false;
+    let mut no_target_dir = false;
+    let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut ac = 0;
+    let mut ac = 0usize;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--force" {
-                force = true;
-                continue;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let (id, val, name) = match long_opt_table("ln", a, LONG, out) {
+                Ok(v) => v,
+                Err(()) => return 1,
+            };
+            match id {
+                1 | 2 | 8 | 9 => {}
+                3 => no_target_dir = true,
+                4 => force = true,
+                7 => {
+                    let td: &[u8];
+                    if let Some(v) = val {
+                        td = v;
+                    } else if k + 1 < cmd.argc {
+                        k += 1;
+                        td = cmd.argv[k];
+                    } else {
+                        puts(out, "ln: option '--target-directory' requires an argument\nTry 'ln --help' for more information.\n");
+                        return 1;
+                    }
+                    target_dir = Some(td);
+                }
+                12 => verbose = true,
+                13 => { out.write(LN_HELP.as_bytes()); return 0; }
+                14 => { puts(out, "ln (Novus OS nsh) 1.0\n"); return 0; }
+                _ => return unsupported_opt("ln", true, name, out),
             }
-            if a == b"--verbose" {
-                verbose = true;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                puts(out, "ln: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                return 1;
-            }
-            for &f in &a[1..] {
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut ci = 1usize;
+            while ci < a.len() {
+                let f = a[ci];
+                ci += 1;
                 match f {
                     b'f' => force = true,
                     b'v' => verbose = true,
+                    b'n' | b'd' | b'F' | b'L' | b'P' => {}
+                    b'T' => no_target_dir = true,
+                    b't' => {
+                        let val: &[u8];
+                        if ci < a.len() {
+                            val = &a[ci..];
+                            ci = a.len();
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            val = cmd.argv[k];
+                        } else {
+                            puts(out, "ln: option requires an argument -- 't'\nTry 'ln --help' for more information.\n");
+                            return 1;
+                        }
+                        target_dir = Some(val);
+                    }
+                    b's' | b'r' | b'i' | b'b' | b'S' => {
+                        return unsupported_opt("ln", false, &a[ci - 1..ci], out);
+                    }
                     _ => {
                         puts(out, "ln: invalid option -- '");
                         putc(out, f);
@@ -5158,156 +5468,314 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     }
                 }
             }
-        } else if ac < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if ac < MAX_ARGS {
             args[ac] = a;
             ac += 1;
         }
+        k += 1;
     }
-    let mut single_disp = [0u8; PATH_MAX];
-    let (src, dst): (&[u8], &[u8]) = if ac == 2 {
-        (args[0], args[1])
-    } else if ac == 1 && !args[0].is_empty() {
-        /* GNU ln with one operand links it into the current directory under
-         * the same leaf name; the diagnostic names the link as `./leaf`. */
-        let leaf = source_leaf(args[0]);
-        if leaf.is_empty() || leaf.len() + 2 > PATH_MAX {
-            puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
-            return 2;
+    if no_target_dir && target_dir.is_some() {
+        puts(out, "ln: --target-directory and --no-target-directory are mutually exclusive\n");
+        return 1;
+    }
+    if ac == 0 && target_dir.is_none() {
+        puts(out, "ln: missing file operand\nTry 'ln --help' for more information.\n");
+        return 1;
+    }
+    if target_dir.is_some() && ac == 0 {
+        puts(out, "ln: missing file operand\nTry 'ln --help' for more information.\n");
+        return 1;
+    }
+    if no_target_dir {
+        if ac == 1 {
+            puts(out, "ln: missing destination file operand after '");
+            putb(out, args[0]);
+            puts(out, "'\nTry 'ln --help' for more information.\n");
+            return 1;
         }
-        single_disp[0] = b'.';
-        single_disp[1] = b'/';
-        single_disp[2..2 + leaf.len()].copy_from_slice(leaf);
-        (args[0], &single_disp[..2 + leaf.len()])
-    } else {
-        puts(out, "usage: ln <file> <new-name> (NovusFS hard link)\n");
-        return 2;
-    };
-    if src.is_empty() || dst.is_empty() {
-        puts(out, "ln: error\n");
-        return 1;
+        if ac > 2 {
+            puts(out, "ln: extra operand '");
+            putb(out, args[2]);
+            puts(out, "'\nTry 'ln --help' for more information.\n");
+            return 1;
+        }
     }
-    let mut from = [0u8; PATH_MAX];
-    let f = shell.abs_path(src, &mut from);
-    let src_ap = to_str(&from[..f]);
-    /* A missing target is diagnosed before the destination is touched, the
-     * way GNU ln reports `failed to access 'src'` instead of a generic
-     * syscall name. */
-    if fs::stat(src_ap).is_none() {
-        puts(out, "ln: failed to access '");
-        putb(out, src);
-        puts(out, "': No such file or directory\n");
-        return 1;
-    }
-    let mut dabs = [0u8; PATH_MAX];
-    let dn = shell.abs_path(dst, &mut dabs);
-    let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
-        .map(|s| s.mode == fs::MODE_DIR)
-        .unwrap_or(false);
-    /* Two destination buffers: `to` is what fs::link gets (resolved), while
-     * `tdisp` keeps the operand spelling GNU -v prints (`d/a` for `ln a d`). */
-    let mut to = [0u8; PATH_MAX];
-    let mut tdisp = [0u8; PATH_MAX];
-    let (tn, tdlen) = if dest_is_dir {
-        let leaf = source_leaf(src);
-        let n = join_path(&dabs[..dn], leaf, &mut to);
-        let dl = join_path(dst, leaf, &mut tdisp);
-        (n, dl)
+    let mut single_buf = [0u8; PATH_MAX];
+    let mut single_len = 0usize;
+    let mut dir_target: Option<&[u8]> = target_dir;
+    let mut literal_dst: Option<&[u8]> = None;
+    let nsrc: usize;
+    if dir_target.is_none() {
+        if no_target_dir {
+            nsrc = 1;
+            literal_dst = Some(args[1]);
+        } else if ac == 1 {
+            let leaf = source_leaf(args[0]);
+            if leaf.is_empty() || leaf.len() + 2 > PATH_MAX {
+                puts(out, "ln: missing file operand\nTry 'ln --help' for more information.\n");
+                return 1;
+            }
+            single_buf[0] = b'.';
+            single_buf[1] = b'/';
+            single_buf[2..2 + leaf.len()].copy_from_slice(leaf);
+            single_len = 2 + leaf.len();
+            nsrc = 1;
+        } else if ac == 2 {
+            let mut dabs = [0u8; PATH_MAX];
+            let dn = shell.abs_path(args[1], &mut dabs);
+            let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
+                .map(|s| s.mode == fs::MODE_DIR)
+                .unwrap_or(false);
+            if dest_is_dir {
+                dir_target = Some(args[1]);
+                nsrc = 1;
+            } else {
+                literal_dst = Some(args[1]);
+                nsrc = 1;
+            }
+        } else {
+            let last = args[ac - 1];
+            let mut dabs = [0u8; PATH_MAX];
+            let dn = shell.abs_path(last, &mut dabs);
+            let dest_is_dir = fs::stat(to_str(&dabs[..dn]))
+                .map(|s| s.mode == fs::MODE_DIR)
+                .unwrap_or(false);
+            if !dest_is_dir {
+                puts(out, "ln: target '");
+                putb(out, last);
+                puts(out, "': No such file or directory\n");
+                return 1;
+            }
+            dir_target = Some(last);
+            nsrc = ac - 1;
+        }
     } else {
-        to[..dn].copy_from_slice(&dabs[..dn]);
-        let dl = dst.len().min(PATH_MAX);
-        tdisp[..dl].copy_from_slice(&dst[..dl]);
-        (dn, dl)
-    };
-    let dst_ap = to_str(&to[..tn]);
-    if fs::stat(dst_ap).is_some() {
-        if !force {
+        nsrc = ac;
+    }
+    if let Some(td) = dir_target {
+        let mut tabs = [0u8; PATH_MAX];
+        let tn = shell.abs_path(td, &mut tabs);
+        let tap = to_str(&tabs[..tn]);
+        match fs::stat(tap) {
+            Some(st) if st.mode == fs::MODE_DIR => {}
+            Some(_) => {
+                puts(out, "ln: target '");
+                putb(out, td);
+                puts(out, "': No such file or directory\n");
+                return 1;
+            }
+            None => {
+                puts(out, "ln: failed to access '");
+                putb(out, td);
+                puts(out, "': No such file or directory\n");
+                return 1;
+            }
+        }
+    }
+    let mut status = 0;
+    let mut si = 0usize;
+    while si < nsrc {
+        let src = args[si];
+        if src.is_empty() {
+            puts(out, "ln: failed to access '': No such file or directory\n");
+            status = 1;
+            si += 1;
+            continue;
+        }
+        let mut to = [0u8; PATH_MAX];
+        let mut tdisp = [0u8; PATH_MAX];
+        let (tn, tdlen) = if let Some(td) = dir_target {
+            let leaf = source_leaf(src);
+            let mut dabs = [0u8; PATH_MAX];
+            let dn = shell.abs_path(td, &mut dabs);
+            let n = join_path(&dabs[..dn], leaf, &mut to);
+            let dl = join_path(td, leaf, &mut tdisp);
+            (n, dl)
+        } else if single_len != 0 {
+            let d: &[u8] = &single_buf[..single_len];
+            let dn = shell.abs_path(d, &mut to);
+            let dl = d.len().min(PATH_MAX);
+            tdisp[..dl].copy_from_slice(&d[..dl]);
+            (dn, dl)
+        } else {
+            let d = literal_dst.unwrap_or(b"");
+            if d.is_empty() {
+                puts(out, "ln: failed to create hard link '' => '");
+                putb(out, src);
+                puts(out, "': No such file or directory\n");
+                status = 1;
+                si += 1;
+                continue;
+            }
+            let dn = shell.abs_path(d, &mut to);
+            let dl = d.len().min(PATH_MAX);
+            tdisp[..dl].copy_from_slice(&d[..dl]);
+            (dn, dl)
+        };
+        let mut from = [0u8; PATH_MAX];
+        let f = shell.abs_path(src, &mut from);
+        let src_ap = to_str(&from[..f]);
+        if fs::stat(src_ap).is_none() {
+            puts(out, "ln: failed to access '");
+            putb(out, src);
+            puts(out, "': No such file or directory\n");
+            status = 1;
+            si += 1;
+            continue;
+        }
+        let dst_ap = to_str(&to[..tn]);
+        if fs::stat(dst_ap).is_some() {
+            if !force {
+                puts(out, "ln: failed to create hard link '");
+                putb(out, &tdisp[..tdlen]);
+                puts(out, "': File exists\n");
+                status = 1;
+                si += 1;
+                continue;
+            }
+            if dst_ap == src_ap {
+                puts(out, "ln: '");
+                putb(out, src);
+                puts(out, "' and '");
+                putb(out, &tdisp[..tdlen]);
+                puts(out, "' are the same file\n");
+                status = 1;
+                si += 1;
+                continue;
+            }
+            let _ = fs::unlink(dst_ap);
+        }
+        let rc = fs::link(src_ap, dst_ap);
+        if rc == 0 {
+            if verbose {
+                putc(out, b'\'');
+                putb(out, &tdisp[..tdlen]);
+                puts(out, "' => '");
+                putb(out, src);
+                puts(out, "'\n");
+            }
+        } else {
             puts(out, "ln: failed to create hard link '");
             putb(out, &tdisp[..tdlen]);
-            puts(out, "': File exists\n");
-            return 1;
+            puts(out, "': ");
+            puts(out, sys::svc_error_name(rc));
+            putc(out, b'\n');
+            status = 1;
         }
-        if dst_ap == src_ap {
-            puts(out, "ln: '");
-            putb(out, src);
-            puts(out, "' and '");
-            putb(out, &tdisp[..tdlen]);
-            puts(out, "' are the same file\n");
-            return 1;
-        }
-        let _ = fs::unlink(dst_ap);
+        si += 1;
     }
-    let rc = fs::link(src_ap, dst_ap);
-    if rc == 0 {
-        if verbose {
-            putc(out, b'\'');
-            putb(out, &tdisp[..tdlen]);
-            puts(out, "' => '");
-            putb(out, src);
-            puts(out, "'\n");
-        }
-        return 0;
-    }
-    puts(out, "ln: ");
-    puts(out, sys::svc_error_name(rc));
-    putc(out, b'\n');
-    1
+    status
 }
 
+const MV_HELP: &str = r##"Usage: mv [OPTION]... [-T] SOURCE DEST
+  or:  mv [OPTION]... SOURCE... DIRECTORY
+  or:  mv [OPTION]... -t DIRECTORY SOURCE...
+Rename SOURCE to DEST, or move SOURCE(s) to DIRECTORY.
+
+Mandatory arguments to long options are mandatory for short options too.
+      --backup[=CONTROL]       make a backup of each existing destination file
+  -b                           like --backup but does not accept an argument
+  -f, --force                  do not prompt before overwriting
+  -i, --interactive            prompt before overwrite
+  -n, --no-clobber             do not overwrite an existing file
+If you specify more than one of -i, -f, -n, only the final one takes effect.
+      --strip-trailing-slashes  remove any trailing slashes from each SOURCE
+                                 argument
+  -S, --suffix=SUFFIX          override the usual backup suffix
+  -t, --target-directory=DIRECTORY  move all SOURCE arguments into DIRECTORY
+  -T, --no-target-directory    treat DEST as a normal file
+  -u, --update                 move only when the SOURCE file is newer
+                                 than the destination file or when the
+                                 destination file is missing
+  -v, --verbose                explain what is being done
+  -Z, --context                set SELinux security context of destination
+                                 file to default type
+      --help     display this help and exit
+      --version  output version information and exit
+
+The backup suffix is '~', unless set with --suffix or SIMPLE_BACKUP_SUFFIX.
+The version control method may be selected via the --backup option or through
+the VERSION_CONTROL environment variable.  Here are the values:
+
+  none, off       never make backups (even if --backup is given)
+  numbered, t     make numbered backups
+  existing, nil   numbered if numbered backups exist, simple otherwise
+  simple, never   always make simple backups
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/mv>
+or available locally via: info '(coreutils) mv invocation'
+"##;
+
 fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* Options were never parsed here: every argument was an operand, so
-     * `mv -f a b` counted "-f" as the source and the last name as the
-     * destination of a two-source move, then failed with "target 'b' is not
-     * a directory" - a move that should have been trivial. */
+    /* GNU coreutils 8.32 mv option table.  Implemented: -f (rename replaces
+     * natively), -n, -v, -t/--target-directory, --strip-trailing-slashes and
+     * --context (compat).  Interactive/backup/update involve prompting or
+     * metadata this shell lacks, so they refuse explicitly. */
+    const LONG: &[(&[u8], u8)] = &[
+        (b"backup", 0), (b"context", 1), (b"force", 2), (b"interactive", 3),
+        (b"no-clobber", 4), (b"no-target-directory", 5),
+        (b"strip-trailing-slashes", 6), (b"suffix", 7),
+        (b"target-directory", 8), (b"update", 9), (b"verbose", 10),
+        (b"help", 11), (b"version", 12),
+    ];
     let mut noclobber = false;
     let mut verbose = false;
     let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut ac = 0;
+    let mut ac = 0usize;
     let mut opts_done = false;
     let mut k = 1usize;
     while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--force" || a == b"--no-clobber" || a == b"--verbose" {
-                match a[2] {
-                    b'n' => noclobber = true,
-                    b'v' => verbose = true,
-                    _ => {}
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let (id, val, name) = match long_opt_table("mv", a, LONG, out) {
+                Ok(v) => v,
+                Err(()) => return 1,
+            };
+            match id {
+                1 | 2 | 6 => {}
+                4 => noclobber = true,
+                10 => verbose = true,
+                8 => {
+                    let td: &[u8];
+                    if let Some(v) = val {
+                        td = v;
+                    } else if k + 1 < cmd.argc {
+                        k += 1;
+                        td = cmd.argv[k];
+                    } else {
+                        puts(out, "mv: option '--target-directory' requires an argument\nTry 'mv --help' for more information.\n");
+                        return 1;
+                    }
+                    target_dir = Some(td);
                 }
-                k += 1;
-                continue;
+                11 => { out.write(MV_HELP.as_bytes()); return 0; }
+                12 => { puts(out, "mv (Novus OS nsh) 1.0\n"); return 0; }
+                _ => return unsupported_opt("mv", true, name, out),
             }
-            if a == b"--target-directory" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "mv: option '--target-directory' requires an argument\nTry 'mv --help' for more information.\n");
-                    return 1;
-                }
-                k += 1;
-                target_dir = Some(cmd.argv[k]);
-                k += 1;
-                continue;
-            }
-            if a.starts_with(b"--target-directory=") {
-                target_dir = Some(&a[b"--target-directory=".len()..]);
-                k += 1;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                puts(out, "mv: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                return 1;
-            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
             let mut ci = 1usize;
             while ci < a.len() {
                 let f = a[ci];
                 ci += 1;
                 match f {
-                    b'f' => {} /* rename already replaces the target */
+                    b'f' => {}
                     b'n' => noclobber = true,
                     b'v' => verbose = true,
+                    b'Z' => {}
                     b't' => {
                         let val: &[u8];
                         if ci < a.len() {
@@ -5322,18 +5790,21 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         }
                         target_dir = Some(val);
                     }
+                    b'i' | b'T' | b'b' | b'S' | b'u' => {
+                        return unsupported_opt("mv", false, &a[ci - 1..ci], out);
+                    }
                     _ => {
-                        /* -i cannot be honoured: there is no interactive
-                         * prompt, so accepting it would quietly do the
-                         * opposite of what was asked. */
                         puts(out, "mv: invalid option -- '");
                         putc(out, f);
-                        puts(out, "'\n");
+                        puts(out, "'\nTry 'mv --help' for more information.\n");
                         return 1;
                     }
                 }
             }
-        } else if ac < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if ac < MAX_ARGS {
             args[ac] = a;
             ac += 1;
         }
@@ -5370,9 +5841,6 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         ac += 1;
     }
     if ac < 2 {
-        /* Zero operands never reached a rename and returned 1 with a message
-         * that did not say which operand was missing; a single operand has a
-         * source but no target, which GNU spells out. */
         if ac == 0 {
             puts(out, "mv: missing file operand\n");
         } else {
@@ -5380,21 +5848,20 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             putb(out, args[0]);
             puts(out, "'\n");
         }
+        puts(out, "Try 'mv --help' for more information.\n");
         return 1;
     }
     let dest = args[ac - 1];
     if dest.is_empty() {
-        puts(out, "mv: cannot move '': no such file or directory\n");
+        puts(out, "mv: cannot move '");
+        putb(out, args[0]);
+        puts(out, "' to '': No such file or directory\n");
         return 1;
     }
     let mut dabs = [0u8; PATH_MAX];
     let dn = shell.abs_path(dest, &mut dabs);
     let dap = to_str(&dabs[..dn]);
     let dest_is_dir = fs::stat(dap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
-    /* Several sources need a directory target. Against a plain file this loop
-     * renames every source onto the same name: the first one is replaced by
-     * the second (rename overwrites), so the command "succeeds" while quietly
-     * destroying the first file. */
     if ac > 2 && !dest_is_dir {
         puts(out, "mv: target '");
         putb(out, dest);
@@ -5405,7 +5872,7 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     for k in 0..ac - 1 {
         let src = args[k];
         if src.is_empty() {
-            puts(out, "mv: cannot move '': no such file or directory\n");
+            puts(out, "mv: cannot stat '': No such file or directory\n");
             status = 1;
             continue;
         }
@@ -5419,22 +5886,14 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             status = 1;
             continue;
         }
-        // Resolve the target path (into an existing directory, or the literal
-        // destination) into a stack buffer so we need no allocation.
         let mut tbuf = [0u8; PATH_MAX];
         let mut tdisp = [0u8; PATH_MAX];
         let tn = if dest_is_dir {
-            /* `dabs` is the destination directory normalized to an absolute
-             * path; joining the bare relative name onto `dest` (the old
-             * code) left the rename target relative, so `cd /w; mv a dst`
-             * asked the VFS to rename to the nonexistent `dst/a`. */
             join_path(&dabs[..dn], source_leaf(src), &mut tbuf)
         } else {
             shell.abs_path(dest, &mut tbuf)
         };
         let tdlen = if dest_is_dir {
-            /* The display spelling follows the operand (`mv -v a d1` shows
-             * `d1/a`, not the resolved absolute path). */
             join_path(dest, source_leaf(src), &mut tdisp)
         } else {
             let l = dest.len().min(PATH_MAX);
@@ -5442,9 +5901,6 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             l
         };
         let target = to_str(&tbuf[..tn]);
-        /* -n: an existing target is left untouched and succeeds, but a
-         * missing source is still diagnosed (the source stat below decides
-         * whether to skip; otherwise the rename error path reports it). */
         if noclobber && fs::stat(target).is_some() && fs::stat(sap).is_some() {
             continue;
         }
@@ -5459,8 +5915,6 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             continue;
         }
-        /* Both of these mean "the rename syscall cannot do it, the move can
-         * still happen": different mounts, or a back end without rename. */
         if rc == sys::SVC_EXDEV || rc == sys::SVC_ENOTSUP {
             if !move_by_copy(shell, sap, src, target, out) {
                 status = 1;
@@ -15979,6 +16433,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("users", cmd_users),
     ("uptime", cmd_uptime),
     ("who", cmd_who),
+    ("umask", cmd_umask),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

@@ -63,6 +63,7 @@ mod tty;
 mod users;
 mod uptime;
 mod who;
+mod umask;
 mod numfmt;
 mod unexpand;
 mod paste;
@@ -544,6 +545,8 @@ pub struct Shell {
     /// `set -u`: expanding an unset parameter (or reading one in arithmetic)
     /// refuses the current statement with `nsh: NAME: unbound variable`.
     pub opt_u: bool,
+    /// File-creation mode mask shown and updated by the `umask` builtin.
+    pub umask: u16,
     /// True while running a statement whose failure is exempt from `-e`
     /// (anything followed by `&&` or `||`). `eval` inherits it so `-e` stays
     /// quiet inside an exempt compound command.
@@ -615,6 +618,7 @@ impl Shell {
             opt_x: false,
             opt_pipefail: false,
             opt_u: false,
+            umask: 0o022,
             e_suppress: false,
             trace_depth: 0,
             trace_buf: [0u8; TRACE_MAX],
