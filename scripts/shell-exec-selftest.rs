@@ -1496,6 +1496,7 @@ fn main() {
     test_shell_posix_682_dirstack_and_diag(&mut h);
     test_shell_posix_683_diag_and_let(&mut h);
     test_shell_posix_684_diag_printf_times(&mut h);
+    test_shell_posix_685_diag_echo_printf_umask_hash(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2828,7 +2829,7 @@ fn test_shell_syntax(h: &mut Harness) {
     h.sh = Shell::new(0);
     h.expect_out("unalias.missing", "unalias nope", "unalias: nope: not found\n");
     h.expect_rc("unalias.missing.rc", "unalias nope", 1);
-    h.expect("unalias.usage", "unalias", 2, "unalias: usage: unalias [-a] name...\n");
+    h.expect("unalias.usage", "unalias", 2, "unalias: usage: unalias [-a] name [name ...]\n");
     h.expect("unalias.badopt", "unalias -z x", 2, "unalias: invalid option -- 'z'\n");
     h.expect_out(
         "unalias.order",
@@ -24419,7 +24420,7 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n680.umask.symbolic_default", "umask -S", "u=rwx,g=rx,o=rx\n");
     h.expect_out("n680.umask.reusable_default", "umask -p", "umask 0022\n");
     h.expect_out("n680.umask.set_077", "umask 077; umask; umask -S", "0077\nu=rwx,g=,o=\n");
-    h.expect_out("n680.umask.set_7777", "umask 7777; umask", "7777\n");
+    h.expect_out("n680.umask.set_7777", "umask 7777; umask", "0777\n");
     h.expect_out("n680.umask.symbolic_set", "umask 022; umask u=rwx,g=,o=; umask -S", "u=rwx,g=,o=\n");
     h.expect_out("n680.umask.symbolic_minus", "umask 022; umask u-w; umask; umask -S", "0222\nu=rx,g=rx,o=rx\n");
     h.expect_out("n680.umask.symbolic_plus", "umask 0777; umask u+r; umask", "0377\n");
@@ -24432,7 +24433,7 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n680.umask.too_many", "umask 022 077; echo rc=$?",
         "umask: too many arguments\numask: usage: umask [-p] [-S] [mode]\nrc=2\n");
     h.expect_out("n680.umask.bad_symbolic", "umask u=q; echo rc=$?",
-        "umask: 'u=q': invalid symbolic mode\nrc=1\n");
+        "umask: `q': invalid symbolic mode character\nrc=1\n");
     h.expect_out("n680.umask.dashdash", "umask -- 077; umask", "0077\n");
     h.expect_out("n680.umask.reset", "umask 022; umask", "0022\n");
 
@@ -24861,4 +24862,137 @@ fn test_shell_posix_684_diag_printf_times(h: &mut Harness) {
     h.expect_out("n684.times.bad_opt", "times -x; echo rc=$?",
         "times: -x: invalid option\ntimes: usage: times\nrc=2\n");
     h.expect_out("n684.times.help_flag", "times --help | head -n 1", "times: times\n");
+}
+
+fn test_shell_posix_685_diag_echo_printf_umask_hash(h: &mut Harness) {
+    let setup = "rm -rf /p685; mkdir -p /p685; printf 'one\\n' > /p685/a; ";
+
+    /* echo treats `--` as an ordinary operand, as bash/GNU echo do. */
+    h.expect_out("n685.echo.dashdash", "echo --", "--\n");
+    h.expect_out("n685.echo.dashdash_arg", "echo -- hello", "-- hello\n");
+    h.expect_out("n685.echo.n_dashdash", "echo -n -- | wc -c", "2\n");
+    h.expect_out("n685.echo.e_dashdash", "echo -e -- 'a\\tb'", "-- a\tb\n");
+
+    /* printf malformed base-0 operands and sign preservation. */
+    h.expect_out("n685.pf.octal_08", "printf '%d\\n' 08; echo rc=$?",
+        "printf: 08: invalid octal number\n0\nrc=1\n");
+    h.expect_out("n685.pf.octal_01299", "printf '%d\\n' 01299; echo rc=$?",
+        "printf: 01299: invalid octal number\n10\nrc=1\n");
+    h.expect_out("n685.pf.hex_0x1g", "printf '%d\\n' 0x1g; echo rc=$?",
+        "printf: 0x1g: invalid hex number\n1\nrc=1\n");
+    h.expect_out("n685.pf.hex_0x", "printf '%x\\n' 0x; echo rc=$?",
+        "printf: 0x: invalid hex number\n0\nrc=1\n");
+    h.expect_out("n685.pf.hex_upper_generic", "printf '%d\\n' 0X1g; echo rc=$?",
+        "printf: 0X1g: invalid number\n1\nrc=1\n");
+    h.expect_out("n685.pf.sign_octal_generic", "printf '%d\\n' -08; echo rc=$?",
+        "printf: -08: invalid number\n0\nrc=1\n");
+    h.expect_out("n685.pf.neg_malformed_hex", "printf '%d\\n' -0x1g; echo rc=$?",
+        "printf: -0x1g: invalid number\n-1\nrc=1\n");
+    h.expect_out("n685.pf.neg_malformed_dec", "printf '%d\\n' -12abc; echo rc=$?",
+        "printf: -12abc: invalid number\n-12\nrc=1\n");
+
+    /* printf warns about missing digits after \x/\u/\U in format and %b. */
+    h.expect_out("n685.pf.fmt_missing_hex", "printf '\\x'; echo rc=$?",
+        "printf: missing hex digit for \\x\n\\xrc=0\n");
+    h.expect_out("n685.pf.b_missing_hex", "printf '%b' '\\x'; echo rc=$?",
+        "printf: missing hex digit for \\x\n\\xrc=0\n");
+    h.expect_out("n685.pf.fmt_missing_u", "printf '\\u'; echo rc=$?",
+        "printf: missing unicode digit for \\u\n\\urc=0\n");
+    h.expect_out("n685.pf.fmt_missing_U", "printf '\\U'; echo rc=$?",
+        "printf: missing unicode digit for \\U\n\\Urc=0\n");
+    h.expect_out("n685.pf.b_missing_U", "printf '%b' '\\U'; echo rc=$?",
+        "printf: missing unicode digit for \\U\n\\Urc=0\n");
+    h.expect_out("n685.pf.fmt_hex_one_ok", "printf '\\x1' | od -An -tx1", " 01\n");
+    h.expect_out("n685.pf.fmt_u_one_ok", "printf '\\u12' | od -An -tx1", " 12\n");
+
+    /* diff -U invalid context length wording. */
+    h.expect_out("n685.diff.ctx_bad", &format!("{setup} diff -U x /p685/a /p685/a; echo rc=$?"),
+        "diff: invalid context length 'x'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+
+    /* shift accepts +N and reports negative counts as out of range. */
+    h.expect_out("n685.shift.neg", "set -- a b; shift -1; echo rc=$? count=$#",
+        "shift: -1: shift count out of range\nrc=1 count=2\n");
+    h.expect_out("n685.shift.plus", "set -- a b; shift +1; echo rc=$? count=$#",
+        "rc=0 count=1\n");
+    h.expect_out("n685.shift.bad_neg", "set -- a b; shift -x; echo rc=$?",
+        "shift: -x: numeric argument required\nrc=2\n");
+
+    /* umask -S with assignment, normalisation, GNU diagnostics, empty operand. */
+    h.expect_out("n685.umask.set_1777", "umask 1777; umask", "0777\n");
+    h.expect_out("n685.umask.set_2777", "umask 2777; umask", "0777\n");
+    h.expect_out("n685.umask.S_set", "umask -S 022; umask", "u=rwx,g=rx,o=rx\n0022\n");
+    h.expect_out("n685.umask.pS_set", "umask -p -S 022", "u=rwx,g=rx,o=rx\n");
+    h.expect_out("n685.umask.p_set_silent", "umask -p 077; umask", "0077\n");
+    h.expect_out("n685.umask.bad_op", "umask q; echo rc=$?",
+        "umask: `q': invalid symbolic mode operator\nrc=1\n");
+    h.expect_out("n685.umask.bad_perm", "umask u+X; echo rc=$?",
+        "umask: `X': invalid symbolic mode character\nrc=1\n");
+    h.expect_out("n685.umask.bad_after_comma", "umask u=r,q; echo rc=$?",
+        "umask: `q': invalid symbolic mode operator\nrc=1\n");
+    h.expect_out("n685.umask.trailing_comma", "umask u=r,; echo rc=$?",
+        "umask: `\0': invalid symbolic mode operator\nrc=1\n");
+    h.expect_out("n685.umask.empty_operand", "umask ''; echo rc=$?",
+        "umask: `\0': invalid symbolic mode operator\nrc=1\n");
+
+    /* tail --retry parsed (and warned about) instead of rejected. */
+    h.expect_out("n685.tail.retry", &format!("{setup} tail --retry /p685/a; echo rc=$?"),
+        "tail: warning: --retry ignored; --retry is useful only when following\none\nrc=0\n");
+    h.expect_out("n685.tail.retry_prefix", &format!("{setup} tail --r /p685/a; echo rc=$?"),
+        "tail: warning: --retry ignored; --retry is useful only when following\none\nrc=0\n");
+    h.expect_out("n685.tail.retry_arg", &format!("{setup} tail --retry=x /p685/a; echo rc=$?"),
+        "tail: option '--retry' doesn't allow an argument\nTry 'tail --help' for more information.\nrc=1\n");
+
+    /* history options: n limit, -d offset, -c, invalid option, diagnostics. */
+    h.sh.clear_history();
+    h.sh.push_history(b"one");
+    h.sh.push_history(b"two");
+    h.sh.push_history(b"three");
+    h.expect_out("n685.history.all", "history", "1 one\n2 two\n3 three\n");
+    h.expect_out("n685.history.last2", "history 2", "2 two\n3 three\n");
+    h.expect_out("n685.history.last0", "history 0", "");
+    h.expect_out("n685.history.badnum", "history x; echo rc=$?",
+        "history: x: numeric argument required\nrc=1\n");
+    h.expect_out("n685.history.badopt", "history -Z; echo rc=$?",
+        "history: -Z: invalid option\nhistory: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]\nrc=2\n");
+    h.expect_out("n685.history.del_pos", "history -d 2; history", "1 one\n2 three\n");
+    h.expect_out("n685.history.del_neg", "history -d -1; history", "1 one\n");
+    h.expect_out("n685.history.del_oor", "history -d 99; echo rc=$?",
+        "history: 99: history position out of range\nrc=1\n");
+    h.expect_out("n685.history.del_zero", "history -d 0; echo rc=$?",
+        "history: 0: history position out of range\nrc=1\n");
+    h.expect_out("n685.history.del_badval", "history -d x; echo rc=$?",
+        "history: x: history position out of range\nrc=1\n");
+    h.expect_out("n685.history.del_missing", "history -d; echo rc=$?",
+        "history: -d: option requires an argument\nhistory: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]\nrc=2\n");
+    h.expect_out("n685.history.clear", "history -c; history; echo rc=$?", "rc=0\n");
+    h.expect_out("n685.history.clear_extra", "history -c extra; echo rc=$?", "rc=0\n");
+    h.expect_out("n685.history.help", "help history | head -n 1",
+        "Usage: history [-c] [-d offset] [n]\n");
+
+    /* New `hash` builtin (templates/shell-command/README.md). */
+    h.sh.hash_clear();
+    h.expect_out("n685.hash.which", "which hash", "hash is a shell builtin\n");
+    h.expect_out("n685.hash.type", "type hash", "hash is a shell builtin\n");
+    h.expect_out("n685.hash.help", "help hash",
+        "Usage: hash [-lr] [-p pathname] [-dt] [name ...]\nRemember or display command locations. nsh resolves shell builtins and\nbundled applications under /Novus/bin.\n  -r  clear all remembered locations\n  -l  list entries in a form reusable as shell input\n  -p PATHNAME NAME  remember PATHNAME for NAME\n  -d NAME  forget NAME\n  -t NAME  print the remembered path for NAME\n");
+    h.expect_out("n685.hash.help_flag", "hash --help | head -n 1",
+        "Usage: hash [-lr] [-p pathname] [-dt] [name ...]\n");
+    h.expect_out("n685.hash.empty", "hash", "hash: hash table empty\n");
+    h.expect_out("n685.hash.remember_app", "hash browser; echo rc=$?; hash; hash -t browser",
+        "rc=0\nhits\tcommand\n   0\t/Novus/bin/browser.nuc\n/Novus/bin/browser.nuc\n");
+    h.expect_out("n685.hash.list_reusable", "hash -l",
+        "builtin hash -p /Novus/bin/browser.nuc browser\n");
+    h.expect_out("n685.hash.put", "hash -p /x/y foo; hash -t foo; hash -d foo; hash -t foo; echo rc=$?",
+        "/x/y\nhash: foo: not found\nrc=1\n");
+    h.expect_out("n685.hash.del_missing", "hash -d nope; echo rc=$?",
+        "hash: nope: not found\nrc=1\n");
+    h.expect_out("n685.hash.builtin_noop", "hash cd; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n685.hash.notfound", "hash nope; echo rc=$?",
+        "hash: nope: not found\nrc=1\n");
+    h.expect_out("n685.hash.t_notfound", "hash -t nope; echo rc=$?",
+        "hash: nope: not found\nrc=1\n");
+    h.expect_out("n685.hash.badopt", "hash -X; echo rc=$?",
+        "hash: -X: invalid option\nhash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\nrc=2\n");
+    h.expect_out("n685.hash.r_clear", "hash -r; hash", "hash: hash table empty\n");
 }

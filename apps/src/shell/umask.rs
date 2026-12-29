@@ -65,13 +65,32 @@ fn parse_octal(s: &[u8]) -> Option<u16> {
     if v > 0o7777 {
         return None;
     }
-    Some(v as u16)
+    /* bash normalises the special bits away: 7777/1777/2777 all leave 0777
+     * and print as the usual four-digit 0xxx mask. */
+    Some((v & 0o777) as u16)
+}
+
+/// GNU bash's symbolic-mode diagnostic names the offending byte, with a
+/// NUL shown as `^@`. The old whole-mode message made it impossible to see
+/// which character was rejected.
+fn sym_bad(out: &mut dyn Sink, c: u8, what: &str) {
+    puts(out, "umask: `");
+    /* bash writes the offending byte verbatim, including NUL for a missing
+     * character at the end of the mode. */
+    putc_umask(out, c);
+    puts(out, "': invalid symbolic mode ");
+    puts(out, what);
+    puts(out, "\n");
+}
+
+fn putc_umask(out: &mut dyn Sink, c: u8) {
+    out.write(&[c]);
 }
 
 fn apply_symbolic(old_mask: u16, mode: &[u8], out: &mut dyn Sink) -> Option<u16> {
     let mut allowed = (!old_mask) & 0o777;
     if mode.is_empty() {
-        puts(out, "umask: '' : invalid symbolic mode\n");
+        sym_bad(out, 0, "operator");
         return None;
     }
     let mut i = 0usize;
@@ -92,16 +111,12 @@ fn apply_symbolic(old_mask: u16, mode: &[u8], out: &mut dyn Sink) -> Option<u16>
             who = 0o777;
         }
         if i >= mode.len() {
-            puts(out, "umask: '");
-            out.write(mode);
-            puts(out, "': invalid symbolic mode\n");
+            sym_bad(out, 0, "operator");
             return None;
         }
         let op = mode[i];
         if op != b'+' && op != b'-' && op != b'=' {
-            puts(out, "umask: '");
-            out.write(mode);
-            puts(out, "': invalid symbolic mode\n");
+            sym_bad(out, op, "operator");
             return None;
         }
         i += 1;
@@ -110,11 +125,9 @@ fn apply_symbolic(old_mask: u16, mode: &[u8], out: &mut dyn Sink) -> Option<u16>
             let base = match mode[i] {
                 b'r' => 0o444,
                 b'w' => 0o222,
-                b'x' | b'X' => 0o111,
+                b'x' => 0o111,
                 _ => {
-                    puts(out, "umask: '");
-                    out.write(mode);
-                    puts(out, "': invalid symbolic mode\n");
+                    sym_bad(out, mode[i], "character");
                     return None;
                 }
             };
@@ -131,9 +144,7 @@ fn apply_symbolic(old_mask: u16, mode: &[u8], out: &mut dyn Sink) -> Option<u16>
         if i < mode.len() && mode[i] == b',' {
             i += 1;
             if i == mode.len() {
-                puts(out, "umask: '");
-                out.write(mode);
-                puts(out, "': invalid symbolic mode\n");
+                sym_bad(out, 0, "operator");
                 return None;
             }
         }
@@ -210,7 +221,10 @@ pub(super) fn cmd_umask(
         i += 1;
     }
     if let Some(mode) = mode_arg {
-        if mode[0] >= b'0' && mode[0] <= b'9' {
+        /* Guard the empty operand before indexing mode[0]: `umask ''` used
+         * to panic instead of letting apply_symbolic report the invalid
+         * (empty) symbolic mode. */
+        if !mode.is_empty() && mode[0] >= b'0' && mode[0] <= b'9' {
             match parse_octal(mode) {
                 Some(m) => shell.umask = m,
                 None => {
@@ -225,6 +239,12 @@ pub(super) fn cmd_umask(
                 Some(m) => shell.umask = m,
                 None => return 1,
             }
+        }
+        /* With -S a successful assignment also prints the new symbolic
+         * allowed set (bash: `umask -S 022` prints `u=rwx,g=rx,o=rx`); plain
+         * `umask 022` and `umask -p 022` stay silent. */
+        if symbolic {
+            print_mask(out, shell.umask, true, reusable);
         }
         return 0;
     }

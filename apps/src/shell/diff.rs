@@ -417,7 +417,7 @@ fn parse_opt_num(s: &[u8], what: &[u8], out: &mut dyn Sink) -> Option<usize> {
         None => {
             puts(out, "diff: invalid ");
             putb(out, what);
-            puts(out, " value '");
+            puts(out, " '");
             putb(out, s);
             puts(out, "'\n");
             puts(out, "diff: ");

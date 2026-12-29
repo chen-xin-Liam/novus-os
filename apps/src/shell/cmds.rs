@@ -7,7 +7,7 @@
 //! `sinfo::spawn_name` by [`run`]; there is no exec, so a builtin that needs
 //! another program simply runs it as a nested pipeline stage.
 
-use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
+use super::{to_str, Capture, Cmd, HASH_PATH_MAX, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::cut::cmd_cut;
 use super::dirstack::{cmd_dirs, cmd_popd, cmd_pushd};
 use super::uniq::cmd_uniq;
@@ -1933,12 +1933,14 @@ fn echo_escaped(out: &mut dyn Sink, a: &[u8]) -> bool {
 }
 
 fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* Leading flags only, as in every POSIX shell, and `--` ends the option
-     * scan. The flag used to be recognised anywhere in the argument list, so
-     * `echo a -n` printed "a" with no newline and silently lost the "-n":
-     * redirected into a file it welded itself onto the previous line, and
-     * `echo done $x -n` looked like it had printed "-n". Any later `-n` is
-     * ordinary text now, exactly like `echo a -- -n`.
+    /* Leading flags only, as in every POSIX shell. `--` is not an option
+     * terminator here: bash and GNU echo only recognise flags made solely of
+     * the letters n/e/E, so `echo --` prints `--` while `--` after a first
+     * operand is ordinary text too. The flag used to be recognised anywhere
+     * in the argument list, so `echo a -n` printed "a" with no newline and
+     * silently lost the "-n": redirected into a file it welded itself onto
+     * the previous line, and `echo done $x -n` looked like it had printed
+     * "-n". Any later `-n` is ordinary text now, exactly like `echo a -n`.
      *
      * `-e` and bundled forms (`-ne`, `-en`) were missing altogether: they fell
      * into the operand list and came out as the literal text "-e", so
@@ -1957,10 +1959,6 @@ fn cmd_echo(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     let mut eflag = false;
     while start < cmd.argc && cmd.argv[start].len() > 1 && cmd.argv[start][0] == b'-' {
         let a = cmd.argv[start];
-        if a == b"--" {
-            start += 1;
-            break;
-        }
         let mut ok = true;
         for &f in &a[1..] {
             match f {
@@ -2068,6 +2066,10 @@ fn pf_unicode(out: &mut dyn Sink, a: &[u8], i: &mut usize, c: u8) {
     let maxd = if c == b'u' { 4 } else { 8 };
     let (val, n) = pf_hex(a, i, maxd);
     if n == 0 {
+        /* bash warns but keeps the two-character escape literal. */
+        eputs(out, "printf: missing unicode digit for \\");
+        eputc(out, c);
+        eputs(out, "\n");
         putc(out, b'\\');
         putc(out, c);
     } else if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
@@ -2111,6 +2113,7 @@ fn fmt_escape(out: &mut dyn Sink, f: &[u8], i: &mut usize) {
         b'x' => {
             let (val, n) = pf_hex(f, i, 2);
             if n == 0 {
+                eputs(out, "printf: missing hex digit for \\x\n");
                 putc(out, b'\\');
                 putc(out, b'x');
             } else {
@@ -2151,6 +2154,7 @@ fn b_escape(out: &mut dyn Sink, a: &[u8], i: &mut usize) -> bool {
         b'x' => {
             let (val, n) = pf_hex(a, i, 2);
             if n == 0 {
+                eputs(out, "printf: missing hex digit for \\x\n");
                 putc(out, b'\\');
                 putc(out, b'x');
             } else {
@@ -2259,11 +2263,22 @@ fn pf_num(arg: Option<&[u8]>, out: &mut dyn Sink, status: &mut i32) -> PfNum {
         i += 1;
     }
     if bad || digits == 0 {
+        /* GNU distinguishes a malformed base-0 literal by the spelling of
+         * the operand itself: `0x...` is invalid hex, a leading zero followed
+         * by a digit is invalid octal, and signs/blanks use the generic
+         * message (`-0x1g` and `' 08'` are both "invalid number"). */
+        let what = if arg.len() >= 2 && arg[0] == b'0' && arg[1] == b'x' {
+            ": invalid hex number\n"
+        } else if arg.len() >= 2 && arg[0] == b'0' && arg[1].is_ascii_digit() {
+            ": invalid octal number\n"
+        } else {
+            ": invalid number\n"
+        };
         eputs(out, "printf: ");
         eputb(out, arg);
-        eputs(out, ": invalid number\n");
+        eputs(out, what);
         *status = 1;
-        return PfNum { neg: false, mag: if digits == 0 { 0 } else { mag }, overflow };
+        return PfNum { neg, mag: if digits == 0 { 0 } else { mag }, overflow };
     }
     if overflow {
         eputs(out, "printf: ");
@@ -8504,8 +8519,10 @@ fn cmd_man(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     rc
 }
 
-fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    for i in 0..shell.history_len() {
+const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
+
+fn history_print(shell: &Shell, start: usize, out: &mut dyn Sink) {
+    for i in start..shell.history_len() {
         if let Some(line) = shell.history(i) {
             put_dec(out, (i + 1) as u64);
             putc(out, b' ');
@@ -8513,7 +8530,303 @@ fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
             putc(out, b'\n');
         }
     }
+}
+
+/// `history [n]`, `history -c`, `history -d offset`: the builtin used to
+/// ignore every argument, so `history -c` left every old line in place,
+/// `history 1` printed the whole list, and an unknown option succeeded.
+fn cmd_history(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 1 {
+        history_print(shell, 0, out);
+        return 0;
+    }
+    let a = cmd.argv[1];
+    if a == b"--" {
+        history_print(shell, 0, out);
+        return 0;
+    }
+    if a.len() > 1 && a[0] == b'-' && a != b"-" {
+        if a == b"-c" {
+            shell.clear_history();
+            return 0;
+        }
+        if a == b"-d" {
+            if cmd.argc < 3 {
+                puts(out, "history: -d: option requires an argument\n");
+                puts(out, HISTORY_USAGE);
+                puts(out, "\n");
+                return 2;
+            }
+            let val = cmd.argv[2];
+            let (neg, digits) = if val.first() == Some(&b'-') {
+                (true, &val[1..])
+            } else if val.first() == Some(&b'+') {
+                (false, &val[1..])
+            } else {
+                (false, val)
+            };
+            let mut ok = !digits.is_empty();
+            let mut n = 0usize;
+            for &b in digits {
+                if b.is_ascii_digit() {
+                    n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            let len = shell.history_len();
+            if !ok || n == 0 {
+                puts(out, "history: ");
+                putb(out, val);
+                puts(out, ": history position out of range\n");
+                return 1;
+            }
+            let idx = if neg {
+                if n > len { None } else { Some(len - n) }
+            } else if n > len {
+                None
+            } else {
+                Some(n - 1)
+            };
+            match idx {
+                Some(k) if shell.remove_history(k) => return 0,
+                _ => {
+                    puts(out, "history: ");
+                    putb(out, val);
+                    puts(out, ": history position out of range\n");
+                    return 1;
+                }
+            }
+        }
+        puts(out, "history: ");
+        putb(out, a);
+        puts(out, ": invalid option\n");
+        puts(out, HISTORY_USAGE);
+        puts(out, "\n");
+        return 2;
+    }
+    let mut ok = !a.is_empty();
+    let mut n = 0usize;
+    for &b in a {
+        if b.is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    if !ok {
+        puts(out, "history: ");
+        putb(out, a);
+        puts(out, ": numeric argument required\n");
+        return 1;
+    }
+    let len = shell.history_len();
+    history_print(shell, len.saturating_sub(n), out);
     0
+}
+const HASH_USAGE: &str = "hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]";
+const HASH_HELP: &[u8] = b"Usage: hash [-lr] [-p pathname] [-dt] [name ...]\nRemember or display program locations.\n\n  -r        forget all remembered locations\n  -l        list entries in a form reusable as shell input\n  -p PATHNAME NAME  remember PATHNAME for NAME\n  -d NAME   forget NAME\n  -t NAME   print the remembered path for NAME\n";
+
+fn hash_put_hits(out: &mut dyn Sink, mut hits: u32) {
+    let mut buf = [b'0'; 10];
+    let mut n = 0usize;
+    if hits == 0 {
+        buf[0] = b'0';
+        n = 1;
+    } else {
+        while hits > 0 && n < buf.len() {
+            buf[n] = b'0' + (hits % 10) as u8;
+            hits /= 10;
+            n += 1;
+        }
+        buf[..n].reverse();
+    }
+    for _ in n..4 {
+        putc(out, b' ');
+    }
+    out.write(&buf[..n]);
+}
+
+fn hash_list_reusable(shell: &Shell, out: &mut dyn Sink) {
+    for i in 0..shell.hash_count() {
+        if let Some((name, path, _)) = shell.hash_entry(i) {
+            puts(out, "builtin hash -p ");
+            putb(out, path);
+            putc(out, b' ');
+            putb(out, name);
+            putc(out, b'\n');
+        }
+    }
+}
+
+/// `hash [-lr] [-p pathname] [-dt] [name ...]`: remember or list command
+/// locations. nsh has no PATH search over arbitrary files; builtins and the
+/// bundled applications under /Novus/bin are the resolvable command set.
+fn cmd_hash(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut reusable_list = false;
+    let mut clear_flag = false;
+    let mut mode = 0u8; /* 0 = remember, b't' = print path, b'd' = forget */
+    let mut names: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nnames = 0usize;
+    let mut ppaths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut pnames: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut npairs = 0usize;
+    let mut opts_done = false;
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !opts_done && a == b"--" {
+            opts_done = true;
+            i += 1;
+            continue;
+        }
+        if !opts_done && a == b"--help" {
+            out.write(HASH_HELP);
+            return 0;
+        }
+        if !opts_done && a == b"--version" {
+            puts(out, "hash (Novus OS nsh) 1.0\n");
+            return 0;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            if a.len() > 2 && a[1] == b'-' {
+                puts(out, "hash: ");
+                putb(out, a);
+                puts(out, ": invalid option\n");
+                puts(out, HASH_USAGE);
+                puts(out, "\n");
+                return 2;
+            }
+            if a == b"-p" {
+                if i + 2 >= cmd.argc {
+                    puts(out, "hash: -p: option requires an argument\n");
+                    puts(out, HASH_USAGE);
+                    puts(out, "\n");
+                    return 2;
+                }
+                if npairs < MAX_ARGS {
+                    ppaths[npairs] = cmd.argv[i + 1];
+                    pnames[npairs] = cmd.argv[i + 2];
+                    npairs += 1;
+                }
+                i += 3;
+                continue;
+            }
+            for &ch in &a[1..] {
+                match ch {
+                    b'l' => reusable_list = true,
+                    b'r' => clear_flag = true,
+                    b't' => mode = b't',
+                    b'd' => mode = b'd',
+                    _ => {
+                        puts(out, "hash: -");
+                        putc(out, ch);
+                        puts(out, ": invalid option\n");
+                        puts(out, HASH_USAGE);
+                        puts(out, "\n");
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if nnames < MAX_ARGS {
+            names[nnames] = a;
+            nnames += 1;
+        }
+        i += 1;
+    }
+    if clear_flag {
+        shell.hash_clear();
+    }
+    for k in 0..npairs {
+        if !shell.hash_put(pnames[k], ppaths[k]) {
+            puts(out, "hash: hash table full\n");
+            return 1;
+        }
+    }
+    if reusable_list && nnames == 0 {
+        hash_list_reusable(shell, out);
+        return 0;
+    }
+    let mut status = 0;
+    for k in 0..nnames {
+        let name = names[k];
+        if mode == b't' {
+            match shell.hash_lookup(name) {
+                Some(path) => {
+                    putb(out, path);
+                    putc(out, b'\n');
+                }
+                None => {
+                    puts(out, "hash: ");
+                    putb(out, name);
+                    puts(out, ": not found\n");
+                    status = 1;
+                }
+            }
+        } else if mode == b'd' {
+            if !shell.hash_remove(name) {
+                puts(out, "hash: ");
+                putb(out, name);
+                puts(out, ": not found\n");
+                status = 1;
+            }
+        } else if shell.hash_lookup(name).is_some() || is_builtin(name) {
+            /* Already remembered or a builtin: bash leaves builtins out of
+             * the table and reports success. */
+            continue;
+        } else if KNOWN_APPS.iter().any(|a| a.as_bytes() == name) {
+            let mut pb = [0u8; HASH_PATH_MAX];
+            let pre = SYSAPP_DIR.as_bytes();
+            let ext = SYSAPP_EXT.as_bytes();
+            let total = pre.len() + 1 + name.len() + ext.len();
+            if total < pb.len() {
+                let mut n = 0usize;
+                pb[..pre.len()].copy_from_slice(pre);
+                n += pre.len();
+                pb[n] = b'/';
+                n += 1;
+                pb[n..n + name.len()].copy_from_slice(name);
+                n += name.len();
+                pb[n..n + ext.len()].copy_from_slice(ext);
+                n += ext.len();
+                if !shell.hash_put(name, &pb[..n]) {
+                    puts(out, "hash: hash table full\n");
+                    status = 1;
+                }
+            } else {
+                puts(out, "hash: ");
+                putb(out, name);
+                puts(out, ": not found\n");
+                status = 1;
+            }
+        } else {
+            puts(out, "hash: ");
+            putb(out, name);
+            puts(out, ": not found\n");
+            status = 1;
+        }
+    }
+    if nnames == 0 && !reusable_list && npairs == 0 && !clear_flag {
+        if shell.hash_count() == 0 {
+            puts(out, "hash: hash table empty\n");
+        } else {
+            puts(out, "hits\tcommand\n");
+            for k in 0..shell.hash_count() {
+                if let Some((_, path, hits)) = shell.hash_entry(k) {
+                    hash_put_hits(out, hits);
+                    putc(out, b'\t');
+                    putb(out, path);
+                    putc(out, b'\n');
+                }
+            }
+        }
+    }
+    status
 }
 
 fn cmd_true(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
@@ -8680,20 +8993,33 @@ fn cmd_shift(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     if cmd.argc == 2 {
         let a = cmd.argv[1];
         let mut v = 0usize;
-        let mut ok = !a.is_empty();
-        for &b in a {
-            if b.is_ascii_digit() {
-                v = v.saturating_mul(10).saturating_add((b - b'0') as usize);
-            } else {
-                ok = false;
-                break;
+        let digits = if a.first() == Some(&b'+') {
+            &a[1..]
+        } else if a.first() == Some(&b'-') {
+            /* A negative count is a valid number that can never be reached;
+             * bash reports it as out of range rather than as a syntax error.
+             * Only all-digit tails count as numbers here. */
+            if a.len() > 1 && a[1..].iter().all(|b| b.is_ascii_digit()) {
+                puts(out, "shift: ");
+                putb(out, a);
+                puts(out, ": shift count out of range\n");
+                return 1;
             }
-        }
-        if !ok {
             puts(out, "shift: ");
             putb(out, a);
             puts(out, ": numeric argument required\n");
             return 2;
+        } else {
+            a
+        };
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            puts(out, "shift: ");
+            putb(out, a);
+            puts(out, ": numeric argument required\n");
+            return 2;
+        }
+        for &b in digits {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as usize);
         }
         n = v;
     }
@@ -13048,10 +13374,11 @@ const HEAD_LONG: [(&[u8], u8); 9] = [
     (b"help", b'h'),
     (b"version", b'V'),
 ];
-const TAIL_LONG: [(&[u8], u8); 9] = [
+const TAIL_LONG: [(&[u8], u8); 10] = [
     (b"bytes", b'c'),
     (b"lines", b'n'),
     (b"quiet", b'q'),
+    (b"retry", b'R'),
     (b"silent", b'q'),
     (b"sleep-interval", b's'),
     (b"verbose", b'v'),
@@ -13193,6 +13520,10 @@ fn head_tail_opts(cmd: &Cmd, name: &[u8], mode: &mut HTMode, out: &mut dyn Sink)
             if flag == b'p' {
                 /* GNU head's hidden ---presume-input-pipe test switch: input
                  * is already treated as a pipe, so accepting it is a no-op. */
+            } else if flag == b'R' {
+                /* --retry only makes sense with --follow; nsh follows no
+                 * file, so GNU's ignored-option warning is the whole result. */
+                puts(out, "tail: warning: --retry ignored; --retry is useful only when following\n");
             } else if flag == b'z' {
                 delim = 0;
             } else {
@@ -13808,7 +14139,7 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
 /// the whole table.
 fn cmd_unalias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
-        puts(out, "unalias: usage: unalias [-a] name...\n");
+        puts(out, "unalias: usage: unalias [-a] name [name ...]\n");
         return 2;
     }
     let mut status = 0;
@@ -16654,6 +16985,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("grep", cmd_grep),
     ("find", cmd_find),
     ("history", cmd_history),
+    ("hash", cmd_hash),
     ("true", cmd_true),
     ("false", cmd_false),
     (":", cmd_colon),

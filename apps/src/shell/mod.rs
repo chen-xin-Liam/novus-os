@@ -160,6 +160,11 @@ pub const HIST_MAX: usize = 64;
 /// typed instead of a prefix of it: at 128 a 150-character command came back
 /// through Up-arrow already cut, and running it did something else.
 pub const HIST_LINE_MAX: usize = 192;
+/// Command locations remembered by the `hash` builtin. Small fixed table,
+/// like the alias and variable tables.
+pub const HASH_MAX: usize = 16;
+pub const HASH_NAME_MAX: usize = 48;
+pub const HASH_PATH_MAX: usize = 96;
 /// How many aliases may be expanded on the way to one command. Eight is more
 /// than any real chain and still bounded, so a ring of aliases reports itself
 /// instead of running until the stack is gone.
@@ -504,6 +509,12 @@ pub struct Shell {
     hist: [[u8; HIST_LINE_MAX]; HIST_MAX],
     hist_len: [usize; HIST_MAX],
     hcount: usize,
+    hash_name: [[u8; HASH_NAME_MAX]; HASH_MAX],
+    hash_nlen: [usize; HASH_MAX],
+    hash_path: [[u8; HASH_PATH_MAX]; HASH_MAX],
+    hash_plen: [usize; HASH_MAX],
+    hash_hits: [u32; HASH_MAX],
+    hash_count: usize,
     sdepth: usize,
     /// Scratch-file ring for pipe stages: the last index handed out, and the
     /// one whose file is still open for the next stage to read.
@@ -613,6 +624,12 @@ impl Shell {
             hist: [[0u8; HIST_LINE_MAX]; HIST_MAX],
             hist_len: [0usize; HIST_MAX],
             hcount: 0,
+            hash_name: [[0u8; HASH_NAME_MAX]; HASH_MAX],
+            hash_nlen: [0usize; HASH_MAX],
+            hash_path: [[0u8; HASH_PATH_MAX]; HASH_MAX],
+            hash_plen: [0usize; HASH_MAX],
+            hash_hits: [0u32; HASH_MAX],
+            hash_count: 0,
             sdepth: 0,
             spill_seq: 0,
             spill_live: 0,
@@ -1047,6 +1064,107 @@ impl Shell {
 
     pub fn history_len(&self) -> usize {
         self.hcount
+    }
+
+    /// `history -c`: forget every recorded line.
+    pub fn clear_history(&mut self) {
+        self.hcount = 0;
+    }
+
+    /// `history -d offset`: drop one 0-based entry, shifting newer lines down.
+    pub fn remove_history(&mut self, idx: usize) -> bool {
+        if idx >= self.hcount {
+            return false;
+        }
+        for k in idx + 1..self.hcount {
+            self.hist[k - 1] = self.hist[k];
+            self.hist_len[k - 1] = self.hist_len[k];
+        }
+        self.hcount -= 1;
+        self.hist_len[self.hcount] = 0;
+        true
+    }
+
+    pub fn hash_count(&self) -> usize {
+        self.hash_count
+    }
+
+    pub fn hash_entry(&self, idx: usize) -> Option<(&[u8], &[u8], u32)> {
+        if idx < self.hash_count {
+            Some((
+                &self.hash_name[idx][..self.hash_nlen[idx]],
+                &self.hash_path[idx][..self.hash_plen[idx]],
+                self.hash_hits[idx],
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn hash_lookup(&self, name: &[u8]) -> Option<&[u8]> {
+        for i in 0..self.hash_count {
+            if &self.hash_name[i][..self.hash_nlen[i]] == name {
+                return Some(&self.hash_path[i][..self.hash_plen[i]]);
+            }
+        }
+        None
+    }
+
+    pub fn hash_put(&mut self, name: &[u8], path: &[u8]) -> bool {
+        if name.is_empty() || name.len() >= HASH_NAME_MAX || path.len() >= HASH_PATH_MAX {
+            return false;
+        }
+        let mut slot = self.hash_count;
+        for i in 0..self.hash_count {
+            if &self.hash_name[i][..self.hash_nlen[i]] == name {
+                slot = i;
+                break;
+            }
+        }
+        if slot == self.hash_count {
+            if self.hash_count >= HASH_MAX {
+                return false;
+            }
+            self.hash_name[slot][..name.len()].copy_from_slice(name);
+            self.hash_nlen[slot] = name.len();
+            self.hash_count += 1;
+        }
+        self.hash_path[slot][..path.len()].copy_from_slice(path);
+        for b in self.hash_path[slot][path.len()..].iter_mut() {
+            *b = 0;
+        }
+        self.hash_plen[slot] = path.len();
+        self.hash_hits[slot] = 0;
+        true
+    }
+
+    pub fn hash_remove(&mut self, name: &[u8]) -> bool {
+        for i in 0..self.hash_count {
+            if &self.hash_name[i][..self.hash_nlen[i]] == name {
+                for k in i + 1..self.hash_count {
+                    self.hash_name[k - 1] = self.hash_name[k];
+                    self.hash_nlen[k - 1] = self.hash_nlen[k];
+                    self.hash_path[k - 1] = self.hash_path[k];
+                    self.hash_plen[k - 1] = self.hash_plen[k];
+                    self.hash_hits[k - 1] = self.hash_hits[k];
+                }
+                self.hash_count -= 1;
+                self.hash_nlen[self.hash_count] = 0;
+                self.hash_plen[self.hash_count] = 0;
+                self.hash_hits[self.hash_count] = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn hash_clear(&mut self) {
+        for i in 0..self.hash_count {
+            self.hash_nlen[i] = 0;
+            self.hash_plen[i] = 0;
+            self.hash_hits[i] = 0;
+        }
+        self.hash_count = 0;
     }
 
     /// Build the prompt string `user@novus:<cwd>$ ` into `out`.
