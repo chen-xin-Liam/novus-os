@@ -64,6 +64,7 @@ mod users;
 mod uptime;
 mod who;
 mod umask;
+mod getopts;
 mod numfmt;
 mod unexpand;
 mod paste;
@@ -547,6 +548,10 @@ pub struct Shell {
     pub opt_u: bool,
     /// File-creation mode mask shown and updated by the `umask` builtin.
     pub umask: u16,
+    /// Scan state kept across `getopts` calls: the `OPTIND` value the saved
+    /// offset belongs to, and the byte offset inside that argument.
+    pub getopts_ind: usize,
+    pub getopts_off: usize,
     /// True while running a statement whose failure is exempt from `-e`
     /// (anything followed by `&&` or `||`). `eval` inherits it so `-e` stays
     /// quiet inside an exempt compound command.
@@ -619,6 +624,8 @@ impl Shell {
             opt_pipefail: false,
             opt_u: false,
             umask: 0o022,
+            getopts_ind: 0,
+            getopts_off: 0,
             e_suppress: false,
             trace_depth: 0,
             trace_buf: [0u8; TRACE_MAX],

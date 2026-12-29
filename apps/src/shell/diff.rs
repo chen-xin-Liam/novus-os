@@ -27,7 +27,7 @@ use crate::fs;
 
 const DIFF_URL: &str = "diff";
 const DIFF_TRY: &[u8] = b"Try 'diff --help' for more information.\n";
-const DIFF_HELP: &[u8] = b"Usage: diff [OPTION]... FILES\nCompare FILES line by line.\n\n      --normal                  output a normal diff (the default)\n  -q, --brief                   report only when files differ\n  -s, --report-identical-files  report when two files are the same\n  -c, -C NUM, --context[=NUM]   output NUM (default 3) lines of copied context\n  -u, -U NUM, --unified[=NUM]   output NUM (default 3) lines of unified context\n  -e, --ed                      output an ed script\n  -n, --rcs                     output an RCS format diff\n      --label LABEL             use LABEL instead of file name and timestamp\n                                  (can be repeated)\n\n  -r, --recursive               recursively compare any subdirectories found\n  -N, --new-file                treat absent files as empty\n      --unidirectional-new-file   treat absent first files as empty\n  -x, --exclude=PAT             exclude files that match PAT\n  -X, --exclude-from=FILE       exclude files that match any pattern in FILE\n  -S, --starting-file=FILE      start with FILE when comparing directories\n\n  -i, --ignore-case               ignore case differences in file contents\n  -E, --ignore-tab-expansion      ignore changes due to tab expansion\n  -Z, --ignore-trailing-space     ignore white space at line end\n  -b, --ignore-space-change       ignore changes in the amount of white space\n  -w, --ignore-all-space          ignore all white space\n  -B, --ignore-blank-lines        ignore changes where lines are all blank\n\n  -a, --text                      treat all files as text\n      --strip-trailing-cr         strip trailing carriage return on input\n      --minimal                   try hard to find a smaller set of changes\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const DIFF_HELP: &[u8] = b"Usage: diff [OPTION]... FILES\nCompare FILES line by line.\n\nMandatory arguments to long options are mandatory for short options too.\n      --normal                  output a normal diff (the default)\n  -q, --brief                   report only when files differ\n  -s, --report-identical-files  report when two files are the same\n  -c, -C NUM, --context[=NUM]   output NUM (default 3) lines of copied context\n  -u, -U NUM, --unified[=NUM]   output NUM (default 3) lines of unified context\n  -e, --ed                      output an ed script\n  -n, --rcs                     output an RCS format diff\n  -y, --side-by-side            output in two columns\n  -W, --width=NUM               output at most NUM (default 130) print columns\n      --left-column             output only the left column of common lines\n      --suppress-common-lines   do not output common lines\n\n  -p, --show-c-function         show which C function each change is in\n  -F, --show-function-line=RE   show the most recent line matching RE\n      --label LABEL             use LABEL instead of file name and timestamp\n                                  (can be repeated)\n\n  -t, --expand-tabs             expand tabs to spaces in output\n  -T, --initial-tab             make tabs line up by prepending a tab\n      --tabsize=NUM             tab stops every NUM (default 8) print columns\n      --suppress-blank-empty    suppress space or tab before empty output lines\n  -l, --paginate                pass output through 'pr' to paginate it\n\n  -r, --recursive                 recursively compare any subdirectories found\n      --no-dereference            don't follow symbolic links\n  -N, --new-file                  treat absent files as empty\n      --unidirectional-new-file   treat absent first files as empty\n      --ignore-file-name-case     ignore case when comparing file names\n      --no-ignore-file-name-case  consider case when comparing file names\n  -x, --exclude=PAT               exclude files that match PAT\n  -X, --exclude-from=FILE         exclude files that match any pattern in FILE\n  -S, --starting-file=FILE        start with FILE when comparing directories\n      --from-file=FILE1           compare FILE1 to all operands;\n                                    FILE1 can be a directory\n      --to-file=FILE2             compare all operands to FILE2;\n                                    FILE2 can be a directory\n\n  -i, --ignore-case               ignore case differences in file contents\n  -E, --ignore-tab-expansion      ignore changes due to tab expansion\n  -Z, --ignore-trailing-space     ignore white space at line end\n  -b, --ignore-space-change       ignore changes in the amount of white space\n  -w, --ignore-all-space          ignore all white space\n  -B, --ignore-blank-lines        ignore changes where lines are all blank\n  -I, --ignore-matching-lines=RE  ignore changes where all lines match RE\n\n  -a, --text                      treat all files as text\n      --strip-trailing-cr         strip trailing carriage return on input\n\n  -D, --ifdef=NAME                output merged file with '#ifdef NAME' diffs\n      --GTYPE-group-format=GFMT   format GTYPE input groups with GFMT\n      --line-format=LFMT          format all input lines with LFMT\n      --LTYPE-line-format=LFMT    format LTYPE input lines with LFMT\n    These format options provide fine-grained control over the output\n      of diff, generalizing -D/--ifdef.\n    LTYPE is 'old', 'new', or 'unchanged'.  GTYPE is LTYPE or 'changed'.\n    GFMT (only) may contain:\n      %<  lines from FILE1\n      %>  lines from FILE2\n      %=  lines common to FILE1 and FILE2\n      %[-][WIDTH][.[PREC]]{doxX}LETTER  printf-style spec for LETTER\n        LETTERs are as follows for new group, lower case for old group:\n          F  first line number\n          L  last line number\n          N  number of lines = L-F+1\n          E  F-1\n          M  L+1\n      %(A=B?T:E)  if A equals B then T else E\n    LFMT (only) may contain:\n      %L  contents of line\n      %l  contents of line, excluding any trailing newline\n      %[-][WIDTH][.[PREC]]{doxX}n  printf-style spec for input line number\n    Both GFMT and LFMT may contain:\n      %%  %\n      %c'C'  the single character C\n      %c'\\OOO'  the character with octal code OOO\n      C    the character C (other characters represent themselves)\n\n  -d, --minimal            try hard to find a smaller set of changes\n      --horizon-lines=NUM  keep NUM lines of the common prefix and suffix\n      --speed-large-files  assume large files and many scattered small changes\n      --color[=WHEN]       color output; WHEN is 'never', 'always', or 'auto';\n                             plain --color means --color='auto'\n      --palette=PALETTE    the colors to use when --color is active; PALETTE is\n                             a colon-separated list of terminfo capabilities\n\n      --help               display this help and exit\n  -v, --version            output version information and exit\n\nFILES are 'FILE1 FILE2' or 'DIR1 DIR2' or 'DIR FILE' or 'FILE DIR'.\nIf --from-file or --to-file is given, there are no restrictions on FILE(s).\nIf a FILE is '-', read standard input.\nExit status is 0 if inputs are the same, 1 if different, 2 if trouble.\n\nReport bugs to: bug-diffutils@gnu.org\nGNU diffutils home page: <https://www.gnu.org/software/diffutils/>\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>\n";
 
 const SDIFF_HELP: &[u8] = br#"Usage: sdiff [OPTION]... FILE1 FILE2
 Side-by-side merge of differences between FILE1 and FILE2.
@@ -2641,7 +2641,7 @@ fn compare_pair(
         puts(out, " differ\n");
         return 1;
     }
-    if same_bytes(&infos) && opts.mode != Mode::SideBySide {
+    if same_bytes(&infos) && (opts.mode != Mode::SideBySide || opts.brief) {
         if opts.mode == Mode::Ed && name1 != name2 && ed_missing {
             if info1.len > 0 && info1.nlines > 0 && !line_nl(0, info1.nlines - 1) {
                 puts(out, "diff: ");
@@ -2674,6 +2674,14 @@ fn compare_pair(
         puts(out, "diff: edit script too large for nsh diff buffer\n");
         return 2;
     }
+    if opts.brief {
+        puts(out, "Files ");
+        putb(out, name1);
+        puts(out, " and ");
+        putb(out, name2);
+        puts(out, " differ\n");
+        return 1;
+    }
     if opts.mode == Mode::SideBySide {
         if in_dir && !opts.brief {
             write_dir_header(opts, name1, name2, out);
@@ -2705,14 +2713,6 @@ fn compare_pair(
             puts(out, " are identical\n");
         }
         return 0;
-    }
-    if opts.brief {
-        puts(out, "Files ");
-        putb(out, name1);
-        puts(out, " and ");
-        putb(out, name2);
-        puts(out, " differ\n");
-        return 1;
     }
     if in_dir && !opts.brief {
         write_dir_header(opts, name1, name2, out);
@@ -3129,6 +3129,116 @@ fn compare_dirs(
     if err { 2 } else { status }
 }
 
+/* ---- GNU diff 3.8 long options --------------------------------------- */
+/* Sorted by long name so ambiguous-prefix listings match GNU diff.  Hidden
+ * options are included because getopt_long counts them when deciding whether
+ * a prefix is ambiguous. */
+const DL_NORMAL: u8 = 1;
+const DL_BRIEF: u8 = 2;
+const DL_REPORT_SAME: u8 = 3;
+const DL_UNIFIED: u8 = 4;
+const DL_CONTEXT: u8 = 5;
+const DL_ED: u8 = 6;
+const DL_RCS: u8 = 7;
+const DL_LABEL: u8 = 8;
+const DL_SIDE: u8 = 9;
+const DL_WIDTH: u8 = 10;
+const DL_LEFT: u8 = 11;
+const DL_SUPPRESS_COMMON: u8 = 12;
+const DL_EXPAND_TABS: u8 = 13;
+const DL_TABSIZE: u8 = 14;
+const DL_RECURSIVE: u8 = 15;
+const DL_NEW_FILE: u8 = 16;
+const DL_UNIDIR_NEW: u8 = 17;
+const DL_EXCLUDE: u8 = 18;
+const DL_EXCLUDE_FROM: u8 = 19;
+const DL_STARTING: u8 = 20;
+const DL_IGNORE_CASE: u8 = 21;
+const DL_IGNORE_TAB: u8 = 22;
+const DL_IGNORE_TRAIL: u8 = 23;
+const DL_IGNORE_SPACE: u8 = 24;
+const DL_IGNORE_ALL: u8 = 25;
+const DL_IGNORE_BLANK: u8 = 26;
+const DL_TEXT: u8 = 27;
+const DL_STRIP_CR: u8 = 28;
+const DL_MINIMAL: u8 = 29;
+const DL_HELP: u8 = 30;
+const DL_VERSION: u8 = 31;
+const DL_UNSUP_ARG: u8 = 40;
+const DL_UNSUP_NOARG: u8 = 41;
+const DL_UNSUP_OPT: u8 = 42;
+
+const DIFF_LONG_OPTS: &[(&[u8], u8)] = &[
+    (b"brief", DL_BRIEF),
+    (b"changed-group-format", DL_UNSUP_ARG),
+    (b"color", DL_UNSUP_OPT),
+    (b"context", DL_CONTEXT),
+    (b"ed", DL_ED),
+    (b"exclude", DL_EXCLUDE),
+    (b"exclude-from", DL_EXCLUDE_FROM),
+    (b"expand-tabs", DL_EXPAND_TABS),
+    (b"forward-ed", DL_UNSUP_NOARG),
+    (b"from-file", DL_UNSUP_ARG),
+    (b"help", DL_HELP),
+    (b"horizon-lines", DL_UNSUP_ARG),
+    (b"ifdef", DL_UNSUP_ARG),
+    (b"ignore-all-space", DL_IGNORE_ALL),
+    (b"ignore-blank-lines", DL_IGNORE_BLANK),
+    (b"ignore-case", DL_IGNORE_CASE),
+    (b"ignore-file-name-case", DL_UNSUP_NOARG),
+    (b"ignore-matching-lines", DL_UNSUP_ARG),
+    (b"ignore-space-change", DL_IGNORE_SPACE),
+    (b"ignore-tab-expansion", DL_IGNORE_TAB),
+    (b"ignore-trailing-space", DL_IGNORE_TRAIL),
+    (b"inhibit-hunk-merge", DL_UNSUP_NOARG),
+    (b"initial-tab", DL_UNSUP_NOARG),
+    (b"label", DL_LABEL),
+    (b"left-column", DL_LEFT),
+    (b"line-format", DL_UNSUP_ARG),
+    (b"minimal", DL_MINIMAL),
+    (b"new-file", DL_NEW_FILE),
+    (b"new-group-format", DL_UNSUP_ARG),
+    (b"new-line-format", DL_UNSUP_ARG),
+    (b"no-dereference", DL_UNSUP_NOARG),
+    (b"no-ignore-file-name-case", DL_UNSUP_NOARG),
+    (b"normal", DL_NORMAL),
+    (b"old-group-format", DL_UNSUP_ARG),
+    (b"old-line-format", DL_UNSUP_ARG),
+    (b"paginate", DL_UNSUP_NOARG),
+    (b"palette", DL_UNSUP_ARG),
+    (b"rcs", DL_RCS),
+    (b"recursive", DL_RECURSIVE),
+    (b"report-identical-files", DL_REPORT_SAME),
+    (b"sdiff-merge-assist", DL_UNSUP_NOARG),
+    (b"show-c-function", DL_UNSUP_NOARG),
+    (b"show-function-line", DL_UNSUP_ARG),
+    (b"side-by-side", DL_SIDE),
+    (b"speed-large-files", DL_UNSUP_NOARG),
+    (b"starting-file", DL_STARTING),
+    (b"strip-trailing-cr", DL_STRIP_CR),
+    (b"suppress-blank-empty", DL_UNSUP_NOARG),
+    (b"suppress-common-lines", DL_SUPPRESS_COMMON),
+    (b"tabsize", DL_TABSIZE),
+    (b"text", DL_TEXT),
+    (b"to-file", DL_UNSUP_ARG),
+    (b"unchanged-group-format", DL_UNSUP_ARG),
+    (b"unchanged-line-format", DL_UNSUP_ARG),
+    (b"unidirectional-new-file", DL_UNIDIR_NEW),
+    (b"unified", DL_UNIFIED),
+    (b"version", DL_VERSION),
+    (b"width", DL_WIDTH),
+];
+
+/* 0 = no argument, 1 = required argument, 2 = optional (`=ARG` only). */
+fn diff_long_arg(id: u8) -> u8 {
+    match id {
+        DL_LABEL | DL_EXCLUDE | DL_EXCLUDE_FROM | DL_STARTING | DL_WIDTH
+        | DL_TABSIZE | DL_UNSUP_ARG => 1,
+        DL_UNIFIED | DL_CONTEXT | DL_UNSUP_OPT => 2,
+        _ => 0,
+    }
+}
+
 /* ---- command entry ---------------------------------------------------- */
 
 pub(super) fn cmd_diff(
@@ -3182,140 +3292,117 @@ pub(super) fn cmd_diff(
             continue;
         }
         if !only_operands && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
-            let body = &a[2..];
             add_disp(&mut opts, a);
-            if body == b"help" {
-                putb(out, DIFF_HELP);
-                return 0;
-            }
-            if body == b"version" {
-                puts(out, "diff (Novus OS nsh) 1.0\n");
-                return 0;
-            }
-            if body == b"normal" {
-                opts.mode = Mode::Normal;
-            } else if body == b"brief" {
-                opts.brief = true;
-            } else if body == b"report-identical-files" {
-                opts.report_same = true;
-            } else if body == b"ed" {
-                opts.mode = Mode::Ed;
-            } else if body == b"rcs" {
-                opts.mode = Mode::Rcs;
-            } else if body == b"recursive" {
-                opts.recursive = true;
-            } else if body == b"new-file" {
-                opts.new_file = true;
-            } else if body == b"unidirectional-new-file" {
-                opts.unidir_new = true;
-            } else if body == b"ignore-case" {
-                opts.cmp.icase = true;
-            } else if body == b"ignore-tab-expansion" {
-                opts.cmp.tab_exp = true;
-            } else if body == b"ignore-trailing-space" {
-                opts.cmp.trail_space = true;
-            } else if body == b"ignore-space-change" {
-                opts.cmp.space_change = true;
-            } else if body == b"ignore-all-space" {
-                opts.cmp.all_space = true;
-            } else if body == b"ignore-blank-lines" {
-                opts.cmp.blank_lines = true;
-            } else if body == b"text" {
-                opts.cmp.text = true;
-            } else if body == b"strip-trailing-cr" {
-                opts.cmp.strip_cr = true;
-            } else if body == b"minimal" {
-                opts.cmp.minimal = true;
-            } else if body == b"unified" || body == b"context" {
-                opts.mode = if body == b"unified" { Mode::Unified } else { Mode::Context };
-                opts.context = 3;
-            } else if body.starts_with(b"unified=") {
-                opts.mode = Mode::Unified;
-                match parse_opt_num(&body[8..], b"context length", out) {
-                    Some(v) => opts.context = v,
-                    None => return 2,
-                }
-            } else if body.starts_with(b"context=") {
-                opts.mode = Mode::Context;
-                match parse_opt_num(&body[8..], b"context length", out) {
-                    Some(v) => opts.context = v,
-                    None => return 2,
-                }
-            } else if body == b"label" || body.starts_with(b"label=") {
-                let val: &[u8] = if body.starts_with(b"label=") {
-                    &body[6..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "diff: option '--label' requires an argument\n");
-                    puts(out, "diff: ");
-                    putb(out, DIFF_TRY);
-                    return 2;
-                };
-                if opts.nlabels < 2 {
-                    opts.labels[opts.nlabels] = Some(val);
-                    opts.nlabels += 1;
-                }
-            } else if body == b"exclude" || body.starts_with(b"exclude=") {
-                let val: &[u8] = if body.starts_with(b"exclude=") {
-                    &body[8..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "diff: option '--exclude' requires an argument\n");
-                    puts(out, "diff: ");
-                    putb(out, DIFF_TRY);
-                    return 2;
-                };
-                if opts.nexcludes < MAX_EXCLUDES {
-                    opts.excludes[opts.nexcludes] = val;
-                    opts.nexcludes += 1;
-                }
-            } else if body == b"exclude-from" || body.starts_with(b"exclude-from=") {
-                let val: &[u8] = if body.starts_with(b"exclude-from=") {
-                    &body[13..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "diff: option '--exclude-from' requires an argument\n");
-                    puts(out, "diff: ");
-                    putb(out, DIFF_TRY);
-                    return 2;
-                };
-                /* A local copy is needed because opts is borrowed mutably. */
-                let mut pathbuf = [0u8; PATH_MAX];
-                let plen = val.len().min(PATH_MAX - 1);
-                let mut q = 0usize;
-                while q < plen {
-                    pathbuf[q] = val[q];
-                    q += 1;
-                }
-                if !load_patterns(&pathbuf[..plen], shell, &mut opts, out) {
-                    return 2;
-                }
-            } else if body == b"starting-file" || body.starts_with(b"starting-file=") {
-                let val: &[u8] = if body.starts_with(b"starting-file=") {
-                    &body[14..]
-                } else if i + 1 < cmd.argc {
-                    i += 1;
-                    cmd.argv[i]
-                } else {
-                    puts(out, "diff: option '--starting-file' requires an argument\n");
-                    puts(out, "diff: ");
-                    putb(out, DIFF_TRY);
-                    return 2;
-                };
-                opts.starting = Some(val);
-            } else {
-                puts(out, "diff: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                puts(out, "diff: ");
-                putb(out, DIFF_TRY);
+            let (id, eqval, cname) = match super::cmds::long_opt_table_p(
+                "diff", a, DIFF_LONG_OPTS, out,
+            ) {
+                Ok(v) => v,
+                Err(()) => return 2,
+            };
+            let akind = diff_long_arg(id);
+            if akind == 0 && eqval.is_some() {
+                puts(out, "diff: option '--"); putb(out, cname);
+                puts(out, "' doesn't allow an argument\n");
+                puts(out, "diff: "); putb(out, DIFF_TRY);
                 return 2;
+            }
+            let mut val_opt: Option<&[u8]> = eqval;
+            if akind == 1 && val_opt.is_none() {
+                if i + 1 < cmd.argc { i += 1; val_opt = Some(cmd.argv[i]); }
+                else {
+                    puts(out, "diff: option '--"); putb(out, cname);
+                    puts(out, "' requires an argument\n");
+                    puts(out, "diff: "); putb(out, DIFF_TRY);
+                    return 2;
+                }
+            }
+            if id == DL_UNSUP_ARG || id == DL_UNSUP_NOARG || id == DL_UNSUP_OPT {
+                puts(out, "diff: option '--"); putb(out, cname);
+                puts(out, "' is not supported in nsh\n");
+                return 2;
+            }
+            match id {
+                DL_HELP => { putb(out, DIFF_HELP); return 0; }
+                DL_VERSION => { puts(out, "diff (Novus OS nsh) 1.0\n"); return 0; }
+                DL_NORMAL => opts.mode = Mode::Normal,
+                DL_BRIEF => opts.brief = true,
+                DL_REPORT_SAME => opts.report_same = true,
+                DL_ED => opts.mode = Mode::Ed,
+                DL_RCS => opts.mode = Mode::Rcs,
+                DL_RECURSIVE => opts.recursive = true,
+                DL_NEW_FILE => opts.new_file = true,
+                DL_UNIDIR_NEW => opts.unidir_new = true,
+                DL_IGNORE_CASE => opts.cmp.icase = true,
+                DL_IGNORE_TAB => opts.cmp.tab_exp = true,
+                DL_IGNORE_TRAIL => opts.cmp.trail_space = true,
+                DL_IGNORE_SPACE => opts.cmp.space_change = true,
+                DL_IGNORE_ALL => opts.cmp.all_space = true,
+                DL_IGNORE_BLANK => opts.cmp.blank_lines = true,
+                DL_TEXT => opts.cmp.text = true,
+                DL_STRIP_CR => opts.cmp.strip_cr = true,
+                DL_MINIMAL => opts.cmp.minimal = true,
+                DL_SIDE => opts.mode = Mode::SideBySide,
+                DL_LEFT => opts.left_column = true,
+                DL_SUPPRESS_COMMON => opts.suppress_common = true,
+                DL_EXPAND_TABS => opts.expand_tabs = true,
+                DL_WIDTH => {
+                    let v = val_opt.unwrap();
+                    match sdiff_num(v) {
+                        Some(n) if n > 0 => opts.width = n,
+                        _ => { sdiff_invalid_num(out, b"width", v); return 2; }
+                    }
+                }
+                DL_TABSIZE => {
+                    let v = val_opt.unwrap();
+                    match sdiff_num(v) {
+                        Some(n) if n > 0 => opts.tabsize = n,
+                        _ => { sdiff_invalid_num(out, b"tabsize", v); return 2; }
+                    }
+                }
+                DL_UNIFIED => {
+                    opts.mode = Mode::Unified;
+                    match eqval {
+                        Some(v) => match parse_opt_num(v, b"context length", out) {
+                            Some(n) => opts.context = n,
+                            None => return 2,
+                        },
+                        None => opts.context = 3,
+                    }
+                }
+                DL_CONTEXT => {
+                    opts.mode = Mode::Context;
+                    match eqval {
+                        Some(v) => match parse_opt_num(v, b"context length", out) {
+                            Some(n) => opts.context = n,
+                            None => return 2,
+                        },
+                        None => opts.context = 3,
+                    }
+                }
+                DL_LABEL => {
+                    let val = val_opt.unwrap();
+                    if opts.nlabels < 2 {
+                        opts.labels[opts.nlabels] = Some(val);
+                        opts.nlabels += 1;
+                    }
+                }
+                DL_EXCLUDE => {
+                    let val = val_opt.unwrap();
+                    if opts.nexcludes < MAX_EXCLUDES {
+                        opts.excludes[opts.nexcludes] = val;
+                        opts.nexcludes += 1;
+                    }
+                }
+                DL_EXCLUDE_FROM => {
+                    let val = val_opt.unwrap();
+                    let mut pathbuf = [0u8; PATH_MAX];
+                    let plen = val.len().min(PATH_MAX - 1);
+                    let mut q = 0usize;
+                    while q < plen { pathbuf[q] = val[q]; q += 1; }
+                    if !load_patterns(&pathbuf[..plen], shell, &mut opts, out) { return 2; }
+                }
+                DL_STARTING => opts.starting = Some(val_opt.unwrap()),
+                _ => return 2,
             }
             i += 1;
             continue;
@@ -3340,6 +3427,37 @@ pub(super) fn cmd_diff(
                     b'B' => { opts.cmp.blank_lines = true; k += 1; }
                     b'e' => { opts.mode = Mode::Ed; k += 1; }
                     b'n' => { opts.mode = Mode::Rcs; k += 1; }
+                    b'y' => { opts.mode = Mode::SideBySide; k += 1; }
+                    b't' => { opts.expand_tabs = true; k += 1; }
+                    b'd' => { opts.cmp.minimal = true; k += 1; }
+                    b'v' => { puts(out, "diff (Novus OS nsh) 1.0\n"); return 0; }
+                    b'p' | b'T' | b'l' => {
+                        puts(out, "diff: option '-"); out.write(&[c]);
+                        puts(out, "' is not supported in nsh\n");
+                        return 2;
+                    }
+                    b'F' | b'I' | b'D' => {
+                        puts(out, "diff: option '-"); out.write(&[c]);
+                        puts(out, "' is not supported in nsh\n");
+                        return 2;
+                    }
+                    b'W' => {
+                        let val: &[u8] = if k + 1 < a.len() {
+                            &a[k + 1..]
+                        } else if i + 1 < cmd.argc {
+                            used_next = true;
+                            cmd.argv[i + 1]
+                        } else {
+                            puts(out, "diff: option requires an argument -- 'W'\n");
+                            puts(out, "diff: "); putb(out, DIFF_TRY);
+                            return 2;
+                        };
+                        match sdiff_num(val) {
+                            Some(n) if n > 0 => opts.width = n,
+                            _ => { sdiff_invalid_num(out, b"width", val); return 2; }
+                        }
+                        k = a.len();
+                    }
                     b'u' | b'c' => {
                         opts.mode = if c == b'u' { Mode::Unified } else { Mode::Context };
                         opts.context = 3;

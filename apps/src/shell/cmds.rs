@@ -75,6 +75,7 @@ use super::users::cmd_users;
 use super::uptime::cmd_uptime;
 use super::who::cmd_who;
 use super::umask::cmd_umask;
+use super::getopts::cmd_getopts;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -145,7 +146,7 @@ fn long_ambig_msg(prog: &str, tok: &[u8], key: &[u8], opts: &[&[u8]], out: &mut 
  * aliases, in GNU's order) with an id.  Empty keys match every entry, so
  * `--=` and `--=x` report the same candidate list as coreutils.  Returns the
  * id, the `=VALUE` part when present (raw bytes), and the canonical name. */
-fn long_opt_table<'a>(
+pub(super) fn long_opt_table<'a>(
     prog: &str,
     tok: &'a [u8],
     table: &[(&'static [u8], u8)],
@@ -197,6 +198,73 @@ fn long_opt_table<'a>(
             qi += 1;
         }
         puts(out, "\nTry '");
+        puts(out, prog);
+        puts(out, " --help' for more information.\n");
+        return Err(());
+    }
+    let (name, id) = table[exact.or(hit).unwrap()];
+    let val = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+    Ok((id, val, name))
+}
+
+/* Same getopt_long lookup, but for tools (diffutils, patch) whose "Try"
+ * line also carries the program-name prefix. */
+pub(super) fn long_opt_table_p<'a>(
+    prog: &str,
+    tok: &'a [u8],
+    table: &[(&'static [u8], u8)],
+    out: &mut dyn Sink,
+) -> Result<(u8, Option<&'a [u8]>, &'static [u8]), ()> {
+    let body = &tok[2..];
+    let eq_at = body.iter().position(|&c| c == b'=');
+    let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+    let mut exact: Option<usize> = None;
+    let mut hit: Option<usize> = None;
+    let mut nmatch = 0usize;
+    let mut ti = 0usize;
+    while ti < table.len() {
+        let name = table[ti].0;
+        if name.starts_with(key) {
+            if name.len() == key.len() {
+                exact = Some(ti);
+                nmatch = 1;
+                break;
+            }
+            if hit.is_none() {
+                hit = Some(ti);
+            }
+            nmatch += 1;
+        }
+        ti += 1;
+    }
+    if nmatch == 0 {
+        puts(out, prog);
+        puts(out, ": unrecognized option '");
+        putb(out, tok);
+        puts(out, "'\n");
+        puts(out, prog);
+        puts(out, ": Try '");
+        puts(out, prog);
+        puts(out, " --help' for more information.\n");
+        return Err(());
+    }
+    if nmatch > 1 {
+        puts(out, prog);
+        puts(out, ": option '");
+        putb(out, tok);
+        puts(out, "' is ambiguous; possibilities:");
+        let mut qi = 0usize;
+        while qi < table.len() {
+            if table[qi].0.starts_with(key) {
+                puts(out, " '--");
+                putb(out, table[qi].0);
+                puts(out, "'");
+            }
+            qi += 1;
+        }
+        puts(out, "\n");
+        puts(out, prog);
+        puts(out, ": Try '");
         puts(out, prog);
         puts(out, " --help' for more information.\n");
         return Err(());
@@ -16434,6 +16502,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("uptime", cmd_uptime),
     ("who", cmd_who),
     ("umask", cmd_umask),
+    ("getopts", cmd_getopts),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

@@ -28,7 +28,85 @@ const MAX_LINES: usize = 4096;
 const MAX_HLINES: usize = 4096;
 const MAX_HUNKS: usize = 256;
 
-const PATCH_HELP: &str = "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n\nInput options:\n\n  -p NUM  --strip=NUM  Strip NUM leading components from file names.\n  -F LINES  --fuzz LINES  Set the fuzz factor to LINES for inexact matching.\n  -l  --ignore-whitespace  Ignore white space changes between patch and input.\n\n  -c  --context  Interpret the patch as a context difference.\n  -e  --ed  Interpret the patch as an ed script.\n  -n  --normal  Interpret the patch as a normal difference.\n  -u  --unified  Interpret the patch as a unified difference.\n\n  -N  --forward  Ignore patches that appear to be reversed or already applied.\n  -R  --reverse  Assume patches were created with old and new files swapped.\n\n  -i PATCHFILE  --input=PATCHFILE  Read patch from PATCHFILE instead of stdin.\n\nOutput options:\n\n  -o FILE  --output=FILE  Output patched files to FILE.\n  -r FILE  --reject-file=FILE  Output rejects to FILE.\n\n  -E  --remove-empty-files  Remove output files that are empty after patching.\n\nBackup and version control options:\n\n  -b  --backup  Back up the original contents of each file.\n  -z SUFFIX  --suffix=SUFFIX  Append SUFFIX to backup file names.\n\nMiscellaneous options:\n\n  -t  --batch  Ask no questions; skip bad-Prereq patches; assume reversed.\n  -f  --force  Like -t, but ignore bad-Prereq patches, and assume unreversed.\n  -s  --quiet  --silent  Work silently unless an error occurs.\n  --verbose  Output extra information about the work being done.\n  --dry-run  Do not actually change any files; just print what would happen.\n\n  -v  --version  Output version info.\n  --help  Output this help.\n";
+const PATCH_HELP: &str = "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n\nInput options:\n\n  -p NUM  --strip=NUM  Strip NUM leading components from file names.\n  -F LINES  --fuzz LINES  Set the fuzz factor to LINES for inexact matching.\n  -l  --ignore-whitespace  Ignore white space changes between patch and input.\n\n  -c  --context  Interpret the patch as a context difference.\n  -e  --ed  Interpret the patch as an ed script.\n  -n  --normal  Interpret the patch as a normal difference.\n  -u  --unified  Interpret the patch as a unified difference.\n\n  -N  --forward  Ignore patches that appear to be reversed or already applied.\n  -R  --reverse  Assume patches were created with old and new files swapped.\n\n  -i PATCHFILE  --input=PATCHFILE  Read patch from PATCHFILE instead of stdin.\n\nOutput options:\n\n  -o FILE  --output=FILE  Output patched files to FILE.\n  -r FILE  --reject-file=FILE  Output rejects to FILE.\n\n  -D NAME  --ifdef=NAME  Make merged if-then-else output using NAME.\n  --merge  Merge using conflict markers instead of creating reject files.\n  -E  --remove-empty-files  Remove output files that are empty after patching.\n\n  -Z  --set-utc  Set times of patched files, assuming diff uses UTC (GMT).\n  -T  --set-time  Likewise, assuming local time.\n\n  --quoting-style=WORD   output file names using quoting style WORD.\n    Valid WORDs are: literal, shell, shell-always, c, escape.\n    Default is taken from QUOTING_STYLE env variable, or 'shell' if unset.\n\nBackup and version control options:\n\n  -b  --backup  Back up the original contents of each file.\n  --backup-if-mismatch  Back up if the patch does not match exactly.\n  --no-backup-if-mismatch  Back up mismatches only if otherwise requested.\n\n  -V STYLE  --version-control=STYLE  Use STYLE version control.\n	STYLE is either 'simple', 'numbered', or 'existing'.\n  -B PREFIX  --prefix=PREFIX  Prepend PREFIX to backup file names.\n  -Y PREFIX  --basename-prefix=PREFIX  Prepend PREFIX to backup file basenames.\n  -z SUFFIX  --suffix=SUFFIX  Append SUFFIX to backup file names.\n\n  -g NUM  --get=NUM  Get files from RCS etc. if positive; ask if negative.\n\nMiscellaneous options:\n\n  -t  --batch  Ask no questions; skip bad-Prereq patches; assume reversed.\n  -f  --force  Like -t, but ignore bad-Prereq patches, and assume unreversed.\n  -s  --quiet  --silent  Work silently unless an error occurs.\n  --verbose  Output extra information about the work being done.\n  --dry-run  Do not actually change any files; just print what would happen.\n  --posix  Conform to the POSIX standard.\n\n  -d DIR  --directory=DIR  Change the working directory to DIR first.\n  --reject-format=FORMAT  Create 'context' or 'unified' rejects.\n  --binary  Read and write data in binary mode.\n  --read-only=BEHAVIOR  How to handle read-only input files: 'ignore' that they\n                        are read-only, 'warn' (default), or 'fail'.\n\n  -v  --version  Output version info.\n  --help  Output this help.\n\nReport bugs to <bug-patch@gnu.org>.\n";
+
+/* GNU patch getopt_long table in declaration order (the order decides the
+ * candidate list printed for ambiguous prefixes).  Ids are local to this
+ * file; unsupported options are listed so they get an explicit diagnostic
+ * instead of "unrecognized option". */
+const PA_STRIP: u8 = 1;
+const PA_FUZZ: u8 = 2;
+const PA_INPUT: u8 = 3;
+const PA_OUTPUT: u8 = 4;
+const PA_REJECT_FILE: u8 = 5;
+const PA_SUFFIX: u8 = 6;
+const PA_IGNORE_WS: u8 = 7;
+const PA_FORWARD: u8 = 8;
+const PA_REVERSE: u8 = 9;
+const PA_DRY_RUN: u8 = 10;
+const PA_QUIET: u8 = 11;
+const PA_VERBOSE: u8 = 12;
+const PA_FORCE: u8 = 13;
+const PA_BATCH: u8 = 14;
+const PA_BACKUP: u8 = 15;
+const PA_REMOVE_EMPTY: u8 = 16;
+const PA_UNIFIED: u8 = 17;
+const PA_CONTEXT: u8 = 18;
+const PA_NORMAL: u8 = 19;
+const PA_ED: u8 = 20;
+const PA_BINARY: u8 = 21;
+const PA_POSIX: u8 = 22;
+const PA_HELP: u8 = 23;
+const PA_VERSION: u8 = 24;
+const PA_UNSUP_ARG: u8 = 30;
+const PA_UNSUP_NOARG: u8 = 31;
+
+const PATCH_LONG_OPTS: [(&[u8], u8); 39] = [
+    (b"strip", PA_STRIP),
+    (b"silent", PA_QUIET),
+    (b"set-time", PA_UNSUP_NOARG),
+    (b"suffix", PA_SUFFIX),
+    (b"set-utc", PA_UNSUP_NOARG),
+    (b"remove-empty-files", PA_REMOVE_EMPTY),
+    (b"reject-file", PA_REJECT_FILE),
+    (b"reverse", PA_REVERSE),
+    (b"reject-format", PA_UNSUP_ARG),
+    (b"read-only", PA_UNSUP_ARG),
+    (b"version", PA_VERSION),
+    (b"version-control", PA_UNSUP_ARG),
+    (b"verbose", PA_VERBOSE),
+    (b"backup", PA_BACKUP),
+    (b"backup-if-mismatch", PA_UNSUP_NOARG),
+    (b"basename-prefix", PA_UNSUP_ARG),
+    (b"batch", PA_BATCH),
+    (b"binary", PA_BINARY),
+    (b"context", PA_CONTEXT),
+    (b"directory", PA_UNSUP_ARG),
+    (b"dry-run", PA_DRY_RUN),
+    (b"ed", PA_ED),
+    (b"force", PA_FORCE),
+    (b"forward", PA_FORWARD),
+    (b"fuzz", PA_FUZZ),
+    (b"get", PA_UNSUP_ARG),
+    (b"help", PA_HELP),
+    (b"ifdef", PA_UNSUP_ARG),
+    (b"ignore-whitespace", PA_IGNORE_WS),
+    (b"input", PA_INPUT),
+    (b"merge", PA_UNSUP_NOARG),
+    (b"normal", PA_NORMAL),
+    (b"no-backup-if-mismatch", PA_UNSUP_NOARG),
+    (b"output", PA_OUTPUT),
+    (b"posix", PA_POSIX),
+    (b"prefix", PA_UNSUP_ARG),
+    (b"quiet", PA_QUIET),
+    (b"quoting-style", PA_UNSUP_ARG),
+    (b"unified", PA_UNIFIED),
+];
+
+fn patch_opt_arg(id: u8) -> bool {
+    matches!(id, PA_STRIP | PA_FUZZ | PA_INPUT | PA_OUTPUT | PA_REJECT_FILE
+        | PA_SUFFIX | PA_UNSUP_ARG)
+}
 
 #[derive(Clone, Copy)]
 struct PLine {
@@ -358,55 +436,77 @@ pub(super) fn cmd_patch(
         let a = cmd.argv[i];
         if !end_opts && a == b"--" { end_opts = true; i += 1; continue; }
         if !end_opts && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let body = &a[2..];
-            let (name, val): (&[u8], Option<&[u8]>) = match body.iter().position(|&b| b == b'=') {
-                Some(p) => (&body[..p], Some(&body[p + 1..])),
-                None => (body, None),
+            let (id, eqval, cname) = match super::cmds::long_opt_table_p(
+                "patch", a, &PATCH_LONG_OPTS, out,
+            ) {
+                Ok(v) => v,
+                Err(()) => return 2,
             };
-            if name == b"help" { puts(out, PATCH_HELP); return 0; }
-            if name == b"version" { puts(out, "patch (Novus OS nsh) 1.0\n"); return 0; }
-            if name == b"strip" || name == b"fuzz" || name == b"input" || name == b"output"
-                || name == b"reject-file" || name == b"suffix" {
-                let v: &[u8] = if let Some(x) = val { x } else if i + 1 < cmd.argc {
-                    i += 1; cmd.argv[i]
-                } else {
-                    puts(out, "patch: option '--"); putb(out, name); puts(out, "' requires an argument\n");
+            if !patch_opt_arg(id) && eqval.is_some() {
+                puts(out, "patch: option '--"); putb(out, cname);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out); return 2;
+            }
+            let mut arg: Option<&[u8]> = eqval;
+            if patch_opt_arg(id) && arg.is_none() {
+                if i + 1 < cmd.argc { i += 1; arg = Some(cmd.argv[i]); }
+                else {
+                    puts(out, "patch: option '--"); putb(out, cname);
+                    puts(out, "' requires an argument\n");
                     try_help(out); return 2;
-                };
-                if name == b"strip" {
+                }
+            }
+            if id == PA_UNSUP_ARG || id == PA_UNSUP_NOARG {
+                puts(out, "patch: option '--"); putb(out, cname);
+                puts(out, "' is not supported in nsh\n");
+                return 2;
+            }
+            match id {
+                PA_HELP => { puts(out, PATCH_HELP); return 0; }
+                PA_VERSION => { puts(out, "patch (Novus OS nsh) 1.0\n"); return 0; }
+                PA_STRIP => {
+                    let v = arg.unwrap();
                     match parse_u32(v) { Some(x) => opts.strip = x as i32, None => { puts(out, "patch: invalid numeric argument '"); putb(out, v); puts(out, "'\n"); return 2; } }
-                } else if name == b"fuzz" {
+                }
+                PA_FUZZ => {
+                    let v = arg.unwrap();
                     match parse_u32(v) { Some(x) => opts.fuzz = x, None => { puts(out, "patch: invalid numeric argument '"); putb(out, v); puts(out, "'\n"); return 2; } }
-                } else if name == b"input" {
+                }
+                PA_INPUT => {
+                    let v = arg.unwrap();
                     if v.len() >= PATH_MAX { puts(out, "patch: patch file name too long\n"); return 2; }
                     let mut b = [0u8; PATH_MAX]; b[..v.len()].copy_from_slice(v);
                     opts.input = Some(b); opts.input_len = v.len();
-                } else if name == b"output" {
+                }
+                PA_OUTPUT => {
+                    let v = arg.unwrap();
                     if v.len() >= PATH_MAX { puts(out, "patch: output file name too long\n"); return 2; }
                     let mut b = [0u8; PATH_MAX]; b[..v.len()].copy_from_slice(v);
                     opts.out_file = Some(b); opts.out_len = v.len();
-                } else if name == b"reject-file" {
+                }
+                PA_REJECT_FILE => {
+                    let v = arg.unwrap();
                     if v.len() >= PATH_MAX { puts(out, "patch: reject file name too long\n"); return 2; }
                     let mut b = [0u8; PATH_MAX]; b[..v.len()].copy_from_slice(v);
                     opts.rej_file = Some(b); opts.rej_len = v.len();
-                } else {
+                }
+                PA_SUFFIX => {
+                    let v = arg.unwrap();
                     if v.len() >= 32 { puts(out, "patch: suffix too long\n"); return 2; }
                     opts.suffix = [0u8; 32]; opts.suffix[..v.len()].copy_from_slice(v); opts.suffix_len = v.len();
                 }
-            } else if name == b"ignore-whitespace" { opts.ignore_ws = true; }
-            else if name == b"forward" { opts.forward = true; }
-            else if name == b"reverse" { opts.reverse = true; }
-            else if name == b"dry-run" { opts.dry = true; }
-            else if name == b"quiet" || name == b"silent" { opts.quiet = true; }
-            else if name == b"verbose" { }
-            else if name == b"force" { opts.force = true; }
-            else if name == b"batch" { opts.batch = true; }
-            else if name == b"backup" { opts.backup = true; }
-            else if name == b"remove-empty-files" { opts.remove_empty = true; }
-            else if name == b"unified" || name == b"context" || name == b"normal" || name == b"ed" || name == b"binary" || name == b"posix" { }
-            else {
-                puts(out, "patch: unrecognized option '--"); putb(out, body); puts(out, "'\n");
-                try_help(out); return 2;
+                PA_IGNORE_WS => opts.ignore_ws = true,
+                PA_FORWARD => opts.forward = true,
+                PA_REVERSE => opts.reverse = true,
+                PA_DRY_RUN => opts.dry = true,
+                PA_QUIET => opts.quiet = true,
+                PA_VERBOSE | PA_UNIFIED | PA_CONTEXT | PA_NORMAL | PA_ED
+                    | PA_BINARY | PA_POSIX => {}
+                PA_FORCE => opts.force = true,
+                PA_BATCH => opts.batch = true,
+                PA_BACKUP => opts.backup = true,
+                PA_REMOVE_EMPTY => opts.remove_empty = true,
+                _ => return 2,
             }
             i += 1; continue;
         }
@@ -453,7 +553,13 @@ pub(super) fn cmd_patch(
                     b's' => { opts.quiet = true; k += 1; }
                     b'f' => { opts.force = true; k += 1; }
                     b't' => { opts.batch = true; k += 1; }
-                    b'u' | b'c' | b'n' | b'e' | b'v' => { k += 1; }
+                    b'v' => { puts(out, "patch (Novus OS nsh) 1.0\n"); return 0; }
+                    b'u' | b'c' | b'n' | b'e' => { k += 1; }
+                    b'D' | b'Z' | b'T' | b'V' | b'B' | b'Y' | b'g' | b'd' => {
+                        puts(out, "patch: option '-"); out.write(&[c]);
+                        puts(out, "' is not supported in nsh\n");
+                        return 2;
+                    }
                     _ => {
                         puts(out, "patch: invalid option -- '"); out.write(&[c]); puts(out, "'\n");
                         try_help(out); return 2;

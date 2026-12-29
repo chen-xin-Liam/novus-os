@@ -13991,8 +13991,8 @@ fn test_shell_posix_624_basenc_b2sum_pathchk_printenv(h: &mut Harness) {
         "diff: a: No such file or directory\ndiff: b: No such file or directory\nrc=2\n");
     h.expect_out("ndiff.help_line", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff --help | head -n 1",
         "Usage: diff [OPTION]... FILES\n");
-    h.expect_out("ndiff.bad_opt", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff -y a b; echo rc=$?",
-        "diff: invalid option -- 'y'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("ndiff.bad_opt", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; diff -J a b; echo rc=$?",
+        "diff: invalid option -- 'J'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
     h.expect_out("nshred._n0z", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 1234567890 > f; shred -n 0 -z -v f; echo rc=$?; wc -c f; od -An -tx1 f | head -c 40",
         "shred: f: pass 1/1 (000000)...\nrc=0\n4096 f\n 00 00 00 00 00 00 00 00 00 00 00 00 00 ");
     h.expect_out("nshred._exact", "rm -rf /tmp/t626; mkdir -p /tmp/t626; cd /tmp/t626; printf 0123456789abcdef > f; printf 000102030405060708090a0b0c0d0e0f > src; shred -x -n 1 --random-source=src f; echo rc=$?; od -An -tx1 f",
@@ -17298,7 +17298,7 @@ fn test_shell_posix_641_grep_diagnostics_regex(h: &mut Harness) {
         "grep: warning: --unix-byte-offsets (-u) is obsolete\napple 1\napple 10\nrc=0\n");
     h.expect_out("gre641.c152",
         "cd /tmp/t641; grep --color=bad apple f1 | wc -c; echo rc=$?",
-        "3821\nrc=0\n");
+        "4042\nrc=0\n");
     h.expect_out("gre641.c153",
         "cd /tmp/t641; grep --colour=bogus apple f1 | head -n1; echo rc=$?",
         "Usage: grep [OPTION]... PATTERNS [FILE]...\nrc=0\n");
@@ -24432,4 +24432,163 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
         "umask: 'u=q': invalid symbolic mode\nrc=1\n");
     h.expect_out("n680.umask.dashdash", "umask -- 077; umask", "0077\n");
     h.expect_out("n680.umask.reset", "umask 022; umask", "0022\n");
+
+    /* ---- batch 681: grep/diff/strings/patch help & options + getopts ---- */
+
+    h.expect_out("n681.grep.help_bytes", "grep --help | wc -c", "4042\n");
+    h.expect_out("n681.grep.help_head", "grep --help | head -n 2",
+        "Usage: grep [OPTION]... PATTERNS [FILE]...\nSearch for PATTERNS in each FILE.\n");
+    h.expect_out("n681.grep.help_perl", "grep --help | grep -c -- '--perl-regexp'", "1\n");
+    h.expect_out("n681.grep.help_footer", "grep --help | tail -n 2",
+        "GNU grep home page: <https://www.gnu.org/software/grep/>\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>\n");
+    h.expect_out("n681.grep.perl_short", "grep -P foo /tmp/n681_none; echo rc=$?",
+        "grep: option '-P' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.grep.perl_long", "grep --perl foo /tmp/n681_none; echo rc=$?",
+        "grep: option '--perl-regexp' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.grep.perl_arg_rejected", "grep --perl=x foo /tmp/n681_none | head -n 1; echo rc=$?",
+        "grep: option '--perl-regexp' doesn't allow an argument\nrc=0\n");
+
+    h.expect_out("n681.diff.help_bytes", "diff --help | wc -c", "5388\n");
+    h.expect_out("n681.diff.help_head", "diff --help | head -n 3",
+        "Usage: diff [OPTION]... FILES\nCompare FILES line by line.\n\n");
+    h.expect_out("n681.diff.help_side", "diff --help | grep -c -- '--side-by-side'", "1\n");
+    h.expect_out("n681.diff.help_footer", "diff --help | tail -n 2",
+        "GNU diffutils home page: <https://www.gnu.org/software/diffutils/>\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>\n");
+    h.expect_out("n681.diff.unrecognized", "diff --zzz; echo rc=$?",
+        "diff: unrecognized option '--zzz'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.ambig_re", "diff --re; echo rc=$?",
+        "diff: option '--re' is ambiguous; possibilities: '--recursive' '--report-identical-files'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.prefix_brief", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff --brie /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "Files /tmp/n681d/f1 and /tmp/n681d/f2 differ\nrc=1\n");
+    h.expect_out("n681.diff.side_y", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a\t\t\t\t\t\t\t\ta\nb\t\t\t\t\t\t\t      |\tc\nrc=1\n");
+    h.expect_out("n681.diff.side_long", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff --side-by-side --width=10 /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a\ta\nb   |\tc\nrc=1\n");
+    h.expect_out("n681.diff.width_short", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y -W10 /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a\ta\nb   |\tc\nrc=1\n");
+    h.expect_out("n681.diff.left_column", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y -W 10 --left-column /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a   (\nb   |\tc\nrc=1\n");
+    h.expect_out("n681.diff.suppress_common", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y -W 10 --suppress-common-lines /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "b   |\tc\nrc=1\n");
+    h.expect_out("n681.diff.expand_tabs", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y -W 10 -t /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a      a\nb   |  c\nrc=1\n");
+    h.expect_out("n681.diff.tabsize", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -y --tabsize=4 -W 20 /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "a\t\t\ta\nb\t\t |\tc\nrc=1\n");
+    h.expect_out("n681.diff.brief_beats_side", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -q -y /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "Files /tmp/n681d/f1 and /tmp/n681d/f2 differ\nrc=1\n");
+    h.expect_out("n681.diff.minimal_short", "rm -rf /tmp/n681d; mkdir -p /tmp/n681d; printf 'a\\nb\\n' > /tmp/n681d/f1; printf 'a\\nc\\n' > /tmp/n681d/f2; diff -d /tmp/n681d/f1 /tmp/n681d/f2; echo rc=$?",
+        "2c2\n< b\n---\n> c\nrc=1\n");
+    h.expect_out("n681.diff.version_short", "diff -v", "diff (Novus OS nsh) 1.0\n");
+    h.expect_out("n681.diff.invalid_width", "diff -W 0 -y /tmp/n681_none /tmp/n681_none2; echo rc=$?",
+        "diff: invalid width '0'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.invalid_width_str", "diff --width=x /tmp/n681_none /tmp/n681_none2; echo rc=$?",
+        "diff: invalid width 'x'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.invalid_tabsize", "diff --tabsize=0 /tmp/n681_none /tmp/n681_none2; echo rc=$?",
+        "diff: invalid tabsize '0'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.noarg_eq", "diff --brief=x a b; echo rc=$?",
+        "diff: option '--brief' doesn't allow an argument\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.width_missing", "diff --width; echo rc=$?",
+        "diff: option '--width' requires an argument\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n681.diff.color_unsupported", "diff --color=always a b; echo rc=$?",
+        "diff: option '--color' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.diff.ignore_matching_long", "diff --ignore-matching-lines x a b; echo rc=$?",
+        "diff: option '--ignore-matching-lines' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.diff.ignore_matching_short", "diff -I x a b; echo rc=$?",
+        "diff: option '-I' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.diff.function_short", "diff -F x a b; echo rc=$?",
+        "diff: option '-F' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.diff.ifdef_unsupported", "diff --ifdef=FOO a b; echo rc=$?",
+        "diff: option '--ifdef' is not supported in nsh\nrc=2\n");
+
+    h.expect_out("n681.strings.help_bytes", "strings --help | wc -c", "1596\n");
+    h.expect_out("n681.strings.help_head", "strings --help | head -n 2",
+        "Usage: strings [option(s)] [file(s)]\n Display printable strings in [file(s)] (stdin by default)\n");
+    h.expect_out("n681.strings.help_targets", "strings --help | tail -n 2 | head -n 1 | wc -c", "250\n");
+    h.expect_out("n681.strings.help_footer", "strings --help | tail -n 1",
+        "Report bugs to <https://sourceware.org/bugzilla/>\n");
+
+    h.expect_out("n681.patch.help_bytes", "patch --help | wc -c", "2956\n");
+    h.expect_out("n681.patch.help_head", "patch --help | head -n 1",
+        "Usage: patch [OPTION]... [ORIGFILE [PATCHFILE]]\n");
+    h.expect_out("n681.patch.help_ifdef", "patch --help | grep -c -- '--ifdef'", "1\n");
+    h.expect_out("n681.patch.help_footer", "patch --help | tail -n 1",
+        "Report bugs to <bug-patch@gnu.org>.\n");
+    h.expect_out("n681.patch.version_short", "patch -v", "patch (Novus OS nsh) 1.0\n");
+    h.expect_out("n681.patch.unrecognized", "patch --zzz </dev/null; echo rc=$?",
+        "patch: unrecognized option '--zzz'\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.ambig_ver", "patch --ver </dev/null; echo rc=$?",
+        "patch: option '--ver' is ambiguous; possibilities: '--version' '--version-control' '--verbose'\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.ambig_re_eq", "patch --re=x </dev/null; echo rc=$?",
+        "patch: option '--re=x' is ambiguous; possibilities: '--remove-empty-files' '--reject-file' '--reverse' '--reject-format' '--read-only'\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.ambig_s", "patch --s </dev/null; echo rc=$?",
+        "patch: option '--s' is ambiguous; possibilities: '--strip' '--silent' '--set-time' '--suffix' '--set-utc'\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.noarg_eq", "patch --reverse=x </dev/null; echo rc=$?",
+        "patch: option '--reverse' doesn't allow an argument\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.missing_arg", "patch --strip </dev/null; echo rc=$?",
+        "patch: option '--strip' requires an argument\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.prefix_help", "patch --he | wc -c", "2956\n");
+    h.expect_out("n681.patch.prefix_dry", "patch --dry </dev/null; echo rc=$?", "rc=0\n");
+    h.expect_out("n681.patch.ifdef_unsupported", "patch --ifdef X </dev/null; echo rc=$?",
+        "patch: option '--ifdef' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.ifdef_missing_arg", "patch --ifdef </dev/null; echo rc=$?",
+        "patch: option '--ifdef' requires an argument\npatch: Try 'patch --help' for more information.\nrc=2\n");
+    h.expect_out("n681.patch.merge_unsupported", "patch --merge </dev/null; echo rc=$?",
+        "patch: option '--merge' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.quoting_unsupported", "patch --quoting-style=shell </dev/null; echo rc=$?",
+        "patch: option '--quoting-style' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.read_only_unsupported", "patch --read-only=warn </dev/null; echo rc=$?",
+        "patch: option '--read-only' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.no_backup_unsupported", "patch --no-backup-if-mismatch </dev/null; echo rc=$?",
+        "patch: option '--no-backup-if-mismatch' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.short_D", "patch -D X </dev/null; echo rc=$?",
+        "patch: option '-D' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.short_Z", "patch -Z </dev/null; echo rc=$?",
+        "patch: option '-Z' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.short_V", "patch -V simple </dev/null; echo rc=$?",
+        "patch: option '-V' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.short_B", "patch -B p </dev/null; echo rc=$?",
+        "patch: option '-B' is not supported in nsh\nrc=2\n");
+    h.expect_out("n681.patch.short_d", "patch -d /tmp </dev/null; echo rc=$?",
+        "patch: option '-d' is not supported in nsh\nrc=2\n");
+
+    h.expect_out("n681.getopts.which", "which getopts; type getopts",
+        "getopts is a shell builtin\ngetopts is a shell builtin\n");
+    h.expect_out("n681.getopts.help_topic", "help getopts | head -n 2",
+        "Usage: getopts optstring name [arg ...]\nParse positional parameters or explicit ARGs as short options.\n");
+    h.expect_out("n681.getopts.usage_none", "getopts; echo rc=$?",
+        "getopts: usage: getopts optstring name [arg ...]\nrc=2\n");
+    h.expect_out("n681.getopts.usage_one", "getopts a; echo rc=$?",
+        "getopts: usage: getopts optstring name [arg ...]\nrc=2\n");
+    h.expect_out("n681.getopts.bad_name", "getopts a 1bad -a; echo rc=$?",
+        "getopts: 1bad: not a valid identifier\nrc=1\n");
+    h.expect_out("n681.getopts.bad_name_empty", "getopts a '' -a; echo rc=$?",
+        "getopts: : not a valid identifier\nrc=1\n");
+    h.expect_out("n681.getopts.name_too_long", "getopts a abcdefghijklmnopq -a; echo rc=$?",
+        "getopts: abcdefghijklmnopq: name too long (max 16 bytes)\nrc=1\n");
+    h.expect_out("n681.getopts.simple", "OPTIND=1; getopts a o -a; echo \"$?|$o|$OPTARG|$OPTIND\"", "0|a||2\n");
+    h.expect_out("n681.getopts.clears_optarg", "OPTIND=1; OPTARG=old; getopts a o -a; echo \"$?|$o|$OPTARG|$OPTIND\"", "0|a||2\n");
+    h.expect_out("n681.getopts.separate_arg", "OPTIND=1; getopts ab: o -a -b X tail; echo \"$?|$o|$OPTARG|$OPTIND\"; getopts ab: o -a -b X tail; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|a||2\n0|b|X|4\n");
+    h.expect_out("n681.getopts.attached_arg", "OPTIND=1; getopts ab: o -abX tail; echo \"$?|$o|$OPTARG|$OPTIND\"; getopts ab: o -abX tail; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|a||1\n0|b|X|2\n");
+    h.expect_out("n681.getopts.end_rc", "OPTIND=1; getopts ab: o -a -b X tail; getopts ab: o -a -b X tail; getopts ab: o -a -b X tail; echo \"$?|$o|$OPTIND\"",
+        "1|?|4\n");
+    h.expect_out("n681.getopts.reset_optind", "OPTIND=1; getopts ab: o -a -b X tail; getopts ab: o -a -b X tail; OPTIND=1; getopts ab: o -a -b X tail; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|a||2\n");
+    h.expect_out("n681.getopts.unknown_silent", "OPTIND=1; getopts :ab: o -z rest; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|?|z|2\n");
+    h.expect_out("n681.getopts.unknown_loud", "OPTIND=1; getopts ab: o -z rest; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "getopts: illegal option -- z\n0|?||2\n");
+    h.expect_out("n681.getopts.missing_arg_loud", "OPTIND=1; getopts ab: o -b; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "getopts: option requires an argument -- b\n0|?||2\n");
+    h.expect_out("n681.getopts.missing_arg_silent", "OPTIND=1; getopts :ab: o -b; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|:|b|2\n");
+    h.expect_out("n681.getopts.dashdash", "OPTIND=1; getopts ab o -- -a; echo \"$?|$o|$OPTIND\"", "1|?|2\n");
+    h.expect_out("n681.getopts.non_option", "OPTIND=1; getopts ab o x -a; echo \"$?|$o|$OPTIND\"", "1|?|1\n");
+    h.expect_out("n681.getopts.explicit_args", "OPTIND=1; set -- -a; getopts ab: o -b X; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|b|X|3\n");
+    h.expect_out("n681.getopts.positional", "OPTIND=1; set -- -a -b V; getopts ab: o; echo \"$?|$o|$OPTARG|$OPTIND\"; getopts ab: o; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|a||2\n0|b|V|4\n");
+    h.expect_out("n681.getopts.cluster_unknown_silent", "OPTIND=1; getopts :ab o -az; getopts :ab o -az; echo \"$?|$o|$OPTARG|$OPTIND\"",
+        "0|?|z|2\n");
 }
