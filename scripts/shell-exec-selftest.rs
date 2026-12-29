@@ -23992,4 +23992,155 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
         "users: invalid option -- 'Q'\nTry 'users --help' for more information.\nrc=1\n");
     h.expect_out("n677.users.option_after_operand", "users foo --he | head -n 1", "Usage: users [OPTION]... [FILE]\n");
     h.expect_out("n677.users.no_utmp_operand", "users -; echo rc=$?", "rc=0\n");
+
+    /* --- batch 678: GNU full help / long-option tables for env, mkdir,
+     * rmdir, groups, logname, sync, arch and the new uptime builtin. --- */
+    h.expect_out("n678.env.help_bytes", "env --help | wc -c", "1538\n");
+    h.expect_out("n678.env.help_head", "env --help | head -n 2",
+        "Usage: env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]\nSet each NAME to VALUE in the environment and run COMMAND.\n");
+    h.expect_out("n678.env.help_footer", "env --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/env>\nor available locally via: info '(coreutils) env invocation'\n");
+    h.expect_out("n678.env.prefix_help", "env --he | head -n 1",
+        "Usage: env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]\n");
+    h.expect_out("n678.env.version", "env --version", "env (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.env.prefix_version", "env --ver", "env (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.env.ambig_empty", "env --=; echo rc=$?",
+        "env: option '--=' is ambiguous; possibilities: '--ignore-environment' '--null' '--unset' '--chdir' '--default-signal' '--ignore-signal' '--block-signal' '--list-signal-handling' '--debug' '--split-string' '--help' '--version'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.ambig_empty_x", "env --=x; echo rc=$?",
+        "env: option '--=x' is ambiguous; possibilities: '--ignore-environment' '--null' '--unset' '--chdir' '--default-signal' '--ignore-signal' '--block-signal' '--list-signal-handling' '--debug' '--split-string' '--help' '--version'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.ambig_i", "env --i; echo rc=$?",
+        "env: option '--i' is ambiguous; possibilities: '--ignore-environment' '--ignore-signal'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.ambig_d", "env --d; echo rc=$?",
+        "env: option '--d' is ambiguous; possibilities: '--default-signal' '--debug'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.unrecognized", "env --bogus; echo rc=$?",
+        "env: unrecognized option '--bogus'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.invalid_short", "env -Q; echo rc=$?",
+        "env: invalid option -- 'Q'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.noarg_eq_help", "env --help=1; echo rc=$?",
+        "env: option '--help' doesn't allow an argument\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.noarg_eq_prefix", "env --he=1; echo rc=$?",
+        "env: option '--help' doesn't allow an argument\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.noarg_eq_ignore", "env --ignore-environment=1; echo rc=$?",
+        "env: option '--ignore-environment' doesn't allow an argument\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.need_arg_chdir_long", "env --chdir; echo rc=$?",
+        "env: option '--chdir' requires an argument\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.need_arg_chdir_short", "env -C; echo rc=$?",
+        "env: option requires an argument -- 'C'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.need_arg_split", "env -S; echo rc=$?",
+        "env: option requires an argument -- 'S'\nTry 'env --help' for more information.\nrc=125\n");
+    h.expect_out("n678.env.chdir_missing", "env -C /nope678 true; echo rc=$?",
+        "env: cannot change directory to '/nope678': No such file or directory\nrc=125\n");
+    h.expect_out("n678.env.chdir_runs", "mkdir -p /tmp/e678cd; env -C /tmp/e678cd pwd; pwd", "/tmp/e678cd\n/\n");
+    h.expect_out("n678.env.chdir_long_runs", "mkdir -p /tmp/e678cd; env --chdir=/tmp/e678cd pwd", "/tmp/e678cd\n");
+    h.expect_out("n678.env.debug_noop", "env -v FOO=bar env | grep '^FOO='", "FOO=bar\n");
+    h.expect_out("n678.env.signal_noop", "env --ignore-signal=TERM -i A=1 env | grep '^A='", "A=1\n");
+    h.expect_out("n678.env.cluster_null", "env -i0 A=1 env -0 | od -An -tx1", " 41 3d 31 00\n");
+    h.expect_out("n678.env.split_unsupported", "env -S 'echo hi'; echo rc=$?",
+        "env: option '--split-string' is not supported in nsh\nrc=125\n");
+
+    h.expect_out("n678.mkdir.help_bytes", "mkdir --help | wc -c", "997\n");
+    h.expect_out("n678.mkdir.help_head", "mkdir --help | head -n 1", "Usage: mkdir [OPTION]... DIRECTORY...\n");
+    h.expect_out("n678.mkdir.help_footer", "mkdir --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/mkdir>\nor available locally via: info '(coreutils) mkdir invocation'\n");
+    h.expect_out("n678.mkdir.version", "mkdir --version", "mkdir (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.mkdir.ambig_v", "mkdir --v; echo rc=$?",
+        "mkdir: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.ambig_empty_x", "mkdir --=x; echo rc=$?",
+        "mkdir: option '--=x' is ambiguous; possibilities: '--context' '--mode' '--parents' '--verbose' '--help' '--version'\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.noarg_eq_help", "mkdir --help=1; echo rc=$?",
+        "mkdir: option '--help' doesn't allow an argument\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.unrecognized", "mkdir --bogus; echo rc=$?",
+        "mkdir: unrecognized option '--bogus'\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.invalid_short", "mkdir -Q; echo rc=$?",
+        "mkdir: invalid option -- 'Q'\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.missing_operand", "mkdir --; echo rc=$?",
+        "mkdir: missing operand\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.need_arg_mode", "mkdir --mode; echo rc=$?",
+        "mkdir: option '--mode' requires an argument\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.need_arg_m", "mkdir -m; echo rc=$?",
+        "mkdir: option requires an argument -- 'm'\nTry 'mkdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.mkdir.verbose_created", "mkdir -v /tmp/k678v; echo rc=$?",
+        "mkdir: created directory '/tmp/k678v'\nrc=0\n");
+    h.expect_out("n678.mkdir.parents_verbose", "mkdir -pv /tmp/k678p/a/b; echo rc=$?",
+        "mkdir: created directory '/tmp/k678p'\nmkdir: created directory '/tmp/k678p/a'\nmkdir: created directory '/tmp/k678p/a/b'\nrc=0\n");
+    h.expect_out("n678.mkdir.context_noop", "mkdir -p /tmp/k678c; mkdir --context=1 /tmp/k678c/x; echo rc=$?; ls /tmp/k678c", "rc=0\nx\n");
+    h.expect_out("n678.mkdir.mode_prefix", "mkdir --mo=755 /tmp/k678m; echo rc=$?", "rc=0\n");
+
+    h.expect_out("n678.rmdir.help_bytes", "rmdir --help | wc -c", "788\n");
+    h.expect_out("n678.rmdir.help_head", "rmdir --help | head -n 1", "Usage: rmdir [OPTION]... DIRECTORY...\n");
+    h.expect_out("n678.rmdir.help_footer", "rmdir --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/rmdir>\nor available locally via: info '(coreutils) rmdir invocation'\n");
+    h.expect_out("n678.rmdir.version", "rmdir --version", "rmdir (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.rmdir.ambig_v", "rmdir --v; echo rc=$?",
+        "rmdir: option '--v' is ambiguous; possibilities: '--verbose' '--version'\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.ambig_empty_x", "rmdir --=x; echo rc=$?",
+        "rmdir: option '--=x' is ambiguous; possibilities: '--ignore-fail-on-non-empty' '--path' '--parents' '--verbose' '--help' '--version'\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.noarg_eq_verbose", "rmdir --verbose=1; echo rc=$?",
+        "rmdir: option '--verbose' doesn't allow an argument\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.unrecognized", "rmdir --bogus; echo rc=$?",
+        "rmdir: unrecognized option '--bogus'\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.invalid_short", "rmdir -Q; echo rc=$?",
+        "rmdir: invalid option -- 'Q'\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.missing_operand", "rmdir --; echo rc=$?",
+        "rmdir: missing operand\nTry 'rmdir --help' for more information.\nrc=1\n");
+    h.expect_out("n678.rmdir.verbose", "mkdir -p /tmp/r678a/b; rmdir -v /tmp/r678a/b; echo rc=$?",
+        "rmdir: removing directory, '/tmp/r678a/b'\nrc=0\n");
+    h.expect_out("n678.rmdir.parents_verbose", "mkdir -p /tmp/r678p/a/b; cd /tmp/r678p; rmdir -pv a/b; echo rc=$?",
+        "rmdir: removing directory, 'a/b'\nrmdir: removing directory, 'a'\nrc=0\n");
+    h.expect_out("n678.rmdir.path_alias", "mkdir -p /tmp/r678h/a/b; cd /tmp/r678h; rmdir --path a/b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n678.rmdir.prefix_parents", "mkdir -p /tmp/r678x/a/b; cd /tmp/r678x; rmdir --pa -p a/b; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n678.rmdir.nonempty_diag", "mkdir -p /tmp/r678n/x; touch /tmp/r678n/x/f; rmdir /tmp/r678n/x; echo rc=$?",
+        "rmdir: failed to remove '/tmp/r678n/x': directory not empty\nrc=1\n");
+
+    h.expect_out("n678.groups.help_bytes", "groups --help | wc -c", "561\n");
+    h.expect_out("n678.groups.help_footer", "groups --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/groups>\nor available locally via: info '(coreutils) groups invocation'\n");
+    h.expect_out("n678.groups.version", "groups --ver", "groups (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.groups.ambig_empty_x", "groups --=x; echo rc=$?",
+        "groups: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'groups --help' for more information.\nrc=1\n");
+    h.expect_out("n678.groups.noarg_eq_help", "groups --help=1; echo rc=$?",
+        "groups: option '--help' doesn't allow an argument\nTry 'groups --help' for more information.\nrc=1\n");
+    h.expect_out("n678.groups.prefix_help", "groups --he | head -n 1", "Usage: groups [OPTION]... [USERNAME]...\n");
+    h.expect_out("n678.logname.help_bytes", "logname --help | wc -c", "430\n");
+    h.expect_out("n678.logname.version", "logname --ver", "logname (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.logname.ambig_empty", "logname --=; echo rc=$?",
+        "logname: option '--=' is ambiguous; possibilities: '--help' '--version'\nTry 'logname --help' for more information.\nrc=1\n");
+    h.expect_out("n678.arch.help_bytes", "arch --help | wc -c", "416\n");
+    h.expect_out("n678.arch.version", "arch --ver", "arch (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.sync.help_bytes", "sync --help | wc -c", "667\n");
+    h.expect_out("n678.sync.help_footer", "sync --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/sync>\nor available locally via: info '(coreutils) sync invocation'\n");
+    h.expect_out("n678.sync.version_prefix", "sync --v", "sync (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.sync.ambig_empty_x", "sync --=x; echo rc=$?",
+        "sync: option '--=x' is ambiguous; possibilities: '--data' '--file-system' '--help' '--version'\nTry 'sync --help' for more information.\nrc=1\n");
+    h.expect_out("n678.sync.unrecognized", "sync --bogus; echo rc=$?",
+        "sync: unrecognized option '--bogus'\nTry 'sync --help' for more information.\nrc=1\n");
+
+    h.expect_out("n678.uptime.which", "which uptime", "uptime is a shell builtin\n");
+    h.expect_out("n678.uptime.type", "type uptime", "uptime is a shell builtin\n");
+    h.expect_out("n678.uptime.help_topic", "help uptime | head -n 2", "Usage:\n uptime [options]\n");
+    h.expect_out("n678.uptime.help_bytes", "uptime --help | wc -c", "241\n");
+    h.expect_out("n678.uptime.help_head", "uptime --help | head -n 2", "\nUsage:\n");
+    h.expect_out("n678.uptime.help_footer", "uptime --help | tail -n 1", "For more details see uptime(1).\n");
+    h.expect_out("n678.uptime.prefix_help", "uptime --he | head -n 2", "\nUsage:\n");
+    h.expect_out("n678.uptime.version", "uptime --version", "uptime (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.uptime.prefix_version", "uptime --ver", "uptime (Novus OS nsh) 1.0\n");
+    h.expect_out("n678.uptime.ambig_empty_x", "uptime --=x | head -n 1",
+        "uptime: option '--=x' is ambiguous; possibilities: '--pretty' '--help' '--since' '--version'\n");
+    h.expect_out("n678.uptime.unrecognized", "uptime --bogus | head -n 1",
+        "uptime: unrecognized option '--bogus'\n");
+    h.expect_out("n678.uptime.invalid_short", "uptime -Q | head -n 1", "uptime: invalid option -- 'Q'\n");
+    h.expect_out("n678.uptime.noarg_eq_help", "uptime --help=1 | head -n 1",
+        "uptime: option '--help' doesn't allow an argument\n");
+    h.expect_out("n678.uptime.extra_operand", "uptime foo | head -n 2", "\nUsage:\n");
+    h.expect_out("n678.uptime.default", "uptime; echo rc=$?",
+        " 21:30:05 up 0 min,  1 user,  load average: 0.00, 0.00, 0.00\nrc=0\n");
+    h.expect_out("n678.uptime.pretty", "uptime -p; echo rc=$?", "up 0 minutes\nrc=0\n");
+    h.expect_out("n678.uptime.pretty_long", "uptime --pre; echo rc=$?", "up 0 minutes\nrc=0\n");
+    h.expect_out("n678.uptime.since", "uptime -s; echo rc=$?", "2026-12-21 21:30:05\nrc=0\n");
+    h.expect_out("n678.uptime.since_long", "uptime --since; echo rc=$?", "2026-12-21 21:30:05\nrc=0\n");
+    h.expect_out("n678.uptime.cluster_help", "uptime -ph | head -n 2", "\nUsage:\n");
+    h.expect_out("n678.uptime.dashdash_operand", "uptime -- foo | head -n 2", "\nUsage:\n");
 }

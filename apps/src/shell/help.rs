@@ -78,4 +78,5 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("hostid", "Usage: hostid [OPTION]\nPrint the numeric identifier (in hexadecimal) for the current host.\n      --help     display this help and exit\n      --version  output version information and exit\n"),
     ("tty", "Usage: tty [OPTION]...\nPrint the file name of the terminal connected to standard input.\n  -s, --silent, --quiet   print nothing, only return an exit status\n      --help     display this help and exit\n      --version  output version information and exit\n"),
     ("users", "Usage: users [OPTION]... [FILE]\nOutput who is currently logged in according to FILE.\nIf FILE is not specified, use /var/run/utmp.  /var/log/wtmp as FILE is common.\n\n      --help     display this help and exit\n      --version  output version information and exit\n"),
+    ("uptime", "Usage:\n uptime [options]\n\nOptions:\n -p, --pretty   show uptime in pretty format\n -h, --help     display this help and exit\n -s, --since    system up since\n -V, --version  output version information and exit\n\nFor more details see uptime(1).\n"),
 ];

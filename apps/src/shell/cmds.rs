@@ -72,6 +72,7 @@ use super::nproc::cmd_nproc;
 use super::hostid::cmd_hostid;
 use super::tty::cmd_tty;
 use super::users::cmd_users;
+use super::uptime::cmd_uptime;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -3715,58 +3716,145 @@ fn mkdir_one(_shell: &Shell, ap: &str) -> bool {
     fs::mkdir(ap)
 }
 
+const MKDIR_HELP: &str = r#"Usage: mkdir [OPTION]... DIRECTORY...
+Create the DIRECTORY(ies), if they do not already exist.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -m, --mode=MODE   set file mode (as in chmod), not a=rwx - umask
+  -p, --parents     no error if existing, make parent directories as needed
+  -v, --verbose     print a message for each created directory
+  -Z                   set SELinux security context of each created directory
+                         to the default type
+      --context[=CTX]  like -Z, or if CTX is specified then set the SELinux
+                         or SMACK security context to CTX
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/mkdir>
+or available locally via: info '(coreutils) mkdir invocation'
+"#;
+
 fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* Only the exact word "-p" was recognized, so the very common `mkdir -pv
-     * a/b` (and `-pm`, and `--parents`) fell through to the operand list and
-     * created a directory literally named "-pv" in the current directory
-     * before failing on the real path. Bundled flags are split here and an
-     * unknown switch aborts the command instead of becoming a file name. */
+    /* GNU coreutils 8.32 getopt_long scanning. `-p`/`-v` and their long
+     * spellings create directories; `-m`/`-Z`/`--context` are accepted as
+     * compatibility switches (NovusFS has a flat permission model with no
+     * mode or SELinux metadata to store). Unknown options abort before any
+     * directory is created, and all diagnostics carry GNU's Try footer. */
     let mut parents = false;
     let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut pc = 0;
+    let mut pc = 0usize;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let opts_tbl: [&[u8]; 6] = [
+        b"context", b"mode", b"parents", b"verbose", b"help", b"version",
+    ];
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--parents" {
-                parents = true;
-                continue;
-            }
-            if a == b"--verbose" {
-                verbose = true;
-                continue;
-            }
-            if a.starts_with(b"--") {
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let (idx, count) = long_resolve_table(key, &opts_tbl);
+            if count == 0 {
                 puts(out, "mkdir: unrecognized option '");
                 putb(out, a);
-                puts(out, "'\n");
+                puts(out, "'\nTry 'mkdir --help' for more information.\n");
                 return 1;
             }
-            for &f in &a[1..] {
-                match f {
-                    b'p' => parents = true,
-                    b'v' => verbose = true,
+            if count > 1 {
+                long_ambig_msg("mkdir", a, key, &opts_tbl, out);
+                return 1;
+            }
+            let name = opts_tbl[idx];
+            let need_arg = name == b"mode";
+            let opt_arg = name == b"context";
+            if eq_at.is_some() && !need_arg && !opt_arg {
+                puts(out, "mkdir: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\nTry 'mkdir --help' for more information.\n");
+                return 1;
+            }
+            if need_arg && eq_at.is_none() {
+                if k + 1 < cmd.argc {
+                    k += 1;
+                } else {
+                    puts(out, "mkdir: option '--mode' requires an argument\nTry 'mkdir --help' for more information.\n");
+                    return 1;
+                }
+            }
+            if name == b"help" {
+                out.write(MKDIR_HELP.as_bytes());
+                return 0;
+            }
+            if name == b"version" {
+                puts(out, "mkdir (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if name == b"parents" {
+                parents = true;
+            } else if name == b"verbose" {
+                verbose = true;
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b'p' => {
+                        parents = true;
+                        j += 1;
+                    }
+                    b'v' => {
+                        verbose = true;
+                        j += 1;
+                    }
+                    b'Z' => {
+                        j += 1;
+                    }
+                    b'm' => {
+                        if j + 1 < a.len() {
+                            break;
+                        }
+                        if k + 1 < cmd.argc {
+                            k += 1;
+                            break;
+                        }
+                        puts(out, "mkdir: option requires an argument -- 'm'\nTry 'mkdir --help' for more information.\n");
+                        return 1;
+                    }
                     _ => {
                         puts(out, "mkdir: invalid option -- '");
-                        putc(out, f);
-                        puts(out, "'\n");
+                        putc(out, ch);
+                        puts(out, "'\nTry 'mkdir --help' for more information.\n");
                         return 1;
                     }
                 }
             }
-        } else if pc < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+        k += 1;
     }
     /* No operand used to run the loop zero times and return 0, so `mkdir`
      * with an expanded-to-nothing variable reported success and the installer
      * that trusted it wrote into a directory that was never created. */
     if pc == 0 {
-        puts(out, "mkdir: missing operand\n");
+        puts(out, "mkdir: missing operand\nTry 'mkdir --help' for more information.\n");
         return 1;
     }
     let mut status = 0;
@@ -4198,56 +4286,163 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     status
 }
 
+const RMDIR_HELP: &str = r#"Usage: rmdir [OPTION]... DIRECTORY...
+Remove the DIRECTORY(ies), if they are empty.
+
+      --ignore-fail-on-non-empty
+                  ignore each failure that is solely because a directory
+                    is non-empty
+  -p, --parents   remove DIRECTORY and its ancestors; e.g., 'rmdir -p a/b/c' is
+                    similar to 'rmdir a/b/c a/b a'
+  -v, --verbose   output a diagnostic for every directory processed
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/rmdir>
+or available locally via: info '(coreutils) rmdir invocation'
+"#;
+
 fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* rmdir never looked at a single argument: `rmdir -p a/b` tried to remove
-     * a directory called "-p" and then died on "no such file", `rmdir -- x`
-     * did the same with "--", and `rmdir .` on an empty directory really
-     * unlinked the shell's own cwd and left the session standing in a
-     * directory that no longer existed. The literal "." / ".." refusal is
-     * the one GNU rmdir makes, and it is the only thing standing between a
-     * typo and a dangling cwd. */
+    /* GNU coreutils 8.32 option scanning: --path is getopt_long's hidden
+     * equivalent of --parents (same semantic id, so prefixes matching both
+     * are accepted rather than reported ambiguous), while empty prefixes
+     * (`--=`, `--=x`) list both in the ambiguity candidates. */
     let mut parents = false;
     let mut ignore_nonempty = false;
+    let mut verbose = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut pc = 0;
+    let mut pc = 0usize;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
+    let opts_tbl: [(&[u8], u8); 6] = [
+        (b"ignore-fail-on-non-empty", 1),
+        (b"path", 2),
+        (b"parents", 2),
+        (b"verbose", 3),
+        (b"help", 4),
+        (b"version", 5),
+    ];
+    let mut k = 1usize;
+    while k < cmd.argc {
         let a = cmd.argv[k];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--parents" {
-                parents = true;
-                continue;
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let mut exact_id: Option<u8> = None;
+            let mut first_id: Option<u8> = None;
+            let mut uniq = [0u8; 6];
+            let mut nuniq = 0usize;
+            let mut ti = 0usize;
+            while ti < opts_tbl.len() {
+                let (name, id) = opts_tbl[ti];
+                if name.starts_with(key) {
+                    if name.len() == key.len() {
+                        exact_id = Some(id);
+                    }
+                    let mut seen = false;
+                    let mut qi = 0usize;
+                    while qi < nuniq {
+                        if uniq[qi] == id {
+                            seen = true;
+                        }
+                        qi += 1;
+                    }
+                    if !seen && nuniq < uniq.len() {
+                        uniq[nuniq] = id;
+                        nuniq += 1;
+                    }
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                    }
+                }
+                ti += 1;
             }
-            if a == b"--ignore-fail-on-non-empty" {
-                ignore_nonempty = true;
-                continue;
-            }
-            if a.starts_with(b"--") {
+            if nuniq == 0 {
                 puts(out, "rmdir: unrecognized option '");
                 putb(out, a);
-                puts(out, "'\n");
+                puts(out, "'\nTry 'rmdir --help' for more information.\n");
                 return 1;
             }
-            for &f in &a[1..] {
-                match f {
+            if exact_id.is_none() && nuniq > 1 {
+                puts(out, "rmdir: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut q = 0usize;
+                while q < opts_tbl.len() {
+                    let (name, _) = opts_tbl[q];
+                    if name.starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, name);
+                        puts(out, "'");
+                    }
+                    q += 1;
+                }
+                puts(out, "\nTry 'rmdir --help' for more information.\n");
+                return 1;
+            }
+            let id = exact_id.or(first_id).unwrap();
+            let canon: &[u8] = match id {
+                1 => b"ignore-fail-on-non-empty",
+                2 => b"parents",
+                3 => b"verbose",
+                4 => b"help",
+                _ => b"version",
+            };
+            if eq_at.is_some() {
+                puts(out, "rmdir: option '--");
+                putb(out, canon);
+                puts(out, "' doesn't allow an argument\nTry 'rmdir --help' for more information.\n");
+                return 1;
+            }
+            match id {
+                1 => ignore_nonempty = true,
+                2 => parents = true,
+                3 => verbose = true,
+                4 => {
+                    out.write(RMDIR_HELP.as_bytes());
+                    return 0;
+                }
+                _ => {
+                    puts(out, "rmdir (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut j = 1usize;
+            while j < a.len() {
+                match a[j] {
                     b'p' => parents = true,
-                    _ => {
+                    b'v' => verbose = true,
+                    ch => {
                         puts(out, "rmdir: invalid option -- '");
-                        putc(out, f);
-                        puts(out, "'\n");
+                        putc(out, ch);
+                        puts(out, "'\nTry 'rmdir --help' for more information.\n");
                         return 1;
                     }
                 }
+                j += 1;
             }
-        } else if pc < MAX_ARGS {
+            k += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+        k += 1;
     }
     if pc == 0 {
-        puts(out, "rmdir: missing operand\n");
+        puts(out, "rmdir: missing operand\nTry 'rmdir --help' for more information.\n");
         return 1;
     }
     let mut status = 0;
@@ -4274,6 +4469,11 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 break;
             }
             let ap = to_str(&abs[..n]);
+            if verbose {
+                puts(out, "rmdir: removing directory, '");
+                putb(out, arg);
+                puts(out, "'\n");
+            }
             let rc = fs::rmdir(ap);
             if rc != 0 {
                 if !(ignore_nonempty && rc == sys::SVC_ENOTEMPTY) {
@@ -5759,6 +5959,81 @@ fn env_die_125(out: &mut dyn Sink, msg: &str) -> i32 {
 /// Before this batch `env` ignored every argument and always printed the
 /// shell's variables, so `env FOO=bar cmd`, `env -i`, `env -u PATH` and
 /// `env -0` all did the wrong thing.
+const ENV_HELP: &str = r#"Usage: env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]
+Set each NAME to VALUE in the environment and run COMMAND.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -i, --ignore-environment  start with an empty environment
+  -0, --null           end each output line with NUL, not newline
+  -u, --unset=NAME     remove variable from the environment
+  -C, --chdir=DIR      change working directory to DIR
+  -S, --split-string=S  process and split S into separate arguments;
+                        used to pass multiple arguments on shebang lines
+      --block-signal[=SIG]    block delivery of SIG signal(s) to COMMAND
+      --default-signal[=SIG]  reset handling of SIG signal(s) to the default
+      --ignore-signal[=SIG]   set handling of SIG signals(s) to do nothing
+      --list-signal-handling  list non default signal handling to stderr
+  -v, --debug          print verbose information for each processing step
+      --help     display this help and exit
+      --version  output version information and exit
+
+A mere - implies -i.  If no COMMAND, print the resulting environment.
+
+SIG may be a signal name like 'PIPE', or a signal number like '13'.
+Without SIG, all known signals are included.  Multiple signals can be
+comma-separated.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/env>
+or available locally via: info '(coreutils) env invocation'
+"#;
+const ENV_LONGS: [(&[u8], u8); 12] = [
+    (b"ignore-environment", 1),
+    (b"null", 2),
+    (b"unset", 3),
+    (b"chdir", 4),
+    (b"default-signal", 5),
+    (b"ignore-signal", 6),
+    (b"block-signal", 7),
+    (b"list-signal-handling", 8),
+    (b"debug", 9),
+    (b"split-string", 10),
+    (b"help", 11),
+    (b"version", 12),
+];
+
+fn env_chdir(shell: &mut Shell, val: &[u8], out: &mut dyn Sink) -> bool {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(val, &mut abs);
+    if n == 0 {
+        puts(out, "env: cannot change directory to '");
+        putb(out, val);
+        puts(out, "': File name too long\n");
+        return false;
+    }
+    let ap = to_str(&abs[..n]);
+    match fs::stat(ap) {
+        Some(st) if st.mode == fs::MODE_DIR => {
+            shell.cwd[..n].copy_from_slice(&abs[..n]);
+            shell.cwd_len = n;
+            true
+        }
+        Some(_) => {
+            puts(out, "env: cannot change directory to '");
+            putb(out, val);
+            puts(out, "': Not a directory\n");
+            false
+        }
+        None => {
+            puts(out, "env: cannot change directory to '");
+            putb(out, val);
+            puts(out, "': No such file or directory\n");
+            false
+        }
+    }
+}
+
 fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut clear = false;
     let mut null = false;
@@ -5766,6 +6041,7 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut unset_n = 0usize;
     let mut assigns: [(&[u8], &[u8]); MAX_ARGS] = [(&[], &[]); MAX_ARGS];
     let mut assign_n = 0usize;
+    let mut chdir: Option<&[u8]> = None;
     let mut k = 1usize;
     let mut opts_done = false;
     while k < cmd.argc {
@@ -5775,58 +6051,177 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             k += 1;
             continue;
         }
-        if !opts_done && (a == b"-i" || a == b"--ignore-environment" || a == b"-") {
+        if !opts_done && a == b"-" {
             clear = true;
             k += 1;
             continue;
         }
-        if !opts_done && (a == b"-0" || a == b"--null") {
-            null = true;
-            k += 1;
-            continue;
-        }
-        if !opts_done && (a == b"-u" || a == b"--unset") {
-            if k + 1 >= cmd.argc {
-                if a == b"-u" {
-                    return env_die_125(out, "env: option requires an argument -- 'u'");
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let mut exact: Option<u8> = None;
+            let mut hit: Option<u8> = None;
+            let mut count = 0usize;
+            let mut ti = 0usize;
+            while ti < ENV_LONGS.len() {
+                let (name, id) = ENV_LONGS[ti];
+                if name.starts_with(key) {
+                    count += 1;
+                    if hit.is_none() {
+                        hit = Some(id);
+                    }
+                    if name.len() == key.len() {
+                        exact = Some(id);
+                    }
                 }
-                return env_die_125(out, "env: option '--unset' requires an argument");
+                ti += 1;
             }
-            k += 1;
-            if unset_n < unsets.len() {
-                unsets[unset_n] = cmd.argv[k];
-                unset_n += 1;
-            }
-            k += 1;
-            continue;
-        }
-        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'u' {
-            if unset_n < unsets.len() {
-                unsets[unset_n] = &a[2..];
-                unset_n += 1;
-            }
-            k += 1;
-            continue;
-        }
-        if !opts_done && a.starts_with(b"--unset=") {
-            if unset_n < unsets.len() {
-                unsets[unset_n] = &a[b"--unset=".len()..];
-                unset_n += 1;
-            }
-            k += 1;
-            continue;
-        }
-        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
-            if a.starts_with(b"--") {
+            if count == 0 {
                 puts(out, "env: unrecognized option '");
                 putb(out, a);
                 puts(out, "'\nTry 'env --help' for more information.\n");
                 return 125;
             }
-            puts(out, "env: invalid option -- '");
-            putc(out, a[1]);
-            puts(out, "'\nTry 'env --help' for more information.\n");
-            return 125;
+            if count > 1 && exact.is_none() {
+                puts(out, "env: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut qi = 0usize;
+                while qi < ENV_LONGS.len() {
+                    let (name, _) = ENV_LONGS[qi];
+                    if name.starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, name);
+                        puts(out, "'");
+                    }
+                    qi += 1;
+                }
+                puts(out, "\nTry 'env --help' for more information.\n");
+                return 125;
+            }
+            let id = exact.or(hit).unwrap();
+            let canon: &[u8] = match id {
+                1 => b"ignore-environment",
+                2 => b"null",
+                3 => b"unset",
+                4 => b"chdir",
+                5 => b"default-signal",
+                6 => b"ignore-signal",
+                7 => b"block-signal",
+                8 => b"list-signal-handling",
+                9 => b"debug",
+                10 => b"split-string",
+                11 => b"help",
+                _ => b"version",
+            };
+            let no_arg = id == 1 || id == 2 || id == 8 || id == 9 || id == 11 || id == 12;
+            let need_arg = id == 3 || id == 4 || id == 10;
+            if no_arg && eq_at.is_some() {
+                puts(out, "env: option '--");
+                putb(out, canon);
+                puts(out, "' doesn't allow an argument\nTry 'env --help' for more information.\n");
+                return 125;
+            }
+            let mut val: Option<&[u8]> = match eq_at {
+                Some(q) => Some(&body[q + 1..]),
+                None => None,
+            };
+            if need_arg {
+                if val.is_none() {
+                    if k + 1 < cmd.argc {
+                        k += 1;
+                        val = Some(cmd.argv[k]);
+                    } else {
+                        puts(out, "env: option '--");
+                        putb(out, canon);
+                        puts(out, "' requires an argument\nTry 'env --help' for more information.\n");
+                        return 125;
+                    }
+                }
+            }
+            match id {
+                1 => clear = true,
+                2 => null = true,
+                3 => {
+                    if unset_n < unsets.len() {
+                        unsets[unset_n] = val.unwrap_or(b"");
+                        unset_n += 1;
+                    }
+                }
+                4 => chdir = val,
+                5 | 6 | 7 | 8 | 9 => {
+                    /* Signal-handling and debug switches are no-ops: nsh has
+                     * no signal dispositions or child process debugger. */
+                }
+                10 => {
+                    puts(out, "env: option '--split-string' is not supported in nsh\n");
+                    return 125;
+                }
+                11 => {
+                    out.write(ENV_HELP.as_bytes());
+                    return 0;
+                }
+                _ => {
+                    puts(out, "env (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut j = 1usize;
+            while j < a.len() {
+                let ch = a[j];
+                match ch {
+                    b'i' => {
+                        clear = true;
+                        j += 1;
+                    }
+                    b'0' => {
+                        null = true;
+                        j += 1;
+                    }
+                    b'v' => {
+                        j += 1;
+                    }
+                    b'u' | b'C' | b'S' => {
+                        let val: &[u8];
+                        if j + 1 < a.len() {
+                            val = &a[j + 1..];
+                        } else if k + 1 < cmd.argc {
+                            k += 1;
+                            val = cmd.argv[k];
+                        } else {
+                            puts(out, "env: option requires an argument -- '");
+                            putc(out, ch);
+                            puts(out, "'\nTry 'env --help' for more information.\n");
+                            return 125;
+                        }
+                        if ch == b'u' {
+                            if unset_n < unsets.len() {
+                                unsets[unset_n] = val;
+                                unset_n += 1;
+                            }
+                        } else if ch == b'C' {
+                            chdir = Some(val);
+                        } else {
+                            puts(out, "env: option '--split-string' is not supported in nsh\n");
+                            return 125;
+                        }
+                        break;
+                    }
+                    _ => {
+                        puts(out, "env: invalid option -- '");
+                        putc(out, ch);
+                        puts(out, "'\nTry 'env --help' for more information.\n");
+                        return 125;
+                    }
+                }
+            }
+            k += 1;
+            continue;
         }
         if let Some(pair) = env_assign_split(a) {
             if assign_n < assigns.len() {
@@ -5837,6 +6232,14 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             continue;
         }
         break;
+    }
+    let mut saved_cwd = [0u8; PATH_MAX];
+    let saved_cwd_len = shell.cwd_len;
+    saved_cwd[..saved_cwd_len].copy_from_slice(&shell.cwd[..saved_cwd_len]);
+    if let Some(cd) = chdir {
+        if !env_chdir(shell, cd, out) {
+            return 125;
+        }
     }
     let saved_vars = shell.vars;
     let saved_vcount = shell.vcount;
@@ -5853,6 +6256,8 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
         env_print_vars(shell, out, null);
         shell.vars = saved_vars;
         shell.vcount = saved_vcount;
+        shell.cwd[..saved_cwd_len].copy_from_slice(&saved_cwd[..saved_cwd_len]);
+        shell.cwd_len = saved_cwd_len;
         return 0;
     }
     let mut line = [0u8; ENV_LINE_MAX];
@@ -5881,6 +6286,8 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     };
     shell.vars = saved_vars;
     shell.vcount = saved_vcount;
+    shell.cwd[..saved_cwd_len].copy_from_slice(&saved_cwd[..saved_cwd_len]);
+    shell.cwd_len = saved_cwd_len;
     rc
 }
 
@@ -15432,6 +15839,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("hostid", cmd_hostid),
     ("tty", cmd_tty),
     ("users", cmd_users),
+    ("uptime", cmd_uptime),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

@@ -10,12 +10,39 @@
 
 use super::{Cmd, Sink, Shell, Stdin, MAX_ARGS};
 
-const ARCH_HELP: &str =
-    "Usage: arch [OPTION]...\nPrint machine architecture.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
-const LOGNAME_HELP: &str =
-    "Usage: logname [OPTION]\nPrint the name of the current user.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
-const GROUPS_HELP: &str =
-    "Usage: groups [OPTION]... [USERNAME]...\nPrint group memberships for each USERNAME or, if no USERNAME is specified, for\nthe current process (which may differ if the groups database has changed).\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const ARCH_HELP: &str = r#"Usage: arch [OPTION]...
+Print machine architecture.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/arch>
+or available locally via: info '(coreutils) arch invocation'
+"#;
+const LOGNAME_HELP: &str = r#"Usage: logname [OPTION]
+Print the name of the current user.
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/logname>
+or available locally via: info '(coreutils) logname invocation'
+"#;
+const GROUPS_HELP: &str = r#"Usage: groups [OPTION]... [USERNAME]...
+Print group memberships for each USERNAME or, if no USERNAME is specified, for
+the current process (which may differ if the groups database has changed).
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/groups>
+or available locally via: info '(coreutils) groups invocation'
+"#;
 
 const SESSION_USER: &[u8] = b"user";
 
@@ -35,6 +62,7 @@ fn try_help(out: &mut dyn Sink, prog: &str) {
 
 /// GNU getopt_long-style scan for the only long options these commands have:
 /// --help and --version (unique prefixes accepted, no arguments allowed).
+/// Empty prefixes such as `--=` and `--=x` are ambiguous like GNU getopt.
 /// Returns Some(exit status) when the option was handled, None otherwise.
 fn long_opt(prog: &str, arg: &[u8], help: &str, out: &mut dyn Sink) -> Option<i32> {
     let body = &arg[2..];
@@ -52,13 +80,13 @@ fn long_opt(prog: &str, arg: &[u8], help: &str, out: &mut dyn Sink) -> Option<i3
         None => body,
     };
     let cands: [&[u8]; 2] = [b"help", b"version"];
-    let mut hit: Option<&'static [u8]> = None;
+    let mut exact: Option<&'static [u8]> = None;
     let mut count = 0usize;
-    if !key.is_empty() {
-        for cand in cands.iter() {
-            if cand.starts_with(key) {
-                hit = Some(if *cand == b"help" { b"help" } else { b"version" });
-                count += 1;
+    for cand in cands.iter() {
+        if cand.starts_with(key) {
+            count += 1;
+            if cand.len() == key.len() {
+                exact = Some(if *cand == b"help" { b"help" } else { b"version" });
             }
         }
     }
@@ -72,13 +100,15 @@ fn long_opt(prog: &str, arg: &[u8], help: &str, out: &mut dyn Sink) -> Option<i3
     }
     if count > 1 {
         puts(out, prog);
-        puts(out, ": option '--");
-        putb(out, key);
-        puts(out, "' is ambiguous\n");
+        puts(out, ": option '");
+        putb(out, arg);
+        puts(out, "' is ambiguous; possibilities: '--help' '--version'\n");
         try_help(out, prog);
         return Some(1);
     }
-    let name = hit.unwrap();
+    let name = exact.unwrap_or(if count == 1 {
+        if b"help".starts_with(key) { b"help" } else { b"version" }
+    } else { b"help" });
     if eq.is_some() {
         puts(out, prog);
         puts(out, ": option '--");

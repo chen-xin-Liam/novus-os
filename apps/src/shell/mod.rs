@@ -61,6 +61,7 @@ mod nproc;
 mod hostid;
 mod tty;
 mod users;
+mod uptime;
 mod numfmt;
 mod unexpand;
 mod paste;

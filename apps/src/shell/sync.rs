@@ -12,8 +12,22 @@ use super::{to_str, Cmd, Sink, Shell, Stdin, PATH_MAX};
 use crate::fs;
 use crate::sys;
 
-const SYNC_HELP: &str =
-    "Usage: sync [OPTION] [FILE]...\nSynchronize cached writes to persistent storage\n\nIf one or more files are specified, sync only them,\nor their containing file systems.\n\n  -d, --data             sync only file data, no unneeded metadata\n  -f, --file-system      sync the file systems that contain the files\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const SYNC_HELP: &str = r#"Usage: sync [OPTION] [FILE]...
+Synchronize cached writes to persistent storage
+
+If one or more files are specified, sync only them,
+or their containing file systems.
+
+  -d, --data             sync only file data, no unneeded metadata
+  -f, --file-system      sync the file systems that contain the files
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/sync>
+or available locally via: info '(coreutils) sync invocation'
+"#;
 
 const SYNC_TRY: &str = "Try 'sync --help' for more information.\n";
 
@@ -109,22 +123,6 @@ fn sync_all(data_only: bool) {
     }
 }
 
-fn long_name(key: &[u8]) -> Option<&'static [u8]> {
-    if key.is_empty() {
-        return None;
-    }
-    let cands: [&'static [u8]; 4] = [b"data", b"file-system", b"help", b"version"];
-    let mut hit: Option<&'static [u8]> = None;
-    let mut count = 0usize;
-    for cand in cands {
-        if cand.starts_with(key) {
-            hit = Some(cand);
-            count += 1;
-        }
-    }
-    if count == 1 { hit } else { None }
-}
-
 pub(super) fn cmd_sync(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -160,13 +158,39 @@ pub(super) fn cmd_sync(
                 Some(q) => &body[..q],
                 None => body,
             };
-            let Some(name) = long_name(key) else {
+            let cands: [&[u8]; 4] = [b"data", b"file-system", b"help", b"version"];
+            let mut hit: Option<&'static [u8]> = None;
+            let mut exact: Option<&'static [u8]> = None;
+            let mut count = 0usize;
+            let mut ci = 0usize;
+            while ci < cands.len() {
+                let cand = cands[ci];
+                if cand.starts_with(key) {
+                    count += 1;
+                    if hit.is_none() {
+                        hit = Some(cand);
+                    }
+                    if cand.len() == key.len() {
+                        exact = Some(cand);
+                    }
+                }
+                ci += 1;
+            }
+            if count == 0 {
                 puts(out, "sync: unrecognized option '");
                 putb(out, a);
                 puts(out, "'\n");
                 puts(out, SYNC_TRY);
                 return 1;
-            };
+            }
+            if count > 1 {
+                puts(out, "sync: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities: '--data' '--file-system' '--help' '--version'\n");
+                puts(out, SYNC_TRY);
+                return 1;
+            }
+            let name = exact.unwrap_or(hit.unwrap());
             if eq.is_some() {
                 puts(out, "sync: option '--");
                 putb(out, name);
