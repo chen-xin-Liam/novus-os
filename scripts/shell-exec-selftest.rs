@@ -1471,6 +1471,7 @@ fn main() {
     test_shell_posix_668_help_man_sysident_gnu_parity(&mut h);
     test_shell_posix_669_whoami_link_kill(&mut h);
     test_shell_posix_670_mktemp_awk(&mut h);
+    test_shell_posix_671_expr_bc(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -12783,7 +12784,7 @@ fn test_shell_posix_616_expr(h: &mut Harness) {
     h.expect_out("expr616.missing_after", "expr 1 +; echo rc=$?",
         "expr: syntax error: missing argument after '+'\nrc=2\n");
     h.expect_out("expr616.missing_paren", "expr \\( 1 + 2; echo rc=$?",
-        "expr: syntax error: expecting ')'\nrc=2\n");
+        "expr: syntax error: expecting ')' after '2'\nrc=2\n");
     h.expect_out("expr616.cmp_num", "expr 2 \\< 10", "1\n");
     h.expect_out("expr616.cmp_str", "expr abc \\< abd", "1\n");
     h.expect_out("expr616.eq", "expr 1 = 1; expr a = a", "1\n1\n");
@@ -12797,7 +12798,7 @@ fn test_shell_posix_616_expr(h: &mut Harness) {
     h.expect_out("expr616.match_fail", "expr abc : b; echo rc=$?", "0\nrc=1\n");
     h.expect_out("expr616.match_unmatched_group", "expr abc : \"a\\(x\\)\\?\"; echo rc=$?", "\nrc=1\n");
     h.expect_out("expr616.match_bad_re", "expr match abc \"[\"; echo rc=$?",
-        "expr: invalid regular expression\nrc=2\n");
+        "expr: Invalid regular expression\nrc=2\n");
     h.expect_out("expr616.length", "expr length abcde", "5\n");
     h.expect_out("expr616.substr", "expr substr abcde 2 3", "bcd\n");
     h.expect_out("expr616.substr_oob", "expr substr abcde 9 2; echo rc=$?", "\nrc=1\n");
@@ -12808,7 +12809,7 @@ fn test_shell_posix_616_expr(h: &mut Harness) {
     h.expect_out("expr616.leading_zeros", "expr 00; echo rc=$?", "00\nrc=1\n");
     h.expect_out("expr616.plus_literal", "expr +2; echo rc=$?", "+2\nrc=0\n");
     h.expect_out("expr616.string_truthy", "expr abc; echo rc=$?", "abc\nrc=0\n");
-    h.expect_out("expr616.help", "expr --help | head -n 1", "usage: expr EXPRESSION\n");
+    h.expect_out("expr616.help", "expr --help | head -n 1", "Usage: expr EXPRESSION\n");
     h.sh = Shell::new(0);
 }
 
@@ -23085,5 +23086,152 @@ fn test_shell_posix_670_mktemp_awk(h: &mut Harness) {
         "awk: invalid regex: Invalid regular expression\nrc=2\n");
     h.expect("r670.awk.ops.chain", "seq 1 3 | awk '{print $1}' | awk '{s += $1} END {print s}'", 0, "6\n");
     h.expect("r670.awk.redirect", "awk 'BEGIN {print \"ok\"}' > /u670/out; cat /u670/out", 0, "ok\n");
+    h.sh = Shell::new(0);
+}
+
+/// Round 671: expr GNU parity (help prefixes, -- semantics, unary +, chained
+/// comparisons, substr strtoumax semantics, diagnostics, 128-bit arithmetic,
+/// exit-status rules) plus the new `bc` decimal calculator builtin.
+fn test_shell_posix_671_expr_bc(h: &mut Harness) {
+    h.sh = Shell::new(0);
+
+    /* ---- expr: help/version and option prefixes ---- */
+    h.expect("r671.expr.help.len", "expr --help | wc -c", 0, "2221\n");
+    h.expect("r671.expr.help.h", "expr --h | wc -c", 0, "2221\n");
+    h.expect("r671.expr.help.he", "expr --he | wc -c", 0, "2221\n");
+    h.expect("r671.expr.ver", "expr --version", 0, "expr (Novus OS nsh) 1.0\n");
+    h.expect("r671.expr.ver.v", "expr --v", 0, "expr (Novus OS nsh) 1.0\n");
+    h.expect("r671.expr.ver.ve", "expr --ve", 0, "expr (Novus OS nsh) 1.0\n");
+    h.expect("r671.expr.ver.ver", "expr --ver", 0, "expr (Novus OS nsh) 1.0\n");
+    h.expect("r671.expr.help.extra", "expr --help foo; echo rc=$?", 0,
+        "expr: syntax error: unexpected argument 'foo'\nrc=2\n");
+    h.expect("r671.expr.ver.extra", "expr --version foo; echo rc=$?", 0,
+        "expr: syntax error: unexpected argument 'foo'\nrc=2\n");
+    h.expect("r671.expr.help.eq", "expr --help=1; echo rc=$?", 0, "--help=1\nrc=0\n");
+    h.expect("r671.expr.he.eq", "expr --he=1; echo rc=$?", 0, "--he=1\nrc=0\n");
+    h.expect("r671.expr.dashdash.help", "expr -- --help; echo rc=$?", 0, "--help\nrc=0\n");
+    h.expect("r671.expr.dashdash.ver", "expr -- --version; echo rc=$?", 0, "--version\nrc=0\n");
+    h.expect("r671.expr.dashdash.empty", "expr --; echo rc=$?", 0,
+        "expr: missing operand\nTry 'expr --help' for more information.\nrc=2\n");
+    h.expect("r671.expr.help.operand", "expr --help = --help", 0, "1\n");
+    h.expect("r671.expr.notprefix", "expr --conly", 0, "--conly\n");
+
+    /* ---- expr: unary plus and chained comparisons ---- */
+    h.expect("r671.expr.plus.missing", "expr +; echo rc=$?", 0,
+        "expr: syntax error: missing argument after '+'\nrc=2\n");
+    h.expect("r671.expr.plus.keyword", "expr + match", 0, "match\n");
+    h.expect("r671.expr.plus.op", "expr + /", 0, "/\n");
+    h.expect("r671.expr.plus.length", "expr + length", 0, "length\n");
+    h.expect("r671.expr.plus.cmp", "expr + 1 = 1", 0, "1\n");
+    h.expect("r671.expr.plus.extra", "expr + foo bar; echo rc=$?", 0,
+        "expr: syntax error: unexpected argument 'bar'\nrc=2\n");
+    h.expect("r671.expr.plus.binary.missing", "expr 1 + +; echo rc=$?", 0,
+        "expr: syntax error: missing argument after '+'\nrc=2\n");
+    h.expect("r671.expr.plus.binary", "expr 1 + + 2", 0, "3\n");
+    h.expect("r671.expr.cmp.chain1", "expr 1 = 1 = 1", 0, "1\n");
+    h.expect("r671.expr.cmp.chain2", "expr 1 = 2 = 0", 0, "1\n");
+    h.expect("r671.expr.cmp.chain3", "expr 1 '<' 2 '<' 3", 0, "1\n");
+    h.expect("r671.expr.cmp.chain4", "expr 2 '<' 1 = 0", 0, "1\n");
+
+    /* ---- expr: substr POS/LENGTH permissive parsing ---- */
+    h.expect("r671.expr.substr.valid", "expr substr abc 2 2", 0, "bc\n");
+    h.expect("r671.expr.substr.zero", "expr substr abc 0 2; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.neg.pos", "expr substr abc -1 2; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.neg.len", "expr substr abc 1 -2; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.bad.pos", "expr substr abc x 1; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.bad.len", "expr substr abc 2 x; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.trail.len", "expr substr abc 2 1x; echo rc=$?", 0, "\nrc=1\n");
+    h.expect("r671.expr.substr.huge.len", "expr substr abc 1 999999999999999999999; echo rc=$?", 0, "abc\nrc=0\n");
+    h.expect("r671.expr.substr.over.len", "expr substr abc 2 10", 0, "bc\n");
+
+    /* ---- expr: diagnostics and 128-bit arithmetic ---- */
+    h.expect("r671.expr.regex.bad", "expr match abc '['; echo rc=$?", 0,
+        "expr: Invalid regular expression\nrc=2\n");
+    h.expect("r671.expr.paren.missing", "expr '(' 1 + 2; echo rc=$?", 0,
+        "expr: syntax error: expecting ')' after '2'\nrc=2\n");
+    h.expect("r671.expr.paren.empty", "expr '(' ')'; echo rc=$?", 0,
+        "expr: syntax error: unexpected ')'\nrc=2\n");
+    h.expect("r671.expr.paren.bare", "expr '('; echo rc=$?", 0,
+        "expr: syntax error: missing argument after '('\nrc=2\n");
+    h.expect("r671.expr.match.missing", "expr match a; echo rc=$?", 0,
+        "expr: syntax error: missing argument after 'a'\nrc=2\n");
+    h.expect("r671.expr.index.missing", "expr index a; echo rc=$?", 0,
+        "expr: syntax error: missing argument after 'a'\nrc=2\n");
+    h.expect("r671.expr.substr.missing", "expr substr a 1; echo rc=$?", 0,
+        "expr: syntax error: missing argument after '1'\nrc=2\n");
+    h.expect("r671.expr.div.zero", "expr 1 / 0; echo rc=$?", 0, "expr: division by zero\nrc=2\n");
+    h.expect("r671.expr.i64.overflow", "expr 9223372036854775807 + 1", 0, "9223372036854775808\n");
+    h.expect("r671.expr.i128.mul", "expr 1000000000000000000000 '*' 3", 0, "3000000000000000000000\n");
+    h.expect("r671.expr.plus.zero.rc", "expr +0; echo rc=$?", 0, "+0\nrc=0\n");
+    h.expect("r671.expr.plus.zero.nonint", "expr +0 + 1; echo rc=$?", 0,
+        "expr: non-integer argument\nrc=2\n");
+    h.expect("r671.expr.minus.zero.rc", "expr -0; echo rc=$?", 0, "-0\nrc=1\n");
+    h.expect("r671.expr.zero.rc", "expr 0; echo rc=$?", 0, "0\nrc=1\n");
+    h.expect("r671.expr.mod.neg", "expr -10 % 3", 0, "-1\n");
+    h.expect("r671.expr.length.expr", "expr length 1 + 2", 0, "3\n");
+
+    /* ---- bc: new builtin registration and options ---- */
+    h.expect("r671.bc.which", "which bc", 0, "bc is a shell builtin\n");
+    h.expect("r671.bc.type", "type bc", 0, "bc is a shell builtin\n");
+    h.expect("r671.bc.version", "bc --version", 0, "bc (Novus OS nsh) 1.0\n");
+    h.expect("r671.bc.version.short", "bc -v", 0, "bc (Novus OS nsh) 1.0\n");
+    h.expect("r671.bc.help", "bc --help | head -n 1", 0, "Usage: bc [OPTION]... [FILE]...\n");
+    h.expect("r671.bc.help.short", "bc -h | head -n 1", 0, "Usage: bc [OPTION]... [FILE]...\n");
+    h.expect("r671.bc.badopt", "bc -z; echo rc=$?", 0,
+        "bc: invalid option -- 'z'\nTry 'bc --help' for more information.\nrc=1\n");
+
+    /* ---- bc: arithmetic, scale, variables, statements ---- */
+    h.expect("r671.bc.add", "echo '1+2' | bc", 0, "3\n");
+    h.expect("r671.bc.precedence", "echo '1 + 2 * 3 - 4 / 2' | bc", 0, "5\n");
+    h.expect("r671.bc.unary", "echo '-5 + +3' | bc", 0, "-2\n");
+    h.expect("r671.bc.paren", "echo '(1+2)*3' | bc", 0, "9\n");
+    h.expect("r671.bc.decimal.add", "echo '1.5 + 1.5' | bc", 0, "3.0\n");
+    h.expect("r671.bc.decimal.mul", "echo '1.5 * 2.5' | bc", 0, "3.75\n");
+    h.expect("r671.bc.decimal.lead", "echo '1.25 + .5' | bc", 0, "1.75\n");
+    h.expect("r671.bc.scale.div", "echo 'scale=2; 5/2' | bc", 0, "2.50\n");
+    h.expect("r671.bc.scale.frac", "echo 'scale=4; 1/3' | bc", 0, ".3333\n");
+    h.expect("r671.bc.scale.int.div", "echo '10 / 4' | bc", 0, "2\n");
+    h.expect("r671.bc.scale.script", "echo 'scale=3; scale' | bc", 0, "3\n");
+    h.expect("r671.bc.scale.bad", "echo 'scale=99' | bc; echo rc=$?", 0,
+        "bc: scale must be an integer between 0 and 12\nrc=1\n");
+    h.expect("r671.bc.pow", "echo '2^10' | bc", 0, "1024\n");
+    h.expect("r671.bc.pow.right", "echo '2^3^2' | bc", 0, "512\n");
+    h.expect("r671.bc.pow.neg.unary", "echo '-2^2' | bc", 0, "-4\n");
+    h.expect("r671.bc.pow.bad", "echo '2^101' | bc; echo rc=$?", 0,
+        "bc: exponent must be integer 0..100\nrc=1\n");
+    h.expect("r671.bc.rem", "echo '7 % 3' | bc", 0, "1\n");
+    h.expect("r671.bc.div.zero", "echo '1/0' | bc; echo rc=$?", 0, "bc: divide by zero\nrc=1\n");
+    h.expect("r671.bc.rem.zero", "echo '1%0' | bc; echo rc=$?", 0, "bc: divide by zero\nrc=1\n");
+    h.expect("r671.bc.var.assign", "echo 'a=5; a*2' | bc", 0, "10\n");
+    h.expect("r671.bc.var.default", "echo 'x+1' | bc", 0, "1\n");
+    h.expect("r671.bc.var.persist", "echo 'a=4' | bc", 0, "");
+    h.expect("r671.bc.semis", "echo '1;2;3' | bc", 0, "1\n2\n3\n");
+    h.expect("r671.bc.newlines", "printf '1\\n2\\n' | bc", 0, "1\n2\n");
+    h.expect("r671.bc.print", "echo 'print 1+2' | bc", 0, "3");
+    h.expect("r671.bc.comment", "echo '# c' | bc; echo '1+1 # tail' | bc", 0, "2\n");
+    h.expect("r671.bc.blockcomment", "echo '/* c */ 4+4' | bc", 0, "8\n");
+    h.expect("r671.bc.quit", "echo 'quit; 1' | bc", 0, "");
+    h.expect("r671.bc.syntax", "echo '1+' | bc; echo rc=$?", 0,
+        "bc: syntax error: expected expression\nrc=1\n");
+    h.expect("r671.bc.badtoken", "echo '1 2' | bc; echo rc=$?", 0,
+        "1\nbc: syntax error: unexpected token\nrc=1\n");
+    h.expect("r671.bc.number.dot", "echo '.' | bc; echo rc=$?", 0,
+        "bc: syntax error: expected number\nrc=1\n");
+    h.expect("r671.bc.number.overflow", "echo '9999999999999999999999999999999999999999' | bc; echo rc=$?", 0,
+        "bc: number too large\nrc=1\n");
+    h.expect("r671.bc.i128", "echo '9223372036854775807 + 1' | bc", 0, "9223372036854775808\n");
+    h.expect("r671.bc.pipe.chain", "echo 'a=6; a*a' | bc | bc", 0, "36\n");
+
+    /* ---- bc: file input, multiple files, missing file ---- */
+    h.expect("r671.bc.file", "mkdir -p /u671; echo '2+3' > /u671/a.bc; bc /u671/a.bc", 0, "5\n");
+    h.expect("r671.bc.files.share", "mkdir -p /u671; echo 'a=7' > /u671/a.bc; echo 'a*3' > /u671/b.bc; bc /u671/a.bc /u671/b.bc", 0, "21\n");
+    h.expect("r671.bc.file.missing", "bc /u671/nope.bc; echo rc=$?", 0,
+        "bc: can't open file /u671/nope.bc (No such file or directory)\nrc=1\n");
+    h.expect("r671.bc.dash.stdin", "echo '3+4' | bc -", 0, "7\n");
+    h.expect("r671.bc.quiet", "echo '2*4' | bc -q", 0, "8\n");
+    h.expect("r671.bc.dashdash", "echo '1+9' | bc -- -", 0, "10\n");
+    h.expect("r671.bc.redirect", "echo '5-2' | bc > /u671/out; cat /u671/out", 0, "3\n");
+    h.expect("r671.bc.subst", "echo $(echo '2+2' | bc)", 0, "4\n");
+
     h.sh = Shell::new(0);
 }

@@ -82,6 +82,7 @@ mod od;
 mod join;
 mod rev;
 mod awk;
+mod bc;
 mod sed;
 mod xargs;
 

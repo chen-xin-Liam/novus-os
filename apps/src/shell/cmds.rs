@@ -23,6 +23,7 @@ use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
 use super::awk::cmd_awk;
+use super::bc::cmd_bc;
 use super::cksum::cmd_cksum;
 use super::cmp::cmd_cmp;
 use super::tac::cmd_tac;
@@ -12526,8 +12527,8 @@ impl EVal {
         v.len = n;
         v
     }
-    fn from_i64(x: i64) -> EVal {
-        let mut tmp = [0u8; 24];
+    fn from_i128(x: i128) -> EVal {
+        let mut tmp = [0u8; 48];
         let mut n = 0usize;
         let neg = x < 0;
         let mut u = x.unsigned_abs();
@@ -12558,30 +12559,55 @@ impl EVal {
 /// Integer parse matching what expr arithmetic accepts: optional sign and
 /// decimal digits, no whitespace, no trailing junk. Leading zeros are
 /// accepted and do not by themselves change the stored string form.
-fn eval_int(b: &[u8]) -> Option<i64> {
+fn eval_int(b: &[u8]) -> Option<i128> {
     if b.is_empty() { return None; }
     let mut i = 0usize;
     let mut neg = false;
     if b[0] == b'-' { neg = true; i = 1; }
-    else if b[0] == b'+' { i = 1; }
     if i >= b.len() { return None; }
-    let mut acc = 0u64;
+    let mut acc = 0u128;
     while i < b.len() {
         if !b[i].is_ascii_digit() { return None; }
-        acc = acc.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+        acc = acc.checked_mul(10)?.checked_add((b[i] - b'0') as u128)?;
         i += 1;
     }
     if neg {
-        if acc == (i64::MAX as u64) + 1 { Some(i64::MIN) }
-        else if acc <= i64::MAX as u64 { Some(-(acc as i64)) }
+        if acc == (i128::MAX as u128) + 1 { Some(i128::MIN) }
+        else if acc <= i128::MAX as u128 { Some(-(acc as i128)) }
         else { None }
-    } else if acc <= i64::MAX as u64 {
-        Some(acc as i64)
+    } else if acc <= i128::MAX as u128 {
+        Some(acc as i128)
     } else {
         None
     }
 }
 
+/// GNU expr parses substr POS/LENGTH with strtoumax-ish semantics: invalid
+/// digits behave like 0 (yielding the empty string) while huge valid values
+/// saturate instead of raising a non-integer error.
+fn expr_substr_num(b: &[u8]) -> Option<i128> {
+    if b.is_empty() { return Some(0); }
+    let mut i = 0usize;
+    let mut neg = false;
+    if b[0] == b'-' { neg = true; i = 1; }
+    else if b[0] == b'+' { i = 1; }
+    if i >= b.len() { return Some(0); }
+    let mut acc = 0u128;
+    while i < b.len() {
+        let c = b[i];
+        if !c.is_ascii_digit() { return Some(0); }
+        acc = acc.saturating_mul(10).saturating_add((c - b'0') as u128);
+        i += 1;
+    }
+    if neg {
+        if acc >= (i128::MAX as u128) + 1 { Some(i128::MIN) }
+        else { Some(-(acc as i128)) }
+    } else if acc > i128::MAX as u128 {
+        Some(i128::MAX)
+    } else {
+        Some(acc as i128)
+    }
+}
 fn eval_truthy(v: &EVal) -> bool {
     if v.len == 0 { return false; }
     match eval_int(v.bytes()) {
@@ -12641,36 +12667,35 @@ impl<'a, 'b> ExprParser<'a, 'b> {
             if self.pos >= self.args.len() { self.missing_after(b"&"); return Err(()); }
             let right = self.parse_cmp()?;
             if !(eval_truthy(&left) && eval_truthy(&right)) {
-                left = EVal::from_i64(0);
+                left = EVal::from_i128(0);
             }
         }
         Ok(left)
     }
     fn parse_cmp(&mut self) -> Result<EVal, ()> {
-        let left = self.parse_add()?;
-        if self.pos < self.args.len() {
+        let mut left = self.parse_add()?;
+        while self.pos < self.args.len() {
             let op = self.args[self.pos];
             let is_cmp = matches!(op, b"<" | b"<=" | b"=" | b"==" | b"!=" | b">" | b">=");
-            if is_cmp {
-                self.pos += 1;
-                if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
-                let right = self.parse_add()?;
-                let r = match (eval_int(left.bytes()), eval_int(right.bytes())) {
-                    (Some(x), Some(y)) => match op {
-                        b"<" => x < y, b"<=" => x <= y, b"=" | b"==" => x == y,
-                        b"!=" => x != y, b">" => x > y, _ => x >= y,
-                    },
-                    _ => match op {
-                        b"<" => left.bytes() < right.bytes(),
-                        b"<=" => left.bytes() <= right.bytes(),
-                        b"=" | b"==" => left.bytes() == right.bytes(),
-                        b"!=" => left.bytes() != right.bytes(),
-                        b">" => left.bytes() > right.bytes(),
-                        _ => left.bytes() >= right.bytes(),
-                    },
-                };
-                return Ok(EVal::from_i64(r as i64));
-            }
+            if !is_cmp { break; }
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(op); return Err(()); }
+            let right = self.parse_add()?;
+            let r = match (eval_int(left.bytes()), eval_int(right.bytes())) {
+                (Some(x), Some(y)) => match op {
+                    b"<" => x < y, b"<=" => x <= y, b"=" | b"==" => x == y,
+                    b"!=" => x != y, b">" => x > y, _ => x >= y,
+                },
+                _ => match op {
+                    b"<" => left.bytes() < right.bytes(),
+                    b"<=" => left.bytes() <= right.bytes(),
+                    b"=" | b"==" => left.bytes() == right.bytes(),
+                    b"!=" => left.bytes() != right.bytes(),
+                    b">" => left.bytes() > right.bytes(),
+                    _ => left.bytes() >= right.bytes(),
+                },
+            };
+            left = EVal::from_i128(r as i128);
         }
         Ok(left)
     }
@@ -12689,7 +12714,7 @@ impl<'a, 'b> ExprParser<'a, 'b> {
             };
             let z = if op == b"+" { x.checked_add(y) } else { x.checked_sub(y) };
             let Some(z) = z else { self.msg(b"integer overflow"); return Err(()); };
-            left = EVal::from_i64(z);
+            left = EVal::from_i128(z);
         }
         Ok(left)
     }
@@ -12718,7 +12743,7 @@ impl<'a, 'b> ExprParser<'a, 'b> {
                 }
             };
             let Some(z) = z else { self.msg(b"integer overflow"); return Err(()); };
-            left = EVal::from_i64(z);
+            left = EVal::from_i128(z);
         }
         Ok(left)
     }
@@ -12738,7 +12763,7 @@ impl<'a, 'b> ExprParser<'a, 'b> {
     fn expr_match(&mut self, s: &EVal, pat: &EVal) -> Result<EVal, ()> {
         let mut prog = ReProg::blank(false);
         if compile_re(pat.bytes(), false, false, &mut prog).is_err() {
-            self.msg(b"invalid regular expression");
+            self.msg(b"Invalid regular expression");
             return Err(());
         }
         let has_groups = re_has_groups(&prog);
@@ -12746,13 +12771,13 @@ impl<'a, 'b> ExprParser<'a, 'b> {
             None => {
                 /* GNU expr distinguishes a pattern with a group (empty
                  * string on failure) from a whole-match pattern (0). */
-                if has_groups { Ok(EVal::empty()) } else { Ok(EVal::from_i64(0)) }
+                if has_groups { Ok(EVal::empty()) } else { Ok(EVal::from_i128(0)) }
             }
             Some((a, b)) => {
                 if has_groups {
                     Ok(EVal::from_bytes(&s.bytes()[a..b]))
                 } else {
-                    Ok(EVal::from_i64((b - a) as i64))
+                    Ok(EVal::from_i128((b - a) as i128))
                 }
             }
         }
@@ -12763,11 +12788,17 @@ impl<'a, 'b> ExprParser<'a, 'b> {
             return Err(());
         }
         let tok = self.args[self.pos];
+        if tok == b")" {
+            self.msg_arg(b"syntax error: unexpected '", tok, b"'");
+            return Err(());
+        }
         if tok == b"(" {
             self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"("); return Err(()); }
             let v = self.parse_or()?;
             if self.pos >= self.args.len() || self.args[self.pos] != b")" {
-                self.msg(b"syntax error: expecting ')'");
+                let last: &[u8] = if self.pos > 0 { self.args[self.pos - 1] } else { b"" };
+                self.msg_arg(b"syntax error: expecting ')' after '", last, b"'");
                 return Err(());
             }
             self.pos += 1;
@@ -12777,62 +12808,131 @@ impl<'a, 'b> ExprParser<'a, 'b> {
             self.pos += 1;
             if self.pos >= self.args.len() { self.missing_after(b"length"); return Err(()); }
             let s = self.parse_primary()?;
-            return Ok(EVal::from_i64(s.len as i64));
+            return Ok(EVal::from_i128(s.len as i128));
         }
         if tok == b"index" {
             self.pos += 1;
             if self.pos >= self.args.len() { self.missing_after(b"index"); return Err(()); }
             let s = self.parse_primary()?;
-            if self.pos >= self.args.len() { self.missing_after(b"index"); return Err(()); }
+            if self.pos >= self.args.len() { let last = self.args[self.pos - 1]; self.missing_after(last); return Err(()); }
             let chars = self.parse_primary()?;
-            let mut found = 0i64;
+            let mut found = 0i128;
             for (i, &c) in s.bytes().iter().enumerate() {
                 if chars.bytes().contains(&c) {
-                    found = i as i64 + 1;
+                    found = i as i128 + 1;
                     break;
                 }
             }
-            return Ok(EVal::from_i64(found));
+            return Ok(EVal::from_i128(found));
         }
         if tok == b"substr" {
             self.pos += 1;
             if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
             let s = self.parse_primary()?;
-            if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
+            if self.pos >= self.args.len() { let last = self.args[self.pos - 1]; self.missing_after(last); return Err(()); }
             let pv = self.parse_primary()?;
-            if self.pos >= self.args.len() { self.missing_after(b"substr"); return Err(()); }
+            if self.pos >= self.args.len() { let last = self.args[self.pos - 1]; self.missing_after(last); return Err(()); }
             let lv = self.parse_primary()?;
-            let (Some(p), Some(l)) = (eval_int(pv.bytes()), eval_int(lv.bytes())) else {
-                self.nonint();
-                return Err(());
+            let (Some(p), Some(l)) = (expr_substr_num(pv.bytes()), expr_substr_num(lv.bytes())) else {
+                return Ok(EVal::empty());
             };
             if p < 1 || l < 1 { return Ok(EVal::empty()); }
+            if p - 1 >= s.len as i128 { return Ok(EVal::empty()); }
             let start = (p - 1) as usize;
-            if start >= s.len { return Ok(EVal::empty()); }
-            let take = (l as usize).min(s.len - start);
+            let take = if l >= (s.len - start) as i128 { s.len - start } else { l as usize };
             return Ok(EVal::from_bytes(&s.bytes()[start..start + take]));
         }
         if tok == b"match" {
             self.pos += 1;
             if self.pos >= self.args.len() { self.missing_after(b"match"); return Err(()); }
             let s = self.parse_primary()?;
-            if self.pos >= self.args.len() { self.missing_after(b"match"); return Err(()); }
+            if self.pos >= self.args.len() { let last = self.args[self.pos - 1]; self.missing_after(last); return Err(()); }
             let pat = self.parse_primary()?;
             return self.expr_match(&s, &pat);
+        }
+        if tok == b"+" {
+            self.pos += 1;
+            if self.pos >= self.args.len() { self.missing_after(b"+"); return Err(()); }
+            let t = self.args[self.pos];
+            self.pos += 1;
+            return Ok(EVal::from_bytes(t));
         }
         self.pos += 1;
         Ok(EVal::from_bytes(tok))
     }
 }
 
+const EXPR_HELP: &str = r##"Usage: expr EXPRESSION
+  or:  expr OPTION
+
+      --help     display this help and exit
+      --version  output version information and exit
+
+Print the value of EXPRESSION to standard output.  A blank line below
+separates increasing precedence groups.  EXPRESSION may be:
+
+  ARG1 | ARG2       ARG1 if it is neither null nor 0, otherwise ARG2
+
+  ARG1 & ARG2       ARG1 if neither argument is null or 0, otherwise 0
+
+  ARG1 < ARG2       ARG1 is less than ARG2
+  ARG1 <= ARG2      ARG1 is less than or equal to ARG2
+  ARG1 = ARG2       ARG1 is equal to ARG2
+  ARG1 != ARG2      ARG1 is unequal to ARG2
+  ARG1 >= ARG2      ARG1 is greater than or equal to ARG2
+  ARG1 > ARG2       ARG1 is greater than ARG2
+
+  ARG1 + ARG2       arithmetic sum of ARG1 and ARG2
+  ARG1 - ARG2       arithmetic difference of ARG1 and ARG2
+
+  ARG1 * ARG2       arithmetic product of ARG1 and ARG2
+  ARG1 / ARG2       arithmetic quotient of ARG1 divided by ARG2
+  ARG1 % ARG2       arithmetic remainder of ARG1 divided by ARG2
+
+  STRING : REGEXP   anchored pattern match of REGEXP in STRING
+
+  match STRING REGEXP        same as STRING : REGEXP
+  substr STRING POS LENGTH   substring of STRING, POS counted from 1
+  index STRING CHARS         index in STRING where any CHARS is found, or 0
+  length STRING              length of STRING
+  + TOKEN                    interpret TOKEN as a string, even if it is a
+                               keyword like 'match' or an operator like '/'
+
+  ( EXPRESSION )             value of EXPRESSION
+
+Beware that many operators need to be escaped or quoted for shells.
+Comparisons are arithmetic if both ARGs are numbers, else lexicographical.
+Pattern matches return the string matched between \( and \) or null; if
+\( and \) are not used, they return the number of characters matched or 0.
+
+Exit status is 0 if EXPRESSION is neither null nor 0, 1 if EXPRESSION is null
+or 0, 2 if EXPRESSION is syntactically invalid, and 3 if an error occurred.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/expr>
+or available locally via: info '(coreutils) expr invocation'
+"##;
+
 fn cmd_expr(_shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut start = 1usize;
     if cmd.argc > 1 && cmd.argv[1] == b"--" {
         start = 2;
-    }
-    if start < cmd.argc && cmd.argv[start] == b"--help" {
-        puts(out, "usage: expr EXPRESSION\n  or:  expr OPTION\n");
-        return 0;
+    } else if cmd.argc == 2 {
+        /* GNU expr accepts --help/--version (and unique prefixes) only when
+         * they are the sole option argument; otherwise --help is an operand. */
+        let a = cmd.argv[1];
+        if a.starts_with(b"--") && a.len() > 2 {
+            let rest = &a[2..];
+            if rest.iter().all(|c| c.is_ascii_alphanumeric()) && b"help".starts_with(rest) {
+                puts(out, EXPR_HELP);
+                return 0;
+            }
+            if rest.iter().all(|c| c.is_ascii_alphanumeric()) && b"version".starts_with(rest) {
+                puts(out, "expr (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+        }
     }
     if start >= cmd.argc {
         puts(out, "expr: missing operand\nTry 'expr --help' for more information.\n");
@@ -14408,6 +14508,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("ps", cmd_ps),
     ("kill", cmd_kill),
     ("awk", cmd_awk),
+    ("bc", cmd_bc),
     ("grep", cmd_grep),
     ("find", cmd_find),
     ("history", cmd_history),

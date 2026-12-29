@@ -228,7 +228,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | ID | 缺口与证据 | 影响 | 优先级 |
 |---|---|---|---|
 | G-F01 | 通用 `./app.nuc` exec 未实现；仅 boot-stage 固定 `APPS/DEMO.NUC`（`README.md:212,239`） | 无法运行任意 NUC | **P0/P1** |
-| G-F02 | `nsh` 已补 `grep/find/sed/sort/ps/date/uname/id/help <name>/man/kill`（第 668 批新增 `help <name>`/`man` 详情，第 669 批按开发手册新增 `kill` 内建并补齐 `whoami`/`link`/`unlink` GNU 对齐，第 670 批新增 compact `awk` 子集内建并补齐 `mktemp` GNU 对齐）；常用文本处理与运维命令已基本齐备 | 终端实用性不足（逐步收敛） | P1 |
+| G-F02 | `nsh` 已补 `grep/find/sed/sort/ps/date/uname/id/help <name>/man/kill`（第 668 批新增 `help <name>`/`man` 详情，第 669 批按开发手册新增 `kill` 内建并补齐 `whoami`/`link`/`unlink` GNU 对齐，第 670 批新增 compact `awk` 子集内建并补齐 `mktemp` GNU 对齐，第 671 批新增 `bc` 十进制计算器内建并补齐 `expr` GNU 对齐）；常用文本处理与运维命令已基本齐备 | 终端实用性不足（逐步收敛） | P1 |
 | G-F03 | 管道与 `$(...)` 顺序捕获，非真并发；无 fork/exec（`终端与命令解释器设计.md:21,123-131`） | 性能与语义受限 | P2 |
 | G-F04 | 文件 API 不支持 seek/truncate/unlink 与 owner/rwx；跨后端 rename 缺失（`用户会话与文件API.md:20,30`） | 应用能力受限 | P1 |
 | G-F05 | 安装器只支持 NovusFS；NTFS/ext4 仅 ABI 占位；不支持 USB 集线器/UAS/热插拔/USB3 流；安装后 ESP 无 `ESP.IMG`（`图形安装向导...md:239-247`） | 目标磁盘选择受限 | P1 |
