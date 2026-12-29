@@ -6,10 +6,22 @@
 //! so large primes and semiprimes do not fall back to trial division.
 
 use core::cell::UnsafeCell;
-use super::{Cmd, Sink, Shell, Stdin};
+use super::{Cmd, Sink, Shell, Stdin, MAX_ARGS};
 
-const FACTOR_HELP: &str =
-    "Usage: factor [NUMBER]...\n  or:  factor OPTION\nPrint the prime factors of each specified integer NUMBER.  If none\nare specified on the command line, read them from standard input.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const FACTOR_HELP: &str = concat!(
+    "Usage: factor [NUMBER]...\n",
+    "  or:  factor OPTION\n",
+    "Print the prime factors of each specified integer NUMBER.  If none\n",
+    "are specified on the command line, read them from standard input.\n",
+    "\n",
+    "      --help     display this help and exit\n",
+    "      --version  output version information and exit\n",
+    "\n",
+    "GNU coreutils online help: <https://www.gnu.org/software/coreutils/>\n",
+    "Report any translation bugs to <https://translationproject.org/team/>\n",
+    "Full documentation <https://www.gnu.org/software/coreutils/factor>\n",
+    "or available locally via: info '(coreutils) factor invocation'\n",
+);
 
 const PENDING_CAP: usize = 4096;
 
@@ -293,8 +305,17 @@ fn parse_token(tok: &[u8], out: &mut dyn Sink) -> Option<u64> {
         invalid(out, tok);
         return None;
     }
+    let digits = if tok[0] == b'+' {
+        if tok.len() == 1 {
+            invalid(out, tok);
+            return None;
+        }
+        &tok[1..]
+    } else {
+        tok
+    };
     let mut v = 0u64;
-    for &c in tok {
+    for &c in digits {
         if c < b'0' || c > b'9' {
             invalid(out, tok);
             return None;
@@ -394,6 +415,61 @@ fn read_stdin_tokens(stdin: &mut Stdin, s: &mut Pending, out: &mut dyn Sink, rc:
     Ok(())
 }
 
+#[derive(PartialEq)]
+enum LongArg {
+    No,
+    Required,
+}
+
+struct LongOpt {
+    name: &'static [u8],
+    arg: LongArg,
+}
+
+/* Table order matches GNU factor's getopt_long table, including the hidden
+ * `---debug` option (stored without its leading `--`). */
+const LONG_OPTS: [LongOpt; 3] = [
+    LongOpt { name: b"-debug", arg: LongArg::No },
+    LongOpt { name: b"help", arg: LongArg::No },
+    LongOpt { name: b"version", arg: LongArg::No },
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut exact: Option<usize> = None;
+    let mut found: Option<usize> = None;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(idx);
+            } else if found.is_none() {
+                found = Some(idx);
+            }
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    if count == 1 { found } else { None }
+}
+
+fn long_is_ambiguous(name: &[u8]) -> bool {
+    let mut exact = false;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = true;
+            }
+        }
+    }
+    !exact && count > 1
+}
+
 pub(super) fn cmd_factor(
     _shell: &mut Shell,
     cmd: &Cmd,
@@ -404,6 +480,8 @@ pub(super) fn cmd_factor(
     s.n = 0;
     let mut rc = 0i32;
     let mut only = false;
+    let mut debug = false;
+    let mut ops = [0usize; MAX_ARGS];
     let mut nops = 0usize;
     let mut i = 1usize;
     while i < cmd.argc {
@@ -413,27 +491,77 @@ pub(super) fn cmd_factor(
             i += 1;
             continue;
         }
-        if !only && a.len() > 1 && a[0] == b'-' {
-            if a == b"--help" {
+        if !only && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at: Option<usize> = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = if let Some(e) = eq_at { &body[..e] } else { body };
+            if long_is_ambiguous(name) {
+                puts(out, "factor: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut t = 0usize;
+                while t < LONG_OPTS.len() {
+                    let m = LONG_OPTS[t].name;
+                    if name.len() <= m.len() && &m[..name.len()] == name {
+                        puts(out, " '--");
+                        putb(out, m);
+                        puts(out, "'");
+                    }
+                    t += 1;
+                }
+                out.write(b"\n");
+                try_help(out);
+                return 1;
+            }
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "factor: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return 1;
+                }
+            };
+            if LONG_OPTS[which].arg == LongArg::No && eq_at.is_some() {
+                puts(out, "factor: option '--");
+                putb(out, LONG_OPTS[which].name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return 1;
+            }
+            if which == 0 {
+                debug = true;
+            } else if which == 1 {
                 puts(out, FACTOR_HELP);
                 return 0;
-            }
-            if a == b"--version" {
+            } else {
                 puts(out, "factor (Novus OS nsh) 1.0\n");
                 return 0;
             }
-            if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-                puts(out, "factor: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-            } else {
-                puts(out, "factor: invalid option -- '");
-                out.write(&[a[1]]);
-                puts(out, "'\n");
-            }
+            i += 1;
+            continue;
+        }
+        if !only && a.len() > 1 && a[0] == b'-' {
+            puts(out, "factor: invalid option -- '");
+            out.write(&[a[1]]);
+            puts(out, "'\n");
             try_help(out);
             return 1;
         }
+        if nops >= MAX_ARGS {
+            diag(out, "too many numbers");
+            return 1;
+        }
+        ops[nops] = i;
         nops += 1;
         i += 1;
     }
@@ -443,19 +571,9 @@ pub(super) fn cmd_factor(
             return 1;
         }
     } else {
-        let mut only2 = false;
-        let mut k = 1usize;
-        while k < cmd.argc {
-            let a = cmd.argv[k];
-            if !only2 && a == b"--" {
-                only2 = true;
-                k += 1;
-                continue;
-            }
-            if !only2 && a.len() > 1 && a[0] == b'-' {
-                k += 1;
-                continue;
-            }
+        let mut k = 0usize;
+        while k < nops {
+            let a = cmd.argv[ops[k]];
             match parse_token(a, out) {
                 Some(v) => {
                     if !queue_value(s, v) {
@@ -470,6 +588,9 @@ pub(super) fn cmd_factor(
     }
     let mut k = 0usize;
     while k < s.n {
+        if debug {
+            puts(out, "[using single-precision arithmetic] ");
+        }
         emit_number(s.vals[k], out);
         k += 1;
     }

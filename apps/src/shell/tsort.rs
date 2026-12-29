@@ -8,11 +8,24 @@
 //! command exits 1 while still printing the order found so far.
 
 use core::cell::UnsafeCell;
+use super::cut::put_filename;
 use super::{to_str, Cmd, Sink, Shell, Stdin, MAX_ARGS, PATH_MAX};
 use crate::fs;
 
-const TSORT_HELP: &str =
-    "Usage: tsort [OPTION] [FILE]\nWrite totally ordered list consistent with the partial ordering in FILE.\n\nWith no FILE, or when FILE is -, read standard input.\n\n      --help     display this help and exit\n      --version  output version information and exit\n";
+const TSORT_HELP: &str = concat!(
+    "Usage: tsort [OPTION] [FILE]\n",
+    "Write totally ordered list consistent with the partial ordering in FILE.\n",
+    "\n",
+    "With no FILE, or when FILE is -, read standard input.\n",
+    "\n",
+    "      --help     display this help and exit\n",
+    "      --version  output version information and exit\n",
+    "\n",
+    "GNU coreutils online help: <https://www.gnu.org/software/coreutils/>\n",
+    "Report any translation bugs to <https://translationproject.org/team/>\n",
+    "Full documentation <https://www.gnu.org/software/coreutils/tsort>\n",
+    "or available locally via: info '(coreutils) tsort invocation'\n",
+);
 
 const NODE_CAP: usize = 256;
 const NAME_CAP: usize = 8192;
@@ -54,7 +67,7 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 
 fn diag(out: &mut dyn Sink, name: &[u8], msg: &str) {
     puts(out, "tsort: ");
-    putb(out, name);
+    put_filename(out, name);
     puts(out, ": ");
     puts(out, msg);
     puts(out, "\n");
@@ -127,7 +140,8 @@ fn has_edge(s: &State, u: usize, v: usize) -> bool {
 }
 
 fn add_edge(s: &mut State, u: usize, v: usize) -> Result<(), &'static str> {
-    if has_edge(s, u, v) {
+    /* GNU tsort discards self-loops rather than treating them as a cycle. */
+    if u == v || has_edge(s, u, v) {
         return Ok(());
     }
     let at = u * ROW_BYTES + v / 8;
@@ -217,6 +231,10 @@ fn parse_and_add(s: &mut State, fd: Option<u64>, stdin: &mut Stdin) -> Result<()
 }
 
 fn open_input(shell: &Shell, name: &[u8], out: &mut dyn Sink) -> Option<u64> {
+    if name.is_empty() {
+        diag(out, name, "No such file or directory");
+        return None;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(name, &mut abs);
     if n == 0 {
@@ -239,6 +257,57 @@ fn print_name(s: &State, idx: usize, out: &mut dyn Sink) {
     out.write(b"\n");
 }
 
+#[derive(PartialEq)]
+enum LongArg {
+    No,
+}
+
+struct LongOpt {
+    name: &'static [u8],
+    arg: LongArg,
+}
+
+const LONG_OPTS: [LongOpt; 2] = [
+    LongOpt { name: b"help", arg: LongArg::No },
+    LongOpt { name: b"version", arg: LongArg::No },
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut exact: Option<usize> = None;
+    let mut found: Option<usize> = None;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(idx);
+            } else if found.is_none() {
+                found = Some(idx);
+            }
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    if count == 1 { found } else { None }
+}
+
+fn long_is_ambiguous(name: &[u8]) -> bool {
+    let mut exact = false;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = true;
+            }
+        }
+    }
+    !exact && count > 1
+}
+
 pub(super) fn cmd_tsort(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -256,24 +325,65 @@ pub(super) fn cmd_tsort(
             i += 1;
             continue;
         }
-        if !only && a.len() > 1 && a[0] == b'-' {
-            if a == b"--help" {
+        if !only && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let mut eq_at: Option<usize> = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let name = if let Some(e) = eq_at { &body[..e] } else { body };
+            if long_is_ambiguous(name) {
+                puts(out, "tsort: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut t = 0usize;
+                while t < LONG_OPTS.len() {
+                    let m = LONG_OPTS[t].name;
+                    if name.len() <= m.len() && &m[..name.len()] == name {
+                        puts(out, " '--");
+                        putb(out, m);
+                        puts(out, "'");
+                    }
+                    t += 1;
+                }
+                out.write(b"\n");
+                try_help(out);
+                return 1;
+            }
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "tsort: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return 1;
+                }
+            };
+            if LONG_OPTS[which].arg == LongArg::No && eq_at.is_some() {
+                puts(out, "tsort: option '--");
+                putb(out, LONG_OPTS[which].name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return 1;
+            }
+            if which == 0 {
                 puts(out, TSORT_HELP);
                 return 0;
-            }
-            if a == b"--version" {
+            } else {
                 puts(out, "tsort (Novus OS nsh) 1.0\n");
                 return 0;
             }
-            if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-                puts(out, "tsort: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-            } else {
-                puts(out, "tsort: invalid option -- '");
-                out.write(&[a[1]]);
-                puts(out, "'\n");
-            }
+        }
+        if !only && a.len() > 1 && a[0] == b'-' {
+            puts(out, "tsort: invalid option -- '");
+            out.write(&[a[1]]);
+            puts(out, "'\n");
             try_help(out);
             return 1;
         }
@@ -353,10 +463,16 @@ pub(super) fn cmd_tsort(
         }
     }
     let mut rc = 0i32;
+    /* GNU tsort prints every acyclic node before reporting the cycle. */
+    k = 0;
+    while k < on {
+        print_name(s, order[k] as usize, out);
+        k += 1;
+    }
     if on < n {
         rc = 1;
         puts(out, "tsort: ");
-        putb(out, name);
+        put_filename(out, name);
         puts(out, ": input contains a loop:\n");
         k = 0;
         while k < n {
@@ -366,13 +482,6 @@ pub(super) fn cmd_tsort(
             }
             k += 1;
         }
-    }
-    k = 0;
-    while k < on {
-        print_name(s, order[k] as usize, out);
-        k += 1;
-    }
-    if on < n {
         k = 0;
         while k < n {
             if indeg[k] > 0 {

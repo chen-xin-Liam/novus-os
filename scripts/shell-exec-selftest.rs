@@ -14083,6 +14083,55 @@ rc=0
     h.expect_out("nsha3sum.bad_algo", "rm -rf /tmp/t673; mkdir -p /tmp/t673; cd /tmp/t673; printf abc | sha3sum -a md5; echo rc=$?",
         "sha3sum: invalid algorithm: 'md5'\nTry 'sha3sum --help' for more information.\nrc=1\n");
 
+    /* Batch 674: factor/tsort/shuf option parity, tsort graph fixes, nproc builtin. */
+    h.expect_out("nfactor.help_last", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor --help | tail -n 1", "or available locally via: info '(coreutils) factor invocation'\n");
+    h.expect_out("nfactor.help_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor --he | head -n 1", "Usage: factor [NUMBER]...\n");
+    h.expect_out("nfactor.version_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor --v", "factor (Novus OS nsh) 1.0\n");
+    h.expect_out("nfactor.ambig_empty", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor --=x; echo rc=$?", "factor: option '--=x' is ambiguous; possibilities: '---debug' '--help' '--version'\nTry 'factor --help' for more information.\nrc=1\n");
+    h.expect_out("nfactor.noarg_eq", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor --help=1; echo rc=$?", "factor: option '--help' doesn't allow an argument\nTry 'factor --help' for more information.\nrc=1\n");
+    h.expect_out("nfactor.plus_sign", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor +12", "12: 2 2 3\n");
+    h.expect_out("nfactor.debug_hidden", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor ---debug 12", "[using single-precision arithmetic] 12: 2 2 3\n");
+    h.expect_out("nfactor.dashdash_neg", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; factor -- -1; echo rc=$?", "factor: '-1' is not a valid positive integer\nrc=1\n");
+    h.expect_out("nfactor.stdin_mixed", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; printf '12 abc 13\\n' | factor; echo rc=$?", "factor: 'abc' is not a valid positive integer\n12: 2 2 3\n13: 13\nrc=1\n");
+    h.expect_out("ntsort.help_last", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort --help | tail -n 1", "or available locally via: info '(coreutils) tsort invocation'\n");
+    h.expect_out("ntsort.help_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort --he | head -n 1", "Usage: tsort [OPTION] [FILE]\n");
+    h.expect_out("ntsort.ambig_empty", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort --=x; echo rc=$?", "tsort: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'tsort --help' for more information.\nrc=1\n");
+    h.expect_out("ntsort.noarg_eq", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort --help=1; echo rc=$?", "tsort: option '--help' doesn't allow an argument\nTry 'tsort --help' for more information.\nrc=1\n");
+    h.expect_out("ntsort.self_loop", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; printf 'a a\\n' | tsort", "a\n");
+    h.expect_out("ntsort.cycle_after_acyclic", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; printf 'a b\\nb c\\nc d\\nd b\\n' | tsort; echo rc=$?", "a\ntsort: -: input contains a loop:\ntsort: b\ntsort: c\ntsort: d\nb\nc\nd\nrc=1\n");
+    h.expect_out("ntsort.quote_space", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort 'a b'; echo rc=$?", "tsort: 'a b': No such file or directory\nrc=1\n");
+    h.expect_out("ntsort.empty_file", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; tsort ''; echo rc=$?", "tsort: '': No such file or directory\nrc=1\n");
+    h.expect_out("ntsort.loop_file_quote", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; printf 'a b\\nb a\\n' > 'f q'; tsort 'f q'; echo rc=$?", "tsort: 'f q': input contains a loop:\ntsort: a\ntsort: b\na\nb\nrc=1\n");
+    h.expect_out("nshuf.version_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --v", "shuf (Novus OS nsh) 1.0\n");
+    h.expect_out("nshuf.echo_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; printf '' | shuf --e; echo rc=$?", "rc=0\n");
+    h.expect_out("nshuf.ambig_he", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --he; echo rc=$?", "shuf: option '--he' is ambiguous; possibilities: '--head-count' '--help'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("nshuf.ambig_r", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --r; echo rc=$?", "shuf: option '--r' is ambiguous; possibilities: '--random-source' '--repeat'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("nshuf.ambig_empty", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --=x; echo rc=$?", "shuf: option '--=x' is ambiguous; possibilities: '--echo' '--input-range' '--head-count' '--output' '--random-source' '--repeat' '--zero-terminated' '--help' '--version'\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("nshuf.noarg_eq", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --help=1; echo rc=$?", "shuf: option '--help' doesn't allow an argument\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("nshuf.missing_arg_prefix", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --i; echo rc=$?", "shuf: option '--input-range' requires an argument\nTry 'shuf --help' for more information.\nrc=1\n");
+    h.expect_out("nshuf.head_count_zero", "rm -rf /tmp/t674; mkdir -p /tmp/t674; cd /tmp/t674; shuf --head-count=0 -e a b; echo rc=$?", "rc=0\n");
+    h.expect_out("nnproc.which", "which nproc", "nproc is a shell builtin\n");
+    h.expect_out("nnproc.type", "type nproc", "nproc is a shell builtin\n");
+    h.expect_out("nnproc.help_topic", "help nproc | head -n 1", "Usage: nproc [OPTION]...\n");
+    h.expect_out("nnproc.help_last", "nproc --help | tail -n 1", "or available locally via: info '(coreutils) nproc invocation'\n");
+    h.expect_out("nnproc.version", "nproc --version", "nproc (Novus OS nsh) 1.0\n");
+    h.expect_out("nnproc.default", "nproc", "1\n");
+    h.expect_out("nnproc.all", "nproc --all", "1\n");
+    h.expect_out("nnproc.ignore1", "nproc --ignore=1", "1\n");
+    h.expect_out("nnproc.ignore_clamp", "nproc --ignore=100", "1\n");
+    h.expect_out("nnproc.all_ignore0", "nproc --all --ignore=0", "1\n");
+    h.expect_out("nnproc.ambig_empty", "nproc --=x; echo rc=$?", "nproc: option '--=x' is ambiguous; possibilities: '--all' '--ignore' '--help' '--version'\nTry 'nproc --help' for more information.\nrc=1\n");
+    h.expect_out("nnproc.noarg_eq", "nproc --all=1; echo rc=$?", "nproc: option '--all' doesn't allow an argument\nTry 'nproc --help' for more information.\nrc=1\n");
+    h.expect_out("nnproc.ignore_empty", "nproc --ignore=; echo rc=$?", "nproc: invalid number: ''\nrc=1\n");
+    h.expect_out("nnproc.ignore_bad", "nproc --ignore=x; echo rc=$?", "nproc: invalid number: 'x'\nrc=1\n");
+    h.expect_out("nnproc.ignore_overflow", "nproc --ignore=18446744073709551616; echo rc=$?", "nproc: invalid number: '18446744073709551616': Value too large for defined data type\nrc=1\n");
+    h.expect_out("nnproc.extra_operand", "nproc foo; echo rc=$?", "nproc: extra operand 'foo'\nTry 'nproc --help' for more information.\nrc=1\n");
+    h.expect_out("nnproc.omp_threads", "OMP_NUM_THREADS=5 nproc", "5\n");
+    h.expect_out("nnproc.omp_ignore", "OMP_NUM_THREADS=5 nproc --ignore=1", "4\n");
+    h.expect_out("nnproc.omp_limit", "OMP_NUM_THREADS=5 OMP_THREAD_LIMIT=3 nproc", "3\n");
+    h.expect_out("nnproc.omp_all", "OMP_NUM_THREADS=5 nproc --all", "1\n");
+    h.expect_out("nnproc.ignore_last_wins", "OMP_NUM_THREADS=10 nproc --ignore=1 --ignore=2", "8\n");
+
     h.expect_out("npatch.unified_basic", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nb\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" > p; patch -i p; echo rc=$?; cat f", "patching file f\nrc=0\na\nB\nc\n");
     h.expect_out("npatch.stdin", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nb\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" | patch; echo rc=$?; cat f", "patching file f\nrc=0\na\nB\nc\n");
     h.expect_out("npatch.reverse", "rm -rf /tmp/t627; mkdir -p /tmp/t627; cd /tmp/t627; printf \"a\\nB\\nc\\n\" > f; printf -- \"--- f\\n+++ f\\n@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\" > p; patch -R -i p; echo rc=$?; cat f", "patching file f\nrc=0\na\nb\nc\n");

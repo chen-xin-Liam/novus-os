@@ -731,6 +731,66 @@ fn write_repeat(
     Ok(())
 }
 
+#[derive(PartialEq)]
+enum LongArg {
+    No,
+    Required,
+}
+
+struct LongOpt {
+    name: &'static [u8],
+    arg: LongArg,
+}
+
+/* GNU getopt_long table order for shuf. */
+const LONG_OPTS: [LongOpt; 9] = [
+    LongOpt { name: b"echo", arg: LongArg::No },
+    LongOpt { name: b"input-range", arg: LongArg::Required },
+    LongOpt { name: b"head-count", arg: LongArg::Required },
+    LongOpt { name: b"output", arg: LongArg::Required },
+    LongOpt { name: b"random-source", arg: LongArg::Required },
+    LongOpt { name: b"repeat", arg: LongArg::No },
+    LongOpt { name: b"zero-terminated", arg: LongArg::No },
+    LongOpt { name: b"help", arg: LongArg::No },
+    LongOpt { name: b"version", arg: LongArg::No },
+];
+
+fn resolve_long(name: &[u8]) -> Option<usize> {
+    let mut exact: Option<usize> = None;
+    let mut found: Option<usize> = None;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = Some(idx);
+            } else if found.is_none() {
+                found = Some(idx);
+            }
+        }
+    }
+    if exact.is_some() {
+        return exact;
+    }
+    if count == 1 { found } else { None }
+}
+
+fn long_is_ambiguous(name: &[u8]) -> bool {
+    let mut exact = false;
+    let mut count = 0usize;
+    for idx in 0..LONG_OPTS.len() {
+        let m = LONG_OPTS[idx].name;
+        if name.len() <= m.len() && &m[..name.len()] == name {
+            count += 1;
+            if name.len() == m.len() {
+                exact = true;
+            }
+        }
+    }
+    !exact && count > 1
+}
+
 pub(super) fn cmd_shuf(
     shell: &mut Shell,
     cmd: &Cmd,
@@ -756,114 +816,109 @@ pub(super) fn cmd_shuf(
             i += 1;
             continue;
         }
-        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+        if !only_operands && a.len() >= 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
-            if body == b"help" {
-                puts(out, SHUF_HELP);
-                return 0;
+            let mut eq_at: Option<usize> = None;
+            let mut k = 0usize;
+            while k < body.len() {
+                if body[k] == b'=' {
+                    eq_at = Some(k);
+                    break;
+                }
+                k += 1;
             }
-            if body == b"version" {
-                puts(out, "shuf (Novus OS nsh) 1.0\n");
-                return 0;
-            }
-            if body == b"echo" {
-                echo = true;
-            } else if body == b"zero-terminated" {
-                zero = true;
-            } else if body == b"repeat" {
-                repeat = true;
-            } else if body == b"head-count" {
-                if i + 1 >= cmd.argc {
-                    puts(out, "shuf: option '--head-count' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                }
-                i += 1;
-                if !parse_count_out(cmd.argv[i], &mut count, out) {
-                    return 1;
-                }
-            } else if body.starts_with(b"head-count=") {
-                if !parse_count_out(&body[11..], &mut count, out) {
-                    return 1;
-                }
-            } else if body == b"input-range" {
-                if i + 1 >= cmd.argc {
-                    puts(out, "shuf: option '--input-range' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                }
-                if range.is_some() {
-                    puts(out, "shuf: multiple -i options specified\n");
-                    return 1;
-                }
-                i += 1;
-                match parse_range_out(cmd.argv[i], out) {
-                    Some(r) => range = Some(r),
-                    None => return 1,
-                }
-            } else if body.starts_with(b"input-range=") {
-                if range.is_some() {
-                    puts(out, "shuf: multiple -i options specified\n");
-                    return 1;
-                }
-                match parse_range_out(&body[12..], out) {
-                    Some(r) => range = Some(r),
-                    None => return 1,
-                }
-            } else if body == b"output" {
-                if i + 1 >= cmd.argc {
-                    puts(out, "shuf: option '--output' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                }
-                i += 1;
-                let val = cmd.argv[i];
-                if let Some(old) = output_name {
-                    if old != val {
-                        puts(out, "shuf: multiple output files specified\n");
-                        return 1;
-                    }
-                }
-                output_name = Some(val);
-            } else if body.starts_with(b"output=") {
-                let val = &body[7..];
-                if let Some(old) = output_name {
-                    if old != val {
-                        puts(out, "shuf: multiple output files specified\n");
-                        return 1;
-                    }
-                }
-                output_name = Some(val);
-            } else if body == b"random-source" {
-                if i + 1 >= cmd.argc {
-                    puts(out, "shuf: option '--random-source' requires an argument\n");
-                    try_help(out);
-                    return 1;
-                }
-                i += 1;
-                let val = cmd.argv[i];
-                if let Some(old) = seed_name {
-                    if old != val {
-                        puts(out, "shuf: multiple random sources specified\n");
-                        return 1;
-                    }
-                }
-                seed_name = Some(val);
-            } else if body.starts_with(b"random-source=") {
-                let val = &body[14..];
-                if let Some(old) = seed_name {
-                    if old != val {
-                        puts(out, "shuf: multiple random sources specified\n");
-                        return 1;
-                    }
-                }
-                seed_name = Some(val);
-            } else {
-                puts(out, "shuf: unrecognized option '");
+            let name = if let Some(e) = eq_at { &body[..e] } else { body };
+            let eq_val = eq_at.map(|e| &body[e + 1..]);
+            if long_is_ambiguous(name) {
+                puts(out, "shuf: option '");
                 putb(out, a);
-                puts(out, "'\n");
+                puts(out, "' is ambiguous; possibilities:");
+                let mut t = 0usize;
+                while t < LONG_OPTS.len() {
+                    let m = LONG_OPTS[t].name;
+                    if name.len() <= m.len() && &m[..name.len()] == name {
+                        puts(out, " '--");
+                        putb(out, m);
+                        puts(out, "'");
+                    }
+                    t += 1;
+                }
+                out.write(b"\n");
                 try_help(out);
                 return 1;
+            }
+            let which = match resolve_long(name) {
+                Some(w) => w,
+                None => {
+                    puts(out, "shuf: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\n");
+                    try_help(out);
+                    return 1;
+                }
+            };
+            if LONG_OPTS[which].arg == LongArg::No && eq_at.is_some() {
+                puts(out, "shuf: option '--");
+                putb(out, LONG_OPTS[which].name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out);
+                return 1;
+            }
+            if which == 7 {
+                puts(out, SHUF_HELP);
+                return 0;
+            } else if which == 8 {
+                puts(out, "shuf (Novus OS nsh) 1.0\n");
+                return 0;
+            } else if which == 0 {
+                echo = true;
+            } else if which == 5 {
+                repeat = true;
+            } else if which == 6 {
+                zero = true;
+            } else {
+                let val: &[u8] = if let Some(v) = eq_val {
+                    v
+                } else if i + 1 < cmd.argc {
+                    i += 1;
+                    cmd.argv[i]
+                } else {
+                    puts(out, "shuf: option '--");
+                    putb(out, LONG_OPTS[which].name);
+                    puts(out, "' requires an argument\n");
+                    try_help(out);
+                    return 1;
+                };
+                if which == 1 {
+                    if range.is_some() {
+                        puts(out, "shuf: multiple -i options specified\n");
+                        return 1;
+                    }
+                    match parse_range_out(val, out) {
+                        Some(r) => range = Some(r),
+                        None => return 1,
+                    }
+                } else if which == 2 {
+                    if !parse_count_out(val, &mut count, out) {
+                        return 1;
+                    }
+                } else if which == 3 {
+                    if let Some(old) = output_name {
+                        if old != val {
+                            puts(out, "shuf: multiple output files specified\n");
+                            return 1;
+                        }
+                    }
+                    output_name = Some(val);
+                } else {
+                    if let Some(old) = seed_name {
+                        if old != val {
+                            puts(out, "shuf: multiple random sources specified\n");
+                            return 1;
+                        }
+                    }
+                    seed_name = Some(val);
+                }
             }
             i += 1;
             continue;

@@ -68,6 +68,7 @@ use super::strings::cmd_strings;
 use super::xxd::cmd_xxd;
 use super::column::cmd_column;
 use super::factor::cmd_factor;
+use super::nproc::cmd_nproc;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -14611,6 +14612,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("logname", cmd_logname),
     ("groups", cmd_groups),
     ("factor", cmd_factor),
+    ("nproc", cmd_nproc),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

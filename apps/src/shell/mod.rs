@@ -57,6 +57,7 @@ mod fold;
 mod expand;
 mod column;
 mod factor;
+mod nproc;
 mod numfmt;
 mod unexpand;
 mod paste;
