@@ -73,6 +73,7 @@ use super::hostid::cmd_hostid;
 use super::tty::cmd_tty;
 use super::users::cmd_users;
 use super::uptime::cmd_uptime;
+use super::who::cmd_who;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -1139,16 +1140,163 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     }
 }
 
-fn cmd_pwd(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    // The cwd lives in the shell; pwd reads it through the accessor.
-    puts(out, to_str(&_shell.cwd[.._shell.cwd_len]));
+const PWD_HELP: &str = r#"Usage: pwd [OPTION]...
+Print the full filename of the current working directory.
+
+  -L, --logical   use PWD from environment, even if it contains symlinks
+  -P, --physical  avoid all symlinks
+      --help     display this help and exit
+      --version  output version information and exit
+
+If no option is specified, -P is assumed.
+
+NOTE: your shell may have its own version of pwd, which usually supersedes
+the version described here.  Please refer to your shell's documentation
+for details about the options it supports.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/pwd>
+or available locally via: info '(coreutils) pwd invocation'
+"#;
+
+fn cmd_pwd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    const LONGS: [(&[u8], u8); 4] = [
+        (b"logical", 1), (b"physical", 2), (b"help", 3), (b"version", 4),
+    ];
+    let mut logical = false;
+    let mut only_operands = false;
+    let mut warned = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !only_operands && a == b"--" {
+            only_operands = true;
+            k += 1;
+            continue;
+        }
+        if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let mut exact: Option<usize> = None;
+            let mut hit: Option<usize> = None;
+            let mut count = 0usize;
+            let mut ti = 0usize;
+            while ti < LONGS.len() {
+                let name = LONGS[ti].0;
+                if name.starts_with(key) {
+                    if name.len() == key.len() {
+                        exact = Some(ti);
+                        count = 1;
+                        break;
+                    }
+                    if hit.is_none() {
+                        hit = Some(ti);
+                    }
+                    count += 1;
+                }
+                ti += 1;
+            }
+            if count == 0 {
+                puts(out, "pwd: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'pwd --help' for more information.\n");
+                return 1;
+            }
+            if count > 1 {
+                puts(out, "pwd: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                let mut qi = 0usize;
+                while qi < LONGS.len() {
+                    if LONGS[qi].0.starts_with(key) {
+                        puts(out, " '--");
+                        putb(out, LONGS[qi].0);
+                        puts(out, "'");
+                    }
+                    qi += 1;
+                }
+                puts(out, "\nTry 'pwd --help' for more information.\n");
+                return 1;
+            }
+            let (name, id) = LONGS[exact.or(hit).unwrap()];
+            if eq_at.is_some() {
+                puts(out, "pwd: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\nTry 'pwd --help' for more information.\n");
+                return 1;
+            }
+            match id {
+                1 => logical = true,
+                2 => logical = false,
+                3 => { puts(out, PWD_HELP); return 0; }
+                _ => { puts(out, "pwd (Novus OS nsh) 1.0\n"); return 0; }
+            }
+            k += 1;
+            continue;
+        }
+        if !only_operands && a.len() > 1 && a[0] == b'-' && a != b"-" {
+            let mut j = 1usize;
+            while j < a.len() {
+                match a[j] {
+                    b'L' => logical = true,
+                    b'P' => logical = false,
+                    ch => {
+                        puts(out, "pwd: invalid option -- '");
+                        putc(out, ch);
+                        puts(out, "'\nTry 'pwd --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                j += 1;
+            }
+            k += 1;
+            continue;
+        }
+        warned = true;
+        k += 1;
+    }
+    let _ = logical;
+    puts(out, to_str(&shell.cwd[..shell.cwd_len]));
     putc(out, b'\n');
+    if warned {
+        puts(out, "pwd: ignoring non-option arguments\n");
+    }
     0
 }
 
+const CAT_HELP: &str = r#"Usage: cat [OPTION]... [FILE]...
+Concatenate FILE(s) to standard output.
+
+With no FILE, or when FILE is -, read standard input.
+
+  -A, --show-all           equivalent to -vET
+  -b, --number-nonblank    number nonempty output lines, overrides -n
+  -e                       equivalent to -vE
+  -E, --show-ends          display $ at end of each line
+  -n, --number             number all output lines
+  -s, --squeeze-blank      suppress repeated empty output lines
+  -t                       equivalent to -vT
+  -T, --show-tabs          display TAB characters as ^I
+  -u                       (ignored)
+  -v, --show-nonprinting   use ^ and M- notation, except for LFD and TAB
+      --help     display this help and exit
+      --version  output version information and exit
+
+Examples:
+  cat f - g  Output f's contents, then standard input, then g's contents.
+  cat        Copy standard input to standard output.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/cat>
+or available locally via: info '(coreutils) cat invocation'
+"#;
 const CAT_LONG: [&[u8]; 9] = [
+    b"number-nonblank", b"number", b"squeeze-blank",
     b"show-nonprinting", b"show-ends", b"show-tabs", b"show-all",
-    b"number-nonblank", b"number", b"squeeze-blank", b"help", b"version",
+    b"help", b"version",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -1287,8 +1435,6 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut operands: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
     let mut nops = 0usize;
     let mut end_opts = false;
-    let mut want_help = false;
-    let mut want_version = false;
     let mut status = 0;
     let mut k = 1usize;
     while k < cmd.argc {
@@ -1328,7 +1474,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                     exact = true;
                     break;
                 }
-                if cand.len() > raw.len() && cand.starts_with(raw) {
+                if cand.starts_with(raw) {
                     if nmatch == 0 {
                         name = cand;
                     }
@@ -1347,7 +1493,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                 out.write(a);
                 puts(out, "' is ambiguous; possibilities:");
                 for cand in CAT_LONG.iter() {
-                    if cand.len() > raw.len() && cand.starts_with(raw) {
+                    if cand.starts_with(raw) {
                         puts(out, " '--");
                         out.write(cand);
                         puts(out, "'");
@@ -1374,8 +1520,8 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                 b"number" => opts.number = true,
                 b"number-nonblank" => opts.number_nonblank = true,
                 b"squeeze-blank" => opts.squeeze = true,
-                b"help" => want_help = true,
-                b"version" => want_version = true,
+                b"help" => { out.write(CAT_HELP.as_bytes()); return 0; }
+                b"version" => { puts(out, "cat (Novus OS nsh) 1.0\n"); return 0; }
                 _ => {}
             }
             k += 1;
@@ -1414,14 +1560,6 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             j += 1;
         }
         k += 1;
-    }
-    if want_help {
-        puts(out, "Usage: cat [OPTION]... [FILE]...\nConcatenate FILE(s) to standard output.\n\nWith no FILE, or when FILE is -, read standard input.\n\n  -A, --show-all           equivalent to -vET\n  -b, --number-nonblank    number nonempty output lines, overrides -n\n  -e                       equivalent to -vE\n  -E, --show-ends          display $ at end of each line\n  -n, --number             number all output lines\n  -s, --squeeze-blank      suppress repeated empty output lines\n  -t                       equivalent to -vT\n  -T, --show-tabs          display TAB characters as ^I\n  -u                       (ignored)\n  -v, --show-nonprinting   use ^ and M- notation, except for LFD and TAB\n      --help        display this help and exit\n      --version     output version information and exit\n");
-        return 0;
-    }
-    if want_version {
-        puts(out, "cat (Novus OS nsh) 1.0\n");
-        return 0;
     }
     let mut st = CatState { at_bol: true, last_blank: false, line: 1 };
     let mut w = CatBuf { out, buf: [0u8; 1024], n: 0 };
@@ -15840,6 +15978,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("tty", cmd_tty),
     ("users", cmd_users),
     ("uptime", cmd_uptime),
+    ("who", cmd_who),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

@@ -62,6 +62,7 @@ mod hostid;
 mod tty;
 mod users;
 mod uptime;
+mod who;
 mod numfmt;
 mod unexpand;
 mod paste;

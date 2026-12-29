@@ -29,7 +29,43 @@ const DIFF_URL: &str = "diff";
 const DIFF_TRY: &[u8] = b"Try 'diff --help' for more information.\n";
 const DIFF_HELP: &[u8] = b"Usage: diff [OPTION]... FILES\nCompare FILES line by line.\n\n      --normal                  output a normal diff (the default)\n  -q, --brief                   report only when files differ\n  -s, --report-identical-files  report when two files are the same\n  -c, -C NUM, --context[=NUM]   output NUM (default 3) lines of copied context\n  -u, -U NUM, --unified[=NUM]   output NUM (default 3) lines of unified context\n  -e, --ed                      output an ed script\n  -n, --rcs                     output an RCS format diff\n      --label LABEL             use LABEL instead of file name and timestamp\n                                  (can be repeated)\n\n  -r, --recursive               recursively compare any subdirectories found\n  -N, --new-file                treat absent files as empty\n      --unidirectional-new-file   treat absent first files as empty\n  -x, --exclude=PAT             exclude files that match PAT\n  -X, --exclude-from=FILE       exclude files that match any pattern in FILE\n  -S, --starting-file=FILE      start with FILE when comparing directories\n\n  -i, --ignore-case               ignore case differences in file contents\n  -E, --ignore-tab-expansion      ignore changes due to tab expansion\n  -Z, --ignore-trailing-space     ignore white space at line end\n  -b, --ignore-space-change       ignore changes in the amount of white space\n  -w, --ignore-all-space          ignore all white space\n  -B, --ignore-blank-lines        ignore changes where lines are all blank\n\n  -a, --text                      treat all files as text\n      --strip-trailing-cr         strip trailing carriage return on input\n      --minimal                   try hard to find a smaller set of changes\n      --help     display this help and exit\n      --version  output version information and exit\n";
 
-const SDIFF_HELP: &[u8] = b"Usage: sdiff [OPTION]... FILE1 FILE2\nSide-by-side merge of differences between FILE1 and FILE2.\n\nMandatory arguments to long options are mandatory for short options too.\n  -o, --output=FILE            operate interactively, sending output to FILE\n\n  -i, --ignore-case            consider upper- and lower-case to be the same\n  -E, --ignore-tab-expansion   ignore changes due to tab expansion\n  -Z, --ignore-trailing-space  ignore white space at line end\n  -b, --ignore-space-change    ignore changes in the amount of white space\n  -W, --ignore-all-space       ignore all white space\n  -B, --ignore-blank-lines     ignore changes whose lines are all blank\n  -I, --ignore-matching-lines=RE  ignore changes all whose lines match RE\n      --strip-trailing-cr      strip trailing carriage return on input\n  -a, --text                   treat all files as text\n\n  -w, --width=NUM              output at most NUM (default 130) print columns\n  -l, --left-column            output only the left column of common lines\n  -s, --suppress-common-lines  do not output common lines\n\n  -t, --expand-tabs            expand tabs to spaces in output\n      --tabsize=NUM            tab stops at every NUM (default 8) print columns\n\n  -d, --minimal                try hard to find a smaller set of changes\n  -H, --speed-large-files      assume large files, many scattered small changes\n      --diff-program=PROGRAM   use PROGRAM to compare files\n\n      --help                   display this help and exit\n  -v, --version                output version information and exit\n\nIf a FILE is '-', read standard input.\nExit status is 0 if inputs are the same, 1 if different, 2 if trouble.\n";
+const SDIFF_HELP: &[u8] = br#"Usage: sdiff [OPTION]... FILE1 FILE2
+Side-by-side merge of differences between FILE1 and FILE2.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -o, --output=FILE            operate interactively, sending output to FILE
+
+  -i, --ignore-case            consider upper- and lower-case to be the same
+  -E, --ignore-tab-expansion   ignore changes due to tab expansion
+  -Z, --ignore-trailing-space  ignore white space at line end
+  -b, --ignore-space-change    ignore changes in the amount of white space
+  -W, --ignore-all-space       ignore all white space
+  -B, --ignore-blank-lines     ignore changes whose lines are all blank
+  -I, --ignore-matching-lines=RE  ignore changes all whose lines match RE
+      --strip-trailing-cr      strip trailing carriage return on input
+  -a, --text                   treat all files as text
+
+  -w, --width=NUM              output at most NUM (default 130) print columns
+  -l, --left-column            output only the left column of common lines
+  -s, --suppress-common-lines  do not output common lines
+
+  -t, --expand-tabs            expand tabs to spaces in output
+      --tabsize=NUM            tab stops at every NUM (default 8) print columns
+
+  -d, --minimal                try hard to find a smaller set of changes
+  -H, --speed-large-files      assume large files, many scattered small changes
+      --diff-program=PROGRAM   use PROGRAM to compare files
+
+      --help                   display this help and exit
+  -v, --version                output version information and exit
+
+If a FILE is '-', read standard input.
+Exit status is 0 if inputs are the same, 1 if different, 2 if trouble.
+
+Report bugs to: bug-diffutils@gnu.org
+GNU diffutils home page: <https://www.gnu.org/software/diffutils/>
+General help using GNU software: <https://www.gnu.org/gethelp/>
+"#;
 
 const FILE_CAP: usize = 128 * 1024;
 const MAX_LINES: usize = 4096;
@@ -3412,6 +3448,8 @@ pub(super) fn cmd_diff(
     if nops < 2 {
         let prev: &[u8] = if nops == 1 {
             cmd.argv[operands[0]]
+        } else if cmd.argc > 0 {
+            cmd.argv[cmd.argc - 1]
         } else {
             b"diff"
         };
@@ -3636,7 +3674,7 @@ pub(super) fn cmd_sdiff<'a>(
                     exact = Some(mi);
                     break;
                 }
-                if !name.is_empty() && nmb.starts_with(name) && nm < matches.len() {
+                if nmb.starts_with(name) && nm < matches.len() {
                     matches[nm] = mi;
                     nm += 1;
                 }
@@ -3893,7 +3931,13 @@ pub(super) fn cmd_sdiff<'a>(
         i += 1;
     }
     if nops < 2 {
-        let prev: &[u8] = if nops == 1 { cmd.argv[operands[0]] } else { b"sdiff" };
+        let prev: &[u8] = if nops == 1 {
+            cmd.argv[operands[0]]
+        } else if cmd.argc > 0 {
+            cmd.argv[cmd.argc - 1]
+        } else {
+            b"sdiff"
+        };
         puts(out, "sdiff: missing operand after '");
         putb(out, prev);
         puts(out, "'\n");

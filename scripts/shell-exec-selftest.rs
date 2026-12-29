@@ -24143,4 +24143,145 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n678.uptime.since_long", "uptime --since; echo rc=$?", "2026-12-21 21:30:05\nrc=0\n");
     h.expect_out("n678.uptime.cluster_help", "uptime -ph | head -n 2", "\nUsage:\n");
     h.expect_out("n678.uptime.dashdash_operand", "uptime -- foo | head -n 2", "\nUsage:\n");
+
+    // ---- 第 679 批：pwd / basename / dirname / cat / sdiff / diff 帮助与诊断对齐，新增 who ----
+    h.expect_out("n679.pwd.help_bytes", "pwd --help | wc -c", "787\n");
+    h.expect_out("n679.pwd.help_head", "pwd --help | head -n 2",
+        "Usage: pwd [OPTION]...\nPrint the full filename of the current working directory.\n");
+    h.expect_out("n679.pwd.help_footer", "pwd --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/pwd>\nor available locally via: info '(coreutils) pwd invocation'\n");
+    h.expect_out("n679.pwd.prefix_help", "pwd --he | head -n 1", "Usage: pwd [OPTION]...\n");
+    h.expect_out("n679.pwd.version", "pwd --version", "pwd (Novus OS nsh) 1.0\n");
+    h.expect_out("n679.pwd.prefix_version", "pwd --ver", "pwd (Novus OS nsh) 1.0\n");
+    h.expect_out("n679.pwd.ambig_empty", "pwd --=; echo rc=$?",
+        "pwd: option '--=' is ambiguous; possibilities: '--logical' '--physical' '--help' '--version'\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.ambig_empty_x", "pwd --=x; echo rc=$?",
+        "pwd: option '--=x' is ambiguous; possibilities: '--logical' '--physical' '--help' '--version'\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.unrecognized", "pwd --bogus; echo rc=$?",
+        "pwd: unrecognized option '--bogus'\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.invalid_short", "pwd -Q; echo rc=$?",
+        "pwd: invalid option -- 'Q'\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.noarg_logical", "pwd --logical=1; echo rc=$?",
+        "pwd: option '--logical' doesn't allow an argument\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.noarg_help", "pwd --he=1; echo rc=$?",
+        "pwd: option '--help' doesn't allow an argument\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.noarg_version", "pwd --version=1; echo rc=$?",
+        "pwd: option '--version' doesn't allow an argument\nTry 'pwd --help' for more information.\nrc=1\n");
+    h.expect_out("n679.pwd.ignore_operand", "cd /; pwd foo; echo rc=$?",
+        "/\npwd: ignoring non-option arguments\nrc=0\n");
+    h.expect_out("n679.pwd.ignore_dash", "cd /; pwd -; echo rc=$?",
+        "/\npwd: ignoring non-option arguments\nrc=0\n");
+    h.expect_out("n679.pwd.ignore_dashdash", "cd /; pwd -- foo; echo rc=$?",
+        "/\npwd: ignoring non-option arguments\nrc=0\n");
+    h.expect_out("n679.pwd.short_clusters", "cd /; pwd -LP; pwd -PL; pwd --log; pwd --phy",
+        "/\n/\n/\n/\n");
+    h.expect_out("n679.pwd.warn_once", "cd /; pwd foo bar 2>&1 | grep -c 'ignoring non-option'\n", "1\n");
+
+    h.expect_out("n679.basename.help_bytes", "basename --help | wc -c", "1021\n");
+    h.expect_out("n679.basename.help_head", "basename --help | head -n 2",
+        "Usage: basename NAME [SUFFIX]\n  or:  basename OPTION... NAME...\n");
+    h.expect_out("n679.basename.help_footer", "basename --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/basename>\nor available locally via: info '(coreutils) basename invocation'\n");
+    h.expect_out("n679.basename.ambig_empty", "basename --=; echo rc=$?",
+        "basename: option '--=' is ambiguous; possibilities: '--multiple' '--suffix' '--zero' '--help' '--version'\nTry 'basename --help' for more information.\nrc=1\n");
+    h.expect_out("n679.basename.ambig_empty_x", "basename --=x; echo rc=$?",
+        "basename: option '--=x' is ambiguous; possibilities: '--multiple' '--suffix' '--zero' '--help' '--version'\nTry 'basename --help' for more information.\nrc=1\n");
+    h.expect_out("n679.basename.ambig_empty_y", "basename --=y; echo rc=$?",
+        "basename: option '--=y' is ambiguous; possibilities: '--multiple' '--suffix' '--zero' '--help' '--version'\nTry 'basename --help' for more information.\nrc=1\n");
+    h.expect_out("n679.basename.suffix_missing_arg", "basename --suffix; echo rc=$?",
+        "basename: option '--suffix' requires an argument\nTry 'basename --help' for more information.\nrc=1\n");
+    h.expect_out("n679.basename.help_before_bogus", "basename --help --bogus | head -n 1; echo rc=$?",
+        "Usage: basename NAME [SUFFIX]\nrc=0\n");
+    h.expect_out("n679.basename.operand_stops_opts", "basename foo --help", "foo\n");
+    h.expect_out("n679.basename.prefix_suffix", "basename --suf=x foo", "foo\n");
+
+    h.expect_out("n679.dirname.help_bytes", "dirname --help | wc -c", "756\n");
+    h.expect_out("n679.dirname.help_head", "dirname --help | head -n 3",
+        "Usage: dirname [OPTION] NAME...\nOutput each NAME with its last non-slash component and trailing slashes\nremoved; if NAME contains no /'s, output '.' (meaning the current directory).\n");
+    h.expect_out("n679.dirname.help_footer", "dirname --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/dirname>\nor available locally via: info '(coreutils) dirname invocation'\n");
+    h.expect_out("n679.dirname.ambig_empty", "dirname --=; echo rc=$?",
+        "dirname: option '--=' is ambiguous; possibilities: '--zero' '--help' '--version'\nTry 'dirname --help' for more information.\nrc=1\n");
+    h.expect_out("n679.dirname.ambig_empty_x", "dirname --=x; echo rc=$?",
+        "dirname: option '--=x' is ambiguous; possibilities: '--zero' '--help' '--version'\nTry 'dirname --help' for more information.\nrc=1\n");
+    h.expect_out("n679.dirname.help_before_bogus", "dirname --help --bogus | head -n 1", "Usage: dirname [OPTION] NAME...\n");
+    h.expect_out("n679.dirname.immediate_help_after_operand", "dirname foo --help | head -n 1", "Usage: dirname [OPTION] NAME...\n");
+
+    h.expect_out("n679.cat.help_bytes", "cat --help | wc -c", "1172\n");
+    h.expect_out("n679.cat.help_head", "cat --help | head -n 2",
+        "Usage: cat [OPTION]... [FILE]...\nConcatenate FILE(s) to standard output.\n");
+    h.expect_out("n679.cat.help_footer", "cat --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/cat>\nor available locally via: info '(coreutils) cat invocation'\n");
+    h.expect_out("n679.cat.ambig_empty_x", "cat --=x; echo rc=$?",
+        "cat: option '--=x' is ambiguous; possibilities: '--number-nonblank' '--number' '--squeeze-blank' '--show-nonprinting' '--show-ends' '--show-tabs' '--show-all' '--help' '--version'\nTry 'cat --help' for more information.\nrc=1\n");
+    h.expect_out("n679.cat.ambig_s_order", "cat --s; echo rc=$?",
+        "cat: option '--s' is ambiguous; possibilities: '--squeeze-blank' '--show-nonprinting' '--show-ends' '--show-tabs' '--show-all'\nTry 'cat --help' for more information.\nrc=1\n");
+    h.expect_out("n679.cat.ambig_num_order", "cat --num; echo rc=$?",
+        "cat: option '--num' is ambiguous; possibilities: '--number-nonblank' '--number'\nTry 'cat --help' for more information.\nrc=1\n");
+    h.expect_out("n679.cat.help_before_bogus", "cat --help --bogus | head -n 1", "Usage: cat [OPTION]... [FILE]...\n");
+
+    h.expect_out("n679.sdiff.help_bytes", "sdiff --help | wc -c", "1832\n");
+    h.expect_out("n679.sdiff.help_head", "sdiff --help | head -n 2",
+        "Usage: sdiff [OPTION]... FILE1 FILE2\nSide-by-side merge of differences between FILE1 and FILE2.\n");
+    h.expect_out("n679.sdiff.help_footer", "sdiff --help | tail -n 2",
+        "GNU diffutils home page: <https://www.gnu.org/software/diffutils/>\nGeneral help using GNU software: <https://www.gnu.org/gethelp/>\n");
+    h.expect_out("n679.sdiff.ambig_empty", "sdiff --=; echo rc=$?",
+        "sdiff: option '--=' is ambiguous; possibilities: '--diff-program' '--expand-tabs' '--help' '--ignore-all-space' '--ignore-blank-lines' '--ignore-case' '--ignore-matching-lines' '--ignore-space-change' '--ignore-tab-expansion' '--ignore-trailing-space' '--left-column' '--minimal' '--output' '--speed-large-files' '--strip-trailing-cr' '--suppress-common-lines' '--tabsize' '--text' '--version' '--width'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.ambig_empty_x", "sdiff --=x; echo rc=$?",
+        "sdiff: option '--=x' is ambiguous; possibilities: '--diff-program' '--expand-tabs' '--help' '--ignore-all-space' '--ignore-blank-lines' '--ignore-case' '--ignore-matching-lines' '--ignore-space-change' '--ignore-tab-expansion' '--ignore-trailing-space' '--left-column' '--minimal' '--output' '--speed-large-files' '--strip-trailing-cr' '--suppress-common-lines' '--tabsize' '--text' '--version' '--width'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.missing_after_eq", "sdiff --w=10; echo rc=$?",
+        "sdiff: missing operand after '--w=10'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.missing_after_arg", "sdiff -w 10; echo rc=$?",
+        "sdiff: missing operand after '10'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.missing_after_one_op", "sdiff -i a; echo rc=$?",
+        "sdiff: missing operand after 'a'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.missing_after_prog", "sdiff; echo rc=$?",
+        "sdiff: missing operand after 'sdiff'\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.sdiff.width_missing_arg", "sdiff --w; echo rc=$?",
+        "sdiff: option '--width' requires an argument\nsdiff: Try 'sdiff --help' for more information.\nrc=2\n");
+
+    h.expect_out("n679.diff.missing_after_short", "diff -i; echo rc=$?",
+        "diff: missing operand after '-i'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+    h.expect_out("n679.diff.missing_after_long", "diff --unified; echo rc=$?",
+        "diff: missing operand after '--unified'\ndiff: Try 'diff --help' for more information.\nrc=2\n");
+
+    h.expect_out("n679.who.which", "which who", "who is a shell builtin\n");
+    h.expect_out("n679.who.type", "type who", "who is a shell builtin\n");
+    h.expect_out("n679.who.help_topic", "help who | head -n 2",
+        "Usage: who [OPTION]... [ FILE | ARG1 ARG2 ]\nPrint information about users who are currently logged in.\n");
+    h.expect_out("n679.who.help_bytes", "who --help | wc -c", "1606\n");
+    h.expect_out("n679.who.help_head", "who --help | head -n 2",
+        "Usage: who [OPTION]... [ FILE | ARG1 ARG2 ]\nPrint information about users who are currently logged in.\n");
+    h.expect_out("n679.who.help_footer", "who --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/who>\nor available locally via: info '(coreutils) who invocation'\n");
+    h.expect_out("n679.who.version", "who --version", "who (Novus OS nsh) 1.0\n");
+    h.expect_out("n679.who.prefix_version", "who --ver", "who (Novus OS nsh) 1.0\n");
+    h.expect_out("n679.who.ambig_empty_x", "who --=x; echo rc=$?",
+        "who: option '--=x' is ambiguous; possibilities: '--all' '--boot' '--count' '--dead' '--heading' '--ips' '--login' '--lookup' '--message' '--mesg' '--process' '--runlevel' '--short' '--time' '--users' '--writable' '--help' '--version'\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.unrecognized", "who --bogus; echo rc=$?",
+        "who: unrecognized option '--bogus'\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.invalid_short", "who -Q; echo rc=$?",
+        "who: invalid option -- 'Q'\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.noarg_heading", "who --heading=1; echo rc=$?",
+        "who: option '--heading' doesn't allow an argument\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.help_before_bogus", "who --help --bogus | head -n 1", "Usage: who [OPTION]... [ FILE | ARG1 ARG2 ]\n");
+    h.expect_out("n679.who.default", "who; echo rc=$?",
+        "user     /dev/console 2026-12-21 21:30\nrc=0\n");
+    h.expect_out("n679.who.heading", "who -H; echo rc=$?",
+        "NAME     LINE         TIME         COMMENT\nuser     /dev/console 2026-12-21 21:30\nrc=0\n");
+    h.expect_out("n679.who.heading_long", "who --heading | head -n 1", "NAME     LINE         TIME         COMMENT\n");
+    h.expect_out("n679.who.count", "who -q; echo rc=$?", "user\n# users=1\nrc=0\n");
+    h.expect_out("n679.who.count_long", "who --count", "user\n# users=1\n");
+    h.expect_out("n679.who.short", "who -s; echo rc=$?", "user     /dev/console 2026-12-21 21:30\nrc=0\n");
+    h.expect_out("n679.who.short_long", "who --short | wc -l", "1\n");
+    h.expect_out("n679.who.session_m", "who -m | wc -l", "1\n");
+    h.expect_out("n679.who.am_i_operands", "who am i", "user     /dev/console 2026-12-21 21:30\n");
+    h.expect_out("n679.who.file_operand_empty", "who /tmp/nonexistent679.utmp; echo rc=$?", "rc=0\n");
+    h.expect_out("n679.who.extra_operand", "who a b c; echo rc=$?",
+        "who: extra operand 'c'\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.unsupported_long", "who --all; echo rc=$?",
+        "who: option '--all' is not supported in nsh\nrc=1\n");
+    h.expect_out("n679.who.unsupported_short", "who -a; echo rc=$?",
+        "who: invalid option -- 'a'\nTry 'who --help' for more information.\nrc=1\n");
+    h.expect_out("n679.who.dashdash_file", "who -- /tmp/nonexistent679.utmp; echo rc=$?", "rc=0\n");
 }

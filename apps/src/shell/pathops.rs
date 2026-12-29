@@ -90,28 +90,57 @@ fn emit_name(out: &mut dyn Sink, name: &[u8], suffix: Option<&[u8]>, zero: bool)
     term(out, zero);
 }
 
-const BASENAME_HELP: &str = "Usage: basename NAME [SUFFIX]
+const BASENAME_HELP: &str = r#"Usage: basename NAME [SUFFIX]
   or:  basename OPTION... NAME...
 Print NAME with any leading directory components removed.
 If specified, also remove a trailing SUFFIX.
 
+Mandatory arguments to long options are mandatory for short options too.
   -a, --multiple       support multiple arguments and treat each as a NAME
   -s, --suffix=SUFFIX  remove a trailing SUFFIX; implies -a
   -z, --zero           end each output line with NUL, not newline
-      --help           display this help and exit
-      --version        output version information and exit
-";
+      --help     display this help and exit
+      --version  output version information and exit
 
-const DIRNAME_HELP: &str = "Usage: dirname [OPTION] NAME...
+Examples:
+  basename /usr/bin/sort          -> "sort"
+  basename include/stdio.h .h     -> "stdio"
+  basename -s .h include/stdio.h  -> "stdio"
+  basename -a any/str1 any/str2   -> "str1" followed by "str2"
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/basename>
+or available locally via: info '(coreutils) basename invocation'
+"#;
+
+const DIRNAME_HELP: &str = r#"Usage: dirname [OPTION] NAME...
 Output each NAME with its last non-slash component and trailing slashes
 removed; if NAME contains no /'s, output '.' (meaning the current directory).
 
-  -z, --zero  end each output line with NUL, not newline
-      --help  display this help and exit
+  -z, --zero     end each output line with NUL, not newline
+      --help     display this help and exit
       --version  output version information and exit
-";
 
-fn long_match<'a>(body: &'a [u8], names: &[&'static [u8]]) -> Option<(&'static [u8], Option<&'a [u8]>)> {
+Examples:
+  dirname /usr/bin/          -> "/usr"
+  dirname dir1/str dir2/str  -> "dir1" followed by "dir2"
+  dirname stdio.h            -> "."
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/dirname>
+or available locally via: info '(coreutils) dirname invocation'
+"#;
+
+struct LongPick<'a> {
+    key: &'a [u8],
+    val: Option<&'a [u8]>,
+    hit: Option<usize>,
+    count: usize,
+}
+
+fn pick_long<'a>(body: &'a [u8], names: &[&'static [u8]]) -> LongPick<'a> {
     let mut eq = None;
     let mut i = 0usize;
     while i < body.len() {
@@ -121,24 +150,42 @@ fn long_match<'a>(body: &'a [u8], names: &[&'static [u8]]) -> Option<(&'static [
         }
         i += 1;
     }
-    let key = match eq {
-        Some(k) => &body[..k],
-        None => body,
-    };
+    let key = match eq { Some(k) => &body[..k], None => body };
     let val = eq.map(|k| &body[k + 1..]);
-    if key.is_empty() {
-        return None;
-    }
-    let mut found: Option<&'static [u8]> = None;
-    for &cand in names {
-        if cand.starts_with(key) {
-            if found.is_some() {
-                return None;
+    let mut hit: Option<usize> = None;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < names.len() {
+        if names[i].starts_with(key) {
+            if names[i].len() == key.len() {
+                return LongPick { key, val, hit: Some(i), count: 1 };
             }
-            found = Some(cand);
+            if hit.is_none() {
+                hit = Some(i);
+            }
+            count += 1;
         }
+        i += 1;
     }
-    found.map(|n| (n, val))
+    LongPick { key, val, hit, count }
+}
+
+fn long_ambig(out: &mut dyn Sink, prog: &str, tok: &[u8], key: &[u8], names: &[&[u8]]) {
+    puts(out, prog);
+    puts(out, ": option '");
+    putb(out, tok);
+    puts(out, "' is ambiguous; possibilities:");
+    let mut q = 0usize;
+    while q < names.len() {
+        if names[q].starts_with(key) {
+            puts(out, " '--");
+            putb(out, names[q]);
+            puts(out, "'");
+        }
+        q += 1;
+    }
+    puts(out, "\n");
+    try_help(out, prog);
 }
 
 pub(super) fn cmd_basename(
@@ -151,8 +198,6 @@ pub(super) fn cmd_basename(
     let mut multiple = false;
     let mut suffix: Option<&[u8]> = None;
     let mut zero = false;
-    let mut help = false;
-    let mut version = false;
     let mut ops = [0usize; super::MAX_ARGS];
     let mut nops = 0usize;
     let mut only_operands = false;
@@ -166,38 +211,52 @@ pub(super) fn cmd_basename(
         }
         if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
-            match long_match(body, &LONGS) {
-                Some((b"suffix", None)) => {
-                    if i + 1 >= cmd.argc {
-                        puts(out, "basename: option '--suffix' requires an argument\n");
-                        try_help(out, "basename");
-                        return 1;
+            let pk = pick_long(body, &LONGS);
+            if pk.count == 0 {
+                puts(out, "basename: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                try_help(out, "basename");
+                return 1;
+            }
+            if pk.count > 1 {
+                long_ambig(out, "basename", a, pk.key, &LONGS);
+                return 1;
+            }
+            let name = LONGS[pk.hit.unwrap()];
+            if name == b"suffix" {
+                let v: &[u8] = match pk.val {
+                    Some(v) => v,
+                    None => {
+                        if i + 1 >= cmd.argc {
+                            puts(out, "basename: option '--suffix' requires an argument\n");
+                            try_help(out, "basename");
+                            return 1;
+                        }
+                        i += 1;
+                        cmd.argv[i]
                     }
-                    i += 1;
-                    suffix = Some(cmd.argv[i]);
-                    multiple = true;
-                }
-                Some((b"suffix", Some(v))) => {
-                    suffix = Some(v);
-                    multiple = true;
-                }
-                Some((b"multiple", None)) => multiple = true,
-                Some((b"zero", None)) => zero = true,
-                Some((b"help", None)) => help = true,
-                Some((b"version", None)) => version = true,
-                Some((name, Some(_))) => {
+                };
+                suffix = Some(v);
+                multiple = true;
+            } else {
+                if pk.val.is_some() {
                     puts(out, "basename: option '--");
                     putb(out, name);
                     puts(out, "' doesn't allow an argument\n");
                     try_help(out, "basename");
                     return 1;
                 }
-                _ => {
-                    puts(out, "basename: unrecognized option '--");
-                    putb(out, body);
-                    puts(out, "'\n");
-                    try_help(out, "basename");
-                    return 1;
+                if name == b"multiple" {
+                    multiple = true;
+                } else if name == b"zero" {
+                    zero = true;
+                } else if name == b"help" {
+                    puts(out, BASENAME_HELP);
+                    return 0;
+                } else {
+                    puts(out, "basename (Novus OS nsh) 1.0\n");
+                    return 0;
                 }
             }
             i += 1;
@@ -248,14 +307,6 @@ pub(super) fn cmd_basename(
         only_operands = true;
         i += 1;
     }
-    if help {
-        puts(out, BASENAME_HELP);
-        return 0;
-    }
-    if version {
-        puts(out, "basename (Novus OS nsh) 1.0\n");
-        return 0;
-    }
     if nops == 0 {
         puts(out, "basename: missing operand\n");
         try_help(out, "basename");
@@ -292,8 +343,6 @@ pub(super) fn cmd_dirname(
 ) -> i32 {
     const LONGS: [&[u8]; 3] = [b"zero", b"help", b"version"];
     let mut zero = false;
-    let mut help = false;
-    let mut version = false;
     let mut ops = [0usize; super::MAX_ARGS];
     let mut nops = 0usize;
     let mut only_operands = false;
@@ -307,24 +356,34 @@ pub(super) fn cmd_dirname(
         }
         if !only_operands && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
             let body = &a[2..];
-            match long_match(body, &LONGS) {
-                Some((b"zero", None)) => zero = true,
-                Some((b"help", None)) => help = true,
-                Some((b"version", None)) => version = true,
-                Some((name, Some(_))) => {
-                    puts(out, "dirname: option '--");
-                    putb(out, name);
-                    puts(out, "' doesn't allow an argument\n");
-                    try_help(out, "dirname");
-                    return 1;
-                }
-                _ => {
-                    puts(out, "dirname: unrecognized option '--");
-                    putb(out, body);
-                    puts(out, "'\n");
-                    try_help(out, "dirname");
-                    return 1;
-                }
+            let pk = pick_long(body, &LONGS);
+            if pk.count == 0 {
+                puts(out, "dirname: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                try_help(out, "dirname");
+                return 1;
+            }
+            if pk.count > 1 {
+                long_ambig(out, "dirname", a, pk.key, &LONGS);
+                return 1;
+            }
+            let name = LONGS[pk.hit.unwrap()];
+            if pk.val.is_some() {
+                puts(out, "dirname: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\n");
+                try_help(out, "dirname");
+                return 1;
+            }
+            if name == b"zero" {
+                zero = true;
+            } else if name == b"help" {
+                puts(out, DIRNAME_HELP);
+                return 0;
+            } else {
+                puts(out, "dirname (Novus OS nsh) 1.0\n");
+                return 0;
             }
             i += 1;
             continue;
@@ -354,14 +413,6 @@ pub(super) fn cmd_dirname(
         ops[nops] = i;
         nops += 1;
         i += 1;
-    }
-    if help {
-        puts(out, DIRNAME_HELP);
-        return 0;
-    }
-    if version {
-        puts(out, "dirname (Novus OS nsh) 1.0\n");
-        return 0;
     }
     if nops == 0 {
         puts(out, "dirname: missing operand\n");
