@@ -22,6 +22,7 @@ use super::base32::cmd_base32;
 use super::base64::cmd_base64;
 use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
+use super::awk::cmd_awk;
 use super::cksum::cmd_cksum;
 use super::cmp::cmd_cmp;
 use super::tac::cmd_tac;
@@ -7646,11 +7647,55 @@ fn mktemp_fill(seed: u64, count: usize) -> u64 {
 /// `mktemp [-d] [-u] [-q] [-t] [-p DIR] [--suffix=SUF] [--tmpdir[=DIR]] [TEMPLATE]`:
 /// create a unique temporary file or directory (or only print a name with -u)
 /// using the VFS's O_EXCL creation so an existing path is never overwritten.
+const MKTEMP_HELP: &str = r#"Usage: mktemp [OPTION]... [TEMPLATE]
+Create a temporary file or directory, safely, and print its name.
+TEMPLATE must contain at least 3 consecutive 'X's in last component.
+If TEMPLATE is not specified, use tmp.XXXXXXXXXX, and --tmpdir is implied.
+Files are created u+rw, and directories u+rwx, minus umask restrictions.
+
+  -d, --directory     create a directory, not a file
+  -u, --dry-run       do not create anything; merely print a name (unsafe)
+  -q, --quiet         suppress diagnostics about file/dir-creation failure
+      --suffix=SUFF   append SUFF to TEMPLATE; SUFF must not contain a slash.
+                        This option is implied if TEMPLATE does not end in X
+  -p DIR, --tmpdir[=DIR]  interpret TEMPLATE relative to DIR; if DIR is not
+                        specified, use $TMPDIR if set, else /tmp.  With
+                        this option, TEMPLATE must not be an absolute name;
+                        unlike with -t, TEMPLATE may contain slashes, but
+                        mktemp creates only the final component
+  -t                  interpret TEMPLATE as a single file name component,
+                        relative to a directory: $TMPDIR, if set; else the
+                        directory specified via -p; else /tmp [deprecated]
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/mktemp>
+or available locally via: info '(coreutils) mktemp invocation'
+"#;
+
+/* GNU mktemp 8.32 longopts, in declaration order (used for ambiguity lists). */
+const MKTEMP_LONG_OPTS: &[(&str, u8)] = &[
+    ("directory", b'd'),
+    ("quiet", b'q'),
+    ("dry-run", b'u'),
+    ("suffix", b's'),
+    ("tmpdir", b'p'),
+    ("help", 0x80),
+    ("version", 0x81),
+];
+
+fn mktemp_try(out: &mut dyn Sink) {
+    puts(out, "Try 'mktemp --help' for more information.\n");
+}
+
 fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut dir_mode = false;
     let mut dry_run = false;
     let mut quiet = false;
     let mut use_tmpdir = false;
+    let mut single_component = false;
     let mut dir_arg: Option<&[u8]> = None;
     let mut suffix: Option<&[u8]> = None;
     let mut tmpl: Option<&[u8]> = None;
@@ -7663,63 +7708,100 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
             k += 1;
             continue;
         }
-        if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a.starts_with(b"--suffix=") {
-                suffix = Some(&a[b"--suffix=".len()..]);
-                k += 1;
-                continue;
-            }
-            if a == b"--suffix" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "mktemp: option '--suffix' requires an argument\n");
-                    return 1;
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let rest = &a[2..];
+            let (key, eq_val) = match rest.iter().position(|&c| c == b'=') {
+                Some(q) => (&rest[..q], Some(&rest[q + 1..])),
+                None => (rest, None),
+            };
+            let mut found: Option<(&str, u8)> = None;
+            let mut count = 0usize;
+            for &(name, code) in MKTEMP_LONG_OPTS {
+                if name.as_bytes().starts_with(key) {
+                    found = Some((name, code));
+                    count += 1;
                 }
-                suffix = Some(cmd.argv[k + 1]);
-                k += 2;
-                continue;
             }
-            if a.starts_with(b"--tmpdir=") {
-                dir_arg = Some(&a[b"--tmpdir=".len()..]);
-                use_tmpdir = true;
-                k += 1;
-                continue;
-            }
-            if a == b"--tmpdir" {
-                dir_arg = None;
-                use_tmpdir = true;
-                k += 1;
-                continue;
-            }
-            if a.starts_with(b"--") {
-                match a {
-                    b"--directory" => dir_mode = true,
-                    b"--dry-run" => dry_run = true,
-                    b"--quiet" => quiet = true,
-                    b"--treat-template-relative-to-tmpdir" => use_tmpdir = true,
-                    _ => {
-                        puts(out, "mktemp: unrecognized option '");
-                        putb(out, a);
-                        puts(out, "'\nTry 'mktemp --help' for more information.\n");
-                        return 1;
+            if count > 1 {
+                puts(out, "mktemp: option '");
+                putb(out, a);
+                puts(out, "' is ambiguous; possibilities:");
+                for &(name, _) in MKTEMP_LONG_OPTS {
+                    if name.as_bytes().starts_with(key) {
+                        puts(out, " '--");
+                        puts(out, name);
+                        puts(out, "'");
                     }
                 }
-                k += 1;
-                continue;
+                puts(out, "\n");
+                mktemp_try(out);
+                return 1;
             }
+            let Some((name, code)) = found else {
+                puts(out, "mktemp: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\n");
+                mktemp_try(out);
+                return 1;
+            };
+            if code == b's' {
+                let val = if let Some(v) = eq_val {
+                    v
+                } else if k + 1 < cmd.argc {
+                    k += 1;
+                    cmd.argv[k]
+                } else {
+                    puts(out, "mktemp: option '--suffix' requires an argument\n");
+                    mktemp_try(out);
+                    return 1;
+                };
+                suffix = Some(val);
+            } else if code == b'p' {
+                use_tmpdir = true;
+                dir_arg = eq_val;
+            } else {
+                if eq_val.is_some() {
+                    puts(out, "mktemp: option '--");
+                    puts(out, name);
+                    puts(out, "' doesn't allow an argument\n");
+                    mktemp_try(out);
+                    return 1;
+                }
+                match code {
+                    b'd' => dir_mode = true,
+                    b'q' => quiet = true,
+                    b'u' => dry_run = true,
+                    0x80 => {
+                        puts(out, MKTEMP_HELP);
+                        return 0;
+                    }
+                    0x81 => {
+                        puts(out, "mktemp (Novus OS nsh) 1.0\n");
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' {
             let mut ai = 1usize;
             while ai < a.len() {
                 match a[ai] {
                     b'd' => dir_mode = true,
                     b'u' => dry_run = true,
                     b'q' => quiet = true,
-                    b't' => { use_tmpdir = true; dir_arg = None; }
+                    b't' => { use_tmpdir = true; single_component = true; dir_arg = None; }
                     b'p' => {
+                        use_tmpdir = true;
                         if ai + 1 < a.len() {
                             dir_arg = Some(&a[ai + 1..]);
                             break;
                         }
                         if k + 1 >= cmd.argc {
                             puts(out, "mktemp: option requires an argument -- 'p'\n");
+                            mktemp_try(out);
                             return 1;
                         }
                         dir_arg = Some(cmd.argv[k + 1]);
@@ -7729,7 +7811,8 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
                     f => {
                         puts(out, "mktemp: invalid option -- '");
                         putc(out, f);
-                        puts(out, "'\nTry 'mktemp --help' for more information.\n");
+                        puts(out, "'\n");
+                        mktemp_try(out);
                         return 1;
                     }
                 }
@@ -7740,6 +7823,7 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         }
         if tmpl.is_some() {
             puts(out, "mktemp: too many templates\n");
+            mktemp_try(out);
             return 1;
         }
         tmpl = Some(a);
@@ -7747,6 +7831,32 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     }
     let default_tmpl: &[u8] = b"tmp.XXXXXXXXXX";
     let base_tmpl = tmpl.unwrap_or(default_tmpl);
+    if single_component && base_tmpl.contains(&b'/') {
+        puts(out, "mktemp: invalid template, '");
+        putb(out, base_tmpl);
+        puts(out, "', contains directory separator\n");
+        return 1;
+    }
+    if use_tmpdir && tmpl.is_some() && base_tmpl.first() == Some(&b'/') {
+        puts(out, "mktemp: invalid template, '");
+        putb(out, base_tmpl);
+        puts(out, "'; with --tmpdir, it may not be absolute\n");
+        return 1;
+    }
+    if let Some(suf) = suffix {
+        if base_tmpl.last() != Some(&b'X') {
+            puts(out, "mktemp: with --suffix, template '");
+            putb(out, base_tmpl);
+            puts(out, "' must end in X\n");
+            return 1;
+        }
+        if suf.contains(&b'/') {
+            puts(out, "mktemp: invalid suffix '");
+            putb(out, suf);
+            puts(out, "', contains directory separator\n");
+            return 1;
+        }
+    }
     /* Build the template with optional directory prefix and suffix. */
     let mut full = [0u8; PATH_MAX];
     let mut fl = 0usize;
@@ -7775,38 +7885,32 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         prefix = Some(&dir_buf[..n]);
     }
     if let Some(p) = prefix {
-        let has_slash = base_tmpl.contains(&b'/');
-        if !has_slash || tmpl.is_none() {
-            if p.len() + 1 >= full.len() { puts(out, "mktemp: template too long\n"); return 1; }
-            full[..p.len()].copy_from_slice(p);
-            fl = p.len();
-            if fl == 0 || full[fl - 1] != b'/' {
-                full[fl] = b'/';
-                fl += 1;
-            }
+        if p.len() + 1 >= full.len() { puts(out, "mktemp: template too long\n"); return 1; }
+        full[..p.len()].copy_from_slice(p);
+        fl = p.len();
+        if fl == 0 || full[fl - 1] != b'/' {
+            full[fl] = b'/';
+            fl += 1;
         }
     }
-    let tpl_part = if prefix.is_some() && base_tmpl.contains(&b'/') && tmpl.is_some() {
-        let mut i = base_tmpl.len();
-        while i > 0 && base_tmpl[i - 1] != b'/' { i -= 1; }
-        &base_tmpl[i..]
-    } else {
-        base_tmpl
-    };
+    let tpl_part = base_tmpl;
     if fl + tpl_part.len() + suffix.map_or(0, |v| v.len()) >= full.len() {
         puts(out, "mktemp: template too long\n");
         return 1;
     }
     full[fl..fl + tpl_part.len()].copy_from_slice(tpl_part);
     fl += tpl_part.len();
+    let base_len_without_suffix = fl;
     if let Some(suf) = suffix {
         full[fl..fl + suf.len()].copy_from_slice(suf);
         fl += suf.len();
     }
-    /* Find the last run of X's and require at least three. */
+    /* Find the last run of X's in the template (before an explicit suffix)
+     * and require at least three.  Suffix after the last X is kept. */
+    let scan_end = if suffix.is_some() { base_len_without_suffix } else { fl };
     let mut run_end = 0usize;
     let mut run_start = 0usize;
-    let mut i = fl;
+    let mut i = scan_end;
     while i > 0 {
         if full[i - 1] == b'X' {
             run_end = i;
@@ -7819,16 +7923,15 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     }
     let run_len = run_end - run_start;
     if run_len < 3 {
-        if !quiet {
-            puts(out, "mktemp: too few X's in template '");
-            putb(out, base_tmpl);
-            puts(out, "'\n");
-        }
+        puts(out, "mktemp: too few X's in template '");
+        putb(out, base_tmpl);
+        puts(out, "'\n");
         return 1;
     }
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let use_order = core::sync::atomic::Ordering::Relaxed;
     let mut status = 1;
+    let mut fail_err: Option<i64> = None;
     for attempt in 0..128u64 {
         if attempt > 0 {
             let prev = MKTEMP_STATE.load(use_order);
@@ -7850,10 +7953,15 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
             continue;
         }
         if dir_mode {
-            if fs::mkdir(path) {
+            let code = fs::mkdir_code(path);
+            if code == 0 {
                 putb(out, &full[..fl]);
                 putc(out, b'\n');
                 return 0;
+            }
+            if code != crate::sys::SVC_EEXIST {
+                fail_err = Some(code);
+                break;
             }
         } else {
             match fs::openat(fs::AT_FDCWD, path, fs::O_WRONLY | fs::O_CREAT | fs::O_EXCL) {
@@ -7863,7 +7971,12 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
                     putc(out, b'\n');
                     return 0;
                 }
-                Err(_) => {}
+                Err(code) => {
+                    if code != crate::sys::SVC_EEXIST {
+                        fail_err = Some(code);
+                        break;
+                    }
+                }
             }
         }
         status = 1;
@@ -7873,7 +7986,9 @@ fn cmd_mktemp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         puts(out, if dir_mode { "directory" } else { "file" });
         puts(out, " via template '");
         putb(out, &full[..fl]);
-        puts(out, "'\n");
+        puts(out, "': ");
+        puts(out, super::csplit::errno_text(fail_err.unwrap_or(crate::sys::SVC_EEXIST)));
+        puts(out, "\n");
     }
     status
 }
@@ -14292,6 +14407,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("date", cmd_date),
     ("ps", cmd_ps),
     ("kill", cmd_kill),
+    ("awk", cmd_awk),
     ("grep", cmd_grep),
     ("find", cmd_find),
     ("history", cmd_history),

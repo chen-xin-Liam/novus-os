@@ -1470,6 +1470,7 @@ fn main() {
     test_shell_posix_667_sha2sums_gnu_parity(&mut h);
     test_shell_posix_668_help_man_sysident_gnu_parity(&mut h);
     test_shell_posix_669_whoami_link_kill(&mut h);
+    test_shell_posix_670_mktemp_awk(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -22938,5 +22939,151 @@ fn test_shell_posix_669_whoami_link_kill(h: &mut Harness) {
     h.expect("w669.kill.topic.head", "help kill | head -n 1", 0, "Usage: kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID...\n");
     h.expect("w669.kill.which", "which kill", 0, "kill is a shell builtin\n");
     h.expect("w669.kill.type", "type kill", 0, "kill is a shell builtin\n");
+    h.sh = Shell::new(0);
+}
+
+fn test_shell_posix_670_mktemp_awk(h: &mut Harness) {
+    /* --- mktemp GNU 8.32 parity (round 670) --- */
+    h.expect("r670.mk.help.md5", "mktemp --help | md5sum", 0,
+        "a4c2b8658adb4aeada80adc130c087e8  -\n");
+    h.expect("r670.mk.help.bytes", "mktemp --help | wc -c", 0, "1632\n");
+    h.expect("r670.mk.help.head", "mktemp --help | head -n 1", 0,
+        "Usage: mktemp [OPTION]... [TEMPLATE]\n");
+    h.expect("r670.mk.help.tail", "mktemp --help | tail -n 1", 0,
+        "or available locally via: info '(coreutils) mktemp invocation'\n");
+    h.expect("r670.mk.version", "mktemp --version", 0, "mktemp (Novus OS nsh) 1.0\n");
+    h.expect("r670.mk.help.first", "mktemp --help --bogus | head -n 1", 0,
+        "Usage: mktemp [OPTION]... [TEMPLATE]\n");
+    h.expect("r670.mk.version.first", "mktemp --version --bogus", 0, "mktemp (Novus OS nsh) 1.0\n");
+    h.expect("r670.mk.ambig.d", "mktemp --d; echo rc=$?", 0,
+        "mktemp: option '--d' is ambiguous; possibilities: '--directory' '--dry-run'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.ambig.empty", "mktemp --=x; echo rc=$?", 0,
+        "mktemp: option '--=x' is ambiguous; possibilities: '--directory' '--quiet' '--dry-run' '--suffix' '--tmpdir' '--help' '--version'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.dir.val", "mktemp --dir=x; echo rc=$?", 0,
+        "mktemp: option '--directory' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.directory.val", "mktemp --directory=1; echo rc=$?", 0,
+        "mktemp: option '--directory' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.dry.val", "mktemp --dry-run=1; echo rc=$?", 0,
+        "mktemp: option '--dry-run' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.quiet.val", "mktemp --quiet=1; echo rc=$?", 0,
+        "mktemp: option '--quiet' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.help.val", "mktemp --help=1; echo rc=$?", 0,
+        "mktemp: option '--help' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.ver.val", "mktemp --version=1; echo rc=$?", 0,
+        "mktemp: option '--version' doesn't allow an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.suf.missing", "mktemp --suf; echo rc=$?", 0,
+        "mktemp: option '--suffix' requires an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.suffix.missing", "mktemp --suffix; echo rc=$?", 0,
+        "mktemp: option '--suffix' requires an argument\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.p.missing", "mktemp -p; echo rc=$?", 0,
+        "mktemp: option requires an argument -- 'p'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.two.templates", "mktemp a b; echo rc=$?", 0,
+        "mktemp: too many templates\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.suffix.slash", "mktemp --suffix=/bad barXXX; echo rc=$?", 0,
+        "mktemp: invalid suffix '/bad', contains directory separator\nrc=1\n");
+    h.expect("r670.mk.suffix.endx", "mktemp --suffix=foo aaaa; echo rc=$?", 0,
+        "mktemp: with --suffix, template 'aaaa' must end in X\nrc=1\n");
+    h.expect("r670.mk.tmpdir.abs", "mktemp --tmpdir /tmp/XXXXXX; echo rc=$?", 0,
+        "mktemp: invalid template, '/tmp/XXXXXX'; with --tmpdir, it may not be absolute\nrc=1\n");
+    h.expect("r670.mk.p.abs", "mktemp -p /tmp /tmp/XXXXXX; echo rc=$?", 0,
+        "mktemp: invalid template, '/tmp/XXXXXX'; with --tmpdir, it may not be absolute\nrc=1\n");
+    h.expect("r670.mk.t.slash", "mktemp -t a/bXXX; echo rc=$?", 0,
+        "mktemp: invalid template, 'a/bXXX', contains directory separator\nrc=1\n");
+    h.expect("r670.mk.unknown.short", "mktemp -z; echo rc=$?", 0,
+        "mktemp: invalid option -- 'z'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.unknown.long", "mktemp --bogus; echo rc=$?", 0,
+        "mktemp: unrecognized option '--bogus'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.removed.treat", "mktemp --treat-template-relative-to-tmpdir; echo rc=$?", 0,
+        "mktemp: unrecognized option '--treat-template-relative-to-tmpdir'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.removed.treat.prefix", "mktemp --treat; echo rc=$?", 0,
+        "mktemp: unrecognized option '--treat'\nTry 'mktemp --help' for more information.\nrc=1\n");
+    h.expect("r670.mk.too.few.x", "mktemp aaaa; echo rc=$?", 0,
+        "mktemp: too few X's in template 'aaaa'\nrc=1\n");
+    h.expect("r670.mk.too.few.x.quiet", "mktemp -q aaaa; echo rc=$?", 0,
+        "mktemp: too few X's in template 'aaaa'\nrc=1\n");
+    h.expect("r670.mk.suffix.attached", "mkdir -p /u670; mktemp -u --suffix=foo /u670/XXXXXX | wc -c", 0, "16\n");
+    h.expect("r670.mk.suffix.prefix", "mkdir -p /u670; mktemp -u --suf=foo /u670/XXXXXX | wc -c", 0, "16\n");
+    h.expect("r670.mk.suffix.default", "mkdir -p /u670; mktemp -u --suffix=bar -p /u670 | wc -c", 0, "24\n");
+    h.expect("r670.mk.tmpdir.eq", "mkdir -p /u670; mktemp -u --tmpdir=/u670 fooXXXXXX | wc -c", 0, "16\n");
+    h.expect("r670.mk.tmpdir.prefix", "mkdir -p /u670; mktemp -u --tm=/u670 fooXXXX | wc -c", 0, "14\n");
+    h.expect("r670.mk.tmpdir.env", "mkdir -p /u670; TMPDIR=/u670 mktemp -u --tmpdir relXXXX | wc -c", 0, "14\n");
+    h.expect("r670.mk.t.dashdash", "mkdir -p /u670; mktemp -u -- /u670/XXXXXX | wc -c", 0, "13\n");
+    h.expect("r670.mk.dry.prefix", "mkdir -p /u670; mktemp -u --dry /u670/XXXXXX | wc -c", 0, "13\n");
+    h.expect("r670.mk.quiet.fail", "mktemp -q -p /u670/nope xXXX; echo rc=$?", 0, "rc=1\n");
+    h.expect("r670.mk.fail.diagnostic", "mktemp -p /u670/nope xXXX 2>&1 | grep -c 'No such file or directory'", 0, "1\n");
+    h.expect("r670.mk.fail.rc", "mktemp -p /u670/nope xXXX >/dev/null 2>&1; echo rc=$?", 0, "rc=1\n");
+
+    /* --- awk compact builtin (manual feature, round 670) --- */
+    h.expect("r670.awk.help.md5", "awk --help | md5sum", 0, "f2df396f38d7470ac678bb10f5bf98d6  -\n");
+    h.expect("r670.awk.help.bytes", "awk --help | wc -c", 0, "456\n");
+    h.expect("r670.awk.help.tail", "awk --help | tail -n 1", 0,
+        "--version       output version information and exit\n");
+    h.expect("r670.awk.version", "awk --version", 0, "awk (Novus OS nsh) 1.0\n");
+    h.expect("r670.awk.help.topic", "help awk | head -n 1", 0,
+        "Usage: awk [-F fs] [-v var=value] 'program' [file ...]\n");
+    h.expect("r670.awk.which", "which awk", 0, "awk is a shell builtin\n");
+    h.expect("r670.awk.type", "type awk", 0, "awk is a shell builtin\n");
+    h.expect("r670.awk.noargs", "awk; echo rc=$?", 0,
+        "Usage: awk [-F fs] [-v var=value] 'program' [file ...]\nTry 'awk --help' for more information.\nrc=2\n");
+    h.expect("r670.awk.help.first", "awk --help --bogus | head -n 1", 0,
+        "Usage: awk [-F fs] [-v var=val]... 'program' [file ...]\n");
+    h.expect("r670.awk.version.first", "awk --version --bogus", 0, "awk (Novus OS nsh) 1.0\n");
+    h.expect("r670.awk.missing.F", "awk -F; echo rc=$?", 0, "awk: option requires an argument -- 'F'\nrc=2\n");
+    h.expect("r670.awk.missing.v", "awk -v; echo rc=$?", 0, "awk: option requires an argument -- 'v'\nrc=2\n");
+    h.expect("r670.awk.bad.opt", "awk -z 'BEGIN{}'; echo rc=$?", 0,
+        "awk: unrecognized option '-z'\nTry 'awk --help' for more information.\nrc=2\n");
+    h.expect("r670.awk.begin.print", "awk 'BEGIN {print \"hello\"}'", 0, "hello\n");
+    h.expect("r670.awk.num.expr", "awk 'BEGIN {print 2*3+4, (2+3)*4, 17%5, -5+2}'", 0, "10 20 2 -3\n");
+    h.expect("r670.awk.str.escape", "awk 'BEGIN {print \"a\\\\b\", \"q\\\"r\"}'", 0, "a\\b q\"r\n");
+    h.expect("r670.awk.str.newline", "awk 'BEGIN {print \"a\\nb\"}'", 0, "a\nb\n");
+    h.expect("r670.awk.fields.default", "printf '  a   b  c \\n' | awk '{print NF, $1, $3}'", 0, "3 a c\n");
+    h.expect("r670.awk.dollar0", "printf 'a b\\n' | awk '{print $0}'", 0, "a b\n");
+    h.expect("r670.awk.out.of.range", "printf 'a b\\n' | awk '{print $1, $2, $3}'", 0, "a b \n");
+    h.expect("r670.awk.dynamic.field", "printf 'a b c\\n' | awk '{print $(1+1)}'", 0, "b\n");
+    h.expect("r670.awk.fs.option", "printf 'a:b:c\\n' | awk -F: '{print NF, $1, $3}'", 0, "3 a c\n");
+    h.expect("r670.awk.fs.empty.field", "printf 'a:b::c\\n' | awk -F: '{print NF, $3, $4}'", 0, "4  c\n");
+    h.expect("r670.awk.fs.tab", "printf 'a\\tb\\n' | awk -F'\\t' '{print $2}'", 0, "b\n");
+    h.expect("r670.awk.fs.begin", "printf 'a:b:c\\n' | awk 'BEGIN {FS=\":\"} {print $2}'", 0, "b\n");
+    h.expect("r670.awk.fs.twochar", "printf 'a  b\\n' | awk -F' ' '{print NF}'", 0, "2\n");
+    h.expect("r670.awk.begin.end.sum", "seq 1 4 | awk 'BEGIN {s=0; print \"sum\"} {s += $1} END {print s}'", 0, "sum\n10\n");
+    h.expect("r670.awk.nr.pattern", "printf 'a 1\\nb 2\\n' | awk 'NR==2 {print $2}'", 0, "2\n");
+    h.expect("r670.awk.regex.filter", "printf 'foo\\nbar\\nbaz\\n' | awk '/^ba/ {print NR \":\" $0}'", 0, "2:bar\n3:baz\n");
+    h.expect("r670.awk.regex.default", "printf 'foo\\nbar\\n' | awk '/^b/'", 0, "bar\n");
+    h.expect("r670.awk.expr.pattern.str", "printf 'x 1\\ny 2\\n' | awk '$1 == \"y\" {print $2}'", 0, "2\n");
+    h.expect("r670.awk.expr.pattern.num", "printf 'a 1\\nb 5\\n' | awk '$2 > 2 {print $1}'", 0, "b\n");
+    h.expect("r670.awk.expr.pattern.ne", "printf 'a 1\\nb 2\\n' | awk '$1 != \"a\" {print $2}'", 0, "2\n");
+    h.expect("r670.awk.expr.pattern.cmp", "awk 'BEGIN {print 1 < 2, 2 == 2, \"a\" < \"b\", 1 != 2, 3 >= 3}'", 0, "1 1 1 1 1\n");
+    h.expect("r670.awk.multi.rules", "printf 'a b\\nc d\\n' | awk '{print $1} NR==2 {print \"second\", $2}'", 0, "a\nc\nsecond d\n");
+    h.expect("r670.awk.next.rule", "printf 'a\\nb\\nc\\n' | awk 'NR==2 {next} {print}'", 0, "a\nc\n");
+    h.expect("r670.awk.ofs.comma", "printf 'a b\\n' | awk 'BEGIN {OFS=\",\"} {print $1, $2}'", 0, "a,b\n");
+    h.expect("r670.awk.ors.pipe", "printf 'a\\nb\\n' | awk 'BEGIN {ORS=\"|\"} {print $1}'", 0, "a|b|");
+    h.expect("r670.awk.concat.print", "printf 'a b c\\n' | awk '{print $1 $3}'", 0, "ac\n");
+    h.expect("r670.awk.concat.nr", "printf 'x\\ny\\n' | awk '{print NR \":\" $0}'", 0, "1:x\n2:y\n");
+    h.expect("r670.awk.v.num", "awk -v x=5 -v y=7 'BEGIN {print x+y}'", 0, "12\n");
+    h.expect("r670.awk.v.attached", "awk -vx=5 -vy=7 'BEGIN {print x+y}'", 0, "12\n");
+    h.expect("r670.awk.v.str", "awk -v x=5 -v y=hello 'BEGIN {print x, y}'", 0, "5 hello\n");
+    h.expect("r670.awk.v.used.record", "printf 'one two\\n' | awk -v x=two '{print $1 \"-\" $2, x}'", 0, "one-two two\n");
+    h.expect("r670.awk.assign.str", "awk 'BEGIN {x=\"hi\"; print x}'", 0, "hi\n");
+    h.expect("r670.awk.semicolon.stmts", "printf 'a 1\\n' | awk '{x=$1; y=$2; print y, x}'", 0, "1 a\n");
+    h.expect("r670.awk.comment.line", "printf 'a\\nb\\n' | awk '# c\n{print NR \"-\" $0}'", 0, "1-a\n2-b\n");
+    h.expect("r670.awk.end.last.rec", "printf 'foo\\nbar' | awk 'END {print NR, $0}'", 0, "2 bar\n");
+    h.expect("r670.awk.end.nf", "printf 'a b\\nc d\\n' | awk '{print NR, FNR, $2} END {print NR, FNR, NF, $0}'", 0,
+        "1 1 b\n2 2 d\n2 2 2 c d\n");
+    h.expect("r670.awk.no.trailing.nl", "printf 'a\\nb' | awk '{print NR, $0}'", 0, "1 a\n2 b\n");
+    h.expect("r670.awk.empty.rec", "printf '\\n' | awk '{print NR, NF, $0}'", 0, "1 0 \n");
+    h.expect("r670.awk.begin.fs.field0", "awk 'BEGIN {print NR, NF, $0}'", 0, "0 0 \n");
+    h.expect("r670.awk.file.one", "mkdir -p /u670; printf 'a 1\\nb 2\\n' > /u670/f1; awk '{print NR, $2}' /u670/f1", 0, "1 1\n2 2\n");
+    h.expect("r670.awk.file.two.fnr", "mkdir -p /u670; printf 'a 1\\nb 2\\n' > /u670/f1; printf 'c 3\\n' > /u670/f2; awk '{print NR, FNR, $2}' /u670/f1 /u670/f2", 0, "1 1 1\n2 2 2\n3 1 3\n");
+    h.expect("r670.awk.file.missing", "awk '{print}' /u670/nope; echo rc=$?", 0,
+        "awk: can't open file /u670/nope (No such file or directory)\nrc=2\n");
+    h.expect("r670.awk.stdin.dash", "printf 'a\\n' | awk '{print $0}' -", 0, "a\n");
+    h.expect("r670.awk.empty.program", "awk ''; echo rc=$?", 0, "awk: empty program\nrc=2\n");
+    h.expect("r670.awk.begin.noblock", "awk 'BEGIN'; echo rc=$?", 0, "awk: BEGIN/END requires an action block\nrc=2\n");
+    h.expect("r670.awk.unclosed.block", "awk 'BEGIN {print 1'; echo rc=$?", 0,
+        "awk: syntax error: missing '}'\nrc=2\n");
+    h.expect("r670.awk.bad.regex", "awk '/[/ {print}'; echo rc=$?", 0,
+        "awk: invalid regex: Invalid regular expression\nrc=2\n");
+    h.expect("r670.awk.ops.chain", "seq 1 3 | awk '{print $1}' | awk '{s += $1} END {print s}'", 0, "6\n");
+    h.expect("r670.awk.redirect", "awk 'BEGIN {print \"ok\"}' > /u670/out; cat /u670/out", 0, "ok\n");
     h.sh = Shell::new(0);
 }
