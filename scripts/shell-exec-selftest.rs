@@ -1493,6 +1493,7 @@ fn main() {
     test_shell_posix_671_expr_bc(&mut h);
     test_shell_posix_672_xargs_dc(&mut h);
     test_shell_posix_676_tty_gnu_parity(&mut h);
+    test_shell_posix_682_dirstack_and_diag(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2365,17 +2366,17 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect("redir.out_empty_bare_var", "unset x; printf x > $x; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
     h.expect("redir.append_empty", "printf x >> ''; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
     h.expect("redir.in_empty", "cat < ''; echo rc=$?", 0, "nsh: cannot open: \nrc=1\n");
-    h.expect("emptypath.cat", "cat ''; echo rc=$?", 0, "cat: : no such file\nrc=1\n");
+    h.expect("emptypath.cat", "cat ''; echo rc=$?", 0, "cat: '': No such file or directory\nrc=1\n");
     h.expect("emptypath.ls", "ls ''; echo rc=$?", 0, "ls: : no such file or directory\nrc=1\n");
     h.expect("emptypath.stat", "stat ''; echo rc=$?", 0, "stat: cannot stat ''\nrc=1\n");
     h.expect("emptypath.rm", "rm ''; echo rc=$?", 0, "rm: cannot remove '': No such file or directory\nrc=1\n");
-    h.expect("emptypath.rmdir", "rmdir ''; echo rc=$?", 0, "rmdir: failed to remove '': not found\nrc=1\n");
+    h.expect("emptypath.rmdir", "rmdir ''; echo rc=$?", 0, "rmdir: failed to remove '': No such file or directory\nrc=1\n");
     h.expect("emptypath.cp_src", "cp '' /ep583b; echo rc=$?", 0, "cp: cannot stat '': No such file or directory\nrc=1\n");
     h.expect("emptypath.cp_dst", "printf x > /ep583a; cp /ep583a ''; echo rc=$?", 0, "cp: cannot create regular file '': No such file or directory\nrc=1\n");
     h.expect("emptypath.mv_src", "mv '' /ep583b; echo rc=$?", 0, "mv: cannot stat '': No such file or directory\nrc=1\n");
     h.expect("emptypath.mv_dst", "printf x > /ep583a; mv /ep583a ''; echo rc=$?; test -e /ep583a; echo $?", 0, "mv: cannot move '/ep583a' to '': No such file or directory\nrc=1\n0\n");
-    h.expect("emptypath.touch", "touch ''; echo rc=$?", 0, "touch: cannot touch ''\nrc=1\n");
-    h.expect("emptypath.mkdir", "mkdir ''; echo rc=$?", 0, "mkdir: cannot create directory: \nrc=1\n");
+    h.expect("emptypath.touch", "touch ''; echo rc=$?", 0, "touch: cannot touch '': No such file or directory\nrc=1\n");
+    h.expect("emptypath.mkdir", "mkdir ''; echo rc=$?", 0, "mkdir: cannot create directory '': No such file or directory\nrc=1\n");
     h.expect("emptypath.ln", "ln '' /ep583b; echo rc=$?", 0, "ln: failed to access '': No such file or directory\nrc=1\n");
     h.expect("emptypath.tree", "cd /; tree ''; echo rc=$?", 0, "\ntree: : cannot stat\nrc=1\n");
     h.expect("emptypath.test_d", "cd /; test -d ''; echo rc=$?", 0, "rc=1\n");
@@ -2461,7 +2462,7 @@ fn test_file_tools(h: &mut Harness) {
     h.check("touch.exists", sys::vfs::exists("/t1") && sys::vfs::exists("/t2"), "touch");
     h.expect_rc("touch.c.missing", "touch -c /nope2", 0);
     h.check("touch.c.nocreate", !sys::vfs::exists("/nope2"), "touch -c created file");
-    h.expect_out("rmdir.file.refused", "touch /ff; rmdir /ff", "rmdir: failed to remove '/ff': not a directory\n");
+    h.expect_out("rmdir.file.refused", "touch /ff; rmdir /ff", "rmdir: failed to remove '/ff': Not a directory\n");
     h.check("rmdir.file.kept", sys::vfs::exists("/ff"), "rmdir removed a file");
     h.expect_rc("stat.missing", "stat /nope", 1);
     h.expect_out("stat.file", "stat /dir/y.md", "  File: /dir/y.md\n  Size: 3\n  Type: regular file\n");
@@ -2479,7 +2480,7 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("wc.w", "wc -w /c.txt", "4 /c.txt\n");
     h.expect_out("wc.all", "wc /c.txt", " 4  4 24 /c.txt\n");
     h.expect_out("wc.redir", "wc -l < /c.txt", "4\n");
-    h.expect_out("cat.missing", "cat /nope", "cat: /nope: no such file\n");
+    h.expect_out("cat.missing", "cat /nope", "cat: /nope: No such file or directory\n");
     h.expect_rc("cat.missing.rc", "cat /nope", 1);
     h.expect_out("cat.empty.stdin", "cat", "");
     h.expect_out("find.txt", "find /dir -name '*.txt'", "/dir/sub/x.txt\n");
@@ -2628,8 +2629,8 @@ fn test_text_tools(h: &mut Harness) {
     h.expect_out("head.permute", "head /c.txt -n 1", "line1\n");
     h.expect_out("tail.permute", "tail /c.txt -n 1", "line4\n");
     h.expect_out("head.permute.quiet", "head /ht_a -q /ht_b", "aaa\nbbb\nccc\n");
-    h.expect("head.missing.multi", "head /nope /ht_b", 1, "head: /nope: no such file\n==> /ht_b <==\nccc\n");
-    h.expect("headc.dir", "head -c 1 /dir", 1, "head: /dir: is a directory\n");
+    h.expect("head.missing.multi", "head /nope /ht_b", 1, "head: cannot open '/nope' for reading: No such file or directory\n==> /ht_b <==\nccc\n");
+    h.expect("headc.dir", "head -c 1 /dir", 1, "head: error reading '/dir': Is a directory\n");
     h.expect("head.long_bad", "head --bogus /c.txt", 1, "head: unrecognized option '--bogus'\nTry 'head --help' for more information.\n");
     h.expect("head.long_missing", "head --lines", 1, "head: option '--lines' requires an argument\nTry 'head --help' for more information.\n");
     /* 575: head/tail long-option prefix/ambiguity/help/version and GNU rc1 diagnostics. */
@@ -2843,10 +2844,10 @@ fn test_shell_syntax(h: &mut Harness) {
     h.expect_out("unalias.redefine", "alias q='echo q'; unalias -a; alias q='echo q2'; q", "q2\n");
 
     /* ---- head/tail on a directory ---- */
-    h.expect("head.dir", "head -n 1 /dir", 1, "head: /dir: is a directory\n");
-    h.expect("tail.dir", "tail -n 1 /dir", 1, "tail: /dir: is a directory\n");
-    h.expect("tailc.dir", "tail -c 1 /dir", 1, "tail: /dir: is a directory\n");
-    h.expect("head.missing", "head /nope", 1, "head: /nope: no such file\n");
+    h.expect("head.dir", "head -n 1 /dir", 1, "head: error reading '/dir': Is a directory\n");
+    h.expect("tail.dir", "tail -n 1 /dir", 1, "tail: error reading '/dir': Is a directory\n");
+    h.expect("tailc.dir", "tail -c 1 /dir", 1, "tail: error reading '/dir': Is a directory\n");
+    h.expect("head.missing", "head /nope", 1, "head: cannot open '/nope' for reading: No such file or directory\n");
 }
 
 /// Round 452: what `ls`, `which`, `wc`, `~`, fd-prefixed redirection, `alias`
@@ -7364,8 +7365,8 @@ fn test_shell_posix_496(h: &mut Harness) {
 
     /* ---- nl: shared state, multi-file and errors -------------------- */
     h.expect("nl.multi_file", "nl /n1 /n1", 0, "     1\talpha\n     2\tbeta\n     3\tgamma\n     4\talpha\n     5\tbeta\n     6\tgamma\n");
-    h.expect("nl.multi_missing", "nl /n1 /nope496", 1, "     1\talpha\n     2\tbeta\n     3\tgamma\nnl: /nope496: no such file\n");
-    h.expect("nl.directory", "nl /", 1, "nl: /: is a directory\n");
+    h.expect("nl.multi_missing", "nl /n1 /nope496", 1, "     1\talpha\n     2\tbeta\n     3\tgamma\nnl: /nope496: No such file or directory\n");
+    h.expect("nl.directory", "nl /", 1, "nl: /: Is a directory\n");
     h.expect("nl.dashdash_file", "mkdir -p /nld; cd /nld; printf 'x\\n' > ./-b; nl -- -b", 0, "     1\tx\n");
     h.expect("nl.bad_style", "nl -b x /n1", 1, "nl: invalid body numbering style: 'x'\nTry 'nl --help' for more information.\n");
     h.expect("nl.bad_style_h", "nl -h q /n1", 1, "nl: invalid header numbering style: 'q'\nTry 'nl --help' for more information.\n");
@@ -12164,11 +12165,11 @@ fn test_shell_posix_603_cat(h: &mut Harness) {
         "     1\tx\n     2\tp\n     3\tx\n");
     h.expect_out("cat603.multi_join", "cat -n /cat603nonl /cat603nonl2", "     1\tab\n");
     h.expect_out("cat603.multi_missing", "cat -n /cat603missing /cat603x",
-        "cat: /cat603missing: no such file\n     1\tx\n");
+        "cat: /cat603missing: No such file or directory\n     1\tx\n");
     h.expect_rc("cat603.multi_missing.rc", "cat -n /cat603missing /cat603x", 1);
-    h.expect_out("cat603.dir", "cat /", "cat: /: is a directory\n");
+    h.expect_out("cat603.dir", "cat /", "cat: /: Is a directory\n");
     h.expect_rc("cat603.dir.rc", "cat /", 1);
-    h.expect_out("cat603.dashdash", "cat -- --number", "cat: --number: no such file\n");
+    h.expect_out("cat603.dashdash", "cat -- --number", "cat: --number: No such file or directory\n");
     h.expect_rc("cat603.dashdash.rc", "cat -- --number", 1);
     h.expect_out("cat603.bad_short", "cat -nq /cat603x", "cat: invalid option -- 'q'\nTry 'cat --help' for more information.\n");
     h.expect_rc("cat603.bad_short.rc", "cat -nq /cat603x", 1);
@@ -24092,7 +24093,7 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n678.rmdir.prefix_parents", "mkdir -p /tmp/r678x/a/b; cd /tmp/r678x; rmdir --pa -p a/b; echo rc=$?",
         "rc=0\n");
     h.expect_out("n678.rmdir.nonempty_diag", "mkdir -p /tmp/r678n/x; touch /tmp/r678n/x/f; rmdir /tmp/r678n/x; echo rc=$?",
-        "rmdir: failed to remove '/tmp/r678n/x': directory not empty\nrc=1\n");
+        "rmdir: failed to remove '/tmp/r678n/x': Directory not empty\nrc=1\n");
 
     h.expect_out("n678.groups.help_bytes", "groups --help | wc -c", "561\n");
     h.expect_out("n678.groups.help_footer", "groups --help | tail -n 2",
@@ -24591,4 +24592,131 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
         "0|a||2\n0|b|V|4\n");
     h.expect_out("n681.getopts.cluster_unknown_silent", "OPTIND=1; getopts :ab o -az; getopts :ab o -az; echo \"$?|$o|$OPTARG|$OPTIND\"",
         "0|?|z|2\n");
+}
+
+fn test_shell_posix_682_dirstack_and_diag(h: &mut Harness) {
+    /* GNU coreutils errors for --help=/--version= with an argument, and mv's
+       same-file refusal (while -n keeps succeeding like GNU). */
+    for prog in ["rm", "cp", "mv", "ln"] {
+        h.expect_out(&format!("n682.{prog}.help_eq"),
+            &format!("{prog} --help=1; echo rc=$?"),
+            &format!("{prog}: option '--help' doesn't allow an argument\nTry '{prog} --help' for more information.\nrc=1\n"));
+        h.expect_out(&format!("n682.{prog}.version_eq"),
+            &format!("{prog} --version=1; echo rc=$?"),
+            &format!("{prog}: option '--version' doesn't allow an argument\nTry '{prog} --help' for more information.\nrc=1\n"));
+    }
+    h.expect_out("n682.mv.same_file", "rm -rf /p682m; mkdir -p /p682m; printf x > /p682m/a; cd /p682m; mv a a; echo rc=$?; cat a",
+        "mv: 'a' and 'a' are the same file\nrc=1\nx");
+    h.expect_out("n682.mv.same_file_dot", "rm -rf /p682m; mkdir -p /p682m; printf x > /p682m/a; cd /p682m; mv a ./a; echo rc=$?",
+        "mv: 'a' and './a' are the same file\nrc=1\n");
+    h.expect_out("n682.mv.n_same", "rm -rf /p682m; mkdir -p /p682m; printf x > /p682m/a; cd /p682m; mv -n a a; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n682.cp.same_disp", "rm -rf /p682m; mkdir -p /p682m; printf x > /p682m/a; cd /p682m; cp a ./a; echo rc=$?",
+        "cp: 'a' and './a' are the same file\nrc=1\n");
+
+    /* mkdir diagnostics and mode validation. */
+    h.expect_out("n682.mkdir.exists", "rm -rf /p682k; mkdir -p /p682k/d; mkdir /p682k/d; echo rc=$?",
+        "mkdir: cannot create directory '/p682k/d': File exists\nrc=1\n");
+    h.expect_out("n682.mkdir.p_file", "rm -rf /p682k; mkdir -p /p682k; printf x > /p682k/f; cd /p682k; mkdir -p f; echo rc=$?",
+        "mkdir: cannot create directory 'f': File exists\nrc=1\n");
+    h.expect_out("n682.mkdir.p_parent_file", "rm -rf /p682k; mkdir -p /p682k; printf x > /p682k/f; cd /p682k; mkdir -p f/x; echo rc=$?",
+        "mkdir: cannot create directory 'f': Not a directory\nrc=1\n");
+    h.expect_out("n682.mkdir.empty", "mkdir ''; echo rc=$?",
+        "mkdir: cannot create directory '': No such file or directory\nrc=1\n");
+    h.expect_out("n682.mkdir.mode_bad", "rm -rf /p682k; mkdir -p /p682k; mkdir -m x /p682k/m; echo rc=$?; test ! -e /p682k/m; echo $?",
+        "mkdir: invalid mode 'x'\nrc=1\n0\n");
+    h.expect_out("n682.mkdir.mode_bad_long", "rm -rf /p682k; mkdir -p /p682k; mkdir --mode=755x /p682k/m; echo rc=$?",
+        "mkdir: invalid mode '755x'\nrc=1\n");
+    h.expect_out("n682.mkdir.mode_empty", "rm -rf /p682k; mkdir -p /p682k; mkdir -m '' /p682k/m; echo rc=$?",
+        "mkdir: invalid mode ''\nrc=1\n");
+    h.expect_out("n682.mkdir.mode_symbolic_ok", "rm -rf /p682k; mkdir -p /p682k; mkdir -m +x /p682k/a; mkdir -m u=rwx,g= /p682k/b; test -d /p682k/a; echo $?; test -d /p682k/b; echo $?",
+        "0\n0\n");
+    h.expect_out("n682.mkdir.mode_missing_operand", "mkdir -m x; echo rc=$?",
+        "mkdir: missing operand\nTry 'mkdir --help' for more information.\nrc=1\n");
+
+    /* rmdir diagnostics. */
+    h.expect_out("n682.rmdir.file", "rm -rf /p682r; mkdir -p /p682r; touch /p682r/f; rmdir /p682r/f; echo rc=$?",
+        "rmdir: failed to remove '/p682r/f': Not a directory\nrc=1\n");
+    h.expect_out("n682.rmdir.missing", "rmdir /p682r/nope; echo rc=$?",
+        "rmdir: failed to remove '/p682r/nope': No such file or directory\nrc=1\n");
+    h.expect_out("n682.rmdir.empty", "rmdir ''; echo rc=$?",
+        "rmdir: failed to remove '': No such file or directory\nrc=1\n");
+    h.expect_out("n682.rmdir.p_missing", "rmdir -p /p682r/missing/x; echo rc=$?",
+        "rmdir: failed to remove '/p682r/missing/x': No such file or directory\nrc=1\n");
+    h.expect_out("n682.rmdir.p_through_file", "rm -rf /p682r; mkdir -p /p682r; touch /p682r/f; rmdir -p /p682r/f/x; echo rc=$?",
+        "rmdir: failed to remove '/p682r/f/x': Not a directory\nrc=1\n");
+    h.expect_out("n682.rmdir.p_parent_nonempty", "rm -rf /p682r; mkdir -p /p682r/p/x; touch /p682r/keep; rmdir -p /p682r/p/x; echo rc=$?",
+        "rmdir: failed to remove directory '/p682r': Directory not empty\nrc=1\n");
+    h.expect_out("n682.rmdir.nonempty", "rm -rf /p682r; mkdir -p /p682r/d; touch /p682r/d/f; rmdir /p682r/d; echo rc=$?",
+        "rmdir: failed to remove '/p682r/d': Directory not empty\nrc=1\n");
+
+    /* touch existing directories and empty paths. */
+    h.expect_out("n682.touch.dir_ok", "rm -rf /p682t; mkdir -p /p682t/d; touch /p682t/d; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n682.touch.empty", "touch ''; echo rc=$?",
+        "touch: cannot touch '': No such file or directory\nrc=1\n");
+    h.expect_out("n682.touch.c_empty", "touch -c ''; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("n682.touch.missing_parent", "touch /p682t/nope/f; echo rc=$?",
+        "touch: cannot touch '/p682t/nope/f': No such file or directory\nrc=1\n");
+
+    /* cat/head/tail/nl GNU diagnostics for missing, directory and empty. */
+    h.expect_out("n682.cat.missing", "cat /p682missing", "cat: /p682missing: No such file or directory\n");
+    h.expect_out("n682.cat.dir", "rm -rf /p682f; mkdir -p /p682f; cat /p682f", "cat: /p682f: Is a directory\n");
+    h.expect_out("n682.cat.empty", "cat ''; echo rc=$?", "cat: '': No such file or directory\nrc=1\n");
+    h.expect_out("n682.head.missing", "head /p682missing",
+        "head: cannot open '/p682missing' for reading: No such file or directory\n");
+    h.expect_out("n682.head.dir", "rm -rf /p682f; mkdir -p /p682f; head /p682f",
+        "head: error reading '/p682f': Is a directory\n");
+    h.expect_out("n682.head.bytes_dir", "rm -rf /p682f; mkdir -p /p682f; head -c 2 /p682f",
+        "head: error reading '/p682f': Is a directory\n");
+    h.expect_out("n682.head.empty", "head ''", "head: cannot open '' for reading: No such file or directory\n");
+    h.expect_out("n682.tail.missing", "tail /p682missing",
+        "tail: cannot open '/p682missing' for reading: No such file or directory\n");
+    h.expect_out("n682.tail.dir", "rm -rf /p682f; mkdir -p /p682f; tail /p682f",
+        "tail: error reading '/p682f': Is a directory\n");
+    h.expect_out("n682.tail.bytes_dir", "rm -rf /p682f; mkdir -p /p682f; tail -c 2 /p682f",
+        "tail: error reading '/p682f': Is a directory\n");
+    h.expect_out("n682.tail.empty", "tail ''", "tail: cannot open '' for reading: No such file or directory\n");
+    h.expect_out("n682.nl.missing", "nl /p682missing", "nl: /p682missing: No such file or directory\n");
+    h.expect_out("n682.nl.dir", "rm -rf /p682f; mkdir -p /p682f; nl /p682f", "nl: /p682f: Is a directory\n");
+    h.expect_out("n682.nl.empty", "nl ''", "nl: '': No such file or directory\n");
+
+    /* New pushd/popd/dirs builtins. */
+    h.expect_out("n682.dirstack.which", "which pushd; which popd; which dirs",
+        "pushd is a shell builtin\npopd is a shell builtin\ndirs is a shell builtin\n");
+    h.expect_out("n682.dirstack.help_topic", "help pushd | head -n 1",
+        "Usage: pushd [-n] [DIR | +N | -N]\n");
+    h.expect_out("n682.dirstack.basic", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a; pushd /p682b; dirs",
+        "/p682a /\n/p682b /p682a /\n/p682b /p682a /\n");
+    h.expect_out("n682.dirstack.popd", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; popd; pwd; popd; pwd; popd; echo rc=$?",
+        "/p682a /\n/p682a\n/\n/\npopd: directory stack empty\nrc=1\n");
+    h.expect_out("n682.dirstack.pushd_no_arg", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd; pwd",
+        "/ /p682a\n/\n");
+    h.expect_out("n682.dirstack.pushd_no_other", "dirs -c; cd /; popd >/dev/null; pushd; echo rc=$?",
+        "pushd: no other directory\nrc=1\n");
+    h.expect_out("n682.dirstack.pushd_n", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd -n /p682a; pwd; dirs",
+        "/ /p682a\n/\n/ /p682a\n");
+    h.expect_out("n682.dirstack.dirs_forms", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; dirs -l; echo :; dirs -p; echo :; dirs -v",
+        "/p682b /p682a /\n:\n/p682b\n/p682a\n/\n:\n 0  /p682b\n 1  /p682a\n 2  /\n");
+    h.expect_out("n682.dirstack.dirs_index", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; dirs +1; dirs -1",
+        "/p682a\n/p682a\n");
+    h.expect_out("n682.dirstack.pushd_rotate", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; pushd +1; pwd; dirs",
+        "/p682a / /p682b\n/p682a\n/p682a / /p682b\n");
+    h.expect_out("n682.dirstack.pushd_rotate_right", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; pushd -1; pwd",
+        "/p682a / /p682b\n/p682a\n");
+    h.expect_out("n682.dirstack.popd_index", "dirs -c; rm -rf /p682a /p682b; mkdir -p /p682a /p682b; cd /; pushd /p682a >/dev/null; pushd /p682b >/dev/null; popd +1; pwd; dirs",
+        "/p682b /\n/p682b\n/p682b /\n");
+    h.expect_out("n682.dirstack.pushd_missing", "cd /; pushd /p682missing; echo rc=$?",
+        "pushd: /p682missing: No such file or directory\nrc=1\n");
+    h.expect_out("n682.dirstack.pushd_file", "rm -rf /p682a; mkdir -p /p682a; touch /p682a/f; cd /; pushd /p682a/f; echo rc=$?",
+        "pushd: /p682a/f: Not a directory\nrc=1\n");
+    h.expect_out("n682.dirstack.dirs_clear", "dirs -c; rm -rf /p682a; mkdir -p /p682a; cd /; pushd /p682a >/dev/null; dirs -c; dirs; echo rc=$?",
+        "/p682a\nrc=0\n");
+    h.expect_out("n682.dirstack.dirs_badopt", "dirs -q; echo rc=$?",
+        "dirs: -q: invalid number\ndirs: usage: dirs [-clpv] [+N] [-N]\nrc=2\n");
+    h.expect_out("n682.dirstack.dirs_range", "dirs -c; rm -rf /p682a; mkdir -p /p682a; cd /; pushd /p682a >/dev/null; dirs +5; echo rc=$?",
+        "dirs: 5: directory stack index out of range\nrc=1\n");
+    h.expect_out("n682.dirstack.tilde", "dirs -c; cd /; pushd ~ >/dev/null; dirs",
+        "~ /\n");
 }

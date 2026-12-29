@@ -64,6 +64,7 @@ mod users;
 mod uptime;
 mod who;
 mod umask;
+mod dirstack;
 mod getopts;
 mod numfmt;
 mod unexpand;
@@ -228,6 +229,8 @@ impl Sink for Capture {
 /// that descriptor in chunks; the in-memory form stays for the small case and
 /// for a file system that refuses the scratch file.
 pub const SPILL_RAM: usize = 4096;
+/// Saved directories kept by pushd/popd (the current directory is separate).
+pub const DIR_STACK_MAX: usize = 15;
 
 pub struct Stdin {
     ram: [u8; SPILL_RAM],
@@ -552,6 +555,11 @@ pub struct Shell {
     /// offset belongs to, and the byte offset inside that argument.
     pub getopts_ind: usize,
     pub getopts_off: usize,
+    /// Directory stack for pushd/popd: entries 0..dir_stack_count, index 0
+    /// most recently saved; `cwd` is always the top of the logical stack.
+    pub dir_stack: [[u8; PATH_MAX]; DIR_STACK_MAX],
+    pub dir_stack_len: [usize; DIR_STACK_MAX],
+    pub dir_stack_count: usize,
     /// True while running a statement whose failure is exempt from `-e`
     /// (anything followed by `&&` or `||`). `eval` inherits it so `-e` stays
     /// quiet inside an exempt compound command.
@@ -626,6 +634,9 @@ impl Shell {
             umask: 0o022,
             getopts_ind: 0,
             getopts_off: 0,
+            dir_stack: [[0u8; PATH_MAX]; DIR_STACK_MAX],
+            dir_stack_len: [0usize; DIR_STACK_MAX],
+            dir_stack_count: 0,
             e_suppress: false,
             trace_depth: 0,
             trace_buf: [0u8; TRACE_MAX],

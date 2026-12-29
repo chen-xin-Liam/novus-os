@@ -853,6 +853,12 @@ pub(super) fn cmd_nl(
             k += 1;
             continue;
         }
+        if arg.is_empty() {
+            puts(out, "nl: '': No such file or directory\n");
+            rc = 1;
+            k += 1;
+            continue;
+        }
         let mut abs = [0u8; PATH_MAX];
         let n = shell.abs_path(arg, &mut abs);
         if n == 0 {
@@ -866,7 +872,7 @@ pub(super) fn cmd_nl(
             Some(s) if s.mode == fs::MODE_DIR => {
                 puts(out, "nl: ");
                 putb(out, arg);
-                puts(out, ": is a directory\n");
+                puts(out, ": Is a directory\n");
                 rc = 1;
                 k += 1;
                 continue;
@@ -874,7 +880,7 @@ pub(super) fn cmd_nl(
             None => {
                 puts(out, "nl: ");
                 putb(out, arg);
-                puts(out, ": no such file\n");
+                puts(out, ": No such file or directory\n");
                 rc = 1;
                 k += 1;
                 continue;

@@ -9,6 +9,7 @@
 
 use super::{to_str, Capture, Cmd, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
 use super::cut::cmd_cut;
+use super::dirstack::{cmd_dirs, cmd_popd, cmd_pushd};
 use super::uniq::cmd_uniq;
 use super::tr::cmd_tr;
 use super::seq::cmd_seq;
@@ -205,6 +206,18 @@ pub(super) fn long_opt_table<'a>(
     let (name, id) = table[exact.or(hit).unwrap()];
     let val = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
     Ok((id, val, name))
+}
+
+/// Reject `--name=value` for a long option that takes no argument, with the
+/// GNU coreutils diagnostic shape shared by rm/cp/mv/ln.
+fn long_no_arg(prog: &str, name: &[u8], out: &mut dyn Sink) -> i32 {
+    puts(out, prog);
+    puts(out, ": option '--");
+    putb(out, name);
+    puts(out, "' doesn't allow an argument\nTry '");
+    puts(out, prog);
+    puts(out, " --help' for more information.\n");
+    1
 }
 
 /* Same getopt_long lookup, but for tools (diffutils, patch) whose "Try"
@@ -1739,7 +1752,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
          * name any file. */
         if a.is_empty() {
             w.flush();
-            puts(w.out, "cat: : no such file\n");
+            puts(w.out, "cat: '': No such file or directory\n");
             status = 1;
             continue;
         }
@@ -1753,7 +1766,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                 w.flush();
                 puts(w.out, "cat: ");
                 putb(w.out, a);
-                puts(w.out, ": is a directory\n");
+                puts(w.out, ": Is a directory\n");
                 status = 1;
                 continue;
             }
@@ -1764,7 +1777,7 @@ fn cmd_cat(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                 w.flush();
                 puts(w.out, "cat: ");
                 putb(w.out, a);
-                puts(w.out, ": no such file\n");
+                puts(w.out, ": No such file or directory\n");
                 status = 1;
                 continue;
             }
@@ -4023,6 +4036,63 @@ Full documentation <https://www.gnu.org/software/coreutils/mkdir>
 or available locally via: info '(coreutils) mkdir invocation'
 "#;
 
+fn mkdir_diag(out: &mut dyn Sink, path: &[u8], why: &str) {
+    puts(out, "mkdir: cannot create directory '");
+    putb(out, path);
+    puts(out, "': ");
+    puts(out, why);
+    putc(out, b'\n');
+}
+
+/// GNU mkdir accepts octal modes (up to four octal digits) and comma-separated
+/// symbolic clauses such as `u=rwx,g=` or `+x`; anything else is rejected
+/// before any directory is created.
+fn mkdir_mode_clause_ok(part: &[u8]) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < part.len() && matches!(part[i], b'u' | b'g' | b'o' | b'a') {
+        i += 1;
+    }
+    if i >= part.len() || !matches!(part[i], b'+' | b'-' | b'=') {
+        return false;
+    }
+    i += 1;
+    if i == part.len() {
+        return true;
+    }
+    if i + 1 == part.len() && matches!(part[i], b'u' | b'g' | b'o') {
+        return true;
+    }
+    while i < part.len() {
+        if !matches!(part[i], b'r' | b'w' | b'x' | b'X' | b's' | b't') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn mkdir_mode_valid(mode: &[u8]) -> bool {
+    if mode.is_empty() {
+        return false;
+    }
+    if mode.len() <= 4 && mode.iter().all(|&c| (b'0'..=b'7').contains(&c)) {
+        return true;
+    }
+    let mut start = 0usize;
+    for i in 0..=mode.len() {
+        if i == mode.len() || mode[i] == b',' {
+            if !mkdir_mode_clause_ok(&mode[start..i]) {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    true
+}
+
 fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* GNU coreutils 8.32 getopt_long scanning. `-p`/`-v` and their long
      * spellings create directories; `-m`/`-Z`/`--context` are accepted as
@@ -4031,6 +4101,7 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
      * directory is created, and all diagnostics carry GNU's Try footer. */
     let mut parents = false;
     let mut verbose = false;
+    let mut mode_arg: Option<&[u8]> = None;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut pc = 0usize;
     let mut opts_done = false;
@@ -4069,13 +4140,17 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 puts(out, "' doesn't allow an argument\nTry 'mkdir --help' for more information.\n");
                 return 1;
             }
-            if need_arg && eq_at.is_none() {
-                if k + 1 < cmd.argc {
+            if need_arg {
+                let val: &[u8] = if let Some(q) = eq_at {
+                    &body[q + 1..]
+                } else if k + 1 < cmd.argc {
                     k += 1;
+                    cmd.argv[k]
                 } else {
                     puts(out, "mkdir: option '--mode' requires an argument\nTry 'mkdir --help' for more information.\n");
                     return 1;
-                }
+                };
+                mode_arg = Some(val);
             }
             if name == b"help" {
                 out.write(MKDIR_HELP.as_bytes());
@@ -4110,15 +4185,18 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                         j += 1;
                     }
                     b'm' => {
+                        let val: &[u8];
                         if j + 1 < a.len() {
-                            break;
-                        }
-                        if k + 1 < cmd.argc {
+                            val = &a[j + 1..];
+                        } else if k + 1 < cmd.argc {
                             k += 1;
-                            break;
+                            val = cmd.argv[k];
+                        } else {
+                            puts(out, "mkdir: option requires an argument -- 'm'\nTry 'mkdir --help' for more information.\n");
+                            return 1;
                         }
-                        puts(out, "mkdir: option requires an argument -- 'm'\nTry 'mkdir --help' for more information.\n");
-                        return 1;
+                        mode_arg = Some(val);
+                        j = a.len();
                     }
                     _ => {
                         puts(out, "mkdir: invalid option -- '");
@@ -4144,10 +4222,18 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         puts(out, "mkdir: missing operand\nTry 'mkdir --help' for more information.\n");
         return 1;
     }
+    if let Some(mode) = mode_arg {
+        if !mkdir_mode_valid(mode) {
+            puts(out, "mkdir: invalid mode '");
+            putb(out, mode);
+            puts(out, "'\n");
+            return 1;
+        }
+    }
     let mut status = 0;
     for pi in 0..pc {
         if paths[pi].is_empty() {
-            puts(out, "mkdir: cannot create directory: \n");
+            mkdir_diag(out, b"", "No such file or directory");
             status = 1;
             continue;
         }
@@ -4186,19 +4272,46 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                         k += 1;
                     }
                     let cur = to_str(&acc[..acc_len]);
-                    if fs::stat(cur).is_none() {
-                        if !mkdir_one(shell, cur) {
-                            puts(out, "mkdir: cannot create directory: ");
-                            putb(out, paths[pi]);
-                            putc(out, b'\n');
+                    /* Report the component with the spelling the user typed:
+                     * relative operands should print `f`, not `/cwd/f`. */
+                    let prefix_len = if paths[pi].first() == Some(&b'/') {
+                        0usize
+                    } else if shell.cwd_len == 1 && shell.cwd[0] == b'/' {
+                        1usize
+                    } else if n > shell.cwd_len && abs.starts_with(&shell.cwd[..shell.cwd_len]) {
+                        shell.cwd_len + 1
+                    } else {
+                        n
+                    };
+                    let disp_comp: &[u8] = if paths[pi].first() == Some(&b'/') || prefix_len >= n || j < prefix_len {
+                        cur.as_bytes()
+                    } else {
+                        &abs[prefix_len..j]
+                    };
+                    match fs::stat(cur) {
+                        Some(st) if st.mode != fs::MODE_DIR => {
+                            /* A regular file in the middle is "Not a
+                             * directory"; the target itself is "File exists",
+                             * matching GNU mkdir -p. */
+                            let why = if j >= n { "File exists" } else { "Not a directory" };
+                            mkdir_diag(out, disp_comp, why);
                             status = 1;
                             failed = true;
                             break;
                         }
-                        if verbose {
-                            puts(out, "mkdir: created directory '");
-                            putb(out, cur.as_bytes());
-                            puts(out, "'\n");
+                        Some(_) => {}
+                        None => {
+                            if !mkdir_one(shell, cur) {
+                                mkdir_diag(out, disp_comp, "No such file or directory");
+                                status = 1;
+                                failed = true;
+                                break;
+                            }
+                            if verbose {
+                                puts(out, "mkdir: created directory '");
+                                putb(out, cur.as_bytes());
+                                puts(out, "'\n");
+                            }
                         }
                     }
                 }
@@ -4213,22 +4326,16 @@ fn cmd_mkdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             if !failed {
                 let made = fs::stat(ap).map(|s| s.mode == fs::MODE_DIR).unwrap_or(false);
                 if !made {
-                    puts(out, "mkdir: cannot create directory: ");
-                    putb(out, paths[pi]);
-                    puts(out, ": file exists\n");
+                    mkdir_diag(out, paths[pi], "File exists");
                     status = 1;
                 }
             }
         } else {
-            if !fs::stat(ap).is_none() {
-                puts(out, "mkdir: cannot create directory: ");
-                putb(out, paths[pi]);
-                puts(out, ": file exists\n");
+            if fs::stat(ap).is_some() {
+                mkdir_diag(out, paths[pi], "File exists");
                 status = 1;
             } else if !mkdir_one(shell, ap) {
-                puts(out, "mkdir: cannot create directory: ");
-                putb(out, paths[pi]);
-                putc(out, b'\n');
+                mkdir_diag(out, paths[pi], "No such file or directory");
                 status = 1;
             } else if verbose {
                 puts(out, "mkdir: created directory '");
@@ -4468,10 +4575,13 @@ fn cmd_rm(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             continue;
         }
         if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
-            let (id, _val, name) = match long_opt_table("rm", a, LONG, out) {
+            let (id, val, name) = match long_opt_table("rm", a, LONG, out) {
                 Ok(v) => v,
                 Err(()) => return 1,
             };
+            if val.is_some() && (id == 9 || id == 10) {
+                return long_no_arg("rm", name, out);
+            }
             match id {
                 0 => force = true,
                 1 => return unsupported_opt("rm", true, name, out),
@@ -4623,6 +4733,46 @@ Full documentation <https://www.gnu.org/software/coreutils/rmdir>
 or available locally via: info '(coreutils) rmdir invocation'
 "#;
 
+/// A regular file in an ancestor makes rmdir's probe fail with ENOTDIR,
+/// while the kernel service may flatten both cases to ENOENT.
+fn rmdir_has_file_prefix(ap: &str) -> bool {
+    let bytes = ap.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            if let Some(st) = fs::stat(&ap[..i]) {
+                if st.mode != fs::MODE_DIR {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn rmdir_reason(rc: i64, ap: &str) -> &'static str {
+    if rc == sys::SVC_ENOENT {
+        if rmdir_has_file_prefix(ap) {
+            return "Not a directory";
+        }
+        return "No such file or directory";
+    }
+    if rc == sys::SVC_ENOTDIR {
+        return "Not a directory";
+    }
+    if rc == sys::SVC_ENOTEMPTY {
+        return "Directory not empty";
+    }
+    if rc == sys::SVC_EACCES || rc == sys::SVC_EPERM {
+        return "Permission denied";
+    }
+    if rc == sys::SVC_EEXIST {
+        return "File exists";
+    }
+    "No such file or directory"
+}
+
 fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* GNU coreutils 8.32 option scanning: --path is getopt_long's hidden
      * equivalent of --parents (same semantic id, so prefixes matching both
@@ -4768,10 +4918,11 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     for pi in 0..pc {
         let mut arg = paths[pi];
         if arg.is_empty() {
-            puts(out, "rmdir: failed to remove '': not found\n");
+            puts(out, "rmdir: failed to remove '': No such file or directory\n");
             status = 1;
             continue;
         }
+        let mut first_component = true;
         loop {
             if arg == b"." || arg == b".." {
                 puts(out, "rmdir: refusing to remove '.' or '..' directory: skipping ");
@@ -4796,10 +4947,14 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             let rc = fs::rmdir(ap);
             if rc != 0 {
                 if !(ignore_nonempty && rc == sys::SVC_ENOTEMPTY) {
-                    puts(out, "rmdir: failed to remove '");
+                    if first_component {
+                        puts(out, "rmdir: failed to remove '");
+                    } else {
+                        puts(out, "rmdir: failed to remove directory '");
+                    }
                     putb(out, arg);
                     puts(out, "': ");
-                    puts(out, sys::svc_error_name(rc));
+                    puts(out, rmdir_reason(rc, ap));
                     putc(out, b'\n');
                     status = 1;
                 }
@@ -4808,6 +4963,7 @@ fn cmd_rmdir(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             if !parents {
                 break;
             }
+            first_component = false;
             /* -p walks up: drop the last component and try its parent, which
              * stops as soon as one of them is not empty (or missing). */
             let mut cut = arg.len();
@@ -4888,9 +5044,9 @@ fn copy_file(prog: &str, _shell: &Shell, src: &str, dst: &str,
         fs::close(fd);
         puts(out, prog);
         puts(out, ": '");
-        putb(out, src.as_bytes());
+        putb(out, src_disp);
         puts(out, "' and '");
-        putb(out, dst.as_bytes());
+        putb(out, dst_disp);
         puts(out, "' are the same file\n");
         *status = 1;
         return;
@@ -5164,6 +5320,9 @@ fn cmd_cp(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 Ok(v) => v,
                 Err(()) => return 1,
             };
+            if val.is_some() && (id == 27 || id == 28) {
+                return long_no_arg("cp", name, out);
+            }
             match id {
                 0 | 16 => recursive = true,
                 4 | 5 | 9 | 12 | 20 | 26 => {}
@@ -5476,6 +5635,9 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 Ok(v) => v,
                 Err(()) => return 1,
             };
+            if val.is_some() && (id == 13 || id == 14) {
+                return long_no_arg("ln", name, out);
+            }
             match id {
                 1 | 2 | 8 | 9 => {}
                 3 => no_target_dir = true,
@@ -5810,6 +5972,9 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 Ok(v) => v,
                 Err(()) => return 1,
             };
+            if val.is_some() && (id == 11 || id == 12) {
+                return long_no_arg("mv", name, out);
+            }
             match id {
                 1 | 2 | 6 => {}
                 4 => noclobber = true,
@@ -5970,6 +6135,15 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         };
         let target = to_str(&tbuf[..tn]);
         if noclobber && fs::stat(target).is_some() && fs::stat(sap).is_some() {
+            continue;
+        }
+        if target == sap {
+            puts(out, "mv: '");
+            putb(out, src);
+            puts(out, "' and '");
+            putb(out, &tdisp[..tdlen]);
+            puts(out, "' are the same file\n");
+            status = 1;
             continue;
         }
         let rc = fs::rename_code(sap, target);
@@ -10851,8 +11025,10 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
     for pi in 0..pc {
         let a = paths[pi];
         if a.is_empty() {
-            puts(out, "touch: cannot touch ''\n");
-            status = 1;
+            if !no_create {
+                puts(out, "touch: cannot touch '': No such file or directory\n");
+                status = 1;
+            }
             continue;
         }
         let mut abs = [0u8; PATH_MAX];
@@ -10867,14 +11043,10 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
          * refuses it. Stat first: nothing to update on a file that already
          * exists, and the create path closes the descriptor it opens. */
         match fs::stat(ap) {
-            Some(st) => {
-                if st.mode == fs::MODE_DIR {
-                    puts(out, "touch: ");
-                    putb(out, a);
-                    puts(out, ": is a directory\n");
-                    status = 1;
-                }
-            }
+            /* An existing file or directory is a successful no-op: NovusFS
+             * has no utime, but GNU touch still exits 0 when the path exists
+             * (including `touch dir`), so refusing directories was wrong. */
+            Some(_) => {}
             None => {
                 if no_create {
                     continue;
@@ -10884,7 +11056,7 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                     Err(_) => {
                         puts(out, "touch: cannot touch '");
                         putb(out, a);
-                        puts(out, "'\n");
+                        puts(out, "': No such file or directory\n");
                         status = 1;
                     }
                 }
@@ -12017,6 +12189,10 @@ fn hdr_emit(hdr: &mut Hdr, out: &mut dyn Sink, path: &[u8]) {
 }
 
 fn head_file_bytes(shell: &Shell, path: &[u8], lim: ByteLimit, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+    if path.is_empty() {
+        read_open_diag("head", path, out);
+        return 1;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -12026,18 +12202,14 @@ fn head_file_bytes(shell: &Shell, path: &[u8], lim: ByteLimit, hdr: &mut Hdr, ou
     let ap = to_str(&abs[..n]);
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
-            puts(out, "head: ");
-            putb(out, path);
-            puts(out, ": is a directory\n");
+            read_dir_diag("head", path, out);
             return 1;
         }
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            puts(out, "head: ");
-            putb(out, path);
-            puts(out, ": no such file\n");
+            read_open_diag("head", path, out);
             return 1;
         }
     };
@@ -12089,6 +12261,10 @@ fn head_stream_bytes(stdin: &mut Stdin, lim: ByteLimit, hdr: &mut Hdr, out: &mut
 }
 
 fn tail_file_bytes(shell: &Shell, path: &[u8], from: ByteFrom, hdr: &mut Hdr, out: &mut dyn Sink) -> i32 {
+    if path.is_empty() {
+        read_open_diag("tail", path, out);
+        return 1;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -12098,18 +12274,14 @@ fn tail_file_bytes(shell: &Shell, path: &[u8], from: ByteFrom, hdr: &mut Hdr, ou
     /* A directory is not "no such file": see `head_file`. */
     if let Some(st) = fs::stat(to_str(&abs[..n])) {
         if st.mode == fs::MODE_DIR {
-            puts(out, "tail: ");
-            putb(out, path);
-            puts(out, ": is a directory\n");
+            read_dir_diag("tail", path, out);
             return 1;
         }
     }
     let fd = match fs::open(to_str(&abs[..n]), false) {
         Some(f) => f,
         None => {
-            puts(out, "tail: ");
-            putb(out, path);
-            puts(out, ": no such file\n");
+            read_open_diag("tail", path, out);
             return 1;
         }
     };
@@ -12473,7 +12645,25 @@ fn line_start_fd(fd: u64, n: usize, delim: u8) -> Option<u64> {
     }
 }
 
+fn read_open_diag(prog: &str, path: &[u8], out: &mut dyn Sink) {
+    puts(out, prog);
+    puts(out, ": cannot open '");
+    putb(out, path);
+    puts(out, "' for reading: No such file or directory\n");
+}
+
+fn read_dir_diag(prog: &str, path: &[u8], out: &mut dyn Sink) {
+    puts(out, prog);
+    puts(out, ": error reading '");
+    putb(out, path);
+    puts(out, "': Is a directory\n");
+}
+
 fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
+    if path.is_empty() {
+        read_open_diag("head", path, out);
+        return 1;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -12486,18 +12676,14 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
      * file". Ask stat first, like `cat` does, and name what it is. */
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
-            puts(out, "head: ");
-            putb(out, path);
-            puts(out, ": is a directory\n");
+            read_dir_diag("head", path, out);
             return 1;
         }
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            puts(out, "head: ");
-            putb(out, path);
-            puts(out, ": no such file\n");
+            read_open_diag("head", path, out);
             return 1;
         }
     };
@@ -12558,6 +12744,10 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
 }
 
 fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mut dyn Sink, delim: u8) -> i32 {
+    if path.is_empty() {
+        read_open_diag("tail", path, out);
+        return 1;
+    }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(path, &mut abs);
     if n == 0 {
@@ -12568,18 +12758,14 @@ fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mu
     /* A directory is not "no such file": see `head_file`. */
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
-            puts(out, "tail: ");
-            putb(out, path);
-            puts(out, ": is a directory\n");
+            read_dir_diag("tail", path, out);
             return 1;
         }
     }
     let fd = match fs::open(ap, false) {
         Some(f) => f,
         None => {
-            puts(out, "tail: ");
-            putb(out, path);
-            puts(out, ": no such file\n");
+            read_open_diag("tail", path, out);
             return 1;
         }
     };
@@ -16503,6 +16689,9 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("who", cmd_who),
     ("umask", cmd_umask),
     ("getopts", cmd_getopts),
+    ("pushd", cmd_pushd),
+    ("popd", cmd_popd),
+    ("dirs", cmd_dirs),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),
