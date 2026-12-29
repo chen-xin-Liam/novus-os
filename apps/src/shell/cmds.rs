@@ -1069,8 +1069,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             if a.starts_with(b"--") {
                 puts(out, "ls: unrecognized option '");
                 putb(out, a);
-                puts(out, "'\n");
-                return 1;
+                puts(out, "'\nTry 'ls --help' for more information.\n");
+                return 2;
             }
             for &f in &a[1..] {
                 match f {
@@ -1099,8 +1099,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                          * is handled by the branch below. */
                         puts(out, "ls: invalid option -- '");
                         putc(out, f);
-                        puts(out, "'\n");
-                        return 1;
+                        puts(out, "'\nTry 'ls --help' for more information.\n");
+                        return 2;
                     }
                 }
             }
@@ -1193,6 +1193,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     status
 }
 
+const CD_USAGE: &str = "cd: usage: cd [-L|[-P [-e]] [-@]] [dir]\n";
+
 fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Operands and switches. The command used to read argv[1] and nothing
      * else, so `cd -` looked for a directory literally named "-" (the shell
@@ -1213,19 +1215,19 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             dash = true;
         } else if !opts_done && a.len() > 1 && a[0] == b'-' {
             if a.starts_with(b"--") {
-                puts(out, "cd: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
-                return 1;
+                puts(out, "cd: --: invalid option\n");
+                puts(out, CD_USAGE);
+                return 2;
             }
             for &f in &a[1..] {
                 match f {
-                    b'L' | b'P' => {}
+                    b'L' | b'P' | b'e' | b'@' => {}
                     _ => {
-                        puts(out, "cd: invalid option -- '");
+                        puts(out, "cd: -");
                         putc(out, f);
-                        puts(out, "'\n");
-                        return 1;
+                        puts(out, ": invalid option\n");
+                        puts(out, CD_USAGE);
+                        return 2;
                     }
                 }
             }
@@ -1289,15 +1291,15 @@ fn cmd_cd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             0
         }
         Some(_) => {
-            puts(out, "cd: not a directory: ");
+            puts(out, "cd: ");
             putb(out, target);
-            putc(out, b'\n');
+            puts(out, ": Not a directory\n");
             1
         }
         None => {
-            puts(out, "cd: no such file or directory: ");
+            puts(out, "cd: ");
             putb(out, target);
-            putc(out, b'\n');
+            puts(out, ": No such file or directory\n");
             1
         }
     }
@@ -6562,9 +6564,13 @@ Full documentation <https://www.gnu.org/software/coreutils/stat>
 or available locally via: info '(coreutils) stat invocation'
 "#;
 
+const STAT_TERSE_FORMAT: &[u8] =
+    b"%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o %C";
+
 fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut fmt: Option<&[u8]> = None;
     let mut printf_mode = false;
+    let mut terse = false;
     let mut operands: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
     let mut nops = 0usize;
     let mut end_opts = false;
@@ -6635,8 +6641,10 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
                 want_help = true;
             } else if name == b"version" {
                 want_version = true;
+            } else if name == b"terse" {
+                terse = true;
             } else if name == b"dereference" || name == b"file-system"
-                || name == b"terse" || name == b"cached" {
+                || name == b"cached" {
                 /* accepted compatibility switches; NovusFS exposes a flat mode set */
             }
             k += 1;
@@ -6647,6 +6655,10 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             let f = a[j];
             match f {
                 b'L' => j += 1,
+                b't' => {
+                    terse = true;
+                    j += 1;
+                }
                 b'c' => {
                     let val: &[u8] = if j + 1 < a.len() {
                         &a[j + 1..]
@@ -6702,6 +6714,9 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
                     if !printf_mode {
                         putc(out, b'\n');
                     }
+                } else if terse {
+                    stat_emit_format(out, STAT_TERSE_FORMAT, false, a, &st);
+                    putc(out, b'\n');
                 } else {
                     puts(out, "  File: ");
                     putb(out, a);
@@ -7219,8 +7234,29 @@ fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         break;
     }
     if print_mode {
-        export_print(shell, out);
-        return 0;
+        if k >= cmd.argc {
+            export_print(shell, out);
+            return 0;
+        }
+        /* `export -p name...` does not dump every exported variable: with
+         * operands it validates the identifiers and prints nothing, matching
+         * bash, instead of ignoring the operands and listing the environment. */
+        let mut status = 0;
+        while k < cmd.argc {
+            let a = cmd.argv[k];
+            k += 1;
+            let name = match a.iter().position(|&b| b == b'=') {
+                Some(p) => &a[..p],
+                None => a,
+            };
+            if !read_is_ident(name) {
+                puts(out, "export: ");
+                putb(out, name);
+                puts(out, ": not a valid identifier\n");
+                status = 1;
+            }
+        }
+        return status;
     }
     if k >= cmd.argc {
         if k > 1 || unexport || funcs {
@@ -7276,6 +7312,8 @@ fn cmd_export(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 
 fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut unset_vars = false;
+    let mut unset_funcs = false;
+    let mut unset_refs = false;
     let mut saw_opt = false;
     let mut k = 1usize;
     while k < cmd.argc {
@@ -7296,7 +7334,12 @@ fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                         unset_vars = true;
                         saw_opt = true;
                     }
-                    b'f' | b'n' => {
+                    b'f' => {
+                        unset_funcs = true;
+                        saw_opt = true;
+                    }
+                    b'n' => {
+                        unset_refs = true;
                         saw_opt = true;
                     }
                     _ => {
@@ -7313,7 +7356,13 @@ fn cmd_unset(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         }
         break;
     }
-    if !saw_opt || unset_vars {
+    if unset_funcs && unset_vars {
+        puts(out, "unset: cannot simultaneously unset a function and a variable\n");
+        return 1;
+    }
+    /* -n selects name references (unsupported here, so a plain variable is
+     * left untouched); combining it with -v must not delete the variable. */
+    if !saw_opt || (unset_vars && !unset_refs) {
         while k < cmd.argc {
             shell.del_var(cmd.argv[k]);
             k += 1;
@@ -8551,15 +8600,14 @@ fn cmd_help(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 return 0;
             }
             if a.starts_with(b"--") {
-                puts(out, "help: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\nTry 'help --help' for more information.\n");
+                puts(out, "help: --: invalid option\n");
             } else {
-                puts(out, "help: invalid option -- '");
+                puts(out, "help: -");
                 putc(out, a[1]);
-                puts(out, "'\nTry 'help --help' for more information.\n");
+                puts(out, ": invalid option\n");
             }
-            return 1;
+            puts(out, "help: usage: help [TOPIC]...\n");
+            return 2;
         }
         if ntopics < MAX_ARGS {
             topics[ntopics] = a;
@@ -8726,7 +8774,11 @@ fn cmd_history(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn S
             }
         }
         puts(out, "history: ");
-        putb(out, a);
+        if a.starts_with(b"--") {
+            puts(out, "--");
+        } else {
+            putb(out, a);
+        }
         puts(out, ": invalid option\n");
         puts(out, HISTORY_USAGE);
         puts(out, "\n");
@@ -9006,6 +9058,9 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut n = 0usize;
     let mut saw_positional = false;
+    let saved_e = shell.opt_e;
+    let saved_u = shell.opt_u;
+    let saved_x = shell.opt_x;
     let mut k = 1usize;
     while k < cmd.argc {
         let a = cmd.argv[k];
@@ -9089,9 +9144,17 @@ fn cmd_set(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
                         }
                     }
                     _ => {
-                        puts(out, "set: invalid option -- '");
+                        /* An invalid option aborts without leaving earlier
+                         * letters of the same cluster active (set -eq used to
+                         * enable errexit and then make the shell exit 2). */
+                        shell.opt_e = saved_e;
+                        shell.opt_u = saved_u;
+                        shell.opt_x = saved_x;
+                        puts(out, "set: ");
+                        putc(out, a[0]);
                         putc(out, c);
-                        puts(out, "'\n");
+                        puts(out, ": invalid option\n");
+                        puts(out, "set: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\n");
                         return 2;
                     }
                 }
@@ -11302,8 +11365,13 @@ fn cmd_command(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Si
                     b'v' => want_v = true,
                     b'V' => want_big_v = true,
                     _ => {
-                        ok = false;
-                        bad = f;
+                        /* Keep the first offending byte: for `--bad` that is
+                         * the second dash, so the diagnostic names `--`
+                         * rather than the last letter of the long token. */
+                        if ok {
+                            ok = false;
+                            bad = f;
+                        }
                     }
                 }
             }
@@ -11333,9 +11401,9 @@ fn cmd_command(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Si
                 if want_v {
                     puts(out, "alias ");
                     putb(out, name);
-                    puts(out, "='");
-                    putb(out, &aval[..avlen]);
-                    puts(out, "'\n");
+                    putc(out, b'=');
+                    alias_put_quoted(out, &aval[..avlen]);
+                    putc(out, b'\n');
                 } else {
                     putb(out, name);
                     puts(out, " is aliased to '");
@@ -14346,6 +14414,20 @@ fn cmd_tree(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     status
 }
 
+/// Print one shell word in POSIX single-quote form, escaping embedded single
+/// quotes as `'\''` so the output of `alias`/`command -v` can be pasted back.
+fn alias_put_quoted(out: &mut dyn Sink, val: &[u8]) {
+    putc(out, b'\'');
+    for &b in val {
+        if b == b'\'' {
+            puts(out, "'\\''");
+        } else {
+            putc(out, b);
+        }
+    }
+    putc(out, b'\'');
+}
+
 fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* `alias -p` is the portable spelling for "list every alias" (POSIX
      * reserves the option); it used to be looked up as an alias named "-p"
@@ -14436,9 +14518,9 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                      * variable if pasted back into the shell. */
                     puts(out, "alias ");
                     putb(out, a);
-                    puts(out, "='");
-                    putb(out, val);
-                    puts(out, "'\n");
+                    putc(out, b'=');
+                    alias_put_quoted(out, val);
+                    putc(out, b'\n');
                 }
                 None => {
                     puts(out, "alias: ");
@@ -14456,9 +14538,9 @@ fn cmd_alias(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             }
             puts(out, "alias ");
             putb(out, &a.name[..a.nlen]);
-            puts(out, "='");
-            putb(out, &a.val[..a.vlen]);
-            puts(out, "'\n");
+            putc(out, b'=');
+            alias_put_quoted(out, &a.val[..a.vlen]);
+            putc(out, b'\n');
         }
     }
     status
@@ -16831,8 +16913,25 @@ const EVAL_DEPTH_MAX: usize = 8;
 /// running out of stack.
 fn cmd_eval(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut k = 1usize;
-    if k < cmd.argc && cmd.argv[k] == b"--" {
-        k += 1;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            /* eval has no options, but a leading dash word is still an
+             * option attempt rather than a command to execute: bash reports
+             * the first option character and exits 2 instead of trying to
+             * run `-x` (which used to fail as a missing command, status 127).
+             * A lone `-` remains an ordinary operand. */
+            let bad = if a[1] == b'-' { b'-' } else { a[1] };
+            puts(out, "eval: -");
+            putc(out, bad);
+            puts(out, ": invalid option\neval: usage: eval [arg ...]\n");
+            return 2;
+        }
+        break;
     }
     if k >= cmd.argc {
         return 0;
@@ -17345,7 +17444,11 @@ fn cmd_times(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
                 return 2;
             }
             puts(out, "times: ");
-            putb(out, a);
+            if a.starts_with(b"--") {
+                puts(out, "--");
+            } else {
+                putb(out, a);
+            }
             puts(out, ": invalid option\ntimes: usage: times\n");
             return 2;
         }
@@ -17353,6 +17456,176 @@ fn cmd_times(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     }
     out.write(b"0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
     0
+}
+
+/* ---- source / . --------------------------------------------------------- */
+
+const SOURCE_LINE_MAX: usize = 512;
+const SOURCE_DEPTH_MAX: usize = 8;
+
+fn source_ignorable(line: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t' || line[i] == b'\r') {
+        i += 1;
+    }
+    i >= line.len() || line[i] == b'#'
+}
+
+/// `source FILENAME [ARG...]` and its POSIX synonym `. FILENAME [ARG...]`:
+/// read and execute commands from FILENAME in the current shell (variables,
+/// `cd`, functions and `exit` stick), with `$1`... set to ARG... while the
+/// file runs. Mirrors bash: without ARG..., positional parameters changed by
+/// the script persist; with ARG..., they are restored when it returns.
+fn cmd_source(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let label: &[u8] = if cmd.argv[0] == b"." { b"." } else { b"source" };
+    let mut k = 1usize;
+    if k < cmd.argc && cmd.argv[k] == b"--" {
+        k += 1;
+    }
+    if k >= cmd.argc {
+        putb(out, label);
+        puts(out, ": filename argument required\n");
+        putb(out, label);
+        puts(out, ": usage: ");
+        putb(out, label);
+        puts(out, " filename [arguments]\n");
+        return 2;
+    }
+    let file = cmd.argv[k];
+    k += 1;
+    if file.is_empty() {
+        puts(out, ": No such file or directory\n");
+        return 1;
+    }
+    let mut absp = [0u8; PATH_MAX];
+    let an = shell.abs_path(file, &mut absp);
+    if an == 0 {
+        putb(out, label);
+        puts(out, ": ");
+        putb(out, file);
+        puts(out, ": File name too long\n");
+        return 1;
+    }
+    let ap = to_str(&absp[..an]);
+    if let Some(st) = fs::stat(ap) {
+        if st.mode == fs::MODE_DIR {
+            putb(out, label);
+            puts(out, ": ");
+            putb(out, file);
+            puts(out, ": is a directory\n");
+            return 1;
+        }
+    } else {
+        putb(out, file);
+        puts(out, ": No such file or directory\n");
+        return 1;
+    }
+    let fd = match fs::open(ap, false) {
+        Some(f) => f,
+        None => {
+            putb(out, label);
+            puts(out, ": ");
+            putb(out, file);
+            puts(out, ": Permission denied\n");
+            return 1;
+        }
+    };
+    if shell.eval_depth >= SOURCE_DEPTH_MAX {
+        fs::close(fd);
+        putb(out, label);
+        puts(out, ": nesting too deep\n");
+        return 1;
+    }
+    let nargs = if cmd.argc > k { cmd.argc - k } else { 0 };
+    let saved = if nargs > 0 {
+        let s = shell.save_pos();
+        let mut args: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+        let take = nargs.min(MAX_ARGS);
+        for i in 0..take {
+            args[i] = cmd.argv[k + i];
+        }
+        shell.set_positional(&args[..take]);
+        Some(s)
+    } else {
+        None
+    };
+    shell.eval_depth += 1;
+    shell.trace_depth += 1;
+    let mut rc = 0i32;
+    let mut buf = [0u8; fs::IO_MAX];
+    let mut line = [0u8; SOURCE_LINE_MAX];
+    let mut llen = 0usize;
+    let mut overflow = false;
+    let mut stop = false;
+    loop {
+        let r = fs::read(fd, &mut buf);
+        if r < 0 {
+            fs::close(fd);
+            putb(out, label);
+            puts(out, ": ");
+            putb(out, file);
+            puts(out, ": read error\n");
+            rc = 1;
+            break;
+        }
+        if r == 0 {
+            break;
+        }
+        for &b in &buf[..r as usize] {
+            if b == b'\n' {
+                if overflow {
+                    putb(out, label);
+                    puts(out, ": line too long (limit 512 bytes)\n");
+                    rc = 2;
+                    stop = true;
+                    break;
+                }
+                let mut end = llen;
+                if end > 0 && line[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if !source_ignorable(&line[..end]) {
+                    rc = shell.run_line_inherit(&line[..end], out, stdin);
+                    if shell.exit_code.is_some() {
+                        stop = true;
+                        break;
+                    }
+                }
+                llen = 0;
+                overflow = false;
+            } else if llen < SOURCE_LINE_MAX {
+                line[llen] = b;
+                llen += 1;
+            } else {
+                overflow = true;
+            }
+        }
+        if stop {
+            break;
+        }
+    }
+    if !stop {
+        if overflow {
+            putb(out, label);
+            puts(out, ": line too long (limit 512 bytes)\n");
+            rc = 2;
+        } else if llen > 0 {
+            let mut end = llen;
+            if end > 0 && line[end - 1] == b'\r' {
+                end -= 1;
+            }
+            if !source_ignorable(&line[..end]) {
+                rc = shell.run_line_inherit(&line[..end], out, stdin);
+            }
+        }
+    }
+    fs::close(fd);
+    shell.trace_depth = shell.trace_depth.saturating_sub(1);
+    shell.eval_depth = shell.eval_depth.saturating_sub(1);
+    if let Some(s) = saved {
+        shell.restore_pos(s);
+    }
+    rc
 }
 
 const BUILTINS: &[(&str, Bfn)] = &[
@@ -17415,6 +17688,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("type", cmd_type),
     ("command", cmd_command),
     ("builtin", cmd_builtin),
+    ("source", cmd_source),
+    (".", cmd_source),
     ("touch", cmd_touch),
     ("wc", cmd_wc),
     ("head", cmd_head),

@@ -597,6 +597,14 @@ pub struct Shell {
     pub last_subst: i32,
 }
 
+/// Snapshot of the positional parameters (see `Shell::save_pos`).
+#[derive(Clone, Copy)]
+pub struct PosSaved {
+    pos: [[u8; POS_LEN]; POS_MAX],
+    pos_len: [usize; POS_MAX],
+    pcount: usize,
+}
+
 impl Shell {
     pub fn new(sys_port: u64) -> Shell {
         let mut s = Shell {
@@ -813,6 +821,18 @@ impl Shell {
 
     pub fn positional_count(&self) -> usize {
         self.pcount
+    }
+
+    /// Opaque copy of the positional-parameter table, used by `source FILE
+    /// ARG...` to restore the caller's arguments after the sourced script.
+    pub fn save_pos(&self) -> PosSaved {
+        PosSaved { pos: self.pos, pos_len: self.pos_len, pcount: self.pcount }
+    }
+
+    pub fn restore_pos(&mut self, saved: PosSaved) {
+        self.pos = saved.pos;
+        self.pos_len = saved.pos_len;
+        self.pcount = saved.pcount;
     }
 
     /// The 1-based positional parameter `idx` (`$1` is `idx == 1`).

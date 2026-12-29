@@ -185,9 +185,7 @@ pub(super) fn cmd_umask(
         }
         if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
             if a.len() > 2 && a[1] == b'-' {
-                puts(out, "umask: ");
-                out.write(a);
-                puts(out, ": invalid option\n");
+                puts(out, "umask: --: invalid option\n");
                 puts(out, "umask: usage: ");
                 puts(out, UMASK_USAGE);
                 puts(out, "\n");

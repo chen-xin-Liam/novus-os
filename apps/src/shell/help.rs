@@ -33,6 +33,8 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("export", "Usage: export [-fn] [NAME[=VALUE]]... or export -p\nMark variables for export to child commands, optionally assigning values.\n  -p  list exported variables as declare -x statements\n  -n  unexport a name\n  -f  treat names as shell function names\n"),
     ("unset", "Usage: unset [-f] [-v] [-n] [NAME...]\nRemove shell variables. -f refers to functions and -n names references.\n"),
     ("builtin", "Usage: builtin [shell-builtin [arg ...]]\nRun a shell built-in directly, bypassing aliases and external commands.\nWith no arguments, succeed silently; unknown names fail with status 1.\n"),
+    ("source", "Usage: source FILENAME [ARGUMENTS]\nExecute commands from FILENAME in the current shell.\nAn optional list of ARGUMENTS becomes the positional parameters ($1, $2, ...)\nwhile FILENAME is executing; they are restored afterwards when given.\nThe POSIX synonym `.` behaves identically.\n"),
+    (".", "Usage: . FILENAME [ARGUMENTS]\nExecute commands from FILENAME in the current shell.\nSame as `source FILENAME [ARGUMENTS]`.\n"),
     ("clear", "Usage: clear\nClear the terminal screen.\n"),
     ("date", "Usage: date [OPTION]... [+FORMAT]\nDisplay or set the system date and time.\n  -u, --utc           operate in UTC\n  -d, --date=STRING   parse STRING instead of the current time\n  -R, --rfc-email     output in RFC 5322 email format\n  +FORMAT             strftime-style format string\n"),
     ("ps", "Usage: ps [OPTION]...\nReport a snapshot of current processes.\n  -e, -A  show all processes\n  -f      full-format listing\n  -p PID  select processes by PID\n"),

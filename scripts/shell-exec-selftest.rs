@@ -1498,6 +1498,7 @@ fn main() {
     test_shell_posix_684_diag_printf_times(&mut h);
     test_shell_posix_685_diag_echo_printf_umask_hash(&mut h);
     test_shell_posix_686_options_builtin_tree_du(&mut h);
+    test_shell_posix_687_diag_source_stat_terse(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -1567,7 +1568,7 @@ fn test_shell_posix_453(h: &mut Harness) {
     h.expect("pos.shift.many", "set -- a b; shift 1 2", 1, "shift: too many arguments\n");
     h.expect("pos.set.clear", "set -- a b; set --; echo $#", 0, "0\n");
     h.expect("pos.set.no.dash", "set a b; echo $# $1", 0, "2 a\n");
-    h.expect("pos.set.badopt", "set -q", 2, "set: invalid option -- 'q'\n");
+    h.expect("pos.set.badopt", "set -q", 2, "set: -q: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\n");
     h.expect("pos.set.list", "set", 0, "HOME=/Users/alice\nPWD=/\nUSER=user\nSHELL=nsh\n");
     h.expect("pos.len.var", "echo ${#HOME} ${#NOPE}", 0, "12 0\n");
     h.expect("pos.max", "set -- 1 2 3 4 5 6 7 8 9; echo $# $8", 0, "8 8\n");
@@ -3945,8 +3946,8 @@ fn test_shell_posix_462(h: &mut Harness) {
     );
     h.expect("seto.bad", "set -o badopt", 2, "set: badopt: invalid option name\n");
     h.expect("seto.bad.recover", "echo ok", 0, "ok\n");
-    h.expect("seto.bad.short", "set -q", 2, "set: invalid option -- 'q'\n");
-    h.expect("seto.bad.short2", "set -eq", 2, "set: invalid option -- 'q'\n");
+    h.expect("seto.bad.short", "set -q", 2, "set: -q: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\n");
+    h.expect("seto.bad.short2", "set -eq", 2, "set: -q: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\n");
     h.sh = Shell::new(0);
     h.expect("seto.nodash", "set - b c; echo \"$# [$1] [$2]\"", 0, "2 [b] [c]\n");
     h.expect("seto.nodash.keep", "set -- a b; set -; echo \"$# [$1]\"", 0, "2 [a]\n");
@@ -12208,8 +12209,8 @@ fn test_shell_posix_604_ls(h: &mut Harness) {
     h.expect_out("ls604.one_dashdash", "ls -1 -- /ls604", "a\nb\nx\n");
     h.expect_out("ls604.dir_missing", "ls -d /ls604/nope", "ls: cannot access '/ls604/nope': No such file or directory\n");
     h.expect_rc("ls604.dir_missing.rc", "ls -d /ls604/nope", 2);
-    h.expect_out("ls604.bad_opt", "ls -1Z /ls604", "ls: invalid option -- 'Z'\n");
-    h.expect_rc("ls604.bad_opt.rc", "ls -1Z /ls604", 1);
+    h.expect_out("ls604.bad_opt", "ls -1Z /ls604", "ls: invalid option -- 'Z'\nTry 'ls --help' for more information.\n");
+    h.expect_rc("ls604.bad_opt.rc", "ls -1Z /ls604", 2);
     h.sh = Shell::new(0);
 }
 
@@ -22844,8 +22845,8 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.help.short_help", "help -h | head -n 1", 0, "Usage: help [TOPIC]...\n");
     h.expect("sysident668.help.version", "help --version", 0, "help (Novus OS nsh) 1.0\n");
     h.expect("sysident668.help.short_version", "help -V", 0, "help (Novus OS nsh) 1.0\n");
-    h.expect("sysident668.help.bad_long", "help --bogus", 1, "help: unrecognized option '--bogus'\nTry 'help --help' for more information.\n");
-    h.expect("sysident668.help.bad_short", "help -q; echo rc=$?", 0, "help: invalid option -- 'q'\nTry 'help --help' for more information.\nrc=1\n");
+    h.expect("sysident668.help.bad_long", "help --bogus", 2, "help: --: invalid option\nhelp: usage: help [TOPIC]...\n");
+    h.expect("sysident668.help.bad_short", "help -q; echo rc=$?", 0, "help: -q: invalid option\nhelp: usage: help [TOPIC]...\nrc=2\n");
     h.expect("sysident668.help.dashdash.noargs", "help -- | head -n 1", 0, "nsh built-ins:\n");
     h.expect("sysident668.man.ls", "man ls", 0, "Usage: ls [OPTION]... [FILE]...\nList directory contents.\n\n  -a, --all         show entries starting with '.'\n  -l                long listing (mode, size, name)\n  -R, --recursive   list subdirectories recursively\n  -1                one entry per line\n  -d, --directory   list directory names themselves\n  -h, --human-readable  print sizes with unit suffixes\n  --help            display this help and exit\n  --version         output version information and exit\n");
     h.expect("sysident668.man.ls.md5", "man ls | md5sum", 0, "29b3084cc8bb4b2c14e4ab6b569d8a19  -\n");
@@ -25136,4 +25137,140 @@ fn test_shell_posix_686_options_builtin_tree_du(h: &mut Harness) {
     h.expect_out("n686.builtin.help_head", "builtin --help | head -n 1",
         "Usage: builtin [shell-builtin [arg ...]]\n");
     h.expect_out("n686.builtin.stateful", "builtin cd /p686; pwd; cd /", "/p686\n");
+}
+
+fn test_shell_posix_687_diag_source_stat_terse(h: &mut Harness) {
+    let setup = "set --; rm -rf /p687; mkdir -p /p687/dir; printf 'abc' > /p687/file; \
+        printf 'echo one\\necho two\\n' > /p687/s1; \
+        printf 'echo A=$1:$#; X=set; cd /p687\\n' > /p687/sargs; \
+        printf 'X=from\\necho X=$X\\n' > /p687/svar; \
+        printf 'echo nested\\n' > /p687/snest; \
+        printf 'source /p687/snest\\necho outer\\n' > /p687/souter; \
+        printf 'echo before\\nfalse\\n' > /p687/sfalse; \
+        printf 'read x\\necho read=$x\\n' > /p687/sread; \
+        printf 'source /p687/rec\\n' > /p687/rec; \
+        printf '' > /p687/empty; ";
+
+    /* cd: GNU-style option diagnostics and path-first errors; -e/-@ accepted. */
+    h.expect_out("n687.cd.bad_short", "cd -Z; echo rc=$?",
+        "cd: -Z: invalid option\ncd: usage: cd [-L|[-P [-e]] [-@]] [dir]\nrc=2\n");
+    h.expect_out("n687.cd.bad_long", "cd --bad; echo rc=$?",
+        "cd: --: invalid option\ncd: usage: cd [-L|[-P [-e]] [-@]] [dir]\nrc=2\n");
+    h.expect_out("n687.cd.e_flag", &format!("{setup} cd -e /p687; pwd; cd /"), "/p687\n");
+    h.expect_out("n687.cd.not_dir", &format!("{setup} cd /p687/file; echo rc=$?"),
+        "cd: /p687/file: Not a directory\nrc=1\n");
+    h.expect_out("n687.cd.missing", &format!("{setup} cd /p687/nope; echo rc=$?"),
+        "cd: /p687/nope: No such file or directory\nrc=1\n");
+
+    /* eval: leading-dash words are option errors, not commands. */
+    h.expect_out("n687.eval.bad_x", "eval -x echo hi; echo rc=$?",
+        "eval: -x: invalid option\neval: usage: eval [arg ...]\nrc=2\n");
+    h.expect_out("n687.eval.bad_n", "eval -n echo hi; echo rc=$?",
+        "eval: -n: invalid option\neval: usage: eval [arg ...]\nrc=2\n");
+    h.expect_out("n687.eval.bad_long", "eval --bad; echo rc=$?",
+        "eval: --: invalid option\neval: usage: eval [arg ...]\nrc=2\n");
+    h.expect_out("n687.eval.dashdash", "eval -- echo hi; echo rc=$?",
+        "hi\nrc=0\n");
+    h.expect_out("n687.eval.dashdash_cmd", "eval -- -x; echo rc=$?",
+        "-x: command not found\nrc=127\n");
+
+    /* set: invalid option is reported with its sign and usage. */
+    h.expect_out("n687.set.bad_short", "set -q; echo rc=$?",
+        "set: -q: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\nrc=2\n");
+    h.expect_out("n687.set.bad_cluster", "set -eq; echo rc=$?",
+        "set: -q: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\nrc=2\n");
+    h.expect_out("n687.set.bad_plus", "set +Z; echo rc=$?",
+        "set: +Z: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\nrc=2\n");
+
+    /* command: long option token is reported as `--`. */
+    h.expect_out("n687.command.bad_long", "command --bad; echo rc=$?",
+        "command: --: invalid option\ncommand: usage: command [-pVv] command [arg ...]\nrc=2\n");
+
+    /* help: invalid options report -x/-- with usage and status 2. */
+    h.expect_out("n687.help.bad_short", "help -Z; echo rc=$?",
+        "help: -Z: invalid option\nhelp: usage: help [TOPIC]...\nrc=2\n");
+    h.expect_out("n687.help.bad_long", "help --bad; echo rc=$?",
+        "help: --: invalid option\nhelp: usage: help [TOPIC]...\nrc=2\n");
+
+    /* stat -t/--terse uses the documented terse format. */
+    h.expect_out("n687.stat.terse_short", &format!("{setup} stat -t /p687/file"),
+        "/p687/file 3 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ?\n");
+    h.expect_out("n687.stat.terse_long", &format!("{setup} stat --terse /p687/file"),
+        "/p687/file 3 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ?\n");
+    h.expect_out("n687.stat.terse_dir", &format!("{setup} stat -t /p687/dir; echo rc=$?"),
+        "/p687/dir 0 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ?\nrc=0\n");
+    h.expect_out("n687.stat.terse_missing", &format!("{setup} stat -t /p687/nope; echo rc=$?"),
+        "stat: cannot statx '/p687/nope': No such file or directory\nrc=1\n");
+
+    /* ls: option diagnostics include the Try footer and exit 2. */
+    h.expect_out("n687.ls.bad_short", &format!("{setup} ls -1Z /p687; echo rc=$?"),
+        "ls: invalid option -- 'Z'\nTry 'ls --help' for more information.\nrc=2\n");
+    h.expect_out("n687.ls.bad_long", &format!("{setup} ls --bad; echo rc=$?"),
+        "ls: unrecognized option '--bad'\nTry 'ls --help' for more information.\nrc=2\n");
+
+    /* export -p with operands validates names and prints nothing. */
+    h.expect_out("n687.export.p_operand", "export FOO=bar; export -p FOO; echo rc=$?", "rc=0\n");
+    h.expect_out("n687.export.p_bad", "export -p 1bad; echo rc=$?",
+        "export: 1bad: not a valid identifier\nrc=1\n");
+    h.expect_out("n687.export.p_operand_mix", "export -p 1bad FOO; echo rc=$?",
+        "export: 1bad: not a valid identifier\nrc=1\n");
+
+    /* unset: -f+-v conflict and -n+-v keep the variable. */
+    h.expect_out("n687.unset.fv_conflict", "X=1; unset -vf X; echo rc=$? $X",
+        "unset: cannot simultaneously unset a function and a variable\nrc=1 1\n");
+    h.expect_out("n687.unset.nv_keep", "X=1; unset -nv X; echo $X", "1\n");
+    h.expect_out("n687.unset.vf_conflict", "X=1; unset -fv X; echo rc=$? $X",
+        "unset: cannot simultaneously unset a function and a variable\nrc=1 1\n");
+
+    /* alias/command -v: embedded single quotes are escaped for re-input. */
+    h.expect_out("n687.alias.quote", "alias x=\"echo 'hi'\"; alias x",
+        "alias x='echo '\\''hi'\\'''\n");
+    h.expect_out("n687.command.v_alias_quote", "alias x=\"echo 'hi'\"; command -v x",
+        "alias x='echo '\\''hi'\\'''\n");
+
+    /* umask/times/history: long option token reported as `--`. */
+    h.expect_out("n687.umask.bad_long", "umask --bad; echo rc=$?",
+        "umask: --: invalid option\numask: usage: umask [-p] [-S] [mode]\nrc=2\n");
+    h.expect_out("n687.times.bad_long", "times --bad; echo rc=$?",
+        "times: --: invalid option\ntimes: usage: times\nrc=2\n");
+    h.expect_out("n687.history.bad_long", "history --version; echo rc=$?",
+        "history: --: invalid option\nhistory: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]\nrc=2\n");
+
+    /* New source/. builtin (templates/shell-command/README.md). */
+    h.expect_out("n687.source.which", "which source", "source is a shell builtin\n");
+    h.expect_out("n687.dot.which", "which .", ". is a shell builtin\n");
+    h.expect_out("n687.source.help", "help source | head -n 1", "Usage: source FILENAME [ARGUMENTS]\n");
+    h.expect_out("n687.dot.help", "help . | head -n 1", "Usage: . FILENAME [ARGUMENTS]\n");
+    h.expect_out("n687.source.simple", &format!("{setup} source /p687/s1; echo rc=$?"),
+        "one\ntwo\nrc=0\n");
+    h.expect_out("n687.dot.simple", &format!("{setup} . /p687/s1; echo rc=$?"),
+        "one\ntwo\nrc=0\n");
+    h.expect_out("n687.source.dashdash", &format!("{setup} source -- /p687/s1; echo rc=$?"),
+        "one\ntwo\nrc=0\n");
+    h.expect_out("n687.source.no_args", "source; echo rc=$?",
+        "source: filename argument required\nsource: usage: source filename [arguments]\nrc=2\n");
+    h.expect_out("n687.dot.no_args", ". ; echo rc=$?",
+        ".: filename argument required\n.: usage: . filename [arguments]\nrc=2\n");
+    h.expect_out("n687.source.missing", &format!("{setup} source /p687/nope; echo rc=$?"),
+        "/p687/nope: No such file or directory\nrc=1\n");
+    h.expect_out("n687.dot.missing", &format!("{setup} . /p687/nope; echo rc=$?"),
+        "/p687/nope: No such file or directory\nrc=1\n");
+    h.expect_out("n687.source.dir", &format!("{setup} source /p687/dir; echo rc=$?"),
+        "source: /p687/dir: is a directory\nrc=1\n");
+    h.expect_out("n687.dot.dir", &format!("{setup} . /p687/dir; echo rc=$?"),
+        ".: /p687/dir: is a directory\nrc=1\n");
+    h.expect_out("n687.source.var_persist", &format!("{setup} X=orig; source /p687/svar; echo $X"),
+        "X=from\nfrom\n");
+    h.expect_out("n687.source.after_save", &format!("{setup} source /p687/sargs; echo rc=$? $(pwd) $#"),
+        "A=:0\nrc=0 /p687 0\n");
+    h.expect_out("n687.source.args_restore", &format!("{setup} set -- old; source /p687/sargs a b; echo $1 $#"),
+        "A=a:2\nold 1\n");
+    h.expect_out("n687.source.nested", &format!("{setup} source /p687/souter; echo rc=$?"),
+        "nested\nouter\nrc=0\n");
+    h.expect_out("n687.source.status", &format!("{setup} source /p687/sfalse; echo rc=$?"),
+        "before\nrc=1\n");
+    h.expect_out("n687.source.empty", &format!("{setup} source /p687/empty; echo rc=$?"), "rc=0\n");
+    h.expect_out("n687.source.stdin", &format!("{setup} printf 'data\\n' | source /p687/sread"), "read=data\n");
+    h.expect_out("n687.source.recursion", &format!("{setup} source /p687/rec; echo rc=$?"),
+        "source: nesting too deep\nrc=1\n");
 }
