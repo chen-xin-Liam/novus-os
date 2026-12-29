@@ -1124,8 +1124,8 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut status = 0;
     for pi in 0..pc {
         if paths[pi].is_empty() {
-            puts(out, "ls: : no such file or directory\n");
-            status = 1;
+            puts(out, "ls: cannot access '': No such file or directory\n");
+            status = 2;
             continue;
         }
         let mut abs = [0u8; PATH_MAX];
@@ -1147,10 +1147,10 @@ fn cmd_ls(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         }
         match fs::stat(ap) {
             None => {
-                puts(out, "ls: ");
+                puts(out, "ls: cannot access '");
                 putb(out, paths[pi]);
-                puts(out, ": no such file or directory\n");
-                status = 1;
+                puts(out, "': No such file or directory\n");
+                status = 2;
             }
             Some(st) => {
                 if st.mode == fs::MODE_DIR && !list_dirs {
@@ -2200,6 +2200,9 @@ fn pf_num(arg: Option<&[u8]>, out: &mut dyn Sink, status: &mut i32) -> PfNum {
         Some(a) => a,
         None => return zero,
     };
+    if arg.is_empty() {
+        return zero;
+    }
     let s = pf_trim(arg);
     if s.is_empty() {
         eputs(out, "printf: ");
@@ -2541,8 +2544,10 @@ pub(super) fn pf_float_parse(arg: Option<&[u8]>) -> Option<(PfFloat, bool)> {
 /// before strtod skips spaces and signs.
 fn pf_float_arg(out: &mut dyn Sink, arg: Option<&[u8]>, status: &mut i32) -> PfFloat {
     match arg {
-        /* Missing argument: zero with no error (`printf '%f %f' 1.5`). */
+        /* Missing or empty argument: zero with no error (`printf '%f %f' 1.5`,
+         * `printf '%f' ''`). A blank-only operand still reports invalid. */
         None => PfFloat::Num(false, 0u128, 0i32),
+        Some(a) if a.is_empty() => PfFloat::Num(false, 0u128, 0i32),
         Some(a) => {
             let (val, trailing) = match pf_float_parse(Some(a)) {
                 Some(v) => v,
@@ -3935,8 +3940,13 @@ fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i32 {
                 }
                 b'c' => {
                     let a = next_arg(args, &mut ai).unwrap_or(b"");
-                    let s = if a.is_empty() { &a[..] } else { &a[..1] };
-                    pf_str(out, s, width, left, None);
+                    /* Bash's printf emits one NUL byte when the operand (or the
+                     * whole argument list) is empty, not zero bytes. */
+                    if a.is_empty() {
+                        pf_str(out, &[0u8], width, left, None);
+                    } else {
+                        pf_str(out, &a[..1], width, left, None);
+                    }
                 }
                 b'b' => {
                     let a = next_arg(args, &mut ai).unwrap_or(b"");
@@ -6663,7 +6673,7 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
     for oi in 0..nops {
         let a = operands[oi];
         if a.is_empty() {
-            puts(out, "stat: cannot stat ''\n");
+            puts(out, "stat: cannot statx '': No such file or directory\n");
             status = 1;
             continue;
         }
@@ -6690,9 +6700,9 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
                 }
             }
             None => {
-                puts(out, "stat: cannot stat '");
+                puts(out, "stat: cannot statx '");
                 putb(out, a);
-                puts(out, "'\n");
+                puts(out, "': No such file or directory\n");
                 status = 1;
             }
         }
@@ -9124,7 +9134,11 @@ fn cmd_kill(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
                 }
                 None => {
                     puts(out, "kill: ");
-                    putb(out, a);
+                    if a.first() == Some(&b'-') {
+                        putb(out, &a[1..]);
+                    } else {
+                        putb(out, a);
+                    }
                     puts(out, ": invalid signal specification\n");
                     return 1;
                 }
@@ -9999,7 +10013,11 @@ fn rp_error(out: &mut dyn Sink, prog: &str, arg: &[u8], kind: u8, quiet: bool) {
     if quiet { return; }
     puts(out, prog);
     puts(out, ": ");
-    putb(out, arg);
+    if arg.is_empty() {
+        puts(out, "''");
+    } else {
+        putb(out, arg);
+    }
     puts(out, ": ");
     puts(out, rp_errmsg(kind));
     puts(out, "\n");
@@ -12203,6 +12221,7 @@ fn head_file_bytes(shell: &Shell, path: &[u8], lim: ByteLimit, hdr: &mut Hdr, ou
     let ap = to_str(&abs[..n]);
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
+            hdr_emit(hdr, out, path);
             read_dir_diag("head", path, out);
             return 1;
         }
@@ -12272,11 +12291,14 @@ fn tail_file_bytes(shell: &Shell, path: &[u8], from: ByteFrom, hdr: &mut Hdr, ou
         puts(out, "tail: bad path\n");
         return 1;
     }
-    /* A directory is not "no such file": see `head_file`. */
+    /* A directory is not "no such file": see `head_file`. GNU tail -c
+     * treats the EISDIR read as fatal and stops before later operands
+     * (unlike tail -n, which keeps going), reported to cmd_tail as 2. */
     if let Some(st) = fs::stat(to_str(&abs[..n])) {
         if st.mode == fs::MODE_DIR {
+            hdr_emit(hdr, out, path);
             read_dir_diag("tail", path, out);
-            return 1;
+            return 2;
         }
     }
     let fd = match fs::open(to_str(&abs[..n]), false) {
@@ -12677,6 +12699,7 @@ fn head_file(shell: &Shell, path: &[u8], lim: LineLimit, hdr: &mut Hdr, out: &mu
      * file". Ask stat first, like `cat` does, and name what it is. */
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
+            hdr_emit(hdr, out, path);
             read_dir_diag("head", path, out);
             return 1;
         }
@@ -12759,6 +12782,7 @@ fn tail_file(shell: &Shell, path: &[u8], from: LineFrom, hdr: &mut Hdr, out: &mu
     /* A directory is not "no such file": see `head_file`. */
     if let Some(st) = fs::stat(ap) {
         if st.mode == fs::MODE_DIR {
+            hdr_emit(hdr, out, path);
             read_dir_diag("tail", path, out);
             return 1;
         }
@@ -12885,7 +12909,11 @@ fn ht_set_count(
             } else {
                 ": invalid number of lines: '"
             });
-            putb(out, raw);
+            let mut shown = raw;
+            if shown.first() == Some(&b'-') {
+                shown = &shown[1..];
+            }
+            putb(out, shown);
             puts(out, "'\n");
             Err(1)
         }
@@ -13489,7 +13517,12 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
             if arg_is_opt(mask, k) {
                 continue;
             }
-            status |= tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, b'\n');
+            let r = tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, b'\n');
+            if r == 2 {
+                status |= 1;
+                break;
+            }
+            status |= r;
         }
         return status;
     }
@@ -13511,7 +13544,12 @@ fn cmd_tail(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink)
         if arg_is_opt(opt_mask, k) {
             continue;
         }
-        status |= tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, delim);
+        let r = tail_run(shell, cmd.argv[k], mode, stdin, &mut hdr, out, delim);
+        if r == 2 {
+            status |= 1;
+            break;
+        }
+        status |= r;
     }
     status
 }
@@ -16547,6 +16585,36 @@ fn utf8_seq_len(b: u8) -> usize {
     }
 }
 
+const TIMES_HELP: &[u8] = b"times: times\n    Display process times.\n    \n    Prints the accumulated user and system times for the shell and all of its\n    child processes.\n    \n    Exit Status:\n    Always succeeds.\n";
+
+/// `times`: report shell and child CPU times. Novus has no per-process CPU
+/// accounting, so both pairs are reported as zero in bash's `XmY.YYYs` form.
+fn cmd_times(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
+        if !end_opts && a == b"--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && a.len() > 1 && a[0] == b'-' {
+            if a == b"--help" {
+                out.write(TIMES_HELP);
+                return 2;
+            }
+            puts(out, "times: ");
+            putb(out, a);
+            puts(out, ": invalid option\ntimes: usage: times\n");
+            return 2;
+        }
+        i += 1;
+    }
+    out.write(b"0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
+    0
+}
+
 const BUILTINS: &[(&str, Bfn)] = &[
     ("version", cmd_version),
     ("--version", cmd_version),
@@ -16690,6 +16758,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("who", cmd_who),
     ("umask", cmd_umask),
     ("let", cmd_let),
+    ("times", cmd_times),
     ("getopts", cmd_getopts),
     ("pushd", cmd_pushd),
     ("popd", cmd_popd),

@@ -1418,7 +1418,7 @@ pub(super) fn cmd_file(
                     }
                     b'N' => no_pad = true,
                     b'0' => print0 = true,
-                    b'L' | b'h' | b'n' | b'S' | b'k' | b'p' => {}
+                    b'L' | b'h' | b'n' | b'S' | b'k' | b'p' | b'Z' => {}
                     b'v' => {
                         out.write(VERSION.as_bytes());
                         return 0;
@@ -1436,7 +1436,7 @@ pub(super) fn cmd_file(
                         break;
                     }
                     b'c' | b'C' | b'd' | b'e' | b'f' | b'l' | b'm' | b'P' | b'r'
-                    | b's' | b'z' | b'Z' => {
+                    | b's' | b'z' => {
                         out.write(b"file: option '-");
                         out.write(&[ch]);
                         out.write(b"' is not supported by nsh file\n");

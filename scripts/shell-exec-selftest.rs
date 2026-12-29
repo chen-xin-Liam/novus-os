@@ -1495,6 +1495,7 @@ fn main() {
     test_shell_posix_676_tty_gnu_parity(&mut h);
     test_shell_posix_682_dirstack_and_diag(&mut h);
     test_shell_posix_683_diag_and_let(&mut h);
+    test_shell_posix_684_diag_printf_times(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -2368,8 +2369,8 @@ fn test_redir_pipe(h: &mut Harness) {
     h.expect("redir.append_empty", "printf x >> ''; echo rc=$?", 0, "nsh: redirect: cannot open \nrc=1\n");
     h.expect("redir.in_empty", "cat < ''; echo rc=$?", 0, "nsh: cannot open: \nrc=1\n");
     h.expect("emptypath.cat", "cat ''; echo rc=$?", 0, "cat: '': No such file or directory\nrc=1\n");
-    h.expect("emptypath.ls", "ls ''; echo rc=$?", 0, "ls: : no such file or directory\nrc=1\n");
-    h.expect("emptypath.stat", "stat ''; echo rc=$?", 0, "stat: cannot stat ''\nrc=1\n");
+    h.expect("emptypath.ls", "ls ''; echo rc=$?", 0, "ls: cannot access '': No such file or directory\nrc=2\n");
+    h.expect("emptypath.stat", "stat ''; echo rc=$?", 0, "stat: cannot statx '': No such file or directory\nrc=1\n");
     h.expect("emptypath.rm", "rm ''; echo rc=$?", 0, "rm: cannot remove '': No such file or directory\nrc=1\n");
     h.expect("emptypath.rmdir", "rmdir ''; echo rc=$?", 0, "rmdir: failed to remove '': No such file or directory\nrc=1\n");
     h.expect("emptypath.cp_src", "cp '' /ep583b; echo rc=$?", 0, "cp: cannot stat '': No such file or directory\nrc=1\n");
@@ -2446,7 +2447,7 @@ fn test_file_tools(h: &mut Harness) {
     sys::vfs::put_file("/dir/sub/x.txt", b"xx\n");
     sys::vfs::put_file("/dir/y.md", b"yy\n");
     h.expect_out("mkdir.p", "mkdir -p /a/b/c; ls -R /a", "/a:\nb\n\n/a/b:\nc\n\n/a/b/c:\n");
-    h.expect_out("rm.r", "rm -r /a; ls /a", "ls: /a: no such file or directory\n");
+    h.expect_out("rm.r", "rm -r /a; ls /a", "ls: cannot access '/a': No such file or directory\n");
     h.check("rm.r.gone", !sys::vfs::exists("/a/b/c") && !sys::vfs::exists("/a"), "rm -r left tree");
     h.expect_out("cp.r", "cp -r /dir /dir2; ls -R /dir2", "/dir2:\nsub  y.md\n\n/dir2/sub:\nx.txt\n");
     h.check(
@@ -2715,7 +2716,7 @@ fn test_misc(h: &mut Harness) {
             && !ls_root.contains(". "),
         &format!("ls / -> {:?}", ls_root),
     );
-    h.expect_out("ls.missing", "ls /nope", "ls: /nope: no such file or directory\n");
+    h.expect_out("ls.missing", "ls /nope", "ls: cannot access '/nope': No such file or directory\n");
     h.expect_out("ls.long", "ls -l /dir", "d 0 sub\n- 3 y.md\n");
     h.expect_out("ls.recursive", "ls -R /dir", "/dir:\nsub  y.md\n\n/dir/sub:\nx.txt\n");
     h.expect_out("which.builtin", "which ls", "ls is a shell builtin\n");
@@ -3043,13 +3044,13 @@ fn test_shell_posix_454(h: &mut Harness) {
     h.expect("pf.s.two", "printf '%s' 'x' 'y'", 0, "xy");
     h.expect("pf.s.missing", "printf '%s %s %s\\n' a", 0, "a  \n");
     h.expect("pf.c", "printf '%c%c|\\n' ab cd", 0, "ac|\n");
-    h.expect("pf.c.empty", "printf '%c|\\n' ''", 0, "|\n");
+    h.expect("pf.c.empty", "printf '%c|\\n' ''", 0, "\0|\n");
     h.expect("pf.pct", "printf '%%d\\n'", 0, "%d\n");
     h.expect("pf.dashdash", "printf -- '-%s\\n' x", 0, "-x\n");
     h.expect("pf.d", "printf '%d\\n' 42", 0, "42\n");
     h.expect("pf.d.missing", "printf '%d\\n'", 0, "0\n");
     h.expect("pf.d.missing2", "printf '%d %d\\n' 1", 0, "1 0\n");
-    h.expect("pf.d.empty", "printf '%d\\n' ''", 1, "printf: : invalid number\n0\n");
+    h.expect("pf.d.empty", "printf '%d\\n' ''", 0, "0\n");
     h.expect("pf.d.tail", "printf '%d\\n' 12abc", 1, "printf: 12abc: invalid number\n12\n");
     h.expect("pf.d.two", "printf '%d %d\\n' 12abc 5", 1, "printf: 12abc: invalid number\n12 5\n");
     h.expect("pf.d.base", "printf '%d\\n' 0x10 010", 0, "16\n8\n");
@@ -5626,8 +5627,8 @@ fn test_shell_posix_470(h: &mut Harness) {
     h.expect(
         "hexf470.empty",
         "printf '<%a>\\n' ''",
-        1,
-        "<printf: : invalid number\n0x0p+0>\n",
+        0,
+        "<0x0p+0>\n",
     );
     h.expect(
         "hexf470.spaces",
@@ -12203,8 +12204,8 @@ fn test_shell_posix_604_ls(h: &mut Harness) {
         "/ls604:\na\nb\nx\n\n/ls604/a:\ny\n\n/ls604/b:\n");
     h.expect_out("ls604.one_long", "ls -1l /ls604", "d 0 a\nd 0 b\n- 2 x\n");
     h.expect_out("ls604.one_dashdash", "ls -1 -- /ls604", "a\nb\nx\n");
-    h.expect_out("ls604.dir_missing", "ls -d /ls604/nope", "ls: /ls604/nope: no such file or directory\n");
-    h.expect_rc("ls604.dir_missing.rc", "ls -d /ls604/nope", 1);
+    h.expect_out("ls604.dir_missing", "ls -d /ls604/nope", "ls: cannot access '/ls604/nope': No such file or directory\n");
+    h.expect_rc("ls604.dir_missing.rc", "ls -d /ls604/nope", 2);
     h.expect_out("ls604.bad_opt", "ls -1Z /ls604", "ls: invalid option -- 'Z'\n");
     h.expect_rc("ls604.bad_opt.rc", "ls -1Z /ls604", 1);
     h.sh = Shell::new(0);
@@ -12274,10 +12275,10 @@ fn test_shell_posix_606_stat(h: &mut Harness) {
     h.expect_out("stat606.c_no_escape", "stat -c 'a\\tb' /st606/f", "a\\tb\n");
     h.expect_out("stat606.unknown_directive", "stat -c '%q' /st606/f", "?\n");
     h.expect_out("stat606.unavailable", "stat -c '%A|%a|%z|%Y' /st606/f", "?|?|?|?\n");
-    h.expect_out("stat606.missing", "stat -c '%s' /st606/nope", "stat: cannot stat '/st606/nope'\n");
+    h.expect_out("stat606.missing", "stat -c '%s' /st606/nope", "stat: cannot statx '/st606/nope': No such file or directory\n");
     h.expect_rc("stat606.missing.rc", "stat -c '%s' /st606/nope", 1);
     h.expect_out("stat606.missing_then_ok", "stat -c '%s' /st606/nope /st606/f",
-        "stat: cannot stat '/st606/nope'\n3\n");
+        "stat: cannot statx '/st606/nope': No such file or directory\n3\n");
     h.expect_rc("stat606.missing_then_ok.rc", "stat -c '%s' /st606/nope /st606/f", 1);
     h.expect_out("stat606.dashdash", "stat -c '%s' -- /st606/f", "3\n");
     h.expect_out("stat606.c_missing_arg", "stat -c",
@@ -15761,7 +15762,7 @@ fn test_shell_posix_633_file(h: &mut Harness) {
     h.expect_out("nfile.unsupported_m", "file -m x ascii; echo rc=$?",
         "file: option '-m' is not supported by nsh file\nrc=1\n");
     h.expect_out("nfile.unsupported_Z", "file -Z ascii; echo rc=$?",
-        "file: option '-Z' is not supported by nsh file\nrc=1\n");
+        "ascii: ASCII text\nrc=0\n");
     h.expect_out("nfile.unsupported_long", "file --magic-file=x ascii; echo rc=$?",
         "file: option '--magic-file' is not supported by nsh file\nrc=1\n");
     h.expect_out("nfile.version_v", "file -v; echo rc=$?",
@@ -18386,7 +18387,7 @@ fn test_shell_posix_639_realpath_readlink_options(h: &mut Harness) {
         "realpath: option '--relative-to' requires an argument\nTry 'realpath --help' for more information.\nrc=1\n");
     h.expect_out("rp639.rp_relative_to_d_80",
         "cd /tmp/t9; realpath --relative-to= d; echo rc=$?",
-        "realpath: : No such file or directory\nrc=1\n");
+        "realpath: '': No such file or directory\nrc=1\n");
     h.expect_out("rp639.rp_zero_1_d_81",
         "cd /tmp/t9; realpath --zero=1 d; echo rc=$?",
         "realpath: option '--zero' doesn't allow an argument\nTry 'realpath --help' for more information.\nrc=1\n");
@@ -23120,7 +23121,7 @@ fn test_shell_posix_669_whoami_link_kill(h: &mut Harness) {
     h.expect("w669.kill.bad_s", "kill -s BAD 1; echo rc=$?", 0, "kill: BAD: invalid signal specification\nrc=1\n");
     h.expect("w669.kill.bad_n", "kill -n BAD 1; echo rc=$?", 0, "kill: BAD: invalid signal specification\nrc=1\n");
     h.expect("w669.kill.n_name_rejected", "kill -n TERM 1; echo rc=$?", 0, "kill: TERM: invalid signal specification\nrc=1\n");
-    h.expect("w669.kill.bad_dash_spec", "kill -99 1; echo rc=$?", 0, "kill: -99: invalid signal specification\nrc=1\n");
+    h.expect("w669.kill.bad_dash_spec", "kill -99 1; echo rc=$?", 0, "kill: 99: invalid signal specification\nrc=1\n");
     h.expect("w669.kill.sig_32_rejected", "kill -s 32 1; echo rc=$?", 0, "kill: 32: invalid signal specification\nrc=1\n");
     h.expect("w669.kill.bad_pid", "kill abc; echo rc=$?", 0, "kill: abc: invalid process ID\nrc=1\n");
     h.expect("w669.kill.missing_target", "kill 999; echo rc=$?", 0, "kill: (999): No such process\nrc=1\n");
@@ -23827,7 +23828,7 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n677.stat.missing_operand", "stat; echo rc=$?",
         "stat: missing operand\nTry 'stat --help' for more information.\nrc=1\n");
     h.expect_out("n677.stat.cached_operand", "stat --cached /nope; echo rc=$?",
-        "stat: cannot stat '/nope'\nrc=1\n");
+        "stat: cannot statx '/nope': No such file or directory\nrc=1\n");
 
     h.expect_out("n677.date.help_bytes", "date --help | wc -c", "4766\n");
     h.expect_out("n677.date.help_head", "date --help | head -n 1", "Usage: date [OPTION]... [+FORMAT]\n");
@@ -24774,4 +24775,90 @@ fn test_shell_posix_683_diag_and_let(h: &mut Harness) {
         "let: 1 +: operand expected\nrc=1\n");
     h.expect_out("n683.let.dashdash", "let -- 2+2; echo rc=$?", "rc=0\n");
     h.expect_out("n683.let.pipeline", "let x=6 | cat; echo $x", "6\n");
+}
+
+fn test_shell_posix_684_diag_printf_times(h: &mut Harness) {
+    let setup = "rm -rf /p684; mkdir -p /p684 /p684/sub; printf 'one\\n' > /p684/a; printf 'two\\nthree\\n' > /p684/b; printf x > /p684/e; ";
+
+    /* GNU coreutils diagnostic/ordering parity. */
+    h.expect_out("n684.head.dir_header", &format!("{setup} head /p684/sub /p684/a; echo rc=$?"),
+        "==> /p684/sub <==\nhead: error reading '/p684/sub': Is a directory\n\n==> /p684/a <==\none\nrc=1\n");
+    h.expect_out("n684.head.dir_middle", &format!("{setup} head /p684/a /p684/sub /p684/b; echo rc=$?"),
+        "==> /p684/a <==\none\n\n==> /p684/sub <==\nhead: error reading '/p684/sub': Is a directory\n\n==> /p684/b <==\ntwo\nthree\nrc=1\n");
+    h.expect_out("n684.head.dir_bytes", &format!("{setup} head -c 2 /p684/sub /p684/a; echo rc=$?"),
+        "==> /p684/sub <==\nhead: error reading '/p684/sub': Is a directory\n\n==> /p684/a <==\nonrc=1\n");
+    h.expect_out("n684.tail.dir_header", &format!("{setup} tail /p684/sub /p684/a; echo rc=$?"),
+        "==> /p684/sub <==\ntail: error reading '/p684/sub': Is a directory\n\n==> /p684/a <==\none\nrc=1\n");
+    h.expect_out("n684.tail.bytes_dir_fatal", &format!("{setup} tail -c 2 /p684/sub /p684/a; echo rc=$?"),
+        "==> /p684/sub <==\ntail: error reading '/p684/sub': Is a directory\nrc=1\n");
+    h.expect_out("n684.tail.bytes_missing_continues", &format!("{setup} tail -c 2 /p684/nope /p684/a; echo rc=$?"),
+        "tail: cannot open '/p684/nope' for reading: No such file or directory\n==> /p684/a <==\ne\nrc=1\n");
+    h.expect_out("n684.head.neg_invalid_lines", &format!("{setup} head -n -x /p684/a; echo rc=$?"),
+        "head: invalid number of lines: 'x'\nrc=1\n");
+    h.expect_out("n684.head.neg_invalid_bytes", &format!("{setup} head -c -x /p684/a; echo rc=$?"),
+        "head: invalid number of bytes: 'x'\nrc=1\n");
+    h.expect_out("n684.link.dir_dest_exists", &format!("{setup} link /p684/sub /p684/e; echo rc=$?"),
+        "link: cannot create link '/p684/e' to '/p684/sub': File exists\nrc=1\n");
+    h.expect_out("n684.link.missing_dest_exists", &format!("{setup} link /p684/nope /p684/e; echo rc=$?"),
+        "link: cannot create link '/p684/e' to '/p684/nope': No such file or directory\nrc=1\n");
+    h.expect_out("n684.pr.width_invalid", &format!("{setup} pr -w x /p684/a; echo rc=$?"),
+        "pr: '-w PAGE_WIDTH' invalid number of characters: 'x'\nrc=1\n");
+    h.expect_out("n684.pr.width_invalid_W", &format!("{setup} pr -W x /p684/a; echo rc=$?"),
+        "pr: '-W PAGE_WIDTH' invalid number of characters: 'x'\nrc=1\n");
+    h.expect_out("n684.pr.width_zero", &format!("{setup} pr -w 0 /p684/a; echo rc=$?"),
+        "pr: '-w PAGE_WIDTH' invalid number of characters: '0': Numerical result out of range\nrc=1\n");
+    h.expect_out("n684.pr.width_neg", &format!("{setup} pr -w -1 /p684/a; echo rc=$?"),
+        "pr: '-w PAGE_WIDTH' invalid number of characters: '-1': Numerical result out of range\nrc=1\n");
+    h.expect_out("n684.pr.width_huge", &format!("{setup} pr -w 999999999999999999999 /p684/a; echo rc=$?"),
+        "pr: '-w PAGE_WIDTH' invalid number of characters: '999999999999999999999': Value too large for defined data type\nrc=1\n");
+    h.expect_out("n684.pr.dir_fatal_multi", &format!("{setup} pr -t /p684/sub /p684/a; echo rc=$?"),
+        "pr: /p684/sub: Is a directory\nrc=1\n");
+    h.expect_out("n684.pr.dir_fatal_after_file", &format!("{setup} pr -t /p684/a /p684/sub /p684/b; echo rc=$?"),
+        "one\npr: /p684/sub: Is a directory\nrc=1\n");
+    h.expect_out("n684.realpath.empty", "realpath ''; echo rc=$?",
+        "realpath: '': No such file or directory\nrc=1\n");
+    h.expect_out("n684.realpath.empty_m", "realpath -m ''; echo rc=$?",
+        "realpath: '': No such file or directory\nrc=1\n");
+    h.expect_out("n684.file.dashZ", &format!("{setup} file -Z /p684/a; echo rc=$?"),
+        "/p684/a: ASCII text\nrc=0\n");
+    h.expect_out("n684.xargs.regular_file", &format!("{setup} printf 'hi\\n' | xargs /p684/e; echo rc=$?"),
+        "xargs: /p684/e: Permission denied\nrc=126\n");
+    h.expect_out("n684.ls.missing_rc2", &format!("{setup} ls /p684/nope; echo rc=$?"),
+        "ls: cannot access '/p684/nope': No such file or directory\nrc=2\n");
+    h.expect_out("n684.ls.empty_rc2", &format!("{setup} ls ''; echo rc=$?"),
+        "ls: cannot access '': No such file or directory\nrc=2\n");
+    h.expect_out("n684.stat.missing", &format!("{setup} stat /p684/nope; echo rc=$?"),
+        "stat: cannot statx '/p684/nope': No such file or directory\nrc=1\n");
+    h.expect_out("n684.stat.empty", &format!("{setup} stat ''; echo rc=$?"),
+        "stat: cannot statx '': No such file or directory\nrc=1\n");
+    h.expect_out("n684.kill.dash_spec", "kill -999 1; echo rc=$?",
+        "kill: 999: invalid signal specification\nrc=1\n");
+
+    /* printf empty operands match bash: zero / 0.0 / NUL byte. */
+    h.expect_out("n684.pf.d_empty", "printf '%d\\n' ''; echo rc=$?", "0\nrc=0\n");
+    h.expect_out("n684.pf.x_empty", "printf '%x\\n' ''; echo rc=$?", "0\nrc=0\n");
+    h.expect_out("n684.pf.f_empty", "printf '%f\\n' ''; echo rc=$?", "0.000000\nrc=0\n");
+    h.expect_out("n684.pf.e_empty", "printf '%e\\n' ''; echo rc=$?", "0.000000e+00\nrc=0\n");
+    h.expect_out("n684.pf.g_empty", "printf '%g\\n' ''; echo rc=$?", "0\nrc=0\n");
+    h.expect_out("n684.pf.d_blank_invalid", "printf '%d\\n' '   '; echo rc=$?",
+        "printf:    : invalid number\n0\nrc=1\n");
+    h.expect_out("n684.pf.f_blank_invalid", "printf '%f\\n' '   '; echo rc=$?",
+        "printf:    : invalid number\n0.000000\nrc=1\n");
+    h.expect_out("n684.pf.c_empty_od", "printf '%c|' '' | od -An -tx1", " 00 7c\n");
+    h.expect_out("n684.pf.c_missing_od", "printf '%c' | od -An -tx1", " 00\n");
+    h.expect_out("n684.pf.c_empty_width", "printf '%5c|' '' | od -An -tx1", " 20 20 20 20 00 7c\n");
+
+    /* New `times` builtin (templates/shell-command/README.md). */
+    h.expect_out("n684.times.which", "which times", "times is a shell builtin\n");
+    h.expect_out("n684.times.help", "help times",
+        "Usage: times [--]\nDisplay process times. Prints the accumulated user and system times for\nthe shell and all of its child processes, one line each. Novus does not\naccount per-process CPU time, so both lines report zero.\n");
+    h.expect_out("n684.times.run", "times; echo rc=$?",
+        "0m0.000s 0m0.000s\n0m0.000s 0m0.000s\nrc=0\n");
+    h.expect_out("n684.times.dashdash", "times --; echo rc=$?",
+        "0m0.000s 0m0.000s\n0m0.000s 0m0.000s\nrc=0\n");
+    h.expect_out("n684.times.operand_ignored", "times x; echo rc=$?",
+        "0m0.000s 0m0.000s\n0m0.000s 0m0.000s\nrc=0\n");
+    h.expect_out("n684.times.bad_opt", "times -x; echo rc=$?",
+        "times: -x: invalid option\ntimes: usage: times\nrc=2\n");
+    h.expect_out("n684.times.help_flag", "times --help | head -n 1", "times: times\n");
 }

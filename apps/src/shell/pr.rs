@@ -539,28 +539,29 @@ fn required_value<'a>(c: u8, val: &'a [u8], o: &mut Opts<'a>, out: &mut dyn Sink
                 return Some(1);
             }
         },
-        b'w' => match parse_u64(val) {
-            Some(v) if v >= 1 => {
-                o.width = v as usize;
-                o.width_kind = 1;
-            }
-            _ => {
-                puts(out, "pr: invalid width '");
-                putb(out, val);
-                puts(out, "'\n");
-                return Some(1);
-            }
-        },
-        b'W' => match parse_u64(val) {
-            Some(v) if v >= 1 => {
-                o.width = v as usize;
-                o.width_kind = 2;
-            }
-            _ => {
-                puts(out, "pr: invalid width '");
-                putb(out, val);
-                puts(out, "'\n");
-                return Some(1);
+        b'w' | b'W' => {
+            let display = if c == b'w' { "'-w PAGE_WIDTH'" } else { "'-W PAGE_WIDTH'" };
+            match parse_u64(val) {
+                Some(v) if v >= 1 => {
+                    o.width = v as usize;
+                    o.width_kind = if c == b'w' { 1 } else { 2 };
+                }
+                _ => {
+                    puts(out, "pr: ");
+                    puts(out, display);
+                    puts(out, " invalid number of characters: '");
+                    putb(out, val);
+                    let all_digits = !val.is_empty() && val.iter().all(|x| x.is_ascii_digit());
+                    let neg_digits = val.len() > 1 && val[0] == b'-' && val[1..].iter().all(|x| x.is_ascii_digit());
+                    if all_digits && val.len() > 18 {
+                        puts(out, "': Value too large for defined data type\n");
+                    } else if all_digits || neg_digits {
+                        puts(out, "': Numerical result out of range\n");
+                    } else {
+                        puts(out, "'\n");
+                    }
+                    return Some(1);
+                }
             }
         },
         _ => {}
@@ -804,6 +805,10 @@ fn long_opt<'a>(
 enum Loaded {
     Ok,
     Err(i32),
+    /* A read error in the middle of a file (EISDIR) is fatal: GNU pr stops
+     * before touching the following operands, while a missing file is only
+     * reported and skipped. */
+    Fatal(i32),
 }
 
 fn load_stream(shell: &Shell, name: Option<&[u8]>, stdin: &mut Stdin, out: &mut dyn Sink, warn: bool) -> Loaded {
@@ -843,7 +848,7 @@ fn load_stream(shell: &Shell, name: Option<&[u8]>, stdin: &mut Stdin, out: &mut 
                         put_quoted_name(out, n);
                         puts(out, ": Is a directory\n");
                     }
-                    return Loaded::Err(1);
+                    return Loaded::Fatal(1);
                 }
                 Some(_) => match fs::openat(fs::AT_FDCWD, ap, fs::O_RDONLY) {
                     Ok(f) => fd = Some(f),
@@ -2209,6 +2214,10 @@ pub(super) fn cmd_pr(
                         Loaded::Err(e) => {
                             rc = e;
                         }
+                        Loaded::Fatal(e) => {
+                            rc = e;
+                            break;
+                        }
                     }
                 }
                 if shared_loaded {
@@ -2242,6 +2251,10 @@ pub(super) fn cmd_pr(
                         /* still continue with remaining files */
                     }
                 }
+                Loaded::Fatal(e) => {
+                    rc = e;
+                    break;
+                }
             }
             k += 1;
         }
@@ -2273,6 +2286,10 @@ pub(super) fn cmd_pr(
             }
             Loaded::Err(e) => {
                 rc = e;
+            }
+            Loaded::Fatal(e) => {
+                rc = e;
+                break;
             }
         }
         k += 1;

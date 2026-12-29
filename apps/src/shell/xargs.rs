@@ -1573,13 +1573,16 @@ fn xargs_main<'a>(
                     err_str(out, ": No such file or directory\n");
                     return Err(127);
                 }
-                Some(st) if st.mode == fs::MODE_DIR => {
+                Some(_) => {
+                    /* NovusFS has no execute bits: an existing file at a
+                     * slash-containing path cannot be executed, so execvp's
+                     * EACCES maps to GNU xargs's "Permission denied" (126),
+                     * including directories. */
                     err_str(out, "xargs: ");
                     put_err_b(out, cmd_name);
                     err_str(out, ": Permission denied\n");
                     return Err(126);
                 }
-                Some(_) => {}
             }
         } else {
             err_str(out, "xargs: ");

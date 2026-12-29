@@ -255,17 +255,15 @@ pub(super) fn cmd_link(
         return fail_link(out, dst, src, "No such file or directory");
     }
     let sap = to_str(&sabs[..sn]);
-    match fs::stat(sap) {
+    let src_dir = match fs::stat(sap) {
         None => return fail_link(out, dst, src, "No such file or directory"),
-        Some(st) if st.mode == fs::MODE_DIR => {
-            return fail_link(out, dst, src, "Operation not permitted")
-        }
-        Some(_) => {}
-    }
-    if trailing_slash(src) {
-        return fail_link(out, dst, src, "Not a directory");
-    }
+        Some(st) if st.mode == fs::MODE_DIR => true,
+        Some(_) => false,
+    };
 
+    /* GNU link(1) checks an existing LINK_NAME before it rejects a
+     * directory TARGET as EPERM, so `link dir existing` says "File exists"
+     * while `link missing existing` still reports the missing source. */
     let (dabs, dn) = resolve(shell, dst);
     if dn == 0 {
         return fail_link(out, dst, src, "No such file or directory");
@@ -273,6 +271,12 @@ pub(super) fn cmd_link(
     let dap = to_str(&dabs[..dn]);
     if fs::stat(dap).is_some() {
         return fail_link(out, dst, src, "File exists");
+    }
+    if src_dir {
+        return fail_link(out, dst, src, "Operation not permitted");
+    }
+    if trailing_slash(src) {
+        return fail_link(out, dst, src, "Not a directory");
     }
     if trailing_slash(dst) {
         return fail_link(out, dst, src, "No such file or directory");
