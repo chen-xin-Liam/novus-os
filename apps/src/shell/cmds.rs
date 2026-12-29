@@ -71,6 +71,7 @@ use super::factor::cmd_factor;
 use super::nproc::cmd_nproc;
 use super::hostid::cmd_hostid;
 use super::tty::cmd_tty;
+use super::users::cmd_users;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
 use super::update::cmd_update;
@@ -92,6 +93,47 @@ fn putb(out: &mut dyn Sink, b: &[u8]) {
 
 fn putc(out: &mut dyn Sink, c: u8) {
     out.write(&[c]);
+}
+
+/// Resolve a GNU-style long option prefix against `opts` in table order.
+/// Returns `(first_matching_index, match_count)`; exact matches win.
+fn long_resolve_table(key: &[u8], opts: &[&[u8]]) -> (usize, usize) {
+    let mut first = 0usize;
+    let mut count = 0usize;
+    let mut exact: Option<usize> = None;
+    let mut i = 0usize;
+    while i < opts.len() {
+        if opts[i].starts_with(key) {
+            if count == 0 {
+                first = i;
+            }
+            count += 1;
+            if opts[i].len() == key.len() {
+                exact = Some(i);
+            }
+        }
+        i += 1;
+    }
+    if let Some(e) = exact { (e, 1) } else { (first, count) }
+}
+
+fn long_ambig_msg(prog: &str, tok: &[u8], key: &[u8], opts: &[&[u8]], out: &mut dyn Sink) {
+    puts(out, prog);
+    puts(out, ": option '");
+    putb(out, tok);
+    puts(out, "' is ambiguous; possibilities:");
+    let mut i = 0usize;
+    while i < opts.len() {
+        if opts[i].starts_with(key) {
+            puts(out, " '--");
+            putb(out, opts[i]);
+            puts(out, "'");
+        }
+        i += 1;
+    }
+    puts(out, "\nTry '");
+    puts(out, prog);
+    puts(out, " --help' for more information.\n");
 }
 
 /* Error-channel variants: on a normal sink these are identical to puts/putb/
@@ -5375,6 +5417,91 @@ fn stat_emit_format(out: &mut dyn Sink, fmt: &[u8], printf_mode: bool, name: &[u
     }
 }
 
+const STAT_HELP: &[u8] = br#"Usage: stat [OPTION]... FILE...
+Display file or file system status.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -L, --dereference     follow links
+  -f, --file-system     display file system status instead of file status
+      --cached=MODE     specify how to use cached attributes;
+                          useful on remote file systems. See MODE below
+  -c  --format=FORMAT   use the specified FORMAT instead of the default;
+                          output a newline after each use of FORMAT
+      --printf=FORMAT   like --format, but interpret backslash escapes,
+                          and do not output a mandatory trailing newline;
+                          if you want a newline, include \n in FORMAT
+  -t, --terse           print the information in terse form
+      --help     display this help and exit
+      --version  output version information and exit
+
+The --cached MODE argument can be; always, never, or default.
+`always` will use cached attributes if available, while
+`never` will try to synchronize with the latest attributes, and
+`default` will leave it up to the underlying file system.
+
+The valid format sequences for files (without --file-system):
+
+  %a   permission bits in octal (note '#' and '0' printf flags)
+  %A   permission bits and file type in human readable form
+  %b   number of blocks allocated (see %B)
+  %B   the size in bytes of each block reported by %b
+  %C   SELinux security context string
+  %d   device number in decimal
+  %D   device number in hex
+  %f   raw mode in hex
+  %F   file type
+  %g   group ID of owner
+  %G   group name of owner
+  %h   number of hard links
+  %i   inode number
+  %m   mount point
+  %n   file name
+  %N   quoted file name with dereference if symbolic link
+  %o   optimal I/O transfer size hint
+  %s   total size, in bytes
+  %t   major device type in hex, for character/block device special files
+  %T   minor device type in hex, for character/block device special files
+  %u   user ID of owner
+  %U   user name of owner
+  %w   time of file birth, human-readable; - if unknown
+  %W   time of file birth, seconds since Epoch; 0 if unknown
+  %x   time of last access, human-readable
+  %X   time of last access, seconds since Epoch
+  %y   time of last data modification, human-readable
+  %Y   time of last data modification, seconds since Epoch
+  %z   time of last status change, human-readable
+  %Z   time of last status change, seconds since Epoch
+
+Valid format sequences for file systems:
+
+  %a   free blocks available to non-superuser
+  %b   total data blocks in file system
+  %c   total file nodes in file system
+  %d   free file nodes in file system
+  %f   free blocks in file system
+  %i   file system ID in hex
+  %l   maximum length of filenames
+  %n   file name
+  %s   block size (for faster transfers)
+  %S   fundamental block size (for block counts)
+  %t   file system type in hex
+  %T   file system type in human readable form
+
+--terse is equivalent to the following FORMAT:
+    %n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o %C
+--terse --file-system is equivalent to the following FORMAT:
+    %n %i %l %t %s %S %b %f %a %c %d
+
+NOTE: your shell may have its own version of stat, which usually supersedes
+the version described here.  Please refer to your shell's documentation
+for details about the options it supports.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/stat>
+or available locally via: info '(coreutils) stat invocation'
+"#;
+
 fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut fmt: Option<&[u8]> = None;
     let mut printf_mode = false;
@@ -5400,58 +5527,60 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
             continue;
         }
         if a[1] == b'-' {
-            if a == b"--dereference" {
-                k += 1;
-                continue;
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let val_part: Option<&[u8]> = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+            let opts: [&[u8]; 8] = [
+                b"dereference", b"file-system", b"format", b"printf",
+                b"terse", b"cached", b"help", b"version",
+            ];
+            let (idx, count) = long_resolve_table(key, &opts);
+            if count == 0 {
+                puts(out, "stat: unrecognized option '");
+                out.write(a);
+                puts(out, "'\nTry 'stat --help' for more information.\n");
+                return 1;
             }
-            if let Some(v) = a.strip_prefix(b"--format=") {
-                fmt = Some(v);
-                printf_mode = false;
-                k += 1;
-                continue;
+            if count > 1 {
+                long_ambig_msg("stat", a, key, &opts, out);
+                return 1;
             }
-            if a == b"--format" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "stat: option '--format' requires an argument\nTry 'stat --help' for more information.\n");
+            let name = opts[idx];
+            let no_arg = name == b"dereference" || name == b"file-system"
+                || name == b"terse" || name == b"cached"
+                || name == b"help" || name == b"version";
+            if eq_at.is_some() && no_arg {
+                puts(out, "stat: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\nTry 'stat --help' for more information.\n");
+                return 1;
+            }
+            if name == b"format" || name == b"printf" {
+                let val: &[u8];
+                if let Some(v) = val_part {
+                    val = v;
+                } else if k + 1 < cmd.argc {
+                    k += 1;
+                    val = cmd.argv[k];
+                } else {
+                    puts(out, "stat: option '--");
+                    putb(out, name);
+                    puts(out, "' requires an argument\nTry 'stat --help' for more information.\n");
                     return 1;
                 }
-                k += 1;
-                fmt = Some(cmd.argv[k]);
-                printf_mode = false;
-                k += 1;
-                continue;
-            }
-            if let Some(v) = a.strip_prefix(b"--printf=") {
-                fmt = Some(v);
-                printf_mode = true;
-                k += 1;
-                continue;
-            }
-            if a == b"--printf" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "stat: option '--printf' requires an argument\nTry 'stat --help' for more information.\n");
-                    return 1;
-                }
-                k += 1;
-                fmt = Some(cmd.argv[k]);
-                printf_mode = true;
-                k += 1;
-                continue;
-            }
-            if a == b"--help" {
+                fmt = Some(val);
+                printf_mode = name == b"printf";
+            } else if name == b"help" {
                 want_help = true;
-                k += 1;
-                continue;
-            }
-            if a == b"--version" {
+            } else if name == b"version" {
                 want_version = true;
-                k += 1;
-                continue;
+            } else if name == b"dereference" || name == b"file-system"
+                || name == b"terse" || name == b"cached" {
+                /* accepted compatibility switches; NovusFS exposes a flat mode set */
             }
-            puts(out, "stat: unrecognized option '");
-            out.write(a);
-            puts(out, "'\nTry 'stat --help' for more information.\n");
-            return 1;
+            k += 1;
+            continue;
         }
         let mut j = 1usize;
         while j < a.len() {
@@ -5484,7 +5613,7 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         k += 1;
     }
     if want_help {
-        puts(out, "Usage: stat [OPTION]... FILE...\nDisplay file or file system status.\n\n  -L, --dereference     follow links (no symlinks in NovusFS)\n  -c, --format=FORMAT   use the specified FORMAT instead of the default\n      --printf=FORMAT   like --format, but interpret backslash escapes and do not output a trailing newline\n      --help            display this help and exit\n      --version         output version information and exit\n");
+        out.write(STAT_HELP);
         return 0;
     }
     if want_version {
@@ -5492,7 +5621,7 @@ fn cmd_stat(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink
         return 0;
     }
     if nops == 0 {
-        puts(out, "stat: missing operand\n");
+        puts(out, "stat: missing operand\nTry 'stat --help' for more information.\n");
         return 1;
     }
     let mut status = 0;
@@ -6190,6 +6319,112 @@ fn date_iso_format(name: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
+const DATE_HELP: &[u8] = br#"Usage: date [OPTION]... [+FORMAT]
+  or:  date [-u|--utc|--universal] [MMDDhhmm[[CC]YY][.ss]]
+Display the current time in the given FORMAT, or set the system date.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -d, --date=STRING          display time described by STRING, not 'now'
+      --debug                annotate the parsed date,
+                              and warn about questionable usage to stderr
+  -f, --file=DATEFILE        like --date; once for each line of DATEFILE
+  -I[FMT], --iso-8601[=FMT]  output date/time in ISO 8601 format.
+                               FMT='date' for date only (the default),
+                               'hours', 'minutes', 'seconds', or 'ns'
+                               for date and time to the indicated precision.
+                               Example: 2006-08-14T02:34:56-06:00
+  -R, --rfc-email            output date and time in RFC 5322 format.
+                               Example: Mon, 14 Aug 2006 02:34:56 -0600
+      --rfc-3339=FMT         output date/time in RFC 3339 format.
+                               FMT='date', 'seconds', or 'ns'
+                               for date and time to the indicated precision.
+                               Example: 2006-08-14 02:34:56-06:00
+  -r, --reference=FILE       display the last modification time of FILE
+  -s, --set=STRING           set time described by STRING
+  -u, --utc, --universal     print or set Coordinated Universal Time (UTC)
+      --help     display this help and exit
+      --version  output version information and exit
+
+FORMAT controls the output.  Interpreted sequences are:
+
+  %%   a literal %
+  %a   locale's abbreviated weekday name (e.g., Sun)
+  %A   locale's full weekday name (e.g., Sunday)
+  %b   locale's abbreviated month name (e.g., Jan)
+  %B   locale's full month name (e.g., January)
+  %c   locale's date and time (e.g., Thu Mar  3 23:05:25 2005)
+  %C   century; like %Y, except omit last two digits (e.g., 20)
+  %d   day of month (e.g., 01)
+  %D   date; same as %m/%d/%y
+  %e   day of month, space padded; same as %_d
+  %F   full date; like %+4Y-%m-%d
+  %g   last two digits of year of ISO week number (see %G)
+  %G   year of ISO week number (see %V); normally useful only with %V
+  %h   same as %b
+  %H   hour (00..23)
+  %I   hour (01..12)
+  %j   day of year (001..366)
+  %k   hour, space padded ( 0..23); same as %_H
+  %l   hour, space padded ( 1..12); same as %_I
+  %m   month (01..12)
+  %M   minute (00..59)
+  %n   a newline
+  %N   nanoseconds (000000000..999999999)
+  %p   locale's equivalent of either AM or PM; blank if not known
+  %P   like %p, but lower case
+  %q   quarter of year (1..4)
+  %r   locale's 12-hour clock time (e.g., 11:11:04 PM)
+  %R   24-hour hour and minute; same as %H:%M
+  %s   seconds since 1970-01-01 00:00:00 UTC
+  %S   second (00..60)
+  %t   a tab
+  %T   time; same as %H:%M:%S
+  %u   day of week (1..7); 1 is Monday
+  %U   week number of year, with Sunday as first day of week (00..53)
+  %V   ISO week number, with Monday as first day of week (01..53)
+  %w   day of week (0..6); 0 is Sunday
+  %W   week number of year, with Monday as first day of week (00..53)
+  %x   locale's date representation (e.g., 12/31/99)
+  %X   locale's time representation (e.g., 23:13:48)
+  %y   last two digits of year (00..99)
+  %Y   year
+  %z   +hhmm numeric time zone (e.g., -0400)
+  %:z  +hh:mm numeric time zone (e.g., -04:00)
+  %::z  +hh:mm:ss numeric time zone (e.g., -04:00:00)
+  %:::z  numeric time zone with : to necessary precision (e.g., -04, +05:30)
+  %Z   alphabetic time zone abbreviation (e.g., EDT)
+
+By default, date pads numeric fields with zeroes.
+The following optional flags may follow '%':
+
+  -  (hyphen) do not pad the field
+  _  (underscore) pad with spaces
+  0  (zero) pad with zeros
+  +  pad with zeros, and put '+' before future years with >4 digits
+  ^  use upper case if possible
+  #  use opposite case if possible
+
+After any flags comes an optional field width, as a decimal number;
+then an optional modifier, which is either
+E to use the locale's alternate representations if available, or
+O to use the locale's alternate numeric symbols if available.
+
+Examples:
+Convert seconds since the epoch (1970-01-01 UTC) to a date
+  $ date --date='@2147483647'
+
+Show the time on the west coast of the US (use tzselect(1) to find TZ)
+  $ TZ='America/Los_Angeles' date
+
+Show the local time for 9AM next Friday on the west coast of the US
+  $ date --date='TZ="America/Los_Angeles" 09:00 next Fri'
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/date>
+or available locally via: info '(coreutils) date invocation'
+"#;
+
 fn cmd_date(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut utc = false;
     let mut date_arg: Option<&[u8]> = None;
@@ -6205,54 +6440,106 @@ fn cmd_date(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
             continue;
         }
         if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--utc" || a == b"--universal" {
-                utc = true;
-            } else if a == b"--help" {
-                puts(out, "Usage: date [OPTION]... [+FORMAT]\n");
-                return 0;
-            } else if a == b"--version" {
-                puts(out, "date (Novus OS nsh) 1.0\n");
-                return 0;
-            } else if a == b"--rfc-email" {
-                shortcut = Some(b"%a, %d %b %Y %H:%M:%S %z");
-            } else if a.starts_with(b"--date=") {
-                date_arg = Some(&a[b"--date=".len()..]);
-            } else if a == b"--date" {
-                if k + 1 >= cmd.argc {
-                    puts(out, "date: option '--date' requires an argument\nTry 'date --help' for more information.\n");
+            if a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+                let body = &a[2..];
+                let eq_at = body.iter().position(|&c| c == b'=');
+                let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+                let val_part: Option<&[u8]> = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+                let opts: [&[u8]; 15] = [
+                    b"date", b"debug", b"file", b"iso-8601", b"reference",
+                    b"rfc-email", b"rfc-822", b"rfc-2822", b"rfc-3339", b"set",
+                    b"uct", b"utc", b"universal", b"help", b"version",
+                ];
+                let (idx, count) = long_resolve_table(key, &opts);
+                if count == 0 {
+                    puts(out, "date: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\nTry 'date --help' for more information.\n");
                     return 1;
                 }
-                k += 1;
-                date_arg = Some(cmd.argv[k]);
-            } else if a == b"--iso-8601" || a.starts_with(b"--iso-8601=") {
-                let name: &[u8] = if a.len() > b"--iso-8601".len() { &a[b"--iso-8601=".len()..] } else { b"" };
-                match date_iso_format(name) {
-                    Some(f) => shortcut = Some(f),
-                    None => {
-                        puts(out, "date: invalid argument '");
-                        putb(out, name);
-                        puts(out, "' for '--iso-8601'\n");
-                        return 1;
-                    }
+                if count > 1 {
+                    long_ambig_msg("date", a, key, &opts, out);
+                    return 1;
                 }
-            } else if a.starts_with(b"--rfc-3339=") {
-                let name = &a[b"--rfc-3339=".len()..];
-                shortcut = match name {
-                    b"date" => Some(b"%F"),
-                    b"seconds" => Some(b"%F %T%:z"),
-                    b"ns" => Some(b"%F %T.%N%:z"),
-                    _ => {
-                        puts(out, "date: invalid argument '");
+                let name = opts[idx];
+                let no_arg = name == b"debug" || name == b"rfc-822" || name == b"rfc-2822"
+                    || name == b"rfc-email" || name == b"uct" || name == b"utc"
+                    || name == b"universal" || name == b"help" || name == b"version";
+                if eq_at.is_some() && no_arg {
+                    puts(out, "date: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\nTry 'date --help' for more information.\n");
+                    return 1;
+                }
+                if name == b"help" {
+                    out.write(DATE_HELP);
+                    return 0;
+                }
+                if name == b"version" {
+                    puts(out, "date (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                if name == b"utc" || name == b"universal" || name == b"uct" {
+                    utc = true;
+                } else if name == b"rfc-email" || name == b"rfc-822" || name == b"rfc-2822" {
+                    shortcut = Some(b"%a, %d %b %Y %H:%M:%S %z");
+                } else if name == b"debug" {
+                    /* no-op compatibility switch */
+                } else if name == b"date" || name == b"file" || name == b"reference" || name == b"set" {
+                    let val: &[u8];
+                    if let Some(v) = val_part {
+                        val = v;
+                    } else if k + 1 < cmd.argc {
+                        k += 1;
+                        val = cmd.argv[k];
+                    } else {
+                        puts(out, "date: option '--");
                         putb(out, name);
-                        puts(out, "' for '--rfc-3339'\n");
+                        puts(out, "' requires an argument\nTry 'date --help' for more information.\n");
                         return 1;
                     }
-                };
-            } else if a.starts_with(b"--") {
-                puts(out, "date: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\nTry 'date --help' for more information.\n");
-                return 1;
+                    if name == b"date" {
+                        date_arg = Some(val);
+                    } else {
+                        puts(out, "date: option '--");
+                        putb(out, name);
+                        puts(out, "' is not supported in nsh\n");
+                        return 1;
+                    }
+                } else if name == b"iso-8601" {
+                    let iso_name: &[u8] = val_part.unwrap_or(b"");
+                    match date_iso_format(iso_name) {
+                        Some(f) => shortcut = Some(f),
+                        None => {
+                            puts(out, "date: invalid argument '");
+                            putb(out, iso_name);
+                            puts(out, "' for '--iso-8601'\n");
+                            return 1;
+                        }
+                    }
+                } else if name == b"rfc-3339" {
+                    let val: &[u8];
+                    if let Some(v) = val_part {
+                        val = v;
+                    } else if k + 1 < cmd.argc {
+                        k += 1;
+                        val = cmd.argv[k];
+                    } else {
+                        puts(out, "date: option '--rfc-3339' requires an argument\nTry 'date --help' for more information.\n");
+                        return 1;
+                    }
+                    shortcut = match val {
+                        b"date" => Some(b"%F"),
+                        b"seconds" => Some(b"%F %T%:z"),
+                        b"ns" => Some(b"%F %T.%N%:z"),
+                        _ => {
+                            puts(out, "date: invalid argument '");
+                            putb(out, val);
+                            puts(out, "' for '--rfc-3339'\n");
+                            return 1;
+                        }
+                    };
+                }
             } else {
                 let mut ci = 1usize;
                 while ci < a.len() {
@@ -9351,6 +9638,40 @@ fn cmd_command(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Si
     run_direct(shell, &sub, stdin, out)
 }
 
+const TOUCH_HELP: &[u8] = br#"Usage: touch [OPTION]... FILE...
+Update the access and modification times of each FILE to the current time.
+
+A FILE argument that does not exist is created empty, unless -c or -h
+is supplied.
+
+A FILE argument string of - is handled specially and causes touch to
+change the times of the file associated with standard output.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a                     change only the access time
+  -c, --no-create        do not create any files
+  -d, --date=STRING      parse STRING and use it instead of current time
+  -f                     (ignored)
+  -h, --no-dereference   affect each symbolic link instead of any referenced
+                         file (useful only on systems that can change the
+                         timestamps of a symlink)
+  -m                     change only the modification time
+  -r, --reference=FILE   use this file's times instead of current time
+  -t STAMP               use [[CC]YY]MMDDhhmm[.ss] instead of current time
+      --time=WORD        change the specified time:
+                           WORD is access, atime, or use: equivalent to -a
+                           WORD is modify or mtime: equivalent to -m
+      --help     display this help and exit
+      --version  output version information and exit
+
+Note that the -d and -t options accept different time-date formats.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/touch>
+or available locally via: info '(coreutils) touch invocation'
+"#;
+
 fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     /* Nothing here was parsed as an option: every argument was a path, so
      * `touch -c /w/x` created a file literally named "-c" in the current
@@ -9359,45 +9680,104 @@ fn cmd_touch(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
      * is implemented: the VFS has no utime, so -a/-m/-d/-t/-r would be
      * accepted and then change nothing - refused instead of lying. */
     let mut no_create = false;
+    let mut bad_time = false;
     let mut paths: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
-    let mut pc = 0;
+    let mut pc = 0usize;
     let mut opts_done = false;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
+    let opts_tbl: [&[u8]; 7] = [
+        b"time", b"no-create", b"date", b"reference", b"no-dereference",
+        b"help", b"version",
+    ];
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let a = cmd.argv[i];
         if !opts_done && a == b"--" {
             opts_done = true;
-        } else if !opts_done && a.len() > 1 && a[0] == b'-' {
-            if a == b"--no-create" {
-                no_create = true;
-                continue;
-            }
-            if a.starts_with(b"--") {
+            i += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 2 && a[0] == b'-' && a[1] == b'-' {
+            let body = &a[2..];
+            let eq_at = body.iter().position(|&c| c == b'=');
+            let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+            let val_part: Option<&[u8]> = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+            let (idx, count) = long_resolve_table(key, &opts_tbl);
+            if count == 0 {
                 puts(out, "touch: unrecognized option '");
-                putb(out, a);
-                puts(out, "'\n");
+                out.write(a);
+                puts(out, "'\nTry 'touch --help' for more information.\n");
                 return 1;
             }
+            if count > 1 {
+                long_ambig_msg("touch", a, key, &opts_tbl, out);
+                return 1;
+            }
+            let name = opts_tbl[idx];
+            let need_arg = name == b"time" || name == b"date" || name == b"reference";
+            if eq_at.is_some() && !need_arg {
+                puts(out, "touch: option '--");
+                putb(out, name);
+                puts(out, "' doesn't allow an argument\nTry 'touch --help' for more information.\n");
+                return 1;
+            }
+            if name == b"help" {
+                out.write(TOUCH_HELP);
+                return 0;
+            }
+            if name == b"version" {
+                puts(out, "touch (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if name == b"no-create" {
+                no_create = true;
+            } else if name == b"no-dereference" {
+                /* no symlinks in NovusFS */
+            } else if need_arg {
+                if val_part.is_none() {
+                    if i + 1 < cmd.argc {
+                        i += 1;
+                    } else {
+                        puts(out, "touch: option '--");
+                        putb(out, name);
+                        puts(out, "' requires an argument\nTry 'touch --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                bad_time = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !opts_done && a.len() > 1 && a[0] == b'-' && a != b"-" {
             for &f in &a[1..] {
                 match f {
                     b'c' => no_create = true,
                     _ => {
                         puts(out, "touch: invalid option -- '");
                         putc(out, f);
-                        puts(out, "'\n");
+                        puts(out, "'\nTry 'touch --help' for more information.\n");
                         return 1;
                     }
                 }
             }
-        } else if pc < MAX_ARGS {
+            i += 1;
+            continue;
+        }
+        if pc < MAX_ARGS {
             paths[pc] = a;
             pc += 1;
         }
+        i += 1;
     }
     /* Zero operands used to return 0 silently - same shape as the `rm` bug:
      * a script that expanded its file list to nothing believed it had
      * touched something. */
     if pc == 0 {
-        puts(out, "touch: missing file operand\n");
+        puts(out, "touch: missing file operand\nTry 'touch --help' for more information.\n");
+        return 1;
+    }
+    if bad_time {
+        puts(out, "touch: setting file timestamps is not supported in nsh\n");
         return 1;
     }
     let mut status = 0;
@@ -12229,28 +12609,162 @@ fn put_space(out: &mut dyn Sink, bytes: u64, width: usize) {
 /// for its own back end. With operands each path reports the volume it lives
 /// on, so `df /disk0` answers about disk0 and a typo says so instead of
 /// silently reporting the root disk.
+const DF_HELP: &[u8] = br#"Usage: df [OPTION]... [FILE]...
+Show information about the file system on which each FILE resides,
+or all file systems by default.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --all             include pseudo, duplicate, inaccessible file systems
+  -B, --block-size=SIZE  scale sizes by SIZE before printing them; e.g.,
+                           '-BM' prints sizes in units of 1,048,576 bytes;
+                           see SIZE format below
+  -h, --human-readable  print sizes in powers of 1024 (e.g., 1023M)
+  -H, --si              print sizes in powers of 1000 (e.g., 1.1G)
+  -i, --inodes          list inode information instead of block usage
+  -k                    like --block-size=1K
+  -l, --local           limit listing to local file systems
+      --no-sync         do not invoke sync before getting usage info (default)
+      --output[=FIELD_LIST]  use the output format defined by FIELD_LIST,
+                               or print all fields if FIELD_LIST is omitted.
+  -P, --portability     use the POSIX output format
+      --sync            invoke sync before getting usage info
+      --total           elide all entries insignificant to available space,
+                          and produce a grand total
+  -t, --type=TYPE       limit listing to file systems of type TYPE
+  -T, --print-type      print file system type
+  -x, --exclude-type=TYPE   limit listing to file systems not of type TYPE
+  -v                    (ignored)
+      --help     display this help and exit
+      --version  output version information and exit
+
+Display values are in units of the first available SIZE from --block-size,
+and the DF_BLOCK_SIZE, BLOCK_SIZE and BLOCKSIZE environment variables.
+Otherwise, units default to 1024 bytes (or 512 if POSIXLY_CORRECT is set).
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+FIELD_LIST is a comma-separated list of columns to be included.  Valid
+field names are: 'source', 'fstype', 'itotal', 'iused', 'iavail', 'ipcent',
+'size', 'used', 'avail', 'pcent', 'file' and 'target' (see info page).
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/df>
+or available locally via: info '(coreutils) df invocation'
+"#;
+
 fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut status = 0i32;
-    let mut operands = 0usize;
+    let mut operands: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nops = 0usize;
     let mut end_opts = false;
-    if cmd.argc > 1 {
-        for i in 1..cmd.argc {
-            let raw = cmd.argv[i];
-            /* Sizes are already printed in human units (K/M/G); accept the
-             * standard -h/--human-readable spelling rather than failing. */
-            if !end_opts && (raw == b"-h" || raw == b"--human-readable") {
+    let opts_tbl: [&[u8]; 16] = [
+        b"all", b"block-size", b"inodes", b"human-readable", b"si", b"local",
+        b"output", b"portability", b"print-type", b"sync", b"no-sync",
+        b"total", b"type", b"exclude-type", b"help", b"version",
+    ];
+    let mut i = 1usize;
+    while i < cmd.argc {
+        let raw = cmd.argv[i];
+        if !end_opts && raw == b"--" {
+            end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_opts && raw.len() > 1 && raw[0] == b'-' {
+            if raw.len() > 2 && raw[0] == b'-' && raw[1] == b'-' {
+                let body = &raw[2..];
+                let eq_at = body.iter().position(|&c| c == b'=');
+                let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+                let val_part: Option<&[u8]> = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+                let (idx, count) = long_resolve_table(key, &opts_tbl);
+                if count == 0 {
+                    puts(out, "df: unrecognized option '");
+                    out.write(raw);
+                    puts(out, "'\nTry 'df --help' for more information.\n");
+                    return 1;
+                }
+                if count > 1 {
+                    long_ambig_msg("df", raw, key, &opts_tbl, out);
+                    return 1;
+                }
+                let name = opts_tbl[idx];
+                let need_arg = name == b"block-size" || name == b"output"
+                    || name == b"type" || name == b"exclude-type";
+                if eq_at.is_some() && !need_arg {
+                    puts(out, "df: option '--");
+                    putb(out, name);
+                    puts(out, "' doesn't allow an argument\nTry 'df --help' for more information.\n");
+                    return 1;
+                }
+                if need_arg && val_part.is_none() {
+                    if i + 1 < cmd.argc {
+                        i += 1;
+                    } else {
+                        puts(out, "df: option '--");
+                        putb(out, name);
+                        puts(out, "' requires an argument\nTry 'df --help' for more information.\n");
+                        return 1;
+                    }
+                }
+                if name == b"help" {
+                    out.write(DF_HELP);
+                    return 0;
+                }
+                if name == b"version" {
+                    puts(out, "df (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                i += 1;
                 continue;
             }
-            if !end_opts && raw == b"--" {
-                end_opts = true;
-                continue;
+            let mut j = 1usize;
+            while j < raw.len() {
+                let c = raw[j];
+                match c {
+                    b'a' | b'h' | b'H' | b'i' | b'k' | b'l' | b'm' | b'P' | b'T' => {
+                        j += 1;
+                    }
+                    b'B' | b't' | b'x' => {
+                        if j + 1 < raw.len() {
+                            j = raw.len();
+                        } else if i + 1 < cmd.argc {
+                            i += 1;
+                            j = raw.len();
+                        } else {
+                            puts(out, "df: option requires an argument -- '");
+                            putc(out, c);
+                            puts(out, "'\nTry 'df --help' for more information.\n");
+                            return 1;
+                        }
+                    }
+                    _ => {
+                        puts(out, "df: invalid option -- '");
+                        putc(out, c);
+                        puts(out, "'\nTry 'df --help' for more information.\n");
+                        return 1;
+                    }
+                }
             }
-            operands += 1;
-            if !end_opts && raw.first() == Some(&b'-') && raw.len() > 1 {
-                puts(out, "df: unsupported option: ");
-                putb(out, raw);
-                puts(out, "\n");
-                return 2;
+            i += 1;
+            continue;
+        }
+        if nops < MAX_ARGS {
+            operands[nops] = raw;
+            nops += 1;
+        }
+        i += 1;
+    }
+
+    if nops > 0 {
+        for oi in 0..nops {
+            let raw = operands[oi];
+            if raw.is_empty() {
+                puts(out, "df: : No such file or directory\n");
+                status = 1;
+                continue;
             }
             let mut abs = [0u8; PATH_MAX];
             let n = shell.abs_path(raw, &mut abs);
@@ -12277,9 +12791,7 @@ fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 }
             }
         }
-        if operands > 0 {
-            return status;
-        }
+        return status;
     }
 
     puts(out, "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
@@ -12298,8 +12810,6 @@ fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     if n > 0 {
         for i in 0..n as usize {
             let m = &table[i];
-            /* "/" is the boot root, already printed above: the mount table can
-             * name it too, and listing it twice would read as two disks. */
             if m.active == 0 || m.path() == "/" {
                 continue;
             }
@@ -12314,9 +12824,6 @@ fn cmd_df(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     rows += 1;
                 }
                 None => {
-                    /* A read-only or counter-less volume still belongs in the
-                     * list; saying so is better than leaving the reader to
-                     * wonder why a mounted disk is missing. */
                     put_pad(out, m.fstype(), 10);
                     put_pad(out, "-", 8);
                     put_pad(out, "-", 8);
@@ -12448,6 +12955,71 @@ fn du_walk(path: &[u8], disp: &[u8], opts: DuOpts, root: bool,
     (total, total_blocks)
 }
 
+const DU_HELP: &[u8] = br#"Usage: du [OPTION]... [FILE]...
+  or:  du [OPTION]... --files0-from=F
+Summarize disk usage of the set of FILEs, recursively for directories.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -0, --null            end each output line with NUL, not newline
+  -a, --all             write counts for all files, not just directories
+      --apparent-size   print apparent sizes, rather than disk usage; although
+                          the apparent size is usually smaller, it may be
+                          larger due to holes in ('sparse') files, internal
+                          fragmentation, indirect blocks, and the like
+  -B, --block-size=SIZE  scale sizes by SIZE before printing them; e.g.,
+                           '-BM' prints sizes in units of 1,048,576 bytes;
+                           see SIZE format below
+  -b, --bytes           equivalent to '--apparent-size --block-size=1'
+  -c, --total           produce a grand total
+  -D, --dereference-args  dereference only symlinks that are listed on the
+                          command line
+  -d, --max-depth=N     print the total for a directory (or file, with --all)
+                          only if it is N or fewer levels below the command
+                          line argument;  --max-depth=0 is the same as
+                          --summarize
+      --files0-from=F   summarize disk usage of the
+                          NUL-terminated file names specified in file F;
+                          if F is -, then read names from standard input
+  -H                    equivalent to --dereference-args (-D)
+  -h, --human-readable  print sizes in human readable format (e.g., 1K 234M 2G)
+      --inodes          list inode usage information instead of block usage
+  -k                    like --block-size=1K
+  -L, --dereference     dereference all symbolic links
+  -l, --count-links     count sizes many times if hard linked
+  -m                    like --block-size=1M
+  -P, --no-dereference  don't follow any symbolic links (this is the default)
+  -S, --separate-dirs   for directories do not include size of subdirectories
+      --si              like -h, but use powers of 1000 not 1024
+  -s, --summarize       display only a total for each argument
+  -t, --threshold=SIZE  exclude entries smaller than SIZE if positive,
+                          or entries greater than SIZE if negative
+      --time            show time of the last modification of any file in the
+                          directory, or any of its subdirectories
+      --time=WORD       show time as WORD instead of modification time:
+                          atime, access, use, ctime or status
+      --time-style=STYLE  show times using STYLE, which can be:
+                            full-iso, long-iso, iso, or +FORMAT;
+                            FORMAT is interpreted like in 'date'
+  -X, --exclude-from=FILE  exclude files that match any pattern in FILE
+      --exclude=PATTERN    exclude files that match PATTERN
+  -x, --one-file-system    skip directories on different file systems
+      --help     display this help and exit
+      --version  output version information and exit
+
+Display values are in units of the first available SIZE from --block-size,
+and the DU_BLOCK_SIZE, BLOCK_SIZE and BLOCKSIZE environment variables.
+Otherwise, units default to 1024 bytes (or 512 if POSIXLY_CORRECT is set).
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/du>
+or available locally via: info '(coreutils) du invocation'
+"#;
+
 fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut opts = DuOpts { all: false, summary: false, total: false, human: false, bytes: false };
     let mut operands = 0usize;
@@ -12456,28 +13028,81 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
     let mut grand_blocks = 0u64;
     let mut end_opts = false;
     if cmd.argc > 1 {
-        for i in 1..cmd.argc {
+        let opts_tbl: [&[u8]; 25] = [
+            b"all", b"apparent-size", b"block-size", b"bytes", b"count-links",
+            b"dereference", b"dereference-args", b"exclude", b"exclude-from",
+            b"files0-from", b"human-readable", b"inodes", b"si", b"max-depth",
+            b"null", b"no-dereference", b"one-file-system", b"separate-dirs",
+            b"summarize", b"total", b"threshold", b"time", b"time-style",
+            b"help", b"version",
+        ];
+        let mut i = 1usize;
+        while i < cmd.argc {
             let raw = cmd.argv[i];
             if !end_opts && raw == b"--" {
                 end_opts = true;
+                i += 1;
                 continue;
             }
             if !end_opts && raw.len() > 1 && raw[0] == b'-' {
-                if raw.starts_with(b"--") {
-                    match raw {
-                        b"--all" => opts.all = true,
-                        b"--summarize" => opts.summary = true,
-                        b"--total" => opts.total = true,
-                        b"--human-readable" => opts.human = true,
-                        b"--bytes" => opts.bytes = true,
-                        b"--block-size=1024" | b"--block-size=1K" | b"--block-size=1k" => {}
-                        _ => {
-                            puts(out, "du: unrecognized option '");
-                            out.write(raw);
-                            puts(out, "'\nTry 'du --help' for more information.\n");
-                            return 1;
+                if raw.len() > 2 && raw[0] == b'-' && raw[1] == b'-' {
+                    let body = &raw[2..];
+                    let eq_at = body.iter().position(|&c| c == b'=');
+                    let key: &[u8] = match eq_at { Some(q) => &body[..q], None => body };
+                    let val_part: Option<&[u8]> = match eq_at { Some(q) => Some(&body[q + 1..]), None => None };
+                    let (idx, count) = long_resolve_table(key, &opts_tbl);
+                    if count == 0 {
+                        puts(out, "du: unrecognized option '");
+                        out.write(raw);
+                        puts(out, "'\nTry 'du --help' for more information.\n");
+                        return 1;
+                    }
+                    if count > 1 {
+                        long_ambig_msg("du", raw, key, &opts_tbl, out);
+                        return 1;
+                    }
+                    let name = opts_tbl[idx];
+                    let need_arg = name == b"block-size" || name == b"exclude"
+                        || name == b"exclude-from" || name == b"files0-from"
+                        || name == b"max-depth" || name == b"threshold"
+                        || name == b"time-style";
+                    let opt_arg = name == b"time";
+                    if eq_at.is_some() && !need_arg && !opt_arg {
+                        puts(out, "du: option '--");
+                        putb(out, name);
+                        puts(out, "' doesn't allow an argument\nTry 'du --help' for more information.\n");
+                        return 1;
+                    }
+                    if need_arg {
+                        if val_part.is_none() {
+                            if i + 1 < cmd.argc {
+                                i += 1;
+                            } else {
+                                puts(out, "du: option '--");
+                                putb(out, name);
+                                puts(out, "' requires an argument\nTry 'du --help' for more information.\n");
+                                return 1;
+                            }
                         }
                     }
+                    if name == b"help" {
+                        out.write(DU_HELP);
+                        return 0;
+                    } else if name == b"version" {
+                        puts(out, "du (Novus OS nsh) 1.0\n");
+                        return 0;
+                    } else if name == b"all" {
+                        opts.all = true;
+                    } else if name == b"summarize" {
+                        opts.summary = true;
+                    } else if name == b"total" {
+                        opts.total = true;
+                    } else if name == b"human-readable" || name == b"si" {
+                        opts.human = true;
+                    } else if name == b"bytes" || name == b"apparent-size" {
+                        opts.bytes = true;
+                    }
+                    i += 1;
                     continue;
                 }
                 for &c in &raw[1..] {
@@ -12496,6 +13121,7 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
                         }
                     }
                 }
+                i += 1;
                 continue;
             }
             operands += 1;
@@ -12504,11 +13130,13 @@ fn cmd_du(shell: &mut Shell, cmd: &Cmd, _: &mut Stdin, out: &mut dyn Sink) -> i3
             if n == 0 {
                 puts(out, "du: path too long\n");
                 status = 1;
+                i += 1;
                 continue;
             }
             let (b, u) = du_walk(&abs[..n], raw, opts, true, out, &mut status);
             grand += b;
             grand_blocks += u;
+            i += 1;
         }
     }
     if operands == 0 {
@@ -14803,6 +15431,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("nproc", cmd_nproc),
     ("hostid", cmd_hostid),
     ("tty", cmd_tty),
+    ("users", cmd_users),
     ("column", cmd_column),
     ("numfmt", cmd_numfmt),
     ("mount", cmd_mount),

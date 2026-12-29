@@ -60,6 +60,7 @@ mod factor;
 mod nproc;
 mod hostid;
 mod tty;
+mod users;
 mod numfmt;
 mod unexpand;
 mod paste;

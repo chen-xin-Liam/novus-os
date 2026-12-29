@@ -13031,7 +13031,7 @@ fn test_shell_posix_611_env_posix(h: &mut Harness) {
     /* df: -h is accepted (sizes already human-readable), unknown options still rejected. */
     h.expect_out("df611.h_header", "df -h | head -n 1", "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
     h.expect_out("df611.unknown", "df -Q; echo rc=$?",
-        "df: unsupported option: -Q\nrc=2\n");
+        "df: invalid option -- 'Q'\nTry 'df --help' for more information.\nrc=1\n");
     h.sh = Shell::new(0);
 }
 
@@ -23795,4 +23795,201 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_tty("n676.tty.is_tty_ambig", "tty --=x", 2,
         "tty: option '--=x' is ambiguous; possibilities: '--silent' '--help' '--version'\nTry 'tty --help' for more information.\n");
     h.expect_tty("n676.tty.is_tty_help_prefix", "tty --he | head -n 1", 0, "Usage: tty [OPTION]...\n");
+
+    /* ---- Batch 677: GNU help/long-option parity for stat/date/du/df/touch/dd + users builtin ---- */
+    h.expect_out("n677.stat.help_bytes", "stat --help | wc -c", "3598\n");
+    h.expect_out("n677.stat.help_head", "stat --help | head -n 1", "Usage: stat [OPTION]... FILE...\n");
+    h.expect_out("n677.stat.help_footer", "stat --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/stat>\nor available locally via: info '(coreutils) stat invocation'\n");
+    h.expect_out("n677.stat.prefix_help", "stat --he | head -n 1", "Usage: stat [OPTION]... FILE...\n");
+    h.expect_out("n677.stat.version", "stat --version", "stat (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.stat.prefix_version", "stat --ver", "stat (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.stat.ambig_empty", "stat --=; echo rc=$?",
+        "stat: option '--=' is ambiguous; possibilities: '--dereference' '--file-system' '--format' '--printf' '--terse' '--cached' '--help' '--version'\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.ambig_empty_x", "stat --=x; echo rc=$?",
+        "stat: option '--=x' is ambiguous; possibilities: '--dereference' '--file-system' '--format' '--printf' '--terse' '--cached' '--help' '--version'\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.ambig_f", "stat --f /nope; echo rc=$?",
+        "stat: option '--f' is ambiguous; possibilities: '--file-system' '--format'\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.noarg_eq_help", "stat --help=1; echo rc=$?",
+        "stat: option '--help' doesn't allow an argument\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.noarg_eq_prefix", "stat --he=1; echo rc=$?",
+        "stat: option '--help' doesn't allow an argument\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.noarg_eq_version", "stat --version=1; echo rc=$?",
+        "stat: option '--version' doesn't allow an argument\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.noarg_eq_short", "stat --file-system=1; echo rc=$?",
+        "stat: option '--file-system' doesn't allow an argument\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.need_arg_format", "stat --format; echo rc=$?",
+        "stat: option '--format' requires an argument\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.unrecognized", "stat --bogus; echo rc=$?",
+        "stat: unrecognized option '--bogus'\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.missing_operand", "stat; echo rc=$?",
+        "stat: missing operand\nTry 'stat --help' for more information.\nrc=1\n");
+    h.expect_out("n677.stat.cached_operand", "stat --cached /nope; echo rc=$?",
+        "stat: cannot stat '/nope'\nrc=1\n");
+
+    h.expect_out("n677.date.help_bytes", "date --help | wc -c", "4766\n");
+    h.expect_out("n677.date.help_head", "date --help | head -n 1", "Usage: date [OPTION]... [+FORMAT]\n");
+    h.expect_out("n677.date.help_footer", "date --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/date>\nor available locally via: info '(coreutils) date invocation'\n");
+    h.expect_out("n677.date.prefix_help", "date --he | head -n 1", "Usage: date [OPTION]... [+FORMAT]\n");
+    h.expect_out("n677.date.version", "date --version", "date (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.date.prefix_version", "date --ver", "date (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.date.ambig_empty", "date --=; echo rc=$?",
+        "date: option '--=' is ambiguous; possibilities: '--date' '--debug' '--file' '--iso-8601' '--reference' '--rfc-email' '--rfc-822' '--rfc-2822' '--rfc-3339' '--set' '--uct' '--utc' '--universal' '--help' '--version'\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.ambig_empty_x", "date --=x; echo rc=$?",
+        "date: option '--=x' is ambiguous; possibilities: '--date' '--debug' '--file' '--iso-8601' '--reference' '--rfc-email' '--rfc-822' '--rfc-2822' '--rfc-3339' '--set' '--uct' '--utc' '--universal' '--help' '--version'\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.noarg_eq_help", "date --help=1; echo rc=$?",
+        "date: option '--help' doesn't allow an argument\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.noarg_eq_debug", "date --debug=1; echo rc=$?",
+        "date: option '--debug' doesn't allow an argument\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.noarg_eq_version", "date --version=1; echo rc=$?",
+        "date: option '--version' doesn't allow an argument\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.need_arg_file", "date --file; echo rc=$?",
+        "date: option '--file' requires an argument\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.need_arg_rfc3339", "date --rfc-3339; echo rc=$?",
+        "date: option '--rfc-3339' requires an argument\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.bad_rfc3339_arg", "date --rfc-3339=bad; echo rc=$?",
+        "date: invalid argument 'bad' for '--rfc-3339'\nrc=1\n");
+    h.expect_out("n677.date.unrecognized", "date --bogus; echo rc=$?",
+        "date: unrecognized option '--bogus'\nTry 'date --help' for more information.\nrc=1\n");
+    h.expect_out("n677.date.iso_epoch", "date --iso-8601=date --date=@0",
+        "1970-01-01\n");
+    h.expect_out("n677.date.rfc3339_epoch", "date --rfc-3339=seconds --date=@0",
+        "1970-01-01 08:00:00+08:00\n");
+
+    h.expect_out("n677.du.help_bytes", "du --help | wc -c", "3857\n");
+    h.expect_out("n677.du.help_head", "du --help | head -n 1", "Usage: du [OPTION]... [FILE]...\n");
+    h.expect_out("n677.du.help_footer", "du --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/du>\nor available locally via: info '(coreutils) du invocation'\n");
+    h.expect_out("n677.du.prefix_help", "du --he | head -n 1", "Usage: du [OPTION]... [FILE]...\n");
+    h.expect_out("n677.du.version", "du --version", "du (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.du.prefix_version", "du --ver", "du (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.du.ambig_empty", "du --=; echo rc=$?",
+        "du: option '--=' is ambiguous; possibilities: '--all' '--apparent-size' '--block-size' '--bytes' '--count-links' '--dereference' '--dereference-args' '--exclude' '--exclude-from' '--files0-from' '--human-readable' '--inodes' '--si' '--max-depth' '--null' '--no-dereference' '--one-file-system' '--separate-dirs' '--summarize' '--total' '--threshold' '--time' '--time-style' '--help' '--version'\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.ambig_empty_x", "du --=x; echo rc=$?",
+        "du: option '--=x' is ambiguous; possibilities: '--all' '--apparent-size' '--block-size' '--bytes' '--count-links' '--dereference' '--dereference-args' '--exclude' '--exclude-from' '--files0-from' '--human-readable' '--inodes' '--si' '--max-depth' '--null' '--no-dereference' '--one-file-system' '--separate-dirs' '--summarize' '--total' '--threshold' '--time' '--time-style' '--help' '--version'\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.noarg_eq_help", "du --help=1; echo rc=$?",
+        "du: option '--help' doesn't allow an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.noarg_eq_bytes", "du --bytes=1; echo rc=$?",
+        "du: option '--bytes' doesn't allow an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.noarg_eq_prefix", "du --app=1; echo rc=$?",
+        "du: option '--apparent-size' doesn't allow an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.noarg_eq_version", "du --version=1; echo rc=$?",
+        "du: option '--version' doesn't allow an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.need_arg_maxdepth", "du --max-depth; echo rc=$?",
+        "du: option '--max-depth' requires an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.need_arg_exclude", "du --exclude; echo rc=$?",
+        "du: option '--exclude' requires an argument\nTry 'du --help' for more information.\nrc=1\n");
+    h.expect_out("n677.du.unrecognized", "du --bogus; echo rc=$?",
+        "du: unrecognized option '--bogus'\nTry 'du --help' for more information.\nrc=1\n");
+
+    h.expect_out("n677.df.help_bytes", "df --help | wc -c", "2495\n");
+    h.expect_out("n677.df.help_head", "df --help | head -n 1", "Usage: df [OPTION]... [FILE]...\n");
+    h.expect_out("n677.df.help_footer", "df --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/df>\nor available locally via: info '(coreutils) df invocation'\n");
+    h.expect_out("n677.df.prefix_help", "df --he | head -n 1", "Usage: df [OPTION]... [FILE]...\n");
+    h.expect_out("n677.df.version", "df --version", "df (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.df.prefix_version", "df --ver", "df (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.df.ambig_empty", "df --=; echo rc=$?",
+        "df: option '--=' is ambiguous; possibilities: '--all' '--block-size' '--inodes' '--human-readable' '--si' '--local' '--output' '--portability' '--print-type' '--sync' '--no-sync' '--total' '--type' '--exclude-type' '--help' '--version'\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.ambig_empty_x", "df --=x; echo rc=$?",
+        "df: option '--=x' is ambiguous; possibilities: '--all' '--block-size' '--inodes' '--human-readable' '--si' '--local' '--output' '--portability' '--print-type' '--sync' '--no-sync' '--total' '--type' '--exclude-type' '--help' '--version'\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.noarg_eq_all", "df --all=1; echo rc=$?",
+        "df: option '--all' doesn't allow an argument\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.noarg_eq_total", "df --total=1; echo rc=$?",
+        "df: option '--total' doesn't allow an argument\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.noarg_eq_version", "df --version=1; echo rc=$?",
+        "df: option '--version' doesn't allow an argument\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.need_arg_type", "df --type; echo rc=$?",
+        "df: option '--type' requires an argument\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.unrecognized", "df --bogus; echo rc=$?",
+        "df: unrecognized option '--bogus'\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.bad_full_with_eq", "df --bytes=1; echo rc=$?",
+        "df: unrecognized option '--bytes=1'\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.invalid_short", "df -Q; echo rc=$?",
+        "df: invalid option -- 'Q'\nTry 'df --help' for more information.\nrc=1\n");
+    h.expect_out("n677.df.type_total_header", "df --type=ext4 --total 2>&1 | head -n 1",
+        "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
+
+    h.expect_out("n677.touch.help_bytes", "touch --help | wc -c", "1644\n");
+    h.expect_out("n677.touch.help_head", "touch --help | head -n 1", "Usage: touch [OPTION]... FILE...\n");
+    h.expect_out("n677.touch.help_footer", "touch --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/touch>\nor available locally via: info '(coreutils) touch invocation'\n");
+    h.expect_out("n677.touch.prefix_help", "touch --he | head -n 1", "Usage: touch [OPTION]... FILE...\n");
+    h.expect_out("n677.touch.version", "touch --version", "touch (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.touch.prefix_version", "touch --ver", "touch (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.touch.ambig_empty", "touch --=; echo rc=$?",
+        "touch: option '--=' is ambiguous; possibilities: '--time' '--no-create' '--date' '--reference' '--no-dereference' '--help' '--version'\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.ambig_empty_x", "touch --=x; echo rc=$?",
+        "touch: option '--=x' is ambiguous; possibilities: '--time' '--no-create' '--date' '--reference' '--no-dereference' '--help' '--version'\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.noarg_eq_help", "touch --help=1; echo rc=$?",
+        "touch: option '--help' doesn't allow an argument\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.noarg_eq_version", "touch --version=1; echo rc=$?",
+        "touch: option '--version' doesn't allow an argument\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.noarg_eq_nocreate", "touch --no-create=1; echo rc=$?",
+        "touch: option '--no-create' doesn't allow an argument\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.noarg_eq_nodef", "touch --no-dereference=1; echo rc=$?",
+        "touch: option '--no-dereference' doesn't allow an argument\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.need_arg_date", "touch --d; echo rc=$?",
+        "touch: option '--date' requires an argument\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.unrecognized", "touch --bogus; echo rc=$?",
+        "touch: unrecognized option '--bogus'\nTry 'touch --help' for more information.\nrc=1\n");
+    h.expect_out("n677.touch.time_unsupported", "touch --time=mtime /tmp/x677; echo rc=$?",
+        "touch: setting file timestamps is not supported in nsh\nrc=1\n");
+    h.expect_out("n677.touch.nocreate_date_unsupported", "touch --no-create --date=now /tmp/x677; echo rc=$?",
+        "touch: setting file timestamps is not supported in nsh\nrc=1\n");
+
+    h.expect_out("n677.dd.help_bytes", "dd --help | wc -c", "3489\n");
+    h.expect_out("n677.dd.help_head", "dd --help | head -n 2",
+        "Usage: dd [OPERAND]...\n  or:  dd OPTION\n");
+    h.expect_out("n677.dd.help_footer", "dd --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/dd>\nor available locally via: info '(coreutils) dd invocation'\n");
+    h.expect_out("n677.dd.prefix_help", "dd --he | head -n 1", "Usage: dd [OPERAND]...\n");
+    h.expect_out("n677.dd.prefix_h", "dd --h | head -n 1", "Usage: dd [OPERAND]...\n");
+    h.expect_out("n677.dd.version", "dd --version", "dd (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.dd.prefix_version", "dd --v; echo rc=$?", "dd (Novus OS nsh) 1.0\nrc=0\n");
+    h.expect_out("n677.dd.ambig_empty", "dd --=; echo rc=$?",
+        "dd: option '--=' is ambiguous; possibilities: '--help' '--version'\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("n677.dd.ambig_empty_x", "dd --=x; echo rc=$?",
+        "dd: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("n677.dd.noarg_eq_help", "dd --help=1; echo rc=$?",
+        "dd: option '--help' doesn't allow an argument\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("n677.dd.noarg_eq_prefix", "dd --he=1; echo rc=$?",
+        "dd: option '--help' doesn't allow an argument\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("n677.dd.noarg_eq_version", "dd --version=1; echo rc=$?",
+        "dd: option '--version' doesn't allow an argument\nTry 'dd --help' for more information.\nrc=1\n");
+    h.expect_out("n677.dd.unrecognized", "dd --bogus; echo rc=$?",
+        "dd: unrecognized option '--bogus'\nTry 'dd --help' for more information.\nrc=1\n");
+
+    h.expect_out("n677.users.which", "which users", "users is a shell builtin\n");
+    h.expect_out("n677.users.type", "type users", "users is a shell builtin\n");
+    h.expect_out("n677.users.help_topic", "help users | head -n 1", "Usage: users [OPTION]... [FILE]\n");
+    h.expect_out("n677.users.help_bytes", "users --help | wc -c", "530\n");
+    h.expect_out("n677.users.help_head", "users --help | head -n 1", "Usage: users [OPTION]... [FILE]\n");
+    h.expect_out("n677.users.help_footer", "users --help | tail -n 2",
+        "Full documentation <https://www.gnu.org/software/coreutils/users>\nor available locally via: info '(coreutils) users invocation'\n");
+    h.expect_out("n677.users.prefix_help", "users --he | head -n 1", "Usage: users [OPTION]... [FILE]\n");
+    h.expect_out("n677.users.version", "users --version", "users (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.users.prefix_version", "users --ver", "users (Novus OS nsh) 1.0\n");
+    h.expect_out("n677.users.default", "users; echo rc=$?", "user\nrc=0\n");
+    h.expect_out("n677.users.file_operand", "printf x > /tmp/users677; users /tmp/users677; echo rc=$?", "rc=0\n");
+    h.expect_out("n677.users.file_after_sep", "users -- /tmp/users677; echo rc=$?", "rc=0\n");
+    h.expect_out("n677.users.amig_empty", "users --=; echo rc=$?",
+        "users: option '--=' is ambiguous; possibilities: '--help' '--version'\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.ambig_empty_x", "users --=x; echo rc=$?",
+        "users: option '--=x' is ambiguous; possibilities: '--help' '--version'\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.noarg_eq_help", "users --help=1; echo rc=$?",
+        "users: option '--help' doesn't allow an argument\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.noarg_eq_prefix", "users --he=1; echo rc=$?",
+        "users: option '--help' doesn't allow an argument\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.noarg_eq_version", "users --version=1; echo rc=$?",
+        "users: option '--version' doesn't allow an argument\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.unrecognized", "users --bogus; echo rc=$?",
+        "users: unrecognized option '--bogus'\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.invalid_short", "users -Q; echo rc=$?",
+        "users: invalid option -- 'Q'\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.invalid_short_with_arg", "users -Q /tmp/users677; echo rc=$?",
+        "users: invalid option -- 'Q'\nTry 'users --help' for more information.\nrc=1\n");
+    h.expect_out("n677.users.option_after_operand", "users foo --he | head -n 1", "Usage: users [OPTION]... [FILE]\n");
+    h.expect_out("n677.users.no_utmp_operand", "users -; echo rc=$?", "rc=0\n");
 }

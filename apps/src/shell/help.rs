@@ -77,4 +77,5 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("nproc", "Usage: nproc [OPTION]...\nPrint the number of processing units available to the current process.\n  --all       print the number of installed processors\n  --ignore=N  if possible, exclude N processing units\n  --help      display this help and exit\n  --version   output version information and exit\n"),
     ("hostid", "Usage: hostid [OPTION]\nPrint the numeric identifier (in hexadecimal) for the current host.\n      --help     display this help and exit\n      --version  output version information and exit\n"),
     ("tty", "Usage: tty [OPTION]...\nPrint the file name of the terminal connected to standard input.\n  -s, --silent, --quiet   print nothing, only return an exit status\n      --help     display this help and exit\n      --version  output version information and exit\n"),
+    ("users", "Usage: users [OPTION]... [FILE]\nOutput who is currently logged in according to FILE.\nIf FILE is not specified, use /var/run/utmp.  /var/log/wtmp as FILE is common.\n\n      --help     display this help and exit\n      --version  output version information and exit\n"),
 ];
