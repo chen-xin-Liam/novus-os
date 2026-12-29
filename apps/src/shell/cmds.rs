@@ -3773,7 +3773,7 @@ fn next_arg<'a>(args: &[&'a [u8]], ai: &mut usize) -> Option<&'a [u8]> {
 ///
 /// Supported: backslash escapes in the format (`\n \t \r \a \b \e \f \v \\ \"
 /// \' \nnn` octal, `\xHH`, `\uHHHH`, `\UHHHHHHHH`); `%%` and the conversions
-/// `%s %b %c %q %d %i %u %o %x %X %f %F %e %E %g %G`; flags `- + space # 0`;
+/// `%s %b %c %q %d %i %u %o %x %X %f %F %e %E %g %G %(fmt)T`; flags `- + space # 0`;
 /// field width and precision (literal or `*`); length modifiers are accepted
 /// and ignored (every integer is 64-bit). The format is reused until the
 /// arguments run out; `%b` interprets escapes in its argument and `\c` stops
@@ -3815,6 +3815,12 @@ fn cmd_printf(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
                     eputb(out, name);
                     eputs(out, ": name too long (max 16 bytes)\n");
                     return 2;
+                }
+                if shell.is_var_readonly(name) {
+                    eputs(out, "printf: ");
+                    eputb(out, name);
+                    eputs(out, ": readonly variable\n");
+                    return 1;
                 }
                 var = Some(name);
                 continue;
@@ -3894,6 +3900,37 @@ pub(super) fn printf_format(fmt: &[u8], args: &[&[u8]], out: &mut dyn Sink) -> i
                 putc(out, b'%');
                 k += 1;
                 continue;
+            }
+            /* `%(strftime)T`: format the epoch argument (or the current time
+             * when omitted / negative) with the shell date formatter. */
+            if fmt[k] == b'(' {
+                let fstart = k + 1;
+                let mut fend = fstart;
+                while fend < fmt.len() && fmt[fend] != b')' { fend += 1; }
+                if fend < fmt.len() && fend + 1 < fmt.len() && fmt[fend + 1] == b'T' {
+                    let tfmt = &fmt[fstart..fend];
+                    let arg = next_arg(args, &mut ai);
+                    let sec = match arg {
+                        None => -1,
+                        Some(a) => pf_signed(&pf_num(Some(a), out, &mut status)),
+                    };
+                    let offset_opt = crate::sys::tz_hours();
+                    let off = offset_opt.unwrap_or(0) * 3600;
+                    let epoch = if sec < 0 {
+                        match crate::sys::localtime() {
+                            Some(t) => date_days_from_civil(t.year as i64, t.month as u32, t.day as u32) * 86400
+                                + (t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64) - off,
+                            None => 0,
+                        }
+                    } else {
+                        sec
+                    };
+                    let dt = date_from_epoch(epoch, off);
+                    let zone: &[u8] = if offset_opt.is_some() { b"" } else { b"zone unavailable" };
+                    date_format(out, tfmt, &dt, off, zone);
+                    k = fend + 2;
+                    continue;
+                }
             }
             let mut left = false;
             let mut plus = false;
@@ -7136,6 +7173,7 @@ fn cmd_env(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
     }
     for i in 0..assign_n {
         shell.set_var(assigns[i].0, assigns[i].1);
+        shell.set_var_exported(assigns[i].0, true);
     }
     if k >= cmd.argc {
         env_print_vars(shell, out, null);
@@ -11758,35 +11796,17 @@ fn cmd_builtin(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Si
 }
 
 const TOUCH_HELP: &[u8] = br#"Usage: touch [OPTION]... FILE...
-Update the access and modification times of each FILE to the current time.
+Create each FILE empty when it does not exist.
 
-A FILE argument that does not exist is created empty, unless -c or -h
-is supplied.
-
-A FILE argument string of - is handled specially and causes touch to
-change the times of the file associated with standard output.
-
-Mandatory arguments to long options are mandatory for short options too.
-  -a                     change only the access time
+NovusFS has no utime operation, so timestamp-changing options are
+recognized but rejected with an error instead of silently doing nothing.
   -c, --no-create        do not create any files
-  -d, --date=STRING      parse STRING and use it instead of current time
-  -f                     (ignored)
-  -h, --no-dereference   affect each symbolic link instead of any referenced
-                         file (useful only on systems that can change the
-                         timestamps of a symlink)
-  -m                     change only the modification time
-  -r, --reference=FILE   use this file's times instead of current time
-  -t STAMP               use [[CC]YY]MMDDhhmm[.ss] instead of current time
-      --time=WORD        change the specified time:
-                           WORD is access, atime, or use: equivalent to -a
-                           WORD is modify or mtime: equivalent to -m
+  -h, --no-dereference   accepted for compatibility (no symbolic links)
+  -a, -m, -d, -t, -r, --time, --date, --reference
+                         recognized but setting timestamps is unsupported
       --help     display this help and exit
       --version  output version information and exit
 
-Note that the -d and -t options accept different time-date formats.
-
-GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
-Report any translation bugs to <https://translationproject.org/team/>
 Full documentation <https://www.gnu.org/software/coreutils/touch>
 or available locally via: info '(coreutils) touch invocation'
 "#;
@@ -16570,8 +16590,9 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             nlen: usize,
             vlen: usize,
             existed: bool,
+            exported: bool,
         }
-        let blank = Save { name: [0u8; 16], val: [0u8; 64], nlen: 0, vlen: 0, existed: false };
+        let blank = Save { name: [0u8; 16], val: [0u8; 64], nlen: 0, vlen: 0, existed: false, exported: false };
         let mut saves = [blank; MAX_ARGS];
         let count = assign_end;
         for k in 0..count {
@@ -16581,6 +16602,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             };
             saves[k].nlen = n.len();
             saves[k].name[..n.len()].copy_from_slice(n);
+            saves[k].exported = shell.is_var_exported(n);
             if let Some(old) = shell.get_var(n) {
                 let m = old.len().min(64);
                 saves[k].val[..m].copy_from_slice(&old[..m]);
@@ -16588,6 +16610,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
                 saves[k].existed = true;
             }
             shell.set_var(n, v);
+            shell.set_var_exported(n, true);
         }
         let mut sub = Cmd::new();
         sub.argc = cmd.argc - count;
@@ -16610,6 +16633,7 @@ pub fn run(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sink) 
             if saves[k].existed {
                 let val = &saves[k].val[..saves[k].vlen];
                 shell.set_var(name, val);
+                shell.set_var_exported(name, saves[k].exported);
             } else {
                 shell.del_var(name);
             }
@@ -17963,6 +17987,90 @@ fn cmd_return(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     status
 }
 
+const GETCONF_USAGE: &[u8] = b"Usage: getconf [OPTION]... NAME [PATHNAME]\nPrint the value of a system configuration variable.\n  --help     display this help and exit\n  --version  output version information and exit\n";
+
+/// `getconf [NAME [PATHNAME]]`: the compile-time limits and POSIX revision
+/// that scripts query to size buffers or select feature paths. Novus's nsh
+/// knows its own constants (64-bit words, 4096-byte pages, 256-byte paths and
+/// 56-byte directory entry names), so it reports those rather than guessing.
+fn cmd_getconf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if a == b"--" {
+            k += 1;
+            break;
+        }
+        if a == b"--help" {
+            out.write(GETCONF_USAGE);
+            return 0;
+        }
+        if a == b"--version" {
+            puts(out, "getconf (Novus OS nsh) 1.0\n");
+            return 0;
+        }
+        if a.len() > 1 && a[0] == b'-' {
+            puts(out, "getconf: invalid option -- '");
+            putc(out, a[1]);
+            puts(out, "'\n");
+            out.write(GETCONF_USAGE);
+            return 2;
+        }
+        break;
+    }
+    if k >= cmd.argc {
+        out.write(GETCONF_USAGE);
+        return 2;
+    }
+    let name = cmd.argv[k];
+    if k + 2 < cmd.argc {
+        puts(out, "getconf: too many arguments\n");
+        out.write(GETCONF_USAGE);
+        return 2;
+    }
+    let val: Option<&[u8]> = match name {
+        b"CHAR_BIT" => Some(b"8"),
+        b"SCHAR_MIN" => Some(b"-128"),
+        b"SCHAR_MAX" => Some(b"127"),
+        b"UCHAR_MAX" => Some(b"255"),
+        b"CHAR_MIN" => Some(b"-128"),
+        b"CHAR_MAX" => Some(b"127"),
+        b"SHRT_MIN" => Some(b"-32768"),
+        b"SHRT_MAX" => Some(b"32767"),
+        b"USHRT_MAX" => Some(b"65535"),
+        b"INT_MIN" => Some(b"-2147483648"),
+        b"INT_MAX" => Some(b"2147483647"),
+        b"UINT_MAX" => Some(b"4294967295"),
+        b"LONG_MIN" => Some(b"-9223372036854775808"),
+        b"LONG_MAX" => Some(b"9223372036854775807"),
+        b"ULONG_MAX" => Some(b"18446744073709551615"),
+        b"LLONG_MIN" => Some(b"-9223372036854775808"),
+        b"LLONG_MAX" => Some(b"9223372036854775807"),
+        b"ULLONG_MAX" => Some(b"18446744073709551615"),
+        b"LONG_BIT" => Some(b"64"),
+        b"WORD_BIT" => Some(b"32"),
+        b"PAGE_SIZE" => Some(b"4096"),
+        b"PATH_MAX" => Some(b"256"),
+        b"NAME_MAX" => Some(b"56"),
+        b"_POSIX_VERSION" => Some(b"200809"),
+        b"_POSIX2_VERSION" => Some(b"200809"),
+        _ => None,
+    };
+    match val {
+        Some(v) => {
+            out.write(v);
+            putc(out, b'\n');
+            0
+        }
+        None => {
+            puts(out, "getconf: Unrecognized variable '");
+            putb(out, name);
+            puts(out, "'\n");
+            1
+        }
+    }
+}
+
 const BUILTINS: &[(&str, Bfn)] = &[
     ("version", cmd_version),
     ("--version", cmd_version),
@@ -18127,4 +18235,5 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("novusd", cmd_novusd),
     ("run", cmd_run),
     ("install", cmd_install),
+    ("getconf", cmd_getconf),
 ];

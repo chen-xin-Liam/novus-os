@@ -262,12 +262,16 @@ fn parse_comma(
 
 /// Store one arithmetic result into a shell variable. Names longer than the
 /// shell's 16-byte identifier slot cannot exist in the table anyway.
-fn store_arith_var(sh: &mut Shell, name: &[u8], v: i64) {
+fn store_arith_var(sh: &mut Shell, name: &[u8], v: i64) -> Result<(), &'static str> {
     if name.len() <= 16 {
+        if sh.is_var_readonly(name) {
+            return Err("readonly variable");
+        }
         let mut buf = [0u8; 24];
         let n = fmt_i64(v, &mut buf);
         sh.set_var(name, &buf[..n]);
     }
+    Ok(())
 }
 
 fn parse_assign(
@@ -353,7 +357,7 @@ fn parse_assign(
                 b'>' => cur.wrapping_shr((rhs & 63) as u32),
                 _ => rhs,
             };
-            store_arith_var(sh, name, v);
+            store_arith_var(sh, name, v)?;
             return Ok(v);
         }
     }
@@ -720,7 +724,7 @@ fn parse_inc_base(
                 } else {
                     cur.wrapping_sub(1)
                 };
-                store_arith_var(sh, name, v);
+                store_arith_var(sh, name, v)?;
                 return Ok(v);
             }
             *p = save;
@@ -747,7 +751,7 @@ fn parse_inc_base(
             } else {
                 old.wrapping_sub(1)
             };
-            store_arith_var(sh, name, v);
+            store_arith_var(sh, name, v)?;
             return Ok(old);
         }
         *p = q;

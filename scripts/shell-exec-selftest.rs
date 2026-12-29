@@ -1501,6 +1501,7 @@ fn main() {
     test_shell_posix_687_diag_source_stat_terse(&mut h);
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
+    test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -23209,19 +23210,19 @@ fn test_shell_posix_670_mktemp_awk(h: &mut Harness) {
     h.expect("r670.mk.fail.rc", "mktemp -p /u670/nope xXXX >/dev/null 2>&1; echo rc=$?", 0, "rc=1\n");
 
     /* --- awk compact builtin (manual feature, round 670) --- */
-    h.expect("r670.awk.help.md5", "awk --help | md5sum", 0, "7aba3640f3cae5a5d9536591a56c7dba  -\n");
-    h.expect("r670.awk.help.bytes", "awk --help | wc -c", 0, "529\n");
+    h.expect("r670.awk.help.md5", "awk --help | md5sum", 0, "d8649e7c8d15d25670f174df245b4df0  -\n");
+    h.expect("r670.awk.help.bytes", "awk --help | wc -c", 0, "543\n");
     h.expect("r670.awk.help.tail", "awk --help | tail -n 1", 0,
         "--version       output version information and exit\n");
     h.expect("r670.awk.version", "awk --version", 0, "awk (Novus OS nsh) 1.0\n");
     h.expect("r670.awk.help.topic", "help awk | head -n 1", 0,
-        "Usage: awk [-F fs] [-v var=value] 'program' [file ...]\n");
+        "Usage: awk [-F fs] [-v var=value] [-f progfile] 'program' [file ...]\n");
     h.expect("r670.awk.which", "which awk", 0, "awk is a shell builtin\n");
     h.expect("r670.awk.type", "type awk", 0, "awk is a shell builtin\n");
     h.expect("r670.awk.noargs", "awk; echo rc=$?", 0,
-        "Usage: awk [-F fs] [-v var=value] 'program' [file ...]\nTry 'awk --help' for more information.\nrc=2\n");
+        "Usage: awk [-F fs] [-v var=value] [-f progfile] 'program' [file ...]\nTry 'awk --help' for more information.\nrc=2\n");
     h.expect("r670.awk.help.first", "awk --help --bogus | head -n 1", 0,
-        "Usage: awk [-F fs] [-v var=val]... 'program' [file ...]\n");
+        "Usage: awk [-F fs] [-v var=val]... [-f progfile] 'program' [file ...]\n");
     h.expect("r670.awk.version.first", "awk --version --bogus", 0, "awk (Novus OS nsh) 1.0\n");
     h.expect("r670.awk.missing.F", "awk -F; echo rc=$?", 0, "awk: option requires an argument -- 'F'\nrc=2\n");
     h.expect("r670.awk.missing.v", "awk -v; echo rc=$?", 0, "awk: option requires an argument -- 'v'\nrc=2\n");
@@ -23919,7 +23920,7 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
     h.expect_out("n677.df.type_total_header", "df --type=ext4 --total 2>&1 | head -n 1",
         "FSTYPE      SIZE    USED   AVAIL  MOUNTED ON\n");
 
-    h.expect_out("n677.touch.help_bytes", "touch --help | wc -c", "1644\n");
+    h.expect_out("n677.touch.help_bytes", "touch --help | wc -c", "691\n");
     h.expect_out("n677.touch.help_head", "touch --help | head -n 1", "Usage: touch [OPTION]... FILE...\n");
     h.expect_out("n677.touch.help_footer", "touch --help | tail -n 2",
         "Full documentation <https://www.gnu.org/software/coreutils/touch>\nor available locally via: info '(coreutils) touch invocation'\n");
@@ -25443,4 +25444,88 @@ fn test_shell_posix_689_awk_flow_readonly_help(h: &mut Harness) {
         "readonly: --: invalid option\nUsage: readonly [-p] [NAME[=VALUE]]...\nMark shell variables as read-only.\n  -p  display a list of all read-only variables\n  --  end of options\nrc=2\n");
     h.expect_out("n689.readonly.help_flag", "readonly --help | head -n 1", "Usage: readonly [-p] [NAME[=VALUE]]...\n");
     h.expect_out("n689.readonly.version", "readonly --version", "readonly (Novus OS nsh) 1.0\n");
+}
+
+
+fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    let setup = "set --; rm -rf /p690; mkdir -p /p690/aw /p690/fa/sub /p690/fb; \
+        printf 'BEGIN{print \"fromfile\"}\\n' > /p690/aw/p.awk; \
+        printf 'a b\\nc d\\n' > /p690/aw/in; \
+        printf 'a b c\\n' > /p690/aw/three; \
+        touch /p690/fa/a.txt /p690/fa/sub/b.txt /p690/fb/c.txt; ";
+
+    /* New shell variables are not exported by default; temporary prefixes
+     * are exported for the child and restore unexported state afterwards. */
+    h.expect_out("n690.export.bare_env", "x=1; env | grep -c '^x='", "0\n");
+    h.expect_out("n690.export.bare_p", "x=1; export -p | grep -c ' x='", "0\n");
+    h.expect_out("n690.export.explicit", "export y=2; env | grep '^y='", "y=2\n");
+    h.expect_out("n690.export.prefix_child", "P=temp env | grep '^P='", "P=temp\n");
+    h.expect_out("n690.export.prefix_restore", "P=temp env >/dev/null; echo \"[$P]\"", "[]\n");
+    h.expect_out("n690.export.home_prefix", "HOME=/tmp env | grep '^HOME='", "HOME=/tmp\n");
+    h.expect_out("n690.export.env_assign", "env Z=9 env | grep '^Z='", "Z=9\n");
+
+    /* readonly now also stops arithmetic assignment paths. */
+    h.expect_out("n690.export.readonly_let", "readonly r1=1; let 'r1=2'; echo rc=$? r1=$r1",
+        "let: r1=2: readonly variable\nrc=1 r1=1\n");
+    h.expect_out("n690.readonly.let_op", "readonly r6=1; let 'r6+=2'; echo rc=$? r6=$r6",
+        "let: r6+=2: readonly variable\nrc=1 r6=1\n");
+    h.expect_out("n690.readonly.arith", "readonly r3=1; echo $((r3=2)); echo rc=$? r3=$r3",
+        "nsh: arithmetic error: readonly variable\n");
+    h.expect_out("n690.readonly.arith_post", "readonly r5=1; echo $((r5++)); echo rc=$? r5=$r5",
+        "nsh: arithmetic error: readonly variable\n");
+    h.expect_out("n690.readonly.printf_v", "readonly r4=1; printf -v r4 2; echo rc=$? r4=$r4",
+        "printf: r4: readonly variable\nrc=1 r4=1\n");
+
+    /* awk field assignment rebuilds $0 with OFS and grows NF. */
+    h.expect_out("n690.awk.field.ofs", "printf 'a b c\\n' | awk '{ OFS=\"-\"; $1=$1; print }'", "a-b-c\n");
+    h.expect_out("n690.awk.field.set", "printf 'a b c\\n' | awk '{ $2=\"X\"; print }'", "a X c\n");
+    h.expect_out("n690.awk.field.grow", "printf 'a b\\n' | awk '{ $3=\"c\"; print NF, $0 }'", "3 a b c\n");
+    h.expect_out("n690.awk.field.zero", "printf 'a b\\n' | awk '{ $0=\"x y\"; print $2 }'", "y\n");
+    h.expect_out("n690.awk.field.op", "printf 'a 1 c\\n' | awk '{ $2 += 2; print }'", "a 3 c\n");
+
+    /* awk -f script files and relative input paths resolve against cwd. */
+    h.expect_out("n690.awk.f_abs", &format!("{setup}awk -f /p690/aw/p.awk"), "fromfile\n");
+    h.expect_out("n690.awk.f_rel", &format!("{setup}cd /p690/aw; awk -f p.awk"), "fromfile\n");
+    h.expect_out("n690.awk.f_attached", &format!("{setup}cd /p690/aw; awk -f./p.awk"), "fromfile\n");
+    h.expect_out("n690.awk.f_missing", &format!("{setup}awk -f /p690/aw/nope; echo rc=$?"),
+        "awk: can't open file /p690/aw/nope (No such file or directory)\nrc=2\n");
+    h.expect_out("n690.awk.f_noarg", "awk -f; echo rc=$?",
+        "awk: option requires an argument -- 'f'\nrc=2\n");
+    h.expect_out("n690.awk.input_rel", &format!("{setup}cd /p690/aw; awk '{{print $1}}' in"), "a\nc\n");
+
+    /* match() sets RSTART/RLENGTH; ARGC counts program plus data files. */
+    h.expect_out("n690.awk.match.hit", "awk 'BEGIN{print match(\"abc\",\"b\"), RSTART, RLENGTH}'", "2 2 1\n");
+    h.expect_out("n690.awk.match.miss", "awk 'BEGIN{print match(\"abc\",\"z\"), RSTART, RLENGTH}'", "0 0 -1\n");
+    h.expect_out("n690.awk.argc.default", "awk 'BEGIN{print ARGC}'", "1\n");
+    h.expect_out("n690.awk.argc.files", &format!("{setup}awk 'BEGIN{{print ARGC}}' /p690/aw/in /p690/aw/three"), "3\n");
+
+    /* printf %(fmt)T formats epoch seconds with the date engine. */
+    h.expect_out("n690.printf.t_date", "printf '%(%Y-%m-%d)T\\n' 0", "1970-01-01\n");
+    h.expect_out("n690.printf.t_year", "printf '%(%Y)T\\n' 86400", "1970\n");
+
+    /* find accepts multiple starting paths. */
+    h.expect_out("n690.find.multi", &format!("{setup}find /p690/fa /p690/fb -name '*.txt' | sort"),
+        "/p690/fa/a.txt\n/p690/fa/sub/b.txt\n/p690/fb/c.txt\n");
+    h.expect_out("n690.find.multi.files", &format!("{setup}find /p690/fa/a.txt /p690/fb/c.txt"),
+        "/p690/fa/a.txt\n/p690/fb/c.txt\n");
+
+    /* touch help now matches its actual no-utime behavior. */
+    h.expect_out("n690.touch.help.rejected", "touch --help | grep -c 'rejected'", "1\n");
+    h.expect_out("n690.touch.help.topic", "help touch | grep -c 'no utime'", "1\n");
+
+    /* New getconf builtin (templates/shell-command/README.md). */
+    h.expect_out("n690.getconf.which", "which getconf", "getconf is a shell builtin\n");
+    h.expect_out("n690.getconf.type", "type getconf", "getconf is a shell builtin\n");
+    h.expect_out("n690.getconf.help", "help getconf | head -n 1", "Usage: getconf [OPTION]... NAME [PATHNAME]\n");
+    h.expect_out("n690.getconf.help.flag", "getconf --help | head -n 1", "Usage: getconf [OPTION]... NAME [PATHNAME]\n");
+    h.expect_out("n690.getconf.version", "getconf --version", "getconf (Novus OS nsh) 1.0\n");
+    h.expect_out("n690.getconf.page", "getconf PAGE_SIZE", "4096\n");
+    h.expect_out("n690.getconf.long_bit", "getconf LONG_BIT", "64\n");
+    h.expect_out("n690.getconf.path_max", "getconf PATH_MAX /", "256\n");
+    h.expect_out("n690.getconf.posix", "getconf _POSIX_VERSION", "200809\n");
+    h.expect_out("n690.getconf.bad_name", "getconf NOPE; echo rc=$?",
+        "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
+    h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+    h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
 }

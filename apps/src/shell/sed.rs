@@ -1699,6 +1699,12 @@ pub(super) fn re_is_match(prog: &ReProg, line: &[u8]) -> bool {
     re_search(prog, line, 0, false, false).is_some()
 }
 
+/* Leftmost match anywhere in the line; `awk match()` reuses the same
+ * backtracking engine as grep/sed and only needs the byte range. */
+pub(super) fn re_find(prog: &ReProg, line: &[u8]) -> Option<(usize, usize)> {
+    re_search(prog, line, 0, false, false).map(|(s, e, _)| (s, e))
+}
+
 /* Match anchored at one exact offset; used by `tac -r` which scans
  * backwards for the rightmost match start (GNU tac semantics). */
 pub(super) fn re_match_at(

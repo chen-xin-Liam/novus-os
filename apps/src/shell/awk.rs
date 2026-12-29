@@ -14,12 +14,12 @@
 //! bounds every table so it is safe inside the kernel-less `nsh` host build.
 
 use core::cell::UnsafeCell;
-use super::sed::{compile_grep_re, re_is_match, ReProg};
+use super::sed::{compile_grep_re, re_find, re_is_match, ReProg};
 use super::{Cmd, Sink, Stdin};
 use crate::fs;
 
 const AWK_HELP: &str =
-"Usage: awk [-F fs] [-v var=val]... 'program' [file ...]\n\
+"Usage: awk [-F fs] [-v var=val]... [-f progfile] 'program' [file ...]\n\
 Pattern scanning and processing language (compact Novus nsh subset).\n\
 \n\
 Supported: BEGIN/END blocks, /regex/ and expression patterns, print/printf,\n\
@@ -44,6 +44,10 @@ unsafe impl<const N: usize> Sync for Buf<N> {}
 
 static PROG: Buf<PROG_MAX> = Buf { data: UnsafeCell::new([0u8; PROG_MAX]) };
 static LINE: Buf<LINE_MAX> = Buf { data: UnsafeCell::new([0u8; LINE_MAX]) };
+/* Rewritten records alternate between these two buffers, so rebuilding a
+ * record after `$n = ...` never overwrites field bytes it is still reading. */
+static REC_A: Buf<LINE_MAX> = Buf { data: UnsafeCell::new([0u8; LINE_MAX]) };
+static REC_B: Buf<LINE_MAX> = Buf { data: UnsafeCell::new([0u8; LINE_MAX]) };
 struct ReStore { data: UnsafeCell<[ReProg; MAX_RE]> }
 unsafe impl Sync for ReStore {}
 static RES: ReStore = ReStore { data: UnsafeCell::new([ReProg::blank(false); MAX_RE]) };
@@ -82,6 +86,10 @@ struct State {
     flow: u8,
     concat: [[u8; 128]; 8],
     concat_next: usize,
+    rec_which: u8, /* 0 = LINE, 1 = REC_A, 2 = REC_B */
+    argc: i64,
+    rstart: i64,
+    rlength: i64,
 }
 
 impl State {
@@ -107,6 +115,10 @@ impl State {
             flow: 0,
             concat: [[0u8; 128]; 8],
             concat_next: 0,
+            rec_which: 0,
+            argc: 1,
+            rstart: 0,
+            rlength: -1,
         }
     }
     fn find_var(&self, name: &[u8]) -> Option<usize> {
@@ -166,6 +178,9 @@ impl State {
         if name == b"NR" { return Val::Num(self.nr); }
         if name == b"FNR" { return Val::Num(self.fnr); }
         if name == b"NF" { return Val::Num(self.nf as i64); }
+        if name == b"ARGC" { return Val::Num(self.argc); }
+        if name == b"RSTART" { return Val::Num(self.rstart); }
+        if name == b"RLENGTH" { return Val::Num(self.rlength); }
         if name == b"FS" {
             return Val::Str(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(core::slice::from_ref(&self.fs)) });
         }
@@ -265,6 +280,28 @@ impl State {
                 }
                 Val::Num(found)
             }
+            b"match" => {
+                if args.len() < 2 {
+                    self.rstart = 0; self.rlength = -1;
+                    return Val::Num(0);
+                }
+                let mut sb = [0u8; 256];
+                let mut pb = [0u8; 128];
+                let sn = decode_into(args[0], &mut sb);
+                let pn = decode_into(args[1], &mut pb);
+                let re_cell = unsafe { &mut *RES.data.get() };
+                let slot = MAX_RE - 1;
+                if compile_grep_re(&pb[..pn], false, &mut re_cell[slot] as *mut ReProg).is_ok() {
+                    if let Some((s, e)) = re_find(&re_cell[slot], &sb[..sn]) {
+                        self.rstart = s as i64 + 1;
+                        self.rlength = (e - s) as i64;
+                        return Val::Num(self.rstart);
+                    }
+                }
+                self.rstart = 0;
+                self.rlength = -1;
+                Val::Num(0)
+            }
             _ => Val::Num(0),
         }
     }
@@ -279,6 +316,7 @@ impl State {
     }
     fn set_record(&mut self, line: &'static [u8], fs_sep: u8) {
         self.rec = line;
+        self.rec_which = 0;
         self.nf = 0;
         if fs_sep == b' ' || fs_sep == b'\t' {
             let mut i = 0usize;
@@ -311,6 +349,75 @@ impl State {
                 i += 1;
             }
         }
+    }
+
+    /// Assign `$n = value`. Rebuild `$0` from all fields separated by the
+    /// current OFS, grow NF when assigning past the end, and re-split when
+    /// assigning `$0`. This is what makes `OFS="-"; $1=$1; print` work.
+    fn set_field(&mut self, idx: usize, val: Val) {
+        let mut tmp = [0u8; VAR_BUF];
+        let vn = decode_into(val, &mut tmp);
+        if idx > MAX_FIELDS { return; }
+        if idx == 0 {
+            let which = if self.rec_which == 1 { 2u8 } else { 1u8 };
+            let ptr = unsafe {
+                let cell = if which == 1 { &mut *REC_A.data.get() } else { &mut *REC_B.data.get() };
+                cell.as_mut_ptr()
+            };
+            let n = vn.min(LINE_MAX);
+            for j in 0..n { unsafe { *ptr.add(j) = tmp[j]; } }
+            let line: &'static [u8] = unsafe {
+                core::mem::transmute::<&[u8], &'static [u8]>(core::slice::from_raw_parts(ptr, n))
+            };
+            self.rec_which = which;
+            self.set_record(line, self.fs);
+            /* set_record resets rec_which to 0 because LINE is its usual
+             * source; this record lives in the alternate buffer instead. */
+            self.rec_which = which;
+            return;
+        }
+        let which = if self.rec_which == 1 { 2u8 } else { 1u8 };
+        let ptr = unsafe {
+            let cell = if which == 1 { &mut *REC_A.data.get() } else { &mut *REC_B.data.get() };
+            cell.as_mut_ptr()
+        };
+        let new_nf = if idx > self.nf { idx } else { self.nf };
+        let mut nf_meta = [(0u16, 0u16); MAX_FIELDS];
+        let mut out = 0usize;
+        let copy = |src: &[u8], out: &mut usize| {
+            for &b in src {
+                if *out < LINE_MAX {
+                    unsafe { *ptr.add(*out) = b; }
+                    *out += 1;
+                }
+            }
+        };
+        for i in 1..=new_nf {
+            if i > 1 {
+                for &b in &self.ofs[..self.ofs_len as usize] {
+                    if out < LINE_MAX {
+                        unsafe { *ptr.add(out) = b; }
+                        out += 1;
+                    }
+                }
+            }
+            let start = out;
+            if i == idx {
+                copy(&tmp[..vn], &mut out);
+            } else if i <= self.nf {
+                let f = self.field(i);
+                copy(f, &mut out);
+            }
+            let len = out - start;
+            nf_meta[i - 1] = (start as u16, len as u16);
+        }
+        let rec: &'static [u8] = unsafe {
+            core::mem::transmute::<&[u8], &'static [u8]>(core::slice::from_raw_parts(ptr, out))
+        };
+        self.rec = rec;
+        self.rec_which = which;
+        self.nf = new_nf;
+        self.fields[..new_nf].copy_from_slice(&nf_meta[..new_nf]);
     }
 }
 
@@ -915,6 +1022,63 @@ fn eval_simple(st: &mut State, src: &'static [u8], _out: &mut dyn Sink) {
         p.parse_inc(st, delta);
         return;
     }
+    if c == b'$' {
+        p.i += 1;
+        p.skip_ws();
+        let idx: i64;
+        if p.peek() == b'(' {
+            p.i += 1;
+            let v = p.parse_expr(st);
+            p.skip_ws();
+            if p.peek() == b')' { p.i += 1; }
+            idx = to_num(v);
+        } else if p.peek().is_ascii_digit() {
+            let mut n: i64 = 0;
+            while p.i < s.len() && s[p.i].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((s[p.i] - b'0') as i64);
+                p.i += 1;
+            }
+            idx = n;
+        } else {
+            idx = to_num(p.get_ident_val(st));
+        }
+        let n = if idx < 0 { 0usize } else { idx as usize };
+        p.skip_ws();
+        if p.i + 1 < s.len() && p.peek() == b'+' && s[p.i + 1] == b'+' {
+            let old = to_num(Val::Str(st.field(n)));
+            st.set_field(n, Val::Num(old.wrapping_add(1)));
+            return;
+        }
+        if p.i + 1 < s.len() && p.peek() == b'-' && s[p.i + 1] == b'-' {
+            let old = to_num(Val::Str(st.field(n)));
+            st.set_field(n, Val::Num(old.wrapping_sub(1)));
+            return;
+        }
+        if p.peek() == b'=' && !(p.i + 1 < s.len() && s[p.i + 1] == b'=') {
+            p.i += 1;
+            let v = p.parse_expr(st);
+            st.set_field(n, v);
+            return;
+        }
+        if p.i + 1 < s.len()
+            && (p.peek() == b'+' || p.peek() == b'-' || p.peek() == b'*' || p.peek() == b'/')
+            && s[p.i + 1] == b'='
+        {
+            let op = p.peek();
+            p.i += 2;
+            let v = to_num(p.parse_expr(st));
+            let old = to_num(Val::Str(st.field(n)));
+            let res = match op {
+                b'+' => old.wrapping_add(v),
+                b'-' => old.wrapping_sub(v),
+                b'*' => old.wrapping_mul(v),
+                _ => if v == 0 { 0 } else { old / v },
+            };
+            st.set_field(n, Val::Num(res));
+            return;
+        }
+        return;
+    }
     if is_ident_start(c) {
         let save = p.i;
         while p.i < s.len() && is_ident_ch(s[p.i]) { p.i += 1; }
@@ -1502,12 +1666,13 @@ pub(super) fn cmd_awk(
     stdin: &mut Stdin,
     out: &mut dyn Sink,
 ) -> i32 {
-    let _ = shell;
     let mut fs_sep = b' ';
     let mut st = State::new();
     let mut ops = [0usize; super::MAX_ARGS];
     let mut nops = 0usize;
     let mut prog_arg: Option<&[u8]> = None;
+    let mut saw_f = false;
+    let mut prog_len = 0usize;
     let mut i = 1usize;
     let mut opts_done = false;
     while i < cmd.argc {
@@ -1524,6 +1689,57 @@ pub(super) fn cmd_awk(
             return 0;
         }
         if !opts_done && a.len() >= 2 && a[0] == b'-' && a != b"-" {
+            if a[1] == b'f' {
+                let val = if a.len() > 2 { &a[2..] } else if i + 1 < cmd.argc {
+                    i += 1; cmd.argv[i]
+                } else {
+                    puts(out, "awk: option requires an argument -- 'f'\n");
+                    return 2;
+                };
+                let mut abs = [0u8; super::PATH_MAX];
+                let an = shell.abs_path(val, &mut abs);
+                let path = super::to_str(&abs[..an]);
+                match fs::openat(fs::AT_FDCWD, path, fs::O_RDONLY) {
+                    Ok(fd) => {
+                        let p = unsafe { &mut *PROG.data.get() };
+                        loop {
+                            let mut chunk = [0u8; 512];
+                            let r = fs::read(fd, &mut chunk);
+                            if r < 0 {
+                                fs::close(fd);
+                                puts(out, "awk: read error on ");
+                                putb(out, val);
+                                puts(out, "\n");
+                                return 2;
+                            }
+                            if r == 0 { break; }
+                            let rn = r as usize;
+                            if prog_len + rn > PROG_MAX - 2 {
+                                fs::close(fd);
+                                puts(out, "awk: program too long\n");
+                                return 2;
+                            }
+                            p[prog_len..prog_len + rn].copy_from_slice(&chunk[..rn]);
+                            prog_len += rn;
+                        }
+                        fs::close(fd);
+                        if prog_len > 0 && p[prog_len - 1] != b'\n' && prog_len < PROG_MAX - 1 {
+                            p[prog_len] = b'\n';
+                            prog_len += 1;
+                        }
+                    }
+                    Err(code) => {
+                        puts(out, "awk: can't open file ");
+                        putb(out, val);
+                        puts(out, " (");
+                        puts(out, super::csplit::errno_text(code));
+                        puts(out, ")\n");
+                        return 2;
+                    }
+                }
+                saw_f = true;
+                i += 1; continue;
+            }
             if a[1] == b'F' {
                 let val = if a.len() > 2 { &a[2..] } else if i + 1 < cmd.argc {
                     i += 1; cmd.argv[i]
@@ -1563,27 +1779,36 @@ pub(super) fn cmd_awk(
             puts(out, "'\nTry 'awk --help' for more information.\n");
             return 2;
         }
-        if prog_arg.is_none() {
+        if !saw_f && prog_arg.is_none() {
             prog_arg = Some(a);
         } else if nops < super::MAX_ARGS {
             ops[nops] = i; nops += 1;
         }
         i += 1;
     }
-    let Some(prog_in) = prog_arg else {
-        puts(out, "Usage: awk [-F fs] [-v var=value] 'program' [file ...]\n");
-        puts(out, "Try 'awk --help' for more information.\n");
-        return 2;
-    };
-    if prog_in.len() > PROG_MAX - 1 {
-        puts(out, "awk: program too long\n");
-        return 2;
+    let prog_static: &'static [u8];
+    if saw_f {
+        prog_static = unsafe {
+            let p = &*PROG.data.get();
+            core::mem::transmute::<&[u8], &'static [u8]>(&p[..prog_len])
+        };
+    } else {
+        let Some(prog_in) = prog_arg else {
+            puts(out, "Usage: awk [-F fs] [-v var=value] [-f progfile] 'program' [file ...]\n");
+            puts(out, "Try 'awk --help' for more information.\n");
+            return 2;
+        };
+        if prog_in.len() > PROG_MAX - 1 {
+            puts(out, "awk: program too long\n");
+            return 2;
+        }
+        prog_static = unsafe {
+            let p = &mut *PROG.data.get();
+            p[..prog_in.len()].copy_from_slice(prog_in);
+            core::mem::transmute::<&[u8], &'static [u8]>(&p[..prog_in.len()])
+        };
     }
-    let prog_static: &'static [u8] = unsafe {
-        let p = &mut *PROG.data.get();
-        p[..prog_in.len()].copy_from_slice(prog_in);
-        core::mem::transmute::<&[u8], &'static [u8]>(&p[..prog_in.len()])
-    };
+    st.argc = 1 + nops as i64;
     let Some((rules, nr)) = parse_prog(prog_static, out) else { return 2; };
     run_begin_end(&mut st, &rules, nr, prog_static, false, out);
     let mut status = 0i32;
@@ -1597,7 +1822,9 @@ pub(super) fn cmd_awk(
                 let r = read_stream_stdin(stdin, &mut st, &rules, nr, prog_static, out);
                 if r != 0 { status = r; }
             } else {
-                let path = super::to_str(fname);
+                let mut abs = [0u8; super::PATH_MAX];
+                let an = shell.abs_path(fname, &mut abs);
+                let path = super::to_str(&abs[..an]);
                 match fs::openat(fs::AT_FDCWD, path, fs::O_RDONLY) {
                     Ok(fd) => {
                         let r = read_stream_fd(fd, &mut st, &rules, nr, prog_static, out);

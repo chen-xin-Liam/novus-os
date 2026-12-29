@@ -625,7 +625,7 @@ impl Shell {
                 val: [0u8; 64],
                 nlen: 0,
                 vlen: 0,
-                exported: true,
+                exported: false,
                 readonly: false,
             }; VAR_MAX],
             vcount: 0,
@@ -705,6 +705,12 @@ impl Shell {
         s.set_var(b"PWD", b"/");
         s.set_var(b"USER", b"user");
         s.set_var(b"SHELL", b"nsh");
+        /* The startup environment is exported like bash's inherited HOME,
+         * PWD, USER and SHELL. Ordinary `NAME=value` assignments are not. */
+        s.set_var_exported(b"HOME", true);
+        s.set_var_exported(b"PWD", true);
+        s.set_var_exported(b"USER", true);
+        s.set_var_exported(b"SHELL", true);
         s
     }
 
@@ -761,7 +767,7 @@ impl Shell {
             let m = fit_bytes(val, 64);
             self.vars[i].val[..m].copy_from_slice(&val[..m]);
             self.vars[i].vlen = m;
-            self.vars[i].exported = true;
+            self.vars[i].exported = false;
             self.vars[i].readonly = false;
             self.vcount += 1;
         }

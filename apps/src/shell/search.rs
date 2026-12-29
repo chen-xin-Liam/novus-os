@@ -3029,7 +3029,8 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
      * predicates, and an unknown predicate is an error instead of a pattern
      * that matches nothing. */
     const USAGE: &[u8] = b"usage: find [path] [-name|-iname pattern] [-path|-ipath pattern] [-type f|d] [-size [+|-]N[cwbkMG]] [-maxdepth N] [-mindepth N] [-empty] [-print0] [-quit] [-printf FORMAT] [-exec CMD ... ;|+] [{!|-not} PREDICATE]\n";
-    let mut start: Option<&[u8]> = None;
+    let mut starts: [&[u8]; MAX_ARGS] = [b""; MAX_ARGS];
+    let mut nstarts = 0usize;
     let mut pattern: Option<&[u8]> = None;
     let mut insensitive = false;
     let mut name_invert = false;
@@ -3272,51 +3273,59 @@ pub(super) fn cmd_find(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mu
             negate = false;
             continue;
         }
-        if start.is_some() {
-            out.write(b"find: only one starting path is supported\n");
-            out.write(USAGE);
-            return 2;
+        if nstarts < MAX_ARGS {
+            starts[nstarts] = a;
+            nstarts += 1;
         }
-        start = Some(a);
     }
-    let start = start.unwrap_or(b".");
-    let mut path = [0; PATH_MAX];
-    let n = shell.abs_path(start, &mut path);
-    let path = &path[..n];
-    /* A start path that does not exist is not a filter that found nothing: the
-     * old code fell through to the walker and printed "find: cannot open /nope",
-     * the message reserved for a directory the kernel refused, so a typo looked
-     * like a broken file system. Report it as what it is. */
-    let Some(st) = fs::stat(to_str(path)) else {
-        out.write(b"find: ");
-        out.write(path);
-        out.write(b": no such file or directory\n");
-        return 2;
-    };
-    let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
-    let opts = FindOpts {
+    if nstarts == 0 {
+        starts[0] = b".";
+        nstarts = 1;
+    }
+    let mut opts = FindOpts {
         pattern, insensitive, name_invert,
         path_pattern, path_insensitive, path_invert,
         kind, kind_invert,
         empty, empty_invert,
         size_set, size_n, size_unit, size_cmp, size_invert,
         mindepth, maxdepth,
-        root_disp: start,
+        root_disp: starts[0],
         action_len, actions, printf_fmt,
         exec_set, exec_plus, exec_argc, exec_argv,
     };
     let mut exec_state = FindExecState { failed: false, quit: false, batch_count: 0, batch_len: 0, batch: [0u8; 2048] };
-    /* A plain file is a legal starting point - `find <file> <pattern>` answers
-     * whether that one name matches. The walker only knows how to open
-     * directories, so a regular file used to come back as "cannot open" with
-     * status 1, which reads as a broken file system rather than a filter that
-     * did not match. */
-    if st.mode != fs::MODE_DIR {
-        opts.emit(path, start, name, st.mode, 0, shell, &mut exec_state, out, stdin);
-        find_exec_flush_plus(&opts, shell, &mut exec_state, out, stdin);
-        return if exec_state.failed { 1 } else { 0 };
+    let mut status = 0i32;
+    let mut walk_ok = true;
+    for si in 0..nstarts {
+        let start = starts[si];
+        opts.root_disp = start;
+        let mut path = [0; PATH_MAX];
+        let n = shell.abs_path(start, &mut path);
+        let path = &path[..n];
+        /* A start path that does not exist is not a filter that found nothing: the
+         * old code fell through to the walker and printed "find: cannot open /nope",
+         * the message reserved for a directory the kernel refused, so a typo looked
+         * like a broken file system. Report it as what it is. */
+        let Some(st) = fs::stat(to_str(path)) else {
+            out.write(b"find: ");
+            out.write(path);
+            out.write(b": no such file or directory\n");
+            status = 2;
+            continue;
+        };
+        let name = if path == b"/" { path } else { path.rsplit(|&b| b == b'/').next().unwrap_or(path) };
+        /* A plain file is a legal starting point - `find <file> <pattern>` answers
+         * whether that one name matches. The walker only knows how to open
+         * directories, so a regular file used to come back as "cannot open" with
+         * status 1, which reads as a broken file system rather than a filter that
+         * did not match. */
+        if st.mode != fs::MODE_DIR {
+            opts.emit(path, start, name, st.mode, 0, shell, &mut exec_state, out, stdin);
+        } else {
+            walk_ok &= find_dir(path, start, name, &opts, 0, shell, &mut exec_state, out, stdin);
+        }
+        if exec_state.quit { break; }
     }
-    let walk_ok = find_dir(path, start, name, &opts, 0, shell, &mut exec_state, out, stdin);
     find_exec_flush_plus(&opts, shell, &mut exec_state, out, stdin);
-    if walk_ok && !exec_state.failed { 0 } else { 1 }
+    if status != 0 { status } else if walk_ok && !exec_state.failed { 0 } else { 1 }
 }
