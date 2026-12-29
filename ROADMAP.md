@@ -228,7 +228,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | ID | 缺口与证据 | 影响 | 优先级 |
 |---|---|---|---|
 | G-F01 | 通用 `./app.nuc` exec 未实现；仅 boot-stage 固定 `APPS/DEMO.NUC`（`README.md:212,239`） | 无法运行任意 NUC | **P0/P1** |
-| G-F02 | `nsh` 缺 `grep/find/sed/awk/sort/kill/ps/date/uname/man` 等；`help <name>` 无详情（`cmds.rs:876,1496-1532`） | 终端实用性不足 | P1 |
+| G-F02 | `nsh` 已补 `grep/find/sed/sort/ps/date/uname/id/help <name>/man`（第 668 批新增 `help <name>`/`man` 详情并对齐 GNU `uname`/`id` 选项解析）；仍缺 `awk/kill` 等 | 终端实用性不足（逐步收敛） | P1 |
 | G-F03 | 管道与 `$(...)` 顺序捕获，非真并发；无 fork/exec（`终端与命令解释器设计.md:21,123-131`） | 性能与语义受限 | P2 |
 | G-F04 | 文件 API 不支持 seek/truncate/unlink 与 owner/rwx；跨后端 rename 缺失（`用户会话与文件API.md:20,30`） | 应用能力受限 | P1 |
 | G-F05 | 安装器只支持 NovusFS；NTFS/ext4 仅 ABI 占位；不支持 USB 集线器/UAS/热插拔/USB3 流；安装后 ESP 无 `ESP.IMG`（`图形安装向导...md:239-247`） | 目标磁盘选择受限 | P1 |
@@ -290,7 +290,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 |---|---|---|---|---|
 | P1-01 | 通用 `./app.nuc` exec | G-F01 | `nsh` 可从 VFS 任意路径加载 NUC；`cppcc-demo` 产物不再只能占 `APPS/DEMO.NUC`；保留 boot-stage 固定槽作为回退 | P0-02 |
 | P1-02 | NUC 段保护 W^X | G-S07 | loader 按 segment flags 设置页权限（TEXT RX、非 TEXT 无 X）；`nucdump`/selftest 校验 RW 段不可执行 | — |
-| P1-03 | `nsh` 常用命令补齐 | G-F02 | 至少 `grep/find/sort/head/tail/wc/date/uname/ps/kill/sleep/printf/test/exit`；`help <name>` 输出参数说明；新增命令走 `templates/shell-command/` | P1-01 |
+| P1-03 | `nsh` 常用命令补齐 | G-F02 | 至少 `grep/find/sort/head/tail/wc/date/uname/ps/kill/sleep/printf/test/exit`；`help <name>` 输出参数说明（668 批已落地详情与 `man`，剩余 `awk/kill` 等）；新增命令走 `templates/shell-command/` | P1-01 |
 | P1-04 | shell 交互增强 | G-F03 | Tab 补全、Ctrl+U/K、历史增量搜索；别名包持久化到用户配置；评估并发管道可行性 | P1-03 |
 | P1-05 | 文件 API 补齐 | G-F04 | `seek/truncate/unlink` 与 owner/rwx 模型设计落地；ext4 适配器支持 rename；权限不能只靠登录门禁 | P1-01 |
 | P1-06 | CAP 最小权限模型落地 | G-S01 | `SYS_CAP`/`cap_check()` 进入 `g_syscalls[]` 与用户头；进程默认最小权限；系统应用显式授权；IPC 端口可基于 CAP 鉴权 | P1-05 |

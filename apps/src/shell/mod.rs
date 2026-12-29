@@ -46,6 +46,7 @@ mod ident;
 mod pr;
 mod diff;
 mod host;
+mod help;
 mod file;
 mod cal;
 mod dircolors;

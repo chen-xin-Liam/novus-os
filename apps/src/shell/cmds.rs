@@ -55,6 +55,7 @@ use super::dd::cmd_dd;
 use super::pr::cmd_pr;
 use super::diff::{cmd_diff, cmd_sdiff};
 use super::shred::cmd_shred;
+use super::help::TOPICS;
 use super::host::{cmd_domainname, cmd_dnsdomainname, cmd_hostname, cmd_nisdomainname, cmd_ypdomainname};
 use super::file::cmd_file;
 use super::cal::cmd_cal;
@@ -6801,7 +6802,27 @@ fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     0
 }
 
-fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+fn help_print_topic(name: &[u8], out: &mut dyn Sink) -> bool {
+    for (n, body) in TOPICS {
+        if n.as_bytes() == name {
+            out.write(body.as_bytes());
+            return true;
+        }
+    }
+    if BUILTINS.iter().any(|(n, _)| n.as_bytes() == name) {
+        puts(out, "Usage: ");
+        putb(out, name);
+        puts(out, " [ARG]...\n");
+        putb(out, name);
+        puts(out, " is a Novus OS nsh builtin. Run '");
+        putb(out, name);
+        puts(out, " --help' for command-specific options.\n");
+        return true;
+    }
+    false
+}
+
+fn help_list_builtins(out: &mut dyn Sink) {
     puts(out, "nsh built-ins:\n");
     for (n, _) in BUILTINS.iter() {
         putb(out, n.as_bytes());
@@ -6810,9 +6831,131 @@ fn cmd_help(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     putc(out, b'\n');
     puts(
         out,
-        "Pipes (|), redirection (> >> <), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` for no detail yet.\n",
+        "Pipes (|), redirection (> >> <), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
-    0
+}
+
+/// `help [TOPIC]...`: list built-ins, or print the detailed topic for each
+/// TOPIC (curated usage text for major commands, one-line summary for other
+/// registered built-ins). Unknown topics report an error and status 1.
+fn cmd_help(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 1 {
+        help_list_builtins(out);
+        return 0;
+    }
+    let mut topics: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut ntopics = 0usize;
+    let mut opt_done = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            k += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--help" || a == b"-h" {
+                puts(out, "Usage: help [TOPIC]...\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n");
+                return 0;
+            }
+            if a == b"--version" || a == b"-V" {
+                puts(out, "help (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "help: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'help --help' for more information.\n");
+            } else {
+                puts(out, "help: invalid option -- '");
+                putc(out, a[1]);
+                puts(out, "'\nTry 'help --help' for more information.\n");
+            }
+            return 1;
+        }
+        if ntopics < MAX_ARGS {
+            topics[ntopics] = a;
+            ntopics += 1;
+        }
+        k += 1;
+    }
+    if ntopics == 0 {
+        help_list_builtins(out);
+        return 0;
+    }
+    let mut rc = 0;
+    for i in 0..ntopics {
+        if i > 0 {
+            putc(out, b'\n');
+        }
+        if !help_print_topic(topics[i], out) {
+            puts(out, "help: no help topics match '");
+            putb(out, topics[i]);
+            puts(out, "'\nTry 'help' to list built-in commands.\n");
+            rc = 1;
+        }
+    }
+    rc
+}
+
+/// `man [TOPIC]...`: nsh manual pages backed by the same detailed topic table
+/// as `help <name>`. Missing or unknown topics are errors with status 1.
+fn cmd_man(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut topics: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut ntopics = 0usize;
+    let mut opt_done = false;
+    let mut k = 1usize;
+    while k < cmd.argc {
+        let a = cmd.argv[k];
+        if !opt_done && a == b"--" {
+            opt_done = true;
+            k += 1;
+            continue;
+        }
+        if !opt_done && a.len() > 1 && a[0] == b'-' {
+            if a == b"--help" || a == b"-h" {
+                puts(out, "Usage: man [OPTION]... TOPIC...\nDisplay the nsh manual entry for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nTOPIC may be any nsh built-in command; entries are the same as `help <name>`.\n");
+                return 0;
+            }
+            if a == b"--version" || a == b"-V" {
+                puts(out, "man (Novus OS nsh) 1.0\n");
+                return 0;
+            }
+            if a.starts_with(b"--") {
+                puts(out, "man: unrecognized option '");
+                putb(out, a);
+                puts(out, "'\nTry 'man --help' for more information.\n");
+            } else {
+                puts(out, "man: invalid option -- '");
+                putc(out, a[1]);
+                puts(out, "'\nTry 'man --help' for more information.\n");
+            }
+            return 1;
+        }
+        if ntopics < MAX_ARGS {
+            topics[ntopics] = a;
+            ntopics += 1;
+        }
+        k += 1;
+    }
+    if ntopics == 0 {
+        puts(out, "man: missing topic\nTry 'man --help' for more information.\n");
+        return 1;
+    }
+    let mut rc = 0;
+    for i in 0..ntopics {
+        if i > 0 {
+            putc(out, b'\n');
+        }
+        if !help_print_topic(topics[i], out) {
+            puts(out, "man: no manual entry for ");
+            putb(out, topics[i]);
+            putc(out, b'\n');
+            rc = 1;
+        }
+    }
+    rc
 }
 
 fn cmd_history(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
@@ -7304,12 +7447,60 @@ fn uname_field(out: &mut dyn Sink, field: &str, first: &mut bool) {
     *first = false;
 }
 
+/// Options of GNU uname 8.32 in longopts order, including the historical
+/// `--sysname` / `--release` aliases that still appear in ambiguity lists.
+const UNAME_LONG_OPTS: &[(&str, u8)] = &[
+    ("all", b'a'),
+    ("kernel-name", b's'),
+    ("sysname", b's'),
+    ("nodename", b'n'),
+    ("kernel-release", b'r'),
+    ("release", b'r'),
+    ("kernel-version", b'v'),
+    ("machine", b'm'),
+    ("processor", b'p'),
+    ("hardware-platform", b'i'),
+    ("operating-system", b'o'),
+    ("help", 0x80),
+    ("version", 0x81),
+];
+
+const UNAME_HELP: &str = r#"Usage: uname [OPTION]...
+Print certain system information.  With no OPTION, same as -s.
+
+  -a, --all                print all information, in the following order,
+                             except omit -p and -i if unknown:
+  -s, --kernel-name        print the kernel name
+  -n, --nodename           print the network node hostname
+  -r, --kernel-release     print the kernel release
+  -v, --kernel-version     print the kernel version
+  -m, --machine            print the machine hardware name
+  -p, --processor          print the processor type (non-portable)
+  -i, --hardware-platform  print the hardware platform (non-portable)
+  -o, --operating-system   print the operating system
+      --help     display this help and exit
+      --version  output version information and exit
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/uname>
+or available locally via: info '(coreutils) uname invocation'
+"#;
+
 /// `uname [-asnrvmpio]`: report the Novus OS identity. The kernel release is
 /// the OS version from VERSION, and machine/processor/hardware-platform are
 /// x86_64 (the only target this userspace is built for).
+///
+/// Option parsing follows GNU coreutils 8.32 getopt_long: long options accept
+/// unique prefixes, ambiguities list every matching long name in longopts
+/// order (aliases included), `--opt=arg` is rejected with a "doesn't allow an
+/// argument" diagnostic, and operands are checked after scanning all options
+/// (GNU permutation), so `uname x --help` still prints help.
 fn cmd_uname(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut bits = 0u16;
     let mut any = false;
+    let mut ops: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nops = 0usize;
     let mut k = 1usize;
     let mut opt_done = false;
     while k < cmd.argc {
@@ -7321,22 +7512,74 @@ fn cmd_uname(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
         }
         if !opt_done && a.len() > 1 && a[0] == b'-' {
             if a.starts_with(b"--") {
-                let bit = match a {
-                    b"--all" => 0x1ff,
-                    b"--kernel-name" => 1,
-                    b"--nodename" => 2,
-                    b"--kernel-release" => 4,
-                    b"--kernel-version" => 8,
-                    b"--machine" => 16,
-                    b"--processor" => 32,
-                    b"--hardware-platform" => 64,
-                    b"--operating-system" => 128,
-                    _ => {
-                        puts(out, "uname: unrecognized option '");
-                        putb(out, a);
-                        puts(out, "'\nTry 'uname --help' for more information.\n");
-                        return 1;
+                let body = &a[2..];
+                let eq = body.iter().position(|&c| c == b'=');
+                let key = match eq { Some(p) => &body[..p], None => body };
+                let mut count = 0usize;
+                let mut found = 0usize;
+                let mut exact = usize::MAX;
+                for (i, (name, _)) in UNAME_LONG_OPTS.iter().enumerate() {
+                    if name.as_bytes() == key {
+                        exact = i;
                     }
+                }
+                if exact != usize::MAX {
+                    count = 1;
+                    found = exact;
+                } else {
+                    for (i, (name, _)) in UNAME_LONG_OPTS.iter().enumerate() {
+                        if name.as_bytes().starts_with(key) {
+                            count += 1;
+                            found = i;
+                        }
+                    }
+                }
+                if count == 0 {
+                    puts(out, "uname: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\nTry 'uname --help' for more information.\n");
+                    return 1;
+                }
+                if count > 1 {
+                    puts(out, "uname: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for (name, _) in UNAME_LONG_OPTS.iter() {
+                        if name.as_bytes().starts_with(key) {
+                            puts(out, " '--");
+                            putb(out, name.as_bytes());
+                            putc(out, b'\'');
+                        }
+                    }
+                    puts(out, "\nTry 'uname --help' for more information.\n");
+                    return 1;
+                }
+                let (cname, cid) = UNAME_LONG_OPTS[found];
+                if eq.is_some() {
+                    puts(out, "uname: option '--");
+                    putb(out, cname.as_bytes());
+                    puts(out, "' doesn't allow an argument\nTry 'uname --help' for more information.\n");
+                    return 1;
+                }
+                if cid == 0x80 {
+                    out.write(UNAME_HELP.as_bytes());
+                    return 0;
+                }
+                if cid == 0x81 {
+                    puts(out, "uname (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                let bit = match cid {
+                    b'a' => 0x1ff,
+                    b's' => 1,
+                    b'n' => 2,
+                    b'r' => 4,
+                    b'v' => 8,
+                    b'm' => 16,
+                    b'p' => 32,
+                    b'i' => 64,
+                    b'o' => 128,
+                    _ => 0,
                 };
                 bits |= bit;
                 any = true;
@@ -7367,8 +7610,15 @@ fn cmd_uname(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
             k += 1;
             continue;
         }
+        if nops < MAX_ARGS {
+            ops[nops] = a;
+            nops += 1;
+        }
+        k += 1;
+    }
+    if nops > 0 {
         puts(out, "uname: extra operand '");
-        putb(out, a);
+        putb(out, ops[0]);
         puts(out, "'\nTry 'uname --help' for more information.\n");
         return 1;
     }
@@ -7388,12 +7638,55 @@ fn cmd_uname(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     0
 }
 
+/// Options of GNU id 8.32 in longopts order.
+const ID_LONG_OPTS: &[(&str, u8)] = &[
+    ("context", b'Z'),
+    ("group", b'g'),
+    ("groups", b'G'),
+    ("name", b'n'),
+    ("real", b'r'),
+    ("user", b'u'),
+    ("zero", b'z'),
+    ("help", 0x80),
+    ("version", 0x81),
+];
+
+const ID_HELP: &str = r#"Usage: id [OPTION]... [USER]...
+Print user and group information for each specified USER,
+or (when USER omitted) for the current user.
+
+  -a             ignore, for compatibility with other versions
+  -Z, --context  print only the security context of the process
+  -g, --group    print only the effective group ID
+  -G, --groups   print all group IDs
+  -n, --name     print a name instead of a number, for -ugG
+  -r, --real     print the real ID instead of the effective ID, with -ugG
+  -u, --user     print only the effective user ID
+  -z, --zero     delimit entries with NUL characters, not whitespace;
+                   not permitted in default format
+      --help     display this help and exit
+      --version  output version information and exit
+
+Without any OPTION, print some useful set of identified information.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Report any translation bugs to <https://translationproject.org/team/>
+Full documentation <https://www.gnu.org/software/coreutils/id>
+or available locally via: info '(coreutils) id invocation'
+"#;
+
 /// `id`: this session has one user ("user", uid/gid 1000), matching whoami
-/// and $USER. Supports -u/-g/-G with -n and rejects combining choices, as
-/// GNU id does.
+/// and $USER. Supports -u/-g/-G with -n/-r/-z, accepts -a for compatibility,
+/// processes every USER operand like GNU id, and aligns option parsing with
+/// GNU coreutils 8.32 (long prefixes, ambiguity lists, --help/--version).
 fn cmd_id(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let mut mode = 0u8; // 0 full line, 1 user, 2 group, 3 groups
     let mut name = false;
+    let mut real = false;
+    let mut zero = false;
+    let mut multi = false;
+    let mut ops: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
+    let mut nops = 0usize;
     let mut k = 1usize;
     let mut opt_done = false;
     while k < cmd.argc {
@@ -7405,38 +7698,92 @@ fn cmd_id(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
         }
         if !opt_done && a.len() > 1 && a[0] == b'-' {
             if a.starts_with(b"--") {
-                match a {
-                    b"--user" => { if mode != 0 && mode != 1 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 1; }
-                    b"--group" => { if mode != 0 && mode != 2 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 2; }
-                    b"--groups" => { if mode != 0 && mode != 3 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; } mode = 3; }
-                    b"--name" => name = true,
-                    b"--real" | b"--effective" => {}
-                    _ => {
-                        puts(out, "id: unrecognized option '");
-                        putb(out, a);
-                        puts(out, "'\nTry 'id --help' for more information.\n");
+                let body = &a[2..];
+                let eq = body.iter().position(|&c| c == b'=');
+                let key = match eq { Some(p) => &body[..p], None => body };
+                let mut count = 0usize;
+                let mut found = 0usize;
+                let mut exact = usize::MAX;
+                for (i, (oname, _)) in ID_LONG_OPTS.iter().enumerate() {
+                    if oname.as_bytes() == key {
+                        exact = i;
+                    }
+                }
+                if exact != usize::MAX {
+                    count = 1;
+                    found = exact;
+                } else {
+                    for (i, (oname, _)) in ID_LONG_OPTS.iter().enumerate() {
+                        if oname.as_bytes().starts_with(key) {
+                            count += 1;
+                            found = i;
+                        }
+                    }
+                }
+                if count == 0 {
+                    puts(out, "id: unrecognized option '");
+                    putb(out, a);
+                    puts(out, "'\nTry 'id --help' for more information.\n");
+                    return 1;
+                }
+                if count > 1 {
+                    puts(out, "id: option '");
+                    putb(out, a);
+                    puts(out, "' is ambiguous; possibilities:");
+                    for (oname, _) in ID_LONG_OPTS.iter() {
+                        if oname.as_bytes().starts_with(key) {
+                            puts(out, " '--");
+                            putb(out, oname.as_bytes());
+                            putc(out, b'\'');
+                        }
+                    }
+                    puts(out, "\nTry 'id --help' for more information.\n");
+                    return 1;
+                }
+                let (cname, cid) = ID_LONG_OPTS[found];
+                if eq.is_some() {
+                    puts(out, "id: option '--");
+                    putb(out, cname.as_bytes());
+                    puts(out, "' doesn't allow an argument\nTry 'id --help' for more information.\n");
+                    return 1;
+                }
+                if cid == 0x80 {
+                    out.write(ID_HELP.as_bytes());
+                    return 0;
+                }
+                if cid == 0x81 {
+                    puts(out, "id (Novus OS nsh) 1.0\n");
+                    return 0;
+                }
+                match cid {
+                    b'Z' => {
+                        puts(out, "id: --context (-Z) works only on an SELinux-enabled kernel\n");
                         return 1;
                     }
+                    b'u' => { if mode != 0 && mode != 1 { multi = true; } else { mode = 1; } }
+                    b'g' => { if mode != 0 && mode != 2 { multi = true; } else { mode = 2; } }
+                    b'G' => { if mode != 0 && mode != 3 { multi = true; } else { mode = 3; } }
+                    b'n' => name = true,
+                    b'r' => real = true,
+                    b'z' => zero = true,
+                    _ => {}
                 }
                 k += 1;
                 continue;
             }
             for &f in &a[1..] {
                 match f {
-                    b'u' => {
-                        if mode != 0 && mode != 1 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
-                        mode = 1;
+                    b'a' => {}
+                    b'Z' => {
+                        puts(out, "id: --context (-Z) works only on an SELinux-enabled kernel\n");
+                        return 1;
                     }
-                    b'g' => {
-                        if mode != 0 && mode != 2 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
-                        mode = 2;
-                    }
-                    b'G' => {
-                        if mode != 0 && mode != 3 { puts(out, "id: cannot print \"only\" of more than one choice\n"); return 1; }
-                        mode = 3;
-                    }
+                    b'u' => { if mode != 0 && mode != 1 { multi = true; } else { mode = 1; } }
+                    b'g' => { if mode != 0 && mode != 2 { multi = true; } else { mode = 2; } }
+                    b'G' => { if mode != 0 && mode != 3 { multi = true; } else { mode = 3; } }
                     b'n' => name = true,
-                    b'r' | b'e' | b'Z' => {}
+                    b'r' => real = true,
+                    b'z' => zero = true,
                     _ => {
                         puts(out, "id: invalid option -- '");
                         putc(out, f);
@@ -7448,22 +7795,52 @@ fn cmd_id(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
             k += 1;
             continue;
         }
-        if a == b"user" {
-            k += 1;
-            continue;
+        if nops < MAX_ARGS {
+            ops[nops] = a;
+            nops += 1;
         }
-        puts(out, "id: '");
-        putb(out, a);
-        puts(out, "': no such user\n");
+        k += 1;
+    }
+    if multi {
+        puts(out, "id: cannot print \"only\" of more than one choice\n");
         return 1;
     }
-    match mode {
-        0 => puts(out, "uid=1000(user) gid=1000(user) groups=1000(user)\n"),
-        1 => puts(out, if name { "user\n" } else { "1000\n" }),
-        2 => puts(out, if name { "user\n" } else { "1000\n" }),
-        _ => puts(out, if name { "user\n" } else { "1000\n" }),
+    if mode == 0 {
+        if name || real {
+            puts(out, "id: cannot print only names or real IDs in default format\n");
+            return 1;
+        }
+        if zero {
+            puts(out, "id: option --zero not permitted in default format\n");
+            return 1;
+        }
     }
-    0
+    let delim = if zero { b'\0' } else { b'\n' };
+    let total = if nops == 0 { 1 } else { nops };
+    let mut rc = 0;
+    for i in 0..total {
+        let operand: &[u8] = if nops == 0 { b"user" } else { ops[i] };
+        if operand != b"user" {
+            puts(out, "id: '");
+            putb(out, operand);
+            puts(out, "': no such user\n");
+            rc = 1;
+            continue;
+        }
+        match mode {
+            0 => puts(out, "uid=1000(user) gid=1000(user) groups=1000(user)\n"),
+            1 | 2 | 3 => {
+                if name {
+                    puts(out, "user");
+                } else {
+                    puts(out, "1000");
+                }
+                putc(out, delim);
+            }
+            _ => {}
+        }
+    }
+    rc
 }
 
 /// Split an absolute path into component slices on '/'.
@@ -13465,6 +13842,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("unset", cmd_unset),
     ("clear", cmd_clear),
     ("help", cmd_help),
+    ("man", cmd_man),
     ("dmesg", cmd_dmesg),
     ("seektest", cmd_seektest),
     ("iotest", cmd_iotest),
