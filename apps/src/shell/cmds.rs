@@ -24,6 +24,7 @@ use super::pathops::{cmd_basename, cmd_dirname};
 use super::rev::cmd_rev;
 use super::awk::cmd_awk;
 use super::bc::cmd_bc;
+use super::dc::cmd_dc;
 use super::cksum::cmd_cksum;
 use super::cmp::cmd_cmp;
 use super::tac::cmd_tac;
@@ -14509,6 +14510,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("kill", cmd_kill),
     ("awk", cmd_awk),
     ("bc", cmd_bc),
+    ("dc", cmd_dc),
     ("grep", cmd_grep),
     ("find", cmd_find),
     ("history", cmd_history),

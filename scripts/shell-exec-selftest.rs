@@ -1472,6 +1472,7 @@ fn main() {
     test_shell_posix_669_whoami_link_kill(&mut h);
     test_shell_posix_670_mktemp_awk(&mut h);
     test_shell_posix_671_expr_bc(&mut h);
+    test_shell_posix_672_xargs_dc(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -8949,7 +8950,8 @@ fn test_shell_posix_505(h: &mut Harness) {
     h.expect("xargs.P2", "printf 'a\\n' | xargs -P2 echo", 1, "xargs: parallel execution (-P N) is not supported\n");
     h.expect("xargs.dashdash", "printf 'a\\n' | xargs -- printf '<%s>\\n'", 0, "<a>\n");
     h.expect("xargs.opt_after_cmd", "printf 'a\\n' | xargs printf '<%s>\\n' --", 0, "<-->\n<a>\n");
-    h.expect("xargs.help", "xargs --help", 0, "usage: xargs [-0rtx] [-a FILE] [-d DELIM] [-E EOF] [-I REPLACE] [-L LINES] [-n ARGS] [-P PROCS] [-s CHARS] [COMMAND [ARG...]]\n");
+    h.expect("xargs.help", "xargs --help | head -1", 0, "Usage: xargs [OPTION]... COMMAND [INITIAL-ARGS]...\n");
+    h.expect("xargs.help.bytes", "xargs --help | wc -c", 0, "3121\n");
     h.expect("xargs.version", "xargs --version", 0, "xargs (Novus OS nsh) 1.0\n");
 
     /* ---- diagnostics ---- */
@@ -23232,6 +23234,254 @@ fn test_shell_posix_671_expr_bc(h: &mut Harness) {
     h.expect("r671.bc.dashdash", "echo '1+9' | bc -- -", 0, "10\n");
     h.expect("r671.bc.redirect", "echo '5-2' | bc > /u671/out; cat /u671/out", 0, "3\n");
     h.expect("r671.bc.subst", "echo $(echo '2+2' | bc)", 0, "4\n");
+
+    h.sh = Shell::new(0);
+}
+
+/// Round 672: xargs GNU findutils 4.8.0 parity for full --help, long option
+/// prefixes/ambiguity/missing/extra arguments, delimiter octal/escape edge
+/// cases, numeric saturation, -l diagnostics, mutual-exclusion warnings,
+/// -E with -0/-d warning, deferred empty --replace/I error, --process-slot-var
+/// and --show-limits; plus the new `dc` reverse-polish calculator builtin.
+fn test_shell_posix_672_xargs_dc(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    sys::vfs::reset();
+
+    /* ---- xargs: GNU 4.8.0 full --help and version handling ---- */
+    h.expect("r672.xargs.help.len", "xargs --help | wc -c", 0, "3121\n");
+    h.expect("r672.xargs.help.first", "xargs --help | head -1", 0,
+        "Usage: xargs [OPTION]... COMMAND [INITIAL-ARGS]...\n");
+    h.expect("r672.xargs.help.last", "xargs --help | tail -1", 0,
+        "you have no web access, by sending email to <bug-findutils@gnu.org>.\n");
+    h.expect("r672.xargs.help.h", "xargs --h | wc -c", 0, "3121\n");
+    h.expect("r672.xargs.help.he", "xargs --he | wc -c", 0, "3121\n");
+    h.expect("r672.xargs.help.hel", "xargs --hel | wc -c", 0, "3121\n");
+    h.expect("r672.xargs.help.extra", "xargs --help foo | wc -c", 0, "3121\n");
+    h.expect("r672.xargs.version.extra", "xargs --version foo", 0, "xargs (Novus OS nsh) 1.0\n");
+    h.expect("r672.xargs.version.prefix", "xargs --vers", 0, "xargs (Novus OS nsh) 1.0\n");
+    h.expect("r672.xargs.version.prefix2", "xargs --versi", 0, "xargs (Novus OS nsh) 1.0\n");
+    h.expect("r672.xargs.ver.ambiguous", "xargs --ver; echo rc=$?", 0,
+        "xargs: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.ve.ambiguous", "xargs --ve; echo rc=$?", 0,
+        "xargs: option '--ve' is ambiguous; possibilities: '--verbose' '--version'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.ve.eq.ambiguous", "xargs --ve=1; echo rc=$?", 0,
+        "xargs: option '--ve=1' is ambiguous; possibilities: '--verbose' '--version'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.n.ambiguous", "xargs --n; echo rc=$?", 0,
+        "xargs: option '--n' is ambiguous; possibilities: '--null' '--no-run-if-empty'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.m.ambiguous", "xargs --m; echo rc=$?", 0,
+        "xargs: option '--m' is ambiguous; possibilities: '--max-lines' '--max-args' '--max-chars' '--max-procs'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.x.unrecognized", "xargs --x; echo rc=$?", 0,
+        "xargs: unrecognized option '--x'\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.help.eq", "xargs --help=1; echo rc=$?", 0,
+        "xargs: option '--help' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.h.eq", "xargs --h=1; echo rc=$?", 0,
+        "xargs: option '--help' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.version.eq", "xargs --version=1; echo rc=$?", 0,
+        "xargs: option '--version' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.verbose.eq", "xargs --verbose=1; echo rc=$?", 0,
+        "xargs: option '--verbose' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.exit.eq", "xargs --exit=1; echo rc=$?", 0,
+        "xargs: option '--exit' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.noempty.eq", "xargs --no-run-if-empty=1; echo rc=$?", 0,
+        "xargs: option '--no-run-if-empty' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.interactive.eq", "xargs --interactive=1; echo rc=$?", 0,
+        "xargs: option '--interactive' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.opentty.eq", "xargs --open-tty=1; echo rc=$?", 0,
+        "xargs: option '--open-tty' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.showlimits.eq", "xargs --show-limits=1; echo rc=$?", 0,
+        "xargs: option '--show-limits' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.null.eq", "xargs --null=1; echo rc=$?", 0,
+        "xargs: option '--null' doesn't allow an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+
+    /* ---- xargs: long option missing arguments and unique prefixes ---- */
+    h.expect("r672.xargs.missing.maxargs", "xargs --max-args; echo rc=$?", 0,
+        "xargs: option '--max-args' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.missing.maxchars", "xargs --max-chars; echo rc=$?", 0,
+        "xargs: option '--max-chars' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.missing.maxprocs", "xargs --max-procs; echo rc=$?", 0,
+        "xargs: option '--max-procs' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.missing.delim", "xargs --delimiter; echo rc=$?", 0,
+        "xargs: option '--delimiter' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.missing.argfile", "xargs --arg-file; echo rc=$?", 0,
+        "xargs: option '--arg-file' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.missing.slotvar", "xargs --process-slot-var; echo rc=$?", 0,
+        "xargs: option '--process-slot-var' requires an argument\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.prefix.maxa", "printf 'a b c\\n' | xargs --max-a=2 echo", 0, "a b\nc\n");
+    h.expect("r672.xargs.prefix.maxl", "printf 'a b\\nc d\\ne f\\n' | xargs --max-l=2 echo", 0, "a b c d\ne f\n");
+    h.expect("r672.xargs.prefix.maxch", "printf 'aaaa bbbb cccc\\n' | xargs --max-ch=15 echo", 0, "aaaa bbbb\ncccc\n");
+    h.expect("r672.xargs.prefix.maxp", "printf 'a b\\n' | xargs --max-p=1 echo", 0, "a b\n");
+    h.expect("r672.xargs.prefix.del", "printf 'a:b' | xargs --del=: echo", 0, "a b\n");
+    h.expect("r672.xargs.prefix.arg", "printf 'a\\n' | xargs --arg=- echo", 0, "a\n");
+    h.expect("r672.xargs.prefix.nu", "printf 'a\\0b\\0' | xargs --nu echo", 0, "a b\n");
+    h.expect("r672.xargs.maxlines.default", "printf 'a b c d\\n' | xargs --max-lines -t echo", 0,
+        "echo a b c d\na b c d\n");
+    h.expect("r672.xargs.l.default", "printf 'a b c d\\n' | xargs -l -t echo", 0,
+        "echo a b c d\na b c d\n");
+
+    /* ---- xargs: delimiter escape decoding GNU edge cases ---- */
+    h.expect("r672.xargs.delim.oct4", "printf 'xSy' | xargs -d '\\0123' printf '<%s>\\n'", 0, "<x>\n<y>\n");
+    h.expect("r672.xargs.delim.octlead0", "printf 'xSy' | xargs -d '\\00123' printf '<%s>\\n'", 0, "<x>\n<y>\n");
+    h.expect("r672.xargs.delim.octnl", "printf 'a\\nb\\n' | xargs -d '\\012' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.octspace", "printf 'a b' | xargs -d '\\040' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.octshort", "printf 'a b' | xargs -d '\\40' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.octX", "printf 'aXb' | xargs -d '\\130' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.trail.tab", "printf 'a\\tb' | xargs -d '\\tx' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.trail.n", "printf 'a\\nb' | xargs -d '\\nfoo' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.lone.backslash", "printf 'a\\\\b' | xargs -d '\\' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.bs.trail", "printf 'a\\\\b' | xargs -d '\\\\xyz' echo", 0, "a b\n");
+    h.expect("r672.xargs.delim.over5", "xargs -d '\\01234' echo; echo rc=$?", 0,
+        "xargs: Invalid escape sequence \\01234 in input delimiter specification; character values must not exceed 377.\nrc=1\n");
+    h.expect("r672.xargs.delim.8", "xargs -d '\\8' echo; echo rc=$?", 0,
+        "xargs: Invalid escape sequence \\8 in input delimiter specification; trailing characters 8 not recognised.\nrc=1\n");
+    h.expect("r672.xargs.delim.qx", "xargs -d '\\qx' echo; echo rc=$?", 0,
+        "xargs: Invalid escape sequence \\qx in input delimiter specification.\nrc=1\n");
+
+    /* ---- xargs: numeric saturation and -l diagnostics ---- */
+    h.expect("r672.xargs.n.saturate", "printf 'a b\\n' | xargs -n 999999999999999999999 echo", 0, "a b\n");
+    h.expect("r672.xargs.L.saturate", "printf 'a b\\n' | xargs -L 999999999999999999999 echo", 0, "a b\n");
+    h.expect("r672.xargs.n.saturate2", "printf 'a b\\n' | xargs -n 18446744073709551616 echo", 0, "a b\n");
+    h.expect("r672.xargs.l.zero", "xargs -l0 echo; echo rc=$?", 0,
+        "xargs: value 0 for -l option should be >= 1\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.l.bad", "xargs -lx echo; echo rc=$?", 0,
+        "xargs: invalid number \"x\" for -l option\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.maxlines.zero", "xargs --max-lines=0 echo; echo rc=$?", 0,
+        "xargs: value 0 for -l option should be >= 1\nTry 'xargs --help' for more information.\nrc=1\n");
+    h.expect("r672.xargs.maxlines.bad", "xargs --max-lines=x echo; echo rc=$?", 0,
+        "xargs: invalid number \"x\" for -l option\nTry 'xargs --help' for more information.\nrc=1\n");
+
+    /* ---- xargs: mutual-exclusion warnings distinguish -L vs -l/--max-lines -- */
+    h.expect("r672.xargs.warn.nl", "printf 'a b c d\\n' | xargs -n2 -l -t echo", 0,
+        "xargs: warning: options --max-args and --max-lines/-l are mutually exclusive, ignoring previous --max-args value\necho a b c d\na b c d\n");
+    h.expect("r672.xargs.warn.nmaxl", "printf 'a b c d\\n' | xargs -n2 --max-lines=1 -t echo", 0,
+        "xargs: warning: options --max-args and --max-lines/-l are mutually exclusive, ignoring previous --max-args value\necho a b c d\na b c d\n");
+    h.expect("r672.xargs.warn.maxln", "printf 'a b c d\\n' | xargs --max-lines -n2 -t echo", 0,
+        "xargs: warning: options --max-lines and --max-args/-n are mutually exclusive, ignoring previous --max-lines value\necho a b\na b\necho c d\nc d\n");
+
+    /* ---- xargs: -E warning only with active EOF string and -0/-d ---- */
+    h.expect("r672.xargs.E.warn0", "printf 'a' | xargs -E END -0 echo; echo rc=$?", 0,
+        "xargs: warning: the -E option has no effect if -0 or -d is used.\n\na\nrc=0\n");
+    h.expect("r672.xargs.E.warnd", "printf 'a,b' | xargs -E END -d , echo; echo rc=$?", 0,
+        "xargs: warning: the -E option has no effect if -0 or -d is used.\n\na b\nrc=0\n");
+    h.expect("r672.xargs.E.warnlong", "printf 'a' | xargs --eof=END -0 echo; echo rc=$?", 0,
+        "xargs: warning: the -E option has no effect if -0 or -d is used.\n\na\nrc=0\n");
+    h.expect("r672.xargs.E.empty0", "printf 'a' | xargs -E '' -0 echo; echo rc=$?", 0, "a\nrc=0\n");
+    h.expect("r672.xargs.e.none0", "printf 'a' | xargs -e -0 echo; echo rc=$?", 0, "a\nrc=0\n");
+
+    /* ---- xargs: empty --replace/-I deferred until a command is built ---- */
+    h.expect("r672.xargs.replace.empty.input0", "printf '' | xargs --replace= echo; echo rc=$?", 0, "rc=0\n");
+    h.expect("r672.xargs.I.empty.input0", "printf '' | xargs -I '' echo; echo rc=$?", 0, "rc=0\n");
+    h.expect("r672.xargs.replace.empty.bare", "printf 'a\\nb\\n' | xargs --replace= echo; echo rc=$?", 0,
+        "\n\nrc=0\n");
+    h.expect("r672.xargs.I.empty.bare", "printf 'a\\n' | xargs -I '' echo; echo rc=$?", 0,
+        "\nrc=0\n");
+    h.expect("r672.xargs.replace.empty.input1", "printf 'a\\n' | xargs --replace= echo X; echo rc=$?", 0,
+        "xargs: command too long\nrc=1\n");
+    h.expect("r672.xargs.I.empty.input1", "printf 'a\\n' | xargs -I '' echo X; echo rc=$?", 0,
+        "xargs: command too long\nrc=1\n");
+
+    /* ---- xargs: --process-slot-var and --show-limits ---- */
+    h.expect("r672.xargs.slotvar.value", "printf 'x\\n' | xargs --process-slot-var=SLOT -I@ eval 'echo $SLOT' @", 0,
+        "0 x\n");
+    h.expect("r672.xargs.slotvar.restore", "SLOT=old; printf 'x\\n' | xargs --process-slot-var=SLOT -I@ eval 'echo $SLOT' @; echo after=$SLOT", 0,
+        "0 x\nafter=old\n");
+    h.expect("r672.xargs.slotvar.unset.restore", "unset SLOT; printf 'x\\n' | xargs --process-slot-var=SLOT -I@ eval 'echo $SLOT' @; echo after=$SLOT", 0,
+        "0 x\nafter=\n");
+    h.expect("r672.xargs.slotvar.empty", "printf '' | xargs --process-slot-var= echo; echo rc=$?", 0,
+        "xargs: failed to unset environment variable : Invalid argument\nrc=1\n");
+    h.expect("r672.xargs.showlimits.len", "printf '' | xargs --show-limits echo | wc -c", 0, "355\n");
+    h.expect("r672.xargs.showlimits.text", "printf '' | xargs --show-limits echo | head -2", 0,
+        "Your environment variables take up 0 bytes\nPOSIX upper limit on argument length (this system): 2097152\n");
+    h.expect("r672.xargs.showlimits.tail", "printf '' | xargs --show-limits -r echo | tail -1", 0,
+        "Maximum parallelism (--max-procs must be no greater): 2147483647\n");
+
+    /* ---- dc: new builtin registration and options ---- */
+    h.expect("r672.dc.which", "which dc", 0, "dc is a shell builtin\n");
+    h.expect("r672.dc.type", "type dc", 0, "dc is a shell builtin\n");
+    h.expect("r672.dc.help", "dc --help | head -1", 0, "Usage: dc [OPTION]... [FILE]...\n");
+    h.expect("r672.dc.help.short", "dc -h | head -1", 0, "Usage: dc [OPTION]... [FILE]...\n");
+    h.expect("r672.dc.help.topic", "help dc | head -1", 0, "Usage: dc [OPTION]... [FILE]...\n");
+    h.expect("r672.dc.help.last", "dc --help | tail -1", 0, "  q             quit\n");
+    h.expect("r672.dc.version", "dc --version", 0, "dc (Novus OS nsh) 1.0\n");
+    h.expect("r672.dc.version.short", "dc -V", 0, "dc (Novus OS nsh) 1.0\n");
+    h.expect("r672.dc.version.short2", "dc -v", 0, "dc (Novus OS nsh) 1.0\n");
+    h.expect("r672.dc.badopt", "dc -Q; echo rc=$?", 0,
+        "dc: invalid option -- 'Q'\nTry 'dc --help' for more information.\nrc=1\n");
+    h.expect("r672.dc.badlong", "dc --bogus; echo rc=$?", 0,
+        "dc: unrecognized option '--bogus'\nTry 'dc --help' for more information.\nrc=1\n");
+    h.expect("r672.dc.missing.e", "dc -e; echo rc=$?", 0,
+        "dc: option requires an argument -- 'e'\nTry 'dc --help' for more information.\nrc=1\n");
+    h.expect("r672.dc.missing.f", "dc -f; echo rc=$?", 0,
+        "dc: option requires an argument -- 'f'\nTry 'dc --help' for more information.\nrc=1\n");
+    h.expect("r672.dc.missing.long.e", "dc --expression; echo rc=$?", 0,
+        "dc: option '--expression' requires an argument\nTry 'dc --help' for more information.\nrc=1\n");
+    h.expect("r672.dc.missing.long.f", "dc --file; echo rc=$?", 0,
+        "dc: option '--file' requires an argument\nTry 'dc --help' for more information.\nrc=1\n");
+
+    /* ---- dc: arithmetic, stack, scale, registers, comments ---- */
+    h.expect("r672.dc.add", "dc -e '2 3 + p'", 0, "5\n");
+    h.expect("r672.dc.rpn", "printf '2 3 4 * + p\\n' | dc", 0, "14\n");
+    h.expect("r672.dc.neg", "dc -e '_5 2 + p'", 0, "-3\n");
+    h.expect("r672.dc.sub", "dc -e '10 3 - p'", 0, "7\n");
+    h.expect("r672.dc.mulneg", "dc -e '1 _2 * p'", 0, "-2\n");
+    h.expect("r672.dc.muldec", "dc -e '2k 1.5 1.5 * p'", 0, "2.25\n");
+    h.expect("r672.dc.div.default", "dc -e '1 3 / p'", 0, "0\n");
+    h.expect("r672.dc.div.scale2", "dc -e '2k 1 3 / p'", 0, ".33\n");
+    h.expect("r672.dc.div.scale3", "dc -e '3k 1 3 / p'", 0, ".333\n");
+    h.expect("r672.dc.div.scale3b", "dc -e '3k 1 8 / p'", 0, ".125\n");
+    h.expect("r672.dc.div.trailing", "dc -e '4k 1 2 / p'", 0, ".5000\n");
+    h.expect("r672.dc.rem", "dc -e '17 5 % p'", 0, "2\n");
+    h.expect("r672.dc.pow", "dc -e '2 10 ^ p'", 0, "1024\n");
+    h.expect("r672.dc.scale.K", "dc -e '2k 1 3 / K p'", 0, "2\n");
+    h.expect("r672.dc.negfrac", "dc -e '_0.5 p'", 0, "-.5\n");
+    h.expect("r672.dc.frac.trunc", "dc -e '0.123456789012345 p'", 0, ".123456789012\n");
+    h.expect("r672.dc.p.nopop", "dc -e '1 2 3 p f'", 0, "3\n3\n2\n1\n");
+    h.expect("r672.dc.n.pop", "dc -e '5 n'; echo X", 0, "5X\n");
+    h.expect("r672.dc.multi.p", "dc -e '1 2 + p 9 p'", 0, "3\n9\n");
+    h.expect("r672.dc.op.after.print", "dc -e 'z p'", 0, "0\n");
+    h.expect("r672.dc.f.empty", "dc -e 'f'; echo rc=$?", 0, "rc=0\n");
+    h.expect("r672.dc.r", "dc -e '1 2 r p'", 0, "1\n");
+    h.expect("r672.dc.d", "dc -e '5 d * p'", 0, "25\n");
+    h.expect("r672.dc.z.clear", "dc -e 'c z p'", 0, "0\n");
+    h.expect("r672.dc.reg", "dc -e '42 sa la p'", 0, "42\n");
+    h.expect("r672.dc.reg.default", "dc -e 'lb p'", 0, "0\n");
+    h.expect("r672.dc.reg.multi", "dc -e '42 sa 7 sb la lb + p'", 0, "49\n");
+    h.expect("r672.dc.reg.overwrite", "dc -e '1 sa 2 sa la p'", 0, "2\n");
+    h.expect("r672.dc.comment", "printf '1 2 + # comment\\n p\\n' | dc", 0, "3\n");
+    h.expect("r672.dc.quit", "dc -e 'q 1 2 + p'; echo rc=$?", 0, "rc=0\n");
+    h.expect("r672.dc.multi.e", "dc -e '2 3 +' -e 'p'", 0, "5\n");
+    h.expect("r672.dc.multi.e.reg", "dc -e '1 sa' -e 'la p'", 0, "1\n");
+    h.expect("r672.dc.subst", "echo $(dc -e '2 2 * p')", 0, "4\n");
+
+    /* ---- dc: errors ---- */
+    h.expect("r672.dc.err.empty.p", "dc -e 'p'; echo rc=$?", 0, "dc: stack empty\nrc=1\n");
+    h.expect("r672.dc.err.empty.add", "dc -e '1 + p'; echo rc=$?", 0, "dc: stack empty\nrc=1\n");
+    h.expect("r672.dc.err.div0", "dc -e '1 0 / p'; echo rc=$?", 0, "dc: divide by zero\nrc=1\n");
+    h.expect("r672.dc.err.rem0", "dc -e '1 0 % p'; echo rc=$?", 0, "dc: divide by zero\nrc=1\n");
+    h.expect("r672.dc.err.invalid", "dc -e '@'; echo rc=$?", 0, "dc: invalid command\nrc=1\n");
+    h.expect("r672.dc.err.strings", "dc -e '[abc]'; echo rc=$?", 0, "dc: strings are not supported\nrc=1\n");
+    h.expect("r672.dc.err.reg", "dc -e 's'; echo rc=$?", 0, "dc: invalid register\nrc=1\n");
+    h.expect("r672.dc.err.scale.high", "dc -e '13 k'; echo rc=$?", 0, "dc: scale must be integer 0..12\nrc=1\n");
+    h.expect("r672.dc.err.scale.frac", "dc -e '1.5 k'; echo rc=$?", 0, "dc: scale must be integer 0..12\nrc=1\n");
+    h.expect("r672.dc.err.scale.neg", "dc -e '_1 k'; echo rc=$?", 0, "dc: scale must be integer 0..12\nrc=1\n");
+    h.expect("r672.dc.err.scale.empty", "dc -e 'k'; echo rc=$?", 0, "dc: stack empty\nrc=1\n");
+    h.expect("r672.dc.err.exp", "dc -e '2 101 ^ p'; echo rc=$?", 0, "dc: exponent must be integer 0..100\nrc=1\n");
+    h.expect("r672.dc.err.overflow.add", "dc -e '170141183460469231731687303715884105727 1 + p'; echo rc=$?", 0,
+        "dc: numeric overflow\nrc=1\n");
+    h.expect("r672.dc.err.overflow.num", "dc -e '9999999999999999999999999999999999999999 p'; echo rc=$?", 0,
+        "dc: numeric overflow\nrc=1\n");
+
+    /* ---- dc: files, multiple inputs, redirection ---- */
+    h.expect("r672.dc.file.setup", "mkdir -p /u672; printf '3 4 + p\\n' > /u672/a.dc; printf '5 sa\\n' > /u672/s.dc; printf 'la p\\n' > /u672/l.dc; echo ok", 0, "ok\n");
+    h.expect("r672.dc.file", "dc /u672/a.dc", 0, "7\n");
+    h.expect("r672.dc.file.opt", "dc -f /u672/a.dc", 0, "7\n");
+    h.expect("r672.dc.file.long", "dc --file=/u672/a.dc", 0, "7\n");
+    h.expect("r672.dc.file.multi", "dc /u672/s.dc /u672/l.dc", 0, "5\n");
+    h.expect("r672.dc.file.missing", "dc /nope672; echo rc=$?", 0,
+        "dc: can't open file /nope672 (No such file or directory)\nrc=1\n");
+    h.expect("r672.dc.dash.stdin", "printf '1 2 + p\\n' | dc -", 0, "3\n");
+    h.expect("r672.dc.dashdash", "printf '1 1 + p\\n' | dc -- -", 0, "2\n");
+    h.expect("r672.dc.redirect", "dc -e '1 2 + p' > /u672/out; cat /u672/out", 0, "3\n");
+    h.expect("r672.dc.long.expr", "dc --expression='6 7 * p'", 0, "42\n");
 
     h.sh = Shell::new(0);
 }

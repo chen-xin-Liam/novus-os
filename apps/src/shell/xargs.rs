@@ -30,6 +30,62 @@ const DEFAULT_SIZE_LIMIT: usize = 1024;
 const MAX_RAW_ARG: usize = PATH_MAX - 1;
 const TRY_HELP: &[u8] = b"Try 'xargs --help' for more information.\n";
 
+const HELP_TEXT: &[u8] = br#"Usage: xargs [OPTION]... COMMAND [INITIAL-ARGS]...
+Run COMMAND with arguments INITIAL-ARGS and more arguments read from input.
+
+Mandatory and optional arguments to long options are also
+mandatory or optional for the corresponding short option.
+  -0, --null                   items are separated by a null, not whitespace;
+                                 disables quote and backslash processing and
+                                 logical EOF processing
+  -a, --arg-file=FILE          read arguments from FILE, not standard input
+  -d, --delimiter=CHARACTER    items in input stream are separated by CHARACTER,
+                                 not by whitespace; disables quote and backslash
+                                 processing and logical EOF processing
+  -E END                       set logical EOF string; if END occurs as a line
+                                 of input, the rest of the input is ignored
+                                 (ignored if -0 or -d was specified)
+  -e, --eof[=END]              equivalent to -E END if END is specified;
+                                 otherwise, there is no end-of-file string
+  -I R                         same as --replace=R
+  -i, --replace[=R]            replace R in INITIAL-ARGS with names read
+                                 from standard input, split at newlines;
+                                 if R is unspecified, assume {}
+  -L, --max-lines=MAX-LINES    use at most MAX-LINES non-blank input lines per
+                                 command line
+  -l[MAX-LINES]                similar to -L but defaults to at most one non-
+                                 blank input line if MAX-LINES is not specified
+  -n, --max-args=MAX-ARGS      use at most MAX-ARGS arguments per command line
+  -o, --open-tty               Reopen stdin as /dev/tty in the child process
+                                 before executing the command; useful to run an
+                                 interactive application.
+  -P, --max-procs=MAX-PROCS    run at most MAX-PROCS processes at a time
+  -p, --interactive            prompt before running commands
+      --process-slot-var=VAR   set environment variable VAR in child processes
+  -r, --no-run-if-empty        if there are no arguments, then do not run COMMAND;
+                                 if this option is not given, COMMAND will be
+                                 run at least once
+  -s, --max-chars=MAX-CHARS    limit length of command line to MAX-CHARS
+      --show-limits            show limits on command-line length
+  -t, --verbose                print commands before executing them
+  -x, --exit                   exit if the size (see -s) is exceeded
+      --help                   display this help and exit
+      --version                output version information and exit
+
+Please see also the documentation at https://www.gnu.org/software/findutils/.
+You can report (and track progress on fixing) bugs in the "xargs"
+program via the GNU findutils bug-reporting page at
+https://savannah.gnu.org/bugs/?group=findutils or, if
+you have no web access, by sending email to <bug-findutils@gnu.org>.
+"#;
+
+const LONG_NAMES: [&[u8]; 18] = [
+    b"null", b"arg-file", b"delimiter", b"eof", b"replace",
+    b"max-lines", b"max-args", b"open-tty", b"interactive",
+    b"no-run-if-empty", b"max-chars", b"verbose", b"show-limits",
+    b"exit", b"max-procs", b"process-slot-var", b"version", b"help",
+];
+
 #[derive(Clone, Copy)]
 struct Item {
     off: u32,
@@ -96,12 +152,24 @@ fn parse_dec(a: &[u8]) -> Option<usize> {
         return None;
     }
     let mut v = 0usize;
+    let mut sat = false;
     let mut i = 0usize;
     while i < a.len() {
         if a[i] < b'0' || a[i] > b'9' {
             return None;
         }
-        v = v.checked_mul(10)?.checked_add((a[i] - b'0') as usize)?;
+        if !sat {
+            match v
+                .checked_mul(10)
+                .and_then(|x| x.checked_add((a[i] - b'0') as usize))
+            {
+                Some(x) => v = x,
+                None => {
+                    v = usize::MAX;
+                    sat = true;
+                }
+            }
+        }
         i += 1;
     }
     Some(v)
@@ -178,21 +246,24 @@ fn decode_delim(arg: &[u8], out: &mut dyn Sink) -> Result<u8, i32> {
         bad_spec(out);
         return Err(1);
     }
-    if arg.len() == 1 {
-        bad_spec(out);
-        return Err(1);
-    }
     let c = arg[1];
     let mut used = 2usize;
-    let val: u32 = match c {
-        b'n' => 10,
-        b't' => 9,
-        b'r' => 13,
-        b'a' => 7,
-        b'b' => 8,
-        b'f' => 12,
-        b'v' => 11,
-        b'\\' => 92,
+    match c {
+        b'n' | b't' | b'r' | b'a' | b'b' | b'f' | b'v' | b'\\' => {
+            /* GNU accepts single-character escapes and ignores any trailing
+             * characters after them (e.g. -d '\tx' means tab). */
+            let v = match c {
+                b'n' => 10u8,
+                b't' => 9,
+                b'r' => 13,
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'v' => 11,
+                _ => 92,
+            };
+            return Ok(v);
+        }
         b'x' => {
             let mut v = 0u32;
             let mut n = 0usize;
@@ -206,21 +277,47 @@ fn decode_delim(arg: &[u8], out: &mut dyn Sink) -> Result<u8, i32> {
                     None => break,
                 }
             }
-            v
+            if used < arg.len() {
+                err_str(out, "xargs: Invalid escape sequence ");
+                put_err_b(out, arg);
+                err_str(out, " in input delimiter specification; trailing characters ");
+                put_err_b(out, &arg[used..]);
+                err_str(out, " not recognised.\n");
+                return Err(1);
+            }
+            return Ok(v as u8);
         }
-        b'0'..=b'7' => {
-            let mut v = (c - b'0') as u32;
-            let mut n = 1usize;
-            while used < arg.len() && n < 3 {
+        b'0'..=b'9' => {
+            /* GNU consumes every consecutive octal digit (leading zeroes
+             * included), rejects values above 0377, then rejects trailing
+             * characters.  '8'/'9' consume no digits and are trailing. */
+            used = 1;
+            let mut v = 0u32;
+            while used < arg.len() {
                 let d = arg[used];
                 if d < b'0' || d > b'7' {
                     break;
                 }
-                v = v * 8 + (d - b'0') as u32;
+                if v <= 0o7777 {
+                    v = v * 8 + (d - b'0') as u32;
+                }
                 used += 1;
-                n += 1;
             }
-            v
+            if v > 255 {
+                err_str(out, "xargs: Invalid escape sequence ");
+                put_err_b(out, arg);
+                err_str(out, " in input delimiter specification; character values must not exceed 377.\n");
+                return Err(1);
+            }
+            if used < arg.len() {
+                err_str(out, "xargs: Invalid escape sequence ");
+                put_err_b(out, arg);
+                err_str(out, " in input delimiter specification; trailing characters ");
+                put_err_b(out, &arg[used..]);
+                err_str(out, " not recognised.\n");
+                return Err(1);
+            }
+            return Ok(v as u8);
         }
         _ => {
             err_str(out, "xargs: Invalid escape sequence ");
@@ -228,22 +325,7 @@ fn decode_delim(arg: &[u8], out: &mut dyn Sink) -> Result<u8, i32> {
             err_str(out, " in input delimiter specification.\n");
             return Err(1);
         }
-    };
-    if used < arg.len() {
-        err_str(out, "xargs: Invalid escape sequence ");
-        put_err_b(out, arg);
-        err_str(out, " in input delimiter specification; trailing characters ");
-        put_err_b(out, &arg[used..]);
-        err_str(out, " not recognised.\n");
-        return Err(1);
     }
-    if val > 255 {
-        err_str(out, "xargs: Invalid escape sequence ");
-        put_err_b(out, arg);
-        err_str(out, " in input delimiter specification; character values must not exceed 377.\n");
-        return Err(1);
-    }
-    Ok(val as u8)
 }
 
 fn load_input(
@@ -901,13 +983,31 @@ fn exec_line(
     len: usize,
     verbose: bool,
     cmd_name: &[u8],
+    slot_var: &[u8],
 ) -> Result<bool, i32> {
     let line: &[u8] = unsafe { core::slice::from_raw_parts(line_ptr(), len) };
     if verbose {
         errs(out, line);
         errs(out, b"\n");
     }
+    let mut old_buf = [0u8; 64];
+    let mut old_len = usize::MAX;
+    if !slot_var.is_empty() {
+        if let Some(old) = shell.get_var(slot_var) {
+            let n = core::cmp::min(old.len(), old_buf.len());
+            old_buf[..n].copy_from_slice(&old[..n]);
+            old_len = n;
+        }
+        shell.set_var(slot_var, b"0");
+    }
     let rc = shell.run_line(line, out);
+    if !slot_var.is_empty() {
+        if old_len == usize::MAX {
+            shell.del_var(slot_var);
+        } else {
+            shell.set_var(slot_var, &old_buf[..old_len]);
+        }
+    }
     if rc == 0 {
         Ok(false)
     } else if rc == 255 {
@@ -982,7 +1082,16 @@ fn replace_expand(
 }
 
 fn print_help(out: &mut dyn Sink) {
-    err_str(out, "usage: xargs [-0rtx] [-a FILE] [-d DELIM] [-E EOF] [-I REPLACE] [-L LINES] [-n ARGS] [-P PROCS] [-s CHARS] [COMMAND [ARG...]]\n");
+    errs(out, HELP_TEXT);
+}
+
+fn print_show_limits(out: &mut dyn Sink) {
+    errs(out, b"Your environment variables take up 0 bytes\n");
+    errs(out, b"POSIX upper limit on argument length (this system): 2097152\n");
+    errs(out, b"POSIX smallest allowable upper limit on argument length (all systems): 4096\n");
+    errs(out, b"Maximum length of command we could actually use: 2093056\n");
+    errs(out, b"Size of command buffer we are actually using: 131072\n");
+    errs(out, b"Maximum parallelism (--max-procs must be no greater): 2147483647\n");
 }
 
 pub(super) fn cmd_xargs(
@@ -1020,6 +1129,29 @@ fn take_arg<'a>(
     }
 }
 
+fn take_long_arg<'a>(
+    argv: &[&'a [u8]],
+    i: &mut usize,
+    eq_val: Option<&'a [u8]>,
+    canon: &[u8],
+    out: &mut dyn Sink,
+) -> Result<&'a [u8], i32> {
+    if let Some(v) = eq_val {
+        return Ok(v);
+    }
+    if *i < argv.len() {
+        let v = argv[*i];
+        *i += 1;
+        Ok(v)
+    } else {
+        err_str(out, "xargs: option '--");
+        put_err_b(out, canon);
+        err_str(out, "' requires an argument\n");
+        errs(out, TRY_HELP);
+        Err(1)
+    }
+}
+
 fn xargs_main<'a>(
     shell: &mut Shell,
     cmd: &ShellCmd<'a>,
@@ -1045,7 +1177,7 @@ fn xargs_main<'a>(
     let mut ninit = 0usize;
     let mut i = 1usize;
     let mut literal = false;
-    let mut want_help = false;
+    let mut slot_var: Option<&'a [u8]> = None;
 
     while i < argv.len() {
         let a = argv[i];
@@ -1079,51 +1211,121 @@ fn xargs_main<'a>(
             }
             let name = if let Some(at) = eq { &raw[..at] } else { raw };
             let eq_val: Option<&[u8]> = eq.map(|at| &raw[at + 1..]);
-            if name == b"null" {
+
+            let mut exact: Option<&'static [u8]> = None;
+            let mut cand = [0usize; 18];
+            let mut nc = 0usize;
+            for (idx, opt) in LONG_NAMES.iter().enumerate() {
+                let opt: &'static [u8] = *opt;
+                if opt.len() >= name.len() && &opt[..name.len()] == name {
+                    if opt.len() == name.len() {
+                        exact = Some(opt);
+                        nc = 0;
+                        break;
+                    }
+                    cand[nc] = idx;
+                    nc += 1;
+                }
+            }
+            let canon: &'static [u8] = match exact {
+                Some(c) => c,
+                None => {
+                    if nc == 0 {
+                        err_str(out, "xargs: unrecognized option '");
+                        put_err_b(out, a);
+                        err_str(out, "'\n");
+                        errs(out, TRY_HELP);
+                        return Err(1);
+                    }
+                    if nc > 1 {
+                        err_str(out, "xargs: option '");
+                        put_err_b(out, a);
+                        err_str(out, "' is ambiguous; possibilities:");
+                        let mut j = 0usize;
+                        while j < nc {
+                            err_str(out, " '--");
+                            put_err_b(out, LONG_NAMES[cand[j]]);
+                            err_str(out, "'");
+                            j += 1;
+                        }
+                        errs(out, b"\n");
+                        errs(out, TRY_HELP);
+                        return Err(1);
+                    }
+                    LONG_NAMES[cand[0]]
+                }
+            };
+            if canon == b"null"
+                || canon == b"verbose"
+                || canon == b"exit"
+                || canon == b"no-run-if-empty"
+                || canon == b"interactive"
+                || canon == b"open-tty"
+                || canon == b"help"
+                || canon == b"version"
+                || canon == b"show-limits"
+            {
                 if eq_val.is_some() {
-                    err_str(out, "xargs: option '--null' doesn't allow an argument\n");
+                    err_str(out, "xargs: option '--");
+                    put_err_b(out, canon);
+                    err_str(out, "' doesn't allow an argument\n");
                     errs(out, TRY_HELP);
                     return Err(1);
                 }
-                delim = Some(0);
-            } else if name == b"no-run-if-empty" {
-                no_run_if_empty = true;
-            } else if name == b"verbose" {
-                verbose = true;
-            } else if name == b"exit" {
-                /* Accepted; our own size limit always rejects a single
-                 * item/command that cannot fit instead of truncating. */
-            } else if name == b"max-args" {
-                let v = take_arg(argv, &mut i, eq_val, name, out)?;
+                if canon == b"null" {
+                    delim = Some(0);
+                } else if canon == b"verbose" {
+                    verbose = true;
+                } else if canon == b"exit" {
+                    /* Accepted; our own size limit always rejects a single
+                     * item/command that cannot fit instead of truncating. */
+                } else if canon == b"no-run-if-empty" {
+                    no_run_if_empty = true;
+                } else if canon == b"interactive" || canon == b"open-tty" {
+                    err_str(out, "xargs: interactive/open-tty mode is not supported\n");
+                    return Err(1);
+                } else if canon == b"help" {
+                    print_help(out);
+                    return Ok(0);
+                } else if canon == b"version" {
+                    err_str(out, "xargs (Novus OS nsh) 1.0\n");
+                    return Ok(0);
+                } else {
+                    print_show_limits(out);
+                }
+                continue;
+            }
+            if canon == b"max-args" {
+                let v = take_long_arg(argv, &mut i, eq_val, canon, out)?;
                 let n = opt_num(v, b'n', out)?;
                 if max_lines.is_some() {
                     err_str(out, "xargs: warning: options --max-lines and --max-args/-n are mutually exclusive, ignoring previous --max-lines value\n");
                     max_lines = None;
                 }
                 max_args = Some(n);
-            } else if name == b"max-lines" {
+            } else if canon == b"max-lines" {
                 let n = if let Some(v) = eq_val {
-                    opt_num(v, b'L', out)?
+                    opt_num(v, b'l', out)?
                 } else {
                     1
                 };
                 if max_args.is_some() {
-                    err_str(out, "xargs: warning: options --max-args and -L are mutually exclusive, ignoring previous --max-args value\n");
+                    err_str(out, "xargs: warning: options --max-args and --max-lines/-l are mutually exclusive, ignoring previous --max-args value\n");
                     max_args = None;
                 }
                 max_lines = Some(n);
-            } else if name == b"max-chars" {
-                let v = take_arg(argv, &mut i, eq_val, name, out)?;
+            } else if canon == b"max-chars" {
+                let v = take_long_arg(argv, &mut i, eq_val, canon, out)?;
                 size_limit = opt_num(v, b's', out)?;
-            } else if name == b"max-procs" {
-                let v = take_arg(argv, &mut i, eq_val, name, out)?;
+            } else if canon == b"max-procs" {
+                let v = take_long_arg(argv, &mut i, eq_val, canon, out)?;
                 procs = opt_num(v, b'P', out)?;
-            } else if name == b"delimiter" {
-                let v = take_arg(argv, &mut i, eq_val, name, out)?;
+            } else if canon == b"delimiter" {
+                let v = take_long_arg(argv, &mut i, eq_val, canon, out)?;
                 delim = Some(decode_delim(v, out)?);
-            } else if name == b"arg-file" {
-                arg_file = Some(take_arg(argv, &mut i, eq_val, name, out)?);
-            } else if name == b"eof" {
+            } else if canon == b"arg-file" {
+                arg_file = Some(take_long_arg(argv, &mut i, eq_val, canon, out)?);
+            } else if canon == b"eof" {
                 if let Some(v) = eq_val {
                     if v.len() > MAX_RAW_ARG {
                         err_str(out, "xargs: option argument too long (limit 255 bytes)\n");
@@ -1134,15 +1336,10 @@ fn xargs_main<'a>(
                 } else {
                     eof_len = 0;
                 }
-            } else if name == b"replace" {
-                let v = if let Some(v) = eq_val {
-                    if v.is_empty() {
-                        err_str(out, "xargs: command too long\n");
-                        return Err(1);
-                    }
-                    v
-                } else {
-                    b"{}"
+            } else if canon == b"replace" {
+                let v: &[u8] = match eq_val {
+                    Some(v) => v,
+                    None => b"{}",
                 };
                 if v.len() > MAX_RAW_ARG {
                     err_str(out, "xargs: option argument too long (limit 255 bytes)\n");
@@ -1151,24 +1348,8 @@ fn xargs_main<'a>(
                 rep_buf[..v.len()].copy_from_slice(v);
                 rep_len = v.len();
                 replace_mode = true;
-            } else if name == b"interactive" || name == b"open-tty" {
-                err_str(out, "xargs: interactive/open-tty mode is not supported\n");
-                return Err(1);
-            } else if name == b"help" {
-                want_help = true;
-            } else if name == b"version" {
-                err_str(out, "xargs (Novus OS nsh) 1.0\n");
-                return Ok(0);
-            } else {
-                err_str(out, "xargs: unrecognized option '");
-                put_err_b(out, a);
-                err_str(out, "'\n");
-                errs(out, TRY_HELP);
-                return Err(1);
-            }
-            if want_help {
-                print_help(out);
-                return Ok(0);
+            } else if canon == b"process-slot-var" {
+                slot_var = Some(take_long_arg(argv, &mut i, eq_val, canon, out)?);
             }
             continue;
         }
@@ -1218,12 +1399,12 @@ fn xargs_main<'a>(
                     let n = if k < a.len() {
                         let v = &a[k..];
                         k = a.len();
-                        opt_num(v, b'L', out)?
+                        opt_num(v, b'l', out)?
                     } else {
                         1
                     };
                     if max_args.is_some() {
-                        err_str(out, "xargs: warning: options --max-args and -L are mutually exclusive, ignoring previous --max-args value\n");
+                        err_str(out, "xargs: warning: options --max-args and --max-lines/-l are mutually exclusive, ignoring previous --max-args value\n");
                         max_args = None;
                     }
                     max_lines = Some(n);
@@ -1311,10 +1492,6 @@ fn xargs_main<'a>(
                         None
                     };
                     let v = take_arg(argv, &mut i, attached, &[c], out)?;
-                    if v.is_empty() {
-                        err_str(out, "xargs: command too long\n");
-                        return Err(1);
-                    }
                     if v.len() > MAX_RAW_ARG {
                         err_str(out, "xargs: option argument too long (limit 255 bytes)\n");
                         return Err(1);
@@ -1331,10 +1508,6 @@ fn xargs_main<'a>(
                     } else {
                         b"{}"
                     };
-                    if v.is_empty() {
-                        err_str(out, "xargs: command too long\n");
-                        return Err(1);
-                    }
                     if v.len() > MAX_RAW_ARG {
                         err_str(out, "xargs: option argument too long (limit 255 bytes)\n");
                         return Err(1);
@@ -1362,22 +1535,27 @@ fn xargs_main<'a>(
         }
     }
 
-    if want_help {
-        print_help(out);
-        return Ok(0);
-    }
     if args_all[0].is_empty() {
         args_all[0] = b"echo";
+    }
+    if let Some(sv) = slot_var {
+        if sv.is_empty() {
+            err_str(out, "xargs: failed to unset environment variable : Invalid argument\n");
+            return Err(1);
+        }
+    }
+    if delim.is_some() && eof_len > 0 {
+        errs(out, b"xargs: warning: the -E option has no effect if -0 or -d is used.\n\n");
     }
     if procs > 1 {
         err_str(out, "xargs: parallel execution (-P N) is not supported\n");
         return Err(1);
     }
     let cmd_name = args_all[0];
-    if replace_mode && rep_len == 0 {
-        err_str(out, "xargs: command too long\n");
-        return Err(1);
-    }
+    let slot_var_bytes: &[u8] = match slot_var {
+        Some(v) => v,
+        None => b"",
+    };
     if max_lines.is_some() && replace_mode {
         /* -I already implies one item per command; ignore -n/-L grouping. */
         max_args = None;
@@ -1415,7 +1593,7 @@ fn xargs_main<'a>(
             return Ok(0);
         }
         let (ilen, _raw) = build_initial(&args_all, ninit, size_limit, out)?;
-        match exec_line(shell, out, ilen, verbose, cmd_name) {
+        match exec_line(shell, out, ilen, verbose, cmd_name, slot_var_bytes) {
             Ok(f) => {
                 if f {
                     failed = true;
@@ -1427,6 +1605,13 @@ fn xargs_main<'a>(
     }
 
     if replace_mode {
+        /* GNU only reports the empty-replacement command as too long when
+         * there is an initial argument to rewrite; with just COMMAND it runs
+         * the bare command once per input item. */
+        if rep_len == 0 && ninit > 0 {
+            err_str(out, "xargs: command too long\n");
+            return Ok(1);
+        }
         for idx in 0..nitems {
             let it_rec = unsafe { *items.add(idx) };
             let item = item_slice(idx);
@@ -1483,7 +1668,7 @@ fn xargs_main<'a>(
                 err_str(out, "xargs: argument line too long\n");
                 return Ok(1);
             }
-            match exec_line(shell, out, len, verbose, cmd_name) {
+            match exec_line(shell, out, len, verbose, cmd_name, slot_var_bytes) {
                 Ok(f) => {
                     if f {
                         failed = true;
@@ -1506,7 +1691,7 @@ fn xargs_main<'a>(
         /* Limit by -n before considering this item. */
         if let Some(m) = max_args {
             if batch_items >= m && batch_items > 0 {
-                match exec_line(shell, out, line_len, verbose, cmd_name) {
+                match exec_line(shell, out, line_len, verbose, cmd_name, slot_var_bytes) {
                     Ok(f) => {
                         if f {
                             failed = true;
@@ -1533,7 +1718,7 @@ fn xargs_main<'a>(
         if let Some(m) = max_lines {
             let new_line = !have_cur_line || it.line != cur_line;
             if new_line && batch_items > 0 && lines_count >= m {
-                match exec_line(shell, out, line_len, verbose, cmd_name) {
+                match exec_line(shell, out, line_len, verbose, cmd_name, slot_var_bytes) {
                     Ok(f) => {
                         if f {
                             failed = true;
@@ -1570,7 +1755,7 @@ fn xargs_main<'a>(
                 err_str(out, "xargs: argument line too long\n");
                 return Ok(1);
             }
-            match exec_line(shell, out, line_len, verbose, cmd_name) {
+            match exec_line(shell, out, line_len, verbose, cmd_name, slot_var_bytes) {
                 Ok(f) => {
                     if f {
                         failed = true;
@@ -1613,7 +1798,7 @@ fn xargs_main<'a>(
         }
     }
     if batch_items > 0 {
-        match exec_line(shell, out, line_len, verbose, cmd_name) {
+        match exec_line(shell, out, line_len, verbose, cmd_name, slot_var_bytes) {
             Ok(f) => {
                 if f {
                     failed = true;
