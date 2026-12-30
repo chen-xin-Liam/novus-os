@@ -120,3 +120,38 @@ jobs:
             build/riscv64/NOVUS-RISCV64.elf
             out/novus-riscv64.iso
           retention-days: 90
+
+  # LoongArch 64-bit port baseline: LA464 portable subset and exception
+  # vector table. lld-link has no LoongArch machine type, so the artifact is
+  # an ELF64 image.
+  build-loongarch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install LoongArch toolchain
+        run: |
+          sudo apt update
+          sudo apt install -y clang lld llvm binutils-loongarch64-linux-gnu gcc-loongarch64-linux-gnu
+
+      - name: Build LoongArch 64 (ARCH=loongarch)
+        run: make ARCH=loongarch
+
+      - name: LoongArch portability gate
+        run: make check-loongarch
+
+      - name: Build LoongArch ISO
+        run: make loongarch-iso
+
+      - name: Upload LoongArch image and ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: novus-loongarch-elf_${{ github.sha }}
+          path: |
+            build/loongarch/NOVUS-LOONGARCH64.elf
+            out/novus-loongarch.iso
+          retention-days: 90

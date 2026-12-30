@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate an ARM64 / RISC-V port ISO produced by scripts/port-iso.sh.
 
-Usage: check_port_iso.py <iso> <arm64|riscv64>
+Usage: check_port_iso.py <iso> <arm64|riscv64|loongarch>
 
 Checks the ISO 9660 descriptors, the El Torito UEFI boot entry, the embedded
 FAT ESP, and the published /EFI/BOOT/<bootfile> payload (PE32+ ARM64 or
@@ -18,6 +18,7 @@ SECTOR = 2048
 MAGICS = {
     "arm64": ("BOOTAA64.EFI", b"MZ"),
     "riscv64": ("BOOTRV64.ELF", b"\x7fELF"),
+    "loongarch": ("BOOTLA64.ELF", b"\x7fELF"),
 }
 
 
