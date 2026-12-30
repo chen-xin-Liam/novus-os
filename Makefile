@@ -54,14 +54,16 @@
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
-# Target architecture: x86_64 (default) or arm64 (port in progress).
+# Target architecture: x86_64 (default), arm64 and riscv64 (ports in progress).
 #   make                       -> x86_64 out/NOVUS.EFI
 #   make ARCH=arm64            -> ARM64 UEFI image + ELF under build/arm64/
-#   make arm64-efi             -> same ARM64 build regardless of ARCH
+#   make ARCH=riscv64          -> RISCV64 ELF under build/riscv64/
+#   make arm64-efi / riscv64   -> port builds regardless of ARCH
 #   make check-portability     -> AArch64 portability gate only
+#   make check-riscv64         -> RISCV64 portability gate only
 ARCH ?= x86_64
-ifeq ($(filter $(ARCH),x86_64 arm64),)
-$(error unsupported ARCH=$(ARCH); expected x86_64 or arm64)
+ifeq ($(filter $(ARCH),x86_64 arm64 riscv64),)
+$(error unsupported ARCH=$(ARCH); expected x86_64, arm64 or riscv64)
 endif
 
 # Cross toolchain prefix; override on the command line with CROSS=<prefix>.
@@ -72,14 +74,14 @@ OBJCOPY := $(CROSS)objcopy
 WINDRES := $(CROSS)windres
 
 # Fail early with a clear message when the x86_64 cross compiler is missing.
-# ARCH=arm64 targets use clang/lld directly and never need mingw-w64.
-ifneq ($(ARCH),arm64)
+# ARCH=arm64 / ARCH=riscv64 ports use clang/lld directly and never need mingw-w64.
+ifeq ($(ARCH),x86_64)
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
-          arm64-efi check-portability,$(MAKECMDGOALS)),)
+          arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -488,9 +490,11 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 .PHONY: all core debug run clean banner
 
 ifeq ($(ARCH),arm64)
-# ARCH=arm64 makes the default goal build the ARM64 baseline, not the x86_64
-# image (whose kernel core is still architecture-specific).
+# ARCH=arm64 / ARCH=riscv64 make the default goal build the selected port
+# baseline, not the x86_64 image (whose kernel core is arch-specific).
 all: arm64-efi
+else ifeq ($(ARCH),riscv64)
+all: riscv64-efi
 else
 all: banner out/NOVUS.EFI
 endif
@@ -936,11 +940,15 @@ clean:
 # 'make ARCH=arm64') produces the PE32+ UEFI application and the inspectable
 # ELF with the exception vector table; 'check-portability' runs the same gate.
 ARM64_OUT := build/arm64
+RISCV64_OUT := build/riscv64
+
 ifeq ($(ARCH),arm64)
 .DEFAULT_GOAL := arm64-efi
+else ifeq ($(ARCH),riscv64)
+.DEFAULT_GOAL := riscv64-efi
 endif
 
-.PHONY: arm64-efi arm64 check-portability
+.PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64
 
 arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
@@ -948,6 +956,16 @@ arm64-efi arm64:
 
 check-portability:
 	bash scripts/arm64-portability.sh
+
+# RISC-V 64-bit port baseline (RV64GC). lld-link has no /machine:riscv64,
+# so this builds an ELF64 image with the vectored trap table instead of a
+# PE32+ EFI application; see docs/RISC-V 移植说明.md.
+riscv64-efi riscv64:
+	@mkdir -p $(RISCV64_OUT)
+	bash scripts/riscv64-portability.sh
+
+check-riscv64:
+	bash scripts/riscv64-portability.sh
 
 # ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)

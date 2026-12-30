@@ -82,3 +82,32 @@ jobs:
             build/arm64/NOVUS-ARM64.EFI
             build/arm64/NOVUS-ARM64.elf
           retention-days: 90
+
+  # RISC-V 64-bit port baseline: RV64GC portable subset and vectored trap
+  # table. lld-link has no /machine:riscv64, so the artifact is an ELF64 image.
+  build-riscv64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install RISC-V toolchain
+        run: |
+          sudo apt update
+          sudo apt install -y clang lld llvm binutils-riscv64-linux-gnu gcc-riscv64-linux-gnu
+
+      - name: Build RISC-V 64 (ARCH=riscv64)
+        run: make ARCH=riscv64
+
+      - name: RISC-V portability gate
+        run: make check-riscv64
+
+      - name: Upload RISC-V image
+        uses: actions/upload-artifact@v4
+        with:
+          name: novus-riscv64-elf_${{ github.sha }}
+          path: build/riscv64/NOVUS-RISCV64.elf
+          retention-days: 90
