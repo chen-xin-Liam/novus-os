@@ -109,6 +109,9 @@ typedef struct node {
 
 static node_t  nodes[MAX_NODES];
 static uint32_t nnodes;
+/* Default fallback path from the UEFI specification; --boot-file overrides it
+ * for the ARM64 (BOOTAA64.EFI) and RISC-V (BOOTRV64.ELF) port ISOs. */
+static const char *boot_name = "BOOTX64.EFI";
 
 static void die(const char *msg) {
   fprintf(stderr, "mkiso: %s\n", msg);
@@ -1001,12 +1004,24 @@ static void verify_image(uint32_t catalog_lba, uint32_t boot_lba,
         (flags & 0x02u) == 0u) {
       die("the ISO has no /EFI/BOOT directory");
     }
-    if (!dir_find(sector(lba), "BOOTX64.EFI;1", &lba, &size, &flags) ||
-        (flags & 0x02u) != 0u) {
-      die("the ISO has no /EFI/BOOT/BOOTX64.EFI");
-    }
-    if (size == 0u || sector(lba)[0] != 'M' || sector(lba)[1] != 'Z') {
-      die("/EFI/BOOT/BOOTX64.EFI is not a PE image");
+    {
+      char boot_spec[32];
+      const uint8_t *head = sector(lba);
+
+      snprintf(boot_spec, sizeof(boot_spec), "%s;1", boot_name);
+      if (!dir_find(sector(lba), boot_spec, &lba, &size, &flags) ||
+          (flags & 0x02u) != 0u) {
+        fprintf(stderr, "mkiso: the ISO has no /EFI/BOOT/%s\n", boot_name);
+        die("the ISO boot file is missing");
+      }
+      head = sector(lba);
+      if (size == 0u ||
+          !((head[0] == 'M' && head[1] == 'Z') ||
+            (head[0] == 0x7Fu && head[1] == 'E' && head[2] == 'L' &&
+             head[3] == 'F'))) {
+        fprintf(stderr, "mkiso: /EFI/BOOT/%s is neither PE nor ELF\n", boot_name);
+        die("the ISO boot file has an unknown image format");
+      }
     }
   }
 
@@ -1069,7 +1084,7 @@ int main(int argc, char **argv) {
 
   if (argc < 3) {
     fprintf(stderr, "usage: mkiso <out.iso> <esp.img> [volume-id] "
-                    "[--file <iso-path> <host-path>]...\n");
+                    "[--boot-file <8.3-name>] [--file <iso-path> <host-path>]...\n");
     return 2;
   }
   memset(nodes, 0, sizeof(nodes));
@@ -1090,6 +1105,40 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--file") == 0 && i + 2 < argc) {
       add_file(argv[i + 1], argv[i + 2]);
       i += 2;
+    } else if (strcmp(argv[i], "--boot-file") == 0 && i + 1 < argc) {
+      const char *name = argv[i + 1];
+      size_t      len  = strlen(name);
+      uint32_t    k;
+
+      {
+        uint32_t dot = 0u;
+        uint32_t dots = 0u;
+
+        if (len == 0u || len > 12u) { /* 8 + '.' + 3 */
+          fprintf(stderr, "mkiso: invalid boot file name '%s'\n", name);
+          return 2;
+        }
+        for (k = 0; k < len; k++) {
+          char c = name[k];
+          if (c == '.') {
+            dot = k;
+            dots++;
+            continue;
+          }
+          if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || c == '-')) {
+            fprintf(stderr, "mkiso: boot file name must be uppercase 8.3 '%s'\n", name);
+            return 2;
+          }
+        }
+        if (dots != 1u || dot < 1u || dot > 8u || len - dot - 1u > 3u ||
+            len - dot - 1u < 1u) {
+          fprintf(stderr, "mkiso: boot file name must be uppercase 8.3 '%s'\n", name);
+          return 2;
+        }
+      }
+      boot_name = name;
+      i += 1;
     } else {
       fprintf(stderr, "mkiso: unexpected argument '%s'\n", argv[i]);
       return 2;

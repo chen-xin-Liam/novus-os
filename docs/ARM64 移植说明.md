@@ -51,8 +51,22 @@ make check-portability   # 只跑 AArch64 可移植性门禁
 `build/arm64/NOVUS-ARM64.elf`（含 `.vectors` 的 AArch64 ELF）。
 `ARCH` 只接受 `x86_64`（默认）与 `arm64`，非法值立即报错。
 
-CI 中 `build-arm64` 作业在每次 push 与 PR 上执行 `make ARCH=arm64` 与
-`make check-portability`，并把 EFI 与 ELF 两个产物都上传为构件。
+CI 中 `build-arm64` 作业在每次 push 与 PR 上执行 `make ARCH=arm64`、
+`make check-portability` 与 `make arm64-iso`，并把 EFI、ELF 与 ISO 三个产物
+都上传为构件。
+
+### ARM64 ISO 镜像
+
+```bash
+make arm64-iso            # out/novus-arm64.iso（El Torito UEFI）
+make check-port-iso       # 同时构建并校验 ARM64 / RISC-V 两个 ISO
+```
+
+`scripts/port-iso.sh` 复用标准 `mkfat` + `mkiso`：24 MiB FAT16 ESP 内放
+`EFI/BOOT/BOOTAA64.EFI`（PE32+/ARM64），ISO 带 El Torito UEFI 引导项与
+isohybrid MBR；`scripts/check_port_iso.py` 校验描述符号、El Torito 平台
+`0xEF`、内嵌 ESP 的 FAT 引导扇区与 `/EFI/BOOT/BOOTAA64.EFI;1` 的 PE 魔数。
+该 ISO 携带的是 UEFI 早期启动基线，不是可安装的 Novus 发行版。
 
 ## 4. 继续移植需要完成的工作
 
