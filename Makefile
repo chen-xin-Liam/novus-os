@@ -54,6 +54,16 @@
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
+# Target architecture: x86_64 (default) or arm64 (port in progress).
+#   make                       -> x86_64 out/NOVUS.EFI
+#   make ARCH=arm64            -> ARM64 UEFI image + ELF under build/arm64/
+#   make arm64-efi             -> same ARM64 build regardless of ARCH
+#   make check-portability     -> AArch64 portability gate only
+ARCH ?= x86_64
+ifeq ($(filter $(ARCH),x86_64 arm64),)
+$(error unsupported ARCH=$(ARCH); expected x86_64 or arm64)
+endif
+
 # Cross toolchain prefix; override on the command line with CROSS=<prefix>.
 CROSS ?= x86_64-w64-mingw32-
 CC := $(CROSS)gcc
@@ -61,7 +71,9 @@ CXX := $(CROSS)g++
 OBJCOPY := $(CROSS)objcopy
 WINDRES := $(CROSS)windres
 
-# Fail early with a clear message when the cross compiler is missing.
+# Fail early with a clear message when the x86_64 cross compiler is missing.
+# ARCH=arm64 targets use clang/lld directly and never need mingw-w64.
+ifneq ($(ARCH),arm64)
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
@@ -69,6 +81,7 @@ else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cpp
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
           arm64-efi check-portability,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
+endif
 endif
 endif
 
@@ -474,7 +487,13 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 # ---------------------------------------------------------------------------
 .PHONY: all core debug run clean banner
 
+ifeq ($(ARCH),arm64)
+# ARCH=arm64 makes the default goal build the ARM64 baseline, not the x86_64
+# image (whose kernel core is still architecture-specific).
+all: arm64-efi
+else
 all: banner out/NOVUS.EFI
+endif
 
 # Diagnostic image: verbose console plus crash dumps on DEBUG_FAT32.
 debug:
@@ -911,15 +930,19 @@ clean:
 # ---------------------------------------------------------------------------
 # ARM64 port baseline
 # ---------------------------------------------------------------------------
-# The ARM64 port is a work in progress: the UEFI surface and the portable
-# driver/UI subset already build for AArch64, while the kernel core is still
-# x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' produces the ARM64
-# UEFI application and 'check-portability' guards the portable subset.
+# The ARM64 port is a work in progress: the UEFI surface, CPU primitives and
+# the portable driver/UI subset already build for AArch64, while the kernel
+# core is still x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' (or
+# 'make ARCH=arm64') produces the PE32+ UEFI application and the inspectable
+# ELF with the exception vector table; 'check-portability' runs the same gate.
 ARM64_OUT := build/arm64
+ifeq ($(ARCH),arm64)
+.DEFAULT_GOAL := arm64-efi
+endif
 
-.PHONY: arm64-efi check-portability
+.PHONY: arm64-efi arm64 check-portability
 
-arm64-efi:
+arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
 	bash scripts/arm64-portability.sh
 
