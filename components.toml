@@ -11,14 +11,14 @@
 # and the app-side table together; no version is hardcoded in either language.
 
 [release]
-os_version = "0.0.1"          # must equal NOVUS_VERSION in VERSION
+os_version = "0.0.2"          # must equal NOVUS_VERSION in VERSION
 terms_version = "1.0.0"       # version of the Terms of Use in assets/terms.toml
 
 [[component]]
 id = "kernel"
 kind = "c"
 path = "kernel"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -26,7 +26,7 @@ custom = ""
 id = "arch"
 kind = "c"
 path = "arch"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -34,7 +34,7 @@ custom = ""
 id = "graphics"
 kind = "c"
 path = "graphics"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -42,7 +42,7 @@ custom = ""
 id = "novus-wm"
 kind = "c"
 path = "wm/novus-wm"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -58,7 +58,7 @@ custom = ""
 id = "vfs"
 kind = "c"
 path = "fs"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -66,7 +66,7 @@ custom = ""
 id = "security"
 kind = "c"
 path = "security"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 
@@ -74,7 +74,7 @@ custom = ""
 id = "novus-apps"
 kind = "rust"
 path = "apps"
-version = "0.0.1"
+version = "0.0.2"
 enabled = true
 custom = ""
 

@@ -5,5 +5,5 @@
 #   out/os-release, out/RELEASE (generated at build time)
 #   git tag v<NOVUS_VERSION>  (must match for release)
 # Edit here, then run: python3 scripts/gen_version.py
-NOVUS_VERSION=0.0.1
-NOVUS_VERSION_NAME=V0.0.1
+NOVUS_VERSION=0.0.2
+NOVUS_VERSION_NAME=V0.0.2

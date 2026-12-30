@@ -1,7 +1,7 @@
 # Novus OS — English Documentation
 
 > This directory contains English versions of the project-level documents. Chinese originals remain at the repository root.
-> Maintained as of 2026-11-27 (0.0.1 baseline).
+> Maintained as of 2026-11-27 (0.0.2 baseline).
 
 ## Documents
 

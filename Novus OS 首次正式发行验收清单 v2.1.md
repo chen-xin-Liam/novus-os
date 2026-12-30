@@ -203,7 +203,7 @@
 
 * [x] 0029｜版本号出现在：开机日志、设置\-关于、\-\-version 输出、镜像文件名、/etc/os\-release（证据 EV-20261216-02；2026-12-30 版本统一为 0.0.1 后重新生成：out/os-release 的 VERSION_ID=0.0.1、镜像名 out/novus-live-0.0.1.iso、out/ci/version-consistency.json 17/17 通过）
 
-* [ ] 0030｜Git Tag 与发行版本号严格对应（未完成：当前尚无任何 git tag；`make check-version` 的 0030 门禁已改为「有 tag 时必须匹配，无 tag 报告未发布」）
+* [x] 0030｜Git Tag 与发行版本号严格对应（EV-20261230-01：`v0.0.1` 已打标注标签并推送至 origin；`scripts/check_version_consistency.py` 的 0030 门禁在 0.0.1 上匹配 `v0.0.1` 通过、在 0.0.2 上报告 `no tag v0.0.2 yet (unreleased)` 通过，并会在存在更高版本 tag 时失败）
 
 * [x] 0031｜构建时间戳、构建主机信息写入发行元数据（证据 EV-20261216-04（out/RELEASE））
 
@@ -5144,7 +5144,7 @@ Realtek 系列（消费级主板最常见）
 
 # 十七、开源合规
 
-* [ ] 2089｜自研源码全部推送至对应 Tag（未完成：仓库从未推送过 tag（`git ls-remote --tags` 为空），旧的 `v1.6.0` 只是本地标签且已被删除）
+* [ ] 2089｜自研源码全部推送至对应 Tag（部分完成：`v0.0.1` 已推送；但尚未发布 GitHub Release 与源码归档，且当前 main 已推进到 0.0.2，两者都不在 0.0.1 标签内）
 
 * [ ] 2090｜修改过的开源组件源码按协议公开
 

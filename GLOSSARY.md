@@ -31,7 +31,7 @@
 | 术语 | 全称 / 含义 | 说明 |
 |---|---|---|
 | **Novus OS** | 项目名 | x86_64 UEFI 桌面操作系统，GPLv2，全部底层自研，不依赖外部开源项目 |
-| **V0.0.1** | 当前发行版本 | 尚未发布首个 tag；`VERSION` 为唯一真源 |
+| **V0.0.2** | 当前发行版本 | 开发中；0.0.1 已打 tag（`v0.0.1`）；`VERSION` 为唯一真源 |
 | **M0～M12** | 开发里程碑编号 | M0 引导 → M12 设备管理器/Mini-DWM；**不等于发布版本号** |
 | **NovusFS** | Novus File System | 自研可写文件系统：双超级块 + WAL + Merkle；磁盘 magic `NOVS`，版本 `0x00030000` |
 | **NovusDisplay / nd** | 自研图形栈 | 帧缓冲 HAL → 2D 软件渲染 → nvgui 控件 → 桌面壳层；代码前缀 `nd_*` |
@@ -246,7 +246,7 @@
 | **Nuomi（设备端）vs Nuomi_pl（宿主）** | 前者是 `no_std` 无堆解释器（无 JSON/HTTP/进程/窗口原语）；后者是带 GC 的 C 参考实现与 NUC 工具链 |
 | **cppcc vs nucgen** | `cppcc` 是编译器前端+codegen；`nucgen` 是其 NUC 序列化后端 |
 | **E2E=1 vs 生产构建** | 测试锚只应在 E2E 构建中；两者对象不可混用，切换前 `make clean` |
-| **M0～M12 vs 0.0.1** | 里程碑是开发阶段编号，不是发布版本号；当前发行版本是 0.0.1 |
+| **M0～M12 vs 0.0.2** | 里程碑是开发阶段编号，不是发布版本号；当前发行版本是 0.0.2 |
 | **共享日志环 vs klog** | 引导阶段 4 KiB 环在共享内存尾部，splash 直接读；内核 `klog_init()` 继承后追加到 32 KiB 环 |
 | **WARN vs 失败** | 本项目多数自检失败只打 WARN 继续启动；WARN 不等于测试通过，PR 必须说明 |
 | **规范目标 vs 已实现** | CAP、Secure Boot、硬件 TRNG、MicroPython、通用 exec 都只是规范/路线图；见 [COMPATIBILITY.md](COMPATIBILITY.md) §11 |
