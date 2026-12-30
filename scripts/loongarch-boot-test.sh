@@ -53,6 +53,7 @@ else
 fi
 
 printf 'fs0:\r\ncd EFI\\BOOT\r\nBOOTLOONGARCH64.EFI\r\n' > "$WORK/startup.nsh"
+mkdir -p build/tools
 cc -O2 -Wall -Wextra -Werror -Ifs/novusfs tools/mkfat/mkfat.c -o build/tools/mkfat 2>/dev/null \
   || { echo "[FAIL] loongarch-boot: could not build mkfat" >&2; exit 1; }
 build/tools/mkfat "$WORK/disk.img" 24 \
