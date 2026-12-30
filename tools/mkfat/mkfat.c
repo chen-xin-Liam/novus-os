@@ -430,12 +430,104 @@ static int make_short_name(const char *name, uint8_t *out) {
   return 0;
 }
 
+/* UEFI's removable-media fallback path is \EFI\BOOT\BOOT<ARCH>.EFI, which for
+ * LoongArch is BOOTLOONGARCH64.EFI - thirteen characters in the base name,
+ * past what an 8.3 entry can hold. VFAT long names are what every firmware
+ * and every host filesystem driver reads, so a name that does not fit 8.3 is
+ * written as an LFN chain plus a generated short alias. */
+#define LFN_MAX_CHARS 255u
+#define LFN_CHARS_PER_ENTRY 13u
+#define ATTR_LFN 0x0Fu
+
+static int name_needs_lfn(const char *name) {
+  uint8_t tmp[11];
+  return make_short_name(name, tmp) != 0;
+}
+
+/* Build the 8.3 alias for a long name: the first six usable characters of the
+ * base, a "~1" tail and the first three characters of the extension. */
+static void make_lfn_alias(const char *name, uint8_t *out) {
+  static const char allowed[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-#$%~^&@!";
+  const char        *dot = strrchr(name, '.');
+  size_t             base_len = (dot != NULL) ? (size_t)(dot - name) : strlen(name);
+  size_t             ext_len = (dot != NULL) ? strlen(dot + 1) : 0;
+  size_t             i;
+  size_t             n = 0;
+
+  memset(out, ' ', 11);
+  for (i = 0; i < base_len && n < 6u; i++) {
+    char c = name[i];
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (strchr(allowed, c) != NULL) out[n++] = (uint8_t)c;
+  }
+  if (n == 0u) out[n++] = (uint8_t)'X';
+  out[n++] = (uint8_t)'~';
+  out[n++] = (uint8_t)'1';
+  for (i = 0; i < ext_len && i < 3u; i++) {
+    char c = dot[i + 1];
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    out[8u + i] = (uint8_t)c;
+  }
+}
+
+/* Write the VFAT long-name entries for `name`, in reverse order, using
+ * `name83` for the checksum. Returns the number of slots consumed. */
+static uint32_t write_lfn(dir_t *d, const char *name, const uint8_t *name83,
+                          uint8_t attr) {
+  size_t   len = strlen(name);
+  size_t   units = (len + LFN_CHARS_PER_ENTRY - 1u) / LFN_CHARS_PER_ENTRY;
+  uint8_t  sum = 0;
+  size_t   i;
+  size_t   part;
+
+  if (len == 0u || len > LFN_MAX_CHARS || units > 20u) {
+    die("long file name is out of range");
+  }
+  for (i = 0; i < 11u; i++) {
+    sum = (uint8_t)(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + name83[i]);
+  }
+  /* The chain is stored immediately before the 8.3 entry, highest ordinal
+   * first, so the entries have to be emitted in reverse. */
+  for (part = units; part > 0u; part--) {
+    uint8_t *slot = next_free_dir_slot(d);
+    size_t   start = (part - 1u) * LFN_CHARS_PER_ENTRY;
+    size_t   k;
+
+    memset(slot, 0, 32);
+    slot[0] = (uint8_t)(part | ((part == units) ? 0x40u : 0u));
+    slot[11] = ATTR_LFN;
+    slot[13] = sum;
+    for (k = 0; k < 13u; k++) {
+      size_t idx = start + k;
+      uint16_t ch;
+      size_t   off;
+
+      if (idx > len) {
+        ch = 0xFFFFu; /* padding past the terminator */
+      } else if (idx == len) {
+        ch = 0x0000u; /* terminator */
+      } else {
+        ch = (uint16_t)(uint8_t)name[idx];
+      }
+      off = (k < 5u) ? (1u + k * 2u) : (k < 11u) ? (14u + (k - 5u) * 2u)
+                                                 : (28u + (k - 11u) * 2u);
+      slot[off] = (uint8_t)(ch & 0xFFu);
+      slot[off + 1u] = (uint8_t)(ch >> 8);
+    }
+  }
+  (void)attr;
+  return (uint32_t)units;
+}
+
 static void dir_add(dir_t *d, const char *name, uint32_t start_cluster,
                     uint64_t size, uint8_t attr) {
   uint8_t name83[11];
   uint8_t *slot;
 
-  if (make_short_name(name, name83) != 0) {
+  if (name_needs_lfn(name)) {
+    make_lfn_alias(name, name83);
+    write_lfn(d, name, name83, attr);
+  } else if (make_short_name(name, name83) != 0) {
     die("invalid 8.3 name");
   }
   slot = next_free_dir_slot(d);
@@ -576,8 +668,8 @@ typedef struct {
   FILE       *fp;          /* NULL when inline_data is used */
   char       *src;
   char       *dest;
-  /* 8.3 with a dot: 8 + 1 + 3 = 12 characters plus NUL (BOOTAA64.EFI). */
-  char        iso_name[13];
+  /* Either an 8.3 name (12 characters + NUL) or a VFAT long name. */
+  char        iso_name[256];
   uint64_t    len;
   dir_t      *out_dir;
   const char *inline_data; /* .novusfs metadata, no host file needed */
@@ -911,7 +1003,7 @@ int main(int argc, char **argv) {
     if (strlen(dest_name) >= sizeof(files[file_count].iso_name)) {
       die("destination file name too long");
     }
-    /* Length already checked above, against the same 12-byte + NUL field. */
+    /* Length already checked above, against the same 256-byte field. */
     strcpy(files[file_count].iso_name, dest_name);
 
     file_count++;

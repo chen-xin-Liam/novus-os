@@ -22,6 +22,11 @@ mkdir -p "$OUT"
 LA_TARGET="--target=loongarch64-unknown-none-elf"
 LA_FLAGS=(-march=la464 -mabi=lp64d -ffreestanding -mcmodel=medium -nostdlib
           -Werror -Wall -Wextra)
+# The EFI application must be position independent and reachable through the
+# normal (small) code model, because UEFI loads it at an address of its own
+# choosing rather than at 0x80000000.
+EFI_FLAGS=(-march=la464 -mabi=lp64d -ffreestanding -mcmodel=normal -nostdlib
+           -fno-pic -fno-pie -Werror -Wall -Wextra)
 
 PORTABLE_INC=(
   -Iinclude -Iinclude/uefi -Ikernel -Igraphics -Idrivers/reference/include
@@ -75,6 +80,39 @@ if [ "$fail" -eq 0 ]; then
     fail=$((fail + 1))
   else
     echo "[PASS] loongarch-portability: LoongArch ELF + exception table built and validated"
+  fi
+fi
+
+# The firmware-loadable PE32+ / LoongArch application. The kernel hand-off ELF
+# above is linked at 0x80000000 and is not something a UEFI loader can enter;
+# this image is linked at 0, converted with GNU objcopy and then given a
+# .reloc section so the firmware may load it at any address.
+if [ "$fail" -eq 0 ]; then
+  OBJCOPY="${LOONGARCH_OBJCOPY:-loongarch64-linux-gnu-objcopy}"
+  if ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iarch/loongarch \
+        -c arch/loongarch/entry.c -o "$OUT/efi_entry.o" || \
+     ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iarch/loongarch \
+        -c arch/loongarch/cpu.c -o "$OUT/efi_cpu.o" || \
+     ! "$CLANG" "$LA_TARGET" -march=la464 -mabi=lp64d -ffreestanding \
+        -c arch/loongarch/exc.S -o "$OUT/efi_exc.o"; then
+    echo "[FAIL] loongarch-portability: EFI application sources failed to compile" >&2
+    fail=$((fail + 1))
+  elif ! "$LD_LLD" -T arch/loongarch/efi.ld -o "$OUT/efi_app.elf" \
+        "$OUT/efi_entry.o" "$OUT/efi_cpu.o" "$OUT/efi_exc.o"; then
+    echo "[FAIL] loongarch-portability: ld.lld could not link the EFI application" >&2
+    fail=$((fail + 1))
+  elif ! "$OBJCOPY" -O pei-loongarch64 --subsystem 10 \
+        "$OUT/efi_app.elf" "$OUT/efi_app.efi"; then
+    echo "[FAIL] loongarch-portability: objcopy could not produce a PE32+ image" >&2
+    fail=$((fail + 1))
+  elif ! python3 scripts/pe_reloc.py "$OUT/efi_app.efi" "$OUT/NOVUS-LOONGARCH64.EFI"; then
+    echo "[FAIL] loongarch-portability: the PE image failed relocation patching" >&2
+    fail=$((fail + 1))
+  elif ! python3 scripts/check_loongarch_efi.py "$OUT/NOVUS-LOONGARCH64.EFI"; then
+    echo "[FAIL] loongarch-portability: the LoongArch EFI image failed validation" >&2
+    fail=$((fail + 1))
+  else
+    echo "[PASS] loongarch-portability: LoongArch PE32+ EFI image built and validated"
   fi
 fi
 

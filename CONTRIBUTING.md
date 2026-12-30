@@ -227,7 +227,8 @@ make check-portability     # AArch64 可移植子集编译 + ARM64 EFI 镜像校
 make ARCH=arm64            # 构建 ARM64 UEFI 镜像与带向量表的 ELF
 make ARCH=riscv64          # 构建 RISC-V 64 ELF 与向量式陷阱表（见 docs/RISC-V 移植说明.md）
 make check-port-iso        # 构建并校验 ARM64 / RISC-V / LoongArch 三个移植 ISO 镜像
-make ARCH=loongarch        # 构建 LoongArch LA64 ELF 与异常向量表（见 docs/LoongArch 移植说明.md）
+make ARCH=loongarch        # 构建 LoongArch LA64 ELF、异常向量表与可启动 PE32+（见 docs/LoongArch 移植说明.md）
+make loongarch-boot        # QEMU + EDK2 真实固件加载并执行 LoongArch 镜像
 ```
 
 `make install DEVICE=/dev/sdX` 会依赖 `disk-img` 并用 `dd` 覆盖目标设备的全部数据。脚本要求显式 `DEVICE` 和手工输入 `yes`；请反复确认设备名。测试安装建议使用 `scripts/run-install-test.sh`，默认只写 `/tmp/novus-install-target.img`。

@@ -11,8 +11,8 @@
 #   arm64   : EFI/BOOT/BOOTAA64.EFI (PE32+ / ARM64, UEFI bootable)
 #   riscv64 : EFI/BOOT/BOOTRV64.ELF (ELF64 EM_RISCV, not yet UEFI-bootable;
 #             lld-link has no /machine:riscv64, see docs/RISC-V 移植说明.md)
-#   loongarch: EFI/BOOT/BOOTLA64.ELF (ELF64 EM_LOONGARCH, same caveat; see
-#             docs/LoongArch 移植说明.md)
+#   loongarch : EFI/BOOT/BOOTLOONGARCH64.EFI (PE32+/LoongArch; this one is a
+#             real UEFI-bootable image, see docs/LoongArch 移植说明.md)
 #
 # Only the portable UEFI bring-up baseline is packaged: neither port has a
 # kernel core yet, so these ISOs are build/portability artifacts, not
@@ -31,8 +31,8 @@ case "$ARCH_NAME" in
     bash scripts/arm64-portability.sh
     ;;
   loongarch)
-    BOOT_FILE="BOOTLA64.ELF"
-    PAYLOAD="build/loongarch/NOVUS-LOONGARCH64.elf"
+    BOOT_FILE="BOOTLOONGARCH64.EFI"
+    PAYLOAD="build/loongarch/NOVUS-LOONGARCH64.EFI"
     ISO="out/novus-loongarch.iso"
     ESP="build/loongarch/port-esp.img"
     VOL="NOVUS_LOONGARCH"

@@ -136,13 +136,19 @@ jobs:
       - name: Install LoongArch toolchain
         run: |
           sudo apt update
-          sudo apt install -y clang lld llvm binutils-loongarch64-linux-gnu gcc-loongarch64-linux-gnu
+          sudo apt install -y clang lld llvm binutils-loongarch64-linux-gnu \
+            gcc-loongarch64-linux-gnu qemu-system-misc qemu-efi-loongarch64
 
       - name: Build LoongArch 64 (ARCH=loongarch)
         run: make ARCH=loongarch
 
       - name: LoongArch portability gate
         run: make check-loongarch
+
+      # Real firmware boot: EDK2 loads the PE32+/LoongArch image and efi_main
+      # prints the CPU identity over the serial console.
+      - name: LoongArch firmware boot test
+        run: make loongarch-boot
 
       - name: Build LoongArch ISO
         run: make loongarch-iso
@@ -153,6 +159,7 @@ jobs:
           name: novus-loongarch-elf_${{ github.sha }}
           path: |
             build/loongarch/NOVUS-LOONGARCH64.elf
+            build/loongarch/NOVUS-LOONGARCH64.EFI
             out/novus-loongarch.iso
           retention-days: 90
 
@@ -176,7 +183,8 @@ jobs:
           sudo apt install -y clang lld llvm \
             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
             binutils-riscv64-linux-gnu gcc-riscv64-linux-gnu \
-            binutils-loongarch64-linux-gnu gcc-loongarch64-linux-gnu
+            binutils-loongarch64-linux-gnu gcc-loongarch64-linux-gnu \
+            qemu-system-misc qemu-efi-loongarch64
 
       - name: Build all port ISOs
         run: make check-port-iso
