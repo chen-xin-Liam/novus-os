@@ -25,7 +25,7 @@ body:
     id: version
     attributes:
       label: 版本与构建哈希
-      placeholder: "1.6.0 / <commit sha>"
+      placeholder: "0.0.1 / <commit sha>"
     validations:
       required: true
   - type: dropdown

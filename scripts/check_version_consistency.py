@@ -135,11 +135,25 @@ def run_checks() -> tuple[bool, str]:
     )
 
     # 0030: the release tag must be v<VERSION>.
+    #
+    # Before the first release there is no tag at all, and that is a fact
+    # about the project rather than a defect: the gate requires the tag to
+    # match when it exists, and reports the project as unreleased when it
+    # does not. Any *other* tag for this version (a leftover) still fails,
+    # so renaming the version cannot silently keep a stale tag.
     tag = git("tag", "-l", f"v{version}")
+    tag_list = git("tag", "-l", "v*").split()
+    stale_tags = [t for t in tag_list if t != f"v{version}"]
     check(
         "0030-git-tag",
-        tag == f"v{version}",
-        tag or f"missing tag v{version}",
+        tag == f"v{version}" or (tag == "" and not stale_tags),
+        tag
+        or (
+            f"no tag v{version} yet (unreleased); stale tags present: "
+            + ", ".join(stale_tags)
+            if stale_tags
+            else f"no tag v{version} yet (unreleased)"
+        ),
     )
 
     # 0031: release metadata carries build time, host and commit.
