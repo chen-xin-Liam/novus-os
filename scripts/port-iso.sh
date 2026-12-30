@@ -41,10 +41,9 @@ case "$ARCH_NAME" in
     ;;
 esac
 
+mkdir -p build/tools out
 cc -O2 -Wall -Wextra -Werror -Ifs/novusfs tools/mkiso/mkiso.c -o build/tools/mkiso
 cc -O2 -Wall -Wextra -Werror -Ifs/novusfs tools/mkfat/mkfat.c -o build/tools/mkfat
-
-mkdir -p build/tools out
 build/tools/mkfat "$ESP" 24 "$PAYLOAD:EFI/BOOT/$BOOT_FILE"
 build/tools/mkiso "$ISO" "$ESP" "$VOL" \
   --boot-file "$BOOT_FILE" \
