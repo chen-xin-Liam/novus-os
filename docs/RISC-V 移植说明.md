@@ -34,7 +34,22 @@ make check-riscv64         # 只跑 RV64 可移植性门禁
 立即数，确认每条都精确指向 `mret` 桩，避免向量表尺寸或偏移被破坏。
 
 CI 中 `build-riscv64` 作业在每次 push 与 PR 上执行 `make ARCH=riscv64` 与
-`make check-riscv64`，并上传 `NOVUS-RISCV64.elf` 作为构件。
+`make check-riscv64`，并上传 `NOVUS-RISCV64.elf` 与 `out/novus-riscv64.iso`
+作为构件。
+
+### RISC-V ISO 镜像
+
+```bash
+make riscv64-iso          # out/novus-riscv64.iso（El Torito UEFI）
+make check-port-iso       # 同时构建并校验 ARM64 / RISC-V 两个 ISO
+```
+
+`scripts/port-iso.sh` 复用标准 `mkfat` + `mkiso`：24 MiB FAT16 ESP 内放
+`EFI/BOOT/BOOTRV64.ELF`，ISO 带 El Torito UEFI 引导项与 isohybrid MBR；
+`scripts/check_port_iso.py` 校验描述符号、El Torito 平台 `0xEF`、内嵌 ESP 的 FAT
+引导扇区与 `/EFI/BOOT/BOOTRV64.ELF;1` 的 ELF 魔数。当前载荷仍是 ELF（非 PE32+），
+因此这份 ISO 是**移植打包产物**，尚不能被 UEFI 固件直接引导；ARM64 对应产物
+`out/novus-arm64.iso` 内为真正的 PE32+/ARM64 `BOOTAA64.EFI`。
 
 ## 3. 继续移植需要完成的工作
 

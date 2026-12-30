@@ -576,7 +576,8 @@ typedef struct {
   FILE       *fp;          /* NULL when inline_data is used */
   char       *src;
   char       *dest;
-  char        iso_name[12];
+  /* 8.3 with a dot: 8 + 1 + 3 = 12 characters plus NUL (BOOTAA64.EFI). */
+  char        iso_name[13];
   uint64_t    len;
   dir_t      *out_dir;
   const char *inline_data; /* .novusfs metadata, no host file needed */
@@ -910,7 +911,7 @@ int main(int argc, char **argv) {
     if (strlen(dest_name) >= sizeof(files[file_count].iso_name)) {
       die("destination file name too long");
     }
-    /* Length already checked above, against the same 11-byte + NUL field. */
+    /* Length already checked above, against the same 12-byte + NUL field. */
     strcpy(files[file_count].iso_name, dest_name);
 
     file_count++;

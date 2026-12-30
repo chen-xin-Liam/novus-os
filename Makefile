@@ -61,6 +61,8 @@
 #   make arm64-efi / riscv64   -> port builds regardless of ARCH
 #   make check-portability     -> AArch64 portability gate only
 #   make check-riscv64         -> RISCV64 portability gate only
+#   make arm64-iso             -> out/novus-arm64.iso (UEFI El Torito)
+#   make riscv64-iso           -> out/novus-riscv64.iso (ELF payload)
 ARCH ?= x86_64
 ifeq ($(filter $(ARCH),x86_64 arm64 riscv64),)
 $(error unsupported ARCH=$(ARCH); expected x86_64, arm64 or riscv64)
@@ -81,7 +83,8 @@ ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
-          arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64,$(MAKECMDGOALS)),)
+          arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
+          arm64-iso riscv64-iso check-port-iso,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -948,7 +951,8 @@ else ifeq ($(ARCH),riscv64)
 .DEFAULT_GOAL := riscv64-efi
 endif
 
-.PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64
+.PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
+        arm64-iso riscv64-iso check-port-iso
 
 arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
@@ -966,6 +970,19 @@ riscv64-efi riscv64:
 
 check-riscv64:
 	bash scripts/riscv64-portability.sh
+
+# Port ISOs: the ESP carries this architecture's UEFI fallback path
+# (BOOTAA64.EFI / BOOTRV64.ELF) inside a standard El Torito UEFI disc.
+# These are UEFI bring-up/portability artifacts, not installable releases.
+arm64-iso:
+	bash scripts/port-iso.sh arm64
+	python3 scripts/check_port_iso.py out/novus-arm64.iso arm64
+
+riscv64-iso:
+	bash scripts/port-iso.sh riscv64
+	python3 scripts/check_port_iso.py out/novus-riscv64.iso riscv64
+
+check-port-iso: arm64-iso riscv64-iso
 
 # ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)
