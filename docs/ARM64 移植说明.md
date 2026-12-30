@@ -11,7 +11,8 @@
 | 层次 | 现状 | 证据 |
 |---|---|---|
 | UEFI 表面（`include/uefi/uefi.h`） | **可移植**。协议类型、状态码、引导服务与 GOP/Simple Text 定义已从 `arch/x86_64/include/` 抽到共享目录；`EFIAPI` 按目标选择调用约定（x64 用 `ms_abi`，AArch64 用 AAPCS64 默认约定） | `include/uefi/uefi.h`、`arch/x86_64/include/uefi.h` |
-| ARM64 UEFI 入口 | **可编译、可链接、可校验**。`arch/arm64/entry.c` 通过固件读取内存映射与 GOP 模式，并如实打印移植状态 | `arch/arm64/entry.c`、`scripts/check_arm64_image.py` |
+| ARM64 UEFI 入口 | **可编译、可链接、可校验**。`arch/arm64/entry.c` 读取 EL/MIDR/PFR0、执行 `arm64_boot_prepare()` 屏障与 TLB 失效，并通过固件读取内存映射与 GOP 模式，如实打印移植状态 | `arch/arm64/entry.c`、`arch/arm64/cpu.c`、`arch/arm64/cpu.h`、`scripts/check_arm64_image.py` |
+| ARM64 CPU 与异常向量 | **可编译、可链接、可校验**。`arch/arm64/cpu.h` 提供 `dmb sy` / `isb` / `wfi` / `tlbi vmalle1is` / `mrs` 寄存器读取；`arch/arm64/vectors.S` 提供 4×16 项、2048 字节对齐、8192 字节的 AArch64 向量表（当前为 `eret` 桩），由 `arch/arm64/link.ld` 校验布局 | `arch/arm64/vectors.S`、`arch/arm64/link.ld`、`scripts/check_arm64_image.py --elf` |
 | 可移植驱动/UI 子集 | **可编译**：`drivers/reference/**`（输入、显示、块、CPU、内存、PCI、IOAPIC、e1000）以及 `graphics/nvgui.c`、`graphics/nd_lang.c` 在 AArch64 下以 `-Werror` 通过 | `scripts/arm64-portability.sh` |
 | 内核核心 | **未移植**。`kernel/` 仍含 x86 内联汇编（`kernel/irq.h` 的 `cli/sti`、`kernel/msr.h` 的 `rdmsr/wrmsr`）、x86 页表构建、SMP 唤醒与端口 I/O | `kernel/irq.h`、`kernel/msr.h`、`kernel/mm.c` |
 | 内核驱动 | **未移植**。xHCI/AHCI/NVMe/网卡/显卡驱动直接使用 x86 端口 I/O 与 MMIO 布局 | `drivers/` |
@@ -23,24 +24,35 @@
    `arch/x86_64/include/uefi.h` 变成转发头，x86 构建行为不变。
 2. **跨架构调用约定**：`EFIAPI` 现在按目标架构选择（x86_64 `ms_abi`，
    AArch64 使用平台默认），因此同一份协议声明可被两个架构共用。
-3. **ARM64 入口**：`arch/arm64/entry.c` 只用 UEFI 引导服务，不含任何汇编，
-   会打印内存总量、显示模式与移植状态，并以 `EFI_UNSUPPORTED` 返回，避免
-   被误当成“已能启动 ARM64 内核”。
-4. **可移植性门禁**：`scripts/arm64-portability.sh` 用
+3. **ARM64 入口与 CPU 层**：`arch/arm64/entry.c` 只使用 UEFI 引导服务和
+   `arch/arm64/cpu.h` 的 AArch64 原语，打印 EL/MIDR/PFR0、内存总量、显示模式
+   与移植状态，并以 `EFI_UNSUPPORTED` 返回，避免被误当成“已能启动 ARM64 内核”。
+4. **异常向量表**：`arch/arm64/vectors.S` 按 AArch64 规范排布 4 组 ×16 项、
+   每项 128 字节、2048 字节对齐的向量表（当前统一为 `eret` 桩），
+   `arch/arm64/link.ld` 把它固定在 `0x4000`，由校验脚本确认对齐与 8192 字节大小。
+5. **可移植性门禁**：`scripts/arm64-portability.sh` 用
    `clang --target=aarch64-unknown-none-elf` 以 `-Werror` 编译可移植子集，
    再用 `clang --target=aarch64-pc-windows-msvc` + `lld-link` 生成
-   PE32+/ARM64 的 EFI 应用，最后由 `scripts/check_arm64_image.py` 校验
-   PE 头（machine `0xAA64`、subsystem `10`、PE32+ 头）。
+   PE32+/ARM64 的 EFI 应用，并用 `ld.lld` 链接带向量表的 AArch64 ELF；
+   `scripts/check_arm64_image.py` 分别校验 PE 头（machine `0xAA64`、
+   subsystem `10`、PE32+ 头）与 ELF 头及 `.vectors` 布局。
 
 ## 3. 构建与验证
 
 ```bash
-make check-portability   # AArch64 可移植子集编译 + ARM64 EFI 镜像校验
-make arm64-efi           # 同上（产物 build/arm64/NOVUS-ARM64.EFI）
+make ARCH=arm64          # 默认目标切换为 ARM64 构建（无需 mingw-w64）
+make ARCH=arm64 all      # 同上
+make arm64-efi           # 同上（不依赖 ARCH 变量）
+make arm64               # 别名
+make check-portability   # 只跑 AArch64 可移植性门禁
 ```
 
-CI 中 `build-arm64` 作业在每次 push 与 PR 上执行该门禁，并上传
-`NOVUS-ARM64.EFI` 作为构件。
+四条入口产出相同：`build/arm64/NOVUS-ARM64.EFI`（PE32+/ARM64）与
+`build/arm64/NOVUS-ARM64.elf`（含 `.vectors` 的 AArch64 ELF）。
+`ARCH` 只接受 `x86_64`（默认）与 `arm64`，非法值立即报错。
+
+CI 中 `build-arm64` 作业在每次 push 与 PR 上执行 `make ARCH=arm64` 与
+`make check-portability`，并把 EFI 与 ELF 两个产物都上传为构件。
 
 ## 4. 继续移植需要完成的工作
 

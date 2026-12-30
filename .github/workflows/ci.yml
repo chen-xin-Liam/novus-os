@@ -68,6 +68,9 @@ jobs:
           sudo apt update
           sudo apt install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
 
+      - name: Build ARM64 (ARCH=arm64)
+        run: make ARCH=arm64
+
       - name: ARM64 portability gate
         run: make check-portability
 
@@ -75,5 +78,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: novus-arm64-efi_${{ github.sha }}
-          path: build/arm64/NOVUS-ARM64.EFI
+          path: |
+            build/arm64/NOVUS-ARM64.EFI
+            build/arm64/NOVUS-ARM64.elf
           retention-days: 90

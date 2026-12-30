@@ -13,7 +13,7 @@
  * scripts/check_arm64_image.py checks the machine type and subsystem.
  */
 
-#include "uefi/uefi.h"
+#include "cpu.h"
 
 #define ARM64_MEM_DESC_MAX 64u
 #define ARM64_GUID_BYTES 16u
@@ -111,7 +111,8 @@ static VOID arm64_report_display(EFI_BOOT_SERVICES *bs) {
 }
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
-  UINT64 memory;
+  arm64_cpu_info_t cpu;
+  UINT64           memory;
 
   (VOID) ImageHandle;
   if (st == 0) {
@@ -119,6 +120,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
   }
   g_con = st->ConOut;
   arm64_put("\nNovus OS: ARM64 (AArch64) UEFI bring-up\n");
+  arm64_cpu_info(&cpu);
+  arm64_boot_prepare();
+  arm64_put("[ARM64] EL");
+  arm64_put_hex(cpu.current_el);
+  arm64_put(" MIDR=");
+  arm64_put_hex(cpu.midr_el1);
+  arm64_put(" PFR0=");
+  arm64_put_hex(cpu.id_aa64pfr0);
+  arm64_put("\n");
   memory = arm64_memory_total(st->BootServices);
   arm64_put("[ARM64] firmware memory ");
   arm64_put_hex(memory);
