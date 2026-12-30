@@ -14,7 +14,7 @@ Kernel, filesystem, graphics stack, window manager, executable format, module si
 
 </div>
 
-> Current baseline: **V1.6-FinalSpec (frozen release)** · Development stages M0–M12 rolled out, some capabilities still evolving
+> Current version: **0.0.1 (V0.0.1, no release tag yet)** · Development stages M0–M12 rolled out, some capabilities still evolving
 > Minimum 2 GiB RAM (4–8 GiB recommended) · Runs under QEMU/OVMF · See [ROADMAP.md](ROADMAP.md) for detailed status
 
 ---

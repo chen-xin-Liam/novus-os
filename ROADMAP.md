@@ -3,7 +3,7 @@
 # Novus OS 路线图（ROADMAP）
 
 > 文档版本：v1.0（基于 2026-11-27 工作树全量盘点）
-> 对应规范：Novus OS V1.6 完整技术规范（冻结正式版）、Debug 接口手册内容版本 V1.1
+> 对应版本：Novus OS 0.0.1（尚未发布首个 tag）、Debug 接口手册内容版本 V1.1
 > 适用平台：x86_64 UEFI；协议：GPLv2；约束：底层全部自研，不引入外部开源内核/库；外部来源代码与数据集中在 `third_party/` 登记
 >
 > 本文件是对 `arch/`、`kernel/`、`fs/`、`security/`、`graphics/`、`wm/`、`apps/`、`user/`、`tools/`、`scripts/`、`templates/`、`configs/`、`assets/` 与全部 `docs/`、`.trae/specs/`、`.codebuddy/plans/` 逐目录盘点后的统一路线图。它描述**当前真实代码状态**、**已知缺口**与**分阶段落地计划**，不重复规范正文；所有"已完成"结论以源码、冻结格式规范与构建产物为准。

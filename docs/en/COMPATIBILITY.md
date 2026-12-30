@@ -42,7 +42,7 @@ Fact priority: source/build > frozen specs > changes.md/CONTRIBUTING > README ea
 
 | Format/protocol | Frozen version | Key parameters | Change rule |
 |---|---|---|---|
-| Novus spec | V1.6-FinalSpec | 19 parts; Debug manual content V1.1 | Errata don't change offsets/major |
+| Novus OS release | 0.0.1 (no tag yet) | Debug manual content V1.1 | Errata don't change offsets/major |
 | NUC | V1.0 / `0x0100` | 48 B header, `NUC!`, major 1 | ABI RFC + major bump |
 | NKM | V1.0 / major 1 | 208 B (`0xD0`), SHA-256+Ed25519 | Sync assertions/nkmgen/spec/docs |
 | NUP | V1.0 frozen | 64 B header, `NUP!` | Extension bumps Version |

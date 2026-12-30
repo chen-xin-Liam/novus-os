@@ -1,5 +1,5 @@
 > 中文版本：[../../TERMS.md](../../TERMS.md) · [Index](INDEX.md)
-> Version: 1.0.0 | Effective: 2026-12-22 | Applies to: Novus OS 1.6.0 and later
+> Version: 1.0.0 | Effective: 2026-12-22 | Applies to: Novus OS 0.0.1 and later
 > Source: `assets/terms.toml` (the clauses shown in the installer and first-boot wizard are generated from it)
 
 # Novus OS Terms of Use
