@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate an ARM64 / RISC-V port ISO produced by scripts/port-iso.sh.
 
-Usage: check_port_iso.py <iso> <arm64|riscv64>
+Usage: check_port_iso.py <iso> <arm64|riscv64|loongarch>
 
 Checks the ISO 9660 descriptors, the El Torito UEFI boot entry, the embedded
 FAT ESP, and the published /EFI/BOOT/<bootfile> payload (PE32+ ARM64 or
@@ -18,6 +18,7 @@ SECTOR = 2048
 MAGICS = {
     "arm64": ("BOOTAA64.EFI", b"MZ"),
     "riscv64": ("BOOTRV64.ELF", b"\x7fELF"),
+    "loongarch": ("BOOTLOONGARCH64.EFI", b"MZ"),
 }
 
 
@@ -38,6 +39,10 @@ def find_dir_entry(data: bytes, dir_lba: int, name: str) -> "tuple[int, int] | N
         name_len = data[pos + 32]
         entry = data[pos + 33 : pos + 33 + name_len]
         if entry == name.encode("ascii"):
+            lba = struct.unpack_from("<I", data, pos + 2)[0]
+            sz = struct.unpack_from("<I", data, pos + 10)[0]
+            return lba, sz
+        if name_len > 1 and entry == name.encode("utf-16-be"):
             lba = struct.unpack_from("<I", data, pos + 2)[0]
             sz = struct.unpack_from("<I", data, pos + 10)[0]
             return lba, sz
@@ -75,18 +80,21 @@ def check(path: Path, arch: str) -> "int":
     if not (data[esp] == 0xEB and data[esp + 2] == 0x90):
         return fail("embedded ESP is not a FAT boot sector")
 
-    root_lba = struct.unpack_from("<I", data, 16 * SECTOR + 156 + 2)[0]
+    # The published tree lives in the primary descriptor (8.3 names) and in
+    # the Joliet descriptor (real names). BOOTLOONGARCH64.EFI is longer than
+    # 8.3, so the lookup has to go through Joliet.
+    root_lba = struct.unpack_from("<I", data, 17 * SECTOR + 156 + 2)[0]
     efi_dir = find_dir_entry(data, root_lba, "EFI")
     if efi_dir is None:
-        return fail("ISO has no /EFI directory")
+        return fail("ISO has no /EFI directory in the Joliet tree")
     boot_dir = find_dir_entry(data, efi_dir[0], "BOOT")
     if boot_dir is None:
-        return fail("ISO has no /EFI/BOOT directory")
-    spec = boot_name + ";1"
-    payload = find_dir_entry(data, boot_dir[0], spec)
+        return fail("ISO has no /EFI/BOOT directory in the Joliet tree")
+    payload = find_dir_entry(data, boot_dir[0], boot_name)
     if payload is None:
-        return fail(f"ISO has no /EFI/BOOT/{spec}")
+        return fail(f"ISO has no /EFI/BOOT/{boot_name} in the Joliet tree")
     lba, size = payload
+    spec = boot_name
     if size < 4 or data[lba * SECTOR : lba * SECTOR + len(magic)] != magic:
         return fail(f"/EFI/BOOT/{spec} has no {arch} image magic")
     print(

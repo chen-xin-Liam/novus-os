@@ -63,9 +63,12 @@
 #   make check-riscv64         -> RISCV64 portability gate only
 #   make arm64-iso             -> out/novus-arm64.iso (UEFI El Torito)
 #   make riscv64-iso           -> out/novus-riscv64.iso (ELF payload)
+#   make ARCH=loongarch        -> LoongArch (LA64) ELF + exception table
+#   make loongarch-iso         -> out/novus-loongarch.iso (PE32+ payload)
+#   make loongarch-boot        -> boot the LoongArch image under EDK2 in QEMU
 ARCH ?= x86_64
-ifeq ($(filter $(ARCH),x86_64 arm64 riscv64),)
-$(error unsupported ARCH=$(ARCH); expected x86_64, arm64 or riscv64)
+ifeq ($(filter $(ARCH),x86_64 arm64 riscv64 loongarch),)
+$(error unsupported ARCH=$(ARCH); expected x86_64, arm64, riscv64 or loongarch)
 endif
 
 # Cross toolchain prefix; override on the command line with CROSS=<prefix>.
@@ -76,7 +79,8 @@ OBJCOPY := $(CROSS)objcopy
 WINDRES := $(CROSS)windres
 
 # Fail early with a clear message when the x86_64 cross compiler is missing.
-# ARCH=arm64 / ARCH=riscv64 ports use clang/lld directly and never need mingw-w64.
+# The ARCH=arm64 / riscv64 / loongarch ports use clang/lld directly and never
+# need mingw-w64.
 ifeq ($(ARCH),x86_64)
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
@@ -84,7 +88,8 @@ $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
           arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
-          arm64-iso riscv64-iso check-port-iso,$(MAKECMDGOALS)),)
+          loongarch-efi loongarch check-loongarch loongarch-boot arm64-iso \
+          riscv64-iso loongarch-iso check-port-iso,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -493,11 +498,13 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 .PHONY: all core debug run clean banner
 
 ifeq ($(ARCH),arm64)
-# ARCH=arm64 / ARCH=riscv64 make the default goal build the selected port
-# baseline, not the x86_64 image (whose kernel core is arch-specific).
+# ARCH=arm64 / riscv64 / loongarch make the default goal build the selected
+# port baseline, not the x86_64 image (whose kernel core is arch-specific).
 all: arm64-efi
 else ifeq ($(ARCH),riscv64)
 all: riscv64-efi
+else ifeq ($(ARCH),loongarch)
+all: loongarch-efi
 else
 all: banner out/NOVUS.EFI
 endif
@@ -944,15 +951,19 @@ clean:
 # ELF with the exception vector table; 'check-portability' runs the same gate.
 ARM64_OUT := build/arm64
 RISCV64_OUT := build/riscv64
+LOONGARCH_OUT := build/loongarch
 
 ifeq ($(ARCH),arm64)
 .DEFAULT_GOAL := arm64-efi
 else ifeq ($(ARCH),riscv64)
 .DEFAULT_GOAL := riscv64-efi
+else ifeq ($(ARCH),loongarch)
+.DEFAULT_GOAL := loongarch-efi
 endif
 
 .PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
-        arm64-iso riscv64-iso check-port-iso
+        loongarch-efi loongarch check-loongarch loongarch-boot \
+        arm64-iso riscv64-iso loongarch-iso check-port-iso
 
 arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
@@ -982,7 +993,27 @@ riscv64-iso:
 	bash scripts/port-iso.sh riscv64
 	python3 scripts/check_port_iso.py out/novus-riscv64.iso riscv64
 
-check-port-iso: arm64-iso riscv64-iso
+# LoongArch 64-bit port baseline (LA464). lld-link has no LoongArch machine
+# type, so this builds an ELF64 image with the exception vector table
+# instead of a PE32+ EFI application; see docs/LoongArch 移植说明.md.
+loongarch-efi loongarch:
+	@mkdir -p $(LOONGARCH_OUT)
+	bash scripts/loongarch-portability.sh
+
+check-loongarch:
+	bash scripts/loongarch-portability.sh
+
+# End-to-end proof under real firmware: loads the PE32+/LoongArch image in
+# QEMU with EDK2 and checks that efi_main actually ran. Reports SKIP when
+# qemu-system-loongarch64 or the firmware package is missing.
+loongarch-boot:
+	bash scripts/loongarch-boot-test.sh
+
+loongarch-iso:
+	bash scripts/port-iso.sh loongarch
+	python3 scripts/check_port_iso.py out/novus-loongarch.iso loongarch
+
+check-port-iso: arm64-iso riscv64-iso loongarch-iso
 
 # ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)
