@@ -28,7 +28,7 @@
 | Term | Meaning | Notes |
 |---|---|---|
 | **Novus OS** | Project name | x86_64 UEFI desktop OS, GPLv2, self-developed |
-| **V0.0.1** | Current release version | No release tag yet; `VERSION` is the single source of truth |
+| **V0.0.2** | Current release version | In development; 0.0.1 is tagged (`v0.0.1`); `VERSION` is the single source of truth |
 | **M0–M12** | Development milestones | **Not** release version numbers |
 | **NovusFS** | Self-developed filesystem | Dual superblock + WAL + Merkle; magic `NOVS`, version `0x00030000` |
 | **NovusDisplay / nd** | Graphics stack | Framebuffer HAL → 2D renderer → nvgui → desktop; prefix `nd_*` |
@@ -222,7 +222,7 @@
 | **Nuomi (device) vs Nuomi_pl (host)** | former = `no_std` heapless interpreter; latter = C reference with GC and NUC toolchain |
 | **cppcc vs nucgen** | compiler front+codegen vs NUC serializer backend |
 | **E2E=1 vs production** | Test anchors only in E2E builds; `make clean` before switching |
-| **M0–M12 vs 0.0.1** | milestones are development stages, not release versions; the current release version is 0.0.1 |
+| **M0–M12 vs 0.0.2** | milestones are development stages, not release versions; the current release version is 0.0.2 |
 | **Shared log ring vs klog** | 4 KiB boot ring in shared memory tail vs 32 KiB kernel ring |
 | **WARN vs failure** | Most self-test failures log WARN and continue; WARN ≠ pass |
 | **spec goal vs implemented** | CAP, Secure Boot, TRNG, MicroPython, generic exec are roadmap only |

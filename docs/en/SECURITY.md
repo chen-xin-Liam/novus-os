@@ -29,7 +29,7 @@
 
 | Object | Status |
 |---|---|
-| Current main branch / 0.0.1 (unreleased) | Current baseline; security issues fixed by priority |
+| Current main branch / 0.0.2 (in development, 0.0.1 released) | Current baseline; security issues fixed by priority |
 | M0–M11 historical milestone images | Historical reference only; no security backports guaranteed |
 | Custom branches, external images, private signing keys | Out of scope |
 | Physical hardware deployment | Project validates mainly on QEMU/UEFI; no production security guarantee |

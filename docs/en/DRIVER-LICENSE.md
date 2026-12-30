@@ -63,7 +63,7 @@ Version:      <version>
 Vendor:       <vendor/author>
 License:      <proprietary license name>
 ABI Version:  <e.g. NUC 0x0100 / NKM major 1>
-Kernel:       <supported Novus OS version, e.g. 0.0.1>
+Kernel:       <supported Novus OS version, e.g. 0.0.2>
 Signature:    <signing key fingerprint or vendor key ID>
 Notice:       This is a third-party closed-source driver.
               It is NOT an official Novus OS component.
