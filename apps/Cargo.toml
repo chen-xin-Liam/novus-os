@@ -78,6 +78,9 @@ path = "src/bin/services.rs"
 name = "regedit"
 path = "src/bin/regedit.rs"
 [[bin]]
+name = "diskmgmt"
+path = "src/bin/diskmgmt.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
