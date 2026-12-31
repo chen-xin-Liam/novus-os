@@ -914,6 +914,11 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] sync selftest failed (deferred)");
   }
   novus_timeline("deferred sync");
+  /* 15-4 (完成度总表): the ACPI power button. power_init() already
+   * enabled PWRBTN_EN and SCI_EN; the IRQ layer is live now, so the
+   * handler takes its line here. */
+  power_sci_deferred();
+  novus_timeline("deferred sci");
   /* 2-5 (完成度总表): HPET main-counter monotonicity, now that the
    * deferred phase has time to yield between two reads. */
   if (hpet_selftest() != 0) {
