@@ -277,6 +277,7 @@ kernel/sysapps.c \
        fs/novusfs/novusfs.c \
        fs/novusfs/rootfs.c \
        fs/vfs.c \
+    fs/procfs.c \
        fs/vfs_mount.c \
        fs/exfat/exfat.c \
        fs/fat/fat.c \
