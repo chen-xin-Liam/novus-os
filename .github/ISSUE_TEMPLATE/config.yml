@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Novus OS 文档与常见问题
+    url: https://github.com/chen-xin-Liam/novus-os/blob/main/docs/FAQ.md
+    about: 安装、启动、校验与已知限制请先查阅 FAQ 与用户手册。
+  - name: 安全漏洞私密报告
+    url: https://github.com/chen-xin-Liam/novus-os/security/advisories/new
+    about: 请勿在公开 Issue 披露未修复漏洞，按 SECURITY.md §2 私密报告。
