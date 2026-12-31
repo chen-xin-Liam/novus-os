@@ -43,3 +43,19 @@ fn in_memory_source_is_supported() {
     let result = compile(&input, &CompileOptions::default(), Target::Nuc).unwrap();
     assert!(result.success(), "{:?}", result.diagnostics);
 }
+
+#[test]
+fn compiles_ncgl_triangle_example_for_nuc() {
+    let mut options = CompileOptions::default();
+    options.include_dirs.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("include"),
+    );
+    let result = compile(&source("ncgl_triangle.cc"), &options, Target::Nuc).unwrap();
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let artifact = result.artifact.expect("missing NUC artifact");
+    assert_eq!(artifact.target, Target::Nuc);
+    assert!(artifact.bytes.len() > 512);
+}

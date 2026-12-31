@@ -255,7 +255,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-H09 | 网络单 TCP 会话、无窗口缩放/选项/拥塞控制、1s 重传 3 次、DNS 单事务、收包轮询（`net_tcp.c:2-10`、`net.h:130-131`、`net.c:522-524`） | 不能作为通用网络栈 | P2 |
 | G-H10 | SMP 默认启用但只有 A/B 两核，SIPI 失败降级单核；多 AP 未实现（`smp.c:34-36,184-192`） | 多核扩展受限 | P2 |
 | G-H11 | WC 真机吞吐未测、帧预算未系统化（`GPU 2D 文档:66-70`） | 性能基线缺失 | P2 |
-| G-H12 | 无 OpenGL/OpenCL/Vulkan/DX11/DX12 实现（README:313 为规范宣称；代码中零命中） | 3D/高性能图形不可用 | P3 |
+| G-H12 | NCOpenGL 仅实现 CPU 固定点 OpenGL 1.x 子集（`drivers/gpu/drm/ncgl.c`，`SYS_NCGL=83`）；OpenCL/Vulkan/DX11/DX12 仍无实现，OpenGL 2.1 全量/着色器/硬件加速未做 | 3D 能力有限，仅软件固定管线子集 | P3 |
 
 ---
 
@@ -356,7 +356,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 
 | ID | 任务 | 说明 |
 |---|---|---|
-| P5-01 | 3D/高性能图形 API | OpenGL/OpenCL/Vulkan/DX11/DX12 子集；必须先有 P3-01/P3-02 的硬件通道 |
+| P5-01 | 3D/高性能图形 API | [部分] NCOpenGL CPU 固定点 OpenGL 1.x 子集（`include/ncgl/ncgl.h`、`drivers/gpu/drm/ncgl.c`、cppcc `ncgl_call`/`SYS_NCGL=83`，宿主 55 checks 0 failures）；OpenGL 完整管线/OpenCL/Vulkan/DX11/DX12 及硬件通道待做 |
 | P5-02 | 完整 OOM 与优先级回收 | 按进程优先级回收、用户弹窗提示，LowMem/Full 模式策略可配置 |
 | P5-03 | 多用户与文件权限 | 在 P1-05 的 owner/rwx 上建立用户/组与会话隔离 |
 | P5-04 | 应用商店与签名分发 | NUP 安装包 + 签名验证 + 灰度/回滚与更新体系打通 |
@@ -432,3 +432,5 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 |---|---|---|
 | v1.0 | 2026-11-27 | 首次全量盘点：覆盖全部源码目录、31 份 `docs/`、SECURITY/CONTRIBUTING/README/changes、`.trae/specs/` 与 `.codebuddy/plans/`；建立 M0–M12 状态表、12 项文档漂移清单、40+ 条差距条目与 P0–P5 分阶段任务。 |
 | v1.1 | 2026-12-31 | 第 691 批浏览器现代网页渲染：HTTP 响应上限 16KB→128KB 并发送 HTTP/1.1 桌面请求头；重写 CSS 解析支持 `@media`/`@supports`/`@layer` 与 CSS 变量 `var()`；支持 `:root/:not/:is/:where`、Tailwind 转义类名、作者字体/字号覆盖、`background` 简写取色与 `.sr-only` 隐藏；隐藏 `hidden`/`inert`/`aria-hidden`/关闭 `<dialog>`，跳过 `template/svg/canvas`，补 `iframe/video/audio` 占位；外链 CSS/JS 解压。验证见 `docs/第691批-浏览器现代网页渲染媒体查询CSS变量与HTML5语义.md`。 |
+| v1.2 | 2026-12-31 | 第 692 批：新增 NCOpenGL CPU 固定点 OpenGL 1.x 子集（`include/ncgl/ncgl.h`、`include/ncgl/ncgl.hpp`、`drivers/gpu/drm/ncgl.c`）、`SYS_NCGL=83` 内核网关与 cppcc `ncgl_call` 内建；宿主 C/C++ 用例 55 checks + PASS，`check_svc_abi` 17/17；G-H12/P5-01 更新为部分。 |
+

@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67)
+                 60 | 66 | 67 | 83)
 }
 
 /// One operation, by whichever path it travels on.
