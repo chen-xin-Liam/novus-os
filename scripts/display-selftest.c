@@ -671,6 +671,126 @@ static void check_staged_wallpaper(const UINT8 *jpeg, UINT32 length) {
   puts("[TEST] staged package, photo repaint and failed selection rollback PASS");
 }
 
+/* State transitions: hover and press are an animated weight, not a state
+ * bit that flips the look in one frame. The easing curves are LVGL's
+ * ease-out / ease-in-out shapes in integer maths, and the ramp is counted
+ * in shell ticks (100 Hz, so 8 ticks is the 80 ms hover fade). */
+static void check_state_animation(nd_surface_t *s) {
+  nd_event_t   ev;
+  nd_damage_t  dmg;
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *btn;
+  UINT32       i;
+  UINT16       prev;
+  nd_color_t   cold;
+  nd_color_t   warm;
+
+  REQUIRE(ctx != NULL);
+  REQUIRE(ng_ease_linear(0) == 0u && ng_ease_linear(1000) == 1000u);
+  REQUIRE(ng_ease_out_cubic(0) == 0u && ng_ease_out_cubic(1000) == 1000u);
+  REQUIRE(ng_ease_in_out_cubic(0) == 0u && ng_ease_in_out_cubic(1000) == 1000u);
+  REQUIRE(ng_ease_out_cubic(500) > 500u);          /* fast first, settles */
+  REQUIRE(ng_ease_out_cubic(250) < ng_ease_out_cubic(500));
+  REQUIRE(ng_ease_out_cubic(500) < ng_ease_out_cubic(750));
+  REQUIRE(ng_ease_in_out_cubic(500) == 500u);
+  REQUIRE(ng_ease_in_out_cubic(250) + ng_ease_in_out_cubic(750) == 1000u);
+  REQUIRE(ng_anim_weight(0) == 0u && ng_anim_weight(1000) == 255u);
+  REQUIRE(ng_anim_weight(500) > 128u);
+
+  REQUIRE(ng_color_mix(ND_RGB(0, 0, 0), ND_RGB(255, 255, 255), 0) ==
+          ND_RGB(0, 0, 0));
+  REQUIRE(ng_color_mix(ND_RGB(0, 0, 0), ND_RGB(255, 255, 255), 256) ==
+          ND_RGB(255, 255, 255));
+  {
+    nd_color_t mid = ng_color_mix(ND_RGB(0, 0, 0), ND_RGB(255, 255, 255), 128);
+
+    REQUIRE(ND_RED(mid) >= 127u && ND_RED(mid) <= 128u);
+  }
+
+  btn = ng_button(ng_create(ctx->root, NG_BUTTON, 40, 40, 160, 36), "OK", 0);
+  REQUIRE(btn != NULL);
+  ng_layout();
+  REQUIRE(btn->hover_p == 0u && btn->press_p == 0u);
+  REQUIRE(ng_tick() == 0); /* nothing hovered: no work, no damage */
+
+  /* Pointer enters: the state bit flips at once, the weight ramps. */
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_MOUSE_MOVE;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_HOVER) != 0u);
+  REQUIRE(btn->hover_p == 0u); /* not until a tick runs */
+
+  prev = 0u;
+  for (i = 0u; i < NG_ANIM_HOVER_TICKS; i++) {
+    REQUIRE(ng_tick() == 1);
+    REQUIRE(btn->hover_p > prev);
+    prev = btn->hover_p;
+  }
+  REQUIRE(btn->hover_p == 1000u);
+  REQUIRE(ng_anim_weight(btn->hover_p) == 255u);
+  REQUIRE(ng_tick() == 0); /* settled */
+
+  /* Pointer leaves: it fades back out over the same number of ticks. */
+  ev.x = 2;
+  ev.y = 2;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_HOVER) == 0u);
+  for (i = 0u; i < NG_ANIM_HOVER_TICKS; i++) {
+    REQUIRE(ng_tick() == 1);
+  }
+  REQUIRE(btn->hover_p == 0u);
+  REQUIRE(ng_tick() == 0);
+
+  /* Press ramps on its own, shorter clock and damages the widget. */
+  ev.type = ND_EV_MOUSE_DOWN;
+  ev.button = ND_BUTTON_LEFT;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ng_dispatch(&ev);
+  REQUIRE((btn->state & NG_ST_PRESSED) != 0u);
+  nd_damage_reset(&dmg);
+  for (i = 0u; i < NG_ANIM_PRESS_TICKS; i++) {
+    REQUIRE(ng_tick() == 1);
+  }
+  REQUIRE(btn->press_p == 1000u);
+  REQUIRE(ng_take_damage_region(&dmg) == 1);
+  REQUIRE(!nd_damage_empty(&dmg));
+  ev.type = ND_EV_MOUSE_UP;
+  ng_dispatch(&ev);
+
+  /* A disabled control neither hovers nor presses. */
+  ng_set_enabled(btn, 0);
+  btn->hover_p = 0u;
+  btn->press_p = 0u;
+  ev.type = ND_EV_MOUSE_MOVE;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ng_dispatch(&ev);
+  for (i = 0u; i < NG_ANIM_HOVER_TICKS + 1u; i++) {
+    (void)ng_tick();
+  }
+  REQUIRE(btn->hover_p == 0u && btn->press_p == 0u);
+
+  /* An intermediate weight is actually painted: the pill at half hover
+   * differs from the pill at rest. */
+  ng_set_enabled(btn, 1);
+  ng_focus_set(0);
+  btn->state = 0u;
+  nd_clear(s, ND_RGB(10, 20, 30));
+  btn->hover_p = 0u;
+  btn->press_p = 0u;
+  ng_render_all();
+  cold = nd_get_pixel(s, btn->abs.x + btn->abs.w / 2, btn->abs.y + 6);
+  nd_clear(s, ND_RGB(10, 20, 30));
+  btn->hover_p = 500u;
+  ng_render_all();
+  warm = nd_get_pixel(s, btn->abs.x + btn->abs.w / 2, btn->abs.y + 6);
+  REQUIRE(cold != warm);
+  ng_shutdown();
+}
+
 int main(int argc, char **argv) {
   nd_surface_t surface;
   nd_selftest();
@@ -688,6 +808,7 @@ int main(int argc, char **argv) {
   check_middle_button_inert(&surface);
   check_tile_disabled_ink(&surface);
   check_repaints(&surface);
+  check_state_animation(&surface);
   check_wallpaper();
   nd_surface_destroy(&surface);
   if (argc == 3) {

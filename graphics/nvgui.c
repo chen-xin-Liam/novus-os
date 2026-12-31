@@ -35,6 +35,119 @@ static int rect_hits(nd_rect_t a, nd_rect_t b) {
   return !nd_rect_empty(nd_rect_intersect(a, b));
 }
 
+/* ---- state transitions ------------------------------------------------ */
+
+/* Easing curves (input and output in 0..1000). These are the shapes LVGL
+ * ships as lv_anim_path_ease_out / lv_anim_path_ease_in_out, written out
+ * with integer maths so the kernel needs no floating point. */
+UINT32 ng_ease_linear(UINT32 x) { return (x > 1000u) ? 1000u : x; }
+
+UINT32 ng_ease_out_cubic(UINT32 x) {
+  UINT32 inv;
+
+  if (x >= 1000u) {
+    return 1000u;
+  }
+  inv = 1000u - x;
+  return 1000u - (inv * inv * inv) / 1000000u;
+}
+
+UINT32 ng_ease_in_out_cubic(UINT32 x) {
+  UINT32 inv;
+
+  if (x >= 1000u) {
+    return 1000u;
+  }
+  if (x < 500u) {
+    return (4u * x * x * x) / 1000000u;
+  }
+  inv = 1000u - x;
+  return 1000u - (4u * inv * inv * inv) / 1000000u;
+}
+
+UINT32 ng_anim_weight(UINT16 progress) {
+  UINT32 p = (progress > 1000u) ? 1000u : (UINT32)progress;
+
+  return (ng_ease_out_cubic(p) * 255u) / 1000u;
+}
+
+nd_color_t ng_color_mix(nd_color_t a, nd_color_t b, UINT32 t) {
+  INT32 r;
+  INT32 g;
+  INT32 bl;
+  INT32 al;
+
+  if (t == 0u) {
+    return a;
+  }
+  if (t >= 256u) {
+    return b;
+  }
+  r = (INT32)ND_RED(a) + (((INT32)ND_RED(b) - (INT32)ND_RED(a)) * (INT32)t) / 256;
+  g = (INT32)ND_GREEN(a) +
+      (((INT32)ND_GREEN(b) - (INT32)ND_GREEN(a)) * (INT32)t) / 256;
+  bl = (INT32)ND_BLUE(a) +
+       (((INT32)ND_BLUE(b) - (INT32)ND_BLUE(a)) * (INT32)t) / 256;
+  al = (INT32)ND_ALPHA(a) +
+       (((INT32)ND_ALPHA(b) - (INT32)ND_ALPHA(a)) * (INT32)t) / 256;
+  return ND_ARGB((UINT8)al, (UINT8)r, (UINT8)g, (UINT8)bl);
+}
+
+static UINT16 anim_step(UINT16 cur, UINT16 target, UINT16 step) {
+  if (cur < target) {
+    return (UINT16)((target - cur <= step) ? target : cur + step);
+  }
+  if (cur > target) {
+    return (UINT16)((cur - target <= step) ? target : cur - step);
+  }
+  return cur;
+}
+
+int ng_tick(void) {
+  const UINT16 hover_step =
+    (UINT16)((1000u + NG_ANIM_HOVER_TICKS - 1u) / NG_ANIM_HOVER_TICKS);
+  const UINT16 press_step =
+    (UINT16)((1000u + NG_ANIM_PRESS_TICKS - 1u) / NG_ANIM_PRESS_TICKS);
+  UINT32 i;
+  int    changed = 0;
+
+  if (!g_ready) {
+    return 0;
+  }
+  for (i = 0; i < g_used; i++) {
+    ng_widget_t *w = &g_pool[i];
+    UINT16       th = 0u;
+    UINT16       tp = 0u;
+    UINT16       nh;
+    UINT16       np;
+
+    if ((w->flags & NG_WF_ENABLED) != 0u) {
+      if ((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u) {
+        th = 1000u;
+      }
+      if ((w->state & NG_ST_PRESSED) != 0u) {
+        tp = 1000u;
+      }
+    }
+    if ((w->flags & NG_WF_VISIBLE) == 0u) {
+      /* Not on screen: jump to the target so that showing it later starts
+       * from the right value instead of replaying a stale fade. */
+      w->hover_p = th;
+      w->press_p = tp;
+      continue;
+    }
+    nh = anim_step(w->hover_p, th, hover_step);
+    np = anim_step(w->press_p, tp, press_step);
+    if (nh != w->hover_p || np != w->press_p) {
+      w->hover_p = nh;
+      w->press_p = np;
+      changed = 1;
+      ng_damage_widget(w);
+    }
+  }
+  return changed;
+}
+
 static UINT32 default_flags(ng_type_t t) {
   switch (t) {
   case NG_BUTTON:
@@ -831,8 +944,10 @@ static void draw_button(ng_widget_t *w) {
 
   /* Tile style: icon above a caption, chrome only under the pointer. */
   if (w->u.button.icon != 0u) {
-    UINT8 hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
-    UINT8 pressed = (UINT8)((w->state & NG_ST_PRESSED) != 0u);
+    /* Animated weights: the pointer wash and the accent ink fade in over
+     * NG_ANIM_HOVER_TICKS instead of appearing in one frame. */
+    UINT32 hot = ng_anim_weight(w->hover_p);
+    UINT32 pressed = ng_anim_weight(w->press_p);
     /* A tile the shell has filtered out must read as filtered out. The
      * launcher dims every entry with ng_set_enabled() while the search box
      * holds a query, and button_fire() refuses to launch a disabled one -
@@ -853,14 +968,16 @@ static void draw_button(ng_widget_t *w) {
      * dark wallpaper. Those tiles sample what is actually behind them and
      * take both the ink and the pointer wash from that sample. */
     nd_color_t ink = t->text;
-    nd_color_t plate = pressed ? t->ctrl_border : t->ctrl_hover;
+    nd_color_t plate = t->ctrl_hover;
+    nd_color_t plate_pressed = t->ctrl_border;
 
     if ((w->flags & NG_WF_INK_PAPER) != 0u) {
       int light = nd_wallpaper_luma(w->abs, t->desktop_bottom) >= 150u;
 
       ink = light ? ND_RGB(24, 32, 44) : ND_RGB(255, 255, 255);
-      plate = light ? ND_ARGB(pressed ? 235u : 200u, 255, 255, 255)
-                    : ND_ARGB(pressed ? 185u : 150u, 12, 20, 32);
+      plate = light ? ND_ARGB(200u, 255, 255, 255) : ND_ARGB(150u, 12, 20, 32);
+      plate_pressed = light ? ND_ARGB(235u, 255, 255, 255)
+                            : ND_ARGB(185u, 12, 20, 32);
       if (disabled != 0u) {
         /* Mid grey clears both wallpapers: the sampled ink is either near
          * black or near white, and dimming towards the wrong end of that
@@ -875,18 +992,25 @@ static void draw_button(ng_widget_t *w) {
       pressed = 0u;
     }
 
-    if (hot) {
-      nd_round_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                               w->abs.h - 4), 8, plate);
+    if (hot != 0u) {
+      nd_color_t wash = ng_color_mix(plate, plate_pressed, pressed);
+      UINT32     a = (ND_ALPHA(wash) * hot) / 255u;
+
+      if (a != 0u) {
+        nd_round_blend_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2,
+                                       w->abs.w - 4, w->abs.h - 4),
+                            8, wash, (UINT8)a);
+      }
     }
     if (w->u.button.img != 0) {
       const nd_icon_t *ic = w->u.button.img;
 
       nd_icon_blit(s, ic, w->abs.x + w->abs.w / 2 - (INT32)(ic->w / 2u),
-                   icon_y + (glyph - (INT32)ic->h) / 2, ink, 255);
+                   icon_y + (glyph - (INT32)ic->h) / 2,
+                   ng_color_mix(ink, t->accent, hot), 255);
     } else {
       icon_glyph(s, w->abs.x + w->abs.w / 2, icon_y, glyph, w->u.button.icon,
-                 hot ? t->accent : ink);
+                 ng_color_mix(ink, t->accent, hot));
     }
     if (w->u.button.text != 0 && w->u.button.text[0] != '\0') {
       tw = nd_text_width(w->u.button.text, scale);
@@ -898,40 +1022,41 @@ static void draw_button(ng_widget_t *w) {
     return;
   }
 
-  if ((w->state & NG_ST_PRESSED) != 0u) {
-    bg = t->accent;
-    fg = t->accent_text;
-  } else if ((w->flags & NG_WF_ENABLED) == 0u) {
-    bg = t->ctrl_bg;
-    fg = t->text_dim;
-  } else if ((w->state & NG_ST_HOVER) != 0u) {
-    bg = t->ctrl_hover;
-    fg = t->text;
-  } else {
-    bg = t->ctrl_bg;
-    fg = t->text;
-  }
-  /* Liquid Glass pill: a capsule rather than the old 6 px rectangle, a
-   * translucent body so the surface behind it still shows, and the specular
-   * rim that makes it read as a lens instead of a sticker. */
+  /* Animated state weights (0..255). Colour and body alpha are functions
+   * of them, so hover and press fade rather than snap - the same idea as
+   * LVGL's style properties per LV_STATE_*, with the state reached over
+   * NG_ANIM_HOVER_TICKS instead of in one frame. */
   {
-    INT32 br = w->abs.h / 2;
-    UINT8 body = 150u;
+    UINT32 hot = ng_anim_weight(w->hover_p);
+    UINT32 pressed = ng_anim_weight(w->press_p);
 
-    if ((w->state & NG_ST_PRESSED) != 0u) {
-      body = 212u;
-    } else if ((w->state & NG_ST_HOVER) != 0u) {
-      body = 186u;
-    }
     if ((w->flags & NG_WF_ENABLED) == 0u) {
-      body = 116u;
+      bg = t->ctrl_bg;
+      fg = t->text_dim;
+    } else {
+      bg = ng_color_mix(t->ctrl_bg, t->ctrl_hover, hot);
+      bg = ng_color_mix(bg, t->accent, pressed);
+      fg = ng_color_mix(t->text, t->accent_text, pressed);
     }
-    nd_round_blend_rect(s, w->abs, br, bg, body);
-    nd_round_rim(s, w->abs, br, 96u, 28u);
-    if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
-      nd_round_frame(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
-                                w->abs.h - 6),
-                     br - 3, 1, t->accent);
+    /* Liquid Glass pill: a capsule rather than the old 6 px rectangle, a
+     * translucent body so the surface behind it still shows, and the specular
+     * rim that makes it read as a lens instead of a sticker. */
+    {
+      INT32 br = w->abs.h / 2;
+      UINT8 body = 150u;
+
+      if ((w->flags & NG_WF_ENABLED) == 0u) {
+        body = 116u;
+      } else {
+        body = (UINT8)(150u + (36u * hot) / 255u + (26u * pressed) / 255u);
+      }
+      nd_round_blend_rect(s, w->abs, br, bg, body);
+      nd_round_rim(s, w->abs, br, 96u, 28u);
+      if ((w->state & NG_ST_FOCUS) != 0u && (w->state & NG_ST_PRESSED) == 0u) {
+        nd_round_frame(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
+                                  w->abs.h - 6),
+                       br - 3, 1, t->accent);
+      }
     }
   }
   tw = nd_text_width(w->u.button.text, NG_TEXT_SCALE);
@@ -1621,18 +1746,21 @@ static void draw_icon(ng_widget_t *w) {
   nd_surface_t     *s = g_ctx.surf;
   const ng_theme_t *t = &g_ctx.theme;
   UINT8             b = (w->u.icon.size != 0u) ? w->u.icon.size : 20u;
-  UINT8             hot = (UINT8)((w->state & (NG_ST_HOVER | NG_ST_PRESSED)) != 0u);
-  nd_color_t        fg = hot ? t->accent : t->text;
+  UINT32            hot = ng_anim_weight(w->hover_p);
+  UINT32            pressed = ng_anim_weight(w->press_p);
+  nd_color_t        fg = ng_color_mix(t->text, t->accent, hot);
   INT32             cx = w->abs.x + w->abs.w / 2;
   INT32             cy = w->abs.y + w->abs.h / 2;
 
-  if ((w->state & NG_ST_HOVER) != 0u) {
-    nd_round_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
-                             w->abs.h - 4), 6, t->ctrl_hover);
+  if (hot != 0u) {
+    nd_round_blend_rect(s, nd_rect(w->abs.x + 2, w->abs.y + 2, w->abs.w - 4,
+                                   w->abs.h - 4),
+                        6, t->ctrl_hover, (UINT8)hot);
   }
-  if ((w->state & NG_ST_PRESSED) != 0u) {
-    nd_round_rect(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
-                             w->abs.h - 6), 5, t->ctrl_border);
+  if (pressed != 0u) {
+    nd_round_blend_rect(s, nd_rect(w->abs.x + 3, w->abs.y + 3, w->abs.w - 6,
+                                   w->abs.h - 6),
+                        5, t->ctrl_border, (UINT8)pressed);
   }
   if ((w->flags & NG_WF_ENABLED) == 0u) {
     fg = t->text_dim;

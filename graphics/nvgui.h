@@ -160,6 +160,13 @@ struct ng_widget {
   nd_rect_t    abs;  /* recomputed by ng_layout */
   UINT32       flags;
   UINT32       state;
+  /* Animated hover/press progress, 0..1000, advanced by ng_tick() and
+   * read through ng_anim_weight() (0..255). The widget's appearance is
+   * a function of these, so a state change fades in over NG_ANIM_*_TICKS
+   * instead of snapping - the same state-selector idea LVGL styles get
+   * from LV_STATE_*, but driven by an animation instead of a lookup. */
+  UINT16       hover_p;
+  UINT16       press_p;
   ng_widget_t *parent;
   ng_widget_t *first;
   ng_widget_t *next;
@@ -278,6 +285,32 @@ struct ng_ctx {
   nd_damage_t   damage;
   ng_theme_t    theme;
 };
+
+/* ---- state transitions (LVGL-inspired animation) --------------------- */
+
+/* The shell tick runs at 100 Hz, so eight ticks is the 80 ms hover fade the
+ * design language asks for ("悬停 80 ms 过渡到 subtle"). Press is quicker:
+ * a button that waits to look pressed reads as dropped input. */
+#define NG_ANIM_HOVER_TICKS 8u
+#define NG_ANIM_PRESS_TICKS 3u
+
+/* Easing curves, input and output in 0..1000. Same three shapes LVGL's
+ * lv_anim_path_* offers; ease-out is the default because a control that
+ * arrives fast and settles reads as responsive. */
+UINT32 ng_ease_linear(UINT32 x);
+UINT32 ng_ease_out_cubic(UINT32 x);
+UINT32 ng_ease_in_out_cubic(UINT32 x);
+
+/* Eased weight (0..255) of an animation progress value (0..1000). */
+UINT32 ng_anim_weight(UINT16 progress);
+
+/* Blend two ARGB colours; t is 0..256 (0 = a, 256 = b). */
+nd_color_t ng_color_mix(nd_color_t a, nd_color_t b, UINT32 t);
+
+/* Advance every widget's hover/press animation by one tick. Changed widgets
+ * damage themselves so the next frame repaints them. Returns 1 when anything
+ * changed. Call once per shell tick, before damage is collected. */
+int ng_tick(void);
 
 /* Reset the pool and bind the context to a surface. Returns NULL when the
  * surface is not drawable. */
