@@ -30,6 +30,7 @@
 #include "smp.h"
 #include "sched.h"
 #include "sync.h"
+#include "pci_msi.h"
 #include "nuc.h"
 #include "clock.h"
 #include "irqctx.h"
@@ -376,7 +377,7 @@ static int hpet_selftest(void) {
   int i;
 
   if (g_hpet == NULL) {
-    kputs("[HPET] selftest skipped: no timer\n");
+    klog_emit(KLOG_INFO, "[HPET] selftest skipped: no timer");
     return 0;
   }
   ns0 = hpet_ns();
@@ -385,12 +386,38 @@ static int hpet_selftest(void) {
   }
   ns1 = hpet_ns();
   if (ns1 <= ns0) {
-    kputs("[HPET] selftest FAIL: counter not advancing\n");
+    klog_emit(KLOG_ERR, "[HPET] selftest FAIL: counter not advancing");
     return 1;
   }
-  kputs("[HPET] selftest PASS: +");
-  kputs_dec(ns1 - ns0);
-  kputs(" ns over 64 yields\n");
+  {
+    char buf[64];
+    UINTN n = 0;
+    UINT64 mag = ns1 - ns0;
+    char digits[20];
+    int dn = 0;
+    static const char pre[] = "[HPET] selftest PASS: +";
+    static const char post[] = " ns over 64 yields";
+    UINTN k;
+
+    if (mag == 0u) {
+      digits[dn++] = '0';
+    }
+    while (mag > 0u) {
+      digits[dn++] = (char)('0' + (int)(mag % 10u));
+      mag /= 10u;
+    }
+    for (k = 0; k < sizeof(pre) - 1u && n < sizeof(buf) - 1u; k++) {
+      buf[n++] = pre[k];
+    }
+    while (dn > 0 && n < sizeof(buf) - 1u) {
+      buf[n++] = digits[--dn];
+    }
+    for (k = 0; k < sizeof(post) - 1u && n < sizeof(buf) - 1u; k++) {
+      buf[n++] = post[k];
+    }
+    buf[n] = '\0';
+    klog_emit(KLOG_INFO, buf);
+  }
   return 0;
 }
 
@@ -836,6 +863,11 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] HPET selftest failed (deferred)");
   }
   novus_timeline("deferred hpet");
+  /* 2-3 (完成度总表): PCI MSI/MSI-X capability walk and message math. */
+  if (pci_msi_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] PCI MSI selftest failed (deferred)");
+  }
+  novus_timeline("deferred pci msi");
 #if CONFIG_NOVUS_IPC
   ipc_selftest();
 #endif

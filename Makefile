@@ -195,6 +195,7 @@ SRC := arch/x86_64/boot/main.c \
     kernel/con.c \
     kernel/gfxstub.c \
     kernel/sync.c \
+    kernel/pci_msi.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \
