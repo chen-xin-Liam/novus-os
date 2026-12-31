@@ -292,15 +292,47 @@ OPTIONAL_SHELL = (
     "ntfs-size-sync-selftest.sh", "ntfs-append-selftest.sh",
     "ntfs-sparse-append-selftest.sh",
     "ntfs-sparse-hole-selftest.sh",
+    # $DATA header 0x38 is the valid data length: the bytes between it and
+    # data_size belong to the file but were never written, so NTFS says they
+    # read as zeros. The driver only ever wrote 0x38 (always equal to
+    # data_size) and never read it, so on a Windows volume with a preallocated
+    # or lazily-initialized tail the read handed back the stale cluster
+    # contents - a freed file's body, or another file's data - as this file's
+    # bytes. Reads now stop at the valid length, a write that grows it zeroes
+    # the range first, and a header that claims more initialized data than data
+    # is clamped instead of trusted.
+    "ntfs-vdl-selftest.sh",
+    # Every NTFS record carries four times twice: $STANDARD_INFORMATION at
+    # 0x00/0x08/0x10/0x18 and the unnamed $FILE_NAME at 0x08/0x10/0x18/0x20.
+    # The driver wrote neither, so a file created here came out as
+    # 1601-01-01T00:00:00Z on Windows and kept that as its modification date
+    # forever; worse, the attribute flags were written at SI offset 0x00
+    # instead of 0x20, which put 32 ticks in the creation time and left the
+    # flags zero. Records are now stamped from rtc_unix() on create / write /
+    # truncate, and the flags moved to 0x20 in both the record builder and the
+    # formatter.
+    "ntfs-time-selftest.sh",
+    # The other three copies of those times: the $FILE_NAME key inside the
+    # parent's $I30 entry (what a directory listing is served from) and the
+    # directory's own record. Both were left at 1601-01-01 / at the moment the
+    # directory was created, so a listing showed stale dates and a directory
+    # never showed that anything had been created in it.
+    "ntfs-dir-time-selftest.sh",
     # NTFS $DATA can name a stream whose bytes on the medium are not the file's
-    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. Neither
-    # decoder exists here, and the driver never read the flags at all - a
-    # compressed file's runlist is an ordinary runlist, so reading it returned
-    # the encoded bytes as content (a copy that looked complete and was
-    # garbage), and writing or emptying it rewrote a layout it cannot measure.
-    # All three now refuse with one capped log line naming the flag; sparse
-    # streams and resident values keep working.
+    # bytes: flag 0x0001 is LZNT1-compressed, 0x4000 is EFS-encrypted. The
+    # driver never read the flags at all - a compressed file's runlist is an
+    # ordinary runlist, so reading it returned the encoded bytes as content (a
+    # copy that looked complete and was garbage), and writing or emptying it
+    # rewrote a layout it cannot measure. LZNT1 is decoded now (fs/ntfs/lznt1.c
+    # plus the unit walk in ntfs_data_read); EFS, and writing or truncating
+    # either shape, still refuse with one capped log line naming the flag.
+    # Sparse streams and resident values keep working.
     "ntfs-compressed-selftest.sh",
+    # The decoder that refusal was waiting for: fs/ntfs/lznt1.c turns an
+    # LZNT1 unit into file bytes, and the same case now proves a compressed
+    # file reads back exactly, that a unit stored raw is not decoded, and
+    # that a stream which does not decode is refused whole.
+    "lznt1-selftest.sh",
     "ntfs-promote-selftest.sh", "ntfs-geometry-selftest.sh",
     "ntfs-mkdir-dot-selftest.sh",
     # SYS_STATFS answered "unknown" for every NTFS volume: the driver never set
@@ -419,6 +451,14 @@ OPTIONAL_SHELL = (
     # shell 的路径折叠（apps/src/shell/path.rs）：`~` 与 `~name` 的区别、
     # 反复 `..` 不越过根、输出缓冲不够时拒绝而不是给前缀。
     "shell-path-selftest.sh",
+    # nsh 的顶层行切分（apps/src/shell/scan.rs）：引号、反斜杠转义与
+    # `$( ... )` 是一整个不可拆的单元，`;` `|` `&` 写在其内不切行；
+    # `$( ... )` 的配对括号对引号与转义同样免疫。
+    "shell-scan-selftest.sh",
+    # nsh 端到端（apps/src/shell + fs.rs/ipc.rs/tzfmt.rs 真实代码 + 内存 VFS
+    # 桩）：把整行命令喂给 Shell::run_line，核对内建命令、重定向、管道、
+    # grep、env 的输出与退出码。
+    "shell-exec-selftest.sh",
     "launcher-shortcut-selftest.sh",
 )
 REQUIRED_PYTHON = (

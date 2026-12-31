@@ -304,7 +304,12 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   rec = mft + 0u;
   fmt_rec_init(rec, 0u, NTFS_REC_IN_USE);
   memset(val, 0, 48u);
-  ntf_st32(val, 0x20u);
+  /* $STANDARD_INFORMATION is four FILETIMEs (created 0x00, modified 0x08,
+   * MFT-changed 0x10, accessed 0x18) and only then the attribute flags at
+   * 0x20. Writing the flags at 0x00 - which is what this did - puts 0x20 ticks
+   * in the creation time (1601-01-01T00:00:00.0000032 on Windows) and leaves
+   * the attribute field empty. */
+  ntf_st32(val + 0x20u, 0x20u); /* FILE_ATTRIBUTE_ARCHIVE */
   off = 0x38u;
   id = 1u;
   off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
@@ -329,7 +334,7 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   off = 0x38u;
   id = 1u;
   memset(val, 0, 48u);
-  ntf_st32(val, 0x20u);
+  ntf_st32(val + 0x20u, 0x20u); /* FILE_ATTRIBUTE_ARCHIVE (flags live at 0x20) */
   off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);
   {
     UINT32 vl = fmt_filename(val, 5u, "$MFTMirr", 0u, 4096u);
@@ -389,7 +394,7 @@ int ntfs_format(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes) {
   rec = mft + 5u * NTFS_RECORD_SIZE;
   fmt_rec_init(rec, 5u, NTFS_REC_IN_USE | NTFS_REC_DIR);
   memset(val, 0, 48u);
-  ntf_st32(val, 0x10u);
+  ntf_st32(val + 0x20u, 0x10u); /* FILE_ATTRIBUTE_DIRECTORY, at 0x20 not 0x00 */
   off = 0x38u;
   id = 1u;
   off += fmt_put_res(rec, off, NTFS_AT_STANDARD_INFO, id++, val, 48u);

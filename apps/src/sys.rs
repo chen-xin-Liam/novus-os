@@ -161,6 +161,12 @@ pub fn process_list(records: &mut [ProcessInfo]) -> i64 {
     call(63, records.as_mut_ptr() as u64, records.len() as u64, 0, 0)
 }
 
+/// `SYS_KILL`: raise signal `sig` (1..=31) at process `pid`. The kernel
+/// rejects signal 0 and out-of-range numbers; a missing target yields -1.
+pub fn kill(pid: u64, sig: u32) -> i64 {
+    call(44, pid, sig as u64, 0, 0)
+}
+
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 

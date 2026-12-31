@@ -537,9 +537,20 @@ static void frag_input(UINT32 src, UINT8 proto, UINT32 id, UINT32 off,
   UINT32 i;
 
   /* A non-last fragment carries a whole number of 8-byte units; anything else
-   * cannot be placed and is a malformed piece, not a piece to guess about. */
-  if (off > NET_FRAG_CAP || plen == 0u || off + plen > NET_FRAG_CAP ||
-      (more != 0 && (plen & 7u) != 0u)) {
+   * cannot be placed and is a malformed piece, not a piece to guess about.
+   *
+   * A zero-length piece is a different case, and refusing every one of them
+   * dropped datagrams that had fully arrived. RFC 791 puts no minimum on a
+   * fragment's data length, so a sender that cuts on the 8-byte boundary that
+   * happens to be the end of the datagram can emit the end marker as an empty
+   * piece: pieces covering every byte carry MF=1 and the terminator carries
+   * MF=0 and no data. That is the only piece that can set g_frag_total, so
+   * throwing it away as malformed lost the whole datagram - and, because the
+   * drop path also clears the context, threw away the bytes that were already
+   * reassembled. A zero-length piece *with* MF set is the genuinely malformed
+   * one: it can never advance the reassembly, so it stays refused. */
+  if (off > NET_FRAG_CAP || off + plen > NET_FRAG_CAP ||
+      (plen == 0u && more != 0) || (more != 0 && (plen & 7u) != 0u)) {
     if (g_frag_active != 0u && g_frag_src == src && g_frag_id == id) {
       frag_clear();
     }

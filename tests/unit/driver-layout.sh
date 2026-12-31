@@ -38,7 +38,7 @@ while IFS= read -r src; do
     bad "Makefile SRC is missing $src"
     missing_src=1
   fi
-done < <(find drivers -path drivers/reference -prune -o -name '*.c' -print | sort)
+done < <(find drivers -path 'drivers/reference' -prune -o -name '*.c' -print | sort)
 if [ "$missing_src" -eq 0 ]; then ok "all driver sources listed in Makefile SRC"; fi
 
 # No driver source or public header may remain in kernel/.

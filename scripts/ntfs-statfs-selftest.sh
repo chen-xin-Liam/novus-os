@@ -10,6 +10,6 @@ mkdir -p build/tests
     -Ifs/novusfs \
     -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 scripts/ntfs-statfs-selftest.c \
-    fs/ntfs/ntfs_core.c fs/ntfs/ntfs_dir.c fs/ntfs/ntfs_format.c \
+    fs/ntfs/ntfs_core.c fs/ntfs/lznt1.c fs/ntfs/ntfs_dir.c fs/ntfs/ntfs_format.c \
     fs/ntfs/vfs_ntfs.c -o build/tests/ntfs-statfs-selftest
 build/tests/ntfs-statfs-selftest

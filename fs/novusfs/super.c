@@ -265,7 +265,21 @@ int novusfs_super_flush(novusfs_fs_t *fs) {
    * before returning the error so a failed flush leaves no new version
    * visible. */
   if (super_write_copy(fs, NOVUSFS_SB_PRIMARY, &fs->sb) != 0) {
+    /* A failed write is not proof the medium is untouched: a controller can
+     * report the error after the block (or a prefix of it) already landed,
+     * and a partial 4 KiB write can still contain the whole superblock
+     * struct.  The backup slot is still the old copy, so leaving a newer
+     * valid primary behind would make mount select it and publish the
+     * transaction this call is reporting as failed.  Put the previous copy
+     * back on the primary slot and flush it, exactly as the backup-write
+     * failure below does. */
     if (have_old) {
+      int wr = super_write_copy(fs, NOVUSFS_SB_PRIMARY, &old);
+      int fl = blkdev_flush(fs->dev);
+
+      if (wr != 0 || fl != 0) {
+        kputs("[NOVS] WARN superblock rollback incomplete after primary write failed\n");
+      }
       super_restore_stamp(fs, &old);
     }
     return -1;

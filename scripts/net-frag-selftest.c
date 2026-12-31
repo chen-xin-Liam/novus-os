@@ -237,6 +237,7 @@ int main(void) {
   UINT32 total;
   UINT32 a = 0u, d = 0u, o = 0u;
   UINT32 a0, d0, o0;
+  UINT32 dl;   /* drop counter snapshot for the §10-§12 cases */
 
   memset(&dev, 0, sizeof(dev));
   strcpy(dev.name, "fake0");
@@ -346,6 +347,55 @@ int main(void) {
   send_fragment(0xAAAAu, 96u, 4u, 0, total);
   ok(g_dhcp_calls == 1u, "a short last fragment still completes the datagram");
   ok(g_dhcp_len == total - 8u, "the short tail keeps the exact length");
+
+  /* ---- §10 an empty last fragment ends a datagram that is already whole --- */
+  /* The end marker can be its own piece: every byte arrives with MF=1 and the
+   * piece at the end of the datagram carries MF=0 and no data. RFC 791 sets no
+   * minimum on a fragment's data length, and this shape used to be refused as
+   * malformed - which also cleared the context, so the bytes that had already
+   * been reassembled were thrown away with it. */
+  reset_observers();
+  reset_frag();
+  total = build_datagram(112u, 0xAAu);        /* 120 bytes: 3 x 40 */
+  send_fragment(0xBBBBu, 0u, 40u, 1, total);
+  send_fragment(0xBBBBu, 40u, 40u, 1, total);
+  send_fragment(0xBBBBu, 80u, 40u, 1, total);
+  net_frag_stats(&a, &d, &o);
+  dl = d;
+  ok(d == dl, "a wholly arrived datagram without its end marker is not an error");
+  ok(g_dhcp_calls == 0u, "nothing is delivered before the end marker");
+  send_fragment(0xBBBBu, 120u, 0u, 0, total);  /* MF clear, no data */
+  ok(g_dhcp_calls == 1u, "a zero-length last fragment completes the datagram");
+  ok(g_dhcp_len == total - 8u, "and the reassembled length is the datagram's");
+  ok(g_dhcp_first == 0xAAu, "and the reassembled payload is the one received");
+
+  /* ---- §11 an empty piece that claims a successor is still malformed ------ */
+  /* With MF set the piece promises data after it and carries none: it can never
+   * advance the reassembly, so it stays refused - and it takes the half-built
+   * datagram with it, exactly like every other malformed piece. */
+  reset_observers();
+  reset_frag();
+  total = build_datagram(112u, 0xCCu);
+  net_frag_stats(&a, &d, &o);
+  dl = d;
+  send_fragment(0xCCCCu, 0u, 40u, 1, total);
+  send_fragment(0xCCCCu, 40u, 0u, 1, total);
+  net_frag_stats(&a, &d, &o);
+  ok(d == dl + 1u, "a zero-length piece with MF set is refused");
+  ok(g_dhcp_calls == 0u, "it delivers nothing");
+  send_fragment(0xCCCCu, 40u, 40u, 1, total);
+  send_fragment(0xCCCCu, 80u, 40u, 0, total);
+  ok(g_dhcp_calls == 0u, "and the datagram it belonged to is gone");
+
+  /* ---- §12 an empty datagram claims zero length and is not delivered ------ */
+  reset_observers();
+  reset_frag();
+  net_frag_stats(&a, &d, &o);
+  dl = d;
+  send_fragment(0xDDDDu, 0u, 0u, 0, total);
+  net_frag_stats(&a, &d, &o);
+  ok(d == dl, "a lone zero-length piece is not a malformed fragment");
+  ok(g_dhcp_calls == 0u, "and there is no datagram to hand up");
 
   /* Counters must add up to something the log can be believed on. */
   net_frag_stats(&a, &d, &o);

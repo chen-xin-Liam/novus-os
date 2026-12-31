@@ -6,6 +6,6 @@ mkdir -p build/tests
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Iinclude -Ikernel -Ifs -Ifs/ntfs \
     -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 scripts/ntfs-record-free-order-selftest.c \
-    fs/ntfs/ntfs_core.c fs/ntfs/ntfs_dir.c fs/ntfs/ntfs_format.c \
+    fs/ntfs/ntfs_core.c fs/ntfs/lznt1.c fs/ntfs/ntfs_dir.c fs/ntfs/ntfs_format.c \
     -o build/tests/ntfs-record-free-order-selftest
 build/tests/ntfs-record-free-order-selftest
