@@ -96,6 +96,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_control
     {"control", k_app_control, &k_app_control_len},
 #endif
+#ifdef NOVUS_APP_winver
+    {"winver", k_app_winver, &k_app_winver_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

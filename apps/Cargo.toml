@@ -90,6 +90,9 @@ path = "src/bin/cmd.rs"
 name = "control"
 path = "src/bin/control.rs"
 [[bin]]
+name = "winver"
+path = "src/bin/winver.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
