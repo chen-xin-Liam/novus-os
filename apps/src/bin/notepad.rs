@@ -1,8 +1,9 @@
 //! Novus OS - 记事本。
 //!
 //! 16 KiB 静态文本缓冲，无堆分配。打开/保存走文件系统；路径条获得
-//! 焦点后键入的是路径，回车确认，Esc 退回正文。正文只接受 ASCII 键入
-//! （渲染按 UTF-8 行切分，文件里已有的多字节内容原样保留）。
+//! 焦点后键入的是路径，回车确认，Esc 退回正文。正文和路径条都接受
+//! Unicode 键入（输入法提交的汉字按 UTF-8 存入，退格/左右键按字符
+//! 边界移动，渲染沿用原有的 UTF-8 行切分）。
 
 #![no_std]
 #![no_main]
@@ -68,7 +69,7 @@ impl State {
         self.status[..self.status_n].copy_from_slice(&msg.as_bytes()[..self.status_n]);
     }
 
-    /* 光标所在行号与列（字节）。 */
+    /* 光标所在行号与列（按 Unicode 字符计，不按 UTF-8 字节）。 */
     fn cursor_pos(&self) -> (usize, usize) {
         let mut line = 0;
         let mut col = 0;
@@ -77,12 +78,36 @@ impl State {
             if self.buf[i] == b'\n' {
                 line += 1;
                 col = 0;
-            } else {
+            } else if self.buf[i] & 0xC0 != 0x80 {
                 col += 1;
             }
             i += 1;
         }
         (line, col)
+    }
+
+    /* 返回 self.cur 前一个 UTF-8 字符的起始字节下标。 */
+    fn prev_boundary(&self, at: usize) -> usize {
+        if at == 0 {
+            return 0;
+        }
+        let mut i = at - 1;
+        while i > 0 && self.buf[i] & 0xC0 == 0x80 {
+            i -= 1;
+        }
+        i
+    }
+
+    /* 返回 self.cur 后一个 UTF-8 字符的结束字节下标。 */
+    fn next_boundary(&self, at: usize) -> usize {
+        if at >= self.len {
+            return self.len;
+        }
+        let mut i = at + 1;
+        while i < self.len && self.buf[i] & 0xC0 == 0x80 {
+            i += 1;
+        }
+        i
     }
 
     fn line_start(&self, line: usize) -> usize {
@@ -107,30 +132,46 @@ impl State {
         n
     }
 
-    fn insert(&mut self, c: u8) {
-        if self.len >= FILE_MAX || self.cur > self.len {
-            self.say(ui::l("缓冲区已满", "Buffer full"));
+    fn insert_bytes(&mut self, bytes: &[u8]) {
+        let n = bytes.len();
+        if n == 0 || self.len + n > FILE_MAX || self.cur > self.len {
+            if n != 0 && self.len + n > FILE_MAX {
+                self.say(ui::l("缓冲区已满", "Buffer full"));
+            }
             return;
         }
         for i in (self.cur..self.len).rev() {
-            self.buf[i + 1] = self.buf[i];
+            self.buf[i + n] = self.buf[i];
         }
-        self.buf[self.cur] = c;
-        self.cur += 1;
-        self.len += 1;
+        self.buf[self.cur..self.cur + n].copy_from_slice(bytes);
+        self.cur += n;
+        self.len += n;
         self.modified = true;
         self.status_n = 0;
+    }
+
+    /* 输入法提交的是 Unicode 码点，按 UTF-8 编码后插入。 */
+    fn insert_cp(&mut self, key: u32) {
+        if key < 0x20 || key > 0x10FFFF {
+            return;
+        }
+        let Some(ch) = core::char::from_u32(key) else { return };
+        let mut enc = [0u8; 4];
+        let s = ch.encode_utf8(&mut enc);
+        self.insert_bytes(s.as_bytes());
     }
 
     fn backspace(&mut self) {
         if self.cur == 0 {
             return;
         }
+        let start = self.prev_boundary(self.cur);
+        let n = self.cur - start;
         for i in self.cur..self.len {
-            self.buf[i - 1] = self.buf[i];
+            self.buf[i - n] = self.buf[i];
         }
-        self.cur -= 1;
-        self.len -= 1;
+        self.cur = start;
+        self.len -= n;
         self.modified = true;
     }
 
@@ -272,8 +313,12 @@ fn draw(win: &mut wm::Win, st: &State, accent: u32) {
         win.text(TB_X + 40, y, if li == cline { ui::text() } else { ui::dim() },
                  ui::fit(s, TB_W - 56));
         if li == cline && !st.path_focus {
-            /* 光标：当前行行末一个色块（简化到行尾光标）。 */
-            let wpx = ui::width(ui::fit(s, TB_W - 56));
+            /* 光标：当前行正文里实际插入点处的色块（按字符边界计算）。 */
+            let mut cb = [0u8; 96];
+            let cur_start = st.line_start(cline);
+            let cur_end = st.cur.clamp(cur_start, end);
+            let cs = sanitize(&st.buf[cur_start..cur_end], &mut cb);
+            let wpx = ui::width(ui::fit(cs, TB_W - 56));
             win.fill(TB_X + 40 + wpx + 1, y, 2, LINE_H - 4, accent);
         }
         y += LINE_H;
@@ -314,14 +359,22 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
             }
             wm::KEY_BACK => {
                 if st.path_n > 0 {
-                    st.path_n -= 1;
+                    let mut i = st.path_n - 1;
+                    while i > 0 && st.path[i] & 0xC0 == 0x80 {
+                        i -= 1;
+                    }
+                    st.path_n = i;
                 }
                 return true;
             }
-            c @ 0x20..=0x7E if (mods & MOD_CTRL) == 0 => {
-                if st.path_n + 1 < st.path.len() {
-                    st.path[st.path_n] = c as u8;
-                    st.path_n += 1;
+            c if (mods & MOD_CTRL) == 0 && (0x20..=0x10FFFF).contains(&c) && c != 0x7F => {
+                if let Some(ch) = core::char::from_u32(c) {
+                    let mut enc = [0u8; 4];
+                    let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                    if st.path_n + bytes.len() < st.path.len() {
+                        st.path[st.path_n..st.path_n + bytes.len()].copy_from_slice(bytes);
+                        st.path_n += bytes.len();
+                    }
                 }
                 return true;
             }
@@ -347,7 +400,7 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
     }
     match k {
         wm::KEY_ENTER => {
-            st.insert(b'\n');
+            st.insert_bytes(b"\n");
             true
         }
         wm::KEY_BACK => {
@@ -356,13 +409,13 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
         }
         wm::KEY_LEFT => {
             if st.cur > 0 {
-                st.cur -= 1;
+                st.cur = st.prev_boundary(st.cur);
             }
             true
         }
         wm::KEY_RIGHT => {
             if st.cur < st.len {
-                st.cur += 1;
+                st.cur = st.next_boundary(st.cur);
             }
             true
         }
@@ -390,15 +443,15 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
             let mut i = st.line_start(target);
             let mut col = 0;
             while i < st.len && st.buf[i] != b'\n' && col < c {
-                i += 1;
+                i = st.next_boundary(i);
                 col += 1;
             }
             st.cur = i;
             true
         }
         wm::KEY_ESC => false,
-        c @ 0x20..=0x7E => {
-            st.insert(c as u8);
+        c if (0x20..=0x10FFFF).contains(&c) && c != 0x7F => {
+            st.insert_cp(c);
             true
         }
         _ => false,

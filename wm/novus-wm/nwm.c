@@ -3491,19 +3491,30 @@ static void route(const nd_event_t *ev) {
         damage(w->rect);
         break;
       }
-      if (g_ime_client != 0) {
-        UINT32 cp = 0;
+      /* A Ctrl/Alt chord belongs to the application: never let it start a
+       * pinyin composition (Ctrl+C would otherwise eat the shortcut as the
+       * syllable "c"). If a composition was open, cancel it first. */
+      if (g_ime_client != 0 &&
+          (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u) {
+        UINT32 cps[ND_IME_MAX_COMMIT];
+        UINT32 n = 0;
+        UINT32 i;
 
-        if (nd_ime_key_ex(ev->key, &cp)) {
-          if (cp != 0u) {
+        if (nd_ime_key_ex(ev->key, cps, ND_IME_MAX_COMMIT, &n)) {
+          for (i = 0; i < n; i++) {
             nd_event_t out = *ev;
 
-            out.key = cp;
+            out.key = cps[i];
+            out.mods = 0;
             deliver_key(w, &out);
           }
           damage(w->rect); /* candidate popup lives inside the client */
           break;
         }
+      } else if (g_ime_client != 0 && nd_ime_active() &&
+                 (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) != 0u) {
+        nd_ime_cancel();
+        damage(w->rect);
       }
       deliver_key(w, ev);
     } else if (modal < 0) {

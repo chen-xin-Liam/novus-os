@@ -7,14 +7,16 @@ Two jobs, one file:
                                 compact, reviewable `pinyin.txt` next to this
                                 script (committed; the build never needs the
                                 host table again).
-  imegen.py --gen               turn `pinyin.txt` into graphics/nd_ime_dict.c.
+  imegen.py --gen               turn `pinyin.txt` and `phrases.txt` into
+                                graphics/nd_ime_dict.c.
   imegen.py --check             regenerate in memory and fail if the committed
                                 graphics/nd_ime_dict.c is stale or hand-edited.
 
-The shipped table is deliberately small: single-syllable input, at most a
-handful of candidates per syllable, ordered by the frequency column of the
-source table. That is enough for an IME that fits in a kernel image and
-keeps the embedded glyph set in the low thousands.
+The syllable table is deliberately small: at most six candidates per
+syllable, ordered by the frequency column of the source table. The phrase
+table next to it adds common 2-4 character words so multi-syllable pinyin
+("nihao" -> 你好) commits as one word instead of falling back to isolated
+characters.
 
 Usage:
     python3 tools/imegen/imegen.py --extract
@@ -29,11 +31,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 PINYIN_TXT = os.path.join(HERE, "pinyin.txt")
+PHRASES_TXT = os.path.join(HERE, "phrases.txt")
 OUT_C = os.path.join(ROOT, "graphics", "nd_ime_dict.c")
 
 DEFAULT_TABLE = "/usr/share/ibus-table/data/pinyin_table.txt.bz2"
 
 MAX_CANDIDATES = 6      # per syllable
+MAX_PHRASE_CHARS = 4    # longest phrase accepted from phrases.txt
 MIN_FREQ = 300          # drop rare characters, they also cost a glyph
 
 # Syllables we accept: the Hanyu Pinyin inventory, no tones. Anything else
@@ -109,6 +113,30 @@ def extract(table_path):
           f"{total_chars} slots)")
 
 
+def read_phrases():
+    """Load and validate phrases.txt, sorted by pinyin (stable)."""
+    rows = []
+    for lineno, raw in enumerate(open(PHRASES_TXT, encoding="utf-8"), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2:
+            sys.exit(f"phrases.txt:{lineno}: expected pinyin<TAB>word")
+        py, word = parts
+        if not py or any(c < "a" or c > "z" for c in py):
+            sys.exit(f"phrases.txt:{lineno}: invalid pinyin {py!r}")
+        if not (2 <= len(word) <= MAX_PHRASE_CHARS):
+            sys.exit(f"phrases.txt:{lineno}: word must be 2..{MAX_PHRASE_CHARS} chars")
+        for ch in word:
+            if not (0x3400 <= ord(ch) <= 0x9FFF):
+                sys.exit(f"phrases.txt:{lineno}: non-BMP-CJK char {ch!r}")
+        rows.append((py, word))
+    # Stable sort keeps the file's frequency order within one pinyin.
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
 def render_c():
     entries = []
     for line in open(PINYIN_TXT, encoding="utf-8"):
@@ -117,6 +145,7 @@ def render_c():
             continue
         syl, chars = line.split("\t")
         entries.append((syl, chars))
+    phrases = read_phrases()
 
     # String pool for the syllables; candidates as a flat u32 array of
     # codepoints so the kernel needs no UTF-8 decoding at lookup time.
@@ -139,10 +168,9 @@ def render_c():
     out.append("/**")
     out.append(" * Novus OS - pinyin dictionary (generated, do not edit).")
     out.append(" *")
-    out.append(" * Source: tools/imegen/pinyin.txt, itself extracted from the")
-    out.append(" * ibus-table pinyin table by tools/imegen/imegen.py.")
-    out.append(" * Lookup is a binary search over the syllable table:")
-    out.append(" * nd_ime_dict_lookup() in graphics/nd_ime.c.")
+    out.append(" * Sources: tools/imegen/pinyin.txt (syllables extracted from the")
+    out.append(" * ibus-table pinyin table) and tools/imegen/phrases.txt (common words).")
+    out.append(" * nd_ime.c binary-searches both tables and walks the flat candidate arrays.")
     out.append(" */")
     out.append("")
     out.append('#include "nd_internal.h"')
@@ -194,14 +222,71 @@ def render_c():
     out.append("};")
     out.append("")
 
-    return "\n".join(out), len(entries), len(flat)
+    # Phrase table: pinyin pool + per-phrase codepoint runs. Sorted by the
+    # same byte order as the syllable pool so nd_ime.c can binary-search it.
+    ppool = ""
+    poff = []
+    for py, _ in phrases:
+        poff.append(len(ppool))
+        ppool += py + "\0"
+
+    pflat = []
+    pstart = []
+    plen = []
+    for _, word in phrases:
+        pstart.append(len(pflat))
+        plen.append(len(word))
+        for ch in word:
+            pflat.append(ord(ch))
+
+    escapes = []
+    line = ""
+    for ch in ppool:
+        if ch == "\0":
+            line += "0, "
+        else:
+            esc = ch if ch != '"' and ch != "\\" else "\\" + ch
+            line += f"'{esc}', "
+        if len(line) > 90:
+            escapes.append("    " + line.rstrip())
+            line = ""
+    if line:
+        escapes.append("    " + line.rstrip())
+
+    out.append(f"#define IME_PHRASE_STRLEN {len(ppool) + 1}")
+    out.append("")
+    out.append("const char g_ime_phrase_pool[] = {")
+    out.extend(escapes)
+    out.append("};")
+    out.append("")
+    out.append(f"const UINT16 g_ime_phrase_count = {len(phrases)}u;")
+    out.append("")
+    out.append("const UINT16 g_ime_phrase_off[] = {")
+    out.append("    " + ", ".join(str(v) for v in poff) + ",")
+    out.append("};")
+    out.append("")
+    out.append("const UINT16 g_ime_phrase_start[] = {")
+    out.append("    " + ", ".join(str(v) for v in pstart) + ",")
+    out.append("};")
+    out.append("")
+    out.append("const UINT8 g_ime_phrase_len[] = {")
+    out.append("    " + ", ".join(str(v) for v in plen) + ",")
+    out.append("};")
+    out.append("")
+    out.append("const UINT32 g_ime_phrase_cand[] = {")
+    for i in range(0, len(pflat), 8):
+        out.append("    " + ", ".join(f"0x{c:04X}u" for c in pflat[i:i + 8]) + ",")
+    out.append("};")
+    out.append("")
+
+    return "\n".join(out), len(entries), len(flat), len(phrases)
 
 
 def gen_c():
-    text, n_syl, n_chars = render_c()
+    text, n_syl, n_chars, n_phr = render_c()
     with open(OUT_C, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    print(f"imegen: wrote {OUT_C} ({n_syl} syllables, {n_chars} chars)")
+    print(f"imegen: wrote {OUT_C} ({n_syl} syllables, {n_chars} chars, {n_phr} phrases)")
 
 
 def check_c():
@@ -210,7 +295,7 @@ def check_c():
     Without this the only way to notice a stale or hand-edited table was to
     run --gen and read the diff, which also rewrites the file.
     """
-    want, n_syl, n_chars = render_c()
+    want, n_syl, n_chars, n_phr = render_c()
     try:
         with open(OUT_C, encoding="utf-8", newline="") as fh:
             have = fh.read()
@@ -218,7 +303,7 @@ def check_c():
         sys.exit(f"imegen: cannot read {OUT_C}: {exc}")
 
     if have.replace("\r\n", "\n") == want:
-        print(f"imegen: {OUT_C} is current ({n_syl} syllables, {n_chars} chars)")
+        print(f"imegen: {OUT_C} is current ({n_syl} syllables, {n_chars} chars, {n_phr} phrases)")
         return
 
     have_l = have.replace("\r\n", "\n").splitlines()
