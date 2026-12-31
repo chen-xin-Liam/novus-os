@@ -84,6 +84,9 @@ path = "src/bin/diskmgmt.rs"
 name = "cleandisk"
 path = "src/bin/cleandisk.rs"
 [[bin]]
+name = "cmd"
+path = "src/bin/cmd.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
