@@ -52,6 +52,8 @@ static void pwr_bm(UINT32 slot, UINT8 r, UINT8 g, UINT8 b) {
 #define FADT_PM1B_CNT_REV1 68u
 #define FADT_PM1A_CNT_REV2 72u
 #define FADT_PM1B_CNT_REV2 76u
+#define FADT_SCI_INT 46u
+#define FADT_PM1A_EVT 56u
 #define FADT_REVISION 8u
 #define FADT_FLAGS 112u
 #define FADT_RESET_REG 116u
@@ -61,6 +63,11 @@ static void pwr_bm(UINT32 slot, UINT8 r, UINT8 g, UINT8 b) {
 #define FADT_X_PM1B_CNT 184u
 #define FADT_RESET_REG_SUP (1u << 10)
 #define PM1_SCI_EN (1u << 0)
+/* PM1 fixed events (总表 15-4): status in PM1a_EVT_STS at EVT_BLK, enable
+ * in PM1a_EVT_EN at EVT_BLK+2; both 16-bit, status bits cleared by writing
+ * the bit back. */
+#define PM1_PWRBTN_STS (1u << 8)
+#define PM1_PWRBTN_EN (1u << 9)
 #define PM1_SLP_TYP_MASK (7u << 10)
 #define PM1_SLP_EN (1u << 13)
 
@@ -74,6 +81,9 @@ typedef struct {
 
 static power_gas_t pm1a;
 static power_gas_t pm1b;
+static power_gas_t pm1a_evt;  /* STS at .address, EN at .address + 2 */
+static UINT32      sci_gsi = (UINT32)-1;
+static volatile int sci_armed;
 static power_gas_t reset_reg;
 static UINT8 slp_typ_a;
 static UINT8 slp_typ_b;
@@ -364,6 +374,137 @@ static const acpi_table_t *dsdt_probe(UINT64 mmap, UINT64 size, UINT64 stride,
   return t;
 }
 
+/* SCI handler (15-4, 完成度总表): the fixed power-button event. QEMU's
+ * system_powerdown and a real chassis button both set PWRBTN_STS; the
+ * acknowledge is a write of the bit back to the status register, and the
+ * response is the same orderly S5 the shell's shutdown path takes — the
+ * quick variant, because this runs in interrupt context. */
+static void power_sci_handler(void *ctx) {
+  UINT16 sts = 0;
+
+  if (!sci_armed) {
+    return;
+  }
+  if (gas_read16(&pm1a_evt, &sts) != 0) {
+    return;
+  }
+  if ((sts & PM1_PWRBTN_STS) == 0u) {
+    return; /* another fixed event: not ours, leave it unacknowledged */
+  }
+  (void)gas_write16(&pm1a_evt, PM1_PWRBTN_STS); /* write-one-to-clear */
+  klog_emit(KLOG_INFO, "[POWER] power button (SCI): shutdown requested");
+  (void)ctx;
+  power_off_now();
+}
+
+/* Arm the fixed power-button event (register side; the IRQ registration
+ * happens in power_sci_deferred() once the IRQ layer is up). Derived from
+ * the 2026-12-31 FADT byte dump: on QEMU q35 the event block sits in the
+ * legacy 32-bit field at offset 56 (0x600), eight bytes before the control
+ * block at 64 (0x604), and SCI_INT is a 16-bit value at offset 46 (GSI 9).
+ * Failures are logged, never fatal. */
+static void power_sci_arm(UINT64 mmap, UINT64 size, UINT64 stride) {
+  const acpi_table_t *fadt;
+  const UINT8        *raw;
+  UINT32              gsi_raw;
+  static const power_gas_t zero_gas;
+
+  (void)mmap; (void)size; (void)stride;
+  fadt = acpi_find_table(mmap, size, stride, "FACP");
+  if (fadt == NULL) {
+    klog_emit(KLOG_WARN, "[POWER] power button: no FADT");
+    return;
+  }
+  raw = (const UINT8 *)fadt;
+  pm1a_evt = zero_gas;
+  if (fadt->length >= FADT_PM1A_EVT + 4u &&
+      legacy_gas(read_le32(raw + FADT_PM1A_EVT), 16u, &pm1a_evt)) {
+    klog_emit(KLOG_INFO, "[POWER] PM1a event block from FADT legacy field");
+  } else if (pm1a.address >= 4u) {
+    /* The event pair directly before the control block — the layout QEMU
+     * and nearly every PC chipset ships. */
+    pm1a_evt = pm1a;
+    pm1a_evt.address = pm1a.address - 4u;
+    klog_emit(KLOG_INFO, "[POWER] PM1a event block derived from CNT-4");
+  } else {
+    klog_emit(KLOG_WARN, "[POWER] PM1a event block not locatable");
+    return;
+  }
+  /* Clear stale status, then enable the button fixed event. */
+  (void)gas_write16(&pm1a_evt, 0u);
+  {
+    UINT16      en = 0;
+    power_gas_t en_gas = pm1a_evt;
+
+    en_gas.address = pm1a_evt.address + 2u;
+    if (gas_read16(&en_gas, &en) == 0) {
+      (void)gas_write16(&en_gas, (UINT16)(en | PM1_PWRBTN_EN));
+    }
+  }
+  {
+    UINT16 cnt = 0;
+
+    if (gas_read16(&pm1a, &cnt) == 0 && (cnt & PM1_SCI_EN) == 0u) {
+      (void)gas_write16(&pm1a, (UINT16)(cnt | PM1_SCI_EN));
+      klog_emit(KLOG_INFO, "[POWER] SCI_EN set in PM1a_CNT");
+    }
+  }
+  if (fadt->length >= FADT_SCI_INT + 4u) {
+    gsi_raw = read_le32(raw + FADT_SCI_INT) & 0xFFFFu; /* SCI_INT is 16-bit */
+    if (gsi_raw <= 0xFFu) {
+      /* The IRQ layer comes up after power_init (irq_init runs later in
+       * kmain), so the handler registration happens in the deferred
+       * phase: power_sci_deferred() picks sci_gsi up from here. */
+      sci_gsi = gsi_raw;
+      return;
+    }
+    klog_emit(KLOG_WARN, "[POWER] SCI GSI out of range");
+  }
+}
+
+/* Polling fallback for the same fixed event: the SCI delivery path through
+ * the IOAPIC external line is the first of its kind in this kernel (every
+ * other device so far uses MSI or the local APIC timer) and its end-to-end
+ * delivery is still being proven out, so the button also has a polled path
+ * with its own honest log line. The scheduler tick calls this every tick;
+ * the read rate is limited to one register read every 32 ticks. */
+void power_button_poll(void) {
+  UINT16      sts = 0;
+  static UINT32 skip;
+
+  if (pm1a_evt.address == 0u) {
+    return;
+  }
+  skip++;
+  if ((skip & 0x1Fu) != 0u) {
+    return;
+  }
+  if (gas_read16(&pm1a_evt, &sts) != 0) {
+    return;
+  }
+  if ((sts & PM1_PWRBTN_STS) != 0u) {
+    (void)gas_write16(&pm1a_evt, PM1_PWRBTN_STS);
+    klog_emit(KLOG_INFO, "[POWER] power button (poll): shutdown requested");
+    power_off_now();
+  }
+}
+
+/* Deferred-phase registration: the IOAPIC/IRQ layer is live by now, so
+ * the SCI handler can take its line. Called from boot_deferred(). */
+void power_sci_deferred(void) {
+  if (sci_gsi == (UINT32)-1 || sci_gsi > 0xFFu || pm1a_evt.address == 0u) {
+    klog_emit(KLOG_WARN, "[POWER] power button not armed (no SCI intent)");
+    return;
+  }
+  if (irq_register(sci_gsi, IRQ_LOW | IRQ_LEVEL, power_sci_handler,
+                   NULL, "acpi-sci") >= 0) {
+    sci_armed = 1;
+    klog_emit(KLOG_INFO, "[POWER] power button armed: SCI GSI live");
+  } else {
+    klog_emit(KLOG_WARN, "[POWER] SCI GSI registration failed");
+  }
+}
+
 void power_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   const acpi_table_t *fadt;
   const acpi_table_t *dsdt;
@@ -467,6 +608,11 @@ void power_init(UINT64 mmap, UINT64 size, UINT64 stride) {
       kputs("\n");
     }
   }
+
+  /* 15-4 (完成度总表): arm the ACPI power button. Failures are logged,
+   * never fatal — a machine without a working SCI still shuts down
+   * through the shell path. */
+  power_sci_arm(mmap, size, stride);
 }
 
 static void power_halt(void) {
