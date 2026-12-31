@@ -8,9 +8,10 @@
  *
  * The generated FAT type is chosen automatically:
  *   - FAT16 for images small enough that the cluster count stays below
- *     the FAT32 minimum (65525 clusters). This keeps the install template
- *     under 32 MiB, which is the largest size the El Torito hard-disk
- *     emulation sector-count field can describe.
+ *     the FAT32 minimum (65525 clusters). The 32 MiB installer template
+ *     still has 65,217 FAT16 clusters; the live ESP is kept strictly below
+ *     32 MiB because it is an El Torito boot image whose sector-count
+ *     field is 16 bits in 512-byte units.
  *   - FAT32 for larger images.
  *
  * Scope, deliberately: 512-byte sectors, one sector per cluster, two

@@ -81,7 +81,7 @@ flowchart TB
 
     subgraph IMG["镜像打包（tools/tools.mk）"]
         I1["out/novus.img<br/>8 MiB NovusFS 系统盘"]
-        I2["out/esp.img 31.5 MiB<br/>out/esp-tpl.img 16 MiB"]
+        I2["out/esp.img 31 MiB<br/>out/esp-tpl.img 32 MiB"]
         I3["out/novus-live.iso<br/>ISO9660 + Joliet + El Torito + isohybrid"]
         I4["out/novus-disk.img<br/>GPT + ESP + NovusFS"]
     end
@@ -213,7 +213,7 @@ make
 | 目标 | 产物 / 行为 |
 |---|---|
 | `make novus-img` | `out/novus.img`（8 MiB NovusFS 系统盘） |
-| `make esp` | `out/esp.img`（31.5 MiB live）与 `out/esp-tpl.img`（16 MiB 安装模板） |
+| `make esp` | `out/esp.img`（31 MiB live）与 `out/esp-tpl.img`（32 MiB 安装模板） |
 | `make iso` | `out/novus-live.iso`；若已是最新则只打印路径 |
 | `make iso-force` | 无条件删除并重建 ISO |
 | `make run` | 构建并启动 QEMU（`MEM=4G`）；`CONFIG_USER_CPPCC=y` 时先跑 `cppcc-demo` 并暂存 `APPS/DEMO.NUC` |
@@ -361,15 +361,15 @@ flowchart LR
 | `out/NOVUS.EFI` | UEFI PE32+ 内核，含 AP trampoline 与 Rust 静态库 | — |
 | `out/apps/<name>.bin` | 内置应用扁平镜像 | **< 128 KiB**，链接地址 `0x400000` |
 | `out/novus.img` | 8 MiB NovusFS 系统镜像，含 `/Novus/fonts/font.bin` | `SYS_SIZE_MB=8` |
-| `out/esp-tpl.img` | 16 MiB 安装模板 FAT ESP | `ESP_TPL_SIZE_MB=16` |
-| `out/esp.img` | 31.5 MiB live FAT ESP | **必须 < 32 MiB**（El Torito 16 位扇区计数） |
+| `out/esp-tpl.img` | 32 MiB 安装模板 FAT16 ESP | `ESP_TPL_SIZE_MB=32` |
+| `out/esp.img` | 31 MiB live FAT ESP | **必须 < 32 MiB**（El Torito 16 位扇区计数） |
 | `out/novus-live.iso` | ISO9660 + Joliet + El Torito + isohybrid | — |
 | `out/novus-disk.img` | 默认 64 MiB，GPT + ESP + NovusFS | `DISK_SIZE_MB=64` |
 | `out/cppcc/hello.nuc` | M7 smoke 程序 | 暂存为 `APPS/DEMO.NUC` |
 | `out/qemu-smoke*` | 截图、串口日志、结果 JSON | — |
 | `out/ci/report.*` | 本地 CI 报告 | — |
 
-El Torito 的 sector count 只有 16 位、单位 512 字节，因此启动项必须严格小于 32 MiB；`mkfat` 的 size 参数支持小数 MiB，live ESP 取 31.5 MiB 是安全余量。
+El Torito 的 sector count 只有 16 位、单位 512 字节，因此启动项必须严格小于 32 MiB；`mkfat` 的 size 参数支持小数 MiB，live ESP 取 31 MiB 是安全余量。安装模板 `esp-tpl.img` 不是 El Torito 启动项（作为 ISO 目录文件发布），但为保持 FAT16 也不能超过 32 MiB。
 
 构建产物位于 `build/`、`out/`、`esp/` 与各处 `target/`，**不得提交**。
 
@@ -518,8 +518,8 @@ python3 tools/updatesrv/selftest.py
 | `HOSTCFLAGS` | `-O2 -std=c11 -Wall -Wextra -D_GNU_SOURCE` | 主机工具编译参数 |
 | `PYTHON` | `python3` | CI 脚本解释器 |
 | `SYS_SIZE_MB` | `8` | NovusFS 系统镜像 |
-| `ESP_TPL_SIZE_MB` | `16` | 安装模板 ESP |
-| `ESP_SIZE_MB` | `31.5` | live ESP（支持小数 MiB） |
+| `ESP_TPL_SIZE_MB` | `32` | 安装模板 ESP（保持 FAT16，≤32 MiB） |
+| `ESP_SIZE_MB` | `31` | live ESP（支持小数 MiB） |
 | `DISK_SIZE_MB` | `64` | 完整磁盘镜像 |
 | `NKM_SEED` | 固定种子 | 测试密钥种子；随意更换会导致与内核内嵌公钥不匹配 |
 | `DEVICE` | 无 | `make install` 目标，必须显式提供 |

@@ -77,31 +77,31 @@ RUST_HOST_LIB := build/rust-host/release/libnovuslib_rs.a
 # Images
 # ---------------------------------------------------------------------------
 # Sizes in MiB (fractional values are allowed; mkfat rounds down to a whole
-# 512-byte sector). The live ESP carries, on top of the boot files, a copy of
-# itself (NOVUS/ESP.IMG) that the installer writes to a target disk, so
-# it is necessarily the largest of the three images.
-# mkfat now picks FAT16 for small images, so both images stay inside the
-# 32 MiB limit imposed by the El Torito sector-count field: that field is
-# 16 bits in 512-byte units, so exactly 32 MiB would wrap to zero and fail
-# mkiso's catalog check. The live ESP also carries the signed test module
-# and the demo NUC, which pushed 31 MiB past what the FAT and the 512-byte
-# cluster rounding can hold.
+# 512-byte sector). The live ESP (out/esp.img) is the El Torito boot image:
+# its 16-bit sector-count field is in 512-byte units, so it must stay
+# strictly below 32 MiB (exactly 32 MiB wraps to zero and mkiso rejects it).
+# It carries NOVUS.EFI, SYSTEM.IMG, WPAPERS.PKG and the demo NUC.
 #
-# B-46: 31.5 MiB stopped being enough once the wallpaper package grew to
-# 3.8 MiB - the live ESP holds NOVUS.EFI (4.0), SYSTEM.IMG (8), ESP.IMG
-# (16) and WPAPERS.PKG (3.8) plus the module and the demo, which is 31.84
-# MiB and the ISO target failed with "out of clusters". 31.99 MiB is the
-# largest value that still leaves the El Torito field a real sector count
-# (65516 of 65535), so the headroom is now ~0.15 MiB: the next thing that
-# grows here needs a structural answer, not a bigger number.
+# The installer template (out/esp-tpl.img) is not an El Torito boot image;
+# it is published as a normal file in the ISO tree and copied to the target
+# disk's ESP by the installer, so its size is not bounded by the El Torito
+# field. It does still need to stay under 32 MiB to remain FAT16 (mkfat
+# switches to FAT32 at 65525 clusters).
+#
+# B-47: the built-in application suite grew NOVUS.EFI from ~4 MiB to
+# ~19.5 MiB, so the template's previous 24 MiB no longer held
+# BOOTX64.EFI + SYSTEM.IMG (8) + WPAPERS.PKG (3.8) + demo (~31.4 MiB) and
+# CI failed with "mkfat: out of clusters: image too small". Raising the
+# template to 32 MiB yields 65,217 FAT16 clusters (limit 65,525) with ~2
+# MiB spare; the live ESP already fits at 31 MiB. The next growth in either
+# payload needs a structural answer (split/compress apps or wallpapers),
+# not another size bump.
 #
 # Both images also carry the wallpaper package (WPAPERS.PKG, about
-# 3.7 MiB), which is what keeps the photos out of the loader: the boot stage
+# 3.8 MiB), which is what keeps the photos out of the loader: the boot stage
 # stages the file into reserved pages and the kernel decodes it from there.
-# The package is counted twice in the live ESP - once for itself, once inside
-# the template - so it is the term that sets these two numbers.
 SYS_SIZE_MB     ?= 8
-ESP_TPL_SIZE_MB ?= 24
+ESP_TPL_SIZE_MB ?= 32
 ESP_SIZE_MB     ?= 31
 
 ESP_TPL   := out/esp-tpl.img
