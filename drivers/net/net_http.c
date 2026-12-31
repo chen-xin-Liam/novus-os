@@ -6,6 +6,7 @@
 #include "sched.h"
 #include "net.h"
 #include "net_http.h"
+#include "net_http3.h"
 #include "rtc.h"
 #include "tls13_client.h"
 #include "tls12_client.h"
@@ -238,24 +239,14 @@ int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
   return http_get_ex(ip, port, host, path, (const char *)0, out, cap);
 }
 
-int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
-                 const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap) {
-  tls_io_t io;
-  char req[1024];
-  UINT32 off = 0, rl;
-  int rc, got = 0, mode;
-
-  if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
-      host == (const char *)0) {
-    kputs("[HTTP] no cabundle\n");
-    return -1; /* fail closed without a trust anchor */
-  }
-  if (!g_rng_ready) {
+static int seed_rng_once(void) {
+  if (g_rng_ready) return 1;
+  {
     UINT8 seed[32];
 #ifdef NOVU_RELEASE_PUBKEY
     if (!tls_seed_hardware(seed)) {
       kputs("[HTTP] release TLS requires hardware randomness\n");
-      return -1;
+      return 0;
     }
 #else
     UINT32 i;
@@ -268,6 +259,34 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
     for (UINT32 i = 0; i < sizeof(seed); i++) ((volatile UINT8 *)seed)[i] = 0;
     g_rng_ready = 1;
   }
+  return 1;
+}
+
+int https_get_h3_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                    const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap) {
+  if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
+      host == (const char *)0) {
+    kputs("[HTTP] no cabundle\n");
+    return -1;
+  }
+  if (!seed_rng_once()) return -1;
+  return net_http3_get_ex(ip, port, host, path, cookie, now_unix,
+                          g_roots, g_nroots, out, cap);
+}
+
+int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                 const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap) {
+  tls_io_t io;
+  char req[1024];
+  UINT32 off = 0, rl;
+  int rc, got = 0, mode;
+
+  if (out == (UINT8 *)0 || cap == 0u || g_nroots == 0u ||
+      host == (const char *)0) {
+    kputs("[HTTP] no cabundle\n");
+    return -1; /* fail closed without a trust anchor */
+  }
+  if (!seed_rng_once()) return -1;
 
   net_tcp_close();
   if (net_tcp_open(ip, port, (const UINT8 *)0, 0) != 0) {
