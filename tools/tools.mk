@@ -178,6 +178,7 @@ $(WPKG): tools/wpkg/wpkg.c graphics/wpkg.h | $(TOOLS_OUT)
 
 # novupkg: host-side update package builder (Rust, reuses kernel crypto).
 $(NOVUPKG): tools/novupkg/src/main.rs tools/novupkg/src/crypto/mod.rs \
+            security/novu/carrier.rs \
             tools/novupkg/Cargo.toml tools/novupkg/Cargo.lock | $(TOOLS_OUT)
 	@test -n "$(CARGO)" || { echo "ERROR: cargo not found." >&2; exit 1; }
 	cd tools/novupkg && CARGO_TARGET_DIR=$(CURDIR)/build/rust-host \

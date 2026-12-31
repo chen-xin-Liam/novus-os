@@ -1193,6 +1193,9 @@ impl<'g, 'u> FunctionGenerator<'g, 'u> {
             "puts" | "putchar" => {
                 bail!("{}", codegen_error(location, "builtin is not available for the Win64 target yet"));
             }
+            "ncgl_call" => {
+                bail!("{}", codegen_error(location, "ncgl_call is only available for the NUC target"));
+            }
             _ => {}
         }
         Ok(false)
@@ -1234,6 +1237,27 @@ impl<'g, 'u> FunctionGenerator<'g, 'u> {
                 self.emit_mov_imm32(Reg::Rdi, 134);
                 self.emit_mov_imm32(Reg::Rax, 60);
                 self.emit_bytes(&[0x0F, 0x05, 0xF4]);
+                return Ok(());
+            }
+            "ncgl_call" => {
+                if args.len() != 6 {
+                    bail!("{}", codegen_error(location, "ncgl_call expects six arguments"));
+                }
+                /* Evaluate left to right, park each value on the stack, then
+                 * load the NCOpenGL ABI registers: op, ctx, a, b, c, d in
+                 * rdi, rsi, rdx, r10, r8, r9 with syscall number 83 in eax. */
+                for arg in args {
+                    self.emit_expr(arg)?;
+                    self.push(Reg::Rax);
+                }
+                self.pop(Reg::R9);
+                self.pop(Reg::R8);
+                self.pop(Reg::R10);
+                self.pop(Reg::Rdx);
+                self.pop(Reg::Rsi);
+                self.pop(Reg::Rdi);
+                self.emit_mov_imm32(Reg::Rax, 83);
+                self.emit_bytes(&[0x0F, 0x05]);
                 return Ok(());
             }
             "puts" => {
@@ -1688,7 +1712,7 @@ fn condition_code(op: &str, unsigned: bool) -> u8 {
 }
 
 fn is_builtin(name: &str) -> bool {
-    matches!(name, "novus_write" | "novus_yield" | "novus_exit" | "puts" | "putchar" | "exit" | "abort")
+    matches!(name, "novus_write" | "novus_yield" | "novus_exit" | "puts" | "putchar" | "exit" | "abort" | "ncgl_call")
 }
 
 #[cfg(test)]

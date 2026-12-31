@@ -115,8 +115,20 @@ fn page_index(p: Page) -> usize {
     }
 }
 
+// Freeze the selected UUID while the list can change. Never use the row
+// index a second time after asking the user for confirmation.
+#[derive(Clone, Copy)]
+enum UpdateAction {
+    Remote([u8; 8]),
+    Local,
+    Rollback,
+}
+
+const LOCAL_UPDATE: &str = "/media/usb0/system.novu";
+
 struct State {
     page: Page,
+    help_from: Option<Page>,
     accent: u32,
     wallpaper: u32,
     mode: u32,
@@ -135,6 +147,7 @@ struct State {
     svc: i64,
     updates: [sys::UpdateInfo; MAX_ROWS],
     n_updates: usize,
+    pending_update: Option<UpdateAction>,
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -721,13 +734,56 @@ fn svc_name(st: i64) -> &'static str {
     }
 }
 
+fn refresh_updates(s: &mut State) {
+    let state = sys::update_status();
+    let n = sys::update_list(&mut s.updates);
+    s.svc = if state < 0 || n < 0 { 6 } else { state };
+    s.n_updates = if n < 0 { 0 } else { (n as usize).min(MAX_ROWS) };
+}
+
 fn page_update(w: &mut wm::Win, s: &State) {
+    let bx = ui::content_x() + ui::content_w() - ui::px(132);
+    if let Some(action) = s.pending_update {
+        let left = ui::content_x() + ui::px(16);
+        let title = match action {
+            UpdateAction::Remote(_) => ui::l("下載並安裝更新", "Download and install"),
+            UpdateAction::Local => ui::l("套用本機更新", "Apply local update"),
+            UpdateAction::Rollback => ui::l("回復最近更新", "Roll back last update"),
+        };
+        card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(200), title);
+        match action {
+            UpdateAction::Remote(uuid) => {
+                let mut id = *b"UUID: 0000000000000000";
+                let hex = b"0123456789abcdef";
+                for (i, byte) in uuid.iter().copied().enumerate() {
+                    id[6 + 2 * i] = hex[(byte >> 4) as usize];
+                    id[7 + 2 * i] = hex[(byte & 15) as usize];
+                }
+                w.text(left, ui::px(122), ui::text(), core::str::from_utf8(&id).unwrap_or(""));
+            }
+            UpdateAction::Local => w.text(left, ui::px(122), ui::text(), LOCAL_UPDATE),
+            UpdateAction::Rollback => w.text(left, ui::px(122), ui::text(),
+                ui::l("將還原最近備份的系統檔案。", "Restore system files from the last backup.")),
+        }
+        w.text(left, ui::px(154), ui::dim(),
+               ui::l("操作會修改系統檔案。請先備份並保持供電。",
+                     "Back up your files and keep the power connected."));
+        button(w, left, ui::px(222), ui::px(116), ui::px(26),
+               ui::l("取消", "Cancel"), s.accent, false, false);
+        button(w, bx, ui::px(222), ui::px(116), ui::px(26),
+               ui::l("確認", "Confirm"), s.accent, false, true);
+        return;
+    }
     card(w, ui::content_x(), ui::px(80), ui::content_w(), ui::px(150), "更新服务");
     kv(w, ui::content_x() + 14, ui::px(116), "状态", svc_name(s.svc));
     let mut q = ui::Buf::new();
     q.num(s.n_updates as u32).s(" 个可用更新");
     kv(w, ui::content_x() + 14, ui::px(142), "队列", q.str());
     kv(w, ui::content_x() + 14, ui::px(168), "校验", "SHA-256 + Ed25519");
+    button(w, bx - ui::px(256), ui::px(196), ui::px(116), ui::px(26),
+           ui::l("回復最近更新", "Roll back"), s.accent, false, true);
+    button(w, bx - ui::px(128), ui::px(196), ui::px(116), ui::px(26),
+           ui::l("本機更新", "Local update"), s.accent, false, false);
     button(w, ui::content_x() + ui::content_w() - ui::px(132), ui::px(196),
            ui::px(116), ui::px(26), "检查更新",
            s.accent, false, false);
@@ -761,9 +817,6 @@ fn page_update(w: &mut wm::Win, s: &State) {
             }
             i += 1;
         }
-        button(w, ui::content_x() + ui::content_w() - ui::px(132),
-               ui::px(286) + shown as i16 * ui::px(40) + ui::px(8),
-               ui::px(116), ui::px(26), "回滚最近", s.accent, false, true);
     }
 }
 
@@ -775,23 +828,56 @@ fn page_about(w: &mut wm::Win, s: &State) {
     kv(w, ui::content_x() + 14, ui::px(116), "版本", ver.str());
     kv(w, ui::content_x() + 14, ui::px(142), "内核", "C · UEFI · x86_64");
     kv(w, ui::content_x() + 14, ui::px(168), "用户态", "Rust（no_std，扁平镜像）");
-    kv(w, ui::content_x() + 14, ui::px(194), "桌面", "Novus-WM · 双缓冲合成");
-    kv(w, ui::content_x() + 14, ui::px(220), "持久化", "不落盘，重启恢复默认");
+    kv(w, ui::content_x() + 14, ui::px(194), ui::l("建置", "Build"), env!("NOVUS_BUILD_ID"));
+    let mut memory = ui::Buf::new();
+    memory.num((s.st.total_kb / 1024) as u32).s(" MiB");
+    kv(w, ui::content_x() + 14, ui::px(220), ui::l("記憶體", "Memory"), memory.str());
 
-    /* Tall enough for the four milestone lines plus the running-task line:
-     * at 150 the last line sat on the card's bottom edge and got clipped. */
-    card(w, ui::content_x(), ui::px(266), ui::content_w(), ui::px(172), "里程碑");
-    w.text(ui::content_x() + 14, ui::px(302), ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
-    w.text(ui::content_x() + 14, ui::px(326), ui::text(), "M4–M5  进程与地址空间 / 2D 渲染与控件");
-    w.text(ui::content_x() + 14, ui::px(350), ui::text(), "M6      IPC 与窗口管理器");
-    w.text(ui::content_x() + 14, ui::px(374), ui::text(), "M8–M9   Rust 应用 / 中文与 Win11 桌面");
+    let shortcuts = s.help_from.is_some();
+    let x = ui::content_x() + 14;
+    card(w, ui::content_x(), ui::px(266), ui::content_w(), ui::px(172),
+         if shortcuts { ui::l("快捷鍵", "Keyboard shortcuts") } else { ui::l("里程碑", "Milestones") });
+    button(w, about_button_x(), ui::px(271), 136, 24,
+           if shortcuts { ui::l("返回 (Esc)", "Back (Esc)") } else { ui::l("快捷鍵 (F1)", "Shortcuts (F1)") },
+           s.accent, false, false);
+    if shortcuts {
+        let keys = [
+            ("Alt+Space", ui::l("開啟啟動器", "Open the launcher")),
+            ("Alt+Tab", ui::l("切換視窗，按住 Shift 反向", "Switch windows, Shift reverses")),
+            ("Alt+F4", ui::l("關閉目前視窗", "Close the focused window")),
+            ("Ctrl+Space", ui::l("切換輸入法", "Switch input method")),
+            ("F1", ui::l("設定、瀏覽器及終端機說明", "Settings, browser and terminal help")),
+        ];
+        for (i, (key, action)) in keys.iter().enumerate() {
+            kv(w, x, ui::px(302 + i as i16 * 24), key, action);
+        }
+    } else {
+        w.text(x, ui::px(302), ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
+        w.text(x, ui::px(326), ui::text(), "M4–M5  进程与地址空间 / 2D 渲染与控件");
+        w.text(x, ui::px(350), ui::text(), "M6      IPC 与窗口管理器");
+        w.text(x, ui::px(374), ui::text(), "M8–M9   Rust 应用 / 中文与 Win11 桌面");
+        let mut line = ui::Buf::new();
+        line.s("当前 ").num(s.st.tasks).s(" 个任务 · 强调色 ").s(PRESET_NAMES[preset_index(s.accent)]);
+        w.text(x, ui::px(400), ui::dim(), line.str());
+    }
+    card(w, ui::content_x(), ui::px(450), ui::content_w(), ui::px(92),
+         ui::l("開源授權", "Open source licenses"));
+    w.text(ui::content_x() + 14, ui::px(484), ui::text(), "Novus OS / Nuomi: GPLv2   Noto Sans SC: OFL 1.1");
+    w.text(ui::content_x() + 14, ui::px(508), ui::text(), "Unifont: GPLv2 + font exception   nsh: help licenses");
+}
 
-    let mut b = [0u8; 12];
-    let t = ui::fmt_u32(s.st.tasks, &mut b);
-    let mut line = ui::Buf::new();
+fn about_button_x() -> i16 {
+    ui::content_x() + ui::content_w() - 150
+}
 
-    line.s("当前 ").s(t).s(" 个任务 · 强调色 ").s(PRESET_NAMES[preset_index(s.accent)]);
-    w.text(ui::content_x() + 14, ui::px(400), ui::dim(), line.str());
+fn toggle_shortcuts(s: &mut State) {
+    if let Some(previous) = s.help_from.take() {
+        s.page = previous;
+        if previous == Page::Update { refresh_updates(s); }
+    } else {
+        s.help_from = Some(s.page);
+        s.page = Page::About;
+    }
 }
 
 fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
@@ -956,6 +1042,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut s = State {
         page: Page::System,
+        help_from: None,
         accent: ui::accent(),
         wallpaper: 0,
         mode: sinfo::MODE_LIGHT,
@@ -999,6 +1086,7 @@ pub extern "C" fn _start() -> ! {
         svc: 0,
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
         n_updates: 0,
+        pending_update: None,
     };
 
     ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
@@ -1057,6 +1145,16 @@ pub extern "C" fn _start() -> ! {
                 }
                 wm::Ev::Key(k, _) if k == wm::KEY_ESC && menu.is_open() => {
                     menu.close();
+                    draw(&mut win, &s, &menu);
+                }
+                wm::Ev::Key(k, _) if k == wm::KEY_ESC && s.pending_update.is_some() => {
+                    s.pending_update = None;
+                    draw(&mut win, &s, &menu);
+                }
+                wm::Ev::Key(k, _) if !menu.is_open() && s.pending_update.is_none()
+                    && (k == wm::KEY_F1 || (k == wm::KEY_ESC && s.help_from.is_some())) =>
+                {
+                    toggle_shortcuts(&mut s);
                     draw(&mut win, &s, &menu);
                 }
                 wm::Ev::Mouse(m)
@@ -1140,10 +1238,8 @@ pub extern "C" fn _start() -> ! {
                     s.last_sec = sec;
                     draw(&mut win, &s, &menu);
                 }
-            } else if s.page == Page::Update {
-                s.svc = sys::update_status();
-                let n = sys::update_list(&mut s.updates);
-                s.n_updates = if n < 0 { 0 } else { (n as usize).min(MAX_ROWS) };
+            } else if s.page == Page::Update && s.pending_update.is_none() {
+                refresh_updates(&mut s);
                 draw(&mut win, &s, &menu);
             }
         }
@@ -1164,14 +1260,14 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
 
             if y >= top as i32 && y < (top + ui::px(40)) as i32 {
                 s.page = *p;
+                s.help_from = None;
+                s.pending_update = None;
                 s.note = "";
                 if *p == Page::System {
                     s.install_ok = sinfo::install_available(sys_port);
                 }
                 if *p == Page::Update {
-                    s.svc = sys::update_status();
-                    let n = sys::update_list(&mut s.updates);
-                    s.n_updates = if n < 0 { 0 } else { (n as usize).min(MAX_ROWS) };
+                    refresh_updates(s);
                 }
                 return;
             }
@@ -1385,50 +1481,78 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
         }
         Page::Update => {
             let bx = ui::content_x() + ui::content_w() - ui::px(132);
-
-            if x >= bx as i32 && x < (bx + ui::px(116)) as i32
-                && y >= ui::px(196) as i32 && y < ui::px(222) as i32
-            {
-                sys::update_check();
-                s.svc = sys::update_status();
-                s.note = "已请求检查更新";
+            let hit = |left: i16, top: i16| {
+                x >= left as i32 && x < (left + ui::px(116)) as i32 &&
+                y >= top as i32 && y < (top + ui::px(26)) as i32
+            };
+            if let Some(action) = s.pending_update {
+                if hit(ui::content_x() + ui::px(16), ui::px(222)) {
+                    s.pending_update = None;
+                } else if hit(bx, ui::px(222)) {
+                    s.pending_update = None;
+                    let rc = match action {
+                        UpdateAction::Rollback => sys::update_rollback([0; 8]),
+                        UpdateAction::Local => sys::update_apply_local(LOCAL_UPDATE.as_bytes()),
+                        UpdateAction::Remote(uuid) => sys::update_install(uuid),
+                    };
+                    s.note = match rc {
+                        0 if matches!(action, UpdateAction::Rollback) =>
+                            ui::l("已回復最近更新", "Last update rolled back"),
+                        0 => ui::l("更新已安裝", "Update installed"),
+                        -1 => ui::l("請登入已安裝的可寫系統並確認發行公鑰",
+                                    "Sign in on a writable installation and check the release key."),
+                        -2 | -3 => ui::l("更新包格式或長度不符", "Invalid update format or size"),
+                        -5 => ui::l("備份或安裝空間不足", "Not enough space to back up or install"),
+                        -6 if matches!(action, UpdateAction::Rollback) =>
+                            ui::l("沒有可還原的備份", "No rollback backup"),
+                        -7 => ui::l("請先回復上次未完成的更新", "Roll back the pending update first"),
+                        -8 => ui::l("更新包驗證失敗", "Package verification failed"),
+                        _ if matches!(action, UpdateAction::Rollback) =>
+                            ui::l("回復失敗，請保留備份", "Rollback failed. Preserve the backup."),
+                        _ => ui::l("更新失敗，請檢查來源及磁碟", "Update failed. Check the source and disk."),
+                    };
+                    refresh_updates(s);
+                }
                 return;
             }
-            if s.n_updates > 0 {
-                let shown = if s.n_updates > 6 { 6 } else { s.n_updates };
-                if x >= bx as i32 && x < (bx + ui::px(116)) as i32 {
-                    for i in 0..shown {
-                        let iy = ui::px(282) + i as i16 * ui::px(40);
-                        let u = s.updates[i];
-                        if y >= iy as i32 && y < (iy + ui::px(26)) as i32 &&
-                            u.state == 0 && u.lock & sys::UPDATE_INFO_REMOTE != 0
-                        {
-                            s.note = match sys::update_install(u.uuid) {
-                                0 => "更新已安装",
-                                -1 => "请登录已安装的系统并配置发行公钥",
-                                -4 => "下载或磁盘写入失败",
-                                -8 => "包校验失败，未安装",
-                                _ => "安装失败",
-                            };
-                            s.svc = sys::update_status();
-                            let n = sys::update_list(&mut s.updates);
-                            s.n_updates = if n < 0 { 0 } else { (n as usize).min(MAX_ROWS) };
-                            return;
-                        }
-                    }
-                }
-                let by = ui::px(286) + shown as i16 * ui::px(40) + ui::px(8);
-
-                if x >= bx as i32 && x < (bx + ui::px(116)) as i32
-                    && y >= by as i32 && y < (by + ui::px(26)) as i32
-                {
-                    let rc = sys::update_rollback([0; 8]);
-                    s.note = if rc == 0 { "已回滚最近更新" } else { "回滚失败" };
-                    s.svc = sys::update_status();
+            if hit(bx, ui::px(196)) {
+                s.note = if sys::update_check() == 0 {
+                    ui::l("已要求檢查更新", "Update check requested")
+                } else {
+                    ui::l("無法檢查更新", "Could not request update check")
+                };
+                refresh_updates(s);
+                return;
+            }
+            if hit(bx - ui::px(256), ui::px(196)) {
+                s.pending_update = Some(UpdateAction::Rollback);
+            } else if hit(bx - ui::px(128), ui::px(196)) {
+                // A file on removable media must never be trusted via the
+                // public development key, even when it has the expected name.
+                if env!("NOVU_RELEASE_PUBKEY").is_empty() {
+                    s.note = ui::l("此版本尚未配置發行公鑰", "No release key configured in this build.");
                     return;
                 }
+                s.pending_update = Some(UpdateAction::Local);
+            } else {
+                for (i, u) in s.updates[..s.n_updates.min(6)].iter().enumerate() {
+                    let top = ui::px(286) + i as i16 * ui::px(40) - ui::px(4);
+                    if hit(bx, top) && u.state == 0 && u.lock & sys::UPDATE_INFO_REMOTE != 0 {
+                        s.pending_update = Some(UpdateAction::Remote(u.uuid));
+                        break;
+                    }
+                }
+            }
+            if s.pending_update.is_some() {
+                s.note = "";
             }
         }
-        Page::About => {}
+        Page::About => {
+            let left = about_button_x() as i32;
+            let top = ui::px(271) as i32;
+            if (left..left + 136).contains(&x) && (top..top + 24).contains(&y) {
+                toggle_shortcuts(s);
+            }
+        }
     }
 }

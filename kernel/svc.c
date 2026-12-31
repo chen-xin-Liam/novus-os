@@ -134,6 +134,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_DUP2] = {SYS_DUP2, "dup2", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
     [SYS_FCNTL] = {SYS_FCNTL, "fcntl", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
     [SYS_HWCAP] = {SYS_HWCAP, "hwcap", UID_CAP_DIAG, 0u, SVC_A_OUT, HWCAP_SNAPSHOT_CAP},
+    [SYS_NCGL] = {SYS_NCGL, "ncgl", 0u, 1u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }

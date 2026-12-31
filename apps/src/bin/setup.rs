@@ -117,6 +117,10 @@ fn fmt_mb(kb: u32, buf: &mut [u8]) -> &str {
 }
 
 fn scan(app: &mut App) {
+    // Never carry a layout or erase confirmation across a rescan.
+    app.confirmed = false;
+    app.n_plan = 0;
+    app.plan_sel = 0;
     let n = install::count();
 
     app.n_disks = 0;
@@ -140,76 +144,76 @@ fn scan(app: &mut App) {
 const PLAN_MAX: usize = 4;
 const MIB_SECTORS: u64 = 2048; /* 1 MiB in 512-byte sectors */
 
-fn plan_default(sectors: u64) -> ([install::Part; 4], usize) {
-    let esp = if sectors < 96 * MIB_SECTORS {
-        8 * MIB_SECTORS
-    } else if sectors < 320 * MIB_SECTORS {
-        32 * MIB_SECTORS
-    } else {
-        64 * MIB_SECTORS
-    };
-    let avail = sectors.saturating_sub(2048 + esp + 34);
-    let mut sys = core::cmp::min(512 * MIB_SECTORS, avail);
-    if sys < 64 * MIB_SECTORS {
-        sys = avail;
-    }
+// Round down to full MiB and keep the last MiB for the backup GPT. All
+// boundaries then work on both 512-byte and 4096-byte native blocks.
+fn plan_limit(sectors: u64) -> u64 {
+    (sectors / MIB_SECTORS).saturating_sub(1) * MIB_SECTORS
+}
+
+fn plan_default(sectors: u64) -> ([install::Part; PLAN_MAX], usize) {
+    // Reserve the full 32 MiB installation template even on a 64 MiB disk.
+    let esp = (if sectors < 320 * MIB_SECTORS { 32 } else { 64 }) * MIB_SECTORS;
+    let start = MIB_SECTORS + esp;
+    let avail = plan_limit(sectors).saturating_sub(start);
+    let sys = core::cmp::min(512 * MIB_SECTORS, avail);
     let mut p = [install::Part::new(0, 0, 0, 0, ""); PLAN_MAX];
-    p[0] = install::Part::new(2048, esp, install::PART_ESP, 0, "EFI");
-    p[1] = install::Part::new(2048 + esp, sys, install::PART_SYSTEM, 0, "NOVUS");
-    let mut n = 2;
-    let data = sectors.saturating_sub(2048 + esp + sys + 34);
-    if data >= 64 * MIB_SECTORS && n < PLAN_MAX {
-        p[n] = install::Part::new(2048 + esp + sys, data, install::PART_DATA, 1, "DATA");
-        n += 1;
+    p[0] = install::Part::new(MIB_SECTORS, esp, install::PART_ESP, 0, "EFI");
+    p[1] = install::Part::new(start, sys, install::PART_SYSTEM, 0, "NOVUS");
+    if avail - sys >= 64 * MIB_SECTORS {
+        p[2] = install::Part::new(start + sys, avail - sys, install::PART_DATA, 1, "DATA");
+        (p, 3)
+    } else {
+        (p, 2)
     }
-    (p, n)
 }
 
 fn plan_normalize(app: &mut App) {
-    let mut next = 2048u64;
-    let mut i = 0;
-    while i < app.n_plan {
-        app.plan[i].first_sector = next;
-        next += app.plan[i].sectors;
-        i += 1;
-    }
-    /* The trailing data partition owns everything up to the backup GPT, so
-     * shrinking the system partition does not leave an unusable hole. */
-    if app.n_plan >= 3 && app.plan[app.n_plan - 1].role == install::PART_DATA {
-        if let Some(d) = app.disks.get(app.sel) {
-            let first = app.plan[app.n_plan - 1].first_sector;
-            let rest = d.sectors.saturating_sub(first + 34);
-            if rest >= 64 * MIB_SECTORS {
-                app.plan[app.n_plan - 1].sectors = rest;
-            }
-        }
+    let mut next = MIB_SECTORS;
+    for part in &mut app.plan[..app.n_plan] {
+        part.first_sector = next;
+        next += part.sectors;
     }
 }
 
 fn plan_resize(app: &mut App, delta_mib: i32) {
-    if app.n_plan == 0 || app.plan_sel >= app.n_plan {
+    let i = app.plan_sel;
+    if i >= app.n_plan || app.sel >= app.n_disks || app.plan[i].role == install::PART_ESP {
         return;
     }
-    let role = app.plan[app.plan_sel].role;
-    if role == install::PART_ESP {
-        return;
-    }
-    let cur = app.plan[app.plan_sel].sectors;
-    let delta = (delta_mib.unsigned_abs() as u64) * MIB_SECTORS;
-    let min = if role == install::PART_SYSTEM {
-        128 * MIB_SECTORS
-    } else {
-        64 * MIB_SECTORS
+    let delta = u64::from(delta_mib.unsigned_abs()) * MIB_SECTORS;
+    let min = match (app.plan[i].role, app.plan[i].fs) {
+        (install::PART_SYSTEM, 1) => 512 * MIB_SECTORS,
+        (install::PART_SYSTEM, _) => 128 * MIB_SECTORS,
+        _ => 64 * MIB_SECTORS,
     };
-    let want = if delta_mib > 0 {
-        cur.saturating_add(delta)
+    // Grow into free space or borrow from the following DATA partition.
+    // Shrinking the last partition must leave space for "Add data".
+    if delta_mib > 0 {
+        let last = app.plan[app.n_plan - 1];
+        let end = last.first_sector + last.sectors;
+        let free = plan_limit(app.disks[app.sel].sectors).saturating_sub(end);
+        if delta > free {
+            let borrow = delta - free;
+            if i + 1 == app.n_plan || app.plan[i + 1].sectors < borrow + 64 * MIB_SECTORS {
+                return;
+            }
+            app.plan[i + 1].sectors -= borrow;
+        }
+        app.plan[i].sectors += delta;
     } else {
-        cur.saturating_sub(delta)
-    };
-    if want >= min {
-        app.plan[app.plan_sel].sectors = want;
+        if app.plan[i].sectors < min + delta {
+            return;
+        }
+        app.plan[i].sectors -= delta;
+        if i + 1 < app.n_plan {
+            app.plan[i + 1].sectors += delta;
+        }
     }
     plan_normalize(app);
+}
+
+fn system_fits(plan: &[install::Part]) -> bool {
+    plan.len() >= 2 && (plan[1].fs == 0 || plan[1].sectors >= 512 * MIB_SECTORS)
 }
 
 fn plan_toggle_fs(app: &mut App) {
@@ -237,7 +241,7 @@ fn plan_add_data(app: &mut App) {
         i += 1;
     }
     if let Some(d) = app.disks.get(app.sel) {
-        let rest = d.sectors.saturating_sub(data_first + 34);
+        let rest = plan_limit(d.sectors).saturating_sub(data_first);
         if rest >= 64 * MIB_SECTORS {
             app.plan[app.n_plan] =
                 install::Part::new(data_first, rest, install::PART_DATA, 1, "DATA");
@@ -612,8 +616,14 @@ fn draw_plan(w: &mut wm::Win, disk: Option<install::Disk>, fs: u8,
         w.text(ui::content_x() + ui::content_w() - sw, ui::px(460), ui::dim(), s);
     }
 
-    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("继续", "Continue"), true);
-    footer_hint(w, ui::l("下一步需要确认整盘擦除", "The next page asks you to confirm the erase"));
+    let fits = system_fits(&plan[..n]);
+    primary(w, ui::content_x() + ui::content_w() - 176, ui::l("继续", "Continue"), fits);
+    footer_hint(w, if fits {
+        ui::l("下一步需要确认整盘擦除", "The next page asks you to confirm the erase")
+    } else {
+        ui::l("NTFS 系統區至少需要 512 MiB，請調整容量或改用 NovusFS",
+              "NTFS needs 512 MiB. Resize the system partition or use NovusFS.")
+    });
 }
 
 fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
@@ -651,7 +661,8 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
            ui::l("无法撤销，也无法从本安装程序恢复。",
                  "This cannot be undone or recovered from the installer."));
     w.text(ui::content_x() + 20, ui::px(334), ui::dim(),
-           ui::l("请确保已备份需要的文件。", "Make sure you have backed up anything you need."));
+           ui::l("若 Windows 正在休眠或使用快速啟動，請返回並完整關機。",
+                 "Windows hibernated or using Fast Startup? Go back and shut it down fully."));
 
     /* The tick box has to move with the panel above it: at 388 design it sat
      * clear of the panel, but the panel is scaled, so the raw row put the box
@@ -663,7 +674,9 @@ fn draw_confirm(w: &mut wm::Win, disk: Option<install::Disk>, confirmed: bool) {
     if confirmed {
         w.shape(wm::OP_HLINE, box_x + 5, box_y + 11, 13, 1, ui::on_accent());
     }
-    w.text(box_x + 34, box_y + 4, ui::text(), "我已知晓：目标磁盘上的全部数据会被清除");
+    w.text(box_x + 34, box_y + 4, ui::text(),
+           ui::l("我已知晓：目标磁盘上的全部数据会被清除",
+                 "I understand that all data on the target disk will be erased."));
 
     ui::ghost(w, ui::content_x(), foot_y(), 140, 36, ui::l("上一步", "Back"));
     primary(w, ui::content_x() + ui::content_w() - 176, ui::l("开始安装", "Start installation"), confirmed);
@@ -798,13 +811,25 @@ fn draw_done(w: &mut wm::Win) {
 }
 
 fn draw_fail(w: &mut wm::Win, err: u8) {
-    header(w, ui::l("安装未完成", "Installation incomplete"),
-           ui::l("目标磁盘可能已经不再是可以启动的系统盘。",
-                 "The target disk may no longer be a bootable system disk."));
+    let rejected = err == install::ERR_ARG;
+    header(w, ui::l("安装未完成", "Installation incomplete"), if rejected {
+        ui::l("未開始寫入。請確認目標磁碟與分割配置。", "No writes started. Check the disk and layout.")
+    } else {
+        ui::l("目标磁盘可能已经不再是可以启动的系统盘。",
+              "The target disk may no longer be a bootable system disk.")
+    });
 
     w.round_fill(ui::content_x(), ui::px(108), 64, 64, 32, ui::danger());
-    w.text_big(ui::content_x() + 88, 112, ui::text(), ui::l("写入中断", "Writing stopped"));
-    w.text(ui::content_x() + 88, ui::px(144), ui::dim(), install::error_text(err));
+    w.text_big(ui::content_x() + 88, 112, ui::text(), if rejected {
+        ui::l("無法開始安裝", "Cannot start installation")
+    } else {
+        ui::l("写入中断", "Writing stopped")
+    });
+    w.text(ui::content_x() + 88, ui::px(144), ui::dim(), if rejected {
+        ui::l(install::error_text(err), "Select the disk again and check partition sizes.")
+    } else {
+        install::error_text(err)
+    });
 
     ui::card(w, ui::content_x(), 206, ui::content_w(), 150);
     w.text(ui::content_x() + 20, ui::px(226), ui::text(), ui::l("建议", "What to try"));
@@ -812,8 +837,8 @@ fn draw_fail(w: &mut wm::Win, err: u8) {
            ui::l("检查磁盘连接与容量后重试",
                  "Check the disk connection and capacity, then retry"));
     w.text(ui::content_x() + 20, ui::px(282), ui::dim(),
-           ui::l("若磁盘已写入部分数据，可重新安装覆盖",
-                 "If part of the disk was written, installing again overwrites it"));
+           ui::l("若有需保留的資料，先停止寫入並備份",
+                 "If you need data on this disk, stop and back it up first."));
     w.text(ui::content_x() + 20, ui::px(308), ui::dim(),
            ui::l("安装失败不会影响正在运行的实时系统",
                  "A failed install does not affect the running live system"));
@@ -856,14 +881,23 @@ fn begin_install(app: &mut App) {
     if app.n_disks == 0 || app.sel >= app.n_disks || app.disks[app.sel].eligible == 0 {
         return;
     }
-    if !app.confirmed {
+    if !app.confirmed || !app.accepted || !system_fits(&app.plan[..app.n_plan]) {
         return;
     }
-    install::set_language(lang::get());
-    install::set_terms_accepted(app.accepted);
-    if !install::set_plan(&app.plan[..app.n_plan]) {
+    let selected = app.disks[app.sel];
+    if !install::disk(app.slot[app.sel]).is_some_and(|current| {
+        current.eligible != 0 && current.name == selected.name &&
+        current.sectors == selected.sectors && current.block_size == selected.block_size &&
+        current.flags == selected.flags
+    }) {
+        app.page = Page::Disk;
+        scan(app);
+        return;
+    }
+    if !install::set_language(lang::get()) || !install::set_terms_accepted(app.accepted) ||
+       !install::set_plan(&app.plan[..app.n_plan]) {
         app.page = Page::Fail;
-        app.prog.err = install::E_ARG;
+        app.prog.err = install::ERR_ARG;
         return;
     }
     if install::begin(app.slot[app.sel], app.fs) {
@@ -872,7 +906,7 @@ fn begin_install(app: &mut App) {
         app.prog = install::Progress::new();
     } else {
         app.page = Page::Fail;
-        app.prog.err = 6;
+        app.prog.err = install::ERR_ARG;
     }
 }
 
@@ -898,6 +932,9 @@ fn advance(app: &mut App) {
             }
         }
         Page::Plan => {
+            if !system_fits(&app.plan[..app.n_plan]) {
+                return;
+            }
             plan_normalize(app);
             if app.n_plan > 1 {
                 app.fs = app.plan[1].fs;
@@ -950,13 +987,13 @@ fn setup_action(app: &mut App, action: u16) {
     match action {
         1 => advance(app),
         2 => go_back(app),
-        3 => scan(app),
-        4 => {
-            if app.started && install::abort() {
-                app.started = false;
-                install::reset();
-            }
-            app.confirmed = false;
+        3 if matches!(app.page, Page::Disk | Page::Plan | Page::Confirm) => {
+            app.page = Page::Disk;
+            scan(app);
+        }
+        4 if app.started && install::abort() => {
+            app.started = false;
+            install::reset();
             app.page = Page::Disk;
             scan(app);
         }
