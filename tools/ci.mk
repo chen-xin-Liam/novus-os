@@ -16,6 +16,9 @@
 #   make check-repro      two clean builds must hash identically
 #   make smoke            build the live ISO, then a 300 s bounded QEMU boot
 #   make pipeline / ci    run all stages in order and write out/ci/report.txt
+#   make release-candidate   package HEAD locally (requires qemu-img)
+#   make acceptance-report   summarize checklist evidence and blockers
+#   make acceptance-gate     fail if checklist items remain unresolved
 #
 # The QEMU smoke test stops as soon as the desktop is up, but never runs for
 # more than SMOKE_TIMEOUT seconds (hard-capped at 300 in ci_smoke.py).
@@ -39,6 +42,13 @@ CI_DIR := out/ci
 SMOKE_TIMEOUT ?= 300
 SMOKE_SETTLE ?= 15
 SMOKE_IMAGE ?= out/novus-live.iso
+
+.PHONY: release-candidate acceptance-report acceptance-gate
+release-candidate:
+	$(PYTHON) scripts/release_candidate.py
+
+acceptance-report acceptance-gate:
+	$(PYTHON) scripts/release_acceptance.py $(if $(filter acceptance-gate,$@),--gate)
 
 # Precheck scope and diff base. Both are read from the environment when set,
 # so `PRECHECK_BASE=<sha> make precheck` reproduces the CI comparison.
