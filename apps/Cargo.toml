@@ -54,6 +54,9 @@ path = "src/bin/notepad.rs"
 name = "paint"
 path = "src/bin/paint.rs"
 [[bin]]
+name = "charmap"
+path = "src/bin/charmap.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
