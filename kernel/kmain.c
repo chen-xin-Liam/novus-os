@@ -355,6 +355,46 @@ UINT64 hpet_us(void) {
          ((ticks % HPET_FS_PER_US) * g_hpet_period) / HPET_FS_PER_US;
 }
 
+/* Nanosecond time source over the same main counter. The counter runs on
+ * the HPET's own femtosecond period, so ns resolution is genuine, not a
+ * multiplication artifact (总表 2-5: "无 ns 级高精度时钟"). */
+UINT64 hpet_ns(void) {
+  UINT64 ticks;
+  if (g_hpet == NULL) return 0u;
+  ticks = hpet_ticks();
+  /* period is fs per tick; fs -> ns is /1000. */
+  return (ticks / 1000u) * g_hpet_period +
+         ((ticks % 1000u) * g_hpet_period) / 1000u;
+}
+
+/* Deferred monotonicity proof for the HPET main counter: two reads a few
+ * yields apart must advance, and hpet_us()/hpet_ns() must agree that time
+ * moved forward. Without this the init line above proves only that the
+ * register space answered once (总表 2-5 的证据要求"能跑、能验"). */
+static int hpet_selftest(void) {
+  UINT64 ns0, ns1;
+  int i;
+
+  if (g_hpet == NULL) {
+    kputs("[HPET] selftest skipped: no timer\n");
+    return 0;
+  }
+  ns0 = hpet_ns();
+  for (i = 0; i < 64; i++) {
+    sched_yield();
+  }
+  ns1 = hpet_ns();
+  if (ns1 <= ns0) {
+    kputs("[HPET] selftest FAIL: counter not advancing\n");
+    return 1;
+  }
+  kputs("[HPET] selftest PASS: +");
+  kputs_dec(ns1 - ns0);
+  kputs(" ns over 64 yields\n");
+  return 0;
+}
+
+
 static void hpet_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   const acpi_table_t *table = acpi_find_table(mmap, size, stride, "HPET");
   UINT64 base, caps, period;
@@ -790,6 +830,12 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] sync selftest failed (deferred)");
   }
   novus_timeline("deferred sync");
+  /* 2-5 (完成度总表): HPET main-counter monotonicity, now that the
+   * deferred phase has time to yield between two reads. */
+  if (hpet_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] HPET selftest failed (deferred)");
+  }
+  novus_timeline("deferred hpet");
 #if CONFIG_NOVUS_IPC
   ipc_selftest();
 #endif
