@@ -6,6 +6,7 @@
 #include "irq.h"
 #include "sched.h"
 #include "sync.h"
+#include "klog.h"
 
 /* ---- plain spinlock ------------------------------------------------------ */
 
@@ -206,15 +207,27 @@ void wr_release(krwlock_t *r) {
 
 static int sync_fail;
 
+/* The deferred phase runs after the console is bound to the framebuffer,
+ * so plain kputs() would paint the evidence onto the glass where nobody
+ * collects it; the serial log only carries klog_emit() lines. */
+static void sync_emit(char lead, const char *msg) {
+  char buf[96];
+  UINTN n = 0;
+
+  buf[n++] = '['; buf[n++] = 'S'; buf[n++] = 'Y'; buf[n++] = 'N'; buf[n++] = 'C';
+  buf[n++] = ']'; buf[n++] = ' '; buf[n++] = lead; buf[n++] = ' ';
+  while (*msg != '\0' && n < sizeof(buf) - 1u) {
+    buf[n++] = *msg++;
+  }
+  buf[n] = '\0';
+  klog_emit(KLOG_INFO, buf);
+}
+
 static void sync_check(const char *name, int cond) {
-  if (cond) {
-    kputs("[SYNC]   ok  ");
-  } else {
-    kputs("[SYNC] FAIL  ");
+  if (!cond) {
     sync_fail = 1;
   }
-  kputs(name);
-  kputs("\n");
+  sync_emit(cond ? 'o' : 'F', name);
 }
 
 int sync_selftest(void) {
@@ -302,9 +315,9 @@ int sync_selftest(void) {
   sync_check("rw cleared", rw.writer == 0 && rw.readers == 0);
 
   if (sync_fail) {
-    kputs("[SYNC] selftest FAIL\n");
+    klog_emit(KLOG_ERR, "[SYNC] selftest FAIL");
     return 1;
   }
-  kputs("[SYNC] selftest PASS: spin/irqspin/mutex/sem/rwlock\n");
+  klog_emit(KLOG_INFO, "[SYNC] selftest PASS: spin/irqspin/mutex/sem/rwlock");
   return 0;
 }
