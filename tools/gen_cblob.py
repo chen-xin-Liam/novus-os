@@ -21,14 +21,58 @@ check_rootfs.py, the NKM seed) keeps the header generation deterministic and
 identical on every host.
 """
 
+import struct
 import sys
 
 
+def elf_bss_size(path):
+    """Size of the .bss section of a 64-bit little-endian ELF, or 0.
+
+    The flat blob (objcopy -O binary) stops at the last PROGBITS byte, so
+    the app's .bss is no longer part of the file. The NUC loader needs the
+    size to map NUC_SEG_BSS from fresh zero pages; emit it next to the
+    bytes instead of hard-coding a second source of truth. `path` is the
+    ELF in the cargo target directory - the flat .bin has no headers.
+    """
+    try:
+        with open(path, "rb") as f:
+            e = f.read(64)
+        if len(e) < 64 or e[:4] != b"\x7fELF" or e[4] != 2 or e[5] != 1:
+            return 0
+        shoff = struct.unpack_from("<Q", e, 0x28)[0]
+        shentsize = struct.unpack_from("<H", e, 0x3A)[0]
+        shnum = struct.unpack_from("<H", e, 0x3C)[0]
+        shstrndx = struct.unpack_from("<H", e, 0x3E)[0]
+    except OSError:
+        return 0
+    if shoff == 0 or shnum == 0 or shstrndx >= shnum:
+        return 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(shoff)
+            sections = f.read(shentsize * shnum)
+            strhdr = sections[shstrndx * shentsize:(shstrndx + 1) * shentsize]
+            stroff = struct.unpack_from("<Q", strhdr, 0x18)[0]
+            strsize = struct.unpack_from("<Q", strhdr, 0x20)[0]
+            f.seek(stroff)
+            strtab = f.read(strsize)
+    except OSError:
+        return 0
+    for i in range(shnum):
+        sh = sections[i * shentsize:(i + 1) * shentsize]
+        name_off = struct.unpack_from("<I", sh, 0)[0]
+        end = strtab.find(b"\x00", name_off)
+        if strtab[name_off:end] == b".bss":
+            return struct.unpack_from("<Q", sh, 0x20)[0]
+    return 0
+
+
 def main(argv):
-    if len(argv) != 3:
-        sys.stderr.write("usage: gen_cblob.py <symbol> <file>\n")
+    if len(argv) not in (3, 4):
+        sys.stderr.write("usage: gen_cblob.py <symbol> <file> [<elf>]\n")
         return 2
     symbol, path = argv[1], argv[2]
+    elf = argv[3] if len(argv) > 3 else ""
     with open(path, "rb") as f:
         data = f.read()
     out = ["unsigned char %s[] = {" % symbol]
@@ -42,6 +86,7 @@ def main(argv):
                    ("" if last_line else ","))
     out.append("};")
     out.append("unsigned int %s_len = %d;" % (symbol, len(data)))
+    out.append("unsigned int %s_bss = %d;" % (symbol, elf_bss_size(elf)))
     sys.stdout.write("\n".join(out) + "\n")
     return 0
 
