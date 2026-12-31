@@ -53,9 +53,9 @@ const DESIGN_W: i16 = 940;
 const DESIGN_H: i16 = 620;
 
 const SYS_HTTPS: u64 = 26;
-const BODY_CAP: usize = 65536;
-const TEXT_CAP: usize = 48000;
-const MAX_LINES: usize = 2000;
+const BODY_CAP: usize = 131072;
+const TEXT_CAP: usize = 65536;
+const MAX_LINES: usize = 3000;
 
 /* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 532 bytes,
  * the host, path and cookie NUL-terminated inside their arrays. `reserved`
@@ -140,11 +140,11 @@ static mut NANCHOR: u8 = 0;
  * style byte per text byte is enough to paint inline <style>, <link rel=
  * stylesheet> and style="" without turning the renderer into a full layout
  * engine. All of it is static - this app has no allocator and a small stack. */
-const CSS_MAX: usize = 32768;
+const CSS_MAX: usize = 98304;
 const JS_MAX: usize = 32768;
-const SUB_CAP: usize = 32768;
-const STYLE_CAP: usize = 64;
-const RULE_CAP: usize = 512;
+const SUB_CAP: usize = 131072;
+const STYLE_CAP: usize = 128;
+const RULE_CAP: usize = 1024;
 const RES_MAX: usize = 64;
 const ID_MAX: usize = 256;
 const ID_NAME_MAX: usize = 64;
@@ -161,11 +161,16 @@ struct CssStyle {
     color: u32,
     bg: u32,
     bold: bool,
+    /* 有没有作者规则/内联样式写过 font-weight。写了就是赋值：`font-weight:
+     * 400` 必须能把 `<h1>`/`<b>` 的粗体压回常规，否则现代站点 reset 里的
+     * `h1 { font-weight: normal }` 全是空话。 */
+    bold_set: bool,
     underline: bool,
     /* 删除线单独一位：`text-decoration: line-through` 和 `<del>`/`<s>` 要的
      * 是穿过字腰的线，和字形底下那条下划线不是同一个位置。 */
     strike: bool,
     italic: bool,
+    italic_set: bool,
     /* 水平对齐（html_align::UNSET/LEFT/CENTER/RIGHT/JUSTIFY）。对齐是块级属性，
      * 但这里没有块盒：它和执行样式一起挂在每个字节上，随开元素栈继承，
      * `wrap` 把它抄到行上，`draw` 换成像素偏移（`justify` 还摊到词间空格上，
@@ -175,6 +180,8 @@ struct CssStyle {
      * （`nd_glyph_gray` 的 scale 参数），所以标题可以真的比正文大一倍，而
      * 不是只加粗——7 px 高的拉丁字加粗之后笔画糊在一起，标题反而更难认。 */
     big: bool,
+    /* 有没有写过 font-size；大字号映射到 big，小字号要能把标题压回正文。 */
+    big_set: bool,
     /* 绘制基线的竖直偏移（像素，负数是往上）：`<sup>` 抬高、`<sub>` 压低。
      * 只影响画出来的位置，字宽、行高、折行点都不变，所以上下标不会把
      * 一行文字重新排一遍；同一行里上下标与正文基线不同，看起来才像上下标。 */
@@ -230,6 +237,12 @@ static mut CSS_LEN: usize = 0;
 static mut JS_SRC: [u8; JS_MAX] = [0; JS_MAX];
 static mut JS_LEN: usize = 0;
 static mut SUB: [u8; SUB_CAP] = [0; SUB_CAP];
+/* 外链 CSS/JS 解压后的落脚点。页面解压用的是 PLAIN/DECODED，而 load_resources
+ * 跑的时候页面 body 正指着那两块缓冲，不能覆盖。 */
+static mut RES_PLAIN: [u8; SUB_CAP] = [0; SUB_CAP];
+/* `:root`/`html` 上的 CSS 自定义属性，供 `var()` 展开。 */
+static mut CSS_VARS: novus_apps::html_css_var::CssVars =
+    novus_apps::html_css_var::CssVars::new();
 static mut STYLES: [CssStyle; STYLE_CAP] = [CssStyle::new(); STYLE_CAP];
 static mut NSTYLE: usize = 0;
 static mut STYLE: [u8; TEXT_CAP] = [0; TEXT_CAP];
@@ -251,9 +264,11 @@ static mut PAGE_BG: u32 = 0;
 
 impl CssStyle {
     const fn new() -> Self {
-        CssStyle { color: 0, bg: 0, bold: false, underline: false, strike: false, italic: false,
-                   big: false, align: html_align::UNSET, dy: 0, hidden: false, disp_set: false,
-                   deco_set: false, invisible: false, vis_set: false }
+        CssStyle { color: 0, bg: 0, bold: false, bold_set: false, underline: false,
+                   strike: false, italic: false, italic_set: false,
+                   big: false, big_set: false, align: html_align::UNSET, dy: 0,
+                   hidden: false, disp_set: false, deco_set: false, invisible: false,
+                   vis_set: false }
     }
 }
 
@@ -284,6 +299,14 @@ fn hist_len(i: usize) -> u16 {
 
 fn hist_set_len(i: usize, n: u16) {
     unsafe { *core::ptr::addr_of_mut!(HIST_LEN).cast::<u16>().add(i) = n }
+}
+
+fn res_plain() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(RES_PLAIN) as *mut u8, SUB_CAP) }
+}
+
+fn css_vars() -> &'static mut novus_apps::html_css_var::CssVars {
+    unsafe { &mut *core::ptr::addr_of_mut!(CSS_VARS) }
 }
 
 fn raw() -> &'static mut [u8] {
@@ -709,56 +732,77 @@ fn apply_decl(st: &mut CssStyle, decl: &[u8]) {
     /* 拆法（找冒号、两边去空白、空属性名丢掉）在 html_css_decl 里，宿主机
      * 用例驱动的是同一份代码；这里只按属性名分派。 */
     let Some((prop, raw)) = html_css_decl::split_decl(decl) else { return };
-    /* 右值先剥掉尾部 `!important` 再进各分支。以前只有 display / visibility /
-     * text-decoration 会剥，`color: red !important`、`text-align: center
-     * !important`、`font-weight: bold !important` 这些拿整串去比，一条都认不
-     * 出来，于是整条声明被静默丢掉——页面按继承值画，作者看不出自己少了一条
-     * 样式。`!important` 在 reset、WordPress 主题、老站点和工具类里遍地都是。 */
-    let val = html_css_decl::value(raw);
+    if html_css_decl::is_custom_prop(prop) {
+        return; /* 自定义属性由 parse_css 收进 CSS_VARS */
+    }
+    let val0 = html_css_decl::value(raw);
+    /* `var(--x)` 先按 :root 变量表展开；解析不出来（变量缺失且无 fallback）
+     * 的声明整条作废，与真浏览器一样不影响同名属性的前一条值。 */
+    let mut vbuf = [0u8; 384];
+    let val: &[u8] = if novus_apps::html_css_var::has_var(val0) {
+        match css_vars().expand(val0, &mut vbuf) {
+            Some(n) => &vbuf[..n],
+            None => return,
+        }
+    } else {
+        val0
+    };
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(val) { st.color = c; }
-    } else if eq_ci(prop, b"background-color") || eq_ci(prop, b"background") {
+    } else if eq_ci(prop, b"background-color") {
         if let Some(c) = parse_color(val) { st.bg = c; }
+    } else if eq_ci(prop, b"background") {
+        /* 简写里常混着图片/重复方式：`#fff url(...) no-repeat` 整串不是
+         * 颜色，但提取顶层第一个颜色记号就能拿到页面底色。 */
+        if let Some(c) = novus_apps::html_css_color::parse_shorthand(val) {
+            st.bg = c;
+        }
     } else if eq_ci(prop, b"font-weight") {
         st.bold = html_css_decl::is_bold(val);
+        st.bold_set = true;
     } else if eq_ci(prop, b"font-style") {
         st.italic = html_css_decl::is_italic(val);
+        st.italic_set = true;
+    } else if eq_ci(prop, b"font-size") {
+        /* 现代站点常拿 div+text-4xl 做标题；24px 以上按标题字号画。 */
+        if let Some(b) = html_css_decl::font_size_big(val) {
+            st.big = b;
+            st.big_set = true;
+        }
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
-        /* 下划线与删除线是两条位置不同的线。以前两者都置成 underline，
-         * `text-decoration: line-through` 于是画在字形底下，看起来像链接
-         * 或强调，而不是「这行字已经被划掉」。一行可以同时带两条。
-         *
-         * 这条声明是「赋值」不是「置位」：`text-decoration:none` 必须能
-         * 把外层（`a { text-decoration: underline }`、`<u>`/`<s>`）带来的线
-         * 去掉，否则导航里常见的 `.plain { text-decoration: none }` 一点
-         * 用都没有。拆词与 `none` 的判定在 `html_css_decl::decoration`。 */
         let (u, k) = html_css_decl::decoration(val);
         st.underline = u;
         st.strike = k;
         st.deco_set = true;
     } else if eq_ci(prop, b"text-align") || eq_ci(prop, b"-webkit-text-align") {
-        /* 居中的标题、整页居中的站点以前一律左对齐：留白全堆在右边。
-         * 两端对齐（`justify`）现在有了：多出来的空白由 `line_just` 摊到词间
-         * 空格上。不认识的词仍归 UNSET（保持外层判定），否则内层的 center
-         * 会被外层一个拼错的值盖掉。 */
         st.align = html_align::over(st.align, html_align::of_value(val));
     } else if eq_ci(prop, b"display") {
-        /* 只关心 none：这个渲染器没有盒模型，`block`/`inline`/`flex` 全都落到
-         * 同一套流式正文，唯一能改变结果的是「画还是不画」。`visibility`
-         * 不走这一支：它不是「不占位」，而是「占位但不画」，单独一个
-         * `invisible` 位，见下面那条分支。
-         * 写成赋值而不是「置 true」：同一条 style 里 `display:none` 后面
-         * 又写 `display:block` 的时候，后一条才是生效的那条。 */
+        /* 没有盒模型：block/inline/flex/grid 都落到同一套流式正文，唯一能
+         * 改变结果的是 none。写成赋值，后面的 display:block 能救回前面。 */
         st.hidden = html_css_decl::is_none_value(val);
         st.disp_set = true;
     } else if eq_ci(prop, b"visibility") {
-        /* 与 `display:none` 不同：`visibility: hidden` 的元素照样占位，只是
-         * 不画字。提示层、「点我跳过导航」链接、占位标签都用它——以前这些
-         * 字直接画在页面上。认不出的词（`inherit`、拼错的值）保持原判定，
-         * 否则内层一个 `visibility: inherit` 会把祖先的隐藏状态清掉。 */
         if let Some(v) = html_css_decl::visibility_value(val) {
             st.invisible = v;
             st.vis_set = true;
+        }
+    } else if eq_ci(prop, b"clip") || eq_ci(prop, b"clip-path") {
+        /* `.sr-only`：只在屏幕阅读器里存在的辅助文字不要画到正文里。 */
+        if html_css_decl::clip_hides(val) {
+            st.hidden = true;
+            st.disp_set = true;
+        }
+    } else if eq_ci(prop, b"content-visibility") {
+        if eq_ci(val, b"hidden") {
+            st.hidden = true;
+            st.disp_set = true;
+        }
+    } else if eq_ci(prop, b"opacity") {
+        /* 不动画也不合成；opacity:0 的元素是视觉隐藏（菜单淡出、占位
+         * 遮罩），保留它会把隐藏层的文字全部漏出来。 */
+        if val == b"0" || val == b"0.0" || val == b"0%" {
+            st.hidden = true;
+            st.disp_set = true;
         }
     }
 }
@@ -774,6 +818,7 @@ fn css_reset() {
         *core::ptr::addr_of_mut!(NJVAR) = 0;
         *core::ptr::addr_of_mut!(PAGE_TLEN) = 0;
         *core::ptr::addr_of_mut!(PAGE_BG) = 0;
+        css_vars().clear();
         STYLES[0] = CssStyle::new();
     }
 }
@@ -807,43 +852,350 @@ fn res_add(url: &[u8], kind: u8) {
     }
 }
 
-fn parse_css(src: &[u8]) {
-    let mut i = 0usize;
+/* ---- 现代 CSS 解析 ----------------------------------------------------- *
+ * 以前的 parse_css 只认「选择器 { 声明 }」这一种结构：遇到 @media /
+ * @supports / @layer / @keyframes 时，它会把 at-rule 当成选择器、把内层
+ * 规则的第一个 '}' 当成本块的结尾，内层样式全部丢失，外层剩下的 '}' 还要
+ * 继续干扰后面的规则。现代站点几乎每个样式表都有 @media，于是整页的配色
+ * 和布局规则被吞掉一大半。下面这版按 CSS 语法做有界递归：字符串、括号、
+ * 嵌套花括号都配对跳过；@media 用 html_css_media 的视口求值决定是否解析
+ * 内层，@supports/@layer/@container/@scope 当作支持并继续解析，其余带块的
+ * at-rule（@keyframes/@font-face/@page/@property/@counter-style）整块跳过。
+ * 先跑一遍 vars_only 收集 :root 的 --x，再跑一遍生成规则，保证靠后的
+ * :root 也能给前面的规则用。 */
+
+fn css_skip_ws(src: &[u8], mut i: usize) -> usize {
     while i < src.len() {
-        if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'*' {
+        if html_css_decl::is_ws(src[i]) {
+            i += 1;
+        } else if i + 1 < src.len() && src[i] == b'/' && src[i + 1] == b'*' {
             i += 2;
-            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') { i += 1; }
-            i = (i + 2).min(src.len());
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < src.len() { i + 2 } else { src.len() };
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/* 从 from 开始找顶层的 '{' / ';' / '}'，返回 (位置, 遇到终止符)；字符串和
+ * 括号（url(...)、属性选择器 [...]、媒体查询）里的这些字符不算。 */
+fn css_scan_prelude(src: &[u8], from: usize) -> (usize, u8) {
+    let mut i = from;
+    let mut quote = 0u8;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    while i < src.len() {
+        let c = src[i];
+        if quote != 0 {
+            if c == b'\\' && i + 1 < src.len() {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
             continue;
         }
-        let Some(open) = src[i..].iter().position(|c| *c == b'{') else { break };
-        let brace = i + open;
-        let Some(close) = src[brace..].iter().position(|c| *c == b'}') else { break };
-        let end = brace + close;
-        let selectors = trim_ws(&src[i..brace]);
-        let mut st = CssStyle::new();
-        for decl in src[brace + 1..end].split(|c| *c == b';') {
-            apply_decl(&mut st, decl);
+        if i + 1 < src.len() && c == b'/' && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < src.len() { i + 2 } else { src.len() };
+            continue;
         }
-        for sel in selectors.split(|c| *c == b',') {
-            let sel = trim_ws(sel);
-            /* 长度与记号数都按规则表自己的容量判（`RULE_SEL_MAX` /
-             * `RULE_SEL_TOKENS`）。这里以前写死 `sel.len() >= 32`，而
-             * `CssRule.sel` 已是 128 字节：32 字节以上的选择器整条静默丢掉，
-             * `div.content > ul.list li.item a` 这种正常写法在页面上毫无效果。 */
-            if !html_css_decl::sel_fits(sel) { continue; }
-            unsafe {
-                let n = *core::ptr::addr_of!(NRULE);
-                if n >= RULE_CAP { break; }
-                let r = &mut *core::ptr::addr_of_mut!(RULES).cast::<CssRule>().add(n);
-                for (d, s) in r.sel.iter_mut().zip(sel.iter()) { *d = lower(*s); }
-                r.sel_len = sel.len() as u8;
-                r.style = st;
-                *core::ptr::addr_of_mut!(NRULE) = n + 1;
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'(' => paren += 1,
+            b')' => if paren > 0 { paren -= 1; },
+            b'[' => bracket += 1,
+            b']' => if bracket > 0 { bracket -= 1; },
+            b'{' | b';' | b'}' if paren == 0 && bracket == 0 => return (i, c),
+            _ => {}
+        }
+        i += 1;
+    }
+    (src.len(), 0)
+}
+
+/* 从 open（指向 '{'）开始找配对 '}'，返回 (结束位置, 是否闭合)。没有闭合
+ * 时结束位置是 src.len()；花括号内容怎样写坏都不会让解析器越过它把后面的
+ * 规则吞掉或无限循环。 */
+fn css_block_end(src: &[u8], open: usize) -> (usize, bool) {
+    let mut i = open + 1;
+    let mut depth = 1i32;
+    let mut quote = 0u8;
+    while i < src.len() {
+        let c = src[i];
+        if quote != 0 {
+            if c == b'\\' && i + 1 < src.len() {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < src.len() && c == b'/' && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < src.len() { i + 2 } else { src.len() };
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i, true);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (src.len(), false)
+}
+
+fn css_parse_block(src: &[u8], depth: usize, vars_only: bool) {
+    if depth > 8 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < src.len() {
+        i = css_skip_ws(src, i);
+        if i >= src.len() {
+            break;
+        }
+        if src[i] == b'}' || src[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let (j, term) = css_scan_prelude(src, i);
+        if term == 0 {
+            break; /* 尾部没有块的残片（如 @import 没有分号） */
+        }
+        if term == b';' {
+            i = j + 1;
+            continue;
+        }
+        if term == b'}' {
+            i = j + 1;
+            continue;
+        }
+        let (end, closed) = css_block_end(src, j);
+        let block = &src[j + 1..end];
+        let pre = html_css_decl::trim(&src[i..j]);
+        let next = if closed { end + 1 } else { src.len() };
+        if pre.is_empty() {
+            i = next;
+            continue;
+        }
+        if pre[0] == b'@' {
+            css_handle_at(pre, block, depth, vars_only);
+        } else if !vars_only {
+            css_add_rule(pre, block);
+        } else {
+            css_collect_vars(pre, block);
+        }
+        i = next;
+    }
+}
+
+fn css_at_name(pre: &[u8]) -> (&[u8], &[u8]) {
+    let mut i = 1usize;
+    while i < pre.len() && (pre[i].is_ascii_alphanumeric() || pre[i] == b'-' || pre[i] == b'_') {
+        i += 1;
+    }
+    (&pre[1..i], &pre[i..])
+}
+
+fn css_handle_at(pre: &[u8], block: &[u8], depth: usize, vars_only: bool) {
+    let (name, rest) = css_at_name(pre);
+    if eq_ci(name, b"media") {
+        let q = html_css_decl::trim(rest);
+        if novus_apps::html_css_media::matches(
+            q, novus_apps::html_css_media::VIEWPORT_W, novus_apps::html_css_media::VIEWPORT_H)
+        {
+            css_parse_block(block, depth + 1, vars_only);
+        }
+    } else if eq_ci(name, b"supports")
+        || eq_ci(name, b"layer")
+        || eq_ci(name, b"container")
+        || eq_ci(name, b"scope")
+        || eq_ci(name, b"starting-style")
+    {
+        css_parse_block(block, depth + 1, vars_only);
+    }
+    /* @keyframes / @font-face / @page / @property / @counter-style / 未知块：
+     * 对正文流没有可执行的意义，整块跳过。 */
+}
+
+/* 按顶层逗号拆选择器列表：`:is(.a, .b)` 里的逗号属于伪类参数，不能拆开。 */
+fn css_each_selector<F: FnMut(&[u8])>(selectors: &[u8], mut f: F) {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote = 0u8;
+    while i <= selectors.len() {
+        let c = if i < selectors.len() { selectors[i] } else { b',' };
+        if quote != 0 {
+            if c == b'\\' && i + 1 < selectors.len() {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'(' => paren += 1,
+                b')' => if paren > 0 { paren -= 1; },
+                b'[' => bracket += 1,
+                b']' => if bracket > 0 { bracket -= 1; },
+                b',' if paren == 0 && bracket == 0 => {
+                    let s = html_css_decl::trim(&selectors[start..i.min(selectors.len())]);
+                    if !s.is_empty() {
+                        f(s);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
             }
         }
-        i = end + 1;
+        i += 1;
     }
+}
+
+fn css_selectors_root(selectors: &[u8]) -> bool {
+    let mut found = false;
+    css_each_selector(selectors, |s| {
+        if html_css_decl::root_selector(s) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn css_collect_vars(selectors: &[u8], block: &[u8]) {
+    if !css_selectors_root(selectors) {
+        return;
+    }
+    css_each_decl(block, |decl| {
+        if let Some((prop, raw)) = html_css_decl::split_decl(decl) {
+            if html_css_decl::is_custom_prop(prop) {
+                css_vars().set(prop, html_css_decl::value(raw));
+            }
+        }
+    });
+}
+
+fn css_add_rule(selectors: &[u8], block: &[u8]) {
+    let mut st = CssStyle::new();
+    let mut any = false;
+    css_each_decl(block, |decl| {
+        let Some((prop, _)) = html_css_decl::split_decl(decl) else { return };
+        if html_css_decl::is_custom_prop(prop) {
+            return; /* 已经由第一遍 vars_only 收集 */
+        }
+        apply_decl(&mut st, decl);
+        any = true;
+    });
+    if !any {
+        return;
+    }
+    css_each_selector(selectors, |sel| {
+        /* 长度与记号数都按规则表自己的容量判（`RULE_SEL_MAX` /
+         * `RULE_SEL_TOKENS`）。 */
+        if !html_css_decl::sel_fits(sel) {
+            return;
+        }
+        unsafe {
+            let n = *core::ptr::addr_of!(NRULE);
+            if n >= RULE_CAP {
+                return;
+            }
+            let r = &mut *core::ptr::addr_of_mut!(RULES).cast::<CssRule>().add(n);
+            for (d, s) in r.sel.iter_mut().zip(sel.iter()) {
+                *d = lower(*s);
+            }
+            r.sel_len = sel.len() as u8;
+            r.style = st;
+            *core::ptr::addr_of_mut!(NRULE) = n + 1;
+        }
+    });
+}
+
+/* 逐条切出规则块里的顶层声明；嵌套规则（CSS nesting 的 `&:hover { ... }`）
+ * 整段跳过，不会把里面的 `color:red` 当成外层元素的声明。 */
+fn css_each_decl<F: FnMut(&[u8])>(block: &[u8], mut f: F) {
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut quote = 0u8;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    while i < block.len() {
+        let c = block[i];
+        if quote != 0 {
+            if c == b'\\' && i + 1 < block.len() {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'(' => paren += 1,
+            b')' => if paren > 0 { paren -= 1; },
+            b'[' => bracket += 1,
+            b']' => if bracket > 0 { bracket -= 1; },
+            b'{' if paren == 0 && bracket == 0 => {
+                /* 嵌套规则：跳到配对 '}'，连同它前面的选择器一起丢掉。 */
+                let (end, closed) = css_block_end(block, i);
+                i = if closed { end + 1 } else { block.len() };
+                start = i;
+                continue;
+            }
+            b';' if paren == 0 && bracket == 0 => {
+                let d = html_css_decl::trim(&block[start..i]);
+                if !d.is_empty() {
+                    f(d);
+                }
+                i += 1;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let d = html_css_decl::trim(&block[start.min(block.len())..]);
+    if !d.is_empty() {
+        f(d);
+    }
+}
+
+fn parse_css(src: &[u8]) {
+    /* 第一遍只收 :root/html 的 --x，第二遍再生成规则（var() 展开时变量已
+     * 全部就位，与样式表里 :root 写在后面也兼容）。 */
+    css_parse_block(src, 0, true);
+    css_parse_block(src, 0, false);
 }
 
 fn intern_style(st: CssStyle) -> u8 {
@@ -871,24 +1223,149 @@ fn style_of(idx: u8) -> CssStyle {
 /* One simple selector token: *, tag, .class, #id or tag.class#id. Return
  * true when the innermost element in OPEN matches this token. */
 fn simple_match(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8]) -> bool {
-    if sel.is_empty() || sel == b"*" { return true; }
-    let mut rest = sel;
-    while !rest.is_empty() && rest[0] != b'.' && rest[0] != b'#' { rest = &rest[1..]; }
-    let tag_part = &sel[..sel.len() - rest.len()];
-    if !tag_part.is_empty() && !eq_ci(tag, tag_part) { return false; }
-    while !rest.is_empty() {
-        let kind = rest[0];
-        rest = &rest[1..];
-        let mut end = 0;
-        while end < rest.len() && rest[end] != b'.' && rest[end] != b'#' { end += 1; }
-        let name = &rest[..end];
-        /* `.cls` 要对的是 `class` 里**某一个**记号，不是整串：整串相等只能
-         * 匹配「只有一个类名」的元素，`class="btn btn-primary"` 谁也匹配不上。 */
-        if (kind == b'.' && !html_css_decl::class_has(class, name))
-            || (kind == b'#' && !eq_ci(id, name)) {
+    simple_match_depth(sel, tag, class, id, 0)
+}
+
+/* 复合选择器匹配。除了 tag/.class/#id 之外还处理现代 CSS 离不开的几样：
+ *   - 反斜杠转义（Tailwind 的 `.hover\:bg-blue-500`、`.md\:flex`）；
+ *   - `:root` / `:link` / `:any-link`；
+ *   - `:not(...)` / `:is(...)` / `:where(...)` 的简单内层列表；
+ * `:hover`/`:focus`/`:active`/`:first-child` 这类状态/结构伪类在没有
+ * 交互状态和完整 DOM 树时一律不命中，避免把悬停样式当成默认样式。 */
+fn simple_match_depth(sel: &[u8], tag: &[u8], class: &[u8], id: &[u8], depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if sel.is_empty() || sel == b"*" {
+        return true;
+    }
+    let mut i = 0usize;
+    let mut tag_seen = false;
+    while i < sel.len() {
+        let c = sel[i];
+        if c == b'.' || c == b'#' {
+            i += 1;
+            let start = i;
+            while i < sel.len() {
+                let x = sel[i];
+                if x == b'\\' && i + 1 < sel.len() {
+                    i += 2;
+                    continue;
+                }
+                if x == b'.' || x == b'#' || x == b':' || x == b'[' {
+                    break;
+                }
+                i += 1;
+            }
+            let mut buf = [0u8; 96];
+            let Some(n) = html_css_decl::css_unescape(&sel[start..i], &mut buf) else {
+                return false;
+            };
+            if c == b'.' {
+                if !html_css_decl::class_has(class, &buf[..n]) {
+                    return false;
+                }
+            } else if !eq_ci(id, &buf[..n]) {
+                return false;
+            }
+        } else if c == b':' {
+            i += 1;
+            let start = i;
+            while i < sel.len()
+                && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_')
+            {
+                i += 1;
+            }
+            let pname = &sel[start..i];
+            let mut arg: Option<&[u8]> = None;
+            if i < sel.len() && sel[i] == b'(' {
+                let astart = i + 1;
+                let mut d = 1i32;
+                i += 1;
+                while i < sel.len() && d > 0 {
+                    if sel[i] == b'(' {
+                        d += 1;
+                    } else if sel[i] == b')' {
+                        d -= 1;
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if d != 0 || i >= sel.len() {
+                    return false;
+                }
+                arg = Some(&sel[astart..i]);
+                i += 1;
+            }
+            if eq_ci(pname, b"root") {
+                if !eq_ci(tag, b"html") {
+                    return false;
+                }
+            } else if eq_ci(pname, b"link")
+                || eq_ci(pname, b"any-link")
+                || eq_ci(pname, b"visited")
+            {
+                if !eq_ci(tag, b"a") {
+                    return false;
+                }
+            } else if eq_ci(pname, b"not") {
+                let Some(a) = arg else { return false };
+                for part in a.split(|x| *x == b',') {
+                    let p = html_css_decl::trim(part);
+                    if !p.is_empty() && simple_match_depth(p, tag, class, id, depth + 1) {
+                        return false;
+                    }
+                }
+            } else if eq_ci(pname, b"is") || eq_ci(pname, b"where") {
+                let Some(a) = arg else { return false };
+                let mut ok = false;
+                for part in a.split(|x| *x == b',') {
+                    let p = html_css_decl::trim(part);
+                    if !p.is_empty() && simple_match_depth(p, tag, class, id, depth + 1) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if !ok {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if c == b'[' {
+            /* 没有通用属性选择器（OpenEl 只存 class/id）；`[hidden]` 等已由
+             * hidden 属性自己的判定处理，其余属性规则不命中。 */
+            return false;
+        } else if !tag_seen {
+            tag_seen = true;
+            let start = i;
+            while i < sel.len() {
+                let x = sel[i];
+                if x == b'\\' && i + 1 < sel.len() {
+                    i += 2;
+                    continue;
+                }
+                if x == b'.' || x == b'#' || x == b':' || x == b'[' {
+                    break;
+                }
+                i += 1;
+            }
+            let raw = &sel[start..i];
+            if raw == b"*" {
+                continue;
+            }
+            let mut buf = [0u8; 32];
+            let Some(n) = html_css_decl::css_unescape(raw, &mut buf) else {
+                return false;
+            };
+            if !eq_ci(tag, &buf[..n]) {
+                return false;
+            }
+        } else {
             return false;
         }
-        rest = &rest[end..];
     }
     true
 }
@@ -907,9 +1384,6 @@ struct SelToken<'a> {
 }
 
 fn split_selector<'a>(sel: &'a [u8], out: &mut [SelToken<'a>], max: usize) -> usize {
-    /* Tokenize left-to-right first, then reverse and remap combinators so
-     * that out[0] is the rightmost (innermost) token and out[k].prev is the
-     * combinator between out[k-1] and out[k]. */
     let mut toks: [SelToken<'a>; 16] = [SelToken { tok: b"", prev: 0 }; 16];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -918,26 +1392,57 @@ fn split_selector<'a>(sel: &'a [u8], out: &mut [SelToken<'a>], max: usize) -> us
         while i < sel.len() && sel[i].is_ascii_whitespace() { i += 1; }
         if i >= sel.len() { break; }
         let tok_start = i;
-        while i < sel.len() && !sel[i].is_ascii_whitespace() && sel[i] != b'>' { i += 1; }
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut quote = 0u8;
+        while i < sel.len() {
+            let c = sel[i];
+            if quote != 0 {
+                if c == b'\\' && i + 1 < sel.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == quote { quote = 0; }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'(' => paren += 1,
+                b')' => if paren > 0 { paren -= 1; },
+                b'[' => bracket += 1,
+                b']' => if bracket > 0 { bracket -= 1; },
+                _ => {}
+            }
+            if paren == 0 && bracket == 0 && quote == 0
+                && (c.is_ascii_whitespace() || c == b'>') {
+                break;
+            }
+            if c == b'\\' && i + 1 < sel.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
         let tok = &sel[tok_start..i];
         if !tok.is_empty() {
             toks[n] = SelToken { tok, prev: pending_combinator };
             n += 1;
         }
         if i < sel.len() {
-            if sel[i] == b'>' { pending_combinator = 2; i += 1; } else { pending_combinator = 1; }
             while i < sel.len() && sel[i].is_ascii_whitespace() { i += 1; }
+            if i < sel.len() && sel[i] == b'>' {
+                pending_combinator = 2;
+                i += 1;
+                while i < sel.len() && sel[i].is_ascii_whitespace() { i += 1; }
+            } else {
+                pending_combinator = 1;
+            }
         } else {
             pending_combinator = 0;
         }
     }
     if n == 0 { return 0; }
-    /* toks[0..n] has left-to-right order. We want right-to-left where
-     * out[k].prev = combinator between out[k-1] and out[k] (0 = root,
-     * i.e. out[0] gets prev=0). The combinator at output position k comes
-     * from input position (n - k) because toks[k].prev describes the link
-     * from its LEFT ancestor (which after reversal becomes the INNER
-     * ancestor / previous entry in our output). */
     for k in 0..n {
         out[k] = SelToken {
             tok: toks[n - 1 - k].tok,
@@ -1286,7 +1791,12 @@ fn effective_style(apply: bool) -> u8 {
             if matched {
                 if r.style.color != 0 { st.color = r.style.color; }
                 if r.style.bg != 0 { st.bg = r.style.bg; }
-                st.bold |= r.style.bold;
+                if r.style.bold_set {
+                    st.bold = r.style.bold;
+                    st.bold_set = true;
+                } else if r.style.bold {
+                    st.bold = true;
+                }
                 /* 写出过 `text-decoration` 的规则是赋值，没写过的才并入：
                  * 前者让 `text-decoration:none` 能去掉外层/UA 的线。 */
                 if r.style.deco_set {
@@ -1296,7 +1806,18 @@ fn effective_style(apply: bool) -> u8 {
                     st.underline |= r.style.underline;
                     st.strike |= r.style.strike;
                 }
-                if r.style.italic { st.italic = true; }
+                if r.style.italic_set {
+                    st.italic = r.style.italic;
+                    st.italic_set = true;
+                } else if r.style.italic {
+                    st.italic = true;
+                }
+                if r.style.big_set {
+                    st.big = r.style.big;
+                    st.big_set = true;
+                } else if r.style.big {
+                    st.big = true;
+                }
                 if r.style.hidden || r.style.disp_set {
                     st.hidden = r.style.hidden;
                     st.disp_set = true;
@@ -1352,7 +1873,12 @@ fn effective_style(apply: bool) -> u8 {
                 }
                 if inline.color != 0 { st.color = inline.color; }
                 if inline.bg != 0 { st.bg = inline.bg; }
-                st.bold |= inline.bold;
+                if inline.bold_set {
+                    st.bold = inline.bold;
+                    st.bold_set = true;
+                } else if inline.bold {
+                    st.bold = true;
+                }
                 if inline.deco_set {
                     st.underline = inline.underline;
                     st.strike = inline.strike;
@@ -1360,7 +1886,18 @@ fn effective_style(apply: bool) -> u8 {
                     st.underline |= inline.underline;
                     st.strike |= inline.strike;
                 }
-                st.italic |= inline.italic;
+                if inline.italic_set {
+                    st.italic = inline.italic;
+                    st.italic_set = true;
+                } else if inline.italic {
+                    st.italic = true;
+                }
+                if inline.big_set {
+                    st.big = inline.big;
+                    st.big_set = true;
+                } else if inline.big {
+                    st.big = true;
+                }
                 if inline.disp_set {
                     st.hidden = inline.hidden;
                     st.disp_set = true;
@@ -1372,6 +1909,23 @@ fn effective_style(apply: bool) -> u8 {
                     st.vis_set = true;
                 }
                 st.align = html_align::over(st.align, inline.align);
+                /* HTML 布尔属性 hidden / inert 与 aria-hidden="true"：现代
+                 * 站点常拿它们藏菜单、弹窗、模板；<dialog> 没有 open 时也
+                 * 不应该出现在正文里。 */
+                let raw = &e.raw[..e.raw_len as usize];
+                let tag = &e.tag[..e.tag_len as usize];
+                let mut ah = [0u8; 8];
+                let aria_hidden = attr_value(raw, b"aria-hidden", &mut ah)
+                    .is_some_and(|n| eq_ci(&ah[..n], b"true"));
+                let dialog_closed = tag_is(tag, b"dialog") && !html_tag::has_attr(raw, b"open");
+                if html_tag::has_attr(raw, b"hidden")
+                    || html_tag::has_attr(raw, b"inert")
+                    || aria_hidden
+                    || dialog_closed
+                {
+                    st.hidden = true;
+                    st.disp_set = true;
+                }
             }
         }
         /* Anything anywhere up the stack being hidden hides this text too. The
@@ -1400,11 +1954,14 @@ fn effective_style(apply: bool) -> u8 {
             if st.color == 0 {
                 st.color = ps.color;
             }
-            if !st.bold {
+            if !st.bold_set && !st.bold {
                 st.bold = ps.bold;
             }
-            if !st.italic {
+            if !st.italic_set && !st.italic {
                 st.italic = ps.italic;
+            }
+            if !st.big_set && !st.big {
+                st.big = ps.big;
             }
             if st.align == html_align::UNSET {
                 st.align = ps.align;
@@ -1427,6 +1984,9 @@ fn effective_style(apply: bool) -> u8 {
          * `STYLES`（只有 64 格，满了就退回默认样式）。入池前清掉。 */
         st.deco_set = false;
         st.vis_set = false;
+        st.bold_set = false;
+        st.italic_set = false;
+        st.big_set = false;
         intern_style(st)
     }
 }
@@ -2082,7 +2642,10 @@ fn strip_html(src: &[u8], out: &mut [u8], apply: bool) -> usize {
                 if !is_close
                     && (tag_is(name, b"script")
                         || tag_is(name, b"style")
-                        || tag_is(name, b"title"))
+                        || tag_is(name, b"title")
+                        || tag_is(name, b"template")
+                        || tag_is(name, b"svg")
+                        || tag_is(name, b"canvas"))
                 {
                     /* Skip to the matching close tag; a page without one ends
                      * the document rather than dumping code as text. In the
@@ -2723,16 +3286,36 @@ fn load_resources(base: &str) {
                 let body_len =
                     if chunked { dechunk(buf, body_at, got - body_at) } else { got - body_at };
                 if body_at + body_len > got { break; }
+                /* 外链 CSS/JS 同样会被服务器 gzip/deflate 压缩（请求头里就带着
+                 * Accept-Encoding）；以前直接把压缩字节交给 parse_css/JS，现代
+                 * 站点的样式表几乎全是 gzip，于是页面等于没有样式。解压到独立
+                 * 的 RES_PLAIN，不碰页面正文正指着的 PLAIN/DECODED。 */
+                let src: &mut [u8] = if let Some(enc) =
+                    http_head::value(&buf[..got], b"content-encoding:")
+                {
+                    if inflate::is_encoded(enc) {
+                        match inflate::decode_body_fill(enc, &buf[body_at..body_at + body_len],
+                                                        res_plain()) {
+                            Some((n, cut)) => {
+                                if cut { sys::write(b"[APP] resource truncated at cap\n"); }
+                                &mut res_plain()[..n]
+                            }
+                            None => break,
+                        }
+                    } else {
+                        &mut buf[body_at..body_at + body_len]
+                    }
+                } else {
+                    &mut buf[body_at..body_at + body_len]
+                };
                 let kind = *core::ptr::addr_of!(RES_KIND).cast::<u8>().add(i);
                 if kind == 1 {
                     /* 外链样式表同样要先摘注释（与内联 <style> 同一条理由：
-                     * 注释里的 `}` 会让块提前结束、注释里的 `;` 会切碎声明）。
-                     * 正文就在 buf 里，就地压掉，再交给 parse_css()。 */
-                    let kept = html_css_decl::strip_comments_in_place(
-                        &mut buf[body_at..body_at + body_len]);
-                    parse_css(&buf[body_at..body_at + kept]);
+                     * 注释里的 `}` 会让块提前结束、注释里的 `;` 会切碎声明）。 */
+                    let kept = html_css_decl::strip_comments_in_place(src);
+                    parse_css(&src[..kept]);
                 } else if kind == 2 {
-                    js_append(&buf[body_at..body_at + body_len]);
+                    js_append(src);
                 }
                 break;
             }

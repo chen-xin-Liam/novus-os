@@ -184,7 +184,7 @@ static int build_request(char *req, UINT32 cap, const char *host,
 
   for (p = "GET "; *p != 0 && n < cap; p++) req[n++] = *p;
   for (p = (path && *path) ? path : "/"; *p != 0 && n < cap; p++) req[n++] = *p;
-  for (p = " HTTP/1.0\r\nHost: "; *p != 0 && n < cap; p++) req[n++] = *p;
+  for (p = " HTTP/1.1\r\nHost: "; *p != 0 && n < cap; p++) req[n++] = *p;
   for (p = host; *p != 0 && n < cap; p++) req[n++] = *p;
   if (port != dflt_port && port != 0u) {
     if (n < cap) req[n++] = ':';
@@ -209,6 +209,19 @@ static int build_request(char *req, UINT32 cap, const char *host,
   for (p = "\r\nAccept-Encoding: gzip, deflate"; *p != 0 && n < cap; p++) {
     req[n++] = *p;
   }
+  /* Modern sites sniff User-Agent / Accept: without them some WAFs and
+   * responsive front ends answer 403 or a bare mobile stub. Ask for the same
+   * desktop HTML a browser gets; the renderer still drops tags it doesn't
+   * understand. */
+  for (p = "\r\nUser-Agent: Mozilla/5.0 (X11; NovusOS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"; *p != 0 && n < cap; p++) {
+    req[n++] = *p;
+  }
+  for (p = "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"; *p != 0 && n < cap; p++) {
+    req[n++] = *p;
+  }
+  for (p = "\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.8"; *p != 0 && n < cap; p++) {
+    req[n++] = *p;
+  }
   for (p = "\r\nConnection: close\r\n\r\n"; *p != 0 && n < cap; p++) req[n++] = *p;
   return (int)n;
 }
@@ -228,7 +241,7 @@ int http_get(UINT32 ip, UINT16 port, const char *host, const char *path,
 int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
                  const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap) {
   tls_io_t io;
-  char req[640];
+  char req[1024];
   UINT32 off = 0, rl;
   int rc, got = 0, mode;
 
@@ -373,8 +386,8 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
    * be truncated. Wait for further records while the connection is still up,
    * with an idle bound so a silent peer cannot hang the fetch. */
   {
-    UINT64 total_until = cpu_uptime_us() + 30000000ull;
-    UINT64 idle_until = cpu_uptime_us() + 3000000ull;
+    UINT64 total_until = cpu_uptime_us() + 60000000ull;
+    UINT64 idle_until = cpu_uptime_us() + 6000000ull;
 
     for (;;) {
       if (off >= cap || cpu_uptime_us() > total_until) {
@@ -387,7 +400,7 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
       }
       if (got > 0) {
         off += (UINT32)got;
-        idle_until = cpu_uptime_us() + 3000000ull;
+        idle_until = cpu_uptime_us() + 6000000ull;
         continue;
       }
       if (got < 0) {
@@ -417,7 +430,7 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
  * belongs to TLS only, and applying it here is what made http:// unreachable. */
 int http_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
                 const char *cookie, UINT8 *out, UINT32 cap) {
-  char req[640];
+  char req[1024];
   UINT32 off = 0, rl;
 
   if (out == (UINT8 *)0 || cap == 0u || host == (const char *)0 ||

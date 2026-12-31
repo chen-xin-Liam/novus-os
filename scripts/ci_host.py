@@ -396,6 +396,8 @@ OPTIONAL_SHELL = (
     "browser-ua-selftest.sh",
     "browser-color-selftest.sh",
     "browser-css-color-selftest.sh",
+    "browser-css-media-selftest.sh",
+    "browser-css-var-selftest.sh",
     "browser-display-selftest.sh",
     "browser-decoration-selftest.sh",
     "browser-visibility-selftest.sh",

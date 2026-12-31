@@ -30,6 +30,8 @@ pub mod html_align;
 pub mod html_color;
 pub mod html_css_color;
 pub mod html_css_decl;
+pub mod html_css_media;
+pub mod html_css_var;
 pub mod html_break;
 pub mod html_redirect;
 pub mod charset;

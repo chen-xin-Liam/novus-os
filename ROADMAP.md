@@ -431,3 +431,4 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | 版本 | 日期 | 说明 |
 |---|---|---|
 | v1.0 | 2026-11-27 | 首次全量盘点：覆盖全部源码目录、31 份 `docs/`、SECURITY/CONTRIBUTING/README/changes、`.trae/specs/` 与 `.codebuddy/plans/`；建立 M0–M12 状态表、12 项文档漂移清单、40+ 条差距条目与 P0–P5 分阶段任务。 |
+| v1.1 | 2026-12-31 | 第 691 批浏览器现代网页渲染：HTTP 响应上限 16KB→128KB 并发送 HTTP/1.1 桌面请求头；重写 CSS 解析支持 `@media`/`@supports`/`@layer` 与 CSS 变量 `var()`；支持 `:root/:not/:is/:where`、Tailwind 转义类名、作者字体/字号覆盖、`background` 简写取色与 `.sr-only` 隐藏；隐藏 `hidden`/`inert`/`aria-hidden`/关闭 `<dialog>`，跳过 `template/svg/canvas`，补 `iframe/video/audio` 占位；外链 CSS/JS 解压。验证见 `docs/第691批-浏览器现代网页渲染媒体查询CSS变量与HTML5语义.md`。 |
