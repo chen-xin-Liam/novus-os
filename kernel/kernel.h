@@ -50,6 +50,7 @@ UINT64 cpu_uptime_us(void);
 /* HPET counter in microseconds, or zero when unavailable. Wraps with the
  * hardware counter on 32-bit implementations. */
 UINT64 hpet_us(void);
+UINT64 hpet_ns(void);
 
 /* Kernel version for NKM module headers (spec 3.2): a module is refused
  * when its min_kernel_ver is higher than this. Major in the high 32 bits,

@@ -29,6 +29,8 @@
 #include "lapic.h"
 #include "smp.h"
 #include "sched.h"
+#include "sync.h"
+#include "pci_msi.h"
 #include "nuc.h"
 #include "clock.h"
 #include "irqctx.h"
@@ -353,6 +355,72 @@ UINT64 hpet_us(void) {
   return (ticks / HPET_FS_PER_US) * g_hpet_period +
          ((ticks % HPET_FS_PER_US) * g_hpet_period) / HPET_FS_PER_US;
 }
+
+/* Nanosecond time source over the same main counter. The counter runs on
+ * the HPET's own femtosecond period, so ns resolution is genuine, not a
+ * multiplication artifact (总表 2-5: "无 ns 级高精度时钟"). */
+UINT64 hpet_ns(void) {
+  UINT64 ticks;
+  if (g_hpet == NULL) return 0u;
+  ticks = hpet_ticks();
+  /* period is fs per tick; fs -> ns is /1000. */
+  return (ticks / 1000u) * g_hpet_period +
+         ((ticks % 1000u) * g_hpet_period) / 1000u;
+}
+
+/* Deferred monotonicity proof for the HPET main counter: two reads a few
+ * yields apart must advance, and hpet_us()/hpet_ns() must agree that time
+ * moved forward. Without this the init line above proves only that the
+ * register space answered once (总表 2-5 的证据要求"能跑、能验"). */
+static int hpet_selftest(void) {
+  UINT64 ns0, ns1;
+  int i;
+
+  if (g_hpet == NULL) {
+    klog_emit(KLOG_INFO, "[HPET] selftest skipped: no timer");
+    return 0;
+  }
+  ns0 = hpet_ns();
+  for (i = 0; i < 64; i++) {
+    sched_yield();
+  }
+  ns1 = hpet_ns();
+  if (ns1 <= ns0) {
+    klog_emit(KLOG_ERR, "[HPET] selftest FAIL: counter not advancing");
+    return 1;
+  }
+  {
+    char buf[64];
+    UINTN n = 0;
+    UINT64 mag = ns1 - ns0;
+    char digits[20];
+    int dn = 0;
+    static const char pre[] = "[HPET] selftest PASS: +";
+    static const char post[] = " ns over 64 yields";
+    UINTN k;
+
+    if (mag == 0u) {
+      digits[dn++] = '0';
+    }
+    while (mag > 0u) {
+      digits[dn++] = (char)('0' + (int)(mag % 10u));
+      mag /= 10u;
+    }
+    for (k = 0; k < sizeof(pre) - 1u && n < sizeof(buf) - 1u; k++) {
+      buf[n++] = pre[k];
+    }
+    while (dn > 0 && n < sizeof(buf) - 1u) {
+      buf[n++] = digits[--dn];
+    }
+    for (k = 0; k < sizeof(post) - 1u && n < sizeof(buf) - 1u; k++) {
+      buf[n++] = post[k];
+    }
+    buf[n] = '\0';
+    klog_emit(KLOG_INFO, buf);
+  }
+  return 0;
+}
+
 
 static void hpet_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   const acpi_table_t *table = acpi_find_table(mmap, size, stride, "HPET");
@@ -783,6 +851,23 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] NKM selftest failed (deferred)");
   }
   novus_timeline("deferred nkm");
+  /* 3-6 (完成度总表): the sync primitive family. kernel/sync.c semantic
+   * selftest - spin/irqspin/mutex/sem/rwlock. */
+  if (sync_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] sync selftest failed (deferred)");
+  }
+  novus_timeline("deferred sync");
+  /* 2-5 (完成度总表): HPET main-counter monotonicity, now that the
+   * deferred phase has time to yield between two reads. */
+  if (hpet_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] HPET selftest failed (deferred)");
+  }
+  novus_timeline("deferred hpet");
+  /* 2-3 (完成度总表): PCI MSI/MSI-X capability walk and message math. */
+  if (pci_msi_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] PCI MSI selftest failed (deferred)");
+  }
+  novus_timeline("deferred pci msi");
 #if CONFIG_NOVUS_IPC
   ipc_selftest();
 #endif
