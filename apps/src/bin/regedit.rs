@@ -465,14 +465,26 @@ pub extern "C" fn _start() -> ! {
                             }
                             wm::KEY_BACK => {
                                 if st.edit_n > 0 {
-                                    st.edit_n -= 1;
+                                    let mut i = st.edit_n - 1;
+                                    while i > 0 && st.edit[i] & 0xC0 == 0x80 {
+                                        i -= 1;
+                                    }
+                                    st.edit_n = i;
                                 }
                                 redraw = true;
                             }
-                            c @ 0x20..=0x7E if (mods & 0x02) == 0 => {
-                                if st.edit_n + 1 < st.edit.len() {
-                                    st.edit[st.edit_n] = c as u8;
-                                    st.edit_n += 1;
+                            c if (mods & 0x02) == 0
+                                && (0x20..=0x10FFFF).contains(&c)
+                                && c != 0x7F =>
+                            {
+                                if let Some(ch) = core::char::from_u32(c) {
+                                    let mut enc = [0u8; 4];
+                                    let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                                    if st.edit_n + bytes.len() < st.edit.len() {
+                                        st.edit[st.edit_n..st.edit_n + bytes.len()]
+                                            .copy_from_slice(bytes);
+                                        st.edit_n += bytes.len();
+                                    }
                                 }
                                 redraw = true;
                             }

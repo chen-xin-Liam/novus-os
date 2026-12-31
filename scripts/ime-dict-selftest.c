@@ -30,7 +30,10 @@
  *     always reach the whole list;
  *   - every prefix of every syllable is accepted by the same binary search
  *     nd_ime.c uses (cross-checked against a linear scan), i.e. no syllable is
- *     unreachable by typing it letter by letter.
+ *     unreachable by typing it letter by letter;
+ *   - the phrase table is in non-decreasing pinyin order, every phrase is
+ *     2..4 BMP CJK codepoints, its pinyin is a complete sequence of syllables
+ *     from the table, and the common words used by the regression test exist.
  *
  * Build and run: scripts/ime-dict-selftest.sh.
  */
@@ -103,10 +106,62 @@ static int prefix_linear(const char *py) {
   return 0;
 }
 
+
+static int find_syllable(const char *py, unsigned len) {
+  unsigned i;
+
+  for (i = 0; i < g_ime_count; i++) {
+    if (strlen(syl(i)) == len && strncmp(syl(i), py, len) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int phrase_pinyin_segmentable(const char *py) {
+  unsigned len = (unsigned)strlen(py);
+  unsigned reach[64];
+  unsigned i, l;
+
+  if (len == 0u || len >= 64u) {
+    return 0;
+  }
+  memset(reach, 0, sizeof(reach));
+  reach[0] = 1u;
+  for (i = 0; i <= len; i++) {
+    if (!reach[i]) {
+      continue;
+    }
+    for (l = 1u; l <= 6u && i + l <= len; l++) {
+      if (find_syllable(py + i, l)) {
+        reach[i + l] = 1u;
+      }
+    }
+  }
+  return reach[len] != 0u;
+}
+
+static int phrase_is(const char *py, UINT32 a, UINT32 b) {
+  unsigned i;
+
+  for (i = 0; i < g_ime_phrase_count; i++) {
+    if (strcmp(g_ime_phrase_pool + g_ime_phrase_off[i], py) == 0 &&
+        g_ime_phrase_len[i] == 2u &&
+        g_ime_phrase_cand[g_ime_phrase_start[i]] == a &&
+        g_ime_phrase_cand[g_ime_phrase_start[i] + 1u] == b) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int main(void) {
   const unsigned pool_len = (unsigned)sizeof g_ime_pool;
   const unsigned cand_len = (unsigned)(sizeof g_ime_cand / sizeof g_ime_cand[0]);
+  const unsigned ppool_len = (unsigned)sizeof g_ime_phrase_pool;
+  const unsigned pcand_len = (unsigned)(sizeof g_ime_phrase_cand / sizeof g_ime_phrase_cand[0]);
   unsigned i, expect_off = 0, expect_start = 0;
+  unsigned pexpect_off = 0, pexpect_start = 0;
   char buf[8];
 
   CHECK(g_ime_count > 0);
@@ -182,8 +237,49 @@ int main(void) {
   CHECK(prefix_binary("zh"));
   CHECK(prefix_binary("a"));
 
-  printf("ime-dict: %u syllables, %u candidates, %u checks, %u failures\n",
-         (unsigned)g_ime_count, cand_len, checks, failures);
+  /* Phrase table invariants. */
+  CHECK(g_ime_phrase_count > 0u);
+  CHECK(IME_PHRASE_STRLEN == (int)ppool_len + 1);
+  for (i = 0; i < g_ime_phrase_count; i++) {
+    const char *s = g_ime_phrase_pool + g_ime_phrase_off[i];
+    unsigned n = (unsigned)strlen(s);
+    unsigned j;
+
+    CHECK(g_ime_phrase_off[i] == pexpect_off);
+    CHECK(g_ime_phrase_off[i] < ppool_len);
+    CHECK(n >= 2u && n <= 16u);
+    CHECK(g_ime_phrase_off[i] + n < ppool_len);
+    CHECK(g_ime_phrase_pool[g_ime_phrase_off[i] + n] == '\0');
+    pexpect_off += n + 1u;
+    for (j = 0; j < n; j++) {
+      CHECK(s[j] >= 'a' && s[j] <= 'z');
+    }
+    if (i + 1u < g_ime_phrase_count) {
+      CHECK(strcmp(s, g_ime_phrase_pool + g_ime_phrase_off[i + 1u]) <= 0);
+    }
+    CHECK(phrase_pinyin_segmentable(s));
+
+    CHECK(g_ime_phrase_len[i] >= 2u && g_ime_phrase_len[i] <= 4u);
+    CHECK(g_ime_phrase_start[i] == pexpect_start);
+    CHECK((UINT32)g_ime_phrase_start[i] + g_ime_phrase_len[i] <= pcand_len);
+    pexpect_start += g_ime_phrase_len[i];
+    for (j = 0; j < g_ime_phrase_len[i]; j++) {
+      UINT32 cp = g_ime_phrase_cand[g_ime_phrase_start[i] + j];
+
+      CHECK(cp >= 0x3400u && cp <= 0x9FFFu);
+      CHECK(!(cp >= 0xD800u && cp <= 0xDFFFu));
+    }
+  }
+  CHECK(pexpect_off == ppool_len);
+  CHECK(pexpect_start == pcand_len);
+  /* The multi-syllable path must find actual words, not just single chars. */
+  CHECK(phrase_is("nihao", 0x4F60u, 0x597Du));   /* 你好 */
+  CHECK(phrase_is("zhongguo", 0x4E2Du, 0x56FDu)); /* 中国 */
+  CHECK(phrase_is("shijie", 0x4E16u, 0x754Cu));   /* 世界 */
+
+  printf("ime-dict: %u syllables, %u candidates, %u phrases, %u checks, %u failures\n",
+         (unsigned)g_ime_count, cand_len, (unsigned)g_ime_phrase_count,
+         checks, failures);
   if (failures != 0) {
     printf("ime-dict: FAILED\n");
     return 1;

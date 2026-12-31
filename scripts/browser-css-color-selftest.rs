@@ -18,7 +18,7 @@ mod html_color;
 #[path = "../apps/src/html_css_color.rs"]
 mod html_css_color;
 
-use html_css_color::{is_light, parse};
+use html_css_color::{is_light, parse, parse_shorthand};
 
 static mut CHECKS: u32 = 0;
 static mut FAILURES: u32 = 0;
@@ -222,6 +222,21 @@ fn main() {
 
     /* ---- transparent is "paint nothing", not a colour name ---- */
     check(parse(b"transparent") == Some(0), "transparent -> 0");
+
+    /* ---- background shorthand: first top-level colour token ---- */
+    check(parse_shorthand(b"#ffffff") == Some(0xFFFFFF), "shorthand solid hex");
+    check(parse_shorthand(b"#fff url(bg.png) no-repeat") == Some(0xFFFFFF),
+          "shorthand colour before url");
+    check(parse_shorthand(b"url(a.png) center/cover no-repeat #336699") == Some(0x336699),
+          "shorthand colour after url");
+    check(parse_shorthand(b"transparent linear-gradient(red, blue)") == Some(0),
+          "shorthand transparent");
+    check(parse_shorthand(b"linear-gradient(red, blue)") == None,
+          "gradient only is not a solid background");
+    check(parse_shorthand(b"url(no-color.png) no-repeat") == None,
+          "no colour token");
+    check(parse_shorthand(b"rgb(1, 2, 3) url(x)") == Some(0x010203),
+          "shorthand functional colour");
 
     /* ---- unknown words stay unknown: no guessing ---- */
     is_none("nosuchcolor");

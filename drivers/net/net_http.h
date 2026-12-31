@@ -11,7 +11,7 @@
 
 #include "uefi.h"
 
-#define NET_HTTP_MAX 16384u
+#define NET_HTTP_MAX 131072u
 /* 148 production vendor roots + a few spare slots (E2E test anchor). */
 #define NET_HTTP_MAX_ROOTS 192u
 

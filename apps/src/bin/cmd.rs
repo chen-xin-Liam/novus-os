@@ -250,20 +250,35 @@ pub extern "C" fn _start() -> ! {
                         }
                         wm::KEY_BACK => {
                             if cursor > 0 {
-                                for i in cursor..ilen {
-                                    input[i - 1] = input[i];
+                                let mut start = cursor - 1;
+                                while start > 0 && input[start] & 0xC0 == 0x80 {
+                                    start -= 1;
                                 }
-                                cursor -= 1;
-                                ilen -= 1;
+                                let n = cursor - start;
+                                for i in cursor..ilen {
+                                    input[i - n] = input[i];
+                                }
+                                cursor = start;
+                                ilen -= n;
                             }
                             redraw = true;
                         }
                         wm::KEY_LEFT => {
-                            if cursor > 0 { cursor -= 1; }
+                            if cursor > 0 {
+                                cursor -= 1;
+                                while cursor > 0 && input[cursor] & 0xC0 == 0x80 {
+                                    cursor -= 1;
+                                }
+                            }
                             redraw = true;
                         }
                         wm::KEY_RIGHT => {
-                            if cursor < ilen { cursor += 1; }
+                            if cursor < ilen {
+                                cursor += 1;
+                                while cursor < ilen && input[cursor] & 0xC0 == 0x80 {
+                                    cursor += 1;
+                                }
+                            }
                             redraw = true;
                         }
                         wm::KEY_UP => {
@@ -294,14 +309,22 @@ pub extern "C" fn _start() -> ! {
                             }
                             redraw = true;
                         }
-                        c @ 0x20..=0x7E if (mods & 0x02) == 0 => {
-                            if ilen + 1 < INPUT_MAX {
-                                for i in (cursor..ilen).rev() {
-                                    input[i + 1] = input[i];
+                        c if (mods & 0x02) == 0
+                            && (0x20..=0x10FFFF).contains(&c)
+                            && c != 0x7F =>
+                        {
+                            if let Some(ch) = core::char::from_u32(c) {
+                                let mut enc = [0u8; 4];
+                                let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                                let n = bytes.len();
+                                if ilen + n < INPUT_MAX {
+                                    for i in (cursor..ilen).rev() {
+                                        input[i + n] = input[i];
+                                    }
+                                    input[cursor..cursor + n].copy_from_slice(bytes);
+                                    cursor += n;
+                                    ilen += n;
                                 }
-                                input[cursor] = c as u8;
-                                cursor += 1;
-                                ilen += 1;
                             }
                             redraw = true;
                         }

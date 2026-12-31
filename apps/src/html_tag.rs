@@ -130,6 +130,54 @@ pub fn attr(tag: &[u8], name: &[u8], out: &mut [u8]) -> Option<usize> {
     None
 }
 
+/// 标签上是否存在某个布尔属性（`hidden`、`inert`、`open`）。
+/// 属性名大小写不敏感；`data-hidden` 不算 `hidden`。
+pub fn has_attr(tag: &[u8], name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < tag.len() {
+        while i < tag.len() && (is_space(tag[i]) || tag[i] == b'/') {
+            i += 1;
+        }
+        if i >= tag.len() {
+            break;
+        }
+        if tag[i] == b'>' {
+            break;
+        }
+        let ns = i;
+        while i < tag.len() && !is_space(tag[i]) && tag[i] != b'=' && tag[i] != b'/' && tag[i] != b'>' {
+            i += 1;
+        }
+        if is_attr_name(&tag[ns..i]) && eq_ci(&tag[ns..i], name) {
+            return true;
+        }
+        while i < tag.len() && is_space(tag[i]) {
+            i += 1;
+        }
+        if i < tag.len() && tag[i] == b'=' {
+            i += 1;
+            while i < tag.len() && is_space(tag[i]) {
+                i += 1;
+            }
+            if i < tag.len() && (tag[i] == b'"' || tag[i] == b'\'') {
+                let q = tag[i];
+                i += 1;
+                while i < tag.len() && tag[i] != q {
+                    i += 1;
+                }
+                if i < tag.len() {
+                    i += 1;
+                }
+            } else {
+                while i < tag.len() && !is_space(tag[i]) && tag[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 属性值里的 `&amp;`、`&#39;`：**必须**解码。`<a href="?a=1&amp;b=2">` 的
 /// 地址不解码会向服务器要 "amp;b=2"，`alt="C&amp;J"` 不解码会把引用当文案。
 fn decode_value(value: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -260,6 +308,9 @@ const BTN: &[u8] = "[按钮]".as_bytes();
 const BTN_VAL: &[u8] = "[按钮: ".as_bytes();
 const OPT: &[u8] = "[选项]".as_bytes();
 const FIELD: &[u8] = "[输入框]".as_bytes();
+const EMBED: &[u8] = "[内嵌内容]".as_bytes();
+const VIDEO: &[u8] = "[视频]".as_bytes();
+const AUDIO: &[u8] = "[音频]".as_bytes();
 const CLOSE: &[u8] = "]".as_bytes();
 
 fn copy_lit(out: &mut [u8], n: &mut usize, s: &[u8]) -> bool {
@@ -299,6 +350,16 @@ pub fn placeholder(name: &[u8], attrs: &[u8], out: &mut [u8]) -> usize {
             return 0;
         }
         return n;
+    }
+
+    if eq_ci(name, b"iframe") {
+        return if copy_lit(out, &mut n, EMBED) { n } else { 0 };
+    }
+    if eq_ci(name, b"video") {
+        return if copy_lit(out, &mut n, VIDEO) { n } else { 0 };
+    }
+    if eq_ci(name, b"audio") {
+        return if copy_lit(out, &mut n, AUDIO) { n } else { 0 };
     }
 
     if !eq_ci(name, b"input") {

@@ -341,3 +341,185 @@ pub fn sel_fits(sel: &[u8]) -> bool {
     }
     tokens != 0
 }
+
+/// CSS 自定义属性名（`--brand`）。
+pub fn is_custom_prop(prop: &[u8]) -> bool {
+    prop.len() > 2 && prop[0] == b'-' && prop[1] == b'-'
+}
+
+/// 选择器是不是在给整页根元素定义变量（`:root` / `html`）。
+///
+/// `parse_css()` 只把根作用域里的 `--x` 收进全局变量表；`.dark { --bg:
+/// #000 }` 这种局部主题覆盖不能泄漏到浅色页面上，否则正文配色会整体翻转。
+pub fn root_selector(sel: &[u8]) -> bool {
+    let s = trim(sel);
+    if s.is_empty() {
+        return false;
+    }
+    /* `:root, :host` 在调用前通常已按逗号拆开；这里仍兼容整串。 */
+    let mut i = 0usize;
+    while i + 5 <= s.len() {
+        if &s[i..i + 5] == b":root" {
+            return true;
+        }
+        i += 1;
+    }
+    let end = s
+        .iter()
+        .position(|c| matches!(c, b'.' | b'#' | b':' | b'[' | b' ' | b'\t' | b'>'))
+        .unwrap_or(s.len());
+    let tag = &s[..end];
+    eq_ci(tag, b"html")
+}
+
+/// `font-size` 是否应该按标题字号（2 倍）画。
+///
+/// 很多现代站点不用 `<h1>`，而是 `<div class="text-4xl">`；把 24px 以上的
+/// 字号抬成 big，视觉层级才不会全塌成正文大小。`rem`/`em` 按 16px 根字号
+/// 估算；不认识的值返回 None，保留外层判定。
+pub fn font_size_big(val: &[u8]) -> Option<bool> {
+    let v = trim(val);
+    if v.is_empty() {
+        return None;
+    }
+    if eq_ci(v, b"larger") || eq_ci(v, b"x-large") || eq_ci(v, b"xx-large")
+        || eq_ci(v, b"xxx-large")
+    {
+        return Some(true);
+    }
+    if eq_ci(v, b"small") || eq_ci(v, b"x-small") || eq_ci(v, b"xx-small")
+        || eq_ci(v, b"medium") || eq_ci(v, b"smaller")
+    {
+        return Some(false);
+    }
+    let mut i = 0usize;
+    while i < v.len() && (v[i].is_ascii_digit() || v[i] == b'.') {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let unit = &v[i..];
+    let dot = v[..i].iter().position(|c| *c == b'.').unwrap_or(i);
+    let mut whole = 0i32;
+    for c in &v[..dot] {
+        whole = whole.saturating_mul(10).saturating_add((c - b'0') as i32);
+    }
+    let mut frac = 0i32;
+    if dot < i {
+        let mut n = 0;
+        for c in v[dot + 1..i].iter().take(2) {
+            frac = frac * 10 + (c - b'0') as i32;
+            n += 1;
+        }
+        while n < 2 {
+            frac *= 10;
+            n += 1;
+        }
+    }
+    let val100 = whole.saturating_mul(100).saturating_add(frac);
+    /* 统一换算成百分之一 px：rem/em 按 16px 根字号，pt 按 1pt = 4/3px。 */
+    let px100 = if eq_ci(unit, b"px") {
+        val100
+    } else if eq_ci(unit, b"rem") || eq_ci(unit, b"em") {
+        val100.saturating_mul(16)
+    } else if eq_ci(unit, b"pt") {
+        val100.saturating_mul(4) / 3
+    } else {
+        return None;
+    };
+    Some(px100 >= 2400)
+}
+
+/// `clip: rect(0, 0, 0, 0)` / `clip-path: inset(50%)` 是 `.sr-only` 的常见
+/// 隐藏手法：元素只给屏幕阅读器看，视觉上应当完全消失。浏览器没有裁剪
+/// 能力，这里直接把整棵子树判成不画，否则每页开头都会多出一堆「跳到
+/// 主要内容」「打开菜单」的辅助文本。
+pub fn clip_hides(val: &[u8]) -> bool {
+    let v = trim(val);
+    if v.len() < 6 {
+        return false;
+    }
+    let low_start = |pre: &[u8]| -> bool {
+        v.len() >= pre.len() && eq_ci(&v[..pre.len()], pre)
+    };
+    if low_start(b"rect(") {
+        let inner = &v[5..];
+        let inner = inner.strip_suffix(b")").unwrap_or(inner);
+        let mut saw = false;
+        let mut i = 0usize;
+        while i < inner.len() {
+            if inner[i].is_ascii_digit() {
+                let s = i;
+                while i < inner.len() && inner[i].is_ascii_digit() {
+                    i += 1;
+                }
+                saw = true;
+                if inner[s..i].iter().any(|c| *c != b'0') {
+                    return false;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return saw;
+    }
+    if low_start(b"inset(") {
+        let inner = &v[6..];
+        let inner = inner.strip_suffix(b")").unwrap_or(inner);
+        let first = trim(inner.split(|c| *c == b',' || is_ws(*c)).next().unwrap_or(&[]));
+        if let Some(pre) = first.strip_suffix(b"%") {
+            if let Ok(n) = core::str::from_utf8(pre).unwrap_or("").parse::<i32>() {
+                return n >= 50;
+            }
+        }
+    }
+    false
+}
+
+/// 解 CSS 标识符里的反斜杠转义（Tailwind 的 `.hover\:bg-blue-500`、
+/// `.\32 xl\:block` 里的 `\:` 等）。解不下（输出不够）返回 None。
+pub fn css_unescape(src: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < src.len() {
+        let mut c = src[i];
+        if c == b'\\' {
+            i += 1;
+            if i >= src.len() {
+                break;
+            }
+            /* 十六进制转义：1–6 位十六进制加可选一个空白。 */
+            let hex0 = src[i];
+            if hex0.is_ascii_hexdigit() {
+                let mut v = 0u32;
+                let mut k = 0usize;
+                while i < src.len() && k < 6 && src[i].is_ascii_hexdigit() {
+                    v = (v << 4) | (src[i] as char).to_digit(16)?;
+                    i += 1;
+                    k += 1;
+                }
+                if i < src.len() && is_ws(src[i]) {
+                    i += 1;
+                }
+                let ch = char::from_u32(v).unwrap_or('\u{fffd}');
+                let mut enc = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                if n + bytes.len() > out.len() {
+                    return None;
+                }
+                out[n..n + bytes.len()].copy_from_slice(bytes);
+                n += bytes.len();
+                continue;
+            }
+            c = src[i];
+        }
+        if n >= out.len() {
+            return None;
+        }
+        out[n] = c;
+        n += 1;
+        i += 1;
+    }
+    Some(n)
+}

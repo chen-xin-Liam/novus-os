@@ -306,6 +306,20 @@ fn main() {
     r.ph("input checkbox", b" type=checkbox", b"input", "[选项]".as_bytes());
     r.ph("input radio", b" type=\"radio\"", b"input", "[选项]".as_bytes());
 
+    /* ---- 媒体/内嵌占位 ------------------------------------------------ */
+    r.ph("iframe placeholder", b" src=\"https://x\"", b"iframe", "[内嵌内容]".as_bytes());
+    r.ph("video placeholder", b" src=\"a.mp4\"", b"video", "[视频]".as_bytes());
+    r.ph("audio placeholder", b" src=\"a.mp3\"", b"audio", "[音频]".as_bytes());
+
+    /* ---- 布尔属性读取 ------------------------------------------------- */
+    let has = html_tag::has_attr;
+    if !has(b" id=x hidden", b"hidden") { r.checks += 1; r.fails += 1; println!("FAIL has_attr hidden"); } else { r.checks += 1; }
+    if !has(b" HIDDEN", b"hidden") { r.checks += 1; r.fails += 1; println!("FAIL has_attr case"); } else { r.checks += 1; }
+    if !has(b" open hidden", b"open") { r.checks += 1; r.fails += 1; println!("FAIL has_attr open"); } else { r.checks += 1; }
+    if has(b" data-hidden", b"hidden") { r.checks += 1; r.fails += 1; println!("FAIL has_attr data-hidden"); } else { r.checks += 1; }
+    if has(b" aria-hidden=\"true\"", b"hidden") { r.checks += 1; r.fails += 1; println!("FAIL has_attr aria-hidden"); } else { r.checks += 1; }
+    if !has(b" aria-hidden=\"true\"", b"aria-hidden") { r.checks += 1; r.fails += 1; println!("FAIL has_attr aria-hidden name"); } else { r.checks += 1; }
+
     /* ---- 别的标签不留占位 --------------------------------------------- */
     r.ph("span leaves nothing", b" class=x", b"span", b"");
     r.ph("br leaves nothing", b"", b"br", b"");

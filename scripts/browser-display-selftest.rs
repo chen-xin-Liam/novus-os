@@ -235,6 +235,38 @@ fn main() {
     r.ok("align raw important unset",
           html_align::of_value(b"center !important") == html_align::UNSET);
 
+    /* ---- 现代网站补充：根选择器 / 字号抬升 / sr-only 裁剪隐藏 ---- */
+    r.ok("root :root", html_css_decl::root_selector(b":root"));
+    r.ok("root html", html_css_decl::root_selector(b"html"));
+    r.ok("root html.dark", html_css_decl::root_selector(b"html.dark"));
+    r.ok("root not .dark", !html_css_decl::root_selector(b".dark"));
+    r.ok("root not body", !html_css_decl::root_selector(b"body"));
+    r.ok("font 16px normal", html_css_decl::font_size_big(b"16px") == Some(false));
+    r.ok("font 24px big", html_css_decl::font_size_big(b"24px") == Some(true));
+    r.ok("font 1.5rem big", html_css_decl::font_size_big(b"1.5rem") == Some(true));
+    r.ok("font 2em big", html_css_decl::font_size_big(b"2em") == Some(true));
+    r.ok("font 1.25rem normal", html_css_decl::font_size_big(b"1.25rem") == Some(false));
+    r.ok("font 18pt big", html_css_decl::font_size_big(b"18pt") == Some(true));
+    r.ok("font 12pt normal", html_css_decl::font_size_big(b"12pt") == Some(false));
+    r.ok("font larger big", html_css_decl::font_size_big(b"larger") == Some(true));
+    r.ok("font unknown none", html_css_decl::font_size_big(b"calc(1px + 1vw)") == None);
+    r.ok("clip rect zeros hides", html_css_decl::clip_hides(b"rect(0, 0, 0, 0)"));
+    r.ok("clip rect px hides", html_css_decl::clip_hides(b"rect(0px 0px 0px 0px)"));
+    r.ok("clip rect nonzero no", !html_css_decl::clip_hides(b"rect(0, 0, 2px, 0)"));
+    r.ok("clip-path inset 50 hides", html_css_decl::clip_hides(b"inset(50%)"));
+    r.ok("clip-path inset 0 no", !html_css_decl::clip_hides(b"inset(0)"));
+    let mut ub = [0u8; 64];
+    let n = html_css_decl::css_unescape(b"hover\\:bg-blue-500", &mut ub).unwrap_or(0);
+    r.ok("unescape colon", &ub[..n] == b"hover:bg-blue-500");
+    let n = html_css_decl::css_unescape(b"md\\:flex", &mut ub).unwrap_or(0);
+    r.ok("unescape md flex", &ub[..n] == b"md:flex");
+    let n = html_css_decl::css_unescape(b"w-1\\/2", &mut ub).unwrap_or(0);
+    r.ok("unescape slash", &ub[..n] == b"w-1/2");
+    let n = html_css_decl::css_unescape(b"\\32 xl\\:block", &mut ub).unwrap_or(0);
+    r.ok("unescape hex space", &ub[..n] == b"2xl:block");
+    r.ok("custom prop", html_css_decl::is_custom_prop(b"--brand"));
+    r.ok("not custom prop", !html_css_decl::is_custom_prop(b"-brand"));
+
     println!("html_css_decl: {} checks, {} failures", r.checks, r.fails);
     if r.fails != 0 {
         std::process::exit(1);
