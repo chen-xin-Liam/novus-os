@@ -94,7 +94,7 @@ const char *net_state_name(UINT8 state);
 
 /* ICMP echo: starts a request; result is latched for the UI. */
 int  net_ping(UINT32 ip);
-int  net_ping_status(void); /* 0 idle, 1 ARP, 2 sent, 3 ok, 4 timeout */
+int  net_ping_status(void); /* 0 idle, 1 running, 2 ok, 3 timeout */
 UINT32 net_ping_rtt_ms(void);
 UINT32 net_ping_target(void);
 

@@ -1,18 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    // A release build pins the ID to the source revision. Ordinary
-    // incremental builds do not invalidate every app on each git commit.
-    println!("cargo:rerun-if-env-changed=NOVUS_BUILD_REVISION");
-    let revision = env::var("NOVUS_BUILD_REVISION").unwrap_or_default();
-    let id = if revision.is_empty() {
-        "local"
-    } else if matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-        &revision[..12]
-    } else {
-        fail("NOVUS_BUILD_REVISION must be a full Git commit ID");
-    };
-    println!("cargo:rustc-env=NOVUS_BUILD_ID={id}");
     println!("cargo:rerun-if-env-changed=NOVU_RELEASE_PUBKEY");
     println!("cargo:rustc-env=NOVU_RELEASE_PUBKEY={}",
              env::var("NOVU_RELEASE_PUBKEY").unwrap_or_default());
@@ -37,7 +25,6 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=../VERSION");
-    println!("cargo:rerun-if-changed=../security/novu/carrier.rs");
     println!("cargo:rerun-if-changed=../components.toml");
     println!("cargo:rerun-if-changed=../assets/terms.toml");
     println!(

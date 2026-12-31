@@ -216,17 +216,14 @@ fn ensure_scheme_inner(buf: &mut [u8; URL_MAX], n: usize) -> (usize, u8) {
     shift_in(buf, n, 0, b"http://")
 }
 
-/// The documents `about:` can name. The browser refuses ABOUT_PAGE_NONE:
-/// a name with no document behind it used to be rendered
+/// The documents `about:` can name. The browser renders the first three and
+/// refuses the last one: a name with no document behind it used to be rendered
 /// as the welcome page and labelled `about:novus`, so a typo loaded a page and
 /// looked exactly like a page that exists.
 pub const ABOUT_PAGE_HOME: u8 = 0;
 pub const ABOUT_PAGE_KEYS: u8 = 1;
 pub const ABOUT_PAGE_BLANK: u8 = 2;
 pub const ABOUT_PAGE_NONE: u8 = 3;
-pub const ABOUT_PAGE_HELP: u8 = 4;
-pub const ABOUT_PAGE_FEEDBACK: u8 = 5;
-pub const ABOUT_PAGE_STOP: u8 = 6;
 
 /// Classify the text after `about:`.
 ///
@@ -244,12 +241,6 @@ pub fn about_page(rest: &str) -> u8 {
         ABOUT_PAGE_KEYS
     } else if rest.eq_ignore_ascii_case("blank") {
         ABOUT_PAGE_BLANK
-    } else if rest.eq_ignore_ascii_case("help") || strip_prefix_ci(rest, b"help?").is_some() {
-        ABOUT_PAGE_HELP
-    } else if rest.eq_ignore_ascii_case("feedback") {
-        ABOUT_PAGE_FEEDBACK
-    } else if rest.eq_ignore_ascii_case("stop") {
-        ABOUT_PAGE_STOP
     } else {
         ABOUT_PAGE_NONE
     }

@@ -218,7 +218,7 @@ typedef struct {
 typedef struct {
   UINT8  ndev;
   UINT8  dhcp;      /* NET_DHCP_* */
-  UINT8  ping_state;/* 0 idle, 1 ARP, 2 sent, 3 ok, 4 timeout */
+  UINT8  ping_state;/* 0 idle 1 running 2 ok 3 timeout */
   UINT8  tcp_state; /* 0 idle 1 connecting 2 ok 3 failed */
   UINT32 ip;
   UINT32 mask;

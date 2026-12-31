@@ -36,15 +36,15 @@
 
 | 项 | 冲突表现 | 本路线图采用口径 |
 |---|---|---|
-| WM 协议版本 | `NWM_PROTO_VERSION` 和協議內文均為 `0x00020000`，保留原文件路徑以維持既有連結 | 2.0，surface redirection / Mini-DWM |
-| 窗口数上限 | `NWM_MAX_WINDOWS` 包含一般視窗與模態視窗 | 10 |
-| 最低内存 | `configs/novus_defconfig` 與安裝指南 | 2 GiB 為啟動下限，建議 4–8 GiB |
+| WM 协议版本 | `nwm_proto.h:2` 注释与 `docs/Novus-WM 与 IPC 协议规范 V1.0.md:108` 写 1.0；`nwm_proto.h:26` 实际为 `0x00020000`（surface redirection / Mini-DWM） | **以代码常量 2.0 为准**；文档标注待勘误（P0-01） |
+| 窗口数上限 | 规范文档写 8；`nwm_proto.h:32` 为 `NWM_MAX_WINDOWS 10` | **10** |
+| 最低内存 | `README.md:5,125` 为 2 GiB；`CONTRIBUTING.md:5` 为 4 GiB；`novus_defconfig:13` 为 2048 MB | **2 GiB 是引导拒绝线，4 GiB 是推荐工作线** |
 | NKM 头长 | README 散文与部分文档写 128B；`security/nkm/nkm.h:63-67`、规范写 208B (`0xD0`) | **208B** |
-| 更新包头长 | `security/novu/novu_format.h` 與 `carrier.rs` 採 128 B，保留舊包偏移 | P0-02 待跨版本驗收 |
-| rootfs 目录数 | `NOVUS_LAYOUT_DIR_COUNT` 定義 83，`scripts/check_rootfs.py` 讀取該定義 | P0-04 待映像驗收 |
+| 更新包头长 | 内核冻结 128B（`security/novu/novu_format.h:11-15,92`）；`tools/novupkg/src/main.rs:3,20` 用 `HDR=144` | **契约冲突，列为 P0-02** |
+| rootfs 目录数 | `rootfs_layout.h:109` 为 78；`fsinfo`/`check_rootfs.py:28` 写 77 | **78 为代码真源**，校验工具待同步 |
 | 多显示器 | `changes.md:324` 说"尚未实现"；`:328-331` 说已实现 4 路 GOP 镜像 | **已实现镜像输出，非独立桌面**（见 §3.4） |
 | Win32 能力 | `CONTRIBUTING.md:419` 说 GUI/文件/TLS 未实现；`kernel/win32.c`（216 KB）已有 GUI 控件、ws2_32 原型 | **原型级覆盖，能力边界见 §3.8 / §4.3** |
-| NUC 栈上限 | `kernel/nuc.c` 的 `NUC_STACK_MIN` 與 `NUC_STACK_MAX` | 64 KiB–4 MiB |
+| NUC 栈上限 | `CONTRIBUTING.md:295` 与内核为 64 KiB–4 MiB；`user/cppcc/README.md:71` 写 64–256 KiB | **内核 clamp 64 KiB–4 MiB 为准** |
 | M10 状态 | `README.md:494` 该行无 `🆗`；`:475-479` 称"已实现" | **主体已落地，稳定性/收尾进行中** |
 | A/B 核 | README 第 2 部分称两阶段必走；`kernel/smp.c:34-36` 默认 `CONFIG_NOVUS_SMP 0`，`novus_defconfig:32` 为 `y` | **默认构建启用；SIPI 失败降级单核** |
 
@@ -59,7 +59,7 @@
 - 最低 2 GiB（低于拒绝启动）；2–6 GiB LowMem（减少特效、限制进程、更早 OOM），≥6 GiB Full。
 - 单一 syscall 可见 VFS 根 `/`，无 `..` 条目；路径上限 256 B，单次 I/O 上限 4096 B。
 - 内置应用是扁平 NUC 镜像、编进内核；`no_std`、无分配器、无第三方依赖；单 blob < 128 KiB。
-- `nsh` 視窗終端與序列主控台共用 `apps/src/shell/`，內建命令以 `cmds.rs` 的 `BUILTINS` 為準。
+- `nsh` 是窗口化终端（144×26 字符网格），引擎在 `apps/src/shell/`，35 条内建命令。
 
 ### 1.2 真实源码地图（与 README 早期规划不同）
 
@@ -147,7 +147,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 ### 3.2 文件系统与存储
 
 - NovusFS V3（`0x00030000`）：4 KiB 块、双 superblock、1024 inode、56 B 文件名、7 直 + 单/双间接；WAL 64 块 CRC-32 + commit + replay；Merkle 64 B 节点/每块 64 节点，覆盖 bitmap+inode+data。
-- VFS 單根掛載，包含 FAT、ISO9660/Joliet、NTFS、ext4 和 NovusFS。根目錄預設樹共 83 個目錄，依 `fs/novusfs/rootfs_layout.h` 為準。
+- VFS 单根 + 8 项挂载表；6 条 `mounts.json` 白名单；FAT12/16/32、ISO9660/Joliet、ext4 只读后端；rootfs 布局 78 目录（唯一真源 `rootfs_layout.h`）。
 - 块层统一 512 B 扇区；AHCI / NVMe / IDE(PIO) / USB BOT / GPT / devtab 已接入；`qtest.sh` 覆盖四类磁盘。
 - 已修复真机显示/存储相关问题：帧缓冲 WB/UC 别名、壁纸 JPEG 解码偏色（改为程序化渐变）、`SHARED_MEM` 缺失字段导致的链接失败。
 
@@ -197,8 +197,8 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | ID | 缺口与证据 | 影响 | 优先级 |
 |---|---|---|---|
 | G-C01 | 文档/代码漂移 12 项（§0.3）；`changes.md:324` 与 `:328-331` 自相矛盾 | 把规划当已完成，验收标准失真 | **P0** |
-| G-C02 | 更新包已統一寫入 128 B 標頭 | 舊版 144 B 配置及新版的封裝、驗證與回復均待端對端驗收 | **P0** |
-| G-C03 | rootfs 已從 `rootfs_layout.h` 讀取目錄數 | 尚需逐一核對產生的系統映像、ESP、ISO | **P0** |
+| G-C02 | 更新包头 128B（内核）vs 144B（`novupkg`） | 跨端契约不一致，更新包可能被拒 | **P0** |
+| G-C03 | `rootfs_layout.h:109`=78 vs `fsinfo`/`check_rootfs.py:28`=77 | 镜像校验与真实布局不匹配 | **P0** |
 | G-C04 | 脚本硬编码 `/home/dev/*` 与固定 OVMF 路径（`qtest.sh:3`、`ci_common.py:19` 等） | 换机即失效，无法上 CI | **P0** |
 | G-C05 | JPEG 壁纸解码器内核侧输出错误（平均≈0x2C），已改渐变回退（`changes.md:227-235`） | 照片壁纸功能实际不可用 | P1 |
 | G-C06 | `nsh` 的 QEMU 交互验证未做（`changes.md:213`）；安装后关机/重启未端到端验证（存储文档） | 交互路径缺回归 | P1 |
@@ -271,10 +271,10 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 
 | ID | 任务 | 证据/现状 | 交付物与验收 | 依赖 |
 |---|---|---|---|---|
-| P0-01 | 文件勘誤，已同步 WM 2.0、10 窗、最低記憶體、83 目錄、NUC 堆疊 | 第 0.3 節、G-C01 | 其餘多顯示器、Win32 邊界、M10 狀態仍須逐條確認 | — |
-| P0-02 | 更新包統一採用 128 B 標頭，保留既有包內偏移 | G-C02 | 仍需實測新版與舊版更新包、`SYS_UPDATE` 安裝及回復 | — |
+| P0-01 | 文档勘误：WM 2.0/10 窗、最低内存、NKM 208B、目录数 78、多显示器、Win32 边界、NUC 栈、M10 状态 | §0.3、G-C01 | 提交勘误 PR；`README/docs/changes` 与代码常量逐项对齐；在 `CONTRIBUTING.md` 注明优先级规则 | — |
+| P0-02 | 统一更新包头契约（128B vs 144B） | G-C02 | 内核/`novupkg`/规范三方同一 `HDR`；端到端打一个 `.novu` 包并 `SYS_UPDATE` 校验通过 | — |
 | P0-03 | 根除硬编码开发密钥与测试锚 | G-S11 | 生产密钥从证书/密钥存储加载；`apps/src/shell/update.rs`、`novu_verify.h`、`NKM_SEED` 无生产使用；E2E 证书与生产 CA 隔离 | P0-02 |
-| P0-04 | 根目錄數量由 `NOVUS_LAYOUT_DIR_COUNT` 統一產生 | G-C03 | `fsinfo`、`check_rootfs.py` 與映像工具已同步，待 `make check-rootfs` 驗收 | — |
+| P0-04 | 同步 rootfs 目录计数与校验工具 | G-C03 | `fsinfo`、`check_rootfs.py`、mkfat/mkiso 与 `rootfs_layout.h` 一致；`make check-rootfs` 通过 | — |
 | P0-05 | 脚本去个人路径，统一可移植入口 | G-C04 | `qtest.sh`/`scripts/*` 默认从环境变量或仓库相对路径取 OVMF/QEMU；`CONTRIBUTING.md:242-249` 清单清空 | — |
 | P0-06 | 确定 JPEG 壁纸解码器去留 | G-C05 | 要么修好工具链 UB 并用 QEMU 截图验证照片壁纸，要么删除死代码与资源；不得留"静默回退" | — |
 | P0-07 | 补关键交互回归 | G-C06 | QEMU 中打开 `nsh` 执行 `nuomi -e`、安装后关机/重启、VNC 建账户/开始菜单各一条自动化或半自动脚本 | P0-05 |
@@ -374,7 +374,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | NUP 安装包 / INS 快捷方式 | V1.0，状态冻结；64 B 头 / INI 风格 UTF-8 | 任何扩展必须升 Version |
 | Novus-WM IPC / 内核 IPC | 代码 `NWM_PROTO_VERSION=0x00020000`；kernel IPC magic `0x4E495043`，32 B 头、载荷 ≤128 B | 消息号/载荷布局不得私改；共享内存路径只能追加消息类型 |
 | Debug 接口 | 文件名 V1.0、内容 V1.1，接口基线冻结 | 参数级与错误码级冻结；实现差异必须登记而非静默改变 |
-| 更新补丁体系 | 128 B 標頭、四種 magic 與五級通道 | 保留欄位偏移，P0-02 尚需跨版驗收 |
+| 更新补丁体系 | 头 128 B、四魔数、三类补丁 + `.novu`、五级通道永久冻结 | 与 `novupkg` 头长冲突先修契约（P0-02），不是改冻结定义 |
 | 根目录布局 / 挂载 | 唯一真源 `fs/novusfs/rootfs_layout.h`；`user_mount_t` 96 B | 改布局要同步三套镜像与 `check_rootfs` |
 | 共享内存 | 8 KiB @ `0x7E000`，NVSH v1.1，静态断言 | 新字段只能追加到 `0x2F0` reserved 尾部 |
 | 系统调用 | `g_syscalls[]` 稀疏编号冻结 | 不复用/不重排；新增只追加；用户头文件同步 |
@@ -404,7 +404,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | 冻结 ABI 冲突 | 新功能要改 NUC/NKM/IPC 字段 | 优先追加字段/新消息号；必须改动则走 §6 六件套评审 |
 | 工具链 UB | JPEG 解码器类问题（同代码不同编译环境结果不同） | 用宿主桩对拍 + 内核侧输出校验；不能用 QEMU 通过代替真机 |
 | 真机花屏/卡顿 | 帧缓冲缓存属性、WB/UC 别名 | 坚持 `MM_MAP_UC` + `wbinvd`；真机验证不可由 QEMU 代替 |
-| 更新包无法应用 | 舊版填充、金鑰與目標版本不符 | P0-02/P0-03 仍須確認端對端相容性及開發、正式金鑰隔離 |
+| 更新包无法应用 | 128B/144B 头冲突、测试根污染生产 CA | P0-02/P0-03 前置；E2E 与生产 CA 物理隔离 |
 | 文档过时误导实现 | README 保留早期规划（system/、drivers/、MicroPython） | 以 `CONTRIBUTING.md:7` 的优先级规则为准；每次实现变更同步勘误 |
 | 安全承诺过度 | 把 CAP/Secure Boot/WebPKI 当成已实现 | `SECURITY.md` 是安全口径真源；PR 不得放宽检查 |
 | 基线漂移 | 截图基线被随意 `--update-baseline` | 普通回归禁用；更新需人工逐张核验并记录 |

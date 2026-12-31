@@ -1,6 +1,6 @@
 //! novupkg - host-side Novus update package builder.
 //!
-//! Builds the frozen 128-byte-header carriers (.novu/.npth/.apth/.hotpth):
+//! Builds the frozen 144-byte-header carriers (.novu/.npth/.apth/.hotpth):
 //! header -> manifest -> payload -> (no snapshot in stage 1) -> Ed25519 sig.
 //! The manifest is a line-oriented, no-allocation-friendly text block the
 //! OS parser reads directly (one line per entry):
@@ -17,9 +17,7 @@ use crypto::sha256::sha256;
 use std::fs;
 use std::process;
 
-#[path = "../../../security/novu/carrier.rs"]
-mod carrier;
-use self::carrier::HEADER_SIZE as HDR;
+const HDR: usize = 144;
 
 fn hex(bytes: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
@@ -421,8 +419,7 @@ fn static_index(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if name != format!("{}.{}", uuid.to_uppercase(), suffix_for(kind)) ||
             !seen.insert(uuid.clone()) || bytes[..4] != magic_for(kind).unwrap().to_le_bytes() ||
             bytes[4..8] != [1, 0, 0, 0] || bytes[8] != typ || level > 4 || bytes[10] != 1 ||
-            sig_offset != size - 64 || bytes[0x6c..0x70] != [64, 0, 0, 0] ||
-            !carrier::sections_fit(&bytes, sig_offset) {
+            sig_offset != size - 64 || bytes[0x6c..0x70] != [64, 0, 0, 0] {
             return Err(format!("{name}: invalid package header or duplicate UUID").into());
         }
         let saved = bytes[0x48..0x68].to_vec();

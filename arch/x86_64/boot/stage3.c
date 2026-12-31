@@ -1691,7 +1691,69 @@ static void wpkg_load(void) {
 /* ------------------------------------------------------------------ */
 #if CONFIG_NOVUS_INSTALLER && CONFIG_NOVUS_INSTALLER_TEXT
 
-/* Unattended installs never pick an existing OS, including Novus. */
+/* A disk the installer must keep its hands off. Two cases, both cheap to
+ * recognise and both exactly the disks that must not be overwritten:
+ *
+ *   - a superfloppy FAT volume (a boot sector and no partition table),
+ *     which is what the live medium itself - and a stick of files - looks
+ *     like. Booting from a hard disk and then installing "to the first
+ *     writable disk" would otherwise wipe the medium we are running from;
+ *   - a disk whose GPT already holds an EFI system partition, i.e. some
+ *     other operating system, or the Novus installation we booted from.
+ *
+ * An unreadable disk is refused too: guessing here is not worth a
+ * destroyed volume. */
+static int install_disk_is_foreign(blkdev_t *d) {
+  /* The partition type macros expand to brace initialisers, so they cannot be
+   * handed to memcmp directly; name them once here. */
+  static const UINT8 esp_guid[16]   = GPT_TYPE_ESP_BYTES;
+  static const UINT8 novus_guid[16] = GPT_TYPE_NOVUSFS_BYTES;
+  static UINT8 first[BLKDEV_SECTOR_SIZE];
+  gpt_table_t  gpt;
+  gpt_part_t   part;
+  int          rc;
+  UINTN        k;
+
+  if (blkdev_read(d, 0, 1, first) != 0) {
+    return 1;
+  }
+  if (first[510] == 0x55u && first[511] == 0xaau &&
+      (memcmp(first + 54, "FAT16   ", 8) == 0 ||
+       memcmp(first + 54, "FAT32   ", 8) == 0 ||
+       memcmp(first + 82, "FAT32   ", 8) == 0)) {
+    return 1;
+  }
+  rc = gpt_read(d, &gpt);
+  /* A table that is present but fails its checksum is not a blank disk: the
+   * partitions are still there and their data is still wanted by somebody.
+   * Treating the CRC failure as "no table" let the installer write a fresh
+   * GPT over a disk whose first 34 sectors merely went bad. */
+  if (rc == GPT_E_DAMAGED) {
+    return 1;
+  }
+  if (rc != 0) {
+    return 0; /* no table at all: a legitimately blank target */
+  }
+  if (gpt.count == 0) {
+    return 0; /* a table with no entries is as empty as a blank disk */
+  }
+  /* A table whose entries are all ours is a previous Novus install and can
+   * be reinstalled over. Anything else - a Windows ESP plus a data volume,
+   * a Linux layout - belongs to somebody else, and only one ESP was checked
+   * before. */
+  for (k = 0; k < gpt.count; k++) {
+    if (memcmp(gpt.part[k].type_guid, esp_guid, 16) == 0 ||
+        memcmp(gpt.part[k].type_guid, novus_guid, 16) == 0) {
+      continue;
+    }
+    return 1;
+  }
+  if (gpt_find_esp(&gpt, &part) == 0) {
+    return 1;
+  }
+  return 0;
+}
+
 /* Pick a plausible target: a whole disk (not a partition), writable, not
  * removable and not already somebody's system. Returns NULL when there is
  * none. */
@@ -1736,9 +1798,8 @@ static blkdev_t *install_pick_target(void) {
       install_skip(d, "too small");
       continue;
     }
-    if ((d->flags & BLKDEV_FLAG_BOOT_ONLY) != 0 ||
-        !gpt_install_target(d, 0)) {
-      install_skip(d, "boot medium, existing data or unreadable metadata");
+    if (install_disk_is_foreign(d)) {
+      install_skip(d, "holds a filesystem Novus does not own");
       continue;
     }
     return d;

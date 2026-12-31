@@ -29,6 +29,3 @@
 *.zst binary
 *.zip binary
 *.pbf binary
-
-# Do not distribute Cargo's machine-specific cache in source archives.
-/apps/target export-ignore

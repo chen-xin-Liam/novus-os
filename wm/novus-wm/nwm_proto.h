@@ -1,5 +1,5 @@
 /**
- * Novus OS - Novus-WM IPC protocol, version 2.0 (surface redirection).
+ * Novus OS - Novus-WM IPC protocol, version 1.0 (M6, README part 10).
  *
  * One wire format for every GUI client: a 32-byte kernel-stamped header
  * (kernel/ipc.h) followed by one of the fixed payloads below. Requests go

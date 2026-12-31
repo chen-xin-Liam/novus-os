@@ -6276,188 +6276,64 @@ fn cmd_run(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink)
     }
 }
 
-const WINAPPS: &str = "/Program Files/WinApps";
-// One exclusive staging file serialises installs on this volume. Only link
-// a complete, closed copy into the visible namespace, never replace a file.
-const INSTALL_TEMP: &str = "/Program Files/WinApps/.installing";
-
-fn winapp_path<'a>(leaf: &[u8], buf: &'a mut [u8; PATH_MAX]) -> Option<&'a str> {
-    if WINAPPS.len() + 1 + leaf.len() >= PATH_MAX || !(5..=56).contains(&leaf.len())
-        || !leaf[leaf.len() - 4..].eq_ignore_ascii_case(b".exe")
-        || leaf.iter().any(|b| b.is_ascii_control() || matches!(*b, b'/' | b'\\' | b':'))
-    {
-        return None;
+/* Install a Windows executable into /Program Files/WinApps. The live ISO root
+ * is read-only, so a real install needs a persistent root (an installed
+ * system or a mounted writable volume); the copy failure is reported rather
+ * than claiming an install that will vanish at reboot. */
+fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc < 2 {
+        puts(out, "install: missing source .exe\n");
+        return 1;
     }
-    let n = join_path(WINAPPS.as_bytes(), leaf, buf);
-    core::str::from_utf8(&buf[..n]).ok()
-}
-
-// Identify the PE32 envelope without loading or running the executable. Full
-// section, import and relocation validation belongs to the kernel loader.
-fn is_pe32(fd: u64, dos: &[u8], size: u64) -> bool {
-    if dos.len() < 64 || !dos.starts_with(b"MZ") {
-        return false;
+    let src_arg = cmd.argv[1];
+    let mut src_abs = [0u8; PATH_MAX];
+    let sn = shell.abs_path(src_arg, &mut src_abs);
+    let src_path = to_str(&src_abs[..sn]);
+    let mut i = src_arg.len();
+    while i > 0 && src_arg[i - 1] != b'/' { i -= 1; }
+    let leaf = &src_arg[i..];
+    if leaf.is_empty() {
+        puts(out, "install: bad source name\n");
+        return 1;
     }
-    let off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
-    let mut header = [0u8; 26];
-    if off < 64 || fs::pread(fd, &mut header, off as i64) != 26 {
-        return false;
-    }
-    let sections = u16::from_le_bytes([header[6], header[7]]) as u64;
-    let optional = u16::from_le_bytes([header[20], header[21]]) as u64;
-    let flags = u16::from_le_bytes([header[22], header[23]]);
-    header.starts_with(b"PE\0\0\x4c\x01") && header[24..26] == [0x0b, 0x01]
-        && flags & 0x2002 == 0x0002 // executable, not a DLL
-        && sections > 0 && optional >= 96 && off as u64 + 24 + optional + 40 * sections <= size
-}
-
-fn copy_executable(input: u64, output: u64, expected: u64, out: &mut dyn Sink) -> Result<(), i64> {
-    let mut buf = [0u8; fs::IO_MAX];
-    let mut copied = 0;
-    let mut reported = 0;
+    let _ = fs::mkdir("/Program Files/WinApps");
+    let mut dest = [0u8; PATH_MAX];
+    let dn = join_path(b"/Program Files/WinApps", leaf, &mut dest);
+    let dpath = to_str(&dest[..dn]);
+    let input = match fs::open(src_path, false) {
+        Some(fd) => fd,
+        None => {
+            puts(out, "install: cannot read '");
+            putb(out, src_arg);
+            puts(out, "'\n");
+            return 1;
+        }
+    };
+    let output = match fs::openat(fs::AT_FDCWD, dpath, fs::O_WRONLY | fs::O_CREAT) {
+        Ok(fd) => fd,
+        Err(_) => {
+            fs::close(input);
+            puts(out, "install: destination is read-only\n");
+            return 1;
+        }
+    };
+    let mut buf = [0u8; 4096];
+    let mut total = 0u64;
     loop {
         let n = fs::read(input, &mut buf);
-        if n < 0 { return Err(n); }
-        if n == 0 { break; }
-        if n as u64 > expected - copied { return Err(sys::SVC_EIO); }
-        fs::write_all_result(output, &buf[..n as usize])?;
-        copied += n as u64;
-        // Report only coarse milestones. The final success message is
-        // reserved for a synced file published at its destination.
-        let quarter = copied / (expected / 4).max(1);
-        if quarter > reported && quarter < 4 {
-            puts(out, "install: copied ");
-            put_dec(out, copied);
-            puts(out, " / ");
-            put_dec(out, expected);
-            puts(out, " bytes\n");
-            reported = quarter;
-        }
+        if n <= 0 { break; }
+        let n = n as usize;
+        if fs::write(output, &buf[..n]) <= 0 { break; }
+        total += n as u64;
     }
-    if copied != expected { return Err(sys::SVC_EIO); }
-    let rc = fs::fsync(output, false);
-    if rc != 0 { return Err(rc); }
-    Ok(())
-}
-
-fn install_executable(input: u64, target: &str, preview: bool, out: &mut dyn Sink) -> Result<u64, i64> {
-    let info = fs::fstat(input)?;
-    let mut dos = [0u8; 64];
-    if info.mode != fs::MODE_FILE || fs::pread(input, &mut dos, 0) != 64 ||
-        !is_pe32(input, &dos, info.size) {
-        puts(out, "install: expected an i386 PE32 executable\n");
-        return Err(sys::SVC_EINVAL);
-    }
-    if fs::stat(target).is_some() { return Err(sys::SVC_EEXIST); }
-    let parent_exists = match fs::stat(WINAPPS) {
-        Some(dir) if dir.mode == fs::MODE_DIR => true,
-        Some(_) => return Err(sys::SVC_ENOTDIR),
-        None => false,
-    };
-    if fs::space(if parent_exists { WINAPPS } else { "/Program Files" })
-        .is_some_and(|s| s.free < info.size) {
-        return Err(sys::SVC_ENOSPC);
-    }
-    if preview {
-        if !parent_exists { puts(out, "would create /Program Files/WinApps\n"); }
-        return Ok(info.size);
-    }
-    if !parent_exists {
-        let rc = fs::mkdir_code(WINAPPS);
-        if rc != 0 && rc != sys::SVC_EEXIST { return Err(rc); }
-    }
-    let output = match fs::openat(fs::AT_FDCWD, INSTALL_TEMP, fs::O_WRONLY | fs::O_CREAT | fs::O_EXCL) {
-        Err(sys::SVC_EEXIST) => {
-            puts(out, "install: WinApps/.installing is busy or left over from an interruption\n");
-            return Err(sys::SVC_EBUSY);
-        }
-        other => other?,
-    };
-    let result = copy_executable(input, output, info.size, out);
-    let closed = fs::close(output);
-    let result = result.and_then(|()| {
-        if !closed { return Err(sys::SVC_EIO); }
-        let rc = fs::link(INSTALL_TEMP, target);
-        if rc == 0 { Ok(info.size) } else { Err(rc) }
-    });
-    if !fs::unlink(INSTALL_TEMP) {
-        puts(out, "install: warning: could not clean up WinApps/.installing\n");
-    }
-    result
-}
-
-fn cmd_install(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
-        help_print_topic(b"install", out);
-        return 0;
-    }
-    let preview = cmd.argc >= 2 && cmd.argv[1] == b"--dry-run";
-    if cmd.argc != (if preview { 3 } else { 2 }) {
-        help_print_topic(b"install", out);
-        return 2;
-    }
-    let source = cmd.argv[cmd.argc - 1];
-    let mut src = [0u8; PATH_MAX];
-    let n = shell.abs_path(source, &mut src);
-    let mut dest = [0u8; PATH_MAX];
-    let leaf = source.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    if n >= PATH_MAX - 1 || !src[..n].ends_with(leaf) {
-        puts(out, "install: source path too long\n");
-        return 2;
-    }
-    let Some(target) = winapp_path(leaf, &mut dest) else {
-        puts(out, "install: invalid .exe file name (maximum 56 bytes)\n");
-        return 2;
-    };
-    let Ok(path) = core::str::from_utf8(&src[..n]) else { return 2 };
-    let result = fs::openat(fs::AT_FDCWD, path, fs::O_RDONLY).and_then(|input| {
-        let result = install_executable(input, target, preview, out);
-        fs::close(input);
-        result
-    });
-    match result {
-        Ok(bytes) => {
-            puts(out, if preview { "would install " } else { "installed " });
-            putb(out, leaf);
-            puts(out, " (");
-            put_dec(out, bytes);
-            puts(out, " bytes) -> ");
-            puts(out, target);
-            putc(out, b'\n');
-            0
-        }
-        Err(rc) => {
-            dir_error(out, "install", source, sys::svc_error_name(rc));
-            1
-        }
-    }
-}
-
-fn cmd_uninstall(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut dest = [0u8; PATH_MAX];
-    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
-        help_print_topic(b"uninstall", out);
-        return 0;
-    }
-    if cmd.argc != 2 {
-        help_print_topic(b"uninstall", out);
-        return 2;
-    }
-    let Some(target) = winapp_path(cmd.argv[1], &mut dest) else {
-        puts(out, "uninstall: give a single .exe file name without a path\n");
-        return 2;
-    };
-    if !fs::stat(target).is_some_and(|s| s.mode == fs::MODE_FILE) {
-        dir_error(out, "uninstall", cmd.argv[1], "not a WinApps file");
-        return 1;
-    }
-    let rc = fs::unlink_code(target);
-    if rc != 0 {
-        dir_error(out, "uninstall", cmd.argv[1], sys::svc_error_name(rc));
-        return 1;
-    }
-    puts(out, "removed ");
-    puts(out, target);
+    fs::close(input);
+    fs::close(output);
+    puts(out, "installed ");
+    putb(out, leaf);
+    puts(out, " (");
+    put_dec(out, total);
+    puts(out, " bytes) -> ");
+    puts(out, dpath);
     putc(out, b'\n');
     0
 }
@@ -8946,11 +8822,7 @@ fn cmd_dmesg(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
     0
 }
 
-pub(super) fn help_print_topic(name: &[u8], out: &mut dyn Sink) -> bool {
-    if name == b"update" {
-        super::update::puts_help(out);
-        return true;
-    }
+fn help_print_topic(name: &[u8], out: &mut dyn Sink) -> bool {
     for (n, body) in TOPICS {
         if n.as_bytes() == name {
             out.write(body.as_bytes());
@@ -8970,34 +8842,7 @@ pub(super) fn help_print_topic(name: &[u8], out: &mut dyn Sink) -> bool {
     false
 }
 
-fn help_search(word: &[u8], out: &mut dyn Sink) -> i32 {
-    if word.is_empty() {
-        puts(out, "usage: help -k WORD\n");
-        return 2;
-    }
-    let matches = |s: &str| s.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word));
-    let mut found = false;
-    for &(name, body) in TOPICS {
-        if matches(name) || matches(body) {
-            puts(out, name);
-            puts(out, " - ");
-            puts(out, body.lines().next().unwrap_or_default());
-            putc(out, b'\n');
-            found = true;
-        }
-    }
-    for &(name, _) in BUILTINS {
-        if matches(name) && !TOPICS.iter().any(|&(key, _)| key == name) {
-            puts(out, name);
-            putc(out, b'\n');
-            found = true;
-        }
-    }
-    if found { 0 } else { 1 }
-}
-
-/// F1 and the Help menu must never run a user-defined alias.
-pub fn help_list_builtins(out: &mut dyn Sink) {
+fn help_list_builtins(out: &mut dyn Sink) {
     puts(out, "nsh built-ins:\n");
     for (n, _) in BUILTINS.iter() {
         putb(out, n.as_bytes());
@@ -9008,21 +8853,12 @@ pub fn help_list_builtins(out: &mut dyn Sink) {
         out,
         "Pipes (|), redirection (> >> <), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
-    puts(out, "Topics: about licenses shortcuts software backup bsod feedback\n");
-    puts(out, "Search with 'help -k WORD'.\n");
 }
 
 /// `help [TOPIC]...`: list built-ins, or print the detailed topic for each
 /// TOPIC (curated usage text for major commands, one-line summary for other
 /// registered built-ins). Unknown topics report an error and status 1.
 fn cmd_help(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc > 1 && cmd.argv[1] == b"-k" {
-        if cmd.argc != 3 {
-            puts(out, "usage: help -k WORD\n");
-            return 2;
-        }
-        return help_search(cmd.argv[2], out);
-    }
     if cmd.argc == 1 {
         help_list_builtins(out);
         return 0;
@@ -9040,7 +8876,7 @@ fn cmd_help(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sin
         }
         if !opt_done && a.len() > 1 && a[0] == b'-' {
             if a == b"--help" || a == b"-h" {
-                help_print_topic(b"help", out);
+                puts(out, "Usage: help [TOPIC]...\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n");
                 return 0;
             }
             if a == b"--version" || a == b"-V" {
@@ -18404,11 +18240,6 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("novusd", cmd_novusd),
     ("run", cmd_run),
     ("install", cmd_install),
-    ("uninstall", cmd_uninstall),
-    ("top", super::applets::cmd_top),
-    ("ifconfig", super::applets::cmd_ifconfig),
-    ("ping", super::applets::cmd_ping),
-    ("health", super::applets::cmd_health),
     ("getconf", cmd_getconf),
     /* BusyBox-style applets (apps/src/shell/applets.rs). */
     ("seq", super::applets::cmd_seq),

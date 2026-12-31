@@ -50,7 +50,7 @@ static int guid_is_zero(const UINT8 *g) {
  * `stored` is the number of partitions kept so far and is deliberately
  * not the position in the entry array: unused entries are skipped, so
  * the two diverge as soon as the array has a hole. Returns 1 when an
- * entry was stored, 0 when it was skipped, -1 for an invalid range. */
+ * entry was stored, 0 when it was skipped. */
 static int gpt_take_entry(const UINT8 *e, blkdev_t *dev, gpt_table_t *out,
                           UINTN *stored) {
   gpt_part_t *p;
@@ -65,9 +65,8 @@ static int gpt_take_entry(const UINT8 *e, blkdev_t *dev, gpt_table_t *out,
   first = le64(e + 32);
   last = le64(e + 40);
   blocks = dev->sector_count / blkdev_sectors_per_block(dev);
-  if (first < out->first_usable_lba || last < first ||
-      last > out->last_usable_lba || last >= blocks) {
-    return -1; /* a used but invalid slot must not look like an empty disk */
+  if (first == 0 || last < first || last >= blocks) {
+    return 0; /* nonsensical range: skip rather than publish it */
   }
   if (*stored >= GPT_MAX_PARTITIONS) {
     return 0;
@@ -111,10 +110,8 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   UINTN   per_block;
   int     damaged = 0;      /* a block of the array could not be read */
 
-  if (dev == NULL || out == NULL || spb == 0 ||
-      blkdev_block_size(dev) > BLKDEV_BLOCK_MAX ||
-      blkdev_block_size(dev) % BLKDEV_SECTOR_SIZE != 0) {
-    return GPT_E_DAMAGED;
+  if (dev == NULL || out == NULL) {
+    return -1;
   }
   memset(out, 0, sizeof(*out));
   out->sector_count = dev->sector_count;
@@ -147,7 +144,7 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   }
   header_size = le32(hdr + 12);
   if (header_size < GPT_HEADER_MIN_SIZE ||
-      header_size > blkdev_block_size(dev)) {
+      header_size > (UINT32)BLKDEV_BLOCK_MAX) {
     GPT_SAY("header size out of range");
     return GPT_E_DAMAGED;
   }
@@ -177,17 +174,13 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   entry_size = le32(hdr + 84);
   blocks = dev->sector_count / (UINT64)spb; /* the device in its own blocks */
   if (entry_size != GPT_ENTRY_SIZE || entry_count == 0 ||
-      entry_lba < 2u || entry_lba >= blocks) {
+      entry_lba == 0 || entry_lba >= blocks) {
     GPT_SAY("entry array does not fit the device");
     return GPT_E_DAMAGED;
   }
 
   out->first_usable_lba = le64(hdr + 40);
   out->last_usable_lba = le64(hdr + 48);
-  if (out->first_usable_lba > out->last_usable_lba ||
-      out->last_usable_lba >= blocks - 1u) {
-    return GPT_E_DAMAGED;
-  }
 
   /* Entries are 128 bytes and packed, so a block holds however many fit:
    * four on a 512-byte disk, thirty-two on a 4Kn one. */
@@ -201,10 +194,8 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
    * the device ran out and the shortened result was returned as success,
    * so a header naming an array past the end produced a table with the
    * partitions that happened to fit and no error at all. */
-  if (entry_lba >= out->first_usable_lba ||
-      blocks > out->first_usable_lba - entry_lba ||
-      blocks >= dev->sector_count / spb - 1u - out->last_usable_lba) {
-    GPT_SAY("entry array overlaps the usable range");
+  if (entry_lba + blocks > (dev->sector_count / (UINT64)spb)) {
+    GPT_SAY("entry array runs past the end of the device");
     return GPT_E_DAMAGED;
   }
   array_crc = 0;
@@ -241,10 +232,8 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
      * `stored_count` only advances for accepted partitions.
      * Keeping the counters separate preserves the source-array position. */
     for (k = 0; k < per_block && index < (UINTN)entry_count; k++, index++) {
-      if (gpt_take_entry(buf + k * GPT_ENTRY_SIZE, dev, out,
-                         &stored_count) < 0) {
-        return GPT_E_DAMAGED;
-      }
+      (VOID)gpt_take_entry(buf + k * GPT_ENTRY_SIZE, dev, out,
+                           &stored_count);
     }
   }
 
@@ -263,55 +252,6 @@ int gpt_read(blkdev_t *dev, gpt_table_t *out) {
 
   out->count = damaged ? 0 : stored_count;
   return damaged ? GPT_E_DAMAGED : 0;
-}
-
-/* Check both native-block ranges that a fresh GPT would overwrite. This
- * catches a legacy MBR, a filesystem boot sector and a surviving backup
- * GPT. It cannot prove that the middle of a raw device contains no data. */
-static int gpt_edges_empty(blkdev_t *dev) {
-  UINT32 spb = blkdev_sectors_per_block(dev);
-  UINT64 blocks = dev->sector_count / spb;
-  UINT64 entries = (GPT_ENTRY_ARRAY_SECTORS + spb - 1u) / spb;
-  UINT64 i;
-
-  if (blocks < 2u * entries + 3u || dev->sector_count % spb != 0u) {
-    return 0;
-  }
-  for (i = 0; i < 2u * entries + 3u; i++) {
-    UINT64 lba = i < entries + 2u ? i : blocks - 1u - (i - entries - 2u);
-    UINTN j;
-
-    if (blkdev_read(dev, blkdev_lba_to_sector(dev, lba), spb, gpt_block) != 0) {
-      return 0;
-    }
-    for (j = 0; j < blkdev_block_size(dev); j++) {
-      if (gpt_block[j] != 0) {
-        return 0;
-      }
-    }
-  }
-  return 1;
-}
-
-int gpt_install_target(blkdev_t *dev, int allow_reinstall) {
-  gpt_table_t table;
-  gpt_part_t  esp;
-  gpt_part_t  system;
-  int         rc = gpt_read(dev, &table);
-
-  if (rc == GPT_E_NO_TABLE) {
-    return gpt_edges_empty(dev);
-  }
-  if (rc != 0) {
-    return 0;
-  }
-  if (table.count == 0u) {
-    return 1;
-  }
-  return allow_reinstall && table.count == 2u &&
-         gpt_find_esp(&table, &esp) == 0 &&
-         gpt_find_novusfs(&table, &system) == 0 &&
-         (esp.last_lba < system.first_lba || system.last_lba < esp.first_lba);
 }
 
 /* ------------------------------------------------------------------ */
@@ -347,19 +287,19 @@ int gpt_find_novusfs(const gpt_table_t *table, gpt_part_t *out) {
 /* ------------------------------------------------------------------ */
 /* Writing                                                             */
 /* ------------------------------------------------------------------ */
-/* Layout the installer produces on a disk with 512-byte blocks:
+/* Layout the installer produces, in sectors:
  *
  *   0                      protective MBR
  *   1                      primary GPT header
- *   2 .. 33                primary entry array (128 * 128 B = 16 KiB)
- *   34 ..                  usable blocks
+ *   2 .. 65                primary entry array (128 * 128 B = 32 KiB)
+ *   66 ..                  partitions
  *   total-33 .. total-2    backup entry array
  *   total-1                backup GPT header
  *
  * The standard reserves 16 KiB for the array; 128 entries is what the
  * specification names as the minimum, and it leaves room to grow without
  * moving the first partition later.
- *
+
  * The protective MBR claims the whole disk as type 0xEE so that a
  * firmware or an OS that does not understand GPT sees a used disk rather
  * than an empty one - the single most common cause of an accidentally
@@ -408,11 +348,10 @@ static void gpt_fill_entry(UINT8 *e, const gpt_part_spec_t *s, UINTN slot,
 }
 
 static int gpt_write_mbr(blkdev_t *dev) {
-  UINT8 *mbr = gpt_block;
-  UINT32 spb = blkdev_sectors_per_block(dev);
-  UINT64 claimed = dev->sector_count / spb - 1u;
+  UINT8 mbr[BLKDEV_SECTOR_SIZE];
+  UINT64 claimed = dev->sector_count - 1u; /* MBR counts 512-byte sectors */
 
-  memset(mbr, 0, blkdev_block_size(dev));
+  memset(mbr, 0, sizeof(mbr));
   mbr[446 + 1] = 0x00;
   mbr[446 + 2] = 0x02;
   mbr[446 + 3] = 0x00;
@@ -425,7 +364,7 @@ static int gpt_write_mbr(blkdev_t *dev) {
        (claimed > 0xffffffffu) ? 0xffffffffu : (UINT32)claimed);
   mbr[510] = 0x55;
   mbr[511] = 0xaa;
-  return blkdev_write(dev, 0, spb, mbr);
+  return blkdev_write(dev, 0, 1, mbr);
 }
 
 /* Build a 92-byte header for `my_lba`. `entry_lba` is where the entry
@@ -469,9 +408,6 @@ int gpt_write(blkdev_t *dev, const gpt_part_spec_t *specs, UINTN count) {
   UINTN        slot;
 
   if (dev == NULL || specs == NULL || spb == 0 ||
-      blkdev_block_size(dev) > BLKDEV_BLOCK_MAX ||
-      blkdev_block_size(dev) % BLKDEV_SECTOR_SIZE != 0 ||
-      GPT_ENTRY_ARRAY_SECTORS % spb != 0 ||
       (dev->sector_count % (UINT64)spb) != 0) {
     return -1;
   }
@@ -497,23 +433,15 @@ int gpt_write(blkdev_t *dev, const gpt_part_spec_t *specs, UINTN count) {
    * disk such a range is not addressable, so writing it would produce a
    * table no firmware will accept. */
   for (i = 0; i < count; i++) {
-    UINTN j;
-
     if ((specs[i].first_lba % (UINT64)spb) != 0 ||
         ((specs[i].last_lba + 1u) % (UINT64)spb) != 0) {
       kputs("[GPT ] partition not aligned to the device block size\n");
       return -1;
     }
     if (specs[i].first_lba < blkdev_lba_count(dev, first_usable) ||
-        specs[i].last_lba >= blkdev_lba_count(dev, last_usable + 1u) ||
+        specs[i].last_lba > blkdev_lba_count(dev, last_usable) ||
         specs[i].last_lba < specs[i].first_lba) {
       return -1;
-    }
-    for (j = 0; j < i; j++) {
-      if (specs[i].first_lba <= specs[j].last_lba &&
-          specs[j].first_lba <= specs[i].last_lba) {
-        return -1;
-      }
     }
   }
 

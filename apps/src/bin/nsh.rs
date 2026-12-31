@@ -1348,11 +1348,6 @@ pub extern "C" fn _start() -> ! {
 }
 
 fn menu_command(shell: &mut shell::Shell, scroll: &mut Scroll, cmd: &str) {
-    if cmd == "help" {
-        shell::cmds::help_list_builtins(&mut TermSink { scroll });
-        scroll.flush_pending();
-        return;
-    }
     let mut eb = [0u8; 200];
     let mut en = build_prompt(shell, &mut eb);
 
@@ -1398,7 +1393,7 @@ fn window_mode() -> ! {
 
     let mut shell = shell::Shell::new(sys_port);
     let mut scroll = Scroll::new();
-    let welcome = b"Novus OS nsh - press F1 or type 'help'.\n";
+    let welcome = b"Novus OS nsh - type 'help'.\n";
     for &b in welcome.iter() {
         scroll.push_byte(b);
     }
@@ -1438,10 +1433,6 @@ fn window_mode() -> ! {
         match ev {
             Some(wm::Ev::Key(key, mods)) => match key {
                 k if k == wm::KEY_ESC && menu.is_open() => menu.close(),
-                wm::KEY_F1 => {
-                    menu.close();
-                    menu_command(&mut shell, &mut scroll, "help");
-                }
                 KEY_ENTER => {
                     let mut eb = [0u8; 200];
                     let mut en = build_prompt(&shell, &mut eb);

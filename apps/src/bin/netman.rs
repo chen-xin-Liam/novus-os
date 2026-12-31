@@ -48,16 +48,6 @@ fn ip_str(ip: u32, buf: &mut [u8; 16]) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
-fn ping_gateway(port: u64, gw: u32) -> &'static str {
-    if gw == 0 {
-        return ui::l("尚未設定閘道", "No gateway configured");
-    }
-    match sinfo::ping(port, gw) {
-        Some(0) => ui::l("正在檢查閘道", "Checking gateway"),
-        _ => ui::l("無法發出 ping，請檢查網路設定", "Cannot ping. Check network settings."),
-    }
-}
-
 fn link_name(link: u8) -> &'static str {
     match link {
         sinfo::LINK_ETHER => "以太网",
@@ -157,13 +147,13 @@ fn draw(w: &mut wm::Win, n: &sinfo::Net, note: &str, menu: &ui::Menu) {
 
         line.s("Ping ");
         match n.ping_state {
-            sinfo::PING_OK => {
+            2 => {
                 line.s("成功 ").num(n.rtt_ms).s(" ms");
             }
-            sinfo::PING_ARP | sinfo::PING_SENT => {
+            1 => {
                 line.s("进行中…");
             }
-            sinfo::PING_TIMEOUT => {
+            3 => {
                 line.s("超时");
             }
             _ => {
@@ -291,7 +281,7 @@ pub extern "C" fn _start() -> ! {
                 {
                     if let Some(action) = menu.click(m.x, m.y) {
                         match action {
-                            1 => note = ping_gateway(sys_port, n.gw),
+                            1 => { let gw = n.gw; let _ = sinfo::ping(sys_port, gw); note = "已发出 ping"; }
                             2 => { let gw = n.gw; let _ = sinfo::tcp_test(sys_port, gw, 9000); note = "连接 10.0.2.2:9000"; }
                             3 => { let _ = sinfo::ncsi(sys_port); note = "NCSI 检测中…"; }
                             4 => note = "状态已刷新",
@@ -328,7 +318,9 @@ pub extern "C" fn _start() -> ! {
                     let nx1 = nx0 + ui::px(110) as i32;
 
                     if m.x >= bx0 && m.x < bx1 && m.y >= by0 && m.y < by1 {
-                        note = ping_gateway(sys_port, n.gw);
+                        let gw = n.gw;
+                        let _ = sinfo::ping(sys_port, gw);
+                        note = "已发出 ping";
                     } else if m.x >= tx0 && m.x < tx1 && m.y >= by0 && m.y < by1 {
                         let gw = n.gw;
                         let _ = sinfo::tcp_test(sys_port, gw, 9000);

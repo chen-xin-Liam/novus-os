@@ -1,6 +1,6 @@
 //! `nsh update` - Novus update package verification and application.
 //!
-//! Reads the frozen 128-byte header (security/novu/novu_format.h), runs the 8-step
+//! Reads the frozen 144-byte header (kernel/update.h), runs the 8-step
 //! verification pipeline (magic -> version -> uuid -> version range ->
 //! SHA-256 -> Ed25519 -> queue). The kernel independently verifies packages
 //! before applying them and stores rollback files on the installed root.
@@ -28,9 +28,7 @@ fn update_pubkey() -> Option<[u8; 32]> {
     if key == DEV_UPDATE_PUBKEY || key == [0; 32] { None } else { Some(key) }
 }
 
-#[path = "../../../security/novu/carrier.rs"]
-mod carrier;
-use self::carrier::HEADER_SIZE as HDR;
+const HDR: usize = 144;
 const CURRENT_OS_VER: u64 = 1;
 
 /* Reuse the kernel's own crypto sources (no FFI link dependency). */
@@ -125,9 +123,6 @@ pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
     if sig_off < HDR || h.sig_len != 64 || sig_off.checked_add(64) != Some(buf.len()) {
         return Err("bad signature range");
     }
-    if !carrier::sections_fit(buf, sig_off) {
-        return Err("bad manifest or payload range");
-    }
     let mut stored = [0u8; 32];
     stored.copy_from_slice(&buf[0x48..0x68]);
     buf[0x48..0x68].fill(0);
@@ -155,14 +150,7 @@ pub fn verify(buf: &mut [u8]) -> Result<Header, &'static str> {
 }
 
 /* Scan a directory for update carriers and verify each. */
-fn scan_dir(shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
-    let mut base = [0u8; super::PATH_MAX];
-    let len = shell.abs_path(dir, &mut base);
-    if dir.is_empty() || len == 0 || len >= base.len() - 1 {
-        out.write(b"update: invalid directory path\n");
-        return 1;
-    }
-    let dir = &base[..len];
+fn scan_dir(_shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
     let path = to_str(dir);
     let fd = match fs::opendir(path) {
         Some(f) => f,
@@ -174,33 +162,35 @@ fn scan_dir(shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
         }
     };
     let mut status = 0;
-    let suffixes = [".novu", ".npth", ".apth", ".hotpth"];
+    let suffixes: [&[u8]; 4] = [&b".novu"[..], &b".npth"[..], &b".apth"[..], &b".hotpth"[..]];
     loop {
         match fs::readdir(fd) {
             Some(Some(e)) => {
                 let name = e.name();
-                let is_pkg = suffixes.iter().any(|s| {
-                    let start = name.len().saturating_sub(s.len());
-                    name.as_bytes()[start..].eq_ignore_ascii_case(s.as_bytes())
-                });
+                let is_pkg = suffixes.iter().any(|s| name.ends_with(core::str::from_utf8(s).unwrap_or("")));
                 if !is_pkg {
                     continue;
                 }
-                let mut full = [0u8; super::PATH_MAX];
-                let mut n = dir.len();
-                if n + name.len() + 1 >= full.len() {
-                    out.write(b"update: package path too long\n");
+                let mut full = [0u8; 255];
+                let base = if dir == b"/" { &b"/"[..] } else { dir };
+                let mut n = base.len();
+                if n + name.len() + 1 > full.len() {
                     status = 1;
                     continue;
                 }
-                full[..n].copy_from_slice(dir);
+                full[..n].copy_from_slice(base);
                 if n > 0 && full[n - 1] != b'/' {
                     full[n] = b'/';
                     n += 1;
                 }
                 full[n..n + name.len()].copy_from_slice(name.as_bytes());
                 n += name.len();
-                match verify_file(to_str(&full[..n])) {
+                let mut buf = [0u8; 1 << 20];
+                let got = read_whole(to_str(&full[..n]), &mut buf);
+                if got == 0 {
+                    continue;
+                }
+                match verify(&mut buf[..got]) {
                     Ok(h) => {
                         out.write(b"[OK]   ");
                         out.write(&full[..n]);
@@ -221,55 +211,31 @@ fn scan_dir(shell: &Shell, dir: &[u8], out: &mut dyn Sink) -> i32 {
                 }
             }
             Some(None) => break,
-            None => {
-                out.write(b"update: cannot read directory\n");
-                status = 1;
-                break;
-            }
+            None => break,
         }
     }
     fs::close(fd);
     status
 }
 
-// Check length on the open descriptor. Reject short reads and growth, and
-// keep the potentially 1 MiB package off the command interpreter's stack.
-fn verify_file(path: &str) -> Result<Header, &'static str> {
-    let fd = fs::openat(fs::AT_FDCWD, path, fs::O_RDONLY)
-        .map_err(|_| "cannot open package")?;
-    let result = verify_open_file(fd);
-    fs::close(fd);
-    result
-}
-
-fn verify_open_file(fd: u64) -> Result<Header, &'static str> {
-    let info = fs::fstat(fd).map_err(|_| "cannot stat package")?;
-    if info.mode != fs::MODE_FILE || info.size < (HDR + 64) as u64 || info.size > 1 << 20 {
-        return Err("invalid file type or package size");
+pub fn read_whole(path: &str, buf: &mut [u8]) -> usize {
+    let Some(stat) = fs::stat(path) else { return 0 };
+    if stat.size > buf.len() as u64 {
+        return 0;
     }
-    let len = info.size as usize;
-    let mapped = (len + 4095) & !4095;
-    let addr = sys::mmap(mapped, sys::PROT_READ | sys::PROT_WRITE);
-    if addr <= 0 { return Err("cannot allocate package buffer"); }
-    // SAFETY: a successful anonymous mmap owns at least len writable bytes.
-    // verify returns a copy of the header, so no reference escapes munmap.
-    let result = {
-        let buf = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) };
-        let mut off = 0;
-        while off < len {
-            let end = (off + fs::IO_MAX).min(len);
-            let n = fs::read(fd, &mut buf[off..end]);
-            if n <= 0 || n as usize > end - off { break; }
-            off += n as usize;
+    let Some(fd) = fs::open(path, false) else { return 0 };
+    let len = stat.size as usize;
+    let mut off = 0;
+    while off < len {
+        let end = (off + 4096).min(len);
+        let n = fs::read(fd, &mut buf[off..end]);
+        if n <= 0 {
+            break;
         }
-        if off != len || fs::read(fd, &mut [0u8; 1]) != 0 {
-            Err("incomplete read or package changed")
-        } else {
-            verify(buf)
-        }
-    };
-    if sys::munmap(addr as u64, mapped) != 0 { return Err("cannot release package buffer"); }
-    result
+        off += n as usize;
+    }
+    fs::close(fd);
+    if off == len { len } else { 0 }
 }
 
 fn apply(shell: &Shell, path: &[u8], out: &mut dyn Sink) -> i32 {
@@ -282,7 +248,6 @@ fn apply(shell: &Shell, path: &[u8], out: &mut dyn Sink) -> i32 {
     let rc = sys::update_apply_local(&absolute[..len]);
     let message: &[u8] = match rc {
         0 => b"update: applied; previous version saved\n",
-        sys::SVC_EPERM => b"update: missing update permission. Use Settings > Update.\n",
         -1 => b"update: requires a signed-in session and a writable installed NovusFS root\n",
         -2 => b"update: invalid manifest\n",
         -3 => b"update: package size or payload range invalid\n",
@@ -300,7 +265,7 @@ fn rollback(out: &mut dyn Sink, uuid: [u8; 8]) -> i32 {
     let message: &[u8] = match rc {
         0 => b"update: rolled back\n",
         -1 => b"update: rollback requires a signed-in session and a writable installed NovusFS root\n",
-        -6 => b"update: no backup or missing permission. Use Settings > Update.\n",
+        -6 => b"update: no rollback backup\n",
         -9 => b"update: backup belongs to a different update\n",
         _ => b"update: could not restore backup or refresh integrity\n",
     };
@@ -309,7 +274,7 @@ fn rollback(out: &mut dyn Sink, uuid: [u8; 8]) -> i32 {
 }
 
 pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    if cmd.argc <= 1 || cmd.argv[1..cmd.argc].contains(&b"--help".as_slice()) {
+    if cmd.argc <= 1 {
         puts_help(out);
         return 0;
     }
@@ -321,22 +286,22 @@ pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dy
     while i < cmd.argc {
         let a = cmd.argv[i];
         if a == b"--check" {
-            let dir = if i + 1 < cmd.argc && !cmd.argv[i + 1].starts_with(b"--") {
+            let dir = if i + 1 < cmd.argc { cmd.argv[i + 1] } else { b"/cdrom" };
+            if i + 1 < cmd.argc {
                 i += 1;
-                cmd.argv[i]
-            } else {
-                b"/media/cdrom0"
-            };
+            }
             status |= scan_dir(shell, dir, out);
         } else if a == b"--verify" && i + 1 < cmd.argc {
             i += 1;
-            let mut absolute = [0u8; super::PATH_MAX];
-            let len = shell.abs_path(cmd.argv[i], &mut absolute);
-            if cmd.argv[i].is_empty() || len == 0 || len >= absolute.len() - 1 {
-                out.write(b"update: invalid package path\n");
+            let mut buf = [0u8; 1 << 20];
+            let got = read_whole(to_str(cmd.argv[i]), &mut buf);
+            if got == 0 {
+                out.write(b"update: cannot read ");
+                out.write(cmd.argv[i]);
+                out.write(b"\n");
                 status = 1;
             } else {
-                match verify_file(to_str(&absolute[..len])) {
+                match verify(&mut buf[..got]) {
                     Ok(h) => {
                         out.write(b"VERIFIED ");
                         out.write(h.name().as_bytes());
@@ -374,42 +339,31 @@ pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dy
             status |= apply(shell, cmd.argv[i], out);
         } else if a == b"--pubkey" {
             out.write(b"update root pubkey: ");
-            if let Some(key) = update_pubkey() {
-                hex_out(out, &key);
-                if env!("NOVU_RELEASE_PUBKEY").is_empty() {
-                    out.write(b" (development only)");
-                }
-            } else {
-                out.write(b"invalid release key");
-                status = 1;
-            }
+            if let Some(key) = update_pubkey() { hex_out(out, &key); }
             out.write(b"\n");
         } else if a == b"--status" {
             let st = sys::update_status();
-            if st < 0 {
-                return service_error(out, st);
-            }
             out.write(b"service: ");
             out.write(svc_state_name(st).as_bytes());
             out.write(b" (");
-            put_u64(out, st as u64);
+            put_u64(out, if st < 0 { 0 } else { st as u64 });
             out.write(b")\n");
         } else if a == b"--svc-check" {
-            let rc = sys::update_check();
-            if rc < 0 {
-                return service_error(out, rc);
-            }
+            sys::update_check();
             out.write(b"check requested\n");
         } else if a == b"--list" {
             let mut infos = [sys::UpdateInfo::zeroed(); 16];
             let total = sys::update_list(&mut infos);
-            if total < 0 {
-                return service_error(out, total);
-            }
             out.write(b"updates: ");
-            put_u64(out, total as u64);
+            put_u64(out, if total < 0 { 0 } else { total as u64 });
             out.write(b"\n");
-            let shown = (total as usize).min(infos.len());
+            let shown = if total < 0 {
+                0
+            } else if total > 16 {
+                16
+            } else {
+                total as usize
+            };
             for k in 0..shown {
                 let info = infos[k];
                 let uuid = info.uuid;
@@ -434,10 +388,7 @@ pub fn cmd_update(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dy
         } else if a == b"--defer" && i + 1 < cmd.argc {
             i += 1;
             if let Some(u) = parse_uuid(cmd.argv[i]) {
-                let rc = sys::update_defer(u);
-                if rc < 0 {
-                    return service_error(out, rc);
-                }
+                sys::update_defer(u);
                 out.write(b"deferred\n");
             } else {
                 out.write(b"update: bad uuid\n");
@@ -524,17 +475,9 @@ fn hex_out(out: &mut dyn Sink, b: &[u8]) {
     }
 }
 
-fn service_error(out: &mut dyn Sink, rc: i64) -> i32 {
-    out.write(b"update: ");
-    out.write(sys::svc_error_name(rc).as_bytes());
-    out.write(b". Use Settings > Update.\n");
-    1
-}
-
-pub(super) fn puts_help(out: &mut dyn Sink) {
+fn puts_help(out: &mut dyn Sink) {
     out.write(b"usage: update [--check [dir]] [--verify <file>] [--apply <file>]\n");
     out.write(b"              [--status] [--svc-check] [--list] [--install <uuid>]\n");
     out.write(b"              [--defer <uuid>] [--rollback <uuid>] [--pubkey]\n");
     out.write(b"       update rollback\n");
-    out.write(b"Use Settings > Update for service actions requiring update permission.\n");
 }
