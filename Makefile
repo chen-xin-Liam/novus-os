@@ -250,6 +250,7 @@ kernel/sysapps.c \
        drivers/gpu/drm/gpu_intel.c \
        drivers/gpu/drm/gpu2d.c \
        drivers/gpu/drm/gfx3d.c \
+       drivers/gpu/drm/ncgl.c \
        drivers/gpu/drm/vidmem.c \
        drivers/gpu/drm/crtc.c \
        kernel/dwmsys.c \

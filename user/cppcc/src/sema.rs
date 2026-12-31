@@ -121,6 +121,19 @@ impl Analyzer {
         let _ = symbols.define(builtin_function("putchar", Type::int(), vec![Type::int()]));
         let _ = symbols.define(builtin_function("exit", Type::void(), vec![Type::int()]));
         let _ = symbols.define(builtin_function("abort", Type::void(), Vec::new()));
+        // NCOpenGL fixed-point call gateway: op, ctx, a, b, c, d -> long.
+        let _ = symbols.define(builtin_function(
+            "ncgl_call",
+            Type::new(BaseType::Long),
+            vec![
+                Type::int(),
+                Type::int(),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+            ],
+        ));
         Self {
             symbols,
             structs: HashMap::new(),
