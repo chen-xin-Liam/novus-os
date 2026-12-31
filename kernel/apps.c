@@ -63,6 +63,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_charmap
     {"charmap", k_app_charmap, &k_app_charmap_len},
 #endif
+#ifdef NOVUS_APP_fontview
+    {"fontview", k_app_fontview, &k_app_fontview_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
