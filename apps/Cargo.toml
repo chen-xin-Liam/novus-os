@@ -93,6 +93,9 @@ path = "src/bin/control.rs"
 name = "winver"
 path = "src/bin/winver.rs"
 [[bin]]
+name = "taskbar"
+path = "src/bin/taskbar.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
