@@ -197,6 +197,16 @@ static void bsod_draw(nd_surface_t *s, const bsod_snapshot_t *snap) {
     y += 18;
     bsod_label_hex(buf, "ERROR_CODE", snap->errcode);
     nd_text(s, 24, y, buf, BSOD_C_TEXT, 1u);
+    y += 22;
+  }
+  /* Keep the recovery hint static: no network, storage or IPC in a fault. */
+  if (y + 24 < footer_y && W >= 512) {
+    nd_text(s, 24, y, "After reboot: nsh > help bsod", BSOD_C_DIM, 1u);
+    y += 20;
+    if (y + 18 < footer_y && W >= 672) {
+      nd_text(s, 24, y, "https://github.com/chen-xin-Liam/novus-os#support",
+              BSOD_C_DIM, 1u);
+    }
   }
 
   nd_fill_rect(s, nd_rect(0, footer_y, W, 40), BSOD_C_BAR);

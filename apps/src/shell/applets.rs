@@ -1336,6 +1336,278 @@ fn sysinfo_port(shell: &Shell) -> u64 {
     }
 }
 
+/// Bounded snapshots also work in a pipeline or on a serial console without
+/// job control. Match tasks by PID, since the order can change between pages.
+pub fn cmd_top(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
+        super::cmds::help_print_topic(cmd.argv[0], out);
+        return 0;
+    }
+    let count = match &cmd.argv[1..cmd.argc] {
+        [] => Some(3),
+        [flag, value] if *flag == b"-n" => parse_i64(value),
+        _ => None,
+    };
+    let Some(count @ 1..=60) = count else {
+        puts(out, "usage: top [-n 1..60]\n");
+        return 2;
+    };
+    let port = sysinfo_port(shell);
+    // Match taskman's paged sysinfo limit. PROCESS_MAX only covers the
+    // separate process_list syscall, which can return fewer rows.
+    let mut previous = [(0u32, 0u32); 64];
+    let mut last_count = 0;
+    let mut last_tick = 0;
+    for sample in 0..count {
+        if sample > 0 && sys::sleep_ticks(100) < 0 {
+            puts(out, "top: sleep failed\n");
+            return 1;
+        }
+        let Some(stats) = sinfo::stats(port) else {
+            puts(out, "top: sysinfo unavailable\n");
+            return 1;
+        };
+        let elapsed = stats.uptime.saturating_sub(last_tick);
+        puts(out, "Free KiB: ");
+        put_dec(out, stats.free_kb);
+        puts(out, "  Tasks: ");
+        put_dec(out, stats.tasks as u64);
+        puts(out, "\nPID  CPU%  CPUticks  KiB  DiskKiB  RxKiB  TxKiB  Name\n");
+        let mut current = [(0u32, 0u32); 64];
+        let mut used = 0;
+        loop {
+            let Some(page) = sinfo::tasks2(port, used as u16) else {
+                puts(out, "top: task list unavailable\n");
+                return 1;
+            };
+            if page.n as usize > page.rec.len() || (page.n == 0 && used < page.total as usize) {
+                puts(out, "top: incomplete task list\n");
+                return 1;
+            }
+            for task in &page.rec[..page.n as usize] {
+                if used == current.len() {
+                    puts(out, "top: task list exceeds process limit\n");
+                    return 1;
+                }
+                put_dec(out, task.pid as u64);
+                puts(out, "  ");
+                let prior = previous[..last_count].iter().find(|old| old.0 == task.pid);
+                if let Some(old) = prior.filter(|_| elapsed > 0) {
+                    let ticks = task.cpu_ticks.wrapping_sub(old.1) as u64;
+                    put_dec(out, (ticks * 100 / elapsed).min(100));
+                } else {
+                    puts(out, "-");
+                }
+                for value in [task.cpu_ticks as u64, task.mem_pages as u64 * 4,
+                              task.disk_kb as u64, task.net_rx_kb as u64, task.net_tx_kb as u64] {
+                    puts(out, "  ");
+                    put_dec(out, value);
+                }
+                puts(out, "  ");
+                puts(out, task.name());
+                putc(out, b'\n');
+                current[used] = (task.pid, task.cpu_ticks);
+                used += 1;
+            }
+            if used >= page.total as usize { break; }
+        }
+        previous = current;
+        last_count = used;
+        last_tick = stats.uptime;
+    }
+    0
+}
+
+fn print_ipv4(out: &mut dyn Sink, ip: u32) {
+    for (index, octet) in ip.to_le_bytes().iter().enumerate() {
+        if index != 0 { putc(out, b'.'); }
+        put_dec(out, *octet as u64);
+    }
+}
+
+/// The same read-only adapter snapshot as netman. Do not start a probe.
+pub fn cmd_ifconfig(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
+        super::cmds::help_print_topic(cmd.argv[0], out);
+        return 0;
+    }
+    if cmd.argc != 1 {
+        puts(out, "usage: ifconfig (display only)\n");
+        return 2;
+    }
+    let Some(net) = sinfo::net(sysinfo_port(shell)) else {
+        puts(out, "ifconfig: sysinfo unavailable\n");
+        return 1;
+    };
+    if net.ndev == 0 {
+        puts(out, "ifconfig: no network adapter detected\n");
+        return 1;
+    }
+    puts(out, net.model());
+    puts(out, if net.link != 0 { " link up" } else { " link down" });
+    if net.speed_mbps != 0 {
+        putc(out, b' ');
+        put_dec(out, net.speed_mbps as u64);
+        puts(out, " Mbps");
+    }
+    puts(out, "\nIPv4 ");
+    print_ipv4(out, net.ip);
+    puts(out, "  mask ");
+    print_ipv4(out, net.mask);
+    puts(out, "  gateway ");
+    print_ipv4(out, net.gw);
+    puts(out, "\nRX packets ");
+    put_dec(out, net.rx_pkts);
+    puts(out, " errors ");
+    put_dec(out, net.rx_err);
+    puts(out, "\nTX packets ");
+    put_dec(out, net.tx_pkts);
+    puts(out, " errors ");
+    put_dec(out, net.tx_err);
+    putc(out, b'\n');
+    0
+}
+
+/// netman and nsh share one kernel ICMP operation. Only the configured
+/// gateway is supported, and an in-flight request must not be displaced.
+pub fn cmd_ping(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
+        super::cmds::help_print_topic(b"ping", out);
+        return 0;
+    }
+    if cmd.argc != 2 || cmd.argv[1] != b"gateway" {
+        puts(out, "usage: ping gateway\n");
+        return 2;
+    }
+    let port = sysinfo_port(shell);
+    let Some(net) = sinfo::net(port) else {
+        puts(out, "ping: sysinfo unavailable\n");
+        return 1;
+    };
+    if net.gw == 0 || net.ip == 0 || net.link == 0 {
+        puts(out, "ping: no active IPv4 gateway\n");
+        return 1;
+    }
+    if matches!(net.ping_state, sinfo::PING_ARP | sinfo::PING_SENT) {
+        puts(out, "ping: another request is in progress\n");
+        return 1;
+    }
+    if sinfo::ping(port, net.gw) != Some(0) {
+        puts(out, "ping: gateway request failed\n");
+        return 1;
+    }
+    for _ in 0..50 {
+        if sys::sleep_ticks(10) < 0 { break; }
+        let Some(now) = sinfo::net(port) else { break };
+        if now.gw != net.gw || now.ip != net.ip { break; }
+        match now.ping_state {
+            sinfo::PING_OK => {
+                puts(out, "gateway reply: ");
+                put_dec(out, now.rtt_ms as u64);
+                puts(out, " ms\n");
+                return 0;
+            }
+            sinfo::PING_ARP | sinfo::PING_SENT => continue,
+            sinfo::PING_TIMEOUT => {
+                puts(out, "ping: gateway timed out\n");
+                return 1;
+            }
+            _ => break,
+        }
+    }
+    puts(out, "ping: no result for the current gateway\n");
+    1
+}
+
+/// Shareable, allow-listed counters only. No logs, paths, task names,
+/// identity, adapter identifiers, addresses or environment variables.
+pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && cmd.argv[1] == b"--help" {
+        super::cmds::help_print_topic(cmd.argv[0], out);
+        return 0;
+    }
+    let report = cmd.argc == 2 && cmd.argv[1] == b"--report";
+    if cmd.argc != 1 && !report {
+        puts(out, "usage: health [--report]\n");
+        return 2;
+    }
+    let port = sysinfo_port(shell);
+    puts(out, concat!("Novus OS ", env!("NOVUS_VERSION"), "\n"));
+    let mut status = 0;
+    // Emit only fixed labels and aggregate numbers. Never include raw
+    // logs, account names, file paths, device serials or network addresses.
+    if report {
+        puts(out, "build=");
+        puts(out, option_env!("NOVUS_BUILD_ID").unwrap_or("local"));
+        puts(out, "\narchitecture=x86_64\nboot=UEFI\n");
+        match sinfo::display(port) {
+            Some(display) => {
+                puts(out, "display_count=");
+                put_dec(out, display.count as u64);
+                putc(out, b'\n');
+                for (i, output) in display.out.iter().take(display.count as usize).enumerate() {
+                    puts(out, "display_");
+                    put_dec(out, i as u64);
+                    putc(out, b'=');
+                    put_dec(out, output.width as u64);
+                    putc(out, b'x');
+                    put_dec(out, output.height as u64);
+                    putc(out, b'\n');
+                }
+            }
+            None => {
+                puts(out, "display=unavailable\n");
+                status = 1;
+            }
+        }
+    }
+    if let Some(stats) = sinfo::stats(port) {
+        for (label, value) in [("uptime_ticks", stats.uptime), ("tasks", stats.tasks as u64),
+            ("total_KiB", stats.total_kb), ("free_KiB", stats.free_kb),
+            ("ipc_dropped", stats.ipc_drop as u64)] {
+            puts(out, label);
+            putc(out, b'=');
+            put_dec(out, value);
+            putc(out, b'\n');
+        }
+        if stats.free_kb == 0 { status = 1; }
+    } else {
+        puts(out, "sysinfo=unavailable\n");
+        status = 1;
+    }
+    if let Some(space) = fs::space("/") {
+        puts(out, "root_free_bytes=");
+        put_dec(out, space.free);
+        putc(out, b'\n');
+        if space.free == 0 { status = 1; }
+    } else {
+        puts(out, "root_space=unavailable\n");
+        status = 1;
+    }
+    let network = sinfo::net(port);
+    if let Some(net) = network.as_ref().filter(|_| report) {
+        for (label, value) in [("adapters", net.ndev as u64), ("link_Mbps", net.speed_mbps as u64),
+            ("rx_packets", net.rx_pkts), ("tx_packets", net.tx_pkts),
+            ("rx_errors", net.rx_err), ("tx_errors", net.tx_err)] {
+            puts(out, label);
+            putc(out, b'=');
+            put_dec(out, value);
+            putc(out, b'\n');
+        }
+    }
+    match network {
+        None => {
+            puts(out, "network=unavailable\n");
+            status = 1;
+        }
+        Some(net) if net.ndev == 0 => puts(out, "network=no_adapter\n"),
+        Some(net) if net.link == 0 => puts(out, "network=link_down\n"),
+        Some(net) if net.ip == 0 => puts(out, "network=no_ipv4\n"),
+        Some(_) => puts(out, "network=ipv4_configured\n"),
+    }
+    status
+}
+
 /// `uptime`
 pub fn cmd_uptime(shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let port = sysinfo_port(shell);
@@ -1442,38 +1714,42 @@ pub fn cmd_kill(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
     }
 }
 
-/// `reboot`
-pub fn cmd_reboot(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
-    let _ = sys::reboot();
+fn power_request(cmd: &Cmd, out: &mut dyn Sink, reboot: bool) -> i32 {
+    let rc = if reboot { sys::reboot() } else { sys::power_off() };
+    if rc < 0 {
+        name_err(out, to_str(cmd.argv[0]), b"power request", sys::svc_error_name(rc));
+        return 1;
+    }
     0
 }
 
-/// `poweroff`
-pub fn cmd_poweroff(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &mut dyn Sink) -> i32 {
-    let _ = sys::power_off();
-    0
+fn power_usage(cmd: &Cmd, out: &mut dyn Sink) -> i32 {
+    super::cmds::help_print_topic(cmd.argv[0], out);
+    if cmd.argc == 2 && cmd.argv[1] == b"--help" { 0 } else { 2 }
 }
 
-/// `shutdown [-h|-P|-r] [now]` - alias for `poweroff`, with `-r` selecting reboot.
+pub fn cmd_reboot(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 1 { return power_usage(cmd, out); }
+    power_request(cmd, out, true)
+}
+
+pub fn cmd_poweroff(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc != 1 { return power_usage(cmd, out); }
+    power_request(cmd, out, false)
+}
+
 pub fn cmd_shutdown(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    let mut reboot = false;
-    for k in 1..cmd.argc {
-        let a = cmd.argv[k];
-        match a {
-            b"-r" | b"--reboot" => reboot = true,
-            b"-h" | b"-P" | b"--poweroff" | b"now" => {}
-            _ => {
-                puts(out, "usage: shutdown [-h|-P|-r] [now]\n");
-                return 1;
-            }
+    let mut reboot = None;
+    let mut now = false;
+    for &arg in &cmd.argv[1..cmd.argc] {
+        match arg {
+            b"-r" | b"--reboot" if reboot.is_none() => reboot = Some(true),
+            b"-h" | b"-P" | b"--poweroff" if reboot.is_none() => reboot = Some(false),
+            b"now" if !now => now = true,
+            _ => return power_usage(cmd, out),
         }
     }
-    if reboot {
-        let _ = sys::reboot();
-    } else {
-        let _ = sys::power_off();
-    }
-    0
+    power_request(cmd, out, reboot.unwrap_or(false))
 }
 
 /// `yes [STRING...]` - repeat the string until interrupted. The shell has no
