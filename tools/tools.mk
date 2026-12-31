@@ -535,6 +535,20 @@ iso: $(ISO_IMG) $(RELEASE_ISO)
 $(RELEASE_ISO): $(ISO_IMG)
 	cp $< $@
 
+# Server edition ISO: the same layout as the live ISO, built from the
+# text-only kernel (`make server`). It carries the text installer over the
+# serial console, so the medium can also install to a disk.
+SERVER_ISO := out/novus-server.iso
+
+$(SERVER_ISO): $(MKISO) $(ESP_IMG) out/NOVUS.EFI $(NOVUS_IMG) $(ESP_TPL) | out
+	$(MKISO) $@ $(ESP_IMG) NOVUS_SERVER \
+	--file EFI/BOOT/BOOTX64.EFI out/NOVUS.EFI \
+	--file SYSTEM.IMG $(NOVUS_IMG) \
+	--file ESP.IMG $(ESP_TPL)
+
+server-iso: $(SERVER_ISO)
+	@echo "server-iso: $(SERVER_ISO) ($(shell wc -c < $(SERVER_ISO) 2>/dev/null || echo 0) bytes)"
+
 # The ISO holds the ESP twice, for two readers: embedded as the El Torito
 # boot image, which is what boots it, and published as a directory tree,
 # which is what makes it an image you can open - the boot file sits at
