@@ -76,6 +76,58 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_browser
     {"browser", k_app_browser, &k_app_browser_len},
 #endif
+    /* 应用套件（每行一个 commit）：新条目一律追加在表尾。 */
+#ifdef NOVUS_APP_calc
+    {"calc", k_app_calc, &k_app_calc_len},
+#endif
+#ifdef NOVUS_APP_notepad
+    {"notepad", k_app_notepad, &k_app_notepad_len},
+#endif
+#ifdef NOVUS_APP_paint
+    {"paint", k_app_paint, &k_app_paint_len},
+#endif
+#ifdef NOVUS_APP_charmap
+    {"charmap", k_app_charmap, &k_app_charmap_len},
+#endif
+#ifdef NOVUS_APP_fontview
+    {"fontview", k_app_fontview, &k_app_fontview_len},
+#endif
+#ifdef NOVUS_APP_clock
+    {"clock", k_app_clock, &k_app_clock_len},
+#endif
+#ifdef NOVUS_APP_perfmon
+    {"perfmon", k_app_perfmon, &k_app_perfmon_len},
+#endif
+#ifdef NOVUS_APP_eventvwr
+    {"eventvwr", k_app_eventvwr, &k_app_eventvwr_len},
+#endif
+#ifdef NOVUS_APP_resmon
+    {"resmon", k_app_resmon, &k_app_resmon_len},
+#endif
+#ifdef NOVUS_APP_services
+    {"services", k_app_services, &k_app_services_len},
+#endif
+#ifdef NOVUS_APP_regedit
+    {"regedit", k_app_regedit, &k_app_regedit_len},
+#endif
+#ifdef NOVUS_APP_diskmgmt
+    {"diskmgmt", k_app_diskmgmt, &k_app_diskmgmt_len},
+#endif
+#ifdef NOVUS_APP_cleandisk
+    {"cleandisk", k_app_cleandisk, &k_app_cleandisk_len},
+#endif
+#ifdef NOVUS_APP_cmd
+    {"cmd", k_app_cmd, &k_app_cmd_len},
+#endif
+#ifdef NOVUS_APP_control
+    {"control", k_app_control, &k_app_control_len},
+#endif
+#ifdef NOVUS_APP_winver
+    {"winver", k_app_winver, &k_app_winver_len},
+#endif
+#ifdef NOVUS_APP_taskbar
+    {"taskbar", k_app_taskbar, &k_app_taskbar_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
