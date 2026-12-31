@@ -1,5 +1,12 @@
 # Changes
 
+## ARM64：桌面版与服务器版 UEFI 应用
+
+- 新增 `arch/arm64/port/` 共享平台层（UEFI 控制台/GOP/键盘指针/固件时间/ResetSystem/通用定时器 uptime）、帧缓冲绘制与自研 5×7 字模、桌面终端与服务器控制台共用命令引擎，以及 Desktop / Server 两个可引导 PE32+/ARM64 UEFI 前端。
+- Desktop 版提供 GOP 图形桌面（壁纸、顶栏时钟、桌面图标、Dock、可拖动窗口、About/Terminal/Settings/System、主题与强调色、电源确认、鼠标指针与 F1–F4 快捷键），无 GOP 时回退文本 shell；Server 版为无头文本/串口应用，内置 `novusd/watchdog/netd/httpd` 服务监督与管理 shell。
+- 新增 `NOVUS-ARM64-DESKTOP.EFI` / `NOVUS-ARM64-SERVER.EFI` 及对应 `*-SMOKE.EFI`，`scripts/arm64-portability.sh` 构建并以 `check_arm64_image.py --contains` 校验；`scripts/port-iso.sh` 生成 `out/novus-arm64.iso` 与 `out/novus-arm64-server.iso`；`scripts/arm64-port-selftest.sh` 提供 170 checks 宿主机回归并登记 `ci_host.py`；`arm64-boot-test.sh` 覆盖 bring-up + Desktop/Server smoke 三次 AAVMF 引导。
+- 文档更新 `docs/ARM64 移植说明.md` 与 `arch/arm64/README.md`，明确边界：ARM64 内核核心、内核驱动与 Rust 应用仍未移植，两个 ISO 是 UEFI 应用镜像而非完整内核安装盘。
+
 ## 首發準備（0.0.2 開發版）
 
 - `make release-candidate` 封裝本機候選，`make acceptance-report` 匯出逐項狀態，`make acceptance-gate` 另在仍有阻塞時回傳失敗。詳見[首發驗收報告](docs/首次正式发行验收报告.md)。

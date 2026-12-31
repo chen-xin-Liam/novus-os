@@ -465,6 +465,9 @@ OPTIONAL_SHELL = (
     # grep、env 的输出与退出码。
     "shell-exec-selftest.sh",
     "launcher-shortcut-selftest.sh",
+    # ARM64 port shared layers (Desktop terminal + Server console command
+    # engine, framebuffer drawing and 5x7 text) run natively on the host.
+    "arm64-port-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

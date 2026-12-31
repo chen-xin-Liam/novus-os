@@ -17,6 +17,7 @@ from pathlib import Path
 SECTOR = 2048
 MAGICS = {
     "arm64": ("BOOTAA64.EFI", b"MZ"),
+    "arm64-server": ("BOOTAA64.EFI", b"MZ"),
     "riscv64": ("BOOTRV64.ELF", b"\x7fELF"),
     "loongarch": ("BOOTLOONGARCH64.EFI", b"MZ"),
 }

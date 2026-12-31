@@ -60,6 +60,36 @@ static inline UINT64 arm64_read_id_aa64pfr0_el1(void) {
   return v;
 }
 
+/* Generic timer counters. CNTVCT_EL0 is the virtual counter used for
+ * monotonic time; CNTFRQ_EL0 reports its frequency in Hz. */
+static inline UINT64 arm64_read_cntfrq_el0(void) {
+  UINT64 v;
+  __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(v));
+  return v;
+}
+
+static inline UINT64 arm64_read_cntvct_el0(void) {
+  UINT64 v;
+  __asm__ volatile("isb\n\tmrs %0, CNTVCT_EL0" : "=r"(v));
+  return v;
+}
+
+static inline UINT64 arm64_read_cntpct_el0(void) {
+  UINT64 v;
+  __asm__ volatile("isb\n\tmrs %0, CNTPCT_EL0" : "=r"(v));
+  return v;
+}
+
+static inline VOID arm64_install_vectors(const VOID *table) {
+  __asm__ volatile("msr VBAR_EL1, %0\n\tisb" : : "r"(table) : "memory");
+}
+
+static inline UINT64 arm64_read_vbar_el1(void) {
+  UINT64 v;
+  __asm__ volatile("mrs %0, VBAR_EL1" : "=r"(v));
+  return v;
+}
+
 /* Collect the registers that decide whether this core can run the kernel. */
 static inline void arm64_cpu_info(arm64_cpu_info_t *out) {
   if (out == 0) {
