@@ -571,7 +571,7 @@ fn cmd_xxx(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 
 ## 9. 代码风格与提交规范
 
-仓库目前没有统一的 `clang-format`、`rustfmt.toml`、`.editorconfig`、CI、CODEOWNERS 或 issue/PR 模板。因此：
+仓库提供 `.clang-format`、`.github/` 下的 Issue/PR 模板与 precheck/CI 工作流（见 [预检查工作流](docs/预检查工作流.md)）；仍没有 `rustfmt.toml`、`.editorconfig` 与 `CODEOWNERS`。因此：
 
 - 遵循所在文件的既有风格和命名；不要为个人偏好做大规模无关注释/格式化改动。
 - C 与主机工具代码不引入新的 `-Wall -Wextra` 警告；自检脚本按 `-Werror` 要求处理。
