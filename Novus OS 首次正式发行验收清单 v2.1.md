@@ -32,7 +32,7 @@
 >
 > 未勾选项不是“已知失败”，而是尚未取得可复核证据；干净构建仍有 154 条 warning，因此构建零告警类条目未勾选。
 
-> **本轮确认（2026-12-16）**：1.4 版本一致性 4 项已收口，证据 EV-20261216-01～04。版本唯一真源为根目录 `VERSION`（`NOVUS_VERSION=1.6.0`、`NOVUS_VERSION_NAME=V1.6-FinalSpec`）；`make check-version` 17/17 通过，`make iso` / `make disk-img` 产出带版本号镜像，镜像内 `/etc/os-release` 可读，构建时间/主机/提交写入 `out/RELEASE`。
+> **本轮确认（2026-12-16）**：1.4 版本一致性 4 项已收口，证据 EV-20261216-01～04。版本唯一真源为根目录 `VERSION`（当时为 `NOVUS_VERSION=1.6.0`；2026-12-30 起统一为 `0.0.1`，因项目尚未发布首个 tag）；`make check-version` 17/17 通过，`make iso` / `make disk-img` 产出带版本号镜像，镜像内 `/etc/os-release` 可读，构建时间/主机/提交写入 `out/RELEASE`。
 
 > **本轮确认（2026-12-16）**：2.1 服务调用与传输体系 9 项已收口，证据 EV-20261216-05～08。`make check-svc` 17/17 通过；`scripts/svc-abi-selftest.sh` 跑完 2061 项断言、1000 线程 × 10 次调用（资源槽全部归还）与 100 万组随机参数；`make -j4 all` 成功，`make smoke` 桌面 4.26s 绘制且串口输出 `[SVC] ... (0x47 registered numbers)`，即 71 个操作号在运行时已登记。
 
@@ -201,9 +201,9 @@
 
 * [x] 0028｜内核版本号、发行版版本号、桌面 Shell 版本、安装器版本全部一致（证据 EV-20261216-01（VERSION、kernel/version.h、out/ci/version-consistency.json））
 
-* [x] 0029｜版本号出现在：开机日志、设置\-关于、\-\-version 输出、镜像文件名、/etc/os\-release（证据 EV-20261216-02（out/os-release、out/novus-live-1.6.0.iso、out/ci/version-consistency.json））
+* [x] 0029｜版本号出现在：开机日志、设置\-关于、\-\-version 输出、镜像文件名、/etc/os\-release（证据 EV-20261216-02；2026-12-30 版本统一为 0.0.1 后重新生成：out/os-release 的 VERSION_ID=0.0.1、镜像名 out/novus-live-0.0.1.iso、out/ci/version-consistency.json 17/17 通过）
 
-* [x] 0030｜Git Tag 与发行版本号严格对应（证据 EV-20261216-03（git tag v1.6.0、out/RELEASE））
+* [x] 0030｜Git Tag 与发行版本号严格对应（EV-20261230-01：`v0.0.1` 已打标注标签并推送至 origin；`scripts/check_version_consistency.py` 的 0030 门禁在 0.0.1 上匹配 `v0.0.1` 通过、在 0.0.2 上报告 `no tag v0.0.2 yet (unreleased)` 通过，并会在存在更高版本 tag 时失败）
 
 * [x] 0031｜构建时间戳、构建主机信息写入发行元数据（证据 EV-20261216-04（out/RELEASE））
 
@@ -5144,7 +5144,7 @@ Realtek 系列（消费级主板最常见）
 
 # 十七、开源合规
 
-* [x] 2089｜自研源码全部推送至对应 Tag（EV-20261227-06：git tag v1.6.0 存在且与 VERSION 的 NOVUS_VERSION=1.6.0 一致；make check-version 校验版本唯一真源（EV-20261216-03））
+* [ ] 2089｜自研源码全部推送至对应 Tag（部分完成：`v0.0.1` 已推送；但尚未发布 GitHub Release 与源码归档，且当前 main 已推进到 0.0.2，两者都不在 0.0.1 标签内）
 
 * [ ] 2090｜修改过的开源组件源码按协议公开
 
@@ -5168,7 +5168,7 @@ Realtek 系列（消费级主板最常见）
 
 ### 22\.A\.1 用户文档
 
-* [x] 2098｜系统简介（定位、适用场景、版本说明）（EV-20261227-01：README.md 开篇给出定位（自研 x86_64 UEFI 桌面系统、全栈自研、GPLv2）与当前基线 V1.6-FinalSpec；docs/安装指南.md 给出适用版本与适用范围）
+* [x] 2098｜系统简介（定位、适用场景、版本说明）（EV-20261227-01：README.md 开篇给出定位（自研 x86_64 UEFI 桌面系统、全栈自研、GPLv2）与当前版本 0.0.1（V0.0.1，尚未发布首个 tag）；docs/安装指南.md 给出适用版本与适用范围）
 
 * [x] 2099｜系统要求（最低配置、推荐配置）（EV-20261227-01：docs/安装指南.md:12 「系统要求」表列出固件/内存/处理器/存储/显示/启动方式的最低与推荐值；README.md 同步「最低 2 GiB，推荐 4–8 GiB」）
 

@@ -24,7 +24,7 @@
 #define CONFIG_NOVUS_A_CORE_DISABLE 0
 #endif
 
-#define MIN_USABLE_BYTES 0x80000000ULL /* 2 GiB, Novus OS spec 1.2 */
+#define MIN_PHYSICAL_BYTES 0x80000000ULL /* 2 GiB, Novus OS spec 1.2 */
 #define MMAP_RETRIES     8
 #define RAM_TOP_ALIGN    0x200000ULL   /* ram_top rounds up to 2 MiB */
 #define PM_TIMER_PORT    0x608u
@@ -723,7 +723,10 @@ static void boot_output(const CHAR16 *s) {
 }
 
 void boot_puts(CHAR16 *s) {
-  if (CONFIG_NOVUS_LOG_DEBUG) boot_output(s);
+  /* A server build has no graphical console at all: the text menu and the
+   * text installer are the only interface, so they print to COM1 even
+   * though the build is not a debug one. */
+  if (CONFIG_NOVUS_LOG_DEBUG || CONFIG_NOVUS_SERVER) boot_output(s);
 }
 
 void boot_put_hex(UINT64 v) {
@@ -1046,6 +1049,7 @@ static EFI_STATUS boot_check_memory(EFI_BOOT_SERVICES *bs) {
   UINTN entry_count;
   UINTN i;
   UINT64 usable = 0;
+  UINT64 physical = 0;
   UINT64 ram_top = 0;
 
   status = boot_get_memory_map(bs, &mmap, &map_size, &map_key, &desc_size);
@@ -1061,10 +1065,24 @@ static EFI_STATUS boot_check_memory(EFI_BOOT_SERVICES *bs) {
     if (d->Type == EfiConventionalMemory) {
       usable += d->Pages * 4096ULL;
     }
+    /* The memory the machine actually has: the top of the described RAM,
+     * firmware reservations included. EfiReservedMemoryType (0) is left out
+     * because firmware also uses it for pure address-space reservations -
+     * the 64-bit PCI window on q35 is a 12 GiB "reserved" range that is not
+     * RAM at all - and MMIO is address space by definition. What remains is
+     * the loader/boot/runtime/ACPI/conventional RAM the firmware described. */
+    if (d->Type >= EfiLoaderCode && d->Type <= EfiACPIMemoryNVS &&
+        end > physical) {
+      physical = end;
+    }
     if (end > ram_top) {
       ram_top = end;
     }
   }
+  /* Round to the same 2 MiB boundary as ram_top: the last RAM descriptor
+   * stops a little short of the real end of memory (a 2 GiB machine reports
+   * its last RAM page just under 2 GiB). */
+  physical = (physical + RAM_TOP_ALIGN - 1) & ~(RAM_TOP_ALIGN - 1);
   /* Top of the described RAM, rounded up to a 2 MiB boundary. */
   ram_top = (ram_top + RAM_TOP_ALIGN - 1) & ~(RAM_TOP_ALIGN - 1);
 
@@ -1075,6 +1093,9 @@ static EFI_STATUS boot_check_memory(EFI_BOOT_SERVICES *bs) {
     boot_puts(L"[CHECK] Memory map entries: ");
     boot_put_dec(entry_count);
     boot_puts(L"\r\n");
+    boot_puts(L"[CHECK] Physical memory: ");
+    boot_put_dec(physical >> 20);
+    boot_puts(L" MiB\r\n");
     boot_puts(L"[CHECK] Usable memory: ");
     boot_put_dec(usable >> 20);
     boot_puts(L" MiB\r\n");
@@ -1083,11 +1104,15 @@ static EFI_STATUS boot_check_memory(EFI_BOOT_SERVICES *bs) {
     boot_puts(L"\r\n");
   }
 
-  if (usable < MIN_USABLE_BYTES) {
+  /* The 2 GiB floor is a statement about the machine, not about what the
+   * firmware left over: hardware and firmware reserve parts of RAM (ACPI
+   * tables, the SMRAM window, a framebuffer hole), so a 2 GiB machine
+   * reports a little under 2 GiB usable and used to be refused. */
+  if (physical < MIN_PHYSICAL_BYTES) {
     if (CONFIG_NOVUS_A_CORE_DISABLE) {
-      boot_output(L"[FATAL] Usable memory below 2GiB. Boot refused.\r\n");
+      boot_output(L"[FATAL] Physical memory below 2GiB. Boot refused.\r\n");
     } else {
-      boot_output(L"[FATAL] Usable memory below 2GiB minimum (Novus OS spec 1.2). "
+      boot_output(L"[FATAL] Physical memory below 2GiB minimum (Novus OS spec 1.2). "
                 L"Boot refused.\r\n");
     }
     shared_mem_get()->selfcheck_status = SHM_STATUS_FAIL;
@@ -1112,7 +1137,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   /* Silent by default. Holding Shift brings back the text menu, boot
    * animation and kernel boot menu; otherwise the firmware logo stays on
    * the panel until the first desktop frame. */
+#if CONFIG_NOVUS_SERVER
+  /* The server edition is text-only: its menu is the serial console, and
+   * there is no splash for it to disturb. */
+  g_boot_ui_visible = 1;
+#else
   g_boot_ui_visible = boot_shift_held(SystemTable) ? 1 : 0;
+#endif
   if (!g_boot_ui_visible) {
     boot_quiet(1);
   }
@@ -1122,11 +1153,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   shared_mem_bootstage_init(CONFIG_NOVUS_A_CORE_DISABLE ? 0 : 1);
   boot_timeline("efi_main start");
 
+#if CONFIG_NOVUS_DISPLAY
   /* The one picture worth keeping from the firmware: its own boot logo,
    * which is on the scanout right now and which the ClearScreen below is
    * about to erase. Capture it first, then draw our own screen around it -
    * the owner of the machine sees the vendor mark they already recognise,
-   * from the first frame of the boot, on any hardware. */
+   * from the first frame of the boot, on any hardware. The server edition
+   * never touches the scanout, so it skips the capture entirely and its
+   * boot log stays pure text on the serial console. */
   if (nd_oem_logo_capture(SystemTable)) {
     boot_puts(L"[BOOT] firmware boot logo captured: ");
     boot_put_dec((UINT64)nd_oem_logo_width());
@@ -1138,6 +1172,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     boot_put_ascii((const CHAR8 *)nd_oem_logo_reason(), 96);
     boot_puts(L"; the splash draws its own mark\r\n");
   }
+#endif
 
   boot_timeline("shared memory init");
 

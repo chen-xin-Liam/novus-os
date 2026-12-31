@@ -109,6 +109,9 @@ typedef struct node {
 
 static node_t  nodes[MAX_NODES];
 static uint32_t nnodes;
+/* Default fallback path from the UEFI specification; --boot-file overrides it
+ * for the ARM64 (BOOTAA64.EFI) and RISC-V (BOOTRV64.ELF) port ISOs. */
+static const char *boot_name = "BOOTX64.EFI";
 
 static void die(const char *msg) {
   fprintf(stderr, "mkiso: %s\n", msg);
@@ -229,6 +232,75 @@ static node_t *add_child(node_t *dir, const char *pname, const char *jsrc,
 
 /* "EFI/BOOT/BOOTX64.EFI" -> two directories and a file. Only the primary
  * descriptor gets the ";1" version suffix; Joliet keeps the real name. */
+/* Is this a legal ISO 9660 level 1 name (8.3, uppercase letters, digits and
+ * underscore)? The primary tree can hold nothing else. */
+static int make_83(const char *name, uint8_t *out) {
+  const char *dot = strrchr(name, '.');
+  size_t blen = (dot != NULL) ? (size_t)(dot - name) : strlen(name);
+  size_t elen = (dot != NULL) ? strlen(dot + 1) : 0;
+  size_t i;
+
+  memset(out, ' ', 11);
+  if (blen == 0u || blen > 8u || elen > 3u) {
+    return -1;
+  }
+  for (i = 0; i < blen; i++) {
+    char c = name[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+      return -1;
+    }
+    out[i] = (uint8_t)c;
+  }
+  for (i = 0; i < elen; i++) {
+    char c = dot[i + 1];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+      return -1;
+    }
+    out[8u + i] = (uint8_t)c;
+  }
+  return 0;
+}
+
+/* ISO 9660 level 1 (the primary descriptor) allows an 8.3 name only, and the
+ * UEFI fallback name for LoongArch - BOOTLOONGARCH64.EFI - is thirteen
+ * characters in the base. The primary tree therefore gets a generated alias
+ * ("BOOTLO~1.EFI") and Joliet keeps the real name, which is the tree UEFI
+ * firmware reads long names from. */
+static void primary_alias(const char *name, char *out, size_t cap) {
+  char   base[9];
+  char   ext[4];
+  const char *dot = strrchr(name, '.');
+  size_t blen = (dot != NULL) ? (size_t)(dot - name) : strlen(name);
+  size_t elen = (dot != NULL) ? strlen(dot + 1) : 0;
+  size_t n = 0;
+  size_t i;
+
+  memset(base, 0, sizeof(base));
+  memset(ext, 0, sizeof(ext));
+  for (i = 0; i < blen && n < 6u; i++) {
+    char c = name[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          (c >= '0' && c <= '9') || c == '_')) {
+      continue;
+    }
+    base[n++] = (char)((c >= 'a' && c <= 'z') ? c - 'a' + 'A' : c);
+  }
+  if (n == 0u) {
+    base[n++] = 'X';
+  }
+  base[n++] = '~';
+  base[n++] = '1';
+  for (i = 0; i < elen && i < 3u; i++) {
+    char c = dot[i + 1];
+    ext[i] = (char)((c >= 'a' && c <= 'z') ? c - 'a' + 'A' : c);
+  }
+  if (elen == 0u) {
+    snprintf(out, cap, "%s", base);
+  } else {
+    snprintf(out, cap, "%s.%s", base, ext);
+  }
+}
+
 static void add_file(const char *iso_path, const char *host) {
   node_t     *dir = &nodes[0];
   const char *p = iso_path;
@@ -258,6 +330,16 @@ static void add_file(const char *iso_path, const char *host) {
       memcpy(fname, comp, len);
       fname[len] = ';';
       fname[len + 1u] = '1';
+      {
+        uint8_t probe[11];
+
+        if (make_83(comp, probe) != 0) {
+          char alias[MAX_NAME];
+
+          primary_alias(comp, alias, sizeof(alias));
+          snprintf(fname, sizeof(fname), "%s;1", alias);
+        }
+      }
       fname[len + 2u] = '\0';
       f = add_child(dir, fname, comp, 0);
       f->host = host;
@@ -1001,12 +1083,63 @@ static void verify_image(uint32_t catalog_lba, uint32_t boot_lba,
         (flags & 0x02u) == 0u) {
       die("the ISO has no /EFI/BOOT directory");
     }
-    if (!dir_find(sector(lba), "BOOTX64.EFI;1", &lba, &size, &flags) ||
-        (flags & 0x02u) != 0u) {
-      die("the ISO has no /EFI/BOOT/BOOTX64.EFI");
-    }
-    if (size == 0u || sector(lba)[0] != 'M' || sector(lba)[1] != 'Z') {
-      die("/EFI/BOOT/BOOTX64.EFI is not a PE image");
+    {
+      char           boot_spec[MAX_NAME + 8u];
+      const uint8_t *head;
+      uint8_t        probe[11];
+
+      /* Primary descriptor: the 8.3 spelling (the real name when it fits,
+       * otherwise the generated alias). */
+      if (make_83(boot_name, probe) == 0) {
+        snprintf(boot_spec, sizeof(boot_spec), "%s;1", boot_name);
+      } else {
+        char alias[MAX_NAME];
+
+        primary_alias(boot_name, alias, sizeof(alias));
+        snprintf(boot_spec, sizeof(boot_spec), "%s;1", alias);
+      }
+      if (!dir_find(sector(lba), boot_spec, &lba, &size, &flags) ||
+          (flags & 0x02u) != 0u) {
+        fprintf(stderr, "mkiso: the ISO has no /EFI/BOOT/%s\n", boot_spec);
+        die("the ISO boot file is missing");
+      }
+      head = sector(lba);
+      if (size == 0u ||
+          !((head[0] == 'M' && head[1] == 'Z') ||
+            (head[0] == 0x7Fu && head[1] == 'E' && head[2] == 'L' &&
+             head[3] == 'F'))) {
+        fprintf(stderr, "mkiso: /EFI/BOOT/%s is neither PE nor ELF\n", boot_spec);
+        die("the ISO boot file has an unknown image format");
+      }
+
+      /* Joliet tree: the real UEFI fallback name, which is what firmware
+       * looks for when the name is longer than 8.3. Walk EFI -> BOOT with
+       * UCS-2 names (Joliet carries no ";1" suffix). */
+      {
+        uint8_t        jn[MAX_NAME];
+        uint32_t       jl;
+        const char    *comps[2] = {"EFI", "BOOT"};
+        uint32_t       dir_lba = JOLIET_ROOT_LBA;
+        uint32_t       c;
+
+        for (c = 0; c < 2u; c++) {
+          uint32_t child = 0;
+
+          jl = joliet_lookup_name(comps[c], jn);
+          if (!dir_find_bytes(sector(dir_lba), jn, jl, &child, &size, &flags) ||
+              (flags & 0x02u) == 0u) {
+            fprintf(stderr, "mkiso: Joliet tree is missing /%s\n", comps[c]);
+            die("the Joliet root tree is incomplete");
+          }
+          dir_lba = child;
+        }
+        jl = joliet_lookup_name(boot_name, jn);
+        if (!dir_find_bytes(sector(dir_lba), jn, jl, &lba, &size, &flags) ||
+            (flags & 0x02u) != 0u) {
+          fprintf(stderr, "mkiso: Joliet /EFI/BOOT is missing %s\n", boot_name);
+          die("the Joliet root tree is incomplete");
+        }
+      }
     }
   }
 
@@ -1069,7 +1202,7 @@ int main(int argc, char **argv) {
 
   if (argc < 3) {
     fprintf(stderr, "usage: mkiso <out.iso> <esp.img> [volume-id] "
-                    "[--file <iso-path> <host-path>]...\n");
+                    "[--boot-file <8.3-name>] [--file <iso-path> <host-path>]...\n");
     return 2;
   }
   memset(nodes, 0, sizeof(nodes));
@@ -1090,6 +1223,44 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--file") == 0 && i + 2 < argc) {
       add_file(argv[i + 1], argv[i + 2]);
       i += 2;
+    } else if (strcmp(argv[i], "--boot-file") == 0 && i + 1 < argc) {
+      const char *name = argv[i + 1];
+      size_t      len  = strlen(name);
+      uint32_t    k;
+
+      {
+        uint32_t dot = 0u;
+        uint32_t dots = 0u;
+
+        if (len == 0u || len > 64u) {
+          fprintf(stderr, "mkiso: invalid boot file name '%s'\n", name);
+          return 2;
+        }
+        for (k = 0; k < len; k++) {
+          char c = name[k];
+          if (c == '/') {
+            fprintf(stderr, "mkiso: boot file name must not contain '/'\n");
+            return 2;
+          }
+          if (c == '.') {
+            dot = k;
+            dots++;
+          }
+        }
+        /* Either a legal 8.3 name or a long name that only Joliet can carry
+         * (BOOTLOONGARCH64.EFI): the latter must still have one extension. */
+        if (dots > 1u || (dots == 1u && (dot == 0u || len - dot - 1u > 3u)) ||
+            dots == 0u) {
+          if (dots == 1u && dot > 0u && len - dot - 1u <= 3u) {
+            /* long base, short extension: fine */
+          } else {
+            fprintf(stderr, "mkiso: boot file name must have a short extension '%s'\n", name);
+            return 2;
+          }
+        }
+      }
+      boot_name = name;
+      i += 1;
     } else {
       fprintf(stderr, "mkiso: unexpected argument '%s'\n", argv[i]);
       return 2;

@@ -54,6 +54,36 @@
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
+# Target architecture: x86_64 (default), arm64 and riscv64 (ports in progress).
+#   make                       -> x86_64 out/NOVUS.EFI
+#   make ARCH=arm64            -> ARM64 UEFI image + ELF under build/arm64/
+#   make ARCH=riscv64          -> RISCV64 ELF under build/riscv64/
+#   make arm64-efi / riscv64   -> port builds regardless of ARCH
+#   make check-portability     -> AArch64 portability gate only
+#   make check-riscv64         -> RISCV64 portability gate only
+#   make arm64-iso             -> out/novus-arm64.iso (UEFI El Torito)
+#   make riscv64-iso           -> out/novus-riscv64.iso (ELF payload)
+#   make ARCH=loongarch        -> LoongArch (LA64) ELF + exception table
+#   make loongarch-iso         -> out/novus-loongarch.iso (PE32+ payload)
+#   make arm64-boot            -> boot the ARM64 image under EDK2 in QEMU
+#   make loongarch-boot        -> boot the LoongArch image under EDK2 in QEMU
+ARCH ?= x86_64
+ifeq ($(filter $(ARCH),x86_64 arm64 riscv64 loongarch),)
+$(error unsupported ARCH=$(ARCH); expected x86_64, arm64, riscv64 or loongarch)
+endif
+
+# Server edition: an image with no graphics stack at all (NovusDisplay, GUI,
+# Novus-WM, DWM and Win32 are compiled out), text-only boot on the serial
+# console, and the text installer available over serial.
+#   make server        -> out/novus-server.iso
+SERVER ?= 0
+ifeq ($(SERVER),1)
+  ENABLE_graphics := 0
+  ENABLE_wm := 0
+  ENABLE_win32 := 0
+  ENABLE_novusd := 0
+endif
+
 # Cross toolchain prefix; override on the command line with CROSS=<prefix>.
 CROSS ?= x86_64-w64-mingw32-
 CC := $(CROSS)gcc
@@ -61,14 +91,20 @@ CXX := $(CROSS)g++
 OBJCOPY := $(CROSS)objcopy
 WINDRES := $(CROSS)windres
 
-# Fail early with a clear message when the cross compiler is missing.
+# Fail early with a clear message when the x86_64 cross compiler is missing.
+# The ARCH=arm64 / riscv64 / loongarch ports use clang/lld directly and never
+# need mingw-w64.
+ifeq ($(ARCH),x86_64)
 ifeq ($(shell command -v $(CC) 2>/dev/null),)
 ifeq ($(strip $(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
-          arm64-efi check-portability,$(MAKECMDGOALS)),)
+          arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
+          loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
+          arm64-iso riscv64-iso loongarch-iso check-port-iso,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
+endif
 endif
 endif
 
@@ -157,6 +193,7 @@ SRC := arch/x86_64/boot/main.c \
     kernel/terms.c \
     kernel/session.c \
     kernel/con.c \
+    kernel/gfxstub.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \
@@ -366,6 +403,8 @@ CFLAGS += -DCONFIG_NOVUS_A_CORE_DISABLE=$(if $(filter y,$(CONFIG_NOVUS_A_CORE_DI
           -DCONFIG_NOVUS_WIN32=$(if $(filter y,$(NOVUS_CFG_WIN32)),1,0) \
           -DCONFIG_NOVUS_APPS=$(if $(filter y,$(NOVUS_CFG_APPS)),1,0) \
           -DCONFIG_NOVUS_NOVUSD=$(if $(filter y,$(NOVUS_CFG_NOVUSD)),1,0) \
+          -DCONFIG_NOVUS_SERVER=$(if $(filter 1,$(SERVER)),1,0) \
+          -DCONFIG_NOVUS_INSTALLER_TEXT=$(if $(filter 1,$(SERVER)),1,0) \
           -DCONFIG_NOVUS_LOG_DEBUG=$(if $(filter y 1,$(CONFIG_NOVUS_LOG_DEBUG) $(E2E) $(DEBUG)),1,0) \
           -DNOVUS_DEBUG_DUMP=$(if $(filter 1,$(DEBUG)),1,$(if $(filter y,$(CONFIG_NOVUS_DEBUG_DUMP)),1,0)) \
           -DCONFIG_NOVUS_KLOG_SELFTEST=$(if $(filter y,$(CONFIG_NOVUS_KLOG_SELFTEST)),1,0) \
@@ -473,9 +512,19 @@ TRAMP_BLOB_OBJ := build/tramp_blob.o
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
-.PHONY: all core debug run clean banner
+.PHONY: all core server debug run clean banner
 
+ifeq ($(ARCH),arm64)
+# ARCH=arm64 / riscv64 / loongarch make the default goal build the selected
+# port baseline, not the x86_64 image (whose kernel core is arch-specific).
+all: arm64-efi
+else ifeq ($(ARCH),riscv64)
+all: riscv64-efi
+else ifeq ($(ARCH),loongarch)
+all: loongarch-efi
+else
 all: banner out/NOVUS.EFI
+endif
 
 # Diagnostic image: verbose console plus crash dumps on DEBUG_FAT32.
 debug:
@@ -486,6 +535,11 @@ debug:
 # object and generated header uses the same configuration.
 core:
 	$(MAKE) ENABLE_graphics=0 ENABLE_wm=0 ENABLE_apps=0 ENABLE_win32=0 ENABLE_novusd=0 all
+
+# Server edition: no graphics stack, text-only init on the serial console,
+# serial install. Builds out/novus-server.iso.
+server:
+	$(MAKE) SERVER=1 all server-iso
 
 # Configuration summary printed before anything is built.
 banner:
@@ -643,6 +697,10 @@ APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
 APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview nuspython oobe browser
 APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
+# The server edition ships the text shell only: no GUI applications.
+ifeq ($(SERVER),1)
+APPS_NAMES  := nsh
+endif
 APPS_BINS   := $(addprefix out/apps/,$(addsuffix .bin,$(APPS_NAMES)))
 APPS_BLOB_H := build/apps_blobs.h
 APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null | sort) \
@@ -705,11 +763,11 @@ out/apps/novusd.bin: $(NOVUSD_STAMP) | out
 	@printf 'apps: novusd %s bytes\n' "$$(wc -c < $@)"
 	@test "$$(wc -c < $@)" -le 131072 || { echo 'novusd image exceeds 128 KiB' >&2; exit 1; }
 
-$(APPS_BLOB_H): $(APPS_BINS) | build
+$(APPS_BLOB_H): $(APPS_BINS) Makefile | build
 	@{ echo '/* Generated by the build: M8 application blobs. */'; \
 	echo '#ifndef NOVUS_APPS_BLOBS_H'; \
 	echo '#define NOVUS_APPS_BLOBS_H'; \
-	for n in $(APPS_NAMES); do python3 tools/gen_cblob.py k_app_$$n out/apps/$$n.bin; done; \
+	for n in $(APPS_NAMES); do python3 tools/gen_cblob.py k_app_$$n out/apps/$$n.bin; echo '#define NOVUS_APP_'$$n' 1'; done; \
 	echo '#endif'; } > $@
 
 # ---------------------------------------------------------------------------
@@ -912,20 +970,82 @@ clean:
 # ---------------------------------------------------------------------------
 # ARM64 port baseline
 # ---------------------------------------------------------------------------
-# The ARM64 port is a work in progress: the UEFI surface and the portable
-# driver/UI subset already build for AArch64, while the kernel core is still
-# x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' produces the ARM64
-# UEFI application and 'check-portability' guards the portable subset.
+# The ARM64 port is a work in progress: the UEFI surface, CPU primitives and
+# the portable driver/UI subset already build for AArch64, while the kernel
+# core is still x86_64 only (see docs/ARM64 移植说明.md). 'arm64-efi' (or
+# 'make ARCH=arm64') produces the PE32+ UEFI application and the inspectable
+# ELF with the exception vector table; 'check-portability' runs the same gate.
 ARM64_OUT := build/arm64
+RISCV64_OUT := build/riscv64
+LOONGARCH_OUT := build/loongarch
 
-.PHONY: arm64-efi check-portability
+ifeq ($(ARCH),arm64)
+.DEFAULT_GOAL := arm64-efi
+else ifeq ($(ARCH),riscv64)
+.DEFAULT_GOAL := riscv64-efi
+else ifeq ($(ARCH),loongarch)
+.DEFAULT_GOAL := loongarch-efi
+endif
 
-arm64-efi:
+.PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
+        loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
+        arm64-iso riscv64-iso loongarch-iso check-port-iso
+
+arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
 	bash scripts/arm64-portability.sh
 
 check-portability:
 	bash scripts/arm64-portability.sh
+
+# RISC-V 64-bit port baseline (RV64GC). lld-link has no /machine:riscv64,
+# so this builds an ELF64 image with the vectored trap table instead of a
+# PE32+ EFI application; see docs/RISC-V 移植说明.md.
+riscv64-efi riscv64:
+	@mkdir -p $(RISCV64_OUT)
+	bash scripts/riscv64-portability.sh
+
+check-riscv64:
+	bash scripts/riscv64-portability.sh
+
+# Port ISOs: the ESP carries this architecture's UEFI fallback path
+# (BOOTAA64.EFI / BOOTRV64.ELF) inside a standard El Torito UEFI disc.
+# These are UEFI bring-up/portability artifacts, not installable releases.
+arm64-iso:
+	bash scripts/port-iso.sh arm64
+	python3 scripts/check_port_iso.py out/novus-arm64.iso arm64
+
+riscv64-iso:
+	bash scripts/port-iso.sh riscv64
+	python3 scripts/check_port_iso.py out/novus-riscv64.iso riscv64
+
+# LoongArch 64-bit port baseline (LA464). lld-link has no LoongArch machine
+# type, so this builds an ELF64 image with the exception vector table
+# instead of a PE32+ EFI application; see docs/LoongArch 移植说明.md.
+loongarch-efi loongarch:
+	@mkdir -p $(LOONGARCH_OUT)
+	bash scripts/loongarch-portability.sh
+
+check-loongarch:
+	bash scripts/loongarch-portability.sh
+
+# End-to-end proof under real firmware: loads the PE32+/LoongArch image in
+# QEMU with EDK2 and checks that efi_main actually ran. Reports SKIP when
+# qemu-system-loongarch64 or the firmware package is missing.
+loongarch-boot:
+	bash scripts/loongarch-boot-test.sh
+
+# End-to-end proof for the ARM64 port: firmware loads the PE32+/ARM64 image
+# and efi_main prints its report with correct line endings, a real memory
+# figure and a success exit status.
+arm64-boot:
+	bash scripts/arm64-boot-test.sh
+
+loongarch-iso:
+	bash scripts/port-iso.sh loongarch
+	python3 scripts/check_port_iso.py out/novus-loongarch.iso loongarch
+
+check-port-iso: arm64-iso riscv64-iso loongarch-iso
 
 # ---------------------------------------------------------------------------
 # Host image toolchain (tools/, see tools/tools.mk)

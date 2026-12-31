@@ -46,8 +46,19 @@ def read_version() -> dict[str, str]:
 
 
 def kernel_version(value: str) -> str:
-    """Encode MAJOR.MINOR as the 64-bit constant NKM module headers use."""
+    """Encode MAJOR.MINOR as the 64-bit constant NKM module headers use.
+
+    Major goes in the high 32 bits and minor in the low 32 bits, so 1.0 is
+    0x0000000100000000. A pre-release version such as 0.0.1 would encode to
+    0, which is not a usable floor: a module built with `min_kernel_ver = 1`
+    (i.e. 0.1) is then newer than the kernel running it and gets refused, so
+    every module load fails on a 0.0.x build. The floor is therefore clamped
+    to at least 0.1, which is the oldest kernel those module headers target
+    (and what tools/nkmgen writes).
+    """
     major, minor, _patch = (int(part) for part in value.split("."))
+    if major == 0 and minor == 0:
+        minor = 1
     return f"0x{major:08x}{minor:08x}ULL"
 
 

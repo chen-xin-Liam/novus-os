@@ -71,7 +71,7 @@ flowchart TB
 
 | 格式/协议 | 冻结版本 | 关键参数 | 变更规则 |
 |---|---|---|---|
-| Novus OS 规范 | V1.6-FinalSpec | 19 部分；Debug 手册内容版本 V1.1 | 文本勘误不改字段偏移与 ABI 主版本 |
+| Novus OS 发行版本 | 0.0.2（0.0.1 已发布） | Debug 手册内容版本 V1.1 | 文本勘误不改字段偏移与 ABI 主版本 |
 | NUC 可执行格式 | V1.0 / ABI `0x0100` | 48 B 头、magic `NUC!`、major=1 | 字段/语义变更走 ABI RFC |
 | NKM 内核模块 | V1.0 / ABI major 1 | 208 B (`0xD0`) 头、Ed25519 + SHA-256 | 同步静态断言、`nkmgen`、规范、文档 |
 | NUP 安装包 | V1.0 / 状态冻结 | 64 B 头、magic `NUP!`、version=1 | 扩展必须升 Version |

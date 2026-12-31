@@ -2140,7 +2140,11 @@ static void menu_show(void) {
   say_line(L"  ================================================");
   say_line(L"   1  Verify the system partition (Merkle)");
   say_line(L"   2  Load and verify signed modules (NKM)");
+#if CONFIG_NOVUS_INSTALLER_TEXT
+  say_line(L"   3  Install Novus (text installer on this console)");
+#else
   say_line(L"   3  Install Novus (graphical wizard)");
+#endif
   say_line(L"   4  Continue into the kernel");
   say_line(L"   5  Continue into the kernel (no desktop, shell only)");
   say_line(L"");
