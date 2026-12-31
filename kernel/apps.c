@@ -87,6 +87,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_diskmgmt
     {"diskmgmt", k_app_diskmgmt, &k_app_diskmgmt_len},
 #endif
+#ifdef NOVUS_APP_cleandisk
+    {"cleandisk", k_app_cleandisk, &k_app_cleandisk_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
