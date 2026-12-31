@@ -63,6 +63,9 @@ path = "src/bin/fontview.rs"
 name = "clock"
 path = "src/bin/clock.rs"
 [[bin]]
+name = "perfmon"
+path = "src/bin/perfmon.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
