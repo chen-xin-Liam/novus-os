@@ -82,9 +82,21 @@ def patch(src: Path, dst: Path) -> int:
     if nsec == 0 or nsec >= 96:
         print("[FAIL] pe-reloc: implausible section count", file=sys.stderr)
         return 1
-    if sect_off + (nsec + 1) * 40 > struct.unpack_from("<I", data, opt + 60)[0]:
-        print("[FAIL] pe-reloc: no room for another section header", file=sys.stderr)
-        return 1
+    # The section table must fit inside SizeOfHeaders. objcopy sizes that to
+    # the minimum that covers the existing headers, so there is often no room
+    # for another entry; grow the header area and slide the raw data down when
+    # that happens, rather than refusing to patch.
+    size_of_headers = struct.unpack_from("<I", data, opt + 60)[0]
+    needed = align_up(sect_off + (nsec + 1) * 40, 0x200)
+    if needed > size_of_headers:
+        shift = needed - size_of_headers
+        data[size_of_headers:size_of_headers] = b"\0" * shift
+        for i in range(nsec):
+            o = sect_off + i * 40
+            rawptr = struct.unpack_from("<I", data, o + 20)[0]
+            if rawptr != 0:
+                struct.pack_into("<I", data, o + 20, rawptr + shift)
+        struct.pack_into("<I", data, opt + 60, needed)
 
     last_end = 0
     for i in range(nsec):

@@ -55,7 +55,7 @@ fi
 for src in arch/arm64/entry.c arch/arm64/cpu.c; do
   obj="$OUT/coff_$(basename "$src" .c).obj"
   if ! "$CLANG" --target=aarch64-pc-windows-msvc -ffreestanding -nostdlib \
-        -Werror -Wall -Wextra -Iinclude -Iarch/arm64 -c "$src" -o "$obj"; then
+        -Werror -Wall -Wextra -Iinclude -Iinclude/uefi -Iarch/arm64 -c "$src" -o "$obj"; then
     echo "[FAIL] arm64-portability: $src does not compile for the ARM64 UEFI ABI" >&2
     fail=$((fail + 1))
   fi
@@ -76,10 +76,10 @@ fi
 # 2. Inspectable ELF with the assembled AArch64 exception vector table.
 if [ "$fail" -eq 0 ]; then
   if ! "$CLANG" --target=aarch64-unknown-none-elf -ffreestanding -mcmodel=small \
-        -nostdlib -Werror -Wall -Wextra -Iinclude -Iarch/arm64 \
+        -nostdlib -Werror -Wall -Wextra -Iinclude -Iinclude/uefi -Iarch/arm64 \
         -c arch/arm64/entry.c -o "$OUT/elf_entry.o" || \
      ! "$CLANG" --target=aarch64-unknown-none-elf -ffreestanding -mcmodel=small \
-        -nostdlib -Werror -Wall -Wextra -Iinclude -Iarch/arm64 \
+        -nostdlib -Werror -Wall -Wextra -Iinclude -Iinclude/uefi -Iarch/arm64 \
         -c arch/arm64/cpu.c -o "$OUT/elf_cpu.o" || \
      ! "$CLANG" --target=aarch64-unknown-none-elf -ffreestanding \
         -c arch/arm64/vectors.S -o "$OUT/elf_vectors.o"; then

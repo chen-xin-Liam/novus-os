@@ -58,7 +58,7 @@ fi
 
 for src in arch/loongarch/entry.c arch/loongarch/cpu.c; do
   obj="$OUT/$(basename "$src" .c).o"
-  if ! "$CLANG" "$LA_TARGET" "${LA_FLAGS[@]}" -Iinclude -Iarch/loongarch \
+  if ! "$CLANG" "$LA_TARGET" "${LA_FLAGS[@]}" -Iinclude -Iinclude/uefi -Iarch/loongarch \
         -c "$src" -o "$obj"; then
     echo "[FAIL] loongarch-portability: $src does not compile for LA464" >&2
     fail=$((fail + 1))
@@ -89,9 +89,9 @@ fi
 # .reloc section so the firmware may load it at any address.
 if [ "$fail" -eq 0 ]; then
   OBJCOPY="${LOONGARCH_OBJCOPY:-loongarch64-linux-gnu-objcopy}"
-  if ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iarch/loongarch \
+  if ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iinclude/uefi -Iarch/loongarch \
         -c arch/loongarch/entry.c -o "$OUT/efi_entry.o" || \
-     ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iarch/loongarch \
+     ! "$CLANG" "$LA_TARGET" "${EFI_FLAGS[@]}" -Iinclude -Iinclude/uefi -Iarch/loongarch \
         -c arch/loongarch/cpu.c -o "$OUT/efi_cpu.o" || \
      ! "$CLANG" "$LA_TARGET" -march=la464 -mabi=lp64d -ffreestanding \
         -c arch/loongarch/exc.S -o "$OUT/efi_exc.o"; then

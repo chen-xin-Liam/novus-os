@@ -66,13 +66,19 @@ jobs:
       - name: Install ARM64 toolchain
         run: |
           sudo apt update
-          sudo apt install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+          sudo apt install -y clang lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            qemu-system-arm qemu-efi-aarch64
 
       - name: Build ARM64 (ARCH=arm64)
         run: make ARCH=arm64
 
       - name: ARM64 portability gate
         run: make check-portability
+
+      # Real firmware boot under AAVMF: the image must print its report with
+      # correct line endings, a real memory figure, and exit successfully.
+      - name: ARM64 firmware boot test
+        run: make arm64-boot
 
       - name: Build ARM64 ISO
         run: make arm64-iso

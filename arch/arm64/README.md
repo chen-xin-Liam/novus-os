@@ -10,7 +10,7 @@ What lives here today:
   architecture neutral UEFI definitions (`include/uefi/uefi.h`) and the CPU
   layer below: it reads EL/MIDR/PFR0, runs the early barriers and TLB
   invalidation, reads the firmware memory map and Graphics Output mode,
-  prints the port status and returns `EFI_UNSUPPORTED`. It never pretends to
+  prints the port status and returns `EFI_SUCCESS`. It never pretends to
   boot the x86_64 kernel.
 - `cpu.h` / `cpu.c` - AArch64 CPU primitives (`dmb sy`, `isb`, `wfi`,
   `tlbi vmalle1is`, `mrs` for `MIDR_EL1`/`MPIDR_EL1`/`CurrentEL`/

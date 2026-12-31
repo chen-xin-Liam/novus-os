@@ -12,7 +12,7 @@
 |---|---|---|
 | UEFI 表面（`include/uefi/uefi.h`） | **可移植**。协议、状态码、引导服务与 GOP/Simple Text 共享；`EFIAPI` 在 LA64 下使用平台默认 LP64 调用约定（非 x86 `ms_abi`） | `include/uefi/uefi.h`、`arch/loongarch/entry.c` |
 | LoongArch CPU 层 | **可编译**。`arch/loongarch/cpu.h` / `cpu.c` 提供 `dbar 0`、`ibar 0`、`idle 0`、`invtlb` 全量失效与 CSR 读取（CPUCFG、CRMD、ERA、TLBRERA），`loongarch_boot_prepare()` 完成早期屏障 | `arch/loongarch/cpu.h`、`arch/loongarch/cpu.c` |
-| LoongArch 入口 | **可编译、可链接、可校验**。`arch/loongarch/entry.c` 报告 CPUCFG/CRMD/ERA、内存映射与 GOP 模式，并以 `EFI_UNSUPPORTED` 如实返回 | `arch/loongarch/entry.c`、`scripts/check_loongarch_image.py` |
+| LoongArch 入口 | **可编译、可链接、可校验**。`arch/loongarch/entry.c` 报告 CPUCFG/CRMD/ERA、内存映射与 GOP 模式；返回 `EFI_SUCCESS`（bring-up 已跑完，返回 `EFI_UNSUPPORTED` 会让固件报 "failed to start" 并落到 "No bootable option"） | `arch/loongarch/entry.c`、`scripts/check_loongarch_image.py` |
 | 异常向量表 | **可汇编、可链接、可校验**。`arch/loongarch/exc.S` 提供 256 字节对齐的 32 项 ×4 字节 `b` 分支表 + `ertn` 桩，`arch/loongarch/link.ld` 固定在 `0x80002000` | `arch/loongarch/exc.S`、`arch/loongarch/link.ld` |
 | 可移植驱动/UI 子集 | **可编译**：`drivers/reference/**`、`graphics/nvgui.c`、`graphics/nd_lang.c` 共 20 个源文件在 LA464 下以 `-Werror` 通过 | `scripts/loongarch-portability.sh` |
 | 内核核心 | **未移植**。`kernel/` 仍含 x86 内联汇编（`cli/sti`、`rdmsr/wrmsr`）、x86 页表构建、SMP 唤醒与端口 I/O | `kernel/irq.h`、`kernel/msr.h`、`kernel/mm.c` |
@@ -58,7 +58,7 @@ make loongarch-boot        # QEMU virt + EDK2，断言 efi_main 真的跑起来
 ```
 Novus OS: LoongArch (LA64) UEFI bring-up
 [LA64] CPUCFG=0000000000000800 CRMD=0000000000000000 ERA=000000000F0C5A2C
-[LA64] firmware memory 0000000041002000 bytes
+[LA64] memory 1040 MiB total, 976 MiB free, 49 descriptors
 [LA64] no Graphics Output Protocol
 [LA64] port status: UEFI bring-up OK, kernel core still x86_64
 ```

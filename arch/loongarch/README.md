@@ -10,7 +10,7 @@ What lives here today:
   neutral UEFI definitions (`include/uefi/uefi.h`) and the CPU layer below:
   it reports CPUCFG/CRMD/ERA, runs `loongarch_boot_prepare()`, reads the
   firmware memory map and Graphics Output mode, prints the port status and
-  returns `EFI_UNSUPPORTED`. It never pretends to boot the x86_64 kernel.
+  returns `EFI_SUCCESS`. It never pretends to boot the x86_64 kernel.
 - `cpu.h` / `cpu.c` - LA64 primitives (`dbar 0`, `ibar 0`, `idle 0`,
   `invtlb` full invalidation) and CSR reads (CPUCFG, CRMD, ERA, TLBRERA), the
   eventual replacement for x86-specific inline assembly in `kernel/irq.h`
