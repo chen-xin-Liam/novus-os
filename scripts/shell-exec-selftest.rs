@@ -236,6 +236,12 @@ pub mod sys {
     pub fn munmap(_addr: u64, _len: usize) -> i64 {
         -1
     }
+    pub fn power_off() -> i64 {
+        -1
+    }
+    pub fn reboot() -> i64 {
+        -1
+    }
     pub fn sleep_ticks(_ticks: u64) -> i64 {
         0
     }
@@ -2746,7 +2752,7 @@ fn test_misc(h: &mut Harness) {
     h.expect_out("redir.in.nospace", "cat </dir/y.md", "yy\n");
     h.expect_out("export.var", "export FOO=bar; echo $FOO", "bar\n");
     h.expect_out("var.unset", "echo $NOPE", "\n");
-    h.expect_out("version", "version", "Novus OS 1.6.0 (V1.6-FinalSpec)\n");
+    h.expect_out("version", "version", &format!("Novus OS {} ({})\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
     h.expect_out("operator.chain1", "true && echo T || echo F", "T\n");
     h.expect_out("operator.chain2", "false && echo T || echo F", "F\n");
     h.expect_out("grep.exit.status", "grep zeta /g.txt; echo $?", "1\n");
@@ -5680,7 +5686,7 @@ fn test_shell_posix_471(h: &mut Harness) {
     /* ---- identity, host, shell/version, prompt markers ---- */
     h.expect("prompt471.basic", "v='\\u@\\h:\\w\\$'; echo \"${v@P}\"", 0, "user@novus:/$\n");
     h.expect("prompt471.host", "v='\\h|\\H'; echo \"${v@P}\"", 0, "novus|novus\n");
-    h.expect("prompt471.shell.ver", "v='\\s \\v \\V'; echo \"${v@P}\"", 0, "nsh 1.6 1.6.0\n");
+    h.expect("prompt471.shell.ver", "v='\\s \\v \\V'; echo \"${v@P}\"", 0, &format!("nsh {} {}\n", { let v = env!("NOVUS_VERSION"); let d = v.match_indices('.').nth(1).map(|(i,_)| i).unwrap_or(v.len()); &v[..d] }, env!("NOVUS_VERSION")));
     h.expect("prompt471.user.env", "USER=alice; v='\\u'; echo \"${v@P}\"", 0, "user\n");
     h.expect("prompt471.jobs.tty", "v='\\j|\\l'; echo \"${v@P}\"", 0, "0|console\n");
     h.expect("prompt471.bang", "v='\\!\\#\\j'; echo \"${v@P}\"", 0, "110\n");
@@ -12490,8 +12496,8 @@ fn test_shell_posix_612_coreutils_find_size(h: &mut Harness) {
     h.expect_out("u612.uname_v", "uname -v", &format!("{}\n", env!("NOVUS_VERSION_NAME")));
     h.expect_out("u612.uname_m", "uname -m", "x86_64\n");
     h.expect_out("u612.uname_a", "uname -a",
-        "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
-    h.expect_out("u612.uname_sr", "uname -sr", "NovusOS 1.6.0\n");
+        &format!("NovusOS novus {} {} x86_64 x86_64 x86_64 NovusOS\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
+    h.expect_out("u612.uname_sr", "uname -sr", &format!("NovusOS {}\n", env!("NOVUS_VERSION")));
     h.expect_out("u612.uname_pio", "uname -pio", "x86_64 x86_64 NovusOS\n");
     h.expect_out("u612.uname_bad", "uname -q; echo rc=$?",
         "uname: invalid option -- 'q'\nTry 'uname --help' for more information.\nrc=1\n");
@@ -22887,12 +22893,12 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.uname.prefix_pro_processor", "uname --pro", 0, "x86_64\n");
     h.expect("sysident668.uname.prefix_i_unrecognized", "uname --i; echo rc=$?", 0, "uname: unrecognized option '--i'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.prefix_o_os", "uname --o", 0, "NovusOS\n");
-    h.expect("sysident668.uname.prefix_a_all", "uname --a", 0, "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
+    h.expect("sysident668.uname.prefix_a_all", "uname --a", 0, &format!("NovusOS novus {} {} x86_64 x86_64 x86_64 NovusOS\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
     h.expect("sysident668.uname.sysname_long", "uname --sysname", 0, "NovusOS\n");
     h.expect("sysident668.uname.sysname_prefix", "uname --sys", 0, "NovusOS\n");
     h.expect("sysident668.uname.sysname_eq_rejected", "uname --sys=1; echo rc=$?", 0, "uname: option '--sysname' doesn't allow an argument\nTry 'uname --help' for more information.\nrc=1\n");
-    h.expect("sysident668.uname.release_long", "uname --release", 0, "1.6.0\n");
-    h.expect("sysident668.uname.release_prefix", "uname --rel", 0, "1.6.0\n");
+    h.expect("sysident668.uname.release_long", "uname --release", 0, &format!("{}\n", env!("NOVUS_VERSION")));
+    h.expect("sysident668.uname.release_prefix", "uname --rel", 0, &format!("{}\n", env!("NOVUS_VERSION")));
     h.expect("sysident668.uname.release_eq_rejected", "uname --rel=1; echo rc=$?", 0, "uname: option '--release' doesn't allow an argument\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.machine_prefix", "uname --mach", 0, "x86_64\n");
     h.expect("sysident668.uname.hardware_prefix", "uname --hard", 0, "x86_64\n");
@@ -22918,7 +22924,7 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.uname.double_dash_operand", "uname -- -- x; echo rc=$?", 0, "uname: extra operand '--'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.dash_operand", "uname -; echo rc=$?", 0, "uname: extra operand '-'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.dashdash_default", "uname --", 0, "NovusOS\n");
-    h.expect("sysident668.uname.dashdash_all_default", "uname --all --", 0, "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
+    h.expect("sysident668.uname.dashdash_all_default", "uname --all --", 0, &format!("NovusOS novus {} {} x86_64 x86_64 x86_64 NovusOS\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
     h.expect("sysident668.uname.all_trailing_operand", "uname --all -- x; echo rc=$?", 0, "uname: extra operand 'x'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.operand_then_help", "uname x --help | md5sum", 0, "4d8dac210491de2fc42aedc5b95e3a0a  -\n");
     h.expect("sysident668.uname.operand_then_version", "uname x --version", 0, "uname (Novus OS nsh) 1.0\n");
@@ -22928,19 +22934,19 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.uname.valid_then_bad", "uname x -q; echo rc=$?", 0, "uname: invalid option -- 'q'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.valid_then_extra", "uname --all x; echo rc=$?", 0, "uname: extra operand 'x'\nTry 'uname --help' for more information.\nrc=1\n");
     h.expect("sysident668.uname.operand_then_all", "uname x --all; echo rc=$?", 0, "uname: extra operand 'x'\nTry 'uname --help' for more information.\nrc=1\n");
-    h.expect("sysident668.uname.all_cluster", "uname -sa", 0, "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
-    h.expect("sysident668.uname.all_cluster_rev", "uname -as", 0, "NovusOS novus 1.6.0 V1.6-FinalSpec x86_64 x86_64 x86_64 NovusOS\n");
+    h.expect("sysident668.uname.all_cluster", "uname -sa", 0, &format!("NovusOS novus {} {} x86_64 x86_64 x86_64 NovusOS\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
+    h.expect("sysident668.uname.all_cluster_rev", "uname -as", 0, &format!("NovusOS novus {} {} x86_64 x86_64 x86_64 NovusOS\n", env!("NOVUS_VERSION"), env!("NOVUS_VERSION_NAME")));
     h.expect("sysident668.uname.repeat_s", "uname -s -s", 0, "NovusOS\n");
     h.expect("sysident668.uname.default", "uname", 0, "NovusOS\n");
     h.expect("sysident668.uname.only_s", "uname -s", 0, "NovusOS\n");
     h.expect("sysident668.uname.only_n", "uname -n", 0, "novus\n");
-    h.expect("sysident668.uname.only_r", "uname -r", 0, "1.6.0\n");
-    h.expect("sysident668.uname.only_v", "uname -v", 0, "V1.6-FinalSpec\n");
+    h.expect("sysident668.uname.only_r", "uname -r", 0, &format!("{}\n", env!("NOVUS_VERSION")));
+    h.expect("sysident668.uname.only_v", "uname -v", 0, &format!("{}\n", env!("NOVUS_VERSION_NAME")));
     h.expect("sysident668.uname.only_m", "uname -m", 0, "x86_64\n");
     h.expect("sysident668.uname.only_p", "uname -p", 0, "x86_64\n");
     h.expect("sysident668.uname.only_i", "uname -i", 0, "x86_64\n");
     h.expect("sysident668.uname.only_o", "uname -o", 0, "NovusOS\n");
-    h.expect("sysident668.uname.mixed_fields", "uname -snrm", 0, "NovusOS novus 1.6.0 x86_64\n");
+    h.expect("sysident668.uname.mixed_fields", "uname -snrm", 0, &format!("NovusOS novus {} x86_64\n", env!("NOVUS_VERSION")));
     h.expect("sysident668.id.help.md5", "id --help | md5sum", 0, "a5d13831051134e7d1fe53b28e0e58b8  -\n");
     h.expect("sysident668.id.help.bytes", "id --help | wc -c", 0, "1085\n");
     h.expect("sysident668.id.help.head", "id --help | head -n 1", 0, "Usage: id [OPTION]... [USER]...\n");
