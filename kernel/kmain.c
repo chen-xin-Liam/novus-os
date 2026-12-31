@@ -41,6 +41,7 @@
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
 #include "../fs/procfs.h"
+#include "../fs/devfs.h"
 #include "mountcfg.h"
 #include "../fs/novusfs/novusfs.h"
 /* M12: the ext4 driver, built from fs/ext4. */
@@ -921,6 +922,11 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] /proc mount failed (deferred)");
   }
   novus_timeline("deferred procfs");
+  /* A2-1 (完成度总表): devtab exposed as /dev and /sys path nodes. */
+  if (devfs_mount() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] /dev or /sys mount failed (deferred)");
+  }
+  novus_timeline("deferred devfs");
   /* 15-4 (完成度总表): the ACPI power button. power_init() already
    * enabled PWRBTN_EN and SCI_EN; the IRQ layer is live now, so the
    * handler takes its line here. */

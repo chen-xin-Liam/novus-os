@@ -35,7 +35,8 @@ typedef enum {
   VFS_KIND_ISO9660 = 4,
   VFS_KIND_EXFAT = 5,
   VFS_KIND_PROC = 6,   /* synthetic /proc (generated on read) */
-  VFS_KIND_DEV = 7     /* synthetic /dev (devtab tree) */
+  VFS_KIND_DEV = 7,    /* synthetic /dev (devtab tree) */
+  VFS_KIND_SYS = 8     /* synthetic /sys (hardware tree) */
 } vfs_kind_t;
 
 /* File type bits. These are the values the syscall ABI hands to user

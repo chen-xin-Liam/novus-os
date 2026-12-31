@@ -207,6 +207,7 @@ const char *vfs_kind_name(vfs_kind_t kind) {
   case VFS_KIND_ISO9660: return "ISO9660";
   case VFS_KIND_PROC: return "proc";
   case VFS_KIND_DEV: return "dev";
+  case VFS_KIND_SYS: return "sys";
   default: return "unknown";
   }
 }
