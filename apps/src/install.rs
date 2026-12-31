@@ -90,6 +90,9 @@ pub const E_BUSY: u8 = 6;
 pub const E_ARG: u8 = 7;
 pub const E_BOOT_MEDIUM: u8 = 8;
 
+// Progress.err is an INSTALL_ERR_* code, distinct from Disk.reason.
+pub const ERR_ARG: u8 = 6;
+
 /// Block device flags, as reported by the kernel.
 pub const FLAG_REMOVABLE: u8 = 0x04;
 
@@ -166,9 +169,7 @@ pub fn disk(index: u8) -> Option<Disk> {
     if rc == 0 { Some(d) } else { None }
 }
 
-/// `fs`: INSTALL_FS_NOVUS (0), NTFS (1), ext4 (2). Values other than
-/// NovusFS are reserved and refused by the kernel until their drivers
-/// exist; the installer never sends them today.
+/// `fs`: NovusFS (0) or NTFS (1). An NTFS system partition needs 512 MiB.
 pub fn begin(index: u8, fs: u8) -> bool {
     sys::call(19, OP_BEGIN, index as u64, fs as u64, 0) == 0
 }
@@ -215,7 +216,7 @@ pub fn reason_text(reason: u8) -> &'static str {
         E_READONLY => "只读介质",
         E_REMOVABLE => "可移除介质",
         E_SMALL => "容量太小（至少 64 MiB）",
-        E_FOREIGN => "已有分区表，可能属于其他系统",
+        E_FOREIGN => "已有其他資料或無法確認分割表",
         E_BUSY => "正在使用",
         E_BOOT_MEDIUM => "当前正在从这块盘启动",
         _ => "不可用",
@@ -230,6 +231,7 @@ pub fn error_text(err: u8) -> &'static str {
         3 => "无法挂载新的系统分区",
         4 => "完整性校验失败",
         5 => "内存不足",
+        ERR_ARG => "請重新選擇磁碟並確認分割區容量",
         7 => "文件系统暂不受支持",
         _ => "安装失败",
     }

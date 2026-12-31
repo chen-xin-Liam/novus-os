@@ -17,7 +17,7 @@
  *     the open, not sealed inside an image file.
  *
  * The ISO also publishes the standard root directory tree from
- * fs/novusfs/rootfs_layout.h: the same 77 directories that the system
+ * fs/novusfs/rootfs_layout.h: the same directories that the system
  * partition and the FAT ESP carry. Names with spaces, dots or mixed case
  * cannot be written into a primary ISO 9660 descriptor, so the tree is
  * written twice:
@@ -55,7 +55,7 @@
 #define BRVD_LBA        18u    /* boot record volume descriptor */
 #define TERM_LBA        19u
 /* Four path tables: primary and Joliet, each in little- and big-endian
- * order. Two sectors each: the 77-directory layout plus Joliet's UCS-2
+ * order. Two sectors each: the root directory layout plus Joliet's UCS-2
  * names does not fit in one 2048-byte sector. */
 #define PATH_TABLE_LBA   20u
 #define PATH_TABLE_M_LBA 22u

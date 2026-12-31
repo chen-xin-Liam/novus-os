@@ -111,7 +111,10 @@
   X("Users/Public/SharedApps",               "SHAREDAP", 0)
 
 /* Number of directory entries in the table. */
-#define NOVUS_LAYOUT_DIR_COUNT 83u
+/* Also emitted as decimal text in fsinfo. Keep the numeric token suffix-free. */
+#define NOVUS_LAYOUT_DIR_COUNT 83
+#define NOVUS_LAYOUT_STR_INNER(n) #n
+#define NOVUS_LAYOUT_STR(n) NOVUS_LAYOUT_STR_INNER(n)
 
 /* Two text files under .novusfs. `alias` is the 8.3 form for ISO/FAT. */
 #define NOVUS_FSINFO_TEXT                                                     \
@@ -121,7 +124,7 @@
   "block=4096\n"                                                              \
   "layout=1\n"                                                                \
   "top_dirs=12\n"                                                             \
-  "dirs=83\n"
+  "dirs=" NOVUS_LAYOUT_STR(NOVUS_LAYOUT_DIR_COUNT) "\n"
 
 /* Flat, fixed-key JSON objects, one per line: no nesting, no escapes, no
  * trailing commas. The kernel's bounded scanner (kernel/mountcfg.c) reads
