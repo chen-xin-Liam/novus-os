@@ -222,8 +222,8 @@ flowchart LR
     USB --> FW
     FW --> MENU["启动菜单<br/>live / 安装"]
     MENU --> INST["图形安装向导（7 页）"]
-    INST --> DISK["目标磁盘：NovusFS 可写"]
-    DISK --> NTFS["NTFS / ext4：仅枚举值<br/>选择被内核以 INSTALL_ERR_FS 拒绝"]
+    INST --> DISK["GPT 磁碟，EFI 使用 FAT，系統區使用 NovusFS"]
+    DISK --> DATA["選用資料區，可用 NovusFS 或 NTFS"]
 ```
 
 安装器其他限制：不支持 USB 集线器、UAS、热插拔与 USB 3 流；已有非 Novus 分区表的磁盘一律拒绝；安装后磁盘 ESP 中没有 `ESP.IMG`；安装模式不启动登录与会话。
