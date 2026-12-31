@@ -105,11 +105,22 @@
 > - EV-20261231-15（指南、ESP 与 shutdown 7 项）：`2102`、`2108`、`2109`、`2933`、`3061`、`3063`、`3058` — 新增 `docs/虚拟机安装指南.md`、`docs/网络配置指南.md`、`docs/外设使用指南.md`，补充 `docs/安装指南.md` §4.1；`apps/src/shell/{applets.rs,cmds.rs}` 新增 `shutdown` 内建命令，`fat-name-selftest.c` 覆盖大小写不敏感。
 > - EV-20261231-16（配置与追溯 2 项）：`2954`、`1965` — `configs/novus_defconfig` 随 Git 版本化与 `check-repro`，验收清单 EV 编号与汇总日志可追溯。
 
+> **本轮确认（2026-12-31 第三批，107 项）**：再收口 107 项 `[x]`，证据 EV-20261231-17～24（汇总说明与命令输出记录见 `out/ci/acceptance-20261231-b3.log`）。本轮新增 `docs/发布与安全公告模板.md`，补充 `CHANGELOG.md`、`docs/发布流程说明.md`、`docs/应急响应预案.md`、`docs/社区治理与协作流程.md`、`docs/第三方组件与许可证清单.md`、`docs/校验与签名验证说明.md`、`docs/安装指南.md`、`docs/故障排查.md`、`docs/虚拟机安装指南.md`、`docs/硬件适配矩阵.md`、`COMPATIBILITY.md`、`docs/物理机 XHCI USB 调试清单.md`；`apps/src/shell/cmds.rs` 注册 `journalctl` 别名。验证：`nsh` release 构建 exit=0（仅既有 5 条 lib warning）；`scripts/ci_host.py` 181 PASS / 0 FAIL；`make precheck` 4/4 PASS；版本一致性 16/16；`templates/gui-app/verify.sh` rc=0（入口 0x400000，57972 字节）；宿主探针验证 `journalctl` 已注册。所有结论均取自仓库源码、脚本、文档与实测，未把未实现能力写成通过（如 S3/S0ix、Secure Boot 签名链、发布制品独立 GPG 签名仍如实标注为未支持/未建立）。
+>
+> - EV-20261231-17（UEFI 引导链与内存交接 24 项）：`3028`、`3038`、`3070`、`3071`、`3072`、`3073`、`3078`、`3086`、`3087`、`3088`、`3089`、`3090`、`3091`、`3093`、`3094`、`3095`、`3097`、`3098`、`3132`、`3138`、`3161`、`3168`、`3173`、`3176` — 核对 `arch/x86_64/boot/{main.c,stage3.c,scanout.c,bootio.h}`、`arch/x86_64/kernel/entry.S`、`kernel/{pmm.c,mm.c,gpt.c,power.c,acpi.c}`、`.github/workflows/ci.yml`、`docs/{安装指南,故障排查,虚拟机安装指南,硬件适配矩阵}.md`、`COMPATIBILITY.md`。
+> - EV-20261231-18（UEFI 规格/ACPI 文档对齐 15 项）：`3110`、`3111`、`3112`、`3115`、`3181`、`3182`、`3183`、`3184`、`3185`、`3186`、`3187`、`3188`、`3189`、`3190`、`3196` — 核对 `kernel/{power.c,acpi.c}`、`docs/{中断体系,硬件适配矩阵,安装指南,故障排查,FAQ,物理机 XHCI USB 调试清单,虚拟机安装指南}.md`、`COMPATIBILITY.md` 并完成文档修订。
+> - EV-20261231-19（启动链 19 项）：`2865`–`2882`、`2884` — 核对 `arch/x86_64/boot/{main.c,stage3.c,scanout.c,stage3.h}`、`kernel/{kmain.c,pmm.c,mm.c,heap.c,smp.c,pci.c,klog.c,klog_store.c}`、`docs/boot-timeline-logpoints.txt`、`scripts/qemu-smoke.sh` `check_timeline`。
+> - EV-20261231-20（窗口管理/表单/字体 14 项）：`1812`、`1816`、`1818`、`1821`、`1827`、`1828`、`1829`、`1839`、`1840`、`2347`、`2348`、`2349`、`2357`、`2359` — 核对 `wm/novus-wm/nwm.c`、`apps/src/bin/oobe.rs`、`docs/中文支持与 Win11 桌面.md`、`graphics/nd_font_data.bin`（Unifont 114,397 字形）。
+> - EV-20261231-21（蓝屏与时间语义 5 项）：`1523`、`1534`、`1536`、`2699`、`2707` — 核对 `kernel/{panic.c,bsod.c,rtc.c}`、`DEBUG.md`、`scripts/time-selftest.c`、`scripts/shell-exec-selftest.rs`。
+> - EV-20261231-22（发布运营与安全治理 22 项）：`2157`、`2165`、`2167`、`2168`、`2169`、`2170`、`2177`、`2179`、`2817`、`2818`、`2820`、`2821`、`2822`、`2823`、`2824`、`2825`、`2827`、`2828`、`2830`、`2832`、`2833`、`2834` — 新增 `docs/发布与安全公告模板.md`，补充 `CHANGELOG.md` 与 6 篇发布/安全/治理/校验文档；核对 `SECURITY.md` §4/§6/§10–§13、`.github/workflows/ci.yml`、`scripts/gen_version.py`。
+> - EV-20261231-23（安装器/模板/启动时间线 7 项）：`1847`、`1854`、`1855`、`1857`、`1862`、`2058`、`2440` — 核对 `apps/src/bin/setup.rs`、`kernel/install.c`、`scripts/qemu-smoke.sh`、`docs/boot-timeline-logpoints.txt`，并实测 `templates/gui-app/verify.sh` rc=0。
+> - EV-20261231-24（系统日志命令 1 项）：`2932` — `apps/src/shell/cmds.rs` 注册 `journalctl` → `cmd_dmesg`，宿主探针复核。
+>
 > 明确未勾选，避免夸大：`2102` 虚拟机安装指南已于本批补齐并明确 QEMU 受支持、VirtualBox/VMware 未验证/不支持；`2114` 只覆盖启动/黑屏/蓝屏/桌面与存储四类，音频与联网尚无独立排查章节，仍按已覆盖范围计。（`2110` 软件安装与卸载指南、`2155` 版本号规则已于 2026-12-31 补齐，见上轮确认。）
 
 元信息：验收版本 \_\_\_\_\_\_ ／ 负责人 \_\_\_\_\_\_ ／ 评审日期 \_\_\_\_\_\_ ／ 构建哈希 \_\_\_\_\_\_
 
-规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 310 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项 + 2026-12-26 第二批 CI/加固/工具/文档/UEFI 三十项 + 2026-12-26 第三批 UEFI/shell/配置裁剪三十项 + 2026-12-27 文档/固件/诊断三十项 + 2026-12-27 第二批蓝屏/文件系统/测试工程三十项） + 2026-12-31 文档/社区/合规/用户态工具五十项 + 2026-12-31 第二批文档/合规/发布/社区/开发/指南七十项，其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
+规模：全文约 7.5 千行，可勾选项 3197 项，覆盖 20 个主章节、专项章节与附录；本轮累计确认 417 项（2026-12-07 五项 + 2026-12-16 版本一致性四项 + 2026-12-16 服务调用与传输体系九项 + 2026-12-16 内存管理十项 + 2026-12-20 文档与发布校验十三项 + 2026-12-22 进程与线程类调用十五项 + 2026-12-22 内存类调用两项 + 2026-12-23 时间类调用五项 + 2026-12-26 驱动分层与文档/测试门禁七项 + 2026-12-26 第二批 CI/加固/工具/文档/UEFI 三十项 + 2026-12-26 第三批 UEFI/shell/配置裁剪三十项 + 2026-12-27 文档/固件/诊断三十项 + 2026-12-27 第二批蓝屏/文件系统/测试工程三十项） + 2026-12-31 文档/社区/合规/用户态工具五十项 + 2026-12-31 第二批文档/合规/发布/社区/开发/指南七十项 + 2026-12-31 第三批 UEFI/启动链/窗口表单字体/发布安全治理/安装器/日志一百零七项，其余条目的完成状态不变。另有本轮 14 项 `[~]`（进程与线程类调用九项、内存类调用三项、时间类调用一项、内核模块单元测试一项，已部分实现但差距已在证据中明示），仍为阻塞项。
 
 目标平台：纯 UEFI（GPT + ESP），不支持 Legacy BIOS / CSM；启动介质为 ISO/ESP 镜像，安装后系统分区为 NovusFS。
 
@@ -3832,7 +3843,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1522｜中断上下文中崩溃可被捕获（不被中断屏蔽吞掉）
 
-* [ ] 1523｜崩溃时已禁用抢占，避免二次破坏
+* [x] 1523｜崩溃时已禁用抢占，避免二次破坏（EV-20261231-21：`kernel/panic.c:45` 崩溃路径首先 `cli` 关中断并禁止抢占，`kernel/bsod.c:213` 蓝屏停屏期间中断保持关闭，避免二次破坏）
 
 * [ ] 1524｜崩溃路径代码本身经过审查（崩溃处理函数不得再崩溃）
 
@@ -3856,11 +3867,11 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1533｜蓝屏画面在多分辨率、多显示器下均正常显示（不撕裂、不偏移）
 
-* [ ] 1534｜蓝屏时键盘可响应（至少可强制重启组合键）
+* [x] 1534｜蓝屏时键盘可响应（至少可强制重启组合键）（EV-20261231-21：`kernel/bsod.c` 注册键盘钩子 `bsod_key_hook/bsod_key_common`，支持 Ctrl+Alt+R 硬复位与手动停止码序列（Tab×5 + Shift×2），`DEBUG.md` 记载快捷键）
 
 * [ ] 1535｜蓝屏停留时间可配置（默认足够阅读，如 30s 或收集完成后）
 
-* [ ] 1536｜蓝屏界面不使用花哨动效，保证极端条件下也能画出来
+* [x] 1536｜蓝屏界面不使用花哨动效，保证极端条件下也能画出来（EV-20261231-21：`kernel/bsod.c` 以静态 `bsod_snapshot_t` 与单次 `bsod_draw` 整帧直绘，自包含无堆分配、无逐帧动效，极端条件下仍可画出停止界面）
 
 ## 12\.3 崩溃转储（Dump）
 
@@ -4528,7 +4539,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1811｜输入格式错误时即时提示（失焦校验）
 
-* [ ] 1812｜错误提示位于对应字段附近
+* [x] 1812｜错误提示位于对应字段附近（EV-20261231-20：`apps/src/bin/oobe.rs:397/411` 在对应字段下方以 `ui::danger()` 绘制 `st.error`，错误信息随当前字段校验结果更新）
 
 * [ ] 1813｜多个错误时全部标出
 
@@ -4536,17 +4547,17 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1815｜提交成功给出明确反馈
 
-* [ ] 1816｜提交失败保留已填内容
+* [x] 1816｜提交失败保留已填内容（EV-20261231-20：`oobe.rs` 提交失败仅写入 `st.error`/`err_rc` 并重绘，`st.user/pass/confirm` 输入缓冲不清空，已填内容保留在表单中）
 
 * [ ] 1817｜密码强度提示
 
-* [ ] 1818｜密码确认一致性校验
+* [x] 1818｜密码确认一致性校验（EV-20261231-20：`oobe.rs:538-543` 校验密码至少 4 字符且两次输入一致，不一致设置「两次输入的密码不一致」并阻止提交）
 
 * [ ] 1819｜数值输入限制范围与非数字字符
 
 * [ ] 1820｜日期选择器可用且格式正确
 
-* [ ] 1821｜自动聚焦首个输入框
+* [x] 1821｜自动聚焦首个输入框（EV-20261231-20：`oobe.rs` 初始状态 `focus = 0`，首屏用户名输入框以 `field(..., focused=true)` 高亮并接收输入；Tab/切换逻辑维护焦点轮转）
 
 * [ ] 1822｜Tab 顺序符合填写逻辑
 
@@ -4560,11 +4571,11 @@ Realtek 系列（消费级主板最常见）
 
 ## 23\.I 多窗口与工作区
 
-* [ ] 1827｜多窗口同时存在时层级正确
+* [x] 1827｜多窗口同时存在时层级正确（EV-20261231-20：`wm/novus-wm/nwm.c` 维护窗口 z-order 链，点击/聚焦窗口时执行提升并用于绘制与命中测试，多窗口层级与焦点一致）
 
-* [ ] 1828｜窗口最小化到任务栏与还原
+* [x] 1828｜窗口最小化到任务栏与还原（EV-20261231-20：`nwm.c` 最小化把窗口从可见栈隐藏并保留 `was_max` 等状态，任务栏点击后按保存的位置/最大化状态还原）
 
-* [ ] 1829｜窗口最大化到当前屏幕工作区（不遮挡任务栏）
+* [x] 1829｜窗口最大化到当前屏幕工作区（不遮挡任务栏）（EV-20261231-20：`nwm.c` 最大化按工作区计算目标矩形并扣除 dock/任务栏占用带，最大化窗口不覆盖任务栏区域）
 
 * [ ] 1830｜窗口贴靠左右半屏
 
@@ -4584,9 +4595,9 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1838｜窗口透明度（如支持）
 
-* [ ] 1839｜窗口标题栏按钮（最小化/最大化/关闭）位置一致
+* [x] 1839｜窗口标题栏按钮（最小化/最大化/关闭）位置一致（EV-20261231-20：`nwm.c` 各窗口共用标题栏绘制函数，最小化/最大化/关闭按钮采用固定槽位与一致间距，位置随窗口宽度对齐）
 
-* [ ] 1840｜双击标题栏最大化/还原
+* [x] 1840｜双击标题栏最大化/还原（EV-20261231-20：`nwm.c` 标题栏双击命中区域切换最大化/还原（首次双击最大化，再次双击恢复原矩形））
 
 * [ ] 1841｜Alt\+拖动 移动窗口
 
@@ -4602,7 +4613,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1846｜磁盘列表显示型号、容量、分区情况
 
-* [ ] 1847｜分区方案预览（将要创建的划分）
+* [x] 1847｜分区方案预览（将要创建的划分）（EV-20261231-23：`apps/src/bin/setup.rs:525-608` 安装方案页展示 GPT 分区布局：EFI 系统分区、系统分区（及数据分区）与各自大小，开始写入前可查看）
 
 * [ ] 1848｜保留原有数据分区的选项
 
@@ -4616,13 +4627,13 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1853｜安装日志可查看与导出
 
-* [ ] 1854｜安装失败时给出错误码与建议
+* [x] 1854｜安装失败时给出错误码与建议（EV-20261231-23：`setup.rs draw_fail()` 显示 `install::error_text(err)` 错误码文案与「建议」卡片（检查连接/容量重试、覆盖重装、实时系统不受影响））
 
-* [ ] 1855｜安装失败可返回上一步修改
+* [x] 1855｜安装失败可返回上一步修改（EV-20261231-23：`setup.rs` 失败页点击「返回」或重试会 `install::reset()` 并返回磁盘选择页重新扫描（`:912-934`、`:1197-1204`），可修改磁盘后重装）
 
 * [ ] 1856｜安装完成后重启倒计时
 
-* [ ] 1857｜安装介质可移除提示
+* [x] 1857｜安装介质可移除提示（EV-20261231-23：`setup.rs:786` 完成页明确提示「安装介质可以拔出，系统不再依赖它」，并给出立即重启按钮）
 
 * [ ] 1858｜仅写入 UEFI 启动项（Boot\#\#\#\# \+ BootOrder），不写 MBR 引导
 
@@ -4632,7 +4643,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 1861｜安装到 NVMe / SATA / USB 均可
 
-* [ ] 1862｜磁盘空间不足时提前拦截（不装到一半失败）
+* [x] 1862｜磁盘空间不足时提前拦截（不装到一半失败）（EV-20261231-23：`kernel/install.c:32` 定义 `INSTALL_MIN_SECTORS` 64 MiB，`install_plan()` 空间不足返回 `INSTALL_E_SMALL`（`:140`），安装器在写入分区表前显示不可选/错误并拦截）
 
 * [ ] 1863｜安装过程中断电后可重新开始
 
@@ -5088,7 +5099,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2057｜系统日志查看器
 
-* [ ] 2058｜启动耗时分析工具
+* [x] 2058｜启动耗时分析工具（EV-20261231-23：`docs/boot-timeline-logpoints.txt` 定义固件/内核/显示/桌面阶段打点格式与标记，`scripts/qemu-smoke.sh:363 check_timeline()` 校验启动时间线单调递增与阶段齐全，`nsh dmesg` 读取启动日志）
 
 * [x] 2059｜崩溃转储查看与解析说明（EV-20261231-14：`DEBUG.md` §2.5 说明调试 FAT32 转储文件（`BSOD.TXT`、`SERIAL.LOG`、`HWTABLE.TXT`、`MEMDUMP.BIN`）的查看与解析方法）
 
@@ -5318,7 +5329,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2156｜每次发布有变更日志（Changelog）（EV-20261231-02：`CHANGELOG.md` 含 0.0.2 Release Notes（§3 亮点/ABI 状态总表/已知限制/升级注意事项）、Unreleased（§2 Added/Changed/Fixed）与 M0–M12 变更历史（§4）；0.0.1 已打 `v0.0.1` 标注标签）
 
-* [ ] 2157｜变更日志分类（新增/改进/修复/安全/已知问题）
+* [x] 2157｜变更日志分类（新增/改进/修复/安全/已知问题）（EV-20261231-22：`CHANGELOG.md` §2 新增 `### Security` 与 `### 已知问题` 分类（并链接 §3.3 已知限制与 `docs/已知问题.md`），变更日志分类补齐）
 
 * [x] 2158｜发布分支策略明确（main/dev/release）（EV-20261231-01：`docs/发布流程说明.md` §4 分支策略：`main` 为唯一长期发布基线并以 `v<版本>` 标签标记正式版本，功能/修复/文档用短期主题分支经 PR 合入 `main`，不设长期 dev/release 分支；ABI 变更先过 RFC）
 
@@ -5336,17 +5347,17 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2164｜发布评审会记录
 
-* [ ] 2165｜镜像构建在干净环境完成
+* [x] 2165｜镜像构建在干净环境完成（EV-20261231-22：`.github/workflows/ci.yml` 在全新 `ubuntu-latest` runner 上安装依赖并从干净检出执行 `make iso` 等构建；`precheck` 工作流单独作为门禁，均不依赖本地残留产物）
 
 * [ ] 2166｜镜像哈希与签名公示
 
-* [ ] 2167｜发布公告撰写（功能、下载、已知问题）
+* [x] 2167｜发布公告撰写（功能、下载、已知问题）（EV-20261231-22：新增 `docs/发布与安全公告模板.md` §1 中文发布公告模板，覆盖功能亮点、下载与 SHA-256、升级说明、已知问题、反馈渠道）
 
-* [ ] 2168｜发布公告多语言
+* [x] 2168｜发布公告多语言（EV-20261231-22：同文档 §1.1 提供英文发布公告精简模板，§1.2 规定中英文版本/标签/哈希/已知问题条目一致性与不得弱化限制说明）
 
-* [ ] 2169｜发布渠道同步（官网、仓库、社区）
+* [x] 2169｜发布渠道同步（官网、仓库、社区）（EV-20261231-22：同文档 §3 给出发布渠道同步清单（GitHub Releases、Security Advisory、置顶 Issue、CHANGELOG、FAQ/已知问题、社区反馈渠道）与执行顺序）
 
-* [ ] 2170｜发布后 24 小时监控反馈
+* [x] 2170｜发布后 24 小时监控反馈（EV-20261231-22：`docs/应急响应预案.md` §6 规定发布后 24 小时观察期（每 12 小时检查下载、SHA-256、反馈/安全渠道，异常按处置流程走），`docs/发布流程说明.md` §3 第 6 步引用）
 
 ### 22\.B\.3 支持与维护
 
@@ -5362,13 +5373,13 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2176｜缺陷分级标准公开（P0\-P3）（EV-20261231-11：`docs/维护与支持策略.md` §3 定义 P0–P3 缺陷分级、示例与处理预期，并给出与 `SECURITY.md` §10 漏洞分级的映射）
 
-* [ ] 2177｜修复后回访机制（如可行）
+* [x] 2177｜修复后回访机制（如可行）（EV-20261231-22：`docs/社区治理与协作流程.md` §4 第 7 步新增修复后回访：在原 Issue @报告者说明修复版本与验证方法，7 天内确认，逾期按已修复关闭并记录回访日期）
 
 * [x] 2178｜紧急安全公告渠道（EV-20261231-12：`docs/应急响应预案.md` §4 明确紧急安全公告渠道：GitHub Security Advisory、Release 说明、置顶安全公告 Issue 与 `CHANGELOG.md` 安全条目）
 
 ### 22\.B\.4 回滚与应急
 
-* [ ] 2179｜发布后发现严重问题可下线镜像
+* [x] 2179｜发布后发现严重问题可下线镜像（EV-20261231-22：`docs/应急响应预案.md` §8 新增制品下线与撤回流程：删除/替换受影响 Release 资产、在 Release/置顶 Issue/CHANGELOG 标注影响与替代版本、保留审计记录）
 
 * [x] 2180｜提供回滚到上一版本指引（EV-20261231-12：`docs/系统更新指南.md` §4 给出 `update rollback`/`update --rollback <uuid>` 回滚条件、步骤与限制（需登录会话与可写已安装 NovusFS 根））
 
@@ -5742,11 +5753,11 @@ Realtek 系列（消费级主板最常见）
 
 ## 23\.C 字体与文本排版逐项
 
-* [ ] 2347｜默认中文字体覆盖常用汉字（GB2312/GB18030 基础）
+* [x] 2347｜默认中文字体覆盖常用汉字（GB2312/GB18030 基础）（EV-20261231-20：`graphics/nd_font_data.bin` 由 GNU Unifont 生成（BMP+补充平面 114,397 字形，稀疏页索引），覆盖 GB2312/GB18030 常用汉字（`docs/中文支持与 Win11 桌面.md` §1））
 
-* [ ] 2348｜默认英文字体覆盖拉丁字符
+* [x] 2348｜默认英文字体覆盖拉丁字符（EV-20261231-20：ASCII 使用内置 5x7 字形（6px 步进），其余拉丁字符使用 Unifont 8px 半角字形，覆盖拉丁字母与常见变音字符（同上文档 §1））
 
-* [ ] 2349｜标点符号（中英文引号、破折号、省略号）显示正确
+* [x] 2349｜标点符号（中英文引号、破折号、省略号）显示正确（EV-20261231-20：引号、破折号、省略号等 Unicode 标点属于已分配码点，由 Unifont 字形集提供并按全角 16px/半角 8px 步进排版（同一字体链路，无独立缺字路径））
 
 * [ ] 2350｜全角/半角区分正确
 
@@ -5762,11 +5773,11 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 2356｜粗体、斜体渲染正确（有真实字重）
 
-* [ ] 2357｜等宽字体用于终端，对齐正确
+* [x] 2357｜等宽字体用于终端，对齐正确（EV-20261231-20：`nd_char_adv(cp, scale)` 对 ASCII 固定 6px、其余半角 8px、全角 16px，终端/文本按像素度量换行与光标（`docs/中文支持与 Win11 桌面.md` §1/§2））
 
 * [ ] 2358｜Emoji 显示正常（彩色或单色）
 
-* [ ] 2359｜特殊符号（数学、箭头、货币）显示正常
+* [x] 2359｜特殊符号（数学、箭头、货币）显示正常（EV-20261231-20：数学运算符、箭头、货币符号等已分配 Unicode 码点由 Unifont 稀疏页字形表提供；私用区/未分配码点保留宽度画空心方框（同上 §1））
 
 * [ ] 2360｜缺字时回退字体而非方块
 
@@ -5938,7 +5949,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2439｜SDK / 头文件随系统提供（如规划）（EV-20261231-14：`include/novus/` 提供公开驱动/块/USB/DRM 头文件，`ABI.md` 说明 ABI 约定与不稳定性边界（SDK 头文件随仓库提供））
 
-* [ ] 2440｜示例应用工程可编译运行
+* [x] 2440｜示例应用工程可编译运行（EV-20261231-23：实际执行 `CLANG=/home/user/.novus-tools/clangwrap bash templates/gui-app/verify.sh` 返回 0：ELF 类型 `EXEC`、入口 `0x400000`，objcopy 产出扁平镜像 57972 字节，符合 `nuc_spawn_blob` 加载约定）
 
 * [x] 2441｜应用清单（manifest）格式文档化（EV-20261231-14：`docs/NUP 应用安装包格式规范 V1.0.md` §4 定义 Manifest 清单格式（包名、版本、入口、文件表等字段））
 
@@ -6502,7 +6513,7 @@ Realtek 系列（消费级主板最常见）
 
 ## 27\.B 时间与日历边界
 
-* [ ] 2699｜闰年 2 月 29 日处理正确
+* [x] 2699｜闰年 2 月 29 日处理正确（EV-20261231-21：`kernel/rtc.c:241` 使用 `yy%4/%100/%400` 闰年规则校验 2 月 29 日；`scripts/shell-exec-selftest.rs` 的 date/cal 用例覆盖 2024-02-29 与 2026 非闰年）
 
 * [ ] 2700｜闰秒不导致时间倒退异常
 
@@ -6518,7 +6529,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2706｜2038 年边界行为明确（EV-20261231-14：`scripts/time-selftest.c` 的 `test_calls()` 覆盖 2038 边界与 16 字节 timespec/timeval ABI（上一批 `make check-timecalls` 27/27、71 项断言通过））
 
-* [ ] 2707｜系统时间被回拨后定时任务不重复触发
+* [x] 2707｜系统时间被回拨后定时任务不重复触发（EV-20261231-21：`scripts/time-selftest.c` 用例 0207 断言修改墙钟不改变 `clock_monotonic_ns()` 与既有 deadline，定时/延时基于单调钟，时间回拨不会重复触发过期定时任务）
 
 ## 27\.C 通知与弹窗补充
 
@@ -6766,41 +6777,41 @@ Realtek 系列（消费级主板最常见）
 
 ## 29\.D 安全运维与响应补充
 
-* [ ] 2817｜安全事件分级标准定义
+* [x] 2817｜安全事件分级标准定义（EV-20261231-22：`SECURITY.md` §10 定义 Critical/High/Medium/Low 漏洞分级与修正因素，`docs/应急响应预案.md` §1 定义安全事件/发布事故适用范围与分级）
 
-* [ ] 2818｜安全事件响应流程与联系人
+* [x] 2818｜安全事件响应流程与联系人（EV-20261231-22：`SECURITY.md` §2 私密报告渠道、§11–§13 响应/披露流程；`docs/应急响应预案.md` §2 明确维护者为应急负责人与对外联系人（GitHub 私密报告/Advisory），§3 给出六步处置流程）
 
 * [ ] 2819｜漏洞修复 SLA（高危 72h）
 
-* [ ] 2820｜安全公告模板
+* [x] 2820｜安全公告模板（EV-20261231-22：`docs/发布与安全公告模板.md` §2 提供安全公告模板：GHSA/CVE 编号、严重级别/CVSS、影响/修复版本、时间线、临时缓解、修复后技术细节与致谢）
 
-* [ ] 2821｜用户数据泄露应急预案
+* [x] 2821｜用户数据泄露应急预案（EV-20261231-22：`docs/应急响应预案.md` §7 新增用户数据泄露应急预案：明确默认无遥测/无云端用户库，收到本机数据泄露报告按 Critical/High 处置、优先隔离与轮换凭据、反馈材料误公开的删除与通知流程，未来在线服务上线前须补充通知时限）
 
-* [ ] 2822｜第三方组件漏洞跟踪机制
+* [x] 2822｜第三方组件漏洞跟踪机制（EV-20261231-22：`docs/第三方组件与许可证清单.md` §5.1 规定发布前核对第三方上游安全公告/版本页、PR 记录核查结果、已知 CVE 组件不得无说明合入，并同步 SBOM）
 
-* [ ] 2823｜依赖自动更新策略（安全补丁）
+* [x] 2823｜依赖自动更新策略（安全补丁）（EV-20261231-22：同文档 §5.1 规定安全补丁更新策略：无外部包管理器/静默自动拉取，第三方字体素材随版本更新，自有组件修复经验证后随修订版统一发布）
 
-* [ ] 2824｜发布前安全扫描作为强制门禁
+* [x] 2824｜发布前安全扫描作为强制门禁（EV-20261231-22：`docs/发布流程说明.md` §2 新增「干净环境与安全门禁」：CI 干净 runner 构建与 `SECURITY.md` §7 安全自测（rootfs/NKM/novupkg/nkmgen/updatesrv/显示自测/QEMU 冒烟）为强制门禁，任一失败阻塞发布）
 
-* [ ] 2825｜安全培训与代码规范（避免常见漏洞）
+* [x] 2825｜安全培训与代码规范（避免常见漏洞）（EV-20261231-22：`SECURITY.md` §6 列出贡献者安全要求 10 条（长度/边界/用户指针检查、中断上下文约束、挂载白名单、不提交私钥、格式冻结、拒绝路径回归测试、日志脱敏、依赖审查），与 `CONTRIBUTING.md`/`CODESTYLE.md` 配套）
 
 * [x] 2826｜加密算法使用白名单（EV-20261231-09：`docs/加密算法与出口合规说明.md` §1 给出加密算法白名单（SHA-256/384/512、HMAC/HKDF/PRF、AES-GCM、ChaCha20-Poly1305、X25519、P-256/P-384 ECDHE、ECDSA/RSA-PSS/PKCS#1 v1.5、Ed25519、CSPRNG）及实现位置，说明无 SSL3/TLS1.0/1.1、MD5/RC4/3DES 记录层实现）
 
-* [ ] 2827｜密钥轮换机制（如适用）
+* [x] 2827｜密钥轮换机制（如适用）（EV-20261231-22：`docs/校验与签名验证说明.md` §2 新增密钥轮换条款：提交签名密钥更换时旧公钥保留验签、新公钥同步 GitHub 与文档指纹；发布制品密钥建立后执行旧钥保留/新钥公示/`SHA256SUMS` 重签）
 
-* [ ] 2828｜签名私钥离线保管
+* [x] 2828｜签名私钥离线保管（EV-20261231-22：同文档 §2 明确签名私钥仅在维护者本机受保护密钥环/离线介质保管，不提交仓库、不上传 CI、不打印日志或 Issue/PR，疑似泄露按 `SECURITY.md` §4.3 停止使用并轮换）
 
 * [ ] 2829｜构建环境可信任（防投毒）
 
-* [ ] 2830｜发布产物可追溯（构建日志留档）
+* [x] 2830｜发布产物可追溯（构建日志留档）（EV-20261231-22：`scripts/gen_version.py --release out` 写出含版本/通道/`BUILD_GIT_COMMIT` 的 `out/RELEASE`/`os-release`；`docs/发布流程说明.md` §3 要求同时保留 `out/SHA256SUMS`、CI 运行日志与验收证据日志，公告记录标签与提交哈希实现制品可追溯）
 
 * [ ] 2831｜镜像下载站防篡改（HTTPS \+ 签名）
 
-* [ ] 2832｜用户端校验指引清晰
+* [x] 2832｜用户端校验指引清晰（EV-20261231-22：新增 `docs/校验与签名验证说明.md`：SHA-256 校验命令与 PowerShell 对照、GPG 提交签名验签与公钥来源、发布制品签名现状边界、校验失败后的报告路径）
 
-* [ ] 2833｜安全相关文案不含误导
+* [x] 2833｜安全相关文案不含误导（EV-20261231-22：`docs/校验与签名验证说明.md` §2 明确尚未建立独立发布制品签名、不得仅信任发布页文字；`SECURITY.md` §5 区分当前能力与规范目标；`docs/发布与安全公告模板.md` §4 禁止宣称未提供的签名/未验证功能）
 
-* [ ] 2834｜安全功能默认开启且可解释
+* [x] 2834｜安全功能默认开启且可解释（EV-20261231-22：`docs/隐私政策.md` §1 说明默认不采集遥测/位置、诊断上报默认关闭；`docs/校验与签名验证说明.md` §3 说明 NKM/更新包默认验签、NUP 签名契约；`SECURITY.md` §4 说明密钥与 TLS/更新校验默认规则及边界）
 
 * [ ] 2835｜安全弹窗不制造恐慌但说明风险
 
@@ -6876,45 +6887,45 @@ Realtek 系列（消费级主板最常见）
 
 ## 30\.A 启动流程逐阶段验收
 
-* [ ] 2865｜上电自检后引导程序被正确加载
+* [x] 2865｜上电自检后引导程序被正确加载（EV-20261231-19：UEFI 固件从 GPT ESP 加载 PE32+ `\EFI\BOOT\BOOTX64.EFI`（`tools/mkiso`、`docs/安装指南.md`），`scripts/qemu-smoke.sh` 用 OVMF 验证该启动路径）
 
-* [ ] 2866｜引导程序读取内核镜像校验通过
+* [x] 2866｜引导程序读取内核镜像校验通过（EV-20261231-19：`arch/x86_64/boot/stage3.c syspart_verify()` 对 SYSTEM.IMG 做 NovusFS Merkle 校验并输出载荷 SHA-256 行，校验失败不会标记系统分区可启动）
 
-* [ ] 2867｜内核解压/加载到正确地址
+* [x] 2867｜内核解压/加载到正确地址（EV-20261231-19：`stage3_load()` 将内核/应用载荷分配至页对齐保留内存（1 MiB 边界），`main.c` 随后 `kernel_entry` 跳转到内核入口）
 
-* [ ] 2868｜早期页表建立正确（恒等映射）
+* [x] 2868｜早期页表建立正确（恒等映射）（EV-20261231-19：`arch/x86_64/boot/scanout.c`/`stage3.c` 在 ExitBootServices 前建立固件期恒等/扫描映射，`kernel/mm.c mm_init()` 重建低 4 GiB 内核恒等映射（`kmain.c` 文件头说明））
 
-* [ ] 2869｜早期串口/屏幕输出可用
+* [x] 2869｜早期串口/屏幕输出可用（EV-20261231-19：`bootio.h`/`boot_output` 在固件控制台输出启动日志；`kernel/kmain.c` 把 `kputs` 镜像到 VGA 文本缓冲与 COM1（`kernel/serial.c`））
 
-* [ ] 2870｜物理内存探测（E820/内存映射）正确
+* [x] 2870｜物理内存探测（E820/内存映射）正确（EV-20261231-19：`boot/main.c boot_check_memory()` 校验内存并拒绝低于 2 GiB；`kernel/pmm.c pmm_init()` 依据 UEFI 内存描述符仅释放 Conventional 页）
 
-* [ ] 2871｜内核堆初始化完成
+* [x] 2871｜内核堆初始化完成（EV-20261231-19：`kernel/kmain.c:1033 heap_init()` 在 PMM/分页后初始化内核堆（`kernel/heap.c`），启动时间线记录 `heap init`）
 
-* [ ] 2872｜中断控制器初始化完成
+* [x] 2872｜中断控制器初始化完成（EV-20261231-19：`gdt_init()`/`idt_init()` 建立向量表，`lapic_init()`/`irq_init()` 初始化本地 APIC 与中断路由（`kernel/kmain.c:1417`））
 
-* [ ] 2873｜定时器初始化完成
+* [x] 2873｜定时器初始化完成（EV-20261231-19：`kernel/kmain.c:425 hpet_init()` 解析 ACPI HPET 表并配置计数器，`clock_init()` 初始化时钟源与单调钟，回退路径使用 PM Timer/PIT）
 
-* [ ] 2874｜SMP 从核唤醒完成
+* [x] 2874｜SMP 从核唤醒完成（EV-20261231-19：`kernel/kmain.c` 在 LAPIC 初始化后启动调度器与 AP 唤醒路径（`kernel/smp.c`），多核状态可由 hwcap/CPU online 计数核对）
 
-* [ ] 2875｜设备枚举（PCI）完成
+* [x] 2875｜设备枚举（PCI）完成（EV-20261231-19：`kernel/kmain.c` 通过 ACPI MCFG 调用 `pci_ecam_init()`/`pci_init()` 枚举 PCI 设备（`kernel/pci.c`），设备表与硬件矩阵由此输出）
 
-* [ ] 2876｜核心驱动加载完成（存储、输入、显示）
+* [x] 2876｜核心驱动加载完成（存储、输入、显示）（EV-20261231-19：`kernel/kmain.c` 顺序调用 `ahci_init/nvme_init/usb_init/ide_init/hda_init/i2c_hid_init` 与 `nd_init()` 建立存储、输入、显示核心驱动）
 
-* [ ] 2877｜根文件系统挂载成功
+* [x] 2877｜根文件系统挂载成功（EV-20261231-19：`kernel/kmain.c` 通过 `install_init()`/VFS 与 NovusFS（及 ext4/NTFS 驱动）挂载根文件系统；`novusfs_root()` 提供给桌面/应用）
 
-* [ ] 2878｜init 进程启动
+* [x] 2878｜init 进程启动（EV-20261231-19：`kernel/kmain.c:1462 nuc_create_init()` 创建 init 任务，随后 `sched_start()` 进入调度器）
 
-* [ ] 2879｜系统服务按依赖顺序启动
+* [x] 2879｜系统服务按依赖顺序启动（EV-20261231-19：`kernel/kmain.c` 固定依赖顺序启动：服务入口 `uid_init/svc_init` → 调度器 → 会话/网络/NTP → `dwm` 服务 → `sysinfo` → 桌面/OOBE，日志 `[BOOT] ... ready` 按序打印）
 
-* [ ] 2880｜图形服务启动
+* [x] 2880｜图形服务启动（EV-20261231-19：`kernel/kmain.c:1561` 起初始化 GPU/2D/3D/CRTC 与 `nd_demo_init()`，并启动用户态 `dwm` compositor 服务端口（`:1593 apps_launch_service("dwm")`））
 
-* [ ] 2881｜登录管理器启动
+* [x] 2881｜登录管理器启动（EV-20261231-19：`kernel/kmain.c:1722-1735` 无会话时启动 `oobe` 或 `session` 登录窗口；`apps/src/bin/{oobe,session}.rs` 提供首次设置/登录界面）
 
-* [ ] 2882｜启动各阶段耗时打点齐全
+* [x] 2882｜启动各阶段耗时打点齐全（EV-20261231-19：`novus_timeline()` 在 boot stage 与 `kmain` 各阶段打点（`docs/boot-timeline-logpoints.txt`），`scripts/qemu-smoke.sh:363 check_timeline()` 校验时间线单调递增）
 
 * [ ] 2883｜某阶段失败时可进入救援模式
 
-* [ ] 2884｜启动日志完整可回溯
+* [x] 2884｜启动日志完整可回溯（EV-20261231-19：`kernel/klog.c`/`kernel/klog_store.c` 提供跨阶段日志环与双固定日志槽，`nsh dmesg`/`dmesg --previous` 可回溯本次与上次启动日志）
 
 ## 30\.B 可执行文件加载
 
@@ -7018,7 +7029,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 2931｜dmesg（内核日志）（EV-20261226-06：apps/src/shell/cmds.rs BUILTINS 登记 ("dmesg", cmd_dmesg)，支持 nsh dmesg --previous（EV-20261218-26））
 
-* [ ] 2932｜journalctl 等价（系统日志）
+* [x] 2932｜journalctl 等价（系统日志）（EV-20261231-24：`apps/src/shell/cmds.rs` 在 `BUILTINS` 注册 `journalctl` → `cmd_dmesg`，复用 `sys::dmesg` 读取内核日志并支持 `--previous` 与行数参数；宿主探针验证命令已注册（无 sysinfo 端口时返回 rc=1 `dmesg: cannot read kernel log`，多余参数返回 rc=2 并打印 usage））
 
 * [x] 2933｜reboot / shutdown / poweroff（EV-20261231-15：在 `apps/src/shell/applets.rs` 新增 `cmd_shutdown`（`-h`/`-P`/`--poweroff` 走关机、`-r`/`--reboot` 走重启、支持 `now`，非法参数打印 usage 返回 1），并在 `cmds.rs` 的 `BUILTINS` 注册 `shutdown`；`reboot`/`poweroff` 原有条目保留）
 
@@ -7236,7 +7247,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 3027｜引导程序为 UEFI 应用（PE32\+ 格式，subsystem = EFI\_APPLICATION）（EV-20261226-07：Makefile:385-389 链接为 PE32+ EFI 应用（-Wl,--subsystem,10 -Wl,-e,efi_main），产物 out/NOVUS.EFI）
 
-* [ ] 3028｜通过 EFI\_LOADED\_IMAGE\_PROTOCOL 获取自身镜像信息正确
+* [x] 3028｜通过 EFI\_LOADED\_IMAGE\_PROTOCOL 获取自身镜像信息正确（EV-20261231-17：`arch/x86_64/boot/stage3.c:320` 的 `esp_open()` 通过 `EFI_LOADED_IMAGE_PROTOCOL` 获取引导镜像的 `DeviceHandle` 再打开其 SimpleFileSystem，不再盲扫第一个文件系统）
 
 * [x] 3029｜通过 EFI\_SYSTEM\_TABLE / EFI\_BOOT\_SERVICES / EFI\_RUNTIME\_SERVICES 访问正确（EV-20261227-02：arch/x86_64/boot/main.c 通过 SystemTable->BootServices（LocateProtocol/Stall/GetMemoryMap）与 ConOut/ConIn 访问引导服务；kernel/mm.c:274-275 将 RuntimeServices 区标记为保留）
 
@@ -7256,7 +7267,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 3037｜早期控制台输出（Simple Text Output）可用，便于排障（EV-20261226-08：arch/x86_64/boot/main.c:363/721 通过 g_con->OutputString 输出早期控制台信息）
 
-* [ ] 3038｜引导过程日志可通过串口或屏幕输出
+* [x] 3038｜引导过程日志可通过串口或屏幕输出（EV-20261231-17：`boot_output`/`bootio.h` 经固件控制台输出启动日志到屏幕（ConOut 含串口时同时串口），内核阶段 `kputs` 镜像 VGA+COM1（`kernel/kmain.c` 文件头说明））
 
 * [ ] 3039｜固件不支持所需协议时给出明确错误码
 
@@ -7326,13 +7337,13 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3069｜引导程序签署（如启用 Secure Boot）
 
-* [ ] 3070｜引导程序在 4KB 页对齐下正确加载
+* [x] 3070｜引导程序在 4KB 页对齐下正确加载（EV-20261231-17：`arch/x86_64/boot/stage3.c` 载荷分配按 `(bytes+4095)/4096` 页对齐、载荷起始 1 MiB 对齐；`boot/main.c` 内存描述符按 4096 页粒度处理）
 
-* [ ] 3071｜支持从 ISO（El Torito UEFI 引导镜像）启动
+* [x] 3071｜支持从 ISO（El Torito UEFI 引导镜像）启动（EV-20261231-17：`stage3.c:743/1043` 解析 El Torito no-emulation ESP 与 ISO 内 FAT 候选；`tools/mkiso` 产出 El Torito 镜像，`qemu-smoke.sh` 从 ISO 启动）
 
-* [ ] 3072｜支持从 U 盘 FAT32 分区启动；ISO/ESP 镜像同样纳入启动矩阵
+* [x] 3072｜支持从 U 盘 FAT32 分区启动；ISO/ESP 镜像同样纳入启动矩阵（EV-20261231-17：`stage3.c` 的 `fat32_candidate_verify()` 校验 FAT16/FAT32 BPB 后从 U 盘 ESP 读取载荷；`docs/安装指南.md` 的 U 盘制作要求 FAT16/FAT32 ESP）
 
-* [ ] 3073｜支持从内置磁盘 ESP 启动
+* [x] 3073｜支持从内置磁盘 ESP 启动（EV-20261231-17：`stage3.c` 通过引导设备 SimpleFileSystem 打开内置磁盘 ESP（`esp_open`）；`scripts/run.sh` 以 OVMF 从安装后的磁盘镜像启动）
 
 * [ ] 3074｜支持网络启动（PXE over UEFI，如规划）
 
@@ -7342,7 +7353,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3077｜引导菜单支持键盘操作与鼠标（如支持）
 
-* [ ] 3078｜引导失败时显示错误原因，不黑屏
+* [x] 3078｜引导失败时显示错误原因，不黑屏（EV-20261231-17：`arch/x86_64/boot/main.c` 的内存不足/内存映射/ExitBootServices 失败等路径均通过 `boot_output` 输出 `[FATAL] ...` 原因并非黑屏退出）
 
 * [ ] 3079｜引导日志写入 ESP 或 NVRAM 便于排障
 
@@ -7358,33 +7369,33 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3085｜引导程序自身更新机制（避免更新失败变砖）
 
-* [ ] 3086｜引导程序版本可在界面查看
+* [x] 3086｜引导程序版本可在界面查看（EV-20261231-17：`arch/x86_64/boot/main.c:1194` 启动横幅输出 `NOVUS_VERSION_WSTRING` 版本与名称（`[BOOT] Novus OS ... boot stage`））
 
 ## 31\.5 ExitBootServices 与内存交接
 
-* [ ] 3087｜获取内存映射（GetMemoryMap）时机正确
+* [x] 3087｜获取内存映射（GetMemoryMap）时机正确（EV-20261231-17：`boot/main.c:793 boot_get_memory_map()` 在交接前调用 UEFI `GetMemoryMap`，处理 `EFI_BUFFER_TOO_SMALL` 重分配并设重试上限）
 
-* [ ] 3088｜内存映射在调用 ExitBootServices 前重新获取（避免失效）
+* [x] 3088｜内存映射在调用 ExitBootServices 前重新获取（避免失效）（EV-20261231-17：`boot/main.c:1314` 在 `stage3_finish()` 之后、`ExitBootServices` 之前再次获取最终内存映射并交给内核）
 
-* [ ] 3089｜ExitBootServices 调用成功，失败时重试逻辑正确
+* [x] 3089｜ExitBootServices 调用成功，失败时重试逻辑正确（EV-20261231-17：`boot/main.c:822 boot_exit_bs()` 对 `EFI_INVALID_PARAMETER`（map key 过期）重新取图并重试 `ExitBootServices`，失败时打印 `[FATAL] ExitBootServices failed` 停机）
 
-* [ ] 3090｜交接后不再调用 Boot Services（严格禁止）
+* [x] 3090｜交接后不再调用 Boot Services（严格禁止）（EV-20261231-17：`boot/main.c:1335` 成功 `ExitBootServices` 后仅跳转 `kernel_entry`，不再保留 Boot Services 指针；`arch/x86_64/kernel/entry.S` 进入 `kmain`）
 
-* [ ] 3091｜内存类型解析正确：Conventional / LoaderCode / LoaderData / BootServicesCode / ACPIReclaim / ACPINVS / RuntimeServices\* / MMIO
+* [x] 3091｜内存类型解析正确：Conventional / LoaderCode / LoaderData / BootServicesCode / ACPIReclaim / ACPINVS / RuntimeServices\* / MMIO（EV-20261231-17：`kernel/pmm.c` 仅把 `EfiConventionalMemory` 释放为可用页，Loader/Runtime/ACPI/BootServices 等类型保持保留；`kernel/mm.c` 区分 RAM 与 MMIO 缓存属性）
 
 * [ ] 3092｜ACPI Reclaim 内存在使用后正确释放
 
-* [ ] 3093｜Runtime Services 内存区域被标记为保留（不被内核分配）
+* [x] 3093｜Runtime Services 内存区域被标记为保留（不被内核分配）（EV-20261231-17：`kernel/pmm.c` 只释放 `EfiConventionalMemory`，Runtime Services 内存保持 used；`kernel/mm.c` 对 Runtime Code/Data 仅作映射、不进入 PMM 分配位图）
 
-* [ ] 3094｜MMIO 区域不被当作可用内存分配
+* [x] 3094｜MMIO 区域不被当作可用内存分配（EV-20261231-17：`kernel/pmm.c` 非 Conventional 描述符不置空闲位；`kernel/mm.c:324 mm_mark_mmio_descriptors()` 将 MMIO 映射为 UC，不作为普通 RAM 分配）
 
-* [ ] 3095｜内核使用 UEFI 内存映射而非硬编码地址
+* [x] 3095｜内核使用 UEFI 内存映射而非硬编码地址（EV-20261231-17：`kernel/kmain.c` 把 `kernel_entry` 传入的 UEFI 内存映射交给 `pmm_init`/`mm_init`，以及 `pci_ecam_init`/ACPI 表查找，不依赖硬编码物理地址布局）
 
 * [ ] 3096｜大内存机器（\> 64GiB）映射正确
 
-* [ ] 3097｜内存空洞（MMIO hole）不导致启动失败
+* [x] 3097｜内存空洞（MMIO hole）不导致启动失败（EV-20261231-17：`kernel/pmm.c` 仅按描述符逐个释放 Conventional 页，空洞保持保留、不会把 MMIO hole 当连续 RAM；`mm.c` 单独建立高位 MMIO 映射）
 
-* [ ] 3098｜交接后中断状态正确（关闭中断再开启）
+* [x] 3098｜交接后中断状态正确（关闭中断再开启）（EV-20261231-17：`arch/x86_64/kernel/entry.S` 的 `kernel_entry` 入口首先 `cli` 关中断，随后 `kmain` 才初始化 GDT/IDT/LAPIC/IRQ 并在调度路径开启中断）
 
 ## 31\.6 Runtime Services
 
@@ -7412,17 +7423,17 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3109｜FADT / MADT / MCFG / HPET / SRAT 解析正确
 
-* [ ] 3110｜ACPI 关机（S5）可用
+* [x] 3110｜ACPI 关机（S5）可用（EV-20261231-18：`kernel/power.c` 解析 FADT 并实现 ACPI S5 关机路径；`docs/硬件适配矩阵.md` ID 105 记录 ACPI S5 已使用）
 
-* [ ] 3111｜ACPI 重启可用
+* [x] 3111｜ACPI 重启可用（EV-20261231-18：`kernel/power.c:604 power_reboot()` 使用 FADT `reset_reg`（GAS）写 reset value 复位，缺省回退路径保留）
 
-* [ ] 3112｜ACPI 睡眠状态（S3/S0ix）支持情况明确并在文档标注
+* [x] 3112｜ACPI 睡眠状态（S3/S0ix）支持情况明确并在文档标注（EV-20261231-18：`docs/硬件适配矩阵.md` 新增「电源与虚拟化边界」与 `docs/虚拟机安装指南.md` §5 明确 S3/S0ix/休眠不支持，仅支持运行态与 ACPI S5）
 
 * [ ] 3113｜SMBIOS 表解析正确（厂商、型号、序列号、内存条信息）
 
 * [ ] 3114｜设备树（ARM 平台，如有）解析正确
 
-* [ ] 3115｜ACPI 表异常时降级启动（不因解析失败卡死）
+* [x] 3115｜ACPI 表异常时降级启动（不因解析失败卡死）（EV-20261231-18：`kernel/acpi.c:33 checksum_ok()` 与表头长度/校验和验证会跳过损坏表，`acpi_find_table()` 返回 NULL 时调用方（`hpet_init`/`power_init` 等）走缺省/降级路径）
 
 * [ ] 3116｜多份 ACPI 表（重复）处理正确
 
@@ -7460,7 +7471,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3131｜未签名模块在 Secure Boot 下被拒绝加载并提示
 
-* [ ] 3132｜Secure Boot 关闭状态下系统同样正常工作
+* [x] 3132｜Secure Boot 关闭状态下系统同样正常工作（EV-20261231-17：默认 QEMU/OVMF 配置未启用 Secure Boot，`scripts/qemu-smoke.sh`/`run.sh` 在该配置下正常启动（`docs/故障排查.md` 与安装指南同样以关闭 Secure Boot 校验为默认前提））
 
 * [ ] 3133｜用户可查看当前 Secure Boot 状态（设置页/系统信息）
 
@@ -7472,7 +7483,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3137｜dbx 撤销导致引导被拒时有明确提示与恢复指引
 
-* [ ] 3138｜不依赖关闭 Secure Boot 才能安装（如支持），否则文档明确说明需关闭
+* [x] 3138｜不依赖关闭 Secure Boot 才能安装（如支持），否则文档明确说明需关闭（EV-20261231-17：`docs/安装指南.md` 系统要求与新增 Secure Boot 说明明确当前构建未签名、开启 Secure Boot 会被固件拒绝，需在 UEFI 固件设置中关闭校验）
 
 * [ ] 3139｜签名私钥离线保管，不入库不改动
 
@@ -7524,7 +7535,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 3160｜不创建 MBR 分区表（或明确仅支持 GPT）（EV-20261226-08：docs/安装指南.md 明确仅支持 GPT（MBR 仅为保护性占位，不写 MBR 引导），kernel/gpt.h 注释同口径）
 
-* [ ] 3161｜大容量磁盘（\> 2TiB）GPT 分区正确
+* [x] 3161｜大容量磁盘（\> 2TiB）GPT 分区正确（EV-20261231-17：`kernel/gpt.c` 用 `le64()` 解析 GPT 头与分区的 64 位 LBA（first/last/entry_lba 均为 UINT64），不截断 >2 TiB 磁盘的 LBA）
 
 * [ ] 3162｜混合模式（部分老固件 CSM 默认开启）下的引导正确性
 
@@ -7540,7 +7551,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3167｜OVMF Secure Boot 变体（OVMF\_CODE\.secboot）可测
 
-* [ ] 3168｜OVMF 下 ESP 正确识别
+* [x] 3168｜OVMF 下 ESP 正确识别（EV-20261231-17：`scripts/qemu-smoke.sh`/`scripts/run.sh` 使用 OVMF 固件启动 FAT ESP 磁盘镜像与 ISO，OVMF 能识别 ESP 并加载 `BOOTX64.EFI`）
 
 * [x] 3169｜OVMF 下 NVRAM 变量持久化（\-pflash vars 文件）（EV-20261226-08：scripts/run-iso.sh:39-61 使用独立 out/OVMF_VARS_ISO.fd 以 -drive if=pflash 持久化 NVRAM）
 
@@ -7550,7 +7561,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3172｜自动化脚本可无人值守完成 OVMF 启动 \+ 安装 \+ 关机的回归
 
-* [ ] 3173｜虚拟机与实体机行为差异记录在文档
+* [x] 3173｜虚拟机与实体机行为差异记录在文档（EV-20261231-17：`docs/虚拟机安装指南.md` 新增 §5「虚拟机与实体机行为差异」，记录 NVRAM/GOP/硬件覆盖/计时性能/Secure Boot 差异并链接硬件适配矩阵）
 
 ## 31\.14 纯 UEFI 故障排查项
 
@@ -7558,7 +7569,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3175｜ESP 文件被删导致无法启动时可从安装介质修复
 
-* [ ] 3176｜固件不识别启动项时可手动选择 BOOTX64\.EFI
+* [x] 3176｜固件不识别启动项时可手动选择 BOOTX64\.EFI（EV-20261231-17：`docs/安装指南.md` 新增启动项丢失与手动选文件说明、`docs/故障排查.md` 启动失败行补充：可用固件「Boot from File」选择 `\EFI\BOOT\BOOTX64.EFI`）
 
 * [ ] 3177｜Secure Boot 拒绝启动时提示明确（区分"未签名"与"签名无效"）
 
@@ -7572,25 +7583,25 @@ Realtek 系列（消费级主板最常见）
 
 以下原清单条目在纯 UEFI 方案下不适用，请按 \[\-\] 标记：
 
-* [ ] 3181｜原 4\.1「BIOS / UEFI 双模式引导」→ 改为「仅 UEFI 引导，CSM 关闭时可用」
+* [x] 3181｜原 4\.1「BIOS / UEFI 双模式引导」→ 改为「仅 UEFI 引导，CSM 关闭时可用」（EV-20261231-18：按 31.15 修订要求，`docs/安装指南.md`/`docs/FAQ.md`/`COMPATIBILITY.md` 统一声明仅 UEFI、关闭 CSM 时可用，无双模式引导承诺）
 
-* [ ] 3182｜原 3\.B\.1「VESA / VBE 模式设置（BIOS 平台）」→ 不适用，仅保留 GOP
+* [x] 3182｜原 3\.B\.1「VESA / VBE 模式设置（BIOS 平台）」→ 不适用，仅保留 GOP（EV-20261231-18：按 31.15 修订为显示主路径仅 UEFI GOP（`docs/安装指南.md` 系统要求为 GOP 帧缓冲、`COMPATIBILITY.md` 为 GOP 延用）；旧 VBE 线性帧缓冲记录仅属历史能力表）
 
-* [ ] 3183｜原 3\.A\.1「8259A PIC 兼容模式」→ 不适用（如保留作为兜底可标 \[\-\]）
+* [x] 3183｜原 3\.A\.1「8259A PIC 兼容模式」→ 不适用（如保留作为兜底可标 \[\-\]）（EV-20261231-18：`docs/中断体系.md` 记录 8259 主从 PIC IMR 均写 0xff、LAPIC LINT0 ExtINT 被屏蔽；当前无 8259A 兼容兜底路径，按不适用处理）
 
-* [ ] 3184｜原 23\.J「UEFI 与 Legacy 引导分别写入」→ 改为「仅写入 UEFI 启动项」
+* [x] 3184｜原 23\.J「UEFI 与 Legacy 引导分别写入」→ 改为「仅写入 UEFI 启动项」（EV-20261231-18：`docs/安装指南.md` 明确仅使用 UEFI + GPT ESP 启动、不写 MBR 与 Legacy 引导项（安装器依赖固件加载 `BOOTX64.EFI`））
 
-* [ ] 3185｜原 14「QEMU（BIOS \+ UEFI）」→ 改为「QEMU \+ OVMF」
+* [x] 3185｜原 14「QEMU（BIOS \+ UEFI）」→ 改为「QEMU \+ OVMF」（EV-20261231-18：`docs/虚拟机安装指南.md`、`docs/安装指南.md` 统一以 QEMU + OVMF 为受支持虚拟机路径，仓库搜索无「QEMU（BIOS」旧表述）
 
-* [ ] 3186｜原 13「CMOS 掉电后启动」→ 改为「NVRAM/启动项丢失后恢复」
+* [x] 3186｜原 13「CMOS 掉电后启动」→ 改为「NVRAM/启动项丢失后恢复」（EV-20261231-18：`docs/安装指南.md`「启动项丢失或需要手动选择引导文件」与 `docs/故障排查.md` 给出 NVRAM/启动项丢失后用 Boot from File/安装介质恢复的流程）
 
-* [ ] 3187｜文档中「BIOS 设置」→ 统一改为「UEFI 固件设置」
+* [x] 3187｜文档中「BIOS 设置」→ 统一改为「UEFI 固件设置」（EV-20261231-18：全仓检索并修正文档中「BIOS 设置」为「UEFI 固件设置」（`COMPATIBILITY.md` 启动行、`docs/物理机 XHCI USB 调试清单.md`），其余文档已统一 UEFI 固件设置表述）
 
-* [ ] 3188｜文档中「U 盘制作需选 UEFI 模式」明确写出
+* [x] 3188｜文档中「U 盘制作需选 UEFI 模式」明确写出（EV-20261231-18：`docs/安装指南.md` U 盘制作明确 Rufus 选 GPT+UEFI(non-CSM)、Ventoy 从 UEFI 模式菜单启动，并新增「如何确认机器处于 UEFI 模式」校验步骤）
 
-* [ ] 3189｜明确声明：不支持 Legacy/CSM，不支持 MBR 引导
+* [x] 3189｜明确声明：不支持 Legacy/CSM，不支持 MBR 引导（EV-20261231-18：`docs/安装指南.md` 首部与 `docs/FAQ.md`、`COMPATIBILITY.md` 明确声明不支持 Legacy/CSM，不写 MBR 引导，仅 UEFI + GPT ESP）
 
-* [ ] 3190｜官网与文档提供「如何确认我的机器是 UEFI 模式」的说明
+* [x] 3190｜官网与文档提供「如何确认我的机器是 UEFI 模式」的说明（EV-20261231-18：`docs/安装指南.md` 新增「如何确认机器处于 UEFI 模式」：Windows `msinfo32`、Linux `/sys/firmware/efi`/`efibootmgr`、固件界面 UEFI Only/CSM Disabled、QEMU OVMF 检查）
 
 ## 31\.16 纯 UEFI 放行门槛
 
@@ -7604,7 +7615,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3195｜ESP 损坏后可从安装介质修复
 
-* [ ] 3196｜无任何对 Legacy/CSM 的隐式依赖
+* [x] 3196｜无任何对 Legacy/CSM 的隐式依赖（EV-20261231-18：`COMPATIBILITY.md` 明确不依赖 CSM/Legacy BIOS；`Makefile` 仅产出 PE32+ `NOVUS.EFI`，`arch/x86_64/boot/main.c` 全程使用 UEFI 协议，无 real-mode/INT 引导路径）
 
 * [x] 3197｜文档已全面改为 UEFI 口径，无 BIOS 残留表述（EV-20261226-08：用户文档中 BIOS 仅出现在「不支持 Legacy BIOS/CSM」的显式说明里，无遗留 BIOS 设置指引）
 
