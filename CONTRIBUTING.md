@@ -571,7 +571,7 @@ fn cmd_xxx(shell: &mut Shell, cmd: &Cmd, stdin: &[u8], out: &mut dyn Sink) -> i3
 
 ## 9. 代码风格与提交规范
 
-仓库目前没有统一的 `clang-format`、`rustfmt.toml`、`.editorconfig`、CI、CODEOWNERS 或 issue/PR 模板。因此：
+仓库提供 `.clang-format`、`.github/` 下的 Issue/PR 模板与 precheck/CI 工作流（见 [预检查工作流](docs/预检查工作流.md)）；仍没有 `rustfmt.toml`、`.editorconfig` 与 `CODEOWNERS`。因此：
 
 - 遵循所在文件的既有风格和命名；不要为个人偏好做大规模无关注释/格式化改动。
 - C 与主机工具代码不引入新的 `-Wall -Wextra` 警告；自检脚本按 `-Werror` 要求处理。
@@ -771,3 +771,20 @@ bash scripts/irq-selftest.sh
 本项目采用 GPLv2：提交者保留版权，所有修改源码必须按 GPLv2 条款开源。详见 [LICENSE](LICENSE) 与 [COPYING](COPYING)。
 
 第三方设备驱动可按 [DRIVER-LICENSE.md](DRIVER-LICENSE.md) 以闭源方式分发（GPLv2 第 10 节额外权限），但不覆盖对项目源码的修改；闭源驱动同样必须通过 NKM 签名校验、只使用冻结 ABI，且不免除安全要求。
+
+
+## 贡献者许可与 DCO
+
+- 本项目采用 **Developer Certificate of Origin (DCO 1.1)** 机制，不要求单独签署纸质 CLA。每次提交请在提交信息末尾添加签署行：
+
+  ```text
+  Signed-off-by: Your Name <your-email@example.com>
+  ```
+
+- 使用 `git commit -s` 自动添加；`Signed-off-by` 表示你确认有权按 [LICENSE](LICENSE)/[COPYING](COPYING) 的 GPLv2 条款提交该贡献，并同意项目按相同条款分发。
+- 维护者在合并前检查签署行；缺少签署行的 PR 会被要求补充。第三方代码仍须登记到 `third_party/README.md` 与 [第三方组件与许可证清单](docs/第三方组件与许可证清单.md)。
+
+## 新贡献者任务与反馈响应
+
+- 入门任务清单见 [docs/新贡献者入门任务.md](docs/新贡献者入门任务.md)，适合首次贡献的文档、翻译、测试与低风险修复会在此列出。
+- 普通 Issue 在 5 个工作日内首次响应，分类与补丁计划见 [docs/反馈处理与补丁版本计划.md](docs/反馈处理与补丁版本计划.md)；安全漏洞不得走私开 Issue，请按 [SECURITY.md](SECURITY.md) §2 私密报告。

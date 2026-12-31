@@ -332,7 +332,7 @@ static PAIRS: &[(&str, &str)] = &[
     ("这是最后一次可以返回的页面。", "This is the last page you can go back from."),
     ("进度", "Progress"),
     ("进程", "Processes"),
-    ("进程:", "Process:"),
+    ("进程：", "Process:"),
     ("进行中…", "Running…"),
     ("连接 10.0.2.2:9000", "Connecting to 10.0.2.2:9000"),
     ("退出", "Exited"),

@@ -45,6 +45,13 @@ const H0: [u64; 8] = [
     0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
 ];
 
+/// SHA-384 initial hash value (first 64 bits of the fractional parts of
+/// the square roots of the 9th through 16th primes).
+const H384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+];
+
 /// Streaming SHA-512 state.
 pub struct Sha512 {
     state: [u64; 8],
@@ -55,8 +62,14 @@ pub struct Sha512 {
 
 impl Sha512 {
     pub const fn new() -> Self {
+        Sha512::with_initial(H0)
+    }
+
+    /// Shared constructor for SHA-384, which uses the same compression
+    /// function with a different initial state and a truncated digest.
+    const fn with_initial(state: [u64; 8]) -> Self {
         Sha512 {
-            state: H0,
+            state,
             block: [0u8; 128],
             used: 0,
             total: 0,
@@ -182,6 +195,37 @@ impl Sha512 {
 /// One-shot SHA-512 over `data`.
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
+    h.update(data);
+    h.finish()
+}
+
+
+/// Streaming SHA-384 (FIPS 180-4): SHA-512 compression with the SHA-384
+/// initial state, returning the first 48 bytes of the final state.
+pub struct Sha384 {
+    inner: Sha512,
+}
+
+impl Sha384 {
+    pub const fn new() -> Self {
+        Sha384 { inner: Sha512::with_initial(H384) }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 48] {
+        let full = self.inner.finish();
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&full[..48]);
+        out
+    }
+}
+
+/// One-shot SHA-384 over `data`.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut h = Sha384::new();
     h.update(data);
     h.finish()
 }

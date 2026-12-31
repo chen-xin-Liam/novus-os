@@ -99,6 +99,44 @@ int ntfs_size_sync(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
  * being emptied has to stop reporting the size it had before. */
 int ntfs_size_set(ntfs_fs_t *fs, UINT32 rec, UINT64 alloc, UINT64 real);
 
+/* Wall clock for the record timestamps. kernel/rtc.c exports rtc_unix(), and
+ * the host tests link their own definition, so the reference is weak here: a
+ * build with no clock leaves the record's times as they were instead of
+ * stamping them with 1970 (or, worse, writing 1601-01-01 over a real date). */
+extern UINT64 rtc_unix(void) __attribute__((weak));
+
+/* NTFS times are FILETIME: 100-ns ticks since 1601-01-01 UTC. */
+#define NTF_FILETIME_EPOCH 116444736000000000ull
+#define NTF_FILETIME_TICKS 10000000ull
+
+static inline UINT64 ntf_now_filetime(void) {
+  UINT64 (*clock_fn)(void) = rtc_unix;
+  UINT64 unix_s;
+
+  if (clock_fn == (UINT64 (*)(void))0) {
+    return 0u;
+  }
+  /* A clock that has not been set answers 0 (the RTC read failed or no RTC is
+   * present). That is "no time", not 1970: stamping it would write a
+   * confidently wrong date over a real one, so it is reported as absent. */
+  unix_s = clock_fn();
+  if (unix_s == 0u) {
+    return 0u;
+  }
+  return unix_s * NTF_FILETIME_TICKS + NTF_FILETIME_EPOCH;
+}
+
+/* Write `now` into a record's $STANDARD_INFORMATION and $FILE_NAME values.
+ * `birth` also moves the creation/access times, which only a freshly built
+ * record should do; every later change only touches modified / MFT-changed.
+ * A record with no clock (`now == 0`) is left alone. */
+void ntf_record_stamp(UINT8 *rec, UINT64 now, int birth);
+
+/* A name was added to `dir` or removed from it: move the directory's own
+ * modified / MFT-changed times, the way an index update on NTFS does. Returns
+ * 0 when the record was rewritten or there is no clock to write, -1 on I/O. */
+int ntf_dir_touch(ntfs_fs_t *fs, UINT32 dir);
+
 /* Format helpers. */
 int ntf_write_boot(ntfs_fs_t *fs, blkdev_t *dev, UINT64 bytes);
 

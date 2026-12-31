@@ -329,6 +329,85 @@ fn glob_match_impl(p: &[u8], n: &[u8], insensitive: bool) -> bool {
     ni == n.len()
 }
 
+/// Glob match for the patterns of `${NAME#pat}`, `${NAME%pat}` and
+/// `${NAME/pat/rep}`: identical to [`glob_match`], except that `lit[i]` marks
+/// the pattern byte at `i` as a literal. Quoting or backslash-escaping a
+/// wildcard inside the pattern (`${x#a\*}`, `${x#"$p"}`) therefore matches the
+/// byte itself instead of acting as `*`, `?` or `[...]`. `lit` may be shorter
+/// than `pat` (missing entries read as not literal).
+pub fn pat_match(pat: &[u8], lit: &[bool], name: &[u8]) -> bool {
+    pat_match_impl(pat, lit, 0, name, 0)
+}
+
+fn pat_match_impl(p: &[u8], lit: &[bool], mut pi: usize, n: &[u8], mut ni: usize) -> bool {
+    while pi < p.len() {
+        if pi < lit.len() && lit[pi] {
+            if ni >= n.len() || n[ni] != p[pi] {
+                return false;
+            }
+            pi += 1;
+            ni += 1;
+            continue;
+        }
+        match p[pi] {
+            b'*' => {
+                while pi + 1 < p.len() && p[pi + 1] == b'*' && !(pi + 1 < lit.len() && lit[pi + 1]) {
+                    pi += 1;
+                }
+                if pi + 1 == p.len() {
+                    return true;
+                }
+                let mut k = ni;
+                loop {
+                    if pat_match_impl(p, lit, pi + 1, n, k) {
+                        return true;
+                    }
+                    if k == n.len() {
+                        break;
+                    }
+                    k = decode_scalar(n, k).1;
+                }
+                return false;
+            }
+            b'?' => {
+                if ni >= n.len() {
+                    return false;
+                }
+                pi += 1;
+                ni = decode_scalar(n, ni).1;
+            }
+            b'[' => match parse_set(p, pi, false) {
+                Some((negated, ranges, count, next)) => {
+                    if ni >= n.len() {
+                        return false;
+                    }
+                    let (c, after) = decode_scalar(n, ni);
+                    if !set_contains(&ranges[..], count, c, negated) {
+                        return false;
+                    }
+                    pi = next;
+                    ni = after;
+                }
+                None => {
+                    if ni >= n.len() || n[ni] != p[pi] {
+                        return false;
+                    }
+                    pi += 1;
+                    ni += 1;
+                }
+            },
+            other => {
+                if ni >= n.len() || n[ni] != other {
+                    return false;
+                }
+                pi += 1;
+                ni += 1;
+            }
+        }
+    }
+    ni == n.len()
+}
+
 /// Split `path` into `(dir, name)` at the last `/`. For a path with no
 /// separator, `dir` is empty (caller uses the cwd).
 pub fn split(path: &[u8]) -> (&[u8], &[u8]) {

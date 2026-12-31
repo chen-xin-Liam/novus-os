@@ -32,6 +32,13 @@ const H0: [u32; 8] = [
     0x1f83d9ab, 0x5be0cd19,
 ];
 
+/// SHA-224 initial hash value (first 32 bits of the fractional parts of
+/// the square roots of the 9th through 16th primes).
+const H224: [u32; 8] = [
+    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
+    0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
+];
+
 /// Streaming SHA-256 state.
 pub struct Sha256 {
     state: [u32; 8],
@@ -42,8 +49,14 @@ pub struct Sha256 {
 
 impl Sha256 {
     pub const fn new() -> Self {
+        Sha256::with_initial(H0)
+    }
+
+    /// Shared constructor for SHA-224, which uses the same compression
+    /// function with a different initial state and a truncated digest.
+    const fn with_initial(state: [u32; 8]) -> Self {
         Sha256 {
-            state: H0,
+            state,
             block: [0u8; 64],
             used: 0,
             total: 0,
@@ -168,6 +181,37 @@ impl Sha256 {
 /// One-shot SHA-256 over `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
+    h.update(data);
+    h.finish()
+}
+
+
+/// Streaming SHA-224 (FIPS 180-4): SHA-256 compression with the SHA-224
+/// initial state, returning the first 28 bytes of the final state.
+pub struct Sha224 {
+    inner: Sha256,
+}
+
+impl Sha224 {
+    pub const fn new() -> Self {
+        Sha224 { inner: Sha256::with_initial(H224) }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finish(self) -> [u8; 28] {
+        let full = self.inner.finish();
+        let mut out = [0u8; 28];
+        out.copy_from_slice(&full[..28]);
+        out
+    }
+}
+
+/// One-shot SHA-224 over `data`.
+pub fn sha224(data: &[u8]) -> [u8; 28] {
+    let mut h = Sha224::new();
     h.update(data);
     h.finish()
 }

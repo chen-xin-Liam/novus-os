@@ -64,10 +64,18 @@ typedef struct {
   UINT32 type;
   UINT8  non_resident;
   UINT16 flags;      /* header bytes 0x0C..0x0D, see NTFS_ATTR_F_* */
+  /* Non-resident only: the compression unit exponent (header 0x1A), i.e. the
+   * unit is 1 << comp_exp clusters. 0 when the record does not carry one, in
+   * which case the LZNT1 read path uses Windows' 4 (sixteen 4 KiB clusters). */
+  UINT16 comp_exp;
   UINT8 *value;      /* resident value, or a runlist-decoded buffer */
   UINT32 value_len;
   UINT64 data_size;  /* non-resident */
   UINT64 alloc_size; /* non-resident */
+  /* Non-resident only: the valid data length (header 0x38). The bytes between
+   * it and data_size belong to the file but were never written, so they read
+   * as zeros. Equal to data_size on everything this driver writes. */
+  UINT64 init_size;
   ntfs_run_t runs[NTFS_MAX_RUNS];
   UINT32 n_runs;
 } ntfs_attr_t;

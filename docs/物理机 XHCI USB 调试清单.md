@@ -31,7 +31,7 @@
 ### 2.1 主板 xHCI 版本、固件与 ACPI
 
 - [ ] 记录每颗控制器的 `HCCPARAMS1`/`HCCPARAMS2`、`HCSParams1/2`。串口行 `[USB] window ... caplen=... hcs1=... hcs2=... hcc=...`（`usb.c:5199-5209`）与 `[USB] caps hcs1=... hcc1=... hcc2=... dboff=... rtsoff=...`（`usb.c:2695-2705`）都要留档。`hcc1[31:16]` 是 xHCI 扩展能力链偏移；为 0 时 `[USB] no extended capabilities: nothing to hand over`（`usb.c:2637`）。
-- [ ] Legacy Support 交接。若链上存在能力 ID 1，日志应为 `[USB] legacy sup=0x... -> 0x... (ownership taken)`；若尾部是 `(firmware still owns the ports)`（`usb.c:2651-2668`），固件仍持有端口，所有 `PORTSC.CCS` 都会读成 0，键盘在 BIOS 里能用而在 OS 里不可用。
+- [ ] Legacy Support 交接。若链上存在能力 ID 1，日志应为 `[USB] legacy sup=0x... -> 0x... (ownership taken)`；若尾部是 `(firmware still owns the ports)`（`usb.c:2651-2668`），固件仍持有端口，所有 `PORTSC.CCS` 都会读成 0，键盘在 UEFI 固件设置里能用而在 OS 里不可用。
 - [ ] 固件隐藏端口。`usb_init()` 用 PCI class `0x0c/0x03`、prog-if `0x30` 过滤（`usb.c:5100-5123`），并信任 Supported Protocol 能力表给出的端口范围（`usb.c:5264-5304`）。诊断页 `fw=` 行来自 boot stage 记录的固件设备路径（`usb.c:5756-5773`），与 `sp=` 行对照：固件说有而 `sp=` 没有，说明控制器没有暴露该范围。
 - [ ] `HCRST` 后的 CNR 等待。`[USB] xHCNR still set after HCRST`（`usb.c:2879`）表示 CONFIG/CRCR 写入可能被丢弃；`[USB] reset incomplete; leaving DMA rings untouched`（`usb.c:2821`）表示这次复位没有完成，后续 transfer 全都会失败。
 - [ ] PCIe 配置空间是否可见。诊断页 `pci=` / `c03=`（`usb.c:5746-5749`）分别统计 PCI 扫描总数和 class 03 设备数；`xh=` 为 0 而 `c03>0` 说明过滤条件或 prog-if 不匹配（例如只有 EHCI）。
@@ -119,7 +119,7 @@
 
 **关于编译开关的准确说明**：Kconfig 里与本调试相关的只有 `CONFIG_NOVUS_IRQ`（`Kconfig:189-196`，默认 y，依赖 `CONFIG_NOVUS_SCHED`），Makefile 把它转成 `-DCONFIG_NOVUS_IRQ=1|0`（`Makefile:335`）。**代码中不存在 `CONFIG_NOVUS_USB` 或 `CONFIG_NOVUS_XHCI` 这两个符号**；不要按不存在的开关去改配置。`CONFIG_NOVUS_IRQ=0` 时 `usb_irq_start()` 的整个函数体被 `#if` 去掉（`usb.c:792-819`），xHCI 永远轮询，但控制器/枚举其余逻辑不变。轮询本身没有独立编译开关，由 `irq_ok` 和运行期的 `never fired` 判定自动生效。
 
-1. **BIOS/固件设置**：打开 XHCI、关闭"USB 限制/USB 3.0 开关"之类的隐藏项；记录 BIOS 下键鼠是否工作。若主板有 Legacy USB 选项，记下开/关两种结果。目的是先判断 Legacy Support 交接（`usb.c:2632-2675`）。
+1. **BIOS/固件设置**：打开 XHCI、关闭"USB 限制/USB 3.0 开关"之类的隐藏项；记录 UEFI 固件设置下键鼠是否工作。若主板有 Legacy USB 选项，记下开/关两种结果。目的是先判断 Legacy Support 交接（`usb.c:2632-2675`）。
 2. **QEMU 基线**：`bash scripts/qemu-smoke.sh --scenario xhci` 使用 `-device qemu-xhci -device usb-kbd -device usb-mouse`（i440fx，`scripts/qemu-smoke.sh:81-82`、`:936-937`），检查 `out/qemu-smoke/serial-xhci.log` 的 usb.controller/usb.enumeration/usb.no-errors 三项（`scripts/qemu-smoke.sh:432-457`）。若你的基线用的是 `nec-usb-xhci`，单独保留那份日志，不要和脚本产物混用。`scripts/run.sh` 用 q35，但**没有显式挂 xHCI 设备**（`scripts/run.sh` 末尾的 `qemu-system-x86_64` 命令行），它只把 COM1 接到 stdio。
 3. **首次真机启动 + 串口**：接 COM1 抓全量串口日志。优先用 `usblog`：内核把同一份 log 镜像到 VGA 与 COM1（`kernel/klog.h:2-6`），并可由 `usblog_retry()` / `usblog_flush(1)` 落到启动介质（`kernel/usblog.c:1-20`、`kernel/usblog.h:14-20`）。按第 3 节顺序逐项打勾，停在第一个缺失项。
 4. **区分 MSI 与 INTx**：默认构建先看是否出现 `[USB] MSI-X controller=... vector=... apic=...` 或 `[USB] MSI controller=...`。若没有 MSI 行，说明能力链/向量池回退到了 INTx，检查 `-> interrupt driven` 是否出现。要强制走轮询路径，用 `CONFIG_NOVUS_IRQ=0` 重建一次，与默认构建对比：`=1` 时设备应完成枚举，`=0` 时完全没有 `irq:` / `MSI` 行但设备仍应枚举。若只有 `=0` 能枚举，问题在中断路由（MSI 消息、IOAPIC/LAPIC），不在 USB 控制器。

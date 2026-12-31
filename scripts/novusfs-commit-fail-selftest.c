@@ -59,6 +59,14 @@ static UINT32 fail_sb_backup_once; /* fail the next write to the backup SB */
 static UINT32 fail_sb_backup_always;
 static UINT32 backup_fired;
 
+/* Model a drive that acknowledges a primary-superblock write with an error
+ * after the whole block has already reached the medium (a write-back cache
+ * that reported failure on completion, or a controller that raised the error
+ * one command late).  The bytes are on the disk even though the caller was
+ * told the write did not happen. */
+static UINT32 fail_sb_primary_land;
+static UINT32 primary_land_fired;
+
 static int flush_stub(void *ctx) {
   (void)ctx;
   flush_no++;
@@ -125,6 +133,11 @@ int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *bufin) {
   }
   if (block == NOVUSFS_SB_BACKUP && fail_sb_backup_always != 0u) {
     backup_fired++;
+    return -1;
+  }
+  if (block == NOVUSFS_SB_PRIMARY && fail_sb_primary_land != 0u) {
+    memcpy(medium[block], bufin, NOVUSFS_BLOCK_SIZE);
+    primary_land_fired++;
     return -1;
   }
   memcpy(medium[block], bufin, NOVUSFS_BLOCK_SIZE);
@@ -420,6 +433,44 @@ int main(void) {
     CHECK(size == FILE_LEN);
     CHECK(file_matches(ino));
     printf("[COMMIT-FAIL] backup superblock failure: truncate rc=%d, remount size=%llu\n",
+           (int)trc, (unsigned long long)size);
+    novusfs_unmount(&fs);
+  }
+  /* Pass 5: the primary superblock write reports failure even though the
+   * new bytes reached the medium.  A failed flush must not leave that newer
+   * valid copy visible: mount selects the newer of the two copies, so a new
+   * primary with an old backup makes a truncate that returned failure replay
+   * on the next mount.  Put the previous copy back over the primary. */
+  restore_base();
+  memset(&fs, 0, sizeof(fs));
+  if (novusfs_mount(&fs, &dev) != 0) {
+    printf("[COMMIT-FAIL-TEST] mount for primary-land case failed\n");
+    return 1;
+  }
+  ino = novusfs_creat(&fs, fs.sb.root_inode, "f");
+  CHECK(ino != 0u);
+  CHECK(novusfs_write(&fs, ino, 0, data, FILE_LEN) == (INT64)FILE_LEN);
+  primary_land_fired = 0u;
+  fail_sb_primary_land = 1u;
+  {
+    UINT32 trc = (UINT32)novusfs_truncate(&fs, ino);
+    UINT64 size = 1;
+
+    fail_sb_primary_land = 0u;
+    CHECK(primary_land_fired >= 1u);
+    CHECK(trc != 0u);
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+    novusfs_unmount(&fs);
+
+    memset(&fs, 0, sizeof(fs));
+    CHECK(novusfs_mount(&fs, &dev) == 0);
+    size = 1;
+    CHECK(novusfs_stat(&fs, ino, &size, NULL) == 0);
+    CHECK(size == FILE_LEN);
+    CHECK(file_matches(ino));
+    printf("[COMMIT-FAIL] primary write error with bytes landed: truncate rc=%d, remount size=%llu\n",
            (int)trc, (unsigned long long)size);
     novusfs_unmount(&fs);
   }
