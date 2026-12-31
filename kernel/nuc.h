@@ -65,7 +65,7 @@ int nuc_selftest(void);
  * ring-3 task. `entry` is the byte offset of the first instruction inside
  * the blob. Used by M6 for hand-assembled clients that have no compiler. */
 int nuc_spawn_blob(const char *name, const UINT8 *blob, UINT32 size,
-                   UINT32 entry);
+                   UINT32 entry, UINT32 bss);
 
 /* Wrap a flat blob in a one-segment NUC image inside `out` and report the
  * image length. This is the byte-for-byte image nuc_spawn_blob hands the
@@ -73,6 +73,6 @@ int nuc_spawn_blob(const char *name, const UINT8 *blob, UINT32 size,
  * /Novus/bin so the file on the medium and the embedded copy are the same
  * program, not two variants. */
 int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
-                  UINT32 *out_size);
+                  UINT32 *out_size, UINT32 bss);
 
 #endif /* NOVUS_NUC_H */

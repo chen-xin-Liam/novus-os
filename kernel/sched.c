@@ -1596,6 +1596,11 @@ void sched_tick(void) {
 #if CONFIG_NOVUS_IRQ
   irq_tick_account();
 #endif
+  /* 15-4 (完成度总表): the ACPI power button. The SCI line through the
+   * IOAPIC is this kernel's first external-line user and is still being
+   * proven out; the polled fallback runs here, in timer context, every
+   * 50 ticks, self-rate-limited in power.c. */
+  power_button_poll();
   /* Count the delivered interrupt once. Advance the phase by whole periods,
    * not to the latest sample: alternating late/early IRQs must not create
    * lost ticks. The monotonic source is independent of wall-clock steps.

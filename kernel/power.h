@@ -10,6 +10,12 @@ void power_off(void);
  * caller cannot sleep (the shell asks for the shutdown from the timer
  * interrupt, once its last frame has been presented). */
 void power_off_now(void);
+/* Register the ACPI SCI handler in the deferred phase (the IRQ layer
+ * comes up after power_init). See power.c power_sci_arm. */
+void power_sci_deferred(void);
+/* Polling fallback for the fixed power-button event; called every tick
+ * from the scheduler idle loop, self-rate-limited. */
+void power_button_poll(void);
 
 /* Deferred S5: the timer context only arms the request, the first syscall
  * entry from a task flushes and parks the block devices before S5, and the

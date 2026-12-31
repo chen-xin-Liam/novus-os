@@ -202,7 +202,7 @@ int nwm_spawn_client(void) {
   memcpy(seg + (CLIENT_CODE - CLIENT_BASE), client_code, sizeof(client_code));
   total = (UINT32)(CLIENT_CODE - CLIENT_BASE) + (UINT32)sizeof(client_code);
   if (nuc_spawn_blob("wmclient", seg, total,
-                     (UINT32)(CLIENT_CODE - CLIENT_BASE)) != 0) {
+                     (UINT32)(CLIENT_CODE - CLIENT_BASE), 0u) != 0) {
     kputs("[NWM] could not start the ring-3 client\n");
     return -1;
   }

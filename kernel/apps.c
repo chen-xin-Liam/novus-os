@@ -27,106 +27,107 @@ typedef struct {
   const char          *name;
   const unsigned char *data;
   const unsigned int  *size;
+  const unsigned int  *bss;   /* .bss bytes not carried by the flat blob */
 } app_t;
 
 #if CONFIG_NOVUS_APPS
 static const app_t g_apps[] = {
 #ifdef NOVUS_APP_fileman
-    {"fileman", k_app_fileman, &k_app_fileman_len},
+    {"fileman", k_app_fileman, &k_app_fileman_len, &k_app_fileman_bss},
 #endif
 #ifdef NOVUS_APP_taskman
-    {"taskman", k_app_taskman, &k_app_taskman_len},
+    {"taskman", k_app_taskman, &k_app_taskman_len, &k_app_taskman_bss},
 #endif
 #ifdef NOVUS_APP_settings
-    {"settings", k_app_settings, &k_app_settings_len},
+    {"settings", k_app_settings, &k_app_settings_len, &k_app_settings_bss},
 #endif
 #ifdef NOVUS_APP_netman
-    {"netman", k_app_netman, &k_app_netman_len},
+    {"netman", k_app_netman, &k_app_netman_len, &k_app_netman_bss},
 #endif
 #ifdef NOVUS_APP_session
-    {"session", k_app_session, &k_app_session_len},
+    {"session", k_app_session, &k_app_session_len, &k_app_session_bss},
 #endif
 #ifdef NOVUS_APP_setup
-    {"setup", k_app_setup, &k_app_setup_len},
+    {"setup", k_app_setup, &k_app_setup_len, &k_app_setup_bss},
 #endif
 #ifdef NOVUS_APP_nsh
-    {"nsh", k_app_nsh, &k_app_nsh_len},
+    {"nsh", k_app_nsh, &k_app_nsh_len, &k_app_nsh_bss},
 #endif
 #ifdef NOVUS_APP_devmgmt
-    {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len},
+    {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len, &k_app_devmgmt_bss},
 #endif
 #if defined(NOVUS_APP_novusd) && CONFIG_NOVUS_NOVUSD
-    {"novusd", k_app_novusd, &k_app_novusd_len},
+    {"novusd", k_app_novusd, &k_app_novusd_len, &k_app_novusd_bss},
 #endif
 #ifdef NOVUS_APP_dwm
-    {"dwm", k_app_dwm, &k_app_dwm_len},
+    {"dwm", k_app_dwm, &k_app_dwm_len, &k_app_dwm_bss},
 #endif
     /* 图形应用最小示例：docs/应用图形化开发指南.md 的配套程序。
      * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
 #ifdef NOVUS_APP_hello
-    {"hello", k_app_hello, &k_app_hello_len},
+    {"hello", k_app_hello, &k_app_hello_len, &k_app_hello_bss},
 #endif
 #ifdef NOVUS_APP_imgview
-    {"imgview", k_app_imgview, &k_app_imgview_len},
+    {"imgview", k_app_imgview, &k_app_imgview_len, &k_app_imgview_bss},
 #endif
     /* 首次开机引导：持久盘上没有账户时由 kmain 拉起。 */
 #ifdef NOVUS_APP_oobe
-    {"oobe", k_app_oobe, &k_app_oobe_len},
+    {"oobe", k_app_oobe, &k_app_oobe_len, &k_app_oobe_bss},
 #endif
 #ifdef NOVUS_APP_browser
-    {"browser", k_app_browser, &k_app_browser_len},
+    {"browser", k_app_browser, &k_app_browser_len, &k_app_browser_bss},
 #endif
     /* 应用套件（每行一个 commit）：新条目一律追加在表尾。 */
 #ifdef NOVUS_APP_calc
-    {"calc", k_app_calc, &k_app_calc_len},
+    {"calc", k_app_calc, &k_app_calc_len, &k_app_calc_bss},
 #endif
 #ifdef NOVUS_APP_notepad
-    {"notepad", k_app_notepad, &k_app_notepad_len},
+    {"notepad", k_app_notepad, &k_app_notepad_len, &k_app_notepad_bss},
 #endif
 #ifdef NOVUS_APP_paint
-    {"paint", k_app_paint, &k_app_paint_len},
+    {"paint", k_app_paint, &k_app_paint_len, &k_app_paint_bss},
 #endif
 #ifdef NOVUS_APP_charmap
-    {"charmap", k_app_charmap, &k_app_charmap_len},
+    {"charmap", k_app_charmap, &k_app_charmap_len, &k_app_charmap_bss},
 #endif
 #ifdef NOVUS_APP_fontview
-    {"fontview", k_app_fontview, &k_app_fontview_len},
+    {"fontview", k_app_fontview, &k_app_fontview_len, &k_app_fontview_bss},
 #endif
 #ifdef NOVUS_APP_clock
-    {"clock", k_app_clock, &k_app_clock_len},
+    {"clock", k_app_clock, &k_app_clock_len, &k_app_clock_bss},
 #endif
 #ifdef NOVUS_APP_perfmon
-    {"perfmon", k_app_perfmon, &k_app_perfmon_len},
+    {"perfmon", k_app_perfmon, &k_app_perfmon_len, &k_app_perfmon_bss},
 #endif
 #ifdef NOVUS_APP_eventvwr
-    {"eventvwr", k_app_eventvwr, &k_app_eventvwr_len},
+    {"eventvwr", k_app_eventvwr, &k_app_eventvwr_len, &k_app_eventvwr_bss},
 #endif
 #ifdef NOVUS_APP_resmon
-    {"resmon", k_app_resmon, &k_app_resmon_len},
+    {"resmon", k_app_resmon, &k_app_resmon_len, &k_app_resmon_bss},
 #endif
 #ifdef NOVUS_APP_services
-    {"services", k_app_services, &k_app_services_len},
+    {"services", k_app_services, &k_app_services_len, &k_app_services_bss},
 #endif
 #ifdef NOVUS_APP_regedit
-    {"regedit", k_app_regedit, &k_app_regedit_len},
+    {"regedit", k_app_regedit, &k_app_regedit_len, &k_app_regedit_bss},
 #endif
 #ifdef NOVUS_APP_diskmgmt
-    {"diskmgmt", k_app_diskmgmt, &k_app_diskmgmt_len},
+    {"diskmgmt", k_app_diskmgmt, &k_app_diskmgmt_len, &k_app_diskmgmt_bss},
 #endif
 #ifdef NOVUS_APP_cleandisk
-    {"cleandisk", k_app_cleandisk, &k_app_cleandisk_len},
+    {"cleandisk", k_app_cleandisk, &k_app_cleandisk_len, &k_app_cleandisk_bss},
 #endif
 #ifdef NOVUS_APP_cmd
-    {"cmd", k_app_cmd, &k_app_cmd_len},
+    {"cmd", k_app_cmd, &k_app_cmd_len, &k_app_cmd_bss},
 #endif
 #ifdef NOVUS_APP_control
-    {"control", k_app_control, &k_app_control_len},
+    {"control", k_app_control, &k_app_control_len, &k_app_control_bss},
 #endif
 #ifdef NOVUS_APP_winver
-    {"winver", k_app_winver, &k_app_winver_len},
+    {"winver", k_app_winver, &k_app_winver_len, &k_app_winver_bss},
 #endif
 #ifdef NOVUS_APP_taskbar
-    {"taskbar", k_app_taskbar, &k_app_taskbar_len},
+    {"taskbar", k_app_taskbar, &k_app_taskbar_len, &k_app_taskbar_bss},
 #endif
 };
 
@@ -147,6 +148,10 @@ UINT32 apps_size(UINT32 i) {
     return 0;
   }
   return *g_apps[i].size;
+}
+
+UINT32 apps_bss(UINT32 i) {
+  return i < apps_count() ? *g_apps[i].bss : 0u;
 }
 
 const UINT8 *apps_data(UINT32 i) {
@@ -230,7 +235,8 @@ int apps_launch(UINT32 i) {
       kputs("[APPS] " SYSAPP_DIR " load failed, falling back to the "
             "embedded image\n");
     }
-    rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+    rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0,
+                        apps_bss(i));
   }
   if (rc != 0) {
     kputs("[APPS] spawn failed: ");
@@ -286,7 +292,8 @@ int apps_launch_service(const char *name) {
     int rc = sysapps_spawn(g_apps[i].name);
 
     if (rc != 0) {
-      rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0);
+      rc = nuc_spawn_blob(g_apps[i].name, g_apps[i].data, *g_apps[i].size, 0,
+                        apps_bss(i));
     }
     return rc;
   }
