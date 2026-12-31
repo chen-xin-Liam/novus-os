@@ -29,6 +29,7 @@
 #include "lapic.h"
 #include "smp.h"
 #include "sched.h"
+#include "sync.h"
 #include "nuc.h"
 #include "clock.h"
 #include "irqctx.h"
@@ -783,6 +784,12 @@ static void boot_deferred(void) {
     klog_emit(KLOG_WARN, "[WARN] NKM selftest failed (deferred)");
   }
   novus_timeline("deferred nkm");
+  /* 3-6 (完成度总表): the sync primitive family. kernel/sync.c semantic
+   * selftest - spin/irqspin/mutex/sem/rwlock. */
+  if (sync_selftest() != 0) {
+    klog_emit(KLOG_WARN, "[WARN] sync selftest failed (deferred)");
+  }
+  novus_timeline("deferred sync");
 #if CONFIG_NOVUS_IPC
   ipc_selftest();
 #endif
