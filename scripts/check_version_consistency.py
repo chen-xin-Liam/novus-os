@@ -135,11 +135,36 @@ def run_checks() -> tuple[bool, str]:
     )
 
     # 0030: the release tag must be v<VERSION>.
+    #
+    # Two states are legitimate: the version is tagged (released), or it is
+    # not tagged yet because it is still being prepared. What must never
+    # happen is a tag for a *higher* version than VERSION: that means the
+    # version was rolled back (or a tag was left behind when the number
+    # changed), and the newest published release would silently disagree
+    # with the tree. Tags for lower versions are just history - 0.0.1 stays
+    # tagged while 0.0.2 is prepared.
     tag = git("tag", "-l", f"v{version}")
+
+    def ver_tuple(text: str) -> tuple[int, int, int] | None:
+        m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", text)
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+    current = ver_tuple(f"v{version}")
+    ahead = [
+        t
+        for t in git("tag", "-l", "v*").split()
+        if (vt := ver_tuple(t)) is not None and current is not None and vt > current
+    ]
     check(
         "0030-git-tag",
-        tag == f"v{version}",
-        tag or f"missing tag v{version}",
+        (tag == f"v{version}" or tag == "") and not ahead,
+        tag
+        or (
+            f"no tag v{version} yet (unreleased); tags newer than the tree: "
+            + ", ".join(ahead)
+            if ahead
+            else f"no tag v{version} yet (unreleased)"
+        ),
     )
 
     # 0031: release metadata carries build time, host and commit.

@@ -19,6 +19,7 @@
 pub mod cmds;
 mod scan;
 mod arith;
+pub mod applets;
 mod search;
 pub mod parse;
 pub mod path;

@@ -84,7 +84,7 @@ Version:      <版本>
 Vendor:       <厂商/作者>
 License:      <专有许可证名称>
 ABI Version:  <例如 NUC 0x0100 / NKM major 1>
-Kernel:       <支持的 V1.6-FinalSpec 或具体版本>
+Kernel:       <支持的 Novus OS 版本，如 0.0.2>
 Signature:    <签名公钥指纹或厂商密钥标识>
 Notice:       This is a third-party closed-source driver.
               It is NOT an official Novus OS component.

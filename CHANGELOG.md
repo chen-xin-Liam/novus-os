@@ -3,7 +3,7 @@
 # Novus OS 变更日志（CHANGELOG）与发布说明
 
 > 文档版本：v1.0（整理于 2026-11-27）
-> 当前基线：**V1.6-FinalSpec（冻结正式版）**，对应当前主分支
+> 当前版本：**0.0.2（V0.0.2）**，开发中；**0.0.1 已发布（tag `v0.0.1`）**
 > 配套：[ROADMAP.md](ROADMAP.md)、[COMPATIBILITY.md](COMPATIBILITY.md)、[SECURITY.md](SECURITY.md)、[changes.md](changes.md)
 >
 > 本文件采用 Keep a Changelog 风格，但针对操作系统项目增加了一条核心规则：**ABI break 必须高亮标记，并视为 OS 级重大事件**。仓库没有 git tag 或正式发布日期记录，因此历史按开发里程碑（M0～M12）与 `changes.md` 顺序组织；里程碑编号不等同于发布版本号。
@@ -34,7 +34,7 @@
 
 - [1. 版本策略](#1-版本策略)
 - [2. Unreleased（未发布）](#2-unreleased未发布)
-- [3. Release Notes：V1.6-FinalSpec（当前）](#3-release-notesv16-finalspec当前)
+- [3. Release Notes：0.0.2（当前，开发中）](#3-release-notes002当前开发中)
 - [4. 变更历史](#4-变更历史)
 - [5. ABI 变更事件总表](#5-abi-变更事件总表)
 - [6. ABI BREAK 应急流程](#6-abi-break-应急流程)
@@ -45,7 +45,7 @@
 
 ## 1. 版本策略
 
-- **规范版本**：`V1.6-FinalSpec` 是当前冻结正式版；NUC/NKM/NUP/INS 等格式各有独立 `V1.0` 冻结版本。
+- **发行版本**：`0.0.2` 是当前开发版本，`0.0.1` 已打 tag；NUC/NKM/NUP/INS 等二进制格式各有独立的 `V1.0` 冻结规范版本，与发行版本无关。
 - **主版本**：字段偏移、长度、编码、版本号或语义变化 ⇒ 升主版本，必须走 ABI RFC。
 - **次版本**：只追加字段/消息/调用号，旧版本仍可解析 ⇒ 升次版本。
 - **文档勘误**：不改变字段偏移与 ABI 主版本的文字修正 ⇒ 不升版本，但必须声明。
@@ -96,7 +96,7 @@
 
 ---
 
-## 3. Release Notes：V1.6-FinalSpec（当前）
+## 3. Release Notes：0.0.2（当前，开发中）
 
 > 这是当前冻结正式版的发布说明。精确保留"已实现"与"规范目标"的区分；安全口径以 [SECURITY.md §5](SECURITY.md) 为准。
 

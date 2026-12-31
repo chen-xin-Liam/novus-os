@@ -1,7 +1,7 @@
 # Novus OS Changelog and Release Notes
 
 > Version: v1.0 (compiled 2026-11-27)
-> Current baseline: **V1.6-FinalSpec (frozen release)**, current main branch
+> Current version: **0.0.2 (V0.0.2)**, in development; **0.0.1 is released (tag `v0.0.1`)**
 > 中文版本：[../CHANGELOG.md](../CHANGELOG.md) · [Index](INDEX.md)
 >
 > Keep a Changelog style with one OS-specific rule: **ABI breaks must be highlighted and treated as OS-level major events**. The repo has no tags or release dates, so history is organized by milestone (M0–M12) and changes.md order; milestone numbers are not release version numbers.
@@ -30,7 +30,7 @@
 
 1. [Version strategy](#1-version-strategy)
 2. [Unreleased](#2-unreleased)
-3. [Release notes: V1.6-FinalSpec](#3-release-notes-v16-finalspec)
+3. [Release notes: 0.0.2](#3-release-notes-002)
 4. [Change history](#4-change-history)
 5. [ABI change event table](#5-abi-change-event-table)
 6. [ABI break emergency process](#6-abi-break-emergency-process)
@@ -41,7 +41,7 @@
 
 ## 1. Version strategy
 
-- Spec version: `V1.6-FinalSpec` is the current frozen release; NUC/NKM/NUP/INS have independent V1.0 frozen versions.
+- Release version: `0.0.2` is the version in development and `0.0.1` is tagged; NUC/NKM/NUP/INS carry independent frozen format specs (V1.0) that are unrelated to the release version.
 - Major: field offset/length/encoding/version/semantics change → RFC + major bump.
 - Minor: append-only, old versions still parse → minor bump.
 - Errata: text-only correction, no version bump, but state "field offsets and ABI major unchanged".
@@ -88,7 +88,7 @@ Frozen list (check [COMPATIBILITY.md](COMPATIBILITY.md) §2 before any change): 
 - **[ABI-PENDING]** NUC stack: kernel 64 KiB–4 MiB, cppcc README 64–256 KiB.
 - **[ABI-PENDING]** Hardcoded dev keys in `apps/src/shell/update.rs` and `novu_verify.h` (P0-03).
 
-## 3. Release notes: V1.6-FinalSpec
+## 3. Release notes: 0.0.2
 
 ### Highlights
 

@@ -88,7 +88,9 @@ flowchart TB
 |---|---|---|
 | 引导 | `arch/x86_64/boot/` | `efi_main`、`stage3`、启动菜单、Merkle 校验、负载暂存 |
 | 固件表面 | `include/uefi/` | 架构中立的 UEFI 定义（类型、状态码、引导服务、GOP、Simple Text）；x86_64 转发头在 `arch/x86_64/include/uefi.h` |
-| ARM64 移植 | `arch/arm64/` | AArch64 UEFI 早期入口与移植状态；内核核心仍限 x86_64（`make check-portability`，见 `docs/ARM64 移植说明.md`） |
+| ARM64 移植 | `arch/arm64/` | AArch64 UEFI 早期入口、CPU 原语与异常向量表；内核核心仍限 x86_64（`make ARCH=arm64`，见 `docs/ARM64 移植说明.md`） |
+| RISC-V 移植 | `arch/riscv64/` | RV64 UEFI 早期入口、CSR/屏障原语与向量式陷阱表；内核核心仍限 x86_64（`make ARCH=riscv64`，见 `docs/RISC-V 移植说明.md`） |
+| LoongArch 移植 | `arch/loongarch/` | LA64 UEFI 早期入口、CSR/屏障原语、异常向量表与可被固件加载的 PE32+ 镜像（`make loongarch-boot` 实测启动）；内核核心仍限 x86_64（`make ARCH=loongarch`，见 `docs/LoongArch 移植说明.md`） |
 | 内核 | `kernel/` | 调度、syscall、内存、块层、Win32/PE、安装、会话 |
 | 驱动 | `drivers/` | USB（xHCI/HID）、存储（AHCI/NVMe）、网络、GPU/DRM、音频；公共接口在 `include/novus/` |
 | 参考驱动 | `drivers/reference/` | 独立编写的输入/显示/块/CPU/内存参考实现与宿主用例；不链接进镜像（`make check-reference`） |
