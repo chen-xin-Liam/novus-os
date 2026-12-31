@@ -69,6 +69,9 @@ path = "src/bin/perfmon.rs"
 name = "eventvwr"
 path = "src/bin/eventvwr.rs"
 [[bin]]
+name = "resmon"
+path = "src/bin/resmon.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
