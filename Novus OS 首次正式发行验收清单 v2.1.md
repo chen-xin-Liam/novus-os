@@ -28,7 +28,7 @@
 > - `0002` 换行符：扫描 1096 个已跟踪文件（989 个文本文件），将 416 个 CRLF 文件统一为 LF；复扫结果 CRLF=0、孤立 CR=0；新增 `.gitattributes` 固定 LF。`make -j4` 复验 BUILD=0、0 error。证据 `EV-20261207-04`。
 > - `0013` 目录分层：实际目录为 `kernel/ arch/ fs/ graphics/ wm/novus-wm/ security/ apps/ tools/ assets/ scripts/ docs/`，模块边界见 `ARCHITECTURE.md`。证据 `EV-20261207-01`。
 > - `3056` ESP FAT 格式：`make iso` 生成 `out/esp-tpl.img` 与 `out/esp.img`，`mkfat` 输出 FAT16，UEFI 可识别。证据 `EV-20261207-02`。
-> - `3057` ESP 大小：`out/esp-tpl.img` 为 24 MiB，`out/esp.img` 为约 31 MiB；两者都在本清单的 16–32 MiB 范围内。证据 `EV-20261207-03`。
+> - `3057` ESP 大小：`out/esp-tpl.img` 因内置应用套件增长调整为 32 MiB，`out/esp.img` 为约 31 MiB；两者都在本清单的 16–32 MiB 范围内。证据 `EV-20261207-03`、`EV-20261231-36`。
 >
 > 未勾选项不是“已知失败”，而是尚未取得可复核证据；干净构建仍有 154 条 warning，因此构建零告警类条目未勾选。
 
@@ -7325,7 +7325,7 @@ Realtek 系列（消费级主板最常见）
 
 * [x] 3056｜ESP 使用 UEFI 可识别的 FAT 格式（本版镜像按容量使用 FAT16/FAT32）
 
-* [x] 3057｜ESP 大小合理（本版镜像约 16–32 MiB；安装目标按内核、SYSTEM.IMG 与安装模板预留）
+* [x] 3057｜ESP 大小合理（本版镜像约 16–32 MiB；安装目标按内核、SYSTEM.IMG 与安装模板预留）（EV-20261231-36：CI 修复将 `ESP_TPL_SIZE_MB` 由 24 调至 32，`esp-tpl.img` 32 MiB / 65,217 FAT16 簇，`esp.img` 31 MiB 保持 El Torito 上限内）
 
 * [x] 3058｜ESP 访问路径规范；Novus 通过 UEFI 固件路径读取，不要求类 Unix 的 /boot/efi 挂载点（EV-20261231-15：`docs/安装指南.md` §4.1 明确通过 UEFI 固件路径 `\EFI\BOOT\BOOTX64.EFI` 读取 ESP，不要求系统挂载 `/boot/efi`，不依赖 Linux 挂载点）
 
@@ -7337,7 +7337,7 @@ Realtek 系列（消费级主板最常见）
 
 * [ ] 3062｜ESP 剩余空间检查，不足时安装前拦截
 
-* [x] 3063｜ESP 不放置无关大文件，控制体积（EV-20261231-15：`docs/安装指南.md` §4.1 说明 ESP 体积控制：模板 24 MiB、安装后约 31 MiB、live ESP 约 31.5 MiB，受 El Torito 32 MiB 上限约束；ESP 仅放引导/内核/系统模板，日志/壁纸/字体落系统卷）
+* [x] 3063｜ESP 不放置无关大文件，控制体积（EV-20261231-15：`docs/安装指南.md` §4.1 说明 ESP 体积控制：模板 32 MiB（FAT16 簇上限内）、安装后约 31 MiB、live ESP 31 MiB（受 El Torito 32 MiB 上限约束）；ESP 仅放引导/内核/系统模板，日志/壁纸/字体落系统卷）
 
 * [ ] 3064｜系统更新内核时不破坏 ESP 结构
 

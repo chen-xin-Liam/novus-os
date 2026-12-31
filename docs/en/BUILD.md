@@ -68,7 +68,7 @@ flowchart TB
     end
     subgraph IMG["Images (tools/tools.mk)"]
         I1["out/novus.img (8 MiB NovusFS)"]
-        I2["out/esp.img (31.5 MiB) / esp-tpl.img (16 MiB)"]
+        I2["out/esp.img (31 MiB) / esp-tpl.img (32 MiB)"]
         I3["out/novus-live.iso (ISO9660+Joliet+El Torito+isohybrid)"]
         I4["out/novus-disk.img (GPT+ESP+NovusFS)"]
     end
@@ -147,7 +147,7 @@ New config checklist: declare in Kconfig; default in defconfig; use `#if CONFIG_
 | Target | Result |
 |---|---|
 | `make novus-img` | `out/novus.img` (8 MiB NovusFS) |
-| `make esp` | `out/esp.img` (31.5 MiB) and `out/esp-tpl.img` (16 MiB) |
+| `make esp` | `out/esp.img` (31 MiB) and `out/esp-tpl.img` (32 MiB) |
 | `make iso` | `out/novus-live.iso`; prints path if already current |
 | `make iso-force` | Unconditionally delete and rebuild ISO |
 | `make run` | Build and boot QEMU (`MEM=4G`); with `CONFIG_USER_CPPCC=y` runs `cppcc-demo` first and stages `APPS/DEMO.NUC` |
@@ -207,7 +207,7 @@ flowchart LR
 ### Image packaging order
 
 1. `mkfsnovus` compiles kernel `fs/novusfs/*.c` verbatim (with kputs/kmalloc/blkdev stubs) → `out/novus.img` + Merkle.
-2. `mkfat` → `out/esp-tpl.img` (16 MiB) and `out/esp.img` (31.5 MiB), 8.3 names only.
+2. `mkfat` → `out/esp-tpl.img` (32 MiB) and `out/esp.img` (31 MiB), 8.3 names only.
 3. `mkiso` → ISO9660+Joliet dual trees, El Torito no-emulation EFI boot, isohybrid.
 4. `mkdisk` compiles `kernel/gpt.c` → GPT+ESP+NovusFS disk image.
 5. `check_rootfs.py` runs ~435 assertions on three image sets.
@@ -221,8 +221,8 @@ Wallpaper JPEGs do **not** enter the EFI image: `wpkg` packs `assets/backgrounds
 | `out/NOVUS.EFI` | UEFI PE32+ kernel with AP trampoline and Rust lib | — |
 | `out/apps/<name>.bin` | Flat app image | **<128 KiB**, link `0x400000` |
 | `out/novus.img` | 8 MiB NovusFS with `/Novus/fonts/font.bin` | `SYS_SIZE_MB=8` |
-| `out/esp-tpl.img` | 16 MiB installer template ESP | `ESP_TPL_SIZE_MB=16` |
-| `out/esp.img` | 31.5 MiB live FAT ESP | **<32 MiB** (El Torito 16-bit sector count) |
+| `out/esp-tpl.img` | 32 MiB installer template FAT16 ESP | `ESP_TPL_SIZE_MB=32` |
+| `out/esp.img` | 31 MiB live FAT ESP | **<32 MiB** (El Torito 16-bit sector count) |
 | `out/novus-live.iso` | ISO9660+Joliet+El Torito+isohybrid | — |
 | `out/novus-disk.img` | 64 MiB GPT+ESP+NovusFS | `DISK_SIZE_MB=64` |
 | `out/cppcc/hello.nuc` | M7 smoke program | staged as `APPS/DEMO.NUC` |
@@ -323,7 +323,7 @@ Security-related build validation: `make`, `check-rootfs`, `nkm-test-module`, `n
 | `E2E` | `0` | E2E test anchors |
 | `HOSTCC`/`HOSTCFLAGS` | `gcc` / `-O2 -std=c11 -Wall -Wextra -D_GNU_SOURCE` | Host tools |
 | `PYTHON` | `python3` | CI scripts |
-| `SYS_SIZE_MB`/`ESP_TPL_SIZE_MB`/`ESP_SIZE_MB`/`DISK_SIZE_MB` | 8/16/31.5/64 | Image sizes |
+| `SYS_SIZE_MB`/`ESP_TPL_SIZE_MB`/`ESP_SIZE_MB`/`DISK_SIZE_MB` | 8/32/31/64 | Image sizes |
 | `NKM_SEED` | fixed | Test key seed — changing breaks embedded public key |
 | `DEVICE` | none | `make install` target |
 | `NOVUS_NIC` | `e1000` | QEMU NIC model |
