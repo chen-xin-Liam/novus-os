@@ -81,6 +81,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_services
     {"services", k_app_services, &k_app_services_len},
 #endif
+#ifdef NOVUS_APP_regedit
+    {"regedit", k_app_regedit, &k_app_regedit_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

@@ -75,6 +75,9 @@ path = "src/bin/resmon.rs"
 name = "services"
 path = "src/bin/services.rs"
 [[bin]]
+name = "regedit"
+path = "src/bin/regedit.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
