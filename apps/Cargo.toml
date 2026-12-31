@@ -45,6 +45,9 @@ path = "src/bin/dwm.rs"
 name = "hello"
 path = "src/bin/hello.rs"
 [[bin]]
+name = "calc"
+path = "src/bin/calc.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 

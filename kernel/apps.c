@@ -50,6 +50,10 @@ static const app_t g_apps[] = {
     /* 首次开机引导：持久盘上没有账户时由 kmain 拉起。 */
     {"oobe", k_app_oobe, &k_app_oobe_len},
     {"browser", k_app_browser, &k_app_browser_len},
+    /* 应用套件（每行一个 commit）：新条目一律追加在表尾。 */
+#ifdef NOVUS_APP_calc
+    {"calc", k_app_calc, &k_app_calc_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
