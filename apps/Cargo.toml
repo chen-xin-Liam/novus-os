@@ -66,6 +66,9 @@ path = "src/bin/clock.rs"
 name = "perfmon"
 path = "src/bin/perfmon.rs"
 [[bin]]
+name = "eventvwr"
+path = "src/bin/eventvwr.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 

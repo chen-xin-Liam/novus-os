@@ -72,6 +72,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_perfmon
     {"perfmon", k_app_perfmon, &k_app_perfmon_len},
 #endif
+#ifdef NOVUS_APP_eventvwr
+    {"eventvwr", k_app_eventvwr, &k_app_eventvwr_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
