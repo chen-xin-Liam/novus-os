@@ -17,6 +17,8 @@
 #![allow(dead_code)]
 
 pub mod cmds;
+pub mod cc_engine;
+pub mod cc;
 mod scan;
 mod arith;
 pub mod applets;
