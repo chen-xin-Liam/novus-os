@@ -12,8 +12,6 @@ use novus_apps::{ipc, sinfo, sys, ui, wm};
 const CW: i16 = 420;
 const CH: i16 = 330;
 
-const NOVUS_VERSION: &[u8] = b"0.0.2";
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] winver up\n");
@@ -91,8 +89,9 @@ fn draw(win: &mut wm::Win, accent: u32, uptime: u64, tasks: u32, windows: u32,
     /* 头部。 */
     win.fill(0, 0, ui::cw(), 96, accent);
     win.text_big(24, 24, ui::on_color(accent), "Novus OS");
-    let vs = core::str::from_utf8(NOVUS_VERSION).unwrap_or("");
-    win.text(24, 62, ui::on_color(accent), vs);
+    let mut version = ui::Buf::new();
+    version.s(env!("NOVUS_VERSION")).s(" / ").s(env!("NOVUS_BUILD_ID"));
+    win.text(24, 62, ui::on_color(accent), version.str());
 
     /* 信息卡。 */
     ui::card(win, 16, 108, ui::cw() - 32, 150);

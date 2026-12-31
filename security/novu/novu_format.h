@@ -65,6 +65,7 @@ typedef long long          INT64;
 #define NOVU_F_SECURITY     (1u << 7)  /* security hard fallback         */
 
 /* ---- on-disk 128-byte header (packed, little-endian) ---- */
+#define NOVUS_UPDATE_HEADER_SIZE 128u
 typedef struct __attribute__((packed)) {
     UINT32 magic;
     UINT16 ver_major;
@@ -78,13 +79,13 @@ typedef struct __attribute__((packed)) {
     UINT64 min_compat_ver;
     UINT32 entry_count;          /* manifest entries                */
     UINT32 delta_block_count;    /* delta blocks (if NOVU_F_DELTA)  */
-    UINT32 meta_offset;          /* 0x20 */
+    UINT32 meta_offset;          /* 0x28 */
     UINT32 meta_len;
-    UINT32 table_offset;         /* 0x28 */
+    UINT32 table_offset;         /* 0x30 */
     UINT32 table_len;
-    UINT32 data_offset;          /* 0x30 */
+    UINT32 data_offset;          /* 0x38 */
     UINT32 data_len;
-    UINT32 snapshot_offset;      /* 0x38 */
+    UINT32 snapshot_offset;      /* 0x40 */
     UINT32 snapshot_len;
     UINT8  file_sha256[32];      /* 0x48 */
     UINT32 sig_offset;           /* 0x68 */
@@ -93,7 +94,17 @@ typedef struct __attribute__((packed)) {
     UINT8  reserved_fill[8];     /* 0x78 */
 } novus_update_header_t;
 
-_Static_assert(sizeof(novus_update_header_t) == 128u, "update header drift");
+#ifdef __cplusplus
+#define NOVU_ABI_ASSERT static_assert
+#else
+#define NOVU_ABI_ASSERT _Static_assert
+#endif
+NOVU_ABI_ASSERT(sizeof(novus_update_header_t) == NOVUS_UPDATE_HEADER_SIZE, "update header drift");
+NOVU_ABI_ASSERT(__builtin_offsetof(novus_update_header_t, meta_offset) == 0x28, "manifest offset");
+NOVU_ABI_ASSERT(__builtin_offsetof(novus_update_header_t, data_offset) == 0x38, "payload offset");
+NOVU_ABI_ASSERT(__builtin_offsetof(novus_update_header_t, file_sha256) == 0x48, "digest offset");
+NOVU_ABI_ASSERT(__builtin_offsetof(novus_update_header_t, sig_offset) == 0x68, "signature offset");
+NOVU_ABI_ASSERT(__builtin_offsetof(novus_update_header_t, patch_uuid_bin) == 0x70, "UUID offset");
 
 /* ---- manifest entry (in meta region, newline separated) ---- */
 /* "PUT <off> <len> <dst>"  or  "DEL <dst>"                       */
@@ -163,7 +174,7 @@ typedef struct __attribute__((packed)) {
     UINT8  flags;
     UINT8  reserved[2];
 } user_update_req_t;
-_Static_assert(sizeof(user_update_req_t) == 336u, "update req ABI drift");
+NOVU_ABI_ASSERT(sizeof(user_update_req_t) == 336u, "update req ABI drift");
 
 typedef struct __attribute__((packed)) {
     UINT8  uuid[8];
@@ -177,7 +188,7 @@ typedef struct __attribute__((packed)) {
     UINT64 after_ver;
     char   name[48];
 } user_update_info_t;
-_Static_assert(sizeof(user_update_info_t) == 84u, "update info ABI drift");
+NOVU_ABI_ASSERT(sizeof(user_update_info_t) == 84u, "update info ABI drift");
 
 /* ---- HTTPS control ABI (syscall SYS_HTTPS) ---- */
 #define NOVU_HTTP_GET  0u
@@ -203,7 +214,8 @@ typedef struct __attribute__((packed)) {
      * (PHP session_start(), any login form). */
     char   cookie[192];
 } user_https_req_t;
-_Static_assert(sizeof(user_https_req_t) == 532u, "https req ABI drift");
+NOVU_ABI_ASSERT(sizeof(user_https_req_t) == 532u, "https req ABI drift");
+#undef NOVU_ABI_ASSERT
 
 /* ---- service state (returned by NOVU_OP_STATUS) ---- */
 #define NOVU_SVC_IDLE      0u
