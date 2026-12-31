@@ -1454,6 +1454,28 @@ pub fn cmd_poweroff(_shell: &mut Shell, _cmd: &Cmd, _stdin: &mut Stdin, _out: &m
     0
 }
 
+/// `shutdown [-h|-P|-r] [now]` - alias for `poweroff`, with `-r` selecting reboot.
+pub fn cmd_shutdown(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    let mut reboot = false;
+    for k in 1..cmd.argc {
+        let a = cmd.argv[k];
+        match a {
+            b"-r" | b"--reboot" => reboot = true,
+            b"-h" | b"-P" | b"--poweroff" | b"now" => {}
+            _ => {
+                puts(out, "usage: shutdown [-h|-P|-r] [now]\n");
+                return 1;
+            }
+        }
+    }
+    if reboot {
+        let _ = sys::reboot();
+    } else {
+        let _ = sys::power_off();
+    }
+    0
+}
+
 /// `yes [STRING...]` - repeat the string until interrupted. The shell has no
 /// job control, so the loop is bounded to a fixed number of lines.
 pub fn cmd_yes(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
