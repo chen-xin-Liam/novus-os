@@ -6,7 +6,53 @@
 //! any other registered name.
 
 pub(super) const TOPICS: &[(&str, &str)] = &[
-    ("help", "Usage: help [TOPIC]...\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nMultiple topics are printed in order, separated by a blank line.  Unknown topics\nreturn status 1.\n"),
+    ("shortcuts", "Desktop shortcuts\n\
+        Alt+Space       application launcher\n\
+        Alt+Tab         next window (Shift reverses)\n\
+        Alt+F4          close the focused dialog or window\n\
+        Ctrl+Space      switch input method\n\
+        Terminal: F1 opens help. Tab completes names. Esc closes completion.\n"),
+    ("bsod", "Stop codes (kernel/bsod.h)\n\
+        0x0000000A  IRQL_NOT_LESS_OR_EQUAL\n\
+        0x0000001E  KMODE_EXCEPTION_NOT_HANDLED\n\
+        0x00000050  PAGE_FAULT_IN_NONPAGED_AREA\n\
+        0x000000C2  BAD_POOL_CALLER\n\
+        0x000000E3  MANUAL_STOP\n\
+        0x00000124  WHEA_UNCORRECTABLE_ERROR\n\
+        Record the code and last action before Ctrl+Alt+R to restart.\n\
+        After restart try dmesg --previous. Remove private details before sharing.\n"),
+    ("feedback", "Report a problem\n\
+        Open about:feedback in Novus Web or visit the form directly:\n\
+        https://github.com/chen-xin-Liam/novus-os/issues/new/choose\n\
+        Include version, hardware, expected result and steps to reproduce.\n\
+        Remove personal data. Report security issues privately per SECURITY.md.\n"),
+    ("about", concat!("Novus OS ", env!("NOVUS_VERSION"), " (", env!("NOVUS_VERSION_NAME"), ")\n",
+        "Build target: x86_64 UEFI. License: GPLv2. See help licenses.\n")),
+    ("licenses", "Novus OS: GNU GPL v2 (LICENSE and COPYING).\n\
+        Nuomi host reference: GPLv2 (third_party/nuomi_pl/LICENSE).\n\
+        Noto Sans SC subset: SIL OFL 1.1.\n\
+        GNU Unifont data: GPLv2 with font embedding exception.\n\
+        See third_party/README.md and DRIVER-LICENSE.md in the source archive.\n"),
+    ("software", "WinApps store: /Program Files/WinApps\n\
+        install FILE.exe copies one executable to a writable system.\n\
+        run PATH.exe starts a supported PE32 application.\n\
+        uninstall NAME.exe removes only that file. User data is retained.\n\
+        For signed system updates use Settings > Update or help update.\n"),
+    ("backup", "Back up files before reinstalling or updating\n\
+        drives and df show mounted volumes and available space.\n\
+        Use cp to another disk, then cmp SOURCE COPY to compare.\n\
+        Close open files and use umount PATH before disconnecting.\n\
+        Live files can disappear after reboot.\n"),
+    ("install", "Usage: install [--dry-run] FILE.exe\nCopy one i386 PE32 application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
+    ("uninstall", "Usage: uninstall NAME.exe\nRemove a single file from WinApps. Leave user data in place.\n"),
+    ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),
+    ("ifconfig", "Usage: ifconfig\nDisplay the active adapter, IPv4 settings and packet counters.\n"),
+    ("ping", "Usage: ping gateway\nCheck the configured IPv4 gateway. Only an ICMP reply counts as success.\n"),
+    ("health", "Usage: health [--report]\nShow version, memory, IPC, disk and link status.\nAdd --report for build, displays and network counters without paths or addresses.\n"),
+    ("reboot", "Usage: reboot\nRestart the system immediately. Save your work first.\n"),
+    ("poweroff", "Usage: poweroff\nTurn the system off immediately. Save your work first.\n"),
+    ("shutdown", "Usage: shutdown [-h|-P|-r] [now]\nPower off immediately, or restart with -r. Save your work first.\n"),
+    ("help", "Usage: help [TOPIC]...\n       help -k WORD\nSearch topic names, descriptions and built-in command names with -k.\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nMultiple topics are printed in order, separated by a blank line.  Unknown topics\nreturn status 1.\n"),
     ("man", "Usage: man [OPTION]... TOPIC...\nDisplay the nsh manual entry for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nTOPIC may be any nsh built-in command; entries are the same as `help <name>`.\n"),
     ("version", "Usage: version | --version | -V\nPrint the nsh version banner (Novus OS nsh 1.0).\n"),
     ("ls", "Usage: ls [OPTION]... [FILE]...\nList directory contents.\n\n  -a, --all         show entries starting with '.'\n  -l                long listing (mode, size, name)\n  -R, --recursive   list subdirectories recursively\n  -1                one entry per line\n  -d, --directory   list directory names themselves\n  -h, --human-readable  print sizes with unit suffixes\n  --help            display this help and exit\n  --version         output version information and exit\n"),

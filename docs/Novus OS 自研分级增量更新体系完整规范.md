@@ -115,6 +115,8 @@ Novus OS 远程更新服务端采用自研**单全局唯一更新索引大表**�
 
 四类更新文件共用同一套128字节头部布局，仅 `magic`、`file_type`、默认 `update_level` 不同，极大降低解析器代码冗余，同时严格隔离四类载体行为。
 
+以 `security/novu/novu_format.h` 的 packed 結構為準。`novupkg` 與 `nsh` 共用 `security/novu/carrier.rs`。新包從 `0x80` 開始寫入清單。舊工具曾在檔頭後多填 16 位元組，讀取時依 `meta_offset` 與 `data_offset` 定位。舊包的填充仍包含在驗簽範圍內，請保留原始檔案。控制 ABI、版本號及各欄位起點維持不變。
+
 ```c
 typedef struct __attribute__((packed)) {
     // 0x00 基础魔数与版本
@@ -149,18 +151,18 @@ typedef struct __attribute__((packed)) {
     uint32_t snapshot_offset;     // 快照回滚哈希表偏移
     uint32_t snapshot_len;
 
-    // 0x60 全局完整性校验
+    // 0x48 全局完整性校验
     uint8_t  file_sha256[32];     // 整包除签名区外哈希
 
-    // 0x80 签名信息
+    // 0x68 签名信息
     uint32_t sig_offset;
     uint32_t sig_len;
 
-    // 0x88 补丁唯一ID（16位十六进制ID二进制存储）
-    uint8_t  patch_uuid_bin[8];   
+    // 0x70 补丁唯一ID（16位十六进制ID二进制存储）
+    uint8_t  patch_uuid_bin[8];
 
-    // 0x90 预留填充至128字节，向前兼容扩展
-    uint8_t  reserved_fill[24];
+    // 0x78 预留填充至128字节，向前兼容扩展
+    uint8_t  reserved_fill[8];
 } novus_update_header_t;
 
 ```
@@ -484,7 +486,7 @@ Novus OS 更新体系为**100%纯自研、完全独立知识产权、工业级�
 
 | 模块 | 文件 | 说明 |
 |---|---|---|
-| 冻结头 / 控制 ABI | `security/novu/novu_format.h` | 128B 头（静态断言）、四魔数、五级、flag、`user_update_req_t`(336)/`user_update_info_t`(84)/`user_https_req_t`(340) |
+| 冻结头 / 控制 ABI | `security/novu/novu_format.h` | 128B 头（静态断言）、四魔数、五级、flag、`user_update_req_t`(336)/`user_update_info_t`(84)/`user_https_req_t`(532) |
 | 8 步校验 | `security/novu/novu_verify.c` | 头完整性→魔数→版本→UUID 双向→版本区间→SHA-256→Ed25519 |
 | 五级队列 | `security/novu/novu_queue.c` | 固定 64 项，热修复插队、不可延后/忽略、dev 默认隐藏 |
 | 索引注册表 | `security/novu/novu_index.c` | 固定 64 条，增删查/状态迁移、文本序列化 |

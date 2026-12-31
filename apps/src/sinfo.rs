@@ -594,6 +594,12 @@ pub fn netdevs(port: u64, index: u16) -> Option<NetDevs> {
     query(port, REQ_NETDEVS, ipc::bytes_of(&req), RSP_NET)?.read()
 }
 
+// Wire values returned by net_ping_status() in drivers/net/net.c.
+pub const PING_ARP: u8 = 1;
+pub const PING_SENT: u8 = 2;
+pub const PING_OK: u8 = 3;
+pub const PING_TIMEOUT: u8 = 4;
+
 pub fn ping(port: u64, ip: u32) -> Option<i32> {
     query(port, REQ_PING, &ip.to_le_bytes(), RSP_OK)?.read::<i32>()
 }

@@ -68,7 +68,7 @@ void novus_exit(int status);
 - 仍为单翻译单元；NUC 目标最多六个参数，Win64 目标最多四个参数；无跨单元链接、PIC、栈保护、完整 C++ 运行时或标准库。
 - 不支持局部 `static`、聚合初始化、结构体按值传参/返回、全局非字面量初始化、间接函数调用。全局指针初始化限字符串或全局对象地址。
 - NUC 使用固定低地址布局；不生成预留的 `R_X86_64_64`。shell 通用 `./app.nuc` 执行命令尚未实现；当前集成通过 boot-stage 固定读取 `APPS/DEMO.NUC`。
-- 当前 `kernel/nuc.c` 按规范映射 TEXT 为可执行、非 BSS 数据为 NX，但现有实现仍给这些页写权限，尚未按段 flags 落实 W^X；header 的 8 MiB 栈值也会被 loader 限制到 64–256 KiB。
+- `kernel/nuc.c` 依 `NUC_STACK_MIN` 和 `NUC_STACK_MAX` 將請求的堆疊限制在 64 KiB–4 MiB。即使 header 要求 8 MiB，實際上限仍為 4 MiB。區段權限依載入器實作為準。
 
 错误诊断使用 `文件:行:列: error: 消息`。运行单元与格式测试：
 

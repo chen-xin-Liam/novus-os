@@ -10,8 +10,8 @@
  *
  * Only the primary header and its entry array are read. A disk with no
  * valid GPT is reported as such and the caller decides what to do - a
- * raw, unpartitioned disk is a legitimate install target, so
- * gpt_read() returning -1 is not an error for the installer.
+ * raw disk may still hold an MBR or a filesystem. Installers must use
+ * gpt_install_target() before offering a disk for destructive writes.
  *
  * The table itself counts in the disk's own blocks - that is what is
  * written in it and what every other OS reads out of it. blkdev counts in
@@ -100,6 +100,10 @@ typedef struct {
 #define GPT_E_DAMAGED  (-2)
 int gpt_read(blkdev_t *dev, gpt_table_t *out);
 
+/* A missing primary header alone is never evidence of a blank disk.
+ * Only an interactive installer may offer a previous ESP + NovusFS pair. */
+int gpt_install_target(blkdev_t *dev, int allow_reinstall);
+
 /* Copy the first partition of type `type_guid` into `out`.
  * Returns 0 on success, -1 when no such partition is present. */
 int gpt_find_type(const gpt_table_t *table, const UINT8 type_guid[16],
@@ -123,8 +127,8 @@ int gpt_find_novusfs(const gpt_table_t *table, gpt_part_t *out);
 
 typedef struct {
   UINT8  type_guid[16];
-  UINT64 first_lba;
-  UINT64 last_lba;
+  UINT64 first_lba; /* input in 512-byte sectors, unlike gpt_part_t */
+  UINT64 last_lba;  /* inclusive, also in sectors */
   CHAR16 name[36];
 } gpt_part_spec_t;
 

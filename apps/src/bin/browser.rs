@@ -30,7 +30,8 @@ use novus_apps::inflate;
 use novus_apps::url::{
     about_page, ascii_url, ensure_scheme, find_href, frag_matches, fragment, looks_like_address,
     norm_url, resolve_url, same_document, scheme_of, search_url, split_url, strip_prefix_ci,
-    strip_scheme, trim_url_space, ABOUT_PAGE_BLANK, ABOUT_PAGE_KEYS, ABOUT_PAGE_NONE, URL_MAX,
+    strip_scheme, trim_url_space, ABOUT_PAGE_BLANK, ABOUT_PAGE_KEYS, ABOUT_PAGE_NONE,
+    ABOUT_PAGE_HELP, ABOUT_PAGE_FEEDBACK, ABOUT_PAGE_STOP, URL_MAX,
     SCHEME_NOROOM, SCHEME_UNKNOWN,
 };
 use novus_apps::{ipc, sinfo, sys, ui, wm};
@@ -3151,7 +3152,81 @@ fn page_title(html: &[u8], out: &mut [u8]) -> usize {
     html_tag::title(html, out)
 }
 
+// Only compiled-in text is rendered. A search term is a filter, never HTML,
+// an external search request, or a string to send to a feedback service.
+const HELP_TOPICS: &[(&str, &str)] = &[
+    ("keyboard hotkeys 快捷鍵 鍵盤", r#"<p><b>快捷鍵 / Shortcuts</b></p>
+        <p>Alt+Space 開啟程式 / Launcher. Alt+Tab 切換視窗 / Switch windows.
+        Alt+F4 關閉視窗 / Close. Ctrl+Space 切換輸入法 / Input method.</p>
+        <p><a href="about:keys">瀏覽器快捷鍵 / Browser keys</a></p>"#),
+    ("stop crash bsod 藍屏 停止碼", r#"<p><a href="about:stop">停止碼速查 / Stop codes</a>
+        記下代碼和最後的操作，再按 Ctrl+Alt+R。Record the code before restarting.</p>"#),
+    ("feedback bugs 回報 問題", r#"<p><a href="about:feedback">回報問題 / Report a problem</a></p>"#),
+    ("install backup 安裝 備份", r#"<p><b>安裝與備份 / Installation</b></p>
+        <p>先備份到其他磁碟。安裝會清除目標磁碟。Back up to another disk first.
+        Installation erases the target disk. In nsh use help backup.</p>"#),
+    ("update recovery 回復 更新", r#"<p><b>更新 / Updates</b></p>
+        <p>先備份並接上電源，再到設定的更新頁。Back up and connect power.
+        Use Settings &gt; Update. Confirm the package before applying it.</p>"#),
+    ("shell terminal health 終端機 診斷", r#"<p><b>終端機 / Terminal</b></p>
+        <p>按 F1 查看命令。Use help -k WORD to search. Run health for a local summary,
+        top for process activity and ifconfig for adapter details.</p>"#),
+    ("license version 授權 版本", r#"<p>設定的關於頁列出版本及授權。See Settings &gt; About
+        or run help licenses in nsh.</p>"#),
+];
+
+fn help_page(dst: &mut [u8], query: &[u8]) -> usize {
+    let mut used = 0;
+    let mut append = |s: &str| {
+        if s.len() <= dst.len() - used {
+            dst[used..used + s.len()].copy_from_slice(s.as_bytes());
+            used += s.len();
+        }
+    };
+    append(concat!("<h1>Novus OS ", env!("NOVUS_VERSION"), " 說明 / Help</h1>"));
+    append(r#"<p>在網址列輸入關鍵字。Search in the address bar, e.g.
+        <a href="about:help?backup">about:help?backup</a>.
+        <a href="about:help">全部主題 / All topics</a></p>"#);
+    let mut found = false;
+    for &(keywords, html) in HELP_TOPICS {
+        if query.is_empty() || [keywords, html].iter().any(|text| {
+            text.as_bytes().windows(query.len()).any(|w| w.eq_ignore_ascii_case(query))
+        }) {
+            append(html);
+            found = true;
+        }
+    }
+    if !found {
+        append("<p>沒有符合的主題，請改用較短的關鍵字。No results. Try a shorter word.</p>");
+    }
+    used
+}
+
+const FEEDBACK: &str = concat!(
+    "<h1>Novus OS ", env!("NOVUS_VERSION"), " 回報問題 / Feedback</h1>",
+    r#"<p>這是離線說明頁。點選外部連結才會連線，系統不會自動送出診斷資料。</p>
+    <p>This page is offline. Only follow the external link when ready to share.</p>
+    <p>請提供版本、硬體型號、重現步驟、預期與實際結果。移除個資和未遮蔽的記錄。</p>
+    <p>Include version, hardware, steps, expected and actual results. Redact private information.</p>
+    <p><a href="https://github.com/chen-xin-Liam/novus-os/issues/new/choose">開啟 GitHub 回報表單 / Open GitHub issue form</a></p>
+    <p>若無法登入，請在其他裝置開啟 github.com/chen-xin-Liam/novus-os/issues/new/choose</p>
+    <p>安全問題請依 SECURITY.md 私下回報。For security issues follow SECURITY.md privately.</p>
+    <p><a href="about:help">返回說明 / Back to Help</a></p>"#
+);
+
+const STOP_CODES: &str = r#"<h1>停止碼 / Stop codes</h1>
+    <p>0x0000000A IRQL_NOT_LESS_OR_EQUAL</p>
+    <p>0x0000001E KMODE_EXCEPTION_NOT_HANDLED</p>
+    <p>0x00000050 PAGE_FAULT_IN_NONPAGED_AREA</p>
+    <p>0x000000C2 BAD_POOL_CALLER</p>
+    <p>0x000000E3 MANUAL_STOP</p>
+    <p>0x00000124 WHEA_UNCORRECTABLE_ERROR</p>
+    <p>記下代碼、例外向量和最後的操作，再按 Ctrl+Alt+R 重新啟動。</p>
+    <p>Record the stop code, exception vector and last action. After restarting, try dmesg --previous in nsh.</p>
+    <p><a href="about:help">返回說明 / Back to Help</a></p>"#;
+
 const ABOUT: &[u8] = b"<h1>Novus Web</h1>\
+<p><a href=\x22about:help\x22>Novus OS Help (F1)</a> | <a href=\x22about:feedback\x22>Feedback</a></p>\
 <p>\xe8\xbf\x99\xe6\x98\xaf Novus OS \xe7\x9a\x84\xe6\xb5\x8f\xe8\xa7\x88\xe5\x99\xa8\xe3\x80\x82\
 \xe5\x9c\xb0\xe5\x9d\x80\xe6\xa0\x8f\xe9\x87\x8c\xe7\x9b\xb4\xe6\x8e\xa5\xe8\xbe\x93\xe5\x85\xa5\xe5\x9c\xb0\xe5\x9d\x80\xe5\x8d\xb3\xe5\x8f\xaf\xef\xbc\x8chttp:// \xe5\x8f\xaf\xe4\xbb\xa5\xe7\x9c\x81\xe7\x95\xa5\xef\xbc\x8c\
 \xe6\x8c\x89\xe5\x9b\x9e\xe8\xbd\xa6\xe6\x88\x96\xe2\x80\x9c\xe5\x89\x8d\xe5\xbe\x80\xe2\x80\x9d\xe9\x94\xae\xe5\xbc\x80\xe5\xa7\x8b\xe5\x8a\xa0\xe8\xbd\xbd\xe3\x80\x82</p>\
@@ -3456,16 +3531,14 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
         }
         p.ok = true;
         p.status = ui::l("内置页面", "Built-in page");
-        set_detail(
-            p,
-            if which == ABOUT_PAGE_KEYS {
-                "about:keys"
-            } else if which == ABOUT_PAGE_BLANK {
-                "about:blank"
-            } else {
-                "about:novus"
-            },
-        );
+        set_detail(p, match which {
+            ABOUT_PAGE_KEYS => "about:keys",
+            ABOUT_PAGE_BLANK => "about:blank",
+            ABOUT_PAGE_HELP => "about:help",
+            ABOUT_PAGE_FEEDBACK => "about:feedback",
+            ABOUT_PAGE_STOP => "about:stop",
+            _ => "about:novus",
+        });
         if which == ABOUT_PAGE_BLANK {
             /* Nothing to strip and nothing to wrap: the document is empty.
              * The body stays blank on purpose - the strip at the bottom is
@@ -3477,7 +3550,18 @@ fn load_inner(w: &mut wm::Win, p: &mut Page) {
             return;
         }
         w.set_title(ui::l("Novus 浏览器", "Novus Web"));
-        let page = if which == ABOUT_PAGE_KEYS { ABOUT_KEYS } else { ABOUT };
+        let mut help = [0u8; 4096];
+        let page = match which {
+            ABOUT_PAGE_KEYS => ABOUT_KEYS,
+            ABOUT_PAGE_HELP => {
+                let query = strip_prefix_ci(rest, b"help?").unwrap_or("").trim();
+                let n = help_page(&mut help, query.as_bytes());
+                &help[..n]
+            }
+            ABOUT_PAGE_FEEDBACK => FEEDBACK.as_bytes(),
+            ABOUT_PAGE_STOP => STOP_CODES.as_bytes(),
+            _ => ABOUT,
+        };
         let mut t = text();
         let tl = strip_html(page, &mut t, false);
         p.nlines = wrap(w, &t[..tl], body_w());
@@ -5158,6 +5242,16 @@ pub extern "C" fn _start() -> ! {
                                 p.scroll = (p.scroll + step).min(last);
                                 key_repaint = 2;
                             }
+                        }
+                        wm::KEY_F1 => {
+                            p.focused = false;
+                            p.sel = false;
+                            if !p.url[..p.url_len].eq_ignore_ascii_case(b"about:help") {
+                                set_nav_url(&mut p, b"about:help");
+                                remember(&mut p);
+                            }
+                            load(&mut win, &mut p);
+                            key_repaint = 2;
                         }
                         KEY_F5 => {
                             /* Reload the current page in place: no new history

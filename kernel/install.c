@@ -119,8 +119,6 @@ int install_owner(UINT64 pid) { return pid != 0u && pid == g_owner_pid; }
 int install_count(void) { return (int)blkdev_count(); }
 
 static UINT8 disk_reason(blkdev_t *dev) {
-  gpt_table_t table;
-
   if (dev == NULL) {
     return INSTALL_E_ARG;
   }
@@ -139,34 +137,8 @@ static UINT8 disk_reason(blkdev_t *dev) {
   if (dev->sector_count < INSTALL_MIN_SECTORS) {
     return INSTALL_E_SMALL;
   }
-  /* A raw disk is a target. A table with any other layout belongs to
-   * someone else and is refused. The one exception is our own layout -
-   * exactly an ESP plus a NovusFS partition - so that a failed or
-   * aborted install can be retried without a host-side wipe.
-   *
-   * A table that is present but damaged is refused for the same reason as
-   * a foreign one: the CRC failing means a sector went bad, not that the
-   * disk is blank, and wiping it would destroy whatever is on it. */
-  {
-    int gr = gpt_read(dev, &table);
-
-    if (gr == 0) {
-      gpt_part_t esp;
-      gpt_part_t novus;
-
-      if (table.count == 2u &&
-          gpt_find_esp(&table, &esp) == 0 &&
-          gpt_find_novusfs(&table, &novus) == 0) {
-        return INSTALL_OK;
-      }
-      if (table.count > 0u) {
-        return INSTALL_E_FOREIGN;
-      }
-    } else if (gr == GPT_E_DAMAGED) {
-      return INSTALL_E_FOREIGN;
-    }
-  }
-  return INSTALL_OK;
+  /* A previous Novus installation may be selected explicitly. */
+  return gpt_install_target(dev, 1) ? INSTALL_OK : INSTALL_E_FOREIGN;
 }
 
 int install_disk(UINT8 index, install_disk_t *out) {
@@ -202,12 +174,14 @@ int install_set_plan(const install_part_t *parts, UINT32 count) {
   UINT32 esp = 0u;
   UINT32 system = 0u;
 
-  if (count > INSTALL_MAX_PARTS || (count != 0u && parts == NULL)) {
+  if (g_active || count > INSTALL_MAX_PARTS ||
+      (count != 0u && parts == NULL)) {
     return -1;
   }
-  memset(g_plan, 0, sizeof(g_plan));
   for (i = 0u; i < count; i++) {
-    if (parts[i].sectors == 0u || parts[i].role > INSTALL_PART_DATA) {
+    if (parts[i].sectors == 0u || parts[i].role > INSTALL_PART_DATA ||
+        (parts[i].role != INSTALL_PART_ESP &&
+         parts[i].fs != INSTALL_FS_NOVUS && parts[i].fs != INSTALL_FS_NTFS)) {
       return -1;
     }
     if (parts[i].role == INSTALL_PART_ESP) {
@@ -215,10 +189,14 @@ int install_set_plan(const install_part_t *parts, UINT32 count) {
     } else if (parts[i].role == INSTALL_PART_SYSTEM) {
       system++;
     }
-    g_plan[i] = parts[i];
   }
   if (count != 0u && (esp != 1u || system != 1u)) {
     return -1;
+  }
+  /* Only publish a complete plan. An invalid edit leaves the old one intact. */
+  for (i = 0u; i < count; i++) {
+    g_plan[i] = parts[i];
+    g_plan[i].name[sizeof(g_plan[i].name) - 1u] = '\0';
   }
   g_plan_count = count;
   return 0;
@@ -228,17 +206,12 @@ static UINT32 plan_count(void) {
   return g_plan_count != 0u ? g_plan_count : 2u;
 }
 
-static void build_specs(blkdev_t *dev, gpt_part_spec_t *specs, UINT8 fs,
-                        UINT32 count) {
+static void build_specs(gpt_part_spec_t *specs, UINT8 fs, UINT32 count) {
   static const UINT8 esp_guid[16] = GPT_TYPE_ESP_BYTES;
   static const UINT8 novusfs_guid[16] = GPT_TYPE_NOVUSFS_BYTES;
   static const UINT8 ntfs_guid[16] = GPT_TYPE_NTFS_BYTES;
-  UINT32 spb = blkdev_sectors_per_block(dev);
   UINT32 i;
 
-  if (spb == 0u) {
-    spb = 1u;
-  }
   memset(specs, 0, sizeof(gpt_part_spec_t) * count);
   for (i = 0u; i < count; i++) {
     UINT64 first;
@@ -273,8 +246,9 @@ static void build_specs(blkdev_t *dev, gpt_part_spec_t *specs, UINT8 fs,
       memcpy(specs[i].type_guid,
              pfs == INSTALL_FS_NTFS ? ntfs_guid : novusfs_guid, 16);
     }
-    specs[i].first_lba = first / spb;
-    specs[i].last_lba = (first + sectors) / spb - 1u;
+    /* gpt_write converts sectors to native blocks exactly once. */
+    specs[i].first_lba = first;
+    specs[i].last_lba = first + sectors - 1u;
     for (k = 0u; k < 35u && name[k] != '\0'; k++) {
       specs[i].name[k] = (CHAR16)(UINT8)name[k];
     }
@@ -325,17 +299,22 @@ int install_begin(UINT8 index, UINT8 fs) {
 
   if (g_plan_count != 0u) {
     UINT32 i;
+    UINT32 spb = blkdev_sectors_per_block(dev);
+    UINT64 reserve = GPT_ENTRY_ARRAY_SECTORS + spb;
+    UINT64 limit = dev->sector_count - reserve;
 
     g_esp_lba = 0u;
     g_esp_sectors = 0u;
     g_sys_lba = 0u;
     g_sys_sectors = 0u;
-    need = 0u;
+    need = reserve + spb;
     for (i = 0u; i < g_plan_count; i++) {
-      UINT64 end = g_plan[i].first_sector + g_plan[i].sectors;
+      UINT64 first = g_plan[i].first_sector;
+      UINT64 length = g_plan[i].sectors;
 
-      if (g_plan[i].first_sector < 34u || end > dev->sector_count - 33u ||
-          (i != 0u && g_plan[i].first_sector < need)) {
+      if (first < need || first >= limit || length > limit - first ||
+          first % spb != 0u || length % spb != 0u ||
+          length > (~(UINT64)0) / BLKDEV_SECTOR_SIZE) {
         return -1;
       }
       if (g_plan[i].role == INSTALL_PART_ESP) {
@@ -356,9 +335,7 @@ int install_begin(UINT8 index, UINT8 fs) {
         g_sys_sectors = g_plan[i].sectors;
         g_fs_kind = g_plan[i].fs;
       }
-      if (end > need) {
-        need = end;
-      }
+      need = first + length;
     }
     if (g_esp_sectors == 0u || g_sys_sectors == 0u ||
         (g_fs_kind != INSTALL_FS_NOVUS && g_fs_kind != INSTALL_FS_NTFS)) {
@@ -368,7 +345,7 @@ int install_begin(UINT8 index, UINT8 fs) {
         g_sys_sectors < (512ull * 1024ull * 1024ull) / BLKDEV_SECTOR_SIZE) {
       return -1;
     }
-    need += 34u;
+    need += reserve;
   } else {
     g_esp_lba = 2048u; /* 1 MiB: firmware and GPT alignment convention */
     g_esp_sectors = round_up_mib((g_esp_bytes + BLKDEV_SECTOR_SIZE - 1u) /
@@ -777,7 +754,7 @@ int install_step(install_progress_t *out) {
   case INSTALL_PHASE_TABLE: {
     gpt_part_spec_t specs[INSTALL_MAX_PARTS];
 
-    build_specs(g_target, specs, g_fs_kind, plan_count());
+    build_specs(specs, g_fs_kind, plan_count());
     if (gpt_write(g_target, specs, plan_count()) != 0) {
       fail(INSTALL_ERR_TABLE);
       break;

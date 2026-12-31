@@ -130,3 +130,7 @@ pr-*.md
 
 # Runtime/test disk images that are several MiB and reproduceable with make.
 novus-2d-test.img
+
+# Local task history and handoff archives
+/.codex/codex/
+/.codex/codex_compressed/

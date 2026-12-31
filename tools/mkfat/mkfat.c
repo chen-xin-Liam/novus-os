@@ -274,7 +274,7 @@ static uint32_t dir_find_or_extend(dir_t *d, const char *name83,
   return 0xffffffffu;
 }
 
-/* The mirrored root tree is 77 directories deep in places, and several
+/* The mirrored root tree has several levels of directories, and several
  * parents share short names (DESKTOP, SYSTEM32, ...). Keying the pool by
  * the full alias path both raises the cap and makes a second visit to a
  * parent return the SAME dir_t: allocating a fresh one reset used_dirents
